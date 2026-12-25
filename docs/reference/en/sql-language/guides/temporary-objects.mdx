@@ -1,0 +1,853 @@
+---
+title: Temporary objects and session-only working data guide
+description: "Measured behaviour of temporary tables and views: creation, writes, name shadowing, catalog visibility, session scope and lifecycle, ETL staging, maintenance and index limits, and error branches."
+sidebar:
+  order: 25
+---
+
+## Scope
+
+This guide covers objects that exist only in the current connection: how to create, write and query `CREATE TEMP TABLE` and `CREATE TEMP VIEW`, which object wins when a temporary and a persistent table share a name, what the system catalogs expose, how the objects change when a connection closes, when the catalog switches with `USE` or when a transaction rolls back, and which operations work when you use a temporary table for ETL staging. Full statement syntax lives on the statement pages:
+
+- [CREATE TABLE](/en/sql-language/ddl/create-table-location/) and [DROP TABLE](/en/sql-language/ddl/drop-table/)
+- [CREATE VIEW](/en/sql-language/ddl/create-view/) and [ALTER VIEW](/en/sql-language/ddl/alter-view/)
+- [ALTER TABLE](/en/sql-language/ddl/alter-table/)
+- [COPY](/en/sql-language/other-statements/copy/) and [INSERT](/en/sql-language/dml/insert/)
+
+Session settings and transaction boundaries are covered in the [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/); object lifecycle and space in [Storage and lifecycle](/en/administration/storage-and-lifecycle/); and types in [Data types](/en/sql-language/data-types/).
+
+Examples run in the `analytics` database and the page reruns end to end. Output is captured with `psql -X -P pager=off` and trailing spaces are stripped. Deployment-dependent values (the current catalog, `search_path`) reflect this example instance.
+
+First create the database and a persistent table to compare against; every temporary object on this page builds on it:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (10, 'persist10'), (11, 'persist11');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |   label
+----+-----------
+ 10 | persist10
+ 11 | persist11
+(2 rows)
+
+```
+
+- `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` return an `ok` result set; `USE` prints as `SET` in psql.
+- The persistent `public.events` table has two rows and serves as the reference for the name-shadowing examples below.
+- The page reruns: the leading `DROP` / `PURGE` clears whatever the previous run left behind.
+
+## 1. The temporary object model
+
+| Object | Syntax | Where it lives | Visibility |
+| --- | --- | --- | --- |
+| Temporary table | `CREATE TEMP TABLE t (...)` | The connection's in-memory area | This connection only |
+| Temporary view | `CREATE TEMP VIEW v AS ...` | The connection's in-memory area | This connection only |
+| Persistent table | `CREATE TABLE public.t (...)` | Dataset directory and metadata store record | Every connection, and across restarts |
+
+- Temporary objects are not written to disk and have no metadata store record, so they do not appear in `hyleon_table`, `pg_relations` or `SHOW TABLES`.
+- In the system catalogs a temporary object always looks the same: `information_schema.tables` reports `table_catalog` as `temp`, `table_schema` as `main`, and `pg_class.relpersistence` is `t`.
+- `CREATE TEMP` and `CREATE TEMPORARY` are equivalent; so are `CREATE TEMP VIEW` and `CREATE TEMPORARY VIEW`.
+- Temporary objects write nothing to the metadata store, so they ignore a read-only catalog: you can create, write and drop them in a read-only catalog too.
+- Database-level DDL (`CREATE DATABASE`, `DROP DATABASE`), `RESTORE`, `PURGE` and maintenance statements cannot run inside an explicit transaction (`0A000`); table, schema, index and column DDL can, and `CREATE TEMP TABLE` is undone by a rollback, see section 6.
+
+## 2. Creating a temporary table
+
+Create a table with `CREATE TEMP TABLE`; `IF NOT EXISTS` keeps a rerun quiet, and `TEMPORARY` is the long form of `TEMP`:
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_stage (id BIGINT, label VARCHAR);
+INSERT INTO t_stage VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM t_stage ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+```
+
+- The statement returns the `CREATE TABLE` command tag; `INSERT` first returns a `Count` table and then the `INSERT 0 2` tag.
+- Temporary tables accept the same `CREATE TABLE` syntax as persistent ones: column types, constraints and `CREATE OR REPLACE` all work.
+- `CREATE TEMP TABLE IF NOT EXISTS t_stage (...)` prints `CREATE TABLE` without changing the existing table's structure.
+- When a temporary table shares its name with a persistent one, the temporary table wins, see section 5.
+
+`CREATE TEMP TABLE ... AS SELECT` materialises a query result straight into a temporary table; column types follow the query result:
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_ctas AS SELECT 1 AS id, 'x' AS label;
+SELECT * FROM t_ctas;
+```
+
+```text
+SET
+SELECT 1
+ id | label
+----+-------
+  1 | x
+(1 row)
+
+```
+
+- The command tag is `SELECT 1` (the query's row count), not `CREATE TABLE`.
+- The inferred column types are `INTEGER` and `VARCHAR`; pin a type by writing `CREATE TEMP TABLE ... AS SELECT CAST(1 AS BIGINT) AS id`.
+
+## 3. Writing and reading temporary tables
+
+Temporary tables take the same write statements as persistent tables: `INSERT`, `UPDATE`, `DELETE`, `COPY`, plus primary key and unique constraints:
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_dml (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO t_dml VALUES (1, 'a'), (2, 'b');
+UPDATE t_dml SET label = 'B' WHERE id = 2;
+DELETE FROM t_dml WHERE id = 1;
+SELECT id, label FROM t_dml ORDER BY id;
+```
+
+```text
+SET
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id | label
+----+-------
+  2 | B
+(1 row)
+
+```
+
+- Declaring a `PRIMARY KEY` emits a `NOTICE: 01000`; with `\set VERBOSITY sqlstate` only the SQLSTATE is shown.
+- A duplicate primary key reports `23505`; `UPDATE` and `DELETE` return a `Count` table followed by the `UPDATE N` / `DELETE N` tag.
+- Writes to a temporary table create no data version and write no deletion markers; the data disappears when the connection ends.
+
+Now write again to the same table and try a conflicting write to see constraints and row state:
+
+```sql
+USE analytics;
+INSERT INTO t_dml VALUES (2, 'dup');  -- ERROR: 23505
+SELECT id, label FROM t_dml ORDER BY id;
+```
+
+```text
+SET
+ERROR:  23505
+ id | label
+----+-------
+  2 | B
+(1 row)
+
+```
+
+- `t_dml` is left with the single row `id = 2`, `label = 'B'`; the failed `INSERT` did not change existing rows.
+- Strict unique mode (`hyleon_strict_unique`) does not apply to temporary tables: with it enabled, ordinary writes to a temporary table still follow primary-key semantics, while a persistent table would require `ON CONFLICT` and report `0A000`; see the [Constraints complete guide](/en/sql-language/guides/constraints/).
+
+`COPY` and `\copy` can read and write a temporary table directly, which is handy for loading a file into a staging table before processing it:
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_copy (id BIGINT, label VARCHAR);
+\copy t_copy FROM '/tmp/hyleon-example/tmp-copy.csv' WITH (FORMAT csv, HEADER true)
+COPY t_copy TO '/tmp/hyleon-example/tmp-copy-out.csv' WITH (FORMAT csv, HEADER true);
+SELECT count(*) FROM t_copy;
+```
+
+```text
+SET
+CREATE TABLE
+COPY 2
+ Count
+-------
+     2
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+```
+
+- `\copy` returns the `COPY 2` tag; `COPY ... TO` returns a `Count` table.
+- For the difference between client paths and server paths see the [Import and export complete guide](/en/sql-language/guides/import-and-export/); the `/tmp/hyleon-example/...` paths in this example are server-side.
+
+## 4. Temporary tables in the system catalogs
+
+A temporary object resolves by name and is visible to `DESCRIBE` and `\d`, yet it never enters the metadata store object records. These four queries contrast its visibility across views:
+
+```sql
+USE analytics;
+SELECT table_catalog, table_schema, table_name, table_type
+FROM information_schema.tables
+WHERE table_name = 't_stage';
+SELECT relname, relkind, relpersistence
+FROM pg_catalog.pg_class WHERE relname = 't_stage';
+SELECT count(*) AS in_hyleon_table FROM pg_catalog.hyleon_table WHERE table_name = 't_stage';
+SELECT count(*) AS in_pg_relations FROM pg_catalog.pg_relations WHERE object_name = 't_stage';
+```
+
+```text
+SET
+ table_catalog | table_schema | table_name |   table_type
+---------------+--------------+------------+-----------------
+ temp          | main         | t_stage    | LOCAL TEMPORARY
+(1 row)
+
+ relname | relkind | relpersistence
+---------+---------+----------------
+ t_stage | r       | t
+(1 row)
+
+ in_hyleon_table
+----------------
+              0
+(1 row)
+
+ in_pg_relations
+-----------------
+               0
+(1 row)
+
+```
+
+- `information_schema.tables` reports `table_catalog` `temp`, `table_schema` `main` and `table_type` `LOCAL TEMPORARY`.
+- `pg_class.relpersistence` is `t`; `relkind` is `r` for a temporary table and `v` for a temporary view.
+- `hyleon_table` and `pg_relations` do not list temporary objects; they only record persistent ones. This is the most common trap when tracing a "missing table".
+- `pg_catalog.pg_tables` does not list temporary tables either, and `SHOW TABLES` only shows persistent tables.
+
+`\d` describes the columns of a temporary table and `\dt` lists temporary and persistent tables by schema; temporary tables sit in schema `main`:
+
+```sql
+USE analytics;
+\dt
+\d t_stage
+```
+
+```text
+SET
+        List of relations
+ Schema |  Name   | Type  | Owner
+--------+---------+-------+-------
+ main   | t_copy  | table | hyleon
+ main   | t_ctas  | table | hyleon
+ main   | t_dml   | table | hyleon
+ main   | t_stage | table | hyleon
+ public | events  | table | hyleon
+(5 rows)
+
+               Table "main.t_stage"
+ Column |  Type   | Collation | Nullable | Default
+--------+---------+-----------+----------+---------
+ id     | int8    |           |          |
+ label  | varchar |           |          |
+
+```
+
+- The `\d` header reads `Table "main.t_stage"`, matching `information_schema`'s `table_schema`.
+- In `\dt` output temporary tables appear under schema `main` and persistent tables under `public`.
+
+## 5. Name shadowing and qualified names
+
+Create a temporary table with the same name as a persistent table in the current connection: an unqualified table name resolves to the temporary table first, and reaching the persistent table requires a schema-qualified name:
+
+```sql
+USE analytics;
+CREATE TEMP TABLE events (id BIGINT, label VARCHAR);
+INSERT INTO events VALUES (1, 'temp1');
+SELECT * FROM events ORDER BY id;
+SELECT * FROM public.events ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | temp1
+(1 row)
+
+ id |   label
+----+-----------
+ 10 | persist10
+ 11 | persist11
+(2 rows)
+
+```
+
+- The unqualified `events` hits the temporary table and returns the single `temp1` row; `public.events` is still the persistent table's two rows.
+- Temporary tables live in schema `main`, so `main.events` points at the temporary table and `public.events` at the persistent one.
+- The shadowing affects this connection only; other connections still see the persistent `events`.
+
+Use the qualified names to confirm the split, and watch the unqualified name fall back after `DROP`:
+
+```sql
+USE analytics;
+SELECT count(*) AS main_events FROM main.events;
+SELECT count(*) AS public_events FROM public.events;
+DROP TABLE events;
+SELECT * FROM events ORDER BY id;
+```
+
+```text
+SET
+ main_events
+-------------
+           1
+(1 row)
+
+ public_events
+---------------
+             2
+(1 row)
+
+DROP TABLE
+ id |   label
+----+-----------
+ 10 | persist10
+ 11 | persist11
+(2 rows)
+
+```
+
+- `DROP TABLE events` drops only the temporary table; the persistent table of the same name is untouched, and the unqualified `events` afterwards falls back to `public.events`.
+- To drop the temporary table explicitly, write `DROP TABLE main.events`; either form only ever affects the temporary object.
+
+Reaching a dropped temporary object, or crossing object kinds (`DROP VIEW` on a temporary table, `DROP TABLE` on a temporary view), reports `42P01` exactly as a missing object does:
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_kind (id BIGINT);
+DROP VIEW t_kind;  -- ERROR: 42P01
+DROP TABLE t_kind;
+CREATE TEMP VIEW v_kind AS SELECT 1 AS x;
+DROP TABLE v_kind;  -- ERROR: 42P01
+DROP VIEW v_kind;
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  42P01
+DROP TABLE
+CREATE VIEW
+ERROR:  42P01
+DROP VIEW
+```
+
+- Temporary objects get no "found by name, wrong type" check: dropping with the wrong object kind reports `42P01` just like a missing object.
+- Persistent tables follow the same rule for kind-mismatched drops; see [DROP TABLE](/en/sql-language/ddl/drop-table/).
+
+## 6. Session scope and lifecycle
+
+A temporary object belongs to the current connection: a new connection cannot see it, the object survives `USE` switching the catalog, and an explicit transaction rollback undoes objects and writes made inside it.
+
+First confirm in the current connection that switching with `USE` does not affect the temporary table:
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_scope (id BIGINT);
+INSERT INTO t_scope VALUES (1);
+USE hyleon;
+SELECT count(*) AS in_hyleon FROM t_scope;
+USE analytics;
+SELECT count(*) AS in_analytics FROM t_scope;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ in_hyleon
+----------
+        1
+(1 row)
+
+SET
+ in_analytics
+--------------
+            1
+(1 row)
+
+```
+
+- Temporary objects have no current-catalog ownership: after switching to another catalog, the unqualified `t_scope` is still reachable.
+- In `information_schema.tables` its `table_catalog` is always `temp`.
+- Close the connection and the temporary object disappears; querying the same name from another connection reports `42P01`.
+
+Put table creation and a write inside an explicit transaction, then roll back; the temporary object and its data are undone together:
+
+```sql
+USE analytics;
+BEGIN;
+CREATE TEMP TABLE t_rb (id BIGINT);
+INSERT INTO t_rb VALUES (1);
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+```
+
+Query the table again to confirm it is gone:
+
+```sql
+USE analytics;
+SELECT count(*) FROM t_rb;  -- ERROR: 42P01
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- A temporary table created inside a transaction disappears with `ROLLBACK`, and the follow-up query reports `42P01`.
+- Temporary tables created outside a transaction survive other transactions rolling back; a rolled-back write inside a transaction loses only the rows and leaves the table in place.
+- Database-level DDL and maintenance statements report `0A000` inside an explicit transaction; `CREATE` of a temporary object and table DDL commit or roll back with the transaction, see [Transactions and write semantics](/en/sql-language/guides/transactions/).
+
+`DISCARD ALL` resets session settings but does not clear temporary tables:
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_disc (id BIGINT);
+INSERT INTO t_disc VALUES (1);
+DISCARD ALL;
+SELECT count(*) AS after_discard FROM t_disc;
+DROP TABLE t_disc;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+DISCARD ALL
+ after_discard
+---------------
+             1
+(1 row)
+
+DROP TABLE
+```
+
+- After `DISCARD ALL`, `t_disc` is still readable with the same row count; only an explicit `DROP` releases it.
+- Temporary objects survive connection reuse, so a connection pool's reset step should `DROP` them explicitly; see [Connection pooling](/en/clients/connection-pooling/).
+
+## 7. Temporary views
+
+`CREATE TEMP VIEW` creates a view definition private to the current connection; it can reference persistent and temporary tables, and `CREATE OR REPLACE TEMP VIEW` replaces the definition:
+
+```sql
+USE analytics;
+CREATE TEMP VIEW v_active AS SELECT id, label FROM public.events WHERE id >= 10;
+SELECT * FROM v_active ORDER BY id;
+CREATE OR REPLACE TEMP VIEW v_active AS SELECT id, label FROM public.events WHERE id = 11;
+SELECT * FROM v_active ORDER BY id;
+```
+
+```text
+SET
+CREATE VIEW
+ id |   label
+----+-----------
+ 10 | persist10
+ 11 | persist11
+(2 rows)
+
+CREATE VIEW
+ id |   label
+----+-----------
+ 11 | persist11
+(1 row)
+
+```
+
+- The command tag is `CREATE VIEW`; replacing the definition keeps the view name.
+- The view definition expands at query time, so later changes to the persistent `public.events` show up in the temporary view's results.
+- A temporary view reports `table_type` `VIEW` in `information_schema.tables` and lives in `temp.main` like a temporary table.
+
+Drop the temporary view and confirm the unqualified name no longer resolves:
+
+```sql
+USE analytics;
+DROP VIEW v_active;
+SELECT * FROM v_active;  -- ERROR: 42P01
+```
+
+```text
+SET
+DROP VIEW
+ERROR:  42P01
+```
+
+- `DROP VIEW` returns a command tag; `DROP VIEW IF EXISTS` does not error on a missing view.
+- A temporary view cannot be shared across connections; write a persistent view for a definition that must be shared.
+
+## 8. Using temporary tables for ETL staging
+
+Temporary tables suit "stage, transform, write back" flows: land a query result in a temporary table, write it back to a persistent table with `CTAS`, then drop the staging table. The next block copies two rows from the persistent table into a snapshot table:
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_extract AS
+SELECT id, label FROM public.events WHERE id >= 10;
+SELECT count(*) AS extracted FROM t_extract;
+CREATE OR REPLACE TABLE public.snap_events AS SELECT id, label FROM t_extract;
+SELECT * FROM public.snap_events ORDER BY id;
+```
+
+```text
+SET
+SELECT 2
+ extracted
+-----------
+         2
+(1 row)
+
+SELECT 2
+ id |   label
+----+-----------
+ 10 | persist10
+ 11 | persist11
+(2 rows)
+
+```
+
+- `t_extract` is a staging table in the session, while `public.snap_events` becomes a persistent table; `SELECT` and table creation return result sets and command tags.
+- The staging table takes several steps: `INSERT`, `UPDATE` and `DELETE` all work and none of them creates a data version.
+- Release the staging table with `DROP TABLE t_extract`; clean the snapshot table up per [Storage and lifecycle](/en/administration/storage-and-lifecycle/).
+
+A temporary table can also follow a `COPY` and be processed before export, for example load a CSV into a temporary table, filter it, then write it to a persistent table; for `COPY` formats and error branches see the [Copy formats and semi-structured data complete guide](/en/sql-language/guides/copy-formats-and-semi-structured-data/):
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_pipeline (id BIGINT, label VARCHAR);
+INSERT INTO t_pipeline VALUES (1, 'alpha'), (2, 'beta'), (3, 'alpha');
+DELETE FROM t_pipeline WHERE id = 2;
+CREATE OR REPLACE TABLE public.pipeline_load AS
+SELECT id, label FROM t_pipeline ORDER BY id;
+SELECT count(*) AS loaded FROM public.pipeline_load;
+DROP TABLE t_pipeline;
+DROP TABLE public.pipeline_load;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+SELECT 2
+ loaded
+--------
+      2
+(1 row)
+
+DROP TABLE
+DROP TABLE
+```
+
+- Staging and landing each complete under autocommit, step by step; if any step fails the statement stops there and leaves no half-finished transaction.
+- To make multiple statements succeed or fail together, write an explicit transaction, but confirm the order of the landing write and the `DROP` outside it.
+
+## 9. Maintenance, indexes and statistics
+
+Temporary tables do not support indexes or maintenance statements: `CREATE INDEX`, `ANALYZE TABLE` and `OPTIMIZE TABLE` all report a missing object. The reason is in section 1: the metadata store has no record of a temporary object, so statements that resolve objects through the catalog cannot find it.
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_maint (id BIGINT, label VARCHAR);
+INSERT INTO t_maint VALUES (1, 'a'), (2, 'b');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+Run the index and maintenance statements against this temporary table; both report `42P01` because the metadata store has no record of the object:
+
+```sql
+USE analytics;
+CREATE INDEX t_maint_idx ON t_maint (id);  -- ERROR: 42P01
+ANALYZE TABLE t_maint;  -- ERROR: 42P01
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- `CREATE INDEX` and `ANALYZE TABLE` report `42P01`; writing `main.t_maint` as the table name reports `42P01` as well (the schema does not exist).
+- When you need indexes or statistics, land the data in a persistent table first; see the [Indexes complete guide](/en/sql-language/guides/indexes/) and the [Data maintenance operations guide](/en/sql-language/guides/data-maintenance/).
+
+`OPTIMIZE TABLE` on a temporary table reports `58030` rather than `42P01`; the row count is available live through `pg_class.reltuples`:
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_stats (id BIGINT);
+SELECT relname, reltuples FROM pg_catalog.pg_class WHERE relname = 't_stats';
+INSERT INTO t_stats VALUES (1), (2);
+SELECT relname, reltuples FROM pg_catalog.pg_class WHERE relname = 't_stats';
+```
+
+```text
+SET
+CREATE TABLE
+ relname | reltuples
+---------+-----------
+ t_stats |         0
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ relname | reltuples
+---------+-----------
+ t_stats |         2
+(1 row)
+
+```
+
+Run `OPTIMIZE TABLE` on the same temporary table; it looks the object up by dataset path and reports `58030` instead of `42P01`:
+
+```sql
+USE analytics;
+OPTIMIZE TABLE t_stats;  -- ERROR: 58030
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+- `reltuples` is `0` before the insert and `2` after two rows; this is runtime statistics, not a summary written by `ANALYZE TABLE`.
+- `OPTIMIZE` only acts on persistent datasets; a temporary table has no dataset to compact, hence `58030`.
+- When planning a query against a temporary table the optimiser uses estimated row counts; rewrite the query rather than rely on statistics when estimate and actual size diverge.
+
+## 10. Read-only catalogs and temporary objects
+
+A read-only catalog refuses writes and table-object DDL on its own objects, but temporary objects live in connection memory and never touch metadata store data, so you can create, write and drop them in a read-only catalog too:
+
+```sql
+USE hyleon_ro;
+CREATE TEMP TABLE t_ro (id BIGINT);
+INSERT INTO t_ro VALUES (1);
+SELECT count(*) FROM t_ro;
+DROP TABLE t_ro;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ count_star()
+--------------
+            1
+(1 row)
+
+DROP TABLE
+```
+
+- Creating a persistent table in a read-only catalog (`CREATE TABLE public.x`) reports `25006`; `CREATE TEMP TABLE` is unrestricted because temporary objects write no metadata store data.
+- `CREATE TEMP TABLE ... LOCATION '...'` is rejected at parse time with `42601`: a temporary table has no dataset location and cannot take `LOCATION`.
+- For the full read-only sharing and access-boundary story see [Read-only sharing](/en/administration/security/).
+
+## 11. Error branches at a glance
+
+| Scenario | Statement | Result |
+| --- | --- | --- |
+| Duplicate temporary table | Another `CREATE TEMP TABLE t (...)` | `42P07` |
+| Temporary object shares a persistent table's name | `CREATE TEMP TABLE events (...)` | Succeeds and shadows the persistent table |
+| Temporary view shares a temporary table's name | `CREATE TEMP VIEW` with the same name | `42P07` |
+| Drop a missing temporary object | `DROP TABLE t` / `DROP VIEW v` | `42P01` |
+| `DROP TABLE IF EXISTS` / `IF NOT EXISTS` | On a missing object | No error |
+| Drop a temporary table with `DROP VIEW` | Wrong object kind | `42P01` |
+| Index on a temporary table | `CREATE INDEX ... ON t_maint (id)` | `42P01` |
+| `ANALYZE` a temporary table | `ANALYZE TABLE t_maint` | `42P01` |
+| `OPTIMIZE` a temporary table | `OPTIMIZE TABLE t_maint` | `58030` |
+| Primary-key conflict in a temporary table | `INSERT` with a duplicate key | `23505` |
+| `SELECT ... INTO TEMP` | Not supported | `42601` |
+| `SHOW TABLES IN main` | The `IN` clause is not supported | `42601` |
+| `LOCATION` on a temporary table | `CREATE TEMP TABLE t (...) LOCATION '...'` | `42601` |
+
+`SELECT ... INTO` and `SHOW TABLES IN` are not entry points for temporary objects; the parser rejects them outright:
+
+```sql
+USE analytics;
+SELECT 1 AS id INTO TEMP t_into;  -- ERROR: 42601
+SHOW TABLES IN main;  -- ERROR: 42601
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+```
+
+- Replace `SELECT ... INTO` with `CREATE TEMP TABLE ... AS SELECT`.
+- To list temporary tables use `information_schema.tables`, `pg_class` or `\dt`; do not rely on `SHOW TABLES`.
+
+## 12. Temporary versus persistent objects
+
+| Dimension | Temporary object | Persistent object |
+| --- | --- | --- |
+| Storage | Connection memory, no location | Dataset directory with a recorded `location` |
+| Catalog visibility | `information_schema` / `pg_class`, `table_catalog=temp` | Every system catalog view |
+| `SHOW TABLES` | Not listed | Listed |
+| `hyleon_table` / `pg_relations` | Not recorded | Recorded |
+| Cross-connection visibility | No | Yes |
+| Connection close | Disappears | Stays |
+| Indexes / statistics / maintenance | Not supported | Supported |
+| Created inside an explicit transaction | Yes, undone by rollback | Database-level DDL and maintenance report `0A000` |
+| Read-only catalog | Allowed | Denied with `25006` |
+
+- `table_catalog=temp` is a temporary object's fixed identity in the catalog views; queries that filter by catalog must keep it apart from business catalogs.
+- Data that must cross connections or restarts belongs in a persistent table; a temporary table only carries intermediate results within one session.
+
+## 13. Limits and common pitfalls
+
+- Temporary tables never enter the metadata store: `hyleon_table`, `pg_relations` and `SHOW TABLES` all miss them; use `information_schema.tables` or `pg_class` when troubleshooting.
+- A temporary table sharing a persistent table's name shadows it; two connections can see different objects under one name, so qualify with the schema in scripts.
+- Rows in a temporary table exist only in the current connection: splitting queries across connections shares nothing; use a persistent table when you need sharing.
+- Temporary tables have no indexes, statistics summaries or maintenance statements; land the data in a persistent table when you need those.
+- A temporary table created in a transaction is undone by a rollback; do not depend on a table built inside a transaction after it commits.
+- Connection pools do not clear temporary tables automatically; the reset step must `DROP` them explicitly.
+- Temporary objects take no storage space and do not appear in space functions; capacity planning only counts persistent objects.
+
+## 14. Checklist
+
+| Check | Passing criterion |
+| --- | --- |
+| Scope | Used only in the current connection; cross-connection needs use a persistent table |
+| Name clash | Qualify with `public.` when sharing a name with a persistent table, or pick a different name |
+| Cleanup | `DROP TABLE` / `DROP VIEW` before the session ends; pools clean up in the reset step |
+| System catalog queries | Use `information_schema.tables` or `pg_class`, not `SHOW TABLES` |
+| Write path | No `CREATE INDEX`, `ANALYZE` or `OPTIMIZE` on a temporary table |
+| Transactions | A temporary table built in a transaction is not relied on past the commit |
+| Read-only catalog | Temporary tables work, but that does not imply persistent writes will |
+
+## 15. Related
+
+- [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/): setting scope, explicit transactions and `DISCARD ALL`.
+- [Transactions and write semantics](/en/sql-language/guides/transactions/): commit granularity, failure handling and concurrent conflicts.
+- [Tables, writes and queries complete guide](/en/sql-language/guides/tables-and-queries/): creating, writing and querying persistent tables.
+- [Constraints complete guide](/en/sql-language/guides/constraints/): write behaviour of primary key, unique, not-null and check constraints.
+- [Import and export complete guide](/en/sql-language/guides/import-and-export/): `COPY` and `\copy` formats and paths.
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/): lifecycle and space reclamation of persistent objects.
+- [Connection pooling](/en/clients/connection-pooling/): connection reuse and state reset.
+- [Error codes](/en/appendixes/errors/): SQLSTATE classes and client handling.

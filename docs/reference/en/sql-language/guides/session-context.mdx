@@ -1,0 +1,1039 @@
+---
+title: Session context and session identity, measured
+description: "Session identity, IDs and search path on one connection: current_user and current_role, current_connection_id/current_query_id/current_transaction_id, current_schema and search_path, the temporary schema, current_setting and pg_settings, pg_roles and activity views, with measured psql output and error branches."
+sidebar:
+  order: 62
+---
+
+## Scope of This Page
+
+This page covers what a connection can read about its own session: who I am (`current_user`, `session_user`, `current_role`), the IDs of the connection, statement and transaction, the current catalog and default schema, how `search_path` follows `USE` and `SET`, where temporary objects live, how to read current settings from `current_setting` and `pg_settings`, and which session information does not exist in this version. Setting scope and rollback are in the [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/); function signatures and volatility are in the [System information functions complete guide](/en/sql-language/guides/system-information-functions/); name resolution rules are in the [Schemas and objects complete guide](/en/sql-language/guides/schemas-and-objects/).
+
+The examples run on an isolated local instance that mounts the writable `hyleon` catalog and the read-only `hyleon_ro` catalog, with `hyleon` as the default catalog. All blocks share one `psql` session and run in written order. Output was captured with `psql -X -P pager=off` and stripped of trailing spaces; error blocks start with `\set VERBOSITY sqlstate` and keep only `ERROR:  <SQLSTATE>`. The numbers returned by `current_connection_id()`, `current_query_id()`, `current_transaction_id()`, `txid_current()` and `current_query()` vary with the session, execution history and instance; numbers in the page only show the equal-or-increasing relation. Paths in `SHOW SCHEMAS` follow the example paths and change with the instance.
+
+## 1. Prepare the Example Database
+
+Every later block starts from `public.events` in the `analytics` database: two columns, two rows, with names fixed by the example. The preparation block drops same-named objects first, so it can be replayed:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `CREATE DATABASE`, `DROP DATABASE`, `PURGE DATABASE` and `PURGE TABLE` return an `ok` result set; `USE`, `DROP TABLE` and `CREATE TABLE` return a command tag; `INSERT ... VALUES` returns a `Count` result set followed by the `INSERT 0 2` tag.
+- The final `SELECT` orders by `id` and returns two rows; `(2 rows)` is the row footer.
+- The preparation block shares one session with every later block; after it runs, the current catalog is `analytics` and `search_path` is `analytics.public`.
+
+## 2. Session identity: who am I
+
+Identity comes in three groups: the login account in `current_user` and `session_user`, the role in `current_role` (and its alias `user`), and the current catalog and default schema. `current_catalog` and `current_role` also work as keywords without parentheses:
+
+```sql
+SELECT current_user AS usr, session_user AS suser, current_role AS role, user AS usr_alias;
+SELECT current_catalog() AS catalog, current_database() AS db, current_schema() AS schema;
+SELECT current_catalog AS catalog_kw, current_role AS role_kw;
+```
+
+```text
+  usr  | suser | role  | usr_alias
+-------+-------+-------+-----------
+ hyleon | hyleon | hyleon | hyleon
+(1 row)
+
+  catalog  |    db     | schema
+-----------+-----------+--------
+ analytics | analytics | public
+(1 row)
+
+ catalog_kw | role_kw
+------------+---------
+ analytics  | hyleon
+(1 row)
+```
+
+- The instance has a single login account `hyleon`; `current_user`, `session_user`, `current_role` and `user` all return `hyleon`.
+- `current_catalog()` and `current_database()` both return the current catalog `analytics` (the effect of `USE analytics` in the preparation block); `current_schema()` returns `public`, the schema resolved from `search_path`.
+- Bare `current_catalog` and the call `current_catalog()` return the same value `analytics`; `current_role` returns `hyleon`.
+
+All three groups compare equal, which shows this instance does not separate the login account, session account and current role:
+
+```sql
+SELECT current_user = session_user AS same_usr, current_role = current_user AS same_role, current_catalog() = current_database() AS same_cat;
+```
+
+```text
+ same_usr | same_role | same_cat
+----------+-----------+----------
+ t        | t         | t
+(1 row)
+```
+
+- `current_user = session_user`, `current_role = current_user` and `current_catalog() = current_database()` all return `t`.
+- Call `current_catalog()` and `current_database()` with parentheses; bare `current_database` is parsed as a column name and fails with “column not found”.
+
+This version supports neither `SET ROLE` nor `SET SESSION AUTHORIZATION`; both fail at parse time with `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+SET ROLE hyleon;
+-- ERROR: 42601
+SET SESSION AUTHORIZATION hyleon;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+```
+
+- `SET ROLE hyleon` returns `42601` (syntax error): the parser does not accept the clause; `SET SESSION AUTHORIZATION hyleon` also returns `42601`.
+- Since the account cannot be switched, the permission boundary rests on the deployment's authenticated account and the catalog's read-only declaration; there is no role or grant layer.
+
+## 3. Connection, statement and transaction IDs
+
+`current_connection_id()` stays constant within a connection; `current_query_id()` advances for every statement; `current_transaction_id()` returns the same value inside an explicit transaction and a fresh value for each statement outside one. First, three statements on one connection:
+
+```sql
+SELECT current_connection_id() AS conn_id;
+SELECT current_query_id() AS qid, current_transaction_id() AS txid;
+SELECT current_connection_id() AS conn_again;
+```
+
+```text
+ conn_id
+---------
+       3
+(1 row)
+
+ qid | txid
+-----+------
+  61 |   60
+(1 row)
+
+ conn_again
+------------
+          3
+(1 row)
+```
+
+- `current_connection_id()` returns the same value twice (here `3`) and stays the same in later blocks.
+- `current_query_id()` and `current_transaction_id()` advance per statement: the middle `SELECT` gets `qid = 61` and `txid = 60`.
+- Calling the same ID function twice inside one statement returns the same value:
+
+```sql
+SELECT current_connection_id() AS c1, current_connection_id() AS c2;
+SELECT current_query_id() AS q1, current_query_id() AS q2;
+```
+
+```text
+ c1 | c2
+----+----
+  3 |  3
+(1 row)
+
+ q1 | q2
+----+----
+ 67 | 67
+(1 row)
+```
+
+- `current_connection_id()` called twice in one row returns the same number; so does `current_query_id()` (both `67` here).
+- IDs only guarantee relations (equality, increase); concrete values change with the instance and history, so never assert them.
+
+The only stable assertion is that IDs are greater than zero:
+
+```sql
+SELECT current_connection_id() > 0 AS has_connection, current_query_id() > 0 AS has_query, current_transaction_id() > 0 AS has_transaction;
+```
+
+```text
+ has_connection | has_query | has_transaction
+----------------+-----------+-----------------
+ t              | t         | t
+(1 row)
+```
+
+- The three ID functions always return integers greater than zero on an instance; numbers in this page only demonstrate equality or increase.
+
+After `BEGIN`, `current_transaction_id()` stays constant until commit and changes after `COMMIT`; `current_query_id()` still advances between two statements inside the transaction:
+
+```sql
+SELECT current_transaction_id() AS tx_before;
+BEGIN;
+SELECT current_transaction_id() AS tx_in_1;
+SELECT current_transaction_id() AS tx_in_2, current_query_id() AS q_in;
+COMMIT;
+SELECT current_transaction_id() AS tx_after;
+```
+
+```text
+ tx_before
+-----------
+        70
+(1 row)
+
+BEGIN
+ tx_in_1
+---------
+      73
+(1 row)
+
+ tx_in_2 | q_in
+---------+------
+      73 |   77
+(1 row)
+
+COMMIT
+ tx_after
+----------
+       74
+(1 row)
+```
+
+- `tx_before` (`70`) outside the transaction becomes `tx_in_1` (`73`) after `BEGIN`; both statements inside see the same `73`, but `q_in` (`77`) is larger than the previous statement's ID.
+- After `COMMIT`, `current_transaction_id()` returns a new `tx_after` (`74`), different from the value inside the transaction.
+
+`txid_current()` and `current_transaction_id()` return the same value inside and outside a transaction: equal outside, equal for both statements inside, and both change after commit:
+
+```sql
+SELECT txid_current() AS txid;
+BEGIN;
+SELECT txid_current() AS txid_in_1, current_transaction_id() AS tx_in_1;
+SELECT txid_current() AS txid_in_2, current_transaction_id() AS tx_in_2;
+COMMIT;
+SELECT txid_current() AS txid_after;
+```
+
+```text
+ txid
+------
+   77
+(1 row)
+
+BEGIN
+ txid_in_1 | tx_in_1
+-----------+---------
+        79 |      79
+(1 row)
+
+ txid_in_2 | tx_in_2
+-----------+---------
+        79 |      79
+(1 row)
+
+COMMIT
+ txid_after
+------------
+         81
+(1 row)
+```
+
+- `txid_current()` is an alias function for `current_transaction_id()`; the two columns are equal in all four rows (`77`, `79`, `79`, `81`).
+- Use `current_transaction_id()` as the record correlation key across statements of one transaction, and `current_query_id()` to distinguish statements.
+
+IDs can be combined with other expressions, but the result changes with the call:
+
+```sql
+SELECT (current_transaction_id() + 0) AS one_tx, (current_query_id() + 0) AS one_query;
+SELECT current_query() AS current_sql;
+```
+
+```text
+ one_tx | one_query
+--------+-----------
+     82 |        95
+(1 row)
+
+              current_sql
+---------------------------------------
+ SELECT current_query() AS current_sql
+(1 row)
+```
+
+- `one_tx` and `one_query` differ, which shows the two IDs come from different counters in the same row.
+- `current_query()` returns the SQL text of the current statement; it also changes per statement.
+
+ID functions take no arguments; passing one returns `42883` because the signature does not match:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42883
+SELECT current_connection_id(1);
+```
+
+```text
+ERROR:  42883
+```
+
+- `current_connection_id(1)` returns `42883` (function signature mismatch); the only candidate signature is `current_connection_id() -> UBIGINT`.
+- `current_query_id()`, `current_transaction_id()` and `txid_current()` likewise take no arguments.
+
+`current_query_id()` advances for each statement, even with other statements in between:
+
+```sql
+SELECT current_query_id() AS q1;
+SELECT 1 AS step;
+SELECT current_query_id() AS q2;
+```
+
+```text
+ q1
+-----
+ 100
+(1 row)
+
+ step
+------
+    1
+(1 row)
+
+ q2
+-----
+ 104
+(1 row)
+```
+
+- The three statements print `q1`, `step` and `q2` in order; `q2` is larger than `q1` because the middle `SELECT 1` also took an ID.
+- Calling the function twice inside one statement returns the same ID, so the counter advances once per executed statement, not once per call.
+
+## 4. Current catalog, default schema and search path
+
+`current_schema()` is the default schema resolved from `search_path`; `current_schemas(false)` lists schemas explicitly written in the path, and `current_schemas(true)` also includes implicit schemas; `in_search_path(catalog, schema)` tests whether a pair is in the path:
+
+```sql
+SELECT current_schemas(false) AS explicit_schemas, current_schemas(true) AS with_implicit;
+SHOW search_path;
+SELECT in_search_path('analytics', 'public') AS in_analytics, in_search_path('hyleon', 'public') AS in_hyleon;
+```
+
+```text
+ explicit_schemas |           with_implicit
+------------------+------------------------------------
+ {public}         | {main,public,main,main,pg_catalog}
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ in_analytics | in_hyleon
+--------------+----------
+ t            | f
+(1 row)
+```
+
+- The current catalog is `analytics` at the end of the previous section, so the default `search_path` is `analytics.public` and `current_schemas(false)` is `{public}`; the implicit list includes several `main` entries and `pg_catalog`.
+- `in_search_path('analytics', 'public')` is `t` and `in_search_path('hyleon', 'public')` is `f`: only the current catalog's `public` is in the path.
+
+`USE` switches the current catalog together with `search_path` and `current_schema()`; `in_search_path` follows:
+
+```sql
+USE hyleon;
+SELECT current_catalog() AS catalog, current_schema() AS schema, in_search_path('analytics', 'public') AS in_analytics;
+USE analytics;
+SELECT current_catalog() AS catalog, current_schema() AS schema, in_search_path('analytics', 'public') AS in_analytics;
+```
+
+```text
+SET
+ catalog | schema | in_analytics
+---------+--------+--------------
+ hyleon   | public | f
+(1 row)
+
+SET
+  catalog  | schema | in_analytics
+-----------+--------+--------------
+ analytics | public | t
+(1 row)
+```
+
+- Both `USE hyleon` and `USE analytics` return only the `SET` tag; after switching to `hyleon`, `in_search_path('analytics', 'public')` is `f`, and after switching back to `analytics` it is `t`.
+- Switching catalog does not change the schema name: `current_schema()` is `public` in both catalogs because `search_path` always takes the form `<catalog>.public`.
+
+Create two schemas in `analytics` for later use; `SHOW SCHEMAS` lists `public` and the two new ones:
+
+```sql
+CREATE SCHEMA staging;
+CREATE SCHEMA archive;
+SHOW SCHEMAS;
+```
+
+```text
+CREATE SCHEMA
+CREATE SCHEMA
+  name   | state |               location
+---------+-------+--------------------------------------
+ archive | live  | /tmp/hyleon-example/analytics/archive
+ public  | live  | /tmp/hyleon-example/analytics/public
+ staging | live  | /tmp/hyleon-example/analytics/staging
+(3 rows)
+```
+
+- `CREATE SCHEMA staging` and `CREATE SCHEMA archive` each return the `CREATE SCHEMA` tag; `SHOW SCHEMAS` sorts by name, with `state` `live` and `location` the schema's own directory.
+- A schema's `location` sits under the `analytics` storage directory `/tmp/hyleon-example/analytics`, laid out as `<catalog directory>/<schema name>`; the path changes with the deployment.
+
+`SET search_path` takes a schema name without a catalog prefix; `SHOW search_path` shows the expanded `<catalog>.<schema>`:
+
+```sql
+SET search_path = staging;
+SHOW search_path;
+SELECT current_schema() AS schema, current_schemas(false) AS explicit_schemas, in_search_path('analytics', 'staging') AS in_staging;
+```
+
+```text
+SET
+    search_path
+-------------------
+ analytics.staging
+(1 row)
+
+ schema  | explicit_schemas | in_staging
+---------+------------------+------------
+ staging | {staging}        | t
+(1 row)
+```
+
+- `SET search_path = staging` names a schema without a catalog; `SHOW search_path` shows the expanded `analytics.staging`.
+- `current_schema()` becomes `staging` immediately and `current_schemas(false)` becomes `{staging}`.
+- `in_search_path('analytics', 'staging')` is `t`: the current catalog is `analytics`, and `staging` in the path belongs to it.
+
+`search_path` can list several schemas, resolved in order; the first one is `current_schema()`:
+
+```sql
+SET search_path = staging, archive;
+SHOW search_path;
+SELECT current_schema() AS schema;
+SET search_path = archive, staging;
+SHOW search_path;
+SELECT current_schema() AS schema;
+```
+
+```text
+SET
+             search_path
+-------------------------------------
+ analytics.staging,analytics.archive
+(1 row)
+
+ schema
+---------
+ staging
+(1 row)
+
+SET
+             search_path
+-------------------------------------
+ analytics.archive,analytics.staging
+(1 row)
+
+ schema
+---------
+ archive
+(1 row)
+```
+
+- After `SET search_path = staging, archive`, `SHOW search_path` shows `analytics.staging,analytics.archive` and `current_schema()` is `staging`; reversing the order makes `current_schema()` `archive`.
+- Items are comma-separated; `SHOW search_path` expands each to `<catalog>.<schema>` and joins them with commas, no spaces.
+
+Create a table in `staging`. The previous block left `search_path` starting with `archive`, so this block uses the explicit `staging.` prefix:
+
+```sql
+CREATE OR REPLACE TABLE staging.items (id BIGINT, name VARCHAR);
+INSERT INTO staging.items VALUES (1, 'alpha'), (2, 'beta');
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `CREATE OR REPLACE TABLE staging.items` and the `INSERT` succeed (`Count` 2 rows), followed by the `INSERT 0 2` tag.
+- Table and write use the explicit `staging.` prefix and are unaffected by the current `search_path`.
+
+Set `search_path` explicitly to `public`: `current_schema()` is `public`, and unqualified `items` is not found there, returning `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+SET search_path = public;
+SHOW search_path;
+SELECT current_schema() AS schema;
+-- ERROR: 42P01
+SELECT id, name FROM items ORDER BY id;
+```
+
+```text
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ schema
+--------
+ public
+(1 row)
+
+ERROR:  42P01
+```
+
+- `SET search_path = public` names a schema without a catalog; `SHOW search_path` shows `analytics.public` and `current_schema()` is `public`.
+- Now `items` is in `staging`, not `public`, so `SELECT id, name FROM items` returns `42P01`.
+- Name resolution only searches schemas in `search_path` order; a schema outside the path cannot be resolved even with a same-named table. Write `staging.items` or put `staging` back into the path.
+
+`SET search_path` with a nonexistent schema is rejected at execution time and the path keeps its value:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SET search_path = missing;
+SHOW search_path;
+SELECT current_schema() AS schema;
+```
+
+```text
+ERROR:  42P01
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ schema
+--------
+ public
+(1 row)
+```
+
+- `SET search_path = missing` returns `42P01` (catalog error: no catalog and schema combination with that name); `search_path` stays `analytics.public` and `current_schema()` stays `public`.
+- When the schema does not exist the whole `SET` fails and does not half-change the path; create the schema with `CREATE SCHEMA` first.
+
+`RESET search_path` empties the value, `current_schema()` becomes `main`, and `current_schemas(false)` is empty; only `USE analytics` again restores `<catalog>.public`:
+
+```sql
+RESET search_path;
+SHOW search_path;
+SELECT current_schema() AS schema, current_schemas(false) AS explicit_schemas;
+USE analytics;
+SHOW search_path;
+SELECT current_schema() AS schema;
+```
+
+```text
+RESET
+ search_path
+-------------
+
+(1 row)
+
+ schema | explicit_schemas
+--------+------------------
+ main   | {}
+(1 row)
+
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ schema
+--------
+ public
+(1 row)
+```
+
+- `RESET search_path` returns the `RESET` tag and `SHOW search_path` is an empty string; `current_schema()` is `main` and `current_schemas(false)` is `{}`.
+- `USE analytics` re-derives `analytics.public` and `current_schema()` returns to `public`.
+- `RESET` empties the session value rather than restoring the default `<catalog>.public`; to restore the default, `USE` again.
+
+`RESET ALL` resets protocol-level session settings (time zone, `application_name`, and so on) but not `search_path`:
+
+```sql
+SET search_path = staging;
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET ALL;
+SHOW timezone;
+SHOW search_path;
+SELECT current_schema() AS schema;
+```
+
+```text
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+
+    search_path
+-------------------
+ analytics.staging
+(1 row)
+
+ schema
+---------
+ staging
+(1 row)
+```
+
+- After `SET timezone = 'Asia/Shanghai'`, `SHOW timezone` is `Asia/Shanghai`; after `RESET ALL` the time zone returns to `UTC`.
+- `search_path` is still `analytics.staging` and `current_schema()` is still `staging`: `RESET ALL` only resets protocol-level settings. Reset `search_path` with `RESET search_path` or `USE` again.
+- Scope and reset rules of settings are in the [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/).
+
+## 5. Temporary objects and the temporary schema
+
+Temporary objects do not live in a schema on `search_path`; in this version temporary tables sit in the `main` schema of the `temp` catalog, `pg_my_temp_schema()` returns `0` and `pg_is_other_temp_schema(0)` returns `f`:
+
+```sql
+SELECT pg_my_temp_schema() AS temp_schema, pg_is_other_temp_schema(pg_my_temp_schema()) AS other;
+CREATE TEMP TABLE tmp_items (id BIGINT, name VARCHAR);
+INSERT INTO tmp_items VALUES (1, 'tmp');
+CREATE SCHEMA app;
+SELECT table_catalog, table_schema, table_name, table_type
+FROM information_schema.tables
+WHERE table_schema = 'app' OR table_type = 'LOCAL TEMPORARY'
+ORDER BY table_catalog, table_schema, table_name;
+```
+
+```text
+ temp_schema | other
+-------------+-------
+           0 | f
+(1 row)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+CREATE SCHEMA
+ table_catalog | table_schema | table_name |   table_type
+---------------+--------------+------------+-----------------
+ temp          | main         | tmp_items  | LOCAL TEMPORARY
+(1 row)
+```
+
+- `CREATE TEMP TABLE` returns the `CREATE TABLE` tag, `INSERT` returns a `Count` result set and `INSERT 0 1`; `pg_my_temp_schema()` and `pg_is_other_temp_schema(pg_my_temp_schema())` do not change when a temporary table is created.
+- In `information_schema.tables` the temporary table has `table_catalog` `temp`, `table_schema` `main` and `table_type` `LOCAL TEMPORARY`; `CREATE SCHEMA app` only created a schema without tables, so only the temporary table row is listed.
+- The temporary table can also be queried unqualified: `SELECT id, name FROM tmp_items` resolves to `temp.main.tmp_items` regardless of `search_path`.
+
+`current_schemas(true)` lists implicit schemas including `main` and `pg_catalog`; `information_schema.schemata` shows system schemas together with the example schemas:
+
+```sql
+SELECT current_schemas(false) AS explicit_schemas, current_schemas(true) AS with_implicit;
+SET search_path = staging;
+SELECT schema_name FROM information_schema.schemata ORDER BY schema_name LIMIT 5;
+```
+
+```text
+ explicit_schemas |            with_implicit
+------------------+-------------------------------------
+ {staging}        | {main,staging,main,main,pg_catalog}
+(1 row)
+
+SET
+    schema_name
+--------------------
+ app
+ archive
+ information_schema
+ main
+ main
+(5 rows)
+```
+
+- `current_schemas(true)` lists implicit schemas too: `main` appears several times and `pg_catalog` comes last; `current_schemas(false)` has only the explicit `{staging}`.
+- `information_schema.schemata` lists `information_schema`, `main`, `pg_catalog` and the example schemas; the same system schema appears repeatedly under different owners, so rows outnumber distinct schemas.
+
+`in_search_path` can also check which catalog a schema in the path belongs to:
+
+```sql
+SET search_path = staging;
+SELECT in_search_path('analytics', 'staging') AS in_staging, in_search_path('hyleon', 'staging') AS in_hyleon_staging;
+```
+
+```text
+SET
+ in_staging | in_hyleon_staging
+------------+------------------
+ t          | f
+(1 row)
+```
+
+- The current schema is `staging`; `in_search_path('analytics', 'staging')` is `t` and `in_search_path('hyleon', 'staging')` is `f`: `staging` belongs to the current catalog `analytics`.
+- The two components of a path item are “catalog + schema”; a bare schema name is not enough.
+
+## 6. Reading current settings: current_setting and pg_settings
+
+`current_setting('name')` and `pg_settings` both read settings; `pg_settings` adds `short_desc` and `source`:
+
+```sql
+SELECT current_setting('search_path') AS search_path, current_setting('TimeZone') AS tz, current_setting('application_name') AS app;
+SELECT name, setting, short_desc, source FROM pg_catalog.pg_settings WHERE name IN ('search_path', 'TimeZone', 'application_name') ORDER BY name;
+```
+
+```text
+    search_path    | tz  | app
+-------------------+-----+------
+ analytics.staging | UTC | psql
+(1 row)
+
+    name     |      setting      |                                short_desc                                 | source
+-------------+-------------------+---------------------------------------------------------------------------+---------
+ TimeZone    | UTC               | The current time zone                                                     | default
+ search_path | analytics.staging | Sets the default catalog search path as a comma-separated list of values. | default
+(2 rows)
+```
+
+- `current_setting('search_path')` returns the current value `analytics.staging`, `current_setting('TimeZone')` returns `UTC`, and `current_setting('application_name')` returns `psql`.
+- In `pg_settings`, the `search_path` and `TimeZone` rows match `current_setting`, with `source` `default` and `short_desc` describing the setting.
+
+Reading a nonexistent setting, passing two arguments to `current_setting`, and calling `set_config` all fail:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 42883
+SELECT current_setting('no_such_setting', true);
+-- ERROR: 42704
+SELECT set_config('application_name', 'x', false);
+```
+
+```text
+ERROR:  42704
+ERROR:  42883
+ERROR:  42704
+```
+
+- `current_setting('no_such_setting')` returns `42704` (unrecognized configuration parameter).
+- `current_setting('no_such_setting', true)` returns `42883`: this version has only the single-argument `current_setting` and no second argument that returns NULL when missing.
+- `set_config('application_name', 'x', false)` returns `42704`: there is no `set_config` function in this version. Change settings with `SET` and read them with `SHOW` or `current_setting`.
+
+`SET application_name` changes the value for the current connection; `SHOW` and `current_setting` read it back, and `RESET` restores the default:
+
+```sql
+SET application_name = 'session-context-demo';
+SHOW application_name;
+SELECT current_setting('application_name') AS app;
+RESET application_name;
+SELECT current_setting('application_name') AS app;
+```
+
+```text
+SET
+   application_name
+----------------------
+ session-context-demo
+(1 row)
+
+         app
+----------------------
+ session-context-demo
+(1 row)
+
+RESET
+ app
+------
+ psql
+(1 row)
+```
+
+- `SET application_name = 'session-context-demo'` returns `SET`; afterwards `SHOW application_name` and `current_setting('application_name')` both return `session-context-demo`.
+- `RESET application_name` returns `RESET`; reading again gives `psql` (the client name), the session default.
+- `application_name` is a session-level setting: it changes only the current connection; other connections still read the default.
+
+Session variables are defined with `SET VARIABLE` and read with `getvariable()`; they are not in `pg_settings` and `current_setting()` cannot read them:
+
+```sql
+SET VARIABLE demo_var = 'hello';
+SELECT getvariable('demo_var') AS demo_var;
+SELECT getvariable('no_such_var') AS missing;
+```
+
+```text
+SET
+ demo_var
+----------
+ hello
+(1 row)
+
+ missing
+---------
+
+(1 row)
+```
+
+- After `SET VARIABLE demo_var = 'hello'`, `getvariable('demo_var')` returns `hello`; an undefined name returns an empty string without an error.
+- `getvariable` and `current_setting` are two separate namespaces: session variables and SQL settings do not mix.
+
+Reading a session variable name with `current_setting` returns `42704` because no setting has that name:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+SELECT current_setting('demo_var');
+```
+
+```text
+ERROR:  42704
+```
+
+- `current_setting('demo_var')` returns `42704`; `demo_var` is a session variable, not in the settings table, and is read with `getvariable()`.
+
+## 7. Accounts and activity views
+
+`pg_roles` lists account attributes on the instance: `rolname`, `rolcanlogin` and `rolconnlimit`; this instance has a single login account with no connection limit:
+
+```sql
+SELECT rolname, rolcanlogin, rolconnlimit FROM pg_catalog.pg_roles ORDER BY rolname;
+SELECT count_star() AS roles FROM pg_catalog.pg_roles;
+```
+
+```text
+ rolname | rolcanlogin | rolconnlimit
+---------+-------------+--------------
+ hyleon   | t           |           -1
+(1 row)
+
+ roles
+-------
+     1
+(1 row)
+```
+
+- `pg_roles` has one row, `hyleon`: `rolcanlogin` is `t` and `rolconnlimit` is `-1` (no limit); `count_star()` returns `1`.
+- The account cannot be switched with `SET ROLE`; attributes such as `rolsuper` and `rolcreatedb` are `f` in the current implementation.
+
+The activity view `pg_stat_activity` and the lock view `pg_locks` do not exist in this version; querying them returns `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT pid, usename, state, query FROM pg_catalog.pg_stat_activity;
+-- ERROR: 42P01
+SELECT * FROM pg_catalog.pg_locks;
+```
+
+```text
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- Querying `pg_stat_activity` or `pg_locks` returns `42P01` (table does not exist); this version cannot read other sessions' statements or locks from system catalogs.
+- Do not use those two views to locate connections when troubleshooting; record connection-level information with `current_connection_id()` and `current_transaction_id()` on the application side.
+
+`SHOW` covers only a small set of parameters; other setting names are resolved as object names and return `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SHOW "transaction_isolation";
+-- ERROR: 42P01
+SHOW "max_connections";
+-- ERROR: 42P01
+SHOW "pid";
+```
+
+```text
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- `SHOW "transaction_isolation"`, `SHOW "max_connections"` and `SHOW "pid"` all return `42P01`: they are neither `SHOW` parameters nor table names in this version; the double quotes only make the name match literally.
+- Supported `SHOW` parameters are in the [Configuration Index](/en/appendixes/config-index/); read arbitrary settings with `current_setting()` or `pg_settings`.
+
+Wrong function arguments return `42883` or `42804`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42883
+SELECT in_search_path('analytics');
+-- ERROR: 42804
+SELECT current_schemas('public');
+```
+
+```text
+ERROR:  42883
+ERROR:  42804
+```
+
+- `in_search_path('analytics')` passes one argument and returns `42883`; the signature requires two, `(catalog, schema)`.
+- `current_schemas('public')` passes a string and returns `42804`; it only accepts a boolean. A value that parses but has the wrong type falls under `42804`, unlike `42883` (signature mismatch).
+
+## 8. Instance time and encoding
+
+Instance start time and configuration load time are timestamps; on this instance they are equal, and both change with the start time:
+
+```sql
+SELECT pg_postmaster_start_time() IS NOT NULL AS has_start, pg_conf_load_time() IS NOT NULL AS has_load;
+SELECT pg_postmaster_start_time() = pg_conf_load_time() AS same_time;
+```
+
+```text
+ has_start | has_load
+-----------+----------
+ t         | t
+(1 row)
+
+ same_time
+-----------
+ t
+(1 row)
+```
+
+- `pg_postmaster_start_time()` and `pg_conf_load_time()` are both non-null and equal on this instance: configuration is loaded once at start.
+- Both timestamps change with the instance start time and are not fixed in the page; for “how long has the instance run” take the difference from `now()`.
+
+Database encoding and encoding names map both ways: `getdatabaseencoding()` returns `UTF8`, `pg_char_to_encoding('UTF8')` returns `6`, and `pg_encoding_to_char(6)` returns `UTF8`:
+
+```sql
+SELECT getdatabaseencoding() AS database_encoding, pg_encoding_to_char(6) AS char_6, pg_char_to_encoding('UTF8') AS oid_utf8;
+```
+
+```text
+ database_encoding | char_6 | oid_utf8
+-------------------+--------+----------
+ UTF8              | UTF8   |        6
+(1 row)
+```
+
+- `getdatabaseencoding()` returns the current database encoding `UTF8`; `pg_encoding_to_char(6)` and `pg_char_to_encoding('UTF8')` map both ways to `UTF8` and `6`.
+- The server uses UTF-8 throughout; client text is interpreted as UTF-8.
+
+`inet_server_addr()`, `inet_server_port()` and `inet_client_addr()` return empty values: this version does not resolve connection endpoints:
+
+```sql
+SELECT inet_server_addr() AS server_addr, inet_server_port() AS server_port, inet_client_addr() AS client_addr;
+```
+
+```text
+ server_addr | server_port | client_addr
+-------------+-------------+-------------
+             |             |
+(1 row)
+```
+
+- All three functions return empty values without an error; this version does not resolve network endpoints.
+- To confirm which instance you reach, read `host` and `port` from the deployment configuration, or check the ID with `current_connection_id()` on your own connection.
+
+## 9. Common errors and SQLSTATE
+
+| Operation | SQLSTATE | Cause |
+| --- | --- | --- |
+| `SET ROLE` or `SET SESSION AUTHORIZATION` | `42601` | No role switching syntax in this version |
+| `current_connection_id(1)` and other calls with arguments | `42883` | No argument overload for ID functions |
+| `current_setting('missing')` | `42704` | Unrecognized configuration parameter |
+| `current_setting('missing', true)` | `42883` | Only the single-argument signature exists |
+| `set_config(...)` function call | `42704` | No `set_config` function in this version |
+| Querying `pg_stat_activity` or `pg_locks` | `42P01` | View does not exist |
+| `SHOW transaction_isolation` and similar | `42P01` | Not a supported `SHOW` parameter |
+| `in_search_path('analytics')` | `42883` | Requires two arguments |
+| `current_schemas('public')` | `42804` | Accepts only a boolean |
+| `SET search_path = nonexistent` | `42P01` | No catalog and schema combination found |
+| Reading a table through a stale path | `42P01` | Table not in the current `search_path` |
+
+## 10. Limitations and Notes
+
+- The instance has a single login account; `current_user`, `session_user` and `current_role` all return it. Roles cannot be switched; the permission boundary rests on deployment configuration and the read-only catalog declaration.
+- The values of `current_*_id()` and `txid_current()` change with the session and execution history; the numbers in this page only show equality or increase and must not be asserted.
+- Implicit schemas in `current_schemas(true)` (`main`, `pg_catalog`) are listed as an implementation detail; do not rely on their order or repetition count.
+- Temporary tables live in `temp.main`, not on `search_path`; `pg_my_temp_schema()` returns `0`, so do not use it to detect temporary tables.
+- `SET search_path` with a nonexistent schema returns `42P01`; `SET search_path = staging` without a catalog is expanded to `<catalog>.staging`.
+- `RESET search_path` empties the value so `current_schema()` becomes `main`; `RESET ALL` does not touch `search_path`; restoring the default needs `USE`.
+- `pg_stat_activity` and `pg_locks` do not exist; `pg_backend_pid()` does not exist either (see [Multiple sessions and write visibility](/en/tutorial/concurrency-and-sessions/)).
+- `inet_server_addr()`, `inet_server_port()` and `inet_client_addr()` return empty values; read endpoints from the deployment configuration.
+
+## 11. Cleanup
+
+The page created the `analytics` database with `public.events` and `staging.items`, plus the `staging`, `archive` and `app` schemas; `tmp_items` is a temporary table that disappears when the connection ends. To clean up completely run the block below; `PURGE` is irreversible:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+RESET search_path;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+RESET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 12. Related
+
+- [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/)
+- [System information functions complete guide](/en/sql-language/guides/system-information-functions/)
+- [Schemas and objects complete guide](/en/sql-language/guides/schemas-and-objects/)
+- [Temporary objects and session-scoped working data guide](/en/sql-language/guides/temporary-objects/)
+- [Multiple sessions and write visibility](/en/tutorial/concurrency-and-sessions/)
+- [Connection and session lifecycle](/en/tutorial/session-lifecycle/)
+- [Function index](/en/appendixes/function-index/)
+- [Error codes](/en/appendixes/errors/)

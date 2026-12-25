@@ -1,0 +1,813 @@
+---
+title: 导入与导出完整指南
+description: 用 COPY、psql 的 \copy 与整库导出导入搬数据的完整操作指南。
+sidebar:
+  order: 7
+---
+> 本页是完整操作指南；先完成快速开始 [导入与导出](/tutorial/import-and-export/)，再按需查阅格式选项、批量重试、整库导出与检查表。
+
+## 本章范围
+
+本页把文件里的数据导入表，把表或查询结果导出成文件。覆盖三条路径：服务端读写文件、客户端流式传输、整库导出导入。示例都在 `analytics` 库的 `public` schema 下执行；每个示例块开头先 `USE analytics;` 再写语句，块与块之间不依赖上一条连接的当前库，错误显示统一成 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+```
+
+```text
+ ok
+----
+(0 rows)
+```
+
+`CREATE DATABASE` 返回单行 `ok` 结果集；`USE` 只打印 `SET` 命令标签。整页在全新实例上顺序执行，重跑前先清理 `/tmp/hyleon-example/` 下的示例文件与对象，避免 `42P07` 之类的旧对象冲突。
+
+## 搬运方式
+
+| 方式 | 数据经过哪里 | 适用场景 |
+| --- | --- | --- |
+| `COPY ... FROM '<path>'` | 服务端文件或对象存储 | 文件在服务端、数据量大、不需要落地到客户端 |
+| `COPY ... FROM STDIN` | 客户端连接 | 数据在客户端机器、用 psql 脚本导入 |
+| `COPY ... TO '<path>'` | 服务端文件或对象存储 | 导出给下游作业读取 |
+| `COPY ... TO STDOUT` | 客户端连接 | 导出到本机文件或直接转给管道 |
+| `EXPORT DATABASE` / `IMPORT DATABASE` | 服务端目录 | 整库备份与迁移 |
+
+服务端路径按服务端文件系统解析，与客户端所在机器无关。要给本机文件用 psql 的 `\copy`，它把文件读写留在客户端，再通过连接传输。
+
+## 导入 CSV（实测）
+
+在 `analytics.public` 下建目标表，表结构必须与文件列一致。示例输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；每个块自带 `USE analytics;`，输出开头对应一个 `SET` 标签。
+
+先在专用示例表 `import_events` 上准备两行数据，再用 `COPY (SELECT ...) TO` 把它们写成服务端文件 `/tmp/hyleon-example/import-events.csv`（表头加两行）：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE analytics.public.import_events (id BIGINT, kind VARCHAR, event_date DATE);
+```
+
+```text
+SET
+CREATE TABLE
+```
+
+```sql
+USE analytics;
+INSERT INTO public.import_events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```sql
+USE analytics;
+COPY (SELECT id, kind, event_date FROM public.import_events ORDER BY id) TO '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+```
+
+文件内容：
+
+```csv
+id,kind,event_date
+1,login,2026-01-01
+2,logout,2026-01-02
+```
+
+服务端路径必须是服务端可写的绝对路径；父目录必须已存在，`COPY ... TO` 不会创建父目录（缺目录时报 `58P01`）。本页的示例目录是 `/tmp/hyleon-example/`。
+
+文件在服务端时，直接读文件。`HEADER true` 表示跳过表头；文件路径读入时返回 `Count` 结果表：
+
+```sql
+USE analytics;
+COPY public.import_events (id, kind, event_date)
+FROM '/tmp/hyleon-example/import-events.csv'
+WITH (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+```
+
+文件在客户端时，用 `STDIN` 接收标准输入。用 psql 执行时，在语句后跟数据行，以单独一行 `\.` 结束；`STDIN` 输入返回 `COPY N` 命令标签，不返回 `Count` 表。实测 `HEADER true` 会把 `STDIN` 输入的第一行当表头跳过，所以数据行前要先写一行表头：
+
+```sql
+USE analytics;
+COPY public.import_events (id, kind, event_date)
+FROM STDIN
+WITH (FORMAT csv, HEADER true);
+id,kind,event_date
+3,query,2026-01-03
+4,error,2026-01-04
+\.
+```
+
+```text
+SET
+COPY 2
+```
+
+导入完成后核对行数，确认分隔符和表头都按预期解析：
+
+```sql
+USE analytics;
+SELECT count(*) FROM public.import_events;
+```
+
+```text
+SET
+ count_star()
+--------------
+            6
+(1 row)
+```
+
+- 服务端文件路径与客户端无关；客户端文件用 `STDIN` 或 psql 的 `\copy`。
+- 准备阶段写入 2 行，文件导入 2 行，`STDIN` 导入 2 行，核对查询返回 6；列数与类型不匹配时先读进中间表再转换。
+- `STDIN` 输入不带表头行时用 `HEADER false`，否则第一行数据会被当表头丢掉。
+
+## 列清单与列顺序（实测）
+
+`COPY table (col, ...) FROM` 把列清单里的列按顺序映射到文件字段；文件字段数与清单列数必须一致。文件只有两列、目标表有三列时，列清单只给两列会报 `22P02`，多出的字段也要按列顺序写进清单：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.import_full (id BIGINT, kind VARCHAR, event_date DATE);
+COPY public.import_full (id, kind, event_date) FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+SELECT id, kind, event_date FROM public.import_full ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+ id |  kind  | event_date
+----+--------+------------
+  1 | login  | 2026-01-01
+  2 | logout | 2026-01-02
+(2 rows)
+```
+
+列清单少于文件字段数时报 `22P02`，不会静默忽略多出的字段：
+
+```sql
+USE analytics;
+COPY public.import_full (id, kind) FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+-- ERROR: 22P02
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+列清单里的列名不存在时返回 `42804`，不是 `42703`：
+
+```sql
+USE analytics;
+COPY public.import_full (id, nosuchcol) FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+-- ERROR: 42804
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- 列清单只在 `COPY table ... FROM <file | STDIN>` 上生效；`COPY (SELECT ...)` 的列由查询决定，写列清单报 `42601`。
+- 文件字段数少于清单列数时返回 `22P02`；文件字段数多于清单列数时同样报 `22P02`。
+
+## 批量写入
+
+- `COPY ... FROM` 输出可能是 `Count` 结果表，也可能是 `COPY N` 标签，取决于输入方式，按实际输出记录。
+
+## 导出查询结果（实测）
+
+只导出需要的列时，把查询写在 `COPY` 里，避免先建中间表：
+
+```sql
+USE analytics;
+COPY (
+  SELECT id, kind, event_date
+  FROM analytics.public.import_events
+  ORDER BY id
+)
+TO '/tmp/hyleon-example/export-events.csv'
+(FORMAT csv, HEADER true);
+```
+
+```text
+SET
+ Count
+-------
+     6
+(1 row)
+```
+
+导出的 `/tmp/hyleon-example/export-events.csv` 内容：
+
+```csv
+id,kind,event_date
+1,login,2026-01-01
+1,login,2026-01-01
+2,logout,2026-01-02
+2,logout,2026-01-02
+3,query,2026-01-03
+4,error,2026-01-04
+```
+
+导出到客户端用 `STDOUT`，再用 psql 的 `\copy` 写到本机文件。导出到服务端文件前先确认父目录存在，否则 `COPY ... TO` 找不到目录或文件。导出到对象存储时，把路径写成对象存储前缀，例如 `s3://lakehouse/exports/events.csv`；访问凭据在服务端配置，不写在 SQL 里。
+
+演示表 `copy_demo` 的准备与两种 `STDOUT` 格式：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE analytics.public.copy_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.copy_demo VALUES (1, 'alpha'), (2, 'beta');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+**导出为 CSV（带表头）**
+
+```sql
+USE analytics;
+COPY (SELECT id, label FROM analytics.public.copy_demo ORDER BY id) TO STDOUT (FORMAT csv, HEADER);
+```
+
+```text
+SET
+id,label
+1,alpha
+2,beta
+```
+
+**导出为管道分隔**
+
+```sql
+USE analytics;
+COPY (SELECT id, label FROM analytics.public.copy_demo ORDER BY id) TO STDOUT (FORMAT csv, HEADER false, DELIMITER '|');
+```
+
+```text
+SET
+1|alpha
+2|beta
+```
+
+## 导出形态（实测）
+
+`COPY ... TO STDOUT` 把结果写到客户端连接，不返回 `Count` 表，内容按选项直接输出。下面一次展示 CSV 与 `text` 两种格式，以及 NULL 的默认与显式表示：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.nullable_t;
+CREATE TABLE public.nullable_t (id BIGINT, note VARCHAR);
+INSERT INTO public.nullable_t VALUES (1, 'a'), (2, NULL);
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```sql
+USE analytics;
+COPY public.nullable_t TO STDOUT (FORMAT csv, HEADER true);
+COPY public.nullable_t TO STDOUT (FORMAT csv, HEADER true, NULL 'NULL');
+```
+
+```text
+SET
+id,note
+1,a
+2,
+id,note
+1,a
+2,NULL
+```
+
+`FORMAT text` 的输出行用制表符分隔，所以这里只描述不展示输出块：每行用制表符分隔列，NULL 默认写 `\N`，没有表头。上面数据的输出第一行是 `1` 与 `a`、第二行是 `2` 与 `\N`，列之间是制表符。
+
+- CSV 的默认 NULL 表示是空串；指定 `NULL 'NULL'` 后按该文本输出。`text` 默认用制表符分隔，NULL 默认写 `\N`。
+- CSV 写出时，含分隔符或引号的字段会加引号，字段内的引号按 `ESCAPE` 加倍；`QUOTE` 与 `ESCAPE` 只要改了一个，要确认另一个不与数据冲突。
+
+## 带表头的文件与 NULL 约定（实测）
+
+`COPY ... FROM STDIN` 时，`HEADER true` 跳过第一行；数据行前不写表头行时第一行数据会被跳过。NULL 的文本表示必须和 `NULL` 选项或默认表示一致：
+
+```sql
+USE analytics;
+COPY public.nullable_t FROM STDIN (FORMAT csv, HEADER true);
+id,note
+3,gamma
+4,
+\.
+SELECT count(*) FROM public.nullable_t;
+```
+
+```text
+SET
+COPY 2
+ count_star()
+--------------
+            4
+(1 row)
+```
+
+- 上面 `note` 一列的空字段按 CSV 默认 NULL 表示存成 NULL 值；如果用 `NULL 'NULL'` 选项，写 `NULL` 才会得到 NULL 值。
+- 文件带表头时 `HEADER true` 跳过首行；不带表头的文件写 `HEADER false`，把首行当数据读入。
+
+## 事务中的 COPY（实测）
+
+`COPY ... TO STDOUT` 可以在事务块里执行，输出顺序与语句顺序一致：
+
+```sql
+USE analytics;
+BEGIN;
+COPY (SELECT id, label FROM public.copy_demo ORDER BY id) TO STDOUT (FORMAT csv, HEADER true);
+COMMIT;
+```
+
+```text
+SET
+BEGIN
+id,label
+1,alpha
+2,beta
+COMMIT
+```
+
+`COPY ... TO STDOUT` 不能直接跟 `WHERE` 子句，要过滤就写在 `(SELECT ...)` 里：
+
+```sql
+USE analytics;
+COPY (SELECT id, label FROM public.copy_demo ORDER BY id) TO STDOUT (FORMAT csv, HEADER true) WHERE id = 1;
+-- ERROR: 42601
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+- 只读 catalog 上的 `COPY ... TO STDOUT` 仍然可读；`COPY ... FROM` 写入只读 catalog 报 `25006`。
+- 只读会话与只读事务里方向决定是否放行：`COPY ... TO STDOUT` 可读；`COPY ... FROM` 与文件方向 `COPY ... TO '<path>'` 都返回 `25006`，目标文件不创建也不改写。只读 catalog 只拒绝替表写数据的 `COPY ... FROM`，文件方向 `COPY ... TO '<path>'` 不受它限制。
+- 事务里的 `COPY ... FROM` 失败时回滚该 COPY 语句，按正常事务错误处理。
+
+## 格式选项
+
+`CSV`、`text` 与 `binary` 三种格式都支持，选项写在括号里，名字与值之间不写等号：
+
+| 选项 | 说明 |
+| --- | --- |
+| `FORMAT csv` | 跨工具交换用 CSV；默认格式 |
+| `FORMAT text` | 制表符分隔文本；默认分隔符是制表符，NULL 默认写 `\N` |
+| `FORMAT binary` | 同版本服务端之间迁移用；要求列顺序与类型一致 |
+| `HEADER` | 读写表头；用于 CSV 与 `text`；`HEADER` 不带值时等同 `HEADER true`；写成布尔值以外的取值报 `22023` |
+| `DELIMITER` | 列分隔符，必须是一个单字节字符；CSV 默认逗号，text 默认制表符；不能是换行或回车（`22023`） |
+| `QUOTE` / `ESCAPE` | 引号与转义字符；只用于 CSV；不能是换行或回车（`22023`），不能与 `DELIMITER` 相同（`22023`）；配 `text` 报 `0A000` |
+| `NULL` | NULL 的文本表示；CSV 默认空串，text 默认 `\N`；不能含分隔符、引号、换行或回车（`22023`） |
+| `ENCODING` | 只接受 `UTF8` / `UTF-8`，其他值报 `0A000`；`STDOUT` 方向同样校验（实测写 `latin1` 报 `0A000`） |
+
+选项名与格式名大小写不敏感，`FORMAT CSV` 与 `FORMAT csv` 等价；值可以写成裸词或单引号字面量，含转义字符用扩展字符串（如 `DELIMITER E'\t'`）。
+
+`binary` 不接受 `DELIMITER`、`NULL`（`42601`）与 `HEADER`、`QUOTE`、`ESCAPE`（`0A000`）。`text` 不接受 `QUOTE`、`ESCAPE`（`0A000`），也不能写服务端文件（文件方向报 `42883`）。`FORCE_NULL`、`FORCE_NOT_NULL`、`FREEZE`、`OIDS` 都不支持，写进选项报 `0A000` 或 `42601`。跨版本或跨工具迁移用 `csv`。
+
+| 写法 | 结果 |
+| --- | --- |
+| `(FORMAT csv, HEADER)` | 表头打开，等同 `HEADER true` |
+| `(FORMAT csv, HEADER maybe)` | `22023` |
+| `(FORMAT csv, DELIMITER E'\n')`、`(FORMAT csv, QUOTE E'\n')`、`(FORMAT csv, ESCAPE E'\r')` | 分隔符、引号、转义不能是换行或回车，`22023` |
+| `(FORMAT csv, DELIMITER ',', QUOTE ',')` | 分隔符与引号相同，`22023` |
+| `(FORMAT csv, NULL ',')`、`(FORMAT csv, NULL '"')`、`(FORMAT csv, NULL E'\n')` | NULL 串含分隔符、引号或换行，`22023` |
+| `(FORMAT csv, DELIMITER '..')`、`(FORMAT csv, QUOTE 'ab')`、`(FORMAT csv, ESCAPE 'ab')` | 不是单个字符，`0A000` |
+| `(FORMAT binary, HEADER true)`、`(FORMAT binary, QUOTE '"')` | `0A000` |
+| `(FORMAT binary, DELIMITER ',')`、`(FORMAT binary, NULL '')` | `42601` |
+| `(FORMAT text, QUOTE 'x')`、`(FORMAT text, ESCAPE 'x')` | `0A000` |
+| `(FORMAT csv, ENCODING 'latin1')` | `0A000`，只支持 UTF8 |
+| `(FORMAT jsonl)` | `22023`，格式名不受支持 |
+| `(FORMAT csv, FOO true)`、`(FORMAT csv, FORMAT csv)` | 未知选项名或重复选项，`42601` |
+| `(FORMAT csv, FREEZE true)` | 明确不支持的选项，`0A000` |
+
+- 上表的 SQLSTATE 是 `STDOUT` / `STDIN` 方向的实测值：选项值在搬运数据前校验。写服务端文件的 CSV 与默认文本格式走另一条路径，同样的选项值不会报同样的码（非法 `DELIMITER` 照常写出、未知格式名写成 JSON 行、`QUOTE`/`ESCAPE` 多字符报 `22P02`、冲突组合报 `42804`），写服务端文件时先按这里的规则确定选项并抽查文件内容。完整差异表见 [COPY](/sql-language/other-statements/copy/) 第 8 节。
+
+- `COPY ... FROM` 与 `INSERT` 走同一条写入路径，约束与严格模式行为一致；开启严格唯一模式后，未声明 `ON CONFLICT` 的写入会被拒绝；导入前先确认冲突处理方式。
+
+## 错误分支
+
+下面按实际 SQLSTATE 列出常见失败；错误输出用 `\set VERBOSITY sqlstate` 捕获，只保留 `ERROR:  <SQLSTATE>`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY public.import_events FROM '/tmp/hyleon-example/no-such-file.csv' (FORMAT csv);
+-- ERROR: 58030
+COPY public.no_such_table FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+-- ERROR: 42P01
+COPY public.import_events (id, nosuchcol) FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+-- ERROR: 42804
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  42P01
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY public.import_events FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true, DELIMITER '||');
+-- ERROR: 22P02
+COPY (SELECT id, kind FROM public.import_events) TO '/tmp/hyleon-example/export.bin' (FORMAT binary, HEADER true);
+-- ERROR: 0A000
+COPY (SELECT id, kind FROM public.import_events) TO '/tmp/hyleon-example/export.txt' (FORMAT text, QUOTE '"');
+-- ERROR: 42883
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  0A000
+ERROR:  42883
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY public.import_events FROM STDIN (FORMAT text, FORCE_NULL (id));
+-- ERROR: 42601
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT id, kind FROM public.import_events) TO STDOUT (FORMAT csv, ENCODING 'latin1');
+-- ERROR: 0A000
+COPY (SELECT id, kind FROM public.import_events) TO PROGRAM 'cat';
+-- ERROR: 0A000
+COPY (SELECT id, kind FROM public.import_events) TO '/tmp/hyleon-example/missing-dir/export.csv' (FORMAT csv);
+-- ERROR: 58P01
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  58P01
+```
+
+- `58030` 是服务端读写路径失败（文件不存在或目录不可写）；`58P01` 是目标目录不存在。两条都以实测为准，重试前先确认路径。
+- `FORMAT binary` 读入不匹配 CSV 文件时报 `22P04`；二进制文件只在同版本、列顺序一致时可靠。
+
+## 整库搬运（实测）
+
+`EXPORT DATABASE` 把一个数据库导出到服务端目录，`IMPORT DATABASE` 从该目录导入。目录必须服务端可读可写，导入的目录必须由 `EXPORT DATABASE` 生成。
+
+```sql
+EXPORT DATABASE analytics TO '/tmp/hyleon-example/analytics-export';
+```
+
+```text
+ Success
+---------
+(0 rows)
+```
+
+导出目录包含 `schema.sql`、`load.sql` 与每张表的 CSV 文件；本页示例执行完后目录里的文件如下（`public_events.csv` 之前已由演示表 `events` 写入）：
+
+```text
+load.sql
+public_copy_demo.csv
+public_events.csv
+public_import_events.csv
+schema.sql
+```
+
+`public_import_events.csv` 的开头：
+
+```csv
+id,kind,event_date
+1,login,2026-01-01
+2,logout,2026-01-02
+```
+
+### 把导出目录导入到新库
+
+`IMPORT DATABASE` 读导出目录里的 `schema.sql` 与 `load.sql`，在目标库里按原名建 schema、表并导入数据；连接保持可用。示例先清掉同名目标库，再在空库上导入刚导出的目录并核对行数：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_import;
+PURGE DATABASE IF EXISTS analytics_import;
+CREATE DATABASE analytics_import LOCATION '/tmp/hyleon-example/analytics-import';
+USE analytics_import;
+IMPORT DATABASE '/tmp/hyleon-example/analytics-export';
+SELECT count(*) AS rows FROM public.import_events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Success
+---------
+(0 rows)
+
+ rows
+------
+    2
+(1 row)
+```
+
+- `IMPORT DATABASE` 返回单行 `Success` 结果集，不是命令标签；导入完成后在当前库查表即可看到数据。
+- 目标库的 `public` schema 由导入目录的 `schema.sql` 创建；导出目录必须对服务端可读，缺目录或缺 `schema.sql` 报 `58P01`。
+- 导入前确认目标库为空：导入按原名建对象，同名对象已存在时下一条的 `42P07` 会挡在前面。
+
+### 目标库里已有同名对象
+
+目标库已经存在同名 schema 或表时不再覆盖，返回 `42P07`；已在 `analytics_import` 上导入过一次后再导入同一目录：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_import;
+-- ERROR: 42P07
+IMPORT DATABASE '/tmp/hyleon-example/analytics-export';
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+- 要重新导入时换一个空库（先 `DROP DATABASE` 与 `PURGE DATABASE`），或按导出目录里的 `schema.sql` 建对象后用 `COPY ... FROM` 回灌对应 CSV。
+- 导入失败不关连接；后续查询与回滚照常可用。
+
+整库导出适合备份和跨实例迁移。只想搬一张表或一批查询结果时，用 `COPY`，不要导出整库。
+
+## 重试
+
+- 大批量导入按批次提交，单批失败只重试该批。并发导入会占用连接与写入资源，留意 `max_connections` 与批次大小。
+
+## 常见失败
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `42P01` | 目标表不存在 | 先建表，或核对 `search_path` |
+| 路径打不开或没有写权限 | 服务端无法读写该路径 | 换服务端可写路径，或在服务端配置存储 |
+| 对象存储路径报错 | 部署没有该前缀的凭据 | 在服务端补存储配置 |
+| 读文件时列数或类型不匹配 | 表定义与文件内容不一致 | 建同形状的表，或先读进中间表再转换 |
+| 二进制文件读入失败 | `binary` 只在同版本服务端之间稳定 | 迁移改用 `csv` |
+| 导入后行数不符 | 表头未跳过、分隔符错误或空行 | 核对 `HEADER`、`DELIMITER` 与文件内容 |
+| `STDIN` 提前结束 | 缺少单独一行 `\.` | 补结束标记并重试 |
+| 导入到只读 catalog | 只读实例拒绝写入 | 换可写实例或 catalog |
+| 路径被服务端忽略 | 用了客户端路径而非服务端路径 | 用 `\copy` 或 `STDIN` |
+| 普通写入未去重 | 只声明 UNIQUE 或无约束的表普通写入不去重 | 开严格模式或声明 `ON CONFLICT` |
+
+## 错误码
+
+| SQLSTATE 或现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| `42P01` / `42703` | 目标表或 schema 不存在 / 列名不存在 | 先建表并核对 schema / 核对列清单与表头 |
+| `42601` | `COPY` 语法或选项错误 | 对照语句页与选项表 |
+| `22P02` / `22023` | 文本转列类型失败 / 参数值非法；列数不符或编码异常也归 `22P02` | 清洗或先读进文本中间表 / 核对分隔符、引号、编码与 NULL 表示 |
+| `0A000` | 选项与 `binary` 冲突 | 去掉不兼容选项或用 `csv` |
+| `58030` | 读文件或写结果时 IO 失败 | 查路径、权限与存储 |
+| `57014` / `53300` | 导入导出耗时被客户端取消 / 连接数打满 | 分批或检查取消 / 限制并发导入任务 |
+| `25006` | 只读 catalog 写入、只读会话或只读事务里的复制入与文件方向导出被拒 | 换可写实例；只读边界内用 `COPY ... TO STDOUT` 导出 |
+| 依赖对象 | 删除视图引用的表后，视图查询报 `42P01`；删除本身不报依赖错误 | 先删视图再删表，或重建被删对象 |
+| `IMPORT DATABASE` 报 `42P07` | 目标库已有同名 schema 或表 | 换空库导入，或按 `schema.sql` 建对象后用 `COPY` 回灌 |
+| 文件路径错误 | 服务端路径不存在或不可写 | 换服务端可写路径 |
+
+## 文件路径检查
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 路径归属 | 服务端路径与客户端路径区分明确 |
+| 目录权限 | 服务端可读，导出目录可写 |
+| 文件存在 | 导入前确认文件与大小 |
+| 字符编码 | 与数据内容一致 |
+| 分隔符 | 与 `DELIMITER` 一致 |
+| 表头 | `HEADER true` 与文件首行匹配 |
+| 引号与转义 | 含分隔符字段已正确引用 |
+| NULL 表示 | 与 `NULL` 选项一致 |
+| 列数与类型 | 与目标表定义匹配 |
+| 空文件或空行 | 有明确处理策略 |
+| 对象存储凭据 | 部署已配置前缀访问 |
+| 导出目录可写 | 服务端有写权限 |
+| 整库导出文件 | `schema.sql` 与 CSV 存在 |
+| 临时文件清理 | 示例目录可清理 |
+
+## COPY 任务组合
+
+| 任务 | 命令组合 | 注意 |
+| --- | --- | --- |
+| 从服务端 CSV 导入 | CREATE TABLE + COPY FROM 'path' | 服务端路径与 HEADER |
+| 从客户端流导入 | COPY FROM STDIN + 数据 + `\.` | psql 结束标记 |
+| 从本机文件导入 | psql `\copy FROM` | 客户端路径 |
+| 导出查询结果到服务端 | COPY (SELECT) TO 'path' | 只导出需要的列 |
+| 导出到客户端 | COPY TO STDOUT 或 `\copy TO` | 管道与本地文件 |
+| 导出为 CSV | FORMAT csv + HEADER | 跨工具交换 |
+| 导出为管道分隔 | DELIMITER '|' | 表头可选 |
+| 导入二进制 | FORMAT binary | 同版本且列顺序一致 |
+| 整库备份 | EXPORT DATABASE | 服务端目录 |
+| 整库恢复 | `IMPORT DATABASE` 导入到空库 | 同名对象报 `42P07`，换空库或按 schema.sql + COPY 回灌 |
+| 导入后校验 | SELECT count(*) | 行数与抽样 |
+| 批量写入 | 分批 COPY 或 INSERT | 冲突处理与提交粒度 |
+| 只读对象导入 | 只在可写 catalog 执行 | 25006 处理 |
+| 导出目录检查 | ls 导出目录 | schema.sql/load.sql/CSV |
+
+## 导入导出检查清单
+
+检查清单：明确文件在服务端还是客户端，选择路径或 `\copy`；先建目标表并核对列顺序与类型；服务端文件确认可读权限与存在性；CSV 有表头时显式 `HEADER true`；非逗号分隔时显式 `DELIMITER`；`STDIN` 数据后包含单独一行 `\.`；校验行数、列值与抽样结果；导出查询带 `ORDER BY` 保证输出确定；导出路径使用服务端可写目录；对象存储凭据在部署配置，不写进 SQL；`binary` 仅用于同版本且列一致场景；整库导出后检查导出目录文件齐全；导入前确认目标库为空（同名对象报 `42P07`），并准备 `schema.sql` + `COPY` 回灌脚本；完成后清理临时文件与示例表。
+
+## 导入导出演练
+
+| 步骤 | 操作 | 通过标准 |
+| --- | --- | --- |
+| 1 确认数据位置 | 明确文件在服务端还是客户端 | 路径归属清楚 |
+| 2 确认文件权限 | 服务端可读、导出目录可写 | 权限检查通过 |
+| 3 准备目标表 | 列顺序、类型与文件一致 | DESCRIBE 核对通过 |
+| 4 准备导出查询 | 查询带 ORDER BY | 输出顺序确定 |
+| 5 选择格式 | 跨工具用 csv，同版本二进制可用 binary | 格式与选项匹配 |
+| 6 设置表头 | 有表头时 HEADER true | 首行不被当数据 |
+| 7 设置分隔符 | 非逗号时 DELIMITER | 列解析正确 |
+| 8 设置 NULL | 与服务端约定一致 | 空值可还原 |
+| 9 客户端文件 | 使用 psql 反斜杠 copy | 文件在客户端读写 |
+| 10 服务端文件 | 使用 COPY FROM 路径 | 服务端解析路径 |
+| 11 流式输入 | COPY FROM STDIN 加结束标记 | 输入完整 |
+| 12 流式输出 | COPY TO STDOUT 重定向 | 输出可读 |
+| 13 对象存储路径 | 使用部署配置的前缀 | 凭据不写入 SQL |
+| 14 对象存储导出 | 确认服务端可写 | 结果文件存在 |
+| 15 小样本导入 | 先导入少量行 | 列数与类型正确 |
+| 16 行数校验 | count(*) 与预期一致 | 行数匹配 |
+| 17 抽样校验 | 按 ORDER BY 抽样 | 值符合预期 |
+| 18 空值校验 | IS NULL 与 NULL 选项一致 | 空值数量一致 |
+| 19 导出结果校验 | 重新读入或检查文件 | 内容与查询一致 |
+| 20 整库导出 | EXPORT DATABASE 到服务端目录 | schema.sql、load.sql 与 CSV 齐全 |
+| 21 整库回灌准备 | 确认目标库为空或准备 schema.sql + COPY 脚本 | 同名对象的 42P07 有处理方案 |
+| 22 整库回灌执行 | 按 schema.sql 建对象后 COPY | 对象与数据恢复 |
+| 23 批量提交 | 按批次导入 | 单批失败只重试该批 |
+| 24 失败样例 | 截取失败批次 | 可单独重放 |
+| 25 冲突检查 | 确认 ON CONFLICT 或严格模式 | 冲突策略明确 |
+| 26 并发核对 | 检查连接数与批次大小 | 不触发连接上限 |
+| 27 只读检查 | 确认 catalog 可写 | 不向只读库导入 |
+| 28 错误分支 | 按 SQLSTATE 分支 | 不按消息文本匹配 |
+| 29 记录模板 | 记录路径、选项、行数与 SQLSTATE | 字段完整 |
+| 30 清理临时文件 | 删除示例目录临时文件 | 无残留 |
+
+## 故障场景
+
+| 故障场景 | 先查 | 处理 |
+| --- | --- | --- |
+| 服务端找不到文件 | 路径是否客户端路径 | 改用反斜杠 copy 或 STDIN |
+| 导入行数为 0 | 表头、路径与文件内容 | 修正 HEADER 或替换文件 |
+| 列数不匹配 | 表定义与文件列 | 补列或重写文件 |
+| 类型转换失败 | 列类型与数据格式 | 清洗数据或先导入文本中间表 |
+| 字符编码异常 | 文件编码与数据库编码 | 转换文件编码 |
+| 引号或转义错误 | QUOTE/ESCAPE 与内容 | 统一引号与转义规则 |
+| NULL 值异常 | NULL 选项与文件表示 | 约定 NULL 文本并核对 |
+| STDIN 提前结束 | 结束标记是否缺失 | 补独立一行结束标记 |
+| 导入被取消 | 客户端取消或耗时过长 | 分批并检查取消设置 |
+| 连接数打满 | 并发导入连接数 | 限制并发、复用连接 |
+| 只读 catalog 拒绝 | catalog ownership | 换可写实例或 catalog |
+| binary 读入失败 | 版本与列顺序 | 改用 csv 并核对批量样本 |
+| binary 带不兼容选项 | 选项与格式冲突 | 去掉 HEADER/QUOTE/ESCAPE |
+| 导入后统计不准 | 是否刷新统计 | 执行 ANALYZE TABLE |
+| 导出路径不可写 | 服务端目录权限 | 改可写目录或配置 |
+| 对象存储路径报错 | 部署前缀与凭据 | 补存储配置 |
+| 导出结果顺序变化 | 查询缺少 ORDER BY | 补排序后重试 |
+| 整库导入失败 | 服务端错误与断连 | 用 schema.sql 与 COPY 回灌 |
+| 整库导出文件不全 | 导出目录检查 | 确认导出成功并重新导出 |
+| 约束冲突 | 严格模式与冲突策略 | 声明 ON CONFLICT 或调整数据 |
+| 写入行数与预期不符 | 批次与去重 | 核对批次、核对唯一性 |
+| 导出被截断 | 管道或输出缓冲 | 改大缓冲或分片导出 |
+| 临时目录占用 | 导出目录与临时文件 | 清理后重新导出 |
+| 客户端路径被忽略 | 路径归属 | 改服务端路径或 psql 反斜杠 copy |
+
+## 参数核对
+
+| 参数或场景 | 建议 | 检查方式 |
+| --- | --- | --- |
+| CSV 交换 | 跨工具用 CSV | 小样本回读 |
+| binary 迁移 | 仅同版本、列顺序一致 | 同版本回读 |
+| HEADER | 有表头显式打开 | 首行不进入数据 |
+| DELIMITER | 与文件一致 | 列数核对 |
+| QUOTE/ESCAPE | 含分隔符字段正确引用 | 抽样检查 |
+| NULL | 统一文本表示 | 空值计数核对 |
+| 编码 | 与数据一致 | 回读检查 |
+| 大文件 | 按批次提交 | 单批失败重试 |
+| 并发导入 | 限制并发数 | 观察连接数与错误率 |
+| 对象存储 | 凭据放部署配置 | 路径前缀核对 |
+| 导出格式 | 下游可读格式 | 下游消费测试 |
+| 批量大小 | 按内存与超时调整 | 吞吐与失败率 |
+| 导出查询列 | 只选需要的列 | 结果大小核对 |
+| 临时空间 | 预留导出目录空间 | 目录容量检查 |
+
+- 演练前保存配置与目标表清单；每步记录路径、选项、行数与 SQLSTATE。
+- 服务端路径与客户端路径严格区分；导出查询带 ORDER BY，导出文件回读验证。
+- binary 只用于同版本且列顺序一致；跨版本迁移统一用 CSV。
+- 整库导出后核对 schema.sql、load.sql 与每表 CSV；整库回灌用 schema.sql 与 COPY 脚本。
+- 批量导入按批提交并限制并发；失败只重试失败批次，不重放全部。
+- 导入后刷新统计并抽样核对，错误按 SQLSTATE 分支记录。
+- 只读 catalog、对象存储凭据与服务端权限在演练前确认。
+- 临时文件与测试对象在演练结束后清理。
+
+## 批量重试检查单
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 批量大小 | 按内存、超时与吞吐确定 |
+| 批次标识 | 每批可单独定位与重放 |
+| 失败隔离 | 只重试失败批次 |
+| 幂等策略 | 重复执行不产生意外重复 |
+| 冲突策略 | ON CONFLICT 或严格模式明确 |
+| 连接并发 | 低于 max_connections |
+| 提交粒度 | 每批提交并记录行数 |
+| 文件完整性 | 导入前确认文件大小与编码 |
+| 表头处理 | HEADER 与首行匹配 |
+| 分隔符 | DELIMITER 与文件一致 |
+| 空值表示 | NULL 选项统一 |
+| 类型转换 | 文本中间表或清洗后导入 |
+| 行数核对 | 导入前后 count(*) 可对比 |
+| 抽样核对 | ORDER BY 抽样一致 |
+| 统计刷新 | 导入后 ANALYZE TABLE |
+| 空间核对 | 导入后检查空间与旧版本 |
+| 导出验证 | 导出文件回读一致 |
+| 权限核对 | 服务端目录可读可写 |
+| 凭据位置 | 对象存储凭据在部署配置 |
+| 清理 | 临时文件与中间表已清理 |
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么服务端找不到文件 / 为什么导入行数为 0 | 文件在客户端，用 `\copy` 或 `STDIN` / 表头未跳过、路径为空或文件无数据 |
+| 为什么导入报列数不匹配 / COPY FROM 为什么输出 Count 表 | 表定义与文件列数或顺序不一致 / 输入方式与服务端路径影响输出形态 |
+| 怎么从客户端导入 / 怎么导出到本机 | 用 COPY FROM STDIN 或 psql `\copy` / 用 COPY TO STDOUT 重定向或 `\copy TO` |
+| 能导出部分列吗 / 对象存储路径怎么写 | 用 COPY (SELECT ...) 避免中间表 / 用部署支持的对象存储前缀，凭据在服务端 |
+| binary 能跨版本吗 / IMPORT DATABASE 能恢复吗 | 不建议，迁移改用 csv / 能，导入到空库；同名对象存在时报 42P07，用 schema.sql + COPY 回灌 |
+| 整库导出包含什么 / 导入后怎么核对 | schema.sql、load.sql 与每张表 CSV / count(*) 与抽样查询 |
+| 遇到约束冲突怎么办 / 导出文件在哪 | 检查严格模式与 ON CONFLICT / 服务端指定目录或客户端 STDOUT |
+
+## 相关
+
+- [COPY](/sql-language/other-statements/copy/)
+- [COPY 与批量导入](/clients/copy-bulk-load/)
+- [使用对象存储](/tutorial/object-storage/)
+- [psql](/clients/psql/)
+- [错误码](/appendixes/errors/)

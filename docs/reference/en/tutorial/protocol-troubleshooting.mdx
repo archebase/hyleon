@@ -1,0 +1,738 @@
+---
+title: Connection protocol troubleshooting
+description: "Quick start: troubleshoot connections, queries, transactions, COPY, cancellation and error fields by protocol stage, and check each step against measured output."
+sidebar:
+  order: 53
+---
+
+## Scope
+
+After [Client integration](/en/tutorial/client-integration/), practise connection protocol troubleshooting: connections and auth, session checks, session parameter switching, the simple and extended query protocols, transaction states, prepared statements, COPY, error SQLSTATEs and driver adaptations. See [Connections and protocol](/en/clients/wire-protocol/) and [Connections and auth](/en/internals/wire-layer/) for the complete reference, and [Drivers](/en/clients/drivers/) for driver usage.
+
+Every SQL example runs in the `analytics` catalog under schema `public`. Section 1 creates the database and table; outputs in the later sections are captured with `psql -X -P pager=off` and trailing spaces stripped, and blocks marked `-- ERROR:` start with `\set VERBOSITY sqlstate`. Connection error output comes from a local isolated instance, with the address and port written as `<host>` and `5432`; use the values from your own startup log.
+
+## 1. Prepare the example database
+
+Create `analytics` and a two-row `events` baseline before troubleshooting; this block can be rerun, and the later examples read the same table:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+SELECT id, kind, event_date FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind  | event_date
+----+--------+------------
+  1 | login  | 2026-01-01
+  2 | logout | 2026-01-02
+(2 rows)
+```
+
+- `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` return an `ok` result set; `USE` prints `SET` in psql; `CREATE TABLE` is a command tag; `INSERT` returns a `Count` result set and the `INSERT 0 2` tag.
+- Dropping and recreating clears leftovers from a previous run, so the page can be rerun; example objects live under `/tmp/hyleon-example/analytics`.
+- Each later section recreates `events` and writes its baseline rows with `CREATE OR REPLACE TABLE` at the start of the SQL block that needs it, so every block runs on its own and the first lines of its output are that setup; the row count of each demo table is stated at the start of the section.
+
+## 2. Triage order
+
+1. Confirm ingress, port, auth method and account.
+2. Confirm startup parameters contain standard keys only.
+3. Confirm the handshake completes and parameter status plus backend key data arrive.
+4. Reproduce the query, transaction, COPY or cancellation scenario.
+5. Record SQLSTATE, ready message transaction state and minimal statement.
+6. Locate the cause by protocol stage and error class.
+7. Rerun the same scenario after fixes and verify output.
+
+| Stage | Client action | Observation point |
+| --- | --- | --- |
+| Startup | Send standard startup parameters only | Version, timezone and backend key |
+| Auth | Submit credentials per deployment | `28P01`, `28000` |
+| Query | Send in protocol rounds | Row descriptions, data rows and command tags |
+| Transaction | Read ready message status byte | `I`, `T`, `E` |
+| COPY | Read copy messages before later results | Completion or failure message |
+| Cancel | Send cancel with this connection's backend key | `57014` |
+| Close | Send terminate message | Uncommitted transactions roll back |
+
+- Identify the stage before reading the SQL: a failure before the handshake completes never reaches the query prompt.
+- Keep evidence you can recheck at each step: the connection string without the password, the SQLSTATE, the minimal statement and the output.
+- See [Error codes](/en/appendixes/errors/) and [Error handling](/en/clients/error-handling/) for the protocol stages mapped to SQLSTATEs.
+
+## 3. Connections and auth
+
+Connections use standard PostgreSQL connection strings: `host`, `port`, `user`, `dbname`, `application_name` and `options`. `dbname` selects the session default catalog and falls back to the deployment default when omitted; the auth method follows deployment configuration and cannot be switched by connection parameters.
+
+| Method | Description |
+| --- | --- |
+| `trust` | No password verification; isolated local use only |
+| `password` | Plaintext password |
+| `md5` | MD5 digest |
+| `scram-sha-256` | Salted challenge-response; recommended |
+
+Connection-stage problems surface immediately: a missing database or role makes psql exit without reaching the query prompt. The address and port are written as `<host>` and `5432`; use your deployment's values:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d nosuch_db -c "SELECT 1"
+psql -X -P pager=off -h <host> -p 5432 -U no_such_role -d hyleon -c "SELECT 1"
+```
+
+```text
+psql: error: connection to server at "<host>", port 5432 failed: FATAL:  database "nosuch_db" does not exist; available databases: hyleon, hyleon_ro, analytics, system, temp
+psql: error: connection to server at "<host>", port 5432 failed: FATAL:  role "no_such_role" does not exist
+```
+
+- A deployment-level read-only setting in the startup `options` string is rejected at connect time too: `FATAL:  parameter "server_version" cannot be changed`. No session is created.
+- An unknown setting name in the startup `options` string fails at connect time with `FATAL:  Catalog Error: unrecognized configuration parameter "unknown_setting"`.
+- Auth failures, missing accounts and wrong passwords establish no session; a wrong password returns `28P01` and a missing account `28000`.
+- One auth account is configured per deployment; privileges follow read-only versus writable catalogs; the deployment ingress terminates transport encryption.
+- See [Connecting and psql](/en/clients/connecting-and-psql/) for connection string and `~/.psqlrc` precedence; automation adds `-X -P pager=off`.
+
+## 4. Session check
+
+After connecting, confirm the session context first: current catalog and schema, timezone, `search_path`, version and the lightest connectivity check. Run this against `analytics`:
+
+```sql
+USE analytics;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SELECT current_setting('TimeZone') AS tz, current_setting('search_path') AS path;
+SHOW server_version;
+SELECT 1 AS connected;
+```
+
+```text
+SET
+  catalog  | schema
+-----------+--------
+ analytics | public
+(1 row)
+
+ tz  |       path
+-----+------------------
+ UTC | analytics.public
+(1 row)
+
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ connected
+-----------
+         1
+(1 row)
+```
+
+- `current_database()` is the session default catalog and `current_schema()` the default schema; after `USE analytics` they are `analytics` and `public`.
+- The default `search_path` is `<catalog>.public` and follows the current catalog; it is `hyleon.public` on the default catalog.
+- Servers report `server_version` 16.0 and timezone `UTC` by default; clients display version and timezone from parameter status messages instead of hard-coding.
+- Parameter status messages may be resent mid-session (for example after a timezone change); use the latest value.
+
+## 5. Session parameter switching
+
+`SET` changes only the current session and `RESET` restores the default; after a reportable setting such as `timezone` changes, the server sends another parameter status message. Show the timezone, change it, observe the timezone display, then reset:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW timezone;
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' AS in_shanghai;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+SET
+ timezone
+----------
+ UTC
+(1 row)
+
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+      in_shanghai
+------------------------
+ 2026-01-01 08:00:00+08
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- `SHOW timezone` returns `UTC` before the `SET` and `Asia/Shanghai` after it; `RESET timezone` brings it back to `UTC`.
+- The timezone change affects timestamp display: the same `TIMESTAMPTZ` value prints with `+08` under `Asia/Shanghai` and with `+00` under the default `UTC`.
+- `SET` affects only the current session; a new connection reads the deployment default again.
+- `USE` changes the current catalog and persists after pool return; requests needing a fixed catalog qualify names explicitly.
+- `SET` on a read-only or deployment setting returns `55P02`; an unknown setting name returns `42704` for `SET` and `42P01` for `SHOW` because it is resolved as an object name (see section 11).
+
+## 6. Query protocol
+
+- Simple queries send one Query message that may contain several SQL statements; responses include row descriptions, data rows, command tags and ready messages. Statements run in order and stop at the first error.
+- Extended queries send Parse, Bind, Describe, Execute and Sync in rounds; after errors send Sync before the next batch.
+- Ready messages carry transaction status bytes: `I` idle, `T` in transaction, `E` failed. Clients must roll back on `E` instead of retrying or continuing.
+- Row descriptions, data formats and command tags follow the standard protocol; see [Output format](/en/appendixes/output-format/) for types and text representations.
+- Packing multiple requests into one batch returns `08P01`; send in rounds and wait for ready before the next batch.
+- Plain `EXPLAIN` returns physical plans only, without a logical plan.
+
+### Simple query: several statements in one request
+
+psql sends each input line as its own Query by default; a single `-c "..."` puts three statements into one request, and the server runs them in order. When all succeed, the three results come back in sequence:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT 1 AS first; SELECT 2 AS second;"
+```
+
+```text
+ first
+-------
+     1
+(1 row)
+
+ second
+--------
+      2
+(1 row)
+```
+
+When the middle statement fails, the earlier result has already been returned, the error line appears, and later statements do not run:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT 1 AS first; SELECT FROM nowhere; SELECT 2 AS after_error;"
+```
+
+```text
+ first
+-------
+     1
+(1 row)
+```
+
+```text
+ERROR:  42601
+```
+
+- Statements in one request run in written order with no implicit transaction: earlier statements take effect and are not rolled back by a later error.
+- Statements after the failing one do not run; there is no `after_error` column in the result. To run statements independently, feed them to psql line by line instead of one `-c`.
+- For interactive or script error recovery use `\set ON_ERROR_STOP off` with `\set VERBOSITY sqlstate`; scripts that should stop at the first error use `ON_ERROR_STOP=on`.
+
+### Extended query: executing with parameters
+
+psql's `\bind` and `\g` use the extended query protocol: `\bind` binds values to `$1` and friends, and `\g` sends the Parse/Bind/Execute round. Parameters are given in placeholder order; placeholders without a value stay unbound:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+SELECT id, kind FROM public.events WHERE id = $1 \bind 2 \g
+SELECT $1::BIGINT AS id, $2::VARCHAR AS kind \bind 1 login \g
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+```
+
+- The first statement binds `$1 = 2` and returns `2 | logout`; the second binds `$1 = 1` and `$2 = 'login'` and returns a constant row.
+- `\bind` applies to the next `\g` only; write one `\bind ... \g` pair per statement.
+- Extended query errors carry SQLSTATE like simple queries; after an error consume the rest of the round (Sync) before the next batch, and roll back failed transactions first.
+- Avoid string concatenation in parameterised statements; use `$n` placeholders and add explicit casts such as `$1::BIGINT` when the type is unclear.
+
+## 7. Transaction modes
+
+| Stage | Client requirement |
+| --- | --- |
+| Explicit transactions | `BEGIN` → statements → `COMMIT` or `ROLLBACK`; roll back after errors |
+| Autocommit | Each statement commits independently by default; database-level DDL and maintenance must run under autocommit |
+| Transaction status listening | Read status bytes in every ready message; `E` means failed transaction |
+| `COPY FROM STDIN` | Send CopyData and the end message; failures roll back the whole copy—restart from the beginning instead of resuming |
+| `COPY TO STDOUT` | Read data and completion or failure messages; later statement results follow the copy data in order |
+| Cancellation | Send cancel with backend key data over a separate connection; cancelled statements return `57014` and connections stay usable |
+
+### Writes inside a transaction are invisible to other sessions
+
+An `INSERT` inside a transaction becomes visible to other sessions only at `COMMIT`; the writing session already counts the inserted row inside the transaction. Start from the two-row baseline, insert one row inside a transaction and count after committing:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+BEGIN;
+INSERT INTO public.events VALUES (3, 'click', DATE '2026-01-03');
+SELECT count(*) AS rows_in_tx FROM public.events;
+COMMIT;
+SELECT count(*) AS rows_after_commit FROM public.events;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ rows_in_tx
+------------
+          3
+(1 row)
+
+COMMIT
+ rows_after_commit
+-------------------
+                 3
+(1 row)
+```
+
+- The in-transaction `INSERT` prints `INSERT 0 1`, and the following `count(*)` is 3 (the writing session reads its own uncommitted write); after `COMMIT` it is still 3.
+- `BEGIN`, `COMMIT` and `ROLLBACK` print command tags of the same name; `COMMIT` or `ROLLBACK` outside a transaction returns a `25P01` warning and still prints the tag.
+- Writes become visible to other sessions only after commit; see [Connection and session lifecycle](/en/tutorial/session-lifecycle/) for cross-session checks.
+
+### Later statements in a failed transaction
+
+When a statement inside a transaction fails, the transaction enters the failed state `E` and later statements return `25P02` directly; only `ROLLBACK` (or rolling back and starting a new transaction) ends it. On the three-row baseline, try an insert whose value has the wrong type:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02'), (3, 'click', DATE '2026-01-03');
+BEGIN;
+-- ERROR: 22P02
+INSERT INTO public.events VALUES (CAST('x' AS BIGINT), 'click', DATE '2026-01-03');
+-- ERROR: 25P02
+SELECT 1 AS in_failed_tx;
+ROLLBACK;
+SELECT count(*) AS rows_after_rollback FROM public.events;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ERROR:  22P02
+ERROR:  25P02
+ROLLBACK
+ rows_after_rollback
+---------------------
+                   3
+(1 row)
+```
+
+- The first `INSERT` returns `22P02` because `CAST('x' AS BIGINT)` fails; the transaction enters the failed state and the next `SELECT` returns `25P02`.
+- After `ROLLBACK` the transaction ends and the row count stays at the 3 rows from before the transaction; do not retry or write further in a failed transaction—roll back first.
+- Clients read the ready message `E` to detect the failed state; do not commit in state `E`.
+
+### DDL inside a transaction
+
+Database-level DDL and maintenance statements must run under autocommit; inside an explicit transaction they return `0A000` and the transaction enters the failed state. Table, schema, index and column DDL commits or rolls back with the transaction:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE tx_demo_db LOCATION '/tmp/hyleon-example/tx_demo_db';
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- `CREATE DATABASE` inside the transaction is rejected with `0A000`; a following statement would return `25P02` (skipped here to roll back directly).
+- Multi-step database-level DDL belongs outside transactions with compensating steps on failure; table, schema, index and column DDL can share a transaction with writes and commits or rolls back with it.
+- Writes into a read-only catalog or read-only session return `25006` (see section 11).
+
+## 8. Prepared statements
+
+`PREPARE` parses a statement once and binds it to the current session; `EXECUTE` runs it with parameters and `DEALLOCATE` releases it. Prepared statements are session objects: a pooled connection that switches sessions needs to recreate them, and executing a released name returns `26000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+PREPARE q_event AS SELECT id, kind FROM public.events WHERE id = $1;
+EXECUTE q_event(1);
+DEALLOCATE q_event;
+-- ERROR: 26000
+EXECUTE q_event(1);
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+DROP Q_EVENT
+ERROR:  26000
+```
+
+- `PREPARE` returns a one-row `Success` result set, not a command tag; `EXECUTE` returns the rows; `DEALLOCATE` prints a `DROP <NAME UPPER>` tag.
+- Executing a released name returns `26000`; `PREPARE` with the same name again redefines the statement without error.
+- A `PREPARE name (type, ...)` with an explicit type list is not implemented yet and returns `0A000`; use `$1` placeholders and cast in the expression.
+- Clean up prepared statements before returning a connection to a pool; otherwise the next request can hit a name clash or an old statement. See [Connection pooling](/en/clients/connection-pooling/).
+
+## 9. COPY and cancellation
+
+- Failed `COPY FROM STDIN` rolls back the whole copy; resend the full batch instead of resuming partial data.
+- `COPY TO STDOUT` reads copy protocol data and completion or failure messages.
+- `COPY` may share a request with later statements; misalignment happens only when the client parses later results before reading the whole copy data segment.
+- Cancellation uses the backend key data (process id and secret) received at startup on this connection; another session's key does not cancel it.
+- When `57014` appears frequently, split statements and narrow scope, and confirm cancellation comes from expected operations rather than overly short client timeouts.
+- Cancellation affects only the current statement; check idempotency before retrying.
+- After reconnects, transaction state and prepared statements start fresh.
+
+### Server-side COPY
+
+`COPY ... TO '<path>'` and `COPY ... FROM '<path>'` resolve the path on the server and return a `Count` result set rather than copy-protocol messages; a missing file returns `58030`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.copy_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.copy_demo VALUES (1, 'alpha'), (2, 'beta');
+COPY public.copy_demo TO '/tmp/hyleon-example/protocol-copy.csv' (FORMAT csv, HEADER);
+CREATE OR REPLACE TABLE public.copy_demo2 (id BIGINT, label VARCHAR);
+COPY public.copy_demo2 FROM '/tmp/hyleon-example/protocol-copy.csv' (FORMAT csv, HEADER);
+SELECT id, label FROM public.copy_demo2 ORDER BY id;
+-- ERROR: 58030
+COPY public.copy_demo2 FROM '/tmp/hyleon-example/missing.csv' (FORMAT csv);
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ERROR:  58030
+```
+
+- `COPY ... TO` and `COPY ... FROM` return a `Count` result set in psql whose value is the number of rows written or read; the second `Count` is the 2 rows read by `COPY FROM`.
+- File paths resolve on the server process's filesystem, not the client machine; for client-local files use psql's `\copy` (next section).
+- A missing or unreadable target file returns `58030` (IO error class) and never creates directories; check that the parent directory exists and is writable first.
+
+### Client-side psql \copy
+
+`\copy` reads the local file in psql and streams data over the connection; the server never touches the path, and psql returns the `COPY N` command tag:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.copy_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.copy_demo VALUES (1, 'alpha'), (2, 'beta');
+\copy public.copy_demo TO '/tmp/hyleon-example/protocol-copy-client.csv' WITH (FORMAT csv, HEADER)
+CREATE OR REPLACE TABLE public.copy_demo2 (id BIGINT, label VARCHAR);
+\copy public.copy_demo2 FROM '/tmp/hyleon-example/protocol-copy-client.csv' WITH (FORMAT csv, HEADER)
+SELECT id, label FROM public.copy_demo2 ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+COPY 2
+CREATE TABLE
+COPY 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- `\copy` resolves paths on the psql machine; an unwritable path prints a client-side error with no SQLSTATE.
+- `\copy` and `COPY` share the same `FORMAT`, `HEADER` and `DELIMITER` options; without `HEADER` the first line is treated as data.
+- Commit large imports in batches and verify row counts; on failure restart from the beginning. See [COPY and bulk loading](/en/clients/copy-bulk-load/).
+
+## 10. Error fields and measured SQLSTATEs
+
+Error responses carry severity, `SQLSTATE` and a message; position, detail and hint fields may vary by version, so clients branch on SQLSTATE instead of text. The table below covers the errors most often seen while troubleshooting; each row was produced by a real statement:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+-- ERROR: 55P02
+SET server_version = '17.0';
+-- ERROR: 42704
+SET "nosuch_setting" = 'x';
+-- ERROR: 42P01
+SHOW "nosuch_setting";
+-- ERROR: 0A000
+DELETE FROM public.events WHERE id = 2 RETURNING id;
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.public.ro_demo (id BIGINT);
+-- ERROR: 42601
+SELECT FROM;
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  55P02
+ERROR:  42704
+ERROR:  42P01
+ERROR:  0A000
+ERROR:  25006
+ERROR:  42601
+```
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `55P02` | `SET` on a deployment-level or read-only setting, such as `server_version` | Drop the `SET` or the key in `options` and edit deployment configuration |
+| `42704` | `SET` or `current_setting` with an unknown setting name | Check legal names with `SHOW` lists or `pg_settings` |
+| `42P01` | `SHOW <name>` cannot resolve an object by name | Read settings with `current_setting('<name>')` or `SHOW ALL` |
+| `0A000` | Unsupported feature, such as `DELETE ... RETURNING` or database-level DDL in a transaction | Use `MERGE ... RETURNING` or query before deleting; move database-level DDL out of transactions |
+| `25006` | Writing into a read-only catalog (`hyleon_ro`) or read-only session | Switch to a writable catalog or change deployment configuration |
+| `42601` | Statement syntax error | Fix the statement at the reported position |
+| `26000` | `EXECUTE` names a released or missing prepared statement | `PREPARE` it again in the current session |
+| `25P02` | Statement in a failed transaction | `ROLLBACK` first, then rerun the transaction |
+| `58030` | Server-side file or object storage IO failure, such as a missing COPY file | Check the server path and permissions |
+| `08P01` | Protocol violation, such as Bind/Execute in the wrong state or requests packed together | Send in protocol rounds and Sync after errors |
+| `57014` | Query cancelled (client timeout, Ctrl-C or driver cancel) | Confirm the cancellation source; split statements or adjust timeouts |
+
+- Raw error messages may include a `psql:<file>:` prefix or position hints; documentation keeps `ERROR:  <SQLSTATE>` only, and clients also branch on SQLSTATE only.
+- The same error outside a transaction (autocommit) leaves the session unchanged; inside a transaction it puts the transaction in state `E` and later statements return `25P02`.
+- See [Error codes](/en/appendixes/errors/) for full SQLSTATE classes and conditions and [Error handling](/en/clients/error-handling/) for retry policy by class.
+
+## 11. Driver adaptations
+
+- `DELETE ... RETURNING` returns `0A000`; use `MERGE ... RETURNING` or query before deleting.
+- `length`, `octet_length` and `size` return `BIGINT` on `BLOB` inputs.
+- `COPY` file paths resolve on servers; client-local files use psql `\copy`.
+- Startups send standard keys only, without custom parameters; read version and timezone from parameter status.
+- Send Sync after extended query errors; recognise failed transaction status in ready messages.
+- Treat cancellation (`57014`) as retryable only after confirming idempotency.
+- Pooling reuses connections as independent sessions: reset parameters, restore default catalogs and clear prepared statements.
+
+`MERGE ... RETURNING` is the alternative available in this version; rebuild the two-row `events` baseline first, then update one row and return the result:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+MERGE INTO public.events AS t
+USING (SELECT 1 AS id, 'login' AS kind, DATE '2026-01-01' AS event_date) AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET kind = s.kind
+RETURNING t.id, t.kind;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | kind
+----+-------
+  1 | login
+(1 row)
+```
+
+- `MERGE ... RETURNING` returns columns of the updated row; `DELETE ... RETURNING` currently returns `0A000`.
+- To delete and retrieve the deleted row, select it first and then `DELETE` inside the same transaction.
+- Driver-specific differences in type mapping, binary parameters and pooling are covered in [Drivers](/en/clients/drivers/).
+
+## 12. Common symptoms
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| Connection closed immediately | Auth method and credentials mismatch | Check deployment config and connection string |
+| Connection-stage `database ... does not exist` | Database name in the connection string is not a mounted catalog | Change the name or use the default database |
+| Connection-stage `parameter ... cannot be changed` | A read-only or deployment setting is in `options` | Remove it from `options` and edit deployment configuration |
+| Connection-stage `unrecognized configuration parameter` | An unknown setting name is in `options` | Drop the unknown key and use legal settings only |
+| First query returns `08P01` | Multiple requests packed into one batch | Send in rounds and wait for ready |
+| All later statements in transactions fail | Transaction entered failed state | Roll back and retry |
+| Statements misaligned after `COPY` | Client parsed later results before reading the copy data segment | Read the copy data segment first or send `COPY` separately |
+| Cancellation has no effect | Another session's backend key used | Use backend key data received at startup on this connection |
+| `57014` appears frequently | Client repeatedly cancels long statements or timeouts are too short | Split statements, narrow scope and confirm cancellation source |
+| Session timezone differs | Stale parameter status used | Use the latest parameter status and recheck after reconnect |
+| `EXECUTE` returns `26000` | Prepared statement is not in the current session | `PREPARE` it again in the current session |
+| Read/write on `hyleon_ro` returns `25006` | Read-only catalog rejects writes | Switch to a writable catalog |
+
+## 13. Checklist
+
+- Startup parameters contain standard keys only and auth matches deployment.
+- Handshake reads parameter status and backend key data.
+- Queries send in protocol rounds and Sync after errors.
+- Ready message transaction state is read and `E` rolls back first.
+- `COPY` reads its copy data segment per protocol; failures restart from the beginning.
+- Cancellation uses this connection's backend key; idempotency checked after `57014`.
+- Pooling resets session parameters, catalogs and prepared statements before return.
+- Logs record SQLSTATE, objects, versions and times without credentials.
+- Stop local instances and clean temporary directories after examples.
+
+## 14. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Can connection parameters switch auth methods | No; deployment configuration determines auth |
+| Why do parameter status messages change after startup | Servers resend them when session parameters change; use the latest values |
+| How do I read ready message transaction status bytes | `I` idle, `T` in transaction, `E` failed |
+| What happens after extended query errors | Send Sync first, then the next batch; roll back failed transactions |
+| Can COPY be sent with other statements | Yes; the server returns copy data and later results in order and the client reads the copy data segment first |
+| Which backend key does cancellation use | Process id and secret received at startup on this connection |
+| Is there a server statement-timeout parameter | No; control through client cancellation or business timeouts |
+| Why does DDL inside transactions return `0A000` | Database-level DDL and maintenance statements support autocommit only; table DDL can stay in a transaction |
+| Why does `DELETE ... RETURNING` return `0A000` | Use `MERGE ... RETURNING` or query before deleting |
+| When do writes in a transaction become visible | After commit; queries inside the transaction still see only pre-commit rows |
+| Why does `SHOW "nosuch_setting"` return `42P01` | `SHOW <name>` resolves an object name; read settings with `current_setting()` |
+| How do I read a setting `SET` does not accept | Check legal setting names through `pg_settings` or `SHOW ALL` |
+
+## 15. Handshake checklist
+
+| Check | Pass criteria |
+| --- | --- |
+| Startup parameters | Standard keys only |
+| Auth | Method matches deployment configuration |
+| Parameter status | Version and timezone received |
+| Backend key | Stored for cancellation |
+| Session check | Four queries return expected results |
+| Transaction status | I/T/E readable |
+| Error fields | Branch by SQLSTATE |
+| Cancellation | Returns 57014 and connection stays usable |
+| Reconnect | Session parameters and prepared statements reset |
+| Logs | No credentials or full connection strings |
+
+- Check auth and connection strings first on handshake failures, not SQL.
+- Every failure records SQLSTATE, stage and minimal statement.
+- After fixes rerun the handshake and queries, comparing each section against the measured output here.
+
+## 16. Triage record
+
+| Field | Content |
+| --- | --- |
+| Time and version | Event time and server version |
+| Stage | Startup, auth, query, transaction, COPY, cancel or close |
+| Connection parameters | host, port, dbname, application_name without passwords |
+| Session state | Transaction status byte I/T/E and session parameters |
+| SQLSTATE | Error code only |
+| Statement | Minimal reproducing statement |
+| Preconditions | Read-only state, transaction state and pool state |
+| Handling | Workaround and root-cause fix |
+
+- Never record passwords, tokens or full connection strings.
+- Archive reproduction steps with conclusions.
+- Include driver name and version for driver-related records.
+
+## 17. Related
+
+- [Client integration](/en/tutorial/client-integration/)
+- [Connections and protocol](/en/clients/wire-protocol/)
+- [Connections and auth](/en/internals/wire-layer/)
+- [Drivers](/en/clients/drivers/)
+- [Error handling](/en/clients/error-handling/)
+- [COPY and bulk loading](/en/clients/copy-bulk-load/)
+- [Error codes](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

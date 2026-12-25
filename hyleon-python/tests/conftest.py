@@ -1,0 +1,72 @@
+"""Shared fixtures.
+
+Tests run against libhyleon.so; set HYLEON_TEST_LIB (or HYLEON_LIBHYLEON_PATH) to
+its path. No test needs network access.
+"""
+
+import ctypes
+import os
+from pathlib import Path
+
+import pytest
+
+import hyleon
+
+_CANDIDATES = (
+    os.environ.get("HYLEON_TEST_LIB"),
+    os.environ.get("HYLEON_LIBHYLEON_PATH"),
+    str(Path(__file__).resolve().parent.parent / "hyleon" / "lib" / "libhyleon.so"),
+)
+
+_PREPARED_SYMBOLS = (
+    "hyleon_prepare",
+    "hyleon_bind_null",
+    "hyleon_bind_bool",
+    "hyleon_bind_int64",
+    "hyleon_bind_double",
+    "hyleon_bind_varchar",
+    "hyleon_bind_blob",
+    "hyleon_execute_prepared",
+    "hyleon_prepared_destroy",
+)
+
+
+def _library_path():
+    for candidate in _CANDIDATES:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+@pytest.fixture(scope="session")
+def library_path():
+    path = _library_path()
+    if path is None:
+        pytest.skip("no libhyleon.so; set HYLEON_TEST_LIB")
+    return path
+
+
+@pytest.fixture(scope="session")
+def prepared_api(library_path):
+    """Skip parameter tests when the libhyleon build predates the prepared ABI."""
+    library = ctypes.CDLL(library_path)
+    missing = [name for name in _PREPARED_SYMBOLS if not hasattr(library, name)]
+    if missing:
+        pytest.skip("libhyleon build lacks the prepared API: " + ", ".join(missing))
+    return library
+
+
+@pytest.fixture()
+def local_connection(tmp_path, library_path):
+    connection = hyleon.connect(
+        profile="local",
+        metadata_path=str(tmp_path / "metadata.duckdb"),
+        temp_directory=str(tmp_path / "tmp"),
+        threads=2,
+        memory_limit="1GB",
+        library_path=library_path,
+    )
+    try:
+        yield connection
+    finally:
+        connection.close()

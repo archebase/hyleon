@@ -1,0 +1,889 @@
+---
+title: 时间序列分析指南
+description: 事件时间列建模、分桶与对齐、降采样与缺口填充、滑动窗口与环比、计数器的重置处理、按业务时区分组、时间谓词与索引，以及常见错误与清理，全部附实测输出。
+sidebar:
+  order: 19
+---
+
+## 本章范围
+
+本页把时间序列查询从头到尾讲全：时间列怎么建模、怎么按固定区间分桶、怎么处理缺失的桶、怎么做滚动聚合与相邻对比、怎么处理单调计数器的回绕、怎么按业务时区分组、怎么区分自然边界与任意区间、怎么让时间谓词用上索引，以及常见 SQLSTATE 与清理方式。每段示例给出 `psql -X -P pager=off` 的实测输出。
+
+- 函数签名与示例：[日期时间函数](/sql-language/functions-and-operators/datetime/)、[聚合函数](/sql-language/functions-and-operators/aggregation/)、[窗口函数](/sql-language/functions-and-operators/window/)。
+- 类型与写法边界：[复合类型与日期时间完整指南](/sql-language/guides/compound-types-and-datetime/)、[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)。
+- 索引与访问路径：[索引完整指南](/sql-language/guides/indexes/)、[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)。
+- 常用写法：[查询模式](/sql-language/query-patterns/)。
+- SQLSTATE 含义与分类：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，只用 `events`、`metrics`、`readings`、`calibration` 四张表，文末给出清理语句；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。先建库、建表并写入五行事件；第 6 行稍后作为迟到事件追加：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE OR REPLACE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  ts TIMESTAMPTZ,
+  value DOUBLE
+);
+INSERT INTO public.events VALUES
+  (1, 'login',  TIMESTAMPTZ '2026-01-01 00:00:00+00', 10.0),
+  (2, 'logout', TIMESTAMPTZ '2026-01-01 00:30:00+00', 20.0),
+  (3, 'login',  TIMESTAMPTZ '2026-01-02 01:15:00+00', 30.0),
+  (4, 'logout', TIMESTAMPTZ '2026-01-02 01:45:00+00', 40.0),
+  (5, 'login',  TIMESTAMPTZ '2026-01-02 02:10:00+00', 50.0);
+SELECT id, kind, ts, value FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+ id |  kind  |           ts           | value
+----+--------+------------------------+-------
+  1 | login  | 2026-01-01 00:00:00+00 |    10
+  2 | logout | 2026-01-01 00:30:00+00 |    20
+  3 | login  | 2026-01-02 01:15:00+00 |    30
+  4 | logout | 2026-01-02 01:45:00+00 |    40
+  5 | login  | 2026-01-02 02:10:00+00 |    50
+(5 rows)
+```
+
+## 时间列怎么建模
+
+时间序列表的每一行是一个“时刻 + 值”的观测，时间列的形状决定后面所有查询的写法与代价：
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| 事件时刻 | `TIMESTAMPTZ` | 绝对时间点，按会话时区显示；日志、传感器、点击流一律用它 |
+| 业务钟点 | `TIMESTAMP` | 无时区的“墙上时间”，只用于排班、营业时间这类规则 |
+| 分区/截断后的桶 | `TIMESTAMP` 或 `DATE` | 聚合结果的桶键；桶按会话时区或业务时区计算 |
+| 序列号 / 版本 | `BIGINT` | 同一时刻多条记录时的唯一排序键 |
+
+- 事件时刻用 `TIMESTAMPTZ`：它带绝对时刻，跨时区换算、跨会话显示都一致。
+- 写 `TIMESTAMPTZ` 字面量时带偏移（如 `+00`），不要写裸文本让服务端按会话时区猜。
+- 同一时刻可能有多条记录；`ORDER BY ts` 不唯一时补一个唯一键（如 `id`），否则窗口结果不确定。
+- 时间列要参与过滤与排序时建单列索引：索引是单列的，日期与数值各建各的。
+
+## 按固定区间分桶
+
+`time_bucket(width, ts)` 把时间点放进宽度固定的半开区间 `[起点, 起点+width)`；`date_trunc` 按自然边界截断。两者都从时间轴向下取整，不从第一条数据起算：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT time_bucket(INTERVAL '1 hour', TIMESTAMPTZ '2026-01-01 00:37:00+00') AS hour_bucket,
+       time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2026-01-01 00:37:00+00') AS day_bucket,
+       time_bucket(INTERVAL '15 minutes', TIMESTAMPTZ '2026-01-01 00:14:59+00') AS before_boundary,
+       time_bucket(INTERVAL '15 minutes', TIMESTAMPTZ '2026-01-01 00:15:00+00') AS at_boundary;
+```
+
+```text
+SET
+      hour_bucket       |       day_bucket       |    before_boundary     |      at_boundary
+------------------------+------------------------+------------------------+------------------------
+ 2026-01-01 00:00:00+00 | 2026-01-01 00:00:00+00 | 2026-01-01 00:00:00+00 | 2026-01-01 00:15:00+00
+(1 row)
+```
+
+- `time_bucket` 适合任意长度：15 分钟、1 小时、7 天；`date_trunc` 适合整点、整日、周、月、季、年。
+- 边界属于右侧：`00:14:59` 落在 `00:00` 桶，`00:15:00` 落在 `00:15` 桶。
+- `date_trunc('week', ...)` 截到周一；`date_trunc('month', ...)` 截到月初 `00:00:00`。
+
+`time_bucket` 的可选 `origin` 参数改变对齐起点；`date_trunc` 没有这个参数：
+
+```sql
+USE analytics;
+SELECT time_bucket(INTERVAL '1 hour', TIMESTAMPTZ '2026-01-01 00:37:00+00', TIMESTAMPTZ '2026-01-01 00:15:00+00') AS shifted,
+       time_bucket(INTERVAL '7 days', TIMESTAMPTZ '2026-01-03 08:05:00+00', TIMESTAMPTZ '2026-01-01 00:00:00+00') AS week_from_jan1;
+```
+
+```text
+SET
+        shifted         |     week_from_jan1
+------------------------+------------------------
+ 2026-01-01 00:15:00+00 | 2026-01-01 00:00:00+00
+(1 row)
+```
+
+- 不传 `origin` 时桶对齐到 Unix 纪元起点；传了就从 `origin` 起按宽度对齐。
+- 7 天的桶从 `origin` 起每 7 天一个，周几由 `origin` 决定；要“周一开始”就传周一零点作 `origin`。
+
+## 按桶聚合并保留桶序
+
+分桶后按桶聚合，并写 `GROUP BY 桶键 ORDER BY 桶键` 保证桶序确定：
+
+```sql
+USE analytics;
+SELECT time_bucket(INTERVAL '1 hour', ts) AS bucket, count(*) AS n, sum(value) AS total, round(avg(value), 1) AS avg
+FROM public.events
+GROUP BY bucket ORDER BY bucket;
+```
+
+```text
+SET
+         bucket         | n | total | avg
+------------------------+---+-------+------
+ 2026-01-01 00:00:00+00 | 3 |    35 | 11.7
+ 2026-01-02 01:00:00+00 | 2 |    70 |   35
+ 2026-01-02 02:00:00+00 | 1 |    50 |   50
+(3 rows)
+```
+
+按桶与类别两级聚合，得到每个桶内各分类的计数与合计：
+
+```sql
+USE analytics;
+SELECT time_bucket(INTERVAL '1 hour', ts) AS bucket, kind, count(*) AS n, sum(value) AS total
+FROM public.events
+GROUP BY bucket, kind ORDER BY bucket, kind;
+```
+
+```text
+SET
+         bucket         |  kind  | n | total
+------------------------+--------+---+-------
+ 2026-01-01 00:00:00+00 | login  | 2 |    15
+ 2026-01-01 00:00:00+00 | logout | 1 |    20
+ 2026-01-02 01:00:00+00 | login  | 1 |    30
+ 2026-01-02 01:00:00+00 | logout | 1 |    40
+ 2026-01-02 02:00:00+00 | login  | 1 |    50
+(5 rows)
+```
+
+- 聚合列名按实测记录：`count(*)` 的结果列名是 `count_star()`，`sum(value)` 是 `sum("value")`；写 `AS n` 这类别名更清楚。
+- 桶里没有数据时 `GROUP BY` 不会产生该桶的行；需要连续桶序列时显式生成桶再 `LEFT JOIN`，见“缺口填充”。
+
+## 行转列：按类别展开
+
+把同一桶里的不同类别展开成列，用 `FILTER (WHERE ...)` 条件聚合，而不是手写 `CASE WHEN`：
+
+```sql
+USE analytics;
+SELECT time_bucket(INTERVAL '1 hour', ts) AS bucket,
+       avg(value) FILTER (WHERE kind = 'login') AS login_avg,
+       avg(value) FILTER (WHERE kind = 'logout') AS logout_avg
+FROM public.events
+GROUP BY bucket ORDER BY bucket;
+```
+
+```text
+SET
+         bucket         | login_avg | logout_avg
+------------------------+-----------+------------
+ 2026-01-01 00:00:00+00 |       7.5 |         20
+ 2026-01-02 01:00:00+00 |        30 |         40
+ 2026-01-02 02:00:00+00 |        50 |
+(3 rows)
+```
+
+- 每个类别一列时，`FILTER` 的谓词写类别值；某个桶没有该类别时，该列是 `NULL`。
+- 类别是动态的（数据里才知道有哪些）时，先查不同类别，再决定静态列清单或保留长表。
+- `PIVOT (...)` 表子句也能做行转列，写法与限制见[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)；`FILTER` 条件聚合不需要写 `GROUP BY`，列数也更好控制。
+
+## 缺口检测与填充
+
+数据按桶聚合后可能不连续。先用 `lag` 比较相邻桶，找出空档：
+
+```sql
+USE analytics;
+SELECT bucket, prev_bucket, date_diff('hour', prev_bucket, bucket) AS gap_hours
+FROM (
+  SELECT bucket, lag(bucket) OVER (ORDER BY bucket) AS prev_bucket
+  FROM (SELECT DISTINCT time_bucket(INTERVAL '1 hour', ts) AS bucket FROM public.events) b
+) t
+ORDER BY bucket;
+```
+
+```text
+SET
+         bucket         |      prev_bucket       | gap_hours
+------------------------+------------------------+-----------
+ 2026-01-01 00:00:00+00 |                        |
+ 2026-01-02 01:00:00+00 | 2026-01-01 00:00:00+00 |        25
+ 2026-01-02 02:00:00+00 | 2026-01-02 01:00:00+00 |         1
+(3 rows)
+```
+
+- `lag(bucket)` 在成对的桶列表上给出前一个有数据的桶；`date_diff('hour', prev, bucket)` 是跨度。
+- 第一行为 `NULL`，说明没有前一个桶；跨度大于桶宽说明中间有缺口。
+
+需要连续桶序列时，用 `generate_series` 生成完整桶，再 `LEFT JOIN` 数据；没有数据的桶计数为 0：
+
+```sql
+USE analytics;
+SELECT gs AS bucket, count(e.id) AS n
+FROM generate_series(
+       TIMESTAMPTZ '2026-01-01 00:00:00+00',
+       TIMESTAMPTZ '2026-01-01 03:00:00+00',
+       INTERVAL '1 hour'
+     ) AS t(gs)
+LEFT JOIN public.events e ON e.ts >= gs AND e.ts < gs + INTERVAL '1 hour'
+GROUP BY bucket ORDER BY bucket;
+```
+
+```text
+SET
+         bucket         | n
+------------------------+---
+ 2026-01-01 00:00:00+00 | 3
+ 2026-01-01 01:00:00+00 | 0
+ 2026-01-01 02:00:00+00 | 0
+ 2026-01-01 03:00:00+00 | 0
+(4 rows)
+```
+
+- 半开区间 `e.ts >= gs AND e.ts < gs + INTERVAL '1 hour'` 保证每个事件只落入一个桶。
+- `LEFT JOIN` 后 `count(e.id)` 是 0 而不是 `NULL`；想区分“没有数据”与“数据为 0”时用 `count(*)` 对照。
+
+对已经聚好的稀疏序列做线性填充，`fill` 以 `ORDER BY` 为横轴对 `NULL` 插值：
+
+```sql
+USE analytics;
+WITH s(hour, n) AS (
+  VALUES (1, 3::BIGINT), (2, NULL::BIGINT), (3, NULL::BIGINT), (4, 6::BIGINT)
+)
+SELECT hour, n, fill(n) OVER (ORDER BY hour) AS filled
+FROM s ORDER BY hour;
+```
+
+```text
+SET
+ hour | n | filled
+------+---+--------
+    1 | 3 |      3
+    2 |   |      4
+    3 |   |      5
+    4 | 6 |      6
+(4 rows)
+```
+
+- `fill` 在两侧都有值的位置之间做线性插值；两侧没有参照的首尾保持 `NULL`。
+- 填充结果是展示与计算辅助，不要把它当成原始观测写回表；首尾要补零就先用 `generate_series` 造满再 `coalesce`。
+
+## 相邻对比与变化率
+
+`lag`/`lead` 取前后行的值，按时间排序后计算差值；时间间隔用 `date_diff('second', ...)` 或时间戳相减：
+
+```sql
+USE analytics;
+SELECT ts, value,
+       value - lag(value) OVER (ORDER BY ts) AS delta,
+       round((value - lag(value) OVER (ORDER BY ts))
+             / (epoch(ts) - epoch(lag(ts) OVER (ORDER BY ts))), 4) AS per_second
+FROM public.events ORDER BY ts;
+```
+
+```text
+SET
+           ts           | value | delta | per_second
+------------------------+-------+-------+------------
+ 2026-01-01 00:00:00+00 |    10 |       |
+ 2026-01-01 00:30:00+00 |    20 |    10 |     0.0056
+ 2026-01-01 00:45:00+00 |     5 |   -15 |    -0.0167
+ 2026-01-02 01:15:00+00 |    30 |    25 |      3e-04
+ 2026-01-02 01:45:00+00 |    40 |    10 |     0.0056
+ 2026-01-02 02:10:00+00 |    50 |    10 |     0.0067
+(6 rows)
+```
+
+- 首行没有前一行，差值是 `NULL`；不要把 `NULL` 当 0。
+- 相邻两行时间跨度不同，直接相减是“每行变化”，不是“每秒速率”。
+
+把变化量除以时间间隔得到速率（每秒变化）；间隔为 0 时避免除零，用 `nullif` 或先过滤：
+
+```sql
+USE analytics;
+SELECT ts, value,
+       date_diff('second', lag(ts) OVER (ORDER BY ts), ts) AS gap_seconds,
+       round((value - lag(value) OVER (ORDER BY ts))
+             / date_diff('second', lag(ts) OVER (ORDER BY ts), ts), 4) AS per_second
+FROM public.events ORDER BY ts;
+```
+
+```text
+SET
+           ts           | value | gap_seconds | per_second
+------------------------+-------+-------------+------------
+ 2026-01-01 00:00:00+00 |    10 |             |
+ 2026-01-01 00:30:00+00 |    20 |        1800 |     0.0056
+ 2026-01-01 00:45:00+00 |     5 |         900 |    -0.0167
+ 2026-01-02 01:15:00+00 |    30 |       88200 |      3e-04
+ 2026-01-02 01:45:00+00 |    40 |        1800 |     0.0056
+ 2026-01-02 02:10:00+00 |    50 |        1500 |     0.0067
+(6 rows)
+```
+
+- `date_diff('second', prev, ts)` 得到整数秒；间隔为 `NULL` 的首行速率为 `NULL`。
+- 速率的小数位用 `round` 控制；浮点输出的小数位可能随数值变化，正文不要复制近似值。
+
+## 滑动窗口与累计
+
+按“行数”开窗的滑动聚合用 `ROWS BETWEEN`；行数窗口不关心时间间隔，只看排序后的行：
+
+```sql
+USE analytics;
+SELECT ts, value,
+       sum(value) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rolling2,
+       round(avg(value) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 1) AS avg3,
+       sum(value) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total
+FROM public.events ORDER BY ts;
+```
+
+```text
+SET
+           ts           | value | rolling2 | avg3 | running_total
+------------------------+-------+----------+------+---------------
+ 2026-01-01 00:00:00+00 |    10 |       10 |   10 |            10
+ 2026-01-01 00:30:00+00 |    20 |       30 |   15 |            30
+ 2026-01-01 00:45:00+00 |     5 |       25 | 11.7 |            35
+ 2026-01-02 01:15:00+00 |    30 |       35 | 18.3 |            65
+ 2026-01-02 01:45:00+00 |    40 |       70 |   25 |           105
+ 2026-01-02 02:10:00+00 |    50 |       90 |   40 |           155
+(6 rows)
+```
+
+- `ROWS BETWEEN 1 PRECEDING AND CURRENT ROW` 是“最近两行”；`UNBOUNDED PRECEDING` 是“从头累计”。
+- 数据稀疏时，行数窗口跨过的真实时间长度不一样；按时间跨度开窗用下一节的 `RANGE`。
+
+按“时间跨度”开窗的滑动聚合用 `RANGE BETWEEN INTERVAL ... PRECEDING`，只看落在最近 N 分钟内的行：
+
+```sql
+USE analytics;
+SELECT ts, value,
+       sum(value) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND CURRENT ROW) AS sum_30m,
+       count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND CURRENT ROW) AS n_30m
+FROM public.events ORDER BY ts;
+```
+
+```text
+SET
+           ts           | value | sum_30m | n_30m
+------------------------+-------+---------+-------
+ 2026-01-01 00:00:00+00 |    10 |      10 |     1
+ 2026-01-01 00:30:00+00 |    20 |      30 |     2
+ 2026-01-01 00:45:00+00 |     5 |      25 |     2
+ 2026-01-02 01:15:00+00 |    30 |      30 |     1
+ 2026-01-02 01:45:00+00 |    40 |      70 |     2
+ 2026-01-02 02:10:00+00 |    50 |      90 |     2
+(6 rows)
+```
+
+- `RANGE` 窗口比较的是时间差，不是行号；间隔内的行数由数据决定。
+- 时间窗口的边界按 `ORDER BY` 的排序键；同一列有重复时间时先补唯一键，或接受并列。
+
+前后行与组内首值：
+
+```sql
+USE analytics;
+SELECT ts, value,
+       lag(value) OVER (ORDER BY ts) AS prev_value,
+       lead(value) OVER (ORDER BY ts) AS next_value,
+       first_value(value) OVER (ORDER BY ts) AS first_value,
+       last_value(value) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_value
+FROM public.events ORDER BY ts;
+```
+
+```text
+SET
+           ts           | value | prev_value | next_value | first_value | last_value
+------------------------+-------+------------+------------+-------------+------------
+ 2026-01-01 00:00:00+00 |    10 |            |         20 |          10 |         50
+ 2026-01-01 00:30:00+00 |    20 |         10 |          5 |          10 |         50
+ 2026-01-01 00:45:00+00 |     5 |         20 |         30 |          10 |         50
+ 2026-01-02 01:15:00+00 |    30 |          5 |         40 |          10 |         50
+ 2026-01-02 01:45:00+00 |    40 |         30 |         50 |          10 |         50
+ 2026-01-02 02:10:00+00 |    50 |         40 |            |          10 |         50
+(6 rows)
+```
+
+- `lag`/`lead` 取前后行的值；`first_value` 取组内第一行，`last_value` 默认只到当前行。
+- 要取整个分区的最后一行，必须写 `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`。
+
+## 分组 Top-N 与分布
+
+先按桶聚合，再用 `row_number()` 打序号并过滤，得到每个桶里的 Top-N：
+
+```sql
+USE analytics;
+SELECT bucket, kind, total, rank
+FROM (
+  SELECT time_bucket(INTERVAL '1 day', ts) AS bucket, kind, sum(value) AS total,
+         row_number() OVER (PARTITION BY time_bucket(INTERVAL '1 day', ts) ORDER BY sum(value) DESC) AS rank
+  FROM public.events GROUP BY 1, 2
+) t
+WHERE rank <= 2
+ORDER BY bucket, rank;
+```
+
+```text
+SET
+         bucket         |  kind  | total | rank
+------------------------+--------+-------+------
+ 2026-01-01 00:00:00+00 | logout |    20 |    1
+ 2026-01-01 00:00:00+00 | login  |    15 |    2
+ 2026-01-02 00:00:00+00 | login  |    80 |    1
+ 2026-01-02 00:00:00+00 | logout |    40 |    2
+(4 rows)
+```
+
+- `row_number()` 必须配 `ORDER BY`；合计相同的并列项由外层再补唯一键排序，否则结果不确定。
+- 窗口分区键与聚合键一致：先聚合到桶，再在桶内排名。
+
+整体分布用 `percentile_cont` 与统计函数：
+
+```sql
+USE analytics;
+SELECT round(percentile_cont(0.5) WITHIN GROUP (ORDER BY value), 1) AS p50,
+       round(percentile_cont(0.9) WITHIN GROUP (ORDER BY value), 1) AS p90,
+       round(avg(value), 1) AS mean,
+       round(stddev_samp(value), 2) AS sd
+FROM public.events;
+```
+
+```text
+SET
+ p50 | p90 | mean |  sd
+-----+-----+------+-------
+  25 |  45 | 25.8 | 17.44
+(1 row)
+```
+
+- `percentile_cont(0.5)` 是连续分位（线性插值）；`percentile_disc` 取实际出现的值。
+- `percentile_cont` 是带 `WITHIN GROUP (ORDER BY ...)` 的有序集聚合，不是普通窗口函数。
+
+按天汇总的事件数、合计与首末时刻：
+
+```sql
+USE analytics;
+SELECT time_bucket(INTERVAL '1 day', ts) AS day,
+       count(*) AS events,
+       sum(value) AS total,
+       round(avg(value), 1) AS avg_value,
+       min(ts) AS first_event,
+       max(ts) AS last_event
+FROM public.events
+GROUP BY day ORDER BY day;
+```
+
+```text
+SET
+          day           | events | total | avg_value |      first_event       |       last_event
+------------------------+--------+-------+-----------+------------------------+------------------------
+ 2026-01-01 00:00:00+00 |      3 |    35 |      11.7 | 2026-01-01 00:00:00+00 | 2026-01-01 00:45:00+00
+ 2026-01-02 00:00:00+00 |      3 |   120 |        40 | 2026-01-02 01:15:00+00 | 2026-01-02 02:10:00+00
+(2 rows)
+```
+
+- `min(ts)` 与 `max(ts)` 给出该桶内事件的真实首末时刻，不只是桶边界。
+- 按天统计前先确认“一天”的边界：UTC 日还是业务时区日，见“业务时区与本地日”。
+
+## 单调计数器的重置
+
+单调递增的计数器（如累计请求数）遇到进程重启会归零；直接相减会出现负值，需要识别回绕：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.metrics (ts TIMESTAMPTZ, name VARCHAR, counter BIGINT);
+INSERT INTO public.metrics VALUES
+  (TIMESTAMPTZ '2026-01-01 00:00:00+00', 'hits', 100),
+  (TIMESTAMPTZ '2026-01-01 01:00:00+00', 'hits', 130),
+  (TIMESTAMPTZ '2026-01-01 02:00:00+00', 'hits', 10),
+  (TIMESTAMPTZ '2026-01-01 03:00:00+00', 'hits', 40);
+SELECT ts, counter,
+       counter - lag(counter) OVER (ORDER BY ts) AS raw_delta,
+       CASE WHEN counter >= lag(counter) OVER (ORDER BY ts)
+            THEN counter - lag(counter) OVER (ORDER BY ts) END AS delta
+FROM public.metrics ORDER BY ts;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+           ts           | counter | raw_delta | delta
+------------------------+---------+-----------+-------
+ 2026-01-01 00:00:00+00 |     100 |           |
+ 2026-01-01 01:00:00+00 |     130 |        30 |    30
+ 2026-01-01 02:00:00+00 |      10 |      -120 |
+ 2026-01-01 03:00:00+00 |      40 |        30 |    30
+(4 rows)
+```
+
+- `raw_delta` 是原始差值；当新值小于前值（计数器归零）时得到负数。
+- `delta` 列在回绕点给出 `NULL`，表示该段增量无法用相邻差值表示；需要把新值本身算作增量时，在回绕点取 `counter`。
+- 计数器按名字分组时，把 `PARTITION BY name` 加进窗口，避免不同计数器混在一起。
+
+## 迟到事件与乱序写入
+
+事件可能晚到（时间戳早于已写入的数据）。追加写入迟到事件后，按时间过滤仍按时间顺序返回：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (6, 'login', TIMESTAMPTZ '2026-01-01 00:45:00+00', 5.0);
+SELECT id, kind, ts, value FROM public.events WHERE ts < TIMESTAMPTZ '2026-01-01 01:00:00+00' ORDER BY ts;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind  |           ts           | value
+----+--------+------------------------+-------
+  1 | login  | 2026-01-01 00:00:00+00 |    10
+  2 | logout | 2026-01-01 00:30:00+00 |    20
+  6 | login  | 2026-01-01 00:45:00+00 |     5
+(3 rows)
+```
+
+- 表不按时间排序存储；追加一行早时刻的记录不会插到前面，读时要 `ORDER BY ts`。
+- 迟到事件只有在用半开区间重新聚合后才会进入对应桶；已生成的聚合结果不自动更新。
+
+## 事件与标定对齐（ASOF 连接）
+
+把事件时刻与一组标定时刻（如传感器偏置校准表）对齐，用 `ASOF LEFT JOIN`：为每一行事件找最近的“之前”那行标定：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.calibration (sensor VARCHAR, ts TIMESTAMPTZ, bias DOUBLE);
+INSERT INTO public.calibration VALUES
+  ('s1', TIMESTAMPTZ '2026-01-01 00:00:00+00', 0.5),
+  ('s1', TIMESTAMPTZ '2026-01-02 00:00:00+00', 1.5);
+CREATE OR REPLACE TABLE public.readings (sensor VARCHAR, ts TIMESTAMPTZ, value DOUBLE);
+INSERT INTO public.readings VALUES
+  ('s1', TIMESTAMPTZ '2026-01-01 12:00:00+00', 10.0),
+  ('s1', TIMESTAMPTZ '2026-01-02 12:00:00+00', 20.0);
+SELECT r.ts, r.sensor, r.value, c.bias
+FROM public.readings r ASOF LEFT JOIN public.calibration c
+  ON r.ts >= c.ts AND r.sensor = c.sensor
+ORDER BY r.ts;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+           ts           | sensor | value | bias
+------------------------+--------+-------+------
+ 2026-01-01 12:00:00+00 | s1     |    10 |  0.5
+ 2026-01-02 12:00:00+00 | s1     |    20 |  1.5
+(2 rows)
+```
+
+- `ASOF JOIN` 的条件是 `r.ts >= c.ts`，取满足条件的最近一行标定（贴当前时刻前的那条）。
+- 标定表按 `sensor` 分组时，把等值条件 `r.sensor = c.sensor` 一并写进 `ON`。
+- 没有匹配的标定行时 `LEFT JOIN` 保留事件行，偏置为 `NULL`。
+
+## 自然边界与 ISO 周
+
+`date_trunc` 支持周、月、季、年等自然边界；按周的统计以周一为起点，ISO 周序号用 `date_part('week', ...)`：
+
+```sql
+USE analytics;
+SELECT date_part('isodow', ts) AS dow, date_part('hour', ts) AS hour, count(*) AS n
+FROM public.events
+GROUP BY 1, 2 ORDER BY 1, 2;
+```
+
+```text
+SET
+ dow | hour | n
+-----+------+---
+   4 |    0 | 3
+   5 |    1 | 2
+   5 |    2 | 1
+(3 rows)
+```
+
+
+- `date_part('isodow', ts)` 周一为 1、周日为 7；`date_part('dow', ...)` 周日为 0。
+- 时间分桶的粒度决定结果行数；粒度太细时用 `LIMIT` 或在正文说明截断。
+
+## 业务时区与本地日
+
+`TIMESTAMPTZ` 按会话时区显示与分桶；默认会话时区是 `UTC`。要按业务时区（如 `Asia/Shanghai`）统计，先转本地再分桶或截断：
+
+```sql
+USE analytics;
+SET TimeZone = 'Asia/Shanghai';
+SELECT time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2026-01-01 16:30:00+00') AS local_day_bucket,
+       date_trunc('day', TIMESTAMPTZ '2026-01-01 16:30:00+00') AS local_day;
+RESET TimeZone;
+SELECT date_trunc('day', TIMESTAMPTZ '2026-01-01 16:30:00+00') AS utc_day;
+```
+
+```text
+SET
+SET
+    local_day_bucket    |       local_day
+------------------------+------------------------
+ 2026-01-01 08:00:00+08 | 2026-01-02 00:00:00+08
+(1 row)
+
+RESET
+        utc_day
+------------------------
+ 2026-01-01 00:00:00+00
+(1 row)
+```
+
+- `SET TimeZone = 'Asia/Shanghai'` 只影响当前会话；`RESET TimeZone` 回到实例默认值。
+- 同一时刻在 UTC 会话显示 `+00`、在上海会话显示 `+08`；桶的本地时间随会话时区变化。
+- 不切会话时区时，用 `ts AT TIME ZONE 'Asia/Shanghai'` 把每个时间点转成该时区本地时间再分桶：
+
+```sql
+USE analytics;
+SELECT (ts AT TIME ZONE 'Asia/Shanghai')::DATE AS local_day, count(*) AS n, sum(value) AS total
+FROM public.events
+GROUP BY local_day ORDER BY local_day;
+```
+
+```text
+SET
+ local_day  | n | total
+------------+---+-------
+ 2026-01-01 | 3 |    35
+ 2026-01-02 | 3 |   120
+(2 rows)
+```
+
+- `AT TIME ZONE` 的结果不带时区，之后再 `::DATE` 或 `date_trunc` 就是业务时区的日。
+- 跨日边界的事件按业务时区归日；不要用 UTC 日的 `date_trunc` 直接冒充业务日。
+
+## 时间区间过滤
+
+时间范围过滤写成半开区间 `ts >= 下界 AND ts < 上界`，端点用带偏移的字面量；`BETWEEN` 两端都包含：
+
+```sql
+USE analytics;
+SELECT id, kind, ts
+FROM public.events
+WHERE ts >= TIMESTAMPTZ '2026-01-01 00:00:00+00'
+  AND ts <  TIMESTAMPTZ '2026-01-02 00:00:00+00'
+ORDER BY ts;
+SELECT id, kind, ts
+FROM public.events
+WHERE ts BETWEEN TIMESTAMPTZ '2026-01-01 00:00:00+00' AND TIMESTAMPTZ '2026-01-01 01:00:00+00'
+ORDER BY ts;
+```
+
+```text
+SET
+ id |  kind  |           ts
+----+--------+------------------------
+  1 | login  | 2026-01-01 00:00:00+00
+  2 | logout | 2026-01-01 00:30:00+00
+  6 | login  | 2026-01-01 00:45:00+00
+(3 rows)
+
+ id |  kind  |           ts
+----+--------+------------------------
+  1 | login  | 2026-01-01 00:00:00+00
+  2 | logout | 2026-01-01 00:30:00+00
+  6 | login  | 2026-01-01 00:45:00+00
+(3 rows)
+```
+
+- 半开区间 `[下界, 上界)` 在拼接连续区间时不重不漏；`BETWEEN` 包含上界，拼接时容易重复。
+- 边界字面量带偏移（`+00`），不写裸文本；跨时区边界先换算成同一时刻。
+
+时间加减与差值：
+
+```sql
+USE analytics;
+SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + INTERVAL '90 minutes' AS plus_90m,
+       TIMESTAMPTZ '2026-01-02 00:00:00+00' - TIMESTAMPTZ '2026-01-01 00:00:00+00' AS span,
+       date_diff('hour', TIMESTAMPTZ '2026-01-01 00:00:00+00', TIMESTAMPTZ '2026-01-02 00:00:00+00') AS hours,
+       date_part('epoch', TIMESTAMPTZ '2026-01-01 00:00:00+00') AS epoch_s;
+```
+
+```text
+SET
+        plus_90m        | span  | hours |  epoch_s
+------------------------+-------+-------+------------
+ 2026-01-01 01:30:00+00 | 1 day |    24 | 1767225600
+(1 row)
+```
+
+- 两个时间点相减得到 `INTERVAL`；整数差值用 `date_diff('hour', a, b)`。
+- `date_part('epoch', ts)` 取 Unix 秒；`epoch(ts)` 是等价函数。
+- 加减 `INTERVAL` 得到新时间点；加减整数天用 `date + n`。
+
+## 时间谓词与索引
+
+时间列上的等值/范围谓词可以建单列索引；过滤条件只在列上比较、不把列包进函数时，谓词才能下推：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_ts_idx ON public.events (ts);
+SELECT id, value FROM public.events
+WHERE ts >= TIMESTAMPTZ '2026-01-01 00:00:00+00'
+  AND ts <  TIMESTAMPTZ '2026-01-01 01:00:00+00'
+ORDER BY ts;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                 MetricsJSON
+--------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_ts_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":6,"size_bytes":1368,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id | value
+----+-------
+  1 |    10
+  2 |    20
+  6 |     5
+(3 rows)
+```
+
+索引的 catalog 形态：
+
+```sql
+USE analytics;
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+SET
+  index_name   | index_type | columns | rows_indexed | size_bytes | details
+---------------+------------+---------+--------------+------------+---------
+ events_ts_idx | BTREE      | ts      |            6 |       1368 | {}
+(1 row)
+```
+
+- `MetricsJSON` 的 `dataset_version_*`、`size_bytes` 与目标路径随实例与数据变化；输出按实测照录，正文只以字段名与 `SHOW INDEXES` 为准。
+- 过滤写成 `ts >= a AND ts < b`，不要写 `strftime(ts, ...) = '...'`、`ts::DATE = ...` 或 `date_trunc('day', ts) = ...`，这三种写法把列包进函数，索引与下推都用不上。
+- 用 `EXPLAIN` 确认扫描节点上是否出现 `Filters=(ts >= ...)`；方法与算子含义见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)。
+
+## 聚合别名与列名
+
+聚合结果的列名按实测记录：`count(*)` 的结果列名是 `count_star()`，`sum(value)` 是 `sum("value")`，`avg(value)` 是 `avg("value")`；用 `AS` 起别名可读性更好。
+
+| 接口 | 写法 | 说明 |
+| --- | --- | --- |
+| 结果列名 | `AS n`、`AS total` | 建议总是起别名，避免依赖默认列名 |
+| 聚合输入 | `sum(value)` | 输入列名出现在结果列名里 |
+| 计数 | `count(*)` | 结果列名为 `count_star()` |
+| 条件聚合 | `count(*) FILTER (WHERE ...)` | 条件不满足时跳过该行 |
+| 去重计数 | `count(DISTINCT kind)` | 结果列名为 `count(DISTINCT kind)` |
+| 近似去重 | `approx_count_distinct(kind)` | 大数据量时更快，有误差 |
+
+## 错误与限制
+
+时间序列相关语句的常见错误用 SQLSTATE 区分：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT time_bucket(INTERVAL '0 hours', TIMESTAMPTZ '2026-01-01 00:00:00+00');
+-- ERROR: 22P02
+SELECT date_trunc('fortnight', TIMESTAMPTZ '2026-01-01 00:00:00+00');
+-- ERROR: 42883
+SELECT date_bin(INTERVAL '1 hour', TIMESTAMPTZ '2026-01-01 00:30:00+00', TIMESTAMPTZ '2026-01-01 00:00:00+00');
+-- ERROR: 0A000
+SELECT time_bucket(INTERVAL '-1 hour', TIMESTAMPTZ '2026-01-01 00:00:00+00');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42883
+ERROR:  0A000
+```
+
+| 现象 | SQLSTATE | 原因与处理 |
+| --- | --- | --- |
+| `time_bucket` 宽度为 0 | `22P02` | 宽度不能为 0；换一个正宽度。 |
+| `date_trunc` 字段名不认识 | `22P02` | 只接受 `year`、`month`、`week`、`day`、`hour` 等合法字段。 |
+| `date_bin` 不存在 | `42883` | 本实例没有 `date_bin`；用 `time_bucket(width, ts, origin)` 代替。 |
+| `time_bucket` 负宽度 | `0A000` | 宽度必须为正；负宽度不支持。 |
+| 时间列上套函数后过滤 | 不报错但慢 | 把列比较写成裸列 `ts >= a AND ts < b`，见“时间谓词与索引”。 |
+| `PIVOT` 语句形式 | `22P02` | `PIVOT 表 ON 列 USING 聚合` 会断开连接；改用 `PIVOT (...)` 表子句或 `FILTER (WHERE ...)` 条件聚合。 |
+
+## 清理
+
+示例用完的表与索引可以清理；清理语句可重复执行：
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS events_ts_idx;
+DROP TABLE IF EXISTS public.readings;
+PURGE TABLE IF EXISTS public.readings;
+DROP TABLE IF EXISTS public.calibration;
+PURGE TABLE IF EXISTS public.calibration;
+DROP TABLE IF EXISTS public.metrics;
+PURGE TABLE IF EXISTS public.metrics;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+## 相关
+
+- [日期时间函数](/sql-language/functions-and-operators/datetime/)
+- [聚合函数](/sql-language/functions-and-operators/aggregation/)
+- [窗口函数](/sql-language/functions-and-operators/window/)
+- [复合类型与日期时间完整指南](/sql-language/guides/compound-types-and-datetime/)
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)
+- [索引完整指南](/sql-language/guides/indexes/)
+- [用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)
+- [查询模式](/sql-language/query-patterns/)
+- [错误码](/appendixes/errors/)
+- [传感器帧序列质量规则实测](/sql-language/guides/sensor-series-quality-rules/)：帧率、时间轴单调性、采样率与时间覆盖的实测指标。

@@ -1,0 +1,539 @@
+---
+title: 扩展与自建函数完整指南
+description: 扩展仓库、INSTALL/LOAD/UPDATE EXTENSIONS 的实测行为，扩展开关与策略、函数库与 CREATE FUNCTION/DROP FUNCTION、hyleon_functions() 状态、错误分支与上线核对。
+sidebar:
+  order: 20
+---
+
+## 本章范围
+
+本页把服务端的扩展装载与自建函数讲全：先给扩展开关与语句一览，再走“定义仓库 → 安装 → 加载 → 更新 → 声明 C 函数 → 调用与核对状态 → 撤销”的完整实测流程，最后收在策略边界、错误分支、限制与上线核对。
+
+- 语句语法与参数：[INSTALL](/sql-language/other-statements/install/)、[LOAD](/sql-language/other-statements/load/)、[UPDATE EXTENSIONS](/sql-language/other-statements/update-extensions/)、[EXTENSION REPOSITORY](/sql-language/other-statements/extension-repository/)、[CREATE FUNCTION](/sql-language/functions-and-operators/udf/create-function/)、[DROP FUNCTION](/sql-language/functions-and-operators/udf/drop-function/)。
+- 部署视角的扩展与函数库管理、内置业务域函数分类：[扩展与函数库](/administration/extensions/)。
+- 教程最短路径：[扩展装载与自建函数](/tutorial/extensions/)。
+- 部署配置键与 SQL 设置对应关系：[配置参考](/administration/configuration/)、[配置索引](/appendixes/config-index/)。
+- SQLSTATE 含义：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库执行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。示例里的仓库公钥指纹、函数库目录与安装路径随实例与部署配置变化，正文说明口径。第一块带 `\set VERBOSITY sqlstate`，错误示例只显示 SQLSTATE。本页会把实例级设置 `allow_extension_repositories` 从默认 `undecided` 改为 `allowed` 并登记 `analytics_repo`，这两步运行期不可回退；整页要在全新实例上顺序执行，重跑前先重启实例。
+
+## 1. 扩展开关核对
+
+扩展相关的开关与路径先看 `SHOW` 的结果：仓库策略默认 `undecided`、社区扩展默认关闭、语法扩展只看部署给的列表、函数库裸名搜索目录由部署配置决定：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+SHOW allow_extension_repositories;
+SHOW allow_community_extensions;
+SHOW active_grammar_extensions;
+SHOW hyleon_dynamic_library_path;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ allow_extension_repositories
+------------------------------
+ undecided
+(1 row)
+
+ allow_community_extensions
+----------------------------
+ f
+(1 row)
+
+ active_grammar_extensions
+---------------------------
+ {physical_ai}
+(1 row)
+
+ hyleon_dynamic_library_path
+----------------------------
+ /tmp/hyleon-example/library
+(1 row)
+```
+
+- `allow_extension_repositories` 取 `undecided`、`allowed`、`forbidden`，部署默认 `undecided`：拒绝新登记仓库（`42501`），但保留已有仓库的信任。
+- `allow_community_extensions` 部署默认 `false`，运行期不能改：`SET`、`RESET` 都返回 `22P02`。
+- `active_grammar_extensions` 是部署级设置，客户端修改返回 `55P02`；实际启用的列表以 `SHOW` 为准。
+- `hyleon_dynamic_library_path` 对应配置文件键 `engine.dynamic_library_path`，是函数库裸名的搜索目录，必须是绝对路径。
+
+## 2. 语句与函数一览
+
+| 语句或函数 | 作用 | 关键点 |
+| --- | --- | --- |
+| `CREATE EXTENSION REPOSITORY` | 登记仓库名、文件前缀与签名公钥 | 需要 `allow_extension_repositories = 'allowed'`，否则 `42501` |
+| `DROP EXTENSION REPOSITORY` | 删除仓库定义 | 不删除已安装扩展与文件；未登记返回 `42P01` |
+| `INSTALL` | 把扩展文件取到服务端 | 只取文件不加载；`FORCE`、`VERSION`、`AND LOAD` |
+| `LOAD` | 把已安装扩展加载进当前实例 | 会执行扩展代码；`AS` 指定别名 |
+| `UPDATE EXTENSIONS` | 更新全部或列出的已安装扩展 | 失败时已安装版本不变；列出未安装扩展返回 `22P02` |
+| `CREATE FUNCTION ... LANGUAGE C` | 把函数库符号登记成 SQL 函数 | 实例级对象；符号名必须与函数名一致 |
+| `DROP FUNCTION` | 删除已声明函数或同名宏 | 不删库文件；重复删除已删除的 C 函数返回 `42P01` |
+| `hyleon_functions()` | 列出已声明函数与状态 | `state` 有 `active` 与 `disabled`，另有 `restore_error` |
+
+- 安装与加载是两个步骤：`INSTALL` 不执行代码，`LOAD` 才把代码加载进实例；`INSTALL ... AND LOAD` 一次完成两步。
+- 仓库只记录来源与公钥，不下载文件；`INSTALL`、`UPDATE EXTENSIONS` 与 `LOAD` 才访问仓库前缀或函数库目录。
+- 函数是实例级对象，没有 catalog 与 schema；声明记在元数据存储里，重启后自动恢复。
+
+## 3. 准备示例仓库
+
+**默认策略下登记仓库被拒绝。** `allow_extension_repositories` 为 `undecided` 时，带公钥的仓库定义返回权限错误：
+
+```sql
+CREATE EXTENSION REPOSITORY IF NOT EXISTS analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY '<public-key>';
+-- ERROR: 42501
+```
+
+```text
+ERROR:  42501
+```
+
+- 仓库定义登记“扩展名 → 文件前缀”的映射与签名公钥；`PREFIX` 是服务端可访问的前缀，公钥是发布方的 2048 位 RSA 公钥，指纹随公钥变化。
+- 前缀不存在或不可访问时返回 `42501`；公钥不是有效 base64 或不是 2048 位 RSA 公钥时返回 `22P02`。
+- 策略只能单向收紧：`undecided` → `allowed` 或 `forbidden`，`allowed` → `forbidden`；改回 `undecided` 返回 `22P02`。
+
+## 4. 开关策略
+
+`SET allow_extension_repositories` 把策略从默认 `undecided` 改为 `allowed` 后才能登记仓库；`allowed` 是运行期允许登记的唯一取值：
+
+```sql
+SET allow_extension_repositories = 'allowed';
+SHOW allow_extension_repositories;
+```
+
+```text
+SET
+ allow_extension_repositories
+------------------------------
+ allowed
+(1 row)
+```
+
+非合法取值与改回 `undecided` 都返回 `22P02`：
+
+```sql
+SET allow_extension_repositories = 'bogus';
+-- ERROR: 22P02
+SET allow_extension_repositories = 'undecided';
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `allow_extension_repositories` 是全局设置，同一实例上的会话看到的是同一取值；生产环境按部署策略配置，不在会话里临时放开。
+- 运行期只能从 `undecided` 改为 `allowed` 或 `forbidden`，或从 `allowed` 改为 `forbidden`；改回 `undecided` 与非法取值都返回 `22P02`。
+- `forbidden` 会让所有新仓库定义被拒绝，且不能改回；本页不演示改为 `forbidden`，只在[策略与只读边界](#12-策略与只读边界)说明。
+
+## 5. 登记与维护仓库
+
+**登记仓库。** 策略为 `allowed` 时登记 `analytics_repo`，语句返回仓库名、前缀与公钥指纹：
+
+```sql
+CREATE EXTENSION REPOSITORY IF NOT EXISTS analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+```
+
+```text
+ repository_name |            prefix             |                             key_fingerprints
+-----------------+-------------------------------+---------------------------------------------------------------------------
+ analytics_repo  | /tmp/hyleon-example/extensions | {sha256:44cf47daec1139fb57583c6a6f61fe7a6ce46a5db5b0f83d61dbab027923686b}
+(1 row)
+```
+
+- `CREATE EXTENSION REPOSITORY` 的输出列出 `repository_name`、`prefix` 与 `key_fingerprints` 三列；指纹是公钥的 SHA-256，公钥变化会更新指纹。
+- 已登记同名仓库再写（不带 `IF NOT EXISTS`）返回 `42P07`；`CREATE OR REPLACE` 用新的前缀与公钥替换旧定义。
+- 删除不存在的仓库（不带 `IF EXISTS`）返回 `42P01`；`DROP EXTENSION REPOSITORY IF EXISTS` 对不存在的名字也成功，返回 `Success` 结果集。
+
+**替换、重复登记与删除。** 不带 `IF NOT EXISTS` 重复登记返回 `42P07`；`CREATE OR REPLACE` 用新前缀替换旧定义并返回同样的三列；`DROP EXTENSION REPOSITORY` 成功的输出是 `Success` 结果集，删除后重复删除返回 `42P01`：
+
+```sql
+-- ERROR: 42P07
+CREATE EXTENSION REPOSITORY analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+CREATE OR REPLACE EXTENSION REPOSITORY analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extversions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+DROP EXTENSION REPOSITORY analytics_repo;
+-- ERROR: 42P01
+DROP EXTENSION REPOSITORY analytics_repo;
+DROP EXTENSION REPOSITORY IF EXISTS analytics_repo;
+CREATE EXTENSION REPOSITORY analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+```
+
+```text
+ERROR:  42P07
+ repository_name |             prefix             |                             key_fingerprints
+-----------------+--------------------------------+---------------------------------------------------------------------------
+ analytics_repo  | /tmp/hyleon-example/extversions | {sha256:44cf47daec1139fb57583c6a6f61fe7a6ce46a5db5b0f83d61dbab027923686b}
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ERROR:  42P01
+ Success
+---------
+(0 rows)
+
+ repository_name |            prefix             |                             key_fingerprints
+-----------------+-------------------------------+---------------------------------------------------------------------------
+ analytics_repo  | /tmp/hyleon-example/extensions | {sha256:44cf47daec1139fb57583c6a6f61fe7a6ce46a5db5b0f83d61dbab027923686b}
+(1 row)
+```
+
+## 6. 安装扩展
+
+**安装的已知分支。** 安装把文件取到服务端但不执行代码；仓库前缀下没有对应扩展文件时返回 `58030`，`FROM` 写未登记的仓库名返回 `42804`（提示仓库路径用单引号写成字符串）：
+
+```sql
+INSTALL analytics_ext FROM analytics_repo;
+-- ERROR: 58030
+INSTALL analytics_ext FROM unknown_repo;
+-- ERROR: 42804
+INSTALL analytics_ext FROM '/tmp/hyleon-example/extensions';
+-- ERROR: 58030
+FORCE INSTALL analytics_ext FROM analytics_repo VERSION '0.1.0';
+-- ERROR: 58030
+```
+
+```text
+ERROR:  58030
+ERROR:  42804
+ERROR:  58030
+ERROR:  58030
+```
+
+- `FORCE` 写在 `INSTALL` 之前、`VERSION` 写在 `FROM` 之后；写到别处是 `42601` 语法错误。
+- 单引号字符串按仓库路径解析；路径下没有扩展文件、或按版本找不到文件时返回 `58030`。
+- 仓库前缀下没有对应扩展文件、或策略不允许时，安装返回 `58030` / `42501`。
+
+## 7. 加载扩展
+
+加载要求扩展文件已在服务端；加载未安装的扩展返回 `58030`，扩展名省略是 `42601` 语法错误：
+
+```sql
+LOAD analytics_ext;
+-- ERROR: 58030
+LOAD;
+-- ERROR: 42601
+LOAD analytics_ext AS analytics_alias;
+-- ERROR: 58030
+```
+
+```text
+ERROR:  58030
+ERROR:  42601
+ERROR:  58030
+```
+
+- `LOAD` 会执行扩展代码，只加载可信来源；加载是实例级动作，与具体 catalog 无关。
+- `AS` 给本次加载指定别名；扩展名既可写裸名也可写单引号字符串。
+
+## 8. 更新扩展
+
+没有可更新扩展时，`UPDATE EXTENSIONS;` 返回 5 列的 0 行结果集与 `UPDATE` 标签；列出未安装扩展返回 `22P02`：
+
+```sql
+UPDATE EXTENSIONS;
+```
+
+```text
+ extension_name | repository | update_result | previous_version | current_version
+----------------+------------+---------------+------------------+-----------------
+(0 rows)
+
+UPDATE
+```
+
+列出未安装的扩展返回 `22P02`：
+
+```sql
+UPDATE EXTENSIONS (analytics_ext);
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+```
+
+- `UPDATE EXTENSIONS [(<names>)]` 更新全部或列出的扩展；省略列表时更新全部。
+- 更新失败时已安装版本保持不变；更新后重新 `LOAD` 才生效，并核对函数签名。
+
+## 9. 声明自建函数
+
+声明前确认函数库在部署配置的 `hyleon_dynamic_library_path` 目录下。以下使用示例库 `hyleon_test_udf`：先声明标量与表函数并立即调用，再用 `hyleon_functions()` 看状态：
+
+```sql
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+SELECT udf_add(41) AS result;
+CREATE FUNCTION udf_range(n BIGINT) RETURNS TABLE(range BIGINT) AS 'hyleon_test_udf', 'udf_range' LANGUAGE C;
+SELECT range FROM udf_range(3) ORDER BY range;
+CREATE FUNCTION udf_columns(spec VARCHAR) RETURNS TABLE(value BIGINT) AS 'hyleon_test_udf', 'udf_columns' LANGUAGE C;
+SELECT * FROM udf_columns('first,second,third');
+```
+
+```text
+CREATE FUNCTION
+ result
+--------
+   1041
+(1 row)
+
+CREATE FUNCTION
+ range
+-------
+     0
+     1
+     2
+(3 rows)
+
+CREATE FUNCTION
+ first | second | third
+-------+--------+-------
+     0 |      1 |     2
+(1 row)
+```
+
+**查看已声明函数。** `hyleon_functions()` 返回每个已声明函数的签名、库、摘要与状态；状态为 `active` 的函数可直接调用：
+
+```sql
+SELECT name, arguments, returns, library, state
+FROM hyleon_functions()
+WHERE name IN ('udf_add', 'udf_range', 'udf_columns')
+ORDER BY name;
+```
+
+```text
+    name     | arguments |    returns    |    library     | state
+-------------+-----------+---------------+----------------+--------
+ udf_add     | INTEGER   | INTEGER       | hyleon_test_udf | active
+ udf_columns | VARCHAR   | TABLE(BIGINT) | hyleon_test_udf | active
+ udf_range   | BIGINT    | TABLE(BIGINT) | hyleon_test_udf | active
+(3 rows)
+```
+
+- `arguments` 与 `returns` 是声明的类型列表；参数名与 `RETURNS TABLE` 的列名都不保留。
+- `state` 为 `active` 表示声明生效；`disabled` 表示该声明已 `DROP`（登记仍在，见[撤销声明](#11-撤销声明)）；`restore_error` 记录启动恢复失败的原因（例如库文件缺失）。
+- 自建函数名是实例级对象，不接受 catalog 或 schema 前缀。
+
+**幂等声明。** `IF NOT EXISTS` 在同名声明已存在时直接跳过；`CREATE OR REPLACE` 覆盖同名声明。先用 `IF NOT EXISTS` 重放一次，再用调用确认原声明未被改动：
+
+```sql
+CREATE FUNCTION IF NOT EXISTS udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+SELECT udf_add(41) AS result;
+```
+
+```text
+CREATE FUNCTION
+ result
+--------
+   1041
+(1 row)
+```
+
+- 同一符号不能被另一个库覆盖：跨库 `CREATE OR REPLACE` 返回 `42804`。
+- 同名重复声明（既非 `OR REPLACE` 也非 `IF NOT EXISTS`）返回 `42P07`。
+- 声明覆盖前先确认调用方；覆盖后函数名与符号必须继续一致。
+
+**调用错误分支。** 参数个数不对返回 `42883`，参数类型不匹配返回 `22P02`：
+
+```sql
+SELECT udf_add(1, 2);
+-- ERROR: 42883
+SELECT udf_add('abc');
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  42883
+ERROR:  22P02
+```
+
+- 调用错误的 SQLSTATE 按类型与参数区分；按[错误码](/appendixes/errors/)的 SQLSTATE 分支，不按错误文本匹配。
+- 已 `DROP` 的 C 函数调用返回 `22P02`，见[撤销声明](#11-撤销声明)。
+
+## 10. 声明错误分支
+
+语言不是 `C` 返回 `42601`；限定函数名返回 `42804`；符号与签名不匹配返回 `42804`；重复声明返回 `42P07`；库缺失返回 `58030`；非法公钥返回 `22P02`：
+
+```sql
+CREATE FUNCTION wrong_language(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf' LANGUAGE sql;
+-- ERROR: 42601
+CREATE FUNCTION analytics.public.event_score(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_double(x BIGINT) RETURNS BIGINT AS 'hyleon_test_udf', 'udf_double' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42P07
+CREATE FUNCTION no_such_library(x INTEGER) RETURNS INTEGER AS 'not_a_library' LANGUAGE C;
+-- ERROR: 58030
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf_twin', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+```
+
+```text
+ERROR:  42601
+ERROR:  42804
+ERROR:  42804
+ERROR:  42P07
+ERROR:  58030
+ERROR:  42804
+```
+
+- 只支持 `LANGUAGE C`；其它语言返回 `42601`。
+- 函数名只写裸名；写 catalog 或 schema 前缀返回 `42804`。
+- 库必须位于 `hyleon_dynamic_library_path` 下：库缺失返回 `58030`，路径越界返回 `42501`。
+- 公钥不是有效 2048 位 RSA 公钥时，仓库定义返回 `22P02`。
+
+## 11. 撤销声明
+
+`DROP FUNCTION` 删除 C 函数声明，函数名保留在元数据存储中并变为 `disabled`；删除后调用返回 `22P02`，重复删除返回 `42P01`，`DROP FUNCTION IF EXISTS` 幂等：
+
+```sql
+DROP FUNCTION udf_columns;
+-- ERROR: 22P02
+SELECT * FROM udf_columns('a');
+-- ERROR: 42P01
+DROP FUNCTION udf_columns;
+DROP FUNCTION IF EXISTS udf_columns;
+SELECT name, state FROM hyleon_functions() WHERE name = 'udf_columns';
+```
+
+```text
+DROP FUNCTION
+ERROR:  22P02
+ERROR:  42P01
+DROP FUNCTION
+    name     |  state
+-------------+----------
+ udf_columns | disabled
+(1 row)
+```
+
+- 删除只结束声明与调用关系，不删除磁盘上的函数库文件；`disabled` 状态的函数在当前实例调用返回 `22P02`，登记行仍在并占用函数名。
+- 同名重建用 `CREATE OR REPLACE FUNCTION`；已 `DROP` 的 C 函数不能直接 `CREATE FUNCTION` 重建（返回 `42P07`）。
+- 默认 catalog 下同名宏也能被 `DROP FUNCTION` 删除（已创建 catalog 里不删除，需用 `DROP MACRO`，见[宏完整指南](/sql-language/guides/macros/)）；宏删除后再次调用按函数不存在处理，返回 `42883`。
+
+## 12. 策略与只读边界
+
+`allow_community_extensions` 在运行期不可修改，`allow_extension_repositories` 改到 `allowed` 后不能改回 `undecided`，也不能再改成别的取值；只读 catalog 不开放安装与加载：
+
+```sql
+SET allow_community_extensions = true;
+-- ERROR: 22P02
+RESET allow_community_extensions;
+-- ERROR: 22P02
+USE hyleon_ro;
+CREATE TABLE public.t1 (id INT);
+-- ERROR: 25006
+USE hyleon;
+SET allow_extension_repositories = 'undecided';
+-- ERROR: 22P02
+SHOW allow_extension_repositories;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+SET
+ERROR:  25006
+SET
+ERROR:  22P02
+ allow_extension_repositories
+------------------------------
+ allowed
+(1 row)
+```
+
+- `allow_community_extensions` 由部署默认 `false` 并固定；需要社区来源时按部署流程调整。
+- 只读 catalog 上的写入与生命周期语句返回 `25006`；`INSTALL`、`LOAD` 与 `CREATE FUNCTION` 是实例级语句，在只读 catalog 下仍可用，扩展由部署期准备。
+- 仓库前缀与公钥属于部署配置，变更走部署评审并保留上一份可用配置。
+- `forbidden` 同样只能前进不能回退，且会拒绝所有新仓库定义；本页不改到 `forbidden`，策略停在 `allowed` 并保留 `analytics_repo`，全量重跑示例前重启实例。
+
+## 13. 限制与错误速查
+
+| 现象 | SQLSTATE | 原因与处理 |
+| --- | --- | --- |
+| 登记仓库被拒 | `42501` | `allow_extension_repositories` 不是 `allowed`；或前缀不可访问 |
+| 公钥无效 | `22P02` | 公钥不是有效 base64 或不是 2048 位 RSA 公钥 |
+| 策略改回 `undecided` | `22P02` | 策略只能单向收紧；需改部署配置并重启 |
+| 重复登记仓库 | `42P07` | 已存在同名仓库；加 `IF NOT EXISTS` 或用 `OR REPLACE` |
+| 删除不存在的仓库 | `42P01` | 加 `IF EXISTS` |
+| 安装找不到扩展 | `58030` | 仓库前缀下没有对应扩展文件；核对前缀与版本 |
+| `FROM` 写未登记仓库名 | `42804` | 未加引号的仓库名按已登记仓库校验；路径写单引号字符串 |
+| 加载未安装扩展 | `58030` | 先 `INSTALL`，或由部署放置文件 |
+| 列出未安装扩展 | `22P02` | 只列已安装的扩展 |
+| 声明语言不是 `C` | `42601` | 改成 `LANGUAGE C` |
+| 限定函数名 | `42804` | 只写裸函数名 |
+| 符号或签名不匹配 | `42804` | 符号名与函数名一致；按库实际签名声明 |
+| 重复声明 | `42P07` | 用 `OR REPLACE`、`IF NOT EXISTS`，或先 `DROP FUNCTION` |
+| 跨库覆盖符号 | `42804` | 同一符号不能由另一个库覆盖 |
+| 库缺失 | `58030` | 库不在 `hyleon_dynamic_library_path` 下或名字写错 |
+| 库路径越界 | `42501` | 把库放到部署允许的目录 |
+| 调用参数个数不对 | `42883` | 按签名传参 |
+| 调用参数类型不匹配 | `22P02` | 按 `arguments` 列的类型传参 |
+| 删除已删除的 C 函数 | `42P01` | 加 `IF EXISTS` |
+| 只读 catalog 写入 | `25006` | 用读写实例或可写 catalog |
+| 部署级设置被改 | `55P02` | 改部署配置并重启 |
+
+## 14. 上线核对
+
+1. 部署把函数库放到 `engine.dynamic_library_path` 目录（绝对路径）；需要仓库时把 `allow_extension_repositories` 设为 `allowed` 并在部署配置里固定。
+2. 登记仓库时核对前缀与公钥来自受信任渠道，`CREATE EXTENSION REPOSITORY` 的输出与预期一致。
+3. 安装、加载分开验证：`INSTALL` 后核对仓库前缀下的文件，`LOAD` 后核对函数。
+4. 用 `hyleon_functions()` 核对已声明函数的 `state` 与签名；`disabled` 或 `restore_error` 非空时先查库文件。
+5. 升级后先 `UPDATE EXTENSIONS` 再 `LOAD` 并复跑关键调用；失败时已安装版本保持不变。
+6. 保留上一份配置、仓库定义与库文件，记录版本、公钥指纹与验证结果，便于回滚。
+
+## 15. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 扩展与函数库有什么区别 | 扩展是服务端加载的代码包；函数库是提供 C 符号的库文件，用 `CREATE FUNCTION` 登记成 SQL 函数 |
+| 仓库会下载文件吗 | 不会，仓库只记录来源与公钥；`INSTALL`、`UPDATE EXTENSIONS` 与 `LOAD` 才访问文件 |
+| 能把仓库策略改回 `undecided` 吗 | 不能，运行期只能单向收紧，返回 `22P02`；改部署配置并重启 |
+| 社区扩展开关能 `SET` 吗 | 不能，`SET` 与 `RESET` 都返回 `22P02` |
+| 函数名能带 schema 吗 | 不能，函数名是实例级对象，带前缀返回 `42804` |
+| 声明失败报 `58030` 先查什么 | 库路径、库名与签名；核对 `hyleon_dynamic_library_path` 与库文件 |
+| `DROP FUNCTION` 后为什么不能直接重建 | 函数名仍被占用（状态 `disabled`）；用 `CREATE OR REPLACE FUNCTION` 恢复 |
+| 怎么确认函数已声明 | 用 `hyleon_functions()` 查 `state` 与 `restore_error` |
+| 只读 catalog 能用扩展吗 | 能；扩展语句是实例级的，只有表写入返回 `25006` |
+| 升级后扩展要重新加载吗 | 要，更新扩展后重新 `LOAD` 并核对函数签名与状态 |
+
+## 16. 相关
+
+- [扩展与函数库](/administration/extensions/)
+- [扩展装载与自建函数](/tutorial/extensions/)
+- [CREATE FUNCTION](/sql-language/functions-and-operators/udf/create-function/)
+- [DROP FUNCTION](/sql-language/functions-and-operators/udf/drop-function/)
+- [INSTALL](/sql-language/other-statements/install/)
+- [LOAD](/sql-language/other-statements/load/)
+- [UPDATE EXTENSIONS](/sql-language/other-statements/update-extensions/)
+- [EXTENSION REPOSITORY](/sql-language/other-statements/extension-repository/)
+- [配置参考](/administration/configuration/)

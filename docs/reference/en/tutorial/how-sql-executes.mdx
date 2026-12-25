@@ -1,0 +1,882 @@
+---
+title: How SQL executes
+description: "Quick start: walk through SQL execution on one reproducible events table and measure three-valued logic, aggregation and grouping, joins, sorting and deduplication, windows, subqueries, EXPLAIN plans and error branches."
+sidebar:
+  order: 40
+---
+
+## Scope
+
+After [Aggregation and grouping](/en/tutorial/aggregation/), [Joins](/en/tutorial/joins/) and [Reading EXPLAIN](/en/tutorial/explain-and-performance/), use this page to walk through how a statement executes: build a small data set, run each query and compare it with the plan the planner produces for filtering, null values, grouping, joins, sorting, windows, subqueries and `EXPLAIN`. See [How SQL executes](/en/sql-language/how-sql-executes/) for the full theory and pitfalls, [Execution and pushdown](/en/internals/execution-and-pushdown/) for executor and pushdown details, and [Reading EXPLAIN](/en/tutorial/explain-and-performance/) for reading plan columns.
+
+All output on this page comes from one continuous run: captured with `psql -X -P pager=off` and trailing spaces stripped, with `\pset null NULL` at session start so nulls print as `NULL`; error examples first run `\set VERBOSITY sqlstate` to keep only the SQLSTATE, and the SQL carries `-- ERROR: <SQLSTATE>` markers; `/tmp/hyleon-example/` is the example directory. Node names, estimated row counts and timings in plan text vary with version, data and run count: `rows=` is an estimate, `actual_rows=`, `time=` and `scan_wall=` are measured values. `MetricsJSON`, `size_bytes` of an index and `disk_bytes` / `snapshot_id` of a statistics summary vary with the instance and run count; the text only explains what the fields mean.
+
+## 1. Prepare analytics and two tables
+
+Create `analytics` and switch into it, then create `public.events` (five events, with nulls in both `label` and `score`) and `public.labels` (two display names covering only `alpha` and `gamma`). Both tables are dropped first; `events` also gets a `PURGE`, which ends its lifecycle and clears the same-name tombstone so every later `CREATE TABLE` starts from a clean state:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES
+  (1, 'alpha', 1.0),
+  (2, 'beta', NULL),
+  (3, 'alpha', 3.0),
+  (4, NULL, 4.0),
+  (5, 'alpha', 5.0);
+CREATE TABLE public.labels (label VARCHAR, display VARCHAR);
+INSERT INTO public.labels VALUES ('alpha', 'A'), ('gamma', 'G');
+SELECT id, label, score FROM public.events ORDER BY id;
+SELECT label, display FROM public.labels ORDER BY label;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label | score
+----+-------+-------
+  1 | alpha |     1
+  2 | beta  |  NULL
+  3 | alpha |     3
+  4 | NULL  |     4
+  5 | alpha |     5
+(5 rows)
+
+ label | display
+-------+---------
+ alpha | A
+ gamma | G
+(2 rows)
+```
+- `events` has five rows: `score` is null for `id` 2 and 4, and `label` is null for `id` 4; `labels` has no `beta` row.
+- The psql session prints nulls as `NULL` (`\pset null NULL`), so every result below is aligned and unambiguous; the default psql display leaves null cells blank.
+
+## 2. Three-valued logic
+
+A comparison has three outcomes: true, false and unknown (null). `WHERE` keeps only rows whose condition is true. The six comparisons in one `SELECT` show psql printing booleans as `t` and `f`, and the unknown result as `NULL`:
+
+```sql
+SELECT (1 = 1) AS t, (1 = 2) AS f, (NULL = 1) AS unknown, (NULL IS NULL) AS is_null,
+       (NOT (NULL = 1)) AS not_unknown, (NULL = NULL) AS null_eq_null;
+```
+
+```text
+ t | f | unknown | is_null | not_unknown | null_eq_null
+---+---+---------+---------+-------------+--------------
+ t | f | NULL    | t       | NULL        | NULL
+(1 row)
+```
+Then filter on the nullable columns of `events`: `label = NULL` matches nothing, `label IS NULL` matches exactly one row, and a null inside a `NOT IN` list turns the condition into unknown for the non-null rows too:
+
+```sql
+SELECT count(*) AS eq_null FROM public.events WHERE label = NULL;
+SELECT id FROM public.events WHERE label IS NULL ORDER BY id;
+SELECT id, label FROM public.events WHERE label NOT IN ('beta') ORDER BY id;
+SELECT id, label FROM public.events WHERE label NOT IN ('beta', NULL) ORDER BY id;
+SELECT id, coalesce(label, '(none)') AS label FROM public.events ORDER BY id;
+```
+
+```text
+ eq_null
+---------
+       0
+(1 row)
+
+ id
+----
+  4
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  3 | alpha
+  5 | alpha
+(3 rows)
+
+ id | label
+----+-------
+(0 rows)
+
+ id | label
+----+--------
+  1 | alpha
+  2 | beta
+  3 | alpha
+  4 | (none)
+  5 | alpha
+(5 rows)
+```
+- An unknown result is not `false`; `NOT (NULL = 1)` is still unknown.
+- `label NOT IN ('beta')` returns the three `alpha` rows: `beta` is false, the null `label` of `id` 4 is unknown and gets filtered out. With `NOT IN ('beta', NULL)` the null in the list makes the `alpha` rows unknown as well, so the result is empty.
+- `coalesce` turns a null into a comparable text value; use `NULLIF` when an empty string must be kept apart from a null.
+
+Nulls also have their own rules in arithmetic and in the NULL-handling functions; `NULLIF` turns an empty or repeated value into a null and `COALESCE` returns the first non-null value:
+
+```sql
+SELECT NULLIF('', '') AS empty_to_null, NULLIF('a', 'a') AS same_to_null, COALESCE(NULL, NULL, 'fallback') AS first_non_null;
+SELECT id, score + 1 AS score_plus_one FROM public.events ORDER BY id;
+SELECT id, label, score FROM public.events WHERE score <> 3 ORDER BY id;
+```
+
+```text
+ empty_to_null | same_to_null | first_non_null
+---------------+--------------+----------------
+ NULL          | NULL         | fallback
+(1 row)
+
+ id | score_plus_one
+----+----------------
+  1 |              2
+  2 |           NULL
+  3 |              4
+  4 |              5
+  5 |              6
+(5 rows)
+
+ id | label | score
+----+-------+-------
+  1 | alpha |     1
+  4 | NULL  |     4
+  5 | alpha |     5
+(3 rows)
+```
+- `NULLIF('', '')` returns a null, displayed as `NULL` (this page's psql session sets `\pset null NULL`); the same goes for `NULLIF('a', 'a')`, while `NULLIF('a', 'b')` returns `'a'`.
+- Adding 1 to a null is still a null; use `coalesce(score, 0)` before arithmetic when a default is needed.
+- `score <> 3` returns only the rows with `score` 1, 4 and 5: the null `score` of `id` 2 compares as unknown, not true, and is filtered by `WHERE`; write `score <> 3 OR score IS NULL` to keep the null row.
+
+## 3. Aggregation and grouping
+
+An aggregate folds many rows into one and ignores nulls: `count(*)` counts rows, `count(column)` counts only non-null values, and `sum`, `avg`, `min`, `max` skip nulls. Each `GROUP BY` key combination forms a group; `WHERE` filters rows before grouping and `HAVING` filters groups after grouping:
+
+```sql
+SELECT count(*) AS total_rows, count(label) AS labelled_rows, count(score) AS scored_rows FROM public.events;
+SELECT sum(score) AS total, avg(score) AS mean, min(score) AS low, max(score) AS high FROM public.events;
+SELECT count(DISTINCT label) AS distinct_labels FROM public.events;
+SELECT label, count(*) AS n, sum(score) AS total_score, avg(score) AS avg_score
+FROM public.events
+GROUP BY label
+ORDER BY label NULLS LAST;
+SELECT label, count(*) AS n FROM public.events GROUP BY label HAVING count(*) > 1 ORDER BY label;
+SELECT label, count(*) AS n FROM public.events GROUP BY label HAVING count(*) > 5 ORDER BY label;
+```
+
+```text
+ total_rows | labelled_rows | scored_rows
+------------+---------------+-------------
+          5 |             4 |           4
+(1 row)
+
+ total | mean | low | high
+-------+------+-----+------
+    13 | 3.25 |   1 |    5
+(1 row)
+
+ distinct_labels
+-----------------
+               2
+(1 row)
+
+ label | n | total_score | avg_score
+-------+---+-------------+-----------
+ alpha | 3 |           9 |         3
+ beta  | 1 |        NULL |      NULL
+ NULL  | 1 |           4 |         4
+(3 rows)
+
+ label | n
+-------+---
+ alpha | 3
+(1 row)
+
+ label | n
+-------+---
+(0 rows)
+```
+- `count(*)` is 5 while `count(label)` and `count(score)` are both 4: each column has one null that is skipped.
+- Aggregate column names follow the measured output: `count(*)` is named `count_star()` and `count(DISTINCT label)` is named `count(DISTINCT label)`; always alias aggregates so results stay stable across versions.
+- The `beta` group's `score` is all null, so its `sum` and `avg` are null; the null key forms its own group and sorts last (`NULLS LAST`); `HAVING count(*) > 5` matches no group and prints the header plus `(0 rows)`.
+
+With no input rows, an aggregate without `GROUP BY` returns one row while an aggregate with `GROUP BY` returns zero rows; filtering everything out with `WHERE` reproduces both:
+
+```sql
+SELECT count(*) AS c FROM public.events WHERE label = 'none';
+SELECT max(score) AS m FROM public.events WHERE label = 'none';
+SELECT label, count(*) AS n FROM public.events WHERE label = 'none' GROUP BY label;
+SELECT id, count(*) AS n FROM public.events GROUP BY id ORDER BY id;
+SELECT label, string_agg(id::VARCHAR, ',' ORDER BY id) AS ids FROM public.events GROUP BY label ORDER BY label NULLS LAST;
+```
+
+```text
+ c
+---
+ 0
+(1 row)
+
+  m
+------
+ NULL
+(1 row)
+
+ label | n
+-------+---
+(0 rows)
+
+ id | n
+----+---
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 1
+(5 rows)
+
+ label |  ids
+-------+-------
+ alpha | 1,3,5
+ beta  | 2
+ NULL  | 4
+(3 rows)
+```
+- `count(*)` without `GROUP BY` returns one row with `0` on empty input, and `max(score)` returns one null row; with `GROUP BY` the output has zero rows.
+- Every `GROUP BY id` group has one row, so `count(*)` is 1 everywhere; the number of groups equals the number of rows.
+- `string_agg` with `ORDER BY id` aggregates in a deterministic order; an aggregate without an ordering has no guaranteed order.
+
+## 4. Join execution
+
+| Join | What is kept |
+| --- | --- |
+| `INNER JOIN` | Only row pairs that match |
+| `LEFT JOIN` | All left rows; unmatched right columns are null |
+| `RIGHT JOIN` | All right rows; unmatched left columns are null |
+| `FULL JOIN` | All rows from both sides, the missing side is null |
+| Cross join | Every row pair; the row count is the product of both tables |
+
+Align `events` with `labels` on `label`. `labels` only has `alpha` and `gamma`: `alpha` matches three rows, `beta` and the null do not match, and `gamma` has no row in `events`:
+
+```sql
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+INNER JOIN public.labels AS l ON l.label = e.label
+ORDER BY e.id;
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+LEFT JOIN public.labels AS l ON l.label = e.label
+ORDER BY e.id;
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+RIGHT JOIN public.labels AS l ON l.label = e.label
+ORDER BY e.id NULLS LAST, l.label;
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+FULL JOIN public.labels AS l ON l.label = e.label
+ORDER BY e.id NULLS LAST, l.label;
+```
+
+```text
+ id | label | display
+----+-------+---------
+  1 | alpha | A
+  3 | alpha | A
+  5 | alpha | A
+(3 rows)
+
+ id | label | display
+----+-------+---------
+  1 | alpha | A
+  2 | beta  | NULL
+  3 | alpha | A
+  4 | NULL  | NULL
+  5 | alpha | A
+(5 rows)
+
+  id  | label | display
+------+-------+---------
+    1 | alpha | A
+    3 | alpha | A
+    5 | alpha | A
+ NULL | NULL  | G
+(4 rows)
+
+  id  | label | display
+------+-------+---------
+    1 | alpha | A
+    2 | beta  | NULL
+    3 | alpha | A
+    4 | NULL  | NULL
+    5 | alpha | A
+ NULL | NULL  | G
+(6 rows)
+```
+- The inner join keeps only the three `alpha` rows; the left join keeps all five `events` rows and fills `display` with null where `beta` or the null label has no match; the right join keeps the three `alpha` rows plus one `gamma` row whose left columns are null.
+- The full join is the union of both sides: five `events` rows plus the `gamma` row only in `labels`, six rows in total; rows with a null left key sort last (`ORDER BY e.id NULLS LAST`).
+- A join can return more rows than either input; filter before joining to reduce intermediate rows.
+
+Putting the right-table condition in `WHERE` filters out the null-extended rows of a `LEFT JOIN` and behaves almost like an inner join; putting it in `ON` keeps every left row:
+
+```sql
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+LEFT JOIN public.labels AS l ON l.label = e.label
+WHERE l.display IS NULL
+ORDER BY e.id;
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+LEFT JOIN public.labels AS l ON l.label = e.label AND l.label = 'alpha'
+ORDER BY e.id;
+SELECT count(*) AS pairs FROM public.events AS e CROSS JOIN public.labels AS l;
+```
+
+```text
+ id | label | display
+----+-------+---------
+  2 | beta  | NULL
+  4 | NULL  | NULL
+(2 rows)
+
+ id | label | display
+----+-------+---------
+  1 | alpha | A
+  2 | beta  | NULL
+  3 | alpha | A
+  4 | NULL  | NULL
+  5 | alpha | A
+(5 rows)
+
+ pairs
+-------
+    10
+(1 row)
+```
+- The first query filters `l.display IS NULL` in `WHERE`, dropping the three `alpha` rows and leaving the unmatched `id` 2 and 4.
+- Moving `l.label = 'alpha'` into `ON` keeps all five left rows: only the three `alpha` rows get a display name, the rest are null-extended.
+- The cross join returns 5 × 2 = 10 rows; with no condition the row count is the product of both tables, so check the filter conditions before joining large tables.
+
+## 5. Sorting, deduplication and limiting
+
+`ORDER BY` decides the order; `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` decide where nulls go; `DISTINCT` deduplicates whole rows; `LIMIT`/`OFFSET` are deterministic only together with `ORDER BY`:
+
+```sql
+SELECT id, label, score FROM public.events ORDER BY score DESC NULLS LAST, id;
+SELECT id, label, score FROM public.events ORDER BY score DESC, id;
+SELECT id, label, score FROM public.events ORDER BY score ASC NULLS FIRST, id;
+SHOW default_null_order;
+SELECT id, label FROM public.events ORDER BY id LIMIT 2;
+SELECT id, label FROM public.events ORDER BY id OFFSET 3 LIMIT 2;
+SELECT DISTINCT label FROM public.events ORDER BY label NULLS LAST;
+SELECT 1 AS a WHERE false;
+```
+
+```text
+ id | label | score
+----+-------+-------
+  5 | alpha |     5
+  4 | NULL  |     4
+  3 | alpha |     3
+  1 | alpha |     1
+  2 | beta  |  NULL
+(5 rows)
+
+ id | label | score
+----+-------+-------
+  5 | alpha |     5
+  4 | NULL  |     4
+  3 | alpha |     3
+  1 | alpha |     1
+  2 | beta  |  NULL
+(5 rows)
+
+ id | label | score
+----+-------+-------
+  2 | beta  |  NULL
+  1 | alpha |     1
+  3 | alpha |     3
+  4 | NULL  |     4
+  5 | alpha |     5
+(5 rows)
+
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ id | label
+----+-------
+  4 | NULL
+  5 | alpha
+(2 rows)
+
+ label
+-------
+ alpha
+ beta
+ NULL
+(3 rows)
+
+ a
+---
+(0 rows)
+```
+- The default `default_null_order` is `NULLS_LAST`: without an explicit null position `ORDER BY score DESC` and `ORDER BY score DESC NULLS LAST` return the same row order, with the null row last; only an explicit `NULLS FIRST` moves it to the front.
+- `LIMIT 2` and `OFFSET 3 LIMIT 2` both sort by `id` before cutting; during pagination add a unique key to the end of the sort keys and switch to keyset pagination for large offsets.
+- `DISTINCT label` returns three rows: `alpha`, `beta` and one null row, because the null is a group of its own; `WHERE false` returns zero rows, printed as the header plus `(0 rows)`.
+
+## 6. Window functions
+
+Window functions compute on every row by partition and order and do not fold rows. `row_number()` numbers each partition, `sum(...) OVER (ORDER BY id)` accumulates from the partition start to the current row, `lag` reads the previous row, and `nth_value` takes the N-th row of the window frame:
+
+```sql
+SELECT id, label, row_number() OVER (PARTITION BY label ORDER BY id) AS rn
+FROM public.events
+ORDER BY label NULLS LAST, id;
+SELECT id, label, sum(score) OVER (ORDER BY id) AS running_score FROM public.events ORDER BY id;
+SELECT id, score, lag(score, 1) OVER (PARTITION BY label ORDER BY id) AS prev_score
+FROM public.events
+ORDER BY id;
+SELECT id, nth_value(label, 2) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS second_label
+FROM public.events
+ORDER BY id;
+SELECT id, label, rank() OVER (PARTITION BY label ORDER BY score DESC NULLS LAST) AS r
+FROM public.events
+ORDER BY id;
+```
+
+```text
+ id | label | rn
+----+-------+----
+  1 | alpha |  1
+  3 | alpha |  2
+  5 | alpha |  3
+  2 | beta  |  1
+  4 | NULL  |  1
+(5 rows)
+
+ id | label | running_score
+----+-------+---------------
+  1 | alpha |             1
+  2 | beta  |             1
+  3 | alpha |             4
+  4 | NULL  |             8
+  5 | alpha |            13
+(5 rows)
+
+ id | score | prev_score
+----+-------+------------
+  1 |     1 |       NULL
+  2 |  NULL |       NULL
+  3 |     3 |          1
+  4 |     4 |       NULL
+  5 |     5 |          3
+(5 rows)
+
+ id | second_label
+----+--------------
+  1 | NULL
+  2 | beta
+  3 | beta
+  4 | beta
+  5 | beta
+(5 rows)
+
+ id | label | r
+----+-------+---
+  1 | alpha | 3
+  2 | beta  | 1
+  3 | alpha | 2
+  4 | NULL  | 1
+  5 | alpha | 1
+(5 rows)
+```
+- `row_number()` still returns five rows: the three `alpha` rows are numbered 1 to 3, and the `beta` and null groups each start at 1.
+- The running sum skips nulls: the null `score` of `id` 2 leaves the running total at 1; the 4.0 of `id` 4 brings it to 8 (not 4), and the 5.0 of `id` 5 brings it to 13.
+- `lag` reads the previous row within each partition: the first `alpha` row and the single `beta` and null rows have no previous row and get null; the third `alpha` row (`id` 5) sees the 3 of `id` 3.
+- `nth_value(label, 2)` over the frame `UNBOUNDED PRECEDING AND CURRENT ROW` takes the second row of the partition: the first row has no second row yet and gets null; from the second row on it returns `beta`. See [Window functions](/en/tutorial/window/) for frame boundary semantics.
+- `rank()` orders each partition by `score` descending: the `alpha` rows `5`, `3`, `1` rank 1, 2, 3; the single-row `beta` and null groups both rank 1.
+
+A window function cannot sit directly in `WHERE`; to filter on a window result, compute it in an outer subquery or common table expression first and filter there:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+SELECT id FROM public.events WHERE row_number() OVER (ORDER BY id) = 1;
+SELECT id, rn
+FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM public.events) AS t
+WHERE rn <= 2
+ORDER BY id;
+```
+
+```text
+ERROR:  42804
+ id | rn
+----+----
+  1 |  1
+  2 |  2
+(2 rows)
+```
+- A window function directly in `WHERE` returns `42804` (not the syntax error `42601`); alias `rn` in the subquery and filter with `WHERE rn <= 2` in the outer query to get the first two rows.
+
+## 7. Subqueries and CTEs
+
+A scalar subquery returns one row and one column; `IN` and `EXISTS` test existence; a correlated subquery refers to an outer column; `WITH` starts a common table expression. The same questions written as `IN`, `EXISTS` and a CTE:
+
+```sql
+SELECT id, label FROM public.events WHERE id IN (SELECT id FROM public.events WHERE label = 'alpha') ORDER BY id;
+SELECT e.id, e.label FROM public.events AS e WHERE EXISTS (SELECT 1 FROM public.events AS x WHERE x.id = e.id AND x.label = 'alpha') ORDER BY e.id;
+SELECT e.id, e.label FROM public.events AS e WHERE NOT EXISTS (SELECT 1 FROM public.events AS x WHERE x.id = e.id AND x.label = 'alpha') ORDER BY e.id;
+WITH alpha AS (SELECT id, label FROM public.events WHERE label = 'alpha')
+SELECT id FROM alpha ORDER BY id;
+SELECT id, (SELECT max(score) FROM public.events) AS max_score FROM public.events ORDER BY id;
+```
+
+```text
+ id | label
+----+-------
+  1 | alpha
+  3 | alpha
+  5 | alpha
+(3 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  3 | alpha
+  5 | alpha
+(3 rows)
+
+ id | label
+----+-------
+  2 | beta
+  4 | NULL
+(2 rows)
+
+ id
+----
+  1
+  3
+  5
+(3 rows)
+
+ id | max_score
+----+-----------
+  1 |         5
+  2 |         5
+  3 |         5
+  4 |         5
+  5 |         5
+(5 rows)
+```
+- Both the `IN` subquery and `EXISTS` return the three `alpha` rows; `NOT EXISTS` returns the other two rows and keeps the null-label row `id` 4, which `label NOT IN ('alpha')` would filter out because of the null.
+- The uncorrelated scalar subquery `(SELECT max(score) FROM public.events)` returns one value, 5, repeated on every row.
+- Name columns and filters clearly in a `WITH` and refer to each step by alias; a CTE is not guaranteed to run once, so read the plan before rewriting.
+
+## 8. Reading a plan
+
+`EXPLAIN` returns two columns, `explain_key` and `explain_value`, and does not execute the statement: `explain_key` is `physical_plan` and `explain_value` is the operator tree text. Read from the innermost scan outward. Start with a point lookup and its JSON detail to see which node holds the filter and which field carries the read statistics:
+
+```sql
+EXPLAIN SELECT id, label FROM public.events WHERE id = 1;
+EXPLAIN SELECT id, label FROM public.events WHERE label = 'alpha';
+```
+
+```text
+  explain_key  |                         explain_value
+---------------+---------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(id = 1), rows=1+
+               |
+(1 row)
+
+  explain_key  |                               explain_value
+---------------+----------------------------------------------------------------------------
+ physical_plan | Projection_2, rows=1                                                      +
+               | └── LanceTableScan_1, path=events.lance, Filters=(label = 'alpha'), rows=1+
+               |
+(1 row)
+```
+`EXPLAIN (FORMAT JSON)` prints the same plan as JSON: the root node carries `name`, `children` and `extra_info`, and the scan node's `extra_info` has the pushdown verdict, the pushed filter, the projected columns and the estimated cardinality. The verdict `comparison:pushable` means the comparison can be pushed into the scan; the JSON includes deployment paths and internal field names, so it is for troubleshooting and not a stable output contract:
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, label FROM public.events WHERE id = 1;
+```
+
+```text
+  explain_key  |                             explain_value
+---------------+------------------------------------------------------------------------
+ physical_plan | [                                                                     +
+               |     {                                                                 +
+               |         "name": "__LANCE_TABLE_SCAN",                                 +
+               |         "children": [],                                               +
+               |         "extra_info": {                                               +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |             "Lance Explain Verbose": "false",                         +
+               |             "Lance Pushed Filter Parts": "1",                         +
+               |             "Lance Pushdown Verdicts": "comparison:pushable",         +
+               |             "Lance Dataset Cache Hit": "false",                       +
+               |             "Lance Sampling Pushdown": "false",                       +
+               |             "Lance Limit Offset Pushdown": "false",                   +
+               |             "Lance Limit": "none",                                    +
+               |             "Lance Offset": "0",                                      +
+               |             "Lance Filter IR Bytes (Bind)": "35",                     +
+               |             "Lance MemWAL": "true",                                   +
+               |             "Projections": [                                          +
+               |                 "id",                                                 +
+               |                 "label"                                               +
+               |             ],                                                        +
+               |             "Filters": "(id = 1)",                                    +
+               |             "Estimated Cardinality": "1"                              +
+               |         }                                                             +
+               |     }                                                                 +
+               | ]
+(1 row)
+```
+- In a plain `EXPLAIN` with a single node, `Filters=` is the predicate pushed into the scan and `rows=` is the estimate; with outer operators such as `OrderBy` or `Projection`, read from the outside in along the `└──` indentation.
+- In the JSON detail's `extra_info`, the pushdown verdict, the number of pushed filter parts, the filter after pushdown, the read columns, the estimate and the dataset path each have their own field. Field names are internal and may change between versions; decide pushdown by which node holds the predicate, never by an exact name match.
+- Node names, field names and estimated row counts in plan text are not guaranteed across versions or data sizes; the trailing `+` is psql's continuation mark for a multi-line value, not part of the plan.
+
+`EXPLAIN ANALYZE` really executes the statement and adds measured values: `explain_key` becomes `analyzed_plan` and the scan node gains `rows_scanned`, `bytes_decoded`, `scan_wall`, `actual_rows` and `time`:
+
+```sql
+EXPLAIN ANALYZE SELECT id, label FROM public.events WHERE label = 'alpha';
+EXPLAIN ANALYZE SELECT id FROM public.events WHERE score + 1 > 4;
+```
+
+```text
+  explain_key  |                                                                                           explain_value
+---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | Projection_2, rows=1, actual_rows=3, act_bytes=72 bytes, time=0us                                                                                                                                 +
+               | └── TableScan_1, path=events.lance, Filters=(label = 'alpha'), scan_wall=2.14ms, scan_parallelism=1, rows_scanned=3, bytes_decoded=72, ..., rows=1, actual_rows=3, act_bytes=72 bytes, time=2.09ms+
+               |
+(1 row)
+
+  explain_key  |                                                                                            explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TableScan_1, path=events.lance, Filters=((score + 1.0) > 4.0), scan_wall=1.59ms, scan_parallelism=1, rows_scanned=5, bytes_decoded=336, ..., rows=1, actual_rows=2, act_bytes=16 bytes, time=1.56ms+
+               |
+(1 row)
+```
+- `scan_wall` and `time` are timings of this run; `bytes_decoded` and `act_bytes` depend on the data read and the run count. Use these fields to compare two runs on the same instance, never as a fixed baseline.
+- `EXPLAIN ANALYZE` executes the statement, so only use it for writes you can safely repeat; use plain `EXPLAIN` for shape only.
+
+The "aggregation and sort truncation plans" section of [Reading EXPLAIN](/en/tutorial/explain-and-performance/) covers aggregations and joins in full: a plain `EXPLAIN` on an aggregate projection collapses to a single node, and grouping detail needs `EXPLAIN (FORMAT JSON)`.
+
+## 9. Joins and set operations in plans
+
+The same `IN` subquery is rewritten as a semi join; `EXISTS`, `NOT EXISTS`, scalar subqueries and CTEs each have their own plan shape. One by one:
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE id IN (SELECT id FROM public.events WHERE label = 'alpha');
+EXPLAIN SELECT id FROM public.events AS e WHERE EXISTS (SELECT 1 FROM public.events AS x WHERE x.id = e.id AND x.label = 'alpha');
+EXPLAIN SELECT id FROM public.events WHERE id NOT IN (SELECT id FROM public.events WHERE label = 'alpha');
+EXPLAIN WITH alpha AS (SELECT id, label FROM public.events WHERE label = 'alpha') SELECT id FROM alpha ORDER BY id;
+EXPLAIN SELECT id, (SELECT max(score) FROM public.events) AS max_score FROM public.events ORDER BY id;
+```
+
+```text
+  explain_key  |                                   explain_value
+---------------+-----------------------------------------------------------------------------------
+ physical_plan | HashJoin_3, SEMI JOIN, id = #0, rows=1                                           +
+               | ├── LanceTableScan_1(build), path=events.lance, Filters=(label = 'alpha'), rows=1+
+               | └── LanceTableScan_2(probe), path=events.lance, rows=5                           +
+               |
+(1 row)
+
+  explain_key  |                                             explain_value
+---------------+-------------------------------------------------------------------------------------------------------
+ physical_plan | HashJoin_3, SEMI JOIN, id = id, rows=1                                                               +
+               | ├── LanceTableScan_1(build), path=events.lance, Filters="(id IS NOT NULL), (label = 'alpha')", rows=1+
+               | └── LanceTableScan_2(probe), path=events.lance, rows=5                                               +
+               |
+(1 row)
+
+  explain_key  |                                       explain_value
+---------------+-------------------------------------------------------------------------------------------
+ physical_plan | Projection_5, rows=1                                                                     +
+               | └── Filter_4, rows=1                                                                     +
+               |     └── HashJoin_3, MARK JOIN, id = #0, rows=5                                           +
+               |         ├── LanceTableScan_1(build), path=events.lance, Filters=(label = 'alpha'), rows=1+
+               |         └── LanceTableScan_2(probe), path=events.lance, rows=5                           +
+               |
+(1 row)
+
+  explain_key  |                               explain_value
+---------------+----------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1                                        +
+               | └── LanceTableScan_1, path=events.lance, Filters=(label = 'alpha'), rows=1+
+               |
+(1 row)
+
+  explain_key  |                    explain_value
+---------------+-----------------------------------------------------
+ physical_plan | OrderBy_4, Order By=id ASC, rows=5                 +
+               | └── CrossProduct_3                                 +
+               |     ├── LanceTableScan_1, path=events.lance, rows=5+
+               |     └── LanceExec_2, path=events.lance, rows=1     +
+               |
+(1 row)
+```
+- `IN` and `EXISTS` are both rewritten as a `SEMI JOIN` with a `build` side and a `probe` side, and the filter is pushed into one of the scan nodes; both forms return the same rows and have similar plans.
+- `NOT IN` adds a `Filter` over a `MARK JOIN`: the mark join records whether a match exists and the filter sits above it; `NOT EXISTS` and `NOT IN` differ when nulls are present (see section 7).
+- A CTE is inlined into the plan: the filter of `WITH alpha AS (...)` is pushed directly into the scan. An uncorrelated scalar subquery is its own single-row branch, cross-joined with the main table and projected.
+- Compare result and plan before and after any equivalent rewrite, and keep the version that reads better without a worse plan.
+
+## 10. Written order versus logical order
+
+| Written order | What logically happens first |
+| --- | --- |
+| `FROM` | Pick the data source and joins |
+| `WHERE` | Filter source rows |
+| `GROUP BY` | Group |
+| `HAVING` | Filter groups |
+| `SELECT` | Compute output columns and aliases |
+| `DISTINCT` | Deduplicate |
+| `ORDER BY` | Sort |
+| `LIMIT`/`OFFSET` | Truncate |
+
+- `WHERE` cannot use a `SELECT` alias, `ORDER BY` can; an aggregate cannot appear in `WHERE`, write it in `HAVING` or `SELECT`.
+- A window function cannot appear directly in `WHERE`; filter in an outer subquery or common table expression instead.
+- Written order and logical order differ; which aliases are visible follows the logical order.
+
+## 11. Error branches
+
+The same kind of statement fails with different SQLSTATEs at different stages: syntax fails in parsing with `42601`, names and columns in binding with `42P01`/`42703`, function overload mismatches with `42883`, a misplaced window function with `42804`; a statement inside a failed transaction gets `25P02` until rollback:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+-- ERROR: 42703
+SELECT no_such_column FROM public.events;
+-- ERROR: 42883
+SELECT no_such_function(1);
+-- ERROR: 42601
+SELECT FROM public.events WHERE;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+SELECT count(*) AS events_rows FROM public.events;
+```
+
+```text
+ERROR:  42P01
+ERROR:  42703
+ERROR:  42883
+ERROR:  42601
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ events_rows
+-------------
+           5
+(1 row)
+```
+| Case | Measured SQLSTATE | Handling |
+| --- | --- | --- |
+| Table does not exist | `42P01` | Check catalog, schema and object name |
+| Column does not exist | `42703` | Check the column definition and aliases |
+| Function missing or argument types do not match | `42883` | Check the function name and argument types |
+| Syntax error | `42601` | Check the statement page and keyword table |
+| Continuing in a failed transaction | `25P02` | `ROLLBACK` first, then reproduce |
+| Window function in `WHERE` | `42804` | Filter in an outer subquery |
+
+- Branch on SQLSTATE, never on the message text; see [Error codes](/en/appendixes/errors/) for the full code table.
+- Statements in a failed transaction only return `25P02` and hide the original error; roll back first and retest.
+
+## 12. Common misconceptions
+
+| Misconception | Reality |
+| --- | --- |
+| Without `ORDER BY` rows come back in insert order | Order is undefined; never rely on it |
+| `column = NULL` finds nulls | Always unknown; use `IS NULL` |
+| Filter aggregate results in `WHERE` | Use `HAVING` |
+| Filter the right table of a `LEFT JOIN` in `WHERE` | Drops the null-extended rows; almost an inner join |
+| `LIMIT` before sorting | Truncates an unordered result |
+| `DISTINCT` deduplicates one column | Deduplicates whole rows |
+| A subquery runs only once | Correlated subqueries run per outer row; read the plan |
+| A window function in `WHERE` | Measured `42804`; filter in an outer subquery |
+
+## 13. Checklist
+
+- Know whether a statement fails in parsing, binding, planning or execution.
+- Compare nulls with `IS NULL` / `IS NOT NULL`; keep nulls out of `NOT IN` lists and columns, or switch to `NOT EXISTS`.
+- Filter rows before grouping with `WHERE` and groups after grouping with `HAVING`.
+- Confirm whether an outer-join condition belongs in `ON` or `WHERE`.
+- Pair sorting and limiting with `ORDER BY`, and add a unique key for pagination.
+- Compare result and plan before and after rewriting subqueries; filter window results in a subquery or CTE.
+- Drop the demo tables and stop the local instance after the examples.
+
+## 14. Related
+
+- [How SQL executes](/en/sql-language/how-sql-executes/)
+- [Aggregation and grouping](/en/tutorial/aggregation/)
+- [Joins](/en/tutorial/joins/)
+- [Window functions](/en/tutorial/window/)
+- [Reading EXPLAIN](/en/tutorial/explain-and-performance/)
+- [Execution and pushdown](/en/internals/execution-and-pushdown/)
+- [Error codes](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)
+
+## Cleaning up
+
+Delete both demo tables when done; `DROP` only marks them deleted, `PURGE` ends the lifecycle and clears the tombstone:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```

@@ -1,0 +1,572 @@
+---
+title: "Sensor frame series quality rules: measured"
+description: "Measure the quality of a sensor recording frame by frame: frame rate and timestamp-axis monotonicity, sample rate and time coverage, frame-index continuity, left/right delta and three-way timestamp spread, adjacent duplicates, trajectory and hand-keypoint smoothness, then fold six rules into one report, with edge inputs, error branches and cleanup."
+sidebar:
+  order: 83
+---
+
+## Scope
+
+For a robot recording, the question is rarely whether data is present but whether the stream can be trusted: is the frame rate steady, do timestamps ever go backwards, does the frame index skip, are video and depth captured at the same instant, does the pose trajectory jump, are adjacent frames copies of each other. Hyleon provides these checks as **per-frame aggregate functions**: one input row is one frame, the aggregate returns a structured metric, and the caller decides how to interpret it.
+
+This page walks the group with one five-frame `public.frames` table. Every section gives runnable SQL followed by its measured `psql -X -P pager=off` output (trailing spaces removed): frame rate and timestamp axis (`frame_rate_stats`, `timestamp_axis_stats`), sample rate and time coverage (`sample_rate_stats`, `timestamp_coverage`), frame-index continuity (`index_continuity`), delta and three-way spread (`stamp_pair_delta`, `stamp_spread`), adjacent duplicates (`adjacent_duplicate_stats`), and two smoothness aggregates (`trajectory_smoothness`, `hand_keypoints_smoothness`). Section 9 folds six rules into one quality report; later sections show edge inputs, error branches, limits, cleanup and a checklist.
+
+- Per-function signatures and examples: the aggregates on this page live in three groups — [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/) (timestamp axis, sample rate, coverage, frame index, adjacent duplicates and trajectory smoothness), [Image Video Functions](/en/sql-language/functions-and-operators/image-video/) (frame rate statistics) and [Perception Geometry Functions](/en/sql-language/functions-and-operators/perception-geometry/) (hand-keypoint smoothness, delta and three-way spread).
+- Media and geometry domain functions in combination: [Image, video and MCAP functions](/en/sql-language/function-guides/domain-functions-media/), [Depth, stereo and perception geometry functions](/en/sql-language/function-guides/domain-functions-geometry/).
+- Recording files and container metadata: [Image, video and MCAP functions](/en/sql-language/function-guides/domain-functions-media/); time-series statistics: [Time series analysis guide](/en/sql-language/guides/time-series/).
+- General data-quality workflow (duplicates, nulls, value ranges, outliers): [Data quality checks and anomaly screening, measured](/en/tutorial/data-quality/).
+- Error codes: [Error codes](/en/appendixes/errors/); window and frame semantics: [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/).
+
+Examples run in the `public` schema of the `analytics` catalog; the page drops and recreates the catalog, so it can be replayed as a whole. `frame_index` (a zero-based sequential frame number), `source_frame_index` (the frame number in the source data) and all timestamps are seeded values in the sample data; the prose explains where each metric comes from and does not depend on one instance. Outputs are captured with `psql -X -P pager=off`; error examples run `\set VERBOSITY sqlstate` first and keep only the SQLSTATE.
+
+## 1. Prepare the sample catalog and frame table
+
+The page shares one `public.frames` table. Its five frames cover every field the six rules read: `frame_index` jumps from 3 to 5 at frame 5 (4 is missing) and `source_frame_index` follows; `pose_ns` is 5 ms later than video at frame 2 and 4 ms later at frame 4; `joint_reference` is a `DOUBLE[]` column used for adjacent duplicates; `position` and `orientation` feed trajectory smoothness. Drop the old catalog, recreate `analytics`, create the table and insert the rows:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.frames;
+PURGE TABLE IF EXISTS public.frames;
+CREATE TABLE public.frames (
+  frame_id BIGINT,
+  frame_index BIGINT,
+  source_frame_index BIGINT,
+  ts_s DOUBLE,
+  ts_ns BIGINT,
+  video_ns BIGINT,
+  depth_ns BIGINT,
+  pose_ns BIGINT,
+  position DOUBLE[],
+  orientation DOUBLE[],
+  joint_reference DOUBLE[],
+  keypoints DOUBLE[],
+  keypoints_ok BOOLEAN
+);
+INSERT INTO public.frames VALUES
+  (1, 0, 0, 0.0,      1000000000, 1000000000, 1000000000, 1000000000, [0.0, 0.0, 0.0],  [0.0, 0.0, 0.0, 1.0],       [1.0, 1.0, 1.0], [1.0, 2.0, 3.0], true),
+  (2, 1, 1, 1.0/30,   1033333333, 1033333333, 1033333333, 1038333333, [0.01, 0.0, 0.0], [0.0, 0.0, 0.05, 0.999],  [1.0, 1.0, 1.0], [1.0, 2.0, 3.0], true),
+  (3, 2, 2, 2.0/30,   1066666666, 1066666666, 1066666666, 1066666666, [0.02, 0.0, 0.0], [0.0, 0.0, 0.1, 0.995],   [1.0, 2.0, 1.0], [1.0, 2.0, 4.0], true),
+  (4, 3, 3, 3.0/30,   1100000000, 1100000000, 1100000000, 1104000000, [0.03, 0.0, 0.0], [0.0, 0.0, 0.15, 0.989],  [1.0, 2.0, 1.0], [1.0, 2.0, 3.0], true),
+  (5, 5, 5, 5.0/30,   1166666666, 1166666666, 1166666666, 1166666666, [0.05, 0.0, 0.0], [0.0, 0.0, 0.25, 0.968],  [1.0, 2.0, 1.0], [1.0, 2.0, 3.0], true);
+SELECT frame_id, frame_index, source_frame_index FROM public.frames ORDER BY frame_id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+ frame_id | frame_index | source_frame_index
+----------+-------------+--------------------
+        1 |           0 |                  0
+        2 |           1 |                  1
+        3 |           2 |                  2
+        4 |           3 |                  3
+        5 |           5 |                  5
+(5 rows)
+```
+
+- `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` return a single-row `ok` result set; `USE` returns `SET`; `DROP TABLE` returns a command tag; `CREATE TABLE` returns a `Count` result set plus a command tag; `INSERT` returns a `Count` result set plus `INSERT 0 5`.
+- The final `frame_index` column reads 0, 1, 2, 3, 5: frame 4 is missing, so the continuity check later finds the skip; `source_frame_index` matches.
+- There are three groups of timestamp columns: `ts_s` (seconds as a float, for frame rate and the axis), `ts_ns` (integer nanoseconds, for sample rate and coverage), and `video_ns`/`depth_ns`/`pose_ns` (a nanosecond timestamp per sensor stream, for delta and spread).
+- The values are deterministic; with a real recording, put real values in these columns and the meaning of each metric stays the same.
+
+## 2. Frame rate and timestamp axis: frame_rate_stats and timestamp_axis_stats
+
+`frame_rate_stats(timestamp_seconds, outlier_tolerance_ratio)` looks at the interval between adjacent frames: it returns `rows`, `dt_median_s` (median interval), `fps_median` (frame rate derived from the median), `fps_effective` (effective rate from the first and last timestamps and the frame count) and `dt_outlier_ratio` (fraction of intervals differing from the median by more than the tolerance ratio). A tolerance of 0.2 treats an interval 20% off the median or more as an outlier:
+
+```sql
+USE analytics;
+SELECT
+  r.rows,
+  round(r.dt_median_s, 6) AS dt_median_s,
+  round(r.fps_median, 3) AS fps_median,
+  round(r.fps_effective, 3) AS fps_effective,
+  round(r.dt_outlier_ratio, 3) AS dt_outlier_ratio
+FROM (SELECT frame_rate_stats(ts_s, 0.2) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ rows | dt_median_s | fps_median | fps_effective | dt_outlier_ratio
+------+-------------+------------+---------------+------------------
+    5 |    0.033333 |         30 |            24 |             0.25
+(1 row)
+```
+
+- Five frames yield four adjacent intervals: three at 1/30 s and one at 2/30 s (frame 5 skips 4/30). The median interval is 1/30 s, so `fps_median` is 30 while the effective rate, (N-1) over the first-to-last span, is 24, and `dt_outlier_ratio` is one quarter (the single 2/30 interval is 100% off the median, above the 20% tolerance).
+- The median sorts the intervals and takes the middle value; with a single row, two rows or identical timestamps it returns `nan`, which means "cannot compute", not an error (see section 10).
+- The tolerance ratio is supplied by the caller: the same stream with another ratio gives another `dt_outlier_ratio`, so the page makes no fixed claim about it.
+
+`timestamp_axis_stats(seconds_timestamp, ns_timestamp, tolerance_ratio)` inspects both axes at once: whether the seconds axis is monotonic, whether the nanosecond axis regresses, and how far each timestamp deviates from the nominal rate. A tolerance ratio of 0.5 allows half a frame interval of deviation:
+
+```sql
+USE analytics;
+SELECT
+  r.non_monotonic,
+  r.first_non_monotonic,
+  r.ns_regressions,
+  r.over_tolerance,
+  round(r.fps, 3) AS fps,
+  round(r.tolerance_ms, 3) AS tolerance_ms,
+  round(r.max_deviation_ms, 3) AS max_deviation_ms
+FROM (SELECT timestamp_axis_stats(ts_s, ts_ns, 0.5) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ non_monotonic | first_non_monotonic | ns_regressions | over_tolerance | fps | tolerance_ms | max_deviation_ms
+---------------+---------------------+----------------+----------------+-----+--------------+------------------
+             0 |                  -1 |              0 |              0 |  30 |       16.667 |                0
+(1 row)
+```
+
+- In this data both axes are monotonic and the nanosecond axis does not regress (`ns_regressions` is 0), so `non_monotonic` and `over_tolerance` are 0 and `first_non_monotonic` is -1, meaning "none found".
+- The nominal rate comes from the seconds axis: `fps` is 30 and the 16.667 ms tolerance is half a frame interval (1000 / 30 / 2).
+- The seconds and nanosecond axes must describe the same stream; when `ts_s` and `ts_ns` come from two clocks, align them to one base first.
+
+## 3. Sample rate and time coverage: sample_rate_stats and timestamp_coverage
+
+`sample_rate_stats(ns_timestamp, nominal_rate)` infers the actual sampling rate from nanosecond timestamps: it returns `samples`, `ranges` (contiguous ranges), `usable_ranges` (ranges long enough to measure), `measured_hz`, `range_hz_min`, `range_hz_max` and `missing_ratio` (missing fraction). The nominal rate is 30:
+
+```sql
+USE analytics;
+SELECT
+  r.samples,
+  r.ranges,
+  r.usable_ranges,
+  round(r.measured_hz, 3) AS measured_hz,
+  round(r.missing_ratio, 3) AS missing_ratio
+FROM (SELECT sample_rate_stats(ts_ns, 30.0) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ samples | ranges | usable_ranges | measured_hz | missing_ratio
+---------+--------+---------------+-------------+---------------
+       5 |      1 |             1 |          24 |           0.2
+(1 row)
+```
+
+- `samples` is 5 and `ranges` is 1: all five timestamps fall in one contiguous range; `measured_hz` is 24 and `missing_ratio` is 0.2, reflecting the 1/30 s skipped at frame 5.
+- The nominal rate only decides "how much is missing": the expected interval count for the duration at the nominal rate minus the actual intervals, divided by the expected interval count.
+- Timestamps must be increasing; sort out-of-order input first, otherwise you measure discontinuity rather than rate.
+
+`timestamp_coverage(ns_timestamp, window_start, window_end)` checks whether the samples line up with the ends of a time window: it returns `samples`, `ranges`, `head_gap_ms` (gap from the window start to the first sample) and `tail_gap_ms` (gap from the last sample to the window end). Here the window runs from the first sample to the last:
+
+```sql
+USE analytics;
+SELECT
+  r.samples,
+  r.ranges,
+  round(r.head_gap_ms, 3) AS head_gap_ms,
+  round(r.tail_gap_ms, 3) AS tail_gap_ms
+FROM (SELECT timestamp_coverage(ts_ns, 1000000000, 1166666666) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ samples | ranges | head_gap_ms | tail_gap_ms
+---------+--------+-------------+-------------
+       5 |      1 |           0 |           0
+(1 row)
+```
+
+- The window start and end are exactly the first and last sample timestamps, so both gaps are 0 and `ranges` is 1.
+- Swap in a window longer than the samples and `head_gap_ms` and `tail_gap_ms` grow: this is the check for whether the first and last frame of a recording fall inside the time window.
+
+## 4. Frame-index continuity: index_continuity
+
+`index_continuity(frame_index, source_frame_index)` checks whether frame numbers are continuous: it returns `rows`, `frame_index_mismatches` (times a frame number disagrees with its row position), `source_frame_index_mismatches` (the same for source numbers), `first_bad_frame`, `first_bad_source_frame` and `has_source` (whether a source number column exists):
+
+```sql
+USE analytics;
+SELECT
+  r.rows,
+  r.frame_index_mismatches,
+  r.source_frame_index_mismatches,
+  r.first_bad_frame,
+  r.first_bad_source_frame,
+  r.has_source
+FROM (SELECT index_continuity(frame_index, source_frame_index) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ rows | frame_index_mismatches | source_frame_index_mismatches | first_bad_frame | first_bad_source_frame | has_source
+------+------------------------+-------------------------------+-----------------+------------------------+------------
+    5 |                      1 |                             1 |               4 |                      4 | t
+(1 row)
+```
+
+- `frame_index` must equal the row position (zero-based); frame 5 sits at row position 4 while its `frame_index` is 5, so `frame_index_mismatches` is 1 and `first_bad_frame` records the first offending row position (4); `source_frame_index` mismatches once too, with `first_bad_source_frame` 4.
+- `has_source` is `t`; when the source stream has no source frame-number column, pass `NULL` and the source counters stay 0 (see section 10).
+- This is not a checksum: it compares each frame number with its row position (zero-based) row by row; after a skip the positions no longer line up and every affected row counts as a mismatch.
+
+## 5. Delta and three-way spread: stamp_pair_delta and stamp_spread
+
+`stamp_pair_delta(left_timestamp, right_timestamp)` takes the absolute difference of two timestamps per row and returns `rows`, `p50_ms`, `p95_ms`, `max_ms` and the worst `worst_frame_index`. Below we compare video with pose (5 ms apart at frame 2, 4 ms at frame 4):
+
+```sql
+USE analytics;
+SELECT
+  r.rows,
+  round(r.p50_ms, 3) AS p50_ms,
+  round(r.p95_ms, 3) AS p95_ms,
+  round(r.max_ms, 3) AS max_ms,
+  r.worst_frame_index
+FROM (SELECT stamp_pair_delta(video_ns, pose_ns) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ rows | p50_ms | p95_ms | max_ms | worst_frame_index
+------+--------+--------+--------+-------------------
+    5 |      0 |    4.8 |      5 |                 1
+(1 row)
+```
+
+- `max_ms` is 5 and `worst_frame_index` is 1: frame 2 (zero-based) has the largest deviation.
+- `p95_ms` is a percentile; with few samples it can equal the maximum. `rows` counts the rows that took part, and a row with `NULL` on either side is skipped.
+
+`stamp_spread(video, depth, pose, threshold_ms)` looks at the maximum spread across three timestamps: it returns `rows`, `exceeded` (rows whose maximum difference exceeds the threshold), `max_spread_ms` and `p95_spread_ms`. With a 4 ms threshold:
+
+```sql
+USE analytics;
+SELECT
+  r.rows,
+  r.exceeded,
+  round(r.max_spread_ms, 3) AS max_spread_ms,
+  round(r.p95_spread_ms, 3) AS p95_spread_ms
+FROM (SELECT stamp_spread(video_ns, depth_ns, pose_ns, 4.0) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ rows | exceeded | max_spread_ms | p95_spread_ms
+------+----------+---------------+---------------
+    5 |        1 |             5 |           4.8
+(1 row)
+```
+
+- The maximum three-way spreads at frames 2 and 4 are 5 ms and 4 ms; at threshold 4.0 the frame that is exactly at the threshold does not exceed it, so `exceeded` is 1.
+- A row needs at least two of the three roles present to take part; rows with one role or all `NULL` are skipped, and when all three are `NULL`, `rows` is 0 and `max_spread_ms` is `nan`.
+- The threshold only decides what counts as exceeding; to read how far each frame is apart, use `max_spread_ms` and `p95_spread_ms`.
+
+## 6. Adjacent duplicates: adjacent_duplicate_stats
+
+`adjacent_duplicate_stats(DOUBLE[])` checks whether two adjacent rows carry identical arrays: it returns `rows`, `adjacent_pairs` (number of adjacent pairs) and `duplicates` (pairs that are equal). In the `joint_reference` column, frames 2, 3, 4 and 5 repeat the previous frame (frame 3 changed one element, so it is not a duplicate):
+
+```sql
+USE analytics;
+SELECT
+  r.rows,
+  r.adjacent_pairs,
+  r.duplicates
+FROM (SELECT adjacent_duplicate_stats(joint_reference) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ rows | adjacent_pairs | duplicates
+------+----------------+------------
+    5 |              4 |          3
+(1 row)
+```
+
+- Five frames make four adjacent pairs; frame 2 equals frame 1, frame 4 equals frame 3 and frame 5 equals frame 4, so `duplicates` is 3.
+- Elements are compared one by one and count as duplicates only when nearly equal (relative tolerance `1e-5`, absolute tolerance `1e-8`); you can pass any `DOUBLE[]` column, for example one sensor's full reading row.
+- Adjacent duplicates often mean the upstream re-sent a frame; read with `index_continuity` to tell a re-send from a skip.
+
+## 7. Trajectory smoothness: trajectory_smoothness
+
+`trajectory_smoothness(timestamp, position, orientation)` is a per-frame aggregate: input rows are frames, the output is a list of `STRUCT`, one element per frame, with `frame_index`, `speed`, `cv_jump` (change of speed from the previous frame), `cv_jump_accel`, `rot_deg`, `rot_rate_dps`, `se3_trans` and more. `unnest` turns the list back into rows; here we read speed and rotation per frame:
+
+```sql
+USE analytics;
+SELECT r.frame_index,
+       round(r.speed, 3) AS speed,
+       round(r.cv_jump, 3) AS cv_jump,
+       round(r.rot_deg, 3) AS rot_deg
+FROM (SELECT unnest(trajectory_smoothness(make_timestamp_ns(ts_ns), position, orientation)) AS r FROM public.frames) t
+ORDER BY r.frame_index;
+```
+
+```text
+SET
+ frame_index | speed | cv_jump | rot_deg
+-------------+-------+---------+---------
+           0 |   NaN |     NaN |     NaN
+           1 |   0.3 |     NaN |   5.731
+           2 |   0.3 |       0 |   5.748
+           3 |   0.3 |       0 |    5.77
+           4 |   0.3 |       0 |  11.714
+(5 rows)
+```
+
+- Frame 1 (index 0) is the first frame: with nothing before it, `speed`, `cv_jump` and `rot_deg` are all `NaN` — "no reference", not an error.
+- From frame 2 on the position moves at a constant 0.01 per frame, so `speed` stays at 0.3; frame 5 moves 0.02, so `cv_jump` stays 0 while `rot_deg` rises to 11.7 — the rotation shows the anomaly.
+- `position` must carry 3 doubles and `orientation` 4; wrong lengths raise `22P02` (see section 11).
+- Output is in frame order; after `unnest` row order is not guaranteed, so add `ORDER BY` when order matters.
+
+## 8. Hand-keypoint smoothness: hand_keypoints_smoothness
+
+`hand_keypoints_smoothness(timestamp, keypoints, valid)` takes 21 keypoints × 3 coordinates, 63 doubles per frame, and returns a per-frame `STRUCT` list with `frame_index`, `max_residual`, `mean_residual`, `max_accel`, `max_step`, `max_speed`, `wrist_jump`, `shape_jump`, `bone_max_change`, `reversal_ratio`, `abnormal_015`, `abnormal_030`, `abnormal_060` and `recovery`. Four frames at 30 fps; frame 3 translates the whole hand by 0.05:
+
+```sql
+USE analytics;
+WITH frames(t_ns, keypoints, valid) AS (
+  VALUES
+    (make_timestamp_ns(0),        [0.0,0.0,0.0,0.003,0.005,0.004,0.006,0.0,0.004,0.009,0.005,0.0,0.012,0.0,0.004,0.015,0.005,0.0,0.018,0.0,0.004,0.021,0.005,0.0,0.024,0.0,0.004,0.027,0.005,0.004,0.03,0.0,0.0,0.033,0.005,0.004,0.036,0.0,0.0,0.039,0.005,0.004,0.042,0.0,0.0,0.045,0.005,0.004,0.048,0.0,0.0,0.051,0.005,0.004,0.054,0.0,0.0,0.057,0.005,0.004,0.06,0.0,0.0], true),
+    (make_timestamp_ns(32000000), [0.01,0.0,0.0,0.013,0.005,0.004,0.016,0.0,0.004,0.019,0.005,0.0,0.022,0.0,0.004,0.025,0.005,0.0,0.028,0.0,0.004,0.031,0.005,0.0,0.034,0.0,0.004,0.037,0.005,0.004,0.04,0.0,0.0,0.043,0.005,0.004,0.046,0.0,0.0,0.049,0.005,0.004,0.052,0.0,0.0,0.055,0.005,0.004,0.058,0.0,0.0,0.061,0.005,0.004,0.064,0.0,0.0,0.067,0.005,0.004,0.07,0.0,0.0], true),
+    (make_timestamp_ns(64000000), [0.02,0.05,0.0,0.023,0.055,0.004,0.026,0.05,0.004,0.029,0.055,0.0,0.032,0.05,0.004,0.035,0.055,0.0,0.038,0.05,0.004,0.041,0.055,0.0,0.044,0.05,0.004,0.047,0.055,0.004,0.05,0.05,0.0,0.053,0.055,0.004,0.056,0.05,0.0,0.059,0.055,0.004,0.062,0.05,0.0,0.065,0.055,0.004,0.068,0.05,0.0,0.071,0.055,0.004,0.074,0.05,0.0,0.077,0.055,0.004,0.08,0.05,0.0], true),
+    (make_timestamp_ns(96000000), [0.03,0.05,0.0,0.033,0.055,0.004,0.036,0.05,0.004,0.039,0.055,0.0,0.042,0.05,0.004,0.045,0.055,0.0,0.048,0.05,0.004,0.051,0.055,0.0,0.054,0.05,0.004,0.057,0.055,0.004,0.06,0.05,0.0,0.063,0.055,0.004,0.066,0.05,0.0,0.069,0.055,0.004,0.072,0.05,0.0,0.075,0.055,0.004,0.078,0.05,0.0,0.081,0.055,0.004,0.084,0.05,0.0,0.087,0.055,0.004,0.09,0.05,0.0], true)
+)
+SELECT r.frame_index,
+       round(r.max_residual, 3) AS max_residual,
+       round(r.mean_residual, 3) AS mean_residual
+FROM (SELECT unnest(hand_keypoints_smoothness(t_ns, keypoints, valid)) AS r FROM frames) t
+ORDER BY r.frame_index;
+```
+
+```text
+SET
+ frame_index | max_residual | mean_residual
+-------------+--------------+---------------
+           0 |          NaN |           NaN
+           1 |          NaN |           NaN
+           2 |        1.802 |         1.802
+           3 |        1.802 |         1.802
+(4 rows)
+```
+
+- The first two frames are continuous constant-velocity motion, so residuals are `NaN` (no previous frame to compare with); frame 3 translates by 0.05 and both `max_residual` and `mean_residual` jump to 1.802; frame 4 continues the same translation and the residual stays 1.802.
+- Every frame must carry exactly 63 doubles (21 keypoints × x, y, z); otherwise the aggregate raises `22P02`. Frames with `valid` false or `NULL` are skipped.
+- The example builds input with `WITH`; real data would store the column in a table, for example keypoints decoded from an MCAP recording.
+
+## 9. Fold the rules into one quality report
+
+Run each aggregate once and fold its threshold judgement into one table: one rule per row, `passed` is the boolean verdict, `detail` is the key number. The six rules cover frame rate, timestamp axis, sample rate, frame-index continuity, delta and three-way spread:
+
+```sql
+USE analytics;
+WITH rate AS (SELECT frame_rate_stats(ts_s, 0.2) AS r FROM public.frames),
+     axis AS (SELECT timestamp_axis_stats(ts_s, ts_ns, 0.5) AS r FROM public.frames),
+     srate AS (SELECT sample_rate_stats(ts_ns, 30.0) AS r FROM public.frames),
+     cont AS (SELECT index_continuity(frame_index, source_frame_index) AS r FROM public.frames),
+     delta AS (SELECT stamp_pair_delta(video_ns, pose_ns) AS r FROM public.frames),
+     spread AS (SELECT stamp_spread(video_ns, depth_ns, pose_ns, 4.0) AS r FROM public.frames)
+SELECT 'frame_rate' AS rule,
+       (rate.r.fps_median BETWEEN 29.0 AND 31.0) AS passed,
+       'fps_median=' || round(rate.r.fps_median, 1)::VARCHAR AS detail
+  FROM rate
+UNION ALL
+SELECT 'timestamp_axis', axis.r.non_monotonic = 0 AND axis.r.ns_regressions = 0,
+       'regressions=' || axis.r.ns_regressions::VARCHAR
+  FROM axis
+UNION ALL
+SELECT 'sample_rate', srate.r.missing_ratio < 0.05,
+       'missing_ratio=' || round(srate.r.missing_ratio, 2)::VARCHAR
+  FROM srate
+UNION ALL
+SELECT 'index_continuity', cont.r.frame_index_mismatches = 0,
+       'mismatches=' || cont.r.frame_index_mismatches::VARCHAR
+  FROM cont
+UNION ALL
+SELECT 'stamp_delta', delta.r.max_ms <= 5.0,
+       'max_ms=' || round(delta.r.max_ms, 1)::VARCHAR
+  FROM delta
+UNION ALL
+SELECT 'stamp_spread', spread.r.exceeded = 0,
+       'exceeded=' || spread.r.exceeded::VARCHAR
+  FROM spread
+ORDER BY rule;
+```
+
+```text
+SET
+       rule       | passed |      detail
+------------------+--------+-------------------
+ frame_rate       | t      | fps_median=30.0
+ index_continuity | f      | mismatches=1
+ sample_rate      | f      | missing_ratio=0.2
+ stamp_delta      | t      | max_ms=5.0
+ stamp_spread     | f      | exceeded=1
+ timestamp_axis   | t      | regressions=0
+(6 rows)
+```
+
+- The six rows are ordered by rule name; `sample_rate`, `index_continuity` and `stamp_spread` fail (`passed` is `f`), matching the missing ratio 0.2, the one frame-index mismatch and the one exceeding row — the three anomalies seeded in section 1.
+- The thresholds (`fps_median` between 29 and 31, `missing_ratio` below 0.05, `max_ms` at most 5.0, `exceeded` 0) are this example's own criteria; change them to your business requirements.
+- Each CTE computes its aggregate once and yields one row; the whole query reads one snapshot of `public.frames`, so it stays consistent.
+
+## 10. Edge inputs
+
+Inputs that trip people up: an empty table, a single row, identical timestamps and the threshold boundary. Aggregates return `NULL` on empty input; a single row, all-null rows or identical timestamps return `nan` — "cannot compute", not an error:
+
+```sql
+USE analytics;
+SELECT frame_rate_stats(v, 0.2) AS empty_rate FROM (SELECT 0.0::DOUBLE AS v WHERE false) t;
+SELECT frame_rate_stats(v, 0.2) AS one_row FROM (VALUES (0.0::DOUBLE)) t(v);
+SELECT frame_rate_stats(v, 0.2) AS same_ts FROM (VALUES (0.0::DOUBLE), (0.0::DOUBLE)) t(v);
+SELECT stamp_spread(v, d, p, 10.0) AS no_spread FROM (VALUES (1000000000::BIGINT, NULL::BIGINT, NULL::BIGINT)) t(v, d, p);
+SELECT stamp_spread(v, d, p, 5.0) AS at_threshold FROM (VALUES (1000000000::BIGINT, 1005000000::BIGINT, 1000000000::BIGINT)) t(v, d, p);
+SELECT stamp_spread(v, d, p, 4.0) AS over_threshold FROM (VALUES (1000000000::BIGINT, 1005000000::BIGINT, 1000000000::BIGINT)) t(v, d, p);
+```
+
+```text
+SET
+ empty_rate
+------------
+
+(1 row)
+
+                                              one_row
+---------------------------------------------------------------------------------------------------
+ {'rows': 1, 'dt_median_s': nan, 'fps_median': nan, 'fps_effective': nan, 'dt_outlier_ratio': nan}
+(1 row)
+
+                                              same_ts
+---------------------------------------------------------------------------------------------------
+ {'rows': 2, 'dt_median_s': nan, 'fps_median': nan, 'fps_effective': nan, 'dt_outlier_ratio': nan}
+(1 row)
+
+                               no_spread
+------------------------------------------------------------------------
+ {'rows': 0, 'exceeded': 0, 'max_spread_ms': nan, 'p95_spread_ms': nan}
+(1 row)
+
+                              at_threshold
+------------------------------------------------------------------------
+ {'rows': 1, 'exceeded': 0, 'max_spread_ms': 5.0, 'p95_spread_ms': 5.0}
+(1 row)
+
+                             over_threshold
+------------------------------------------------------------------------
+ {'rows': 1, 'exceeded': 1, 'max_spread_ms': 5.0, 'p95_spread_ms': 5.0}
+(1 row)
+```
+
+- Empty input: `frame_rate_stats` returns `NULL` (the row exists, its value is empty).
+- Single row or identical timestamps: the struct has all fields with `nan`; the caller checks `rows < 2` or `isnan(...)` before using it.
+- All three roles `NULL`: `stamp_spread` returns `rows: 0` and nan percentiles.
+- Exactly at the threshold does not exceed (`exceeded` 0 at 5.0); above it does (`exceeded` 1 at 4.0).
+
+## 11. Error branches
+
+SQLSTATEs for wrong array lengths and wrong argument counts:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT hand_keypoints_smoothness(make_timestamp_ns(0), [1.0, 2.0, 3.0], true);
+-- ERROR: 22P02
+SELECT trajectory_smoothness(make_timestamp_ns(0), [1.0, 2.0], [0.0, 0.0, 0.0, 1.0]);
+-- ERROR: 42883
+SELECT index_continuity(1, 2, 3);
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42883
+```
+
+| Form | SQLSTATE | Trigger | Handling |
+| --- | --- | --- | --- |
+| `hand_keypoints_smoothness` with other than 63 keypoint doubles | `22P02` | each frame needs 21 keypoints × x, y, z; the array length does not match | pad to 63 doubles or filter the bad frame |
+| `trajectory_smoothness` position not 3 doubles | `22P02` | `position` needs 3 and `orientation` 4 doubles | fix the array construction |
+| Wrong aggregate argument count | `42883` | no function matches the signature | pass arguments per the function signature |
+
+- A wrong array length raises `22P02`, and the message says how many are missing; it is an input-data problem, not a SQL syntax problem.
+- A wrong argument count is a bind-time `42883`, and the message lists candidate signatures; check the signature with `\df` or the function index first.
+
+## 12. Limits and notes
+
+- These are **per-row aggregates**: one input row is one frame and rows are processed in order; order changes the result, so establish order in `FROM` or `ORDER BY` first.
+- The "frame rate" of `frame_rate_stats` and `timestamp_axis_stats` comes from timestamps, not from the frame numbers `index_continuity` reads: timestamps can drop frames while frame numbers can skip, so read both.
+- `trajectory_smoothness` and `hand_keypoints_smoothness` return a list of one `STRUCT` per frame, not a filterable row; `unnest` first, then compare fields.
+- Percentiles and medians can equal the maximum when samples are few; use conventional definitions at real data volumes.
+- An empty input gives a `NULL` median while a single row or identical timestamps give `nan`: different meanings (no input versus input that cannot be computed).
+- Thresholds, tolerance ratios and nominal rates are all caller-supplied; the example values are not defaults.
+
+## 13. Cleanup
+
+Drop the sample table and catalog:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.frames;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+DROP TABLE
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- Switch to another catalog before `DROP DATABASE`; `PURGE DATABASE` applies only to a dropped catalog.
+- `DROP TABLE` returns a command tag; `DROP DATABASE` and `PURGE DATABASE` return a single-row `ok` result set.
+
+## 14. Checklist
+
+| Check | Passing condition |
+| --- | --- |
+| Input shape | one row per frame; `frame_index` starts at 0, timestamps increase |
+| Array lengths | 3 doubles for `position`, 4 for `orientation`, 63 for keypoints |
+| Frame rate | read median and effective rate with `frame_rate_stats`; a gap explains their difference |
+| Timestamp axis | confirm monotonicity and no nanosecond regression with `timestamp_axis_stats` before trusting the stream |
+| Frame index | check skip counts and the first bad frame with `index_continuity` |
+| Delta | read `stamp_pair_delta` and `stamp_spread` against a threshold |
+| Edges | verify empty table, single row, all-null and the exact threshold separately |
+| Error branches | `22P02` and `42883` come from real execution and are marked `-- ERROR: <SQLSTATE>` |
+
+## 15. Related
+
+- [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/): per-function signatures, parameters and examples for the timestamp axis, sample rate, coverage, frame index, adjacent duplicates and trajectory smoothness.
+- [Image Video Functions](/en/sql-language/functions-and-operators/image-video/): signatures, parameters and examples for `frame_rate_stats`.
+- [Perception Geometry Functions](/en/sql-language/functions-and-operators/perception-geometry/): signatures, parameters and examples for `hand_keypoints_smoothness`, `stamp_pair_delta` and `stamp_spread`.
+- [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/): grouping, frames and percentiles, and where this group sits in the function selection table.
+- [Image, video and MCAP functions](/en/sql-language/function-guides/domain-functions-media/): container metadata `video_probe`, frame-rate statistics and recording reads.
+- [Depth, stereo and perception geometry functions](/en/sql-language/function-guides/domain-functions-geometry/): depth images, stereo rectification, time alignment and trajectory smoothness in combination.
+- [Time series analysis guide](/en/sql-language/guides/time-series/): bucketing, gap filling and sliding windows.
+- [Data quality checks and anomaly screening, measured](/en/tutorial/data-quality/): the general workflow for duplicates, nulls, value ranges and outliers.
+- [Error codes](/en/appendixes/errors/): triggers and handling for `22P02` and `42883`.

@@ -1,0 +1,508 @@
+---
+title: Common error troubleshooting
+description: "Quick start: locate common errors by SQLSTATE class, recover transactions and object state, and run regression checks."
+sidebar:
+  order: 10
+---
+
+## Scope
+
+After [Creating tables, writing and querying](/en/tutorial/tables-and-queries/), practise locating errors by SQLSTATE on this page: prepare your own `analytics` database and `public.events` table, trigger object, input, constraint, transaction, read-only and maintenance errors in turn, then apply the fix and verify again. For the full code list see [Error codes](/en/appendixes/errors/); for complete triage flows see [Common error troubleshooting](/en/administration/troubleshooting-errors/); for symptom-based actions see [Troubleshooting runbook](/en/administration/troubleshooting-runbook/); for transaction semantics see [Transactions and rollback](/en/tutorial/transactions/). Output here is captured with `psql -X -P pager=off` and trailing spaces stripped; `MetricsJSON`, version numbers and byte counts vary with instance, data and execution history, so the text below describes fields only.
+
+## Start with SQLSTATE
+
+- Error message text changes across versions; SQLSTATE is a stable contract, so scripts branch on SQLSTATE rather than matching message text.
+- Interactive psql shows messages and SQLSTATE by default; scripts start with `\set VERBOSITY sqlstate` to keep only SQLSTATE.
+- For script errors, strip the `psql:<file>:` location prefix and take only the `ERROR:  <SQLSTATE>` line.
+- Documentation error examples keep only SQLSTATE and do not copy full message text.
+- Startup configuration errors return no SQLSTATE: they write stderr and exit with code 2 for configuration errors and code 1 for startup failures.
+
+## Error response fields
+
+| Field | Values | Notes |
+| --- | --- | --- |
+| Severity | `ERROR`, `FATAL`, `NOTICE`, `WARNING` | Distinguishes errors from notices; not a SQLSTATE substitute |
+| SQLSTATE | Five-character code; first two characters are the class | Stable contract for client branching |
+| Message text | Human-readable explanation | May change across versions; do not match on it |
+
+- The server derives SQLSTATE from error class and message and keeps the same code for the same scenario.
+- When messages contain build paths, line numbers or internal names, regressions compare SQLSTATE only.
+- For original message text use `VERBOSITY=verbose` and record the version too.
+
+## 1. Prepare the example objects (measured)
+
+Create a dedicated `analytics` database and `public.events` table and insert two rows; every error class below is reproduced on these objects. Clean up any objects of the same name first so the script can be re-run:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR, amount DECIMAL(10, 2));
+INSERT INTO public.events VALUES (1, 'first', 12.50), (2, 'second', 3.25);
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label  | amount
+----+--------+--------
+  1 | first  |  12.50
+  2 | second |   3.25
+(2 rows)
+```
+
+- `DROP DATABASE` and `PURGE DATABASE` return a single-row `ok` result set; a dropped database must be purged before it can be recreated at the same location.
+- `CREATE TABLE` and `INSERT` return a `Count` result table first, then the command tags `CREATE TABLE` and `INSERT 0 2`.
+- `events` has three columns: `id` is the row number, `label` is text and `amount` is a two-decimal numeric; all six error classes below use this table.
+
+## 2. Object and name errors (measured)
+
+Run five failing statements in one block: missing table, missing column, existing table of the same name, missing schema and missing function. Each returns a SQLSTATE and they do not affect one another:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+-- ERROR: 42703
+SELECT no_such_column FROM public.events;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 3F000
+CREATE TABLE public.missing_schema.events (id BIGINT);
+-- ERROR: 42883
+SELECT no_such_function(1);
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42703
+ERROR:  42P07
+ERROR:  3F000
+ERROR:  42883
+```
+
+| Statement | SQLSTATE | Cause | Fix |
+| --- | --- | --- | --- |
+| `SELECT * FROM public.missing_table` | `42P01` | Table name does not resolve | Check schema, identifier case and `search_path` |
+| `SELECT no_such_column FROM public.events` | `42703` | Column does not exist | Check the column list, change the query or the table |
+| `CREATE TABLE public.events (...)` | `42P07` | A table of the same name exists | Use `IF NOT EXISTS`, `OR REPLACE`, `RESTORE` or rename |
+| `CREATE TABLE public.missing_schema.events (...)` | `3F000` | Schema does not exist | Run `CREATE SCHEMA` first |
+| `SELECT no_such_function(1)` | `42883` | Function does not exist | Check the name and signature in the function reference |
+
+- Wrong object state also lands in `42P01`: a dropped table is invisible by name and must be brought back with `RESTORE` first.
+- A failed statement leaves objects untouched; running the next statement in the same block is safe.
+
+## 3. Input and type errors (measured)
+
+When input cannot be parsed, exceeds the target type range or divides by zero, the error is raised at the cast or operation and nothing is written:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT CAST('abc' AS INTEGER);
+-- ERROR: 22003
+SELECT CAST(99999 AS TINYINT);
+-- ERROR: 22003
+SELECT CAST('99999999999999999999' AS BIGINT);
+-- ERROR: 22012
+SELECT divide(1, 0);
+-- ERROR: 22012
+SELECT 1 // 0;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22003
+ERROR:  22003
+ERROR:  22012
+ERROR:  22012
+```
+
+- `22P02` means text cannot be parsed into the target type: validate the format or use `TRY_CAST`, which returns NULL on failure.
+- `22003` means the value is outside the target type range: widen the type or check the range before casting.
+- `22012` occurs only for integer division and `divide`; floating-point `/` returns `Infinity`, `-Infinity` or `NaN` instead of failing, see [Type casting](/en/tutorial/casts/).
+- None of these statements touches a table, so failures leave no side effects.
+
+## 4. Constraints and conflicts (measured)
+
+A table with a primary key overwrites on duplicate keys without error; inserting NULL into a `NOT NULL` column returns `58030`. Use `ON CONFLICT DO NOTHING` when a conflict must not write:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.notes;
+CREATE TABLE public.notes (id BIGINT PRIMARY KEY, body VARCHAR NOT NULL);
+INSERT INTO public.notes VALUES (1, 'hello');
+-- ERROR: 58030
+INSERT INTO public.notes VALUES (2, NULL);
+SELECT id, body FROM public.notes ORDER BY id;
+INSERT INTO public.notes VALUES (1, 'updated');
+SELECT id, body FROM public.notes ORDER BY id;
+INSERT INTO public.notes VALUES (1, 'again') ON CONFLICT (id) DO NOTHING;
+SELECT id, body FROM public.notes ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  58030
+ id | body
+----+-------
+  1 | hello
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  body
+----+---------
+  1 | updated
+(1 row)
+
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id |  body
+----+---------
+  1 | updated
+(1 row)
+```
+
+- `PRIMARY KEY` prints one `NOTICE:  01000` when the table is created: primary and unique constraints are recorded only and do not block ordinary writes; the later write wins on duplicate keys.
+- Inserting NULL into a `NOT NULL` column returns `58030` in this version, not the standard `23502`; the write is rejected and the row stays as it was.
+- `ON CONFLICT (id) DO NOTHING` returns a `Count` of 0 and the `INSERT` command tag on conflict, leaving the row unchanged.
+- For "error on duplicate", use strict uniqueness or `ON CONFLICT ... DO UPDATE`; the switch and full semantics are in [Error codes](/en/appendixes/errors/).
+
+## 5. Errors inside transactions and recovery (measured)
+
+Database-level DDL inside an explicit transaction returns `0A000` and leaves the transaction failed: every later statement returns `25P02` until `ROLLBACK`. After rollback the connection still works and table data is unchanged. Table, schema, index and column DDL commits or rolls back with the transaction:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE tx_events_db LOCATION '/tmp/hyleon-example/tx_events_db';
+-- ERROR: 25P02
+SELECT count(*) FROM public.events;
+ROLLBACK;
+SELECT count(*) AS events_after_rollback FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+ events_after_rollback
+-----------------------
+                     2
+(1 row)
+```
+
+- `0A000` means the statement is unsupported inside an explicit transaction: run database-level DDL and maintenance statements under autocommit; table DDL can run inside the transaction and rolls back with it.
+- `25P02` means the transaction has failed: do not send more business statements, run `ROLLBACK` first, then decide whether to retry the whole transaction by SQLSTATE.
+- Running `COMMIT` or `ROLLBACK` outside a transaction only prints `WARNING:  25P01`; it is not an error and does not change data.
+
+## 6. Read-only replicas and deployment settings (measured)
+
+Writing to a read-only catalog returns `25006`; changing a deployment-level setting from a session returns `55P02` and must go through the deployment configuration:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_probe (id BIGINT);
+USE analytics;
+-- ERROR: 55P02
+SET active_grammar_extensions = 'all';
+```
+
+```text
+SET
+ERROR:  25006
+SET
+ERROR:  55P02
+```
+
+- DDL and DML against a read-only catalog are both refused; go back to a writable database. See [Security and read-only access](/en/tutorial/security/) for read-only registration.
+- `55P02` means the setting is deployment-level; `SET` tries at runtime and has no effect. Edit the configuration file and restart.
+- An unknown setting name returns `42704` from `SET`, `RESET` and `current_setting`; `SHOW` on an unknown setting name resolves it as an object name and returns `42P01`. Look the name up in the [Configuration index](/en/appendixes/config-index/) first.
+
+## 7. Maintenance statement errors (measured)
+
+Maintenance statements share SQLSTATEs with the rest of SQL: missing index, missing target, unknown option and syntax errors are reproduced in one block:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'merge');
+-- ERROR: 42601
+OPTIMIZE TABLE;
+-- ERROR: 42601
+VACUUM TABLE;
+-- ERROR: 58030
+OPTIMIZE TABLE public.events WITH (bogus_key = 1);
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 42601
+SELEC 1;
+```
+
+```text
+SET
+ERROR:  42704
+ERROR:  42601
+ERROR:  42601
+ERROR:  58030
+ERROR:  42704
+ERROR:  42601
+```
+
+| Statement | SQLSTATE | Cause | Fix |
+| --- | --- | --- | --- |
+| `CREATE INDEX missing_idx WITH (mode = 'merge')` | `42704` | The index named by the maintenance mode does not exist | Create it with `mode = 'create'` first, or check the index name |
+| `OPTIMIZE TABLE;` / `VACUUM TABLE;` | `42601` | `TABLE` was written without a target | Add a table name or path, or write bare `OPTIMIZE` / `VACUUM` |
+| `OPTIMIZE TABLE ... WITH (bogus_key = 1)` | `58030` | Unsupported maintenance option | Check the option table in [OPTIMIZE](/en/sql-language/other-statements/optimize/) |
+| `SELECT current_setting('no_such_setting')` | `42704` | Setting name does not exist | Check the [Configuration index](/en/appendixes/config-index/) |
+| `SELEC 1` | `42601` | The statement does not parse | Check the syntax and examples on the statement page |
+
+- Maintenance statements must run under autocommit; inside an explicit transaction they return `0A000`.
+- An option that belongs to another statement or an invalid value usually returns `58030` for maintenance statements; invalid `CREATE INDEX` option combinations return `42804`.
+- After a failed maintenance statement, check the target state and versions already produced before rerunning the whole batch.
+
+## 8. Index errors (measured)
+
+Index statement errors fall into four groups: same-name index exists (`42P07`), multi-column or unique index (`0A000`), unknown index type (`58030`), and a maintenance mode naming a missing index (`42704`). Below, create an index on `public.events` and then reproduce the four branches in one block:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS events_err_idx;
+CREATE INDEX events_err_idx ON public.events (id);
+-- ERROR: 42P07
+CREATE INDEX events_err_idx ON public.events (id);
+-- ERROR: 0A000
+CREATE INDEX events_err_multi ON public.events (id, label);
+-- ERROR: 58030
+CREATE INDEX events_err_bad ON public.events USING NOSUCHTYPE (id);
+-- ERROR: 42704
+CREATE INDEX events_err_missing WITH (mode = 'append');
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_err_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ERROR:  42P07
+ERROR:  0A000
+ERROR:  58030
+ERROR:  42704
+```
+
+- `DROP INDEX IF EXISTS` makes the block re-runnable; when the index is missing it returns an empty `Count` table.
+- For a `42P07` same-name index, re-run with `IF NOT EXISTS` or rebuild with `replace = true`; for `0A000` split multi-column or unique needs into plain single-column indexes; for `58030` use a type name that appears in `SHOW INDEXES`; for `42704` create the index with `mode = 'create'` first.
+- For the full error branches and recovery see [Index operations and maintenance](/en/tutorial/index-operations/); for statement syntax see [CREATE INDEX](/en/sql-language/ddl/create-index/).
+
+## 9. Fix and verify again (measured)
+
+Apply the fixes above: create the missing schema and table and query them to confirm. Corrected statements return results and the previously failed table data stays intact:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE TABLE staging.import_log (id BIGINT, note VARCHAR);
+INSERT INTO staging.import_log VALUES (1, 'fixed');
+SELECT id, note FROM staging.import_log ORDER BY id;
+SELECT count(*) AS events_count FROM public.events;
+```
+
+```text
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | note
+----+-------
+  1 | fixed
+(1 row)
+
+ events_count
+--------------
+            2
+(1 row)
+```
+
+- Create the schema before the table: the fix for `3F000` is `CREATE SCHEMA IF NOT EXISTS staging`, after which the same `CREATE TABLE` succeeds.
+- Use `ORDER BY` or an aggregate so the re-check is deterministic; an aggregate such as `count(*)` returns a single row.
+- Change one variable at a time and record the SQLSTATE and result before and after the fix.
+
+## Common SQLSTATE reference
+
+| SQLSTATE | Common cause | Handling |
+| --- | --- | --- |
+| `0A000` | Database-level DDL or maintenance inside an explicit transaction; unsupported features | Roll back and run under autocommit; rewrite to a supported form |
+| `22P02` | Invalid parameter or value, e.g. vector index parameters, UDF library path | Correct the parameter, path or object |
+| `22003` | Value outside the target type or DECIMAL precision | Widen the type or validate the range |
+| `22012` | Zero divisor in integer division or `divide` | Check for zero; floating-point `/` does not fail |
+| `25006` | Write against a read-only replica or catalog | Run on a writable instance or catalog |
+| `25P01` | `COMMIT` or `ROLLBACK` outside a transaction (WARNING only) | Pair `BEGIN` and `ROLLBACK` in transaction blocks |
+| `25P02` | More statements sent after the transaction failed | `ROLLBACK` first, then retry the business statement |
+| `40001` | Transaction failed due to a concurrency conflict | Roll back and retry the whole transaction |
+| `42601` | Syntax or parse error | Fix against the statement page syntax and examples |
+| `42704` | Setting name or index does not exist | Check the configuration index, or create the index first |
+| `42804` | Invalid option value, function signature mismatch, duplicate mount name | Use valid values and check declarations |
+| `42P01` | Table or object missing, or tombstone state mismatch | Check object state and name first |
+| `42P07` | Object of the same name already exists | Use idempotent forms, restore or rename |
+| `3F000` | Schema does not exist | Run `CREATE SCHEMA` first |
+| `55P02` | Session-level change of a deployment setting | Edit the configuration file and restart |
+| `57014` | Statement cancelled or connection timed out | Narrow the scope, add an index; the server has no statement timeout setting |
+| `58030` | Missing storage or file, invalid option, write to a NOT NULL column | Check paths, parameters and storage configuration |
+| `42703` | Column missing or still referenced by an old name | Update the column name or query |
+| `42883` | Function or table function missing | Check the function name and signature |
+
+## Locating by layer
+
+| Layer | Common SQLSTATEs | Check first |
+| --- | --- | --- |
+| Connection and authentication | `28000`, `28P01`, `53300`, `3D000` | Account, password, connection limit and database name |
+| Parsing and binding | `42601`, `42703`, `42704`, `42804`, `42883` | Syntax, column names, objects and types |
+| Permissions and read-only | `25006`, `42501`, `55P02` | Read-only catalog, deployment settings and path boundaries |
+| Transactions | `25001`, `25P01`, `25P02`, `40001` | Transaction state and concurrency conflicts |
+| Data and constraints | `22P02`, `22003`, `22012`, `58030` | Input values, precision, division by zero and storage state |
+| Maintenance and space | `0A000`, `42601`, `42703`, `57014` | Transaction mode, syntax and parameters |
+| Process and startup | Exit code 1 or 2 | Startup log and configuration validation |
+
+## Step-by-step triage
+
+1. Record the time, SQLSTATE, full statement and target object; save client and server versions.
+2. Classify: syntax (`42601`/`42704`/`42883`), object state (`42P01`/`42P07`/`3F000`), input and constraints (`22P02`/`22003`/`58030`), permissions and read-only (`25006`/`42501`/`55P02`), transactions and concurrency (`0A000`/`25P02`/`40001`/`57014`), storage (`58030`).
+3. Check whether the object exists and its state: `pg_catalog.pg_relations`, `SHOW DATABASES`, `SHOW INDEXES`.
+4. Check the table name, schema and `search_path`; qualify names with the actual objects.
+5. Check whether you are connected to a read-only replica; read-only writes return `25006`, so switch back to a writable database.
+6. Check configuration and storage paths: `dynamic_library_path`, the default storage location and object storage prefixes.
+7. Change one variable at a time, rerun the same statement and record SQLSTATE before and after.
+
+## Record template
+
+| Field | Content |
+| --- | --- |
+| Time and version | Occurrence time and `version()` or server version |
+| SQLSTATE | The error code only |
+| Statement | Minimal reproducing SQL and parameters |
+| Object | Catalog, schema, table, index and path |
+| State | `live`/`dropped`, read-only or not, transaction failed or not |
+| Action | Workaround, root-cause fix and regression result |
+
+## Regression checks
+
+- Rerun the original reproducing statement after the fix; confirm SQLSTATE and output as expected.
+- Check related objects, indexes and query plans; rerun `ANALYZE TABLE` after maintenance.
+- Confirm the transaction was rolled back before retrying business writes.
+- Add new error scenarios to the script error branches and the triage record.
+- After a deployment configuration change, rerun `SELECT 1`, a sample query and the read-only write check.
+- Keep the error code list in sync with script branches; do not match message text.
+
+## Class prefix lookup
+
+| Prefix | Class | Common SQLSTATEs |
+| --- | --- | --- |
+| 00 | Successful completion | 00000 |
+| 01 | Warning | 01000 |
+| 08 | Connection exception | 08006, 08P01 |
+| 0A | Feature not supported | 0A000 |
+| 22 | Data exception | 22001, 22003, 22012, 22023, 22P02 |
+| 23 | Integrity constraint violation | 23000, 23502, 23503, 23505, 23514 |
+| 25 | Invalid transaction state | 25001, 25006, 25P01, 25P02 |
+| 26 | Invalid statement name | 26000 |
+| 28 | Authentication failure | 28000, 28P01 |
+| 34 | Invalid cursor name | 34000 |
+| 3D | Invalid catalog name | 3D000 |
+| 3F | Invalid schema name | 3F000 |
+| 40 | Transaction rollback | 40001 |
+| 42 | Syntax or access rule violation | 42501, 42601, 42703, 42704, 42804, 42P01, 42P07 |
+| 53 | Insufficient resources | 53200, 53300 |
+| 54 | Program limit exceeded | 54000 |
+| 55 | Object not in required state | 55000, 55006, 55P02 |
+| 57 | Operator intervention | 57014 |
+| 58 | System error | 58000, 58030, 58P01 |
+| XX | Internal error | XX000, XX001 |
+
+- Prefixes route quickly; branch on the full five-character code.
+- Errors in the same class are handled similarly, but never judge the root cause from the prefix alone.
+- Record and reproduce unknown codes with the general flow.
+
+## FAQ
+
+| Question | Answer |
+| --- | --- |
+| Why does error output show only SQLSTATE | The script started with `\set VERBOSITY sqlstate`; interactive psql shows message text by default |
+| Can I keep querying after `25P02` | No, run `ROLLBACK` first; the connection works again afterwards |
+| What does creating a table in a transaction return | Table DDL commits or rolls back with the transaction; database-level DDL (`CREATE`/`DROP DATABASE`) and maintenance statements return `0A000` and must run under autocommit |
+| Why did a duplicate primary key overwrite | Primary and unique constraints are recorded only; enable strict uniqueness to error on conflict |
+| What does NULL into a NOT NULL column return | `58030` in this version, not the standard `23502` |
+| What does a write to a read-only database return | `25006`; go back to a writable catalog |
+| Can a deployment setting be changed with `SET` | No, `55P02`; edit the configuration file and restart |
+| Can message text be used in scripts | Not as a branch condition; branch on SQLSTATE only |
+
+## Related
+
+- [Creating tables, writing and querying](/en/tutorial/tables-and-queries/)
+- [Transactions and rollback](/en/tutorial/transactions/)
+- [Error codes](/en/appendixes/errors/)
+- [Common error troubleshooting](/en/administration/troubleshooting-errors/)
+- [Troubleshooting runbook](/en/administration/troubleshooting-runbook/)
+- [Error handling](/en/clients/error-handling/)
+- [Quick Start](/en/tutorial/)

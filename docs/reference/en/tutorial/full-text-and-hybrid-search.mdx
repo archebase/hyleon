@@ -1,0 +1,589 @@
+---
+title: Full-text and hybrid search
+description: "Quick start: build a text table, run full-text search, create inverted indexes and combine vector and text retrieval."
+sidebar:
+  order: 9
+---
+
+## Scope
+
+After [Vector search](/en/tutorial/vector-search/), practise text tables, full-text search, inverted indexes, hybrid search and adding vector indexes. See [Full-text and hybrid search guide](/en/sql-language/guides/full-text-and-hybrid-search/) for hybrid parameters, tokenisation rules and checklists and [How retrieval works](/en/sql-language/how-retrieval-works/) for principles. Output here is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+## 1. Example table
+
+Run in `analytics` database `public` schema:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE analytics.public.documents (
+  id BIGINT,
+  label INTEGER,
+  body VARCHAR,
+  embedding FLOAT[4]
+);
+INSERT INTO analytics.public.documents VALUES
+  (1, 1, 'document one puppy', [0.1, 0.2, 0.3, 0.4]::FLOAT[4]),
+  (2, 2, 'document two dog', [0.9, 0.1, 0.1, 0.5]::FLOAT[4]),
+  (3, 3, 'other text puppy', [0.4, 0.3, 0.2, 0.1]::FLOAT[4]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+## 2. Full-text search
+
+`lance_fts` is a table function: it runs full-text search over one text column and returns matching rows plus `_score`. Higher scores are more relevant; fix order with `ORDER BY _score DESC`:
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 10)
+ORDER BY _score DESC;
+```
+
+```text
+ id |   _score
+----+------------
+  3 | 0.47000363
+  1 | 0.47000363
+(2 rows)
+```
+
+- Positional arguments are table name or dataset path, text column and query string; `k` caps returned rows, defaults to 10 and must be positive.
+- Multiple terms match with OR; matching more terms scores higher.
+- Query strings do not parse `AND`, `OR` or `NOT`; they match as ordinary terms.
+- Quotes do not denote phrases; matching happens term by term after tokenisation.
+- Without an index, matching is exact and case-sensitive; with an inverted index it follows tokeniser normalisation and is case-insensitive by default.
+
+## 3. Create an inverted index
+
+Text indexes use `INVERTED`. Defaults are `base_tokenizer = simple`, `language = English` and `stem = false`; enable stemming in `WITH` when needed:
+
+```sql
+CREATE INDEX documents_body_idx
+  ON analytics.public.documents
+  USING INVERTED (body)
+  WITH (stem = true);
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                    MetricsJSON
+--------+----------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/documents.lance | {"mode":"create","index_name":"documents_body_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3899,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`dataset_version_*` and `size_bytes` in `MetricsJSON` vary with the instance, data and execution count; `size_bytes` in `SHOW INDEXES` varies with the environment too. The prose describes what the fields mean and does not treat the concrete numbers as a contract.
+
+Run the same full-text query after indexing:
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 10)
+ORDER BY _score DESC;
+```
+
+```text
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+Inspect the index and `details`:
+
+```sql
+SHOW INDEXES FROM analytics.public.documents;
+```
+
+```text
+     index_name     | index_type | columns | rows_indexed | size_bytes |    details
+--------------------+------------+---------+--------------+------------+---------------
+ documents_body_idx | INVERTED   | body    |            3 |       3899 | {"stem":true}
+(1 row)
+```
+
+- Indexed matching follows tokeniser normalisation; scores differ from unindexed runs, so record actual output.
+- Index parameters appear in `SHOW INDEXES` `details`; invalid tokeniser names error.
+- Changing tokenisers or `stem` changes matches; rerun baseline queries after index changes.
+- Without indexes case and punctuation matter; after indexing normalisation changes behaviour as index semantics.
+
+## 4. Hybrid search
+
+`lance_hybrid_search` runs vector nearest-neighbour and full-text retrieval together and sorts by fused score. All five positional arguments are required: table name or path, vector column, query vector, text column and query text:
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.documents',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'body', 'puppy',
+  k => 5, alpha => 0.5, oversample_factor => 4)
+ORDER BY _hybrid_score DESC;
+```
+
+```text
+ id | _distance  |   _score   | _hybrid_score
+----+------------+------------+---------------
+  3 | 0.20000002 | 0.52354836 |     0.8571428
+  1 |          0 | 0.44713858 |           0.5
+  2 |  0.6999999 |            |             0
+(3 rows)
+```
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `k` | 10 | Returned rows; must be positive |
+| `alpha` | 0.5 | Fusion weight 0 to 1; larger favours vectors |
+| `oversample_factor` | 4 | Each path takes `k × oversample_factor` rows for fusion |
+| `nprobes` | Unset | Vector index partitions to probe |
+| `refine_factor` | Unset | Vector candidate refinement multiplier |
+| `use_index` | true | Whether vector retrieval uses indexes |
+| `prefilter` | false | Whether filtering runs before retrieval |
+
+- Results include dataset columns plus three floats: `_distance`, `_score` and `_hybrid_score`, sorted by `_hybrid_score` descending.
+- Rows found by only one path have NULL in the other path's column.
+- Larger `alpha` favours vectors; larger `oversample_factor` gives more candidates and steadier fusion at higher cost.
+- Hybrid search accepts `filter` but ignores it: filter with an outer `WHERE`, adding `prefilter => true` to filter before retrieval. `filter` applies only to `lance_fts` and `lance_vector_search` on mounted directory tables; on a regular table it returns `22P02`.
+
+## 5. Add a vector index
+
+The text index exists from earlier; add a vector index and observe hybrid retrieval again:
+
+```sql
+CREATE INDEX documents_embedding_idx
+  ON analytics.public.documents
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                      MetricsJSON
+--------+----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/documents.lance | {"mode":"create","index_name":"documents_embedding_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+Inspect both indexes:
+
+```sql
+SHOW INDEXES FROM analytics.public.documents;
+```
+
+```text
+       index_name        | index_type |  columns  | rows_indexed | size_bytes |                 details
+-------------------------+------------+-----------+--------------+------------+-----------------------------------------
+ documents_body_idx      | INVERTED   | body      |            3 |       3899 | {"stem":true}
+ documents_embedding_idx | IVF_FLAT   | embedding |            3 |       1144 | {"num_partitions":1,"metric_type":"L2"}
+(2 rows)
+```
+
+Run the same hybrid query again:
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.documents',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'body', 'puppy',
+  k => 5, alpha => 0.5, oversample_factor => 4)
+ORDER BY _hybrid_score DESC;
+```
+
+```text
+ id | _distance  |   _score   | _hybrid_score
+----+------------+------------+---------------
+  3 | 0.20000002 | 0.52354836 |     0.8571428
+  1 |          0 | 0.44713858 |           0.5
+  2 |  0.6999999 |            |             0
+(3 rows)
+```
+
+- Vector columns must be fixed arrays; variable lists read and write but cannot be searched.
+- Partitions must not exceed training rows; start small data with `IVF_FLAT`.
+- Build the text index first, then the vector index, and verify with `SHOW INDEXES`.
+
+## 6. Parameter boundaries (measured)
+
+The examples above all use valid values; this section runs the boundaries most often hit by mistake and records what the instance returns. It assumes `analytics.public.documents` and both indexes from the previous sections exist.
+
+A `k` larger than the number of matches returns every match without an error; an empty query string returns 0 rows without an error:
+
+```sql
+USE analytics;
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 100) ORDER BY _score DESC;
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', '', k => 10) ORDER BY id;
+```
+
+```text
+SET
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id | _score
+----+--------
+(0 rows)
+```
+
+- `k` is an upper bound on returned rows, not a target to fill; the table has 2 matches, so `k => 100` still returns 2 rows.
+- An empty query string does not error and returns `(0 rows)`; a `NULL` query string returns `22P02`, as shown in the error branches below.
+- Result order is not guaranteed without `ORDER BY`; the sample output is copied after sorting by `_score DESC` or `id`.
+
+`alpha` at its two endpoints looks at text only (`0`) and vector only (`1`); values in between blend both weights. A larger `alpha` leans toward the vector path; compare with the `alpha => 0.5` fusion shown earlier:
+
+```sql
+USE analytics;
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', k => 5, alpha => 0, oversample_factor => 4) ORDER BY _hybrid_score DESC, id;
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', k => 5, alpha => 1, oversample_factor => 4) ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+SET
+ id | _hybrid_score
+----+---------------
+  3 |             1
+  1 |             0
+  2 |             0
+(3 rows)
+
+ id | _hybrid_score
+----+---------------
+  1 |             1
+  3 |     0.7142857
+  2 |             0
+(3 rows)
+```
+
+- The fusion score weights two normalised paths by `alpha`: the vector path normalises distance across the candidate rows and flips it, the text path normalises score across the matched rows; a row matched by one path only gets 0 from the other.
+- `alpha => 0` leaves only the text path: id 3 with the highest text score gets 1, id 1 with the lowest gets 0, and id 2 with no text match also gets 0; `alpha => 1` leaves only the vector path: id 1 with distance 0 gets 1, id 3 normalises to 0.7142857, and id 2 with the largest distance gets 0.
+- The endpoints are degenerate weightings and the scores are normalised references; in production fix `alpha` and `k` with business thresholds and keep a baseline on fixed data.
+
+`lance_hybrid_search` accepts a `filter` keyword but ignores it: `filter => 'label = 999'` matches no row, yet the query still returns all 3 rows. Put the filter in an outer `WHERE`:
+
+```sql
+USE analytics;
+SELECT id, label FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', filter => 'label = 999', prefilter => true) ORDER BY id;
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', k => 5, alpha => 0.5, oversample_factor => 4) WHERE label = 1 ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+SET
+ id | label
+----+-------
+  1 |     1
+  2 |     2
+  3 |     3
+(3 rows)
+
+ id | _hybrid_score
+----+---------------
+  1 |           0.5
+(1 row)
+```
+
+- The first query passes both `filter` and `prefilter => true` without changing the result, showing that hybrid search does not filter on `filter`; filter in an outer `WHERE`, and add `prefilter => true` when filtering before candidate selection.
+- The second query adds `WHERE label = 1` and keeps only id 1; the fusion score is still computed from both paths.
+- `filter` on `lance_fts` and `lance_vector_search` works only on tables mounted from a directory; on a regular table it returns `22P02`, as shown in the error branches below.
+
+## 7. Error branches (measured)
+
+The sections above are the happy path; this one collects the common errors from text search, hybrid search and text index creation, with the SQLSTATE after each `-- ERROR:` measured on this instance. The leading `SET` is the command tag of `USE analytics;`; psql does not stop a script on error, so the error lines appear in the same `text` block.
+
+**Full-text search (`lance_fts`)**
+
+`k` must be a positive integer; a missing or non-text column, or a missing table, returns `58030`; `filter` on a regular table returns `22P02`; a `NULL` query string returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 0) ORDER BY _score DESC;
+-- ERROR: 22P02
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => -1) ORDER BY _score DESC;
+-- ERROR: 58030
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'no_such_col', 'puppy', k => 10);
+-- ERROR: 58030
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'embedding', 'puppy', k => 10);
+-- ERROR: 58030
+SELECT id FROM lance_fts('analytics.public.no_such_table', 'body', 'puppy', k => 10);
+-- ERROR: 22P02
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', 'puppy', filter => 'label = 1');
+-- ERROR: 22P02
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', NULL, k => 10);
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `k` of 0, a negative number or a non-integer returns `22P02`; a `k` larger than the matches does not error, as shown above.
+- A missing text column, a column that is not text (such as the fixed-length vector `embedding`), or a missing table all return `58030`.
+- The `filter` keyword is only accepted on tables mounted from a directory; a regular table returns `22P02`. Filter in an outer `WHERE` or use a mounted table, see [Full-text search](/en/sql-language/full-text-search/#mounted-tables-and-filter).
+
+**Hybrid search (`lance_hybrid_search`)**
+
+All five positional arguments are required; `k` not greater than 0, `alpha` outside `[0, 1]` and `oversample_factor` below 1 return `22P02`; a wrong text or vector column, a dimension mismatch or a missing table return `58030`; fewer than five positional arguments return `42883`; a `NULL` query string returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', k => 0);
+-- ERROR: 22P02
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', alpha => -0.1);
+-- ERROR: 22P02
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', oversample_factor => 0);
+-- ERROR: 22P02
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', alpha => 1.5);
+-- ERROR: 58030
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'no_such_col', 'puppy');
+-- ERROR: 58030
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'embedding', 'puppy');
+-- ERROR: 58030
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3], 'body', 'puppy');
+-- ERROR: 58030
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.no_such_table', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy');
+-- ERROR: 42883
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body');
+-- ERROR: 22P02
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', NULL);
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  42883
+ERROR:  22P02
+```
+
+- The positional arguments are table name or path, vector column, query vector, text column and query text; dropping one lands on "no matching function signature" and returns `42883`.
+- A missing or non-text text column, a query vector whose dimension differs from the column, and a missing table all return `58030`.
+- Invalid `alpha`, `k` or `oversample_factor` values are not silently corrected; the call returns `22P02`.
+
+**Text index creation**
+
+The `INVERTED` text index accepts text columns only; index names are unique per instance, so recreating an existing name returns `42P07`; bad tokeniser, language or stemming values return `58030`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE INDEX documents_body_idx ON analytics.public.documents USING INVERTED (body);
+-- ERROR: 58030
+CREATE INDEX documents_bad_tok ON analytics.public.documents USING INVERTED (body) WITH (base_tokenizer = 'nonexistent_tok');
+-- ERROR: 58030
+CREATE INDEX documents_bad_lang ON analytics.public.documents USING INVERTED (body) WITH (language = 'Klingon');
+-- ERROR: 58030
+CREATE INDEX documents_bad_stem ON analytics.public.documents USING INVERTED (body) WITH (stem = 'maybe');
+-- ERROR: 58030
+CREATE INDEX documents_emb_inv ON analytics.public.documents USING INVERTED (embedding);
+```
+
+```text
+SET
+ERROR:  42P07
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+```
+
+- Failed statements leave existing indexes untouched; `documents_body_idx` and `documents_embedding_idx` still serve queries.
+- For a duplicate name run `DROP INDEX` first or pick an unused name; see the index parameter table further down for tokeniser, language and stemming values; unknown keys also return `58030`.
+- `INVERTED` builds on text columns only; building it on the fixed-length vector column returns `58030`, use `IVF_FLAT` for the vector index.
+
+| SQLSTATE | Trigger | Action |
+| --- | --- | --- |
+| `22P02` | `k` not greater than 0; `alpha` out of range; `oversample_factor` below 1; `NULL` query string or query vector; `filter` on a regular table | Pass valid values; filter in an outer `WHERE` or use a mounted table |
+| `58030` | Missing or wrongly typed text or vector column; dimension mismatch; missing table; invalid tokeniser, language or stemming values; `INVERTED` on a non-text column | Check column types, dimension and table name; check the index parameter values |
+| `42P07` | Index name already exists | Pick another name or `DROP INDEX` first |
+| `42883` | Fewer than five positional arguments to `lance_hybrid_search` | Pass all five positional arguments |
+
+## 8. Cleanup (measured)
+
+Drop both indexes and the example table when done; remove the indexes and confirm the list is empty, then drop the table and check object state:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS documents_body_idx;
+DROP INDEX IF EXISTS documents_embedding_idx;
+SHOW INDEXES FROM analytics.public.documents;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ Count
+-------
+(0 rows)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+```
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.documents;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'documents' ORDER BY object_name;
+```
+
+```text
+SET
+DROP TABLE
+ object_name |  state
+-------------+---------
+ documents   | dropped
+(1 row)
+```
+
+- With both indexes present, `DROP INDEX IF EXISTS` returns an empty `Count` result set and `SHOW INDEXES` then returns 0 rows.
+- `DROP TABLE` is a logical delete: the table disappears from `SHOW TABLES` and queries while `pg_relations` shows the state `dropped`; use `PURGE TABLE` to reclaim data, see [Storage and lifecycle](/en/tutorial/lifecycle/).
+- Drop indexes before the table; skip this section when keeping the example data, and rerunning section 1 recreates the table and indexes.
+
+## 9. Score comparison
+
+| Scenario | Text result (puppy) | Hybrid order (query vector) | Notes |
+| --- | --- | --- | --- |
+| No index | ids 3 and 1 tie at 0.47000363 | 1 (0.75) → 3 (0.6071428) → 2 (0) | Unindexed text search matches literally |
+| Text index only (stem=true) | 3 (0.52354836) → 1 (0.44713858) | — | Tokenisation and stemming change scores |
+| Both indexes | Same as above | 3 (0.8571428) → 1 (0.5) → 2 (0) | Vector and text scores both affect fusion |
+| Vector-only match | id 2 | _score NULL, _hybrid_score 0 | Union of both paths |
+| Ordering | Requires ORDER BY | Requires ORDER BY | Order is not guaranteed otherwise |
+
+Scores vary with data, tokenisation and index configuration; record baselines on fixed data before release.
+
+## 10. Query rules
+
+| Item | Rule | Check |
+| --- | --- | --- |
+| Multi-term queries | Match with OR | More matched terms score higher |
+| Boolean operators or phrases | AND/OR/NOT treated as ordinary terms; no phrase parsing | Handle boolean logic or exact phrases in the application |
+| Case without index | Case-sensitive | Capitalised query terms may miss |
+| Case with index | Case-insensitive by default | Normalisation follows tokeniser |
+| base_tokenizer / language / stem | Defaults simple / English / false | Rebuild and retest after changes; mismatched language affects tokens |
+| k | Default 10, positive | Returned row cap |
+| Vector column | Must be fixed array | Dimensions match query vector |
+| filter | Hybrid search ignores it; full-text and vector search accept it only on mounted directory tables | Hybrid search: outer WHERE; full-text and vector search: outer WHERE or a mounted table |
+| Score meaning | Higher is more relevant; larger fused score ranks higher | Validate thresholds on business data |
+
+## 11. Index parameters
+
+| Parameter | Purpose | Common constraints |
+| --- | --- | --- |
+| INVERTED | Text inverted index | Single text column |
+| stem / base_tokenizer / language | Stemming / tokeniser / language | Match corpus; invalid names error |
+| IVF_FLAT | Vector nearest-neighbour index | Start with small data |
+| num_partitions | Vector index partitions | Not exceeding training rows |
+| metric_type | Distance metric | Match retrieval score thresholds |
+| nprobes / refine_factor | Probed partitions / refinement multiplier | Recall versus latency; refinement restores recall |
+| use_index | Whether to use vector indexes | Falls back to scans when missing |
+| oversample_factor | Both-path candidate multiplier | Increase when candidates are insufficient |
+| alpha | Fusion weight | 0 to 1; larger favours vectors |
+
+## 12. Common errors
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| `42P01` missing object / `42703` missing column | Wrong table or schema / wrong column | Check system catalogs and `search_path` / check table and query columns |
+| `42601` syntax error | Wrong function arguments or SQL | Check function reference |
+| `22023` invalid parameter value | `k`, `alpha` or partition out of range | Check defaults and ranges |
+| `58030` | Vector column not fixed or index training failed | Use `FLOAT[N]`/`DOUBLE[N]` and add data |
+| `42P07` index or table exists | Duplicate creation or leftover table | Drop old index or recreate table; rename |
+| Empty results | Case sensitivity, tight filters or wrong `k` | Check index state and query terms |
+| Partial rows returned | `k` too small or insufficient candidates | Raise `k` or `oversample_factor` |
+| Unstable order | Missing `ORDER BY` | Add explicit ordering |
+| `filter` unavailable | Only `lance_fts` and `lance_vector_search` return `22P02`; `lance_hybrid_search` accepts but ignores `filter` | Hybrid search: outer `WHERE`; full-text and vector search: outer `WHERE` or a mounted table |
+| Index not visible | Index belongs to another table | Use `SHOW INDEXES FROM` table name |
+
+## 13. Limits
+
+- `lance_hybrid_search` requires fixed-array vector columns matching query vector dimensions.
+- `filter` works only on tables from mounted directories (with `prefilter => true`) and only for `lance_fts` and `lance_vector_search`; `lance_hybrid_search` accepts `filter` but ignores it, so filter with an outer `WHERE`.
+- Retrieval works without indexes but scans more data at scale.
+- Text queries do not parse boolean operators or phrases; handle exact phrases in the application.
+- Index names cannot repeat; duplicates conflict, so clean up or rename.
+- Output order is deterministic only with `ORDER BY`.
+
+## 14. Checklist
+
+- Text and vector column types are correct and vector dimensions match query vectors.
+- Query strings are non-empty and `k` is positive.
+- `alpha` is between 0 and 1 and `oversample_factor` is a positive integer.
+- Tokenisation parameters match the corpus; rebuild and retest after changes.
+- Results use `ORDER BY _score DESC` or `_hybrid_score DESC`.
+- Hybrid results map all three score columns to rows correctly.
+- Hybrid search filters with an outer `WHERE` (optionally with `prefilter => true`); `filter` applies only to mounted tables on `lance_fts` and `lance_vector_search`.
+- Record unindexed baselines before comparing indexed scores.
+- Stop local instances and clean temporary directories after examples.
+
+## 15. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Can I search without indexes | Yes; unindexed text search is exact and case-sensitive |
+| Why do scores change after indexing | Tokenisation, stemming and normalisation change matches and scores |
+| Are multiple terms AND or OR | OR; more matched terms score higher |
+| Are phrases or boolean queries supported | No; treated as ordinary terms |
+| Why are only some rows returned | k cap or insufficient candidates |
+| What happens when hybrid matches only one path | The other path's columns are NULL; _hybrid_score still computes |
+| What does larger alpha mean | More weight on vector retrieval |
+| What does oversample_factor do | Widens candidates from both paths for fusion |
+| How do I confirm which index is used | Check extra_info in `EXPLAIN (FORMAT JSON)` |
+| Can indexes be created twice | No; duplicate names conflict, clean up or rename |
+
+## 16. Retrieval record
+
+| Field | Content |
+| --- | --- |
+| Time and version | Query time and server version |
+| Data | Table name, row count and data version |
+| Text index | Tokeniser, language and stem |
+| Vector index | Type, partitions and metric |
+| Query | Query string, query vector, k and alpha |
+| Results | Rows, scores and ordering |
+| Exceptions | SQLSTATE and actions |
+
+- Fix data, indexes and parameters when comparing results.
+- Record index rebuilds and statistics refresh times.
+
+## 17. Related
+
+- [Full-text and hybrid search guide](/en/sql-language/guides/full-text-and-hybrid-search/)
+- [Vector search](/en/tutorial/vector-search/)
+- [How retrieval works](/en/sql-language/how-retrieval-works/)
+- [Retrieval tuning](/en/tutorial/retrieval-tuning/)
+- [Quick start](/en/tutorial/)

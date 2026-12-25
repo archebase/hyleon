@@ -1,0 +1,430 @@
+---
+title: SQL 兼容性与差异
+description: 与 PostgreSQL 预期不同的行为、常见改写方式、不支持的特性清单与确认方法。
+sidebar:
+  order: 9
+---
+
+## 本页范围
+
+本页集中列出与 PostgreSQL 预期不同的 SQL 行为及处理方式。它不是缺陷清单：这些差异是当前设计的选择，写迁移代码前先对照本页。相关页面：[迁移指南](/appendixes/migration-guide/)给步骤，[能力矩阵](/appendixes/capability-matrix/)给支持级别，[错误码](/appendixes/errors/)给 SQLSTATE 含义。示例输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+## 事务约束
+
+| 主题 | 当前行为 | 处理 |
+| --- | --- | --- |
+| 显式事务里的表、schema、索引、列与注释 DDL | 随事务提交或回滚 | 把这类 DDL 写在事务里；`CREATE`/`DROP DATABASE`、`RESTORE`、`PURGE` 与维护语句只能在自动提交下执行 |
+| SAVEPOINT / ROLLBACK TO SAVEPOINT | 语法错误 `42601` | 用嵌套逻辑或应用层补偿 |
+| 跨表原子提交 | 一个事务写过的多张表一起提交或一起回滚 | 失败后重跑整个事务，不在事务里只写一半 |
+| 同一张表的多次写语句 | 同一个事务里的多条 `UPDATE`/`DELETE` 按顺序生效，随事务一起提交 | 多条写语句可以放在同一个事务里；需要中途放弃时显式 `ROLLBACK` |
+| 失败事务 | 后续语句报 `25P02` | 先回滚再重试 |
+| 并发冲突 | 报 `40001` | 整体重试事务 |
+| 事务外 COMMIT/ROLLBACK | 警告 `25P01` 并打印命令标签 | 确认是否在显式事务内 |
+| `DELETE ... RETURNING` | 报 `0A000` | 先查询再删，或用 `MERGE ... RETURNING` |
+| `MERGE ... RETURNING` | 支持 | 需要返回行时优先考虑 |
+| 主键与唯一约束 | 主键表普通写入按主键覆盖，后者生效；只声明 UNIQUE 或无约束的表重复行追加；严格唯一模式缺冲突策略报 `0A000` | 用 `ON CONFLICT` 或开启严格唯一；严格模式缺冲突策略报 `0A000`，唯一冲突报 `23505` |
+| `TRUNCATE` | 写删除标记，提交新版本；可参与事务，回滚撤销清空 | 需要彻底回收数据时走 `PURGE` 与维护 |
+| `RESTORE TABLE` | 不恢复已删除的行 | 行级删除需要重新导入 |
+
+## 类型转换
+
+| 主题 | 当前行为 | 处理 |
+| --- | --- | --- |
+| 向量列 | 必须声明定长数组，例如 `FLOAT[4]` | 变长数组不能当向量列检索 |
+| 客户端类型映射 | 声明类型与 system catalog 显示可能不同 | 按类型映射表核对，必要时显式转换 |
+| 隐式转换 | 只在安全方向发生 | 写显式 `CAST` 或 `TRY_CAST` |
+| 时间与时区 | 带不带时区决定比较语义 | 写入显式带时区，读取按业务时区换算 |
+| INTERVAL 列 | `CREATE TABLE` 可建，按 `character varying` 存储；`CREATE OR REPLACE TABLE` 实测报 `58030` | 不依赖间隔类型列运算；需要时间运算在查询中构造表达式 |
+| 无符号整数 | system catalog 显示为更宽有符号类型，例如 `UINTEGER` 显示 `bigint` | 客户端按位宽读取或显式转换 |
+| UNION / VECTOR(n) | 建表失败或类型不存在 | 改用 STRUCT、拆表或 `FLOAT[N]` 定长向量 |
+
+### 类型映射实测（当前版本）
+
+在 `analytics.public` 下建类型探针表，写入一行并读回；再查 `information_schema.columns` 与 `DESCRIBE`，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.t_migrate (
+  id BIGINT, c CHAR(3), t TEXT, ts TIMESTAMPTZ, v FLOAT[4], arr INTEGER[], u UINTEGER, d DECIMAL(10,2), j JSON
+);
+INSERT INTO public.t_migrate VALUES (1, 'abc', 'text', TIMESTAMPTZ '2026-07-01 10:00:00+00', [1,0,0,0]::FLOAT[4], [1,2]::INTEGER[], 3::UINTEGER, 9.99, '{"k":1}');
+SELECT id, c, t, ts, v, arr, u, d, j FROM public.t_migrate ORDER BY id;
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 't_migrate' ORDER BY ordinal_position;
+DESCRIBE public.t_migrate;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  c  |  t   |           ts           |     v     |  arr  | u |  d   |    j
+----+-----+------+------------------------+-----------+-------+---+------+---------
+  1 | abc | text | 2026-07-01 10:00:00+00 | {1,0,0,0} | {1,2} | 3 | 9.99 | {"k":1}
+(1 row)
+
+ column_name |        data_type
+-------------+--------------------------
+ id          | bigint
+ c           | character varying
+ t           | character varying
+ ts          | timestamp with time zone
+ v           | float4[]
+ arr         | int4[]
+ u           | bigint
+ d           | numeric
+ j           | jsonb
+(9 rows)
+
+ column_name |       column_type        | null | key | default | extra
+-------------+--------------------------+------+-----+---------+-------
+ id          | BIGINT                   | YES  |     |         |
+ c           | VARCHAR                  | YES  |     |         |
+ t           | VARCHAR                  | YES  |     |         |
+ ts          | TIMESTAMP WITH TIME ZONE | YES  |     |         |
+ v           | FLOAT[4]                 | YES  |     |         |
+ arr         | INTEGER[]                | YES  |     |         |
+ u           | UINTEGER                 | YES  |     |         |
+ d           | DECIMAL(10,2)            | YES  |     |         |
+ j           | JSON                     | YES  |     |         |
+(9 rows)
+```
+
+- `information_schema.columns` 显示映射后的类型：`CHAR(3)`/`TEXT` 为 `character varying`，`TIMESTAMPTZ` 为 `timestamp with time zone`，`FLOAT[4]` 为 `float4[]`，`INTEGER[]` 为 `int4[]`，`UINTEGER` 为 `bigint`，`DECIMAL(10,2)` 为 `numeric`，`JSON` 为 `jsonb`。
+- `DESCRIBE` 保留声明类型名（`VARCHAR`、`TIMESTAMP WITH TIME ZONE`、`FLOAT[4]`、`INTEGER[]`、`UINTEGER`、`DECIMAL(10,2)`、`JSON`），与 system catalog 显示不同。
+- 读回的数据保持字面值（例如数组 `{1,0,0,0}`、JSON `{"k":1}`）；跨库比对按读回文本与声明精度核对。
+
+| 源类型 | 读回或 system catalog 显示 | 说明 |
+| --- | --- | --- |
+| `CHAR(3)`、`TEXT` | `VARCHAR` / `character varying` | 长度与定长属性不保留 |
+| `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | 显示名不同，语义一致 |
+| `FLOAT[4]` | `FLOAT[4]` / `float4[]` | 定长向量保持定长；数组类型读回 |
+| `INTEGER[]` | `INTEGER[]` / `int4[]` | 普通数组按元素类型读回 |
+| 无符号整数 | `UINTEGER` / `bigint` | system catalog 显示更宽有符号类型 |
+| `DECIMAL(p,s)` | `NUMERIC` | 保留精度与小数位 |
+| `JSON` | `JSON` / `jsonb` | system catalog 显示 `jsonb` |
+| `INTERVAL` 列 | `character varying` | 见下方实测与限制 |
+| `MAP` 列 | system catalog 显示 `character varying` | 可建表与写入；`DESCRIBE` 保留 `MAP(...)` |
+
+### INTERVAL 实测
+
+`CREATE TABLE` 含 `INTERVAL` 列可以成功并读回字面文本，system catalog 为 `character varying`；但 `CREATE OR REPLACE TABLE` 含 `INTERVAL` 列实测报 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.t_interval (id BIGINT, iv INTERVAL);
+INSERT INTO public.t_interval VALUES (1, INTERVAL '1 day 02:03:04');
+SELECT id, iv FROM public.t_interval ORDER BY id;
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 't_interval' ORDER BY ordinal_position;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |       iv
+----+----------------
+  1 | 1 day 02:03:04
+(1 row)
+
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ iv          | character varying
+(2 rows)
+```
+
+`CREATE OR REPLACE TABLE` 换成带 `INTERVAL` 列的新定义时实测报 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+CREATE OR REPLACE TABLE public.t_interval_bad (id BIGINT, iv INTERVAL);
+```
+
+```text
+ERROR:  58030
+```
+
+迁移处理：优先把间隔语义留在查询表达式或应用层；依赖 `INTERVAL` 列的运算、约束与 `CREATE OR REPLACE` 建表都要改写并实测；需要覆盖原同名表时先按生命周期清理再重新建表。
+
+## 查询边界
+
+| 主题 | 当前行为 | 处理 |
+| --- | --- | --- |
+| `EXPLAIN` | 只返回物理计划 | 不要依赖逻辑计划文本 |
+| 计划的算子名 | 属实现细节，跨版本可能变化 | 按谓词位置与扫描行判断下推，不按名字断言 |
+| 行数估算 | 来自统计摘要 | 数据变化后跑 `ANALYZE TABLE` |
+| 索引 | 单列索引，多列需求拆开 | 按查询谓词分别建单列索引 |
+| `pgvector` 运算符与函数 | 不存在（例如 `<->`、`l2_distance`） | 用 `lance_vector_search` 等表函数 |
+| 用距离函数排序 | 全表扫描，不走 ANN | 用检索表函数 |
+| 全文检索大小写 | 无索引时区分大小写 | 建倒排索引或统一大小写 |
+| 向量索引参数 | 类型与参数在语句页列出 | 按约束选择类型并调参 |
+| 返回列 | 检索函数附带距离或分数列 | 按列名读取，不按位置 |
+| 排序 / 分数 | 顺序不保证；距离是平方值，分数越大越相关 | 显式 `ORDER BY`；阈值按列语义设置 |
+| 过滤 | namespace 表用 `filter`，数据集表用 `WHERE` | 按表类型选择写法 |
+| COPY 文件路径 | 在服务端解析 | 客户端本地文件用 `\copy` |
+| binary 格式与选项 | 列顺序与类型必须一致；不接受 `HEADER`/`QUOTE`/`ESCAPE`（`0A000`） | 跨版本迁移前小样本验证；去掉不兼容选项 |
+| COPY 与后续语句 | 同一请求里后续语句等复制结束后按顺序执行 | 客户端先读完复制数据段；需要简单实现时把 `COPY` 单独发 |
+| 命令标签 | 与 PostgreSQL 写法一致 | 按标签记录输出；生命周期语句返回服务端定义结果，维护语句返回 `Operation`/`Target`/`MetricsJSON` 三列 |
+| 错误字段 | 只带严重级别、SQLSTATE 与消息 | 按 SQLSTATE 分支，不解析其它字段 |
+| 取消请求 | 用后端键数据在独立连接上发起 | 返回 `57014`，连接仍可用 |
+| 会话参数 | 报告型设置会在会话中途再次上报 | 以参数状态消息为准，不硬编码 |
+| 连接数上限 | 打满返回 `53300` | 缩小连接池或扩容 |
+
+## 扩展函数
+
+| 主题 | 当前行为 | 处理 |
+| --- | --- | --- |
+| 自建函数 | 实例级对象，无 catalog 与 schema | 用 `CREATE FUNCTION` 声明 |
+| 函数库路径 | 由部署配置限定 | 放在 `dynamic_library_path` 下 |
+| 扩展加载 | 安装与加载是两步 | `INSTALL` 后再 `LOAD` |
+| 扩展开关 | 影响语句识别，不改语义 | 按部署配置核对 |
+| 运算符覆盖 | 算术、比较、模式匹配与 JSON 运算符按函数形式收录 | 查函数分类页确认签名 |
+| 聚合函数 | 忽略空值，与标准一致 | 需要保留空值时先转成显式值 |
+| 窗口函数 | 支持 `OVER` 与帧 | 没有 `ORDER BY` 时结果不确定 |
+| 正则函数 | 支持匹配、替换、提取 | 注意大小写与转义 |
+| 扩展函数 | 业务域函数按分类提供 | 查函数索引找入口 |
+
+| 原写法 | 改写 |
+| --- | --- |
+| 事务里 CREATE/DROP | 提出事务，单步执行 |
+| `DELETE ... RETURNING` | 先 SELECT，再 DELETE；或 `MERGE ... RETURNING` |
+| 多列索引 | 拆成多个单列索引 |
+| `pgvector` 距离排序 | `lance_vector_search` 加 `ORDER BY _distance` |
+| 依赖唯一约束的插入 | `ON CONFLICT` 或开启严格唯一 |
+| 保存点回滚 | 应用层补偿或拆小事务 |
+| INTERVAL 列做间隔运算 | 使用查询表达式 |
+| `CREATE OR REPLACE` 带 INTERVAL | 先清理对象再建表 |
+
+```sql
+-- 下面的改写都在 analytics.public.events 上演示：先建一家最小表
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, embedding FLOAT[4]);
+INSERT INTO public.events VALUES (1, [1,0,0,0]::FLOAT[4]);
+
+-- 删除并返回：先查再删
+SELECT id FROM public.events WHERE id = 1;
+DELETE FROM public.events WHERE id = 1;
+
+-- 向量检索：用表函数而不是距离运算符
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1,0,0,0]::FLOAT[4], k => 3)
+ORDER BY _distance;
+
+-- 事务里建表随事务回滚；catalog 级 DDL 与维护在事务外执行
+DROP TABLE IF EXISTS public.txn_ddl;
+CREATE TABLE public.txn_ddl (id BIGINT);
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id
+----
+  1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id | _distance
+----+-----------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+```
+
+| 不支持的写法 | 结果 |
+| --- | --- |
+| 事务里的 CREATE/DROP | `0A000` |
+| SAVEPOINT、ROLLBACK TO SAVEPOINT | 语法错误 `42601` |
+| `DELETE ... RETURNING` | `0A000` |
+| `pgvector` 的 `<->`、`l2_distance` | 函数不存在 |
+| binary COPY 带 HEADER/QUOTE/ESCAPE | `0A000` |
+| 多列索引 | 建索引报错 |
+| 逻辑计划文本 | `EXPLAIN` 不提供 |
+
+## 实测兼容边界
+
+以下行为在验证实例上逐条实测，与 PostgreSQL 不同或当前未实现：
+
+| 操作 | PostgreSQL 行为 | 当前实测 | 替代做法 |
+| --- | --- | --- | --- |
+| 显式事务里建表/建 schema/建索引 | 允许 | 随事务提交或回滚，行为一致 | 与 PostgreSQL 相同；catalog 级 `CREATE`/`DROP DATABASE` 报 `0A000`，放在自动提交下 |
+| `SAVEPOINT` | 支持 | `42601` 语法错误 | 拆语句或在应用层补偿 |
+| `DELETE ... RETURNING` | 支持 | `0A000` | `MERGE ... RETURNING` 或先查后删 |
+| `ALTER SCHEMA ... RENAME` | 支持 | `0A000` 未实现 | 建新 schema 迁对象后删旧 schema |
+| `ALTER SEQUENCE` 重命名/改参数 | 支持 | `0A000` 未实现 | 新建序列并切换默认值 |
+| `CREATE COLLATION` / `DROP COLLATION` | 支持 | `42601` / `0A000` | 当前不管理排序规则 |
+| 行级 BEFORE 触发器 | 支持 | `0A000` 未实现 | 应用层实现审计 |
+| `DROP TRIGGER` | 支持 | `0A000`（当前表类型不支持） | 不创建触发器 |
+| `DROP TABLE` 删除视图 | 报错类型不符 | `42P01`（View vs Table） | 用 `DROP VIEW` |
+| `IMPORT DATABASE` | 从目录导入 | 空库上返回 `Success` 结果集并导入；同名对象报 `42P07` | 换空库，或按 `schema.sql` 建对象 + `COPY` 回灌 |
+
+## 会话设置
+
+| 差异 | 常见 SQLSTATE |
+| --- | --- |
+| 事务里执行 catalog 级 DDL / 不支持的特性或写法 / 维护语句在事务里 | `0A000` |
+| 唯一约束未开启严格模式 | `23505` 仅在开启后出现 |
+| 对象不存在或状态不对 | `42P01`、`55000` |
+| 协议层顺序错误 | `08P01` |
+| 语句被取消（客户端取消或连接超时） | `57014` |
+| 检索函数参数越界 | `22023` |
+| 只读 catalog | `25006` |
+
+会话设置与超时差异：`SET` 未知运行期参数返回 `42704`（服务端没有语句超时运行期参数）；客户端取消返回 `57014` 且连接仍可用；连接超时由客户端或部署配置控制。部署级设置从客户端修改返回 `55P02`。
+
+迁移流程与场景：
+
+1. 评估阶段用本页差异表标出改写点，按对象清单逐项对照能力矩阵。
+2. 把依赖 DDL 与 DML 同事务的流程拆开，把多列索引拆成单列。
+3. 把 pgvector 类查询改成检索表函数；检查唯一性依赖，加 `ON CONFLICT` 或严格唯一。
+4. 导出与装载阶段注意类型映射与 COPY 限制；用最小语句验证每处改写，记录 SQLSTATE 与结果。
+5. 装载后建索引，跑 `ANALYZE TABLE`；切换前把本页差异表存档，作为回退时的对照。
+
+| 场景 | 处理顺序 |
+| --- | --- |
+| 从 PostgreSQL 迁单表 | 建表 → COPY 装载 → 建索引 → ANALYZE |
+| 迁多表带外键 | 去掉外键依赖，装载后按业务校验 |
+| 迁向量检索 | 把 pgvector 查询改成检索表函数，重建向量索引 |
+| 迁唯一约束 | 加 `ON CONFLICT` 或开启严格唯一后再导入 |
+| 迁事务脚本 | 把 DDL 提出事务，DML 保留在事务内 |
+
+迁移时把每处改写记录在迁移清单里：原写法、改写后写法、验证结果；升级后复查差异表，部分限制可能随版本移除，以发布说明为准；差异与文档冲突时以实际执行结果为准并按维护渠道反馈；复查周期建议与版本升级同步。
+
+## 升级回归
+
+- 用最小语句在目标实例上执行，记录结果或 SQLSTATE；不要用消息文本判断类别，按 SQLSTATE 分支。
+- 行为与本文不符时以实际结果为准并提交问题；升级后复查差异表与发布说明。
+- 与 PostgreSQL 手册对应：语句语法看 SQL 语言语句页，类型看数据类型页，函数看函数与运算符分类页，协议看客户端与内部机制章，错误码看错误码页；本页只列差异，相同行为直接参考 PostgreSQL 手册与语句页。
+- 与其它页分工：迁移步骤看迁移指南，支持级别看能力矩阵，SQLSTATE 含义看错误码，语句级细节看语句页。
+
+升级后回归：先执行 `hyleon-server --version` 与 `SELECT version();` 确认二进制与页脚、发布清单一致；按实测兼容边界表逐项跑通边界语句（事务里 catalog 级 DDL、`SAVEPOINT`、`DELETE ... RETURNING`、触发器、排序规则、`IMPORT DATABASE`），确认行为与升级前一致或已修复；抽查 `EXPORT DATABASE` 目录结构与 `COPY ... FROM` 回灌，确认备份恢复路径可用；升级前后各验证一次未知运行期参数（当前版本预期报 `42704`）；记录升级后的语句行为变化，更新发布说明与能力矩阵，行为变化以实测为准。
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么唯一约束没报错 | 主键表普通写入按主键覆盖；只声明 UNIQUE 或无约束的表不去重，重复行追加；需要报错时用严格唯一或 `ON CONFLICT` |
+| 为什么 DDL 不能在事务里 | 数据库级 DDL 与维护语句只支持自动提交；表 DDL 可以放在事务里 |
+| 为什么 pgvector 写法都不通 | 检索走表函数，没有距离运算符 |
+| 为什么计划里没有逻辑计划 | `EXPLAIN` 只提供物理计划 |
+| 为什么索引只能一列 | 当前索引实现只支持单列 |
+| system catalog 里类型为什么变了 | 类型显示有映射，见类型映射表 |
+| INTERVAL 列为什么不能用 | 列按 VARCHAR 存储，`CREATE OR REPLACE` 报 `58030` |
+| 向量检索为什么不用距离运算符 | 用检索表函数与对应索引 |
+| 为什么表位置改不了 | `ALTER TABLE SET LOCATION` 固定报 `0A000` |
+| 错误消息能作为判断依据吗 | 不能，按 SQLSTATE 分支 |
+
+## 迁移改写速查
+
+| 源写法 | 目标写法 | 注意 |
+| --- | --- | --- |
+| CHAR(n) / TEXT | VARCHAR | 定长与长度属性不保留 |
+| TIMESTAMPTZ | TIMESTAMPTZ | 读回显示 TIMESTAMP WITH TIME ZONE |
+| FLOAT[N] / DOUBLE[N] | 定长数组 | 维度写入类型 |
+| INTEGER[] | LIST / 数组 | system catalog 显示 int4[] |
+| 无符号整数 | 有符号整数或更宽类型 | system catalog 显示 bigint |
+| DECIMAL(p,s) | 显式精度 | system catalog 显示 numeric |
+| JSON / JSONB | JSON | system catalog 显示 jsonb |
+| INTERVAL 列 | 查询表达式或应用层计算 | 列按 VARCHAR 存储；CREATE OR REPLACE 报 `58030` |
+| MAP 列 | MAP 列可建表与写入 | system catalog 显示 `character varying` |
+| ENUM | VARCHAR 加应用层校验 | 落表后退化为 VARCHAR，不校验取值 |
+| UNION | STRUCT 或拆表 | 建表失败 |
+| VECTOR(n) | `FLOAT[N]`/`DOUBLE[N]` | 类型不存在 |
+| 多列索引 | 单列索引 | 当前索引单列 |
+| UNIQUE 索引 | `ON CONFLICT` 或严格模式 | 多列与唯一索引报 `0A000` |
+| DELETE RETURNING | MERGE RETURNING 或先查后删 | DELETE RETURNING 报 `0A000` |
+| SAVEPOINT | 应用层补偿 | 语法错误 `42601` |
+| 事务内 catalog 级 DDL | 自动提交执行 | `0A000`；表、schema、索引、列与注释 DDL 随事务 |
+| 触发器与排序规则 | 应用层或暂不使用 | 未实现项按 `0A000`/`42601` |
+
+| 反模式 | 问题 | 正确做法 |
+| --- | --- | --- |
+| 直接搬 PostgreSQL DDL | 多列/唯一索引与触发器不支持 | 按能力矩阵改写 |
+| 用事务包住 catalog 级 DDL（`CREATE`/`DROP DATABASE`） | 报 `0A000` | 数据库级 DDL 放自动提交；表、schema、索引、列与注释 DDL 可以在事务里 |
+| 依赖唯一约束去重 | 只声明 UNIQUE 的普通写入不去重，重复行追加 | `ON CONFLICT` 或严格模式 |
+| 依赖 SAVEPOINT | 语法错误 | 整事务重试或应用补偿 |
+| INTERVAL 列做间隔运算 | 列按 VARCHAR 存储 | 使用查询表达式 |
+| CREATE OR REPLACE 带 INTERVAL | 报 `58030` | 先生命周期清理再建表 |
+| 变长数组当向量列 | 绑定阶段失败 | 定长 `FLOAT[N]` |
+| 看错误文本分支 | 文本随版本变化 | 按 SQLSTATE 分支 |
+| 把 DDL 与数据装载混在一步 | 失败难定位 | 分阶段校验 |
+| 忽略 system catalog 类型显示 | 客户端类型映射错 | 对齐类型映射表 |
+| 不跑 EXPLAIN | 计划与下推不可见 | 关键查询读计划 |
+| 不做恢复演练 | 备份不可用 | staging 恢复演练 |
+
+| 目的 | 命令 |
+| --- | --- |
+| 建库与切换 | CREATE DATABASE ... LOCATION; USE analytics; |
+| 建表 | CREATE TABLE / CREATE OR REPLACE TABLE |
+| 写入与校验 | INSERT / COPY / SELECT ORDER BY |
+| 改表加列 | ALTER TABLE ... ADD COLUMN |
+| 查 system catalog 类型 | information_schema.columns |
+| 查声明类型 | DESCRIBE |
+| 查计划 | EXPLAIN / EXPLAIN ANALYZE |
+| 查对象状态 | pg_relations.state |
+| 查空间 | pg_relation_size / pg_total_relation_size / pg_reclaimable_bytes |
+| 更新统计 | ANALYZE TABLE |
+| 压实与回收 | OPTIMIZE TABLE / VACUUM TABLE |
+| 错误定位 | VERBOSITY sqlstate |
+| 备份回灌 | EXPORT DATABASE 后 schema.sql + COPY |
+| 升级核对 | hyleon-server --version 与 SELECT version() |
+
+## 兼容性回归
+
+兼容性回归检查表通过标准：类型读回值与声明精度一致；system catalog 类型与类型映射表一致；`DESCRIBE` 保留声明类型名；INTERVAL 列 `CREATE TABLE` 可用并记录 VARCHAR 存储，`CREATE OR REPLACE` 含 INTERVAL 预期 `58030` 并改用可建路径；向量列 `FLOAT[N]` 写入长度一致；变长数组检索绑定阶段失败并已改写；唯一性用 `ON CONFLICT` 或严格模式；多列索引已拆单列；DELETE RETURNING 已改为 MERGE 或先查后删；事务边界 DDL 在自动提交下；失败事务先 ROLLBACK；维护语句自动提交下执行；COPY 格式去掉 binary 不兼容选项；取消请求 `57014` 且连接可用；部署级设置改配置文件；迁移数据行数与抽样一致；事务回滚失败后状态可恢复；错误分支按 SQLSTATE 而非消息；升级前后差异表已复核。
+
+| 角色 | 关注点 | 产物 |
+| --- | --- | --- |
+| 迁移负责人 | 评估、差异、回切 | 迁移检查清单 |
+| 数据库开发 | DDL 改写、类型、索引 | 改写后的 DDL 与验证结果 |
+| 应用开发 | 事务、唯一性、错误分支 | 客户端重试与幂等策略 |
+| 测试 | 行数、精度、计划、错误分支 | 回归报告 |
+| 运维 | 备份、维护、升级、监控 | 窗口计划与回退方案 |
+| 安全 | 只读边界、凭据、签名 | 安全检查记录 |
+| 发布负责人 | 制品、digest、验证人 | 发布记录 |
+| 值班 | 告警入口与排障 | 排障记录 |
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 时间与版本 | 服务端版本与页脚 commit |
+| 源类型与目标类型 | 声明与 system catalog 显示 |
+| 实测语句 | 建表、写入、读回与 `DESCRIBE` |
+| 结果 | 输出或 SQLSTATE |
+| 事务状态 | 自动提交或显式事务 |
+| 替代做法 | 改写或查询表达式 |
+| 验证 | staging 回归结果 |
+| 回退 | 映射与旧对象保留 |
+| 后续 | 文档或迁移脚本更新 |
+
+| 需求 | 入口 |
+| --- | --- |
+| 迁移步骤 / 支持范围 / 错误码解释 | 迁移指南 / 能力矩阵 / 错误码 |
+| 类型定义 / 配置与设置 | 数据类型与表结构教程 / 配置参考与配置索引 |
+| 升级与回退 / 存储生命周期 | 升级页 / 存储与生命周期页 |
+| 输出格式 / 术语定义 | 结果输出格式页 / 术语表 |
+
+## 相关
+
+- [迁移指南](/appendixes/migration-guide/)
+- [能力矩阵](/appendixes/capability-matrix/)
+- [错误码](/appendixes/errors/)
+- [迁移与兼容术语](/appendixes/glossary/)

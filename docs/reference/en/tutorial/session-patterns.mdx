@@ -1,0 +1,712 @@
+---
+title: Sessionization and sequence analysis
+description: "Quick start: derive sessions from out-of-order events with window functions, then summarize each session's duration, event count and path, and handle ties, idle gaps and error branches."
+sidebar:
+  order: 76
+---
+
+## Scope
+
+This page follows [Window functions](/en/tutorial/window/), [Query patterns](/en/tutorial/query-patterns/) and [Funnel and attribution analysis](/en/tutorial/funnel-analysis/) by walking an out-of-order event table through **sessionization and sequence analysis**: define the event table and the arrival-order premise, order by time, measure gaps with `LAG`, flag session starts, number the sessions with a running sum, and finally summarize each session's duration, event count and path and validate the result. Window syntax lives in [Window functions](/en/tutorial/window/), aggregation and window details in [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/), and bucket-by-bucket statistics in [Time-interval statistics, measured](/en/tutorial/time-interval-statistics/). The examples run against the `public` schema of the `analytics` database; every output block was captured with `psql -X -P pager=off` and trailing spaces removed, and error examples use `\set VERBOSITY sqlstate` so only the SQLSTATE remains.
+
+## 1. Prepare the database and event table
+
+Create the `analytics` database and switch to it; `public.raw_events` holds three users and eight events over two days, numbered by arrival order (`event_id`). The data is deliberately arranged so that arrival order differs from time order: `206` arrives after `205` yet occurred between `202` and `207`, before `204` and `205`; `207` and `208` also arrive after `205`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.raw_events;
+PURGE TABLE IF EXISTS public.raw_events;
+CREATE TABLE public.raw_events (
+  event_id BIGINT,
+  user_id VARCHAR,
+  event_time TIMESTAMP,
+  kind VARCHAR
+);
+INSERT INTO public.raw_events VALUES
+  (201, 'u1', TIMESTAMP '2026-01-02 09:00:00', 'view'),
+  (202, 'u1', TIMESTAMP '2026-01-02 09:04:00', 'click'),
+  (203, 'u2', TIMESTAMP '2026-01-02 09:02:00', 'view'),
+  (204, 'u2', TIMESTAMP '2026-01-02 09:20:00', 'buy'),
+  (205, 'u3', TIMESTAMP '2026-01-02 11:00:00', 'view'),
+  (206, 'u1', TIMESTAMP '2026-01-02 09:14:00', 'click'),
+  (207, 'u1', TIMESTAMP '2026-01-02 10:05:00', 'buy'),
+  (208, 'u1', TIMESTAMP '2026-01-03 09:01:00', 'view');
+SELECT count(*) AS events, count(DISTINCT user_id) AS users FROM public.raw_events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     8
+(1 row)
+
+INSERT 0 8
+ events | users
+--------+-------
+      8 |     3
+(1 row)
+```
+
+- Eight events come from three users: `u1` has 5, `u2` has 2 and `u3` has 1.
+- `CREATE DATABASE` returns an `ok` result set, `USE` returns `SET`, `DROP TABLE` and `CREATE TABLE` return command tags, and `INSERT` returns a `Count` result set plus the `INSERT 0 8` tag.
+- `DROP TABLE IF EXISTS` followed by `PURGE TABLE IF EXISTS` and then `CREATE TABLE` makes the block re-runnable; dropping without purging leaves a tombstone on the name and creating the same name again fails.
+- The table has no `session_id` column: sessions have to be derived from the gaps between consecutive events, which is exactly the point of this page.
+
+## 2. Definitions
+
+Agree on the definitions before writing session SQL; the same table produces different session counts under different rules:
+
+| Item | Rule on this page | Note |
+| --- | --- | --- |
+| Entity | one `user_id` is one sequence | Sessions never span users |
+| Order | `event_time` ascending, ties broken by `event_id` | Never sort by arrival order `event_id` |
+| Session boundary | a new session starts when the gap to the previous event exceeds 30 minutes | compare with `event_time - prev_time > INTERVAL '30 minutes'` |
+| First event | no previous event always starts a session | `prev_time IS NULL` is flagged as 1 |
+| Numbering | each user starts at 1 and increments | `SUM(is_new)` in time order |
+| Duration | last event minus first event of the session | a one-event session has duration `00:00:00` |
+| Path | `kind` concatenated in time order within the session | `STRING_AGG(kind, ' -> ' ORDER BY ...)` |
+
+- The rule drives the result: changing 30 minutes to 10 minutes splits `u1`'s `09:14` to `10:05` span into more sessions, and every number has to be recomputed.
+- Time order must use `event_time`; sorting by `event_id` alone pushes late-arriving but earlier events behind and breaks every boundary.
+- When `event_time` ties, a deterministic key (`event_id` here) is required, otherwise the order of tied rows is unspecified.
+
+## 3. Arrival order versus time order
+
+`ROW_NUMBER`'s `ORDER BY` decides how row numbers are assigned. Numbering the same table once by arrival order and once by time order gives two columns to check the sort key:
+
+```sql
+USE analytics;
+SELECT event_id, user_id, event_time, kind,
+       ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY event_id) AS by_arrival,
+       ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS by_time
+FROM public.raw_events
+ORDER BY user_id, event_time, event_id;
+```
+
+```text
+SET
+ event_id | user_id |     event_time      | kind  | by_arrival | by_time
+----------+---------+---------------------+-------+------------+---------
+      201 | u1      | 2026-01-02 09:00:00 | view  |          1 |       1
+      202 | u1      | 2026-01-02 09:04:00 | click |          2 |       2
+      206 | u1      | 2026-01-02 09:14:00 | click |          3 |       3
+      207 | u1      | 2026-01-02 10:05:00 | buy   |          4 |       4
+      208 | u1      | 2026-01-03 09:01:00 | view  |          5 |       5
+      203 | u2      | 2026-01-02 09:02:00 | view  |          1 |       1
+      204 | u2      | 2026-01-02 09:20:00 | buy   |          2 |       2
+      205 | u3      | 2026-01-02 11:00:00 | view  |          1 |       1
+(8 rows)
+```
+
+- Within each user the `event_id` order happens to match the time order, so both columns agree; the out-of-order effect only shows up across users, which is why windows must partition by user before ordering by time.
+- A partition `ORDER BY` on `event_time` alone leaves tied rows unordered; this page always writes `ORDER BY event_time, event_id`.
+- The outer `ORDER BY` only fixes output row order and does not affect window computation; write both, or the result can drift.
+
+Look at the whole table in arrival order (`event_id`): `u1`'s `206` sits after `u2` and `u3` events yet happened before `204`, `205`, `207` and `208`:
+
+```sql
+USE analytics;
+SELECT event_id, user_id, event_time, kind
+FROM public.raw_events
+ORDER BY event_id;
+```
+
+```text
+SET
+ event_id | user_id |     event_time      | kind
+----------+---------+---------------------+-------
+      201 | u1      | 2026-01-02 09:00:00 | view
+      202 | u1      | 2026-01-02 09:04:00 | click
+      203 | u2      | 2026-01-02 09:02:00 | view
+      204 | u2      | 2026-01-02 09:20:00 | buy
+      205 | u3      | 2026-01-02 11:00:00 | view
+      206 | u1      | 2026-01-02 09:14:00 | click
+      207 | u1      | 2026-01-02 10:05:00 | buy
+      208 | u1      | 2026-01-03 09:01:00 | view
+(8 rows)
+```
+
+- Ordered by `event_id`, `u1`'s events are interleaved with `u2` and `u3` events; arrival order cannot be used as time order, so sessionization must partition by user and sort by time, never rely on physical row order.
+- Write order is not event order; arrival order disagreeing with occurrence order is normal, so sessions must be derived from occurrence time.
+
+## 4. Measure gaps with LAG
+
+`LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id)` returns the previous event time of the same user, and subtracting it from the current time gives the gap:
+
+```sql
+USE analytics;
+SELECT user_id, event_id, event_time, kind,
+       LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time,
+       event_time - LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS gap
+FROM public.raw_events
+ORDER BY user_id, event_time, event_id;
+```
+
+```text
+SET
+ user_id | event_id |     event_time      | kind  |      prev_time      |   gap
+---------+----------+---------------------+-------+---------------------+----------
+ u1      |      201 | 2026-01-02 09:00:00 | view  |                     |
+ u1      |      202 | 2026-01-02 09:04:00 | click | 2026-01-02 09:00:00 | 00:04:00
+ u1      |      206 | 2026-01-02 09:14:00 | click | 2026-01-02 09:04:00 | 00:10:00
+ u1      |      207 | 2026-01-02 10:05:00 | buy   | 2026-01-02 09:14:00 | 00:51:00
+ u1      |      208 | 2026-01-03 09:01:00 | view  | 2026-01-02 10:05:00 | 22:56:00
+ u2      |      203 | 2026-01-02 09:02:00 | view  |                     |
+ u2      |      204 | 2026-01-02 09:20:00 | buy   | 2026-01-02 09:02:00 | 00:18:00
+ u3      |      205 | 2026-01-02 11:00:00 | view  |                     |
+(8 rows)
+```
+
+- The first event of each user has no predecessor, so `prev_time` and `gap` are NULL; handle the NULL before flagging session starts.
+- The gap is an `INTERVAL` displayed as `HH:MM:SS`; `u1`'s `207` is 51 minutes after `206`, and `208` is 22 hours 56 minutes after `207`.
+- The same `LAG(...)` expression is written twice; wrap this step in a CTE and reuse `prev_time` next, instead of repeating a long expression.
+
+## 5. Flag session starts
+
+When the gap exceeds 30 minutes, or there is no previous event (the first row), set `is_new` to 1 and otherwise 0. Put the `LAG` step into a CTE and let the outer query show only the flags:
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+)
+SELECT user_id, event_id, event_time, kind, prev_time,
+       CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+            THEN 1 ELSE 0 END AS is_new
+FROM ordered
+ORDER BY user_id, event_time, event_id;
+```
+
+```text
+SET
+ user_id | event_id |     event_time      | kind  |      prev_time      | is_new
+---------+----------+---------------------+-------+---------------------+--------
+ u1      |      201 | 2026-01-02 09:00:00 | view  |                     |      1
+ u1      |      202 | 2026-01-02 09:04:00 | click | 2026-01-02 09:00:00 |      0
+ u1      |      206 | 2026-01-02 09:14:00 | click | 2026-01-02 09:04:00 |      0
+ u1      |      207 | 2026-01-02 10:05:00 | buy   | 2026-01-02 09:14:00 |      1
+ u1      |      208 | 2026-01-03 09:01:00 | view  | 2026-01-02 10:05:00 |      1
+ u2      |      203 | 2026-01-02 09:02:00 | view  |                     |      1
+ u2      |      204 | 2026-01-02 09:20:00 | buy   | 2026-01-02 09:02:00 |      0
+ u3      |      205 | 2026-01-02 11:00:00 | view  |                     |      1
+(8 rows)
+```
+
+- Of the four `is_new = 1` rows, `201`, `207` and `208` start three sessions for `u1`, and `203` and `205` start one each for `u2` and `u3`; the boundaries fall at 51 minutes and 22 hours 56 minutes.
+- The 10 minutes between `202` and `206` and the 18 minutes between `203` and `204` stay under 30 minutes and remain in the same session.
+- In the `CASE`, `prev_time IS NULL` comes first in the OR because NULL does not take part in `>`; dropping the NULL check turns the first event's `is_new` into 0 and loses a session start.
+
+## 6. Number sessions with a running sum
+
+`SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id)` accumulates the start flags per user: it increments at each start and holds within a session. That running value is the session number `session_no`, starting at 1 for each user:
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+)
+SELECT user_id, session_no, event_id, event_time, kind
+FROM numbered
+ORDER BY user_id, session_no, event_time, event_id;
+```
+
+```text
+SET
+ user_id | session_no | event_id |     event_time      | kind
+---------+------------+----------+---------------------+-------
+ u1      |          1 |      201 | 2026-01-02 09:00:00 | view
+ u1      |          1 |      202 | 2026-01-02 09:04:00 | click
+ u1      |          1 |      206 | 2026-01-02 09:14:00 | click
+ u1      |          2 |      207 | 2026-01-02 10:05:00 | buy
+ u1      |          3 |      208 | 2026-01-03 09:01:00 | view
+ u2      |          1 |      203 | 2026-01-02 09:02:00 | view
+ u2      |          1 |      204 | 2026-01-02 09:20:00 | buy
+ u3      |          1 |      205 | 2026-01-02 11:00:00 | view
+(8 rows)
+```
+
+- `SUM(...) OVER (... ORDER BY ...)` without a frame defaults to `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`; for a stable per-row running total the sort key must be unique, so `event_time, event_id` is used here.
+- The running value grows only on `is_new = 1` rows and repeats within a session; `u1` gets session numbers 1, 2, 3, while `u2` and `u3` get one each.
+- Numbering restarts per user rather than being globally unique; combine it with `user_id` when it serves as a session key, as `session_id` does below.
+
+## 7. Two frame shapes for the running value
+
+There are two ways to frame `SUM(is_new)`, and they answer different questions. On the same data, compare the default frame (up to the current row) with `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`:
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+)
+SELECT user_id, event_time,
+       SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS running_no,
+       SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id
+                         ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS whole_partition
+FROM flagged
+ORDER BY user_id, event_time, event_id;
+```
+
+```text
+SET
+ user_id |     event_time      | running_no | whole_partition
+---------+---------------------+------------+-----------------
+ u1      | 2026-01-02 09:00:00 |          1 |               3
+ u1      | 2026-01-02 09:04:00 |          1 |               3
+ u1      | 2026-01-02 09:14:00 |          1 |               3
+ u1      | 2026-01-02 10:05:00 |          2 |               3
+ u1      | 2026-01-03 09:01:00 |          3 |               3
+ u2      | 2026-01-02 09:02:00 |          1 |               1
+ u2      | 2026-01-02 09:20:00 |          1 |               1
+ u3      | 2026-01-02 11:00:00 |          1 |               1
+(8 rows)
+```
+
+- `running_no` is the sum up to the current row: constant within a session and incremented at the next start, so it is the session number.
+- `whole_partition` is the sum over the entire user partition and is constantly 3 for `u1` (three sessions); it answers "how many sessions did this user have", not "which session is this row in".
+- To number events inside a session, use `ROW_NUMBER() OVER (PARTITION BY user_id, session_no ORDER BY event_time, event_id)`, as in section 10.
+
+## 8. Session summary
+
+Grouping the numbered result by `user_id, session_no` yields each session's start, end, duration, event count and purchases:
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+),
+sessions AS (
+  SELECT user_id, session_no,
+         MIN(event_time) AS started,
+         MAX(event_time) AS ended,
+         MAX(event_time) - MIN(event_time) AS duration,
+         COUNT(*) AS events,
+         COUNT(*) FILTER (WHERE kind = 'buy') AS buys
+  FROM numbered
+  GROUP BY user_id, session_no
+)
+SELECT user_id || '-' || session_no AS session_id,
+       user_id, session_no, started, ended, duration, events, buys
+FROM sessions
+ORDER BY user_id, session_no;
+```
+
+```text
+SET
+ session_id | user_id | session_no |       started       |        ended        | duration | events | buys
+------------+---------+------------+---------------------+---------------------+----------+--------+------
+ u1-1       | u1      |          1 | 2026-01-02 09:00:00 | 2026-01-02 09:14:00 | 00:14:00 |      3 |    0
+ u1-2       | u1      |          2 | 2026-01-02 10:05:00 | 2026-01-02 10:05:00 | 00:00:00 |      1 |    1
+ u1-3       | u1      |          3 | 2026-01-03 09:01:00 | 2026-01-03 09:01:00 | 00:00:00 |      1 |    0
+ u2-1       | u2      |          1 | 2026-01-02 09:02:00 | 2026-01-02 09:20:00 | 00:18:00 |      2 |    1
+ u3-1       | u3      |          1 | 2026-01-02 11:00:00 | 2026-01-02 11:00:00 | 00:00:00 |      1 |    0
+(5 rows)
+```
+
+- The eight events form five sessions: three for `u1`, one each for `u2` and `u3`; `u1-1` has 3 events over 14 minutes and `u2-1` has 2 events over 18 minutes.
+- Sessions with one event have duration `00:00:00`; `u1-2` and `u2-1` each contain one `buy`.
+- `session_id` is built as `user_id || '-' || session_no`, a readable and unique session key; both columns are non-null so the concatenation is non-null too.
+
+## 9. Session paths
+
+Joining `kind` in time order within a session gives the session path; the `ORDER BY` inside `STRING_AGG` decides the concatenation order:
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+)
+SELECT user_id, session_no,
+       STRING_AGG(kind, ' -> ' ORDER BY event_time, event_id) AS path
+FROM numbered
+GROUP BY user_id, session_no
+ORDER BY user_id, session_no;
+```
+
+```text
+SET
+ user_id | session_no |          path
+---------+------------+------------------------
+ u1      |          1 | view -> click -> click
+ u1      |          2 | buy
+ u1      |          3 | view
+ u2      |          1 | view -> buy
+ u3      |          1 | view
+(5 rows)
+```
+
+- `u1`'s first session is `view -> click -> click`, joining the `view` at `201`, the `click` at `202` and the `click` at `206` in time order; `u2`'s is `view -> buy`.
+- `STRING_AGG` does not guarantee concatenation order by default, so `ORDER BY event_time, event_id` is required; without it the same session's path can change between runs.
+- Repeated steps stay in the path (`click -> click`); to deduplicate, apply `SELECT DISTINCT user_id, session_no, kind` before aggregation or use `STRING_AGG(DISTINCT kind, ...)`, and confirm the effect on downstream definitions.
+
+## 10. Previous event within a session
+
+Once `session_no` is on each row, partitioning by `user_id, session_no` gives the previous event kind and the time elapsed since the session start:
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+)
+SELECT session_no, event_id, kind,
+       LAG(kind) OVER (PARTITION BY user_id, session_no ORDER BY event_time, event_id) AS prev_kind,
+       event_time - MIN(event_time) OVER (PARTITION BY user_id, session_no) AS elapsed
+FROM numbered
+WHERE user_id = 'u1'
+ORDER BY event_time, event_id;
+```
+
+```text
+SET
+ session_no | event_id | kind  | prev_kind | elapsed
+------------+----------+-------+-----------+----------
+          1 |      201 | view  |           | 00:00:00
+          1 |      202 | click | view      | 00:04:00
+          1 |      206 | click | click     | 00:14:00
+          2 |      207 | buy   |           | 00:00:00
+          3 |      208 | view  |           | 00:00:00
+(5 rows)
+```
+
+- `prev_kind` looks only within the session: `206` is `click` and its predecessor `202` is also `click`; `buy` in session 2 and `view` in session 3 start their sessions, so `prev_kind` is NULL.
+- `elapsed` computes the session start with `MIN(event_time) OVER (PARTITION BY user_id, session_no)` and subtracts; no frame is needed because a window without ordering defaults to the whole partition.
+- `LAG` never crosses a session boundary because the window is partitioned by `user_id, session_no`, not by `user_id` alone.
+
+## 11. Sessions per day
+
+Summarizing sessions per user and day shows how many sessions and events a day holds; a session spanning midnight is counted in each day:
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+)
+SELECT user_id, CAST(event_time AS DATE) AS day,
+       COUNT(DISTINCT session_no) AS sessions, COUNT(*) AS events
+FROM numbered
+GROUP BY user_id, CAST(event_time AS DATE)
+ORDER BY user_id, day;
+```
+
+```text
+SET
+ user_id |    day     | sessions | events
+---------+------------+----------+--------
+ u1      | 2026-01-02 |        2 |      4
+ u1      | 2026-01-03 |        1 |      1
+ u2      | 2026-01-02 |        1 |      2
+ u3      | 2026-01-02 |        1 |      1
+(4 rows)
+```
+
+- `u1` has 2 sessions and 4 events on `01-02`, and 1 session and 1 event on `01-03`; the session counts add up to 3, matching `u1`'s three sessions in section 8.
+- Daily session counts use `COUNT(DISTINCT session_no)`, not `COUNT(*)`; `COUNT(*)` counts events.
+- `CAST(event_time AS DATE)` depends on the session time zone; fix `SET TIME ZONE` or use `AT TIME ZONE` before bucketing by business time zone, as in [Time-series analysis](/en/sql-language/guides/time-series/).
+
+## 12. Session-count distribution
+
+How many sessions does each user have? Grouping each user's session count by its value one level further gives a distribution; an outer aggregation double-checks the session and event totals:
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+),
+per_user AS (
+  SELECT user_id, COUNT(DISTINCT session_no) AS sessions FROM numbered GROUP BY user_id
+)
+SELECT sessions, COUNT(*) AS users
+FROM per_user
+GROUP BY sessions
+ORDER BY sessions;
+```
+
+```text
+SET
+ sessions | users
+----------+-------
+        1 |     2
+        3 |     1
+(2 rows)
+```
+
+- Two users have 1 session each and one user (`u1`) has 3 sessions; the total is `1 × 2 + 3 × 1 = 5`, matching the 5 rows in section 8.
+- Session count per user uses `COUNT(DISTINCT session_no)`; `COUNT(*)` on `numbered` would count events.
+- Missing bucket values (for example no user with 2 sessions) do not appear as zero rows; to fill them, generate a spine with `range` or `generate_series` and left-join, as in [Time-interval statistics, measured](/en/tutorial/time-interval-statistics/).
+
+## 13. Validation and cleanup
+
+Run one validation query before finishing to check that session count, single-event sessions and total events match the earlier sections:
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+),
+sessions AS (
+  SELECT user_id, session_no, COUNT(*) AS events FROM numbered GROUP BY user_id, session_no
+)
+SELECT COUNT(*) AS sessions,
+       COUNT(*) FILTER (WHERE events = 1) AS single_event_sessions,
+       SUM(events) AS events,
+       (SELECT COUNT(*) FROM public.raw_events) AS raw_rows
+FROM sessions;
+```
+
+```text
+SET
+ sessions | single_event_sessions | events | raw_rows
+----------+-----------------------+--------+----------
+        5 |                     3 |      8 |        8
+(1 row)
+```
+
+- Five sessions, three of them with one event (`u1-2`, `u1-3`, `u3-1`), and eight events, matching the eight original rows; `SUM(events) = raw_rows` shows no event was dropped or duplicated by partitioning.
+- `COUNT(*) FILTER (WHERE events = 1)` reads better than `SUM(CASE ...)`; measured `FILTER` behaviour is in [Aggregation and grouping](/en/tutorial/aggregation/).
+
+With the numbers verified, clean up the objects this page created:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.raw_events;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+DROP TABLE
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- After cleanup the `analytics` database no longer exists; rerun from section 1 to repeat the drill.
+
+## 14. Error branches
+
+Session SQL errors cluster around column references, interval literals and integer types: querying a column that only exists inside a CTE, a misspelled interval unit, and subtracting a `BIGINT` from a `DATE`. Each is measured below.
+
+Error 1: `session_no` exists only in the `numbered` CTE, so querying the base table reports an unknown column (`42703`):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_id, user_id FROM public.raw_events WHERE session_no = 1;
+-- ERROR: 42703
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+Error 2: the `INTERVAL` unit is written `minut` (missing the `e`) and fails at parse time with `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_time - INTERVAL '30 minut' FROM public.raw_events LIMIT 1;
+-- ERROR: 22P02
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+Error 3: `DATE - BIGINT` has no matching function and returns `42883`; cast the integer to `INTEGER` when subtracting from a date:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT CAST(event_time AS DATE) - 1::BIGINT FROM public.raw_events LIMIT 1;
+-- ERROR: 42883
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+Error 4: partitioning a window over the session number from the CTE while the query lacks that column again returns `42703`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT session_no, ROW_NUMBER() OVER (PARTITION BY session_no ORDER BY event_id) FROM public.raw_events LIMIT 1;
+-- ERROR: 42703
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+- Each error is marked only above the failing statement while `USE analytics` in the same block still succeeds; the `SET` line in the output comes from `USE analytics`, and `\set` is a psql meta-command that produces no output.
+- `session_no` exists only on rows of the `numbered` CTE; query it via `SELECT ... FROM numbered`, or recompute it on the base table.
+
+## 15. Checklist
+
+- Agree on definitions first: entity, ordering key, session boundary threshold, first event and numbering rule, in prose and in SQL.
+- `ORDER BY` inside windows carries a tie-breaker (`event_time, event_id`), and the outer `ORDER BY` fixes output row order.
+- Check `prev_time IS NULL` before `>` in `CASE`; otherwise the first event stops counting as a new session.
+- Number sessions with a running sum (default frame to the current row); the whole-partition total is a different number.
+- Partition windows inside a session by `user_id, session_no`, not by `user_id` alone.
+- Write `ORDER BY` in `STRING_AGG`, or the path order is unstable.
+- Run the three checks — session count, single-event sessions and event total — before delivery.
+- Clean up the example objects and confirm no databases, tables or background processes are left.
+
+## 16. Limits and common problems
+
+| Limit or problem | Measured behaviour | Handling |
+| --- | --- | --- |
+| Window ordered by arrival order | Session boundaries all wrong | Order by `event_time, event_id` |
+| Tied timestamps without a tie-breaker | Tied rows come out unordered | Add `event_id` to the sort key |
+| Missing `prev_time IS NULL` check | The first event does not start a session | Check for NULL first in `CASE` |
+| `SUM` without a frame | Defaults to the current row, giving the session number | Write `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` for the whole-partition total |
+| Session window partitioned only by `user_id` | `LAG` crosses session boundaries | `PARTITION BY user_id, session_no` |
+| `STRING_AGG` without `ORDER BY` | Path concatenation order unstable | Write `ORDER BY event_time, event_id` |
+| Querying CTE-only `session_no` | `42703` | Query on CTE rows |
+| Misspelled interval unit | `22P02` | Write complete units like `minutes`, `hours` |
+| `DATE - BIGINT` | `42883` | Cast to `INTEGER` first |
+| `COUNT(*)` for session count | Counts events | Use `COUNT(DISTINCT session_no)` |
+| Missing bucket values | Zero rows do not appear | Generate a spine and left-join |
+
+- Sessionization and session-level funnels divide the work: this page slices and numbers sessions by time gaps, while [Funnel and attribution analysis](/en/tutorial/funnel-analysis/) computes step conversion on a table with an existing `session_id`.
+- Retention and sequences: [Cohort and retention analysis](/en/tutorial/cohort-retention/) checks whether a user returns on day N, while this page checks how events line up within one visit.
+
+## 17. Related
+
+- [Window functions](/en/tutorial/window/)
+- [Aggregation and grouping](/en/tutorial/aggregation/)
+- [Query patterns](/en/tutorial/query-patterns/)
+- [Report queries](/en/tutorial/reporting/)
+- [Funnel and attribution analysis](/en/tutorial/funnel-analysis/)
+- [Cohort and retention analysis](/en/tutorial/cohort-retention/)
+- [Time-interval statistics, measured](/en/tutorial/time-interval-statistics/)
+- [Data quality checks and anomaly screening, measured](/en/tutorial/data-quality/)
+- [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/)
+- [Time-series analysis](/en/sql-language/guides/time-series/)
+- [Error codes](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

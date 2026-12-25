@@ -1,0 +1,500 @@
+---
+title: Incident response drill from error to regression
+description: "Quick start: take one production error through a full loop on a re-runnable object set - collect evidence, classify by SQLSTATE, check object state, reproduce minimally, fix, retest and regression, all with measured psql output."
+sidebar:
+  order: 61
+---
+
+## Scope
+
+The preceding pages cover how to use, query and maintain the system; this page turns a real error into a complete loop: collect first-hand evidence, classify by SQLSTATE, check object and transaction state, write a minimal reproduction, fix it, retest and leave a regression case. The drill runs only on the self-created `analytics` database and `public.events` table, with `psql -X -P pager=off` output for every step, and the whole page can be re-run top to bottom.
+
+- Classify errors by SQLSTATE: [Common error troubleshooting](/en/tutorial/errors/), [Error codes](/en/appendixes/errors/).
+- Full action table: [Troubleshooting runbook](/en/administration/troubleshooting-runbook/).
+- Configuration changes and fault handling: [Configuration changes and fault handling](/en/tutorial/admin-config-and-errors/).
+- Object state and lifecycle: [Storage and lifecycle](/en/tutorial/lifecycle/).
+- Transaction semantics: [Transactions and rollback](/en/tutorial/transactions/).
+
+Output is captured with `psql -X -P pager=off` and trailing spaces stripped; error blocks start with `\set VERBOSITY sqlstate`, mark expected errors with `-- ERROR: <SQLSTATE>` in SQL and keep only SQLSTATE in output. `MetricsJSON`, `size_bytes`, `disk_bytes` and version numbers vary with instance, data and execution history, so the text describes the field semantics and comparisons stay within one drill.
+
+## 1. Prepare a re-runnable object set
+
+Incident response needs a clean starting point: switch back to the default catalog `hyleon`, drop any leftover `analytics`, rebuild database, table and index, and insert four baseline rows. This block can be re-run at any time; every later section starts from this state:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES
+  (1, 'login',  10.50),
+  (2, 'logout', 20.25),
+  (3, 'login',  35.00),
+  (4, 'logout', 12.75);
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- `DROP DATABASE` only writes a tombstone; `PURGE DATABASE` removes the record and directory. Run `DROP` then `PURGE`, and `IF EXISTS` makes the preparation block safe to re-run. `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` return real result sets from the server (` ok` column, `----` separator and `(0 rows)`); copy them as measured.
+- `CREATE TABLE`, `INSERT 0 4` and `CREATE INDEX` are command tags or result tables; `CREATE INDEX` returns the three columns `Mode`, `Target` and `MetricsJSON` with `rows_indexed` 4. Version numbers, byte counts and segment counts in `MetricsJSON` vary by instance and execution.
+- Example objects live under `/tmp/hyleon-example/analytics`; `events` has four rows with an `amount` total of 78.50, the baseline for every later reconciliation.
+
+## 2. Collect first-hand evidence
+
+When an error arrives, change nothing yet: record the time, the full statement, the SQLSTATE and the client version. The block below reproduces a "table is gone" scene as-is - the query misspells the table as `public.evnts` - and reads session environment, object state and database ownership at the same moment. First confirm which catalog and default schema the session is on, then trigger the error and take evidence right away:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT current_database() AS catalog, current_user, current_schema() AS schema;
+SHOW search_path;
+SHOW timezone;
+-- ERROR: 42P01
+SELECT count(*) FROM public.evnts;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+  catalog  | current_user | schema
+-----------+--------------+--------
+ analytics | hyleon        | public
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+ERROR:  42P01
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+ events      | table       | live
+(3 rows)
+```
+
+- The first three statements answer "which database, who, and in what order names resolve"; `search_path` becomes `<current catalog>.public` after `USE`.
+- `42P01` only means "the name does not resolve", not that the object was dropped. `pg_relations` shows the `events` table is still there with state `live`, so the query misspelled the name rather than losing the data. Always confirm with `pg_relations` whether the object exists and whether its state is `live` or `dropped`.
+- After `PURGE`, the whole row disappears and is no longer visible; a `dropped` object also returns `42P01`, but the next step is `RESTORE` rather than renaming - take evidence before acting.
+- Write these values into the incident record first and reproduce in the same session environment; changing sessions may change the problem.
+
+Read database ownership and lifecycle state too, to confirm the session did not connect to the wrong catalog or to a read-only share. `pg_database.ownership` is the catalog's deployment declaration and `state` is its lifecycle state:
+
+```sql
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+```
+
+- `managed` means the deployment owns the catalog, `read-only` means read-only sharing and `system` has no ownership value; when a write is rejected, check here and the connection target first.
+- The evidence phase is read-only and changes nothing; every query uses `ORDER BY` so its output can be copied straight into the record.
+
+## 3. Classify by SQLSTATE
+
+Once the evidence is in hand, classify by SQLSTATE to decide where to look next. One `42P01` can be a misspelled name, a purged object or the wrong catalog - the evidence in section 2 separates these causes, not the message text. The block triggers the error classes used in this drill once each, with `-- ERROR:` comments marking the expected SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM public.evnts;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 42601
+SAVEPOINT s1;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42601
+```
+
+| Class | SQLSTATE | Trigger in this drill | Check first |
+| --- | --- | --- | --- |
+| Object and state | `42P01` | Misspelled table name, or the object is `dropped` | Object name, `search_path`, `pg_relations.state` |
+| Object and state | `42P07` | Same-name object is still `live` or `dropped` | `RESTORE` or rename; do not recreate |
+| Syntax and capability | `42601` | Unsupported savepoint | Statement page and syntax conventions |
+| Permission and read-only | `25006` | Write or create on a read-only catalog | `pg_database.ownership` and the connection target |
+| Transaction and concurrency | `0A000` | Maintenance statement inside an explicit transaction | Roll back, then rerun under autocommit |
+| Transaction and concurrency | `25P02` | Sending statements after a transaction error | `ROLLBACK` first; never retry the original statement |
+
+- SQLSTATE is the stable client classification contract; message text may change across versions, so scripts branch on SQLSTATE rather than matching text.
+- Handle one class at a time: reduce the failure to a single statement, record the SQLSTATE before the fix, then take the next step.
+- For SQLSTATEs not listed here see [Error codes](/en/appendixes/errors/); table-function and protocol details live on the relevant statement pages and [Connection protocol troubleshooting](/en/tutorial/protocol-troubleshooting/).
+
+## 4. Reproduce and recover a failed transaction
+
+The most common second injury is continuing to send statements inside a failed transaction: the original error is buried under `25P02` and every later statement reports the same error, as if the database were broken. The block below writes one row inside an explicit transaction, then triggers `42P01`, and finally shows the following statements and the state after rollback. The whole transaction stays in one block so the row count returns to 4:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (99, 'probe', 1.00);
+-- ERROR: 42P01
+SELECT count(*) FROM public.evnts;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+SELECT count(*) AS rows_after_rollback FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ rows_after_rollback
+---------------------
+                   4
+(1 row)
+```
+
+- After the first error in a transaction the transaction enters a failed state, and following statements return `25P02` until `ROLLBACK`; do not retry the original statement inside a failed transaction, it only hides the original SQLSTATE.
+- `ROLLBACK` first, then confirm no half-written rows remain: the `INSERT` inside the transaction is rolled back too, and the count returns to 4.
+- The recovery order is fixed: `ROLLBACK` -> take evidence again -> fix -> retest. Only table, schema, index and column DDL commits or rolls back with the transaction; catalog-level DDL, lifecycle DDL and maintenance statements must run under autocommit.
+
+## 5. Maintenance statements stuck in a transaction
+
+Maintenance statements cannot run inside an explicit transaction: running `OPTIMIZE` there yields `0A000` and also puts the transaction in a failed state. Roll back, then rerun the same statement under autocommit and compare the two results:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- `0A000` means the capability is unsupported, here that a maintenance statement does not run in an explicit transaction; after the error you must `ROLLBACK` rather than change the statement inside the failed transaction.
+- The fix is to move the maintenance statement out of the transaction and run it separately under autocommit; rerun `OPTIMIZE` and `VACUUM` on the same instance:
+
+```sql
+OPTIMIZE TABLE analytics.public.events;
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                  Target                   |                                                             MetricsJSON
+-----------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":2027,"old_versions":3,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":1224,"mem_wal_wal_entries_removed":1}
+(1 row)
+```
+
+- `OPTIMIZE` and `VACUUM` return the three columns `Operation`, `Target` and `MetricsJSON`; the numbers in `fragment_compaction` and `bytes_removed` vary with data and execution history, so compare only before and after within one drill.
+- The maintenance window order is `OPTIMIZE` -> `VACUUM` -> index maintenance -> `ANALYZE TABLE`, all under autocommit; order and metric semantics are in [Space and reclaim operations](/en/tutorial/admin-space-and-maintenance/).
+
+## 6. Read-only catalog rejection
+
+`25006` is a declarative rejection by a read-only catalog, not a malfunction: writes, DDL and maintenance statements are all rejected. Restore the session to the read-only catalog to see the error; `USE` itself returns `SET`. Confirm `current_database()` points at the read-only share, then check `ownership`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+SELECT current_database() AS catalog, current_user;
+```
+
+```text
+SET
+ catalog  | current_user
+----------+--------------
+ hyleon_ro | hyleon
+(1 row)
+```
+
+Creating a table on the read-only catalog is rejected; the error block keeps only SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_probe (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- On `25006`, first confirm the connection target is a read-only catalog: switch back to a writable catalog and retry, or go to the primary instance; the same statement succeeds on a writable catalog.
+- Read-only state comes from `ownership = "read-only"` on a `[[catalog]]` entry in the deployment configuration and shows up in `pg_database.ownership` and `state`; read-only sharing boundaries are in [Security and read-only access](/en/tutorial/security/).
+
+## 7. Fix object state: DROP and RESTORE
+
+Another kind of `42P01` is a real deletion: `DROP` the table and `pg_relations` shows state `dropped`; querying now returns `42P01`, and the fix is `RESTORE` rather than recreating. Drop the table and confirm the state:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+DROP TABLE
+ object_name |  state
+-------------+---------
+ analytics   | live
+ public      | live
+ events      | dropped
+(3 rows)
+```
+
+- `DROP TABLE` returns the command tag `DROP TABLE`; the object row remains and the state changes from `live` to `dropped`.
+- Do not filter `pg_relations` down to `live` during troubleshooting, or a "dropped but restorable" object looks like one that never existed.
+
+In the `dropped` state the query returns `42P01`; restore with `RESTORE TABLE` and check row count and index coverage:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM public.events;
+RESTORE TABLE public.events;
+SELECT count(*) AS rows_restored FROM public.events;
+SELECT index_name, rows_indexed FROM pg_catalog.hyleon_index;
+```
+
+```text
+SET
+ERROR:  42P01
+ ok
+----
+(0 rows)
+
+ rows_restored
+---------------
+             4
+(1 row)
+
+ index_name | rows_indexed
+------------+--------------
+ events_idx |            4
+(1 row)
+```
+
+- `RESTORE TABLE` returns an `ok` result set; after restore the row count is still 4 and `rows_indexed` for `events_idx` in `hyleon_index` is still 4, showing data and index are restored together with the object.
+- `RESTORE` on a table that is already `live` returns `42P07`; after `PURGE` only recreation remains. For the difference between `DROP` and `PURGE` see [Storage and lifecycle](/en/tutorial/lifecycle/).
+
+## 8. Retest and regression
+
+After the fix, retest on "same instance, same statement, same object" and keep the minimal reproduction as a regression case. Retest three things: the statement no longer returns the original SQLSTATE, the object state is back to `live`, and data and index are still present:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS row_count,
+       sum(amount) AS amount_total
+FROM public.events;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+SHOW TABLES;
+SHOW INDEXES FROM public.events;
+```
+
+```text
+SET
+ row_count | amount_total
+-----------+--------------
+         4 |        78.50
+(1 row)
+
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+ events      | table       | live
+(3 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            4 |       1335 | {}
+(1 row)
+```
+
+- Passing criteria: row count 4 and `amount` total 78.50 back to baseline; object state `live`; `SHOW TABLES` and `SHOW INDEXES` show `events` and `events_idx`.
+- A regression case is three lines - minimal statement, expected SQLSTATE, expected result after the fix - kept in the drill set; scripts assert on SQLSTATE, not message text.
+- Record the SQLSTATE before and after the fix: `42P01` before, a successful statement with the expected row count after; that is the closed loop.
+
+## 9. Error branch quick reference
+
+Summarize every error the drill triggered by SQLSTATE, for regression assertions and incident records:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM public.evnts;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 42601
+SAVEPOINT s1;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42601
+```
+
+| Symptom | SQLSTATE | Reproducing statement | Fix |
+| --- | --- | --- | --- |
+| Misspelled table name or `dropped` object | `42P01` | `SELECT count(*) FROM public.evnts;` | Use the full name, or `RESTORE` |
+| Same-name object still exists | `42P07` | `CREATE TABLE public.events (id BIGINT);` | Check state first; `RESTORE` or rename |
+| Unsupported savepoint | `42601` | `SAVEPOINT s1;` | Drop the savepoint; roll back the whole transaction |
+| Maintenance inside a transaction | `0A000` | `BEGIN; OPTIMIZE TABLE public.events;` | `ROLLBACK`, then rerun under autocommit |
+| Statements after a transaction error | `25P02` | `SELECT 1;` after a failed transaction | `ROLLBACK` first; do not retry |
+| Create on a read-only catalog | `25006` | `USE hyleon_ro; CREATE TABLE ...;` | Switch to a writable catalog or the primary |
+
+- This table lists only the SQLSTATEs this drill triggered; for the full classification see [Error codes](/en/appendixes/errors/) and [Common error troubleshooting](/en/tutorial/errors/).
+- The transaction and read-only errors succeed once moved to autocommit or a writable catalog, so these are boundaries rather than defects; do not "fix" them by bypassing checks.
+
+## 10. Clean up the example objects
+
+Clean up after the drill, touching only the self-created `analytics` and `/tmp/hyleon-example/analytics`; `DROP` then `PURGE`, and confirm nothing remains:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+SHOW DATABASES;
+SELECT object_name, object_type FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name   | state |          location
+----------+-------+----------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system   | live  |
+(3 rows)
+
+ object_name | object_type
+-------------+-------------
+(0 rows)
+```
+
+- Both `DROP DATABASE` and `PURGE DATABASE` return `ok` result sets; `PURGE` is irreversible, so confirm the object and path first.
+- After cleanup `SHOW DATABASES` no longer lists `analytics`, and `pg_relations` filtered by that catalog returns a header with `(0 rows)`; this is a clean result, not an error.
+- Deployment paths come from the actual environment; the `location` in `SHOW DATABASES` varies with deployment configuration.
+
+## 11. Common questions
+
+| Question | Answer |
+| --- | --- |
+| `42P01` reports the table missing; was it dropped | Check `pg_relations.state` first; `live` is a misspelled name, only `dropped` needs `RESTORE` |
+| Why do I still get `25P02` after fixing | The previous failed transaction has not been rolled back; `ROLLBACK` before retesting |
+| Why does `OPTIMIZE` return `0A000` | It ran inside an explicit transaction; roll back and rerun under autocommit |
+| Why does a read-only catalog reject writes with `25006` | Read-only is a catalog declaration, not a failure; switch to a writable catalog |
+| Is the index still there after `RESTORE` | Yes; `rows_indexed` in `hyleon_index` matches the row count before the drop |
+| How to write the regression case | Three lines: minimal statement, expected SQLSTATE, expected result; assert on SQLSTATE |
+| Do I need the raw error message | Record SQLSTATE and trigger condition by default; include the version when raw text is needed |
+| Should the drill run in production | No; run it on an isolated instance or verification environment and record objects, state changes and the operator |
+
+## 12. Limits
+
+- This page covers only the four most common faults - object state, failed transactions, maintenance transaction boundaries and read-only; concurrency conflicts `40001` and connection protocol issues are in the [Troubleshooting runbook](/en/administration/troubleshooting-runbook/) and [Connection protocol troubleshooting](/en/tutorial/protocol-troubleshooting/).
+- `RESTORE` can only recover objects left by `DROP`; after `PURGE` only restore from backup remains, see [Backup and restore](/en/tutorial/backup-restore/).
+- `MetricsJSON`, `size_bytes` and version numbers in the drill change on every run; compare only before and after within one drill, never absolute values across environments.
+- Error message text may change across versions; only SQLSTATE and expected results are used for regression.
+
+## 13. Related
+
+- [Common error troubleshooting](/en/tutorial/errors/)
+- [Configuration changes and fault handling](/en/tutorial/admin-config-and-errors/)
+- [Space and reclaim operations](/en/tutorial/admin-space-and-maintenance/)
+- [Storage and lifecycle](/en/tutorial/lifecycle/)
+- [Transactions and rollback](/en/tutorial/transactions/)
+- [Connection protocol troubleshooting](/en/tutorial/protocol-troubleshooting/)
+- [Troubleshooting runbook](/en/administration/troubleshooting-runbook/)
+- [Error codes](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

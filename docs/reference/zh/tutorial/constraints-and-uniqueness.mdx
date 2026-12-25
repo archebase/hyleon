@@ -1,0 +1,682 @@
+---
+title: 约束与唯一性：主键、唯一、非空与检查约束的实测
+description: 快速开始：建一张带主键、唯一、非空与检查约束的表，核对 system catalog 里的约束与列，实测普通写入覆盖与追加、NOT NULL 报 58030、CHECK 不拦、ON CONFLICT 处理冲突、严格唯一模式拒绝写入与约束命名，最后清理对象。
+sidebar:
+  order: 64
+---
+
+## 本章范围
+
+完成[建表、写入与查询](/tutorial/tables-and-queries/)后，用本页把四类约束走一遍最短路径：主键、唯一、非空与检查。本页先建一张同时声明四类约束的表，说明建表时的 `NOTICE:  01000` 是什么意思，再用 `information_schema` 与 `pg_attribute` 核对约束的形态；接着实测普通写入的行为：主键覆盖、唯一追加、非空拒绝（`58030`）、检查约束不拦截；然后用 `ON CONFLICT` 与严格唯一模式处理冲突，看约束命名与表改名后的约束名前缀，以及 `ALTER TABLE` 能改什么、不能改什么；最后清理对象。完整规则、命名细节与导入路径见[约束完整指南](/sql-language/guides/constraints/)，写入语句见 [INSERT](/sql-language/dml/insert/) 与 [UPDATE](/sql-language/dml/update/)，upsert 与整表合并见[幂等写入与合并](/tutorial/upsert-and-merge/)。本页示例在验证实例上执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 1. 准备示例库与约束表
+
+先清掉同名库再建 `analytics`（位置固定写 `/tmp/hyleon-example/analytics`），然后建一张同时声明四类约束的 `public.events` 表：主键 `id`、唯一 `code`、非空 `value` 与检查约束 `CHECK (value > 0)`。脚本开头用 `\set VERBOSITY sqlstate`，建表时主键与唯一约束各发出一条 `NOTICE:  01000`（只记录、不强制，含义见第 2 节）：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT PRIMARY KEY,
+  code VARCHAR UNIQUE,
+  value DOUBLE NOT NULL,
+  CHECK (value > 0)
+);
+INSERT INTO public.events VALUES (1, 'alpha', 1.0), (2, 'beta', 2.0), (3, 'gamma', 3.0);
+SELECT id, code, value FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | code  | value
+----+-------+-------
+  1 | alpha |     1
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+```
+
+- 建表声明了两个被“记录但不强制”的约束：`id` 的主键与 `code` 的唯一约束，所以建表前出现两条 `NOTICE:  01000`。
+- `value DOUBLE NOT NULL` 与 `CHECK (value > 0)` 也写进了表定义，后面会看到它们各自的实际效果并不一样。
+- 写入三行后查询按 `id` 排序，结果确定。
+
+## 2. 在 system catalog 里核对约束与列
+
+约束声明在 system catalog 里能直接读到：`information_schema.table_constraints` 列出约束名与类型，`information_schema.columns` 给出列类型与是否可空，`pg_attribute.attnotnull` 给出每列的非空标记：
+
+```sql
+USE analytics;
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY constraint_name;
+SELECT column_name, data_type, is_nullable
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+SELECT attname, attnotnull
+FROM pg_catalog.pg_attribute
+WHERE attrelid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = 'events')
+ORDER BY attnum;
+```
+
+```text
+SET
+    constraint_name    | constraint_type
+-----------------------+-----------------
+ events_code_key       | UNIQUE
+ events_id_not_null    | CHECK
+ events_id_pkey        | PRIMARY KEY
+ events_value_check    | CHECK
+ events_value_not_null | CHECK
+(5 rows)
+
+ column_name |     data_type     | is_nullable
+-------------+-------------------+-------------
+ id          | bigint            | NO
+ code        | character varying | YES
+ value       | double precision  | NO
+(3 rows)
+
+ attname | attnotnull
+---------+------------
+ id      | t
+ code    | f
+ value   | t
+(3 rows)
+```
+
+- `constraint_type` 只有四种取值：`PRIMARY KEY`、`UNIQUE`、`CHECK` 与 `FOREIGN KEY`；`CHECK` 行同时包含 `CHECK (expr)`（`events_value_check`）与 `NOT NULL`（`events_id_not_null`、`events_value_not_null`）。
+- 约束名由表名、列名与约束类型拼出来：主键 `<表>_<列>_pkey`、唯一 `<表>_<列>_key`、非空 `<表>_<列>_not_null`、检查 `<表>_<列>_check`。
+- `is_nullable` 为 `NO` 的列（`id`、`value`）在 `pg_attribute.attnotnull` 里是 `t`；`code` 可空，是 `f`。
+
+## 3. 普通写入：主键覆盖、唯一追加
+
+重建 `public.events`，用普通 `INSERT` 观察冲突：先写 `id = 1`，再写同一个 `id = 1`，查询只剩后写的一行；再写一个 `code` 与已有行重复的新 `id`，两行都在：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT PRIMARY KEY,
+  code VARCHAR UNIQUE,
+  value DOUBLE NOT NULL,
+  CHECK (value > 0)
+);
+INSERT INTO public.events VALUES (1, 'alpha', 1.0);
+INSERT INTO public.events VALUES (1, 'zeta', 9.0);
+SELECT id, code, value FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (2, 'alpha', 2.0);
+SELECT id, code, value FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code | value
+----+------+-------
+  1 | zeta |     9
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code  | value
+----+-------+-------
+  1 | zeta  |     9
+  2 | alpha |     2
+(2 rows)
+```
+
+- 主键重复的写入按主键覆盖：第二次写 `id = 1` 后，`code` 从 `alpha` 变成 `zeta`，`value` 从 `1` 变成 `9`，旧值丢失；没有报错。
+- 唯一约束不拦截重复：`code = 'alpha'` 的新行与已有 `code` 并列，两行都在。
+- 每一条普通写入都先返回 `Count` 结果集、再返回 `INSERT 0 N` 命令标签，按实际执行照录。
+
+## 4. 非空与检查约束
+
+往 `NOT NULL` 列写 `NULL` 被拒绝并返回 `58030`，同一行不写入；写入 `value` 为负数的行时 `CHECK (value > 0)` 没有拦截；对已有行 `UPDATE ... SET value = NULL` 同样报 `58030`，而改成负数成功：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+INSERT INTO public.events VALUES (3, 'x', NULL);
+SELECT id, code, value FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (3, 'x', -1.0);
+SELECT id, code, value FROM public.events ORDER BY id;
+-- ERROR: 58030
+UPDATE public.events SET value = NULL WHERE id = 2;
+UPDATE public.events SET value = -5 WHERE id = 2;
+SELECT id, code, value FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ERROR:  58030
+ id | code  | value
+----+-------+-------
+  1 | zeta  |     9
+  2 | alpha |     2
+(2 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code  | value
+----+-------+-------
+  1 | zeta  |     9
+  2 | alpha |     2
+  3 | x     |    -1
+(3 rows)
+
+ERROR:  58030
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ id | code  | value
+----+-------+-------
+  1 | zeta  |     9
+  2 | alpha |    -5
+  3 | x     |    -1
+(3 rows)
+```
+
+- 向 `NOT NULL` 列写 `NULL`（`INSERT` 或 `UPDATE`）返回 `58030`，这一行不写入，主键序号也没有推进（下一次写入的主键仍是 `3` 时失败，之后 `3` 才写入成功）。
+- `CHECK (value > 0)` 只在 system catalog 里记录，写入路径不评估它：`value = -1`、`value = -5` 都照常写入。
+- 需要值域校验时，在写入前的查询或应用层检查；约束存在不等于会被强制。
+
+## 5. 用 ON CONFLICT 处理冲突
+
+主键与唯一约束要靠 `ON CONFLICT` 才能表现出“冲突”语义：冲突时用 `DO UPDATE` 改已有行、用 `DO NOTHING` 跳过，冲突列可以是主键 `id`，也可以是唯一列 `code`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT PRIMARY KEY,
+  code VARCHAR UNIQUE,
+  value DOUBLE NOT NULL,
+  CHECK (value > 0)
+);
+INSERT INTO public.events VALUES (1, 'alpha', 1.0), (2, 'beta', 2.0);
+INSERT INTO public.events VALUES (1, 'alpha', 10.0), (3, 'gamma', 3.0)
+  ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value;
+SELECT id, code, value FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (2, 'beta', 20.0) ON CONFLICT (id) DO NOTHING;
+SELECT id, code, value FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (4, 'beta', 4.0) ON CONFLICT (code) DO NOTHING;
+SELECT id, code, value FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+INSERT
+ id | code  | value
+----+-------+-------
+  1 | alpha |    10
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | code  | value
+----+-------+-------
+  1 | alpha |    10
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | code  | value
+----+-------+-------
+  1 | alpha |    10
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+```
+
+- `INSERT ... ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value` 对已存在的 `id = 1` 更新了 `value`，对不存在的 `id = 3` 插入了新行；`ON CONFLICT` 被改写成 `MERGE` 执行，所以返回 `Count` 结果集与 `INSERT` 标签，行数看 `Count`。
+- `ON CONFLICT (id) DO NOTHING` 跳过冲突行，`Count` 为 `0`。
+- 冲突列写成唯一列 `code` 同样生效：`(4, 'beta', 4.0)` 与已有的 `beta` 冲突，被 `DO NOTHING` 跳过，没有插入。
+- `ON CONFLICT` 的行为、`EXCLUDED` 的取值与 `MERGE INTO` 的完整用法见[幂等写入与合并](/tutorial/upsert-and-merge/)。
+
+## 6. 严格唯一模式
+
+`hyleon_strict_unique` 是连接级开关，默认关闭；开启后带主键的表写入必须声明 `ON CONFLICT`，否则返回 `0A000`。带 `ON CONFLICT` 的写入照常执行，关闭开关后普通 `INSERT` 又恢复覆盖行为：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_strict_unique = true;
+-- ERROR: 0A000
+INSERT INTO public.events VALUES (1, 'strict', 1.0);
+INSERT INTO public.events VALUES (1, 'strict', 11.0) ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value;
+SELECT id, code, value FROM public.events ORDER BY id;
+SET hyleon_strict_unique = false;
+INSERT INTO public.events VALUES (1, 'loose', 99.0);
+SELECT id, code, value FROM public.events ORDER BY id;
+```
+
+```text
+SET
+SET
+ERROR:  0A000
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | code  | value
+----+-------+-------
+  1 | alpha |    11
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code  | value
+----+-------+-------
+  1 | loose |    99
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+```
+
+- 严格模式下不带冲突处理的 `INSERT` 返回 `0A000`，该行不写入；带 `ON CONFLICT (id) DO UPDATE` 的写入成功，把 `id = 1` 的 `value` 更新为 `11`。
+- `SET hyleon_strict_unique = false` 关闭后，普通 `INSERT` 写 `id = 1` 又按主键覆盖，整行被 `(1, 'loose', 99)` 取代。
+- 严格唯一模式是连接级的，在其它连接上不生效；它只约束 `INSERT`，不校验 `ON CONFLICT` 的列是否等于声明的主键，也不做并发串行化。
+
+## 7. 约束命名与表改名
+
+显式写的 `CONSTRAINT <name>` 不保留：约束名始终按表名、列名与约束类型生成。多列主键把列名按声明顺序拼起来；`ALTER TABLE ... RENAME TO` 改表名时约束名前缀同步改写：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.t_named;
+PURGE TABLE IF EXISTS public.t_named;
+CREATE TABLE public.t_named (
+  a BIGINT,
+  b BIGINT,
+  CONSTRAINT custom_pk PRIMARY KEY (a, b),
+  CONSTRAINT custom_uq UNIQUE (b)
+);
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name = 't_named'
+ORDER BY constraint_name;
+ALTER TABLE public.t_named RENAME TO t_named_v2;
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name = 't_named_v2'
+ORDER BY constraint_name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+  constraint_name   | constraint_type
+--------------------+-----------------
+ t_named_a_b_pkey   | PRIMARY KEY
+ t_named_a_not_null | CHECK
+ t_named_b_key      | UNIQUE
+ t_named_b_not_null | CHECK
+(4 rows)
+
+ALTER TABLE
+    constraint_name    | constraint_type
+-----------------------+-----------------
+ t_named_v2_a_b_pkey   | PRIMARY KEY
+ t_named_v2_a_not_null | CHECK
+ t_named_v2_b_key      | UNIQUE
+ t_named_v2_b_not_null | CHECK
+(4 rows)
+```
+
+- 建表时写了 `CONSTRAINT custom_pk PRIMARY KEY (a, b)` 与 `CONSTRAINT custom_uq UNIQUE (b)`，进 system catalog 后仍是按规则生成的 `t_named_a_b_pkey` 与 `t_named_b_key`。
+- 表改名后，四条约束的名字前缀从 `t_named_` 变成 `t_named_v2_`；约束名不是稳定标识，排查时以 `information_schema.table_constraints` 的当前值为准。
+
+## 8. 修改约束
+
+`ALTER TABLE` 能改的东西有限：追加主键与唯一约束返回 `42804`，`ALTER COLUMN ... SET NOT NULL` 可以改非空；追加 `CHECK` 约束返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.t_alt;
+PURGE TABLE IF EXISTS public.t_alt;
+CREATE TABLE public.t_alt (id BIGINT, code VARCHAR);
+-- ERROR: 42804
+ALTER TABLE public.t_alt ADD PRIMARY KEY (id);
+-- ERROR: 42804
+ALTER TABLE public.t_alt ADD CONSTRAINT t_alt_code_uq UNIQUE (code);
+ALTER TABLE public.t_alt ALTER COLUMN code SET NOT NULL;
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name = 't_alt'
+ORDER BY constraint_name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  42804
+ERROR:  42804
+ALTER TABLE
+   constraint_name   | constraint_type
+---------------------+-----------------
+ t_alt_code_not_null | CHECK
+(1 row)
+```
+
+- `ALTER TABLE ... ADD PRIMARY KEY (id)` 与 `ADD CONSTRAINT ... UNIQUE (code)` 都返回 `42804`，约束不建立；需要在建表时声明，再导入数据。
+- `ALTER COLUMN code SET NOT NULL` 成功，写入一条 `CHECK` 约束行 `t_alt_code_not_null`。
+
+追加带名字的 `CHECK` 约束返回 `0A000`；`ALTER COLUMN ... DROP NOT NULL` 成功并删掉对应的 `*_not_null` 约束行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.t_alt2;
+PURGE TABLE IF EXISTS public.t_alt2;
+CREATE TABLE public.t_alt2 (id BIGINT, code VARCHAR NOT NULL, qty INTEGER DEFAULT 1);
+-- ERROR: 0A000
+ALTER TABLE public.t_alt2 ADD CONSTRAINT t_alt2_chk CHECK (qty > 0);
+ALTER TABLE public.t_alt2 ALTER COLUMN code DROP NOT NULL;
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name = 't_alt2'
+ORDER BY constraint_name;
+DROP TABLE public.t_alt2;
+PURGE TABLE IF EXISTS public.t_alt2;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  0A000
+ALTER TABLE
+ constraint_name | constraint_type
+-----------------+-----------------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- 建表时 `code VARCHAR NOT NULL` 写入 `t_alt2_code_not_null`；`ADD CONSTRAINT ... CHECK (qty > 0)` 返回 `0A000`，约束不建立。
+- `ALTER COLUMN code DROP NOT NULL` 成功，对应的 `CHECK` 约束行随之消失，查询结果为空。
+
+`ALTER COLUMN ... SET DEFAULT` 返回 `0A000`，默认值只能在 `CREATE TABLE` 的列定义里声明：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.t_alt3 (id BIGINT, code VARCHAR);
+-- ERROR: 0A000
+ALTER TABLE public.t_alt3 ALTER COLUMN code SET DEFAULT 'x';
+DROP TABLE public.t_alt3;
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  0A000
+DROP TABLE
+```
+
+- `ALTER TABLE ... ALTER COLUMN code SET DEFAULT 'x'` 返回 `0A000`，列上没有默认值；把默认值写进 `CREATE TABLE` 的列定义（见第 9 节）。
+
+## 9. 默认值
+
+`DEFAULT` 只在列被省略时生效：只写 `id` 的 `INSERT` 得到默认值，显式写 `NULL` 到带 `DEFAULT` 的 `NOT NULL` 列仍被拒绝（`58030`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.t_defaults;
+PURGE TABLE IF EXISTS public.t_defaults;
+CREATE TABLE public.t_defaults (
+  id BIGINT PRIMARY KEY,
+  state VARCHAR DEFAULT 'new',
+  qty INTEGER NOT NULL DEFAULT 1
+);
+INSERT INTO public.t_defaults (id) VALUES (1);
+-- ERROR: 58030
+INSERT INTO public.t_defaults VALUES (2, NULL, NULL);
+SELECT id, state, qty FROM public.t_defaults ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  58030
+ id | state | qty
+----+-------+-----
+  1 | new   |   1
+(1 row)
+```
+
+- `INSERT INTO public.t_defaults (id) VALUES (1)` 里省略的 `state` 取默认值 `new`，`qty` 取默认值 `1`。
+- `INSERT INTO public.t_defaults VALUES (2, NULL, NULL)` 里显式写 `NULL` 到 `qty`（`NOT NULL DEFAULT 1`）被拒绝，返回 `58030`，该行不写入；`DEFAULT` 不会把显式 `NULL` 替换成默认值。
+
+## 10. 清理示例对象
+
+把本页用到的表删干净，并核对 `public` 下没有残留：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.t_named_v2;
+PURGE TABLE IF EXISTS public.t_named_v2;
+DROP TABLE IF EXISTS public.t_alt;
+PURGE TABLE IF EXISTS public.t_alt;
+DROP TABLE IF EXISTS public.t_defaults;
+PURGE TABLE IF EXISTS public.t_defaults;
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+- 先删表再 `PURGE TABLE`；`SHOW TABLES FROM analytics.public` 为空表示清理完成。`analytics` 数据库留给其他教程使用，需要时用 `DROP DATABASE` / `PURGE DATABASE` 清理。
+
+## 11. 错误速查
+
+| 场景 | SQLSTATE | 说明 | 处理 |
+| --- | --- | --- | --- |
+| 声明主键或唯一约束 | `01000` | `NOTICE`，约束只记录不强制 | 需要唯一性用 `ON CONFLICT` 或严格唯一模式 |
+| 向 `NOT NULL` 列写 `NULL` | `58030` | `INSERT` 与 `UPDATE` 都拒绝，行不写入 | 补值、加默认值，或去掉这条写入 |
+| 严格唯一模式下缺少 `ON CONFLICT` | `0A000` | 写入被拒绝 | 补上 `ON CONFLICT (键) DO ...` 或关闭 `hyleon_strict_unique` |
+| `ALTER TABLE ... ADD PRIMARY KEY` / `ADD CONSTRAINT ... UNIQUE` | `42804` | 当前不支持通过 `ALTER` 追加 | 重建表声明约束，再导入数据 |
+| `ALTER TABLE ... ADD CONSTRAINT ... CHECK` / `ALTER COLUMN ... SET DEFAULT` | `0A000` | 当前不支持 | 在建表定义里声明 |
+| `CHECK` 约束没拦住非法值 | 无 | 检查约束不评估表达式 | 在写入前的查询或应用层校验 |
+
+- `23502`、`23505`、`23514` 是标准约束码，但当前写入路径实测不会返回它们：非空违反报 `58030`，唯一与检查不拦截。
+- 错误示例只保留 SQLSTATE，脚本按 SQLSTATE 分支，不匹配消息文本。
+
+## 12. 检查清单
+
+- 约束在 system catalog 里核对：`information_schema.table_constraints`、`information_schema.columns` 与 `pg_attribute.attnotnull`。
+- 记住四类约束的默认行为：主键覆盖、唯一追加、非空拒绝（`58030`）、检查不拦截。
+- 需要唯一性时，要么在写入里写 `ON CONFLICT (键) DO UPDATE/DO NOTHING`，要么开启 `hyleon_strict_unique` 让缺冲突处理的写入报 `0A000`。
+- `ALTER TABLE` 不能追加主键、唯一或检查约束；需要时重建表。
+- 约束名由表名与列名生成，显式 `CONSTRAINT <name>` 不保留；表改名后约束名前缀跟着改。
+- `DEFAULT` 只在列省略时生效，显式 `NULL` 仍会被 `NOT NULL` 拒绝。
+
+## 13. 限制
+
+- 主键与唯一约束只记录不强制，普通 `INSERT` 按主键覆盖、唯一列追加；需要唯一性要靠 `ON CONFLICT`、严格唯一模式或应用层校验。
+- `CHECK` 约束不评估表达式；`NOT NULL` 是当前唯一在写入路径拦截的约束，SQLSTATE 是 `58030` 而不是标准的 `23502`。
+- 严格唯一模式只约束当前连接的 `INSERT`，不校验 `ON CONFLICT` 的列是否等于主键，也不串行化并发写者。
+- `ALTER TABLE` 不支持追加主键、唯一约束（`42804`）、追加 `CHECK` 约束与 `SET DEFAULT`（`0A000`）。
+- 只读 catalog 上的写入返回 `25006`，先在可写 catalog 上执行。
+
+## 14. 相关
+
+- [建表、写入与查询](/tutorial/tables-and-queries/)
+- [修改数据](/tutorial/updates/)
+- [幂等写入与合并](/tutorial/upsert-and-merge/)
+- [约束完整指南](/sql-language/guides/constraints/)
+- [数据修改完整指南](/sql-language/guides/data-modification/)
+- [INSERT](/sql-language/dml/insert/)
+- [UPDATE](/sql-language/dml/update/)
+- [错误码](/appendixes/errors/)

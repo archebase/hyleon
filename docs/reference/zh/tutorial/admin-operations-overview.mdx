@@ -1,0 +1,291 @@
+---
+title: 运维操作总览
+description: 日常运维的五个面（观测、空间、维护、备份与升级、配置与排错）各自看哪里、实测取证查询、变更前置与执行顺序，以及本手册给出的实操页面。
+sidebar:
+  order: 53
+---
+
+## 本章范围
+
+前面几页按角色给了一次性上线与维护的流程；本页把日常运维拆成五个面，说明每个面看什么、用哪几条只读查询取证、什么时候只读观察、什么时候必须安排变更窗口。每一步都给出本手册里可执行的页面，不重复正文。示例输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；验证实例上的示例对象与字节数随数据与执行次数变化。
+
+## 运维的五个面
+
+| 面 | 要回答的问题 | 观察什么 | 实操页面 |
+| --- | --- | --- | --- |
+| 观测 | 服务是否可用、对象与空间是否正常 | 连接、对象状态、空间三项口径、索引覆盖 | [观测与健康检查](/tutorial/admin-observability/) |
+| 空间 | 数据在哪、旧版本占多少、什么时候能回收 | 数据库位置、生命周期状态、可回收字节 | [空间与回收操作](/tutorial/admin-space-and-maintenance/) |
+| 维护 | 压实、回收、索引维护与统计什么时候做、怎么做 | 维护语句输出、统计摘要、执行顺序 | [空间与回收操作](/tutorial/admin-space-and-maintenance/) |
+| 备份与升级 | 能不能回退、升级后怎么确认行为没变 | 备份可读性、版本核对、关键查询回放 | [备份、升级与切换操作](/tutorial/admin-backup-upgrade/) |
+| 配置与排错 | 改动是否生效、报错属于哪一类 | 生效配置、SQLSTATE 分类、对象状态 | [配置变更与故障处置](/tutorial/admin-config-and-errors/) |
+
+日常巡检按上表从上往下做：先确认可用，再看容量，再看维护是否该排期，最后核对变更与备份。只读观察随时可以执行；写操作（生命周期、维护、配置）排在窗口里，并先记录观察基线。
+
+## 共用的取证查询
+
+五个面都先读同一组证据：版本、catalog 列表，以及目标 catalog 的对象状态。下面的块在同一个会话里依次跑这三条查询，任何部署都能执行且不写数据：
+
+```sql
+SELECT version();
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+USE analytics;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+                "version"()
+-------------------------------------------
+ PostgreSQL 16.0 (Hyleon v0.1.0-8f44f7e948)
+(1 row)
+
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+
+SET
+  catalog  | schema
+-----------+--------
+ analytics | public
+(1 row)
+
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+(2 rows)
+```
+
+- `version()` 的文本随版本调整，示例是验证实例上的输出；判断兼容性看 `server_version`，不解析这段文本。
+- `datname`、`ownership` 与 `state` 是部署声明：`managed` 表示部署拥有该 catalog，`read-only` 表示只读共享，`system` 没有归属值。
+- 上面的对象清单没有表行，因为这个 catalog 还没有表；有表的 catalog 会在末尾多出 `table` 行。
+- `USE analytics` 固定本会话的 catalog；任何裸名之前都先 `USE`，结果才不依赖会话默认值。
+
+## 日常运维查询约定
+
+运维查询之间用一次会话串起来：每次先 `USE analytics` 固定 catalog，再执行查询，结果只放需要的列并排序，避免看板与工单里出现不稳定顺序。下面的块假设 `analytics` 已创建且里面还没有表；建库方法见[数据库管理](/tutorial/admin-databases/)。
+
+```sql
+USE analytics;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+  catalog  | schema
+-----------+--------
+ analytics | public
+(1 row)
+
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+(2 rows)
+```
+
+- 示例运行在 `analytics` 还没有表的实例上，所以 `object_name` 只列出 catalog 与 schema 两行；有表的部署会在末尾多出 `table` 行。
+- 观察查询不写数据：`pg_relations`、`pg_database`、`SHOW` 语句和 `pg_*_size` 函数读当前版本的元信息，随时可跑。
+- 每次排查都把版本一起记下来；版本号与页脚 commit 用 `SELECT version();` 核对。
+- 返回空行与报错是两回事：清单过滤返回带表头的 `(0 rows)`，而 `ANALYZE TABLE` 打在不存在的表上会报 `42P01`。
+
+## 变更前的基线记录
+
+任何变更窗口之前先记一份基线：catalog 列表、按类型的对象计数与空间口径。下面的例子先建一张表让基线有可测对象；在已有部署上原样跑这几条查询即可：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+SELECT object_type, count(*) AS objects
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+GROUP BY object_type
+ORDER BY object_type;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ object_type | objects
+-------------+---------
+ database    |       1
+ schema      |       1
+ table       |       1
+(3 rows)
+
+ live_bytes | reclaimable_bytes
+------------+-------------------
+      35334 |                 0
+(1 row)
+```
+
+- 按 `object_type` 计数是确认“表在”和“没有多出别的层级”最快的办法。
+- `live_bytes` 与 `reclaimable_bytes` 在查询时从数据集元信息计算，随数据与执行次数变化；对比要在同一实例、同一窗口内做。
+- 把这一块的输出原样记进变更工单；变更后用同样的查询重跑，对比行数与对象状态。
+
+## 对象状态迁移与删除顺序
+
+状态变化通过 `pg_relations` 看得到。删表先把表标成 `dropped`（tombstone），行仍在；`PURGE` 才移除行与文件。下面的块带一张表走一遍这次迁移：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+DROP TABLE
+ object_name | object_type |  state
+-------------+-------------+---------
+ analytics   | database    | live
+ public      | schema      | live
+ events      | table       | dropped
+(3 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PURGE TABLE public.events;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+(2 rows)
+```
+
+- `DROP` 把对象留成 tombstone，之后仍可 `RESTORE`；`PURGE` 移除元数据存储行与数据集文件，不可逆。
+- 只有 `live` 对象能删、能维护；只有 `dropped` 对象能 `RESTORE` 或 `PURGE`。
+- 清理顺序跟着依赖树走：先删或 purge 子对象，再清理 schema 或 database。
+- 维护语句与数据库级 DDL 在自动提交下执行；显式事务里报 `0A000`；表、schema、索引与列 DDL 随事务提交或回滚。
+
+## 变更操作的前置约定
+
+写操作共享一组前置步骤；每个实操页面会展开自己的那一份：
+
+1. 记基线：对象状态、空间三项口径与关键查询结果。
+2. 确认事务边界：数据库级 DDL 与维护语句必须在自动提交下执行；显式事务报 `0A000`；表 DDL 随事务提交或回滚。
+3. 确认对象状态：只有 `live` 对象能删、能维护；只有 `dropped` 对象能 `RESTORE` 或 `PURGE`。
+4. 准备回退：保留上一份配置，确认备份可读，确认上一个发布产物还在。
+5. 变更后复测：重跑基线查询，对比前后，记录 SQLSTATE 与处置动作。
+
+## 五个面的执行顺序
+
+| 场景 | 顺序 | 说明 |
+| --- | --- | --- |
+| 日常巡检 | 观测 → 空间 → 索引与统计 → 备份状态 | 只读，不改数据 |
+| 写入高峰之后 | 空间基线 → OPTIMIZE → VACUUM → ANALYZE → 复测 | 在窗口里，语句走自动提交 |
+| 发布 | 确认备份 → 核对配置 → 升级 → 版本与关键查询核对 | 先确认回退目标 |
+| 事故 | 收集 SQLSTATE → 分类 → 查事务与对象状态 → 复现 → 修复 | 先定位再改；不要在失败事务里继续操作 |
+
+## 每个面的页面分工
+
+| 面 | 本手册的页面 | 展开在哪里 |
+| --- | --- | --- |
+| 观测 | 健康检查、对象状态、空间、索引覆盖、统计摘要 | 本节只给命令与判据 |
+| 空间与维护 | 生命周期迁移、压实与回收、统计刷新 | 语句语法与示例在语句页 |
+| 备份与升级 | 备份可读性检查、升级后行为核对 | 发布产物与流程在管理章 |
+| 配置与排错 | 生效配置核对、SQLSTATE 分类、修复后复测 | 错误定义在附录 |
+
+- 语句语法、参数与完整示例见语句页：[OPTIMIZE](/sql-language/other-statements/optimize/)、[VACUUM](/sql-language/other-statements/vacuum/)、[ANALYZE TABLE](/sql-language/other-statements/analyze-table/) 与 [CREATE INDEX](/sql-language/ddl/create-index/)。
+- 配置键与 SQL 设置见[配置参考](/administration/configuration/)与[配置索引](/appendixes/config-index/)；错误含义见[错误码](/appendixes/errors/)。
+
+## 运维记录的通用字段
+
+| 字段 | 何时必须 | 示例 |
+| --- | --- | --- |
+| 时间与版本 | 每次操作 | 操作时间、`SELECT version()` 输出、页脚 commit |
+| catalog 与对象 | 触及对象状态或空间 | `analytics.public.events`、状态迁移 |
+| 命令与输出 | 维护、备份、升级 | 语句、返回的 `Operation`/`Target`/`MetricsJSON` |
+| 空间口径 | 回收前后 | live、total、reclaimable 字节 |
+| 异常 | 失败时 | SQLSTATE、最小复现、已采取的动作 |
+| 复核人 | 变更窗口 | 执行人与复核人 |
+
+## 清理示例对象
+
+运维几页会创建 `analytics` 及其对象；跑完后清理掉：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+- 先 `DROP` 再 `PURGE`：`PURGE` 只接受 `dropped` 对象，只 `DROP` 会留下 tombstone。
+- `PURGE` 之后 `analytics` 行从 `pg_database` 消失，按名字过滤返回 `(0 rows)`。
+- 其他 catalog 仍在读同一个位置时不要 `PURGE`；先用 `SHOW DATABASES` 确认。
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 观察查询会影响生产吗 | 不会；它们只读元信息与当前版本统计 |
+| 为什么运维查询前先 `USE analytics` | 固定 catalog 后名字解析不依赖会话默认值，换实例也能复现 |
+| 写操作为什么不能放在事务里 | 数据库级 DDL 与维护语句只支持自动提交，显式事务报 `0A000`；表 DDL 可以放在事务里 |
+| 空间没缩小时先查什么 | 先确认 `VACUUM` 已经跑过，再看空间三项口径与索引覆盖 |
+| 维护期间还要看什么 | 写入负载、对象状态、维护输出与失败的 SQLSTATE |
+| 配置与运维记录里的值能跨实例比较吗 | 不能；字节、版本与路径随实例与数据变化 |
+| 为什么清单查询返回带表头的 `(0 rows)` 而不是报错 | 清单过滤返回空结果；只有 `ANALYZE TABLE` 这类语句打在不存在的表上才报 `42P01` |
+
+## 相关
+
+- [数据库管理](/tutorial/admin-databases/)
+- [观测与健康检查](/tutorial/admin-observability/)
+- [空间与回收操作](/tutorial/admin-space-and-maintenance/)
+- [备份、升级与切换操作](/tutorial/admin-backup-upgrade/)
+- [配置变更与故障处置](/tutorial/admin-config-and-errors/)
+- [管理](/administration/)

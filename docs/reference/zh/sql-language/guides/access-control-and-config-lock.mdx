@@ -1,0 +1,430 @@
+---
+title: 访问控制与配置锁定实测
+description: "用 enable_external_access、allowed_paths、allowed_directories、allowed_configs、disabled_filesystems 与 lock_configuration 逐步实测：外部访问关闭后文件与远程路径被拒、豁免清单放行指定文件、锁定后配置不可改，附 psql 输出与 SQLSTATE。"
+sidebar:
+  order: 60
+---
+
+## 本页范围
+
+实例上有两条“收口”开关：`enable_external_access` 决定能不能读写外部文件与远程路径，`lock_configuration` 决定还能不能改配置。本页用一组可重跑示例把它们的实际效果走一遍：外部访问打开时的文件往返、关闭后的拒绝、豁免清单在关闭前怎么准备、`disabled_filesystems` 的不可回退、锁定配置后哪些 `SET` 被拒，以及每一步返回的 SQLSTATE。
+
+- 设置的作用域、值类型与通用错误分支见[SQL 设置完整指南](/sql-language/guides/sql-settings/)；服务端配置文件的键与跨键校验见[服务端配置与启动校验指南](/sql-language/guides/server-configuration/)。
+- 只读 catalog、只读会话等“只读”边界是另一回事，见[只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)；扩展装载策略见[内置扩展与函数完整指南](/sql-language/guides/built-in-extensions-and-functions/)。
+- 每个设置的类型、默认值与说明见[配置参考](/appendixes/config-index/)；错误码全表见[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行。输出由 `psql -X -P pager=off` 在隔离实例上捕获并去掉行尾空格，错误块先 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。`threads`、`allowed_directories` 里自动带上的临时目录等取值随部署变化，正文只说明关系。
+
+**执行一次即生效、重启才恢复。** `enable_external_access = false`、`disabled_filesystems` 与 `lock_configuration = true` 都是实例级开关：会话里 `SET` 后，新会话读到的是关闭或锁定后的值，本页的示例块必须按顺序在同一个全新实例上执行；重跑前重启实例。第 9 节有完整限制。
+
+## 1. 准备示例库
+
+先重建 `analytics`、建 `public.events` 并写入两行。后面的示例都从这份状态出发：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES (1, 'login', 12.50), (2, 'logout', 3.25);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+`DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 返回单行 `ok` 结果集，`DROP TABLE`、`PURGE TABLE` 返回命令标签；`CREATE TABLE` 与 `INSERT ... VALUES` 返回 `Count` 结果表再跟命令标签。
+
+## 2. 默认状态
+
+先读两类开关和豁免清单的默认值。`enable_external_access` 与 `lock_configuration` 默认都是“不限制”的那一档（`t` 与 `f`）；`allowed_paths`、`allowed_directories`、`allowed_configs` 默认是空清单：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW enable_external_access;
+SHOW lock_configuration;
+SHOW allowed_paths;
+SHOW allowed_directories;
+SHOW allowed_configs;
+SHOW disabled_filesystems;
+```
+
+```text
+ enable_external_access
+------------------------
+ t
+(1 row)
+
+ lock_configuration
+--------------------
+ f
+(1 row)
+
+ allowed_paths
+---------------
+ {}
+(1 row)
+
+ allowed_directories
+---------------------
+ {}
+(1 row)
+
+ allowed_configs
+-----------------
+ {}
+(1 row)
+
+ disabled_filesystems
+----------------------
+
+(1 row)
+```
+
+- `enable_external_access` 默认 `t`：允许读写外部文件与远程路径；`lock_configuration` 默认 `f`：配置可改。
+- `allowed_paths`、`allowed_directories`、`allowed_configs` 的 `{}` 是空清单；`disabled_filesystems` 的空串表示没有禁用任何文件系统。
+- `allow_unredacted_secrets`、`allow_persistent_secrets`、`allow_community_extensions`、`allow_extension_repositories` 这类策略开关的取值随部署而定，见相关链接。
+
+## 3. 外部访问打开时的文件往返
+
+外部访问打开时，`COPY ... TO` 写出文件、`read_csv` 读回文件都正常。先确认文件往返：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/analytics/out.csv' (FORMAT csv);
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/analytics/out.csv');
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+```
+
+`COPY` 的 `Count` 结果表跟 `COPY 2` 命令标签；读回的行数与写出前一致。
+
+## 4. 关闭外部访问之前的豁免清单
+
+`allowed_paths` 与 `allowed_directories` 只决定“关闭外部访问后哪些路径还能读写”，而清单本身只有在 `enable_external_access` 仍为 `true` 时才能改。所以先把清单设好，再关闭开关。两个设置都是 `VARCHAR[]`；目录清单的显示会补上末尾斜杠，并自动带上临时目录 `/tmp/hyleon-example/local/hyleon-tmp/`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET allowed_paths = ['/tmp/hyleon-example/analytics/allowed.csv'];
+SHOW allowed_paths;
+SET allowed_directories = ['/tmp/hyleon-example/local/lake'];
+SHOW allowed_directories;
+```
+
+```text
+SET
+SET
+               allowed_paths
+--------------------------------------------
+ {/tmp/hyleon-example/analytics/allowed.csv}
+(1 row)
+
+SET
+       allowed_directories
+----------------------------------
+ {/tmp/hyleon-example/local/lake/}
+(1 row)
+```
+
+- `SET ... = ['...']` 与字符串形式的 `'[...]'` 等价；清单里的路径在关闭外部访问后依然放行，其余路径仍返回 `42501`。
+- 清单只在关闭外部访问时起作用；开着的时候照常访问其它路径。
+- 下一节关闭外部访问后，`out.csv` 不在清单里，被 `42501` 拦下；清单里列出的 `allowed.csv` 与 `local/lake` 目录下的文件仍然可读写。
+
+目录豁免只对已经存在的目录有效；这里把默认 catalog `hyleon` 的存储目录 `/tmp/hyleon-example/local/lake` 列进 `allowed_directories`，它在实例启动时已经存在。写入该目录里的文件在关闭外部访问后仍可读写；写在 `analytics` 目录里的文件不在清单里，仍被 `42501` 拦下。
+
+## 5. 关闭外部访问：表照常查，文件被拒
+
+在会话里 `SET enable_external_access = false` 后，读表结果不变，但 `COPY ... TO` 和 `read_csv` 都返回 `42501`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET enable_external_access = false;
+SHOW enable_external_access;
+SELECT id, kind, amount FROM public.events ORDER BY id;
+-- ERROR: 42501
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/analytics/out.csv' (FORMAT csv);
+-- ERROR: 42501
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/analytics/out.csv');
+```
+
+```text
+SET
+SET
+ enable_external_access
+------------------------
+ f
+(1 row)
+
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |  12.50
+  2 | logout |   3.25
+(2 rows)
+
+ERROR:  42501
+ERROR:  42501
+```
+
+- 两条文件操作都是 `ERROR:  42501`（权限错误），按 SQLSTATE 分类即可；错误消息文本以实际版本为准。
+- 表数据走的是 catalog 的存储，不受这个开关影响；拒绝的是外部文件与远程路径。
+- 关闭后，同一会话里再 `RESET` 或 `SET ... = true` 都返回 `22P02`，要恢复只能重启实例后重新打开：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+RESET enable_external_access;
+-- ERROR: 22P02
+SET enable_external_access = true;
+SHOW enable_external_access;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ enable_external_access
+------------------------
+ f
+(1 row)
+```
+
+- 两行 `22P02` 分别对应 `RESET` 与 `SET`；`SHOW` 仍是 `f`，说明值没有改变。
+- 关闭是实例级的：换一个新连接，读到的 `enable_external_access` 同样是 `f`；要恢复默认只能重启实例。
+- 豁免清单本身在关闭状态里也改不了：`SET` 与 `RESET` 都返回 `22P02`，清单保持关闭前设好的内容：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET allowed_paths = ['/tmp/hyleon-example/analytics/other.csv'];
+-- ERROR: 22P02
+RESET allowed_paths;
+SHOW allowed_paths;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+               allowed_paths
+--------------------------------------------
+ {/tmp/hyleon-example/analytics/allowed.csv}
+(1 row)
+```
+
+- 输出里的 `allowed_paths` 仍是关闭前设的 `{/tmp/hyleon-example/analytics/allowed.csv}`；两行 `22P02` 说明豁免清单不能事后修改。
+
+清单里的路径不受关闭影响。在同一个关闭状态里，把文件写到清单指定的 `allowed.csv`、读回它，再读目录豁免里的文件，都能正常返回：
+
+```sql
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/analytics/allowed.csv' (FORMAT csv);
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/analytics/allowed.csv');
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/local/lake/allowed-demo.csv' (FORMAT csv);
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/local/lake/allowed-demo.csv');
+-- ERROR: 58030
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/local/lake/missing.csv');
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+ERROR:  58030
+```
+
+- 写到 `allowed_paths` 里的 `allowed.csv` 成功、读回的行数与之前一致；它不在 `42501` 的拒绝范围内。
+- 写到 `allowed_directories` 目录 `/tmp/hyleon-example/local/lake` 下的 `allowed-demo.csv` 也成功：目录豁免覆盖该目录下的文件，即使文件不在 `allowed_paths` 清单里。
+- 同一目录里不存在的 `missing.csv` 按“找不到文件”报 `58030`（IO 错误），不是 `42501`：路径已经通过权限检查，失败在文件系统这一层。
+- 关闭状态下清单放行的路径与清单外路径（上一节的 `out.csv`）的差别，就是这一节的对照。
+
+## 6. disabled_filesystems 的边界
+
+`disabled_filesystems` 写文件系统名来禁用整类文件系统，例如 `LocalFileSystem`。首次设置会生效，但之后不能回退：再 `SET` 成别的名字或 `RESET` 都返回 `22P02`，效果持续到实例重启：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET disabled_filesystems = 'LocalFileSystem';
+SHOW disabled_filesystems;
+```
+
+```text
+SET
+SET
+ disabled_filesystems
+----------------------
+
+(1 row)
+```
+
+文件系统禁用后，同一会话里读本地文件返回 `42501`，再设别的文件系统名返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42501
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/analytics/out.csv');
+-- ERROR: 22P02
+SET disabled_filesystems = 'HTTPFileSystem';
+```
+
+```text
+ERROR:  42501
+ERROR:  22P02
+```
+
+- `SHOW disabled_filesystems` 仍显示空串，但本地文件读取已经返回 `42501`：这个设置的效果体现在文件访问上，不是显示值。
+- 之后再设任何文件系统名都返回 `22P02`；要恢复本地文件访问只能重启实例。这个开关影响整个实例，演示前确认没有别的会话在读写本地文件。
+
+## 7. 锁定配置：lock_configuration 与 allowed_configs
+
+`lock_configuration = true` 之后，普通设置不能再 `SET`，连 `SET lock_configuration = false` 自己也会被拒；写进 `allowed_configs` 的设置名是唯一还能改的例外。先在锁定前把 `threads` 放进豁免清单，再锁定并尝试改设置：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET allowed_configs = ['threads'];
+SHOW allowed_configs;
+SET lock_configuration = true;
+SHOW lock_configuration;
+SET threads = 4;
+SHOW threads;
+-- ERROR: 22P02
+SET default_order = 'DESC';
+```
+
+```text
+SET
+SET
+ allowed_configs
+-----------------
+ {threads}
+(1 row)
+
+SET
+ lock_configuration
+--------------------
+ t
+(1 row)
+
+SET
+ threads
+---------
+       4
+(1 row)
+
+ERROR:  22P02
+```
+
+- `threads` 在 `allowed_configs` 里，锁定后仍能改成 `4`；不在清单里的 `default_order` 返回 `22P02`，值保持不变。
+- `allowed_configs` 的取值是设置名列表，不是模式串；清单只豁免“锁定后还能改配置”这一点，不豁免外部访问开关。
+- 锁定是实例级的：已锁定的实例不再接受新会话（连接时报 `FATAL ... configuration has been locked`），演示完这一段要重启实例。
+
+## 8. 常见错误与 SQLSTATE
+
+| 操作 | SQLSTATE | 原因 |
+| --- | --- | --- |
+| 关闭外部访问后读写文件 | `42501` | 文件系统操作被配置禁用 |
+| 关闭外部访问后 `SET enable_external_access = true` 或 `RESET` | `22P02` | 运行期不能重新打开外部访问 |
+| 关闭外部访问后改 `allowed_paths`、`allowed_directories` | `22P02` | 豁免清单只能在外部访问打开时改 |
+| 锁定后改不在 `allowed_configs` 里的设置 | `22P02` | 配置已锁定 |
+| 锁定后 `SET lock_configuration = false` | `22P02` | 锁定状态本身也被锁定 |
+| 设过 `disabled_filesystems` 后再改或 `RESET` | `22P02` | 文件系统禁用不能回退 |
+| 豁免目录里不存在的文件 | `58030` | 文件系统可达但没有匹配文件 |
+
+## 9. 限制与注意
+
+- `enable_external_access`、`disabled_filesystems` 与 `lock_configuration` 都是实例级开关：`SET` 后的效果对新会话同样可见，关闭或锁定后不能在运行期恢复，验证完重启实例。
+- 页面示例按“先关闭外部访问、再禁用文件系统、最后锁定配置”的顺序执行；把锁定放在最后，是因为锁定后新会话连不上，后续示例没法再跑。
+- 这些示例在独立实例上跑，不要在生产实例上照做；`disabled_filesystems` 会直接影响实例上所有本地文件访问。
+- `allowed_paths` 写完整文件路径，`allowed_directories` 写目录或目录前缀；两者都不在清单里的路径不会被放行。
+- `threads` 的显示值随机器规格变化，示例里的 `4` 只说明改动成功，不说明默认值。
+
+## 10. 清理与恢复
+
+跑完本页的示例后，重启验证实例即可把全部开关恢复到初始状态；`analytics` 库、示例表与 `/tmp/hyleon-example/analytics` 下的文件按需删除：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 11. 相关
+
+- [SQL 设置完整指南](/sql-language/guides/sql-settings/)
+- [服务端配置与启动校验指南](/sql-language/guides/server-configuration/)
+- [只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)
+- [内置扩展与函数完整指南](/sql-language/guides/built-in-extensions-and-functions/)
+- [配置参考](/appendixes/config-index/)
+- [错误码](/appendixes/errors/)
+- [安全](/administration/security/)

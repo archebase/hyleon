@@ -1,0 +1,562 @@
+---
+title: "Reading metadata store records with SQL, measured"
+description: "On a freshly created analytics catalog, walk SHOW, DESCRIBE, information_schema, pg_catalog and hyleon_table in order to see which view each database, schema, table, column, setting, extension and size query comes from, which columns it returns and how the figures differ, with measured output for empty results, dropped objects, RESTORE and the 42P01, 42703, 22P02 and 42804 error branches."
+sidebar:
+  order: 88
+---
+
+## Scope
+
+Once an object exists, the first question is usually not a column type but "where is this object registered, and which view should I query": `SHOW` and `information_schema` look like two separate directories, every `pg_catalog` row could come from the current catalog or from the metadata store, `hyleon_table`'s `table_id` changes on every rebuild, and `pg_relations` still lists a dropped catalog.
+
+This page walks one `analytics.public.events` table from creation to cleanup and uses measured `psql -X -P pager=off` output at each step to answer "which layer does this statement read": first show how `SHOW`, `DESCRIBE`, `information_schema` and `pg_catalog` divide the work, then check database, schema, table, column, settings, extensions and size layer by layer, and finish with empty results, deletion and restore, and the error branches.
+
+- Full column definitions and readable scope of each view: [system catalogs](/en/internals/system-catalogs/) and the [system view index](/en/appendixes/system-view-index/).
+- What the metadata store records, and how `pg_relations` differs from `pg_class`: [Metadata store and catalogs](/en/internals/metadata/).
+- How `SHOW`, `SHOW TABLES`, `DESCRIBE`, `SUMMARIZE` and `COMMENT ON` divide the work: the [object inspection guide](/en/sql-language/guides/object-inspection/).
+- Per-view measurements: [Catalogs, schemas and object views, measured](/en/sql-language/guides/catalog-and-schema-views/).
+- Signatures and per-function examples of the system information functions: the [system information functions guide](/en/sql-language/guides/system-information-functions/).
+- Object state and lifecycle: [Storage and lifecycle](/en/tutorial/lifecycle/) and the [database lifecycle guide](/en/sql-language/guides/databases-lifecycle/).
+- Full SQLSTATE meanings: [error codes](/en/appendixes/errors/).
+
+Examples run in the `public` schema of the `analytics` catalog; output is captured with `psql -X -P pager=off` on an isolated instance with trailing spaces removed, and error branches set `\set VERBOSITY sqlstate` first so only the SQLSTATE remains. The `pg_settings` row count, extension `extversion` values and size bytes vary with build, deployment and execution count, so the text explains what each figure means instead of comparing absolute values across environments; `table_id` is assigned in object registration order and changes when a table is rebuilt, so the queries on this page do not select that column for comparison.
+
+## 1. Prepare the example objects
+
+Start in the `hyleon` catalog, clear any previous `analytics`, rebuild it and create a three-row `public.events`. Every later section builds on these objects:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 10.5), (2, 'logout', 4.0), (3, 'login', 7.25);
+SELECT count(*) FROM public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ count_star()
+--------------
+            3
+(1 row)
+```
+
+- On the `hyleon` catalog, `DROP DATABASE` marks `analytics` as `dropped` and `PURGE DATABASE` removes the metadata store record; each returns an `ok` result set.
+- `USE analytics` returns `SET`, and the `CREATE TABLE` and `INSERT` that follow run on the `analytics` catalog.
+- `INSERT` returns a `Count` result set plus the `INSERT 0 3` tag; query results are deterministic only with `ORDER BY`, an aggregate, or a single row.
+
+## 2. Three listing entry points: SHOW, information_schema and pg_catalog
+
+The same `events` table appears at three entry points: `SHOW TABLES` gives its name, state and location, `information_schema.tables` gives the standard `table_type` column, and `pg_catalog.pg_class` gives `relkind`. All three queries start with `USE analytics`, because these views read the current catalog:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW TABLES;
+SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;
+SELECT c.relname, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' ORDER BY c.relname;
+```
+
+```text
+SET
+  name  | state |                  location
+--------+-------+--------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ table_name | table_type
+------------+------------
+ events     | BASE TABLE
+(1 row)
+
+ relname | relkind
+---------+---------
+ events  | r
+(1 row)
+```
+
+- `SHOW TABLES` returns one row per table with `state` `live` and `location` holding the dataset path; `information_schema.tables` omits `location` but carries the standard `table_type` value `BASE TABLE`.
+- `pg_class.relkind` uses a single character per object kind: `r` for tables, `v` for views, `i` for indexes and `S` for sequences.
+- All three read the same object records, so names and kinds agree; pick `information_schema` for standard SQL columns and `pg_class` for object shape.
+
+## 3. Column definitions: DESCRIBE and information_schema.columns
+
+`DESCRIBE` shows simple type names and nullability, while `information_schema.columns` shows standard SQL type names. The same `BIGINT`, `VARCHAR` and `DOUBLE` columns read differently on the two sides:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE public.events;
+SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'events' ORDER BY ordinal_position;
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ amount      | DOUBLE      | YES  |     |         |
+(3 rows)
+
+ column_name |     data_type     | is_nullable
+-------------+-------------------+-------------
+ id          | bigint            | YES
+ kind        | character varying | YES
+ amount      | double precision  | YES
+(3 rows)
+```
+
+- `DESCRIBE`'s `column_type` matches the type names used in `CREATE TABLE`: `BIGINT`, `VARCHAR`, `DOUBLE`; `information_schema.columns.data_type` uses the standard SQL names: `bigint`, `character varying`, `double precision`.
+- Both `null` and `is_nullable` are `YES`, because none of the three columns has `NOT NULL`.
+- Query `information_schema.columns` when feeding table definitions to standard SQL tooling; read `DESCRIBE` when comparing against the `CREATE TABLE` text in an example script.
+
+## 4. Databases and object state: pg_database and pg_relations
+
+`pg_database` lists the catalogs mounted on the instance and their ownership; `pg_relations` lists database, schema and table objects per catalog with their lifecycle state. Both views can be queried from any catalog, not only the current one:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT datname, state, ownership FROM pg_catalog.pg_database WHERE state = 'live' ORDER BY datname;
+SELECT object_type, catalog_name, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+  datname  | state | ownership
+-----------+-------+-----------
+ analytics | live  | managed
+ hyleon    | live  | managed
+ hyleon_ro | live  | read-only
+ system    | live  |
+(4 rows)
+
+ object_type | catalog_name | schema_name | object_name | state
+-------------+--------------+-------------+-------------+-------
+ database    | analytics    |             | analytics   | live
+ schema      | analytics    | public      | public      | live
+ table       | analytics    | public      | events      | live
+(3 rows)
+```
+
+- `pg_database` lists only catalogs with `state = 'live'`; `hyleon_ro` is a read-only registration with `ownership` `read-only`, while `hyleon` and `analytics` are `managed`.
+- The three `pg_relations` rows stand for the catalog itself, its `public` schema and `public.events`; `schema_name` is null on the database row, where `object_name` holds the catalog name.
+- After `DROP` a catalog no longer appears in `pg_database`, but its `pg_relations` rows change `state` to `dropped`; query `pg_relations` when you need to see deleted objects.
+
+## 5. Metadata store records: hyleon_table and pragma_table_info
+
+`pg_catalog.hyleon_table` is a read-only snapshot of the table records in the metadata store, giving each table's `location`, `dataset_version` and current `fragments` list. `pragma_table_info('hyleon_table')` lists this view's columns and types without running a query against it:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT catalog_name, schema_name, table_name, location, dataset_version, fragments FROM pg_catalog.hyleon_table ORDER BY table_name;
+SELECT name, type FROM pragma_table_info('hyleon_table') ORDER BY cid;
+```
+
+```text
+SET
+ catalog_name | schema_name | table_name |                  location                  | dataset_version | fragments
+--------------+-------------+------------+--------------------------------------------+-----------------+-----------
+ analytics    | public      | events     | /tmp/hyleon-example/analytics/events.lance |               0 | {}
+(1 row)
+
+      name       |   type
+-----------------+----------
+ catalog_name    | VARCHAR
+ schema_name     | VARCHAR
+ table_name      | VARCHAR
+ table_id        | BIGINT
+ location        | VARCHAR
+ dataset_version | BIGINT
+ fragments       | BIGINT[]
+(7 rows)
+```
+
+- `hyleon_table` has one row per table; `location` matches the `location` column of `SHOW TABLES`, `dataset_version` is the `BIGINT` value `0` because the fresh table has no new version yet, and `fragments` has the `BIGINT[]` type and currently shows the empty array `{}`.
+- The view also has a `table_id` column assigned in object registration order; it changes after a table is dropped and recreated, which is why the queries on this page do not select it.
+- The metadata store's table record is the source of object identity, location and version list; column definitions and data files live elsewhere, so read columns from `DESCRIBE` or `information_schema.columns`.
+
+## 6. Settings and extensions: pg_settings, pg_extension and pg_proc
+
+`pg_settings` has one row per setting on the instance, `pg_extension` lists loaded extensions, and `pg_proc` registers functions and aggregates. The next block reads two settings by name, then counts every setting:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN ('search_path', 'hyleon_dynamic_library_path') ORDER BY name;
+SELECT count(*) FROM pg_catalog.pg_settings;
+```
+
+```text
+            name             |           setting
+-----------------------------+-----------------------------
+ hyleon_dynamic_library_path | /tmp/hyleon-example/library
+ search_path                 | analytics.public
+(2 rows)
+
+ count_star()
+--------------
+          228
+(1 row)
+```
+
+- `search_path` reflects the current session and reads `analytics.public` because the statement runs after `USE analytics`; in a new session it is the default catalog plus `public`.
+- `hyleon_dynamic_library_path` comes from the deployment configuration and is the search directory for function libraries; the path varies by deployment.
+- The `count(*)` total of settings varies with the build and the configured keys; do not compare the absolute number.
+
+Next, extensions and functions: `pg_extension.extversion` varies with build and deployment, and `pg_proc.prokind` uses one character to separate plain functions (`f`) from aggregates (`a`):
+
+```sql
+\set VERBOSITY sqlstate
+SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname;
+SELECT proname, prokind FROM pg_catalog.pg_proc WHERE proname IN ('hyleon_functions', 'now') ORDER BY proname;
+```
+
+```text
+    extname     |    extversion
+----------------+-------------------
+ core_functions | v0.1.0-382a9e3ae3
+ httpfs         | 77392a7207
+ icu            | v0.1.0-382a9e3ae3
+ json           | v0.1.0-382a9e3ae3
+ parquet        | v0.1.0-382a9e3ae3
+ physical_ai    | 2b9d19a3b4
+(6 rows)
+
+     proname      | prokind
+------------------+---------
+ hyleon_functions | f
+ now              | f
+(2 rows)
+```
+
+- This instance deploys six extensions: `core_functions`, `httpfs`, `icu`, `json`, `parquet` and `physical_ai`; `extversion` varies with the build, and the example shows this instance's values.
+- `hyleon_functions()` is an instance-level function with `prokind` `f`; read full parameter and return signatures from the remaining `pg_proc` columns or the function index.
+- For extension settings such as `allow_extension_repositories` and their measured values, see [Extension state and settings, measured](/en/sql-language/guides/extension-state-and-settings/).
+
+## 7. Size figures: four functions
+
+Four size functions answer different questions: `pg_relation_size` is the bytes referenced by the current version, `pg_total_relation_size` is all files under the dataset prefix, `pg_reclaimable_bytes` is what the next `VACUUM` can reclaim, and `pg_database_size` is the sum of all tables in the catalog:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT pg_database_size('analytics') AS db_bytes;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes;
+SELECT pg_total_relation_size('analytics.public.events') AS total_bytes;
+SELECT pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ db_bytes
+----------
+    37370
+(1 row)
+
+ live_bytes
+------------
+      35989
+(1 row)
+
+ total_bytes
+-------------
+       37370
+(1 row)
+
+ reclaimable_bytes
+-------------------
+                 0
+(1 row)
+```
+
+- Right after three rows are written to `events`, `live_bytes` is close to `total_bytes` and `reclaimable_bytes` is `0`; `pg_database_size` equals the table's `total_bytes` because this catalog holds only that one table.
+- These byte counts vary with the instance, the data volume, the number of writes and the dataset file layout; the page shows this instance's values, so compare before and after figures on the same instance.
+- Tables enable buffered writes by default, so freshly written data sits in the buffer and `live_bytes` is not purely data file size; the figures separate after deletion, compaction or reclamation.
+- The four functions take the object name as text; qualify with `analytics.public.events` when crossing catalogs. See [Storage and lifecycle](/en/tutorial/lifecycle/) and [Write path and metadata store, measured](/en/sql-language/guides/write-path-walkthrough/) for the full comparison.
+
+## 8. Session and role: pg_roles and the three current functions
+
+`pg_roles` lists login roles, and `current_user`, `current_database()` and `current_schema()` report the current session's identity: who is logged in, which catalog the session lands in, and which schema:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT rolname, rolsuper, rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = current_user;
+SELECT current_user, current_database(), current_schema();
+```
+
+```text
+SET
+ rolname | rolsuper | rolcanlogin
+---------+----------+-------------
+ hyleon  | f        | t
+(1 row)
+
+ current_user | current_database() | current_schema()
+--------------+--------------------+------------------
+ hyleon       | analytics          | public
+(1 row)
+```
+
+- The instance configures one login account, `hyleon`, with `rolsuper` `f` and `rolconnlimit` `-1`; `current_user` matches it.
+- After `USE analytics`, `current_database()` becomes `analytics` and `current_schema()` is `public`; both change together when you switch catalogs.
+- For session identity, `search_path` and the `current_schema()` relationship, see [Session context and session identity, measured](/en/sql-language/guides/session-context/).
+
+## 9. Empty results are not errors
+
+Querying an object that does not exist or a view with no matching rows returns 0 rows, and `\set VERBOSITY sqlstate` produces no `ERROR`; only a name that cannot be resolved to the view or table itself is an error. Filter and count rows in the `public` schema of `hyleon` by a name prefix that does not exist:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'no_such_%';
+```
+
+```text
+SET
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- The `public` schema has no table whose name starts with `no_such_`, so the count is `0`; that is a result set, not an error.
+- The `LIKE` filter limits the result to a name that does not exist, so the result stays deterministic on another instance or another catalog.
+- Use `SHOW ALL TABLES` to list every table; it returns the six columns `database`, `schema`, `name`, `column_names`, `column_types` and `temporary`, and 0 rows on an empty catalog.
+- Querying a misspelled view name raises `42P01`, as shown in the next section.
+
+## 10. Error branches
+
+A name that cannot be resolved to an object or a column, a type mismatch, or an out-of-range sort position all fail right away. Each error block marks the statement with `-- ERROR: <SQLSTATE>` and keeps only the single `ERROR:  <SQLSTATE>` line produced under `\set VERBOSITY sqlstate`. Start with a misspelled view name: `pg_setting` instead of `pg_settings`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT * FROM pg_catalog.pg_setting;
+```
+
+```text
+ERROR:  42P01
+```
+
+A view that does not exist in `information_schema` lands on `42P01` as well:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT * FROM information_schema.no_such_view;
+```
+
+```text
+ERROR:  42P01
+```
+
+A view that exists but has no such column yields `42703`; every `pg_settings` column is text, so comparing one to an integer fails the cast with `22P02`; an `ORDER BY` position beyond the select list yields `42804`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42703
+SELECT no_such_column FROM pg_catalog.pg_settings;
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM pg_catalog.pg_settings WHERE name = 1;
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+SELECT * FROM pg_catalog.pg_settings ORDER BY 99;
+```
+
+```text
+ERROR:  42804
+```
+
+- `42P01` means an object name did not resolve: `pg_catalog` and `information_schema` view names both resolve by name, so a typo or the wrong schema lands here.
+- `42703` is an unresolved column, `22P02` is a failed text-to-type cast, and `42804` is an out-of-range sort position; all three are raised at bind time.
+- Consult [error codes](/en/appendixes/errors/) when classifying SQLSTATEs for a troubleshooting path; SQLSTATE is what clients branch on, full message text varies by version, and this page only fixes the SQLSTATE.
+
+## 11. Delete, restore and cleanup
+
+`DROP DATABASE analytics` is a logical delete: the catalog disappears from `pg_database`, while `pg_relations` still lists `dropped` rows for the database, schema and table. Rebuild `analytics` on the `hyleon` catalog, create the table, then `DROP DATABASE` and check the state:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 10.5), (2, 'logout', 4.0), (3, 'login', 7.25);
+USE hyleon;
+DROP DATABASE analytics;
+SELECT count(*) FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+SET
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            0
+(1 row)
+
+ object_type | object_name |  state
+-------------+-------------+---------
+ database    | analytics   | dropped
+ schema      | public      | dropped
+ table       | events      | dropped
+(3 rows)
+```
+
+- `pg_database` lists only `live` catalogs, so the name lookup returns `0` rows; the three `dropped` rows appear only in `pg_relations`.
+- `DROP DATABASE` returns an `ok` result set rather than a command tag; switch back to `hyleon` before dropping the catalog a session is attached to.
+- The name stays occupied by the tombstone after the drop, so recreating the same catalog requires `RESTORE` or `PURGE` first.
+
+`RESTORE DATABASE` moves the catalog from `dropped` back to `live`, and `PURGE DATABASE` is what removes the records. After the restore the `pg_database` row is back; after dropping and purging again, `analytics` no longer appears in `pg_database` or `pg_relations`, and both counts are `0`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+RESTORE DATABASE analytics;
+SELECT datname, state, ownership FROM pg_catalog.pg_database WHERE datname = 'analytics';
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+SELECT count(*) FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT count(*) FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+  datname  | state | ownership
+-----------+-------+-----------
+ analytics | live  | managed
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            0
+(1 row)
+
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- `PURGE` cannot be undone; confirm the object state is `dropped` first, and always `DROP DATABASE` before `PURGE DATABASE`. [Storage and lifecycle](/en/tutorial/lifecycle/) and the [database lifecycle guide](/en/sql-language/guides/databases-lifecycle/) cover the complete restore and cleanup order.
+- Run `RESTORE` and `PURGE` from the `hyleon` catalog, never from a session attached to the target catalog.
+
+## 12. Error quick reference
+
+| SQLSTATE | Trigger | Measured statement | Action |
+| --- | --- | --- | --- |
+| `42P01` | A `pg_catalog` or `information_schema` view lookup finds nothing | `SELECT * FROM pg_catalog.pg_setting;`, `SELECT * FROM information_schema.no_such_view;` | Check the spelling, schema and current catalog |
+| `42703` | The view has no such column | `SELECT no_such_column FROM pg_catalog.pg_settings;` | Check column names with `DESCRIBE` or `pragma_table_info` |
+| `22P02` | Text column compared to an integer fails the cast | `SELECT * FROM pg_catalog.pg_settings WHERE name = 1;` | Write literals in the column type: `name = 'search_path'` |
+| `42804` | `ORDER BY` position exceeds the select list | `SELECT * FROM pg_catalog.pg_settings ORDER BY 99;` | Sort by column name or a valid position |
+
+## 13. Common misconceptions
+
+- Believing `SHOW` and `pg_catalog` are two directories: they read the same records with different columns; `SHOW` suits interactive inspection and `pg_catalog` suits filtered or aggregated queries.
+- Believing `pg_database` lists dropped catalogs: it lists only `live` ones; read `dropped` rows from `pg_relations`.
+- Believing `pg_relations.schema_name` is always populated: it is null on the database row.
+- Believing `hyleon_table.table_id` is a stable key for cross-environment comparison: it is assigned in registration order and changes on rebuild; locate tables by `catalog_name`, `schema_name` and `table_name`.
+- Believing `information_schema.columns` and `DESCRIBE` use the same type names: one uses standard SQL names, the other the `CREATE TABLE` type names.
+- Believing querying an empty schema is an error: `SELECT` returns 0 rows; only an unresolved view or table name raises `42P01`.
+
+## 14. Checklist
+
+- Clear any same-named catalog from the `hyleon` catalog before creating the example catalog.
+- Run `USE <catalog>` before querying `information_schema` or `pg_catalog` for tables and columns.
+- Use `pg_relations` for object state and `pg_database` for catalogs and ownership.
+- Read sizes with the four functions separately: `pg_relation_size`, `pg_total_relation_size`, `pg_reclaimable_bytes` and `pg_database_size`.
+- Confirm `dropped` in `pg_relations` before `PURGE`, and confirm both views no longer list the catalog after `PURGE`.
+- Record error branches by SQLSTATE, not message text; `\set VERBOSITY sqlstate` keeps only the SQLSTATE.
+
+## Related
+
+- [system catalogs](/en/internals/system-catalogs/): readable views, columns and purposes.
+- [Metadata store and catalogs](/en/internals/metadata/): metadata store record contents and fields.
+- [Object inspection guide](/en/sql-language/guides/object-inspection/): how `SHOW`, `DESCRIBE` and `SUMMARIZE` divide the work.
+- [Catalogs, schemas and object views, measured](/en/sql-language/guides/catalog-and-schema-views/): per-view measurements.
+- [System information functions guide](/en/sql-language/guides/system-information-functions/): session identity, size and definition-text functions.
+- [Storage and lifecycle](/en/tutorial/lifecycle/): object states, four size figures and cleanup order.
+- [Database lifecycle guide](/en/sql-language/guides/databases-lifecycle/): `CREATE DATABASE`, `DROP`, `RESTORE` and `PURGE`.
+- [system catalogs and metadata](/en/tutorial/system-catalogs/): introductory `pg_catalog` queries.
+- [Error codes](/en/appendixes/errors/): SQLSTATE meanings and classes.

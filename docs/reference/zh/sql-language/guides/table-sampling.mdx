@@ -1,0 +1,584 @@
+---
+title: 表采样（TABLESAMPLE 与 USING SAMPLE）实测
+description: "在表引用上抽样：TABLESAMPLE 与 USING SAMPLE 两种写法、SYSTEM / BERNOULLI / RESERVOIR 三种方法、百分比与 ROWS 两种计量、REPEATABLE 固定随机种子、采样与 WHERE/聚合/连接/LIMIT 的组合、计划里的采样节点与下推条件，以及错误分支与限制。"
+sidebar:
+  order: 85
+---
+
+## 本页范围
+
+从一张大表里随机取一部分行来看分布，是探查数据、抽检质量与试跑查询的常用手法。Hyleon 沿用标准 SQL 的 `TABLESAMPLE` 子句，同时支持写在 `FROM` 表引用后面的 `USING SAMPLE` 写法；两者作用于同一个采样算子，区别只在语法位置与方法、计量、种子的写法。本页用一张 5 行的 `public.events` 与一张 100 行的 `public.hundred` 把采样讲全：三种采样方法（`SYSTEM`、`BERNOULLI`、`RESERVOIR`）各自的行为、按百分比与按行数两种计量、`REPEATABLE` 固定随机种子，以及采样与 `WHERE`、聚合、连接、`LIMIT` 组合时的顺序与结果。
+
+普通表默认开启缓冲写入，此时采样由执行层的采样算子完成、不下推到扫描；本页的实测按这个默认形态记录。采样是按随机数取行，**除 `100 PERCENT`、`0 PERCENT` 与 `REPEATABLE` 固定种子外，结果的行数与具体行每次都可能不同**；页内所有示例都选可复现的写法，并在正文说明哪一步是随机的。
+
+- 写法与采样方法的语法规则见 [SELECT](/sql-language/dml/select/) 的 `USING SAMPLE` 项；本页只展开采样本身。
+- 直接查服务端文件、表函数与查询写作的采样用法见[查询子句写法](/sql-language/guides/select-clause-forms/)；进阶查询构造里有 `USING SAMPLE` 的入门示例：[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)。
+- 表的写入与缓冲（MemWAL）形态：[缓冲写入与 MemWAL 实测](/sql-language/guides/buffered-writes-and-memwal/)；查询计划与下推：[EXPLAIN 与性能](/sql-language/guides/explain-and-performance/)、[EXPLAIN 选项与输出格式](/sql-language/guides/explain-options-and-formats/)。
+- 大结果的分页与截断：[排序与分页](/sql-language/guides/sorting-and-pagination/)；错误码含义：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，先删掉同名旧库再重建，整页可以重跑。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例先执行 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。示例表的列数与数据量都固定，随机采样示例用 `REPEATABLE` 固定种子，输出与重跑一致。
+
+## 1. 准备示例库与表
+
+整页共用两张表：`public.events` 五行三列，作为小表的全量与空采样对照；`public.hundred` 用 `range(1, 101)` 生成 100 行 `id`，作为随机采样与固定种子的载体。先清掉旧库、重建 `analytics` 并写入：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, score INTEGER);
+INSERT INTO public.events VALUES
+  (1, 'alpha', 10),
+  (2, 'beta', 20),
+  (3, 'gamma', 30),
+  (4, 'delta', 40),
+  (5, 'epsilon', 50);
+SELECT id, label, score FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+ id |  label  | score
+----+---------+-------
+  1 | alpha   |    10
+  2 | beta    |    20
+  3 | gamma   |    30
+  4 | delta   |    40
+  5 | epsilon |    50
+(5 rows)
+```
+
+- `CREATE DATABASE` 返回单行 `ok` 结果集；`CREATE TABLE`、`INSERT 0 5` 是命令标签；最后的查询把两行数据读回来核对。
+- `public.events` 的 5 行依次是 `alpha` 到 `epsilon`，`score` 是 10 到 50 的等差值；后文按百分比采样时用 `100 PERCENT` 与 `0 PERCENT` 两个确定结果对照。
+- 后面第 5 节再建 `public.hundred`，其余节都先读这两张表。
+
+## 2. 两种写法：TABLESAMPLE 与 USING SAMPLE
+
+`TABLESAMPLE` 写在 `FROM` 的表引用后面、别名前面，语法形状是 `TABLESAMPLE <方法> (<数量> <单位>) [REPEATABLE (<种子>)]`；`USING SAMPLE` 写在表引用之后，形状是 `USING SAMPLE <数量> <单位> [ (<方法>) ]`，方法写成函数形式或括号里的方法名。两种写法在 100% 时返回全部行，用 `ORDER BY` 让输出确定：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT id, label FROM public.events TABLESAMPLE SYSTEM (100 PERCENT) ORDER BY id;
+SELECT count(*) AS all_rows FROM public.events TABLESAMPLE SYSTEM (100 PERCENT);
+```
+
+```text
+SET
+ id |  label
+----+---------
+  1 | alpha
+  2 | beta
+  3 | gamma
+  4 | delta
+  5 | epsilon
+(5 rows)
+
+ all_rows
+----------
+        5
+(1 row)
+```
+
+- 第一段是 `TABLESAMPLE SYSTEM (100 PERCENT)`：`100 PERCENT` 命中每一行，5 行全量返回；`ORDER BY id` 让结果顺序确定。
+- 第二段的 `count(*)` 同样是 5；把表名换成任意一张表，`100 PERCENT` 都是全量。
+- `USING SAMPLE` 写法等价于把方法写在括号里或函数形式，见第 6 节；两种写法生成的计划节点相同（第 7 节）。
+- 别名、连接与子查询的位置要求见第 8 节：`TABLESAMPLE` 要写在别名之前，连接两侧的每个表引用各自带采样，`LATERAL` 子查询上不能带采样。
+
+## 3. 三种采样方法
+
+方法写在 `TABLESAMPLE` 后面或 `USING SAMPLE` 的括号里，可写 `SYSTEM`、`BERNOULLI` 或 `RESERVOIR`。三者的差别在抽样粒度与行数保证上：`BERNOULLI` 对每一行独立按概率命中，行数在期望值附近波动；`SYSTEM` 按块抽样，命中粒度粗；`RESERVOIR` 从所有行里精确取固定条数，条数由百分比量化或 `ROWS` 给出。先用 100% 与 0% 看三者的确定边界：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS system_rows FROM public.events TABLESAMPLE SYSTEM (100 PERCENT);
+SELECT count(*) AS bernoulli_rows FROM public.events TABLESAMPLE BERNOULLI (100 PERCENT);
+SELECT count(*) AS reservoir_rows FROM public.events TABLESAMPLE RESERVOIR (100 PERCENT);
+SELECT count(*) AS reservoir_zero FROM public.events TABLESAMPLE RESERVOIR (0 PERCENT);
+```
+
+```text
+SET
+ system_rows
+-------------
+           5
+(1 row)
+
+ bernoulli_rows
+----------------
+              5
+(1 row)
+
+ reservoir_rows
+----------------
+              5
+(1 row)
+
+ reservoir_zero
+----------------
+              0
+(1 row)
+```
+
+- `SYSTEM`、`BERNOULLI`、`RESERVOIR` 在 `100 PERCENT` 时都返回全部 5 行；`RESERVOIR (0 PERCENT)` 返回 0 行。
+- 三种方法的随机性不同：`BERNOULLI` 逐行命中、行数近似百分比；`SYSTEM` 按块抽样、粒度粗，同是 50% 在 100 行表上的行数波动很大；`RESERVOIR` 精确取 `floor(行数 × 百分比)` 行或 `ROWS` 指定的行数——这两类差异用 `public.hundred` 与 `REPEATABLE` 固定种子验证，见第 4、5 节。
+- `RESERVOIR (0 PERCENT)` 的 `0` 行与 `100 PERCENT` 的全量都是确定的；需要可写进文档、可回归的固定结果时只用这两个百分比或配合 `REPEATABLE`。
+
+## 4. 按百分比与按行数
+
+采样数量的单位写在数字后面：`PERCENT` 是百分比，`ROWS` 是行数；也可以写 `%`，`ROWS` 不能写成 `%`。百分比是相对于**扫描到的总行数**算的，`ROWS` 超过表的总行数时返回全部行。先建 100 行的 `public.hundred`，再用 `RESERVOIR` 给出确定的行数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.hundred;
+CREATE TABLE public.hundred AS SELECT i AS id FROM range(1, 101) t(i);
+SELECT count(*) FROM public.hundred;
+SELECT count(*) AS sampled_rows FROM public.hundred TABLESAMPLE RESERVOIR (10 PERCENT);
+SELECT count(*) AS sampled_rows FROM public.hundred TABLESAMPLE RESERVOIR (25 ROWS);
+```
+
+```text
+SET
+DROP TABLE
+SELECT 100
+ count_star()
+--------------
+          100
+(1 row)
+
+ sampled_rows
+--------------
+           10
+(1 row)
+
+ sampled_rows
+--------------
+           25
+(1 row)
+```
+
+- `public.hundred` 有 100 行；`TABLESAMPLE RESERVOIR (10 PERCENT)` 的百分比是 10%，量化后是 `floor(100 × 10%) = 10` 行；`RESERVOIR (25 ROWS)` 直接取 25 行。
+- `RESERVOIR` 的百分比按向下取整量化(`floor`)：`RESERVOIR (10 PERCENT)` 在 100 行表上固定取 10 行，重跑行数不变，但取到哪些行是随机的，要固定行就用 `REPEATABLE`。
+- `ROWS` 的单位是行数；`ROWS` 与百分比不能同时写，单位省略时按行数处理。超过总行数的 `ROWS` 返回全部行，见第 4 节末尾的小表示例。
+
+在 5 行小表上分别看 `ROWS` 的两种行为：`ROWS` 小于总行数时取指定行数，大于总行数时返回全部：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS system_rows FROM public.events TABLESAMPLE SYSTEM (2 ROWS);
+SELECT count(*) AS reservoir_rows FROM public.events TABLESAMPLE RESERVOIR (3 ROWS);
+SELECT count(*) AS system_all FROM public.events TABLESAMPLE SYSTEM (10 ROWS);
+```
+
+```text
+SET
+ system_rows
+-------------
+           2
+(1 row)
+
+ reservoir_rows
+----------------
+              3
+(1 row)
+
+ system_all
+------------
+          5
+(1 row)
+```
+
+- `SYSTEM (2 ROWS)` 从 5 行里取 2 行；`RESERVOIR (3 ROWS)` 取 3 行；`SYSTEM (10 ROWS)` 超过 5 行，返回全部 5 行。
+- `ROWS` 给出的只是行数，具体取到哪几行由随机数决定；要固定取哪几行用 `REPEATABLE`（第 6 节）。
+- 百分比与行数的换算以 `ROWS` 为准：`ROWS` 更直接；百分比适合按抽查比例写、换成不同规模的表仍然成比例。
+
+## 5. 用 `REPEATABLE` 固定随机种子
+
+采样用随机数选行，重跑会得到不同结果。`REPEATABLE (<种子>)` 在采样方法后面指定一个数值种子，同一份数据、同一个种子、同一种方法下取到的行固定；换种子得到另一组行。下表在 100 行表上用 `REPEATABLE (7)` 对比三种方法：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT id FROM public.hundred TABLESAMPLE RESERVOIR (5 ROWS) REPEATABLE (7) ORDER BY id;
+SELECT id FROM public.hundred TABLESAMPLE SYSTEM (5 ROWS) REPEATABLE (7) ORDER BY id;
+SELECT count(*) AS reservoir_10pct FROM public.hundred TABLESAMPLE RESERVOIR (10 PERCENT) REPEATABLE (7);
+```
+
+```text
+SET
+ id
+----
+ 33
+ 49
+ 58
+ 94
+ 98
+(5 rows)
+
+ id
+----
+ 15
+ 35
+ 55
+ 75
+ 95
+(5 rows)
+
+ reservoir_10pct
+-----------------
+              10
+(1 row)
+```
+
+- `RESERVOIR (5 ROWS) REPEATABLE (7)` 固定取 `33`、`49`、`58`、`94`、`98` 五行；`SYSTEM (5 ROWS) REPEATABLE (7)` 取 `15`、`35`、`55`、`75`、`95` 五行。同一种子重跑，两次输出逐行相同。
+- `RESERVOIR (10 PERCENT) REPEATABLE (7)` 固定 10 行；`RESERVOIR` 的百分比量化结果不受种子影响，种子只决定取到哪几行。
+- 种子必须写在采样之后、`TABLESAMPLE` 的括号之外；`REPEATABLE` 后面必须是数字字面量，写字符串或省略参数报 `42601`（第 9 节）。
+- 种子相同不代表不同方法取到的行相同：`SYSTEM` 与 `RESERVOIR` 的抽样算法不同，同一个种子给出不同行。
+
+换一种方法看百分比采样的差异，并用同一个种子确认三种方法的行数特征：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS bernoulli_rep FROM public.hundred TABLESAMPLE BERNOULLI (50 PERCENT) REPEATABLE (7);
+SELECT count(*) AS system_rep FROM public.hundred TABLESAMPLE SYSTEM (50 PERCENT) REPEATABLE (7);
+SELECT count(*) AS reservoir_rep FROM public.hundred TABLESAMPLE RESERVOIR (50 PERCENT) REPEATABLE (7);
+```
+
+```text
+SET
+ bernoulli_rep
+---------------
+            58
+(1 row)
+
+ system_rep
+------------
+        100
+(1 row)
+
+ reservoir_rep
+---------------
+            50
+(1 row)
+```
+
+- `BERNOULLI (50 PERCENT) REPEATABLE (7)` 命中 58 行——逐行独立按 50% 命中，行数在期望值 50 附近波动；同一个种子重跑固定为 58 行，换种子会变。
+- `SYSTEM (50 PERCENT) REPEATABLE (7)` 命中 100 行——按块抽样，块粒度粗，50% 也可能整表命中；同样是百分比，`SYSTEM` 不能保证行数接近百分比。
+- `RESERVOIR (50 PERCENT) REPEATABLE (7)` 恰好 50 行——按 `floor(100 × 50%)` 精确取行；需要可预测的行数时用 `RESERVOIR`。
+
+## 6. `USING SAMPLE` 写法
+
+`USING SAMPLE` 把采样写在表引用后面的独立子句里：`USING SAMPLE <数量> <单位>` 或 `USING SAMPLE <采样函数>(<数量> <单位>) [REPEATABLE (<种子>)]`；也可以写成 `USING SAMPLE <数量> <单位> (<方法>)`。它与 `TABLESAMPLE` 落到同一个采样算子，同一方法、同一数量、同一种子取到的行一致：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS using_sample FROM public.hundred USING SAMPLE 10 ROWS (reservoir);
+SELECT count(*) AS using_sample_pct FROM public.hundred USING SAMPLE 50 PERCENT (reservoir);
+SELECT id FROM public.hundred USING SAMPLE reservoir(5 ROWS) REPEATABLE (7) ORDER BY id;
+```
+
+```text
+SET
+ using_sample
+--------------
+           10
+(1 row)
+
+ using_sample_pct
+------------------
+               50
+(1 row)
+
+ id
+----
+ 33
+ 49
+ 58
+ 94
+ 98
+(5 rows)
+```
+
+- `USING SAMPLE 10 ROWS (reservoir)` 等价于 `TABLESAMPLE RESERVOIR (10 ROWS)`；`USING SAMPLE 50 PERCENT (reservoir)` 固定取 50 行。
+- `USING SAMPLE reservoir(5 ROWS) REPEATABLE (7)` 取到的 5 行与第 5 节 `TABLESAMPLE RESERVOIR (5 ROWS) REPEATABLE (7)` 完全相同，说明两种写法共用同一套采样算法。
+- `USING SAMPLE` 不写方法时用默认方法；写百分比、行数与种子时的单位规则与 `TABLESAMPLE` 一致。日常脚本两种写法都能用，本页其余示例用 `TABLESAMPLE`。
+
+## 7. 采样与过滤、聚合、连接的组合
+
+采样作用在表引用上，位于逻辑顺序的 `FROM` 阶段：`WHERE` 在采样之后过滤，`ORDER BY` 与 `LIMIT` 在采样与过滤之后截断，聚合在采样之后汇总。先看 `WHERE`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT id FROM public.hundred TABLESAMPLE RESERVOIR (10 ROWS) REPEATABLE (7) ORDER BY id;
+SELECT count(*) AS kept FROM (SELECT id FROM public.hundred TABLESAMPLE RESERVOIR (10 ROWS) REPEATABLE (7)) s WHERE s.id <= 50;
+SELECT count(*) AS limited FROM (SELECT id FROM public.hundred TABLESAMPLE RESERVOIR (10 ROWS) REPEATABLE (7) ORDER BY id LIMIT 3) t;
+```
+
+```text
+SET
+ id
+----
+  7
+ 20
+ 21
+ 24
+ 41
+ 49
+ 57
+ 60
+ 72
+ 80
+(10 rows)
+
+ kept
+------
+    6
+(1 row)
+
+ limited
+---------
+       3
+(1 row)
+```
+
+- 第一个查询固定取 10 行：`7`、`20`、`21`、`24`、`41`、`49`、`57`、`60`、`72`、`80`；这是 `RESERVOIR (10 ROWS) REPEATABLE (7)` 的固定结果。
+- 第二个查询在这 10 行上再 `WHERE id <= 50`，剩下 `7`、`20`、`21`、`24`、`41`、`49` 共 6 行——`WHERE` 在采样之后过滤，不是先过滤再采样。
+- 第三个查询在采样结果上 `ORDER BY id LIMIT 3`，取排序后的前 3 行。采样与 `LIMIT` 的区别是：`LIMIT` 取的是按顺序的前若干行，采样取的是随机行。
+
+连接两侧的表引用各自带采样，各自需要别名；采样结果再与另一张表连接：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT a.id, a.label FROM public.events a TABLESAMPLE SYSTEM (100 PERCENT) JOIN public.events b TABLESAMPLE SYSTEM (100 PERCENT) ON a.id = b.id ORDER BY a.id;
+```
+
+```text
+SET
+ id |  label
+----+---------
+  1 | alpha
+  2 | beta
+  3 | gamma
+  4 | delta
+  5 | epsilon
+(5 rows)
+```
+
+- 连接两侧都写 `TABLESAMPLE SYSTEM (100 PERCENT)` 时各自返回 5 行，按 `id` 连接得 5 行；`100 PERCENT` 只是对照，换其他百分比时两侧各自随机取行。
+- 连接里没有别名的表引用直接带 `TABLESAMPLE` 报 `42601`（`JOIN <表> TABLESAMPLE ...`），见第 9 节；两侧都写别名后可以各自采样。
+- 聚合与采样组合：`SELECT count(*) FROM ... TABLESAMPLE` 统计的是采样后的行数；要在采样上做分布估算，用 `RESERVOIR` 配合 `REPEATABLE` 让输入固定。
+
+## 8. 写法限制与位置要求
+
+`TABLESAMPLE` 是表引用的一部分，写法受位置约束：必须写在别名之前；每个表引用只能带一个采样；`LATERAL` 子查询与连接里不带别名的表引用不能带采样；子查询、视图与 CTE 上可以带。以下写法在实例上逐条实测：
+
+- 别名之前：`FROM public.events TABLESAMPLE SYSTEM (100 PERCENT) e` 合法；别名写在采样之前（`TABLESAMPLE SYSTEM (100 PERCENT) AS e` 或 `... AS e TABLESAMPLE ...`）报 `42601`。
+- 子查询、CTE、视图：`FROM (SELECT * FROM public.events) s TABLESAMPLE SYSTEM (100 PERCENT)`、`WITH s AS (SELECT * FROM public.events TABLESAMPLE SYSTEM (100 PERCENT)) SELECT count(*) FROM s` 与 `FROM public.events_view TABLESAMPLE ...` 实测都返回 5 行。
+- `LATERAL` 子查询：`FROM LATERAL (SELECT * FROM public.events) t TABLESAMPLE SYSTEM (100 PERCENT)` 报 `42601`。
+- 表函数：`FROM generate_series(1, 5) TABLESAMPLE SYSTEM (100 PERCENT)` 返回 5 行；`LATERAL` 表函数同样不能带采样（报 `42601`）。
+- 一个表引用带两个 `TABLESAMPLE` 报 `42601`。
+
+## 9. 计划里的采样
+
+采样的计划节点与写的方法对应：`SYSTEM` 与 `BERNOULLI` 生成 `StreamingSample` 节点，`RESERVOIR` 生成 `ReservoirSample` 节点；节点本身 `rows=0`，因为采样后的行数要到执行期才知道。普通表的采样由这个算子完成，扫描节点上的采样下推标志保持关闭（`EXPLAIN (FORMAT JSON)` 里对应的字段为 `false`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (100 PERCENT);
+EXPLAIN SELECT count(*) FROM public.hundred TABLESAMPLE RESERVOIR (10 ROWS);
+```
+
+```text
+SET
+  explain_key  |                     explain_value
+---------------+-------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1+
+               | └── StreamingSample_2, rows=0                        +
+               |     └── LanceTableScan_1, path=events.lance, rows=5  +
+               |
+(1 row)
+
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1 +
+               | └── ReservoirSample_2, rows=0                         +
+               |     └── LanceTableScan_1, path=hundred.lance, rows=100+
+               |
+(1 row)
+```
+
+- 第一条是 `SYSTEM (100 PERCENT)`，计划里是 `StreamingSample`，下面的扫描节点读 5 行；第二条是 `RESERVOIR (10 ROWS)`，计划里是 `ReservoirSample`，扫描 100 行后由它取 10 行。
+- 采样发生在扫描之上：扫描读到全部行，采样算子按方法与数量挑行。普通表默认带缓冲写入，此时采样不下推到扫描，`EXPLAIN (FORMAT JSON)` 里的采样下推字段为 `false`（字段含义见 [EXPLAIN 选项与输出格式](/sql-language/guides/explain-options-and-formats/)）；扫描层只在没有缓冲写入的表上做百分比 `SYSTEM` 采样下推。
+- 计划里的 `path=` 是表的相对数据集名（如 `events.lance`），不是部署路径；带采样时 `Estimated Cardinality` 是采样前的基数。
+
+`USING SAMPLE` 的节点与 `TABLESAMPLE` 相同；`USING SAMPLE n PERCENT` 与 `USING SAMPLE n ROWS` 分别落成 `StreamingSample` 与 `ReservoirSample`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT count(*) FROM public.hundred TABLESAMPLE BERNOULLI (10 PERCENT);
+EXPLAIN SELECT count(*) FROM public.hundred TABLESAMPLE RESERVOIR (10 PERCENT);
+EXPLAIN SELECT count(*) FROM public.hundred USING SAMPLE 10 ROWS;
+EXPLAIN SELECT count(*) FROM public.hundred USING SAMPLE 10 PERCENT;
+```
+
+```text
+SET
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1 +
+               | └── StreamingSample_2, rows=0                         +
+               |     └── LanceTableScan_1, path=hundred.lance, rows=100+
+               |
+(1 row)
+
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1 +
+               | └── ReservoirSample_2, rows=0                         +
+               |     └── LanceTableScan_1, path=hundred.lance, rows=100+
+               |
+(1 row)
+
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1 +
+               | └── ReservoirSample_2, rows=0                         +
+               |     └── LanceTableScan_1, path=hundred.lance, rows=100+
+               |
+(1 row)
+
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1 +
+               | └── StreamingSample_2, rows=0                         +
+               |     └── LanceTableScan_1, path=hundred.lance, rows=100+
+               |
+(1 row)
+```
+
+- `BERNOULLI (10 PERCENT)` 与 `USING SAMPLE 10 PERCENT` 都是 `StreamingSample`；`RESERVOIR (10 PERCENT)` 与 `USING SAMPLE 10 ROWS` 都是 `ReservoirSample`。
+- 两种写法计划节点相同，只是 `USING SAMPLE` 把数量写在前面、方法写在括号里。
+
+## 10. 错误分支
+
+采样写法的错误主要来自语法形状、取值与位置；用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。以下块逐条给出错误写法与返回码：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE;
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (101 PERCENT);
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (-1 PERCENT);
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (2 ROWS) REPEATABLE;
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (100 PERCENT) AS e;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+- `TABLESAMPLE` 没有数量或方法：`42601`。
+- 百分比超出 `0` 到 `100`（如 `101 PERCENT` 或 `-1 PERCENT`）：`42601`；别名写在 `TABLESAMPLE` 之前同样是 `42601`，正确写法是别名在采样之后。
+- 缺数字种子的 `REPEATABLE`、未知方法与非法百分比、`BERNOULLI` 带 `ROWS` 各自返回的码如下：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+SELECT count(*) FROM public.events TABLESAMPLE UNKNOWN (100 PERCENT);
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE BERNOULLI (2 ROWS);
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (100.5 PERCENT);
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (100 PERCENT) REPEATABLE ('x');
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+- 写未知方法（`UNKNOWN`）报 `0A000`；`BERNOULLI` 后面不能跟 `ROWS`（`BERNOULLI (2 ROWS)` 报 `42601`），按行数取行用 `SYSTEM (n ROWS)` 或 `RESERVOIR (n ROWS)`。
+- 小数百分比（`100.5 PERCENT`）与字符串种子（`REPEATABLE ('x')`）都是 `42601`；种子只接受数字字面量。
+
+## 11. 限制与注意事项
+
+| 限制 | 说明 |
+| --- | --- |
+| 结果是随机的 | 除 `100 PERCENT`、`0 PERCENT` 与 `REPEATABLE` 固定种子外，行数与取到哪些行每次都可能变；不要把采样结果写进固定断言 |
+| `SYSTEM` 粒度粗 | `SYSTEM` 按块抽样，百分比不等于行数占比：100 行表上 10% 可能返回 0 行或全部行 |
+| `BERNOULLI` 行数波动 | 逐行独立命中，行数在期望值附近波动；需要精确行数用 `RESERVOIR` |
+| `RESERVOIR` 精确取行 | 百分比按 `floor(行数 × 百分比)` 量化；`ROWS` 超过总行数返回全部行 |
+| 默认不下推 | 普通表默认带缓冲写入，采样由 `StreamingSample`/`ReservoirSample` 算子完成；扫描层只对无缓冲写入的表的 `SYSTEM` 百分比采样下推，采样下推标志为关闭 |
+| 位置与别名 | `TABLESAMPLE` 写在别名之前；每个表引用一个采样；`LATERAL` 子查询与表函数不能带采样 |
+| 不能替代 `LIMIT` | 采样取随机行、不保证顺序；要按顺序取前若干行用 `ORDER BY ... LIMIT` |
+| 写入与事务 | 采样是只读子句，不改变表数据；`TABLESAMPLE` 不能用在 `UPDATE`/`DELETE` 的目标表上 |
+
+## 12. 检查清单
+
+| 核对项 | 通过标准 |
+| --- | --- |
+| 抽样目的 | 试算或分布探查用 `RESERVOIR` 加 `REPEATABLE` 固定输入；抽检用 `BERNOULLI` |
+| 方法选择 | 要精确行数用 `RESERVOIR`；按概率逐行命中用 `BERNOULLI`；`SYSTEM` 只在明确接受块粒度时用 |
+| 数量单位 | `PERCENT` 与 `ROWS` 不混写；超过总行数的 `ROWS` 返回全部行 |
+| 固定结果 | 可复现的固定输出只用 `100 PERCENT`/`0 PERCENT` 或 `REPEATABLE (种子)` 并在正文说明种子 |
+| 过滤与截断 | 确认 `WHERE`/`LIMIT` 是在采样之后生效，不要把采样写成过滤 |
+| 计划核对 | `EXPLAIN` 里看到 `StreamingSample` 或 `ReservoirSample` 节点，采样在扫描之上 |
+| 错误分支 | `42601` 与 `0A000` 来自实际执行，用 `-- ERROR: <SQLSTATE>` 标注 |
+
+## 13. 相关
+
+- [查询语句](/sql-language/dml/select/)：`SELECT` 语法与 `USING SAMPLE` 项，查询子句的完整顺序。
+- [查询子句写法](/sql-language/guides/select-clause-forms/)：`ORDER BY`、`LIMIT`、`TABLESAMPLE` 等结果修饰子句的写法与顺序。
+- [进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)：`USING SAMPLE` 与 `GROUPING SETS`、`PIVOT` 等构造的组合。
+- [排序与分页](/sql-language/guides/sorting-and-pagination/)：`ORDER BY` 与 `LIMIT`/`OFFSET` 的确定性写法，与随机采样的区别。
+- [EXPLAIN 选项与输出格式](/sql-language/guides/explain-options-and-formats/)：`EXPLAIN (FORMAT JSON)` 的字段与采样下推字段的含义。
+- [缓冲写入与 MemWAL 实测](/sql-language/guides/buffered-writes-and-memwal/)：普通表的缓冲写入形态与它如何影响采样下推。
+- [数据库建库、位置、只读注册与生命周期实测](/sql-language/guides/databases-lifecycle/)：示例库的创建与清理。
+- [错误码](/appendixes/errors/)：`42601`、`0A000` 的触发条件与处理。

@@ -1,0 +1,586 @@
+---
+title: Architecture overview
+description: Hyleon component boundaries, request path, deployment modes and extension points.
+sidebar:
+  order: 2
+---
+
+Hyleon is an analytical PostgreSQL service for multimodal data. Clients connect with standard PostgreSQL drivers and send SQL; the service resolves objects, reads data, searches vectors and invokes models within one query. This page covers component boundaries, request path, deployment and capacity limits; other pages detail external behaviour.
+
+## Components
+
+| Component | Responsibility | Boundary |
+| --- | --- | --- |
+| SQL access and sessions | Connect, auth, session state, transactions, COPY transport and errors | Does not parse SQL semantics |
+| Service control and config | Startup, listen, config validation and graceful shutdown | Does not handle queries |
+| Statement processing | Parse, rewrite and bind; hand statements to execution | Does not handle storage or lifecycle state |
+| Execution layer | Plans, operators and parallelism; push filters and projections | Does not decide object existence |
+| Metadata store | Object identity, location, lifecycle state, indexes and statistics | Does not store table data |
+| Dataset storage | Read/write data files, indexes, compression and reclamation | Does not manage metadata store records |
+| Multimodal capabilities | SQL-callable image, video, perception, quality and model functions | Does not handle access or object management |
+| User functions | Declare, load and call C function libraries | Does not provide built-in business functions |
+
+Components cooperate only through interfaces: access does not read data directly, storage does not build SQL, and metadata store records is the shared source of truth.
+
+Request path:
+
+1. Client connects and authenticates, entering a session.
+2. Service identifies statement type: Hyleon extension statements are handled by Hyleon, standard SQL follows standard semantics.
+3. Some statements rewrite into system catalog queries during planning, such as listing shortcuts.
+4. Metadata store records resolves object identity and storage location, deciding which dataset to read/write.
+5. Data reads scan columns and row groups on demand; filters and projections push down where possible; model calls and retrieval stay in the same query.
+6. Rows, command tags or errors return over the connection with SQLSTATE.
+
+| Stage | Owning component | Observability |
+| --- | --- | --- |
+| Connect | Access layer | Auth, session params, connection limit |
+| Parse and bind | Statement processing | Object resolution, types, error code |
+| Plan | Execution layer | Access path, join order, pushdown |
+| Read | Data storage | Scanned rows, bytes read, delete markers |
+| Commit | Metadata store records + data storage | Data version and metadata store record update order |
+| Return | Access layer | Rows, command tags and errors |
+
+Diagnose any failing stage through its owning component's page instead of guessing across layers.
+
+## Example: the actual output of one request
+
+Walk the request path: prepare a demo catalog, create a table, write rows, query them, then confirm object state in the system catalog. Output captured with `psql -X -P pager=off` and trailing spaces stripped:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE IF NOT EXISTS public.events (
+  id BIGINT,
+  kind VARCHAR,
+  event_date DATE
+);
+INSERT INTO public.events VALUES
+  (1, 'login', DATE '2026-01-01'),
+  (2, 'logout', DATE '2026-01-02');
+SELECT id, kind FROM public.events ORDER BY id;
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ table       | public      | events      | live
+(1 row)
+```
+
+## Observed stage by stage (measured)
+
+Each of the six stages in the request path is visible from the client. The walkthrough below uses one `analytics` catalog and one `public.events` table, running stage by stage and showing only what that stage lets the client observe. Output was captured with `psql -X -P pager=off` and trailing spaces stripped; error blocks set `\set VERBOSITY sqlstate` so only SQLSTATE is printed. The section creates its own objects and can be rerun from the start.
+
+**1. Connection and session**
+
+Once the session is up, parameter status carries the deployment `server_version` and timezone; `USE` switches the session default catalog, and `search_path`, `current_database()` and `current_schema()` show where names currently resolve. First `USE hyleon` to leave the demo catalog (a session cannot drop the catalog it is in), rebuild a clean `analytics` catalog, then switch into it and check the session state:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SHOW server_version;
+SHOW timezone;
+SHOW search_path;
+SELECT current_database() AS db, current_schema() AS schema;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+    db     | schema
+-----------+--------
+ analytics | public
+(1 row)
+```
+
+- `server_version` is a deployment parameter, `16.0` by default and overridable through deployment config; the timezone defaults to `UTC`.
+- `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` return an `ok` result set (`(0 rows)`); each `USE` returns the command tag `SET`, and `SHOW` returns only a result table.
+- `USE hyleon` comes before dropping `analytics`: a session cannot drop its current catalog, which returns `42804`.
+- `search_path` takes the form `<catalog>.<schema>` and points at the session's own catalog after `USE`.
+
+**2. Resolving objects**
+
+After creating the table and writing rows, look at two kinds of catalog output: `DESCRIBE` reads the column names and types, and `pg_relations` reports object type, schema and `live` state. The `public.events` table used by the later stages is the object created here:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES
+  (1, 'login', DATE '2026-01-01'),
+  (2, 'logout', DATE '2026-01-02'),
+  (3, 'login', DATE '2026-01-03');
+DESCRIBE public.events;
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ event_date  | DATE        | YES  |     |         |
+(3 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | public      | public      | live
+ table       | public      | events      | live
+(2 rows)
+```
+
+- `CREATE TABLE` and `INSERT 0 3` are command tags; `INSERT` also returns a `Count` result table before its tag.
+- `DESCRIBE` reports `column_type` as the type name and `null` as `YES` when the column allows nulls; `pg_relations` has one row per object.
+- Object identity, location and state live only in metadata store records, while table data lives in datasets; that split decides where to look at each stage.
+
+**3. Errors at parse and bind time**
+
+A badly written query fails with a different SQLSTATE depending on the stage: syntax errors at parse time, table, column and function names at bind time. Run four failing statements in a row and read each SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT * FORM public.events;
+-- ERROR: 42P01
+SELECT * FROM public.missing_events;
+-- ERROR: 42703
+SELECT missing_col FROM public.events;
+-- ERROR: 42883
+SELECT missing_fn(1);
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42P01
+ERROR:  42703
+ERROR:  42883
+```
+
+- `42601` is a syntax error and never reaches object resolution; `42P01`, `42703` and `42883` mean the table, column or function is missing.
+- Clients use the SQLSTATE to locate the stage: for a `42` error naming an object, check the object state in `pg_relations` and its spelling first instead of guessing across layers.
+- The session keeps working after an error, and a failed statement leaves object state unchanged.
+
+**4. Commit stage: object state**
+
+`DROP TABLE` only flips object state to `dropped`, and `RESTORE TABLE` flips it back to `live`; neither copies data, and both touch only the metadata store row. Query `pg_relations` right after the drop, then restore and check the row count:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+RESTORE TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+DROP TABLE
+ object_type | object_name |  state
+-------------+-------------+---------
+ table       | events      | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ table       | events      | live
+(1 row)
+
+ rows
+------
+    3
+(1 row)
+```
+
+- After `DROP TABLE` the state is `dropped`; `RESTORE TABLE` returns an `ok` result set and puts the state back to `live`. The data version survives and `count(*)` is still 3.
+- A `dropped` tombstone still holds the name: a plain `CREATE TABLE` against it fails with `42P07`. To free the name, `PURGE` or `RESTORE` first; see [Storage and lifecycle](/en/tutorial/lifecycle/).
+- Catalog-level lifecycle statements cannot run in explicit transactions: executing `DROP DATABASE`, `RESTORE` or `PURGE` inside `BEGIN` returns `0A000`; table DDL commits or rolls back with the transaction.
+
+**5. Commit stage: data versions and visibility**
+
+DML produces a new data version at commit. An explicit transaction takes a fixed snapshot when its first statement runs, and queries inside it read the committed version in that snapshot plus the transaction's own changes: rows written in the transaction are invisible to other sessions until `COMMIT`, while the writing session already reads them inside the transaction, and they become visible to other sessions after it; `ROLLBACK` leaves no rows behind:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (4, 'signup', DATE '2026-01-04');
+SELECT count(*) AS in_tx FROM public.events;
+COMMIT;
+SELECT count(*) AS after_commit FROM public.events;
+BEGIN;
+INSERT INTO public.events VALUES (5, 'signup', DATE '2026-01-05');
+ROLLBACK;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ in_tx
+-------
+     4
+(1 row)
+
+COMMIT
+ after_commit
+--------------
+            4
+(1 row)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+  3 | login
+  4 | signup
+(4 rows)
+```
+
+- The `Count` result table before `INSERT` reports the rows affected by that statement, produced on the write path; whether a query sees the new rows depends on commit.
+- `in_tx` is 4 (the writing session already reads the row it just wrote inside the transaction) and `after_commit` is 4 too; a rolled-back write leaves no trace and the row count stays 4.
+- Other sessions only see committed versions; tables written in one transaction commit or roll back together. See [Transactions and write semantics](/en/sql-language/guides/transactions/).
+
+**6. Read-only boundaries and failed transactions**
+
+A write to a read-only catalog is rejected before the statement executes (`25006`). Next, database-level DDL inside an explicit transaction is rejected (`0A000`) and puts the transaction into a failed state where later statements return `25P02` until `ROLLBACK`. Table, schema, index and column DDL commits or rolls back with the transaction:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.public.events (id BIGINT);
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE tx_events_db LOCATION '/tmp/hyleon-example/tx_events_db';
+-- ERROR: 25P02
+SELECT 1 AS after_ddl;
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+ERROR:  25006
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+ rows
+------
+    4
+(1 row)
+```
+
+- `CREATE TABLE hyleon_ro.public.events` returns `25006`: the read-only catalog refuses writes; writing needs a writable catalog.
+- `CREATE DATABASE tx_events_db` returns `0A000` inside an explicit transaction; once the transaction has failed, `SELECT 1` also returns `25P02` even though the statement itself is fine.
+- `ROLLBACK` makes the session usable again; the rollback leaves the committed row count in `public.events` unchanged.
+
+## State ownership
+
+- `hyleon-server` is a single-process service listening on the PostgreSQL port with connections and sessions in-process; one process mounts multiple catalogs: those it manages and read-only catalogs pointing elsewhere.
+- Embedded use loads the same runtime in-process without network or a server; release artifacts, checksums and rollback are in [Versions and release notes](/en/appendixes/release-notes/).
+
+| Form | Capacity focus | Notes |
+| --- | --- | --- |
+| Standalone local | Local disk and memory | Metadata and data on one machine; back up together |
+| Shared metadata store | Metadata database connections and capacity | Retry concurrent DDL conflicts on `40001` |
+| Read-only sharing | Replica capacity and query concurrency | Writes rejected ( `25006` ); size by reads |
+| Remote dataset service | Service capability and network | Degrades to read-only when unreachable |
+| Directory mount | Directory scale and layout | No metadata store rows; limited object operations |
+
+| Data | Location |
+| --- | --- |
+| Object identity, location, lifecycle state, indexes and statistics | Metadata store records |
+| Table data and index files | Dataset storage |
+| Session settings and temp files | Service process |
+
+Table data always lives in datasets; metadata store records only record where a table is. Moving an object location (`SET SCHEMA`, `SET LOCATION`) changes only metadata store rows, copies no data, and physical cleanup must be explicit.
+
+| State | Where | How it changes |
+| --- | --- | --- |
+| Object identity, location and lifecycle | Metadata store records | DDL writes metadata store rows; state moves among live/dropped/purged |
+| Data versions, files and indexes | Dataset prefix | Version-writing statements commit new versions; maintenance reorganizes and reclaims |
+| Statistics summary | Metadata store row | `ANALYZE TABLE` writes one summary row for the current version |
+| Transactions and session settings | Session | `BEGIN`/`COMMIT`/`ROLLBACK` and `SET` change session state |
+| Space figures | Computed at query time | Space functions compute from dataset metadata, not stored |
+
+State ownership sets the troubleshooting entry: object issues query the system catalogs and the metadata store, data and space issues inspect dataset prefixes and space functions, session issues inspect transaction state and settings.
+
+## Capacity planning
+
+| Need | Extension point | Notes |
+| --- | --- | --- |
+| Add a statement | SQL statement processing | Provided as SQL; clients need no new protocol |
+| Add a function | User functions | C library declared then called like normal functions |
+| Add a data-read source | Data storage | New locations or formats plug into the read path |
+| Add multimodal computation | Multimodal capabilities | Image, video and model functions run with queries |
+| Change metadata backend | Metadata store records | Shared deployments use database backend; standalone stays local |
+
+| Operation | Mechanism | Components and risks |
+| --- | --- | --- |
+| Health checks and object state | system catalog and space functions | Access layer/session; probes and object state |
+| Backup and restore | Back up metadata store data and dataset prefixes separately; verify state after restore | Metadata store records + data storage; paths and consistency |
+| Maintenance window | Maintenance statements scheduled externally; no background tasks | Data storage; retention sets and reclamation |
+| Config change and restart | Service control and config | Restart window and validation failures |
+| Add read-only catalog | Metadata store records | Wrong location or permissions |
+| Scale storage | Data storage | Path migration and backup consistency |
+| Tune connection pools | Access layer/session | Connection limit and queueing |
+| Upgrade and rollback | Immutable artifact promotion and rollback; recheck health after upgrade | All components; compatibility and rollback target |
+
+| Resource | Config keys | Planning notes |
+| --- | --- | --- |
+| CPU parallelism | `threads`, `async_threads` | Query concurrency and per-query parallelism share cores; estimate by peak concurrency |
+| Memory | `memory_limit` | Cap for sort, hash and aggregate; leave headroom under concurrency |
+| Temp space | `temp_directory`, `max_temp_directory_size` | Spill directory and cap; full temp space fails queries |
+| Connections | `max_connections` | Total pools below limit with operations headroom |
+| Storage | Database locations and dataset prefixes | Estimate capacity, growth and retention together |
+| Metadata | metadata backend and path | Database backend for shared deployments; mind connections and backups |
+
+Estimate peak demand from concurrency and per-query resources, cap by deployment limits, then add headroom; verify each resource on real data volume:
+
+| Check | Inspection | If failing |
+| --- | --- | --- |
+| Config source | Minimal config works; sensitive values injected by deployment | Complete deployment config |
+| Connection limit | Total pools below `max_connections` | Shrink pools or scale |
+| CPU | Peak concurrency × per-query parallelism ≤ core headroom | Lower concurrency or add machines |
+| Memory and threads | Sort/hash peaks within `memory_limit`; `threads` sized by peaks | Lower concurrency, add memory or tune threads |
+| Temp space | Directory exists, enough capacity, absolute path | Add capacity or change query |
+| Database location | Writable; capacity matches retention | Adjust location or retention |
+| Metadata backend | Local file standalone; database backend shared with verified connectivity | Check database backend |
+| Read-only copies | Read-only registration done; write paths not targeting copies | Re-register and verify write paths |
+| Probes | Startup and readiness probes pass | Fix config or network policy |
+| Backups | Metadata store and datasets both backed up and drilled | Add backups and drills |
+| Monitoring | Error rate, latency, space and connections observable | Add metrics and alerts |
+
+Capacity Q&A: add machines or memory depending on whether parallelism or spill is the bottleneck (spill favors memory or query changes); size temp space by largest sort/hash spill with headroom; connections are limited by `max_connections` and memory; size read-only replicas by their specs and query complexity, not primary capacity; estimate storage growth as write volume × retained versions + indexes and temp files.
+
+Scale-up and scale-down order: identify bottleneck (connections, CPU, memory, temp space or storage); change only the bottleneck's config or machines, not multiple variables at once; rerun the same query set after scaling up; confirm watermarks and queueing before scaling down; record config, data volume and observations per change.
+
+## Failure domains
+
+| Failure | Affected component | Look first |
+| --- | --- | --- |
+| Connection refused | Access layer/session | Probes, auth config, network policy |
+| Object error in query | Metadata store records | system catalog and object state |
+| Slow query | Execution layer and data reads | Plans, statistics and pushdown |
+| Write failure | Data storage | Location permissions, capacity and constraints |
+| Space not reclaimed | Data storage and maintenance | Retention sets and reclamation statements |
+| Extension call failure | Multimodal and user functions | Library path, signature and arguments |
+
+Failure domains tell which layer to fix first: access layer changes config, object state issues change metadata store records, execution inspects plans, storage inspects capacity and permissions. The architecture page covers boundaries only; specific behaviour lives in each chapter, and capacity figures must be measured rather than copied.
+
+## Deployment shapes
+
+| Shape | Metadata and data | Capacity focus | Backup |
+| --- | --- | --- | --- |
+| Local single machine | Metadata and data on one host | Local disk, memory and temporary directory | Back up metadata and datasets together |
+| Shared metadata store | Metadata database and remote datasets | Metadata connections, concurrent DDL and capacity | Back up metadata database and datasets separately |
+| Read-only sharing | Read-only replicas and remote datasets | Read concurrency, network and caches | Back up at source; replicas need no separate write backup |
+| Remote dataset service | Service and network | Service capabilities, latency and network | Remote backup policy |
+| Directory mount | Directory and file layout | Directory scale and file layout | Back up with the directory storage |
+
+- Manage metadata and data separately: moving object locations does not copy data, so confirm metadata state before cleaning datasets.
+- Read-only instances reject writes, DDL and maintenance with 25006; size capacity for reads.
+- Degrade per deployment policy when remote services are unreachable; record endpoints, latency and SQLSTATE.
+
+## Request-path observation
+
+| Stage | Observation | Common anomalies |
+| --- | --- | --- |
+| Connect | Client errors, session parameters | Auth failures, missing database, network timeout |
+| Parse and bind | SQLSTATE, statement and object names | 42601, 42P01, 42703, 42883 |
+| Plan | EXPLAIN and estimated rows | Stale statistics, missing pushdown |
+| Read | EXPLAIN ANALYZE, scanned rows | Large scans, inactive filters |
+| Commit | Object state, data version | Concurrency conflicts, read-only refusal |
+| Return | Rows, command tags, errors | Cancellation, protocol errors, encoding issues |
+
+- Locate the owning component by stage instead of guessing across layers.
+- Record SQLSTATE, objects, data version and time.
+- Change one variable at a time and retest.
+
+## Capacity planning template
+
+| Item | Estimation | Record |
+| --- | --- | --- |
+| Connections | Sum of all application pool limits plus operations headroom | Compare with max_connections |
+| Memory | Concurrent queries × per-query memory limit | Peak and headroom |
+| Temporary space | Spill from sorting, hashing and aggregation | Temporary directory headroom |
+| Data capacity | Current-version references + retained old versions + indexes | Three space measures |
+| Network | Scanned bytes and transferred results | Remote latency and bandwidth |
+| Maintenance window | Compaction, reclamation, index maintenance and statistics timing | Window length and overlap |
+| Backup | Full size × retention copies + increments | Storage headroom |
+
+- Size capacity at peak with headroom for maintenance and failure recovery.
+- Estimate metadata and data separately.
+- Update capacity baselines after every change.
+
+## Failure troubleshooting
+
+| Failure | Impact | Judgement | Handling |
+| --- | --- | --- | --- |
+| Server process exits | All sessions on this instance | Probes fail, logs stop | Restart and check startup logs and storage |
+| Metadata service unavailable | Object resolution and DDL | Metadata service connection fails | Restore metadata service and verify state |
+| Dataset storage unavailable | Reads and writes | 58030, 58P01 | Restore storage or credentials |
+| Read-only replica fails | Read-only requests | Connection failures or unexpected 25006 | Switch read-only entry point |
+| Network partition | Remote data and clients | Timeouts and disconnects | Check network and endpoints |
+| Temporary space exhausted | Aggregation and sorting | Temporary directory write failures | Clean or expand temporary directory |
+| Connection limit reached | New connections | 53300 | Shrink pools, release idle connections or scale |
+
+- Determine whether the fault is instance, metadata, dataset or network first.
+- Handle read-only failures separately from writable failures.
+- Record fault timeline, impact and recovery actions.
+
+## Change impact
+
+| Change | Impact | Verification |
+| --- | --- | --- |
+| Deployment configuration | Startup, auth, connections | Check configuration and sessions after restart |
+| Database locations | Object resolution and read/write | Check pg_relations and locations |
+| Table structure | Client types and queries | Reread system catalogs and rerun queries |
+| New index | Plans and write cost | Check SHOW INDEXES and EXPLAIN |
+| Retention policy | Old version visibility and space | Check three space measures |
+| Server upgrade | Protocol, behaviour and artefacts | Verify against upgrade checklist |
+| Extensions and libraries | Function availability | Test calls and check versions |
+
+## Checklist
+
+- Deployment shape, metadata and data locations confirmed.
+- Connections, memory, temporary space and capacity headroom confirmed.
+- Object states and data versions checked.
+- Problem component located by request stage.
+- SQLSTATE, objects and time recorded.
+- Failure domains and recovery actions verified.
+- Capacity baselines and operations records updated.
+- Related links and page division consistent.
+
+
+## Architecture checks
+
+| Check | Pass criteria |
+| --- | --- |
+| Component boundaries | Responsibilities and boundaries clear per component |
+| State ownership | Metadata, data and sessions separated |
+| Request stages | Owning component identified by stage |
+| Deployment shape | Capacity and backup methods match |
+| Capacity baselines | Connections, memory, temporary space and data recorded |
+| Failure domains | Instance, metadata, dataset and network distinguished |
+| Change impact | Objects and queries verified after changes |
+| Observation points | Know how to use EXPLAIN, system catalogs and logs |
+
+## Operations record
+
+| Field | Content |
+| --- | --- |
+| Time and version | Event time and server version |
+| Deployment shape | Metadata and data locations |
+| Stage | Request stage and owning component |
+| State | Object state and data version |
+| Capacity | Connections, memory and space measures |
+| Exceptions | SQLSTATE and handling actions |
+| Conclusion | Fixes and retest results |
+
+- Records keep version, objects and reproduction details.
+- Never record passwords or full connection strings.
+- Update capacity baselines after changes.
+- Use the checklist together with operations records.
+
+
+## Related
+
+- [Metadata store and catalogs](/en/internals/metadata/)
+- [Query execution](/en/internals/execution-and-pushdown/)
+- [Connections and authentication](/en/internals/wire-layer/)
+- [system catalog](/en/internals/system-catalogs/)
+- [Deployment parameters and defaults](/en/administration/configuration/)
+- [Versions and rollback](/en/administration/upgrades/)
+- [Troubleshooting runbook](/en/administration/troubleshooting-runbook/)
+- [Monitoring](/en/administration/monitoring/)

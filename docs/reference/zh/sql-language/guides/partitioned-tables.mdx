@@ -1,0 +1,504 @@
+---
+title: 分区表与分区叶完整指南
+description: 用 PARTITIONED BY 建分区表、用 ALTER TABLE ... ADD PARTITION 添加分区叶，读计划里的分区字段，厘清分区叶存在时的读写边界，以及建表 WITH 选项与 SORTED BY 的当前实测行为。
+sidebar:
+  order: 27
+---
+
+## 本页范围
+
+本页覆盖 Hyleon 的分区表能力：`CREATE TABLE ... PARTITIONED BY (<整数列>)` 声明分区键、`ALTER TABLE ... ADD PARTITION ... VALUES FROM (...) TO (...)` 把一个整数区间登记成一张分区叶，以及查询计划里出现的分区字段。`PARTITIONED BY` 只对 Hyleon 数据集格式生效；分区是布局选项，不改变查询语义。每节给出实测输出与当前版本边界：分区叶的读写路径在这个版本里只完成了一部分，正文按实际执行结果记录，不替它补全语义。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；`MetricsJSON`、dataset 版本与文件字节随数据、实例与执行次数变化。
+
+- 建表语法与参数：[CREATE TABLE](/sql-language/ddl/create-table/)。
+- `ALTER TABLE` 自有分支：[ALTER TABLE](/sql-language/ddl/alter-table/)。
+- 建模视角的分区与布局：[数据建模](/sql-language/data-modeling/)。
+- 元数据与片段记录：[元数据存储与 catalog](/internals/metadata/)、[数据写入与片段缓存](/internals/writes-and-fragments/)。
+
+## 概念
+
+| 名称 | 是什么 | 记录在哪里 |
+| --- | --- | --- |
+| 分区键 | 建表时用 `PARTITIONED BY (<列>)` 声明的整数列；一张表只能有一个分区列 | 表定义；`SHOW CREATE TABLE` 不显示分区子句 |
+| 分区 | `ADD PARTITION` 登记的整数区间 `[lower, upper)`，带区间名与一张隐藏分区叶数据集 | 元数据存储记录；SQL 没有暴露查询它的系统视图 |
+| 分区叶 | 一张独立数据集，落在 `<表数据集>/__partitions/<区间名>`，列结构与主表一致 | 服务器端目录；计划里显示为 `path=<区间名>` |
+
+- 分区键必须写成一个列引用；只支持整数列，且只能写一个分区列。违反这几条在建表阶段就被拒绝，见下一节。
+- 分区叶由 `ADD PARTITION` 创建，是空数据集；区间互不重叠、`lower < upper`。
+- 查询计划里，分区表上的扫描节点带 `Partition Column`，分区叶存在时还带 `Partition Selected`、`Partition Pruned` 与 `Partition Pruning`。
+
+## 准备示例库
+
+本页全部示例共用同一个 `analytics` 库。先清理同名库再新建，下面的对象都在这个库里创建：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+```
+
+- `DROP DATABASE IF EXISTS` 与 `PURGE DATABASE IF EXISTS` 对不存在的库也返回 `ok` 结果集。
+- `CREATE DATABASE ... LOCATION` 返回 `ok` 结果集；`USE analytics` 把会话默认 catalog 切到 `analytics` 并输出 `SET`。
+- 清理前先确认没有其他会话依赖同名对象。
+
+## 分区键约束
+
+分区键的校验在编译阶段完成，四条错误各有固定 SQLSTATE，错误消息原文只作参考：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+CREATE TABLE public.bad_type (id BIGINT, label VARCHAR) PARTITIONED BY (label);
+-- ERROR: 0A000
+CREATE TABLE public.bad_two (id BIGINT, d1 BIGINT, d2 BIGINT) PARTITIONED BY (d1, d2);
+-- ERROR: 22P02
+CREATE TABLE public.bad_expr (id BIGINT) PARTITIONED BY (id + 1);
+-- ERROR: 42804
+CREATE TABLE public.bad_missing (id BIGINT) PARTITIONED BY (nope);
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  22P02
+ERROR:  42804
+```
+
+| 写法 | SQLSTATE | 原因 | 处理 |
+| --- | --- | --- | --- |
+| `PARTITIONED BY (name)`，列是 `VARCHAR` | `0A000` | 只支持整数列：`only integral columns are supported as RANGE partition keys` | 换整数列作为分区键 |
+| `PARTITIONED BY (d1, d2)` | `0A000` | 只支持单个分区列：`only one partition column is supported for RANGE partitioned tables` | 选一列；另一列用作普通过滤列 |
+| `PARTITIONED BY (id + 1)` | `22P02` | 分区键必须是列引用：`partition key must be a column reference` | 直接写列名 |
+| `PARTITIONED BY (nope)` | `42804` | 分区列不存在：`partition key column does not exist` | 核对列名 |
+| `PARTITIONED BY (id)` 且列是 `BIGINT` 等整数类型 | — | 合法 | 继续建表 |
+
+## 建分区表
+
+按整数列 `event_id` 分区建表并写入两行。此时还没有任何分区叶，读写与普通表完全一致；计划里的 `Partition Column` 显示分区键，`Partition Selected` 为 0、`Partition Pruning` 为 `full-scan`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events_part (event_id BIGINT, payload VARCHAR) PARTITIONED BY (event_id);
+INSERT INTO public.events_part VALUES (50, 'a'), (150, 'b');
+SELECT event_id, payload FROM public.events_part ORDER BY event_id;
+EXPLAIN SELECT event_id FROM public.events_part WHERE event_id = 150;
+SELECT object_name, location FROM pg_catalog.pg_relations WHERE object_name = 'events_part';
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ event_id | payload
+----------+---------
+       50 | a
+      150 | b
+(2 rows)
+
+  explain_key  |                                                                                explain_value
+---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events_part.lance, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=0, Partition Pruned=0, Filters=(event_id = 150), rows=1+
+               |
+(1 row)
+
+ object_name |                    location
+-------------+------------------------------------------------
+ events_part | /tmp/hyleon-example/analytics/events_part.lance
+(1 row)
+```
+
+- 没有分区叶时 `Partition Selected=0`：扫描读的是表数据集本身，`Filters=(event_id = 150)` 在扫描节点上做过滤，结果与普通表相同。
+- `pg_relations` 的 `location` 是表数据集目录；分区叶之后建在这个目录的 `__partitions/` 下。
+- `SHOW CREATE TABLE` 只返回列定义与索引，不显示 `PARTITIONED BY`；分区信息以数据字典与计划为准。
+
+## 添加分区叶
+
+`ALTER TABLE ... ADD PARTITION` 把一个整数区间登记为一个分区叶并创建对应数据集。区间名是一个标识符，区间用 `VALUES FROM (<整数>) TO (<整数>)` 给出，语句返回一行 `ok` 结果集：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events_part ADD PARTITION p_0_100 VALUES FROM (0) TO (100);
+ALTER TABLE public.events_part ADD PARTITION p_100_200 VALUES FROM (100) TO (200);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 语法是 `ALTER TABLE <table> ADD PARTITION <name> VALUES FROM (<lower>) TO (<upper>)`；`lower` 与 `upper` 必须是不越界为 BIGINT 的整数常量。
+- 每个分区叶是一张空数据集，路径为 `<表数据集>/__partitions/<区间名>`；名字不能含 `/` 或 `\`，也不能是 `.` 或 `..`。
+- 区间是范围 `[lower, upper)`，多个分区叶不能重叠；`DROP PARTITION` 不是合法语句。
+- 分区叶创建后，查询计划里出现候选叶集合（`Partition Selected`）；当前版本的 `Partition Pruning` 仍是 `full-scan`，过滤条件不会裁掉候选叶。分区叶的元数据没有暴露为 SQL 可查的系统视图。
+
+## 区间与名字的错误
+
+在另一张空分区表上逐个触发 `ADD PARTITION` 的错误分支：区间上下界写反、同名分区重复添加、区间重叠、以及不存在的 `DROP PARTITION`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.ev_range;
+PURGE TABLE IF EXISTS public.ev_range;
+CREATE TABLE public.ev_range (event_id BIGINT, payload VARCHAR) PARTITIONED BY (event_id);
+-- ERROR: XX000
+ALTER TABLE public.ev_range ADD PARTITION p_bad VALUES FROM (500) TO (400);
+ALTER TABLE public.ev_range ADD PARTITION p_x VALUES FROM (0) TO (100);
+-- ERROR: 58030
+ALTER TABLE public.ev_range ADD PARTITION p_x VALUES FROM (0) TO (100);
+-- ERROR: XX000
+ALTER TABLE public.ev_range ADD PARTITION p_y VALUES FROM (50) TO (150);
+-- ERROR: 42601
+ALTER TABLE public.ev_range DROP PARTITION p_x;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  XX000
+ ok
+----
+(0 rows)
+
+ERROR:  58030
+ERROR:  XX000
+ERROR:  42601
+```
+
+| 写法 | SQLSTATE | 服务端消息要点 | 处理 |
+| --- | --- | --- | --- |
+| `FROM (500) TO (400)` | `XX000` | `partition lower bound must be less than upper bound` | 保证下界小于上界 |
+| 同名分区再添加 | `58030` | `failed to create hidden partition dataset`，`Dataset already exists` | 换区间名，或不要重复添加 |
+| 与已有分区重叠 | `XX000` | `partition bounds overlap an ACTIVE partition` | 调整区间使互不相交 |
+| `DROP PARTITION` | `42601` | 解析错误 | 当前版本不提供删除分区叶的语句 |
+
+- 上表两条 `XX000` 是服务端返回的通用内部错误码，消息文本来自服务端；脚本不要按具体消息匹配，按 SQLSTATE 处理。
+- 同名分区在数据集目录层冲突（目录已存在）时报 `58030`；先加的分区仍然有效。
+- 分区名含 `/`、`\`、`.` 或 `..` 会被拒绝；在写脚本时只用字母、数字与下划线的短名。
+
+## 分区叶存在时的读取
+
+分区叶存在后，表上的扫描改为读取分区叶，而不是表数据集。计划里的 `path` 是第一个候选分区叶的名字，`Partition Selected` 是选中的分区叶数，`Partition Pruned` 是被裁掉的数量；不带过滤条件查询时两者都计入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) FROM public.events_part;
+EXPLAIN SELECT event_id FROM public.events_part WHERE event_id = 150;
+EXPLAIN SELECT event_id FROM public.events_part;
+```
+
+```text
+SET
+ count_star()
+--------------
+            0
+(1 row)
+
+  explain_key  |                                                                           explain_value
+---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=p_0_100, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=2, Partition Pruned=0, Filters=(event_id = 150), rows=0+
+               |
+(1 row)
+
+  explain_key  |                                                              explain_value
+---------------+------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=p_0_100, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=2, Partition Pruned=0, rows=0+
+               |
+(1 row)
+```
+
+- 添加分区叶之前写入的两行在表上查不到了（`count_star()` 为 0）：扫描换成读分区叶，而分区叶是空的；表数据集仍在，数据没有丢。
+- 计划里 `Partition Selected=2` 表示两个分区叶都进入候选，`Partition Pruned=0` 表示没有裁掉；`Partition Pruning=full-scan` 表示本次按全量候选扫描。
+- 即使过滤条件只落在分区列上（`event_id = 150`），当前版本也还是 `full-scan`：不要把谓词裁剪当成本版本的承诺；判断读了多少看实际行数与 `Partition Selected`。
+- `Partition Selected`、`Partition Pruned` 是计划里的诊断字段，不是查询结果列；普通查询结果只返回表定义中的列。
+
+## 分区叶存在时的写入边界
+
+分区叶存在时，写入仍然落在表数据集上，而读取读的是分区叶。写入返回成功并推进表数据版本，但分区叶没有行，所以写进去的行在表上查不到；`UPDATE` 与 `DELETE` 同样作用在表数据集上：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events_part VALUES (60, 'c');
+SELECT count(*) FROM public.events_part;
+SELECT fragments, disk_bytes, dataset_version FROM pg_catalog.pg_class WHERE relname = 'events_part';
+SELECT count(*) FROM public.events_part WHERE event_id = 60;
+UPDATE public.events_part SET payload = 'z' WHERE event_id = 60;
+DELETE FROM public.events_part WHERE event_id = 60;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ count_star()
+--------------
+            0
+(1 row)
+
+ fragments | disk_bytes |      dataset_version
+-----------+------------+----------------------------
+         2 |       1070 | lance-version:000000000003
+(1 row)
+
+ count_star()
+--------------
+            0
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+- `INSERT` 返回 `Count` 与 `INSERT 0 1`；`pg_class` 的 `fragments` 与 `dataset_version` 显示表数据集被写入并推进，但表上的 `SELECT` 只读分区叶，所以 `count_star()` 为 0。
+- `UPDATE`、`DELETE` 影响的是表数据集中的行，返回 `UPDATE 1`、`DELETE 1`；表上查询同样看不到它们。
+- 在当前版本里，分区叶的写入路由还没有接通：不要用 `PARTITIONED BY` 加 `ADD PARTITION` 作为线上写入方案；分区表在写入路由可用前只适合演示分区计划字段与元数据行为。
+- 分区叶的数据集无法由 SQL 直接写入；需要分区叶里有数据时，当前版本没有受支持的途径。
+
+## 分区表的维护与清理
+
+`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE` 对分区表作用在表数据集上，`Target` 指向表数据集目录；分区叶不在这些语句的范围内。清理分两步：`DROP TABLE` 把表标成 `dropped`，`RESTORE TABLE` 取回；要彻底删除再执行 `PURGE TABLE`。下面在一张独立的分区表 `events_maint` 上走一遍：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_maint;
+PURGE TABLE IF EXISTS public.events_maint;
+CREATE TABLE public.events_maint (event_id BIGINT, payload VARCHAR) PARTITIONED BY (event_id);
+ALTER TABLE public.events_maint ADD PARTITION p_0_100 VALUES FROM (0) TO (100);
+INSERT INTO public.events_maint VALUES (60, 'c');
+OPTIMIZE TABLE public.events_maint;
+VACUUM TABLE public.events_maint;
+ANALYZE TABLE public.events_maint;
+DROP TABLE public.events_maint;
+RESTORE TABLE public.events_maint;
+SELECT count(*) FROM public.events_maint;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ ok
+----
+(0 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                     Target                      |                                              MetricsJSON
+-----------+-------------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events_maint.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                     Target                      |              MetricsJSON
+-----------+-------------------------------------------------+----------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events_maint.lance | {"bytes_removed":410,"old_versions":1}
+(1 row)
+
+  catalog  | schema |    table     | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------------+-----------+----------------+------------+----------------------------
+ analytics | public | events_maint |         1 |              1 |       1373 | lance-version:000000000002
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- `OPTIMIZE` 与 `VACUUM` 的 `Target` 是表数据集目录；`MetricsJSON` 字段随写入历史变化，示例值只表示结构。
+- `ANALYZE TABLE` 的 `row_count` 统计的是表数据集的活跃行数（示例为 1，即写入表数据集的那一行）；表上查询读分区叶，两者不一致是当前版本写入边界的结果。
+- `DROP TABLE` 只把表标成 `dropped`，`RESTORE TABLE` 取回表与分区记录；恢复后 `count_star()` 仍为 0（分区叶仍是空数据集）。
+- 需要确认对象状态时查 `pg_catalog.pg_relations` 的 `state`；分区叶的清理随表数据集目录走，`PURGE TABLE` 之后分区记录一起删除。
+
+## 建表 WITH 选项
+
+`CREATE TABLE ... WITH (...)` 对 Hyleon 数据集格式只接受两个选项：`location` 指定数据集目录，`data_storage_version` 指定数据集版本。其他键被拒绝：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.ev_loc;
+PURGE TABLE IF EXISTS public.ev_loc;
+CREATE TABLE public.ev_loc (id BIGINT, label VARCHAR) WITH (location = '/tmp/hyleon-example/analytics/ev_loc_custom');
+SELECT object_name, location FROM pg_catalog.pg_relations WHERE object_name = 'ev_loc';
+DROP TABLE IF EXISTS public.ev_ver;
+PURGE TABLE IF EXISTS public.ev_ver;
+CREATE TABLE public.ev_ver (id BIGINT) WITH (data_storage_version = 'v2_0');
+-- ERROR: 58030
+CREATE TABLE public.ev_ver_bad (id BIGINT) WITH (data_storage_version = 'v9');
+-- ERROR: 42P01
+CREATE TABLE public.ev_badopt (id BIGINT) WITH (unknown = 1);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ object_name |                  location
+-------------+--------------------------------------------
+ ev_loc      | /tmp/hyleon-example/analytics/ev_loc_custom
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  58030
+ERROR:  42P01
+```
+
+| 写法 | SQLSTATE | 服务端消息要点 | 处理 |
+| --- | --- | --- | --- |
+| `WITH (location = '<绝对路径或相对路径>')` | — | 路径按数据库位置解析，记录在 `pg_relations.location` | 相对路径按数据库位置解析 |
+| `WITH (data_storage_version = 'v2_0')` | — | 接受 `v2_0`、`v2.0`、`2_0` 等写法 | 省略时用默认版本 |
+| `WITH (data_storage_version = 'v9')` | `58030` | 未知的数据集版本 | 用受支持的版本或省略 |
+| `WITH (unknown = 1)` | `42P01` | `Only data_storage_version and location are supported in WITH clause` | 只用这两个键 |
+| `WITH (location = ...) PARTITIONED BY (...)` | — | 两个选项可以同时写，顺序是 `PARTITIONED BY` 在前、`WITH` 在后 | 按 `CREATE TABLE` 语法顺序写 |
+
+- `WITH (location = ...)` 与 `CREATE TABLE ... LOCATION '<uri>'` 的册登记语义相同；完整对照见 [CREATE TABLE ... LOCATION](/sql-language/ddl/create-table-location/)。
+- 选项名不区分大小写（`LOCATION` 与 `location` 等价），未知键直接报错；不要依赖“忽略未知选项”。
+- 相对 `location` 按数据库位置解析，建议在示例与脚本里写绝对路径。
+
+## SORTED BY 的当前行为
+
+`CREATE TABLE` 语法接受 `SORTED BY (<列>)`，但当前版本对 catalog 表一律拒绝：建表报 `42P01`，`CREATE TABLE AS` 末尾写 `SORTED BY` 是语法错误 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+CREATE TABLE public.ev_sort (id BIGINT, ts BIGINT) SORTED BY (ts);
+-- ERROR: 42601
+CREATE TABLE public.ev_sort2 AS SELECT 1 AS id SORTED BY (id);
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42601
+```
+
+- `CREATE TABLE ... SORTED BY (...)` 的 SQLSTATE 是 `42P01`，消息说明 catalog 表不支持 `SORTED BY`；不要按消息原文判断，按 SQLSTATE 处理。
+- `CREATE TABLE ... AS SELECT ... SORTED BY (...)` 在解析阶段失败，返回 `42601`；`SORTED BY` 只放在列定义之后。
+- 当前版本没有可用的排序键声明；需要按列顺序存放时先按该列排序写入，读取时自己写 `ORDER BY`。
+
+## 限制
+
+| 主题 | 当前版本行为 |
+| --- | --- |
+| 分区列数量 | 只能一个；多列返回 `0A000` |
+| 分区列类型 | 只支持整数列；其他类型返回 `0A000` |
+| 分区键表达式 | 必须是列引用；表达式返回 `22P02` |
+| 分区叶写入 | 写入落在表数据集，表上查询读分区叶，写进去的行查不到；分区叶没有受支持的写入途径 |
+| 谓词裁剪 | 计划里始终是 `Partition Pruning=full-scan`；按过滤条件挑叶子的行为本版本未生效 |
+| 删除分区叶 | 没有 `DROP PARTITION` 语句，写它报 `42601` |
+| 分区元数据可见性 | 分区与分区叶没有对应的系统视图；计划里的 `Partition Selected`、`Partition Pruned` 是唯一线索 |
+| `SHOW CREATE TABLE` | 不输出 `PARTITIONED BY`；只输出列与索引 |
+| 维护语句 | `OPTIMIZE`、`VACUUM`、`ANALYZE TABLE` 作用于表数据集，不处理分区叶 |
+| `SORTED BY` | 当前版本不支持，`CREATE TABLE` 报 `42P01`，`CREATE TABLE AS` 报 `42601` |
+| `WITH` 选项 | 只接受 `location` 与 `data_storage_version`；其他键报 `42P01` |
+
+- 分区表与分区叶是布局与元数据能力，不是查询语义：没有分区叶时，分区表与普通表的读写结果一致。
+- 本版本的写入路由与谓词裁剪都还没有完成；用分区表做线上写入方案前先复测，确认行为变化后再采用。
+- 错误消息文本来自服务端，SQLSTATE 是稳定契约；脚本按 SQLSTATE 分支。
+
+## 排查步骤
+
+1. 确认建表语句写对了：分区键是整数列、只有一个列、写的是列名。
+2. 加分区时确认区间 `lower < upper`，并且与已有分区不重叠；同名分区换名或跳过。
+3. 分区叶存在后，如果表上查不到数据，先看 `pg_class` 的 `fragments` 与 `dataset_version`：表数据集有行但表上 `count_star()` 为 0，说明读的是空的分区叶。
+4. 用 `EXPLAIN` 看 `Partition Column`、`Partition Pruning`、`Partition Selected` 与 `Partition Pruned`，确认本次准备读几个叶。
+5. `SORTED BY` 报错时改去掉排序键；`WITH` 报错时检查键名与值。
+6. 清理分区表与清理普通表相同：`DROP TABLE` 后可 `RESTORE TABLE`；彻底删除用 `DROP TABLE` 后 `PURGE TABLE`。
+
+## 检查清单
+
+- 分区键是单个整数列，写入语句里是列名而不是表达式。
+- 分区区间下界小于上界，区间之间互不重叠，分区名只含字母、数字与下划线。
+- 知道分区叶存在后表上查询读的是分区叶；写进去的行查不到不是数据丢失。
+- 计划里的 `Partition Pruning` 仍是 `full-scan` 时，不把过滤条件当裁剪依据，看 `Partition Selected` 与实际行数。
+- 不在生产写入路径上依赖分区叶路由，除非复测确认路由与裁剪已经生效。
+- `SORTED BY` 与未知 `WITH` 键都会报错：按 SQLSTATE 分支，不按消息原文。
+- 表清理走 `DROP TABLE`、`RESTORE TABLE` 与 `PURGE TABLE`，清理前查 `pg_relations.state`。
+
+## 相关
+
+- [CREATE TABLE](/sql-language/ddl/create-table/)
+- [ALTER TABLE](/sql-language/ddl/alter-table/)
+- [CREATE TABLE ... LOCATION](/sql-language/ddl/create-table-location/)
+- [数据建模](/sql-language/data-modeling/)
+- [元数据存储与 catalog](/internals/metadata/)
+- [数据写入与片段缓存](/internals/writes-and-fragments/)
+- [SQL 语言指南](/sql-language/guides/)

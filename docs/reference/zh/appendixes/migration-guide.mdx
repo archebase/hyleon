@@ -1,0 +1,523 @@
+---
+title: 迁移指南
+description: 从 PostgreSQL 或其他关系型数据库迁移到 Hyleon 的步骤、差异、实测校验与错误码。
+sidebar:
+  order: 10
+---
+
+迁移分四步：评估、导出、装载、校验，最后才是切换。切换前保持源库可用，作为回退路径。本页示例在 `analytics` 与 `analytics.public.events` 上逐步执行，每个步骤的 SQL 块都附 `psql -X -P pager=off` 实测输出（去掉行尾空格）；能力边界见[能力矩阵](/appendixes/capability-matrix/)，SQL 差异见 [SQL 兼容性与差异](/appendixes/sql-compatibility/)。
+
+步骤 1–5 在同一个实例上按顺序执行，输出依次捕获：第 1、2 步先清理同名对象再创建，第 3 步装载数据到第 2 步建的表，第 4 步建索引，第 5 步核对同一张表；第 4 步用 `IF NOT EXISTS` 可以重复执行，第 6 步与后面的实测块各自带清理或只读查询，可以单独重跑。示例里的 `MetricsJSON`、`size_bytes`、`dataset_version_*` 随实例、数据与执行次数变化，正文只说明字段含义，不要跨环境比较绝对值。
+
+## 迁移前评估
+
+| 项目 | 要确认的内容 |
+| --- | --- |
+| 对象 | 数据库、schema、表、视图、序列、索引、约束、函数与触发器清单 |
+| 数据量 | 总行数、最大表、单行大小、是否需要分批装载 |
+| 查询 | 窗口、CTE、JSON、数组、正则与检索类查询；对照[能力矩阵](/appendixes/capability-matrix/)标出改写点 |
+| 事务 | 哪些流程依赖数据库级 DDL（`CREATE`/`DROP DATABASE`）或维护语句与 DML 在同一事务内；表、schema、索引与列 DDL 可以和数据一起放在事务里 |
+| 约束 | 哪些唯一性依赖数据库强制；改用 `ON CONFLICT` 或严格模式 |
+| 客户端 | 驱动、连接池与批量写入方式；按[驱动](/clients/drivers/)页自测 |
+| 回退 | 切换窗口、源库只读时间与回退判定条件 |
+| 改写点 | 先读[SQL 兼容性与差异](/appendixes/sql-compatibility/)，逐项标记需要改写的语句 |
+
+## PostgreSQL 迁移步骤
+
+下面六步按执行顺序衔接：建立 catalog → 建立表 → 装载数据 → 建立索引 → 校验 → 切换。每一步先给出 SQL 块，再给实测输出与说明。
+
+### 1 建立 catalog
+
+先清理同名的旧库再建 `analytics`，位置放在示例目录 `/tmp/hyleon-example/analytics`；`USE` 切换会话默认 catalog，`CREATE SCHEMA IF NOT EXISTS public` 保证默认 schema 存在：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+```
+
+- `CREATE DATABASE` 在元数据存储里登记数据库并返回 `ok` 结果集；`DROP DATABASE` 与 `PURGE DATABASE` 同样返回 `ok` 结果集，`IF EXISTS` 让重复执行不报错。
+- 省略 `LOCATION` 时用部署配置的默认位置；没有配置默认位置时必须写。位置经过规范化，`/tmp/hyleon-example/analytics` 与带结尾 `/` 或 `file://` 前缀的写法指向同一个库。
+- `USE analytics` 切换会话默认 catalog，返回命令标签 `SET`；此后未限定的对象名都落到 `analytics`。
+- 只在自动提交下执行：显式事务里执行 `CREATE DATABASE`、`DROP DATABASE` 与 `PURGE DATABASE` 都返回 `0A000`。
+
+### 2 建立表
+
+用源库的 `pg_dump --schema-only` 导出 DDL，再按能力矩阵改写：去掉不支持的存储子句与对象类型，把多列索引拆成单列。下面先在 `analytics` 里清掉旧的 `events`，再按改写后的 DDL 建表（四列：`id`、`label`、`payload` 为 `JSON`、`created_at` 为 `TIMESTAMPTZ`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT,
+  label VARCHAR,
+  payload JSON,
+  created_at TIMESTAMPTZ
+);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+```
+
+- `DROP TABLE` 只留下 tombstone，`PURGE TABLE` 才真正删掉旧表与数据；两者都返回命令标签或 `ok` 结果集，按实测照录。
+- 主键与唯一约束可以保留，它们会被记录并在 system catalog 里展示，建表时打印一条 `NOTICE:  01000` 说明约束只记录、不由写入路径强制。普通写入重复主键时的按主键覆盖、只声明 UNIQUE 时的追加行为，见[约束行为实测](#约束行为实测)。
+- 需要写回外部文件或对象存储时用 `CREATE TABLE ... LOCATION`；登记已经存在的数据集同样用它，见 [CREATE TABLE ... LOCATION](/sql-language/ddl/create-table-location/)。
+- 建表属于表 DDL，随事务提交或回滚；`CREATE`/`DROP DATABASE`、`RESTORE`、`PURGE` 与维护语句只能在自动提交下执行。
+
+### 3 装载数据
+
+优先用 COPY 走 CSV。先在迁移机上准备一份 CSV（表头 `id,label,payload,created_at`，`payload` 是带双引号的 JSON 字符串），再用 `\copy` 从客户端读文件装载；`\copy` 只接受 1–2 段表名，不能写成 `analytics.public.events` 三段名：
+
+```bash
+cat > /tmp/hyleon-example/events.csv <<'CSV'
+id,label,payload,created_at
+1,alpha,"{""kind"":""order""}",2024-01-01 00:00:00+00
+2,beta,"{""kind"":""refund""}",2024-01-02 00:00:00+00
+CSV
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+\copy public.events (id, label, payload, created_at) FROM '/tmp/hyleon-example/events.csv' WITH (FORMAT csv, HEADER true)
+SELECT count(*) AS rows FROM analytics.public.events;
+```
+
+```text
+SET
+COPY 2
+ rows
+------
+    2
+(1 row)
+```
+
+- `\copy` 返回命令标签 `COPY 2`，数字是本次装载的行数；装载后用 `SELECT count(*)` 核对总行数。
+- 服务端 `COPY public.events FROM '/tmp/hyleon-example/events.csv' WITH (FORMAT csv, HEADER true)` 读服务端路径，输出是 `Count` 表格（`Count` 列 + `(1 row)`）；大批量用驱动的 COPY FROM STDIN 流式写入。
+- 表头里写了列清单时按列顺序匹配；CSV 内容格式错误（例如引号未闭合、某一行的列数与表头不符）时报 `22P04`（`bad_copy_file_format`）。
+- 先在空表上装载再加索引；装载失败时整批重来，不要边写边补索引。
+
+### 4 建立索引
+
+索引建在数据装载之后，减少写入放大。索引是单列的，过滤经常成对出现的列分别建。下面给 `created_at` 建 `events_idx`，再用 `SHOW INDEXES` 核对索引行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX IF NOT EXISTS events_idx ON analytics.public.events (created_at);
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1368,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type |  columns   | rows_indexed | size_bytes | details
+------------+------------+------------+--------------+------------+---------
+ events_idx | BTREE      | created_at |            2 |       1368 | {}
+(1 row)
+```
+
+- `CREATE INDEX` 返回 `Mode` / `Target` / `MetricsJSON` 三列：`Mode` 是 `create`，`Target` 是数据集实际位置，`MetricsJSON` 的 `rows_indexed`、`size_bytes`、`dataset_version_*` 随数据与执行历史变化。
+- `SHOW INDEXES FROM analytics.public.events` 返回索引列各列；`SHOW INDEXES` 只返回固定列，需要覆盖情况与定义文本时查 `pg_catalog.hyleon_index`、`pg_catalog.pg_indexes`。
+- 多列索引与 `UNIQUE` 索引返回 `0A000`，拆成单列索引，唯一性交给 `ON CONFLICT` 或严格唯一模式，见[常见改写](#常见改写)。
+- 向量与全文检索的索引用法与参数见[向量检索](/sql-language/vector-search/)与[全文检索](/sql-language/full-text-search/)。
+
+### 5 校验
+
+装载与建索引之后，按四组口径校验：行数与时间范围、按业务字段抽样、按 `payload` 字段过滤、`information_schema.columns` 对照列类型。下面的查询与上面的步骤衔接，也可以独立执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS rows, min(created_at) AS first_at, max(created_at) AS last_at FROM analytics.public.events;
+SELECT count(*) FROM analytics.public.events WHERE payload->>'kind' = 'order';
+SELECT column_name, data_type FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+ rows |        first_at        |        last_at
+------+------------------------+------------------------
+    2 | 2024-01-01 00:00:00+00 | 2024-01-02 00:00:00+00
+(1 row)
+
+ count_star()
+--------------
+            1
+(1 row)
+
+ column_name |        data_type
+-------------+--------------------------
+ id          | bigint
+ label       | character varying
+ payload     | jsonb
+ created_at  | timestamp with time zone
+(4 rows)
+```
+
+- 第一句核对行数与时间范围；`count(*)` 的列名是 `count_star()`，`min`/`max` 对 `TIMESTAMPTZ` 返回带偏移的字符串。
+- 第二句按 `payload->>'kind'` 过滤，结果与源库对账单类行数；`JSON` 列在 `information_schema.columns` 里显示为 `jsonb`，值类型以 catalog 为准。
+- 第三句核对列名与类型；`WHERE table_schema = 'public' AND table_name = 'events'` 只按 schema 与表名过滤，同名表分布在多个 catalog 时按 `table_catalog` 再筛一次。
+- 再同时查源库与目标库，比对行数、时间范围与抽样明细；最后抽查约束声明是否可读（`information_schema.columns` 与 `pg_catalog` 查询在连接池迁移后重跑一次）。
+
+### 6 切换
+
+切换前先核对目标实例的 catalog 挂载、会话默认库与 schema：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW DATABASES;
+SELECT current_database(), current_schema();
+```
+
+```text
+   name    | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+
+ current_database() | current_schema()
+--------------------+------------------
+ hyleon              | public
+(1 row)
+```
+
+- `SHOW DATABASES` 列出挂载的 catalog 与位置；`analytics` 的 `location` 是第 1 步指定的示例目录，`hyleon` 与 `hyleon_ro` 的位置随部署配置变化。
+- 连接串里把 `dbname` 写成目标 catalog 名（这里是 `analytics`），会话默认库才会落到目标库；`current_database()` 与 `current_schema()` 确认会话落点。
+- 连接串指向 Hyleon 后，源库设只读并保留一个回退窗口；观察 SQLSTATE 分布与慢查询，按[错误码](/appendixes/errors/)分支处理。
+- 回退时把连接串切回源库；Hyleon 已经写入的数据按业务幂等重放，不要依赖事务回滚。
+
+## 主要差异
+
+| 主题 | PostgreSQL | Hyleon | 迁移处理 |
+| --- | --- | --- | --- |
+| 对象模型 | 一个实例多个 database | 连接参数选择默认 catalog，database 名就是 catalog 名 | `dbname` 写 catalog 名；对象名最多 3 段 |
+| 对象生命周期 | DROP 立即删除 | DROP 是逻辑删除，恢复用 RESTORE，物理清理用 PURGE | 清理脚本改用 PURGE；误删用 RESTORE |
+| DDL 事务 | 可以在事务内执行 | 表、schema、索引、列与注释 DDL 随事务提交或回滚；数据库级 DDL（`CREATE`/`DROP DATABASE`）与维护语句报 `0A000` | 数据库级 DDL 与维护语句放在自动提交下；其余 DDL 正常放进事务 |
+| 子事务 | 支持 SAVEPOINT | SAVEPOINT 是语法错误（`42601`） | 整条事务重试 |
+| 主键与唯一约束 | 写入时强制 | 记录并展示；主键表普通写入按主键覆盖，只声明 UNIQUE 或无约束的表重复行追加；严格模式缺 `ON CONFLICT` 报 `0A000` | 用 `ON CONFLICT`，或开启严格模式 |
+| 索引 | 多列、唯一、表达式索引 | 单列；`UNIQUE` 与多列报 `0A000` | 拆成单列索引 |
+| DELETE 返回被删行 | 支持 RETURNING | `DELETE ... RETURNING` 报 `0A000` | 先查询再删，或 `MERGE ... RETURNING` |
+| EXPLAIN | 逻辑计划与物理计划 | 只有物理计划 | 用 `EXPLAIN ANALYZE` 看实际行数与下推 |
+| BLOB 长度 | length 返回 integer | length 返回 BIGINT | 客户端按 64 位整数读取 |
+| 列统计 | ANALYZE 收集列统计 | `ANALYZE TABLE` 只写行数摘要，`pg_stats` 为空 | 不要依赖列统计做容量与优化判断 |
+| 标识符大小写 | 未加引号折叠为小写 | 默认保留书写形式 | 统一小写命名；或设置 `preserve_identifier_case` |
+| 时区 | 由会话参数控制 | 默认 UTC，可由部署配置修改 | 切换后核对时间字段的时区 |
+| 复制 | 逻辑复制与物理复制 | 不提供 | 用应用层同步或双写方案 |
+| 函数 | PL/pgSQL 等过程语言 | C 函数库声明的标量函数与表函数 | 业务逻辑移到应用层，或用 C 库实现 |
+| 扩展 | 可安装扩展 | 只加载受控的扩展与函数库 | 评估依赖，逐个替换或去掉 |
+
+### 约束行为实测
+
+三张表对照：带主键、只声明 `UNIQUE`、无约束。主键表与唯一表建表时都打印 `NOTICE:  01000`；普通写入都不报错，主键表重复键按主键覆盖，唯一表与无约束表都把重复行追加进去：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_pk;
+PURGE TABLE IF EXISTS public.events_pk;
+DROP TABLE IF EXISTS public.events_u;
+PURGE TABLE IF EXISTS public.events_u;
+DROP TABLE IF EXISTS public.events_plain;
+PURGE TABLE IF EXISTS public.events_plain;
+CREATE TABLE public.events_pk (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO public.events_pk VALUES (1, 'a');
+INSERT INTO public.events_pk VALUES (1, 'b');
+SELECT id, label FROM public.events_pk ORDER BY id;
+CREATE TABLE public.events_u (id BIGINT UNIQUE, label VARCHAR);
+INSERT INTO public.events_u VALUES (1, 'a');
+INSERT INTO public.events_u VALUES (1, 'b');
+SELECT id, label FROM public.events_u ORDER BY id, label;
+CREATE TABLE public.events_plain (id BIGINT, label VARCHAR);
+INSERT INTO public.events_plain VALUES (1, 'a');
+INSERT INTO public.events_plain VALUES (1, 'b');
+SELECT id, label FROM public.events_plain ORDER BY id, label;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | b
+(1 row)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | a
+  1 | b
+(2 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | a
+  1 | b
+(2 rows)
+```
+
+- 主键表两次写入同一 `id` 后只剩一行、`label` 是后写入的 `b`；唯一表两次写入同一 `id` 保留两行；无约束表同样把重复行追加为两行。
+- 唯一表建表时同样打印 `NOTICE:  01000`，无约束表不打印。
+- `NOTICE:  01000` 来自建表时记录的约束声明；它是提示，不是错误，脚本不按它分支。
+- 需要写入时拦截重复或精确控制冲突时用 `ON CONFLICT (<键>) DO UPDATE` / `DO NOTHING`，或开启严格唯一模式；严格模式缺 `ON CONFLICT` 时返回 `0A000`，见[约束](/sql-language/guides/constraints/)。
+
+### 错误码检查
+
+生命周期对象的状态错误与对象名冲突各有一个固定 SQLSTATE：tombstone 不存在或对象仍是 live 时 `PURGE` / `RESTORE` 报 `42P01`，同名 live 对象占着名字时建表报 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+RESTORE TABLE analytics.public.no_such_table;
+-- ERROR: 42P07
+CREATE TABLE analytics.public.events (id BIGINT);
+-- ERROR: 42P01
+PURGE TABLE analytics.public.events;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42P01
+```
+
+| 操作 | 场景 | SQLSTATE |
+| --- | --- | --- |
+| `RESTORE` | tombstone 不存在 | 数据库与表为 `42P01`，schema 为 `3F000` |
+| `RESTORE` | 同名 live 对象已存在 | `42P07` |
+| `RESTORE` | 对象已部分清理 | `55000` |
+| `PURGE` | 对象仍是 `live` 或不存在 | `42P01` |
+| `PURGE` | 重复清理已清理对象，或对象仍被引用 | 实测无独立的锁冲突码：对象不存在或已清理返回 `42P01` |
+| `PURGE` | 存储 IO 失败 | `58030` |
+| 空间函数 | 语句被取消（客户端取消或连接超时） | `57014` |
+| 任意 DDL | 只读 catalog / 数据库级 DDL 在事务内 / 并发冲突 | `25006` / `0A000` / `40001` |
+
+- `42P01` 与 `42P07` 都表示对象名或状态问题：先查 `pg_catalog.pg_relations` 的 `state`，再决定 `RESTORE`、`PURGE` 还是换名字。
+- 上表的三条错误按顺序执行互不影响，`SET` 标签保留在错误行之前；错误行只写 SQLSTATE，不解析消息文本。
+
+客户端检查清单：
+
+- 按 SQLSTATE 分类：`0A000` 能力不支持、`42P01`/`42P07` 对象名或状态问题、`25006` 只读拒绝、`57014` 语句被取消（客户端取消或连接超时）、`40001` 并发冲突可重试。
+- 幂等写入用 `ON CONFLICT (<键>) DO UPDATE` 或 `DO NOTHING`；生产环境可以开严格唯一模式。
+- catalog 信息只读 `pg_catalog`：`pg_class`、`pg_database`、`pg_namespace`、`pg_index`、`pg_indexes`、`pg_catalog.hyleon_index`、`pg_catalog.hyleon_table` 与 `pg_relations`；`SHOW` 语句返回固定列，需要更多列直接查 `pg_catalog`。
+- 需要空间数字用空间函数，不要自己遍历对象存储；`RESTORE` 只对 `dropped` 对象生效，`PURGE` 不可逆，调用前先读 `pg_relations.state`。
+- 连接池迁移后重跑 `information_schema` 与 `pg_catalog` 查询，确认约束声明仍可读；用 `EXPLAIN ANALYZE` 量化计划前确认语句可以重复执行。
+
+### 常见改写
+
+下面把能力矩阵里最常遇到的几条改写集中成实测块：PostgreSQL 写法里 `UNIQUE` 索引、多列索引、`DELETE ... RETURNING`、`SAVEPOINT`、`VACUUM FULL`、`REINDEX`、`ANALYZE` 在 Hyleon 上各自返回什么 SQLSTATE。`\set VERBOSITY sqlstate` 让每行错误只显示 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+CREATE UNIQUE INDEX events_uniq ON analytics.public.events (label);
+-- ERROR: 0A000
+CREATE INDEX events_multi ON analytics.public.events (id, label);
+-- ERROR: 0A000
+DELETE FROM analytics.public.events RETURNING id;
+-- ERROR: 42601
+SAVEPOINT sp1;
+-- ERROR: 42601
+VACUUM FULL analytics.public.events;
+-- ERROR: 42601
+REINDEX TABLE analytics.public.events;
+-- ERROR: 0A000
+ANALYZE analytics.public.events;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  0A000
+```
+
+| 源库写法 | 迁移写法 | 实测处理 | 原因 |
+| --- | --- | --- | --- |
+| `CREATE UNIQUE INDEX ...` | 单列索引加 `ON CONFLICT`，或应用层去重 | `0A000` | 唯一索引不支持 |
+| `CREATE INDEX ... (a, b)` | 两列各建一个单列索引 | `0A000` | 多列索引不支持 |
+| `DELETE ... RETURNING *` | 先 `SELECT` 再 `DELETE`，或 `MERGE ... RETURNING` | `0A000` | DELETE 不支持 RETURNING |
+| `SAVEPOINT` 局部回滚 | 整条事务回滚后重试 | `42601` | 不支持子事务 |
+| `VACUUM FULL` | `OPTIMIZE TABLE` | `42601` | 不是 Hyleon 语句 |
+| `REINDEX` | 删除后 `CREATE INDEX ... WITH (mode = 'merge' \| 'consolidate')` | `42601` | 不是 Hyleon 语句 |
+| `ANALYZE` 更新列统计 | `ANALYZE TABLE` 写行数摘要 | `0A000` | 列统计不收集 |
+| `OPTIMIZE INDEX <index>` | `CREATE INDEX <index> WITH (mode = 'append' \| 'merge' \| 'retrain' \| 'consolidate')` | `42601` | 独立语句已删除 |
+| 一个事务里建表再写入 | 不用改写：建表与写入在同一个事务里提交 | 支持 | 表 DDL 随事务提交或回滚 |
+| `COPY ... FROM 'events.csv'`（相对路径） | `\copy` 或写绝对路径 | `58030` | 文件按服务端路径解析，找不到文件 |
+| 依赖列统计选执行计划 | 用 `EXPLAIN ANALYZE` 看实际计划 | — | 只写行数摘要 |
+
+回归关注点：行数与抽样明细和源库一致（时间与数值按源库精度比对）；关键查询的排序、聚合与分页结果一致，计划变化用 `EXPLAIN ANALYZE` 复核；索引与约束在 system catalog 可见，连接池迁移后重跑 system catalog 查询；错误处理按 SQLSTATE 分支，重试策略覆盖 `40001` 与 `57014`；备份与恢复演练过，`RESTORE` 与 `PURGE` 调用前读对象状态；维护脚本按窗口执行，切到新库后先跑一次 `OPTIMIZE` 与 `VACUUM` 再更新统计；慢查询清单与源库对照逐条复核；客户端连接与超时参数按新库重设并纳入回退演练。
+
+数值与函数差异：无参数 `numeric` 的精度与 PostgreSQL 不完全一致，跨库对账时写显式 `numeric(p,s)`；整数聚合的 `numeric` 舍入按 PostgreSQL 结果返回，需要固定结果时显式 `CAST`；`length`、`octet_length` 与 `size` 接受 `BLOB` 时返回 `BIGINT`，不是 `integer`。
+
+## 其他数据库
+
+步骤与 PostgreSQL 相同：导出 DDL 与数据、改写类型与语法、装载、建索引、校验、切换。类型对照先按目标语义映射，再在 SQL 里显式 `CAST`。
+
+| 源类型 | Hyleon 写法 | 说明 |
+| --- | --- | --- |
+| TINYINT、SMALLINT | SMALLINT 或 INTEGER | 按取值范围选择；MySQL 的 TINYINT(1) 是布尔 |
+| INT、INTEGER / BIGINT | INTEGER / BIGINT | 超过 32 位时用 BIGINT |
+| DECIMAL、NUMERIC | DECIMAL(p, s) | 按原精度与小数位声明 |
+| FLOAT、REAL、DOUBLE | FLOAT 或 DOUBLE | 按原精度选择 |
+| CHAR、VARCHAR、TEXT、NVARCHAR、VARCHAR2 | VARCHAR | CHAR 与 TEXT 按 VARCHAR 存储 |
+| DATETIME、TIMESTAMP | TIMESTAMP 或 TIMESTAMPTZ | 需要时区语义时用 TIMESTAMPTZ |
+| DATE、TIME | DATE、TIME |  |
+| BLOB、BYTEA、VARBINARY | BLOB | length 返回字节数 |
+| JSON、JSONB | JSON | system catalog 里显示为 `jsonb` |
+| ENUM、SET | VARCHAR | 取值约束放到应用层或 CHECK |
+| AUTO_INCREMENT、IDENTITY | BIGINT 加序列 | 按 CREATE SEQUENCE 页写法核对 |
+| 数组 | LIST | 需要 KNN 检索时用 `FLOAT[N]` 或 `DOUBLE[N]` 定长向量 |
+| UUID | UUID |  |
+
+## 迁移前检查
+
+校验清单：每个对象行数与源库一致；抽样明细逐列一致，时间与数值按源库精度比对；索引与约束在 system catalog 可见；关键查询的返回行数、排序与聚合结果一致；连接池、超时与重试策略按 SQLSTATE 分支配置；回退路径演练过一次。
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 连接后找不到对象 | `dbname` 不是目标 catalog | 连接参数写 catalog 名，或先 `USE` |
+| 事务里建库报 `0A000` | `CREATE`/`DROP DATABASE` 等数据库级 DDL 与维护语句只支持自动提交 | 把这类语句移到事务外；表、schema、索引与列 DDL 可以留在事务里 |
+| 插入重复键不报错 | 主键表按主键覆盖，UNIQUE 表不去重 | 改用 `ON CONFLICT`，或开启严格模式 |
+| `\copy` 报文件不存在 | 文件按客户端路径解析 | 检查迁移机上的路径，或改用 STDIN |
+| `COPY ... FROM` 报 `58030` | 文件按服务端路径解析 | 先把文件放到服务端可读路径，或改用 `\copy` |
+| 查询比源库慢 | 缺索引或没有统计 | 建单列索引，用 `EXPLAIN ANALYZE` 看实际计划 |
+| 对象名大小写与源库不一致 | 未加引号标识符保留书写形式 | 统一命名，或设置 `preserve_identifier_case` |
+| 清理脚本删不掉数据 | DROP 是逻辑删除 | 用 `PURGE` 做物理清理 |
+
+| 检查项 | 通过标准 | 不通过时 |
+| --- | --- | --- |
+| catalog 挂载 | 目标 catalog 已在部署挂载或可创建，位置可写 | 先补部署配置或创建位置 |
+| schema 与对象 | database、schema、表与索引清单逐项有落点 | 标记无法迁移对象并确认替代方案 |
+| DDL 改写 | 去掉不支持子句、多列索引拆单列、数据库级 DDL 移出事务 | 按能力矩阵逐条改写 |
+| 类型映射 | 每种源类型有明确目标类型与 `CAST` 方式 | 补类型映射并抽查读写 |
+| 数据装载 | COPY 路径、CSV 头与分批方案确定 | 先用小样本装载验证 |
+| 索引与统计 | 索引在装载后建，计划用 `EXPLAIN ANALYZE` 复核 | 重建单列索引并跑 `ANALYZE TABLE` |
+| 唯一性策略 | `ON CONFLICT` 或严格唯一模式已决定 | 明确业务去重责任 |
+| 事务边界 | 数据库级 DDL 与维护语句已移出事务；表 DDL 与 DML 同事务的流程按整体提交或回滚核对 | 按事务边界逐条核对 |
+| 回退窗口 | 源库只读时间、连接串切回与数据重放方案确定 | 补回退演练 |
+| 备份与恢复 | 源库备份可读，恢复演练通过 | 重新备份并演练 |
+| 客户端兼容 | 驱动、连接池、超时与 SQLSTATE 分支自测通过 | 按驱动页重测 |
+| 监控与告警 | SQLSTATE、错误率与慢查询看板可用 | 补监控后再切换 |
+
+## 迁移命令速查
+
+| 目的 | 命令或入口 |
+| --- | --- |
+| 导出源库 DDL | `pg_dump --schema-only` |
+| 客户端读文件装载 CSV | `\copy public.events FROM '/tmp/hyleon-example/events.csv' WITH (FORMAT csv, HEADER true)` |
+| 服务端读文件装载 | `COPY public.events FROM '/tmp/hyleon-example/events.csv' (FORMAT csv, HEADER true)` |
+| 查看列与类型 | `information_schema.columns` 按 `ordinal_position` 排序 |
+| 查看对象状态 | `SELECT object_name, state FROM pg_catalog.pg_relations ORDER BY object_name;` |
+| 查看计划与实际行数 | `EXPLAIN` 与 `EXPLAIN ANALYZE` |
+| 维护与统计 | `OPTIMIZE TABLE`、`VACUUM TABLE`、`ANALYZE TABLE` |
+| 逻辑导出与回灌 | `EXPORT DATABASE` 后用 `schema.sql` 建对象与 `COPY ... FROM` 回灌 |
+
+- 切换前把迁移清单、差异表与回退步骤存到同一变更单；切换后先跑抽样查询、`EXPLAIN ANALYZE` 与维护语句，确认连接、对象与计划都正常。
+- 回退时同时回退连接串与客户端配置，并按幂等键重放已写入的数据；迁移窗口内暂停源库写入类批任务；切换后保留源库只读至少一个业务周期。
+
+## 相关
+
+- [能力矩阵](/appendixes/capability-matrix/)、[错误码](/appendixes/errors/)、[语句索引](/appendixes/statement-index/)
+- [SQL 兼容性与差异](/appendixes/sql-compatibility/)、[术语表](/appendixes/glossary/)
+- [数据类型](/sql-language/data-types/)、[COPY 与批量导入](/clients/copy-bulk-load/)、[驱动](/clients/drivers/)
+- [导入与导出](/sql-language/guides/import-and-export/)、[约束](/sql-language/guides/constraints/)

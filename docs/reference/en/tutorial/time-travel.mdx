@@ -1,0 +1,543 @@
+---
+title: Time travel and snapshot reads
+description: Quick start — read historical table versions with hyleon_snapshot_tsn and hyleon_snapshot_time, discover the current commit from an error, walk TSNs and timestamps version by version, handle the read-only boundary, transactions and error branches, and check the retention window and GC watermark.
+sidebar:
+  order: 69
+---
+
+## Scope
+
+When data has been updated or deleted by mistake and you need to see “what it looked like before”, use time travel: set the session option `hyleon_snapshot_tsn` or `hyleon_snapshot_time` to a past commit, and every read on that connection sees that commit's snapshot. This page walks a small table through five commits: default values, preparing data, discovering the current commit from an error, reading versions by TSN, reading by time, confirming the snapshot is read-only, the snapshot–transaction relationship, and finally the retention window, GC watermark and error branches. For the full semantics of the two options, retention policy and limits see [Snapshot options and time travel queries](/en/sql-language/guides/time-travel-queries/); for how versions advance with writes and maintenance see [Write path and metadata store walkthrough](/en/sql-language/guides/write-path-walkthrough/) and [Writes and fragment cache](/en/internals/writes-and-fragments/).
+
+Examples run in the `analytics` database, `public` schema, rebuilding `analytics` first. Output is captured from `psql -X -P pager=off` with trailing whitespace removed; error blocks start with `\set VERBOSITY sqlstate` so only the SQLSTATE remains. **The snapshot id (TSN) is an instance-level commit number**: on the verification instance that captured this page the current commit is `7` and the five steps map to TSNs `3` to `7`; on another instance the numbers differ — section 3 shows how to read your own instance's current commit `N` from one error, then use `N-4`, `N-3`, `N-2`, `N-1` and `N` in the later sections.
+
+## 1. Defaults of the two snapshot options
+
+Both options are ordinary session settings: read with `SHOW`, change with `SET`, restore the current view with `RESET`. Their defaults mean “no snapshot selected”: `hyleon_snapshot_tsn` is `-1` and `hyleon_snapshot_time` is empty.
+
+```sql
+\set VERBOSITY sqlstate
+SHOW hyleon_snapshot_tsn;
+SHOW hyleon_snapshot_time;
+```
+
+```text
+ hyleon_snapshot_tsn
+--------------------
+                 -1
+(1 row)
+
+ hyleon_snapshot_time
+---------------------
+
+(1 row)
+```
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `hyleon_snapshot_tsn` | integer | `-1` | Commit snapshot id to read; `-1` means the current commit, and values below `-1` return `22P02` on the next query. |
+| `hyleon_snapshot_time` | string | empty | UTC timestamp `YYYY-MM-DD HH:MM:SS`; resolves to the latest commit not later than that time, empty selects no time. |
+
+- Only one option may be set at a time; when both are set, the next query returns `22P02`.
+- Options are session-level: a `SET` on one connection does not change what another connection reads.
+
+## 2. Prepare the sample database
+
+Rebuild `analytics` and leave `public.events` with five commits: create table, two `INSERT`s, one `UPDATE` and one `DELETE`. Each commit takes one snapshot id, so the table has five readable versions (the create commit is an empty table); when the block finishes the current content is two rows: `id = 1` with the updated label and `id = 3` (row 2 was deleted).
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+INSERT INTO public.events VALUES (3, 'gamma');
+UPDATE public.events SET label = 'ALPHA' WHERE id = 1;
+DELETE FROM public.events WHERE id = 2;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id | label
+----+-------
+  1 | ALPHA
+  3 | gamma
+(2 rows)
+```
+
+- `DROP DATABASE IF EXISTS` + `PURGE DATABASE IF EXISTS` + `CREATE DATABASE ... LOCATION` make the setup block re-runnable and start version numbering from a known point; `PURGE` physically removes the old dataset directory, so run it only on the example database.
+- The five commits in order are: create table (empty), insert two rows, insert one row, update one row (`UPDATE 1`), delete one row (`DELETE 1`). `INSERT` returns a `Count` row-count result set; `UPDATE` and `DELETE` return command tags.
+- Current content has only two rows: `1 | ALPHA` and `3 | gamma`. All later reads unfold against these five versions.
+
+## 3. Discover the current commit from an error
+
+No function reports the current commit's snapshot id, but an out-of-range TSN raises an error whose message carries it. Use `\set VERBOSITY verbose` so the error text shows; set a TSN far above any commit, query, read the current commit `N`, then reset the option:
+
+```sql
+\set VERBOSITY verbose
+USE analytics;
+SET hyleon_snapshot_tsn = 999999;
+-- ERROR: 22P02
+SELECT count(*) AS later_tsn FROM public.events;
+RESET hyleon_snapshot_tsn;
+```
+
+```text
+SET
+SET
+ERROR:  22P02: Invalid Input Error: time travel snapshot 999999 is not available at current commit 7
+RESET
+```
+
+- On the instance that captured this page, the message reports current commit `7`; the id varies by instance and advances with every commit, including other sessions' commits. `VERBOSITY sqlstate` prints only `ERROR:  22P02`; `VERBOSITY verbose` adds the message text.
+- Counting from current commit `N`, the five sample versions are `N-4` (create table, empty), `N-3` (first insert), `N-2` (second insert), `N-1` (update) and `N` (delete). On the capture instance `N` is `7`, so the readable versions are `3`, `4`, `5`, `6` and `7`; on another instance read `N` first and replace the TSNs below with `N-4` through `N`.
+- The SQLSTATE for an out-of-range TSN is `22P02`; the message carries the current commit number, which is exactly what you need to pick TSNs for the examples.
+
+## 4. Read earlier versions by TSN
+
+Set `hyleon_snapshot_tsn` to a commit's TSN, query, then set the next one and query again. The five reads below walk the whole history of `events`: after create (`3`, empty), after the first `INSERT` (`4`), after the second `INSERT` (`5`), after `UPDATE` (`6`), after `DELETE` (`7`). The last read resets the option and returns to current data:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_tsn = 3;
+SELECT id, label FROM public.events ORDER BY id;
+SET hyleon_snapshot_tsn = 4;
+SELECT id, label FROM public.events ORDER BY id;
+SET hyleon_snapshot_tsn = 5;
+SELECT id, label FROM public.events ORDER BY id;
+SET hyleon_snapshot_tsn = 6;
+SELECT id, label FROM public.events ORDER BY id;
+SET hyleon_snapshot_tsn = 7;
+SELECT id, label FROM public.events ORDER BY id;
+RESET hyleon_snapshot_tsn;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+SET
+ id | label
+----+-------
+(0 rows)
+
+SET
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+SET
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+
+SET
+ id | label
+----+-------
+  1 | ALPHA
+  2 | beta
+  3 | gamma
+(3 rows)
+
+SET
+ id | label
+----+-------
+  1 | ALPHA
+  3 | gamma
+(2 rows)
+
+RESET
+ id | label
+----+-------
+  1 | ALPHA
+  3 | gamma
+(2 rows)
+```
+
+- Each commit advances the snapshot id by one; a snapshot sees the latest commit not later than its TSN: `3` is the empty table after create, `4` the two rows after the first insert, `5` adds the second insert (three rows), `6` shows the updated `ALPHA`, and `7` shows the two rows after the delete.
+- `SET hyleon_snapshot_tsn` itself changes nothing; the next query reads the selected version. `RESET hyleon_snapshot_tsn` returns to `-1` (current data), and the last read matches the `DELETE` version.
+- A TSN that lands between two commits resolves to the latest commit not later than it: `2` (before the create) reads zero rows from `events` rather than erroring.
+- Reads are stable while the option is active: two queries at the same TSN see the same rows even if other sessions commit in between.
+
+## 5. Read by time
+
+`hyleon_snapshot_time` takes a UTC timestamp of the form `YYYY-MM-DD HH:MM:SS` and resolves to the latest commit whose commit time is not later than that second. With the sample data: a time before any commit reads zero rows, and a time after all commits reads current content. First take `2001-01-01 00:00:00`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_time = '2001-01-01 00:00:00';
+SELECT count(*) AS before_commits FROM public.events;
+RESET hyleon_snapshot_time;
+```
+
+```text
+SET
+SET
+ before_commits
+----------------
+              0
+(1 row)
+
+RESET
+```
+
+Then set the time after all sample commits (`2099-01-01 00:00:00`) and read the current two rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_time = '2099-01-01 00:00:00';
+SELECT id, label FROM public.events ORDER BY id;
+RESET hyleon_snapshot_time;
+```
+
+```text
+SET
+SET
+ id | label
+----+-------
+  1 | ALPHA
+  3 | gamma
+(2 rows)
+
+RESET
+```
+
+- Timestamps are UTC and compared with commit time at one-second precision: a time before the first commit of `events` reads zero rows; a time after the last commit reads current content.
+- The value accepts `2026-12-22 21:29:30`, `2026-12-22T21:29:30` and `2026-12-22 21:29:30Z`; a `+00` offset suffix is rejected (`22P02`), and the value is always interpreted as UTC.
+- The resolved TSN obeys the same bounds as a TSN given directly: a time later than the current commit resolves to the current commit and is accepted; a commit older than the retention window is rejected with `22P02` (section 8).
+
+## 6. The snapshot is read-only
+
+While a snapshot option is active, the connection reads a fixed historical version; writes, DDL and maintenance statements against that version are rejected with `25006`. The example sets the snapshot to the two-row version after the first insert (TSN `4`), tries an `INSERT`, a `DELETE`, a `DROP` and a maintenance statement in turn, then confirms the row count read from the snapshot has not changed:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_tsn = 4;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (5, 'epsilon');
+-- ERROR: 25006
+DELETE FROM public.events WHERE id = 1;
+-- ERROR: 25006
+DROP TABLE public.events;
+-- ERROR: 25006
+OPTIMIZE TABLE public.events;
+SELECT count(*) AS still_readable FROM public.events;
+RESET hyleon_snapshot_tsn;
+```
+
+```text
+SET
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ still_readable
+----------------
+              2
+(1 row)
+
+RESET
+```
+
+- With the snapshot active, `INSERT`, `DELETE`, `DROP` and maintenance statements all return `25006`; the snapshot data is unchanged and `still_readable` is still 2.
+- Reads still work: `SELECT`, `SHOW` and `DESCRIBE` return their results from the snapshot version and are not restricted.
+- `CREATE TABLE` succeeds because it creates a new object rather than reading the snapshot; but writing to the new table in the same snapshot session is rejected with `25006`, so a session that needs to create tables should `RESET` the snapshot first.
+- To write, `RESET hyleon_snapshot_tsn` (and `hyleon_snapshot_time`); the connection returns to the current commit and writes resume.
+
+## 7. Snapshots and transactions
+
+A snapshot fixed by the option binds on the transaction's first metadata access, and every statement in the transaction reuses it. Setting the option inside a transaction before the first read is allowed and takes effect; changing it after a read in the same transaction returns `22P02` on the next query. First demonstrate setting then reading; after the commit the option stays set (the setting is not transactional):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET hyleon_snapshot_tsn = 4;
+SELECT count(*) AS at_4 FROM public.events;
+COMMIT;
+SELECT count(*) AS after_commit FROM public.events;
+RESET hyleon_snapshot_tsn;
+SELECT count(*) AS after_reset FROM public.events;
+```
+
+```text
+SET
+BEGIN
+SET
+ at_4
+------
+    2
+(1 row)
+
+COMMIT
+ after_commit
+--------------
+            2
+(1 row)
+
+RESET
+ after_reset
+-------------
+           2
+(1 row)
+```
+
+- The transaction reads TSN `4` (`at_4` is 2, the two-row version); after `COMMIT` the session keeps that snapshot (`after_commit` is 2); `RESET` restores the current view (`after_reset` is 2 too, because current is also two rows — but it reads the current commit, not TSN `4`).
+
+Changing the snapshot after a read in the same transaction: `SET` itself is accepted and the next query returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET hyleon_snapshot_tsn = 7;
+SELECT count(*) AS at_7 FROM public.events;
+SET hyleon_snapshot_tsn = 6;
+-- ERROR: 22P02
+SELECT count(*) AS try_read FROM public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+SET
+ at_7
+------
+    2
+(1 row)
+
+SET
+ERROR:  22P02
+ROLLBACK
+```
+
+- Changing the snapshot after a read inside a transaction returns `22P02` (without `VERBOSITY sqlstate` the message is `snapshot options cannot change inside a transaction`); roll back and set the option before `BEGIN`.
+- Do not mix snapshot reads and writes in the same transaction: the write fails with `25006` and puts the transaction into the failed state, where later statements return `25P02` until `ROLLBACK`.
+
+## 8. Retention window and GC watermark
+
+Time travel reads versions the metadata store still retains. The retention window is `hyleon_transaction_snapshot_retention_seconds` (config key `transaction.snapshot_retention_seconds`), 30 days by default; transaction GC (`hyleon_transaction_gc()`) advances the watermark beyond that window, and snapshots before the watermark are unreadable. Check the default first:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW hyleon_transaction_snapshot_retention_seconds;
+```
+
+```text
+ hyleon_transaction_snapshot_retention_seconds
+----------------------------------------------
+                                      2592000
+(1 row)
+```
+
+The operation below shrinks the retention window to one second, runs `hyleon_transaction_gc()` to make it take effect, then reads an old TSN. Run it only on a temporary instance: once the window is one second, old versions fall outside it; they become readable again after the default window is restored.
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_transaction_snapshot_retention_seconds = 1;
+SELECT * FROM hyleon_transaction_gc();
+SET hyleon_snapshot_tsn = 3;
+-- ERROR: 22P02
+SELECT count(*) AS old_tsn FROM public.events;
+RESET hyleon_snapshot_tsn;
+RESET hyleon_transaction_snapshot_retention_seconds;
+```
+
+```text
+SET
+SET
+ status
+--------
+ ok
+(1 row)
+
+SET
+ERROR:  22P02
+RESET
+RESET
+```
+
+- Snapshots inside the window are readable; snapshots outside it return `22P02` on query — without `VERBOSITY sqlstate` the message is `time travel snapshot 3 is older than the GC watermark <watermark>` (angle brackets are a placeholder): the watermark is the newest commit id whose commit time falls outside the retention window, and it moves with commit times and the run time, so no fixed number is given here.
+- The watermark is the newest commit the retention policy still keeps; snapshots below it are unreadable. Restoring the default window (`RESET hyleon_transaction_snapshot_retention_seconds`) drops the watermark back to an earlier commit and old snapshots become readable again, so read historical versions inside the window.
+- With the default 30-day window and no GC run, all sample versions stay readable. A deployment that needs long-range time travel should raise `snapshot_retention_seconds` to the oldest snapshot it plans to query and avoid running GC inside that window.
+
+## 9. Error branches
+
+The two most common branches are setting both options and a malformed time; `SET` accepts both, and the first query returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_tsn = 7;
+SET hyleon_snapshot_time = '2026-12-22 21:29:30';
+-- ERROR: 22P02
+SELECT count(*) FROM public.events;
+RESET hyleon_snapshot_tsn;
+RESET hyleon_snapshot_time;
+SET hyleon_snapshot_time = 'not-a-time';
+-- ERROR: 22P02
+SELECT count(*) FROM public.events;
+RESET hyleon_snapshot_time;
+```
+
+```text
+SET
+SET
+SET
+ERROR:  22P02
+RESET
+RESET
+SET
+ERROR:  22P02
+RESET
+```
+
+A TSN below `-1` likewise returns `22P02` on query:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_tsn = -2;
+-- ERROR: 22P02
+SELECT count(*) FROM public.events;
+RESET hyleon_snapshot_tsn;
+```
+
+```text
+SET
+SET
+ERROR:  22P02
+RESET
+```
+
+| Statement | SQLSTATE | Condition |
+| --- | --- | --- |
+| Query after `SET hyleon_snapshot_tsn = <later than current>` | `22P02` | TSN above the current commit or below the GC watermark |
+| Query after `SET hyleon_snapshot_time = '<time>'` | `22P02` | Malformed timestamp, before the Unix epoch, with a `+00` suffix, or resolved commit below the watermark |
+| Query after both options are set | `22P02` | `set only one of hyleon_snapshot_tsn, hyleon_snapshot_time` |
+| `SET hyleon_snapshot_tsn = <new value>` after a read inside a transaction | `22P02` | `snapshot options cannot change inside a transaction` |
+| `SET hyleon_snapshot_tsn = -2` (below `-1`) | `22P02` | `hyleon_snapshot_tsn must be between -1 and 9223372036854775807` |
+| Write, DDL or maintenance while a snapshot is active | `25006` | Time-travel snapshots are read-only |
+| Next statement after a failed write inside a transaction | `25P02` | Roll back the transaction first |
+
+- With both options set, `SET` succeeds and the next query that resolves the snapshot errors.
+- A malformed time or out-of-range TSN also surfaces on the first query, not on `SET`.
+- `SET hyleon_snapshot_tsn` accepts any integer; only comparing it with the current commit or GC watermark decides whether it is usable.
+
+## 10. Cleanup
+
+After the examples, clean up the objects this page created: drop the `analytics` database and `PURGE` its data directory:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- Switch back to the `hyleon` database before dropping `analytics`: `DROP DATABASE` is refused while the connection is attached to the database being dropped (`55006`).
+- `DROP DATABASE IF EXISTS` only marks deletion; `PURGE` removes the underlying data directory. `PURGE DATABASE IF EXISTS` also succeeds when the database is absent, so the setup and cleanup blocks can be re-run wholesale.
+
+## 11. Checklist and limits
+
+| Item | Requirement | Why |
+| --- | --- | --- |
+| Read N first | Read the current commit id from the out-of-range TSN error | Snapshot ids vary by instance; hard-coding reads the wrong version |
+| Resolve once | Fix the TSN for all versions before reading in a session | TSNs advance by one per commit |
+| RESET after reading | `RESET hyleon_snapshot_tsn` and `hyleon_snapshot_time` before writing | Snapshots are read-only; writes return `25006` |
+| No pool residue | Clear the snapshot options before returning a pooled connection | Options are session-level and carry to the next request |
+| Retention window | Keep travel reads within `hyleon_transaction_snapshot_retention_seconds` | Snapshots outside the window return `22P02` |
+| Time is UTC | Write `YYYY-MM-DD HH:MM:SS` without an offset suffix | A `+00` suffix returns `22P02` |
+| Read-only transactions | Never mix snapshot reads and writes in one transaction | A failed write leaves the transaction at `25P02` |
+
+| Limit or symptom | Measured behaviour | Handling |
+| --- | --- | --- |
+| No function reports the current TSN | Read the current commit from the out-of-range error | Take `current commit` from the `22P02` message |
+| Only one option at a time | Query returns `22P02` after setting both | `RESET` one option before setting the other |
+| Changing a snapshot after a read in a transaction | Next query returns `22P02` | Roll back and set the option before `BEGIN` |
+| Writing while a snapshot is active | `25006` | `RESET` the snapshot option first |
+| TSN older than the GC watermark | `22P02` | Read inside the retention window or widen it |
+| Time with an offset suffix | `22P02` | Use a UTC literal without `+00` |
+| Table created after the snapshot | The snapshot still shows zero rows; `CREATE TABLE` creates a new object in the current database | Use the current view for new objects |
+
+- Snapshots are read-only and connection-level; the server has no “as of” column or query syntax — the option switches the view for all reads on that connection.
+- Old versions still take storage until `VACUUM`; a time-travel read itself does not pin a version, and the retention policy and GC decide how long a snapshot stays readable.
+- Like other session parameters, the snapshot options are session settings: `RESET ALL` resets them together, and `DISCARD ALL` clears them.
+
+## 12. Related
+
+- [Transactions and rollback](/en/tutorial/transactions/)
+- [Transactions and write semantics](/en/sql-language/guides/transactions/)
+- [Snapshot options and time travel queries](/en/sql-language/guides/time-travel-queries/)
+- [Write path and metadata store walkthrough](/en/sql-language/guides/write-path-walkthrough/)
+- [Writes and fragment cache](/en/internals/writes-and-fragments/)
+- [Transaction GC and snapshot retention guide](/en/sql-language/guides/transaction-gc-and-retention/)
+- [SQL settings guide](/en/sql-language/guides/sql-settings/)
+- [Read-only mode, read-only sessions and read-only boundaries guide](/en/sql-language/guides/read-only-operations/)
+- [Maintenance](/en/administration/maintenance/)
+- [Error codes](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

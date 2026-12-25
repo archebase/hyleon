@@ -1,0 +1,563 @@
+---
+title: 数据集写入与扫描调优设置指南
+description: 六个数据集写入与扫描会话设置：行数上限、字节上限、三档扫描预取与延迟物化，附 pg_settings 读取、SET/RESET、实测的片段数、EXPLAIN 字段、回滚边界与错误分支。
+sidebar:
+  order: 22
+---
+
+## 本章范围
+
+本页讲六个控制数据集写入形状与扫描预取行为的会话设置：`lance_max_rows_per_file`、`lance_max_bytes_per_file`、`lance_batch_readahead`、`lance_fragment_readahead`、`lance_small_fragment_readahead` 与 `lance_deferred_materialization`。每项给出类型、默认值、作用域、实测影响与错误分支；修改后的效果用 `pg_class.fragments_json` 与 `EXPLAIN` 的 JSON 明细验证。
+
+- 写入语句与选项：[COPY ... TO（数据集格式）](/sql-language/other-statements/copy-dataset/)、[CREATE TABLE](/sql-language/ddl/create-table/)、[INSERT](/sql-language/dml/insert/)。
+- 片段与版本的底账：[数据写入与片段缓存](/internals/writes-and-fragments/)、[数据存储](/internals/data-plane/)。
+- 计划与下推：[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)、[执行与下推](/internals/execution-and-pushdown/)。
+- 全部设置的名称、类型与默认值：[配置索引](/appendixes/config-index/)；会话设置的通用规则见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。片段编号、字节数与耗时随实例、数据与执行次数变化，正文只比较数量与字段值，不比较绝对值。
+
+## 1. 六个设置一览
+
+六个设置都以 `lance_` 开头，都可以用 `SHOW`、`current_setting()` 读取，用 `SET` 修改、`RESET` 恢复默认；`SET` 只影响当前连接，新的连接仍读到默认值。默认值在验证实例上实测如下：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT name, setting, vartype, short_desc
+FROM pg_settings
+WHERE name LIKE 'lance_%'
+ORDER BY name;
+```
+
+```text
+SET
+              name              | setting | vartype |                                          short_desc
+--------------------------------+---------+---------+-----------------------------------------------------------------------------------------------
+ lance_batch_readahead          | 8       | BIGINT  | Batches a Lance scan stream keeps in flight
+ lance_deferred_materialization | true    | BOOLEAN | Enable deferred materialization for heavy columns when filter pushdown fails
+ lance_fragment_readahead       | 2       | BIGINT  | Fragments the Lance dataset scanner prefetches
+ lance_max_bytes_per_file       | 0       | UBIGINT | Bytes per data file a Lance write produces (0 keeps the engine default)
+ lance_max_rows_per_file        | 0       | UBIGINT | Rows per fragment a Lance write produces (0 keeps the engine default)
+ lance_small_fragment_readahead | 64      | BIGINT  | Fragments the dataset scanner prefetches for a table whose fragments all hold at most 16 rows
+(6 rows)
+```
+
+| 设置 | 类型 | 默认值 | 影响方向 | 生效时机 |
+| --- | --- | --- | --- | --- |
+| `lance_max_rows_per_file` | `UBIGINT` | `0`（保持引擎默认） | 写出：单个数据文件与片段的行数上限 | 下一次 `COPY ... TO (FORMAT lance)` |
+| `lance_max_bytes_per_file` | `UBIGINT` | `0`（保持引擎默认） | 写出：单个数据文件的字节上限 | 下一次 `COPY ... TO (FORMAT lance)` |
+| `lance_batch_readahead` | `BIGINT` | `8` | 扫描：流中保持的批次预取数 | 下一次扫描 |
+| `lance_fragment_readahead` | `BIGINT` | `2` | 扫描：逐片段扫描预取的片段数 | 下一次扫描 |
+| `lance_small_fragment_readahead` | `BIGINT` | `64` | 扫描：小片段表的预取片段数 | 下一次扫描 |
+| `lance_deferred_materialization` | `BOOLEAN` | `true` | 扫描：重列延迟物化 | 下一次扫描 |
+
+- 只有两个写入设置用 `0` 表示保持默认；预取设置实测接受 `-1`，按整数原样保存。
+- 六个设置都是会话级：`SET` 只改变当前连接里的值；事务里的 `SET` 在 `ROLLBACK` 后仍保留（见第 7 节）。
+- 这些设置不是部署级只读设置，`SET` 不会被 `55P02` 拒绝，也不对应部署配置文件的键。
+
+## 2. 读取与修改
+
+`SHOW` 读单个值，`current_setting()` 在表达式里读；`SET` 改成新值，`RESET` 恢复默认。下面的块依次读默认值、改成 500、再恢复：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW lance_max_rows_per_file;
+SET lance_max_rows_per_file = 500;
+SHOW lance_max_rows_per_file;
+RESET lance_max_rows_per_file;
+SHOW lance_max_rows_per_file;
+SELECT current_setting('lance_fragment_readahead') AS readahead;
+```
+
+```text
+SET
+ lance_max_rows_per_file
+-------------------------
+                       0
+(1 row)
+
+SET
+ lance_max_rows_per_file
+-------------------------
+                     500
+(1 row)
+
+RESET
+ lance_max_rows_per_file
+-------------------------
+                       0
+(1 row)
+
+ readahead
+-----------
+         2
+(1 row)
+```
+
+- `SET` 接受字符串字面量形式的整数（`'500'`）与裸整数两种写法；超出列类型范围的值报 `22003`。
+- 值类型由设置类型决定：两个写入设置是 `UBIGINT`，不能为负；四个扫描设置是 `BIGINT`，`-1` 是合法值。
+- 连接断开后改动不保留；需要跨连接固定取值时，在每次连接初始化脚本里执行 `SET`，不要在会话里假设已持久化。
+
+## 3. 写入切分：lance_max_rows_per_file
+
+`lance_max_rows_per_file` 设置 `COPY ... TO (FORMAT lance)` 单个数据文件与片段的默认行数上限；语句里显式写了 `max_rows_per_file` 时以语句选项为准。把它设成 500 再写入 3000 行，`pg_class.fragments_json` 里出现 6 个片段、每个 500 行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET lance_max_rows_per_file = 500;
+CREATE OR REPLACE TABLE public.split_events (id BIGINT) LOCATION '/tmp/hyleon-example/analytics/split_events.lance';
+COPY (SELECT i FROM range(1, 3001) t(i)) TO '/tmp/hyleon-example/analytics/split_events.lance' (FORMAT lance, mode 'overwrite');
+SELECT json_array_length(fragments_json::JSON) AS fragments,
+       json_extract(fragments_json::JSON, '$[*].num_rows') AS rows_per_fragment
+FROM pg_catalog.pg_class WHERE relname = 'split_events';
+```
+
+```text
+SET
+SET
+CREATE TABLE
+ Count
+-------
+  3000
+(1 row)
+
+ fragments |     rows_per_fragment
+-----------+---------------------------
+         6 | {500,500,500,500,500,500}
+(1 row)
+```
+
+同样的 3000 行，把设置恢复默认后只写出 1 个片段：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+RESET lance_max_rows_per_file;
+CREATE OR REPLACE TABLE public.single_events (id BIGINT) LOCATION '/tmp/hyleon-example/analytics/single_events.lance';
+COPY (SELECT i FROM range(1, 3001) t(i)) TO '/tmp/hyleon-example/analytics/single_events.lance' (FORMAT lance, mode 'overwrite');
+SELECT json_array_length(fragments_json::JSON) AS fragments,
+       json_extract(fragments_json::JSON, '$[*].num_rows') AS rows_per_fragment
+FROM pg_catalog.pg_class WHERE relname = 'single_events';
+```
+
+```text
+SET
+RESET
+CREATE TABLE
+ Count
+-------
+  3000
+(1 row)
+
+ fragments | rows_per_fragment
+-----------+-------------------
+         1 | {3000}
+(1 row)
+```
+
+- `fragments_json` 是 JSON 数组；`json_array_length` 数字段数，`json_extract` 取每个片段的 `num_rows`，配合起来读切分结果。
+- 上限只影响写入切分，不改变行数：两种写法都写入 3000 行。
+- 切分出来的小片段由 [OPTIMIZE](/sql-language/other-statements/optimize/) 合并；整理后片段数归 1，行数不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+OPTIMIZE TABLE public.split_events;
+SELECT json_array_length(fragments_json::JSON) AS fragments,
+       json_extract(fragments_json::JSON, '$[*].num_rows') AS rows_per_fragment
+FROM pg_catalog.pg_class WHERE relname = 'split_events';
+```
+
+```text
+SET
+ Operation |                     Target                      |                                              MetricsJSON
+-----------+-------------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/split_events.lance | {"fragment_compaction":{"fragments_removed":6,"fragments_added":1,"files_removed":6,"files_added":1}}
+(1 row)
+
+ fragments | rows_per_fragment
+-----------+-------------------
+         1 | {3000}
+(1 row)
+```
+
+- 把上限设得很小会写出很多小片段，读取时逐片段访问的代价上升；写入后按[时间序列分析指南](/sql-language/guides/time-series/)或[索引完整指南](/sql-language/guides/indexes/)的维护节奏合并。
+- 本次实测中 `INSERT` 沿用写入端默认的攒批行为，不切分片段；本节只用 `COPY ... TO (FORMAT lance)` 演示。
+
+## 4. 写入切分：lance_max_bytes_per_file
+
+`lance_max_bytes_per_file` 与 `max_bytes_per_file` 语句选项控制单个数据文件的字节上限；`0` 表示保持引擎默认（`512 MiB`），语句里显式写了 `max_bytes_per_file` 时以语句选项为准。设置可以读取与修改：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW lance_max_bytes_per_file;
+SET lance_max_bytes_per_file = 1048576;
+SHOW lance_max_bytes_per_file;
+RESET lance_max_bytes_per_file;
+SHOW lance_max_bytes_per_file;
+```
+
+```text
+SET
+ lance_max_bytes_per_file
+--------------------------
+                        0
+(1 row)
+
+SET
+ lance_max_bytes_per_file
+--------------------------
+                  1048576
+(1 row)
+
+RESET
+ lance_max_bytes_per_file
+--------------------------
+                        0
+(1 row)
+```
+
+- 默认上限 `512 MiB` 是默认值本身，`0` 不会在 `pg_settings` 里展开成具体字节数；不要把它当成“不限制”。
+- 字节上限与行数上限同时生效，触发先到的那个；小数据集通常先被默认行数上限切分，字节上限只在大字段或大批量写入时起作用。
+- 非整数报 `22P02`，负整数报 `22003`（见第 7 节）。
+
+## 5. 扫描预取
+
+扫描侧有三档预取设置，都只影响读的调度，不改变查询结果。`EXPLAIN (ANALYZE, FORMAT JSON)` 的扫描节点 `extra_info` 会回显预取数量、扫描模式与片段数三个字段（字段名见下方 SQL 输出块里的 JSON 路径）；用 psql 的 `\gset` 把结果存成变量，再用 JSON 路径只取需要的字段：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT i FROM public.split_events WHERE i > 100 \gset
+SELECT json_extract_string(:'explain_value'::JSON, '$.**."Lance Scan Mode"') AS scan_mode,
+       json_extract_string(:'explain_value'::JSON, '$.**."Lance Fragment Readahead"') AS readahead,
+       json_extract_string(:'explain_value'::JSON, '$.**."Lance Fragments"') AS fragments;
+```
+
+```text
+SET
+ scan_mode  | readahead | fragments
+------------+-----------+-----------
+ {fragment} | {2}       | {1}
+(1 row)
+```
+
+- 逐片段扫描（`Scan Mode` 为 `fragment`）时，预取数量来自 `lance_fragment_readahead`；默认 2，改成 8 后同一个查询回显 8：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET lance_fragment_readahead = 8;
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT i FROM public.split_events WHERE i > 100 \gset
+SELECT json_extract_string(:'explain_value'::JSON, '$.**."Lance Scan Mode"') AS scan_mode,
+       json_extract_string(:'explain_value'::JSON, '$.**."Lance Fragment Readahead"') AS readahead;
+RESET lance_fragment_readahead;
+```
+
+```text
+SET
+SET
+ scan_mode  | readahead
+------------+-----------
+ {fragment} | {8}
+(1 row)
+
+RESET
+```
+
+- `lance_small_fragment_readahead` 只在片段数不少于 256、且每个片段都不超过 16 行时接管预取，此时 `Scan Mode` 变为 `dataset`；默认 64，改成 8 后回显 8。先按 `lance_max_rows_per_file = 1` 写出一张 300 行的表，得到 300 个单行片段：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET lance_max_rows_per_file = 1;
+CREATE OR REPLACE TABLE public.tiny_events (id BIGINT) LOCATION '/tmp/hyleon-example/analytics/tiny_events.lance';
+COPY (SELECT i FROM range(1, 301) t(i)) TO '/tmp/hyleon-example/analytics/tiny_events.lance' (FORMAT lance, mode 'overwrite');
+RESET lance_max_rows_per_file;
+SELECT json_array_length(fragments_json::JSON) AS fragments
+FROM pg_catalog.pg_class WHERE relname = 'tiny_events';
+```
+
+```text
+SET
+SET
+CREATE TABLE
+ Count
+-------
+   300
+(1 row)
+
+RESET
+ fragments
+-----------
+       300
+(1 row)
+```
+
+该表走小片段扫描器：默认预取 64，改成 8 后回显 8：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT i FROM public.tiny_events WHERE i > 100 \gset
+SELECT json_extract_string(:'explain_value'::JSON, '$.**."Lance Scan Mode"') AS scan_mode,
+       json_extract_string(:'explain_value'::JSON, '$.**."Lance Fragment Readahead"') AS readahead,
+       json_extract_string(:'explain_value'::JSON, '$.**."Lance Rows Scanned"') AS rows_scanned;
+SET lance_small_fragment_readahead = 8;
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT i FROM public.tiny_events WHERE i > 100 \gset
+SELECT json_extract_string(:'explain_value'::JSON, '$.**."Lance Scan Mode"') AS scan_mode,
+       json_extract_string(:'explain_value'::JSON, '$.**."Lance Fragment Readahead"') AS readahead;
+RESET lance_small_fragment_readahead;
+```
+
+```text
+SET
+ scan_mode | readahead | rows_scanned
+-----------+-----------+--------------
+ {dataset} | {64}      | {200}
+(1 row)
+
+SET
+ scan_mode | readahead
+-----------+-----------
+ {dataset} | {8}
+(1 row)
+
+RESET
+```
+
+- 小片段表是“片段多、每个片段行数少”的极端形状；两路扫描都只返回满足过滤的 200 行，切成更多片段不改变结果。
+- `lance_batch_readahead` 控制数据集扫描流中保持的批次预取数，默认 8；它可以读写，但当前版本的 `EXPLAIN` 不单独回显这一项，所以不在计划里断言它：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW lance_batch_readahead;
+SET lance_batch_readahead = 16;
+SHOW lance_batch_readahead;
+RESET lance_batch_readahead;
+```
+
+```text
+SET
+ lance_batch_readahead
+-----------------------
+                     8
+(1 row)
+
+SET
+ lance_batch_readahead
+-----------------------
+                    16
+(1 row)
+
+RESET
+```
+
+- 预取设置只改并发读取的调度，不改变顺序与行数；写端的小片段问题根治在写入切分与合并，不在读端预取。
+
+## 6. 延迟物化：lance_deferred_materialization
+
+`lance_deferred_materialization` 默认开启：过滤无法下推到扫描时，扫描先只读过滤列与行号，命中的行再取重列（如 `BLOB`、大文本），`EXPLAIN` 的 `extra_info` 会给出是否延迟物化与延迟物化的列两个字段（字段名见下方输出块）。先写一张带 2000 字节 `BLOB` 列的表，再对不可下推的过滤（`id::VARCHAR LIKE '%3%'`）看计划：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT 1::BIGINT AS id, 10::INTEGER AS category, 'aaa'::VARCHAR AS name, repeat('x', 2000)::BLOB AS blob_data
+  UNION ALL SELECT 2, 20, 'bbb', repeat('y', 2000)::BLOB
+  UNION ALL SELECT 3, 10, 'ccc', repeat('z', 2000)::BLOB
+  UNION ALL SELECT 4, 30, 'ddd', repeat('w', 2000)::BLOB
+) TO '/tmp/hyleon-example/analytics/heavy_events.lance' (FORMAT lance, mode 'overwrite');
+SELECT id, octet_length(blob_data) AS blob_len
+FROM '/tmp/hyleon-example/analytics/heavy_events.lance'
+WHERE id::VARCHAR LIKE '%3%'
+ORDER BY id;
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id, octet_length(blob_data) AS blob_len FROM '/tmp/hyleon-example/analytics/heavy_events.lance' WHERE id::VARCHAR LIKE '%3%' ORDER BY id \gset
+SELECT json_extract_string(:'explain_value'::JSON, '$.**."Lance Deferred Materialization"') AS deferred,
+       json_extract_string(:'explain_value'::JSON, '$.**."Lance Deferred Columns"') AS deferred_columns;
+```
+
+```text
+SET
+ Count
+-------
+     4
+(1 row)
+
+ id | blob_len
+----+----------
+  3 |     2000
+(1 row)
+
+ deferred | deferred_columns
+----------+------------------
+ {true}   | {blob_data}
+(1 row)
+```
+
+关闭该设置后，同一个查询不再延迟取重列，延迟物化字段变为 `false`，结果不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET lance_deferred_materialization = false;
+EXPLAIN (ANALYZE, FORMAT JSON) SELECT id, octet_length(blob_data) AS blob_len FROM '/tmp/hyleon-example/analytics/heavy_events.lance' WHERE id::VARCHAR LIKE '%3%' ORDER BY id \gset
+SELECT json_extract_string(:'explain_value'::JSON, '$.**."Lance Deferred Materialization"') AS deferred;
+RESET lance_deferred_materialization;
+```
+
+```text
+SET
+SET
+ deferred
+----------
+ {false}
+(1 row)
+
+RESET
+```
+
+- 延迟物化只在“过滤不能下推”且查询确实要取重列时出现；可下推的等值过滤（如 `category = 10`）不走这条路径。
+- 结果始终只有 `id = 3` 一行，`blob_len` 为 2000；两种模式返回同样的行与列。
+
+## 7. 作用域、回滚与错误分支
+
+六个设置都是会话级：`SET` 只影响当前连接，另一个连接仍读到默认值。它们与 `TimeZone` 的另一个差别在回滚：事务里 `SET` 后再 `ROLLBACK`，这些设置保留新值，而 `TimeZone` 回到事务前的值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET lance_fragment_readahead = 6;
+SET TimeZone = 'Asia/Shanghai';
+SHOW lance_fragment_readahead;
+SHOW TimeZone;
+ROLLBACK;
+SHOW lance_fragment_readahead;
+SHOW TimeZone;
+RESET lance_fragment_readahead;
+```
+
+```text
+SET
+BEGIN
+SET
+SET
+ lance_fragment_readahead
+--------------------------
+                        6
+(1 row)
+
+   TimeZone
+---------------
+ Asia/Shanghai
+(1 row)
+
+ROLLBACK
+ lance_fragment_readahead
+--------------------------
+                        6
+(1 row)
+
+ TimeZone
+----------
+ UTC
+(1 row)
+
+RESET
+```
+
+- `SET LOCAL` 同样不会回滚：它对这两个设置与普通 `SET` 等价；需要临时值就在事务外用 `RESET` 恢复。
+- 连接断开即丢失新值；连接池复用连接时不要依赖前一个请求留下的值。
+- 值类型不对报 `22P02`，超出类型范围报 `22003`；`SET` 未知名报 `42704`，`SHOW` 未知名按对象名解析报 `42P01`。
+- 三档预取设置在扫描读取时要求取值在 `[-1, 1048576]` 内，超出时该次扫描报 `Invalid Input Error: <设置名> must be between -1 and 1048576, <值> given`；`SET` 本身不检查这个上界。
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SET lance_max_rows_per_file = 'abc';
+-- ERROR: 22003
+SET lance_max_bytes_per_file = -1;
+-- ERROR: 42704
+SET "lance_unknown_option" = 1;
+-- ERROR: 42P01
+SHOW "lance_unknown_option";
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22003
+ERROR:  42704
+ERROR:  42P01
+```
+
+| 场景 | SQLSTATE | 处理 |
+| --- | --- | --- |
+| 写入设置为非整数或带单位 | `22P02` | 写整数，或写成 `'1048576'` 这类字符串字面量 |
+| 写入设置传负数 | `22003` | 用 `0` 表示保持默认，不要写负数 |
+| `SET` 未知设置名 | `42704` | 对照配置索引拼写 |
+| `SHOW` 未知设置名 | `42P01` | 同上；`SHOW` 与 `SET` 的未知名不是同一类 |
+| 只读 catalog 上执行写入切分设置 | 不适用 | 设置本身可读写，读取数据集不受影响 |
+
+## 8. 限制与注意
+
+| 限制 | 说明 |
+| --- | --- |
+| 会话级、不持久 | `SET` 只改当前连接，断开即回到默认；持久值写在每次连接后的初始化里 |
+| 事务不回滚 | 事务里 `SET` 后 `ROLLBACK` 保留新值，与 `TimeZone` 不同；需要恢复就显式 `RESET` |
+| 写入设置只管 `COPY` | `lance_max_rows_per_file` 与 `lance_max_bytes_per_file` 影响 `COPY ... TO (FORMAT lance)` 的写出切分 |
+| 显式选项优先 | 语句里写了 `max_rows_per_file` / `max_bytes_per_file` 时，以语句选项为准，设置不覆盖 |
+| `lance_batch_readahead` 不回显 | 当前版本的 `EXPLAIN` 不单独输出该字段，只能用 `SHOW` 与 `current_setting()` 核对 |
+| 预取不改结果 | 预取与延迟物化只改读取调度与列物化顺序，查询结果与行数不变 |
+| 小片段表判定 | 片段数不少于 256 且每个片段不超过 16 行才切换到 `dataset` 扫描器；混合大小仍逐片段扫描 |
+
+## 9. 清理
+
+示例在 `analytics` 下创建了若干表与数据集文件，结束后按需清理：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.split_events;
+DROP TABLE IF EXISTS public.single_events;
+DROP TABLE IF EXISTS public.tiny_events;
+PURGE TABLE IF EXISTS public.split_events;
+PURGE TABLE IF EXISTS public.single_events;
+PURGE TABLE IF EXISTS public.tiny_events;
+```
+
+```text
+SET
+DROP TABLE
+DROP TABLE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 表删除后进入 `dropped` 状态，`PURGE` 才释放存储；`/tmp/hyleon-example/analytics/` 下的 `heavy_events.lance` 等路径数据集按需删除。
+- 清理前确认没有其他会话还在读这些表。
+
+## 相关
+
+- [COPY ... TO（数据集格式）](/sql-language/other-statements/copy-dataset/)
+- [OPTIMIZE](/sql-language/other-statements/optimize/)
+- [数据写入与片段缓存](/internals/writes-and-fragments/)
+- [用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)
+- [配置索引](/appendixes/config-index/)
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)

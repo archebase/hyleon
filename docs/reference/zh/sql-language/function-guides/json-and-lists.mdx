@@ -1,0 +1,837 @@
+---
+title: JSON、列表与结构函数
+description: JSON 读写与提取、列表构造与 lambda、map 与 struct 取值，以及它们与 SQL 的配合方式，含实测输出、错误分支与边界。
+sidebar:
+  order: 16
+---
+
+## 本页范围
+
+本页按任务讲解半结构化数据的处理：`JSON` 列的提取、构造、修改与聚合，列表（`LIST`）的取值、变换、过滤与归约，以及结构（`STRUCT`）与映射（`MAP`）的取值。逐函数的签名与示例见[JSON 函数](/sql-language/functions-and-operators/json/)与[集合函数](/sql-language/functions-and-operators/collection/)，按分类索引见[函数与运算符](/sql-language/functions-and-operators/)。`json_each` 这类在 `FROM` 中展开 JSON 的表函数见[表函数基础](/sql-language/function-guides/table-functions/)。
+
+本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误输出用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 示例数据
+
+本页在 `analytics.public.events` 上演示：三行事件，`payload` 是 `JSON`，`tags` 是 `VARCHAR[]`。先重建表并写入三行：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  payload JSON,
+  tags VARCHAR[]
+);
+INSERT INTO public.events VALUES
+  (1, 'login', '{"user":"alice","score":10}', ['a','b']),
+  (2, 'login', '{"user":"bob","score":20}', ['b']),
+  (3, 'logout', '{"user":"alice","score":5}', ['a','c']);
+
+SELECT id, kind, payload, tags FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  kind  |           payload           | tags
+----+--------+-----------------------------+-------
+  1 | login  | {"score":10,"user":"alice"} | {a,b}
+  2 | login  | {"score":20,"user":"bob"}   | {b}
+  3 | logout | {"score":5,"user":"alice"}  | {a,c}
+(3 rows)
+```
+
+- `id` 唯一，用来固定排序；`kind` 是分组键；`payload` 是带 `user` 与 `score` 两个字段的对象；`tags` 是字符串列表。
+- `JSON` 列在表格里按文本显示，键顺序以规范化后的结果为准（例子中 `score` 排在 `user` 前），不要依赖键的书写顺序。
+- 准备块先 `DROP TABLE` 再 `PURGE TABLE`，保证重复执行时不会撞上已删除对象留下的占位；不需要保留数据时才这样做。
+- 输出里的 `ok` 结果集与命令标签都是服务端真实返回，这里按实测照录。
+- 阅读对象里的字段时，统一在 `WHERE` 或 `ORDER BY` 中写 `id`；`json_each`、`unnest` 等多行输出都要显式排序，结果才确定。
+
+## 数据形态
+
+| 形态 | 说明 | 取值方式 |
+| --- | --- | --- |
+| `JSON` | 存成文本的对 JSON 值（对象、数组、标量） | `->`、`->>` 运算符，或 `json_extract`、`json_extract_string`、`json_value` |
+| 列表 | 有序、可重复的同类元素，下标从 1 开始 | `list_extract`、`list_count`、`list_contains`，越界返回 NULL |
+| 结构 | 命名字段的有序集合（`STRUCT`），字段按名字取值 | `struct_extract`、`struct_keys`、`struct_pack` |
+| 映射 | 键值对集合（`MAP`），键唯一，按键查找 | `map_extract` 返回列表，`map_keys`、`map_values` |
+| 聚合结果 | 一组行合成一个 JSON 值或列表 | `json_group_array`、`json_group_object`、`list_aggregate` |
+
+- 取值前先确认列的实际类型：`JSON` 列用 `json_*` 函数或 `->`/`->>` 运算符；`VARCHAR` 文本要先 `CAST` 成 `JSON`。
+- 列表元素类型要一致，混合字面量会提升为更宽类型；`STRUCT` 与 `MAP` 的字段名大小写敏感。
+- 结构化取值只用对应形态的函数：`struct_extract` 只认字段名，`map_extract` 只按键，二者不能混用。
+
+## 判断 JSON 与读取字段
+
+`json_type` 与 `json_valid` 判断值的种类与合法性，`json_array_length` 统计数组长度；三列一起查可以确认数据形态：
+
+```sql
+SELECT json_type(payload) AS payload_type, json_valid(payload) AS json_ok, json_array_length(tags) AS tag_count
+FROM public.events WHERE id = 1;
+```
+
+```text
+ payload_type | json_ok | tag_count
+--------------+---------+-----------
+ OBJECT       | t       |         2
+(1 row)
+```
+
+- `json_type` 返回 `OBJECT`、`ARRAY`、`VARCHAR`、`UBIGINT` 等类型名；`json_valid` 校验文本是否符合 JSON 语法。
+- `json_array_length` 对数组返回元素个数，对对象返回 `0`，不是报错；判断数组前先用 `json_type` 确认是 `ARRAY`。
+- `json_array_length` 也能直接接受 `VARCHAR[]` 列表（`tags` 是列表列），这里返回 `2`，与 `list_count` 同行一致。
+
+按字段取文本用 `json_extract_string`，取结构化值用 `json_extract`；`->` 与 `->>` 是同一件事的运算符写法：
+
+```sql
+SELECT id, json_extract_string(payload, '$.user') AS username, json_extract(payload, '$.score') AS score_json
+FROM public.events ORDER BY id;
+```
+
+```text
+ id | username | score_json
+----+----------+------------
+  1 | alice    | 10
+  2 | bob      | 20
+  3 | alice    | 5
+(3 rows)
+```
+
+```sql
+SELECT id, payload ->> 'user' AS user_text, payload -> 'score' AS score_json
+FROM public.events ORDER BY id;
+```
+
+```text
+ id | user_text | score_json
+----+-----------+------------
+  1 | alice     | 10
+  2 | bob       | 20
+  3 | alice     | 5
+(3 rows)
+```
+
+- `json_extract_string` 返回去掉引号后的文本；`json_extract`、`->` 保留 JSON 形态，字符串值在表格里带双引号，数值与布尔原样。
+- `->>` 等价于 `json_extract_string`，`->` 等价于 `json_extract`；路径写法一致，从 `$` 开始，用 `.` 取对象字段。
+- 字段不存在时两边都返回 NULL，不报错；要区分「字段为空」与「字段不存在」，用 `json_exists` 或 `->` 取后与 NULL 比较。
+- 路径嵌套多级时按层写，例如 `$.a.b`，不要一次写过长表达式。
+
+`json_value` 把标量转成 `VARCHAR` 文本，缺失字段返回 NULL；JSON 字符串值会带上双引号，和 `json_extract_string` 去掉引号的文本不同：
+
+```sql
+SELECT json_value(payload, '$.user') AS value_user, json_value(payload, '$.missing') AS value_missing
+FROM public.events WHERE id = 1;
+```
+
+```text
+ value_user | value_missing
+------------+---------------
+ "alice"    |
+(1 row)
+```
+
+- `json_value` 返回 `VARCHAR`，但 JSON 字符串值保留引号（示例里是 `"alice"`）；要无引号的文本用 `json_extract_string`，要与文本相等比较时先确认引号。
+- `json_extract` 返回 `JSON`，与 `json_value` 在比较与拼接时行为不同；需要文本时按是否保留引号选择函数。
+- 缺失字段返回 NULL；对 NULL 做数值比较结果为 NULL，过滤时不会命中。
+- 需要数值参与比较时先 `CAST`，例如 `(payload ->> 'score')::INTEGER`：
+
+```sql
+SELECT (payload ->> 'score')::INTEGER AS score FROM public.events ORDER BY id;
+```
+
+```text
+ score
+-------
+    10
+    20
+     5
+(3 rows)
+```
+
+- 文本转数值失败（例如 `'abc'` 转 `INTEGER`）返回 `22P02`；写入前或比较前先确认字段内容。
+- 整数、浮点取值的结果列名以别名或表达式文本为准，示例统一写别名，客户端按别名读取。
+- 深层结构先 `$` 取一层再取下一层；`json_extract` 带多层路径（`$.a.b`）在目标不是对象时返回 NULL。
+
+## 键、结构与包含判断
+
+`json_keys` 列出顶层字段名，`json_structure` 给出字段与类型，`json_contains` 判断是否包含给定子结构：
+
+```sql
+SELECT id, json_keys(payload) AS keys FROM public.events ORDER BY id;
+```
+
+```text
+ id |     keys
+----+--------------
+  1 | {score,user}
+  2 | {score,user}
+  3 | {score,user}
+(3 rows)
+```
+
+```sql
+SELECT json_structure(payload) AS structure FROM public.events WHERE id = 2;
+```
+
+```text
+              structure
+--------------------------------------
+ {"score":"UBIGINT","user":"VARCHAR"}
+(1 row)
+```
+
+```sql
+SELECT json_contains(payload, '{"user":"alice"}'::JSON) AS has_alice FROM public.events WHERE id = 1;
+```
+
+```text
+ has_alice
+-----------
+ t
+(1 row)
+```
+
+```sql
+SELECT json_contains(payload, '{"user":"bob"}'::JSON) AS has_bob FROM public.events WHERE id = 1;
+```
+
+```text
+ has_bob
+---------
+ f
+(1 row)
+```
+
+- `json_keys` 返回列表，键的顺序按规范化后排列，不要依赖写入顺序；要稳定输出时对列表结果 `list_sort` 再比较。
+- `json_structure` 返回一个 `JSON` 文本，字段名与类型都在里面，适合核对写入后的字段类型。
+- `json_contains` 做包含判断，不是相等判断：`{"user":"alice"}` 被包含就算命中，`{"user":"bob"}` 没有就返回 `f`。
+- 数组长度用 `json_array_length` 判断，对对象返回 `0`，不要拿它判断对象键数。
+
+## 构造与修改 JSON
+
+`json_object` 与 `json_array` 构造 JSON 值，`json_merge_patch` 按补丁合并：
+
+```sql
+SELECT json_object('user', 'alice', 'score', 10) AS obj, json_array(1, 2, 3) AS arr;
+```
+
+```text
+             obj             |   arr
+-----------------------------+---------
+ {"user":"alice","score":10} | [1,2,3]
+(1 row)
+```
+
+```sql
+SELECT json_merge_patch('{"a":1,"b":2}'::JSON, '{"b":null,"c":3}'::JSON) AS merged;
+```
+
+```text
+    merged
+---------------
+ {"a":1,"c":3}
+(1 row)
+```
+
+```sql
+SELECT json_merge_patch(payload, '{"score":0}'::JSON) AS patched FROM public.events WHERE id = 1;
+```
+
+```text
+          patched
+----------------------------
+ {"user":"alice","score":0}
+(1 row)
+```
+
+- `json_object` 的参数按「键、值、键、值」成对写；参数个数必须是偶数，否则报错。
+- `json_merge_patch` 按 JSON 合并补丁规则工作：值 `null` 表示删除该键，其余值覆盖或新增；示例里 `"b":null` 把 `b` 删掉、`c` 加进来。
+- `json_pretty` 把 JSON 文本按缩进格式化，输出多行，行首空格保留；在 psql 表格里显示为带 `+` 续行的单元格：
+
+```sql
+SELECT json_pretty('{"user":"alice","score":10}'::JSON) AS pretty;
+```
+
+```text
+        pretty
+----------------------
+ {                   +
+     "user": "alice",+
+     "score": 10     +
+ }
+(1 row)
+```
+
+- `json_pretty` 只格式化文本，不改变值；用于展示或排查，不适合作为比较结果。
+- `json_set`、`json_insert`、`json_replace`、`json_remove` 修改 JSON：`set` 覆盖或新增，`insert` 只在键不存在时写入，`replace` 只替换已有键，`remove` 删除指定路径：
+
+```sql
+SELECT json_set('{"a":1}'::JSON, '$.b', '2'::JSON) AS set_result, json_insert('{"a":1}'::JSON, '$.a', '2'::JSON) AS insert_result;
+```
+
+```text
+  set_result   | insert_result
+---------------+---------------
+ {"a":1,"b":2} | {"a":1}
+(1 row)
+```
+
+```sql
+SELECT json_replace('{"a":1}'::JSON, '$.a', '2'::JSON) AS replace_result, json_remove('{"a":1,"b":2}'::JSON, '$.b') AS remove_result;
+```
+
+```text
+ replace_result | remove_result
+----------------+---------------
+ {"a":2}        | {"a":1}
+(1 row)
+```
+
+- 修改类函数的值参数要求 `JSON` 类型；直接写数字或字符串会报类型不匹配的绑定错误，需写成 `'2'::JSON`。
+- `json_insert` 对已存在的键不生效，示例里 `$.a` 已存在，结果保持 `{"a":1}`；覆盖用 `json_set` 或 `json_replace`。
+- 修改函数返回新的 JSON 值，不改原列；要落库用 `UPDATE ... SET payload = json_set(...)`。
+- 深层路径 `$.b.c` 取值返回该层标量，缺失路径返回 NULL：
+
+```sql
+SELECT json_extract('{"a":1,"b":{"c":2}}'::JSON, '$.b.c') AS nested, json_extract('{"a":1}'::JSON, '$.x') AS missing;
+```
+
+```text
+ nested | missing
+--------+---------
+ 2      |
+(1 row)
+```
+
+## 列表取值
+
+列表下标从 1 开始；`list_count` 统计元素个数，`list_extract` 按下标取值，越界或负下标按需确认：
+
+```sql
+SELECT id, list_count(tags) AS tag_count, list_extract(tags, 1) AS first_tag FROM public.events ORDER BY id;
+```
+
+```text
+ id | tag_count | first_tag
+----+-----------+-----------
+  1 |         2 | a
+  2 |         1 | b
+  3 |         2 | a
+(3 rows)
+```
+
+- 下标从 1 开始；`list_extract(tags, -1)` 取最后一个元素，负下标从末尾算起。
+- 越界下标返回 NULL 而不是报错；`list_extract([1, 2], 5)` 得到 NULL，`list_count([])` 得到 `0`。
+- 列表列在表格里显示为 `{a,b}` 形式；`json_array_length` 对列表列同样返回元素个数。
+
+`list_contains` 判断元素是否在列表里，`list_position` 返回第一次出现的位置：
+
+```sql
+SELECT id, list_contains(tags, 'a') AS has_a FROM public.events ORDER BY id;
+```
+
+```text
+ id | has_a
+----+-------
+  1 | t
+  2 | f
+  3 | t
+(3 rows)
+```
+
+```sql
+SELECT list_position(['a', 'b'], 'b') AS pos, list_cosine_distance([1.0, 0.0], [0.0, 1.0]) AS cosine;
+```
+
+```text
+ pos | cosine
+-----+--------
+   2 |      1
+(1 row)
+```
+
+- `list_contains` 按值相等判断，类型不匹配时先转换；`list_position` 找不到时返回 NULL。
+- 越界返回 NULL、空列表计数为 `0` 的边界，在聚合与比较前要显式处理：
+
+```sql
+SELECT list_extract([1, 2], 5) AS oob, list_extract([1, 2], -1) AS negative, list_count([]) AS empty_count;
+```
+
+```text
+ oob | negative | empty_count
+-----+----------+-------------
+     |        2 |           0
+(1 row)
+```
+
+- `list_cosine_distance` 要求两个列表等长，长度不等报 `22P02`；结果按浮点返回。
+- 空列表上做归约（`list_reduce`）不可行，报 `0A000`；先判空再计算。
+
+## 列表增删与拼接
+
+`list_append` 在末尾追加、`list_prepend` 在开头插入、`list_concat` 连接两个列表：
+
+```sql
+SELECT id, list_append(tags, 'z') AS appended, list_prepend('z', tags) AS prepended FROM public.events ORDER BY id;
+```
+
+```text
+ id | appended | prepended
+----+----------+-----------
+  1 | {a,b,z}  | {z,a,b}
+  2 | {b,z}    | {z,b}
+  3 | {a,c,z}  | {z,a,c}
+(3 rows)
+```
+
+```sql
+SELECT list_concat([1, 2], NULL) AS null_concat, list_concat([1], [2, 3]) AS concat_two;
+```
+
+```text
+ null_concat | concat_two
+-------------+------------
+ {1,2}       | {1,2,3}
+(1 row)
+```
+
+- 追加与插入返回新列表，不改原值；示例里对每行 `tags` 各自计算。
+- `list_concat` 跳过 NULL 参数，`NULL` 一侧不改变结果；两个列表按顺序连接。
+- 拼接后要确定顺序，用 `list_sort` 再比较；`list_distinct` 去重但不保序：
+
+```sql
+SELECT list_sort([3, 1, 2]) AS sorted, list_sort(list_distinct([1, 2, 2, 3])) AS uniq;
+```
+
+```text
+ sorted  |  uniq
+---------+---------
+ {1,2,3} | {1,2,3}
+(1 row)
+```
+
+- `list_distinct` 同时去掉 NULL；去重后再 `list_sort` 才能得到确定列表：
+
+```sql
+SELECT list_sort(list_distinct([3, 1, 3, NULL, 2])) AS cleaned;
+```
+
+```text
+ cleaned
+---------
+ {1,2,3}
+(1 row)
+```
+
+## 列表变换与归约
+
+`list_transform` 对每个元素应用 lambda，`list_filter` 只保留条件为真的元素，`list_reduce` 逐对归约成一个值：
+
+```sql
+SELECT list_filter([1, 2, 3, 4], lambda x: x % 2 = 0) AS evens, list_transform([1, 2, 3], lambda x: x * 2) AS doubled;
+```
+
+```text
+ evens | doubled
+-------+---------
+ {2,4} | {2,4,6}
+(1 row)
+```
+
+```sql
+SELECT id, list_transform(tags, lambda t: upper(t)) AS upper_tags FROM public.events ORDER BY id;
+```
+
+```text
+ id | upper_tags
+----+------------
+  1 | {A,B}
+  2 | {B}
+  3 | {A,C}
+(3 rows)
+```
+
+```sql
+SELECT list_reduce([1, 2, 3], lambda x, y: x + y) AS reduced;
+```
+
+```text
+ reduced
+---------
+       6
+(1 row)
+```
+
+- lambda 参数只在函数内部可见，不要与外层列名重名；返回类型必须与元素类型兼容，否则报 `42804`。
+- `list_filter` 的条件必须返回布尔值；返回 NULL 的行不保留。
+- `list_reduce` 从第一个元素起逐对计算，没有初值参数；空列表上报 `0A000`。
+- 变换与过滤返回新列表；嵌套 lambda 时尽量拆成两步查询，便于核对中间结果。
+
+按名聚合用 `list_aggregate`，常用聚合名有 `sum`、`mean`、`max`；也有 `list_max`、`list_avg`、`list_median` 等直接给出的聚合：
+
+```sql
+SELECT list_aggregate([1, 2, 3], 'sum') AS total, list_aggregate([1, 2, 3], 'mean') AS mean, list_aggregate([1, 2, 3], 'max') AS max_val;
+```
+
+```text
+ total | mean | max_val
+-------+------+---------
+     6 |    2 |       3
+(1 row)
+```
+
+```sql
+SELECT list_max([1, 2, 3]) AS max_val, list_avg([1, 2, 3]) AS avg_val, list_median([1, 2, 3]) AS median_val;
+```
+
+```text
+ max_val | avg_val | median_val
+---------+---------+------------
+       3 |       2 |          2
+(1 row)
+```
+
+- `list_aggregate` 的第二个参数是聚合名文本，写错报 `42883`；不确定时先查函数参考或使用 `list_max` 这类具名函数。
+- `list_max`、`list_avg`、`list_median` 接受列表；空列表返回 NULL，不报错。
+
+## 结构与映射
+
+`struct_pack` 用命名参数构造结构，`struct_extract` 按字段名取值，`struct_keys` 列出字段名：
+
+```sql
+SELECT struct_pack(user := 'alice', score := 10) AS packed, struct_extract(struct_pack(user := 'alice', score := 10), 'user') AS user_name;
+```
+
+```text
+            packed            | user_name
+------------------------------+-----------
+ {'user': alice, 'score': 10} | alice
+(1 row)
+```
+
+```sql
+SELECT struct_keys({'a': 1, 'b': 2}) AS struct_keys;
+```
+
+```text
+ struct_keys
+-------------
+ {a,b}
+(1 row)
+```
+
+- 结构在表格里显示为 `{'field': value}`；字段名大小写敏感，`struct_extract` 用到不存在的字段名报 `42804`。
+- 字段缺失时不会返回 NULL，而是报错；取值前用 `struct_keys` 核对字段名。
+- `STRUCT` 的字段按名字访问，`MAP` 按键访问；两者不能互换。
+
+`map` 由键列表与值列表构造，`map_keys` 与 `map_values` 列出两边，`map_extract` 按键取值并返回列表：
+
+```sql
+SELECT map(['a', 'b'], [1, 2]) AS m, map_keys(map(['a', 'b'], [1, 2])) AS mk, map_values(map(['a', 'b'], [1, 2])) AS mv;
+```
+
+```text
+     m      |  mk   |  mv
+------------+-------+-------
+ {a=1, b=2} | {a,b} | {1,2}
+(1 row)
+```
+
+```sql
+SELECT map_extract(map(['a', 'b'], [1, 2]), 'b') AS b, map_extract(map(['a', 'b'], [1, 2]), 'z') AS z;
+```
+
+```text
+  b  | z
+-----+----
+ {2} | {}
+(1 row)
+```
+
+- `map_extract` 返回列表而不是标量；需要标量时取下标，例如 `map_extract(...)[1]`：
+
+```sql
+SELECT map_extract(map(['a', 'b'], [1, 2]), 'a')[1] AS first_value;
+```
+
+```text
+ first_value
+-------------
+           1
+(1 row)
+```
+
+- 键不存在时返回空列表 `{}`，不是 NULL；`map` 的键必须唯一，重复键报 `22P02`。
+- 键列表与值列表要等长、类型一致；`map_keys` 与 `map_values` 的返回值都是列表，可直接交给 `list_sort` 等函数。
+
+## 聚合成 JSON
+
+`json_group_array` 把分组内的值聚成 JSON 数组，`json_group_object` 聚成 JSON 对象；两者都是宏函数，不接受 `ORDER BY` 或 `DISTINCT`，顺序由外层 `ORDER BY` 决定：
+
+```sql
+SELECT json_extract_string(payload, '$.user') AS user_name, json_group_array(kind) AS kinds
+FROM public.events
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+ user_name |       kinds
+-----------+--------------------
+ alice     | ["login","logout"]
+ bob       | ["login"]
+(2 rows)
+```
+
+```sql
+SELECT id, json_group_object(kind, id) AS obj FROM public.events GROUP BY id ORDER BY id;
+```
+
+```text
+ id |     obj
+----+--------------
+  1 | {"login":1}
+  2 | {"login":2}
+  3 | {"logout":3}
+(3 rows)
+```
+
+- `json_group_array` 的输出是 JSON 数组文本；分组用 `GROUP BY`，排序用外层 `ORDER BY`，数组内元素顺序按输入行顺序。
+- `json_group_object` 的第二个参数是值，第一个参数是键；键必须在分组内唯一，重复键不会去重，而是原样写进同一个对象文本：
+
+```sql
+SELECT json_group_object(kind, id) AS obj FROM public.events;
+```
+
+```text
+               obj
+----------------------------------
+ {"login":1,"login":2,"logout":3}
+(1 row)
+```
+
+- 上例三行的 `kind` 有重复，结果里 `login` 出现两次；按分组键聚合时用 `GROUP BY` 让每个分组内的键唯一，或先用 `SELECT DISTINCT` 去重。
+- 不分组时整表聚成一行：
+
+```sql
+SELECT json_group_array(kind) AS kinds FROM public.events WHERE kind = 'login';
+```
+
+```text
+       kinds
+-------------------
+ ["login","login"]
+(1 row)
+```
+
+- `json_group_array` 是宏函数，内部不能写 `ORDER BY` 或 `DISTINCT`；写进聚合里会在实测中报 `22P02`，见下面的错误分支。
+- 按行分组时把分组键一起选出，并用外层 `ORDER BY` 固定输出顺序：
+
+```sql
+SELECT id, json_group_array(kind) AS kinds FROM public.events GROUP BY id ORDER BY id;
+```
+
+```text
+ id |   kinds
+----+------------
+  1 | ["login"]
+  2 | ["login"]
+  3 | ["logout"]
+(3 rows)
+```
+
+- 分组聚合的输出要加 `ORDER BY`，否则行的顺序不保证；聚合函数不能在同一层反复嵌套。
+- 需要对象数组时用 `json_group_array(json_object(...))`；需要键值对时直接用 `json_group_object`。
+
+## 展开为行
+
+`unnest` 把列表展开成多行，`json_each` 把 JSON 对象展开成键值表：
+
+```sql
+SELECT unnest(tags) AS tag FROM public.events WHERE id = 1 ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ a
+ b
+(2 rows)
+```
+
+```sql
+SELECT key, value, type FROM json_each('{"user":"alice","score":10}'::JSON) ORDER BY key;
+```
+
+```text
+  key  |  value  |  type
+-------+---------+---------
+ score | 10      | UBIGINT
+ user  | "alice" | VARCHAR
+(2 rows)
+```
+
+- `unnest` 的结果顺序不保证，必须配 `ORDER BY`；列表为空时没有行。
+- `json_each` 是表函数，只能出现在 `FROM` 里；标量表达式里写 `SELECT json_each(...)` 会报错。
+- `json_each` 返回 `key`、`value`、`type` 等列；`value` 保留 JSON 形态，字符串带双引号，取文本用 `value` 的字符串化。
+- 把 `json_each` 与别的列一起查时把 JSON 列放进子查询，避免跨行取错值。
+
+## 错误分支（实测）
+
+JSON、列表与结构类的配置错误与参数错误分布在几个 SQLSTATE。错误块只记 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT '{"a":}'::JSON;
+-- ERROR: 22P02
+SELECT 'abc'::INTEGER;
+-- ERROR: 22P02
+SELECT [1, 'a'];
+-- ERROR: 42804
+SELECT list_transform([1, 2], lambda x: x + 'a');
+-- ERROR: 42804
+SELECT struct_extract({'a': 1}::STRUCT(a INTEGER), 'b');
+-- ERROR: 22P02
+SELECT map(['a', 'a'], [1, 2]);
+-- ERROR: 42883
+SELECT list_aggregate([1, 2], 'nope');
+-- ERROR: 22P02
+SELECT list_cosine_distance([1, 2], [1, 2, 3]);
+-- ERROR: 0A000
+SELECT list_reduce([], lambda x, y: x + y);
+-- ERROR: 22P02
+SELECT json_group_array(kind ORDER BY kind) FROM public.events;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42804
+ERROR:  22P02
+ERROR:  42883
+ERROR:  22P02
+ERROR:  0A000
+ERROR:  22P02
+```
+
+| 现象（来自实测） | SQLSTATE | 原因与处理 |
+| --- | --- | --- |
+| `Malformed JSON at byte N of input` | `22P02` | JSON 文本不合法；写入前校验文本，先修输入 |
+| `Could not convert string ... to INT32` | `22P02` | 文本转数值失败；先确认内容，或用 `try_cast` |
+| 混合列表 `[1, 'a']` 转换失败 | `22P02` | 列表元素类型不一致；统一元素类型 |
+| lambda 参数类型不匹配（`x + 'a'`） | `42804` | lambda 表达式类型冲突；显式 `CAST` 或改表达式 |
+| `Could not find key "b" in struct` | `42804` | `struct_extract` 用到不存在的字段；用 `struct_keys` 核对 |
+| `Map keys must be unique` | `22P02` | `map` 的键重复；去重后再构造 |
+| `Aggregate Function with name nope does not exist` | `42883` | `list_aggregate` 的聚合名拼错；对照函数参考 |
+| `list dimensions must be equal` | `22P02` | 余弦距离的两个列表长度不等；先对齐 |
+| `Cannot perform list_reduce on an empty input list` | `0A000` | 空列表不能归约；先判空再计算 |
+| `json_group_array` 用了 `ORDER BY`/`DISTINCT` | `22P02` | 宏函数不支持聚合内排序或去重；改到外层 `ORDER BY` |
+
+- 这些错误都让整条语句失败；多行批量调用里有一行出错，整条语句失败，不会只把那一行置空。
+- 错误消息是英文原文，文档与监控只看 SQLSTATE 与是否成功；排查时按上表的措辞找原因。
+- 把错误示例放进脚本时用 `\set VERBOSITY sqlstate`，输出只有 `ERROR:  <SQLSTATE>`，不依赖英文消息文本。
+- JSON 文本解析失败不做静默修正；路径写错返回 NULL 而不是报错，需要把「字段缺失」与「解析失败」分开处理。
+
+## 转换示例
+
+| 目标 | 组合 | 输出形态 |
+| --- | --- | --- |
+| 字段文本化 / 保留结构 | `json_extract_string` / `json_extract` | 文本 / JSON 值 |
+| 取字段的标量文本 | `json_value` | 文本，缺失返回 NULL |
+| 数组长度 / 对象键清单 | `json_array_length` / `json_keys` | 整数 / 列表 |
+| 构造数组 / 构造对象 | `json_array` / `json_object` | JSON 数组 / JSON 对象 |
+| 合并补丁 / 格式化 | `json_merge_patch` / `json_pretty` | JSON 值 / 多行 JSON 文本 |
+| 列表变换 / 列表过滤 | `list_transform` 加 lambda / `list_filter` 加 lambda | 列表 / 列表 |
+| 列表归约 | `list_reduce` 加 lambda | 标量（空列表报错） |
+| 去重后排序 | `list_distinct` 后接 `list_sort` | 确定列表 |
+| 结构字段 / 映射取值 | `struct_extract` / `map_extract` | 字段值 / 列表 |
+| 聚合成 JSON 数组 / 对象 | `json_group_array` / `json_group_object` | 每行或每组的 JSON 值 |
+| 展开列表 / 展开 JSON | `unnest` / `json_each` | 多行 |
+| 数值比较 | `(payload ->> 'score')::INTEGER` | 整数 |
+
+## 常见错误
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| `22P02` 转换失败 | JSON 文本不合法或类型转换失败 | 写入前校验 JSON；先用小样本验证路径 |
+| `22P02` 路径或类型不匹配 | `json_extract` 路径写错或类型不符 | 用 `json_extract` 逐层验证路径 |
+| `42804` 表达式类型冲突 | lambda 或结构字段类型不一致 | 显式 `CAST` 或改表达式 |
+| `42883` 函数或聚合名不存在 | 函数名拼写、参数个数或聚合名不对 | 查函数索引与函数参考 |
+| `42703` 列不存在 | 查询列名拼错或大小写不一致 | 核对表与列名 |
+| `22P02` 列表维度不一致 | 余弦距离等要求等长的函数传了不等长列表 | 先核对输入长度 |
+| `22P02` 映射键重复 | `map` 的键列表有重复值 | 去重后再构造 |
+| `0A000` 空列表归约 | 空列表上调用 `list_reduce` | 判空或换聚合 |
+| `22P02` 宏函数里写 `ORDER BY` | `json_group_array` 等宏函数不接受聚合内排序 | 改到外层 `ORDER BY` |
+| `57014` 语句被取消 / `53200` 内存不足 | 大 JSON 或列表输入、客户端取消、聚合结果过大 | 拆分或限制输入；先过滤再聚合 |
+| `25006` 只读 catalog | 向只读 catalog 写演示表 | 使用可写 catalog |
+
+## 限制与边界
+
+- 本页列表函数围绕一维列表；嵌套列表、定长数组与结构列的边界以[集合函数](/sql-language/functions-and-operators/collection/)的签名为准。
+- `list_distinct` 不保序、去掉 NULL；需要稳定顺序时再接 `list_sort`。
+- `map_extract` 返回列表，取不到键时返回空列表 `{}` 而不是 NULL；`struct_extract` 取不到字段会报 `42804`。
+- `json_group_array`、`json_group_object` 是宏函数，不接受 `ORDER BY`、`DISTINCT`、`FILTER`；筛选在子查询里完成。
+- `json_merge_patch` 的补丁语义是「值 `null` 删除键」，不是把值改成 NULL；要写入 NULL 用别的写法。
+- 大 JSON 或大列表先提取字段、分批处理后聚合；单条语句的输出长度直接进结果集。
+- `json_each`、`unnest` 的结果顺序不保证，查询必须写 `ORDER BY`。
+- 修改类 JSON 函数的标记参数字符串必须 `::JSON`，直接写标量会报绑定错误。
+
+## 检查清单
+
+- 写入前校验 JSON 文本合法性；复杂路径先用小样本验证，再批量执行；列表元素类型统一，避免隐式提升。
+- 去重后再排序以获得确定输出；lambda 参数不与外层列重名；结构字段名按声明大小写取值。
+- `map_extract` 结果按列表处理；聚合前 `GROUP BY` 并 `ORDER BY` 输出；大 JSON 先提取所需字段再拆分。
+- 长度与下标越界按 NULL 语义处理；只读 catalog 不写入演示表；升级后核对函数签名与返回类型。
+- 提示词、过滤或聚合里用到的 JSON 表达式要能确定返回形状；写进文档的输出用 `psql` 实测捕获。
+- 示例执行后按页首准备块重建表；临时对象用完清理；错误示例带 SQLSTATE。
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| JSON 字段怎么取 | 字符串用 `json_extract_string` 或 `->>`，结构化值用 `json_extract` 或 `->` |
+| 列表下标从几开始 | 从 1 开始；负下标从末尾算起，越界返回 NULL |
+| `list_distinct` 顺序稳定吗 | 不保证；需要稳定输出时再接 `list_sort` |
+| lambda 能引用外层列吗 | 参数只在函数内部可见；避免与外层列重名 |
+| `map_extract` 返回什么 | 按键从 MAP 取值，返回列表；取不到键返回空列表 |
+| 结构字段大小写敏感吗 | 是，按声明字段名取值 |
+| 如何聚合为 JSON 数组或对象 | `json_group_array` 配合 `GROUP BY` 与 `ORDER BY`；`json_group_object` 并保证键唯一 |
+| 大 JSON 怎么处理 | 先提取字段再拆分，避免整段读入 |
+| 列表元素类型能混合吗 | 会被提升为更宽类型，尽量统一 |
+| 为什么列表结果是 NULL | 下标越界或空列表 |
+| 为什么 JSON 解析报错 | 文本不合法或路径类型不匹配 |
+
+## 相关
+
+- [JSON 函数](/sql-language/functions-and-operators/json/)
+- [集合函数](/sql-language/functions-and-operators/collection/)
+- [JSON、列表、结构与映射完整指南](/sql-language/guides/json-lists-and-structs/)：同一批函数按任务串成可重跑的实测流程与错误分支。
+- [表函数基础](/sql-language/function-guides/table-functions/)
+- [字符串、正则与日期时间函数](/sql-language/function-guides/strings-regex-datetime/)
+- [函数与运算符](/sql-language/functions-and-operators/)
+- [函数索引](/appendixes/function-index/)
+- [错误码](/appendixes/errors/)

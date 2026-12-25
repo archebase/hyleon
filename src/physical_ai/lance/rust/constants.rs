@@ -1,0 +1,43 @@
+use std::sync::OnceLock;
+
+pub const DISTANCE_COLUMN: &str = "_distance";
+pub const SCORE_COLUMN: &str = "_score";
+pub const HYBRID_SCORE_COLUMN: &str = "_hybrid_score";
+pub const ROW_ID_COLUMN: &str = "_rowid";
+
+static MAX_EXPR_IR_DEPTH: OnceLock<u32> = OnceLock::new();
+static MAX_EXPR_IR_ARRAY_SIZE: OnceLock<u32> = OnceLock::new();
+
+fn header_integer_constant(name: &str) -> Option<i64> {
+    include_str!("../include/lance_expr_ir.hpp")
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split(['=', ';', ',']).map(str::trim);
+            let declarator = fields.next()?;
+            if declarator.rsplit(char::is_whitespace).next()? != name {
+                return None;
+            }
+            fields.next()?.parse().ok()
+        })
+}
+
+pub fn max_expr_ir_depth() -> u32 {
+    *MAX_EXPR_IR_DEPTH.get_or_init(|| {
+        let declared = header_integer_constant("LANCE_EXPR_IR_MAX_NESTING_DEPTH");
+        u32::try_from(
+            declared
+                .expect("include/lance_expr_ir.hpp must define LANCE_EXPR_IR_MAX_NESTING_DEPTH"),
+        )
+        .expect("LANCE_EXPR_IR_MAX_NESTING_DEPTH has to fit in u32")
+    })
+}
+
+pub fn max_expr_ir_array_size() -> u32 {
+    *MAX_EXPR_IR_ARRAY_SIZE.get_or_init(|| {
+        let declared = header_integer_constant("LANCE_EXPR_IR_MAX_ARRAY_SIZE");
+        u32::try_from(
+            declared.expect("include/lance_expr_ir.hpp must define LANCE_EXPR_IR_MAX_ARRAY_SIZE"),
+        )
+        .expect("LANCE_EXPR_IR_MAX_ARRAY_SIZE has to fit in u32")
+    })
+}

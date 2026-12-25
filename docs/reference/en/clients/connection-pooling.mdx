@@ -1,0 +1,866 @@
+---
+title: Connection pooling
+description: Sizing pools, resetting session state, prepared statements and transactions, health checks and reconnects, and common anti-patterns.
+sidebar:
+  order: 8
+---
+
+This page covers client connection pool design and operations: sizing, connection lifecycle, session state, prepared statements, health checks and reconnects. See [Connections and protocol](/en/clients/wire-protocol/), [Drivers](/en/clients/drivers/) and [Error handling](/en/clients/error-handling/) for related details.
+
+## Pool purpose
+
+Creating a connection requires handshake, auth and session initialization, far costlier than reusing a ready connection; server connections are limited and return `53300` when exhausted. Pooling separates connection reuse from concurrency control: concurrency is bounded by pool size, not request count.
+
+| Factor | Effect |
+| --- | --- |
+| Server limit | `max_connections` is a hard limit; total pool size must stay below it with headroom |
+| Application concurrency | Threads querying simultaneously set the lower bound |
+| Query duration | Long queries hold connections; size for worst case |
+| Databases and accounts | Each database/account group adds its own pool |
+| Operations headroom | Leave connections for backup, troubleshooting and rolling upgrades |
+
+Formula: pool size ≈ peak concurrent queries × average query duration / target queue wait, capped below `max_connections`. Size by concurrency, not request count.
+
+| Input | Value |
+| --- | --- |
+| Peak concurrent queries | 80 |
+| Average query duration | 50 ms |
+| Target queue wait | 10 ms |
+| Estimated pool | 80 × 50 / 10 = 400, capped by server limit |
+| Server `max_connections` | 128 |
+| Conclusion | Total pool must be far below 128, e.g. 64 per instance with headroom |
+
+Estimates give order of magnitude; calibrate with waits and `53300` counts after launch.
+
+| Approach | Result |
+| --- | --- |
+| Thread pool and connection pool equal | Every thread has a connection; queue waits on server |
+| Connection pool smaller than thread pool | Threads wait at checkout, controllable |
+| Multiple checkouts per request | Concurrency amplifies and exhausts pool |
+| Separate async pool | Background tasks do not compete with online queries |
+| Pools by request type | Slow and fast queries isolated |
+
+Keep the connection pool slightly smaller than the thread pool so queuing happens in the application, not the server.
+
+## Pool modes
+
+| Mode | Ownership | Session state | Fit |
+| --- | --- | --- | --- |
+| Per connection (session) | Long-lived client | Persists across requests | Prepared statements or session settings |
+| Per transaction | Returned after each transaction | Not preserved across transactions | High concurrency, short transactions, no session dependency |
+| Per statement | Returned after each statement | Unreliable | Rare; limited transaction semantics |
+
+Choose by session dependency: session mode if needed, otherwise transaction mode lowers connection count. Confirm transaction boundaries and prepared-statement lifetime before switching. The pool unit is a connection and the transaction unit is a transaction; one request may run multiple transactions while holding one connection at a time. Never return a connection before the transaction ends — return means commit or rollback completed. Long transactions spanning requests hold connections and drain the pool; read-only queries in transactions also return after commit/rollback.
+
+Lifecycle:
+
+1. On checkout confirm usability, running a light query if needed.
+2. Reset session state before request end (roll back open transactions, reset settings).
+3. Return connection; pool checks health.
+4. Close and rebuild after idle timeout so idle connections dropped by middleboxes are replaced.
+
+State to handle before return:
+
+| State | Risk | Reset |
+| --- | --- | --- |
+| Open transaction | Next request inherits it | Roll back |
+| Session settings | Timezone, `search_path` or driver params leak | `RESET` or set explicitly |
+| Current catalog | Previous request switched database | Switch back to default |
+| Temp tables and cursors | Leftovers affect later requests | Drop or use dedicated connection |
+| Error state | Connection in failed transaction | Roll back before return |
+
+Do not rely on the next request setting up state; reset explicitly. Manage prepared-statement caches per connection: clear on rebuild; transaction-mode reuse requires statements prepared before return and the connection not rebuilt; isolate names per connection or use driver auto names. Clean extended-query portals on Sync/idle; do not accumulate portals in long transactions.
+
+## Session state reset (measured)
+
+Pooled connections are reused per session; without reset before return, the next request inherits the timezone, `application_name` or `search_path`. The outputs below were captured with `psql -X -P pager=off` with trailing spaces removed. First create a small shared table in `analytics`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.pool_state (id BIGINT, label VARCHAR);
+INSERT INTO public.pool_state VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.pool_state ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+After changing session parameters, `DISCARD ALL` returns `timezone` and `application_name` to defaults; the current catalog switched with `USE` and the `search_path` derived from it are not parameter state and stay on `analytics`:
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Shanghai';
+SET application_name = 'pool-example';
+SHOW timezone;
+SHOW application_name;
+DISCARD ALL;
+SHOW timezone;
+SHOW application_name;
+SHOW search_path;
+SELECT current_database();
+```
+
+```text
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+ application_name
+------------------
+ pool-example
+(1 row)
+
+DISCARD ALL
+ timezone
+----------
+ UTC
+(1 row)
+
+ application_name
+------------------
+ psql
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ current_database()
+--------------------
+ analytics
+(1 row)
+```
+
+- `RESET <parameter>` restores that parameter to its default; `DISCARD ALL` resets protocol-level session settings and clears statements and portals prepared by the extended query protocol; `RESET ALL` only resets protocol-level session settings (`TimeZone`, `application_name` and peers), while engine settings such as `enable_progress_bar` or `search_path` need their own `RESET <name>`.
+- `application_name` defaults to the value the client reports during the handshake (`psql` for psql); pooled connections set their own session identifier so server logs can locate the request.
+- `DISCARD ALL` and `RESET ALL` both reset parameters, but neither resets the current catalog switched by `USE` nor the `search_path` derived from it (measured: after `USE analytics` both stay `analytics` / `analytics.public`); a pool must run `USE <default catalog>` explicitly before returning the connection, otherwise the next request stays on the previous request's catalog.
+- `DISCARD ALL` only works while idle; inside an explicit transaction it returns `25001` (see "Transaction state and failure reset" below).
+
+## Session switching and connection state (measured)
+
+`USE` switches the current catalog and updates `search_path`; a `USE` issued inside an explicit transaction switches too, and `ROLLBACK` does not undo the switch (the session stays on the switched catalog):
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SELECT current_database(), current_schema();
+USE analytics;
+SELECT current_database(), current_schema();
+SHOW search_path;
+USE hyleon;
+BEGIN;
+USE analytics;
+SELECT current_database();
+ROLLBACK;
+SELECT current_database();
+```
+
+```text
+SET
+ current_database() | current_schema()
+--------------------+------------------
+ hyleon              | public
+(1 row)
+
+SET
+ current_database() | current_schema()
+--------------------+------------------
+ analytics          | public
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+SET
+BEGIN
+SET
+ current_database()
+--------------------
+ analytics
+(1 row)
+
+ROLLBACK
+ current_database()
+--------------------
+ analytics
+(1 row)
+```
+
+## Transaction state and failure reset (measured)
+
+Continuing to send statements in a failed transaction returns `25P02`; running `DISCARD ALL` in a failed transaction is also refused with `25001`. Only after rollback does the connection return to idle and the count return to its pre-transaction value:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.pool_state VALUES (3, 'gamma');
+ROLLBACK;
+SELECT count(*) FROM public.pool_state;
+BEGIN;
+-- ERROR: 25001
+DISCARD ALL;
+-- ERROR: 25P02
+SELECT 1 AS after;
+ROLLBACK;
+SELECT count(*) FROM public.pool_state;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ count_star()
+--------------
+            2
+(1 row)
+
+BEGIN
+ERROR:  25001
+ERROR:  25P02
+ROLLBACK
+ count_star()
+--------------
+            2
+(1 row)
+```
+
+Writing inside a read-only transaction returns `25006`; after rollback the data is unchanged and the connection stays usable:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+-- ERROR: 25006
+INSERT INTO public.pool_state VALUES (4, 'delta');
+ROLLBACK;
+SELECT id, label FROM public.pool_state ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25006
+ROLLBACK
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+## Prepared statement lifecycle (measured)
+
+`PREPARE` and `EXECUTE` are isolated per connection; after `DEALLOCATE`, executing the statement on the same connection returns `26000`, and the server command tag is `DROP <name>`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PREPARE pool_query AS SELECT id, label FROM public.pool_state WHERE id = $1;
+EXECUTE pool_query(1);
+DEALLOCATE pool_query;
+-- ERROR: 26000
+EXECUTE pool_query(1);
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+(1 row)
+
+DROP POOL_QUERY
+ERROR:  26000
+```
+
+- A prepared statement is a per-connection object: executing the same name on a new connection reports `26000`; prepare it again after a connection is rebuilt.
+- When a pool caches prepared statements, clear the cache when the connection is rebuilt; keep driver-side names isolated per connection to avoid collisions.
+
+`DISCARD ALL` clears protocol-level prepared statements and portals; SQL-level statements registered with `PREPARE` are outside its scope: after `DISCARD ALL` on the same connection `EXECUTE` still works, and `DEALLOCATE` is what removes them:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PREPARE pool_query AS SELECT id, label FROM public.pool_state WHERE id = $1;
+DISCARD ALL;
+EXECUTE pool_query(1);
+DEALLOCATE pool_query;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+DISCARD ALL
+ id | label
+----+-------
+  1 | alpha
+(1 row)
+
+DROP POOL_QUERY
+```
+
+- After `DISCARD ALL`, `EXECUTE pool_query(1)` still returns `1 | alpha`; only `DEALLOCATE`, whose command tag is `DROP POOL_QUERY`, removes it.
+- A return path that relies on `DISCARD ALL` to clear prepared handles misses SQL-level `PREPARE`; either run `DEALLOCATE` explicitly or rely only on protocol-level prepared statements and rebuild the cache when the connection is rebuilt.
+- Session variables also survive `DISCARD ALL`; see section 7 of the [SQL settings guide](/en/sql-language/guides/session-settings-and-statements/).
+
+## Portal lifecycle (measured)
+
+A portal in the extended query is also a session object: `Bind` plus `Execute` in the same round (no Sync between) returns the result, but `Sync` while idle clears portals that were not executed. A raw client probe bound a portal, synchronised and then executed it under autocommit and inside an explicit transaction, measuring:
+
+```text
+--- parse + bind + sync (autocommit, idle)
+ParseComplete
+BindComplete
+ReadyForQuery status=I
+--- execute the portal after sync
+ErrorResponse C=34000 M=portal does not exist
+ReadyForQuery status=I
+```
+
+```text
+--- BEGIN
+CommandComplete BEGIN
+ReadyForQuery status=T
+--- parse + bind + sync (explicit transaction)
+ParseComplete
+BindComplete
+ReadyForQuery status=T
+--- execute the portal after sync
+DataRow
+CommandComplete SELECT 1
+ReadyForQuery status=T
+--- ROLLBACK
+CommandComplete ROLLBACK
+ReadyForQuery status=I
+```
+
+- Sync while idle (outside a transaction) clears portals that were not executed, so executing the same portal in a later round reports `34000`. To execute a portal in the next round, send `Bind` and `Execute` in the same round with no `Sync` between them.
+- Sync inside an explicit transaction (status byte `T`) does not clear portals; executing it in the next round still returns a `DataRow` and `SELECT 1`. After commit or rollback the session is idle again and portals are cleaned with it.
+- Portals and prepared statements are both per-connection: after a pool returns or rebuilds a connection the old portals are gone; do not accumulate unexecuted portals across syncs in long transactions.
+- Pool self-tests should cover: `Bind` plus `Execute` in one round, executing a portal after an idle Sync returning `34000`, and executing a portal across a Sync inside a transaction succeeding.
+
+## Session parameter list (measured)
+
+`SHOW ALL` lists the observable session-level parameters and their current values; these are the parameters whose session changes a pooled connection must reset before return:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW ALL;
+```
+
+```text
+             name              | setting  | description
+-------------------------------+----------+-------------
+ DateStyle                     | ISO, MDY |
+ IntervalStyle                 | postgres |
+ TimeZone                      | UTC      |
+ application_name              | psql     |
+ client_encoding               | UTF8     |
+ default_transaction_read_only | off      |
+ extra_float_digits            | 1        |
+ in_hot_standby                | off      |
+ integer_datetimes             | on       |
+ is_superuser                  | off      |
+ max_identifier_length         | 63       |
+ scram_iterations              | 4096     |
+ server_encoding               | UTF8     |
+ server_version                | 16.0     |
+ server_version_num            | 160000   |
+ session_authorization         | hyleon    |
+ standard_conforming_strings   | on       |
+(17 rows)
+```
+
+- The table above was measured with the example account `hyleon`; `session_authorization` follows the connecting account, `application_name` follows the value reported at handshake, and the remaining rows match the default deployment.
+- `TimeZone`, `application_name`, `search_path` and `default_transaction_read_only` are the session state most often left behind by pooled connections; `SHOW <parameter>` reads the current value, `RESET` or `DISCARD ALL` resets it.
+- Read-only parameters such as `server_version` and `server_encoding` cannot be changed; changing or resetting `in_hot_standby` and `scram_iterations` both return `55P02`.
+- The server has no statement-timeout runtime parameter: reading or setting `statement_timeout` reports `42P01` and `42704` (unknown setting) respectively; timeouts and cancellation are implemented by the client, and cancellation returns `57014`.
+
+## Reset scope by state class (measured)
+
+The state a pooled connection carries falls into three layers: protocol-level session parameters, engine settings, and the current catalog with its temporary objects. Each layer has a different reset command and scope, so mixing them leaves state behind. Start with the two protocol-level parameters that leak most often — `TimeZone` and `application_name` — set them and reset both with one `RESET ALL`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET TimeZone = 'Asia/Shanghai';
+SET application_name = 'pool-example';
+SELECT current_setting('TimeZone') AS tz, current_setting('application_name') AS app_name;
+RESET ALL;
+SELECT current_setting('TimeZone') AS tz, current_setting('application_name') AS app_name;
+```
+
+```text
+SET
+SET
+SET
+      tz       |   app_name
+---------------+--------------
+ Asia/Shanghai | pool-example
+(1 row)
+
+RESET
+ tz  | app_name
+-----+----------
+ UTC | psql
+(1 row)
+```
+
+- Both parameters fall inside the `RESET ALL` scope and return to their start values: `TimeZone` is `UTC`, and `application_name` goes back to the `psql` reported at handshake.
+- The same layer also holds `default_transaction_read_only` (set it to `on` and `RESET ALL` returns it to `off`, measured); the 17-row protocol-level list `SHOW ALL` reports is in the [SQL settings guide](/en/sql-language/guides/sql-settings/).
+- `RESET ALL` reports the command tag `RESET`; `RESET <parameter>` resets one parameter and reports the same `RESET` tag.
+- `SHOW <parameter>` and `current_setting('<parameter>')` read the same value; the parameter table spells `TimeZone`, and the lowercase `timezone` form is accepted too.
+
+Engine settings are outside the `RESET ALL` scope and need an explicit `RESET <name>` each:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET enable_progress_bar = true;
+SHOW enable_progress_bar;
+RESET ALL;
+SHOW enable_progress_bar;
+RESET enable_progress_bar;
+SHOW enable_progress_bar;
+```
+
+```text
+SET
+SET
+ enable_progress_bar
+---------------------
+ t
+(1 row)
+
+RESET
+ enable_progress_bar
+---------------------
+ t
+(1 row)
+
+RESET
+ enable_progress_bar
+---------------------
+ f
+(1 row)
+```
+
+- After `RESET ALL`, `enable_progress_bar` is still `t`: the engine setting was not reset. Only an explicit `RESET enable_progress_bar` returns it to the default `f`.
+- A pool that only runs `RESET ALL` before returning a connection carries `enable_progress_bar` and peers to the next user; reset engine settings one by one, or implement the pool reset as a per-parameter loop.
+- `search_path` is also engine-side but derived from `USE`; `SET search_path` does not change it and `RESET search_path` clears the value, as measured in section 5 of [Client integration](/en/tutorial/client-integration/).
+
+`DISCARD ALL` clears protocol-level statements and portals but does not drop temporary tables:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TEMP TABLE pool_tmp (id BIGINT);
+INSERT INTO pool_tmp VALUES (1), (2);
+SELECT count(*) AS tmp_rows FROM pool_tmp;
+DISCARD ALL;
+SELECT count(*) AS tmp_rows FROM pool_tmp;
+DROP TABLE pool_tmp;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ tmp_rows
+----------
+        2
+(1 row)
+
+DISCARD ALL
+ tmp_rows
+----------
+        2
+(1 row)
+
+DROP TABLE
+```
+
+- After `DISCARD ALL` the temporary table `pool_tmp` is still there with both rows; it does not release temporary objects.
+- Drop temporary tables explicitly before returning the connection, or do not create temporary tables on pooled connections; `DISCARD ALL` only covers parameters, protocol-level prepared statements and portals.
+- SQL-level statements registered with `PREPARE` are outside the `DISCARD ALL` scope: `EXECUTE` still works on the same connection and `DEALLOCATE` is what removes them. Only protocol-level prepared statements are cleared by `DISCARD ALL`; see the measurement in section 7 of the [SQL settings guide](/en/sql-language/guides/session-settings-and-statements/).
+- The `DROP TABLE` above is the example's own cleanup; without it the temporary table stays for the life of the session and the next request that creates the same name collides.
+
+Scope summary for `RESET ALL`, `DISCARD ALL` and `USE`:
+
+| State | `RESET <name>` | `RESET ALL` | `DISCARD ALL` | How to reset |
+| --- | --- | --- | --- | --- |
+| Protocol parameters (`timezone`, `application_name`, `default_transaction_read_only`) | Resets one | Resets all | Resets all | `RESET ALL` or `DISCARD ALL` |
+| Engine settings (`enable_progress_bar` and peers) | Resets one | Does not | Does not | `RESET <name>` each |
+| `search_path` | Clears (the `USE`-derived value is not restored) | Does not | Does not | Explicit `USE <default catalog>` |
+| Current catalog | No change | No change | No change | Explicit `USE <default catalog>` |
+| Protocol-level prepared statements / portals | No change | No change | Clears | `DISCARD ALL` |
+| SQL-level `PREPARE` statements | No change | No change | No change | Explicit `DEALLOCATE` |
+| Temporary tables | No change | No change | No change | Explicit `DROP TABLE` |
+| Open transaction | Not allowed inside a transaction | Not allowed inside a transaction | Returns `25001` inside a transaction | `ROLLBACK` first |
+
+## Reset order (measured)
+
+The return path runs three steps in a fixed order: roll back any open transaction, run `RESET ALL` (or `DISCARD ALL`), then `USE <default catalog>`. Reordering or skipping a step leaves state behind:
+
+- `DISCARD ALL` inside an open transaction returns `25001`, so `ROLLBACK` must come first; in a failed transaction every statement after the first error returns `25P02`, including `COMMIT`.
+- Neither `RESET ALL` nor `DISCARD ALL` changes the current catalog, so the final `USE <default catalog>` cannot be skipped; without it the next request stays on the previous request's catalog.
+- If any of the three steps fails, do not return the connection to the pool; treat it as untrusted and close and rebuild it.
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 25001
+DISCARD ALL;
+-- ERROR: 25P02
+SELECT 1 AS in_failed_txn;
+ROLLBACK;
+USE hyleon;
+SELECT current_database() AS db;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25001
+ERROR:  25P02
+ROLLBACK
+SET
+  db
+-------
+ hyleon
+(1 row)
+```
+
+- After `BEGIN`, a failing business statement enters the `25P02` state; every further statement in the transaction, `DISCARD ALL` included, is refused. `ROLLBACK` returns the connection to idle, and only then does `USE hyleon` take effect.
+- The `25001` above is the refusal for `DISCARD ALL` inside a transaction; `25P02` is the refusal for a statement in a failed transaction. Check them separately.
+- All three steps can run back to back while idle: outside a transaction `ROLLBACK` reports warning `25P01` and still returns the `ROLLBACK` tag without changing session state, so scripts can use the same order unconditionally.
+
+## Read-only and writable pools (measured)
+
+Keep a separate pool for read-only catalogs and a writable pool for the rest: the read-only pool connects to read-only catalogs such as `hyleon_ro`, the writable pool to writable catalogs. After `USE` switches to a read-only catalog, `search_path` follows it to `hyleon_ro.public` and writes are refused with `25006`; switching back to a writable catalog moves `search_path` back too:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+SELECT current_database() AS db;
+SHOW search_path;
+-- ERROR: 25006
+CREATE TABLE public.pool_ro (id BIGINT);
+USE hyleon;
+SELECT current_database() AS db;
+SHOW search_path;
+```
+
+```text
+SET
+    db
+----------
+ hyleon_ro
+(1 row)
+
+   search_path
+-----------------
+ hyleon_ro.public
+(1 row)
+
+ERROR:  25006
+SET
+  db
+-------
+ hyleon
+(1 row)
+
+ search_path
+--------------
+ hyleon.public
+(1 row)
+```
+
+- The read-only error is `25006`, not a disconnect: the connection stays usable, and the pool must hand it back to the caller as a business error rather than reconnecting.
+- With separate read and write pools, each pool targets a fixed kind of catalog; a write landing on the read-only pool reliably returns `25006` and is easier to diagnose than an occasional read-only error in the writable pool.
+- Size the read-only pool against the read replica limit on its own, and monitor read-only and writable pools separately.
+
+## Error classes on a reused connection (measured)
+
+Errors seen on a pooled connection fall into two classes: disconnect errors (the `08` family) and business errors (`42P01`, `42703` and peers). A business error ends only the current statement; under autocommit the connection remains usable and must not trigger a reconnect. Below, read one good row on the same connection, trigger two business errors, then read again:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT 1 AS healthy;
+-- ERROR: 42703
+SELECT missing_column FROM public.pool_state;
+-- ERROR: 42P01
+SELECT id FROM public.missing_table;
+SELECT 1 AS still_healthy;
+```
+
+```text
+SET
+ healthy
+---------
+       1
+(1 row)
+
+ERROR:  42703
+ERROR:  42P01
+ still_healthy
+---------------
+             1
+(1 row)
+```
+
+- Under autocommit each error ends only its own statement; the connection stays usable and `SELECT 1 AS still_healthy` returns normally. No reconnect is needed after an error.
+- Only the disconnect class warrants discarding and rebuilding the connection: errors such as `08006` or `08P01` mean the connection itself is dead. Business errors go back to the caller by SQLSTATE, with no reconnect or retry.
+- `25P02` in a failed transaction is a transaction-state error: roll back first and then decide whether to retry the transaction. It is a business branch, not a disconnect branch.
+
+## Health checks
+
+| Check | Approach |
+| --- | --- |
+| On checkout | Light query; discard and rebuild on failure |
+| Idle connections | Periodic liveness; close on failure |
+| Repeated failures | Circuit break and back off to avoid reconnect storms |
+| Server probes | Combine with deployment probes to distinguish instance vs network |
+
+- On disconnect discard the connection and reinitialize sessions (settings, timezone, default database); never reuse prepared statements or temp objects from the old connection.
+- Bound reconnect attempts with backoff; alert after repeated failures instead of retrying forever.
+- When an in-flight request sees a connection error, decide retryability per [Error handling](/en/clients/error-handling/); do not mistake business errors such as `42P01` or `25006` for disconnects.
+- Drills cover server restart (pool discards dead connections and recovers), connection exhaustion (fail fast instead of endless queueing), middlebox drops (idle liveness), long transactions draining the pool (alerts and request localization), and pool exhaustion degradation (fail fast, queue limits, circuit breaker).
+
+| Timeout | Purpose |
+| --- | --- |
+| Connect timeout | Handshake bound so requests do not hang connecting |
+| Checkout timeout | Pool wait bound; fail fast when exceeded |
+| Client statement timeout/cancel | Implemented by driver query timeout or cancel request; server has no statement timeout runtime parameter; cancel returns `57014` and connection stays usable |
+| Idle timeout | Close long-idle connections |
+
+Layer timeouts: checkout timeout < total request timeout; client statement timeout/cancel < maximum business wait.
+
+## Key configuration
+
+| Setting | Notes |
+| --- | --- |
+| Pool max | Active connection limit |
+| Pool min | Prewarmed connections |
+| Checkout timeout | Pool wait bound |
+| Idle timeout | Close idle connections |
+| Max lifetime | Rebuild after maximum lifetime |
+| Liveness query | Light check on checkout |
+| Reset policy | Session reset on return |
+
+| Scenario | Recommendation |
+| --- | --- |
+| Multiple accounts | One pool per account; total counts toward limit |
+| Multiple databases | Switching databases has session cost; group pools by database |
+| Read-only copies | Separate read and write pools so read-only errors do not enter write paths |
+| Tenant isolation | Small per-tenant pool or shared pool with explicit session settings |
+
+- Read-only catalog pools configure separately; writes must not use read-only pools; size read-copy pools by replica limits.
+- Batch tasks use dedicated pools and timeouts to avoid competing with online requests; reserve a few long connections for large jobs. Separate `COPY` and query pools or rate limits; commit between import batches rather than one huge transaction; analyze after import before online queries use new data; avoid long transactions on the same connection during import.
+- Framework pools set limits, timeouts and reset policy explicitly rather than defaulting in production; checkout once per request scope; confirm rollback on exceptions when frameworks manage transactions; configure async pools per event loop and never share connections across threads; initialize pools at startup and fail startup if initialization fails.
+
+## Pool migration
+
+Monitor pool size, active/idle connections, wait queue length, checkout wait and timeouts, reconnect counts and connection errors by SQLSTATE, server connection count and `53300` counts, slow queries and cancellations ( `57014` ).
+
+Alerts:
+
+- Alert on checkout wait and timeout counts; rising waits usually precede business failures.
+- Alert on `53300`, connection setup failures and reconnect rate to separate capacity and network issues.
+- Monitor pool utilization and max-lifetime rebuild counts.
+- Classify connection errors by SQLSTATE; count business errors such as `42P01` and `25006` separately without triggering reconnect alerts.
+- Dashboard slow queries and cancellation counts; many cancellations mean client timeouts or interruptions, not server timeouts.
+- Review alert thresholds with pool config; recalibrate after pool changes or migration.
+
+Migration steps:
+
+1. Record current connection counts, pool config and `53300` frequency as baseline.
+2. Configure the new pool with the same reset policy and take small traffic first.
+3. Watch checkout waits, reconnects and error rates for session-state leaks.
+4. After full cutover rerun system catalog queries to confirm constraints and types are readable.
+5. Keep rollback to the old pool until stable for a release cycle; update dashboards and alert thresholds.
+
+## Troubleshooting
+
+| Symptom | Check first | Handling |
+| --- | --- | --- |
+| Checkout wait grows | Active connections, wait queue, query duration | Reduce per-request hold time or scale up; inspect long transactions |
+| Server returns `53300` | Sum of pools vs `max_connections` | Shrink pools or scale; retry with backoff |
+| Connect timeout | Network, listen address and auth config | Check connection string and network policy |
+| Liveness fails but server healthy | Liveness query and pool config | Use light query; separate business errors from disconnect |
+| Reconnect storm | Consecutive failures and backoff | Circuit break and back off; verify instance state |
+| Next request inherits transaction | Return path rollback | Roll back on exception paths before return |
+| Session settings/catalog leak | Reset logic before return | Explicit `RESET` and switch to default database |
+| Prepared statement missing | Connection rebuilt? | Clear cache after rebuild and re-prepare |
+| Temp tables unusable in transaction mode | Pool mode/session dependency | Switch to session mode or avoid temp tables |
+| Read-only `25006` in write path | Read/write pools separated? | Split pools and pin targets |
+| Long transaction drains pool | Transaction duration and hold time | Split transactions, add timeouts and alerts |
+| Bulk import crowds online queries | Separate `COPY` and query pools? | Dedicated pool, rate limit, commit between batches |
+
+| Anti-pattern | Problem |
+| --- | --- |
+| Pool larger than `max_connections` | Exhausts server connections, triggers `53300` |
+| Returning without transaction reset | Next request inherits transaction, hidden bugs |
+| Long transactions in pool | Connections held long, other requests queue |
+| New connection per request | High handshake/auth cost, connection churn |
+| Reconnect storm | Amplifies load during failures |
+| Ignoring idle timeout | Middlebox drops leave dead connections |
+| Shared prepared-statement names | Name conflicts and cache mismatches |
+
+Checklist:
+
+1. Total pool below `max_connections` with headroom; pool max, checkout timeout and idle timeout in config under review.
+2. Return path (including exception path) rolls back transactions and resets session settings.
+3. Rebuild clears prepared-statement cache.
+4. Checkout, client statement and idle timeouts all configured.
+5. Health checks and circuit breaker enabled with reconnect backoff.
+6. Monitoring and alerts cover pool size, wait time, reconnects, `53300` and exhaustion.
+7. After migration rerun system catalog queries to confirm constraints and types.
+8. Drills cover restart, exhaustion and dropped connections.
+
+## Capacity checks
+
+| Check | Approach | Expected |
+| --- | --- | --- |
+| Server connection limit | Check `max_connections` in deployment config | Total pools per instance leave headroom |
+| Pool max configuration | Inspect app and framework pool config | Explicit max, timeouts and reset policy |
+| Checkout wait | Watch wait time and timeout counts | No sustained growth or frequent timeouts |
+| `53300` counts | Aggregate by time and instance | No concentrated spikes; shrink pool or scale when present |
+| Transaction reset | Test normal and exception paths | No leftover transaction on return |
+| Session setting reset | Change `timezone` or `search_path` then return | Next request sees defaults or explicit values |
+| Current catalog reset | Run `USE analytics;` then return | Next request returns to default catalog |
+| Prepared-statement lifetime | Rebuild connection then run old statement | Statement invalid; re-prepare as needed |
+| Read-only pool isolation | Inspect read/write pool targets | Writes never hit read-only catalog ( `25006` ) |
+| Cancellation behaviour | Cancel a long query ( `57014` ) | Connection stays usable; no reconnect storm |
+| Reconnect backoff | Inject connection failures | Bounded retries with backoff; no load amplification |
+| Exhaustion degradation | Stress until pool full | New requests fail fast or bounded queueing |
+| Monitoring coverage | Inspect dashboards and alert rules | Waits, timeouts, reconnects, `53300` and cancels visible |
+
+- Capacity checks compute `max_connections`, read-only replica counts and application instances together, not one instance alone.
+- Run stress and failure drills in staging; record start/end time, pool config, concurrency and failure mode, then update alert thresholds.
+- Put pool changes (max, mode, timeouts, reset policy) under review with rollback config; observe at least one business cycle after change.
+- Deploy application and pool config together so new code does not run with old pool settings and accumulate connections.
+
+| Stage | Action |
+| --- | --- |
+| Before change | Save config, baseline and rollback plan |
+| Canary | Small traffic on new pool; watch waits and error rate |
+| Full cutover | Switch and verify read/write paths and session reset |
+| Close | Update dashboards and alert thresholds; archive drill records |
+
+## Common questions
+
+| Question | Answer |
+| --- | --- |
+| How large should the pool be | Estimate by concurrency and query duration, below server limit |
+| `SET` every time? | Reset before return and set explicitly on use; do not rely on inheritance |
+| Can prepared statements be reused across requests | Yes on the same connection if not rebuilt |
+| Statement missing after reconnect | Prepared statements on the old connection are gone; re-prepare after rebuild |
+| How to handle `53300` | Shrink pool or scale; retry with backoff |
+| Temp tables in transaction mode | Not recommended; session state is not preserved across transactions |
+| Why not size by request count | Pool depends on concurrency and duration; request count fluctuates |
+| Does a pool need health checks | Light query on checkout, periodic idle liveness; discard/rebuild on failure |
+| How to verify after pool change | Rerun system catalog queries and test transaction/session reset and reconnect |
+
+- Size pools by concurrency and query duration, below server limits.
+- Reset session state explicitly; clear prepared-statement caches on rebuild.
+- Health checks, backoff reconnects and circuit breakers are required; monitor exhaustion, reconnects and `53300`, and drill failures.
+- Pools aim for stability and predictability, not maximum concurrency; pool parameters are a capacity contract — review changes and update alert thresholds.
+
+## Connection pool checks
+
+| Check | Approach | Expectation |
+| --- | --- | --- |
+| Connection limit | max_connections and pool cap | Pool cap below connection limit |
+| Idle timeout | idle_timeout_ms | Reclaim idle connections |
+| Connect timeout | connect_timeout_ms | Set client connection timeout |
+| Write timeout | write_timeout_ms | Evaluate long writes |
+| Shutdown timeout | shutdown_timeout_ms | Graceful drain on shutdown |
+| Transaction return | Roll back uncommitted transactions before return | Avoid lingering transactions |
+| Session settings | RESET session settings before return | Avoid setting leakage |
+| Current catalog | Switch back to default catalog before return | Avoid wrong database |
+| Prepared statements | Old statements expire after reconnect | Prepare anew |
+| Idle detection | Health probes and idle checks | Detect dead connections |
+| Reconnect | Reconnect attempts and backoff | Avoid connection storms |
+| Retry policy | Branch on SQLSTATE | No blind retries of all errors |
+| Read-only pool | Separate read-only pool for reports | Writes return 25006 |
+| Writable pool | Separate writable pool for apps | Avoid shared writable accounts |
+| Cancel handling | Client cancel 57014 | Confirm safe connection reuse |
+| Connect failure | 28P01/28000/3D000 | Do not retry auth errors |
+| Exhausted pool | Handle 53300 | Queue or rate limit |
+| Long queries | Client timeout and cancel | Avoid filling pool |
+| Bulk writes | Batch size and transaction boundary | Control hold time |
+| COPY import | Dedicated connection and timeout | Avoid blocking traffic |
+| Monitoring metrics | Connections, wait time and error rate | Observable on dashboards |
+| Alerts | Exhaustion and error rate thresholds | Trigger and verify |
+| Pool migration | Stop traffic then drain old pool | Smooth transition |
+| Capacity planning | Peak concurrency and per-connection memory | Reserve headroom |
+| Multi-tenancy | Per-tenant pool or connection string | Prevent interference |
+| Framework integration | Connection lifecycle hooks | Reset on return |
+| Testing | Concurrency and disconnect drills | Record results |
+| Deployment change | Review pool config | Keep baseline |
+| Upgrade regression | Verify reconnects and error branches | Consistent behaviour |
+| Credentials | Environment variables or managed config | Never in scripts |
+| Logs | Record SQLSTATE and actions | No credentials |
+| Cleanup | Stop instances and close connections | No residual processes |
+| Connection lifecycle | Create, use, return and close | No connection leaks |
+| Maximum lifetime | Recycle by connection age | Avoid stale long-lived connections |
+| Login retries | No retries on auth failure | Handle by SQLSTATE |
+| Connection keepalive | Probe before idle use | Reduce dead connections |
+| Pool wait queue | Timeout and queue cap | Avoid request pile-up |
+| Read-only switching | Separate read-only connection string | Avoid accidental writes |
+| Session timezone | Restore default before return | Avoid session leakage |
+| Application name | Set application_name | Aids troubleshooting |
+| Slow queries | Client cancel and timeout | Free connection slots |
+| Drill records | Concurrency, disconnect and recovery | Results reproducible |
+| Change rollback | Keep previous pool config | Fast rollback |
+| Connection string security | No credentials in connection strings | Use environment variables |
+
+- Record time, SQLSTATE and pool config baseline for checks and drills.
+- Monitor read-only and writable pools separately; plan capacity from peak concurrency.

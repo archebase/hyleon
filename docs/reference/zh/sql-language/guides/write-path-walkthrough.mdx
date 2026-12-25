@@ -1,0 +1,613 @@
+---
+title: 写入路径与元数据存储实测
+description: 从建表、写入、更新、删除到维护，逐步核对一条写语句在元数据存储里留下的记录：版本号、片段清单、索引覆盖与片段缓存计数。
+sidebar:
+  order: 49
+---
+
+## 本页范围
+
+本页把一条写语句从执行到落库的痕迹连成一条线：`INSERT`、`UPDATE`、`DELETE` 各自返回什么命令标签，什么时候推进数据版本，`pg_relations`、`hyleon_table`、`hyleon_index` 与 `pg_class.fragments_json` 里对应哪些记录，索引覆盖怎样随片段变化，以及维护语句把这些记录推进到什么状态。每一段先给 SQL，再给 `psql -X -P pager=off` 的实际输出，最后用一两句说明这份输出证明了什么。
+
+- 版本的完整语义与事务写入路径见[数据写入与片段缓存](/internals/writes-and-fragments/)；对象记录与 system catalog 的对照见[元数据存储与 catalog](/internals/metadata/)与[system catalog](/internals/system-catalogs/)。
+- 写入语句本身见 [INSERT](/sql-language/dml/insert/)、[UPDATE](/sql-language/dml/update/)、[DELETE](/sql-language/dml/delete/)；维护语句见 [OPTIMIZE](/sql-language/other-statements/optimize/)、[VACUUM](/sql-language/other-statements/vacuum/)、[ANALYZE TABLE](/sql-language/other-statements/analyze-table/)。
+- 索引覆盖的语义见[索引完整指南](/sql-language/guides/indexes/)；空间口径见[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+
+本页输出由 `psql -X -P pager=off` 在隔离实例上捕获并去掉行尾空格，错误用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。版本号、片段编号、`disk_bytes`、`MetricsJSON` 里的计数与缓存计数随实例、数据与执行次数变化，正文只比较方向与关系（推进了还是没推进、覆盖了还是没覆盖），不要把绝对值当契约。
+
+## 准备示例库
+
+示例在 `analytics` 库的 `public` schema 下执行。下面的准备块先切回默认 catalog 重建 `analytics`，建表并写入三行，再建一个单列标量索引；后面的每段都从这份状态或它的延续状态出发：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4), (3, 'login', 0.7);
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                         Target                          |                                                                                                                MetricsJSON
+--------+---------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- 准备块的输出形态一眼可见：`CREATE DATABASE`、`DROP TABLE IF EXISTS`、`PURGE TABLE IF EXISTS` 返回 `ok` 结果集；`DROP TABLE`、`CREATE TABLE` 返回命令标签；`INSERT INTO ... VALUES` 返回 `Count` 结果表加 `INSERT 0 3` 标签。
+- 建索引返回 `Mode`、`Target`、`MetricsJSON` 三列；`dataset_version_before` 为 3、`dataset_version_after` 为 4，说明一次索引构建本身就把数据版本推进了一格，建索引不是只改元数据存储记录。
+- `DROP INDEX IF EXISTS` 在命令标签前也返回 `Count` 结果集（此处为空表）；这一步只是为了准备块可重复执行。
+
+## 写入返回什么
+
+先确认三种写语句各自的输出，以及它们对行数的影响。`UPDATE` 与 `DELETE` 与 `INSERT` 一样，在命令标签前返回 `Count` 结果表：
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (4, 'buy', 0.3);
+SELECT count(*) AS total_rows FROM public.events;
+UPDATE public.events SET score = 0.5 WHERE id = 2;
+DELETE FROM public.events WHERE id = 4;
+SELECT id, kind, score FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ total_rows
+------------
+          4
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id |  kind  | score
+----+--------+-------
+  1 | login  |   0.9
+  2 | logout |   0.5
+  3 | login  |   0.7
+(3 rows)
+```
+
+- `INSERT`、`UPDATE`、`DELETE` 都在各自的标签前返回 `Count` 结果表，`(1 row)` 表示语句影响了 1 行；`INSERT 0 1` 的第二个数字是写入行数，`UPDATE 1` 与 `DELETE 1` 是受影响行数。
+- 结果行数是确定性的：`ORDER BY id` 让三行按主键顺序返回。`score` 列是 `DOUBLE`，列宽由值决定，不要手工调整。
+- `INSERT` 的新行（`id = 4`）与 `UPDATE` 改过的行（`id = 2`）都出现在最终结果里；`DELETE` 后 `id = 4` 消失，说明写语句按各自的条件命中行，而不是整表重写。
+
+## 写入如何推进版本
+
+版本号来自元数据存储记录，不在数据文件里。每条写语句之后读一次 `pg_relations.dataset_version`，并对照 `hyleon_table.dataset_version` 与 `fragments`：
+
+```sql
+USE analytics;
+SELECT dataset_version AS v_after_create FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE catalog_name = 'analytics' AND table_name = 'events';
+INSERT INTO public.events VALUES (5, 'buy', 0.1);
+SELECT dataset_version AS v_after_insert FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE catalog_name = 'analytics' AND table_name = 'events';
+```
+
+```text
+SET
+       v_after_create
+----------------------------
+ lance-version:000000000009
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               9 | {3,4}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+       v_after_insert
+----------------------------
+ lance-version:000000000009
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               9 | {3,4}
+(1 row)
+```
+
+- `pg_relations.dataset_version` 是带前缀的文本（`lance-version:` 加 12 位编号），`hyleon_table.dataset_version` 是同一个版本的整数，两者总是指向同一个提交。
+- 只追加的 `INSERT` 不推进版本：写前写后都是 `lance-version:000000000009`，`hyleon_table.fragments` 也还是同一份片段清单 `{3,4}`。
+- `fragments` 显示的是片段编号；`INSERT` 的新行先进入缓冲写入，不改变当前版本的片段清单，所以只追加之后 `fragments` 仍停在 `{3,4}`，直到后续 `UPDATE`、`DELETE` 或 `OPTIMIZE` 才产生新片段。
+
+下面看 `UPDATE` 与 `DELETE`：两种语句都会推进版本：
+
+```sql
+USE analytics;
+UPDATE public.events SET score = 0.6 WHERE id = 3;
+SELECT dataset_version AS v_after_update FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+DELETE FROM public.events WHERE id = 5;
+SELECT dataset_version AS v_after_delete FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT count(*) AS rows_left FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+       v_after_update
+----------------------------
+ lance-version:000000000013
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+       v_after_delete
+----------------------------
+ lance-version:000000000016
+(1 row)
+
+ rows_left
+-----------
+         3
+(1 row)
+```
+
+- `UPDATE` 把版本从 9 推到 13，`DELETE` 从 13 推到 16；推进幅度由本次提交写入的文件与清单数量决定，跨环境不比较绝对值，只看方向：`UPDATE` 与 `DELETE` 推进，`INSERT` 不推进。
+- 每次 `UPDATE` 或 `DELETE` 都会写新版本：`UPDATE` 按行标识改写受影响的行并落进新片段，`DELETE` 写删除标记，两者都把新片段写进片段清单。
+- `rows_left` 是 3：三行基础上 `INSERT` 了 1 行再删掉，净行数回到 3；行数核对与版本推进是两件事，版本号只看提交次数，不看行数。
+
+## 片段清单快照
+
+`pg_class.fragments_json` 把当前版本的片段清单摊开成 JSON；把它展开成行并按 `fragment_id` 排序，可以得到每段的 `num_rows` 与 `disk_bytes`，再对照 `hyleon_table.fragments` 的编号数组：
+
+```sql
+USE analytics;
+SELECT count(*) AS fragment_count,
+       sum((f->>'num_rows')::BIGINT) AS total_rows,
+       sum((f->>'disk_bytes')::BIGINT) AS disk_bytes
+FROM (SELECT unnest(cast(fragments_json AS JSON[])) AS f
+      FROM pg_catalog.pg_class WHERE relname = 'events') AS q;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table
+WHERE catalog_name = 'analytics' AND table_name = 'events';
+```
+
+```text
+SET
+ fragment_count | total_rows | disk_bytes
+----------------+------------+------------
+              2 |          3 |       1494
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+              16 | {8,9}
+(1 row)
+```
+
+- 两个视图读的是同一份片段快照：`hyleon_table.fragments` 是编号数组，`fragments_json` 的每个元素带 `fragment_id`、`num_rows` 与 `disk_bytes`。逐段明细里哪个编号对应几行（以及 `fragments_json` 数组内元素的顺序）可能随执行互换，所以上面的查询只聚合总数，不按编号比较；列宽与精确字节数随实例与数据变化。
+- 片段编号是表内唯一的递增编号，`UPDATE` 与 `DELETE` 产生的新片段会拿到更大的编号；编号不连续（这里是 8 与 9）是正常的，每次提交都可能消耗多个编号。
+- `fragments_json` 只反映当前版本；旧版本的片段在 `VACUUM` 回收前仍占空间，但不出现在这份 JSON 里。
+
+## 索引覆盖随片段变化
+
+索引覆盖是片段清单的差集：`covered_fragments` 是索引各段覆盖的片段，`uncovered_fragments` 是表片段快照与它的差集。`UPDATE` 与 `DELETE` 推进版本并生成新片段，已有索引只覆盖旧片段，新片段就落进未覆盖一侧。用计数核对覆盖范围比逐个比编号稳：
+
+```sql
+USE analytics;
+SELECT index_name, index_type, columns, rows_indexed,
+       list_count(covered_fragments) AS covered_count,
+       list_count(uncovered_fragments) AS uncovered_count
+FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics' ORDER BY index_name;
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed | covered_count | uncovered_count
+------------+------------+---------+--------------+---------------+-----------------
+ events_idx | BTREE      | id      |            1 |             1 |               1
+(1 row)
+```
+
+- `rows_indexed` 只计被覆盖片段里的活跃行数（这里是 1 行），不是表的总行数；未覆盖片段里的行要扫描整段。
+- 哪一段落在 `covered_fragments`、哪一段落在 `uncovered_fragments` 由片段编号与索引段的对应关系决定，跨执行可能互换；核对时看 `uncovered_count` 是否大于 0 以及两个计数之和等于片段总数，不要按固定编号写断言。
+- 只要出现未覆盖片段，查询仍能给出正确结果，只是未覆盖部分不走索引。要恢复全覆盖，用索引维护模式重建或合并，见[CREATE INDEX](/sql-language/ddl/create-index/)的合并与追加场景。
+- 索引记录本身也有 `dataset_version` 列，与 `pg_relations.dataset_version` 是同一个版本号；两者对照可以判断索引快照是否跟上了表的最新提交。
+
+## 事务里的版本变化
+
+事务内的写入先按表暂存，提交时整体落到数据集与元数据存储记录，回滚时整体撤掉。事务里的 `dataset_version` 先显示待提交版本，回滚后回到事务前的值，并且不消耗版本号：
+
+```sql
+USE analytics;
+BEGIN;
+UPDATE public.events SET score = 0.8 WHERE id = 1;
+SELECT dataset_version AS in_tx FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+ROLLBACK;
+SELECT dataset_version AS after_rollback FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT id, score FROM public.events ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+           in_tx
+----------------------------
+ lance-version:000000000019
+(1 row)
+
+ROLLBACK
+       after_rollback
+----------------------------
+ lance-version:000000000016
+(1 row)
+
+ id | score
+----+-------
+  1 |   0.9
+  2 |   0.5
+  3 |   0.6
+(3 rows)
+```
+
+- 事务内更新后读到 `lance-version:000000000019`，那是待提交版本；`ROLLBACK` 后回到事务前的 `lance-version:000000000016`，数据行也回到 `score = 0.9`。
+- 回滚没有消耗 `000000000012` 这个编号：下一次提交拿到的还是同一个编号。下面的提交复现这一点：
+
+```sql
+USE analytics;
+BEGIN;
+UPDATE public.events SET score = 0.8 WHERE id = 1;
+SELECT dataset_version AS in_tx2 FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+COMMIT;
+SELECT dataset_version AS after_commit FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT id, score FROM public.events ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+           in_tx2
+----------------------------
+ lance-version:000000000019
+(1 row)
+
+COMMIT
+        after_commit
+----------------------------
+ lance-version:000000000019
+(1 row)
+
+ id | score
+----+-------
+  1 |   0.8
+  2 |   0.5
+  3 |   0.6
+(3 rows)
+```
+
+- 事务内的待提交版本与提交后的版本都是 `lance-version:000000000019`：回滚释放了编号，所以下一个提交拿到同一个编号，而不是跳到 20。
+- 版本号由提交顺序决定，不按行数或语句条数递增；同样的语句在不同实例上会得到不同的编号，比较时看同一次运行内的前后关系。
+
+## 维护语句如何改变记录
+
+维护语句推进版本的方式与写入不同：`OPTIMIZE` 压实片段并推进版本，`VACUUM` 回收旧版本文件但不推进版本，`ANALYZE TABLE` 只写摘要，不改变数据版本：
+
+```sql
+USE analytics;
+OPTIMIZE TABLE public.events;
+SELECT dataset_version AS v_optimize FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics';
+```
+
+```text
+SET
+ Operation |                         Target                          |                                              MetricsJSON
+-----------+---------------------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":2,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+         v_optimize
+----------------------------
+ lance-version:000000000022
+(1 row)
+
+                   fragments_json
+----------------------------------------------------
+ [{"fragment_id":12,"num_rows":3,"disk_bytes":928}]
+(1 row)
+
+ index_name | rows_indexed | covered_fragments | uncovered_fragments
+------------+--------------+-------------------+---------------------
+ events_idx |            3 | {12}              | {}
+(1 row)
+```
+
+- `OPTIMIZE` 把版本推到 22，把散落的片段压实成新编号（12）的一个片段；`MetricsJSON` 的 `fragments_removed` 与 `fragments_added` 说明旧片段被替换、新片段写回。
+- 压实后索引覆盖变成 `{12}`、未覆盖为空：维护不只会合并片段，还会刷新索引覆盖记录，让索引重新跟上新片段。
+- `Target` 是服务端解析后的数据集路径；`disk_bytes` 与 `MetricsJSON` 随数据与执行次数变化，只比较数量级与结构。
+
+接着看 `VACUUM`：它回收旧版本与无引用文件，但不推进数据版本，因为它不改当前版本的内容：
+
+```sql
+USE analytics;
+VACUUM TABLE public.events;
+SELECT dataset_version AS v_vacuum FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+ Operation |                         Target                          |                                                               MetricsJSON
+-----------+---------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":36453,"old_versions":21,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":37274,"mem_wal_wal_entries_removed":2}
+(1 row)
+
+          v_vacuum
+----------------------------
+ lance-version:000000000022
+(1 row)
+```
+
+- `VACUUM` 之后版本仍是 22：回收的是旧版本与缓冲写入里的历史内容（`old_versions`、`mem_wal_*`），当前版本本身不变。
+- 回收量与字节数取决于执行过多少次写入与维护，不要拿它当固定值；核对时看 `bytes_removed` 大于 0 且版本号未变。
+- 版本推进与空间回收是两件事：`OPTIMIZE` 推进版本并重排片段，`VACUUM` 回收旧版本文件，`ANALYZE TABLE` 只写统计摘要。
+
+最后看 `ANALYZE TABLE`：
+
+```sql
+USE analytics;
+ANALYZE TABLE public.events;
+SELECT dataset_version AS v_analyze FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      79162 | lance-version:000000000022
+(1 row)
+
+         v_analyze
+----------------------------
+ lance-version:000000000022
+(1 row)
+```
+
+- `ANALYZE TABLE` 返回 7 列摘要，`snapshot_id` 就是当前数据版本；它写的是统计摘要，不推进版本，前后 `dataset_version` 都是 22。
+- `row_count`、`fragment_count` 与 `disk_bytes` 是当前版本的口径；`disk_bytes` 随实例与数据变化。
+
+## 片段缓存计数怎么变化
+
+读取 `fragments_json` 时，服务端比较缓存记录的版本与数据集当前版本：一致就命中缓存，不一致就读取清单重建并写回缓存。`pg_catalog.hyleon_fragment_cache_metrics()` 暴露这些计数。连续读两次同一张表，第一次在版本一致时命中、第二次也命中：
+
+```sql
+USE analytics;
+SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
+WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch') ORDER BY metric;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
+WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch') ORDER BY metric;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+           metric           | value
+----------------------------+-------
+ fragments_cache_hit        |     0
+ fragments_cache_refresh    |     2
+ fragments_version_mismatch |     2
+(3 rows)
+
+                   fragments_json
+----------------------------------------------------
+ [{"fragment_id":12,"num_rows":3,"disk_bytes":928}]
+(1 row)
+
+           metric           | value
+----------------------------+-------
+ fragments_cache_hit        |     1
+ fragments_cache_refresh    |     2
+ fragments_version_mismatch |     2
+(3 rows)
+
+                   fragments_json
+----------------------------------------------------
+ [{"fragment_id":12,"num_rows":3,"disk_bytes":928}]
+(1 row)
+```
+
+- 两次读之间只有 `fragments_cache_hit` 从 0 增加到 1，`fragments_cache_refresh` 与 `fragments_version_mismatch` 不变：版本一致时直接命中缓存，不重建。
+- 刷新与不一致计数在每次写版本或维护推进版本后第一次读取时一起增加；这里的前置值来自前面各节的写入与维护，不是初始值。核对时用同一实例前后相减，不要比较不同实例的绝对值。
+- 片段清单没有变时（`INSERT` 不推进版本、`ANALYZE TABLE` 不推进版本），缓存版本仍与当前版本一致，读 `fragments_json` 就直接命中。
+
+## 错误分支
+
+写入路径上的错误都不改变版本号，也不产生 `Count` 结果表；只有出错语句本身被拒绝，事务外的连接继续可用：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (6, 'buy');
+SELECT 1;
+```
+
+```text
+SET
+ERROR:  42804
+ 1
+---
+ 1
+(1 row)
+```
+
+- 列数与值数不匹配报 `42804`（数据类型不匹配），错误行直接接在 `SET` 后面；下一条 `SELECT 1` 照常执行并返回结果，说明这条错误没有把会话留在失败状态（自动提交下每条语句各自成事务）。
+
+维护语句在显式事务内被拒绝，版本保持不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+VACUUM TABLE public.events;
+ROLLBACK;
+SELECT dataset_version FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+      dataset_version
+----------------------------
+ lance-version:000000000022
+(1 row)
+```
+
+- 显式事务里执行 `VACUUM`（以及 `OPTIMIZE`、`ANALYZE TABLE` 等维护语句）返回 `0A000`；事务被拒绝后仍要 `ROLLBACK` 收尾，之后的查询才会继续。
+- `ROLLBACK` 之后版本还是 22：被拒绝的维护语句没有推进版本，也没有写出新片段。
+
+再把两个最常见的对象错误摆在一起：重复建表与删除不存在的表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 42P01
+DROP TABLE public.nosuch;
+```
+
+```text
+SET
+ERROR:  42P07
+ERROR:  42P01
+```
+
+- 同名对象已存在报 `42P07`，目标对象不存在报 `42P01`；两个错误都不产生命令标签，也不改变版本号。
+- 错误示例只写 `-- ERROR: <SQLSTATE>` 与触发的语句，完整写法见[书写约定](/preface/conventions/)与[错误码](/appendixes/errors/)。
+
+| 语句与状态 | SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- | --- |
+| 列数与值数不一致的 `INSERT` | `42804` | 值与列定义不匹配 | 补齐列与值，或写全列清单 |
+| 显式事务里执行 `VACUUM`、`OPTIMIZE` 或 `ANALYZE TABLE` | `0A000` | 维护语句只能在自动提交下执行 | 先 `ROLLBACK` 再用自动提交执行维护语句 |
+| 对已存在的表再执行 `CREATE TABLE` | `42P07` | 同名对象存在 | 用 `CREATE OR REPLACE TABLE`，或先 `DROP` |
+| `DROP TABLE` 目标不存在 | `42P01` | 表名解析不到 | 先确认 `SHOW TABLES` 或写 `IF EXISTS` |
+
+- 上表只列写入语句本身触发的错误；`ROLLBACK` 等事务收尾语句与只读 catalog 的 `25006` 见[事务与回滚](/tutorial/transactions/)与[只读操作](/sql-language/guides/read-only-operations/)。
+
+## 核对清单
+
+按下面的顺序观察一条写语句，可以从命令标签一路核到元数据存储记录：
+
+| 步骤 | 观察点 | 查询或语句 |
+| --- | --- | --- |
+| 1. 语句结果 | 命令标签、`Count` 结果表或错误行 | 执行 `INSERT`/`UPDATE`/`DELETE` 看返回 |
+| 2. 版本是否推进 | `pg_relations.dataset_version` 前后对比 | `SELECT dataset_version FROM pg_catalog.pg_relations WHERE ...` |
+| 3. 元数据记录 | `hyleon_table.dataset_version` 与 `fragments` | `SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE ...` |
+| 4. 片段快照 | `fragments_json` 的片段编号与行数 | `SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events'` |
+| 5. 索引覆盖 | `covered_fragments` 与 `uncovered_fragments` | `SELECT ... FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics'` |
+| 6. 缓存计数 | 命中、刷新、版本不一致三项增量 | `SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics() WHERE ...` |
+| 7. 维护结果 | `OPTIMIZE`/`VACUUM`/`ANALYZE TABLE` 的摘要与版本 | 维护语句后重读 `dataset_version` |
+| 8. 事务边界 | 提交与回滚后的版本与行 | `BEGIN` → 写 → 查 → `ROLLBACK`/`COMMIT` |
+
+- 环境相关数值（`disk_bytes`、`size_bytes`、`MetricsJSON` 计数、`fragments_cache_refresh_seconds`）只比较方向；版本号、片段编号与行数按同一实例的前后关系核对。
+- 只读 catalog 上写入会返回 `25006`，元数据存储记录与片段缓存都不变；只读边界见[只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)。
+- 版本推进的方向记成一句话即可：`INSERT` 不推进，`UPDATE`/`DELETE` 推进，`OPTIMIZE` 与 DDL 推进，`VACUUM` 与 `ANALYZE TABLE` 不推进。
+
+## 限制
+
+- 版本号、片段编号与字节数是提交顺序与运行环境的函数，页面只固定关系与方向，不固定数值；跨实例比较绝对值没有意义。
+- `fragments_json` 与 `hyleon_table.fragments` 只反映当前版本；历史版本的片段要到 `VACUUM` 之后才会从存储里消失，但不会出现在这两个视图里。
+- 索引覆盖反映的是片段清单的差集，不是索引是否“可用”；有未覆盖片段时查询仍正确，只是未覆盖部分走扫描。
+- 事务里的版本号是待提交版本；回滚不消耗编号，下一个提交拿到同一个编号。并发事务的版本归属见[事务与写入语义](/sql-language/guides/transactions/)。
+- 本页只覆盖单表写入路径的观察；跨表事务、只读限制与并发冲突的完整语义见对应页面。
+
+## 相关
+
+- [缓冲写入（MemWAL）实测](/sql-language/guides/buffered-writes-and-memwal/)
+- [数据写入与片段缓存](/internals/writes-and-fragments/)
+- [元数据存储与 catalog](/internals/metadata/)
+- [数据存储](/internals/data-plane/)
+- [system catalog](/internals/system-catalogs/)
+- [事务与写入语义](/sql-language/guides/transactions/)
+- [索引完整指南](/sql-language/guides/indexes/)
+- [数据维护完整指南](/sql-language/guides/data-maintenance/)
+- [只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)
+- [INSERT](/sql-language/dml/insert/)、[UPDATE](/sql-language/dml/update/)、[DELETE](/sql-language/dml/delete/)
+- [OPTIMIZE](/sql-language/other-statements/optimize/)、[VACUUM](/sql-language/other-statements/vacuum/)、[ANALYZE TABLE](/sql-language/other-statements/analyze-table/)

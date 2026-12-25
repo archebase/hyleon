@@ -1,0 +1,623 @@
+#include "hyleon/hyleon.h"
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "duckdb.h"
+#include "hyleon_internal.hpp"
+
+#ifndef HYLEON_SDK_VERSION
+#define HYLEON_SDK_VERSION "unknown"
+#endif
+
+struct hyleon_handle_state {
+  duckdb_arrow_options arrow_options = nullptr;
+  std::string last_error;
+  std::mutex mutex;
+  std::atomic<bool> closed{false};
+
+  hyleon_handle_state() = default;
+  hyleon_handle_state(const hyleon_handle_state&) = delete;
+  hyleon_handle_state& operator=(const hyleon_handle_state&) = delete;
+  ~hyleon_handle_state() {
+    if (arrow_options != nullptr) {
+      duckdb_destroy_arrow_options(&arrow_options);
+    }
+  }
+};
+
+struct hyleon_handle {
+  duckdb_database database = nullptr;
+  duckdb_connection connection = nullptr;
+  std::shared_ptr<hyleon_handle_state> state = std::make_shared<hyleon_handle_state>();
+
+  hyleon_handle() = default;
+  hyleon_handle(const hyleon_handle&) = delete;
+  hyleon_handle& operator=(const hyleon_handle&) = delete;
+  ~hyleon_handle() {
+    if (connection != nullptr) {
+      duckdb_disconnect(&connection);
+    }
+    if (database != nullptr) {
+      duckdb_close(&database);
+    }
+  }
+};
+
+struct hyleon_result {
+  std::shared_ptr<hyleon_handle_state> state;
+  duckdb_result result = {};
+  bool finished = false;
+};
+
+struct hyleon_prepared {
+  std::shared_ptr<hyleon_handle_state> state;
+  duckdb_prepared_statement statement = nullptr;
+};
+
+namespace {
+
+char* CopyString(const std::string& text) {
+  auto* out = static_cast<char*>(std::malloc(text.size() + 1));
+  if (out == nullptr) {
+    return nullptr;
+  }
+  std::memcpy(out, text.c_str(), text.size() + 1);
+  return out;
+}
+
+void RecordError(hyleon_handle_state* state, char** err, const std::string& message) {
+  if (state != nullptr) {
+    state->last_error = message;
+  }
+  if (err != nullptr) {
+    *err = CopyString(message);
+  }
+}
+
+void RecordSuccess(hyleon_handle_state* state) {
+  if (state != nullptr) {
+    state->last_error.clear();
+  }
+}
+
+void RecordSuccessWithSlot(hyleon_handle_state* state, char** err) {
+  RecordSuccess(state);
+  if (err != nullptr) {
+    *err = nullptr;
+  }
+}
+
+template <class BODY>
+void GuardAbiVoid(BODY&& body) {
+  try {
+    body();
+  } catch (...) {
+  }
+}
+
+template <class POINTER>
+void ClearPointer(POINTER* out) {
+  if (out == nullptr) {
+    return;
+  }
+  GuardAbiVoid([&]() { *out = nullptr; });
+}
+
+template <class FALLBACK, class BODY>
+FALLBACK AbiBoundary(const char* operation, hyleon_handle_state* state, char** err,
+                     FALLBACK failure, BODY&& body) {
+  return hyleon::detail::AbiBoundary(
+      operation, [&](const std::string& message) { RecordError(state, err, message); }, failure,
+      std::forward<BODY>(body));
+}
+
+template <class FALLBACK, class BODY>
+auto GuardAbiQuiet(FALLBACK failure, BODY&& body) -> decltype(body()) {
+  try {
+    return body();
+  } catch (...) {
+    return failure;
+  }
+}
+
+std::string TakeErrorMessage(duckdb_error_data error_data) {
+  std::string message;
+  if (duckdb_error_data_has_error(error_data)) {
+    const char* text = duckdb_error_data_message(error_data);
+    if (text != nullptr) {
+      message = text;
+    }
+  }
+  duckdb_destroy_error_data(&error_data);
+  return message;
+}
+
+void DestroyDataChunk(duckdb_data_chunk* chunk) {
+  duckdb_destroy_data_chunk(chunk);
+}
+
+int RecordBindState(hyleon_handle_state* state, duckdb_state status, const char* operation,
+                    uint64_t index) {
+  if (status != DuckDBError) {
+    return 0;
+  }
+  if (state != nullptr) {
+    state->last_error =
+        std::string(operation) + ": could not bind parameter " + std::to_string(index);
+  }
+  return 1;
+}
+
+int RefuseBind(hyleon_handle_state* state, const char* operation, const std::string& reason) {
+  RecordError(state, nullptr, std::string(operation) + ": " + reason);
+  return 1;
+}
+
+struct BindOutcome {
+  bool refused;
+  duckdb_state status;
+
+  [[nodiscard]] static BindOutcome Bound(duckdb_state status) {
+    return {false, status};
+  }
+  [[nodiscard]] static BindOutcome Refused() {
+    return {true, DuckDBError};
+  }
+};
+
+template <class BIND>
+int BindParameter(hyleon_prepared* prepared, const char* operation, uint64_t index, BIND&& bind) {
+  return AbiBoundary<int>(
+      operation, prepared != nullptr ? prepared->state.get() : nullptr, nullptr, 1, [&]() -> int {
+        if (prepared == nullptr) {
+          return 1;
+        }
+        hyleon_handle_state* const state = prepared->state.get();
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->closed.load(std::memory_order_acquire)) {
+          return RefuseBind(state, operation, "the connection is closed");
+        }
+        const BindOutcome outcome = bind(state, prepared->statement, index);
+        if (outcome.refused) {
+          return 1;
+        }
+        const int bound = RecordBindState(state, outcome.status, operation, index);
+        if (bound != 0) {
+          return bound;
+        }
+        RecordSuccess(state);
+        return 0;
+      });
+}
+
+bool ApplyConfigOption(duckdb_config config, const char* name, const char* value, char** err) {
+  if (duckdb_set_config(config, name, value) != DuckDBError) {
+    return true;
+  }
+  RecordError(nullptr, err,
+              std::string("hyleon_open: could not set ") + name + " to \"" + value + "\"");
+  return false;
+}
+
+}
+
+extern "C" {
+
+hyleon_handle* hyleon_open(const char* db_path_or_null, int threads, const char* memory_limit,
+                           const char* temp_directory, char** err) {
+  ClearPointer(err);
+  return AbiBoundary<hyleon_handle*>("hyleon_open", nullptr, err, nullptr, [&]() -> hyleon_handle* {
+    duckdb_config config = nullptr;
+    struct ConfigGuard {
+      duckdb_config* config;
+      ~ConfigGuard() {
+        if (*config != nullptr) {
+          duckdb_destroy_config(config);
+        }
+      }
+    } const config_guard{&config};
+
+    if (duckdb_create_config(&config) == DuckDBError) {
+      RecordError(nullptr, err, "hyleon_open: duckdb_create_config failed");
+      return nullptr;
+    }
+    if (threads > 0) {
+      const std::string value = std::to_string(threads);
+      if (!ApplyConfigOption(config, "threads", value.c_str(), err)) {
+        return nullptr;
+      }
+    }
+    if (memory_limit != nullptr && memory_limit[0] != '\0' &&
+        !ApplyConfigOption(config, "memory_limit", memory_limit, err)) {
+      return nullptr;
+    }
+    if (temp_directory != nullptr && temp_directory[0] != '\0' &&
+        !ApplyConfigOption(config, "temp_directory", temp_directory, err)) {
+      return nullptr;
+    }
+    if (!ApplyConfigOption(config, "allow_unsigned_extensions", "true", err)) {
+      return nullptr;
+    }
+
+    std::unique_ptr<hyleon_handle> handle(new hyleon_handle());
+    const char* path =
+        (db_path_or_null != nullptr && db_path_or_null[0] != '\0') ? db_path_or_null : nullptr;
+    char* open_error = nullptr;
+    if (duckdb_open_ext(path, &handle->database, config, &open_error) == DuckDBError) {
+      std::string message = "hyleon_open: duckdb_open_ext failed";
+      if (open_error != nullptr) {
+        message += ": ";
+        message += open_error;
+        duckdb_free(open_error);
+      }
+      RecordError(nullptr, err, message);
+      return nullptr;
+    }
+    if (duckdb_connect(handle->database, &handle->connection) == DuckDBError) {
+      RecordError(nullptr, err, "hyleon_open: duckdb_connect failed");
+      return nullptr;
+    }
+    if (handle->connection == nullptr) {
+      RecordError(nullptr, err, "hyleon_open: duckdb_connect returned no connection");
+      return nullptr;
+    }
+    duckdb_connection_get_arrow_options(handle->connection, &handle->state->arrow_options);
+    return handle.release();
+  });
+}
+
+void hyleon_close(hyleon_handle* handle) {
+  GuardAbiVoid([&]() {
+    if (handle == nullptr) {
+      return;
+    }
+    handle->state->closed.store(true, std::memory_order_release);
+    delete handle;
+  });
+}
+
+int hyleon_execute(hyleon_handle* handle, const char* sql, char** err) {
+  return AbiBoundary<int>(
+      "hyleon_execute", handle != nullptr ? handle->state.get() : nullptr, err, 1, [&]() -> int {
+        ClearPointer(err);
+        hyleon_handle_state* const state = handle != nullptr ? handle->state.get() : nullptr;
+        if (handle == nullptr || sql == nullptr) {
+          RecordError(state, err, "hyleon_execute: handle and sql are required");
+          return 1;
+        }
+        if (state->closed.load(std::memory_order_acquire)) {
+          RecordError(state, err, "hyleon_execute: the connection is closed");
+          return 1;
+        }
+        std::lock_guard<std::mutex> lock(state->mutex);
+        duckdb_result result = {};
+        if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
+          const char* text = duckdb_result_error(&result);
+          RecordError(state, err, hyleon::detail::OperationErrorText("hyleon_execute", text));
+          duckdb_destroy_result(&result);
+          return 1;
+        }
+        duckdb_destroy_result(&result);
+        RecordSuccess(state);
+        return 0;
+      });
+}
+
+int hyleon_query_begin(hyleon_handle* handle, const char* sql, hyleon_result** out, char** err) {
+  return AbiBoundary<int>(
+      "hyleon_query_begin", handle != nullptr ? handle->state.get() : nullptr, err, 1,
+      [&]() -> int {
+        ClearPointer(err);
+        ClearPointer(out);
+        hyleon_handle_state* const state = handle != nullptr ? handle->state.get() : nullptr;
+        if (handle == nullptr || sql == nullptr || out == nullptr) {
+          RecordError(state, err, "hyleon_query_begin: handle, sql and out are required");
+          return 1;
+        }
+        auto* result = new hyleon_result();
+        result->state = handle->state;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->closed.load(std::memory_order_acquire)) {
+          RecordError(state, err, "hyleon_query_begin: the connection is closed");
+          delete result;
+          return 1;
+        }
+        if (duckdb_query(handle->connection, sql, &result->result) == DuckDBError) {
+          const char* text = duckdb_result_error(&result->result);
+          RecordError(state, err, hyleon::detail::OperationErrorText("hyleon_query_begin", text));
+          duckdb_destroy_result(&result->result);
+          delete result;
+          return 1;
+        }
+        RecordSuccess(state);
+        *out = result;
+        return 0;
+      });
+}
+
+int hyleon_result_next_batch(hyleon_result* result, struct ArrowSchema** out_schema,
+                             struct ArrowArray** out_array, char** err) {
+  return AbiBoundary<int>(
+      "hyleon_result_next_batch", result != nullptr ? result->state.get() : nullptr, err, -1,
+      [&]() -> int {
+        ClearPointer(err);
+        if (out_schema != nullptr) {
+          *out_schema = nullptr;
+        }
+        if (out_array != nullptr) {
+          *out_array = nullptr;
+        }
+        hyleon_handle_state* const state = result != nullptr ? result->state.get() : nullptr;
+        if (result == nullptr || out_schema == nullptr || out_array == nullptr) {
+          RecordError(state, err, "hyleon_result_next_batch: result and out pointers are required");
+          return -1;
+        }
+        if (state->closed.load(std::memory_order_acquire)) {
+          result->finished = true;
+          RecordError(state, err, "hyleon_result_next_batch: the connection is closed");
+          return -1;
+        }
+        if (result->finished) {
+          RecordSuccess(state);
+          return 0;
+        }
+        duckdb_data_chunk chunk = duckdb_fetch_chunk(result->result);
+        if (chunk == nullptr) {
+          const char* text = duckdb_result_error(&result->result);
+          result->finished = true;
+          if (text != nullptr) {
+            RecordError(state, err,
+                        hyleon::detail::OperationErrorText("hyleon_result_next_batch", text));
+            return -1;
+          }
+          RecordSuccess(state);
+          return 0;
+        }
+
+        const idx_t column_count = duckdb_column_count(&result->result);
+        std::vector<duckdb_logical_type> types(column_count);
+        std::vector<const char*> names(column_count);
+        for (idx_t column = 0; column < column_count; column++) {
+          types[column] = duckdb_column_logical_type(&result->result, column);
+          names[column] = duckdb_column_name(&result->result, column);
+        }
+
+        auto* schema = static_cast<struct ArrowSchema*>(std::calloc(1, sizeof(struct ArrowSchema)));
+        auto* array = static_cast<struct ArrowArray*>(std::calloc(1, sizeof(struct ArrowArray)));
+        if (schema == nullptr || array == nullptr) {
+          for (auto& type : types) {
+            duckdb_destroy_logical_type(&type);
+          }
+          DestroyDataChunk(&chunk);
+          std::free(schema);
+          std::free(array);
+          RecordError(state, err, "hyleon_result_next_batch: out of memory");
+          return -1;
+        }
+
+        std::string message = TakeErrorMessage(duckdb_to_arrow_schema(
+            state->arrow_options, types.data(), names.data(), column_count, schema));
+        for (auto& type : types) {
+          duckdb_destroy_logical_type(&type);
+        }
+        if (!message.empty()) {
+          DestroyDataChunk(&chunk);
+          std::free(schema);
+          std::free(array);
+          RecordError(
+              state, err,
+              hyleon::detail::OperationErrorText("hyleon_result_next_batch", message.c_str()));
+          return -1;
+        }
+
+        message = TakeErrorMessage(duckdb_data_chunk_to_arrow(state->arrow_options, chunk, array));
+        DestroyDataChunk(&chunk);
+        if (!message.empty()) {
+          if (schema->release != nullptr) {
+            schema->release(schema);
+            schema->release = nullptr;
+          }
+          std::free(schema);
+          if (array->release != nullptr) {
+            array->release(array);
+            array->release = nullptr;
+          }
+          std::free(array);
+          RecordError(
+              state, err,
+              hyleon::detail::OperationErrorText("hyleon_result_next_batch", message.c_str()));
+          return -1;
+        }
+
+        *out_schema = schema;
+        *out_array = array;
+        RecordSuccess(state);
+        return 1;
+      });
+}
+
+void hyleon_result_destroy(hyleon_result* result) {
+  GuardAbiVoid([&]() {
+    if (result == nullptr) {
+      return;
+    }
+    duckdb_destroy_result(&result->result);
+    delete result;
+  });
+}
+
+int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out, char** err) {
+  return AbiBoundary<int>(
+      "hyleon_prepare", handle != nullptr ? handle->state.get() : nullptr, err, 1, [&]() -> int {
+        ClearPointer(err);
+        ClearPointer(out);
+        hyleon_handle_state* const state = handle != nullptr ? handle->state.get() : nullptr;
+        if (handle == nullptr || sql == nullptr || out == nullptr) {
+          RecordError(state, err, "hyleon_prepare: handle, sql and out are required");
+          return 1;
+        }
+        duckdb_prepared_statement statement = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(state->mutex);
+          if (state->closed.load(std::memory_order_acquire)) {
+            RecordError(state, err, "hyleon_prepare: the connection is closed");
+            return 1;
+          }
+          if (duckdb_prepare(handle->connection, sql, &statement) == DuckDBError) {
+            const char* text = statement != nullptr ? duckdb_prepare_error(statement) : nullptr;
+            RecordError(state, err, hyleon::detail::OperationErrorText("hyleon_prepare", text));
+            if (statement != nullptr) {
+              duckdb_destroy_prepare(&statement);
+            }
+            return 1;
+          }
+        }
+        auto* prepared = new hyleon_prepared();
+        prepared->state = handle->state;
+        prepared->statement = statement;
+        RecordSuccessWithSlot(state, err);
+        *out = prepared;
+        return 0;
+      });
+}
+
+void hyleon_prepared_destroy(hyleon_prepared* prepared) {
+  GuardAbiVoid([&]() {
+    if (prepared == nullptr) {
+      return;
+    }
+    if (prepared->statement != nullptr) {
+      duckdb_destroy_prepare(&prepared->statement);
+    }
+    delete prepared;
+  });
+}
+
+int hyleon_bind_null(hyleon_prepared* prepared, uint64_t index) {
+  return BindParameter(
+      prepared, "hyleon_bind_null", index,
+      [](hyleon_handle_state*, duckdb_prepared_statement statement, uint64_t parameter) {
+        return BindOutcome::Bound(duckdb_bind_null(statement, parameter));
+      });
+}
+
+int hyleon_bind_bool(hyleon_prepared* prepared, uint64_t index, int value) {
+  return BindParameter(
+      prepared, "hyleon_bind_bool", index,
+      [value](hyleon_handle_state*, duckdb_prepared_statement statement, uint64_t parameter) {
+        return BindOutcome::Bound(duckdb_bind_boolean(statement, parameter, value != 0));
+      });
+}
+
+int hyleon_bind_int64(hyleon_prepared* prepared, uint64_t index, int64_t value) {
+  return BindParameter(
+      prepared, "hyleon_bind_int64", index,
+      [value](hyleon_handle_state*, duckdb_prepared_statement statement, uint64_t parameter) {
+        return BindOutcome::Bound(duckdb_bind_int64(statement, parameter, value));
+      });
+}
+
+int hyleon_bind_double(hyleon_prepared* prepared, uint64_t index, double value) {
+  return BindParameter(
+      prepared, "hyleon_bind_double", index,
+      [value](hyleon_handle_state*, duckdb_prepared_statement statement, uint64_t parameter) {
+        return BindOutcome::Bound(duckdb_bind_double(statement, parameter, value));
+      });
+}
+
+int hyleon_bind_varchar(hyleon_prepared* prepared, uint64_t index, const char* value) {
+  return BindParameter(
+      prepared, "hyleon_bind_varchar", index,
+      [value](hyleon_handle_state* state, duckdb_prepared_statement statement, uint64_t parameter) {
+        if (value == nullptr) {
+          RefuseBind(state, "hyleon_bind_varchar", "value is required");
+          return BindOutcome::Refused();
+        }
+        return BindOutcome::Bound(duckdb_bind_varchar(statement, parameter, value));
+      });
+}
+
+int hyleon_bind_blob(hyleon_prepared* prepared, uint64_t index, const void* data, uint64_t length) {
+  return BindParameter(
+      prepared, "hyleon_bind_blob", index,
+      [data, length](hyleon_handle_state* state, duckdb_prepared_statement statement,
+                     uint64_t parameter) {
+        const void* bytes = data;
+        if (bytes == nullptr) {
+          if (length != 0) {
+            RefuseBind(state, "hyleon_bind_blob",
+                       "data is required for a blob of " + std::to_string(length) + " bytes");
+            return BindOutcome::Refused();
+          }
+          bytes = "";
+        }
+        return BindOutcome::Bound(duckdb_bind_blob(statement, parameter, bytes, length));
+      });
+}
+
+int hyleon_execute_prepared(hyleon_prepared* prepared, hyleon_result** out, char** err) {
+  return AbiBoundary<int>(
+      "hyleon_execute_prepared", prepared != nullptr ? prepared->state.get() : nullptr, err, 1,
+      [&]() -> int {
+        ClearPointer(err);
+        ClearPointer(out);
+        hyleon_handle_state* const state = prepared != nullptr ? prepared->state.get() : nullptr;
+        if (prepared == nullptr || out == nullptr) {
+          RecordError(state, err, "hyleon_execute_prepared: prepared and out are required");
+          return 1;
+        }
+        auto* result = new hyleon_result();
+        result->state = prepared->state;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->closed.load(std::memory_order_acquire)) {
+          RecordError(state, err, "hyleon_execute_prepared: the connection is closed");
+          delete result;
+          return 1;
+        }
+        if (duckdb_execute_prepared(prepared->statement, &result->result) == DuckDBError) {
+          const char* text = duckdb_result_error(&result->result);
+          RecordError(state, err,
+                      hyleon::detail::OperationErrorText("hyleon_execute_prepared", text));
+          duckdb_destroy_result(&result->result);
+          delete result;
+          return 1;
+        }
+        RecordSuccess(state);
+        *out = result;
+        return 0;
+      });
+}
+
+const char* hyleon_version(void) {
+  return GuardAbiQuiet<const char*>(nullptr, [&]() -> const char* {
+    static std::once_flag once;
+    static std::string version;
+    std::call_once(once, [] {
+      const char* engine = duckdb_library_version();
+      version = std::string("hyleon/") + HYLEON_SDK_VERSION + " duckdb/" +
+                (engine != nullptr ? engine : "unknown");
+    });
+    return version.c_str();
+  });
+}
+
+const char* hyleon_last_error(hyleon_handle* handle) {
+  return GuardAbiQuiet<const char*>("", [&]() -> const char* {
+    if (handle == nullptr) {
+      return "";
+    }
+    return handle->state->last_error.c_str();
+  });
+}
+
+void hyleon_string_free(char* text) {
+  GuardAbiVoid([&]() { std::free(text); });
+}
+}

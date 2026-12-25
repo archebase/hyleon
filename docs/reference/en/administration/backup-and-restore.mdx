@@ -1,0 +1,920 @@
+---
+title: Backup and restore
+description: Back up metadata store data and datasets, verify restores, and roll back deployments.
+sidebar:
+  order: 4
+---
+
+This page distinguishes backup/restore from the `RESTORE` statement, explains how to back up metadata store data and datasets, verify restores and roll back deployments. Output on this page comes from measured runs captured with `psql -X -P pager=off` and stripped of trailing spaces; space bytes and snapshot identifiers vary by instance, data and run, so the examples show columns and order of magnitude only.
+
+## Recovery semantics
+
+- **Backup/restore**: returns metadata store data and datasets to a past state; it is a deployment and storage-side operation.
+- **`RESTORE` statement**: restores object records left by `DROP` as part of object lifecycle; it is not a backup.
+
+`DROP` keeps datasets and `RESTORE` only returns objects to live; it cannot recover mistakenly deleted or overwritten data. Conversely, overwriting a merely dropped object from a backup loses data added afterwards.
+
+## Backup scope
+
+| Object | Backup method | Consistency requirement |
+| --- | --- | --- |
+| metadata store data | PostgreSQL logical/physical backup; copy local files | Include all metadata store rows from the same point in time as data |
+| Dataset directories | Object-storage versioning, snapshots or cross-region replication; local disk backup or snapshot | No writes during the backup window |
+| Indexes and maintenance outputs | Backed up with the dataset prefix | Same point in time as datasets |
+| Deployment config and keys | Managed by deployment; not mixed into data backups | Match version |
+| Extensions and libraries | Record versions and sources; keep with deployment artifacts | Match version |
+
+Backing up only metadata store data leaves rows pointing at missing datasets; backing up only datasets loses object names and state. Plan both together.
+
+| State | Data in backup | Restore method |
+| --- | --- | --- |
+| `live` | Yes | Read directly |
+| `dropped` | Yes, marked deleted | `RESTORE` then maintain as needed |
+| `purged` | No | Rebuild from backed-up metadata store data and dataset prefix only |
+
+## Backup targets
+
+| Backend | Backup method | Notes |
+| --- | --- | --- |
+| PostgreSQL | Database logical or physical backup | Metadata store data is a shared write point; include all metadata store rows |
+| Local file | Back up the single file | One process holds the file lock; ensure no writer during backup |
+
+Datasets live on object storage or local disk and follow storage capabilities: object storage uses versioning, cross-region replication or snapshots with retention covering the longest recovery target; local disk uses file backup or snapshots without concurrent writes; indexes and maintenance outputs sit under the dataset prefix and travel with the same backup. Catalog and dataset backups must come from consistent points in time: stop writes during the window, or back up datasets first then metadata store data and record both times.
+
+## Where metadata store data lives
+
+Metadata store data in a backup means the metadata store records that hold databases, schemas, tables, indexes and their state. The deployment's `[metadata]` section decides whether it is a local file or PostgreSQL. Before backing up, confirm two things: which backend is in effect and, for the local-file backend, where its data file sits. Three read-only settings carry the current values:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT name, setting
+FROM pg_catalog.pg_settings
+WHERE name IN ('hyleon_metadata_path', 'hyleon_metadata_dsn')
+ORDER BY name;
+SELECT current_setting('hyleon_metadata_backend') = 'postgres' AS postgres_backend;
+```
+
+```text
+        name         |              setting
+---------------------+-----------------------------------
+ hyleon_metadata_dsn  |
+ hyleon_metadata_path | /tmp/hyleon-example/metadata.local
+(2 rows)
+
+ postgres_backend
+------------------
+ f
+(1 row)
+```
+
+- `postgres_backend` is `t` when the PostgreSQL backend is in effect and `f` for the local-file backend. The local-file backend's value name is the literal string reported by `SHOW hyleon_metadata_backend`; write it in a configuration file exactly as `config.example.toml` shows.
+- `hyleon_metadata_path` is the data file path for the local-file backend, and `hyleon_metadata_dsn` has a value only with the PostgreSQL backend. The path shown is the documentation example value; the live path comes from `SHOW hyleon_metadata_path`.
+- With the local-file backend, one process holds the file lock and a write-ahead log file sits beside the data file. Copy the whole directory that holds the data file, or take a consistent snapshot while writes are stopped; do not copy the data file on its own.
+- The backend and its path come from deployment configuration; see the `[metadata]` section of the configuration reference.
+- All three settings are deployment-level and read-only: change the configuration file and restart to apply them. At runtime both `SET` and `RESET` return `55P02`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 55P02
+SET hyleon_metadata_backend = 'postgres';
+-- ERROR: 55P02
+SET hyleon_metadata_path = '/tmp/hyleon-example/metadata.local';
+-- ERROR: 55P02
+RESET hyleon_metadata_path;
+-- ERROR: 55P02
+RESET hyleon_metadata_backend;
+```
+
+```text
+ERROR:  55P02
+ERROR:  55P02
+ERROR:  55P02
+ERROR:  55P02
+```
+
+- Switching backends (local file ↔ PostgreSQL) is a deployment change: stop writes, keep a copy of the previous metadata file, edit the `[metadata]` section as described in the configuration reference, restart, and then run the verification queries below to confirm object state matches the pre-change record.
+
+### Checking the catalog baseline
+
+Record the same baseline queries before a backup and after a restore: the number and state of databases, plus the record count per state inside the `analytics` database. Tables and indexes are just rows in `pg_relations`, and each must be accounted for after a restore. Prepare the demo objects and deliberately leave one table `dropped`, so `pg_relations` holds both `live` and `dropped` records, then query the baseline:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE TABLE public.archived (id BIGINT);
+DROP TABLE public.archived;
+SELECT count(*) FILTER (WHERE object_type = 'database' AND state = 'live') AS live_databases,
+       count(*) FILTER (WHERE object_type = 'database' AND state = 'dropped') AS dropped_databases
+FROM pg_catalog.pg_relations;
+SELECT state, count(*) AS objects
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+GROUP BY state
+ORDER BY state;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE TABLE
+DROP TABLE
+ live_databases | dropped_databases
+----------------+-------------------
+              3 |                 0
+(1 row)
+
+  state  | objects
+---------+---------
+ dropped |       1
+ live    |       3
+(2 rows)
+```
+
+- `pg_database` lists only `live` databases, so count database state from the `database` rows in `pg_relations`: `live_databases` matches the row count of `SHOW DATABASES`, and `dropped_databases` is the number of database records waiting for `RESTORE` or `PURGE` after a `DROP`.
+- `objects` groups the records inside the `analytics` database by `state`: `live` entries are schemas and tables resolved by name today, and `dropped` entries are the tombstones left by `DROP`. Write both numbers into the backup record and compare them after a restore.
+- The baseline queries are read-only and can be rerun on the same instance. Record each object's database and `location` as well, so the dataset prefix can be checked by location after a restore.
+
+### Copying the metadata file
+
+With the local-file backend, metadata store data is the file that `hyleon_metadata_path` points at. A direct restore drill: stop writes and the instance, copy the data file to a backup directory, then start a separate instance whose `metadata.path` points at the copy and confirm object records and data are still there. The drill uses the directory from the [local isolated instance guide](/clients/getting-started/): data file `/tmp/hyleon-example/local/metadata.local`, instance config `/tmp/hyleon-example/local/hyleon.toml`, copy under `/tmp/hyleon-example/local/backup/`.
+
+Create a table in the original instance and write two rows, then stop the instance (`SIGTERM` makes the server flush buffered writes):
+
+```bash
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon <<'SQL'
+CREATE TABLE public.backup_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.backup_demo VALUES (1, 'kept'), (2, 'kept');
+SQL
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+Copy the data file after the instance stops; do not copy a single file while the instance is still writing:
+
+```bash
+kill -TERM "$(pgrep -f '/tmp/hyleon-example/local/hyleon.toml' | head -1)"
+cp -a /tmp/hyleon-example/local/metadata.local /tmp/hyleon-example/local/backup/metadata.local
+ls /tmp/hyleon-example/local/backup
+```
+
+```text
+metadata.local
+```
+
+Point `metadata.path` in `hyleon.toml` at the copy and start a second instance (on another port, or connect to the port in its log), then query object records and data. Two instances must not point at the same data file at once; the copy and the original are two independent sets of metadata store data:
+
+```bash
+sed -e 's|/tmp/hyleon-example/local/metadata.local|/tmp/hyleon-example/local/backup/metadata.local|' \
+    /tmp/hyleon-example/local/hyleon.toml > /tmp/hyleon-example/local/hyleon-copy.toml
+hyleon-server --config /tmp/hyleon-example/local/hyleon-copy.toml > /tmp/hyleon-example/local/hyleon-copy.log 2>&1 &
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c "SELECT count(*) FROM public.backup_demo;"
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c "SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'hyleon' AND object_name = 'backup_demo';"
+```
+
+```text
+ count_star()
+--------------
+            2
+(1 row)
+
+ object_name | state
+-------------+-------
+ backup_demo | live
+(1 row)
+```
+
+- The copy instance reads the same row count and object state as before the stop, which shows `metadata.local` carries the complete metadata store records; as long as the dataset prefix is still in place, objects resolve by name and stay readable.
+- A copy taken while the instance runs must include the write-ahead log file beside the data file, or be a consistent snapshot taken after writes stop; copying only the data file drops commits that have not been merged yet. After a clean shutdown the log is merged and one data file is enough.
+- The copy instance still points at the original dataset prefixes. On a real restore, point it at the restored dataset directories, or restore the dataset prefixes to the recorded `location` as well, and keep both versions matching.
+- When the drill is done, stop the copy instance and remove `/tmp/hyleon-example/local/backup/`; do not leave a second instance pointing at the same directory on the drill host.
+
+## Prepare the demo objects
+
+The sections below share one set of demo objects: the table `public.events` in the `analytics` database. Start by preparing the database and table with two rows, then query catalog state:
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+SHOW DATABASES;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+   name    | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+
+  datname  | state
+-----------+-------
+ analytics | live
+(1 row)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+```
+
+`SHOW DATABASES` lists catalogs and locations in the deployment; `analytics` points at the example directory, while `hyleon` and `hyleon_ro` are the default catalogs. `pg_relations` lists `database`, `schema` and `table` rows; the sample data has only `events` under `public`. `CREATE DATABASE`, `DROP DATABASE` and `PURGE` return the server's real `ok` result set (one row, a `----` separator and `(0 rows)`); it is not a placeholder. `CREATE TABLE`, `DROP TABLE` and `INSERT 0 2` are command tags.
+
+Sample row count verification:
+
+```sql
+SELECT count(*) FROM analytics.public.events;
+```
+
+```text
+ count_star()
+--------------
+            2
+(1 row)
+```
+
+The `count_star()` column name comes from the aggregate's internal name, and `(1 row)` is the row-count footer: the footer says the result has a single row, and the value sits in the `count_star()` column.
+
+## Recovery steps
+
+1. Prepare the target environment: the same deployment version as the backup and reachable storage endpoints.
+2. Restore metadata store data and confirm metadata store row count, object names and state match backup records.
+3. Restore datasets and verify prefixes and versions against metadata store rows.
+4. Sample verification: resolve live objects by name, count rows, check indexes.
+5. Switch traffic after verification; keep the old environment as rollback until then.
+
+Do not write during recovery: make the service read-only or stop writes first, then rerun health checks before resuming traffic. Restore metadata store records before dataset prefixes and match versions. Use `RESTORE` for objects deleted logically; `PURGE`d objects are unrecoverable. Verify state: `live` readable, `dropped` needs `RESTORE`, `purged` invisible.
+
+| Metric | Query | Expected |
+| --- | --- | --- |
+| Live object count | `SELECT count(*) FROM pg_catalog.pg_relations WHERE state = 'live'` | Matches backup records |
+| Objects resolve | Query tables and indexes by name | All succeed |
+| Row counts | Sample `SELECT count(*)` | Matches backup records |
+| Space | `pg_relation_size`, `pg_total_relation_size` | Greater than 0, same order of magnitude as backup |
+| Indexes | `SHOW INDEXES FROM <table>` | Match backup indexes |
+
+Check order: first confirm `pg_database` and `pg_relations` are `live`; then row counts; then space. Stop and investigate any mismatch rather than patching upper layers. Record catalog, object state, row counts and space during recovery.
+
+### Verifying a restore
+
+After the demo objects are prepared, check state, live object count, row count and space item by item. Space bytes change with data and runs; only columns and order of magnitude are shown here:
+
+```sql
+USE analytics;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+SELECT count(*) AS live_objects
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND state = 'live';
+SELECT count(*) FROM analytics.public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+
+ live_objects
+--------------
+            3
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+      36001 |       37393 |                 0
+(1 row)
+```
+
+- The `database`, `schema` and `table` rows of `pg_relations` are all `live`, so `live_objects` is 3; `count_star()` of 2 shows the restored row count matches the backup record.
+- `pg_relation_size` is the bytes referenced by the current version; `pg_total_relation_size` includes old versions, indexes and deleted files; `pg_reclaimable_bytes` is what the next `VACUUM` can reclaim and is 0 right after a restore before maintenance.
+- Compare every checklist item against the backup record; "the query does not fail" alone does not prove the restore is correct.
+
+### Checking indexes and statistics after a restore
+
+After objects come back (or same-named tables are rebuilt from the backup), check indexes and the statistics summary besides row counts: index records are visible through `SHOW INDEXES` and `pg_relations`, while the summary (`reltuples`) only appears after `ANALYZE TABLE`. The run below rebuilds the demo objects with an index, queries indexes and statistics once, then refreshes statistics and queries again (`disk_bytes` and `snapshot_id` vary by instance and run; compare emptiness and order of magnitude only):
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE INDEX events_idx ON public.events (id);
+SHOW INDEXES FROM analytics.public.events;
+SELECT relname, reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class
+WHERE relname = 'events';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            2 |       1335 | {}
+(1 row)
+
+ relname | reltuples | fragments | disk_bytes
+---------+-----------+-----------+------------
+ events  |           |         1 |       1670
+(1 row)
+```
+
+- `SHOW INDEXES` reports `rows_indexed` and `size_bytes` from the index record; an empty `reltuples` means statistics have not been collected for the current data version yet. Seeing an empty value right after a restore is not lost data, just no `ANALYZE TABLE` yet.
+- `fragments` is the number of fragments in the current version and `disk_bytes` is the table data file byte count; both differ in basis from `pg_relation_size`, so compare a restore against the record from the same run.
+- After statistics refresh, `reltuples` is filled with the actual row count:
+
+```sql
+\set VERBOSITY sqlstate
+ANALYZE TABLE analytics.public.events;
+SELECT relname, reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class
+WHERE relname = 'events';
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      40409 | lance-version:000000000004
+(1 row)
+
+ relname | reltuples | fragments | disk_bytes
+---------+-----------+-----------+------------
+ events  |         2 |         1 |       1670
+(1 row)
+```
+
+- `ANALYZE TABLE` returns a statistics summary row with `row_count`, `fragment_count`, `disk_bytes` and `snapshot_id`; afterwards `pg_class.reltuples` becomes 2, matching `row_count`.
+- Check order after a restore: first confirm the index exists (`SHOW INDEXES` row count and `rows_indexed` match the backup record), then run `ANALYZE TABLE`, and finally recheck `reltuples`; reading `reltuples` without refreshing statistics first turns an empty value into a false restore failure.
+
+## Lifecycle verification
+
+Check object state both before backup and after restore: `DROP` leaves only a tombstone (`dropped`), `RESTORE` brings it back to `live`, and only `PURGE` deletes data and records. The measured run below executes those four steps in order:
+
+```sql
+USE analytics;
+DROP TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+RESTORE TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+SELECT count(*) FROM public.events;
+DROP TABLE public.events;
+PURGE TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+DROP TABLE
+ object_type | object_name |  state
+-------------+-------------+---------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | dropped
+(3 rows)
+
+ ok
+----
+(0 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+(2 rows)
+```
+
+- After `DROP TABLE` the table row is `dropped`, but the data is still there; `RESTORE TABLE` brings it back to `live` with a row count of 2, showing that restoring only metadata store rows loses no data.
+- After `PURGE TABLE` the table row disappears from `pg_relations` (only `database` and `schema` remain) and the data is physically deleted; from then on the table can only be rebuilt from backup and `RESTORE` no longer applies.
+- Record object state from the `state` column of `pg_relations`; `SHOW TABLES` lists live objects only and does not show a `dropped` table, so do not check state with `SHOW TABLES` alone.
+
+### Failed-state branches
+
+Two common misoperations during a restore: running `RESTORE` for an object that does not exist or was already `PURGE`d, and recreating a same-name table with a plain `CREATE` while its tombstone is still around. They return `42P01` and `42P07` respectively:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+RESTORE TABLE public.never_existed;
+-- ERROR: 42P01
+PURGE TABLE public.never_existed;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+DROP TABLE public.events;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+-- ERROR: 42P01
+CREATE TABLE public.never_existed (id BIGINT);
+```
+
+```text
+ERROR:  42P01
+ERROR:  42P01
+DROP TABLE
+CREATE TABLE
+DROP TABLE
+ERROR:  42P07
+CREATE TABLE
+ERROR:  42P01
+```
+
+- `RESTORE` and `PURGE` only accept `dropped` objects; a missing or already `purged` object returns `42P01`.
+- A tombstone left by `DROP` occupies the name: a plain `CREATE TABLE` against a dropped same-name table returns `42P07`; either `RESTORE`, `PURGE`, or replace it explicitly with `CREATE OR REPLACE` (the new table then has only newly written data).
+- `DROP TABLE IF EXISTS` on a missing table returns only the command tag `DROP TABLE` and does not fail; `CREATE TABLE` in a missing schema returns `42P01`; `CREATE TABLE IF NOT EXISTS` likewise does not fail on an existing table, but it will not clean up a tombstone for you — `RESTORE` or `PURGE` first.
+
+## Logical reload
+
+`IMPORT DATABASE` reads an export directory into an empty database and returns a one-row `Success` result set; when the target database already has a same-named table it reports `42P07`, and when it already has a same-named non-`public` schema it reports `42P06`; in either case reload from the export directory manually. A reload does not rebuild indexes; for the export directory layout and export scope see [Whole-database logical export and reload (EXPORT / IMPORT DATABASE) measured](/en/sql-language/guides/export-import-database/):
+
+1. Create the catalog on the target instance ( `CREATE DATABASE ... LOCATION ...` ) and confirm the location is writable.
+2. Create schemas, tables, indexes and views from `schema.sql`; if a same-name object is `dropped`, `RESTORE` or `PURGE` it first.
+3. Reload each table with `COPY <table> FROM '<dir>/<table>.csv' (FORMAT csv, HEADER true)` and verify row counts.
+4. Rebuild what logical export does not include: deployment config, extension repository definitions, `CREATE FUNCTION` declarations and secrets.
+5. Verify `pg_relations`, row counts and space per the restore checklist and record drill results.
+
+- Confirm target tables are empty before reloading to avoid duplicate rows; unique constraints and strict mode apply per deployment.
+- CSV columns must match table definitions; if order changed, alter the table or rewrite the CSV first.
+- `load.sql` is a reference for reload statements; `IMPORT DATABASE` runs it automatically and reports `42P07` for an existing same-named table or `42P06` for an existing same-named non-`public` schema.
+- Logical export is a logical snapshot: it excludes historical versions, config and function declarations; avoid concurrent writes during export.
+
+### Measured logical export and reload
+
+Prepare the source catalog `analytics` and `public.events`, create an index, then export to a server-side directory. `EXPORT DATABASE` returns a single-row `Success` result set rather than data rows; the export directory holds `schema.sql`, `load.sql` and per-table CSV files. The statement takes a server-side path only; no data travels from the client:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+CREATE INDEX events_idx ON public.events (id);
+EXPORT DATABASE '/tmp/hyleon-example/backup';
+SELECT count(*) AS exported_rows FROM public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ exported_rows
+---------------
+             2
+(1 row)
+```
+
+- `CREATE INDEX` returns the three columns `Mode`, `Target` and `MetricsJSON`; `created` marks a new index, `rows_indexed` is the number of active rows covered, and `size_bytes` plus `dataset_version_*` vary with data and runs.
+- `EXPORT DATABASE` prints a single-row `Success` result set (`Success` column, separator and `(0 rows)`); like the `ok` result set of `CREATE DATABASE`, it comes from the server and is copied as measured.
+- The export directory `/tmp/hyleon-example/backup` holds three files: `schema.sql` ( `CREATE SCHEMA IF NOT EXISTS public;` and `CREATE TABLE public.events(id BIGINT, kind VARCHAR, event_date DATE);` ), `load.sql` (one `COPY public.events FROM '.../public_events.csv' (FORMAT 'csv', ...)` statement ) and `public_events.csv` (header `id,kind,event_date` plus two data rows). `schema.sql` and `load.sql` are server-generated text; CSV column order matches the table definition.
+
+Inspect the export directory (the output comes from `ls` on the server host):
+
+```bash
+ls /tmp/hyleon-example/backup
+```
+
+```text
+load.sql
+public_events.csv
+schema.sql
+```
+
+`EXPORT DATABASE` writes a logical snapshot — structure text plus current data — and excludes historical versions, config and function declarations. Concurrent writes during the export make the snapshot disagree with metadata store records, so schedule exports inside a write-stopped window.
+
+Reload the export directory into a new catalog `analytics_reloaded`: create the catalog and schema, create the table from `schema.sql`, read the CSV with `COPY ... FROM`, then sample row counts and order. A new catalog already has a `public` schema, so `CREATE SCHEMA public` returns `42P06`; write `IF NOT EXISTS` instead:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_reloaded;
+PURGE DATABASE IF EXISTS analytics_reloaded;
+CREATE DATABASE analytics_reloaded LOCATION '/tmp/hyleon-example/analytics-reloaded';
+USE analytics_reloaded;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+COPY public.events FROM '/tmp/hyleon-example/backup/public_events.csv' (FORMAT csv, HEADER true);
+SELECT count(*) AS reloaded_rows FROM public.events;
+SELECT id, kind, event_date FROM public.events ORDER BY id;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics_reloaded'
+ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+ reloaded_rows
+---------------
+             2
+(1 row)
+
+ id |  kind  | event_date
+----+--------+------------
+  1 | login  | 2026-01-01
+  2 | logout | 2026-01-02
+(2 rows)
+
+ object_type |    object_name     | state
+-------------+--------------------+-------
+ database    | analytics_reloaded | live
+ schema      | public             | live
+ table       | events             | live
+(3 rows)
+```
+
+- `COPY ... FROM` reading the CSV returns a `Count` result table plus the `COPY N` command tag; the `Count` value is the number of rows read, and only `SELECT count(*)` compares against the backup record.
+- After the reload the `database`, `schema` and `table` rows of `pg_relations` are all `live`; the object is visible and the row count matches `exported_rows` from the export; the sampled query uses `ORDER BY id` for deterministic output.
+- `CREATE SCHEMA IF NOT EXISTS public` returns the `CREATE SCHEMA` command tag for an existing `public` without failing; plain `CREATE SCHEMA public` fails with `42P06` on the same name.
+
+A logical export carries structure and data only — indexes are not in the CSV, so recreate them from the exported definitions after reloading. Index names are unique per instance: while the source catalog `analytics` still holds `events_idx`, creating a same-name index in `analytics_reloaded` returns `42P07`; drop the source index first, then create it:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX events_idx;
+USE analytics_reloaded;
+CREATE INDEX events_idx ON public.events (id);
+SHOW INDEXES FROM public.events;
+SELECT index_name, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+SET
+  Mode  |                       Target                       |                                                                                                                MetricsJSON
+--------+----------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics-reloaded/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            2 |       1335 | {}
+(1 row)
+
+ index_name | covered_fragments | uncovered_fragments
+------------+-------------------+---------------------
+ events_idx | {0}               | {}
+(1 row)
+```
+
+- `SHOW INDEXES` reports `index_type`, `columns` and `rows_indexed` for the new index; `covered_fragments` is `{0}` and `uncovered_fragments` is empty, showing the rebuilt index covers every fragment of the current version; `size_bytes` varies by instance and data.
+- You can also `DROP INDEX events_idx` in the source catalog and then create the same name in another catalog; `CREATE INDEX IF NOT EXISTS` only checks whether a same-name index exists and does not bypass the name conflict. Index names are unique across the whole instance, not just within one catalog.
+- Query index definition text with `SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events';`, which returns `CREATE INDEX "events_idx" ON "public"."events" USING BTREE (id)` as measured; `SHOW INDEXES` returns fixed columns only and no definition text.
+
+**Limits of the export directory**
+
+- The logical export directory lives on the server disk, not in an object-storage snapshot: after copying it to a target instance on another host, still reload manually as described here; `IMPORT DATABASE` only works on an empty target database.
+- If CSV and table definitions disagree on column order, alter the table or rewrite the CSV before `COPY`; an explicit column list avoids the ordering issue.
+- Objects and settings that logical export omits (deployment config, extension repository definitions, `CREATE FUNCTION` declarations, secrets) must be rebuilt item by item after reloading, then `pg_relations` and the restore checklist verified.
+- The exported data is a logical snapshot at export time; rows written afterwards are not in the CSV, so record the export point as the recovery target.
+
+### Measured storage-side restore
+
+A storage-side backup restores metadata store data and dataset prefixes together; after the restore, register datasets again from the `location` in `pg_relations`. When the dataset is already in a local directory, a column-less `CREATE TABLE ... LOCATION` registers the dataset as a table without copying data; data and indexes follow the location. The measured run below prepares the source table, writes its data to a separate directory (simulating a dataset prefix brought back by the backup), registers it as a table, checks the row count and then cleans up the registered table:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+CREATE INDEX events_idx ON public.events (id);
+COPY (SELECT id, kind, event_date FROM public.events ORDER BY id) TO '/tmp/hyleon-example/restore-demo/events.lance' (FORMAT lance, mode 'overwrite');
+CREATE TABLE public.events_restored LOCATION '/tmp/hyleon-example/restore-demo/events.lance';
+SELECT count(*) AS restored_rows FROM public.events_restored;
+SELECT object_name, location FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events_restored';
+DROP TABLE public.events_restored;
+PURGE TABLE public.events_restored;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ restored_rows
+---------------
+             2
+(1 row)
+
+   object_name   |                   location
+-----------------+----------------------------------------------
+ events_restored | /tmp/hyleon-example/restore-demo/events.lance
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- The registration form takes no column list and no `IF NOT EXISTS`; it returns the `CREATE TABLE` command tag and the `pg_relations` `location` points to the given path. The row count from `count(*)` matches the source table, showing the dataset prefix is read directly without copying or rewriting.
+- Index artifacts under the location travel with the dataset directory; `COPY ... TO` writes a fresh dataset without indexes, so a registered table needs indexes rebuilt from the exported definitions or confirmed to have arrived with the backup prefix.
+- Verify `pg_relations` `state` is `live` and `location` matches the backup record both before and after registration; "the query runs" alone does not prove the restore is correct.
+- Physical cleanup at a dataset location requires exclusive ownership: while another `live` or `dropped` object record still points at the same location, `PURGE TABLE`/`PURGE DATABASE` refuses with `42P01`, so it does not delete data another object still reads. To clean up a table registered for restore verification, run `DROP TABLE` then `PURGE TABLE` while it is the only record at the location; when several objects point at the same location, check which one is the restored target before choosing what to keep.
+
+| Method | Coverage | Restore approach | Current limit |
+| --- | --- | --- | --- |
+| Storage backup (metadata store backend + dataset prefix) | All objects and data | Restore the metadata store and dataset paths, verify by state | Depends on consistent storage snapshot/replication |
+| Whole-database logical export ( `EXPORT DATABASE` ) | Structure and text data | Create objects from `schema.sql` and reload CSV with `COPY`, or import into an empty database | `IMPORT DATABASE` reports `42P07` for an existing same-named table and `42P06` for an existing same-named non-`public` schema, and does not rebuild indexes; manual reload and index rebuild needed |
+| Table/query export ( `COPY ... TO` ) | Selected columns and rows | Create table then reload with `COPY ... FROM` | Maintain object structure and order yourself |
+
+## Troubleshooting
+
+| Question | Answer |
+| --- | --- |
+| Can `RESTORE` replace backups | No; `RESTORE` only recovers `DROP` object records; deleted or overwritten data still needs backups |
+| Can catalog and datasets be restored separately | Yes, in steps, but restored records must point to datasets from the same point in time |
+| Can logical export replace storage backup | Not fully; it excludes historical versions, config and function declarations |
+| What if a backup fails | Record failure point and impact as an incident; stop writes before retrying |
+| How often to drill recovery | At least quarterly, covering catalog, datasets and logical export reload |
+| Can the export directory move to another machine | Yes; after copying, reload from `schema.sql` and CSV rather than using `IMPORT DATABASE` |
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| Object names or state missing after restore | Metadata store data not restored or restored from an earlier point | Restore metadata store data again with all metadata store rows |
+| Object exists but query returns 42P01 | Dataset prefix referenced by metadata store row is missing | Restore the dataset directory at `location` |
+| Table invisible after restore | Object was dropped at backup time | Check `pg_relations` and `RESTORE` it |
+| Previously `PURGE`d object missing | `PURGE` removed records and data | Rebuild metadata store rows and dataset prefix from backup only |
+| Row count right but stats empty | Statistics not collected after restore | Run `ANALYZE TABLE` and verify `reltuples` |
+| Index missing | Index files not restored with datasets | Check `SHOW INDEXES FROM` and recreate |
+| Space differs from before backup | Version retention, indexes or maintenance outputs differ | Compare `pg_relation_size`/`pg_total_relation_size` and record cause |
+| Concurrent writes during restore | Restore window not write-stopped | Stop writes or switch read-only, then rerun health checks |
+| Export directory not writable | Server process lacks directory permission | Ensure directory exists and is writable by server |
+| Reload column mismatch | CSV column order differs from table definition | Write explicit column list or adjust CSV/table |
+| `IMPORT DATABASE` reports `42P07` | Target database already has a same-named table | Import into an empty database, or create objects from `schema.sql` and reload with `COPY ... FROM` |
+| `IMPORT DATABASE` reports `42P06` | Target database already has a same-named non-`public` schema | Import into an empty database, or create objects from `schema.sql` and reload with `COPY ... FROM` |
+| Backup file cannot open | Local metadata file had a writer during backup | Stop writers or verify exclusive access and retry |
+
+## Rollback drills
+
+Deployment rollback uses immutable artifacts, not backups: return to the last verified immutable image digest; never rebuild from a moving tag or compile on site; when release/rollout result is unknown, stop and verify manifest, deployment state and receipts; after rollback rerun health checks and sample queries.
+
+- Define recovery goals first: acceptable data loss and recovery time; retention covers the longest recovery target.
+- Drill recovery at least quarterly, covering metadata store data, datasets, mismatched points in time and logical export reload.
+- After drills confirm live objects in `pg_relations` match backup records and include logical export reload.
+- Record backup and restore failures as incidents, never silently skip; record date, participants, backup/restore times, total duration and findings.
+
+## Backup checks
+
+| Goal | Command or approach | Expected |
+| --- | --- | --- |
+| Check catalogs and state | `SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;`, `SELECT object_name, state FROM pg_catalog.pg_relations ORDER BY object_name;` | Matches backup records |
+| Check row counts | `SELECT count(*) FROM <table>;` | Sampled tables match backup records |
+| Check space | `SELECT pg_relation_size('<table>'), pg_total_relation_size('<table>'), pg_reclaimable_bytes('<table>');` | Same order of magnitude as before backup |
+| Check indexes | `SHOW INDEXES FROM <table>;` | All indexes present |
+| Check statistics | Run `ANALYZE TABLE <table>;` then query `pg_class` | `reltuples` matches current version |
+| Check export directory | Inspect `schema.sql`, `load.sql` and per-table CSV | Files present, column order matching |
+| Check restore window | Confirm writes stopped or read-only | No concurrent writes |
+
+- Stop writes in the window, or record the dataset-first/metadata-store-second timing; a local metadata file allows one opener at a time.
+- Retention of object-storage and local-disk backups covers the longest recovery target.
+- Restore metadata store records first, then dataset prefixes with matching versions; keep the old environment as rollback until switching.
+- Record backup and restore failures as incidents with failure point, impact and remediation.
+
+## Quick backup checklist
+
+- Before backup confirm writes are stopped or record the timing relation, keeping the previous usable backup.
+- After restore verify object state and row counts, then sample indexes, space and statistics.
+- If logical export fails or the directory is wrong, fall back to the latest storage backup instead of rerunning import.
+- After each drill update recovery goals, retention and window schedule, and notify stakeholders.
+
+## Related
+
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [Maintenance](/en/administration/maintenance/)
+- [Upgrades](/en/administration/upgrades/)
+- [Configuration reference](/en/administration/configuration/): the `[metadata]` section and metadata settings
+- [Metadata store and catalogs](/en/internals/metadata/): what metadata store records hold and how state changes
+- [Troubleshooting runbook](/en/administration/troubleshooting-runbook/)
+- [Import and export](/en/tutorial/import-and-export/)

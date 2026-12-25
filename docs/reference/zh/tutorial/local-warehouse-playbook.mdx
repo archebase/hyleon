@@ -1,0 +1,873 @@
+---
+title: 本地数据仓库落地实测
+description: "快速开始：从两层原始模型到 Parquet 数据集，用 COPY 分区写出、glob 与 read_parquet 读回，再核对口径、关联维表、做行级复算与巡检，含 EXPLAIN 与错误分支（实测输出）。"
+sidebar:
+  order: 79
+---
+
+## 本章范围
+
+完成[建表、写入与查询](/tutorial/tables-and-queries/)、[导入与导出](/tutorial/import-and-export/)与[报表查询](/tutorial/reporting/)后，用本页走一遍本地数据仓库的落地流程：先把原始明细落到 `raw` schema 的两张表，再生成第一层的日汇总表，把明细按日期分区写成 Parquet 数据集，用 `glob` 与 `read_parquet` 读回并核对分区裁剪，最后写校验 SQL、做行级复算、关联维表并检查结果。字段口径来自 `raw` 层，导出格式见[导入与导出](/tutorial/import-and-export/)；查询写法见[查询写法](/tutorial/query-patterns/)；导出选项见[导出查询结果](/tutorial/copy-export/)；文件函数签名见[表函数](/sql-language/functions-and-operators/table-functions/)。
+
+本页输出全部由 `psql -X -P pager=off` 在隔离实例上捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 `ERROR:  <SQLSTATE>`，SQL 块里在失败语句上方写 `-- ERROR: <SQLSTATE>`。示例文件放在 `/tmp/hyleon-example/doc-warehouse-playbook/` 下，先在服务端建好目录；服务端配置相关的默认存储位置按部署配置核对。
+
+## 1. 准备示例库与目录
+
+先把数据目录建好，再清掉同名库重新建 `analytics`；`orders` 与 `product` 两个子目录分别放明细分区与维表快照。建库返回 `ok` 结果集，建目录不由 SQL 完成：
+
+```bash
+mkdir -p /tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-05 \
+         /tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-09 \
+         /tmp/hyleon-example/doc-warehouse-playbook/product
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS raw;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+```
+
+- `DROP` 之后不 `PURGE`，tombstone 仍占着 `analytics` 这个名字，同名重建报 `42P07`；`DROP`、`PURGE`、`CREATE` 三句连写让脚本可以在同一实例上反复运行。
+- `USE analytics` 把会话默认 catalog 切到 `analytics`，之后每块开头的 `USE analytics` 让每段都能单独重跑。
+- 目录必须在服务端存在：`COPY ... TO` 写出文件但不创建父目录，缺目录时返回 `58030`（见第 13 节）。
+
+## 2. 原始层：客户与订单两张表
+
+原始层保留订单明细与客户维表，不在这里做聚合。订单表有 10 行，覆盖 `paid`、`cancelled`、`refunded` 三种状态与 9 个日期；客户表有 4 行、3 个区域：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE raw.customers (
+  customer_id BIGINT,
+  customer_name VARCHAR,
+  region VARCHAR,
+  signup_date DATE
+);
+CREATE OR REPLACE TABLE raw.orders (
+  order_id BIGINT,
+  customer_id BIGINT,
+  order_date DATE,
+  status VARCHAR,
+  quantity BIGINT,
+  unit_price DOUBLE
+);
+INSERT INTO raw.customers VALUES
+  (1, 'Acme Supply', 'east', DATE '2026-01-05'),
+  (2, '北风仓储', 'north', DATE '2026-01-09'),
+  (3, 'Bay Instruments', 'west', DATE '2026-02-01'),
+  (4, 'Delta Comp', 'north', DATE '2026-02-14');
+INSERT INTO raw.orders VALUES
+  (1001, 1, DATE '2026-02-02', 'paid', 4, 25.0),
+  (1002, 1, DATE '2026-02-05', 'paid', 2, 60.0),
+  (1003, 2, DATE '2026-02-05', 'cancelled', 1, 40.0),
+  (1004, 2, DATE '2026-02-08', 'paid', 3, 15.5),
+  (1005, 3, DATE '2026-02-09', 'paid', 10, 9.9),
+  (1006, 1, DATE '2026-02-10', 'refunded', 1, 60.0),
+  (1007, 3, DATE '2026-02-12', 'paid', 2, 12.0),
+  (1008, 4, DATE '2026-02-15', 'paid', 5, 8.0),
+  (1009, 4, DATE '2026-02-16', 'cancelled', 2, 8.0),
+  (1010, 2, DATE '2026-02-19', 'paid', 6, 15.5);
+```
+
+```text
+SET
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ Count
+-------
+    10
+(1 row)
+
+INSERT 0 10
+```
+
+- `CREATE OR REPLACE TABLE` 先删同名表再建，重跑时不需要先 `DROP TABLE`；写入返回 `Count` 结果集再返回 `INSERT 0 N` 标签。
+- 金额类字段用 `DOUBLE` 存整数与小数混合的价格，汇总时再按两位小数取整；需要固定精度时改用 `DECIMAL(10,2)`。
+- `customer_name` 有中文值，`psql` 显示时按字符宽度对齐；写出 CSV 时按 UTF-8 保留，读回按 `VARCHAR` 比较。第 4 节的 Parquet 写出不带中文，避免列宽随编码变化。
+- 原始层只增不改：日汇总与导出的数据都从这两张表重建，改口径时重跑第 3、4 节，不在原始表上 `UPDATE`。
+
+## 3. 第一层：按日汇总表
+
+日汇总表只统计 `paid` 状态的订单：每天一行，`order_count` 是订单数，`units` 是件数，`revenue` 是 `quantity * unit_price` 的合计。用 `CREATE OR REPLACE TABLE ... AS SELECT` 物化结果，等价于「建表 + 写入」，返回 `SELECT N` 标签：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.daily_sales AS
+SELECT order_date AS sale_date,
+       count(*) AS order_count,
+       sum(quantity) AS units,
+       round(sum(quantity * unit_price), 2) AS revenue
+FROM raw.orders
+WHERE status = 'paid'
+GROUP BY order_date;
+SELECT sale_date, order_count, units, revenue
+FROM public.daily_sales
+ORDER BY sale_date;
+```
+
+```text
+SET
+SELECT 7
+ sale_date  | order_count | units | revenue
+------------+-------------+-------+---------
+ 2026-02-02 |           1 |     4 |     100
+ 2026-02-05 |           1 |     2 |     120
+ 2026-02-08 |           1 |     3 |    46.5
+ 2026-02-09 |           1 |    10 |      99
+ 2026-02-12 |           1 |     2 |      24
+ 2026-02-15 |           1 |     5 |      40
+ 2026-02-19 |           1 |     6 |      93
+(7 rows)
+```
+
+- `SELECT 7` 是 `CREATE TABLE ... AS SELECT` 建表并写入的命令标签，数字是写进新表的行数；后面的查询才是结果表。
+- `units` 是 `sum(BIGINT)` 的结果，在 `information_schema` 里显示为 `numeric`（见第 12 节）；`revenue` 是 `DOUBLE`，`100` 与 `120` 不带小数尾零，`46.5` 保留一位。
+- `GROUP BY order_date` 把同一天的多笔订单合成一行；`count(*)` 只统计 `paid` 行，`cancelled` 与 `refunded` 的日期不会出现在结果里。
+- 汇总结果里出现了 7 个日期，原始订单覆盖 9 个日期：漏掉的 `2026-02-10`、`2026-02-16` 是只有非 `paid` 订单的日子，第 7 节会用日期骨架确认这一点。
+
+## 4. 按日期分区写出明细数据集
+
+把 `paid` 明细按 `order_date` 拆成两个分区文件写到 `orders/day=.../` 下，每个文件只查一天的订单。`COPY ... TO ... (FORMAT parquet)` 返回 `Count` 结果集，数字是写出的行数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT o.order_date, c.customer_name, c.region, o.quantity, o.unit_price,
+         round(o.quantity * o.unit_price, 2) AS amount
+  FROM raw.orders o
+  JOIN raw.customers c USING (customer_id)
+  WHERE o.status = 'paid' AND o.order_date = DATE '2026-02-05'
+  ORDER BY o.order_id
+) TO '/tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-05/part-0000.parquet' (FORMAT parquet);
+COPY (
+  SELECT o.order_date, c.customer_name, c.region, o.quantity, o.unit_price,
+         round(o.quantity * o.unit_price, 2) AS amount
+  FROM raw.orders o
+  JOIN raw.customers c USING (customer_id)
+  WHERE o.status = 'paid' AND o.order_date = DATE '2026-02-09'
+  ORDER BY o.order_id
+) TO '/tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-09/part-0000.parquet' (FORMAT parquet);
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+```
+
+- 目录名 `day=2026-02-05` 是分区约定，不是数据列：文件里的列只有查询结果那六列，读回时目录名会变成额外的分区列 `day`。
+- 两个文件各写一行，因为这两个日期各只有一笔 `paid` 订单；其余日期不在本次示例导出范围内，第 6 节会说明为什么只导出两天。
+- 路径必须写绝对路径，且服务端的运行账号可写；写到已存在的同名文件会覆盖，写进不存在的目录返回 `58030`。
+- 这里的 `ORDER BY o.order_id` 只影响文件内的行序；读取时仍按第 6 节的办法在查询里排序。
+
+## 5. 写出维表快照
+
+区域维表从 `raw.customers` 去重后导出到 `product/regions.parquet`，供下游连接使用；不依赖任何日期分区：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT DISTINCT region FROM raw.customers ORDER BY region)
+  TO '/tmp/hyleon-example/doc-warehouse-playbook/product/regions.parquet' (FORMAT parquet);
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+```
+
+- 维表快照只有一列 `region`，三行；它和明细数据集分目录存放，读回时用独立的 glob 模式，不混进 `orders/day=*` 的匹配里。
+- `SELECT DISTINCT ... ORDER BY` 让写出内容确定；没有排序的 `SELECT DISTINCT` 写出顺序随扫描顺序变化，虽然读取结果不依赖它，但文件校验会不稳定。
+- 只有一列的 Parquet 也能正常写出；读取时不需要把维表再拆成多文件。
+
+## 6. 读回：列出分区、核对列与裁剪
+
+`glob` 返回匹配路径的 `file` 列，用来核对分区文件清单；`read_parquet` 读整个分区模式，`day` 来自目录名。查询按 `ORDER BY` 排序，结果确定：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT file FROM glob('/tmp/hyleon-example/doc-warehouse-playbook/orders/day=*/*.parquet') ORDER BY file;
+```
+
+```text
+SET
+                                        file
+------------------------------------------------------------------------------------
+ /tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-05/part-0000.parquet
+ /tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-09/part-0000.parquet
+(2 rows)
+```
+
+`read_parquet` 一次读两个文件，`day` 分区列按目录名推断成 `DATE`；结果按 `order_date`、`customer_name` 排序。第二个查询读维表快照，三行区域：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT order_date, customer_name, region, quantity, unit_price, amount, day
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/orders/day=*/*.parquet')
+ORDER BY order_date, customer_name;
+SELECT region FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/product/regions.parquet') ORDER BY region;
+```
+
+```text
+SET
+ order_date |  customer_name  | region | quantity | unit_price | amount |    day
+------------+-----------------+--------+----------+------------+--------+------------
+ 2026-02-05 | Acme Supply     | east   |        2 |         60 |    120 | 2026-02-05
+ 2026-02-09 | Bay Instruments | west   |       10 |        9.9 |     99 | 2026-02-09
+(2 rows)
+
+ region
+--------
+ east
+ north
+ west
+(3 rows)
+```
+
+- 目录名 `day=2026-02-05` 被读成 `day` 分区列，类型按值推断成 `DATE`；文件模式里没有这一列，`SELECT *` 才会把它带出来。
+- `day` 列与 `order_date` 列值相同是本次写出的数据决定的，不是读函数的保证；下游请用 `day` 做分区过滤，用 `order_date` 做业务计算。
+- `read_parquet` 不保证行顺序，上面两个查询都写了 `ORDER BY`；不排序的表函数结果只保证内容不保证顺序。
+
+只读一天时用分区列做等值过滤，执行计划里直接变成一个文件读取，不再扫另一个分区：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT order_date, customer_name, amount
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/orders/day=*/*.parquet')
+WHERE day = DATE '2026-02-05'
+ORDER BY customer_name;
+```
+
+```text
+SET
+ order_date | customer_name | amount
+------------+---------------+--------
+ 2026-02-05 | Acme Supply   |    120
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT order_date, customer_name, amount
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/orders/day=*/*.parquet')
+WHERE day = DATE '2026-02-05';
+```
+
+```text
+SET
+  explain_key  |                explain_value
+---------------+----------------------------------------------
+ physical_plan | ReadParquet_1, Function=READ_PARQUET, rows=1+
+               |
+(1 row)
+```
+
+- `EXPLAIN` 的计划里 `ReadParquet_1` 只读一个文件（`rows=1`），被裁掉的分区不进入执行；`read_parquet` 的分区裁剪依赖过滤条件落在分区列上。
+- 过滤写成 `order_date = DATE '2026-02-05'` 时裁剪的是文件内的列统计，不减少要打开的文件数；分区字段优先用 `day`。
+- 结果列里没有 `day` 时不影响裁剪；想让计划里出现分区列，把 `day` 写进 `SELECT` 列表。
+
+## 7. 核对结果：与表汇总、补全日期骨架
+
+先核对导出前后口径一致：把读回的两行明细按日期汇总，和 `public.daily_sales` 里同两天的行对上；再用订单表里出现过的所有日期做骨架，把没有成交的日子补成空，避免「漏了一天」被当成「那天没有单」：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT day AS sale_date,
+       count(*) AS order_count,
+       sum(quantity) AS units,
+       sum(amount) AS revenue
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/orders/day=*/*.parquet')
+GROUP BY day
+ORDER BY day;
+SELECT d.sale_date, s.order_count, s.units, s.revenue
+FROM (SELECT sale_date FROM public.daily_sales
+      UNION
+      SELECT DISTINCT order_date FROM raw.orders) d
+LEFT JOIN public.daily_sales s USING (sale_date)
+ORDER BY d.sale_date;
+```
+
+```text
+SET
+ sale_date  | order_count | units | revenue
+------------+-------------+-------+---------
+ 2026-02-05 |           1 |     2 |     120
+ 2026-02-09 |           1 |    10 |      99
+(2 rows)
+
+ sale_date  | order_count | units | revenue
+------------+-------------+-------+---------
+ 2026-02-02 |           1 |     4 |     100
+ 2026-02-05 |           1 |     2 |     120
+ 2026-02-08 |           1 |     3 |    46.5
+ 2026-02-09 |           1 |    10 |      99
+ 2026-02-10 |             |       |
+ 2026-02-12 |           1 |     2 |      24
+ 2026-02-15 |           1 |     5 |      40
+ 2026-02-16 |             |       |
+ 2026-02-19 |           1 |     6 |      93
+(9 rows)
+```
+
+- 导出文件里 `2026-02-05` 与 `2026-02-09` 两天与 `public.daily_sales` 完全一致：订单数 1、件数 2 与 10、金额 120 与 99。
+- 日期骨架来自订单表里出现过的所有日期，所以只补出 `2026-02-10`、`2026-02-16` 两天；这两天只有 `refunded`、`cancelled` 订单，`LEFT JOIN` 补出 `NULL` 而不是 0。
+- 真正的日历骨架要单独造一串日期；这里只在「订单出现过的日期」里补空，适合发现漏日期，不适合算「连续 7 天」这类口径。
+
+## 8. 窗口函数：累计、占比与连续段
+
+累计金额用 `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` 限定窗口帧，占比用整表汇总做分母；两者都依赖 `ORDER BY` 确定，不用默认的 `RANGE` 帧，避免同一天多行时把并列值一起累计：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT sale_date,
+       revenue,
+       sum(revenue) OVER (ORDER BY sale_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_revenue,
+       round(100.0 * revenue / sum(revenue) OVER (), 1) AS pct_of_total
+FROM public.daily_sales
+ORDER BY sale_date;
+```
+
+```text
+SET
+ sale_date  | revenue | running_revenue | pct_of_total
+------------+---------+-----------------+--------------
+ 2026-02-02 |     100 |             100 |         19.1
+ 2026-02-05 |     120 |             220 |           23
+ 2026-02-08 |    46.5 |           266.5 |          8.9
+ 2026-02-09 |      99 |           365.5 |         18.9
+ 2026-02-12 |      24 |           389.5 |          4.6
+ 2026-02-15 |      40 |           429.5 |          7.7
+ 2026-02-19 |      93 |           522.5 |         17.8
+(7 rows)
+```
+
+- 累计列最后一行 `522.5` 等于七个 `revenue` 之和；占比列用 `sum(revenue) OVER ()` 做分母，是整表总额 522.5 的百分比。
+- `100.0` 把除法切到浮点，`round(..., 1)` 保留一位小数；直接写 `revenue / sum(revenue) OVER ()` 会在整数间做除法得到 0。
+- 想按整周汇总、或把日期转成月，用 `date_trunc('month', sale_date)` 做分桶列再 `GROUP BY`，写法见[日期与时间](/tutorial/datetime/)。
+
+环比用 `lag` 取上一行的金额，`ORDER BY` 决定上一行是谁；第一行没有上一行，环比列为 `NULL`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT sale_date, revenue,
+       round(revenue - lag(revenue) OVER (ORDER BY sale_date), 2) AS day_over_day,
+       round(100.0 * (revenue - lag(revenue) OVER (ORDER BY sale_date)) / lag(revenue) OVER (ORDER BY sale_date), 1) AS vs_prev_pct
+FROM public.daily_sales
+ORDER BY sale_date;
+```
+
+```text
+SET
+ sale_date  | revenue | day_over_day | vs_prev_pct
+------------+---------+--------------+-------------
+ 2026-02-02 |     100 |              |
+ 2026-02-05 |     120 |           20 |          20
+ 2026-02-08 |    46.5 |        -73.5 |       -61.3
+ 2026-02-09 |      99 |         52.5 |       112.9
+ 2026-02-12 |      24 |          -75 |       -75.8
+ 2026-02-15 |      40 |           16 |        66.7
+ 2026-02-19 |      93 |           53 |       132.5
+(7 rows)
+```
+
+- 「上一行」是「上一个有成交的日期」，不是「前一天」：`2026-02-05` 的上一行是 `2026-02-02`，中间空了 2 天。日同比要先把日期骨架补全再用 `lag`。
+- `vs_prev_pct` 是相对上一行金额的百分比变化，`2026-02-09` 比 `2026-02-08` 涨了 112.9%。
+- 第一行的环比为 `NULL`，不要用 `coalesce(..., 0)` 把「没有上一行」和「涨跌为 0」混在一起。
+
+连续成交日段用「日期减去行号」的分组技巧：同一段连续日期减 `row_number` 得到相同的日期值，按它分组就能切出每一段：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT min(sale_date) AS streak_start, max(sale_date) AS streak_end, count(*) AS days
+FROM (
+  SELECT sale_date, sale_date - (row_number() OVER (ORDER BY sale_date) - 1)::INT AS streak_group
+  FROM public.daily_sales
+) t
+GROUP BY streak_group
+ORDER BY streak_start;
+```
+
+```text
+SET
+ streak_start | streak_end | days
+--------------+------------+------
+ 2026-02-02   | 2026-02-02 |    1
+ 2026-02-05   | 2026-02-05 |    1
+ 2026-02-08   | 2026-02-09 |    2
+ 2026-02-12   | 2026-02-12 |    1
+ 2026-02-15   | 2026-02-15 |    1
+ 2026-02-19   | 2026-02-19 |    1
+(6 rows)
+```
+
+- `2026-02-08` 与 `2026-02-09` 是唯一的 2 天连续段；其余都是单独一天。
+- 分组键 `streak_group` 只是每段一个有相同值的结果，不对应某个有业务含义的日期；需要段编号时再用 `min(sale_date) OVER (PARTITION BY streak_group)`。
+- 行号要 `::INT` 转成整数再与日期相减；保留 `BIGINT` 时日期减整数也返回日期，但显式转换让类型意图清楚。
+
+## 9. 分组小计与「每组前几」
+
+`GROUPING SETS` 一次算出区域小计、状态小计与总计，用 `GROUPING(status)` 区分总行与明细行；`CASE` 把小计行的 `status` 标成 `ALL`，让读者一眼看出哪几行是汇总：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT region,
+       CASE WHEN GROUPING(status) = 1 THEN 'ALL' ELSE status END AS status,
+       sum(quantity * unit_price) AS revenue
+FROM (SELECT c.region, o.status, o.quantity, o.unit_price
+      FROM raw.orders o JOIN raw.customers c USING (customer_id)
+      WHERE o.status = 'paid') x
+GROUP BY GROUPING SETS ((region), (status), ())
+ORDER BY region NULLS LAST, status;
+```
+
+```text
+SET
+ region | status | revenue
+--------+--------+---------
+ east   | ALL    |     220
+ north  | ALL    |   179.5
+ west   | ALL    |     123
+        | ALL    |   522.5
+        | paid   |   522.5
+(5 rows)
+```
+
+- 三行区域小计加起来是 `220 + 179.5 + 123 = 522.5`，等于两行总计的 `522.5`；`status` 只有一个取值时，按状态的小计和总计相同。
+- `GROUPING(status) = 1` 的行是没按状态分组的汇总行；`GROUPING(region) = 1` 的行是按状态分类、区域为空的总计行。两个都为空的是总计。
+- `ORDER BY region NULLS LAST` 把区域为空的总计行放到最后；不写 `NULLS LAST` 时默认把 `NULL` 排在最前，读者先看到总计。
+
+每组取前几名用 `row_number()` 分区排序再加外层过滤，`rn` 是组内名次；`row_number` 给并列值不同的名次，`rank` 才给并列同名次：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH ranked AS (
+  SELECT c.region, o.order_id,
+         round(o.quantity * o.unit_price, 2) AS amount,
+         row_number() OVER (PARTITION BY c.region ORDER BY o.quantity * o.unit_price DESC, o.order_id) AS rn
+  FROM raw.orders o JOIN raw.customers c USING (customer_id)
+  WHERE o.status = 'paid'
+)
+SELECT region, order_id, amount, rn
+FROM ranked
+WHERE rn <= 2
+ORDER BY region, rn;
+```
+
+```text
+SET
+ region | order_id | amount | rn
+--------+----------+--------+----
+ east   |     1002 |    120 |  1
+ east   |     1001 |    100 |  2
+ north  |     1010 |     93 |  1
+ north  |     1004 |   46.5 |  2
+ west   |     1005 |     99 |  1
+ west   |     1007 |     24 |  2
+(6 rows)
+```
+
+- `ORDER BY` 里加 `order_id` 做并列时的第二排序键，金额相同也能得到确定名次；只用金额做排序键时并列行的名次不保证。
+- 外层 `WHERE rn <= 2` 不能写进内层 `SELECT`；窗口函数不能出现在 `WHERE` 里，只能先算再筛。
+- 每组不足 2 行时有多少出多少；想要每组的金额合计，去掉 `WHERE rn <= 2` 后直接 `GROUP BY region`。
+
+## 10. 行级复算与窗口核对
+
+复算先比较行数与合计：明细条数、件数与日汇总表的汇总值必须一致；再按 `region` 用 `CROSS JOIN` 把总活跃天数带进来，算「每活跃日收入」这类派生指标：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS detail_rows,
+       sum(quantity) AS detail_units,
+       sum(round(quantity * unit_price, 2)) AS detail_revenue
+FROM raw.orders WHERE status = 'paid';
+SELECT count(*) AS summary_rows, sum(order_count) AS summary_orders, sum(units) AS summary_units, sum(revenue) AS summary_revenue
+FROM public.daily_sales;
+```
+
+```text
+SET
+ detail_rows | detail_units | detail_revenue
+-------------+--------------+----------------
+           7 |           32 |          522.5
+(1 row)
+
+ summary_rows | summary_orders | summary_units | summary_revenue
+--------------+----------------+---------------+-----------------
+            7 |              7 |            32 |           522.5
+(1 row)
+```
+
+- 明细与汇总的行数、件数、金额逐项对上：7 笔、32 件、522.5 元；对不上时先查筛选条件 `status = 'paid'` 是否两处一致。
+- `sum(round(...))` 与汇总表的 `round(sum(...), 2)` 在整数价格上结果相同；`unit_price` 有两位以上小数时先汇总再取整，避免逐行取整误差累积。
+- `summary_orders` 等于 7，等于 `detail_rows`；两个数分开统计时互为校验。
+
+`CROSS JOIN` 把单行结果带进每个 `region` 的行，`active_days` 在每行重复同一个值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH totals AS (
+  SELECT region, sum(quantity * unit_price) AS revenue
+  FROM (SELECT c.region, o.quantity, o.unit_price
+        FROM raw.orders o JOIN raw.customers c USING (customer_id)
+        WHERE o.status = 'paid') x
+  GROUP BY region
+), days AS (
+  SELECT count(DISTINCT order_date) AS active_days FROM raw.orders WHERE status = 'paid'
+)
+SELECT t.region, t.revenue, d.active_days, round(t.revenue / d.active_days, 2) AS revenue_per_day
+FROM totals t CROSS JOIN days d
+ORDER BY t.region;
+```
+
+```text
+SET
+ region | revenue | active_days | revenue_per_day
+--------+---------+-------------+-----------------
+ east   |     220 |           7 |           31.43
+ north  |   179.5 |           7 |           25.64
+ west   |     123 |           7 |           17.57
+(3 rows)
+```
+
+- `active_days` 是 7，因为 7 个 `paid` 订单日期互不相同；统计口径是「有成交的日期数」，不是日历跨度。
+- `revenue / active_days` 用浮点除法再 `round(..., 2)`；每个区域的 `revenue` 除以同一分母 7，所以三行合计等于总日均 `74.64`。
+- 想让「只有部分天有成交」的区域按日历天数摊，把 `days` 换成日历骨架的 `count(*)` 并保持同样的 `CROSS JOIN` 写法。
+
+## 11. 维表关联与半开区间
+
+读取维表并把订单按区域关联；时间范围统一写成左闭右开的半开区间 `>= 起点 AND < 终点`，终点取统计窗口的下一天，避免漏掉或重复边界日期：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT r.region, count(o.order_id) AS orders, round(sum(o.quantity * o.unit_price), 2) AS revenue
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/product/regions.parquet') r
+LEFT JOIN (SELECT c.region, o.order_id, o.quantity, o.unit_price
+           FROM raw.orders o JOIN raw.customers c USING (customer_id)
+           WHERE o.status = 'paid') o
+  USING (region)
+GROUP BY r.region
+ORDER BY r.region;
+SELECT sum(quantity * unit_price) AS window_revenue
+FROM raw.orders
+WHERE status = 'paid'
+  AND order_date >= DATE '2026-02-02' AND order_date < DATE '2026-02-09';
+```
+
+```text
+SET
+ region | orders | revenue
+--------+--------+---------
+ east   |      2 |     220
+ north  |      3 |   179.5
+ west   |      2 |     123
+(3 rows)
+
+ window_revenue
+----------------
+          266.5
+(1 row)
+```
+
+- 直接用 `read_parquet(...) r` 做左表，保证没有订单的区域也会出现一行（`orders` 为 0）；`INNER JOIN` 会把它们漏掉。
+- 半开区间 `[2026-02-02, 2026-02-09)` 包含 2 月 2 日到 2 月 8 日这 7 天，共 `100 + 120 + 46.5 = 266.5`；写成 `BETWEEN` 会多算 `2026-02-09` 的 99。
+- `orders` 列是 `count(o.order_id)`，没有匹配时是 0 而不是 `NULL`；`sum(...)` 先 `round` 再显示，没有匹配时是 `NULL`。
+
+按日期与状态做 `GROUP BY` 是行数对账的基础表：每天的状态行数加起来应等于订单表总行数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT order_date, status, count(*) AS orders
+FROM raw.orders
+GROUP BY order_date, status
+ORDER BY order_date, status;
+```
+
+```text
+SET
+ order_date |  status   | orders
+------------+-----------+--------
+ 2026-02-02 | paid      |      1
+ 2026-02-05 | cancelled |      1
+ 2026-02-05 | paid      |      1
+ 2026-02-08 | paid      |      1
+ 2026-02-09 | paid      |      1
+ 2026-02-10 | refunded  |      1
+ 2026-02-12 | paid      |      1
+ 2026-02-15 | paid      |      1
+ 2026-02-16 | cancelled |      1
+ 2026-02-19 | paid      |      1
+(10 rows)
+```
+
+- 10 行覆盖 9 个日期：`2026-02-05` 既有 `cancelled` 也有 `paid` 两行，其余日期各一行。
+- 只有 `paid` 的行会进入 `public.daily_sales`；`2026-02-10` 的 `refunded` 与 `2026-02-16` 的 `cancelled` 在日汇总表里没有对应行，这正是第 7 节骨架补空的原因。
+- 想按状态汇总整月，把 `order_date` 换成 `date_trunc('month', order_date)` 再 `GROUP BY`；这里保留原日期，方便逐日对账。
+
+## 12. 计划核对与统计刷新
+
+改数据或改查询后先看计划：日汇总表的扫描条件落在 `sale_date` 上，`Filters` 把谓词下推到表扫描；`ANALYZE TABLE` 刷新表的统计计数，供计划和空间观测使用：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN
+SELECT sale_date, revenue FROM public.daily_sales WHERE sale_date >= DATE '2026-02-08' ORDER BY sale_date;
+```
+
+```text
+SET
+  explain_key  |                                           explain_value
+---------------+---------------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=sale_date ASC, rows=200                                                      +
+               | └── LanceTableScan_1, path=daily_sales.lance, Filters=(sale_date >= '2026-02-08'::DATE), rows=200+
+               |
+(1 row)
+```
+
+- 计划是两行：`OrderBy_2` 在 `LanceTableScan_1` 之上，`Filters` 里的 `sale_date >= '2026-02-08'::DATE` 已经下推到表扫描；看不到 `Filters` 时谓词要等扫描后再过滤。
+- `rows=200` 是计划的估计行数，不是实际行数；实际行数用 `EXPLAIN ANALYZE` 看，计划字段与解读见[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)。
+- `LanceTableScan` 的路径显示为 `<表名>.lance`，是表在元数据存储里登记的数据对象位置；数据目录以 `pg_database.location` 与 `SHOW DATABASES` 里的路径为准。
+
+`ANALYZE TABLE` 返回一行计数，`row_count` 与 `disk_bytes` 随数据量和执行次数变化；`snapshot_id` 随写入变化：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ANALYZE TABLE public.daily_sales;
+```
+
+```text
+SET
+  catalog  | schema |    table    | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+-------------+-----------+----------------+------------+----------------------------
+ analytics | public | daily_sales |         7 |              1 |       3638 | lance-version:000000000002
+(1 row)
+```
+
+- `row_count = 7` 与第 3 节写出的 7 行一致；`fragment_count = 1` 表示这张表只有一次提交；`disk_bytes` 与 `snapshot_id` 是环境相关数值，换实例、重跑或追加写入都会变。
+- `ANALYZE TABLE` 只统计，不改数据；表的其余观测方式见[观测与健康检查](/tutorial/admin-observability/)与[监控与容量](/tutorial/monitoring/)。
+
+用 `information_schema` 核对对象登记：两张原始表与日汇总表都以 `BASE TABLE` 出现；`daily_sales` 的列类型可以逐列核对：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT table_schema, table_name, table_type
+FROM information_schema.tables
+WHERE table_schema = 'public'
+ORDER BY table_schema, table_name;
+SELECT table_name, column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'daily_sales'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+ table_schema | table_name  | table_type
+--------------+-------------+------------
+ public       | daily_sales | BASE TABLE
+(1 row)
+
+ table_name  | column_name |    data_type
+-------------+-------------+------------------
+ daily_sales | sale_date   | date
+ daily_sales | order_count | bigint
+ daily_sales | units       | numeric
+ daily_sales | revenue     | double precision
+(4 rows)
+```
+
+- `units` 的 `data_type` 显示为 `numeric`，`sum(BIGINT)` 的结果在 `information_schema` 的映射里落到这一档；`revenue` 是 `double precision`。
+- 列顺序按 `ordinal_position` 排，与建表顺序一致；`information_schema` 只列当前 catalog 里的对象，查 `raw` 的表要写 `table_schema = 'raw'`。
+- 想看对象的状态、路径与索引覆盖，查 `pg_catalog` 与 `SHOW`，见 [system catalog 与元数据](/tutorial/system-catalogs/)。
+
+## 13. 错误分支
+
+错路径、错列与错语句是数据仓库落地时最常见的三类失败。每个 SQL 块只保留一个失败语句，前面先 `USE analytics` 让会话进入示例库；失败语句上方写对应的 `-- ERROR:` 标记：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+SELECT * FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/orders/missing/day=2026-02-05/*.parquet');
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42703
+SELECT order_date, customer_name, amount, day
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/product/regions.parquet')
+ORDER BY region;
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT region, count(*) AS customers
+FROM raw.customers
+WHERE region = 'east' OR
+GROUP BY region
+ORDER BY customers DESC, region;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+- `58030`：glob 模式一个文件都没匹配上。读文件前先用 `glob` 列出清单；目录打错、分区日期写错、扩展名不对都会走到这里。
+- `42703`：列名在读取结果里不存在。`regions.parquet` 只有 `region` 一列，`order_date`、`customer_name`、`amount`、`day` 都不在文件模式里，分区列只有 `orders/` 目录下才有。
+- `42601`：语法错误。`WHERE region = 'east' OR` 后面的条件被漏掉，`OR` 不能作为条件结尾；补齐右操作数或把 `OR` 整段删掉。
+- 错误行只保留 `ERROR:  <SQLSTATE>`，不粘贴完整消息文本；SQLSTATE 的含义与处理动作见[错误码](/appendixes/errors/)与[常见错误排查](/tutorial/errors/)。
+
+## 14. 清理与检查清单
+
+示例执行完按下面的顺序清理。数据集文件在 `/tmp/hyleon-example/doc-warehouse-playbook/` 下，删除前确认目录只包含本次写出的文件；数据库与表先 `DROP` 再 `PURGE`，跳过 `PURGE` 时 tombstone 仍占着名字：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SHOW DATABASES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name    | state |             location
+-----------+-------+-----------------------------------
+ hyleon    | live  | /tmp/hyleon-example/local/lake
+ hyleon_ro | live  | /tmp/hyleon-example/local/lake-ro
+ system    | live  |
+(3 rows)
+```
+
+```bash
+rm -rf /tmp/hyleon-example/doc-warehouse-playbook
+```
+
+- `DROP DATABASE` 与 `PURGE DATABASE` 都返回 `ok` 结果集；`SHOW DATABASES` 里不再有 `analytics`，说明对象与元数据存储行都已清掉。
+- 只 `DROP` 时 `pg_database` 里也查不到 `analytics`（只列 `state = 'live'` 的库），但在 `pg_relations` 里还有一条 `state` 为 `dropped` 的 `database` 行；需要确认彻底清理时查 `pg_relations`。
+- 文件目录删掉后，`glob` 再查同一路径匹配 0 个文件，不会报错；对空模式调用 `read_parquet` 才报 `58030`。
+- 清理后确认没有遗留的后台写入进程，再开始下一轮导入。
+
+落地前逐项检查：
+
+| 检查项 | 通过标准 | 对照章节 |
+| --- | --- | --- |
+| 目录先在服务端建好 | `COPY ... TO` 不报 `58030` | 第 1、4 节 |
+| 原始层只增不改 | 明细与日汇总都从 `raw` 重建 | 第 2、3 节 |
+| 写出内容确定 | 写出前 `ORDER BY`，文件清单可复现 | 第 4、5 节 |
+| 读回列与分区正确 | `day` 来自目录名，文件列与查询列逐一对上 | 第 6 节 |
+| 口径对账一致 | 明细与汇总的行数、件数、金额一致 | 第 10 节 |
+| 时间窗口半开 | 边界日用 `>=` 与 `<`，不用 `BETWEEN` | 第 11 节 |
+| 计划下推可见 | `EXPLAIN` 的 `Filters` 里有过滤条件 | 第 12 节 |
+| 失败有码可查 | 每个失败语句标了 SQLSTATE | 第 13 节 |
+
+## 15. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 读回的分区列 `day` 为什么不在文件模式里 | `day` 来自 `day=2026-02-05` 这个目录名，由读函数按 hive 分区规则推断出来；文件里没有这一列 |
+| 只想读一天的明细要写 `WHERE day = ...` 还是 `WHERE order_date = ...` | 用 `WHERE day = DATE '2026-02-05'`：对分区列过滤会裁掉不相关的文件，对文件内列过滤只裁行 |
+| 为什么用 `COPY ... TO ... (FORMAT parquet)` 而不是导出 CSV | CSV 没有列类型，读回要靠推断；Parquet 保留类型与列名，分区目录还能按 `day` 裁剪 |
+| 两个文件的行数为什么各是 1 | 只导出了 `2026-02-05` 与 `2026-02-09` 两个日期，每天各有一笔 `paid` 订单；要导出全部日期得把每个日期写成一个文件 |
+| `VARCHAR` 里的中文在写出文件后用同一列读回还能比较吗 | 能：文件按 UTF-8 保存，读回仍是 `VARCHAR`，等值比较与 `LIKE` 用法不变 |
+| 建表后马上查 `information_schema` 有结果吗 | 有：表在 `CREATE TABLE` 提交后即可见；`ANALYZE TABLE` 只影响统计与空间观测，不影响可见性 |
+| 数据目录删掉后再查 `read_parquet` 会怎样 | 匹配不到文件，返回 `58030`；先用 `glob` 看目录里还有什么 |
+| 改了原始表后要重跑哪些步骤 | 重跑第 3 节日汇总、第 4、5 节写出与第 7–12 节核对；导出文件不会自动更新 |
+
+## 16. 限制
+
+- 本页只演示 Parquet 格式的按日期分区数据集；Parquet 不支持多列分区，按天之外的分区（如小时、区域）要把分区键拼进目录名并用同样的 `day=` 约定读回。
+- `COPY ... TO` 不创建父目录，也不会清理旧文件：重跑写到同一路径会覆盖同名文件，但不再匹配的旧分区文件还留在目录里，核对前先删目录或换文件名。
+- 文件读取是只读的：`read_parquet`、`glob` 不能作为 `UPDATE`、`DELETE` 的目标；要改文件先 `COPY ... TO` 写新文件，再读新文件。
+- 计划里 `rows=` 是估计行数，不随数据即时更新；数据变化后用 `EXPLAIN ANALYZE` 看实际行数与耗时。
+- 本页所有输出在隔离实例上捕获，路径统一为 `/tmp/hyleon-example/...`；换实例时按部署配置替换路径，`disk_bytes`、`snapshot_id` 等环境相关值会不同。
+
+## 17. 相关
+
+- [报表查询](/tutorial/reporting/)：分组汇总、条件聚合、时间分桶与占比的完整报表写法。
+- [导入与导出](/tutorial/import-and-export/)：COPY 的格式、选项与 CSV 往返。
+- [导出查询结果](/tutorial/copy-export/)：用 COPY 导出 CSV 或自定义分隔结果。
+- [直接查询服务端文件](/tutorial/query-files/)：`glob`、`read_csv`、`read_json`、`read_parquet` 的选项与推断类型。
+- [查询写法](/tutorial/query-patterns/)：去重计数、分组取前几、时间分桶与窗口累计。
+- [日期时间函数与分桶](/tutorial/datetime-functions/)：按周、按月分桶与时区换算。
+- [用 EXPLAIN 看性能](/tutorial/explain-and-performance/)：读计划、确认下推与收住慢查询。
+- [函数参考](/sql-language/functions-and-operators/)：窗口函数、聚合函数与表函数签名。

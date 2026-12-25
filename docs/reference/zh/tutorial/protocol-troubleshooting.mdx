@@ -1,0 +1,738 @@
+---
+title: 连接协议排查
+description: 快速开始：按协议阶段排查连接、查询、事务、COPY、取消与错误字段问题，用实测输出核对每一步。
+sidebar:
+  order: 53
+---
+
+## 本章范围
+
+完成[客户端接入](/tutorial/client-integration/)后，用本页练习连接协议排查：连接与认证、会话确认、会话参数切换、查询协议的简单与扩展两种用法、事务状态、预处理语句、COPY、错误 SQLSTATE 与驱动适配。完整参考见[连接与协议](/clients/wire-protocol/)与[接入与认证](/internals/wire-layer/)；驱动用法见[驱动](/clients/drivers/)。
+
+本页所有 SQL 示例都在 `analytics` catalog 的 `public` schema 下执行；第 1 节负责建库建表，后面各节的输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，带 `-- ERROR:` 的块先加 `\set VERBOSITY sqlstate`。连接类错误的输出取自本机隔离实例，地址与端口按 `<host>`、`5432` 写出，实际值以启动日志为准。
+
+## 1. 准备示例库
+
+排查前先建好 `analytics` 与两行 `events` 基线数据；这一块可以反复执行，后面的示例都读这张表：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+SELECT id, kind, event_date FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind  | event_date
+----+--------+------------
+  1 | login  | 2026-01-01
+  2 | logout | 2026-01-02
+(2 rows)
+```
+
+- `DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 返回 `ok` 结果集；`USE` 在 psql 里打印 `SET`；`CREATE TABLE` 是命令标签；`INSERT` 返回 `Count` 结果集与 `INSERT 0 2` 标签。
+- 先删后建把上一次的残留清掉，整页可以反复执行；示例对象统一放 `/tmp/hyleon-example/analytics`。
+- 后面各节在需要 `events` 的 SQL 块开头用 `CREATE OR REPLACE TABLE` 重建这张表并写入基线行，所以每个块都能单独执行，输出里的前几行是建表与写入；演示表的行数在每节开头写清。
+
+## 2. 排查顺序
+
+1. 确认连接入口、端口、认证方式与账号。
+2. 确认启动参数只包含标准键。
+3. 确认握手成功并收到参数状态与后端键数据。
+4. 复现查询、事务、COPY 或取消场景。
+5. 记录 SQLSTATE、就绪消息事务状态与最小语句。
+6. 对照协议阶段与错误分类定位原因。
+7. 修复后重跑同一场景并核对输出。
+
+| 阶段 | 客户端动作 | 观察点 |
+| --- | --- | --- |
+| 启动 | 只发标准启动参数 | 版本、时区与后端键 |
+| 认证 | 按部署方式提交凭据 | `28P01`、`28000` |
+| 查询 | 按协议轮次发送 | 行描述、数据行与命令标签 |
+| 事务 | 读取就绪消息状态字节 | `I`、`T`、`E` |
+| COPY | 读完复制消息后再读后续结果 | 完成或失败消息 |
+| 取消 | 用本连接后端键发取消请求 | `57014` |
+| 关闭 | 发送终止消息 | 未提交事务回滚 |
+
+- 先按阶段定位再读 SQL：报错发生在握手前就不会进入查询提示符。
+- 每一步都留有可复核的证据：连接串（不含口令）、SQLSTATE、最小语句与输出。
+- 协议阶段与 SQLSTATE 的对照见[错误码](/appendixes/errors/)与[错误处理](/clients/error-handling/)。
+
+## 3. 连接与认证
+
+连接使用标准 PostgreSQL 连接串参数：`host`、`port`、`user`、`dbname`、`application_name`、`options`。`dbname` 选择会话默认 catalog，省略时用部署默认 catalog；认证方式由部署配置决定，连接参数不能切换。
+
+| 方式 | 说明 |
+| --- | --- |
+| `trust` | 不校验密码，只用于本机隔离 |
+| `password` | 明文口令 |
+| `md5` | MD5 摘要 |
+| `scram-sha-256` | 加盐挑战应答，推荐 |
+
+连接阶段就把问题暴露出来：库名不存在或角色不存在时 psql 直接退出，不会进入查询提示符。地址与端口按 `<host>`、`5432` 写出，实际值取自部署：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d nosuch_db -c "SELECT 1"
+psql -X -P pager=off -h <host> -p 5432 -U no_such_role -d hyleon -c "SELECT 1"
+```
+
+```text
+psql: error: connection to server at "<host>", port 5432 failed: FATAL:  database "nosuch_db" does not exist; available databases: hyleon, hyleon_ro, analytics, system, temp
+psql: error: connection to server at "<host>", port 5432 failed: FATAL:  role "no_such_role" does not exist
+```
+
+- 启动参数（连接串的 `options`）里写部署级只读设置，同样在连接阶段被拒绝：`FATAL:  parameter "server_version" cannot be changed`，不建立会话。
+- 启动参数里写未知设置名，连接阶段返回 `FATAL:  Catalog Error: unrecognized configuration parameter "unknown_setting"`。
+- 认证失败、账号不存在或密码错误都不会建立会话；密码错误返回 `28P01`，账号不存在返回 `28000`。
+- 服务端按部署配置一个认证账号，权限按 catalog 的只读与可写区分；传输加密由部署入口终止。
+- 连接串与 `~/.psqlrc` 的读取顺序见[连接与 psql](/clients/connecting-and-psql/)；自动化加 `-X -P pager=off`。
+
+## 4. 会话确认
+
+连上实例后先确认会话上下文：当前 catalog 与 schema、时区、`search_path`、版本与最轻的连通性检查。以下在 `analytics` 上执行：
+
+```sql
+USE analytics;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SELECT current_setting('TimeZone') AS tz, current_setting('search_path') AS path;
+SHOW server_version;
+SELECT 1 AS connected;
+```
+
+```text
+SET
+  catalog  | schema
+-----------+--------
+ analytics | public
+(1 row)
+
+ tz  |       path
+-----+------------------
+ UTC | analytics.public
+(1 row)
+
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ connected
+-----------
+         1
+(1 row)
+```
+
+- `current_database()` 是会话默认 catalog，`current_schema()` 是默认 schema；`USE analytics` 之后二者为 `analytics` 与 `public`。
+- `search_path` 的默认值 `<catalog>.public` 随当前 catalog 变化；连到默认 catalog 时是 `hyleon.public`。
+- 服务端默认报告 `server_version` 16.0、时区 `UTC`；客户端用参数状态消息里的版本与时区显示，不要硬编码。
+- 参数状态消息可能在会话中途再次发送（例如时区改变），以最新值为准。
+
+## 5. 会话参数切换
+
+`SET` 只改当前会话，`RESET` 把它恢复成默认值；报告型设置（例如 `timezone`）变更后，服务端会再发一次参数状态消息。查看、修改、看时区显示、再复位：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW timezone;
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' AS in_shanghai;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+SET
+ timezone
+----------
+ UTC
+(1 row)
+
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+      in_shanghai
+------------------------
+ 2026-01-01 08:00:00+08
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- `SHOW timezone` 在 `SET` 前后返回 `UTC` 与 `Asia/Shanghai`；`RESET timezone` 后回到 `UTC`。
+- 时区改动影响时间戳的显示：同一 `TIMESTAMPTZ` 值在 `Asia/Shanghai` 下显示为 `+08`，默认 `UTC` 下显示为 `+00`。
+- `SET` 只影响当前会话；新连接读到的仍是部署默认值，重连后恢复默认。
+- `USE` 改变当前 catalog；连接池归还后该状态保留，需要固定 catalog 的请求显式写库名。
+- 只读或部署持有的设置 `SET` 返回 `55P02`；未知设置名 `SET` 返回 `42704`、`SHOW` 按对象名解析返回 `42P01`（见第 11 节）。
+
+## 6. 查询协议
+
+- 简单查询一次发一条 Query 消息，可含多条 SQL；返回行描述、数据行、命令标签与就绪消息。多语句请求按顺序执行，出错后后续语句不执行。
+- 扩展查询按 Parse、Bind、Describe、Execute、Sync 成轮发送；报错后先 Sync 再发下一批。
+- 就绪消息带事务状态字节：`I` 空闲、`T` 事务中、`E` 失败。客户端必须在 `E` 时先回滚，不能直接重试或继续执行。
+- 服务端返回的行描述、数据行格式与命令标签遵循标准协议；类型与文本表示见[结果输出格式](/appendixes/output-format/)。
+- 客户端把多条请求打包在同一批会返回 `08P01`；按轮次发送并等待就绪后再发下一批。
+- 普通 `EXPLAIN` 只有物理计划，没有逻辑计划。
+
+### 简单查询：同一条请求里的多条语句
+
+psql 的每个输入行默认单独成一条 Query；用一次 `-c "…"` 把三条语句放进同一个请求，服务端按顺序执行。成功时三条结果依次返回：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT 1 AS first; SELECT 2 AS second;"
+```
+
+```text
+ first
+-------
+     1
+(1 row)
+
+ second
+--------
+      2
+(1 row)
+```
+
+中间一条失败时，前面的结果已返回、报错行出现，后面的语句不再执行：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT 1 AS first; SELECT FROM nowhere; SELECT 2 AS after_error;"
+```
+
+```text
+ first
+-------
+     1
+(1 row)
+```
+
+```text
+ERROR:  42601
+```
+
+- 同一个请求里的多条语句按书写顺序执行，没有隐式事务：前面的语句已经生效，不会因后面的错误回滚。
+- 出错语句之后的语句不再执行，结果里没有 `after_error` 的列；要逐条独立执行，用 psql 逐行输入而非一个 `-c`。
+- 交互或脚本错误恢复用 `\set ON_ERROR_STOP off` 与 `\set VERBOSITY sqlstate`，脚本模式需要停在该处时写 `ON_ERROR_STOP=on`。
+
+### 扩展查询：带参数执行
+
+psql 的 `\bind` 与 `\g` 走扩展查询：`\bind` 给 `$1` 等占位符绑定参数，`\g` 发送 Parse/Bind/Execute 这一轮。参数按占位符顺序给出，未写的占位符保持未绑定：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+SELECT id, kind FROM public.events WHERE id = $1 \bind 2 \g
+SELECT $1::BIGINT AS id, $2::VARCHAR AS kind \bind 1 login \g
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+```
+
+- 第一条按 `$1 = 2` 绑定执行，返回 `2 | logout`；第二条按 `$1 = 1`、`$2 = 'login'` 绑定返回一行常量。
+- `\bind` 只对下一条 `\g` 生效；多条语句要各写一组 `\bind ... \g`。
+- 扩展查询的错误与简单查询一样带 SQLSTATE，报错后先同步（消费完这一轮）再发下一批，失败事务先回滚。
+- 参数化语句里不要用字符串拼接代替 `$n` 占位符；类型不确定时写显式转换（如 `$1::BIGINT`）。
+
+## 7. 事务模式
+
+| 环节 | 客户端要求 |
+| --- | --- |
+| 显式事务 | `BEGIN` → 语句 → `COMMIT` 或 `ROLLBACK`；出错后先回滚 |
+| 自动提交 | 默认每条语句独立提交；数据库级 DDL 与维护语句必须在自动提交下执行 |
+| 事务状态监听 | 每次就绪消息读取状态字节；`E` 表示失败事务 |
+| `COPY FROM STDIN` | 发送 CopyData 与结束消息；失败时复制整体回滚，从头发起而不是续传 |
+| `COPY TO STDOUT` | 按复制协议读取数据与完成或失败消息；后续语句结果按顺序跟在复制数据之后 |
+| 取消 | 用后端键数据在独立连接发取消请求；被取消语句返回 `57014`，连接可继续用 |
+
+### 事务内的写入对其他会话不可见
+
+事务里的 `INSERT` 要等 `COMMIT` 才对其他会话可见；写它的会话在事务内就能数到刚插入的行。基线两行，事务内插一行、`COMMIT` 后数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+BEGIN;
+INSERT INTO public.events VALUES (3, 'click', DATE '2026-01-03');
+SELECT count(*) AS rows_in_tx FROM public.events;
+COMMIT;
+SELECT count(*) AS rows_after_commit FROM public.events;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ rows_in_tx
+------------
+          3
+(1 row)
+
+COMMIT
+ rows_after_commit
+-------------------
+                 3
+(1 row)
+```
+
+- 事务内 `INSERT` 打印 `INSERT 0 1`，随后的 `count(*)` 是 3（写它的会话读到自己的未提交写入）；`COMMIT` 后仍是 3。
+- `BEGIN`、`COMMIT`、`ROLLBACK` 打印同名命令标签；事务外的 `COMMIT` / `ROLLBACK` 返回 `25P01` 告警并打印标签。
+- 提交后的写入才对其他会话可见；跨会话核对见[连接与会话生命周期](/tutorial/session-lifecycle/)。
+
+### 失败事务里的后续语句
+
+事务里有一条语句报错，事务进入失败状态 `E`，后续语句直接返回 `25P02`，只有 `ROLLBACK`（或 `ROLLBACK` 后再开始新事务）能收场。在基线 3 行上做一次类型非法的插入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02'), (3, 'click', DATE '2026-01-03');
+BEGIN;
+-- ERROR: 22P02
+INSERT INTO public.events VALUES (CAST('x' AS BIGINT), 'click', DATE '2026-01-03');
+-- ERROR: 25P02
+SELECT 1 AS in_failed_tx;
+ROLLBACK;
+SELECT count(*) AS rows_after_rollback FROM public.events;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ERROR:  22P02
+ERROR:  25P02
+ROLLBACK
+ rows_after_rollback
+---------------------
+                   3
+(1 row)
+```
+
+- 第一条 `INSERT` 因 `CAST('x' AS BIGINT)` 返回 `22P02`；事务进入失败状态，下一条 `SELECT` 返回 `25P02`。
+- `ROLLBACK` 之后事务结束，行数保持事务前的 3 行；失败事务里不要重试、不要继续写，先回滚。
+- 客户端看就绪消息的 `E` 判断失败状态；不要在 `E` 状态下提交。
+
+### 事务内的 DDL
+
+数据库级 DDL 与维护语句必须在自动提交下执行；放进显式事务返回 `0A000`，事务进入失败状态。表、schema、索引与列 DDL 随事务提交或回滚：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE tx_demo_db LOCATION '/tmp/hyleon-example/tx_demo_db';
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- 事务内 `CREATE DATABASE` 被拒绝为 `0A000`；后面的语句会返回 `25P02`（上面省去了那一步，直接回滚）。
+- 多步数据库级 DDL 放事务外，失败时按步骤补偿；表、schema、索引与列 DDL 可以和写入一起放在事务里，随事务提交或回滚。
+- 只读 catalog 或只读会话内的写入返回 `25006`（见第 11 节）。
+
+## 8. 预处理语句
+
+`PREPARE` 把语句解析一次并绑定到当前会话；`EXECUTE` 按参数执行，`DEALLOCATE` 释放。预处理语句是会话对象：连接池换了会话就要重建；释放后再执行同名语句返回 `26000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+PREPARE q_event AS SELECT id, kind FROM public.events WHERE id = $1;
+EXECUTE q_event(1);
+DEALLOCATE q_event;
+-- ERROR: 26000
+EXECUTE q_event(1);
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+DROP Q_EVENT
+ERROR:  26000
+```
+
+- `PREPARE` 返回单行 `Success` 结果集，不是命令标签；`EXECUTE` 返回结果行；`DEALLOCATE` 打印 `DROP <名字大写>` 标签。
+- 释放后再 `EXECUTE` 同名语句报 `26000`；同名再 `PREPARE` 会重新定义语句、不报错。
+- 带显式类型清单的 `PREPARE name (type, ...)` 当前未实现，返回 `0A000`；参数用 `$1` 占位、类型在表达式里转换。
+- 连接池归还连接前清理 prepared statement，否则下一个请求可能撞名或用到旧语句；见[连接池](/clients/connection-pooling/)。
+
+## 9. COPY 与取消
+
+- `COPY FROM STDIN` 失败时复制整体回滚；重新发送整批数据，不要续传半批。
+- `COPY TO STDOUT` 按复制协议读取数据与完成或失败消息。
+- `COPY` 可以和后续语句放进同一条请求；客户端没读完复制数据段就解析后续结果才会错位。
+- 取消请求使用本连接启动时收到的后端键数据（进程号与密钥）；用别的会话后端键取消无效。
+- `57014` 频繁出现时拆分语句、缩小范围，并确认取消来自预期操作而非客户端超时设置过短。
+- 取消只影响当前语句；需要幂等判断后再决定是否重试。
+- 重连后事务状态与预处理语句从头开始。
+
+### 服务端路径的 COPY
+
+`COPY ... TO '<路径>'` 与 `COPY ... FROM '<路径>'` 的路径在服务端解析，返回 `Count` 结果集而不是复制协议消息；缺文件返回 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.copy_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.copy_demo VALUES (1, 'alpha'), (2, 'beta');
+COPY public.copy_demo TO '/tmp/hyleon-example/protocol-copy.csv' (FORMAT csv, HEADER);
+CREATE OR REPLACE TABLE public.copy_demo2 (id BIGINT, label VARCHAR);
+COPY public.copy_demo2 FROM '/tmp/hyleon-example/protocol-copy.csv' (FORMAT csv, HEADER);
+SELECT id, label FROM public.copy_demo2 ORDER BY id;
+-- ERROR: 58030
+COPY public.copy_demo2 FROM '/tmp/hyleon-example/missing.csv' (FORMAT csv);
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ERROR:  58030
+```
+
+- `COPY ... TO` 与 `COPY ... FROM` 在 psql 里返回 `Count` 结果集，数值是写出行数或读入行数；第二次 `Count` 是 `COPY FROM` 读入的 2 行。
+- 文件路径按服务端进程的文件系统解析，不是客户端所在机器；客户端本地文件用 psql 的 `\copy`（下一节）。
+- 目标文件不存在或不可读返回 `58030`（IO 错误类），不会自动创建目录；先确认父目录存在与目录可写。
+
+### 客户端路径的 psql \copy
+
+`\copy` 由 psql 读本机文件、通过连接传数据，服务端不接触该路径，返回复制命令标签 `COPY N`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.copy_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.copy_demo VALUES (1, 'alpha'), (2, 'beta');
+\copy public.copy_demo TO '/tmp/hyleon-example/protocol-copy-client.csv' WITH (FORMAT csv, HEADER)
+CREATE OR REPLACE TABLE public.copy_demo2 (id BIGINT, label VARCHAR);
+\copy public.copy_demo2 FROM '/tmp/hyleon-example/protocol-copy-client.csv' WITH (FORMAT csv, HEADER)
+SELECT id, label FROM public.copy_demo2 ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+COPY 2
+CREATE TABLE
+COPY 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- `\copy` 的路径在 psql 所在机器上解析；路径不可写时打印客户端错误，不带 SQLSTATE。
+- `\copy` 与 `COPY` 使用同一套 `FORMAT`、`HEADER` 与 `DELIMITER` 选项；不带 `HEADER` 时首行按数据处理。
+- 大批量导入按批次提交并核对行数；失败后从头发起，见[COPY 与批量导入](/clients/copy-bulk-load/)。
+
+## 10. 错误字段与 SQLSTATE 实测
+
+错误响应带严重级别、`SQLSTATE` 与消息文本；位置、细节与提示字段可能随版本变化，客户端按 SQLSTATE 分支，不依赖文本。下面这张表覆盖排查里最常遇到的错误，每一行都是一条真实语句：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+-- ERROR: 55P02
+SET server_version = '17.0';
+-- ERROR: 42704
+SET "nosuch_setting" = 'x';
+-- ERROR: 42P01
+SHOW "nosuch_setting";
+-- ERROR: 0A000
+DELETE FROM public.events WHERE id = 2 RETURNING id;
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.public.ro_demo (id BIGINT);
+-- ERROR: 42601
+SELECT FROM;
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  55P02
+ERROR:  42704
+ERROR:  42P01
+ERROR:  0A000
+ERROR:  25006
+ERROR:  42601
+```
+
+| SQLSTATE | 触发场景 | 处理 |
+| --- | --- | --- |
+| `55P02` | 对部署级或只读设置执行 `SET`，例如 `server_version` | 去掉 `SET` 或 `options` 里的键，改部署配置 |
+| `42704` | `SET` 或 `current_setting` 遇到未知设置名 | 用 `SHOW` 列表或 `pg_settings` 核对合法名 |
+| `42P01` | `SHOW <name>` 按对象名解析不到表或对象 | 想读设置用 `current_setting('<name>')` 或 `SHOW ALL` |
+| `0A000` | 能力不支持，例如 `DELETE ... RETURNING`、事务内数据库级 DDL | 改用 `MERGE ... RETURNING` 或先查询再删除；数据库级 DDL 放事务外 |
+| `25006` | 向只读 catalog（`hyleon_ro`）或只读会话写数据 | 换可写 catalog 或改部署配置 |
+| `42601` | 语句语法错误 | 按报错位置修语句 |
+| `26000` | `EXECUTE` 引用了已释放或不存在的预处理语句 | 在当前会话重新 `PREPARE` |
+| `25P02` | 失败事务里继续执行语句 | 先 `ROLLBACK`，再重跑事务 |
+| `58030` | 服务端文件或对象存储 IO 失败，例如 COPY 文件缺失 | 核对服务端路径与权限 |
+| `08P01` | 协议违规，例如错误状态下发 Bind/Execute，或多请求打包 | 按协议轮次发送，错误后先同步 |
+| `57014` | 查询被取消（客户端超时、Ctrl-C 或驱动 cancel） | 确认取消来源；拆分语句或调整超时 |
+
+- 错误消息原文可能包含 `psql:<file>:` 前缀或位置提示；文档只保留 `ERROR:  <SQLSTATE>`，客户端也只按 SQLSTATE 分支。
+- 同一错误在事务外的自动提交里发生不改变会话；在事务里发生会让事务进入 `E`，后续语句返回 `25P02`。
+- 完整 SQLSTATE 类别与条件见[错误码](/appendixes/errors/)；按类别重试的策略见[错误处理](/clients/error-handling/)。
+
+## 11. 驱动适配
+
+- `DELETE ... RETURNING` 返回 `0A000`；改用 `MERGE ... RETURNING` 或先查询再删除。
+- `length`、`octet_length` 与 `size` 接受 `BLOB` 时返回 `BIGINT`。
+- `COPY` 的文件路径在服务端；客户端本地文件用 psql `\copy`。
+- 连接时只发标准启动参数，不带自定义键；版本与时区从参数状态读取。
+- 扩展查询报错后先同步再重试；识别就绪消息失败状态。
+- 收到取消（`57014`）按可重试处理但先确认幂等。
+- 连接池复用连接时每连接是独立会话：复位参数、切回默认 catalog、清理 prepared statement。
+
+`MERGE ... RETURNING` 是当前版本可用的替代写法，先重建 `events` 两行基线，再更新一行并回写结果：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+MERGE INTO public.events AS t
+USING (SELECT 1 AS id, 'login' AS kind, DATE '2026-01-01' AS event_date) AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET kind = s.kind
+RETURNING t.id, t.kind;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | kind
+----+-------
+  1 | login
+(1 row)
+```
+
+- `MERGE ... RETURNING` 返回被更新行的列；`DELETE ... RETURNING` 当前返回 `0A000`。
+- 需要删除并取回被删行时，先用 `SELECT` 取回再 `DELETE`，放进同一个事务。
+- 其它驱动的适配差异（类型映射、二进制参数、连接池）见[驱动](/clients/drivers/)。
+
+## 12. 常见症状
+
+| 现象 | 常见原因 | 处理 |
+| --- | --- | --- |
+| 连接被立即关闭 | 认证方式与凭据不匹配 | 核对部署配置与连接串 |
+| 连接阶段报 `database ... does not exist` | 连接串里的库名不是已挂载 catalog | 改库名，或用默认库 |
+| 连接阶段报 `parameter ... cannot be changed` | `options` 里写了只读或部署级设置 | 从 `options` 里去掉，改部署配置 |
+| 连接阶段报 `unrecognized configuration parameter` | `options` 里写了未知设置名 | 去掉未知键，只写合法设置 |
+| 连接后第一条查询就报 `08P01` | 多条请求打包发在同一批 | 按轮次发，等就绪再发下一批 |
+| 事务里后续语句全报错 | 事务进入失败状态 | 回滚后重试 |
+| `COPY` 之后语句错位 | 客户端没读完复制数据段就解析后续结果 | 先读完复制数据段，或把 `COPY` 拆成单独请求 |
+| 取消没生效 | 用了另一个会话的后端键 | 用本连接启动时收到的后端键数据 |
+| `57014` 频繁出现 | 客户端反复取消长语句或超时过短 | 拆分语句、缩小范围；确认取消来源 |
+| 会话时区不符 | 读取了旧的参数状态 | 以最新参数状态为准，重连后重查 |
+| `EXECUTE` 报 `26000` | 预处理语句不在当前会话 | 在当前会话重新 `PREPARE` |
+| 读写 `hyleon_ro` 报 `25006` | 只读 catalog 拒绝写入 | 换可写 catalog |
+
+## 13. 检查清单
+
+- 启动参数只包含标准键，认证方式与部署一致。
+- 握手后读取参数状态与后端键数据。
+- 查询按协议轮次发送，错误后先 Sync。
+- 读取就绪消息事务状态，`E` 时先回滚。
+- `COPY` 按复制协议读完数据段，失败从头发起。
+- 取消使用本连接后端键，返回 `57014` 后确认幂等。
+- 连接池归还前复位会话参数、catalog 与 prepared statement。
+- 日志只记录 SQLSTATE、对象、版本与时间，不记录凭据。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 14. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 连接参数能切换认证方式吗 | 不能；认证方式由部署配置决定 |
+| 为什么启动后参数状态还会变 | 会话参数改变时服务端会再次发送，以最新值为准 |
+| 就绪消息的事务状态字节怎么看 | `I` 空闲、`T` 事务中、`E` 失败 |
+| 扩展查询报错后怎么办 | 先 Sync，再发下一批；失败事务先回滚 |
+| COPY 能和别的语句一起发吗 | 能；服务端按顺序回传复制数据与后续结果，客户端先读完复制数据段 |
+| 取消用哪个后端键 | 本连接启动时收到的进程号与密钥 |
+| 服务端有语句超时参数吗 | 没有；由客户端取消或业务超时控制 |
+| 为什么事务内 DDL 报 `0A000` | 数据库级 DDL 与维护语句只支持自动提交；表 DDL 可以放在事务里 |
+| 为什么 `DELETE ... RETURNING` 报 `0A000` | 改用 `MERGE ... RETURNING` 或先查询再删除 |
+| 事务里的写入什么时候可见 | 提交后；事务内查询仍只看到提交前的行 |
+| `SHOW "nosuch_setting"` 为什么是 `42P01` | `SHOW <name>` 按对象名解析，设置值用 `current_setting()` 读 |
+| `SET` 不支持名字怎么读 | 用 `pg_settings` 或 `SHOW ALL` 核对合法设置名 |
+
+## 15. 握手检查清单
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 启动参数 | 只含标准键 |
+| 认证 | 方式与部署配置一致 |
+| 参数状态 | 读到版本与时区 |
+| 后端键 | 已保存用于取消 |
+| 会话确认 | 四条查询返回预期结果 |
+| 事务状态 | 能读取 I/T/E |
+| 错误字段 | 按 SQLSTATE 分支 |
+| 取消 | 返回 57014 且连接可用 |
+| 重连 | 复位会话参数与 prepared statement |
+| 日志 | 不含凭据与完整连接串 |
+
+- 握手失败先核对认证与连接串，不要先查 SQL。
+- 每条失败都记录 SQLSTATE、阶段与最小语句。
+- 修复后重跑握手与查询确认，逐节对照本页的实测输出。
+
+## 16. 排查记录
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 时间与版本 | 发生时间与服务端版本 |
+| 阶段 | 启动、认证、查询、事务、COPY、取消或关闭 |
+| 连接参数 | host、port、dbname、application_name，不含口令 |
+| 会话状态 | 事务状态字节 I/T/E 与会话参数 |
+| SQLSTATE | 仅错误码 |
+| 语句 | 最小复现语句 |
+| 前置 | 只读状态、事务状态与池状态 |
+| 处理 | 临时绕过与根因修复 |
+
+- 不记录口令、token 或完整连接串。
+- 复现步骤与结论一起归档。
+- 涉及驱动的记录驱动名与版本。
+
+## 17. 相关
+
+- [客户端接入](/tutorial/client-integration/)
+- [连接与协议](/clients/wire-protocol/)
+- [接入与认证](/internals/wire-layer/)
+- [驱动](/clients/drivers/)
+- [错误处理](/clients/error-handling/)
+- [COPY 与批量导入](/clients/copy-bulk-load/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

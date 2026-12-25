@@ -1,0 +1,936 @@
+---
+title: Upgrades
+description: Release artifacts, deployment promotion, rollback and post-upgrade verification.
+sidebar:
+  order: 7
+---
+
+This page covers upgrading Hyleon: release artifacts, deployment promotion, failure rollback and post-upgrade verification. Version policy answers “what is released, is it mutable, how to upgrade”; this page answers “how to upgrade, verify and roll back”.
+
+## Release artifacts
+
+Artifact digests must match across release channels; release tags use semantic versions and are immutable after release. A release publishes server, library and source archives plus a manifest and checksum list; managed deployments use runtime images and Helm charts pinned by immutable digest, with config and keys mounted separately.
+
+| Artifact | Purpose |
+| --- | --- |
+| `hyleon-server-<version>-linux-x86_64.tar.gz` | Server binary and runtime manifest |
+| `hyleon-library-<version>-linux-x86_64.tar.gz` | Headers and runtime library for embedders |
+| `hyleon-source-<version>.tar.gz` | Source for the tag |
+| `hyleon-release-<version>-linux-x86_64.json` | Release manifest: version, commit and artifact digests |
+| `SHA256SUMS` | Checksums for the above files |
+
+Pin deployment inputs by immutable digest. Tags identify versions only and are not resolved at deploy time: tags move, digests do not.
+
+| Strategy | Approach | Suitability |
+| --- | --- | --- |
+| Direct replacement | Stop old instance, start new | Single instance, downtime acceptable |
+| Blue-green | Run new version alongside, switch traffic | Fast rollback needed |
+| Rolling | Replace instance by instance | Multiple replicas, managed deployments |
+
+Pin image digest during promotion; never reference moving tags; mount config and keys separately and record version changes in the change ticket.
+
+## Upgrade flow
+
+1. Deploy candidate in staging and run health checks plus sample queries.
+2. Verify manifest, image digest and chart checksum.
+3. Promote to production; confirm rollback target is available first.
+4. Rerun health checks and key queries; watch error rate and latency.
+5. Record source commit, artifact digest and verifier.
+
+If release or rollout result is unknown, stop and verify receipts, manifest and deployment state before retrying or rolling back; do not republish without receipts. If pre-upgrade checks fail, do not upgrade; fill gaps before scheduling a window.
+
+| Check | Purpose |
+| --- | --- |
+| Release notes | Confirm breaking changes and statements/config to update |
+| Target and current version | Confirm upgrade path and known changes |
+| Current version record | Record source commit, image digest and config version |
+| Staging drill | Run install, load, query and maintenance on candidate; record version and commit |
+| Backup | Readable backups of metadata store data and datasets |
+| Rollback target | Last verified immutable digest still available |
+| Extensions and libraries | Record installed extensions, library versions and signatures; reload after upgrade |
+| Capacity | Disk and memory meet new version requirements |
+| Clients | Driver and SDK versions compatible with new server |
+| Monitoring and alerts | Dashboards ready and staffed during window |
+| Blast radius | SQL behaviour changes, added/renamed config keys, client compatibility |
+
+## Version upgrade path (v0.2.1 → v0.2.3)
+
+The production releases after `v0.2.1` are `v0.2.2` and `v0.2.3`. Upgrade in release order through every intermediate production release; `v0.2.3` adds only psql 18 system catalog query compatibility on top of `v0.2.2`, so upgrading from `v0.2.2` straight to `v0.2.3` works. Version lists and release dates are in [Versions and releases](/en/preface/versioning/), and per-version highlights are in [Versions and release notes](/en/appendixes/release-notes/).
+
+| Current | Target | Path | What to check |
+| --- | --- | --- | --- |
+| `v0.2.1` | `v0.2.2` | Direct upgrade | Table-level DDL in transactions, cross-table commit and rollback, standard time zone forms |
+| `v0.2.1` | `v0.2.3` | `v0.2.2` first, then `v0.2.3` | The above, plus psql 18 system catalog queries |
+| `v0.2.2` | `v0.2.3` | Direct upgrade | psql 18 system catalog queries |
+
+- A batch of SQL compatibility fixes landed between `v0.2.1` and `v0.2.2`; after upgrading, recheck transactions, time zone and system catalog queries with the sections below; on failure fall back to the last verified immutable digest per the rollback criteria.
+- Pre-upgrade checks, backups and the fixed post-upgrade verification order are in the other sections of this page; this section only covers how to verify the behaviour `v0.2.2` and `v0.2.3` add or change.
+
+### v0.2.2: cross-table commit and rollback (measured)
+
+From `v0.2.2` on, one transaction can write several tables and commit or roll back as a whole, and table, schema, index and column DDL follows the transaction. Create two tables in the `analytics` example database, write one row to each in one transaction and roll back; both tables return to empty. Output is captured with `psql -X -P pager=off` and trailing spaces stripped:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.orders (id BIGINT);
+CREATE TABLE public.items (id BIGINT);
+BEGIN;
+INSERT INTO public.orders VALUES (1);
+INSERT INTO public.items VALUES (10);
+SELECT count(*) AS orders_in_tx FROM public.orders;
+ROLLBACK;
+SELECT count(*) AS orders_after_rollback FROM public.orders;
+SELECT count(*) AS items_after_rollback FROM public.items;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+CREATE TABLE
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ orders_in_tx
+--------------
+            1
+(1 row)
+
+ROLLBACK
+ orders_after_rollback
+-----------------------
+                     0
+(1 row)
+
+ items_after_rollback
+----------------------
+                    0
+(1 row)
+```
+
+- Inside the transaction both `orders` and `items` read the written rows (one each); after `ROLLBACK` both are back to zero rows. Before `v0.2.2` such a cross-table write-then-rollback had to be retried table by table; from `v0.2.2` it is one transaction-wide result.
+- The `ok` result sets in the output are the real returns of `CREATE DATABASE` and `PURGE DATABASE`, not placeholders; `USE` prints `SET`, and `INSERT` prints a `Count` result set followed by the `INSERT 0 1` tag.
+
+A `CREATE TABLE` inside a transaction also rolls back: after `ROLLBACK` the table is gone and reading it reports a missing object:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+CREATE TABLE public.tx_probe (id BIGINT);
+INSERT INTO public.tx_probe VALUES (1);
+SELECT count(*) AS rows_in_tx FROM public.tx_probe;
+ROLLBACK;
+```
+
+```text
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ rows_in_tx
+------------
+          1
+(1 row)
+
+ROLLBACK
+```
+
+After the rollback the table no longer exists:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT count(*) AS rows_after_rollback FROM public.tx_probe;
+```
+
+```text
+ERROR:  42P01
+```
+
+- From `v0.2.2` on, table, schema, index and column DDL follows the transaction; database-level DDL (`CREATE`/`DROP DATABASE`), `RESTORE`, `PURGE` and maintenance statements still return `0A000` inside explicit transactions — see [DDL](/en/sql-language/ddl/) for the boundary.
+- After upgrading, repeat the check: create a table in a transaction, insert one row, `ROLLBACK`, then read the table and expect `42P01`. Full transaction semantics are in [Transactions and write semantics](/en/sql-language/guides/transactions/).
+
+### v0.2.2: standard time zone forms (measured)
+
+`SHOW TIME ZONE` and `RESET TIME ZONE` are the standard SQL forms; they are equivalent to `SHOW TimeZone` and `RESET TimeZone`. The result column stays `TimeZone`, and `RESET TIME ZONE` prints the `RESET` command tag:
+
+```sql
+SHOW TIME ZONE;
+RESET TIME ZONE;
+```
+
+```text
+ TimeZone
+----------
+ UTC
+(1 row)
+
+RESET
+```
+
+- The `TimeZone` value comes from the deployment `[session]` configuration (default `UTC`) and varies by deployment; after upgrading, check it matches the session default.
+- The standard forms give the same result as `SHOW TimeZone` and `RESET TimeZone`; full detail is in the [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/).
+
+### v0.2.2: dropped objects in system catalog views (measured)
+
+From `v0.2.2` on, standard system catalog views hide dropped objects: after `DROP TABLE`, `pg_class` no longer lists the table and only `pg_relations` still shows it with `state = dropped`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.orders (id BIGINT);
+DROP TABLE public.orders;
+SELECT relname FROM pg_catalog.pg_class WHERE relname = 'orders';
+SELECT state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'orders';
+```
+
+```text
+SET
+CREATE TABLE
+DROP TABLE
+ relname
+---------
+(0 rows)
+
+  state
+---------
+ dropped
+(1 row)
+```
+
+- Standard system catalog views list `live` objects only; `pg_relations` is the lifecycle-state summary, so dropped objects are read there, or a by-name access returns `42P01`.
+- After upgrading, repeat the check: drop a table and confirm `pg_class` no longer lists it while `pg_relations` shows `dropped`; object states and restore flows are in [Storage and lifecycle](/en/administration/storage-and-lifecycle/).
+
+### v0.2.3: psql 18 system catalog queries
+
+`v0.2.3` adds two functions used by psql 18 system catalog queries: the schema-qualified form of `pg_catalog.array_length` and `pg_partition_ancestors`. On a `v0.2.3` instance, psql 18's `\l` and `\d` run normally; `v0.2.2` and earlier lack these functions, so those two commands fail there.
+
+Connect to the instance under test with psql 18 and run `\l` and `\d public.events`: both commands should list results and not report a missing function. To check the server version alone, run `SELECT version();`; the version in the string should be `v0.2.3`.
+
+- When connected with an older psql, `\l` and `\d` use the older system catalog queries and do not need these two functions; verify this `v0.2.3` compatibility with psql 18.
+- On failure, check the client version and the server `SELECT version();` first, then decide per the rollback criteria whether to switch back to the previous immutable digest.
+
+## Post-upgrade verification (measured)
+
+Verify after upgrading in a fixed order: version and session → session defaults → object state and indexes → statistics → plan → writes and transactions → maintenance statements → extension functions. Each step gives the minimal statement to rerun and the measured output. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; space bytes, `MetricsJSON`, `snapshot_id` and the build identifier in the runtime version string vary by instance, data and artifact, so the prose explains fields rather than treating numbers as a contract.
+
+### Version and session
+
+First confirm the connection, runtime version and the database/schema the session lands in. `SELECT 1 AS connected` returns one single-column row, and `version()` returns the server version string:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT 1 AS connected;
+SELECT version();
+SHOW server_version;
+SELECT current_database(), current_schema();
+SHOW TimeZone;
+```
+
+```text
+ connected
+-----------
+         1
+(1 row)
+
+                "version"()
+-------------------------------------------
+ PostgreSQL 16.0 (Hyleon v0.1.0-8593407a3b)
+(1 row)
+
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ current_database() | current_schema()
+--------------------+------------------
+ hyleon              | public
+(1 row)
+
+ TimeZone
+----------
+ UTC
+(1 row)
+```
+
+- The `version()` column name is the parenthesized function name; in the string, `PostgreSQL 16.0` is the compatibility version and the parenthesized part is the Hyleon version plus the artifact's build identifier, which varies by artifact; the example copies the current instance.
+- `SHOW server_version` returns the version the deployment `[session]` config reports to clients (default `16.0`); with the session `TimeZone` it confirms deployment-level config was not overwritten.
+- `current_database()` and `current_schema()` confirm the session lands in the default catalog `hyleon` and its `public` schema; application connection pools often attach to the wrong database or schema.
+
+Then confirm session defaults and the search path:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT current_setting('hyleon_default_catalog') AS default_catalog,
+       current_setting('search_path') AS search_path,
+       current_setting('server_version') AS server_version;
+```
+
+```text
+ default_catalog | search_path  | server_version
+-----------------+--------------+----------------
+ hyleon           | hyleon.public | 16.0
+(1 row)
+```
+
+`hyleon_default_catalog` comes from `server.default_catalog`, and the default `search_path` is `<default_catalog>.public`; after the upgrade both values should match the pre-upgrade record.
+
+### Built-in extension versions
+
+The built-in extensions shipped with the instance carry versions too: `pg_extension` lists each extension's `extname` and `extversion`, and most follow the build, matching the build identifier in `version()`; `physical_ai` and `httpfs` report their own build identifiers. After the upgrade, confirm every extension is present and its version matches the target artifact:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname;
+```
+
+```text
+    extname     |    extversion
+----------------+-------------------
+ core_functions | v0.1.0-8f44f7e948
+ httpfs         | 77392a7207
+ icu            | v0.1.0-8f44f7e948
+ json           | v0.1.0-8f44f7e948
+ parquet        | v0.1.0-8f44f7e948
+ physical_ai    | 8f44f7e948
+(6 rows)
+```
+
+- Each row's `extversion` is a build identifier: `core_functions`, `icu`, `json` and `parquet` carry the `v0.1.0-` prefix, while `physical_ai` and `httpfs` show just the build hash. The values change with the artifact; the example copies the current instance.
+- Compare against the extension list recorded before the upgrade: if an extension is missing or a version still points at the old artifact, first check whether the image digest moved to the target artifact, then use [Built-in extensions and functions](/en/sql-language/guides/built-in-extensions-and-functions/) to confirm that this version provides the extension.
+
+### Prepare the example objects
+
+Later examples share `analytics.public.events`: create the database and table, insert two rows and index `id`. Output is captured with `psql -X -P pager=off`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE INDEX events_idx ON public.events (id);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`CREATE INDEX` returns three columns (`Mode`, `Target`, `MetricsJSON`); `size_bytes` and `dataset_version_*` vary by data and run count.
+
+### Pre-upgrade baseline (measured)
+
+The post-upgrade layer checks need a baseline recorded before upgrading to compare against. The baseline is a set of read-only queries: record catalog and object state, object counts, setting values and extension versions, then run the same queries on the same instance after the upgrade and compare line by line. Baseline values vary with objects and deployment, so the example copies the current instance; the comparison is about consistency of the same objects before and after, not absolute numbers.
+
+First record the ledger of catalog and object state: each catalog's `state`, plus the count of `live` objects by type:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;
+SELECT count(*) AS live_objects FROM pg_catalog.pg_relations WHERE state = 'live';
+SELECT count(*) AS live_tables FROM pg_catalog.pg_relations WHERE object_type = 'table' AND state = 'live';
+```
+
+```text
+  datname  | state
+-----------+-------
+ hyleon     | live
+ hyleon_ro  | live
+ analytics | live
+ system    | live
+(4 rows)
+
+ live_objects
+--------------
+            6
+(1 row)
+
+ live_tables
+-------------
+           1
+(1 row)
+```
+
+- `pg_database` lists only `live` catalogs: record every row as the pre-upgrade baseline and confirm it is the same set after the upgrade. Before the upgrade, check the `database` rows in `pg_relations` for a dropped database waiting for `RESTORE` or `PURGE` and handle it first instead of carrying it into the window.
+- `live_objects` counts every `live` object across all catalogs (a catalog, schema and table each count once): `analytics`'s `database`, `public` schema and `events` table, plus the default `hyleon`, `hyleon_ro` and `system`. `live_tables` counts only `table` objects, which is the single `analytics.public.events` here.
+
+Then record setting values and extension versions: `server_version`, `hyleon_default_catalog` and `search_path` should stay unchanged after the upgrade; `pg_extension` versions should match the target artifact:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW server_version;
+SELECT current_setting('hyleon_default_catalog') AS default_catalog,
+       current_setting('search_path') AS search_path;
+SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname;
+```
+
+```text
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ default_catalog | search_path
+-----------------+--------------
+ hyleon           | hyleon.public
+(1 row)
+
+    extname     |    extversion
+----------------+-------------------
+ core_functions | v0.1.0-8f44f7e948
+ httpfs         | 77392a7207
+ icu            | v0.1.0-8f44f7e948
+ json           | v0.1.0-8f44f7e948
+ parquet        | v0.1.0-8f44f7e948
+ physical_ai    | 8f44f7e948
+(6 rows)
+```
+
+- The baseline records the pre-upgrade version number and extension versions; after the upgrade `server_version` should stay as the deployment config sets it, and the `pg_extension` rows should switch to the target artifact's build identifiers (cross-check against the release manifest and the upgraded image digest).
+- For a short window that cannot afford extra statements, at least keep the `pg_database` `state` list and the `live_objects` and `live_tables` counts; rerun those two first after the upgrade, and stop to investigate if any row disagrees.
+
+### Object and index state
+
+Check the catalog, object state, indexes and row count item by item against the pre-upgrade baseline:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT datname, state, location FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+SELECT count(*) AS live_objects FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND state = 'live';
+SHOW INDEXES FROM analytics.public.events;
+SELECT count(*) AS rows FROM analytics.public.events;
+```
+
+```text
+  datname  | state |           location
+-----------+-------+------------------------------
+ analytics | live  | /tmp/hyleon-example/analytics
+(1 row)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+
+ live_objects
+--------------
+            3
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            2 |       1335 | {}
+(1 row)
+
+ rows
+------
+    2
+(1 row)
+```
+
+- The `database`, `schema` and `table` rows in `pg_relations` are all `live`, so `live_objects` is 3. A `dropped` row means an object was logically deleted before the upgrade; handle it per [Lifecycle](/en/sql-language/ddl/restore/) rather than treating it as an upgrade failure.
+- `SHOW INDEXES` lists index name, type, columns, covered rows and bytes; after the upgrade the index is still there and `rows_indexed` matches the row count.
+- `count(*)` matches the pre-upgrade row count; on any mismatch stop and investigate writes first instead of continuing upper-layer verification.
+
+### Refresh statistics
+
+After the upgrade, refresh the statistics summary with `ANALYZE TABLE`, then check `pg_class.reltuples`; `disk_bytes` and `snapshot_id` in the summary vary by data and run count:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ANALYZE TABLE public.events;
+SELECT relname, reltuples::BIGINT AS reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      40409 | lance-version:000000000004
+(1 row)
+
+ relname | reltuples
+---------+-----------
+ events  |         2
+(1 row)
+```
+
+- `ANALYZE TABLE` returns a 7-column summary: `catalog`, `schema`, `table`, `row_count`, `fragment_count`, `disk_bytes` and `snapshot_id`; `row_count` matches the actual row count.
+- `pg_class.reltuples` counts only `live` table rows and matches `row_count` after the summary is written; after `DELETE`, `OPTIMIZE` or `CREATE INDEX` produces a new dataset version and before `ANALYZE TABLE` runs again, `reltuples` returns NULL; a plain appending `INSERT` does not invalidate the summary.
+- The summary is bound to the data version; after `DELETE` or `OPTIMIZE` produces a new version, run `ANALYZE TABLE` again.
+
+### Query plan
+
+Rerun `EXPLAIN` on a key query and compare the plan with the pre-upgrade record:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id, label FROM public.events WHERE id = 1;
+```
+
+```text
+SET
+  explain_key  |                         explain_value
+---------------+---------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(id = 1), rows=1+
+               |
+(1 row)
+```
+
+`EXPLAIN` returns two columns, `explain_key` and `explain_value`; `explain_value` holds indented plan lines and `rows=` is the estimated row count. Plan nodes and filter pushdown may change across versions; a changed plan shape is not by itself a failure — judge it together with latency and result comparison.
+
+### Writes and transactions
+
+Confirm the write path and transaction rollback with a removable write: an insert inside a transaction followed by `ROLLBACK` does not change row count, then an insert and `DELETE` restores the original state:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (3, 'third');
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events;
+INSERT INTO public.events VALUES (3, 'third');
+DELETE FROM public.events WHERE id = 3;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ rows
+------
+    2
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ rows
+------
+    2
+(1 row)
+```
+
+- `INSERT INTO ... VALUES` returns a `Count` result set plus the `INSERT 0 N` tag; `DELETE` returns the `DELETE N` tag.
+- After `INSERT` then `ROLLBACK` inside the transaction the row count is still 2; the committed insert and delete also bring the count back to 2. Writes and transactions work after the upgrade.
+- The write example uses a new row with `id = 3` to avoid conflicts; the example deletes the row at the end.
+
+### Maintenance statements
+
+Confirm maintenance statements run and return three columns (`Operation`, `Target`, `MetricsJSON`) with `VACUUM`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+VACUUM TABLE public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":4222,"old_versions":5,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":70354,"mem_wal_wal_entries_removed":1}
+(1 row)
+```
+
+The `bytes_removed`, `old_versions` and `mem_wal_*` fields in `MetricsJSON` vary with writes and data; read them as trends and confirm `Operation` is `vacuum` with `Target` pointing at the dataset location. After an upgrade also run `OPTIMIZE` and `ANALYZE TABLE` once in staging; all three return three or seven columns without error.
+
+### Check extension functions
+
+Declared extension functions are listed in `hyleon_functions()`; after an upgrade reload extensions and check each declaration's state:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT name, state FROM hyleon_functions() ORDER BY name;
+```
+
+```text
+ name | state
+------+-------
+(0 rows)
+```
+
+The example instance declares no C functions and returns an empty result set; instances with `CREATE FUNCTION` declarations list each function's `name` and `state`. If `state` is not `ok`, check the library path, signature and version per [Extensions and libraries](/en/administration/extensions/).
+
+### Deployment-level setting protection
+
+Deployment-level read-only settings cannot be changed in a session; `SET server_version` returns `55P02` and the `SHOW` value remains unchanged, confirming the deployment config is the version in effect after the upgrade:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 55P02
+SET server_version = '17.0';
+SHOW server_version;
+```
+
+```text
+ERROR:  55P02
+ server_version
+----------------
+ 16.0
+(1 row)
+```
+
+- Setting `server_version`, `hyleon_metadata_*` or `active_grammar_extensions` returns `55P02`; change the deployment config and restart instead of using session `SET`.
+- `SHOW server_version` still reports `16.0`, so the failed `SET` did not change the session value.
+
+### Deployment-level settings: SET and RESET boundaries
+
+Deployment-level settings such as `server_version` and the metadata settings reject both `SET` and `RESET` at the session layer with `55P02`; after the failure, `SHOW` still reports the value from the deployment config, with no partially applied state left behind:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 55P02
+SET server_version = '17.0';
+-- ERROR: 55P02
+SET hyleon_metadata_backend = 'postgres';
+-- ERROR: 55P02
+RESET server_version;
+-- ERROR: 55P02
+RESET hyleon_metadata_backend;
+SHOW server_version;
+SHOW hyleon_default_catalog;
+```
+
+```text
+ERROR:  55P02
+ERROR:  55P02
+ERROR:  55P02
+ERROR:  55P02
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ hyleon_default_catalog
+-----------------------
+ hyleon
+(1 row)
+```
+
+- The value of `hyleon_metadata_backend` depends on the deployment config (a local-file backend or a PostgreSQL backend); the check is that `SHOW` still matches the pre-upgrade record after a failed `SET`/`RESET`, not a fixed literal.
+- `RESET server_version` and `RESET hyleon_metadata_backend` are rejected at `55P02` just like `SET`: deployment-level settings are outside what a session can reset, and `RESET ALL` does not change them back to defaults either.
+- `SHOW server_version` still reports `16.0` and `SHOW hyleon_default_catalog` still reports `hyleon`, so the failed writes left no half-applied state.
+
+### Resetting session-level settings
+
+Session-level settings change with `SET` and revert with `RESET ALL`; the reset restores the session-level values to their startup defaults and leaves deployment-level settings untouched:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW TimeZone;
+SET TimeZone = 'Asia/Shanghai';
+SHOW TimeZone;
+RESET ALL;
+SHOW TimeZone;
+```
+
+```text
+ TimeZone
+----------
+ UTC
+(1 row)
+
+SET
+   TimeZone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ TimeZone
+----------
+ UTC
+(1 row)
+```
+
+- In a layered post-upgrade check, first use `SHOW` to confirm `TimeZone` is the deployment default, then verify that `SET` moves it and `RESET ALL` restores it. Both working means the session-settings layer matches the pre-upgrade state.
+- `RESET ALL` only restores session-level settings; it does not touch deployment-level settings such as `server_version` or `hyleon_metadata_backend`, which change through the config file or a restart.
+
+### Read-only catalog write boundary
+
+A read-only catalog in the deployment (here `hyleon_ro`) rejects DDL: creating a table in it returns `25006` and leaves no object behind. Confirm after the upgrade that the read-only mount boundary still holds:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.public.events (id BIGINT);
+```
+
+```text
+ERROR:  25006
+```
+
+- `25006` is the read-only boundary; retrying is pointless. Switch to a writable catalog, or adjust the deployment per the read-only sharing section of [Security](/en/administration/security/).
+- A failed write to a read-only catalog does not change the metadata store content. Do not treat it as an upgrade failure, and do not change the deployment's read-only config in response to the error.
+
+### Transaction state boundaries
+
+Transaction state is tracked per session: a second `BEGIN` inside a transaction only returns `WARNING: 25001` without changing the transaction; `COMMIT` with no active transaction returns `WARNING: 25P01` and finishes no transaction either:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+BEGIN;
+COMMIT;
+COMMIT;
+```
+
+```text
+BEGIN
+WARNING:  25001
+BEGIN
+COMMIT
+WARNING:  25P01
+COMMIT
+```
+
+- Both warnings carry a SQLSTATE: `25001` means a transaction is already open, `25P01` means there is no active transaction. If the quick post-upgrade write-path check emits either, check the caller's transaction boundaries rather than suspecting the connection.
+- Warnings do not interrupt subsequent statements: after the two `COMMIT`s the session is back in autocommit and the next statement runs normally.
+
+### Object state and restore boundaries
+
+A logically deleted object shows up as `dropped` in `pg_relations` and returns to `live` after `RESTORE`; grouping by state gives an at-a-glance count of whether objects are all present before and after the upgrade:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+DROP TABLE public.events;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+RESTORE TABLE analytics.public.events;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+```
+
+```text
+SET
+ state | objects
+-------+---------
+ live  |       3
+(1 row)
+
+DROP TABLE
+  state  | objects
+---------+---------
+ dropped |       1
+ live    |       2
+(2 rows)
+
+ ok
+----
+(0 rows)
+
+ state | objects
+-------+---------
+ live  |       3
+(1 row)
+```
+
+- The `live` count goes from `3` to `2` after `DROP TABLE`, and `dropped` appears with `1`; `RESTORE TABLE` returns the `ok` result set and brings the object back to `live`, restoring the count to `3`.
+- `RESTORE` only revives tombstones; after `PURGE` the object is gone for good. A `dropped` object seen before the upgrade is handled per [Restore](/en/sql-language/ddl/restore/), not treated as an upgrade failure.
+
+While the name is still occupied by a tombstone, a plain `CREATE TABLE` with the same name fails with `42P07`; run `RESTORE` first, or use `CREATE OR REPLACE TABLE`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+RESTORE TABLE analytics.public.events;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+```
+
+```text
+SET
+DROP TABLE
+ERROR:  42P07
+ ok
+----
+(0 rows)
+
+ state | objects
+-------+---------
+ live  |       3
+(1 row)
+```
+
+- After `DROP TABLE` the name stays in the `dropped` state, so creating a same-name table with `CREATE TABLE` returns `42P07`; `RESTORE TABLE` brings the object back to `live`, and the state summary returns to `live 3`.
+- The restored table keeps the same data and indexes as before the `DROP`; to rebuild a same-name table, either `RESTORE` it (keeping the old data) or `PURGE` it (remove it for good, then create), rather than issuing `CREATE TABLE` against a tombstone.
+
+### Verification checklist
+
+| Layer | What to verify |
+| --- | --- |
+| Process | Probes pass, logs show no startup errors |
+| Connection | `SELECT 1 AS connected` returns one row; auth method unchanged |
+| Catalog | `pg_relations` all `live`, `SHOW INDEXES` has every index |
+| Data | Sampled table row counts and key columns match pre-upgrade values |
+| Query | `EXPLAIN` plan and latency within expected range |
+| Writes | Small batch writes succeed, commit and rollback work |
+| Maintenance | `OPTIMIZE`, `VACUUM` and `ANALYZE TABLE` run and return results |
+| Extensions | Declarations in `hyleon_functions()` report normal state |
+| Config | `SHOW server_version`, `hyleon_default_catalog` and `search_path` match pre-upgrade values |
+
+Check order after the upgrade:
+
+1. Confirm the connection first: `SELECT 1 AS connected` returns one row.
+2. Confirm version and session: `version()`, `server_version`, default catalog and `search_path`.
+3. Check object state: `pg_relations` all `live`, indexes and row counts match the baseline.
+4. Sample statistics, plan, writes and maintenance.
+5. Finally check extension functions and deployment-level settings. The fixed order avoids mistaking connection issues for data issues.
+
+## Rollback criteria
+
+- Roll back to the last verified immutable image digest; never rebuild from moving tags or compile on site.
+- After rollback rerun health checks, sample queries and space checks; rollback changes the service version only, not historical data.
+- Data-format and catalog compatibility follows the release notes for that version; data written by the new version must be readable by the old one, so back up first when needed.
+- Drill rollback in staging: switch to the old digest, restore config, verify connections and queries; record cause and impact after rollback and feed fixes into release notes.
+
+Roll back immediately without attempting live fixes when any of these occurs: health checks fail or key queries keep erroring; error rate or latency exceeds pre-upgrade baseline; metadata store data cannot open or objects fail to resolve; a config key is incompatible with no equivalent replacement.
+
+Before every upgrade run a full staging drill: start, connect, query, write, maintain, back up, restore and roll back; record source commit, image digest, chart checksum and verifier; record failed upgrades as incidents with failing stage, receipts and final version.
+
+## Compatibility records
+
+- See [Clients](/en/clients/) for client behaviour; SQL behaviour changes live in statement limits and errors; for major upgrades validate read/write, backup and restore on a copy of production data in staging.
+- Check each breaking change in release notes: affected statements, config keys and client behaviour; behaviour changes may not error, so compare key query results before upgrading.
+- Extensions and libraries depend on library path and signatures; reload and verify `hyleon_functions()` state after upgrade; cross multiple versions through intermediate versions in order.
+- Check client versions against driver compatibility pages, especially type mapping and error classification; clients need not upgrade at the same instant as the server.
+
+| Field | Content |
+| --- | --- |
+| Upgrade date | Actual completion time |
+| Source and target versions | Semantic versions |
+| Artifact digest | Server image digest and chart checksum |
+| Change list | Statements, config and behaviour affected per release notes |
+| Verification result | Pass/fail for each layer |
+| Rollback | Whether rolled back, cause and impact |
+| Follow-ups | Tests, docs or monitoring to add |
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| Startup failure | Config key removed or renamed | Update config per release notes |
+| Connection refused | Auth method or credential change | Check deployment config and clients |
+| Query errors | Behaviour change or unsupported syntax | Rewrite per SQLSTATE and release notes |
+| Write failure | Storage permissions or capacity | Check path permissions and capacity |
+| Plan slower | Stale statistics or changed access path | Run `ANALYZE TABLE` and review plan |
+| Extension load failure | Library path or signature mismatch | Fix path and signature, redeclare |
+
+## Upgrade checklist
+
+- Choose a low-traffic window, announce downtime scope and rollback plan; pause write schedules during version switch.
+- Record start/end time, artifact digest, verifier and results; watch error rate and latency before resuming normal schedules.
+- Remove old images and temporary config to avoid misuse during rollback; update deployment manifest version and digest; archive results as next baseline.
+- Upgrade clients per driver compatibility pages, keeping at least one rollback-capable server version; record client version, connection mode and auth method in the change ticket.
+- For 08-class client errors check server and network first; keep checkable receipts for upgrades and rollbacks; update monitoring dashboards and alert thresholds for the new version.
+- If only clients upgrade, confirm server version is compatible first; record rollback target and new config differences in the same change ticket.
+
+| Stage | Check |
+| --- | --- |
+| Prepare | Read release notes, list breaking changes; record current version, commit and image digest |
+| Prepare | Catalog and dataset backups readable; rollback target available; clients compatible |
+| Execute | Pin image digest, no moving tags; config and keys updated with version |
+| Verify | Probes and logs normal; connection, catalog and sample data normal |
+| Verify | Key query plans and latency normal; writes, maintenance and extensions work |
+| Close | Record digest, verifier and result; clean old images and temporary config |
+
+| Question | Handling |
+| --- | --- |
+| New query errors after upgrade | Compare SQLSTATE and release notes; distinguish behaviour change from config |
+| Plan slower after upgrade | Update statistics first, compare plans, adjust indexes or roll back as needed |
+| Data unreadable after rollback | Check whether data written by new version is supported by old version |
+| Clients cannot connect | Check auth method, credentials and network policy |
+| Extension load failure | Check library path, signature and version compatibility |
+
+## Related
+
+- [Backup and restore](/en/administration/backup-and-restore/)
+- [Configuration reference](/en/administration/configuration/)
+- [Security](/en/administration/security/)
+- [Troubleshooting runbook](/en/administration/troubleshooting-runbook/)
+- [Versions and release notes](/en/appendixes/release-notes/)

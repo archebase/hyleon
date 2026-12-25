@@ -1,0 +1,628 @@
+---
+title: Sorting, NULL placement and pagination complete guide
+description: "Measured behaviour for ORDER BY keys, direction and NULL placement, ordering rules per type, result stability and tie-breaking keys, LIMIT/OFFSET/FETCH FIRST truncation, keyset pagination, top N rows per group (QUALIFY, DISTINCT ON), ordering plan shapes, and error branches with SQLSTATEs."
+sidebar:
+  order: 56
+---
+
+## Scope
+
+This page covers how results are ordered, truncated and paginated: how `ORDER BY` keys and directions are written, where NULLs land in a sort, the ordering rules for each type, stability of tied rows and tie-breaking keys, the three ways to truncate with `LIMIT`/`OFFSET`/`FETCH FIRST`, keyset pagination based on the last key of the previous page, the two ways to take the top N rows per group, and the plan shapes these produce in `EXPLAIN`. Each section shows runnable SQL, then output captured with `psql -X -P pager=off` and stripped of trailing spaces, then the points, error branches and limits.
+
+- Logical order and execution stages: [How SQL executes](/en/sql-language/how-sql-executes/).
+- Predicate pushdown, index selection and sort cost: [Query tuning](/en/sql-language/query-tuning/).
+- Three-valued logic and NULL in sorting: [NULL complete guide](/en/sql-language/guides/null-semantics/).
+- Aggregates, windows and frame semantics: [Aggregates and window functions: mechanics, examples and selection](/en/sql-language/guides/aggregation-and-window/).
+- Grouping sets, pivot, recursion and star column modifiers: [Advanced query constructs complete guide](/en/sql-language/guides/advanced-query-constructs/).
+- Full syntax and parameters of `SELECT`: [SELECT](/en/sql-language/dml/select/).
+- All SQLSTATEs: [Error codes](/en/appendixes/errors/).
+
+The examples run in the `analytics` database under the `public` schema and use one table, `public.events`, to tie most sections together; the opening block drops and recreates the database so the page reruns end to end. Output is captured with `psql -X -P pager=off`; error examples start with `\set VERBOSITY sqlstate` and keep only the SQLSTATE.
+
+## Example data
+
+The page uses one table, `public.events`, with `id`, `label`, `score` and `created`: five rows with one NULL in `label` and two NULLs in `score`, and a repeated `label` (three `login` rows). Drop old objects, recreate and insert, then switch into `analytics`:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, score DOUBLE, created DATE);
+INSERT INTO public.events VALUES
+  (1, 'login',  0.9,  DATE '2026-01-03'),
+  (2, 'logout', NULL, DATE '2026-01-02'),
+  (3, 'login',  0.7,  DATE '2026-01-05'),
+  (4, NULL,     0.5,  DATE '2026-01-01'),
+  (5, 'login',  NULL, DATE '2026-01-04');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `CREATE DATABASE` and `PURGE DATABASE` return a single-row `ok` result set (that is the real server output, not a placeholder, so it is kept verbatim); `USE` prints `SET`; `CREATE TABLE` and `INSERT 0 5` are command tags, and the `Count` table summarises the inserted row count for `INSERT ... VALUES`.
+- The later blocks run in the same session, already switched into `analytics`; when copying a single block into a session still on the default database, add `USE analytics;` first.
+
+## Writing sort keys
+
+`ORDER BY` accepts column names, expressions, output column aliases and output column ordinals; multiple keys are separated by commas and compared left to right. Below we sort by label, then score descending, then `id`: `label` ascending, `score` descending, NULLs first on `label` and last on `score`:
+
+```sql
+SELECT id, label, score FROM public.events
+ORDER BY label NULLS FIRST, score DESC NULLS LAST, id;
+```
+
+```text
+ id | label  | score
+----+--------+-------
+  4 |        |   0.5
+  1 | login  |   0.9
+  3 | login  |   0.7
+  5 | login  |
+  2 | logout |
+(5 rows)
+```
+
+Expression, ordinal and alias ordering all work. `ORDER BY round(score, 1)` sorts by the rounded value; `ORDER BY 2 DESC NULLS LAST, 1` sorts by "the 2nd output column (`score`) descending, the 1st (`id`) ascending"; `ORDER BY neg` references the output column alias `-score`:
+
+```sql
+SELECT id, score FROM public.events ORDER BY round(score, 1) NULLS LAST, id;
+SELECT id, score FROM public.events ORDER BY 2 DESC NULLS LAST, 1;
+SELECT id, -score AS neg FROM public.events ORDER BY neg NULLS LAST, id;
+```
+
+```text
+ id | score
+----+-------
+  4 |   0.5
+  3 |   0.7
+  1 |   0.9
+  2 |
+  5 |
+(5 rows)
+
+ id | score
+----+-------
+  1 |   0.9
+  3 |   0.7
+  4 |   0.5
+  2 |
+  5 |
+(5 rows)
+
+ id | neg
+----+------
+  1 | -0.9
+  3 | -0.7
+  4 | -0.5
+  2 |
+  5 |
+(5 rows)
+```
+
+- Ordinals count the **output columns** from 1 and refer only to columns in the `SELECT` list; an out-of-range or non-positive ordinal returns `42804` (see "Error branches").
+- When an alias in `ORDER BY` collides with a real column, the real column wins; when in doubt write the expression itself instead of a guessed alias.
+- `ORDER BY ALL` uses every output column, left to right, as sort keys; it is equivalent to listing each column of the `SELECT` list in turn:
+
+```sql
+SELECT label, score FROM public.events ORDER BY ALL;
+```
+
+```text
+ label  | score
+--------+-------
+ login  |   0.7
+ login  |   0.9
+ login  |
+ logout |
+        |   0.5
+(5 rows)
+```
+
+- Nothing can be appended after `ORDER BY ALL`; it is merely shorthand, and the sort keys are still the output columns themselves.
+
+## Direction and NULL placement
+
+After each sort key you can write `ASC` or `DESC` (default `ASC`), then `NULLS FIRST` or `NULLS LAST` to place NULLs at the start or end. The measured default `default_null_order` is `NULLS_LAST`, and it applies to **both ASC and DESC**: with `NULLS` omitted, both directions put NULLs last:
+
+```sql
+SHOW default_null_order;
+SELECT id, label FROM public.events ORDER BY label DESC, id;
+```
+
+```text
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+ id | label
+----+--------
+  2 | logout
+  1 | login
+  3 | login
+  5 | login
+  4 |
+(5 rows)
+```
+
+Writing `NULLS FIRST` / `NULLS LAST` explicitly overrides the default regardless of direction: ascending `NULLS FIRST` puts NULLs first:
+
+```sql
+SELECT id, label FROM public.events ORDER BY label NULLS FIRST, id;
+```
+
+```text
+ id | label
+----+--------
+  4 |
+  1 | login
+  3 | login
+  5 | login
+  2 | logout
+(5 rows)
+```
+
+`default_null_order` is a session/global setting: after `SET`, new sorts immediately follow the new default, and `RESET` restores it; the block below verifies this on a `DESC` sort:
+
+```sql
+SET default_null_order = 'NULLS_FIRST';
+SELECT id, label FROM public.events ORDER BY label DESC, id;
+RESET default_null_order;
+SELECT id, label FROM public.events ORDER BY label DESC, id;
+```
+
+```text
+SET
+ id | label
+----+--------
+  4 |
+  2 | logout
+  1 | login
+  3 | login
+  5 | login
+(5 rows)
+
+RESET
+ id | label
+----+--------
+  2 | logout
+  1 | login
+  3 | login
+  5 | login
+  4 |
+(5 rows)
+```
+
+- This default differs from PostgreSQL (where `DESC` defaults to `NULLS FIRST`): do not carry another system's default over to Hyleon. When paging or taking the top N rows, write `NULLS` out in full or pin NULL placement with an explicit tie-breaking key.
+- `SET default_null_order` only changes the position when `NULLS` is omitted; it does not affect sort keys that already state `NULLS FIRST` / `NULLS LAST`.
+- The global setting persists for the session; `RESET default_null_order` restores the default. See the [SQL Settings Complete Guide](/en/sql-language/guides/sql-settings/) for scope checks.
+
+## Ordering rules per type
+
+Each type has its own ordering rule; know which class a column belongs to before writing a sort key:
+
+| Type | Ascending rule | Notes |
+| --- | --- | --- |
+| Integers, decimals, floating point | Numeric value; NULL follows `NULLS` placement | Floating point has rounding error; rely on the actual values |
+| Text | Byte order: uppercase before lowercase, `A` < `B` < `a` < `b` | `COLLATE` on a column is accepted but ignored, still byte order; for case-insensitive sorting use `ORDER BY lower(col)` |
+| Date and time | Chronological | `DATE` and `TIMESTAMP` compare by point in time |
+| Boolean | `false` < `true`, NULL follows `NULLS` placement | See the measured output below |
+| Enum | Declaration order in `ENUM`, not alphabetical | With `CREATE TYPE ... AS ENUM ('sad', 'ok', 'happy')`, `sad` < `ok` < `happy` |
+| Fixed-length vector | Component-wise lexicographic | Not usually compared as "size"; nearest-neighbour retrieval uses `ORDER BY _distance` |
+| List | Element-wise, shorter first | For example `[0.5, 0.1]` < `[1, 1]` < `[1, 2]` |
+
+An enum sorts in declaration order — `sad`, `ok`, `happy` — not alphabetical order:
+
+```sql
+CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy');
+SELECT unnest(['happy'::public.mood, 'sad'::public.mood, 'ok'::public.mood]) AS m ORDER BY m;
+```
+
+```text
+CREATE TYPE
+   m
+-------
+ sad
+ ok
+ happy
+(3 rows)
+```
+
+Booleans sort `false` first, then `true`, then NULL; vectors and lists sort component-wise lexicographically:
+
+```sql
+SELECT unnest([true, false, NULL]) AS b ORDER BY b;
+SELECT v FROM (VALUES ([1.0, 2.0]::FLOAT[2]), ([0.5, 0.1]::FLOAT[2]), ([1.0, 1.0]::FLOAT[2])) AS t(v) ORDER BY v;
+```
+
+```text
+ b
+---
+ f
+ t
+
+(3 rows)
+
+     v
+-----------
+ {0.5,0.1}
+ {1,1}
+ {1,2}
+(3 rows)
+```
+
+`DATE` sorts chronologically; descending plus an `id` tie-breaker gives a deterministic deadline order:
+
+```sql
+SELECT id, created FROM public.events ORDER BY created DESC, id;
+```
+
+```text
+ id |  created
+----+------------
+  3 | 2026-01-05
+  5 | 2026-01-04
+  1 | 2026-01-03
+  2 | 2026-01-02
+  4 | 2026-01-01
+(5 rows)
+```
+
+- Text sorting is byte order and case-sensitive; `COLLATE` on a column is accepted but ignored, so the sort is still byte order (measured in the [Column definitions complete guide](/en/sql-language/guides/column-definitions/)).
+- Enum column order depends on the declaration order in `CREATE TYPE`; changing enum values or their declaration order changes the sort result. See the [User-defined types complete guide](/en/sql-language/guides/user-defined-types/).
+
+## Result stability and tie-breaking keys
+
+SQL ordering guarantees only that the result is ordered by the sort keys written; **tied rows have no guaranteed order**. Across repeated runs or different plans the order of tied rows can differ. Below, three `login` rows tie on `label` and cannot be separated by the primary sort key alone; a unique tie-breaking key (`id` here) is required for a deterministic order:
+
+```sql
+SELECT id, label FROM public.events ORDER BY label, id;
+```
+
+```text
+ id | label
+----+--------
+  1 | login
+  3 | login
+  5 | login
+  2 | logout
+  4 |
+(5 rows)
+```
+
+- Whenever a result must be stable across runs (paging, snapshot comparison, test assertions), the last sort key should be a unique key (the primary key or `id`), or at least a set of columns that separates every tied row.
+- When `ORDER BY` has no unique tie-breaking key, the order seen in one run is not a contract; getting the same order twice on the same data is a coincidence, so do not write tied-row order into expected values.
+- `LIMIT` without `ORDER BY` is even less stable: without ordering, which rows get truncated depends on scan and execution order; paging and top-N queries must carry a deterministic `ORDER BY`.
+
+## Truncation: LIMIT, OFFSET and FETCH
+
+Truncation has two spellings, `LIMIT n [OFFSET m]` and `FETCH FIRST n ROWS ONLY [OFFSET m ROWS]`; `FETCH FIRST n ROWS ONLY` is equivalent to `LIMIT n`. `LIMIT 2 OFFSET 0/2/4` pages the five rows by `id` across three pages:
+
+```sql
+SELECT id, label FROM public.events ORDER BY id LIMIT 2 OFFSET 0;
+SELECT id, label FROM public.events ORDER BY id LIMIT 2 OFFSET 2;
+SELECT id, label FROM public.events ORDER BY id LIMIT 2 OFFSET 4;
+```
+
+```text
+ id | label
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+ id | label
+----+-------
+  3 | login
+  4 |
+(2 rows)
+
+ id | label
+----+-------
+  5 | login
+(1 row)
+```
+
+`FETCH FIRST 2 ROWS ONLY` equals `LIMIT 2`; `OFFSET 2 ROWS FETCH NEXT 2 ROWS ONLY` takes two rows starting from row 3:
+
+```sql
+SELECT id, label FROM public.events ORDER BY id FETCH FIRST 2 ROWS ONLY;
+SELECT id FROM public.events ORDER BY id OFFSET 2 ROWS FETCH NEXT 2 ROWS ONLY;
+```
+
+```text
+ id | label
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+ id
+----
+  3
+  4
+(2 rows)
+```
+
+- `OFFSET` without `LIMIT` means "skip the first m rows and keep the rest"; a lone `OFFSET` is valid.
+- `LIMIT` and `OFFSET` go at the **end of the whole query**; a subquery can truncate independently and the outer query can sort again:
+
+```sql
+SELECT * FROM (SELECT id, label FROM public.events ORDER BY id DESC LIMIT 2) t ORDER BY id;
+```
+
+```text
+ id | label
+----+-------
+  4 |
+  5 | login
+(2 rows)
+```
+
+- Truncation applies after `ORDER BY`, `DISTINCT` and aggregation; `LIMIT` and `OFFSET` must be non-negative integers, and a negative or non-integer value returns `42804` or `22P02` (see "Error branches").
+- The larger `OFFSET`, the more rows are scanned and discarded; the cost grows linearly with the offset, so for large result sets switch to keyset pagination below.
+
+## Keyset pagination
+
+Keyset pagination filters by the last sort key of the previous page instead of skipping with `OFFSET`: `WHERE id > <last id of the previous page>` with `ORDER BY id LIMIT n`. Starting from the first page of the previous example (it ends at `id = 2`), take the next page:
+
+```sql
+SELECT id, label FROM public.events WHERE id > 2 ORDER BY id LIMIT 2;
+SELECT id, label FROM public.events WHERE id > 4 ORDER BY id LIMIT 2;
+```
+
+```text
+ id | label
+----+-------
+  3 | login
+  4 |
+(2 rows)
+
+ id | label
+----+-------
+  5 | login
+(1 row)
+```
+
+- Keyset pagination needs a unique sort key (or a tie-breaking key combined with it into a unique key); with ties, compare `(sort key, tie-breaker)` as a tuple, otherwise rows may be missed or repeated.
+- Each page scans only rows matching the filter, so cost does not grow with the page number; `OFFSET` paging scans and discards all preceding rows on every page.
+- With an index on the sort key, keyset paging and `ORDER BY ... LIMIT` can read in index order; see the index selection and pagination measurements in [Query tuning](/en/sql-language/query-tuning/).
+
+## Top N rows per group
+
+There are two common ways to take the top N rows per group: the window function `row_number()` with `QUALIFY` (or a subquery), and `DISTINCT ON` for the first row of each group. Below we group by `label`, order within the group by `score` descending, and keep the top 2 rows with NULLs last:
+
+```sql
+SELECT label, id, score FROM public.events
+QUALIFY row_number() OVER (PARTITION BY label ORDER BY score DESC NULLS LAST, id) <= 2
+ORDER BY label NULLS FIRST, score DESC NULLS LAST, id;
+```
+
+```text
+ label  | id | score
+--------+----+-------
+        |  4 |   0.5
+ login  |  1 |   0.9
+ login  |  3 |   0.7
+ logout |  2 |
+(4 rows)
+```
+
+For only the first row of each group, `DISTINCT ON (label)` with a matching `ORDER BY` is more concise; `DISTINCT ON` keeps the first row of each group in `ORDER BY` order:
+
+```sql
+SELECT DISTINCT ON (label) label, id, score FROM public.events
+ORDER BY label NULLS FIRST, score DESC NULLS LAST, id;
+```
+
+```text
+ label  | id | score
+--------+----+-------
+        |  4 |   0.5
+ login  |  1 |   0.9
+ logout |  2 |
+(3 rows)
+```
+
+- The `ORDER BY` of `DISTINCT ON (group key)` must start with the group key; otherwise "the first row per group" depends on an undefined order.
+- Ordering inside aggregates can also be stated explicitly: `list(column ORDER BY ...)` and `first(column ORDER BY ...)` sort inside the aggregate independently of the outer `ORDER BY`:
+
+```sql
+SELECT label, list(id ORDER BY id DESC) AS ids FROM public.events GROUP BY label ORDER BY label NULLS FIRST;
+```
+
+```text
+ label  |   ids
+--------+---------
+        | {4}
+ login  | {5,3,1}
+ logout | {2}
+(3 rows)
+```
+
+- When sorting by an aggregate result, the sort key can be the aggregate alias or the aggregate expression: `SELECT label, count(*) AS n ... GROUP BY label ORDER BY n DESC, label NULLS FIRST`:
+
+```sql
+SELECT label, count(*) AS n FROM public.events GROUP BY label ORDER BY n DESC, label NULLS FIRST;
+```
+
+```text
+ label  | n
+--------+---
+ login  | 3
+        | 1
+ logout | 1
+(3 rows)
+```
+
+## Ordering plan shapes
+
+Ordering shows up in the plan as an `OrderBy` node; `ORDER BY` with `LIMIT` combines into a `TopN` node that keeps only the first N rows. When `ORDER BY` matches `GROUP BY`, the ordering can be pushed down into the scan and no separate sort node appears:
+
+```sql
+EXPLAIN SELECT id FROM public.events ORDER BY score NULLS LAST;
+EXPLAIN SELECT id FROM public.events ORDER BY score DESC NULLS LAST LIMIT 2;
+```
+
+```text
+  explain_key  |                  explain_value
+---------------+-------------------------------------------------
+ physical_plan | OrderBy_2, Order By=#1 ASC, rows=5             +
+               | └── LanceTableScan_1, path=events.lance, rows=5+
+               |
+(1 row)
+
+  explain_key  |                                         explain_value
+---------------+-----------------------------------------------------------------------------------------------
+ physical_plan | Projection_3, rows=2                                                                         +
+               | └── TopN_2, Top=2, Order By=#1 DESC, rows=2                                                  +
+               |     └── LanceTableScan_1, path=events.lance, Filters=optional: Dynamic Filter (score), rows=5+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN SELECT label, count(*) FROM public.events GROUP BY label ORDER BY label NULLS FIRST;
+```
+
+```text
+  explain_key  |             explain_value
+---------------+----------------------------------------
+ physical_plan | LanceExec_1, path=events.lance, rows=3+
+               |
+(1 row)
+```
+
+- `OrderBy_2` means a full sort before output; `TopN_2, Top=2, Order By=#1 DESC` is a heap sort keeping the first 2 rows, and `Filters` shows a dynamic filter on the sort key.
+- `LanceExec_1` has no separate ordering node: the ordering of `GROUP BY label ORDER BY label` is pushed down into the scan together with grouping.
+- `Order By=#1` in the plan refers to the 1st sort key, with direction and `NULLS` matching the SQL; see [Execution and pushdown](/en/internals/execution-and-pushdown/) for how to read plans.
+
+## Sorting and memory
+
+- Sorting holds the rows being sorted in memory; more sort keys and more rows mean more memory. The limit is the `max_memory` setting (alias `memory_limit`), and a very large sort may spill to the temp directory and slow down; see the [Temporary Directory and Memory Limits Guide](/en/sql-language/guides/temp-directory-and-memory/).
+- `ORDER BY ... LIMIT n` becomes `TopN` and keeps a heap of n rows, using less memory than a full sort; prefer it for the top few rows of a large table.
+- Filter before sorting: put the `WHERE` filter first to reduce the rows entering the sort; see [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/) for pushdown details.
+
+## Error branches
+
+Common ordering and pagination errors are told apart by SQLSTATE: an unknown sort column returns `42703`; an out-of-range ordinal, a negative `LIMIT` or a `QUALIFY` with no window returns `42804`; a non-integer `LIMIT` returns `22P02`; `ORDER BY` in the middle of a set operation or `FETCH ... WITH TIES` returns `42601`.
+
+Unknown sort key column:
+
+```sql
+-- ERROR: 42703
+SELECT id FROM public.events ORDER BY missing;
+```
+
+```text
+ERROR:  42703
+```
+
+Out-of-range ordinal, negative `LIMIT` and non-integer `LIMIT`:
+
+```sql
+-- ERROR: 42804
+SELECT id FROM public.events ORDER BY 99;
+-- ERROR: 42804
+SELECT id FROM public.events LIMIT -1;
+-- ERROR: 22P02
+SELECT id FROM public.events LIMIT 'abc';
+```
+
+```text
+ERROR:  42804
+ERROR:  42804
+ERROR:  22P02
+```
+
+`ORDER BY` on one side of a set operation, `QUALIFY` with no window function, and `FETCH ... WITH TIES`:
+
+```sql
+-- ERROR: 42601
+SELECT id FROM public.events ORDER BY id UNION SELECT id FROM public.events;
+-- ERROR: 42804
+SELECT id FROM public.events QUALIFY true;
+-- ERROR: 42601
+SELECT id FROM public.events ORDER BY score FETCH FIRST 1 ROWS WITH TIES;
+```
+
+```text
+ERROR:  42601
+ERROR:  42804
+ERROR:  42601
+```
+
+| Situation | Measured SQLSTATE | Handling |
+| --- | --- | --- |
+| Unknown column name in `ORDER BY` | `42703` | Check the column and alias names, and tell output aliases from real columns |
+| `ORDER BY` ordinal out of range or below 1 | `42804` | Ordinals must be within `1..number of output columns` |
+| Negative `LIMIT` | `42804` | Write non-negative integers only |
+| String or non-integer `LIMIT` | `22P02` | Use an integer literal or an expression that casts to an integer |
+| `QUALIFY` with no window function | `42804` | `QUALIFY` accepts only window-expression conditions |
+| `ORDER BY` on one side of a set operation | `42601` | Put `ORDER BY` only on the last query of the set operation |
+| `FETCH FIRST ... WITH TIES` | `42601` | Use `LIMIT` / `FETCH FIRST n ROWS ONLY` and check ties yourself |
+
+- Error examples keep only the SQLSTATE; message text may change between versions, so scripts branch on SQLSTATE.
+- `ORDER BY` before a set operation (`... ORDER BY id UNION ...`) is a syntax error, `42601`; `ORDER BY` belongs to the whole set-operation result.
+
+## Sorting checklist
+
+| Check | Pass condition |
+| --- | --- |
+| Sort columns exist | Column names, aliases and ordinals all point at output columns; an out-of-range ordinal never silently becomes another column |
+| Direction and NULLs | `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` are written out, or you confirmed reliance on `default_null_order` |
+| Tie-breaking key | With ties, add a unique key (such as `id`) so the result is stable across runs |
+| Truncation | `LIMIT`/`OFFSET`/`FETCH FIRST` go at the end, or the subquery truncates on its own |
+| Pagination key | The keyset pagination key is unique; tied keys are compared as tuples |
+| Top N per group | `DISTINCT ON` orders by the group key first; `row_number()` has a deterministic order and tie handling |
+| Plan check | Expect a full sort or `TopN`; when `ORDER BY` matches `GROUP BY`, confirm whether it is pushed down |
+| Memory and cost | Top few rows of a large table use `ORDER BY ... LIMIT`; filter before sorting |
+| Error branches | Unknown columns, out-of-range ordinals, negative or non-integer `LIMIT` branch on SQLSTATE |
+
+## FAQ
+
+| Question | Answer |
+| --- | --- |
+| Why does `ORDER BY label` sometimes return rows in a different order | Tied rows have no guaranteed order; add a unique tie-breaker (such as `id`) for a deterministic order |
+| Where do NULLs go when `NULLS` is omitted | The measured `default_null_order` is `NULLS_LAST`; both `ASC` and `DESC` put NULLs last |
+| Can I make `DESC` put NULLs first like another system | No; write `NULLS FIRST` explicitly or change `default_null_order` |
+| How to sort text case-insensitively | `ORDER BY lower(col), col`; `COLLATE` on the column is ignored and the sort stays byte order |
+| Does an enum column sort alphabetically | No; it follows the declaration order in `CREATE TYPE ... AS ENUM` |
+| `OFFSET` or keyset pagination for a large table | `OFFSET` for small offsets; keyset pagination for large offsets or page-by-page access, since its cost does not grow with the page number |
+| `DISTINCT ON` or a window for the first row per group | Use `DISTINCT ON (group key)` with a matching `ORDER BY`; for top N rows use `row_number()` with `QUALIFY` |
+| Which runs first, `LIMIT` or `ORDER BY` | Logically the full candidate set is generated and sorted first, then truncated; physically `TopN` keeps only n rows |
+| Difference between `ORDER BY 1` and `ORDER BY id` | `ORDER BY 1` sorts by the 1st output column (which may not be `id`); ordinals count output columns |
+
+## Related
+
+- [How SQL executes](/en/sql-language/how-sql-executes/): logical order, sorting and paging, windows.
+- [Query tuning](/en/sql-language/query-tuning/): index selection, sort cost and pagination rewrites.
+- [NULL complete guide](/en/sql-language/guides/null-semantics/): three-valued logic, NULL in ordering and windows.
+- [Aggregates and window functions: mechanics, examples and selection](/en/sql-language/guides/aggregation-and-window/): aggregates, windows and frames.
+- [Advanced query constructs complete guide](/en/sql-language/guides/advanced-query-constructs/): grouping sets, pivot, recursion, `WITH ORDINALITY`.
+- [Temporary Directory and Memory Limits Guide](/en/sql-language/guides/temp-directory-and-memory/): `max_memory` (alias `memory_limit`) and the temp directory.
+- [Execution and pushdown](/en/internals/execution-and-pushdown/): `OrderBy` and `TopN` plan nodes.
+- [SELECT](/en/sql-language/dml/select/): full syntax and parameters of `SELECT`.
+- [Error codes](/en/appendixes/errors/): SQLSTATE classes and handling.

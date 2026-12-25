@@ -1,0 +1,410 @@
+---
+title: Observability and health checks
+description: Routine inspection with a repeatable preparation block, connection and version checks, catalog and object state, the three space metrics, index coverage, statistics summaries, error branches and alerting criteria.
+sidebar:
+  order: 55
+---
+
+## Scope
+
+This page covers what operations watches every day: confirm availability, verify catalogs and objects, read the three space metrics, review index coverage and statistics summaries, and turn those observations into alerts. Every step is re-runnable top to bottom on one isolated instance and carries its measured output. Syntax lives on [SHOW statements](/en/sql-language/other-statements/show-shortcuts/) and [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/); the full administration write-up is in [Monitoring](/en/administration/monitoring/).
+
+Output is captured with `psql -X -P pager=off` and trailing spaces stripped. The build id in the version string, the deployment paths of `SHOW DATABASES`, byte counts, fragment ids, dataset versions and snapshot ids vary with the instance, the data and the execution count; the prose states the field semantics and does not treat example values as a contract. Compare baselines within the same instance and the same data window.
+
+## 1. Preparation: a re-runnable set of objects
+
+Every later step uses the `public.events` table (2 columns, 2 rows) and the `events_idx` index in the `analytics` database. The block makes the page repeatable: return to the default catalog `hyleon`, drop and purge whatever the previous run left behind, then create the database, the table, its two rows, the index and the statistics summary in one go.
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (label);
+ANALYZE TABLE analytics.public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      40539 | lance-version:000000000004
+(1 row)
+```
+
+- `DROP DATABASE` only tombstone-marks the database; `PURGE DATABASE` removes the rows and the files, so the next `CREATE DATABASE IF NOT EXISTS` always starts from an empty location.
+- `DROP TABLE` and `PURGE TABLE` drop the table and its files before the new definition; `DROP TABLE` alone leaves a `dropped` object that blocks a clean count in section 3.
+- `MetricsJSON` in the `CREATE INDEX` row and the seven-column `ANALYZE TABLE` row vary per run: the dataset version, `size_bytes`, `disk_bytes` and `snapshot_id` change with every write and maintenance step.
+
+## 2. Minimal health check
+
+Availability checks use the lightest connection and query: a successful connection means the process is listening with authentication and catalogs working; `SELECT 1` proves the server can execute a query. Collect the version too so results bind to a concrete version:
+
+```sql
+SELECT version();
+SELECT 1 AS connected;
+SELECT current_database(), current_schema();
+```
+
+```text
+                "version"()
+-------------------------------------------
+ PostgreSQL 16.0 (Hyleon v0.1.0-8f44f7e948)
+(1 row)
+
+ connected
+-----------
+         1
+(1 row)
+
+ current_database() | current_schema()
+--------------------+------------------
+ hyleon              | public
+(1 row)
+```
+
+- The `version()` text changes with the release; the example shows a verification instance. Check compatibility via the `server_version` parameter, not by parsing this text.
+- `current_database()` and `current_schema()` confirm the session landed in the expected catalog and schema; connection pools often pick the wrong database or schema.
+- Probes run only this block; run catalog, object, space and statistics checks on demand and keep heavy queries out of health checks.
+- `SELECT 1 AS connected` returns a single integer row and never touches a table, so it works even when the default catalog is empty.
+
+## 3. Catalog and object inventory
+
+A catalog inventory starts with the catalogs themselves: `pg_database` lists every registered catalog with its ownership and state, and ordering by `datname` makes the result stable. `SHOW DATABASES` adds the mounted `location` column, which is deployment-specific:
+
+```sql
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+```
+
+- `ownership` is a deployment declaration, not an access control list: `managed` means the deployment owns it, `read-only` means a read-only share; `system` has no ownership value.
+- `state` is `live` for a usable catalog; `pg_database` lists only `live` databases, so after `DROP DATABASE` the row is gone from it. The `dropped` database record shows in the `database` row of `pg_relations` and waits for `RESTORE` or `PURGE`.
+- The `location` column of `SHOW DATABASES` shows where the deployment mounts each catalog, and its output order is deployment order, not fixed.
+
+`pg_relations` lists every object in the instance metadata store with its state; counting by type confirms the object count and types match expectations:
+
+```sql
+SELECT object_name, object_type, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+SELECT object_type, count(*) AS objects FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' GROUP BY object_type ORDER BY object_type;
+```
+
+```text
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+ events      | table       | live
+(3 rows)
+
+ object_type | objects
+-------------+---------
+ database    |       1
+ schema      |       1
+ table       |       1
+(3 rows)
+```
+
+- A `table` row in the count means the table exists; a `dropped` state means a tombstone waits for `RESTORE` or `PURGE`, and the row disappears after `PURGE`.
+- `SHOW TABLES` lists only `live` tables with their locations; inspect `dropped` objects through `pg_relations` or `SHOW TABLES ... INCLUDE DROPPED`:
+
+```sql
+USE analytics;
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+SET
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- If N tables are expected but the count differs, check whether `state` is `live` first, then whether `location` points at the mounted location.
+- `pg_relations` lists object levels side by side (`database`, `schema`, `table`); a missing row is a missing object, not a filter problem.
+
+## 4. The three space metrics
+
+Space is computed at query time from dataset metadata and never persisted. The three metrics answer "how much does the current version reference", "how much does the dataset prefix hold" and "how much will the next reclamation free":
+
+```sql
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |       40539 |               769
+(1 row)
+```
+
+- `pg_relation_size` counts files referenced by the current version; `pg_total_relation_size` counts every file under the dataset prefix, including old versions and deleted files; `pg_reclaimable_bytes` counts what the next `VACUUM` will remove and is 0 after `VACUUM`.
+- Pass the table name as a qualified text argument; a three-part name cast with `::regclass` returns an empty value.
+- All three values vary with data volume and execution count; the example shows column names and magnitude only. Compare baselines within the same instance and data window.
+- On this instance `reclaimable_bytes` is non-zero right after the preparation block because the `ANALYZE TABLE` and index build left old versions behind; it drops to 0 after `VACUUM` in [Space and reclamation operations](/en/tutorial/admin-space-and-maintenance/).
+
+## 5. Index coverage
+
+Indexes are derived structures; observation checks whether an index exists, which fragments it covers and whether anything remains uncovered. Start with `SHOW INDEXES`, then query `pg_catalog.hyleon_index`:
+
+```sql
+USE analytics;
+SHOW INDEXES FROM analytics.public.events;
+SELECT index_name, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | label   |            2 |       1462 | {}
+(1 row)
+
+ index_name | covered_fragments | uncovered_fragments
+------------+-------------------+---------------------
+ events_idx | {0}               | {}
+(1 row)
+```
+
+- The `SHOW INDEXES` columns are `index_name`, `index_type`, `columns`, `rows_indexed`, `size_bytes` and `details`; `rows_indexed` and `size_bytes` come from metadata synced with the current version.
+- `covered_fragments` and `uncovered_fragments` are fragment-id lists; with partial coverage `rows_indexed` counts only active rows in covered fragments, while uncovered fragments still require scans.
+- Before the index exists, `SHOW INDEXES` is an empty header with `(0 rows)`; after creation a row appears. Dropping the index returns both lists to empty:
+
+```sql
+USE analytics;
+DROP INDEX events_idx;
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+```
+
+- `MetricsJSON` values such as `dataset_version_*`, `size_bytes` and `tasks` vary by instance, data and execution count; reference their meaning, not the concrete numbers.
+- An index and its table share fragment ids: after maintenance the covered fragment id changes while the `uncovered_fragments` list stays empty when the index is current.
+
+## 6. Statistics summary
+
+`ANALYZE TABLE` writes a one-row statistics summary for the current version, and row estimates during planning come from it. Run it after writes or changes and store the summary in the inspection record:
+
+```sql
+USE analytics;
+ANALYZE TABLE analytics.public.events;
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      40539 | lance-version:000000000004
+(1 row)
+```
+
+- `row_count`, `fragment_count` and `disk_bytes` are snapshots at analysis time; `snapshot_id` changes per version and binds the summary to one snapshot.
+- Statistics never refresh automatically: without `ANALYZE TABLE` after writes, estimates keep using the old distribution.
+- Column widths in the text output depend on the current version; recapture them. The summary always has seven columns: `catalog`, `schema`, `table`, `row_count`, `fragment_count`, `disk_bytes`, `snapshot_id`.
+- The summary is a single row per `(catalog, schema, table)`; re-running overwrites the previous row rather than appending.
+
+## 7. Observation error branches
+
+Most inspection queries return empty results instead of errors when an object is missing; a few statements fail outright. Know which is which before alerting on them:
+
+```sql
+SELECT object_name FROM pg_catalog.pg_relations
+WHERE catalog_name = 'no_such_catalog' ORDER BY object_name;
+SHOW TABLES FROM no_such_catalog.public;
+```
+
+```text
+ object_name
+-------------
+(0 rows)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT pg_relation_size('analytics.public.no_such_table') AS live_bytes;
+```
+
+```text
+SET
+ live_bytes
+------------
+
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+ANALYZE TABLE analytics.public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+USE analytics;
+SHOW INDEXES FROM analytics.public.no_such_table;
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+```
+
+- A missing catalog in `pg_relations` or `SHOW TABLES` returns an empty result set with a header and `(0 rows)` — not an error; an empty system catalog query for a catalog that never had objects is expected. Alert on the count dropping to zero, not on the query failing.
+- `pg_relation_size` on a missing table returns a single row of `NULL` rather than raising; check `live_bytes IS NULL` when a missing object must be distinguished from an empty one.
+- `ANALYZE TABLE` on a missing table raises `42P01`; `SHOW INDEXES` on a missing table returns the empty six-column header.
+- `pg_relation_size('events')` also resolves against the session schema after `USE analytics`: an unqualified name is resolved through the current schema, so pin the catalog with `USE` before a bare name.
+
+## 8. From observation to alert
+
+| Observation | Healthy | Alert signal | Next step |
+| --- | --- | --- | --- |
+| `SELECT 1` probe | Continues to succeed | Timeouts, connection refused | Check process state, authentication and network policy |
+| `pg_database.state` | All `live` | A database row disappears and `SHOW DATABASES` gets shorter | Query `pg_relations` for that database, confirm who dropped it and decide `RESTORE` or `PURGE` |
+| `pg_relations.state` | All `live` | Unexpected `dropped` entries | Confirm who dropped it; decide `RESTORE` or `PURGE` |
+| `pg_reclaimable_bytes` | Low and stable | Rising without falling | Check `VACUUM` scheduling and window execution |
+| `hyleon_index.uncovered_fragments` | Empty | Non-empty | Build the index or rerun index maintenance mode |
+| `ANALYZE TABLE` summary | Fresh rows matching reality | Stale or inconsistent | Schedule statistics refresh after writes |
+| `SHOW TABLES` | Count and types as expected | Extra or missing tables | Compare with object inventory and recent changes |
+
+- Alerts must be actionable: each carries an entry point, severity, runbook link and recovery condition.
+- Suppression and recovery rules are explicit; rehearse alerts in staging before production thresholds.
+- On-call owners and escalation paths are fixed; record the incident timeline.
+- Empty results are not alerts on their own: a count going to zero is an alert; a query returning no rows is expected for a catalog that never had the object.
+
+## 9. Inspection command quick reference
+
+| Purpose | Command | Output note |
+| --- | --- | --- |
+| Connection and version | `SELECT 1 AS connected;`, `SELECT version();` | Single row; version text follows releases |
+| Catalog list | `SHOW DATABASES`, `SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname` | Catalog and state; `pg_database` lists only live, look up a dropped database in `pg_relations` |
+| Objects and states | `SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_name` | live / dropped |
+| Table location | `SHOW TABLES FROM analytics.public` | Name, state and location |
+| Space | `pg_relation_size`, `pg_total_relation_size`, `pg_reclaimable_bytes` | Three metrics |
+| Indexes | `SHOW INDEXES FROM ...`, `pg_catalog.hyleon_index` | Covered and uncovered fragments |
+| Statistics | `ANALYZE TABLE ...` | Seven-column summary |
+
+## 10. Cleaning up the example objects
+
+The page creates `analytics` and `public.events`; clean them up when the observation round ends so the next run starts from the preparation block:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+- `DROP DATABASE` then `PURGE DATABASE` removes the metadata store rows and the files at the location; `IF EXISTS` keeps the block safe to re-run.
+- After `PURGE` the `analytics` row disappears from `pg_database`, so a follow-up inventory query returns no rows.
+- If `analytics` is mounted from deployment configuration instead of created by `CREATE DATABASE`, dropping it fails or is refused; `IF EXISTS` still returns `ok` when the name is absent.
+
+## 11. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Do inspections change data | Check queries only read metadata and current-version statistics; `ANALYZE TABLE` writes one summary row |
+| Why do space numbers differ every time | Bytes change with writes, compaction and reclamation; compare only within one window |
+| What if the statistics summary does not update | Run `ANALYZE TABLE` manually after writes or changes; nothing refreshes in the background |
+| What does an empty `SHOW INDEXES` mean | The table has no index yet; after creation a row appears and partial coverage still needs checking |
+| Why do both `object_name` and `catalog_name` show `analytics` | `pg_relations` lists objects across database, schema and table levels |
+| Why does a missing object return an empty table instead of an error | Inventory queries filter by name and return `(0 rows)`; only statements like `ANALYZE TABLE` raise `42P01` |
+
+## Related
+
+- [Operations overview](/en/tutorial/admin-operations-overview/)
+- [Space and reclamation operations](/en/tutorial/admin-space-and-maintenance/)
+- [Monitoring](/en/administration/monitoring/)
+- [SHOW statements](/en/sql-language/other-statements/show-shortcuts/)
+- [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/)
+- [System catalogs and metadata](/en/tutorial/system-catalogs/)

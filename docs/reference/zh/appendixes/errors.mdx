@@ -1,0 +1,1329 @@
+---
+title: 错误码
+description: Hyleon 的 SQLSTATE 类别、条件、典型场景与来源，以及按 SQLSTATE 分支的方式。
+sidebar:
+  order: 3
+---
+
+## 错误响应
+
+错误响应包含严重级别、`SQLSTATE` 与消息文本。`SQLSTATE` 是五位码，前两位表示类别；客户端按 SQLSTATE 分支，消息文本是给人读的说明，不作为匹配依据。示例输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+| 字段 | 取值 | 说明 |
+| --- | --- | --- |
+| 严重级别 | `ERROR`、`FATAL`、`NOTICE`、`WARNING` | 决定错误还是提示，不代替 SQLSTATE |
+| SQLSTATE | 五位码，前两位为类别 | 稳定契约，客户端按它分支 |
+| 消息文本 | 人类可读说明 | 可能随版本调整，不用于匹配 |
+
+- 服务端从句子的错误类型与消息文本推导 SQLSTATE，同一场景保持同一码；确定性场景的消息文本由用例逐字节锁定。
+- 严重级别是 `WARNING` 的行（如事务里重复 `BEGIN`、事务外 `COMMIT`）仍带 SQLSTATE，但语句不失败，psql 输出里前缀是 `WARNING:  <SQLSTATE>`；按级别区分“语句失败”与“提示”。
+- 消息含构建机路径、行号或内部名称时，回归只比 SQLSTATE；psql 里用 `\set VERBOSITY sqlstate` 只显示 SQLSTATE，需要消息原文时用 `VERBOSITY=verbose` 并同时记录版本。
+- 连接被拒（端口未监听、连接数已满、认证失败）可能不经过正常报错路径：认证失败返回 `28000` 或 `28P01`，连接数超限返回 `53300`，与 SQLSTATE 表一致。
+- 握手阶段的 `FATAL` 错误在 psql 里只打印文本行，SQLSTATE 读协议 ErrorResponse 的 `C` 字段；各码的实测字段值与触发方式见“认证与连接准入”。
+- 启动期配置错误不返回 SQLSTATE：写 stderr 并退出，配置错误退出码 2，启动失败退出码 1。
+
+## SQLSTATE 来源与推导
+
+SQLSTATE 不是逐条语句手写的映射，而是按“错误类型 + 消息模式”归类得到的结果。理解这一点能解释为什么有些场景落到的码与 PostgreSQL 预期不同，也能帮助在收到意外码时判断触发条件。
+
+| 来源 | SQLSTATE 的确定方式 | 例子 |
+| --- | --- | --- |
+| 服务端显式抛出 | 代码直接指定 SQLSTATE，消息作为说明 | 只读 catalog 写入 `25006`、部署级设置 `55P02`、协议层错误 `08P01`/`22P03` |
+| 错误类型归并 | 按错误类型映射到固定 SQLSTATE | 解析错误 `42601`、未实现能力 `0A000`、权限拒绝 `42501` |
+| 错误类型加消息模式 | 在类型归并的基础上，再从消息文本里挑出更细的子类 | catalog 错误默认 `42P01`；消息含 `Schema with name` 与 `does not exist` 时为 `3F000`，含 `Schema with name` 与 `already exists` 时为 `42P06`，其余含 `already exists` 时为 `42P07` |
+| 消息覆盖 | 特定消息模式优先于类型映射 | 消息含 `read only` 或 `read-only` 时为 `25006`，含 `unrecognized configuration parameter` 时为 `42704` |
+| 事务状态与会话 | 事务控制语句在特定状态下给出 `WARNING` 码 | 事务内再 `BEGIN` 是 `25001`，事务外 `COMMIT`/`ROLLBACK` 是 `25P01` |
+| 序列、数据与 IO 细分 | 在错误类型内按消息区分 | 序列到达上限 `2200H`、越界 `22003`、日期字段溢出 `22008`、文件找不到 `58P01` 或 `58030` |
+
+推导规则带来的实际结果：
+
+| 现象 | 原因 | 客户端处理 |
+| --- | --- | --- |
+| 对象不存在、catalog 名不存在、schema 名不存在多数都落 `42P01` | catalog 错误默认归到未定义对象；只有消息明确是 `Schema with name ... does not exist` 等模式才细分为 `3F000` | 按语句上下文定位对象层，不要把 `3D000` 当作“库不存在”的唯一码 |
+| 建表撞名、建库撞名都落 `42P07`，`RESTORE` 一个 `live` 库落 `42P04` | catalog 错误的“已存在”分支默认落 `42P07`；“对象仍在使用”的消息走库重复分支 | 按语句区分，不要依赖 `42P04`/`42P06` 必然出现 |
+| 建 schema 撞名实测落 `42P06` | 消息 `Schema with name ... already exists` 命中 schema 重名分支；同名 tombstone 仍落 `42P07` | 按 `pg_namespace.state` 区分 live 与 dropped，再决定 `IF NOT EXISTS`、`RESTORE`/`PURGE` 或换名 |
+| 只读拒绝落 `25006` | 消息含 `read only`，被消息覆盖规则接管 | 换可写 catalog；重试没有意义 |
+| 未知配置名落 `42704` | 消息含 `unrecognized configuration parameter` | 对照配置索引检查拼写；不要当成语法错误 |
+| 未实现能力落 `0A000` | 错误类型是未实现，直接归并 | 改写语句或降低依赖；重试没有意义 |
+
+- 细分规则随错误类型覆盖全部类型，新增错误类型必须同时登记规则；因此“未知码”多半意味着版本越过了本页，先查 `SELECT version();` 再对照语句页。
+- 同一场景只应有一个稳定 SQLSTATE；页面里给出的是当前版本实测值，升级后以回归用例与新版本实测为准。
+
+## SQLSTATE 参考
+
+按类别分组；每行给出条件名、典型场景与推导规则。“推导”列写服务端判定该码的依据：错误类型、消息模式或显式返回；“实测”列标出当前版本是否用最小语句在验证实例上复现过。
+
+### 0A / 01 / 08 / 22 类
+
+| SQLSTATE | 条件 | 场景与判定 | 推导 | 实测 |
+| --- | --- | --- | --- | --- |
+| `0A000` | feature_not_supported | 语法可解析但当前版本不实现，例如事务内执行数据库级 DDL（`CREATE`/`DROP DATABASE`）、`RESTORE`、`PURGE` 与维护语句，ALTER SCHEMA/SEQUENCE 改名、行级 BEFORE 触发器、DELETE ... RETURNING、DROP COLLATION、`CHECKPOINT`（含 `FORCE CHECKPOINT`、`CALL checkpoint()` 等函数形态，以及把 `checkpoint()` 藏在子查询、CTE、视图、`COPY (...)` 查询或 `PREPARE` 里的语句）；扩展查询描述结果列要等执行时才能确定的语句也报 `0A000` | NotImplementedException 与 DEPENDENCY / MISSING_EXTENSION / AUTOLOAD / PARAMETER_NOT_ALLOWED 都落到这一类。 | 已复现 |
+| `01000` | warning | 提示类通知，例如声明主键或唯一约束时发出“约束不强制”的 `NOTICE` | WARNING 常量；目前没有单独的分类器，用于明确标记的非致命提示。 | 已复现 |
+| `08006` | connection_failure | 会话或元数据连接断开，例如远端不可达 | CONNECTION 异常；metadata 层连接错误也映射到该类。 | 未复现 |
+| `08P01` | protocol_violation | 客户端与服务端消息顺序或内容不符合连接协议，例如绑定参数个数与占位符不一致、结果格式数量与列数不一致 | 会话层直接返回。 | 已复现 |
+| `22001` | string_data_right_truncation | 值超出目标字符串或 BLOB 长度 | 22 类的 OUT_OF_RANGE / CONVERSION 按消息细分。 | 未复现 |
+| `22003` | numeric_value_out_of_range | 数值超出目标类型或 DECIMAL 精度，或 `setval` 越界 | 数值转换与算术溢出。 | 已复现 |
+| `22008` | datetime_field_overflow | 日期时间字段超出可表示范围 | 日期时间溢出先于数值越界判定。 | 已复现 |
+| `2200H` | sequence_generator_limit_exceeded | `nextval` 到达序列最大值 | SEQUENCE 按消息细分。 | 已复现 |
+| `22012` | division_by_zero | 除数为零：`//` 与 `%` 整数除零返回本码；`/` 对零返回 `Infinity`，`error_on_division_by_zero` 对 `/` 不生效 | DIVIDE_BY_ZERO，或消息含 division by zero 的转换错误。 | 已复现 |
+| `22023` | invalid_parameter_value | 设置值、事务状态或语句参数不合法，例如 `SET timezone` 写非法时区名、COPY 选项取值冲突 | SETTINGS、DECIMAL、INVALID_CONFIGURATION 与事务分类的兜底。 | 已复现 |
+| `22P02` | invalid_text_representation | 文本无法解析为目标类型，或字面量不合法；CREATE DATABASE 缺少可用存储位置也落在这里 | INVALID_INPUT 的默认分支；CREATE DATABASE 缺少可用存储位置也落在这里。 | 已复现 |
+| `22P03` | invalid_binary_representation | COPY 的 binary 数据无法解码，或扩展查询 Bind 的二进制参数格式不合法（如 `DATE` 传 4 个零字节） | COPY FROM 的二进制解码，或 Bind 阶段按参数类型解码失败。 | 已复现 |
+| `22P04` | bad_copy_file_format | COPY 文件内容与声明格式不符，例如 `FORMAT binary` 读到文本文件 | COPY 解析失败。 | 已复现 |
+
+### 23 / 25 / 26 / 28 / 34 / 3D / 3F 类
+
+| SQLSTATE | 条件 | 场景与判定 | 推导 | 实测 |
+| --- | --- | --- | --- | --- |
+| `23000` | integrity_constraint_violation | 约束违反但无法归入更细子类 | CONSTRAINT 分类兜底。 | 未复现 |
+| `23502` | not_null_violation | 标准非空违反码；当前写入路径实测向 NOT NULL 列写 NULL 返回 `58030`（见约束实测） | 消息含 NOT NULL constraint failed 等。 | 未复现 |
+| `23503` | foreign_key_violation | 引用完整性检查失败 | 消息含 Violates foreign key constraint。 | 未复现 |
+| `23505` | unique_violation | 标准唯一约束冲突码；普通写入主键重复按主键覆盖，只声明 UNIQUE 的表不去重，严格唯一模式缺 `ON CONFLICT` 实测返回 `0A000`；元数据存储记录唯一约束也映射到这里 | 消息含 Duplicate key 或 UNIQUE；metadata 层的唯一约束也映射到这里。 | 未复现 |
+| `23514` | check_violation | 标准 CHECK 违反码；当前写入路径实测 CHECK 约束未拦截（见约束实测） | 消息含 CHECK constraint failed。 | 未复现 |
+| `25001` | active_sql_transaction | 在事务中再次 BEGIN，返回 `WARNING` 且不改变事务 | TRANSACTION 分类。 | 已复现 |
+| `25006` | read_only_sql_transaction | 只读 catalog 或只读会话拒绝写操作；DDL 与 DML 都适用 | 消息含 read only / read-only 的强制覆盖；DDL 与 DML 都适用。 | 已复现 |
+| `25P01` | no_active_sql_transaction | 没有事务时 COMMIT/ROLLBACK，返回 `WARNING` | 消息含 no transaction is active。 | 已复现 |
+| `25P02` | in_failed_sql_transaction | 事务已失败仍继续执行语句 | 消息含 aborted / failed / rolled back。 | 已复现 |
+| `26000` | invalid_sql_statement_name | prepared statement 名字不存在 | BINDER 分类中 Prepared statement 相关消息。 | 已复现 |
+| `28000` | invalid_authorization_specification | 账号不存在或认证方式与部署不符（握手阶段 `FATAL`，`C` 字段 `28000`） | 认证阶段由 server 返回。 | 已复现 |
+| `28P01` | invalid_password | 口令校验失败（握手阶段 `FATAL`，`C` 字段 `28P01`） | 认证阶段由 server 返回。 | 已复现 |
+| `34000` | invalid_cursor_name | 游标操作引用了不存在的游标，例如执行一个已被同步清掉的门户 | 协议层游标状态检查。 | 已复现 |
+| `3D000` | invalid_catalog_name | 引用的 catalog 未注册或已 detach；连接时请求不存在的数据库以 `FATAL` 返回 | CATALOG/BINDER 消息含 Catalog ... does not exist。 | 已复现 |
+| `3F000` | invalid_schema_name | 引用的 schema 不存在 | CATALOG 消息含 Schema with name ... does not exist。 | 已复现 |
+
+### 40 / 42 / 53 / 54 / 55 类
+
+| SQLSTATE | 条件 | 场景与判定 | 推导 | 实测 |
+| --- | --- | --- | --- | --- |
+| `40001` | serialization_failure | 同一张表上改写（`UPDATE`/`DELETE`/`TRUNCATE`）与并发写入冲突、并发 DDL 行版本冲突、元数据存储记录提交冲突，或 `CREATE INDEX` 提交与并发写、压实或删除冲突 | SERIALIZATION 异常、metadata 的 commit 冲突与提交时的表版本检查。 | 已复现 |
+| `42501` | insufficient_privilege | 函数库路径越界、扩展仓库策略未放行（`undecided`/`forbidden`）、部署安全边界拒绝等 | PERMISSION 异常与仓库策略检查。 | 已复现 |
+| `42601` | syntax_error | 语句无法解析，包括扩展语句手写语法错误与部分语法未支持 | PARSER 与 SYNTAX 异常；扩展语句的错误文本由解析器给出。 | 已复现 |
+| `42702` | ambiguous_column | 列名在多处可解析 | BINDER 消息含 Ambiguous reference to column。 | 已复现 |
+| `42703` | undefined_column | 引用的列不存在 | BINDER 与 STAT 分类。 | 已复现 |
+| `42704` | undefined_object | 设置名、索引、序列等对象不存在 | CATALOG 的 Setting/Index 分支，消息含 unrecognized configuration parameter 时强制覆盖。 | 已复现 |
+| `42710` | duplicate_object | 对象已存在且无更细子类 | metadata 层 already exists 的兜底。 | 未复现 |
+| `42804` | datatype_mismatch | 类型无法解析或与上下文不符 | UNKNOWN_TYPE / MISMATCH_TYPE / BINDER 的兜底。 | 已复现 |
+| `42883` | undefined_function | 函数或表函数不存在 | CATALOG 与 BINDER 的函数分支。 | 已复现 |
+| `42P01` | undefined_table | 按名解析不到表，包括已 DROP 的 tombstone；DDL 撞上已删除对象也可能出现；catalog 或 schema 名不存在也常落到这里 | CATALOG 分类兜底；DDL 撞 tombstone 时也可能出现。 | 已复现 |
+| `42P03` | duplicate_cursor | 游标名已存在：扩展查询里同一 portal 名在 Sync 前被 Bind 两次 | 协议层游标状态。 | 已复现 |
+| `42P04` | duplicate_database | 重复创建数据库，或对仍为 `live` 的数据库执行 `RESTORE DATABASE`；当前版本 `CREATE DATABASE` 撞名实测返回 `42P07`，`RESTORE` live 库返回 `42P04` | CATALOG 消息含 Database/Catalog with name ... already exists。 | 已复现 |
+| `42P05` | duplicate_prepared_statement | 同名 prepared statement 已存在：扩展查询里重复 Parse 同一命名语句 | 协议层 prepared statement 状态。 | 已复现 |
+| `42P06` | duplicate_schema | 创建 schema 撞上同名 live schema，或对 live schema 执行 `RESTORE SCHEMA` | CATALOG 消息含 Schema with name ... already exists。 | 已复现 |
+| `42P07` | duplicate_table | 创建表、索引、列或恢复对象撞上同名对象；建库撞名也常落这里 | CATALOG 消息含 already exists 的兜底。 | 已复现 |
+| `42P18` | indeterminate_datatype | 参数或表达式类型无法推断 | PARAMETER_NOT_RESOLVED。 | 未复现 |
+| `53200` | out_of_memory | 内存上限耗尽 | OUT_OF_MEMORY 异常。 | 未复现 |
+| `53300` | too_many_connections | 连接数达到 `max_connections`（握手阶段 `FATAL`，`C` 字段 `53300`） | server 连接准入。 | 已复现 |
+| `54000` | program_limit_exceeded | 实现上限：链式 `::numeric` 改写嵌套超过 1024 层、协议层参数或结果列计数超过 32767、已登记 prepared statement 超上限等 | 数值改写、协议计数与 NUMERIC 层显式返回。 | 已复现 |
+| `55000` | object_not_in_prerequisite_state | 对象状态不允许该操作，例如对象被部分清理后 `RESTORE`（全量 `PURGE` 后再 `RESTORE` 是 `42P01`）、`currval` 前未取号 | CATALOG 的 partially purged 分支、SEQUENCE 与部分 metadata 错误。 | 已复现 |
+| `55006` | object_in_use | 对象已被占用，例如数据库已打开 | RESOURCE_IN_USE 异常。 | 未复现 |
+| `55P02` | cant_change_runtime_param | 部署级设置只读，例如 `hyleon_metadata_*` 与 `active_grammar_extensions` | 会话层拒绝修改部署级设置的 SET/RESET。 | 已复现 |
+
+### 57 / 58 / XX 类
+
+| SQLSTATE | 条件 | 场景与判定 | 推导 | 实测 |
+| --- | --- | --- | --- | --- |
+| `57014` | query_canceled | 查询被客户端取消或中断（psql Ctrl-C、驱动 cancel 请求） | 客户端取消请求；INTERRUPT 异常。 | 已复现 |
+| `58000` | system_error | 表达式、优化器、执行器等内部失败，或元数据连接问题 | EXPRESSION / PLANNER / EXECUTOR / OPTIMIZER / INDEX / SCHEDULER 的兜底。 | 未复现 |
+| `58030` | io_error | 文件或对象存储读写失败，包括路径不存在、被其他进程锁定、向 NOT NULL 列写 NULL | IO 与 HTTP 异常的兜底。 | 已复现 |
+| `58P01` | undefined_file | 打开文件时不存在，例如 `COPY ... TO` 的父目录缺失 | IO 消息含 Cannot open file 与 No such file or directory。 | 已复现 |
+| `XX000` | internal_error | 未预期的内部状态，或未知异常类型的兜底 | INVALID / NULL_POINTER / FATAL / INTERNAL 的兜底。 | 未复现 |
+| `XX001` | data_corrupted | 读取到的数据损坏 | DATA_CORRUPTION 异常。 | 未复现 |
+
+“实测”列的口径：在隔离验证实例上按本页“错误输出实测”“约束错误实测”“协议、资源与连接路径实测”里的最小语句或最小操作稳定跑过为“已复现”；其余为“未复现”，触发条件来自语句页的限制段与错误处理页，不是本页新增的结论。标“未复现”的码及当前版本的实际表现见“其余未复现码的边界”。
+
+## 分支处理
+
+| 场景 | SQLSTATE |
+| --- | --- |
+| 能力不支持、事务内数据库级 DDL、维护语句在事务里 | `0A000` |
+| 只读 catalog 或只读会话写入 | `25006` |
+| 事务外 COMMIT/ROLLBACK / 失败事务中继续执行 / 事务中再次 BEGIN | `25P01` / `25P02` / `25001` |
+| 对象不存在、已删除对象按名解析、DROP TABLE 遇到视图 | `42P01`、`3D000`、`3F000` |
+| 对象重名 | `42P04`、`42P06`、`42P07` |
+| 语法错误 | `42601` |
+| 同表并发改写冲突（含并发 DDL、索引提交与维护语句） | `40001`，回滚后重读最新数据并整体重试；每次只会让后到的一方失败，见[事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)；不声明主键的表才参与该判定，带 `PRIMARY KEY` 的表上的并发 DML、`TRUNCATE` 与 `OPTIMIZE` 不返回 `40001`，见[主键表写入与并发实测](/sql-language/guides/primary-key-tables-and-concurrency/) |
+| 对 live 对象执行 PURGE / 部分清理后 RESTORE | `42P01` / `55000` |
+| 部署级设置被改 | `55P02` |
+| 语句被取消（客户端取消或连接超时） | `57014` |
+| 存储读写失败或文件不存在 | `58030`、`58P01` |
+| 认证账号不存在 / 口令错误 | `28000` / `28P01` |
+| 连接数超限 / 内存不足 / 表达式超上限 | `53300` / `53200` / `54000` |
+| 文本或二进制无法解析 / COPY 格式不符 | `22P02`、`22P03` / `22P04` |
+| 扩展查询同名 prepared statement / 同名 portal | `42P05` / `42P03` |
+| 数值改写嵌套超上限 / 协议计数超上限 | `54000` |
+| 非空违反（NOT NULL，当前实测） | `58030` |
+| 唯一/CHECK 约束（当前实测） | 主键表按主键覆盖；只声明 UNIQUE 的表不去重；严格模式缺 `ON CONFLICT` 报 `0A000`；CHECK 未拦截 |
+| 标准约束码（其他路径） | `23000`、`23502`、`23503`、`23505`、`23514` |
+| 除零 / 字符串超长 / 数值越界 / 日期溢出 / 序列上限 | `22012` / `22001` / `22003` / `22008` / `2200H` |
+| 函数、列不存在或名称歧义 | `42883`、`42703`、`42702` |
+| 设置名或索引等对象不存在 / 权限、库路径越界或仓库策略拒绝 | `42704` / `42501` |
+| 未预期服务端错误或数据损坏 | `XX000`、`XX001` |
+
+| 来源 | SQLSTATE 或表现 |
+| --- | --- |
+| 语句解析 | `42601`；扩展语句的文本由语句解析器给出 |
+| 对象解析与计划 | `3D000`、`3F000`、`42P01`、`42P07`、`42703`、`42704`、`42883`、`42804` |
+| 约束 | `23000`、`23502`、`23503`、`23505`、`23514`；当前写入实测见“约束错误实测” |
+| 事务与并发 | `25xxx`、`40001`、`55P02` |
+| 执行与资源 | `0A000`、`57014`、`53200`、`54000`、`58000`、`58030`、`58P01`、`XX000`、`XX001` |
+| 连接与认证 | `08P01`、`08006`、`28000`、`28P01`、`53300` |
+| 启动期配置错误 | 无 SQLSTATE；stderr 输出，退出码 2（配置）或 1（启动失败） |
+
+| SQLSTATE 类别 | 先查什么 | 定位建议 |
+| --- | --- | --- |
+| 42 / 3D / 3F | 对象名、catalog 与 schema | 对照语句页与 system catalog 核对语法、对象与状态 |
+| 22 / 23 / 58 | 类型、约束与存储 | 查写入数据、转换值与存储路径 |
+| 25 / 40 | 事务状态与并发 | 先回滚失败事务；并发冲突重放整个事务 |
+| 0A / 42601 | 能力与语法 | 换写法或改语句 |
+| 08 / 28 | 连接与认证 | 核对连接、认证与凭据 |
+| 57 / 53 | 取消与资源 | 检查客户端取消、连接池与资源上限 |
+
+按 SQLSTATE 分支的客户端动作：
+
+| SQLSTATE | 客户端动作 |
+| --- | --- |
+| `0A000` | 改写语句或降低依赖，不重试 |
+| `23505` | 处理冲突数据或声明 `ON CONFLICT`；当前严格唯一缺 `ON CONFLICT` 实测为 `0A000` |
+| `25006` | 换可写 catalog，重试没有意义 |
+| `25P01`、`25P02` | 改为显式事务或先回滚；`25P01` 只是警告，可忽略但不要视为事务已提交 |
+| `40001` | 退避后重试整个事务 |
+| `3D000`、`3F000`、`42P01`、`42P07` | 核对对象名、catalog、schema 与生命周期状态 |
+| `42601` | 对照语句页修语法 |
+| `55000` | 先读 `pg_relations.state` 再决定恢复或清理 |
+| `55P02` | 改配置文件并重启，不接受客户端修改 |
+| `57014` | 缩小范围、检查客户端取消或超时设置；确认幂等后再重试 |
+| `58030`、`58P01` | 查服务端路径、endpoint、权限与凭据 |
+| `53xxx` | 查连接池、连接上限与内存配置 |
+
+处理与分支顺序：
+
+1. 先看类别：`0A` 不支持、`25` 事务状态、`42` 语法与对象、`53` 资源、`57` 中断、`58` 系统错误。
+2. `0A000` 与 `42P01` 是写法或对象问题，改语句或先建对象，不要重试。
+3. `25006` 是只读边界，换可写 catalog；重试没有意义。
+4. `40001` 与 `57014` 是瞬时问题，按退避重试并设上限；`57014` 重试前确认幂等，避免重复写入。
+5. `58030` 与 `53` 类先查存储、网络与连接数，再决定是否重试。
+6. 对象问题先查 system catalog 的对象是否存在、`state` 是否允许当前操作；事务问题先看会话状态；资源问题看连接数、超时与维护状态；存储问题看服务端路径、endpoint 与凭据。
+7. 处理完记录 SQLSTATE、语句、前置对象与目标对象状态；同一 SQLSTATE 反复出现时按问题跟踪，不逐次现场处理。
+
+## 消息文本与 SQLSTATE 的差别
+
+客户端只按 SQLSTATE 分支，但把两者放在一起看能帮助定位。下表是验证实例上同一批错误在 psql 默认输出里的消息文本；文本随版本调整，仅用于说明，不作为匹配依据。
+
+| SQLSTATE | 触发示例 | 默认输出中的消息文本（节选） |
+| --- | --- | --- |
+| `42P01` | 查询不存在的表 | `Table with name ... does not exist!`，可能附 `Did you mean` 建议 |
+| `42703` | 选择不存在的列 | `Referenced column "..." not found in FROM clause` |
+| `42883` | 调用不存在的函数 | `Scalar Function with name ... does not exist` |
+| `42704` | 设置未知参数 | `unrecognized configuration parameter "..."` |
+| `42601` | 拼错关键字 | `syntax error at or near "..."` |
+| `0A000` | 事务内建库、维护语句在事务里、改名 schema | `catalog DDL does not support explicit transactions yet` 或 `not yet supported` |
+| `25006` | 向只读 catalog 建表 | `the catalog is attached read only` |
+| `55P02` | 会话里改部署级设置 | `parameter "..." cannot be changed` |
+| `22003` | 数值转为过窄的整数类型 | `value is out of range for the destination type` |
+| `22P02` | 文本转为目标类型失败 | `Could not convert string ... to ...` |
+| `42P06` | 同名 live schema 再 `CREATE SCHEMA` | `Schema with name "..." already exists!` |
+| `42P07` | 同名 tombstone 再 `CREATE SCHEMA` | `schema "..." already exists: DROP SCHEMA left a tombstone ...` |
+| `22P04` | `FORMAT binary` 读到文本文件 | `COPY file signature not recognized` |
+| `42501` | 默认策略下登记扩展仓库 | `Adding extension repositories is not enabled: set allow_extension_repositories='allowed' to opt in` |
+| `54000` | 1025 层链式 `::numeric` | `bare numeric cast nesting exceeds the compatibility limit` |
+| `42P05` | 扩展查询重复 Parse 同名语句 | `prepared statement "..." already exists` |
+| `42P03` | Sync 前重复 Bind 同名 portal | `cursor "..." already exists` |
+| `22P03` | 二进制参数内容不合法 | `incorrect binary data format in bind parameter 1` |
+| `53300` | 连接数打满 | `sorry, too many clients already` |
+
+- 同一条消息的前缀（如 `Catalog Error`、`Parser Error`、`Binder Error`）用于人读定位，不改变 SQLSTATE；同一 SQLSTATE 可能对应多种前缀。
+- 消息里的 `Did you mean`、候选函数或候选列列表是便利提示，不保证稳定，不要在脚本里解析。
+- `VERBOSITY=sqlstate` 时消息文本被整行替换为 `ERROR:  <SQLSTATE>`，这正是本页示例块的形态；`VERBOSITY=verbose` 时才在消息后追加 SQLSTATE。
+
+## 事务与连接路径的错误
+
+事务与连接路径的行为和对 SQL 语句的报错不同：有些只发 `WARNING`，有些改变状态而不失败。下面按最小脚本实测，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+先建演示表：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.err_probe;
+CREATE OR REPLACE TABLE public.err_probe (id BIGINT, label VARCHAR);
+INSERT INTO public.err_probe VALUES (1, 'first');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+对象与设置类的错误按语句顺序执行，每条语句各自产出自己的错误行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT * FROM public.err_absent;
+-- ERROR: 42P07
+CREATE TABLE public.err_probe (id BIGINT);
+-- ERROR: 42703
+SELECT id, missing_col FROM public.err_probe;
+-- ERROR: 42883
+SELECT no_such_fn(1);
+-- ERROR: 42704
+SET "no_such_setting" = 'x';
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42703
+ERROR:  42883
+ERROR:  42704
+```
+
+- `42P01` 是不存在的表；`42P07` 是建表撞上的同名对象；`42703` 是不存在的列；`42883` 是不存在的函数；`42704` 是未知设置名。
+- 五条错误互不影响，psql 继续执行后续语句；脚本里按语句顺序逐条对照。
+
+事务状态相关的错误与警告：事务内执行数据库级 DDL（`CREATE`/`DROP DATABASE`）或维护语句返回 `0A000` 并让事务进入失败状态，后续语句返回 `25P02` 直到 `ROLLBACK`；没有事务时 `COMMIT` 只给出 `WARNING:  25P01`，事务内再次 `BEGIN` 给出 `WARNING:  25001`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE err_tx_db LOCATION '/tmp/hyleon-example/err_tx_db';
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.err_absent;
+ROLLBACK;
+-- WARNING: 25P01
+COMMIT;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+BEGIN
+ERROR:  42P01
+ROLLBACK
+WARNING:  25P01
+COMMIT
+```
+
+- `BEGIN` 后执行 `CREATE DATABASE` 等数据库级 DDL 返回 `0A000`，事务随即进入失败状态，后续 `SELECT 1` 报 `25P02`；`ROLLBACK` 后恢复。表、schema、索引、列与注释 DDL 这一层不受限制，在事务里正常执行并随事务回滚；数据库级 DDL、`RESTORE`、`PURGE` 与维护语句只在自动提交下运行。
+- 事务内查询错误同样让事务失败；回滚后事务结束。
+- 没有事务时 `COMMIT` 输出 `WARNING:  25P01` 与命令标签 `COMMIT`，语句没有失败；脚本不应对 `25P01` 做重试。
+- 事务内再 `BEGIN` 输出 `WARNING:  25001`，事务保持原状态不变。
+
+- 警告类码（`25P01`、`25001`、`01000`）在 psql 里以 `WARNING:` 或 `NOTICE:` 前缀呈现，不会让脚本失败；只有 `ERROR:` 前缀的码才对应语句失败。
+- 需要区分“警告后继续”与“语句失败”的客户端，按连接握手与响应里的严重级别字段判断，不要靠解析输出行。
+
+## 约束错误实测（当前版本）
+以下输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，错误用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。结论用于当前版本的写入路径；标准 SQLSTATE 表仍保留 23502 与 23514 等条件名。每个小节各自建演示表，可单独重跑。
+约束的声明、命名与行为见[约束完整指南](/sql-language/guides/constraints/)。
+
+### 非空约束
+
+在 `analytics` 下建带 `NOT NULL` 列的表并写入一行：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.c_notnull (id BIGINT, value DOUBLE NOT NULL);
+INSERT INTO public.c_notnull VALUES (1, 1.5);
+SELECT id, value FROM public.c_notnull ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | value
+----+-------
+  1 |   1.5
+(1 row)
+```
+
+向 `NOT NULL` 列插入 NULL 返回 `58030`，被拒行不写入：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+INSERT INTO public.c_notnull VALUES (2, NULL);
+```
+
+```text
+ERROR:  58030
+```
+
+更新为 NULL 同样返回 `58030`，行不变：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+UPDATE public.c_notnull SET value = NULL WHERE id = 1;
+```
+
+```text
+ERROR:  58030
+```
+
+两次错误之后表里仍只有原来一行：
+
+```sql
+SELECT id, value FROM public.c_notnull ORDER BY id;
+```
+
+```text
+ id | value
+----+-------
+  1 |   1.5
+(1 row)
+```
+
+### CHECK 约束
+
+`CHECK` 约束在写入与更新时均未拦截，负值成功写入；需要约束时在应用层校验：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.c_check (id BIGINT, value DOUBLE CHECK (value > 0));
+INSERT INTO public.c_check VALUES (1, 1.5);
+INSERT INTO public.c_check VALUES (2, -1);
+UPDATE public.c_check SET value = -5 WHERE id = 1;
+SELECT id, value FROM public.c_check ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ id | value
+----+-------
+  1 |    -5
+  2 |    -1
+(2 rows)
+```
+
+- 向 `NOT NULL` 列插入或更新 NULL 都返回 `58030`；被拒行不变。
+- `CHECK` 约束写入与更新均未拦截，负值成功写入；需要约束时在应用层校验。
+- 客户端按实际返回的 `58030` 分支；标准条件名 `23502` / `23514` 仍是参考表中的分类名。
+
+### 普通模式的主键
+
+普通模式写入主键重复的行：后写入的值覆盖先写入的值，查询只返回一行。没有主键约束的表重复行会追加成两行：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.c_pk (id BIGINT PRIMARY KEY, value DOUBLE);
+INSERT INTO public.c_pk VALUES (1, 1.5);
+INSERT INTO public.c_pk VALUES (1, 2.5);
+SELECT id, value FROM public.c_pk ORDER BY id, value;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | value
+----+-------
+  1 |   2.5
+(1 row)
+```
+
+没有主键或唯一约束的表不做去重：
+
+```sql
+CREATE OR REPLACE TABLE public.c_nopk (id BIGINT, value DOUBLE);
+INSERT INTO public.c_nopk VALUES (1, 1.5);
+INSERT INTO public.c_nopk VALUES (1, 2.5);
+SELECT id, value FROM public.c_nopk ORDER BY id, value;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | value
+----+-------
+  1 |   1.5
+  1 |   2.5
+(2 rows)
+```
+
+只声明 `UNIQUE` 的表同样不去重：第二次写入与已有行同值的 `code` 行照常追加，`code` 列出现两行 `a`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.c_uq (id BIGINT, code VARCHAR UNIQUE);
+INSERT INTO public.c_uq VALUES (1, 'a');
+INSERT INTO public.c_uq VALUES (2, 'a');
+SELECT id, code FROM public.c_uq ORDER BY id;
+```
+
+```text
+SET
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code
+----+------
+  1 | a
+  2 | a
+(2 rows)
+```
+
+- 只有主键表按主键覆盖；只声明 `UNIQUE` 或没有约束的表普通写入不去重，重复行追加。
+- 声明 `UNIQUE` 与声明主键一样会发出 `NOTICE: 01000`。
+- 需要唯一性报错时用 `ON CONFLICT` 或严格唯一模式，不要依赖 `UNIQUE` 约束的普通写入。
+
+### 严格唯一模式
+
+`SET hyleon_strict_unique = true` 后，带主键或唯一约束的表写入时必须声明冲突处理。先建表、写入一行并开启严格模式：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.c_pk4 (id BIGINT PRIMARY KEY, value DOUBLE);
+INSERT INTO public.c_pk4 VALUES (1, 1.5);
+SET hyleon_strict_unique = true;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+```
+
+未声明 `ON CONFLICT` 的重复主键写入返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+INSERT INTO public.c_pk4 VALUES (1, 2.5);
+```
+
+```text
+ERROR:  0A000
+```
+
+关闭严格模式，后续示例恢复默认写入：
+
+```sql
+SET hyleon_strict_unique = false;
+```
+
+```text
+SET
+```
+
+带 `ON CONFLICT (id) DO NOTHING` 时跳过冲突行，不追加：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE TABLE public.c_pk2 (id BIGINT PRIMARY KEY, value DOUBLE);
+INSERT INTO public.c_pk2 VALUES (1, 1.5);
+SET hyleon_strict_unique = true;
+INSERT INTO public.c_pk2 VALUES (1, 2.5) ON CONFLICT (id) DO NOTHING;
+SELECT id, value FROM public.c_pk2 ORDER BY id, value;
+SET hyleon_strict_unique = false;
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | value
+----+-------
+  1 |   1.5
+(1 row)
+
+SET
+```
+
+带 `ON CONFLICT (id) DO UPDATE` 时更新冲突行：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE TABLE public.c_pk3 (id BIGINT PRIMARY KEY, value DOUBLE);
+INSERT INTO public.c_pk3 VALUES (1, 1.5);
+SET hyleon_strict_unique = true;
+INSERT INTO public.c_pk3 VALUES (1, 2.5) ON CONFLICT (id) DO UPDATE SET value = excluded.value;
+SELECT id, value FROM public.c_pk3 ORDER BY id, value;
+SET hyleon_strict_unique = false;
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | value
+----+-------
+  1 |   2.5
+(1 row)
+
+SET
+```
+
+`CREATE UNIQUE INDEX` 不支持，返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+CREATE UNIQUE INDEX c_pk_unique_idx ON public.c_pk (id);
+```
+
+```text
+ERROR:  0A000
+```
+
+| 场景 | 实测结果 | 客户端处理 |
+| --- | --- | --- |
+| 普通模式重复主键 | 后写入的值覆盖先写入的值，查询一行 | 不依赖主键去重，应用层或 ON CONFLICT |
+| 没有主键或唯一约束 | 重复行追加，查询两行 | 应用层去重或声明约束 |
+| 只有 UNIQUE 约束 | 重复行追加，查询两行 | 应用层去重或用 `ON CONFLICT` |
+| 声明主键 | 发出 `NOTICE: 01000` | 只保留 SQLSTATE，不解析消息文本 |
+| 严格模式缺 ON CONFLICT | `0A000`，数据不变 | 声明 ON CONFLICT 或关闭严格模式 |
+| 严格模式 ON CONFLICT DO NOTHING | Count 0，不追加 | 幂等写入 |
+| 严格模式 ON CONFLICT DO UPDATE | Count 1，值更新为新值 | 按主键更新 |
+| CREATE UNIQUE INDEX | `0A000` | 用 ON CONFLICT 或应用去重 |
+| NOT NULL 插入/更新 NULL | `58030` | 校列值并补齐数据 |
+| CHECK 不满足 | 未拦截，写入成功 | 应用层校验 |
+
+约束实测说明：`23505` 是标准唯一冲突码；带主键的表普通模式写入重复主键时以最后写入的值为准，只声明 UNIQUE 的表普通写入不去重、重复行追加，严格唯一模式缺少 `ON CONFLICT` 实测报 `0A000`。
+
+## 错误输出实测
+
+同一场景在 `VERBOSITY=sqlstate` 下只保留 SQLSTATE（验证实例实际执行，去掉行尾空格）：
+
+```text
+ERROR:  42P01
+```
+
+默认 VERBOSITY 与 `VERBOSITY=verbose` 还会显示消息文本与位置提示；verbose 在错误行中追加 SQLSTATE。消息文本可能随版本调整，文档与脚本只保留 SQLSTATE，不粘贴或匹配消息原文。
+
+用 `\set VERBOSITY sqlstate` 逐组跑错误场景，只输出 SQLSTATE，便于对照类别与事务影响。先准备 `analytics` 下的表：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+```
+
+查询不存在的表返回 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT * FROM public.missing;
+```
+
+```text
+ERROR:  42P01
+```
+
+建表后再次建同名表返回 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT);
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  42P07
+```
+
+事务内出错后，后续语句返回 `25P02`，直到 `ROLLBACK`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.missing;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+```
+
+事务内执行数据库级 DDL 返回 `0A000`；表 DDL 在事务里正常执行并随事务回滚：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE err_tx_db2 LOCATION '/tmp/hyleon-example/err_tx_db2';
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- 事务内第一条错误后续语句返回 25P02，直到 `ROLLBACK`；事务内执行数据库级 DDL 返回 0A000，回滚后恢复。
+- 重名对象返回 42P07；不存在的对象返回 42P01；错误后 psql 默认继续执行后续语句。
+- 默认输出显示消息文本与位置提示；verbose 追加 SQLSTATE；sqlstate 只保留码，适合脚本与文档对照。
+
+### 解析、对象与函数类
+
+先准备演示表并写入一行，结果只包含命令标签与计数表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.errors_demo;
+CREATE OR REPLACE TABLE public.errors_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.errors_demo VALUES (1, 'first');
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+不存在的表、重名对象、缺失的列、缺失的函数与未知设置名各给一个码；每行只保留 SQLSTATE，按语句顺序对应：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT * FROM public.errors_missing;
+-- ERROR: 42P07
+CREATE TABLE public.errors_demo (id BIGINT);
+-- ERROR: 42703
+SELECT id, missing_col FROM public.errors_demo;
+-- ERROR: 42883
+SELECT no_such_fn(1);
+-- ERROR: 42704
+SET "no_such_setting" = 'x';
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42703
+ERROR:  42883
+ERROR:  42704
+```
+
+- 五类错误的区别：表按名解析不到是 `42P01`，建表撞名是 `42P07`，列不存在是 `42703`，函数不存在是 `42883`，设置名未知是 `42704`。
+- 报错后后续语句照常执行；同一脚本里可以一次看全多条错误行，位置与语句顺序一致。
+- 报错带 `-- ERROR: <SQLSTATE>` 注释的语句是预期失败项；去掉注释后语句必须成功执行。
+
+### 语法与能力类
+
+语法写错返回 `42601`；事务内建库等当前版本不实现的能力返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELEKT 1;
+-- ERROR: 0A000
+ALTER SCHEMA public RENAME TO public2;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  0A000
+```
+
+- `42601` 是语句无法解析，包括关键字拼错与语法尚不支持；`0A000` 是能解析但当前版本不实现。
+- 两者的区别在于：`42601` 改写法即可，`0A000` 需要换实现方式或等版本支持。
+- 错误类型与 SQLSTATE 的对应见“SQLSTATE 来源与推导”。
+
+### 事务状态类
+
+事务控制与事务失败状态相关的错误与警告。事务内第一条 `ERROR` 让后续语句返回 `25P02` 直到 `ROLLBACK`；没有事务时 `COMMIT` 只给 `WARNING:  25P01`，事务内再次 `BEGIN` 给 `WARNING:  25001`，两者都不让语句失败：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE errors_tx_db LOCATION '/tmp/hyleon-example/errors_tx_db';
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.errors_missing;
+ROLLBACK;
+-- WARNING: 25P01
+COMMIT;
+BEGIN;
+-- WARNING: 25001
+BEGIN;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+BEGIN
+ERROR:  42P01
+ROLLBACK
+WARNING:  25P01
+COMMIT
+BEGIN
+WARNING:  25001
+BEGIN
+ROLLBACK
+```
+
+- `0A000` 后事务进入失败状态，`SELECT 1` 返回 `25P02`；`ROLLBACK` 后恢复。
+- 事务外 `COMMIT` 输出 `WARNING:  25P01`；事务内重新 `BEGIN` 输出 `WARNING:  25001`，原事务保持。
+- 警告类码用 `WARNING:` 前缀呈现，脚本不因此失败；只有 `ERROR:` 前缀对应语句失败。
+
+### 数据、序列与只读类
+
+数值越界 `22003`、日期字段溢出 `22008`、文本转换失败 `22P02`、序列到达上限 `2200H`、只读 catalog 拒绝写入 `25006`、部署级设置不可改 `55P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22003
+SELECT 999999999999999999999999::BIGINT;
+-- ERROR: 22008
+SELECT DATE '2026-02-30';
+-- ERROR: 22P02
+SELECT 'x'::INTEGER;
+-- ERROR: 55P02
+SET server_version = '17.0';
+```
+
+```text
+SET
+ERROR:  22003
+ERROR:  22008
+ERROR:  22P02
+ERROR:  55P02
+```
+
+先建一个 `MAXVALUE 2` 的序列并取一次号，再取第二次触发上限：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.errors_seq;
+CREATE SEQUENCE public.errors_seq MINVALUE 1 MAXVALUE 2 START 2;
+SELECT nextval('public.errors_seq');
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ nextval('public.errors_seq')
+------------------------------
+                            2
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 2200H
+SELECT nextval('public.errors_seq');
+```
+
+```text
+ERROR:  2200H
+```
+
+只读 catalog 的写入被拒绝，返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.errors_ro (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `22003` 是值超出目标类型的表示范围；`22008` 是日期字段非法；`22P02` 是文本无法解析为目标类型。
+- 序列 `MAXVALUE 2` 时第二次 `nextval` 返回 `2200H`；`setval` 越界也落在 `22003`。
+- 只读 catalog 的 DDL 与 DML 都返回 `25006`；部署级设置改不动返回 `55P02`，数值与序列状态照常输出命令标签与结果表。
+
+### 消息文本与 SQLSTATE 对照
+
+同一批错误在默认 psql 输出里带消息文本与位置提示，脚本应只取 SQLSTATE：
+
+```bash
+psql -X -P pager=off "host=127.0.0.1 port=5432 user=hyleon dbname=hyleon" <<'SQL'
+SELECT * FROM public.no_such_table;
+SQL
+```
+
+```text
+ERROR:  Catalog Error: Table with name no_such_table does not exist!
+Did you mean "c1"?
+
+LINE 1: SELECT * FROM public.no_such_table
+                      ^^^^^^^^^^^^^^^^^^^^
+```
+
+- 表格里的 SQLSTATE 与消息文本对照见“消息文本与 SQLSTATE 的差别”一节；消息不保证稳定，不要把 `Did you mean`、候选列与位置提示写进匹配逻辑。上面的输出按验证实例照录，`Did you mean` 的那一行随实例上已有的对象变化，自己执行时以实际输出为准。
+- 需要稳定错误码时统一用 `\set VERBOSITY sqlstate`；`VERBOSITY=verbose` 在消息后追加 SQLSTATE，`VERBOSITY=default` 只有消息。
+- 客户端不解析文本：读取错误响应里的 SQLSTATE 字段，按类别分支；需要给人看的诊断时再记录默认输出里的消息文本与版本。
+
+### 对象重名与 schema 错误实测
+
+同名对象撞名与 schema 生命周期错误在消息模式上各有分支：`Schema with name ... already exists` 归 schema 重名 `42P06`，其它 `already exists` 归 `42P07`，`DROP SCHEMA` 撞上已 `dropped` 的 schema 与不存在的 schema 都归 `3F000`。下面在 `analytics` 库上把四个分支按执行顺序跑一遍（一次 `\set VERBOSITY sqlstate` 捕获连续多句）：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+-- ERROR: 42P06
+CREATE SCHEMA app;
+-- ERROR: 42P06
+RESTORE SCHEMA app;
+DROP SCHEMA app;
+-- ERROR: 42P07
+CREATE SCHEMA app;
+-- ERROR: 3F000
+DROP SCHEMA app;
+PURGE SCHEMA app;
+CREATE SCHEMA app;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+ERROR:  42P06
+ERROR:  42P06
+DROP SCHEMA
+ERROR:  42P07
+ERROR:  3F000
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+```
+
+- `CREATE SCHEMA app` 撞上 `live` 的 `app` 报 `42P06`：消息 `Schema with name ... already exists` 命中 schema 重名分支，不落到 `42P07` 的兜底。
+- 对 live schema 执行 `RESTORE SCHEMA app` 同码 `42P06`；schema 已存在于 live 状态时 `RESTORE` 与重名走同一分支。
+- `DROP SCHEMA app` 之后名字留在 tombstone 里，同名 `CREATE SCHEMA` 报 `42P07`；`PURGE SCHEMA app` 释放名字，再建同名 schema 返回命令标签 `CREATE SCHEMA`。
+- 对已经 `dropped` 的 schema 再 `DROP SCHEMA` 报 `3F000`，按 schema 不存在处理；`DROP SCHEMA app_nosuch` 与 `PURGE SCHEMA app_nosuch` 同码 `3F000`。
+- `DROP SCHEMA ... CASCADE`、`ALTER SCHEMA ... RENAME TO` 等未实现写法返回 `0A000`，不是 SQLSTATE 对象类错误；完整分支见 [schema 生命周期指南](/sql-language/guides/schema-lifecycle/) 与 [schema 与对象组织指南](/sql-language/guides/schemas-and-objects/)。
+
+## 协议、资源与连接路径实测
+
+参考表的前几节覆盖解析、绑定、对象与约束路径；下面这组码来自 COPY 解码、外接文件路径与扩展仓库策略、数值改写上限、客户端取消、扩展查询协议、认证与连接准入。每个小节都给出在隔离验证实例上执行过的最小语句或最小操作及其输出，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。`实测` 列标“已复现”的码都能在这里找到触发方式。
+
+### COPY 二进制解码：22P04
+
+`COPY ... WITH (FORMAT binary)` 读取内容不是二进制 COPY 格式的文件时返回 `22P04`，文件本身必须能被服务端读到；先准备一个内容为普通文本的文件 `/tmp/hyleon-example/bad.bin`，再建表并执行 COPY：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PURGE TABLE IF EXISTS public.copy_bad;
+CREATE TABLE public.copy_bad (id BIGINT);
+-- ERROR: 22P04
+COPY public.copy_bad FROM '/tmp/hyleon-example/bad.bin' WITH (FORMAT binary);
+DROP TABLE public.copy_bad;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  22P04
+DROP TABLE
+```
+
+- `22P04` 是 COPY 解析阶段的格式错误：文件开头不是二进制 COPY 头，直接判为文件内容与声明格式不符；表结构不匹配与 CSV 字段解析错误归 `22P02`。
+- 源文件不存在时 `FORMAT csv` 返回 `58030`、`FORMAT binary` 返回 `58P01`；`COPY TO` 目标父目录不存在返回 `58P01`。文件可读但内容与 `FORMAT` 不符时 `FORMAT binary` 报 `22P04`、`FORMAT csv` 报 `22P02`。先核对 `FORMAT` 与文件内容，再核对路径。
+- 失败的 COPY 不会留下半截行；`DROP TABLE public.copy_bad` 照常执行，重跑前先用 `PURGE TABLE IF EXISTS` 清掉同名 tombstone。
+
+### 函数库路径与扩展仓库策略：42501
+
+`42501` 有两个来源：扩展仓库策略未放行（默认 `allow_extension_repositories = undecided`），以及函数库路径越出 `dynamic_library_path`。先查当前策略值，默认是 `undecided`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SHOW allow_extension_repositories;
+```
+
+```text
+SET
+ allow_extension_repositories
+------------------------------
+ undecided
+(1 row)
+```
+
+默认策略下登记仓库直接返回 `42501`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 42501
+CREATE EXTENSION REPOSITORY doc_repo WITH PREFIX '/tmp/hyleon-example/extensions';
+```
+
+```text
+SET
+ERROR:  42501
+```
+
+- `allow_extension_repositories` 默认 `undecided`，此时登记仓库直接返回 `42501`；放行策略由部署配置决定，改配置并重启后再登记。
+- 函数库路径越界同样返回 `42501`，但先要看路径本身是不是函数库文件：路径不是函数库后缀的文件（例如 `/etc/hosts`）先返回 `22P02`，只有以函数库后缀结尾、又越出 `dynamic_library_path` 的路径才返回 `42501`。
+- 排查先 `SHOW allow_extension_repositories` 与 `SHOW hyleon_dynamic_library_path`，确认是策略问题还是路径问题；详情见[扩展与函数库](/administration/extensions/)与 [CREATE FUNCTION](/sql-language/functions-and-operators/udf/create-function/)。
+
+### 数值改写嵌套上限：54000
+
+`54000` 是程序上限一类，其中数值类型改写的嵌套上限是 1024 层：链式 `::numeric` 转换在改写阶段逐层展开并计数，超过 1024 层时直接返回 `54000`。把语句写进脚本文件再执行（脚本里 `\set VERBOSITY sqlstate` 只保留 SQLSTATE，去掉 `psql:<file>:<line>:` 前缀后只剩一行错误）：
+
+```bash
+cat > /tmp/hyleon-example/cast-nesting.sql <<'SQL'
+\set VERBOSITY sqlstate
+SELECT '1'::numeric::numeric; -- 实际重复 1025 次 ::numeric
+SQL
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -f /tmp/hyleon-example/cast-nesting.sql
+```
+
+```text
+psql: ERROR:  54000
+```
+
+- 实测 1025 层链式 `::numeric` 返回 `54000`，消息是 `bare numeric cast nesting exceeds the compatibility limit`；嵌套较浅的链式转换正常执行（实测 495 层以内），但 500 层左右起改写后的表达式嵌套过深先被语法分析拒绝为 `42601`，只有改写计数越过 1024 层才落到 `54000`。
+- 同一类程序上限还约束协议层的参数个数与结果列数（超过 16 位计数能承载的 32767 个）与已登记的 prepared statement 数，同样返回 `54000`；这是协议计数上限，不是语句语法错误。
+- 落在两者之间的链式转换（实测 500 层与 1020 层）由语法分析先返回 `42601`：改写已把深层转换展开成嵌套调用，解析深度先到上限；只有改写计数越过 1024 层才报 `54000`。
+- 脚本里不要生成超深链式转换；需要类型转换时用 `CAST(...)` 或先 `::numeric` 再转目标类型，把转换链控制在几层内。
+
+### 客户端取消：57014
+
+`57014` 只能由客户端发起取消来触发：服务端没有语句超时运行期参数，长查询要么客户端 `Ctrl-C`，要么驱动在独立连接上发取消请求。用 `psql -f` 执行一个长查询脚本，1 秒后发 `SIGINT`：
+
+```bash
+cat > /tmp/hyleon-example/cancel.sql <<'SQL'
+\set VERBOSITY sqlstate
+SELECT count(DISTINCT md5(i::VARCHAR)) FROM range(30000000) t(i);
+SELECT 1 AS still_alive;
+SQL
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -f /tmp/hyleon-example/cancel.sql > /tmp/cancel-doc.out 2>&1 &
+PID=$!
+sleep 1
+kill -INT "$PID"
+wait "$PID"
+```
+
+```text
+Cancel request sent
+psql: ERROR:  57014
+```
+
+- psql 打印 `Cancel request sent`，随后输出 `psql: ERROR:  57014`，以退出码 3 结束脚本；脚本里 `SELECT 1 AS still_alive` 之后的语句不再执行。
+- 取消不结束会话，连接仍然可用；重试前确认语句幂等或改用可重跑的查询。完整的取消请求流程见[连接协议](/clients/wire-protocol/)的“取消请求”一节与[连接与认证探针](/administration/troubleshooting-errors/)。
+- 认证失败（`28P01`、`28000`）与连接数超限（`53300`）发生在握手阶段，psql 打印 `FATAL:` 行并以退出码 2 结束，不经过语句错误路径；它们的触发方式与输出见下文“认证与连接准入”。
+
+### 扩展查询协议：42P05、42P03、22P03
+
+三个码只由扩展查询协议的报文顺序触发，psql 脚本走简单查询不会遇到：
+
+| SQLSTATE | 触发条件 | 协议响应字段 |
+| --- | --- | --- |
+| `42P05` | 同名 prepared statement 的 Parse 报文再次发送 | `C42P05`，消息 `prepared statement "..." already exists` |
+| `42P03` | 同一个 portal 名在 Sync 之前被 Bind 两次 | `C42P03`，消息 `cursor "..." already exists` |
+| `22P03` | Bind 的二进制格式参数内容不合法（如 `DATE` 传 4 个零字节） | `C22P03`，消息 `incorrect binary data format in bind parameter N` |
+| `08P01` | Bind 的参数个数与占位符个数不一致，或二进制参数长度不足 | `C08P01`，消息含 `insufficient data left in message` 或绑定数量校验 |
+
+- 每个 ErrorResponse 的 `C` 字段就是 SQLSTATE；上面四个码的实测都发生在扩展查询的 Parse 或 Bind 阶段，按字段读取而不是解析消息。
+- psql 的 `\bind` 元命令每次发送匿名语句与匿名 portal，不会撞上同名 prepared statement 或同名 portal；要复现 `42P05` 与 `42P03`，客户端要按扩展查询协议复用命名语句或命名 portal（驱动侧通常用命名语句做 prepared statement 缓存）。
+- 绑定错误之后同一会话仍可继续使用；驱动把该错误按 SQLSTATE 分类处理，不重发同一条已失败的 Bind 报文。
+- 报文顺序、字段与错误响应格式见[连接协议](/clients/wire-protocol/)的“扩展查询与参数绑定”与“错误字段”。
+
+实测用的最小扩展查询报文序列（每条以 `Sync` 收尾，粗体项是触发码的那条消息）：
+
+| SQLSTATE | 报文序列 | 响应 |
+| --- | --- | --- |
+| `42P05` | Parse(Named `s1`) → Sync；**Parse(Named `s1`)** → Sync | ErrorResponse `C42P05`，随后 ReadyForQuery |
+| `42P03` | Parse(Named `s1`) → Sync；Bind(portal `p1`, stmt `s1`) → **Bind(portal `p1`, stmt `s1`)** → Sync | ErrorResponse `C42P03`，随后 ReadyForQuery |
+| `22P03` | Parse(`SELECT $1::DATE`) → Sync；Bind(二进制参数 `'\x00000000'`) → Execute → Sync | ErrorResponse `C22P03`，随后 ReadyForQuery |
+| `08P01` | Parse(`SELECT $1::BIGINT`) → Sync；Bind(二进制参数 3 字节) → Execute → Sync | ErrorResponse `C08P01`，消息 `insufficient data left in message` |
+
+- 每条失败报文之后会话都回到 ReadyForQuery，可以继续发下一轮；驱动按顺序读到 ErrorResponse 的 `C` 字段做分支，不允许把 `08P01` 与 `22P03` 混为一类（前者是长度或数量不符，后者是内容不合法）。
+
+### 认证与连接准入：28000、28P01、53300
+
+这三类错误发生在握手阶段，psql 在 stderr 打印 `FATAL:` 行并退出；SQLSTATE 在协议的 ErrorResponse `C` 字段里，`\set VERBOSITY sqlstate` 影响不到握手阶段。密码认证方式（`method = "password"`）下，用错误口令与不存在的账号连接：
+
+```bash
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'SELECT 1'
+# 口令错误时输出：FATAL:  password authentication failed for user "hyleon"（C 字段 28P01）
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U ghost -d hyleon -c 'SELECT 1'
+# 账号不存在时输出：FATAL:  role "ghost" does not exist（C 字段 28000）
+```
+
+```text
+psql: error: connection to server at "127.0.0.1", port <port> failed: FATAL:  password authentication failed for user "hyleon"
+psql: error: connection to server at "127.0.0.1", port <port> failed: FATAL:  role "ghost" does not exist
+```
+
+- 账号不存在在口令交换之前就被拒绝（`28000` 与 `28P01` 的先后顺序与认证阶段一致）；`trust` 认证不校验口令，只可能返回账号不存在或库不存在。认证方式见[安全](/administration/security/)。
+- 连接数达到 `max_connections` 时新连接收到 `FATAL:  sorry, too many clients already`，ErrorResponse 的 `C` 字段是 `53300`；`max_connections = 2` 的实例上开满两条连接后，第三条连接即触发。
+- 这三类都按 `FATAL` 行与退出码 2 分类，不进入提示符；脚本按退出码判断连接是否成功，不解析 `FATAL` 文本。探针命令与输出字样见[连接与认证探针](/administration/troubleshooting-errors/)。
+
+### 其余未复现码的边界
+
+参考表中仍标“未复现”的码在当前版本的源码里没有独立的抛出路径，或用最小语句无法稳定触发；它们保留在表里作为标准分类名，实际场景落到相邻的实测码：
+
+| SQLSTATE | 当前版本实测替代或说明 |
+| --- | --- |
+| `08006` | 连接中断走 `FATAL` 与断连处理；进程内没有返回 `08006` 的语句路径 |
+| `22001` | `VARCHAR(n)` 长度未强制，超长文本照常写入，不报本码 |
+| `23000`、`23502`、`23503`、`23505`、`23514` | 约束未强制时写入照常成功，`NOT NULL` 违反落 `58030`，严格唯一模式缺 `ON CONFLICT` 落 `0A000`；见“约束错误实测” |
+| `42710` | 对象重名按对象类型落 `42P06`、`42P07`、`42P04`；没有走到通用兜底的语句 |
+| `42P18` | 简单查询里未推断类型的参数先落 `22P02`；扩展查询与绑定阶段的参数类型推断未复现到本码 |
+| `53200` | 内存上限相关的服务端错误由部署与版本决定，最小语句无法触发 |
+| `55006` | 当前版本没有返回该码的语句路径 |
+| `58000`、`XX000`、`XX001` | 内部异常兜底；正常实例上不可构造，出现时记录复现并保留现场 |
+
+- 表的 `实测` 列口径：在隔离验证实例上按最小语句或最小操作稳定复现过为“已复现”，其余标“未复现”，触发条件来自语句页与错误处理页的说明。
+- 标“未复现”不等于该码不会出现：版本升级或部署差异可能让它们进入某条路径；收到未知于本页的码时先查 `SELECT version();`，再按类别处理。
+
+## 错误处理检查表
+
+| 情况 | 先做什么 | 不要做什么 |
+| --- | --- | --- |
+| 语法或对象错误 | 对照语句页与 system catalog | 盲目重试同一语句 |
+| 只读边界 `25006` | 换可写 catalog 或改部署配置 | 重试或绕过只读 |
+| 事务失败 `25P02` | 先回滚再决定后续 | 在失败事务里继续执行 |
+| 事务警告 `25P01`/`25001` | 核对脚本是否多写了 `COMMIT` 或 `BEGIN` | 当成事务已提交或已重启 |
+| 未实现能力 `0A000` | 改写语句或确认版本支持 | 在事务里反复尝试 DDL |
+| 并发冲突 `40001` | 重读对象状态后整事务重试 | 只重试单条写入 |
+| 取消 `57014` | 缩小范围或检查客户端取消设置 | 假定服务端有语句超时参数 |
+| 资源不足 `53` 类 | 查连接数、内存与维护状态 | 直接提高连接上限 |
+| 存储错误 `58030`/`58P01` | 查路径、endpoint、权限与凭据 | 反复重试写入 |
+| 服务端错误 `XX000`/`XX001` | 记录复现并保留现场 | 继续写入或覆盖数据 |
+| 握手失败 `28000`/`28P01`/`53300` | 核对账号、口令、连接池与上限，按退出码 2 分类 | 解析 `FATAL` 文本当语句错误重试 |
+| 扩展查询 `42P05`/`42P03`/`22P03`/`08P01` | 按 ErrorResponse 的 `C` 字段分类，检查报文顺序与参数格式 | 把报文顺序错误当语法错误改 SQL |
+| 配置错误 | 看退出码与 stderr 的阶段信息 | 期望返回 SQLSTATE |
+
+- 先读 SQLSTATE 类别，再查对象与会话状态；对象问题先查 `pg_relations.state`。
+- 需要复现时记录语句、前置对象与执行顺序，不要把完整凭据写进记录；同一 SQLSTATE 反复出现时按问题跟踪，处理完更新看板与告警规则。
+- 重试必须幂等并设上限；客户端按 SQLSTATE 分支，不匹配消息文本；升级后重跑关键错误场景，确认 SQLSTATE 行为未漂移。
+- 需要人工查看消息时用 psql 默认或 verbose 输出，并记录版本与 SQLSTATE；`\set VERBOSITY sqlstate` 只显示 SQLSTATE。
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 时间与实例 | 发生时间、实例与版本 |
+| SQLSTATE | 五位码与稳定触发条件 |
+| 触发语句 | 脱敏后的语句文本 |
+| 前置对象与状态 | 对象名、catalog、schema 与 `pg_relations.state` |
+| 事务与会话状态 | 是否在事务中、是否只读、会话设置 |
+| 处理动作 | 重试、回滚、改配置或回退 |
+| 结果 | 恢复时间、残留影响与后续动作 |
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么库或 schema 不存在常返回 `42P01` 而不是 `3D000`/`3F000` | catalog 错误默认归到未定义对象；只有消息命中更细的模式才细分，见“SQLSTATE 来源与推导” |
+| `23505` 怎么没出现 | 普通写入主键重复按主键覆盖、UNIQUE 不去重；严格唯一模式缺 `ON CONFLICT` 报 `0A000`；要查到 `23505` 需要触发真正的约束冲突路径 |
+| NOT NULL 违反为什么是 `58030` | 当前写入路径实测返回 `58030`；标准码 `23502` 仍留在参考表中作分类名 |
+| CHECK 违反为什么没报错 | 当前写入路径未拦截 CHECK 约束，写入成功；需要应用层校验 |
+| 事务里第一条错误后为什么全是 `25P02` | 事务进入失败状态，须先 `ROLLBACK` 再执行后续语句 |
+| 为什么 `COMMIT` 没报错却给了 `25P01` | 没有活动事务时 `COMMIT`/`ROLLBACK` 只发警告与命令标签，不失败 |
+| 客户端能否只解析输出里的 SQLSTATE | 不要解析文本；读取协议里的错误响应字段，或脚本里用 `\set VERBOSITY sqlstate` 只取码 |
+| 怎么确认某个码是当前版本的行为 | 用本页的最小语句在验证实例复现；`实测` 列标出本页是否复现过 |
+| 为什么 psql 里复现不出 `42P05`/`42P03`/`22P03`/`54000` | `42P05`、`42P03`、`22P03` 只由扩展查询协议的 Parse/Bind 报文顺序触发，psql 的 `\bind` 用匿名语句与匿名 portal 不会撞名；`54000` 需要 1025 层以上链式 `::numeric`，见“数值改写嵌套上限” |
+| 为什么 `53300`/`28000`/`28P01` 看不到 `ERROR:  <SQLSTATE>` | 它们发生在握手阶段，psql 打印 `FATAL:` 行并以退出码 2 结束；SQLSTATE 在协议 ErrorResponse 的 `C` 字段里，见“认证与连接准入” |
+
+## 相关
+
+- 客户端处理策略与重试决策：[错误处理](/clients/error-handling/)。
+- 语句错误分支见各语句页的“限制与错误”一节。
+- 设置名与只读设置见[配置索引](/appendixes/config-index/)。
+- 关键字规则见[关键字](/appendixes/keywords/)。
+- 事务与回滚行为见[事务](/sql-language/guides/transactions/)。
+- 排查入口与 SQLSTATE 速查：[速查](/appendixes/quick-reference/)。
+- 连接握手、取消请求与错误响应字段：[连接协议](/clients/wire-protocol/)。
+- 连接与认证探针实测：[常见错误排查](/administration/troubleshooting-errors/)。

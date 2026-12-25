@@ -1,0 +1,594 @@
+---
+title: Lambda 表达式与高阶列表函数实测
+description: 快速开始：用 lambda 表达式配合 list_transform、list_filter、list_reduce 等高阶列表函数处理数组——单参数与下标参数、链式调用、嵌套 lambda、与列和聚合组合、NULL 与空列表、箭头写法与 lambda_syntax 设置、以及错误分支与 SQLSTATE，全部给出 psql 实测输出。
+sidebar:
+  order: 78
+---
+
+## 本章范围
+
+[复合类型与日期时间](/sql-language/guides/compound-types-and-datetime/)讲 STRUCT、列表与 MAP 的构造和落表，[JSON、列表、结构与映射](/sql-language/guides/json-lists-and-structs/)讲列表的取值与展开；本页专讲把 lambda 表达式作为参数传给列表函数时的写法与行为：`lambda 参数: 表达式` 的语法、一个参数与两个参数（元素与下标）、`list_transform`、`list_filter`、`list_reduce` 三个主力函数及其别名、链式与嵌套、把行上的列表列送进 lambda、`NULL` 元素与空列表、已弃用的箭头写法与 `lambda_syntax` 设置，以及每类错误返回的 SQLSTATE。
+
+全页只用两张表：`analytics.public.events`（3 行事件，带 `tags` 文本列表列和 `scores` 整数列表列）与 `analytics.public.batches`（3 行批次，带 `values_list` 整数列表列，其中一行为空列表）。每段示例都在前面的准备块之上单独可跑。
+
+示例在 `analytics` 库的 `public` schema 下执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例先用 `\set VERBOSITY sqlstate` 只保留 `ERROR:  <SQLSTATE>`。函数签名与逐条参数见[集合函数](/sql-language/functions-and-operators/collection/)，列表取值与展开见 [JSON、列表、结构与映射](/sql-language/guides/json-lists-and-structs/)，列表列的类型见[数据类型](/tutorial/data-types/)。
+
+## 1. 准备示例库与表
+
+先建 `analytics` 库并切进去，再建 `events` 与 `batches` 两张表、写入示例行。`CREATE DATABASE` 返回单行 `ok` 结果集，`USE` 返回 `SET`，建表与写入返回命令标签或 `Count` 表：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (
+  id BIGINT,
+  label VARCHAR,
+  tags VARCHAR[],
+  scores BIGINT[]
+);
+INSERT INTO public.events VALUES
+  (1, 'alpha', ['red', 'blue'], [10, 20]),
+  (2, 'beta',  ['green'], [5]),
+  (3, 'gamma', ['red', 'green', 'blue'], [7, 12, 3]);
+CREATE OR REPLACE TABLE public.batches (
+  batch_id BIGINT,
+  values_list BIGINT[]
+);
+INSERT INTO public.batches VALUES
+  (1, [1, 2, 3]),
+  (2, [10, 20]),
+  (3, []);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+核对写入结果，排序确定：
+
+```sql
+SELECT id, label, tags, scores FROM public.events ORDER BY id;
+SELECT batch_id, values_list FROM public.batches ORDER BY batch_id;
+```
+
+```text
+ id | label |       tags       |  scores
+----+-------+------------------+----------
+  1 | alpha | {red,blue}       | {10,20}
+  2 | beta  | {green}          | {5}
+  3 | gamma | {red,green,blue} | {7,12,3}
+(3 rows)
+
+ batch_id | values_list
+----------+-------------
+        1 | {1,2,3}
+        2 | {10,20}
+        3 | {}
+(3 rows)
+```
+
+- `tags` 是 `VARCHAR[]`、`scores` 与 `values_list` 是 `BIGINT[]`；列表字面量用方括号 `[...]` 写，输出里是花括号 `{...}`。
+- `batches` 的第 3 行是空列表 `[]`，用来演示 `list_transform` 与 `list_reduce` 在空列表上的不同表现。
+
+## 2. 三个主力函数与 lambda 写法
+
+lambda 表达式写成 `lambda 参数: 表达式`，作为参数传给列表函数。`list_transform` 对每个元素套用表达式，`list_filter` 只保留表达式为真的元素，`list_reduce` 把元素从左到右两两归约成一个值；`list_reduce` 还可以带第三个初始值参数：
+
+```sql
+SELECT list_transform([1, 2, 3], lambda x: x * 2) AS doubled;
+SELECT list_filter([1, 2, 3, 4, 5, 6], lambda x: x % 2 = 0) AS evens;
+SELECT list_reduce([1, 2, 3, 4], lambda x, y: x + y) AS total;
+SELECT list_reduce([1, 2, 3, 4], lambda x, y: x + y, 100) AS total_init;
+```
+
+```text
+ doubled
+---------
+ {2,4,6}
+(1 row)
+
+  evens
+---------
+ {2,4,6}
+(1 row)
+
+ total
+-------
+    10
+(1 row)
+
+ total_init
+------------
+        110
+(1 row)
+```
+
+- `list_transform([1,2,3], lambda x: x * 2)` 得到 `{2,4,6}`，结果元素类型由表达式决定。
+- `list_filter` 的表达式必须返回布尔；`x % 2 = 0` 留下偶数 `{2,4,6}`。
+- `list_reduce` 不带初始值时以第一个元素作起点：`1 + 2 + 3 + 4 = 10`；带初始值 `100` 时从 `100` 起累加得 `110`。
+
+## 3. 下标参数：第二个 lambda 参数
+
+lambda 可以写两个参数：第一个是元素，第二个是元素在列表里的位置，**下标从 1 开始**。这在 `list_transform` 里造编号、在 `list_filter` 里按位置筛选时都要用：
+
+```sql
+SELECT list_transform(['x', 'y', 'z'], lambda s, i: i) AS positions;
+SELECT list_transform([10, 20, 30], lambda n, i: i * 100 + n) AS encoded;
+SELECT list_filter([10, 20, 30, 40], lambda n, i: i >= 2) AS from_second;
+SELECT list_filter([10, 20, 30, 40], lambda n, i: i % 2 = 0) AS even_positions;
+```
+
+```text
+ positions
+-----------
+ {1,2,3}
+(1 row)
+
+    encoded
+---------------
+ {110,220,330}
+(1 row)
+
+ from_second
+-------------
+ {20,30,40}
+(1 row)
+
+ even_positions
+----------------
+ {20,40}
+(1 row)
+```
+
+- `lambda s, i: i` 直接返回下标，得到 `{1,2,3}`，不是 `{0,1,2}`。
+- `even_positions` 按位置取偶，返回第 2、4 个元素 `{20,40}`；位置是 1 起的，别按 0 起算。
+- 只要元素、不要位置时写一个参数即可；只要位置、不要元素时声明两个参数，把不用的那个写成 `_` 占位，表达式里只用下标：
+
+```sql
+SELECT list_transform([10, 20, 30], lambda _, i: i) AS positions;
+```
+
+```text
+ positions
+-----------
+ {1,2,3}
+(1 row)
+```
+
+- 占位参数名只是普通参数名，用 `_` 是为了告诉读者它不参与表达式；两参数个数仍然是两个，写三个参数会报 `42804`。
+
+## 4. 把行上的列表列送进 lambda
+
+lambda 最常见的用途是对表里的列表列逐元素变换。`events.tags` 与 `events.scores` 是列表列，直接在 `SELECT` 里套 `list_transform`、`list_filter`、`list_reduce`：
+
+```sql
+SELECT id, list_transform(tags, lambda t: upper(t)) AS upper_tags FROM public.events ORDER BY id;
+SELECT id, list_filter(scores, lambda s: s >= 10) AS big_scores FROM public.events ORDER BY id;
+SELECT id, list_reduce(scores, lambda a, b: a + b) AS total_score FROM public.events ORDER BY id;
+SELECT batch_id, list_transform(values_list, lambda v: v * 10) AS scaled FROM public.batches ORDER BY batch_id;
+```
+
+```text
+ id |    upper_tags
+----+------------------
+  1 | {RED,BLUE}
+  2 | {GREEN}
+  3 | {RED,GREEN,BLUE}
+(3 rows)
+
+ id | big_scores
+----+------------
+  1 | {10,20}
+  2 | {}
+  3 | {12}
+(3 rows)
+
+ id | total_score
+----+-------------
+  1 |          30
+  2 |           5
+  3 |          22
+(3 rows)
+
+ batch_id |   scaled
+----------+------------
+        1 | {10,20,30}
+        2 | {100,200}
+        3 | {}
+(3 rows)
+```
+
+- `upper_tags` 把每个标签转大写；`big_scores` 只留 `>= 10` 的分数，第 2 行没有满足条件的元素，结果是空列表 `{}`，不是 `NULL`。
+- `total_score` 对每行的 `scores` 求和：`10+20=30`、`5`、`7+12+3=22`。
+- `list_transform` 在空列表 `[]` 上返回空列表 `{}`；`list_reduce` 在空列表上会报错，见第 8 节。
+
+按位置给列表编号同样可以对列做：
+
+```sql
+SELECT id, list_transform(tags, lambda t, i: i || ':' || t) AS numbered FROM public.events ORDER BY id;
+```
+
+```text
+ id |        numbered
+----+------------------------
+  1 | {1:red,2:blue}
+  2 | {1:green}
+  3 | {1:red,2:green,3:blue}
+(3 rows)
+```
+
+- `i || ':' || t` 把下标和标签拼起来；字符串与整数拼接时整数按文本处理。
+
+## 5. 链式调用与嵌套 lambda
+
+列表函数可以一层套一层：先 `list_filter` 再 `list_transform`，最后 `list_sum` 汇总；lambda 里也可以再套 lambda 处理“列表的列表”：
+
+```sql
+SELECT list_sum(list_transform(list_filter([1, 2, 3, 4, 5, 6], lambda x: x % 2 = 0), lambda x: x * 10)) AS total;
+SELECT list_transform([[1, 2], [3, 4, 5]], lambda xs: list_sum(xs)) AS sums;
+SELECT list_transform([[1, 2], [3, 4]], lambda xs: list_sum(list_transform(xs, lambda x: x * 2))) AS doubled_sums;
+```
+
+```text
+ total
+-------
+   120
+(1 row)
+
+  sums
+--------
+ {3,12}
+(1 row)
+
+ doubled_sums
+--------------
+ {6,14}
+(1 row)
+```
+
+- 内层 `list_filter` 留下 `{2,4,6}`，外层 `list_transform` 乘 10 得 `{20,40,60}`，`list_sum` 得 `120`。
+- `lambda xs: list_sum(xs)` 的元素是列表，逐个求和得 `{3,12}`；嵌套时两层 lambda 各用自己的参数名，互不冲突。
+- lambda 的结果是布尔列表时也能直接统计真值个数：
+
+```sql
+SELECT list_transform([1, 2, 3], lambda x: x > 1) AS gt1;
+SELECT list_sum(list_transform([1, 2, 3], lambda x: x > 1)) AS true_count;
+```
+
+```text
+   gt1
+---------
+ {f,t,t}
+(1 row)
+
+ true_count
+------------
+          2
+(1 row)
+```
+
+- `x > 1` 逐元素得到 `{f,t,t}`；`list_sum` 对布尔列表按真值计数得 `2`，不需要再转成整数。
+
+## 6. NULL 与空列表
+
+`NULL` 元素与空列表是两类不同情况：元素级 `NULL` 原样传给表达式（由表达式决定怎么处理），空列表上 `list_transform` 与 `list_filter` 返回空列表，而 `list_reduce` 不带初始值时报错：
+
+```sql
+SELECT list_transform([1, 2, NULL], lambda x: x + 1) AS null_elem;
+SELECT list_filter([1, 2, NULL], lambda x: x IS NOT NULL) AS non_null;
+SELECT list_transform(NULL::BIGINT[], lambda x: x * 2) AS null_list;
+SELECT list_transform([], lambda x: x * 2) AS empty_t;
+```
+
+```text
+ null_elem
+------------
+ {2,3,NULL}
+(1 row)
+
+ non_null
+----------
+ {1,2}
+(1 row)
+
+ null_list
+-----------
+
+(1 row)
+
+ empty_t
+---------
+ {}
+(1 row)
+```
+
+- `x + 1` 遇到 `NULL` 仍是 `NULL`，得到 `{2,3,NULL}`；要跳过空值用 `list_filter` 判定 `IS NOT NULL` 得 `{1,2}`。
+- 整个列表是 `NULL` 时，`list_transform` 的结果也是 `NULL`（输出为空格子），不是空列表 `{}`；两者用 `\pset null` 区分。
+- 空列表 `[]` 经 `list_transform` 仍得 `{}`。
+
+`list_reduce` 在空列表上的行为不同：不带初始值会报 `0A000`，带初始值则直接返回初始值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+SELECT list_reduce([], lambda x, y: x + y) AS empty_reduce;
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+```sql
+SELECT list_reduce([], lambda x, y: x + y, 0) AS empty_init;
+```
+
+```text
+ empty_init
+------------
+          0
+(1 row)
+```
+
+- 空列表做归约前要么显式判空、要么传初始值；对表列做 `list_reduce` 时，`batches` 第 3 行正是空列表，见第 10 节。
+
+## 7. 箭头写法与 lambda_syntax 设置
+
+旧版的单行箭头写法 `x -> 表达式` 在当前版本的默认设置下会被拒绝，报错 `42804`。会话要临时接受箭头写法时，把 `lambda_syntax` 设为 `ENABLE_SINGLE_ARROW`；恢复默认后箭头又会被拒绝：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+SELECT list_transform([1, 2, 3], x -> x * 2) AS doubled;
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+SET lambda_syntax = 'ENABLE_SINGLE_ARROW';
+SELECT list_transform([1, 2, 3], x -> x * 2) AS doubled;
+RESET lambda_syntax;
+```
+
+```text
+SET
+ doubled
+---------
+ {2,4,6}
+(1 row)
+
+RESET
+```
+
+恢复默认后再用箭头会再次报错：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+SELECT list_transform([1, 2, 3], x -> x * 2) AS doubled;
+```
+
+```text
+ERROR:  42804
+```
+
+```sql
+SHOW lambda_syntax;
+```
+
+```text
+ lambda_syntax
+---------------
+ DEFAULT
+(1 row)
+```
+
+- 默认 `lambda_syntax` 为 `DEFAULT`，此时一律用 `lambda 参数: 表达式` 写法。
+- `SET lambda_syntax = 'ENABLE_SINGLE_ARROW'` 只对当前会话生效，`RESET` 后回到 `DEFAULT`；这是会话设置，不是部署配置。
+- 混写两种写法时以当前设置为准：设为 `ENABLE_SINGLE_ARROW` 后 `lambda` 写法仍可用，但文档示例统一用 `lambda` 写法，不再用箭头。
+- 报错消息会提示改用新写法并给出临时开关的写法；不要依赖消息文本匹配，按 SQLSTATE 与设置名判断。
+
+## 8. 错误分支
+
+lambda 相关的错误分几类：参数个数超出两个、函数签名不匹配、传进来的不是列表、lambda 表达式本身写错、解析错误、以及表达式内部的运行期错误。逐条用 `\set VERBOSITY sqlstate` 看 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+SELECT list_transform([1, 2, 3], lambda x, y, z: x + y + z) AS r;
+-- ERROR: 42883
+SELECT list_transform([1, 2, 3], lambda x: x * 2, 1) AS r;
+-- ERROR: 42804
+SELECT list_transform(42, lambda x: x * 2) AS r;
+-- ERROR: 42804
+SELECT list_transform([1, 2, 3], 'x') AS r;
+-- ERROR: 42601
+SELECT list_transform([1, 2, 3], lambda: 1) AS r;
+-- ERROR: 42601
+SELECT list_transform([1, 2, 3], lambda x 1) AS r;
+-- ERROR: 22012
+SELECT list_transform([1, 2, 3], lambda x: x // 0) AS r;
+-- ERROR: 42804
+SELECT list_transform([1, 2, 3], lambda x: x + 'a') AS r;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42883
+ERROR:  42804
+ERROR:  42804
+ERROR:  42601
+ERROR:  42601
+ERROR:  22012
+ERROR:  42804
+```
+
+| SQLSTATE | 触发写法 | 处理 |
+| --- | --- | --- |
+| `42804` | lambda 写三个参数；传进来的不是列表；第二个参数是字符串；表达式里 `INTEGER + 'a'` 没有可用函数 | 最多两个参数；先确认第一参数是列表列或列表字面量；表达式里做显式类型转换 |
+| `42883` | 给 `list_transform` 传了三个参数，找不到匹配签名 | 按签名只传“列表 + lambda”两个参数；需要初始值用 `list_reduce` 带第三参数 |
+| `42601` | `lambda:` 少参数、`lambda x 1` 少冒号，解析失败 | 写成 `lambda 参数: 表达式` |
+| `22012` | 表达式里 `x // 0` 整数除零 | 用 `TRY(...)` 或先过滤掉 0；不要靠报错兜底 |
+| `0A000` | 空列表上 `list_reduce` 不带初始值 | 传初始值或先用 `list_filter` 判空跳过 |
+
+- `42804` 是这条分支里出现最多的码，覆盖参数个数、参数类型与表达式类型不匹配；按 SQLSTATE 分支时它需要结合语句上下文判断，不能只看码。
+- 整数除零是运行期错误 `22012`；普通 `x / 0` 会得到 `Infinity` 而不是报错，只有 `//` 除零才报错，见[运算符](/sql-language/guides/operators/)。
+- 语法错误出现在解析阶段，`42601`；解析失败的语句不会执行。
+
+## 9. 其他等价写法与别名
+
+`list_apply` 与 `list_transform` 等价，`filter`、`reduce` 是 `list_filter`、`list_reduce` 的别名，`array_transform` 与 `list_transform` 也等价；同一份逻辑用不同名字得到相同结果：
+
+```sql
+SELECT list_apply([1, 2, 3], lambda x: x * 3) AS applied;
+SELECT apply([1, 2, 3], lambda x: x * 3) AS applied2;
+SELECT filter([1, 2, 3, 4], lambda x: x > 2) AS filtered;
+SELECT reduce([1, 2, 3, 4], lambda x, y: x + y) AS reduced;
+SELECT array_transform([1, 2, 3], lambda x: x + 1) AS arr_t;
+```
+
+```text
+ applied
+---------
+ {3,6,9}
+(1 row)
+
+ applied2
+----------
+ {3,6,9}
+(1 row)
+
+ filtered
+----------
+ {3,4}
+(1 row)
+
+ reduced
+---------
+      10
+(1 row)
+
+  arr_t
+---------
+ {2,3,4}
+(1 row)
+```
+
+- 文档示例统一写 `list_transform`、`list_filter`、`list_reduce`；别名在函数页里列全，已有脚本可以用别名。
+- `apply`、`filter`、`reduce` 与 `list_*` 版本只是名字不同，参数与返回值一致。
+
+## 10. 组合实例：清洗标签、按行汇总、展开成行
+
+把前几节拼起来做三件事：把 `tags` 规范化成小写、去重、排序；把每行 `scores` 乘 2 后汇总求总和；用 `unnest` 把变换后的列表展开成多行再聚合：
+
+```sql
+SELECT id, list_sort(list_distinct(list_transform(tags, lambda t: lower(trim(t))))) AS normalized FROM public.events ORDER BY id;
+SELECT id, list_sum(list_transform(scores, lambda s: s * 2)) AS doubled_total FROM public.events ORDER BY id;
+SELECT sum(list_sum(list_filter(scores, lambda s: s >= 10))) AS big_total FROM public.events;
+```
+
+```text
+ id |    normalized
+----+------------------
+  1 | {blue,red}
+  2 | {green}
+  3 | {blue,green,red}
+(3 rows)
+
+ id | doubled_total
+----+---------------
+  1 |            60
+  2 |            10
+  3 |            44
+(3 rows)
+
+ big_total
+-----------
+        42
+(1 row)
+```
+
+- `normalized` 先 `trim` 再 `lower`，`list_distinct` 去重后 `list_sort` 排序；两层组合是列表函数最常见的写法。
+- `doubled_total` 是每行 `scores` 乘 2 后的总和：`60`、`10`、`44`；`big_total` 只累加每行 `>= 10` 的分数，合计 `42`。
+- lambda 只作用于列表的值，不改变行数；要变成多行得用 `unnest`：
+
+```sql
+SELECT id, unnest(list_transform(tags, lambda t: upper(t))) AS tag FROM public.events ORDER BY id, tag;
+```
+
+```text
+ id |  tag
+----+-------
+  1 | BLUE
+  1 | RED
+  2 | GREEN
+  3 | BLUE
+  3 | GREEN
+  3 | RED
+(6 rows)
+```
+
+- `unnest` 把每行的列表展开成多行，行数等于列表元素数之和；用 `ORDER BY id, tag` 固定顺序。
+- 谓词里也能配合列表函数过滤行：`list_has_any(tags, ['red'])` 返回真时保留该行。
+
+```sql
+SELECT count(*) AS events_with_red FROM public.events WHERE list_has_any(tags, ['red']);
+```
+
+```text
+ events_with_red
+-----------------
+               2
+(1 row)
+```
+
+- 第 1、3 行的 `tags` 含 `red`，所以计数是 2。
+
+## 11. 清理
+
+示例结束后删除建过的两张表：
+
+```sql
+DROP TABLE public.events;
+DROP TABLE public.batches;
+```
+
+```text
+DROP TABLE
+DROP TABLE
+```
+
+## 相关
+
+- [集合函数](/sql-language/functions-and-operators/collection/)：`list_transform`、`list_filter`、`list_reduce` 与全部列表函数的签名。
+- [JSON、列表、结构与映射](/sql-language/guides/json-lists-and-structs/)：列表构造、取值、展开与落表边界。
+- [复合类型与日期时间](/sql-language/guides/compound-types-and-datetime/)：STRUCT、列表、MAP、ENUM 的构造与落表。
+- [数据类型](/tutorial/data-types/)：定长向量与列表列的类型选择。
+- [运算符](/sql-language/guides/operators/)：`||`、`//`、`%` 等表达式的行为与优先级。
+- [函数使用](/tutorial/using-functions/)：函数查找、签名确认与调用形态。

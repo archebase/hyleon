@@ -1,0 +1,883 @@
+---
+title: SQL 执行过程
+description: 快速开始：用一套可复现的 events 表走一遍 SQL 执行过程，实测三值逻辑、聚合与分组、连接、排序去重、窗口、子查询、EXPLAIN 计划与错误分支。
+sidebar:
+  order: 40
+---
+
+## 本章范围
+
+完成[聚合与分组](/tutorial/aggregation/)、[多表连接](/tutorial/joins/)与[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)之后，用本页把 SQL 的执行过程走一遍：建一套小数据，逐条执行并对照规划器给出的计划，看过滤、空值、分组、连接、排序、窗口、子查询与 `EXPLAIN` 分别产出什么。完整原理与误区见 [SQL 是怎么执行的](/sql-language/how-sql-executes/)，执行器与下推细节见[执行与下推](/internals/execution-and-pushdown/)，计划逐列读法见[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)。
+
+本页全部输出来自同一次连续执行：用 `psql -X -P pager=off` 捕获并去掉行尾空格，会话开头执行 `\pset null NULL` 把空值显示成 `NULL`，错误示例先 `\set VERBOSITY sqlstate` 只保留 SQLSTATE，并在 SQL 里用 `-- ERROR: <SQLSTATE>` 标注；`/tmp/hyleon-example/` 是示例目录。计划文本里的节点名、估算行数与耗时随版本、数据与执行次数变化：`rows=` 是估算，`actual_rows=`、`time=`、`scan_wall=` 是本次执行的值；索引的 `MetricsJSON`、`size_bytes` 与统计摘要的 `disk_bytes`、`snapshot_id` 随实例与执行次数变化，正文只说明字段含义。
+
+## 1. 准备 analytics 与两张表
+
+创建 `analytics` 并切换进去，建 `public.events`（五条事件，`label` 与 `score` 都带空值）与 `public.labels`（两行显示名，只覆盖 `alpha` 与 `gamma`）。两个表都会先 `DROP`；`events` 还多一步 `PURGE`，结束生命周期并清掉同名的删除标记，让后面每次 `CREATE TABLE` 都从干净状态开始：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES
+  (1, 'alpha', 1.0),
+  (2, 'beta', NULL),
+  (3, 'alpha', 3.0),
+  (4, NULL, 4.0),
+  (5, 'alpha', 5.0);
+CREATE TABLE public.labels (label VARCHAR, display VARCHAR);
+INSERT INTO public.labels VALUES ('alpha', 'A'), ('gamma', 'G');
+SELECT id, label, score FROM public.events ORDER BY id;
+SELECT label, display FROM public.labels ORDER BY label;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label | score
+----+-------+-------
+  1 | alpha |     1
+  2 | beta  |  NULL
+  3 | alpha |     3
+  4 | NULL  |     4
+  5 | alpha |     5
+(5 rows)
+
+ label | display
+-------+---------
+ alpha | A
+ gamma | G
+(2 rows)
+```
+- `events` 五行：`id` 为 2 与 4 的 `score` 是空值，`id` 为 4 的 `label` 是空值；`labels` 没有 `beta` 行。
+- 本页 psql 会话先执行 `\pset null NULL`，空值在输出里显示为 `NULL`，不是空白单元格；默认不设 `null` 时空值单元格留空。
+
+## 2. 三值逻辑
+
+比较有三种结果：真、假、未知（空值）。`WHERE` 只保留为真的行。把六种比较写成一个 `SELECT`，psql 把布尔结果显示为 `t`、`f`，未知结果显示为空单元格：
+
+```sql
+SELECT (1 = 1) AS t, (1 = 2) AS f, (NULL = 1) AS unknown, (NULL IS NULL) AS is_null,
+       (NOT (NULL = 1)) AS not_unknown, (NULL = NULL) AS null_eq_null;
+```
+
+```text
+ t | f | unknown | is_null | not_unknown | null_eq_null
+---+---+---------+---------+-------------+--------------
+ t | f | NULL    | t       | NULL        | NULL
+(1 row)
+```
+再用 `events` 的空值列做过滤：`label = NULL` 不命中任何行，`label IS NULL` 恰好命中一行；`NOT IN` 列表里放一个空值会让整条条件对非空行也变成未知：
+
+```sql
+SELECT count(*) AS eq_null FROM public.events WHERE label = NULL;
+SELECT id FROM public.events WHERE label IS NULL ORDER BY id;
+SELECT id, label FROM public.events WHERE label NOT IN ('beta') ORDER BY id;
+SELECT id, label FROM public.events WHERE label NOT IN ('beta', NULL) ORDER BY id;
+SELECT id, coalesce(label, '(none)') AS label FROM public.events ORDER BY id;
+```
+
+```text
+ eq_null
+---------
+       0
+(1 row)
+
+ id
+----
+  4
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  3 | alpha
+  5 | alpha
+(3 rows)
+
+ id | label
+----+-------
+(0 rows)
+
+ id | label
+----+--------
+  1 | alpha
+  2 | beta
+  3 | alpha
+  4 | (none)
+  5 | alpha
+(5 rows)
+```
+- 未知结果在输出里是空白单元格，不是 `false`；`NOT (NULL = 1)` 仍是未知。
+- `label NOT IN ('beta')` 返回 `alpha` 三行：`beta` 为假，`id` 为 4 的 `label` 是空值，结果是未知而被过滤；写成 `NOT IN ('beta', NULL)` 后列表里的空值让 `alpha` 行也变成未知，结果为空。
+- 把空值转成可比较的文本用 `coalesce`；需要把空字符串与空值分开时用 `NULLIF`。
+
+空值参与算术、拼接与聚合时各有规则；`NULLIF` 把空字符串转成空值，`COALESCE` 给出第一个非空值：
+
+```sql
+SELECT NULLIF('', '') AS empty_to_null, NULLIF('a', 'a') AS same_to_null, COALESCE(NULL, NULL, 'fallback') AS first_non_null;
+SELECT id, score + 1 AS score_plus_one FROM public.events ORDER BY id;
+SELECT id, label, score FROM public.events WHERE score <> 3 ORDER BY id;
+```
+
+```text
+ empty_to_null | same_to_null | first_non_null
+---------------+--------------+----------------
+ NULL          | NULL         | fallback
+(1 row)
+
+ id | score_plus_one
+----+----------------
+  1 |              2
+  2 |           NULL
+  3 |              4
+  4 |              5
+  5 |              6
+(5 rows)
+
+ id | label | score
+----+-------+-------
+  1 | alpha |     1
+  4 | NULL  |     4
+  5 | alpha |     5
+(3 rows)
+```
+- `NULLIF('', '')` 返回空，输出里是空白单元格；`NULLIF('a', 'a')` 同理，`NULLIF('a', 'b')` 才返回 `'a'`。
+- 空值加 1 仍是空值；要在计算前补默认值用 `coalesce(score, 0)`。
+- `score <> 3` 返回 `beta` 与空值两行的空值都被过滤：未知不等于真，想保留空值行要写 `score <> 3 OR score IS NULL`。
+
+## 3. 聚合与分组
+
+聚合把多行折成一行，计算时忽略空值：`count(*)` 统计行数，`count(column)` 只统计该列非空的行，`sum`、`avg`、`min`、`max` 都跳过空值。`GROUP BY` 的每个键组合产生一组；`WHERE` 在分组前过滤行，`HAVING` 在分组后过滤组：
+
+```sql
+SELECT count(*) AS total_rows, count(label) AS labelled_rows, count(score) AS scored_rows FROM public.events;
+SELECT sum(score) AS total, avg(score) AS mean, min(score) AS low, max(score) AS high FROM public.events;
+SELECT count(DISTINCT label) AS distinct_labels FROM public.events;
+SELECT label, count(*) AS n, sum(score) AS total_score, avg(score) AS avg_score
+FROM public.events
+GROUP BY label
+ORDER BY label NULLS LAST;
+SELECT label, count(*) AS n FROM public.events GROUP BY label HAVING count(*) > 1 ORDER BY label;
+SELECT label, count(*) AS n FROM public.events GROUP BY label HAVING count(*) > 5 ORDER BY label;
+```
+
+```text
+ total_rows | labelled_rows | scored_rows
+------------+---------------+-------------
+          5 |             4 |           4
+(1 row)
+
+ total | mean | low | high
+-------+------+-----+------
+    13 | 3.25 |   1 |    5
+(1 row)
+
+ distinct_labels
+-----------------
+               2
+(1 row)
+
+ label | n | total_score | avg_score
+-------+---+-------------+-----------
+ alpha | 3 |           9 |         3
+ beta  | 1 |        NULL |      NULL
+ NULL  | 1 |           4 |         4
+(3 rows)
+
+ label | n
+-------+---
+ alpha | 3
+(1 row)
+
+ label | n
+-------+---
+(0 rows)
+```
+- `count(*)` 是 5 行，`count(label)` 与 `count(score)` 都是 4：两个列各有一个空值被跳过。
+- 聚合列名按实测记录：`count(*)` 的列名是 `count_star()`，`count(DISTINCT label)` 的列名是 `count(DISTINCT label)`，写别名让结果跨版本稳定。
+- `beta` 组的 `score` 全是空，`sum` 与 `avg` 结果为空；空值键自成一组的行排在最后（`NULLS LAST`）；`HAVING count(*) > 5` 没有组命中，输出表头加 `(0 rows)`。
+
+没有输入行时，不带 `GROUP BY` 的聚合返回一行，带 `GROUP BY` 的聚合返回零行；用 `WHERE` 过滤掉全部行就能复现：
+
+```sql
+SELECT count(*) AS c FROM public.events WHERE label = 'none';
+SELECT max(score) AS m FROM public.events WHERE label = 'none';
+SELECT label, count(*) AS n FROM public.events WHERE label = 'none' GROUP BY label;
+SELECT id, count(*) AS n FROM public.events GROUP BY id ORDER BY id;
+SELECT label, string_agg(id::VARCHAR, ',' ORDER BY id) AS ids FROM public.events GROUP BY label ORDER BY label NULLS LAST;
+```
+
+```text
+ c
+---
+ 0
+(1 row)
+
+  m
+------
+ NULL
+(1 row)
+
+ label | n
+-------+---
+(0 rows)
+
+ id | n
+----+---
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 1
+(5 rows)
+
+ label |  ids
+-------+-------
+ alpha | 1,3,5
+ beta  | 2
+ NULL  | 4
+(3 rows)
+```
+- 不带 `GROUP BY` 的 `count(*)` 对空输入返回 `0` 一行，`max(score)` 返回空值一行；带 `GROUP BY` 时零行输出。
+- `GROUP BY id` 的每一组只有一行，`count(*)` 都是 1；按 `id` 分组时的组数等于行数。
+- `string_agg` 按 `ORDER BY id` 聚合出确定的顺序；不写排序的聚合顺序不保证。
+
+## 4. 连接执行
+
+| 连接 | 保留什么 |
+| --- | --- |
+| `INNER JOIN` | 只保留匹配上的行对 |
+| `LEFT JOIN` | 左表全部行；右表无匹配时补空 |
+| `RIGHT JOIN` | 右表全部行；左表无匹配时补空 |
+| `FULL JOIN` | 两侧全部行，缺失一侧补空 |
+| 交叉连接 | 所有行对，行数是两表行数之积 |
+
+把 `events` 与 `labels` 按 `label` 对齐。`labels` 只有 `alpha` 与 `gamma` 两行：`alpha` 匹配三行，`beta` 与空值没有匹配；`gamma` 在 `events` 里没有对应行：
+
+```sql
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+INNER JOIN public.labels AS l ON l.label = e.label
+ORDER BY e.id;
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+LEFT JOIN public.labels AS l ON l.label = e.label
+ORDER BY e.id;
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+RIGHT JOIN public.labels AS l ON l.label = e.label
+ORDER BY e.id NULLS LAST, l.label;
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+FULL JOIN public.labels AS l ON l.label = e.label
+ORDER BY e.id NULLS LAST, l.label;
+```
+
+```text
+ id | label | display
+----+-------+---------
+  1 | alpha | A
+  3 | alpha | A
+  5 | alpha | A
+(3 rows)
+
+ id | label | display
+----+-------+---------
+  1 | alpha | A
+  2 | beta  | NULL
+  3 | alpha | A
+  4 | NULL  | NULL
+  5 | alpha | A
+(5 rows)
+
+  id  | label | display
+------+-------+---------
+    1 | alpha | A
+    3 | alpha | A
+    5 | alpha | A
+ NULL | NULL  | G
+(4 rows)
+
+  id  | label | display
+------+-------+---------
+    1 | alpha | A
+    2 | beta  | NULL
+    3 | alpha | A
+    4 | NULL  | NULL
+    5 | alpha | A
+ NULL | NULL  | G
+(6 rows)
+```
+- 内连接只留三行 `alpha`；左连接保留 `events` 全部五行，`beta` 与空值没有匹配，补空；右连接保留 `alpha` 三行并多出 `gamma` 一行，`gamma` 的左侧列为空白。
+- 全连接是两边的并集：`events` 五行加上 `labels` 独有的 `gamma`，共六行；左为空的值排在最后（`ORDER BY e.id NULLS LAST`）。
+- 连接后行数可能多于任一输入表；先过滤再连接可减少中间结果。
+
+对 `LEFT JOIN` 把右表的条件写进 `WHERE`，会滤掉补空行，效果接近内连接；条件写进 `ON` 才保留左表全部行：
+
+```sql
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+LEFT JOIN public.labels AS l ON l.label = e.label
+WHERE l.display IS NULL
+ORDER BY e.id;
+SELECT e.id, e.label, l.display
+FROM public.events AS e
+LEFT JOIN public.labels AS l ON l.label = e.label AND l.label = 'alpha'
+ORDER BY e.id;
+SELECT count(*) AS pairs FROM public.events AS e CROSS JOIN public.labels AS l;
+```
+
+```text
+ id | label | display
+----+-------+---------
+  2 | beta  | NULL
+  4 | NULL  | NULL
+(2 rows)
+
+ id | label | display
+----+-------+---------
+  1 | alpha | A
+  2 | beta  | NULL
+  3 | alpha | A
+  4 | NULL  | NULL
+  5 | alpha | A
+(5 rows)
+
+ pairs
+-------
+    10
+(1 row)
+```
+- 第一个查询在 `WHERE` 里过滤 `l.display IS NULL`，`alpha` 三行被滤掉，只剩未匹配的 `id` 2 与 4 两行。
+- 把 `l.label = 'alpha'` 挪进 `ON`，左表五行全部保留，只有 `alpha` 三行有显示名，其余补空。
+- 交叉连接返回 5 × 2 = 10 行；没有条件限制时行数是两表行数之积，大表连接前先确认过滤条件。
+
+## 5. 排序、去重与限制
+
+`ORDER BY` 决定顺序；`ASC`/`DESC` 与 `NULLS FIRST`/`NULLS LAST` 决定空值位置；`DISTINCT` 对整行去重；`LIMIT`/`OFFSET` 只有配合 `ORDER BY` 才有确定结果：
+
+```sql
+SELECT id, label, score FROM public.events ORDER BY score DESC NULLS LAST, id;
+SELECT id, label, score FROM public.events ORDER BY score DESC, id;
+SELECT id, label, score FROM public.events ORDER BY score ASC NULLS FIRST, id;
+SHOW default_null_order;
+SELECT id, label FROM public.events ORDER BY id LIMIT 2;
+SELECT id, label FROM public.events ORDER BY id OFFSET 3 LIMIT 2;
+SELECT DISTINCT label FROM public.events ORDER BY label NULLS LAST;
+SELECT 1 AS a WHERE false;
+```
+
+```text
+ id | label | score
+----+-------+-------
+  5 | alpha |     5
+  4 | NULL  |     4
+  3 | alpha |     3
+  1 | alpha |     1
+  2 | beta  |  NULL
+(5 rows)
+
+ id | label | score
+----+-------+-------
+  5 | alpha |     5
+  4 | NULL  |     4
+  3 | alpha |     3
+  1 | alpha |     1
+  2 | beta  |  NULL
+(5 rows)
+
+ id | label | score
+----+-------+-------
+  2 | beta  |  NULL
+  1 | alpha |     1
+  3 | alpha |     3
+  4 | NULL  |     4
+  5 | alpha |     5
+(5 rows)
+
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ id | label
+----+-------
+  4 | NULL
+  5 | alpha
+(2 rows)
+
+ label
+-------
+ alpha
+ beta
+ NULL
+(3 rows)
+
+ a
+---
+(0 rows)
+```
+- 默认 `default_null_order` 是 `NULLS_LAST`：不写空值位置时 `ORDER BY score DESC` 与 `ORDER BY score DESC NULLS LAST` 排出来的行序相同，空值行都在最后；显式写 `NULLS FIRST` 才把它放到最前。
+- `LIMIT 2` 与 `OFFSET 3 LIMIT 2` 都先按 `id` 排序再截断；分页时把唯一键加入排序键末尾，大偏移量改用键集分页。
+- `DISTINCT label` 输出 `alpha`、`beta` 与一个空行三行：空值也被当作一个分组；`WHERE false` 返回零行，输出表头加 `(0 rows)`。
+
+## 6. 窗口函数
+
+窗口函数按分区与排序在每行上计算，不折叠行。`row_number()` 给分区内每行编号，`sum(...) OVER (ORDER BY id)` 从分区开头累计到当前行，`lag` 取前一行，`nth_value` 取窗口帧里的第 N 行：
+
+```sql
+SELECT id, label, row_number() OVER (PARTITION BY label ORDER BY id) AS rn
+FROM public.events
+ORDER BY label NULLS LAST, id;
+SELECT id, label, sum(score) OVER (ORDER BY id) AS running_score FROM public.events ORDER BY id;
+SELECT id, score, lag(score, 1) OVER (PARTITION BY label ORDER BY id) AS prev_score
+FROM public.events
+ORDER BY id;
+SELECT id, nth_value(label, 2) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS second_label
+FROM public.events
+ORDER BY id;
+SELECT id, label, rank() OVER (PARTITION BY label ORDER BY score DESC NULLS LAST) AS r
+FROM public.events
+ORDER BY id;
+```
+
+```text
+ id | label | rn
+----+-------+----
+  1 | alpha |  1
+  3 | alpha |  2
+  5 | alpha |  3
+  2 | beta  |  1
+  4 | NULL  |  1
+(5 rows)
+
+ id | label | running_score
+----+-------+---------------
+  1 | alpha |             1
+  2 | beta  |             1
+  3 | alpha |             4
+  4 | NULL  |             8
+  5 | alpha |            13
+(5 rows)
+
+ id | score | prev_score
+----+-------+------------
+  1 |     1 |       NULL
+  2 |  NULL |       NULL
+  3 |     3 |          1
+  4 |     4 |       NULL
+  5 |     5 |          3
+(5 rows)
+
+ id | second_label
+----+--------------
+  1 | NULL
+  2 | beta
+  3 | beta
+  4 | beta
+  5 | beta
+(5 rows)
+
+ id | label | r
+----+-------+---
+  1 | alpha | 3
+  2 | beta  | 1
+  3 | alpha | 2
+  4 | NULL  | 1
+  5 | alpha | 1
+(5 rows)
+```
+- `row_number()` 仍是五行：`alpha` 三行编号 1 到 3，`beta` 与空值组各从 1 开始。
+- 累计汇总跳过了空值：`id` 为 2 的 `score` 为空，累计值保持 1；`id` 为 4 的 4.0 加到 4（所以累计值是 8，不是 4），`id` 为 5 的 5.0 再加到 13。
+- `lag` 在每个分区内取前一行：`alpha` 分区第一行、`beta` 与空值分区唯一一行都没有前一行，补空；`alpha` 第三行（`id` 5）的前一行是 `id` 3 的 3。
+- `nth_value(label, 2)` 在帧 `UNBOUNDED PRECEDING AND CURRENT ROW` 里取本分区第二行：第一行还没有第二行，补空；从第二行起取到 `beta`。窗口帧的边界语义见[窗口函数](/tutorial/window/)。
+- `rank()` 在同一分区内按 `score` 降序排：`alpha` 的三行 `5`、`3`、`1` 依次排 1、2、3，`beta` 与空值组各只有一行，排名都是 1。
+
+窗口函数不能直接写在 `WHERE` 里；需要按窗口结果过滤时，先在外层子查询或公共表表达式里算出结果列再过滤：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+SELECT id FROM public.events WHERE row_number() OVER (ORDER BY id) = 1;
+SELECT id, rn
+FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM public.events) AS t
+WHERE rn <= 2
+ORDER BY id;
+```
+
+```text
+ERROR:  42804
+ id | rn
+----+----
+  1 |  1
+  2 |  2
+(2 rows)
+```
+- 直接把窗口函数写进 `WHERE` 实测返回错误 `42804`（不是语法错误 `42601`）；先在子查询里起别名 `rn`，外层再 `WHERE rn <= 2` 取到前两行。
+
+## 7. 子查询与 CTE
+
+标量子查询返回一行一列，`IN`、`EXISTS` 判断存在性，相关子查询引用外层列，`WITH` 起公共表表达式。下面把同一组问题写成子查询、`EXISTS` 与 CTE 三种写法：
+
+```sql
+SELECT id, label FROM public.events WHERE id IN (SELECT id FROM public.events WHERE label = 'alpha') ORDER BY id;
+SELECT e.id, e.label FROM public.events AS e WHERE EXISTS (SELECT 1 FROM public.events AS x WHERE x.id = e.id AND x.label = 'alpha') ORDER BY e.id;
+SELECT e.id, e.label FROM public.events AS e WHERE NOT EXISTS (SELECT 1 FROM public.events AS x WHERE x.id = e.id AND x.label = 'alpha') ORDER BY e.id;
+WITH alpha AS (SELECT id, label FROM public.events WHERE label = 'alpha')
+SELECT id FROM alpha ORDER BY id;
+SELECT id, (SELECT max(score) FROM public.events) AS max_score FROM public.events ORDER BY id;
+```
+
+```text
+ id | label
+----+-------
+  1 | alpha
+  3 | alpha
+  5 | alpha
+(3 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  3 | alpha
+  5 | alpha
+(3 rows)
+
+ id | label
+----+-------
+  2 | beta
+  4 | NULL
+(2 rows)
+
+ id
+----
+  1
+  3
+  5
+(3 rows)
+
+ id | max_score
+----+-----------
+  1 |         5
+  2 |         5
+  3 |         5
+  4 |         5
+  5 |         5
+(5 rows)
+```
+- `IN` 子查询与 `EXISTS` 都返回 `alpha` 三行；`NOT EXISTS` 返回其余两行，`id` 为 4 的空标签行也被包含，而 `label NOT IN ('alpha')` 会因为空值把这一行过滤掉。
+- 非相关的标量子查询 `(SELECT max(score) FROM public.events)` 只返回一个值 5，并重复到每一行上。
+- `WITH` 里的列名与过滤条件写清楚，步与步之间按别名引用；它不保证只执行一次，改写前先看计划。
+
+## 8. 读计划
+
+`EXPLAIN` 返回两列 `explain_key` 与 `explain_value`，不执行语句：`explain_key` 是 `physical_plan`，`explain_value` 是算子树文本。读取从最内层扫描开始，再看外层算子。下面先看一个点查计划与它的 JSON 明细，看过滤条件落在哪个节点、实际读取量在哪个字段：
+
+```sql
+EXPLAIN SELECT id, label FROM public.events WHERE id = 1;
+EXPLAIN SELECT id, label FROM public.events WHERE label = 'alpha';
+```
+
+```text
+  explain_key  |                         explain_value
+---------------+---------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(id = 1), rows=1+
+               |
+(1 row)
+
+  explain_key  |                               explain_value
+---------------+----------------------------------------------------------------------------
+ physical_plan | Projection_2, rows=1                                                      +
+               | └── LanceTableScan_1, path=events.lance, Filters=(label = 'alpha'), rows=1+
+               |
+(1 row)
+```
+`EXPLAIN (FORMAT JSON)` 把同一条计划输出成 JSON：根节点带 `name`、`children` 与 `extra_info`；扫描节点的 `extra_info` 里有下推判定、下推后的过滤、投影列与估算基数。`comparison:pushable` 说明比较谓词可以下推到扫描阶段：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, label FROM public.events WHERE id = 1;
+```
+
+```text
+  explain_key  |                             explain_value
+---------------+------------------------------------------------------------------------
+ physical_plan | [                                                                     +
+               |     {                                                                 +
+               |         "name": "__LANCE_TABLE_SCAN",                                 +
+               |         "children": [],                                               +
+               |         "extra_info": {                                               +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |             "Lance Explain Verbose": "false",                         +
+               |             "Lance Pushed Filter Parts": "1",                         +
+               |             "Lance Pushdown Verdicts": "comparison:pushable",         +
+               |             "Lance Dataset Cache Hit": "false",                       +
+               |             "Lance Sampling Pushdown": "false",                       +
+               |             "Lance Limit Offset Pushdown": "false",                   +
+               |             "Lance Limit": "none",                                    +
+               |             "Lance Offset": "0",                                      +
+               |             "Lance Filter IR Bytes (Bind)": "35",                     +
+               |             "Lance MemWAL": "true",                                   +
+               |             "Projections": [                                          +
+               |                 "id",                                                 +
+               |                 "label"                                               +
+               |             ],                                                        +
+               |             "Filters": "(id = 1)",                                    +
+               |             "Estimated Cardinality": "1"                              +
+               |         }                                                             +
+               |     }                                                                 +
+               | ]
+(1 row)
+```
+- 普通 `EXPLAIN` 只有一行节点时，`Filters=` 就是下推到扫描的谓词，`rows=` 是估算行数；有 `OrderBy`、`Projection` 等外层算子时按 `└──` 缩进从外往里读。
+- JSON 明细的 `extra_info` 里，下推判定、下推的过滤段数、下推后的过滤、读取列、估算基数与数据集路径各占一个字段；字段名属于内部命名，跨版本可能变化，判断下推看谓词出现在哪个节点，不要按名字写死断言。
+- 计划文本的节点名、字段名与估算行数不保证跨版本、跨数据量一致；`+` 是 psql 对多行值的行尾标记，不是计划内容。
+
+`EXPLAIN ANALYZE` 会真实执行语句并给实际值：`explain_key` 变成 `analyzed_plan`，扫描节点上补 `rows_scanned`、`bytes_decoded`、`scan_wall`、`actual_rows`、`time`：
+
+```sql
+EXPLAIN ANALYZE SELECT id, label FROM public.events WHERE label = 'alpha';
+EXPLAIN ANALYZE SELECT id FROM public.events WHERE score + 1 > 4;
+```
+
+```text
+  explain_key  |                                                                                           explain_value
+---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | Projection_2, rows=1, actual_rows=3, act_bytes=72 bytes, time=0us                                                                                                                                 +
+               | └── TableScan_1, path=events.lance, Filters=(label = 'alpha'), scan_wall=2.03ms, scan_parallelism=1, rows_scanned=3, bytes_decoded=72, ..., rows=1, actual_rows=3, act_bytes=72 bytes, time=1.98ms+
+               |
+(1 row)
+
+  explain_key  |                                                                                            explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TableScan_1, path=events.lance, Filters=((score + 1.0) > 4.0), scan_wall=1.55ms, scan_parallelism=1, rows_scanned=5, bytes_decoded=336, ..., rows=1, actual_rows=2, act_bytes=16 bytes, time=1.52ms+
+               |
+(1 row)
+```
+- `actual_rows=` 是该节点实际输出行数，`rows=` 是统计摘要给出的估算，二者可能不同；`rows_scanned=` 是扫描读到并应用过滤后的行数。
+- `scan_wall`、`time` 是本次执行的耗时，`bytes_decoded`、`act_bytes` 随读取数据与执行次数变化；字段适合同一实例上对比两次执行，不能当固定基线。
+- `EXPLAIN ANALYZE` 会执行语句，写入类语句先确认可重复执行；只想看形状时用普通 `EXPLAIN`。
+
+聚合与连接的完整示例见[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)的“聚合与排序截断的计划”一节：普通 `EXPLAIN` 对聚合投影类计划只展开一个节点，分组细节要看 `EXPLAIN (FORMAT JSON)`。
+
+## 9. 计划里的连接与集合运算
+
+同一条 `IN` 子查询会被改写成半连接；`EXISTS`、`NOT EXISTS`、标量子查询与 CTE 各有不同的计划形状。逐条看：
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE id IN (SELECT id FROM public.events WHERE label = 'alpha');
+EXPLAIN SELECT id FROM public.events AS e WHERE EXISTS (SELECT 1 FROM public.events AS x WHERE x.id = e.id AND x.label = 'alpha');
+EXPLAIN SELECT id FROM public.events WHERE id NOT IN (SELECT id FROM public.events WHERE label = 'alpha');
+EXPLAIN WITH alpha AS (SELECT id, label FROM public.events WHERE label = 'alpha') SELECT id FROM alpha ORDER BY id;
+EXPLAIN SELECT id, (SELECT max(score) FROM public.events) AS max_score FROM public.events ORDER BY id;
+```
+
+```text
+  explain_key  |                                   explain_value
+---------------+-----------------------------------------------------------------------------------
+ physical_plan | HashJoin_3, SEMI JOIN, id = #0, rows=1                                           +
+               | ├── LanceTableScan_1(build), path=events.lance, Filters=(label = 'alpha'), rows=1+
+               | └── LanceTableScan_2(probe), path=events.lance, rows=5                           +
+               |
+(1 row)
+
+  explain_key  |                                             explain_value
+---------------+-------------------------------------------------------------------------------------------------------
+ physical_plan | HashJoin_3, SEMI JOIN, id = id, rows=1                                                               +
+               | ├── LanceTableScan_1(build), path=events.lance, Filters="(id IS NOT NULL), (label = 'alpha')", rows=1+
+               | └── LanceTableScan_2(probe), path=events.lance, rows=5                                               +
+               |
+(1 row)
+
+  explain_key  |                                       explain_value
+---------------+-------------------------------------------------------------------------------------------
+ physical_plan | Projection_5, rows=1                                                                     +
+               | └── Filter_4, rows=1                                                                     +
+               |     └── HashJoin_3, MARK JOIN, id = #0, rows=5                                           +
+               |         ├── LanceTableScan_1(build), path=events.lance, Filters=(label = 'alpha'), rows=1+
+               |         └── LanceTableScan_2(probe), path=events.lance, rows=5                           +
+               |
+(1 row)
+
+  explain_key  |                               explain_value
+---------------+----------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1                                        +
+               | └── LanceTableScan_1, path=events.lance, Filters=(label = 'alpha'), rows=1+
+               |
+(1 row)
+
+  explain_key  |                    explain_value
+---------------+-----------------------------------------------------
+ physical_plan | OrderBy_4, Order By=id ASC, rows=5                 +
+               | └── CrossProduct_3                                 +
+               |     ├── LanceTableScan_1, path=events.lance, rows=5+
+               |     └── LanceExec_2, path=events.lance, rows=1     +
+               |
+(1 row)
+```
+- `IN` 与 `EXISTS` 都被改写成 `SEMI JOIN`：一侧为 `build`、一侧为 `probe`，过滤条件下推到其中一个扫描节点；两种写法的结果相同，计划形状也接近。
+- `NOT IN` 的计划多一层 `Filter` 与 `MARK JOIN`：标记连接判断是否存在匹配，再由上层过滤；`NOT EXISTS` 与 `NOT IN` 在有空值时结果不同（见第 7 节）。
+- CTE 被内联进计划：`WITH alpha AS (...)` 的过滤直接下推到扫描；非相关标量子查询是一行结果的独立分支，与主表交叉连接后投影。
+- 等价改写前后都对比一次结果与计划，选择更易读且计划不更差的一种。
+
+## 10. 书写顺序与逻辑顺序
+
+| 书写顺序 | 逻辑上先做什么 |
+| --- | --- |
+| `FROM` | 确定数据来源与连接 |
+| `WHERE` | 过滤原始行 |
+| `GROUP BY` | 分组 |
+| `HAVING` | 过滤分组 |
+| `SELECT` | 计算输出列、别名 |
+| `DISTINCT` | 去重 |
+| `ORDER BY` | 排序 |
+| `LIMIT`/`OFFSET` | 截断 |
+
+- `WHERE` 里不能用 `SELECT` 的别名，`ORDER BY` 可以用；聚合函数不能写在 `WHERE`，要写在 `HAVING` 或 `SELECT`。
+- 窗口函数不能直接写在 `WHERE`；外层在子查询或公共表表达式里过滤。
+- 书写顺序与逻辑顺序不同，别名可用位置以逻辑顺序为准。
+
+## 11. 错误分支
+
+同一条语句在不同阶段失败，SQLSTATE 不同：语法在解析阶段报 `42601`，名字与列在绑定时报 `42P01`/`42703`，函数重载不匹配报 `42883`，窗口放错位置报 `42804`；失败事务里继续发语句报 `25P02`，直到回滚：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+-- ERROR: 42703
+SELECT no_such_column FROM public.events;
+-- ERROR: 42883
+SELECT no_such_function(1);
+-- ERROR: 42601
+SELECT FROM public.events WHERE;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+SELECT count(*) AS events_rows FROM public.events;
+```
+
+```text
+ERROR:  42P01
+ERROR:  42703
+ERROR:  42883
+ERROR:  42601
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ events_rows
+-------------
+           5
+(1 row)
+```
+| 场景 | 实测 SQLSTATE | 处理 |
+| --- | --- | --- |
+| 表不存在 | `42P01` | 核对 catalog、schema 与对象名 |
+| 列不存在 | `42703` | 核对列定义与别名 |
+| 函数不存在或参数类型不匹配 | `42883` | 核对函数名与参数类型 |
+| 语法错误 | `42601` | 对照语句页与关键字表 |
+| 失败事务里继续执行 | `25P02` | 先 `ROLLBACK` 再复现 |
+| 窗口函数写在 `WHERE` | `42804` | 外层子查询过滤 |
+
+- 错误按 SQLSTATE 分支，不匹配消息文本；完整错误码与 SQLSTATE 对照见[错误码](/appendixes/errors/)。
+- 失败事务上的语句只会得到 `25P02`，掩盖原始错误；先回滚再复测。
+
+## 12. 常见误区
+
+| 误区 | 实际 |
+| --- | --- |
+| 不写 `ORDER BY` 也按插入顺序返回 | 无序，不能依赖 |
+| 写 `column = NULL` 判断空值 | 永远未知，用 `IS NULL` |
+| 用 `WHERE` 过滤聚合结果 | 用 `HAVING` |
+| `LEFT JOIN` 后在 `WHERE` 过滤右表 | 补空行被滤掉，接近内连接 |
+| 先 `LIMIT` 再排序 | 截断的是无序结果 |
+| 认为 `DISTINCT` 只去重某列 | 去重整行 |
+| 认为子查询一定只执行一次 | 相关子查询按外层行执行；看计划确认 |
+| 窗口函数写在 `WHERE` 里 | 实测报 `42804`；外层子查询过滤 |
+
+## 13. 检查清单
+
+- 知道语句处于解析、绑定、计划还是执行阶段。
+- 空值比较使用 `IS NULL` 或 `IS NOT NULL`；`NOT IN` 列表与列里没有空值，或已改用 `NOT EXISTS`。
+- 分组前过滤用 `WHERE`，分组后过滤用 `HAVING`。
+- 外连接过滤条件放在 `ON` 或 `WHERE` 的语义已确认。
+- 排序与限制配合 `ORDER BY`，分页有唯一键。
+- 子查询改写前后对比结果与计划；窗口函数在子查询或 CTE 里过滤。
+- 示例执行完后删除演示表并停止本地实例。
+
+## 14. 相关
+
+- [SQL 是怎么执行的](/sql-language/how-sql-executes/)
+- [聚合与分组](/tutorial/aggregation/)
+- [多表连接](/tutorial/joins/)
+- [窗口函数](/tutorial/window/)
+- [用 EXPLAIN 看性能](/tutorial/explain-and-performance/)
+- [执行与下推](/internals/execution-and-pushdown/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)
+
+## 清理示例
+
+练习完成后删除两张演示表；`DROP` 只做逻辑删除，`PURGE` 结束生命周期并清掉删除标记：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```

@@ -1,0 +1,545 @@
+---
+title: 搬运格式与半结构化数据完整指南
+description: COPY 的 CSV、分隔符、NULL 与二进制格式选择与实测往返，以及 JSON、列表、结构与映射的取值、变换与聚合组合。
+sidebar:
+  order: 8
+---
+
+## 本页范围
+
+本页讲两件相邻的事：文件搬运时怎么选格式、分隔符与 NULL 写法并核对往返结果，以及半结构化数据（JSON、列表、结构、映射）在查询里怎么取值、变换与聚合回写。语法与选项定义见 [COPY](/sql-language/other-statements/copy/)、[导入与导出完整指南](/sql-language/guides/import-and-export/) 与 [函数参考](/sql-language/functions-and-operators/)；本页只讲格式选择、组合方式与边界。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+## 1. 格式选择
+
+| 需求 | 推荐格式 | 关键选项 | 注意 |
+| --- | --- | --- | --- |
+| 跨工具交换 | `csv` | `HEADER true` | 列顺序与表头要两边一致 |
+| 制表符文件 | `csv` + `DELIMITER '\t'` | `HEADER true` | 值里不要出现制表符 |
+| NULL 与引号明确 | `csv` + `NULL` / `QUOTE` | 两侧写法一致 | 空串与 NULL 要区分 |
+| 同版本服务端迁移 | `binary` | 无 | 列顺序与类型完全一致 |
+| 写数据集 | 数据集格式 | 见 [COPY 数据集](/sql-language/other-statements/copy-dataset/) | 与文件格式互不替代 |
+| 整库搬运 | `EXPORT DATABASE` | 见整库搬运 | 导入当前版本不可用 |
+| 数组与机器人数据 | `zarr`、`lerobot` | `CHUNK_ROWS`、`ORDER_COLUMN` | 只写 `COPY ... TO`，见[机器人与数组导出格式指南](/sql-language/guides/robotics-export-formats/) |
+
+- 跨工具、跨版本、需要人眼核对时一律用 `csv`。
+- `binary` 只用于同版本服务端之间的往返；列顺序或类型不一致会在导入时报错。
+- NULL 与空串在 CSV 里都可能写成空字段；需要区分时显式写 `NULL 'NULL'` 并在读取端用同一个写法。
+- 选项写在括号里、名字与值之间不写等号；读写的选项要成对出现。
+
+## 2. 准备演示表
+
+先在 `analytics` 库建一张带布尔、定点与文本列的表并写入两行；后续示例都在它上面搬运。这一节可重复执行：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics;
+USE analytics;
+DROP TABLE IF EXISTS public.copy_formats;
+PURGE TABLE IF EXISTS public.copy_formats;
+CREATE TABLE public.copy_formats (id BIGINT, label VARCHAR, active BOOLEAN, amount DECIMAL(10, 2));
+INSERT INTO public.copy_formats VALUES (1, 'alpha', true, 10.50), (2, 'beta', false, 2.00);
+SELECT id, label, active, amount FROM public.copy_formats ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label | active | amount
+----+-------+--------+--------
+  1 | alpha | t      |  10.50
+  2 | beta  | f      |   2.00
+(2 rows)
+```
+
+## 3. CSV 导出与回读
+
+`COPY ... TO` 写服务端路径；`COPY ... FROM` 读回另一张表。布尔在文件里写成 `true` / `false`，定点保留声明的小数位：
+
+```sql
+COPY public.copy_formats TO '/tmp/hyleon-example/copy-formats.csv' (FORMAT csv, HEADER true);
+COPY public.copy_formats TO '/tmp/hyleon-example/copy-formats.tsv' (FORMAT csv, HEADER true, DELIMITER '\t');
+COPY public.copy_formats TO '/tmp/hyleon-example/copy-formats-custom.csv' (FORMAT csv, HEADER true, DELIMITER '|', NULL 'NULL', QUOTE '"');
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+```
+
+写入的 CSV 文件内容如下（第一行是表头）；导出成功后可以用 `cat` 核对列顺序：
+
+```text
+id,label,active,amount
+1,alpha,true,10.50
+2,beta,false,2.00
+```
+
+制表符分隔的文件用 `DELIMITER '\t'` 写出，读回时必须写同一个分隔符；自定义分隔符的文件同理：
+
+```sql
+CREATE OR REPLACE TABLE public.copy_formats_tsv (id BIGINT, label VARCHAR, active BOOLEAN, amount DECIMAL(10, 2));
+COPY public.copy_formats_tsv FROM '/tmp/hyleon-example/copy-formats.tsv' (FORMAT csv, HEADER true, DELIMITER '\t');
+SELECT id, label FROM public.copy_formats_tsv ORDER BY id;
+CREATE OR REPLACE TABLE public.copy_formats_custom (id BIGINT, label VARCHAR, active BOOLEAN, amount DECIMAL(10, 2));
+COPY public.copy_formats_custom FROM '/tmp/hyleon-example/copy-formats-custom.csv' (FORMAT csv, HEADER true, DELIMITER '|', NULL 'NULL', QUOTE '"');
+SELECT id, label, active FROM public.copy_formats_custom ORDER BY id;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+ id | label | active
+----+-------+--------
+  1 | alpha | t
+  2 | beta  | f
+(2 rows)
+```
+
+## 4. 二进制往返
+
+同版本服务端之间可以用 `binary` 完整保留列顺序与类型；`COPY ... FROM` 与 `TO` 都返回 `COPY N` 标签：
+
+```sql
+CREATE OR REPLACE TABLE public.copy_formats_bin (id BIGINT, label VARCHAR, active BOOLEAN, amount DECIMAL(10, 2));
+COPY public.copy_formats TO '/tmp/hyleon-example/copy-formats.bin' (FORMAT binary);
+COPY public.copy_formats_bin FROM '/tmp/hyleon-example/copy-formats.bin' (FORMAT binary);
+SELECT id, label, active, amount FROM public.copy_formats_bin ORDER BY id;
+```
+
+```text
+CREATE TABLE
+COPY 2
+COPY 2
+ id | label | active | amount
+----+-------+--------+--------
+  1 | alpha | t      |  10.50
+  2 | beta  | f      |   2.00
+(2 rows)
+```
+
+- `binary` 是服务端内部的行格式，只用于同版本服务端之间的迁移；跨版本或跨工具一律回到 `csv`。
+- 二进制文件不能直接贴进文档或日志；需要人工核对时导出 CSV 对照。
+
+## 5. 导入导出的错误分支
+
+表名写错、目录不存在、列类型不符或格式声明不符时，错误都按 SQLSTATE 分类返回：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+COPY public.missing_table TO '/tmp/hyleon-example/x.csv' (FORMAT csv);
+-- ERROR: 58P01
+COPY public.copy_formats TO '/tmp/hyleon-example/no-such-dir/x.csv' (FORMAT csv);
+-- ERROR: 58030
+COPY public.copy_formats_tsv FROM '/tmp/hyleon-example/missing.csv' (FORMAT csv, HEADER true);
+-- ERROR: 22P04
+COPY public.copy_formats_tsv FROM '/tmp/hyleon-example/copy-formats.csv' (FORMAT binary);
+```
+
+```text
+ERROR:  42P01
+ERROR:  58P01
+ERROR:  58030
+ERROR:  22P04
+```
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `42P01` | 表不存在或已被 DROP 成 tombstone | 先核对表名与 `pg_relations.state` |
+| `58P01` | 目标目录或文件不存在 | 先在服务端建父目录再写文件 |
+| `58030` | 源文件或目录不存在 | 先确认服务端路径与文件名，再重试 |
+| `22P02` | 文件内容与声明的列类型、列顺序或表头设置不符 | 对照表定义检查 `HEADER`、列顺序与类型 |
+| `22P04` | 文件内容与 `FORMAT` 声明不符 | 确认是 CSV 还是 binary，再选对格式 |
+
+- `COPY ... TO` 要求父目录已存在；服务端不会代建多级目录。
+- `COPY ... FROM` 遇到的错误会让整次复制不生效；修正文件后整批重跑，不续传。
+- `HEADER false` 读取带表头的 CSV 时首行会被当成数据，类型不匹配即报 `22P02`。
+
+## 6. JSON 取值
+
+JSON 的路径用 `$.` 开头；`json_extract` 保留 JSON 结构，`json_extract_string` 直接转成文本，`json_value` 返回文本并可再显式转换：
+
+```sql
+SELECT json_extract('{"user":{"name":"ada"},"items":[1,2,3]}'::JSON, '$.user.name') AS name;
+SELECT json_extract_string('{"user":{"name":"ada"},"items":[1,2,3]}'::JSON, '$.user.name') AS name;
+SELECT json_extract('{"items":[1,2,3]}'::JSON, '$.items[*]') AS items;
+SELECT json_value('{"n":42}'::JSON, '$.n') AS n;
+SELECT json_value('{"n":42}'::JSON, '$.n')::BIGINT + 1 AS next_n;
+```
+
+```text
+ name
+-------
+ "ada"
+(1 row)
+
+ name
+------
+ ada
+(1 row)
+
+  items
+---------
+ {1,2,3}
+(1 row)
+
+ n
+----
+ 42
+(1 row)
+
+ next_n
+--------
+     43
+(1 row)
+```
+
+- 取文本用 `json_extract_string`；需要保留子对象、数组或带引号的 JSON 字符串时用 `json_extract`。
+- 数组通配 `[*]` 返回列表而不是可继续点号的 JSON 值；需要逐元素处理时转成列表再展开。
+- `json_value` 返回文本，参与数值计算前先显式 `CAST`。
+
+## 7. JSON 结构、校验与构造
+
+读取结构前先校验与判型；改写与合并按路径操作：
+
+```sql
+SELECT json_keys('{"a":1,"b":2}'::JSON) AS keys;
+SELECT json_type('{"a":1}'::JSON) AS obj, json_type('[1,2]'::JSON) AS arr;
+SELECT json_valid('{"a":1}') AS valid, json_valid('{a:1}') AS invalid;
+SELECT json_array_length('{"items":[1,2,3]}'::JSON, '$.items') AS len;
+SELECT json_contains('{"a":1,"b":2}'::JSON, '{"a":1}'::JSON) AS contains;
+SELECT json_object('id', 1, 'name', 'ada') AS obj;
+SELECT json_merge_patch('{"a":1,"b":2}'::JSON, '{"b":3}'::JSON) AS merged;
+SELECT json_remove('{"a":1,"b":2}'::JSON, '$.b') AS removed;
+```
+
+```text
+ keys
+-------
+ {a,b}
+(1 row)
+
+  obj   |  arr
+--------+-------
+ OBJECT | ARRAY
+(1 row)
+
+ valid | invalid
+-------+---------
+ t     | f
+(1 row)
+
+ len
+-----
+   3
+(1 row)
+
+ contains
+----------
+ t
+(1 row)
+
+          obj
+-----------------------
+ {"id":1,"name":"ada"}
+(1 row)
+
+    merged
+---------------
+ {"a":1,"b":3}
+(1 row)
+
+ removed
+---------
+ {"a":1}
+(1 row)
+```
+
+- `json_valid` 只判断文本能否解析为 JSON；空对象与缺字段仍是合法 JSON，取值得到 NULL。
+- `json_keys` 返回列表；外层再转文本或用 `unnest` 展开。
+- `json_merge_patch` 用补丁覆盖同名字段；要保留原字段时用 `json_insert`（不覆盖）或 `json_set`（覆盖）。
+
+## 8. JSON 聚合回写
+
+分组后用 `json_group_array` 与 `json_group_object` 把行合成 JSON 数组或对象；它们不接受 `ORDER BY`、`DISTINCT` 与 `FILTER`，需要稳定顺序时先在外层排序或用固定分组：
+
+```sql
+SELECT json_group_array(label) AS labels FROM public.copy_formats;
+SELECT json_group_object(label, id) AS pairs FROM public.copy_formats;
+SELECT to_json(42) AS num;
+```
+
+```text
+      labels
+------------------
+ ["alpha","beta"]
+(1 row)
+
+        pairs
+----------------------
+ {"alpha":1,"beta":2}
+(1 row)
+
+ num
+-----
+ 42
+(1 row)
+```
+
+- `json_group_object` 的键值对来自两列；键重复时两对都保留在结果里，不会去重，需要唯一键时先在聚合前处理。
+- 聚合结果顺序不保证；需要固定顺序时对结果再处理，或改用显式 `json_array` 构造。
+
+## 9. 列表取值、变换与聚合
+
+列表下标从 1 开始；lambda 用 `lambda 参数: 表达式`，`list_reduce` 的 lambda 有两个参数：
+
+```sql
+SELECT list_extract([10, 20, 30], 2) AS second;
+SELECT [10, 20, 30][2] AS second;
+SELECT list_transform([1, 2, 3], lambda x: x * 2) AS doubled;
+SELECT list_filter([1, 2, 3, 4], lambda x: x % 2 = 0) AS evens;
+SELECT list_reduce([1, 2, 3, 4], lambda acc, x: acc + x) AS total;
+SELECT list_aggregate([1, 2, 3, 4], 'sum') AS total;
+```
+
+```text
+ second
+--------
+     20
+(1 row)
+
+ second
+--------
+     20
+(1 row)
+
+ doubled
+---------
+ {2,4,6}
+(1 row)
+
+ evens
+-------
+ {2,4}
+(1 row)
+
+ total
+-------
+    10
+(1 row)
+
+ total
+-------
+    10
+(1 row)
+```
+
+排序与包含判断返回新的列表或布尔；`list_distinct` 不保留原顺序：
+
+```sql
+SELECT list_sort([3, 1, 2]) AS sorted, list_distinct([1, 1, 2]) AS distinct;
+SELECT list_contains([1, 2, 3], 2) AS has_two;
+SELECT list_append([1, 2], 3) AS appended;
+SELECT list_concat([1, 2], [3]) AS concatenated;
+```
+
+```text
+ sorted  | distinct
+---------+----------
+ {1,2,3} | {2,1}
+(1 row)
+
+ has_two
+---------
+ t
+(1 row)
+
+ appended
+----------
+ {1,2,3}
+(1 row)
+
+ concatenated
+--------------
+ {1,2,3}
+(1 row)
+```
+
+- 列表下标从 1 开始，越界返回 NULL 而不报错；负数下标从末尾取。
+- 列表元素类型要一致，混合类型按更宽的类型提升；比较前先 `CAST`。
+- `list_distinct` 去重后不保留原顺序；需要顺序时先排序或改用窗口去重。
+
+## 10. 结构与映射
+
+`struct_pack` 构造带字段名的结构，`struct_extract` 按字段名取值；`map` 的键唯一，`map_keys`、`map_values` 与 `map_extract` 按映射访问：
+
+```sql
+SELECT struct_pack(id := 1, name := 'ada') AS s;
+SELECT struct_extract(struct_pack(id := 1, name := 'ada'), 'name') AS name;
+SELECT struct_keys(struct_pack(id := 1, name := 'ada')) AS keys;
+SELECT map_keys(map([1, 2], ['a', 'b'])) AS keys, map_values(map([1, 2], ['a', 'b'])) AS values;
+SELECT map_extract(map(['a', 'b'], [1, 2]), 'b') AS b;
+```
+
+```text
+           s
+------------------------
+ {'id': 1, 'name': ada}
+(1 row)
+
+ name
+------
+ ada
+(1 row)
+
+   keys
+-----------
+ {id,name}
+(1 row)
+
+ keys  | values
+-------+--------
+ {1,2} | {a,b}
+(1 row)
+
+  b
+-----
+ {2}
+(1 row)
+```
+
+- `struct_extract` 取不存在的字段报 `42804`，不会返回 NULL；字段名大小写与 `struct_keys` 里的一致，但取值匹配不区分大小写。
+- `map_extract` 返回列表（键存在时是一个元素的列表），不是标量；取标量用下标或 `list_extract`。
+- `MAP` 的键必须唯一；`map` 收到重复键时报 `22P02`，不会静默覆盖。
+
+## 11. 正则函数组合
+
+正则按模式匹配并提取、替换或分割；`regexp_extract` 带分组编号取第 N 个捕获组，`regexp_replace` 用 `\1`、`\2` 引用分组：
+
+```sql
+SELECT regexp_matches('abc123def', '[0-9]+') AS matches;
+SELECT regexp_extract('abc123def', '[0-9]+') AS extracted;
+SELECT regexp_extract('abc123def', '([a-z]+)([0-9]+)', 2) AS digits;
+SELECT regexp_extract_all('a1b22c333', '[0-9]+') AS all_digits;
+SELECT regexp_replace('abc123def', '[0-9]+', '#') AS replaced;
+SELECT regexp_replace('abc123def', '([a-z]+)([0-9]+)', '\2-\1') AS swapped;
+SELECT regexp_split_to_array('a,b,,c', ',') AS parts;
+SELECT regexp_full_match('abc', '[a-z]+') AS full;
+SELECT regexp_escape('a.b*c') AS escaped;
+```
+
+```text
+ matches
+---------
+ t
+(1 row)
+
+ extracted
+-----------
+ 123
+(1 row)
+
+ digits
+--------
+ 123
+(1 row)
+
+ all_digits
+------------
+ {1,22,333}
+(1 row)
+
+ replaced
+----------
+ abc#def
+(1 row)
+
+  swapped
+------------
+ 123-abcdef
+(1 row)
+
+   parts
+------------
+ {a,b,"",c}
+(1 row)
+
+ full
+------
+ t
+(1 row)
+
+ escaped
+---------
+ a\.b\*c
+(1 row)
+```
+
+- `regexp_matches` 只判断是否匹配；要取出匹配文本用 `regexp_extract` 或 `regexp_extract_all`。
+- 模式里的元字符要用 `regexp_escape` 转义后再拼进正则；不要手工拼反斜杠。
+- `regexp_replace` 默认只替换第一处匹配；要替换全部匹配时在第 4 个参数写正则选项 `'g'`。
+
+## 12. 限制与错误
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `22P02` | CSV 列类型、列顺序或表头设置与表定义不符 | 核对 `HEADER` 与列定义 |
+| `22P04` | 文件格式与 `FORMAT` 声明不符 | 用与写出时一致的格式读回 |
+| `58P01` | 目标目录或文件不存在 | 先建目录，确认路径在服务端 |
+| `58030` | 源文件或目录不存在 | 先确认服务端路径与文件名 |
+| `42601` | 语句或函数参数的写法不符合语法 | 对照函数参考的签名与示例 |
+| `42883` | 函数名或重载不存在 | 核对函数名与参数类型 |
+| `json_group_array` 带 `ORDER BY` | 聚合宏不接受排序、去重与过滤，按实际执行返回错误 | 先在外层排好序再聚合，或改用 `json_array` 构造 |
+| 列表元素混合类型 | 类型提升后与预期不符 | 先 `CAST` 再比较 |
+
+## 13. 相关
+
+- [导入与导出完整指南](/sql-language/guides/import-and-export/)：COPY 的全流程与重试。
+- [COPY](/sql-language/other-statements/copy/)：选项定义与语法。
+- [JSON、列表与结构函数](/sql-language/function-guides/json-and-lists/)：函数分组与组合方式。
+- [字符串、正则与日期函数](/sql-language/function-guides/strings-regex-datetime/)：正则与文本处理。
+- [函数参考](/sql-language/functions-and-operators/)：逐函数签名与实测示例。
+- [结果输出格式](/appendixes/output-format/)：输出块排版与检查规则。

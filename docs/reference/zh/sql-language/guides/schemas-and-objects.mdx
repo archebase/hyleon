@@ -1,0 +1,674 @@
+---
+title: Schema 与对象组织完整指南
+description: schema 的创建、限定名解析、schema 内建表建视图、system catalog 中的形态、删除与恢复，以及同库对象类型与依赖关系。
+sidebar:
+  order: 28
+---
+
+## 本章范围
+
+本页讲数据库里的第二层组织：schema 怎么建、名字怎么解析、schema 里放表、视图与索引之后在 system catalog 里长什么样、删 schema 时整棵子树怎么变、恢复与清理的边界在哪。数据库本身的创建、位置与只读注册见[数据库操作指南](/sql-language/guides/databases/)；表的写入与修改见[建表、写入与查询完整指南](/sql-language/guides/tables-and-queries/)。
+
+- 语句语法与参数：[CREATE SCHEMA](/sql-language/ddl/create-schema/)、[DROP SCHEMA](/sql-language/ddl/drop-schema/)、[CREATE TABLE](/sql-language/ddl/create-table-location/)、[CREATE VIEW](/sql-language/ddl/create-view/)、[DROP TABLE](/sql-language/ddl/drop-table/)。
+- 对象生命周期与空间回收：[存储与生命周期](/administration/storage-and-lifecycle/)。
+- schema 内对象在系统视图里的列：[system catalog](/internals/system-catalogs/)。
+- 事务边界与失败处理：[事务与写入语义](/sql-language/guides/transactions/)。
+- SQLSTATE 含义与分类：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库执行，schema 统一命名为 `app`、`app2`。每个小节都从建库、清同名 schema 开始，再建自己用到的对象，因此任意一节都可以单独重跑。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误 SQLSTATE 用 `\set VERBOSITY sqlstate` 捕获。
+
+## schema 是什么
+
+schema 是 catalog 里的一层命名空间，用来把表、视图、序列等对象分组，并参与限定名解析。一个数据库至少带一个 `public`，其余按需创建；对象名在同一个 schema 内唯一。
+
+| 概念 | 含义 | 查看方式 |
+| --- | --- | --- |
+| catalog | 数据库；schema 属于某个 catalog | `pg_catalog.pg_namespace.nscatalog` |
+| schema | catalog 内的命名空间，对象归它管 | `pg_catalog.pg_namespace.nspname` |
+| 对象名 | 同一 schema 内唯一，跨 schema 可重名 | `pg_catalog.pg_relations` |
+| 限定名 | `schema.对象` 或 `catalog.schema.对象` | 任意查询 |
+
+- 未限定的名字按会话的 `search_path` 解析，默认是当前 catalog 的 `public`。
+- 限定名可以跳过 `search_path` 直接指明对象；跨库访问写三段名。
+- 同一个对象在 `pg_relations` 里有 `schema` 行与对象行两类：schema 本身也是一条记录。
+
+### 准备 analytics 库并确认 schema
+
+先建库并切换，确认 `analytics` 库默认带的 schema：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SHOW search_path;
+SELECT nspname, nscatalog
+FROM pg_catalog.pg_namespace
+WHERE nscatalog = 'analytics'
+ORDER BY nspname;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ nspname | nscatalog
+---------+-----------
+ public  | analytics
+(1 row)
+```
+
+- `CREATE DATABASE ... LOCATION` 返回服务端定义的 `ok` 结果集（`ok`、`----`、`(0 rows)`），按实测照录。
+- `search_path` 形如 `<catalog>.<schema>`，默认指向当前库的 `public`；`SHOW search_path` 返回一行，不是命令标签。
+- `pg_namespace` 只列当前库的 schema 行；`nscatalog` 标明它属于哪个 catalog。
+- 换库之后这张表随之变化：`USE` 切到另一个 catalog，看到的 schema 行也就跟着换了。
+
+### 创建 schema
+
+`CREATE SCHEMA` 返回命令标签；建好的 schema 立刻出现在 `pg_namespace` 与 `pg_relations` 里。先清掉同名残留，再建 `app`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+SELECT nspname, nscatalog
+FROM pg_catalog.pg_namespace
+WHERE nscatalog = 'analytics'
+ORDER BY nspname;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+ nspname | nscatalog
+---------+-----------
+ app     | analytics
+ public  | analytics
+(2 rows)
+```
+
+- `DROP SCHEMA IF EXISTS` 在没有同名 schema 时返回命令标签 `DROP SCHEMA`，不报错；`PURGE SCHEMA IF EXISTS` 返回 `ok` 结果集。
+- `CREATE SCHEMA` 成功只打印命令标签 `CREATE SCHEMA`；schema 的可见性以 `pg_namespace` 的查询为准。
+- schema 名在当前 catalog 内唯一，`app` 与 `public` 并列，没有嵌套。
+- `CREATE SCHEMA IF NOT EXISTS` 在重名时返回成功，不核对已有 schema；不写 `IF NOT EXISTS` 的同名新建报 `42P06`（schema 已存在）。
+
+### 同名 schema 已存在
+
+同名 live schema 已存在时，不带 `IF NOT EXISTS` 会报错：错误码是 `42P06`，由消息 `Schema with name ... already exists` 细分为 schema 重名，不是 tombstone 占名时的 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+-- ERROR: 42P06
+CREATE SCHEMA app;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+ERROR:  42P06
+```
+
+- 同一个重名分支也覆盖 `RESTORE SCHEMA` 一个 `live` schema：对已存在的 `app` 执行 `RESTORE SCHEMA app` 同样报 `42P06`。
+- 要幂等建 schema 就写 `CREATE SCHEMA IF NOT EXISTS`；要判断名字是否被占用，先查 `pg_namespace` 的 `state`，区分 `live` 与 `dropped`。
+
+### 删除后名字仍被 tombstone 占用
+
+删 schema 后名字并非立刻释放：`DROP SCHEMA` 留下 tombstone，同名新建要等 `PURGE SCHEMA` 结束之后：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+DROP SCHEMA app;
+-- ERROR: 42P07
+CREATE SCHEMA app;
+PURGE SCHEMA app;
+CREATE SCHEMA app;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+DROP SCHEMA
+ERROR:  42P07
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+```
+
+- `DROP SCHEMA` 返回命令标签 `DROP SCHEMA`，把 schema 与其全部表、视图标成 `dropped`，数据集保留。
+- tombstone 存在的期间同名 `CREATE SCHEMA` 报 `42P07`；`PURGE SCHEMA` 之后旧名字释放，可以再建同名 schema。
+- `PURGE SCHEMA IF EXISTS` 在没有同名已删 schema 时也返回 `ok` 结果集，不会报错。
+
+### 限定名与解析
+
+`search_path` 决定未限定名的落点；要让对象落进 `app` 而不改会话路径，就在语句里写限定名。下面在 `app` 里建表并写入两行，再读它：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+CREATE TABLE app.items (
+    id    BIGINT PRIMARY KEY,
+    label VARCHAR
+);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+SELECT * FROM app.items ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- 表名用 `schema.表` 限定时，不受 `search_path` 影响；不加限定时默认进当前库的 `public`。
+- `SELECT * FROM app.items` 与 `SELECT * FROM analytics.app.items` 等价；跨库访问必须写三段名。
+- 表不在 `search_path` 里时，未限定的 `SELECT * FROM items` 会找不到对象，报 `42P01`。
+- 同一个 schema 内对象名唯一，不同 schema 可以各有一张同名表，互不干扰。
+
+### schema 与其对象在 system catalog 中的行
+
+schema 及其对象在 `pg_relations` 里的行各有 `state`，用 `pg_relations` 一次看全：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'app'
+ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | app         | app         | live
+ table       | app         | items       | live
+(2 rows)
+```
+
+- `pg_relations` 把 schema 也当成 `object_type = 'schema'` 的行，和它下面的表分开列。
+- `state` 是对象生命周期状态：`live` 可直接读写，`dropped` 需要 `RESTORE` 才能再访问。
+- 只看某个 schema 时用 `schema_name = 'app'` 过滤；`catalog_name` 固定为当前库名。
+
+### schema 内建视图
+
+视图在哪个 schema 建，就归哪个 schema 管。在 `app` 内建视图并查询，再用 `pg_views` 看它的定义文本：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+CREATE OR REPLACE VIEW app.item_labels AS SELECT id, label FROM app.items;
+SELECT * FROM app.item_labels ORDER BY id;
+SELECT viewname, definition
+FROM pg_catalog.pg_views
+WHERE schemaname = 'app'
+ORDER BY viewname;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+  viewname   |                            definition
+-------------+-------------------------------------------------------------------
+ item_labels | CREATE VIEW app.item_labels AS SELECT id, "label" FROM app.items;
+(1 row)
+```
+
+- `pg_views.definition` 是规范化后的建视图文本：列名加了双引号，schema 名保留。
+- 视图不存数据，查它等于执行里面的查询；基表删了，视图查询会失败。
+- 视图可以用 `CREATE OR REPLACE VIEW` 覆盖：新定义替换旧定义，列与查询都跟着变。
+- `DROP VIEW` 返回 `DROP VIEW`；`DROP VIEW IF EXISTS` 在没有该视图时同样返回命令标签，不报错。
+- `ALTER VIEW ... RENAME TO` 可以改名，改名后的视图仍在原 schema 里，`pg_views.viewname` 跟着变；`DROP SCHEMA` 会连视图一起带走，不需要先删视图。
+
+### 删除 schema 后的对象状态
+
+`DROP SCHEMA` 是一次整棵子树的逻辑删除：schema 与其下全部表一起标成 `dropped`，数据保留。先看删除后被删 schema 里的对象状态：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+DROP SCHEMA app;
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'app'
+ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP SCHEMA
+ object_type | schema_name | object_name |  state
+-------------+-------------+-------------+---------
+ schema      | app         | app         | dropped
+ table       | app         | items       | dropped
+(2 rows)
+```
+
+- `DROP SCHEMA` 不要求先删完对象，一次把整棵子树带走；写了 `CASCADE` 反而报 `0A000`。
+- 删除后 `pg_relations` 里 schema 行与表行都变成 `dropped`，`SHOW TABLES FROM app` 返回 0 行。
+- 表数据还在，只是按名字访问会报 `42P01`；`RESTORE SCHEMA` 可以把整棵子树带回 `live`。
+- schema 下有 live 视图或序列时，`DROP SCHEMA` 不报错：`pg_views` 与 `pg_sequences` 里不再有它们的行，`RESTORE SCHEMA` 也不把视图与序列带回来，要重新 `CREATE VIEW`、`CREATE SEQUENCE`；不需要先 `DROP VIEW`。
+
+### 恢复 schema
+
+恢复用 `RESTORE SCHEMA`，把 schema 与其表一起带回 `live`，行数仍在：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+DROP SCHEMA app;
+RESTORE SCHEMA app;
+SELECT count(*) AS items_after_restore FROM app.items;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ items_after_restore
+---------------------
+                   2
+(1 row)
+```
+
+- `RESTORE SCHEMA` 返回 `ok` 结果集；恢复后表能继续读，数据没有丢。
+- 恢复只带回 schema 子树；被 `PURGE` 过的数据不会再回来。
+- `RESTORE SCHEMA ... AS <new_name>` 换名恢复，旧名字释放后可新建同名 schema。
+
+### 物理清理 schema
+
+`PURGE SCHEMA` 是唯一的物理清理，之后记录与数据都不在，旧名字可以重新使用：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+DROP SCHEMA app;
+PURGE SCHEMA app;
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'app'
+ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+(0 rows)
+```
+
+- `PURGE SCHEMA` 之前必须先 `DROP SCHEMA`；对 live schema 直接 `PURGE` 会报错。
+- 清理完成后 `pg_relations` 里不再有该 schema 的行，按名访问报 `3F000`（schema 不存在）。
+- 清理删除记录与数据，没有逆操作；需要保留数据时只 `DROP` 不 `PURGE`。
+
+### 对象类型与依赖
+
+同一个 schema 里可以放表、视图、索引、序列、类型等对象；它们各自有独立的生命周期语句。对照下面这张表选择语句：
+
+| 对象 | 建立 | 修改 | 删除 | 备注 |
+| --- | --- | --- | --- | --- |
+| 表 | `CREATE TABLE` | `ALTER TABLE`、`RENAME TABLE` | `DROP TABLE` | 数据存数据集，schema 删除时整棵子树一起 `dropped` |
+| 视图 | `CREATE VIEW` | `ALTER VIEW`、`CREATE OR REPLACE VIEW` | `DROP VIEW` | 不存数据，查它等于执行内部查询 |
+| 索引 | `CREATE INDEX` | 无独立修改语句 | `DROP INDEX` | 表的派生对象，跟随表走 |
+| 序列 | `CREATE SEQUENCE` | `ALTER SEQUENCE` | `DROP SEQUENCE` | 独立命名对象，不绑定表 |
+| 类型 | `CREATE TYPE` | 无 | `DROP TYPE` | 枚举等复合类型 |
+
+- schema 本身不提供对象清单的单独语句，用 `pg_relations`、`information_schema.tables`、`SHOW TABLES FROM <schema>` 查询。
+- 视图、索引、序列依赖表或 schema 的存在；基表被 `DROP` 后视图查询失败，`RESTORE` 表后恢复。
+- 删除 schema 时子树里的对象不需要逐个删；删除单个对象则只影响它自己。
+
+查看某个 schema 下全部表（`information_schema.tables`）：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT PRIMARY KEY, label VARCHAR);
+SELECT table_catalog, table_schema, table_name
+FROM information_schema.tables
+WHERE table_schema = 'app'
+ORDER BY table_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ table_catalog | table_schema | table_name
+---------------+--------------+------------
+ analytics     | app          | items
+(1 row)
+```
+
+- `information_schema.tables` 的 `table_schema` 列就是 schema 名；按它过滤即可列出某个 schema 的全部表。
+- 与 `pg_relations` 相比，`information_schema.tables` 只列表与视图，不列 schema 本身。
+- 查询结果按 `table_name` 排序，保证输出顺序确定。
+
+## 常见错误与边界
+
+| SQLSTATE | 触发写法 | 含义与处理 |
+| --- | --- | --- |
+| `42P06` | 同名 live schema 已存在再加 `CREATE SCHEMA`；对 live schema 执行 `RESTORE SCHEMA` | schema 重名；改用 `IF NOT EXISTS`，或先查 `pg_namespace.state` |
+| `42P07` | 同名 schema 留有 tombstone 再加 `CREATE SCHEMA` | 先 `PURGE SCHEMA` 释放旧名字 |
+| `3F000` | `DROP SCHEMA` 一个不存在或已 `dropped` 的 schema | 用 `IF EXISTS` 或先核对 `pg_namespace`；已删的用 `RESTORE SCHEMA` 或 `PURGE SCHEMA` |
+| `42P01` | 表或视图被 `DROP` 后按名查询 | `RESTORE` 回来，或重新创建 |
+| `0A000` | `DROP SCHEMA ... CASCADE` | 不支持，`DROP SCHEMA` 本身带走整棵子树 |
+| `42601` | 把 `RENAME SCHEMA` 当独立语句写 | 当前版本不支持，新建 schema 迁对象后删旧 schema |
+
+- `DROP SCHEMA` 不接受对象名字列表，也不接受 `CASCADE`；需要删子树时直接写 `DROP SCHEMA <schema>`。
+- tombstone 存在时，同名对象的新建会被挡住；清理要走 `PURGE SCHEMA`，它只作用于 dropped 对象。
+- 视图依赖基表：只删表不删视图时，表被 `DROP` 后视图查询报 `42P01`，`RESTORE` 表后可读。
+- schema 改名、修改存储参数当前都未实现，报 `0A000`；需要改名时新建 schema、迁对象、删旧 schema。
+- 同名 live schema 与 tombstone 撞名是两码事：前者 `42P06`，后者 `42P07`；已删的 schema 再 `DROP SCHEMA` 按 schema 不存在处理，报 `3F000`。
+
+同一条链上的四个分支按执行顺序各给出一次实测：live 重名、对 live 再 `RESTORE`、tombstone 占名、已删 schema 再 `DROP`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+-- ERROR: 42P06
+CREATE SCHEMA app;
+-- ERROR: 42P06
+RESTORE SCHEMA app;
+DROP SCHEMA app;
+-- ERROR: 42P07
+CREATE SCHEMA app;
+-- ERROR: 3F000
+DROP SCHEMA app;
+PURGE SCHEMA app;
+CREATE SCHEMA app;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+ERROR:  42P06
+ERROR:  42P06
+DROP SCHEMA
+ERROR:  42P07
+ERROR:  3F000
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+```
+
+- `CREATE SCHEMA app` 撞上 `live` 的 `app` 报 `42P06`，对 `live` schema 执行 `RESTORE SCHEMA` 同码；`22P02`、`22023` 这类取值错误与 schema 重名无关。
+- `DROP SCHEMA app` 之后名字仍在 tombstone 里，同名 `CREATE SCHEMA` 报 `42P07`；`PURGE SCHEMA app` 释放名字，建同名 schema 回到命令标签。
+- 对已经 `dropped` 的 schema 再 `DROP SCHEMA` 报 `3F000`，按 schema 不存在处理；`3F000` 的判据是消息 `Schema with name ... does not exist`。
+
+不支持或不存在的写法各给一次实测：`DROP SCHEMA ... CASCADE`、改名都报 `0A000`，`DROP`/`PURGE` 不存在的 schema 报 `3F000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+DROP SCHEMA app CASCADE;
+-- ERROR: 0A000
+ALTER SCHEMA app RENAME TO app_new;
+-- ERROR: 3F000
+DROP SCHEMA app_nosuch;
+-- ERROR: 3F000
+PURGE SCHEMA app_nosuch;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  3F000
+ERROR:  3F000
+```
+
+- `DROP SCHEMA ... CASCADE` 报 `0A000`：`DROP SCHEMA` 本来就会带走整棵子树，不写 `CASCADE`。
+- `ALTER SCHEMA app RENAME TO app_new` 报 `0A000`：schema 改名在当前版本未实现；改名走建新 schema、搬对象、删旧 schema。
+- `DROP SCHEMA` 与 `PURGE SCHEMA` 对不存在的名字都报 `3F000`；写 `IF EXISTS` 时分别返回命令标签与 `ok` 结果集。
+
+## 检查清单
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 限定名 | 语句用 `schema.对象` 明确落点，不依赖会话 `search_path` |
+| 名称冲突 | 新建前用 `IF NOT EXISTS` 或先 `DROP`/`PURGE` 清掉同名残留 |
+| 删除粒度 | 删单个对象用对应 `DROP`；删整棵子树用 `DROP SCHEMA`，不写 `CASCADE` |
+| 清理边界 | 需要恢复时只 `DROP`，不 `PURGE`；`PURGE` 前确认数据已备份 |
+| 依赖核对 | 删表前确认视图、索引已不再依赖它 |
+| 查 system catalog | 用 `pg_relations` 看状态，用 `information_schema.tables` 列表 |
+| 错误收场 | 按 SQLSTATE 区分不存在、重名与未实现三类 |
+
+## 相关
+
+- [数据库操作指南](/sql-language/guides/databases/)：建库、位置、只读注册与库生命周期。
+- [多租户隔离设计指南](/sql-language/guides/multi-tenant-isolation/)：共享 catalog 按 schema 分租户、每租户一个 catalog 的布局与命名冲突。
+- [建表、写入与查询完整指南](/sql-language/guides/tables-and-queries/)：表的写入、修改与约束。
+- [存储与生命周期](/administration/storage-and-lifecycle/)：`DROP`、`RESTORE`、`PURGE` 与空间回收。
+- [临时对象与会话级工作数据完整指南](/sql-language/guides/temporary-objects/)：只在当前连接存在的临时表与临时视图。
+- [system catalog](/internals/system-catalogs/)：`pg_namespace`、`pg_relations`、`pg_views` 的列与含义。
+- [错误码](/appendixes/errors/)：SQLSTATE 分类与客户端处理。

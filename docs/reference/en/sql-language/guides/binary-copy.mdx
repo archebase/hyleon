@@ -1,0 +1,405 @@
+---
+title: COPY Binary Format, Measured
+description: "COPY ... FORMAT binary measured: byte layout of the file header and row records, decoding by column type, table and query exports, round trips, empty tables and NULL, SQLSTATEs for type mismatches and truncated files, option conflicts and unsupported types."
+sidebar:
+  order: 63
+---
+
+## Scope of This Page
+
+This page covers the read and write behaviour of `COPY ... FORMAT binary`: what the written file looks like, which column types the binary format can carry, what the server checks when reading it back, and which SQLSTATE each failure returns. The examples run on an isolated local instance that mounts the writable `analytics` database; all blocks share one `psql` session and run in written order. Output was captured with `psql -X -P pager=off` and stripped of trailing spaces; error blocks start with `\set VERBOSITY sqlstate` and keep only `ERROR:  <SQLSTATE>`. Bytes in a binary file depend on the values and the floating-point representation; the hex values here are copied from the measured run, and another instance or another set of values is read at the same offsets.
+
+`binary` is not a human-readable format. The byte layout of the header and of each record is below; the supported way to read a file is `COPY ... FROM ... WITH (FORMAT binary)`, and to check that it is complete, inspect it with `read_blob` at the offsets in this page. Use `csv` when moving data across versions or tools; see [COPY](/en/sql-language/other-statements/copy/) and [Bulk file loading](/en/clients/copy-bulk-load/). This page does not repeat the option tables or the CSV examples from those pages.
+
+## 1. Write a File and Read It Back
+
+Create a three-column table in `analytics` and insert two rows: one with all three values present, and one with `label` set to NULL and a negative `score`. The insert and query output is:
+
+```sql
+USE analytics;
+CREATE TABLE public.bin_copy_events (id BIGINT, label VARCHAR, score DOUBLE);
+INSERT INTO public.bin_copy_events VALUES (1, 'alpha', 1.5), (2, NULL, -2.25);
+SELECT id, label, score FROM public.bin_copy_events ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label | score
+----+-------+-------
+  1 | alpha |   1.5
+  2 |       | -2.25
+(2 rows)
+```
+
+Write the whole table to a server-side file; the command tag is `COPY 2`, meaning two rows were written:
+
+```sql
+COPY public.bin_copy_events TO '/tmp/hyleon-example/bin-copy/events.bin' WITH (FORMAT binary);
+```
+
+```text
+COPY 2
+```
+
+Create a table with the same structure, read the file back and query it:
+
+```sql
+CREATE TABLE public.bin_copy_target (id BIGINT, label VARCHAR, score DOUBLE);
+COPY public.bin_copy_target FROM '/tmp/hyleon-example/bin-copy/events.bin' WITH (FORMAT binary);
+SELECT id, label, score FROM public.bin_copy_target ORDER BY id;
+```
+
+```text
+CREATE TABLE
+COPY 2
+ id | label | score
+----+-------+-------
+  1 | alpha |   1.5
+  2 |       | -2.25
+(2 rows)
+```
+
+- Both directions use the `COPY N` tag: `TO` reports rows written, `FROM` reports rows read; an empty table reports `COPY 0` in both directions.
+- Reading back requires the column list and column order to match the export; types come from the target table declaration. See section 6.
+
+## 2. File Byte Layout
+
+A binary file is a 19-byte header, one record per row, and a 2-byte end marker. Inspect the 86-byte `events.bin` with `read_blob`: the first 19 bytes, then the size and meaning of each field of the first record:
+
+```sql
+SELECT size(content) AS total_bytes,
+       to_hex(content[1:11]) AS signature,
+       to_hex(content[12:15]) AS flags,
+       to_hex(content[16:19]) AS header_ext_len
+FROM read_blob('/tmp/hyleon-example/bin-copy/events.bin');
+```
+
+```text
+ total_bytes |       signature        |  flags   | header_ext_len
+-------------+------------------------+----------+----------------
+          86 | 5047434F50590AFF0D0A00 | 00000000 | 00000000
+(1 row)
+```
+
+The first record has 3 fields for 3 columns. `content[20:21]` is the field count of record 1 (a big-endian 16-bit `0003`), followed by the length prefix and payload of the first field:
+
+```sql
+SELECT to_hex(content[20:21]) AS row_fields,
+       to_hex(content[22:25]) AS id_len,
+       to_hex(content[26:33]) AS id_payload,
+       to_hex(content[34:37]) AS label_len,
+       to_hex(content[38:42]) AS label_payload
+FROM read_blob('/tmp/hyleon-example/bin-copy/events.bin');
+```
+
+```text
+ row_fields |  id_len  |    id_payload    | label_len | label_payload
+------------+----------+------------------+-----------+---------------
+ 0003       | 00000008 | 0000000000000001 | 00000005  | 616C706861
+(1 row)
+```
+
+- Header: the 11-byte signature `PGCOPY\n\xff\r\n\x00` (`5047434F50590AFF0D0A00`), then a big-endian 32-bit flags word and a 32-bit header extension length, both `00000000` in the measured file; the export carries no OIDs and no header extension.
+- Each record: a big-endian 16-bit field count, then for each field a big-endian 32-bit length prefix and its payload. A length of `FFFFFFFF` means NULL and has no payload.
+- End of file: `FF FF` (a big-endian 16-bit `-1`) closing the record list.
+- A `BIGINT` payload is 8 big-endian bytes (`1` is `0000000000000001`); a `VARCHAR` payload is UTF-8 without a terminator (`alpha` is the 5 bytes `616C706861`); a `DOUBLE` payload is IEEE 754 double precision in 8 big-endian bytes (`1.5` is `3FF8000000000000`, `-2.25` is `C002000000000000`).
+
+The second record has `0003` fields, its `label` NULL is `FFFFFFFF`, and its negative `score` takes 8 bytes of payload just like a positive one:
+
+```sql
+SELECT to_hex(content[55:56]) AS second_fields,
+       to_hex(content[57:60]) AS second_id_len,
+       to_hex(content[61:68]) AS second_id_payload,
+       to_hex(content[69:72]) AS second_label_len,
+       to_hex(content[73:80]) AS second_score_len_payload,
+       to_hex(content[81:84]) AS second_score_payload,
+       to_hex(content[85:86]) AS trailer
+FROM read_blob('/tmp/hyleon-example/bin-copy/events.bin');
+```
+
+```text
+ second_fields | second_id_len | second_id_payload | second_label_len | second_score_len_payload | second_score_payload | trailer
+---------------+---------------+-------------------+------------------+--------------------------+----------------------+---------
+ 0003          | 00000008      | 0000000000000002  | FFFFFFFF         | 00000008C0020000         | 00000000             | FFFF
+(1 row)
+```
+
+- `content[73:80]` is the `score` length prefix `00000008` followed by the first 4 payload bytes `C0020000`; `content[81:84]` is the last 4 payload bytes `00000000`. Together `C002000000000000` is `-2.25`.
+- To check that a file is complete, verify the three parts: the 19-byte header signature and flags, the field count of each record, and the trailing `FF FF`. A wrong signature, a field count that does not match, or a file that ends mid-record all return `22P04` on read (section 6).
+
+## 3. Column Type Coverage
+
+Writing encodes each column type in its PostgreSQL binary representation; reading decodes it against the target column type. A seven-column table confirms that the common scalar types round-trip:
+
+```sql
+CREATE TABLE public.bin_typed (id BIGINT, flag BOOLEAN, ts TIMESTAMP, d DATE, u UUID, dec DECIMAL(10,2), b BLOB);
+INSERT INTO public.bin_typed VALUES (1, true, TIMESTAMP '2024-01-02 03:04:05', DATE '2024-01-02',
+  '11111111-2222-3333-4444-555555555555', 12.34, '\x0102'::BLOB);
+COPY public.bin_typed TO '/tmp/hyleon-example/bin-copy/typed.bin' WITH (FORMAT binary);
+CREATE TABLE public.bin_typed_target (id BIGINT, flag BOOLEAN, ts TIMESTAMP, d DATE, u UUID, dec DECIMAL(10,2), b BLOB);
+COPY public.bin_typed_target FROM '/tmp/hyleon-example/bin-copy/typed.bin' WITH (FORMAT binary);
+SELECT id, flag, ts, d, u, dec, octet_length(b) AS b_bytes FROM public.bin_typed_target;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COPY 1
+CREATE TABLE
+COPY 1
+ id | flag |         ts          |     d      |                  u                   |  dec  | b_bytes
+----+------+---------------------+------------+--------------------------------------+-------+---------
+  1 | t    | 2024-01-02 03:04:05 | 2024-01-02 | 11111111-2222-3333-4444-555555555555 | 12.34 |       3
+(1 row)
+```
+
+`JSON`, `TEXT[]` and `BIGINT[]` round-trip too: arrays are encoded by element type, and NULL elements survive inside the array payload. The next example writes an array with a NULL element and a `JSON` document to a file and reads them back:
+
+```sql
+CREATE TABLE public.bin_arrays (id INTEGER, nums BIGINT[], doc JSON);
+INSERT INTO public.bin_arrays VALUES (1, ARRAY[NULL, 5]::BIGINT[], '{"a": 1}'), (2, ARRAY[NULL]::BIGINT[], '{"b": [1, 2]}');
+COPY public.bin_arrays TO '/tmp/hyleon-example/bin-copy/arrays.bin' WITH (FORMAT binary);
+CREATE TABLE public.bin_arrays_target (id INTEGER, nums BIGINT[], doc JSON);
+COPY public.bin_arrays_target FROM '/tmp/hyleon-example/bin-copy/arrays.bin' WITH (FORMAT binary);
+SELECT id, nums, doc FROM public.bin_arrays_target ORDER BY id;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+COPY 2
+CREATE TABLE
+COPY 2
+ id |   nums   |     doc
+----+----------+-------------
+  1 | {NULL,5} | {"a":1}
+  2 | {NULL}   | {"b":[1,2]}
+(2 rows)
+```
+
+- Supported scalars: boolean, the integer family, floating point, `VARCHAR`, `BLOB`, dates, times and timestamps including `TIMESTAMP WITH TIME ZONE`, `DECIMAL` and `UUID`; `LIST` and `ARRAY` recurse on the element type.
+- Arrays may contain NULL elements; an array with a NULL sub-array or ragged nesting has no binary representation and returns `0A000` on export.
+- Unsupported column types return `0A000` at export: for example `STRUCT`, `MAP` and `INTERVAL`, see section 7.
+
+## 4. Exporting a Query
+
+`COPY (SELECT ...) TO ... WITH (FORMAT binary)` writes a query result to a file. Column names and types come from the query output columns, not from any table declaration:
+
+```sql
+COPY (SELECT 7::BIGINT AS id, 'x'::VARCHAR AS label) TO '/tmp/hyleon-example/bin-copy/query.bin' WITH (FORMAT binary);
+CREATE TABLE public.bin_query_target (id BIGINT, label VARCHAR);
+COPY public.bin_query_target FROM '/tmp/hyleon-example/bin-copy/query.bin' WITH (FORMAT binary);
+SELECT id, label FROM public.bin_query_target;
+```
+
+```text
+COPY 1
+CREATE TABLE
+COPY 1
+ id | label
+----+-------
+  7 | x
+(1 row)
+```
+
+An empty table writes a file with only the header and the end marker; reading it back returns 0 rows without an error:
+
+```sql
+CREATE TABLE public.bin_empty (id BIGINT, label VARCHAR);
+COPY public.bin_empty TO '/tmp/hyleon-example/bin-copy/empty.bin' WITH (FORMAT binary);
+COPY public.bin_empty FROM '/tmp/hyleon-example/bin-copy/empty.bin' WITH (FORMAT binary);
+SELECT count_star() AS rows FROM public.bin_empty;
+```
+
+```text
+CREATE TABLE
+COPY 0
+COPY 0
+ rows
+------
+    0
+(1 row)
+```
+
+- The column order of a query export is the column order of the target table on read; if a query column type changes between versions, the read decodes against the new type and may return `22P02` or `22P04`.
+- The binary file of an empty table is 21 bytes (19-byte header + 2-byte end marker); nothing extra is needed.
+
+## 5. Server Files and Client Directions
+
+The path in `COPY ... TO '/path'` and `FROM '/path'` is resolved by the server and the file lives on server storage; use `\copy` for client-local files, see [Bulk file loading](/en/clients/copy-bulk-load/). `TO STDOUT` writes the binary data straight to the client; the result is a byte stream with the `PGCOPY` signature that cannot be copied into a file as text:
+
+```sql
+COPY public.bin_copy_events TO STDOUT WITH (FORMAT binary);
+```
+
+- The command tag is still `COPY 2`; the data section written by `COPY ... TO STDOUT` is raw bytes with the `PGCOPY` signature, which psql puts on standard output, so a terminal shows non-printable bytes as garbage or blanks. This page does not copy that output as a readable result block; to inspect bytes, read the server file at the offsets in section 2.
+- `TO STDOUT` and `TO '<path>'` share the same byte layout; either can stand in for the other for the same database.
+- `FROM STDIN` sends bytes from the client in the header-and-record format; if the client does not send the complete byte stream, the server returns `22P04` when it runs out of data.
+- A missing or unwritable server directory returns `58P01` on `COPY ... TO`; a missing input file returns `58P01` on `COPY ... FROM`.
+
+## 6. Read-Back Checks and Error Branches
+
+On read the server checks the header and field counts first, then decodes each field against the target column type; if any step fails the whole `COPY` fails and the target table receives no rows. Create three target tables to reproduce a type mismatch (`score` declared `VARCHAR` instead of `DOUBLE`), a column order mismatch and a column count mismatch:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.bin_bad_type (id BIGINT, label VARCHAR, score VARCHAR);
+-- ERROR: 22P02
+COPY public.bin_bad_type FROM '/tmp/hyleon-example/bin-copy/events.bin' WITH (FORMAT binary);
+CREATE TABLE public.bin_bad_order (score DOUBLE, id BIGINT, label VARCHAR);
+-- ERROR: 22P04
+COPY public.bin_bad_order FROM '/tmp/hyleon-example/bin-copy/events.bin' WITH (FORMAT binary);
+CREATE TABLE public.bin_bad_count (id BIGINT, label VARCHAR);
+-- ERROR: 22P04
+COPY public.bin_bad_count FROM '/tmp/hyleon-example/bin-copy/events.bin' WITH (FORMAT binary);
+```
+
+```text
+CREATE TABLE
+ERROR:  22P02
+CREATE TABLE
+ERROR:  22P04
+CREATE TABLE
+ERROR:  22P04
+```
+
+- Type mismatch: the binary format carries no type tags, so the server decodes against the target column type. When the byte length does not fit the declared type the read returns `22P02` (the 8 bytes of a `DOUBLE` are read as a `VARCHAR` payload, and the bytes after the length prefix are not what the column expects).
+- Column order mismatch: the first record has the right field count (3 in both cases), but the first field's 8 bytes are parsed as a length prefix and the following check fails with `22P04`; a column count mismatch fails at the record header with `22P04` as well.
+- A failed `COPY` leaves no partial rows: all three target tables have 0 rows afterwards, confirmed below.
+
+All three failed reads leave 0 rows, which shows that `COPY ... FROM` writes the batch as a unit and never leaves half a batch behind:
+
+```sql
+SELECT count_star() AS rows FROM public.bin_bad_type;
+SELECT count_star() AS rows FROM public.bin_bad_order;
+SELECT count_star() AS rows FROM public.bin_bad_count;
+```
+
+```text
+ rows
+------
+    0
+(1 row)
+
+ rows
+------
+    0
+(1 row)
+
+ rows
+------
+    0
+(1 row)
+```
+
+An incomplete file returns `22P04` too: truncating the 86-byte file by 3 bytes makes the read return 0 rows, and a missing file returns `58P01`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.bin_from_check (id BIGINT, label VARCHAR);
+-- ERROR: 22P04
+COPY public.bin_from_check FROM '/tmp/hyleon-example/bin-copy/truncated.bin' WITH (FORMAT binary);
+-- ERROR: 58P01
+COPY public.bin_from_check FROM '/tmp/hyleon-example/bin-copy/no_such.bin' WITH (FORMAT binary);
+SELECT count_star() AS rows FROM public.bin_from_check;
+```
+
+```text
+CREATE TABLE
+ERROR:  22P04
+ERROR:  58P01
+ rows
+------
+    0
+(1 row)
+```
+
+- The truncated-file message is `unexpected EOF in COPY data`, classified as `22P04` by SQLSTATE.
+- A failed read keeps the row count the table had before the attempt (an empty table stays at 0 rows); the attempt neither adds nor removes rows.
+- A wrong header signature, a flags word with the OID bit, or data after the end marker all return `22P04` as well.
+
+## 7. Options and Unsupported Constructs
+
+The binary format carries no header, delimiter or escape, so those options are rejected on `binary`; error messages are plain text and scripts classify by SQLSTATE only:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+COPY public.bin_copy_events TO '/tmp/hyleon-example/bin-copy/dir.bin' WITH (FORMAT binary, HEADER true);
+-- ERROR: 42601
+COPY public.bin_copy_events TO '/tmp/hyleon-example/bin-copy/dir.bin' WITH (FORMAT binary, DELIMITER ',');
+-- ERROR: 42601
+COPY public.bin_copy_events TO '/tmp/hyleon-example/bin-copy/dir.bin' WITH (FORMAT binary, NULL 'x');
+```
+
+```text
+ERROR:  0A000
+ERROR:  42601
+ERROR:  42601
+```
+
+- `HEADER` returns `0A000` in binary mode (`cannot specify HEADER in BINARY mode`); `DELIMITER` and `NULL` return `42601` (`cannot specify DELIMITER in BINARY mode`, `cannot specify NULL in BINARY mode`).
+- The option checks on `COPY ... TO` classify by SQLSTATE: the same `binary` options return the same codes for `STDOUT` and for a server file; an unsupported `FORMAT` returns `22023` and an unknown option name returns `42601`. The full table is in [Bulk file loading](/en/clients/copy-bulk-load/).
+
+Unsupported column types are rejected on export and are not accepted on read either. The following query exports a `STRUCT`, a `MAP` and an `INTERVAL` column once each and gets `0A000` each time:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+COPY (SELECT 1 AS id, {'a': 1} AS s) TO '/tmp/hyleon-example/bin-copy/struct.bin' WITH (FORMAT binary);
+-- ERROR: 0A000
+COPY (SELECT 1 AS id, MAP {'x': 1} AS m) TO '/tmp/hyleon-example/bin-copy/map.bin' WITH (FORMAT binary);
+-- ERROR: 0A000
+COPY (SELECT INTERVAL '1 day' AS span) TO '/tmp/hyleon-example/bin-copy/interval.bin' WITH (FORMAT binary);
+```
+
+```text
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+```
+
+- The message for an unsupported type names the column (`the binary format of column "s" has no PostgreSQL binary representation`); scripts handle `0A000`.
+- Ragged arrays and arrays with a NULL sub-array return `0A000` as well; flatten them into scalar columns or switch to `csv`.
+- A missing target directory returns `58P01` on `COPY ... TO`; create the directory first, or confirm server-side writability before the copy step.
+
+## 8. Checklist and Related
+
+| Task | Action | Note |
+| --- | --- | --- |
+| Move a table inside one deployment | `COPY ... TO ... (FORMAT binary)` then `COPY ... FROM` | Connections, column order and column types must agree on both sides; create the directory first |
+| Move a query result | `COPY (SELECT ...) TO ... (FORMAT binary)` | Query column order is the target table's column order on read |
+| Check that a file is complete | `read_blob` at the offsets in section 2 | 19-byte header with the `PGCOPY` signature and `00000000` flags, record field counts, `FFFF` end marker |
+| Read returns `22P04` | Compare column count, column order and file length | `22P04` means the data disagrees with the declaration; compare against the target table first |
+| Read returns `22P02` | Compare the target column type with the export type | Binary carries no type tags; rewrite the file when the type changed |
+| Export returns `0A000` | Check the column types against the supported set | `STRUCT`, `MAP`, `INTERVAL` and ragged arrays cannot use binary |
+| Choose a format | `csv` across versions or tools; `binary` for same-version internal moves | Binary files carry no header and are not human-readable |
+
+- Binary export is not readable, but it preserves the full type and column order; round-trip a small sample before moving a full table.
+- Confirm the target directory exists before writing; confirm the file is complete (expected size and record count) before reading.
+- This page covers the measured `binary` behaviour only; the full option set, CSV and dataset formats are in [COPY](/en/sql-language/other-statements/copy/), [Bulk file loading](/en/clients/copy-bulk-load/) and [Import and export](/en/sql-language/guides/import-and-export/).
+
+## Related
+
+- [COPY](/en/sql-language/other-statements/copy/)
+- [Bulk file loading](/en/clients/copy-bulk-load/)
+- [Import and export guide](/en/sql-language/guides/import-and-export/)
+- [Dataset files and table lifecycle](/en/sql-language/guides/dataset-files-and-lifecycle/)
+- [Error codes](/en/appendixes/errors/)

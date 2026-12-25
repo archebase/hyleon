@@ -1,0 +1,582 @@
+---
+title: "Type OIDs and registration types, measured"
+description: "The five registration types (regtype, regclass, regproc, regprocedure, regnamespace) resolving a name or a numeric OID literal to an object OID, measured: type names and engine type aliases, numeric literals, object names and the three-part name boundary, the pg_type typname table, format_type typemod decorations, the column name when no alias is given, and error branches with SQLSTATEs."
+sidebar:
+  order: 72
+---
+
+## Scope of This Page
+
+System views and `pg_attribute` record object identity by OID: a column's `atttypid` is a type OID, `pg_class.oid` is a table OID, and `pg_namespace.oid` is a schema OID. People read names while SQL compares OIDs, and **registration types** bridge the two: `'integer'::pg_catalog.regtype` yields `23`, `'public.events'::pg_catalog.regclass` yields the table OID, and `'1255'::pg_catalog.regproc` yields a function OID. `format_type` goes back from an OID to the declared type name.
+
+This page measures the rules of the five registration types and the display rules of `format_type`: which table `regtype`, `regclass`, `regproc`, `regprocedure` and `regnamespace` look in, how names and numeric OID literals resolve, what a missing name returns, why a three-part name does not resolve, the `typname` to OID table in `pg_type`, the `typemod` decorations and array types of `format_type(oid, typemod)`, and the quirk that the column name becomes the rewritten SQL text when no alias is given.
+
+- Signatures and per-function examples are in the [System information functions complete guide](/en/sql-language/guides/system-information-functions/) and [Conversion functions](/en/sql-language/functions-and-operators/conversion/); type display mapping is in [Data types](/en/sql-language/data-types/).
+- Columns and readable range of system catalog views are in [System catalogs](/en/internals/system-catalogs/); querying and repairing object state is in the [Operational recovery complete guide](/en/sql-language/guides/operational-recovery/).
+- SQLSTATE meanings are in [Error codes](/en/appendixes/errors/); the boundary between `::regclass` and the space functions is in the [Operational recovery complete guide](/en/sql-language/guides/operational-recovery/).
+
+The examples run in the `analytics` database under the `public` schema. Output was captured with `psql -X -P pager=off` and trailing spaces stripped; error examples set `\set VERBOSITY sqlstate` first so only the SQLSTATE is shown. **Type OIDs (`pg_type.oid`) are fixed by the type catalog and are the same on every instance; object OIDs (table, view, schema and function numbers) are assigned in registration order inside an instance and vary between instances.** Outputs that contain object OIDs show the shape only; the prose explains how to get deterministic results with equality comparisons.
+
+## Preparing the Example Objects
+
+The examples below share the `analytics` database and one table, `public.events`. Recreate `analytics`, create the table, insert two rows, and confirm the table name:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  ts TIMESTAMP,
+  score DECIMAL(10,2),
+  vec FLOAT[4]
+);
+INSERT INTO public.events VALUES
+  (1, 'login', TIMESTAMP '2026-01-01 08:00:00', 9.50, [1,2,3,4]),
+  (2, 'logout', TIMESTAMP '2026-01-01 09:30:00', 4.25, [4,3,2,1]);
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+`public.events` has five columns: `id BIGINT`, `kind VARCHAR`, `ts TIMESTAMP`, `score DECIMAL(10,2)` and `vec FLOAT[4]`. The type OIDs and `format_type` examples below all read this table's columns.
+
+## 1. The Five Registration Types
+
+A registration type is a special SQL type name written on the right of `::` or `CAST(... AS ...)` that turns a text literal into an object OID. Hyleon currently supports five, grouped by what they resolve:
+
+| Registration type | Resolves to | Data source | Typical use |
+| --- | --- | --- | --- |
+| `regtype` | type OID | `pg_type.typname` plus the engine-name to OID mapping | `atttypid = 'int4'::regtype` |
+| `regclass` | table, view, sequence OID | `pg_class` in the current catalog, then the table, view and sequence listings | `attrelid = 'public.events'::regclass`, space functions |
+| `regproc` | function OID | function names in the function listing | lookup a function OID by name |
+| `regprocedure` | function OID | the same name lookup as `regproc` | the parameter-type spelling behaves like `regproc` |
+| `regnamespace` | schema OID | schema names in the schema listing | lookup a schema OID by name |
+
+All five type names accept a `pg_catalog.` prefix: `'integer'::pg_catalog.regtype` equals `'integer'::regtype`, and the names also work as column types (`SELECT pg_typeof('integer'::pg_catalog.regtype)` is `bigint`, see below).
+
+- The literal may be a string literal (single quotes) or a numeric literal; the `::` form runs the registration lookup for both, while `CAST(... AS ...)` only converts an integer and does not resolve names (see sections 3 and 9).
+- All five registration types return the OID number itself; in comparisons, aggregates and arithmetic it behaves as `BIGINT`.
+- Registration types have no reverse form that prints a name: `SELECT 'integer'::regtype` prints `23`, not `integer`. Use `format_type` to show a name (section 7).
+
+## 2. regtype: Type Names and Engine Type Names to OID
+
+`regtype` resolves a type name to `pg_type.oid`. A name is looked up two ways: first `pg_type.typname` (and the qualified `pg_catalog.<typname>`), then the engine type name is mapped to the matching `pg_type` row. The example lists four common spellings at once:
+
+```sql
+USE analytics;
+SELECT 'integer'::pg_catalog.regtype AS integer_oid,
+       'int4'::pg_catalog.regtype AS int4_oid,
+       'text'::pg_catalog.regtype AS text_oid,
+       'numeric'::pg_catalog.regtype AS numeric_oid;
+```
+
+```text
+SET
+ integer_oid | int4_oid | text_oid | numeric_oid
+-------------+----------+----------+-------------
+          23 |       23 |     1043 |        1700
+(1 row)
+```
+
+- `integer` and `int4` both give `23`: the `pg_type.typname` row says `int4` and `integer` is an engine type name that maps to the same OID.
+- `text` gives `1043`, the same OID as `varchar`: Hyleon's string type has one `pg_type` row named `varchar`, and `text` is an alias.
+- A `pg_catalog.` prefix behaves like the bare name; here are a few more common names and engine aliases:
+
+```sql
+USE analytics;
+SELECT 'pg_catalog.int4'::pg_catalog.regtype AS qualified_oid,
+       'int'::pg_catalog.regtype AS int_oid,
+       'bigint'::pg_catalog.regtype AS bigint_oid,
+       'varchar'::pg_catalog.regtype AS varchar_oid;
+```
+
+```text
+SET
+ qualified_oid | int_oid | bigint_oid | varchar_oid
+---------------+---------+------------+-------------
+            23 |      23 |         20 |        1043
+(1 row)
+```
+
+| Name | Result | Note |
+| --- | --- | --- |
+| `integer`, `int`, `int4` | `23` | the same type OID |
+| `bigint`, `int8` | `20` | `pg_type.typname` says `int8` |
+| `smallint`, `int2` | `21` | `pg_type.typname` says `int2` |
+| `double`, `float8` | `701` | engine name `double` maps to `float8` |
+| `float`, `float4` | `700` | engine name `float` maps to `float4` |
+| `varchar`, `text` | `1043` | `text` is an alias with no `pg_type` row of its own |
+| `boolean`, `bool` | `16` | `pg_type.typname` says `bool` |
+| `blob`, `bytea` | `17` | `pg_type.typname` says `bytea` |
+| `timestamp` | `1114` | same as `pg_type.typname` |
+| `numeric`, `decimal` | `1700` | engine name `decimal` maps to `numeric` |
+| `uuid` | `2950` | — |
+| `date` | `1082` | — |
+| `interval` | `1186` | — |
+
+- The name lookup is **case-sensitive**: `'BOOL'::regtype` and `'Integer'::regtype` are not found and return NULL; write lowercase names or the `pg_type.typname` spelling.
+- `'tinyint'::regtype` returns NULL: the engine `tinyint` has no `pg_type` row and is not in the alias table.
+- A type name that is not found yields NULL rather than an error (see the NULL test in section 9).
+
+### 2.1 Comparing Column Types with OIDs
+
+The usual use of `regtype` is filtering or checking a column type with `atttypid = 'int4'::regtype`, without knowing the numeric OID. The query below reads `public.events` column types and compares the `id` column's `BIGINT` with `int8`:
+
+```sql
+USE analytics;
+SELECT a.attname, a.atttypid, format_type(a.atttypid, a.atttypmod) AS declared_type
+FROM pg_catalog.pg_attribute a
+WHERE a.attrelid = 'public.events'::pg_catalog.regclass AND a.attnum > 0
+ORDER BY a.attnum;
+```
+
+```text
+SET
+ attname | atttypid | declared_type
+---------+----------+---------------
+ id      |       20 | int8
+ kind    |     1043 | varchar
+ ts      |     1114 | timestamp
+ score   |     1700 | numeric(10,2)
+ vec     |     1021 | float4[]
+(5 rows)
+```
+
+`id` has `atttypid` `20` and `'int8'::regtype` is `20` too. The equality comparison is deterministic and does not depend on the instance:
+
+```sql
+USE analytics;
+SELECT a.attname
+FROM pg_catalog.pg_attribute a
+WHERE a.attrelid = 'public.events'::pg_catalog.regclass AND a.atttypid = 'int8'::pg_catalog.regtype
+ORDER BY a.attnum;
+```
+
+```text
+SET
+ attname
+---------
+ id
+(1 row)
+```
+
+- `FLOAT[4]` is stored as an array type in the system catalog: `atttypid` is `1021` (`float4[]`) and `format_type` shows `float4[]`; the dimension lives only in `DESCRIBE` and the type itself.
+- `DECIMAL(10,2)` has `atttypid` `1700` (`numeric`); precision and scale live in `atttypmod` and `format_type` reassembles `numeric(10,2)` (section 7).
+- Read column types with `pg_attribute.atttypid` plus `format_type`; the column-name and OID reference is in [System catalogs](/en/internals/system-catalogs/).
+
+## 3. Numeric OID Literals
+
+A registration type accepts a string literal that is all decimal digits and treats it as the OID directly. Numeric OIDs are used to compare against a known number in scripts, or to pin built-in types across instances:
+
+```sql
+USE analytics;
+SELECT '23'::pg_catalog.regtype AS oid_text,
+       '1043'::pg_catalog.regtype AS varchar_oid,
+       '1700'::pg_catalog.regtype AS numeric_oid,
+       'missing_type'::pg_catalog.regtype AS missing;
+```
+
+```text
+SET
+ oid_text | varchar_oid | numeric_oid | missing
+----------+-------------+-------------+---------
+       23 |        1043 |        1700 |
+(1 row)
+```
+
+- `'23'::regtype` and `'integer'::regtype` both give `23`; a numeric literal skips the catalog lookup and is used as the OID.
+- `'missing_type'` is a non-numeric name, goes through the name lookup, and is not found, giving NULL.
+- Only a whole decimal-digit string is treated as an OID: `'1.5'`, `'-1'` and `'99999999999'` are not valid OIDs, go through the name lookup below, and yield NULL.
+- `'23'::regtype::text` gives the string `23`, and `'23'::regtype = 23` is `true`, so the value can be compared with `pg_class.oid` directly.
+
+```sql
+USE analytics;
+SELECT '23'::pg_catalog.regtype = 23 AS equals_number,
+       '23'::pg_catalog.regtype::text AS as_text,
+       23::pg_catalog.regtype AS numeric_literal_cast;
+```
+
+```text
+SET
+ equals_number | as_text | numeric_literal_cast
+---------------+---------+----------------------
+ t             | 23      |                   23
+(1 row)
+```
+
+- `23::regtype` (an unquoted numeric literal) equals `'23'::regtype`; the `::` prefix form enters the registration rewrite while `CAST('integer' AS ...)` does not reach the name lookup, see section 9.
+- The result type is `BIGINT`: it takes part in arithmetic, sorting and aggregation and is not truncated as text.
+
+```sql
+USE analytics;
+SELECT pg_typeof('integer'::pg_catalog.regtype) AS cast_result_type,
+       'integer'::pg_catalog.regtype::text AS as_text;
+```
+
+```text
+SET
+ cast_result_type | as_text
+------------------+---------
+ bigint           | 23
+(1 row)
+```
+
+## 4. regclass: Object Names to OIDs and the Three-Part Name Boundary
+
+`regclass` resolves an object name to an object OID: it first looks in `pg_class` of the current catalog (`relname` or `nspname.relname`), then falls back to the table, view and sequence listings in that order. The example looks up `events` in three spellings:
+
+```sql
+USE analytics;
+SELECT 'events'::pg_catalog.regclass AS one_part,
+       'public.events'::pg_catalog.regclass AS two_part,
+       'analytics.public.events'::pg_catalog.regclass AS three_part;
+```
+
+```text
+SET
+ one_part | two_part | three_part
+----------+----------+------------
+       15 |       15 |
+(1 row)
+```
+
+- The one-part name `events` resolves through the session `search_path` (currently `analytics.public`) and the two-part `public.events` through the schema; both give the same object OID, and the `15` in the output is a number assigned inside the instance.
+- **The three-part name `analytics.public.events` resolves to nothing**: `regclass` only looks for objects in the current catalog and does not resolve cross-catalog qualified names, so the result is NULL. Pass object names as qualified text to the space functions (such as `pg_relation_size('analytics.public.events')`), or `USE analytics` first.
+- Do not assert on the concrete number; use equality:
+
+```sql
+USE analytics;
+SELECT 'events'::pg_catalog.regclass = 'public.events'::pg_catalog.regclass AS same_object,
+       'missing'::pg_catalog.regclass IS NULL AS missing_is_null;
+```
+
+```text
+SET
+ same_object | missing_is_null
+-------------+-----------------
+ t           | t
+(1 row)
+```
+
+- `regclass` also accepts objects in `pg_class` such as system views, and the schema-qualified name equals the unqualified one:
+
+```sql
+USE analytics;
+SELECT 'pg_catalog.pg_type'::pg_catalog.regclass = 'pg_type'::pg_catalog.regclass AS qualified_matches_unqualified;
+```
+
+```text
+SET
+ qualified_matches_unqualified
+-------------------------------
+ t
+(1 row)
+```
+
+- Tables, views, sequences and the views in `pg_catalog` are all covered by `pg_class`; an unknown name returns NULL rather than an error.
+- Object OIDs vary by instance: the same table may get a different number on a new instance. In prose or scripts compare the expression `'schema.table'::regclass` with `attrelid`/`relid` instead of hard-coding the number.
+
+## 5. regproc, regprocedure and regnamespace
+
+`regproc` and `regprocedure` share one function-name lookup: a function name or `schema.function` looks up the function OID in the function listing. The two currently behave the same:
+
+```sql
+USE analytics;
+SELECT 'pg_typeof'::pg_catalog.regproc = 'pg_catalog.pg_typeof'::pg_catalog.regproc AS same_proc,
+       'missing_fn'::pg_catalog.regproc IS NULL AS missing_proc_is_null;
+```
+
+```text
+SET
+ same_proc | missing_proc_is_null
+-----------+----------------------
+ t         | t
+(1 row)
+```
+
+`regnamespace` resolves a schema name to a schema OID and also accepts one-part names and numeric OID literals:
+
+```sql
+USE analytics;
+SELECT 'public'::pg_catalog.regnamespace = 'pg_catalog'::pg_catalog.regnamespace AS same_ns,
+       'missing_ns'::pg_catalog.regnamespace IS NULL AS missing_ns_is_null;
+```
+
+```text
+SET
+ same_ns | missing_ns_is_null
+---------+--------------------
+ f       | t
+(1 row)
+```
+
+- `'public'` and `'pg_catalog'` are two different schemas, so the comparison is `f`; `'missing_ns'` is not found and is NULL.
+- `regproc` and `regprocedure` both accept numeric OID literals, so they compare with `pg_proc.oid` directly:
+
+```sql
+USE analytics;
+SELECT '1255'::pg_catalog.regproc AS regproc_oid,
+       '1255'::pg_catalog.regprocedure AS regprocedure_oid;
+```
+
+```text
+SET
+ regproc_oid | regprocedure_oid
+-------------+------------------
+        1255 |             1255
+(1 row)
+```
+
+- Function-name lookup is also case-sensitive; overloaded functions resolve to one OID by name, and the parameter-type spelling of `regprocedure` is not distinguished from `regproc` today.
+- Object OIDs (functions, schemas) vary by instance like table OIDs; compare for a deterministic result instead of hard-coding numbers.
+
+## 6. pg_type: typname and OID
+
+`pg_type` is the type OID table: `typname` is the type name and `oid` is the number used by registration types and `pg_attribute.atttypid`. Query a set of common types:
+
+```sql
+USE analytics;
+SELECT oid, typname FROM pg_catalog.pg_type WHERE oid IN (16, 20, 23, 701, 1043, 1700) ORDER BY oid;
+```
+
+```text
+SET
+ oid  | typname
+------+---------
+   16 | bool
+   20 | int8
+   23 | int4
+  701 | float8
+ 1043 | varchar
+ 1700 | numeric
+(6 rows)
+```
+
+- `pg_type.typname` holds PostgreSQL short names (`int4`, `int8`, `varchar`); engine-side type names (`integer`, `bigint`, `double`) map to the same rows, see section 2.
+- The `pg_type` OIDs are fixed by the type catalog and are the same on every instance of this version; compare column types by OID and show names with `format_type`.
+- Columns and readable views of `pg_type` are in [System catalogs](/en/internals/system-catalogs/); more display differences for `typname` on the `information_schema.columns` side are in [Data types](/en/sql-language/data-types/).
+
+## 7. format_type: Declared Type Names and typemod Decorations
+
+`format_type(oid, typemod)` returns the declared type name from a type OID and modifier and is read together with `pg_attribute.atttypid` and `atttypmod`. Only a few types carry a `typemod` decoration: `varchar(n)` has `n + 4`, `numeric(p,s)` packs precision and scale, and time types carry a precision; other types ignore `typemod`, and `-1` means no modifier. Plain scalars and arrays first:
+
+```sql
+USE analytics;
+SELECT format_type(1007, 8) AS int4_mod, format_type(1016, 8) AS int8_mod,
+       format_type(1021, 8) AS float4_mod, format_type(1000, 8) AS bool_mod;
+```
+
+```text
+SET
+ int4_mod | int8_mod | float4_mod | bool_mod
+----------+----------+------------+----------
+ int4[]   | int8[]   | float4[]   | bool[]
+(1 row)
+```
+
+`int4[]`, `int8[]`, `float4[]` and `bool[]` ignore `typemod` (passing `8` shows no length): these array types have no printable modifier and print the element type plus `[]`.
+
+```sql
+USE analytics;
+SELECT format_type(1015, 14) AS varchar_mod, format_type(1183, 3) AS time_mod,
+       format_type(1270, 3) AS timetz_mod, format_type(1185, 3) AS timestamptz_mod;
+```
+
+```text
+SET
+  varchar_mod  | time_mod  | timetz_mod  | timestamptz_mod
+---------------+-----------+-------------+------------------
+ varchar(10)[] | time(3)[] | timetz(3)[] | timestamptz(3)[]
+(1 row)
+```
+
+- `varchar`'s `typemod` is length plus 4: `14` prints `varchar(10)`; the array `varchar[]` carries the element length too.
+- The `typemod` of `time`, `timetz`, `timestamptz` and `timestamp` is fractional precision; `3` prints `(3)`.
+- `numeric` arrays and scalars keep their own `(p,s)` decoration; only `numeric[]` prints the array element's decoration:
+
+```sql
+USE analytics;
+SELECT format_type(1115, 3) AS timestamp_mod, format_type(1231, 327686) AS numeric_array_mod,
+       format_type(1007, -1) AS int4_array, format_type(1700, 1179655) AS numeric_mod;
+```
+
+```text
+SET
+ timestamp_mod  | numeric_array_mod | int4_array |  numeric_mod
+----------------+-------------------+------------+---------------
+ timestamp(3)[] | numeric(5,2)[]    | int4[]     | numeric(18,3)
+(1 row)
+```
+
+- `numeric`'s `typemod` packs precision and scale: `327686` decodes to `numeric(5,2)` and `1179655` to `numeric(18,3)`.
+- `-1` means no modifier; `0` prints `varchar(0)` for `varchar` and an undecorated `numeric` for `numeric`:
+
+```sql
+USE analytics;
+SELECT format_type(1043, -1) AS varchar_bare, format_type(1043, 14) AS varchar_10,
+       format_type(1700, -1) AS numeric_bare, format_type(1700, 0) AS numeric_zero;
+```
+
+```text
+SET
+ varchar_bare | varchar_10  | numeric_bare | numeric_zero
+--------------+-------------+--------------+--------------
+ varchar      | varchar(10) | numeric      | numeric
+(1 row)
+```
+
+- An unknown OID or NULL returns NULL without an error: `format_type(NULL, -1)` and `format_type(999999, -1)` are both empty.
+
+```sql
+USE analytics;
+SELECT format_type(NULL, -1) AS null_oid, format_type(999999, -1) AS unknown_oid;
+```
+
+```text
+SET
+ null_oid | unknown_oid
+----------+-------------
+          |
+(1 row)
+```
+
+## 8. The Column Name Without an Alias
+
+A registration type literal is rewritten during parsing into a subquery that looks up the OID. **Without a column alias the result set column name is the whole rewritten SQL text**, not a short name like `'integer'::regtype`; callers that read the result by column name are affected by that long name. Add an `AS` alias:
+
+```sql
+USE analytics;
+SELECT 'integer'::pg_catalog.regtype AS integer_oid;
+```
+
+```text
+SET
+ integer_oid
+-------------
+          23
+(1 row)
+```
+
+- The unaliased `SELECT 'integer'::regtype;` prints a whole `(SELECT COALESCE((SELECT oid FROM pg_catalog.pg_type ...` line as the header; the width and name are unusable. Always write `AS` in scripts.
+- The alias changes only the column name, not the value: it is still the `BIGINT` OID.
+- The same rule applies to all five registration types: add an alias whenever `'events'::regclass` or `'public'::regnamespace` appears in a `SELECT` list.
+
+## 9. Error Branches and SQLSTATEs
+
+`::regtype` and `CAST(... AS regtype)` treat their input differently: the `::` form enters the registration rewrite, while the `CAST` form is not rewritten, so non-numeric text is handled as an ordinary type conversion and errors, while numeric text still converts:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT CAST('integer' AS pg_catalog.regtype) AS cast_form;
+SELECT CAST('23' AS pg_catalog.regtype) AS cast_form_oid;
+SELECT '23'::pg_catalog.regtype::int AS int_form;
+SELECT 23::pg_catalog.regtype AS numeric_literal_cast;
+```
+
+```text
+SET
+ERROR:  22P02
+ cast_form_oid
+---------------
+            23
+(1 row)
+
+ int_form
+----------
+       23
+(1 row)
+
+ numeric_literal_cast
+----------------------
+                   23
+(1 row)
+```
+
+- `CAST('integer' AS regtype)` returns `22P02` (the string cannot be converted to an integer): the `CAST` form does not run the name lookup and accepts only text that converts to an integer. To resolve by name use `'integer'::pg_catalog.regtype` or `'integer'::regtype`.
+- `CAST('23' AS regtype)`, `23::regtype` and `'23'::regtype` all give `23`.
+- `'23'::regtype::int` casts the OID to `int` and gives `23`; the registration result itself is `BIGINT`, so cast explicitly when an `INTEGER` is needed.
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| `'BOOL'`, `'Integer'`, `'tinyint'` resolve to NULL | the name lookup is case-sensitive and `tinyint` is not in the alias table | write lowercase `pg_type.typname` or a listed engine alias |
+| `'missing_type'`, `'missing'` are NULL | the name is not found in the catalog | check the name in `pg_type`/`pg_class` first; NULL is not an error |
+| three-part `::regclass` is NULL | `regclass` only looks in the current catalog | pass qualified text to the space functions or `USE` the catalog first |
+| `'1.5'`, `'-1'`, a huge integer are NULL | not a valid whole decimal OID | write an unsigned decimal integer, or use a name |
+| `CAST('integer' AS regtype)` returns `22P02` | the `CAST` form does not resolve names | use the `::` form |
+| the SELECT column name is a long SQL string | no alias; the column name comes from the rewritten expression | add `AS alias` to every registration literal |
+
+The full SQLSTATE and condition-name table is in [Error codes](/en/appendixes/errors/); `22P02` is in the data exception class.
+
+## 10. Limits
+
+| Capability | Current behaviour | Alternative |
+| --- | --- | --- |
+| printing a registration result as a name | returns the OID number only | show a type name with `format_type(oid, typemod)`, or query `pg_class`/`pg_type` |
+| cross-catalog `regclass` resolution | a three-part name resolves to NULL | pass qualified text, or `USE <catalog>` first |
+| `regprocedure` distinguishing overloads | it only looks up by name like `regproc` | query `pg_proc` or the function listing by name |
+| `regtype` with array type names | `'int4[]'::regtype` is NULL | compare array OIDs or `atttypid` |
+| engine-name case on `regtype` | uppercase and mixed case are not recognised | write lowercase names |
+| `format_type` `typemod` on arrays | only arrays with their own decoration, such as `varchar[]`, `time[]`, `timestamp[]` and `numeric[]`, print it | read the declared type from `pg_attribute` with `format_type` |
+| `format_type` on an unknown OID | returns NULL, no error | confirm the OID comes from `pg_type` first |
+
+- Registration types do not change the object existence check: `'missing'::regclass` is merely NULL and does not fail the statement; for what functions like `pg_relation_size` do with a NULL argument see [System catalogs](/en/internals/system-catalogs/).
+- Object OIDs are numbers assigned inside an instance; do not put the number from `'events'::regclass` into prose or assertions, use an equality comparison or a `pg_class` query.
+- When an output shows numbers such as `15` or `1255`, read them as instance-assigned numbers; only the type OIDs given in the prose are fixed across instances.
+
+## 11. Check List
+
+- Resolve names to OIDs with `'name'::pg_catalog.regtype` / `::regclass` / `::regproc` / `::regprocedure` / `::regnamespace`, and add an `AS` alias.
+- Write lowercase `pg_type.typname` or a listed engine alias; an unknown name gives NULL rather than an error, so filter with `IS NULL` when needed.
+- Compare object OIDs with `= 'schema.table'::regclass` or `= 'int4'::regtype`, never with a hard-coded number.
+- Show an object name with `format_type`; check whether an object exists with `pg_class`/`pg_type` rather than a registration NULL.
+- Do not use three-part names with `::regclass`; pass cross-catalog object names as qualified text to the space functions.
+- Do not use `CAST('name' AS regtype)` in scripts; use the `::` form for name resolution, and either spelling for numeric OIDs.
+
+## Related
+
+- [System information functions complete guide](/en/sql-language/guides/system-information-functions/)
+- [Data types](/en/sql-language/data-types/)
+- [System catalogs](/en/internals/system-catalogs/)
+- [Operational recovery complete guide](/en/sql-language/guides/operational-recovery/)
+- [Conversion functions](/en/sql-language/functions-and-operators/conversion/)
+- [Error codes](/en/appendixes/errors/)

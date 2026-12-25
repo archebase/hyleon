@@ -1,0 +1,724 @@
+---
+title: 表结构与类型选择
+description: 建表时如何选类型、写对定长向量列与复合类型列、类型在 system catalog 里的显示、改列类型的实测边界与已知限制。
+sidebar:
+  order: 13
+---
+
+## 本章范围
+
+本页帮你在建表时选类型、写对定长向量列与复合类型列，并知道哪些类型不能按预期工作。示例在 `analytics` 库的 `public` schema 下执行；先建库并切换：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+```
+
+- 本页所有输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误只保留 SQLSTATE。
+- 示例把查询限定在 `table_catalog = current_database()` 与 `table_schema = 'public'`：`information_schema` 会列出同一实例里其它 catalog 的同名表，不限定就会多出别的行。
+- 要查的类型有：向量列、复合类型列（`MAP`、`ENUM`、`STRUCT`、列表）、`INTERVAL` 列、约束与默认值。
+
+| 需求 | 选什么 | 注意 |
+| --- | --- | --- |
+| 整数 | `TINYINT`、`SMALLINT`、`INTEGER`、`BIGINT` | 按取值范围选最窄的；`HUGEINT` 是 16 字节整数 |
+| 无符号整数 | `UTINYINT`、`USMALLINT`、`UINTEGER`、`UBIGINT` | 与有符号同宽；system catalog 里显示成更宽的有符号类型 |
+| 精确小数 | `DECIMAL(p, s)` | 金额用定点，不用浮点 |
+| 文本 | `VARCHAR`、`CHAR(n)`、`TEXT` | `CHAR` 与 `TEXT` 按 `VARCHAR` 存储 |
+| 二进制 | `BLOB` | `length` 返回字节数 |
+| 时间 | `DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ` | 需要时区就用 `TIMESTAMPTZ` |
+| 半结构化 | `JSON` | system catalog 里显示为 `jsonb` |
+| 集合 | `LIST`（`[]`）、`STRUCT`、`MAP`、`ENUM` | 可以落表；system catalog 里按 `character varying` 显示，`DESCRIBE` 保留声明类型 |
+| 空间 | `GEOMETRY` | 空间函数需要加载 spatial 扩展 |
+| 向量 | `FLOAT[N]`、`DOUBLE[N]` | 只有定长数组能做近邻检索 |
+
+## 类型显示实测
+
+声明类型、`DESCRIBE` 与 system catalog 里的名字不一定相同。下面建一张覆盖主要标量类型与向量列的表，再用 `information_schema.columns` 与 `DESCRIBE` 各看一遍：
+
+```sql
+DROP TABLE IF EXISTS public.type_map;
+CREATE OR REPLACE TABLE public.type_map (
+  c_tiny TINYINT, c_small SMALLINT, c_int INTEGER, c_big BIGINT, c_huge HUGEINT,
+  c_utiny UTINYINT, c_usmall USMALLINT, c_uint UINTEGER, c_ubig UBIGINT,
+  c_dec DECIMAL(10,2), c_varchar VARCHAR, c_char CHAR(4), c_text TEXT, c_blob BLOB,
+  c_date DATE, c_time TIME, c_ts TIMESTAMP, c_tstz TIMESTAMPTZ, c_json JSON,
+  c_vec FLOAT[4], c_dvec DOUBLE[4]
+);
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_catalog = current_database() AND table_schema = 'public' AND table_name = 'type_map'
+ORDER BY ordinal_position;
+```
+
+```text
+DROP TABLE
+CREATE TABLE
+ column_name |        data_type
+-------------+--------------------------
+ c_tiny      | smallint
+ c_small     | smallint
+ c_int       | integer
+ c_big       | bigint
+ c_huge      | numeric
+ c_utiny     | smallint
+ c_usmall    | integer
+ c_uint      | bigint
+ c_ubig      | numeric
+ c_dec       | numeric
+ c_varchar   | character varying
+ c_char      | character varying
+ c_text      | character varying
+ c_blob      | bytea
+ c_date      | date
+ c_time      | time
+ c_ts        | timestamp
+ c_tstz      | timestamp with time zone
+ c_json      | jsonb
+ c_vec       | float4[]
+ c_dvec      | float8[]
+(21 rows)
+```
+
+同一个表用 `DESCRIBE` 看，保留声明时写出的宽窄与写法：
+
+```sql
+DESCRIBE public.type_map;
+```
+
+```text
+ column_name |       column_type        | null | key | default | extra
+-------------+--------------------------+------+-----+---------+-------
+ c_tiny      | TINYINT                  | YES  |     |         |
+ c_small     | SMALLINT                 | YES  |     |         |
+ c_int       | INTEGER                  | YES  |     |         |
+ c_big       | BIGINT                   | YES  |     |         |
+ c_huge      | HUGEINT                  | YES  |     |         |
+ c_utiny     | UTINYINT                 | YES  |     |         |
+ c_usmall    | USMALLINT                | YES  |     |         |
+ c_uint      | UINTEGER                 | YES  |     |         |
+ c_ubig      | UBIGINT                  | YES  |     |         |
+ c_dec       | DECIMAL(10,2)            | YES  |     |         |
+ c_varchar   | VARCHAR                  | YES  |     |         |
+ c_char      | VARCHAR                  | YES  |     |         |
+ c_text      | VARCHAR                  | YES  |     |         |
+ c_blob      | BLOB                     | YES  |     |         |
+ c_date      | DATE                     | YES  |     |         |
+ c_time      | TIME                     | YES  |     |         |
+ c_ts        | TIMESTAMP                | YES  |     |         |
+ c_tstz      | TIMESTAMP WITH TIME ZONE | YES  |     |         |
+ c_json      | JSON                     | YES  |     |         |
+ c_vec       | FLOAT[4]                 | YES  |     |         |
+ c_dvec      | DOUBLE[4]                | YES  |     |         |
+(21 rows)
+```
+
+| 声明 | `information_schema.columns` | `DESCRIBE` | 说明 |
+| --- | --- | --- | --- |
+| `TINYINT`、`UTINYINT` | `smallint` | `TINYINT`、`UTINYINT` | system catalog 里按更宽的整型显示 |
+| `SMALLINT`、`USMALLINT` | `smallint`、`integer` | 原样 | 无符号按更宽的 signed 显示 |
+| `INTEGER`、`UINTEGER` | `integer`、`bigint` | 原样 | 同上 |
+| `BIGINT`、`UBIGINT` | `bigint`、`numeric` | 原样 | 无符号 64 位显示为 `numeric` |
+| `HUGEINT` | `numeric` | `HUGEINT` | 128 位整数在 system catalog 里按 `numeric` 显示 |
+| `DECIMAL(10,2)` | `numeric` | `DECIMAL(10,2)` | 精度写在 `DESCRIBE` 类型里 |
+| `CHAR(4)`、`TEXT` | `character varying` | `VARCHAR` | 按 `VARCHAR` 存储 |
+| `BLOB` | `bytea` | `BLOB` | 客户端按字节串读取 |
+| `TIMESTAMPTZ` | `timestamp with time zone` | `TIMESTAMP WITH TIME ZONE` | 写法不同，类型相同 |
+| `JSON` | `jsonb` | `JSON` | system catalog 里显示为 `jsonb` |
+| `FLOAT[4]`、`DOUBLE[4]` | `float4[]`、`float8[]` | `FLOAT[4]`、`DOUBLE[4]` | 维度只在 `DESCRIBE` 类型里 |
+
+## 定长向量列
+
+向量列必须声明成定长数组，维度写在类型里，例如 `embedding FLOAT[512]`：
+
+- `FLOAT` 映射为 Float32，`DOUBLE` 映射为 Float64；两种都能建向量索引、做 KNN 检索。
+- 写入长度必须与声明一致；不一致时失败，不自动补齐。变长 `DOUBLE[]` 能读写，但不能当向量列检索；检索在绑定阶段失败。
+- 用数据集格式导入时默认按首批数据推断维度；要保留变长列表时显式关掉归一化。
+
+先建一张定长向量表，写入一行，再写入两条长度不符的数据，看错误码：
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.vec_probe;
+CREATE OR REPLACE TABLE public.vec_probe (id BIGINT, emb FLOAT[4]);
+INSERT INTO public.vec_probe VALUES (1, [1, 2, 3, 4]);
+-- ERROR: 22P02
+INSERT INTO public.vec_probe VALUES (2, [1, 2, 3]);
+-- ERROR: 22P02
+INSERT INTO public.vec_probe VALUES (3, [1, 2, 3, 4, 5]);
+SELECT id, emb FROM public.vec_probe ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  22P02
+ERROR:  22P02
+ id |    emb
+----+-----------
+  1 | {1,2,3,4}
+(1 row)
+```
+
+长度不符的写入被拒绝（`22P02`），原表只留下长度正确的第一行。
+
+变长数组列能读写，但不能当向量列检索，也不能建向量索引：
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.varvec;
+CREATE OR REPLACE TABLE public.varvec (id BIGINT, emb DOUBLE[]);
+INSERT INTO public.varvec VALUES (1, [1.0, 2.0, 3.0, 4.0]);
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT id, _distance FROM lance_vector_search('varvec', 'emb', [1, 0, 0, 0], k => 1);
+-- ERROR: 58030
+CREATE INDEX varvec_emb_idx ON public.varvec USING IVF_FLAT (emb) WITH (num_partitions = 1);
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  58030
+```
+
+- 检索在绑定阶段失败，建索引也在绑定阶段失败，两者都返回 `58030`。
+- 要把变长列改成定长列，用 `ALTER COLUMN ... TYPE`，见“改列类型实测”。
+
+## 复合类型落表实测
+
+`MAP`、`ENUM`、`STRUCT` 与列表列都能建表、写入并读回。建一张四类列的表，写入两行并读回：
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.composite_probe;
+CREATE OR REPLACE TABLE public.composite_probe (
+  id BIGINT,
+  m MAP(VARCHAR, INTEGER),
+  e ENUM('new', 'done'),
+  st STRUCT(a INTEGER, b VARCHAR),
+  tags VARCHAR[]
+);
+INSERT INTO public.composite_probe VALUES
+  (1, MAP{'x': 1}, 'new', {'a': 7, 'b': 'hi'}, ['t1', 't2']),
+  (2, MAP{}, 'done', {'a': 8, 'b': 'yo'}, []);
+SELECT id, m, e, st, tags FROM public.composite_probe ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |   m   |  e   |        st         |  tags
+----+-------+------+-------------------+---------
+  1 | {x=1} | new  | {'a': 7, 'b': hi} | {t1,t2}
+  2 | {}    | done | {'a': 8, 'b': yo} | {}
+(2 rows)
+```
+
+四类复合列在 system catalog 里都显示为 `character varying`，只有 `DESCRIBE` 保留声明写出的类型：
+
+```sql
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_catalog = current_database() AND table_schema = 'public' AND table_name = 'composite_probe'
+ORDER BY ordinal_position;
+DESCRIBE public.composite_probe;
+```
+
+```text
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ m           | character varying
+ e           | character varying
+ st          | character varying
+ tags        | varchar[]
+(5 rows)
+
+ column_name |         column_type          | null | key | default | extra
+-------------+------------------------------+------+-----+---------+-------
+ id          | BIGINT                       | YES  |     |         |
+ m           | MAP(VARCHAR, INTEGER)        | YES  |     |         |
+ e           | VARCHAR                      | YES  |     |         |
+ st          | STRUCT(a INTEGER, b VARCHAR) | YES  |     |         |
+ tags        | VARCHAR[]                    | YES  |     |         |
+(5 rows)
+```
+
+- `DESCRIBE`：`MAP(VARCHAR, INTEGER)` 与 `STRUCT(a INTEGER, b VARCHAR)` 原样保留，`ENUM` 列已经显示成 `VARCHAR`。
+- `information_schema.columns`：复合列统一显示 `character varying`，列表列显示 `varchar[]`。
+- 客户端按 `DESCRIBE` 的声明类型解析，还是按 catalog 的 `character varying` 读取，取决于驱动；接入前用自己的客户端实测一次。
+
+`ENUM` 列落表后退化成普通文本列，不再校验取值；写入声明之外的值也能成功：
+
+```sql
+INSERT INTO public.composite_probe (id, e) VALUES (3, 'other');
+SELECT id, e FROM public.composite_probe ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |   e
+----+-------
+  1 | new
+  2 | done
+  3 | other
+(3 rows)
+```
+
+- 取值约束要在应用层或写入前的查询里做，不要依赖 `ENUM` 列；同名的 `ENUM` 类型在表达式里仍按枚举处理。
+- 用 `CREATE TYPE ... AS ENUM` 声明并在表达式里使用时，取值与排序规则见[复合类型与日期时间完整指南](/sql-language/guides/compound-types-and-datetime/)。
+
+按字段取 `STRUCT`、按键取 `MAP`，不存在的键返回 NULL：
+
+```sql
+SELECT id, m['x'] AS x, m['missing'] AS missing FROM public.composite_probe ORDER BY id;
+SELECT id, st.a AS a, st.b AS b FROM public.composite_probe ORDER BY id;
+```
+
+```text
+ id | x | missing
+----+---+---------
+  1 | 1 |
+  2 |   |
+  3 |   |
+(3 rows)
+
+ id | a | b
+----+---+----
+  1 | 7 | hi
+  2 | 8 | yo
+  3 |   |
+(3 rows)
+```
+
+## 表结构实测
+
+在 `analytics.public` 下建表、写入一行并读回各类型；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格：
+
+```sql
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.type_probe;
+CREATE OR REPLACE TABLE public.type_probe (id BIGINT, price DECIMAL(10,2), active BOOLEAN, created_at TIMESTAMP, doc JSON, embedding FLOAT[4], note VARCHAR);
+INSERT INTO public.type_probe VALUES (1, 9.99, true, TIMESTAMP '2026-07-01 10:00:00', '{"k":1}', [1,0,0,0]::FLOAT[4], 'first');
+SELECT id, price, active, created_at, doc, embedding, note FROM public.type_probe ORDER BY id;
+```
+
+```text
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | price | active |     created_at      |   doc   | embedding | note
+----+-------+--------+---------------------+---------+-----------+-------
+  1 |  9.99 | t      | 2026-07-01 10:00:00 | {"k":1} | {1,0,0,0} | first
+(1 row)
+```
+
+新增列并用 `information_schema.columns` 查看类型映射：
+
+```sql
+ALTER TABLE public.type_probe ADD COLUMN extra VARCHAR;
+SELECT column_name, data_type FROM information_schema.columns WHERE table_catalog = current_database() AND table_schema = 'public' AND table_name = 'type_probe' ORDER BY ordinal_position;
+```
+
+```text
+ALTER TABLE
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ price       | numeric
+ active      | boolean
+ created_at  | timestamp
+ doc         | jsonb
+ embedding   | float4[]
+ note        | character varying
+ extra       | character varying
+(8 rows)
+```
+
+用 `DESCRIBE` 查看声明类型（保留 `FLOAT[4]`、`DECIMAL(10,2)` 等写法）：
+
+```sql
+DESCRIBE public.type_probe;
+```
+
+```text
+ column_name |  column_type  | null | key | default | extra
+-------------+---------------+------+-----+---------+-------
+ id          | BIGINT        | YES  |     |         |
+ price       | DECIMAL(10,2) | YES  |     |         |
+ active      | BOOLEAN       | YES  |     |         |
+ created_at  | TIMESTAMP     | YES  |     |         |
+ doc         | JSON          | YES  |     |         |
+ embedding   | FLOAT[4]      | YES  |     |         |
+ note        | VARCHAR       | YES  |     |         |
+ extra       | VARCHAR       | YES  |     |         |
+(8 rows)
+```
+
+- `CREATE OR REPLACE TABLE` 覆盖同名表；`IF NOT EXISTS` 在已存在时跳过；同名 tombstone 未清理时普通 `CREATE` 会报 42P07。
+- 表可以带 `LOCATION` 建在指定位置，或把已有数据集登记成表。
+- `ALTER TABLE` 支持交换两个表名、把表移到另一个 schema、设置表位置，以及用 `ALTER COLUMN ... TYPE` 改列类型（变长数组改定长要求现有值长度一致）。
+- 约束的声明、命名、system catalog 形态与严格唯一模式见[约束完整指南](/sql-language/guides/constraints/)；写入行为见下文“约束与默认值实测”。
+
+## 改列类型实测
+
+`ALTER TABLE ... ALTER COLUMN ... TYPE` 把列转成目标类型；转换失败时原列不变并返回 `58030`。先建一张带变长数组列的表并写入两行不同长度的数据，再尝试改成定长：
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.alter_probe;
+CREATE OR REPLACE TABLE public.alter_probe (id BIGINT, emb DOUBLE[], note VARCHAR);
+INSERT INTO public.alter_probe VALUES (1, [1.0, 2.0, 3.0, 4.0], 'x'), (2, [1.0, 2.0], 'y');
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+ALTER TABLE public.alter_probe ALTER COLUMN emb TYPE FLOAT[4];
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+第二行长度与 `FLOAT[4]` 不一致，整条 `ALTER` 被拒绝；删掉长度不符的行再改就成功：
+
+```sql
+DELETE FROM public.alter_probe WHERE id = 2;
+ALTER TABLE public.alter_probe ALTER COLUMN emb TYPE FLOAT[4];
+DESCRIBE public.alter_probe;
+SELECT id, emb FROM public.alter_probe ORDER BY id;
+-- ERROR: 58030
+ALTER TABLE public.alter_probe ALTER COLUMN note TYPE INTEGER;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ALTER TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ emb         | FLOAT[4]    | YES  |     |         |
+ note        | VARCHAR     | YES  |     |         |
+(3 rows)
+
+ id |    emb
+----+-----------
+  1 | {1,2,3,4}
+(1 row)
+
+ERROR:  58030
+```
+
+- 变长数组改成定长要求现有值长度全部一致；有长度不符的行时整条 `ALTER` 失败。
+- 文本列改成整数列也返回 `58030`（`IllegalCast` 类错误）：列上已有数据不能按目标类型转换时，先清数据或改列后用新表。
+- 改列类型会重写列数据；列上有索引时要先删索引。数据量大的表先在副本上验证转换结果。
+
+## 约束与默认值实测
+
+`NOT NULL` 在写入时拒绝 NULL，`DEFAULT` 在省略列时生效，`CHECK` 只记录表达式、不拦截写入：
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.constraint_probe;
+CREATE OR REPLACE TABLE public.constraint_probe (
+  id BIGINT NOT NULL,
+  qty INTEGER CHECK (qty > 0),
+  note VARCHAR DEFAULT 'n/a'
+);
+INSERT INTO public.constraint_probe (id, qty) VALUES (1, 5);
+INSERT INTO public.constraint_probe (id, qty) VALUES (2, -1);
+-- ERROR: 58030
+INSERT INTO public.constraint_probe (id) VALUES (NULL);
+INSERT INTO public.constraint_probe (id) VALUES (3);
+SELECT id, qty, note FROM public.constraint_probe ORDER BY id;
+DESCRIBE public.constraint_probe;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  58030
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | qty | note
+----+-----+------
+  1 |   5 | n/a
+  2 |  -1 | n/a
+  3 |     | n/a
+(3 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | NO   |     |         |
+ qty         | INTEGER     | YES  |     |         |
+ note        | VARCHAR     | YES  |     | 'n/a'   |
+(3 rows)
+```
+
+- `qty = -1` 违反 `CHECK (qty > 0)` 却写入成功；`CHECK` 不拦截写入，需要校验时放在应用层或写入前的查询里。
+- `id` 写 `NULL` 返回 `58030`；`NOT NULL` 列在 `DESCRIBE` 的 `null` 列为 `NO`。
+- 省略 `note` 时用默认值 `n/a`；`DESCRIBE` 的 `default` 列显示默认值表达式。
+- 主键与唯一约束的写入行为见[约束完整指南](/sql-language/guides/constraints/)。
+
+## 类型限制
+
+| 类型 | 限制 |
+| --- | --- |
+| `INTERVAL` | 列按 `VARCHAR` 存储，不能对列做间隔运算；`CREATE OR REPLACE TABLE` 含 `INTERVAL` 列返回 `58030` |
+| `UNION` | 建表失败，返回 `58030` |
+| `VECTOR(n)` | 不存在这种类型，建表返回 `42P01`；向量列用 `FLOAT[N]` |
+| 定长数组 | 写入长度与声明不一致返回 `22P02` |
+| 变长数组 | 能读写，不能检索也不能建向量索引（`58030`） |
+| `ENUM` 列 | 可以建表与写入，但落表后退化成 `VARCHAR`，不校验取值 |
+| `MAP`、`STRUCT` 列 | 可以建表与写入；system catalog 显示 `character varying` |
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.interval_probe;
+CREATE TABLE public.interval_probe (id BIGINT, span INTERVAL);
+INSERT INTO public.interval_probe VALUES (1, INTERVAL '1 day 02:03:04');
+SELECT id, span FROM public.interval_probe ORDER BY id;
+DESCRIBE public.interval_probe;
+-- ERROR: 58030
+CREATE OR REPLACE TABLE public.interval_probe (id BIGINT, span INTERVAL);
+-- ERROR: 58030
+CREATE OR REPLACE TABLE public.union_probe (id BIGINT, u UNION(i BIGINT, s VARCHAR));
+-- ERROR: 42P01
+CREATE OR REPLACE TABLE public.vector_probe (id BIGINT, v VECTOR(3));
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |      span
+----+----------------
+  1 | 1 day 02:03:04
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ span        | VARCHAR     | YES  |     |         |
+(2 rows)
+
+ERROR:  58030
+ERROR:  58030
+ERROR:  42P01
+```
+
+- `INTERVAL` 列能建表、能写入，读回是字面文本；`DESCRIBE` 显示 `VARCHAR`，system catalog 显示 `character varying`。
+- `CREATE OR REPLACE TABLE` 含 `INTERVAL` 列返回 `58030`；要改这类表先删表再建。
+- `UNION` 列建表返回 `58030`；要存多选一的值，用 `STRUCT` 或拆表。
+- `VECTOR(3)` 不存在，返回 `42P01`；向量列写 `FLOAT[N]` 或 `DOUBLE[N]`。
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么 system catalog 里的类型和声明不同 | 类型显示只有一处映射：`FLOAT[N]` 按元素类型的数组显示，`JSON` 显示为 `jsonb`，复合列显示 `character varying`，详情看 `DESCRIBE` |
+| 变长数组能做向量检索吗 | 不能，只有定长数组能做近邻检索；变长列表在绑定阶段报错 |
+| 主键会自动去重吗 | 主键表普通写入按主键覆盖（后写生效）；只声明 UNIQUE 或无约束的表不去重，重复行追加；需要报错时开严格唯一模式并声明 `ON CONFLICT` |
+| 改列类型支持吗 | 支持 `ALTER COLUMN ... TYPE`；变长数组改定长要求现有值长度一致，否则返回 `58030` |
+| 没有主键能建表吗 | 能，约束不是必填；需要唯一性时用唯一约束加严格模式 |
+| `INTERVAL` 列能算时间差吗 | 列按 `VARCHAR` 存储，运算不能依赖间隔类型；需要时间运算时在查询中用表达式构造 |
+| `MAP` 与 `ENUM` 列能写吗 | 能写能读；`ENUM` 落表后退化为 `VARCHAR`，取值不再校验 |
+
+## 写入边界实测
+
+整数越界、数组长度不符与非法文本转换的 SQLSTATE 各不相同：
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.err_probe;
+CREATE OR REPLACE TABLE public.err_probe (id BIGINT, emb FLOAT[4], tiny TINYINT);
+INSERT INTO public.err_probe VALUES (1, [1, 2, 3, 4], 127);
+-- ERROR: 22P02
+INSERT INTO public.err_probe VALUES (2, [1, 2, 3], 0);
+-- ERROR: 22003
+INSERT INTO public.err_probe VALUES (3, [1, 2, 3, 4], 128);
+-- ERROR: 22P02
+SELECT CAST('x' AS INTEGER);
+SELECT TRY_CAST('x' AS INTEGER) AS try_fail, TRY_CAST('42' AS INTEGER) AS try_ok;
+SELECT id, emb, tiny FROM public.err_probe ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  22P02
+ERROR:  22003
+ERROR:  22P02
+ try_fail | try_ok
+----------+--------
+          |     42
+(1 row)
+
+ id |    emb    | tiny
+----+-----------+------
+  1 | {1,2,3,4} |  127
+(1 row)
+```
+
+| 场景 | SQLSTATE | 处理 |
+| --- | --- | --- |
+| 数组长度与定长声明不一致 | `22P02` | 写入前校验长度 |
+| 整数超出类型范围（`TINYINT` 写 128） | `22003` | 改用更宽的类型 |
+| 文本无法转换成目标类型 | `22P02` | 清洗输入后重试 |
+| `TRY_CAST` 转换失败 | 返回 NULL | 把 NULL 与合法值区分开 |
+| 写 `NULL` 进 `NOT NULL` 列 | `58030` | 补值或调整约束 |
+
+- `CAST` 失败直接报错，`TRY_CAST` 失败返回 NULL；批量清洗输入时用 `TRY_CAST`，把 NULL 单独拿出来核对。
+- 上例只用第一行做对照：`tiny = 127` 是 `TINYINT` 的上界，写 128 返回 `22003`。
+
+## 类型选择
+
+| 需求 | 推荐类型 | 避免 |
+| --- | --- | --- |
+| 小范围计数 | SMALLINT 或 INTEGER | 过大类型与无符号混淆 |
+| 大范围标识 | BIGINT 或 HUGEINT | 溢出后失败 |
+| 金额 | DECIMAL(p,s) | 浮点累计误差 |
+| 固定长度文本 | CHAR(n) 或 VARCHAR | 依赖 CHAR 填充语义 |
+| 长文本 | TEXT 或 VARCHAR | 无长度约束导致膨胀 |
+| 二进制 | BLOB | 当作文本处理 |
+| 日期时间点 | TIMESTAMP | 忽略时区 |
+| 绝对时刻 | TIMESTAMPTZ | 只存本地时间 |
+| JSON | JSON | 依赖键顺序 |
+| 定长向量 | FLOAT[N] / DOUBLE[N] | 变长数组用于检索 |
+| 列表 | LIST | 与向量列混用 |
+| 结构化字段 | STRUCT | 依赖不支持的操作 |
+| 键值集合 | MAP | 把 `MAP` 列当强类型约束 |
+| 枚举标签 | VARCHAR + 应用层校验 | 依赖 `ENUM` 列校验取值 |
+| 空间 | GEOMETRY | 未加载 spatial 扩展 |
+| 间隔 | 查询内表达式 | 依赖 INTERVAL 列运算 |
+
+## 建表前检查单
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 值域与精度 | 整数宽度、金额定点与小数位明确 |
+| 时间语义 | 需要时刻用 TIMESTAMPTZ，纯日期用 DATE |
+| 向量列 | 声明为 FLOAT[N]/DOUBLE[N] 且维度与模型一致 |
+| 变长列表 | 不用于检索，或已改为定长 |
+| 复合列 | 确认 `ENUM` 落表后退化为 `VARCHAR`，取值约束放在应用层 |
+| 半结构化字段 | 高频过滤字段抽成列 |
+| 约束预期 | 唯一性由 ON CONFLICT 或严格模式承担；`CHECK` 不拦截写入 |
+| catalog 映射 | 客户端类型按 `DESCRIBE` 的声明类型读取，system catalog 里复合列显示 `character varying` |
+| 改表路径 | 加列、改类型与改位置分别验证 |
+| 验证记录 | DESCRIBE、information_schema 与抽样查询已核对 |
+
+## 相关
+
+- [数据类型](/sql-language/data-types/)
+- [CREATE TABLE](/sql-language/ddl/create-table/)
+- [ALTER TABLE](/sql-language/ddl/alter-table/)
+- [表结构演进与列变更完整指南](/sql-language/guides/schema-evolution/)
+- [约束完整指南](/sql-language/guides/constraints/)
+- [列定义完整指南](/sql-language/guides/column-definitions/)
+- [复合类型与日期时间完整指南](/sql-language/guides/compound-types-and-datetime/)
+- [向量检索](/tutorial/vector-search/)
+- [迁移指南](/appendixes/migration-guide/)

@@ -1,0 +1,562 @@
+---
+title: 用 SQL 查看元数据存储中的对象记录实测
+description: "在一个刚建好的 analytics 库上，按顺序用 SHOW、DESCRIBE、information_schema、pg_catalog 与 hyleon_table 核对数据库、schema、表、列、设置、扩展与空间各自登记在哪个视图、返回哪些列、口径有什么区别，附空结果、已删对象、RESTORE 与 42P01、42703、22P02、42804 错误分支的实测输出。"
+sidebar:
+  order: 88
+---
+
+## 本页范围
+
+对象建好之后，读者最早遇到的困惑不是某张表的列类型，而是“这个对象到底登记在哪、该查哪个视图”：`SHOW` 与 `information_schema` 像两套不同的目录，`pg_catalog` 的每一行是来自当前 catalog 还是来自元数据存储，`hyleon_table` 的 `table_id` 为什么每次重建都变，`pg_relations` 里为什么查得到已删除的库。
+
+本页把 `analytics.public.events` 从建库到删库走一遍，每一步都用 `psql -X -P pager=off` 的实测输出回答“这条语句读的是哪一层”：先看清 `SHOW`、`DESCRIBE`、`information_schema` 与 `pg_catalog` 的分工，再逐层核对数据库、schema、表、列、设置、扩展与空间，最后走空结果、删除与恢复以及错误分支。
+
+- 各视图的列定义与可读范围全表：见 [system catalog](/internals/system-catalogs/) 与[系统视图索引](/appendixes/system-view-index/)。
+- 元数据存储里记录了什么、`pg_relations` 与 `pg_class` 的区别：见[元数据存储与 catalog](/internals/metadata/)。
+- `SHOW`、`SHOW TABLES`、`DESCRIBE`、`SUMMARIZE` 与 `COMMENT ON` 的分工：见[对象查看完整指南](/sql-language/guides/object-inspection/)。
+- 每个对象视图的逐项实测：见[catalog、schema 与对象视图实测](/sql-language/guides/catalog-and-schema-views/)。
+- 系统信息函数的签名与逐函数示例：见[系统信息函数完整指南](/sql-language/guides/system-information-functions/)。
+- 对象状态与生命周期：见[存储与生命周期](/tutorial/lifecycle/)与[数据库生命周期实测](/sql-language/guides/databases-lifecycle/)。
+- 每个 SQLSTATE 的完整含义：见[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，输出由 `psql -X -P pager=off` 在隔离实例上捕获并去掉行尾空格；错误分支先用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。`pg_settings` 的条目总数、扩展的 `extversion` 与空间字节数随构建、部署与执行次数变化，正文说明口径，不跨环境比较绝对值；`table_id` 按对象注册顺序分配，重建同名表后会变，页内不选这一列做比对。
+
+## 1. 准备示例对象
+
+从 `hyleon` 库开始，清掉上一轮的 `analytics` 后重建，建一张三行数据的 `public.events`。后面各节都建立在这份对象上：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 10.5), (2, 'logout', 4.0), (3, 'login', 7.25);
+SELECT count(*) FROM public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ count_star()
+--------------
+            3
+(1 row)
+```
+
+- 在 `hyleon` 库上先 `DROP DATABASE` 再 `PURGE DATABASE`：`DROP` 只把 `analytics` 置为 `dropped`，`PURGE` 才删掉元数据存储记录，两者各返回一个 `ok` 结果集。
+- `USE analytics` 返回 `SET`，之后的 `CREATE TABLE`、`INSERT` 都在 `analytics` 库上执行。
+- `INSERT` 返回 `Count` 结果集与 `INSERT 0 3` 标签；查询结果带 `ORDER BY`、聚合或只返回一行才确定。
+
+## 2. 列表层的三个入口：SHOW、information_schema 与 pg_catalog
+
+同一个 `events` 表在三个入口各出现一次：`SHOW TABLES` 给出名称、状态与位置，`information_schema.tables` 给出固定的标准列 `table_type`，`pg_catalog.pg_class` 给出 `relkind`。三个查询都先 `USE analytics`，因为这三张视图读的是当前 catalog：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW TABLES;
+SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;
+SELECT c.relname, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' ORDER BY c.relname;
+```
+
+```text
+SET
+  name  | state |                  location
+--------+-------+--------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ table_name | table_type
+------------+------------
+ events     | BASE TABLE
+(1 row)
+
+ relname | relkind
+---------+---------
+ events  | r
+(1 row)
+```
+
+- `SHOW TABLES` 一行一表，`state` 为 `live`，`location` 是数据集路径；`information_schema.tables` 不列 `location`，但 `table_type` 是标准值 `BASE TABLE`。
+- `pg_class.relkind` 用单个字符区分对象：表是 `r`、视图是 `v`、索引是 `i`、序列是 `S`。
+- 三个入口读同一份对象记录，名字与类型一致，只是列的口径不同；需要标准 SQL 列选 `information_schema`，需要对象形态选 `pg_class`。
+
+## 3. 列定义：DESCRIBE 与 information_schema.columns
+
+`DESCRIBE` 给出列的简单类型名与是否可空，`information_schema.columns` 给出标准 SQL 类型名。同名的 `BIGINT`、`VARCHAR`、`DOUBLE` 在两边写法不同：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE public.events;
+SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'events' ORDER BY ordinal_position;
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ amount      | DOUBLE      | YES  |     |         |
+(3 rows)
+
+ column_name |     data_type     | is_nullable
+-------------+-------------------+-------------
+ id          | bigint            | YES
+ kind        | character varying | YES
+ amount      | double precision  | YES
+(3 rows)
+```
+
+- `DESCRIBE` 的 `column_type` 与建表时写的类型名一致：`BIGINT`、`VARCHAR`、`DOUBLE`；`information_schema.columns.data_type` 是标准 SQL 名：`bigint`、`character varying`、`double precision`。
+- `null` 与 `is_nullable` 两边都为 `YES`，三列都没加 `NOT NULL`。
+- 要把表定义的原文或类型名喂给标准 SQL 工具时查 `information_schema.columns`；在本页的示例脚本里对照建表语句时看 `DESCRIBE`。
+
+## 4. 数据库与对象状态：pg_database 与 pg_relations
+
+`pg_database` 列出当前实例挂载的 catalog 与所有权，`pg_relations` 按库列出 database、schema、table 三类对象的生命周期状态。这两个视图在任何一个 catalog 上都能查，不限定当前库：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT datname, state, ownership FROM pg_catalog.pg_database WHERE state = 'live' ORDER BY datname;
+SELECT object_type, catalog_name, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+  datname  | state | ownership
+-----------+-------+-----------
+ analytics | live  | managed
+ hyleon    | live  | managed
+ hyleon_ro | live  | read-only
+ system    | live  |
+(4 rows)
+
+ object_type | catalog_name | schema_name | object_name | state
+-------------+--------------+-------------+-------------+-------
+ database    | analytics    |             | analytics   | live
+ schema      | analytics    | public      | public      | live
+ table       | analytics    | public      | events      | live
+(3 rows)
+```
+
+- `pg_database` 只列 `state = 'live'` 的库；`hyleon_ro` 是只读注册，`ownership` 为 `read-only`，`hyleon` 与 `analytics` 是 `managed`。
+- `pg_relations` 的三种行分别对应库本身、库里的 `public` schema 与 `public.events`；`schema_name` 在 database 行为空值，`object_name` 为库名。
+- 对象被 `DROP` 后 `pg_database` 里查不到，但 `pg_relations` 的 `state` 变成 `dropped`；需要看被删除对象时查 `pg_relations`。
+
+## 5. 元数据存储记录：hyleon_table 与 pragma_table_info
+
+`pg_catalog.hyleon_table` 是元数据存储里表记录的只读快照，给出表的 `location`、`dataset_version` 与当前 `fragments` 清单。`pragma_table_info('hyleon_table')` 不依赖执行查询就列出这个视图的列名与类型：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT catalog_name, schema_name, table_name, location, dataset_version, fragments FROM pg_catalog.hyleon_table ORDER BY table_name;
+SELECT name, type FROM pragma_table_info('hyleon_table') ORDER BY cid;
+```
+
+```text
+SET
+ catalog_name | schema_name | table_name |                  location                  | dataset_version | fragments
+--------------+-------------+------------+--------------------------------------------+-----------------+-----------
+ analytics    | public      | events     | /tmp/hyleon-example/analytics/events.lance |               0 | {}
+(1 row)
+
+      name       |   type
+-----------------+----------
+ catalog_name    | VARCHAR
+ schema_name     | VARCHAR
+ table_name      | VARCHAR
+ table_id        | BIGINT
+ location        | VARCHAR
+ dataset_version | BIGINT
+ fragments       | BIGINT[]
+(7 rows)
+```
+
+- `hyleon_table` 一行一表，`location` 与 `SHOW TABLES` 的 `location` 一致；`dataset_version` 是 `BIGINT` 的 `0`，刚建的表还没有新版本；`fragments` 列类型是 `BIGINT[]`，当前显示空数组 `{}`。
+- 视图还带 `table_id` 列，按对象注册顺序分配，删表重建后会变，所以本页的查询不选它。
+- 元数据存储的表记录是对象身份、位置与版本清单的来源；表的列定义与数据文件不在这里，列从 `DESCRIBE` 或 `information_schema.columns` 读。
+
+## 6. 设置与扩展：pg_settings、pg_extension 与 pg_proc
+
+`pg_settings` 是当前实例全部设置的一行一项，`pg_extension` 是已装载扩展的清单，`pg_proc` 是函数与聚合的登记。下面只按名字取两个设置、取全部扩展，并按名称核对一个函数的 `prokind`：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN ('search_path', 'hyleon_dynamic_library_path') ORDER BY name;
+SELECT count(*) FROM pg_catalog.pg_settings;
+```
+
+```text
+            name             |           setting
+-----------------------------+-----------------------------
+ hyleon_dynamic_library_path | /tmp/hyleon-example/library
+ search_path                 | analytics.public
+(2 rows)
+
+ count_star()
+--------------
+          228
+(1 row)
+```
+
+- `search_path` 的值取自当前会话，上面这条语句在 `USE analytics` 之后执行，所以是 `analytics.public`；在新会话里它是默认 catalog 加 `public`。
+- `hyleon_dynamic_library_path` 来自部署配置，是函数库的搜索目录，路径随部署变化。
+- `count(*)` 是当前实例全部设置的总数，随构建与配置键增减变化，不作绝对值比对。
+
+接着查扩展与函数。`pg_extension` 的 `extversion` 随构建与部署变化，`pg_proc.prokind` 用字符区分普通函数（`f`）与聚合（`a`）：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname;
+SELECT proname, prokind FROM pg_catalog.pg_proc WHERE proname IN ('hyleon_functions', 'now') ORDER BY proname;
+```
+
+```text
+    extname     |    extversion
+----------------+-------------------
+ core_functions | v0.1.0-382a9e3ae3
+ httpfs         | 77392a7207
+ icu            | v0.1.0-382a9e3ae3
+ json           | v0.1.0-382a9e3ae3
+ parquet        | v0.1.0-382a9e3ae3
+ physical_ai    | 2b9d19a3b4
+(6 rows)
+
+     proname      | prokind
+------------------+---------
+ hyleon_functions | f
+ now              | f
+(2 rows)
+```
+
+- 本实例随部署装载六个扩展：`core_functions`、`httpfs`、`icu`、`json`、`parquet`、`physical_ai`；扩展的 `extversion` 随构建变化，示例只给出本实例的值。
+- `hyleon_functions()` 是实例级函数，`prokind` 为 `f`；函数签名的完整参数与返回类型从 `pg_proc` 的其余列或函数索引读。
+- 扩展相关设置（`allow_extension_repositories` 等）与扩展开关的实测见[扩展状态与设置实测](/sql-language/guides/extension-state-and-settings/)。
+
+## 7. 空间口径：四个函数
+
+空间有四个函数，各回答不同问题：`pg_relation_size` 是当前版本引用的字节，`pg_total_relation_size` 是数据集前缀下的全部文件字节，`pg_reclaimable_bytes` 是下一次 `VACUUM` 能回收的量，`pg_database_size` 是库内全部表的空间之和：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT pg_database_size('analytics') AS db_bytes;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes;
+SELECT pg_total_relation_size('analytics.public.events') AS total_bytes;
+SELECT pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ db_bytes
+----------
+    37370
+(1 row)
+
+ live_bytes
+------------
+      35989
+(1 row)
+
+ total_bytes
+-------------
+       37370
+(1 row)
+
+ reclaimable_bytes
+-------------------
+                 0
+(1 row)
+```
+
+- 三行刚写入的 `events` 上，`live_bytes` 与 `total_bytes` 接近、`reclaimable_bytes` 为 `0`；`pg_database_size` 与表的 `total_bytes` 相等，因为库里只有这一张表。
+- 这些字节数随实例、数据量、写入次数与数据集文件的布局变化，页面给出的是本实例的值，核对时在同一实例上做前后对照。
+- 表默认开启缓冲写入，刚写入的数据先在缓冲里，所以 `live_bytes` 不单纯是数据文件大小；删除、压实或回收后这几个数会分开变化。
+- 四个函数的参数是对象名文本，跨 catalog 时要写限定名 `analytics.public.events`；四个口径的完整对比见[存储与生命周期](/tutorial/lifecycle/)与[写入路径与元数据存储实测](/sql-language/guides/write-path-walkthrough/)。
+
+## 8. 会话与角色：pg_roles 与三个 current 函数
+
+`pg_roles` 列出登录角色，`current_user`、`current_database()`、`current_schema()` 给出当前会话的身份；三者回答“以谁登录、落在哪个 catalog、哪个 schema”：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT rolname, rolsuper, rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = current_user;
+SELECT current_user, current_database(), current_schema();
+```
+
+```text
+SET
+ rolname | rolsuper | rolcanlogin
+---------+----------+-------------
+ hyleon  | f        | t
+(1 row)
+
+ current_user | current_database() | current_schema()
+--------------+--------------------+------------------
+ hyleon       | analytics          | public
+(1 row)
+```
+
+- 实例只配一个登录账号 `hyleon`，`rolsuper` 为 `f`，`rolconnlimit` 为 `-1`；`current_user` 与它一致。
+- `USE analytics` 之后 `current_database()` 变成 `analytics`，`current_schema()` 为 `public`；换到别的 catalog 后两者一起变。
+- 会话身份、`search_path` 与 `current_schema()` 的换算见[会话上下文与会话身份实测](/sql-language/guides/session-context/)。
+
+## 9. 空结果不是错误
+
+查一个不存在的对象或多个视图里没有匹配行时，`SELECT` 返回 0 行，`\set VERBOSITY sqlstate` 也不产生 `ERROR`；真正报错的是按名解析不到要查的视图或表。下面在 `hyleon` 库的 `public` schema 里按一个不存在的名字前缀过滤并计数：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'no_such_%';
+```
+
+```text
+SET
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- `public` schema 里没有名字以 `no_such_` 开头的表，所以是 `0` 行；这是结果集，不是错误。
+- 用 `LIKE` 条件把结果限定到不存在的名字，换一台实例或换一个库结果也确定。
+- 想列出所有表看 `SHOW ALL TABLES`，它返回 `database`、`schema`、`name`、`column_names`、`column_types`、`temporary` 六列；空库时 0 行。
+- 对一个名字拼错的视图查询会报 `42P01`，见下一节。
+
+## 10. 错误分支
+
+按名解析不到对象或列、类型不匹配、排序符越界，都会直接报错。错误块用 `-- ERROR: <SQLSTATE>` 标在语句上方，输出块只保留 `\set VERBOSITY sqlstate` 下的一行 `ERROR:  <SQLSTATE>`。先看一个视图名拼写错误：把 `pg_settings` 写成 `pg_setting`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT * FROM pg_catalog.pg_setting;
+```
+
+```text
+ERROR:  42P01
+```
+
+`information_schema` 里不存在的视图同样落到 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT * FROM information_schema.no_such_view;
+```
+
+```text
+ERROR:  42P01
+```
+
+视图存在但列不存在时是 `42703`；`pg_settings` 的每一列都是文本，拿整数比较会触发类型转换失败 `22P02`；`ORDER BY` 的位置号超过选择列表列数时是 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42703
+SELECT no_such_column FROM pg_catalog.pg_settings;
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM pg_catalog.pg_settings WHERE name = 1;
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+SELECT * FROM pg_catalog.pg_settings ORDER BY 99;
+```
+
+```text
+ERROR:  42804
+```
+
+- `42P01` 是对象解析不到：`pg_catalog` 与 `information_schema` 的视图名都按名解析，拼错或查错 schema 都落在这里。
+- `42703` 是列解析不到；`22P02` 是文本转目标类型失败；`42804` 是排序位置号越界，三者都发生在绑定阶段。
+- 用错 SQLSTATE 分类排查时先对照[错误码](/appendixes/errors/)；SQLSTATE 是客户端分支的依据，完整消息文本随版本调整，页面只固定 SQLSTATE。
+
+## 11. 删除、恢复与清理
+
+`DROP DATABASE analytics` 只做逻辑删除：`pg_database` 里查不到这个库，`pg_relations` 仍能按 `catalog_name` 列出 `dropped` 行的 database、schema 与 table。先在 `hyleon` 库上重建 `analytics`、建表写入，再 `DROP DATABASE` 并查看状态：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 10.5), (2, 'logout', 4.0), (3, 'login', 7.25);
+USE hyleon;
+DROP DATABASE analytics;
+SELECT count(*) FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+SET
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            0
+(1 row)
+
+ object_type | object_name |  state
+-------------+-------------+---------
+ database    | analytics   | dropped
+ schema      | public      | dropped
+ table       | events      | dropped
+(3 rows)
+```
+
+- `pg_database` 只列 `live` 的库，所以按名字查是 `0` 行；三行 `dropped` 状态只出现在 `pg_relations` 里。
+- `DROP DATABASE` 返回 `ok` 结果集，不是命令标签；删当前会话所在的库要先切回 `hyleon`。
+- 删库后名字仍被 tombstone 占用，重建同名库要先用 `RESTORE` 或 `PURGE` 处理。
+
+`RESTORE DATABASE` 把库从 `dropped` 改回 `live`，`PURGE DATABASE` 才删掉记录。恢复后 `pg_database` 的那一行重新出现；再删除、清理后 `pg_database` 与 `pg_relations` 里都不再有 `analytics`，两处计数都为 `0`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+RESTORE DATABASE analytics;
+SELECT datname, state, ownership FROM pg_catalog.pg_database WHERE datname = 'analytics';
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+SELECT count(*) FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT count(*) FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+  datname  | state | ownership
+-----------+-------+-----------
+ analytics | live  | managed
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            0
+(1 row)
+
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- `PURGE` 不可逆；执行前先确认对象状态是 `dropped`，先 `DROP DATABASE` 再 `PURGE DATABASE`。恢复与清理的完整顺序见[存储与生命周期](/tutorial/lifecycle/)与[数据库生命周期实测](/sql-language/guides/databases-lifecycle/)。
+- `RESTORE` 与 `PURGE` 都在 `hyleon` 库上执行，别在目标库会话里删它。
+
+## 12. 错误速查
+
+| SQLSTATE | 触发条件 | 实测语句 | 处理 |
+| --- | --- | --- | --- |
+| `42P01` | `pg_catalog` 或 `information_schema` 里按名查不到视图 | `SELECT * FROM pg_catalog.pg_setting;`、`SELECT * FROM information_schema.no_such_view;` | 核对名字拼写、schema 与当前 catalog |
+| `42703` | 视图里没有这一列 | `SELECT no_such_column FROM pg_catalog.pg_settings;` | 用 `DESCRIBE` 或 `pragma_table_info` 核对列名 |
+| `22P02` | 文本列与整数比较时的类型转换失败 | `SELECT * FROM pg_catalog.pg_settings WHERE name = 1;` | 按列类型写字面量：`name = 'search_path'` |
+| `42804` | `ORDER BY` 的位置号超过选择列表列数 | `SELECT * FROM pg_catalog.pg_settings ORDER BY 99;` | 用列名排序，或用有效位置号 |
+
+## 13. 常见误区
+
+- 以为 `SHOW` 与 `pg_catalog` 是两套目录：两者互相对照，列口径不同而已；`SHOW` 适合交互查看，`pg_catalog` 适合按条件筛选与聚合。
+- 以为 `pg_database` 能列出已删除的库：它只列 `live`；被删的库看 `pg_relations` 的 `dropped` 行。
+- 以为 `pg_relations` 的 `schema_name` 每行都有值：database 行的 `schema_name` 为空值。
+- 以为 `hyleon_table` 的 `table_id` 是稳定主键做跨环境比对：它按注册顺序分配，重建后会变；用 `catalog_name`、`schema_name`、`table_name` 组合来定位。
+- 以为 `information_schema.columns` 与 `DESCRIBE` 的类型名一致：一边是标准 SQL 名，一边是建表类型名。
+- 以为查一个空 schema 会报错：`SELECT` 返回 0 行，不是错误；只有按名解析不到视图才报 `42P01`。
+
+## 14. 检查清单
+
+- 建库前先在 `hyleon` 库里清掉同名库。
+- 查表与列时先用 `USE <catalog>` 切到目标库，再查 `information_schema` 或 `pg_catalog`。
+- 核对对象状态用 `pg_relations`，核对数据库与所有权用 `pg_database`。
+- 空间用四个函数分开看：`pg_relation_size`、`pg_total_relation_size`、`pg_reclaimable_bytes` 与 `pg_database_size`。
+- 删除后先 `pg_relations` 确认 `dropped`，再 `PURGE`；`PURGE` 后确认两个视图都查不到记录。
+- 错误分支按 SQLSTATE 记，不抄消息文本；`\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 相关
+
+- [system catalog](/internals/system-catalogs/)：可读视图全表、列与用途。
+- [元数据存储与 catalog](/internals/metadata/)：元数据存储记录内容与字段。
+- [对象查看完整指南](/sql-language/guides/object-inspection/)：`SHOW`、`DESCRIBE` 与 `SUMMARIZE` 的分工。
+- [catalog、schema 与对象视图实测](/sql-language/guides/catalog-and-schema-views/)：各对象视图的逐项实测。
+- [系统信息函数完整指南](/sql-language/guides/system-information-functions/)：会话身份、大小与定义文本函数。
+- [存储与生命周期](/tutorial/lifecycle/)：对象状态、空间四项口径与清理顺序。
+- [数据库生命周期实测](/sql-language/guides/databases-lifecycle/)：`CREATE DATABASE`、`DROP`、`RESTORE` 与 `PURGE`。
+- [system catalog 与元数据](/tutorial/system-catalogs/)：入门级的 `pg_catalog` 查询。
+- [错误码](/appendixes/errors/)：SQLSTATE 的含义与分类。

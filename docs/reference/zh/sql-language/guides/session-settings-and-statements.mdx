@@ -1,0 +1,1513 @@
+---
+title: 会话设置与语句执行完整指南
+description: SET、RESET、SHOW、USE 与显式事务、PREPARE/EXECUTE/DEALLOCATE 的实测行为，作用域与回滚、DISCARD、pg_settings 读取、错误分支与上线核对。
+sidebar:
+  order: 21
+---
+
+## 本章范围
+
+本页讲连接上的会话状态：读设置、改会话级与全局设置、作用域与事务回滚，以及切换 catalog、显式事务、预处理语句、`DISCARD ALL` 复位与 `pg_settings` 对照。每条语句的语法、参数与错误见各自语句页：
+
+- [SET](/sql-language/other-statements/set/) 与 [RESET](/sql-language/other-statements/reset/)
+- [USE](/sql-language/other-statements/use/) 与 [SHOW 语句](/sql-language/other-statements/show-shortcuts/)
+- [BEGIN / COMMIT / ROLLBACK](/sql-language/other-statements/transaction/)
+- [PREPARE](/sql-language/other-statements/prepare/)、[EXECUTE](/sql-language/other-statements/execute/)、[DEALLOCATE](/sql-language/other-statements/deallocate/)
+
+事务语义与失败处理见[事务与写入语义](/sql-language/guides/transactions/)与[事务与回滚](/tutorial/transactions/)；连接池复用时的状态复位见[连接池](/clients/connection-pooling/)；这些设置的完整名称、类型与默认值见[配置索引](/appendixes/config-index/)，部署级配置见[配置参考](/administration/configuration/)。
+
+示例在 `analytics` 库执行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。与部署相关的值（时区、线程数、内存、`search_path`、`hyleon_*` 设置）以本示例实例为准，换部署后按配置索引核对。
+
+先建库、建表并写入两行；本页后面所有块都基于这张 `public.events`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+## 1. 会话设置的分层
+
+同一条 `SET` 的作用范围由设置自身的作用域决定，不是由语句写法决定。先查[配置索引](/appendixes/config-index/)的“作用域”列，再决定怎么改：
+
+| 层 | 例子 | 怎么读 | 怎么改 | 断开连接后 |
+| --- | --- | --- | --- | --- |
+| 会话级 | `TimeZone`、`search_path`、`application_name` | `SHOW <名>`、`current_setting('名')` | `SET <名> = <值>`、`RESET <名>` | 回到默认 |
+| 全局级 | `default_null_order`、`threads`、`memory_limit` | 同上 | `SET <名> = <值>` 对之后的新会话生效 | 保留到再次 `SET` 或部署重启 |
+| 部署级只读 | `hyleon_metadata_path`、`active_grammar_extensions` | 同上 | 改配置文件并重启 | 不变 |
+| 会话变量 | `SET VARIABLE` 定义的名字 | `getvariable('<名>')` | `SET VARIABLE <名> = <值>` | 回到默认 |
+
+- 会话级设置只影响当前连接：同一连接上的后续查询看到新值，其他连接不受影响。
+- 全局级设置的 `SET` 立即对所有新会话生效；在当前连接里它也可见，但 `RESET` 只把当前连接恢复成默认值，其他连接已经是新值的那部分不受影响。
+- 部署级只读设置在 `SET`、`RESET` 时都返回 `55P02`；改配置文件并重启才生效。
+- 会话变量不是设置：`current_setting('my_var')` 读不到，要用 `getvariable('my_var')`。
+
+`pg_settings` 给出设置的类型与当前来源；`source` 在当前实现里始终是 `default`，会话 `SET` 也不改它：
+
+```sql
+SELECT name, setting, source
+FROM pg_catalog.pg_settings
+WHERE name IN ('TimeZone', 'search_path', 'threads', 'default_null_order', 'memory_limit', 'access_mode')
+ORDER BY name;
+```
+
+```text
+        name        |     setting      | source
+--------------------+------------------+---------
+ TimeZone           | UTC              | default
+ access_mode        | automatic        | default
+ default_null_order | NULLS_LAST       | default
+ memory_limit       | 38.3 GiB         | default
+ search_path        | analytics.public | default
+ threads            | 24               | default
+(6 rows)
+```
+
+`SHOW` 读单个设置，`current_setting()` 在表达式里读；两者对同一设置返回同一个值：
+
+```sql
+SHOW TimeZone;
+SHOW search_path;
+SELECT current_setting('TimeZone') AS tz, current_setting('search_path') AS sp;
+```
+
+```text
+ TimeZone
+----------
+ UTC
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ tz  |        sp
+-----+------------------
+ UTC | analytics.public
+(1 row)
+```
+
+- `SHOW <名>` 返回一行结果集，列名就是设置名；`SHOW ALL` 列出会话层可观察的 17 个参数（见[连接池](/clients/connection-pooling/)）。
+- `current_setting('<名>')` 返回文本，可以放进表达式或聚合；未知设置名返回 `42704`。
+- 设置名大小写不敏感：`SHOW TimeZone` 与 `SHOW timezone` 是同一个设置。
+
+**读取设置的分类。**
+
+`pg_settings` 的 `context` 列在实测里都显示 `default`，不能靠它判断作用域；判断作用域用[配置索引](/appendixes/config-index/)的作用域列。`SHOW` 只覆盖会话层可观察的参数，`pg_settings` 还能看到只读的部署级设置：
+
+```sql
+SELECT name, setting
+FROM pg_catalog.pg_settings
+WHERE name IN ('hyleon_default_catalog', 'hyleon_default_storage_location',
+               'hyleon_dynamic_library_path', 'hyleon_strict_unique')
+ORDER BY name;
+```
+
+```text
+              name              |          setting
+--------------------------------+----------------------------
+ hyleon_default_catalog          | hyleon
+ hyleon_default_storage_location | /tmp/hyleon-example/lake
+ hyleon_dynamic_library_path     | /tmp/hyleon-example/library
+ hyleon_strict_unique            | false
+(4 rows)
+```
+
+- `hyleon_default_catalog`、`hyleon_default_storage_location`、`hyleon_dynamic_library_path` 由部署配置在启动时写入；路径值随实例与部署变化，正文以本次实测为例。
+- `hyleon_metadata_path`、`hyleon_metadata_dsn`、`hyleon_metadata_backend` 也属于部署级只读设置，`SET` 返回 `55P02`。
+- 不要把部署值当作契约写进脚本：脚本里先读、再判断；要固定值的会话用 `SET` 显式设置会话级设置。
+
+## 2. 修改会话设置
+
+`SET <名> = <值>` 修改当前连接的设置，`RESET <名>` 把它恢复成默认值。以会话级设置 `TimeZone` 为例：
+
+```sql
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- `timezone` 是 `TimeZone` 的别名；`SET TIME ZONE 'Asia/Shanghai'` 与 `SET timezone = 'Asia/Shanghai'` 效果相同。
+- `SET` 只影响当前连接；断开后重连回到 `session.timezone` 配置的值。
+- `RESET timezone` 把设置恢复成启动值；`RESET ALL` 只复位协议层的会话设置，引擎设置要逐个 `RESET`（见[SQL 设置完整指南](/sql-language/guides/sql-settings/)）。
+- 设置值里的单引号按字符串写法转义；值类型不对返回 `22P02`，取值不在枚举内返回 `22023`。
+
+**标准时区写法。** `SHOW TIME ZONE` 与 `RESET TIME ZONE` 是标准 SQL 写法，分别等价于 `SHOW TimeZone` 与 `RESET TimeZone`；`RESET TIME ZONE` 的命令标签是 `RESET`：
+
+```sql
+\set VERBOSITY sqlstate
+SET TIME ZONE 'Asia/Shanghai';
+SHOW TIME ZONE;
+RESET TIME ZONE;
+SHOW TimeZone;
+```
+
+```text
+SET
+   TimeZone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ TimeZone
+----------
+ UTC
+(1 row)
+```
+
+- `SET TIME ZONE` 还接受 `SET SESSION TIME ZONE '<区域>'` 与双引号包住的区域名 `SET TIME ZONE "Asia/Shanghai"`；`SET TIME ZONE TO 'UTC'` 不合法，返回 `42601`。
+- 区域名不在系统时区数据库里返回 `22023`，原值不变；列名固定为 `TimeZone`，与 `SHOW TimeZone` 一致。
+
+**`ALL` 形式不接受多余词。** `SHOW ALL`、`RESET ALL` 与 `DISCARD ALL` 后面不能再跟词或符号；跟了返回 `42601`，不执行也不改会话设置：
+
+```sql
+\set VERBOSITY sqlstate
+SET application_name = 'doc-all-words';
+-- ERROR: 42601
+SHOW ALL garbage;
+-- ERROR: 42601
+RESET ALL garbage;
+-- ERROR: 42601
+DISCARD ALL garbage;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+`application_name` 仍是 `doc-all-words`；报错不影响后面的裸 `SHOW ALL`、`RESET ALL` 与 `DISCARD ALL`。
+
+一条 `SET` 只能赋一个值，写两个赋值会返回 `42601`；要改多个设置就写多条 `SET`：
+
+```sql
+SET application_name = 'doc-settings';
+SET timezone = 'Asia/Shanghai';
+SHOW application_name;
+SHOW timezone;
+RESET application_name;
+RESET timezone;
+```
+
+```text
+SET
+SET
+ application_name
+------------------
+ doc-settings
+(1 row)
+
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+RESET
+```
+
+```sql
+-- ERROR: 42601
+SET application_name = 'doc-settings', timezone = 'Asia/Shanghai';
+```
+
+```text
+ERROR:  42601
+```
+
+- 一条 `SET` 只能有一个设置名和一个值；多个赋值分多条语句写（`SET a = 1, b = 2` 解析失败，返回 `42601`）。
+- `application_name` 是会话级设置，连接池复用时最常残留的状态之一，见[连接池](/clients/connection-pooling/)。
+- `timezone` 也是会话级设置；多条 `SET` 依次执行，互不影响。
+- 改完用 `RESET` 或 `RESET ALL` 恢复。
+
+**用 SET VARIABLE 保存会话变量。**
+
+`SET VARIABLE` 定义会话变量，用 `getvariable()` 读取；它不进入 `pg_settings`，也不能用 `current_setting()` 读取：
+
+```sql
+SET VARIABLE my_var = 'hello';
+SELECT getvariable('my_var') AS v;
+```
+
+```text
+SET
+   v
+-------
+ hello
+(1 row)
+```
+
+```sql
+-- ERROR: 42704
+SELECT current_setting('my_var') AS v;
+```
+
+```text
+ERROR:  42704
+```
+
+- 会话变量只在当前连接有效；`RESET ALL` 不清理会话变量，需要重新 `SET VARIABLE`。
+- 会话变量是文本值；需要数值或布尔时在 SQL 里转换。
+
+**切换 schema 与 catalog。**
+
+`USE <catalog>` 切换当前 catalog，命令标签是 `SET`；`search_path` 随之改成 `<catalog>.public`。`SET SCHEMA` 或 `SET search_path` 只接受当前 catalog 下已存在的 schema，指向不存在的 schema 返回 `42P01`：
+
+```sql
+USE analytics;
+SHOW search_path;
+SELECT current_schema();
+SET SCHEMA 'public';
+SHOW search_path;
+```
+
+```text
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ current_schema()
+------------------
+ public
+(1 row)
+
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+```
+
+- `USE` 只接受已存在的 catalog；不存在的库报 `42P01`，不能切到 `system`。
+- `SET search_path = '<schema>'` 把值改写成 `<当前 catalog>.<schema>`；也接受 `<catalog>.<schema>` 的完整写法，两种写法解析结果相同。
+- `search_path` 一次只放一个 schema；写逗号分隔的列表（如 `'public, reporting'`）返回 `42P01`。
+- `RESET search_path` 后 `search_path` 变成空串，未限定表名不再按默认 schema 解析；需要时显式 `SET SCHEMA 'public'` 或 `USE <catalog>`。
+- 切换 catalog 或 schema 后，未限定的表名按新的 `search_path` 解析；跨 catalog 的查询用全限定名。
+
+`SET search_path` 指向不存在的 schema 时拒绝并保持原值：
+
+```sql
+-- ERROR: 42P01
+SET search_path = 'no_such_schema';
+SHOW search_path;
+```
+
+```text
+ERROR:  42P01
+   search_path
+------------------
+ analytics.public
+(1 row)
+```
+
+- `SET SCHEMA` 是 `SET search_path` 的简写；两者对 schema 存在性的要求相同。
+- 会话级设置失败时原值不变；不会出现“设置了一半”的状态。
+
+**全局级设置与 RESET。**
+
+`default_null_order` 的作用域是 `global`：`SET` 后新会话立刻看到新值。当前连接里 `RESET` 只恢复当前连接；其他连接、后续新连接上的全局值由最近一次 `SET` 决定。示例最后把它 `SET` 回默认值：
+
+```sql
+SHOW default_null_order;
+SET default_null_order = 'NULLS_FIRST';
+SHOW default_null_order;
+RESET default_null_order;
+SHOW default_null_order;
+SET default_null_order = 'NULLS_LAST';
+SHOW default_null_order;
+```
+
+```text
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+SET
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+RESET
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+SET
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+```
+
+- 第一段 `RESET` 后当前连接回到 `NULLS_LAST`；但其他连接、后续新连接看到的仍是 `NULLS_FIRST`，因为 `SET` 已把全局值改掉。
+- 最后一条 `SET default_null_order = 'NULLS_LAST'` 把全局值改回默认，示例结束后不留下实例级副作用。
+
+- 全局级设置的 `SET` 在本次会话与之后的新会话都生效；`RESET` 只把当前连接恢复成默认，不改写其他连接已经看到的值。
+- 需要让新会话也回到默认值，在当前连接上再 `RESET` 一次，或重启实例；不要假设 `RESET` 会回滚其他连接的设置。
+- 修改全局级设置前确认范围：它会改变实例里所有新连接的行为，例如 `default_null_order` 改变所有未写 `NULLS FIRST/LAST` 的排序。
+
+**SET LOCAL 与事务。**
+
+`SET LOCAL` 只在显式事务里有效：在事务外执行只给 `01000` 警告，设置不生效；在事务里执行的效果随 `ROLLBACK` 回退：
+
+```sql
+SET LOCAL timezone = 'Asia/Shanghai';
+SHOW timezone;
+BEGIN;
+SET LOCAL timezone = 'Asia/Shanghai';
+SHOW timezone;
+ROLLBACK;
+SHOW timezone;
+```
+
+```text
+WARNING:  01000
+SET
+ timezone
+----------
+ UTC
+(1 row)
+
+BEGIN
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+ROLLBACK
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- 事务外 `SET LOCAL` 打 `WARNING:  01000`，随后设置不生效；不要用它代替 `SET`。
+- 事务里 `SET LOCAL` 只对当前事务有效，`COMMIT` 或 `ROLLBACK` 后回到事务前的值。
+- 会话级设置（如 `timezone`）的普通 `SET` 不用 `SET LOCAL`，也会随事务 `ROLLBACK` 回退（见下节）。
+- 全局级设置（如 `default_null_order`）也接受 `SET LOCAL`：效果只留在当前连接的这个事务里，`ROLLBACK` 或 `COMMIT` 后回到会话层值，不写全局值，也不影响其他会话；全局专用设置（`threads`、`memory_limit`）没有会话层，`SET LOCAL` 返回 `42P01` 并让事务进入失败状态。逐项实测见[SET LOCAL 的作用域实测](/sql-language/guides/transaction-scoped-session-settings/)。
+- 全局级设置的普通 `SET` 在显式事务里执行后 `ROLLBACK` 不回退，它已经对其他新会话生效；要临时值用 `SET LOCAL`。
+
+## 3. 事务里的设置回滚
+
+`timezone` 这样的会话级设置，在显式事务里 `SET` 后 `ROLLBACK` 会回到事务前的值；全局级设置 `default_null_order` 不回退。两类设置放在同一个事务里对照：
+
+```sql
+BEGIN;
+SET timezone = 'Asia/Shanghai';
+SET default_null_order = 'NULLS_FIRST';
+SHOW timezone;
+SHOW default_null_order;
+ROLLBACK;
+SHOW timezone;
+SHOW default_null_order;
+SET default_null_order = 'NULLS_LAST';
+```
+
+```text
+BEGIN
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+ROLLBACK
+ timezone
+----------
+ UTC
+(1 row)
+
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+SET
+```
+
+- 会话级设置的修改属于事务：回滚后回到事务前的值。
+- 全局级设置的修改立即对所有新会话可见，`ROLLBACK` 不回退；要撤销再 `SET` 回原值（示例最后一行就是把它改回默认）。
+- 不确定作用域时先查配置索引，再决定是否放进事务。
+
+连接协议层的只读默认值 `default_transaction_read_only` 同样是会话级设置，事务里改它也会随 `ROLLBACK` 回到事务前的值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_transaction_read_only = on;
+SHOW default_transaction_read_only;
+ROLLBACK;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+BEGIN
+SET
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+ROLLBACK
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+- 事务里 `SET default_transaction_read_only = on` 只改“之后新事务”的默认访问模式；当前事务是否只读在 `BEGIN` 时已经定下。
+- `ROLLBACK` 恢复的是事务前的值，不是固定的 `off`；事务前就是 `on` 时回滚后仍是 `on`。
+- 完整的事务内回滚实测（`SET LOCAL`、`COMMIT`、`RESET`、失败事务）见[只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)第 4.4 节。
+
+异常退出的事务里，后续语句全部返回 `25P02`，包括 `SELECT`；先 `ROLLBACK` 再重试整个事务：
+
+```sql
+BEGIN;
+INSERT INTO public.events VALUES (3, 'signup');
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+-- ERROR: 25P02
+INSERT INTO public.events VALUES (4, 'signup');
+ROLLBACK;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- 事务里第一条失败语句之后，事务进入失败状态：后续语句一律 `25P02`，`ROLLBACK` 之前的写入都不可见。
+- `ROLLBACK` 之后会话回到自动提交，可以继续执行语句；示例最后查询确认第 3 行也没有写入。
+- 错误块里每条语句的 `-- ERROR:` 注释写在对应语句上方；输出按实际执行顺序记录。
+
+**同一事务里多次改设置。** 同一个事务里对同一个会话级设置改两次，中间每次 `SHOW` 都读到最新值；`COMMIT` 后保留最后一次的值，`ROLLBACK` 则一律回到事务前的值，与改了几次无关。下面在事务里先把时区改成 `Asia/Shanghai`，再改成 `Asia/Tokyo`，然后回滚：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW timezone;
+BEGIN;
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+SET timezone = 'Asia/Tokyo';
+SHOW timezone;
+ROLLBACK;
+SHOW timezone;
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+
+BEGIN
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+SET
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+ROLLBACK
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- 事务内两次 `SET` 都立即对当前会话生效，中间没有提交点；`ROLLBACK` 回退的是整个事务，不是上一次 `SET`。
+- 回滚后的值是事务开始前的值，不是默认值：事务前会话已经是 `Asia/Tokyo` 时，回滚后仍是 `Asia/Tokyo`。
+- 想在提交后保留改动就写普通 `SET`；只在当前事务里要临时值就写 `SET LOCAL`，见下一节。
+
+先把会话时区设成 `Asia/Tokyo`，再在事务里改成 `Asia/Shanghai` 并回滚；回滚后仍是 `Asia/Tokyo`，不是启动值 `UTC`：
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Tokyo';
+SHOW timezone;
+BEGIN;
+SET timezone = 'Asia/Shanghai';
+ROLLBACK;
+SHOW timezone;
+RESET timezone;
+```
+
+```text
+SET
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+BEGIN
+SET
+ROLLBACK
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+RESET
+```
+
+- 事务前已经改过的会话值不会因为回滚消失；回滚只撤销事务里的那次 `SET`。
+- 示例最后的 `RESET timezone` 把会话时区恢复成启动值 `UTC`，不依赖事务。
+
+`SET LOCAL` 只影响当前事务，事务里可以把它和普通 `SET` 混用：`SET LOCAL` 在 `COMMIT` 后失效，普通 `SET` 在 `COMMIT` 后保留。先看会话时区是 `UTC`，事务里先 `SET LOCAL` 再普通 `SET`，提交后读到的是普通 `SET` 的值：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW timezone;
+BEGIN;
+SET LOCAL timezone = 'Asia/Shanghai';
+SHOW timezone;
+SET timezone = 'Asia/Tokyo';
+SHOW timezone;
+COMMIT;
+SHOW timezone;
+RESET timezone;
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+
+BEGIN
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+SET
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+COMMIT
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+RESET
+```
+
+- `SET LOCAL` 与普通 `SET` 在事务内都立即生效，`SHOW` 读到的是最后一次写入的值。
+- `COMMIT` 后 `SET LOCAL` 的值消失，只剩普通 `SET` 的值 `Asia/Tokyo`；示例最后 `RESET` 把它恢复成启动值。
+- 同一事务里对同一设置先 `SET` 后 `SET LOCAL`，提交后同样只剩 `SET` 的值；`ROLLBACK` 时两者都回退到事务前。
+
+**事务与 `search_path`。** 先在 `analytics` 库里建一个 `scratch` schema 供切换：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS scratch;
+```
+
+```text
+SET
+CREATE SCHEMA
+```
+
+`search_path` 是引擎设置，事务里的 `SET search_path` 同样随 `ROLLBACK` 回到事务前的值，随 `COMMIT` 保留。先看当前 `search_path`，事务里切到 `analytics.scratch`，回滚后再看：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW search_path;
+BEGIN;
+SET search_path = 'analytics.scratch';
+SHOW search_path;
+ROLLBACK;
+SHOW search_path;
+```
+
+```text
+ search_path
+--------------
+ hyleon.public
+(1 row)
+
+BEGIN
+SET
+    search_path
+-------------------
+ analytics.scratch
+(1 row)
+
+ROLLBACK
+ search_path
+--------------
+ hyleon.public
+(1 row)
+```
+
+- 事务内 `SHOW search_path` 显示补全后的 `analytics.scratch`；`ROLLBACK` 后回到事务前的 `hyleon.public`。
+- `SET SCHEMA '<schema>'` 是 `SET search_path` 的简写，事务里同样随 `ROLLBACK` 回退，随 `COMMIT` 保留。
+
+事务里的 `SET search_path` 提交后才保留；下面在事务里切到 `analytics.scratch` 并提交，`SHOW` 仍读到 `analytics.scratch`：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET search_path = 'analytics.scratch';
+SHOW search_path;
+COMMIT;
+SHOW search_path;
+RESET search_path;
+SHOW search_path;
+```
+
+```text
+BEGIN
+SET
+    search_path
+-------------------
+ analytics.scratch
+(1 row)
+
+COMMIT
+    search_path
+-------------------
+ analytics.scratch
+(1 row)
+
+SET
+ search_path
+-------------
+
+(1 row)
+```
+
+- `COMMIT` 之后 `search_path` 保持 `analytics.scratch`，直到下一次 `SET`、`USE` 或 `RESET`。
+- 示例最后 `RESET search_path` 把它清空；需要恢复默认路径时写 `USE analytics` 或 `SET search_path = 'analytics.public'`。
+
+`SET search_path` 写错 schema 会报 `42P01`，事务进入失败状态；回滚后 `search_path` 仍是事务前的值：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET search_path = 'analytics.missing';
+-- ERROR: 42P01
+ROLLBACK;
+SHOW search_path;
+```
+
+```text
+BEGIN
+ERROR:  42P01
+ROLLBACK
+ search_path
+--------------
+ hyleon.public
+(1 row)
+```
+
+- `SET search_path` 的 schema 不存在时返回 `42P01`，原值不变；事务进入失败状态，后续语句返回 `25P02`，直到 `ROLLBACK`。
+- 失败后在事务外的 `SHOW search_path` 仍是 `hyleon.public`，说明失败的 `SET` 没有改掉会话值。
+
+`USE <catalog>` 在事务里也会切换 catalog，并把 `search_path` 改成新 catalog 的 `public`；`ROLLBACK` 不会撤销这次切换，因为 catalog 归属不属于事务设置：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW search_path;
+BEGIN;
+USE analytics;
+SHOW search_path;
+ROLLBACK;
+SHOW search_path;
+SELECT current_database();
+```
+
+```text
+ search_path
+--------------
+ hyleon.public
+(1 row)
+
+BEGIN
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ROLLBACK
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ current_database()
+--------------------
+ analytics
+(1 row)
+```
+
+- 事务里 `USE` 的 `SET` 标签说明它改了会话默认 catalog；`ROLLBACK` 后 `search_path` 与 `current_database()` 仍指向 `analytics`。
+- 需要回到原来的 catalog 就在事务外再执行一次 `USE hyleon`；不要指望 `ROLLBACK` 撤销 `USE`。
+- 只改 `search_path` 不改 catalog 用 `SET search_path`，它参与事务回滚；`USE` 不参与。
+
+**事务里的 `RESET`。** `RESET <名>` 把会话级设置恢复成启动值，事务里的 `RESET` 同样随 `ROLLBACK` 回到事务前的值。先用普通 `SET` 把时区改成 `Asia/Tokyo`，事务里 `RESET timezone` 读到 `UTC`，回滚后又回到 `Asia/Tokyo`：
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Tokyo';
+BEGIN;
+RESET timezone;
+SHOW timezone;
+ROLLBACK;
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+SET
+BEGIN
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+
+ROLLBACK
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- 事务里的 `RESET` 在事务内立即生效（读到 `UTC`），但 `ROLLBACK` 后回到事务前的 `Asia/Tokyo`。
+- 示例最后一条 `RESET timezone` 在自动提交下执行，把会话值真正恢复成 `UTC`。
+- 事务里先 `SET` 再 `RESET` 同一个设置也一样：`ROLLBACK` 回到事务前的值，不是默认值。
+
+全局级设置 `default_null_order` 的 `RESET` 与 `SET` 都不随 `ROLLBACK` 回退；需要撤销就显式 `RESET`：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW default_null_order;
+BEGIN;
+SET default_null_order = 'NULLS_FIRST';
+ROLLBACK;
+SHOW default_null_order;
+RESET default_null_order;
+SHOW default_null_order;
+```
+
+```text
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+BEGIN
+SET
+ROLLBACK
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+RESET
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+```
+
+- `default_null_order` 的作用域是 `global`：事务里 `SET` 后 `ROLLBACK` 仍保留新值 `NULLS_FIRST`。
+- 用 `RESET default_null_order` 把它恢复成启动值 `NULLS_LAST`，不依赖回滚。
+
+**事务里改 `default_transaction_read_only`。** `default_transaction_read_only` 同样是会话级设置，事务里的 `SET` 随 `ROLLBACK` 回到事务前的值，随 `COMMIT` 保留；`SET LOCAL` 只在当前事务里生效：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW default_transaction_read_only;
+BEGIN;
+SET LOCAL default_transaction_read_only = on;
+SHOW default_transaction_read_only;
+COMMIT;
+SHOW default_transaction_read_only;
+```
+
+```text
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+
+BEGIN
+SET
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+COMMIT
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+- 事务里的 `SHOW` 读到 `on`，`COMMIT` 后回到 `off`。
+- 它只改“之后新事务”的默认访问模式；当前事务是否只读在 `BEGIN` 时已经定下。
+- 回滚恢复的是事务前的值，不是固定的 `off`：事务前就是 `on` 时回滚后仍是 `on`。
+
+**失败事务里的设置。** 事务里一条语句失败后，事务进入失败状态；此时读写设置都会返回 `25P02`，要等 `ROLLBACK` 之后才能再看会话值：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET timezone = 'Asia/Shanghai';
+INSERT INTO no_such_table VALUES (1);
+-- ERROR: 42P01
+SHOW timezone;
+-- ERROR: 25P02
+SET timezone = 'UTC';
+-- ERROR: 25P02
+ROLLBACK;
+SHOW timezone;
+```
+
+```text
+BEGIN
+SET
+ERROR:  42P01
+ERROR:  25P02
+ERROR:  25P02
+ROLLBACK
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- 第一条错误 `42P01` 让事务进入失败状态；之后的 `SHOW` 与 `SET` 都返回 `25P02`，不再执行。
+- `ROLLBACK` 之后 `SHOW timezone` 读到 `UTC`，说明事务内那条 `SET timezone = 'Asia/Shanghai'` 也随回滚撤销了。
+- 驱动拿到 `25P02` 时先 `ROLLBACK`，再重试整个事务。
+
+**事务里改设置速查。** 下面按设置作用域列出事务内改设置的结果：
+
+| 操作 | 事务内 `SHOW` | `COMMIT` 后 | `ROLLBACK` 后 |
+| --- | --- | --- | --- |
+| 会话级设置 `SET <名>`（如 `timezone`） | 新值 | 新值 | 事务前的值 |
+| 全局级设置 `SET <名>`（如 `default_null_order`） | 新值 | 新值 | 新值（不回退） |
+| 会话级设置 `SET LOCAL <名>` | 临时值 | 事务前的值 | 事务前的值 |
+| 全局级设置 `SET LOCAL <名>` | 临时值 | 事务前的值 | 事务前的值 |
+| `RESET <名>`（会话级） | 默认值 | 默认值 | 事务前的值 |
+| `SET search_path` / `SET SCHEMA` | 新值 | 新值 | 事务前的值 |
+| `USE <catalog>` | 新 catalog | 新 catalog | 新 catalog（不回退） |
+| `SET default_transaction_read_only` | 新值 | 新值 | 事务前的值 |
+
+- 读表时先看设置的作用域：会话级参与回滚，全局级与 `USE` 不参与；`SET LOCAL` 无论作用域都只在本事务内有效。
+- 事务失败后设置读写返回 `25P02`，先 `ROLLBACK` 再继续。
+- 设置的作用域、类型与默认值见[配置索引](/appendixes/config-index/)；语句语法见 [SET](/sql-language/other-statements/set/) 与 [RESET](/sql-language/other-statements/reset/)。
+
+## 4. 显式事务的基础形态
+
+`BEGIN`、`COMMIT`、`ROLLBACK` 的标签分别是 `BEGIN`、`COMMIT`、`ROLLBACK`；事务里写入的行在提交前对其他会话不可见，写它的会话在事务内读得到，提交后立即可见：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+INSERT INTO public.events VALUES (10, 'begin');
+SELECT id, kind FROM public.events ORDER BY id;
+COMMIT;
+SELECT id, kind FROM public.events ORDER BY id;
+BEGIN;
+INSERT INTO public.events VALUES (11, 'rollback');
+ROLLBACK;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+ 10 | begin
+(3 rows)
+
+COMMIT
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+ 10 | begin
+(3 rows)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+ 10 | begin
+(3 rows)
+```
+
+- 事务内写入的行在提交前对其他会话不可见；写它的会话在事务内查询就看到第 10 行（3 行），`COMMIT` 之后同一查询仍是 3 行。
+- 回滚后写入消失，查询结果回到事务前的状态。
+- `START TRANSACTION` 与 `BEGIN` 等价，`END` 与 `COMMIT` 等价，`ABORT` 与 `ROLLBACK` 等价。
+- `SAVEPOINT` 不支持，事务里执行返回 `42601`（见[事务与写入语义](/sql-language/guides/transactions/)）。
+
+事务外的 `COMMIT` 与 `ROLLBACK` 只打 `25P01` 警告；事务里嵌套 `BEGIN` 打 `25001` 警告：
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT;
+ROLLBACK;
+BEGIN;
+BEGIN;
+ROLLBACK;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+BEGIN
+WARNING:  25001
+BEGIN
+ROLLBACK
+```
+
+- 事务外 `COMMIT` / `ROLLBACK` 给 `WARNING:  25P01`，没有事务状态变化。
+- 事务里再执行 `BEGIN` 给 `WARNING:  25001`，仍留在原事务；不要用嵌套 `BEGIN` 写保存点。
+- 需要部分回滚时改不掉这条限制：拆成多个事务，或按失败状态 `ROLLBACK` 后整体重试。
+
+**冗余事务控制只认裸形式。** 只有裸的 `COMMIT`、`END`、`ROLLBACK`、`ABORT` 或带 `WORK` / `TRANSACTION` 的结尾写法才给警告；带 `WORK` / `TRANSACTION` 的写法在事务外同样给 `25P01` 并打印命令标签：
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT WORK;
+END TRANSACTION;
+ROLLBACK WORK;
+ABORT TRANSACTION;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+WARNING:  25P01
+ROLLBACK
+```
+
+任何其他多余词都不是冗余控制，而是语法错误：事务外执行返回 `42601`，既不警告也不改状态：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+COMMIT garbage;
+-- ERROR: 42601
+END WORK garbage;
+-- ERROR: 42601
+ROLLBACK garbage;
+-- ERROR: 42601
+ABORT TRANSACTION garbage;
+-- ERROR: 42601
+START TRANSACTION garbage;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+事务里写带多余词的 `BEGIN` 也是 `42601`，并且把事务带入失败状态，下一条语句报 `25P02`，`ROLLBACK` 后才能恢复：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+BEGIN garbage;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42601
+ERROR:  25P02
+ROLLBACK
+```
+
+- 带多余词的事务控制在扩展查询下同样处理：`COMMIT` 等裸形式回警告与命令标签，带多余词的写法回 `42601`。
+- 结尾写法里的 `WORK` 与 `TRANSACTION` 可以省略也可以写，两者等价；不要在 `COMMIT`、`END`、`ROLLBACK`、`ABORT`、`BEGIN` 或 `START TRANSACTION` 后面加别的词。
+
+**事务里的 DDL。**
+
+表、schema、索引、列与注释 DDL 随事务提交或回滚：事务里建表并写入后回滚，对象与数据都不留下；再在事务里建表写入并提交，对象与行保留。数据库级 DDL（`CREATE DATABASE`、`DROP DATABASE`）、`RESTORE`、`PURGE` 与维护语句（`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`）不能在显式事务里执行，会返回 `0A000` 并把事务带入失败状态。下面的示例先 `ROLLBACK` 再 `COMMIT` 表 DDL：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.tx_ddl;
+PURGE TABLE IF EXISTS public.tx_ddl;
+BEGIN;
+CREATE TABLE public.tx_ddl (id BIGINT);
+INSERT INTO public.tx_ddl VALUES (1);
+ROLLBACK;
+SELECT count(*) AS n
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'tx_ddl';
+BEGIN;
+CREATE TABLE public.tx_ddl (id BIGINT);
+INSERT INTO public.tx_ddl VALUES (1);
+COMMIT;
+SELECT count(*) AS n
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'tx_ddl';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ n
+---
+ 0
+(1 row)
+
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ n
+---
+ 1
+(1 row)
+```
+
+- 表 DDL 在事务里执行后回滚不生效：`pg_relations` 查不到 `tx_ddl`；提交后对象与数据都在。
+- 数据库级 DDL 与维护语句必须在自动提交下执行；放进事务会返回 `0A000` 并让事务进入失败状态，先 `ROLLBACK`。
+
+## 5. 预处理语句
+
+`PREPARE` 把语句解析一次并登记到当前会话，`EXECUTE` 执行并绑定参数，`DEALLOCATE` 删除登记。`PREPARE` 返回 `Success` 结果集，`DEALLOCATE <名>` 的命令标签是 `DROP <大写名>`：
+
+```sql
+PREPARE event_by_id AS SELECT id, kind FROM public.events WHERE id = $1;
+EXECUTE event_by_id(1);
+EXECUTE event_by_id(2);
+DEALLOCATE event_by_id;
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+DROP EVENT_BY_ID
+```
+
+- 预处理语句是会话对象：只在当前连接有效，连接池换了连接要重新准备。
+- 参数用 `$1`、`$2` 占位，按位置传入；类型在表达式里转换，如 `$1::BIGINT`。
+- 带显式类型清单的 `PREPARE name (type, ...)` 未实现，返回 `0A000`；类型写在查询表达式里。
+- `DEALLOCATE` 的标签是 `DROP <名>`（名字大写）；`DEALLOCATE ALL` 删除当前会话全部预处理语句。
+
+同名再 `PREPARE` 会直接覆盖定义，不报错；不存在的名字 `EXECUTE` 返回 `26000`：
+
+```sql
+PREPARE event_by_id AS SELECT id, kind FROM public.events WHERE id = $1;
+EXECUTE event_by_id(1);
+PREPARE event_by_id AS SELECT id, kind FROM public.events WHERE id = $1 AND kind = 'logout';
+EXECUTE event_by_id(1);
+EXECUTE event_by_id(2);
+DEALLOCATE event_by_id;
+-- ERROR: 26000
+EXECUTE event_by_id(1);
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+------
+(0 rows)
+
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+DROP EVENT_BY_ID
+ERROR:  26000
+```
+
+- 同名再 `PREPARE` 覆盖定义，不报错；`pg_prepared_statements` 里仍只有一行。
+- `DEALLOCATE` 之后在同一连接上 `EXECUTE` 返回 `26000`；在其他连接上本来就没有这条语句，同样 `26000`。
+- `DEALLOCATE` 不存在的名字也是 `DROP <大写名>` 标签，不报错；`DEALLOCATE ALL` 返回 `42601`。
+- `PREPARE` 时的语法或对象错误立即返回：列不存在是 `42703`，预处理成功但执行时才解析的别名冲突并入 `EXECUTE` 的错误。
+
+`pg_prepared_statements` 列出当前会话的预处理语句，`parameter_types` 与 `statement` 可用于核对：
+
+```sql
+PREPARE event_by_id AS SELECT id, kind FROM public.events WHERE id = $1;
+SELECT name, statement, parameter_types
+FROM pg_catalog.pg_prepared_statements
+WHERE name = 'event_by_id';
+DEALLOCATE event_by_id;
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+    name     |                     statement                      | parameter_types
+-------------+----------------------------------------------------+-----------------
+ event_by_id | SELECT id, kind FROM public.events WHERE (id = $1) | {UNKNOWN}
+(1 row)
+
+DROP EVENT_BY_ID
+```
+
+- 只列出当前会话的语句；不必跨连接共享。
+- `statement` 是规范化后的文本：部分标识符加了双引号、参数位置保留 `$1`。
+- 没声明类型的参数在 `parameter_types` 里显示为 `{UNKNOWN}`。
+
+## 6. 错误分支与 SQLSTATE
+
+会话与事务语句的错误按类型归并到下面几类；错误示例只保留 SQLSTATE：
+
+```sql
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 22P02
+SET threads = 'abc';
+-- ERROR: 22023
+SET timezone = 'not-a-zone';
+-- ERROR: 55P02
+SET hyleon_metadata_path = '/tmp/hyleon-example/other-metadata.db';
+```
+
+```text
+ERROR:  42704
+ERROR:  22P02
+ERROR:  22023
+ERROR:  55P02
+```
+
+- `42704`：设置名不存在（`current_setting`、`SET`、`RESET`）。
+- `42P01`：`USE <库>` 切到不存在的 catalog、`SET search_path` 指向不存在的 schema；`SHOW <未知设置名>` 也把名字按对象解析报 `42P01`。
+- `22P02` / `22023`：值的类型不合法 / 不在允许范围；按[配置索引](/appendixes/config-index/)的类型与取值范围改值。
+- `55P02`：设置是部署级只读，改配置文件并重启。
+- `0A000`：显式事务里执行数据库级 DDL 或维护语句（表、schema、索引与列 DDL 随事务）；`42601`：不支持的语法（`SAVEPOINT`、`DISCARD` 的变体）。
+- `25P02`：失败事务里的后续语句；先 `ROLLBACK`。
+- `26000`：`EXECUTE` 引用了不存在或已删除的预处理语句。
+
+## 7. 会话复位与连接池
+
+连接池复用连接时，会话状态会带给下一个使用者。`DISCARD ALL` 复位会话参数，时区、`application_name`、`search_path` 回到默认；`USE` 切换过的当前 catalog 不在复位范围内：
+
+```sql
+SET timezone = 'Asia/Shanghai';
+SET application_name = 'doc-pool';
+SHOW timezone;
+SHOW application_name;
+DISCARD ALL;
+SHOW timezone;
+SHOW application_name;
+SELECT current_database();
+```
+
+```text
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+ application_name
+------------------
+ doc-pool
+(1 row)
+
+DISCARD ALL
+ timezone
+----------
+ UTC
+(1 row)
+
+ application_name
+------------------
+ psql
+(1 row)
+
+ current_database()
+--------------------
+ analytics
+(1 row)
+```
+
+- `DISCARD ALL` 把会话参数恢复成启动值；`current_database()` 仍是 `analytics`，因为 `USE` 切换的当前 catalog 不属于会话参数。
+- `DISCARD` 只接受 `ALL`，其他变体（`DISCARD PLANS`、`DISCARD TEMP` 等）返回 `42601`。
+- 会话变量与预处理语句不随 `DISCARD ALL` 清除；连接池缓存预处理语句时要在换连接后重建。
+- 拿回池化连接后显式复位：`DISCARD ALL` 后再 `USE <库>` 切回需要的 catalog。
+
+预处理语句不随 `DISCARD ALL` 清除；同一连接上仍可 `EXECUTE`，换到新连接才报 `26000`：
+
+```sql
+PREPARE pool_query AS SELECT id FROM public.events WHERE id = $1;
+EXECUTE pool_query(1);
+DISCARD ALL;
+EXECUTE pool_query(1);
+DEALLOCATE pool_query;
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+ id
+----
+  1
+(1 row)
+
+DISCARD ALL
+ id
+----
+  1
+(1 row)
+
+DROP POOL_QUERY
+```
+
+- `DISCARD ALL` 之后预处理语句还在，同一连接上 `EXECUTE` 仍可执行；`DEALLOCATE` 才是删除。
+- 会话变量也不随 `DISCARD ALL` 清除：`SET VARIABLE` 定义的值仍可用 `getvariable()` 读到。
+- 连接断开或换连接后，新连接没有这条语句，`EXECUTE` 返回 `26000`。
+- 池化连接归还前做 `DISCARD ALL`；复用连接上的预处理缓存按连接隔离，换连接后重建。
+
+## 8. 核对与清理
+
+上线或排查前按顺序核对：
+
+| 核对项 | 做法 | 期望 |
+| --- | --- | --- |
+| 当前库与 schema | `SELECT current_database(), current_schema();` | 与预期业务库一致 |
+| 关键设置 | `SHOW TimeZone;`、`SHOW search_path;` | 与部署配置一致 |
+| 会话残留 | `SHOW ALL;` 看是否带上了上一个使用者的值 | 跟连接池策略一致 |
+| 预处理语句 | 查 `pg_prepared_statements` | 只看到当前会话的语句 |
+| 事务状态 | 失败后先 `ROLLBACK` 再重试 | 不出现 `25P02` |
+
+清理本页示例对象：
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SHOW DATABASES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name   | state |          location
+----------+-------+----------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system   | live  |
+(3 rows)
+```
+
+- `DROP DATABASE` 只做逻辑删除；`PURGE DATABASE` 删掉数据与元数据存储行，不可逆。
+- 清理前先切回默认 catalog：当前会话的默认库不能删除。
+- `SHOW DATABASES` 在全新实例上列出 `hyleon`、`hyleon_ro`、`system`；示例数据库已消失。
+
+## 9. 限制
+
+- 不支持 `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`（`42601`）；需要部分回滚时拆事务。
+- 显式事务里不能执行数据库级 DDL 或维护语句（`0A000`）；表、schema、索引与列 DDL 随事务提交或回滚。
+- `SET LOCAL` 只在显式事务里有效；事务外只有 `01000` 警告。
+- 预处理语句不能声明参数类型清单（`0A000`）；参数类型写在表达式里。
+- 部署级设置不能通过 SQL 修改（`55P02`）；改配置文件并重启。
+- `DISCARD` 只支持 `ALL`；其他变体 `42601`。
+- 全局级设置的 `SET` 会作用于之后的所有新会话，`RESET` 只恢复当前连接；修改前确认范围。
+
+## 相关
+
+- [SET](/sql-language/other-statements/set/)
+- [RESET](/sql-language/other-statements/reset/)
+- [USE](/sql-language/other-statements/use/)
+- [SHOW 语句](/sql-language/other-statements/show-shortcuts/)
+- [BEGIN / COMMIT / ROLLBACK](/sql-language/other-statements/transaction/)
+- [PREPARE](/sql-language/other-statements/prepare/)
+- [EXECUTE](/sql-language/other-statements/execute/)
+- [DEALLOCATE](/sql-language/other-statements/deallocate/)
+- [SET LOCAL 的作用域实测](/sql-language/guides/transaction-scoped-session-settings/)
+- [事务与写入语义](/sql-language/guides/transactions/)
+- [连接池](/clients/connection-pooling/)
+- [配置索引](/appendixes/config-index/)
+- [配置参考](/administration/configuration/)
+- [会话上下文与会话身份实测](/sql-language/guides/session-context/)
+- [系统信息函数完整指南](/sql-language/guides/system-information-functions/)
+- [外部资源、连接与 DISCONNECT 实测](/sql-language/guides/external-resources-and-connections/)：`CONNECT`、`DISCONNECT` 与外部资源语句的实测。
+- [服务端配置与启动校验指南](/sql-language/guides/server-configuration/)

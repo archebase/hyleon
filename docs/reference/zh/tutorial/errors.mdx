@@ -1,0 +1,508 @@
+---
+title: 常见错误排查
+description: 快速开始：按 SQLSTATE 类别定位常见错误、恢复事务与对象状态并做回归检查。
+sidebar:
+  order: 10
+---
+
+## 本章范围
+
+完成[建表、写入与查询](/tutorial/tables-and-queries/)后，用本页练习按 SQLSTATE 定位错误：自己准备 `analytics` 库与 `public.events` 小表，依次触发对象、输入、约束、事务、只读与维护六类错误，再按修复动作复测。错误码全表见[错误码](/appendixes/errors/)，完整排查流程见[常见错误排查](/administration/troubleshooting-errors/)，按现象查动作见[排障手册](/administration/troubleshooting-runbook/)，事务语义见[事务与回滚](/tutorial/transactions/)。本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；`MetricsJSON`、版本号与空间字节随实例、数据与执行次数变化，正文只说明字段含义。
+
+## 先看 SQLSTATE
+
+- 错误消息文本会随版本调整，SQLSTATE 是稳定契约；脚本按 SQLSTATE 分支，不要匹配消息原文。
+- psql 交互式默认显示消息与 SQLSTATE；脚本开头执行 `\set VERBOSITY sqlstate` 可只保留 SQLSTATE。
+- 脚本文件报错时先去掉 `psql:<file>:` 定位前缀，只取 `ERROR:  <SQLSTATE>` 行。
+- 文档错误示例只保留 SQLSTATE，不复制完整消息文本。
+- 启动期配置错误不返回 SQLSTATE：写 stderr 并退出，配置错误退出码 2，启动失败退出码 1。
+
+## 错误响应字段
+
+| 字段 | 取值 | 说明 |
+| --- | --- | --- |
+| 严重级别 | `ERROR`、`FATAL`、`NOTICE`、`WARNING` | 决定错误还是提示，不代替 SQLSTATE |
+| SQLSTATE | 五位码，前两位为类别 | 稳定契约，客户端按它分支 |
+| 消息文本 | 人类可读说明 | 可能随版本调整，不用于匹配 |
+
+- SQLSTATE 由服务端按错误类别与消息判定，同一场景保持同一码。
+- 消息含构建机路径、行号或内部名称时，回归只比 SQLSTATE。
+- 需要消息原文时用 `VERBOSITY=verbose` 并同时记录版本。
+
+## 1. 准备示例对象（实测）
+
+先建独立的 `analytics` 库与 `public.events` 小表，写入两行数据；后面每类错误都在这套对象上复现。建库前先清理同名对象，保证脚本可以重复执行：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR, amount DECIMAL(10, 2));
+INSERT INTO public.events VALUES (1, 'first', 12.50), (2, 'second', 3.25);
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label  | amount
+----+--------+--------
+  1 | first  |  12.50
+  2 | second |   3.25
+(2 rows)
+```
+
+- `DROP DATABASE` 与 `PURGE DATABASE` 返回单行 `ok` 结果集；已删除的库要先 `PURGE` 才能在同一位置重建。
+- `CREATE TABLE` 与 `INSERT` 先返回 `Count` 结果表格，再返回命令标签 `CREATE TABLE`、`INSERT 0 2`。
+- `events` 有三列：`id` 是行号，`label` 是文本，`amount` 是两位小数的十进制；后面六类错误都在这张表上触发。
+
+## 2. 对象与名字错误（实测）
+
+同一块里连续执行五条会报错的语句：表不存在、列不存在、同名表已存在、schema 不存在、函数不存在。每条都返回 SQLSTATE，语句之间互不影响：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+-- ERROR: 42703
+SELECT no_such_column FROM public.events;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 3F000
+CREATE TABLE public.missing_schema.events (id BIGINT);
+-- ERROR: 42883
+SELECT no_such_function(1);
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42703
+ERROR:  42P07
+ERROR:  3F000
+ERROR:  42883
+```
+
+| 语句 | SQLSTATE | 原因 | 处理 |
+| --- | --- | --- | --- |
+| `SELECT * FROM public.missing_table` | `42P01` | 表名解析不到对象 | 核对 schema、名字大小写与 `search_path` |
+| `SELECT no_such_column FROM public.events` | `42703` | 列不存在 | 查列名，改查询或改表 |
+| `CREATE TABLE public.events (...)` | `42P07` | 同名表已存在 | 用 `IF NOT EXISTS`、`OR REPLACE`、`RESTORE` 或换名 |
+| `CREATE TABLE public.missing_schema.events (...)` | `3F000` | schema 不存在 | 先 `CREATE SCHEMA` |
+| `SELECT no_such_function(1)` | `42883` | 函数不存在 | 核对函数名与签名，见函数参考 |
+
+- 对象状态不对也会落到 `42P01`：已 `DROP` 的表按名不可见，要先用 `RESTORE` 恢复。
+- 报错后对象不会被改动；同一个块里继续执行下一条是安全的。
+
+## 3. 输入与类型错误（实测）
+
+输入值无法解析、超出目标类型范围或除数为零时，在转换或运算处报错，不写入数据：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT CAST('abc' AS INTEGER);
+-- ERROR: 22003
+SELECT CAST(99999 AS TINYINT);
+-- ERROR: 22003
+SELECT CAST('99999999999999999999' AS BIGINT);
+-- ERROR: 22012
+SELECT divide(1, 0);
+-- ERROR: 22012
+SELECT 1 // 0;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22003
+ERROR:  22003
+ERROR:  22012
+ERROR:  22012
+```
+
+- `22P02` 是文本无法解析为目标类型：先校验格式，或改用 `TRY_CAST` 在失败时返回 NULL。
+- `22003` 是数值超出目标类型范围：换更宽的类型，或在转换前检查范围。
+- `22012` 只在整数除法与 `divide` 上出现；`/` 的浮点除法返回 `Infinity`、`-Infinity` 或 `NaN`，不报错，见[类型转换](/tutorial/casts/)。
+- 这几条语句都不依赖表，失败后不会留下副作用。
+
+## 4. 约束与冲突（实测）
+
+带主键的表在写入重复主键时按主键覆盖，不报错；向 `NOT NULL` 列写入 NULL 返回 `58030`。需要「冲突时不写入」时用 `ON CONFLICT DO NOTHING`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.notes;
+CREATE TABLE public.notes (id BIGINT PRIMARY KEY, body VARCHAR NOT NULL);
+INSERT INTO public.notes VALUES (1, 'hello');
+-- ERROR: 58030
+INSERT INTO public.notes VALUES (2, NULL);
+SELECT id, body FROM public.notes ORDER BY id;
+INSERT INTO public.notes VALUES (1, 'updated');
+SELECT id, body FROM public.notes ORDER BY id;
+INSERT INTO public.notes VALUES (1, 'again') ON CONFLICT (id) DO NOTHING;
+SELECT id, body FROM public.notes ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  58030
+ id | body
+----+-------
+  1 | hello
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  body
+----+---------
+  1 | updated
+(1 row)
+
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id |  body
+----+---------
+  1 | updated
+(1 row)
+```
+
+- `PRIMARY KEY` 建表时打印一条 `NOTICE:  01000`：主键与唯一约束只记录，不阻止普通写入；重复主键的后写入值生效。
+- 向 `NOT NULL` 列写 NULL 实测返回 `58030`，不是标准里的 `23502`；写入被拒绝，表里仍是原来的一行。
+- `ON CONFLICT (id) DO NOTHING` 冲突时返回 `Count` 0 与命令标签 `INSERT`，原行不变。
+- 需要「重复就报错」时用严格唯一模式或 `ON CONFLICT ... DO UPDATE`；开关与完整语义见[错误码](/appendixes/errors/)。
+
+## 5. 事务内错误与恢复（实测）
+
+显式事务里执行数据库级 DDL 返回 `0A000`，且事务进入失败状态：后续语句一律返回 `25P02`，直到 `ROLLBACK`。回滚后连接仍可用，表数据不受影响。表、schema、索引与列 DDL 则随事务提交或回滚：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE tx_events_db LOCATION '/tmp/hyleon-example/tx_events_db';
+-- ERROR: 25P02
+SELECT count(*) FROM public.events;
+ROLLBACK;
+SELECT count(*) AS events_after_rollback FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+ events_after_rollback
+-----------------------
+                     2
+(1 row)
+```
+
+- `0A000` 表示语句在显式事务里不支持：数据库级 DDL 与维护语句要移到自动提交下执行；表 DDL 可以在事务里执行并随事务回滚。
+- `25P02` 表示事务已失败：不要再发业务语句，先 `ROLLBACK`，再按 SQLSTATE 决定是否重试整个事务。
+- 事务外执行 `COMMIT` 或 `ROLLBACK` 只打印 `WARNING:  25P01`，不会报错，也不会改变数据。
+
+## 6. 只读副本与部署设置（实测）
+
+只读 catalog 上写入返回 `25006`；在会话里修改部署级设置返回 `55P02`，只能用部署配置改：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_probe (id BIGINT);
+USE analytics;
+-- ERROR: 55P02
+SET active_grammar_extensions = 'all';
+```
+
+```text
+SET
+ERROR:  25006
+SET
+ERROR:  55P02
+```
+
+- 只读 catalog 上的 DDL 与 DML 都被拒绝，回到可写库执行；catalog 的只读注册见[安全与只读访问](/tutorial/security/)。
+- `55P02` 表示设置是部署级的，`SET` 只在运行期尝试，不生效；改配置文件并重启。
+- 未知设置名在 `SET`、`RESET` 与 `current_setting` 返回 `42704`；`SHOW` 读未知设置名按对象名解析返回 `42P01`。先用[配置索引](/appendixes/config-index/)核对名字。
+
+## 7. 维护语句错误（实测）
+
+维护语句与其他语句共用 SQLSTATE：索引不存在、缺少目标、未知选项与语法错误都在下面一块里连续复现：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'merge');
+-- ERROR: 42601
+OPTIMIZE TABLE;
+-- ERROR: 42601
+VACUUM TABLE;
+-- ERROR: 58030
+OPTIMIZE TABLE public.events WITH (bogus_key = 1);
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 42601
+SELEC 1;
+```
+
+```text
+SET
+ERROR:  42704
+ERROR:  42601
+ERROR:  42601
+ERROR:  58030
+ERROR:  42704
+ERROR:  42601
+```
+
+| 语句 | SQLSTATE | 原因 | 处理 |
+| --- | --- | --- | --- |
+| `CREATE INDEX missing_idx WITH (mode = 'merge')` | `42704` | 索引维护模式指定的索引不存在 | 先用 `mode = 'create'` 创建，或核对索引名 |
+| `OPTIMIZE TABLE;` / `VACUUM TABLE;` | `42601` | 写了 `TABLE` 却没有目标 | 补表名或路径；或写成裸 `OPTIMIZE` / `VACUUM` |
+| `OPTIMIZE TABLE ... WITH (bogus_key = 1)` | `58030` | 不支持的维护选项 | 对照 [OPTIMIZE](/sql-language/other-statements/optimize/) 的选项表 |
+| `SELECT current_setting('no_such_setting')` | `42704` | 设置名不存在 | 查[配置索引](/appendixes/config-index/) |
+| `SELEC 1` | `42601` | 语句无法解析 | 对照语句页的语法与示例修正 |
+
+- 维护语句必须在自动提交下执行；放进显式事务返回 `0A000`。
+- 选项属于另一条语句或取值非法时，维护语句常见 `58030`；`CREATE INDEX` 的选项组合非法返回 `42804`。
+- 维护失败后先确认目标状态与已产出的版本，不要立即整批重跑。
+
+## 8. 索引错误（实测）
+
+索引语句的错误集中在四类：同名索引已存在（`42P07`）、多列或唯一索引（`0A000`）、未知索引类型（`58030`）与维护模式指向不存在的索引（`42704`）。下面在 `public.events` 上先建索引，再连续复现这四个分支：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS events_err_idx;
+CREATE INDEX events_err_idx ON public.events (id);
+-- ERROR: 42P07
+CREATE INDEX events_err_idx ON public.events (id);
+-- ERROR: 0A000
+CREATE INDEX events_err_multi ON public.events (id, label);
+-- ERROR: 58030
+CREATE INDEX events_err_bad ON public.events USING NOSUCHTYPE (id);
+-- ERROR: 42704
+CREATE INDEX events_err_missing WITH (mode = 'append');
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_err_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ERROR:  42P07
+ERROR:  0A000
+ERROR:  58030
+ERROR:  42704
+```
+
+- `DROP INDEX IF EXISTS` 让这段可以重复执行；没有该索引时返回 `Count` 0 行。
+- `42P07` 的同名索引已存在时改用 `IF NOT EXISTS` 幂等重跑，或用 `replace = true` 重建；`0A000` 的多列与唯一索引拆成单列普通索引；`58030` 的未知类型名对照 `SHOW INDEXES` 里出现过的类型；`42704` 的维护模式先 `mode = 'create'` 建出来。
+- 错误分支的完整排查与恢复见[索引操作与维护](/tutorial/index-operations/)；语句语法见 [CREATE INDEX](/sql-language/ddl/create-index/)。
+
+## 9. 修复并复测（实测）
+
+按前面的修复动作，补建缺失的 schema 与表、重新查询确认对象可用：错误的语句改对后能正常返回结果，前面失败过的表数据也保持不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE TABLE staging.import_log (id BIGINT, note VARCHAR);
+INSERT INTO staging.import_log VALUES (1, 'fixed');
+SELECT id, note FROM staging.import_log ORDER BY id;
+SELECT count(*) AS events_count FROM public.events;
+```
+
+```text
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | note
+----+-------
+  1 | fixed
+(1 row)
+
+ events_count
+--------------
+            2
+(1 row)
+```
+
+- 先补 schema 再建表：`3F000` 的修复是 `CREATE SCHEMA IF NOT EXISTS staging`，然后同一条 `CREATE TABLE` 就能成功。
+- 复测时用 `ORDER BY` 或聚合让结果确定；`count(*)` 只返回一行，不加别名时列名按实测写作 `count_star()`。
+- 每次只改一个变量，记录修复前后的 SQLSTATE 与结果。
+
+## 常用 SQLSTATE 对照
+
+| SQLSTATE | 常见原因 | 处理 |
+| --- | --- | --- |
+| `0A000` | 显式事务内执行数据库级 DDL 或维护；不支持的能力 | 回滚后自动提交执行；改用支持的写法 |
+| `22P02` | 参数或取值非法，例如向量索引参数、UDF 库路径 | 纠正参数、路径或对象 |
+| `22003` | 数值超出目标类型或 DECIMAL 精度 | 换更宽类型或校验范围 |
+| `22012` | 整数除法或 `divide` 的除数为零 | 先判零；`/` 的浮点除法不报错 |
+| `25006` | 对只读副本或只读 catalog 写入 | 在可写实例或可写 catalog 执行 |
+| `25P01` | 事务外执行 `COMMIT` 或 `ROLLBACK`（仅 WARNING） | 写事务块时成对写 `BEGIN` 与 `ROLLBACK` |
+| `25P02` | 失败事务中继续发送语句 | 先 `ROLLBACK`，再重试业务语句 |
+| `40001` | 并发冲突导致事务失败 | 回滚后整体重试事务 |
+| `42601` | 语法或解析错误 | 对照语句页语法与示例修正 |
+| `42704` | 设置名或索引不存在 | 查配置索引，或先创建索引 |
+| `42804` | 选项值非法、函数签名不匹配、同名挂载冲突 | 使用合法值并核对声明 |
+| `42P01` | 表或对象不存在，或 tombstone 状态不符 | 先确认对象状态与名字 |
+| `42P07` | 同名对象已存在 | 使用幂等写法、恢复或换名 |
+| `3F000` | schema 不存在 | 先 `CREATE SCHEMA` |
+| `55P02` | 会话修改部署级设置 | 改配置文件并重启 |
+| `57014` | 语句被取消或连接超时 | 缩小范围、加索引；服务端没有语句超时参数 |
+| `58030` | 存储或文件缺失、选项参数非法、写入 NOT NULL 列 | 核对路径、参数与存储配置 |
+| `42703` | 列不存在或改名后仍用旧名 | 更新列名或查询 |
+| `42883` | 函数或表函数不存在 | 核对函数名与签名 |
+
+## 按层定位
+
+| 层 | 常见 SQLSTATE | 先查 |
+| --- | --- | --- |
+| 连接与认证 | `28000`、`28P01`、`53300`、`3D000` | 账号、口令、连接上限与库名 |
+| 解析与绑定 | `42601`、`42703`、`42704`、`42804`、`42883` | 语法、列名、对象与类型 |
+| 权限与只读 | `25006`、`42501`、`55P02` | 只读 catalog、部署设置与路径边界 |
+| 事务 | `25001`、`25P01`、`25P02`、`40001` | 事务状态与并发冲突 |
+| 数据与约束 | `22P02`、`22003`、`22012`、`58030` | 输入值、精度、除零与存储状态 |
+| 维护与空间 | `0A000`、`42601`、`42703`、`57014` | 事务模式、语法与参数 |
+| 进程与启动 | 退出码 1 或 2 | 启动日志与配置校验 |
+
+## 分步排查
+
+1. 记录时间、SQLSTATE、完整语句与目标对象；保存客户端与服务端版本。
+2. 判断类别：语法（`42601`/`42704`/`42883`）、对象状态（`42P01`/`42P07`/`3F000`）、输入与约束（`22P02`/`22003`/`58030`）、权限与只读（`25006`/`42501`/`55P02`）、事务与并发（`0A000`/`25P02`/`40001`/`57014`）、存储（`58030`）。
+3. 查对象是否存在与状态：`pg_catalog.pg_relations`、`SHOW DATABASES`、`SHOW INDEXES`。
+4. 检查表名、schema 与 `search_path`；限定名按实际对象补齐。
+5. 确认是否连接只读副本；只读写入返回 `25006`，先切回可写库。
+6. 检查配置与存储路径：`dynamic_library_path`、默认存储位置与对象存储前缀。
+7. 每次只改一个变量，复跑同一语句并记录修复前后 SQLSTATE。
+
+## 记录模板
+
+| 字段 | 内容 |
+| --- | --- |
+| 时间与版本 | 发生时间与 `version()` 或服务端版本 |
+| SQLSTATE | 只记录错误码 |
+| 语句 | 最小复现 SQL 与参数 |
+| 对象 | catalog、schema、表、索引与路径 |
+| 状态 | `live`/`dropped`、是否只读、事务是否失败 |
+| 处置 | 临时绕过、根因修复与回归结果 |
+
+## 回归检查
+
+- 修复后重跑原始复现语句，确认 SQLSTATE 与输出符合预期。
+- 检查关联对象、索引与查询计划；维护后重新执行 `ANALYZE TABLE`。
+- 确认事务已回滚后再重试业务写入。
+- 把新的错误场景补充到脚本的错误分支与排查记录。
+- 部署配置变更后重跑 `SELECT 1`、抽样查询与只读写入检查。
+- 错误码清单与脚本分支保持一致，不按消息文本匹配。
+
+## 类别前缀速查
+
+| 前缀 | 类别 | 常见 SQLSTATE |
+| --- | --- | --- |
+| 00 | 成功完成 | 00000 |
+| 01 | 警告 | 01000 |
+| 08 | 连接异常 | 08006、08P01 |
+| 0A | 不支持特性 | 0A000 |
+| 22 | 数据异常 | 22001、22003、22012、22023、22P02 |
+| 23 | 完整性约束违反 | 23000、23502、23503、23505、23514 |
+| 25 | 事务状态非法 | 25001、25006、25P01、25P02 |
+| 26 | 语句名非法 | 26000 |
+| 28 | 认证失败 | 28000、28P01 |
+| 34 | 游标名非法 | 34000 |
+| 3D | catalog 名非法 | 3D000 |
+| 3F | schema 名非法 | 3F000 |
+| 40 | 事务回滚 | 40001 |
+| 42 | 语法或访问规则违反 | 42501、42601、42703、42704、42804、42P01、42P07 |
+| 53 | 资源不足 | 53200、53300 |
+| 54 | 程序超限 | 54000 |
+| 55 | 对象状态不符 | 55000、55006、55P02 |
+| 57 | 操作符干预 | 57014 |
+| 58 | 系统错误 | 58000、58030、58P01 |
+| XX | 内部错误 | XX000、XX001 |
+
+- 前缀用于快速分流；精确分支仍按完整五位码。
+- 同类错误处理方式相近，但不要仅凭前缀判定根因。
+- 未知码按通用流程记录与复现。
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么错误输出只有 SQLSTATE | 脚本开头执行了 `\set VERBOSITY sqlstate`；交互式 psql 默认会显示消息原文 |
+| 事务报 25P02 后还能继续查询吗 | 不能，先 `ROLLBACK`；回滚后连接仍可用 |
+| 事务里建表报什么 | 表 DDL 随事务提交或回滚；数据库级 DDL（`CREATE`/`DROP DATABASE`）与维护语句报 `0A000`，要在自动提交下执行 |
+| 主键重复为什么会覆盖 | 主键与唯一约束只记录；需要冲突时报错用严格唯一模式 |
+| 向 NOT NULL 列写 NULL 报什么 | 实测 `58030`，不是标准里的 `23502` |
+| 只读库写入报什么 | `25006`；回到可写 catalog 执行 |
+| 部署级设置能 `SET` 吗 | 不能，`55P02`；改配置文件并重启 |
+| 错误消息文本能写进脚本吗 | 不能作为分支依据；只按 SQLSTATE 分支 |
+
+## 相关
+
+- [建表、写入与查询](/tutorial/tables-and-queries/)
+- [事务与回滚](/tutorial/transactions/)
+- [错误码](/appendixes/errors/)
+- [常见错误排查](/administration/troubleshooting-errors/)
+- [排障手册](/administration/troubleshooting-runbook/)
+- [错误处理](/clients/error-handling/)
+- [快速开始](/tutorial/)

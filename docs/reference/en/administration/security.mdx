@@ -1,0 +1,951 @@
+---
+title: Security
+description: "Authentication, transport and network, read-only sharing, function library boundaries and credential management."
+sidebar:
+  order: 2
+---
+
+This page covers deployment and runtime security boundaries: threat model, authentication, transport and network, read-only sharing, function library boundaries, credential management and security reporting.
+
+## Threat model
+
+| Boundary | Side A | Side B | Main risk |
+| --- | --- | --- | --- |
+| Client to server | Apps and users | Entry and auth | Weak auth, plaintext transport, credential leakage |
+| Server to metadata store records | Metadata backend | Metadata database | Database credential leakage or excessive privileges |
+| Server to data storage | Data reads | Locations and filesystem | Unauthorised path access, cross-tenant access |
+| Server to external services | AI and multimodal calls | External endpoints | Data egress, credential leakage |
+| Function libraries | SQL calls | Loaded libraries | Untrusted sources, missing signatures |
+| Read-only replicas | Report accounts | Read-only catalogs | Mistaken as writable, wrong connection strings |
+
+Confirm each boundary during deployment: who can enter, with what credentials, what they can see, and what records remain on failure.
+
+## Authentication
+
+Authentication is configured under `[auth]`:
+
+```toml
+[auth]
+method = "scram-sha-256"
+user = "<account>"
+password = "<password>"
+```
+
+| Method | Notes | Advice |
+| --- | --- | --- |
+| `trust` | No password check | Local isolated regression only |
+| `password` | Plaintext password check | Trusted networks only, with entry encryption |
+| `md5` | MD5 password check | For legacy clients |
+| `scram-sha-256` | Salted challenge-response | Recommended |
+
+Auth failure SQLSTATEs: wrong password `28P01`, missing account `28000`. Deployment configures one auth account; permissions distinguish catalogs by read-only versus writable, with no per-user SQL authorisation.
+
+## Transport
+
+- Server config has no transport encryption option; encryption terminates at deployment entry; entry policy is a deployment decision.
+- Shared deployments restrict source addresses with network policy, exposing only client networks.
+- `trust` and unencrypted connections are only for loopback or isolated networks; copying local regression templates into shared environments is a configuration error exposing credentials and passwordless entry alike.
+
+### Connection boundary probes measured
+
+The auth and transport claims above come from probes against a live instance: the failing connection prints a `psql: error:` line on stderr and exits with code 2, while a successful one prints the result and exits 0. The server address is shown as `127.0.0.1:<port>`; the port varies per instance.
+
+| Probe | Command | Measured output | Exit |
+| --- | --- | --- | --- |
+| Missing account | `psql ... -U ghost -d hyleon -c 'SELECT 1'` | `FATAL:  role "ghost" does not exist` | 2 |
+| Required encryption | `psql "host=... port=... user=hyleon dbname=hyleon sslmode=require" -c 'SELECT 1'` | `server does not support SSL, but SSL was required` | 2 |
+| Unknown database | `psql ... -U hyleon -d nosuchdb -c 'SELECT 1'` | `FATAL:  database "nosuchdb" does not exist; available databases: hyleon, hyleon_ro, analytics, system, temp` | 2 |
+| Trust with any password | `PGPASSWORD=x psql ... -U hyleon -d hyleon -c 'SELECT current_user;'` | `hyleon` | 0 |
+
+- The unknown-account failure happens before the password exchange: `trust` and the password methods all answer a missing role with `28000` and the same text.
+- `sslmode=require` is a client-side requirement; the instance has no TLS listener, so it answers `server does not support SSL, but SSL was required`. Use it as a probe to confirm that encryption is really terminated at the deployment entry, not inside the instance.
+- The database listing in the missing-database error is the instance's live database names; it leaks the catalog list to any authenticated client, so restrict who can reach the port rather than relying on the error to be uninformative.
+- Under `trust` any password (or none) is accepted; a successful connection shows `current_user` as the single configured account, not the user name presented by the client.
+
+## Access boundaries
+
+Hyleon configures one auth account per deployment and distinguishes access by read-only versus writable catalogs, without per-user SQL authorisation:
+
+| Desired effect | Approach | Do not do |
+| --- | --- | --- |
+| Reports read only | Read-only registered catalog with a separate report connection string | Give reports a writable catalog and rely on discipline |
+| Apps write only their own database | Separate instance or separate writable catalog | Share one writable account across apps |
+| Certain data not exposed | Restrict sources and entry with network policy | Rely only on SQL filtering |
+| External calls isolated | Separate secret directory and controlled external endpoints | Put keys in SQL or config files |
+
+Writes to read-only catalogs return `25006`; auth failures return `28P01` (wrong password) or `28000` (missing account).
+
+## Isolation options
+
+| Option | Isolates | Cost |
+| --- | --- | --- |
+| Read-only registration | Write capability | Read-only account still needs its own connection string |
+| Separate catalog | Data scope | Metadata store records and storage managed separately |
+| Separate instance | Process and credentials | Resource cost and operational complexity |
+| Network policy | Source addresses | Requires entry and network coordination |
+| Separate external credentials | External call permissions | Credential rotation and quota management |
+| Separate backups | Recovery blast radius | More backups and recovery workflows |
+
+Choose isolation by data sensitivity and impact; never rely on a single measure.
+
+## Read-only sharing measured
+
+When an account must not write data, use a read-only registration or a read-only mount.
+
+### Read-only registration
+
+Prepare two catalogs sharing the example location (one writable, one read-only registration); output captured with `psql -X -P pager=off` and trailing spaces stripped:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP DATABASE IF EXISTS analytics_east;
+PURGE DATABASE IF EXISTS analytics_east;
+DROP DATABASE IF EXISTS analytics_ro;
+PURGE DATABASE IF EXISTS analytics_ro;
+CREATE DATABASE analytics_east LOCATION '/tmp/hyleon-example/analytics-east';
+CREATE DATABASE analytics_ro
+    LOCATION '/tmp/hyleon-example/analytics-east'
+    WITH (READ_ONLY = true);
+SELECT datname, ownership, state
+FROM pg_catalog.pg_database
+WHERE datname IN ('analytics_east', 'analytics_ro')
+ORDER BY datname;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+    datname     | ownership | state
+----------------+-----------+-------
+ analytics_east | managed   | live
+ analytics_ro   | read-only | live
+(2 rows)
+```
+
+### Read-only dataset mount
+
+Write a query result as a read-only dataset and mount it as `lake_ro`:
+
+```sql
+DETACH IF EXISTS lake_ro;
+COPY (SELECT 1::BIGINT AS id, 'first'::VARCHAR AS label)
+TO '/tmp/hyleon-example/ro-data/events.lance'
+(FORMAT lance, mode 'overwrite');
+ATTACH '/tmp/hyleon-example/ro-data' AS lake_ro (TYPE LANCE, lance_read_only true);
+SELECT count(*) FROM lake_ro.events;
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ count_star()
+--------------
+            1
+(1 row)
+```
+
+Detach:
+
+```sql
+DETACH lake_ro;
+```
+
+```text
+ Success
+---------
+(0 rows)
+```
+
+- Both refuse writes to datasets, metadata store rows and indexes with SQLSTATE 25006; reads are unaffected. A read-only registration copies no data and suits report and external analytics accounts.
+- The `Success` result set and `ok` tag returned for read-only registration are the server's actual responses; `ownership` (managed or read-only) and `state` in the `datname` rows determine write capability.
+- The read-only mount example above verifies the read path and read-only switch; dataset writing and formats live in [Data storage](/en/internals/data-plane/) and [COPY ... TO](/en/sql-language/other-statements/copy-dataset/).
+
+## Function library boundaries
+
+Libraries loaded with `CREATE FUNCTION ... LANGUAGE C` execute code inside the server process and must hold three lines: load only libraries built from trusted sources; keep `[engine]` `require_library_signature` set to `true`; and constrain bare library name lookup with `dynamic_library_path` so paths never leave that boundary.
+
+| Check | Requirement |
+| --- | --- |
+| Source | Load only libraries built from trusted sources; never from writable directories or client upload paths |
+| Signature | Keep `require_library_signature` `true`; disable only in isolated tests |
+| Directory | Libraries live under `dynamic_library_path`; out-of-bound paths return `42501` |
+| Declaration | Symbol names match function names; inspect declarations with `hyleon_functions()` |
+| Version | Library matches instance version; reload and verify signatures after upgrades |
+
+Revoke declarations with `DROP FUNCTION`; remove unused libraries from the library directory before revoking declarations. See [Functions and operators](/en/sql-language/functions-and-operators/) for build, declare and revoke flows. Missing libraries return `58030`.
+
+## Extension loading audit
+
+- Record who installed which extension, when, and from which repository and version; extension code executes in the server process and post-hoc traceability is harder than prior approval.
+- Loading and unloading write run records: source, version, load result and failure cause.
+- Library directories are writable only by deployment processes; runtime accounts must not write there.
+- Treat signature verification failures as security incidents; never temporarily disable checks to bypass them.
+
+## Credential management
+
+- Database passwords live in deployment-managed config, never in SQL, images or logs.
+- AI model credentials live in the directory pointed to by `[engine]` `secret_directory`, selected via `ai_secret`; callers never pass keys directly.
+- Object-storage credentials are injected by deployment; never put long-lived credentials in SQL.
+- Secret types, options, scope, persistence and redaction rules are covered in the [Secrets and credentials guide](/en/sql-language/guides/secrets-and-credentials/).
+- Never copy credentials or full connection strings during troubleshooting; credentials in logs are handled as a leak.
+
+## Credential boundary measured
+
+Secret objects are created and dropped with `CREATE SECRET` and `DROP SECRET`. A failed create or drop returns a fixed SQLSTATE, so scripts and drills can branch on the code; the block below exercises the branches on an isolated instance without printing any secret value:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE SECRET probe_cred (TYPE s3, KEY_ID 'AKIDEXAMPLE', SECRET 'secret-example', REGION 'us-east-1');
+-- ERROR: 22P02
+CREATE SECRET probe_cred (TYPE s3, KEY_ID 'AKIDEXAMPLE', SECRET 'secret-example', REGION 'us-east-1');
+DROP SECRET probe_cred;
+-- ERROR: 22P02
+DROP SECRET nosuch;
+```
+
+```text
+CREATE SECRET
+ERROR:  22P02
+DROP SECRET
+ERROR:  22P02
+```
+
+| Operation | Result | Measured message (verbatim) |
+| --- | --- | --- |
+| `CREATE SECRET` on a fresh name | `CREATE SECRET` | — |
+| `CREATE SECRET` on an existing name | `22P02` | `Invalid Input Error: Temporary secret with name "probe_cred" already exists!` |
+| `DROP SECRET` on an existing name | `DROP SECRET` | — |
+| `DROP SECRET` on a missing name | `22P02` | `Invalid Input Error: Failed to remove non-existent secret with name "nosuch"` |
+| `DROP SECRET IF EXISTS` on a missing name | `DROP SECRET` | Idempotent |
+
+- A duplicate create returns `22P02` and says the secret already exists; use `CREATE OR REPLACE SECRET` or `DROP SECRET` first when rerunning a script.
+- `DROP SECRET IF EXISTS` is the idempotent form; a bare `DROP SECRET` on a missing name is `22P02`, not a no-op.
+- Secrets are transient by default (`persistent = f`, `storage = memory`); they do not survive a restart. `allow_persistent_secrets` is `true` at startup, and `secret_directory` holds persistent secrets and AI provider configuration.
+- `SHOW secret_directory` returns its absolute path; a session `SET secret_directory` is rejected with `22P02` because the directory is fixed at startup.
+- Never paste a real credential into a report, ticket or SQL example; the examples here use placeholder values (`AKIDEXAMPLE`, `secret-example`) and the block is dropped after use.
+
+## Credential rotation
+
+1. List credentials to rotate: auth account, metadata backend, AI and external services, object storage.
+2. Confirm transition between old and new credentials; schedule downtime if needed.
+3. Update deployment-managed config and restart or reload.
+4. Verify with new credentials: connection, queries and external calls; check both read-only and writable catalogs.
+5. Revoke old credentials and confirm they no longer work.
+6. Record rotation time and impact, keeping a rollback path.
+
+Do not rotate several credentials at peak times; after rotation check logs for failures from old credentials.
+
+## Container boundary
+
+Managed deployments run as a non-root user with read-only root filesystem, all Linux capabilities dropped and default seccomp enabled; service account tokens are not auto-mounted and object storage uses projected short-lived credentials. Follow the deployment manifest as the source of truth.
+
+## Security reporting
+
+Report authentication bypass, unauthorised reads/writes, remote code execution or credential leaks privately via `SECURITY.md`; do not publish details in issues, merge requests or chats first. Reports include affected version and commit, deployment shape, reproduction steps and impact, without passwords, tokens or full connection strings.
+
+## Security drills
+
+| Drill | What it verifies |
+| --- | --- |
+| Weak credentials or trust entry | Auth config and failure records |
+| Write to read-only catalog | 25006 and connection target |
+| Connection string pointing to wrong instance | Whether isolation options work |
+| Missing or untrusted libraries | Signature rejection (58030/42501) and failure records |
+| Credential rotation | New credentials work, old credentials fail |
+| Unreachable external endpoint | Degradation and error records |
+
+Run drills in staging without production credentials; record results and update checklists.
+
+## Launch checks
+
+1. Auth method matches deployment config; `trust` only on loopback or isolated networks.
+2. Entry and network policy restrict sources; transport encryption terminates at deployment entry.
+3. Reports connect only to read-only catalogs with separate connection strings and accounts.
+4. Metadata backend, data storage and external service credentials are separately managed and rotated periodically.
+5. Library sources are trusted, directories controlled and signature checks enabled.
+6. AI and external services have timeouts, quotas and credential protection.
+7. Run records cover auth failures, extension loading and config changes.
+8. Backup and restore drills cover credentials and config.
+9. Users know the private security reporting channel.
+
+## Incident response
+
+1. Detect anomalies: auth failure spikes, 25006 rejections, unknown extension loads or credentials in logs.
+2. Contain impact: restrict source networks or pause entry points to stop spread.
+3. Preserve evidence: save timeline, SQLSTATE, objects and config change records; never copy credentials or full connection strings.
+4. Rotate relevant credentials: auth account, metadata backend, external services and object storage separately; schedule windows as needed.
+5. Revoke old credentials and confirm failure; check old-credential failure or success logs.
+6. Fix root cause: correct deployment config, remove and re-sign untrusted libraries, tighten over-permissive paths.
+7. Verify: rerun read-only/writable checks, connection and external call tests; confirm alerts recover.
+8. Report disclosable security issues privately via `SECURITY.md` without public details.
+9. Review: update checklists, alert rules and drill cases; record drill results and follow-ups.
+
+## Anti-patterns
+
+| Anti-pattern | Problem | Correct approach |
+| --- | --- | --- |
+| Giving reports writable catalogs | High accidental-write risk, relying on convention | Read-only registration and separate connection string |
+| Sharing writable accounts | Cannot separate app write permissions | Separate instance or writable catalog |
+| Copying local trust templates to shared environments | Passwordless entry and credential exposure | Controlled auth and entry encryption in shared environments |
+| Disabling signature checks | Loads untrusted code | Keep checks on; treat failures as incidents |
+| Putting keys in SQL or pages | Leaks via logs, source and backups | Managed config or secret directory |
+| Pasting credentials into issue reports | Secondary leak | Provide repro steps and SQLSTATE only |
+| Relying only on SQL filtering for sensitive data | Entry still exposed | Restrict sources and entry with network policy |
+| Never rotating credentials | Unbounded leak window | Rotate periodically and confirm old credentials fail |
+| Not recording extension loads | No trace after incidents | Record source, version, result and failure cause |
+| Document-only drills | Config diverges from reality | Run staging drills regularly and update checklists |
+
+## Run records
+
+- Auth results, read-only rejections (25006) and extension loads/unloads should produce run records.
+- Config and credential changes record time, operator and impact scope.
+- Classify security incidents by auth, privilege and external-call categories following [Error handling](/en/clients/error-handling/) guidance.
+- Retain logs long enough for a full review window; never log credentials or sensitive data.
+
+## SQLSTATE examples
+
+The following SQLSTATEs come from verified behaviour; troubleshoot and audit by error class:
+
+| SQLSTATE | Trigger | Security check |
+| --- | --- | --- |
+| `58030` | Library missing or unreadable | Check `dynamic_library_path`, deployment artefacts and permissions |
+| `42501` | Library path out of bounds | Libraries must stay in allowed directories; runtime accounts must not write them |
+| `42804` | Qualified UDF name, symbol/signature mismatch, or symbol replaced across libraries | Use bare function names; match signature and library; replace in the same library |
+| `42601` | UDF language not `C` or bad type parentheses | Always use `LANGUAGE C` and validate declaration scripts |
+| `25006` | Writes, table creation, maintenance or table moves on read-only replicas/catalogs | Use writable instance; confirm connection string target |
+| `28P01` / `28000` | Wrong password / missing account | Check `[auth]` and client credentials; audit as auth failures |
+| `55P02` | Client changes deployment-level settings (e.g. grammar switches) | Edit config and restart; no session changes |
+| `0A000` | Database-level DDL/maintenance in explicit transactions | Run under autocommit; avoid wrapping security operations in transactions |
+
+Read-only rejection measurements come from the read-only registration and read-only mount examples above: writes return `25006` while reads work.
+
+## Security configuration checks
+
+| Goal | Command or approach | Expectation |
+| --- | --- | --- |
+| Confirm library search directory | `SHOW hyleon_dynamic_library_path;` | Controlled absolute path |
+| Inspect declared functions | `SELECT * FROM hyleon_functions() ORDER BY name;` | Only expected functions; state matches libraries |
+| Check database ownership and state | `SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;` | Report accounts connect only to `read-only` databases |
+| Check object locations | `SELECT object_name, state, location FROM pg_catalog.pg_relations ORDER BY object_name;` | No out-of-bound or unexpected locations |
+| Check session timezone and version | `SHOW timezone;`, `SHOW server_version;` | Matches deployment baseline |
+| Check setting scope | Check [Configuration index](/en/appendixes/config-index/) and current settings | Deployment-level settings unchanged by sessions |
+| Auth method | Check `[auth]` config and deployment manifest | Shared environments not `trust` |
+| Entry network | Check network policy and exposed ports | Only client networks allowed |
+| Container config | Per deployment manifest: non-root, read-only root, capabilities dropped, seccomp | Matches manifest |
+| Credential storage | Inspect config files and deployment secret injection | No plaintext long-lived credentials; none in logs |
+| Extension sources and signatures | Check extension repository definitions, keys and install records | Trusted sources, signature checks on |
+| Read-only drill | Write once on read-only replica | Returns `25006` and leaves a record |
+| Backup and rotation | Check latest backup, restore and rotation records | Results present with rollback paths |
+
+### Check queries measured
+
+The four database-ownership, object-location, version and timezone queries in the table above were run on an isolated instance and captured; `analytics` is the example catalog prepared in [Read-only boundary measurements](#read-only-boundary-measurements). The `ownership` column distinguishes `managed` from `read-only`, and `system` has an empty `ownership`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+SELECT object_name, object_type, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+SHOW server_version;
+SHOW timezone;
+```
+
+```text
+SET
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+ events      | table       | live
+(3 rows)
+
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- The `ownership` and `state` columns of `pg_database` are the checkpoint for read-only boundaries: a `read-only` catalog returns `25006` for write requests; `hyleon_ro` comes from `ownership = "read-only"` in the deployment config, and `analytics` is a local example catalog.
+- `pg_relations` filtered by `catalog_name` returns one row per object; `object_type` takes `database`, `schema` and `table`; the example output has 3 object rows for the single `analytics` catalog.
+- `server_version` and `timezone` come from deployment config; the example instance shows `16.0` and `UTC`. Check shared environments against their own deployment baseline.
+- `current_setting('server_version')` and `current_setting('timezone')` read the same values in expressions; `current_setting` returns `42704` for an unknown name, while `SHOW` resolves an unknown name as an object name and returns `42P01`.
+- The catalog list and version in the output change with deployment mounts and versions; do not treat the example values as a cross-environment contract. Record the actual values of the instance when checking.
+
+## Change record template
+
+| Field | Content |
+| --- | --- |
+| Time and operator | Time, approver, executor |
+| Changed object | Config key, auth method, catalog, library, extension or credential |
+| Prior state | `--print-config` summary or config diff (redacted) |
+| Verification | Connection, `SELECT 1`, read-only `25006`, sample queries |
+| Credential handling | Whether rotated, old credentials revoked, secret location (no values) |
+| Failure and rollback | SQLSTATE, symptom, rollback version and recovery result |
+| Security report | Whether reported privately via `SECURITY.md`, reference id |
+
+Never write passwords, tokens, full connection strings or production sensitive data in records; logs keep only review-relevant fragments.
+
+## Pre-launch security questions
+
+| Question | How to check | If failing |
+| --- | --- | --- |
+| Is there only one auth account | Check `[auth]` config and deployment manifest | Complete accounts and auth per manifest |
+| Is shared entry passwordless | Check startup config and network policy | Remove `trust`; enable encrypted entry |
+| Are reports read-only | Write on read-only replica should return `25006` | Switch to read-only database and update connection strings |
+| Is library directory controlled | Check directory permissions and `dynamic_library_path` | Tighten permissions, move out of writable dirs |
+| Are signature checks on | Check `require_library_signature` and deployment config | Restore checks; investigate as incident |
+| Are extension sources traceable | Check repository definitions, keys and load records | Add records, remove untrusted sources |
+| Are credentials in logs or SQL | Inspect logs, config files and scripts | Rotate credentials, clean plaintext |
+| Are external calls bounded | Check endpoint, timeout, quota and credentials | Tighten endpoints and credential scope |
+| Are read-only rejections logged | Check rejection logs and response SQLSTATE | Add log fields and retention |
+| Are backup and rotation drilled | Check backup, restore and rotation records | Schedule drills and record results |
+| Is reporting channel clear | Check on-call runbook and reporting process | Update runbook and contacts |
+
+Confirm these items, then save diffs and verification results in the change record template; never bypass failures by disabling checks temporarily, loosening permissions or writing credentials into scripts.
+
+## Security principles
+
+- Boundaries come from deployment: auth accounts and read-only/writable catalogs are the primary controls; do not assume per-user authorisation.
+- Minimal exposure: read-only over writable, isolated instances over shared credentials.
+- Credentials managed, rotatable and never in logs or pages.
+- Only load trusted code: source, directory and signature all matter.
+- Drills validate configuration, not trust in config text.
+
+## Minimum security baseline
+
+- Shared environments use controlled auth (`scram-sha-256` or equivalent), removing passwordless entry and plaintext transport.
+- Reports and external analytics connect only to read-only replicas, verified by `25006` on write; apps use separate writable catalogs or instances.
+- Libraries come only from trusted builds; directories are read-only under `dynamic_library_path`; signature checks stay on.
+- Credentials are injected by deployment, rotatable, and never in SQL, images or logs; on leak rotate immediately and preserve evidence.
+- Run records cover auth failures, read-only rejections, extension loading and config changes, with retention covering a full review.
+- Before each change verify config, connections and read-only behaviour, then prepare recovery per rollback steps; rehearse key security scenarios in staging.
+- Periodically re-check auth, read-only boundaries and library directory permissions; record and fix deviations immediately.
+
+## Read-only boundary measurements
+
+[Read-only sharing measured](#read-only-sharing-measured) verified read paths and the `ownership` column. This section sends every write request at a read-only catalog and a read-only dataset mount, and records the command tags, SQLSTATEs and in-transaction behaviour actually returned. Output comes from `psql -X -P pager=off` with trailing whitespace stripped; the leading `\set VERBOSITY sqlstate` in each SQL block makes errors print as SQLSTATE only. `analytics_ro` and `analytics` point at the same location; `analytics_ro` is declared `READ_ONLY = true`.
+
+### Read-only catalogs reject writes
+
+First build `analytics.public.events` in the writable catalog, then create a read-only catalog `analytics_ro` over the same location:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP DATABASE IF EXISTS analytics_ro;
+PURGE DATABASE IF EXISTS analytics_ro;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE DATABASE analytics_ro LOCATION '/tmp/hyleon-example/analytics' WITH (READ_ONLY = true);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ ok
+----
+(0 rows)
+```
+
+After switching to `analytics_ro`, reads still work: `SELECT` and aggregates return rows and `ownership` reports `read-only`. First confirm the read path and metadata store records:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+SELECT datname, ownership, state FROM pg_catalog.pg_database WHERE datname = 'analytics_ro';
+SELECT count(*) FROM public.events;
+```
+
+```text
+SET
+   datname    | ownership | state
+--------------+-----------+-------
+ analytics_ro | read-only | live
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+```
+
+Creating a table returns `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+-- ERROR: 25006
+CREATE TABLE public.events_copy (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+`INSERT`, `UPDATE`, `DELETE`, `DROP TABLE`, `OPTIMIZE` and `VACUUM` return `25006` as well:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (3, 'third');
+-- ERROR: 25006
+UPDATE public.events SET label = 'changed' WHERE id = 1;
+-- ERROR: 25006
+DELETE FROM public.events WHERE id = 2;
+-- ERROR: 25006
+DROP TABLE public.events;
+-- ERROR: 25006
+OPTIMIZE TABLE public.events;
+-- ERROR: 25006
+VACUUM TABLE public.events;
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+```
+
+- The read-only check follows the catalog's `ownership`, independent of the connected account; it runs at the permission stage, so the SQLSTATE is `25006`, not a syntax error.
+- `SELECT` and aggregate reads are unaffected; the aggregate column name is `count_star()` as measured.
+- `ANALYZE TABLE` does not return `25006` on a read-only catalog: it resolves the schema in the current catalog first, and that lookup fails with `42P01` because a read-only catalog registers no writable schema. Refresh statistics from the writable catalog.
+
+### Read-only mounts reject writes
+
+The [Read-only dataset mount](#read-only-dataset-mount) section above verified the read path; sending the same write requests at `lake_ro.events` returns `25006` for all four:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ATTACH IF NOT EXISTS '/tmp/hyleon-example/ro-data' AS lake_ro (TYPE LANCE, lance_read_only true);
+-- ERROR: 25006
+CREATE TABLE lake_ro.events_copy (id BIGINT);
+-- ERROR: 25006
+INSERT INTO lake_ro.events VALUES (2, 'second');
+-- ERROR: 25006
+DELETE FROM lake_ro.events WHERE id = 1;
+-- ERROR: 25006
+DROP TABLE lake_ro.events;
+```
+
+```text
+SET
+ATTACH
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+```
+
+- The mount declares `lance_read_only true`, and the rejection applies to write requests themselves; `COPY ... TO` a different target is unaffected.
+- Mount and unmount with `ATTACH` and `DETACH`; the mount name `lake_ro` is valid only for the current session and must be mounted again after reconnecting.
+
+### Read-only limits for migrated catalogs
+
+When a read-only catalog is treated as an ordinary catalog, a catalog over the same location without `READ_ONLY = true` appears as `managed` and accepts writes. To check migrated or reporting accounts, confirm the target with the `ownership` and `state` columns of `pg_catalog.pg_database`, then run one write probe to confirm rejection.
+
+## Authentication failures measured
+
+The four `[auth]` methods were probed on verification instances with a wrong password and a nonexistent account; `psql` prints `FATAL` and exits, and SQLSTATE is carried in the FATAL message:
+
+| Method | Wrong password | Nonexistent account |
+| --- | --- | --- |
+| `trust` | No password check; connection succeeds | `FATAL: role "<account>" does not exist` (`28000`) |
+| `password` | `FATAL: password authentication failed for user "<account>"` (`28P01`) | `FATAL: role "<account>" does not exist` (`28000`) |
+| `md5` | `FATAL: password authentication failed for user "<account>"` (`28P01`) | `FATAL: role "<account>" does not exist` (`28000`) |
+| `scram-sha-256` | `FATAL: password authentication failed for user "<account>"` (`28P01`) | `FATAL: role "<account>" does not exist` (`28000`) |
+
+- All three password methods answer a wrong password with the same `28P01` and the same message text; branch on SQLSTATE, not on message text.
+- The account name is checked before the password, so any method returns `28000` for a mismatched account without leaking whether the password was right.
+- `password` and `md5` are cleartext or weak challenge; use them only for legacy clients. Use `scram-sha-256` in shared environments. `trust` checks no password and is only for local isolated regression.
+- Transport encryption is not a server setting; the deployment entry terminates it. Connecting with `sslmode=require` to an instance without entry encryption fails with a message that the server does not support SSL.
+
+## Function library boundary measured
+
+The three out-of-bound declarations of `CREATE FUNCTION ... LANGUAGE C` each return a fixed SQLSTATE, usable item by item in approvals and drills (`hyleon_dynamic_library_path` and `allow_unsigned_extensions` come from deployment config, so values vary by instance):
+
+```sql
+\set VERBOSITY sqlstate
+SHOW hyleon_dynamic_library_path;
+SHOW allow_unsigned_extensions;
+-- ERROR: 42804
+CREATE FUNCTION analytics.public.udf_probe(x INTEGER) RETURNS INTEGER AS 'lib.so' LANGUAGE C;
+-- ERROR: 58030
+CREATE FUNCTION udf_probe3(x INTEGER) RETURNS INTEGER AS 'not_a_library' LANGUAGE C;
+-- ERROR: 42601
+CREATE FUNCTION udf_probe4(x INTEGER) RETURNS INTEGER AS 'lib.so' LANGUAGE SQL;
+```
+
+```text
+ hyleon_dynamic_library_path
+----------------------------
+ /tmp/hyleon-example/library
+(1 row)
+
+ allow_unsigned_extensions
+---------------------------
+ t
+(1 row)
+
+ERROR:  42804
+ERROR:  58030
+ERROR:  42601
+```
+
+- `analytics.public.udf_probe`: a function name carrying a catalog/schema prefix returns `42804`; function names accept only bare names.
+- A bare library name with no file under `dynamic_library_path` returns `58030`; an absolute path outside that directory returns `42501`, and library files must use the server's recognised extension suffix — a path with the wrong suffix is rejected with `22P02` before the directory check.
+- A non-`C` language such as `LANGUAGE SQL` returns `42601`.
+- `allow_unsigned_extensions` is the inverse of config key `engine.require_library_signature`: the example instance sets `require_library_signature = false`, so it shows `t`; shared environments keep `require_library_signature = true`, where it should be `f`.
+- `SHOW hyleon_dynamic_library_path` returns the deployment library directory; it must be an absolute path and the runtime account must not be able to write it.
+
+### Declaration boundary matrix measured
+
+The three out-of-bound declarations above each fail before the library is touched; the remaining declaration boundaries fail inside the library path check, the symbol check or the signature check. The block below declares one valid symbol and then tries each boundary in turn; output is captured from `psql -X -P pager=off` with trailing whitespace stripped:
+
+```sql
+\set VERBOSITY sqlstate
+DROP FUNCTION IF EXISTS udf_add;
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf' LANGUAGE C;
+SELECT udf_add(41) AS result;
+```
+
+```text
+DROP FUNCTION
+  name
+---------
+ udf_add
+(1 row)
+
+ result
+--------
+   1041
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+CREATE FUNCTION udf_add(x BIGINT) RETURNS BIGINT AS 'hyleon_test_udf' LANGUAGE C;
+-- ERROR: 42804
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf_twin', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_wrong_symbol(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_nope' LANGUAGE C;
+-- ERROR: 22P02
+CREATE FUNCTION udf_suffix(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf.so' LANGUAGE C;
+```
+
+```text
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  22P02
+```
+
+| Declaration | SQLSTATE | Why |
+| --- | --- | --- |
+| `udf_add(x INTEGER) AS 'hyleon_test_udf'` | — | Declares and resolves the library's `udf_add(INTEGER)` symbol |
+| `udf_add(x BIGINT) AS 'hyleon_test_udf'` | `42804` | Same name already declared; a different signature is rejected before registration |
+| `udf_add AS 'hyleon_test_udf_twin'` | `42804` | The symbol is registered by the first library; a second library cannot take it |
+| `udf_wrong_symbol AS 'hyleon_test_udf', 'udf_nope'` | `42804` | The symbol name must equal the function name; the library has no `udf_nope` |
+| `AS 'hyleon_test_udf.so'` | `22P02` | A path carrying a suffix must use the server's library suffix |
+| `AS '<absolute path outside the directory ending in the library suffix>'` | `42501` | Absolute library path outside `dynamic_library_path`; the suffix check passes first, so this case is reached only with the library suffix |
+
+- `42804` covers three different declaration mistakes — signature mismatch, cross-library symbol replacement and symbol/function name mismatch — so read the message text to tell them apart; only the SQLSTATE is stable contract.
+- `42501` and `22P02` are path-shape errors: the suffix check runs before the directory check, so a wrong suffix is reported as `22P02` even when the path is also outside the directory.
+- A failed declaration leaves the existing `udf_add` declaration `active`; the call still returns `1041` afterwards.
+
+### Library error branches measured
+
+Every failure branch of a library declaration lives on one SQLSTATE; the list below shows the measured result of each with `psql -X -P pager=off` and `\set VERBOSITY sqlstate`:
+
+| Symptom | SQLSTATE | Measured message (verbatim) |
+| --- | --- | --- |
+| Missing library, bare name | `58030` | `IO Error: cannot find the function library not_a_library in <library dir>` |
+| Missing file at an in-directory path | `58030` | `IO Error: cannot find the function library inside/nothere` (path abbreviated) |
+| Absolute path outside directory | `42501` | `Permission Error: the function library ... is outside dynamic_library_path; this server only loads libraries that live in <library dir>` |
+| Path suffix not the library suffix | `22P02` | `Invalid Input Error: the engine loads a function library only out of a file ending with <library suffix>, so <path> is not one` |
+| Empty library name | `22P02` | `Invalid Input Error: AS needs a shared library name` |
+| Qualified function name | `42804` | `Binder Error: a function is declared for the whole instance, so it has no catalog or schema: name it as udf_probe` |
+| Symbol name differs from function name | `42804` | `Binder Error: the function has to be named the way the library registers it: hyleon_test_udf registers udf_nope, so declare udf_nope` |
+| Declared signature not in library | `42804` | `Binder Error: the shared library registers no function udf_double(BIGINT); it registers udf_double(INTEGER). A library exposes one signature per name, so a second one under the same name is not registered at all` |
+| Symbol already registered by another library | `42804` | `Binder Error: the shared library does not register udf_add: another shared library registered that symbol` |
+| Duplicate declaration of a live name | `42P07` | `Catalog Error: function udf_add already exists; CREATE OR REPLACE FUNCTION brings it back, DROP FUNCTION leaves the row that keeps the name taken` |
+| Language other than `C` | `42601` | `Parser Error: only LANGUAGE C is supported, found 'SQL'` |
+| Unknown argument type name | `42601` | `Parser Error: 'NO_SUCH_TYPE' is not a type name in udf_t` |
+| Wrong argument count at call time | `42883` | `Binder Error` from SQL function resolution (no matching signature) |
+| Argument type conversion failure at call time | `22P02` | `Invalid Input Error` from casting the argument |
+
+- `58030` is the catch-all for a library that cannot be resolved: a missing bare name, or a missing file at an in-directory path. A bad argument type name never reaches the library check; the type list is parsed first and fails with `42601`.
+- The directory check is path-shape first: a relative or absolute path with the wrong suffix is `22P02`, an absolute path with the right suffix outside the directory is `42501`.
+- `42P07` only appears for a live name; `CREATE OR REPLACE FUNCTION` overwrites, and `DROP FUNCTION` leaves the declaration row in `disabled` state so the name stays taken.
+- `42804` message text names the mismatch, the library and its registered signatures; use `hyleon_functions()` for the current state instead of parsing messages in scripts.
+
+### Declaration state lifecycle measured
+
+A declaration moves between `active` and `disabled`: `CREATE OR REPLACE` revives it, `DROP FUNCTION` marks it `disabled` without freeing the name, and calling a `disabled` declaration from the default catalog fails. The block below walks one name through the whole cycle; the `USE hyleon` line puts the session in the default catalog where the dropped-name guard lives:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf' LANGUAGE C;
+SELECT name, state FROM hyleon_functions() WHERE name = 'udf_add';
+SELECT udf_add(41) AS result;
+DROP FUNCTION udf_add;
+SELECT name, state FROM hyleon_functions() WHERE name = 'udf_add';
+-- ERROR: 22P02
+SELECT udf_add(41);
+```
+
+```text
+SET
+  name
+---------
+ udf_add
+(1 row)
+
+  name   | state
+---------+--------
+ udf_add | active
+(1 row)
+
+ result
+--------
+   1041
+(1 row)
+
+DROP FUNCTION
+  name   |  state
+---------+----------
+ udf_add | disabled
+(1 row)
+
+ERROR:  22P02
+```
+
+- `CREATE OR REPLACE` on a fresh name returns a one-row `name` table, not a command tag; on an existing name it returns `CREATE FUNCTION`. Both make the declaration `active`.
+- After `DROP FUNCTION` the row stays in `hyleon_functions()` with state `disabled`; the name is still taken, so `CREATE FUNCTION` (without `OR REPLACE`) returns `42P07`.
+- The dropped-name guard is a shadow macro in the default catalog; calling the dropped name from the default catalog fails with `22P02` (`Invalid Input Error: function udf_add has been dropped`), while a session in another catalog (for example `analytics`) can still resolve the library function directly and returns the value. Restore the declaration with `CREATE OR REPLACE FUNCTION` instead of relying on catalog-hopping.
+- State is per-instance and survives restarts through the declarations in the metadata store: a declaration that was `active` before shutdown comes back `active` when the library file is still in `dynamic_library_path`, and `unavailable` with a `restore_error` when the file is gone.
+
+### Restart restore measured
+
+Declarations are saved in the metadata store and restored at startup; the state at the next startup depends on whether the library file is still in the search directory. With the file present the declaration comes back `active`; with the file removed the startup summary reports `functions=0 functions_skipped=1` and the row becomes `unavailable` with a `restore_error`; putting the file back and restarting returns it to `active`:
+
+```sql
+SELECT name, state, restore_error IS NOT NULL AS has_restore_error
+FROM hyleon_functions() ORDER BY name;
+```
+
+```text
+  name   |    state    | has_restore_error
+---------+-------------+-------------------
+ udf_add | unavailable | t
+(1 row)
+```
+
+- The `restore_error` text includes the configured library directory (an absolute path that varies per instance); it is the same message text as a failed declaration with a bare name.
+- `functions_skipped` in the startup summary counts declarations that could not be restored; check it after every restart in a drill.
+- A declaration restored `active` is callable without re-running `CREATE FUNCTION`; do not recreate it in both a startup step and a script, or you will hit `42P07`.
+
+### Unsigned and signed library policy measured
+
+`allow_unsigned_extensions` is the inverse of `engine.require_library_signature`. The example instance sets `require_library_signature = false`, so it shows `t` and the unsigned `hyleon_test_udf` library loads; an instance that keeps signature checks on (`require_library_signature = true`) shows `f` and the same unsigned library is rejected at load time. Both measurements use `psql -X -P pager=off`, the second with `\set VERBOSITY sqlstate`:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW allow_unsigned_extensions;
+SHOW allow_community_extensions;
+SHOW allow_parser_override_extension;
+```
+
+```text
+ allow_unsigned_extensions
+---------------------------
+ t
+(1 row)
+
+ allow_community_extensions
+----------------------------
+ f
+(1 row)
+
+ allow_parser_override_extension
+---------------------------------
+ DEFAULT
+(1 row)
+```
+
+| Policy instance | `allow_unsigned_extensions` | Declaring the unsigned library |
+| --- | --- | --- |
+| `require_library_signature = false` (example deployment) | `t` | `CREATE FUNCTION` succeeds |
+| `require_library_signature = true` (shared deployment) | `f` | `22P02` — `Invalid Input Error: cannot load the shared library <path>: IO Error: Extension "<path>" could not be loaded because its signature is either missing or invalid and unsigned extensions are disabled by configuration (allow_unsigned_extensions)` |
+
+- On a signature-checked instance the rejection is a load-time error: the library is never registered, so no symbol check or declaration row exists; the SQLSTATE is `22P02` (`Invalid Input Error`), not a permission error.
+- `allow_community_extensions` is fixed to `false` at startup, and a runtime `SET ... = 'true'` is rejected (`22P02`); `allow_parser_override_extension` starts at `DEFAULT` and can change at runtime (`FALLBACK`/`STRICT`), but that never widens extension loading.
+- Do not treat `allow_unsigned_extensions = t` on a local verification instance as a deployment setting: it comes from `require_library_signature = false` in the example configuration and must not be copied to shared environments.
+
+### Deployment policy settings measured
+
+The policy switches that bound extension loading and credential visibility are deployment settings: their startup values come from the config file or deployment defaults, and only tightening session `SET`s are accepted, so a client cannot loosen them. The measured startup values on the example instance are below:
+
+```sql
+SELECT name, setting, context
+FROM pg_settings
+WHERE name IN ('allow_community_extensions','allow_parser_override_extension',
+               'allow_extension_repositories','allow_unsigned_extensions',
+               'allow_persistent_secrets','allow_unredacted_secrets')
+ORDER BY name;
+```
+
+```text
+              name               |  setting  | context
+---------------------------------+-----------+---------
+ allow_community_extensions      | false     | default
+ allow_extension_repositories    | undecided | default
+ allow_parser_override_extension | DEFAULT   | default
+ allow_persistent_secrets        | true      | default
+ allow_unredacted_secrets        | false     | default
+ allow_unsigned_extensions       | true      | default
+(6 rows)
+```
+
+| Setting | Session `SET` result | Meaning |
+| --- | --- | --- |
+| `allow_community_extensions` | `SET ... = 'true'` returns `22P02` | `false` keeps community extensions off and cannot change to `true` at runtime |
+| `allow_parser_override_extension` | `SET ... = 'fallback'` returns `SET` | Can change to `FALLBACK` or `STRICT` (case-insensitive); other values return `0A000`; never widens extension loading |
+| `allow_extension_repositories` | `SET ... = 'allowed'` returns `SET` | One-way from `undecided` to `allowed` or `forbidden`, never back (`22P02`); while `undecided`, repository definitions return `42501` |
+| `allow_unsigned_extensions` | `SET ... = 'false'` returns `SET` | Inverse of `require_library_signature`; at runtime only `true` → `false` is allowed, and changing back to `true` returns `22P02` |
+| `allow_persistent_secrets` | `SET ... = 'false'` returns `22P02` | `true` allows secrets to persist in `secret_directory`; cannot change at runtime |
+| `allow_unredacted_secrets` | `SET ... = 'true'` returns `22P02` | `false` keeps `secret_string` redacted; cannot change to `true` at runtime |
+
+- The table gives the measured result of a session `SET` for each switch; SQLSTATEs differ (`22P02` for value-type rejection, `0A000` for an unknown enum value), so branch on the fact that the setting is deployment-controlled rather than on one code.
+- Change these policies in configuration and restart; tightening moves (`allow_unsigned_extensions` `true` → `false`, `allow_extension_repositories` `undecided` → `allowed`/`forbidden`) are the only ones a session may make, and they are equally irreversible.
+- `allow_extension_repositories = undecided` and `allow_community_extensions = false` are the safe defaults: repository definitions return `42501` and community extensions stay unavailable until deployment changes the config.
+- These values differ between the example verification deployment and a shared deployment (for example `allow_unsigned_extensions`); record the instance's own values in the change record instead of assuming the example's.
+
+## Transaction and setting boundaries measured
+
+Database-level DDL and maintenance statements inside explicit transactions return `0A000`; changing deployment-level settings from a session returns `22P02`, `42704` and so on by setting class, so `SET` cannot bypass configuration:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE events_tx_db LOCATION '/tmp/hyleon-example/events_tx_db';
+ROLLBACK;
+-- ERROR: 22P02
+SET allow_community_extensions = true;
+SHOW allow_community_extensions;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+ERROR:  22P02
+ allow_community_extensions
+----------------------------
+ f
+(1 row)
+```
+
+- `CREATE DATABASE` inside an explicit transaction returns `0A000`, and the rollback leaves no object; database-level DDL and maintenance statements must run under autocommit. Table, schema, index and column DDL can stay inside a transaction and commits or rolls back with it.
+- `SET allow_community_extensions = true` returns `22P02` and the value stays `f`; deployment-level settings come from the config file and cannot be changed by session `SET`.
+- `SET secret_directory` returns `22P02` (the secret directory cannot change after startup); `SET statement_timeout` returns `42704` (no such setting). Attempts to change deployment-level settings from a client are rejected; do not treat those `SET`s as available switches when troubleshooting.
+- Report-style read-only settings (such as `server_version` and `server_encoding`) also reject `SET`; see the [Configuration index](/en/appendixes/config-index/) for setting scopes.
+
+## Related
+
+- Auth methods and error codes: [Connections and protocol](/en/clients/wire-protocol/), [Error codes](/en/appendixes/errors/).
+- Connection strings and credentials: [Connection pooling](/en/clients/connection-pooling/), [Error handling](/en/clients/error-handling/).
+- Backups and credentials: [Backup and restore](/en/administration/backup-and-restore/).
+- Extensions and libraries: [Extensions](/en/administration/extensions/), [Functions and operators](/en/sql-language/functions-and-operators/).
+- External access and configuration lock switches: [Access control and configuration lock walkthrough](/en/sql-language/guides/access-control-and-config-lock/).
+- Keep approval and verification records for entry configuration and credential changes for later audit.

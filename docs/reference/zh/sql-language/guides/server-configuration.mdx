@@ -1,0 +1,1057 @@
+---
+title: 服务端配置与启动校验指南
+description: 配置文件的分节与全部键、启动期规范化（--print-config）、明文配置错误分支、生效值与运行期核对、跨键校验、取值矩阵、catalog 挂载组合与变更流程。
+sidebar:
+  order: 23
+---
+
+## 本章范围
+
+本页把服务端配置从“写出一份 TOML 文件”到“确认运行期真的生效”讲全：配置文件的选择、七个配置节与 `[[catalog]]` 的全部键、`--print-config` 的规范化输出、每类配置错误返回什么消息与退出码、配置值与运行期 SQL 设置的对照，以及改动配置前后的核对流程。
+
+- 配置键与 SQL 设置的完整对照：[配置索引](/appendixes/config-index/)；配置节的逐键参考与 AI 设置：[配置参考](/administration/configuration/)。
+- 启动参数与配置解析的概要：[快速开始](/tutorial/configuration/)。
+- 运行期改设置、作用域与回滚：[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+- 变更后的验证项：[升级](/administration/upgrades/)、[故障排查](/administration/troubleshooting-runbook/)。
+
+配置校验的结论都来自 `hyleon-server --print-config --config <文件>` 的实际输出。每段示例给出一份差异配置，其余节沿用前一份完整示例；示例文件放在 `/tmp/hyleon-example/` 下，可以整体重跑。
+
+## 1. 配置来源与优先级
+
+服务端只从一处读配置：`--config PATH` 指定的文件；没给 `--config` 时读环境变量 `HYLEON_SERVER_CONFIG`；再没有就找当前工作目录的 `hyleon.toml`。找不到配置文件时启动失败，不会退回一套内置默认值。
+
+| 优先级 | 来源 | 写法 | 说明 |
+| --- | --- | --- | --- |
+| 1 | 命令行 | `hyleon-server --config /etc/hyleon/hyleon.toml` | 显式路径，最不容易误用 |
+| 2 | 环境变量 | `HYLEON_SERVER_CONFIG=/etc/hyleon/hyleon.toml` | 未给 `--config` 时生效 |
+| 3 | 默认文件 | `hyleon.toml` | 相对当前工作目录 |
+
+另外两个启动参数不启动服务：`--print-config` 解析并打印生效配置后退出，`--version` 打印版本后退出；`--help` 打印用法。启动阶段的退出码只有三种：`0` 成功，`2` 参数或配置加载失败，`1` 运行期启动失败（端口被占用、catalog 挂载失败、元数据后端不可用等）。
+
+## 2. 配置文件骨架
+
+配置文件是 TOML，顶层只接受七个节 `server`、`auth`、`metadata`、`session`、`engine`、`transaction`、`cache`，以及可重复的数组表 `[[catalog]]`。最小的可用文件只需要 `[metadata]` 与一个 `[[catalog]]` 条目：
+
+```toml
+[metadata]
+path = "/tmp/hyleon-example/metadata.local"
+
+[[catalog]]
+name = "hyleon"
+location = "/tmp/hyleon-example/lake/hyleon"
+```
+
+- 没写的键取默认值；`[metadata]` 的 `path` 与 `[[catalog]]` 的 `name`、`location` 没有默认值，必须写。
+- 顶层出现其它表名、节里出现不认识的键，都在加载时报错并列出允许的键名。
+- 配置文件读入时就做类型与跨键校验，不等到启动或运行期。
+- 模板文件里的 `@LAKE@`、`@METADATA@` 这类占位符不是语法，必须替换成绝对路径后再加载。
+
+示例用到的目录先建好，配置文件放在 `/tmp/hyleon-example/` 下：
+
+```bash
+mkdir -p /tmp/hyleon-example/lake/hyleon /tmp/hyleon-example/lake/hyleon-ro /tmp/hyleon-example/lib /tmp/hyleon-example/secrets
+```
+
+## 3. 完整键清单
+
+下表是全部配置键、类型、默认值与约束，覆盖七节与 `[[catalog]]`。默认值一栏是键被省略、启动前规范化后的值；“由部署决定”表示值由机器或路径推导。
+
+### [server] 连接与监听
+
+| 键 | 类型 | 默认值 | 约束 | 说明 |
+| --- | --- | --- | --- | --- |
+| `host` | string | `127.0.0.1` | 任意字符串 | 监听地址；默认只绑定 loopback |
+| `port` | integer | `5432` | 0–65535 | 监听端口；0 表示由系统分配，启动日志打印实际端口 |
+| `max_connections` | positive integer | `128` | 必须大于 0 | 同时连接数上限 |
+| `max_message_size` | integer | `1073741822` | 1024–1073741822 | 单条协议消息的字节上限 |
+| `shutdown_timeout_ms` | positive integer | `5000` | 必须大于 0 | 停止时等待连接收尾的毫秒数 |
+| `connect_timeout_ms` | positive integer | `10000` | 必须大于 0 | 建立连接阶段的毫秒上限 |
+| `idle_timeout_ms` | non-negative integer | `0` | 不能为负 | 空闲连接的毫秒上限；0 表示不限制 |
+| `write_timeout_ms` | non-negative integer | `30000` | 不能为负 | 一次响应写出的毫秒上限；0 表示不限制 |
+| `default_catalog` | string | `"hyleon"` | 任意字符串 | 会话的默认 catalog；写一个不存在或空的名字时会话没有默认 catalog，启动日志给出提示 |
+| `default_storage_location` | string | `""` | 任意字符串 | `CREATE DATABASE` 省略 `LOCATION` 时的根路径；为空时该语句必须写位置 |
+
+### [auth] 单账号认证
+
+| 键 | 类型 | 默认值 | 约束 | 说明 |
+| --- | --- | --- | --- | --- |
+| `method` | enum | `trust` | `trust`、`password`、`md5`、`scram-sha-256` | 认证方式 |
+| `user` | string | `"hyleon"` | 任意字符串 | 服务端接受的唯一账号名 |
+| `password` | string | `""` | `method` 不是 `trust` 时必填 | 口令由部署的受管配置提供，不写进示例 |
+
+### [metadata] 元数据存储
+
+| 键 | 类型 | 默认值 | 约束 | 说明 |
+| --- | --- | --- | --- | --- |
+| `backend` | enum | 本地文件后端 | 本地文件后端或 PostgreSQL 后端（别名 `postgresql`、`pg`）；本地文件后端的取值写法见 `config.example.toml`，省略时取本地文件后端 | 元数据存储后端 |
+| `path` | absolute path | 无默认值 | 本地文件后端必填且必须是绝对路径 | 本地元数据文件路径 |
+| `dsn` | string | `""` | PostgreSQL 后端必填 | 元数据后端连接串，由部署注入 |
+| `pool_size` | integer | `8` | 1–255 | PostgreSQL 后端时每个进程到元数据存储的最大连接数；映射到 SQL 设置 `hyleon_metadata_pool_size`，部署级只读 |
+
+### [session] 会话默认值
+
+| 键 | 类型 | 默认值 | 约束 | 说明 |
+| --- | --- | --- | --- | --- |
+| `server_version` | string | `"16.0"` | 任意字符串 | 连接握手与 `pg_settings` 中报告的版本号 |
+| `timezone` | string | `"UTC"` | 新会话的默认时区名 | 对应 SQL 设置 `TimeZone` |
+
+### [engine] 引擎资源与函数库
+
+| 键 | 类型 | 默认值 | 约束 | 说明 |
+| --- | --- | --- | --- | --- |
+| `memory_limit` | memory string | `""` | 例如 `8GB` | 可用内存上限；映射到 SQL 设置 `memory_limit` |
+| `threads` | quoted integer | `""` | 带引号的 1–4096；空串表示按机器决定 | 线程数；映射到 SQL 设置 `threads` |
+| `async_threads` | quoted integer | `""` | 带引号的 1–4096；必须同时写 `threads` | 异步线程数；映射到 SQL 设置 `async_threads` |
+| `temp_directory` | absolute path | 由部署推导 | 绝对路径；省略时为元数据文件所在目录下的 `hyleon-tmp` | 临时目录；映射到 SQL 设置 `temp_directory` |
+| `max_temp_directory_size` | memory string | `""` | 例如 `100GB` | 临时目录空间上限 |
+| `max_streaming_buffer_size` | memory string | `""` | 例如 `64MB` | 单条流式查询结果的服务端缓冲上限 |
+| `dynamic_library_path` | absolute path | `""` | 必须是绝对路径 | 函数库裸名搜索目录；映射到 SQL 设置 `hyleon_dynamic_library_path` |
+| `require_library_signature` | boolean | `true` | `true` / `false` | 设为 `false` 打开 `allow_unsigned_extensions`，只用于受控测试环境 |
+| `ai_secret` | string | `""` | 任意 secret 名 | AI 调用使用的 secret；映射到 SQL 设置 `ai_secret` |
+| `ai_model` | string | `""` | 任意模型名 | AI 调用的默认模型；映射到 SQL 设置 `ai_model` |
+| `secret_directory` | absolute path | 由部署推导 | 绝对路径；省略时为元数据文件所在目录下的 `secrets` | 持久 secret 的目录 |
+
+### [transaction] 事务超时与回收
+
+| 键 | 类型 | 默认值 | 约束 | 说明 |
+| --- | --- | --- | --- | --- |
+| `transaction_timeout_seconds` | positive integer | `86400` | 必须大于 0 | 事务陈旧超时秒数；`hyleon_transaction_gc()` 中止超过它的非终态事务；映射到 SQL 设置 `hyleon_transaction_timeout_seconds` |
+| `snapshot_retention_seconds` | non-negative integer | `2592000` | 不能为负；0 表示关闭按时间保留 | 快照保留窗口秒数；映射到 SQL 设置 `hyleon_transaction_snapshot_retention_seconds` |
+| `gc_task_claim_seconds` | positive integer | `3600` | 必须大于 0 | GC task 认领租约秒数；映射到 SQL 设置 `hyleon_transaction_gc_task_claim_seconds` |
+
+### [cache] 写入缓存
+
+| 键 | 类型 | 默认值 | 约束 | 说明 |
+| --- | --- | --- | --- | --- |
+| `writer_cache_enabled` | boolean | `true` | 只能写布尔值；写成字符串报 `cache.writer_cache_enabled must be a boolean` | 是否开启缓冲写入（MemWAL）的写入器缓存；关闭后每次写入新建写入器并在结束时关闭；映射到部署级只读 SQL 设置 `lance_writer_cache_enabled` |
+| `writer_cache_max_entries` | positive integer | `16` | 必须大于 0；0 或负数报 `cache.writer_cache_max_entries must be positive` | 写入器缓存最多保留的条目数，按最近使用淘汰最久未用的空闲条目；映射到部署级只读 SQL 设置 `lance_writer_cache_max_entries` |
+
+- 两个键在启动时写成部署级只读 SQL 设置，运行期 `SET` 或 `RESET` 返回 `55P02`；`SHOW` 可读当前值。
+- 省略 `[cache]` 节时按上表默认值启动；`--print-config` 会把这一节补全。
+
+### [[catalog]] 挂载的 catalog
+
+`[[catalog]]` 是数组表，可以有多个条目，每个条目一条挂载记录：
+
+| 键 | 类型 | 默认值 | 约束 | 说明 |
+| --- | --- | --- | --- | --- |
+| `name` | string | 必填 | 唯一 | catalog 名，启动时按此名挂载 |
+| `location` | absolute path or URI | 必填 | 本地位置必须是绝对路径；带 scheme 的 URI 原样接受 | catalog 的数据位置 |
+| `storage` | enum | `local` | `local`、`remote` | `local` 表示本地或对象存储目录；`remote` 表示远端服务提供的命名空间 |
+| `ownership` | enum | `managed` | `managed`、`read-write`、`read-only`（别名写成下划线形式也接受） | `managed` 由本部署拥有并写入；`read-only` 只读共享；`local` 不能配 `read-write` |
+| `endpoint` | string | `""` | `storage = remote` 时必填；`storage = local` 时不能出现 | 远端服务地址 |
+
+## 4. 完整示例与规范化输出
+
+下面是一份把七节与两个 catalog 都写满的配置，保存为 `/tmp/hyleon-example/full.toml`。口令示例只写 `replace-me`，真实部署由受管配置注入：
+
+```toml
+[server]
+host = "127.0.0.1"
+port = 5433
+max_connections = 64
+max_message_size = 1048576
+shutdown_timeout_ms = 3000
+connect_timeout_ms = 5000
+idle_timeout_ms = 60000
+write_timeout_ms = 10000
+default_catalog = "hyleon"
+default_storage_location = "/tmp/hyleon-example/lake"
+
+[auth]
+method = "scram-sha-256"
+user = "hyleon"
+password = "replace-me"
+
+[metadata]
+path = "/tmp/hyleon-example/metadata.local"
+
+[session]
+server_version = "16.0"
+timezone = "Asia/Shanghai"
+
+[engine]
+memory_limit = "8GB"
+threads = "4"
+async_threads = "2"
+temp_directory = "/tmp/hyleon-example/tmp"
+max_temp_directory_size = "100GB"
+max_streaming_buffer_size = "64MB"
+dynamic_library_path = "/tmp/hyleon-example/lib"
+require_library_signature = true
+ai_secret = "openai"
+ai_model = "demo-model"
+secret_directory = "/tmp/hyleon-example/secrets"
+
+[transaction]
+transaction_timeout_seconds = 86400
+snapshot_retention_seconds = 2592000
+gc_task_claim_seconds = 3600
+
+[cache]
+writer_cache_enabled = true
+writer_cache_max_entries = 16
+
+[[catalog]]
+name = "hyleon"
+location = "/tmp/hyleon-example/lake/hyleon"
+storage = "local"
+ownership = "managed"
+
+[[catalog]]
+name = "hyleon_ro"
+location = "/tmp/hyleon-example/lake/hyleon-ro"
+storage = "local"
+ownership = "read-only"
+```
+
+`--print-config` 把文件按节的固定顺序重新排序打印，补全省略键，并把口令与 DSN 打码：
+
+```bash
+hyleon-server --print-config --config /tmp/hyleon-example/full.toml
+```
+
+```text
+[auth]
+method = 'scram-sha-256'
+password = '***'
+user = 'hyleon'
+
+[cache]
+writer_cache_enabled = true
+writer_cache_max_entries = 16
+
+[engine]
+ai_model = 'demo-model'
+ai_secret = 'openai'
+async_threads = '2'
+dynamic_library_path = '/tmp/hyleon-example/lib'
+max_streaming_buffer_size = '64MB'
+max_temp_directory_size = '100GB'
+memory_limit = '8GB'
+require_library_signature = true
+secret_directory = '/tmp/hyleon-example/secrets'
+temp_directory = '/tmp/hyleon-example/tmp'
+threads = '4'
+
+[metadata]
+backend = '<本地文件后端>'
+dsn = ''
+path = '/tmp/hyleon-example/metadata.local'
+pool_size = 8
+
+[server]
+connect_timeout_ms = 5000
+default_catalog = 'hyleon'
+default_storage_location = '/tmp/hyleon-example/lake'
+host = '127.0.0.1'
+idle_timeout_ms = 60000
+max_connections = 64
+max_message_size = 1048576
+port = 5433
+shutdown_timeout_ms = 3000
+write_timeout_ms = 10000
+
+[session]
+server_version = '16.0'
+timezone = 'Asia/Shanghai'
+
+[transaction]
+gc_task_claim_seconds = 3600
+snapshot_retention_seconds = 2592000
+transaction_timeout_seconds = 86400
+
+[[catalog]]
+endpoint = ''
+location = '/tmp/hyleon-example/lake/hyleon'
+name = 'hyleon'
+ownership = 'managed'
+storage = 'local'
+
+[[catalog]]
+endpoint = ''
+location = '/tmp/hyleon-example/lake/hyleon-ro'
+name = 'hyleon_ro'
+ownership = 'read-only'
+storage = 'local'
+```
+
+- 输出节按 `[auth]`、`[engine]`、`[metadata]`、`[server]`、`[session]`、`[transaction]`、`[[catalog]]` 排列，每节内键按字母序；与输入顺序无关。
+- 字符串统一用单引号，未写的键补成默认值；`endpoint = ''` 与 `dsn = ''` 是空串，不是缺字段。
+- `password` 非空时打印 `***`，`dsn` 非空时同理；`threads`、`async_threads` 打印为字符串，因为文件里要求写成带引号的整数。
+- 打印前已经完成全部类型与跨键校验，所以成功的 `--print-config` 等价于“这份文件能被服务端加载”。
+- 示例配置省略了 `[metadata]` 的 `backend`，默认就是本地文件后端；`--print-config` 会把它补全打印出来。输出里的 `<本地文件后端>` 是占位符：实际取值与 `config.example.toml` 里 `[metadata]` 的 `backend` 一致，写到配置文件时按该文件原样写。
+
+只写必需键的最小配置，规范化后能看出所有默认值来自哪里：
+
+```toml
+[metadata]
+path = "/tmp/hyleon-example/metadata.local"
+
+[[catalog]]
+name = "hyleon"
+location = "/tmp/hyleon-example/lake/hyleon"
+```
+
+```bash
+hyleon-server --print-config --config /tmp/hyleon-example/minimal.toml
+```
+
+```text
+[auth]
+method = 'trust'
+password = ''
+user = 'hyleon'
+
+[cache]
+writer_cache_enabled = true
+writer_cache_max_entries = 16
+
+[engine]
+ai_model = ''
+ai_secret = ''
+async_threads = ''
+dynamic_library_path = ''
+max_streaming_buffer_size = ''
+max_temp_directory_size = ''
+memory_limit = ''
+require_library_signature = true
+secret_directory = '/tmp/hyleon-example/secrets'
+temp_directory = '/tmp/hyleon-example/hyleon-tmp'
+threads = ''
+
+[metadata]
+backend = '<本地文件后端>'
+dsn = ''
+path = '/tmp/hyleon-example/metadata.local'
+pool_size = 8
+
+[server]
+connect_timeout_ms = 10000
+default_catalog = ''
+default_storage_location = ''
+host = '127.0.0.1'
+idle_timeout_ms = 0
+max_connections = 128
+max_message_size = 1073741822
+port = 5432
+shutdown_timeout_ms = 5000
+write_timeout_ms = 30000
+
+[session]
+server_version = '16.0'
+timezone = 'UTC'
+
+[transaction]
+gc_task_claim_seconds = 3600
+snapshot_retention_seconds = 2592000
+transaction_timeout_seconds = 86400
+
+[[catalog]]
+endpoint = ''
+location = '/tmp/hyleon-example/lake/hyleon'
+name = 'hyleon'
+ownership = 'managed'
+storage = 'local'
+```
+
+- 省略 `default_catalog` 时规范化输出仍是空串 `''`；只有配置文件显式写了 `default_catalog` 才会反映到输出里。
+- `temp_directory` 与 `secret_directory` 省略时，取元数据文件所在目录下的 `hyleon-tmp` 与 `secrets`；把元数据文件换到别的目录，这两个推导值一起变。
+- `threads`、`async_threads`、`memory_limit` 为空串表示交给机器与执行层决定，不表示“不限”。
+
+## 5. 配置错误分支（实测）
+
+所有配置错误都在加载阶段报出，退出码都是 `2`，消息前缀固定为 `hyleon-server: could not load the configuration: <文件>: `。下表每一行给一份差异配置（在最小配置后面追加对应内容）与实测消息：
+
+| 场景 | 差异配置 | 实测消息（去掉前缀与文件路径） |
+| --- | --- | --- |
+| 顶层未知节 | `[bogus]` | `unknown key bogus (expected one of: server, auth, metadata, catalog, session, engine, transaction, cache)` |
+| 节内未知键 | `[engine]` 下 `memory-limit = "1GB"` | `unknown key engine.memory-limit (expected one of: memory_limit, threads, async_threads, temp_directory, max_temp_directory_size, max_streaming_buffer_size, dynamic_library_path, require_library_signature, ai_secret, ai_model, secret_directory)` |
+| 类型不符 | `[server]` 下 `host = 1` | `server.host must be a string` |
+| 线程数写成整数 | `[engine]` 下 `threads = 4` | `engine.threads must be a quoted positive integer between 1 and 4096` |
+| 线程数越界 | `[engine]` 下 `threads = "0"` 或 `"4097"` | 同上 |
+| 只写异步线程 | `[engine]` 下 `async_threads = "2"` | `engine.async_threads requires engine.threads; the engine has no thread count of its own to derive from` |
+| 端口越界 | `[server]` 下 `port = 70000` | `server.port must be between 0 and 65535` |
+| 连接数非正 | `[server]` 下 `max_connections = 0` | `server.max_connections must be positive` |
+| 认证方式不合法 | `[auth]` 下 `method = "trusty"` | `auth.method must be one of trust, password, md5, scram-sha-256` |
+| 认证缺密码 | `[auth]` 下 `method = "scram-sha-256"` | `auth.password is required when auth.method is not trust` |
+| 元数据后端不合法 | `[metadata]` 下 `backend = "sqlite"` | `unknown metadata backend: sqlite (expected <本地文件后端>, postgres, postgresql, pg)` |
+| 元数据后端缺连接串 | `[metadata]` 下 `backend = "postgres"` | `the postgres metadata backend needs metadata.dsn` |
+| 元数据文件缺路径 | 删掉 `[metadata]` 的 `path` | `the <本地文件后端> metadata backend needs an absolute metadata.path; there is no default, because a default metadata file lands in the working directory of whichever process opens it first` |
+| 元数据路径写成相对路径 | `[metadata]` 下 `path = "metadata.local"` | `metadata.path must be an absolute path; a relative path resolves against the working directory of the process` |
+| 元数据连接池越界 | `[metadata]` 下 `pool_size = 0` 或 `256` | `metadata.pool_size must be between 1 and 255` |
+| 事务超时非正 | `[transaction]` 下 `transaction_timeout_seconds = 0` | `transaction.transaction_timeout_seconds must be positive` |
+| 快照保留为负 | `[transaction]` 下 `snapshot_retention_seconds = -1` | `transaction.snapshot_retention_seconds must not be negative` |
+| GC 认领租约非正 | `[transaction]` 下 `gc_task_claim_seconds = 0` | `transaction.gc_task_claim_seconds must be positive` |
+| `[transaction]` 节内未知键 | `[transaction]` 下 `bogus_key = 1` | `unknown key transaction.bogus_key (expected one of: transaction_timeout_seconds, snapshot_retention_seconds, gc_task_claim_seconds)` |
+| `[cache]` 节内未知键 | `[cache]` 下 `bogus_key = 1` | `unknown key cache.bogus_key (expected one of: writer_cache_enabled, writer_cache_max_entries)` |
+| 写入缓存条目数非正 | `[cache]` 下 `writer_cache_max_entries = 0` | `cache.writer_cache_max_entries must be positive` |
+| 写入缓存开关类型不符 | `[cache]` 下 `writer_cache_enabled = "yes"` | `cache.writer_cache_enabled must be a boolean` |
+| catalog 位置写成相对路径 | `[[catalog]]` 下 `location = "lake/hyleon"` | `[[catalog]] location of catalog hyleon must be an absolute path; a relative path resolves against the working directory of the process` |
+| catalog 缺名字或位置 | 条目只写 `location` | `a [[catalog]] entry needs both name and location` |
+| catalog 同名 | 第二个条目也写 `name = "hyleon"` | `[[catalog]] declares the catalog hyleon twice` |
+| catalog 位置重复 | 第二个条目 `location` 与第一个相同 | `[[catalog]] location of catalogs hyleon and hyleon2 name one location (/tmp/hyleon-example/lake/hyleon, compared with its case folded and its symbolic links resolved); one location cannot be the identity of two catalogs` |
+| 本地 catalog 配可写 | `storage = "local"` 配 `ownership = "read-write"` | `[[catalog]] ownership of catalog hyleon2 cannot be "read-write" with storage = "local": the deployment either owns its <元数据> ("managed") or reads somebody else's data as a read-only catalog ("read-only")` |
+| 远端 catalog 缺地址 | `storage = "remote"` 不写 `endpoint` | `[[catalog]] name of catalog remote_one declares storage = "remote" and needs endpoint` |
+| 本地 catalog 写地址 | `storage = "local"` 又写 `endpoint` | `[[catalog]] endpoint of catalog local_endpoint is only for storage = "remote"` |
+| 函数库目录相对路径 | `[engine]` 下 `dynamic_library_path = "lib"` | `engine.dynamic_library_path must be an absolute path` |
+| 临时目录相对路径 | `[engine]` 下 `temp_directory = "tmp"` | `engine.temp_directory must be an absolute path; the engine's own default is the relative '.tmp', which is exactly what a service must not use` |
+| TOML 语法错误 | `port = ` 缺少值 | `<文件>:<行>:<列>: Error while parsing key-value pair: expected value, saw '\n'` |
+| 文件不存在 | `--config /tmp/hyleon-example/no-such.toml` | `/tmp/hyleon-example/no-such.toml:0:0: File could not be opened for reading` |
+| 未知命令行参数 | `hyleon-server --bogus` | 输出 `hyleon-server: unknown argument: --bogus` 与用法行后退出 |
+
+- 退出码 `2` 同时覆盖“参数解析失败”与“配置加载失败”，脚本要同时检查退出码与 stderr 前缀，不能只看其中一项。
+- 消息里的相对路径提示属于校验失败，不是警告：写了相对路径的文件不会启动。
+- 同名检查只比较 catalog 名；位置重复检查把本地位置折叠大小写并解析符号链接后再比较，`/tmp/A` 与 `/tmp/a` 视为同一位置。
+- 尖括号处服务端报错原文是配置里可写的后端取值，与 `config.example.toml` 一致；核对时以 `--print-config` 的实测输出为准。
+
+## 6. 跨键校验规则
+
+类型与取值逐键检查之后，还有一组跨键约束；它们按固定顺序执行，任何一条不满足都会让加载失败：
+
+1. `[auth]` 的 `method` 不是 `trust` 时，`password` 不能为空。
+2. `[metadata]` 的 `backend = postgres` 时，`dsn` 不能为空；本地文件后端时 `path` 必须是绝对路径，缺失或相对都会报错。
+3. 每个 `[[catalog]]` 条目都要有 `name` 与 `location`；本地 `location` 必须是绝对路径或带 scheme 的 URI。
+4. `storage = remote` 必须有 `endpoint`；`storage = local` 不能有 `endpoint`。
+5. `storage = local` 不能配 `ownership = read-write`。
+6. 同一份文件里 catalog 名不能重复；两个 catalog 不能指向同一个本地位置。
+7. `async_threads` 只有同时写了 `threads` 才被接受；`threads` 与 `async_threads` 的范围都是 1 到 4096，且必须写成带引号的字符串。
+8. `dynamic_library_path`、`temp_directory`、`secret_directory` 必须是绝对路径。
+9. `[transaction]` 的 `transaction_timeout_seconds` 与 `gc_task_claim_seconds` 必须大于 0，`snapshot_retention_seconds` 不能为负；`[metadata]` 的 `pool_size` 必须在 1 到 255 之间；`[cache]` 的 `writer_cache_max_entries` 必须大于 0，`writer_cache_enabled` 必须是布尔值。
+10. 路径类键省略时按元数据文件的目录推导 `hyleon-tmp` 与 `secrets`；显式写了相对路径直接报错，不会回退到推导值。
+
+## 7. 常见改动示例（实测）
+
+这一组示例都只改一个键，其余沿用最小配置，用 `--print-config` 看差异落在哪里。把结果与上一节的完整输出对比，就能看出每个键对规范化的影响。
+
+### 把默认 catalog 改成实例里已有的库
+
+`default_catalog` 写 `hyleon` 时，会话默认落在 `hyleon`；规范化输出里它原样出现，和省略时有明显区别：
+
+```toml
+[server]
+default_catalog = "hyleon"
+```
+
+```bash
+hyleon-server --print-config --config /tmp/hyleon-example/with-default-catalog.toml | grep -A3 '^\[server\]'
+```
+
+```text
+[server]
+connect_timeout_ms = 10000
+default_catalog = 'hyleon'
+default_storage_location = ''
+```
+
+### 关闭写入缓存并调小条目上限
+
+`[cache]` 的两个键都在同一节，`writer_cache_enabled` 写成布尔值，`writer_cache_max_entries` 写成正整数；改了之后用 `--print-config` 确认打印值跟着变：
+
+```toml
+[cache]
+writer_cache_enabled = false
+writer_cache_max_entries = 32
+```
+
+```bash
+hyleon-server --print-config --config /tmp/hyleon-example/with-cache.toml | grep -A2 '^\[cache\]'
+```
+
+```text
+[cache]
+writer_cache_enabled = false
+writer_cache_max_entries = 32
+```
+
+- 不写 `[cache]` 时打印默认值 `writer_cache_enabled = true` 与 `writer_cache_max_entries = 16`。
+- 这两个键在启动时写成部署级只读 SQL 设置 `lance_writer_cache_enabled` 与 `lance_writer_cache_max_entries`，运行期 `SET` 返回 `55P02`；改值要改配置文件并重启。
+- 写入缓存只影响缓冲写入的写入器复用，不改变数据、版本或查询结果。
+
+### 调小连接数与消息上限
+
+`max_connections` 与 `max_message_size` 都在 `[server]` 节，前者必须为正，后者必须落在 1024 到 1073741822 之间：
+
+```toml
+[server]
+max_connections = 32
+max_message_size = 65536
+```
+
+```bash
+hyleon-server --print-config --config /tmp/hyleon-example/with-limits.toml | grep -E 'max_connections|max_message_size'
+```
+
+```text
+max_connections = 32
+max_message_size = 65536
+```
+
+### 只写线程数，不写异步线程
+
+`threads` 写成带引号的 `"2"`，`async_threads` 留空时由执行层决定；两者都写时各自独立校验范围，规范化输出按字符串打印：
+
+```toml
+[engine]
+threads = "2"
+```
+
+```bash
+hyleon-server --print-config --config /tmp/hyleon-example/with-threads.toml | grep -E '^threads|^async_threads'
+```
+
+```text
+async_threads = ''
+threads = '2'
+```
+
+### 挂载远端可写 catalog
+
+`storage = "remote"` 的 catalog 需要 `endpoint`，`ownership` 用 `read-write`；本地 catalog 不能配 `read-write`。下面第二个条目把最小配置的本地 catalog 换成远端条目：
+
+```toml
+[[catalog]]
+name = "remote_hyleon"
+location = "s3://bucket/prefix"
+storage = "remote"
+ownership = "read-write"
+endpoint = "https://object.example.invalid"
+```
+
+```bash
+hyleon-server --print-config --config /tmp/hyleon-example/with-remote.toml | tail -14
+```
+
+```text
+[[catalog]]
+endpoint = ''
+location = '/tmp/hyleon-example/lake/hyleon'
+name = 'hyleon'
+ownership = 'managed'
+storage = 'local'
+
+[[catalog]]
+endpoint = 'https://object.example.invalid'
+location = 's3://bucket/prefix'
+name = 'remote_hyleon'
+ownership = 'read-write'
+storage = 'remote'
+```
+
+- `location` 带 scheme 时按 URI 原样保留，不做绝对路径校验。
+- `endpoint` 为空的本地条目和带地址的远端条目在输出里并排出现，顺序与文件里一致。
+- 输出没有任何变化时，先确认改的是不是同一个文件、有没有被 `HYLEON_SERVER_CONFIG` 指到别处。
+
+## 8. 配置值与运行期设置对照（实测）
+
+配置只在启动时读；启动后服务端把一部分键写成 SQL 设置，用 `SHOW` 或 `current_setting()` 能读到同一份值。下面的查询在验证实例上执行，值随部署与机器变化：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT current_setting('server_version') AS server_version,
+       current_setting('timezone') AS timezone,
+       current_setting('hyleon_default_catalog') AS default_catalog,
+       current_setting('hyleon_default_storage_location') AS default_storage_location,
+       current_setting('allow_unsigned_extensions') AS allow_unsigned,
+       current_setting('allow_community_extensions') AS allow_community,
+       current_setting('allow_parser_override_extension') AS parser_override;
+```
+
+```text
+ server_version | timezone | default_catalog | default_storage_location | allow_unsigned | allow_community | parser_override
+----------------+----------+-----------------+--------------------------+----------------+-----------------+-----------------
+ 16.0           | UTC      | hyleon           | /tmp/hyleon-example/lake  | t              | f               | DEFAULT
+(1 row)
+```
+
+| 配置键 | 运行期读法 | 实测取值与说明 |
+| --- | --- | --- |
+| `session.server_version` | `current_setting('server_version')` | `16.0`，与握手时报告的版本一致 |
+| `session.timezone` | `current_setting('timezone')`、`SHOW TimeZone` | `UTC`，新会话的默认时区 |
+| `server.default_catalog` | `current_setting('hyleon_default_catalog')` | `hyleon` |
+| `server.default_storage_location` | `current_setting('hyleon_default_storage_location')` | 验证实例上为部署配置的默认存储根路径 |
+| `engine.require_library_signature = false` | `current_setting('allow_unsigned_extensions')` | 取反后为 `t`；默认的 `true` 对应 `f` |
+| 部署级开关 | `current_setting('allow_community_extensions')` | `f` |
+| 部署级开关 | `current_setting('allow_parser_override_extension')` | `DEFAULT` |
+| `metadata.pool_size` | `current_setting('hyleon_metadata_pool_size')` | `8`；部署级只读，`SET` 返回 `55P02` |
+| `transaction.transaction_timeout_seconds` | `current_setting('hyleon_transaction_timeout_seconds')` | `86400` 是配置文件默认值；验证实例的 `config.example.toml` 写了 `300` |
+| `transaction.snapshot_retention_seconds` | `current_setting('hyleon_transaction_snapshot_retention_seconds')` | `2592000`；0 表示关闭按时间保留 |
+| `transaction.gc_task_claim_seconds` | `current_setting('hyleon_transaction_gc_task_claim_seconds')` | 配置默认 `3600`；验证实例的 `config.example.toml` 写了 `300` |
+| `cache.writer_cache_enabled` | `current_setting('lance_writer_cache_enabled')`、`SHOW lance_writer_cache_enabled` | `t`；部署级只读，`SET` 返回 `55P02` |
+| `cache.writer_cache_max_entries` | `current_setting('lance_writer_cache_max_entries')`、`SHOW lance_writer_cache_max_entries` | `16`；部署级只读，`SET` 返回 `55P02` |
+
+`[cache]` 的两个键同样在启动时写成全局 SQL 设置，读值与配置文件一致：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT current_setting('lance_writer_cache_enabled') AS writer_cache_enabled,
+       current_setting('lance_writer_cache_max_entries') AS writer_cache_max_entries;
+```
+
+```text
+ writer_cache_enabled | writer_cache_max_entries
+----------------------+--------------------------
+ t                    |                       16
+(1 row)
+```
+
+它们与其它部署级设置一样只读，`SET` 返回 `55P02`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 55P02
+SET lance_writer_cache_enabled = false;
+```
+
+```text
+ERROR:  55P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 55P02
+SET lance_writer_cache_max_entries = 4;
+```
+
+```text
+ERROR:  55P02
+```
+
+- 省略 `[cache]` 节时读到的就是默认的 `t` 与 `16`；改了配置文件并重启后这里读到新值。
+- `server_version`、`hyleon_metadata_*`、`hyleon_metadata_pool_size`、`lance_writer_cache_*`、`active_grammar_extensions` 等是部署级只读设置，`SET` 与 `RESET` 都返回 `55P02`，只能改配置文件并重启。
+- `[transaction]` 的三个键与 `metadata.pool_size` 都在启动时写成同名全局 SQL 设置：读值与改配置键一致，会话里的 `SET` 只影响当前连接对 `hyleon_transaction_gc()` 等路径的读取，重启后回到配置文件的值。
+- `allow_community_extensions` 是全局开关，`SET` 报 `22P02`；`allow_parser_override_extension`、`hyleon_default_catalog`、`hyleon_default_storage_location` 虽可在会话里 `SET`，改了也只影响当前会话，不回写文件，持久值以配置文件为准。
+- `engine.require_library_signature` 取反后才是 `allow_unsigned_extensions`，其它键一一对应；完整对照见[配置索引](/appendixes/config-index/)。
+- 输出里的路径列随实例变化，核对时只看“是不是配置里写的那个路径”，不要把示例值当默认值。
+
+### 默认 catalog 与连接行为
+
+`default_catalog` 只影响会话默认值，不影响实例里已挂载的 catalog：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+USE no_such_database;
+```
+
+```text
+ERROR:  42P01
+```
+
+```bash
+psql -X -P pager=off -h 127.0.0.1 -p 5432 -U hyleon -d postgres -c "SELECT current_database() AS db;"
+```
+
+```text
+  db
+-------
+ hyleon
+(1 row)
+```
+
+- `USE` 一个不存在的库返回 `42P01`（catalog 不存在）。
+- 连接时指定了别的库名，只要实例没有那个 catalog，会话仍落在默认 catalog；要切换用 `USE`。
+- `SHOW DATABASES;` 能看到实例里挂载的 catalog 与状态，见[数据库操作指南](/sql-language/guides/databases/)。
+
+## 9. 运行期改设置与配置的区别（实测）
+
+配置改的是启动值与部署级开关；会话里的 `SET` 只改当前连接，`RESET` 回到启动值。启动值来自配置文件或默认值，不会因为运行期 `SET` 变成配置层来源。
+
+### 会话级设置只在当前连接有效
+
+`TimeZone` 是会话级设置，`SET` 之后另一个新连接仍读到启动值 `UTC`：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW timezone;
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+SHOW TimeZone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+   TimeZone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+另一个新连接读到的仍是 `UTC`：
+
+```bash
+psql -X -P pager=off -h 127.0.0.1 -p 5432 -U hyleon -d hyleon -c "SHOW timezone;"
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+### 全局设置对新会话生效，但要显式 RESET
+
+`default_null_order` 的作用域是 `global`：`SET` 之后新会话也读到新值，`RESET` 才恢复，重启后仍以配置文件为准：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW default_null_order;
+SET default_null_order = 'NULLS_FIRST';
+SHOW default_null_order;
+RESET default_null_order;
+SHOW default_null_order;
+```
+
+```text
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+SET
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+RESET
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+```
+
+新连接读到 `NULLS_LAST`：上一个连接的 `RESET` 已经恢复全局值；不 `RESET` 时新连接会读到 `NULLS_FIRST`。下面是另一个会话的读取：
+
+```bash
+psql -X -P pager=off -h 127.0.0.1 -p 5432 -U hyleon -d hyleon -c "SHOW default_null_order;"
+```
+
+```text
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+```
+
+- 线程数同样是全局设置：`SET threads = '3'` 后本会话读到 `3`，`RESET` 回到 `24`（验证机上按机器决定的默认值）。
+- 全局设置的 `SET` 会影响同实例上的其它连接，改完立刻 `RESET`，或把 `SET` 放进只连一次的脚本里。
+- 配置文件里的 `session.timezone` 与 `[engine]` 的线程数只决定启动值；运行期 `SET` 不会回写文件。
+
+```sql
+\set VERBOSITY sqlstate
+SHOW threads;
+SET threads = '3';
+SHOW threads;
+RESET threads;
+SHOW threads;
+```
+
+```text
+ threads
+---------
+      24
+(1 row)
+
+SET
+ threads
+---------
+       3
+(1 row)
+
+RESET
+ threads
+---------
+      24
+(1 row)
+```
+
+### 事务里的 SET 与 ROLLBACK
+
+`TimeZone` 在显式事务里 `SET` 后 `ROLLBACK` 会回到事务开始前的值（事务前设为 `Asia/Shanghai`，回滚后仍是它，不是启动值 `UTC`）；全局设置在 `ROLLBACK` 后仍保留，需要显式 `RESET`：
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Shanghai';
+BEGIN;
+SET timezone = 'UTC';
+SHOW timezone;
+ROLLBACK;
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+SET
+BEGIN
+SET
+ timezone
+----------
+ UTC
+(1 row)
+
+ROLLBACK
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET default_null_order = 'NULLS_FIRST';
+ROLLBACK;
+SHOW default_null_order;
+RESET default_null_order;
+SHOW default_null_order;
+```
+
+```text
+BEGIN
+SET
+ROLLBACK
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+RESET
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+```
+
+- 上面的事务把全局改动的 `RESET` 放在事务外；漏掉 `RESET` 时，新连接也会读到 `NULLS_FIRST`，直到有人再 `SET` 或 `RESET`。
+- 调试全局设置时把 `SET` 放在自动提交下并同会话记录修改前后的值，避免把改动带进后续测试。
+
+## 10. 取值的边界与错误分支（实测）
+
+### 设置名写错、类型与只读
+
+SQL 设置改值走的是设置语句，不是配置文件；设置名的错误分类、类型错误与只读错误返回不同 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+SELECT current_setting('no_' || 'such_setting');
+-- ERROR: 42704
+SET "no_such_setting" = 'x';
+-- ERROR: 42P01
+SHOW "no_such_setting";
+-- ERROR: 42704
+RESET "no_such_setting";
+-- ERROR: 22P02
+SET threads = 'abc';
+-- ERROR: 22023
+SET timezone = 'not-a-zone';
+-- ERROR: 42601
+SET memory_limit = 'abc';
+-- ERROR: 53200
+SET memory_limit = '0GB';
+RESET memory_limit;
+-- ERROR: 55P02
+SET hyleon_metadata_path = '/tmp/hyleon-example/other-metadata.db';
+-- ERROR: 55P02
+RESET hyleon_metadata_path;
+-- ERROR: 22P02
+SET allow_unsigned_extensions = 'true';
+-- ERROR: 42601
+SET threads = -1;
+```
+
+```text
+ERROR:  42704
+ERROR:  42704
+ERROR:  42P01
+ERROR:  42704
+ERROR:  22P02
+ERROR:  22023
+ERROR:  42601
+ERROR:  53200
+RESET
+ERROR:  55P02
+ERROR:  55P02
+ERROR:  22P02
+ERROR:  42601
+```
+
+| 写法 | SQLSTATE | 原因 |
+| --- | --- | --- |
+| 未知名经 `current_setting()` 读取，或用 `SET` / `RESET` 改写（含带双引号的写法） | `42704` | 设置名不存在 |
+| 未知名用 `SHOW` 读取 | `42P01` | `SHOW` 按对象名解析，报“对象不存在”类错误 |
+| `SET threads = 'abc'` | `22P02` | 设置类型是整数，字符串不合法 |
+| `SET timezone = 'not-a-zone'` | `22023` | 时区名不存在，属于取值不合法 |
+| `SET memory_limit = 'abc'` | `42601` | 内存大小需要带单位，非法串按语法错报 |
+| `SET memory_limit = '0GB'` | `53200` | 内存上限为 0 时执行层拒绝运行 |
+| `SET hyleon_metadata_path = '/tmp/...'`、`RESET hyleon_metadata_path` | `55P02` | 部署级只读设置，改不了 |
+| `SET allow_unsigned_extensions = 'true'` | `22P02` | 部署级开关，运行期不可修改 |
+| `SET threads = -1` | `42601` | 负数不是合法的整数写法，按语法错报 |
+
+- 部署级设置的值来自配置文件，运行期只能读；要改就改配置文件并重启。
+- `SET` 的字符串值用单引号；数值与布尔设置也按字符串解析，非法值在 `SET` 时直接报错，不会留到下一次查询。
+- 带内存单位的设置（`memory_limit`、`max_temp_directory_size`、`max_streaming_buffer_size`）写法类似 `'8GB'`、`'100GB'`、`'64MB'`；不带单位或不认识的单位按语法错 `42601` 处理，写成 `'0GB'` 时在执行层报 `53200`。
+
+### 读取 AI 专用设置
+
+AI 设置与其它设置一样是全局设置，默认值在验证实例上如下：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT name, setting, vartype, context, source
+FROM pg_settings
+WHERE name LIKE 'ai_%'
+ORDER BY name;
+```
+
+```text
+          name          | setting | vartype | context | source
+------------------------+---------+---------+---------+---------
+ ai_connect_timeout_s   | 30      | UBIGINT | default | default
+ ai_http_timeout_s      | 600     | UBIGINT | default | default
+ ai_max_concurrency     | 0       | UBIGINT | default | default
+ ai_max_images_per_call | 64      | UBIGINT | default | default
+ ai_model               |         | VARCHAR | default | default
+ ai_request_options     |         | VARCHAR | default | default
+ ai_retries             | 0       | UBIGINT | default | default
+ ai_retry_backoff_ms    | 250     | UBIGINT | default | default
+ ai_secret              | openai  | VARCHAR | default | default
+ ai_total_timeout_s     | 900     | UBIGINT | default | default
+(10 rows)
+```
+
+AI 设置的范围校验发生在调用时，不在 `SET` 时：`ai_max_images_per_call = 0`、`ai_retries = 11`、`ai_total_timeout_s = 0`、`ai_request_options = '[1,2]'` 都能被 `SET` 接受，直到下一次 `ai_eval` 调用才以 `22P02` 拒绝。下面的块把“SET 接受、调用拒绝、RESET 清掉设置”的过程连起来：
+
+```sql
+\set VERBOSITY sqlstate
+SET ai_max_images_per_call = 0;
+-- ERROR: 22P02
+SELECT ai_eval('hello', 'hi');
+SET ai_retries = 11;
+-- ERROR: 22P02
+SELECT ai_eval('hello', 'hi');
+SET ai_retries = 0;
+SET ai_total_timeout_s = 0;
+-- ERROR: 22P02
+SELECT ai_eval('hello', 'hi');
+RESET ALL;
+SET ai_request_options = '[1,2]';
+-- ERROR: 22P02
+SELECT ai_eval('hello', 'hi');
+RESET ALL;
+```
+
+```text
+SET
+ERROR:  22P02
+SET
+ERROR:  22P02
+SET
+SET
+ERROR:  22P02
+RESET
+SET
+ERROR:  22P02
+RESET
+```
+
+- 验证实例没有配置模型服务，所以这里只看到范围校验的 `22P02`，不会发起真实调用。
+- `RESET ALL` 把本会话的全部设置清回启动值；`ai_*` 的完整含义与调用示例见 [AI 求值函数](/sql-language/function-guides/ai-functions/)。
+
+### 用 USE 切换库
+
+`USE` 的参数必须是一个已挂载的 catalog；写错名字返回 `42P01`，不存在的库也不会被隐式创建：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+USE no_such_database;
+```
+
+```text
+ERROR:  42P01
+```
+
+- `USE` 成功时返回 `SET` 标签；切换后用 `SELECT current_database();` 核对。
+- 只读 catalog 可以 `USE`，但不能在其上建表或写入：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.demo (id BIGINT);
+```
+
+```text
+ERROR:  25006
+```
+
+| 操作 | SQLSTATE | 说明 |
+| --- | --- | --- |
+| `USE no_such_database` | `42P01` | catalog 不存在 |
+| `CREATE TABLE hyleon_ro.demo (...)` | `25006` | 只读 catalog 拒绝写入 |
+| `SET hyleon_default_catalog = 'hyleon_ro'` | 无错误 | 默认 catalog 的 `SET` 不被拒绝，但只影响会话默认值，对已挂载 catalog 的属性没有作用 |
+
+## 11. 配置变更演练清单
+
+| 步骤 | 动作 | 完成标志 |
+| --- | --- | --- |
+| 1 | 保存当前文件与 `--print-config` 输出 | 改动前基线已记录 |
+| 2 | 只改一组相关键 | 差异可逐行解释 |
+| 3 | `--print-config` 校验 | 退出码 0，无未知键与唯一性冲突 |
+| 4 | 重启并核对启动日志 | `listening on` 行出现，catalog 列表与预期一致 |
+| 5 | 运行期读设置核对 | `SHOW` / `current_setting()` 与配置一致 |
+| 6 | 出错时按消息定位 | 退出码 2 + `could not load the configuration`；退出码 1 + 运行期阶段名 |
+| 7 | 失败回退 | 用上一份文件重启，重跑第 4、5 步 |
+
+- 路径类键统一写绝对路径；模板里的占位符全部替换后再校验。
+- `--print-config` 输出与文件放同一处版本管理；把打印出的配置整份覆盖回文件只会丢掉注释与输入顺序，键值不变。
+- 认证方式、端口、连接上限、元数据后端与 catalog 挂载的改动纳入评审并保留回退文件。
+- 变更后不要依赖会话里的 `SET` 验证持久效果：重启后再查一次才算生效。
+
+## 12. 清理
+
+示例只在 `/tmp/hyleon-example/` 下创建了目录与配置文件；示例实例读完配置后就退出。结束后可整体删除：
+
+```bash
+rm -rf /tmp/hyleon-example/lake /tmp/hyleon-example/lib /tmp/hyleon-example/secrets /tmp/hyleon-example/tmp
+rm -f /tmp/hyleon-example/*.toml /tmp/hyleon-example/metadata.local
+```
+
+- 清理前确认没有服务端实例还在读这些文件。
+- 真实部署的回退文件保留到变更观察期结束再清理。
+
+## 相关
+
+- [配置参考](/administration/configuration/)
+- [配置索引](/appendixes/config-index/)
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)
+- [数据库操作指南](/sql-language/guides/databases/)
+- [故障排查](/administration/troubleshooting-runbook/)
+- [升级](/administration/upgrades/)

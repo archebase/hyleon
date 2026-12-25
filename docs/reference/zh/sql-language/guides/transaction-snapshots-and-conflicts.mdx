@@ -1,0 +1,946 @@
+---
+title: 事务快照与并发写入冲突实测
+description: "显式事务的快照建立时机与可见性，同表并发写入的冲突规则：纯追加互不冲突、改写与任何并发写入冲突，DDL 与维护语句撞上并发事务时的 40001，以及冲突之后的会话状态、回滚与重试。"
+sidebar:
+  order: 66
+---
+
+## 本页范围
+
+本页讲两条或多条连接同时写同一个实例时会发生什么：显式事务从哪条语句开始读一个固定快照、事务里能不能看到别的会话刚提交的写入，两张连接同时写同一张表时谁成功、谁拿到 `40001`，哪些写入类型互不冲突，DDL 与维护语句撞上并发事务时怎么表现，以及冲突之后怎样回滚和重试。
+
+- 事务的基本边界、回滚与失败状态见[事务与回滚](/tutorial/transactions/)与[事务与写入语义](/sql-language/guides/transactions/)。
+- 多会话的设置隔离、未提交写入对其他会话不可见等入门演练见[多会话并发与写入可见性](/tutorial/concurrency-and-sessions/)。
+- 错误码分类与判定见[错误码](/appendixes/errors/)；只读边界见[只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)；维护语句见[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+
+示例在隔离验证实例上执行，挂载可写的 `hyleon` 与只读的 `hyleon_ro` 两个 catalog。多条连接的场景用两条真实的 `psql` 进程：会话 A 在后台运行停在事务里的脚本，会话 B 在等待期间发起写入，最后回到 A 的日志。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；涉及 `-- ERROR:` 的脚本开头加 `\set VERBOSITY sqlstate`，只保留 `ERROR:  <SQLSTATE>`。`pg_sleep` 的等待时长只决定并发窗口，正文不依赖绝对耗时。每个并发脚本在会话 A 的第一个写语句之后用 `\! echo ready > /tmp/hyleon-example/<名字>-ready` 写一个就绪标记，脚本等标记出现后再启动会话 B，不靠固定的等待秒数碰运气。每节的准备块先删除并清理同名旧对象，再建表写入确定的行，可以单独重跑。
+
+## 1. 冲突规则一览
+
+| 场景 | 结果 | 处理 |
+| --- | --- | --- |
+| 两个会话都只追加（`INSERT`、`COPY FROM`）到同一张表 | 都成功，行都落库 | 无需重试 |
+| 一个会话改写（`UPDATE`、`DELETE`、`TRUNCATE`），另一个会话并发写入同一张表 | 改写事务返回 `40001`：在冲突语句处（后到者）或 `COMMIT` 时（改写事务先到但另一事务先提交） | 整事务回滚后重试，重试前重读最新数据 |
+| 追加先开始、改写先提交 | 改写成功，追加事务在 `COMMIT` 时返回 `40001`，但它的行已被这次改写提交一并发布 | 重试前按业务键查一次，避免重复插入 |
+| 两个会话写不同的表 | 都成功 | 无需处理 |
+| 一个会话只读、另一个会话写入 | 读成功，读到的是自己事务快照里的已提交版本 | 需要最新值就提交后再查 |
+| DDL（`ALTER TABLE`、`CREATE INDEX`）与并发写同一张表 | 后到者 `40001` | 重试整个事务 |
+| `OPTIMIZE` 等维护语句与并发事务 | 后到者 `40001` | 等写入会话结束再维护 |
+| 一个事务读自己的写入 | 总能读到自己的未提交修改 | 其他会话要等提交后才看得到 |
+
+- 判断标准是写入类型：只追加的写入不会覆盖已有的行，所以彼此不冲突；改写已有的行要基于当前数据版本，与同一张表上的任何并发写入冲突。
+- 冲突发生时只有后到的一方失败，先到的一方照常提交；失败方需要回滚整个事务后重试。
+- 上表的规则适用于不声明主键的表（含只有 `UNIQUE` 的表）。带 `PRIMARY KEY` 的表上的并发 DML、`TRUNCATE` 与 `OPTIMIZE` 不参与 `40001` 冲突判定：两个会话都成功，按行保留先提交的那次写入；主键表上的并发 DDL 仍然冲突，冲突点在 `COMMIT`。主键表的实测见[主键表写入与并发实测](/sql-language/guides/primary-key-tables-and-concurrency/)。
+
+## 2. 准备示例库
+
+下面的块建立 `analytics` 库与 `public.conflict_demo` 表（两行：`1, 10` 与 `2, 20`）。第 3、4 节共用这张表，后面每节各自建自己的表：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.conflict_demo;
+PURGE TABLE IF EXISTS public.conflict_demo;
+CREATE TABLE public.conflict_demo (id BIGINT, v BIGINT);
+INSERT INTO public.conflict_demo VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `CREATE DATABASE`、`PURGE` 与 `DROP TABLE` 返回服务端真实的 `ok` 结果集（`(0 rows)`），不是伪输出；`CREATE TABLE`、`INSERT 0 2` 是命令标签。
+- 两行数据是后面几节的起点：第 3 节读到 `1, 10` 与 `2, 20`，第 4 节的第一个写入把 `id = 1` 改成 `11`。
+
+## 3. 事务快照：读到的是第一条语句时的已提交版本
+
+显式事务在第一条语句执行时取一个快照，事务里的后续查询都读这个快照，而不是当时最新的提交。会话 A 在事务里先读一次，停在事务里 2 秒；期间会话 B 把 `id = 1` 的值从 `10` 改成 `11` 并提交；A 再读一次，仍是 `10`；A 提交后，新事务才读到 `11`：
+
+```bash
+rm -f /tmp/hyleon-example/snapshot-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/snapshot-a.log 2>&1 <<'SQL' &
+USE analytics;
+BEGIN;
+SELECT id, v FROM analytics.public.conflict_demo ORDER BY id;
+\! echo ready > /tmp/hyleon-example/snapshot-a-ready
+\! sleep 2
+SELECT id, v FROM analytics.public.conflict_demo ORDER BY id;
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/snapshot-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+UPDATE analytics.public.conflict_demo SET v = 11 WHERE id = 1;
+SQL
+wait $A
+cat /tmp/hyleon-example/snapshot-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_demo ORDER BY id;
+SQL
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+SET
+BEGIN
+ id | v
+----+----
+  1 | 10
+  2 | 20
+(2 rows)
+
+ id | v
+----+----
+  1 | 10
+  2 | 20
+(2 rows)
+
+COMMIT
+SET
+ id | v
+----+----
+  1 | 11
+  2 | 20
+(2 rows)
+```
+
+- 输出先给 B 的 `UPDATE`（`SET` 与 `Count` 结果集、`UPDATE 1`），再给 A 的日志：A 的两次查询都看到 `v = 10`，B 的更新在 A 的事务里看不到。
+- A 提交之后，下一个事务（这里的 `psql` 自动提交查询）读到 `v = 11`；未开启事务的单条语句读当时最新的已提交版本。
+- 快照在事务第一条语句执行时取，不是 `BEGIN` 那一刻：`BEGIN` 之后先停住、期间别的会话提交，再执行第一条查询时仍然能看到这次提交；一旦事务里执行过查询或写入，快照就固定下来。
+- 写事务的快照也是一样的：事务里第一次写入时取快照，之后的写与读都基于这个快照，其他会话在这个快照之后的提交都会让本次冲突判定成立，见下一节。
+- 只读事务与读语句从不冲突，也不阻塞写入；它们只是按自己的快照读已提交版本。
+
+## 4. 同一张表两个会话改写：后到者 `40001`
+
+接着上一节的数据（`v = 11` 与 `20`）。会话 A 开事务把 `id = 2` 的值改成 `12`，停在事务里；会话 B 在等待期间对 `id = 1` 执行 `UPDATE`：
+
+```bash
+rm -f /tmp/hyleon-example/conflict-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_demo SET v = 12 WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/conflict-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.conflict_demo SET v = 13 WHERE id = 1;
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_demo ORDER BY id;
+SQL
+```
+
+```text
+SET
+ERROR:  40001
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+ id | v
+----+----
+  1 | 11
+  2 | 12
+(2 rows)
+```
+
+- B 的 `UPDATE` 在语句执行时就被拒绝；会话 B 是自动提交的单条语句，直接得到 `40001`，没有其他副作用，B 想改的值 `13` 没有写入。
+- A 的改写照常提交：`id = 2` 变成 `12`，`id = 1` 仍是 `11`（第 3 节 B 写入的值；A 的快照早于它，但 A 没有改 `id = 1`，不冲突）。
+- 冲突以**表**为范围：同一张表上，另一个会话在本次快照之后的任何写入（包括只追加）都会让改写事务失败；与写入的行是否相同无关。B 改的是 `id = 1`、A 改的是 `id = 2`，照样冲突。
+- 若 B 也是在显式事务里执行这条 `UPDATE`，它同样在语句处得到 `40001`；此后 B 的会话返回 `25P02`，直到 `ROLLBACK`，见第 9 节。
+- 两个会话都改写同一张表时，只有一个能提交，另一个整事务重试。
+
+## 5. 追加与改写并发：先提交者胜，改写事务在 `COMMIT` 时 `40001`
+
+先准备一张表。会话 A 开事务改写 `id = 1`，停在事务里；会话 B 在等待期间追加一行（自动提交）。这次是**追加先提交**：B 成功，A 在 `COMMIT` 时得到 `40001`，整个事务的修改都不落库：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_commit;
+PURGE TABLE IF EXISTS analytics.public.conflict_commit;
+CREATE TABLE analytics.public.conflict_commit (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_commit VALUES (1, 10);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-commit-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-commit-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_commit SET v = 11 WHERE id = 1;
+\! echo ready > /tmp/hyleon-example/conflict-commit-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-commit-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+INSERT INTO analytics.public.conflict_commit VALUES (2, 20);
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-commit-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_commit ORDER BY id;
+SQL
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+ERROR:  40001
+SET
+ id | v
+----+----
+  1 | 10
+  2 | 20
+(2 rows)
+```
+
+- 输出先给 B 的追加（`INSERT 0 1`），再给 A 的日志：A 的 `UPDATE` 与 `pg_sleep` 正常返回，`COMMIT` 时报 `40001`。
+- A 的改写没有生效：`id = 1` 仍是 `10`，只有 B 追加的 `id = 2` 落库。追加写入不必读已有数据，所以它先提交就赢；改写事务在提交时检查发现自己快照之后同一张表有提交，于是整事务失败。
+- 两边都是追加时不会冲突，见下一节；两个会话都改写已有行时，先拿到快照的一方先提交、后提交者在 `COMMIT` 处失败，或者后到者在语句处就失败（第 4 节）。
+- 冲突语句或 `COMMIT` 返回 `40001` 之后，会话的事务状态见第 9 节。
+
+### 5.1 追加先开始、改写先提交：被拒的追加事务仍可能留下它的行
+
+反过来：会话 A 在事务里追加一行并停住，会话 B 在等待期间改写 `id = 1` 并提交。这次是**改写先提交**：B 成功，A 的 `COMMIT` 拿到 `40001`。但 A 追加的行已经落进表里——B 的改写提交把 A 等待写入的追加一并发布了。
+
+```bash
+rm -f /tmp/hyleon-example/conflict-append-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-append-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO analytics.public.conflict_commit VALUES (2, 20);
+\! echo ready > /tmp/hyleon-example/conflict-append-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SELECT id, v FROM analytics.public.conflict_commit ORDER BY id;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-append-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_commit SET v = 11 WHERE id = 1;
+COMMIT;
+SQL
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_commit ORDER BY id;
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-append-a.log
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+SET
+ id | v
+----+----
+  1 | 11
+  2 | 20
+(2 rows)
+
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+ERROR:  40001
+ id | v
+----+----
+  1 | 11
+  2 | 20
+(2 rows)
+```
+
+- 输出先后给出 B 的改写（`UPDATE 1`、`COMMIT`）、紧接着第三个连接的查询（`1 | 11`、`2 | 20`，此时 A 的事务还开着），最后是 A 的日志：`INSERT 0 1` 与 `pg_sleep` 正常返回，`COMMIT` 时报 `40001`，而 `SELECT` 仍看到 `2 | 20`。
+- 第三个连接已经看到第 2 行，此时 A 还没 `COMMIT`；A 随后拿到 `40001`，但这一行没有消失。所以 `40001` 只说明“这次事务没有成为提交者”，**不代表这个事务什么都没留下**——重试前先按业务键查一次（`SELECT` 或唯一约束），避免重复插入。
+- 与第 6 节的纯追加互不冲突不矛盾：只追加彼此不冲突，但追加与改写冲突；冲突处理时把“冲突发生”和“事务有没有留下行”分开判断。
+
+## 6. 两个会话都只追加：互不冲突
+
+只追加的写入不读已有的行，也不改已有的版本，彼此不冲突。先建表；会话 A 在事务里追加一行并停住，会话 B 在等待期间也追加一行，两边都提交：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_append;
+PURGE TABLE IF EXISTS analytics.public.conflict_append;
+CREATE TABLE analytics.public.conflict_append (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_append VALUES (1, 10);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-append-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-append-a.log 2>&1 <<'SQL' &
+USE analytics;
+BEGIN;
+INSERT INTO analytics.public.conflict_append VALUES (2, 20);
+\! echo ready > /tmp/hyleon-example/conflict-append-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-append-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+INSERT INTO analytics.public.conflict_append VALUES (3, 30);
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-append-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_append ORDER BY id;
+SQL
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+ id | v
+----+----
+  1 | 10
+  2 | 20
+  3 | 30
+(3 rows)
+```
+
+- B 的追加先提交，A 的追加在等待后照常 `COMMIT`；三行都在表里，按 `id` 排序可见。
+- `COPY ... FROM` 也是追加写入，和 `INSERT` 一样不互相冲突。
+- 一旦事务里有任何一条改写语句（`UPDATE`、`DELETE`、`TRUNCATE`），整个事务就按改写算，见第 5 节与第 8 节。
+
+## 7. 不同表并发写入互不影响
+
+冲突以表为单位：两个会话写不同的表时，即使同时在事务里也各自成功。先建两张表；会话 A 改写 `public.conflict_a`，会话 B 改写 `public.conflict_b`，两边都提交：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_a;
+PURGE TABLE IF EXISTS analytics.public.conflict_a;
+DROP TABLE IF EXISTS analytics.public.conflict_b;
+PURGE TABLE IF EXISTS analytics.public.conflict_b;
+CREATE TABLE analytics.public.conflict_a (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_a VALUES (1, 10);
+CREATE TABLE analytics.public.conflict_b (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_b VALUES (1, 100);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-ab-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-ab-a.log 2>&1 <<'SQL' &
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_a SET v = 11 WHERE id = 1;
+\! echo ready > /tmp/hyleon-example/conflict-ab-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-ab-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_b SET v = 200 WHERE id = 1;
+COMMIT;
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-ab-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT 'a' AS tbl, id, v FROM analytics.public.conflict_a
+UNION ALL
+SELECT 'b', id, v FROM analytics.public.conflict_b
+ORDER BY tbl, id;
+SQL
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+ tbl | id |  v
+-----+----+-----
+ a   |  1 |  11
+ b   |  1 | 200
+(2 rows)
+```
+
+- B 先提交，A 随后也提交：两张表各自的改写都生效，没有 `40001`。
+- 一个事务写多张表时，每一张表各自按本节规则与别的会话比对；只要其中一张表冲突，整个事务按冲突处理，所有表一起回滚后重试。
+- 同表跨 schema 也是同一张表以限定名区分：`analytics.public.conflict_a` 与 `analytics.public.conflict_b` 是两张表；只要限定名相同就是同一张表。
+
+## 8. DDL 与维护语句撞上并发事务
+
+`ALTER TABLE`、`CREATE INDEX`、`OPTIMIZE` 这类语句也按表记录修改，与其他会话对同一张表的并发写入互斥。先建表；会话 A 开改写事务时，会话 B 执行 `ALTER TABLE ... ADD COLUMN`，B 在语句处得到 `40001`：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_ddl;
+PURGE TABLE IF EXISTS analytics.public.conflict_ddl;
+CREATE TABLE analytics.public.conflict_ddl (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_ddl VALUES (1, 10);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-ddl-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-ddl-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_ddl SET v = 11 WHERE id = 1;
+\! echo ready > /tmp/hyleon-example/conflict-ddl-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-ddl-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE analytics.public.conflict_ddl ADD COLUMN w BIGINT DEFAULT 0;
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-ddl-a.log
+```
+
+```text
+SET
+ERROR:  40001
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+```
+
+- `ALTER TABLE` 在语句处得到 `40001`，A 的改写照常提交；列没有加上。
+- 对**另一张表**的 DDL（例如 `CREATE TABLE` 新表、改别的表）与 A 的事务不冲突，各自成功。
+- `CREATE INDEX` 与 `OPTIMIZE` 在同样位置（A 开改写事务时）得到 `40001`：两者都要在表的数据版本上记录修改。`ANALYZE TABLE` 只读当前版本写统计摘要，与并发事务不冲突。
+- `DELETE` 是改写：会话 A 在事务里 `DELETE` 一行、会话 B 在等待期间 `UPDATE` 同一张表，B 的 `UPDATE` 得到 `40001`：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_del;
+PURGE TABLE IF EXISTS analytics.public.conflict_del;
+CREATE TABLE analytics.public.conflict_del (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_del VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-del-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-del-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+DELETE FROM analytics.public.conflict_del WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/conflict-del-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-del-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.conflict_del SET v = 99 WHERE id = 1;
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-del-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_del ORDER BY id;
+SQL
+```
+
+```text
+SET
+ERROR:  40001
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+ id | v
+----+----
+  1 | 10
+(1 row)
+```
+
+- `TRUNCATE` 也是改写：A 在事务里 `TRUNCATE`，B 的并发 `UPDATE` 得到 `40001`，A 提交后表为空。
+- `UPDATE` 没有匹配到任何行（`UPDATE 0`）也算改写：它照样取了表的写记录，与并发写入冲突。
+- 两个会话同时对同一个对象做 DDL（例如都 `ALTER TABLE ... ADD COLUMN`）时，也是后到者 `40001`；`CREATE TABLE` 同名冲突落 `42P07`，见[错误码](/appendixes/errors/)。
+
+## 9. 冲突之后：会话状态、回滚与重试
+
+### 9.1 语句处的冲突：会话可继续，重试即可
+
+先建表。会话 B 自动提交的 `UPDATE` 在语句处拿到 `40001` 后，会话照常可用。等 A 提交完毕，再执行同样的 `UPDATE` 就成功：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_retry;
+PURGE TABLE IF EXISTS analytics.public.conflict_retry;
+CREATE TABLE analytics.public.conflict_retry (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_retry VALUES (1, 10);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-retry-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-retry-a.log 2>&1 <<'SQL' &
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_retry SET v = 11 WHERE id = 1;
+\! echo ready > /tmp/hyleon-example/conflict-retry-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-retry-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.conflict_retry SET v = 12 WHERE id = 1;
+SQL
+wait $A
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+UPDATE analytics.public.conflict_retry SET v = 12 WHERE id = 1;
+SQL
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_retry ORDER BY id;
+SQL
+cat /tmp/hyleon-example/conflict-retry-a.log
+```
+
+```text
+SET
+ERROR:  40001
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+SET
+ id | v
+----+----
+  1 | 12
+(1 row)
+
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+```
+
+- B 的第一次 `UPDATE` 报 `40001`，A 提交后 B 再执行同一条语句成功，最后 `v = 12`。
+- 重试前先读一次最新数据（这里直接重试 `UPDATE` 也可以），确认这次要改的值仍然符合预期；按整事务重试，不要只重试失败的那条语句。
+- 如果 B 在显式事务里执行 `UPDATE` 得到 `40001`，它后续的语句会报 `25P02`；先 `ROLLBACK` 结束失败事务，再开新事务重试整个业务。
+
+### 9.2 `COMMIT` 处的冲突：提交失败，事务结束
+
+先建表。会话 A 的改写事务在 `COMMIT` 时拿到 `40001`：提交没有发生，A 的修改全部丢弃，事务也结束了。A 接着查询照常返回（读到的是 B 提交后的数据），再 `ROLLBACK` 只会得到 `25P01` 警告：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_commit_state;
+PURGE TABLE IF EXISTS analytics.public.conflict_commit_state;
+CREATE TABLE analytics.public.conflict_commit_state (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_commit_state VALUES (1, 10);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-state-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-state-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_commit_state SET v = 11 WHERE id = 1;
+\! echo ready > /tmp/hyleon-example/conflict-state-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SELECT id, v FROM analytics.public.conflict_commit_state ORDER BY id;
+ROLLBACK;
+SELECT 1 AS after_rollback;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-state-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+INSERT INTO analytics.public.conflict_commit_state VALUES (2, 20);
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-state-a.log
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+ERROR:  40001
+ id | v
+----+----
+  1 | 10
+  2 | 20
+(2 rows)
+
+WARNING:  25P01
+ROLLBACK
+ after_rollback
+----------------
+              1
+(1 row)
+```
+
+- `COMMIT` 返回 `40001` 后事务已经结束（提交失败等同于回滚）；下一条 `SELECT` 正常执行，读到 B 写入后的两行，没有 `25P02`。
+- 再执行 `ROLLBACK` 是多余的：没有活动事务时它只回报 `WARNING:  25P01` 并打印 `ROLLBACK`，不影响后续语句。
+- 重试时重新 `BEGIN` 并重放整个事务；重放前重新读一次数据，因为 B 的写入可能已经改变了行的值。
+
+## 10. 错误分支与 SQLSTATE
+
+| 场景 | SQLSTATE | 说明 |
+| --- | --- | --- |
+| 同一张表上改写与并发写入冲突（后到者） | `40001` | 在冲突语句处返回；显式事务随后 `25P02` 直到 `ROLLBACK` |
+| 改写事务先到、追加先提交，改写事务 `COMMIT` 时冲突 | `40001` | 提交不生效，事务结束，修改全部丢弃 |
+| 追加先开始、改写先提交，追加事务 `COMMIT` 时冲突 | `40001` | 追加的行已被改写提交一并发布，表里仍在；重试前先按业务键查询 |
+| 冲突后失败事务里继续执行语句 | `25P02` | 先 `ROLLBACK`，再重试整个事务 |
+| 事务已经结束时执行 `ROLLBACK` | `25P01`（警告） | 无害，只打印 `ROLLBACK` |
+| 两个会话并发 `CREATE TABLE` 同名对象 | `42P07` | 名称冲突，与写冲突无关；改用别的对象名 |
+| 只读 catalog 上写入 | `25006` | 与并发无关，换可写 catalog |
+| 事务里执行数据库级 DDL 或维护语句 | `0A000` | 与并发无关，移到自动提交下执行 |
+
+- `40001` 是**瞬时**错误：回滚整个事务，稍后重试；不要只重试失败的那条语句，也不要在冲突后继续发语句。
+- `40001` 与 `25P02` 不同：前者是并发冲突本身，后者是事务已经失败、只接受 `ROLLBACK` 的状态。
+- 错误消息文本里的 `retry the transaction` 只是提示，客户端按 SQLSTATE 分支，不要匹配消息文本。
+
+## 11. 限制与注意
+
+- 冲突判定以表为单位、以事务快照为基准：另一个会话在本次快照之后的任何写入都算冲突，不管写的是哪一行，也不管是追加还是改写。
+- 以上规则针对不声明主键的表。带 `PRIMARY KEY` 的表上的并发 DML、`TRUNCATE` 与 `OPTIMIZE` 不参与 `40001` 冲突判定（两个会话都成功，按行保留先提交的写入），只有 DDL 仍在 `COMMIT` 处冲突；实测见[主键表写入与并发实测](/sql-language/guides/primary-key-tables-and-concurrency/)。
+- 只追加的并发写互不冲突，也没有唯一性检查；需要唯一性时用唯一约束或 `ON CONFLICT`，见[约束与唯一性](/tutorial/constraints-and-uniqueness/)。
+- 没有“锁表”“等待释放”的语义：第二条会话的写入立即失败返回 `40001`，不会排队等待第一个事务结束。
+- 长事务会留下旧快照，其他会话的写入不会因此被卡住，但长事务提交时更容易撞上 `40001`；尽量缩短事务窗口，把只读查询放到事务外。
+- 显式事务看到一个固定快照：事务里读不到别的会话在快照之后提交的行。需要最新值时结束当前事务，或开新事务再查。
+- `40001` 不代表事务什么都没留下：追加先开始、改写先提交时，追加的行会被改写提交一并发布（第 5.1 节）；重试前先按业务键查一次，避免重复插入。
+- 并发场景的重试循环要设上限并做退避；连续 `40001` 通常说明多个会话在热点表上争抢，先在业务层错开写入或缩短事务。
+- DDL 与维护语句同样参与冲突判定，见第 8 节；批量维护安排在写入低峰。
+
+## 12. 相关
+
+- [事务与回滚](/tutorial/transactions/)：显式事务边界、回滚与失败事务。
+- [多会话并发与写入可见性](/tutorial/concurrency-and-sessions/)：多会话的入门演练与设置隔离。
+- [主键表写入与并发实测](/sql-language/guides/primary-key-tables-and-concurrency/)：带主键的表在并发写入下不参与 `40001` 冲突判定、按行先提交者生效，以及锁语法与无锁替代写法。
+- [事务与写入语义](/sql-language/guides/transactions/)：提交粒度、跨表事务、版本与回滚。
+- [数据写入与片段缓存](/internals/writes-and-fragments/)：写入到版本推进的内部视角。
+- [数据维护完整指南](/sql-language/guides/data-maintenance/)：`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`。
+- [错误码](/appendixes/errors/)：`40001`、`25P02`、`25P01` 的分类与处理。

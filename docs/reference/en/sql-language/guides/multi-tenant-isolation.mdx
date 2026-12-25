@@ -1,0 +1,667 @@
+---
+title: Multi-tenant isolation design guide
+description: "Three ways to isolate tenant data in one instance: schema per tenant in a shared catalog, one catalog per tenant, and read-only catalogs; measured isolation boundaries, naming collisions, cross-catalog access, search_path routing, tenant catalog lifecycle and error branches."
+sidebar:
+  order: 61
+---
+
+## Scope
+
+Hyleon's access control is a single authenticated account configured at deployment time; there is no `GRANT`, no roles and no row-level security. To isolate data for several tenants in one instance, only three boundaries exist: **catalogs** (catalog-level isolation: objects in one catalog are invisible from another), **schemas** (a shared catalog split into one schema per tenant) and **read-only catalogs** (a read-only copy for reporting or downstream consumers). This page walks through those three paths with measured output: how to build each layout, what the isolation actually covers, how cross-tenant access is written, which naming traps exist, and how a tenant catalog is dropped and restored.
+
+- Full operations for creating databases, locations, read-only registration and drop/restore are in [Database operations guide](/en/sql-language/guides/databases/); schema creation, qualified names and search_path resolution are in [Schemas and objects guide](/en/sql-language/guides/schemas-and-objects/).
+- The full boundaries of read-only transactions, sessions and catalogs are in [Read-only mode, read-only sessions and read-only boundaries guide](/en/sql-language/guides/read-only-operations/); storage locations and lifecycle are in [Storage and lifecycle](/en/administration/storage-and-lifecycle/).
+- Connection pooling and per-tenant routing parameters are in [Connection pooling](/en/clients/connection-pooling/); the complete SQLSTATE table is in [Error codes](/en/appendixes/errors/); capability levels are in [Capability matrix](/en/appendixes/capability-matrix/).
+
+The examples run on a local isolated instance that mounts a writable `hyleon` catalog and a read-only `hyleon_ro` catalog, with `default_storage_location` pointing at the example directory `/tmp/hyleon-example/local/defaults`. Output is captured with `psql -X -P pager=off` and stripped of trailing whitespace; error blocks run `\set VERBOSITY sqlstate` first and keep only `ERROR:  <SQLSTATE>`; paths are recorded as example paths and change with the instance.
+
+## 1. Where the isolation boundaries come from
+
+First see what can be used for isolation before choosing a layout:
+
+| Boundary | What it isolates | What it gives you | What it does not |
+| --- | --- | --- | --- |
+| catalog (database) | Objects live in separate name spaces per catalog; objects are visible only inside their own catalog, and can be read across catalogs by qualified name | `CREATE DATABASE ... LOCATION` for an independent location; read-only declaration; drop and restore | You cannot limit a session to one catalog: the single account has access to every mounted catalog |
+| schema | A shared catalog split into one schema per tenant | Creating schemas, routing to a tenant schema with `search_path` | Cross-schema references are always allowed; no schema-level privileges |
+| read-only catalog | A catalog declared read-only or attached read-only | Reads work; DDL, DML and maintenance return `25006` | No per-table or per-row read-only; read-only is a catalog-wide declaration |
+
+- **No account-level isolation**: an instance has one authenticated account (here `hyleon`), and `current_user` reports it on every session; neither `GRANT` nor `SET ROLE` exists. Multi-tenant isolation can only sit on the catalog or schema layer.
+- **Read-only is a declaration, not a grant**: `ownership = "read-only"` is a property of the catalog in the deployment configuration. `CREATE DATABASE` takes a location and cannot declare read-only; declare it in the configuration file or with `ATTACH ... (LANCE_READ_ONLY true)`.
+- **Cross-catalog access is not blocked**: as long as a session can see a catalog it can read it as `<catalog>.<schema>.<table>`. Isolation rests on naming conventions, read-only declarations and connection routing, not on accounts.
+
+## 2. Comparing the three layouts
+
+| Layout | How it is built | Where it fits | Cost and boundary |
+| --- | --- | --- | --- |
+| Shared catalog, schema per tenant | One schema per tenant inside a single `analytics` catalog | Many tenants, small data, cross-tenant analysis needed | Cross-schema references work without any guard; no privilege separation |
+| One catalog per tenant | `CREATE DATABASE tenant_alpha LOCATION ...` | Physical separation per tenant, separate backups, read-only distribution | Each catalog keeps its own location and lifecycle; cross-catalog queries need fully qualified names |
+| One read-only catalog per tenant | A read-only attach of a tenant catalog or tenant directory | Reporting, downstream sync, read-only replicas | Read-only is catalog-wide; every write is refused with `25006` |
+
+- Three questions settle the choice: do tenants need physical separation (`LOCATION`)? Is there a per-tenant read-only consumer? Is there cross-tenant querying to do?
+- The shared-catalog-with-schemas boundary is the softest: a bare table name under one `search_path` hits the first schema that has a table with that name, so tenants are only told apart by schema name — writing the wrong schema silently reads another tenant's table instead of raising.
+- The catalog-per-tenant boundary is the hardest: the default `search_path` refers only to schemas of the current catalog, `USE` selects the catalog, and cross-catalog reads must spell out the qualified name.
+
+## 3. Setting up the examples
+
+Both layouts share one example catalog and the two tenants. Rebuild `analytics`, add two tenant schemas `tenant_alpha` and `tenant_beta` beside its `public` schema, create one `events` table in each and insert two rows. The whole block can be rerun:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS tenant_alpha;
+CREATE SCHEMA IF NOT EXISTS tenant_beta;
+CREATE TABLE tenant_alpha.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+CREATE TABLE tenant_beta.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO tenant_alpha.events VALUES (1, 'login', 9.5), (2, 'logout', 0.4);
+INSERT INTO tenant_beta.events VALUES (1, 'login', 20.0), (2, 'purchase', 1240.0);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `DROP DATABASE IF EXISTS`, `PURGE DATABASE IF EXISTS` and `CREATE DATABASE` return the `ok` result set; `CREATE SCHEMA` and `CREATE TABLE` are command tags; `INSERT ... VALUES` returns the `Count` result table followed by `INSERT 0 2`.
+- Both tenant tables share the name `events` in different schemas (`tenant_alpha.events` and `tenant_beta.events`); layout A below uses them.
+
+## 4. Layout A: a shared catalog with a schema per tenant
+
+Look at how this layout appears in the system catalogs and `SHOW`. Both tenant tables live in the same `analytics` catalog and `table_schema` tells the tenant apart:
+
+```sql
+USE analytics;
+SELECT table_catalog, table_schema, table_name
+FROM information_schema.tables
+WHERE table_schema IN ('tenant_alpha', 'tenant_beta')
+ORDER BY table_schema, table_name;
+```
+
+```text
+SET
+ table_catalog | table_schema | table_name
+---------------+--------------+------------
+ analytics     | tenant_alpha | events
+ analytics     | tenant_beta  | events
+(2 rows)
+```
+
+- Both rows carry `table_catalog = 'analytics'`; tenant ownership lives only in the `table_schema` column, with no hidden tenant field.
+- For a cross-tenant query, spell out each schema and `UNION ALL`; `ORDER BY` on tenant and id fixes the row order:
+
+```sql
+USE analytics;
+SELECT 'tenant_alpha' AS tenant, id, kind, amount FROM tenant_alpha.events
+UNION ALL
+SELECT 'tenant_beta', id, kind, amount FROM tenant_beta.events
+ORDER BY tenant, id;
+```
+
+```text
+SET
+    tenant    | id |   kind   | amount
+--------------+----+----------+--------
+ tenant_alpha |  1 | login    |    9.5
+ tenant_alpha |  2 | logout   |    0.4
+ tenant_beta  |  1 | login    |     20
+ tenant_beta  |  2 | purchase |   1240
+(4 rows)
+```
+
+- Queries across schemas in one catalog are no different from ordinary queries; schema isolation is a naming convention and blocks nothing.
+
+### 4.1 Routing to a tenant schema with search_path
+
+A session-level `SET search_path` switches tenant context: after switching to `tenant_alpha`, `current_schema()` returns the tenant schema and `SHOW TABLES` and bare table names follow it:
+
+```sql
+USE analytics;
+SET search_path = 'tenant_alpha';
+SHOW search_path;
+SELECT current_schema() AS schema;
+SELECT id, kind FROM events ORDER BY id;
+```
+
+```text
+SET
+SET
+      search_path
+------------------------
+ analytics.tenant_alpha
+(1 row)
+
+    schema
+--------------
+ tenant_alpha
+(1 row)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `search_path` prints as `<current catalog>.<schema>` (here `analytics.tenant_alpha`), showing that the setting is bound to the current catalog.
+- In the same session, switching `search_path` to the other tenant schema makes the bare name `events` read `tenant_beta`'s table with no change to the SQL:
+
+```sql
+USE analytics;
+SET search_path = 'tenant_beta';
+SELECT id, kind FROM events ORDER BY id;
+```
+
+```text
+SET
+SET
+ id |   kind
+----+----------
+  1 | login
+  2 | purchase
+(2 rows)
+```
+
+- `SET search_path` lasts only for the current connection: a new connection sees the default. Switching to another catalog with `USE` and back leaves `search_path` at `<catalog>.public`:
+
+```sql
+USE hyleon;
+USE analytics;
+SHOW search_path;
+```
+
+```text
+SET
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+```
+
+- **Routing belongs to the connection**: before a pooled connection is handed to another request, run `RESET search_path` or `SET` again per request; otherwise the next request reads the previous tenant's schema.
+- `search_path` cannot be set globally: `SET GLOBAL search_path` returns `42P01` (the message says the option cannot be set globally). Ordinary settings such as `threads` can be set globally: `SET GLOBAL threads = 4` returns `SET` and `RESET` restores it:
+
+```sql
+\set VERBOSITY sqlstate
+SET GLOBAL search_path = 'analytics.tenant_alpha';
+```
+
+```text
+ERROR:  42P01
+```
+```sql
+SET GLOBAL threads = 4;
+SHOW threads;
+RESET threads;
+```
+
+```text
+SET
+ threads
+---------
+       4
+(1 row)
+
+RESET
+```
+
+## 5. Layout B: one catalog per tenant
+
+With one catalog per tenant, a tenant is one row in `pg_database`. Drop stale tenant catalogs and create two catalogs with explicit `LOCATION`:
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS tenant_alpha;
+PURGE DATABASE IF EXISTS tenant_alpha;
+DROP DATABASE IF EXISTS tenant_beta;
+PURGE DATABASE IF EXISTS tenant_beta;
+CREATE DATABASE tenant_alpha LOCATION '/tmp/hyleon-example/tenant-alpha';
+CREATE DATABASE tenant_beta LOCATION '/tmp/hyleon-example/tenant-beta';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- Each `CREATE DATABASE` returns the single-row `ok` result set; `DROP` and `PURGE` do too.
+- `LOCATION` should be an absolute path. A relative path is accepted and resolved against the server process working directory (measured to return `ok`), which breaks as soon as the working directory or process changes; the examples always use absolute paths.
+
+Each tenant catalog creates its own `public.events` and inserts rows. `USE` switches the current catalog and the table is created in that catalog:
+
+```sql
+USE tenant_alpha;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 9.5), (2, 'logout', 0.4);
+SELECT * FROM public.events ORDER BY id;
+USE tenant_beta;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 20.0), (2, 'purchase', 1240.0);
+SELECT * FROM public.events ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |    9.5
+  2 | logout |    0.4
+(2 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |   kind   | amount
+----+----------+--------
+  1 | login    |     20
+  2 | purchase |   1240
+(2 rows)
+```
+
+- Both catalogs have a `public.events` with different contents; `USE` picks the catalog and they do not affect each other.
+- `USE` returns the `SET` tag; `INSERT ... VALUES` returns `Count` and `INSERT 0 2`; a `SELECT` after each switch confirms the rows read back from the right tenant.
+
+### 5.1 Tenant catalogs in pg_database
+
+One row per tenant: `location` is the location given at creation, `storage` and `ownership` record the location class and declaration:
+
+```sql
+USE hyleon;
+SELECT datname, state, location, storage, ownership
+FROM pg_catalog.pg_database
+WHERE datname IN ('tenant_alpha', 'tenant_beta')
+ORDER BY datname;
+```
+
+```text
+SET
+   datname    | state |            location             | storage | ownership
+--------------+-------+---------------------------------+---------+-----------
+ tenant_alpha | live  | /tmp/hyleon-example/tenant-alpha | local   | managed
+ tenant_beta  | live  | /tmp/hyleon-example/tenant-beta  | local   | managed
+(2 rows)
+```
+
+- A catalog created with `CREATE DATABASE ... LOCATION` has `storage = local` and `ownership = managed`; `ownership` has three values, `managed`, `read-write` and `read-only`, and defaults to `managed`.
+- This query is the entry point for the tenant catalog inventory: use `pg_catalog.pg_database` to check how many tenant catalogs exist, where they are and whether they are read-only.
+
+### 5.2 Default location without LOCATION
+
+When `LOCATION` is omitted, the catalog lands under `default_storage_location` in a subdirectory of the same name. Read the default storage location and create a catalog without one:
+
+```sql
+USE hyleon;
+SHOW hyleon_default_storage_location;
+DROP DATABASE IF EXISTS tenant_gamma;
+PURGE DATABASE IF EXISTS tenant_gamma;
+CREATE DATABASE tenant_gamma;
+SELECT datname, location FROM pg_catalog.pg_database WHERE datname = 'tenant_gamma';
+```
+
+```text
+SET
+  hyleon_default_storage_location
+-----------------------------------
+ /tmp/hyleon-example/local/defaults
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname    |                    location
+--------------+------------------------------------------------
+ tenant_gamma | /tmp/hyleon-example/local/defaults/tenant_gamma
+(1 row)
+```
+
+- `hyleon_default_storage_location` shows the current value of `default_storage_location` (here `/tmp/hyleon-example/local/defaults`; check it against your deployment).
+- `CREATE DATABASE tenant_gamma` without `LOCATION` is created at `<default storage location>/tenant_gamma` and the `location` column is that composed path; the value is derived from the configuration rather than hard-coded.
+- Use an explicit `LOCATION` to place a tenant on another disk or object store; rely on the default location to keep all tenants in one place.
+
+### 5.3 Catalog name versus schema name
+
+A tenant schema named like a catalog collides. Create a schema in `analytics` with the same name as the `tenant_alpha` catalog and `tenant_alpha.events` becomes an ambiguous reference; creating the table returns `42804`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE SCHEMA IF NOT EXISTS tenant_alpha;
+CREATE TABLE tenant_alpha.events (id BIGINT);
+```
+
+```text
+SET
+CREATE SCHEMA
+ERROR:  42804
+```
+
+- Rule: never name a schema like any catalog (including another tenant's catalog); the ambiguous two-part reference returns `42804`. This collision only appears once another catalog is also called `tenant_alpha`, which section 5 creates first, so run the page top to bottom.
+
+## 6. Cross-tenant access
+
+With one catalog per tenant the default `search_path` only covers the current catalog. Cross-catalog reads must spell out `<catalog>.<schema>.<table>`, and combined queries do too:
+
+```sql
+SELECT 'tenant_alpha' AS tenant, id, kind, amount
+FROM tenant_alpha.public.events
+UNION ALL
+SELECT 'tenant_beta', id, kind, amount
+FROM tenant_beta.public.events
+ORDER BY tenant, id;
+```
+
+```text
+    tenant    | id |   kind   | amount
+--------------+----+----------+--------
+ tenant_alpha |  1 | login    |    9.5
+ tenant_alpha |  2 | logout   |    0.4
+ tenant_beta  |  1 | login    |     20
+ tenant_beta  |  2 | purchase |   1240
+(4 rows)
+```
+
+- The current catalog is `hyleon`, and the query still reads from `tenant_alpha` and `tenant_beta`: **cross-catalog reads are not blocked**, which is why isolation relies on deployment routing rather than privileges.
+- Cross-catalog writes are equally possible: you can write tables or create objects in any visible tenant catalog unless it is declared read-only.
+- A reference to a missing catalog or table returns `42P01`, the same code as any other missing object:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT * FROM tenant_gamma.public.events;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+## 7. Read-only tenants
+
+### 7.1 Read-only catalogs declared in deployment
+
+`[[catalog]] ownership = "read-only"` in the configuration file declares a whole catalog read-only; the example instance mounts `hyleon_ro` this way. Read behaviour and boundaries are in [Read-only mode, read-only sessions and read-only boundaries guide](/en/sql-language/guides/read-only-operations/); this page only checks how it looks in `SHOW DATABASES` and `pg_database`:
+
+```sql
+SHOW DATABASES;
+```
+
+```text
+     name     | state |                    location
+--------------+-------+------------------------------------------------
+ hyleon        | live  | /tmp/hyleon-example/local/lake
+ hyleon_ro     | live  | /tmp/hyleon-example/local/lake-ro
+ analytics    | live  | /tmp/hyleon-example/analytics
+ system       | live  |
+ tenant_alpha | live  | /tmp/hyleon-example/tenant-alpha
+ tenant_beta  | live  | /tmp/hyleon-example/tenant-beta
+ tenant_gamma | live  | /tmp/hyleon-example/local/defaults/tenant_gamma
+(7 rows)
+```
+
+- `hyleon_ro` appears in `SHOW DATABASES` with `state = live` and its read-only location; in `pg_database` its `ownership` column is `read-only` (same columns as section 5.1).
+- The read-only declaration lives in the deployment configuration; a runtime `CREATE DATABASE` cannot create a read-only catalog.
+
+### 7.2 Read-only attach of a tenant directory
+
+When a tenant directory already exists, attach it read-only as another catalog for reporting or downstream consumers. `ATTACH ... (TYPE LANCE, LANCE_READ_ONLY true)` returns the `Success` result set, and its `pg_database` row has empty `location`, `storage` and `ownership`:
+
+```sql
+USE hyleon;
+ATTACH '/tmp/hyleon-example/tenant-alpha' AS tenant_alpha_ro
+  (TYPE LANCE, LANCE_READ_ONLY true);
+SELECT datname, state, location, storage, ownership
+FROM pg_catalog.pg_database
+WHERE datname IN ('tenant_alpha', 'tenant_alpha_ro')
+ORDER BY datname;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+     datname     | state |            location             | storage | ownership
+-----------------+-------+---------------------------------+---------+-----------
+ tenant_alpha    | live  | /tmp/hyleon-example/tenant-alpha | local   | managed
+ tenant_alpha_ro | live  |                                 |         |
+(2 rows)
+```
+
+- Reads still work:
+
+```sql
+USE tenant_alpha_ro;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- Writes are refused with `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE tenant_alpha_ro;
+CREATE TABLE public.events (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- A read-only attach is a **catalog-wide** declaration: creating tables, writing, `CREATE INDEX` and maintenance all return `25006`, while reads pass.
+- The `pg_database` row of a read-only attach has an empty `location`: the original location is in the `ATTACH` statement, so do not treat the empty column as a lost location.
+- Do not attach the same tenant directory read-only while another instance or writable catalog is writing to it; build read-only replicas through a separate sync or backup flow.
+
+## 8. Tenant catalog lifecycle
+
+Retiring a tenant uses `DROP DATABASE`: objects become invisible by name while records and data remain, and `RESTORE DATABASE` brings them back. After the drop the row in `pg_database` is invisible too:
+
+```sql
+USE hyleon;
+DROP DATABASE tenant_beta;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'tenant_beta';
+RESTORE DATABASE tenant_beta;
+SELECT datname, state, location FROM pg_catalog.pg_database WHERE datname = 'tenant_beta';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname   | state |            location
+-------------+-------+--------------------------------
+ tenant_beta | live  | /tmp/hyleon-example/tenant-beta
+(1 row)
+```
+
+- `DROP DATABASE` and `RESTORE DATABASE` return the `ok` result set; after the drop no row is found, and after the restore `state = live` with the same `location` as before.
+- Use `PURGE DATABASE` to physically clean tenant data; it is the only irreversible action, so back up the tenant directory and the metadata store first.
+- Dropping, restoring and purging tenant catalogs also run only under autocommit, never inside an explicit transaction.
+
+## 9. Error branches and SQLSTATE
+
+| Operation | SQLSTATE | Reason | Handling |
+| --- | --- | --- | --- |
+| Creating an existing tenant catalog `CREATE DATABASE tenant_alpha` | `42P07` | A catalog with that name exists | `DROP` first, or check `pg_database` before creating |
+| `USE no_such_catalog` | `42P01` | The target catalog does not exist | Check `SHOW DATABASES` or `pg_database`; do not guess from the message text |
+| Reading `tenant_gamma.public.events` | `42P01` | The catalog exists but the table does not (or the catalog is wrong) | Check objects with `SHOW TABLES FROM` |
+| Schema name matching a catalog name | `42804` | Ambiguous two-part reference | Keep schema names away from every catalog name |
+| Creating a table or writing on a read-only catalog | `25006` | Read-only is a catalog declaration | Switch to a writable catalog; do not retry |
+| `SET GLOBAL search_path = ...` | `42P01` | `search_path` cannot be set globally | `SET` on each connection, or `RESET` before returning to the pool |
+
+Creating a duplicate catalog, measured:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE DATABASE tenant_alpha;
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+`USE` on a missing catalog, measured:
+
+```sql
+\set VERBOSITY sqlstate
+USE no_such_catalog;
+```
+
+```text
+ERROR:  42P01
+```
+
+## 10. Connection pooling and tenant routing
+
+- An instance has a single account; tenant routing relies on **connection-level state** or **fully qualified names**. Connection parameters, `SET search_path` and `USE <tenant_catalog>` are all connection-level and cannot be global.
+- In a catalog-per-tenant deployment, pin connections per tenant in the pool (or run `USE` per request); never return a connection carrying tenant state to a shared pool.
+- In the shared-catalog-with-schemas deployment, run `SET search_path = '<tenant_schema>'` on every request and `RESET search_path` before returning the connection; see [Connection pooling](/en/clients/connection-pooling/) for pool and `DISCARD ALL` behaviour.
+- Give read-only consumers a read-only catalog or a read-only attach, never a writable connection; every boundary beyond read-only is a convention.
+
+## 11. Limits and deployment checks
+
+- There is no `GRANT`, roles, `SET ROLE`, row-level security or schema-level privilege: any account that can connect sees every mounted catalog.
+- Read-only is a catalog property, not a user property; writes on a read-only catalog all return `25006`, reads are unrestricted.
+- `pg_database` has one row per tenant; `location` is the creation location and is populated only for catalogs created with `LOCATION` (or the default location); read-only attach rows have an empty `location`.
+- Tenant naming, locations and read-only declarations are deployment-time decisions. A read-only declaration cannot be changed at runtime; changing a location means drop and recreate, then moving data with `COPY FROM DATABASE` or export/import.
+- In a shared-metadata-store deployment several instances share one metadata store and concurrent DDL conflicts are retried on `40001`; see [Architecture overview](/en/internals/architecture/) and [Backup and restore](/en/administration/backup-and-restore/) for deployment shapes and backups.
+
+## 12. Checklist
+
+| Item | Check |
+| --- | --- |
+| Layout | Shared catalog + schema, catalog per tenant or read-only replica — pick one and record it |
+| Naming | Tenant schema names never match a catalog name; tenant catalog names are unique |
+| Location | Tenant catalog `location` points at the agreed place, or the default storage location is used on purpose |
+| Routing | Every connection runs `USE` or `SET search_path` explicitly and `RESET`s before returning to the pool |
+| Read-only | Downstream consumers use only read-only catalogs or read-only attaches; a `25006` on write is not retried |
+| Lifecycle | Tenant retirement goes through `DROP` and confirms restorability; `PURGE` runs only after a backup |
+| Verification | The count, locations and `ownership` in `SHOW DATABASES` and `pg_catalog.pg_database` match expectations |
+
+## 13. Cleanup
+
+The examples create the `analytics` catalog, three tenant catalogs and the directories for the first two. Drop the catalogs first and remove the directories afterwards; delete only the example directories and leave other data under `/tmp/hyleon-example/` alone:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS tenant_alpha;
+PURGE DATABASE IF EXISTS tenant_alpha;
+DROP DATABASE IF EXISTS tenant_beta;
+PURGE DATABASE IF EXISTS tenant_beta;
+DROP DATABASE IF EXISTS tenant_gamma;
+PURGE DATABASE IF EXISTS tenant_gamma;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```bash
+rm -rf /tmp/hyleon-example/local /tmp/hyleon-example/analytics /tmp/hyleon-example/tenant-alpha /tmp/hyleon-example/tenant-beta
+```
+
+- Confirm no instance is still reading those directories before cleanup; the example read-only attach `tenant_alpha_ro` disappears when the instance exits.
+
+## Related
+
+- [Database operations guide](/en/sql-language/guides/databases/)
+- [Schemas and objects guide](/en/sql-language/guides/schemas-and-objects/)
+- [Read-only mode, read-only sessions and read-only boundaries guide](/en/sql-language/guides/read-only-operations/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [Connection pooling](/en/clients/connection-pooling/)
+- [Error codes](/en/appendixes/errors/)
+- [Capability matrix](/en/appendixes/capability-matrix/)

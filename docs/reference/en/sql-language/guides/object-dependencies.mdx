@@ -1,0 +1,780 @@
+---
+title: Object dependencies and drop ordering guide
+description: How views, sequences and schema subtrees reference each other, what a view does after its base table is gone, the order for DROP, RESTORE and PURGE, dependency-check queries and measured error branches.
+sidebar:
+  order: 29
+---
+
+## Scope
+
+This page covers "who references whom": which dependencies Hyleon records, which relations you can only check by query, whether a view still reads after its base table is dropped, how views and sequences behave across `RESTORE` and `PURGE`, where the subtree boundary of a schema drop lies, how cross-schema views and view chains are cleaned up together, and the measured error branches for each step.
+
+View creation, replacement and definition inspection are in the [views and view definitions guide](/en/sql-language/guides/views-and-view-definitions/); schema qualification and object ownership are in the [schemas and objects guide](/en/sql-language/guides/schemas-and-objects/) and the [schema lifecycle and object ownership guide](/en/sql-language/guides/schema-lifecycle/); the general semantics of `DROP`, `RESTORE` and `PURGE` are in [storage and lifecycle](/en/administration/storage-and-lifecycle/); columns of `pg_depend`, `pg_constraint` and `pg_views` are in [system catalogs](/en/internals/system-catalogs/).
+
+- Statement syntax and parameters: [CREATE VIEW](/en/sql-language/ddl/create-view/), [ALTER TABLE](/en/sql-language/ddl/alter-table/), [DROP TABLE](/en/sql-language/ddl/drop-table/), [DROP SCHEMA](/en/sql-language/ddl/drop-schema/), [RESTORE](/en/sql-language/ddl/restore/), [PURGE](/en/sql-language/ddl/purge/), [CREATE SEQUENCE](/en/sql-language/ddl/create-sequence/), [DROP SEQUENCE](/en/sql-language/ddl/drop-sequence/).
+- Maintenance and reclamation: [data maintenance guide](/en/sql-language/guides/data-maintenance/).
+- SQLSTATE classes and client handling: [error codes](/en/appendixes/errors/).
+
+Examples run in the `analytics` database; outputs are captured with `psql -X -P pager=off` and trailing spaces removed, and expected errors use `\set VERBOSITY sqlstate` so only the SQLSTATE shows. Text columns such as `pg_views.definition` and counts in `pg_class` vary by instance; the prose checks column names and row counts. Every SQL block starts by rebuilding the `analytics` database, so any section can be re-run on its own.
+
+## 1. Dependency overview
+
+A dependency is "who references whom": when one object references another, deal with the referrer before dropping the referenced object, or the referrer becomes a dangling reference. List the relation types and how Hyleon records them first, then verify each in the following sections:
+
+| Relation | Example | Recorded in | Behavior on delete |
+| --- | --- | --- | --- |
+| View references a base table | `CREATE VIEW public.events_view AS SELECT ... FROM public.events` | View definition text (`pg_views.definition`) | Querying the view after dropping the table reports `42P01`; the view definition stays |
+| View references a view | `CREATE VIEW ... AS SELECT ... FROM v1` | View definition text | Same as a base table; fails layer by layer along the view chain |
+| Index references a table | `CREATE INDEX events_idx ON public.events ...` | `pg_indexes.indexdef` | The index goes with the table; its row disappears after `DROP TABLE` |
+| Sequence | `CREATE SEQUENCE` is not bound to a table | `pg_sequences`, `information_schema.sequences` | Not dropped with a table; drop it explicitly with `DROP SEQUENCE` |
+| Foreign key | `REFERENCES` | `information_schema.table_constraints` | Not enforced; does not affect drop order |
+| Schema and objects | Tables and views belong to a schema | `pg_relations` `schema_name` and `state` | `DROP SCHEMA` marks the subtree tables `dropped` |
+
+- Views, indexes and sequences "depend" on their table or schema existing, but Hyleon keeps no blocking dependency edge: `DROP TABLE` succeeds even while a view references the table, and `DROP VIEW` does not cascade to dependent views.
+- On this instance `pg_catalog.pg_depend` returns 0 rows for the table and view; do not use it as a dependency graph. Check dependencies with the queries on this page.
+- Constraints do not block drops either: rows in `pg_constraint` describe primary keys and NOT NULL, but drops are unaffected by constraints.
+
+Create a primary-key table and a view over it first, and look at what the dependency queries return:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4), (3, 'login', 0.7);
+CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT count(*) AS depend_rows FROM pg_catalog.pg_depend;
+SELECT conname, contype FROM pg_catalog.pg_constraint WHERE conname = 'PRIMARY KEY(id)';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE VIEW
+  viewname   |                              definition
+-------------+-----------------------------------------------------------------------
+ events_view | CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+(1 row)
+
+ depend_rows
+-------------
+           0
+(1 row)
+
+     conname     | contype
+-----------------+---------
+ PRIMARY KEY(id) | p
+(1 row)
+
+NOTICE:  01000
+```
+
+- `pg_views.definition` keeps the full definition text including the view name, base table and column references; but it is only SQL text — Hyleon does not register references in that text as queryable dependency rows.
+- `pg_depend` returns 0 rows for this table and view; the `PRIMARY KEY(id)` row in `pg_constraint` describes table structure, not a cross-object dependency.
+- Declaring a primary key emits `NOTICE:  01000` (a constraint notice); it is copied verbatim in the output block.
+
+## 2. After the base table is dropped
+
+`DROP TABLE` only changes the table's state; the view is unchanged. Querying the view reports `42P01`; once `RESTORE TABLE` brings the table back to live, the same view reads again and the data returns:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4), (3, 'login', 0.7);
+CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+DROP TABLE public.events;
+-- ERROR: 42P01
+SELECT * FROM public.events_view;
+SELECT viewname FROM pg_catalog.pg_views WHERE viewname = 'events_view' ORDER BY viewname;
+RESTORE TABLE public.events;
+SELECT id, kind FROM public.events_view ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE VIEW
+DROP TABLE
+  viewname
+-------------
+ events_view
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+  3 | login
+(3 rows)
+
+ERROR:  42P01
+```
+
+- After the base table is `dropped`, the view query reports `42P01` (table does not exist); the view definition stays in `pg_views` and is not dropped with the table.
+- After `RESTORE TABLE`, the view reads again and returns the same rows as before the drop: a view caches no data and re-resolves its base table on every query.
+- A view references its base table by name and caches no schema; recreating a same-named table needs no view refresh — queries resolve to the new table.
+
+## 3. Sequences and tables
+
+A sequence is an independent named object: it is not bound to a table and does not depend on the table existing. Dropping the table does not affect the sequence, and dropping the sequence does not affect the table. For sequence lifecycle and `nextval` details see the [sequences guide](/en/sql-language/guides/sequences/); here we only verify that sequence and table drops are independent:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE SEQUENCE app.order_seq START WITH 1 INCREMENT BY 1;
+CREATE TABLE public.orders (id BIGINT, label VARCHAR);
+SELECT nextval('app.order_seq');
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE schemaname = 'app' ORDER BY sequencename;
+DROP TABLE public.orders;
+SELECT nextval('app.order_seq');
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE schemaname = 'app' ORDER BY sequencename;
+DROP SEQUENCE app.order_seq;
+-- ERROR: 42P01
+SELECT nextval('app.order_seq');
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE SEQUENCE
+CREATE TABLE
+ nextval('app.order_seq')
+--------------------------
+                        1
+(1 row)
+
+ sequencename | last_value
+--------------+------------
+ order_seq    |          1
+(1 row)
+
+DROP TABLE
+ nextval('app.order_seq')
+--------------------------
+                        2
+(1 row)
+
+ sequencename | last_value
+--------------+------------
+ order_seq    |          2
+(1 row)
+
+DROP SEQUENCE
+ERROR:  42P01
+```
+
+- After `DROP TABLE public.orders` the sequence still hands out numbers, with `last_value` moving from 1 to 2: the sequence does not become invalid when the table is gone.
+- After `DROP SEQUENCE`, `nextval` reports `42P01`: the sequence no longer exists and the name cannot be resolved; its row disappears from `pg_sequences`.
+- The only "link" between a table and a sequence is the naming convention in your application; do not drop the sequence when cleaning up tables unless no other table or job uses it.
+
+## 4. The subtree boundary of a schema drop
+
+`DROP SCHEMA` marks the schema and the tables under it `dropped`, but the view is not in that subtree: its definition stays in `pg_views`. Use `pg_relations` for states and `pg_namespace` for schema rows to see where the boundary lies:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'first'), (2, 'second');
+CREATE VIEW app.items_v AS SELECT id, label FROM app.items;
+DROP VIEW app.items_v;
+DROP SCHEMA app;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY schema_name, object_name;
+SELECT nspname, state FROM pg_catalog.pg_namespace WHERE nscatalog = 'analytics' ORDER BY nspname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+DROP VIEW
+DROP SCHEMA
+ object_type | schema_name | object_name |  state
+-------------+-------------+-------------+---------
+ schema      | app         | app         | dropped
+ table       | app         | items       | dropped
+ schema      | public      | public      | live
+ database    |             | analytics   | live
+(4 rows)
+
+ nspname | state
+---------+-------
+ public  | live
+(1 row)
+```
+
+- After `DROP SCHEMA app`, both `app` and `app.items` are `dropped` in `pg_relations`, while `public` and `analytics` stay `live`: tables in the schema subtree are marked `dropped` with the schema.
+- Views are not in `pg_relations`, so the subtree state table does not show them; with a live view in the schema `DROP SCHEMA` still succeeds and the view leaves `pg_views` with the subtree, so `DROP VIEW` is not required first.
+- `pg_namespace` also shows `app` as `dropped`; use `RESTORE SCHEMA` to bring the subtree back and `DROP SCHEMA` then `PURGE SCHEMA` for a full cleanup.
+
+## 5. After RESTORE and PURGE
+
+`RESTORE SCHEMA` brings the subtree back to live. After `PURGE` the table and dataset are physically removed; views do not come back with `DROP SCHEMA` and `RESTORE SCHEMA`, so a view has to be recreated with `CREATE VIEW` after the table is restored. The example drops the view first, then walks restore and cleanup:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'first'), (2, 'second');
+CREATE VIEW app.items_v AS SELECT id, label FROM app.items;
+DROP VIEW app.items_v;
+DROP SCHEMA app;
+RESTORE SCHEMA app;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY schema_name, object_name;
+SELECT id, label FROM app.items ORDER BY id;
+DROP SCHEMA app;
+PURGE SCHEMA app;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY schema_name, object_name;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'app' ORDER BY viewname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+DROP VIEW
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | app         | app         | live
+ table       | app         | items       | live
+ schema      | public      | public      | live
+ database    |             | analytics   | live
+(4 rows)
+
+ id | label
+----+--------
+  1 | first
+  2 | second
+(2 rows)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | public      | public      | live
+ database    |             | analytics   | live
+(2 rows)
+
+ viewname
+----------
+(0 rows)
+```
+
+- After `RESTORE SCHEMA`, `app` and `app.items` are `live` and the original two rows are back: `RESTORE` restores the catalog subtree and dataset, not views.
+- After `PURGE SCHEMA`, `pg_relations` holds only `public` and `analytics`; `items_v` disappeared with `DROP VIEW` and leaves no residue in `pg_views`.
+- Views do not come back with `RESTORE`; recreate them with `CREATE VIEW` after the table is restored. `DROP SCHEMA` takes views with it, so dropping the view first is optional; a view whose base table was dropped reports `42P01` until the table is restored.
+
+## 6. Cross-schema views
+
+A view may reference a table in another schema. Below, `app.items` is referenced by `app.event_ids` and by the cross-schema `public.items_v`; check object types through `information_schema.tables` and `pg_views`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+CREATE TABLE app.items (id BIGINT, event_id BIGINT);
+INSERT INTO app.items VALUES (1, 11), (2, 22);
+CREATE VIEW app.event_ids AS SELECT id FROM app.items;
+CREATE VIEW public.items_v AS SELECT id FROM app.items;
+SELECT schemaname, viewname FROM pg_catalog.pg_views WHERE viewname IN ('items_v', 'event_ids') ORDER BY schemaname, viewname;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public' AND viewname = 'items_v';
+SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema IN ('app', 'public') AND table_name IN ('items', 'items_v') ORDER BY table_schema, table_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+CREATE VIEW
+ schemaname | viewname
+------------+-----------
+ app        | event_ids
+ public     | items_v
+(2 rows)
+
+ viewname |                       definition
+----------+---------------------------------------------------------
+ items_v  | CREATE VIEW public.items_v AS SELECT id FROM app.items;
+(1 row)
+
+ table_schema | table_name | table_type
+--------------+------------+------------
+ app          | items      | BASE TABLE
+ public       | items_v    | VIEW
+(2 rows)
+```
+
+- `pg_views` lists views under their own `schemaname`; the definition of `public.items_v` keeps the cross-schema `app.items` reference.
+- `information_schema.tables` distinguishes `app.items` as `BASE TABLE` and `public.items_v` as `VIEW` — the lookup for "is this name a table or a view?"; `pg_relations` lists tables and schemas only and does not show views.
+- A cross-schema reference changes no lifecycle: after dropping `app.items` both views report `42P01`, just like within one schema.
+
+## 7. View chains and same-named views
+
+A view can be built on another view; dropping the middle view leaves the downstream view unable to resolve its base table. Same-named views may live in different schemas and are accessed by qualified name; `pg_views` separates them by `schemaname`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, event_id BIGINT);
+INSERT INTO app.items VALUES (1, 11), (2, 22);
+CREATE VIEW app.event_ids AS SELECT id FROM app.items;
+CREATE VIEW public.items_v AS SELECT id FROM app.items;
+CREATE VIEW public.items_v_over AS SELECT id FROM public.items_v;
+SELECT schemaname, viewname FROM pg_catalog.pg_views WHERE viewname IN ('items_v', 'items_v_over') ORDER BY schemaname, viewname;
+SELECT * FROM public.items_v_over ORDER BY id;
+DROP VIEW public.items_v;
+-- ERROR: 42P01
+SELECT * FROM public.items_v_over;
+-- ERROR: 42P01
+SELECT * FROM public.items_v;
+DROP VIEW public.items_v_over;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+ schemaname |   viewname
+------------+--------------
+ public     | items_v
+ public     | items_v_over
+(2 rows)
+
+ id
+----
+  1
+  2
+(2 rows)
+
+DROP VIEW
+DROP VIEW
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- `public.items_v_over` references `public.items_v`, which references `app.items`; after `DROP VIEW public.items_v` the downstream view reports `42P01` because the middle layer is gone.
+- A view definition records direct references only, not transitive ones; before cleanup confirm downstream views through the `definition` text or by querying layer by layer.
+- Drop a view chain from downstream to upstream: `items_v_over` first, then `items_v`, and only then the base table.
+
+## 8. Dependency check queries
+
+Before cleanup, verify references with these queries; results are sorted by name so they can be compared against output blocks:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'first'), (2, 'second');
+CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+CREATE VIEW app.event_ids AS SELECT id FROM public.events;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname IN ('app', 'public') ORDER BY schemaname, viewname;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY schema_name, object_name;
+SELECT count(*) AS depend_rows FROM pg_catalog.pg_depend;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+CREATE VIEW
+  viewname   |                              definition
+-------------+-----------------------------------------------------------------------
+ event_ids   | CREATE VIEW app.event_ids AS SELECT id FROM public.events;
+ events_view | CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+(2 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | app         | app         | live
+ table       | app         | items       | live
+ table       | public      | events      | live
+ schema      | public      | public      | live
+ database    |             | analytics   | live
+(5 rows)
+
+ depend_rows
+-------------
+           0
+(1 row)
+```
+
+- `pg_views.definition` is the primary evidence for references: search `definition` for `schema.table` to find the referrer; here `app.event_ids` references `public.events`.
+- `pg_relations` lists table, schema and database rows with their state; views are not in it, so do not use its row count to conclude "nothing references this table".
+- `pg_depend` returns no dependency rows on this instance; scripts must not branch on its row count.
+
+## 9. Measured error branches
+
+Errors around dependencies cluster into three groups: querying a dropped object, dropping the wrong object type, and operating on a missing or already-dropped schema. Create the objects first and trigger the errors in sequence; with `\set VERBOSITY sqlstate` each error line is `ERROR:  <SQLSTATE>`, and an `-- ERROR:` comment above the statement marks the expected failure:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+DROP TABLE public.events;
+-- ERROR: 42P01
+SELECT * FROM public.events_view;
+-- ERROR: 42P01
+DROP TABLE public.events_view;
+-- ERROR: 0A000
+DROP SCHEMA app CASCADE;
+-- ERROR: 3F000
+DROP SCHEMA app_nosuch;
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE VIEW
+DROP TABLE
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  0A000
+ERROR:  3F000
+ERROR:  42P01
+```
+
+| Scenario | Statement | SQLSTATE | Meaning and handling |
+| --- | --- | --- | --- |
+| Query a view after its base table is dropped | `SELECT * FROM public.events_view;` | `42P01` | `RESTORE TABLE` first, or recreate the base table |
+| Drop a view with `DROP TABLE` | `DROP TABLE public.events_view;` | `42P01` | Views can only be dropped with `DROP VIEW` |
+| `DROP SCHEMA` with `CASCADE` | `DROP SCHEMA app CASCADE;` | `0A000` | Unsupported; `DROP SCHEMA` already takes the subtree |
+| `DROP` a schema that does not exist | `DROP SCHEMA app_nosuch;` | `3F000` | Check `pg_namespace` first, or use `IF EXISTS` |
+| Query a missing table | `SELECT * FROM public.no_such_table;` | `42P01` | Check `state` in `pg_relations` first |
+| Query a view after its base table was `PURGE`d | `SELECT * FROM app.items_v;` (after cleanup) | `58030` | The dataset is gone; a same-named table reads empty, so `DROP VIEW` first |
+| Drop an already-dropped schema again | `DROP SCHEMA app;` (`dropped` state) | `3F000` | Treated as missing; `RESTORE SCHEMA` or `PURGE SCHEMA` first |
+
+- `DROP TABLE` on a view reports `42P01`, not `42809`; the code does not say "this object is a view" — check `information_schema.tables` or `pg_views`.
+- `DROP SCHEMA` accepts no `CASCADE`; write `DROP SCHEMA <schema>` directly, and a live schema that still contains views still succeeds, taking the views with the subtree.
+- A view whose base table was `PURGE`d is not "missing" but "present and failing to resolve", with SQLSTATE `58030`; cleanup scripts should end with a `DROP VIEW` by name.
+
+## 10. Cleanup order
+
+When you put dependencies into a script, fix the order as "views, then tables, then schema"; every step can be verified with `pg_relations` and `pg_views`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+CREATE TABLE app.items (id BIGINT, event_id BIGINT);
+INSERT INTO app.items VALUES (1, 11), (2, 22);
+CREATE VIEW app.event_ids AS SELECT id FROM app.items;
+CREATE VIEW public.items_v AS SELECT id FROM app.items;
+CREATE VIEW public.items_v_over AS SELECT id FROM public.items_v;
+DROP VIEW public.items_v_over;
+DROP VIEW public.items_v;
+DROP VIEW app.event_ids;
+DROP SCHEMA app;
+PURGE SCHEMA app;
+DROP TABLE public.events;
+PURGE TABLE public.events;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname IN ('app', 'public') ORDER BY schemaname, viewname;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY schema_name, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+DROP VIEW
+DROP VIEW
+DROP VIEW
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ viewname
+----------
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | public      | public      | live
+ database    |             | analytics   | live
+(2 rows)
+```
+
+- `DROP VIEW` clears every referrer before tables and schemas are dropped; an empty `pg_views` means no view residue, and `pg_relations` holding only `public` and `analytics` means the subtree is clean.
+- `DROP ... IF EXISTS` makes the cleanup script re-runnable; `PURGE` only acts on dropped objects and follows `DROP`.
+- If a base table is only temporarily unused, skip `PURGE` to keep `RESTORE` possible; once no restore will be needed, clean up physically in the order above.
+
+## 11. Checklist and related pages
+
+| Check | Pass condition |
+| --- | --- |
+| Before dropping a table | Search `pg_views.definition` for the table name and confirm no view references it |
+| Before dropping a schema | `DROP SCHEMA` takes the subtree and its views; save `pg_views.definition` first if the view should be recreated |
+| Restore boundary | Stop at `DROP` when restore may be needed; after `PURGE`, `DROP VIEW` by name to finish |
+| View chains | Drop views from downstream to upstream, then the base table |
+| Sequences | Sequences are not dropped with tables; drop them explicitly after confirming no job uses them |
+| Dependency checks | Verify via `pg_views.definition` and `pg_relations`; do not rely on `pg_depend` row counts |
+
+- [Views and view definitions guide](/en/sql-language/guides/views-and-view-definitions/): creating, replacing and inspecting view definitions.
+- [Schemas and objects guide](/en/sql-language/guides/schemas-and-objects/): qualified-name resolution, schema objects and catalog shape.
+- [Schema lifecycle and object ownership guide](/en/sql-language/guides/schema-lifecycle/): creating, dropping and restoring schemas, moving objects across schemas.
+- [Sequences guide](/en/sql-language/guides/sequences/): sequence options, numbering functions and transaction boundaries.
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/): `DROP`, `RESTORE`, `PURGE` and space reclamation.
+- [System catalogs](/en/internals/system-catalogs/): columns of `pg_views`, `pg_relations` and `pg_depend`.
+- [Error codes](/en/appendixes/errors/): SQLSTATE classes and client handling.

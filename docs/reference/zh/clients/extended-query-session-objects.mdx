@@ -1,0 +1,455 @@
+---
+title: 扩展查询的语句与门户生命周期
+description: "扩展查询协议在会话里登记命名与匿名语句、门户的规则：重名报错、匿名对象的替换与清除边界、简单查询与 Sync 的清理范围、失败事务里各条报文的 25P02、Close 与 DISCARD ALL、未知名称的 SQLSTATE 与 4096 容量上限。"
+sidebar:
+  order: 3
+---
+
+## 本页范围
+
+扩展查询把一条语句拆成 `Parse`、`Bind`、`Describe`、`Execute` 与 `Sync` 几条报文；`Parse` 在会话里登记一条预处理语句，`Bind` 把它绑成一个门户。语句与门户都可以有名字，也可以匿名（空串）。本页讲这些会话对象在一条连接上怎样被建立、替换、清除与丢弃：什么情况下报 `42P05`、`42P03`、`26000`、`34000` 或 `54000`，什么情况下旧对象被静默覆盖，`Sync` 与简单查询各清掉哪些对象，显式事务与失败事务又把边界改到哪里。
+
+- 连接与认证、扩展查询的基本时序与错误字段见[连接与协议](/clients/wire-protocol/)。
+- 服务端对每条报文的处理顺序与失败状态见[协议接入层](/internals/wire-layer/)。
+- 整表按二进制格式搬运见[COPY 二进制格式实测](/sql-language/guides/binary-copy/)；结果列的二进制编码见[二进制结果格式](/sql-language/guides/binary-result-format/)。
+- 连接池归还连接前怎样复位会话见[连接池](/clients/connection-pooling/)。
+
+本页的输出来自一个只发原始协议报文的探针：它按顺序发送报文，把服务端回的报文类型逐行打印——`ParseComplete`、`BindComplete`、`CloseComplete`、`ParameterDescription`、`RowDescription`、`DataRow`、`CommandComplete`、`ErrorResponse`、`ReadyForQuery`——其中 `ErrorResponse` 只保留 SQLSTATE（打印成 `C=<SQLSTATE>`），`RowDescription` 列出列名与类型 OID，`ReadyForQuery` 标出状态字节 `I`、`T` 或 `E`。这些是报文级别的输出，与 `psql` 的文本输出无关，去掉空白后照录。每段输出下面都写明这一轮依次发送了哪些报文；括号里的带名字参数是报文里的语句名或门户名，空串写作 `''`。
+
+## 语句、门户与名字
+
+一条连接上的两类会话对象，都按名字存在会话里：
+
+| 对象 | 建立报文 | 名字 | 被引用报文 | 缺失时 SQLSTATE |
+| --- | --- | --- | --- | --- |
+| 预处理语句 | `Parse` | 语句名，可为空串 | `Bind`、`Describe(S)`、`Close(S)` | `26000` |
+| 门户 | `Bind` | 门户名，可为空串 | `Execute`、`Describe(P)`、`Close(P)` | `34000` |
+
+- 名字是会话局部的：一条连接上登记的语句与门户只属于这个会话，换连接看不到；连接池归还连接后是否还有对象取决于归还前做了什么，见“Sync 与事务边界”。
+- 名字非空叫命名对象，名字为空串叫匿名对象。命名对象有重名保护；匿名对象每次建立都直接替换或清除旧的那个，不报重名错误。
+- 语句名与门户名是两个独立的命名空间：同一个名字（如 `x`）可以既是一条语句名又是一个门户名，互不冲突。
+- 门户记住自己是从哪条语句绑定的；之后那条语句被替换、删除或 `Parse` 重写，不影响已经绑定的门户所引用的语句。
+
+用 `psql` 的 `\bind` 连发两条匿名语句直接得到结果：它们各自是独立的一轮，不会互相影响：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT 1 AS a \bind \g
+SELECT 2 AS b \bind \g
+```
+
+```text
+ a
+---
+ 1
+(1 row)
+
+ b
+---
+ 2
+(1 row)
+```
+
+- `psql` 的 `\bind` 每次发的是匿名语句与匿名门户：第一条与第二条都在一轮里 `Parse('')`、`Bind('')`、`Execute`、`Sync`，因此不会撞上重名，也不会在 `Sync` 之后还留下门户。
+- `\bind` 同时带 `\g` 时先发 `Parse`、`Bind`、`Execute`，再发 `Sync`；要和本文的探针输出对照，看的是同一批报文，只是 `psql` 把它渲染成表格。
+- 参数按列类型转换与结果列描述见[连接与协议](/clients/wire-protocol/)。
+
+## 命名对象：重名报错
+
+命名对象不会被同名建立静默覆盖。`Parse` 一个已存在的命名语句返回 `42P05`，`Bind` 一个已存在的命名门户返回 `42P03`；两者都让这一轮进入扩展查询失败状态，直到发送 `Sync` 才有下一条就绪消息：
+
+```text
+ParseComplete
+ErrorResponse C=42P05
+ReadyForQuery I
+```
+
+```text
+ParseComplete
+BindComplete
+ErrorResponse C=42P03
+ReadyForQuery I
+```
+
+- 第一段：本轮先 `Parse` 命名为 `dup` 的 `SELECT 1`，再 `Parse` 同一名字的 `SELECT 2`，然后 `Sync`；第二条 `Parse` 报 `42P05`。重复的命名语句没有被替换，原语句保留。
+- 第二段：本轮先 `Parse` 命名为 `st` 的 `SELECT 1`，`Bind` 成命名门户 `p1`，再 `Bind` 同名门户 `p1`，然后 `Sync`；第二次 `Bind` 报 `42P03`。前一个门户保留。
+- 命名语句与命名门户都受同样的规则约束；匿名对象不受（见下一节）。
+- 失败后客户端发 `Sync` 结束本轮，就绪消息回到 `I`，连接可以继续用；同一轮里 `Sync` 之前的后续报文会被跳过。
+- 消息原文分别是 `prepared statement "dup" already exists` 与 `cursor "p1" already exists`，随版本可能调整，分支只按 SQLSTATE。
+
+## 匿名对象：每次建立都覆盖
+
+匿名对象没有重名保护：同一个会话里每次 `Parse('')` 都换掉匿名语句，每次 `Bind('')` 都换掉匿名门户，不报 `42P05` 或 `42P03`。连着两轮各发一次匿名 `Parse('')` 与 `Bind('')`，第二轮看到的是第二条语句：
+
+```text
+ParseComplete
+BindComplete
+RowDescription first:23
+DataRow 1
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+```text
+ParseComplete
+BindComplete
+RowDescription second:23
+DataRow 2
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+- 第一轮依次发 `Parse('')` 的 `SELECT 1 AS first`、`Bind('')`、`Describe(P)`、`Execute`、`Sync`；第二轮依次发 `Parse('')` 的 `SELECT 2 AS second`、`Bind('')`、`Describe(P)`、`Execute`、`Sync`。两轮互不冲突，第二轮新建的匿名语句替换了第一轮那条。
+- 一轮里对匿名门户连发两次 `Bind('')` 也不报 `42P03`：第二次 `Bind` 直接替换第一次绑定的门户，之后 `Execute` 用的是最后那次绑定的参数。
+- 与此相对，`Bind` 一个命名门户两次才是 `42P03`；命名与匿名走两套规则。
+
+新的匿名语句一建立，旧的匿名门户就被清掉：先 `Parse('')` 的 `SELECT 41 AS v` 并 `Bind('')` 出门户，再 `Parse('')` 的 `SELECT 42 AS v`，随后 `Describe(P)` 与 `Execute` 匿名门户都报 `34000`：
+
+```text
+ParseComplete
+BindComplete
+ParseComplete
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+- 本轮依次发 `Parse('')` 的 `SELECT 41 AS v`、`Bind('')`（匿名门户）、`Parse('')` 的 `SELECT 42 AS v`、`Describe(P)`、`Execute`、`Sync`。第二次 `Parse('')` 把匿名语句换掉的同时也删掉了匿名门户，`Describe(P)` 报 `34000`，后面的 `Execute` 在本轮已被跳过。
+- 匿名语句被替换时，绑在它上面的**命名**门户不受影响：门户记住自己绑定时的那条语句。同样的报文把 `Bind` 的门户改成命名门户 `np`，`Describe(P)` 与 `Execute` 用 `np`，拿到的是 `SELECT 41 AS v` 的结果，不是被重写后的 `42`：
+
+```text
+ParseComplete
+BindComplete
+ParseComplete
+RowDescription v:23
+DataRow 41
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+- 本轮依次发 `Parse('')` 的 `SELECT 41 AS v`、`Bind('np', '')`、`Parse('')` 的 `SELECT 42 AS v`、`Describe(P)` 的 `np`、`Execute` 的 `np`、`Sync`。
+- 这条规则对命名语句同样成立：门户绑定之后，绑定时那条语句不会因为同名 `Parse` 失败或后续 `Parse('')` 而被换掉。
+- 需要“复用同一份计划、换参数多次执行”的客户端用命名语句 `Parse('name', ...)`，再按需 `Bind` 命名门户；用匿名门户就要接受“下一次 `Bind('')` 会替换它”。
+
+## 简单查询与匿名对象
+
+简单查询（`Query` 报文）不碰命名对象，但会清掉匿名语句与匿名门户。先用扩展查询建立匿名语句与匿名门户并执行一轮，再发一条简单查询 `SELECT 42 AS x`，之后 `Execute` 匿名门户报 `34000`：
+
+```text
+RowDescription x:23
+DataRow 42
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+- 第一段是本轮简单查询 `SELECT 42 AS x` 的输出：简单查询只回结果，不带 `ParseComplete` 之类的扩展报文。
+- 第二段是紧接着的下一轮 `Execute('')` 与 `Sync`：第一轮结束时匿名门户已被简单查询清掉，执行匿名门户报 `34000`。同一会话再发 `Bind('', '')` 也报 `26000`（匿名语句同样被清掉了）。
+- 命名语句不受简单查询影响：先 `Parse('keep', 'SELECT 7 AS n')` 并 `Sync`，再发一次简单查询，之后 `Bind('', 'keep')` 仍能绑定并执行出 `7`；对 `keep` 再 `Parse` 同名语句仍报 `42P05`：
+
+```text
+BindComplete
+RowDescription n:23
+DataRow 7
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=42P05
+ReadyForQuery I
+```
+
+- 第一段：简单查询之后的下一个扩展轮里 `Bind('', 'keep')`、`Describe(P)`、`Execute`、`Sync`，说明命名语句还活着。
+- 第二段：同一会话之后 `Parse('keep', 'SELECT 8')` 与 `Sync` 报 `42P05`。
+- 简单查询与扩展查询可以混用，但客户端不要指望上一轮扩展查询留下的匿名语句或匿名门户在新一轮还在；要在简单查询之后继续用，就重新 `Parse` 与 `Bind`。
+
+## Sync 与事务边界
+
+`Sync` 结束本轮并回就绪消息；它清不掉什么、清得掉什么，取决于当前事务状态：
+
+| 时刻 | 事务状态 | 对语句 | 对门户 |
+| --- | --- | --- | --- |
+| `Sync` | 空闲（`I`） | 保留 | **全部清掉**，命名门户也清 |
+| `Sync` | 事务中（`T`）或失败（`E`） | 保留 | 保留 |
+| 事务结束回到空闲 | `I` | 保留 | 全部清掉 |
+| 简单查询 | 任意 | 清匿名语句，保留命名语句 | 清匿名门户，保留命名门户 |
+| `DISCARD ALL` | 空闲 | 全部清掉 | 全部清掉 |
+
+- 空闲状态下 `Sync` 清掉的是**所有**门户，不只是匿名门户：不管门户叫什么名字、绑定到哪条语句，只要 `Sync` 回来时事务不在进行中，下一轮都找不到它。
+- 事务里 `Sync` 保留门户：在显式事务里 `Parse('')`、`Bind('')`、`Execute`、`Sync` 之后，下一轮再 `Execute('')` 不会报 `34000`，而是把已执行完的门户再执行一次，回 `CommandComplete SELECT 0`：
+
+```text
+CommandComplete BEGIN
+ReadyForQuery T
+```
+
+```text
+ParseComplete
+BindComplete
+DataRow 1
+CommandComplete SELECT 1
+ReadyForQuery T
+```
+
+```text
+CommandComplete SELECT 0
+ReadyForQuery T
+```
+
+```text
+CommandComplete ROLLBACK
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+- 依次是 `BEGIN`、事务里的扩展轮（`Parse('')` 的 `SELECT 1 AS a`、`Bind('')`、`Execute`、`Sync`）、下一轮 `Execute('')` 与 `Sync`、`ROLLBACK`、回滚后下一轮 `Execute('')` 与 `Sync`。
+- 门户执行过之后是“已耗尽”状态：同一轮里再 `Execute` 回 `SELECT 0`，`Sync` 之后在事务里再 `Execute` 也回 `SELECT 0`；只有 `ROLLBACK` 或 `COMMIT` 回到空闲状态，门户才被清掉，再 `Execute` 报 `34000`。
+- 普通命名门户跨轮不复用：空闲状态下 `Sync` 之后它也没了。本轮 `Parse('st', 'SELECT 3 AS n')`、`Bind('p1', 'st')`、`Execute('p1')`、`Sync`，下一轮 `Execute('p1')` 报 `34000`；语句 `st` 保留，重新 `Bind('', 'st')` 还能用：
+
+```text
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+```text
+BindComplete
+RowDescription n:23
+DataRow 3
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+- 客户端在空闲状态下一轮发完 `Sync` 就应当把上一轮的门户当不存在；要保留游标语义（同一个门户分多次 `Execute`），要在显式事务里做，或者在同一个未 `Sync` 的轮次里连续 `Execute`。
+- 事务里的门户在 `COMMIT` 或 `ROLLBACK` 时一律清掉；需要跨事务的分页用命名门户并接受它随事务消失，或改用 `LIMIT`/`OFFSET` 重新查询。
+
+## 失败事务里的每一条报文
+
+显式事务里有一条语句报错后，事务进入失败状态（就绪消息状态字节 `E`），直到 `ROLLBACK`（或 `COMMIT` 回滚）之前所有语句都报 `25P02`。扩展查询的每一条报文也一样被拒——不只是 `Execute`，`Parse`、`Bind`、`Describe(S)`、`Describe(P)`、`Close(S)`、`Close(P)` 在失败事务里都直接回 `25P02`，既不建立也不删除任何对象：
+
+先 `BEGIN`，再让一条语句报错，事务进入失败状态（`E`）：
+
+```text
+CommandComplete BEGIN
+ReadyForQuery T
+```
+
+```text
+ErrorResponse C=42P01
+ReadyForQuery E
+```
+
+失败状态下依次发 `Parse('x1', 'SELECT 2 AS b')` 与 `Sync`：
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+接着 `Bind('px', ...)`、`Describe(S)`、`Describe(P)`、`Execute`、`Close(S)`、`Close(P)` 各发一轮与 `Sync`，全部回 `25P02`，就绪状态一直是 `E`：
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+`ROLLBACK` 之后事务回到空闲，会话状态字节 `I`，扩展查询重新可用：
+
+```text
+CommandComplete ROLLBACK
+ReadyForQuery I
+```
+
+- 上面的输出依次是 `Parse`、`Bind`、`Describe(S)`、`Describe(P)`、`Execute`、`Close(S)`、`Close(P)` 七轮里各一行的 `25P02`；最后一段 `ROLLBACK` 回正常。
+- 失败状态下客户端只需看 `ReadyForQuery` 的状态字节：`E` 表示事务失败，这一轮之后的扩展报文都会被拒；发 `Sync` 可以结束本轮，但状态字节还是 `E`，必须先 `ROLLBACK`（或 `COMMIT` 回滚）。
+- `Sync` 本身不回错误，它把就绪消息的失败状态清掉、把 `E` 带回；不要把它理解为“事务已恢复”。
+- 失败状态下的拒绝发生在报文解析之前：`Parse` 一条语法错误的 SQL 在失败事务里报的还是 `25P02` 而不是 `42601`；回滚后同样的 `Parse` 才报语法错误。
+- `ROLLBACK` 回滚后，失败前建立的语句还在（`ROLLBACK` 不清语句）；回到空闲状态会清掉所有门户（见上一节），需要时重新 `Parse` 或 `Bind`。
+
+## Close 与 DISCARD ALL
+
+`Close` 按名字删除一个语句或门户，回 `CloseComplete`；删除不存在的名字不报错。`Close(S)` 删语句时，绑在它上面的门户一并删掉：
+
+先 `BEGIN`（事务中，门户跨 `Sync` 保留），本轮发 `Parse('sx', 'SELECT 1 AS a')`、`Bind('px', 'sx')`、`Close(S)` 的 `sx`、`Sync`：
+
+```text
+CommandComplete BEGIN
+ReadyForQuery T
+```
+
+```text
+ParseComplete
+BindComplete
+CloseComplete
+ReadyForQuery T
+```
+
+下一轮 `Execute('px')` 报 `34000`（门户随语句一起删了），就绪状态变成 `E`：
+
+```text
+ErrorResponse C=34000
+ReadyForQuery E
+```
+
+`ROLLBACK` 回到空闲，再开一个事务 `Bind('px', 'sx')`，报 `26000`（语句也没了）：
+
+```text
+CommandComplete ROLLBACK
+ReadyForQuery I
+```
+
+```text
+CommandComplete BEGIN
+ReadyForQuery T
+```
+
+```text
+ErrorResponse C=26000
+ReadyForQuery E
+```
+
+最后的 `ROLLBACK` 回到空闲：
+
+```text
+CommandComplete ROLLBACK
+ReadyForQuery I
+```
+
+- `Close(S)` 删的是语句及其门户；`Close(P)` 只删门户，语句保留。
+- 删除不存在的名字：`Close('S', 'ghost')` 与 `Close('P', 'ghost')` 都回 `CloseComplete`，不报错；客户端不需要先判断名字是否存在。
+- `Close(P)` 之后再 `Execute` 同一个门户报 `34000`：
+
+```text
+ParseComplete
+BindComplete
+CloseComplete
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+- 本轮依次发 `Parse('')` 的 `SELECT 1 AS a`、`Bind('')`、`Close(P)` 的匿名门户、`Execute('')`、`Sync`：门户在 `Execute` 之前被关掉，执行它报 `34000`。
+- 失败事务里 `Close` 同样被拒（见上一节），要先 `ROLLBACK`。
+
+`DISCARD ALL` 清掉会话里的全部预处理语句与门户。先 `Parse('keeper', 'SELECT 1')` 并 `Sync`，然后简单查询 `DISCARD ALL`，下一轮 `Bind('', 'keeper')` 报 `26000`：
+
+```text
+CommandComplete DISCARD ALL
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=26000
+ReadyForQuery I
+```
+
+- `DISCARD ALL` 是简单查询，返回命令标签 `DISCARD ALL`；它清掉所有命名与匿名语句、门户，连接池归还连接前常用，见[连接池](/clients/connection-pooling/)。
+- `DISCARD ALL` 只在空闲状态可用：显式事务里执行被拒（`25001`），失败事务里同样被拒（`25P02`）。
+
+## 引用不存在的名字
+
+`Bind`、`Describe(S)` 引用不存在的语句报 `26000`；`Execute`、`Describe(P)` 引用不存在的门户报 `34000`；`Close` 不存在的名字不报错（见上一节）：
+
+```text
+ErrorResponse C=26000
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=26000
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+- 依次是 `Bind('', 'ghost')`、`Describe(S)` 的 `ghost`、`Execute('ghost')`、`Describe(P)` 的 `ghost`，各自与 `Sync` 一轮。
+- 这四种“名字不存在”都让这一轮进入扩展查询失败状态，`Sync` 之后就绪消息回到 `I`；对象本身没有被创建。
+- 具体原因通常是客户端记错了名字（例如在空闲状态 `Sync` 之后还去执行上一轮的门户，见“Sync 与事务边界”），或者对象已被 `Close` 或 `DISCARD ALL` 清掉。
+- 消息原文分别是 `prepared statement does not exist` 与 `portal does not exist`；客户端分类只按 SQLSTATE。
+
+## 容量上限
+
+一个会话最多同时持有 4096 条预处理语句与 4096 个门户。达到上限后再建立新的命名对象报 `54000`，已有的对象不受影响：
+
+```text
+ErrorResponse C=54000
+ReadyForQuery I
+```
+
+- 上一轮里连续发 4096 条命名 `Parse` 成功（`ParseComplete` × 4096），第 4097 条 `Parse` 回 `54000`；消息原文是 `session already holds the maximum of 4096 prepared statements`。
+- 门户同理：对同一条语句连续 `Bind` 4096 个命名门户成功（`BindComplete` × 4096），第 4097 个回 `54000`，消息原文是 `session already holds the maximum of 4096 portals`。
+- 上限按会话计，不同连接各自计数；匿名语句与匿名门户也占名额，想保持长期会话在限额内，及时 `Close` 或用 `DISCARD ALL`。
+- 达到上限只拒新对象，已有语句与门户照常 `Describe`、`Execute`；删掉旧的再建即可。
+
+## 排障对照
+
+| 现象 | SQLSTATE | 原因 | 处理 |
+| --- | --- | --- | --- |
+| `Parse` 报 `prepared statement "x" already exists` | `42P05` | 命名语句重名（同一会话里已经 `Parse` 过 `x`） | 换一个名字，或先 `Close(S)` 再 `Parse` |
+| `Bind` 报 `cursor "p" already exists` | `42P03` | 命名门户重名 | 换一个名字，或先 `Close(P)` |
+| `Bind`/`Describe(S)` 报 `prepared statement does not exist` | `26000` | 语句名不存在，或已被 `DISCARD ALL`/`Close` 清掉 | 重新 `Parse`，检查名字 |
+| `Execute`/`Describe(P)` 报 `portal does not exist` | `34000` | 门户名不存在；常见于空闲 `Sync` 之后复用上一轮门户、匿名语句被 `Parse('')` 替换、`Close(S)` 删了语句 | 新一轮重新 `Bind`，或把门户放在显式事务里 |
+| 失败事务里任何扩展报文报 `current transaction is aborted...` | `25P02` | 显式事务里有语句报错，事务处于失败状态 | 先 `ROLLBACK`，再看就绪状态字节 `I` |
+| 建立新对象报 `session already holds the maximum of 4096 ...` | `54000` | 会话达到语句或门户上限 | `Close` 旧的，或 `DISCARD ALL` |
+| 简单查询后匿名对象消失 | `26000` / `34000` | 简单查询清掉匿名语句与匿名门户 | 之后重新 `Parse` 与 `Bind` |
+| 空闲 `Sync` 后命名门户消失 | `34000` | 空闲状态下 `Sync` 清掉所有门户 | 需要跨轮门户时在显式事务里做 |
+
+- 分支只看 SQLSTATE；消息原文可能随版本调整。
+- 扩展查询的失败状态与事务的失败状态是两件事：前者由这一轮里哪条报文报错决定，靠 `Sync` 清掉；后者由显式事务里的语句报错决定，靠 `ROLLBACK`（或 `COMMIT`）结束。
+- 一个报文失败（例如 `Bind` 给错结果格式个数报 `08P01`）之后，同一轮里 `Sync` 之前的报文会被跳过，客户端应按“本轮失败”处理并重新发起。
+
+## 限制与相关
+
+- 本页只覆盖协议报文层面的对象生命周期；`PREPARE`/`EXECUTE`/`DEALLOCATE` 是 SQL 层的预处理语句，和这里的协议层语句是两套独立的命名空间：`PREPARE shared` 不会让 `Parse('shared', ...)` 报 `42P05`，`DEALLOCATE shared` 也删不掉同名的协议层语句。语义见 [PREPARE](/sql-language/other-statements/prepare/) 与[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+- 会话对象的容量上限固定为 4096；不提供修改上限的设置。
+- 失败状态下被拒的报文不产生任何对象变化（既不建也不删）；回滚后需重新 `Parse` 或 `Bind`。
+- 探针输出里没有随实例变化的字段（没有端口、进程号、时间戳），可以直接按同一报文序列重跑复现。
+- 门户跨轮只在事务中有效；需要可重放的结果，用 `LIMIT`/`OFFSET` 或 `ORDER BY` 重新查询，而不是依赖门户。
+
+相关页面：
+
+- [连接与协议](/clients/wire-protocol/)：扩展查询基本时序、描述阶段、事务状态与错误字段。
+- [协议接入层](/internals/wire-layer/)：服务端逐条报文的处理与失败状态。
+- [错误处理](/clients/error-handling/)：按 SQLSTATE 分类与重试。
+- [连接池](/clients/connection-pooling/)：会话复位、`DISCARD ALL` 与预处理语句。
+- [错误码](/appendixes/errors/)：`42P05`、`42P03`、`26000`、`34000`、`25P02`、`54000` 的条件。
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)：`PREPARE`、`EXECUTE`、`DEALLOCATE` 与 `DISCARD ALL`。

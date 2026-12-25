@@ -1,0 +1,610 @@
+---
+title: Function libraries and user-defined functions guide
+description: Where a C function library lives and how the server finds it, how CREATE FUNCTION declares it, how parameters and signatures match, what hyleon_functions() reports, call branches, drops and rebuilds, all with measured psql output.
+sidebar:
+  order: 46
+---
+
+## Scope
+
+This guide is about the **function library** on its own: where the library file lives, how the server locates it, what each form of `CREATE FUNCTION ... LANGUAGE C` produces, what a declaration leaves in `hyleon_functions()`, how call arguments match, how drop and rebuild differ, and the error branches and SQLSTATE values along the way.
+
+- Extension repositories and `INSTALL`/`LOAD`/`UPDATE EXTENSIONS`: see the [extensions and user-defined functions guide](/en/sql-language/guides/extensions-and-udf/).
+- Deployment directories, signature policy and repository settings: see [extensions and function libraries](/en/administration/extensions/).
+- Statement syntax and parameter tables: see [CREATE FUNCTION](/en/sql-language/functions-and-operators/udf/create-function/) and [DROP FUNCTION](/en/sql-language/functions-and-operators/udf/drop-function/).
+- Output on this page is captured on an isolated instance with `psql -X -P pager=off` and stripped of trailing whitespace; error blocks use `\set VERBOSITY sqlstate` and keep only the SQLSTATE.
+
+## Setup
+
+The examples use the sample function library `hyleon_test_udf` that ships with the repository: once the deployment places the sample library file (base name `hyleon_test_udf`) in the configured `engine.dynamic_library_path` directory, the blocks below can be replayed verbatim. The sample library registers only the functions in this table; every declaration below follows it, and the function name, symbol name and signature must agree:
+
+| Symbol | Kind | Signature | Behavior |
+| --- | --- | --- | --- |
+| `udf_add` | scalar | `(INTEGER) -> INTEGER` | Returns the argument plus a fixed offset |
+| `udf_double` | scalar | `(INTEGER) -> INTEGER` | Returns twice the argument |
+| `udf_pair` | scalar | `(VARCHAR, INTEGER) -> INTEGER` | Both arguments take part; `NULL` in either gives `NULL` |
+| `udf_range` | table | `(BIGINT) -> TABLE(BIGINT)` | Emits rows starting at 0 for the argument; 0 or negative gives an empty set |
+| `udf_columns` | table | `(VARCHAR) -> TABLE(BIGINT)` | Uses the comma-separated argument as column names |
+
+Declarations run in the default catalog; functions are instance-level objects with no catalog or schema prefix. The setup block declares all five functions and calls them immediately; output appears in execution order:
+
+```sql
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+SELECT udf_add(41) AS result;
+CREATE FUNCTION udf_range(n BIGINT) RETURNS TABLE(range BIGINT) AS 'hyleon_test_udf', 'udf_range' LANGUAGE C;
+SELECT range FROM udf_range(3) ORDER BY range;
+CREATE FUNCTION udf_columns(spec VARCHAR) RETURNS TABLE(value BIGINT) AS 'hyleon_test_udf', 'udf_columns' LANGUAGE C;
+SELECT * FROM udf_columns('first,second,third');
+CREATE FUNCTION udf_double(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_double' LANGUAGE C;
+CREATE FUNCTION udf_pair(uri VARCHAR, n INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_pair' LANGUAGE C;
+SELECT udf_pair('/cam_0', 41) AS score;
+```
+
+```text
+CREATE FUNCTION
+ result
+--------
+   1041
+(1 row)
+
+CREATE FUNCTION
+ range
+-------
+     0
+     1
+     2
+(3 rows)
+
+CREATE FUNCTION
+ first | second | third
+-------+--------+-------
+     0 |      1 |     2
+(1 row)
+
+CREATE FUNCTION
+CREATE FUNCTION
+ score
+-------
+   537
+(1 row)
+```
+
+- Table function column names come from the `RETURNS TABLE(...)` list in the declaration, types come from the library; `udf_columns` names its columns after the argument text.
+- Order rows of `udf_range` only with `ORDER BY`; without sorting the order is not guaranteed.
+- The sample library uses a fixed offset for `udf_add`, so `udf_add(41)` returns `1041`; another build with a different offset returns a different value.
+- A declared function is callable at once; the declaration registers the name, signature and library, it does not copy the library file.
+
+## 1. Where the library is found
+
+`hyleon_dynamic_library_path` is the search directory for bare library names. SQL exposes it as a setting of the same name; the deployment sets it through the config key `engine.dynamic_library_path`. It is a session setting: `SET` rolls back inside a transaction, and `RESET` clears it to an empty string:
+
+```sql
+SELECT current_setting('hyleon_dynamic_library_path') AS library_path;
+SHOW hyleon_dynamic_library_path;
+```
+
+```text
+                             library_path
+-----------------------------------------------------------------------
+ /tmp/hyleon-example/library
+(1 row)
+
+ hyleon_dynamic_library_path
+----------------------------
+ /tmp/hyleon-example/library
+(1 row)
+```
+
+After pointing the session at the example directory, declaring a library outside it fails; after `RESET` the search directory is empty and even the library that worked before fails:
+
+```sql
+SET hyleon_dynamic_library_path = '/tmp/hyleon-example/library';
+SELECT current_setting('hyleon_dynamic_library_path') AS library_path;
+-- ERROR: 58030
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+RESET hyleon_dynamic_library_path;
+SELECT current_setting('hyleon_dynamic_library_path') AS library_path;
+-- ERROR: 22P02
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+```
+
+```text
+SET
+        library_path
+----------------------------
+ /tmp/hyleon-example/library
+(1 row)
+
+ERROR:  58030
+RESET
+ library_path
+--------------
+
+(1 row)
+
+ERROR:  22P02
+```
+
+- Bare names are looked up as the library base name plus the function library suffix in the search directory; a miss returns `58030`.
+- With an empty search directory a declaration returns `22P02`; `RESET` only affects the current session, not the deployment config.
+- The examples assume the library lives in `/tmp/hyleon-example/library`; on a reader's instance use `SHOW hyleon_dynamic_library_path`.
+- Changing `engine.dynamic_library_path` in the deployment config needs a server restart; declarations and startup restore read it then.
+
+## 2. Declaration and idempotency
+
+The first `CREATE FUNCTION` returns a command tag; declaring the same name again without `OR REPLACE` or `IF NOT EXISTS` returns `42P07`. `IF NOT EXISTS` skips an existing declaration and returns `CREATE FUNCTION`; `CREATE OR REPLACE` replaces the declaration and returns a one-row `name` result set:
+
+```sql
+-- ERROR: 42P07
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+CREATE FUNCTION IF NOT EXISTS udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+SELECT udf_add(41) AS result;
+CREATE FUNCTION IF NOT EXISTS udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf_twin', 'udf_add' LANGUAGE C;
+SELECT name, state, library FROM hyleon_functions() WHERE name = 'udf_add';
+```
+
+```text
+ERROR:  42P07
+CREATE FUNCTION
+  name
+---------
+ udf_add
+(1 row)
+
+ result
+--------
+   1041
+(1 row)
+
+CREATE FUNCTION
+  name   | state  |    library
+---------+--------+----------------
+ udf_add | active | hyleon_test_udf
+(1 row)
+```
+
+- `CREATE OR REPLACE FUNCTION` returns a `name` row, not a `CREATE FUNCTION` tag; handle it as a result set in scripts.
+- `IF NOT EXISTS` only checks whether the name is declared; it does not check the library file, so a skip with a wrong library name is still a successful statement.
+- A failed declaration leaves the existing declaration alone and returns only the error row.
+- After replacement the `library` is still the original one and `state` stays `active`.
+
+## 3. Signature and symbol name
+
+A library exposes one signature per symbol; the declared type list must match exactly, and the function name, symbol name and signature must all agree. The library signature of `udf_double` is `(INTEGER) -> INTEGER`, so a mismatched type returns `42804`; a mismatched symbol name does too:
+
+```sql
+-- ERROR: 42804
+CREATE FUNCTION udf_double(x BIGINT) RETURNS BIGINT AS 'hyleon_test_udf', 'udf_double' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_add(x INTEGER) RETURNS BIGINT AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_badname(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42601
+CREATE FUNCTION udf_nolanguage(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add';
+-- ERROR: 42601
+CREATE FUNCTION udf_noreturns(x INTEGER) AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+```
+
+```text
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42601
+ERROR:  42601
+```
+
+- Any mismatch in argument count, argument type or return type returns `42804`: `RETURNS BIGINT` differs from the library's `INTEGER` and counts as a signature mismatch.
+- A symbol name different from the function name returns `42804`; the second string after `AS` must equal the function name.
+- Omitting `LANGUAGE` or `RETURNS` is a `42601` syntax error, not a runtime one; only `LANGUAGE C` is supported and any other language returns `42601`.
+- Overloads are not supported: a function name has one declaration, and declaring the same name twice returns `42P07` regardless of the signature, as the next section shows.
+
+## 4. Duplicate declarations and dropped names
+
+When the name is already declared, any new declaration returns `42P07` whether or not the types match; argument count, argument type and library mismatches are only checked while the name is free, so the order of error rows depends on the current instance state. A dropped name is still taken by its declaration row, so a plain `CREATE FUNCTION` returns `42P07` and only `CREATE OR REPLACE FUNCTION` brings it back:
+
+```sql
+-- ERROR: 42P07
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42P07
+CREATE FUNCTION udf_add(x INTEGER, y INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42P07
+CREATE FUNCTION udf_add() RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+DROP FUNCTION udf_add;
+-- ERROR: 42P07
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+SELECT udf_add(41) AS result;
+```
+
+```text
+ERROR:  42P07
+ERROR:  42P07
+ERROR:  42P07
+DROP FUNCTION
+ERROR:  42P07
+  name
+---------
+ udf_add
+(1 row)
+
+ result
+--------
+   1041
+(1 row)
+```
+
+- An existing name reports `42P07` first, so a `42804` for an argument-count mismatch can only be observed while the name is free; see the next section.
+- A dropped name is restored with `CREATE OR REPLACE FUNCTION`; `DROP FUNCTION` and `IF EXISTS` are covered in [drop and rebuild](#8-drop-and-rebuild).
+
+## 5. Declaration shape errors
+
+While the name is free, a declaration whose shape does not match the library signature returns `42804`. Each declaration below uses a name that is not taken, so it does not hit `42P07` first; each block is the first declaration on a fresh instance:
+
+```sql
+-- ERROR: 42804
+CREATE FUNCTION shape_two_args(x INTEGER, y INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION shape_zero_args() RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION shape_wrong_type(x BIGINT) RETURNS BIGINT AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION shape_wrong_return(x INTEGER) RETURNS BIGINT AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION shape_wrong_symbol(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_double' LANGUAGE C;
+```
+
+```text
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+```
+
+- A wrong argument count, wrong argument type, wrong return type or a symbol name different from the function name all return `42804`, not `42601`; `42601` is reserved for syntax errors.
+- A failed declaration leaves no declaration row: `hyleon_functions()` has no such name and calling it returns `42883`.
+- A wrong function name is the harder one to spot: the SQL function name is the symbol the library registers, and a name the library does not know returns `42804`; check the function name against the table above first.
+
+## 6. Library path and file errors
+
+A wrong library name returns `58030`; an absolute path that exists but is not a loadable function library returns `22P02`; a path outside the search directory returns `42501`; relative path spellings are rejected as well:
+
+```sql
+-- ERROR: 58030
+CREATE FUNCTION no_such_library(x INTEGER) RETURNS INTEGER AS 'not_a_library' LANGUAGE C;
+-- ERROR: 42501
+CREATE FUNCTION udf_outside(x INTEGER) RETURNS INTEGER AS '/etc/hyleon_outside.bin' LANGUAGE C;
+-- ERROR: 22P02
+CREATE FUNCTION not_a_library_file(x INTEGER) RETURNS INTEGER AS '/etc/hosts' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_path_escape(x INTEGER) RETURNS INTEGER AS '../library/hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_path_dot(x INTEGER) RETURNS INTEGER AS './hyleon_test_udf', 'udf_add' LANGUAGE C;
+```
+
+```text
+ERROR:  58030
+ERROR:  42501
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42804
+```
+
+- A wrong bare name and a missing file both return `58030`; an out-of-bounds path string returns `42501`.
+- An existing file that is not a function library returns `22P02`; a relative library spelling is not a bare name and returns `42804`.
+- The library name is the base name without the suffix; writing the extension suffix in a declaration is not a bare name.
+- The deployment places library files; clients never transfer them, and a declaration only validates the path and the symbol.
+
+## 7. Call branches
+
+At call time argument types must match the `arguments` column; a wrong argument count returns `42883`, a type mismatch returns `22P02` or `42804`, and a schema-qualified name returns `42703`. `NULL` arguments follow the library's implementation:
+
+```sql
+SELECT udf_add(41) AS result;
+-- ERROR: 22P02
+SELECT udf_add('abc');
+-- ERROR: 42804
+SELECT udf_add(1.5);
+-- ERROR: 42703
+SELECT public.udf_add(41);
+-- ERROR: 42883
+SELECT udf_add(1, 2);
+SELECT udf_add(NULL) AS null_result;
+SELECT udf_pair('/cam_0', 41) = udf_pair('/other', 41) AS same_result;
+```
+
+```text
+ result
+--------
+   1041
+(1 row)
+
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42703
+ERROR:  42883
+ null_result
+-------------
+
+(1 row)
+
+ same_result
+-------------
+ f
+(1 row)
+```
+
+- A wrong argument count is `42883`; a string that cannot be converted to a number is `22P02`, and a numeric spelling that does not match is `42804`.
+- Instance-level functions do not support `schema.function` syntax and return `42703`; after switching catalogs a bare-name call is not found either, see the call branches in [CREATE FUNCTION](/en/sql-language/functions-and-operators/udf/create-function/).
+- A scalar function gives `NULL` for a `NULL` argument; a table function treats `NULL` as an empty set or raises the library's own error, depending on the library.
+- Branch on the SQLSTATE from [errors](/en/appendixes/errors/), not on the error text.
+
+## 8. Drop and rebuild
+
+`DROP FUNCTION` removes the declaration and returns a command tag; the declaration row stays with `state = 'disabled'`, and calling it returns `22P02`. A plain `CREATE FUNCTION` on a dropped name returns `42P07`, so only `CREATE OR REPLACE FUNCTION` restores it; a second `DROP` returns `42P01`, and `IF EXISTS` is idempotent:
+
+```sql
+DROP FUNCTION udf_pair;
+-- ERROR: 22P02
+SELECT udf_pair('/cam_0', 41) AS score;
+-- ERROR: 42P07
+CREATE FUNCTION udf_pair(uri VARCHAR, n INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_pair' LANGUAGE C;
+CREATE OR REPLACE FUNCTION udf_pair(uri VARCHAR, n INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_pair' LANGUAGE C;
+SELECT udf_pair('/cam_0', 41) AS score;
+DROP FUNCTION udf_pair;
+-- ERROR: 42P01
+DROP FUNCTION udf_pair;
+DROP FUNCTION IF EXISTS udf_pair;
+SELECT name, state FROM hyleon_functions() WHERE name = 'udf_pair';
+```
+
+```text
+DROP FUNCTION
+ERROR:  22P02
+ERROR:  42P07
+  name
+---------
+ udf_pair
+(1 row)
+
+ score
+-------
+   537
+(1 row)
+
+DROP FUNCTION
+ERROR:  42P01
+DROP FUNCTION
+   name   |  state
+----------+----------
+ udf_pair | disabled
+(1 row)
+```
+
+- A drop ends the declaration and the call relationship only; the library file on disk stays.
+- `disabled` does not free the name; always rebuild with `CREATE OR REPLACE FUNCTION`, since a plain `CREATE FUNCTION` after `DROP FUNCTION` hits `42P07`.
+- A same-named macro in the default catalog is dropped by `DROP FUNCTION` as well and then returns `42883` when called; see the [macros guide](/en/sql-language/guides/macros/).
+- Dropping again after a restore returns to `disabled`; the declaration row never goes away.
+
+## 9. Checking state with hyleon_functions()
+
+`hyleon_functions()` returns eight declaration columns per declared function: `name`, `arguments`, `returns`, `library`, `content_digest`, `state`, `created_at`, `restore_error`. `arguments` and `returns` are the declared type lists; parameter names and table-function column names are not kept:
+
+```sql
+SELECT name, arguments, returns, library, state
+FROM hyleon_functions()
+ORDER BY name;
+```
+
+```text
+    name     |    arguments    |    returns    |    library     | state
+-------------+-----------------+---------------+----------------+--------
+ udf_add     | INTEGER         | INTEGER       | hyleon_test_udf | active
+ udf_columns | VARCHAR         | TABLE(BIGINT) | hyleon_test_udf | active
+ udf_double  | INTEGER         | INTEGER       | hyleon_test_udf | active
+ udf_pair    | VARCHAR,INTEGER | INTEGER       | hyleon_test_udf | active
+ udf_range   | BIGINT          | TABLE(BIGINT) | hyleon_test_udf | active
+(5 rows)
+```
+
+`state` has three values: `active` is callable, `disabled` was dropped by `DROP FUNCTION` but keeps its declaration row, and `unavailable` means the last startup could not load it, with the reason in `restore_error`. Digest and creation time vary with the library file and the execution:
+
+```sql
+SELECT name, state, length(content_digest) AS digest_length, created_at IS NOT NULL AS has_created_at
+FROM hyleon_functions()
+WHERE name IN ('udf_add', 'udf_range')
+ORDER BY name;
+```
+
+```text
+   name    | state  | digest_length | has_created_at
+-----------+--------+---------------+----------------
+ udf_add   | active |            64 | t
+ udf_range | active |            64 | t
+(2 rows)
+```
+
+- `content_digest` is a digest of the library file and tells whether the file changed; `created_at` is the declaration time and varies with the execution.
+- A `disabled` row holds the function name until `OR REPLACE` restores that name.
+- For `unavailable`, check `restore_error` first: usually the library file was moved away or replaced by a different build.
+- `library` and `content_digest` show which library and which bytes are actually loaded; the digest changes when the file changes.
+
+## 10. Checking declarations through system views
+
+`pg_proc` lists declared names and types, and `pg_extension` lists installed extensions. Table functions have an empty `prorettype` in `pg_proc` because their return shape is `TABLE(...)`; a dropped declaration is still visible in `pg_proc`:
+
+```sql
+SELECT proname, proargtypes, prorettype
+FROM pg_proc
+WHERE proname LIKE 'udf_%'
+ORDER BY proname;
+```
+
+```text
+   proname   |    proargtypes    | prorettype
+-------------+-------------------+------------
+ udf_add     | {INTEGER}         | INTEGER
+ udf_columns | {VARCHAR}         |
+ udf_double  | {INTEGER}         | INTEGER
+ udf_pair    | {VARCHAR,INTEGER} | INTEGER
+ udf_range   | {BIGINT}          |
+(5 rows)
+```
+
+```sql
+SELECT extname, extversion
+FROM pg_extension
+ORDER BY extname;
+```
+
+```text
+    extname      |    extversion
+-----------------+-------------------
+ hyleon_test_udf | 0.1.0
+ core_functions | v0.1.0-c384279d4b
+ httpfs         | 77392a7207
+ icu            | v0.1.0-c384279d4b
+ json           | v0.1.0-c384279d4b
+ parquet        | v0.1.0-c384279d4b
+ physical_ai    | c384279d4b
+(7 rows)
+```
+
+- `pg_proc` reflects names and types only; use `hyleon_functions()` for state and digest.
+- The suffix of `extversion` varies with the build; check extension versions against the live output instead of copying it.
+- Built-in extensions load at instance startup; functions used by business queries come from the matching extension.
+
+## 11. Deployment path, signatures and policy
+
+The deployment defaults of `hyleon_dynamic_library_path` and `allow_community_extensions` decide what can be declared and loaded. The former maps from `engine.dynamic_library_path`; the latter cannot be changed at runtime:
+
+```sql
+SHOW allow_community_extensions;
+SHOW allow_extension_repositories;
+SHOW active_grammar_extensions;
+```
+
+```text
+ allow_community_extensions
+----------------------------
+ f
+(1 row)
+
+ allow_extension_repositories
+------------------------------
+ undecided
+(1 row)
+
+ active_grammar_extensions
+---------------------------
+ {physical_ai}
+(1 row)
+```
+
+```sql
+-- ERROR: 22P02
+SET allow_community_extensions = true;
+-- ERROR: 22P02
+RESET allow_community_extensions;
+SET allow_extension_repositories = 'allowed';
+-- ERROR: 22P02
+SET allow_extension_repositories = 'undecided';
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+SET
+ERROR:  22P02
+```
+
+- `allow_community_extensions` defaults to `false` and rejects both `SET` and `RESET` with `22P02`.
+- `allow_extension_repositories` defaults to `undecided`; at runtime it can only move from `undecided` to `allowed` or `forbidden`, or from `allowed` to `forbidden`, and returning to `undecided` gives `22P02`.
+- `active_grammar_extensions` is a deployment setting and client changes return `55P02`.
+- Library signature checking is controlled by the deployment key `engine.require_library_signature`, which requires signatures by default; only a test instance with checking off has `allow_unsigned_extensions = true`.
+- For the full repository registration flow see the [extensions and user-defined functions guide](/en/sql-language/guides/extensions-and-udf/); for the deployment keys see [extensions and function libraries](/en/administration/extensions/).
+
+## 12. Restart recovery and declaration lifecycle
+
+Declarations live in the metadata store; at startup the server loads the libraries again in declaration order. If the file is present and unchanged the state stays `active`; if the file was moved away or replaced by a different build, startup loading fails and the state becomes `unavailable` with a `restore_error`; a dropped declaration stays `disabled` after a restart.
+
+```sql
+SELECT name, state, restore_error
+FROM hyleon_functions()
+ORDER BY name;
+```
+
+```text
+    name     |  state   | restore_error
+-------------+----------+---------------
+ udf_add     | active   |
+ udf_columns | active   |
+ udf_double  | active   |
+ udf_pair    | disabled |
+ udf_range   | active   |
+(5 rows)
+```
+
+- A failed restore does not silently delete the declaration; the row stays and `restore_error` records the reason, and the state returns to `active` after the file is fixed and the server restarts.
+- Loaded code cannot be unloaded while running; replacing a library file needs a restart and a new file, do not overwrite the bytes the running process has mapped.
+- Adding a declaration needs no restart; a dropped declaration keeps its `disabled` row across restarts.
+- Declaration and library file versions must match: after changing a library file, declare again with the new signature; declarations do not follow file replacement automatically.
+- The startup summary logs the restore counts `functions=`, `functions_disabled=`, `functions_changed=` and `functions_skipped=` for the deployment log.
+
+## 13. Limits and error quick reference
+
+| Symptom | SQLSTATE | Cause and fix |
+| --- | --- | --- |
+| Library missing on declaration | `58030` | Bare name not found in `hyleon_dynamic_library_path`; check the name and directory |
+| Search directory empty | `22P02` | Session value cleared by `RESET`; `SET` an absolute path back or restart |
+| Signature differs from library | `42804` | Declare the signature the library registers; check argument count, argument types and return type |
+| Symbol name differs from function name | `42804` | Make the second `AS` string equal to the function name, or rename the function |
+| Overwrite a symbol from another library | `42804` | One symbol belongs to one library; switch back to the original |
+| Name already declared | `42P07` | Use `CREATE OR REPLACE`, `IF NOT EXISTS`, or `DROP FUNCTION` first |
+| Declaration without `LANGUAGE` or `RETURNS` | `42601` | Add the `LANGUAGE C` and `RETURNS` clauses |
+| Language other than `C` | `42601` | Only `LANGUAGE C` is supported |
+| Catalog- or schema-qualified function name | `42804` | Write the bare name only |
+| Library path outside the search directory | `42501` | Put the library in the `engine.dynamic_library_path` directory |
+| Path exists but is not a library | `22P02` | Use the function library file placed by the deployment |
+| Wrong argument type at call time | `22P02` / `42804` | Pass values matching the `arguments` column of `hyleon_functions()` |
+| Wrong argument count at call time | `42883` | Pass arguments matching the signature |
+| Schema-qualified call | `42703` | Instance-level functions take bare names only |
+| Call a dropped function | `22P02` | Restore with `CREATE OR REPLACE` or stop calling it |
+| Drop an already dropped name | `42P01` | Add `IF EXISTS` |
+| Change the community extension switch | `22P02` | Change the deployment config and restart; `SET`/`RESET` are refused at runtime |
+| Change repository policy back to `undecided` | `22P02` | Policy only tightens at runtime; change the config and restart |
+| Change a deployment-level setting | `55P02` | Change the config file and restart |
+
+## 14. Pre-launch checklist
+
+1. The deployment places libraries in the absolute directory behind `engine.dynamic_library_path`, readable only by the deployment.
+2. Confirm the value of `engine.require_library_signature`: production keeps checking on; a test instance with checking off is recorded explicitly.
+3. Check `SHOW hyleon_dynamic_library_path` and `SHOW allow_community_extensions` for what the session sees.
+4. Declare one minimal scalar function and call it, then verify `state` and `content_digest` in `hyleon_functions()`.
+5. When replacing a library file, switch to a new file and restart, then check the startup summary and `restore_error`.
+6. Keep the previous library file and config, and record the declaration list, digest and check results for rollback.
+
+## 15. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Why does a declaration fail after `RESET hyleon_dynamic_library_path` | The session value is cleared to an empty string and the search directory is empty; `SET` an absolute path back |
+| Why is `CREATE OR REPLACE` output not a command tag | It returns a one-row `name` result set; handle it as a result set in scripts |
+| Can I declare a dropped name with plain `CREATE FUNCTION` | No, it returns `42P07`; use `CREATE OR REPLACE FUNCTION` |
+| Are parameter names kept | No; the `arguments` column is a type list only |
+| Where do table function result column names come from | From the `RETURNS TABLE(...)` list in the declaration; types come from the library |
+| How do `disabled` and `unavailable` differ | `disabled` is an explicit `DROP`; `unavailable` is a failed startup restore, see `restore_error` |
+| Why is a function listed but not callable | The declaration was dropped or the library was not loaded; check `state` and `restore_error` in `hyleon_functions()` |
+| Can the library live in another directory | No, it must be under `engine.dynamic_library_path`; outside returns `42501` |
+| Can a function name carry a schema | No, functions are instance-level; a prefixed declaration returns `42804` |
+
+## 16. Related
+
+- [Extensions and user-defined functions guide](/en/sql-language/guides/extensions-and-udf/)
+- [Extensions and function libraries](/en/administration/extensions/)
+- [Extension loading and user-defined functions tutorial](/en/tutorial/extensions/)
+- [CREATE FUNCTION](/en/sql-language/functions-and-operators/udf/create-function/)
+- [DROP FUNCTION](/en/sql-language/functions-and-operators/udf/drop-function/)
+- [Configuration reference](/en/administration/configuration/)
+- [Errors](/en/appendixes/errors/)

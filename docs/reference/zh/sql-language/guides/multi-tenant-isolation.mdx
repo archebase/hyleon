@@ -1,0 +1,666 @@
+---
+title: 多租户隔离设计指南
+description: "在一个实例里隔离多租户数据的三条路径：共享 catalog 按 schema 分租户、每个租户一个 catalog、只读 catalog；实测隔离边界、命名冲突、跨库访问、search_path 路由、租户库生命周期与错误分支。"
+sidebar:
+  order: 61
+---
+
+## 本页范围
+
+Hyleon 的访问控制只有部署配置里的一个认证账号，没有 `GRANT`、角色与行级权限。要在同一个实例里给多个租户隔离数据，能用的边界只有三条：**catalog**（库级隔离，各租户对象互不可见）、**schema**（共享一个 catalog，按 schema 分租户）、**只读 catalog**（给报表或下游账号只读的一份）。本页按实测把这三条路径走一遍：每种布局怎么建、隔离到哪里、跨租户访问怎么写、命名会踩什么坑、租户库怎么删与恢复。
+
+- 建库、位置、只读注册、删除与恢复的完整操作见[数据库操作指南](/sql-language/guides/databases/)；schema 的创建、限定名与 search_path 解析见[Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)。
+- 只读事务、只读会话与只读 catalog 的完整边界见[只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)；存储位置与生命周期见[存储与生命周期](/administration/storage-and-lifecycle/)。
+- 连接池与按租户路由的连接参数见[连接池](/clients/connection-pooling/)；SQLSTATE 全表见[错误码](/appendixes/errors/)；能力矩阵见[能力矩阵](/appendixes/capability-matrix/)。
+
+示例在本机隔离实例上执行，挂载了可写的 `hyleon` 与只读的 `hyleon_ro` 两个 catalog，`default_storage_location` 指向示例目录 `/tmp/hyleon-example/local/defaults`。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误段先 `\set VERBOSITY sqlstate`，只保留 `ERROR:  <SQLSTATE>`；路径按示例路径记录，换实例后路径会变。
+
+## 1. 隔离边界从哪里来
+
+先确认能用来隔离的东西有哪些，再谈布局：
+
+| 边界 | 隔离效果 | 能做什么 | 不能做什么 |
+| --- | --- | --- | --- |
+| catalog（库） | 对象按库名字空间分开；对象只在所属库可见，可跨库用限定名读 | `CREATE DATABASE ... LOCATION` 独立位置；只读声明；删库与恢复 | 不能限制某个会话只能访问某个库：同一账号对所有挂载的库都有权限 |
+| schema | 共享一个 catalog，按 schema 分租户 | 建 schema、`search_path` 路由到租户 schema | 跨 schema 引用随时可写；没有 schema 级权限 |
+| 只读 catalog | 对某份库声明只读或只读挂载 | 读照常，DDL、DML 与维护返回 `25006` | 不能按表或按行只读；只读是整个 catalog 的声明 |
+
+- **没有账号级隔离**：实例只有一个认证账号（示例是 `hyleon`），`current_user` 对每个会话都是它；`GRANT` 与 `SET ROLE` 都不存在。多租户隔离只能落在 catalog 或 schema 这一层。
+- **只读是声明，不是授权**：`ownership = "read-only"` 是部署配置里这个 catalog 的属性，写到 `CREATE DATABASE` 上的是位置，写不到只读；只读要在配置文件或 `ATTACH ... (LANCE_READ_ONLY true)` 里声明。
+- **跨库访问不被拦**：只要会话能看到某个 catalog，就能用 `<catalog>.<schema>.<table>` 读它；隔离靠命名约定、只读声明与连接路由，不靠账号。
+
+## 2. 三种布局对照
+
+| 布局 | 做法 | 适合 | 代价与边界 |
+| --- | --- | --- | --- |
+| 共享 catalog，schema 分租户 | 一个 `analytics` 库里每个租户一个 schema | 租户多、数据量小、需要跨租户统一分析 | 跨 schema 引用不加判断就能写；没有权限区分 |
+| 每租户一个 catalog | `CREATE DATABASE tenant_alpha LOCATION ...` | 租户之间要物理隔离或分别备份、只读分发 | 每个库各自维护位置与生命周期；跨库查询要写全名 |
+| 每租户一个只读 catalog | 对租户库或租户目录做只读挂载 | 报表、下游同步、只读副本 | 只读是整个 catalog 的声明，写入全拒 `25006` |
+
+- 选型先问三件事：租户之间要不要物理分开（`LOCATION`）、有没有按租户只读的下游、需不需要跨租户统一查询。
+- 共享 catalog + schema 的边界最“软”：同一 `search_path` 里写裸表名会命中第一个有同名表的 schema，租户之间靠 schema 名区分，写错 schema 不会报错而是读到别的租户。
+- 每租户一个 catalog 的边界最“硬”：默认 `search_path` 只指向当前 catalog 的 schema，`USE` 到哪个库读到哪个库，跨库必须显式写全名。
+
+## 3. 准备示例
+
+后面两种布局共用一份示例库与租户。先重建 `analytics`，在它的 `public` 之外建两个租户 schema `tenant_alpha`、`tenant_beta`，各建一张 `events` 表写入两行。这一段可以整块重跑：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS tenant_alpha;
+CREATE SCHEMA IF NOT EXISTS tenant_beta;
+CREATE TABLE tenant_alpha.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+CREATE TABLE tenant_beta.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO tenant_alpha.events VALUES (1, 'login', 9.5), (2, 'logout', 0.4);
+INSERT INTO tenant_beta.events VALUES (1, 'login', 20.0), (2, 'purchase', 1240.0);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `DROP DATABASE IF EXISTS`、`PURGE DATABASE IF EXISTS` 与 `CREATE DATABASE` 返回 `ok` 结果集；`CREATE SCHEMA`、`CREATE TABLE` 是命令标签；`INSERT ... VALUES` 返回 `Count` 结果表再跟 `INSERT 0 2`。
+- 两个租户的表同名不同 schema（`tenant_alpha.events` 与 `tenant_beta.events`），后面的布局 A 都用这两张表。
+
+## 4. 布局 A：共享 catalog，schema 分租户
+
+先看这种布局在 system catalog 与 `SHOW` 里怎么呈现。两个租户的表都在同一个 `analytics` 库里，`table_schema` 区分归属：
+
+```sql
+USE analytics;
+SELECT table_catalog, table_schema, table_name
+FROM information_schema.tables
+WHERE table_schema IN ('tenant_alpha', 'tenant_beta')
+ORDER BY table_schema, table_name;
+```
+
+```text
+SET
+ table_catalog | table_schema | table_name
+---------------+--------------+------------
+ analytics     | tenant_alpha | events
+ analytics     | tenant_beta  | events
+(2 rows)
+```
+
+- `table_catalog` 两行都是 `analytics`，租户归属只在 `table_schema` 列上；没有隐藏的租户字段。
+- 要跨租户统一查询就显式写 schema 名再 `UNION ALL`，结果按租户与 id 排序固定顺序：
+
+```sql
+USE analytics;
+SELECT 'tenant_alpha' AS tenant, id, kind, amount FROM tenant_alpha.events
+UNION ALL
+SELECT 'tenant_beta', id, kind, amount FROM tenant_beta.events
+ORDER BY tenant, id;
+```
+
+```text
+SET
+    tenant    | id |   kind   | amount
+--------------+----+----------+--------
+ tenant_alpha |  1 | login    |    9.5
+ tenant_alpha |  2 | logout   |    0.4
+ tenant_beta  |  1 | login    |     20
+ tenant_beta  |  2 | purchase |   1240
+(4 rows)
+```
+
+- 同库跨 schema 查询和普通查询一样，不加限定也能写；所以 schema 隔离只靠命名，不阻止任何读写。
+
+### 4.1 用 search_path 路由到租户 schema
+
+租户上下文用一个会话级 `SET search_path` 就能切：切到 `tenant_alpha` 之后 `current_schema()` 返回租户 schema，`SHOW TABLES` 与裸表名都会指向它：
+
+```sql
+USE analytics;
+SET search_path = 'tenant_alpha';
+SHOW search_path;
+SELECT current_schema() AS schema;
+SELECT id, kind FROM events ORDER BY id;
+```
+
+```text
+SET
+SET
+      search_path
+------------------------
+ analytics.tenant_alpha
+(1 row)
+
+    schema
+--------------
+ tenant_alpha
+(1 row)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `search_path` 显示为 `<当前 catalog>.<schema>`（这里是 `analytics.tenant_alpha`），说明这个设置绑定在当前 catalog 上。
+- 同一会话里把 `search_path` 切到另一个租户 schema，裸表名 `events` 就读到了 `tenant_beta` 的表，不需要改 SQL：
+
+```sql
+USE analytics;
+SET search_path = 'tenant_beta';
+SELECT id, kind FROM events ORDER BY id;
+```
+
+```text
+SET
+SET
+ id |   kind
+----+----------
+  1 | login
+  2 | purchase
+(2 rows)
+```
+
+- `SET search_path` 只对当前连接有效：新连接回到默认值；`USE` 切到别的 catalog 后再 `USE` 回来，`search_path` 回到 `<catalog>.public`：
+
+```sql
+USE hyleon;
+USE analytics;
+SHOW search_path;
+```
+
+```text
+SET
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+```
+
+- **路由要放在连接上**：连接池把连接还给别的请求前要 `RESET search_path` 或每条请求重新 `SET`，否则下一个请求会读到上一个租户的 schema。
+- `search_path` 不能设成全局：`SET GLOBAL search_path` 返回 `42P01`（消息说明该选项不能全局设置）。能全局设的只有 `threads` 这类普通设置，`SET GLOBAL threads = 4` 返回 `SET`，`RESET` 恢复：
+
+```sql
+\set VERBOSITY sqlstate
+SET GLOBAL search_path = 'analytics.tenant_alpha';
+```
+
+```text
+ERROR:  42P01
+```
+```sql
+SET GLOBAL threads = 4;
+SHOW threads;
+RESET threads;
+```
+
+```text
+SET
+ threads
+---------
+       4
+(1 row)
+
+RESET
+```
+
+## 5. 布局 B：每租户一个 catalog
+
+一个租户一个库，租户的归属落在 `pg_database` 的一行上。先删旧的同名租户库再建两个带 `LOCATION` 的库：
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS tenant_alpha;
+PURGE DATABASE IF EXISTS tenant_alpha;
+DROP DATABASE IF EXISTS tenant_beta;
+PURGE DATABASE IF EXISTS tenant_beta;
+CREATE DATABASE tenant_alpha LOCATION '/tmp/hyleon-example/tenant-alpha';
+CREATE DATABASE tenant_beta LOCATION '/tmp/hyleon-example/tenant-beta';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 每个 `CREATE DATABASE` 返回单行 `ok` 结果集；`DROP` 与 `PURGE` 也返回 `ok`。
+- `LOCATION` 写绝对路径；写相对路径会被接受并按服务端进程工作目录解析（实测返回 `ok`），换工作目录或换进程后找不到，示例一律写绝对路径。
+
+两个租户库各自建 `public.events` 并写入数据。`USE` 切库后 `current_database()` 改变，表建在各自库里：
+
+```sql
+USE tenant_alpha;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 9.5), (2, 'logout', 0.4);
+SELECT * FROM public.events ORDER BY id;
+USE tenant_beta;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 20.0), (2, 'purchase', 1240.0);
+SELECT * FROM public.events ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |    9.5
+  2 | logout |    0.4
+(2 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |   kind   | amount
+----+----------+--------
+  1 | login    |     20
+  2 | purchase |   1240
+(2 rows)
+```
+
+- 两个库都有一张同名的 `public.events`，内容不同；`USE` 决定当前库，不会因为库同名互相影响。
+- `USE` 成功返回 `SET` 标签；`INSERT ... VALUES` 返回 `Count` 与 `INSERT 0 2`；查询前先 `SELECT` 核对读回的就是对应租户的数据。
+
+### 5.1 租户库在 pg_database 里的样子
+
+每个租户一行，`location` 是建库时给的位置，`storage` 与 `ownership` 记录位置类别与声明：
+
+```sql
+USE hyleon;
+SELECT datname, state, location, storage, ownership
+FROM pg_catalog.pg_database
+WHERE datname IN ('tenant_alpha', 'tenant_beta')
+ORDER BY datname;
+```
+
+```text
+SET
+   datname    | state |            location             | storage | ownership
+--------------+-------+---------------------------------+---------+-----------
+ tenant_alpha | live  | /tmp/hyleon-example/tenant-alpha | local   | managed
+ tenant_beta  | live  | /tmp/hyleon-example/tenant-beta  | local   | managed
+(2 rows)
+```
+
+- 用 `CREATE DATABASE ... LOCATION` 建的库 `storage` 是 `local`、`ownership` 是 `managed`；`ownership` 只有 `managed`、`read-write` 与 `read-only` 三类，默认是 `managed`。
+- 这个查询是租户库清单的入口：要核对“租户库有几个、位置在哪、是否只读”就查 `pg_catalog.pg_database`。
+
+### 5.2 不给 LOCATION 时的默认位置
+
+省略 `LOCATION` 时，库落在 `default_storage_location` 下的同名子目录里。先读出默认存储位置，再建一个不带位置的库：
+
+```sql
+USE hyleon;
+SHOW hyleon_default_storage_location;
+DROP DATABASE IF EXISTS tenant_gamma;
+PURGE DATABASE IF EXISTS tenant_gamma;
+CREATE DATABASE tenant_gamma;
+SELECT datname, location FROM pg_catalog.pg_database WHERE datname = 'tenant_gamma';
+```
+
+```text
+SET
+  hyleon_default_storage_location
+-----------------------------------
+ /tmp/hyleon-example/local/defaults
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname    |                    location
+--------------+------------------------------------------------
+ tenant_gamma | /tmp/hyleon-example/local/defaults/tenant_gamma
+(1 row)
+```
+
+- `hyleon_default_storage_location` 显示 `default_storage_location` 的当前取值（示例是 `/tmp/hyleon-example/local/defaults`，实际取值按部署配置核对）。
+- 不带 `LOCATION` 的 `CREATE DATABASE tenant_gamma` 建在 `<默认存储位置>/tenant_gamma`，`location` 一列就是拼出来的完整路径；这个值是从配置推导的，不是写死的。
+- 要按租户挂到别的磁盘或对象存储，就显式写 `LOCATION`；要统一放在一处，就依赖默认位置。
+
+### 5.3 租户库名与 schema 名冲突
+
+租户 schema 名与 catalog 名重名时会撞车。`analytics` 里先建一个和租户 catalog 同名的 schema，`tenant_alpha.events` 就会被当成两义引用，建表报 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE SCHEMA IF NOT EXISTS tenant_alpha;
+CREATE TABLE tenant_alpha.events (id BIGINT);
+```
+
+```text
+SET
+CREATE SCHEMA
+ERROR:  42804
+```
+
+- 规则：schema 名不要和任何 catalog 名（包括别的租户库）撞；这条冲突只有在别的 catalog 也叫 `tenant_alpha` 时才会出现。
+- ## 6. 跨租户访问
+
+每租户一个 catalog 时，默认 `search_path` 只认当前库。跨库读必须写全名 `<catalog>.<schema>.<table>`，跨库合并查询也一样：
+
+```sql
+SELECT 'tenant_alpha' AS tenant, id, kind, amount
+FROM tenant_alpha.public.events
+UNION ALL
+SELECT 'tenant_beta', id, kind, amount
+FROM tenant_beta.public.events
+ORDER BY tenant, id;
+```
+
+```text
+    tenant    | id |   kind   | amount
+--------------+----+----------+--------
+ tenant_alpha |  1 | login    |    9.5
+ tenant_alpha |  2 | logout   |    0.4
+ tenant_beta  |  1 | login    |     20
+ tenant_beta  |  2 | purchase |   1240
+(4 rows)
+```
+
+- 当前库是 `hyleon`，查询照样能从 `tenant_alpha` 与 `tenant_beta` 读：**跨库读不被拦**，这就是为什么隔离要靠部署路由而不是权限。
+- 跨库写同样可行：对能看到的租户库写表、建表都行，除非那个库声明了只读。
+- 引用不存在的库或表返回 `42P01`，与普通“对象不存在”同一个码：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT * FROM tenant_gamma.public.events;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+## 7. 只读租户
+
+### 7.1 部署里声明的只读 catalog
+
+配置文件里的 `[[catalog]] ownership = "read-only"` 给整份 catalog 声明只读；示例实例挂载的 `hyleon_ro` 就是这种。读写行为与边界见[只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)，本页只核对它在 `SHOW DATABASES` 与 `pg_database` 里的样子：
+
+```sql
+SHOW DATABASES;
+```
+
+```text
+     name     | state |                    location
+--------------+-------+------------------------------------------------
+ hyleon        | live  | /tmp/hyleon-example/local/lake
+ hyleon_ro     | live  | /tmp/hyleon-example/local/lake-ro
+ analytics    | live  | /tmp/hyleon-example/analytics
+ system       | live  |
+ tenant_alpha | live  | /tmp/hyleon-example/tenant-alpha
+ tenant_beta  | live  | /tmp/hyleon-example/tenant-beta
+ tenant_gamma | live  | /tmp/hyleon-example/local/defaults/tenant_gamma
+(7 rows)
+```
+
+- `hyleon_ro` 在 `SHOW DATABASES` 里 `state = live`、`location` 是只读位置；`ownership` 一列在 `pg_database` 里是 `read-only`（见第 5.1 节的同列）。
+- 只读声明在部署配置里；运行期 `CREATE DATABASE` 建不出只读库。
+
+### 7.2 用 ATTACH 只读挂载一个租户目录
+
+租户目录已经存在时，可以把它只读挂载成另一个 catalog，给报表或下游读。`ATTACH ... (TYPE LANCE, LANCE_READ_ONLY true)` 返回 `Success` 结果集，挂载行在 `pg_database` 里 `location`、`storage`、`ownership` 为空：
+
+```sql
+USE hyleon;
+ATTACH '/tmp/hyleon-example/tenant-alpha' AS tenant_alpha_ro
+  (TYPE LANCE, LANCE_READ_ONLY true);
+SELECT datname, state, location, storage, ownership
+FROM pg_catalog.pg_database
+WHERE datname IN ('tenant_alpha', 'tenant_alpha_ro')
+ORDER BY datname;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+     datname     | state |            location             | storage | ownership
+-----------------+-------+---------------------------------+---------+-----------
+ tenant_alpha    | live  | /tmp/hyleon-example/tenant-alpha | local   | managed
+ tenant_alpha_ro | live  |                                 |         |
+(2 rows)
+```
+
+- 读照常：
+
+```sql
+USE tenant_alpha_ro;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- 写入被拒 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE tenant_alpha_ro;
+CREATE TABLE public.events (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- 只读挂载是**整个 catalog** 的声明：建表、写入、`CREATE INDEX`、维护都返回 `25006`，读不拒。
+- 只读挂载的 `pg_database` 行 `location` 为空：原始位置在 `ATTACH` 语句里，核对时不要以为 `location` 丢了。
+- 租户目录被另一个实例或可写 catalog 同时读写时不要只读挂载同一份数据做写入副本；只读副本用独立的同步或备份流程。
+
+## 8. 租户库的生命周期
+
+租户下线用 `DROP DATABASE`：对象按名不可见，记录与数据保留，可以用 `RESTORE DATABASE` 恢复。删库后 `pg_database` 里那一行也不可见：
+
+```sql
+USE hyleon;
+DROP DATABASE tenant_beta;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'tenant_beta';
+RESTORE DATABASE tenant_beta;
+SELECT datname, state, location FROM pg_catalog.pg_database WHERE datname = 'tenant_beta';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname   | state |            location
+-------------+-------+--------------------------------
+ tenant_beta | live  | /tmp/hyleon-example/tenant-beta
+(1 row)
+```
+
+- `DROP DATABASE` 与 `RESTORE DATABASE` 返回 `ok` 结果集；删除后一行也查不到，恢复后 `state = live` 且 `location` 与删除前一致。
+- 要物理清理租户数据用 `PURGE DATABASE`，这是唯一没有逆操作的动作；删库前先备份租户目录与元数据存储。
+- 租户库的删、恢复与清理也只能在自动提交下执行，不能放进显式事务。
+
+## 9. 错误分支与 SQLSTATE
+
+| 操作 | SQLSTATE | 原因 | 处理 |
+| --- | --- | --- | --- |
+| 建同名租户库 `CREATE DATABASE tenant_alpha` | `42P07` | 同名库已存在 | 先 `DROP` 再建，或建库前查 `pg_database` |
+| `USE no_such_catalog` | `42P01` | 目标 catalog 不存在 | 查 `SHOW DATABASES` 或 `pg_database`，别按错误文本猜 |
+| 读 `tenant_gamma.public.events` | `42P01` | 库在但表不存在（或库不对） | 用 `SHOW TABLES FROM` 核对对象 |
+| schema 名与 catalog 名重名 | `42804` | 限定两义引用 | schema 名避开所有 catalog 名 |
+| 只读 catalog 上建表或写入 | `25006` | 只读是 catalog 声明 | 换可写 catalog，不要重试 |
+| `SET GLOBAL search_path = ...` | `42P01` | `search_path` 不能全局设置 | 在每条连接上 `SET`，或连接池归还前 `RESET` |
+
+同名库重复创建的实测输出：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE DATABASE tenant_alpha;
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+`USE` 不存在的库的实测输出：
+
+```sql
+\set VERBOSITY sqlstate
+USE no_such_catalog;
+```
+
+```text
+ERROR:  42P01
+```
+
+## 10. 连接池与租户路由
+
+- 实例只有一个账号；租户路由只能靠**连接级状态**或**明确写全名**：建连参数、`SET search_path`、`USE <tenant_catalog>` 都是连接级的，不能全局生效。
+- 每租户一个 catalog 的部署里，应用侧用连接池按租户粘定连接（或每请求 `USE`），不要把带租户状态的连接归还进共享池。
+- 共享 catalog + schema 的部署里，每条请求显式 `SET search_path = '<tenant_schema>'`，并在归还连接前 `RESET search_path`；连接池与 `DISCARD ALL` 的行为见[连接池](/clients/connection-pooling/)。
+- 下游只读消费者给一份只读 catalog 或只读挂载，不要给可写连接；只读以外的边界都靠约定。
+
+## 11. 限制与部署核对
+
+- 没有 `GRANT`、角色、`SET ROLE`、行级安全与 schema 级权限：任何能连上实例的账号都能访问所有挂载的 catalog。
+- 只读是 catalog 属性，不是用户属性；只读 catalog 上的写入全部 `25006`，读不受限。
+- `pg_database` 里每租户一行，`location` 是建库位置，只在用 `LOCATION`（或默认位置）建库时有值；只读挂载的行 `location` 为空。
+- 租户库的命名、位置与只读声明是部署期决定；运行期改不了只读声明，改位置要删库重建并用 `COPY FROM DATABASE` 或导出导入搬数据。
+- 共享元数据存储的部署里多个实例共用同一个元数据存储，并发 DDL 冲突按 `40001` 重试；部署形态与备份见[架构总览](/internals/architecture/)与[备份与恢复](/administration/backup-and-restore/)。
+
+## 12. 检查清单
+
+| 项 | 检查 |
+| --- | --- |
+| 布局 | 共享 catalog + schema、每租户一个 catalog、只读副本，三选一写进部署文档 |
+| 命名 | 租户 schema 名不与其他 catalog 同名；租户库名唯一 |
+| 位置 | 租户库的 `location` 指向约定的位置，或明确使用默认存储位置 |
+| 路由 | 每条连接显式 `USE` 或 `SET search_path`，归还连接前 `RESET` |
+| 只读 | 下游只用只读 catalog 或只读挂载；写入返回 `25006` 时不重试 |
+| 生命周期 | 租户下线走 `DROP`，确认可恢复；彻底清理走 `PURGE` 前先备份 |
+| 核对 | `SHOW DATABASES` 与 `pg_catalog.pg_database` 里的库数、位置与 `ownership` 符合预期 |
+
+## 13. 清理
+
+示例创建了 `analytics` 库、三个租户库与前两个库的目录。清理时先删库再删目录；只删示例目录，不要动 `/tmp/hyleon-example/` 下的其他数据：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS tenant_alpha;
+PURGE DATABASE IF EXISTS tenant_alpha;
+DROP DATABASE IF EXISTS tenant_beta;
+PURGE DATABASE IF EXISTS tenant_beta;
+DROP DATABASE IF EXISTS tenant_gamma;
+PURGE DATABASE IF EXISTS tenant_gamma;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```bash
+rm -rf /tmp/hyleon-example/local /tmp/hyleon-example/analytics /tmp/hyleon-example/tenant-alpha /tmp/hyleon-example/tenant-beta
+```
+
+- 清理前确认没有实例还在读这些目录；示例里的只读挂载 `tenant_alpha_ro` 在实例退出后消失。
+
+## 相关
+
+- [数据库操作指南](/sql-language/guides/databases/)
+- [Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)
+- [只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)
+- [存储与生命周期](/administration/storage-and-lifecycle/)
+- [连接池](/clients/connection-pooling/)
+- [错误码](/appendixes/errors/)
+- [能力矩阵](/appendixes/capability-matrix/)

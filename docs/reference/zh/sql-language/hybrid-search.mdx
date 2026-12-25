@@ -1,0 +1,383 @@
+---
+title: 混合检索
+description: lance_hybrid_search 的语法、参数、融合打分方式、索引写法与限制，附逐块实测输出。
+sidebar:
+  order: 8
+---
+
+## 本页范围
+
+`lance_hybrid_search` 是表函数：同时做向量 KNN 检索与全文检索，按融合分排序返回命中的行。两路各自可以没有索引，没有索引时扫描数据。本页给它的语法、参数、融合打分与索引写法；调优与召回评估见[全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)，组件函数见[向量检索](/sql-language/vector-search/)与[全文检索](/sql-language/full-text-search/)。
+
+本页示例在 `analytics` 库的 `public` schema 下执行，准备块可以整块重跑。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误块先 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。`MetricsJSON`、`size_bytes`、数据版本与索引路径中的实例目录随实例、数据与执行历史变化，正文只说明字段含义。
+
+## 语法
+
+```text
+lance_hybrid_search(<path>, <vector_column>, <vector>, <text_column>, <text>
+                    [, k => 10, alpha => 0.5, oversample_factor => 4,
+                       nprobes => N, refine_factor => N,
+                       use_index => true, prefilter => false])
+```
+
+| 形式 | 写法 |
+| --- | --- |
+| 位置参数 | 五个都必需，依次为数据集、向量列、查询向量、文本列与查询文本。 |
+| 命名参数 | `name => value` 形式，可任意顺序、按需省略；全部有默认值。 |
+| 表函数调用 | 出现在 `FROM` 子句里，可配 `WHERE` 与 `ORDER BY`。 |
+
+## 参数
+
+位置参数：
+
+| 参数 | 类型 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `<path>` | VARCHAR | 表名或数据集路径。表名按 `search_path` 解析。 | 表或列不存在返回 `58030`。 |
+| `<vector_column>` | VARCHAR | 向量列，必须是定长数组 `FLOAT[N]` 或 `DOUBLE[N]`。 | 列是普通列或变长列表返回 `58030`。 |
+| `<vector>` | `FLOAT[]` 或 `DOUBLE[]` | 查询向量，维度必须与列一致，不能为空。 | 维度不符返回 `58030`。 |
+| `<text_column>` | VARCHAR | 参与全文检索的文本列。 | 列不是文本类型返回 `58030`。 |
+| `<text>` | VARCHAR | 查询文本。 | 位置参数不足返回 `42883`。 |
+
+命名参数：
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `k` | BIGINT | 10 | 返回行数，必须大于 0。 |
+| `alpha` | FLOAT | 0.5 | 融合权重，取值 0 到 1；越大越偏向向量。 |
+| `oversample_factor` | INTEGER | 4 | 两路各取 `k × oversample_factor` 行参与融合，必须大于等于 1。 |
+| `nprobes` | BIGINT | 未指定 | 向量检索探测的分区数，必须大于 0。 |
+| `refine_factor` | BIGINT | 未指定 | 向量检索的重排倍数，必须大于 0。 |
+| `use_index` | BOOLEAN | `true` | 为 `true` 时向量检索走向量索引；没有索引时回退扫描。 |
+| `prefilter` | BOOLEAN | `false` | 为 `true` 时按外层 `WHERE` 先过滤再检索。 |
+
+- `k => 0`、`oversample_factor => 0`、`alpha => 1.5`、`nprobes => 0`、`refine_factor => 0` 都返回 `22P02`。
+- 没有 `explain_verbose` 参数，传它返回 `42804`。
+- `filter` 关键字可以写但被忽略，结果与不写相同；要过滤用外层 `WHERE`，见[过滤](#过滤)。
+
+## 描述
+
+- 位置参数选择数据集、向量列、查询向量、文本列与查询文本；命名参数控制融合权重、候选倍数与过滤时机。
+- 返回数据集自身的全部列，再加三列 FLOAT：`_distance`、`_score`、`_hybrid_score`；结果按 `_hybrid_score` 降序。只被一路命中的行，另一路的列是 NULL。
+- 两路各取 `k × oversample_factor` 个候选后按行合并；融合分是 `alpha` × 向量相似度 + `(1 - alpha)` × 文本分数，两项各自按本批的最小值与最大值归一化，再取前 `k` 行。
+- 向量路径的度量由向量索引的 `metric_type` 决定（默认 `l2`，返回平方距离）；没有索引时用 `l2` 扫描。文本路径的匹配规则见[全文检索](/sql-language/full-text-search/)。
+
+## 示例表
+
+先建 `analytics` 库、切进去，建带向量列的表并写入三行；下面各节都基于这张表：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id        BIGINT,
+  label     VARCHAR,
+  text      VARCHAR,
+  embedding FLOAT[4]
+);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy', [0.1, 0.2, 0.3, 0.4]::FLOAT[4]),
+  (2, 'two',   'document two dog',   [0.9, 0.1, 0.1, 0.5]::FLOAT[4]),
+  (3, 'three', 'other text puppy',   [0.4, 0.3, 0.2, 0.1]::FLOAT[4]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `DROP TABLE` 与 `PURGE TABLE` 让准备块可重跑；不 `PURGE` 就重建同名表返回 `42P07`。
+- 向量列声明成 `FLOAT[N]` 或 `DOUBLE[N]`；文本列声明成 `VARCHAR`。写入向量的长度要与声明维度一致。
+
+## 不带索引的混合检索
+
+两路都没有索引时扫描数据：向量一路用 `l2` 平方距离，文本一路按原文精确匹配。查询向量贴近第 `1` 行，文本 `puppy` 命中第 `1`、`3` 行；第 `2` 行只被向量一路命中，`_score` 为空：
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.5)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id | _distance  |   _score   | _hybrid_score
+----+------------+------------+---------------
+  1 |          0 | 0.47000363 |          0.75
+  3 | 0.20000002 | 0.47000363 |     0.6071428
+  2 |  0.6999999 |            |             0
+(3 rows)
+```
+
+- 只被一路命中的行，另一路的列是 NULL；第 `2` 行没有文本分数。
+- 融合分由两路各自在本批内的最小、最大值归一化后加权；这批里 `alpha => 0.5` 时第 `1` 行的 `0.75` 与第 `3` 行的 `0.6071428` 都由两路贡献。
+- 结果按 `_hybrid_score` 降序；`ORDER BY _hybrid_score DESC, id` 固定并列时的顺序。
+
+## 建索引
+
+两路都可以建索引：向量列建 `IVF_*` 索引，文本列建 `INVERTED` 索引。建索引后向量一路按索引度量计算 `_distance`，文本一路按分词归一化匹配：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE INDEX events_idx ON analytics.public.events
+  USING IVF_FLAT (embedding) WITH (num_partitions = 1, metric_type = 'l2');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SHOW INDEXES FROM analytics.public.events;
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.5)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | index_type |  columns  | rows_indexed | size_bytes |                 details
+-----------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_idx      | IVF_FLAT   | embedding |            3 |       1144 | {"num_partitions":1,"metric_type":"L2"}
+ events_text_idx | INVERTED   | text      |            3 |       3900 | {}
+(2 rows)
+
+ id | _distance  |   _score   | _hybrid_score
+----+------------+------------+---------------
+  3 | 0.20000002 | 0.52354836 |     0.8571428
+  1 |          0 | 0.44713858 |           0.5
+  2 |  0.6999999 |            |             0
+(3 rows)
+```
+
+- 建索引后文本分数按分词归一化重算（第 `3` 行 `0.52354836`、第 `1` 行 `0.44713858`），融合分随之变化；`_distance` 仍按 `l2` 平方距离。
+- 索引名在实例内唯一；两路各自可以只建一个索引，也可以都不建。
+- 向量索引的参数见[向量检索](/sql-language/vector-search/)；文本索引的参数见[全文检索](/sql-language/full-text-search/)。
+
+## 融合权重 alpha
+
+`alpha` 越大越偏向向量，越小越偏向文本。查询向量贴近第 `1` 行，`puppy` 命中第 `1`、`3` 行：
+
+```sql
+SELECT id, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.9)
+ORDER BY _hybrid_score DESC, id;
+SELECT id, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.1)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id | _hybrid_score
+----+---------------
+  1 |           0.9
+  3 |     0.7428571
+  2 |             0
+(3 rows)
+
+ id | _hybrid_score
+----+---------------
+  3 |     0.9714285
+  1 |           0.1
+  2 |             0
+(3 rows)
+```
+
+- `alpha => 0.9` 更偏向向量，第 `1` 行排到最前；`alpha => 0.1` 更偏向文本，第 `3` 行排到最前。
+- `alpha` 只在 0 到 1 之间；越界或非有限值返回 `22P02`。
+- `oversample_factor` 越大候选越多、融合越稳，代价也越高；调参顺序见[全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)。
+
+## 过滤
+
+混合检索用外层 `WHERE` 过滤；`prefilter => true` 时先按外层条件过滤再检索，返回行数可能少于 `k`：
+
+```sql
+SELECT id, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.5, prefilter => true)
+WHERE label = 'three'
+ORDER BY _hybrid_score DESC, id;
+SELECT id
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.5)
+WHERE label = 'three'
+ORDER BY id;
+```
+
+```text
+ id | _hybrid_score
+----+---------------
+  3 |           0.5
+(1 row)
+
+ id
+----
+  3
+(1 row)
+```
+
+- `prefilter => false`（默认）先取 `k` 行再过滤，条件选择性高时可能返回不足 `k` 行；`prefilter => true` 先过滤再检索。
+- `filter` 关键字可以写但被忽略，结果与不写相同；过滤用外层 `WHERE`。`prefilter => true` 配外层 `WHERE` 即可。
+- 挂载为 catalog 的表同样用外层 `WHERE` 过滤。
+
+## 计划
+
+用 `EXPLAIN (FORMAT JSON)` 读 `physical_plan` 的 `extra_info`：检索模式、`k`、两路参数、`alpha`、`oversample_factor` 与索引状态都在这里；没有索引时索引状态显示 `(flat scan)`：
+
+```sql
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'text', 'puppy', k => 5, alpha => 0.5);
+```
+
+```text
+  explain_key  |                             explain_value
+---------------+------------------------------------------------------------------------
+ physical_plan | [                                                                     +
+               |     {                                                                 +
+               |         "name": "LANCE_HYBRID_SEARCH",                                +
+               |         "children": [],                                               +
+               |         "extra_info": {                                               +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |             "Lance Search Backend": "dataset_scan",                   +
+               |             "Lance Search Mode": "hybrid",                            +
+               |             "Lance K": "5",                                           +
+               |             "Lance Prefilter": "false",                               +
+               |             "Lance Dataset Cache Hit": "false",                       +
+               |             "Lance FTS Index": "events_text_idx",                     +
+               |             "Lance Vector Column": "embedding",                       +
+               |             "Lance Text Column": "text",                              +
+               |             "Lance Vector Query Dim": "4",                            +
+               |             "Lance Text Query": "puppy",                              +
+               |             "Lance Nprobes": "0",                                     +
+               |             "Lance Refine Factor": "0",                               +
+               |             "Lance Use Index": "true",                                +
+               |             "Lance Alpha": "0.500000",                                +
+               |             "Lance Oversample Factor": "4",                           +
+               |             "Projections": "id",                                      +
+               |             "Estimated Cardinality": "1"                              +
+               |         }                                                             +
+               |     }                                                                 +
+               | ]
+(1 row)
+```
+
+- 计划里的路径与数据集缓存命中随实例与执行历史变化；判断走没走索引看索引状态与绑定计划。
+- 普通 `EXPLAIN` 只显示算子名，不显示这些明细。
+- 表上有哪些索引，用 `SHOW INDEXES FROM <表名>` 查。
+
+## 错误分支
+
+下面每条错误都来自本实例实测，`-- ERROR:` 后是 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', k => 0);
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', oversample_factor => 0);
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', alpha => 1.5);
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', nprobes => 0);
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', refine_factor => 0);
+-- ERROR: 42804
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', explain_verbose => true);
+-- ERROR: 42883
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text');
+-- ERROR: 58030
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'label', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy');
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42883
+ERROR:  58030
+```
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `22P02` | `k`、`nprobes`、`refine_factor` 为 0 或负数；`oversample_factor` 小于 1；`alpha` 越界。 | 传合法范围的值；`nprobes`、`refine_factor` 不写就用默认。 |
+| `42804` | 传了不存在的命名参数（如 `explain_verbose`）。 | 去掉它；要看计划细节用 `EXPLAIN (FORMAT JSON)`。 |
+| `42883` | 位置参数少于 5 个，函数签名不匹配。 | 补齐五个位置参数。 |
+| `58030` | 向量列不是定长数组；文本列不是文本类型；表或列不存在。 | 声明 `FLOAT[N]` 或 `DOUBLE[N]`；核对表名与 `search_path`。 |
+
+- 错误消息是英文，SQLSTATE 是稳定的分类依据；本页只固定 SQLSTATE 与触发条件。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 结果行数少于 `k` | 外层 `WHERE` 先检索后过滤 | 调大 `k`，或用 `prefilter => true` |
+| 没有索引也能返回结果 | 两路各自回退扫描 | 建索引前用扫描结果作基线，核对索引召回 |
+| 改了 `alpha` 排序就变 | 融合是两路归一化后的加权 | 固定 `k` 与 `oversample_factor` 再调 `alpha` |
+| 结果顺序不保证 | 只按 `_hybrid_score` 降序，并列时由输入决定 | 加第二排序键 `id` |
+| `filter` 写了没效果 | 该关键字被忽略 | 用外层 `WHERE`，或 `prefilter => true` |
+| 文本一路区分大小写 | 没有倒排索引时按原文精确匹配 | 建 `INVERTED` 索引，或按原文大小写查询 |
+| 新写入的行未被索引覆盖 | 索引不自动覆盖新 fragment | 重建索引或做索引维护 |
+
+## 相关
+
+- [全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)
+- [检索是怎么工作的](/sql-language/how-retrieval-works/)
+- [向量检索](/sql-language/vector-search/)
+- [全文检索](/sql-language/full-text-search/)
+- [CREATE INDEX](/sql-language/ddl/create-index/)
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [函数与运算符](/sql-language/functions-and-operators/)

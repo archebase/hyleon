@@ -1,0 +1,821 @@
+---
+title: 图像、视频与 MCAP 函数
+description: 快速开始：用图像缩放与解码、视频帧提取与 MCAP 录制读取函数处理媒体数据。
+sidebar:
+  order: 28
+---
+
+## 本章范围
+
+完成基础查询后，用本页练习业务域里的媒体函数：图像缩放与解码、视频与 H.264/fMP4 帧处理、MCAP 录制文件的通道、图像、视频与传感器读取。完整函数签名见[函数参考](/sql-language/functions-and-operators/)，输入形态与组合细节见[图像、视频与 MCAP 函数指南](/sql-language/function-guides/domain-functions-media/)。本页示例在隔离实例上执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；示例文件放在 `/tmp/hyleon-example/functions/`，第 0 节给出构造这些文件的实测 SQL；视频样本文件由部署提供。
+
+## 0. 构造示例文件（实测）
+
+示例读取服务端可读的文件：编码图像、H.264 码流、fMP4 分段与 MCAP 录制。把下面的文件放到服务端可读的 `/tmp/hyleon-example/functions/` 目录，路径与示例逐字一致：
+
+| 文件 | 内容 | 用途 | 构造方式 |
+| --- | --- | --- | --- |
+| `episode.mcap` | 录制：图像 topic 与 IMU topic 各 2 条消息 | `mcap_episode`、`mcap_topics`、`mcap_messages` 等 | `COPY ... TO ... (FORMAT mcap ...)` 写出，见下文 |
+| `frames.mcap` | 录制：6 帧 2×1 mono8 图像 | `mcap_images`、`mcap_images_fmp4_*` | 同上 |
+| `imu.mcap` | 录制：1 条 IMU 消息 | `mcap_imu_samples` | 同上 |
+| `video.mcap` | 录制：2 帧 H.264 压缩视频 | `mcap_video_*`、`mcap_access_units` | 由 `frames.h264` 拆访问单元后封装写出，见第 4 节 |
+| `frames.h264` | H.264 码流（2 帧） | `decode_h264_*`、`h264_access_units`、`video_gop_split` | 服务端样本文件 |
+| `init.mp4` | fMP4 初始化段 | `decode_fmp4_*`、`video_probe` | 服务端样本文件 |
+| `fragment.m4s` | fMP4 媒体片段 | `decode_fmp4_*` | 服务端样本文件 |
+
+- 文件由服务端读取，路径必须是绝对路径且运行账号可读；不能传客户端本地路径。
+- 目录要先在服务端建好：`COPY ... TO '<路径>'` 写出文件，但不创建父目录。
+- `episode.mcap`、`frames.mcap`、`imu.mcap` 与 `video.mcap` 用 `COPY ... TO ... (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon')` 从查询结果写出，读者可以在任意实例上重建；`frames.h264`、`init.mp4` 与 `fragment.m4s` 来自服务端预置的样本文件，随部署提供，SQL 不生成它们。
+- 文件名与路径是示例约定，换到共享环境时把路径换成受控目录下的对应文件。
+
+### 录制文件行列约定
+
+`COPY ... TO ... (FORMAT mcap ...)` 的输入是一张查询结果表，列按名字取值：`topic`、`data` 必填，`schema_name`、`schema_encoding`、`schema_data`、`message_encoding`、`sequence`、`log_time_ns` 与 `publish_time_ns` 省略时由选项或默认值补齐。写出返回 `Count` 表。`data` 是消息载荷的字节串；下面用 CDR 编码的合成载荷：2×1 mono8 图像，以及带 9.81 m/s² 重力的 IMU 样本。十六进制字面量用 `from_hex(...)` 转成 `BLOB`。
+
+### 写出 episode.mcap
+
+图像与 IMU 两个 topic 各 2 条消息，`log_time_ns` 取 0 与 1000000；用 CTE 放两段载荷，再按消息数展开：
+
+```sql
+\set VERBOSITY sqlstate
+COPY (
+  WITH payloads(topic, schema_name, n, hex) AS (VALUES
+    ('/camera/image_raw', 'sensor_msgs/msg/Image', 2,
+     '0001000000000000000000000400000063616d000100000002000000060000006d6f6e6f3800000002000000020000007f7f'),
+    ('/imu/data', 'sensor_msgs/msg/Imu', 2,
+     '00010000000000000000000004000000696d7500000000000000000000000000000000000000000000000000000000000000f03f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000009a9999999999b93f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001f85eb51b89e2340000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000')
+  )
+  SELECT p.topic, p.schema_name, 'ros2msg' AS schema_encoding, 'cdr' AS message_encoding,
+         from_hex(p.hex) AS data, (t.i + 1)::BIGINT AS sequence, (t.i * 1000000)::BIGINT AS log_time_ns
+  FROM payloads p
+  CROSS JOIN generate_series(0, p.n - 1) AS t(i)
+) TO '/tmp/hyleon-example/functions/episode.mcap' (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon');
+```
+
+```text
+ Count
+-------
+     4
+(1 row)
+```
+
+- 图像载荷 50 字节，IMU 载荷 316 字节；`sequence` 从 1 开始，`log_time_ns` 是 0 与 1000000。
+- 不写 `schema_data` 时 `mcap_schemas` 的 `encoding` 仍按 `schema_encoding` 返回；schema 名称来自 `schema_name` 列。
+- `topic` 与 `sequence` 的组合保证每条消息在录制里唯一。
+
+### 写出 frames.mcap
+
+6 帧 2×1 mono8 图像，每帧一条消息；同一段图像载荷重复 6 次：
+
+```sql
+\set VERBOSITY sqlstate
+COPY (
+  SELECT '/camera/image_raw' AS topic, 'sensor_msgs/msg/Image' AS schema_name, 'ros2msg' AS schema_encoding,
+         'cdr' AS message_encoding, from_hex('0001000000000000000000000400000063616d000100000002000000060000006d6f6e6f3800000002000000020000007f7f') AS data,
+         (t.i + 1)::BIGINT AS sequence, (t.i * 1000000)::BIGINT AS log_time_ns
+  FROM generate_series(0, 5) AS t(i)
+) TO '/tmp/hyleon-example/functions/frames.mcap' (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon');
+```
+
+```text
+ Count
+-------
+     6
+(1 row)
+```
+
+### 写出 imu.mcap
+
+只有 IMU topic 的单条消息，供 `mcap_imu_samples` 的示例读取：
+
+```sql
+\set VERBOSITY sqlstate
+COPY (
+  SELECT '/imu/data' AS topic, 'sensor_msgs/msg/Imu' AS schema_name, 'ros2msg' AS schema_encoding,
+         'cdr' AS message_encoding, from_hex('00010000000000000000000004000000696d7500000000000000000000000000000000000000000000000000000000000000f03f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000009a9999999999b93f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001f85eb51b89e2340000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000') AS data,
+         1::BIGINT AS sequence, 0::BIGINT AS log_time_ns
+) TO '/tmp/hyleon-example/functions/imu.mcap' (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon');
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+```
+
+### 核对写出的录制
+
+写出完成后用录制摘要与通道函数确认文件内容；第 4 节继续读取主题、消息与图像：
+
+```sql
+SELECT mcap_profile, mcap_library, recording_start_time_ns, recording_end_time_ns
+FROM mcap_episode('/tmp/hyleon-example/functions/episode.mcap');
+SELECT topic, message_count FROM mcap_topics('/tmp/hyleon-example/functions/episode.mcap') ORDER BY topic;
+SELECT topic, sequence, octet_length(data) AS data_bytes
+FROM mcap_messages('/tmp/hyleon-example/functions/episode.mcap') ORDER BY topic, sequence;
+```
+
+```text
+ mcap_profile | mcap_library | recording_start_time_ns | recording_end_time_ns
+--------------+--------------+-------------------------+-----------------------
+ ros2         | hyleon        |                       0 |               1000000
+(1 row)
+
+       topic       | message_count
+-------------------+---------------
+ /camera/image_raw |             2
+ /imu/data         |             2
+(2 rows)
+
+       topic       | sequence | data_bytes
+-------------------+----------+------------
+ /camera/image_raw |        1 |         50
+ /camera/image_raw |        2 |         50
+ /imu/data         |        1 |        316
+ /imu/data         |        2 |        316
+(4 rows)
+```
+
+- 写出的录制与示例读取的文件是同一份格式：`mcap_episode` 给 profile、写入库与起止时间，`mcap_topics` 汇总每个 topic 的消息数。
+- `data_bytes` 是消息载荷的字节数，由 `from_hex(...)` 的输入决定；换载荷后这两个数是核对点。
+- 写出与读取在同一个实例上完成；换实例时重跑本节即可重建文件，不依赖仓库里的文件。
+
+### 视频样本文件
+
+`frames.h264`、`init.mp4` 与 `fragment.m4s` 是服务端放置的样本：H.264 码流 2 帧，fMP4 初始化段与媒体片段来自同一条编码流。SQL 不生成它们，部署方把同名文件放到 `/tmp/hyleon-example/functions/` 或受控目录即可；第 3 节用它们演示 `video_probe`、`decode_h264_*` 与 `decode_fmp4_*`。
+
+## 1. 数据形态
+
+| 形态 | 说明 |
+| --- | --- |
+| 编码图像 | `BYTEA` 中的 JPEG、PNG 或 WebP；返回编码图像时默认 JPEG |
+| 像素平面 | 解码后的原始像素，按平面与位深描述 |
+| 图像列表 | 一次解码多帧得到的有序列表，元素仍是编码图像 |
+| 码流 | H.264 或 fMP4 字节；帧号从 0 开始 |
+| 录制消息 | MCAP 文件里的通道、schema、消息与附件 |
+| 录制文件 | 服务端可读路径或表里的字节列 |
+
+## 2. 图像处理
+
+先解码一张编码图像为原始像素，再核对长度与缩放结果。`image_pixels` 接收像素编码，返回字节串；`image_resize` 把编码图像等比缩放到最长边不超过给定值。下面用 1×1 的 PNG 与 2×2 的目标尺寸演示：
+
+```sql
+SELECT image_pixels({'width': 1, 'height': 1, 'step': 3, 'encoding': 'rgb8', 'is_bigendian': false, 'data': '\x00\x00\x00'::BLOB}, 'rgb8') AS result;
+SELECT octet_length(image_resize(from_base64('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), 2, 2)) AS result;
+```
+
+```text
+  result
+----------
+ \x000000
+(1 row)
+
+ result
+--------
+     70
+(1 row)
+```
+
+- `image_pixels` 的目标编码必须在支持范围内；输入字节不是 JPEG、PNG 或 WebP 时报 `22P02`。
+- `image_resize` 等比缩放，不会拉伸；最长边不超过给定尺寸，可另给质量参数控制编码质量。
+- 返回的是编码图像字节，长度随编码与质量变化；文档里的字节数只用于在本页数据上核对。
+
+深度图与相机内参可以把像素反投影为三维点。`reproject_image_to_3d` 接收 16 位深度图、相机内参与位姿，返回含 `x`、`y`、`z`（米）与 `d`（毫米）的点列表：
+
+```sql
+SELECT reproject_image_to_3d(
+  {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x00\x00\x01\x00\x02\x00\x03\x00'::BLOB},
+  {'width': 16, 'height': 16, 'distortion_model': 'plumb_bob',
+   'k': [100.0, 0.0, 8.0, 0.0, 100.0, 8.0, 0.0, 0.0, 1.0],
+   'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+   'p': [100.0, 0.0, 8.0, 0.0, 0.0, 100.0, 8.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+   'd': [0.0, 0.0, 0.0, 0.0, 0.0]},
+  {'t_ns': TIMESTAMP '2026-01-01 00:00:00', 'position': [0.0, 0.0, 0.0], 'orientation': [0.0, 0.0, 0.0, 1.0]}
+) AS result;
+```
+
+```text
+                                                                                    result
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"{'x': -7.000000000000001e-05, 'y': -8e-05, 'z': 0.001, 'd': 1}","{'x': -0.00012, 'y': -0.00016, 'z': 0.002, 'd': 2}","{'x': -0.00015, 'y': -0.00024, 'z': 0.003, 'd': 3}"}
+(1 row)
+```
+
+- 深度必须是 16 位（`mono16`），位深或编码不对会得到错误数值或报错；反投影按行执行，批量处理先用低分辨率样本验证参数。
+- 内参 `k`/`r`/`p` 与图像尺寸要匹配，位姿是相机到世界坐标的变换；矩阵维度与像素坐标系不一致时结果不可用。
+- 返回点列表的顺序与输入像素顺序一致；大图的结果集很大，先在少量行上核对参数。
+
+## 3. 视频解码
+
+先看容器信息，再按帧号解码。`video_probe` 读取视频文件容器，返回每条视频流的编码、尺寸、帧数与帧率：
+
+```sql
+SELECT stream_index, codec, width, height, fps FROM video_probe('/tmp/hyleon-example/functions/init.mp4');
+```
+
+```text
+ stream_index | codec | width | height |  fps
+--------------+-------+-------+--------+-------
+            0 | h264  |    64 |     48 | 10240
+(1 row)
+```
+
+- `video_probe` 是表函数，返回每条视频流一行；`fps` 随容器时间基与帧时长决定。
+- H.264 码流用 `decode_h264_all` 取全部帧，`decode_h264_frame` 取指定帧，`decode_h264_frames` 按帧号列表取多帧；帧号从 0 开始：
+
+```sql
+SELECT array_length(decode_h264_all(b.content), 1) AS frame_count FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+SELECT octet_length(decode_h264_frame(b.content, 0)) AS frame_bytes FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+SELECT array_length(decode_h264_frames(b.content, [0, 1]), 1) AS frame_count FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+```
+
+```text
+ frame_count
+-------------
+           2
+(1 row)
+
+ frame_bytes
+-------------
+        1967
+(1 row)
+
+ frame_count
+-------------
+           2
+(1 row)
+```
+
+- 码流是 `BLOB` 列或 `read_blob(...)` 的结果；帧号越界报 `22P02`。
+- 列表版本返回图像列表，结果量大时按条数分页；单帧函数逐行执行。
+
+不看图像内容、只想核对码流结构时，用 `h264_access_units` 拆访问单元、用 `video_gop_split` 按 GOP 切分；两者都返回结构体数组，取下标与字段名读取：
+
+```sql
+SELECT array_length(h264_access_units(b.content), 1) AS units,
+       h264_access_units(b.content)[1].is_keyframe AS first_key
+FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+SELECT array_length(video_gop_split(b.content), 1) AS gops,
+       video_gop_split(b.content)[1].first_frame AS first_frame,
+       video_gop_split(b.content)[1].frame_count AS frames
+FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+```
+
+```text
+ units | first_key
+-------+-----------
+     2 | t
+(1 row)
+
+ gops | first_frame | frames
+------+-------------+--------
+    1 |           0 |      2
+(1 row)
+```
+
+- 2 帧码流拆出 2 个访问单元，第一个是 IDR 关键帧（`is_keyframe` 为 `t`）；`video_gop_split` 按关键帧切出 1 个 GOP，含 2 帧。
+- 访问单元的 `data` 字段是帧数据本身，核对数量与关键帧标志时只选标量字段，避免把整帧字节拉回结果。
+- 每次调用都会重新拆流；同一块里多次取下标比重复调用省事。
+
+fMP4 分段先给初始化段 `init.mp4`，再给媒体片段 `fragment.m4s`：
+
+```sql
+SELECT octet_length(decode_fmp4_frame(i.content, f.content, 0)) AS frame_bytes
+FROM read_blob('/tmp/hyleon-example/functions/init.mp4') i,
+     read_blob('/tmp/hyleon-example/functions/fragment.m4s') f;
+SELECT array_length(decode_fmp4_frames(i.content, f.content, [0, 1]), 1) AS frame_count
+FROM read_blob('/tmp/hyleon-example/functions/init.mp4') i,
+     read_blob('/tmp/hyleon-example/functions/fragment.m4s') f;
+```
+
+```text
+ frame_bytes
+-------------
+        1608
+(1 row)
+
+ frame_count
+-------------
+           2
+(1 row)
+```
+
+- 初始化段与媒体片段必须来自同一条编码流；二者不匹配时解码失败。
+- `decode_fmp4_frames` 按帧号列表解码多帧，帧号从 0 开始。
+- 需要逐帧核对时先读少量帧，再扩大范围。
+
+## 4. MCAP 录制读取
+
+MCAP 录制按四层读取：先看录制摘要、通道与主题，再按 topic 与时间窗取消息。下面是 `episode.mcap` 的摘要、主题、通道与 schema：
+
+```sql
+SELECT mcap_profile, mcap_library, recording_start_time_ns, recording_end_time_ns
+FROM mcap_episode('/tmp/hyleon-example/functions/episode.mcap');
+SELECT topic, message_count, first_log_time_ns, last_log_time_ns
+FROM mcap_topics('/tmp/hyleon-example/functions/episode.mcap')
+ORDER BY topic;
+SELECT channel_id, topic, message_encoding
+FROM mcap_channels('/tmp/hyleon-example/functions/episode.mcap')
+ORDER BY channel_id;
+SELECT schema_id, name, encoding
+FROM mcap_schemas('/tmp/hyleon-example/functions/episode.mcap')
+ORDER BY schema_id;
+```
+
+```text
+ mcap_profile | mcap_library | recording_start_time_ns | recording_end_time_ns
+--------------+--------------+-------------------------+-----------------------
+ ros2         | hyleon        |                       0 |               1000000
+(1 row)
+
+       topic       | message_count | first_log_time_ns | last_log_time_ns
+-------------------+---------------+-------------------+------------------
+ /camera/image_raw |             2 |                 0 |          1000000
+ /imu/data         |             2 |                 0 |          1000000
+(2 rows)
+
+ channel_id |       topic       | message_encoding
+------------+-------------------+------------------
+          1 | /camera/image_raw | cdr
+          2 | /imu/data         | cdr
+(2 rows)
+
+ schema_id |         name          | encoding
+-----------+-----------------------+----------
+         1 | sensor_msgs/msg/Image | ros2msg
+         2 | sensor_msgs/msg/Imu   | ros2msg
+(2 rows)
+```
+
+- `mcap_episode` 给出 profile、写入库与录制起止时间；起止时间单位是纳秒。
+- `mcap_topics` 汇总每个 topic 的消息数与首末时间；`mcap_channels` 给出通道与消息编码；`mcap_schemas` 给出 schema 名称与编码。
+- 先确认 topic 名称与消息数，再决定按时间窗读取的范围。
+
+按 topic 与序号取消息，先只选需要的列避免一次读出大字节：
+
+```sql
+SELECT topic, sequence, log_time_ns, octet_length(data) AS data_bytes
+FROM mcap_messages('/tmp/hyleon-example/functions/episode.mcap')
+ORDER BY topic, sequence;
+```
+
+```text
+       topic       | sequence | log_time_ns | data_bytes
+-------------------+----------+-------------+------------
+ /camera/image_raw |        1 |           0 |         50
+ /camera/image_raw |        2 |     1000000 |         50
+ /imu/data         |        1 |           0 |        316
+ /imu/data         |        2 |     1000000 |        316
+(4 rows)
+```
+
+- `mcap_messages` 返回通道、主题、序号、记录与发布时间、消息数据与文件偏移；按 `topic` 与时间过滤后再取数据列。
+- 结果顺序不以文件顺序保证，需要固定顺序时写 `ORDER BY`。
+- `data` 是编码后的消息字节，字节数随消息内容变化。
+
+图像与传感器 topic 用专用读取函数。`mcap_images` 读取原始图像消息，`mcap_imu_samples` 读取 IMU 消息：
+
+```sql
+SELECT source_topic, image_index, width, height, encoding
+FROM mcap_images('/tmp/hyleon-example/functions/frames.mcap')
+ORDER BY source_topic, image_index;
+```
+
+```text
+   source_topic    | image_index | width | height | encoding
+-------------------+-------------+-------+--------+----------
+ /camera/image_raw |           0 |     2 |      1 | mono8
+ /camera/image_raw |           1 |     2 |      1 | mono8
+ /camera/image_raw |           2 |     2 |      1 | mono8
+ /camera/image_raw |           3 |     2 |      1 | mono8
+ /camera/image_raw |           4 |     2 |      1 | mono8
+ /camera/image_raw |           5 |     2 |      1 | mono8
+(6 rows)
+```
+
+```sql
+SELECT source_topic, sample_index, linear_acceleration_z
+FROM mcap_imu_samples('/tmp/hyleon-example/functions/imu.mcap')
+ORDER BY source_topic, sample_index;
+```
+
+```text
+ source_topic | sample_index | linear_acceleration_z
+--------------+--------------+-----------------------
+ /imu/data    |            0 |                  9.81
+(1 row)
+```
+
+- `mcap_images` 返回主题、图像序号、时间戳、宽高、编码、步长与像素数据；只选需要的列，避免一次拉回像素。
+- `mcap_imu_samples` 返回时间戳、姿态四元数、角速度与线加速度。
+- 没有对应消息的 topic 返回空结果而不是报错；例如 `episode.mcap` 里没有位姿与相机标定消息：
+
+```sql
+SELECT source_topic, pose_index FROM mcap_poses('/tmp/hyleon-example/functions/episode.mcap') ORDER BY source_topic;
+SELECT source_topic, camera_index FROM mcap_camera_infos('/tmp/hyleon-example/functions/episode.mcap') ORDER BY source_topic;
+```
+
+```text
+ source_topic | pose_index
+--------------+------------
+(0 rows)
+
+ source_topic | camera_index
+--------------+--------------
+(0 rows)
+```
+
+图像序列可以用一组 `mcap_images_fmp4_*` 函数编码为 fMP4。先取初始化段，再按 GOP 与帧取分片与索引：
+
+```sql
+SELECT source_topic, width, height, pixel_format, init_bytes
+FROM mcap_images_fmp4_init('/tmp/hyleon-example/functions/frames.mcap', 3);
+SELECT source_topic, gop_index, image_count, width, height, pixel_format
+FROM mcap_images_fmp4_gops('/tmp/hyleon-example/functions/frames.mcap', 3)
+ORDER BY gop_index;
+SELECT source_topic, image_index, gop_index, index_in_gop, width, height
+FROM mcap_images_fmp4_frames('/tmp/hyleon-example/functions/frames.mcap', 3)
+ORDER BY image_index;
+```
+
+```text
+   source_topic    | width | height | pixel_format | init_bytes
+-------------------+-------+--------+--------------+------------
+ /camera/image_raw |     2 |      1 | gray8        |        758
+(1 row)
+
+   source_topic    | gop_index | image_count | width | height | pixel_format
+-------------------+-----------+-------------+-------+--------+--------------
+ /camera/image_raw |         0 |           3 |     2 |      1 | gray8
+ /camera/image_raw |         1 |           3 |     2 |      1 | gray8
+(2 rows)
+
+   source_topic    | image_index | gop_index | index_in_gop | width | height
+-------------------+-------------+-----------+--------------+-------+--------
+ /camera/image_raw |           0 |         0 |            0 |     2 |      1
+ /camera/image_raw |           1 |         0 |            1 |     2 |      1
+ /camera/image_raw |           2 |         0 |            2 |     2 |      1
+ /camera/image_raw |           3 |         1 |            0 |     2 |      1
+ /camera/image_raw |           4 |         1 |            1 |     2 |      1
+ /camera/image_raw |           5 |         1 |            2 |     2 |      1
+(6 rows)
+```
+
+- 第二个参数是 GOP 分组帧数；6 帧按每组 3 帧切成 2 个 GOP。
+- `mcap_images_fmp4_init` 返回像素格式、宽高与 init 字节；`mcap_images_fmp4_gops` 按 GOP 返回首帧、帧数与分片字节；`mcap_images_fmp4_frames` 返回逐帧索引。
+- 分片字节长度随像素格式与 GOP 帧数变化，这里用固定样本核对。
+
+### 录制视频（video.mcap）
+
+含视频轨道的录制用另一组函数读取：`mcap_video_tracks` 看轨道，`mcap_video_frames` 按帧、`mcap_video_gops` 按 GOP、`mcap_access_units` 取访问单元。先按第 0 节的约定构造 `video.mcap`：把 `frames.h264` 拆成访问单元，用 `encode_compressed_video` 封装成 `CompressedVideo` 消息，再以 `COPY ... TO ... (FORMAT mcap ...)` 写出：
+
+```sql
+\set VERBOSITY sqlstate
+COPY (
+  SELECT '/cam_0/compressed' AS topic, 'foxglove.CompressedVideo' AS schema_name, 'protobuf' AS schema_encoding,
+         'protobuf' AS message_encoding,
+         encode_compressed_video('h264', a.au.data, (1000000000 + a.au.frame_index)::BIGINT, 'cam0') AS data,
+         (a.au.frame_index + 1)::BIGINT AS sequence, (1000000000 + a.au.frame_index) AS log_time_ns
+  FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b,
+       LATERAL (SELECT unnest(h264_access_units(b.content)) AS au) a
+) TO '/tmp/hyleon-example/functions/video.mcap' (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon');
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+```
+
+- `encode_compressed_video('h264', <帧字节>, <记录时间纳秒>, <frame_id>)` 把一帧封装成 `CompressedVideo` 消息的字节；`schema_name` 取 `foxglove.CompressedVideo` 时视频轨道函数才能把这列识别为视频。
+- `frames.h264` 拆成 2 个访问单元：首帧是关键帧，第二帧不是；时间戳从 1000000000 纳秒起每帧加 1。
+
+先看轨道信息，再按帧、按 GOP 与按访问单元读取：
+
+```sql
+SELECT source_topic, frame_id, image_width, image_height, nominal_fps
+FROM mcap_video_tracks('/tmp/hyleon-example/functions/video.mcap', 20);
+SELECT source_topic, frame_index, gop_index, frame_index_in_gop, is_keyframe, frame_time_ns, frame_bytes
+FROM mcap_video_frames('/tmp/hyleon-example/functions/video.mcap', 20)
+ORDER BY frame_index;
+SELECT source_topic, gop_index, first_frame_index, frame_count, starts_with_keyframe
+FROM mcap_video_gops('/tmp/hyleon-example/functions/video.mcap', 20)
+ORDER BY gop_index;
+SELECT source_topic, frame_index, is_keyframe, octet_length(data) AS data_bytes
+FROM mcap_access_units('/tmp/hyleon-example/functions/video.mcap')
+ORDER BY frame_index;
+```
+
+```text
+   source_topic    | frame_id | image_width | image_height | nominal_fps
+-------------------+----------+-------------+--------------+-------------
+ /cam_0/compressed | cam0     |          64 |           64 |       1e+09
+(1 row)
+
+   source_topic    | frame_index | gop_index | frame_index_in_gop | is_keyframe | frame_time_ns | frame_bytes
+-------------------+-------------+-----------+--------------------+-------------+---------------+-------------
+ /cam_0/compressed |           0 |         0 |                  0 | t           |    1000000000 |        1380
+ /cam_0/compressed |           1 |         0 |                  1 | f           |    1000000001 |          24
+(2 rows)
+
+   source_topic    | gop_index | first_frame_index | frame_count | starts_with_keyframe
+-------------------+-----------+-------------------+-------------+----------------------
+ /cam_0/compressed |         0 |                 0 |           2 | t
+(1 row)
+
+   source_topic    | frame_index | is_keyframe | data_bytes
+-------------------+-------------+-------------+------------
+ /cam_0/compressed |           0 | t           |       1380
+ /cam_0/compressed |           1 | f           |         24
+(2 rows)
+```
+
+- 第二个参数是 GOP 分组帧数；2 帧在每组 20 帧的设定下归入一个 GOP，`frame_count` 为 2、`starts_with_keyframe` 为真。
+- `mcap_video_tracks` 的 `image_width` 与 `image_height` 从关键帧的码流解析得到，`nominal_fps` 用轨道首末时间与帧数换算。
+- `frame_bytes` 与 `mcap_access_units` 的 `data_bytes` 是同一份帧数据的字节数：关键帧 1380 字节，第二帧 24 字节。
+- 读 GOP 与帧时只选标量列；`segment_data` 与 `data` 是帧数据本身，大录制上会拉回很多字节。
+
+## 5. 组合流程
+
+1. 先用 `mcap_episode` 与 `mcap_channels` 确认录制范围与 topic。
+2. 用 `mcap_topics` 确认消息数与时间范围，再按时间窗取消息。
+3. 图像 topic 用 `mcap_images`；视频 topic 先用 `mcap_video_tracks`。
+4. 需要缩放时先解码再 `image_resize`；批量时用列表版本。
+5. 需要三维点时用深度图、相机内参与位姿调用 `reproject_image_to_3d`。
+6. 帧率与切分用 `frame_rate_stats`、`segment_frames` 或 `video_gop_split`。
+7. 要回放图像序列时用 `mcap_images_fmp4_init`、`mcap_images_fmp4_gops` 与 `mcap_images_fmp4_frames`。
+
+## 6. 常见错误
+
+错误分支按 SQLSTATE 判断，不依赖消息文本：
+
+```sql
+\set VERBOSITY sqlstate
+-- 不存在的录制文件
+SELECT * FROM mcap_episode('/tmp/hyleon-example/functions/missing.mcap');
+-- ERROR: 58030
+```
+
+```text
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- 字节不是 JPEG、PNG 或 WebP
+SELECT octet_length(image_resize(from_base64('AAAA'), 2, 2));
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- 帧号越界
+SELECT octet_length(decode_h264_frame(b.content, 99)) AS frame_bytes FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- 表函数没有对应参数组合
+SELECT * FROM video_probe('/tmp/hyleon-example/functions/init.mp4', 1);
+-- ERROR: 42883
+```
+
+```text
+ERROR:  42883
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- 表函数被当作标量调用
+SELECT mcap_topics('/tmp/hyleon-example/functions/episode.mcap');
+-- ERROR: 42804
+```
+
+```text
+ERROR:  42804
+```
+
+视频轨道函数读不到文件时同样报 `58030`；GOP 分组帧数写 0 返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+-- 不存在的录制文件
+SELECT * FROM mcap_video_tracks('/tmp/hyleon-example/functions/missing.mcap', 20);
+-- ERROR: 58030
+```
+
+```text
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- GOP 分组帧数必须为正整数
+SELECT source_topic, gop_index FROM mcap_video_gops('/tmp/hyleon-example/functions/video.mcap', 0);
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+```
+
+- 文件不存在或无权限读取返回 `58030`；先查路径、权限与运行账号。
+- GOP 分组帧数必须是正整数，写 0 或负数返回 `22P02`；参数在绑定阶段校验，不返回部分结果。
+- 字节格式不对或帧号越界返回 `22P02`；核对输入编码、帧号范围与参数。
+- 函数名或参数列表不匹配返回 `42883`；表函数必须放在 `FROM` 里调用，当作标量调用返回 `42804`。
+- 错误 SQL 块里用 `-- ERROR: <SQLSTATE>` 标记，错误输出块只保留 SQLSTATE。
+
+## 7. 输入校验
+
+| 输入 | 校验点 | 常见报错 |
+| --- | --- | --- |
+| 编码图像 | 是否为 JPEG、PNG 或 WebP | 无法解码（`22P02`） |
+| 码流 | 帧号是否在范围内 | 帧号越界（`22P02`） |
+| 深度图 | 位深与单位是否与数据一致 | 数值异常 |
+| 内参与位姿 | 维度与图像尺寸匹配 | 维度不匹配 |
+| MCAP 文件 | 是否为完整录制、topic 是否存在 | 文件缺失（`58030`）或空结果 |
+| 时间范围 | 起止时间在录制范围内 | 空结果或范围过大 |
+
+## 8. 错误排查
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| `22P02` 文本转类型失败 | 字节列或二进制格式不对、帧号越界 | 核对字节编码与帧号范围 |
+| `22023` 参数值非法 | 帧号、尺寸或 GOP 参数越界 | 按参数范围核对 |
+| `42P01` 对象不存在 | 表或函数引用错误 | 查 system catalog 与函数签名 |
+| `42601` 语法错误 | 函数名或参数列表写法错误 | 对照函数参考与语句页 |
+| `42883` 函数不存在 | 表函数参数组合不匹配 | 查函数签名与参数个数 |
+| `42804` 表函数标量调用 | 在 `SELECT` 里直接调用表函数 | 改到 `FROM` 子句调用 |
+| `57014` 语句被取消 | 客户端取消或结果过大 | 缩小时间窗、分页 |
+| `58030` 存储 IO 失败 | 读取文件或写出结果失败 | 查存储路径、权限与网络 |
+| `53200` 内存不足 | 一次返回帧或图像过多 | 限制条数、分页、先过滤 |
+| `25006` 读写只读对象 | 写入临时结果到只读对象 | 使用可写实例或 catalog |
+
+## 9. 性能
+
+- 大文件先按通道与时间范围过滤再解码，避免一次读出全部帧。
+- 单帧函数逐行执行；批量场景优先列表版本，减少往返。
+- 先过滤再解码：按 topic 与时间窗缩小输入。
+- 返回图像列表时限制条数并分页，避免结果过大。
+- 反投影耗时与像素数成正比，先用低分辨率验证参数。
+- 只选择需要的列，减少解码与中间字节。
+
+## 10. 客户端实践
+
+- 媒体函数在服务端执行，输入必须是表列或表达式，不能传客户端本地路径。
+- 路径参数指向服务端可读文件；共享环境用部署配置的受控目录。
+- 结果包含二进制时在客户端按字节流处理，不要打印到日志。
+- 大结果集分批读取，并设置客户端取消与超时策略。
+- 记录函数名、参数、输入文件与返回列数，便于复现。
+
+## 11. 检查清单
+
+- 输入编码、文件完整性与时间范围已核对。
+- 帧号、尺寸与 GOP 参数在支持范围内。
+- 相机内参、位姿与图像尺寸匹配。
+- 结果条数与内存可控，已分页或过滤。
+- 服务端文件路径与权限正确。
+- 示例执行完后清理临时表并停止本地实例。
+- 录制文件按时间窗过滤后再读取主题消息。
+- 批量解码任务记录总数、已处理数与失败数。
+- 客户端不传本地路径，服务端文件路径可读。
+- 内参与位姿维度与图像尺寸一致。
+- 返回帧或图像列表时限制条数并分页。
+- 任何二进制内容不写入日志。
+- 大输入先抽样确认编码与参数范围。
+
+## 12. 记录模板
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 时间与版本 | 执行时间、服务端版本与手册页脚 |
+| 函数 | 函数名、参数与返回列 |
+| 输入 | 文件路径、编码、尺寸与时间范围 |
+| 结果 | 返回行数、图像或视频帧数 |
+| 异常 | SQLSTATE 与失败样本 |
+| 性能 | 耗时、分页与过滤条件 |
+
+## 13. 参数核对
+
+| 参数或输入 | 核对项 | 常见问题 |
+| --- | --- | --- |
+| 编码图像 | JPEG、PNG 或 WebP | 编码不支持或字节截断 |
+| 帧号 | 0 起始且在总帧数内 | 帧号越界 |
+| 目标尺寸 | 最长边限制与等比缩放 | 误以为会拉伸 |
+| 编码质量 | 输出质量与编码类型 | 下游解码不匹配 |
+| 深度与内参 | 位深、单位与维度 | 深度单位或分辨率不符 |
+| MCAP 与时间窗 | 完整录制、topic 存在、起止时间 | topic 拼错或范围过大 |
+| GOP 帧数 | 正整数 | 过小效率低、过大片段长 |
+| 输入文件路径 | 服务端可读、绝对路径 | 传了客户端本地路径 |
+
+## 14. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么解码报错 | 编码不支持、字节不完整或参数越界 |
+| 为什么返回帧数不对 | 检查帧号列表、时间窗与目标帧率 |
+| 为什么反投影结果异常 | 核对深度单位、位姿时间戳与坐标系 |
+| 为什么找不到 topic | 查 `mcap_channels` 与 `mcap_topics` 的主题名 |
+| 大文件如何处理 | 按 topic 与时间窗过滤后再解码，限制条数 |
+| 为什么列表结果是 NULL | 下标越界或空列表 |
+| 为什么函数报 `42804` | 表函数被当作标量调用，改到 `FROM` 子句 |
+
+## 15. 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 仅支持特定编码 | 不支持的编码直接报错 | 先在服务端转码 |
+| 编码格式不做静默转换 | 下游需匹配输出编码 | 显式指定输出编码与质量 |
+| 服务端文件路径限制 | 不能读取客户端本地文件 | 先上传到服务端受控目录 |
+| 大结果占用内存 | 一次返回帧或图像过多 | 过滤、分页与限制条数 |
+| 无语句级超时参数 | 长解码只能客户端取消 | 缩小时间窗与分批处理 |
+
+## 16. 录制排查步骤
+
+1. 先确认录制文件完整且服务端可读。
+2. 用录制摘要函数核对起止时间与文件范围。
+3. 用通道与主题函数核对 topic、schema 与消息数。
+4. 选定 topic 后按时间范围过滤消息，避免全量读取。
+5. 图像 topic 核对编码与尺寸；视频 topic 先看轨道信息。
+6. 读取标定后核对内参与图像尺寸一致。
+7. 三维点结果异常时核对深度单位、位姿时间戳与坐标系。
+8. 记录函数、参数、输入文件与返回行数，便于复现。
+
+### 按任务选函数
+
+| 任务 | 先用 | 再用 | 注意 |
+| --- | --- | --- | --- |
+| 看录制概览 | 录制摘要函数 | 通道与主题函数 | 确认完整性与时间范围 |
+| 读标定 | 相机信息函数 | 反投影函数 | 内参与尺寸匹配 |
+| 读原始图像 | 原始图像函数 | 像素与缩放函数 | 控制返回条数 |
+| 读压缩图像 | 压缩图像函数 | 解码与缩放 | 压缩格式支持范围 |
+| 读视频轨道 | 视频轨道函数 | GOP 或帧读取函数 | 指定 GOP 分组帧数 |
+| 读 IMU | IMU 消息函数 | 与图像时间对齐 | 时间戳与四元数 |
+| 读位姿 | 位姿消息函数 | 反投影或对齐 | 位置与姿态 |
+| 读消息 | 消息函数 | 按 topic 与时间过滤 | 数据可能很大 |
+
+## 17. 分页
+
+- 单帧函数逐行执行；批量场景使用列表版本减少往返。
+- 先按 topic 与时间范围过滤再解码。
+- 结果条数用限制与分页控制，避免一次拉回大量帧。
+- 长任务在客户端取消返回 `57014`，先检查部分结果。
+- 分页参数记录起始位置与页大小，便于重跑。
+- 批量任务记录总条数、已处理条数与失败条数。
+
+| 分页参数 | 说明 | 注意 |
+| --- | --- | --- |
+| 时间窗 | 起止时间范围 | 范围过大结果过多 |
+| topic | 目标主题名 | 拼错导致空结果 |
+| 帧号列表 | 要解码的帧号 | 越界报错 |
+| 限制条数 | 单次返回上限 | 配合分页使用 |
+| GOP 帧数 | 分组大小 | 过小效率低 |
+| 目标尺寸 | 缩放最长边 | 先解码再缩放 |
+
+## 18. 路径检查
+
+- 媒体函数只读服务端可读的文件路径或表内字节列。
+- 共享环境使用部署指定的受控目录，不使用客户端本地路径。
+- 导出的图像或视频帧按数据分级控制访问与保留。
+- 文件不存在或不可读返回存储 IO 错误；先检查路径与权限。
+- 只读 catalog 不允许写入临时结果，使用可写实例。
+- 日志不记录二进制内容与完整文件路径中的敏感信息。
+- 批量任务前确认磁盘与临时空间充足。
+- 变更文件路径前先验证样本读取与解码。
+
+## 19. 常见任务对照
+
+| 任务 | 关键函数 | 核对结果 |
+| --- | --- | --- |
+| 看图像编码与尺寸 | 图像解码函数 | 宽高与编码 |
+| 等比缩放 | 缩放函数 | 最长边限制 |
+| 反投影点云 | 反投影函数 | 点坐标与深度 |
+| 解码视频单帧 | H.264 或 fMP4 单帧函数 | 帧号与编码 |
+| 解码多帧 | 列表版本函数 | 返回帧数与顺序 |
+| 按 GOP 切分 | GOP 切分函数 | 起止帧与片段 |
+| 统计帧率 | 帧率统计函数 | 间隔中位数与比例 |
+| 查看视频容器 | 容器探测函数 | 编码、尺寸与时序 |
+| 读取录制图像 | MCAP 图像函数 | 编码、宽高与像素 |
+| 读取录制视频 | MCAP 视频函数 | 帧与 GOP 序号 |
+| 图像序列编码为 fMP4 | `mcap_images_fmp4_*` | init 字节、GOP 与帧索引 |
+
+## 20. 相关
+
+- [图像、视频与 MCAP 函数指南](/sql-language/function-guides/domain-functions-media/)
+- [函数与运算符](/sql-language/functions-and-operators/)
+- [函数索引](/appendixes/function-index/)
+- [深度、立体与感知几何函数](/sql-language/function-guides/domain-functions-geometry/)
+- [机器人与数组导出格式指南](/sql-language/guides/robotics-export-formats/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

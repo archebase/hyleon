@@ -1,0 +1,426 @@
+---
+title: SHOW 语句
+description: SHOW 语句的语法、目标解析、返回列、排序、错误，与 system catalog 查询的关系，以及实测示例。
+sidebar:
+  order: 170
+---
+
+## 本页范围
+
+SHOW 是服务端语法里的一组语句，不是客户端的快捷方式：服务端按语法直接识别它们，并把每条语句计划成对 system catalog 的查询。写法不符合语法就是语法错误（`42601`），没有“退回普通 SHOW”的兜底行为。需要更多列或自定义过滤时，直接查[system catalog](/internals/system-catalogs/)。本页示例在验证实例上执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+## 语法
+
+```text
+show_databases = "SHOW" ( "DATABASES" | "CATALOGS" ) [ "INCLUDE" "DROPPED" ] ;
+show_schemas   = "SHOW" "SCHEMAS" [ "FROM" qualified_name ] [ "INCLUDE" "DROPPED" ] ;
+show_tables    = "SHOW" "TABLES" [ "FROM" qualified_name ] [ "INCLUDE" "DROPPED" ] ;
+show_indexes   = "SHOW" "INDEXES" [ "FROM" qualified_name ] [ "INCLUDE" "DROPPED" ] ;
+show_create    = "SHOW" "CREATE" "TABLE" qualified_name ;
+```
+
+- `SHOW DATABASES` 与 `SHOW CATALOGS` 同义，列出实例挂载的全部 catalog。
+- `SHOW SCHEMAS [FROM <catalog>]` 列出 schema；`FROM` 只接受 1 段。
+- `SHOW TABLES [FROM [<catalog>.]<schema>]` 列出表；`FROM` 接受 1 段或 2 段。
+- `SHOW INDEXES FROM <table>` 列出表上的索引；`FROM` 必填，接受 1 到 3 段。
+- `SHOW CREATE TABLE <name>` 返回可重建表的文本；接受 1 到 3 段。
+- 列表类语句（`DATABASES` / `CATALOGS`、`SCHEMAS`、`TABLES`、`INDEXES`）可在末尾加 `INCLUDE DROPPED`，把 `dropped` 状态的对象也列出来；`SHOW CREATE TABLE` 不接受它。
+
+## 参数
+
+| 参数 | 取值 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `FROM <catalog>` | 1 段名字 | `SHOW SCHEMAS` 的目标 catalog。 | 多于 1 段报 `42601`。 |
+| `FROM [<catalog>.]<schema>` | 1 段 schema 或 2 段 catalog.schema | `SHOW TABLES` 的目标。省略的部分用当前 catalog 或 schema。 | 多于 2 段报 `42601`。 |
+| `FROM <table>` | 1 到 3 段：table、schema.table、catalog.schema.table | `SHOW INDEXES` 的目标表。 | 缺少 `FROM`、段数超过三或写成 `ON` 报 `42601`；写数据集路径报 `0A000`。 |
+| `<name>` | 1 到 3 段 | `SHOW CREATE TABLE` 的目标表。 | 多于 3 段报 `42601`。 |
+| `INCLUDE DROPPED` | 无 | 列表类语句把 `dropped` 对象也列出。 | `SHOW CREATE TABLE` 带它报 `42601`；`INCLUDE` 后不是 `DROPPED` 报 `42601`。 |
+
+名字按写法原样匹配：不加引号的裸词区分大小写，`SHOW TABLES FROM analytics.Public` 匹配不到 `public`；要保留或使用大小写，用双引号写名字，如 `"analytics"."public"`、`"MixedCase"`。带引号的名字同样受段数限制。
+
+## 描述
+
+### 目标解析
+
+| 语句 | `FROM` 段数 | 缺省行为 |
+| --- | --- | --- |
+| `SHOW SCHEMAS` | 0 或 1（catalog） | 用当前 catalog |
+| `SHOW TABLES` | 0、1（schema）或 2（catalog.schema） | 用当前 catalog 与 schema |
+| `SHOW INDEXES` | 1 到 3（table、schema.table、catalog.schema.table） | 1 段按表名、2 段按 schema 与表名跨 catalog 匹配，不按当前 catalog 限定；3 段才限定 catalog |
+| `SHOW CREATE TABLE` | 1 到 3 | 同上 |
+
+- 目标不存在时不报错：返回空结果（0 行）。
+- `SHOW INDEXES` 的 `FROM` 不能省；`SHOW SCHEMAS` 与 `SHOW TABLES` 的 `FROM` 可省，省略时用当前 catalog，`SHOW TABLES` 还使用当前 schema。
+- `SHOW INDEXES` 的 1 段与 2 段名不按当前 catalog 限定：两个 catalog 有同名表时两边的索引行都会列出，限定到某个 catalog 要写三段名 `catalog.schema.table`；实测见 [SHOW INDEXES](/sql-language/other-statements/show-indexes/) 第 11 节。
+- 当前 catalog 由 `USE` 或连接参数决定；当前 schema 默认是 `public`。
+
+### 返回列
+
+| 语句 | 列 |
+| --- | --- |
+| `SHOW DATABASES`、`SHOW CATALOGS` | `name`、`state`、`location` |
+| `SHOW SCHEMAS` | `name`、`state`、`location` |
+| `SHOW TABLES` | `name`、`state`、`location` |
+| `SHOW INDEXES` | `index_name`、`index_type`、`columns`、`rows_indexed`、`size_bytes`、`details` |
+| `SHOW CREATE TABLE` | `table_name`、`create_sql` |
+
+- `state` 取 `live`、`dropped` 或 `purged` 之一；默认只列 `live` 对象，`INCLUDE DROPPED` 把 `dropped` 对象也列出来。
+- `location` 是对象位置，可能是服务端路径；脚本不要依赖它的具体形式。
+- `SHOW INDEXES` 的 `rows_indexed` 与 `size_bytes` 来自当前数据集版本同步的元数据快照：部分覆盖时 `rows_indexed` 只计被覆盖 fragment 的活跃行数，`size_bytes` 由当前段文件列表计算；覆盖与未覆盖 fragment 查 `pg_catalog.hyleon_index`，表 fragment 快照查 `pg_catalog.hyleon_table`。数值随实例、数据与执行次数变化。
+- `details` 是索引参数文本，没有参数时是 `{}`。
+- `SHOW CREATE TABLE` 的 `create_sql` 是确定性文本：先 `CREATE TABLE`，再按索引名排序列出索引。它只对 `live` 表返回；对象被 `DROP` 后查询返回空结果（0 行）。
+
+### 排序与可见性
+
+- 列表类语句按 `name` 排序，`SHOW INDEXES` 按 `index_name` 排序。
+- 只要对象处于 `live` 状态就出现在列表里；`dropped` 对象只出现在带 `INCLUDE DROPPED` 的列表中。
+- `SHOW CREATE TABLE` 只看 `live` 表；表被 `DROP` 后返回 0 行，`INCLUDE DROPPED` 也不改变这一点（且它对该语句是语法错误）。
+- SHOW 语句只读：不改数据，也不改对象状态。
+
+## 常见场景与示例
+
+每个小节是一段独立示例；演示对象在该小节内创建，输出来自验证实例。
+
+### 1. 列出数据库、schema 与表
+
+在 `analytics` 库上建一张表后，依次查看 catalog、schema 与表列表。`SHOW DATABASES` 列出实例挂载的全部 catalog；`SHOW SCHEMAS` 的 `FROM` 写 catalog（1 段）；`SHOW TABLES` 的 `FROM` 写 catalog.schema（2 段）：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+SHOW DATABASES;
+SHOW SCHEMAS FROM analytics;
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+   name    | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+
+  name  | state |              location
+--------+-------+-------------------------------------
+ public | live  | /tmp/hyleon-example/analytics/public
+(1 row)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `SHOW DATABASES` 的 `location` 是 catalog 的位置：`hyleon` 与 `hyleon_ro` 是部署自带的 catalog，`system` 没有位置（为空），`analytics` 指向示例目录。
+- `SHOW SCHEMAS FROM analytics` 只列 `analytics` 下的 schema；`SHOW TABLES FROM analytics.public` 只列 `public` 下的表。
+- 列表里的 `location` 是服务端解析后的绝对路径，随部署与示例目录变化。
+
+### 2. 连已删除对象一起看
+
+`DROP TABLE` 是逻辑删除：对象状态变为 `dropped`，按名不可见，但记录与数据保留。默认列表看不到它；加 `INCLUDE DROPPED` 后出现；`RESTORE TABLE` 把它恢复为 `live`，默认列表里重新出现。示例随后清理演示表：
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+DROP TABLE IF EXISTS public.show_demo;
+PURGE TABLE IF EXISTS public.show_demo;
+CREATE TABLE public.show_demo (id BIGINT, label VARCHAR);
+DROP TABLE public.show_demo;
+SHOW TABLES FROM analytics.public;
+SHOW TABLES FROM analytics.public INCLUDE DROPPED;
+RESTORE TABLE public.show_demo;
+SHOW TABLES FROM analytics.public;
+DROP TABLE public.show_demo;
+PURGE TABLE public.show_demo;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+   name    |  state  |                   location
+-----------+---------+----------------------------------------------
+ events    | live    | /tmp/hyleon-example/analytics/events.lance
+ show_demo | dropped | /tmp/hyleon-example/analytics/show_demo.lance
+(2 rows)
+
+ ok
+----
+(0 rows)
+
+   name    | state |                   location
+-----------+-------+----------------------------------------------
+ events    | live  | /tmp/hyleon-example/analytics/events.lance
+ show_demo | live  | /tmp/hyleon-example/analytics/show_demo.lance
+(2 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `DROP` 后默认列表里没有 `show_demo`；`INCLUDE DROPPED` 列表里它以 `dropped` 出现。
+- `RESTORE TABLE` 后同一行恢复为 `live`，位置不变；`PURGE` 之后记录消失，任何列表都查不到。
+- 排查“表是不是被删了、还能不能恢复”时用 `INCLUDE DROPPED`，或直接查 `pg_catalog.pg_relations` 的 `state` 列。
+
+### 3. 列出表上的索引
+
+先给 `events` 建单列索引，再查看 `SHOW INDEXES` 与 `SHOW CREATE TABLE`。`SHOW INDEXES` 的 `FROM` 可以写 1 到 3 段；`rows_indexed` 与 `size_bytes` 随数据与实例变化：
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+CREATE INDEX events_kind_idx ON public.events (kind);
+SHOW INDEXES FROM analytics.public.events;
+SHOW CREATE TABLE analytics.public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_kind_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | index_type | columns | rows_indexed | size_bytes | details
+-----------------+------------+---------+--------------+------------+---------
+ events_kind_idx | BTREE      | kind    |            2 |       1462 | {}
+(1 row)
+
+ table_name |                                     create_sql
+------------+-------------------------------------------------------------------------------------
+ events     | CREATE TABLE "analytics"."public"."events" ("id" BIGINT, "kind" VARCHAR);          +
+            | CREATE INDEX "events_kind_idx" ON "analytics"."public"."events" USING BTREE (kind);
+(1 row)
+```
+
+- `CREATE INDEX` 返回 `Mode` / `Target` / `MetricsJSON` 三列；`MetricsJSON` 里的 `rows_indexed`、`size_bytes` 与随后 `SHOW INDEXES` 的数值来自同一快照，随数据与实例变化。
+- `SHOW INDEXES` 只返回固定列；需要索引定义文本时查 `pg_catalog.pg_indexes`，需要覆盖与未覆盖 fragment 时查 `pg_catalog.hyleon_index`。
+- `SHOW CREATE TABLE` 的 `create_sql` 先写 `CREATE TABLE`，再按索引名排序列出 `CREATE INDEX`；表名、列名与外层名字都带双引号。
+
+### 4. 大小写、引号与空结果
+
+名字按写法原样匹配：裸词区分大小写，引号保留大小写。示例建一个混合大小写的 schema 与表，再对比带引号与不带引号的查询结果：
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+CREATE SCHEMA "MixedCase";
+CREATE TABLE "MixedCase"."Orders" (id BIGINT);
+SHOW SCHEMAS FROM analytics;
+SHOW TABLES FROM analytics."MixedCase";
+SHOW TABLES FROM analytics.mixedcase;
+SHOW TABLES FROM "analytics"."public";
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+CREATE SCHEMA
+CREATE TABLE
+   name    | state |                location
+-----------+-------+----------------------------------------
+ MixedCase | live  | /tmp/hyleon-example/analytics/MixedCase
+ public    | live  | /tmp/hyleon-example/analytics/public
+(2 rows)
+
+  name  | state |                      location
+--------+-------+-----------------------------------------------------
+ Orders | live  | /tmp/hyleon-example/analytics/MixedCase/Orders.lance
+(1 row)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `analytics."MixedCase"` 能匹配到 `MixedCase`；写成 `analytics.mixedcase` 匹配不到，返回 0 行而不是报错。
+- 带引号的 `"analytics"."public"` 与不带引号写法都落在 `public` 上。
+- 目标不存在（schema、表名写错）时返回 0 行；确认是拼写还是状态问题查 `pg_catalog.pg_relations`。
+
+### 5. 错误写法（实测）
+
+SHOW 的写法不符合语法就报 `42601`，没有兜底；`SHOW INDEXES` 的目标写成数据集路径能过解析，但在计划阶段报 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+-- ERROR: 42601
+SHOW INDEXES ON analytics.public.events;
+-- ERROR: 42601
+SHOW INDEXES analytics.public.events;
+-- ERROR: 42601
+SHOW INDEXES FROM analytics.public.events INCLUDE ACTIVE;
+-- ERROR: 42601
+SHOW SCHEMAS FROM analytics.public;
+-- ERROR: 42601
+SHOW TABLES FROM analytics.public.extra;
+-- ERROR: 42601
+SHOW CREATE TABLE analytics.public.events INCLUDE DROPPED;
+-- ERROR: 42601
+SHOW DATABASES FROM analytics;
+-- ERROR: 0A000
+SHOW INDEXES FROM '/tmp/hyleon-example/analytics/events.lance';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  0A000
+```
+
+## 限制与错误
+
+| 现象 | SQLSTATE | 原因与处理 |
+| --- | --- | --- |
+| `SHOW INDEXES requires FROM <table>` | 42601 | 缺 `FROM` 或写成 `ON`；改成 `SHOW INDEXES FROM <table>`。 |
+| `SHOW SCHEMAS FROM takes one catalog name` | 42601 | `SHOW SCHEMAS FROM` 写了多段；只写 catalog 名。 |
+| `SHOW TABLES FROM takes a catalog and a schema` | 42601 | `SHOW TABLES FROM` 超过两段；写 1 段 schema 或 2 段 catalog.schema。 |
+| `SHOW CREATE TABLE requires a table name` | 42601 | `SHOW CREATE TABLE` 段数超过三。 |
+| `syntax error at or near "INCLUDE"` | 42601 | `SHOW CREATE TABLE` 带 `INCLUDE DROPPED`，或 `INCLUDE` 后不是 `DROPPED`。 |
+| `syntax error at or near "FROM"` | 42601 | `SHOW DATABASES` 带 `FROM`。 |
+| `SHOW INDEXES` 目标写成数据集路径 | 0A000 | 索引只对 catalog 表有记录；改成表名。 |
+| 表名大小写对不上，结果为 0 行 | — | 裸词按写法匹配；写实际大小写或加双引号。 |
+| 对象不见了，结果为空 | — | 默认只列 `live` 对象；加 `INCLUDE DROPPED`，或查 `pg_relations` 的 `state`。 |
+| 需要位置、版本或片段数 | — | SHOW 只返回固定列；查 `pg_catalog.pg_relations`、`pg_catalog.hyleon_table`、`pg_catalog.hyleon_index`。 |
+
+## 与 system catalog 查询的关系
+
+SHOW 语句在计划阶段就是 system catalog 查询，查询的是元数据存储记录，因此脚本里可以与 system catalog 查询互换：
+
+| SHOW 语句 | 等价内容 |
+| --- | --- |
+| `SHOW DATABASES`、`SHOW CATALOGS` | `pg_relations` 中 `object_type = 'database'` 的行 |
+| `SHOW SCHEMAS` | 同表中 `object_type = 'schema'` 的行 |
+| `SHOW TABLES` | 同表中 `object_type = 'table'` 的行 |
+| `SHOW INDEXES` | 索引的 system catalog 行，按名字段数过滤 |
+| `SHOW CREATE TABLE` | 建表文本表函数，只对 `live` 表返回 |
+
+- 直接查 system catalog 能给出更多列（版本、空间、片段数），需要这些信息时不要用 SHOW。
+- `SHOW CATALOGS` 与 `SHOW DATABASES` 同义，返回同样的列与行。
+- SHOW 只读；对象变更走 DDL 或维护语句。
+
+## 相关
+
+- [system catalog](/internals/system-catalogs/)
+- [SQL 语句处理](/internals/grammar/)
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [语句索引](/appendixes/statement-index/)

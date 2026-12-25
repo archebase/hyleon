@@ -1,0 +1,477 @@
+---
+title: 事务 GC 与快照保留完整指南
+description: "用 hyleon_transaction_gc() 清理陈旧事务、按保留窗口裁剪版本历史并认领 GC 任务：三个 hyleon_transaction_* 设置、实测输出、保留窗口与时间旅行的边界、RESET 行为与错误分支。"
+sidebar:
+  order: 52
+---
+
+## 本页范围
+
+Hyleon 没有后台自动回收：陈旧事务、旧版本文件与缓冲写入的残留，只有在显式调用 `hyleon_transaction_gc()` 时才被处理。本页讲清 GC 做什么、由哪三个设置控制、怎么读改核对这三个设置、保留窗口如何限制时间旅行能往回读多远，以及 `RESET` 与错误分支的实测行为。
+
+- GC 的运维位置与维护窗口顺序：[维护](/administration/maintenance/)。
+- 用快照选项读取历史版本：[快照选项与时间旅行查询](/sql-language/guides/time-travel-queries/)。
+- 数据维护语句（`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`）：[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+- 事务写入与版本推进：[事务与写入语义](/sql-language/guides/transactions/)、[写入路径与元数据存储实测](/sql-language/guides/write-path-walkthrough/)。
+- 三个设置的含义与默认值：[配置索引](/appendixes/config-index/)、[配置参考](/administration/configuration/)；设置的读写与作用域：[SQL 设置完整指南](/sql-language/guides/sql-settings/)。
+- 备份与 GC 的关系：[备份与恢复](/administration/backup-and-restore/)。
+- SQLSTATE 含义：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，重建 `analytics` 后从零开始。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例以 `\set VERBOSITY sqlstate` 开头，只保留 SQLSTATE。`hyleon_transaction_timeout_seconds` 与 `hyleon_transaction_gc_task_claim_seconds` 的实测值随部署配置变化（示例实例的配置文件写了 300 秒），正文只比较含义与量级；三个设置的内置默认值固定是 86400、2592000 与 3600 秒。
+
+## 1. 事务 GC 做什么
+
+`hyleon_transaction_gc()` 是普通表函数，返回单行单列 `status`，值为 `ok`。它清理事务层面的遗留，不改变任何数据表的内容；四个动作按顺序执行：
+
+1. 中止超过 `hyleon_transaction_timeout_seconds` 的非终态事务（已开始但既没提交也没回滚的陈旧事务）。
+2. 按 `hyleon_transaction_snapshot_retention_seconds` 保留窗口裁剪可见版本历史，并为清理点之前的旧数据集版本生成 `version` 回收任务。
+3. 对长时间未压实的缓冲写入（WAL）提交生成 `memwal_compact` 任务；对压实点之前的缓冲写入段生成 `memwal_sstable` 清理任务。
+4. 认领并执行 `version`、`dataset_path`、`memwal_tx`、`memwal_compact`、`memwal_sstable` 等 GC task；每次调用逐个认领，单个任务处理失败后停止本轮。
+
+| 动作 | 效果 | 不做的事 |
+| --- | --- | --- |
+| 中止陈旧事务 | 超过超时仍未提交的事务被中止，不再阻塞版本清理 | 不中止仍在活动窗口内的事务 |
+| 裁剪版本历史与旧版本 | 保留水位之前的可见版本历史被删除，旧数据集版本生成 `version` 任务 | 不改变当前版本的可见数据 |
+| 缓冲写入整理 | 消费未压实的缓冲写入，清理压实点之前的缓冲写入段 | 不代替 `OPTIMIZE` 压实片段、不代替 `VACUUM` 回收空间 |
+| 认领并执行 GC task | 按认领租约逐条执行版本回收、数据集路径清理与缓冲写入清理 | 一次调用不保证清空全部任务 |
+
+- GC 是维护类语句之外的独立表函数，**不在** `OPTIMIZE`、`VACUUM` 或 `ANALYZE TABLE` 里执行，也不随它们自动运行。
+- 没有后台调度：不调 `hyleon_transaction_gc()` 就不会清理陈旧事务与过期版本，必须由 Kubernetes Job 或维护客户端按窗口显式调用。
+- 必须自动提交执行；显式事务里调用返回 `0A000`。
+- 未配置元数据存储（例如只挂内存库的实例）时是空操作，仍返回 `status=ok`。
+
+## 2. 三个 hyleon_transaction_* 设置
+
+GC 读三个设置，它们在启动时由 `[transaction]` 配置节写成全局 SQL 设置，会话里可 `SET` 临时覆盖、`RESET` 回到内置默认。先读部署生效值：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SHOW hyleon_transaction_timeout_seconds;
+SHOW hyleon_transaction_snapshot_retention_seconds;
+SHOW hyleon_transaction_gc_task_claim_seconds;
+```
+
+```text
+SET
+ hyleon_transaction_timeout_seconds
+-----------------------------------
+                               300
+(1 row)
+
+ hyleon_transaction_snapshot_retention_seconds
+----------------------------------------------
+                                      2592000
+(1 row)
+
+ hyleon_transaction_gc_task_claim_seconds
+-----------------------------------------
+                                     300
+(1 row)
+```
+
+`pg_settings` 里同样能查到这三行，`vartype` 都是 `BIGINT`：
+
+```sql
+SELECT name, setting, vartype
+FROM pg_catalog.pg_settings
+WHERE name LIKE 'hyleon_transaction_%'
+ORDER BY name;
+```
+
+```text
+                     name                     | setting | vartype
+----------------------------------------------+---------+---------
+ hyleon_transaction_gc_task_claim_seconds      | 300     | BIGINT
+ hyleon_transaction_snapshot_retention_seconds | 2592000 | BIGINT
+ hyleon_transaction_timeout_seconds            | 300     | BIGINT
+(3 rows)
+```
+
+| 设置 | 配置键 | 内置默认 | 含义 | 边界 |
+| --- | --- | --- | --- | --- |
+| `hyleon_transaction_timeout_seconds` | `[transaction] transaction_timeout_seconds` | 86400 | 陈旧事务超时秒数：`hyleon_transaction_gc()` 中止超过它的非终态事务 | 配置文件要求大于 0；会话 `SET` 接受 0 与负数，GC 内部按至少 1 秒处理；上限 `3153600000`，超出的值 GC 调用时 `22P02` |
+| `hyleon_transaction_snapshot_retention_seconds` | `[transaction] snapshot_retention_seconds` | 2592000 | 快照保留窗口秒数：窗口内的提交仍可作为快照点，更早的版本历史被裁剪；0 表示关闭按时间保留 | 配置文件要求非负；会话 `SET` 接受负数，但 GC 调用时报 `22P02`；上限 `3153600000` |
+| `hyleon_transaction_gc_task_claim_seconds` | `[transaction] gc_task_claim_seconds` | 3600 | GC task 的认领租约秒数；认领后没有心跳续租，租约过期后任务可被别的调用再次认领 | 配置文件要求大于 0；会话 `SET` 接受任意整数，内部按至少 1 秒处理；上限 `3153600000`，超出的值 GC 调用时 `22P02` |
+
+- 三个设置的单位都是秒；`[transaction]` 配置节写入的是启动时的全局值，会话级 `SET` 只影响本连接随后调用 GC 时读到的值，不回写文件。
+- 三个值都随部署配置变化：示例实例的配置文件写了 300、2592000、300，内置默认则是 86400、2592000、3600。核对时以 `SHOW` 与 `pg_settings` 的实际值为准。
+- 只有 `hyleon_transaction_timeout_seconds`、`hyleon_transaction_snapshot_retention_seconds` 与 `hyleon_transaction_gc_task_claim_seconds` 这三个名字存在；写成别的名字是未知设置（`42704`）。
+
+## 3. 准备示例库
+
+为了观察保留窗口对旧版本的影响，先建出有多个提交版本的 `events` 表：建表、两次 `INSERT`、一次 `UPDATE` 与一次 `DELETE`，共五个提交。每个提交占一个快照编号，因此这张表有四个可读的数据版本；块跑完后当前内容为两行：`id = 1` 带更新后的标签与 `id = 3`。整块可以反复执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+INSERT INTO public.events VALUES (3, 'gamma');
+UPDATE public.events SET label = 'ALPHA' WHERE id = 1;
+DELETE FROM public.events WHERE id = 2;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id | label
+----+-------
+  1 | ALPHA
+  3 | gamma
+(2 rows)
+```
+
+- `CREATE DATABASE` 返回服务端定义的 `ok` 结果集；`USE`、`CREATE TABLE` 打印命令标签，`INSERT` 与 `DELETE` 先返回 `Count` 结果集再跟命令标签，按实测照录。
+- 后面的快照读取用相对当前提交的 TSN 编号；编号随实例与已记录的提交数变化，先按第 6 节的方法读出当前提交 `N`，再用 `N-4..N`。
+
+## 4. 运行一次 GC 并核对返回值
+
+直接调用 `hyleon_transaction_gc()`，再 `DESCRIBE` 看它的输出列结构：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM hyleon_transaction_gc();
+DESCRIBE SELECT * FROM hyleon_transaction_gc();
+```
+
+```text
+ status
+--------
+ ok
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ status      | VARCHAR     | YES  |     |         |
+(1 row)
+```
+
+- 返回列只有 `status` 一列，类型 `VARCHAR`，可取值为 `ok`；成功与“没有可清理的内容”都返回 `ok`，没有单独的“空跑”标志。
+- 连续调用两次仍各返回 `ok`；每次调用都会重新尝试认领待处理任务，没有任务时立即结束。
+- 返回值看不到本次认领、清理了多少任务；核对 GC 实际做了什么要看它间接影响的对象状态与空间，见第 5 节与[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+- `hyleon_transaction_gc` 在 `pg_proc` 里是普通表函数（`prokind = 'f'`、`proretset = t`、`pronargs = 0`），不是聚合函数。
+
+纯读调用不需要任何前置对象：不建表不建索引也能调用，`status` 同样是 `ok`。
+
+## 5. 保留窗口与旧版本
+
+时间旅行读取的是元数据存储仍然保留的版本；GC 会清理保留水位之前的版本历史与旧数据集版本。`hyleon_transaction_snapshot_retention_seconds` 是保留窗口，默认 30 天；GC 用“当前时间减保留窗口”算出保留水位（不超过该时间的最近一次提交），位于或高于水位的版本继续保留。
+
+先把保留窗口缩到一秒再运行 GC，只应在临时实例上执行：GC 之后旧版本对本实例的所有连接都不再存在。紧接着读一个旧 TSN：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_transaction_snapshot_retention_seconds = 1;
+SELECT * FROM hyleon_transaction_gc();
+SET hyleon_snapshot_tsn = 116;
+-- ERROR: 22P02
+SELECT count(*) AS old_tsn FROM public.events;
+RESET hyleon_snapshot_tsn;
+RESET hyleon_transaction_snapshot_retention_seconds;
+```
+
+```text
+SET
+SET
+ status
+--------
+ ok
+(1 row)
+
+SET
+ERROR:  22P02
+RESET
+RESET
+```
+
+- GC 之后旧快照以 `22P02` 失败；省略 `sqlstate` 的 `VERBOSITY` 下消息写明请求的 TSN 与水位，例如 `time travel snapshot 116 is older than the GC watermark 119`。
+- 水位是保留策略仍然保留的最新提交；低于它的快照不可读，位于或高于它的快照仍可读。本节的 `116` 是捕获实例上的旧版本 TSN，在别的实例上要用“当前提交减若干”的值，见第 6 节。
+- 上面这条 `22P02` 只在**当前会话仍把保留窗口设得较短**时出现：GC 裁剪可见版本历史、把水位抬到保留窗口内的最新提交，此后低于水位的 TSN 一律被拒绝。
+- `RESET hyleon_transaction_snapshot_retention_seconds` 把保留窗口回默认值（30 天）后再读同一个旧 TSN，水位检查不再拒绝；如果该版本的清单文件尚未被 `version` 任务清理，读取仍返回旧版本的两行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_tsn = 116;
+SELECT count(*) AS old_tsn FROM public.events;
+RESET hyleon_snapshot_tsn;
+```
+
+```text
+SET
+SET
+ old_tsn
+---------
+       2
+(1 row)
+
+RESET
+```
+
+- 旧版本能否读回由两件事共同决定：保留窗口是否允许（`22P02` 水位检查）与 `version` 任务是否已经删掉该版本的清单文件（清单缺失时读取报 `58030`）。把窗口恢复为默认窗口不等于版本立刻回来；需要持续读旧版本时把窗口设得足够长，并且不要在窗口内运行 GC。
+- 把保留窗口设为 0 会关闭按时间的保留：GC 不再按年龄裁剪版本历史，但已经登记的 `version` 任务仍会被消费。需要长时间时间旅行读取的部署要把窗口调到计划查询的最旧快照，并且不要在这个窗口内运行 GC。
+- 保留窗口只影响 GC 的裁剪范围，不改变当前版本的可见数据：`SELECT` 当前表仍是两行。
+
+## 6. 读出当前提交编号
+
+没有函数会报告当前提交的编号；把 `hyleon_snapshot_tsn` 设成远大于任何提交的值再查询，报错消息里写着它，然后重置选项：
+
+```sql
+\set VERBOSITY verbose
+USE analytics;
+SET hyleon_snapshot_tsn = 999999;
+-- ERROR: 22P02
+SELECT count(*) AS later_tsn FROM public.events;
+RESET hyleon_snapshot_tsn;
+```
+
+```text
+SET
+SET
+ERROR:  22P02: Invalid Input Error: time travel snapshot 999999 is not available at current commit 119
+RESET
+```
+
+- 这条消息在捕获本页的实例上给出当前提交 `119`；编号因实例而异，并随每次提交前进，包括其他会话的提交。
+- 以当前提交 `N` 计，准备块的五个版本是 `N-4`（建表，无行）、`N-3`（第一次插入）、`N-2`（第二次插入）、`N-1`（更新）与 `N`（删除）。本节与第 5 节的 `116` 就是捕获实例上的 `N-3`；在别的实例上先读出 `N`，再用 `N-3` 之类的相对编号。
+- `22P02` 只打印 SQLSTATE 时不带消息；需要当前提交编号时临时切到 `VERBOSITY verbose`，或省略 `\set`。
+
+## 7. 会话级调整与 RESET
+
+三个设置都可以在会话里 `SET` 做临时覆盖。把认领租约临时缩短到 10 秒，`RESET` 后回到**内置默认** 3600，而不是部署配置文件里写的 300：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_transaction_gc_task_claim_seconds = 10;
+SHOW hyleon_transaction_gc_task_claim_seconds;
+RESET hyleon_transaction_gc_task_claim_seconds;
+SHOW hyleon_transaction_gc_task_claim_seconds;
+```
+
+```text
+SET
+SET
+ hyleon_transaction_gc_task_claim_seconds
+-----------------------------------------
+                                      10
+(1 row)
+
+RESET
+ hyleon_transaction_gc_task_claim_seconds
+-----------------------------------------
+                                    3600
+(1 row)
+```
+
+`RESET` 单项会回到内置默认（超时 86400、认领租约 3600、保留窗口 2592000），而 `RESET ALL` 与 `DISCARD ALL` 都不清这三个设置：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_transaction_timeout_seconds = 10;
+RESET ALL;
+SHOW hyleon_transaction_timeout_seconds;
+RESET hyleon_transaction_timeout_seconds;
+SHOW hyleon_transaction_timeout_seconds;
+```
+
+```text
+SET
+SET
+RESET
+ hyleon_transaction_timeout_seconds
+-----------------------------------
+                                10
+(1 row)
+
+RESET
+ hyleon_transaction_timeout_seconds
+-----------------------------------
+                             86400
+(1 row)
+```
+
+- `SET <名>` 只改当前连接；`RESET <名>` 回内置默认值，不回配置文件值。要恢复部署值就重连会话，或按配置里的数字重新 `SET`。
+- `RESET ALL` 与 `DISCARD ALL` 都不在它们的复位范围内：`RESET ALL` 只复位协议层会话设置，`DISCARD ALL` 清的是另一个会话状态集合。要复位这三个设置就用 `RESET <名>` 或 `RESET hyleon_transaction_timeout_seconds` 这样的单项写法；完整范围见 [SQL 设置完整指南](/sql-language/guides/sql-settings/)。
+- 三个设置不是只读设置：会话里能 `SET`，重启后回到配置文件的值；与只读的部署级设置（如 `hyleon_metadata_pool_size` 返回 `55P02`）不同。
+- 会话里把保留窗口设短只影响本连接随后调用 GC 时读到的值；其他连接仍按自己的会话值或默认值计算。
+
+## 8. 错误分支
+
+以下错误在 `\set VERBOSITY sqlstate` 下只显示 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SET hyleon_transaction_timeout_seconds = 'abc';
+-- ERROR: 55P02
+SET hyleon_metadata_pool_size = 4;
+BEGIN;
+-- ERROR: 0A000
+SELECT * FROM hyleon_transaction_gc();
+ROLLBACK;
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  55P02
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+| 场景 | 实测 SQLSTATE | 处理 |
+| --- | --- | --- |
+| `SET` 三个设置时写非整数值（`'abc'`、`1.5`） | `22P02` | 写整数秒数；单位是秒 |
+| `SET` 不存在的设置名（拼错名字） | `42704` | 核对设置名；`hyleon_transaction_` 前缀下只有三个名字 |
+| `SET` 只读部署级设置（如 `hyleon_metadata_pool_size`） | `55P02` | 改配置文件并重启；GC 的三个设置不是只读 |
+| 显式事务里调用 `hyleon_transaction_gc()` | `0A000` | 在自动提交下调用；先 `ROLLBACK` 结束事务 |
+| 保留窗口为负数时调用 GC | `22P02` | 写非负值；配置文件加载时就会拒绝负数 |
+| `SET hyleon_snapshot_tsn` 到不可读的 TSN 后查询 | `22P02` | 先按第 6 节读出当前提交；被 GC 裁剪的版本无法读回 |
+| 旧版本清单已被 GC 清理后读旧 TSN | `58030` | 该版本已不可读；需要保留就调大保留窗口，且不要运行 GC |
+
+- `SET` 失败时原值不变：失败后再读仍是旧值。
+- GC 里 `hyleon_transaction_snapshot_retention_seconds` 为负数时不会悄悄按 0 处理，而是报 `22P02` 并带上允许范围；`hyleon_transaction_timeout_seconds` 与 `hyleon_transaction_gc_task_claim_seconds` 写 0 或负数会被接受并在内部按至少 1 秒处理。
+- 只读 catalog 上的写入与维护返回 `25006`；GC 在只读 catalog 上不可写。
+
+## 9. 观测与调度
+
+GC 的待认领与已认领任务行在元数据存储的 GC task 记录表里，不在可查询的 system catalog 视图里暴露；返回列也只有 `status`。能观察到的间接结果是旧版本能否读回、空间是否下降，以及 GC 认领失败时的日志。
+
+| 想确认 | 怎么看 | 注意 |
+| --- | --- | --- |
+| GC 是否可调用 | `SELECT * FROM hyleon_transaction_gc();` | 只看 `status=ok`，看不到任务数 |
+| 当前生效的三个设置 | `SHOW` 或 `pg_settings` | 部署值与会话值可能不同 |
+| 旧版本是否还在 | 按 TSN 读；报 `22P02`（低于水位）或 `58030`（清单已删）说明被裁剪 | 必须用临时实例验证 |
+| 空间是否回收 | 看 `pg_total_relation_size` 与 `pg_reclaimable_bytes` | GC 不代替 `VACUUM` |
+| 认领租约是否过期 | 看 GC 失败日志与任务 `attempts`；`claim_expires_at` 到期后任务可再次认领 | 认领后无心跳续租 |
+
+调度建议：
+
+| 场景 | 建议 |
+| --- | --- |
+| 事务长时间不结束 | 按最长业务事务留足 `transaction_timeout_seconds`，让 GC 中止并清理陈旧事务 |
+| 快照保留 | `snapshot_retention_seconds` 覆盖最长的只读快照或迁移窗口；设 0 关闭按时间保留 |
+| 多 Job 并发 | 认领按 `gc_task_claim_seconds` 过期，不要靠并发抢占同一任务来加速 |
+| 本地文件后端 | 元数据存储文件由单个进程独占，GC 只能在该进程内或停机窗口执行；PostgreSQL 后端支持多个 Job 并发认领 |
+| 与备份的关系 | GC 会回收旧版本文件与清理点之前的版本历史；备份窗口内不要同时运行 GC，或把保留窗口留到覆盖备份保留期 |
+| 与维护的关系 | GC 不替代 `OPTIMIZE` 压实、不替代 `VACUUM` 回收；维护窗口顺序见[维护](/administration/maintenance/) |
+
+- GC 在元数据存储的清理点之前删除可见版本历史，并在数据集中登记 `version` 回收任务；窗口内写入会产生新的旧版本，窗口结束后可能需要再跑一次 GC。
+- 备份前先确认保留窗口是否覆盖备份保留期；把窗口缩得很短再跑 GC 之后，旧版本无法从备份以外的地方恢复。
+- 多个 Job 并发调用时，认领租约过期前其他调用不会认领同一任务；租约到期后任务可被再次认领，因此任务处理需要幂等。
+
+## 10. 限制与常见误区
+
+| 限制 | 实测行为 | 替代做法 |
+| --- | --- | --- |
+| 没有后台自动 GC | 不调用 `hyleon_transaction_gc()` 就不会清理 | 由 Job 或维护客户端按窗口显式调用 |
+| 返回值只有 `status` 一列 | 看不到认领、清理了多少 | 用旧版本可读性、空间与日志核对 |
+| GC 任务不暴露在 system catalog | 无法用查询观察任务表 | 看日志与认领结果 |
+| `RESET` 回内置默认而不是部署值 | `RESET hyleon_transaction_timeout_seconds` 得到 86400 | 重连会话或按配置重新 `SET` |
+| `RESET ALL` / `DISCARD ALL` 不复位这三个设置 | 改过的值仍然生效 | 用单项 `RESET <名>` |
+| 显式事务里不能调用 | 返回 `0A000` | 自动提交 |
+| 会话里 `SET` 保留窗口只影响本连接 | 其他连接仍按自己的值 | 改配置文件并对齐调度 |
+| 旧 TSN 被 GC 裁剪后不可读 | `22P02` 或 `58030` | 调大保留窗口，窗口内不要跑 GC |
+| GC 不压实、不回收空间 | `OPTIMIZE` 与 `VACUUM` 的效果不会出现 | 按维护顺序执行对应语句 |
+
+- 不要用 `hyleon_transaction_gc()` 返回值判断“有没有东西可清理”：没有可清理的内容也返回 `ok`。
+- 不要把 `hyleon_transaction_timeout_seconds` 设得比最长事务还短：GC 会中止仍在运行的长事务。
+- 不要在还有时间旅行读取或迁移需要旧快照的实例上，用缩短的保留窗口运行 GC。
+- 这三个设置是普通会话设置，`SET` 的作用域与回滚规则与其他会话设置一致，见 [SQL 设置完整指南](/sql-language/guides/sql-settings/)；GC 依赖的是调用时读到的会话值。
+
+## 11. 检查清单
+
+| 步骤 | 命令或查询 | 通过标准 |
+| --- | --- | --- |
+| 读部署值 | `SHOW hyleon_transaction_*;` | 三个值符合预期，与配置文件的 `[transaction]` 节一致 |
+| 核对会话值 | `SET` 后 `SHOW` | 只影响当前连接 |
+| 运行 GC | `SELECT * FROM hyleon_transaction_gc();` | 返回单行 `status=ok`；事务外调用 |
+| 验证水位 | 缩短窗口、跑 GC、按旧 TSN 读 | 出现 `22P02` 并带水位消息 |
+| 恢复会话值 | `RESET <名>` 或重连 | 值回到部署或内置默认 |
+| 调度 | Job/客户端按窗口调用 | 不与备份和维护窗口重叠 |
+| 收尾 | `DROP DATABASE` 与 `PURGE DATABASE` | 清理示例对象 |
+
+## 12. 清理
+
+示例结束后清掉演示库：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `DROP DATABASE` 是逻辑删除，`PURGE DATABASE` 才物理清理；两个都返回服务端定义的 `ok` 结果集。
+- 示例对象不冲突时不用先 `DROP` 其它对象；`PRAGMA` 与保留窗口相关的会话设置已用 `RESET` 复位。
+
+## 相关
+
+- [维护](/administration/maintenance/)
+- [快照选项与时间旅行查询](/sql-language/guides/time-travel-queries/)
+- [数据维护完整指南](/sql-language/guides/data-maintenance/)
+- [事务与写入语义](/sql-language/guides/transactions/)
+- [写入路径与元数据存储实测](/sql-language/guides/write-path-walkthrough/)
+- [SQL 设置完整指南](/sql-language/guides/sql-settings/)
+- [备份与恢复](/administration/backup-and-restore/)
+- [配置索引](/appendixes/config-index/)
+- [错误码](/appendixes/errors/)

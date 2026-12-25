@@ -1,0 +1,698 @@
+---
+title: Reading performance with EXPLAIN
+description: Read physical plans and runtime statistics, confirm predicate pushdown and index access paths, compare JSON detail, and contain slow queries with cancellation, maintenance and space metrics.
+sidebar:
+  order: 11
+---
+
+## Scope
+
+This page is the complete reference for `EXPLAIN` and performance triage: how to read plain plans, plans with runtime statistics and JSON detail, how to confirm predicate pushdown and index access paths, how to compare estimated with actual rows, and how to contain slow queries with cancellation, maintenance statements and space functions. For the shortest hands-on path see [Reading performance with EXPLAIN](/en/tutorial/explain-and-performance/); for rewrites see [Query tuning](/en/sql-language/query-tuning/); for statement syntax and options see [EXPLAIN](/en/sql-language/other-statements/explain/).
+
+Examples run in the `analytics` database under `public`; the first section creates the database and table, and every later section continues in the same session in order. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; operator names, parameters, timings and byte counts in plans vary with version, machine, load and execution history, so the captured output on this page is only there to show shape, filter position and row counts. Never assert on operator names or timings.
+
+## Sample tables
+
+Create the `analytics` database, rebuild `public.events`, insert three rows and clear the old index so the page can be rerun from the top:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_label_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, body VARCHAR, embedding FLOAT[4]);
+INSERT INTO public.events VALUES
+    (1, 'created', 'alpha', [1.0, 0.0, 0.0, 0.0]),
+    (2, 'processed', 'beta', [0.0, 1.0, 0.0, 0.0]),
+    (3, 'created', 'gamma', [0.0, 0.0, 1.0, 0.0]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `DROP TABLE` removes the object by name, `PURGE TABLE` clears leftovers of a dropped object; both return the `ok` result set.
+- `CREATE OR REPLACE TABLE` drops before creating, so old data is unrecoverable; use `ALTER TABLE` when data must survive.
+- In `public.events`, `label` is the filter column, `body` the text column and `embedding` a four-dimensional fixed-length vector; later sections use them to show equality filters, range rewrites and vector retrieval plans.
+
+## Reading a physical plan
+
+Plain `EXPLAIN` does not execute the statement and returns two columns: `explain_key` is always `physical_plan` and `explain_value` is the plan tree text. For an equality filter on `label` with `ORDER BY id`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id, label FROM public.events WHERE label = 'created' ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                  explain_value
+---------------+----------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                              +
+               | └── Projection_2, rows=1                                                        +
+               |     └── LanceTableScan_1, path=events.lance, Filters=(label = 'created'), rows=1+
+               |
+(1 row)
+```
+
+- Read the plan bottom-up: the innermost node is the scan `LanceTableScan_1` with the dataset path `path=events.lance` and the pushed filter `Filters=(label = 'created')`; above it is the projection `Projection_2` and the root is the sort `OrderBy_3`.
+- The `rows=N` at the end of each operator is the optimizer's estimated row count, not the actual count.
+- The number after an operator name (`OrderBy_3`) is an operator id, only there to tell nodes apart; it is not guaranteed across versions or statements.
+- The plan is a multi-line value; the `+` at the end of each psql line is a line-continuation marker, not part of the plan.
+- A statement is parsed into relational expressions (tables in FROM, joins, filters, grouping and projection are logical steps); the optimizer turns them into a physical operator tree and decides access paths and pushdown there. Pushdown does not change results, only reduces reads and intermediate rows.
+
+Both filters `label = 'created'` and `id > 1` depend only on scan columns, so they are pushed into the scan node together:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id, label FROM public.events WHERE label = 'created' AND id > 1 ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                        explain_value
+---------------+----------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                                          +
+               | └── Projection_2, rows=1                                                                    +
+               |     └── LanceTableScan_1, path=events.lance, Filters="(label = 'created'), (id > 1)", rows=1+
+               |
+(1 row)
+```
+
+- Both conditions enter `Filters`, separated by a comma; the pushed filter parts count how many pushdown pieces the filter was split into.
+- When a filter depends on join, aggregate or window results it cannot be pushed into the scan and only runs higher up; check whether `Filters` stays on the scan node to judge whether pushdown worked.
+
+A `LIKE` prefix match is rewritten into a range condition and then pushed down:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id FROM public.events WHERE body LIKE 'a%' ORDER BY id;
+SELECT id FROM public.events WHERE body LIKE 'a%' ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                       explain_value
+---------------+-------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1                                                       +
+               | └── LanceTableScan_1, path=events.lance, Filters=((body >= 'a') AND (body < 'b')), rows=1+
+               |
+(1 row)
+
+ id
+----
+  1
+(1 row)
+```
+
+- The rewrite only applies to prefix matches: `body LIKE 'a%'` becomes `body >= 'a' AND body < 'b'`, so the predicate can push down; a middle wildcard such as `%a` cannot be rewritten.
+- The rewrite does not change results: `id = 1` returned by the query below is the only matching row.
+
+## Plans with runtime statistics
+
+`EXPLAIN ANALYZE` really executes the statement, changes `explain_key` to `analyzed_plan`, and adds actual rows, output bytes and time to every operator. Add `ANALYZE` to the same query:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN ANALYZE SELECT id, label FROM public.events WHERE label = 'created' ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                                                                              explain_value
+---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | OrderBy_3, Order By=id ASC, rows=1, actual_rows=2, act_bytes=48 bytes, time=138.38us                                                                                                                    +
+               | └── Projection_2, rows=1, actual_rows=2, act_bytes=48 bytes, time=1.06us                                                                                                                                +
+               |     └── TableScan_1, path=events.lance, Filters=(label = 'created'), scan_wall=2.40ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, ..., rows=1, actual_rows=2, act_bytes=48 bytes, time=2.25ms+
+               |
+(1 row)
+```
+
+- The scan node also carries `scan_wall`, `scan_parallelism`, `rows_scanned` and `bytes_decoded`: it read two rows and decoded 48 bytes.
+- Every node has `actual_rows`, `act_bytes` and `time`; the gap between estimated `rows=1` and actual `actual_rows=2` comes from the statistics summary.
+- `time`, `scan_wall` and `scan_parallelism` vary with machine and load; they are good for before/after comparison on the same instance, not as fixed baselines or cross-machine comparisons.
+- `EXPLAIN ANALYZE` executes the statement; confirm write statements are repeatable before using it on them.
+
+Aggregate queries collapse into one node in the plan without expanding filter or grouping detail:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT label, count(*) AS n FROM public.events GROUP BY label ORDER BY label;
+SELECT label, count(*) AS n FROM public.events GROUP BY label ORDER BY label;
+```
+
+```text
+SET
+  explain_key  |             explain_value
+---------------+----------------------------------------
+ physical_plan | LanceExec_1, path=events.lance, rows=1+
+               |
+(1 row)
+
+   label   | n
+-----------+---
+ created   | 2
+ processed | 1
+(2 rows)
+```
+
+- Plans with aggregates or `count(*)` often collapse into a single `LanceExec` node; filter and aggregate details are not expanded in a plain plan. Add `ANALYZE` for actual rows and use JSON detail for retrieval and pushdown fields.
+- Add `ANALYZE` to a filtered `count(*)` query and the scan node shows `rows_scanned` and the actual output:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN ANALYZE SELECT count(*) FROM public.events WHERE label = 'created';
+```
+
+```text
+SET
+  explain_key  |                                                     explain_value
+---------------+------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TableScan_1, path=events.lance, rows_scanned=1, bytes_decoded=8, rows=1, actual_rows=1, act_bytes=8 bytes, time=2.55ms+
+               |
+(1 row)
+```
+
+## JSON detail
+
+`EXPLAIN (FORMAT JSON)` prints the plan as JSON: the root node has `name`, `children` and `extra_info`. The scan node's `extra_info` carries the pushdown verdict, pushed filter, projection columns and estimated cardinality; a verdict of `comparison:pushable` means the comparison predicate can be pushed down:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN (FORMAT JSON) SELECT id, label FROM public.events WHERE label = 'created' ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                     explain_value
+---------------+----------------------------------------------------------------------------------------
+ physical_plan | [                                                                                     +
+               |     {                                                                                 +
+               |         "name": "ORDER_BY",                                                           +
+               |         "children": [                                                                 +
+               |             {                                                                         +
+               |                 "name": "PROJECTION",                                                 +
+               |                 "children": [                                                         +
+               |                     {                                                                 +
+               |                         "name": "__LANCE_TABLE_SCAN",                                 +
+               |                         "children": [],                                               +
+               |                         "extra_info": {                                               +
+               |                             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |                             "Lance Explain Verbose": "false",                         +
+               |                             "Lance Pushed Filter Parts": "1",                         +
+               |                             "Lance Pushdown Verdicts": "comparison:pushable",         +
+               |                             "Lance Dataset Cache Hit": "false",                       +
+               |                             "Lance Sampling Pushdown": "false",                       +
+               |                             "Lance Limit Offset Pushdown": "false",                   +
+               |                             "Lance Limit": "none",                                    +
+               |                             "Lance Offset": "0",                                      +
+               |                             "Lance Filter IR Bytes (Bind)": "41",                     +
+               |                             "Lance MemWAL": "true",                                   +
+               |                             "Projections": [                                          +
+               |                                 "label",                                              +
+               |                                 "id"                                                  +
+               |                             ],                                                        +
+               |                             "Filters": "(label = 'created')",                         +
+               |                             "Estimated Cardinality": "1"                              +
+               |                         }                                                             +
+               |                     }                                                                 +
+               |                 ],                                                                    +
+               |                 "extra_info": {                                                       +
+               |                     "Projections": [                                                  +
+               |                         "id",                                                         +
+               |                         "label"                                                       +
+               |                     ],                                                                +
+               |                     "Estimated Cardinality": "1"                                      +
+               |                 }                                                                     +
+               |             }                                                                         +
+               |         ],                                                                            +
+               |         "extra_info": {                                                               +
+               |             "Order By": "id ASC",                                                     +
+               |             "Estimated Cardinality": "1"                                              +
+               |         }                                                                             +
+               |     }                                                                                 +
+               | ]
+(1 row)
+```
+
+- A pushdown verdict field of `comparison:pushable` means the comparison predicate can be pushed down; a pushed-filter-parts field of 1 means the whole filter pushes into the scan as one piece; `Filters` is the pushed filter text.
+- The scan node's `Projections` lists only the columns the query uses; selecting only needed columns reduces the columns the scan decodes.
+- The root and projection nodes' `extra_info` carry `Order By` and `Estimated Cardinality`; field names are internal detail that may change across versions.
+- When reading JSON, extract only the pushdown verdict, filter, projections and estimated cardinality; do not paste whole JSON into routine triage notes.
+
+## Index access paths
+
+`CREATE INDEX` builds an index on one column and returns `Mode`, `Target` and `MetricsJSON`; `SHOW INDEXES` reads the metadata store record. Build a `BTREE` index on `label`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_label_idx ON public.events USING BTREE (label);
+SHOW INDEXES FROM public.events;
+SELECT index_name, index_type, columns, rows_indexed, size_bytes
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                   MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_label_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+    index_name    | index_type | columns | rows_indexed | size_bytes | details
+------------------+------------+---------+--------------+------------+---------
+ events_label_idx | BTREE      | label   |            3 |       1462 | {}
+(1 row)
+
+    index_name    | index_type | columns | rows_indexed | size_bytes
+------------------+------------+---------+--------------+------------
+ events_label_idx | BTREE      | label   |            3 |       1462
+(1 row)
+```
+
+- `Mode` is the mode of this run; `MetricsJSON` reports `rows_indexed`, `size_bytes`, before/after dataset versions and segment counts; version numbers and byte counts vary with instance and execution history.
+- `SHOW INDEXES` returns `index_name`, `index_type`, `columns`, `rows_indexed`, `size_bytes` and `details`; `pg_catalog.hyleon_index` additionally gives the definition and coverage columns.
+- `rows_indexed` counts active rows in covered fragments, not total table rows.
+
+Look at the plan again after creating the index, and confirm the index record and coverage:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id, label FROM public.events WHERE label = 'created' ORDER BY id;
+EXPLAIN ANALYZE SELECT id, label FROM public.events WHERE label = 'created' ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                  explain_value
+---------------+----------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                              +
+               | └── Projection_2, rows=1                                                        +
+               |     └── LanceTableScan_1, path=events.lance, Filters=(label = 'created'), rows=1+
+               |
+(1 row)
+
+  explain_key  |                                                                                              explain_value
+---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | OrderBy_3, Order By=id ASC, rows=1, actual_rows=2, act_bytes=48 bytes, time=140.84us                                                                                                                    +
+               | └── Projection_2, rows=1, actual_rows=2, act_bytes=48 bytes, time=0us                                                                                                                                   +
+               |     └── TableScan_1, path=events.lance, Filters=(label = 'created'), scan_wall=2.70ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, ..., rows=1, actual_rows=2, act_bytes=48 bytes, time=2.55ms+
+               |
+(1 row)
+```
+
+- There is no separate "index node": verify index use through access information carried by scan rows, `EXPLAIN (FORMAT JSON)` detail, or before/after scanned-row and timing comparison.
+- On a small table `rows_scanned` and the `rows` estimate may be the same before and after indexing; do not judge index use from plan text alone.
+- After creating an index check `covered_fragments` and `uncovered_fragments` in `pg_catalog.hyleon_index`; newly written fragments enter coverage only after maintenance.
+
+## Sorting and truncation
+
+`ORDER BY ... LIMIT` is recognised as TopN, fusing sort and truncation into one operator and adding an optional dynamic filter to the scan:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id, label FROM public.events ORDER BY id LIMIT 2;
+```
+
+```text
+SET
+  explain_key  |                                     explain_value
+---------------+----------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By=id ASC, rows=2                                                +
+               | └── LanceTableScan_1, path=events.lance, Filters=optional: Dynamic Filter (id), rows=3+
+               |
+(1 row)
+```
+
+- `Top=2` is the truncation row count and `Order By=id ASC` the sort key; `optional: Dynamic Filter (id)` on the scan is a dynamic filter passed back by TopN, an optional pushdown rather than a user-written predicate.
+- Without `LIMIT` the plan has a full `OrderBy` node; compare plans with `EXPLAIN` before and after a rewrite.
+
+## Join plans
+
+For an inner join of two tables the plan has a `HashJoin` node with a build-side and a probe-side scan:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.event_tags;
+PURGE TABLE IF EXISTS public.event_tags;
+CREATE TABLE public.event_tags (event_id BIGINT, tag VARCHAR);
+INSERT INTO public.event_tags VALUES (1, 'urgent'), (3, 'normal');
+EXPLAIN SELECT e.id, t.tag FROM public.events e JOIN public.event_tags t ON e.id = t.event_id WHERE e.label = 'created' ORDER BY e.id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  explain_key  |                                        explain_value
+---------------+---------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_5, Order By=id ASC, rows=2                                                         +
+               | └── Projection_4, rows=2                                                                   +
+               |     └── HashJoin_3, INNER JOIN, event_id = id, rows=2                                      +
+               |         ├── LanceTableScan_1(build), path=events.lance, Filters=(label = 'created'), rows=1+
+               |         └── LanceTableScan_2(probe), path=event_tags.lance, rows=2                         +
+               |
+(1 row)
+```
+
+- `HashJoin_3` shows `INNER JOIN` and the join key `event_id = id` directly on the node; the `(build)` side is the small table whose hash table is built, the `(probe)` side is the scan that probes it.
+- The `label = 'created'` filter is pushed into the `build`-side scan; the other scan has no filter.
+- Branches are marked with `├──` and `└──`; estimated rows on both join sides (`rows=1`, `rows=2`) help judge whether the join order is reasonable.
+
+Add `ANALYZE` to the same join to see actual rows on both scans and the join node:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN ANALYZE SELECT e.id, t.tag FROM public.events e JOIN public.event_tags t ON e.id = t.event_id WHERE e.label = 'created' ORDER BY e.id;
+```
+
+```text
+SET
+  explain_key  |                                                                                                    explain_value
+---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | OrderBy_5, Order By=id ASC, rows=2, actual_rows=2, act_bytes=48 bytes, time=101.55us                                                                                                                               +
+               | └── Projection_4, rows=2, actual_rows=2, act_bytes=56 bytes, time=0us                                                                                                                                              +
+               |     └── HashJoin_3, INNER JOIN, event_id = id, rows=2, actual_rows=2, act_bytes=56 bytes, time=118.35us                                                                                                            +
+               |         ├── TableScan_1(build), path=events.lance, Filters=(label = 'created'), scan_wall=1.73ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, ..., rows=1, actual_rows=2, act_bytes=16 bytes, time=1.61ms+
+               |         └── TableScan_2(probe), path=event_tags.lance, scan_wall=1.39ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, rows=2, actual_rows=2, act_bytes=48 bytes, time=1.30ms                              +
+               |
+(1 row)
+```
+
+- Both scans carry `rows_scanned` and `bytes_decoded`; the `build` side reads two rows and outputs 16 bytes of `id`, the `probe` side reads two rows and outputs 48 bytes of `event_id` and `tag`.
+- The join node reports `actual_rows=2`, matching the `build`-side filter result.
+
+## Retrieval function plans
+
+Vector retrieval functions show up as retrieval operators in plain plans:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id FROM lance_vector_search('public.events', 'embedding', [1.0, 0.0, 0.0, 0.0], k => 2) ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                   explain_value
+---------------+----------------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1                +
+               | └── LanceVectorSearch_1, path=events.lance, rows=1+
+               |
+(1 row)
+```
+
+- A plain plan only gives the retrieval node's shape and estimated rows; only the `extra_info` of `EXPLAIN (FORMAT JSON)` has the retrieval backend, `k`, `nprobes`, `refine_factor`, query dimension and index-use fields.
+- Whether retrieval used an index and how many rows matched is read from the retrieval node's JSON fields; for parameters and tuning order see [Retrieval tuning](/en/tutorial/retrieval-tuning/).
+
+## Statistics and estimates
+
+`ANALYZE TABLE` writes a row-count summary for the current version of a table and returns seven columns; when the summary is stale, estimates drift from actuals, so rerun it before reading plans:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ANALYZE TABLE public.events;
+SELECT relname, reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      43251 | lance-version:000000000004
+(1 row)
+
+ relname | reltuples
+---------+-----------
+ events  |         3
+(1 row)
+```
+
+- `row_count` and `fragment_count` are the summary's row and fragment counts; `disk_bytes` and `snapshot_id` vary with data and execution history.
+- `pg_class.reltuples` reads back the summary's row count.
+- The `pg_stats` compatibility view is empty for now; no column statistics are collected:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) FROM pg_catalog.pg_stats;
+```
+
+```text
+SET
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- After inserts or deletes the summary is not refreshed automatically; rerun `ANALYZE TABLE`. Without column statistics estimates may drift, so compare with actual rows from `EXPLAIN ANALYZE`.
+- Maintenance statements must run under autocommit; running them inside an explicit transaction returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+ANALYZE TABLE public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+## Maintenance and space
+
+`OPTIMIZE` compacts data and maintains existing indexes inline by default, while `VACUUM` reclaims old files; both return `Operation`, `Target` and `MetricsJSON`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+OPTIMIZE TABLE public.events;
+VACUUM TABLE public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":2253,"old_versions":3,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":35191,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+- `OPTIMIZE` reclaims no disk space; it only merges fragments and materializes deletes. After `VACUUM` reclaims old versions, `pg_reclaimable_bytes` returns to zero.
+- Check space with `pg_relation_size`, `pg_total_relation_size` and `pg_reclaimable_bytes` (table name passed as qualified text):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       2923 |        5807 |                 0
+(1 row)
+```
+
+- The three space functions return byte counts that vary with data and execution history; query them before and after maintenance to compare.
+- Maintenance statements cost a maintenance window and no background job runs them for you; for windows and order see [Maintenance](/en/administration/maintenance/).
+
+## Errors and boundaries
+
+`EXPLAIN` returns semantic errors for missing tables or columns, with the same SQLSTATE as an ordinary query:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+EXPLAIN SELECT id FROM public.no_such_table;
+-- ERROR: 42703
+EXPLAIN SELECT no_such_column FROM public.events;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42703
+```
+
+- `42P01` means the table does not exist (unregistered or dropped object); `42703` means a referenced column does not exist.
+- Mark expected failures in a SQL block with `-- ERROR: <SQLSTATE>` instead of writing errors into the `sql` block; for SQLSTATE meanings see [Error codes](/en/appendixes/errors/).
+
+## Runtime controls
+
+The server has no statement-timeout runtime parameter; to interrupt long statements send a cancel request from the client (Ctrl-C in psql or a driver cancel call), returning `57014` while keeping the connection usable:
+
+- Cancellation affects only the current statement; later queries continue. Clients may retry transient errors, but only when statements are idempotent; monitoring and space functions compute at query time, so a cancelled query returns `57014` without partial results.
+- Under high concurrency check the deployment connection limit `server.max_connections`; exhaustion returns `53300`. Bulk imports commit per batch; retry only the failed batch.
+
+Deployment exposes only connection and write-response timeouts, not query execution timeouts:
+
+| Config key | Effect | Default |
+| --- | --- | --- |
+| `server.connect_timeout_ms` | Connection establishment bound in milliseconds | 10000 |
+| `server.idle_timeout_ms` | Idle connection bound; 0 means unlimited | 0 |
+| `server.write_timeout_ms` | Response write bound; 0 means unlimited | 30000 |
+| `server.shutdown_timeout_ms` | Shutdown grace period for connections in milliseconds | 5000 |
+
+Contain long queries with filters, `LIMIT`, indexes and batching; see [Configuration reference](/en/administration/configuration/).
+
+## Slow-query triage order
+
+1. Read plan shape and estimated rows with `EXPLAIN`; first confirm the statement and its return scope are reasonable.
+2. Check whether filters push into scan nodes; rewrite predicates to depend only on scan columns if needed.
+3. Check whether access paths use the expected index; when there is no index, build a matching single-column index and check `pg_catalog.hyleon_index` coverage.
+4. Add `ANALYZE` for actual data and compare `rows` with `actual_rows`.
+5. Check that only needed columns are selected and that `LIMIT` bounds the returned rows.
+6. Check maintenance state: whether old versions and fragmentation accumulated and whether `OPTIMIZE`, `VACUUM` or a `CREATE INDEX` maintenance mode is needed; verify with space functions.
+7. If still slow, check cancellation and whether connections approach the deployment limit; exhaustion returns `53300`.
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| Scan rows far above returned rows | Predicates not pushed or filtered higher up | Rewrite predicates to depend only on scan columns |
+| Estimates far from actual | Stale statistics or unanalyzed | Run `ANALYZE TABLE` then reread the plan |
+| Scanned rows near full table | No usable index or mismatched query shape | Build a matching index and confirm the access path |
+| Slow vector retrieval | No vector index or `nprobes` too large | Build a vector index and tune parameters |
+| Slow full-text retrieval | No inverted index | Build an `INVERTED` index |
+| Slow aggregation | Large intermediates or spilling | Reduce input rows; filter before aggregating |
+| Slow sorting | Large volume or insufficient memory | Shrink the result set or adjust memory config |
+| Too many returned columns | Projection not pruned | Select only needed columns |
+| Join row explosion | Poor join conditions or filter order | Filter the smaller table before joining |
+| Slow writes | Batch too large or too many indexes | Commit in batches; evaluate index value |
+
+| Goal | Approach |
+| --- | --- |
+| Inspect a plan without execution | `EXPLAIN` without `ANALYZE` |
+| Observe actual execution | `EXPLAIN ANALYZE`; confirm the statement is repeatable |
+| Inspect JSON detail | `EXPLAIN (FORMAT JSON)` for retrieval and pushdown fields |
+| Confirm an index | Build a single-column index, compare scanned rows with `EXPLAIN`, and check `pg_catalog.hyleon_index` coverage |
+| Refresh statistics | Run `ANALYZE TABLE` after data changes |
+| Compact and reclaim | Run `OPTIMIZE` and `VACUUM` in maintenance windows |
+| Reorganize indexes | Run `CREATE INDEX ... WITH (mode = ...)` when fragmented; check `pg_catalog.hyleon_index` coverage first |
+| Cancel long statements | Client cancel returns `57014`; connection stays usable |
+| Verify space | Query the three space functions before and after maintenance |
+| Regression comparison | Run `EXPLAIN ANALYZE` on key queries before and after upgrades |
+
+## Index lookup
+
+| Query shape | Index type | Notes |
+| --- | --- | --- |
+| Equality/range filters | `BTREE` | Single-column index |
+| Text retrieval | `INVERTED` | Basis for full-text retrieval |
+| Vector nearest-neighbour | `IVF_FLAT` etc. | Tune `num_partitions` and `metric_type` |
+| Hybrid retrieval | Vector + inverted indexes | Combine candidates then fuse |
+| Retrieval without index | Scan | Exact but slow; vectors computed row by row |
+| Multi-column filters | Multiple single-column indexes | Multi-column indexes unsupported |
+| Unique constraints | `ON CONFLICT` or strict mode | Do not rely on unique index enforcement |
+
+| Limit | Impact | Alternative |
+| --- | --- | --- |
+| No statement timeout parameter | Long queries only cancelled by clients | Narrow scope, indexes and batching |
+| No background maintenance | Old files and fragmentation build up | Schedule maintenance externally |
+| Plan text changes across versions | Cannot assert operator names | Read shape, predicates and access info |
+| `EXPLAIN ANALYZE` executes | Writes may repeat | Use plain `EXPLAIN` for plans |
+| Single-column indexes only | Multi-column conditions must split | Build multiple single-column indexes |
+| No column statistics | Estimates may drift | Refresh summaries and compare with actuals |
+
+| Action | Effect on plans | Verification |
+| --- | --- | --- |
+| `ANALYZE TABLE` | Updates the current version's row summary | Rerun `EXPLAIN` and compare estimates with actuals |
+| `DELETE`, `OPTIMIZE` | Version advances; old summary stale | Re-analyze and compare estimates |
+| `OPTIMIZE` | Merges files, materializes deletes | Compare scanned rows and timings |
+| `VACUUM` | Reclaims old versions, does not merge fragments | Watch space measures, not plans |
+| `CREATE INDEX` maintenance modes | Reorganize segments and cover new fragments | Observe retrieval latency, recall and `uncovered_fragments` |
+| Building a single-column index | May change access paths | Compare scanned rows with `EXPLAIN` |
+| Dropping an index | Access path falls back to scan | Check space after `VACUUM` |
+| Maintenance in a transaction | Returns `0A000` | Switch to autocommit |
+| Bulk imports | New data versions and fragmentation grow | Maintain and refresh statistics after |
+| Upgrading versions | Plan shapes may change | Rerun `EXPLAIN ANALYZE` on key queries |
+
+## Plan comparison
+
+- Record comparison time, server version and manual footer commit; save before/after `EXPLAIN` and `EXPLAIN ANALYZE` for the same query.
+- Compare `rows` with `actual_rows` and record whether statistics were refreshed; compare scanned rows, decoded bytes and operator timings; record index changes and maintenance actions so multiple changes do not mix.
+- Use only `EXPLAIN` on writes to avoid duplicate execution; write conclusions, SQLSTATE and follow-ups into change tickets; run before/after comparisons on key queries around upgrades.
+- Interpret plan text differences only at shape and predicate-position level; record rollback plans and trigger conditions for recovery.
+
+| Record field | Content |
+| --- | --- |
+| Time and version | Server version, manual footer commit |
+| Query | Redacted SQL |
+| Plan class | `physical_plan` or `analyzed_plan` |
+| Estimates vs actual | `rows` vs `actual_rows` |
+| Pushdown | Node containing `Filters` |
+| Index use | Access path and index name |
+| Timing | Operator time and scan wall time |
+| Data scale | Table rows, result rows |
+| Action | Rewrite, index, statistics or maintenance |
+| Result | Before/after comparison and remaining limits |
+
+## Related
+
+- Shortest hands-on path: [Reading performance with EXPLAIN](/en/tutorial/explain-and-performance/)
+- Tuning methods and rewrite reference: [Query tuning](/en/sql-language/query-tuning/)
+- Real per-operator rows and time, and the query log: [Query profiling and query logging guide](/en/sql-language/guides/query-profiling-and-logging/)
+- [EXPLAIN](/en/sql-language/other-statements/explain/)
+- [Maintenance](/en/administration/maintenance/)
+- [Monitoring](/en/administration/monitoring/)
+- [CREATE INDEX](/en/sql-language/ddl/create-index/)
+- [Common error troubleshooting](/en/administration/troubleshooting-errors/)

@@ -1,0 +1,559 @@
+---
+title: Query tuning
+description: "From goal to plan: statistics, predicate pushdown, index choice, joins and aggregation, sorting and pagination, anti-patterns, rewrites and verification."
+sidebar:
+  order: 4
+---
+
+## Scope
+
+This page explains how to make a slow query faster: set the goal, read the plan, find the bottleneck, change one variable at a time, then retest with the same data and query. Principles are in [How SQL executes](/en/sql-language/how-sql-executes/) and [Query execution](/en/internals/execution-and-pushdown/); plan fields and measured examples are in [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/).
+
+## Tuning flow
+
+1. Set the goal: lower latency, scanned volume or resource usage? Different goals need different changes.
+2. Fix inputs: same data, same query, same parameters; otherwise comparisons are meaningless.
+3. Read the plan: what the innermost scan does, rows and bytes, which layer holds predicates.
+4. Find the bottleneck: excessive scans, wrong join order, aggregation spill, large sorts, stale statistics.
+5. Change one variable: index, predicate form, join order, statistics or parameters — only one.
+6. Retest and record: latency, scanned rows and returned rows together.
+
+| What to inspect | Notes |
+| --- | --- |
+| Scan node | Which table, which columns, predicates applied |
+| Rows | Gap between estimated `rows` and actual `actual_rows` |
+| Bytes | Scanned bytes and output bytes |
+| Predicate position | Scan node means pushed down; upper node means not pushed |
+| Joins | Join method and row estimates on both sides |
+| Aggregate and sort | Materialization and spill |
+| Limit | Truncation position and rows |
+
+- Plain `EXPLAIN` returns the plan; `EXPLAIN ANALYZE` executes and reports actual rows, bytes and timing; `EXPLAIN (FORMAT JSON)` is structured for programs.
+- Plan text and operator names are implementation details that may change across versions; judge by predicate position and scanned rows.
+- Scan-node wall time better reflects real cost than cross-thread accumulated time.
+
+## Preparing the example (measured)
+
+The examples on this page run the full loop — read plan, rewrite, build index, retest — on one dataset. Output was captured with `psql -X -P pager=off` and has trailing spaces removed; the examples run in the `public` schema of the `analytics` database.
+
+Create the table and insert six rows; `label` has three values, `score` differs per row and `ts` is a monotonically increasing integer key:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_label_idx;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (
+    id    BIGINT,
+    label VARCHAR,
+    ts    BIGINT,
+    score DOUBLE
+);
+INSERT INTO public.events VALUES
+    (1, 'alpha', 10, 0.9),
+    (2, 'beta',  20, 0.4),
+    (3, 'alpha', 30, 0.7),
+    (4, 'gamma', 40, 0.2),
+    (5, 'beta',  50, 0.8),
+    (6, 'alpha', 60, 0.5);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+- `CREATE DATABASE ... LOCATION` registers the data location; `USE analytics` switches the session's default catalog to `analytics`, and later blocks run in the same session.
+- `DROP INDEX IF EXISTS` and `DROP TABLE IF EXISTS` make the preparation block rerunnable; `DROP INDEX` returns a `Count` result set and `DROP TABLE` returns a command tag.
+- `CREATE OR REPLACE TABLE` drops and recreates the table first; `INSERT` returns a `Count` result set and the `INSERT 0 6` tag.
+
+Capture a baseline before tuning: `ANALYZE TABLE` writes the statistics summary, and the extended columns of `pg_class` report the summary and space:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ANALYZE TABLE public.events;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         6 |              1 |      38069 | lance-version:000000000002
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         6 |         1 |      36565
+(1 row)
+```
+
+- `ANALYZE TABLE` returns one summary row (`catalog`, `schema`, `table`, `row_count`, `fragment_count`, `disk_bytes`, `snapshot_id`); `reltuples` and `row_count` are the source of row estimates.
+- `disk_bytes` and `snapshot_id` vary with data, file layout and execution count — do not compare absolute values across instances; the example only shows column names and magnitude.
+- Record this baseline (row count, fragment count and query result) and compare against it each time you change a single variable.
+
+## Predicate pushdown
+
+- Row estimates come from statistics summaries written by `ANALYZE TABLE`; without summaries estimates are unreliable. After `DELETE` or `OPTIMIZE` produces a new version, old summaries no longer represent the current version — rerun `ANALYZE TABLE`; a plain appending `INSERT` does not invalidate the summary.
+- When estimates and actual rows differ by an order of magnitude, refresh statistics before adding indexes or changing statements. Summaries record row-level information only, not column statistics; for skewed data verify estimates against actual rows.
+
+Read the plan of the baseline query first: `label` and `score` both depend only on scan columns, so the filters appear on the scan node's `Filters=`:
+
+```sql
+EXPLAIN SELECT id, score
+FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                                 explain_value
+---------------+----------------------------------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1                                                          +
+               | └── LanceTableScan_1, path=events.lance, Filters="(label = 'alpha'), optional: Dynamic Filter (score)", rows=1+
+               |
+(1 row)
+```
+
+- Operator names, parameter names and order in plan text are implementation details that vary with version, machine and load; this page reads plans by shape, predicate position and estimated rows only, never by operator name.
+- The first line is the root operator (here `TopN_2`); child nodes follow with `└──` indentation; the scan node carries `path` and the pushed `Filters=`.
+
+Write the filter to depend only on scan columns — the result is deterministic and independent of indexes; then read the plan of the function-wrapped equivalent for comparison:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT id, score FROM public.events
+WHERE label = 'alpha' AND score >= 0.7
+ORDER BY score DESC, id;
+EXPLAIN SELECT id, score FROM public.events
+WHERE lower(label) = 'alpha'
+ORDER BY score DESC, id LIMIT 2;
+```
+
+```text
+ id | score
+----+-------
+  1 |   0.9
+  3 |   0.7
+(2 rows)
+
+  explain_key  |                                                     explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1                                                                 +
+               | └── LanceTableScan_1, path=events.lance, Filters="(lower(label) = 'alpha'), optional: Dynamic Filter (score)", rows=1+
+               |
+(1 row)
+```
+
+- The function-wrapped filter still lands in the scan node's `Filters=`, but the expression cannot use an index on the original column; `label = 'alpha'` is what aligns with an index on `label`.
+- Verify the result set after rewriting before looking at the plan; only compare cost once results match (two rows in a fixed order here).
+
+Predicates depending only on scan columns usually push down; these forms often block pushdown:
+
+| Form | Why it fails | Rewrite |
+| --- | --- | --- |
+| Function over column, e.g. `lower(col) = 'x'` | Scan cannot compute using original column | Normalize case or use pushable comparison |
+| Type casts on both sides | Casts non-equivalent across sides | Cast the constant side or change column type |
+| Runtime parameters | Values known only at execution | Use constants or execute prepared statements |
+| Non-deterministic functions | Differ per row | Use constants or split into two steps |
+| Unsupported pattern options | Scan does not support the match | Use supported prefix matches or app filtering |
+
+- After rewriting check whether predicates appear at the scan node; appearing at upper nodes means not pushed down yet.
+- Deeper is not always better: keeping a small filter above can reduce repeated computation at the cost of reading more.
+
+## Index choice
+
+- Indexes are single-column; create separate indexes for columns frequently filtered. Scalar indexes serve equality, range and pattern matching; vector indexes serve nearest-neighbour retrieval — different purposes.
+- High-selectivity columns benefit from indexes; low-selectivity columns gain little. Write-heavy tables should keep fewer indexes because indexes grow with writes and need maintenance; verify index use by predicate position in plans, not intuition; rerun statistics after creating indexes.
+
+| Topic | Recommendation |
+| --- | --- |
+| Join order | Filter before joining to reduce joined rows |
+| Join conditions | Put conditions in explicit `ON` or `WHERE`, no implicit conditions |
+| Aggregation | Reduce rows before joins; aggregate first then join fewer rows |
+| Large aggregates | Estimate memory, batch when needed |
+| Window | Open windows only on needed rows; filter first |
+| Sorting | Align sort keys with indexes or reduced filtered rows |
+
+## Measured index
+
+`label` is the high-frequency equality column, so build a single-column `BTREE` index on it and confirm coverage with `SHOW INDEXES`; the index returns `Mode`, `Target` and `MetricsJSON`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_label_idx ON public.events USING BTREE (label);
+SHOW INDEXES FROM public.events;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                   MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_label_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":6,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+    index_name    | index_type | columns | rows_indexed | size_bytes | details
+------------------+------------+---------+--------------+------------+---------
+ events_label_idx | BTREE      | label   |            6 |       1462 | {}
+(1 row)
+```
+
+- Check `rows_indexed` against the table row count; with partial coverage it counts only live rows of covered fragments — see `uncovered_fragments` in `pg_catalog.hyleon_index` for the rest.
+- `size_bytes` and the numbers in `MetricsJSON` vary with data, environment and execution count; verify on your own instance.
+- Rerun `ANALYZE TABLE` after creating indexes so estimates follow the new distribution; `SHOW INDEXES FROM` reads the index rows directly and `pg_indexes` can filter by table name.
+
+Indexes have a single column; multi-column indexes are not supported and return `0A000` — split filters into several single-column indexes:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+CREATE INDEX events_label_score_idx ON public.events USING BTREE (label, score);
+-- ERROR: 42703
+SELECT id, score FROM public.events WHERE lable = 'alpha';
+```
+
+```text
+ERROR:  0A000
+ERROR:  42703
+```
+
+- A multi-column index returns `0A000`; split filtered columns into several single-column indexes.
+- A misspelled column name returns `42703`; branch on SQLSTATE, see [Error codes](/en/appendixes/errors/).
+
+Measure the actual cost once with `EXPLAIN ANALYZE`: `scan_wall`, `rows_scanned` and `bytes_decoded` sit on the scan node, and `actual_rows` is each operator's actual output rows:
+
+```sql
+EXPLAIN ANALYZE SELECT id, score
+FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                                                                                             explain_value
+---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1, actual_rows=2, act_bytes=32 bytes, time=19.35us                                                                                                                                 +
+               | └── TableScan_1, path=events.lance, Filters="(label = 'alpha'), optional: Dynamic Filter (score)", scan_wall=2.03ms, scan_parallelism=1, rows_scanned=3, bytes_decoded=96, ..., rows=1, actual_rows=3, act_bytes=48 bytes, time=1.97ms+
+               |
+(1 row)
+```
+
+- Plain `EXPLAIN` reports `explain_key = physical_plan`; with `ANALYZE` it becomes `analyzed_plan` and adds runtime fields such as `actual_rows`, `act_bytes` and `time` to each operator.
+- Timing varies with machine and load; compare two runs on the same instance and do not use it as a fixed baseline; `EXPLAIN ANALYZE` executes the statement, so make writes repeatable first.
+- Whether an index is used is judged by predicate position and by scanned rows and wall time before and after — not by string-matching operator names.
+
+## Sort pagination
+
+- Sort cost grows with rows; filter before sorting. With `ORDER BY` and `LIMIT` together, use deterministic sort keys and reduce participating rows.
+- Large-offset pagination scans and discards N rows; use keyset pagination based on the previous page key. `LIMIT` without `ORDER BY` gives unstable order.
+
+| Anti-pattern | Problem | Rewrite |
+| --- | --- | --- |
+| `SELECT *` | Reads all columns, wastes network and decoding | Select only needed columns |
+| Function over column | Blocks pushdown | Handle on constant side or normalize values |
+| `NOT IN` with nulls | Result may be empty | Use `NOT EXISTS` or exclude nulls |
+| Correlated subquery | Executes once per outer row | Rewrite as join or window |
+| `LIMIT` without `ORDER BY` | Unstable result | Add ordering |
+| `DISTINCT` full-table dedupe | Expensive sort/hash | Confirm granularity; consider `GROUP BY` |
+| Rescanning same subquery | Repeated computation | Use `WITH` steps and inspect plan |
+| Row-by-row writes | Many round trips | Use `COPY` or batched transactions |
+
+| Source form | Rewrite | Focus |
+| --- | --- | --- |
+| `lower(col) = 'abc'` | `col = 'ABC'` with normalized values | Pushdown and correctness |
+| `WHERE id IN (SELECT ...)` | `EXISTS` or join | Large subqueries |
+| Row-by-row `INSERT` | `COPY` | Round trips and commit granularity |
+| Large-offset `OFFSET` | Keyset pagination | Scanned rows |
+| Join then filter | Filter then join | Rows entering join |
+| Unindexed equality filter | Single-column index | Selectivity |
+
+## Measured join
+
+Create a small dimension table `labels` mapping `label` to a group `grp`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.labels (label VARCHAR, grp VARCHAR);
+INSERT INTO public.labels VALUES ('alpha', 'a'), ('beta', 'b'), ('gamma', 'a');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+Join first and then filter by group: the filter lands only on the `labels` side, while `events` rows enter the join as usual:
+
+```sql
+EXPLAIN SELECT e.id, e.label, e.score
+FROM public.events e JOIN public.labels l ON e.label = l.label
+WHERE l.grp = 'a'
+ORDER BY e.id;
+```
+
+```text
+  explain_key  |                                    explain_value
+---------------+-------------------------------------------------------------------------------------
+ physical_plan | OrderBy_5, Order By=id ASC, rows=6                                                 +
+               | └── Projection_4, rows=6                                                           +
+               |     └── HashJoin_3, INNER JOIN, label = label, rows=6                              +
+               |         ├── LanceTableScan_1(build), path=labels.lance, Filters=(grp = 'a'), rows=1+
+               |         └── LanceTableScan_2(probe), path=events.lance, rows=6                     +
+               |
+(1 row)
+```
+
+Push the filter into a subquery on one side before joining: the result is unchanged and fewer rows reach the join node:
+
+```sql
+SELECT e.id, e.label, e.score
+FROM (SELECT id, label, score FROM public.events WHERE label IN (SELECT label FROM public.labels WHERE grp = 'a')) e
+ORDER BY e.id;
+```
+
+```text
+ id | label | score
+----+-------+-------
+  1 | alpha |   0.9
+  3 | alpha |   0.7
+  4 | gamma |   0.2
+  6 | alpha |   0.5
+(4 rows)
+```
+
+```sql
+EXPLAIN SELECT e.id, e.label, e.score
+FROM (SELECT id, label, score FROM public.events WHERE label IN (SELECT label FROM public.labels WHERE grp = 'a')) e
+ORDER BY e.id;
+```
+
+```text
+  explain_key  |                                    explain_value
+---------------+-------------------------------------------------------------------------------------
+ physical_plan | OrderBy_5, Order By=id ASC, rows=1                                                 +
+               | └── Projection_4, rows=1                                                           +
+               |     └── HashJoin_3, SEMI JOIN, label = #0, rows=1                                  +
+               |         ├── LanceTableScan_1(build), path=labels.lance, Filters=(grp = 'a'), rows=1+
+               |         └── LanceTableScan_2(probe), path=events.lance, rows=6                     +
+               |
+(1 row)
+```
+
+- Result sets must match before and after (four rows in fixed order here); if they differ the semantics changed — fix semantics before comparing cost.
+- The join method and row estimates on both sides change after rewriting; judge by estimates and rows entering the join, not by operator names.
+- Write join conditions explicitly in `ON` or `WHERE`, and keep them separate from filters.
+
+## Measured pagination
+
+`LIMIT ... OFFSET` sorts and then discards the first N rows; keyset pagination filters on the last sort key of the previous page and returns the same two rows:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT id, score FROM public.events ORDER BY id LIMIT 2 OFFSET 4;
+SELECT id, score FROM public.events WHERE id > 4 ORDER BY id LIMIT 2;
+```
+
+```text
+ id | score
+----+-------
+  5 |   0.8
+  6 |   0.5
+(2 rows)
+
+ id | score
+----+-------
+  5 |   0.8
+  6 |   0.5
+(2 rows)
+```
+
+- Keyset pagination needs a unique sort key (`id` here); add a second sort key for ties, or pages may skip or repeat rows.
+- The further `OFFSET` goes the more rows are scanned; keyset pagination scans only rows matching the condition, so cost grows linearly with pages.
+- `LIMIT` without `ORDER BY` gives unstable order; paginated statements must carry a deterministic sort.
+
+## Verification checklist
+
+- Compare plans and durations with the same data, query and parameters; never across data volumes.
+- Record scanned rows, returned rows and wall time; total duration alone hides scan-volume changes.
+- Rerun `ANALYZE TABLE` after index changes so estimates follow new distribution; archive before/after plans and compare after version upgrades.
+
+| Symptom | Check first | Change |
+| --- | --- | --- |
+| Scanned rows much larger than returned | Predicate pushdown | Rewrite predicate or add index |
+| Index not used | Index columns vs predicates | Create matching index |
+| Estimates far from actual | Stale statistics | Run `ANALYZE TABLE` |
+| Slow aggregation | Rows participating and memory | Filter first or batch |
+| Slow pagination | Offset size | Keyset pagination |
+| Slow writes | Row-by-row and transaction size | Use `COPY` or batch commits |
+
+Division of labour: principles and pitfalls in [How SQL executes](/en/sql-language/how-sql-executes/); plan fields and measured output in [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/); execution and pushdown in [Query execution](/en/internals/execution-and-pushdown/); retrieval tuning in [How retrieval works](/en/sql-language/how-retrieval-works/).
+
+| Observability tool | Purpose |
+| --- | --- |
+| `EXPLAIN` | Inspect plan without executing |
+| `EXPLAIN ANALYZE` | Actual rows, bytes and timing |
+| `EXPLAIN (FORMAT JSON)` | Structured plan details for programs |
+| `SHOW INDEXES` | Confirm indexes and parameters |
+| System catalog queries | Object state, location and size |
+| `ANALYZE TABLE` | Refresh statistics summaries |
+| Client cancel / cancel request | Interrupt long statements (returns `57014`, connection stays usable); server has no statement-timeout runtime parameter |
+
+Confirm the path with `EXPLAIN` first, then measure cost with `EXPLAIN ANALYZE`; do not skip the first step. Timeouts come from client drivers or connection layers; check idempotence after cancellation and do not look for or modify a non-existent server statement timeout.
+
+## Tuning records
+
+| Scenario | Approach |
+| --- | --- |
+| Slow multi-table joins | Measure filtered row counts per table first, then decide join order |
+| Slow aggregation | Filter and pre-aggregate in subqueries then join |
+| Slow windows | Narrow partitions and sort scope; avoid full-table windows |
+| Large exports | Use `COPY` rather than fetching rows one by one |
+| JSON field filters | Extract frequently filtered fields into columns |
+| Vector search plus filter | Filter first or adjust prefilter by selectivity |
+| Slow bulk writes | Merge transactions, use `COPY`, build indexes after loading |
+| Consistently bad estimates | Rebuild statistics after distribution changes; inspect actual rows on skewed data |
+
+| Record field | Content |
+| --- | --- |
+| Query | Statement and parameters |
+| Data | Table size and version |
+| Before | Plan summary, scanned rows, returned rows, duration |
+| Change | Index, predicate, statistics or parameter — one only |
+| After | Same four measurements |
+| Conclusion | Keep or revert and why |
+
+| Question | Answer |
+| --- | --- |
+| Still slow after adding index | Check predicates match index columns and index is used |
+| Same plan but faster | Data volume, cache or statistics changed; record data version |
+| Another query slowed after change | Indexes and statistics affect globally; retest key queries |
+| Can statistics numbers be edited directly | Refresh via `ANALYZE TABLE` never hand-edit |
+| What about long-query timeouts | Narrow scope, split statements, add filters; client drivers can cancel (`57014`); server has no statement timeout parameter |
+
+## Walk-throughs of three common rewrites
+
+Retest every rewrite with the same data, query and parameters; all three examples ran on `analytics.public.events` from [Preparing the example](#preparing-the-example-measured) and the outputs are in the sections referenced below.
+
+### 1. Filter not pushed down
+
+Scanned rows far exceed returned rows and the scan node has no predicate; common causes are functions over columns or casts on both sides. Rewrite to direct column comparison or normalize values on write, then check whether the predicate reaches the scan node. The measured comparison is in [Predicate pushdown](#predicate-pushdown): `lower(label) = 'alpha'` and `label = 'alpha'` produce different filter strings on the scan node, and only the latter aligns with an index on `label`.
+
+### 2. No filtering before join
+
+Two tables are joined first producing many rows, then most are filtered out. Push filters into each side's subquery before joining so fewer rows enter the join; results unchanged and plans shorter. Both plans and the result — join then filter, filter then join — are in [Measured join](#measured-join).
+
+### 3. Large pagination offset
+
+Large-offset pagination scans and discards N rows. Rewrite to keyset pagination: remember the last sort key from the previous page and filter next page with greater-than condition plus sorting and limit, so scanned volume grows linearly with pages, not with squared offsets. The measured comparison of `OFFSET` and keyset pagination is in [Measured pagination](#measured-pagination).
+
+## Retrieval tuning
+
+Retrieval tuning differs from regular queries: candidate counts depend on index, probe parameters and filter timing. Confirm metric and index type, tune `nprobes` and `refine_factor`, then check filter selectivity for prefilter. Do not apply regular query ideas such as extra sorting or covering indexes blindly.
+
+- Statistics go stale after `DELETE` or `OPTIMIZE`; run `ANALYZE TABLE` before tuning.
+- Compaction and reclamation change file counts and may change scan cost; retest after maintenance.
+- Reorganize index segments with `CREATE INDEX ... WITH (mode = 'merge' | 'consolidate')` after building indexes to avoid many segments slowing retrieval; keep maintenance and tuning windows separate so only one variable changes at a time.
+
+## Tuning cheat sheet
+
+| Symptom | Check first | Change |
+| --- | --- | --- |
+| Many scanned rows | Predicate position | Rewrite filters to depend on scan columns only |
+| Missing index | Predicates vs index columns | Build single-column index |
+| Large estimate error | Statistics summary | Run `ANALYZE TABLE` |
+| Row explosion after join | Join conditions and filter order | Filter before join |
+| Slow aggregation | Participating rows | Pre-aggregate or filter first |
+| Slow sorting | Participating rows | Reduce rows; align with indexes |
+| Slow pagination | Offset | Keyset pagination |
+| Slow retrieval | `nprobes` and candidates | Tune probes or change index type |
+| Missing retrieval rows | Recall | Increase probes and refine |
+| Slow writes | Row-by-row and transaction size | `COPY` or batch commits |
+
+- Measure before changing: without plan and statistics comparison it is not tuning; change one variable at a time or you cannot tell what to keep.
+- Fix data and predicates first, then indexes, then parameters; correctness first: verify result sets after rewrites before comparing performance.
+
+| Record field | Content |
+| --- | --- |
+| Query | Filter by label, sort and take first 20 |
+| Before | Full scan, 100k scanned, 20 returned, 1200 ms |
+| Change | Single-column index on label |
+| After | Index scan, 20 scanned, 20 returned, 15 ms |
+| Conclusion | Keep; rerun statistics after writes and confirm stable plans |
+
+- Session timeout is not a performance goal: raising client timeout only lets slow queries finish; the server has no statement-timeout parameter.
+- Cache and parallelism change single observations; fix data, concurrency and parameters when comparing. Tuning conclusions must state data size and version; revalidate in another environment.
+- Tuning is not one-off: review plans and statistics whenever data distribution, indexes or versions change.
+
+## Regression records
+
+| Check | Pass criterion | If failing |
+| --- | --- | --- |
+| Goal stated | Latency, scanned volume or resource use identified | Set goal before editing |
+| Inputs fixed | Data version, query and parameters identical | Fix baseline and retest |
+| Plan read | Scan nodes, predicate positions, rows and bytes reviewed | Run `EXPLAIN` before changes |
+| Fresh statistics | `ANALYZE TABLE` run after data changes | Refresh stats before judging |
+| One variable | Only one of index, predicate, stats or parameter changed | Revert and verify step by step |
+| Pushable predicate | Filter depends on scan columns only, predicate at scan node | Rewrite predicate or preprocess |
+| Matching index | Index columns match filters, plan shows use | Adjust index or predicate |
+| Join order | Filter before join, explicit join conditions | Rewrite subquery or join order |
+| Aggregate/sort | Participating rows bounded, no unwanted spill | Filter, pre-aggregate or batch |
+| Pagination | Large offsets replaced with keyset pagination | Adjust key and ordering |
+| Retrieval params | Metric, index type, `nprobes`/`refine_factor` checked | Tune per retrieval page |
+| Correct results | Result sets identical before/after | Fix semantics before performance |
+| Regression record | Scanned rows, returned rows, duration and data version recorded | Record and archive |
+| Timeout handling | Client cancel or driver timeout; idempotence checked | Do not rely on server statement timeout |
+
+| Stage | Action | Output |
+| --- | --- | --- |
+| Baseline | Fix data, query and params; save plan and metrics | Baseline record |
+| Locate | Inspect scan, join, aggregate, sort, statistics | Bottleneck note |
+| Rewrite | Change one variable, keep rollback version | Change note |
+| Retest | Compare plan, scanned rows, returned rows and duration | Comparison record |
+| Regress | Retest key queries and post-maintenance plans | Regression result |
+| Archive | Record data size, version and conclusion | Tuning record |
+
+## Common tuning pitfalls
+
+- Judging by total duration alone without scanned rows and bytes; duration can hide scan-volume changes.
+- Changing index, predicate and parameters at once makes attribution impossible.
+- Comparing plans without fixing data version and parameters; plans legitimately vary with volume.
+- Assuming an added index will be used; verify predicates match index columns and check plan positions.
+- Relying on a server statement-timeout parameter; none exists — cancel from client drivers.
+- Looking only at root-node duration while ignoring scan wall time and read bytes.
+- Forgetting statistics updates; old summaries go stale after `DELETE` or `OPTIMIZE` creates a new version.
+- Not verifying result sets after rewrites; performance improves while semantics change.
+
+## Related
+
+- [How SQL executes](/en/sql-language/how-sql-executes/)
+- [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/)
+- [Query execution](/en/internals/execution-and-pushdown/)
+- [How retrieval works](/en/sql-language/how-retrieval-works/)
+- [Maintenance](/en/administration/maintenance/)

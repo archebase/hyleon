@@ -1,0 +1,841 @@
+---
+title: 临时查询与探索式分析
+description: 快速开始：从一次销售明细表出发，用临时 SQL 完成指标定义、分组汇总、条件聚合、时间分桶、排名与占比、累计汇总、透视与多维小计、明细取前几行与分母为零的边界，并核对 psql 输出与错误码。
+sidebar:
+  order: 68
+---
+
+## 本章范围
+
+完成[报表查询](/tutorial/reporting/)、[漏斗与归因分析](/tutorial/funnel-analysis/)与[同期群与留存分析](/tutorial/cohort-retention/)后，本页换一个视角：不先画固定报表，而是拿到一张原始明细表后随手提问、当场核对。用一张 12 行、6 天的销售明细 `public.sales`，覆盖日常探索里最常用的八类问题：先看总量与指标定义，再按维度分组、做条件聚合、按时间分桶、排序并算占比、算累计、转成宽表做透视与多维小计，最后取每组的前几名并处理空结果与错误。分组与窗口的语法细节见[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)，`ROLLUP`、`CUBE`、`PIVOT` 与 `QUALIFY` 的完整行为见[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)，时间分桶见[时间序列分析](/sql-language/guides/time-series/)，排序与分页见[排序、空值位置与分页完整指南](/sql-language/guides/sorting-and-pagination/)。
+
+本页示例在 `analytics` 库的 `public` schema 下实际执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。浮点金额按 `DOUBLE` 相加会出现 `379.34999999999997` 这类尾数，这是 12 行样例里 `amount` 列定义为 `DOUBLE` 的真实结果；需要逐分精确的金额时把列改为 `DECIMAL(10,2)`，本页不手工改写结果。
+
+## 1. 准备数据库与销售明细
+
+重建 `analytics` 库并切进去：`DROP DATABASE IF EXISTS` 与 `PURGE DATABASE IF EXISTS` 让准备块可以整块重跑，`PURGE` 会物理删除旧数据集目录，只在示例库上执行。`public.sales` 记录四家区域门店在六天里经两个渠道卖出的两类商品，每行一笔销售：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  sale_id BIGINT, sale_date DATE, region VARCHAR, channel VARCHAR, product VARCHAR, units BIGINT, amount DOUBLE
+);
+INSERT INTO public.sales VALUES
+  ( 1, DATE '2026-01-01', 'east',  'web', 'widget', 2, 39.90),
+  ( 2, DATE '2026-01-01', 'east',  'app', 'widget', 1, 19.95),
+  ( 3, DATE '2026-01-02', 'west',  'web', 'gadget', 3, 149.85),
+  ( 4, DATE '2026-01-02', 'west',  'app', 'widget', 5, 99.75),
+  ( 5, DATE '2026-01-03', 'east',  'web', 'gadget', 1, 49.95),
+  ( 6, DATE '2026-01-03', 'east',  'app', 'gadget', 2, 99.90),
+  ( 7, DATE '2026-01-04', 'west',  'web', 'widget', 4, 79.80),
+  ( 8, DATE '2026-01-04', 'north', 'web', 'widget', 1, 19.95),
+  ( 9, DATE '2026-01-05', 'north', 'app', 'gadget', 2, 99.90),
+  (10, DATE '2026-01-05', 'east',  'web', 'widget', 3, 59.85),
+  (11, DATE '2026-01-06', 'south', 'app', 'widget', 2, 39.90),
+  (12, DATE '2026-01-06', 'west',  'web', 'gadget', 1, 49.95);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+    12
+(1 row)
+
+INSERT 0 12
+```
+
+- 12 笔销售、4 个区域（`east`、`west`、`north`、`south`）、2 个渠道（`web`、`app`）、2 类商品（`widget`、`gadget`）；`east` 5 笔、`west` 4 笔、`north` 2 笔、`south` 1 笔。
+- 6 天里每天都有销售，日期跨度 `2026-01-01` 到 `2026-01-06`，正好跨两个自然周（周一为周起点，`2026-01-01` 落在 `2025-12-29` 那一周）。
+- 金额 `amount` 与数量 `units` 分开存；`sum(amount)` 是收入，`sum(units)` 是件数，二者不要混用。
+
+## 2. 先看总量与指标定义
+
+任何分析先看一行总量，确认行数、件数、收入与客单价的口径，再往下拆：
+
+```sql
+SELECT count(*) AS orders,
+       sum(units) AS units,
+       sum(amount) AS revenue,
+       round(sum(amount) / count(*), 2) AS avg_order
+FROM public.sales;
+```
+
+```text
+ orders | units | revenue | avg_order
+--------+-------+---------+-----------
+     12 |    27 |  808.65 |     67.39
+(1 row)
+```
+
+- 12 笔、27 件、收入 `808.65`、客单价 `67.39`；`avg_order` 用 `sum(amount) / count(*)` 而不是 `avg(amount)`，后者在只取一行时是每笔订单的平均，口径不同。
+- 分母与分子用同一批过滤条件；先固定口径，再按维度拆，避免每个分组各算各的。
+
+再核对数据的时间范围与去重维度，确认没有漏天或重复键：
+
+```sql
+SELECT min(sale_date) AS first_day,
+       max(sale_date) AS last_day,
+       count(DISTINCT sale_date) AS days
+FROM public.sales;
+```
+
+```text
+ first_day  |  last_day  | days
+------------+------------+------
+ 2026-01-01 | 2026-01-06 |    6
+(1 row)
+```
+
+- `min` 与 `max` 给边界，`count(DISTINCT sale_date)` 给实际出现销售的天数；三者一起看，才能判断“跨度 6 天但只有 4 天有销售”这类空档问题。
+- 去重计数写 `count(DISTINCT ...)`，不要用 `count(...)`；同一列既做过重复计数又做过去重计数时，两个数相差多少就是重复程度。
+
+## 3. 按一个维度分组
+
+按区域汇总收入与订单数，用计算列别名排序，并列时再用区域名兜底：
+
+```sql
+SELECT region,
+       sum(amount) AS revenue,
+       count(*) AS orders
+FROM public.sales
+GROUP BY region
+ORDER BY revenue DESC, region;
+```
+
+```text
+ region |      revenue       | orders
+--------+--------------------+--------
+ west   | 379.34999999999997 |      4
+ east   |             269.55 |      5
+ north  | 119.85000000000001 |      2
+ south  |               39.9 |      1
+(4 rows)
+```
+
+- `west` 收入最高（`379.35`，4 笔），`east` 订单最多（5 笔）但收入第二；收入与订单数不一定同序。
+- `ORDER BY revenue DESC, region` 里先按金额降序，金额并列时按区域名升序，保证结果确定；只写 `ORDER BY revenue DESC` 时并列行的顺序不保证。
+- `GROUP BY` 之后只留下分组列与聚合列；`SELECT` 里出现的非聚合列必须在 `GROUP BY` 里。
+
+按同一维度看订单数排序，确认每家门店的单量顺序：
+
+```sql
+SELECT region,
+       count(*) AS orders
+FROM public.sales
+GROUP BY region
+ORDER BY orders DESC, region;
+```
+
+```text
+ region | orders
+--------+--------
+ east   |      5
+ west   |      4
+ north  |      2
+ south  |      1
+(4 rows)
+```
+
+- `east` 5 笔领先，`south` 只有 1 笔；单量排序与收入排序不同，说明客单价在区域间有差异。
+- 排序键可以是计算列别名，也可以是 `ORDER BY 2 DESC, 1` 这种列位置写法；列位置按 `SELECT` 的项目顺序数，改列顺序时要同步改。
+
+按商品汇总件数与收入，并把平均每笔金额一起带上：
+
+```sql
+SELECT product,
+       sum(units) AS units,
+       sum(amount) AS revenue,
+       round(avg(amount), 2) AS avg_amount
+FROM public.sales
+GROUP BY product
+ORDER BY revenue DESC;
+```
+
+```text
+ product |      revenue       | avg_amount | units
+---------+--------------------+------------+-------
+ gadget  |             449.55 |      89.91 |     9
+ widget  | 359.09999999999997 |       51.3 |    18
+(2 rows)
+```
+
+- `gadget` 卖 9 件就有 `449.55` 收入，`widget` 卖 18 件只有 `359.10`；件数多不代表收入高。
+- `avg(amount)` 是每笔金额的平均，`avg_order`（总量除订单数）也相等，因为两者分母都是 12 笔；分组后的 `avg` 分母是组内笔数，口径随分组变化，写正文时要说明取的是哪一个。
+
+## 4. 条件聚合：同一分组里分口径统计
+
+想在同一行里并排看两个渠道的收入，不必查两次：用 `FILTER (WHERE ...)` 只把满足条件的行送进聚合：
+
+```sql
+SELECT region,
+       sum(amount) FILTER (WHERE channel = 'web') AS web,
+       sum(amount) FILTER (WHERE channel = 'app') AS app,
+       sum(amount) AS total
+FROM public.sales
+GROUP BY region
+ORDER BY region;
+```
+
+```text
+ region |        web         |        app         |       total
+--------+--------------------+--------------------+--------------------
+ east   |              149.7 | 119.85000000000001 |             269.55
+ north  |              19.95 |               99.9 | 119.85000000000001
+ south  |                    |               39.9 |               39.9
+ west   | 279.59999999999997 |              99.75 | 379.34999999999997
+(4 rows)
+```
+
+- 四个区域的行里，`web` 与 `app` 各自只统计对应渠道，`total` 是未加过滤的合计；三列在同一个 `GROUP BY` 里算出来。
+- `south` 只有 `app` 销售，`web` 列返回空值（NULL）而不是 0；下游要显示 0 就写 `COALESCE(sum(amount) FILTER (WHERE channel = 'web'), 0)`，本页保留 NULL 以区分“没有”与“为零”。
+- `FILTER` 只作用于所在的聚合，不影响其他聚合；同一查询里可以对不同列用不同条件。
+
+用同样的写法算“大额订单”占比：分子分母写在同一行，避免两个查询结果对不上：
+
+```sql
+SELECT region,
+       count(*) AS orders,
+       count(*) FILTER (WHERE amount >= 100) AS big_orders,
+       round(100.0 * count(*) FILTER (WHERE amount >= 100) / count(*), 1) AS big_share
+FROM public.sales
+GROUP BY region
+ORDER BY region;
+```
+
+```text
+ region | orders | big_orders | big_share
+--------+--------+------------+-----------
+ east   |      5 |          0 |         0
+ north  |      2 |          0 |         0
+ south  |      1 |          0 |         0
+ west   |      4 |          1 |        25
+(4 rows)
+```
+
+- 只有 `west` 有一笔 `amount >= 100` 的订单，`big_share` 为 `25`；其余区域为 `0`。
+- 分子里的 `100.0` 是浮点字面量，保证整数除法不会先截断；换成 `count(...) * 100 / count(*)` 在整数走整数除法的实现里会把不足 1 的占比抹成 0。
+- 占比字段只写数值不带 `%`，单位写在列名 `_share` 或正文里；`round(..., 1)` 保留一位小数。
+
+按渠道看商品结构：每个渠道分别数两类商品的订单与收入：
+
+```sql
+SELECT channel,
+       count(*) AS orders,
+       count(*) FILTER (WHERE product = 'gadget') AS gadget_orders,
+       sum(amount) FILTER (WHERE product = 'gadget') AS gadget_revenue
+FROM public.sales
+GROUP BY channel
+ORDER BY channel;
+```
+
+```text
+ channel | orders | gadget_orders | gadget_revenue
+---------+--------+---------------+----------------
+ app     |      5 |             2 |          199.8
+ web     |      7 |             3 |         249.75
+(2 rows)
+```
+
+- `web` 7 笔里 3 笔是 `gadget`、收入 `249.75`；`app` 5 笔里 2 笔 `gadget`、收入 `199.8`。
+- 同一行里既有条件计数又有条件求和；条件聚合的列名要写清楚统计的口径，别只写 `total`。
+
+## 5. 按多个维度分组
+
+二维汇总用两列分组，顺序按维度层级排，保证同一区域的行相邻：
+
+```sql
+SELECT product,
+       region,
+       sum(amount) AS revenue
+FROM public.sales
+GROUP BY ALL
+ORDER BY product, region;
+```
+
+```text
+ product | region |      revenue
+---------+--------+--------------------
+ gadget  | east   | 149.85000000000002
+ gadget  | north  |               99.9
+ gadget  | west   |              199.8
+ widget  | east   | 119.69999999999999
+ widget  | north  |              19.95
+ widget  | south  |               39.9
+ widget  | west  |             179.55
+(7 rows)
+```
+
+- `GROUP BY ALL` 把所有不在聚合函数里的 `SELECT` 列都当作分组键；等价于 `GROUP BY product, region`。
+- 7 行来自 2 类商品与家门店的组合里实际有数据的那些；`gadget` 在 `south`、`widget` 在 `south` 只有 `widget`，没有数据的组合不产生行。
+- `GROUP BY ALL` 的列集合随 `SELECT` 变化，写正式报表时更推荐显式写出列名，改查询时不会悄悄改分组。
+
+两个渠道在各区域都有覆盖，但去重计数要看每组的渠道数：
+
+```sql
+SELECT region,
+       count(*) AS orders,
+       count(DISTINCT product) AS products,
+       count(DISTINCT channel) AS channels
+FROM public.sales
+GROUP BY region
+ORDER BY region;
+```
+
+```text
+ region | orders | products | channels
+--------+--------+----------+----------
+ east   |      5 |        2 |        2
+ north  |      2 |        2 |        2
+ south  |      1 |        1 |        1
+ west   |      4 |        2 |        2
+(4 rows)
+```
+
+- `south` 只有 1 笔，商品数与渠道数都是 1；其余区域两类商品、两个渠道齐全。
+- `count(DISTINCT channel)` 与 `count(*)` 的差值是重复程度：`east` 5 笔只来自 2 个渠道，说明同渠道有多笔销售。
+
+把区域名单收成一行字符串，便于放进一张总览表里：
+
+```sql
+SELECT channel,
+       group_concat(DISTINCT region ORDER BY region) AS regions
+FROM public.sales
+GROUP BY channel
+ORDER BY channel;
+```
+
+```text
+ channel |        regions
+---------+-----------------------
+ app     | east,north,south,west
+ web     | east,north,west
+(2 rows)
+```
+
+- `app` 覆盖全部四个区域，`web` 没有 `south`；`group_concat(DISTINCT ... ORDER BY ...)` 先对区域去重再按字典序拼接。
+- 拼接结果的顺序由 `ORDER BY` 决定，去掉 `ORDER BY` 后顺序不保证；结果只用于展示，不要拿去做等值比较或参与筛选。
+
+## 6. 按时间分桶
+
+按自然周把每天的收入汇总，并用 `::DATE` 把周起点从时间戳收成日期，便于阅读：
+
+```sql
+SELECT date_trunc('week', sale_date)::DATE AS week_start,
+       sum(amount) AS revenue
+FROM public.sales
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+ week_start |      revenue
+------------+--------------------
+ 2025-12-29 |             559.05
+ 2026-01-05 |             249.6
+(2 rows)
+```
+
+- `date_trunc('week', ...)` 返回周一零点的时间戳，`::DATE` 只保留日期；`2026-01-01` 落在 `2025-12-29` 这一周，不是 `2026-01-01` 这一周。
+- `GROUP BY 1` 按 `SELECT` 第一个项目的别名表达式分组；也可以用显式的 `GROUP BY date_trunc('week', sale_date)`，两者结果相同。
+- 只有出现销售的周才有一行；需要连续周历要先用 `generate_series` 生成日期序列再左连接，见[时间序列分析](/sql-language/guides/time-series/)。
+
+按年月分桶只要把 `date_trunc` 换成月，或直接用 `strftime` 输出 `YYYY-MM` 字符串：
+
+```sql
+SELECT strftime(sale_date, '%Y-%m') AS month,
+       sum(amount) AS revenue
+FROM public.sales
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+  month  | revenue
+---------+---------
+ 2026-01 |  808.65
+(1 row)
+```
+
+- 数据全在 `2026-01` 这一个月，所以只有一行；`strftime` 返回字符串，排序按字典序，`2026-01`、`2026-02` 这种等宽格式字典序与时序一致。
+- 用 `date_trunc` 保留的是日期类型，用 `strftime` 得到的是字符串；图表与导出门面用字符串，参与日期比较时用 `DATE`。
+
+逐日收入与前一天对比，用 `lag()` 把上一行取到当前行：
+
+```sql
+SELECT sale_date,
+       sum(amount) AS revenue,
+       lag(sum(amount)) OVER (ORDER BY sale_date) AS prev_day,
+       round(100.0 * (sum(amount) - lag(sum(amount)) OVER (ORDER BY sale_date))
+             / lag(sum(amount)) OVER (ORDER BY sale_date), 1) AS day_over_day_pct
+FROM public.sales
+GROUP BY sale_date
+ORDER BY sale_date;
+```
+
+```text
+ sale_date  |      revenue       |      prev_day      | day_over_day_pct
+------------+--------------------+--------------------+------------------
+ 2026-01-01 | 59.849999999999994 |                    |
+ 2026-01-02 |              249.6 | 59.849999999999994 |              317
+ 2026-01-03 | 149.85000000000002 |              249.6 |              -40
+ 2026-01-04 |              99.75 | 149.85000000000002 |            -33.4
+ 2026-01-05 |             159.75 |              99.75 |             60.2
+ 2026-01-06 |              89.85 |              159.75 |            -43.8
+(6 rows)
+```
+
+- 第一天没有前一天，`prev_day` 与 `day_over_day_pct` 都是空值；从第二天起按“环比”定义为 `(当天 - 前一天) / 前一天`。
+- 窗口函数在 `GROUP BY` 之后计算：`ORDER BY` 排的是分组后的行，`lag(sum(amount))` 取的是上一分组的汇总值，不是上一行明细。
+- 第一天的空值不能直接参与除法：分母为空时结果为 NULL 且不报错；如果要显示成 0 或 `—`，用 `COALESCE(..., 0)` 并注明首日无环比。
+
+## 7. 排名、占比与累计
+
+先按区域汇总，再在外层用窗口函数排名、算占比与累计：
+
+```sql
+SELECT region,
+       revenue,
+       rank() OVER (ORDER BY revenue DESC) AS rk,
+       round(100.0 * revenue / sum(revenue) OVER (), 1) AS share_pct,
+       round(sum(revenue) OVER (ORDER BY revenue DESC ROWS UNBOUNDED PRECEDING), 2) AS running_total
+FROM (
+  SELECT region, sum(amount) AS revenue
+  FROM public.sales
+  GROUP BY region
+) AS by_region
+ORDER BY revenue DESC;
+```
+
+```text
+ region |      revenue       | rk | share_pct | running_total
+--------+--------------------+----+-----------+---------------
+ west   | 379.34999999999997 |  1 |      46.9 |        379.35
+ east   |             269.55 |  2 |      33.3 |         648.9
+ north  | 119.85000000000001 |  3 |      14.8 |        768.75
+ south  |               39.9 |  4 |       4.9 |        808.65
+(4 rows)
+```
+
+- 子查询先把每个区域收成一行，外层窗口才能按“区域”排名；直接在一个 `SELECT` 里混 `sum(amount)` 与 `rank() OVER (ORDER BY ...)` 会让窗口按明细行计算，不是按区域算。
+- `share_pct` 的分母是 `sum(revenue) OVER ()`，不带 `ORDER BY` 的窗口覆盖全部行，正好是四个区域的合计 `808.65`。
+- `ROWS UNBOUNDED PRECEDING` 从第一行累计到当前行；`ORDER BY revenue DESC` 让收入最高的 `west` 排在第一，累计值递增，最后一行等于总量。
+- `rank()` 在并列时跳过名次（1、1、3），`dense_rank()` 不跳（1、1、2），`row_number()` 强制唯一；四行金额互不相同，这里三者结果一样，数据有并列时要选对函数。
+
+用公共表表达式（CTE）改写同一件事，逻辑按“先汇总、再开窗”分成两段：
+
+```sql
+WITH by_region AS (
+  SELECT region, sum(amount) AS revenue
+  FROM public.sales
+  GROUP BY region
+)
+SELECT region,
+       revenue,
+       round(sum(revenue) OVER (ORDER BY revenue DESC, region
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+             / sum(revenue) OVER (), 3) AS cumulative_share
+FROM by_region
+ORDER BY revenue DESC, region;
+```
+
+```text
+ region |      revenue       | cumulative_share
+--------+--------------------+------------------
+ west   | 379.34999999999997 |            0.469
+ east   |             269.55 |            0.802
+ north  | 119.85000000000001 |            0.951
+ south  |               39.9 |                1
+(4 rows)
+```
+
+- `cumulative_share` 是累计收入占全部收入的比例：`west` 占 `0.469`，加上 `east` 到 `0.802`，四行累加满 `1`。
+- 窗口的 `ORDER BY` 加了 `region` 做并列兜底，保证累计顺序确定；没有并列时加不加都一样。
+- CTE 只在这一条语句的作用域内存在；它让“聚合”和“开窗”两个阶段各自只有一个 `SELECT`，比嵌套子查询好读。
+
+## 8. 透视与多维小计
+
+行转列有两种写法。第一种用条件聚合手工摊开，列名与列顺序完全由自己控制：
+
+```sql
+SELECT region,
+       sum(amount) FILTER (WHERE channel = 'web') AS web,
+       sum(amount) FILTER (WHERE channel = 'app') AS app,
+       sum(amount) AS total
+FROM public.sales
+GROUP BY region
+ORDER BY region;
+```
+
+```text
+ region |        web         |        app         |       total
+--------+--------------------+--------------------+--------------------
+ east   |              149.7 | 119.85000000000001 |             269.55
+ north  |              19.95 |               99.9 | 119.85000000000001
+ south  |                    |               39.9 |               39.9
+ west   | 279.59999999999997 |              99.75 | 379.34999999999997
+(4 rows)
+```
+
+第二种用 `PIVOT` 一次把 `channel` 的每个取值转成一列，不用逐个写 `FILTER`：
+
+```sql
+SELECT * FROM (
+  PIVOT public.sales
+  ON channel USING sum(amount)
+  GROUP BY region
+  ORDER BY region
+);
+```
+
+```text
+ region |        app         |        web
+--------+--------------------+--------------------
+ east   | 119.85000000000001 |              149.7
+ north  |               99.9 |              19.95
+ south  |               39.9 |
+ west   |              99.75 | 279.59999999999997
+(4 rows)
+```
+
+- `PIVOT` 默认输出列顺序按渠道取值排序（`app`、`web`），与手工写法列顺序相反；需要固定列顺序时仍用条件聚合。
+- `south` 那一行 `web` 是空，不是 0；透视出来的空列与“没有销售”语义对应。
+- `PIVOT` 的输出列名来自 `ON` 列的取值，取值多时列数不可控；渠道或区域取值不稳定时，手工条件聚合更稳妥，完整选项见[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)。
+
+多维小计用 `ROLLUP` 按层级逐级小计，最后给总计；小计行的分组键是空值：
+
+```sql
+SELECT region,
+       channel,
+       sum(amount) AS revenue
+FROM public.sales
+GROUP BY ROLLUP (region, channel)
+ORDER BY region NULLS LAST, channel NULLS LAST;
+```
+
+```text
+ region | channel |      revenue
+--------+---------+--------------------
+ east   | app     | 119.85000000000001
+ east   | web     |              149.7
+ east   |         |             269.55
+ north  | app     |               99.9
+ north  | web     |              19.95
+ north  |         | 119.85000000000001
+ south  | app     |               39.9
+ south  |         |               39.9
+ west   | app     |              99.75
+ west   | web     | 279.59999999999997
+ west   |         | 379.34999999999997
+        |         |  808.6499999999999
+(12 rows)
+```
+
+- `ROLLUP (region, channel)` 生成 `(region, channel)`、`(region)` 与 `()` 三种分组：每个区域一行小计，最后一行 `region` 与 `channel` 都为空的是总计 `808.65`。
+- `NULLS LAST` 把空值排到每个分组的末尾，小计紧跟明细、总计落在最后；去掉 `NULLS LAST` 时空值默认排在最前，排序会变得难读。
+- 数据本身的分组键也可能为空，单看空值分不清小计与“真实的空区域”；需要区分时加 `GROUPING(region)`、`GROUPING(channel)` 标志列。
+- 总计行 `808.6499999999999` 与第 2 节的 `808.65` 末尾差一位小数，是浮点累加顺序不同造成的；金额要精确时统一用 `DECIMAL`。
+
+## 9. 取每组的前几行
+
+`DISTINCT ON (region)` 按区域各取金额最高的一笔，`ORDER BY` 的第一个键必须是去重键：
+
+```sql
+SELECT DISTINCT ON (region)
+       region,
+       product,
+       amount
+FROM public.sales
+ORDER BY region, amount DESC;
+```
+
+```text
+ region | product | amount
+--------+---------+--------
+ east   | gadget  |   99.9
+ north  | gadget  |   99.9
+ south  | widget  |   39.9
+ west   | gadget  | 149.85
+(4 rows)
+```
+
+- 每个区域只留一行，取的是该区域 `amount` 最大的那笔；`east` 与 `north` 恰好都是 `99.9`，并列时取 `ORDER BY` 之后的第一个，结果确定。
+- `ORDER BY region, amount DESC` 里 `region` 是去重键、`amount DESC` 决定组内保留哪一行；把 `amount DESC` 换成 `amount` 就是每组取最小金额。
+- `DISTINCT ON` 只保留一行，不会给出“前两名”；取每组前 N 名用窗口函数加 `QUALIFY`，见[排序、空值位置与分页完整指南](/sql-language/guides/sorting-and-pagination/)。
+
+按区域取金额最高的一笔并顺带给出金额，也可以用 `arg_max` 在聚合里完成：
+
+```sql
+SELECT region,
+       arg_max(product, amount) AS top_product,
+       max(amount) AS top_amount
+FROM public.sales
+GROUP BY region
+ORDER BY region;
+```
+
+```text
+ region | top_product | top_amount
+--------+-------------+------------
+ east   | gadget      |       99.9
+ north  | gadget      |       99.9
+ south  | widget      |       39.9
+ west   | gadget      |     149.85
+(4 rows)
+```
+
+- `arg_max(product, amount)` 返回 `amount` 最大那行的 `product`；与 `max(amount)` 一起用，就是“哪件商品、多少钱”。
+- 并列时 `arg_max` 选哪一行取决于输入顺序，数据有并列时要在正文说明或加唯一键兜底；本表 `east` 与 `north` 的 `99.9` 恰好来自同一件商品，看起来没有歧义。
+
+只想要收入最高的前两个区域，用 `LIMIT` 截断并用区域名兜底：
+
+```sql
+SELECT region,
+       sum(amount) AS revenue,
+       count(*) AS orders
+FROM public.sales
+GROUP BY region
+ORDER BY revenue DESC, region
+LIMIT 2;
+```
+
+```text
+ region |      revenue       | orders
+--------+--------------------+--------
+ west   | 379.34999999999997 |      4
+ east   |             269.55 |      5
+(2 rows)
+```
+
+- `LIMIT 2` 截断的是分组后的行，不是明细行；要“每组前两名”先把分组结果或窗口结果算好再截断。
+- 被截掉的行在正文说明范围：`north` `119.85` 与 `south` `39.9` 不在结果里；报表里要写“收入前二区域”。
+
+## 10. 筛选、HAVING 与空结果
+
+`WHERE` 在最前面过滤明细行，`HAVING` 在分组之后过滤分组；用 `HAVING` 把订单数不足四笔的区域去掉：
+
+```sql
+SELECT region,
+       count(*) AS orders
+FROM public.sales
+GROUP BY region
+HAVING count(*) >= 4
+ORDER BY orders DESC, region;
+```
+
+```text
+ region | orders
+--------+--------
+ east   |      5
+ west   |      4
+(2 rows)
+```
+
+- `east` 与 `west` 各 5 笔、4 笔，`north` 2 笔与 `south` 1 笔被 `HAVING` 滤掉；过滤的是分组，不是明细。
+- 条件里可以直接写聚合 `count(*)`、`sum(amount)`；想在 `HAVING` 里引用计算列别名，要把查询包一层子查询。
+
+再按条件筛一个没有命中任何区域的门槛，得到空结果集：
+
+```sql
+SELECT region,
+       count(*) AS orders
+FROM public.sales
+GROUP BY region
+HAVING sum(amount) > 500
+ORDER BY region;
+```
+
+```text
+ region | orders
+--------+--------
+(0 rows)
+```
+
+- 没有任何区域收入超过 `500`，所以返回零行、列名照常存在；聚合查询没有 `GROUP BY` 时返回一行（如 `count(*)` 为 0），有 `GROUP BY` 时没有分组就一行也没有。
+- 下游如果按“行数大于 0”判断是否有数据，要在 `HAVING` 命中零行时走空分支；如果要一个固定行数的 0，用不带 `GROUP BY` 的 `count(*)` 聚合。
+
+用 `WHERE` 过滤后分组，条件不命中时同样是零行；想区分“没有数据”与“数据里没有满足条件的行”，对比两个查询：
+
+```sql
+SELECT region,
+       sum(amount) AS revenue
+FROM public.sales
+WHERE region = 'missing'
+GROUP BY region
+ORDER BY region;
+```
+
+```text
+ region | revenue
+--------+---------
+(0 rows)
+```
+
+```sql
+SELECT count(*) AS matching_orders
+FROM public.sales
+WHERE region = 'missing';
+```
+
+```text
+ matching_orders
+-----------------
+               0
+(1 row)
+```
+
+- 同一条件，带 `GROUP BY` 的查询返回 0 行，不带 `GROUP BY` 的 `count(*)` 返回一行 `0`；前者适合“没有就什么都不显示”，后者适合“必须给个数字”。
+- `WHERE` 在分组前过滤，`HAVING` 在分组后过滤；能用 `WHERE` 的先过滤明细，代价更小。
+
+## 11. 常见错误与 SQLSTATE
+
+先在 `\set VERBOSITY sqlstate` 下把三类最常见错误跑一遍；每条错误 SQL 单独成块，块里只有预期报错的那句，注释写在语句上方：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+SELECT region, sum(amount) AS revenue FROM public.sales;
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+USE analytics;
+-- ERROR: 42P01
+SELECT region, sum(amount) AS revenue FROM public.missing_table GROUP BY region;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+USE analytics;
+-- ERROR: 42703
+SELECT region, sum(amount) AS revenue FROM public.sales GROUP BY region ORDER BY missing_col;
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+- `42804`：`SELECT` 里有非聚合列 `region` 没出现在 `GROUP BY` 里；语句里 `count(*)` 之类的聚合与裸列混用就会报这个错。
+- `42P01`：表名拼错或对象不存在；错误消息给出的是表名，核对 `public` 下的对象清单即可。
+- `42703`：列名不存在，常见于 `ORDER BY` 里引用了 `SELECT` 未输出的列；排序键要么在 `SELECT` 里出现，要么写完整表达式。
+- 三块各自用 `USE analytics;` 确认库没切错；`SET` 来自 `\set VERBOSITY sqlstate`，错误示例只保留 SQLSTATE 行。
+
+超额 `LIMIT` 不报错，只是少给几行；把 `LIMIT` 写成大于结果行数时，拿到的就是全部行：
+
+```sql
+USE analytics;
+SELECT region,
+       sum(amount) AS revenue
+FROM public.sales
+GROUP BY region
+ORDER BY revenue DESC, region
+LIMIT 10;
+```
+
+```text
+SET
+ region |      revenue
+--------+--------------------
+ west   | 379.34999999999997
+ east   |             269.55
+ north  | 119.85000000000001
+ south  |               39.9
+(4 rows)
+```
+
+- 结果只有 4 行、两列（`region` 与 `revenue`）；`LIMIT` 超过分组数时不报错，也不会补空行。
+- 需要“取第 N 页”用 `LIMIT n OFFSET (页 - 1) * n` 或键值分页，`OFFSET` 越界同样返回零行，不报错。
+
+## 12. 清理
+
+示例跑完后清理本页创建的对象：删掉 `analytics` 库并 `PURGE` 回收数据目录：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 先切回 `hyleon` 库再删 `analytics`：连接还挂在要删除的库上时 `DROP DATABASE` 会被拒绝，报 `55006`。
+- `DROP DATABASE IF EXISTS` 只标记删除，`PURGE` 才会删掉底层数据目录；`PURGE DATABASE IF EXISTS` 在库不存在时也返回成功，准备块与清理块可以整块重跑。
+- 清理后可在 `hyleon` 库用 `SHOW DATABASES` 核对 `analytics` 已不在列表里；示例使用的其他对象都属于 `analytics`，随库一并清理。
+
+## 13. 检查清单与限制
+
+| 项 | 要求 | 为什么 |
+| --- | --- | --- |
+| 总量先行 | 先看 `count(*)`、`sum` 与时间范围 | 确认数据完整，再看分组 |
+| 口径唯一 | 分子分母同一过滤条件 | 避免各分组各算各的 |
+| 排序确定 | `ORDER BY` 带兜底键 | 并列行顺序不保证 |
+| 空值显式 | 条件聚合的空列说明取 0 还是 NULL | 空值与 0 语义不同 |
+| 浮点说明 | `DOUBLE` 求和会出现尾数 | 金额精确时用 `DECIMAL` |
+| 零行区分 | `GROUP BY` 空结果与无分组聚合一行 0 | 下游判断要分清 |
+
+| 限制或问题 | 实测行为 | 处理 |
+| --- | --- | --- |
+| 非聚合列不在 `GROUP BY` | `42804` | 补分组列或改写成聚合 |
+| 表不存在 | `42P01` | 核对表名与 schema |
+| 排序列不存在 | `42703` | 排序键出现在 `SELECT` 或写完整表达式 |
+| 整数除法算占比 | 不足 1 的占比被截断 | 用 `100.0 *` 或 `CAST(... AS DOUBLE)` |
+| `GROUP BY` 空结果 | 返回 0 行 | 需要固定行数用无分组 `count(*)` |
+| `DISTINCT ON` 取前 N 名 | 每组只留 1 行 | 用窗口函数加 `QUALIFY` |
+| 窗口与聚合写在同一层 | 按明细行开窗，结果不对 | 子查询或 CTE 先聚合再开窗 |
+| 分组键含 NULL | 小计与真实 NULL 难以区分 | 加 `GROUPING(...)` 标志列 |
+
+- 探索式查询与固定报表的分工：探索阶段用临时 SQL 看数、改口径，口径定下来后把最终 SQL 收敛成带注释与校验的[报表查询](/tutorial/reporting/)。
+- 统计口径变化时重新跑总量块核对；浮点数相减要留意尾数，金额比较用 `round(...)` 或改用 `DECIMAL`。
+
+## 14. 相关
+
+- [聚合与分组](/tutorial/aggregation/)
+- [窗口函数](/tutorial/window/)
+- [报表查询](/tutorial/reporting/)
+- [漏斗与归因分析](/tutorial/funnel-analysis/)
+- [同期群与留存分析](/tutorial/cohort-retention/)
+- [数据质量校验与异常筛查实测](/tutorial/data-quality/)
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)
+- [进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)
+- [时间序列分析](/sql-language/guides/time-series/)
+- [排序、空值位置与分页完整指南](/sql-language/guides/sorting-and-pagination/)
+- [运算符完整指南](/sql-language/guides/operators/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

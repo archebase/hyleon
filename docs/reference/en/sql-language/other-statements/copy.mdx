@@ -1,0 +1,788 @@
+---
+title: COPY
+description: Import and export data between tables, query results and CSV or binary files.
+sidebar:
+  order: 50
+---
+
+`COPY` moves data between tables, query results and files: it writes a table or query result to a file or reads a file into a table. Files are read and written by the server, with paths resolved on the server filesystem or deployment storage configuration; client-side `\copy` is handled by psql. Output is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+## Syntax
+
+| Form | Direction |
+| --- | --- |
+| `COPY <table> FROM '<path>' (FORMAT <format>, ...)` | File to table. |
+| `COPY <table> FROM STDIN` | Client to server. |
+| `COPY (<query>) TO '<path>' (FORMAT <format>, ...)` | Query result to file. |
+| `COPY <table> TO '<path>' (FORMAT <format>, ...)` | Table to file. |
+| `COPY (<query>) TO STDOUT (...)` | Server to client. |
+
+Supported formats:
+
+| Format | Direction | Notes |
+| --- | --- | --- |
+| `csv` | Read, write | Default; also used for cross-tool exchange. |
+| `text` | `STDIN` / `STDOUT` only | Tab-separated text: tab delimiter and `\N` for NULL by default. Use `csv` or `binary` for server files; the file direction rejects `text` (`42883`). |
+| `binary` | Read, write | For migration; requires the same column order and types. |
+| `lance` | Write | Dataset format; see [COPY ... TO (dataset format)](/en/sql-language/other-statements/copy-dataset/). |
+| `json`, `ndjson`, `jsonl` | Read, write | Query results as JSON lines, a JSON array or NDJSON; file direction only, `STDOUT`/`STDIN` rejects them (`22023`). See the [Query result export formats guide](/en/sql-language/guides/query-result-export-formats/). |
+| `parquet` | Read, write | Query results as a Parquet file with a schema, SNAPPY-compressed by default; file direction only. See the [Query result export formats guide](/en/sql-language/guides/query-result-export-formats/). |
+
+Options go in parentheses without equals signs: `(FORMAT csv, HEADER true, DELIMITER ',')`. Legacy PostgreSQL-style `COPY ... CSV HEADER` is also accepted.
+
+## Parameters
+
+| Parameter | Notes |
+| --- | --- |
+| `<table>` | Target or source table, resolved through `search_path`. |
+| `<path>` | Single-quoted string: server path or path under an object-storage prefix ( `s3://`, `tos://`, etc.). |
+| `FORMAT` | `csv`, `text`, `binary`, a dataset writer format, or the query-result export formats `zarr` and `lerobot` (see the [Robotics and array export formats guide](/en/sql-language/guides/robotics-export-formats/)). `text` applies to `STDIN` / `STDOUT` only; see "Supported formats". |
+| `HEADER` | Whether CSV and `text` carry a header. Writing omits it by default; reading follows the option. Only a Boolean text is accepted (`true`/`false`); any other value reports `22023`. |
+| `DELIMITER` | Column delimiter, comma for CSV and tab for `text` by default; must be a single-byte character and must not be a newline or carriage return (`\n`, `\r`). |
+| `NULL` | Text that represents NULL, empty string for CSV and `\N` for `text` by default; use the same value on both sides. It must not contain the delimiter, the quote character, a newline or a carriage return. |
+| `QUOTE` | CSV quote character, double quote by default; must be a single-byte character, must differ from `DELIMITER`, and must not be a newline or carriage return; `text` rejects it (`0A000`). |
+| `ESCAPE` | CSV escape character, the same as `QUOTE` by default; must be a single-byte character and must not be a newline or carriage return; `text` rejects it (`0A000`). |
+| `ENCODING` | Only `UTF8`/`utf-8` is accepted, other values report `0A000`. `STDOUT` validates it too (measured: `latin1` reports `0A000`); the file direction uses it when reading a file. |
+| `STDIN` / `STDOUT` | Transmit over the client connection instead of server files. |
+
+## Description
+
+- Files are read and written by the server: `'<path>'` points to a server-visible location, independent of the client machine. Use psql `\copy` for client-local files.
+- Object-storage paths are resolved by deployment storage configuration; credentials live on the server, not in SQL.
+- A successful `COPY` returns one `Count` row with the number of rows moved; `COPY FROM` may return a `COPY N` tag for some formats.
+- CSV output omits the header by default; write `HEADER true` (or legacy `HEADER`) and declare it on read-back.
+- `binary` is the server's internal row format and is only stable between servers of the same version; use `csv` across versions or tools. For the byte layout, supported types and read-back checks, see [COPY binary format, measured](/en/sql-language/guides/binary-copy/).
+- Use `csv` for cross-tool exchange; it is the most portable format.
+- `COPY ... TO STDOUT` and `COPY ... FROM STDIN` may share one request with later statements, which run in order after the copy finishes; a client that parses results consumes the whole copy data segment first.
+
+## Common scenarios
+
+### 1. CSV round trip
+
+Prepare a table and data, export CSV, read it into another table and verify the count; a query result can also be exported directly:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.events_csv;
+PURGE TABLE IF EXISTS public.events_csv;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+COPY analytics.public.events TO '/tmp/hyleon-example/copy-events.csv' (FORMAT csv, HEADER true);
+CREATE TABLE public.events_csv (id BIGINT, label VARCHAR);
+COPY analytics.public.events_csv FROM '/tmp/hyleon-example/copy-events.csv' (FORMAT csv, HEADER true);
+SELECT count(*) FROM analytics.public.events_csv;
+COPY (SELECT id, label FROM analytics.public.events ORDER BY id) TO '/tmp/hyleon-example/copy-events-labels.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+```
+
+### 2. Stream through the client
+
+Use `STDOUT` / `STDIN` to avoid server files; CSV rows go directly to standard output:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT * FROM analytics.public.events ORDER BY id) TO STDOUT (FORMAT csv, HEADER false);
+```
+
+```text
+SET
+1,alpha
+2,beta
+```
+
+Use psql `\copy` to write the streamed content to a client-local file.
+
+### 3. Binary round trip for migration
+
+Use `binary` between servers of the same version to preserve column order and types:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_bin;
+PURGE TABLE IF EXISTS public.events_bin;
+COPY (SELECT * FROM analytics.public.events) TO '/tmp/hyleon-example/copy-events.bin' (FORMAT binary);
+CREATE TABLE public.events_bin (id BIGINT, label VARCHAR);
+COPY analytics.public.events_bin FROM '/tmp/hyleon-example/copy-events.bin' (FORMAT binary);
+SELECT count(*) FROM analytics.public.events_bin;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+COPY 2
+CREATE TABLE
+COPY 2
+ count_star()
+--------------
+            2
+(1 row)
+```
+
+### 4. Missing source file (measured)
+
+Reading a missing file returns `58030`; create the target table first, otherwise the missing table reports `42P01` before the file is read:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE IF NOT EXISTS public.events_csv (id BIGINT, label VARCHAR);
+-- ERROR: 58030
+COPY analytics.public.events_csv FROM '/tmp/hyleon-example/missing.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  58030
+```
+
+### 5. CSV option combinations
+
+Create a three-column table containing NULL, an empty string, and text with a delimiter and quotes; export it with `HEADER`, `DELIMITER` and `NULL`, read it back with the same options, and compare rows:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events_csv_opts;
+PURGE TABLE IF EXISTS public.events_csv_opts;
+DROP TABLE IF EXISTS public.events_csv_opts_copy;
+PURGE TABLE IF EXISTS public.events_csv_opts_copy;
+CREATE TABLE public.events_csv_opts (id BIGINT, label VARCHAR, note VARCHAR);
+INSERT INTO public.events_csv_opts VALUES (1, 'alpha', NULL), (2, 'be,ta', 'quoted "value"'), (3, 'gamma', '');
+COPY analytics.public.events_csv_opts TO '/tmp/hyleon-example/copy-options.csv'
+  (FORMAT csv, HEADER true, DELIMITER ';', NULL 'NA');
+CREATE TABLE public.events_csv_opts_copy (id BIGINT, label VARCHAR, note VARCHAR);
+COPY analytics.public.events_csv_opts_copy FROM '/tmp/hyleon-example/copy-options.csv'
+  (FORMAT csv, HEADER true, DELIMITER ';', NULL 'NA');
+SELECT id, label, note FROM analytics.public.events_csv_opts_copy ORDER BY id;
+COPY (SELECT id, label FROM public.events_csv_opts WHERE id <= 2 ORDER BY id)
+  TO STDOUT (FORMAT csv, HEADER false);
+COPY (SELECT id, label, note FROM public.events_csv_opts ORDER BY id)
+  TO STDOUT (FORMAT csv, HEADER false, NULL 'N/A');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     3
+(1 row)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+ id | label |      note
+----+-------+----------------
+  1 | alpha |
+  2 | be,ta | quoted "value"
+  3 | gamma |
+(3 rows)
+
+1,alpha
+2,"be,ta"
+1,alpha,N/A
+2,"be,ta","quoted ""value"""
+3,gamma,""
+```
+
+`DELIMITER ';'` lets `be,ta` read back verbatim without quoting; `NULL 'NA'` writes NULL as `NA` and maps it back on read. In `STDOUT` CSV output, fields holding commas or quotes are quoted and quotes doubled, and the empty string is written as `""`. The PostgreSQL-style spelling also works, outside the option parentheses, for example `COPY analytics.public.events_csv_opts TO '<path>' CSV HEADER DELIMITER ';' NULL 'NA'`; it has the same effect as the parenthesized form.
+
+### 6. Write to object storage
+
+When the target path uses an object-storage prefix (for example `s3://lakehouse/exports/events.csv`), deployment storage configuration handles access. Ensure server credentials for the prefix exist; missing credentials report an error.
+
+### 7. Option validation (measured)
+
+Options are validated one by one at parse time and the first invalid option is reported. Single-character options (`DELIMITER`, `QUOTE`, `ESCAPE`) must be one byte, and `NULL` must not contain the delimiter, the quote character, a newline or a carriage return. The table groups each rule by trigger and SQLSTATE; the measured blocks below cover every group:
+
+| Trigger | SQLSTATE | Handling |
+| --- | --- | --- |
+| `QUOTE` equals `DELIMITER` | `22023` | Pick two different characters, or write only one of them |
+| `DELIMITER` is a newline (`\n`/`\r`) | `22023` | Use a single visible character |
+| `QUOTE` is a newline or carriage return | `22023` | Use a single visible character, or omit it (double quote) |
+| `ESCAPE` is a newline or carriage return | `22023` | Use a single visible character, or omit it (defaults to `QUOTE`) |
+| `NULL` contains the `DELIMITER` or `QUOTE` character | `22023` | Pick text that does not overlap delimiter or quote, such as `NULL 'NA'` |
+| `NULL` contains a newline or carriage return | `22023` | Use single-line text |
+| `HEADER` is not Boolean text | `22023` | Write `true` / `false`, or the legacy `HEADER` word |
+| `FORMAT` is not a supported format | `22023` | Write `csv`, `binary` or a dataset writer format |
+| `DELIMITER`, `QUOTE` or `ESCAPE` is not one byte | `0A000` | Use a single-byte character |
+| `binary` with `HEADER`, `QUOTE` or `ESCAPE` | `0A000` | Drop the CSV options or use `csv` |
+| `binary` with `DELIMITER` or `NULL` | `42601` | Drop the text-format options |
+| `QUOTE` or `ESCAPE` with a non-`csv` text format | `0A000` | Use `csv` or drop those options |
+| Unknown option name (such as `FOO true`) | `42601` | Check the parameter table on this page |
+| Same option written twice | `42601` | Write each option once |
+| Option missing a value, or statement missing `TO`/`FROM` | `42601` | Supply the value and the target |
+| `ENCODING` other than `UTF8`/`utf-8` | `0A000` | Drop transcoding or convert to UTF-8 on the client |
+| `FORCE_NULL`, `FORCE_NOT_NULL`, `FREEZE`, `OIDS` | `0A000` | Not accepted currently; drop the option |
+| A field does not parse into the column type on read (including a `DELIMITER` mismatch) | `22P02` | Use the same `DELIMITER`, `NULL` and `HEADER` on both sides |
+
+`QUOTE` equal to `DELIMITER`, a line-break `DELIMITER` and an unknown format all return `22023`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22023
+COPY (SELECT 1) TO STDOUT (FORMAT csv, QUOTE ',');
+-- ERROR: 22023
+COPY (SELECT 1) TO STDOUT (FORMAT csv, DELIMITER E'\n');
+-- ERROR: 22023
+COPY (SELECT 1) TO STDOUT (FORMAT jsonl);
+```
+
+```text
+SET
+ERROR:  22023
+ERROR:  22023
+ERROR:  22023
+```
+
+A newline or carriage return as `QUOTE` or `ESCAPE` returns `22023`; `NULL` text containing the delimiter, the quote character or a line break also returns `22023`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22023
+COPY (SELECT 1) TO STDOUT (FORMAT csv, QUOTE E'\n');
+-- ERROR: 22023
+COPY (SELECT 1) TO STDOUT (FORMAT csv, ESCAPE E'\r');
+-- ERROR: 22023
+COPY (SELECT 1) TO STDOUT (FORMAT csv, NULL ',', DELIMITER ',');
+-- ERROR: 22023
+COPY (SELECT 1) TO STDOUT (FORMAT csv, NULL E'a\nb');
+```
+
+```text
+SET
+ERROR:  22023
+ERROR:  22023
+ERROR:  22023
+ERROR:  22023
+```
+
+A non-Boolean `HEADER` returns `22023`; a multi-byte `DELIMITER`, `QUOTE` or `ESCAPE` returns `0A000`; `binary` conflicts return `0A000` for `HEADER`/`QUOTE`/`ESCAPE` and `42601` for `DELIMITER`/`NULL`; unknown and repeated options return `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22023
+COPY (SELECT 1) TO STDOUT (FORMAT csv, HEADER maybe);
+-- ERROR: 0A000
+COPY (SELECT 1) TO STDOUT (FORMAT csv, DELIMITER ',,');
+-- ERROR: 0A000
+COPY (SELECT 1) TO STDOUT (FORMAT binary, HEADER true);
+-- ERROR: 0A000
+COPY (SELECT 1) TO STDOUT (FORMAT binary, QUOTE '"');
+-- ERROR: 42601
+COPY (SELECT 1) TO STDOUT (FORMAT binary, DELIMITER ',');
+-- ERROR: 42601
+COPY (SELECT 1) TO STDOUT (FORMAT csv, FOO true);
+-- ERROR: 42601
+COPY (SELECT 1) TO STDOUT (FORMAT csv, HEADER true, HEADER false);
+```
+
+```text
+SET
+ERROR:  22023
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+`ENCODING` accepts only `UTF8`/`utf-8`, and any other value returns `0A000`; `FORCE_NULL`, `FORCE_NOT_NULL`, `FREEZE` and `OIDS` are not supported and return `0A000` as well:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+COPY (SELECT 1) TO STDOUT (FORMAT csv, ENCODING 'latin1');
+-- ERROR: 0A000
+COPY (SELECT 1) TO STDOUT (FORMAT csv, FREEZE true);
+-- ERROR: 0A000
+COPY (SELECT 1) TO STDOUT (FORMAT csv, FORCE_NOT_NULL id);
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+```
+
+Reading with a `DELIMITER` that does not match the file fails to parse fields with `22P02` and loads no rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.copy_err_src;
+PURGE TABLE IF EXISTS public.copy_err_src;
+CREATE TABLE public.copy_err_src (id BIGINT, label VARCHAR);
+INSERT INTO public.copy_err_src VALUES (1, 'a');
+COPY public.copy_err_src TO '/tmp/hyleon-example/copy-err.csv' (FORMAT csv, HEADER true, DELIMITER ';');
+DROP TABLE IF EXISTS public.copy_err_tgt;
+PURGE TABLE IF EXISTS public.copy_err_tgt;
+CREATE TABLE public.copy_err_tgt (id BIGINT, label VARCHAR);
+-- ERROR: 22P02
+COPY public.copy_err_tgt FROM '/tmp/hyleon-example/copy-err.csv' (FORMAT csv, HEADER true, DELIMITER ',');
+SELECT count(*) AS rows_loaded FROM public.copy_err_tgt;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  22P02
+ rows_loaded
+-------------
+           0
+(1 row)
+```
+
+### 8. File-direction validation differences (measured)
+
+The rules in section 7 are measured for the `STDOUT` and `STDIN` directions. The file direction with `FORMAT binary` goes through the same validation, but CSV and the default text format written to a server file take a different implementation path where the same option values do not report the same SQLSTATE. First write a server file with an invalid `DELIMITER` and an unknown format name; neither errors and the file is written: the first writes one field per line (`DELIMITER E'\n'` splits on a literal newline), the second writes JSON lines:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/copy-file-direction.csv' (FORMAT csv, DELIMITER E'\n');
+COPY public.events TO '/tmp/hyleon-example/copy-file-direction.jsonl' (FORMAT jsonl);
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+```
+
+The same group of options on `QUOTE`, `ESCAPE`, `text`, `HEADER` and conflicting combinations reports a different set of SQLSTATEs in the file direction: a multi-character `QUOTE`/`ESCAPE` and `HEADER maybe` report `22P02`, `text` with `QUOTE` reports `42883`, and `DELIMITER` equal to `QUOTE` or `NULL` containing the delimiter reports `42804` — none of them is the `STDOUT` direction's `0A000`/`22023`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+COPY public.events TO '/tmp/hyleon-example/copy-file-direction-2.csv' (FORMAT csv, QUOTE 'ab');
+-- ERROR: 22P02
+COPY public.events TO '/tmp/hyleon-example/copy-file-direction-2.csv' (FORMAT csv, ESCAPE 'ab');
+-- ERROR: 42883
+COPY public.events TO '/tmp/hyleon-example/copy-file-direction-2.txt' (FORMAT text, QUOTE '"');
+-- ERROR: 22P02
+COPY public.events TO '/tmp/hyleon-example/copy-file-direction-2.csv' (FORMAT csv, HEADER maybe);
+-- ERROR: 42804
+COPY public.events TO '/tmp/hyleon-example/copy-file-direction-2.csv' (FORMAT csv, DELIMITER ',', QUOTE ',');
+-- ERROR: 42804
+COPY public.events TO '/tmp/hyleon-example/copy-file-direction-2.csv' (FORMAT csv, NULL ',');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42883
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42804
+```
+
+`FORMAT text` is available for `STDIN` / `STDOUT` only; the file direction has no such format and reports `42883`. `ENCODING` with `latin1` in the file direction reports `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+COPY public.events TO '/tmp/hyleon-example/copy-file-direction.txt' (FORMAT text);
+-- ERROR: 22P02
+COPY public.events TO '/tmp/hyleon-example/copy-file-direction.csv' (FORMAT csv, ENCODING 'latin1');
+```
+
+```text
+SET
+ERROR:  42883
+ERROR:  22P02
+```
+
+| Spelling | `STDOUT` / `STDIN` (section 7) | File-direction CSV / text |
+| --- | --- | --- |
+| `DELIMITER E'\n'` | `22023` | No error; written split on a literal newline |
+| `FORMAT jsonl` | `22023` | No error; JSON lines written |
+| `QUOTE 'ab'`, `ESCAPE 'ab'` | `0A000` | `22P02` |
+| `HEADER maybe` | `22023` | `22P02` |
+| `DELIMITER ',', QUOTE ','` | `22023` | `42804` |
+| `NULL ','` | `22023` | `42804` |
+| `FORMAT text, QUOTE '"'` | `0A000` | `42883` (`FORMAT text` is not available in the file direction) |
+| `FORMAT binary, HEADER true` | `0A000` | `0A000` (the binary file direction uses the same validation) |
+| `FORMAT binary, DELIMITER ','` | `42601` | `42601` (same as above) |
+
+- Settle options by the `STDOUT` rules first: confirm they are valid on `STDOUT`, then write the server file and spot-check its content.
+- When reading from a file, a `DELIMITER`, `NULL` or `HEADER` that differs from the actual file content reports `22P02` or `42804`; write and read back with the same options.
+
+### 9. `FORMAT text` round trip (measured)
+
+`text` is tab-separated text: the default delimiter is a tab, `NULL` writes `\N` by default and an empty string is an empty field; `HEADER` works, while `QUOTE`/`ESCAPE` do not. It applies to `STDIN`/`STDOUT` only; `COPY ... TO '<path>' (FORMAT text)` reports `42883`. The block below uses `DELIMITER '|'` and `NULL 'NA'` to replace the tab with a visible delimiter, then exports three rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.copy_text_t;
+PURGE TABLE IF EXISTS public.copy_text_t;
+CREATE TABLE public.copy_text_t (id BIGINT, label VARCHAR, note VARCHAR);
+INSERT INTO public.copy_text_t VALUES (1, 'alpha', NULL), (2, 'be ta', 'x'), (3, 'gamma', '');
+COPY public.copy_text_t TO STDOUT (FORMAT text, DELIMITER '|', NULL 'NA');
+COPY public.copy_text_t TO STDOUT (FORMAT text, DELIMITER '|', HEADER true);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+1|alpha|NA
+2|be ta|x
+3|gamma|
+id|label|note
+1|alpha|\N
+2|be ta|x
+3|gamma|
+```
+
+`text` has the same option conflicts as CSV: `QUOTE` and `ESCAPE` apply to CSV only and report `0A000` with `text`; `HEADER` needs a Boolean value, and `HEADER maybe` reports `22023`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+COPY public.copy_text_t TO STDOUT (FORMAT text, QUOTE '"');
+-- ERROR: 0A000
+COPY public.copy_text_t TO STDOUT (FORMAT text, ESCAPE '"');
+-- ERROR: 22023
+COPY public.copy_text_t TO STDOUT (FORMAT text, HEADER maybe);
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  22023
+```
+
+- With the default delimiter (a tab), columns are separated by tabs in the output; check whether fields contain tabs before pasting the output into a script, and write `DELIMITER '|'` or another single-byte character when in doubt.
+- `text` cannot write a server file; use `FORMAT csv` with `DELIMITER`, or `FORMAT binary` for same-version migration.
+
+### 10. Combined with later statements (measured)
+
+`COPY ... TO STDOUT` and later statements can share one request: the server returns the copy data, the `COPY N` tag and the later statement results in order; it does not reject the request because more statements follow. Prepare the demo objects and run them in one block:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics_copy_combo LOCATION '/tmp/hyleon-example/copy-combo';
+USE analytics_copy_combo;
+DROP TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+Then run `COPY ... TO STDOUT` and a query in the same request; the copy data arrives first, the query result follows, and the connection stays usable:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_copy_combo;
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO STDOUT (FORMAT csv, HEADER true);
+SELECT 'after-copy' AS marker;
+```
+
+```text
+SET
+id,kind
+1,login
+2,logout
+   marker
+------------
+ after-copy
+(1 row)
+```
+
+- The copy data has no header separator; the `SELECT` result follows as a psql aligned table. A client that parses results must first consume the whole copy data segment (CopyOutResponse, data blocks, CopyDone) per the copy protocol, then parse later statements.
+- `COPY ... FROM STDIN` may share a request with later statements as well: later statements run after the copy finishes, and do not run when the copy fails in the same request. psql sends statements after `\.` as another request, so a psql script still runs the next statement after a failure; for all-or-nothing behaviour wrap statements in an explicit transaction or control the request boundary yourself.
+- Sending `COPY` as its own request is the safer habit, not a server limitation; misreads happen when a client parses later results before consuming the copy data segment.
+
+### 11. Query after FROM STDIN (measured)
+
+After the forward path of moving data in with `COPY ... FROM STDIN`, note that it can also be followed by later statements in the same request; those statements run after the copy finishes. Prepare the demo objects, then load one row from standard input and verify the count in the same request:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics_copy_stdin LOCATION '/tmp/hyleon-example/copy-stdin';
+USE analytics_copy_stdin;
+DROP TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+Then load one row and count rows in one request:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_copy_stdin;
+COPY public.events (id, kind) FROM STDIN (FORMAT csv);
+3,search
+\.
+SELECT 'after-copy' AS marker, count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+COPY 1
+   marker   | rows
+------------+------
+ after-copy |    3
+(1 row)
+```
+
+- `COPY 1` is the copy completion command tag; the following `SELECT` runs in order after the copy finishes and counts the row just written.
+- When the copy fails (for example a row with the wrong type returns `22P04` or `22P02`), this copy rolls back and statements queued after it in the same request do not run; psql sends the statement after `\.` separately and still runs it after a failure.
+- The client sends data blocks and the end marker per the copy protocol; later statements wait until the copy finishes.
+
+### 12. COPY across the read-only boundary (measured)
+
+Read-only sessions and read-only transactions refuse write-direction COPY. First create a separate demo database and export one CSV as the source file for the copy-in below:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics_copy_ro LOCATION '/tmp/hyleon-example/copy-ro';
+USE analytics_copy_ro;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/copy-ro.csv' (FORMAT csv);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+```
+
+Switching the session to read-only makes both copy-in `COPY ... FROM` and the file direction `COPY ... TO '<path>'` return `25006`; only `COPY ... TO STDOUT` returns data as usual:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_copy_ro;
+SET default_transaction_read_only = on;
+-- ERROR: 25006
+COPY public.events FROM '/tmp/hyleon-example/copy-ro.csv' (FORMAT csv);
+-- ERROR: 25006
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/copy-ro-out.csv' (FORMAT csv);
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO STDOUT (FORMAT csv);
+RESET default_transaction_read_only;
+```
+
+```text
+SET
+SET
+ERROR:  25006
+ERROR:  25006
+1,login
+2,logout
+RESET
+```
+
+- In a read-only session `COPY ... TO '<path>'` returns `25006`; `copy-ro-out.csv` is not created and an existing file of the same name is not overwritten.
+- In a read-only transaction (`BEGIN READ ONLY`) the file-direction COPY returns `25006` too and fails the transaction, so later statements return `25P02`; `ROLLBACK` recovers.
+- When the source file does not exist, `COPY ... FROM` reports `58030` (the file cannot be opened) before the read-only check is reached; branch on SQLSTATE rather than assuming the target file exists.
+- A read-only catalog and a read-only session are different boundaries: `COPY ... FROM` on a read-only catalog returns `25006`, while the file direction `COPY ... TO '<path>'` still runs.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| 58030 | Source file missing or path unreadable/unwritable. | Use a server-readable/writable path or configure storage on the server. |
+| 22023 | Invalid option value: `QUOTE` equals `DELIMITER`, `DELIMITER` is a line break, `QUOTE`/`ESCAPE` is a newline or carriage return, `NULL` contains the delimiter, quote character or a line break, `HEADER` is not Boolean text, or `FORMAT` is not a supported format. | See option validation in section 7; use the option values listed on this page. |
+| 0A000 | `DELIMITER`/`QUOTE`/`ESCAPE` is not one byte; `binary` with `HEADER`/`QUOTE`/`ESCAPE`; a non-`csv` text format with `QUOTE` or `ESCAPE`; `ENCODING` other than `UTF8`; `FORCE_NULL`, `FORCE_NOT_NULL`, `FREEZE` or `OIDS`. | Use single-byte characters, drop the incompatible option, or use `csv`. |
+| 42601 | `binary` with `DELIMITER`/`NULL`; an unknown option name; the same option twice; an option without a value. | Check the parameter table on this page and write each option once. |
+| 22P02 | A field cannot be parsed into the target column type on read, for example when `DELIMITER` does not match the file. | Use the same `DELIMITER`, `NULL` and `HEADER` on both sides; align column types. |
+| File-direction validation differs from `STDOUT` | CSV and text written to a server file take a different implementation path: an invalid `DELIMITER` or an unknown format name is written out anyway, a multi-character `QUOTE`/`ESCAPE` and `HEADER maybe` report `22P02`, `DELIMITER` equal to `QUOTE` or `NULL` containing the delimiter reports `42804`, and `text` with `QUOTE` reports `42883`. | See the difference table in section 8; settle options by the `STDOUT` rules and spot-check the file after writing. |
+| 42883 | `FORMAT text` in the file direction, or `QUOTE`/`ESCAPE` with `text`. | `FORMAT text` applies to `STDIN`/`STDOUT` only; use `csv` or `binary` for server files, and `QUOTE`/`ESCAPE` only with `csv`. |
+| Object-storage statement errors | Deployment has no credentials for the prefix. | Add storage configuration on the server. |
+| Column count or type mismatch on read | Target table definition differs from file contents. | Create a matching table or load into a staging table first. |
+| Binary read fails across versions | `binary` is stable only between same-version servers. | Use `csv` for migration. |
+| Row count output differs | `COPY FROM` may return `COPY N` or `Count`. | Check current format output; verify with `SELECT count(*)`. |
+| Extra files created | `COPY TO` writes server files; `STDOUT` does not. | Clean temporary files or use client `\copy`. |
+| Later results misread | The client did not consume the copy data segment after `COPY TO STDOUT` | Consume the copy data segment per copy protocol first, or send `COPY` as its own request. |
+| 25006 | Write-direction COPY on a read-only session, read-only transaction or read-only catalog: `COPY ... FROM` and `COPY ... TO '<path>'` return `25006` in read-only sessions and read-only transactions, and the file is neither created nor overwritten; a read-only catalog only refuses `COPY ... FROM`, while file-direction `COPY ... TO '<path>'` still runs | Export with `COPY ... TO STDOUT` inside the read-only boundary, or switch back to a writable session before writing a file. |
+| Export fails mid-stream | When the copy fails halfway, the destination file is left as it was (an existing file is not replaced) and temporary files are removed; after a failure, check the target path before retrying | After a failure, keep or clean the original file and retry the same statement; for an atomic write, write a new path first and rename. |
+| Extended COPY portal executed twice | Executing the same portal twice returns only `COPY 0` the second time, with no data resent | Bind a new portal or send a new statement; in a read-only session the file-direction `25006` also arrives at `Execute`. |
+
+## Related
+
+- [COPY ... TO (dataset format)](/en/sql-language/other-statements/copy-dataset/)
+- [Robotics and array export formats guide](/en/sql-language/guides/robotics-export-formats/): options, artifacts and error branches for `FORMAT zarr` and `FORMAT lerobot`.
+- [ATTACH](/en/sql-language/other-statements/attach/)
+- [Other statements](/en/sql-language/other-statements/)

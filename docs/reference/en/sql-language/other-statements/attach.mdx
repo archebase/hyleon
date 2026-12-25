@@ -1,0 +1,691 @@
+---
+title: ATTACH
+description: Mount existing server dataset storage as a catalog, including read-only and namespace mounts.
+sidebar:
+  order: 210
+---
+
+`ATTACH` mounts existing server dataset storage as a catalog without copying data. After mounting, query with `<alias>.<schema>.<table>`; unmount with `DETACH`. Full options, REST and read-only combinations are in [ATTACH ... (dataset storage)](/en/sql-language/other-statements/attach-dataset/); output is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+## Supported sources
+
+| Source | Form | Notes |
+| --- | --- | --- |
+| Local directory | `ATTACH '<dir>' AS <alias> (TYPE LANCE)` | Datasets under the root are tables named `<table>.lance`. |
+| Object storage | `ATTACH 's3://<bucket>/<prefix>' AS <alias> (TYPE LANCE)` | The prefix resolves through deployment object storage config. |
+| REST namespace | `ATTACH '<namespace-id>' AS <alias> (TYPE LANCE, ENDPOINT '<url>')` | Tables are served by the namespace service. |
+| Existing metadata store row | Add `HYLEON_CATALOG_ID` | Binds the mount to a row already registered in the metadata store. |
+
+Single files such as CSV are not mounted with `ATTACH`; read them with [COPY](/en/sql-language/other-statements/copy/).
+
+## Syntax
+
+```text
+ATTACH '<uri>' AS <alias> ( TYPE LANCE [, <option> <value>]... );
+
+ATTACH '<namespace-id>' AS <alias>
+  ( TYPE LANCE, ENDPOINT '<url>' [, <option> <value>]... );
+
+DETACH [ IF EXISTS ] <alias>;
+```
+
+`TYPE LANCE` is required. Options are written as name plus value, without `=`. `DETACH IF EXISTS` does not error for an alias that is not mounted.
+
+## Parameters
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `TYPE` | Keyword | None | Must be `LANCE`; any other value resolves through the extension name. |
+| `ENDPOINT` | VARCHAR | Empty | REST namespace address; the path becomes the namespace id and must not be empty (empty path returns `22P02`). |
+| `DELIMITER` | VARCHAR | `$` | Table id delimiter for REST namespaces. |
+| `HEADER` | VARCHAR | Empty | Extra request headers, `key=value;key2=value2`, separated by semicolons; segments without `=` are ignored. |
+| `BEARER_TOKEN` | VARCHAR | Empty | Overrides the namespace token in server credentials. |
+| `API_KEY` | VARCHAR | Empty | Overrides the namespace api_key in server credentials. |
+| `LANCE_READ_ONLY` | BOOLEAN | false | Mount read-only; `NULL` behaves like false. |
+| `HYLEON_CATALOG_ID` | BIGINT | None | Bind to an existing metadata store row; the value is a `pg_database.oid`; a missing row, mismatched location or non-integer value returns `22P02`. |
+
+Option names are case-insensitive; the same option twice in one `ATTACH` returns `42601`; an unknown option name (for example `BOGUS true`) measured `42804`. Options must be written as name plus value; `LANCE_READ_ONLY=true` returns `42601`.
+
+## Description
+
+- Mounting does not move data; it only creates a queryable entry on this instance. The data stays at its original location, and `DETACH` removes only the registration row.
+- A directory mount maps the storage root to a catalog: datasets under the root become tables named `<table>.lance`.
+- A REST namespace maps remote tables to a catalog. Auth prefers server namespace credentials; `BEARER_TOKEN` and `API_KEY` override temporarily, but credentials in SQL stay in statement logs, so prefer server config in production.
+- With `LANCE_READ_ONLY true` or a read-only server, the mounted catalog is read-only: reads and `SHOW TABLES` work; `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`, `ALTER TABLE`, `TRUNCATE`, `DROP TABLE`, `CREATE INDEX`, `OPTIMIZE` and `VACUUM` all return `25006` (measured; see scenario 10).
+- Temp tables are not supported in a mounted catalog; creating one returns `42601` (measured).
+- When a REST namespace is unreachable, mounting still succeeds with a read-only fallback and logs a warning; writes then return `25006`.
+- Mounting writes a registration row to `pg_database`: datname is the alias, `state = live`, and `storage`, `ownership`, `endpoint` and `location` are all empty. `DETACH` or `DETACH IF EXISTS` removes that registration row without deleting data; both `ATTACH` and `DETACH` return a `Success` result set. Mounting a duplicate alias returns `42804`.
+- The only read-only option is `LANCE_READ_ONLY`; writing `READ_ONLY` measured `25006` and the mount does not register (see scenario 11).
+- `HYLEON_CATALOG_ID` binds a mount to an existing metadata store row; the mount path must match that row's `location`, and the binding only adds a session entry on this instance (see scenario 9).
+
+## Common scenarios
+
+The examples write datasets first, then mount a directory and query, mount read-only, mount a REST namespace, trigger each error branch, check the registration row and the read-only boundary, and finally clean up mounts. The preparation block creates `analytics.public.events` and writes the same data to `/tmp/hyleon-example/attach/events.lance` and `/tmp/hyleon-example/attach-ro/events.lance`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/attach/events.lance' (FORMAT lance, mode 'overwrite');
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/attach-ro/events.lance' (FORMAT lance, mode 'overwrite');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+```
+
+- `CREATE DATABASE ... LOCATION` returns an `ok` result set; `DROP TABLE` returns a command tag; `INSERT` returns a `Count` table and the `INSERT 0 2` tag.
+- `COPY ... TO (FORMAT lance)` writes below the target directory as `<table>.lance`; the target directory must already exist, and each run overwrites the dataset written by the previous one.
+- The preparation block writes `analytics.public.events` to two separate dataset directories, `/tmp/hyleon-example/attach` and `/tmp/hyleon-example/attach-ro`; the mount examples below read two rows from those directories.
+
+### 1. Mount a local directory
+
+A directory namespace maps the storage root to a catalog; switch to `hyleon`, mount the directory, query, then unmount:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_dir;
+ATTACH '/tmp/hyleon-example/attach' AS analytics_dir (TYPE LANCE);
+SELECT id, label FROM analytics_dir.public.events ORDER BY id;
+DETACH IF EXISTS analytics_dir;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+- `ATTACH` and `DETACH` both return a `Success` result set (`Success`, `---------`, `(0 rows)`), not a command tag.
+- `DETACH IF EXISTS` also returns `Success` when the alias does not exist, so the example can unmount before mounting and re-run without error.
+- After mounting, query as `<alias>.<schema>.<table>`; `analytics_dir` and `analytics` both point at the same data, and mounting copies no files.
+
+### 2. Read-only mount
+
+Reads work under a read-only mount; writes return `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_ro;
+ATTACH '/tmp/hyleon-example/attach-ro' AS analytics_ro (TYPE LANCE, LANCE_READ_ONLY true);
+SELECT id, label FROM analytics_ro.public.events ORDER BY id;
+-- ERROR: 25006
+CREATE TABLE analytics_ro.public.events_copy AS SELECT * FROM analytics_ro.public.events;
+DETACH IF EXISTS analytics_ro;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ERROR:  25006
+ Success
+---------
+(0 rows)
+```
+
+- Under `LANCE_READ_ONLY true`, `SELECT` returns rows and `CREATE TABLE ... AS` returns `25006` (read-only catalog).
+- The mount does not change the dataset directory; remount without `LANCE_READ_ONLY true` to make it writable.
+
+### 3. Mount a REST namespace
+
+`ENDPOINT` points to the service address and the path position holds the namespace id. When the service is unreachable, mounting still succeeds with a read-only fallback and writes return `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_rest;
+ATTACH 'analytics_ns' AS analytics_rest (TYPE LANCE, ENDPOINT 'http://127.0.0.1:9');
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+CREATE TABLE analytics_rest.public.events (id BIGINT);
+```
+
+```text
+ERROR:  25006
+```
+
+- With `ENDPOINT`, the path position is the namespace id (`analytics_ns` here), not a directory path.
+- A failed probe does not block mounting: the catalog attaches read-only and a warning is logged; writes return `25006`.
+- Add `HEADER`, `BEARER_TOKEN` and `API_KEY` for extra headers or temporary credentials; unmount with `DETACH IF EXISTS analytics_rest`. Plaintext credentials in SQL stay in statement logs, so prefer server-side namespace credentials in production.
+
+### 4. Mount dataset storage on object storage
+
+Write the object storage prefix as the path (for example `s3://lakehouse/analytics`); credentials come from server storage config. Queries after mounting look the same as for a local directory; object storage requires the deployment to configure matching storage credentials, so the example does not connect to real object storage.
+
+### 5. Write a dataset then mount it (measured)
+
+The example is self-contained: write query results to `/tmp/hyleon-example/attach/events.lance` with `COPY ... (FORMAT lance)`, mount the directory, query, trigger `42804` by mounting the same alias again, then unmount with `DETACH`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.attach_demo;
+PURGE TABLE IF EXISTS public.attach_demo;
+CREATE TABLE public.attach_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.attach_demo VALUES (1, 'alpha'), (2, 'beta');
+COPY (SELECT id, label FROM public.attach_demo ORDER BY id) TO '/tmp/hyleon-example/attach/events.lance' (FORMAT lance, mode 'overwrite');
+USE hyleon;
+DETACH IF EXISTS analytics_dir;
+ATTACH '/tmp/hyleon-example/attach' AS analytics_dir (TYPE LANCE);
+SELECT id, label FROM analytics_dir.public.events ORDER BY id;
+-- ERROR: 42804
+ATTACH '/tmp/hyleon-example/attach' AS analytics_dir (TYPE LANCE);
+DETACH analytics_dir;
+DETACH IF EXISTS analytics_dir;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ERROR:  42804
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+After mounting, `<alias>.<schema>.<table>` reads the written dataset; mounting an alias that is already mounted returns `42804`, so unmount with `DETACH` or `DETACH IF EXISTS` before mounting again.
+
+### 6. Error scenarios: binding and temp tables (measured)
+
+`HYLEON_CATALOG_ID` pointing at a missing row returns `22P02`; `ENDPOINT` with an empty path returns `22P02`; creating a temp table in a mounted catalog returns `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 22P02
+ATTACH '/tmp/hyleon-example/attach' AS analytics_catalog (TYPE LANCE, HYLEON_CATALOG_ID 42);
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 22P02
+ATTACH '' AS analytics_empty (TYPE LANCE, ENDPOINT 'http://127.0.0.1:9000');
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_tmp;
+ATTACH '/tmp/hyleon-example/attach' AS analytics_tmp (TYPE LANCE);
+-- ERROR: 42601
+CREATE TEMP TABLE analytics_tmp.public.tmp_events (id BIGINT);
+DETACH IF EXISTS analytics_tmp;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ERROR:  42601
+ Success
+---------
+(0 rows)
+```
+
+- A failed step leaves no registration row: after `HYLEON_CATALOG_ID 42` and the empty-path `ATTACH`, neither alias appears in `pg_database`.
+- `HYLEON_CATALOG_ID` takes a `pg_database.oid`, not an alias or table name; a missing row and a mismatched location both return `22P02` (missing row measured).
+- Temp tables are not supported in a mounted catalog: `CREATE TEMP TABLE <alias>.<schema>.<name>` returns `42601`; regular non-temporary tables can be created on a writable mount (see the boundary notes in scenario 10).
+
+### 7. Option validation (measured)
+
+Options must be written as name plus value, and an unknown or repeated option name ends in an error. The block below tries the `=` spelling, an unknown option and a repeated `LANCE_READ_ONLY`; under `\set VERBOSITY sqlstate` each line keeps only the SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_eq;
+-- ERROR: 42601
+ATTACH '/tmp/hyleon-example/attach' AS analytics_eq (TYPE LANCE, LANCE_READ_ONLY=true);
+DETACH IF EXISTS analytics_unknown;
+-- ERROR: 42804
+ATTACH '/tmp/hyleon-example/attach' AS analytics_unknown (TYPE LANCE, BOGUS true);
+DETACH IF EXISTS analytics_ro_repeat;
+-- ERROR: 42601
+ATTACH '/tmp/hyleon-example/attach' AS analytics_ro_repeat (TYPE LANCE, LANCE_READ_ONLY true, LANCE_READ_ONLY false);
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ERROR:  42601
+ Success
+---------
+(0 rows)
+
+ERROR:  42804
+ Success
+---------
+(0 rows)
+
+ERROR:  42601
+```
+
+- `LANCE_READ_ONLY=true` (with `=`) returns `42601`: write `LANCE_READ_ONLY true` instead.
+- Unknown option `BOGUS true` measured `42804`; option-name validation happens when the mount reaches the storage layer.
+- The same option twice returns `42601` ("Unexpected duplicate option"); the last value does not win.
+- None of the three failed blocks mounted anything: the following `DETACH IF EXISTS` returns `Success`, which shows no alias was left behind.
+
+### 8. Registration row and object state (measured)
+
+A mount writes only a registration row in `pg_database`: `storage`, `ownership`, `endpoint` and `location` are all empty. The block below mounts a directory, shows the registration row next to `analytics` (registered by `CREATE DATABASE`), then detaches and checks that the row is gone:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_dir;
+ATTACH '/tmp/hyleon-example/attach' AS analytics_dir (TYPE LANCE);
+SELECT datname, storage, ownership, endpoint, location, state FROM pg_catalog.pg_database WHERE datname IN ('analytics_dir', 'analytics') ORDER BY datname;
+DETACH analytics_dir;
+SELECT datname, storage, ownership, endpoint, location, state FROM pg_catalog.pg_database WHERE datname IN ('analytics_dir', 'analytics') ORDER BY datname;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+    datname    | storage | ownership | endpoint |           location           | state
+---------------+---------+-----------+----------+------------------------------+-------
+ analytics     | local   | managed   |          | /tmp/hyleon-example/analytics | live
+ analytics_dir |         |           |          |                              | live
+(2 rows)
+
+ Success
+---------
+(0 rows)
+
+  datname  | storage | ownership | endpoint |           location           | state
+-----------+---------+-----------+----------+------------------------------+-------
+ analytics | local   | managed   |          | /tmp/hyleon-example/analytics | live
+(1 row)
+```
+
+- A directory mount has empty `storage`, `ownership`, `endpoint` and `location`; `analytics` registered by `CREATE DATABASE` carries `storage = local`, `ownership = managed` and a `location`. The two are written differently; a mount is not a database registration.
+- After `DETACH` the registration row is gone and the data stays in the original directory; mounting the same directory again brings it back.
+- `SHOW TABLES FROM <alias>.public` lists whatever datasets the mounted directory holds; with no datasets it returns zero rows without error.
+- `DETACH` on an alias that is not mounted returns `42804`; use `DETACH IF EXISTS` for idempotent cleanup, which returns a `Success` result set.
+
+### 9. Bind an existing metadata store row (measured)
+
+`HYLEON_CATALOG_ID` binds a mount to an existing row in the metadata store: its value is that row's oid (from `pg_database.oid`), and the mount path must match the `location` recorded on that row. The block below reads the oid of `analytics` from `pg_database` and binds a new alias to that row at the same location:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SELECT oid, datname, location FROM pg_catalog.pg_database WHERE datname = 'analytics';
+ATTACH '/tmp/hyleon-example/analytics' AS analytics_bound (TYPE LANCE, HYLEON_CATALOG_ID 3);
+SELECT id, label FROM analytics_bound.public.events ORDER BY id;
+DETACH IF EXISTS analytics_bound;
+```
+
+```text
+SET
+ oid |  datname  |           location
+-----+-----------+------------------------------
+   3 | analytics | /tmp/hyleon-example/analytics
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+- `HYLEON_CATALOG_ID` takes a `pg_database.oid` (`analytics` has oid 3 here, from the block above); the mount path must match that row's `location`, otherwise `22P02`.
+- A bound alias is only a session entry on this instance: `analytics_bound` still has empty `storage`, `ownership` and `location` in `pg_database`, and `DETACH` leaves the `analytics` registration row and the data untouched.
+- Detach any same-name alias with `DETACH IF EXISTS <alias>` before binding, otherwise `42804`.
+
+### 10. Read-only mount write boundary (measured)
+
+Under a read-only mount, reads and `SHOW` work and every write entry point returns `25006`. The block below tries `INSERT`, `UPDATE`, `DELETE`, `ALTER TABLE`, `TRUNCATE`, `CREATE TABLE AS`, `DROP TABLE`, `CREATE INDEX`, `OPTIMIZE` and `VACUUM` on a read-only mounted catalog, then checks the row count is unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_rochain;
+ATTACH '/tmp/hyleon-example/attach-ro' AS analytics_rochain (TYPE LANCE, LANCE_READ_ONLY true);
+SELECT count(*) AS rows_before FROM analytics_rochain.public.events;
+-- ERROR: 25006
+INSERT INTO analytics_rochain.public.events VALUES (3, 'gamma');
+-- ERROR: 25006
+UPDATE analytics_rochain.public.events SET label = 'x' WHERE id = 1;
+-- ERROR: 25006
+DELETE FROM analytics_rochain.public.events WHERE id = 1;
+-- ERROR: 25006
+ALTER TABLE analytics_rochain.public.events ADD COLUMN note VARCHAR;
+-- ERROR: 25006
+TRUNCATE TABLE analytics_rochain.public.events;
+-- ERROR: 25006
+CREATE TABLE analytics_rochain.public.events_copy AS SELECT * FROM analytics_rochain.public.events;
+-- ERROR: 25006
+DROP TABLE analytics_rochain.public.events;
+-- ERROR: 25006
+CREATE INDEX events_idx ON analytics_rochain.public.events USING BTREE (id);
+-- ERROR: 25006
+OPTIMIZE TABLE analytics_rochain.public.events;
+-- ERROR: 25006
+VACUUM TABLE analytics_rochain.public.events;
+SELECT count(*) AS rows_after FROM analytics_rochain.public.events;
+DETACH IF EXISTS analytics_rochain;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ rows_before
+-------------
+           2
+(1 row)
+
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ rows_after
+------------
+          2
+(1 row)
+
+ Success
+---------
+(0 rows)
+```
+
+- All ten write entry points return `25006` and the row count is 2 before and after; the read-only mount did not change the data.
+- Index maintenance statements on a read-only catalog are also refused, though the error can come from the statement layer: `CREATE INDEX ... WITH (mode = 'append')` and `DROP INDEX` return `42704` (index not created) rather than `25006`.
+- Reads are unaffected: `SELECT` and `SHOW TABLES FROM` work; `DETACH` still returns `Success` after a failed write.
+- With a read-only server (started in read-only mode), write entry points also return `25006` regardless of mount options.
+
+### 11. `LANCE_READ_ONLY` versus `READ_ONLY` (measured)
+
+The read-only option for `ATTACH` is `LANCE_READ_ONLY`. Writing the generic `READ_ONLY` name measured `25006`, and the mount does not register:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_readonly;
+-- ERROR: 25006
+ATTACH '/tmp/hyleon-example/attach' AS analytics_readonly (TYPE LANCE, READ_ONLY true);
+DETACH IF EXISTS analytics_readonly;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ERROR:  25006
+ Success
+---------
+(0 rows)
+```
+
+- `READ_ONLY true` returns `25006`, and the following `DETACH IF EXISTS` returns `Success`, which shows no usable alias was left behind.
+- `READ_ONLY` is not an option name supported by `ATTACH`; write `LANCE_READ_ONLY true` for a read-only mount.
+- `LANCE_READ_ONLY` only affects the mounted catalog, not the files in the directory.
+
+### 12. REST namespace fallback (measured)
+
+When `ENDPOINT` points at an unreachable namespace address, `ATTACH` still returns `Success` and the catalog attaches read-only; the `pg_database` registration row has empty `storage`, `ownership`, `endpoint` and `location`, and writes return `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_rest;
+ATTACH 'analytics_ns' AS analytics_rest (TYPE LANCE, ENDPOINT 'http://127.0.0.1:9');
+SELECT datname, storage, ownership, endpoint, location FROM pg_catalog.pg_database WHERE datname = 'analytics_rest';
+-- ERROR: 25006
+CREATE TABLE analytics_rest.public.events (id BIGINT);
+DETACH IF EXISTS analytics_rest;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+    datname     | storage | ownership | endpoint | location
+----------------+---------+-----------+----------+----------
+ analytics_rest |         |           |          |
+(1 row)
+
+ERROR:  25006
+ Success
+---------
+(0 rows)
+```
+
+- A failed probe falls back to read-only and logs a warning; `ATTACH` itself succeeds and writes return `25006` during the fallback.
+- The write refusal matches `LANCE_READ_ONLY true` (`25006`); once the namespace service is back, remount to restore writes.
+- The `pg_database` registration row for a REST mount looks the same as for a directory mount, with empty `storage`, `ownership`, `endpoint` and `location`; the REST endpoint is not stored in the registration row.
+
+### 13. Clean up mounts
+
+Clean up every mount with `DETACH IF EXISTS`; `pg_database` then lists only the catalogs present in the deployment:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_rest;
+DETACH IF EXISTS analytics_dir;
+DETACH IF EXISTS analytics_ro;
+DETACH IF EXISTS analytics_tmp;
+SELECT datname, state, location FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+  datname  | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+```
+
+The `location` column comes from deployment storage config; substitute the actual deployment paths when running the example.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| `22P02` | `ENDPOINT` with empty path, or `HYLEON_CATALOG_ID` pointing at a missing row or a non-integer value. | Add the namespace id; check the registered location or drop the option; write a `pg_database.oid` for `HYLEON_CATALOG_ID`. |
+| `25006` | Read-only catalog, `READ_ONLY true`, or read-only fallback for an unreachable REST service. | Remove `LANCE_READ_ONLY true` to mount read-write; do not write `READ_ONLY`. |
+| `42601` | Creating a temp table in a mounted catalog; options written as `name=value`; the same option twice. | Use a regular table; write options as name plus value; list each option once. |
+| `42804` | Same alias already mounted; unknown option name; `DETACH` on an alias that is not mounted. | `DETACH IF EXISTS <alias>` first; check the option name; use `DETACH IF EXISTS` for idempotent cleanup. |
+| `42601` / `42704` | Index maintenance on a read-only catalog (`CREATE INDEX ... WITH (mode = ...)`, `DROP INDEX`). | Maintain indexes on a writable mount. |
+| Namespace unreachable at query time | Mounted with read-only fallback. | Restore the namespace service and remount. |
+| `pg_database.location` empty after mounting | Mounting only writes a registration row, not a location. | Query the alias as `<alias>.<schema>.<table>`; use `HYLEON_CATALOG_ID` to bind by location. |
+
+## Related
+
+- [ATTACH ... (dataset storage)](/en/sql-language/other-statements/attach-dataset/)
+- [COPY](/en/sql-language/other-statements/copy/)
+- [CREATE DATABASE](/en/sql-language/ddl/create-database/)
+- [SHOW statements](/en/sql-language/other-statements/show-shortcuts/)
+- [Error codes](/en/appendixes/errors/)
+- [Other statements](/en/sql-language/other-statements/)
+- [External resources, CONNECT and DISCONNECT: measured](/en/sql-language/guides/external-resources-and-connections/): measured behaviour and SQLSTATEs for external resources, `CONNECT` and `DISCONNECT`.

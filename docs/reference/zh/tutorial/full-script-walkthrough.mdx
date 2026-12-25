@@ -1,0 +1,484 @@
+---
+title: 一个完整 psql 脚本的实测
+description: "快速开始：从清空示例库开始，用 psql 跑一个可重跑的初始化脚本：幂等建库建表、事务提交与失败恢复、\\gset 取变量、SQLSTATE 分支、ON_ERROR_STOP 与清理。"
+sidebar:
+  order: 74
+---
+
+## 本章范围
+
+完成 [psql 脚本自动化](/tutorial/psql-automation/) 后，用本页把一段**完整的、可重跑的初始化脚本**从头跑到尾：从清空 `analytics` 开始，幂等建库与建表、写入种子数据、在事务里提交一批写入、在事务里触发错误并回滚、用 `\gset` 把查询结果取成 psql 变量、按 `ON_ERROR_STOP` 决定遇错停下还是继续、按 `SQLSTATE` 分支，最后清理到只剩空库。每一节接着上一节留下的状态继续，只有第 1 节与第 12 节会清空或清理对象。
+
+脚本骨架与逐条元命令见 [psql 脚本自动化](/tutorial/psql-automation/)；`psql` 的选项与退出码见 [psql](/clients/psql/)；事务语义见[事务与回滚](/tutorial/transactions/)；错误码含义见[错误码](/appendixes/errors/)；幂等建表与 `CREATE TABLE` 选项见 [CREATE TABLE](/sql-language/ddl/create-table/)。
+
+本页输出全部由 `psql -X -P pager=off` 在验证实例上捕获并去掉行尾空格；错误输出用 `\set VERBOSITY sqlstate` 只保留 `ERROR:  <SQLSTATE>`，SQL 块里用 `-- ERROR: <SQLSTATE>` 标出预期报错的语句。`Count` 结果集、命令标签与 `ERROR:` 行按实际执行顺序连续排列。
+
+## 1. 清空示例库并重新建库
+
+脚本第一段先把 `analytics` 清干净再重建到示例路径：`DROP DATABASE IF EXISTS` 删掉同名库、`PURGE DATABASE IF EXISTS` 清掉 tombstone，否则同一位置不能重建同名库；`CREATE DATABASE ... LOCATION` 在示例路径建库并返回 `ok` 结果集；`USE analytics` 切进新库后建 `public` schema 与两张表：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE TABLE IF NOT EXISTS public.batches (
+  batch_id BIGINT,
+  batch_name VARCHAR,
+  loaded_rows BIGINT
+);
+CREATE TABLE IF NOT EXISTS public.items (
+  id BIGINT,
+  batch_id BIGINT,
+  amount DOUBLE
+);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+```
+
+- `DROP DATABASE IF EXISTS`、`PURGE DATABASE IF EXISTS` 与 `CREATE DATABASE` 都返回单行 `ok` 结果集（`ok`、`----`、`(0 rows)`），不是命令标签；`USE` 返回 `SET`。
+- `CREATE SCHEMA IF NOT EXISTS`、`CREATE TABLE IF NOT EXISTS` 返回命令标签；同名对象已存在时仍是同一标签，不报错。
+- 两张表是后面的写入对象：`public.batches` 记录批次与已加载行数，`public.items` 记录明细；后面每节只写这两张表。
+- 不先删库就重建同样报 `42P07`（同名库已存在）；只 `DROP` 不 `PURGE` 时 tombstone 仍占着名字，重建同名库同样报 `42P07`。先 `DROP` 再 `PURGE` 是脚本可重跑的前提。
+
+## 2. 幂等重跑建表段
+
+把第 1 节里的建表语句原样再跑一次，确认重跑不报错也不产生重复对象；随后查 `pg_catalog.hyleon_table` 核对两张表都在：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE IF NOT EXISTS public.batches (
+  batch_id BIGINT,
+  batch_name VARCHAR,
+  loaded_rows BIGINT
+);
+CREATE TABLE IF NOT EXISTS public.items (
+  id BIGINT,
+  batch_id BIGINT,
+  amount DOUBLE
+);
+SELECT table_name
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name IN ('batches', 'items')
+ORDER BY table_name;
+```
+
+```text
+CREATE TABLE
+CREATE TABLE
+ table_name
+------------
+ batches
+ items
+(2 rows)
+```
+
+- 重跑只返回两条 `CREATE TABLE` 命令标签，没有 `Count` 与 `ERROR`；`IF NOT EXISTS` 只按名字判断，不比较列定义。
+- `pg_catalog.hyleon_table` 查询返回 `batches` 与 `items` 两行；`ORDER BY table_name` 让行序确定。
+- 需要改列定义而不是保留原表时用 `CREATE OR REPLACE TABLE`（会删表重建）或 `ALTER TABLE`，不要依赖 `IF NOT EXISTS` 改结构。
+
+## 3. 写入种子数据
+
+脚本在写入前先放一行种子批次，`batch_id = 1`、`loaded_rows = 0`；`INSERT` 返回 `Count` 结果集再返回 `INSERT 0 1` 标签：
+
+```sql
+\set VERBOSITY sqlstate
+INSERT INTO public.batches VALUES (1, 'seed', 0);
+SELECT batch_id, batch_name, loaded_rows FROM public.batches ORDER BY batch_id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ batch_id | batch_name | loaded_rows
+----------+------------+-------------
+        1 | seed       |           0
+(1 row)
+```
+
+- `INSERT INTO ... VALUES` 先给出 `Count` 结果集（1 行），再给出命令标签 `INSERT 0 1`；两者按顺序都在同一个输出块里。
+- 查询带 `ORDER BY batch_id`，结果确定；`COUNT` 与命令标签按实测照录。
+- 种子行的 `loaded_rows` 为 0，下一节在事务里把它更新成实际加载的明细数。
+
+## 4. 事务里提交一批写入
+
+一批加载放进显式事务：写入两条 `items` 明细、把对应批次的 `loaded_rows` 更新为 2，事务内查询确认后再 `COMMIT`。`\set ON_ERROR_STOP on` 让事务里任何语句失败都立即停下，不会把半截事务晾着：
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP on
+BEGIN;
+INSERT INTO public.items VALUES (1, 1, 10.5), (2, 1, 20.0);
+UPDATE public.batches SET loaded_rows = 2 WHERE batch_id = 1;
+SELECT b.batch_id, b.loaded_rows, count(i.id) AS item_rows, sum(i.amount) AS total
+FROM public.batches b
+LEFT JOIN public.items i ON i.batch_id = b.batch_id
+GROUP BY b.batch_id, b.loaded_rows
+ORDER BY b.batch_id;
+COMMIT;
+```
+
+```text
+BEGIN
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ batch_id | loaded_rows | item_rows | total
+----------+-------------+-----------+-------
+        1 |           2 |         2 |  30.5
+(1 row)
+
+COMMIT
+```
+
+- `BEGIN` 与 `COMMIT` 各返回命令标签；中间的顺序是 `INSERT` 的 `Count` 结果集 → `INSERT 0 2` → `UPDATE` 的 `Count` 结果集 → `UPDATE 1` → 查询结果表 → `COMMIT`。
+- 事务里 `UPDATE` 改变了 1 行；聚合查询把批次与明细做 `LEFT JOIN` 后按批次分组，`item_rows` 为 2、`total` 为 30.5，`loaded_rows` 也是 2，两者对得上。
+- `ON_ERROR_STOP on` 只影响遇到错误时是否停下；成功的事务照常 `COMMIT`。把它关掉时脚本会继续执行后续语句，可能以退出码 0 结束，自动化里不要这样跑。
+
+## 5. 事务里触发错误并回滚
+
+失败的批次不在事务里留下痕迹：事务里写入一条明细后执行一条会报错的查询，事务进入失败状态，事务内后续语句返回 `25P02`，`ROLLBACK` 后这条明细不再存在。`\set ON_ERROR_STOP off` 让脚本在这段里遇到错误继续执行，才能看到 `25P02` 与回滚后的计数：
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP off
+BEGIN;
+INSERT INTO public.items VALUES (3, 1, 7.25);
+-- ERROR: 42P01
+SELECT count(*) FROM public.missing_table;
+-- ERROR: 25P02
+SELECT 1 AS after_failure;
+ROLLBACK;
+SELECT count(*) AS item_count FROM public.items;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ item_count
+------------
+          2
+(1 row)
+```
+
+- 输出按语句顺序：`BEGIN`、`INSERT` 的 `Count` 结果集与 `INSERT 0 1`、失败行的 `ERROR:  42P01`、`25P02`、`ROLLBACK`、最后是回滚后的计数表。
+- 失败语句之后的语句在失败事务里执行都返回 `25P02`，直到 `ROLLBACK` 结束事务；回滚后 `item_count` 是 2，说明第 3 条明细没有留下。
+- 报错语句不产生结果集，只产生 `ERROR:  <SQLSTATE>` 行；`ROLLBACK` 是正常语句，产生命令标签。
+- 在实际脚本里，失败事务应当先回滚，再由上层决定重试整个事务还是放弃；不要把 `ROLLBACK` 放在可能被跳过的分支里。
+
+## 6. 用 \gset 把查询结果取成变量
+
+`\gset` 把查询结果集的第一行取成 psql 变量：`SELECT max(batch_id) AS next_id ... \gset` 之后 `:next_id` 就是 1，下一行 `INSERT` 直接用它加 1 作为新批次号，不需要手写常量：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT max(batch_id) AS next_id FROM public.batches \gset
+INSERT INTO public.batches VALUES (:next_id + 1, 'batch-2', 0);
+SELECT batch_id, batch_name, loaded_rows FROM public.batches ORDER BY batch_id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ batch_id | batch_name | loaded_rows
+----------+------------+-------------
+        1 | seed       |           2
+        2 | batch-2    |           0
+(2 rows)
+```
+
+- `\gset` 不产生输出；变量名就是列别名 `next_id`，取值来自结果集第一行。
+- 变量替换发生在 psql 把语句发给服务端之前：`:next_id + 1` 展开成 `1 + 1`，写入 `batch_id = 2` 的批次。
+- `\gset` 要求查询只返回一行：返回多行时 psql 报 `more than one row returned for \gset`，变量不被赋值；先加聚合或 `LIMIT 1` 再 `\gset`。
+- 之后 `:next_id` 仍保留旧值，直到下一次 `\gset` 或 `\unset` 重新赋值；不要把它当成始终最新的值。
+
+## 7. 用变量拼字面量
+
+字符串变量用 `:'name'` 形式引用时会被当作 SQL 字面量加上引号，值里含单引号也不会破语句；下面的 `batch_label` 是 `batch-2`，用它过滤批次、再用 `batch_id = 2` 写入一条新明细：
+
+```sql
+\set VERBOSITY sqlstate
+\set batch_label 'batch-2'
+SELECT count(*) AS matched FROM public.batches WHERE batch_name = :'batch_label';
+INSERT INTO public.items VALUES (4, 2, 5.0);
+```
+
+```text
+ matched
+---------
+       1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+- `\set batch_label 'batch-2'` 定义字符串变量；`:'batch_label'` 展开为带引号的 `'batch-2'`，查询返回 `matched` 为 1。
+- `INSERT` 用 `Count` 结果集与 `INSERT 0 1` 标签确认写入了一条明细。
+- 数字变量用 `:next_id` 这种不带引号的形式；不要把它写进字符串字面量，否则替换后仍是引号里的文本。
+- 变量只在当前 psql 会话里有效；新会话不继承，脚本每次运行都要自己 `\set`。
+
+## 8. 追加第二批并核对总计
+
+第二批加载沿用第 4 节的事务写法但不再开事务：写入一条明细、把 `batch_id = 2` 的 `loaded_rows` 更新为 2，然后核对批次表与明细总数：
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP on
+INSERT INTO public.items VALUES (5, 2, 12.0);
+UPDATE public.batches SET loaded_rows = 2 WHERE batch_id = 2;
+SELECT batch_id, loaded_rows FROM public.batches ORDER BY batch_id;
+SELECT count(*) AS item_count, sum(amount) AS total_amount FROM public.items;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ batch_id | loaded_rows
+----------+-------------
+        1 |           2
+        2 |           2
+(2 rows)
+
+ item_count | total_amount
+------------+--------------
+          4 |         47.5
+(1 row)
+```
+
+- 两条 `Count` 结果集分别对应 `INSERT` 与 `UPDATE`；命令标签是 `INSERT 0 1` 与 `UPDATE 1`。
+- 批次表两行 `loaded_rows` 都是 2；明细共 4 行、金额合计 47.5，与第 4 节写入的两条（30.5）加本节写入的（5.0 + 12.0）一致。
+- 自动提交下每条语句各自生效；需要「要么全部生效、要么全部不生效」时像第 4 节那样包进显式事务。
+
+## 9. 遇错继续：看 SQLSTATE 决定下一步
+
+`ON_ERROR_STOP off` 时脚本遇错继续执行，错误码留在 psql 变量 `:SQLSTATE` 里（另有 `:ERROR` 布尔值与 `:LAST_ERROR_SQLSTATE`）。下面的块里同名表 `items` 已经存在，再建一次返回 `42P07`，随后 `\echo` 打印 `:SQLSTATE`，下一条查询照常返回：
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP off
+-- ERROR: 42P07
+CREATE TABLE public.items (id BIGINT);
+\echo error_code=:SQLSTATE
+SELECT count(*) AS item_count FROM public.items;
+```
+
+```text
+ERROR:  42P07
+error_code=42P07
+ item_count
+------------
+          4
+(1 row)
+```
+
+- 报错行的 `ERROR:  42P07` 来自上一条建表语句，**先于** `error_code=42P07` 与后面的查询表输出，顺序以实际执行顺序为准。
+- `:SQLSTATE` 是最近一条语句的 SQLSTATE，成功语句之后为 `00000`；`\echo` 只在 psql 侧输出，不是服务端结果。
+- `ON_ERROR_STOP off` 下脚本会跑完所有语句，退出码可能为 0；要按 SQLSTATE 分支时，在 `\if :ERROR` 或上层脚本里显式判断，不要只看退出码。
+- 把这段里的 `\set ON_ERROR_STOP off` 改成 `on` 才是第 10 节的行为。
+
+## 10. 遇错停下：ON_ERROR_STOP on
+
+同一个建表错误换成 `ON_ERROR_STOP=1` 放到脚本文件里跑：`\echo` 标记两个阶段，第 2 阶段报 `42P07` 后脚本立即停止，第 3 阶段不执行；`psql -f` 的退出码是 3（`-c` 单条是 1）。把下面的内容存成 `/tmp/hyleon-example/stop-demo.sql` 后执行：
+
+```bash
+cat > /tmp/hyleon-example/stop-demo.sql <<'SQL'
+\set VERBOSITY sqlstate
+\echo '--- step 1 ---'
+SELECT count(*) AS item_count FROM public.items;
+\echo '--- step 2 ---'
+CREATE TABLE public.items (id BIGINT);
+\echo '--- step 3 ---'
+SELECT 42 AS never;
+SQL
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d analytics -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -f /tmp/hyleon-example/stop-demo.sql
+```
+
+```text
+--- step 1 ---
+ item_count
+------------
+          4
+(1 row)
+
+```
+
+```text
+--- step 2 ---
+ERROR:  42P07
+```
+
+- 第 1 阶段的计数是第 8 节留下的 4 条明细；第 2 阶段报 `42P07` 后脚本停在 `--- step 2 ---`，`--- step 3 ---` 与 `SELECT 42` 都没有出现。
+- 脚本文件出错时错误行带 `psql:<file>:<行>:` 定位前缀，上面的输出块按文档约定只保留 `ERROR:  <SQLSTATE>` 这一行。
+- 报错前的语句已经生效、不会因停止而回滚；需要整体原子性就把这一步包进显式事务，见第 4 节。
+- 初始化与迁移脚本固定用 `-v ON_ERROR_STOP=1`（或块首 `\set ON_ERROR_STOP on`）并检查退出码：`-f` 脚本首错退出码 3，`-c` 单条退出码 1；不加 `ON_ERROR_STOP` 时脚本会继续执行到第 3 阶段且退出码为 0，失败不会被发现。
+- `\echo` 输出到标准输出、错误输出到标准错误；重定向时两者可能交错，脚本消费时先分离再按阶段合并。
+
+## 11. 不能用的保存点与错误汇总
+
+脚本里如果沿用 PostgreSQL 的 `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`，两条都返回 `42601`（语法错误）；它们不会开启保存点，后面的查询照常执行：
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP off
+-- ERROR: 42601
+SAVEPOINT sp1;
+-- ERROR: 42601
+ROLLBACK TO SAVEPOINT sp1;
+SELECT count(*) AS item_count FROM public.items;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ item_count
+------------
+          4
+(1 row)
+```
+
+- 两条保存点语句各返回一条 `ERROR:  42601`；`SELECT` 照常返回 `item_count` 为 4。
+- 需要多步补偿时放在事务外按步骤处理：记录已执行的步骤，失败后反向执行补偿语句；不要依赖保存点。
+- 这一段与第 9、10 节共用同一组对象，可以在同一个会话里接着执行。
+
+## 12. 清理脚本对象
+
+收尾时删掉 `public.batches` 与 `public.items` 两张表并 `PURGE` 掉 tombstone，核对两张表不再出现在 `pg_catalog.hyleon_table` 里；`analytics` 库保留给其他示例：
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP on
+DROP TABLE IF EXISTS public.batches;
+PURGE TABLE IF EXISTS public.batches;
+DROP TABLE IF EXISTS public.items;
+PURGE TABLE IF EXISTS public.items;
+SELECT count(*) AS table_count
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name IN ('batches', 'items');
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ table_count
+-------------
+           0
+(1 row)
+```
+
+- `DROP TABLE` 返回命令标签，`PURGE TABLE` 返回单行 `ok` 结果集；两条都在同一个输出块里。
+- `table_count` 为 0 表示两张表都已清除；`DROP` 只留下 tombstone，`PURGE` 才让名字真正释放、可以重建同名表。
+- 示例不删 `analytics` 库本身：脚本第 1 节每次开头已经用 `DROP DATABASE` 与 `PURGE DATABASE` 清过它。
+- 重跑整页即可从第 1 节回到干净的初始状态。
+
+## 13. 脚本骨架速查
+
+把上面的节组合成一个可重跑脚本时，顺序与固定写法是：
+
+| 步骤 | 写法 | 说明 |
+| --- | --- | --- |
+| 连接 | `psql -X -P pager=off -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -d hyleon -f script.sql` | `-X` 跳过本机配置，`-P pager=off` 关分页，`ON_ERROR_STOP=1` 首错即停 |
+| 重置 | `DROP DATABASE IF EXISTS analytics; PURGE DATABASE IF EXISTS analytics; CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics'; USE analytics;` | 先删再清 tombstone 再建库，才可重跑 |
+| 建对象 | `CREATE SCHEMA IF NOT EXISTS public; CREATE TABLE IF NOT EXISTS ...` | 重跑返回同样的命令标签 |
+| 写数据 | `INSERT INTO ... VALUES ...;` | 返回 `Count` 结果集与 `INSERT 0 N` |
+| 事务 | `BEGIN; ... COMMIT;` / 出错后 `ROLLBACK;` | 表、schema、索引与列 DDL 可随事务；数据库级 DDL 与维护语句放自动提交 |
+| 取变量 | `SELECT ... AS name \gset` | 第一行取成 `:name`；字符串引用用 `:'name'` |
+| 遇错 | `:ERROR`、`:SQLSTATE` | 只看 SQLSTATE，不匹配错误消息文本 |
+| 清理 | `DROP TABLE IF EXISTS ...; PURGE TABLE IF EXISTS ...;` | `DROP` 留 tombstone，`PURGE` 释放名字 |
+
+- 脚本从连接参数、重置、建对象、写数据到清理固定按这个顺序；每段失败即停都要靠 `ON_ERROR_STOP=1`，不要指望退出码为 0 就是成功。
+- 变量与 `\echo` 只在 psql 侧生效，不影响服务端；`\gset` 与 `\if` 的完整行为见 [psql 脚本自动化](/tutorial/psql-automation/)。
+- `SAVEPOINT`、`ROLLBACK TO SAVEPOINT` 与显式事务里的数据库级 DDL、维护语句分别返回 `42601` 与 `0A000`，脚本设计时避开它们。
+
+## 14. 限制与常见问题
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 重跑报 `42P07` | 上次留下的库或 tombstone 还占着名字，没 `PURGE` | 先 `DROP DATABASE IF EXISTS` 再 `PURGE DATABASE IF EXISTS` |
+| 脚本失败但退出码为 0 | 没加 `ON_ERROR_STOP=1`，后面语句继续执行 | 加 `-v ON_ERROR_STOP=1` 或被作用域里的 `\set ON_ERROR_STOP on`，并检查退出码 |
+| 事务里报错后后续语句全报 `25P02` | 事务处于失败状态 | 先 `ROLLBACK`，再决定重试整个事务 |
+| `SAVEPOINT` 报 `42601` | 不支持保存点 | 改为事务外按步骤补偿 |
+| `:name` 没展开出字符串 | 用了不带引号的 `:name` 或变量名拼错 | 字符串用 `:'name'`，数字用 `:name`；先 `\echo :name` 核对 |
+| `DETAIL`/消息文本随版本变化 | 消息文本不是稳定契约 | 只看 `SQLSTATE`；错误块只写 `ERROR:  <SQLSTATE>` |
+
+- 环境相关的值（端口、构建号、`MetricsJSON`、`size_bytes`、版本号）随实例变化，脚本只断言 `SQLSTATE`、行数与结构，不比较这些值的绝对值。
+- 本页示例都在 `analytics` 库的 `public` schema 下执行；示例路径统一为 `/tmp/hyleon-example/analytics`。
+- 完整语句语法与参数见 [CREATE TABLE](/sql-language/ddl/create-table/)、[DROP DATABASE](/sql-language/ddl/drop-database/)、[PURGE](/sql-language/ddl/purge/) 与 [DROP TABLE](/sql-language/ddl/drop-table/)。
+
+## 15. 相关
+
+- [psql 脚本自动化](/tutorial/psql-automation/)：启动方式、元命令、输出格式、脚本模板与自动化检查。
+- [psql](/clients/psql/)：客户端选项、退出码与输出模式。
+- [事务与回滚](/tutorial/transactions/)：显式事务、失败事务与自动提交规则。
+- [常见错误排查](/tutorial/errors/)：按 SQLSTATE 分类的错误与恢复动作。
+- [错误码](/appendixes/errors/)：SQLSTATE 全表与含义。
+- [CREATE TABLE](/sql-language/ddl/create-table/)：`IF NOT EXISTS`、`OR REPLACE` 与列定义。
+- [存储与生命周期](/tutorial/lifecycle/)：`DROP`、`RESTORE`、`PURGE` 与 tombstone。

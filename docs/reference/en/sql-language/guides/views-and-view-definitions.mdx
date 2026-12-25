@@ -1,0 +1,902 @@
+---
+title: Views complete guide
+description: Create, query, alias, replace, nest, rename and drop views; secure and temporary views; how views appear in the system catalogs; transactions, lifecycle, limits and error branches.
+sidebar:
+  order: 31
+---
+
+## Scope
+
+This page covers views end to end: what a view is and where it lives, how to create and query it, how definitions are replaced and renamed, how dependencies behave, what a view looks like in the system catalogs, and how it behaves around transactions, lifecycle and read-only catalogs. Each section shows the SQL that was run on an isolated verification instance plus the output captured with `psql -X -P pager=off` (trailing spaces stripped); error branches record the SQLSTATE captured with `\set VERBOSITY sqlstate`.
+
+For the step-by-step introduction, see [Views](/en/tutorial/views/); for statement syntax and parameters, see [CREATE VIEW](/en/sql-language/ddl/create-view/) and [ALTER VIEW](/en/sql-language/ddl/alter-view/); for schema and object organisation, see [Schemas and object organisation complete guide](/en/sql-language/guides/schemas-and-objects/); for object lifecycle, see [Storage and lifecycle](/en/administration/storage-and-lifecycle/); for system view columns, see [System catalogs](/en/internals/system-catalogs/); for transaction boundaries, see [Transaction and write semantics](/en/sql-language/guides/transactions/).
+
+## What a view is
+
+A view is a saved query definition: it stores query text, not data. When you query a view, the server expands the definition into a query over the base tables; when the base table changes, the view result changes with it.
+
+| Term | Meaning | How to inspect it |
+| --- | --- | --- |
+| View definition | One `SELECT`, saved together with the column list from creation time | `pg_catalog.pg_views.definition` |
+| View object | A catalog object that takes part in name resolution and shares a schema namespace with tables | `pg_catalog.pg_class` (`relkind = 'v'`) |
+| View columns | Output columns derived from the definition; column aliases rewrite their names | `information_schema.columns` |
+| No data | A view has no dataset, no data version and no `table` record in `pg_relations` | `pg_catalog.pg_relations` |
+
+- In `information_schema.tables`, a view has `table_type = 'VIEW'`, distinct from `BASE TABLE`.
+- View objects and tables share the schema namespace: a view and a table cannot share a name, and creating a view under a taken name returns `42P07`.
+- Views are read-only: `INSERT`, `UPDATE` and `DELETE` are all unsupported, as shown in [Write boundaries of a view](#write-boundaries-of-a-view).
+
+## Prepare the example database
+
+Every example on this page shares the `public` schema of the `analytics` database and one `events` table. Clean up any leftover objects first, then create them again:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES
+  (1, 'login', 1.5),
+  (2, 'logout', 2.5),
+  (3, 'login', 3.5),
+  (4, 'buy', 4.5),
+  (5, 'refund', 0.5);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `DROP DATABASE IF EXISTS` and `PURGE DATABASE IF EXISTS` return an `ok` result set even when the database does not exist; `CREATE DATABASE ... LOCATION` also returns `ok`.
+- `events` has five rows: `kind` takes `login` (two rows), `logout`, `buy` and `refund`; `amount` is a monetary value. Every view on this page is built on this table.
+- The example path is fixed to `/tmp/hyleon-example/analytics`; replace `LOCATION` when the instance or directory differs.
+
+## Create and query a view
+
+`CREATE VIEW ... AS <query>` only saves the definition and does not copy data; once created, the view can be queried, filtered, aggregated and joined like a table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'login';
+SELECT id, kind FROM public.events_login ORDER BY id;
+```
+
+```text
+SET
+CREATE VIEW
+ id | kind
+----+-------
+  1 | login
+  3 | login
+(2 rows)
+```
+
+- A successful `CREATE VIEW` prints only the command tag `CREATE VIEW`; confirm visibility through `pg_views`.
+- The view result equals a direct query of `public.events WHERE kind = 'login'`; the definition's condition is re-applied on every query.
+- Rows written to the base table afterwards become visible to the view immediately; the view does not cache results.
+
+Filtering, aggregating and joining a view works the same way as on a table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT id FROM public.events_login WHERE id >= 2 ORDER BY id;
+SELECT kind, count(*) AS rows FROM public.events_login GROUP BY kind ORDER BY kind;
+SELECT e.id, e.kind, v.kind AS from_view
+FROM public.events AS e
+JOIN public.events_login AS v ON v.id = e.id
+ORDER BY e.id;
+```
+
+```text
+SET
+ id
+----
+  3
+(1 row)
+
+ kind  | rows
+-------+------
+ login |    2
+(1 row)
+
+ id | kind  | from_view
+----+-------+-----------
+  1 | login | login
+  3 | login | login
+(2 rows)
+```
+
+- A view participates in grouping, joins and sorting like any relation; the plan expands it to the base table.
+- Aggregate column names are recorded as measured: `count(*)` is named `rows` here because of the alias; without an alias it is `count_star()`.
+- A view neither changes query semantics nor provides its own ordering guarantee: fix the row order with `ORDER BY` as usual.
+
+## Views in the system catalogs
+
+Views do not appear in `pg_catalog.pg_relations` (the lifecycle object list) and do not appear in `SHOW TABLES`; read them through `pg_views`, `pg_class` and `information_schema`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT viewname, schemaname FROM pg_catalog.pg_views
+WHERE schemaname = 'public' ORDER BY viewname;
+SELECT table_name, table_type FROM information_schema.tables
+WHERE table_catalog = 'analytics' AND table_schema = 'public'
+ORDER BY table_name;
+SHOW TABLES FROM public;
+```
+
+```text
+SET
+   viewname   | schemaname
+--------------+------------
+ events_login | public
+(1 row)
+
+  table_name  | table_type
+--------------+------------
+ events       | BASE TABLE
+ events_login | VIEW
+(2 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- The columns of `pg_views` are `schemaname`, `viewname`, `viewowner` and `definition`; `definition` stores the normalized `CREATE VIEW` text.
+- `information_schema.tables` lists base tables and views together; a view has `table_type = 'VIEW'` and `is_insertable_into = 'NO'`.
+- `SHOW TABLES FROM public` lists base tables only, not views; do not treat `SHOW TABLES` as an object inventory.
+
+`pg_class` distinguishes tables from views through `relkind`, and `information_schema.columns` lists the view's output columns; `pg_relations` holds only the three lifecycle object kinds — catalog, schema and table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT relname, relkind FROM pg_catalog.pg_class
+WHERE relname IN ('events', 'events_login') ORDER BY relname;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+SELECT column_name, data_type FROM information_schema.columns
+WHERE table_catalog = 'analytics' AND table_schema = 'public' AND table_name = 'events_login'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+   relname    | relkind
+--------------+---------
+ events       | r
+ events_login | v
+(2 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ kind        | character varying
+(2 rows)
+```
+
+- `relkind`: `r` is a table, `v` is a view.
+- `pg_relations` has no `view` record: a view takes no part in `DROP`/`RESTORE`/`PURGE` lifecycle and has no `dropped` state.
+- View column types are derived from the definition; `information_schema.columns.data_type` uses standard SQL names (`bigint`, `character varying`).
+
+## Column aliases and expression columns
+
+A view can declare a column alias list that rewrites the output column names, and can alias expression columns with `AS`. The number of aliases must equal the number of result columns:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_login;
+CREATE VIEW public.events_login (event_id, event_kind) AS
+  SELECT id, kind FROM public.events WHERE amount >= 2.0;
+SELECT event_id, event_kind FROM public.events_login ORDER BY event_id;
+SELECT viewname FROM pg_catalog.pg_views
+WHERE schemaname = 'public' AND viewname = 'events_login';
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+ event_id | event_kind
+----------+------------
+        2 | logout
+        3 | login
+        4 | buy
+(3 rows)
+
+   viewname
+--------------
+ events_login
+(1 row)
+```
+
+- The column alias list goes in parentheses after the view name and matches the definition's result columns by position; aliases change output column names, not the definition.
+- `events_login`'s definition in `pg_views.definition` still records the original `SELECT`; the alias list is written into the definition text as well.
+
+Without a column list, expression column names come from the expression itself, and duplicate names get a suffix. The output shows an unnamed expression column and a duplicate column:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_login;
+CREATE VIEW public.events_login AS
+  SELECT id, id, id + 10 AS shifted FROM public.events WHERE amount >= 2.0;
+SELECT * FROM public.events_login ORDER BY 1;
+SELECT column_name FROM information_schema.columns
+WHERE table_catalog = 'analytics' AND table_schema = 'public' AND table_name = 'events_login'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+ id | id_1 | shifted
+----+------+---------
+  2 |    2 |      12
+  3 |    3 |      13
+  4 |    4 |      14
+(3 rows)
+
+ column_name
+-------------
+ id
+ id_1
+ shifted
+(3 rows)
+```
+
+- Two output columns with the same name: the second is automatically named `id_1`; an un-aliased expression column is named after the expression text (for example `(id + 10)`).
+- For predictable column names, write a column alias list or give every expression an `AS` alias.
+
+An alias list whose count differs from the definition's result columns fails at view creation with `42804`; a duplicate view name or a collision with a table name fails with `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE VIEW public.v_badcols (a, b) AS SELECT id FROM public.events;
+-- ERROR: 42P07
+CREATE VIEW public.events_login AS SELECT id FROM public.events;
+-- ERROR: 42P01
+CREATE VIEW public.v_missing_table AS SELECT * FROM public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42P07
+ERROR:  42P01
+```
+
+| Form | SQLSTATE | Cause | Handling |
+| --- | --- | --- | --- |
+| Alias count differs from result column count | `42804` | There are more or fewer aliases than result columns | Match the alias count in the parentheses |
+| Same-name view already exists without `OR REPLACE` | `42P07` | The view or table name is taken | Pick a new name, or write `CREATE OR REPLACE VIEW` |
+| The definition references a table that does not exist | `42P01` | Table names in the definition are bound at creation time | Create the base table first, or fix the table name |
+
+## Replace a view definition
+
+`CREATE OR REPLACE VIEW` replaces the definition when a same-name view exists; `CREATE VIEW IF NOT EXISTS` succeeds when a same-name view exists without changing the definition:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_login;
+CREATE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'login';
+CREATE OR REPLACE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'logout';
+SELECT id, kind FROM public.events_login ORDER BY id;
+CREATE VIEW IF NOT EXISTS public.events_login AS SELECT 1 AS id;
+SELECT id, kind FROM public.events_login ORDER BY id;
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+CREATE VIEW
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+CREATE VIEW
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+```
+
+- After `CREATE OR REPLACE VIEW` replaces the definition, the view returns results per the new definition immediately; the old definition is not kept.
+- When a same-name view exists, `CREATE VIEW IF NOT EXISTS` returns the command tag `CREATE VIEW` without an error and does not compare the existing definition; it leaves the existing definition untouched.
+- A nested view depending on this view holds no copy: the outer view expands the inner view's current definition at query time.
+
+A nested view references an inner view; after the inner definition is replaced, the outer query changes with it:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.v_nested;
+DROP VIEW IF EXISTS public.events_login;
+CREATE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'login';
+CREATE VIEW public.v_nested AS
+  SELECT id FROM public.events_login WHERE id > 1;
+SELECT id FROM public.v_nested ORDER BY id;
+CREATE OR REPLACE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'logout';
+SELECT id FROM public.v_nested ORDER BY id;
+SELECT id, kind FROM public.events_login ORDER BY id;
+```
+
+```text
+SET
+DROP VIEW
+DROP VIEW
+CREATE VIEW
+CREATE VIEW
+ id
+----
+  3
+(1 row)
+
+CREATE VIEW
+ id
+----
+  2
+(1 row)
+
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+```
+
+- The outer view `v_nested` has no data or cached definition of its own: it expands the inner view's current definition on every query, so its result changes when the inner view is replaced.
+- View definitions bind table names at creation time; once the inner view is dropped, querying the outer view returns `42P01`.
+
+## Secure views
+
+`CREATE SECURE VIEW` is accepted by the syntax, succeeds and returns the command tag `CREATE SECURE`; it is recorded in the system catalogs like any other view:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.v_secure;
+CREATE SECURE VIEW public.v_secure AS
+  SELECT id, kind FROM public.events WHERE kind = 'buy';
+SELECT * FROM public.v_secure ORDER BY id;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+```
+
+```text
+SET
+DROP VIEW
+CREATE SECURE
+ id | kind
+----+------
+  4 | buy
+(1 row)
+
+   viewname
+--------------
+ events_login
+ v_nested
+ v_secure
+(3 rows)
+```
+
+- `SECURE` is a view marker; in the current version it does not change query results or the columns visible in the system catalogs.
+- A view always expands its definition: only a definition whose filter can be pushed into the scan reads less data, and `SECURE` does not change that.
+
+## Temporary views
+
+`CREATE TEMP VIEW` creates a session-scoped view; an unqualified name lands in the session temporary schema `main`, disappears when the session ends and is invisible to other sessions. A schema-qualified temporary view (for example under `public`) cannot be created:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS v_tmp;
+CREATE TEMP VIEW v_tmp AS SELECT 1 AS n;
+SELECT * FROM v_tmp;
+SELECT viewname, schemaname FROM pg_catalog.pg_views WHERE viewname = 'v_tmp';
+DROP VIEW v_tmp;
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+ n
+---
+ 1
+(1 row)
+
+ viewname | schemaname
+----------+------------
+ v_tmp    | main
+(1 row)
+
+DROP VIEW
+```
+
+- A temporary view is created in the session temporary schema, so `pg_views.schemaname` is `main`; it is not under the `analytics` database.
+- A new connection querying `v_tmp` returns `42P01`: a temporary view is visible only in the session that created it.
+- A schema-qualified temporary view (`CREATE TEMP VIEW public.v_tmp ...`) returns `3F000`; temporary views take bare names only.
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 3F000
+CREATE TEMP VIEW public.v_tmp AS SELECT 1 AS n;
+```
+
+```text
+SET
+ERROR:  3F000
+```
+
+## Rename a view
+
+`ALTER VIEW ... RENAME TO ...` only changes the view name; it does not change the definition or move data. After a rename the old name stops resolving immediately, and querying it returns `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_login_v2;
+ALTER VIEW public.events_login RENAME TO events_login_v2;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT id, kind FROM public.events_login_v2 ORDER BY id;
+-- ERROR: 42P01
+SELECT id, kind FROM public.events_login ORDER BY id;
+ALTER VIEW public.events_login_v2 RENAME TO events_login;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+```
+
+```text
+SET
+DROP VIEW
+ALTER VIEW
+    viewname
+-----------------
+ events_login_v2
+ v_nested
+ v_secure
+(3 rows)
+
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+ERROR:  42P01
+ALTER VIEW
+   viewname
+--------------
+ events_login
+ v_nested
+ v_secure
+(3 rows)
+```
+
+- A successful `ALTER VIEW` prints `ALTER VIEW`; the definition is unchanged, only the name moves.
+- Nested views or queries that reference the old name return `42P01`; check objects that depend on the view after renaming.
+- `ALTER VIEW` does not replace definitions: `ALTER VIEW ... AS <query>` is the syntax error `42601`; use `CREATE OR REPLACE VIEW` to change a definition.
+
+Rename error branches: a missing view returns `42P01` and a name already taken returns `42P07`; `IF EXISTS` applies to the view name only:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+ALTER VIEW public.v_missing RENAME TO x;
+ALTER VIEW IF EXISTS public.v_missing RENAME TO x;
+-- ERROR: 42601
+ALTER VIEW public.events_login AS SELECT id FROM public.events;
+-- ERROR: 42P07
+ALTER VIEW public.events_login RENAME TO v_secure;
+```
+
+```text
+SET
+ERROR:  42P01
+ALTER VIEW
+ERROR:  42601
+ERROR:  42P07
+```
+
+- When the view does not exist, `ALTER VIEW` without `IF EXISTS` returns `42P01`; with `IF EXISTS` it succeeds without checking the `RENAME TO` target name.
+- A target name already taken by another view returns `42P07`; rename or drop the occupant first.
+
+## Write boundaries of a view
+
+Views are read-only: `INSERT`, `UPDATE` and `DELETE` through a view are all unsupported. The three statements return different error codes:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_login;
+CREATE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'login';
+-- ERROR: 42804
+UPDATE public.events_login SET kind = 'x';
+-- ERROR: 42P01
+INSERT INTO public.events_login VALUES (9, 'x');
+-- ERROR: 42804
+DELETE FROM public.events_login;
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+ERROR:  42804
+ERROR:  42P01
+ERROR:  42804
+```
+
+- `UPDATE view` returns `42804` (`Binder Error: Can only update base table`) and `DELETE FROM view` returns `42804` (`Binder Error: Can only delete from base table`); `INSERT INTO view` returns `42P01` (`events_login is not an table`).
+- Views support no updatable definitions: there are no `INSTEAD OF` triggers and a simple view is not mapped back to its base table.
+- To change data, change the base table; to return modified rows, write to the base table directly with `RETURNING`.
+
+`DROP TABLE` cannot drop a view and `DROP VIEW` cannot drop a table; object kinds are distinguished by `relkind`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+DROP TABLE public.events_login;
+-- ERROR: 42P01
+DROP VIEW public.events;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- `DROP TABLE <view name>` returns `42P01`; `DROP VIEW <table name>` also returns `42P01` (the message says the existing object is a `Table`, not a `View`). Pick the statement that matches the object kind.
+- `DROP VIEW` removes only the view definition and leaves the base table and its data alone; `DROP TABLE` goes through lifecycle, so a dropped base table can be brought back with `RESTORE TABLE`.
+
+## Effect of base table changes
+
+A view references base table columns by name; adding a column to the base table does not change the view's existing output columns:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events ADD COLUMN source VARCHAR;
+SELECT id, kind FROM public.events_login ORDER BY id;
+DESCRIBE SELECT * FROM public.events_login;
+```
+
+```text
+SET
+ALTER TABLE
+ id | kind
+----+-------
+  1 | login
+  3 | login
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+(2 rows)
+```
+
+After the base table is dropped, querying the view returns `42P01`, while the view remains in `pg_views`; after `RESTORE TABLE` the view works again:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+-- ERROR: 42P01
+SELECT id, kind FROM public.events_login ORDER BY id;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+RESTORE TABLE public.events;
+SELECT id, kind FROM public.events_login ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ERROR:  42P01
+   viewname
+--------------
+ events_login
+ v_nested
+ v_secure
+(3 rows)
+
+ ok
+----
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+  3 | login
+(2 rows)
+```
+
+- Adding a column to the base table does not change the view's column list; a view returns only the columns its definition names.
+- After the base table is `DROP`ped, the view stays in `pg_views` but querying it returns `42P01` (base table missing); `RESTORE TABLE` brings the view back to working order because a view only stores a definition.
+- A view does not follow its base table into the `dropped` state: it has no lifecycle state and is not in `pg_relations`.
+
+## Views and lifecycle
+
+Views are not in `pg_relations` and are not preserved across `DROP DATABASE`; after `DROP DATABASE`, `RESTORE DATABASE` brings back tables and data, but view definitions do not come back:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+USE hyleon;
+DROP DATABASE analytics;
+RESTORE DATABASE analytics;
+USE analytics;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT count(*) AS views_after_restore FROM pg_catalog.pg_views WHERE schemaname = 'public';
+SELECT id, kind FROM public.events ORDER BY id LIMIT 2;
+```
+
+```text
+SET
+   viewname
+--------------
+ events_login
+ v_nested
+ v_secure
+(3 rows)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ viewname
+----------
+(0 rows)
+
+ views_after_restore
+---------------------
+                   0
+(1 row)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- After `DROP DATABASE`, `RESTORE DATABASE` restores lifecycle objects and datasets; view definitions are recorded in metadata store records and are not restored with the database.
+- After the restore the base table and its data are present (`events` still has rows), but `pg_views` shows no views under `public`; queries depending on views need to be recreated.
+- To preserve view definitions, store the definition text from `pg_views.definition` in an external script and run `CREATE VIEW` again after the restore.
+
+`DROP DATABASE` + `PURGE DATABASE` followed by recreating the database has the same effect: the new database has only the default `public` schema and no old views:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE VIEW public.events_login AS SELECT id, kind FROM public.events WHERE kind = 'login';
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+USE hyleon;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+```
+
+```text
+SET
+CREATE VIEW
+   viewname
+--------------
+ events_login
+(1 row)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ viewname
+----------
+(0 rows)
+```
+
+- Both `DROP` and `PURGE` drop view definitions; after `PURGE` the directory is released entirely, so recreating the database equals a fresh installation.
+- Views are not recoverable objects: there is no `RESTORE VIEW`; recreating a view means running `CREATE VIEW`.
+
+Transaction boundaries match other catalog-scoped objects: creating, replacing, renaming and dropping a view run inside an explicit transaction, and rolling back returns to the pre-transaction state:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+CREATE VIEW public.v_tx AS SELECT 1 AS n;
+SELECT * FROM public.v_tx;
+ROLLBACK;
+SELECT viewname FROM pg_catalog.pg_views WHERE viewname = 'v_tx';
+```
+
+```text
+SET
+BEGIN
+CREATE VIEW
+ n
+---
+ 1
+(1 row)
+
+ROLLBACK
+ viewname
+----------
+(0 rows)
+```
+
+- A view created inside a transaction is visible within it; after `ROLLBACK` the view is gone.
+- Lifecycle statements (`DROP DATABASE` and the like) and maintenance statements run only under autocommit and return `0A000` inside a transaction; keep them outside transactions.
+
+## Inspect view definitions
+
+Three ways to read a view serve different purposes: `pg_views` for definition text, `information_schema.views` for standard columns and `pg_class` for object kind. Earlier cleanup recreated an empty database, so prepare the table and views again:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES
+  (1, 'login', 1.5),
+  (2, 'logout', 2.5),
+  (3, 'login', 3.5),
+  (4, 'buy', 4.5),
+  (5, 'refund', 0.5);
+CREATE VIEW public.events_login AS SELECT id, kind FROM public.events WHERE kind = 'login';
+CREATE VIEW public.v_nested AS SELECT id FROM public.events_login WHERE id > 1;
+SELECT viewname, definition FROM pg_catalog.pg_views
+WHERE schemaname = 'public' ORDER BY viewname;
+SELECT table_name, view_definition FROM information_schema.views
+WHERE table_schema = 'public' ORDER BY table_name;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+CREATE VIEW
+CREATE VIEW
+   viewname   |                                          definition
+--------------+-----------------------------------------------------------------------------------------------
+ events_login | CREATE VIEW public.events_login AS SELECT id, kind FROM public.events WHERE (kind = 'login');
+ v_nested     | CREATE VIEW public.v_nested AS SELECT id FROM public.events_login WHERE (id > 1);
+(2 rows)
+
+  table_name  |                                        view_definition
+--------------+-----------------------------------------------------------------------------------------------
+ events_login | CREATE VIEW public.events_login AS SELECT id, kind FROM public.events WHERE (kind = 'login');
+ v_nested     | CREATE VIEW public.v_nested AS SELECT id FROM public.events_login WHERE (id > 1);
+(2 rows)
+```
+
+- `pg_views.definition` and `information_schema.views.view_definition` both hold the normalized `CREATE VIEW` text (conditions parenthesized, schema-qualified names filled in).
+- `information_schema.views` is the standard compatibility view and also carries `check_option`, `is_updatable`, `is_insertable_into` and other columns; `is_updatable` is always `NO`.
+- For a view's output columns use `information_schema.columns`; the information equivalent to psql's `\d` comes from `pg_class` and `pg_attribute`.
+
+## Limits
+
+| Unsupported or limited capability | Current behaviour | Alternative |
+| --- | --- | --- |
+| Writes through a view | `INSERT` returns `42P01`, `UPDATE`/`DELETE` return `42804` | Write the base table, or change it directly with `RETURNING` |
+| Replacing a definition with `ALTER VIEW ... AS <query>` | Syntax error `42601` | Use `CREATE OR REPLACE VIEW` |
+| Recursive / self-referencing views | A definition referencing itself fails at creation with `42P01` (the name does not exist yet) | Use a recursive CTE |
+| Materializing or caching view results | Not provided; every query expands the definition | Create a table and refresh it with `INSERT ... SELECT` |
+| View lifecycle and recovery | Views are not in `pg_relations`; after `DROP DATABASE` + `RESTORE` they do not come back | Save `pg_views.definition` to an external script and recreate |
+| Schema-qualified temporary views | `CREATE TEMP VIEW public.x` returns `3F000` | Create the temporary view with a bare name under `main` |
+| Effect of the security marker | `SECURE` is accepted and changes neither query results nor visible system catalog columns | Treat it as an ordinary view |
+| Dropping several views at once | One `DROP VIEW` takes one name; several names return `0A000` | Drop views one at a time |
+
+## Error quick reference
+
+| SQLSTATE | Trigger | Statement |
+| --- | --- | --- |
+| `42P01` | View missing; querying a view after its base table was dropped; a definition referencing a missing table; `INSERT` into a view; `DROP TABLE <view name>` and `DROP VIEW <table name>` | `ALTER VIEW`, `SELECT`, `CREATE VIEW`, `INSERT`, `DROP TABLE`, `DROP VIEW` |
+| `42P07` | Same-name view already exists; `ALTER VIEW` target name taken | `CREATE VIEW`, `ALTER VIEW` |
+| `42804` | Alias count differs from result column count; `UPDATE`/`DELETE` on a view | `CREATE VIEW`, `UPDATE`, `DELETE` |
+| `42601` | `ALTER VIEW ... AS <query>`; malformed `ALTER VIEW` | `ALTER VIEW` |
+| `3F000` | Schema-qualified temporary view | `CREATE TEMP VIEW` |
+| `0A000` | Several names in one `DROP VIEW` | `DROP VIEW` |
+
+## Troubleshooting steps
+
+| Symptom | Check first | Then check |
+| --- | --- | --- |
+| Querying a view returns `42P01` | Whether the view still exists (`pg_views`) | Whether the base table was `DROP`ped without `RESTORE`; whether an inner view of a nested view was dropped |
+| Queries fail after a rename | The new name (`pg_views`) | Views and queries depending on the old name |
+| View result differs from expectation | The view's current definition (`pg_views.definition`) | Whether `CREATE OR REPLACE VIEW` replaced it; whether base table data changed |
+| Column names do not match | `information_schema.columns` | Whether a column alias list was written; whether an expression column lacks an `AS` alias |
+| Views are gone after restoring a database | Whether `pg_views` is empty | Whether `DROP DATABASE` + `RESTORE DATABASE` ran; recreate from saved definition text |
+| Writing through a view fails | The SQLSTATE (`42804` or `42P01`) | Write the base table or use a writing statement with `RETURNING` |
+
+## Checklist
+
+- Align view names, column aliases and base table column names; give expression columns an `AS` alias.
+- Replace definitions with `CREATE OR REPLACE VIEW` and rename with `ALTER VIEW ... RENAME TO`.
+- Before renaming a base table, check `pg_views` for definitions that reference it.
+- Make view definitions rebuildable: store `pg_views.definition` in an external script to cover the `DROP DATABASE` + `RESTORE` case.
+- Use bare names for temporary views and remember they are visible only in the current session.
+- Write the base table; do not try to update data through a view.
+
+## Related
+
+- [Object dependencies and drop ordering guide](/en/sql-language/guides/object-dependencies/): how views reference base tables and schema subtrees, what to check before dropping, and cleanup order.
+
+- [Views](/en/tutorial/views/)
+- [CREATE VIEW](/en/sql-language/ddl/create-view/)
+- [Creating, replacing, renaming and dropping views, measured](/en/sql-language/guides/views-create-replace-rename-drop/), with measured output for creating, replacing, renaming and cleaning up
+- [ALTER VIEW](/en/sql-language/ddl/alter-view/)
+- [Schemas and object organisation complete guide](/en/sql-language/guides/schemas-and-objects/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [System catalogs](/en/internals/system-catalogs/)
+- [Transaction and write semantics](/en/sql-language/guides/transactions/)
+- [Error codes](/en/appendixes/errors/)

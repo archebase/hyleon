@@ -1,0 +1,741 @@
+---
+title: Data modification complete guide
+description: "Measured behaviour of INSERT, UPDATE, DELETE, MERGE INTO and TRUNCATE: write shapes, primary-key overwrite and unique append, ON CONFLICT, filtered updates and deletes, merging, truncation, transaction boundaries, limits and SQLSTATE."
+sidebar:
+  order: 15
+---
+
+## Scope
+
+This page walks the five statements that change data: `INSERT`, `UPDATE`, `DELETE`, `MERGE INTO` and `TRUNCATE`. It opens with an overview of write statements and commit semantics, then gives measured walks in the order insert → conflict handling → update → delete → merge → truncate → insert from a query, and closes with limits, SQLSTATE and transaction boundaries.
+
+- Syntax and parameters: [INSERT](/en/sql-language/dml/insert/), [UPDATE](/en/sql-language/dml/update/), [DELETE](/en/sql-language/dml/delete/), [MERGE INTO](/en/sql-language/dml/merge-into/), [TRUNCATE](/en/sql-language/dml/truncate/).
+- Constraints and uniqueness: [Constraints complete guide](/en/sql-language/guides/constraints/).
+- Transaction boundaries, failure recovery and multiple writes to one table: [Transactions and write semantics](/en/sql-language/guides/transactions/).
+- Maintenance and space reclamation after writes: [Maintenance](/en/administration/maintenance/).
+- SQLSTATE meanings: [Error codes](/en/appendixes/errors/).
+
+Examples run in the `analytics` database under the `public` schema, using only the tables `events`, `pk_demo`, `uniq_demo`, `labels` and `audit`; the page reruns end to end. Output is captured with `psql -X -P pager=off` and trailing spaces stripped. Create the database, switch to it and prepare the demo table (the first block sets `\set VERBOSITY sqlstate`, so later error examples show only SQLSTATE):
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT NOT NULL, label VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES (1, 'login', 10.50), (2, 'logout', 20.00), (3, 'login', 30.25);
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |  20.00
+  3 | login  |  30.25
+(3 rows)
+```
+
+## Write statements at a glance
+
+| Statement | What it does | Rows-affected output | Commit behaviour |
+| --- | --- | --- | --- |
+| `INSERT` | Appends rows; with `ON CONFLICT` updates or skips on the conflict column | `Count` table + `INSERT 0 N` tag | One statement is atomic; allowed in a transaction |
+| `UPDATE` | Changes column values of existing rows per `WHERE` | `Count` table + `UPDATE N` tag | One statement is atomic; allowed in a transaction |
+| `DELETE` | Removes rows per `WHERE`, writing delete marks | `Count` table + `DELETE N` tag | One statement is atomic; allowed in a transaction |
+| `MERGE INTO` | Updates matched rows and inserts unmatched rows by the match condition | `Count` table + `MERGE` tag | One statement is atomic; allowed in a transaction |
+| `TRUNCATE` | Empties the table, keeping its structure | Only the `TRUNCATE TABLE` tag | One statement is atomic; allowed in a transaction, rollback undoes the clear |
+
+- `INSERT`, `UPDATE`, `DELETE` and `MERGE INTO` print a `Count` table with the matched rows first and then the command tag; both appear even when zero rows match (`Count` is 0).
+- Writes commit per statement: the rows of one statement either all take effect or the statement fails; atomicity across statements comes from transactions, see [Transactions and write semantics](/en/sql-language/guides/transactions/).
+- One transaction may write the same table several times and span several tables; they commit or roll back together (see "Transaction boundaries").
+- `UPDATE`/`DELETE` write delete marks or new data files and do not reclaim space immediately; `VACUUM` reclaims it, see [Maintenance](/en/administration/maintenance/).
+- `RETURNING`, `UPDATE ... FROM`, `DELETE ... USING` and subquery predicates in writes return errors in the current version, see "Limits and errors".
+
+## Inserting rows
+
+With `INSERT ... VALUES` the `Count` table and the `INSERT 0 N` tag report the row count. Omitted columns follow the table column order; when the column list names only some columns, the rest are written as `NULL`:
+
+```sql
+INSERT INTO public.events (id, label) VALUES (4, 'signup'), (5, 'signup');
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |  20.00
+  3 | login  |  30.25
+  4 | signup |
+  5 | signup |
+(5 rows)
+```
+
+- The column list `(id, label)` leaves out `amount`, so the new rows have an empty `amount`.
+- Read the written row count from the `Count` table and the `INSERT 0 N` tag: two rows give `Count` `2` and `INSERT 0 2`.
+- Row order is not guaranteed; write `ORDER BY` when the result must be deterministic.
+
+## Primary-key overwrite and unique append
+
+A plain `INSERT` into a table with a primary key overwrites an existing row by key; a table with only `UNIQUE`, or no constraint, appends duplicate rows. Both tables print one `NOTICE: 01000` when the constraint is declared (recorded but not enforced):
+
+```sql
+DROP TABLE IF EXISTS public.pk_demo;
+PURGE TABLE IF EXISTS public.pk_demo;
+DROP TABLE IF EXISTS public.uniq_demo;
+PURGE TABLE IF EXISTS public.uniq_demo;
+CREATE OR REPLACE TABLE public.pk_demo (id BIGINT PRIMARY KEY, label VARCHAR);
+CREATE OR REPLACE TABLE public.uniq_demo (id BIGINT UNIQUE, label VARCHAR);
+INSERT INTO public.pk_demo VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.uniq_demo VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.pk_demo VALUES (1, 'a-new');
+INSERT INTO public.uniq_demo VALUES (1, 'a-dup');
+SELECT 'pk' AS table_kind, id, label FROM public.pk_demo
+UNION ALL
+SELECT 'uniq', id, label FROM public.uniq_demo
+ORDER BY table_kind, id, label;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ table_kind | id | label
+------------+----+-------
+ pk         |  1 | a-new
+ pk         |  2 | b
+ uniq       |  1 | a
+ uniq       |  1 | a-dup
+ uniq       |  2 | b
+(5 rows)
+```
+
+- Primary-key `id=1` in `pk_demo` is overwritten by `a-new`, still two rows; the unique column `id=1` in `uniq_demo` gets a duplicate row appended, becoming three rows.
+- `NOTICE: 01000` only says the primary-key/unique constraint is recorded but not enforced; guarantee uniqueness with `ON CONFLICT`, strict unique mode or application-side checks, see [Constraints complete guide](/en/sql-language/guides/constraints/).
+- To make duplicates fail, enable `SET hyleon_strict_unique = true`; an `INSERT` without `ON CONFLICT` then returns `0A000`.
+
+## Conflict handling with ON CONFLICT
+
+`INSERT ... ON CONFLICT (column) DO UPDATE` inserts when the key is absent and updates when it exists. `DO NOTHING` skips the conflicting row and reports `Count` 0. First run `ON CONFLICT (id)` once for a missing row (insert) and once for an existing row (update):
+
+```sql
+INSERT INTO public.events VALUES (6, 'buy', 5.00) ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, amount = EXCLUDED.amount;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | label  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |  20.00
+  3 | login  |  30.25
+  4 | signup |
+  5 | signup |
+  6 | buy    |   5.00
+(6 rows)
+```
+
+```sql
+INSERT INTO public.events VALUES (1, 'relogin', 99.00) ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, amount = EXCLUDED.amount;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id |  label  | amount
+----+---------+--------
+  1 | relogin |  99.00
+  2 | logout  |  20.00
+  3 | login   |  30.25
+  4 | signup  |
+  5 | signup  |
+  6 | buy     |   5.00
+(6 rows)
+```
+
+Then skip a conflicting row with `DO NOTHING`:
+
+```sql
+INSERT INTO public.events VALUES (1, 'skip', 1.00) ON CONFLICT (id) DO NOTHING;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id |  label  | amount
+----+---------+--------
+  1 | relogin |  99.00
+  2 | logout  |  20.00
+  3 | login   |  30.25
+  4 | signup  |
+  5 | signup  |
+  6 | buy     |   5.00
+(6 rows)
+```
+
+- In `ON CONFLICT (id) DO UPDATE`, `EXCLUDED.<column>` is the value of the row you tried to insert; a matching `DO UPDATE` reports `Count` 1 and the `INSERT` tag.
+- A matching `DO NOTHING` reports `Count` 0 and the `INSERT` tag, leaving the table unchanged.
+- The current version does not check that the `ON CONFLICT` target column is declared as a primary key or unique key; write the conflict column to match the primary key when strict semantics matter.
+
+## Filtered updates
+
+`UPDATE ... SET ... WHERE` locates rows by predicate; the `Count` table and `UPDATE N` tag report matched rows. A predicate that matches nothing returns `UPDATE 0` and leaves the table unchanged:
+
+```sql
+UPDATE public.events SET amount = amount + 1 WHERE label = 'login';
+SELECT id, label, amount FROM public.events ORDER BY id;
+UPDATE public.events SET label = 'idle' WHERE id = 99;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ id |  label  | amount
+----+---------+--------
+  1 | relogin |  99.00
+  2 | logout  |  20.00
+  3 | login   |  31.25
+  4 | signup  |
+  5 | signup  |
+  6 | buy     |   5.00
+(6 rows)
+
+ Count
+-------
+     0
+(1 row)
+
+UPDATE 0
+ id |  label  | amount
+----+---------+--------
+  1 | relogin |  99.00
+  2 | logout  |  20.00
+  3 | login   |  31.25
+  4 | signup  |
+  5 | signup  |
+  6 | buy     |   5.00
+(6 rows)
+```
+
+- The first `UPDATE` matches one row: row 3, labelled `login`, gains 1 in `amount` and becomes `31.25`; row 1 is now labelled `relogin` and is skipped.
+- The second statement `WHERE id = 99` matches nothing and prints `UPDATE 0`; the table stays as it was.
+- The right-hand side of `SET` can use column references and arithmetic; without `WHERE` the update covers the whole table, so run a matching `SELECT` first to confirm the range.
+- Arithmetic on floating-point columns carries precision differences; use `DECIMAL` or round first when a stable decimal result matters.
+
+## Deleting rows
+
+`DELETE ... WHERE` removes rows by predicate; the `Count` table and `DELETE N` tag report deleted rows. An `IN` list works like an equality comparison; no match returns `DELETE 0`:
+
+```sql
+DELETE FROM public.events WHERE id IN (2, 3, 6);
+SELECT id, label, amount FROM public.events ORDER BY id;
+DELETE FROM public.events WHERE label = 'none';
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+ Count
+-------
+     3
+(1 row)
+
+DELETE 3
+ id |  label  | amount
+----+---------+--------
+  1 | relogin |  99.00
+  4 | signup  |
+  5 | signup  |
+(3 rows)
+
+ Count
+-------
+     0
+(1 row)
+
+DELETE 0
+ rows
+------
+    3
+(1 row)
+```
+
+- The first delete matches 3 rows (ids 2, 3 and 6); `DELETE 3` agrees with the `Count` table.
+- The second `WHERE label = 'none'` matches nothing and returns `DELETE 0`; `SELECT count(*)` is still 3.
+- Deleting writes delete marks rather than rewriting data files; `VACUUM` reclaims space, and rows do not come back through `RESTORE`.
+- To empty a whole table use `TRUNCATE`; to drop the object itself use `DROP TABLE` — different semantics, see [Storage and lifecycle](/en/administration/storage-and-lifecycle/).
+
+## Merging data with MERGE INTO
+
+`MERGE INTO` matches a source set against the target table by the `ON` condition: matched rows run `WHEN MATCHED`, unmatched rows run `WHEN NOT MATCHED`. The example updates `id = 1` to `login-merged` and inserts a new `id = 7`:
+
+```sql
+MERGE INTO public.events AS t
+USING (VALUES (1, 'login-merged', 11.00), (7, 'signup', 40.00)) AS s(id, label, amount)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, amount = s.amount
+WHEN NOT MATCHED THEN INSERT (id, label, amount) VALUES (s.id, s.label, s.amount);
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+ id |    label     | amount
+----+--------------+--------
+  1 | login-merged |  11.00
+  4 | signup       |
+  5 | signup       |
+  7 | signup       |  40.00
+(4 rows)
+```
+
+- The source set `(VALUES ...) AS s(id, label, amount)` carries a matched row (id=1) and an unmatched row (id=7); one update plus one insert give `Count` 2.
+- When the source set matches the same target row more than once, the last source row wins without an error; keep one source row per match key when the result must be deterministic.
+- With only `WHEN MATCHED`, unmatched rows are not inserted; with only `WHEN NOT MATCHED`, only inserts happen; branches are evaluated in order.
+
+## Emptying a table with TRUNCATE
+
+`TRUNCATE` empties the table data, keeps the table structure, and returns the `TRUNCATE TABLE` command tag:
+
+```sql
+TRUNCATE TABLE public.events;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+TRUNCATE TABLE
+ rows
+------
+    0
+(1 row)
+```
+
+- `TRUNCATE` is a metadata operation that writes delete marks directly and is faster than row-by-row `DELETE`; `SELECT count(*)` is 0 afterwards.
+- The table accepts writes again immediately after truncation, with the same structure.
+- `TRUNCATE` participates in transactions: a clear inside an explicit transaction is undone by `ROLLBACK`, and the in-transaction query reads the 0 rows after the clear; options such as `RESTART IDENTITY` return `42601` (syntax error) in the current version, see "Limits and errors".
+
+`TRUNCATE` inside an explicit transaction rolls back; the example rebuilds two rows, clears the table inside a transaction, rolls back and checks the row count:
+
+```sql
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT NOT NULL, label VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES (1, 'login', 10.50), (2, 'logout', 20.00);
+BEGIN;
+TRUNCATE TABLE public.events;
+SELECT count(*) AS rows FROM public.events;
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+BEGIN
+TRUNCATE TABLE
+ rows
+------
+    0
+(1 row)
+
+ROLLBACK
+ rows
+------
+    2
+(1 row)
+```
+
+- After `TRUNCATE` inside the transaction the query returns 0 rows: the writing session reads its own uncommitted change inside the transaction.
+- `ROLLBACK` undoes the clear and both rows are back; to make the clear stick, `COMMIT` inside the transaction or run `TRUNCATE` under autocommit.
+
+## Inserting from a query
+
+`INSERT INTO ... SELECT` takes the query result as the row source; the column list maps positions, and columns can be left out:
+
+```sql
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+CREATE OR REPLACE TABLE public.labels (id BIGINT, new_label VARCHAR);
+INSERT INTO public.labels VALUES (2, 'beta'), (3, 'gamma');
+INSERT INTO public.events (id, label) SELECT id + 100, new_label FROM public.labels;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id  | label | amount
+-----+-------+--------
+ 102 | beta  |
+ 103 | gamma |
+(2 rows)
+```
+
+- `SELECT id + 100, new_label` writes into the column list `(id, label)`; `amount` is empty.
+- The 2 rows reported by `INSERT 0 2` come from the 2 rows of the source table; source column names need not match the target table, mapping is positional.
+- When the source column count differs from the target column count, the statement returns `42804` (datatype mismatch); an explicit column list is safer.
+
+## Limits and errors
+
+Each statement in the block below names its trigger; error lines keep only `ERROR:  <SQLSTATE>`. The block runs in one statement sequence and queries `events` at the end to confirm failed statements left no side effects:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+UPDATE public.events SET label = 'x' WHERE id = 101 RETURNING id;
+-- ERROR: 0A000
+DELETE FROM public.events WHERE id = 101 RETURNING id;
+-- ERROR: 0A000
+UPDATE public.events AS t SET label = s.new_label FROM public.labels AS s WHERE t.id = s.id;
+-- ERROR: 58030
+DELETE FROM public.events USING public.labels AS s WHERE public.events.id = s.id;
+-- ERROR: 0A000
+UPDATE public.events SET label = 'x' WHERE id IN (SELECT id FROM public.labels);
+-- ERROR: 58030
+INSERT INTO public.events VALUES (NULL, 'bad', 1.00);
+-- ERROR: 22P02
+INSERT INTO public.events VALUES ('not-a-number', 'bad', 1.00);
+-- ERROR: 42601
+TRUNCATE TABLE public.events RESTART IDENTITY;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  58030
+ERROR:  0A000
+ERROR:  58030
+ERROR:  22P02
+ERROR:  42601
+ id  | label | amount
+-----+-------+--------
+ 102 | beta  |
+ 103 | gamma |
+(2 rows)
+```
+
+| Form | SQLSTATE | Trigger | Handling |
+| --- | --- | --- | --- |
+| `UPDATE ... RETURNING` | `0A000` | The current version does not support `RETURNING` on `UPDATE` | Query the affected rows first, then update |
+| `DELETE ... RETURNING` | `0A000` | The current version does not support `RETURNING` on `DELETE` | Query then delete, or use `MERGE ... RETURNING` |
+| `UPDATE ... FROM` | `0A000` | The current version does not support `FROM` on `UPDATE` | Fetch the target values first, then write `SET` constants or subquery results |
+| `DELETE ... USING` | `58030` | The current version does not support `USING` on `DELETE` | Query the target keys first, then delete with `WHERE id IN (...)` |
+| `UPDATE ... WHERE ... IN (SELECT ...)` | `0A000` | A subquery inside a write predicate | Run `SELECT` for the keys first, then write a constant `WHERE id IN (...)` list |
+| `INSERT` of `NULL` into a `NOT NULL` column | `58030` | The column is declared `NOT NULL` and receives `NULL` | Fix the data or omit the column |
+| `INSERT` type mismatch | `22P02` | Text cannot be parsed into the target type | Validate the input format or `CAST` explicitly |
+| `TRUNCATE ... RESTART IDENTITY` | `42601` | The current version does not support the option | Drop the option and run a plain `TRUNCATE` |
+
+- Failed statements leave the table unchanged: `events` still holds only the 102 and 103 rows written from `labels`.
+- Constraint SQLSTATE values follow measurement: `NOT NULL` is `58030`, not `23502`; every SQLSTATE in the table comes from this round's run.
+- When a subquery predicate cannot be used in a write, query the key values first and build an `IN (...)` list — the general substitute in the current version.
+
+## Transaction boundaries
+
+### Commit and rollback of a single write
+
+An `UPDATE` inside an explicit transaction is undone by `ROLLBACK`; inside the transaction the same connection reads its own uncommitted value, while other sessions cannot see it:
+
+```sql
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES (1, 'login', 10.50), (2, 'logout', 20.00), (3, 'login', 30.25);
+BEGIN;
+UPDATE public.events SET amount = 99.00 WHERE id = 1;
+SELECT id, amount FROM public.events ORDER BY id;
+ROLLBACK;
+SELECT id, amount FROM public.events ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ id | amount
+----+--------
+  1 |  99.00
+  2 |  20.00
+  3 |  30.25
+(3 rows)
+
+ROLLBACK
+ id | amount
+----+--------
+  1 |  10.50
+  2 |  20.00
+  3 |  30.25
+(3 rows)
+```
+
+- The `SELECT` inside the transaction reads the new `99.00`: the writing session reads its own uncommitted change inside the transaction; after `ROLLBACK` the amount returns to `10.50`.
+- With one write statement per transaction, `COMMIT` and `ROLLBACK` are predictable.
+
+### One write to each of two tables
+
+One statement per table inside the same transaction both commit, and both tables commit together:
+
+```sql
+DROP TABLE IF EXISTS public.audit;
+PURGE TABLE IF EXISTS public.audit;
+CREATE OR REPLACE TABLE public.audit (id BIGINT, note VARCHAR);
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES (1, 'login', 10.50), (2, 'logout', 20.00);
+BEGIN;
+UPDATE public.events SET amount = amount + 1 WHERE id = 1;
+INSERT INTO public.audit VALUES (1, 'bumped');
+COMMIT;
+SELECT id, amount FROM public.events ORDER BY id;
+SELECT id, note FROM public.audit ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id | amount
+----+--------
+  1 |  11.50
+  2 |  20.00
+(2 rows)
+
+ id |  note
+----+--------
+  1 | bumped
+(1 row)
+```
+
+- The `events` update and the `audit` insert are both visible after the same `COMMIT`.
+- Both tables written in the same transaction commit or roll back together: after commit both are visible, and when one statement fails both roll back; see [Transactions and write semantics](/en/sql-language/guides/transactions/).
+
+### Two write statements on the same table
+
+With two `UPDATE`s on the same table in one transaction, both statements take effect and `COMMIT` succeeds:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b'), (3, 'c');
+BEGIN;
+UPDATE public.events SET label = 'x' WHERE id = 1;
+UPDATE public.events SET label = 'y' WHERE id = 2;
+COMMIT;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+ id | label
+----+-------
+  1 | x
+  2 | y
+  3 | c
+(3 rows)
+```
+
+- Both `UPDATE` statements take effect; the read-back shows `1 | x`, `2 | y` and `3 | c`.
+- One transaction may write the same table several times and span several tables; any failing statement rolls the whole transaction back, so rerun the whole transaction.
+
+## Checking after writes
+
+- Check row counts with `SELECT count(*)`; check concrete rows with an `ORDER BY`.
+- Check version and space: `pg_catalog.pg_relations.dataset_version` advances with `UPDATE`/`DELETE`/`OPTIMIZE`; a plain appending `INSERT` stays in the current version. Read space with `pg_relation_size`, `pg_total_relation_size` and `pg_reclaimable_bytes`.
+- To reclaim old versions and delete marks after writes, run `OPTIMIZE` → `VACUUM` → `ANALYZE TABLE` in that order under autocommit, see [Maintenance](/en/administration/maintenance/).
+- Scripted writes pin `USE analytics`, carry an explicit `WHERE` per statement, and record the `Count` and command-tag row counts.
+
+## Related
+
+- [DML overview](/en/sql-language/dml/): statement ordering and known differences.
+- [INSERT](/en/sql-language/dml/insert/), [UPDATE](/en/sql-language/dml/update/), [DELETE](/en/sql-language/dml/delete/), [MERGE INTO](/en/sql-language/dml/merge-into/), [TRUNCATE](/en/sql-language/dml/truncate/).
+- [Constraints complete guide](/en/sql-language/guides/constraints/): primary key, unique, not-null and strict unique mode.
+- [Transactions and write semantics](/en/sql-language/guides/transactions/): transaction boundaries, failure recovery and concurrent conflicts.
+- [Tables, writes and queries complete guide](/en/sql-language/guides/tables-and-queries/): the end-to-end walk of tables, writes and queries.
+- [Modifying data](/en/tutorial/updates/): the shortest path for update and delete drills.

@@ -1,0 +1,142 @@
+#pragma once
+
+#include "duckdb.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/query_result.hpp"
+#include "physical_ai_extension.hpp"
+
+#include <filesystem>
+#include <memory>
+#include <string>
+
+#include "catch.hpp"
+#include "test_support/test_helpers.hpp"
+
+#ifndef HYLEON_TEST_SOURCE_DIR
+#error "HYLEON_TEST_SOURCE_DIR is provided by hyleon_add_cxx_test"
+#endif
+
+namespace hyleon::testing {
+
+inline void RequireNoError(duckdb::BaseQueryResult& result, const std::string& what) {
+  if (result.HasError()) {
+    FAIL(what << ": " << result.GetError());
+  }
+}
+
+inline void Execute(duckdb::Connection& connection, const std::string& sql) {
+  auto result = connection.Query(sql);
+  RequireNoError(*result, "statement failed: " + sql);
+}
+
+inline std::string SourceDataset(const std::string& relative_path) {
+  return (std::filesystem::path(HYLEON_TEST_SOURCE_DIR) / relative_path).string();
+}
+
+inline std::string LanceTestData(const std::string& name) {
+  return SourceDataset("src/physical_ai/lance/test/data/" + name);
+}
+
+class PlanFixture {
+public:
+  explicit PlanFixture(const std::string& case_name)
+      : directory(std::filesystem::temp_directory_path() / "hyleon_plan_assertions" / case_name) {
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    engine = std::make_unique<Engine>(std::string());
+    Execute(Db(), "LOAD json");
+  }
+
+  duckdb::Connection& Db() {
+    return engine->Db();
+  }
+
+  duckdb::DuckDB& Database() {
+    return engine->Database();
+  }
+
+  [[nodiscard]] std::string Path(const std::string& file_name) const {
+    return (directory / file_name).string();
+  }
+
+  [[nodiscard]] std::string Quoted(const std::string& file_name) const {
+    return SqlLiteral(Path(file_name));
+  }
+
+  [[nodiscard]] static std::string LanceWriteOptions(const std::string& mode,
+                                                     bool normalize_vectors = true) {
+    std::string options = " (FORMAT lance, mode '" + mode + "'";
+    if (!normalize_vectors) {
+      options += ", normalize_vectors false";
+    }
+    options += ")";
+    return options;
+  }
+
+  [[nodiscard]] std::string CopyToLance(const std::string& target, const std::string& mode,
+                                        bool normalize_vectors = true) const {
+    return "COPY (SELECT * FROM " + target + ") TO " + Quoted(target) +
+           LanceWriteOptions(mode, normalize_vectors);
+  }
+
+  [[nodiscard]] std::string Directory() const {
+    return directory.string();
+  }
+
+  [[nodiscard]] duckdb::Connection PeerConnection() const {
+    duckdb::Connection peer(*engine->Db().context->db);
+    Execute(peer, "SET active_grammar_extensions = ['physical_ai']");
+    return peer;
+  }
+
+  void CreateRegistryDatabase(const std::string& database_name) {
+    Execute(Db(), "SET hyleon_metadata_backend = 'duckdb'");
+    Execute(Db(), "SET hyleon_metadata_path = " + Quoted("metadata.duckdb"));
+    Execute(Db(), "SET active_grammar_extensions = ['physical_ai']");
+    Execute(Db(), "CREATE DATABASE " + database_name + " LOCATION " + Quoted("lake"));
+  }
+
+  void CreateCatalog(const std::string& database_name, const std::string& create_table_sql) {
+    CreateRegistryDatabase(database_name);
+    Execute(Db(), create_table_sql);
+  }
+
+  void Reopen(const std::string& engine_file = std::string(),
+              duckdb::AccessMode access_mode = duckdb::AccessMode::AUTOMATIC) {
+    engine = std::make_unique<Engine>(engine_file, access_mode);
+    Execute(Db(), "LOAD json");
+  }
+
+private:
+  class Engine {
+  public:
+    explicit Engine(const std::string& engine_file,
+                    duckdb::AccessMode access_mode = duckdb::AccessMode::AUTOMATIC) {
+      config.options.access_mode = access_mode;
+      database = std::make_unique<duckdb::DuckDB>(
+          engine_file.empty() ? nullptr : engine_file.c_str(), &config);
+      database->LoadStaticExtension<duckdb::PhysicalAiExtension>();
+      connection = std::make_unique<duckdb::Connection>(*database);
+      Execute(*connection, "SET active_grammar_extensions = ['physical_ai']");
+    }
+
+    duckdb::DuckDB& Database() {
+      return *database;
+    }
+
+    duckdb::Connection& Db() {
+      return *connection;
+    }
+
+  private:
+    duckdb::DBConfig config;
+    std::unique_ptr<duckdb::DuckDB> database;
+    std::unique_ptr<duckdb::Connection> connection;
+  };
+
+  std::filesystem::path directory;
+  std::unique_ptr<Engine> engine;
+};
+
+}

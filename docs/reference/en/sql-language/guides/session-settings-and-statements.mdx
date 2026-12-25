@@ -1,0 +1,1494 @@
+---
+title: "Session settings and statement execution: complete guide"
+description: "Measured behavior of SET, RESET, SHOW, USE, explicit transactions, PREPARE/EXECUTE/DEALLOCATE, scope and rollback, DISCARD, pg_settings, error branches and a go-live checklist."
+sidebar:
+  order: 21
+---
+
+## Scope
+
+This page covers the session state of a connection end to end: how to read settings, how to change session-level and global settings, how scope interacts with transaction rollback, how to switch catalog and schema, how to use explicit transactions and prepared statements, and how `DISCARD ALL` and `pg_settings` fit in. For the syntax, parameters and full error list of each statement, see its statement page:
+
+- [SET](/en/sql-language/other-statements/set/) and [RESET](/en/sql-language/other-statements/reset/)
+- [USE](/en/sql-language/other-statements/use/) and [SHOW statements](/en/sql-language/other-statements/show-shortcuts/)
+- [BEGIN / COMMIT / ROLLBACK](/en/sql-language/other-statements/transaction/)
+- [PREPARE](/en/sql-language/other-statements/prepare/), [EXECUTE](/en/sql-language/other-statements/execute/), [DEALLOCATE](/en/sql-language/other-statements/deallocate/)
+
+For transaction semantics and failure handling see [Transactions and write semantics](/en/sql-language/guides/transactions/) and [Transactions and rollback](/en/tutorial/transactions/); for resetting state when a pool reuses a connection see [Connection pooling](/en/clients/connection-pooling/); for the complete names, types and defaults of these settings see the [Configuration index](/en/appendixes/config-index/), and for deployment-level configuration see the [Configuration reference](/en/administration/configuration/).
+
+The examples run in the `analytics` database; output is captured with `psql -X -P pager=off` and trailing spaces are stripped. Values that depend on the deployment (time zone, threads, memory, `search_path`, `hyleon_*` settings) are shown for this example instance; check the configuration index after moving to another deployment.
+
+First create the database and the `public.events` table with two rows; every later block on this page builds on it:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+## 1. Layers of session settings
+
+How far a `SET` reaches is decided by the setting's own scope, not by how the statement is written. Check the scope column in the [configuration index](/en/appendixes/config-index/) before deciding how to change a setting:
+
+| Layer | Examples | Read | Change | After disconnect |
+| --- | --- | --- | --- | --- |
+| Session | `TimeZone`, `search_path`, `application_name` | `SHOW <name>`, `current_setting('name')` | `SET <name> = <value>`, `RESET <name>` | back to default |
+| Global | `default_null_order`, `threads`, `memory_limit` | same | `SET <name> = <value>` applies to new sessions | kept until the next `SET` or an instance restart |
+| Deployment read-only | `hyleon_metadata_path`, `active_grammar_extensions` | same | edit the config file and restart | unchanged |
+| Session variable | names defined by `SET VARIABLE` | `getvariable('<name>')` | `SET VARIABLE <name> = <value>` | back to default |
+
+- A session-level setting affects only the current connection: later queries on the same connection see the new value, other connections do not.
+- A global-level `SET` takes effect for all new sessions immediately; it is visible in the current connection too, but `RESET` only restores the current connection, not the other connections that already see the new value.
+- A deployment read-only setting returns `55P02` on both `SET` and `RESET`; edit the config file and restart to change it.
+- A session variable is not a setting: `current_setting('my_var')` does not find it, use `getvariable('my_var')`.
+
+`pg_settings` gives the type and current source of each setting; `source` stays `default` in the current implementation, even after a session `SET`:
+
+```sql
+SELECT name, setting, source
+FROM pg_catalog.pg_settings
+WHERE name IN ('TimeZone', 'search_path', 'threads', 'default_null_order', 'memory_limit', 'access_mode')
+ORDER BY name;
+```
+
+```text
+        name        |     setting      | source
+--------------------+------------------+---------
+ TimeZone           | UTC              | default
+ access_mode        | automatic        | default
+ default_null_order | NULLS_LAST       | default
+ memory_limit       | 38.3 GiB         | default
+ search_path        | analytics.public | default
+ threads            | 24               | default
+(6 rows)
+```
+
+`SHOW` reads one setting, `current_setting()` reads it inside an expression; both return the same value for the same setting:
+
+```sql
+SHOW TimeZone;
+SHOW search_path;
+SELECT current_setting('TimeZone') AS tz, current_setting('search_path') AS sp;
+```
+
+```text
+ TimeZone
+----------
+ UTC
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ tz  |        sp
+-----+------------------
+ UTC | analytics.public
+(1 row)
+```
+
+- `SHOW <name>` returns a one-row result set whose column name is the setting name; `SHOW ALL` lists the 17 parameters observable at session level (see [Connection pooling](/en/clients/connection-pooling/)).
+- `current_setting('<name>')` returns text, so it can be used in expressions and aggregates; an unknown setting name returns `42704`.
+- Setting names are case-insensitive: `SHOW TimeZone` and `SHOW timezone` are the same setting.
+
+**Reading the setting classes.** In the measured run the `context` column of `pg_settings` shows `default` for every row, so it cannot tell you the scope; use the scope column of the [configuration index](/en/appendixes/config-index/) instead. `SHOW` covers only the parameters observable at session level, while `pg_settings` also lists read-only deployment settings:
+
+```sql
+SELECT name, setting
+FROM pg_catalog.pg_settings
+WHERE name IN ('hyleon_default_catalog', 'hyleon_default_storage_location',
+               'hyleon_dynamic_library_path', 'hyleon_strict_unique')
+ORDER BY name;
+```
+
+```text
+              name              |          setting
+--------------------------------+----------------------------
+ hyleon_default_catalog          | hyleon
+ hyleon_default_storage_location | /tmp/hyleon-example/lake
+ hyleon_dynamic_library_path     | /tmp/hyleon-example/library
+ hyleon_strict_unique            | false
+(4 rows)
+```
+
+- `hyleon_default_catalog`, `hyleon_default_storage_location` and `hyleon_dynamic_library_path` are written from deployment config at startup; path values vary by instance and deployment, and the measured run is shown here as an example.
+- `hyleon_metadata_path`, `hyleon_metadata_dsn` and `hyleon_metadata_backend` are deployment read-only settings as well; `SET` returns `55P02`.
+- Do not hard-code deployment values in scripts: read first, then decide; to pin a value for a session, `SET` a session-level setting explicitly.
+
+## 2. Changing session settings
+
+`SET <name> = <value>` changes a setting for the current connection, `RESET <name>` restores its default. With the session-level setting `TimeZone`:
+
+```sql
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- `timezone` is an alias of `TimeZone`; `SET TIME ZONE 'Asia/Shanghai'` and `SET timezone = 'Asia/Shanghai'` have the same effect.
+- `SET` affects the current connection only; reconnecting goes back to the `session.timezone` value from config.
+- `RESET timezone` restores the startup value; `RESET ALL` resets only the protocol-level session settings, so reset engine settings one by one (see the [SQL Settings Complete Guide](/en/sql-language/guides/sql-settings/)).
+- Quote values as strings as usual; a wrong value type returns `22P02`, a value outside the allowed range returns `22023`.
+
+**Standard time zone forms.** `SHOW TIME ZONE` and `RESET TIME ZONE` are the standard SQL spellings, matching `SHOW TimeZone` and `RESET TimeZone`; `RESET TIME ZONE` prints the `RESET` command tag:
+
+```sql
+\set VERBOSITY sqlstate
+SET TIME ZONE 'Asia/Shanghai';
+SHOW TIME ZONE;
+RESET TIME ZONE;
+SHOW TimeZone;
+```
+
+```text
+SET
+   TimeZone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ TimeZone
+----------
+ UTC
+(1 row)
+```
+
+- `SET TIME ZONE` also accepts `SET SESSION TIME ZONE '<zone>'` and a double-quoted zone name `SET TIME ZONE "Asia/Shanghai"`; `SET TIME ZONE TO 'UTC'` is invalid and returns `42601`.
+- A zone name missing from the system time zone database returns `22023` and leaves the value unchanged; the result column is always `TimeZone`, as with `SHOW TimeZone`.
+
+**The `ALL` forms take no trailing words.** `SHOW ALL`, `RESET ALL` and `DISCARD ALL` must end at `ALL`; a trailing word or symbol returns `42601`, runs nothing and leaves session settings unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+SET application_name = 'doc-all-words';
+-- ERROR: 42601
+SHOW ALL garbage;
+-- ERROR: 42601
+RESET ALL garbage;
+-- ERROR: 42601
+DISCARD ALL garbage;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+`application_name` is still `doc-all-words`; the errors do not affect the bare `SHOW ALL`, `RESET ALL` and `DISCARD ALL` forms afterwards.
+
+A single `SET` assigns one value; writing two assignments returns `42601`, so issue several `SET` statements to change several settings:
+
+```sql
+SET application_name = 'doc-settings';
+SET timezone = 'Asia/Shanghai';
+SHOW application_name;
+SHOW timezone;
+RESET application_name;
+RESET timezone;
+```
+
+```text
+SET
+SET
+ application_name
+------------------
+ doc-settings
+(1 row)
+
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+RESET
+```
+
+```sql
+-- ERROR: 42601
+SET application_name = 'doc-settings', timezone = 'Asia/Shanghai';
+```
+
+```text
+ERROR:  42601
+```
+
+- One `SET` takes one setting name and one value; write multiple assignments as separate statements (`SET a = 1, b = 2` fails to parse with `42601`).
+- `application_name` is a session-level setting and one of the states most often left behind by a pooled connection, see [Connection pooling](/en/clients/connection-pooling/).
+- `timezone` is also a session-level setting; the statements run in order and do not affect each other.
+- Use `RESET` or `RESET ALL` afterwards to restore them.
+
+**Saving session variables with SET VARIABLE.** `SET VARIABLE` defines a session variable read with `getvariable()`; it does not appear in `pg_settings` and cannot be read with `current_setting()`:
+
+```sql
+SET VARIABLE my_var = 'hello';
+SELECT getvariable('my_var') AS v;
+```
+
+```text
+SET
+   v
+-------
+ hello
+(1 row)
+```
+
+```sql
+-- ERROR: 42704
+SELECT current_setting('my_var') AS v;
+```
+
+```text
+ERROR:  42704
+```
+
+- A session variable lives in the current connection only; `RESET ALL` does not remove it, define it again if needed.
+- Session variables are text; cast them in SQL when you need a number or boolean.
+
+**Switching schema and catalog.** `USE <catalog>` switches the current catalog and prints the `SET` command tag; `search_path` becomes `<catalog>.public`. `SET SCHEMA` and `SET search_path` accept only a schema that exists in the current catalog; a missing schema returns `42P01`:
+
+```sql
+USE analytics;
+SHOW search_path;
+SELECT current_schema();
+SET SCHEMA 'public';
+SHOW search_path;
+```
+
+```text
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ current_schema()
+------------------
+ public
+(1 row)
+
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+```
+
+- `USE` accepts only an existing catalog; an unknown database returns `42P01`, and `system` cannot be selected.
+- `SET search_path = '<schema>'` rewrites the value to `<current catalog>.<schema>`; a plain schema name works, and the fully qualified `<catalog>.<schema>` form resolves to the same value.
+- `search_path` holds a single schema; a comma-separated list such as `'public, reporting'` returns `42P01`.
+- After `RESET search_path` the value becomes an empty string, so unqualified table names no longer resolve through a default schema; set `SET SCHEMA 'public'` or run `USE <catalog>` when you need one.
+- After switching catalog or schema, unqualified table names resolve through the new `search_path`; use fully qualified names for cross-catalog queries.
+
+`SET search_path` pointing at a missing schema is rejected and keeps the old value:
+
+```sql
+-- ERROR: 42P01
+SET search_path = 'no_such_schema';
+SHOW search_path;
+```
+
+```text
+ERROR:  42P01
+   search_path
+------------------
+ analytics.public
+(1 row)
+```
+
+- `SET SCHEMA` is shorthand for `SET search_path`; both require the schema to exist.
+- When a session-level setting fails, the previous value stays; there is no half-applied state.
+
+**Global settings and RESET.** `default_null_order` has scope `global`: after `SET`, new sessions see the new value immediately. In the current connection `RESET` restores only the current connection; the value seen by other connections and by new connections follows the latest `SET`. The example sets it back to the default at the end:
+
+```sql
+SHOW default_null_order;
+SET default_null_order = 'NULLS_FIRST';
+SHOW default_null_order;
+RESET default_null_order;
+SHOW default_null_order;
+SET default_null_order = 'NULLS_LAST';
+SHOW default_null_order;
+```
+
+```text
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+SET
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+RESET
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+SET
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+```
+
+- After the first `RESET` the current connection is back to `NULLS_LAST`, but other connections and new connections still see `NULLS_FIRST`, because `SET` changed the global value.
+- The final `SET default_null_order = 'NULLS_LAST'` puts the global value back to its default, so the example leaves no instance-level side effect.
+- Before changing a global setting, check the range: it changes the behavior of every new connection in the instance, for example `default_null_order` changes every ordering that does not spell out `NULLS FIRST/LAST`.
+
+**SET LOCAL and transactions.** `SET LOCAL` is valid only inside an explicit transaction: outside one it prints a `01000` warning and has no effect; inside one its effect is undone by `ROLLBACK`:
+
+```sql
+SET LOCAL timezone = 'Asia/Shanghai';
+SHOW timezone;
+BEGIN;
+SET LOCAL timezone = 'Asia/Shanghai';
+SHOW timezone;
+ROLLBACK;
+SHOW timezone;
+```
+
+```text
+WARNING:  01000
+SET
+ timezone
+----------
+ UTC
+(1 row)
+
+BEGIN
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+ROLLBACK
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- Outside a transaction `SET LOCAL` emits `WARNING:  01000` and the setting does not change; do not use it in place of `SET`.
+- Inside a transaction `SET LOCAL` lasts for the current transaction only and reverts after `COMMIT` or `ROLLBACK`.
+- A plain `SET` of a session-level setting such as `timezone` also reverts on `ROLLBACK` (see the next section).
+- A global-level setting such as `default_null_order` accepts `SET LOCAL` too: the effect stays inside this session's transaction, returns to the session-layer value after `ROLLBACK` or `COMMIT`, never writes the global value and never affects other sessions. Global-only settings (`threads`, `memory_limit`) have no session layer; `SET LOCAL` on them returns `42P01` and puts the transaction into failed state. See [SET LOCAL scope, measured](/en/sql-language/guides/transaction-scoped-session-settings/) for the measurements.
+- A plain `SET` of a global-level setting inside a transaction does not revert on `ROLLBACK`; it has already taken effect for new sessions. Use `SET LOCAL` when the change should be temporary.
+
+## 3. Settings rollback inside a transaction
+
+For a session-level setting such as `timezone`, a `SET` inside an explicit transaction goes back to the pre-transaction value on `ROLLBACK`; the global setting `default_null_order` does not. Put both in one transaction to compare:
+
+```sql
+BEGIN;
+SET timezone = 'Asia/Shanghai';
+SET default_null_order = 'NULLS_FIRST';
+SHOW timezone;
+SHOW default_null_order;
+ROLLBACK;
+SHOW timezone;
+SHOW default_null_order;
+SET default_null_order = 'NULLS_LAST';
+```
+
+```text
+BEGIN
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+ROLLBACK
+ timezone
+----------
+ UTC
+(1 row)
+
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+SET
+```
+
+- A change to a session-level setting belongs to the transaction and reverts on rollback.
+- A change to a global setting is visible to all new sessions immediately and does not revert on `ROLLBACK`; to undo it, `SET` the original value (the last line of the example does exactly that).
+- When unsure about the scope, check the configuration index before putting a `SET` inside a transaction.
+
+The connection protocol's read-only default `default_transaction_read_only` is also a session-level setting, so changing it inside a transaction reverts on `ROLLBACK` as well:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_transaction_read_only = on;
+SHOW default_transaction_read_only;
+ROLLBACK;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+BEGIN
+SET
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+ROLLBACK
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+- `SET default_transaction_read_only = on` inside a transaction only changes the default access mode of *later* transactions; whether the current transaction is read-only was fixed at `BEGIN`.
+- `ROLLBACK` restores the pre-transaction value, not a fixed `off`: when the value was `on` before the transaction, it is still `on` after rollback.
+- For the full in-transaction rollback walkthrough (`SET LOCAL`, `COMMIT`, `RESET`, failed transactions), see section 4.4 of [Read-only mode, read-only sessions and read-only boundaries guide](/en/sql-language/guides/read-only-operations/).
+
+Once a statement fails inside a transaction, every later statement in it returns `25P02`, including `SELECT`; `ROLLBACK` and retry the whole transaction:
+
+```sql
+BEGIN;
+INSERT INTO public.events VALUES (3, 'signup');
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+-- ERROR: 25P02
+INSERT INTO public.events VALUES (4, 'signup');
+ROLLBACK;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- After the first failing statement the transaction is in a failed state: every later statement returns `25P02`, and nothing written before `ROLLBACK` is visible.
+- `ROLLBACK` returns the session to autocommit and statements run again; the final query confirms row 3 was not stored either.
+- Write the `-- ERROR:` marker above the statement that triggers it; output follows the actual execution order.
+
+**Changing the same setting more than once in a transaction.** In one transaction, a session-level setting can be changed several times; every `SHOW` in between reads the latest value. `COMMIT` keeps the last value, while `ROLLBACK` always returns to the value from before the transaction, no matter how many times it changed. Below the transaction sets the time zone to `Asia/Shanghai`, then to `Asia/Tokyo`, and rolls back:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW timezone;
+BEGIN;
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+SET timezone = 'Asia/Tokyo';
+SHOW timezone;
+ROLLBACK;
+SHOW timezone;
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+
+BEGIN
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+SET
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+ROLLBACK
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- Both `SET` statements take effect immediately inside the transaction; there is no commit point between them, and `ROLLBACK` undoes the whole transaction, not the last `SET`.
+- Rollback restores the value from before the transaction began, not the default: if the session was already at `Asia/Tokyo`, it is still `Asia/Tokyo` after rollback.
+- Use a plain `SET` when the change should survive commit; use `SET LOCAL` for a value that lives only in the current transaction (next block).
+
+Set the session time zone to `Asia/Tokyo` first, then change it to `Asia/Shanghai` inside a transaction and roll back; after rollback it is still `Asia/Tokyo`, not the startup value `UTC`:
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Tokyo';
+SHOW timezone;
+BEGIN;
+SET timezone = 'Asia/Shanghai';
+ROLLBACK;
+SHOW timezone;
+RESET timezone;
+```
+
+```text
+SET
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+BEGIN
+SET
+ROLLBACK
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+RESET
+```
+
+- A session value changed before the transaction is not lost on rollback; rollback only undoes the `SET` inside the transaction.
+- The final `RESET timezone` restores the session time zone to the startup value `UTC` without relying on the transaction.
+
+`SET LOCAL` affects only the current transaction and can be mixed with a plain `SET`: the `SET LOCAL` value ends at `COMMIT`, while the plain `SET` value survives it. With the session time zone at `UTC`, the transaction does `SET LOCAL` first and a plain `SET` second; after commit only the plain `SET` value remains:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW timezone;
+BEGIN;
+SET LOCAL timezone = 'Asia/Shanghai';
+SHOW timezone;
+SET timezone = 'Asia/Tokyo';
+SHOW timezone;
+COMMIT;
+SHOW timezone;
+RESET timezone;
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+
+BEGIN
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+SET
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+COMMIT
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+RESET
+```
+
+- Inside the transaction both `SET LOCAL` and plain `SET` take effect immediately; `SHOW` reads the value written last.
+- After `COMMIT` the `SET LOCAL` value is gone and only the plain `SET` value `Asia/Tokyo` remains; the final `RESET` restores the startup value.
+- Doing plain `SET` first and `SET LOCAL` second in one transaction leaves only the `SET` value after commit, and `ROLLBACK` reverts both to the pre-transaction value.
+
+**Transactions and `search_path`.** First create a `scratch` schema in `analytics` to switch to:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS scratch;
+```
+
+```text
+SET
+CREATE SCHEMA
+```
+
+`search_path` is an engine setting; a `SET search_path` inside a transaction reverts to the pre-transaction value on `ROLLBACK` and survives `COMMIT`. Show the current `search_path`, switch to `analytics.scratch` inside a transaction, and look again after rollback:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW search_path;
+BEGIN;
+SET search_path = 'analytics.scratch';
+SHOW search_path;
+ROLLBACK;
+SHOW search_path;
+```
+
+```text
+ search_path
+--------------
+ hyleon.public
+(1 row)
+
+BEGIN
+SET
+    search_path
+-------------------
+ analytics.scratch
+(1 row)
+
+ROLLBACK
+ search_path
+--------------
+ hyleon.public
+(1 row)
+```
+
+- Inside the transaction `SHOW search_path` shows the completed `analytics.scratch`; after `ROLLBACK` it is back to the pre-transaction `hyleon.public`.
+- `SET SCHEMA '<schema>'` is shorthand for `SET search_path`; in a transaction it also reverts on `ROLLBACK` and survives `COMMIT`.
+
+A `SET search_path` inside a transaction is kept only after commit; below the transaction switches to `analytics.scratch` and commits, and `SHOW` still reads `analytics.scratch`:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET search_path = 'analytics.scratch';
+SHOW search_path;
+COMMIT;
+SHOW search_path;
+RESET search_path;
+SHOW search_path;
+```
+
+```text
+BEGIN
+SET
+    search_path
+-------------------
+ analytics.scratch
+(1 row)
+
+COMMIT
+    search_path
+-------------------
+ analytics.scratch
+(1 row)
+
+SET
+ search_path
+-------------
+
+(1 row)
+```
+
+- After `COMMIT` the `search_path` stays at `analytics.scratch` until the next `SET`, `USE` or `RESET`.
+- The final `RESET search_path` clears it to an empty string; to get back to the default path write `USE analytics` or `SET search_path = 'analytics.public'`.
+
+A `SET search_path` naming a schema that does not exist returns `42P01` and puts the transaction into a failed state; after rollback the `search_path` is still the pre-transaction value:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET search_path = 'analytics.missing';
+-- ERROR: 42P01
+ROLLBACK;
+SHOW search_path;
+```
+
+```text
+BEGIN
+ERROR:  42P01
+ROLLBACK
+ search_path
+--------------
+ hyleon.public
+(1 row)
+```
+
+- When the schema in `SET search_path` does not exist the statement returns `42P01` and leaves the old value in place; the transaction enters a failed state, later statements return `25P02` until `ROLLBACK`.
+- The `SHOW search_path` after rollback is still `hyleon.public`, so the failed `SET` did not change the session value.
+
+`USE <catalog>` inside a transaction also switches the catalog and sets `search_path` to the new catalog's `public`; `ROLLBACK` does not undo that switch, because catalog membership is not a transaction setting:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW search_path;
+BEGIN;
+USE analytics;
+SHOW search_path;
+ROLLBACK;
+SHOW search_path;
+SELECT current_database();
+```
+
+```text
+ search_path
+--------------
+ hyleon.public
+(1 row)
+
+BEGIN
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ROLLBACK
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ current_database()
+--------------------
+ analytics
+(1 row)
+```
+
+- The `SET` tag printed by `USE` inside the transaction says it changed the session's default catalog; after `ROLLBACK` both `search_path` and `current_database()` still point at `analytics`.
+- To get back to the previous catalog run `USE hyleon` outside the transaction; do not expect `ROLLBACK` to undo `USE`.
+- To change only `search_path` and not the catalog use `SET search_path`, which participates in rollback; `USE` does not.
+
+**`RESET` inside a transaction.** `RESET <name>` restores a session-level setting to its startup value; a `RESET` inside a transaction also returns to the pre-transaction value on `ROLLBACK`. First set the time zone to `Asia/Tokyo` with a plain `SET`; `RESET timezone` inside the transaction reads `UTC`, and after rollback the value is `Asia/Tokyo` again:
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Tokyo';
+BEGIN;
+RESET timezone;
+SHOW timezone;
+ROLLBACK;
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+SET
+BEGIN
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+
+ROLLBACK
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- A `RESET` inside the transaction takes effect immediately (reading `UTC`), but `ROLLBACK` returns to the pre-transaction `Asia/Tokyo`.
+- The final `RESET timezone` runs in autocommit and really restores the session value to `UTC`.
+- Doing `SET` and then `RESET` for the same setting in one transaction works the same way: `ROLLBACK` returns to the pre-transaction value, not the default.
+
+For the global setting `default_null_order` neither `RESET` nor `SET` reverts on `ROLLBACK`; undo it with an explicit `RESET`:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW default_null_order;
+BEGIN;
+SET default_null_order = 'NULLS_FIRST';
+ROLLBACK;
+SHOW default_null_order;
+RESET default_null_order;
+SHOW default_null_order;
+```
+
+```text
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+BEGIN
+SET
+ROLLBACK
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+RESET
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+```
+
+- `default_null_order` has `global` scope: after `SET` inside a transaction and `ROLLBACK` the new value `NULLS_FIRST` stays.
+- `RESET default_null_order` restores the startup value `NULLS_LAST` without relying on rollback.
+
+**Changing `default_transaction_read_only` in a transaction.** `default_transaction_read_only` is a session-level setting as well; a `SET` inside a transaction reverts to the pre-transaction value on `ROLLBACK` and survives `COMMIT`, while `SET LOCAL` lasts only for the current transaction:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW default_transaction_read_only;
+BEGIN;
+SET LOCAL default_transaction_read_only = on;
+SHOW default_transaction_read_only;
+COMMIT;
+SHOW default_transaction_read_only;
+```
+
+```text
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+
+BEGIN
+SET
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+COMMIT
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+- Inside the transaction `SHOW` reads `on`; after `COMMIT` it is back to `off`.
+- It only changes the default access mode of *later* transactions; whether the current transaction is read-only was fixed at `BEGIN`.
+- Rollback restores the pre-transaction value, not a fixed `off`: when the value was `on` before the transaction, it is still `on` after rollback.
+
+**Settings in a failed transaction.** Once a statement fails inside a transaction the transaction is in a failed state; reading or writing settings then returns `25P02`, and the session value can only be read again after `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET timezone = 'Asia/Shanghai';
+INSERT INTO no_such_table VALUES (1);
+-- ERROR: 42P01
+SHOW timezone;
+-- ERROR: 25P02
+SET timezone = 'UTC';
+-- ERROR: 25P02
+ROLLBACK;
+SHOW timezone;
+```
+
+```text
+BEGIN
+SET
+ERROR:  42P01
+ERROR:  25P02
+ERROR:  25P02
+ROLLBACK
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- The first error `42P01` puts the transaction into a failed state; the following `SHOW` and `SET` both return `25P02` and do not execute.
+- After `ROLLBACK` the `SHOW timezone` reads `UTC`, so the `SET timezone = 'Asia/Shanghai'` inside the transaction was rolled back too.
+- When a driver receives `25P02`, `ROLLBACK` first and then retry the whole transaction.
+
+**Settings in transactions at a glance.** The table lists what each kind of setting change leaves behind inside a transaction, after commit and after rollback:
+
+| Operation | `SHOW` in transaction | After `COMMIT` | After `ROLLBACK` |
+| --- | --- | --- | --- |
+| Session-level `SET <name>` (such as `timezone`) | new value | new value | pre-transaction value |
+| Global `SET <name>` (such as `default_null_order`) | new value | new value | new value (no revert) |
+| Session-level `SET LOCAL <name>` | local value | pre-transaction value | pre-transaction value |
+| Global `SET LOCAL <name>` | local value | pre-transaction value | pre-transaction value |
+| `RESET <name>` (session-level) | default value | default value | pre-transaction value |
+| `SET search_path` / `SET SCHEMA` | new value | new value | pre-transaction value |
+| `USE <catalog>` | new catalog | new catalog | new catalog (no revert) |
+| `SET default_transaction_read_only` | new value | new value | pre-transaction value |
+
+- Check the scope of the setting first: session-level settings roll back, while global settings and `USE` do not; `SET LOCAL` only lasts for the current transaction regardless of scope.
+- After a transaction fails, reading or writing settings returns `25P02`; `ROLLBACK` first, then continue.
+- Scope, type and default of every setting are in the [configuration index](/en/appendixes/config-index/); statement syntax is in [SET](/en/sql-language/other-statements/set/) and [RESET](/en/sql-language/other-statements/reset/).
+
+## 4. Explicit transaction basics
+
+`BEGIN`, `COMMIT` and `ROLLBACK` print the tags `BEGIN`, `COMMIT` and `ROLLBACK`; rows written inside a transaction are invisible to other sessions until commit, while the writing session reads them inside the transaction, and they become visible to everyone immediately after commit:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+INSERT INTO public.events VALUES (10, 'begin');
+SELECT id, kind FROM public.events ORDER BY id;
+COMMIT;
+SELECT id, kind FROM public.events ORDER BY id;
+BEGIN;
+INSERT INTO public.events VALUES (11, 'rollback');
+ROLLBACK;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+ 10 | begin
+(3 rows)
+
+COMMIT
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+ 10 | begin
+(3 rows)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+ 10 | begin
+(3 rows)
+```
+
+- A row written inside a transaction is invisible to other sessions before commit; the writing session already sees row 10 inside the transaction (3 rows), and the same query returns 3 rows after `COMMIT`.
+- After rollback the write disappears and the query returns to the pre-transaction state.
+- `START TRANSACTION` equals `BEGIN`, `END` equals `COMMIT`, `ABORT` equals `ROLLBACK`.
+- `SAVEPOINT` is not supported; inside a transaction it returns `42601` (see [Transactions and write semantics](/en/sql-language/guides/transactions/)).
+
+`COMMIT` and `ROLLBACK` outside a transaction only print a `25P01` warning; a nested `BEGIN` inside a transaction prints `25001`:
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT;
+ROLLBACK;
+BEGIN;
+BEGIN;
+ROLLBACK;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+BEGIN
+WARNING:  25001
+BEGIN
+ROLLBACK
+```
+
+- Outside a transaction `COMMIT` / `ROLLBACK` emits `WARNING:  25P01` and changes no state.
+- Nested `BEGIN` emits `WARNING:  25001` and stays in the same transaction; do not use it as a savepoint.
+- When you need a partial rollback, split the work into separate transactions or `ROLLBACK` the failed transaction and retry it as a whole.
+
+**Redundant transaction control accepts bare forms only.** Only a bare `COMMIT`, `END`, `ROLLBACK` or `ABORT`, optionally with `WORK` or `TRANSACTION`, warns; the `WORK` / `TRANSACTION` endings outside a transaction also emit `25P01` and print the command tag:
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT WORK;
+END TRANSACTION;
+ROLLBACK WORK;
+ABORT TRANSACTION;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+WARNING:  25P01
+ROLLBACK
+```
+
+Any other trailing word is a syntax error rather than redundant control: outside a transaction it returns `42601`, with no warning and no state change:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+COMMIT garbage;
+-- ERROR: 42601
+END WORK garbage;
+-- ERROR: 42601
+ROLLBACK garbage;
+-- ERROR: 42601
+ABORT TRANSACTION garbage;
+-- ERROR: 42601
+START TRANSACTION garbage;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+A nested `BEGIN` with trailing words is also `42601` and puts the transaction into the failed state; the next statement returns `25P02`, and `ROLLBACK` restores the session:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+BEGIN garbage;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42601
+ERROR:  25P02
+ROLLBACK
+```
+
+- Transaction control with trailing words behaves the same over the extended query protocol: bare `COMMIT` and friends return the warning and command tag, while trailing-word spellings return `42601`.
+- `WORK` and `TRANSACTION` in the ending forms are optional and equivalent; do not add any other word after `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `BEGIN` or `START TRANSACTION`.
+
+**DDL inside a transaction.** Table, schema, index, column and comment DDL commits or rolls back with the transaction: create a table and write inside a transaction, roll back, and neither the object nor the rows remain; then create, write and commit in the same transaction, and the object and row stay. Database-level DDL (`CREATE DATABASE`, `DROP DATABASE`), `RESTORE`, `PURGE` and maintenance statements (`OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`) cannot run inside an explicit transaction; they return `0A000` and put the transaction into the failed state. The example below rolls back then commits table DDL:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.tx_ddl;
+PURGE TABLE IF EXISTS public.tx_ddl;
+BEGIN;
+CREATE TABLE public.tx_ddl (id BIGINT);
+INSERT INTO public.tx_ddl VALUES (1);
+ROLLBACK;
+SELECT count(*) AS n
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'tx_ddl';
+BEGIN;
+CREATE TABLE public.tx_ddl (id BIGINT);
+INSERT INTO public.tx_ddl VALUES (1);
+COMMIT;
+SELECT count(*) AS n
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'tx_ddl';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ n
+---
+ 0
+(1 row)
+
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ n
+---
+ 1
+(1 row)
+```
+
+- Table DDL inside a transaction has no effect after rollback: `pg_relations` has no `tx_ddl`; after commit the object and data remain.
+- Database-level DDL and maintenance statements must run under autocommit; inside a transaction they return `0A000` and put the transaction into a failed state, so `ROLLBACK` first.
+
+## 5. Prepared statements
+
+`PREPARE` parses a statement once and registers it in the current session, `EXECUTE` runs it with bound parameters, and `DEALLOCATE` removes the registration. `PREPARE` returns a `Success` result set; the command tag of `DEALLOCATE <name>` is `DROP <UPPERCASE NAME>`:
+
+```sql
+PREPARE event_by_id AS SELECT id, kind FROM public.events WHERE id = $1;
+EXECUTE event_by_id(1);
+EXECUTE event_by_id(2);
+DEALLOCATE event_by_id;
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+DROP EVENT_BY_ID
+```
+
+- A prepared statement is a session object: it lives only in the current connection, so a pooled connection has to prepare it again after being replaced.
+- Parameters use `$1`, `$2` placeholders bound by position; cast types in the expression, e.g. `$1::BIGINT`.
+- `PREPARE name (type, ...)` with an explicit type list is not implemented and returns `0A000`; put the type in the query expression instead.
+- `DEALLOCATE` prints the `DROP <NAME>` tag (name in uppercase); `DEALLOCATE ALL` removes all prepared statements in the session.
+
+Preparing the same name again overwrites the definition without error; `EXECUTE` of an unknown name returns `26000`:
+
+```sql
+PREPARE event_by_id AS SELECT id, kind FROM public.events WHERE id = $1;
+EXECUTE event_by_id(1);
+PREPARE event_by_id AS SELECT id, kind FROM public.events WHERE id = $1 AND kind = 'logout';
+EXECUTE event_by_id(1);
+EXECUTE event_by_id(2);
+DEALLOCATE event_by_id;
+-- ERROR: 26000
+EXECUTE event_by_id(1);
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+------
+(0 rows)
+
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+DROP EVENT_BY_ID
+ERROR:  26000
+```
+
+- Preparing the same name again overwrites the definition without error; `pg_prepared_statements` still holds one row.
+- After `DEALLOCATE`, `EXECUTE` on the same connection returns `26000`; another connection never had the statement and returns `26000` as well.
+- `DEALLOCATE` of an unknown name also prints the `DROP <NAME>` tag without error; `DEALLOCATE ALL` returns `42601`.
+- A syntax or object error at `PREPARE` time returns immediately: a missing column is `42703`; a name only resolved at execution time surfaces as the `EXECUTE` error.
+
+`pg_prepared_statements` lists the prepared statements of the current session; `parameter_types` and `statement` are useful for checking:
+
+```sql
+PREPARE event_by_id AS SELECT id, kind FROM public.events WHERE id = $1;
+SELECT name, statement, parameter_types
+FROM pg_catalog.pg_prepared_statements
+WHERE name = 'event_by_id';
+DEALLOCATE event_by_id;
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+    name     |                     statement                      | parameter_types
+-------------+----------------------------------------------------+-----------------
+ event_by_id | SELECT id, kind FROM public.events WHERE (id = $1) | {UNKNOWN}
+(1 row)
+
+DROP EVENT_BY_ID
+```
+
+- Only statements of the current session are listed; nothing needs to be shared across connections.
+- `statement` is normalized text: some identifiers are double-quoted and parameter positions keep `$1`.
+- A parameter without a declared type shows as `{UNKNOWN}` in `parameter_types`.
+
+## 6. Error branches and SQLSTATE
+
+Errors from session and transaction statements fall into the following classes; error examples keep only the SQLSTATE:
+
+```sql
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 22P02
+SET threads = 'abc';
+-- ERROR: 22023
+SET timezone = 'not-a-zone';
+-- ERROR: 55P02
+SET hyleon_metadata_path = '/tmp/hyleon-example/other-metadata.db';
+```
+
+```text
+ERROR:  42704
+ERROR:  22P02
+ERROR:  22023
+ERROR:  55P02
+```
+
+- `42704`: unknown setting name (`current_setting`, `SET`, `RESET`).
+- `42P01`: `USE <db>` with an unknown catalog, `SET search_path` pointing at a missing schema; `SHOW <unknown setting>` also treats the name as an object and returns `42P01`.
+- `22P02` / `22023`: wrong value type / value out of the allowed range; change the value per the type and range in the [configuration index](/en/appendixes/config-index/).
+- `55P02`: the setting is deployment read-only; edit the config file and restart.
+- `0A000`: database-level DDL or maintenance inside an explicit transaction (table, schema, index and column DDL follows the transaction); `42601`: unsupported syntax (`SAVEPOINT`, variants of `DISCARD`).
+- `25P02`: a later statement in a failed transaction; `ROLLBACK` first.
+- `26000`: `EXECUTE` refers to a prepared statement that does not exist or was removed.
+
+## 7. Session reset and connection pooling
+
+When a pool reuses a connection, session state carries over to the next user. `DISCARD ALL` resets session parameters: time zone, `application_name` and `search_path` go back to their defaults; the current catalog switched by `USE` is not part of the reset:
+
+```sql
+SET timezone = 'Asia/Shanghai';
+SET application_name = 'doc-pool';
+SHOW timezone;
+SHOW application_name;
+DISCARD ALL;
+SHOW timezone;
+SHOW application_name;
+SELECT current_database();
+```
+
+```text
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+ application_name
+------------------
+ doc-pool
+(1 row)
+
+DISCARD ALL
+ timezone
+----------
+ UTC
+(1 row)
+
+ application_name
+------------------
+ psql
+(1 row)
+
+ current_database()
+--------------------
+ analytics
+(1 row)
+```
+
+- `DISCARD ALL` restores session parameters to their startup values; `current_database()` is still `analytics`, because the catalog selected by `USE` is not a session parameter.
+- `DISCARD` accepts only `ALL`; other variants (`DISCARD PLANS`, `DISCARD TEMP`, ...) return `42601`.
+- Session variables and prepared statements survive `DISCARD ALL`: a value defined by `SET VARIABLE` is still readable with `getvariable()`, and a prepared statement can still be executed on the same connection. `DEALLOCATE` is what removes a prepared statement.
+- A new connection does not have the statement, so `EXECUTE` returns `26000` there; rebuild any prepared-statement cache after a connection is replaced.
+- To reset a pooled connection explicitly, run `DISCARD ALL`, then `USE <db>` to select the catalog the caller needs.
+
+Prepared statements survive `DISCARD ALL` on the same connection; only a new connection reports `26000`:
+
+```sql
+PREPARE pool_query AS SELECT id FROM public.events WHERE id = $1;
+EXECUTE pool_query(1);
+DISCARD ALL;
+EXECUTE pool_query(1);
+DEALLOCATE pool_query;
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+ id
+----
+  1
+(1 row)
+
+DISCARD ALL
+ id
+----
+  1
+(1 row)
+
+DROP POOL_QUERY
+```
+
+## 8. Checks and cleanup
+
+Check these in order before go-live or when troubleshooting:
+
+| Check | How | Expected |
+| --- | --- | --- |
+| Current database and schema | `SELECT current_database(), current_schema();` | matches the intended business database |
+| Key settings | `SHOW TimeZone;`, `SHOW search_path;` | matches deployment config |
+| Session leftovers | `SHOW ALL;` to see values from the previous user | matches the pool policy |
+| Prepared statements | query `pg_prepared_statements` | only statements of this session |
+| Transaction state | `ROLLBACK` after a failure, then retry | no `25P02` |
+
+Clean up the example objects:
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SHOW DATABASES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name   | state |          location
+----------+-------+----------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system   | live  |
+(3 rows)
+```
+
+- `DROP DATABASE` removes the catalog entry only; `PURGE DATABASE` removes data and metadata store rows and cannot be undone.
+- Switch back to the default catalog before cleanup: the current session's default database cannot be dropped.
+- On a fresh instance `SHOW DATABASES` lists `hyleon`, `hyleon_ro` and `system`; the example database is gone.
+
+## 9. Limits
+
+- `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` is not supported (`42601`); split transactions when you need a partial rollback.
+- Database-level DDL and maintenance cannot run inside an explicit transaction (`0A000`); table, schema, index and column DDL commits or rolls back with the transaction.
+- `SET LOCAL` is valid only inside an explicit transaction; outside one it only prints a `01000` warning.
+- Prepared statements cannot declare a parameter type list (`0A000`); put the type in the expression.
+- Deployment settings cannot be changed through SQL (`55P02`); edit the config file and restart.
+- `DISCARD` supports only `ALL`; other variants return `42601`.
+- A `SET` of a global setting applies to all later new sessions while `RESET` restores only the current connection; check the range before changing it.
+
+## Related
+
+- [SET](/en/sql-language/other-statements/set/)
+- [RESET](/en/sql-language/other-statements/reset/)
+- [USE](/en/sql-language/other-statements/use/)
+- [SHOW statements](/en/sql-language/other-statements/show-shortcuts/)
+- [BEGIN / COMMIT / ROLLBACK](/en/sql-language/other-statements/transaction/)
+- [PREPARE](/en/sql-language/other-statements/prepare/)
+- [EXECUTE](/en/sql-language/other-statements/execute/)
+- [DEALLOCATE](/en/sql-language/other-statements/deallocate/)
+- [SET LOCAL scope, measured](/en/sql-language/guides/transaction-scoped-session-settings/)
+- [Transactions and write semantics](/en/sql-language/guides/transactions/)
+- [Connection pooling](/en/clients/connection-pooling/)
+- [Configuration index](/en/appendixes/config-index/)
+- [Configuration reference](/en/administration/configuration/)
+- [Server configuration and startup validation guide](/en/sql-language/guides/server-configuration/)
+- [Session context and session identity, measured](/en/sql-language/guides/session-context/)
+- [System information functions complete guide](/en/sql-language/guides/system-information-functions/)
+- [External resources, CONNECT and DISCONNECT: measured](/en/sql-language/guides/external-resources-and-connections/): measured `CONNECT`, `DISCONNECT` and external resource statements.

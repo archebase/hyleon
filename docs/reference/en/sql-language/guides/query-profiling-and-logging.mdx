@@ -1,0 +1,758 @@
+---
+title: Query profiling and query logging guide
+description: A measured guide to query profiling and query logging, covering enable_profiling and profiling_output formats, profiling_coverage scope, renderer settings and session scope, log_query_path log shape and limits, plus log levels, log types, error branches and limits.
+sidebar:
+  order: 36
+---
+
+## Scope
+
+`EXPLAIN` reads the plan and answers "how does this statement intend to run"; **query profiling** reads what actually executed and answers "how many rows and how much time did each operator really spend"; **the query log** (`log_query_path`) records the statement text that reached the server and answers "which statements ran in this window". Each has its own job: this page covers how to turn the latter two on, where their output goes, what it looks like, when it applies and when it does not, and which SQLSTATE a bad value returns. Examples run in the `analytics` database; output was captured with `psql -X -P pager=off` and trailing spaces stripped. Timings, byte counts and row counts depend on the machine, load and data, and each place that prints one says so.
+
+- Plans, runtime statistics and search operators are in [EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/); rewriting and tuning order is in [Query tuning](/en/sql-language/query-tuning/).
+- Setting scope, literals and transaction rollback rules are in the [SQL settings guide](/en/sql-language/guides/sql-settings/); session settings and statement execution are in the [Session settings and statements guide](/en/sql-language/guides/session-settings-and-statements/).
+- Temp directory, memory, threads and other runtime resource settings are in the [Temp directory and memory guide](/en/sql-language/guides/temp-directory-and-memory/); configuration file keys are in the [Server configuration guide](/en/sql-language/guides/server-configuration/) and the [Configuration reference](/en/administration/configuration/).
+- Reading the profile and log files back uses the `read_text` and `glob` table functions, see the [Querying files directly guide](/en/sql-language/guides/query-files-directly/) and [Table functions](/en/sql-language/functions-and-operators/table-functions/); error code meanings are in [Error codes](/en/appendixes/errors/).
+- All 9 settings on this page are in the [Configuration index](/en/appendixes/config-index/); they are runtime SQL settings and do not correspond to configuration file keys.
+
+## 1. Settings at a glance
+
+Nine settings cover query profiling and query logging: 4 control profiling and 5 control logging. Read their current values from `pg_settings` first:
+
+```sql
+SELECT name, setting
+FROM pg_catalog.pg_settings
+WHERE name IN (
+  'enable_profiling', 'profiling_output', 'profiling_coverage', 'profiling_renderer_settings',
+  'log_query_path', 'logging_level', 'logging_mode', 'enabled_log_types', 'disabled_log_types'
+)
+ORDER BY name;
+```
+
+```text
+            name             |  setting
+-----------------------------+------------
+ disabled_log_types          |
+ enable_profiling            |
+ enabled_log_types           |
+ log_query_path              |
+ logging_level               | INFO
+ logging_mode                | LEVEL_ONLY
+ profiling_coverage          | SELECT
+ profiling_output            |
+ profiling_renderer_settings | {}
+(9 rows)
+```
+
+| Setting | Purpose | Scope | Default | Values |
+| --- | --- | --- | --- | --- |
+| `enable_profiling` | Turns profiling on and selects the output format | session | empty (off) | `query_tree`, `json`, `query_tree_optimizer`; case-insensitive |
+| `profiling_output` | File path the profile is written to; alias `profile_output` | session | empty (server log) | absolute path; extension must match the format |
+| `profiling_coverage` | Which statements produce a profile | session | `SELECT` | `SELECT`, `ALL` |
+| `profiling_renderer_settings` | Renderer options, `MAP(VARCHAR, VARCHAR)` | session | `{}` | e.g. `{'max_extra_lines': 100}` |
+| `log_query_path` | Query log file path | global | empty (off) | absolute path |
+| `logging_level` | Server log level | global | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `logging_mode` | Server log mode | global | `LEVEL_ONLY` | only `LEVEL_ONLY` in this version |
+| `enabled_log_types` | Server-side log type filter | global | empty | comma-separated type names, not validated |
+| `disabled_log_types` | Server-side log type filter | global | empty | comma-separated type names, not validated |
+
+- The first 4 are session-scoped: changes apply to the current connection only and `SET GLOBAL` is rejected with `42P01`; the last 5 are global-scoped, take effect for new connections, and follow the global-setting rules in the [SQL settings guide](/en/sql-language/guides/sql-settings/).
+- `enable_profiling` takes a **format name**, not a boolean: `SET enable_profiling = 'true'` returns `22P02`; turn profiling off with `RESET enable_profiling`.
+- `profiling_coverage` and `profiling_renderer_settings` control what a profile covers and how it renders; `profiling_output` only decides where the output goes.
+
+## 2. Preparing the example database and table
+
+The examples share `public.events` in the `analytics` database. Recreate `analytics`, create the table, insert 3 rows and read them back:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount BIGINT);
+INSERT INTO public.events VALUES
+  (1, 'login', 10),
+  (2, 'logout', 20),
+  (3, 'login', 30);
+SELECT id, kind, amount FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |     10
+  2 | logout |     20
+  3 | login  |     30
+(3 rows)
+```
+
+- `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` return an `ok` result set; `USE` shows as `SET` in psql.
+- The page can be re-run: the opening `USE hyleon`, `DROP` and `PURGE` clear previous leftovers and rebuild in a fixed order.
+- Profile and log files go under `/tmp/hyleon-example/profiling/` on the server; paths resolve on the server's file system and are not visible on the client machine.
+
+## 3. Turning query profiling on and off
+
+`enable_profiling` is both switch and format selector: an empty string means off; set each of the three formats and confirm with `SHOW`; finish with `RESET`:
+
+```sql
+SHOW enable_profiling;
+SET enable_profiling = 'query_tree';
+SHOW enable_profiling;
+SET enable_profiling = 'json';
+SHOW enable_profiling;
+SET enable_profiling = 'query_tree_optimizer';
+SHOW enable_profiling;
+RESET enable_profiling;
+SHOW enable_profiling;
+```
+
+```text
+ enable_profiling
+------------------
+
+(1 row)
+
+SET
+ enable_profiling
+------------------
+ query_tree
+(1 row)
+
+SET
+ enable_profiling
+------------------
+ json
+(1 row)
+
+SET
+   enable_profiling
+----------------------
+ query_tree_optimizer
+(1 row)
+
+RESET
+ enable_profiling
+------------------
+
+(1 row)
+```
+
+- `SHOW enable_profiling` returns an empty string when off, not `off` or `false`.
+- The three formats differ in sections 5 and 6: `query_tree` and `query_tree_optimizer` write a text tree, `json` writes a JSON document.
+- With `enable_profiling` set but `profiling_output` empty, the profile goes to the **server log**, not back to the client; set `profiling_output` to see it.
+
+## 4. Writing the profile to a file and reading it back
+
+Point `profiling_output` at a `.txt` file and run an aggregate query: the query result comes back as usual and the profile is written to the file. Then read the file back with `read_text`:
+
+```sql
+SET enable_profiling = 'query_tree';
+SET profiling_output = '/tmp/hyleon-example/profiling/profile.txt';
+SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+SET
+SET
+  kind  | total
+--------+-------
+ login  |    40
+ logout |    20
+(2 rows)
+```
+
+```sql
+SELECT content FROM read_text('/tmp/hyleon-example/profiling/profile.txt');
+```
+
+```text
+                                                                                  content
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ OrderBy_4, Order By=kind ASC, rows=1, actual_rows=2, act_bytes=64 bytes, time=55.01us                                                                                     +
+ └── HashGroupBy_3, Groups=#0, Aggregates=sum(#1), rows=1, actual_rows=2, act_bytes=64 bytes, time=784.91us                                                                +
+     └── Projection_2, rows=3, actual_rows=3, act_bytes=72 bytes, time=0us                                                                                                 +
+         └── TableScan_1, path=events.lance, scan_wall=2.11ms, scan_parallelism=1, rows_scanned=3, bytes_decoded=72, rows=3, actual_rows=3, act_bytes=72 bytes, time=1.31ms+
+
+(1 row)
+```
+
+- The profile is a text tree: one operator per line, indentation is parent/child; `actual_rows` is the real output row count, `act_bytes` the output bytes, `time` the operator's time.
+- The scan line also has `scan_wall`, `scan_parallelism`, `rows_scanned` and `bytes_decoded`: this query scanned 3 rows and decoded 72 bytes.
+- `time`, `scan_wall` and `scan_parallelism` vary with machine, load and run count; compare before/after on one instance, never use them as a fixed baseline or across machines.
+- The file keeps only the **most recent profiled statement**: the next profiled statement overwrites it. Read or copy it after each query if you need a history.
+- `read_text` returns `content` as multi-line text; psql marks continuation lines with `+`, and column width follows the content, so it may differ on another instance.
+
+## 5. JSON output
+
+Set the format to `json` and switch the output path to `.json`: the profile becomes a JSON document you can query with `json_extract_string` and `json_array_length`. Set `enable_profiling = 'json'` before changing `profiling_output`, then run the same aggregate and inspect the root node:
+
+```sql
+SET enable_profiling = 'json';
+SET profiling_output = '/tmp/hyleon-example/profiling/profile.json';
+SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind ORDER BY kind;
+SELECT json_extract_string(content, '$.operator[0].type') AS root_type,
+       json_array_length(json_extract(content, '$.operator[0].children')) AS child_nodes
+FROM read_text('/tmp/hyleon-example/profiling/profile.json');
+```
+
+```text
+SET
+SET
+  kind  | total
+--------+-------
+ login  |    40
+ logout |    20
+(2 rows)
+
+    root_type     | child_nodes
+------------------+-------------
+ RESULT_COLLECTOR |           1
+(1 row)
+```
+
+- The JSON document has three top-level blocks: `io`, `operator` and `optimizer`. `operator` is the operator tree; each node carries `type`, `timing`, `intermediate_rows`, `intermediate_size_bytes`, `extra_info` and `children`.
+- `operator[0].type` is `RESULT_COLLECTOR` and the root has 1 child; dig into `$.operator[0].children[0]` for real operators.
+- `io.total_bytes_read` and `io.total_bytes_written` are the totals for this run; `optimizer` holds per-pass optimizer timings.
+- Switching from a text format to `json` works even if `profiling_output` is still a `.txt` path (JSON text goes into the `.txt` file); going the other way from `json` to a text format while the path is still `.json` is rejected, see `42601` in section 11.
+
+## 6. The optimizer view and renderer settings
+
+`query_tree_optimizer` writes a text view with optimizer detail: each operator box adds diagnostic lines such as scan path, pushed filters and cache hits, and the output opens with a total-time summary. `RESET profiling_output` first so the `.json` path from the previous JSON mode does not clash with the new format:
+
+```sql
+RESET profiling_output;
+SET enable_profiling = 'query_tree_optimizer';
+SET profiling_output = '/tmp/hyleon-example/profiling/profile-opt.txt';
+SET profiling_renderer_settings = {'max_extra_lines': 100};
+SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind ORDER BY kind;
+SELECT content LIKE '%Summary%' AS has_summary, content LIKE '%Table Scan%' AS has_table_scan
+FROM read_text('/tmp/hyleon-example/profiling/profile-opt.txt');
+```
+
+```text
+RESET
+SET
+SET
+SET
+  kind  | total
+--------+-------
+ login  |    40
+ logout |    20
+(2 rows)
+
+ has_summary | has_table_scan
+-------------+----------------
+ t           | t
+(1 row)
+```
+
+- The output contains a `Summary` block and `Table Scan` boxes: each box lists that operator's parameters and time.
+- The view contains per-instance counts and paths (cache entries, bytes); this page checks for keywords instead of copying it line by line.
+- `profiling_renderer_settings` accepts a `MAP` literal and `SHOW` echoes it; on this instance the `max_extra_lines` key is accepted but does not change the output above, and keys the renderer does not know are ignored.
+
+## 7. Coverage: SELECT and ALL
+
+`profiling_coverage` decides which statements produce a profile. The default is `SELECT`: only query statements that really go through a plan (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) produce one; utility statements such as `SHOW`, `EXPLAIN`, `SET`, `DESCRIBE` and `VALUES` do not. Point the output at a new file and check the first case with `count(*)`, which takes the metadata fast path:
+
+```sql
+RESET profiling_renderer_settings;
+SET enable_profiling = 'query_tree';
+SET profiling_coverage = 'SELECT';
+SET profiling_output = '/tmp/hyleon-example/profiling/cov-select.txt';
+SELECT count(*) AS n FROM public.events;
+RESET enable_profiling;
+SELECT count(*) AS files FROM glob('/tmp/hyleon-example/profiling/cov-select.txt');
+```
+
+```text
+RESET
+SET
+SET
+SET
+ n
+---
+ 3
+(1 row)
+
+RESET
+ files
+-------
+     0
+(1 row)
+```
+
+`count(*)` produces no file under `SELECT` coverage (`files` is 0): it does not go through the regular execution path. Switch to `ALL` and even a utility statement such as `SHOW enable_profiling` writes a file:
+
+```sql
+SET enable_profiling = 'query_tree';
+SET profiling_coverage = 'ALL';
+SET profiling_output = '/tmp/hyleon-example/profiling/cov-all.txt';
+SHOW enable_profiling;
+RESET enable_profiling;
+SELECT count(*) AS files FROM glob('/tmp/hyleon-example/profiling/cov-all.txt');
+```
+
+```text
+SET
+SET
+SET
+ enable_profiling
+------------------
+ query_tree
+(1 row)
+
+RESET
+ files
+-------
+     1
+(1 row)
+```
+
+Write statements such as `INSERT` also produce a file under the default `SELECT` coverage — coverage only tells whether a plan runs, not whether it reads or writes:
+
+```sql
+SET enable_profiling = 'query_tree';
+SET profiling_coverage = 'SELECT';
+SET profiling_output = '/tmp/hyleon-example/profiling/cov-dml.txt';
+INSERT INTO public.events VALUES (4, 'gamma', 40);
+RESET enable_profiling;
+SELECT count(*) AS files FROM glob('/tmp/hyleon-example/profiling/cov-dml.txt');
+DELETE FROM public.events WHERE id = 4;
+```
+
+```text
+SET
+SET
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+RESET
+ files
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+- Summary of the three cases: under `SELECT`, `SELECT`, `INSERT`, `UPDATE` and `DELETE` produce a profile; `SHOW`, `EXPLAIN`, `SET`, `DESCRIBE` and `VALUES` do not; a metadata-path query such as `count(*)` does not either.
+- Under `ALL` every statement produces one, utility statements included. Use `ALL` to see what a command actually did, and the default `SELECT` when only queries matter.
+- The file checks above use `glob`: `files = 0` means no file was written. `RESET enable_profiling` produces no file under `SELECT` coverage (it is a utility statement), so under `ALL` coverage it does write one; that is exactly where the two coverage modes differ in `files`.
+
+## 8. Session scope and rollback
+
+Profiling settings are session-scoped: they apply to the current connection only and revert to their defaults on a new connection. Inside a transaction they behave **differently** from ordinary session settings — `ROLLBACK` does not undo them. First, `SET LOCAL` outside a transaction only warns and does not apply:
+
+```sql
+USE analytics;
+RESET enable_profiling;
+SET LOCAL enable_profiling = 'query_tree';
+SHOW enable_profiling;
+```
+
+```text
+SET
+RESET
+WARNING:  01000
+SET
+ enable_profiling
+------------------
+
+(1 row)
+```
+
+Then a `SET` inside a transaction followed by `ROLLBACK`: `enable_profiling` is still `query_tree` afterwards:
+
+```sql
+BEGIN;
+SET enable_profiling = 'query_tree';
+SHOW enable_profiling;
+ROLLBACK;
+SHOW enable_profiling;
+```
+
+```text
+BEGIN
+SET
+ enable_profiling
+------------------
+ query_tree
+(1 row)
+
+ROLLBACK
+ enable_profiling
+------------------
+ query_tree
+(1 row)
+```
+
+- `SET LOCAL` outside a transaction returns `WARNING:  01000` and leaves the value unchanged, the same general rule documented in the [Session settings and statements guide](/en/sql-language/guides/session-settings-and-statements/).
+- By contrast, an ordinary session setting such as `timezone` goes back to its old value when a transaction rolls back; `enable_profiling` does not, so `RESET enable_profiling` manually after rollback.
+- `SET GLOBAL enable_profiling = ...` returns `42P01`: these 4 settings have no global scope.
+
+## 9. Query logging with log_query_path
+
+`log_query_path` writes the statement text that reaches the server into a file. Set a `.log` file and run three statements: a good query, one deliberately wrong query and another good query (the failing one is marked with `-- ERROR:` and the SQLSTATE):
+
+```sql
+RESET enable_profiling;
+SET log_query_path = '/tmp/hyleon-example/profiling/query.log';
+SELECT 1 AS ok_query;
+SELECT * FROM public.no_such_table; -- ERROR: 42P01
+SELECT 2 AS after_error;
+```
+
+```text
+RESET
+SET
+ ok_query
+----------
+        1
+(1 row)
+
+ERROR:  42P01
+ after_error
+-------------
+           2
+(1 row)
+```
+
+Set the path to an empty string to stop logging:
+
+```sql
+SET log_query_path = '';
+```
+
+```text
+SET
+```
+
+Now read the log file: each successful statement appears **twice**, the failing one once, comments are stripped, multi-line statements are kept as written, and the `SET log_query_path = ''` line is in there too:
+
+```sql
+SELECT content FROM read_text('/tmp/hyleon-example/profiling/query.log');
+```
+
+```text
+              content
+------------------------------------
+ SELECT 1 AS ok_query              +
+ SELECT 1 AS ok_query              +
+ SELECT * FROM public.no_such_table+
+ SELECT 2 AS after_error           +
+ SELECT 2 AS after_error           +
+ SET log_query_path = ''           +
+ SET log_query_path = ''           +
+
+(1 row)
+```
+
+Logging has stopped: another query does not enter the file, and the final check confirms the new statement is absent:
+
+```sql
+SELECT 3 AS not_logged;
+SELECT content NOT LIKE '%not_logged%' AS absent FROM read_text('/tmp/hyleon-example/profiling/query.log');
+```
+
+```text
+ not_logged
+------------
+          3
+(1 row)
+
+ absent
+--------
+ t
+(1 row)
+```
+
+- The log records statement text only, without client meta-commands such as `\set`; `--` comments are stripped.
+- Successful statements appear twice and failing ones once: de-duplicate by content when auditing, and do not count lines to count executions.
+- The log records only statements from **the connection that set it**. After `SET GLOBAL log_query_path`, a new connection sees the value in `SHOW log_query_path` but its statements are not written to the file; this differs from ordinary global settings.
+- A relative path resolves against the server process working directory; a missing directory returns `58P01` immediately at `SET` time, and the directory must exist and be writable by the server first.
+- Stop logging with `SET log_query_path = ''` or `RESET log_query_path`; those statements themselves are logged once before they take effect.
+
+## 10. Log levels and log types
+
+The remaining 4 settings control server log level and type filtering, all global-scoped. Read the defaults, move `logging_level` to `DEBUG` and back to `INFO`:
+
+```sql
+RESET log_query_path;
+SHOW logging_level;
+SET GLOBAL logging_level = 'DEBUG';
+SHOW logging_level;
+SET GLOBAL logging_level = 'INFO';
+SHOW logging_level;
+SHOW logging_mode;
+SHOW enabled_log_types;
+SHOW disabled_log_types;
+```
+
+```text
+RESET
+ logging_level
+---------------
+ INFO
+(1 row)
+
+SET
+ logging_level
+---------------
+ DEBUG
+(1 row)
+
+SET
+ logging_level
+---------------
+ INFO
+(1 row)
+
+ logging_mode
+--------------
+ LEVEL_ONLY
+(1 row)
+
+ enabled_log_types
+-------------------
+
+(1 row)
+
+ disabled_log_types
+--------------------
+
+(1 row)
+```
+
+- `logging_level` accepts `DEBUG`, `INFO`, `WARNING` and `ERROR`, case-insensitive; anything else returns `0A000`.
+- `logging_mode` accepts only `LEVEL_ONLY` in this version; anything else returns `0A000`.
+- `enabled_log_types` and `disabled_log_types` accept comma-separated strings and do not validate type names; they affect the server log files, which is not directly visible from client query results.
+- The output of these 4 settings goes to the server log, the same place an empty `profiling_output` writes profiles to; clients only see their current values.
+
+## 11. Error branches and SQLSTATE
+
+A bad value for each setting returns a different SQLSTATE; branch on the code rather than the message:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET enable_profiling = 'bogus';
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+SET profiling_coverage = 'bogus';
+```
+
+```text
+ERROR:  0A000
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SET GLOBAL enable_profiling = 'json';
+```
+
+```text
+ERROR:  42P01
+```
+
+When `enable_profiling` selects a text format while `profiling_output` still holds the previous `.json` path, `SET profiling_output` fails with `42601`; `RESET profiling_output` first, then set the path:
+
+```sql
+\set VERBOSITY sqlstate
+SET enable_profiling = 'query_tree';
+SET profiling_output = '/tmp/hyleon-example/profiling/err.json'; -- ERROR: 42601
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+When `profiling_output` points at a missing directory, `SET` itself succeeds and the next profiled query fails with `58P01` without returning its result rows; create the directory first:
+
+```sql
+\set VERBOSITY sqlstate
+SET profiling_output = '/tmp/hyleon-example/profiling/no-such-dir/profile.txt';
+SELECT 1 AS one; -- ERROR: 58P01
+```
+
+```text
+SET
+ERROR:  58P01
+```
+
+`log_query_path` with a missing directory fails with `58P01` at `SET` time:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58P01
+SET log_query_path = '/tmp/hyleon-example/profiling/no-such-dir/query.log';
+```
+
+```text
+ERROR:  58P01
+```
+
+`profiling_renderer_settings` requires a `MAP` literal; a plain string returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET profiling_renderer_settings = 'not-a-map';
+```
+
+```text
+ERROR:  22P02
+```
+
+| Statement | SQLSTATE | Trigger |
+| --- | --- | --- |
+| `SET enable_profiling = 'bogus'` | `22P02` | format name is not one of the three values; `'true'`, `'off'` and the empty string are rejected too |
+| `SET profiling_coverage = 'bogus'` | `0A000` | coverage is not `SELECT` or `ALL` |
+| `SET GLOBAL enable_profiling = ...` | `42P01` | `GLOBAL` on a session-scoped setting |
+| text format with a `.json` output path | `42601` | extension does not match the format |
+| `profiling_output` directory missing | `58P01` | `SET` succeeds, the next query fails when writing |
+| `log_query_path` directory missing | `58P01` | fails at `SET` time |
+| `profiling_renderer_settings = 'not-a-map'` | `22P02` | not a `MAP` literal |
+
+## 12. Checks and cleanup
+
+Reset every profiling setting and drop the example table and database:
+
+```sql
+\set VERBOSITY sqlstate
+RESET enable_profiling;
+RESET profiling_output;
+RESET profiling_coverage;
+RESET profiling_renderer_settings;
+RESET log_query_path;
+USE hyleon;
+DROP TABLE IF EXISTS analytics.public.events;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+RESET
+RESET
+RESET
+RESET
+RESET
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `RESET profiling_coverage` restores the default `SELECT`, `RESET profiling_output` clears the path, `RESET enable_profiling` turns profiling off.
+- After cleanup `analytics` is back to not created; the files under `/tmp/hyleon-example/profiling/` can be removed with `rm -rf`, all example files live in that one directory.
+- If you changed global settings (`logging_level` and friends), `SET GLOBAL ...` them back; the examples on this page set `logging_level` back to `INFO` and cleared `log_query_path`.
+
+## 13. Choosing between EXPLAIN, profiling and the query log
+
+| Question | Use | Look at |
+| --- | --- | --- |
+| How does this query intend to run, are filters pushed down | `EXPLAIN` | plan nodes, filters, `LanceExec` compaction, JSON details |
+| How many rows did it really read, how long did each operator take | `enable_profiling` | `actual_rows`, `act_bytes`, `time`, `rows_scanned` |
+| Which statements ran in this window | `log_query_path` | statement text and order |
+| Which rewrites did the optimizer do | `enable_profiling = 'query_tree_optimizer'` | diagnostic lines and summary in the operator boxes |
+| Plan vs actual comparison | `EXPLAIN ANALYZE` against `query_tree` | estimated vs actual rows |
+
+- `EXPLAIN ANALYZE` returns runtime statistics in the result set; `enable_profiling` writes them to a file or the server log and leaves the result set alone.
+- Both actually execute the statement; plain `EXPLAIN` without `ANALYZE` does not.
+- The query log does not evaluate execution, it only records statement text; use it together with `pg_settings` from the [Session settings and statements guide](/en/sql-language/guides/session-settings-and-statements/) when chasing concurrency or connection issues.
+
+## 14. Limits
+
+- The profile keeps only the most recent profiled statement; the next query overwrites the file, and there is no built-in history view.
+- With `profiling_output` empty the profile goes to the server log and cannot be fetched from the client; set a file path to see it.
+- Under `profiling_coverage = 'SELECT'` a metadata-path `count(*)` produces no profile; use `ALL` when you need its statistics.
+- The `max_extra_lines` key in `profiling_renderer_settings` does not change the output on this instance; unknown keys are silently ignored.
+- `logging_mode` accepts only `LEVEL_ONLY`; `enabled_log_types` and `disabled_log_types` do not validate type names.
+- Session-scoped profiling settings do not roll back in a transaction; `RESET` them manually after changing them.
+- The query log covers only the connection that set it; a global value does not make other connections write to the file.
+
+## 15. Checklist
+
+- For ad-hoc investigation, set `profiling_output` to a writable directory before `enable_profiling`.
+- Before switching from `json` back to a text format, `RESET profiling_output` to avoid `42601`.
+- Use the default `SELECT` coverage for query profiles and `ALL` when utility statements are in question.
+- Delete profile files when done; do not leave log files in a shared directory.
+- After changing `enable_profiling` in a transaction, `RESET` it manually.
+- Restore global settings (`logging_level` and friends) after changing them.
+- Branch error handling on SQLSTATE, not on message text.
+
+## 16. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Profiling is on but there is no output | Without `profiling_output` it goes to the server log; also check `profiling_coverage` and the statement type |
+| Why does the profile file hold only the last query | The next profiled statement overwrites it; read it after each query |
+| Why do `SHOW` and `EXPLAIN` have no profile | Default `SELECT` coverage skips utility statements; use `ALL` |
+| Why does `SELECT count(*)` produce no file | It takes the metadata fast path; add a filter or use `ALL` |
+| Why does `SET enable_profiling = 'true'` fail | It accepts only the three format names, not booleans |
+| Can the profile be sent to the client | Not directly; write it to a file and read it back with `read_text` |
+| Why does each query appear twice in the log | In practice each successful statement is recorded twice and a failing one once; de-duplicate by content |
+| Why are other connections' statements not in the log | The log records only the connection that set it |
+| What if the `log_query_path` directory does not exist | Create it first; otherwise `58P01` |
+| Why does `SET` succeed for a missing `profiling_output` directory | The error is raised by the next profiled query with `58P01` |
+
+## Related
+
+- [EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/)
+- [Query tuning](/en/sql-language/query-tuning/)
+- [SQL settings guide](/en/sql-language/guides/sql-settings/)
+- [Session settings and statements guide](/en/sql-language/guides/session-settings-and-statements/)
+- [Temp directory and memory guide](/en/sql-language/guides/temp-directory-and-memory/)
+- [Server configuration guide](/en/sql-language/guides/server-configuration/)
+- [Querying files directly guide](/en/sql-language/guides/query-files-directly/)
+- [Table functions](/en/sql-language/functions-and-operators/table-functions/)
+- [Configuration index](/en/appendixes/config-index/)
+- [Error codes](/en/appendixes/errors/)
+- [SQL language guides](/en/sql-language/guides/)

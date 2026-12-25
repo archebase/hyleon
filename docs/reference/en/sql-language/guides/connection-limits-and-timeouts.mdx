@@ -1,0 +1,256 @@
+---
+title: Measured server connection limits and timeouts
+description: Measured guide to the six [server] keys that bound connections, message size and connection phases — max_connections, max_message_size, connect_timeout_ms, idle_timeout_ms, write_timeout_ms and shutdown_timeout_ms — with defaults, startup validation, what clients see at the limit, how to reproduce locally and which key to change when troubleshooting.
+sidebar:
+  order: 73
+---
+
+## Scope
+
+This page covers the six `[server]` configuration keys that bound connection count, message size and the time allowed at each connection phase: `max_connections`, `max_message_size`, `connect_timeout_ms`, `idle_timeout_ms`, `write_timeout_ms` and `shutdown_timeout_ms`. For each key it gives the default, the accepted range, the startup validation message when the value is wrong, and what the client and the server each see when the limit is reached. These are deployment configuration keys, not SQL settings: `pg_settings` does not list them and a runtime `SET` cannot change them; edit the configuration file and restart.
+
+- All configuration keys and sections are in the [server configuration guide](/en/sql-language/guides/server-configuration/) and the [configuration reference](/en/administration/configuration/); how SQL settings differ from configuration keys is in the [SQL settings complete guide](/en/sql-language/guides/sql-settings/).
+- Handshake errors (unknown role, unknown database, failed authentication) are in [common error troubleshooting](/en/administration/troubleshooting-errors/) under the connection and authentication probe section; sizing a connection pool is in [connection pooling](/en/clients/connection-pooling/).
+- Client-side message and error fields are in the [connection protocol](/en/clients/wire-protocol/); error-code classes are in [error codes](/en/appendixes/errors/).
+- Examples run on an isolated local instance: the configuration is the one from [starting a local isolated instance manually](/en/clients/getting-started/#starting-a-local-isolated-instance-manually), with one or more `[server]` keys changed. The port in output varies per instance and is written as `<port>` or omitted; timeouts and size thresholds are example values, tune them per deployment.
+
+## 1. The six keys at a glance
+
+The table lists the connection-resource keys under `[server]` with defaults and accepted ranges, taken from `--print-config` output and startup validation:
+
+| Key | Type | Default | Accepted range | What it bounds |
+| --- | --- | --- | --- | --- |
+| `max_connections` | positive integer | 128 | greater than 0 | Maximum number of connections accepted at once |
+| `max_message_size` | integer | 1073741822 | 1024 to 1073741822 | Byte limit of one protocol message |
+| `connect_timeout_ms` | positive integer | 10000 | greater than 0 | Milliseconds to read messages while the connection is being established (before the handshake finishes) |
+| `idle_timeout_ms` | non-negative integer | 0 | 0 means no limit | Milliseconds a connection may wait idle between two messages |
+| `write_timeout_ms` | non-negative integer | 30000 | 0 means no limit | Milliseconds allowed to write out one response |
+| `shutdown_timeout_ms` | positive integer | 5000 | greater than 0 | Milliseconds to wait for connections to finish when the server stops |
+
+- None of the six keys is a SQL setting; neither `SHOW` nor `pg_settings` returns them. Check the effective value with `--print-config`, where they appear under `[server]`.
+- `connect_timeout_ms` and `shutdown_timeout_ms` must be greater than 0; `idle_timeout_ms` and `write_timeout_ms` accept 0, meaning no limit.
+- `max_message_size` is bounded on both ends: values below 1024 or above 1073741822 are rejected, and the upper bound is the largest value the protocol's four-byte length field can produce.
+
+Read the defaults with `--print-config` and confirm none of the six keys is overridden by the file:
+
+```bash
+hyleon-server --print-config --config /tmp/hyleon-example/local/hyleon.toml | grep -E '^\[server\]|max_connections|max_message_size|connect_timeout_ms|idle_timeout_ms|write_timeout_ms|shutdown_timeout_ms'
+```
+
+```text
+[server]
+connect_timeout_ms = 10000
+idle_timeout_ms = 0
+max_connections = 128
+max_message_size = 1073741822
+shutdown_timeout_ms = 5000
+write_timeout_ms = 30000
+```
+
+## 2. Startup validation: the message for a bad value
+
+These keys are validated while the configuration loads, so an invalid value makes the process exit before it starts listening; the message names the configuration file and the key. The example copies `/tmp/hyleon-example/local/hyleon.toml`, changes one key and runs validation; the exit code is non-zero and `--print-config` fails the same way instead of printing the normalized configuration:
+
+```bash
+sed 's/^port = 0/port = 0\nmax_message_size = 100/' /tmp/hyleon-example/local/hyleon.toml > /tmp/hyleon-example/local/bad.toml
+hyleon-server --print-config --config /tmp/hyleon-example/local/bad.toml
+```
+
+```text
+hyleon-server: could not load the configuration: /tmp/hyleon-example/local/bad.toml: server.max_message_size must be between 1024 and 1073741822
+```
+
+The measured message per key (with the configuration path removed):
+
+| Value written | Measured message (configuration path removed) |
+| --- | --- |
+| `max_connections = 0` | `server.max_connections must be positive` |
+| `max_connections = -1` | `server.max_connections must be positive` |
+| `max_message_size = 100` | `server.max_message_size must be between 1024 and 1073741822` |
+| `max_message_size = 1073741823` | `server.max_message_size must be between 1024 and 1073741822` |
+| `connect_timeout_ms = 0` | `server.connect_timeout_ms must be positive` |
+| `idle_timeout_ms = -1` | `server.idle_timeout_ms must not be negative` |
+| `write_timeout_ms = -5` | `server.write_timeout_ms must not be negative` |
+| `shutdown_timeout_ms = 0` | `server.shutdown_timeout_ms must be positive` |
+
+- Boundary values that are valid pass validation: `idle_timeout_ms = 0`, `write_timeout_ms = 0`, `connect_timeout_ms = 1`, `max_connections = 1`, `max_message_size = 1024` and `max_message_size = 1073741822` were all accepted.
+- Writing the same key twice under `[server]` (for example appending a second `shutdown_timeout_ms` to a template that already has it) is not a validation error but a TOML parse error: `cannot redefine existing integer 'shutdown_timeout_ms'`, reported with line and column. Replace the original line instead of appending.
+
+## 3. max_connections: when connections run out
+
+`max_connections` bounds the number of connections in the accepted state. With the limit set to 2, two connections each run a 5-second query to hold a slot, and a third connection is refused during the handshake:
+
+```bash
+# instance started with max_connections = 2
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'select pg_sleep(5)' &
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'select pg_sleep(5)' &
+sleep 0.9
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'select 1'
+```
+
+```text
+psql: error: connection to server at "127.0.0.1", port <port> failed: FATAL:  sorry, too many clients already
+```
+
+- The refused connection never reaches SQL execution: psql prints the `psql: error:` line, exits with code 2 and never reaches the prompt. `\set VERBOSITY sqlstate` does not change a handshake `FATAL` line, so the SQLSTATE is not printed.
+- The SQLSTATE is `53300` (`too_many_connections`), carried in the `C` field of the protocol ErrorResponse; splitting the raw fields the server sends shows `SFATAL  VFATAL  C53300  Msorry, too many clients already`. How to read it, together with the other two handshake probes, is in [common error troubleshooting](/en/administration/troubleshooting-errors/) under handshake SQLSTATE fields.
+- A slot is released when the connection ends; after the two holding queries finish, a third connection is accepted again. The limit counts connections, not concurrent queries — several statements on one connection take no extra slot.
+- On the client side, shrink the pool, release idle connections or raise the limit; do not hammer it with retries. Pool sizing against `max_connections` is in [connection pooling](/en/clients/connection-pooling/).
+
+## 4. connect_timeout_ms: a handshake that never finishes
+
+`connect_timeout_ms` bounds reading messages while the connection is being established — from accepting the connection to receiving the full startup message. The probe below opens a TCP connection and sends nothing; after 1 second (instance configured with `connect_timeout_ms = 1000`) the server returns a `FATAL` and closes the connection:
+
+```python
+import socket
+
+s = socket.create_connection(("127.0.0.1", port))
+s.settimeout(5)
+data = s.recv(256)   # the error frame sent after connect_timeout_ms
+```
+
+The measured reply is one ErrorResponse frame; its fields are:
+
+```text
+S=FATAL  V=FATAL  C=08P01  M=client closed the connection during startup
+```
+
+- psql sends its startup message immediately, so this timeout only fires when a client connects without sending the startup message, or stalls halfway through it; custom clients and network middleboxes can hit it.
+- During startup the read timeout is the smaller of `connect_timeout_ms` and `idle_timeout_ms` when `idle_timeout_ms` is non-zero; when `idle_timeout_ms` is 0 or not smaller than `connect_timeout_ms`, `connect_timeout_ms` applies. Configure both small and the smaller one governs the handshake wait.
+- The error code is `08P01` (`protocol_violation`) and the connection is closed; clients should not retry a handshake `FATAL` as if it were a statement error.
+- Once the connection is established, waiting for the next message is governed by `idle_timeout_ms`, see the next section.
+
+## 5. idle_timeout_ms: waiting too long between two messages
+
+`idle_timeout_ms` bounds how long a connection may wait idle between two messages; the default 0 means no limit. With the instance configured as `idle_timeout_ms = 2000`, one `psql` session runs a query, sleeps 4 seconds and runs a second query: the first query returns normally, the second finds the connection already closed by the server:
+
+```bash
+(printf 'select 1;\n'; sleep 4; printf 'select 2;\n') | psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon
+```
+
+```text
+ 1
+---
+ 1
+(1 row)
+
+server closed the connection unexpectedly
+connection to server was lost
+```
+
+- The server closes the connection once 2 idle seconds pass; the client sees the psql "server closed the connection unexpectedly" lines, with no `ERROR:` line and no SQLSTATE. Between these two lines psql also prints two explanatory lines starting with a tab (`This probably means the server terminated abnormally` and so on); output blocks omit the tab-indented hint lines and keep only the first and last line. Classify it by connection close (psql exit code 2), not by an error code.
+- Idle means waiting between two messages only: a running statement is not affected by `idle_timeout_ms`. Replace the query with a 4-second `select pg_sleep(4)` on the same `idle_timeout_ms = 2000` instance and it returns normally, because the server is executing the query rather than waiting for a client message.
+- A client that pauses too long while reading a large result set hits `idle_timeout_ms` too: on the `idle_timeout_ms = 2000` instance, send a large-result query and start reading after 1 second, and the connection is closed by the server about 2 seconds after reading starts. Keep `idle_timeout_ms` at 0 or above the read interval when a long-lived connection reads large results slowly.
+- `idle_timeout_ms` is not a client-side connect timeout: it bounds idle waiting on the server. Setting it does not shorten statement execution and does not cancel slow queries; cancellation is `57014`, see [error codes](/en/appendixes/errors/).
+
+## 6. max_message_size: a single message that is too large
+
+`max_message_size` bounds the size of one protocol message; the default is 1073741822. With the instance configured as `max_message_size = 4096`, send a query above 5000 bytes (`SELECT '<5000 x>';` plus the command tag, message length 5015) and the server first returns `FATAL`, then closes the connection:
+
+```bash
+LONG=$(python3 -c "print(\"SELECT '\" + 'x'*5000 + \"';\")")
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c "$LONG"
+```
+
+```text
+FATAL:  invalid message length 5015
+server closed the connection unexpectedly
+connection to server was lost
+```
+
+- The length is checked when the message header is read: above the limit the server prints `FATAL:  invalid message length <actual length>` and disconnects, where `<actual length>` is the message's length field (including the four-byte length itself). psql sees two lines in sequence: the `FATAL` line and "server closed the connection unexpectedly".
+- The error is `FATAL` with SQLSTATE `08P01` (`protocol_violation`); the raw fields are `SFATAL  VFATAL  C08P01  Minvalid message length 5015`. Like a full `max_connections`, a handshake `FATAL` line is not affected by `\set VERBOSITY sqlstate`.
+- The limit also applies to `COPY FROM STDIN` batch messages and to bound parameters in the extended protocol. Split long SQL into several statements, parameterize, or raise `max_message_size`.
+- Do not set the limit arbitrarily low: the minimum is 1024 and the maximum 1073741822; out-of-range values are rejected at startup validation (see section 2).
+
+## 7. write_timeout_ms: a client that does not read
+
+`write_timeout_ms` bounds the time to write out one response; the default is 30000, and 0 means no limit. The example opens a session on a raw connection, sends a query that produces a large result, then stops reading entirely — once the kernel buffer fills the server blocks on the write, and after 1 second (instance configured with `write_timeout_ms = 1000`) it drops the connection:
+
+```python
+import socket, struct
+
+s = socket.create_connection(("127.0.0.1", port))
+params = b"user\x00hyleon\x00database\x00hyleon\x00\x00"
+body = struct.pack("!I", 196608) + params
+s.sendall(struct.pack("!I", len(body) + 4) + body)
+s.recv(4096)  # startup response
+
+q = b"SELECT 'xxxx...' AS pad FROM range(5000000);"
+s.sendall(b"Q" + struct.pack("!I", len(q) + 5) + q + b"\x00")
+# do not read the response; wait 3 seconds or more before trying to read
+```
+
+What was measured:
+
+- When the client does not read the response, the server aborts the connection after `write_timeout_ms` expires; the server log prints `hyleon-server: the connection ended on an error no handler caught: the client stopped accepting bytes`, and the client then reads a closed connection.
+- The trigger is "one response cannot be written out", not "the query runs long": waiting for the client to read is not charged to the write timeout, and a client that reads normally never hits `write_timeout_ms`.
+- On the client side the connection drops; before reconnecting and retrying confirm the statement is safe to repeat, because a write may already have taken effect.
+- The default 30000 is enough for a normally reading client; raise it for very slow clients or very large result sets, or set 0 for no limit.
+
+## 8. shutdown_timeout_ms: the drain window when stopping
+
+`shutdown_timeout_ms` (default 5000) is the number of milliseconds the server waits for connections to end after receiving a stop signal. On `SIGTERM` the server closes the listener, interrupts running sessions, shuts down client sockets and then waits up to the window for the connection count to reach zero; if the window expires first, it stops waiting and leaves the remaining connections to process exit.
+
+```bash
+# instance started with shutdown_timeout_ms = 500; read the port from the startup log
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'select pg_sleep(4)' &
+sleep 0.8
+kill -TERM <hyleon-server pid>
+```
+
+What was measured:
+
+- On the signal the server interrupts the running statement immediately and the client sees the connection closed (`server closed the connection unexpectedly`); the process exits quickly — the measured stop took on the order of 100 milliseconds without waiting for the 500-millisecond window. The window is an upper bound, not a fixed wait.
+- If connections are still open when the window expires, the log prints `<N> connection(s) did not end within <shutdown_timeout_ms>ms of the stop and are left to the process exit`; how those connections end then depends on the kernel at process exit.
+- `shutdown_timeout_ms` only affects the wait on stop: a larger value gives write transactions more time to finish, a smaller one makes the process exit sooner. It does not affect read or write timeouts during normal operation.
+- Routine stop and restart procedures are in [maintenance and upgrades](/en/administration/maintenance/) and [upgrades](/en/administration/upgrades/).
+
+## 9. Reproducing locally
+
+Start an isolated instance in its own directory and put the keys to test under `[server]`; the directory layout and configuration follow `/tmp/hyleon-example/local`:
+
+```bash
+mkdir -p /tmp/hyleon-example/local/lake /tmp/hyleon-example/local/lake-ro /tmp/hyleon-example/local/library
+sed -e 's|@LAKE@|/tmp/hyleon-example/local/lake|g' \
+    -e 's|@LAKE_RO@|/tmp/hyleon-example/local/lake-ro|g' \
+    -e 's|@METADATA@|/tmp/hyleon-example/local/metadata.local|g' \
+    -e 's|@LIBRARY_DIR@|/tmp/hyleon-example/local/library|g' \
+    -e 's|/tmp/hyleon-pg-regress/defaults|/tmp/hyleon-example/local/defaults|g' \
+    config.example.toml > /tmp/hyleon-example/local/hyleon.toml
+# add one line under [server], for example:
+#   max_connections = 2
+#   idle_timeout_ms = 2000
+hyleon-server --config /tmp/hyleon-example/local/hyleon.toml > /tmp/hyleon-example/local/hyleon-server.log 2>&1 &
+for i in $(seq 1 200); do grep -q 'listening on' /tmp/hyleon-example/local/hyleon-server.log && break; sleep 0.1; done
+sed -n 's/.*listening on [^:]*:\([0-9]*\).*/\1/p' /tmp/hyleon-example/local/hyleon-server.log | head -1
+```
+
+- Only one process can open a directory: the local-file metadata store data file takes an exclusive lock, and a second process started with the same path fails with `Could not set lock on file`. Use a separate directory or a separate metadata file per configuration under test.
+- The port is assigned by the system (`port = 0`) and changes each time; take `<port>` from the `listening on` line in the startup log.
+- Stop the instance with `kill -TERM <pid>` and confirm no `hyleon-server` process is left before changing the configuration and starting again.
+
+## 10. Troubleshooting table
+
+| What the client sees | Key or cause | What to do |
+| --- | --- | --- |
+| `FATAL:  sorry, too many clients already` (`53300`) | `max_connections` reached | Shrink the pool, release idle connections or raise the limit; sizing is in [connection pooling](/en/clients/connection-pooling/) |
+| No response after connecting, then the connection closes (`08P01`) | `connect_timeout_ms` expired; the client handshake did not finish | Check whether the client or a middlebox stalls on the startup message; custom clients should verify the handshake order |
+| `server closed the connection unexpectedly` after an idle period | `idle_timeout_ms` expired | Set `idle_timeout_ms` to 0 or above the pool's idle-recycle interval; keep connection health checks |
+| `FATAL:  invalid message length <N>` | One message exceeds `max_message_size` | Split the statement or parameters, or raise the limit |
+| Connection drops mid-response, log shows `the client stopped accepting bytes` | `write_timeout_ms` expired; the client is not reading the response | Read results promptly; export large results with `COPY` or batched `LIMIT` |
+| Log shows `connection(s) did not end within ...ms` on stop | Connections did not finish within `shutdown_timeout_ms` | Raise the window for write transactions, or stop clients before the server |
+| Startup reports `server.<key> must ...` | Invalid key value | Fix the value per the accepted ranges in section 2 and restart |
+| Startup reports `cannot redefine existing integer '<key>'` | The same key appears twice | Replace the original line instead of appending |
+
+- These failures happen in the handshake or connection layer, so `\set VERBOSITY sqlstate` cannot print them; classify by psql exit code, the `FATAL` line and the server log. Read the SQLSTATE from the `C` field of the protocol ErrorResponse (`53300`, `08P01`).
+- Client retry policy: back off and retry `53300` with less concurrency; `08P01` and connection closes are connection-level failures, and before reconnecting confirm whether the statement already ran (a write may have taken effect).
+- Triage order and the fuller error classification are in [common error troubleshooting](/en/administration/troubleshooting-errors/) and the [troubleshooting runbook](/en/administration/troubleshooting-runbook/).
+
+## 11. Limits and related
+
+- These are deployment configuration keys: change the file and restart. There is no corresponding SQL setting and no runtime `SET`; keep the previous working file before editing.
+- Limits depend on the deployment and the machine; the timeouts, connection counts and message sizes on this page are example values, not recommendations.
+- `max_connections` bounds connections, not concurrent queries; concurrency control and queuing belong in the client pool.
+- When a timeout expires the server closes the connection without an `ERROR` line carrying a SQLSTATE (`53300` and `08P01` are returned as `FATAL` during the handshake).
+- Related: [server configuration guide](/en/sql-language/guides/server-configuration/), [configuration reference](/en/administration/configuration/), [connection pooling](/en/clients/connection-pooling/), [connection protocol](/en/clients/wire-protocol/), [common error troubleshooting](/en/administration/troubleshooting-errors/), [error codes](/en/appendixes/errors/), [starting a local isolated instance manually](/en/clients/getting-started/#starting-a-local-isolated-instance-manually).

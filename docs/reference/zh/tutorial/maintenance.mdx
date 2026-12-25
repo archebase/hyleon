@@ -1,0 +1,608 @@
+---
+title: 维护与升级
+description: 快速开始：理解 OPTIMIZE、VACUUM、ANALYZE TABLE 与索引维护模式的顺序、窗口编排与升级核查。
+sidebar:
+  order: 32
+---
+
+## 本章范围
+
+完成[备份与恢复](/tutorial/backup-restore/)后，用本页练习维护与升级：三条维护语句与索引维护模式的共同规则、执行顺序、维护窗口、核查指标与升级前后的回归。完整语句选项与错误见[维护](/administration/maintenance/)，OPTIMIZE 见[OPTIMIZE](/sql-language/other-statements/optimize/)，索引维护见[CREATE INDEX](/sql-language/ddl/create-index/)。本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；示例统一使用 `/tmp/hyleon-example` 下的 `analytics` 库 `public` schema，`MetricsJSON` 与空间字节随实例、数据与执行次数变化，正文只说明字段含义。
+
+## 准备示例表
+
+先建演示表 `analytics.public.events` 并写入四行，再删掉一行制造待物化的删除：后续每个维护示例都从这份数据出发。`DROP INDEX IF EXISTS`、`DROP TABLE IF EXISTS` 与 `PURGE TABLE IF EXISTS` 让准备块可重复执行：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+INSERT INTO public.events VALUES (4, 'delta');
+DELETE FROM public.events WHERE id = 2;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+- `CREATE DATABASE ... LOCATION` 返回 `ok` 结果集；`USE`、`DROP TABLE`、`CREATE TABLE` 返回命令标签；`INSERT` 返回 `Count` 结果集与 `INSERT 0 N` 标签；`DELETE` 返回 `DELETE N` 标签。
+- 删除把数据集推到新版本并留下旧版本（只追加的 `INSERT` 停在当前版本），这正是后面 `OPTIMIZE` 与 `VACUUM` 要处理的对象。
+- 准备块之后的维护示例都依赖这张表；改数据或改顺序后重新采集输出。
+
+## 1. 为什么需要维护
+
+- Hyleon 没有后台自动维护：不主动执行语句，旧文件与索引碎片就会一直留着。
+- `DELETE`、`UPDATE` 与 `OPTIMIZE` 会推进数据版本，产生旧版本与可回收空间；只追加的 `INSERT` 不推进版本。
+- 统计摘要会随写版本语句过期，查询计划估算偏离实际。
+- 维护由运维窗口显式编排，维护语句与索引维护模式按固定顺序执行。
+- 维护记录要保留维护前后的空间、片段与索引状态。
+
+## 2. 维护语句
+
+| 语句 | 用途 | 注意 |
+| --- | --- | --- |
+| `OPTIMIZE` | 合并数据片段、物化删除并重写文件 | 产生新版本，不回收磁盘 |
+| `VACUUM` | 删除保留集合之外的旧版本与无引用文件 | 不合并数据片段 |
+| `CREATE INDEX ... WITH (mode = ...)` | 维护索引：追加、合并、重训或整理段 | 只写索引名，`ON` 可省略 |
+| `ANALYZE TABLE` | 刷新统计摘要 | 不收集列统计 |
+
+- 目标写表名（按 `search_path` 解析）或数据集路径；`TABLE` 关键字可选。
+- 不带目标的 `OPTIMIZE` 与 `VACUUM` 作用于当前数据库的全部 `live` 表；写成 `OPTIMIZE TABLE` 或 `VACUUM TABLE` 后必须给目标。
+- `OPTIMIZE` 后可加 `FRAGMENTS` 子句，按 fragment 编号列表或 `WHERE` 表达式选择片段；可同时写 `WITH (... )`，语法与选项见 OPTIMIZE 页。
+- 索引维护用 `CREATE INDEX` 的模式，只写索引名；旧的 `OPTIMIZE INDEX` 独立语句已删除，旧写法返回 `42601`。
+- `ANALYZE TABLE` 只写表名；不带 `TABLE` 的 `ANALYZE` 不由本语句处理。
+- 三条维护语句返回 `Operation`、`Target`、`MetricsJSON` 三列；`ANALYZE TABLE` 返回 7 列摘要；`CREATE INDEX` 各模式返回 `Mode`、`Target`、`MetricsJSON`。
+- 维护语句（`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`）在自动提交下执行，显式事务内返回 `0A000`；索引维护模式（`CREATE INDEX ... WITH (mode = ...)`）在事务内可执行但立即生效、不随事务回滚。
+- 只读副本或只读 catalog 上执行返回 `25006`；语句被客户端取消返回 `57014`。
+
+## 3. 共同规则
+
+- 维护语句不使用事务包裹；需要回滚或重试时按步骤重跑。
+- 先确认目标与影响范围，再执行维护；大表分批或安排在低峰。
+- 维护期间写入会与压实竞争；必要时先降载或停写。
+- 维护语句返回操作、目标与指标；记录关键指标。
+- 维护后再执行统计，避免计划使用过期摘要。
+- 备份与维护不要同时进行，避免备份读到中间状态。
+
+## 4. OPTIMIZE
+
+- `OPTIMIZE` 做数据压实：合并小片段、物化删除、重写文件，产生新的数据集版本；不回收旧文件。
+- 默认在同一流程中内联维护已有索引：`index_maintenance` 默认 `true`，`index_mode` 支持 `append`、`merge`、`retrain`；关闭内联可用 `index_maintenance = false`。
+
+- `FRAGMENTS [id, ...]` 按编号列表选择 fragment；`FRAGMENTS WHERE <expression>` 按条件选择；列表可为空。
+- `FRAGMENTS WHERE` 暴露 `fragment_id`、`num_rows`、`disk_bytes` 三个 `BIGINT` 列，支持标量表达式与 `AND`、`OR`、`NOT`、`IN`、`BETWEEN`、`IS NULL`。
+- `FRAGMENTS` 只能用于带目标的 `OPTIMIZE`，不能用于裸 `OPTIMIZE` 或 `VACUUM`。
+- 裸 `OPTIMIZE` 后不能写 `WITH`；`OPTIMIZE INDEX ...` 旧写法返回 `42601`。
+- `num_rows` 或 `disk_bytes` 未知时为 SQL NULL；引用未知列或表别名返回 `42703`。
+- `FRAGMENTS WHERE` 使用子查询返回 `0A000`；表达式不是布尔值按 `WHERE` 规则拒绝。
+
+对准备块留下的表执行一次带目标的 `OPTIMIZE`，再查空间函数看压实前后的变化：
+
+```sql
+OPTIMIZE TABLE analytics.public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ live_bytes | reclaimable_bytes
+------------+-------------------
+       1670 |              2911
+(1 row)
+```
+
+- 结果三列是 `Operation`、`Target`、`MetricsJSON`：`Target` 是数据集路径，`MetricsJSON` 记录本次压实的 `fragments_removed`、`fragments_added`、`files_removed`、`files_added` 计数。
+- 压实后 `live_bytes` 不变、`reclaimable_bytes` 反而变大：`OPTIMIZE` 只产生新版本，旧文件仍占空间，要等 `VACUUM` 回收。
+- 字节计数与 fragment 数随数据、文件布局与执行次数变化，按趋势看，不逐次对齐；只看 `reclaimable_bytes > 0` 就说明还有可回收空间。
+- `OPTIMIZE` 必须在自动提交下执行；显式事务内返回 `0A000`。
+
+## 5. VACUUM 与 ANALYZE TABLE
+
+- `VACUUM` 删除保留集合之外的旧版本与无引用文件，不合并数据片段；回收后 `pg_reclaimable_bytes` 归零。
+- `VACUUM` 不带目标作用于当前库全部 `live` 表；`VACUUM TABLE` 必须给目标。
+- `ANALYZE TABLE` 为当前数据集版本写一行摘要：行数、片段、`disk_bytes` 与快照标识。
+- `DELETE`、`OPTIMIZE` 这类写出新版本的语句让旧摘要不再服务，`pg_class.reltuples` 变为 NULL，直到再次分析；只追加的 `INSERT` 不会。
+- `ANALYZE TABLE` 不收集列统计，`pg_stats` 始终为空。
+- `OPTIMIZE` 后旧文件仍占空间，回收后空间才下降。
+
+接着上一步压实产生的可回收空间执行 `VACUUM`，再为当前版本写统计摘要：
+
+```sql
+VACUUM TABLE analytics.public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":4353,"old_versions":5,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":69413,"mem_wal_wal_entries_removed":1}
+(1 row)
+
+ live_bytes | reclaimable_bytes
+------------+-------------------
+       1670 |                 0
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |       3314 | lance-version:000000000006
+(1 row)
+
+ reltuples
+-----------
+         3
+(1 row)
+```
+
+- `VACUUM` 返回 `Operation`、`Target`、`MetricsJSON`；`bytes_removed` 与 `old_versions` 是本次回收的字节与旧版本数，`mem_wal_*` 是随之清理的 WAL 计数。回收后 `reclaimable_bytes` 归零。
+- `VACUUM` 只删除保留集合之外的旧版本与无引用文件，不合并数据片段；合并片段是 `OPTIMIZE` 的职责。
+- `ANALYZE TABLE` 返回 7 列摘要（`catalog`、`schema`、`table`、`row_count`、`fragment_count`、`disk_bytes`、`snapshot_id`）；`pg_class.reltuples` 反映这份摘要。
+- `disk_bytes`、`snapshot_id` 与回收字节数随数据与执行次数变化；示例数值来自一次实际执行。
+
+## 6. 索引维护模式
+
+| 模式 | 作用 | 要求 |
+| --- | --- | --- |
+| `append` | 追加新分片或为未覆盖 fragment 建段 | 索引不存在时可创建部分索引 |
+| `merge` | 合并已有索引段 | 索引必须存在 |
+| `retrain` | 重训向量索引并替换段 | 仅向量索引且必须存在 |
+| `consolidate` | 按行数预算或段列表整理向量段 | 仅向量索引且必须存在 |
+
+- 维护已有索引只写索引名；`ON` 可省略；写了则列、类型、参数必须与现有索引一致。
+- `create` 与 `replace` 用于创建或替换重建；`IF NOT EXISTS` 只用于 `create`。
+- `retrain` 与 `consolidate` 仅适用于向量索引；对标量索引执行会报错。
+- 旧格式段、缺少覆盖位图或混合 row-id / row-address 域的索引会被拒绝并要求重建。
+- `CREATE INDEX` 返回 `Mode`、`Target`、`MetricsJSON`；覆盖与未覆盖 fragment 用 `pg_catalog.hyleon_index` 查看。
+
+为这张表先建 `BTREE` 索引 `events_idx`，再用 `append` 追加、用 `merge` 合并索引段，最后用 `SHOW INDEXES` 核对覆盖行数：
+
+```sql
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+CREATE INDEX events_idx WITH (mode = 'append');
+CREATE INDEX events_idx WITH (mode = 'merge', num_indices_to_merge = 2);
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":6,"dataset_version_after":7,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                                                   MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":7,"dataset_version_after":7,"segments_before":1,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"requested_fragments":[],"added_fragments":[],"skipped_fragments":[],"tasks":0,"new_segments":0,"removed_segments":0}
+(1 row)
+
+ Mode  |                  Target                   |                                                                                                                            MetricsJSON
+-------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/events.lance | {"mode":"merge","index_name":"events_idx","created":false,"dataset_version_before":7,"dataset_version_after":7,"segments_before":1,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":0,"new_segments":0,"removed_segments":0,"num_indices_to_merge":2}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+```
+
+- `create` 建立索引并把 `dataset_version` 从 6 推到 7，`segments_before` 为 0、`segments_after` 为 1；`rows_indexed` 为 3。
+- `append` 与 `merge` 在索引已存在时只写索引名（`ON` 可省略）；本例没有新增 fragment，`requested_fragments`、`added_fragments`、`skipped_fragments` 均为空，`tasks` 为 0。
+- 返回三列只有 `Mode`、`Target`、`MetricsJSON`；`SHOW INDEXES FROM` 给出 `index_name`、`index_type`、`columns`、`rows_indexed`、`size_bytes` 与 `details`。
+- `retrain` 与 `consolidate` 只用于向量索引；`merge`、`retrain`、`consolidate` 要求索引已存在，否则返回 `42704`。
+- `MetricsJSON` 的 `size_bytes`、`dataset_version_*` 与 `segments_*` 随数据与执行顺序变化，按当前输出核对。
+
+## 7. 维护顺序
+
+顺序固定为：压实 → 回收 → 索引 → 统计。
+
+1. `OPTIMIZE` 合并片段并物化删除，产生新版本；默认内联维护已有索引。
+2. `VACUUM` 删除旧版本与无引用文件，回收磁盘空间。
+3. 需要定向维护时执行 `CREATE INDEX ... WITH (mode = 'append'/'merge'/'retrain'/'consolidate')`。
+4. `ANALYZE TABLE` 刷新统计摘要，让计划估算更准。
+5. 抽样查询与空间检查，记录维护前后指标。
+
+- 只做 `OPTIMIZE` 会留下旧文件；只做 `VACUUM` 不会整理片段。
+- 索引整理按查询重要性排序，不必每次全都重训。
+- 统计必须在数据变化后重跑。
+- 写入产生新版本，维护整理旧版本；窗口内写入会产生新的旧版本，窗口结束后可能还需要再跑一次回收。
+
+## 8. 维护窗口
+
+| 阶段 | 动作 | 注意 |
+| --- | --- | --- |
+| 确认目标 | 列出表、片段与索引 | 大表优先并评估窗口长度 |
+| 通知 | 告知维护窗口与影响 | 写入密集业务提前降载 |
+| 压实 | `OPTIMIZE`，可带 `FRAGMENTS` 与 `WITH` | 写放大明显，避开高峰 |
+| 回收 | `VACUUM` | 在压实后执行，回收才明显 |
+| 索引 | `CREATE INDEX ... WITH (mode = ...)` | 按查询重要性排序 |
+| 统计 | `ANALYZE TABLE` | 维护后必须执行 |
+| 验证 | 抽样查询与空间检查 | 记录维护前后数字 |
+
+- 维护窗口内避免并发 DDL 与大查询。
+- 长维护由客户端取消返回 `57014`；先检查已完成步骤。
+- 维护失败时记录 SQLSTATE 与目标，按步骤重跑。
+- 维护失败先看 SQLSTATE：`0A000` 表示在事务里，`57014` 表示语句被取消，`58030` 表示存储问题。
+
+## 9. 核查指标
+
+| 指标 | 关注点 | 核对方式 |
+| --- | --- | --- |
+| 行数与片段 | 压实后片段数下降 | 统计摘要或表摘要 |
+| 空间 | 压实后回收前仍有可回收空间 | 空间函数对比 |
+| 可回收空间 | 回收后归零或下降 | `pg_reclaimable_bytes` |
+| 索引状态 | 索引名、模式与是否重训 | `SHOW INDEXES FROM` 与 `hyleon_index` |
+| 统计摘要 | 行数、片段、`disk_bytes` 与快照标识 | `ANALYZE TABLE` 结果 |
+| 计划 | 维护后估算与扫描行数 | `EXPLAIN` |
+
+- `OPTIMIZE` 后旧文件仍占空间，回收后空间才下降。
+- `ANALYZE TABLE` 不收集列统计；列统计相关入口为空。
+- 指标字节数随执行次数与数据变化，按趋势看，不逐次对齐。
+- 只记录关键数字：行数、片段数、可回收空间与索引状态。
+- 维护后按 `SHOW INDEXES`、`pg_class` 与 `pg_reclaimable_bytes` 核对。
+
+在索引维护之后核对统计摘要与空间口径；建索引把数据集推进到新版本，旧摘要不再服务，`reltuples` 变空，再执行一次 `ANALYZE TABLE` 才对齐：
+
+```sql
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+           |         1 |       1670
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |       5650 | lance-version:000000000007
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         3 |         1 |       1670
+(1 row)
+
+ live_bytes | reclaimable_bytes
+------------+-------------------
+       1670 |                 0
+(1 row)
+```
+
+- `ANALYZE TABLE` 之后 `reltuples` 从空变回 3：`CREATE INDEX` 推进了数据集版本，旧摘要过期；`DELETE` 与 `OPTIMIZE` 同样会让摘要过期，只追加的 `INSERT` 不会。
+- `fragments` 与 `disk_bytes` 来自 `pg_class` 的元信息；`disk_bytes` 与 `live_bytes` 口径不同，不要混用。
+- `pg_reclaimable_bytes` 为 0 说明当前没有可回收空间；维护前后各查一次即可比对。
+- 字节数与 `snapshot_id` 随数据与执行次数变化，示例数值来自一次实际执行。
+
+## 10. 错误处理
+
+| SQLSTATE 或现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| `0A000` | 维护语句在显式事务内执行 | 改自动提交后重跑 |
+| `25006` | 只读副本或只读 catalog | 切到可写实例 |
+| `57014` | 语句被客户端取消 | 检查已完成步骤并分批 |
+| `42P01` | 表或索引不存在 | 核对目标与 catalog |
+| `42601` | 语法错误，或使用已删除的 `OPTIMIZE INDEX` 写法 | 对照语句页与索引维护模式 |
+| `42703` | `FRAGMENTS WHERE` 引用未知列 | 核对 `fragment_id`、`num_rows`、`disk_bytes` |
+| `58030` | 未知选项或存储问题 | 核对选项与存储状态 |
+| 维护后计划仍慢 | 未执行统计或索引未整理 | 补跑 `ANALYZE TABLE` 与索引维护 |
+
+四类常见错误各执行一次，把 `VERBOSITY` 设为 `sqlstate` 只看 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+-- ERROR: 42601
+OPTIMIZE TABLE;
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'merge');
+-- ERROR: 42601
+OPTIMIZE INDEX events_idx;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+ERROR:  42601
+ERROR:  42704
+ERROR:  42601
+```
+
+- 显式事务里执行维护语句返回 `0A000`，回滚后改自动提交重跑；`ROLLBACK` 返回命令标签 `ROLLBACK`。
+- `OPTIMIZE TABLE` 不带目标返回 `42601`；已删除的 `OPTIMIZE INDEX` 写法也返回 `42601`，索引维护改用 `CREATE INDEX ... WITH (mode = ...)`。
+- `CREATE INDEX <索引> WITH (mode = 'merge')` 在索引不存在时返回 `42704`；先 `create` 或换 `append`。
+- 错误块用 `-- ERROR: <SQLSTATE>` 标注预期失败，输出块里只留 `ERROR:  <SQLSTATE>` 行，不带 psql 定位前缀。
+
+## 11. 升级前检查
+
+- 确认当前部署版本与目标版本，记录升级前版本。
+- 保存关键对象列表、行数、空间与索引状态。
+- 保存关键查询的 `EXPLAIN` 结果与耗时。
+- 确认备份可用并演练过恢复流程。
+- 确认维护窗口与回退点。
+- 检查扩展与自建函数声明；声明记在元数据存储里，重启后自动恢复，不需要在启动脚本里重放。
+- 记录升级步骤、负责人、验证项与回退步骤。
+
+## 12. 升级后核对
+
+- 核对服务启动与连接，确认健康检查通过。
+- 核对 catalog 与对象状态，确认表、索引与视图可访问。
+- 抽样查询关键表，核对行数与排序结果。
+- 核对索引状态与统计摘要，必要时执行 `ANALYZE TABLE`。
+- 对比关键查询计划与维护前后空间。
+- 检查扩展与函数声明状态，确认 `hyleon_functions()` 里没有 `unavailable` 与 `restore_error`。
+- 记录升级结果、异常与处理动作。
+
+## 13. 性能与批量
+
+- 大表维护分批或安排在低峰，避免写入高峰冲突。
+- 只整理需要的索引，减少写放大与窗口占用。
+- 维护前先降低写入负载，减少压实期间的新版本。
+- 维护后抽样验证，不做全量扫描。
+- 长任务记录开始与结束时间，便于评估窗口。
+- 压实需要接近目标表数据量的临时空间；窗口内同时维护多张表时按总量估算。
+
+## 14. 客户端实践
+
+- 维护脚本不使用显式事务，逐步执行并记录每步结果。
+- 客户端检查语句退出状态与 SQLSTATE，区分取消与失败。
+- 维护窗口前通知相关业务，并准备回退步骤。
+- 升级脚本记录版本、检查项与验证结果。
+- 不把维护命令与业务写入混在同一批任务。
+
+## 15. 检查清单
+
+- 维护目标与影响范围已确认。
+- 顺序为压实、回收、索引、统计。
+- 维护在自动提交下执行，避开业务高峰。
+- 可写实例与 catalog 正确，只读目标不执行维护。
+- 旧 `OPTIMIZE INDEX` 写法未出现在新脚本。
+- 维护后记录行数、片段、空间与索引状态。
+- 升级前备份可用，升级后核对对象与计划。
+- 扩展与函数声明在重启后可重建。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 16. 记录模板
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 时间与版本 | 维护或升级时间与版本 |
+| 目标 | 表、索引与 catalog |
+| 步骤 | 压实、回收、索引、统计与验证 |
+| 片段 | 选择方式、requested/added/skipped 与 tasks |
+| 指标 | 行数、片段数、空间与索引状态 |
+| 异常 | SQLSTATE、目标与处理动作 |
+| 回退 | 备份、回退点与负责人 |
+
+## 17. 参数核对
+
+| 参数或输入 | 核对项 | 常见问题 |
+| --- | --- | --- |
+| 目标表 | 名称与 schema 正确 | 找不到或误维护其他表 |
+| 目标索引 | 索引名存在 | 旧写法 `OPTIMIZE INDEX` 报 `42601` |
+| `FRAGMENTS` | 仅带目标的 `OPTIMIZE` 可用 | 裸 `OPTIMIZE` 或 `VACUUM` 使用报错 |
+| `FRAGMENTS WHERE` | 表达式中列名与类型 | 引用未知列报 `42703` |
+| 维护顺序 | 压实、回收、索引、统计 | 只压实不回收 |
+| 事务模式 | 自动提交 | 显式事务报 `0A000` |
+| 只读目标 | catalog 或副本可写 | 执行报 `25006` |
+| 窗口 | 是否避开业务高峰 | 写入冲突或超时 |
+| 统计 | 数据变化后重跑 | 计划估算偏差 |
+
+## 18. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| OPTIMIZE 后为什么空间没下降 | 压实只产生新版本，需要 VACUUM 回收 |
+| VACUUM 会合并片段吗 | 不会；它只删除旧版本与无引用文件 |
+| OPTIMIZE INDEX 还能用吗 | 不能；独立语句已删除，返回 42601，索引维护改用 CREATE INDEX 模式 |
+| OPTIMIZE 默认维护索引吗 | 默认内联维护已有索引，index_maintenance 默认 true |
+| FRAGMENTS 能用于 VACUUM 吗 | 不能；只用于带目标的 OPTIMIZE |
+| 维护能在事务里执行吗 | 不能；显式事务内返回 `0A000` |
+| 只读副本能维护吗 | 不能；返回 `25006` |
+| ANALYZE TABLE 收集列统计吗 | 不收集；只写表级统计摘要 |
+| 维护后为什么还要跑统计 | 数据变化后摘要过期，需要刷新计划估算 |
+| 升级后需要重新声明函数吗 | 不需要；声明记在元数据存储里，重启后自动恢复；核对 `hyleon_functions()` 状态即可 |
+
+## 19. 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 无后台自动维护 | 旧文件与碎片累积 | 按窗口显式编排维护 |
+| 维护语句不支持显式事务 | 不能回滚整批维护 | 逐步执行并记录每步结果 |
+| `FRAGMENTS` 仅带目标 `OPTIMIZE` | 裸 `OPTIMIZE` 与 `VACUUM` 不可用 | 指定目标或改用全表维护 |
+| `FRAGMENTS WHERE` 拒绝子查询与聚合 | 复杂选择受限 | 先查出 fragment 编号再用列表 |
+| 只读目标不可维护 | 返回 `25006` | 在可写实例执行 |
+| 维护有写放大 | 高峰执行影响写入 | 避开高峰并降载 |
+| 无语句级超时参数 | 长维护只能客户端取消 | 分批与缩小目标 |
+
+## 20. 排查步骤
+
+1. 记录维护或升级时间、版本、目标与步骤。
+2. 确认目标表、索引与 catalog 存在且可写。
+3. 检查是否在显式事务内执行维护。
+4. 检查顺序是否缺少回收或统计。
+5. 检查旧 `OPTIMIZE INDEX` 写法与 `FRAGMENTS` 使用位置。
+6. 检查空间、片段与索引状态是否符合预期。
+7. 维护失败或被取消时检查已完成步骤。
+8. 升级异常时核对对象状态、计划与函数声明。
+9. 记录 SQLSTATE、指标与处理动作。
+
+## 21. 维护排查清单
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| 维护报 `0A000` | 在显式事务内执行 | 改自动提交后重跑 |
+| 维护报 `25006` | 目标是只读副本或 catalog | 切到可写实例 |
+| 维护报 `42601` | 语法错误或旧 OPTIMIZE INDEX 写法 | 改用 CREATE INDEX 模式 |
+| `FRAGMENTS WHERE` 报 `42703` | 未知列或表别名 | 使用 fragment_id、num_rows、disk_bytes |
+| 压实后空间不降 | 未执行回收 | 补跑 VACUUM |
+| 回收后空间仍高 | 仍有旧版本或片段未压实 | 先压实再回收 |
+| 计划估算偏差 | 统计摘要过期 | 执行 ANALYZE TABLE |
+| 索引查询变慢 | 索引分片未整理 | 用 CREATE INDEX 维护模式整理 |
+| 维护被取消 | 客户端取消或窗口不足 | 检查已完成步骤并分批 |
+
+## 22. 维护记录示例
+
+| 字段 | 示例内容 | 核对 |
+| --- | --- | --- |
+| 时间 | 维护窗口起止时间 | 与通知一致 |
+| 版本 | 当前部署版本 | 与发布记录一致 |
+| 目标 | 表名与 schema | 清单核对 |
+| 步骤 | 压实、回收、索引、统计 | 顺序正确 |
+| 片段 | 选择方式与 requested/added/skipped | 与实际一致 |
+| 空间 | 维护前后可回收空间 | 回收后下降 |
+| 片段数 | 维护前后片段数 | 压实后下降 |
+| 索引 | 索引名、模式与重训结果 | 与需求一致 |
+| 统计 | 行数、字节与快照标识 | 摘要已刷新 |
+| 计划 | 关键查询扫描行数 | 与升级前对比 |
+| 并发 | 窗口内写入与查询 | 无高峰冲突 |
+| 回退 | 备份与回退点 | 可用 |
+
+## 23. FRAGMENTS 选择
+
+`FRAGMENTS` 只用于带目标的 `OPTIMIZE`，支持编号列表与条件表达式两种形式：
+
+| 形式 | 示例 | 作用 |
+| --- | --- | --- |
+| 编号列表 | `OPTIMIZE TABLE t FRAGMENTS [12, 15, 27]` | 只压实列出的 fragment |
+| 空列表 | `OPTIMIZE TABLE t FRAGMENTS []` | 不选中任何 fragment |
+| 条件表达式 | `OPTIMIZE TABLE t FRAGMENTS WHERE disk_bytes < 67108864` | 按 fragment 明细筛选 |
+| 组合选项 | `OPTIMIZE TABLE t FRAGMENTS [12] WITH (index_maintenance = false)` | `WITH` 写在 `FRAGMENTS` 之后 |
+
+- `FRAGMENTS WHERE` 可用列：`fragment_id`、`num_rows`、`disk_bytes`，类型均为 `BIGINT`。
+- 支持 `NOT`、`IN`、`BETWEEN`、`IS NULL`、算术、`CASE`、`CAST`、函数，以及 `AND`、`OR` 与括号。
+- `num_rows` 或 `disk_bytes` 未知时值为 SQL NULL；条件为 NULL 的行不匹配。
+- 引用未知列或未知表别名返回 `42703`；子查询返回 `0A000`。
+- 裸 `OPTIMIZE` 不能带 `WITH`；`VACUUM` 不接受 `FRAGMENTS`。
+- 目标表名可用列前缀限定，例如 `events.fragment_id`。
+
+## 24. 索引维护命令
+
+索引维护只写索引名，`ON` 可省略；已存在索引的列、类型与参数必须一致：
+
+| 场景 | 命令示例 | 说明 |
+| --- | --- | --- |
+| 追加段 | `CREATE INDEX events_idx WITH (mode = 'append');` | 追加新分片或处理未覆盖 fragment |
+| 合并段 | `CREATE INDEX events_idx WITH (mode = 'merge', num_indices_to_merge = 2);` | 合并已有索引段 |
+| 重训向量索引 | `CREATE INDEX embedding_idx WITH (mode = 'retrain');` | 仅向量索引 |
+| 整理向量段 | `CREATE INDEX embedding_idx WITH (mode = 'consolidate', max_rows_to_consolidate = 1048576);` | 仅向量索引 |
+
+- `append` 在索引不存在时可创建部分索引；需要指定 fragment 时使用 `FROM (<query>)`。
+- `merge`、`retrain` 与 `consolidate` 要求索引已存在；向量段整理可按行数预算或段列表。
+- `retrain` 与 `consolidate` 对非向量索引报错；旧格式段、缺少覆盖位图或域不匹配会被拒绝。
+- 维护结果用 `Mode`、`Target`、`MetricsJSON` 返回；覆盖与未覆盖 fragment 查 `pg_catalog.hyleon_index`。
+- 索引维护模式在事务内可执行但立即生效、不随事务回滚；维护语句在事务内返回 `0A000`。
+
+## 25. OPTIMIZE 选项
+
+| 选项 | 类型 | 说明 |
+| --- | --- | --- |
+| `index_maintenance` | 布尔 | 是否内联维护已有索引，默认 `true` |
+| `index_mode` | 字符串 | 内联维护方式：`append`、`merge`、`retrain`，默认 `append` |
+| `num_indices_to_merge` | 正整数 | 仅 `merge` 使用 |
+| `target_rows_per_fragment` | 正整数 | 压实目标每个 fragment 的行数 |
+| `max_rows_per_group` | 正整数 | 每个行组的最大行数 |
+| `max_bytes_per_file` | 正整数 | 单个数据文件字节上限 |
+| `materialize_deletions` | 布尔 | 是否物化删除 |
+| `materialize_deletions_threshold` | 数值 | 物化删除阈值 |
+| `num_threads` | 正整数 | 压实并行线程数 |
+| `batch_size` | 正整数 | 批处理大小 |
+| `max_source_fragments` | 非负整数 | 单次压实源 fragment 上限，0 表示不设上限 |
+| `max_overlays_per_fragment` | 正整数 | 每个 fragment 的 overlay 文件数上限，默认 10 |
+
+- 内联索引维护只接受与索引维护相关的三个选项；完整索引参数见 CREATE INDEX 页。
+- 未知选项返回 `58030`；非布尔或非正整数值按错误处理。
+- 选项值转成 JSON 后由服务端校验；不写时使用默认值。
+
+## 26. 维护 SQLSTATE
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `0A000` | 在显式事务内执行维护语句（`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`） | 改为自动提交执行；索引维护模式可放事务内 |
+| `42601` | 缺目标、`OPTIMIZE TABLE` 无目标、裸 `OPTIMIZE` 后写 `WITH`、旧 `OPTIMIZE INDEX` 写法、`FRAGMENTS` 语法错误 | 对照语句页语法 |
+| `42703` | `FRAGMENTS WHERE` 引用未知列或表别名 | 使用 `fragment_id`、`num_rows`、`disk_bytes` |
+| `42P01` | 目标表或索引不存在 | 核对 catalog 与对象名 |
+| `25006` | 在只读副本或只读 catalog 上执行维护 | 切到可写实例 |
+| `57014` | 语句被客户端取消 | 检查已完成步骤并分批重试 |
+| `58030` | 未知选项、非布尔值或存储问题 | 核对选项与存储状态 |
+| `42P07` | 创建同名索引且未写幂等选项 | 用 `IF NOT EXISTS` 或替换重建 |
+
+- 错误处理后先核对目标状态与已产出的版本。
+- 不要立刻重跑整批维护；先确认失败发生在哪一步。
+
+## 27. 维护演练
+
+1. 准备一张演示表与索引，记录维护前的行数、空间与索引状态。
+2. 执行 `OPTIMIZE` 并观察片段数与版本变化。
+3. 执行 `VACUUM` 并确认可回收空间下降。
+4. 执行一次索引维护模式并核对 `Mode` 与覆盖情况。
+5. 执行 `ANALYZE TABLE` 并核对摘要与计划估算。
+6. 记录演练结果、耗时、异常与回退步骤。
+
+- 演练在隔离环境或低峰进行，避免影响生产。
+- 演练发现的问题进入待办并跟踪关闭。
+- 保留演练脚本与输出，便于升级后对照。
+- 记录演练时间、版本与参与人。
+- 演练前确认备份与回退点可用。
+- 演练中一次只执行一个维护目标，便于定位结果。
+- 演练后清理演示对象与临时目录。
+
+## 28. 相关
+
+- [备份与恢复](/tutorial/backup-restore/)
+- [维护](/administration/maintenance/)
+- [OPTIMIZE](/sql-language/other-statements/optimize/)
+- [CREATE INDEX](/sql-language/ddl/create-index/)
+- [升级](/administration/upgrades/)
+- [快速开始](/tutorial/)

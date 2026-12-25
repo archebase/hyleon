@@ -1,0 +1,615 @@
+---
+title: Query tuning
+description: "Quick start: fix a baseline, read plans, rewrite predicates, create a single-column index, refresh statistics and retest slow queries."
+sidebar:
+  order: 41
+---
+
+## Scope
+
+After [SQL execution](/en/tutorial/how-sql-executes/) and [Reading performance with EXPLAIN](/en/tutorial/explain-and-performance/), work through one tuning loop on a sample table: baseline and statistics, reading plans, rewriting predicates and pagination, creating a single-column index, refreshing statistics and retesting, one variable at a time. For the full method and anti-patterns see [Query tuning](/en/sql-language/query-tuning/); for plan fields see [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/). Output here is captured with `psql -X -P pager=off` and trailing spaces stripped; examples run in the `analytics` database, `public` schema.
+
+## 1. Prepare the sample table
+
+Create `events` in the `analytics` database `public` schema and insert six rows; `label` takes three values and each `score` is distinct, so every rewrite below is retested on the same data:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_label_idx;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (
+    id    BIGINT,
+    label VARCHAR,
+    ts    BIGINT,
+    score DOUBLE
+);
+INSERT INTO public.events VALUES
+    (1, 'alpha', 10, 0.9),
+    (2, 'beta',  20, 0.4),
+    (3, 'alpha', 30, 0.7),
+    (4, 'gamma', 40, 0.2),
+    (5, 'beta',  50, 0.8),
+    (6, 'alpha', 60, 0.5);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+- `CREATE DATABASE ... LOCATION` registers the storage path; `USE analytics` switches the session's default catalog to `analytics`, and later blocks run in that session.
+- `DROP INDEX IF EXISTS` and `DROP TABLE IF EXISTS` make the preparation block re-runnable; `DROP INDEX` returns a `Count` result set and `DROP TABLE` returns a command tag.
+- `CREATE OR REPLACE TABLE` drops and recreates the same-named table; `INSERT` returns a `Count` result set plus the `INSERT 0 6` tag.
+- Every example after this block depends on this table; fix a baseline before changing data.
+
+## 2. Fix the baseline and statistics
+
+Before tuning, take a baseline of the data: `ANALYZE TABLE` writes the statistics summary and the extended `pg_class` columns show the summary and space:
+
+```sql
+ANALYZE TABLE public.events;
+SELECT reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         6 |              1 |      38069 | lance-version:000000000002
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         6 |         1 |      36565
+(1 row)
+```
+
+- `ANALYZE TABLE` returns one summary row (catalog, schema, table, `row_count`, `fragment_count`, `disk_bytes`, `snapshot_id`); `reltuples`, `fragments` and `disk_bytes` come from the statistics summary and metadata.
+- `disk_bytes` and `snapshot_id` vary with data, file layout and how many times the statements ran; do not compare absolute values across instances. `reltuples` and `row_count` are the source of row estimates.
+- Record this baseline (row count, fragment count and query results); each later step changes one variable and compares against it.
+- Without a statistics summary, row estimates are unreliable; `pg_stats` currently collects no column statistics and is always empty.
+
+## 3. Read the plan first
+
+Look at the plan for the query you want to tune and check where the predicate lands and what the estimated row count is:
+
+```sql
+EXPLAIN SELECT id, score
+FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                                 explain_value
+---------------+----------------------------------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1                                                          +
+               | └── LanceTableScan_1, path=events.lance, Filters="(label = 'alpha'), optional: Dynamic Filter (score)", rows=1+
+               |
+(1 row)
+```
+
+- `EXPLAIN` returns two columns, `explain_key` and `explain_value`. Plain `EXPLAIN` sets `explain_key` to `physical_plan` and only shows the plan without executing the statement; `EXPLAIN ANALYZE` executes it, switches `explain_key` to `analyzed_plan`, and adds `actual_rows`, `act_bytes` and timing.
+- The plan text is a two-level tree: the root operator is the sort-and-truncate node (`TopN_2`, `Order By="score DESC, id ASC"`, `Top=2`) and its child is the scan (`LanceTableScan_1`, `path=events.lance`). The `rows=1` at the end of a line is the estimated row count; the trailing `+` is how psql marks a multi-line value and is not part of the plan.
+- Predicates that depend only on scanned columns (here `label` and `score`) push down to the scan node: `Filters="(label = 'alpha'), optional: Dynamic Filter (score)"` sits on the scan line itself. Read the estimate from `rows=1`, which comes from the `ANALYZE TABLE` summary written in the previous section.
+- Operator names, parameter names and their order are internal details that can change across versions; judge by whether the predicate is on the scan line and whether the predicate and `rows` agree, not by the operator name. After a rewrite, read the plan again and compare predicate position and estimated rows instead of only looking at timing numbers.
+
+## 4. Rewrite the predicate and check the result
+
+Write the filter so it depends only on scanned columns: `label = 'alpha'` and `score >= 0.7` both compare the column directly:
+
+```sql
+SELECT id, score FROM public.events
+WHERE label = 'alpha' AND score >= 0.7
+ORDER BY score DESC, id;
+```
+
+```text
+ id | score
+----+-------
+  1 |   0.9
+  3 |   0.7
+(2 rows)
+```
+
+- The result matches the pre-rewrite result: `ORDER BY score DESC, id` gives tied scores a deterministic order, and the first requirement of any rewrite is an unchanged result set.
+- Wrapping a column in a function (such as `lower(label) = 'alpha'`), casting both sides or using runtime parameters usually blocks pushdown; handle the constant side or the application, or normalise case when writing.
+- Seeing `Filters=(lower(label) = 'alpha')` on the lower node only means the expression was pushed down; whether an index is usable depends on the indexed column — an index matches the original `label` values.
+- Change one thing at a time: rewrite the predicate, retest the result and plan, then add the index.
+
+Wrapping `label` in a function leaves the filter on the scan node, but the expression itself stays inside `Filters=`; compare it with the plan from the previous section and look at whether the filter position and the predicate form changed:
+
+```sql
+EXPLAIN SELECT id, score
+FROM public.events
+WHERE lower(label) = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                                     explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1                                                                 +
+               | └── LanceTableScan_1, path=events.lance, Filters="(lower(label) = 'alpha'), optional: Dynamic Filter (score)", rows=1+
+               |
+(1 row)
+```
+
+- `Filters=` becomes `(lower(label) = 'alpha')`: the filter is still on the scan node, but the column inside the expression is wrapped in a function, so the single-column index on the original `label` values cannot match that predicate.
+- The plan shape alone does not prove an index was used; whether the index matches depends on the predicate being a bare comparison against the indexed column — see the `EXPLAIN ANALYZE` after index creation in the next section.
+
+## 5. Create a single-column index
+
+`label` is the high-frequency equality column, so create a single-column `BTREE` index on it:
+
+```sql
+CREATE INDEX events_label_idx ON public.events USING BTREE (label);
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                   MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_label_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":6,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- Indexes cover one column each; split multi-column filters into several single-column indexes. Use `BTREE` for equality and range filters, `INVERTED` for text search and `IVF_*` for vector nearest neighbours.
+- The result has three columns, `Mode`, `Target` and `MetricsJSON`: `rows_indexed` checks index coverage and `size_bytes` varies with data and build parameters.
+- Run `ANALYZE TABLE` again after creating an index so estimates are not based on the old distribution; whether an index helps shows in the plan via predicates on scans, not by intuition.
+- Keep few indexes on write-heavy tables: indexes grow with writes and need maintenance, and dropping one does not reclaim space immediately — run `VACUUM` in a maintenance window.
+
+Confirm the index exists and check coverage with `SHOW INDEXES`:
+
+```sql
+SHOW INDEXES FROM public.events;
+```
+
+```text
+    index_name    | index_type | columns | rows_indexed | size_bytes | details
+------------------+------------+---------+--------------+------------+---------
+ events_label_idx | BTREE      | label   |            6 |       1462 | {}
+(1 row)
+```
+
+- Check `rows_indexed` against the table row count; with partial coverage it counts only active rows of covered fragments, and uncovered parts appear in `pg_catalog.hyleon_index.uncovered_fragments`.
+- `size_bytes` comes from the segment file list synced to the current version and varies with data volume, index type and maintenance.
+
+After creating the index, rerun the same query with `ANALYZE` to see actual rows and scanned rows; the `label = 'alpha'` filter in `Filters=` is unchanged, and the 3 rows the scan node reads are all rows the filter matches (the outer `LIMIT 2` returns two of them):
+
+```sql
+EXPLAIN ANALYZE SELECT id, score
+FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                                                                                             explain_value
+---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1, actual_rows=2, act_bytes=32 bytes, time=51.58us                                                                                                                                 +
+               | └── TableScan_1, path=events.lance, Filters="(label = 'alpha'), optional: Dynamic Filter (score)", scan_wall=2.78ms, scan_parallelism=1, rows_scanned=3, bytes_decoded=96, ..., rows=1, actual_rows=3, act_bytes=48 bytes, time=2.61ms+
+               |
+(1 row)
+```
+
+- `explain_key` becomes `analyzed_plan`; the root operator gains `actual_rows=2` (two rows returned), `act_bytes` and `time`, and the scan node gains `scan_wall`, `scan_parallelism`, `rows_scanned` and `bytes_decoded`.
+- The gap between estimated `rows=1` and `actual_rows=3` comes from the statistics summary holding row counts only; `time` and `scan_wall` vary with machine, load and run count and are only good for before/after comparison on the same instance — do not treat them as fixed output.
+- Use `EXPLAIN (FORMAT JSON)` when you need finer pushdown verdicts and the projected columns; the definition of `Filters` and the JSON detail are in [Reading performance with EXPLAIN](/en/tutorial/explain-and-performance/).
+- Re-run `ANALYZE TABLE` after creating an index so estimates no longer follow the old distribution; whether the index matches the predicate shows in whether the predicate stays in the scan node's `Filters=`, not in whether the plan shape changed.
+
+Multi-column indexes are not supported yet and fail with `0A000`; split multi-column filters into separate single-column indexes:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+CREATE INDEX events_label_score_idx ON public.events USING BTREE (label, score);
+```
+
+```text
+ERROR:  0A000
+```
+
+## 6. Statistics go stale after data changes
+
+`CREATE INDEX`, `DELETE` and `OPTIMIZE` all advance the data version, and the old statistics summary no longer represents the current data: right after index creation in the previous section, `reltuples` is already empty (NULL) until `ANALYZE TABLE` runs again. A plain appending `INSERT` writes no new version, so it does not make a valid summary stale — but it does not repair a stale one either; after the `INSERT` below `reltuples` is still empty while `fragments` grows from 1 to 2:
+
+```sql
+INSERT INTO public.events VALUES (7, 'alpha', 70, 0.6);
+SELECT reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+           |         2 |      38340
+(1 row)
+```
+
+- `reltuples` is empty because the new version written by index creation made the summary stale, and the `INSERT` did not repair it; `ANALYZE TABLE` is required to recover the estimate.
+- `fragments` grows from 1 to 2 because the write creates a new fragment; data in the new fragment does not automatically enter the existing index — see index coverage in the next section.
+- With empty row estimates, plan estimates are unreliable; refresh statistics before judging a plan or a rewrite.
+- `INSERT` prints a `Count` result set before the `INSERT 0 1` tag; record output in the order it is produced.
+
+After refreshing statistics, `reltuples` recovers the accurate row count:
+
+```sql
+ANALYZE TABLE public.events;
+SELECT reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         7 |              2 |      80266 | lance-version:000000000004
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         7 |         2 |      38340
+(1 row)
+```
+
+- `ANALYZE TABLE` writes one summary row for the current dataset version only; `row_count` and `reltuples` both become 7.
+- On skewed data, validate estimate drift against actual execution; the statistics summary records row-level information and no column statistics.
+
+## 7. Rewrite pagination
+
+Large-offset pagination scans and discards the first N rows; replace it with keyset pagination based on the last sort key of the previous page:
+
+```sql
+SELECT id, label, score FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+ id | label | score
+----+-------+-------
+  1 | alpha |   0.9
+  3 | alpha |   0.7
+(2 rows)
+```
+
+The second page filters on the last row of the previous page, `(score, id) = (0.7, 3)`, keeping the same ordering and limit:
+
+```sql
+SELECT id, label, score FROM public.events
+WHERE label = 'alpha'
+  AND (score, id) < (0.7, 3)
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+ id | label | score
+----+-------+-------
+  7 | alpha |   0.6
+  6 | alpha |   0.5
+(2 rows)
+```
+
+- Keyset pagination turns "scan and discard the first N rows" into "locate by sort-key range", so scanned rows do not grow with the page number; it needs a fixed sort key (here `score DESC, id`).
+- The two pages together cover exactly the 4 rows with `label = 'alpha'` (ids 1, 3, 7, 6), matching the result set above.
+- `LIMIT` without `ORDER BY` gives unstable results; add a second key (here `id`) for tied sort keys.
+- `(score, id) < (0.7, 3)` uses a row-value comparison and is equivalent to `score < 0.7 OR (score = 0.7 AND id < 3)`.
+
+## 8. Rewrite aggregation
+
+Filter before aggregating to shrink the rows entering the aggregate; the result is a deterministic aggregate value:
+
+```sql
+SELECT label, count(*) AS rows_n, round(avg(score), 2) AS avg_score
+FROM public.events
+WHERE label IN ('alpha', 'beta')
+GROUP BY label
+ORDER BY label;
+```
+
+```text
+ label | rows_n | avg_score
+-------+--------+-----------
+ alpha |      4 |      0.68
+ beta  |      2 |       0.6
+(2 rows)
+```
+
+- Aggregate column names are recorded as measured (here `rows_n` and `avg_score`); add `ORDER BY` to give aggregate results a deterministic order.
+- Filters go in `WHERE` and filters on aggregate results in `HAVING`; narrow the input before `GROUP BY`, and join smaller aggregate outputs afterwards.
+- Counts follow the data: `alpha` has 4 rows (ids 1, 3, 6, 7) and `beta` has 2 rows.
+
+## 9. Index coverage and maintenance
+
+An index covers only the set of fragments that existed when it was built; fragments written later, or version changes from deletes, leave gaps in that coverage. The row inserted in the previous section landed in the new fragment 1, which never entered the index created in section 5; delete one row, run ANALYZE again and read the coverage columns of `pg_catalog.hyleon_index`: `rows_indexed` drops to 5, `covered_fragments` is still `{0}`, and fragment 1 shows up in `uncovered_fragments`:
+
+```sql
+DELETE FROM public.events WHERE id = 2;
+ANALYZE TABLE public.events;
+SELECT index_name, index_type, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         6 |              2 |      83940 | lance-version:000000000006
+(1 row)
+
+    index_name    | index_type | rows_indexed | covered_fragments | uncovered_fragments
+------------------+------------+--------------+-------------------+---------------------
+ events_label_idx | BTREE      |            5 | {0}               | {1}
+(1 row)
+```
+
+- `covered_fragments` and `uncovered_fragments` are sets of fragment ids; a non-empty `uncovered_fragments` means rows in uncovered fragments fall back to a scan when this table is queried.
+- `rows_indexed` counts only active rows of covered fragments; its difference from `row_count` is the part a complete index does not cover.
+- A coverage gap does not close by itself: `VACUUM` only reclaims old versions and does not touch indexes; `OPTIMIZE` runs index maintenance inline by default (see [OPTIMIZE](/en/sql-language/other-statements/optimize/)), and `index_maintenance = false` turns that off when you do not want it to touch indexes.
+
+Maintain the index with `CREATE INDEX ... WITH (mode = 'append')` to append the new fragment to the index; the returned `MetricsJSON` has `mode` set to `append` and the appended fragment listed in `added_fragments`:
+
+```sql
+CREATE INDEX events_label_idx ON public.events USING BTREE (label) WITH (mode = 'append');
+SELECT index_name, index_type, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                                                       MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_label_idx","created":false,"dataset_version_before":6,"dataset_version_after":7,"segments_before":1,"segments_after":2,"rows_indexed":6,"size_bytes":2702,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+    index_name    | index_type | rows_indexed | covered_fragments | uncovered_fragments
+------------------+------------+--------------+-------------------+---------------------
+ events_label_idx | BTREE      |            6 | {0,1}             | {}
+(1 row)
+```
+
+- `mode = 'append'` only handles uncovered fragments (here both requested and added are `[1]`) and does not rebuild existing fragments; `mode = 'create'` rebuilds the whole index and `mode = 'merge'` merges existing index segments.
+- After maintenance `covered_fragments` becomes `{0,1}` and `uncovered_fragments` is empty; `size_bytes` changes with the appended segment and should not be compared across instances.
+- Index maintenance modes can run inside a transaction, but they take effect immediately and are not undone by `ROLLBACK`; only `CREATE INDEX` (`mode = 'create'`) and `DROP INDEX` commit or roll back with the transaction.
+- Create few indexes on write-heavy tables: indexes grow with writes and need maintenance; dropping an index does not reclaim space immediately, so `VACUUM` during the maintenance window.
+
+Error branches for index maintenance and statistics refresh are measured too: an unknown `mode` value returns `42804`; index maintenance inside a transaction still succeeds but is not undone by rollback; `ANALYZE TABLE` on a missing table returns `42P01`; `psql` does not abort on error by default, so `BEGIN`/`ROLLBACK` and later statements still print their output:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_label_idx ON public.events USING BTREE (label) WITH (mode = 'bogus');
+BEGIN;
+CREATE INDEX events_label_idx ON public.events USING BTREE (label) WITH (mode = 'append');
+ROLLBACK;
+SELECT index_name, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE index_name = 'events_label_idx';
+-- ERROR: 42P01
+ANALYZE TABLE public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42804
+BEGIN
+  Mode  |                  Target                   |                                                                                                                                                       MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_label_idx","created":false,"dataset_version_before":5,"dataset_version_after":6,"segments_before":1,"segments_after":2,"rows_indexed":7,"size_bytes":2702,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ROLLBACK
+    index_name    | covered_fragments | uncovered_fragments
+------------------+-------------------+---------------------
+ events_label_idx | {0,1}             | {}
+(1 row)
+
+ERROR:  42P01
+```
+
+- `mode` accepts only `create`, `append`, `merge`, `retrain` and `consolidate`; an invalid value returns `42804`, the same code as invalid `CREATE INDEX` option combinations.
+- Index maintenance modes can run inside a transaction but take effect immediately and are not rolled back; run them under autocommit. After `ROLLBACK` coverage is still `{0,1}`.
+- `ANALYZE TABLE` on a table that does not exist returns `42P01` (object not found); check the table name and schema first.
+
+## 10. Reading pushdown verdicts from the JSON detail
+
+Plain `EXPLAIN` only prints plan text; `EXPLAIN (FORMAT JSON)` gives the same plan as JSON so a program can read the pushdown verdict, the projected columns and the estimated cardinality. The same query returns a JSON array: the root node has `name`, `children` and `extra_info`, and the scan node's `extra_info` carries the pushdown verdict, `Filters` and `Projections` (field names follow the actual output):
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, score
+FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                 explain_value
+---------------+--------------------------------------------------------------------------------
+ physical_plan | [                                                                             +
+               |     {                                                                         +
+               |         "name": "TOP_N",                                                      +
+               |         "children": [                                                         +
+               |             {                                                                 +
+               |                 "name": "__LANCE_TABLE_SCAN",                                 +
+               |                 "children": [],                                               +
+               |                 "extra_info": {                                               +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |                     "Lance Explain Verbose": "false",                         +
+               |                     "Lance Pushed Filter Parts": "1",                         +
+               |                     "Lance Pushdown Verdicts": "comparison:pushable",         +
+               |                     "Lance Dataset Cache Hit": "false",                       +
+               |                     "Lance Sampling Pushdown": "false",                       +
+               |                     "Lance Limit Offset Pushdown": "false",                   +
+               |                     "Lance Limit": "none",                                    +
+               |                     "Lance Offset": "0",                                      +
+               |                     "Lance Filter IR Bytes (Bind)": "39",                     +
+               |                     "Lance MemWAL": "true",                                   +
+               |                     "Projections": [                                          +
+               |                         "id",                                                 +
+               |                         "score"                                               +
+               |                     ],                                                        +
+               |                     "Filters": [                                              +
+               |                         "(label = 'alpha')",                                  +
+               |                         "optional: Dynamic Filter (score)"                    +
+               |                     ],                                                        +
+               |                     "Estimated Cardinality": "1"                              +
+               |                 }                                                             +
+               |             }                                                                 +
+               |         ],                                                                    +
+               |         "extra_info": {                                                       +
+               |             "Top": "2",                                                       +
+               |             "Order By": [                                                     +
+               |                 "score DESC",                                                 +
+               |                 "id ASC"                                                      +
+               |             ],                                                                +
+               |             "Estimated Cardinality": "1"                                      +
+               |         }                                                                     +
+               |     }                                                                         +
+               | ]
+(1 row)
+```
+
+- `comparison:pushable` means the comparison predicate can push down; `Projections` lists only the columns the query uses (`id` and `score`), and selecting only needed columns reduces the columns decoded by the scan.
+- `Filters` is the list of predicates pushed to the scan and `Estimated Cardinality` is the estimated cardinality. Field names are internal details that change across versions; extract just the pushdown verdict, the filters and the estimated cardinality.
+- `EXPLAIN (FORMAT JSON)` is a complement to `EXPLAIN ANALYZE`; an unknown format such as `EXPLAIN (FORMAT nonsense)` returns `22P02` rather than falling back to a text plan:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+EXPLAIN (FORMAT nonsense) SELECT 1;
+```
+
+```text
+ERROR:  22P02
+```
+
+- No column statistics are collected today: `pg_catalog.pg_stats` is always empty and estimates come only from the row-count summary written by `ANALYZE TABLE`; on skewed data, validate estimate drift against the actual row counts of `EXPLAIN ANALYZE` (`rows_scanned`, `actual_rows`). Run this statement to confirm it:
+
+```sql
+SELECT count(*) AS stats_rows
+FROM pg_catalog.pg_stats
+WHERE tablename = 'events';
+```
+
+```text
+ stats_rows
+------------
+          0
+(1 row)
+```
+
+## 11. Anti-patterns and rewrites
+
+| Anti-pattern | Problem | Rewrite |
+| --- | --- | --- |
+| `SELECT *` | Reads all columns, wasting network and decoding | Select only needed columns |
+| Functions around columns, e.g. `lower(col) = 'x'` | Predicates cannot push down and indexes do not match | Handle on the constant side or normalise when writing |
+| `NOT IN` with nulls | Results may be empty | Use `NOT EXISTS` or exclude nulls |
+| Correlated subqueries | Execute once per outer row | Use joins or windows |
+| `LIMIT` without `ORDER BY` | Results unstable | Add sort keys |
+| Large-offset `OFFSET` | Scans and discards leading rows | Keyset pagination |
+| Whole-table `DISTINCT` | Sorting and hashing overhead | Check granularity; use `GROUP BY` when appropriate |
+| Repeated scans of one subquery | Duplicate work | Use `WITH` and inspect plans |
+| Row-by-row writes | Many round trips | `COPY` or batched transactions |
+| Stale statistics | Estimated rows drift | Refresh the summary with `ANALYZE TABLE` |
+| Index covers only fragments present when built | `uncovered_fragments` fills up after writes | Read `pg_catalog.hyleon_index` and close the gap with `mode = 'append'` |
+
+## 12. Retest and record
+
+Change one variable at a time and record before and after:
+
+| Field | Content |
+| --- | --- |
+| Query | Statement and parameters |
+| Data | Table size, version and statistics summary (`row_count`, `reltuples`) |
+| Before | Plan highlights, predicate position, scanned rows, returned rows, timing |
+| Change | Index, predicate, statistics or parameter; one only |
+| After | Same four metrics |
+| Conclusion | Keep or roll back, and why |
+
+- Compare plans and timing on the same data, query and parameters; never compare across data sizes.
+- Record scanned rows, returned rows and wall-clock time; total time alone hides scan changes.
+- Rerun `ANALYZE TABLE` after index changes so estimates are not based on old distributions; archive plans before and after tuning and compare after upgrades.
+- If a rewrite is not faster, keep the more readable version and record plans; if the result set changed, fix semantics before chasing performance.
+
+## 13. Checklist
+
+- Tuning goals and fixed inputs (data, query, parameters) are defined.
+- `EXPLAIN` has been used to inspect plans, predicate positions and estimated rows.
+- Statistics summaries are refreshed with `ANALYZE TABLE` after data changes.
+- Each iteration changes one variable and retests; result sets and ordering match before and after rewrites.
+- Index columns match predicates, write load is acceptable, and `SHOW INDEXES` confirms coverage.
+- Large offsets use keyset pagination; aggregations filter first.
+- Long statements are cancelled by the client (returning `57014`); the server has no statement timeout parameter.
+- Stop local instances and clean temporary directories after examples.
+
+## 14. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Why is it still slow after adding an index | Check whether predicates match indexed columns and whether the index is used; functions and casts break matching |
+| Why did `reltuples` become empty | The summary went stale after `CREATE INDEX`, `DELETE` or `OPTIMIZE` wrote a new version; run `ANALYZE TABLE` again |
+| Why is timing faster with the same-looking plan | Data volume, cache or statistics changed; record data versions |
+| Why did another query slow down after a fix | Indexes and statistics affect global behaviour; retest key queries |
+| Can I edit statistics directly | Refresh via `ANALYZE TABLE`; never edit manually |
+| How do I handle long statements timing out | Narrow scope, split statements, add filters; client cancel returns `57014` |
+| Why is pagination getting slower | Large offsets scan and discard leading rows; use keyset pagination |
+| How do I check pushdown | See whether predicates appear on scan nodes |
+| What if the result set changed | Check nulls, join semantics and aggregate levels first; correctness comes before performance |
+
+## 15. Limits
+
+| Limit | Impact | Workaround |
+| --- | --- | --- |
+| Plans change with versions | Operator names and text may change | Focus on predicate positions and estimated rows |
+| Statistics lack column detail | Estimates drift on skewed data | Validate against actual rows |
+| No server statement timeout parameter | Long queries need client cancellation | Narrow scope, filter and configure client timeouts |
+| Indexes cover one column only | Multi-column conditions need splitting | Create several single-column indexes |
+| Index maintenance cost | Many indexes slow writes | Limit index count and schedule maintenance |
+| Concurrency and maintenance affect cost | Retests fluctuate | Fix window and data version |
+
+## 16. Related
+
+- [SQL execution](/en/tutorial/how-sql-executes/)
+- [Reading performance with EXPLAIN](/en/tutorial/explain-and-performance/)
+- [Query tuning](/en/sql-language/query-tuning/)
+- [Reading performance with EXPLAIN guide](/en/sql-language/guides/explain-and-performance/)
+- [Indexes](/en/tutorial/indexes/)
+- [Maintenance and upgrades](/en/tutorial/maintenance/)
+- [Quick start](/en/tutorial/)

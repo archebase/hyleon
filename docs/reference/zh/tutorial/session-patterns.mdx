@@ -1,0 +1,712 @@
+---
+title: 会话划分与序列分析
+description: 快速开始：用窗口函数给乱序到达的事件划分会话，统计每个会话的时长、事件数与路径，并处理同时间戳、时间断档与错误分支。
+sidebar:
+  order: 76
+---
+
+## 本章范围
+
+完成[窗口函数](/tutorial/window/)、[查询写法](/tutorial/query-patterns/)与[漏斗与归因分析](/tutorial/funnel-analysis/)后，用本页在一张乱序事件表上走一遍会话划分与序列分析：先定义事件表与乱序前提，再按时间排序、用 `LAG` 算相邻间隔、标出新会话起点、用累计和编号会话，最后汇总会话时长、事件数与路径并校验结果。窗口函数语法见[窗口函数](/tutorial/window/)，聚合与窗口细节见[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)，按时间分桶的统计见[按时间区间统计实测](/tutorial/time-interval-statistics/)。本页示例在 `analytics` 库的 `public` schema 下实际执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 1. 准备数据库与事件表
+
+创建 `analytics` 库并切换进去；`public.raw_events` 记录三个用户的两天 8 条事件，事件按到达顺序编号（`event_id`）。数据故意做成到达顺序与时间顺序不同：`206` 在 `205` 之后才到达，但发生在 `202` 与 `207` 之间、早于 `204` 与 `205`；`207`、`208` 也在 `205` 之后到达：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.raw_events;
+PURGE TABLE IF EXISTS public.raw_events;
+CREATE TABLE public.raw_events (
+  event_id BIGINT,
+  user_id VARCHAR,
+  event_time TIMESTAMP,
+  kind VARCHAR
+);
+INSERT INTO public.raw_events VALUES
+  (201, 'u1', TIMESTAMP '2026-01-02 09:00:00', 'view'),
+  (202, 'u1', TIMESTAMP '2026-01-02 09:04:00', 'click'),
+  (203, 'u2', TIMESTAMP '2026-01-02 09:02:00', 'view'),
+  (204, 'u2', TIMESTAMP '2026-01-02 09:20:00', 'buy'),
+  (205, 'u3', TIMESTAMP '2026-01-02 11:00:00', 'view'),
+  (206, 'u1', TIMESTAMP '2026-01-02 09:14:00', 'click'),
+  (207, 'u1', TIMESTAMP '2026-01-02 10:05:00', 'buy'),
+  (208, 'u1', TIMESTAMP '2026-01-03 09:01:00', 'view');
+SELECT count(*) AS events, count(DISTINCT user_id) AS users FROM public.raw_events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     8
+(1 row)
+
+INSERT 0 8
+ events | users
+--------+-------
+      8 |     3
+(1 row)
+```
+
+- 8 条事件来自 3 个用户；`u1` 有 5 条，`u2` 有 2 条，`u3` 有 1 条。
+- `CREATE DATABASE` 返回 `ok` 结果集，`USE` 返回 `SET`，`DROP TABLE` 与 `CREATE TABLE` 返回命令标签，`INSERT` 返回 `Count` 结果集与 `INSERT 0 8` 标签。
+- 先 `DROP TABLE IF EXISTS` 再 `PURGE TABLE IF EXISTS`，最后 `CREATE TABLE`，让示例块可以重复执行；只 `DROP` 不 `PURGE` 会在同名上留下墓碑，再建同名表会报错。
+- 事件表里没有 `session_id` 列：会话要由相邻事件间隔推出，这正是本页要练的写法。
+
+## 2. 口径
+
+写会话 SQL 之前先把口径定清楚；同一张表在不同口径下会分出不同数量的会话：
+
+| 项 | 本页口径 | 注意 |
+| --- | --- | --- |
+| 实体 | 一个 `user_id` 一条序列 | 会话不跨用户 |
+| 顺序 | 按 `event_time` 升序，时间并列用 `event_id` 兜底 | 不按到达顺序 `event_id` 排 |
+| 会话边界 | 与前一条事件间隔超过 30 分钟就开新会话 | 用 `event_time - prev_time > INTERVAL '30 minutes'` |
+| 首条事件 | 没有前一条事件，一定开新会话 | `prev_time IS NULL` 时标记为 1 |
+| 编号 | 每个用户从 1 开始连续编号 | `SUM(is_new)` 按时间顺序累计 |
+| 时长 | 会话最后一条事件减第一条事件 | 单条事件的会话时长为 `00:00:00` |
+| 路径 | 会话内按时间顺序拼接 `kind` | `STRING_AGG(kind, ' -> ' ORDER BY ...)` |
+
+- 口径决定结果：把 30 分钟改成 10 分钟，`u1` 的 `09:14` 到 `10:05` 会分成更多会话；改阈值后所有数字都要重算。
+- 时间顺序必须用 `event_time`；只按 `event_id` 排会把晚到但更早发生的事件排到后面，会话边界全错。
+- 时间并列时 `event_time` 相同，必须补一个确定键（这里是 `event_id`），否则同分行的先后不确定。
+
+## 3. 按到达顺序与按时间顺序排序
+
+`ROW_NUMBER` 的 `ORDER BY` 决定行号怎么算。同一张表按到达顺序和按时间顺序各排一次，两列行号用来核对排序键选得对不对：
+
+```sql
+USE analytics;
+SELECT event_id, user_id, event_time, kind,
+       ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY event_id) AS by_arrival,
+       ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS by_time
+FROM public.raw_events
+ORDER BY user_id, event_time, event_id;
+```
+
+```text
+SET
+ event_id | user_id |     event_time      | kind  | by_arrival | by_time
+----------+---------+---------------------+-------+------------+---------
+      201 | u1      | 2026-01-02 09:00:00 | view  |          1 |       1
+      202 | u1      | 2026-01-02 09:04:00 | click |          2 |       2
+      206 | u1      | 2026-01-02 09:14:00 | click |          3 |       3
+      207 | u1      | 2026-01-02 10:05:00 | buy   |          4 |       4
+      208 | u1      | 2026-01-03 09:01:00 | view  |          5 |       5
+      203 | u2      | 2026-01-02 09:02:00 | view  |          1 |       1
+      204 | u2      | 2026-01-02 09:20:00 | buy   |          2 |       2
+      205 | u3      | 2026-01-02 11:00:00 | view  |          1 |       1
+(8 rows)
+```
+
+- 本表在每个用户内部 `event_id` 的顺序恰好与时间顺序一致，两列行号相同；乱序只发生在跨用户之间，所以窗口必须按用户分区后再按时间排序。
+- 分区的 `ORDER BY` 只用 `event_time` 时，同时间的行先后不确定；本页统一写 `ORDER BY event_time, event_id`。
+- 外层 `ORDER BY` 只决定输出行序，不改变窗口里的计算顺序；两处都要写，缺一处结果就可能变。
+
+按到达顺序 `event_id` 看整张表：`u1` 的 `206` 排在 `u2`、`u3` 的事件之后，但它的发生时间早于 `204`、`205`、`207` 与 `208`：
+
+```sql
+USE analytics;
+SELECT event_id, user_id, event_time, kind
+FROM public.raw_events
+ORDER BY event_id;
+```
+
+```text
+SET
+ event_id | user_id |     event_time      | kind
+----------+---------+---------------------+-------
+      201 | u1      | 2026-01-02 09:00:00 | view
+      202 | u1      | 2026-01-02 09:04:00 | click
+      203 | u2      | 2026-01-02 09:02:00 | view
+      204 | u2      | 2026-01-02 09:20:00 | buy
+      205 | u3      | 2026-01-02 11:00:00 | view
+      206 | u1      | 2026-01-02 09:14:00 | click
+      207 | u1      | 2026-01-02 10:05:00 | buy
+      208 | u1      | 2026-01-03 09:01:00 | view
+(8 rows)
+```
+
+- 按 `event_id` 排列时 `u1` 的事件被 `u2`、`u3` 的事件隔开，到达顺序不能直接当作时间顺序；会话划分必须先按用户分区、再按时间排序，不能依赖表的物理顺序。
+- 事件的写入顺序不代表发生顺序；到达顺序与发生顺序不一致是常态，会话必须按发生时间推导。
+
+## 4. 用 LAG 算相邻事件间隔
+
+`LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id)` 取同一用户按时间排序的前一条事件时间，两时间相减得到间隔：
+
+```sql
+USE analytics;
+SELECT user_id, event_id, event_time, kind,
+       LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time,
+       event_time - LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS gap
+FROM public.raw_events
+ORDER BY user_id, event_time, event_id;
+```
+
+```text
+SET
+ user_id | event_id |     event_time      | kind  |      prev_time      |   gap
+---------+----------+---------------------+-------+---------------------+----------
+ u1      |      201 | 2026-01-02 09:00:00 | view  |                     |
+ u1      |      202 | 2026-01-02 09:04:00 | click | 2026-01-02 09:00:00 | 00:04:00
+ u1      |      206 | 2026-01-02 09:14:00 | click | 2026-01-02 09:04:00 | 00:10:00
+ u1      |      207 | 2026-01-02 10:05:00 | buy   | 2026-01-02 09:14:00 | 00:51:00
+ u1      |      208 | 2026-01-03 09:01:00 | view  | 2026-01-02 10:05:00 | 22:56:00
+ u2      |      203 | 2026-01-02 09:02:00 | view  |                     |
+ u2      |      204 | 2026-01-02 09:20:00 | buy   | 2026-01-02 09:02:00 | 00:18:00
+ u3      |      205 | 2026-01-02 11:00:00 | view  |                     |
+(8 rows)
+```
+
+- 每个用户的第一条事件没有前一条，`prev_time` 与 `gap` 都是 NULL；后面标新会话起点时先处理 NULL。
+- 间隔是 `INTERVAL` 类型，显示为 `HH:MM:SS`；`u1` 的 `207` 与 `206` 相隔 51 分钟，`208` 与 `207` 相隔 22 小时 56 分。
+- 同一个 `LAG(...)` 表达式写了两遍；可以先把这一步包成 CTE，再在下一步复用 `prev_time`，避免重复写长表达式。
+
+## 5. 标出新会话起点
+
+间隔超过 30 分钟，或没有前一条事件（第一条），就在 `is_new` 记 1，否则记 0。把上一步的 `LAG` 放回 CTE 里，外层只看标记结果：
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+)
+SELECT user_id, event_id, event_time, kind, prev_time,
+       CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+            THEN 1 ELSE 0 END AS is_new
+FROM ordered
+ORDER BY user_id, event_time, event_id;
+```
+
+```text
+SET
+ user_id | event_id |     event_time      | kind  |      prev_time      | is_new
+---------+----------+---------------------+-------+---------------------+--------
+ u1      |      201 | 2026-01-02 09:00:00 | view  |                     |      1
+ u1      |      202 | 2026-01-02 09:04:00 | click | 2026-01-02 09:00:00 |      0
+ u1      |      206 | 2026-01-02 09:14:00 | click | 2026-01-02 09:04:00 |      0
+ u1      |      207 | 2026-01-02 10:05:00 | buy   | 2026-01-02 09:14:00 |      1
+ u1      |      208 | 2026-01-03 09:01:00 | view  | 2026-01-02 10:05:00 |      1
+ u2      |      203 | 2026-01-02 09:02:00 | view  |                     |      1
+ u2      |      204 | 2026-01-02 09:20:00 | buy   | 2026-01-02 09:02:00 |      0
+ u3      |      205 | 2026-01-02 11:00:00 | view  |                     |      1
+(8 rows)
+```
+
+- `is_new = 1` 的四行里，`u1` 的 `201`、`207`、`208` 分别开了三个会话，`u2` 的 `203` 与 `u3` 的 `205` 各开一个；分界分别发生在间隔 51 分钟与 22 小时 56 分处。
+- `202` 与 `206` 之间 10 分钟、`204` 与 `203` 之间 18 分钟，都不到 30 分钟，留在同一个会话。
+- `CASE` 里 `prev_time IS NULL` 写在或条件的最前，NULL 不参与 `>` 比较；漏写 NULL 判断会让第一条事件的 `is_new` 变成 0，整段会话少算一个起点。
+
+## 6. 用累计和给会话编号
+
+`SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id)` 把每个用户的起点标记累加起来：起点处加 1，会话内保持同一值。这个累计值就是会话编号 `session_no`，每个用户从 1 开始：
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+)
+SELECT user_id, session_no, event_id, event_time, kind
+FROM numbered
+ORDER BY user_id, session_no, event_time, event_id;
+```
+
+```text
+SET
+ user_id | session_no | event_id |     event_time      | kind
+---------+------------+----------+---------------------+-------
+ u1      |          1 |      201 | 2026-01-02 09:00:00 | view
+ u1      |          1 |      202 | 2026-01-02 09:04:00 | click
+ u1      |          1 |      206 | 2026-01-02 09:14:00 | click
+ u1      |          2 |      207 | 2026-01-02 10:05:00 | buy
+ u1      |          3 |      208 | 2026-01-03 09:01:00 | view
+ u2      |          1 |      203 | 2026-01-02 09:02:00 | view
+ u2      |          1 |      204 | 2026-01-02 09:20:00 | buy
+ u3      |          1 |      205 | 2026-01-02 11:00:00 | view
+(8 rows)
+```
+
+- `SUM(...) OVER (... ORDER BY ...)` 不写帧时默认是 `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`；按行累计要结果稳定，排序键必须唯一，这里用 `event_time, event_id` 保证唯一。
+- 累计值只在 `is_new = 1` 的行上增加，会话内其余行重复该值；`u1` 的三个会话编号是 1、2、3，`u2`、`u3` 各 1 个会话。
+- 编号是每个用户独立重来的，不是全表唯一值；要当会话主键时拼上 `user_id`，下一步给出 `session_id`。
+
+## 7. 编号的唯一写法：窗口内与跨行
+
+`SUM(is_new)` 的帧边界有两种写法，结果不同。下面同一份数据用默认帧（到当前行为止）与 `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` 各算一次：
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+)
+SELECT user_id, event_time,
+       SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS running_no,
+       SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id
+                         ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS whole_partition
+FROM flagged
+ORDER BY user_id, event_time, event_id;
+```
+
+```text
+SET
+ user_id |     event_time      | running_no | whole_partition
+---------+---------------------+------------+-----------------
+ u1      | 2026-01-02 09:00:00 |          1 |               3
+ u1      | 2026-01-02 09:04:00 |          1 |               3
+ u1      | 2026-01-02 09:14:00 |          1 |               3
+ u1      | 2026-01-02 10:05:00 |          2 |               3
+ u1      | 2026-01-03 09:01:00 |          3 |               3
+ u2      | 2026-01-02 09:02:00 |          1 |               1
+ u2      | 2026-01-02 09:20:00 |          1 |               1
+ u3      | 2026-01-02 11:00:00 |          1 |               1
+(8 rows)
+```
+
+- `running_no` 每行是到当前行为止的累计和，同一会话里保持不变，到下一个起点加 1，是会话编号。
+- `whole_partition` 是整个用户分区的总和，`u1` 恒为 3（三个会话）；它回答“这个用户一共有几个会话”，不能当会话编号。
+- 想给会话内每条事件编行号，用 `ROW_NUMBER() OVER (PARTITION BY user_id, session_no ORDER BY event_time, event_id)`，见第 10 节。
+
+## 8. 会话汇总
+
+在编号结果上按 `user_id, session_no` 分组，就能得到每个会话的起止时间、时长、事件数与购买数：
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+),
+sessions AS (
+  SELECT user_id, session_no,
+         MIN(event_time) AS started,
+         MAX(event_time) AS ended,
+         MAX(event_time) - MIN(event_time) AS duration,
+         COUNT(*) AS events,
+         COUNT(*) FILTER (WHERE kind = 'buy') AS buys
+  FROM numbered
+  GROUP BY user_id, session_no
+)
+SELECT user_id || '-' || session_no AS session_id,
+       user_id, session_no, started, ended, duration, events, buys
+FROM sessions
+ORDER BY user_id, session_no;
+```
+
+```text
+SET
+ session_id | user_id | session_no |       started       |        ended        | duration | events | buys
+------------+---------+------------+---------------------+---------------------+----------+--------+------
+ u1-1       | u1      |          1 | 2026-01-02 09:00:00 | 2026-01-02 09:14:00 | 00:14:00 |      3 |    0
+ u1-2       | u1      |          2 | 2026-01-02 10:05:00 | 2026-01-02 10:05:00 | 00:00:00 |      1 |    1
+ u1-3       | u1      |          3 | 2026-01-03 09:01:00 | 2026-01-03 09:01:00 | 00:00:00 |      1 |    0
+ u2-1       | u2      |          1 | 2026-01-02 09:02:00 | 2026-01-02 09:20:00 | 00:18:00 |      2 |    1
+ u3-1       | u3      |          1 | 2026-01-02 11:00:00 | 2026-01-02 11:00:00 | 00:00:00 |      1 |    0
+(5 rows)
+```
+
+- 8 条事件分成 5 个会话：`u1` 三个、`u2` 一个、`u3` 一个；`u1-1` 有 3 条事件、时长 14 分钟，`u2-1` 有 2 条事件、时长 18 分钟。
+- 只有一条事件的会话时长为 `00:00:00`；`u1-2` 与 `u2-1` 各有一笔 `buy`。
+- `session_id` 用 `user_id || '-' || session_no` 拼出，作为会话级主键可读且唯一；`NULL` 拼接结果仍是非空字符串，这里两个字段都不为空。
+
+## 9. 会话路径
+
+同一会话里按时间顺序把 `kind` 拼起来，就是这条会话的路径。`STRING_AGG` 的 `ORDER BY` 决定拼接顺序：
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+)
+SELECT user_id, session_no,
+       STRING_AGG(kind, ' -> ' ORDER BY event_time, event_id) AS path
+FROM numbered
+GROUP BY user_id, session_no
+ORDER BY user_id, session_no;
+```
+
+```text
+SET
+ user_id | session_no |          path
+---------+------------+------------------------
+ u1      |          1 | view -> click -> click
+ u1      |          2 | buy
+ u1      |          3 | view
+ u2      |          1 | view -> buy
+ u3      |          1 | view
+(5 rows)
+```
+
+- `u1` 的第一个会话是 `view -> click -> click`：`201` 的 `view`、`202` 的 `click`、`206` 的 `click` 按时间拼在一起；`u2` 的是 `view -> buy`。
+- `STRING_AGG` 默认不保证拼接顺序，必须写 `ORDER BY event_time, event_id`；省略会让同一会话的路径随执行变化。
+- 路径里重复的步骤保留原样（`click -> click`），需要去重时在聚合前用 `SELECT DISTINCT user_id, session_no, kind` 或改用 `STRING_AGG(DISTINCT kind, ...)`，并确认这对下游口径的影响。
+
+## 10. 会话内前后事件
+
+会话编号落在每一行上以后，可以用 `PARTITION BY user_id, session_no` 开窗取会话内的前一条事件类型与相对会话起点的耗时：
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+)
+SELECT session_no, event_id, kind,
+       LAG(kind) OVER (PARTITION BY user_id, session_no ORDER BY event_time, event_id) AS prev_kind,
+       event_time - MIN(event_time) OVER (PARTITION BY user_id, session_no) AS elapsed
+FROM numbered
+WHERE user_id = 'u1'
+ORDER BY event_time, event_id;
+```
+
+```text
+SET
+ session_no | event_id | kind  | prev_kind | elapsed
+------------+----------+-------+-----------+----------
+          1 |      201 | view  |           | 00:00:00
+          1 |      202 | click | view      | 00:04:00
+          1 |      206 | click | click     | 00:14:00
+          2 |      207 | buy   |           | 00:00:00
+          3 |      208 | view  |           | 00:00:00
+(5 rows)
+```
+
+- `prev_kind` 只在同一会话内取前一条：`u1` 的 `206` 是 `click`、前一条 `202` 也是 `click`；会话 2、3 的 `buy`、`view` 都是各自会话的第一条，`prev_kind` 为 NULL。
+- `elapsed` 用 `MIN(event_time) OVER (PARTITION BY user_id, session_no)` 取会话起点再相减，不需要另写帧：不写排序的窗口默认是整个分区。
+- 会话边界处 `LAG` 不再跨会话取值，这正是按 `user_id, session_no` 分区而不是只按 `user_id` 分区的原因。
+
+## 11. 按天与会话
+
+把会话按用户和日期汇总，可以看到一天里有几次会话、几条事件；跨天的会话会分别计入每天：
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+)
+SELECT user_id, CAST(event_time AS DATE) AS day,
+       COUNT(DISTINCT session_no) AS sessions, COUNT(*) AS events
+FROM numbered
+GROUP BY user_id, CAST(event_time AS DATE)
+ORDER BY user_id, day;
+```
+
+```text
+SET
+ user_id |    day     | sessions | events
+---------+------------+----------+--------
+ u1      | 2026-01-02 |        2 |      4
+ u1      | 2026-01-03 |        1 |      1
+ u2      | 2026-01-02 |        1 |      2
+ u3      | 2026-01-02 |        1 |      1
+(4 rows)
+```
+
+- `u1` 在 `01-02` 有 2 个会话、4 条事件，在 `01-03` 有 1 个会话、1 条事件；两天的会话总数为 3，与第 8 节的 `u1` 会话数一致。
+- 按天统计用的是 `COUNT(DISTINCT session_no)`，不是 `COUNT(*)`；`COUNT(*)` 数是事件数。
+- `CAST(event_time AS DATE)` 的结果随会话时区变化；需要按业务时区分天时先固定 `SET TIME ZONE` 或用 `AT TIME ZONE`，见[时间序列分析](/sql-language/guides/time-series/)。
+
+## 12. 会话数分布
+
+同一个用户会有几个会话？把每个用户的会话数按值分组，就是一个会话数分布。外层再聚合一次，核对会话总数与事件总数：
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+),
+per_user AS (
+  SELECT user_id, COUNT(DISTINCT session_no) AS sessions FROM numbered GROUP BY user_id
+)
+SELECT sessions, COUNT(*) AS users
+FROM per_user
+GROUP BY sessions
+ORDER BY sessions;
+```
+
+```text
+SET
+ sessions | users
+----------+-------
+        1 |     2
+        3 |     1
+(2 rows)
+```
+
+- 2 个用户各有 1 个会话，1 个用户（`u1`）有 3 个会话；会话总数为 `1 × 2 + 3 × 1 = 5`，与第 8 节的 5 行一致。
+- 每个用户的会话数用 `COUNT(DISTINCT session_no)` 算；`COUNT(*)` 在 `numbered` 上会数成事件数。
+- 分布为空档值（例如没有 2 个会话的用户）时不会出现 0 行；要补零用 `range` 或 `generate_series` 生成骨架再左连接，见[按时间区间统计实测](/tutorial/time-interval-statistics/)。
+
+## 13. 校验与清理
+
+结束前用一条校验 SQL 核对会话数、单事件会话数与事件总数是否和前面各节对得上：
+
+```sql
+USE analytics;
+WITH ordered AS (
+  SELECT user_id, event_id, event_time, kind,
+         LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS prev_time
+  FROM public.raw_events
+),
+flagged AS (
+  SELECT *,
+         CASE WHEN prev_time IS NULL OR event_time - prev_time > INTERVAL '30 minutes'
+              THEN 1 ELSE 0 END AS is_new
+  FROM ordered
+),
+numbered AS (
+  SELECT *,
+         SUM(is_new) OVER (PARTITION BY user_id ORDER BY event_time, event_id) AS session_no
+  FROM flagged
+),
+sessions AS (
+  SELECT user_id, session_no, COUNT(*) AS events FROM numbered GROUP BY user_id, session_no
+)
+SELECT COUNT(*) AS sessions,
+       COUNT(*) FILTER (WHERE events = 1) AS single_event_sessions,
+       SUM(events) AS events,
+       (SELECT COUNT(*) FROM public.raw_events) AS raw_rows
+FROM sessions;
+```
+
+```text
+SET
+ sessions | single_event_sessions | events | raw_rows
+----------+-----------------------+--------+----------
+        5 |                     3 |      8 |        8
+(1 row)
+```
+
+- 会话 5 个、其中 3 个只有 1 条事件（`u1-2`、`u1-3`、`u3-1`）、事件总数 8，与原始表 8 行一致；`SUM(events) = raw_rows` 说明没有事件在分区里漏掉或重复。
+- `COUNT(*) FILTER (WHERE events = 1)` 这种条件聚合写法比 `SUM(CASE ...)` 更直白；`FILTER` 的实测行为见[聚合与分组](/tutorial/aggregation/)。
+
+确认数字无误后清理本页创建的对象：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.raw_events;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+DROP TABLE
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 清理后 `analytics` 库不再存在；要重新演练从第 1 节开始。
+
+## 14. 错误分支
+
+会话 SQL 最常见的错误集中在列引用、间隔字面量与整数类型三处：查一个只有 CTE 里才有的列、间隔单位写错、用 `DATE - BIGINT` 算序号。逐条实测如下。
+
+错误一：`session_no` 只存在于 CTE `numbered` 里，直接查基础表报列不存在（`42703`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_id, user_id FROM public.raw_events WHERE session_no = 1;
+-- ERROR: 42703
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+错误二：`INTERVAL` 的单位写成 `minut`（少了 `e`），解析阶段报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_time - INTERVAL '30 minut' FROM public.raw_events LIMIT 1;
+-- ERROR: 22P02
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+错误三：`DATE - BIGINT` 没有匹配的函数，返回 `42883`；要用整数减日期时把整数 `CAST` 成 `INTEGER`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT CAST(event_time AS DATE) - 1::BIGINT FROM public.raw_events LIMIT 1;
+-- ERROR: 42883
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+错误四：窗口函数对 CTE 里的会话编号分区，但查询里没有这一列，同样报 `42703`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT session_no, ROW_NUMBER() OVER (PARTITION BY session_no ORDER BY event_id) FROM public.raw_events LIMIT 1;
+-- ERROR: 42703
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+- 四个错误都只标在真正报错的那句上方，同块里 `USE analytics` 照常成功；输出块里的 `SET` 来自 `USE analytics`，`\set` 是 psql 元命令，本身不产生结果。
+- `session_no` 只在 `numbered` CTE 的行上；要查它必须 `SELECT ... FROM numbered`，或在基础表上重新算一遍。
+
+## 15. 检查清单
+
+- 口径先定：实体、时间顺序键、会话边界阈值、首条事件与编号规则都写进正文与 SQL。
+- 窗口的 `ORDER BY` 带上确定键（`event_time, event_id`），外层 `ORDER BY` 固定输出行序。
+- `CASE` 里先判 `prev_time IS NULL`，再做 `>` 比较；漏了会让第一条事件不算新会话。
+- 会话编号用累计和（默认帧到当前行为止），整个分区的总和是另一个数，别混用。
+- 会话内开窗用 `PARTITION BY user_id, session_no`，不是只按 `user_id`。
+- `STRING_AGG` 写 `ORDER BY`，否则路径顺序不稳定。
+- 交付前跑会话数、单事件会话数与事件总数三条校验。
+- 清理示例对象，确认没有遗留的库、表与后台进程。
+
+## 16. 限制与常见问题
+
+| 限制或问题 | 实测行为 | 处理 |
+| --- | --- | --- |
+| 按到达顺序排窗口 | 会话边界全错 | 按 `event_time, event_id` 排序 |
+| 时间并列不补确定键 | 同分行的先后不确定 | 排序键带上 `event_id` |
+| 漏判 `prev_time IS NULL` | 第一条事件不算新会话 | 在 `CASE` 里先判空 |
+| `SUM` 不写帧 | 默认到当前行为止，得到会话编号 | 要整分区总和就显式写 `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` |
+| 会话内开窗只按 `user_id` 分区 | `LAG` 跨会话取值 | `PARTITION BY user_id, session_no` |
+| `STRING_AGG` 不写 `ORDER BY` | 路径拼接顺序不稳定 | 写 `ORDER BY event_time, event_id` |
+| 直接查 CTE 里的 `session_no` | `42703` | 在 CTE 行上查 |
+| 间隔单位写错 | `22P02` | 写 `minutes`、`hours` 等完整单位 |
+| `DATE - BIGINT` | `42883` | 先 `CAST(... AS INTEGER)` |
+| 会话数用 `COUNT(*)` | 数成事件数 | 用 `COUNT(DISTINCT session_no)` |
+| 空档值（没有 2 个会话的用户） | 结果里不出现 0 行 | 生成骨架再左连接 |
+
+- 会话划分与会话级漏斗的分工：本页按时间间隔切会话并编号，[漏斗与归因分析](/tutorial/funnel-analysis/)在已有 `session_id` 的表上算步骤转化。
+- 留存与序列的分工：[同期群与留存分析](/tutorial/cohort-retention/)看第 N 天是否回来，本页看一次访问里事件怎么排。
+
+## 17. 相关
+
+- [窗口函数](/tutorial/window/)
+- [聚合与分组](/tutorial/aggregation/)
+- [查询写法](/tutorial/query-patterns/)
+- [报表查询](/tutorial/reporting/)
+- [漏斗与归因分析](/tutorial/funnel-analysis/)
+- [同期群与留存分析](/tutorial/cohort-retention/)
+- [按时间区间统计实测](/tutorial/time-interval-statistics/)
+- [数据质量校验与异常筛查实测](/tutorial/data-quality/)
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)
+- [时间序列分析](/sql-language/guides/time-series/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

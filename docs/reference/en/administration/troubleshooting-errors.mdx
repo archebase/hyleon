@@ -1,0 +1,681 @@
+---
+title: Common error troubleshooting
+description: "Locate common errors by SQLSTATE class, gather reproductions, check transaction and object states, and run regression checks."
+sidebar:
+  order: 22
+---
+
+## Scope
+
+This page groups common errors by SQLSTATE with measured reproductions, triage order, recovery actions and regression checks. See [Error codes](/en/appendixes/errors/) for the full table, statement pages for grammar and parameters, and [Error handling](/en/clients/error-handling/) for client retries. Output is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+## SQLSTATE contract
+
+- Error message text changes across versions; SQLSTATE is the stable contract. Branch triage and retry logic on SQLSTATE, never message text.
+- psql includes messages and SQLSTATE by default; run `\set VERBOSITY sqlstate` at script start to show SQLSTATE only.
+- Do not treat `psql:<file>: ERROR:` location prefixes as error content; take the `ERROR:  <SQLSTATE>` line.
+- Error example blocks keep only `-- ERROR: <SQLSTATE>` and `ERROR:  <SQLSTATE>` without full message text.
+- Disconnects, auth, objects, transactions, concurrency, cancellation and resource limits belong to different classes with different handling.
+
+## Error classes
+
+| Class | SQLSTATE | Direction |
+| --- | --- | --- |
+| Parsing and syntax | `42601`, `42704` | Check statement pages, keyword tables and configuration index |
+| Objects and state | `42P01`, `42P07`, `42P04`, `3D000` | Check object names, catalogs and object states |
+| Types and parameters | `42804`, `42883`, `22P02`, `22003`, `22023` | Fix arguments, types and input ranges |
+| Permissions and read-only | `42501`, `25006`, `55P02` | Check deployment directories, read-only instances and config source |
+| Transactions and concurrency | `25P02`, `0A000`, `40001` | Roll back, switch to autocommit or replay transactions |
+| Storage and dependencies | `58030`, `58P01` | Check paths, libraries, options and storage configuration |
+| Cancellation and resources | `57014`, `53300`, `53200` | Narrow scope, shrink pools or lower concurrency |
+| Connection protocol | `08006`, `08P01` | Drop connections, rebuild sessions and check protocol rounds |
+
+## Common measured SQLSTATEs
+
+| SQLSTATE | Common cause | Handling |
+| --- | --- | --- |
+| `0A000` | Database-level DDL or maintenance in explicit transactions; unsupported capabilities (`SET LOCATION`, `UNIQUE` indexes, cross-catalog swaps, `ANALYZE` without `TABLE`, `CHECKPOINT` and its function forms, including calls hidden in subqueries, CTEs, views, `COPY` queries and `PREPARE`). | Roll back and run under autocommit; use supported syntax. Table, schema, index and column DDL can stay inside a transaction. |
+| `22P02` | Invalid arguments/values: `k <= 0`, `filter` on ordinary tables, UDF library paths/empty namespace, missing metadata store rows, mid-write errors, calling dropped C functions. | Fix arguments, paths or objects; recreate dropped functions with `CREATE FUNCTION`. |
+| `22023` | Invalid parameter value; also used for transaction and setting state errors. | Fix the parameter; on a failed transaction run `ROLLBACK` first and retry the whole transaction. |
+| `25006` | Writes, table creation, maintenance or table moves on read-only replicas/catalogs. | Run on writable databases owning the location. |
+| `42601` | Syntax/parse errors: missing target, `RESET`/`SET (...)`, `VACUUM FULL`, `SHOW INDEXES ON`, UDF language not `C`, one-part registered table names. | Check statement grammar and examples. |
+| `42704` | Missing setting or index (for example `CREATE INDEX ... WITH (mode = 'merge')` on a missing index). | Check [configuration index](/en/appendixes/config-index/) or run `CREATE INDEX` first. |
+| `42804` | Invalid option/boolean values, UDF qualified names/signature mismatches, replacing the same symbol across databases, duplicate alias mounts. | Use valid values, bare function names and matching library signatures. |
+| `42P01` | Missing table/object or tombstone; `PURGE` on live objects; missing `RESTORE` target. | Confirm object state and name; `DROP` first when needed. |
+| `42P07` | Existing object with the same name (index/database/function/restore conflicts, tombstone names). | Use `IF NOT EXISTS`/`OR REPLACE`, `RESTORE`/`PURGE` or rename. |
+| `58030` | Missing storage/files, libraries, unknown tokenizers, invalid index parameters, read failures on output paths. | Check paths, libraries, parameters and deployment storage configuration. |
+| `42501` | Library path escapes or insufficient permissions. | Place libraries in allowed directories and check deployment permissions. |
+| `55P02` | Changing deployment-level settings (such as `active_grammar_extensions`). | Edit configuration and restart; do not use session `SET`. |
+| `57014` | Statement cancelled by client or connection timeout. | Narrow scope and add indexes; servers have no statement-timeout parameter. |
+| `40001` | Concurrency conflict failing transactions. | Roll back and retry whole transactions. |
+| `25P02` | Continuing statements in failed transactions. | Run `ROLLBACK` first; do not continue. |
+| `42703` | Missing column or using old name after rename. | Update column names or queries. |
+
+## Preparing the triage environment
+
+The following examples share one preparation block: the `analytics` database, the small `analytics.public.events` table and the `events_idx` index. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; version numbers, `size_bytes` and task counts inside `MetricsJSON` vary with the instance, data and execution count. When objects already exist, `CREATE ... IF NOT EXISTS` succeeds without error; the `COUNT` table and command tags are copied as measured:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE IF NOT EXISTS public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+CREATE INDEX IF NOT EXISTS events_idx ON public.events (id);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- Creating the database returns an `ok` result set; `CREATE TABLE` and `INSERT` return a `Count` result table followed by the command tag.
+- `MetricsJSON` is the index build summary: `created` says whether the index was new, `rows_indexed` counts active rows covered this time, while `size_bytes` and `dataset_version_*` vary with data and execution count.
+- Run the preparation block once at the top of a triage session; the error examples below share these objects and run in the order they appear.
+
+## Reproducing the common errors
+
+The most frequent error statements run together in one block: each statement ends in an error, so under `\set VERBOSITY sqlstate` psql prints only SQLSTATE; the `psql:<file>:<line>:` location prefix does not go into the documented output:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE INDEX events_idx ON public.events (id);
+-- ERROR: 0A000
+CREATE INDEX events_multi_idx ON public.events (id, kind);
+-- ERROR: 42883
+SELECT * FROM hyleon_missing_field('id');
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+-- ERROR: 42703
+SELECT phone FROM public.events;
+-- ERROR: 3F000
+CREATE TABLE public.missing_schema.events (id BIGINT);
+```
+
+```text
+SET
+ERROR:  42P07
+ERROR:  0A000
+ERROR:  42883
+ERROR:  42P01
+ERROR:  42703
+ERROR:  3F000
+```
+
+| Statement | SQLSTATE | Cause | Handling |
+| --- | --- | --- | --- |
+| `CREATE INDEX events_idx ON public.events (id)` | `42P07` | An index with that name exists | Rename, or `DROP INDEX` first |
+| `CREATE INDEX events_multi_idx ON public.events (id, kind)` | `0A000` | Indexes in this version cover a single column | Split multi-column filters into separate single-column indexes |
+| `SELECT * FROM hyleon_missing_field('id')` | `42883` | The table function does not exist | Check the function list and declarations |
+| `SELECT * FROM public.missing_table` | `42P01` | The table name resolves to no object | Check the schema, name case and `search_path` |
+| `SELECT phone FROM public.events` | `42703` | `events` has no `phone` column | Check column names, fix the query or the table |
+| `CREATE TABLE public.missing_schema.events ...` | `3F000` | The schema does not exist | Run `CREATE SCHEMA` first |
+
+The statements do not depend on each other and a failure changes no object; continuing with the next statement in the same block is safe.
+
+## Two branches for errors inside transactions
+
+An explicit transaction has two outcomes after an error: maintenance statements are refused while the transaction stays rollbackable, whereas an ordinary statement failing puts the transaction in a failed state and every later statement returns `25P02` until `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE public.events;
+ROLLBACK;
+BEGIN;
+-- ERROR: 42703
+SELECT phone FROM public.events;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  42703
+ERROR:  25P02
+ROLLBACK
+```
+
+- `OPTIMIZE TABLE` is a maintenance statement and is refused inside an explicit transaction with `0A000`; the transaction itself has not failed, so `ROLLBACK` ends normally.
+- In the second transaction `SELECT phone` fails and the transaction enters the failed state; `SELECT 1` returns `25P02` without executing, and `ROLLBACK` clears the failed state.
+- When an application catches `25P02`, roll back the whole transaction first and then decide whether to replay; never retry statements one by one out of a failed transaction.
+
+## Object-state causes and fixes
+
+Name conflicts and missing tables often come from lifecycle state rather than a typo: after `DROP` the object is `dropped`, its data is retained and its name is still taken; `RESTORE` brings it back and `PURGE` frees the name. Walk through the sequence and check `state` in `pg_relations`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+-- ERROR: 42P01
+SELECT * FROM public.events;
+RESTORE TABLE public.events;
+SELECT count_star() FROM public.events;
+DROP TABLE public.events;
+PURGE TABLE public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+CREATE INDEX events_idx ON public.events (id);
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE object_name = 'events';
+SHOW TABLES FROM public;
+```
+
+```text
+SET
+DROP TABLE
+ERROR:  42P01
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":2,"dataset_version_after":3,"segments_before":0,"segments_after":1,"rows_indexed":0,"size_bytes":713,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ object_name | state
+-------------+-------
+ events      | live
+(1 row)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `DROP` returns the `DROP TABLE` tag; the query right after it returns `42P01` because the table is not `live` any more.
+- `RESTORE TABLE` returns an `ok` result set; after the restore `count_star()` still returns 2 rows, and the output column is named `count_star()` (not `count`).
+- `PURGE TABLE` removes the index along with the table, so recreating the table means running `CREATE INDEX events_idx` again; that is why the `pg_indexes` query further down can see the index. `CREATE INDEX` returns the three columns `Mode`, `Target` and `MetricsJSON`.
+- After the second `DROP`, `PURGE TABLE` returns `ok` and frees the name; only then can the table be recreated under the same name.
+- `SHOW TABLES FROM public` lists live objects only, so it is empty while the table is dropped.
+
+Read the state directly from `SHOW` and `pg_relations` instead of guessing:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SHOW TABLES FROM public;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE object_name = 'events';
+RESTORE TABLE public.events;
+SHOW TABLES FROM public;
+```
+
+```text
+SET
+DROP TABLE
+ name | state | location
+------+-------+----------
+(0 rows)
+
+ object_name |  state
+-------------+---------
+ events      | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `SHOW TABLES` lists live objects only; `pg_relations` keeps the dropped row and its `state` column states it directly.
+- `RESTORE` returns an `ok` result set; after the restore `SHOW TABLES` lists the table again.
+- Before dropping, confirm nothing references the table; only after `PURGE` can the name be reused by a new object.
+
+## Locating objects through the system views
+
+Triage starts by confirming that objects and indexes exist and what state they are in. Inside one session `pg_relations` and `pg_indexes` show the current records for the table and index; the index definition carries the type and column:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT object_type, catalog_name, schema_name, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events' ORDER BY indexname;
+```
+
+```text
+ object_type | catalog_name | schema_name | object_name | state
+-------------+--------------+-------------+-------------+-------
+ table       | analytics    | public      | events      | live
+(1 row)
+
+ indexname  |                            indexdef
+------------+-----------------------------------------------------------------
+ events_idx | CREATE INDEX "events_idx" ON "public"."events" USING BTREE (id)
+(1 row)
+```
+
+- Each `pg_relations` row is one object; `state` is `live` or `dropped` and `location` is the dataset path.
+- `indexdef` in `pg_indexes` is the full statement that recreates the index, ready to check the column and type against.
+- Production queries should filter on `catalog_name`, `schema_name` and `object_name` so objects from other databases do not leak into the result.
+
+## Measured error example
+
+When several failing statements run consecutively, psql outputs SQLSTATE in order; error blocks retain command tags such as `BEGIN`/`ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'merge');
+-- ERROR: 42601
+OPTIMIZE WITH (num_threads = 2);
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (bogus_key = 1);
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+ERROR:  42704
+ERROR:  42601
+ERROR:  58030
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+Errors inside transactions put the transaction in a failed state; continuing returns `25P02`, so run `ROLLBACK` first. Database-level DDL and maintenance statements inside explicit transactions always return `0A000`; table, schema, index and column DDL commits or rolls back with the transaction, and other errors affect only the current statement.
+
+## Read-only and deployment boundaries measured
+
+The object and transaction errors in the previous section can be fixed inside the current catalog; read-only catalogs and deployment-level configuration are refused for reasons that live in the deployment, and a session cannot change them. The first half of the block creates a table on the read-only catalog `hyleon_ro`; the second half switches back to the writable `analytics` and triggers each deployment-boundary error in turn. `\set VERBOSITY sqlstate` keeps only SQLSTATE. The errors are independent, so each statement runs after the previous one fails:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_probe (id BIGINT);
+USE analytics;
+-- ERROR: 55P02
+SET server_version = '17.0';
+-- ERROR: 55P02
+RESET hyleon_metadata_path;
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 22P02
+SET threads = 'abc';
+-- ERROR: 22023
+SET timezone = 'not-a-zone';
+```
+
+```text
+SET
+ERROR:  25006
+SET
+ERROR:  55P02
+ERROR:  55P02
+ERROR:  42704
+ERROR:  22P02
+ERROR:  22023
+```
+
+| Statement | SQLSTATE | Trigger | Handling |
+| --- | --- | --- | --- |
+| `CREATE TABLE` on a read-only catalog | `25006` | The target catalog reports `ownership = read-only` | Switch to a writable catalog or instance; retrying makes no sense |
+| `SET server_version = '17.0'` | `55P02` | A deployment-level read-only setting cannot be changed by the session | Change the configuration file and restart; see [Configuration reference](/en/administration/configuration/) |
+| `RESET hyleon_metadata_path` | `55P02` | Deployment-level settings cannot be `RESET` either | Same as above |
+| `current_setting('no_such_setting')` | `42704` | The setting name does not exist | Check the spelling against the [configuration index](/en/appendixes/config-index/) |
+| `SET threads = 'abc'` | `22P02` | The value has the wrong type | Use a value of the declared type |
+| `SET timezone = 'not-a-zone'` | `22023` | The value is not in the allowed set | Use a real zone name such as `UTC` |
+
+- Read-only refusals show up in `SELECT datname, ownership, state FROM pg_catalog.pg_database`: a catalog with `ownership = read-only` returns `25006` for writes and DDL while reads keep working. See the read-only sharing section of [Security](/en/administration/security/) for how to confirm it.
+- `55P02` means the setting is decided by the deployment, so both `SET` and `RESET` are refused. Deployment-level settings include `server_version`, `hyleon_metadata_path`, `hyleon_metadata_dsn` and the rest of `hyleon_metadata_*`, plus `active_grammar_extensions`.
+- `42704` means the setting name does not exist (from `current_setting`, `SET` or `RESET`). `SHOW` on an unknown name resolves it as an object name and returns `42P01`; do not mix up the two codes.
+- `22P02` covers wrong value types and invalid literals; `22023` covers values outside the allowed set. Branch scripts on SQLSTATE, never message text.
+- Before `USE` on a catalog, confirm it exists: `USE` on a missing database returns `42P01` and leaves the session in the previous catalog, which can make a later read-only error look like the read-only check did not work.
+
+Extension permission errors also use `42501`. With default deployment settings, `allow_extension_repositories` stays at `undecided` and registering a repository is refused:
+
+```sql
+SHOW allow_extension_repositories;
+```
+
+```text
+ allow_extension_repositories
+------------------------------
+ undecided
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42501
+CREATE EXTENSION REPOSITORY IF NOT EXISTS analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+```
+
+```text
+ERROR:  42501
+```
+
+- `42501` has two sources: the extension repository policy has not allowed the operation (`undecided`/`forbidden`), or a function-library path escapes `dynamic_library_path`. Fix the first by adjusting the deployment policy and the second by moving the library under an allowed directory; both are covered in [Extensions and function libraries](/en/administration/extensions/).
+- When triaging `42501`, run `SHOW allow_extension_repositories` and `SHOW hyleon_dynamic_library_path` first to tell a policy refusal from a path refusal.
+
+## Connection and authentication probes measured
+
+Errors for sessions that cannot be established happen during the authentication handshake, not through the SQL execution path. psql prints a `psql: error:` line to stderr, exits with status 2 and never reaches a prompt. The table below was measured on a validation instance (`trust` authentication, no TLS listener); the server address is written `127.0.0.1:<port>`, and the port and the available-database list differ per instance:
+
+| Probe | Command | Measured output | Exit code |
+| --- | --- | --- | --- |
+| Missing database | `psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d nosuchdb -c 'SELECT 1'` | `psql: error: connection to server at "127.0.0.1", port <port> failed: FATAL:  database "nosuchdb" does not exist; available databases: hyleon, hyleon_ro, analytics, system, temp` | 2 |
+| Missing role | `psql -X -P pager=off -h 127.0.0.1 -p <port> -U ghost -d hyleon -c 'SELECT 1'` | `psql: error: connection to server at "127.0.0.1", port <port> failed: FATAL:  role "ghost" does not exist` | 2 |
+| Required encryption | `psql "host=127.0.0.1 port=<port> user=hyleon dbname=hyleon sslmode=require" -X -P pager=off -c 'SELECT 1'` | `psql: error: connection to server at "127.0.0.1", port <port> failed: server does not support SSL, but SSL was required` | 2 |
+| Successful connection | `psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'SELECT 1 AS connected'` | Result column `connected` shows `1`; exit code 0 | 0 |
+
+- Connection failures are not SQLSTATE output on the psql side (`\set VERBOSITY sqlstate` does not affect the `FATAL` line from the handshake). Classify scripts by exit code and the `FATAL` line; do not treat `psql: error:` as a statement error.
+- Server-side authentication codes: a missing role is `28000`, a wrong password is `28P01` (`trust` authentication does not verify passwords). See [Security](/en/administration/security/) for authentication methods and read-only boundaries.
+- A missing-database error lists the databases the instance currently has; that is a normal catalog list hint, not a leak, and source address restriction is a network-policy matter.
+- `sslmode=require` is a client-side demand; an instance without a TLS listener fails immediately. Encryption terminates at the deployment entry point, not on this link.
+- Each probe runs as a separate `psql` process; a failure does not modify instance state. On a real deployment, replace `<port>` with the port printed in the startup log.
+
+### SQLSTATE fields during the handshake
+
+psql prints handshake failures as a `FATAL:` line without SQLSTATE; the SQLSTATE lives in the protocol ErrorResponse `C` field. Splitting the raw server message into its fields matches the probes in the table above: `S` severity, `V` non-localized severity, `C` SQLSTATE, `M` message text. The three lines below are the measured field values (a `method = "password"` instance with a wrong password, a `method = "password"` instance with a missing account, and a third connection to a `max_connections = 2` instance that already has two):
+
+```text
+wrong password:  SFATAL  VFATAL  C28P01  Mpassword authentication failed for user "hyleon"
+missing account: SFATAL  VFATAL  C28000  Mrole "ghost" does not exist
+connection limit: SFATAL  VFATAL  C53300  Msorry, too many clients already
+```
+
+- Field order and meaning are in [Connections and protocol](/en/clients/wire-protocol/) under "Error fields": the `C` field is the SQLSTATE and matches the code `\set VERBOSITY sqlstate` prints.
+- A missing account is rejected before the password exchange, and `trust` and password methods return the same `28000`; a wrong password is returned only after the authentication response, with `28P01`.
+- The connection limit returns a `FATAL`-level `53300` and closes the connection; it applies to `trust` instances too. Check the connection pool and idle connections before raising `max_connections`.
+- Clients read SQLSTATE from the field and classify handshake failures by exit code or connection close; do not parse the `FATAL:` text and do not retry a handshake failure as a statement error.
+
+## Cancellation and concurrency measured
+
+`57014` can only be triggered by a client-initiated cancel: the server has no statement-timeout runtime setting, so a long statement is interrupted either by `Ctrl-C` in psql or by a driver sending a cancel request on a separate connection with the backend key data received at startup (see the cancel request section of [Connections and protocol](/en/clients/wire-protocol/)). With `psql -f`, sending `SIGINT` makes psql print `Cancel request sent` and then `ERROR:  57014` with exit code 3 (the script begins with `\set VERBOSITY sqlstate`; keep only the SQLSTATE line and strip the `psql:<file>:<line>:` prefix):
+
+```bash
+cat > /tmp/hyleon-example/cancel.sql <<'SQL'
+\set VERBOSITY sqlstate
+SELECT count(DISTINCT md5(i::VARCHAR)) FROM range(30000000) t(i);
+SELECT 1 AS still_alive;
+SQL
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -f /tmp/hyleon-example/cancel.sql > /tmp/cancel-doc.out 2>&1 &
+PID=$!
+sleep 1
+kill -INT "$PID"
+wait "$PID"; STATUS=$?
+sed -e 's/^psql:[^:]*:[0-9]*: //' -e 's/[[:space:]]*$//' /tmp/cancel-doc.out
+echo "exit=$STATUS"
+```
+
+```text
+Cancel request sent
+ERROR:  57014
+exit=3
+```
+
+- A cancel interrupts only the current statement: under autocommit the connection stays open, and the client can run the next query on it; the script stops at the cancel and exits with code 3.
+- When the cancel happens inside an explicit transaction, the statement returns `57014` and the transaction enters the failed state; further statements return `25P02` until `ROLLBACK`, after which the state is idle again.
+- Concurrency conflicts return `40001`: when two sessions modify the same metadata store record (or the metadata of the same object), the later write fails and the client should roll back and replay the whole transaction. `40001` cannot be triggered from a single session and the timing window between two sessions is hard to reproduce deterministically in a document; see [Error codes](/en/appendixes/errors/) and [Transactions and write semantics](/en/sql-language/guides/transactions/) for the trigger conditions and retry patterns.
+- Resource errors are not cancellations: too many connections returns `53300` and out-of-memory returns `53200`, both on the execution path. Narrow the scope or lower concurrency as classified under [Error classes](#error-classes) rather than retrying.
+- Do not assume a cancelled statement ran halfway: a cancelled statement returns no partial results. After a cancelled maintenance statement, check object state and the current version with [Maintenance](/en/administration/maintenance/) before deciding to rerun.
+
+## Fix and regression checks measured
+
+After fixing an error, rerun the same reproduction to confirm the SQLSTATE is gone and data and state are back to expected. The block rolls back a failed transaction and re-queries, redoes the table creation refused by the read-only catalog on a writable catalog, and finally removes the verification objects:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.fix_probe;
+PURGE TABLE IF EXISTS public.fix_probe;
+CREATE TABLE public.fix_probe (id BIGINT, label VARCHAR);
+INSERT INTO public.fix_probe VALUES (1, 'alpha');
+BEGIN;
+-- ERROR: 42703
+SELECT missing_col FROM public.fix_probe;
+-- ERROR: 25P02
+SELECT 1 AS after_error;
+ROLLBACK;
+SELECT id, label FROM public.fix_probe ORDER BY id;
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_only (id BIGINT);
+USE analytics;
+CREATE TABLE public.ro_only (id BIGINT);
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE object_name = 'ro_only';
+DROP TABLE public.ro_only;
+PURGE TABLE public.ro_only;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+BEGIN
+ERROR:  42703
+ERROR:  25P02
+ROLLBACK
+ id | label
+----+-------
+  1 | alpha
+(1 row)
+
+SET
+ERROR:  25006
+SET
+CREATE TABLE
+ object_name | state
+-------------+-------
+ ro_only     | live
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- Roll back the failed transaction before looking at data: after `ROLLBACK` the same session queries normally, and `fix_probe` still holds the write committed outside the transaction.
+- The fix for `25006` is to run the same `CREATE TABLE` on a writable catalog; once it succeeds, confirm the object with `pg_relations` (`state = live`).
+- Remove temporary verification objects (`DROP TABLE` then `PURGE TABLE`) so a later triage round does not start from leftover state.
+- Regression is more than the SQLSTATE: check returned rows, object state, `SHOW INDEXES` coverage and the plan; rerun `ANALYZE TABLE` after maintenance-type fixes.
+- After configuration or deployment changes, rerun probes, `SELECT 1` and sample queries, and add new SQLSTATE scenarios to the regression suite.
+
+## Step-by-step triage
+
+1. Record time, SQLSTATE, full statement and target objects; save client and version details.
+2. Classify: syntax (`42601`/`42704`), object state (`42P01`/`42P07`), permission/read-only (`25006`/`42501`/`55P02`), parameters (`22P02`/`42804`), storage (`58030`), transactions/concurrency (`0A000`/`25P02`/`40001`/`57014`).
+3. Check object existence and state: `pg_catalog.pg_relations`, `SHOW DATABASES`, `SHOW INDEXES`; check index coverage in `pg_catalog.hyleon_index` and table fragment snapshots in `pg_catalog.hyleon_table`.
+4. Check table names, schemas, `search_path` and case; qualify names by actual objects.
+5. Check read-only replicas and transaction state; switch to writable databases and roll back transactions first.
+6. Check configuration and storage: `dynamic_library_path`, default storage locations, object-storage prefixes and credentials.
+7. Change one variable and retest; record SQLSTATE and output before and after fixes.
+
+## Transaction state checks
+
+| State | Observation | Next step |
+| --- | --- | --- |
+| Idle | Ready message `I` or further queries succeed | Continue normally |
+| In transaction | Ready message `T` | Commit or roll back |
+| Failed transaction | Ready message `E`; further statements return `25P02` | Run `ROLLBACK` first |
+| Read-only session | `ownership` in `pg_database` | Switch to writable instances |
+| Autocommit required | Statement is database-level DDL or maintenance | Move out of explicit transactions; table, schema, index and column DDL can stay inside |
+
+- Do not retry the same statement in failed transactions.
+- Replay whole transactions after concurrency conflicts `40001`.
+- Read-only write refusal `25006` is not a permission error `42501`.
+
+## Object state checks
+
+| State | Meaning | Allowed operations |
+| --- | --- | --- |
+| `live` | Object is available | Query, write and maintain |
+| `dropped` | Logically deleted with data retained | `RESTORE` to recover; `PURGE` to clean up |
+| `purged` | Physically cleaned up | Object cannot be restored |
+
+| Query | Purpose |
+| --- | --- |
+| `SHOW DATABASES` | Database list and state |
+| `SHOW TABLES FROM analytics.public` | Objects and state inside a schema |
+| `SHOW INDEXES FROM analytics.public.events` | Index definitions and availability |
+| `SELECT datname, ownership, state FROM pg_catalog.pg_database` | Database read-only state |
+| `SELECT object_name, state FROM pg_catalog.pg_relations WHERE state = 'dropped'` | Recoverable objects |
+
+## Permission and configuration checks
+
+- For `42501` check deployment-allowed directories and permissions first, then object permissions; path escapes are not ordinary permission issues.
+- `55P02` means deployment-level settings were changed in sessions; edit configuration and restart instead of session `SET`.
+- Missing libraries return `58030` and path escapes `42501`; verify `dynamic_library_path` and library versions.
+- For uninstalled or unloaded extensions, check repository, installation and loading order.
+- Do not paste full connection strings for credential issues; check auth method and account; wrong passwords return `28P01` and missing accounts `28000`.
+
+## Common symptom comparison
+
+| Symptom | Check first | Handling |
+| --- | --- | --- |
+| Connected but queries report missing tables | `search_path`, dropped state, name case | Qualify names or `RESTORE` dropped objects |
+| Table/database exists on creation | Same-name live object or tombstone | Rename, `RESTORE`, `PURGE` or `OR REPLACE` |
+| Writes/maintenance all fail | Read-only replica | Switch to writable database or primary instance |
+| Index creation returns `0A000` | `UNIQUE`, multiple columns or path targets | Use single column, drop `UNIQUE` or use table names |
+| Index creation returns `42804` | Invalid option combinations, mismatched option types, or `retrain`/`consolidate` on scalar indexes | Fix option combinations; retrain or maintain vector indexes only |
+| Data unreadable after table moves | Table moved to another database and the old database was `PURGE`d | Handle moved tables first, then clean the old database |
+| Plans stay old after `ANALYZE` | `DELETE`/`OPTIMIZE` advanced the version | Run `ANALYZE TABLE` after maintenance |
+| Space not freed after maintenance | Only `OPTIMIZE` ran | Run `VACUUM` to reclaim old versions |
+| COPY/ATTACH returns `58030` | File/library paths, prefixes and permissions | Check server paths and storage configuration |
+| UDF declaration/call fails | Library in search directory, symbols/signatures, dropped functions | Check `hyleon_functions()` and SQLSTATE |
+| Settings cannot change, `55P02` | Deployment-level setting | Edit configuration and restart |
+
+## Reproducible report details
+
+Include SQLSTATE and full statement, execution time and version, target objects and locations, relevant `SHOW`/`pg_relations` output, minimal reproduction steps, whether inside transactions or read-only replicas, and any temporary workaround. Never include credentials, full connection strings or sensitive production data; keep only relevant log excerpts.
+
+## Triage record template
+
+| Field | Content |
+| --- | --- |
+| Time and version | Event time, `version()` or startup version |
+| SQLSTATE | Error code only |
+| Statement | Full SQL and parameters |
+| Objects | Database, schema, table, index, path |
+| State | `live`/`dropped`, read-only status, transaction state |
+| Reproduction | Minimal steps and frequency |
+| Handling | Workaround and root-cause fix |
+| Regression | Related queries, maintenance and checks |
+
+## Common questions
+
+| Question | Answer |
+| --- | --- |
+| Why not judge errors by message text | Messages change; SQLSTATE is the stable contract |
+| How do psql scripts output SQLSTATE only | Run `\set VERBOSITY sqlstate` at the start |
+| Error lines have location prefixes | Take the `ERROR: <SQLSTATE>` line and drop `psql:<file>:` |
+| Can I continue after an error inside transactions | Run `ROLLBACK` first; otherwise `25P02` returns |
+| Can live objects be purged directly | No, `DROP` first; measurements return `42P01` |
+| What do missing restore targets return | `42P01` for databases/tables and `3F000` for schemas |
+| How do I confirm read-only replicas | Check `ownership` in `pg_database`; writes return `25006` |
+| What is maintenance `42704` | The index named by a maintenance mode such as `CREATE INDEX ... WITH (mode = 'merge')` does not exist |
+| What is maintenance `42601` | Missing target, missing index name, bad option syntax or removed `OPTIMIZE INDEX` syntax |
+| What do missing UDF libraries return | `58030`; path escapes return `42501` |
+
+## Error handling and retry decisions
+
+Decide whether to retry or fix state first by SQLSTATE, then pick one of retry, fix or escalate:
+
+| Class | SQLSTATE | Retry | Handling |
+| --- | --- | --- | --- |
+| Connection and protocol | `08006`, `08P01` | Yes | Drop the connection, rebuild the session, resend in protocol rounds and sync first |
+| Concurrency conflict | `40001` | Yes | Roll back and replay the whole transaction with backoff and a cap |
+| Cancellation | `57014` | If idempotent | Confirm the cancel source and narrow the scope; after a cancelled maintenance statement, check object state first |
+| Failed transaction | `25P02` | No | Run `ROLLBACK` first, then decide whether to replay |
+| Read-only | `25006` | No | Switch to a writable catalog or instance |
+| Syntax and setting names | `42601`, `42704`, `42703` | No | Fix against statement pages, the keyword appendix and the configuration index |
+| Objects and state | `42P01`, `42P07`, `3F000` | No | Check names, `search_path` and object `state`; `RESTORE` when needed |
+| Types and parameters | `22P02`, `22003`, `22023`, `42804` | No | Fix input and types; do not retry |
+| Permission and configuration | `42501`, `55P02` | No | Check deployment directories, extension policy or configuration source |
+| Storage | `58030`, `58P01` | No | Check paths, library files, options and storage configuration |
+| Resource limits | `53300`, `53200` | After backoff | Shrink connection pools or lower concurrency |
+| Authentication | `28000`, `28P01` | No | Check the account and authentication method; see "Connection and authentication probes measured" |
+
+- Retries need a cap and backoff; retry only idempotent operations or whole transactions, and record the SQLSTATE and result of each attempt.
+- "No" in the table means retrying the same statement cannot change the result: fix state or configuration first, then re-test.
+- For missing objects, check state (`live`/`dropped`/`purged`) and the name first; do not mask a typo with `CREATE ... IF NOT EXISTS`.
+
+## Prevention and regression cases
+
+Turn the scenarios measured on this page into minimal regression cases and run them after every fix or upgrade:
+
+| Dimension | Case | Pass criterion |
+| --- | --- | --- |
+| Syntax | Run a wrong form and a corrected form | The former returns SQLSTATE, the latter succeeds |
+| Object state | Operate on `live`, `dropped` and `purged` objects | Results match the state definitions |
+| Transactions | Run under autocommit and in an explicit transaction | Transaction boundaries follow the rules |
+| Read-only | `CREATE TABLE` on a read-only catalog | Returns `25006`; succeeds after switching to a writable catalog |
+| Cancellation | Send a cancel to a long query | Returns `57014`; the connection stays usable |
+| Storage | Missing path and path escape | Returns `58030` and `42501` respectively |
+| Configuration | Session setting and deployment-level setting | Scope and refusal codes match the measurements |
+| Isolation | Same object name in different catalogs and schemas | Name resolution follows the qualified name |
+| Documentation | Compare documented and measured output | Identical |
+
+- Scripts always use `psql -X -P pager=off` and, for automation, `-v ON_ERROR_STOP=1`; implement and test error branches by SQLSTATE.
+- Run database-level DDL and maintenance under autocommit; table, schema, index and column DDL can share a transaction with data; roll back failed transactions before deciding to replay; read-only requests use a read-only catalog with separate connection strings.
+- Record space and row baselines before maintenance and rerun `ANALYZE TABLE` afterwards; keep function libraries in controlled directories with matched signatures.
+- Logs record SQLSTATE, objects and version, never credentials or full connection strings; add new or fixed error scenarios to regression and triage records.
+- After configuration or deployment changes, rerun probes, `SELECT 1` and sample queries.
+
+## Related
+
+- [Error codes](/en/appendixes/errors/)
+- [Client error handling](/en/clients/error-handling/)
+- [Troubleshooting runbook](/en/administration/troubleshooting-runbook/)
+- [Maintenance](/en/administration/maintenance/)
+- [Configuration reference](/en/administration/configuration/)

@@ -1,0 +1,462 @@
+---
+title: 复合类型与日期时间完整指南
+description: STRUCT、列表、MAP、ENUM 四类复合值的构造、取值、落表边界，以及日期时间的解析、格式化、分桶、时区与筛选写法。
+sidebar:
+  order: 12
+---
+
+## 本章范围
+
+本页把两类“容易在真实表上踩边界”的值放在一起讲清：复合类型（结构 `STRUCT`、列表 `T[]`、映射 `MAP`、枚举 `ENUM`）与日期时间（`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ`）。先讲怎么选、怎么构造与取值，再讲哪些能落表、哪些只能当表达式；日期时间部分讲解析、格式化、截断、分桶、时区与索引友好的过滤写法。每段示例都给出 `psql -X -P pager=off` 的实测输出。
+
+- 类型显示与类型转换：[数据类型](/sql-language/data-types/)、[类型转换](/tutorial/casts/)。
+- 函数签名与完整函数清单：[JSON 函数参考](/sql-language/functions-and-operators/json/)、[日期时间函数参考](/sql-language/functions-and-operators/datetime/)。
+- 函数组合与边界：[JSON、列表与结构函数](/sql-language/function-guides/json-and-lists/)。
+- 教程入口：[复合类型与四类半结构化值](/tutorial/structs-and-lists/)、[日期时间函数与分桶](/tutorial/datetime-functions/)。
+
+示例在 `analytics` 库上执行；本实例默认会话时区为 `UTC`，带时区的值按该时区显示。示例对象都在 `analytics` 库的 `public` schema 下（`cd_` 前缀），用完后可逐张 `DROP TABLE` 清理；本页的输出来自一次真实执行，去掉行尾空格后照录。
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+```
+
+## 1. 四类复合值怎么选
+
+四类值解决不同的问题，选型先看“生命周期内字段是否固定、是否需要落表”：
+
+| 形态 | 什么时候用 | 能写成表列 | 典型场景 |
+| --- | --- | --- | --- |
+| `STRUCT` | 固定字段一起读写，字段有名字 | 可以 | 传感器读数、嵌套事件、打包返回 |
+| 列表 `T[]` | 一个字段存多个同类值 | 可以 | 标签、分数序列、多值属性 |
+| `MAP` | 键按行变化、运行期增删 | 可以 | 动态属性、临时键值表 |
+| `ENUM` | 固定标签、取值范围封闭 | 可以（落表后退化为 `VARCHAR`） | 状态、等级、类别 |
+
+- 需要“字段名 + 类型”且整块读写，选 `STRUCT`；需要“多条同类值”，选列表。
+- `MAP` 与 `ENUM` 都能写进表列：`MAP` 列可以读写并按键取值；`ENUM` 列落表后退化为 `VARCHAR`，取值不再校验，需要约束时放在应用层。
+- 结构字段的一批值如果经常单独查询，拆成扁平列比结构列更合适。
+
+## 2. 结构与列表
+
+结构用 `{'a': 1}` 或 `struct_pack(a := 1)` 构造，字段用 `s.a` 或 `s['a']` 取；列表用 `[1, 2, 3]` 构造，下标从 1 开始。下面的语句把两者各建一张演示表并取字段：
+
+```sql
+CREATE OR REPLACE TABLE public.cd_struct (id BIGINT, sensor STRUCT(name VARCHAR, reading DOUBLE));
+INSERT INTO public.cd_struct VALUES (1, {'name': 'temp', 'reading': 21.5}), (2, {'name': 'humidity', 'reading': 48.0});
+SELECT id, sensor.name AS sensor_name, sensor.reading AS reading FROM public.cd_struct ORDER BY id;
+CREATE OR REPLACE TABLE public.cd_tags (id BIGINT, tags VARCHAR[]);
+INSERT INTO public.cd_tags VALUES (1, ['a', 'b', 'a']), (2, ['b']), (3, []);
+SELECT id, tags, len(tags) AS n FROM public.cd_tags ORDER BY id;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | sensor_name | reading
+----+-------------+---------
+  1 | temp        |    21.5
+  2 | humidity    |      48
+(2 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  tags   | n
+----+---------+---
+  1 | {a,b,a} | 3
+  2 | {b}     | 1
+  3 | {}      | 0
+(3 rows)
+```
+
+- 结构的 `typeof` 是 `STRUCT(...)`，列表的 `typeof` 是 `T[]`；类型名可以用 `typeof` 核对。
+- 结构的整值比较按字段逐个比较；按字段过滤写点号路径。
+- 列表的 `len` 对空列表返回 0，与 NULL 区分；越界下标返回 NULL。
+
+常用变换各一行：
+
+| 需求 | 写法 | 说明 |
+| --- | --- | --- |
+| 列表去重 | `list_distinct(l)` | 不保留原顺序 |
+| 列表排序 | `list_sort(l)` / `list_sort(l, 'DESC')` | 重复元素保留 |
+| 包含判断 | `list_contains(l, 'b')`、`list_has_all(l, ['a'])` | 判元素、判全包含 |
+| 变换与过滤 | `list_transform(l, lambda x: x * 2)`、`list_filter(l, lambda x: x >= 20)` | 写 `lambda x: ...`，箭头写法有 `42804` |
+| 列表聚合 | `list_sum(l)`、`list_aggregate(l, 'avg')` | 整数列表求平均返回 DOUBLE |
+| 展开成行 | `unnest(l)` | 空列表返回 0 行 |
+| 结构合并字段 | `struct_insert(s, c := 2)` | 返回新值 |
+
+## 3. 映射与枚举
+
+映射用 `map {'a': 1}` 或 `map(['a'], [1])` 构造；取值用 `map_extract_value`，列键用 `map_keys`。枚举用 `CREATE TYPE ... AS ENUM` 声明，值按声明顺序编号：
+
+```sql
+SELECT map_extract_value(map {'a': 1, 'b': 2}, 'a') AS a,
+       map_extract(map {'a': 1, 'b': 2}, 'z') AS missing,
+       map_keys(map {'a': 1, 'b': 2}) AS keys;
+CREATE OR REPLACE TYPE cd_mood AS ENUM ('sad', 'ok', 'happy');
+SELECT enum_range(NULL::cd_mood) AS range, enum_first(NULL::cd_mood) AS first, enum_last(NULL::cd_mood) AS last;
+```
+
+```text
+ a | missing | keys
+---+---------+-------
+ 1 | {}      | {a,b}
+(1 row)
+
+CREATE TYPE
+     range      | first | last
+----------------+-------+-------
+ {sad,ok,happy} | sad   | happy
+(1 row)
+```
+
+- `map_extract` 返回列表：键存在时一个元素，不存在时空列表 `{}`；要标量值用 `map_extract_value`。
+- 枚举字面量比较按声明顺序，不按字面顺序；落表后的枚举列是 `VARCHAR`，排序按字面顺序（见[用户自定义类型完整指南](/sql-language/guides/user-defined-types/)）。`enum_range(NULL::类型)` 列出全部取值，`enum_first`、`enum_last` 取两端。
+- 枚举取值写 `'happy'::cd_mood`；不在声明里的值报 `22P02`。
+
+## 4. 落表边界
+
+实测四类值写进表列的行为：先建映射表与枚举表并各自写入一行、读回，再看点值写法：
+
+```sql
+CREATE OR REPLACE TABLE public.cd_map_probe (id BIGINT, attrs MAP(VARCHAR, INTEGER));
+CREATE OR REPLACE TABLE public.cd_enum_probe (id BIGINT, state ENUM('new', 'done'));
+```
+
+```text
+CREATE TABLE
+CREATE TABLE
+```
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.cd_map_probe;
+DROP TABLE IF EXISTS public.cd_enum_probe;
+CREATE OR REPLACE TABLE public.cd_map_probe (id BIGINT, attrs MAP(VARCHAR, INTEGER));
+CREATE OR REPLACE TABLE public.cd_enum_probe (id BIGINT, state ENUM('new', 'done'));
+INSERT INTO public.cd_map_probe VALUES (1, map {'k': 1});
+INSERT INTO public.cd_enum_probe VALUES (1, 'new');
+SELECT id, attrs FROM public.cd_map_probe ORDER BY id;
+SELECT id, state FROM public.cd_enum_probe ORDER BY id;
+-- ERROR: 42P01
+CREATE OR REPLACE TABLE public.cd_point_probe (id BIGINT, p POINT);
+-- ERROR: 42P01
+SELECT '(3,4)'::POINT AS p;
+```
+
+```text
+SET
+DROP TABLE
+DROP TABLE
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | attrs
+----+-------
+  1 | {k=1}
+(1 row)
+
+ id | state
+----+-------
+  1 | new
+(1 row)
+
+ERROR:  42P01
+ERROR:  42P01
+```
+
+| 场景 | 实测 | 落表方案 |
+| --- | --- | --- |
+| `MAP` 列写入映射值 | 建表成功，写入与读回都成功；`DESCRIBE` 保留 `MAP(...)`，system catalog 显示 `character varying` | 可直接落表；高频过滤的键抽成列 |
+| `ENUM` 列写入枚举值 | 建表成功，写入与读回都成功；落表后退化为 `VARCHAR`，不再校验取值 | 列按文本处理，取值校验放在应用层 |
+| `POINT` 作为列类型 | `CREATE OR REPLACE TABLE` 报 `42P01`，`'(3,4)'::POINT` 也报 `42P01` | 用 `x`、`y` 两个数值列，或 `STRUCT(x DOUBLE, y DOUBLE)` 列 |
+| `STRUCT` 列 | 可建表、可写入 | 可直接使用 |
+| `T[]` 列 | 可建表、可写入 | 可直接使用 |
+
+- 结构、列表、映射、枚举都能落表；点值只在表达式层使用。
+- 枚举列落表后退化为 `VARCHAR`、不拦截非法取值；约束放在应用层校验。
+- 映射列取缺失键得到 NULL，而不是空列表；这和 `map_extract` 的返回形态不同，业务判断前先确认。
+
+## 5. 日期时间类型怎么选
+
+| 类型 | 含义 | 何时用 | 显示 |
+| --- | --- | --- | --- |
+| `DATE` | 日历日期 | 生日、账期、排期日 | `2026-03-15` |
+| `TIME` | 一天内时间 | 营业时间、班次 | `23:59:59` |
+| `TIMESTAMP` | 本地时间，无时区 | 业务规则里的固定时刻 | `2026-03-15 08:05:00` |
+| `TIMESTAMPTZ` | 带时区的时间点 | 事件发生时间、日志时间 | `2026-03-15 08:05:00+00`（按会话时区） |
+
+- 事件时间一律用 `TIMESTAMPTZ`；只描述业务规则的钟点用 `TIMESTAMP`。
+- 不要把 `TIMESTAMP` 当绝对时间点用：它不随会话时区换算，和 `TIMESTAMPTZ` 混在一起最容易出错。
+- 字符串转时间失败报 `22P02`（格式不对）或 `22008`（日期不存在，例如 `2026-02-30`）；先用 `try_strptime`、`try_cast` 清洗。
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT '15/03/2026'::DATE AS wrong_format;
+-- ERROR: 22008
+SELECT '2026-02-30'::DATE AS impossible_date;
+SELECT strptime('15/03/2026', '%d/%m/%Y') AS parsed,
+       try_cast('2026-02-30' AS DATE) AS tolerated;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22008
+       parsed        | tolerated
+---------------------+-----------
+ 2026-03-15 00:00:00 |
+(1 row)
+```
+
+## 6. 解析与格式化
+
+`strptime` 按格式串把文本解析成 `TIMESTAMP`，`strftime` 把时间值格式化成文本；两者用同一套占位符。解析与格式化互逆时用同一个格式串：
+
+```sql
+SELECT strptime('2026-03-15 08:05', '%Y-%m-%d %H:%M') AS parsed,
+       strftime(TIMESTAMP '2026-03-15 08:05:00', '%Y-%m-%dT%H:%M:%SZ') AS iso,
+       strftime(DATE '2026-03-15', '%A %d %B %Y') AS human;
+```
+
+```text
+       parsed        |         iso          |        human
+---------------------+----------------------+----------------------
+ 2026-03-15 08:05:00 | 2026-03-15T08:05:00Z | Sunday 15 March 2026
+(1 row)
+```
+
+| 占位符 | 含义 | 占位符 | 含义 |
+| --- | --- | --- | --- |
+| `%Y` | 四位年 | `%H` | 24 小时制小时 |
+| `%m` | 两位月 | `%M` | 分钟 |
+| `%d` | 两位日 | `%S` | 秒 |
+| `%A` | 星期全名 | `%B` | 月份全名 |
+
+- 机器读的输出用 ISO 8601 形态；给人看的格式另写一个表达式，不混用。
+- `to_char` 在本实例不支持 `TIMESTAMP`（报 `22P02`），格式化统一用 `strftime`。
+- `%s` 不用于取 Unix 秒，改用 `epoch(ts)` 或 `date_part('epoch', ts)`。
+
+## 7. 截断与分桶
+
+`date_trunc` 适合自然边界（整点、整日、周、月、季、年），`time_bucket` 适合任意区间长度（15 分钟、90 分钟、7 天）：
+
+```sql
+SELECT date_trunc('month', TIMESTAMPTZ '2026-03-15 08:05:00+00') AS month_start,
+       date_trunc('week', DATE '2026-03-18') AS week_start,
+       time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2026-03-15 23:59:59+00') AS day_bucket,
+       time_bucket(INTERVAL '7 days', TIMESTAMPTZ '2026-03-15 08:05:00+00') AS week_bucket;
+```
+
+```text
+      month_start       |     week_start      |       day_bucket       |      week_bucket
+------------------------+---------------------+------------------------+------------------------
+ 2026-03-01 00:00:00+00 | 2026-03-16 00:00:00 | 2026-03-15 00:00:00+00 | 2026-03-09 00:00:00+00
+(1 row)
+```
+
+- 桶起点不是从第一条数据起算，而是按时间轴向下取整；15 分钟的桶起点是 `:00`、`:15`、`:30`、`:45`。
+- `date_trunc('week', ...)` 截到周一；按“周一开始”或“周日开始”统计前先确认业务口径。
+- 分桶后 `GROUP BY 1 ORDER BY 1` 得到确定的桶序；结果不写时区时注明按会话时区。
+
+按天统计事件数并保证顺序：
+
+```sql
+CREATE OR REPLACE TABLE public.cd_events (id BIGINT, ts TIMESTAMPTZ);
+INSERT INTO public.cd_events VALUES
+  (1, TIMESTAMPTZ '2026-03-15 08:05:00+00'),
+  (2, TIMESTAMPTZ '2026-03-15 08:55:00+00'),
+  (3, TIMESTAMPTZ '2026-03-16 09:10:00+00');
+SELECT time_bucket(INTERVAL '1 day', ts) AS day, count(*) AS n
+FROM public.cd_events GROUP BY 1 ORDER BY 1;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+          day           | n
+------------------------+---
+ 2026-03-15 00:00:00+00 | 2
+ 2026-03-16 00:00:00+00 | 1
+(2 rows)
+```
+
+## 8. 算术与差值
+
+日期加减整数按天；时间戳加减 `INTERVAL`；两个时间点相减得到 `INTERVAL`；整数差值用 `date_diff`：
+
+```sql
+SELECT DATE '2026-03-15' + 7 AS plus_7_days,
+       DATE '2026-01-31' + INTERVAL '1 month' AS plus_1_month,
+       TIMESTAMP '2026-03-15 08:05:00' - TIMESTAMP '2026-03-14 06:00:00' AS elapsed,
+       date_diff('day', DATE '2026-03-15', DATE '2026-04-01') AS day_diff,
+       date_diff('day', TIMESTAMP '2026-01-31 23:00:00', TIMESTAMP '2026-02-01 01:00:00') AS boundary_diff;
+```
+
+```text
+ plus_7_days |    plus_1_month     |    elapsed     | day_diff | boundary_diff
+-------------+---------------------+----------------+----------+---------------
+ 2026-03-22  | 2026-02-28 00:00:00 | 1 day 02:05:00 |       17 |             1
+(1 row)
+```
+
+- `date_diff` 数跨过的单位边界，不返回小数；`23:00` 到次日 `01:00` 跨一天边界，结果是 1。
+- `'2026-01-31' + INTERVAL '1 month'` 落到 `2026-02-28`：跨月按目标月最后一天截断。
+- `date_sub`、`timestampdiff` 在本实例不存在（`42883`）；减天数写 `date - n`，时长差用时间戳相减。
+
+## 9. 时区换算
+
+`AT TIME ZONE '区域名'` 把时间点换算成该区域的本地时间（结果不带时区）；会话时区决定 `TIMESTAMPTZ` 的显示与按会话时区解释的函数：
+
+```sql
+SELECT TIMESTAMPTZ '2026-03-15 08:05:00+00' AT TIME ZONE 'Asia/Shanghai' AS shanghai,
+       TIMESTAMPTZ '2026-03-15 08:05:00+00' AT TIME ZONE 'America/New_York' AS new_york,
+       epoch(TIMESTAMPTZ '2026-03-15 08:05:00+00') AS epoch;
+SET TimeZone = 'Asia/Shanghai';
+SELECT TIMESTAMPTZ '2026-03-15 08:05:00+00' AS local_in_shanghai;
+RESET TimeZone;
+```
+
+```text
+      shanghai       |      new_york       |   epoch
+---------------------+---------------------+------------
+ 2026-03-15 16:05:00 | 2026-03-15 04:05:00 | 1773561900
+(1 row)
+
+SET
+   local_in_shanghai
+------------------------
+ 2026-03-15 16:05:00+08
+(1 row)
+
+RESET
+```
+
+- 同一时刻在 UTC 会话显示 `08:05:00+00`，在上海会话显示 `16:05:00+08`；`epoch` 始终是 `1773561900`。
+- 按业务时区做日聚合时，先 `AT TIME ZONE 'Asia/Shanghai'` 转本地时间再 `date_trunc('day', ...)`，或把会话时区设成业务时区。
+- `SET TimeZone` 只影响当前会话；不同连接各自设置，结束后用 `RESET TimeZone` 回到实例默认值。
+
+## 10. 过滤写法与索引
+
+时间列过滤写成半开区间，并且只在列上做比较、不把列包进函数：
+
+```sql
+CREATE OR REPLACE TABLE public.cd_ordered (
+  id BIGINT,
+  created_at TIMESTAMPTZ,
+  status VARCHAR
+);
+INSERT INTO public.cd_ordered VALUES
+  (1, TIMESTAMPTZ '2026-03-14 23:59:59+00', 'done'),
+  (2, TIMESTAMPTZ '2026-03-15 00:00:00+00', 'done'),
+  (3, TIMESTAMPTZ '2026-03-15 12:00:00+00', 'open'),
+  (4, TIMESTAMPTZ '2026-03-16 00:00:00+00', 'done');
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+```
+
+```sql
+DROP INDEX IF EXISTS cd_ordered_created_idx;
+CREATE INDEX cd_ordered_created_idx ON public.cd_ordered USING BTREE (created_at);
+SELECT id, created_at FROM public.cd_ordered
+WHERE created_at >= TIMESTAMPTZ '2026-03-15 00:00:00+00'
+  AND created_at <  TIMESTAMPTZ '2026-03-16 00:00:00+00'
+ORDER BY created_at;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+  Mode  |                         Target                         |                                                                                                                      MetricsJSON
+--------+--------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/defaults/analytics/cd_ordered.lance | {"mode":"create","index_name":"cd_ordered_created_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1368,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |       created_at
+----+------------------------
+  2 | 2026-03-15 00:00:00+00
+  3 | 2026-03-15 12:00:00+00
+(2 rows)
+```
+
+- `MetricsJSON` 里的目标路径、`dataset_version_*` 与 `size_bytes` 随实例、数据与执行次数变化；上表按实测照录，正文只以输出里的字段名与 `SHOW INDEXES` 为准。示例环境的默认存储根是 `/tmp/hyleon-example/defaults`，`analytics` 库省略 `LOCATION` 时建在这里，表落在该目录下的 `<表名>.lance`。
+
+| 写法 | 是否推荐 | 原因 |
+| --- | --- | --- |
+| `col >= a AND col < b` | 推荐 | 区间端点明确，谓词可下推 |
+| `col BETWEEN a AND b` | 可用 | 两端都包含，上界要减 1 单位 |
+| `strftime(col, '%Y-%m-%d') = '2026-03-15'` | 不推荐 | 列被函数包住，索引用不上，还要逐行格式化 |
+| `col::DATE = DATE '2026-03-15'` | 不推荐 | 同上，且依赖会话时区 |
+| `date_trunc('day', col) = ...` | 不推荐 | 每行做截断，无法走索引 |
+
+- 边界统一写成带偏移的字面量（`+00`），不要写裸文本让服务端按会话时区猜。
+- 先算边界再比较：`WHERE col >= TIMESTAMPTZ '...' AND col < TIMESTAMPTZ '...'`。
+- 时间范围很宽时配合其他过滤或 `LIMIT`；用 `EXPLAIN` 确认扫描与过滤位置，方法见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)。
+
+## 11. 错误速查
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `22P02` | 文本格式不符：`'15/03/2026'::DATE`、对 `TIMESTAMP` 用 `to_char`、句柄枚举之外的取值 | 用 `strptime` 显式解析；格式化用 `strftime`；核对取值 |
+| `22008` | 日期不存在或越界：`'2026-02-30'::DATE`、`strptime('2026-02-30', ...)` | 用 `try_cast`、`try_strptime` 清洗 |
+| `42883` | 函数不存在：`date_sub`、`timestampdiff`、`list_append`、`list_prepend` | 改用 `date - n`、`date_diff`、`list_concat` |
+| `42804` | 列表箭头 lambda 的变换或过滤 | 改写为 `lambda x: ...` |
+| `42P01` | 对象不存在：`list_position`、`POINT` 列 | 展开后计算位置，或用数值列存坐标 |
+| `58030` | 写入长度与定长向量声明不一致；对变长数组列做检索或建索引 | 按声明长度写入；向量列用 `FLOAT[N]` |
+
+## 12. 相关
+
+- [复合类型与四类半结构化值](/tutorial/structs-and-lists/)
+- [日期时间函数与分桶](/tutorial/datetime-functions/)
+- [日期与时间](/tutorial/datetime/)
+- [日期时间特殊值与纳秒精度实测](/sql-language/guides/datetime-special-values-and-precision/)
+- [JSON 与列表](/tutorial/json/)
+- [JSON、列表与结构函数](/sql-language/function-guides/json-and-lists/)
+- [数据类型](/sql-language/data-types/)
+- [数据建模](/tutorial/data-modeling/)
+- [查询写法](/tutorial/query-patterns/)
+- [用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)

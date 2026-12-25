@@ -1,0 +1,614 @@
+---
+title: Dataset files and table lifecycle guide
+description: "What a table's dataset directory holds, how CREATE TABLE ... LOCATION, COPY ... TO and dataset registration place data, where DROP, RESTORE and PURGE act on files, and the measured error branches."
+sidebar:
+  order: 45
+---
+
+## Scope
+
+A table's data is not stored inline: it lives in a dataset directory, and the metadata store keeps a row with the table's name, location and version. This guide follows that boundary end to end: the directory layout, the three ways to place data, which statements change metadata store rows and which change files, the lifecycle of `DROP`, `RESTORE` and `PURGE`, and how `OPTIMIZE` and `VACUUM` change files and bytes. It complements the statement pages with measured filesystem checks rather than repeating their syntax.
+
+- Creating tables, columns and table options: [Tables, writes and queries](/en/sql-language/guides/tables-and-queries/).
+- `LOCATION` syntax and the registration form: [CREATE TABLE ... LOCATION](/en/sql-language/ddl/create-table-location/).
+- Writing a dataset with `COPY`: [COPY ... TO (dataset format)](/en/sql-language/other-statements/copy-dataset/).
+- Compaction, reclamation and statistics: [Data maintenance guide](/en/sql-language/guides/data-maintenance/), [OPTIMIZE](/en/sql-language/other-statements/optimize/), [VACUUM](/en/sql-language/other-statements/vacuum/).
+- Dropping, restoring and purging objects: [Storage and lifecycle](/en/administration/storage-and-lifecycle/), [Object dependencies and drop ordering](/en/sql-language/guides/object-dependencies/).
+- Column meanings in the system catalog queries below: [System catalogs](/en/internals/system-catalogs/), [Data storage](/en/internals/data-plane/).
+
+Examples run in the `analytics` database with the table `analytics.public.events`, and the file checks list the instance directory through `glob()` on the `/tmp/hyleon-example/...` paths the example environment mounts. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; error SQLSTATEs are captured with `\set VERBOSITY sqlstate`. File entry counts, byte sizes and version numbers vary with data, instance and execution history, so each output is a snapshot of the rules described in the prose.
+
+## 1. Prepare the example database
+
+Every section starts from the same state: rebuild `analytics` at its location, create `analytics.public.events` and write two rows. The database is dropped and purged first so the page is rerunnable:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- `DROP DATABASE IF EXISTS` and `PURGE DATABASE IF EXISTS` return an `ok` result set even when the database does not exist; `CREATE DATABASE ... LOCATION` returns one too.
+- `CREATE TABLE` returns the `CREATE TABLE` tag, and `INSERT INTO ... VALUES` returns a `Count` result set followed by the `INSERT 0 2` tag.
+- The preparation always starts from a freshly created `analytics`, so `events` cannot already exist.
+
+**1.1 Read the metadata store row before touching files**
+
+`pg_relations` answers where the table lives and which version it is at; read it first, because every filesystem check below refers to the `location` column:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT object_name, object_type, state, location, dataset_version
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events'
+ORDER BY object_type;
+```
+
+```text
+SET
+ object_name | object_type | state |                 location                  |      dataset_version
+-------------+-------------+-------+-------------------------------------------+----------------------------
+ events      | table       | live  | /tmp/hyleon-example/analytics/events.lance | lance-version:000000000002
+(1 row)
+```
+
+- `pg_relations` has one row per object; the `table` row carries the dataset directory in `location` and the current version in `dataset_version`.
+- `dataset_version` has the `lance-version:` prefix in this column and is an integer in `hyleon_table`; the two views describe the same version.
+
+## 2. What a dataset directory contains
+
+A dataset directory is a directory tree, not a single file. After a table is created it holds transaction and version files; after a write it also holds buffered-write state and, once merged, data files. List the entries right after creation:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS entries_after_create FROM glob('/tmp/hyleon-example/analytics/events.lance/**');
+```
+
+```text
+SET
+ entries_after_create
+----------------------
+                   15
+(1 row)
+```
+
+- `entries_after_create` is the whole-tree entry count right after `CREATE TABLE`: transaction records under `_transactions/`, numbered version manifests and a version hint under `_versions/`, plus buffered-write metadata under a generation directory. No data file exists yet because the table has no rows.
+- `glob()` with `/**` lists the whole tree; a single `*` only lists direct children, and directory entries are not returned themselves, so `glob('.../events.lance/*')` can be empty even though the directory has content.
+
+A write goes through the buffered-write area first, then a maintenance step merges it into data files. Insert a row and count entries and data files again:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (3, 'gamma');
+SELECT count(*) AS entries_after_insert FROM glob('/tmp/hyleon-example/analytics/events.lance/**');
+SELECT count(*) AS data_files FROM glob('/tmp/hyleon-example/analytics/events.lance/data/*.lance');
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ entries_after_insert
+----------------------
+                   25
+(1 row)
+
+ data_files
+------------
+          0
+(1 row)
+```
+
+- The entry count jumps after the insert because buffered-write state lives under a generation directory inside the dataset directory; `data/*.lance` can still be empty while the rows are readable from the buffer.
+- `data/` holds one immutable file per fragment; a fragment covers up to the session row and byte caps, so one write can add several files. The [dataset write and scan tuning settings guide](/en/sql-language/guides/dataset-tuning-settings/) covers those caps.
+- Never edit files under the dataset directory directly: the metadata store row, the version manifests and the file names must stay in step.
+
+## 3. Where table data is placed
+
+The current version offers three placements; they differ in whether a metadata store row is written and in whether data moves:
+
+| Placement | Statement | Metadata store row | Files |
+| --- | --- | --- | --- |
+| Create a table with a location | `CREATE TABLE ... LOCATION '<uri>'` | Added for the table | A new dataset directory is created; without `LOCATION` it lands at `<catalog>/<schema>/<table>.lance` |
+| Register an existing dataset | `CREATE TABLE schema.table LOCATION '<uri>'` | Added for the table | None; the directory already exists |
+| Write a dataset from a query | `COPY (SELECT ...) TO '<uri>' (FORMAT lance, mode 'overwrite')` | None | The directory is created, or replaced in `overwrite` mode |
+
+**3.1 Default location when LOCATION is omitted**
+
+Without `LOCATION`, the table lands at a path derived from the database location and table name; `pg_relations.location` shows the resolved absolute path:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events_default (id BIGINT);
+SELECT object_name, location FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events_default';
+```
+
+```text
+SET
+CREATE TABLE
+  object_name   |                     location
+----------------+---------------------------------------------------
+ events_default | /tmp/hyleon-example/analytics/events_default.lance
+(1 row)
+```
+
+- The resolved path takes `<catalog location>/<table>.lance` regardless of the schema in the name; `DATABASE` location is `/tmp/hyleon-example/analytics`, so `public.events_default` resolves to `/tmp/hyleon-example/analytics/events_default.lance`. Write `LOCATION` when the directory must sit in a different place or be fixed.
+- An explicit `LOCATION` is kept verbatim after resolution: a relative path resolves against the database location, an absolute path is used as given.
+
+**3.2 Write a dataset with COPY, then register it as a table**
+
+`COPY ... TO (FORMAT lance)` writes a dataset directory but creates no metadata store row, so the directory is readable only by path. The registration form then adds the table without moving data:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/analytics/copy/events_copy.lance' (FORMAT lance, mode 'overwrite');
+SELECT count(*) AS catalog_rows FROM pg_catalog.pg_relations
+WHERE location = '/tmp/hyleon-example/analytics/copy/events_copy.lance';
+CREATE TABLE public.events_copy LOCATION '/tmp/hyleon-example/analytics/copy/events_copy.lance';
+SELECT id, label FROM public.events_copy ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ catalog_rows
+--------------
+            0
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+```
+
+- `COPY` returns a `Count` result set with the number of rows written, and the metadata store still has no row for the directory.
+- The registration form takes a two- or three-part name and no column list; it returns `CREATE TABLE`, and queries read the same data by table name afterwards.
+- The dataset directory keeps its path: registering does not copy, rename or re-encode anything.
+
+**3.3 Limitations of registering a dataset another table owns**
+
+A directory that already has a live table can also be registered under a second name. The second name reads the same rows; however, `PURGE` refuses to delete a dataset while any metadata store row, live or dropped, still records it, so the two names block each other once both are dropped. Show the limit with a separate dataset so `events_copy` stays untouched:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/analytics/copy/events_shown.lance' (FORMAT lance, mode 'overwrite');
+CREATE TABLE public.events_shown_owner LOCATION '/tmp/hyleon-example/analytics/copy/events_shown.lance';
+CREATE TABLE public.events_shared LOCATION '/tmp/hyleon-example/analytics/copy/events_shown.lance';
+SELECT count(*) AS rows_visible FROM public.events_shared;
+DROP TABLE public.events_shared;
+-- ERROR: 42P01
+PURGE TABLE public.events_shared;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ rows_visible
+--------------
+            3
+(1 row)
+
+DROP TABLE
+ERROR:  42P01
+```
+
+- The second name adds only a metadata store row; `rows_visible` matches `events_shown_owner`.
+- `DROP TABLE` keeps the second name as a `dropped` row, and `PURGE` on it returns `42P01` because `events_shown_owner` still records the same dataset directory.
+- Registering a name over an existing dataset is therefore one-way: keep one name per dataset in scripts, and do not register the same directory under a second name if you may need to `PURGE` it later.
+
+## 4. Directory entries and lifecycle state
+
+`DROP` only changes the object state; `RESTORE` sets it back; `PURGE` deletes the metadata store row and the files it owns. Check the directory count at each step:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events_life (id BIGINT) LOCATION '/tmp/hyleon-example/analytics/public/events_life.lance';
+INSERT INTO public.events_life VALUES (1), (2);
+SELECT count(*) AS entries_after_insert FROM glob('/tmp/hyleon-example/analytics/public/events_life.lance/**');
+DROP TABLE public.events_life;
+SELECT state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events_life';
+SELECT count(*) AS entries_after_drop FROM glob('/tmp/hyleon-example/analytics/public/events_life.lance/**');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ entries_after_insert
+----------------------
+                   15
+(1 row)
+
+DROP TABLE
+  state
+---------
+ dropped
+(1 row)
+
+ entries_after_drop
+--------------------
+                 15
+(1 row)
+```
+
+- After `DROP TABLE` the `pg_relations` row stays with `state = dropped`, the table is invisible by name, and every dataset entry is still on disk.
+- `RESTORE TABLE` brings back the same directory and rows; `PURGE TABLE` on a dropped table deletes the metadata store row and the directory:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+RESTORE TABLE public.events_life;
+SELECT count(*) AS rows_after_restore FROM public.events_life;
+DROP TABLE public.events_life;
+PURGE TABLE public.events_life;
+SELECT count(*) AS entries_after_purge FROM glob('/tmp/hyleon-example/analytics/public/events_life.lance/**');
+SELECT count(*) AS catalog_rows FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events_life';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ rows_after_restore
+--------------------
+                  2
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ entries_after_purge
+---------------------
+                   0
+(1 row)
+
+ catalog_rows
+--------------
+            0
+(1 row)
+```
+
+- After `PURGE TABLE` both the metadata store row and the dataset directory are gone; `glob()` returns no entries and `pg_relations` has no row.
+- Purge is the only statement that deletes dataset files without rewriting: `DROP` and `RESTORE` never move data, and `TRUNCATE` writes delete markers instead of deleting files.
+- A database drop follows the same rule for the whole tree: `DROP DATABASE` keeps the files, `PURGE DATABASE` removes them; see [Database operations guide](/en/sql-language/guides/databases/).
+
+## 5. File changes with maintenance
+
+Space is reported by three functions: bytes referenced by the current version, all bytes under the dataset prefix, and bytes the next `VACUUM` can reclaim. Measure them before and after maintenance on the shared `events` table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+OPTIMIZE TABLE public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+      69414 |       72133 |                 0
+(1 row)
+
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |       73652 |                31
+(1 row)
+```
+
+- `OPTIMIZE` compacts fragments and rewrites files when there is compaction work; the `Operation` result carries `MetricsJSON` with fragment and file counters, and the three measures change with what was rewritten.
+- `VACUUM` removes version files that no retained version references and cleans buffered-write state; after it `reclaimable_bytes` is zero:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+VACUUM TABLE public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+SELECT count(*) AS entries_after_vacuum FROM glob('/tmp/hyleon-example/analytics/events.lance/**');
+```
+
+```text
+SET
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":1063,"old_versions":2,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":69414,"mem_wal_wal_entries_removed":1}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |        3175 |                 0
+(1 row)
+
+ entries_after_vacuum
+----------------------
+                   15
+(1 row)
+```
+
+- Byte counts and entry counts change with data, version history and the execution count; the direction (reclaimable drops to zero, total follows) is the rule to rely on.
+- Both statements require autocommit; inside an explicit transaction they return `0A000`.
+- `ANALYZE TABLE` writes a statistics summary row; it reads the dataset but does not rewrite files.
+
+## 6. Error branches
+
+The error branches below are the ones that differ from plain SQL: they come from the location and lifecycle rules rather than from types. Each error block has a single failing statement and carries `-- ERROR: <SQLSTATE>` above it; every block starts with `USE analytics` so it can run on its own:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+CREATE TABLE public.events_bad LOCATION '/tmp/hyleon-example/analytics/bad' 'extra';
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+- A trailing string after the location is a parse error, `42601`; the location must be a single string literal.
+- Creating a table whose name already exists returns `42P07`, the ordinary duplicate-table error, whether or not the existing table has a location.
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+CREATE TABLE events_one_part LOCATION '/tmp/hyleon-example/analytics/one.lance';
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+PURGE TABLE public.events;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- The registration form rejects a one-part name with `42601`; the name needs at least schema and table.
+- `PURGE TABLE` accepts only a dropped object; the live `events` table returns `42P01` and keeps its files.
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_probe (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `25006` means the target catalog is read-only; reads keep working. See [Data storage](/en/internals/data-plane/) for the full error boundary table.
+
+Table DDL commits or rolls back with the transaction: a table created inside a transaction and rolled back leaves no object in `pg_relations`. Database-level DDL (`CREATE`/`DROP DATABASE`, `RESTORE`, `PURGE`) and maintenance statements return `0A000` inside an explicit transaction and mark it failed:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_in_tx;
+PURGE TABLE IF EXISTS public.events_in_tx;
+BEGIN;
+CREATE TABLE public.events_in_tx (id BIGINT);
+ROLLBACK;
+SELECT count(*) AS in_relations_after_rb
+FROM pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events_in_tx';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+BEGIN
+CREATE TABLE
+ROLLBACK
+ in_relations_after_rb
+-----------------------
+                     0
+(1 row)
+```
+
+- `CREATE TABLE` inside a transaction returns the `CREATE TABLE` command tag; after `ROLLBACK` `events_in_tx` is absent from `pg_relations`, and it stays after `COMMIT`.
+- Database-level DDL and maintenance statements must run under autocommit; inside a transaction they return `0A000`, so `ROLLBACK` first and rerun outside the transaction.
+- After the failed statement the transaction is still open; end it with `ROLLBACK` and switch the session to the catalog you need.
+
+## 7. Limits
+
+| Limit | What happens | Handling |
+| --- | --- | --- |
+| Dataset files are not SQL objects | `pg_relations` lists tables, not files; the filesystem is read through `glob()` or the listing functions | Use the metadata store row for identity and `glob()` only for filesystem checks |
+| `CREATE DATASET` does not exist | The statement returns `42601`; tables are the only object with dataset storage | Create with `CREATE TABLE ... LOCATION` or register with the non-parenthesised form |
+| No direct file editing | Deleting or editing files under the dataset directory breaks the metadata store row and version manifest | Use `PURGE` and `VACUUM`; never touch files directly |
+| One location, one owner | Two metadata store rows can point at one directory, but maintenance and purge act per name | Keep one owning table per dataset; drop duplicate names before purging |
+| Buffered writes are not data files | Data files can stay absent while rows are readable from the buffer | Run `OPTIMIZE` or `VACUUM` before comparing files with rows |
+
+- Filesystem checks are for the instance's view of the directory: on a remote deployment the dataset lives in object storage and a local `glob()` returns nothing.
+- Entry counts and bytes are informative and change between runs; do not hard-code them in scripts or tests.
+
+## 8. Cleanup
+
+Drop and purge the example tables this page created, then confirm what remains. `PURGE TABLE` accepts only a dropped table, and refuses a dataset that another metadata store row still records; the shared dataset left by section 3.3 cannot be purged from either name, so the cleanup stops at `events_shared` and notes it:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_copy;
+PURGE TABLE public.events_copy;
+DROP TABLE IF EXISTS public.events_life;
+-- ERROR: 42P01
+PURGE TABLE public.events_life;
+DROP TABLE IF EXISTS public.events_default;
+PURGE TABLE public.events_default;
+DROP TABLE IF EXISTS public.events_shown_owner;
+-- ERROR: 42P01
+PURGE TABLE public.events_shown_owner;
+SELECT object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_type = 'table'
+ORDER BY object_name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ERROR:  42P01
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ERROR:  42P01
+    object_name     |  state
+--------------------+---------
+ events             | live
+ events_shared      | dropped
+ events_shown_owner | dropped
+(3 rows)
+```
+
+- `events_copy`, `events_life` and `events_default` are withdrawn in this block; `events_shown_owner` and `events_shared` both record `/tmp/hyleon-example/analytics/copy/events_shown.lance`, so each purge is refused with `42P01` while the other row still exists.
+- The refusal is the boundary shown in section 3.3: purge a shared dataset is only possible when no other metadata store row records the directory; for a clean example instance, drop and recreate the `analytics` database (section 1) instead of purging the shared name.
+- The example database is left with the `events` table this page created and the two rows of the shared dataset that this page cannot purge.
+
+## 9. Checklist
+
+| Check | Pass condition |
+| --- | --- |
+| Location known | `pg_relations.location` shows the absolute path of the table |
+| Directory expected | `glob('<location>/**')` lists the expected entries; `data/*.lance` appears after the buffer is merged |
+| Registration form | Names have schema and table parts, with no column list |
+| Lifecycle | `DROP` keeps files, `RESTORE` reuses them, `PURGE` removes them |
+| Space | Compare all three measures before and after `OPTIMIZE` and `VACUUM` |
+| Errors | Branch on SQLSTATE (`42P07`, `42P01`, `0A000`, `42601`, `58030`, `25006`) |
+
+## 10. Related
+
+- [CREATE TABLE ... LOCATION](/en/sql-language/ddl/create-table-location/)
+- [COPY ... TO (dataset format)](/en/sql-language/other-statements/copy-dataset/)
+- [Data maintenance guide](/en/sql-language/guides/data-maintenance/)
+- [Object dependencies and drop ordering guide](/en/sql-language/guides/object-dependencies/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [Data storage](/en/internals/data-plane/)
+- [System catalogs](/en/internals/system-catalogs/)

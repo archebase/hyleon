@@ -1,0 +1,1329 @@
+---
+title: Error codes
+description: Hyleon SQLSTATE classes, conditions, typical scenarios and sources, and how to branch on SQLSTATE.
+sidebar:
+  order: 3
+---
+
+## Error responses
+
+Error responses carry severity, `SQLSTATE` and message text. `SQLSTATE` is a five-character code whose first two characters are the class; clients branch on SQLSTATE and treat message text as human-oriented, never as a matching contract. Output is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+| Field | Values | Notes |
+| --- | --- | --- |
+| Severity | `ERROR`, `FATAL`, `NOTICE`, `WARNING` | Distinguishes error from notice; does not replace SQLSTATE |
+| SQLSTATE | Five-character code, first two are class | Stable contract; clients branch on it |
+| Message text | Human-readable explanation | May change between versions; never match on it |
+
+- The server derives SQLSTATE from the error type and the message text; one scenario keeps one code. Deterministic scenario messages are locked byte-for-byte by test cases.
+- Severity `WARNING` lines (a repeated `BEGIN` inside a transaction, a `COMMIT` outside one) still carry a SQLSTATE, but the statement does not fail; psql prints them with the `WARNING:  <SQLSTATE>` prefix. Use severity to tell "statement failed" from "advice".
+- When messages include build paths, line numbers or internal names, regression compares SQLSTATE only; psql `\set VERBOSITY sqlstate` prints SQLSTATE only, while `VERBOSITY=verbose` prints message text — record the version alongside.
+- Connection-level refusals may bypass the normal error path: authentication failure returns `28000` or `28P01`, an exhausted connection limit returns `53300`, matching the SQLSTATE table.
+- A handshake `FATAL` error prints only a text line in psql; read the SQLSTATE from the `C` field of the protocol ErrorResponse. The measured field values and triggers for each code are under "Authentication and connection admission".
+- Startup configuration errors have no SQLSTATE: they write stderr and exit; configuration errors exit code 2, startup failures code 1.
+
+## Where SQLSTATE comes from
+
+SQLSTATE is not a per-statement hand-written map; it is the result of classifying "error type plus message pattern". Knowing that explains why a few scenarios land on a code other than the PostgreSQL expectation, and helps you reason about an unexpected code.
+
+| Source | How SQLSTATE is determined | Example |
+| --- | --- | --- |
+| Raised explicitly | The server names the SQLSTATE and uses the message as explanation | Read-only catalog write `25006`, deployment setting `55P02`, protocol errors `08P01`/`22P03` |
+| Error-type mapping | The error type maps to one fixed SQLSTATE | Parse error `42601`, unimplemented feature `0A000`, permission refusal `42501` |
+| Error type plus message pattern | On top of the type mapping, the message text selects a finer subclass | Catalog errors default to `42P01`; `Schema with name` plus `does not exist` becomes `3F000`, `Schema with name` plus `already exists` becomes `42P06`, and any other `already exists` becomes `42P07` |
+| Message override | A message pattern wins over the type mapping | A message containing `read only` or `read-only` gives `25006`; `unrecognized configuration parameter` gives `42704` |
+| Session and transaction state | Transaction control statements produce `WARNING` codes in certain states | `BEGIN` inside a transaction is `25001`, `COMMIT`/`ROLLBACK` outside one is `25P01` |
+| Sequence, data and IO refinements | Within a type, the message selects the code | Sequence limit `2200H`, value overflow `22003`, datetime field overflow `22008`, missing file `58P01` or `58030` |
+
+What the derivation rules mean in practice:
+
+| Observation | Cause | Client handling |
+| --- | --- | --- |
+| A missing table, catalog or schema often all return `42P01` | Catalog errors default to undefined object; only messages matching patterns such as `Schema with name ... does not exist` refine to `3F000` | Locate the object layer from the statement context; do not treat `3D000` as the only "missing database" code |
+| A duplicate table and a duplicate database both return `42P07`; `RESTORE` on a `live` database returns `42P04` | The "already exists" branch of catalog errors defaults to `42P07`; the "object still in use" message goes through the duplicate-database branch | Distinguish by statement; do not rely on `42P04`/`42P06` always appearing |
+| A duplicate schema measured `42P06` | The message `Schema with name ... already exists` hits the duplicate-schema branch; a same-named tombstone still lands on `42P07` | Check `pg_namespace.state` to tell live from dropped, then use `IF NOT EXISTS`, `RESTORE`/`PURGE` or a new name |
+| Read-only refusals return `25006` | The message contains `read only`, so the message override takes over | Switch to a writable catalog; retrying is pointless |
+| An unknown setting name returns `42704` | The message contains `unrecognized configuration parameter` | Check the spelling against the configuration index; do not treat it as a syntax error |
+| An unimplemented capability returns `0A000` | The error type is not implemented and maps directly | Rewrite the statement or drop the dependency; retrying is pointless |
+
+- The fine-grained rules cover every error type, and a new error type must register a rule; a code not listed on this page usually means the version moved past the page — check `SELECT version();` first, then the statement page.
+- One scenario should have one stable SQLSTATE; the page lists measured values for the current version, and after an upgrade the test cases and a fresh measurement on the new version decide.
+
+## SQLSTATE reference
+
+Grouped by class; each row gives the condition name, the typical scenario and the derivation rule. The "Derivation" column records how the server decides the code: error type, message pattern or an explicit return. The "Measured" column marks whether a minimal statement reproduced the code on the verification instance for this version.
+
+### Classes 0A / 01 / 08 / 22
+
+| SQLSTATE | Condition | Scenario and detection | Derivation | Measured |
+| --- | --- | --- | --- | --- |
+| `0A000` | feature_not_supported | Parses but unimplemented in this version, e.g. database-level DDL (`CREATE`/`DROP DATABASE`), `RESTORE`, `PURGE` and maintenance statements inside a transaction, ALTER SCHEMA/SEQUENCE rename, row-level BEFORE triggers, DELETE ... RETURNING, DROP COLLATION, `CHECKPOINT` (including `FORCE CHECKPOINT`, function forms such as `CALL checkpoint()`, and statements hiding `checkpoint()` in a subquery, CTE, view, `COPY (...)` query or `PREPARE`); Describe of an extended-query statement whose result columns are known only at execution also returns `0A000` | NotImplementedException and DEPENDENCY / MISSING_EXTENSION / AUTOLOAD / PARAMETER_NOT_ALLOWED all land in this class. | Reproduced |
+| `01000` | warning | Notice-class message, e.g. the "constraints are not enforced" `NOTICE` when a primary key or unique constraint is declared | The WARNING constant; no separate classifier, used for explicitly marked non-fatal notices. | Reproduced |
+| `08006` | connection_failure | Session or metadata connection lost, e.g. unreachable remote | CONNECTION exception; metadata connection errors also map to this class. | Not reproduced |
+| `08P01` | protocol_violation | Client/server message order or content violates the connection protocol, e.g. the bound parameter count differing from the placeholders or the result-format count differing from the columns | Returned directly by the session layer. | Reproduced |
+| `22001` | string_data_right_truncation | Value exceeds target string or BLOB length | Class 22 OUT_OF_RANGE / CONVERSION sub-classified by message. | Not reproduced |
+| `22003` | numeric_value_out_of_range | Value exceeds target type or DECIMAL precision, or `setval` out of range | Numeric conversion and arithmetic overflow. | Reproduced |
+| `22008` | datetime_field_overflow | Date/time field outside representable range | Datetime overflow is decided before numeric out-of-range. | Reproduced |
+| `2200H` | sequence_generator_limit_exceeded | `nextval` reaches the sequence maximum | SEQUENCE sub-classified by message. | Reproduced |
+| `22012` | division_by_zero | Division by zero: `//` and `%` by zero return this code; `/` returns `Infinity` and `error_on_division_by_zero` does not change that | DIVIDE_BY_ZERO, or conversion errors whose message contains division by zero. | Reproduced |
+| `22023` | invalid_parameter_value | Invalid setting, transaction state or statement argument, such as a bad time zone on `SET timezone` or conflicting COPY option values | Fallback for SETTINGS, DECIMAL, INVALID_CONFIGURATION and transaction classification. | Reproduced |
+| `22P02` | invalid_text_representation | Text cannot parse to target type or invalid literal; CREATE DATABASE without available storage location also lands here | Default branch of INVALID_INPUT; CREATE DATABASE without an available storage location also lands here. | Reproduced |
+| `22P03` | invalid_binary_representation | COPY binary data cannot be decoded, or a binary Bind parameter in the extended-query protocol is malformed (e.g. four zero bytes for `DATE`) | Binary decoding in COPY FROM, or per-type decoding failure of a Bind parameter. | Reproduced |
+| `22P04` | bad_copy_file_format | COPY file content does not match the declared format, e.g. `FORMAT binary` reading a text file | COPY parsing failure. | Reproduced |
+
+### Classes 23 / 25 / 26 / 28 / 34 / 3D / 3F
+
+| SQLSTATE | Condition | Scenario and detection | Derivation | Measured |
+| --- | --- | --- | --- | --- |
+| `23000` | integrity_constraint_violation | Constraint violation with no finer subclass | CONSTRAINT classification fallback. | Not reproduced |
+| `23502` | not_null_violation | Standard not-null code; current write path measured `58030` for NULL into a NOT NULL column (see constraint measurements) | Message contains NOT NULL constraint failed and the like. | Not reproduced |
+| `23503` | foreign_key_violation | Referential integrity check failed | Message contains Violates foreign key constraint. | Not reproduced |
+| `23505` | unique_violation | Standard unique-violation code; plain duplicate primary-key writes overwrite the key, UNIQUE-only tables append duplicates, and strict unique mode without `ON CONFLICT` measured `0A000`; metadata store records unique constraints map here too | Message contains Duplicate key or UNIQUE; metadata-layer unique constraints also map here. | Not reproduced |
+| `23514` | check_violation | Standard CHECK-violation code; current write path does not intercept CHECK constraints (see constraint measurements) | Message contains CHECK constraint failed. | Not reproduced |
+| `25001` | active_sql_transaction | A second BEGIN inside a transaction, returns `WARNING` and keeps the transaction | TRANSACTION classification. | Reproduced |
+| `25006` | read_only_sql_transaction | A read-only catalog or read-only session rejects writes; applies to DDL and DML | Forced override when the message contains read only / read-only; applies to both DDL and DML. | Reproduced |
+| `25P01` | no_active_sql_transaction | COMMIT/ROLLBACK with no transaction, returns `WARNING` | Message contains no transaction is active. | Reproduced |
+| `25P02` | in_failed_sql_transaction | Continuing to run statements after a transaction has failed | Message contains aborted / failed / rolled back. | Reproduced |
+| `26000` | invalid_sql_statement_name | Named prepared statement does not exist | Prepared statement messages within BINDER classification. | Reproduced |
+| `28000` | invalid_authorization_specification | Account does not exist or the authentication method does not match the deployment (handshake `FATAL`, `C` field `28000`) | Returned by the server during authentication. | Reproduced |
+| `28P01` | invalid_password | Password verification failed (handshake `FATAL`, `C` field `28P01`) | Returned by the server during authentication. | Reproduced |
+| `34000` | invalid_cursor_name | Cursor operation references a cursor that does not exist, e.g. executing a portal a Sync has already cleared | Protocol-layer cursor state check. | Reproduced |
+| `3D000` | invalid_catalog_name | Referenced catalog is not registered or has been detached; a connection requesting a missing database returns it as `FATAL` | CATALOG/BINDER message contains Catalog ... does not exist. | Reproduced |
+| `3F000` | invalid_schema_name | Referenced schema does not exist | CATALOG message contains Schema with name ... does not exist. | Reproduced |
+
+### Classes 40 / 42 / 53 / 54 / 55
+
+| SQLSTATE | Condition | Scenario and detection | Derivation | Measured |
+| --- | --- | --- | --- | --- |
+| `40001` | serialization_failure | A rewrite (`UPDATE`/`DELETE`/`TRUNCATE`) conflicting with a concurrent write to the same table, concurrent DDL row-version conflict, metadata store records commit conflict, or `CREATE INDEX` commit conflicting with concurrent write, compaction or delete | SERIALIZATION exception, metadata commit conflicts and the table version check at commit. | Reproduced |
+| `42501` | insufficient_privilege | Function library path outside the allowed directory, extension repository policy refusal (`undecided`/`forbidden`), deployment security-boundary refusal | PERMISSION exception and repository policy checks. | Reproduced |
+| `42601` | syntax_error | Statement cannot be parsed, including hand-written extension statement syntax and some unsupported syntax | PARSER and SYNTAX exceptions; error text for extended statements comes from the parser. | Reproduced |
+| `42702` | ambiguous_column | Column name resolves in more than one place | BINDER message contains Ambiguous reference to column. | Reproduced |
+| `42703` | undefined_column | Referenced column does not exist | BINDER and STAT classification. | Reproduced |
+| `42704` | undefined_object | Setting name, index, sequence and similar objects do not exist | CATALOG Setting/Index branch, forced when the message contains unrecognized configuration parameter. | Reproduced |
+| `42710` | duplicate_object | Object exists and has no finer subclass | Fallback for metadata-layer already exists. | Not reproduced |
+| `42804` | datatype_mismatch | Type cannot be resolved or does not fit the context | Fallback for UNKNOWN_TYPE / MISMATCH_TYPE / BINDER. | Reproduced |
+| `42883` | undefined_function | Function or table function does not exist | CATALOG and BINDER function branches. | Reproduced |
+| `42P01` | undefined_table | Table does not resolve by name, including dropped tombstones; DDL hitting a dropped object can appear too; missing catalog or schema names often land here | CATALOG classification fallback; can also appear when DDL hits a tombstone. | Reproduced |
+| `42P03` | duplicate_cursor | Cursor name already exists: the same portal name is bound twice before Sync in the extended-query protocol | Protocol-layer cursor state. | Reproduced |
+| `42P04` | duplicate_database | Creating a database that already exists, or `RESTORE DATABASE` on a database that is still `live`; this version measured `42P07` for a duplicate `CREATE DATABASE` and `42P04` for `RESTORE` on a live database | CATALOG message contains Database/Catalog with name ... already exists. | Reproduced |
+| `42P05` | duplicate_prepared_statement | A prepared statement with the same name exists: a named statement is parsed again in the extended-query protocol | Protocol-layer prepared statement state. | Reproduced |
+| `42P06` | duplicate_schema | Creating a schema hits a same-named live schema, or `RESTORE SCHEMA` targets a live schema | CATALOG message contains Schema with name ... already exists. | Reproduced |
+| `42P07` | duplicate_table | Creating a table, index, column or restoring an object hits an object with the same name; duplicate database creation often lands here too | Fallback when a CATALOG message contains already exists. | Reproduced |
+| `42P18` | indeterminate_datatype | Parameter or expression type cannot be inferred | PARAMETER_NOT_RESOLVED. | Not reproduced |
+| `53200` | out_of_memory | Memory limit exhausted | OUT_OF_MEMORY exception. | Not reproduced |
+| `53300` | too_many_connections | Connections reach `max_connections` (handshake `FATAL`, `C` field `53300`) | Server connection admission. | Reproduced |
+| `54000` | program_limit_exceeded | Implementation limits: chained `::numeric` rewrite nesting above 1024 levels, protocol parameter or result-column counts above 32767, registered prepared statements above the limit | Explicitly returned by the numeric rewrite, protocol counts and the NUMERIC layer. | Reproduced |
+| `55000` | object_not_in_prerequisite_state | Object state does not allow the operation, e.g. `RESTORE` after a partial purge (a full `PURGE` then `RESTORE` is `42P01`), or `currval` before any number was drawn | CATALOG partially purged branch, SEQUENCE and some metadata errors. | Reproduced |
+| `55006` | object_in_use | Object is already in use, e.g. the database is open | RESOURCE_IN_USE exception. | Not reproduced |
+| `55P02` | cant_change_runtime_param | Deployment-level settings are read-only, e.g. `hyleon_metadata_*` and `active_grammar_extensions` | The session layer rejects SET/RESET of deployment-level settings. | Reproduced |
+
+### Classes 57 / 58 / XX
+
+| SQLSTATE | Condition | Scenario and detection | Derivation | Measured |
+| --- | --- | --- | --- | --- |
+| `57014` | query_canceled | Query cancelled by the client or interrupted (psql Ctrl-C, driver cancel request) | Client cancel request; INTERRUPT exception. | Reproduced |
+| `58000` | system_error | Internal failure in expressions, optimizer or executor, or a metadata connection problem | Fallback for EXPRESSION / PLANNER / EXECUTOR / OPTIMIZER / INDEX / SCHEDULER. | Not reproduced |
+| `58030` | io_error | File or object-storage read/write failure, including missing paths, a lock held by another process, or NULL into a NOT NULL column | Fallback for IO and HTTP exceptions. | Reproduced |
+| `58P01` | undefined_file | File does not exist when opened, e.g. a missing parent directory for `COPY ... TO` | IO message contains Cannot open file and No such file or directory. | Reproduced |
+| `XX000` | internal_error | Unexpected internal state, or the fallback for unknown exception types | Fallback for INVALID / NULL_POINTER / FATAL / INTERNAL. | Not reproduced |
+| `XX001` | data_corrupted | Data read back is corrupt | DATA_CORRUPTION exception. | Not reproduced |
+
+How the "Measured" column works: "Reproduced" means stably reproduced on an isolated verification instance with a minimal statement or operation under "Measured error output", "Constraint error measurements" or "Measured protocol, resource and connection paths"; the rest stay "Not reproduced", with triggers taken from the statement pages' limitations and the error-handling page. The remaining unreproduced codes and their actual behaviour in this version are listed under "Boundaries of the remaining unreproduced codes".
+
+## Error branches
+
+| Scenario | SQLSTATE |
+| --- | --- |
+| Capability unsupported, database-level DDL in a transaction, maintenance statement in a transaction | `0A000` |
+| Write to a read-only catalog or read-only session | `25006` |
+| COMMIT/ROLLBACK outside a transaction / continuing in a failed transaction / a second BEGIN inside a transaction | `25P01` / `25P02` / `25001` |
+| Missing object, dropped object resolved by name, DROP TABLE hitting a view | `42P01`, `3D000`, `3F000` |
+| Object name collision | `42P04`, `42P06`, `42P07` |
+| Syntax error | `42601` |
+| Same-table concurrent rewrite conflict (including concurrent DDL, index commit and maintenance statements) | `40001`: roll back, reload the latest data and retry the whole transaction; only the later party fails, see [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/); only tables without a primary key take part, concurrent DML, `TRUNCATE` and `OPTIMIZE` on a `PRIMARY KEY` table never return `40001`, see [Primary-key tables and concurrent writes, measured](/en/sql-language/guides/primary-key-tables-and-concurrency/) |
+| PURGE on a live object / RESTORE after partial purge | `42P01` / `55000` |
+| Deployment-level setting changed | `55P02` |
+| Statement cancelled (client cancel or connection timeout) | `57014` |
+| Storage read/write failure or missing file | `58030`, `58P01` |
+| Unknown account / wrong password | `28000` / `28P01` |
+| Connection limit / out of memory / expression limit | `53300` / `53200` / `54000` |
+| Text or binary cannot parse / COPY format mismatch | `22P02`, `22P03` / `22P04` |
+| Duplicate named prepared statement / duplicate named portal in the extended-query protocol | `42P05` / `42P03` |
+| Numeric rewrite nesting limit / protocol count limit | `54000` |
+| NOT NULL violation (current measurement) | `58030` |
+| Unique/CHECK constraints (current measurement) | Primary-key tables overwrite by key; UNIQUE-only tables append; strict mode without `ON CONFLICT` gives `0A000`; CHECK is not intercepted |
+| Standard constraint codes (other paths) | `23000`, `23502`, `23503`, `23505`, `23514` |
+| Division by zero / string too long / value out of range / date overflow / sequence limit | `22012` / `22001` / `22003` / `22008` / `2200H` |
+| Missing function or column, ambiguous name | `42883`, `42703`, `42702` |
+| Setting or index does not exist / privilege, library-path or repository-policy refusal | `42704` / `42501` |
+| Unexpected server error or data corruption | `XX000`, `XX001` |
+
+| Source | SQLSTATE or symptom |
+| --- | --- |
+| Statement parsing | `42601`; extension-statement text comes from the statement parser |
+| Object resolution and planning | `3D000`, `3F000`, `42P01`, `42P07`, `42703`, `42704`, `42883`, `42804` |
+| Constraints | `23000`, `23502`, `23503`, `23505`, `23514`; current write measurements under "Constraint error measurements" |
+| Transactions and concurrency | `25xxx`, `40001`, `55P02` |
+| Execution and resources | `0A000`, `57014`, `53200`, `54000`, `58000`, `58030`, `58P01`, `XX000`, `XX001` |
+| Connections and authentication | `08P01`, `08006`, `28000`, `28P01`, `53300` |
+| Startup configuration error | No SQLSTATE; stderr output, exit code 2 (configuration) or 1 (startup failure) |
+
+| SQLSTATE class | Check first | Diagnosis |
+| --- | --- | --- |
+| 42 / 3D / 3F | Object name, catalog and schema | Compare the statement page and system catalog for syntax, object and state |
+| 22 / 23 / 58 | Types, constraints and storage | Check written data, converted values and storage paths |
+| 25 / 40 | Transaction state and concurrency | Roll back the failed transaction first; replay the whole transaction on a conflict |
+| 0A / 42601 | Capability and syntax | Rewrite the statement |
+| 08 / 28 | Connection and authentication | Check the connection, authentication and credentials |
+| 57 / 53 | Cancellation and resources | Check client cancellation, the connection pool and resource limits |
+
+Client actions by SQLSTATE:
+
+| SQLSTATE | Client action |
+| --- | --- |
+| `0A000` | Rewrite the statement or drop the dependency; do not retry |
+| `23505` | Handle conflicting data or declare `ON CONFLICT`; strict unique mode without `ON CONFLICT` measured `0A000` |
+| `25006` | Switch to a writable catalog; retrying is pointless |
+| `25P01`, `25P02` | Use explicit transactions or roll back first; `25P01` is only a warning — you may ignore it, but do not treat the transaction as committed |
+| `40001` | Retry the whole transaction after a backoff |
+| `3D000`, `3F000`, `42P01`, `42P07` | Check object names, catalog, schema and lifecycle state |
+| `42601` | Fix the syntax against the statement page |
+| `55000` | Read `pg_relations.state` first, then decide to restore or purge |
+| `55P02` | Change the configuration file and restart; clients cannot change it |
+| `57014` | Narrow the scope, check client cancellation or timeout settings; confirm idempotence before retrying |
+| `58030`, `58P01` | Check server paths, endpoints, permissions and credentials |
+| `53xxx` | Check the connection pool, connection limit and memory configuration |
+
+Handling and branching order:
+
+1. Read the class first: `0A` unsupported, `25` transaction state, `42` syntax and objects, `53` resources, `57` interruption, `58` system errors.
+2. `0A000` and `42P01` are statement or object problems: change the statement or create the object; do not retry.
+3. `25006` is a read-only boundary: switch to a writable catalog; retrying is pointless.
+4. `40001` and `57014` are transient: retry with backoff and a cap; confirm idempotence before retrying `57014` so writes are not duplicated.
+5. For `58030` and class `53` check storage, network and connections before deciding to retry.
+6. For objects check system catalog existence and `state`; for transactions check session state; for resources check connections, timeouts and maintenance; for storage check server paths, endpoints and credentials.
+7. Record SQLSTATE, statement, required objects and target object state after handling; track recurring SQLSTATEs as issues rather than handling each occurrence.
+
+## Message text versus SQLSTATE
+
+Clients branch on SQLSTATE only, but putting the two side by side helps diagnosis. The table shows message text from a psql default run on the verification instance; the text changes between versions and is illustrative, not a matching contract.
+
+| SQLSTATE | Trigger example | Message text in default output (excerpt) |
+| --- | --- | --- |
+| `42P01` | Query a missing table | `Table with name ... does not exist!`, possibly with a `Did you mean` suggestion |
+| `42703` | Select a missing column | `Referenced column "..." not found in FROM clause` |
+| `42883` | Call a missing function | `Scalar Function with name ... does not exist` |
+| `42704` | Set an unknown parameter | `unrecognized configuration parameter "..."` |
+| `42601` | Misspell a keyword | `syntax error at or near "..."` |
+| `0A000` | Create a database in a transaction, maintenance statement in a transaction, rename a schema | `catalog DDL does not support explicit transactions yet` or `not yet supported` |
+| `25006` | Create a table in a read-only catalog | `the catalog is attached read only` |
+| `55P02` | Change a deployment setting in a session | `parameter "..." cannot be changed` |
+| `22003` | Cast a number to a narrower integer type | `value is out of range for the destination type` |
+| `22P02` | Convert text to the target type fails | `Could not convert string ... to ...` |
+| `42P06` | `CREATE SCHEMA` on a same-named live schema | `Schema with name "..." already exists!` |
+| `42P07` | `CREATE SCHEMA` on a same-named tombstone | `schema "..." already exists: DROP SCHEMA left a tombstone ...` |
+| `22P04` | `FORMAT binary` reading a text file | `COPY file signature not recognized` |
+| `42501` | Repository registration under the default policy | `Adding extension repositories is not enabled: set allow_extension_repositories='allowed' to opt in` |
+| `54000` | 1025 chained `::numeric` casts | `bare numeric cast nesting exceeds the compatibility limit` |
+| `42P05` | Extended query parsing a named statement twice | `prepared statement "..." already exists` |
+| `42P03` | Binding the same portal twice before Sync | `cursor "..." already exists` |
+| `22P03` | Malformed binary parameter | `incorrect binary data format in bind parameter 1` |
+| `53300` | Connection limit reached | `sorry, too many clients already` |
+
+- Prefixes such as `Catalog Error`, `Parser Error` or `Binder Error` help a human locate the problem; they do not change the SQLSTATE, and one SQLSTATE can appear with several prefixes.
+- `Did you mean`, candidate function and candidate column lists are convenience hints, not stable — never parse them in scripts.
+- With `VERBOSITY=sqlstate` the message line is replaced by `ERROR:  <SQLSTATE>`, which is the form used by the blocks on this page; with `VERBOSITY=verbose` the SQLSTATE is appended to the message.
+
+## Transaction and connection-path errors
+
+Transaction and connection paths behave differently from statement errors: some only emit `WARNING`, some change state without failing. The minimal scripts below are captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+First create the demo table:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.err_probe;
+CREATE OR REPLACE TABLE public.err_probe (id BIGINT, label VARCHAR);
+INSERT INTO public.err_probe VALUES (1, 'first');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+Object and setting errors run in statement order; each statement produces its own error line:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT * FROM public.err_absent;
+-- ERROR: 42P07
+CREATE TABLE public.err_probe (id BIGINT);
+-- ERROR: 42703
+SELECT id, missing_col FROM public.err_probe;
+-- ERROR: 42883
+SELECT no_such_fn(1);
+-- ERROR: 42704
+SET "no_such_setting" = 'x';
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42703
+ERROR:  42883
+ERROR:  42704
+```
+
+- `42P01` is a missing table; `42P07` is an object-name collision on CREATE TABLE; `42703` is a missing column; `42883` is a missing function; `42704` is an unknown setting name.
+- The five errors are independent; psql continues with later statements, so a script compares them in statement order.
+
+Transaction-state errors and warnings: database-level DDL (`CREATE`/`DROP DATABASE`) or a maintenance statement in a transaction returns `0A000` and fails the transaction, later statements return `25P02` until `ROLLBACK`; `COMMIT` outside a transaction only gives `WARNING:  25P01`, and a second `BEGIN` inside a transaction gives `WARNING:  25001`; neither fails the statement:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE err_tx_db LOCATION '/tmp/hyleon-example/err_tx_db';
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.err_absent;
+ROLLBACK;
+-- WARNING: 25P01
+COMMIT;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+BEGIN
+ERROR:  42P01
+ROLLBACK
+WARNING:  25P01
+COMMIT
+```
+
+- After `BEGIN`, database-level DDL such as `CREATE DATABASE` returns `0A000`, which fails the transaction; `SELECT 1` then returns `25P02`, and `ROLLBACK` recovers. Table, schema, index, column and comment DDL is not restricted at this level: it runs inside the transaction and rolls back with it; database-level DDL, `RESTORE`, `PURGE` and maintenance statements run under autocommit only.
+- A failed query inside the transaction fails it too; rolling back ends the transaction.
+- `COMMIT` outside a transaction prints `WARNING:  25P01` plus the `COMMIT` tag: the statement does not fail, and a script must not retry on `25P01`.
+- A second `BEGIN` inside a transaction prints `WARNING:  25001` and leaves the transaction unchanged.
+
+- Warning codes (`25P01`, `25001`, `01000`) appear with the `WARNING:` or `NOTICE:` prefix in psql and do not fail a script; only `ERROR:` prefixes mean a failed statement.
+- Clients that need to distinguish "warned and continued" from "statement failed" read the severity field in the protocol response, not output lines.
+
+## Constraint error measurements (current version)
+The output below is captured with `psql -X -P pager=off` and trailing spaces stripped; errors use `\set VERBOSITY sqlstate` to keep SQLSTATE only. These observations apply to the current write path; the standard SQLSTATE table keeps condition names such as 23502 and 23514. Each subsection creates its own demo table and can be rerun on its own.
+For constraint declaration, naming and behaviour see the [constraints guide](/en/sql-language/guides/constraints/).
+
+### Non-null checks
+
+Create a table with a `NOT NULL` column under `analytics` and write one row:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.c_notnull (id BIGINT, value DOUBLE NOT NULL);
+INSERT INTO public.c_notnull VALUES (1, 1.5);
+SELECT id, value FROM public.c_notnull ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | value
+----+-------
+  1 |   1.5
+(1 row)
+```
+
+Inserting NULL into a `NOT NULL` column returns `58030` and the rejected row is not written:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+INSERT INTO public.c_notnull VALUES (2, NULL);
+```
+
+```text
+ERROR:  58030
+```
+
+Updating to NULL also returns `58030` and leaves the row unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+UPDATE public.c_notnull SET value = NULL WHERE id = 1;
+```
+
+```text
+ERROR:  58030
+```
+
+After both errors the table still holds the original row only:
+
+```sql
+SELECT id, value FROM public.c_notnull ORDER BY id;
+```
+
+```text
+ id | value
+----+-------
+  1 |   1.5
+(1 row)
+```
+
+### CHECK constraints
+
+`CHECK` constraints are not enforced on insert or update; negative values are written. Validate in the application when you need the constraint:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.c_check (id BIGINT, value DOUBLE CHECK (value > 0));
+INSERT INTO public.c_check VALUES (1, 1.5);
+INSERT INTO public.c_check VALUES (2, -1);
+UPDATE public.c_check SET value = -5 WHERE id = 1;
+SELECT id, value FROM public.c_check ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ id | value
+----+-------
+  1 |    -5
+  2 |    -1
+(2 rows)
+```
+
+- Inserting or updating NULL into a `NOT NULL` column both return `58030`; the rejected row is unchanged.
+- `CHECK` constraints are not enforced on insert or update; negative values are written. Validate in the application when you need the constraint.
+- Clients branch on the actual `58030`; the standard condition names `23502` and `23514` stay reference-table classification names.
+
+### Primary keys in normal mode
+
+In normal mode a duplicate primary key overwrites the earlier value; a query returns one row. Tables without a primary-key or unique constraint append duplicates as two rows:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.c_pk (id BIGINT PRIMARY KEY, value DOUBLE);
+INSERT INTO public.c_pk VALUES (1, 1.5);
+INSERT INTO public.c_pk VALUES (1, 2.5);
+SELECT id, value FROM public.c_pk ORDER BY id, value;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | value
+----+-------
+  1 |   2.5
+(1 row)
+```
+
+A table without a primary-key or unique constraint does not deduplicate:
+
+```sql
+CREATE OR REPLACE TABLE public.c_nopk (id BIGINT, value DOUBLE);
+INSERT INTO public.c_nopk VALUES (1, 1.5);
+INSERT INTO public.c_nopk VALUES (1, 2.5);
+SELECT id, value FROM public.c_nopk ORDER BY id, value;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | value
+----+-------
+  1 |   1.5
+  1 |   2.5
+(2 rows)
+```
+
+A table with only a `UNIQUE` constraint does not deduplicate either: the second write appends a row with the same `a`, and the query returns two rows of `code` `a`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.c_uq (id BIGINT, code VARCHAR UNIQUE);
+INSERT INTO public.c_uq VALUES (1, 'a');
+INSERT INTO public.c_uq VALUES (2, 'a');
+SELECT id, code FROM public.c_uq ORDER BY id;
+```
+
+```text
+SET
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code
+----+------
+  1 | a
+  2 | a
+(2 rows)
+```
+
+- Only a primary-key table overwrites by key; a table with only `UNIQUE` or no constraint does not deduplicate on plain writes and appends duplicates.
+- Declaring `UNIQUE` emits `NOTICE: 01000` just like declaring a primary key.
+- When a uniqueness error is needed, use `ON CONFLICT` or strict unique mode; do not rely on plain writes into a `UNIQUE` constraint.
+
+### Strict unique mode
+
+With `SET hyleon_strict_unique = true`, writes into a table with a primary-key or unique constraint must declare conflict handling. First create the table, insert one row and enable strict mode:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.c_pk4 (id BIGINT PRIMARY KEY, value DOUBLE);
+INSERT INTO public.c_pk4 VALUES (1, 1.5);
+SET hyleon_strict_unique = true;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+```
+
+A duplicate primary-key write without `ON CONFLICT` returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+INSERT INTO public.c_pk4 VALUES (1, 2.5);
+```
+
+```text
+ERROR:  0A000
+```
+
+Disable strict mode so later examples use default writes:
+
+```sql
+SET hyleon_strict_unique = false;
+```
+
+```text
+SET
+```
+
+With `ON CONFLICT (id) DO NOTHING`, the conflicting row is skipped and not appended:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE TABLE public.c_pk2 (id BIGINT PRIMARY KEY, value DOUBLE);
+INSERT INTO public.c_pk2 VALUES (1, 1.5);
+SET hyleon_strict_unique = true;
+INSERT INTO public.c_pk2 VALUES (1, 2.5) ON CONFLICT (id) DO NOTHING;
+SELECT id, value FROM public.c_pk2 ORDER BY id, value;
+SET hyleon_strict_unique = false;
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | value
+----+-------
+  1 |   1.5
+(1 row)
+
+SET
+```
+
+With `ON CONFLICT (id) DO UPDATE`, the conflicting row is updated:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE TABLE public.c_pk3 (id BIGINT PRIMARY KEY, value DOUBLE);
+INSERT INTO public.c_pk3 VALUES (1, 1.5);
+SET hyleon_strict_unique = true;
+INSERT INTO public.c_pk3 VALUES (1, 2.5) ON CONFLICT (id) DO UPDATE SET value = excluded.value;
+SELECT id, value FROM public.c_pk3 ORDER BY id, value;
+SET hyleon_strict_unique = false;
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | value
+----+-------
+  1 |   2.5
+(1 row)
+
+SET
+```
+
+`CREATE UNIQUE INDEX` is unsupported and returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+CREATE UNIQUE INDEX c_pk_unique_idx ON public.c_pk (id);
+```
+
+```text
+ERROR:  0A000
+```
+
+| Scenario | Measured result | Client handling |
+| --- | --- | --- |
+| Duplicate primary key in normal mode | Later value overwrites the earlier one; one row | Do not rely on primary keys for deduplication; app rule or ON CONFLICT |
+| No primary-key or unique constraint | Duplicates appended; two rows | Deduplicate in the application or declare a constraint |
+| UNIQUE constraint only | Duplicates appended; two rows | Deduplicate in the application or use `ON CONFLICT` |
+| Primary key declaration | Emits `NOTICE: 01000` | Keep SQLSTATE only; do not parse message text |
+| Strict mode without ON CONFLICT | `0A000`; data unchanged | Declare ON CONFLICT or disable strict mode |
+| Strict mode ON CONFLICT DO NOTHING | Count 0; no append | Idempotent writes |
+| Strict mode ON CONFLICT DO UPDATE | Count 1; value updated | Update by primary key |
+| CREATE UNIQUE INDEX | `0A000` | Use ON CONFLICT or application deduplication |
+| NOT NULL insert/update NULL | `58030` | Validate column values |
+| CHECK unsatisfied | Not rejected; write succeeds | Validate in the application |
+
+Constraint note: `23505` is the standard unique-violation code; with a primary key, duplicate writes in normal mode keep the last written value, a UNIQUE-only table appends duplicates on plain writes, and strict unique mode without `ON CONFLICT` measured `0A000`.
+
+## Measured error output
+
+The same scenario with `VERBOSITY=sqlstate` keeps SQLSTATE only (actual run on the verification instance, trailing spaces stripped):
+
+```text
+ERROR:  42P01
+```
+
+Default VERBOSITY and `VERBOSITY=verbose` also show message text and position hints; verbose adds SQLSTATE to the error line. Message text may change between releases, so documentation and scripts keep SQLSTATE only and never paste or match raw message text.
+
+Run error scenarios one group at a time with `\set VERBOSITY sqlstate` to print SQLSTATE only, useful for checking classes and transaction effects. First prepare the table under `analytics`:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+```
+
+Querying a missing table returns `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT * FROM public.missing;
+```
+
+```text
+ERROR:  42P01
+```
+
+Creating a second table with the same name returns `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT);
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  42P07
+```
+
+After an error inside a transaction, later statements return `25P02` until `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.missing;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+```
+
+A database-level DDL statement inside a transaction returns `0A000`; table DDL runs inside the transaction and rolls back with it:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE err_tx_db2 LOCATION '/tmp/hyleon-example/err_tx_db2';
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- After the first error in a transaction later statements return 25P02 until `ROLLBACK`; a database-level DDL statement in a transaction returns 0A000 and works after rollback.
+- A duplicate object returns 42P07; a missing object returns 42P01; psql continues with later statements after an error by default.
+- Default output shows message text and position hints; verbose appends SQLSTATE; sqlstate keeps the code only, which suits scripts and comparisons.
+
+### Parse, object and function classes
+
+Create the demo table and write one row first; the output is only command tags and a count table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.errors_demo;
+CREATE OR REPLACE TABLE public.errors_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.errors_demo VALUES (1, 'first');
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+A missing table, a duplicate object, a missing column, a missing function and an unknown setting name each give one code; only SQLSTATE is kept, one per statement:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT * FROM public.errors_missing;
+-- ERROR: 42P07
+CREATE TABLE public.errors_demo (id BIGINT);
+-- ERROR: 42703
+SELECT id, missing_col FROM public.errors_demo;
+-- ERROR: 42883
+SELECT no_such_fn(1);
+-- ERROR: 42704
+SET "no_such_setting" = 'x';
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42703
+ERROR:  42883
+ERROR:  42704
+```
+
+- The five differ: a table that does not resolve by name is `42P01`, a duplicate CREATE TABLE is `42P07`, a missing column is `42703`, a missing function is `42883`, an unknown setting name is `42704`.
+- Later statements run after an error; one script shows all error lines in statement order.
+- A statement annotated with `-- ERROR: <SQLSTATE>` is an expected failure; without the annotation it must succeed.
+
+### Syntax and capability classes
+
+Bad syntax returns `42601`; a capability the current version does not implement, such as creating a database in a transaction, returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELEKT 1;
+-- ERROR: 0A000
+ALTER SCHEMA public RENAME TO public2;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  0A000
+```
+
+- `42601` means the statement cannot be parsed, including misspelled keywords and syntax not yet supported; `0A000` means it parses but the current version does not implement it.
+- The difference: `42601` is fixed by rewriting the statement, `0A000` needs another approach or a later version.
+- See "Where SQLSTATE comes from" for how error types map to SQLSTATE.
+
+### Transaction-state classes
+
+Errors and warnings around transaction control and failed transactions. The first `ERROR` in a transaction makes later statements return `25P02` until `ROLLBACK`; `COMMIT` outside a transaction gives `WARNING:  25P01` and a second `BEGIN` gives `WARNING:  25001`, neither failing the statement:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE errors_tx_db LOCATION '/tmp/hyleon-example/errors_tx_db';
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.errors_missing;
+ROLLBACK;
+-- WARNING: 25P01
+COMMIT;
+BEGIN;
+-- WARNING: 25001
+BEGIN;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+BEGIN
+ERROR:  42P01
+ROLLBACK
+WARNING:  25P01
+COMMIT
+BEGIN
+WARNING:  25001
+BEGIN
+ROLLBACK
+```
+
+- After `0A000` the transaction is failed: `SELECT 1` returns `25P02`, and `ROLLBACK` recovers.
+- `COMMIT` outside a transaction prints `WARNING:  25P01`; a repeated `BEGIN` prints `WARNING:  25001` and keeps the transaction.
+- Warning codes appear with the `WARNING:` prefix and do not fail a script; only the `ERROR:` prefix means a failed statement.
+
+### Data, sequence and read-only classes
+
+Numeric overflow `22003`, datetime field overflow `22008`, text conversion failure `22P02`, sequence limit `2200H`, a read-only catalog refusing writes `25006`, and a deployment setting that cannot be changed `55P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22003
+SELECT 999999999999999999999999::BIGINT;
+-- ERROR: 22008
+SELECT DATE '2026-02-30';
+-- ERROR: 22P02
+SELECT 'x'::INTEGER;
+-- ERROR: 55P02
+SET server_version = '17.0';
+```
+
+```text
+SET
+ERROR:  22003
+ERROR:  22008
+ERROR:  22P02
+ERROR:  55P02
+```
+
+Create a sequence with `MAXVALUE 2` and draw one number, then draw a second to hit the limit:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.errors_seq;
+CREATE SEQUENCE public.errors_seq MINVALUE 1 MAXVALUE 2 START 2;
+SELECT nextval('public.errors_seq');
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ nextval('public.errors_seq')
+------------------------------
+                            2
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 2200H
+SELECT nextval('public.errors_seq');
+```
+
+```text
+ERROR:  2200H
+```
+
+Writes to a read-only catalog are refused with `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.errors_ro (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `22003` is a value outside the target type's range; `22008` is an invalid date field; `22P02` is text that cannot parse to the target type.
+- With `MAXVALUE 2` the second `nextval` returns `2200H`; a `setval` out of range also lands on `22003`.
+- DDL and DML on a read-only catalog both return `25006`; a deployment setting returns `55P02`, while data and sequence statements still print command tags and result tables.
+
+### Message text versus SQLSTATE
+
+The same errors carry message text and position hints in psql default output; scripts should take only SQLSTATE:
+
+```bash
+psql -X -P pager=off "host=127.0.0.1 port=5432 user=hyleon dbname=hyleon" <<'SQL'
+SELECT * FROM public.no_such_table;
+SQL
+```
+
+```text
+ERROR:  Catalog Error: Table with name no_such_table does not exist!
+Did you mean "c1"?
+
+LINE 1: SELECT * FROM public.no_such_table
+                      ^^^^^^^^^^^^^^^^^^^^
+```
+
+- The SQLSTATE-to-message mapping is in "Message text versus SQLSTATE"; messages are not stable, so never put `Did you mean`, candidate columns or position hints into matching logic. The output above is copied from the verification instance; the `Did you mean` line varies with the objects present, so rely on what your own run prints.
+- Use `\set VERBOSITY sqlstate` whenever you need a stable code; `VERBOSITY=verbose` appends SQLSTATE to the message, `VERBOSITY=default` shows only the message.
+- Clients do not parse text: read the SQLSTATE field of the error response and branch on the class; record default-output message text and version only for human diagnosis.
+
+### Duplicate object and schema error measurements
+
+Duplicate-object and schema-lifecycle errors have separate message-pattern branches: `Schema with name ... already exists` maps to duplicate schema `42P06`, any other `already exists` falls back to `42P07`, and `DROP SCHEMA` on a `dropped` or missing schema maps to `3F000`. The four branches below run against the `analytics` database in execution order (several statements captured in one `\set VERBOSITY sqlstate` run):
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP SCHEMA IF EXISTS app;
+PURGE SCHEMA IF EXISTS app;
+CREATE SCHEMA app;
+-- ERROR: 42P06
+CREATE SCHEMA app;
+-- ERROR: 42P06
+RESTORE SCHEMA app;
+DROP SCHEMA app;
+-- ERROR: 42P07
+CREATE SCHEMA app;
+-- ERROR: 3F000
+DROP SCHEMA app;
+PURGE SCHEMA app;
+CREATE SCHEMA app;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+ERROR:  42P06
+ERROR:  42P06
+DROP SCHEMA
+ERROR:  42P07
+ERROR:  3F000
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+```
+
+- `CREATE SCHEMA app` against a live `app` returns `42P06`: the message `Schema with name ... already exists` hits the duplicate-schema branch instead of the `42P07` fallback.
+- `RESTORE SCHEMA app` against a live schema returns the same `42P06`; restoring a schema that already exists in `live` state shares the duplicate branch.
+- After `DROP SCHEMA app` the name stays in a tombstone and a same-named `CREATE SCHEMA` returns `42P07`; `PURGE SCHEMA app` releases the name and the same creation returns the command tag `CREATE SCHEMA`.
+- `DROP SCHEMA` on an already `dropped` schema returns `3F000`, treated as missing; `DROP SCHEMA app_nosuch` and `PURGE SCHEMA app_nosuch` also return `3F000`.
+- Unimplemented forms such as `DROP SCHEMA ... CASCADE` and `ALTER SCHEMA ... RENAME TO` return `0A000`, not an object-class error; see the [schema lifecycle guide](/en/sql-language/guides/schema-lifecycle/) and the [schema and objects guide](/en/sql-language/guides/schemas-and-objects/) for all branches.
+
+## Measured protocol, resource and connection paths
+
+The earlier sections of the reference table cover parsing, binding, object and constraint paths; the codes below come from COPY decoding, external file paths and extension repository policy, the numeric rewrite limit, client cancellation, the extended-query protocol, authentication and connection admission. Each subsection gives the minimal statement or operation executed on an isolated verification instance and its output, captured with `psql -X -P pager=off` and stripped of trailing spaces; errors use `\set VERBOSITY sqlstate` to keep SQLSTATE only. Every code marked "Reproduced" in the Measured column has a trigger here.
+
+### COPY binary decoding: 22P04
+
+`COPY ... WITH (FORMAT binary)` returns `22P04` when the file it reads is not in binary COPY format; the file must be readable by the server. Create a plain-text file at `/tmp/hyleon-example/bad.bin` first, then create the table and run COPY:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PURGE TABLE IF EXISTS public.copy_bad;
+CREATE TABLE public.copy_bad (id BIGINT);
+-- ERROR: 22P04
+COPY public.copy_bad FROM '/tmp/hyleon-example/bad.bin' WITH (FORMAT binary);
+DROP TABLE public.copy_bad;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  22P04
+DROP TABLE
+```
+
+- `22P04` is a COPY parse-stage format error: when the header is not the binary COPY header, the file content is judged not to match the declared format; a column-count mismatch and CSV field parse errors land on `22P02`.
+- A missing source file returns `58030` for `FORMAT csv` and `58P01` for `FORMAT binary`; a missing parent directory for `COPY TO` returns `58P01`. When the file is readable but its content disagrees with `FORMAT`, binary reports `22P04` and CSV reports `22P02`; check `FORMAT` against the content first, then the path.
+- A failed COPY leaves no partial rows; `DROP TABLE public.copy_bad` still runs, and a rerun starts with `PURGE TABLE IF EXISTS` to clear a same-named tombstone.
+
+### Function library path and extension repository policy: 42501
+
+`42501` has two sources: a repository policy refusal (the default `allow_extension_repositories = undecided`), and a function-library path outside `dynamic_library_path`. Check the current policy value first; it defaults to `undecided`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SHOW allow_extension_repositories;
+```
+
+```text
+SET
+ allow_extension_repositories
+------------------------------
+ undecided
+(1 row)
+```
+
+Registering a repository under the default policy returns `42501`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 42501
+CREATE EXTENSION REPOSITORY doc_repo WITH PREFIX '/tmp/hyleon-example/extensions';
+```
+
+```text
+SET
+ERROR:  42501
+```
+
+- `allow_extension_repositories` defaults to `undecided`, under which registering a repository returns `42501`; the deployment configuration decides whether to allow it, and registration succeeds after changing the configuration and restarting.
+- An out-of-bounds function-library path also returns `42501`, but the path must first be a library file: a path without the library suffix (for example `/etc/hosts`) returns `22P02` first, and only a path ending with the library suffix that also escapes `dynamic_library_path` returns `42501`.
+- When triaging, run `SHOW allow_extension_repositories` and `SHOW hyleon_dynamic_library_path` to tell a policy refusal from a path refusal; see [Extensions and function libraries](/en/administration/extensions/) and [CREATE FUNCTION](/en/sql-language/functions-and-operators/udf/create-function/).
+
+### Numeric rewrite nesting limit: 54000
+
+`54000` covers program limits, and the numeric type rewrite has a nesting limit of 1024 levels: chained `::numeric` casts are counted while the rewrite expands them, and more than 1024 levels returns `54000` outright. Write the statement to a script file and run it (the script's `\set VERBOSITY sqlstate` keeps SQLSTATE only, so stripping the `psql:<file>:<line>:` prefix leaves one error line):
+
+```bash
+cat > /tmp/hyleon-example/cast-nesting.sql <<'SQL'
+\set VERBOSITY sqlstate
+SELECT '1'::numeric::numeric; -- repeat ::numeric 1025 times in practice
+SQL
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -f /tmp/hyleon-example/cast-nesting.sql
+```
+
+```text
+psql: ERROR:  54000
+```
+
+- Measured: 1025 chained `::numeric` casts return `54000` with the message `bare numeric cast nesting exceeds the compatibility limit`; shallower chains run normally (measured up to 495 levels), while from around 500 levels the rewritten expression nests too deep and the parser rejects it with `42601` first, so only a rewrite count past 1024 levels lands on `54000`.
+- The same program-limit class also bounds the protocol-layer parameter count and result column count (more than the 32767 the 16-bit counts can carry) and the number of registered prepared statements, which also return `54000`; these are protocol count limits, not statement syntax errors.
+- Chains in between (measured at 500 and 1020 levels) are rejected by the parser with `42601` first: the rewrite has already expanded the deep casts into nested calls, and the parse depth limit is reached earlier; only a rewrite count past 1024 levels reports `54000`.
+- Do not generate very deep cast chains in scripts; when converting types, use `CAST(...)` or one `::numeric` followed by the target type to keep the chain to a few levels.
+
+### Client cancellation: 57014
+
+`57014` can only be triggered by a client-initiated cancel: the server has no statement-timeout runtime parameter, so a long query is cancelled either by the client's Ctrl-C or by a driver sending a cancel request on a separate connection. Run a long-query script with `psql -f` and send `SIGINT` after one second:
+
+```bash
+cat > /tmp/hyleon-example/cancel.sql <<'SQL'
+\set VERBOSITY sqlstate
+SELECT count(DISTINCT md5(i::VARCHAR)) FROM range(30000000) t(i);
+SELECT 1 AS still_alive;
+SQL
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -f /tmp/hyleon-example/cancel.sql > /tmp/cancel-doc.out 2>&1 &
+PID=$!
+sleep 1
+kill -INT "$PID"
+wait "$PID"
+```
+
+```text
+Cancel request sent
+psql: ERROR:  57014
+```
+
+- psql prints `Cancel request sent`, then `psql: ERROR:  57014`, and exits with status 3; the `SELECT 1 AS still_alive` after it in the script does not run.
+- Cancellation does not end the session; the connection remains usable. Confirm the statement is idempotent or switch to a query that can be rerun before retrying. The full cancel-request flow is in [Connection protocol](/en/clients/wire-protocol/) under "Cancel request" and in [Connection and authentication probes](/en/administration/troubleshooting-errors/).
+- Authentication failures (`28P01`, `28000`) and the connection limit (`53300`) happen during the handshake: psql prints a `FATAL:` line and exits with status 2, outside the statement error path; their triggers and output are in "Authentication and connection admission" below.
+
+### Extended-query protocol: 42P05, 42P03, 22P03
+
+These three codes are triggered only by the order of extended-query protocol messages; psql scripts sending simple queries never hit them:
+
+| SQLSTATE | Trigger | Protocol response field |
+| --- | --- | --- |
+| `42P05` | A Parse message reuses a named prepared statement already registered | `C42P05`, message `prepared statement "..." already exists` |
+| `42P03` | The same portal name is bound twice before a Sync | `C42P03`, message `cursor "..." already exists` |
+| `22P03` | A binary-format Bind parameter carries invalid content (e.g. four zero bytes for `DATE`) | `C22P03`, message `incorrect binary data format in bind parameter N` |
+| `08P01` | Bound parameter count differs from placeholders, or a binary parameter is too short | `C08P01`, message `insufficient data left in message` or the binding-count check |
+
+- The `C` field of each ErrorResponse is the SQLSTATE; all four measured cases happen during the extended-query Parse or Bind phase, so read the field instead of parsing messages.
+- psql's `\bind` meta-command sends anonymous statements and anonymous portals each time, so it never collides on a prepared-statement or portal name; reproducing `42P05` and `42P03` requires a client that reuses named statements or named portals over the extended-query protocol (drivers typically cache prepared statements under names).
+- The session remains usable after a binding error; drivers classify the error by SQLSTATE and do not resend the same failed Bind message.
+- Message order, fields and error-response format are in [Connection protocol](/en/clients/wire-protocol/) under "Extended query and parameter binding" and "Error fields".
+
+Minimal extended-query message sequences used for the measurements (each ends with `Sync`; the bold item is the message that triggers the code):
+
+| SQLSTATE | Message sequence | Response |
+| --- | --- | --- |
+| `42P05` | Parse(named `s1`) → Sync; **Parse(named `s1`)** → Sync | ErrorResponse `C42P05`, then ReadyForQuery |
+| `42P03` | Parse(named `s1`) → Sync; Bind(portal `p1`, stmt `s1`) → **Bind(portal `p1`, stmt `s1`)** → Sync | ErrorResponse `C42P03`, then ReadyForQuery |
+| `22P03` | Parse(`SELECT $1::DATE`) → Sync; Bind(binary parameter `'\x00000000'`) → Execute → Sync | ErrorResponse `C22P03`, then ReadyForQuery |
+| `08P01` | Parse(`SELECT $1::BIGINT`) → Sync; Bind(binary parameter, 3 bytes) → Execute → Sync | ErrorResponse `C08P01`, message `insufficient data left in message` |
+
+- After each failing message the session returns to ReadyForQuery and can send the next round; drivers branch on the ErrorResponse `C` field in order, and do not treat `08P01` and `22P03` as one class (the former is a length or count mismatch, the latter invalid content).
+
+### Authentication and connection admission: 28000, 28P01, 53300
+
+These errors happen during the handshake: psql prints a `FATAL:` line on stderr and exits; the SQLSTATE lives in the protocol ErrorResponse `C` field, and `\set VERBOSITY sqlstate` does not affect the handshake stage. Under password authentication (`method = "password"`), connect with a wrong password and with a missing account:
+
+```bash
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'SELECT 1'
+# wrong password: FATAL:  password authentication failed for user "hyleon" (C field 28P01)
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U ghost -d hyleon -c 'SELECT 1'
+# missing account: FATAL:  role "ghost" does not exist (C field 28000)
+```
+
+```text
+psql: error: connection to server at "127.0.0.1", port <port> failed: FATAL:  password authentication failed for user "hyleon"
+psql: error: connection to server at "127.0.0.1", port <port> failed: FATAL:  role "ghost" does not exist
+```
+
+- A missing account is rejected before the password exchange (the `28000`/`28P01` order follows the authentication stage); `trust` authentication checks no password, so it can only return a missing account or database. Authentication methods are in [Security](/en/administration/security/).
+- When connections reach `max_connections`, new connections receive `FATAL:  sorry, too many clients already` with `C` field `53300`; on an instance with `max_connections = 2`, two open connections are enough to trigger it on the third.
+- All three are classified by the `FATAL` line and exit status 2 and never reach the prompt; scripts decide connection success by exit status and do not parse the `FATAL` text. Probe commands and output wording are in [Connection and authentication probes](/en/administration/troubleshooting-errors/).
+
+### Boundaries of the remaining unreproduced codes
+
+Codes still marked "Not reproduced" in the reference table have no separate throw path in this version's source, or cannot be triggered stably with a minimal statement; they stay in the table as standard classification names, while real scenarios land on neighbouring measured codes:
+
+| SQLSTATE | Measured substitute or note for this version |
+| --- | --- |
+| `08006` | Connection loss goes through `FATAL` and disconnect handling; no statement path returns `08006` in-process |
+| `22001` | `VARCHAR(n)` length is not enforced; overlong text is written as usual without this code |
+| `23000`, `23502`, `23503`, `23505`, `23514` | Write succeeds when constraints are not enforced; NOT NULL violations land on `58030`, strict unique mode without `ON CONFLICT` lands on `0A000`; see "Constraint error measurements" |
+| `42710` | Duplicate object names land by object type on `42P06`, `42P07`, `42P04`; no statement reaches the generic fallback |
+| `42P18` | An untyped parameter in a simple query lands on `22P02` first; parameter type inference in the extended-query and bind phases has not reproduced this code |
+| `53200` | Memory-limit server errors depend on deployment and version and cannot be triggered by a minimal statement |
+| `55006` | No statement path returns this code in the current version |
+| `58000`, `XX000`, `XX001` | Internal exception fallbacks; not constructible on a normal instance — record the repro and preserve the scene when they appear |
+
+- How the Measured column works: "Reproduced" means stably reproduced on an isolated verification instance with a minimal statement or operation under "Measured error output", "Constraint error measurements" or "Measured protocol, resource and connection paths"; the rest stay "Not reproduced", with triggers taken from the statement pages' limitations and the error-handling page.
+- "Not reproduced" does not mean the code never appears: a version upgrade or deployment difference can route through it; when you receive a code not listed on this page, run `SELECT version();` first and handle it by class.
+
+## Error checklist
+
+| Situation | Do first | Do not |
+| --- | --- | --- |
+| Syntax or object error | Compare the statement page and system catalog | Retry the same statement blindly |
+| Read-only boundary `25006` | Switch to a writable catalog or change the deployment | Retry or bypass read-only |
+| Failed transaction `25P02` | Roll back, then decide | Keep running statements in the failed transaction |
+| Transaction warnings `25P01`/`25001` | Check whether the script has an extra `COMMIT` or `BEGIN` | Treat the transaction as committed or restarted |
+| Unimplemented capability `0A000` | Rewrite the statement or confirm version support | Retry DDL inside a transaction |
+| Concurrency conflict `40001` | Reload object state and retry the whole transaction | Retry a single write |
+| Cancellation `57014` | Narrow the scope or check client cancellation settings | Assume the server has a statement timeout parameter |
+| Resource shortage class `53` | Check connection count, memory and maintenance state | Raise the connection limit directly |
+| Storage errors `58030`/`58P01` | Check paths, endpoints, permissions and credentials | Retry writes repeatedly |
+| Server errors `XX000`/`XX001` | Record the repro and preserve the scene | Keep writing or overwrite data |
+| Handshake failure `28000`/`28P01`/`53300` | Check account, password, pool and limit; classify by exit status 2 | Parse `FATAL` text and retry as a statement error |
+| Extended query `42P05`/`42P03`/`22P03`/`08P01` | Classify by the ErrorResponse `C` field; check message order and parameter format | Treat a message-order error as a syntax error and edit the SQL |
+| Configuration error | Read the exit code and stderr stage information | Expect a SQLSTATE |
+
+- Read the SQLSTATE class first, then object and session state; for object problems check `pg_relations.state` first.
+- Record statement, required objects and execution order for a repro, never full credentials; track recurring SQLSTATEs as issues and update dashboards and alert rules afterwards.
+- Retries must be idempotent and capped; clients branch on SQLSTATE, not message text; rerun key error scenarios after an upgrade to confirm SQLSTATE behaviour has not drifted.
+- For a human look at the message use psql default or verbose output and record the version and SQLSTATE; `\set VERBOSITY sqlstate` prints only SQLSTATE.
+
+| Field | Record |
+| --- | --- |
+| Time and instance | Occurrence time, instance and version |
+| SQLSTATE | Five-character code and stable trigger |
+| Statement | Redacted statement text |
+| Object names and state before the change | Object names, catalog, schema and `pg_relations.state` |
+| Transaction and session state | In a transaction, read-only, session settings |
+| Action | Retry, rollback, configuration change or rollback of version |
+| Result | Recovery time, residual impact and follow-up |
+
+## FAQ
+
+| Question | Answer |
+| --- | --- |
+| Why does a missing database or schema often return `42P01` instead of `3D000`/`3F000` | Catalog errors default to undefined object; only messages hitting a finer pattern refine — see "Where SQLSTATE comes from" |
+| Why did `23505` never show up | Plain duplicate primary-key writes overwrite, UNIQUE does not deduplicate; strict unique mode without `ON CONFLICT` returns `0A000`; `23505` needs a real constraint-conflict path |
+| Why is a NOT NULL violation `58030` | The current write path measured `58030`; the standard `23502` stays in the reference table as a classification name |
+| Why did a CHECK violation not raise | The current write path does not intercept CHECK constraints; validate in the application |
+| Why are all statements `25P02` after the first error in a transaction | The transaction is failed; `ROLLBACK` before running more statements |
+| Why did `COMMIT` print `25P01` without failing | `COMMIT`/`ROLLBACK` with no active transaction only warn and print the tag |
+| Will a client parse SQLSTATE from output text | No — read the error-response field of the protocol, or use `\set VERBOSITY sqlstate` in scripts to take the code only |
+| How do I confirm a code for this version | Reproduce with the minimal statement on the verification instance; the "Measured" column marks whether this page reproduced it |
+| Why can't psql reproduce `42P05`/`42P03`/`22P03`/`54000` | `42P05`, `42P03` and `22P03` only come from the order of extended-query Parse/Bind messages, and psql's `\bind` uses anonymous statements and portals so it never collides; `54000` needs 1025 or more chained `::numeric` casts — see "Numeric rewrite nesting limit" |
+| Why is there no `ERROR:  <SQLSTATE>` for `53300`/`28000`/`28P01` | They happen during the handshake: psql prints a `FATAL:` line and exits with status 2; the SQLSTATE is in the protocol ErrorResponse `C` field — see "Authentication and connection admission" |
+
+## Related
+
+- Client strategy and retry decisions: [error handling](/en/clients/error-handling/).
+- Statement error branches are in each statement page's limitations section.
+- Setting names and read-only settings: [configuration index](/en/appendixes/config-index/).
+- Keyword rules: [keywords](/en/appendixes/keywords/).
+- Transaction and rollback behaviour: [transactions](/en/sql-language/guides/transactions/).
+- Triage entry and SQLSTATE quick lookup: [quick reference](/en/appendixes/quick-reference/).
+- Connection handshake, cancel requests and error-response fields: [connection protocol](/en/clients/wire-protocol/).
+- Connection and authentication probes measured: [troubleshooting errors](/en/administration/troubleshooting-errors/).

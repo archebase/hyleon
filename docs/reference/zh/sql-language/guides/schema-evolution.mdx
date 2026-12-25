@@ -1,0 +1,926 @@
+---
+title: 表结构演进与列变更完整指南
+description: ALTER TABLE 的加列、删列、改列名、改列类型与默认值、表改名与交换的实测行为、catalog 与视图和索引的反应、错误分支与核对清单。
+sidebar:
+  order: 38
+---
+
+## 本页范围
+
+本页把「已有表在生命周期里怎么改结构」讲全：`ALTER TABLE` 的标准分支（`ADD COLUMN`、`DROP COLUMN`、`RENAME COLUMN`、`ALTER COLUMN ... TYPE`、`ALTER COLUMN ... SET/DROP NOT NULL`、`RENAME TO`）在 Hyleon 上哪些可用、哪些被拒、每个动作之后数据与 catalog 怎么变、视图和索引会怎样、失败时返回什么 SQLSTATE。
+
+表本身的生命周期（`DROP`、`RESTORE`、`PURGE`）见[存储与生命周期](/administration/storage-and-lifecycle/)；schema 层的移动与归属见[Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/) 与 [schema 生命周期与对象归属完整指南](/sql-language/guides/schema-lifecycle/)；对象之间的依赖与删除顺序见[对象依赖与删除顺序完整指南](/sql-language/guides/object-dependencies/)；建表、类型与约束的完整说明见[建表、写入与查询完整指南](/sql-language/guides/tables-and-queries/)、[表结构与类型选择](/sql-language/guides/schema-and-types/) 与[约束完整指南](/sql-language/guides/constraints/)。
+
+- 语句语法与参数：[ALTER TABLE](/sql-language/ddl/alter-table/)、[DESCRIBE 与 SUMMARIZE](/sql-language/other-statements/describe-and-summarize/)、[SHOW 语句](/sql-language/other-statements/show-shortcuts/)、[CREATE INDEX](/sql-language/ddl/create-index/)。
+- 事务边界：[事务与写入语义](/sql-language/guides/transactions/)。
+- SQLSTATE 含义：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。`dataset_version` 的编号、索引的 `size_bytes` 与 `MetricsJSON` 里的版本号随实例与执行次数变化，正文只按字段口径核对。每个 SQL 块开头都重建自己用到的表（`DROP TABLE IF EXISTS` 加 `CREATE OR REPLACE TABLE`），因此任意一节都可以单独重跑；第一节从重建 `analytics` 库开始。
+
+## 1. 演进动作一览
+
+| 动作 | 写法 | 实测结果 | 数据后果 |
+| --- | --- | --- | --- |
+| 加列 | `ALTER TABLE t ADD COLUMN c 类型` | 成功，返回 `ALTER TABLE` | 现有行新列取 NULL；带 `DEFAULT` 时取默认值 |
+| 幂等加列 | `ALTER TABLE t ADD COLUMN IF NOT EXISTS c 类型` | 已存在时成功、不改定义 | 不改变已有列的类型 |
+| 删列 | `ALTER TABLE t DROP COLUMN c` | 成功，返回 `ALTER TABLE` | 列从 schema 与 `SELECT *` 消失，原值不可读回 |
+| 删列容错 | `ALTER TABLE t DROP COLUMN IF EXISTS c` | 列不存在也成功 | 无 |
+| 改列名 | `ALTER TABLE t RENAME COLUMN a TO b` | 成功，返回 `ALTER TABLE` | 数据保留，查询用新名 |
+| 改列类型 | `ALTER TABLE t ALTER COLUMN c TYPE 类型` | 部分转换可用，不可转换报 `58030` | 允许的转换原地重写该列 |
+| 列非空 | `ALTER TABLE t ALTER COLUMN c SET NOT NULL` | 成功（无 NULL 行时），`DESCRIBE` 的 `null` 变为 `NO`；列里有 NULL 报 `58030` | 校验现有行：有 NULL 行就拒绝 |
+| 取消非空 | `ALTER TABLE t ALTER COLUMN c DROP NOT NULL` | 成功，返回 `ALTER TABLE` | 只改列描述 |
+| 表改名 | `ALTER TABLE t RENAME TO 新名` | 成功，返回 `ALTER TABLE` | 只改名字，location 与 id 不变 |
+| 交换表名 | `ALTER TABLE a SWAP WITH b` | 成功，返回 `ok` 结果集 | 交换两个名字指向的对象，不复制数据 |
+| 设置默认值 | `ALTER TABLE t ALTER COLUMN c SET DEFAULT ...` | 报 `0A000` | 不支持；默认值只在 `ADD COLUMN ... DEFAULT` 时生效 |
+| 加约束 | `ALTER TABLE t ADD CONSTRAINT ...` | 报 `42804` | 不支持约束；约束在建表时声明 |
+
+- `ADD COLUMN`、`DROP COLUMN`、`RENAME COLUMN`、`ALTER COLUMN ... TYPE` 与 `RENAME TO` 走标准分支；`SWAP WITH`、`SET SCHEMA`、`SET LOCATION`、`ADD PARTITION`、`ENABLE MEM_WAL` 是 Hyleon 自有分支，完整语法见 [ALTER TABLE](/sql-language/ddl/alter-table/)。
+- 所有分支都是自动提交语句：显式事务里执行返回 `0A000`；只读 catalog 上写入返回 `25006`。
+- 结构演进只改表定义，不删除数据行；删列、改列名、改列类型都产生数据集新版本。
+
+## 2. 加列
+
+先建一张最小的事件表并写入两行，再给它加两列：一列无默认值，一列带 `DEFAULT`。加列后旧行直接可查，新列按默认值填：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4);
+ALTER TABLE public.events ADD COLUMN region VARCHAR;
+ALTER TABLE public.events ADD COLUMN paid BOOLEAN DEFAULT false;
+SELECT id, kind, score, region, paid FROM public.events ORDER BY id;
+DESCRIBE public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ALTER TABLE
+ id |  kind  | score | region | paid
+----+--------+-------+--------+------
+  1 | login  |   0.9 |        | f
+  2 | logout |   0.4 |        | f
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ score       | DOUBLE      | YES  |     |         |
+ region      | VARCHAR     | YES  |     |         |
+ paid        | BOOLEAN     | YES  |     | false   |
+(5 rows)
+```
+
+- 新列追加在列顺序末尾；`region` 无默认值，旧行读回 NULL（`psql` 默认显示为空串）；`paid` 带默认值，旧行读回 `f`。
+- `DESCRIBE` 的 `default` 列记录默认值文本（布尔显示为 `false`，文本默认值带引号）；`null` 列始终是 `YES`，需要非空要用下一节的 `SET NOT NULL`。
+- 加列只追加 schema 字段，不重写已有数据行；`SELECT` 的列顺序与 `DESCRIBE`、`information_schema.columns` 一致。
+
+`ADD COLUMN IF NOT EXISTS` 在列已存在时直接成功，不比较类型、不报错，也不会把已有列改成新类型：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4);
+ALTER TABLE public.events ADD COLUMN region VARCHAR;
+ALTER TABLE public.events ADD COLUMN IF NOT EXISTS region INTEGER;
+SELECT id, kind, region FROM public.events ORDER BY id;
+DESCRIBE public.events;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ALTER TABLE
+ id |  kind  | region
+----+--------+--------
+  1 | login  |
+  2 | logout |
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ score       | DOUBLE      | YES  |     |         |
+ region      | VARCHAR     | YES  |     |         |
+(4 rows)
+```
+
+- `IF NOT EXISTS` 是幂等写法：把 `INTEGER` 换成已有列的 `VARCHAR`，`DESCRIBE` 里 `region` 仍是 `VARCHAR`。
+- 省略 `IF NOT EXISTS` 而列已存在时，返回 `58030`（见第 9 节）。
+
+带 `DEFAULT` 的加列对随后写入的新行同样生效：未给该列赋值的 `INSERT` 得到默认值。建表后带默认值加一列 `note`，先看旧行，再插入一行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+ALTER TABLE public.events ADD COLUMN note VARCHAR DEFAULT 'n/a';
+SELECT id, kind, note FROM public.events ORDER BY id;
+INSERT INTO public.events (id, kind) VALUES (3, 'login');
+SELECT id, kind, note FROM public.events ORDER BY id;
+DESCRIBE public.events;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ id |  kind  | note
+----+--------+------
+  1 | login  | n/a
+  2 | logout | n/a
+(2 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind  | note
+----+--------+------
+  1 | login  | n/a
+  2 | logout | n/a
+  3 | login  | n/a
+(3 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ note        | VARCHAR     | YES  |     | 'n/a'   |
+(3 rows)
+```
+
+- 默认值对旧行与新行都生效；要改默认值只能用 `ADD COLUMN` 时一次写对，`SET DEFAULT` 与 `DROP DEFAULT` 实测返回 `0A000`。
+- 建表时声明的默认值同样记录在 `DESCRIBE` 与 `information_schema.columns.column_default` 里；需要修改时按「加新列 → 回填 → 删旧列」处理。
+
+## 3. 删列与改列名
+
+删除一列后，该列从 `SELECT *`、`DESCRIBE` 与 `information_schema.columns` 里同时消失，其余列与数据保留：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE, region VARCHAR);
+INSERT INTO public.events VALUES (1, 'login', 0.9, 'eu'), (2, 'logout', 0.4, 'us');
+ALTER TABLE public.events DROP COLUMN region;
+SELECT id, kind, score FROM public.events ORDER BY id;
+DESCRIBE public.events;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ id |  kind  | score
+----+--------+-------
+  1 | login  |   0.9
+  2 | logout |   0.4
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ score       | DOUBLE      | YES  |     |         |
+(3 rows)
+```
+
+- 删列是数据集 schema 变更：列定义从表头移除，新版本里不再有该列；删列前的值不能用 `SELECT` 取回。
+- 删列不会清理引用该列的视图定义：视图仍保留旧 SQL 文本，查询时报 `42703`（见第 7 节）。
+- 表上的索引如果建立在被删列上，需要单独处理（见第 7 节）。
+
+`DROP COLUMN IF EXISTS` 对不存在的列也成功，便于脚本幂等；`RENAME COLUMN` 把列改成新名字，数据保留，之后的查询要用新列名：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4);
+ALTER TABLE public.events DROP COLUMN IF EXISTS no_such_col;
+ALTER TABLE public.events RENAME COLUMN kind TO event_kind;
+SELECT id, event_kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ALTER TABLE
+ id | event_kind
+----+------------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- 列名大小写：未加引号的标识符按 `preserve_identifier_case` 处理，`RENAME COLUMN` 后的列名与查询里的写法一致即可。
+- 改列名与删列的失败分支相同：列不存在、新名与已有列重名都返回 `58030`（见第 9 节）。
+- 改列名后按旧名访问会报 `42703`；应用、视图与脚本里的列引用要在同一次变更里一起更新。
+
+## 4. 改列类型
+
+`ALTER TABLE ... ALTER COLUMN ... TYPE` 把已有列转到目标类型。它不是任意转换都支持：实测可用的包括整数加宽（`INTEGER` → `BIGINT`）与变长数组加长到定长向量（长度一致时）；其余常见转换（`INTEGER` → `DOUBLE`、`VARCHAR` → `INTEGER`、`DOUBLE` → `INTEGER`）返回 `58030`，列保持原类型。
+
+先看整数加宽与定长向量转换成功时的样子。建一张含整数列与变长数组列的表，写入两行后先把整数列改成 `BIGINT`，再把 `DOUBLE[]` 改成 `FLOAT[4]`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.types;
+CREATE OR REPLACE TABLE public.types (id BIGINT, n INTEGER, arr DOUBLE[]);
+INSERT INTO public.types VALUES (1, 7, [1.0, 2.0, 3.0, 4.0]), (2, 8, [1.0, 2.0]);
+ALTER TABLE public.types ALTER COLUMN n TYPE BIGINT;
+SELECT id, n FROM public.types ORDER BY id;
+DESCRIBE public.types;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ id | n
+----+---
+  1 | 7
+  2 | 8
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ n           | BIGINT      | YES  |     |         |
+ arr         | DOUBLE[]    | YES  |     |         |
+(3 rows)
+```
+
+- `INTEGER` → `BIGINT` 成功，值原样读回；`DESCRIBE` 的 `column_type` 同步变为新类型。
+- 变长数组改定长要求现有值长度全部等于目标维度；先直接改，第二行长度不足时整条 `ALTER` 被拒：
+
+接下来把 `arr` 改成 `FLOAT[4]`。第二行的长度是 2，不满足目标维度，转换报 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+ALTER TABLE public.types ALTER COLUMN arr TYPE FLOAT[4];
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+删掉长度不符的那一行后重试即可成功，值是整数形式读回（`{1,2,3,4}`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DELETE FROM public.types WHERE id = 2;
+ALTER TABLE public.types ALTER COLUMN arr TYPE FLOAT[4];
+SELECT id, arr FROM public.types ORDER BY id;
+DESCRIBE public.types;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ALTER TABLE
+ id |    arr
+----+-----------
+  1 | {1,2,3,4}
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ n           | BIGINT      | YES  |     |         |
+ arr         | FLOAT[4]    | YES  |     |         |
+(3 rows)
+```
+
+- 转换失败时原列不变（类型、值都保持原样），修数据后可以重试。
+- 变长数组改定长是向量检索的常用准备步骤：`FLOAT[N]`/`DOUBLE[N]` 才能建向量索引；先校验现有值长度，再改类型（详见[向量检索完整指南](/sql-language/guides/vector-search/)）。
+- 不可转换的类型组合直接报 `58030`，不写部分结果；它不区分「不支持该转换」与「数据不合法」，两种情况都以同一 SQLSTATE 返回。
+
+列上建有索引时，`ALTER COLUMN ... TYPE` 会先报 `58030`：列被索引引用，类型不能直接改；先 `DROP INDEX` 删掉索引，改完类型再重建。下面的块先建索引再改类型（报错），随后删索引改类型（成功）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.itype;
+CREATE OR REPLACE TABLE public.itype (id BIGINT, n INTEGER);
+INSERT INTO public.itype VALUES (1, 7);
+CREATE INDEX events_idx ON public.itype (n);
+-- ERROR: 58030
+ALTER TABLE public.itype ALTER COLUMN n TYPE BIGINT;
+DROP INDEX events_idx;
+ALTER TABLE public.itype ALTER COLUMN n TYPE BIGINT;
+DESCRIBE public.itype;
+SELECT id, n FROM public.itype ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  Mode  |                  Target                  |                                                                                                                MetricsJSON
+--------+------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/itype.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":1,"size_bytes":1045,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ERROR:  58030
+ Count
+-------
+(0 rows)
+
+ALTER TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ n           | BIGINT      | YES  |     |         |
+(2 rows)
+
+ id | n
+----+---
+  1 | 7
+(1 row)
+```
+
+- 有索引的列改类型被拒（`58030`）；删掉索引后同一列改类型成功，数据保留（`7` 读回）。
+- 先删索引、改类型、再 `CREATE INDEX` 重建索引，是结构变更里处理索引的固定顺序。
+
+## 5. 非空约束与默认值的边界
+
+`ALTER COLUMN ... SET NOT NULL` 把列描述改成非空（`DESCRIBE` 的 `null` 列变成 `NO`），并检查现有行：列里存在 NULL 时返回 `58030`，否则成功；`DROP NOT NULL` 取消非空，返回 `ALTER TABLE`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, note VARCHAR);
+INSERT INTO public.events VALUES (1, 'login', 'a');
+ALTER TABLE public.events ALTER COLUMN kind SET NOT NULL;
+DESCRIBE public.events;
+ALTER TABLE public.events ALTER COLUMN kind DROP NOT NULL;
+DESCRIBE public.events;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ALTER TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | NO   |     |         |
+ note        | VARCHAR     | YES  |     |         |
+(3 rows)
+
+ALTER TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ note        | VARCHAR     | YES  |     |         |
+(3 rows)
+```
+
+列里存在 NULL 时 `SET NOT NULL` 返回 `58030`，`DESCRIBE` 里的 `null` 仍是 `YES`。先插入一行 NULL 再设置非空：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, NULL);
+-- ERROR: 58030
+ALTER TABLE public.events ALTER COLUMN kind SET NOT NULL;
+DESCRIBE public.events;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ERROR:  58030
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+(2 rows)
+
+ id | kind
+----+-------
+  1 | login
+  2 |
+(2 rows)
+```
+
+`ALTER COLUMN ... SET DEFAULT` 与 `DROP DEFAULT` 不支持，报 `0A000`；`ADD CONSTRAINT` 与 `DROP CONSTRAINT` 分别报 `42804` 与 `0A000`。约束在建表时一次写好：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT PRIMARY KEY, kind VARCHAR UNIQUE, score DOUBLE CHECK (score >= 0));
+DESCRIBE public.events;
+```
+
+```text
+SET
+DROP TABLE
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | NO   | PRI |         |
+ kind        | VARCHAR     | YES  | UNI |         |
+ score       | DOUBLE      | YES  |     |         |
+(3 rows)
+```
+
+`ALTER COLUMN ... SET DEFAULT`、`DROP DEFAULT`、`ADD CONSTRAINT` 与 `DROP CONSTRAINT` 在这个实例上都不可用；下面四条语句依次触发各自的 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+ALTER TABLE public.events ALTER COLUMN score SET DEFAULT 0;
+-- ERROR: 0A000
+ALTER TABLE public.events ALTER COLUMN score DROP DEFAULT;
+-- ERROR: 42804
+ALTER TABLE public.events ADD CONSTRAINT events_pk PRIMARY KEY (id);
+-- ERROR: 0A000
+ALTER TABLE public.events DROP CONSTRAINT events_pk;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  42804
+ERROR:  0A000
+```
+
+- 主键在 `DESCRIBE` 的 `key` 列显示 `PRI`、唯一约束显示 `UNI`，并自动把主键列标为 `null = NO`；`CHECK` 约束不在 `DESCRIBE` 的 `key` 列里显示，按 `information_schema.table_constraints` 的 `constraint_type = CHECK` 行核对。
+- 建表时声明主键或唯一约束会发 `NOTICE:  01000`（约束声明提示），输出块按实测照录。
+- 约束的声明、写入实测与严格唯一模式见[约束完整指南](/sql-language/guides/constraints/)；本页只说明 `ALTER` 上不能加约束。
+- 列默认值与约束在已有表上都不能用 `ALTER TABLE` 补，只能在建表时声明，或者建新表、写入数据、换名（见第 6 节）。
+
+## 6. 表级动作：改名、交换与移动
+
+`RENAME TO` 只改表名，location 与表 id 都不变，数据照常查询；新名不能带 schema 限定：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+ALTER TABLE public.events ADD COLUMN region VARCHAR;
+ALTER TABLE public.events RENAME TO event_log;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_type = 'table' AND object_name IN ('events', 'event_log') ORDER BY object_name;
+SELECT id, kind, region FROM public.event_log ORDER BY id;
+ALTER TABLE public.event_log RENAME TO events;
+-- ERROR: 42601
+ALTER TABLE public.events RENAME TO public.event_log;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ALTER TABLE
+ object_name | state
+-------------+-------
+ event_log   | live
+(1 row)
+
+ id |  kind  | region
+----+--------+--------
+  1 | login  |
+  2 | logout |
+(2 rows)
+
+ALTER TABLE
+ERROR:  42601
+```
+
+- `RENAME TO` 只接受不带 schema 的新名；写成 `public.event_log` 报语法错误 `42601`。
+- 改名后 `pg_relations.object_name` 变成新名，`location` 仍是建表时的路径；同名表上的索引、视图按表名解析，改表名后要按新名引用。
+
+`SWAP WITH` 在名字层交换两张表：两行的 `id` 与 `location` 都不动，交换的是名字指向哪个对象，没有数据复制：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.swap_a;
+DROP TABLE IF EXISTS public.swap_b;
+CREATE OR REPLACE TABLE public.swap_a (id BIGINT, v VARCHAR);
+CREATE OR REPLACE TABLE public.swap_b (id BIGINT, v VARCHAR);
+INSERT INTO public.swap_a VALUES (1, 'from-a');
+INSERT INTO public.swap_b VALUES (2, 'from-b');
+ALTER TABLE public.swap_a SWAP WITH public.swap_b;
+SELECT 'swap_a' AS name, id, v FROM public.swap_a
+UNION ALL SELECT 'swap_b', id, v FROM public.swap_b
+ORDER BY name, id;
+SELECT object_name, location FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name IN ('swap_a', 'swap_b') ORDER BY object_name;
+```
+
+```text
+SET
+DROP TABLE
+DROP TABLE
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+  name  | id |   v
+--------+----+--------
+ swap_a |  2 | from-b
+ swap_b |  1 | from-a
+(2 rows)
+
+ object_name |                 location
+-------------+-------------------------------------------
+ swap_a      | /tmp/hyleon-example/analytics/swap_b.lance
+ swap_b      | /tmp/hyleon-example/analytics/swap_a.lance
+(2 rows)
+```
+
+- 交换后 `swap_a` 读到 `swap_b` 的数据，两行的 `location` 仍是各自数据集路径，只是名字对调了。
+- `SWAP WITH` 适合「建新表 → 写入 → 换名上线」的原子切换；旧表名下一瞬间就指向新数据，没有数据搬动。
+- `SET SCHEMA` 与 `SET LOCATION` 属于 schema 移动与位置场景，见 [ALTER TABLE](/sql-language/ddl/alter-table/) 与 [Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)。
+
+## 7. 演进后的读取核对：视图与索引
+
+列被删后，引用它的视图定义仍然保留旧 SQL 文本，查询报 `42703`；把同名列加回来后视图又能查（新列为 NULL）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_view;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4);
+CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+ALTER TABLE public.events DROP COLUMN kind;
+-- ERROR: 42703
+SELECT id, kind FROM public.events_view ORDER BY id;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE viewname = 'events_view';
+ALTER TABLE public.events ADD COLUMN kind VARCHAR;
+SELECT id, kind FROM public.events_view ORDER BY id;
+```
+
+```text
+SET
+DROP VIEW
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+ALTER TABLE
+ERROR:  42703
+  viewname   |                              definition
+-------------+-----------------------------------------------------------------------
+ events_view | CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+(1 row)
+
+ALTER TABLE
+ id | kind
+----+------
+  1 |
+  2 |
+(2 rows)
+```
+
+- 视图的 `definition` 是静态 SQL 文本，Hyleon 不把它解析成依赖；删列不会改视图，也不会阻止删列。
+- 删列后视图查询报 `42703`（不是 `42P01`：表还在，是列不见了）；加回同名列视图恢复，但读回的是 NULL，旧值已经丢了。
+- 需要保留旧数据的列改动，先按新结构建表并回填，再 `SWAP WITH` 切换（见第 6 节）。
+
+索引与列演进的关系：删掉索引列后，索引行仍在 `SHOW INDEXES` 里列出，但被删列本身已不可查询；其余列的查询仍走表扫描：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4);
+CREATE INDEX events_idx ON public.events (kind);
+SHOW INDEXES FROM public.events;
+ALTER TABLE public.events DROP COLUMN kind;
+SHOW INDEXES FROM public.events;
+SELECT id, score FROM public.events ORDER BY id;
+EXPLAIN SELECT id, score FROM public.events WHERE id = 1;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                 MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":71,"dataset_version_after":72,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | kind    |            2 |       1462 | {}
+(1 row)
+
+ALTER TABLE
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | kind    |            2 |       1462 | {}
+(1 row)
+
+ id | score
+----+-------
+  1 |   0.9
+  2 |   0.4
+(2 rows)
+
+  explain_key  |                         explain_value
+---------------+---------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(id = 1), rows=1+
+               |
+(1 row)
+```
+
+- 删列不会自动删除该列上的索引；`SHOW INDEXES` 仍列出原索引与列名，索引行不随列消失。
+- 查询被删列报 `42703`；查询其它列照常，计划走表扫描并按剩余列过滤，不会使用已被删列的索引。
+- 删列后建议 `DROP INDEX` 再按需 `CREATE INDEX` 重建，避免残留索引与查询计划判断不一致；索引的删除与重建见[索引完整指南](/sql-language/guides/indexes/)。
+- `MetricsJSON` 与 `size_bytes` 的具体数值随数据与执行次数变化，核对字段形态即可。
+
+## 8. 版本与历史
+
+每次结构性 `ALTER` 都让表的数据集版本向前推进；版本号记在 `pg_relations.dataset_version` 里。同一张表从 `CREATE TABLE` 起依次执行加列、改列名，版本号依次变化：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login');
+SELECT dataset_version FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+ALTER TABLE public.events ADD COLUMN region VARCHAR;
+SELECT dataset_version FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+ALTER TABLE public.events RENAME COLUMN region TO area;
+SELECT dataset_version FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+      dataset_version
+----------------------------
+ lance-version:000000000077
+(1 row)
+
+ALTER TABLE
+      dataset_version
+----------------------------
+ lance-version:000000000081
+(1 row)
+
+ALTER TABLE
+      dataset_version
+----------------------------
+ lance-version:000000000084
+(1 row)
+```
+
+- 每次 `ALTER` 都写一个新版本；具体编号取决于该数据集之前写过多少次，跨实例不可比较。
+- 结构变更后的读取总是看到最新版本；旧版本仍留在数据集里，直到 `VACUUM` 回收，见[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+- `ANALYZE TABLE` 写的统计摘要对应某个版本；结构变更后用 `ANALYZE TABLE` 刷新摘要，否则 `reltuples` 仍是旧值。
+
+## 9. 错误分支
+
+所有错误都在同一张 `events` 表上触发，语句之间互相独立（每次都是新建的表）；`\set VERBOSITY sqlstate` 让输出只显示 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9);
+-- ERROR: 42P01
+ALTER TABLE public.no_such_table ADD COLUMN x INTEGER;
+-- ERROR: 58030
+ALTER TABLE public.events ADD COLUMN id INTEGER;
+-- ERROR: 58030
+ALTER TABLE public.events RENAME COLUMN id TO kind;
+-- ERROR: 58030
+ALTER TABLE public.events DROP COLUMN no_such_col;
+-- ERROR: 58030
+ALTER TABLE public.events RENAME COLUMN no_such_col TO x;
+SELECT id, kind, score FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P01
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ id | kind  | score
+----+-------+-------
+  1 | login |   0.9
+(1 row)
+```
+
+| 触发条件 | 实测 SQLSTATE | 处理 |
+| --- | --- | --- |
+| 对不存在的表执行 `ALTER TABLE` | `42P01` | 先查 `pg_relations` 的 `object_name` 与 `state` |
+| `ADD COLUMN` 的列名已存在 | `58030` | 用 `IF NOT EXISTS`，或换列名 |
+| `RENAME COLUMN` 的新名与已有列重名 | `58030` | 先核对列集合 |
+| `DROP COLUMN` / `RENAME COLUMN` 的源列不存在 | `58030` | 先查 `DESCRIBE`；脚本里用 `IF EXISTS` |
+| 改列类型不可转换或长度不一致 | `58030` | 先修数据或换目标类型 |
+| 显式事务里执行 `ALTER TABLE` | `0A000` | 回滚，在自动提交下重试 |
+| `RENAME TO` 写 schema 限定名 | `42601` | 只写新表名，不带 schema |
+| `SET DEFAULT` / `DROP DEFAULT` | `0A000` | 默认值在 `ADD COLUMN` 或建表时声明 |
+| `ADD CONSTRAINT` | `42804` | 约束在建表时声明 |
+
+- 删列后视图查询报 `42703`（见第 7 节），不在上表内：它来自视图文本对已删列的引用，不是 `ALTER` 语句本身。
+- 只读 catalog 上执行 `ALTER TABLE` 返回 `25006`；`ALTER TABLE ... SET LOCATION` 返回 `0A000`，完整列表见 [ALTER TABLE](/sql-language/ddl/alter-table/)。
+- `58030` 是一个宽泛的分类码：列已存在、列不存在、类型不可转换都返回它，不能只凭 SQLSTATE 区分，要结合语句与对象状态。
+
+## 10. 演进步骤清单与相关
+
+| 步骤 | 动作 | 核对 |
+| --- | --- | --- |
+| 1 | 查当前结构：`DESCRIBE public.events` 与 `information_schema.columns` | 列名、类型、默认值、非空 |
+| 2 | 选动作：加列、改列名、改列类型、删列 | 对照第 1 节一览 |
+| 3 | 自动提交下执行 `ALTER TABLE` | 返回 `ALTER TABLE` 或 `ok` |
+| 4 | 读回核对数据：`SELECT ... ORDER BY` | 值保留或按默认值填充 |
+| 5 | 核对依赖：视图、索引、`pg_relations.dataset_version` | 视图报 `42703` 就先重建；索引按需重建 |
+| 6 | 刷新摘要：`ANALYZE TABLE` | `reltuples` 与最新版本一致 |
+
+- 先改结构、再改引用它的视图、脚本与索引；视图和索引不会随删列、改列名自动更新。
+- 需要保留旧数据做回退时，先建新表回填再 `SWAP WITH`，不要直接 `DROP COLUMN`。
+- 结构变更语句必须在自动提交下执行；显式事务里一律 `0A000`。
+
+- [ALTER TABLE](/sql-language/ddl/alter-table/)：语法、自有分支与参数表。
+- [建表、写入与查询完整指南](/sql-language/guides/tables-and-queries/)：建表、约束与写入。
+- [表结构与类型选择](/sql-language/guides/schema-and-types/)：类型选择与改列类型实测。
+- [约束完整指南](/sql-language/guides/constraints/)：约束声明、catalog 形态与严格模式。
+- [对象依赖与删除顺序完整指南](/sql-language/guides/object-dependencies/)：视图、序列与 schema 子树的依赖。
+- [向量检索完整指南](/sql-language/guides/vector-search/)：变长数组改定长向量与索引。
+- [索引完整指南](/sql-language/guides/indexes/)：索引创建、维护与删除。
+- [system catalog](/internals/system-catalogs/)：`pg_relations`、`pg_attribute` 与 `information_schema.columns` 的列。
+- [错误码](/appendixes/errors/)：SQLSTATE 分类与客户端处理。

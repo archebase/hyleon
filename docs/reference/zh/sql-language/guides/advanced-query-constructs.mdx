@@ -1,0 +1,747 @@
+---
+title: 进阶查询构造完整指南
+description: 分组集、CUBE、ROLLUP 与 GROUPING、透视为列、递归 CTE、行访问与序号、采样、星号修饰与高级连接构造的实测行为、语法与错误分支。
+sidebar:
+  order: 26
+---
+
+## 本章范围
+
+本页讲写复杂查询时常用的进阶构造：多维度小计（`GROUPING SETS`、`CUBE`、`ROLLUP` 与 `GROUPING`）、把行转成列（`PIVOT`）与把列转回行（`UNPIVOT`）、递归 CTE、结果表上的行号（`WITH ORDINALITY`）、采样、星号列修饰（`EXCLUDE`、`REPLACE`、`COLUMNS`），以及 `LATERAL` 与 `QUALIFY` 的边界。每个构造先给可执行的实测示例与 `psql -X -P pager=off` 输出，再给限制与错误分支。
+
+- 查询逻辑顺序与集合语义：[SQL 是怎么执行的](/sql-language/how-sql-executes/)
+- 聚合与窗口函数：[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)、[查询写法速查](/sql-language/query-patterns/)
+- 窗口与分组函数一览：[聚合函数](/sql-language/functions-and-operators/aggregation/)、[窗口函数](/sql-language/functions-and-operators/window/)
+- 时间序列上的分组、分桶与对齐：[时间序列分析指南](/sql-language/guides/time-series/)
+- 语句级语法：[SELECT](/sql-language/dml/select/)
+
+示例在 `analytics` 库执行，每块都自包含或先重建示例表；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。本页第一块带 `\set VERBOSITY sqlstate`，错误示例只显示 SQLSTATE。
+
+## 1. 准备示例数据
+
+整页共用 `analytics.public.sales` 六行数据：两个地区、两种产品；同时准备一张组织树 `public.tree` 供递归 CTE 使用。
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount BIGINT
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100),
+  (2, 'east', 'widget', 150),
+  (3, 'east', 'gadget', 200),
+  (4, 'west', 'widget', 50),
+  (5, 'west', 'gadget', 300),
+  (6, 'west', 'gadget', 100);
+CREATE OR REPLACE TABLE public.tree (id BIGINT, parent_id BIGINT, name VARCHAR);
+INSERT INTO public.tree VALUES
+  (1, NULL, 'root'), (2, 1, 'east'), (3, 1, 'west'),
+  (4, 2, 'east-a'), (5, 2, 'east-b'), (6, 3, 'west-a');
+SELECT region, product, amount FROM public.sales ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+ region | product | amount
+--------+---------+--------
+ east   | widget  |    100
+ east   | widget  |    150
+ east   | gadget  |    200
+ west   | widget  |     50
+ west   | gadget  |    300
+ west   | gadget  |    100
+(6 rows)
+```
+
+- `DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 返回 `ok` 结果集；`USE` 在 psql 里显示为 `SET`。
+- 表用 `CREATE OR REPLACE` 重建，整页可以反复执行，不需要手工清理。
+- 后续每节都用这两张表，输出里的列宽与数值以本示例数据为准。
+
+## 2. 分组集：一次查询算出多组小计
+
+`GROUP BY` 的每个分组键组合称为一个分组集。`GROUPING SETS` 显式列出要算哪些分组集，结果把每个分组集的行按 `UNION ALL` 的方式拼在一起；汇总维度的那一列显示为 NULL。
+
+```sql
+USE analytics;
+SELECT region, product, sum(amount) AS total
+FROM public.sales
+GROUP BY GROUPING SETS ((region, product), (region), ())
+ORDER BY grouping(region), grouping(product), region NULLS LAST, product NULLS LAST;
+```
+
+```text
+SET
+ region | product | total
+--------+---------+-------
+ east   | gadget  |   200
+ east   | widget  |   250
+ west   | gadget  |   400
+ west   | widget  |    50
+ east   |         |   450
+ west   |         |   450
+        |         |   900
+(7 rows)
+```
+
+- `((region, product), (region), ())` 三个分组集：按地区与产品、按地区、整表总计；总计行的 `region` 与 `product` 都是 NULL。
+- 汇总行里的空白不是“值为 NULL 的分组”；区分它们要用 `grouping()`，见第 3 节。
+- 只列需要的分组集，不要用多写几条查询再拼接的方式得到同样的结果；一条语句的版本一致、结果确定。
+
+`GROUPING SETS` 也可以只列部分维度，把 `region` 与 `product` 分开分别汇总：
+
+```sql
+USE analytics;
+SELECT region, product, sum(amount) AS total
+FROM public.sales
+GROUP BY GROUPING SETS ((region), (product), ())
+ORDER BY region NULLS LAST, product NULLS LAST;
+```
+
+```text
+SET
+ region | product | total
+--------+---------+-------
+ east   |         |   450
+ west   |         |   450
+        | gadget  |   600
+        | widget  |   300
+        |         |   900
+(5 rows)
+```
+
+- 每个分组集只出现一次；`region` 与 `product` 出现在结果里但不在同一个分组集里时，另一个维度为 NULL。
+- 有 NULL 数据时，汇总行与“该列本来为 NULL 的分组”会显示成同一种空白；用 `grouping()` 区分，见第 3 节。
+
+## 3. ROLLUP 与 CUBE
+
+`ROLLUP` 是 `GROUPING SETS` 的简写：按列从左到右逐级小计，列出 `(a, b)`、`(a)` 与 `()` 这类前缀分组集。
+
+```sql
+USE analytics;
+SELECT region, product, sum(amount) AS total, grouping(region, product) AS g
+FROM public.sales
+GROUP BY ROLLUP (region, product)
+ORDER BY g, region NULLS LAST, product NULLS LAST;
+```
+
+```text
+SET
+ region | product | total | g
+--------+---------+-------+---
+ east   | gadget  |   200 | 0
+ east   | widget  |   250 | 0
+ west   | gadget  |   400 | 0
+ west   | widget  |    50 | 0
+ east   |         |   450 | 1
+ west   |         |   450 | 1
+        |         |   900 | 3
+(7 rows)
+```
+
+- `g = 0` 是明细分组，`g = 1` 是按地区的汇总行，`g = 3` 是整表总计行。
+- 汇总行的空白列不一定是 NULL 值；`grouping()` 返回一个位掩码，表示哪些列被汇总了。
+
+`CUBE` 列出所有维度组合：两个维度时是 `(region, product)`、`(region)`、`(product)` 与 `()`。
+
+```sql
+USE analytics;
+SELECT region, product, sum(amount) AS total, grouping(region) AS gr, grouping(product) AS gp
+FROM public.sales
+GROUP BY CUBE (region, product)
+ORDER BY gr, gp, region NULLS LAST, product NULLS LAST;
+```
+
+```text
+SET
+ region | product | total | gr | gp
+--------+---------+-------+----+----
+ east   | gadget  |   200 |  0 |  0
+ east   | widget  |   250 |  0 |  0
+ west   | gadget  |   400 |  0 |  0
+ west   | widget  |    50 |  0 |  0
+ east   |         |   450 |  0 |  1
+ west   |         |   450 |  0 |  1
+        | gadget  |   600 |  1 |  0
+        | widget  |   300 |  1 |  0
+        |         |   900 |  1 |  1
+(9 rows)
+```
+
+- `CUBE` 列出全部维度组合，n 个维度时是 `2^n` 个分组集；`ROLLUP` 只列前缀分组集。
+- 同时用 `grouping(region)` 与 `grouping(product)` 区分三种行：明细、按地区或按产品汇总、总计。
+
+## 4. GROUPING：区分汇总行与 NULL 分组
+
+`grouping(col)` 在明细分组里返回 0，在该列被汇总的分组里返回 1；多个参数时按位组合。汇总行只靠空白列无法区分，排序和过滤都要靠它。
+
+```sql
+USE analytics;
+SELECT region, grouping(region) AS is_total, sum(amount) AS total
+FROM public.sales
+GROUP BY ROLLUP (region)
+HAVING grouping(region) = 1
+ORDER BY is_total, region NULLS LAST;
+```
+
+```text
+SET
+ region | is_total | total
+--------+----------+-------
+        |        1 |   900
+(1 row)
+```
+
+- `HAVING grouping(region) = 1` 只留总计行；需要明细时可以写 `= 0` 或把条件改成 `grouping(region) = 1 OR sum(amount) > 100`。
+- 只有 `grouping(region) = 0` 的行里 `region` 才是真正的分组键值；汇总行里的 `region` 不参与业务判断，不能在应用层当地区值用。
+- 不选 `grouping()`、只按 `region` 排序时，汇总行与 NULL 分组的位置由 NULL 排序规则决定，输出不稳定；固定输出按 `grouping(...)` 排。
+
+## 5. PIVOT：把行转成列
+
+`PIVOT` 表子句按指定列的值把行转成列。语法形状是 `PIVOT (聚合 FOR 列 IN (值, ...) [GROUP BY 列, ...])`，必须写 `GROUP BY` 才能按其余列分组：
+
+```sql
+USE analytics;
+SELECT * FROM public.sales
+PIVOT (sum(amount) FOR product IN ('widget', 'gadget') GROUP BY region)
+ORDER BY region;
+```
+
+```text
+SET
+ region | widget | gadget
+--------+--------+--------
+ east   |    250 |    200
+ west   |     50 |    400
+(2 rows)
+```
+
+- 列顺序由 `IN ('widget', 'gadget')` 的顺序决定，与数据里出现的顺序无关；`IN` 里没列出的值不进结果。
+- 不写聚合别名时列名就是 `IN` 里的值名；多聚合时列名是 `值_聚合别名`，例如 `widget_total`。
+
+```sql
+USE analytics;
+SELECT * FROM public.sales
+PIVOT (sum(amount) AS total, count(*) AS n FOR product IN ('widget', 'gadget') GROUP BY region)
+ORDER BY region;
+```
+
+```text
+SET
+ region | widget_total | widget_n | gadget_total | gadget_n
+--------+--------------+----------+--------------+----------
+ east   |          250 |        2 |          200 |        1
+ west   |           50 |        1 |          400 |        2
+(2 rows)
+```
+
+- 一个 `IN` 值配一个聚合别名生成一列：`widget_total`、`widget_n`、`gadget_total`、`gadget_n`。
+- 不写 `GROUP BY` 时 `PIVOT` 把 `GROUP BY` 之前的全部列当分组键；表里有 `id` 这类唯一列时每个 `id` 自成一行，结果不再是按地区汇总，所以通常要显式写 `GROUP BY`。
+
+`PIVOT` 也可以套子查询的结果集，列在子查询里先过滤：
+
+```sql
+USE analytics;
+SELECT * FROM (SELECT region, product, amount FROM public.sales WHERE amount >= 100) AS p
+PIVOT (sum(amount) FOR product IN ('widget', 'gadget') GROUP BY region)
+ORDER BY region;
+```
+
+```text
+SET
+ region | widget | gadget
+--------+--------+--------
+ east   |    250 |    200
+ west   |        |    400
+(2 rows)
+```
+
+- 子查询里的行是 `PIVOT` 的输入：过滤、连接都在子查询里做完；`west` 的 `widget` 被 `amount >= 100` 滤掉了，单元格是 NULL。
+- 想要“没有某产品就是 0”时，在 `PIVOT` 外侧写 `coalesce(widget, 0)`；`PIVOT` 自己返回 NULL。
+
+`PIVOT` 语句形式 `PIVOT 表 ON 列 USING 聚合 ...` 在当前版本不可用：执行时会以 `22P02` 断开连接，不要用它，改用上面的表子句形式。
+
+## 6. UNPIVOT：把列转回行
+
+`UNPIVOT` 把一组列展开成 `(值名, 值)` 两列，适合把前面 `PIVOT` 或 `FILTER` 透视出来的宽表转回长表：
+
+```sql
+USE analytics;
+SELECT * FROM (
+  SELECT region,
+         sum(amount) FILTER (WHERE product = 'widget') AS widget,
+         sum(amount) FILTER (WHERE product = 'gadget') AS gadget
+  FROM public.sales GROUP BY region
+) AS p
+UNPIVOT (total FOR product IN (widget, gadget))
+ORDER BY region, product;
+```
+
+```text
+SET
+ region | product | total
+--------+---------+-------
+ east   | gadget  |   200
+ east   | widget  |   250
+ west   | gadget  |   400
+ west   | widget  |    50
+(4 rows)
+```
+
+- `total FOR product IN (widget, gadget)`：值放进 `total` 列，来源列名放进 `product` 列。
+- `UNPIVOT` 默认跳过 NULL 值；要保留空值写 `INCLUDE NULLS`，显式跳过写 `EXCLUDE NULLS`。
+
+```sql
+USE analytics;
+SELECT * FROM (
+  SELECT 'east' AS region, 100::BIGINT AS widget, NULL::BIGINT AS gadget
+) AS p
+UNPIVOT INCLUDE NULLS (total FOR product IN (widget, gadget));
+```
+
+```text
+SET
+ region | product | total
+--------+---------+-------
+ east   | widget  |   100
+ east   | gadget  |
+(2 rows)
+```
+
+- `INCLUDE NULLS` 保留 `gadget` 的空值行；默认与 `EXCLUDE NULLS` 只输出非空的那一行。
+- 值列类型由输入列的统一类型决定；混合类型先在子查询里 `CAST` 成同一类型。
+- `UNPIVOT` 不支持直接写在 `FROM` 之外的语句形式；先把宽表放进子查询或 CTE 再用。
+
+## 7. 递归 CTE
+
+`WITH RECURSIVE` 的 CTE 由两部分组成：非递归的起始查询，以及引用自身的递归查询。递归部分反复执行直到不再产生新行；必须写 `RECURSIVE` 关键字，否则引用自己会报 `42804`。
+
+```sql
+USE analytics;
+WITH RECURSIVE series(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT n + 1 FROM series WHERE n < 5
+)
+SELECT n FROM series ORDER BY n;
+```
+
+```text
+SET
+ n
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+(5 rows)
+```
+
+- 起始查询 `SELECT 1` 产生第一行；递归部分 `SELECT n + 1 FROM series WHERE n < 5` 逐层追加，直到 `WHERE` 不再命中。
+- 递归查询一定要有终止条件，否则一直产生新行直到语句被取消；外层 `LIMIT` 只截断输出，不会让递归本身停止。
+
+递归 CTE 也可以生成日期序列，用作“补齐缺失日期”的骨架：
+
+```sql
+USE analytics;
+WITH RECURSIVE days(d) AS (
+  SELECT DATE '2026-01-01'
+  UNION ALL
+  SELECT d + INTERVAL 1 DAY FROM days WHERE d < DATE '2026-01-04'
+)
+SELECT d FROM days ORDER BY d;
+```
+
+```text
+SET
+     d
+------------
+ 2026-01-01
+ 2026-01-02
+ 2026-01-03
+ 2026-01-04
+(4 rows)
+```
+
+- 终止条件 `d < DATE '2026-01-04'` 决定最后一行是 `2026-01-04`；日期加 `INTERVAL 1 DAY` 保持 DATE 类型。
+- 输出列的类型由起始查询决定；起始查询写 `DATE '2026-01-01'` 时外层拿到的是 DATE。
+
+递归 CTE 用于层级数据：从根往下遍历，把路径一路拼出来。
+
+```sql
+USE analytics;
+WITH RECURSIVE descendants(id, name, depth, path) AS (
+  SELECT id, name, 0, name FROM public.tree WHERE parent_id IS NULL
+  UNION ALL
+  SELECT t.id, t.name, d.depth + 1, d.path || '/' || t.name
+  FROM public.tree AS t JOIN descendants AS d ON t.parent_id = d.id
+)
+SELECT id, name, depth, path FROM descendants ORDER BY path;
+```
+
+```text
+SET
+ id |  name  | depth |       path
+----+--------+-------+------------------
+  1 | root   |     0 | root
+  2 | east   |     1 | root/east
+  4 | east-a |     2 | root/east/east-a
+  5 | east-b |     2 | root/east/east-b
+  3 | west   |     1 | root/west
+  6 | west-a |     2 | root/west/west-a
+(6 rows)
+```
+
+- 起始查询选 `parent_id IS NULL` 的根；递归查询把 `tree` 与 `descendants` 连接，`t.parent_id = d.id` 连到上一层的行。
+- `depth` 与 `path` 是递归查询里计算出来的列，列名与类型由 CTE 的列清单决定。
+- 数据里有环（`parent_id` 指回祖先）时递归不会停止；需要在递归部分记录已访问的 id 或加 `depth` 上限。
+
+## 8. WITH ORDINALITY：给结果表加序号
+
+表函数 `unnest`、`generate_series` 等产生结果表时，可以加 `WITH ORDINALITY` 给每行配一个从 1 开始的序号列：
+
+```sql
+USE analytics;
+SELECT * FROM unnest([10, 20, 30]) WITH ORDINALITY AS t(v, ord);
+```
+
+```text
+SET
+ v  | ord
+----+-----
+ 10 |   1
+ 20 |   2
+ 30 |   3
+(3 rows)
+```
+
+- `AS t(v, ord)` 是列别名清单：结果表被命名为 `t`，两列分别是 `v` 与 `ord`。
+- 序号列从 1 开始、按结果表的输出顺序编号；结果表的顺序由函数自己决定，不作为稳定次序依赖。
+
+```sql
+USE analytics;
+SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS t(n, ord);
+```
+
+```text
+SET
+ n | ord
+---+-----
+ 1 |   1
+ 2 |   2
+ 3 |   3
+(3 rows)
+```
+
+- `generate_series(1, 3)` 生成三行整数；序号列 `ord` 与整数本身恰好相同，换一个起点时区分两者。
+- 需要按序号筛选或连接时用 `WHERE ord <= k`，不要用先排序再取行的方式。
+
+## 9. 采样
+
+`USING SAMPLE` 写在 `FROM` 的表引用后面，按行数或百分比抽样。100 PERCENT 时返回全部行，配合 `ORDER BY` 输出是确定的：
+
+```sql
+USE analytics;
+SELECT * FROM public.sales USING SAMPLE 100 PERCENT (bernoulli) ORDER BY id;
+```
+
+```text
+SET
+ id | region | product | amount
+----+--------+---------+--------
+  1 | east   | widget  |    100
+  2 | east   | widget  |    150
+  3 | east   | gadget  |    200
+  4 | west   | widget  |     50
+  5 | west   | gadget  |    300
+  6 | west   | gadget  |    100
+(6 rows)
+```
+
+- `USING SAMPLE 100 PERCENT (bernoulli)` 对每一行按概率抽样，100% 时全部命中；`(bernoulli)` 是抽样方法。
+- `USING SAMPLE N ROWS` 最多返回 N 行；抽到哪些行由随机数决定，换实例或重跑会变，不要依赖固定输出。
+- 抽样结果的顺序不保证；需要确定输出时加 `ORDER BY`，或对抽样结果做聚合。
+- 采样的行数或比例是上限或期望值，不是精确契约；需要精确行数时用 `LIMIT`。
+
+## 10. 星号列修饰：EXCLUDE 与 REPLACE
+
+`SELECT *` 后可以接 `EXCLUDE (列, ...)` 去掉列，或 `REPLACE (表达式 AS 列, ...)` 在输出里替换列；两种修饰都只改输出列，不改表结构：
+
+```sql
+USE analytics;
+SELECT * EXCLUDE (product) FROM public.sales WHERE id <= 2 ORDER BY id;
+```
+
+```text
+SET
+ id | region | amount
+----+--------+--------
+  1 | east   |    100
+  2 | east   |    150
+(2 rows)
+```
+
+- `EXCLUDE (product)` 去掉 `product` 列；后面写 `WHERE`、`ORDER BY` 时仍然可以用被去掉的列，因为它们作用在表上。
+- `REPLACE (amount * 10 AS amount)` 把输出里的 `amount` 换成计算值；列名与位置不变。
+
+```sql
+USE analytics;
+SELECT * REPLACE (amount * 10 AS amount) FROM public.sales WHERE id <= 2 ORDER BY id;
+```
+
+```text
+SET
+ id | region | product | amount
+----+--------+---------+--------
+  1 | east   | widget  |   1000
+  2 | east   | widget  |   1500
+(2 rows)
+```
+
+- `REPLACE` 里 `AS amount` 的列名必须与原来一致；替换表达式可以引用同一行的其他列。
+- 需要同时去掉和替换时，两者可以连写：`SELECT * EXCLUDE (id) REPLACE (amount * 10 AS amount)`；列顺序仍是原表顺序。
+- 修饰写在通配符之后、`FROM` 之前；写成 `SELECT * EXCLUDE (a) FROM` 之外的顺序会被当成列别名或解析报错。
+
+## 11. 子查询、CTE 与窗口的组合
+
+普通 CTE 用 `WITH` 定义后按名字引用，可在同一查询里被多次引用；把汇总结果再拿来算占比是常见写法：
+
+```sql
+USE analytics;
+WITH totals AS (
+  SELECT region, sum(amount) AS total FROM public.sales GROUP BY region
+)
+SELECT region, total, total * 100.0 / (SELECT sum(total) FROM totals) AS share_pct
+FROM totals ORDER BY region;
+```
+
+```text
+SET
+ region | total | share_pct
+--------+-------+-----------
+ east   |   450 |        50
+ west   |   450 |        50
+(2 rows)
+```
+
+- CTE 的列名与类型来自它的定义；外层查询按名字引用，同一行里 `total` 是 `sum(amount)` 的结果。
+- 子查询 `(SELECT sum(total) FROM totals)` 引用同一个 CTE 的汇总结果；总计行按地区分成两行时占比是 50 与 50。
+
+CTE 与窗口函数的组合常用于“每组取第一行”：先开窗排名，再在外层过滤。
+
+```sql
+USE analytics;
+WITH ranked AS (
+  SELECT region, amount, row_number() OVER (PARTITION BY region ORDER BY amount DESC) AS rn
+  FROM public.sales
+)
+SELECT region, amount FROM ranked WHERE rn = 1 ORDER BY region;
+```
+
+```text
+SET
+ region | amount
+--------+--------
+ east   |    200
+ west   |    300
+(2 rows)
+```
+
+- `PARTITION BY region ORDER BY amount DESC` 在每个地区内按金额降序排名；外层 `WHERE rn = 1` 取每组第一名。
+- 排名函数在 `WHERE` 之前计算，窗口结果不能直接写在 `WHERE` 里；必须套一层 CTE 或子查询。
+- 并列时的结果取决于排序键是否唯一；需要严格取一行时在 `ORDER BY` 里补唯一键（如 `amount DESC, id`）。
+
+子查询写在 `FROM` 里时同样是一个结果集，外层可以当成表来查：
+
+```sql
+USE analytics;
+SELECT region, total FROM (
+  SELECT region, sum(amount) AS total FROM public.sales GROUP BY region
+) AS s ORDER BY total DESC, region;
+```
+
+```text
+SET
+ region | total
+--------+-------
+ east   |   450
+ west   |   450
+(2 rows)
+```
+
+- `AS s` 是子查询的别名；列名由子查询的输出决定。
+- 排序写在外层，作用于子查询的汇总结果。
+
+## 12. LATERAL 与 QUALIFY
+
+`LATERAL` 子查询可以引用前面表的列，用来按行计算时基于每行做聚合或取数；常见的 `TOP N per group` 也可以靠 `LATERAL` 表达：
+
+```sql
+USE analytics;
+SELECT s.id, l.top_amount
+FROM public.sales AS s,
+LATERAL (SELECT max(amount) AS top_amount FROM public.sales AS x WHERE x.region = s.region) AS l
+ORDER BY s.id LIMIT 3;
+```
+
+```text
+SET
+ id | top_amount
+----+------------
+  1 |        200
+  2 |        200
+  3 |        200
+(3 rows)
+```
+
+- `LATERAL` 子查询里可以写 `x.region = s.region`，引用外层当前行的列；普通子查询不能这样引用。
+- 每行都执行一次 `LATERAL` 子查询，大表上代价高；能用窗口函数表达时优先用窗口。
+- 列在 `LATERAL` 后面用 `ON` 做连接条件也是合法写法；不写时等效于交叉连接后再过滤。
+
+`QUALIFY` 直接过滤窗口函数的结果，省掉一层 CTE：
+
+```sql
+USE analytics;
+SELECT region, amount, row_number() OVER (PARTITION BY region ORDER BY amount DESC) AS rn
+FROM public.sales
+QUALIFY rn = 1
+ORDER BY region;
+```
+
+```text
+SET
+ region | amount | rn
+--------+--------+----
+ east   |    200 |  1
+ west   |    300 |  1
+(2 rows)
+```
+
+- `QUALIFY` 在窗口函数算完之后过滤；`rn` 是同一层定义的别名，可以直接在 `QUALIFY` 里用。
+- 等价写法是第 11 节先开窗再 `WHERE rn = 1` 的 CTE；`QUALIFY` 更短，CTE 写法可读性更高、兼容更多方言。
+
+## 13. 限制与错误分支
+
+| 场景 | 写法 | 结果 |
+| --- | --- | --- |
+| 递归 CTE 漏写 `RECURSIVE` | `WITH t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t ...)` | `42804` |
+| 递归没有终止条件 | `WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t)` | 一直产生行，被客户端取消或 `LIMIT` 截断；不报错 |
+| `PIVOT` 语句形式 | `PIVOT 表 ON 列 USING 聚合 ...` | 连接以 `22P02` 断开，不可用 |
+| `PIVOT` 不写 `GROUP BY` | `PIVOT (sum(x) FOR c IN (...))` 作用在含 `id` 的表上 | 每个 `id` 一行，结果不是汇总而是逐行对比 |
+| `PIVOT` 的 `IN` 缺值 | `IN ('widget')` 而数据里有 `gadget` | `gadget` 不进结果，不报错 |
+| `ROLLUP` 与 NULL 分组混淆 | 只按 `region` 排序 | 汇总行与 NULL 分组位置不定 |
+| `UNPIVOT` 列类型不一 | `IN (widget, gadget)` 两列类型不同 | 先把列 `CAST` 成统一类型 |
+| `WITH ORDINALITY` 依赖顺序 | 只用 `ord` 排序取行 | 序号跟着结果表顺序；函数顺序不保证时结果不定 |
+| `USING SAMPLE` 追求精确行数 | `USING SAMPLE 3 ROWS` 当成恰好 3 行 | 抽样是随机结果，换实例、换数据都会变 |
+| `EXCLUDE` 写错位置 | `SELECT product EXCLUDE (amount)` | 解析报错 `42601` |
+
+递归没有终止条件会被客户端取消；只在需要时用递归，能闭式生成时用 `generate_series`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t;
+-- ERROR: 42804
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- 把 `RECURSIVE` 关键字补上即可：`WITH RECURSIVE t(n) AS (...)`。
+- 递归查询里的终止条件写在 `WHERE`；`LIMIT` 只截断输出，不停止递归本身。
+
+`PIVOT` 用表子句形式，`GROUP BY` 写在 `FOR ... IN (...)` 之后：
+
+```sql
+USE analytics;
+SELECT * FROM public.sales
+PIVOT (sum(amount) FOR product IN ('widget', 'gadget') GROUP BY region)
+ORDER BY region;
+```
+
+```text
+SET
+ region | widget | gadget
+--------+--------+--------
+ east   |    250 |    200
+ west   |     50 |    400
+(2 rows)
+```
+
+- 用语句形式 `PIVOT public.sales ON region USING sum(amount)` 会断开连接，不要用。
+- 不写 `GROUP BY` 时结果按表的其余列分组，表里有唯一列时一行一条，不是汇总结果。
+
+## 14. 常见误区
+
+| 误区 | 实际行为 | 建议 |
+| --- | --- | --- |
+| 把 `ROLLUP` 的汇总行当明细 | 汇总维度显示为空白列 | 用 `grouping()` 区分并过滤 |
+| 以为 `CUBE` 与 `ROLLUP` 行数一样 | `CUBE` 列出全部维度组合，行数更多 | 按需要的汇总层级选 |
+| `WITH RECURSIVE` 漏写关键字 | 引用自身报 `42804` | 固定写 `WITH RECURSIVE` |
+| 递归不写终止条件 | 递归不停，直到取消 | 递归部分的 `WHERE` 加边界或深度上限 |
+| 用 `PIVOT` 语句形式 | 连接以 `22P02` 断开 | 用 `PIVOT (...)` 表子句并写 `GROUP BY` |
+| 把 `PIVOT` 的 NULL 当 0 | 没有该值的单元格是 NULL | 外层用 `coalesce` |
+| 认为 `UNPIVOT` 保留空值 | 默认跳过 NULL | 需要时写 `INCLUDE NULLS` |
+| 用 `ord` 当稳定序号 | 序号跟随结果表输出顺序 | 需要稳定次序时显式 `ORDER BY` |
+| `USING SAMPLE` 当 `LIMIT` | 抽样结果随机、行数不精确 | 要精确行数用 `LIMIT` |
+| `QUALIFY` 里引用窗口列别名 | 同层别名可直接用 | 先确认别名在 `QUALIFY` 之前定义 |
+| `LATERAL` 当普通子查询 | 普通子查询不能引用外层列 | 需要引用外层行时写 `LATERAL` |
+
+## 15. 检查清单
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 汇总行识别 | 每个汇总维度都有 `grouping()` 列，输出排序稳定 |
+| 分组集选择 | 只列需要的分组集；`CUBE` 与 `ROLLUP` 的选择有理由 |
+| 递归边界 | 递归部分有能终止的 `WHERE` 或深度上限，并写了 `RECURSIVE` |
+| 透视方向 | 行转列用 `PIVOT (...)` 表子句并写 `GROUP BY`；列转行用 `UNPIVOT` |
+| 透视空值 | `PIVOT` 产生的 NULL 在外层 `coalesce`；`UNPIVOT` 是否 `INCLUDE NULLS` 明确 |
+| 序号列 | `WITH ORDINALITY` 的序号只作辅助；结果顺序由 `ORDER BY` 决定 |
+| 采样 | 用 `USING SAMPLE` 的地方不依赖精确行数与顺序 |
+| 列修饰 | `EXCLUDE` / `REPLACE` 只改输出列，原表结构不变 |
+| 窗口与 CTE | 窗口结果不在同一层 `WHERE` 过滤；需要时套 CTE 或用 `QUALIFY` |
+| 可复现 | 每段示例自带重建，输出与 `psql -X -P pager=off` 一致 |
+
+## 16. 相关
+
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)：分组、帧与聚合状态。
+- [查询写法速查](/sql-language/query-patterns/)：分组小计、行转列与常见写法的短示例。
+- [SQL 是怎么执行的](/sql-language/how-sql-executes/)：子查询、CTE 与窗口的逻辑顺序。
+- [时间序列分析指南](/sql-language/guides/time-series/)：时间分桶、缺口填充与 `ASOF` 连接。
+- [SELECT 语句](/sql-language/dml/select/)：`WITH`、集合运算与结果修饰的完整语法。
+- [聚合函数](/sql-language/functions-and-operators/aggregation/) 与 [窗口函数](/sql-language/functions-and-operators/window/)：函数签名与示例。
+- [表函数](/sql-language/function-guides/table-functions/)：`unnest`、`generate_series` 与 `WITH ORDINALITY` 的源。
+- [临时对象与会话级工作数据完整指南](/sql-language/guides/temporary-objects/)：CTE 与中间结果的会话内写法。
+- [错误码](/appendixes/errors/)：SQLSTATE 分类与客户端处理。

@@ -1,0 +1,512 @@
+---
+title: 外部资源、连接与 DISCONNECT 实测
+description: "外部资源与连接语句的逐条实测：SHOW EXTERNAL RESOURCES 的两种写法、CREATE / REGISTER / DESTROY EXTERNAL RESOURCE 的名称与类型校验、ATTACH TO 与 CONNECT TO EXTERNAL RESOURCE、CONNECT 的无目标 / LOCAL / catalog 名 / 字符串位置四种形态、DISCONNECT，以及每条分支的 SQLSTATE、失败后的会话状态和字符串位置留下的文件。"
+sidebar:
+  order: 84
+---
+
+## 本页范围
+
+外部数据这一组语句里，`ATTACH`、`DETACH` 和 `USE` 已经各自有页；本页把它们另外三个近亲讲全：**外部资源**（`EXTERNAL RESOURCE`）、**连接**（`CONNECT`）与**断开连接**（`DISCONNECT`）。三者的分工是：外部资源登记“去哪找、怎么连”，`ATTACH TO` 把资源挂成 catalog，`CONNECT` 把当前会话连到一个 catalog 或资源，`DISCONNECT` 结束这次连接。
+
+当前版本没有登记任何外部资源类型，也没有声明连接能力的 catalog，因此这组语句的实测结果集中在**校验与错误分支**上；本页把每条形态实际返回什么、留下什么状态、用完怎么清理逐条记下来，避免把它当成可用能力写进脚本。所有输出由 `psql -X -P pager=off` 在隔离实例上捕获并去掉行尾空格；错误块先执行 `\set VERBOSITY sqlstate`，只保留 `ERROR:  <SQLSTATE>`。
+
+- 三组语句的语法、参数与逐条示例：[CONNECT](/sql-language/other-statements/connect/)、[DISCONNECT](/sql-language/other-statements/disconnect/)、[EXTERNAL RESOURCE](/sql-language/other-statements/external-resource/)。
+- 把数据集目录挂成 catalog、卸载挂载：[ATTACH](/sql-language/other-statements/attach/)、[ATTACH ...（数据集存储）](/sql-language/other-statements/attach-dataset/)、[DETACH](/sql-language/other-statements/detach/)。
+- 切换当前 catalog：[USE](/sql-language/other-statements/use/)；会话与设置的作用域：[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+- 对象存储与目录挂载：[对象存储完整指南](/sql-language/guides/object-storage/)；远端库：[远端 catalog 与对象存储数据库完整指南](/sql-language/guides/remote-catalogs/)。
+- 错误码含义与分类：[错误码](/appendixes/errors/)；SQLSTATE 速查见第 14 节。
+
+## 1. 语句与目标速查
+
+先把这组语句按“做什么”排开。左列是语句，第二列是它作用的目录记录，第三列是实测结果：
+
+| 语句 | 作用 | 当前版本实测结果 |
+| --- | --- | --- |
+| `SHOW EXTERNAL RESOURCES`、`SHOW ALL EXTERNAL RESOURCES` | 列出已登记的外部资源 | 都是 8 列、0 行；两种写法结果相同 |
+| `CREATE EXTERNAL RESOURCE '类型' AS 名字` | 按类型创建并准备资源 | 类型未登记 `58030`；缺 `AS` 名字或类型为空 `42804` |
+| `REGISTER EXTERNAL RESOURCE '类型' AS 名字 FROM 表达式` | 从已有句柄映射登记资源 | `FROM` 不是映射 `58030`；类型为空 `42804` |
+| `DESTROY EXTERNAL RESOURCE 名字` | 销毁已登记的资源 | 名字未登记 `22P02` |
+| `ATTACH TO EXTERNAL RESOURCE 名字 AS 别名` | 把已登记的资源挂成 catalog | 名字未登记 `22P02` |
+| `CONNECT TO EXTERNAL RESOURCE 名字` | 连接已登记的资源 | 名字未登记 `22P02` |
+| `ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE '类型' AS 别名` | 临时创建并挂载一个资源 | 类型未登记 `58030` |
+| `CONNECT TO NEW TEMPORARY EXTERNAL RESOURCE '类型'` | 临时创建并连接一个资源 | 类型未登记 `58030` |
+| `CONNECT` | 连接目标 | 只有语法，返回 `0A000` |
+| `CONNECT LOCAL` | 本地连接 | 只有语法，返回 `0A000` |
+| `CONNECT <catalog 名>` | 连接已挂载的 catalog | 目标不支持连接，`22P02` |
+| `CONNECT '<位置>'` | 把位置挂成临时 catalog 再连接 | 路径不是数据库文件 `58030`；已有文件或新路径 `22P02`，新路径会留下文件 |
+| `DISCONNECT` | 结束当前连接 | 没有活动连接，`22P02` |
+
+- 有两条语句的名字里都带 `EXTERNAL RESOURCE`，但前缀决定作用：`ATTACH TO ...` 产出挂载，`CONNECT TO ...` 产出连接；两者的语法都不接受字符串类型直接作目标（`42601`）。
+- 这组语句的每一条都要求目标已存在或类型已登记，而当前版本既没有登记任何资源类型、也没有声明连接能力的 catalog，所以没有一条能成功走到“已连接”状态。
+- 写脚本时不要依赖这些语句；需要外部数据时用 `ATTACH` 挂数据集目录，或按[对象存储完整指南](/sql-language/guides/object-storage/)走数据集写出与查询。
+
+## 2. 准备示例库
+
+本页示例在 `analytics` 库的 `public` schema 下执行，先重建它并写入两行。这一块同时清掉旧的 `analytics` 与其位置目录；后面的块都从这份数据或它的延续状态出发：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- `DROP DATABASE`、`PURGE DATABASE`、`CREATE DATABASE` 各自返回单行 `ok` 结果集；`USE` 返回 `SET`；`CREATE TABLE` 返回命令标签；`INSERT` 返回 `Count` 结果集加 `INSERT 0 2`。
+- 建库到 `/tmp/hyleon-example/analytics` 之前要先清掉同一个位置上的旧库；位置被别的库占着时 `CREATE DATABASE` 报 `42P01`，可复跑的关键是 `DROP` 与 `PURGE` 成对出现。
+- 之后每一节都从 `USE analytics` 开始，块与块之间按文档顺序衔接，可以整页重跑。
+
+## 3. 列出外部资源：SHOW EXTERNAL RESOURCES
+
+先看外部资源清单。没有登记时是一个 8 列、0 行的结果集，列名依次是 `name`、`type`、`managed`、`state`、`reference`、`uri`、`attached_db_type` 与 `handle`：
+
+```sql
+SHOW EXTERNAL RESOURCES;
+```
+
+```text
+ name | type | managed | state | reference | uri | attached_db_type | handle
+------+------+---------+-------+-----------+-----+------------------+--------
+(0 rows)
+```
+
+`SHOW EXTERNAL RESOURCES` 与 `SHOW ALL EXTERNAL RESOURCES` 实测输出相同：**都返回资源清单，不是设置列表**。`ALL` 只是可选的修饰词，不把语句变成 `SHOW ALL`：
+
+```sql
+SHOW ALL EXTERNAL RESOURCES;
+```
+
+```text
+ name | type | managed | state | reference | uri | attached_db_type | handle
+------+------+---------+-------+-----------+-----+------------------+--------
+(0 rows)
+```
+
+- 两种写法返回同样的 8 列、同样的 0 行；`ALL` 不影响结果集，也不改变列。
+- `SHOW ALL` 本身是会话参数列表，输出是 `name`、`setting`、`description` 三列，与上面的资源清单不是一回事；不要把两条语句混写。
+- `SHOW EXTERNAL RESOURCE ALL`、`SHOW ALL EXTERNAL` 等其它词序是语法错误 `42601`。
+
+## 4. 创建外部资源：名称与类型
+
+`CREATE EXTERNAL RESOURCE` 的第一个参数是资源**类型**（字符串字面量），`AS` 后面是登记到清单里的**名字**。缺名字、类型为空字符串、类型未登记分别报不同的错：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE EXTERNAL RESOURCE 'analytics_res';
+-- ERROR: 58030
+CREATE EXTERNAL RESOURCE 's3' AS analytics_res;
+-- ERROR: 42804
+CREATE EXTERNAL RESOURCE '' AS empty_type_res;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  58030
+ERROR:  42804
+```
+
+- 第一条 `CREATE EXTERNAL RESOURCE 'analytics_res'` 没有 `AS` 名字：`42804`，错误消息提示 `EXTERNAL RESOURCE requires a name (AS <name>)`。没有名字的类型字面量被当成“类型”而不是名字，`AS` 不能省。
+- 第二条 `CREATE EXTERNAL RESOURCE 's3' AS analytics_res` 名字齐全，但 `s3` 没有登记为资源类型：`58030`（IO 类错误），消息里给 `unknown resource type "s3"`。
+- 第三条类型是空字符串：`42804`，消息提示 `a resource type is required`。空类型与缺名字同码。
+- 选项写在名字后面的括号里，如 `CREATE EXTERNAL RESOURCE 's3' AS r1 (FORMAT 'parquet')`：语法接受，选项原样传给创建函数；由于类型未登记，仍然在准备阶段返回 `58030`，不会先报选项错。
+- 当前版本没有任何已登记的资源类型，所以“类型存在”的分支走不到；`CREATE EXTERNAL RESOURCE` 的每条错误路径都停在类型校验上。
+
+## 5. 登记外部资源：REGISTER ... FROM
+
+`REGISTER EXTERNAL RESOURCE` 不按类型现场创建，而是从 `FROM` 的表达式取资源句柄映射。`FROM` 必须是能转成 `VARCHAR` 到 `VARCHAR` 映射的表达式；传入标量或空类型会分别在映射转换和类型校验上失败：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+REGISTER EXTERNAL RESOURCE 's3' AS reg_res FROM 1;
+-- ERROR: 42804
+REGISTER EXTERNAL RESOURCE '' AS reg_res FROM MAP {'a': 'b'};
+-- ERROR: 42804
+REGISTER EXTERNAL RESOURCE 's3' FROM MAP {'a': 'b'};
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  42804
+ERROR:  42804
+```
+
+- `REGISTER EXTERNAL RESOURCE 's3' AS reg_res FROM 1`：整数常量转不成句柄映射，错误在类型转换处抛出，SQLSTATE 是 `58030`，消息提示 `Unimplemented type for cast (INTEGER -> MAP(VARCHAR, VARCHAR))`。
+- `REGISTER EXTERNAL RESOURCE '' AS reg_res FROM MAP {'a': 'b'}`：映射本身合法，但类型为空字符串，`42804`。
+- `REGISTER EXTERNAL RESOURCE 's3' FROM MAP {'a': 'b'}`：类型与映射都合法，缺 `AS` 名字，`42804`；`AS` 名字不能省。
+- 把 `FROM` 写成合法的映射、类型写成已登记的类型才会走到登记阶段；当前版本没有已登记的类型，因此 `REGISTER` 的成功路径同样不可达。
+
+## 6. 引用未登记的资源：ATTACH TO、CONNECT TO 与 DESTROY
+
+`ATTACH TO EXTERNAL RESOURCE <名字>`、`CONNECT TO EXTERNAL RESOURCE <名字>` 与 `DESTROY EXTERNAL RESOURCE <名字>` 都要先按名字找到已登记的资源；名字不存在统一返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+ATTACH TO EXTERNAL RESOURCE analytics_box AS box;
+-- ERROR: 22P02
+CONNECT TO EXTERNAL RESOURCE analytics_box;
+-- ERROR: 22P02
+DESTROY EXTERNAL RESOURCE analytics_box;
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- 三条语句都只拿到名字、没有名字对应的资源：`22P02`，消息分别是 `no external resource named "analytics_box" is registered`（`ATTACH TO`）与 `external resource "analytics_box" is not registered`（`CONNECT TO` 与 `DESTROY`）。
+- `ATTACH TO EXTERNAL RESOURCE ... AS box` 的 `AS` 别名不会在失败后残留：出错后 `SHOW DATABASES` 里没有 `box`。
+- `CONNECT TO EXTERNAL RESOURCE` 在解析目标名时就会报 `22P02`，尚未进入“是否已有活动连接”的检查；当前会话本来也没有活动连接。
+- `ATTACH TO EXTERNAL RESOURCE 's3' AS box` 这种把类型字面量直接当目标的写法是语法错误 `42601`，不是 `22P02`；`CONNECT TO EXTERNAL RESOURCE 's3'` 同理。要按类型引用，用下一节的 `NEW TEMPORARY EXTERNAL RESOURCE`。
+
+## 7. 按类型临时创建：NEW TEMPORARY EXTERNAL RESOURCE
+
+`ATTACH TO` 与 `CONNECT TO` 还接受一种“现场创建”的目标：`NEW TEMPORARY EXTERNAL RESOURCE '类型'`。它不经过登记的名字，直接按类型创建；类型未登记时在建资源处失败：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE 's3' AS box;
+-- ERROR: 58030
+CONNECT TO NEW TEMPORARY EXTERNAL RESOURCE 's3';
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  58030
+```
+
+- `ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE 's3' AS box` 与 `CONNECT TO NEW TEMPORARY EXTERNAL RESOURCE 's3'` 都返回 `58030`，消息与 `CREATE EXTERNAL RESOURCE 's3'` 相同：`unknown resource type "s3"`。
+- 两条语句的差异只在 `AS <别名>`：`ATTACH TO` 需要别名，`CONNECT TO` 不需要；创建阶段的错误相同。
+- 当前版本没有可落的资源类型，`NEW TEMPORARY EXTERNAL RESOURCE` 与 `CREATE EXTERNAL RESOURCE` 走的是同一个创建函数，实测 SQLSTATE 一致。
+
+## 8. CONNECT 的四种目标形态
+
+`CONNECT` 的目标决定它检查哪条路径。无目标与 `LOCAL` 只保留语法，不进入执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+CONNECT;
+-- ERROR: 0A000
+CONNECT LOCAL;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+```
+
+- `CONNECT` 不带目标与 `CONNECT LOCAL` 都返回 `0A000`（未实现），不检查会话状态，也不改变当前 catalog。
+- 目标写成 catalog 名时，先按名字解析 catalog，再要求它声明连接能力；本地库、只读库与 `system` 都不声明，统一返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+CONNECT hyleon;
+-- ERROR: 22P02
+CONNECT hyleon_ro;
+-- ERROR: 22P02
+CONNECT system;
+-- ERROR: 22P02
+CONNECT analytics;
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `CONNECT hyleon`（当前默认库）、`CONNECT hyleon_ro`（只读 catalog）、`CONNECT system` 与 `CONNECT analytics`（当前会话正在用的库）都是 `22P02`：catalog 存在并能解析，但没有连接能力。
+- `CONNECT` 的 catalog 名解析与 `USE` 不是一回事：`USE analytics` 切换当前 catalog 并成功，`CONNECT analytics` 只检查连接能力并失败；失败后当前 catalog 仍是 `analytics`（见第 10 节）。
+- 目标写成一个位置字符串时，先把这个位置临时挂载，再检查挂载对象的连接能力；路径指向的目录不存在或不是数据库文件会先在挂载处失败：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+CONNECT '/tmp/hyleon-example/connect-target';
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+- `CONNECT '/tmp/hyleon-example/connect-target'` 在目标路径不存在时仍会创建一个 12 KiB 的本地数据库文件，然后因为新挂载的对象没有连接能力返回 `22P02`。**这个文件不会被清理**，留在目标路径上；重跑之前先删掉它，或换一个路径。
+- 位置指向已有目录或父目录不存在时，错在挂载这一步；带括号选项的 `CONNECT '<位置>' (<选项>)` 把选项交给挂载：这两种失败路径与只读选项的结果见第 11 节。
+- 字符串位置先被挂成**隐藏的临时 catalog**，失败时会被卸载；成功时才保留到 `DISCONNECT`，而当前版本没有能成功的连接。
+
+## 9. CONNECT 失败之后：状态与文件
+
+`CONNECT '<位置>'` 的失败分两层看：会话状态是否被改坏，和磁盘上剩下什么。先看会话：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW DATABASES;
+SELECT current_database() AS db;
+```
+
+```text
+SET
+   name    | state |             location
+-----------+-------+-----------------------------------
+ analytics | live  | /tmp/hyleon-example/analytics
+ hyleon    | live  | /tmp/hyleon-example/local/lake
+ hyleon_ro | live  | /tmp/hyleon-example/local/lake-ro
+ system    | live  |
+(4 rows)
+
+    db
+-----------
+ analytics
+(1 row)
+```
+
+- 失败后 `SHOW DATABASES` 里仍是这四个 catalog，没有多出临时 catalog；`current_database()` 仍是 `analytics`。
+- 再看磁盘：如果 `CONNECT` 的路径原本不存在，文件会留在原地。用一条 shell 命令确认：
+
+```bash
+test -f /tmp/hyleon-example/connect-target && echo created || echo missing
+```
+
+```text
+created
+```
+
+- `test -f ...` 对刚跑完上一节的实例返回 `created`；这个文件是 `CONNECT` 新建的本地数据库文件，删除用 `rm -f /tmp/hyleon-example/connect-target`。
+- 文件里没有对象，也不与任何 catalog 关联；`SHOW DATABASES` 与 `pg_database` 都看不到它。
+- 重跑本页时先删掉这个文件再执行本节，否则 `CONNECT` 会直接打开这个已存在的文件，仍返回 `22P02`，但“新建文件”那一步不再发生。
+
+## 10. DISCONNECT
+
+当前版本没有活动连接，`DISCONNECT` 必然返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+DISCONNECT;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+- `DISCONNECT` 的检查只有一条：会话当前有没有活动连接。没有时 `22P02`，消息是 `DISCONNECT: no active CONNECT`；它不去看 catalog，也不会因为当前不在默认库里就拒绝。
+- 失败的 `CONNECT` 之后再执行 `DISCONNECT` 仍是 `22P02`：连接根本没建立，也就没有可断开的对象。
+- 每一条 `DISCONNECT` 都单独判定会话状态；没有活动连接时重复执行，每次都各报一次 `22P02`。
+
+## 11. CONNECT 的其它失败路径：目录与只读
+
+位置是一个已存在的目录、或父目录不存在时，错误发生在挂载这一步，分别返回 `58030` 与 `58P01`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+CONNECT '/tmp/hyleon-example/analytics';
+-- ERROR: 58P01
+CONNECT '/tmp/hyleon-example/no-such-dir/target';
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  58P01
+```
+
+- `CONNECT '/tmp/hyleon-example/analytics'` 指向一个目录：`58030`，消息是 `Could not read from file ...: Is a directory`。位置必须先是一个数据库文件。
+- `CONNECT '/tmp/hyleon-example/no-such-dir/target'` 的父目录不存在：`58P01`（文件不存在），不会替你创建目录。
+- 带括号选项的 `CONNECT '<位置>' (READ_ONLY)` 把选项交给这次挂载：对已存在的文件是 `22P02`，因为它仍要检查连接能力；对不存在的路径则是 `25006`，因为只读方式打不开不存在的库：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+CONNECT '/tmp/hyleon-example/connect-target' (READ_ONLY);
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+- `CONNECT '<位置>' (READ_ONLY)` 对刚创建过的 `/tmp/hyleon-example/connect-target` 返回 `22P02`；同一写法换成不存在的路径返回 `25006`。
+- 语法里没有 `AS` 别名：`CONNECT '<位置>' AS nope` 是 `42601`。
+- 字符串位置先被挂成**隐藏的临时 catalog**，失败时会被卸载；成功时才保留到 `DISCONNECT`，而当前版本没有能成功的连接。
+
+## 12. 失败之后 USE 仍然可用
+
+错误不会把会话卡死。下面在一个会话里按顺序执行：失败的 `CONNECT`、`USE` 切库、`USE` 切回：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+CONNECT hyleon;
+USE hyleon;
+SELECT current_database() AS db;
+USE analytics;
+SELECT current_database() AS db;
+```
+
+```text
+SET
+ERROR:  22P02
+SET
+   db
+--------
+ hyleon
+(1 row)
+
+SET
+    db
+-----------
+ analytics
+(1 row)
+```
+
+- `CONNECT hyleon` 返回 `22P02` 后，同一会话里的 `USE hyleon` 仍返回 `SET` 并让 `current_database()` 变成 `hyleon`；再 `USE analytics` 切回，读到的又是 `analytics`。
+- 这几种错误都是普通语句错误，不进入失败事务状态（它们本身不在显式事务里），后续语句照常执行。
+- 当前会话的状态只有 `current_database()` 这一处会随 `USE` 变化；`CONNECT` 的失败不写入任何会显示的连接状态。
+- 需要“换一个库干活”时用 `USE <catalog 名>`；`USE` 成功返回 `SET` 并改变 `current_database()`，`CONNECT` 只检查连接能力，成功与否都不改变 `USE` 的结果。
+
+## 13. 与 ATTACH、DETACH 的关系
+
+`ATTACH`、`ATTACH TO EXTERNAL RESOURCE` 与 `CONNECT` 都会产出“按名字访问的对象”，但三者的产物与生命周期不同：
+
+| 动作 | 产出 | 怎么撤销 | 写进 `SHOW DATABASES` 吗 |
+| --- | --- | --- | --- |
+| `ATTACH '<目录>' AS <别名> (TYPE LANCE)` | 挂载：按 `<别名>.<schema>.<table>` 查询 | `DETACH <别名>` | 是 |
+| `ATTACH TO EXTERNAL RESOURCE <名字> AS <别名>` | 把已登记的外部资源挂成 catalog | `DETACH <别名>` | 成功时是（当前版本不可达） |
+| `CONNECT <catalog 名>` | 当前会话的连接，不新建 catalog | `DISCONNECT` | 否，只是连接状态 |
+| `CONNECT '<位置>'` | 隐藏的临时 catalog 加一次连接 | `DISCONNECT`（先卸载临时 catalog） | 否，隐藏 |
+| `USE <catalog 名>` | 当前会话的默认 catalog | 再 `USE` 别的名字 | 否，切换默认值 |
+
+- 为什么 `CONNECT` 连不上挂载：`ATTACH` 出来的数据集目录和本地库都不声明连接能力，`CONNECT lake` 与 `CONNECT analytics` 一样返回 `22P02`。需要按名字查询挂载内容时用限定名或 `USE <别名>`，不用 `CONNECT`。
+- `ATTACH` 与 `DETACH` 的完整用法见 [ATTACH](/sql-language/other-statements/attach/) 与 [DETACH](/sql-language/other-statements/detach/)；`USE` 见 [USE](/sql-language/other-statements/use/)。
+- `ATTACH TO EXTERNAL RESOURCE <未登记名字>` 是 `22P02`：既不会建挂载，也不会在 `SHOW DATABASES` 里留下条目；错误之后的 `SHOW DATABASES` 与错误之前一致。
+
+## 14. 错误与 SQLSTATE 速查
+
+| 场景 | 语句 | SQLSTATE | 消息要点 |
+| --- | --- | --- | --- |
+| 创建时缺 `AS` 名字 | `CREATE EXTERNAL RESOURCE '类型'` | `42804` | `EXTERNAL RESOURCE requires a name (AS <name>)` |
+| 创建时类型为空 | `CREATE EXTERNAL RESOURCE '' AS 名字` | `42804` | `a resource type is required` |
+| 类型未登记 | `CREATE EXTERNAL RESOURCE 's3' AS 名字` | `58030` | `unknown resource type "s3"` |
+| 登记时 `FROM` 不是映射 | `REGISTER EXTERNAL RESOURCE 's3' AS r FROM 1` | `58030` | `Unimplemented type for cast (INTEGER -> MAP(...))` |
+| 登记时缺 `AS` 名字 | `REGISTER EXTERNAL RESOURCE 's3' FROM MAP {'a': 'b'}` | `42804` | 名字必填 |
+| 资源名字未登记 | `ATTACH TO` / `CONNECT TO` / `DESTROY` `EXTERNAL RESOURCE 名字` | `22P02` | `no external resource named ... is registered` |
+| 临时资源的类型未登记 | `ATTACH TO` / `CONNECT TO` `NEW TEMPORARY EXTERNAL RESOURCE 's3'` | `58030` | `unknown resource type "s3"` |
+| 把类型字面量直接当目标 | `ATTACH TO EXTERNAL RESOURCE 's3' AS x` | `42601` | 解析阶段报语法错误 |
+| 无目标的连接 | `CONNECT` | `0A000` | `CONNECT with no target is not yet implemented` |
+| 本地连接 | `CONNECT LOCAL` | `0A000` | 未实现 |
+| 目标 catalog 不支持连接 | `CONNECT <catalog 名>` | `22P02` | `the attached database does not support CONNECT` |
+| 位置是目录 | `CONNECT '/tmp/hyleon-example/analytics'` | `58030` | `Could not read from file ...: Is a directory` |
+| 位置的父目录不存在 | `CONNECT '/tmp/hyleon-example/no-such-dir/target'` | `58P01` | 文件不存在 |
+| 位置已有文件或新路径 | `CONNECT '/tmp/hyleon-example/connect-target'` | `22P02` | 挂载成功但没有连接能力 |
+| 只读方式打不开不存在的库 | `CONNECT '<新路径>' (READ_ONLY)` | `25006` | `Cannot open database ... in read-only mode` |
+| 字符串位置后接 `AS` | `CONNECT '<位置>' AS nope` | `42601` | 语法错误 |
+| 没有活动连接时断开 | `DISCONNECT` | `22P02` | `DISCONNECT: no active CONNECT` |
+
+- 同一类错误的消息文本可能随版本调整，写脚本时按 SQLSTATE 分类；本页的错误行只保留 SQLSTATE。
+- 这张表里没有成功路径：当前版本没有任何已登记的资源类型，也没有声明连接能力的 catalog。
+
+## 15. 清理与重跑
+
+最后把本页建的对象删掉，回到起始状态：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `DROP DATABASE` 与 `PURGE DATABASE` 各返回一行 `ok` 结果集；顺序是先 `DROP` 再 `PURGE`。
+- 离开的是 `analytics` 的元数据登记与位置目录；本页 `CONNECT` 新建的文件 `/tmp/hyleon-example/connect-target` 不属于它，要单独 `rm -f` 删掉。
+- 重跑整页时先确保 `/tmp/hyleon-example/analytics` 不在被占用的状态，并删掉 `/tmp/hyleon-example/connect-target`；第 2 节的准备块会把库和表重新建好。
+
+## 16. 限制与相关
+
+- 当前版本没有登记任何外部资源类型，也没有声明连接能力的 catalog；本页列出的 `CREATE`、`REGISTER`、`ATTACH TO`、`CONNECT`、`CONNECT TO` 的成功路径都不可达。
+- `SHOW ALL EXTERNAL RESOURCES` 与 `SHOW EXTERNAL RESOURCES` 返回同一份资源清单，不是 `SHOW ALL` 的设置列表；`SHOW ALL` 本身的输出是三列设置列表。
+- `CONNECT '<位置>'` 会为目标路径新建一个本地数据库文件，失败后不清理；脚本里不要指向已有的重要文件路径，重跑前先删除。
+- `DISCONNECT` 只在有活动连接时才成功；当前版本没有成功建立的连接，所以它总是 `22P02`。
+- 语句语法与逐条示例：[CONNECT](/sql-language/other-statements/connect/)、[DISCONNECT](/sql-language/other-statements/disconnect/)、[EXTERNAL RESOURCE](/sql-language/other-statements/external-resource/)。
+- 相关指南：[对象存储完整指南](/sql-language/guides/object-storage/)、[远端 catalog 与对象存储数据库完整指南](/sql-language/guides/remote-catalogs/)、[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+- 语法图与 EBNF：[语法](/sql-language/syntax-conventions/)；SQLSTATE 全表：[错误码](/appendixes/errors/)。
+
+## 17. 核对清单
+
+- 读 `SHOW EXTERNAL RESOURCES` 的输出，确认列是 8 列、末行 `(0 rows)`；`SHOW ALL EXTERNAL RESOURCES` 输出相同。
+- 每条 `-- ERROR:` 标记与 SQL 语句的关系逐条核对：`CREATE` 三条各标 `42804`、`58030`、`42804`，`REGISTER` 三条各标 `58030`、`42804`、`42804`，`ATTACH TO` / `CONNECT TO` / `DESTROY` 三条各标 `22P02`。
+- `CONNECT` 的 4 个 catalog 名各自返回 `22P02`；无目标与 `LOCAL` 返回 `0A000`。
+- 跑完 `CONNECT '<位置>'` 后确认目标路径出现文件；清理时把它删掉。
+- `USE` 在本页的失败之后仍返回 `SET`；`DISCONNECT` 总是 `22P02`。
+- 重跑前删掉 `/tmp/hyleon-example/connect-target`，并确认上一轮的 `analytics` 已 `DROP`、`PURGE`。

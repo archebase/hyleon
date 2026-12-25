@@ -1,0 +1,748 @@
+---
+title: 客户端接入
+description: 快速开始：选择客户端、完成握手、管理会话状态、处理事务与错误、取消语句并做健康检查。
+sidebar:
+  order: 48
+---
+
+## 本章范围
+
+完成[准备与连接](/tutorial/getting-started/)后，用本页练习客户端接入：驱动握手、最小验证、会话状态复位、预处理语句、事务、错误处理与重试、取消、健康检查与安全核对。每条能力都给出可在同一连接上按顺序执行的实测示例。完整细节见[驱动](/clients/drivers/)、[连接池](/clients/connection-pooling/)与[错误处理](/clients/error-handling/)。本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；版本号与未列出的部署相关值随实例变化。
+
+## 1. 客户端选择
+
+| 客户端 | 适合 | 入口 |
+| --- | --- | --- |
+| psql | 交互查询、脚本、排查 | [psql](/clients/psql/) |
+| PostgreSQL 驱动 | 应用连接、事务与批量写入 | [驱动](/clients/drivers/) |
+| Python SDK | 应用集成与库包命令行 | [SDK 与命令行](/clients/sdk-cli/) |
+| 批量导入工具 | CSV 导入导出与数据集写出 | [COPY 与批量导入](/clients/copy-bulk-load/) |
+
+- Hyleon 使用标准 PostgreSQL 连接协议，标准驱动可直接连接。
+- 连接参数与 PostgreSQL 一致：主机、端口、用户、数据库；不写 `dbname` 时使用默认 catalog。
+- 驱动按 PostgreSQL 启动流程握手，不需要额外客户端库或插件。
+- 本页所有示例都通过 `psql -X -P pager=off` 连接 `analytics`，输出形态与[结果输出格式](/appendixes/output-format/)一致。
+
+## 2. 接入握手
+
+1. 启动参数只带标准字段（用户、库、`application_name`），不要塞自定义键。
+2. 认证方式与部署配置一致；连接串里只写标准连接参数。
+3. 收到参数状态消息后，用上报的版本与时区，不要硬编码。
+4. 第一条查询前检查就绪状态，确认会话处于空闲。
+
+认证方式有 `trust`、`password`、`md5` 与 `scram-sha-256`；凭据不要写进日志。服务端默认报告 `server_version` 16.0，会话时区默认 `UTC`。握手后服务端通过参数状态消息上报的常用参数可以直接读出来，用来确认连接确实按预期建立：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW server_version;
+SHOW timezone;
+SHOW client_encoding;
+SHOW standard_conforming_strings;
+SHOW application_name;
+```
+
+```text
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+ client_encoding
+-----------------
+ UTF8
+(1 row)
+
+ standard_conforming_strings
+-----------------------------
+ on
+(1 row)
+
+ application_name
+------------------
+ psql
+(1 row)
+```
+
+- `application_name` 的默认值来自客户端握手时上报的名称（psql 为 `psql`）；驱动应设置成便于在服务端日志里识别的值。
+- `server_version` 与 `version()` 的报告口径不同：前者是兼容版本号，后者带版本标识；见第 3 节实测。
+- `client_encoding` 只接受 `UTF8`；`standard_conforming_strings` 只接受 `on`，改别的值按第 5 节“会话参数与复位”处理。
+
+## 3. 最小验证
+
+创建 `analytics` 库、准备一张三行示例表，再用一条连接依次执行握手、会话与版本查询：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SELECT 1 AS ok;
+SELECT current_database(), current_schema();
+SELECT version();
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ ok
+----
+  1
+(1 row)
+
+ current_database() | current_schema()
+--------------------+------------------
+ analytics          | public
+(1 row)
+
+                "version"()
+-------------------------------------------
+ PostgreSQL 16.0 (Hyleon v0.1.0-8593407a3b)
+(1 row)
+```
+
+本页后续示例共用 `analytics.public.events`，在 `analytics` 库里准备三行数据：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4), (3, 'login', 0.7);
+SELECT id, kind, score FROM public.events ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  kind  | score
+----+--------+-------
+  1 | login  |   0.9
+  2 | logout |   0.4
+  3 | login  |   0.7
+(3 rows)
+```
+
+- 驱动接入后先跑这组查询，确认握手、当前库与模式、版本上报符合预期。
+- `version()` 文本随版本调整；判断兼容性时读取 `server_version` 参数。
+- `CREATE DATABASE` 返回服务端真实的 `ok` 结果集（`ok`、`----`、`(0 rows)`），不是命令标签；`USE` 打印 `SET`。
+- 出错按 SQLSTATE 分支，不解析消息文本。
+
+## 4. 连接参数与优先级
+
+| 参数 | 说明 |
+| --- | --- |
+| `host`、`port` | 服务地址与端口；默认端口 5432 |
+| `user` | 账号，由部署 `[auth]` 配置 |
+| `database` / `dbname` | 会话默认 catalog；省略时用默认 catalog |
+| `password` | 认证方式为 `password`、`md5` 或 `scram-sha-256` 时需要 |
+| `application_name` | 可选，便于识别会话 |
+| `connect_timeout` | 可选，连接超时 |
+| `options` | 改部署级设置返回 `55P02` |
+| `PGHOST`/`PGPORT`/`PGUSER`/`PGDATABASE` | 环境变量，优先级低于命令行与连接串 |
+
+- 自动化脚本固定加 `-X -P pager=off`：不读用户的 `psqlrc`，输出不经过分页器，文本块才与实测一致。
+- 连接超时由客户端或部署配置控制；服务端没有单条语句超时运行期参数（见第 10 节“取消与超时”）。
+- `options` 只用于标准启动参数，不要借它下发自定义设置；部署级设置不可在会话里修改，见[配置参考](/administration/configuration/)。
+
+## 5. 会话参数与复位（实测）
+
+池化连接按会话复用；归还前不复位，下一个请求就会继承时区、`application_name` 或 `search_path`。先在 `analytics` 里改两个会话参数并读回，再执行 `RESET ALL`：两个参数都回到启动值：
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Shanghai';
+SET application_name = 'pool-example';
+SELECT current_setting('timezone') AS tz, current_setting('application_name') AS app_name;
+RESET ALL;
+SELECT current_setting('timezone') AS tz, current_setting('application_name') AS app_name;
+```
+
+```text
+SET
+SET
+      tz       |   app_name
+---------------+--------------
+ Asia/Shanghai | pool-example
+(1 row)
+
+RESET
+ tz  | app_name
+-----+----------
+ UTC | psql
+(1 row)
+```
+
+改会话参数后执行 `DISCARD ALL`：`timezone` 与 `application_name` 回到默认值；`USE` 切换过的当前 catalog 与随之变化的 `search_path` 不在参数复位范围内，仍是 `analytics`：
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Shanghai';
+SET application_name = 'pool-example';
+SHOW timezone;
+SHOW application_name;
+DISCARD ALL;
+SHOW timezone;
+SHOW application_name;
+SELECT current_database() AS db, current_setting('search_path') AS search_path;
+```
+
+```text
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+ application_name
+------------------
+ pool-example
+(1 row)
+
+DISCARD ALL
+ timezone
+----------
+ UTC
+(1 row)
+
+ application_name
+------------------
+ psql
+(1 row)
+
+    db     |   search_path
+-----------+------------------
+ analytics | analytics.public
+(1 row)
+```
+
+- `RESET <参数>` 把该参数恢复为默认值，`DISCARD ALL` 复位协议层的会话设置并清掉扩展查询协议里准备好的语句与 portal；`RESET ALL` 只复位协议层的会话设置（`TimeZone`、`application_name` 等），引擎设置（如 `enable_progress_bar`、`search_path`）要逐个 `RESET <名>`，见 [SQL 设置完整指南](/sql-language/guides/sql-settings/)。
+- `DISCARD ALL` 与 `RESET ALL` 都复位参数，但都不复位 `USE` 切换的当前 catalog 与由它派生的 `search_path`（实测 `USE analytics` 后两者仍为 `analytics` / `analytics.public`）；连接池归还前要显式 `USE <默认 catalog>`，否则下一个请求仍落在上一个请求的库上。
+- `DISCARD ALL` 只在空闲状态可用；显式事务里执行返回 `25001`，`DISCARD` 的其他变体（如 `DISCARD TEMP`）返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 25001
+DISCARD ALL;
+ROLLBACK;
+-- ERROR: 42601
+DISCARD TEMP;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25001
+ROLLBACK
+ERROR:  42601
+```
+
+`search_path` 在 `USE` 之后由当前 catalog 派生，`SET search_path` 不会改掉它；`RESET search_path` 会把值清空：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW search_path;
+SET search_path = public;
+SHOW search_path;
+RESET search_path;
+SHOW search_path;
+```
+
+```text
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+RESET
+ search_path
+-------------
+
+(1 row)
+```
+
+- 复位顺序：先回滚未提交事务，再 `DISCARD ALL`，再 `USE <默认 catalog>`；三步缺一不可，其中任何一步失败都不应把连接放回池。
+- `DISCARD ALL` 返回命令标签 `DISCARD ALL`（不是 `SET`）；判定复位成功看回到默认值，而不是看标签。
+- 池化环境里不要依赖“下一个请求会自己设置”，复位要显式。
+
+## 6. 预处理语句（实测）
+
+`PREPARE` 把语句登记到当前会话，`EXECUTE` 执行并绑定参数，`DEALLOCATE` 删除登记。`PREPARE` 返回 `Success` 结果集，`DEALLOCATE <名>` 的命令标签是 `DROP <大写名>`。下面先准备一条按 `kind` 取行的语句，执行两次参数值，再读 `pg_prepared_statements` 核对登记项，最后释放；释放后再 `EXECUTE` 返回 `26000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PREPARE events_by_kind AS SELECT id, kind FROM public.events WHERE kind = $1 ORDER BY id;
+EXECUTE events_by_kind('login');
+EXECUTE events_by_kind('logout');
+SELECT name, parameter_types FROM pg_catalog.pg_prepared_statements WHERE name = 'events_by_kind';
+DEALLOCATE events_by_kind;
+-- ERROR: 26000
+EXECUTE events_by_kind('login');
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+  3 | login
+(2 rows)
+
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+      name      | parameter_types
+----------------+-----------------
+ events_by_kind | {UNKNOWN}
+(1 row)
+
+DROP EVENTS_BY_KIND
+ERROR:  26000
+```
+
+- 参数用 `$1`、`$2` 占位，按位置传入；类型在表达式里转换，如 `$1::BIGINT`。没声明类型的参数在 `parameter_types` 里显示为 `{UNKNOWN}`。
+- 带显式类型清单的 `PREPARE name (type, ...)` 未实现，返回 `0A000`；类型写在查询表达式里。
+- 同名再 `PREPARE` 会直接覆盖定义，不报错；`DEALLOCATE ALL` 在当前版本返回 `42601`，要逐条按名释放。
+- 预处理语句是会话对象：只在当前连接有效，连接池换了连接要重新准备。
+- `DISCARD ALL` 不复位预处理语句：清除会话参数后同一连接上仍可 `EXECUTE`；换到新连接才返回 `26000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PREPARE pool_stmt AS SELECT count(*) AS n FROM public.events;
+EXECUTE pool_stmt;
+DISCARD ALL;
+EXECUTE pool_stmt;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ n
+---
+ 3
+(1 row)
+
+DISCARD ALL
+ n
+---
+ 3
+(1 row)
+```
+
+- 连接池按会话缓存预处理语句时，换连接要重建；`DISCARD ALL` 不能当作“清空语句缓存”。
+- 扩展查询协议（驱动自动 prepare）里的同名冲突、参数个数不符按协议错误 `08P01` 处理，与 SQL 层 `PREPARE` 的 `26000` 不同，见[连接与协议](/clients/wire-protocol/)与[错误处理](/clients/error-handling/)。
+
+## 7. 事务行为（实测）
+
+默认自动提交：单条语句执行完即生效。`BEGIN` 进入显式事务，`COMMIT` 或 `ROLLBACK` 退出；`START TRANSACTION`、`END`、`ABORT` 与它们等价，命令标签仍分别打印 `BEGIN`、`COMMIT`、`ROLLBACK`。
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+-- ERROR: 25P02
+SELECT 1 AS after_error;
+ROLLBACK;
+BEGIN;
+CREATE TABLE public.tx_demo (id BIGINT);
+ROLLBACK;
+BEGIN;
+-- ERROR: 42601
+SAVEPOINT s1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+BEGIN
+CREATE TABLE
+ROLLBACK
+BEGIN
+ERROR:  42601
+ROLLBACK
+```
+
+- 事务失败后继续执行返回 `25P02`，必须先 `ROLLBACK`；`ROLLBACK` 之后连接恢复可用。
+- 表 DDL 随事务提交或回滚：`BEGIN` 里的 `CREATE TABLE` 打印 `CREATE TABLE` 标签并随 `ROLLBACK` 撤销，不留下对象。
+- 数据库级 DDL（建库、`DROP DATABASE`、`RESTORE`、`PURGE` 等）与维护语句必须在自动提交下执行；显式事务里执行报 `0A000`；表、schema、索引与列 DDL 随事务提交或回滚。`SAVEPOINT` 与 `ROLLBACK TO SAVEPOINT` 是语法错误 `42601`，也不支持 `BEGIN ISOLATION LEVEL ...`，同样返回 `42601`；需要多步补偿时放在事务外按步骤处理。
+- 没有活动事务时 `COMMIT` / `ROLLBACK` 只给 `25P01` 警告并打印命令标签；已有活动事务时再 `BEGIN` 给 `25001` 警告，当前事务继续：
+
+```sql
+\set VERBOSITY sqlstate
+-- WARNING: 25P01
+COMMIT;
+-- WARNING: 25P01
+ROLLBACK;
+BEGIN;
+-- WARNING: 25001
+BEGIN;
+ROLLBACK;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+BEGIN
+WARNING:  25001
+BEGIN
+ROLLBACK
+```
+
+事务内写入在提交前对其他会话不可见；写它的会话在事务内能查到自己未提交的行（这里表里原本有 3 行，事务内插入第 4 行后查询返回 4）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (99, 'in-txn', 0.1);
+SELECT count(*) AS visible_in_txn FROM public.events;
+ROLLBACK;
+SELECT count(*) AS visible_after FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ visible_in_txn
+----------------
+              4
+(1 row)
+
+ROLLBACK
+ visible_after
+---------------
+             3
+(1 row)
+```
+
+- 事务内的查询看到刚插入的第 4 行；`ROLLBACK` 后回到 3 行。把 `ROLLBACK` 换成 `COMMIT` 后，其他会话的下一次查询也看到第 4 行；写冲突与多会话可见性见[并发与可见性](/tutorial/concurrency-and-sessions/)与[事务与写入语义](/sql-language/guides/transactions/)。
+- 长事务会延长版本保留窗口；批量写入按批提交。
+- 写入冲突报 `40001`，重试要重放整个事务。
+
+`BEGIN READ ONLY` 声明只读事务：读照常，写入返回 `25006`；写入失败后事务按失败处理，要继续使用连接前先 `ROLLBACK`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+SELECT count(*) AS visible_ro FROM public.events;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (99, 'blocked', 0.1);
+ROLLBACK;
+SELECT count(*) AS visible_after FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ visible_ro
+------------
+          3
+(1 row)
+
+ERROR:  25006
+ROLLBACK
+ visible_after
+---------------
+             3
+(1 row)
+```
+
+- 连接层还有会话级的只读开关 `default_transaction_read_only`（`SHOW ALL` 可读，默认 `off`），适合只读账号或只读副本上的客户端；写入被拒绝后连接仍可继续查询，显式事务被标成失败后要先 `ROLLBACK`。
+- `START TRANSACTION ... READ ONLY` 与 `BEGIN READ ONLY` 等价。
+
+## 8. 类型映射与显示
+
+驱动从结果描述里拿到的类型与 `DESCRIBE`、system catalog 显示的类型不一定相同；按类型映射表核对，必要时显式转换。常用的文本显示形态可以直接从查询里看到：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT id, kind, score FROM public.events ORDER BY id LIMIT 2;
+SELECT '{"kind":"login","n":1}'::JSONB AS payload;
+SELECT ARRAY[1, 2, 3] AS ids;
+SELECT true AS flag, false AS other;
+SELECT TIMESTAMP '2026-01-02 03:04:05' AS ts;
+SELECT DATE '2026-01-02' AS d;
+```
+
+```text
+SET
+ id |  kind  | score
+----+--------+-------
+  1 | login  |   0.9
+  2 | logout |   0.4
+(2 rows)
+
+        payload
+------------------------
+ {"kind":"login","n":1}
+(1 row)
+
+   ids
+---------
+ {1,2,3}
+(1 row)
+
+ flag | other
+------+-------
+ t    | f
+(1 row)
+
+         ts
+---------------------
+ 2026-01-02 03:04:05
+(1 row)
+
+     d
+------------
+ 2026-01-02
+(1 row)
+```
+
+- 向量列必须是定长数组，如 `FLOAT[4]`；变长数组不能检索。
+- 客户端读取无符号整数时按位宽处理；system catalog 显示更宽有符号类型（如 `UBIGINT` 显示为 `numeric`）。
+- JSON 列在 system catalog 显示 `jsonb`，读回文本保持原语义，键序不变。
+- 布尔在 psql 默认显示为 `t` / `f`；时间与时区：写入显式带时区，读取按业务时区换算；`DateStyle` 当前只支持 `ISO` 与 `ISO, MDY`。
+- 完整映射表与转换规则见[数据类型](/sql-language/data-types/)与[类型转换](/tutorial/casts/)。
+
+## 9. 错误处理与重试（实测）
+
+错误按类别分支处理；页面只固定 SQLSTATE，不固定消息文本。下面先看同一连接连续遇到错误后的可用性，再按类别对照动作：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42703
+SELECT missing_column FROM public.events;
+-- ERROR: 42883
+SELECT missing_function(1);
+-- ERROR: 22P02
+SELECT 'abc'::BIGINT AS n;
+-- ERROR: 0A000
+SET standard_conforming_strings = off;
+-- ERROR: 42601
+SET TIME ZONE = 'Not/AZone';
+SELECT 1 AS still_usable;
+```
+
+```text
+SET
+ERROR:  42703
+ERROR:  42883
+ERROR:  22P02
+ERROR:  0A000
+ERROR:  42601
+ still_usable
+--------------
+            1
+(1 row)
+```
+
+- 自动提交下每条语句互不影响：报错只结束当条语句，连接继续可用；只有显式事务里的失败会把整个事务标成 `25P02`。
+- 失败事务里第一条错误之后的所有语句（包括 `COMMIT`）都返回 `25P02`，直到 `ROLLBACK`；`SELECT 1` 这类只读语句也不例外：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+-- ERROR: 25P02
+SELECT 1 AS in_failed_txn;
+COMMIT;
+SELECT 1 AS after_rollback;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ after_rollback
+----------------
+              1
+(1 row)
+```
+
+| 类别 | 例子 | 处理 |
+| --- | --- | --- |
+| 连接失败 | `08006`、`08P01` | 丢弃连接并重建，重新执行会话初始化 |
+| 认证失败 | `28000`、`28P01` | 不重试，核对凭据与认证方式 |
+| 对象不存在 | `42P01`、`42703`、`42883`、`3D000` | 不重试，检查对象、`search_path` 与 catalog |
+| 事务状态 | `25P02`、`25006`、`25001` | 回滚或切换可写实例，不重试原语句 |
+| 并发冲突 | `40001` | 回滚后整体重试事务 |
+| 语句取消 | `57014` | 连接仍可用，按幂等性决定是否重试 |
+| 参数与设置 | `22P02`、`22023`、`42704`、`55P02`、`0A000` | 修正参数或改部署配置，不重试 |
+| 资源上限 | `53300`、`53200` | 缩小连接池或降低并发 |
+
+- 按 SQLSTATE 分支，不匹配消息文本；业务错误不要误判为断线并重连。
+- 重试要有上限与退避，只重试幂等操作或整个事务；显式事务里的错误先回滚，不要只重试失败的那一条。
+- 结构化日志记录 SQLSTATE、时间、对象与版本，不记录凭据。
+- 更细的分类与反模式见[错误处理](/clients/error-handling/)与[错误码](/appendixes/errors/)。
+
+## 10. 取消与超时（实测）
+
+服务端没有语句超时的运行期参数，超时由客户端驱动；中断长语句由客户端发取消请求（psql 交互式 Ctrl-C，或驱动 cancel 接口）。被取消的语句返回 `57014`，连接仍可用：
+
+```text
+SET
+Cancel request sent
+ERROR:  57014
+```
+
+- 取消只影响当前语句；之后查询可继续，但只在语句幂等时重试。上例在 `analytics` 里对 `SELECT pg_sleep(5)` 发送 SIGINT 后捕获；`Cancel request sent` 是 psql 在取消请求发出时打印的，脚本里可以忽略。
+- 监控类函数整个查询取消，不返回部分结果。
+- 超时分层设置：取连接超时应小于请求总超时，客户端语句超时与取消应小于业务允许最长等待。
+- 服务端对未知或不可改的设置只报错不生效：`statement_timeout` 在本版本不是运行期参数，`RESET` 返回 `42704`；`client_encoding` 改成非 UTF8 返回 `0A000`；`server_version` 由部署配置持有，`SET` 返回 `55P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42704
+RESET statement_timeout;
+-- ERROR: 0A000
+SET client_encoding TO 'LATIN1';
+-- ERROR: 0A000
+SET DateStyle TO 'SQL';
+-- ERROR: 55P02
+SET server_version = '17.0';
+SELECT current_setting('client_encoding') AS enc,
+       current_setting('DateStyle') AS dstyle,
+       current_setting('server_version') AS ver;
+```
+
+```text
+SET
+ERROR:  42704
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  55P02
+ enc  |  dstyle  | ver
+------+----------+------
+ UTF8 | ISO, MDY | 16.0
+(1 row)
+```
+
+- 会话编码只接受 `UTF8`；日期风格只接受 `ISO` 与 `ISO, MDY`；`standard_conforming_strings` 只接受 `on`；非法值报 `0A000`；设置失败后原值不变。
+- 这些限制在服务端启动后固定，客户端不要试图改写；需要不同格式时在查询里用 `to_char` 等函数转换。
+
+## 11. 批量导入与数据集
+
+- `COPY ... FROM` 服务端路径与客户端无关；客户端文件用 `STDIN` 或 psql 的 `\copy`。
+- 需要固定顺序时写 `ORDER BY`；导出格式与选项按文件类型核对。
+- 写出对象存储数据集用 `COPY ... TO <path> (FORMAT lance, mode ...)`；路径前缀换成对象存储地址。
+- 批量写入按批提交，单批失败只重试该批；导入后 `ANALYZE TABLE` 刷新统计。
+- 见[导入与导出](/tutorial/import-and-export/)与[使用对象存储](/tutorial/object-storage/)。
+
+## 12. 健康检查
+
+| 检查 | 做法 |
+| --- | --- |
+| 取连接时 | 执行轻量查询，失败则丢弃并重建 |
+| 空闲连接 | 定期探活，失败即关闭 |
+| 连续失败 | 熔断并退避，避免重连风暴 |
+| 服务端探针 | 与部署探针配合，区分实例问题与网络问题 |
+
+- 最小的就绪检查就是第 3 节的 `SELECT 1`、`current_database()` 与 `server_version`。
+- 断线后丢弃连接，重建后重跑会话初始化（参数、时区、默认库）。
+- 重连后不要复用旧连接上的 prepared statement 与临时对象。
+- 重连次数有限并退避；连续失败时告警而不是无限重试。
+- 空闲超时后关闭并重建，避免长期空闲连接被中间设备断开。
+
+## 13. 安全核对
+
+- 凭据由受管配置或密钥管理提供，不写入 SQL 或仓库。
+- 不在日志、脚本与 issue 中记录口令或完整连接串。
+- 共享环境不使用 `trust` 认证。
+- 只读账号与可写账号分开使用，只读请求走独立池；只读会话可叠加会话级只读开关（见会话参数清单）。
+- 失败日志只记录 SQLSTATE、时间、对象与版本。
+
+## 14. 驱动接入检查清单
+
+- 握手只带标准参数，认证方式与部署一致；`application_name` 能识别业务。
+- 最小验证返回预期库、schema 与 `server_version`。
+- 池上限低于 `max_connections`，超时与复位策略显式配置。
+- 归还连接前按“回滚 → `DISCARD ALL` → `USE <默认库>`”复位，并知道 `DISCARD ALL` 不复位当前 catalog 与预处理语句。
+- 事务失败先回滚；DDL 放自动提交；不依赖 `SAVEPOINT`。
+- 错误分支按 SQLSTATE；重试只针对幂等操作或整事务。
+- 批量导入按批提交，客户端文件用 `\copy` 或 `STDIN`。
+- 取消返回 `57014` 且连接可用；服务端没有语句超时参数，超时由客户端设置。
+- 健康检查与重连退避已实现。
+- 日志不含凭据。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 15. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 标准 PostgreSQL 驱动能连吗 | 能；使用标准连接协议，无需额外插件 |
+| 为什么事务内建表报 0A000 | 数据库级 DDL 与维护语句只支持自动提交；表 DDL 可以放在事务里 |
+| 事务失败后继续查询报什么 | 25P02；先 ROLLBACK |
+| 连接池归还后会话参数会保留吗 | 会；需要显式 RESET 或重新设置 |
+| `DISCARD ALL` 会把当前库切回去吗 | 不会；它复位参数与会话状态，`USE` 切换的 catalog 要显式切回 |
+| `DISCARD ALL` 会清掉预处理语句吗 | 不会；同一连接仍可 EXECUTE，换连接才报 26000 |
+| prepared statement 能跨连接复用吗 | 不能；只在同一连接内有效 |
+| 带类型清单的 PREPARE 支持吗 | 不支持；返回 0A000，类型写在表达式里 |
+| 连接数打满报什么 | 53300；缩小池或扩容 |
+| 取消语句后连接还能用吗 | 能；返回 57014，连接仍可用 |
+| 服务端有语句超时参数吗 | 没有；`statement_timeout` 不是运行期参数（`RESET` 报 42704），由客户端取消或业务超时控制 |
+| 批量导入用服务端路径还是客户端路径 | 服务端路径用 COPY，本地文件用 \copy 或 STDIN |
+| 会话里能改部署级设置吗 | 不能；`SET` 返回 55P02，改配置文件并重启 |
+
+## 16. 相关
+
+- [准备与连接](/tutorial/getting-started/)
+- [事务与回滚](/tutorial/transactions/)
+- [并发与可见性](/tutorial/concurrency-and-sessions/)
+- [驱动](/clients/drivers/)
+- [连接池](/clients/connection-pooling/)
+- [错误处理](/clients/error-handling/)
+- [COPY 与批量导入](/clients/copy-bulk-load/)
+- [结果输出格式](/appendixes/output-format/)
+- [快速开始](/tutorial/)

@@ -1,0 +1,1125 @@
+---
+title: 整库逻辑导出与回灌（EXPORT / IMPORT DATABASE）实测
+description: 用 EXPORT DATABASE 把整库写成 schema.sql、load.sql 与逐表数据文件，再用 IMPORT DATABASE 回灌到空库：目录结构、导出的对象范围、CSV 与 Parquet 格式选项、导出与导入的错误分支、事务与原子性、索引不随导入重建，以及 SHOW INDEXES 跨 catalog 的解析陷阱。
+sidebar:
+  order: 70
+---
+
+## 本页范围
+
+[导入与导出完整指南](/sql-language/guides/import-and-export/)讲的是 `COPY` 在单表、查询结果与 CSV、二进制文件之间的搬运；[整库复制（COPY FROM DATABASE）完整指南](/sql-language/guides/database-copy/)讲的是同一实例里两个 catalog 之间的复制；[备份与恢复完整指南](/administration/backup-and-restore/)讲的是备份范围、恢复语义与回灌步骤。本页把 `EXPORT DATABASE` 与 `IMPORT DATABASE` 单独讲清楚：导出目录里到底有哪些文件、`schema.sql` 与 `load.sql` 写了什么、哪些对象随导出走而哪些不走、格式选项（`FORMAT parquet`、`DELIMITER`、`HEADER`、`COMPRESSION`）怎样改变文件与读回语句、导出与回灌的错误分支与 SQLSTATE、两者在事务里的表现差异、为什么回灌不是原子的，以及回灌后最容易踩的坑——`IMPORT DATABASE` 不重建索引，而 `SHOW INDEXES` 用 1 到 2 段表名时并不按当前 catalog 限定。
+
+语句本身的语法、参数表与逐条示例见 [EXPORT](/sql-language/other-statements/export/) 与 [IMPORT](/sql-language/other-statements/import/)。示例在 `analytics` 库的 `public` 与 `sales` 两个 schema 下执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 `ERROR:  <SQLSTATE>`，SQL 里用 `-- ERROR: <SQLSTATE>` 标在失败语句上方。`ls`、`cat` 与 `od` 的输出在服务端主机上采集，导出目录统一放在 `/tmp/hyleon-example/` 下；`MetricsJSON` 里的版本号、`size_bytes` 与 `rows_indexed` 随实例、数据与执行次数变化，正文只说明字段口径。
+
+## 1. 与相邻语句的分工
+
+四种“搬数据”的方式按粒度与方向区分：
+
+| 方式 | 粒度 | 源与目的 | 服务端目录 | 索引 |
+| --- | --- | --- | --- | --- |
+| `COPY` | 单表或一条查询 | 表、查询结果、文件、客户端流 | 可选（路径在服务端解析） | 不搬索引；`COPY ... TO` 写出的数据集没有索引 |
+| `COPY FROM DATABASE` | 整个 catalog | 同一实例的两个 catalog | 不经过目录 | 随 schema 一起复制对象结构 |
+| `EXPORT DATABASE` / `IMPORT DATABASE` | 整个 catalog（`public` 与其它 schema） | 实例与一个服务端目录 | 必须用服务端可读写的目录 | **不导出、不重建索引**，回灌后单独建 |
+| 备份元数据存储与数据集目录 | 实例 | 元数据文件与数据集目录 | —— | 随数据集目录一起复制 |
+
+- `EXPORT DATABASE` 与 `IMPORT DATABASE` 是一对：目录由导出生成，导入按目录里的 `schema.sql` 与 `load.sql` 还原。两者都不经过客户端，路径由服务端解析。
+- 只需要一部分表或一条查询结果时用 `COPY`；同一实例两个 catalog 之间用 `COPY FROM DATABASE`；跨实例搬整库才用这对语句。
+- 导出是逻辑快照：结构与当前数据，不含删除后的历史版本、配置、函数声明与凭据。
+
+## 2. 准备示例库
+
+先清掉同名库再建 `analytics`，在里面准备 `public` 与 `sales` 两个 schema 的各一组对象：带多种列类型的表（含含引号、逗号与换行的字符串，以及 NULL）、视图、序列、带默认值与主键／唯一约束的表，以及一个索引。建表与建索引的输出里，`NOTICE:  01000` 来自主键与唯一约束只记录、不强制，`CREATE INDEX` 返回三列结果表：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS sales;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, ratio DOUBLE, flag BOOLEAN, day DATE, ts TIMESTAMP);
+INSERT INTO public.events VALUES
+  (1, 'login', 0.5, true, DATE '2026-01-01', TIMESTAMP '2026-01-01 10:00:00'),
+  (2, 'say "hi", ok', NULL, false, NULL, NULL),
+  (3, 'line1' || chr(10) || 'line2', 1.25, true, DATE '2026-02-03', TIMESTAMP '2026-02-03 04:05:06');
+CREATE TABLE sales.orders (order_id BIGINT, amount DECIMAL(10, 2));
+INSERT INTO sales.orders VALUES (10, 100.50), (11, 200.00);
+CREATE VIEW public.event_labels AS SELECT id, label FROM public.events WHERE id <= 2;
+CREATE SEQUENCE public.seq START 1;
+CREATE TABLE public.with_default (id BIGINT PRIMARY KEY, tag VARCHAR DEFAULT 'none', CONSTRAINT tag_unique UNIQUE (tag));
+INSERT INTO public.with_default (id) VALUES (1);
+CREATE INDEX events_idx ON public.events (id);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+CREATE SEQUENCE
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- 后面的每一节都从这份状态出发；准备块先清掉同名库再重建，可以整块重跑。
+- `public.events` 的 `label` 与 `day` 是关键字，`schema.sql` 里会给它们加双引号（见第 4 节）；`public.events` 已建 `events_idx` 索引，后面回灌后要用它对照“索引不随导入重建”。
+
+## 3. 导出目录与三个文件
+
+`EXPORT DATABASE <catalog> TO '<目录>'` 把 `analytics` 写到服务端目录 `/tmp/hyleon-example/export-guide`。它返回单行 `Success` 结果集，不返回数据行：
+
+```sql
+USE analytics;
+EXPORT DATABASE analytics TO '/tmp/hyleon-example/export-guide';
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+导出目录里按 schema 与表名生成文件：`schema.sql` 是对象定义，`load.sql` 是读数据的 `COPY` 语句，每张表一个数据文件，文件名是 `<schema>_<表>.csv`：`public.events` 是 `public_events.csv`，`sales.orders` 是 `sales_orders.csv`：
+
+```bash
+ls /tmp/hyleon-example/export-guide
+```
+
+```text
+load.sql
+public_events.csv
+public_with_default.csv
+sales_orders.csv
+schema.sql
+```
+
+`schema.sql` 按对象类型依次写出 schema、序列、表、视图，一行一条语句：
+
+```bash
+cat /tmp/hyleon-example/export-guide/schema.sql
+```
+
+```text
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE SCHEMA sales;
+CREATE SEQUENCE public.seq INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START 1 NO CYCLE;
+CREATE TABLE public.events(id BIGINT, "label" VARCHAR, ratio DOUBLE, flag BOOLEAN, "day" DATE, ts TIMESTAMP);
+CREATE TABLE public.with_default(id BIGINT, tag VARCHAR DEFAULT('none'), PRIMARY KEY(id), UNIQUE(tag));
+CREATE TABLE sales.orders(order_id BIGINT, amount DECIMAL(10,2));
+CREATE VIEW public.event_labels AS SELECT id, "label" FROM public.events WHERE (id <= 2);
+```
+
+`load.sql` 每张表一条 `COPY ... FROM`，选项里写清格式与 CSV 细节：
+
+```bash
+cat /tmp/hyleon-example/export-guide/load.sql
+```
+
+```text
+COPY public.events FROM '/tmp/hyleon-example/export-guide/public_events.csv' (FORMAT 'csv', allow_quoted_nulls false, quote '"', delimiter ',', header 1);
+COPY public.with_default FROM '/tmp/hyleon-example/export-guide/public_with_default.csv' (FORMAT 'csv', allow_quoted_nulls false, force_not_null 'id', quote '"', delimiter ',', header 1);
+COPY sales.orders FROM '/tmp/hyleon-example/export-guide/sales_orders.csv' (FORMAT 'csv', allow_quoted_nulls false, quote '"', delimiter ',', header 1);
+```
+
+数据文件是带表头的 CSV，一行一条记录；值里有逗号、双引号或换行时整字段加双引号，字段内的双引号写成两个双引号，NULL 是空字段：
+
+```bash
+cat /tmp/hyleon-example/export-guide/public_events.csv
+```
+
+```text
+id,label,ratio,flag,day,ts
+1,login,0.5,true,2026-01-01,2026-01-01 10:00:00
+2,"say ""hi"", ok",,false,,
+3,"line1
+line2",1.25,true,2026-02-03,2026-02-03 04:05:06
+```
+
+- `schema.sql` 里 `public` 写 `CREATE SCHEMA IF NOT EXISTS public`，其它 schema（这里是 `sales`）写不带 `IF NOT EXISTS` 的 `CREATE SCHEMA sales`：回灌到空库时两者都能过，但目标库已有同名 `sales` 时 `IMPORT DATABASE` 会在这里报 `42P06`（见第 11 节）。
+- 列名里是关键字或需要保留原样时加双引号（`"label"`、`"day"`）；类型名与建表时一致：`BIGINT`、`VARCHAR`、`DOUBLE`、`BOOLEAN`、`DATE`、`TIMESTAMP`、`DECIMAL(10,2)`。
+- `DEFAULT('none')` 与 `PRIMARY KEY(id)`、`UNIQUE(tag)` 都写进表定义；`force_not_null 'id'` 出现在 `public.with_default` 的 `COPY` 选项里，因为 `id` 是主键（`NOT NULL` 列）；`public.events` 的各列都可空，对应的 `COPY` 没有 `force_not_null`。
+- `load.sql` 里的路径是绝对的服务端路径，目录移位后要同步改 `load.sql`，或直接用 `COPY ... FROM` 手工读 CSV；`schema.sql` 与 `load.sql` 都是服务端生成的文本，不要手改后再回灌。
+- `schema.sql` 里没有 `CREATE INDEX`：`events_idx` 不在导出里（第 13 节）。
+
+## 4. schema.sql 导出的对象范围
+
+把导出前后的对象逐类对照，能看清哪些东西会随导出走：
+
+| 对象 | 是否写进 schema.sql | 说明 |
+| --- | --- | --- |
+| schema | 是 | `public` 写 `IF NOT EXISTS`，其它 schema 写普通 `CREATE SCHEMA` |
+| 表与列定义 | 是 | 列名、类型、`DEFAULT`、`PRIMARY KEY`、`UNIQUE` 都写 |
+| 视图 | 是 | 写成 `CREATE VIEW ... AS SELECT ...`，定义文本来自 system catalog |
+| 序列 | 是 | 写出 `INCREMENT BY`、`MINVALUE`、`MAXVALUE`、`START` 与 `NO CYCLE`；`START` 取当前序列的下一个值，不是建序列时的初始值 |
+| 索引 | 否 | 不写 `CREATE INDEX`；回灌后要按定义单独重建，或手工 `COPY` 回灌后再建 |
+| 约束强制行为 | 只记录 | 主键与唯一约束只以定义文本回去，仍按“记录但不强制”的语义工作 |
+| 配置、扩展、函数声明、secret | 否 | 导出只覆盖一个 catalog 的对象与数据 |
+| 删除后的历史版本、tombstone | 否 | 导出的是当前逻辑结构与当前数据 |
+
+- 序列值随导出走：如果导出前已经 `SELECT nextval('public.seq')` 取过两次号，`schema.sql` 里的 `START` 会是下一个值（例如 `START 3`），回灌后 `nextval` 从那里继续，不会重号。
+- 只读 catalog 也能导出：`EXPORT DATABASE` 只读元数据存储与数据文件，不要求可写；`hyleon_ro` 是空库，导出目录里只有 `schema.sql`（一行 `CREATE SCHEMA IF NOT EXISTS public;`）与空 `load.sql`。
+- 导出的对象清单来自元数据存储里的当前记录：导出前先核对 `pg_catalog.pg_relations` 与 `SHOW INDEXES`，确认都在预期内。
+
+## 5. load.sql 与 CSV 的取值形态
+
+`load.sql` 的每条 `COPY` 都按导出时用的 CSV 约定写：`FORMAT 'csv'`、`quote '"'`、`delimiter ','`、`header 1`，再加 `allow_quoted_nulls false`，意思是**被引号包起来的空串不是 NULL**。所以 NULL 在 CSV 里就是不加引号的空字段，空字符串会写成 `""`，读回时两者不会混淆。
+
+`public.with_default` 的数据文件更小，可以对照：
+
+```bash
+cat /tmp/hyleon-example/export-guide/public_with_default.csv
+```
+
+```text
+id,tag
+1,none
+```
+
+```bash
+cat /tmp/hyleon-example/export-guide/sales_orders.csv
+```
+
+```text
+order_id,amount
+10,100.50
+11,200.00
+```
+
+- `DECIMAL(10,2)` 的值按两位小数写出（`100.50`、`200.00`），导入后按列类型还原，不丢精度。
+- 含逗号、双引号与换行的值都放在双引号里；`quote '"'` 让 `COPY` 按同一规则读回，`allow_quoted_nulls false` 让空串与 NULL 区分开。
+- 文件里的列顺序与 `schema.sql` 的列顺序一致；手工回灌时按这个顺序建表，或按列清单写 `COPY ... (列清单)`。
+
+## 6. 导出选项
+
+`EXPORT DATABASE` 的 `( options )` 改变写出格式与 CSV 约定，都会同步反映到 `load.sql`，因此导入不需要额外参数。
+
+#### 6.1 FORMAT parquet
+
+`(FORMAT parquet)` 把每张表的数据写成 `.parquet` 而不是 `.csv`，`load.sql` 里的 `COPY` 变成 `FORMAT 'parquet'`，不再带 CSV 选项：
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/export-parquet' (FORMAT parquet);
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+```bash
+ls /tmp/hyleon-example/export-parquet
+```
+
+```text
+load.sql
+public_events.parquet
+public_with_default.parquet
+sales_orders.parquet
+schema.sql
+```
+
+```bash
+cat /tmp/hyleon-example/export-parquet/load.sql
+```
+
+```text
+COPY public.events FROM '/tmp/hyleon-example/export-parquet/public_events.parquet' (FORMAT 'parquet');
+COPY public.with_default FROM '/tmp/hyleon-example/export-parquet/public_with_default.parquet' (FORMAT 'parquet');
+COPY sales.orders FROM '/tmp/hyleon-example/export-parquet/sales_orders.parquet' (FORMAT 'parquet');
+```
+
+- `schema.sql` 与 CSV 导出的完全相同：只有数据文件与 `load.sql` 的 `COPY` 形态变了。
+- Parquet 导出里的多行字符串、NULL 与小数都按列类型保存；回灌后 `SELECT` 与 CSV 导出一致（见第 10 节）。
+
+#### 6.2 DELIMITER 与 HEADER
+
+`DELIMITER '|'` 改 CSV 的分隔符，`HEADER false` 去掉表头行；`load.sql` 的 `COPY` 选项同步写成 `delimiter '|'` 与 `header false`。两个选项可以一起写：
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/export-delim' (DELIMITER '|', HEADER false);
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+```bash
+cat /tmp/hyleon-example/export-delim/load.sql
+```
+
+```text
+COPY public.events FROM '/tmp/hyleon-example/export-delim/public_events.csv' (FORMAT 'csv', allow_quoted_nulls false, quote '"', header false, delimiter '|');
+COPY public.with_default FROM '/tmp/hyleon-example/export-delim/public_with_default.csv' (FORMAT 'csv', allow_quoted_nulls false, force_not_null 'id', quote '"', header false, delimiter '|');
+COPY sales.orders FROM '/tmp/hyleon-example/export-delim/sales_orders.csv' (FORMAT 'csv', allow_quoted_nulls false, quote '"', header false, delimiter '|');
+```
+
+```bash
+cat /tmp/hyleon-example/export-delim/public_events.csv
+```
+
+```text
+1|login|0.5|true|2026-01-01|2026-01-01 10:00:00
+2|"say ""hi"", ok"||false||
+3|"line1
+line2"|1.25|true|2026-02-03|2026-02-03 04:05:06
+```
+
+- 文件里没有表头行：第一行就是数据；引号规则不变，含分隔符或换行的字段仍加双引号。
+- `load.sql` 里的 `header false` 与 `delimiter '|'` 跟导出选项一一对应，回灌时按同样的约定读回。
+
+#### 6.3 COMPRESSION
+
+`COMPRESSION 'zstd'` 让数据文件用 zstd 压缩写出，文件名仍是 `.csv`，`load.sql` 的 `COPY` 多一个 `compression 'zstd'`：
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/export-zstd' (COMPRESSION 'zstd');
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+```bash
+cat /tmp/hyleon-example/export-zstd/load.sql
+```
+
+```text
+COPY public.events FROM '/tmp/hyleon-example/export-zstd/public_events.csv' (FORMAT 'csv', allow_quoted_nulls false, delimiter ',', header 1, quote '"', compression 'zstd');
+COPY public.with_default FROM '/tmp/hyleon-example/export-zstd/public_with_default.csv' (FORMAT 'csv', allow_quoted_nulls false, force_not_null 'id', delimiter ',', header 1, quote '"', compression 'zstd');
+COPY sales.orders FROM '/tmp/hyleon-example/export-zstd/sales_orders.csv' (FORMAT 'csv', allow_quoted_nulls false, delimiter ',', header 1, quote '"', compression 'zstd');
+```
+
+文件头是 zstd 的魔数 `28 b5 2f fd`，不能用 `cat` 直接看内容：
+
+```bash
+od -An -tx1 -N4 /tmp/hyleon-example/export-zstd/public_events.csv
+```
+
+```text
+ 28 b5 2f fd
+```
+
+- 压缩只作用于数据文件，`schema.sql` 与 `load.sql` 仍是普通文本；回灌由 `load.sql` 里的 `compression 'zstd'` 自动解压。
+- 文件名不随压缩改变，看文件后缀不能判断是否压缩；要看 `load.sql` 的选项或文件头。
+
+## 7. 导出的目录与目录复用
+
+`EXPORT DATABASE <catalog> TO '<目录>'` 与 `EXPORT DATABASE '<目录>'` 的区别只在 catalog 从哪里来：前者显式指定导出的 catalog（可以从别的 catalog 上下文里导出），后者导出**当前会话所在的 catalog**，所以要先 `USE analytics`（或连接时选 `analytics`）：
+
+```sql
+USE hyleon;
+EXPORT DATABASE analytics TO '/tmp/hyleon-example/export-other';
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/export-current';
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+- 两个目录的文件清单与 `export-guide` 相同：`load.sql`、三张表的 CSV 与 `schema.sql`。省略 catalog 名那次能写出 `analytics` 的内容，是因为块首的 `USE analytics` 把当前会话切到了 `analytics`。
+- 在一个连到别的库的会话里直接写 `EXPORT DATABASE '/path'`，导出的是那个当前库（例如 `hyleon`），不是最近一次 `USE` 过的库；跨块复用会话时每次显式 `USE` 或写 catalog 名最稳。
+
+导出目录不会被清空：往一个已有文件的目录再导出，同名的文件被覆盖，**上一个格式留下的旧文件还在**。先导出 Parquet 再导出 CSV 到同一个目录：
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/export-reuse' (FORMAT parquet);
+EXPORT DATABASE '/tmp/hyleon-example/export-reuse';
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+```bash
+ls /tmp/hyleon-example/export-reuse
+```
+
+```text
+load.sql
+public_events.csv
+public_events.parquet
+public_with_default.csv
+public_with_default.parquet
+sales_orders.csv
+sales_orders.parquet
+schema.sql
+```
+
+- `load.sql` 是最后一次导出写的，指向 CSV；`.parquet` 是上一次留下了没清掉的文件。
+- 要重导到同一目录时，先用 `rm -rf` 清掉整个目录再导出，或在 `load.sql` 上确认它指向的是本次格式；目录里混着两种格式时手工回灌容易读错文件。
+
+## 8. 导出的错误分支与事务边界
+
+下面四条是导出最常见的失败路径：指定了不存在的 catalog、语法里缺路径、目标目录不存在、未知格式名：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 3D000
+EXPORT DATABASE no_such_catalog TO '/tmp/hyleon-example/export-guide';
+-- ERROR: 42601
+EXPORT DATABASE TO '/tmp/hyleon-example/export-guide';
+-- ERROR: 58030
+EXPORT DATABASE '/tmp/hyleon-example/export-no-such-dir/sub';
+-- ERROR: 42883
+EXPORT DATABASE '/tmp/hyleon-example/export-bad' (FORMAT NOTAFORMAT);
+```
+
+```text
+SET
+ERROR:  3D000
+ERROR:  42601
+ERROR:  58030
+ERROR:  42883
+```
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `3D000` | `EXPORT DATABASE <不存在的 catalog> TO ...` | 核对 catalog 名（`SHOW DATABASES`） |
+| `42601` | 省略了路径（如 `EXPORT DATABASE TO '...'`） | 写成 `EXPORT DATABASE [<catalog>] '<目录>'` |
+| `58030` | 目标目录不存在、路径是普通文件或不可写 | 先建好服务端可写目录；目录由服务端解析 |
+| `42883` | `(FORMAT ...)` 写了未知格式名 | 改用 `parquet`，或省略 `FORMAT` 用 CSV |
+
+`EXPORT DATABASE` 可以在显式事务里执行，返回 `Success` 而不是 `0A000`；但它写出的文件不受事务回滚影响：`ROLLBACK` 之后文件还在：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+EXPORT DATABASE '/tmp/hyleon-example/export-tx';
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ Success
+---------
+(0 rows)
+
+ROLLBACK
+```
+
+```bash
+ls /tmp/hyleon-example/export-tx
+```
+
+```text
+load.sql
+public_events.csv
+public_with_default.csv
+sales_orders.csv
+schema.sql
+```
+
+- 导出是读多写文件的操作：事务语义只包住 SQL 侧，磁盘上的导出目录不会因为 `ROLLBACK` 消失。
+- 导出期间并发写入会让目录里的 CSV 与 `schema.sql` 对不上；把导出放在停写窗口里，导出后再核对行数与对象状态。
+
+## 9. 回灌到空库
+
+回灌的目标是空库。清掉同名 `analytics_import`、重建后 `USE` 进去，`IMPORT DATABASE` 读导出目录的 `schema.sql` 与 `load.sql`，返回单行 `Success` 结果集：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_import;
+PURGE DATABASE IF EXISTS analytics_import;
+CREATE DATABASE analytics_import LOCATION '/tmp/hyleon-example/analytics-import';
+USE analytics_import;
+IMPORT DATABASE '/tmp/hyleon-example/export-guide';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Success
+---------
+(0 rows)
+```
+
+回灌后逐项核对还原结果：schema、表、数据行、视图、序列、默认值与约束、列类型：
+
+```sql
+USE analytics_import;
+SHOW SCHEMAS;
+SHOW TABLES FROM public;
+SELECT id, label FROM public.events ORDER BY id;
+SELECT order_id, amount FROM sales.orders ORDER BY order_id;
+SELECT * FROM public.event_labels ORDER BY id;
+SELECT nextval('public.seq') AS next_seq;
+DESCRIBE public.with_default;
+```
+
+```text
+SET
+  name  | state |                  location
+--------+-------+--------------------------------------------
+ public | live  | /tmp/hyleon-example/analytics-import/public
+ sales  | live  | /tmp/hyleon-example/analytics-import/sales
+(2 rows)
+
+     name     | state |                        location
+--------------+-------+--------------------------------------------------------
+ events       | live  | /tmp/hyleon-example/analytics-import/events.lance
+ with_default | live  | /tmp/hyleon-example/analytics-import/with_default.lance
+(2 rows)
+
+ id |    label
+----+--------------
+  1 | login
+  2 | say "hi", ok
+  3 | line1       +
+    | line2
+(3 rows)
+
+ order_id | amount
+----------+--------
+       10 | 100.50
+       11 | 200.00
+(2 rows)
+
+ id |    label
+----+--------------
+  1 | login
+  2 | say "hi", ok
+(2 rows)
+
+ next_seq
+----------
+        1
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | NO   | PRI |         |
+ tag         | VARCHAR     | YES  | UNI | 'none'  |
+(2 rows)
+```
+
+- `public` 与 `sales` 两个 schema 都在 `analytics_import` 的位置下新建；`sales` 在 `SHOW TABLES FROM public` 里看不到，单独查 `sales.orders` 有两行（`100.50`、`200.00`）。
+- `public.events` 的三行与源表逐行一致：含双引号与逗号的 `say "hi", ok` 原样还原，含换行的 `line1\nline2` 由 psql 以 `+` 续行显示。
+- 视图 `public.event_labels` 按定义重新创建；序列 `public.seq` 用 `START` 还原，`nextval` 从 1 开始（导出前没取过号）。
+- `with_default` 的 `id` 仍是 `NOT NULL` 主键（`null` 为 `NO`、`key` 为 `PRI`），`tag` 的默认值与唯一标记也回来；`DESCRIBE` 的 `key` 列不是强制约束，写入行为仍按约束记录语义。
+- 表与数据之外的对象见第 4 节的范围表；索引不在回灌结果里，第 13 节对照。
+
+回灌后核对索引：显式写三段名字才能只查目标库里的表。`IMPORT DATABASE` 在导出的表上没有任何索引行：
+
+```sql
+USE analytics_import;
+SHOW INDEXES FROM analytics_import.public.events;
+SELECT index_name, index_type, columns, rows_indexed FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics_import' ORDER BY index_name;
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+
+ index_name | index_type | columns | rows_indexed
+------------+------------+---------+--------------
+(0 rows)
+```
+
+- 两处都是 0 行：回灌后的 `events` 没有索引。要在回灌库上恢复索引，按导出的索引定义重新 `CREATE INDEX`；索引名在实例内唯一，源库还占着 `events_idx` 时同名会报 `42P07`（见第 13 节）。
+- 不要用 1 段或 2 段表名查索引：`SHOW INDEXES FROM public.events` 会跨 catalog 匹配出源库的索引，看起来像“导入了索引”（第 13 节）。
+
+## 10. 回灌的格式选项
+
+导出用了 `FORMAT parquet` 时，`load.sql` 里的 `COPY ... (FORMAT 'parquet')` 让回灌照样能读；不需要给 `IMPORT DATABASE` 传任何参数：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_pq;
+PURGE DATABASE IF EXISTS analytics_pq;
+CREATE DATABASE analytics_pq LOCATION '/tmp/hyleon-example/analytics-pq';
+USE analytics_pq;
+IMPORT DATABASE '/tmp/hyleon-example/export-parquet';
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Success
+---------
+(0 rows)
+
+ id |    label
+----+--------------
+  1 | login
+  2 | say "hi", ok
+  3 | line1       +
+    | line2
+(3 rows)
+```
+
+导出用了 `DELIMITER '|'` 与 `HEADER false` 时，`load.sql` 里的 `COPY` 带同样的选项，回灌结果与默认 CSV 一致：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_plain;
+PURGE DATABASE IF EXISTS analytics_plain;
+CREATE DATABASE analytics_plain LOCATION '/tmp/hyleon-example/analytics-plain';
+USE analytics_plain;
+IMPORT DATABASE '/tmp/hyleon-example/export-delim';
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Success
+---------
+(0 rows)
+
+ id |    label
+----+--------------
+  1 | login
+  2 | say "hi", ok
+  3 | line1       +
+    | line2
+(3 rows)
+```
+
+- 回灌按 `load.sql` 里写的选项读文件：`load.sql` 与数据文件是一起生成的，导出的格式选项不需要在回灌时重写。
+- 手工回灌（不用 `IMPORT DATABASE`）时，按 `load.sql` 里同样的选项写 `COPY ... FROM`，否则带 `header false` 或 `compression 'zstd'` 的文件会被读成错位或乱码。
+
+## 11. 回灌的冲突与错误分支
+
+回灌到已有对象的库会报错；错误取决于先撞上哪个对象。`analytics_import` 已经有 `public` 与 `sales` 两个 schema（上一次导入建的），再导入一遍同一目录时在 `CREATE SCHEMA sales` 处报 `42P06`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_import;
+-- ERROR: 42P06
+IMPORT DATABASE '/tmp/hyleon-example/export-guide';
+```
+
+```text
+SET
+ERROR:  42P06
+```
+
+导出目录只含 `public` 一个 schema 时，重名对象是表，报的是 `42P07`：先在 `analytics_single` 造一张表并导出，再在已有同名表的 `analytics_conflict` 上导入：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_single;
+PURGE DATABASE IF EXISTS analytics_single;
+CREATE DATABASE analytics_single LOCATION '/tmp/hyleon-example/analytics-single';
+USE analytics_single;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+EXPORT DATABASE '/tmp/hyleon-example/export-single';
+DROP DATABASE IF EXISTS analytics_conflict;
+PURGE DATABASE IF EXISTS analytics_conflict;
+CREATE DATABASE analytics_conflict LOCATION '/tmp/hyleon-example/analytics-conflict';
+USE analytics_conflict;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (99, 'kept');
+-- ERROR: 42P07
+IMPORT DATABASE '/tmp/hyleon-example/export-single';
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Success
+---------
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P07
+ id | kind
+----+------
+ 99 | kept
+(1 row)
+```
+
+- 已有同名表时 `IMPORT DATABASE` 报 `42P07`，原有表与数据不动（`99 | kept` 还在）；要重灌先换空库，或按 `schema.sql` 建对象后只用 `COPY ... FROM` 回灌 CSV。
+- 已有同名非 `public` schema 时更早失败，报 `42P06`；两种码都出现在导入，按目标库已有的对象判断是哪一个。
+
+目录不存在时报 `58P01`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_import;
+-- ERROR: 58P01
+IMPORT DATABASE '/tmp/hyleon-example/export-missing-dir';
+```
+
+```text
+SET
+ERROR:  58P01
+```
+
+只读 catalog 上回灌被拒绝，返回 `25006`，导入不执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+IMPORT DATABASE '/tmp/hyleon-example/export-guide';
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+其它与目录内容有关的失败分支（这些目录需要先手工准备，不是本页 SQL 块创建的；输出是同样条件下测得的）：
+
+| 条件 | SQLSTATE | 结果 |
+| --- | --- | --- |
+| 目录存在但没有 `schema.sql` 或没有 `load.sql`（空目录、只有 `schema.sql`、只有 `schema.sql` 与 `load.sql`） | `58P01` | 不创建任何对象，库还是空的（只有默认的 `public` schema） |
+| `schema.sql` 与 `load.sql` 在，但 `load.sql` 引用的 CSV 文件缺失 | `58030` | `schema.sql` 在失败前已经生效：`public` 下的 `events`、`with_default` 两张表已建出来（0 行），`sales`、序列与视图没有建；这次导入留下的半成品对象要清理后再重导 |
+
+- 第二种情况说明 **`IMPORT DATABASE` 在自动提交下不是原子的**：`schema.sql` 先执行，`load.sql` 的 `COPY` 失败时前面建好的对象留在库里。需要原子性时把导入放进显式事务（第 12 节），失败后 `ROLLBACK` 把已建对象一起撤掉。
+- 导入前先确认目录完整（`ls` 看到 `schema.sql`、`load.sql` 与每张表的文件），并在空库上导入；不要对不完整的目录反复重试。
+
+## 12. 事务里的回灌
+
+`IMPORT DATABASE` 可以在显式事务里执行，并且是事务性的：`BEGIN` 后的导入在事务内可见，`ROLLBACK` 把导入创建的对象一起撤掉：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_tx;
+PURGE DATABASE IF EXISTS analytics_tx;
+CREATE DATABASE analytics_tx LOCATION '/tmp/hyleon-example/analytics-tx';
+USE analytics_tx;
+BEGIN;
+IMPORT DATABASE '/tmp/hyleon-example/export-guide';
+SELECT count(*) AS events_rows FROM public.events;
+ROLLBACK;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+BEGIN
+ Success
+---------
+(0 rows)
+
+ events_rows
+-------------
+           3
+(1 row)
+
+ROLLBACK
+```
+
+`ROLLBACK` 之后 `analytics_tx` 里只剩默认的 `public` schema，导入建的表、schema、视图与序列都没有留下：
+
+```sql
+SELECT object_type, object_name FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics_tx' ORDER BY 1, 2;
+```
+
+```text
+ object_type | object_name
+-------------+--------------
+ database    | analytics_tx
+ schema      | public
+(2 rows)
+```
+
+事务里导入失败时，错误之后事务进入失败状态，后续语句返回 `25P02`，`ROLLBACK` 后不留下半成品：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_tx;
+BEGIN;
+-- ERROR: 58P01
+IMPORT DATABASE '/tmp/hyleon-example/export-missing-dir';
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+SELECT object_type, object_name FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics_tx' ORDER BY 1, 2;
+```
+
+```text
+SET
+BEGIN
+ERROR:  58P01
+ERROR:  25P02
+ROLLBACK
+ object_type | object_name
+-------------+--------------
+ database    | analytics_tx
+ schema      | public
+(2 rows)
+```
+
+- 与第 8 节的 `EXPORT DATABASE` 不同：导出在事务里成功、回滚后磁盘文件仍在；导入的事务性是反过来的——它创建的对象随 `ROLLBACK` 撤销，外部目录不受影响。
+- 把 `IMPORT DATABASE` 放进事务，是让“不完整目录导致半成品对象”只有一个清理办法（`ROLLBACK`）的方式；提交前查一遍行数与对象清单再 `COMMIT`。
+- 事务里导入失败后不要继续执行其它语句（都会返回 `25P02`），先 `ROLLBACK` 再处理。
+
+## 13. 索引不随导入重建与 SHOW INDEXES 的跨 catalog 匹配
+
+回灌后的 `analytics_import.public.events` 没有索引（第 9 节已核对）。但如果在回灌库上执行 `SHOW INDEXES FROM public.events`，或者 `SHOW INDEXES FROM analytics_import.public.events` 写成两段，会看到一行 `events_idx`——那是**源库 `analytics`** 的索引，不是回灌库的：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_import;
+SHOW INDEXES FROM public.events;
+SHOW INDEXES FROM analytics_import.public.events;
+SELECT index_name, catalog_name, table_name, rows_indexed FROM pg_catalog.hyleon_index ORDER BY catalog_name, index_name;
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+
+ index_name | catalog_name | table_name | rows_indexed
+------------+--------------+------------+--------------
+ events_idx | analytics    | events     |            3
+(1 row)
+```
+
+- `SHOW INDEXES FROM <表>` 用 1 段（`events`）或 2 段（`public.events`）名字时，只按表名与 schema 名匹配 `pg_catalog.hyleon_index`，**不按当前 catalog 限定**：两个 catalog 有同名表时，两边的索引行都会列出来；当前会话在哪个 catalog 不影响结果。
+- 只有 3 段名（`analytics_import.public.events`）才带上 catalog 条件；要限定当前库，写三段名，或直接查 `pg_catalog.hyleon_index` 并加 `WHERE catalog_name = 'analytics_import'`。
+- 以 `pg_catalog.hyleon_index` 的 `catalog_name` 为准核对索引归属：上面第 3 条查询只有 `analytics` 一行，说明回灌库没有索引。
+- 这个跨 catalog 匹配也解释了 [恢复演练](/tutorial/backup-restore-drill/)里“回灌后 `SHOW INDEXES FROM public.events` 显示 `events_idx`”的现象：看到的是源库的索引。
+
+回灌后要恢复索引，按导出的索引定义重新建。索引名在实例内唯一，源库 `analytics` 上的 `events_idx` 还占着名字时，在 `analytics_import` 上建同名索引报 `42P07`；换一个名字可以建：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_import;
+-- ERROR: 42P07
+CREATE INDEX events_idx ON public.events (id);
+CREATE INDEX events_import_idx ON public.events (id);
+SHOW INDEXES FROM analytics_import.public.events;
+```
+
+```text
+SET
+ERROR:  42P07
+  Mode  |                      Target                      |                                                                                                                   MetricsJSON
+--------+--------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics-import/events.lance | {"mode":"create","index_name":"events_import_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+    index_name     | index_type | columns | rows_indexed | size_bytes | details
+-------------------+------------+---------+--------------+------------+---------
+ events_import_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+```
+
+现在 `analytics_import` 上有自己的 `events_import_idx`，再执行 1 段表名的 `SHOW INDEXES FROM public.events`，会同时列出两个 catalog 的索引——这就是跨 catalog 匹配的效果：
+
+```sql
+USE analytics_import;
+SHOW INDEXES FROM public.events;
+SELECT index_name, catalog_name, rows_indexed FROM pg_catalog.hyleon_index ORDER BY catalog_name, index_name;
+```
+
+```text
+SET
+    index_name     | index_type | columns | rows_indexed | size_bytes | details
+-------------------+------------+---------+--------------+------------+---------
+ events_idx        | BTREE      | id      |            3 |       1335 | {}
+ events_import_idx | BTREE      | id      |            3 |       1335 | {}
+(2 rows)
+
+    index_name     |   catalog_name   | rows_indexed
+-------------------+------------------+--------------
+ events_idx        | analytics        |            3
+ events_import_idx | analytics_import |            3
+(2 rows)
+```
+
+- 回灌恢复索引的步骤：按源库的 `SHOW CREATE INDEX` 或 `pg_catalog.pg_indexes.indexdef` 读出定义，在回灌库上 `CREATE INDEX`；名字冲突时先删源库索引，或换一个索引名。
+- 只建索引文件不够：回灌后新表的 fragment 覆盖要核对，必要时执行 `OPTIMIZE` 或 `CREATE INDEX ... WITH (mode = 'append')`，再用 `pg_catalog.hyleon_index` 看 `covered_fragments` 与 `uncovered_fragments`。
+- 索引名实例内唯一这一点，和 `CREATE INDEX` 的 `42P07` 在其他页也出现过；跨 catalog 建同名索引前先看 `pg_catalog.hyleon_index` 的 `index_name`。
+
+## 14. 清理
+
+演练用的库与目录都在 `/tmp/hyleon-example/` 下。先按库名删掉本页建的 7 个 catalog，再清掉导出目录：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_import;
+PURGE DATABASE IF EXISTS analytics_import;
+DROP DATABASE IF EXISTS analytics_pq;
+PURGE DATABASE IF EXISTS analytics_pq;
+DROP DATABASE IF EXISTS analytics_plain;
+PURGE DATABASE IF EXISTS analytics_plain;
+DROP DATABASE IF EXISTS analytics_single;
+PURGE DATABASE IF EXISTS analytics_single;
+DROP DATABASE IF EXISTS analytics_conflict;
+PURGE DATABASE IF EXISTS analytics_conflict;
+DROP DATABASE IF EXISTS analytics_tx;
+PURGE DATABASE IF EXISTS analytics_tx;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+```bash
+rm -rf /tmp/hyleon-example/export-guide /tmp/hyleon-example/export-parquet /tmp/hyleon-example/export-delim /tmp/hyleon-example/export-zstd /tmp/hyleon-example/export-other /tmp/hyleon-example/export-current /tmp/hyleon-example/export-reuse /tmp/hyleon-example/export-single /tmp/hyleon-example/export-tx /tmp/hyleon-example/export-ro
+```
+
+- `DROP DATABASE` 只打 tombstone，`PURGE DATABASE` 才移除元数据存储记录与目录；先 `DROP` 再 `PURGE`，`IF EXISTS` 让清理块可以重跑。
+- 导出目录是普通文件，数据库清理不会带走它们；不移除目录，下一次导出到同一目录会留下旧文件（第 7 节）。
+
+## 15. 检查清单与限制
+
+上线或迁移前按这个顺序核对：
+
+1. 核对 catalog 名与路径：`EXPORT DATABASE <catalog> TO '<服务端目录>'` 的目录存在且服务端可写；省略 catalog 名时确认当前会话就在要导出的库。
+2. 导出后核对目录：`ls` 看到 `schema.sql`、`load.sql` 与每张表一个数据文件；`cat schema.sql`、`cat load.sql` 看清对象清单与选项；再查一次行数作为回灌后对账的目标。
+3. 确认导出目录是干净的：重导前清空目录，避免残留上一个格式的旧文件。
+4. 回灌到空库：目标库没有同名 schema 或表（`42P06` / `42P07` 都是目标不空）；只读 catalog 不能回灌（`25006`）。
+5. 回灌后对账：对象清单（`pg_relations`）、行数与合计、视图、序列、默认值与约束；索引不在回灌结果里，按定义重建（`SHOW INDEXES` 用三段名核对）。
+6. 迁移或恢复的完整口径见[备份与恢复完整指南](/administration/backup-and-restore/)；同实例 catalog 之间复制用 [COPY FROM DATABASE](/sql-language/guides/database-copy/)；单表搬运用 [导入与导出完整指南](/sql-language/guides/import-and-export/)。
+
+限制与注意事项：
+
+- 导出是服务端目录上的逻辑快照，目录在服务端文件系统；客户端只能看到 SQL 的结果，看不到目录内容。目录不可写、路径是文件时返回 `58030`。
+- 导出目录不被事务回滚清理，也不会在重导时自动清旧文件；导出的文件与当前数据之间可能有并发写入造成的偏差，导出放在停写窗口。
+- `IMPORT DATABASE` 在自动提交下不是原子的：`schema.sql` 先生效，`load.sql` 读数据失败（如缺 CSV 的 `58030`）会留下已建的 schema 与表；需要原子性时放进显式事务，失败后 `ROLLBACK`。
+- 回灌不重建索引；索引名在实例内唯一，同名冲突报 `42P07`。
+- 回灌目标是整个 catalog；只要部分表时用 `COPY (SELECT ...) TO` 或 `COPY ... FROM`，不要导出整库。
+- 导出不含配置、扩展仓库定义、`CREATE FUNCTION` 声明、secret、删除后的历史版本与 tombstone 记录。
+
+## 相关
+
+- [EXPORT](/sql-language/other-statements/export/)：`EXPORT DATABASE` 的语法、参数与逐条示例。
+- [IMPORT](/sql-language/other-statements/import/)：`IMPORT DATABASE` 的语法、参数与逐条示例。
+- [导入与导出完整指南](/sql-language/guides/import-and-export/)：`COPY` 在表、查询与文件之间的搬运。
+- [整库复制（COPY FROM DATABASE）完整指南](/sql-language/guides/database-copy/)：同一实例两个 catalog 之间的复制。
+- [备份与恢复完整指南](/administration/backup-and-restore/)：备份范围、恢复语义与逻辑回灌。
+- [恢复演练：备份校验与整库回灌](/tutorial/backup-restore-drill/)：从导出到回灌的完整演练。
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)：索引行的列出与名字解析。
+- [错误码](/appendixes/errors/)：SQLSTATE 的类别与处理方式。

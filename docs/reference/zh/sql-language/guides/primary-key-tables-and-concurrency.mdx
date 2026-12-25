@@ -1,0 +1,819 @@
+---
+title: 主键表写入与并发实测
+description: 带主键的表与不声明主键的表在并发写入下的行为差异：主键表的改写、追加、TRUNCATE 与维护互不返回 40001，按行先提交者生效；DDL 仍然冲突；以及不用锁的前提下如何保证并发正确、错误分支与取舍。
+sidebar:
+  order: 67
+---
+
+## 本页范围
+
+本页把“表有没有主键”与“并发写入会不会撞 `40001`”放在一起实测：带 `PRIMARY KEY` 的表在并发写入下返回什么、最终留下哪个值，不声明主键（或只声明 `UNIQUE`）的表在同样场景下返回什么，哪些操作在主键表上仍然冲突，以及没有行锁、没有表锁的前提下怎么保证并发正确。
+
+- 冲突判定的一般规则（快照建立、纯追加互不冲突、改写与追加并发、DDL 与维护撞上并发事务、冲突后的会话状态与重试）见[事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)。
+- 主键与唯一约束的声明、覆盖与严格唯一模式的完整行为见[约束完整指南](/sql-language/guides/constraints/)与[约束与唯一性](/tutorial/constraints-and-uniqueness/)。
+- 没有行锁、没有 `SELECT ... FOR UPDATE`、没有 `LOCK TABLE`，也没有 advisory lock 函数：这些写法与函数的实测结果在第 8 节，如何替代在第 9 节。
+
+示例在隔离验证实例上执行，挂载可写的 `hyleon` 与只读的 `hyleon_ro` 两个 catalog。多条连接的场景用两条真实的 `psql` 进程：会话 A 在后台运行停在事务里的脚本，会话 B 在等待期间发起写入，最后回到 A 的日志。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；涉及 `-- ERROR:` 的脚本开头加 `\set VERBOSITY sqlstate`，只保留 `ERROR:  <SQLSTATE>`。`pg_sleep` 的等待时长只决定并发窗口，正文不依赖绝对耗时。每个并发脚本在会话 A 的第一个写语句之后用 `\! echo ready > /tmp/hyleon-example/<名字>-ready` 写一个就绪标记，脚本等标记出现后再启动会话 B，不靠固定的等待秒数碰运气。每节的准备块先删除并清理同名旧对象，再建表写入确定的行，可以单独重跑。
+
+## 1. 两种表的并发行为对照
+
+| 场景 | 带 `PRIMARY KEY` 的表 | 不声明主键的表（含只有 `UNIQUE` 的表） |
+| --- | --- | --- |
+| 两个会话并发 `UPDATE` 同一张表（不同的行） | 都成功，`UPDATE 1`，最终每行取各自写入的值 | 后到者在该语句处 `40001` |
+| 两个会话并发 `UPDATE` 同一行 | 都成功；先提交的值留下，后提交的值不生效 | 后到者在该语句处 `40001` |
+| 一个会话 `UPDATE`，另一个会话并发 `INSERT` | 都成功 | 后到者 `40001` |
+| 一个会话 `UPDATE`，另一个会话并发 `TRUNCATE` | 都成功，表最终为空 | 后到者 `40001` |
+| 一个会话 `UPDATE`，另一个会话并发 `OPTIMIZE` | 都成功 | 维护语句 `40001` |
+| 一个会话 `UPDATE`，另一个会话并发 `ALTER TABLE ADD COLUMN` | DDL 成功；事务在 `COMMIT` 时 `40001`，整事务回滚 | DDL 在该语句处 `40001` |
+| 一个会话 `INSERT`，另一个会话并发 `INSERT` 同一个主键 | 都成功；先提交的值留下 | 都成功，两行都留下（不去重） |
+
+- 主键表上的普通写入按主键覆盖（见[约束完整指南](/sql-language/guides/constraints/)）；并发写入时它不做快照冲突判定：两个会话都成功，结果按行保留先提交的那次写入，后提交的同主键写入静默不生效，不报错、也不提示。
+- 不声明主键的表（包括只声明 `UNIQUE` 的表）按[事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)的规则判定：改写与同一张表上的任何并发写入冲突，后到者得到 `40001`。
+- DDL 在主键表上同样冲突，只是冲突点在 `COMMIT`：DDL 已经提交，事务整批回滚。
+- 判断标准是表有没有声明主键，不是写入语句本身；带主键的表上的 `INSERT`、`UPDATE`、`DELETE`、`TRUNCATE`、`OPTIMIZE` 都不参与 `40001` 冲突判定。
+
+## 2. 准备示例库
+
+下面的块建立 `analytics` 库与两张表：`public.events` 带 `PRIMARY KEY`，`public.events_plain` 不声明主键。两张表各写入 `(1, 10)` 与 `(2, 20)`；主键表建表时打印一条 `NOTICE:  01000`，说明主键按覆盖语义记录：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO public.events VALUES (1, 10), (2, 20);
+DROP TABLE IF EXISTS public.events_plain;
+PURGE TABLE IF EXISTS public.events_plain;
+CREATE TABLE public.events_plain (id BIGINT, v BIGINT);
+INSERT INTO public.events_plain VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `CREATE DATABASE`、`DROP DATABASE`、`PURGE` 与 `DROP TABLE` 返回服务端真实的 `ok` 结果集（`(0 rows)`），不是伪输出；`CREATE TABLE`、`INSERT 0 2` 是命令标签。
+- `events` 与 `events_plain` 初始内容相同，后面每节的并发场景在两张表上分别跑一遍，便于对照。
+
+## 3. 主键表：单会话写入按主键覆盖
+
+先看单会话：主键表写入重复主键时按主键覆盖，只保留最后一次写入的值；不声明主键的表重复写入会追加一行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (1, 99);
+SELECT id, v FROM public.events ORDER BY id;
+INSERT INTO public.events_plain VALUES (1, 99);
+SELECT id, v FROM public.events_plain ORDER BY id, v;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | v
+----+----
+  1 | 99
+  2 | 20
+(2 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | v
+----+----
+  1 | 10
+  1 | 99
+  2 | 20
+(3 rows)
+```
+
+- 主键表 `events` 仍然是两行：`id = 1` 被 `99` 覆盖。
+- 无主键表 `events_plain` 追加了第三行：`id = 1` 现在是 `99` 与 `10` 两行。
+- 这是单会话的语义；并发时主键表“按主键覆盖”表现为按行保留先提交的那次写入，见下一节。
+
+## 4. 主键表并发改写：两个会话都成功
+
+先在 `public.events` 上准备确定的两行。会话 A 开事务把 `id = 2` 改成 `12` 并停在事务里，会话 B 在等待期间把 `id = 1` 改成 `13`，最后 A 提交。两个会话都成功，没有 `40001`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events;
+PURGE TABLE IF EXISTS analytics.public.events;
+CREATE TABLE analytics.public.events (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO analytics.public.events VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```bash
+rm -f /tmp/hyleon-example/pk-row-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/pk-row-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.events SET v = 12 WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/pk-row-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/pk-row-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.events SET v = 13 WHERE id = 1;
+SQL
+wait $A
+cat /tmp/hyleon-example/pk-row-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.events ORDER BY id;
+SQL
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+ id | v
+----+----
+  1 | 13
+  2 | 12
+(2 rows)
+```
+
+- B 的 `UPDATE` 在语句处没有报错，A 的 `COMMIT` 也没有报错：两边都是 `UPDATE 1`，最终 `id = 1` 是 B 写入的 `13`、`id = 2` 是 A 写入的 `12`。
+- 同样的脚本把表换成第 2 节建的无主键表 `events_plain`，B 的 `UPDATE` 在语句处直接得到 `ERROR:  40001`，见第 6 节。
+- 冲突按“行”合并，不是整表覆盖：两个会话改的是不同的行，互不影响。
+
+## 5. 主键表并发改写同一行：先提交者生效
+
+再次准备 `public.events` 的两行。两个会话改同一行时，后提交的写入静默不生效：会话 A 开事务把 `id = 2` 改成 `12` 停在事务里，会话 B 把同一个 `id = 2` 改成 `13` 并提交，A 接着提交。最终留下的是 B 的 `13`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events;
+PURGE TABLE IF EXISTS analytics.public.events;
+CREATE TABLE analytics.public.events (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO analytics.public.events VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```bash
+rm -f /tmp/hyleon-example/pk-same-ready /tmp/hyleon-example/pk-same-b-committed
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/pk-same-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.events SET v = 12 WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/pk-same-ready
+\! while [ ! -f /tmp/hyleon-example/pk-same-b-committed ]; do sleep 0.05; done
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/pk-same-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.events SET v = 13 WHERE id = 2;
+SQL
+echo committed > /tmp/hyleon-example/pk-same-b-committed
+wait $A
+cat /tmp/hyleon-example/pk-same-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.events ORDER BY id;
+SQL
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+SET
+ id | v
+----+----
+  1 | 10
+  2 | 13
+(2 rows)
+```
+
+- B 的 `UPDATE` 返回 `UPDATE 1` 并提交成功；A 的 `COMMIT` 也成功，但 A 写的 `12` 没有生效，最终是 B 的 `13`。
+- 主键表的并发改写按行保留**先提交**的那次写入；后提交的同主键写入被静默丢弃。两个会话都不会收到 `40001` 或 `23505`，只有 `UPDATE 1` 与 `COMMIT`。
+- 这说明主键表的并发写入不做“后写覆盖”：需要“后写胜”的语义时不要依赖主键表，改用显式的时间戳列或版本列，并在写入前重读最新值。
+- 会话 A 的日志里 `UPDATE 1` 是事务内语句的标签；把表换成无主键表时，后提交的会话会在语句处得到 `40001`，先提交的值留下，见[事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)。
+
+## 6. 无主键表对照：改写撞上并发写入返回 40001
+
+先把无主键表 `events_plain` 准备好。同样的并发改写脚本跑在它上面：会话 A 开事务把 `id = 2` 改成 `12`，B 把 `id = 1` 改成 `13`；B 的语句直接得到 `40001`，A 的改写提交成功：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events_plain;
+PURGE TABLE IF EXISTS analytics.public.events_plain;
+CREATE TABLE analytics.public.events_plain (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.events_plain VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```bash
+rm -f /tmp/hyleon-example/plain-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/plain-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.events_plain SET v = 12 WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/plain-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/plain-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.events_plain SET v = 13 WHERE id = 1;
+SQL
+wait $A
+cat /tmp/hyleon-example/plain-a.log
+```
+
+```text
+SET
+ERROR:  40001
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+```
+
+- B 的 `UPDATE` 在语句处被拒绝，`13` 没有写入；A 的改写照常提交。
+- 冲突以表为单位、以快照为基准：B 改的是 `id = 1`、A 改的是 `id = 2`，照样冲突。
+- 对照第 4 节：同样的脚本在主键表上两个会话都成功。是否冲突取决于表有没有声明主键，而不是写入语句或写入的行。
+- 只声明 `UNIQUE` 的表按无主键表处理，同样返回 `40001`；`PRIMARY KEY` 与 `UNIQUE` 在并发判定上的区别，是这组实测里唯一的分水岭。
+
+## 7. 主键表上仍然冲突的操作
+
+主键表上的 DML、`TRUNCATE` 与 `OPTIMIZE` 不冲突，DDL 仍然冲突。先准备 `public.events`；会话 A 开事务改写 `id = 2`，会话 B 执行 `ALTER TABLE ... ADD COLUMN`：DDL 成功，A 在 `COMMIT` 时得到 `40001`，整事务回滚：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events;
+PURGE TABLE IF EXISTS analytics.public.events;
+CREATE TABLE analytics.public.events (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO analytics.public.events VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```bash
+rm -f /tmp/hyleon-example/pk-ddl-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/pk-ddl-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.events SET v = 12 WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/pk-ddl-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/pk-ddl-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE analytics.public.events ADD COLUMN note VARCHAR;
+SQL
+wait $A
+cat /tmp/hyleon-example/pk-ddl-a.log
+```
+
+```text
+SET
+ALTER TABLE
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+ERROR:  40001
+```
+
+- DDL 在 B 上直接成功，没有在语句处被拒绝；A 的 `COMMIT` 收到 `40001`，事务整批回滚。
+- 对照第 6 节：无主键表上的 `ALTER TABLE` 在 B 的语句处就是 `40001`，A 照常提交。主键表把冲突推迟到了 `COMMIT`。
+- `CREATE INDEX` 与 `ALTER TABLE` 同样是 DDL，在主键表上仍然冲突；`OPTIMIZE` 与 `TRUNCATE` 按 DML 处理，不冲突。
+- 并发 DDL 场景下仍然按[事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)第 8 节处理：失败方回滚整事务后重试，重试前重读对象状态。
+
+## 8. 没有行锁与表锁：锁语法全部被拒绝
+
+Hyleon 不提供行锁与表锁。`SELECT ... FOR UPDATE` / `FOR SHARE` / `FOR NO KEY UPDATE` / `FOR KEY SHARE`、`LOCK TABLE` 及其模式变体都按语法错误处理，返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT id FROM public.events FOR UPDATE;
+-- ERROR: 42601
+SELECT id FROM public.events FOR SHARE;
+-- ERROR: 42601
+SELECT id FROM public.events FOR NO KEY UPDATE;
+-- ERROR: 42601
+SELECT id FROM public.events FOR KEY SHARE;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+LOCK TABLE public.events;
+-- ERROR: 42601
+LOCK TABLE public.events IN ACCESS EXCLUSIVE MODE;
+-- ERROR: 42601
+LOCK public.events IN SHARE MODE NOWAIT;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+advisory lock 函数不存在，按未知函数返回 `42883`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT pg_advisory_lock(1);
+-- ERROR: 42883
+SELECT pg_try_advisory_lock(1);
+-- ERROR: 42883
+SELECT pg_advisory_xact_lock(1);
+```
+
+```text
+SET
+ERROR:  42883
+ERROR:  42883
+ERROR:  42883
+```
+
+锁相关的 system catalog 视图与函数也不存在：查询 `pg_locks` 或 `pg_stat_activity` 返回 `42P01`，`pg_blocking_pids` 返回 `42883`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM pg_catalog.pg_locks;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM pg_catalog.pg_stat_activity;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT pg_blocking_pids(1);
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+`pg_catalog` 里没有任何名字里带 `lock` 或 `activity` 的视图：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT viewname
+FROM pg_catalog.pg_views
+WHERE schemaname = 'pg_catalog'
+  AND (viewname LIKE '%lock%' OR viewname LIKE '%activity%')
+ORDER BY viewname;
+```
+
+```text
+SET
+ viewname
+----------
+(0 rows)
+```
+
+- 遇到 `42601` 的语句不进入执行，会话保持可用；`42883` 与 `42P01` 同样是语句级错误，不在事务里时不影响后续语句。
+- 没有“锁住某行、其他会话等待直到释放”的语义；想靠 `FOR UPDATE` 串行化的写法要整体改掉，见下一节。
+- `SAVEPOINT` 同样不支持（`42601`），见[SQL 兼容性与差异](/appendixes/sql-compatibility/)。
+
+## 9. 不用锁的并发写法
+
+### 9.1 需要冲突检测时：用不声明主键的表
+
+不声明主键（或只声明 `UNIQUE`）的表有快照冲突判定：另一个会话在本次快照之后写同一张表，后到者立刻得到 `40001`。先建一张锁行表并写入一行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_lock;
+PURGE TABLE IF EXISTS public.events_lock;
+CREATE TABLE public.events_lock (name VARCHAR, holder VARCHAR);
+INSERT INTO public.events_lock VALUES ('nightly', 'free');
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+把锁行当成互斥量，可以做到失败即退的抢占式互斥（`try lock`），不会排队等待：
+
+```bash
+rm -f /tmp/hyleon-example/lockrow-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/lockrow-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.events_lock SET holder = 'worker-a' WHERE name = 'nightly';
+\! echo ready > /tmp/hyleon-example/lockrow-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/lockrow-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.events_lock SET holder = 'worker-b' WHERE name = 'nightly';
+SQL
+wait $A
+cat /tmp/hyleon-example/lockrow-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT name, holder FROM analytics.public.events_lock;
+SQL
+```
+
+```text
+SET
+ERROR:  40001
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+  name   |  holder
+---------+----------
+ nightly | worker-a
+(1 row)
+```
+
+- 先决条件是建一张不声明主键的“锁行表” `events_lock (name VARCHAR, holder VARCHAR)` 并写入 `('nightly', 'free')`；A 在事务里改写 `holder`，B 改同一行时立刻得到 `40001`，不会等待 A 结束。
+- 这是“失败即退”的 `try lock`：冲突方当场得到 `40001`，由应用层决定重试、退避还是跳过；没有排队与唤醒。
+- 冲突以表为范围，锁粒度是整张 `events_lock` 表：不同名字的锁行也会互相冲突。需要细粒度时用多张锁表，或按行号拆成多张表。
+- 锁行表不要声明 `PRIMARY KEY`，否则按第 4、5 节的规则不冲突，这个用法就失效了。
+
+### 9.2 需要幂等写入时：`ON CONFLICT`
+
+主键表上的 `ON CONFLICT` 按主键处理冲突：`DO NOTHING` 跳过冲突行，`DO UPDATE` 把冲突行改成 `EXCLUDED` 的值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO public.events VALUES (1, 10);
+INSERT INTO public.events VALUES (1, 99) ON CONFLICT (id) DO NOTHING;
+SELECT id, v FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;
+SELECT id, v FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | v
+----+----
+  1 | 10
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | v
+----+----
+  1 | 99
+(1 row)
+```
+
+- 普通主键表的写入按主键覆盖，`ON CONFLICT DO NOTHING` 把冲突行跳过（`Count` 为 0），`DO UPDATE` 则改写为 `EXCLUDED` 的值。
+- 并发写入时，主键表不做 `40001` 冲突判定（第 4、5 节），`ON CONFLICT` 处理的是写入与表内已有行之间的主键重复，不是并发会话之间的冲突。
+- 关于 `ON CONFLICT` 的完整用法与错误分支见[幂等写入与合并](/tutorial/upsert-and-merge/)。
+
+### 9.3 需要“主键冲突报错”时：严格唯一模式
+
+普通主键表的重复主键按覆盖处理，不报错。需要冲突时报错时，开启严格唯一模式 `hyleon_strict_unique`：普通 `INSERT` 缺 `ON CONFLICT` 返回 `0A000`，写了 `ON CONFLICT` 的写入照常执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_strict_unique = true;
+-- ERROR: 0A000
+INSERT INTO public.events VALUES (1, 123);
+INSERT INTO public.events VALUES (1, 123) ON CONFLICT (id) DO NOTHING;
+SELECT id, v FROM public.events ORDER BY id;
+SET hyleon_strict_unique = false;
+```
+
+```text
+SET
+SET
+ERROR:  0A000
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | v
+----+----
+  1 | 99
+(1 row)
+
+SET
+```
+
+- 严格唯一模式只改变“主键冲突时报错还是覆盖”，不改变并发判定：主键表上的并发写入仍然不返回 `40001`。
+- 严格唯一模式是会话级设置，示例末尾改回 `false`，不留下实例级副作用；完整规则见[约束完整指南](/sql-language/guides/constraints/)。
+
+## 10. 错误分支与 SQLSTATE
+
+| 场景 | SQLSTATE | 说明 |
+| --- | --- | --- |
+| `SELECT ... FOR UPDATE` / `FOR SHARE` / `FOR NO KEY UPDATE` / `FOR KEY SHARE` | `42601` | 语法错误；语句不执行，会话可用 |
+| `LOCK TABLE ...` 及模式变体、`LOCK ... NOWAIT` | `42601` | 语法错误 |
+| `pg_advisory_lock`、`pg_try_advisory_lock`、`pg_advisory_xact_lock` | `42883` | 函数不存在 |
+| 查 `pg_catalog.pg_locks`、`pg_catalog.pg_stat_activity` | `42P01` | 视图不存在 |
+| `pg_blocking_pids` | `42883` | 函数不存在 |
+| 无主键表改写撞上并发写入 | `40001` | 会话可继续；显式事务内后续语句返回 `25P02`，先 `ROLLBACK` |
+| 主键表改写撞上并发 DDL | `40001` | 在 `COMMIT` 处；整事务回滚 |
+| 严格唯一模式下缺 `ON CONFLICT` 的写入 | `0A000` | 当前版本不支持无冲突策略的写入 |
+| `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` | `42601` | 不支持保存点 |
+
+- `40001` 的处理都是回滚整事务后重试，见[事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)第 9 节。
+- 错误消息文本可能随版本调整，客户端按 SQLSTATE 分支。
+
+## 11. 限制与注意
+
+- 主键表上的并发 DML、`TRUNCATE` 与 `OPTIMIZE` 不参与 `40001` 冲突判定；两个会话同时改写同一行时，先提交的写入生效，后提交的写入静默不生效，没有报错也没有提示。需要“并发写入冲突时报错并重试”的语义时，不要在需要该语义的表上声明主键。
+- 主键表上的并发 DDL 与 `CREATE INDEX` 仍然冲突，冲突点在 `COMMIT`；失败方整事务回滚后重试。
+- 没有行锁、没有 `LOCK TABLE`、没有 advisory lock，也没有 `pg_locks` / `pg_stat_activity`；`SELECT ... FOR UPDATE` 一类写法一律 `42601`，`pg_advisory_lock` 一类函数一律 `42883`。
+- 需要“抢到才做、抢不到立即失败”的互斥时，用不声明主键的表做锁行（第 9.1 节）；它按表判定冲突、没有等待队列，粒度是整张表。
+- 主键表的并发写入按行合并、先提交者生效，这与“最后写入覆盖”的直觉相反；需要“后写胜”时用版本列或时间戳列显式比较，并在写入前重读最新值。
+- 并发重试循环要有上限和退避；连续 `40001` 说明多个会话在争抢同一张表，先在业务层错开写入或缩短事务。
+- 主键表的覆盖语义、严格唯一模式与 `ON CONFLICT` 的完整规则见[约束完整指南](/sql-language/guides/constraints/)；冲突规则的全貌见[事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)。
+
+## 12. 相关
+
+- [事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)：冲突规则总览、快照可见性、`40001` 后的回滚与重试。
+- [约束完整指南](/sql-language/guides/constraints/)：主键覆盖、唯一约束、严格唯一模式与 `ON CONFLICT`。
+- [约束与唯一性](/tutorial/constraints-and-uniqueness/)：四类约束的快速开始演练。
+- [幂等写入与合并](/tutorial/upsert-and-merge/)：`ON CONFLICT` 与 `MERGE INTO` 的实测用法。
+- [事务与回滚](/tutorial/transactions/)：显式事务边界与失败事务。
+- [多会话并发与写入可见性](/tutorial/concurrency-and-sessions/)：多会话的入门演练。
+- [数据修改完整指南](/sql-language/guides/data-modification/)：INSERT、UPDATE、DELETE、MERGE 与 TRUNCATE 的写入行为。
+- [SQL 兼容性与差异](/appendixes/sql-compatibility/)：与 PostgreSQL 不同的行为与改写方式。

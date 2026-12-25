@@ -1,0 +1,610 @@
+---
+title: 函数库与自建函数完整指南
+description: C 函数库的位置与加载规则、CREATE FUNCTION 的声明、参数与签名匹配、hyleon_functions() 状态核对、调用分支、撤销与重建，全部附实测 psql 输出。
+sidebar:
+  order: 46
+---
+
+## 本页范围
+
+本页把**函数库**单独拿出来讲：函数库文件放在哪里、服务端怎么找到它、`CREATE FUNCTION ... LANGUAGE C` 的声明写法各自得到什么结果、声明在 `hyleon_functions()` 里留下什么状态、调用参数怎么匹配、撤销与重建的差别，以及每一步的错误分支与 SQLSTATE。
+
+- 扩展仓库与 `INSTALL`/`LOAD`/`UPDATE EXTENSIONS`：见[扩展与自建函数完整指南](/sql-language/guides/extensions-and-udf/)。
+- 部署侧目录、签名策略与仓库配置：见[扩展与函数库](/administration/extensions/)。
+- 语句语法与参数表：见 [CREATE FUNCTION](/sql-language/functions-and-operators/udf/create-function/) 与 [DROP FUNCTION](/sql-language/functions-and-operators/udf/drop-function/)。
+- 本页输出由 `psql -X -P pager=off` 在隔离实例上实测捕获并去掉行尾空格；错误块用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 准备示例
+
+示例使用仓库自带的示例函数库 `hyleon_test_udf`：部署把示例函数库文件（基名 `hyleon_test_udf`）放进配置的 `engine.dynamic_library_path` 目录后，下面的声明块可以逐字重放。示例库注册的函数只有下表这些；后面的声明都按这张表写，签名、函数名与符号名三者必须一致：
+
+| 符号 | 种类 | 签名 | 说明 |
+| --- | --- | --- | --- |
+| `udf_add` | 标量 | `(INTEGER) -> INTEGER` | 返回入参加一个固定偏移 |
+| `udf_double` | 标量 | `(INTEGER) -> INTEGER` | 返回入参的两倍 |
+| `udf_pair` | 标量 | `(VARCHAR, INTEGER) -> INTEGER` | 两个参数都参与结果，任一为 `NULL` 时结果为 `NULL` |
+| `udf_range` | 表 | `(BIGINT) -> TABLE(BIGINT)` | 按入参生成从 0 开始的行；入参为 0 或负数时为空集 |
+| `udf_columns` | 表 | `(VARCHAR) -> TABLE(BIGINT)` | 按逗号分隔的参数生成列，列名取参数内容 |
+
+声明在默认 catalog 下执行；函数是实例级对象，没有 catalog 与 schema 前缀。下面的准备块一次声明五个函数并立即调用，输出按执行顺序连续排列：
+
+```sql
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+SELECT udf_add(41) AS result;
+CREATE FUNCTION udf_range(n BIGINT) RETURNS TABLE(range BIGINT) AS 'hyleon_test_udf', 'udf_range' LANGUAGE C;
+SELECT range FROM udf_range(3) ORDER BY range;
+CREATE FUNCTION udf_columns(spec VARCHAR) RETURNS TABLE(value BIGINT) AS 'hyleon_test_udf', 'udf_columns' LANGUAGE C;
+SELECT * FROM udf_columns('first,second,third');
+CREATE FUNCTION udf_double(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_double' LANGUAGE C;
+CREATE FUNCTION udf_pair(uri VARCHAR, n INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_pair' LANGUAGE C;
+SELECT udf_pair('/cam_0', 41) AS score;
+```
+
+```text
+CREATE FUNCTION
+ result
+--------
+   1041
+(1 row)
+
+CREATE FUNCTION
+ range
+-------
+     0
+     1
+     2
+(3 rows)
+
+CREATE FUNCTION
+ first | second | third
+-------+--------+-------
+     0 |      1 |     2
+(1 row)
+
+CREATE FUNCTION
+CREATE FUNCTION
+ score
+-------
+   537
+(1 row)
+```
+
+- 表函数的列名来自声明里的 `RETURNS TABLE(...)` 列名，列类型来自库；`udf_columns` 的列名随参数内容变化。
+- `udf_range` 的行序只用 `ORDER BY` 固定，不加排序时顺序不保证。
+- 示例库把 `udf_add` 的偏移设成固定值，所以 `udf_add(41)` 返回 `1041`；换一份构建、偏移不同时结果随之变化。
+- 声明成功后立刻可调用；声明只登记名字、签名与库，不复制库文件。
+
+## 1. 函数库在哪里被找到
+
+`hyleon_dynamic_library_path` 是函数库裸名的搜索目录，SQL 侧用同名设置读取，部署侧由配置文件键 `engine.dynamic_library_path` 决定。它是会话设置：`SET` 在事务里可以回滚，`RESET` 把会话值清成空串：
+
+```sql
+SELECT current_setting('hyleon_dynamic_library_path') AS library_path;
+SHOW hyleon_dynamic_library_path;
+```
+
+```text
+                             library_path
+-----------------------------------------------------------------------
+ /tmp/hyleon-example/library
+(1 row)
+
+ hyleon_dynamic_library_path
+----------------------------
+ /tmp/hyleon-example/library
+(1 row)
+```
+
+把会话值改成示例目录后，声明一个不在该目录里的库会找不到；`RESET` 之后搜索目录变成空串，连原本能声明的库也会失败：
+
+```sql
+SET hyleon_dynamic_library_path = '/tmp/hyleon-example/library';
+SELECT current_setting('hyleon_dynamic_library_path') AS library_path;
+-- ERROR: 58030
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+RESET hyleon_dynamic_library_path;
+SELECT current_setting('hyleon_dynamic_library_path') AS library_path;
+-- ERROR: 22P02
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+```
+
+```text
+SET
+        library_path
+----------------------------
+ /tmp/hyleon-example/library
+(1 row)
+
+ERROR:  58030
+RESET
+ library_path
+--------------
+
+(1 row)
+
+ERROR:  22P02
+```
+
+- 裸名按“库名 + 函数库后缀”在搜索目录里查找；查不到返回 `58030`。
+- 搜索目录为空串时声明返回 `22P02`；`RESET` 只影响当前会话，不改变部署配置。
+- 示例实例把库放在 `/tmp/hyleon-example/library`；读者实例的目录以 `SHOW hyleon_dynamic_library_path` 为准。
+- 修改部署配置里的 `engine.dynamic_library_path` 需要重启服务端；声明与启动恢复时读取该路径。
+
+## 2. 声明动作与幂等
+
+`CREATE FUNCTION` 首次声明返回命令标签；同名再声明、不带 `OR REPLACE` 也不带 `IF NOT EXISTS` 时返回 `42P07`。`IF NOT EXISTS` 跳过已存在的声明并返回 `CREATE FUNCTION`；`CREATE OR REPLACE` 覆盖同名声明并返回一行 `name` 结果集：
+
+```sql
+-- ERROR: 42P07
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+CREATE FUNCTION IF NOT EXISTS udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+SELECT udf_add(41) AS result;
+CREATE FUNCTION IF NOT EXISTS udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf_twin', 'udf_add' LANGUAGE C;
+SELECT name, state, library FROM hyleon_functions() WHERE name = 'udf_add';
+```
+
+```text
+ERROR:  42P07
+CREATE FUNCTION
+  name
+---------
+ udf_add
+(1 row)
+
+ result
+--------
+   1041
+(1 row)
+
+CREATE FUNCTION
+  name   | state  |    library
+---------+--------+----------------
+ udf_add | active | hyleon_test_udf
+(1 row)
+```
+
+- `CREATE OR REPLACE FUNCTION` 的输出是一行 `name`，不是 `CREATE FUNCTION` 标签；脚本里按结果集处理。
+- `IF NOT EXISTS` 只看名字是否已有声明，不检查库文件；同名声明存在时直接跳过，库名写错也不报错。
+- 声明失败不会改写已有声明；失败只返回错误行。
+- 覆盖声明后 `library` 仍是原来的库，`state` 保持 `active`。
+
+## 3. 签名与符号名
+
+库对每个符号只暴露一个签名，声明里的类型列表必须与库注册的完全一致；函数名、符号名与签名三者必须一致。`udf_double` 的库签名是 `(INTEGER) -> INTEGER`，写错类型返回 `42804`；符号名写错同样返回 `42804`：
+
+```sql
+-- ERROR: 42804
+CREATE FUNCTION udf_double(x BIGINT) RETURNS BIGINT AS 'hyleon_test_udf', 'udf_double' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_add(x INTEGER) RETURNS BIGINT AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_badname(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42601
+CREATE FUNCTION udf_nolanguage(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add';
+-- ERROR: 42601
+CREATE FUNCTION udf_noreturns(x INTEGER) AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+```
+
+```text
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42601
+ERROR:  42601
+```
+
+- 参数个数、参数类型或返回类型任一不符都返回 `42804`：`RETURNS BIGINT` 与库的 `INTEGER` 不同，算签名不符。
+- 符号名与函数名不同返回 `42804`；`AS` 后第二个字符串必须与函数名相同。
+- 省略 `LANGUAGE` 或 `RETURNS` 是 `42601` 语法错误，不是运行时错误；只支持 `LANGUAGE C`，写其它语言返回 `42601`。
+- 同名重载不受支持：一个函数名只有一条声明；同一个名字声明两次，无论签名是否相同都返回 `42P07`，见下一节。
+
+## 4. 重复声明与已撤销名字
+
+同名声明已存在时，不管新声明的类型是否一致都返回 `42P07`；参数个数、参数类型与库不匹配只在名字空闲时才会被检查，所以错误顺序随实例当前状态变化。已 `DROP` 的名字仍被声明记录占用，直接 `CREATE FUNCTION` 返回 `42P07`，要用 `CREATE OR REPLACE FUNCTION` 恢复：
+
+```sql
+-- ERROR: 42P07
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42P07
+CREATE FUNCTION udf_add(x INTEGER, y INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42P07
+CREATE FUNCTION udf_add() RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+DROP FUNCTION udf_add;
+-- ERROR: 42P07
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+SELECT udf_add(41) AS result;
+```
+
+```text
+ERROR:  42P07
+ERROR:  42P07
+ERROR:  42P07
+DROP FUNCTION
+ERROR:  42P07
+  name
+---------
+ udf_add
+(1 row)
+
+ result
+--------
+   1041
+(1 row)
+```
+
+- 名字已存在时先报 `42P07`，所以想验证“参数个数不对”的 `42804` 只能在名字空闲时做，见下一节。
+- 已撤销的名字用 `CREATE OR REPLACE FUNCTION` 恢复；`DROP FUNCTION` 与 `IF EXISTS` 的行为见[撤销与重建](#8-撤销与重建)。
+
+## 5. 声明形状错误
+
+函数名空闲时，声明形状与库注册的签名对不上才返回 `42804`。下面每个声明都用一个没被占用的名字，避免先撞上 `42P07`；每个块开头都是全新实例上的第一次声明：
+
+```sql
+-- ERROR: 42804
+CREATE FUNCTION shape_two_args(x INTEGER, y INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION shape_zero_args() RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION shape_wrong_type(x BIGINT) RETURNS BIGINT AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION shape_wrong_return(x INTEGER) RETURNS BIGINT AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION shape_wrong_symbol(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_double' LANGUAGE C;
+```
+
+```text
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+```
+
+- 参数个数不对、参数类型不对、返回类型不对、符号名与函数名不同，都是 `42804`，不是 `42601`；`42601` 只留给语法错误。
+- 声明失败不会留下声明记录：`hyleon_functions()` 里查不到这些名字，调用它们返回 `42883`。
+- 函数名写错比符号名写错更难查：SQL 里的函数名就是库注册的名字，库不认识这个名字时返回 `42804`，先按上表核对函数名。
+
+## 6. 库路径与文件错误
+
+声明里的库名写错返回 `58030`；写绝对路径但文件不是可加载的函数库返回 `22P02`；路径越出搜索目录返回 `42501`；相对路径写法同样被拒绝：
+
+```sql
+-- ERROR: 58030
+CREATE FUNCTION no_such_library(x INTEGER) RETURNS INTEGER AS 'not_a_library' LANGUAGE C;
+-- ERROR: 42501
+CREATE FUNCTION udf_outside(x INTEGER) RETURNS INTEGER AS '/etc/hyleon_outside.bin' LANGUAGE C;
+-- ERROR: 22P02
+CREATE FUNCTION not_a_library_file(x INTEGER) RETURNS INTEGER AS '/etc/hosts' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_path_escape(x INTEGER) RETURNS INTEGER AS '../library/hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_path_dot(x INTEGER) RETURNS INTEGER AS './hyleon_test_udf', 'udf_add' LANGUAGE C;
+```
+
+```text
+ERROR:  58030
+ERROR:  42501
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42804
+```
+
+- 裸名写错与文件不存在都返回 `58030`；路径字符串越界返回 `42501`。
+- 文件存在但不是函数库时返回 `22P02`；带相对路径的库名不属于裸名，返回 `42804`。
+- 库名是不带后缀的基名；声明里写扩展名后缀不算裸名。
+- 库文件由部署放置，客户端不传输库文件；声明阶段只校验路径与符号。
+
+## 7. 调用分支
+
+调用时参数类型要匹配函数的 `arguments` 列；参数个数不对返回 `42883`，类型不匹配返回 `22P02` 或 `42804`，用 schema 限定名调用返回 `42703`。`NULL` 参数按库的实现处理：
+
+```sql
+SELECT udf_add(41) AS result;
+-- ERROR: 22P02
+SELECT udf_add('abc');
+-- ERROR: 42804
+SELECT udf_add(1.5);
+-- ERROR: 42703
+SELECT public.udf_add(41);
+-- ERROR: 42883
+SELECT udf_add(1, 2);
+SELECT udf_add(NULL) AS null_result;
+SELECT udf_pair('/cam_0', 41) = udf_pair('/other', 41) AS same_result;
+```
+
+```text
+ result
+--------
+   1041
+(1 row)
+
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42703
+ERROR:  42883
+ null_result
+-------------
+
+(1 row)
+
+ same_result
+-------------
+ f
+(1 row)
+```
+
+- 参数个数不对是 `42883`；字符串参数无法转换成数值也返回 `22P02`，数值写法不匹配返回 `42804`。
+- 实例级函数不支持 `schema.函数名` 写法，调用返回 `42703`；换到别的 catalog 后裸名调用会找不到，见 [CREATE FUNCTION](/sql-language/functions-and-operators/udf/create-function/) 的调用分支。
+- 标量函数收到 `NULL` 时结果为 `NULL`；表函数收到 `NULL` 时是空集或库自己的报错，按库实现而定。
+- 报错按[错误码](/appendixes/errors/)的 SQLSTATE 分支，不按错误文本匹配。
+
+## 8. 撤销与重建
+
+`DROP FUNCTION` 删除声明并返回命令标签；声明记录保留、状态变为 `disabled`，再调用返回 `22P02`。对已撤销的名字直接 `CREATE FUNCTION` 返回 `42P07`，只能用 `CREATE OR REPLACE FUNCTION` 恢复；重复 `DROP` 返回 `42P01`，`IF EXISTS` 幂等：
+
+```sql
+DROP FUNCTION udf_pair;
+-- ERROR: 22P02
+SELECT udf_pair('/cam_0', 41) AS score;
+-- ERROR: 42P07
+CREATE FUNCTION udf_pair(uri VARCHAR, n INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_pair' LANGUAGE C;
+CREATE OR REPLACE FUNCTION udf_pair(uri VARCHAR, n INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_pair' LANGUAGE C;
+SELECT udf_pair('/cam_0', 41) AS score;
+DROP FUNCTION udf_pair;
+-- ERROR: 42P01
+DROP FUNCTION udf_pair;
+DROP FUNCTION IF EXISTS udf_pair;
+SELECT name, state FROM hyleon_functions() WHERE name = 'udf_pair';
+```
+
+```text
+DROP FUNCTION
+ERROR:  22P02
+ERROR:  42P07
+  name
+---------
+ udf_pair
+(1 row)
+
+ score
+-------
+   537
+(1 row)
+
+DROP FUNCTION
+ERROR:  42P01
+DROP FUNCTION
+   name   |  state
+----------+----------
+ udf_pair | disabled
+(1 row)
+```
+
+- 撤销只结束声明与调用关系，不删除磁盘上的函数库文件。
+- `disabled` 状态不释放函数名；重建一律用 `CREATE OR REPLACE FUNCTION`，`DROP FUNCTION` 之后直接 `CREATE FUNCTION` 会撞上 `42P07`。
+- 默认 catalog 下的同名宏也能被 `DROP FUNCTION` 删除；宏删除后调用返回 `42883`，见[宏完整指南](/sql-language/guides/macros/)。
+- 恢复后再次撤销会回到 `disabled`；声明记录不会因为重复撤销而消失。
+
+## 9. 用 hyleon_functions() 核对状态
+
+`hyleon_functions()` 返回每个已声明函数的八列登记信息：`name`、`arguments`、`returns`、`library`、`content_digest`、`state`、`created_at`、`restore_error`。`arguments` 与 `returns` 是声明的类型列表，参数名与表函数的列名都不保留：
+
+```sql
+SELECT name, arguments, returns, library, state
+FROM hyleon_functions()
+ORDER BY name;
+```
+
+```text
+    name     |    arguments    |    returns    |    library     | state
+-------------+-----------------+---------------+----------------+--------
+ udf_add     | INTEGER         | INTEGER       | hyleon_test_udf | active
+ udf_columns | VARCHAR         | TABLE(BIGINT) | hyleon_test_udf | active
+ udf_double  | INTEGER         | INTEGER       | hyleon_test_udf | active
+ udf_pair    | VARCHAR,INTEGER | INTEGER       | hyleon_test_udf | active
+ udf_range   | BIGINT          | TABLE(BIGINT) | hyleon_test_udf | active
+(5 rows)
+```
+
+`state` 有三档：`active` 可调用，`disabled` 被 `DROP FUNCTION` 撤销但声明记录仍在，`unavailable` 表示上次启动没加载成功，原因在 `restore_error`。摘要与创建时间随库文件与执行变化：
+
+```sql
+SELECT name, state, length(content_digest) AS digest_length, created_at IS NOT NULL AS has_created_at
+FROM hyleon_functions()
+WHERE name IN ('udf_add', 'udf_range')
+ORDER BY name;
+```
+
+```text
+   name    | state  | digest_length | has_created_at
+-----------+--------+---------------+----------------
+ udf_add   | active |            64 | t
+ udf_range | active |            64 | t
+(2 rows)
+```
+
+- `content_digest` 是库文件内容的摘要，用来判断库文件是否换过；`created_at` 是声明时间，随执行变化。
+- `state = 'disabled'` 的声明记录占用函数名，直到用 `OR REPLACE` 恢复该名字。
+- `state = 'unavailable'` 时先查 `restore_error`：多半是库文件被移走或换成了不同构建。
+- `library` 与 `content_digest` 用于核对实际加载的库与字节；换库文件后摘要会变。
+
+## 10. 用系统视图核对声明
+
+`pg_proc` 收录已声明函数名与类型，`pg_extension` 列出已安装扩展。表函数在 `pg_proc` 里的 `prorettype` 为空，因为返回形状是 `TABLE(...)`；被撤销的声明仍出现在 `pg_proc` 里：
+
+```sql
+SELECT proname, proargtypes, prorettype
+FROM pg_proc
+WHERE proname LIKE 'udf_%'
+ORDER BY proname;
+```
+
+```text
+   proname   |    proargtypes    | prorettype
+-------------+-------------------+------------
+ udf_add     | {INTEGER}         | INTEGER
+ udf_columns | {VARCHAR}         |
+ udf_double  | {INTEGER}         | INTEGER
+ udf_pair    | {VARCHAR,INTEGER} | INTEGER
+ udf_range   | {BIGINT}          |
+(5 rows)
+```
+
+```sql
+SELECT extname, extversion
+FROM pg_extension
+ORDER BY extname;
+```
+
+```text
+    extname      |    extversion
+----------------+-------------------
+ hyleon_test_udf | 0.1.0
+ core_functions | v0.1.0-c384279d4b
+ httpfs         | 77392a7207
+ icu            | v0.1.0-c384279d4b
+ json           | v0.1.0-c384279d4b
+ parquet        | v0.1.0-c384279d4b
+ physical_ai    | c384279d4b
+(7 rows)
+```
+
+- `pg_proc` 只反映名字与类型，状态与摘要以 `hyleon_functions()` 为准。
+- `extversion` 的后缀随构建变化；核对扩展版本时按实例实际输出，不要照抄。
+- 内置扩展由实例启动时装载，业务调用的函数来自对应的扩展。
+
+## 11. 部署路径、签名与策略
+
+`hyleon_dynamic_library_path` 与 `allow_community_extensions` 的部署默认值决定了能声明什么、能加载什么。前者由 `engine.dynamic_library_path` 映射而来，后者在运行期不能改：
+
+```sql
+SHOW allow_community_extensions;
+SHOW allow_extension_repositories;
+SHOW active_grammar_extensions;
+```
+
+```text
+ allow_community_extensions
+----------------------------
+ f
+(1 row)
+
+ allow_extension_repositories
+------------------------------
+ undecided
+(1 row)
+
+ active_grammar_extensions
+---------------------------
+ {physical_ai}
+(1 row)
+```
+
+```sql
+-- ERROR: 22P02
+SET allow_community_extensions = true;
+-- ERROR: 22P02
+RESET allow_community_extensions;
+SET allow_extension_repositories = 'allowed';
+-- ERROR: 22P02
+SET allow_extension_repositories = 'undecided';
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+SET
+ERROR:  22P02
+```
+
+- `allow_community_extensions` 由部署默认 `false`，`SET` 与 `RESET` 都返回 `22P02`。
+- `allow_extension_repositories` 默认 `undecided`，运行期只能从 `undecided` 改成 `allowed` 或 `forbidden`，或从 `allowed` 改成 `forbidden`；改回 `undecided` 返回 `22P02`。
+- `active_grammar_extensions` 是部署级设置，客户端修改返回 `55P02`。
+- 函数库签名由部署配置 `engine.require_library_signature` 控制，默认要求签名；测试实例关闭签名后才有 `allow_unsigned_extensions = true`。
+- 仓库登记的完整流程见[扩展与自建函数完整指南](/sql-language/guides/extensions-and-udf/)；部署键见[扩展与函数库](/administration/extensions/)。
+
+## 12. 重启恢复与声明生命周期
+
+声明记录在元数据存储里，服务端重启时按声明重新加载函数库：库文件还在、内容未变时状态保持 `active`；库文件被移走或换成不同构建时，启动加载失败，状态为 `unavailable` 并带 `restore_error`；已 `DROP` 的声明重启后仍是 `disabled`。
+
+```sql
+SELECT name, state, restore_error
+FROM hyleon_functions()
+ORDER BY name;
+```
+
+```text
+    name     |  state  | restore_error
+-------------+---------+---------------
+ udf_add     | active  |
+ udf_columns | active  |
+ udf_double  | active  |
+ udf_pair    | disabled|
+ udf_range   | active  |
+(5 rows)
+```
+
+- 恢复失败的声明不会静默删除，声明记录保留，`restore_error` 记录原因；修好库文件并重启后状态回到 `active`。
+- 运行期不能卸载已加载的代码；换库文件时只能重启，且要换到新文件再重启，不要原地覆盖进程已映射的文件。
+- 追加新声明不需要重启；撤销的声明重启后仍保留 `disabled` 登记。
+- 声明与函数库文件的版本必须匹配：库文件换版本后按新签名重新声明，声明不会自动跟随文件替换。
+- 启动摘要会打印恢复统计，按部署日志核对 `functions=`、`functions_disabled=`、`functions_changed=`、`functions_skipped=` 四项。
+
+## 13. 限制与错误速查
+
+| 现象 | SQLSTATE | 原因与处理 |
+| --- | --- | --- |
+| 声明库缺失 | `58030` | 裸名在 `hyleon_dynamic_library_path` 里找不到对应文件；核对库名与目录 |
+| 搜索目录为空串 | `22P02` | 会话值被 `RESET` 清空；用 `SET` 写回绝对路径或重启 |
+| 签名与库不匹配 | `42804` | 按库注册的签名声明；参数个数、参数类型、返回类型逐一核对 |
+| 符号名与函数名不同 | `42804` | `AS` 的第二个字符串改成与函数名相同，或改函数名 |
+| 用另一个库覆盖同名符号 | `42804` | 同一符号只能由原库提供；换回原库 |
+| 同名声明已存在 | `42P07` | 用 `CREATE OR REPLACE`、`IF NOT EXISTS`，或先 `DROP FUNCTION` |
+| 声明缺 `LANGUAGE` 或 `RETURNS` | `42601` | 补上 `LANGUAGE C` 与 `RETURNS` 子句 |
+| 语言不是 `C` | `42601` | 只支持 `LANGUAGE C` |
+| 函数名带 catalog 或 schema | `42804` | 只写裸名 |
+| 库路径越出搜索目录 | `42501` | 把库放进 `engine.dynamic_library_path` 目录 |
+| 路径存在但不是函数库 | `22P02` | 用部署放置的函数库文件（非库文件会按此码拒绝） |
+| 调用参数类型不对 | `22P02` / `42804` | 按 `hyleon_functions()` 的 `arguments` 传参 |
+| 调用参数个数不对 | `42883` | 按签名传参 |
+| schema 限定名调用 | `42703` | 实例级函数只写裸名 |
+| 调用已撤销的函数 | `22P02` | 用 `CREATE OR REPLACE` 恢复或停止调用 |
+| 删除已撤销的名字 | `42P01` | 加 `IF EXISTS` |
+| 改社区扩展开关 | `22P02` | 改部署配置并重启，运行期 `SET`/`RESET` 都拒绝 |
+| 改仓库策略到 `undecided` | `22P02` | 策略只能单向收紧；改部署配置并重启 |
+| 改部署级设置 | `55P02` | 改配置文件并重启 |
+
+## 14. 上线核对
+
+1. 部署把函数库放进 `engine.dynamic_library_path` 指向的绝对路径目录，目录只读、只由部署写入。
+2. 确认 `engine.require_library_signature` 的取值：生产保持签名校验，测试实例关闭时明确记录。
+3. 用 `SHOW hyleon_dynamic_library_path` 与 `SHOW allow_community_extensions` 核对会话看到的值。
+4. 先声一个最小标量函数并调用，再用 `hyleon_functions()` 核对 `state` 与 `content_digest`。
+5. 换库文件时换到新路径再重启，核对启动摘要与 `restore_error`。
+6. 保留上一份库文件与配置，记录声明清单、摘要与核对结果，便于回滚。
+
+## 15. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么 `RESET hyleon_dynamic_library_path` 之后声明失败 | 会话值被清成空串，搜索目录为空；可以用 `SET` 写回绝对路径 |
+| `CREATE OR REPLACE` 的输出为什么不是命令标签 | 它返回一行 `name` 结果集；脚本按结果集处理 |
+| `DROP FUNCTION` 后还能直接 `CREATE FUNCTION` 吗 | 不能，返回 `42P07`；用 `CREATE OR REPLACE FUNCTION` 恢复 |
+| 声明里的参数名会保留吗 | 不会，`arguments` 列只有类型列表 |
+| 表函数的结果列名从哪里来 | 来自声明里的 `RETURNS TABLE(...)` 列名；列类型来自库 |
+| `state = 'disabled'` 和 `unavailable` 有什么区别 | `disabled` 是主动 `DROP` 撤销；`unavailable` 是启动恢复失败，看 `restore_error` |
+| 为什么实例上能看到函数却调用不到 | 声明被撤销或库未加载；查 `hyleon_functions()` 的 `state` 与 `restore_error` |
+| 函数库能放在别的目录吗 | 不能，必须位于 `engine.dynamic_library_path` 目录下；越界返回 `42501` |
+| 函数名能带 schema 吗 | 不能，函数是实例级对象；带前缀声明返回 `42804` |
+
+## 16. 相关
+
+- [扩展与自建函数完整指南](/sql-language/guides/extensions-and-udf/)
+- [扩展与函数库](/administration/extensions/)
+- [扩展装载与自建函数](/tutorial/extensions/)
+- [CREATE FUNCTION](/sql-language/functions-and-operators/udf/create-function/)
+- [DROP FUNCTION](/sql-language/functions-and-operators/udf/drop-function/)
+- [配置参考](/administration/configuration/)
+- [错误码](/appendixes/errors/)

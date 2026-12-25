@@ -1,0 +1,596 @@
+---
+title: SET LOCAL 的作用域实测
+description: SET LOCAL 在不同层设置上的边界：全局级设置（如 default_null_order）的 SET LOCAL 只留在当前事务里，ROLLBACK 或 COMMIT 后回到会话层值，不写全局值也不泄漏到其他会话；覆盖 SET SESSION 的会话层值；与普通 SET、RESET 的先手顺序；全局专用设置（threads、memory_limit）拒绝 SET LOCAL（42P01）；SET LOCAL search_path；以及错误分支与 SQLSTATE。
+sidebar:
+  order: 68
+---
+
+## 本页范围
+
+显式事务里改会话级设置的一般演练（事务里多次 `SET`、`SET LOCAL` 与 `SET` 混用、`search_path`、`RESET`、失败事务）见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)第 2 至 3 节；`SET`、`RESET` 的语法与字面量写法见[SQL 设置完整指南](/sql-language/guides/sql-settings/)。本页把 `SET LOCAL` 单独拿出来，按设置所在的层逐项实测：全局级设置的 `SET LOCAL` 怎样不写全局值、不泄漏到其他会话，覆盖 `SET SESSION` 后回滚到哪个值，同一事务里先普通 `SET` 再 `SET LOCAL` 留下什么，`RESET` 清不清掉 `SET LOCAL` 的值，哪些设置拒绝 `SET LOCAL`（`42P01`），以及 `SET LOCAL search_path` 的结果。
+
+示例在 `analytics` 库的 `public` schema 下执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 `ERROR:  <SQLSTATE>`。每段示例都以 `USE analytics;` 开头、结束时恢复自己改过的全局设置，可以按顺序重跑。设置的作用域与默认值以[配置索引](/appendixes/config-index/)为准，语句语法见 [SET](/sql-language/other-statements/set/)、[RESET](/sql-language/other-statements/reset/) 与 [BEGIN / COMMIT / ROLLBACK](/sql-language/other-statements/transaction/)。
+
+## 1. 三层设置与 SET LOCAL 的边界
+
+运行期设置按作用域分层，`SET LOCAL` 在各层的结果不同：
+
+| 层 | 典型设置 | `SET` | `SET LOCAL`（事务内） | 事务 `ROLLBACK` | 对其他会话 |
+| --- | --- | --- | --- | --- | --- |
+| 会话级（`scope = session`） | `timezone`、`search_path`、`enable_progress_bar`、`default_transaction_read_only` | 只改当前连接 | 只到 `COMMIT` 或 `ROLLBACK` 为止 | 回到事务前的会话值 | 不可见 |
+| 全局级（`scope = global`，有会话层） | `default_null_order`、`default_order`、`errors_as_json`、`max_execution_time` | 立即对当前会话和之后的新会话生效 | 只到 `COMMIT` 或 `ROLLBACK` 为止，不写全局 | 回到事务前的会话值（`SET SESSION` 改过的回那个值） | 普通 `SET` 立即可见；`SET LOCAL` 不可见 |
+| 全局专用（没有会话层） | `threads`、`memory_limit` | 改全局 | 拒绝，`42P01`，事务进入失败状态 | —— | —— |
+| 部署级只读 | `hyleon_metadata_path`、`hyleon_metadata_backend`、`hyleon_metadata_dsn`、`hyleon_metadata_pool_size` | 拒绝，`55P02` | 拒绝，`55P02` | —— | —— |
+
+- “会话层”指当前连接自己保存的一份覆盖值：普通 `SET` 写全局值，当前连接的会话层也记一份，所以同一连接与之后的新连接读到的都是新值。
+- 全局设置里有一部分没有会话层（`threads`、`memory_limit` 实测如此），`SET LOCAL` 没有可暂存的位置，返回 `42P01`；其余全局设置（如 `default_null_order`）按上表处理。
+- 一个全局设置有没有会话层，实测方法是事务里 `SET LOCAL <名> = <值>`：成功即按全局级有会话层处理，返回 `42P01` 即全局专用。
+
+先建 `analytics` 库并切进去；`CREATE DATABASE` 返回单行 `ok` 结果集，`USE` 返回 `SET`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+```
+
+`pg_settings` 只列引擎层设置，`timezone`、`default_transaction_read_only` 等协议层设置要从 `SHOW` 或 `current_setting()` 读。先看四个引擎设置的 `context` 与 `source`：
+
+```sql
+USE analytics;
+SELECT name, setting, context, source FROM pg_catalog.pg_settings WHERE name IN ('default_null_order', 'threads', 'memory_limit', 'enable_progress_bar') ORDER BY name;
+SHOW timezone;
+SHOW search_path;
+```
+
+```text
+SET
+        name         |  setting   | context | source
+---------------------+------------+---------+---------
+ default_null_order  | NULLS_LAST | default | default
+ enable_progress_bar | false      | default | default
+ memory_limit        | 48.0 GiB   | default | default
+ threads             | 30         | default | default
+(4 rows)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+```
+
+- `source` 为 `default` 表示取的是默认值；`context` 是引擎视图里的字段，不等于作用域，作用域以配置索引的 `Scope` 列为准。
+- `SHOW timezone` 与 `SHOW search_path` 来自协议层会话设置，`pg_settings` 里没有这两行。
+
+## 2. 全局级设置的 `SET LOCAL`：不写全局值
+
+全局级设置（如 `default_null_order`）有会话层，`SET LOCAL` 在事务里生效，但只留在当前连接的这个事务：`ROLLBACK` 之后回到事务前的值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET LOCAL default_null_order = 'NULLS_FIRST';
+SELECT current_setting('default_null_order') AS v;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS v;
+```
+
+```text
+SET
+BEGIN
+SET
+      v
+-------------
+ NULLS_FIRST
+(1 row)
+
+ROLLBACK
+     v
+------------
+ NULLS_LAST
+(1 row)
+```
+
+同样的语句把 `ROLLBACK` 换成 `COMMIT`，事务内看到新值，提交后仍是会话值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET LOCAL default_null_order = 'NULLS_FIRST';
+SELECT current_setting('default_null_order') AS v;
+COMMIT;
+SELECT current_setting('default_null_order') AS v;
+```
+
+```text
+SET
+BEGIN
+SET
+      v
+-------------
+ NULLS_FIRST
+(1 row)
+
+COMMIT
+     v
+------------
+ NULLS_LAST
+(1 row)
+```
+
+紧接着用一条新连接（新的 `psql` 进程）读取同一设置，看到的还是默认的 `NULLS_LAST`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT current_setting('default_null_order') AS v;
+```
+
+```text
+SET
+     v
+------------
+ NULLS_LAST
+(1 row)
+```
+
+- `SET LOCAL default_null_order = 'NULLS_FIRST'` 只在事务内可见；`COMMIT` 或 `ROLLBACK` 之后当前连接与之后的新连接都读不到它。
+- 对比第 9 节的普通 `SET`：普通 `SET` 会立刻改掉全局值，并且 `ROLLBACK` 不回退。
+- 会话级设置（如 `timezone`）的 `SET LOCAL` 与这里的结果一样随 `COMMIT` 或 `ROLLBACK` 结束，演练见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)第 2 节。
+
+事务内直接查 `pg_settings` 也能看到临时值：`setting` 与 `reset_val` 都是 `NULLS_FIRST`，`source` 仍是 `default`；`ROLLBACK` 后两列都回到 `NULLS_LAST`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET LOCAL default_null_order = 'NULLS_FIRST';
+SELECT name, setting, source, reset_val FROM pg_catalog.pg_settings WHERE name = 'default_null_order';
+ROLLBACK;
+SELECT name, setting, source, reset_val FROM pg_catalog.pg_settings WHERE name = 'default_null_order';
+```
+
+```text
+SET
+BEGIN
+SET
+        name        |   setting   | source  |  reset_val
+--------------------+-------------+---------+-------------
+ default_null_order | NULLS_FIRST | default | NULLS_FIRST
+(1 row)
+
+ROLLBACK
+        name        |  setting   | source  | reset_val
+--------------------+------------+---------+------------
+ default_null_order | NULLS_LAST | default | NULLS_LAST
+(1 row)
+```
+
+- `source` 为 `default` 说明值来自默认而不是配置文件；事务里的临时值也显示在 `setting` 与 `reset_val` 两列。
+- 读当前生效的值用 `pg_settings.setting` 或 `current_setting()`；`setting` 与 `current_setting()` 一致。
+
+## 3. `SET LOCAL` 覆盖会话层值
+
+会话层已经有覆盖值时（先用 `SET SESSION` 改过），事务里的 `SET LOCAL` 覆盖它，`ROLLBACK` 或 `COMMIT` 后回到的是会话层的值，而不是默认值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_null_order = 'NULLS_FIRST';
+BEGIN;
+SET LOCAL default_null_order = 'NULLS_LAST';
+SELECT current_setting('default_null_order') AS v;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS v;
+RESET default_null_order;
+```
+
+```text
+SET
+SET
+BEGIN
+SET
+     v
+------------
+ NULLS_LAST
+(1 row)
+
+ROLLBACK
+      v
+-------------
+ NULLS_FIRST
+(1 row)
+
+RESET
+```
+
+- `SET SESSION default_null_order = 'NULLS_FIRST'` 把当前连接的会话值改成 `NULLS_FIRST`；事务里的 `SET LOCAL default_null_order = 'NULLS_LAST'` 覆盖它。
+- `ROLLBACK` 恢复的是事务前的会话值 `NULLS_FIRST`，不是默认的 `NULLS_LAST`。
+- 最后一条 `RESET default_null_order` 把会话层恢复成默认值，并清掉本次连接对全局值的覆盖。
+
+## 4. 同一事务里先 `SET` 再 `SET LOCAL`
+
+同一事务里先普通 `SET`（直接改全局值）再 `SET LOCAL`，`ROLLBACK` 时 `SET LOCAL` 的部分回退、普通 `SET` 的部分保留：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_null_order = 'NULLS_FIRST';
+SET LOCAL default_null_order = 'NULLS_LAST';
+SELECT current_setting('default_null_order') AS v;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS v;
+RESET default_null_order;
+```
+
+```text
+SET
+BEGIN
+SET
+SET
+     v
+------------
+ NULLS_LAST
+(1 row)
+
+ROLLBACK
+      v
+-------------
+ NULLS_FIRST
+(1 row)
+
+RESET
+```
+
+- 事务内两条语句都执行，读到的是最后一条 `SET LOCAL` 给的值。
+- `ROLLBACK` 之后回到的是普通 `SET` 写入的全局值 `NULLS_FIRST`，不是事务前的 `NULLS_LAST`。
+- 普通 `SET` 已改的全局值不会因为 `ROLLBACK` 而恢复；要撤销得再 `SET` 回原值。会话级设置上先 `SET` 再 `SET LOCAL` 时两者都随 `ROLLBACK` 回退，见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)第 3 节。
+
+## 5. `RESET` 不清掉 `SET LOCAL` 的值
+
+事务里执行 `RESET` 重置的是会话层与全局值；同一事务里 `SET LOCAL` 设的值不会被 `RESET` 清掉，事务内仍读到 `SET LOCAL` 的值，`ROLLBACK` 后才回到 `NULLS_LAST`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET LOCAL default_null_order = 'NULLS_FIRST';
+RESET default_null_order;
+SELECT current_setting('default_null_order') AS v;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS v;
+```
+
+```text
+SET
+BEGIN
+SET
+RESET
+      v
+-------------
+ NULLS_FIRST
+(1 row)
+
+ROLLBACK
+     v
+------------
+ NULLS_LAST
+(1 row)
+```
+
+- `RESET` 之后事务内仍读到 `SET LOCAL` 给的值 `NULLS_FIRST`：`RESET` 清的是会话层的覆盖，`SET LOCAL` 的临时值继续覆盖到事务结束。
+- `ROLLBACK` 之后 `NULLS_LAST` 又回来；反过来先用普通 `SET` 再 `RESET`，事务内读到的才是默认值（见 [SQL 设置完整指南](/sql-language/guides/sql-settings/)）。
+- 事务里要撤销 `SET LOCAL` 只能等 `COMMIT` 或 `ROLLBACK`；`RESET` 不代替回滚。
+
+## 6. 事务里的 `SET SESSION` 与 `RESET SESSION`（全局级设置）
+
+全局级设置的 `SET SESSION` 在事务里同样受事务边界约束：事务内立刻生效，`ROLLBACK` 回到事务前的会话值，`COMMIT` 后保留在会话层；它不写全局值，其他会话看不到：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET SESSION default_null_order = 'NULLS_FIRST';
+SELECT current_setting('default_null_order') AS inside;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS after_rb;
+```
+
+```text
+SET
+BEGIN
+SET
+   inside
+-------------
+ NULLS_FIRST
+(1 row)
+
+ROLLBACK
+  after_rb
+------------
+ NULLS_LAST
+(1 row)
+```
+
+事务里 `RESET SESSION` 把会话层恢复成默认值，`ROLLBACK` 后又回到事务前的会话值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_null_order = 'NULLS_FIRST';
+BEGIN;
+RESET SESSION default_null_order;
+SELECT current_setting('default_null_order') AS inside;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS after_rb;
+RESET SESSION default_null_order;
+```
+
+```text
+SET
+SET
+BEGIN
+SET
+   inside
+------------
+ NULLS_LAST
+(1 row)
+
+ROLLBACK
+  after_rb
+-------------
+ NULLS_FIRST
+(1 row)
+
+SET
+```
+
+- 普通 `SET SESSION` 与 `SET LOCAL` 的区别：前者在 `COMMIT` 后仍留在会话层，后者 `COMMIT` 后也消失。
+- 这两段都不改变全局值；其他会话读到的仍是原值。普通 `SET`（不带 `SESSION`）才会立即改全局值，见第 9 节。
+- 普通 `SET SESSION` 放在事务外执行（自动提交）时立即留在会话层，不随事务回退。
+
+## 7. 全局专用设置拒绝 `SET LOCAL`
+
+没有会话层的全局专用设置不能用 `SET LOCAL`：语句返回 `42P01`，并把当前事务带入失败状态，后续语句返回 `25P02`，直到 `ROLLBACK`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42P01
+SET LOCAL threads = 2;
+ROLLBACK;
+SELECT current_setting('threads') AS t;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ROLLBACK
+ t
+----
+ 30
+(1 row)
+```
+
+`memory_limit` 同样拒绝 `SET LOCAL`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42P01
+SET LOCAL memory_limit = '4GB';
+ROLLBACK;
+SELECT current_setting('memory_limit') AS m;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ROLLBACK
+    m
+----------
+ 48.0 GiB
+(1 row)
+```
+
+- 报错消息说明该设置不能局部设置；客户端按 `42P01` 分支即可，不要依赖消息文本。
+- 事务失败后 `ROLLBACK` 是恢复步骤；`ROLLBACK` 之后 `threads`、`memory_limit` 仍是原值。
+- 要临时改这两个设置，只能在事务外用 `SET` 改全局值，用完再 `SET` 回原值，或在部署配置里固定。
+
+## 8. 会话级引擎设置同样适用
+
+引擎里的会话级设置（如 `enable_progress_bar`）与协议层的 `timezone` 规则一致：`SET LOCAL` 只到事务结束：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET LOCAL enable_progress_bar = 't';
+SELECT current_setting('enable_progress_bar') AS v;
+ROLLBACK;
+SELECT current_setting('enable_progress_bar') AS v;
+```
+
+```text
+SET
+BEGIN
+SET
+ v
+---
+ t
+(1 row)
+
+ROLLBACK
+ v
+---
+ f
+(1 row)
+```
+
+- 事务内读到 `t`，`ROLLBACK` 后回到默认的 `f`。
+- 判断一个引擎设置是不是会话级，查[配置索引](/appendixes/config-index/)的 `Scope` 列，或看它能否在事务外 `SET LOCAL`。
+
+## 9. 普通 `SET` 对全局级设置：立即生效、不回退
+
+与 `SET LOCAL` 相对，普通 `SET` 改全局级设置会立刻写入全局值，并在 `ROLLBACK` 后保留；其他会话与之后的新连接也立即看到新值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_null_order = 'NULLS_FIRST';
+SHOW default_null_order;
+ROLLBACK;
+SHOW default_null_order;
+SET default_null_order = 'NULLS_LAST';
+```
+
+```text
+SET
+BEGIN
+SET
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+ROLLBACK
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+SET
+```
+
+- `ROLLBACK` 之后 `SHOW default_null_order` 仍是 `NULLS_FIRST`：全局级设置不随事务回退。
+- 示例最后一条 `SET default_null_order = 'NULLS_LAST'` 把全局值改回默认，避免把实例留在改动状态。
+- 需要“只在本事务里临时改”时用 `SET LOCAL`，不要用普通 `SET`。
+
+## 10. `SET LOCAL search_path` 与普通 `SET search_path`
+
+`search_path` 是会话级设置（协议层）。普通 `SET search_path` 在事务里执行后，`COMMIT` 会保留新值、`ROLLBACK` 回到事务前的值；`SET LOCAL search_path` 则在 `COMMIT` 后也回到事务前的值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SCHEMA IF EXISTS staging_tx;
+PURGE SCHEMA IF EXISTS staging_tx;
+CREATE SCHEMA staging_tx;
+BEGIN;
+SET LOCAL search_path = 'analytics.staging_tx';
+SHOW search_path;
+COMMIT;
+SHOW search_path;
+DROP SCHEMA staging_tx;
+PURGE SCHEMA staging_tx;
+```
+
+```text
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+BEGIN
+SET
+     search_path
+----------------------
+ analytics.staging_tx
+(1 row)
+
+COMMIT
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+```
+
+- 这段先建 `staging_tx` schema 再切换；结束时删掉并清理该 schema，可以重复执行。
+- 事务里 `SHOW search_path` 看到 `analytics.staging_tx`；`COMMIT` 之后回到 `analytics.public`。
+- 普通 `SET search_path` 的 `ROLLBACK` 与 `COMMIT` 对照、`SET search_path` 写不存在 schema 的 `42P01` 以及 `USE` 在事务里的行为，见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)第 3 节。
+- `search_path` 一次只放一个 schema，写入不存在的 schema 报 `42P01` 且保持原值，见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)第 2 节。
+
+## 11. 错误分支速查
+
+| 场景 | 返回 | 处理 |
+| --- | --- | --- |
+| 事务外 `SET LOCAL` | `WARNING:  01000`，设置不变 | 改用 `SET`，或把语句放进 `BEGIN` 后 |
+| 事务内 `SET LOCAL` 全局专用设置（`threads`、`memory_limit`） | `42P01`，事务进入失败状态 | `ROLLBACK` 后在事务外用 `SET` 改全局值，或按部署配置固定 |
+| 事务内 `SET LOCAL` 后事务失败 | 后续语句 `25P02` | 先 `ROLLBACK`，设置随事务一起回退 |
+| `SET` 全局级设置在事务里执行后 `ROLLBACK` | 值是 `SET` 写入的新值，不回退 | 需要回退时用 `SET LOCAL`，或再 `SET` 回原值 |
+| 事务里 `SET LOCAL` 一个会话级设置后 `COMMIT` | 回到事务前的会话值 | 需要跨事务保留改用 `SET` |
+| `SET` 未知设置名 | `42704` | 对照配置索引核对名称 |
+| `SET` 部署级只读设置 | `55P02` | 只能改部署配置并重启 |
+| `SET LOCAL` 写非法枚举值 | `42601` | 按该设置的合法取值改写 |
+
+- 错误消息文本可能随版本调整，客户端按 SQLSTATE 分支。
+
+## 12. 限制与注意
+
+- `SET LOCAL` 只在显式事务里有效；事务外只有 `01000` 警告，不改变设置。
+- 全局专用设置（没有会话层）不能 `SET LOCAL`；`threads` 与 `memory_limit` 实测返回 `42P01`。要临时改它们只能用普通 `SET` 改全局值并手动恢复。
+- 普通 `SET` 对全局级设置立即生效且不随 `ROLLBACK` 回退：同一事务里先 `SET` 后 `SET LOCAL`，回滚后留下的是前者的值。
+- `SET LOCAL` 覆盖的是会话层值；`ROLLBACK` 或 `COMMIT` 恢复的都是事务前的会话值，不一定是默认值。
+- `RESET` 在事务里重置会话层与全局值，但不清掉同一事务里 `SET LOCAL` 的临时值；要撤销 `SET LOCAL` 只能 `ROLLBACK` 或等 `COMMIT`。事务外的 `RESET` 只恢复当前连接，不改写其他连接已经看到的全局值。
+- `search_path`、`default_transaction_read_only`、`timezone` 属于协议层会话设置，`pg_settings` 不列它们；作用域以[配置索引](/appendixes/config-index/)为准。
+- 不支持 `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`（`42601`）：失败事务只能整个 `ROLLBACK`。
+
+## 13. 清理
+
+本页的开销只有 `analytics` 库与临时建的 `staging_tx` schema；`staging_tx` 在示例末尾已经 `DROP` 并 `PURGE`。如果要删除示例库：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 相关
+
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)：`SET`/`RESET`/`SHOW`/`USE` 的作用域与回滚、显式事务、预处理语句与 `DISCARD ALL`。
+- [SQL 设置完整指南](/sql-language/guides/sql-settings/)：`SHOW`、`current_setting`、`SET` 与 `RESET` 的语法、字面量写法与作用域划分。
+- [只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)：只读事务、只读会话、只读 catalog 与 `default_transaction_read_only` 的回滚。
+- [事务与回滚](/tutorial/transactions/)：显式事务边界、失败状态与生命周期 DDL。
+- [事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)：并发事务的事务可见性与 `40001` 冲突。
+- [配置索引](/appendixes/config-index/)：每个设置的作用域、默认值与对应配置键。
+- [SET](/sql-language/other-statements/set/)、[RESET](/sql-language/other-statements/reset/)、[BEGIN / COMMIT / ROLLBACK](/sql-language/other-statements/transaction/)：语句页。

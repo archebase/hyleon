@@ -1,0 +1,888 @@
+---
+title: Time-series analysis guide
+description: Event-time column modeling, bucketing and alignment, downsampling and gap filling, rolling windows and deltas, counter resets, grouping by business time zone, time predicates and indexes, plus common errors and cleanup, all with measured output.
+sidebar:
+  order: 19
+---
+
+## Scope
+
+This page covers time-series queries end to end: how to model the time column, how to bucket by fixed intervals, how to handle missing buckets, how to compute rolling aggregates and adjacent comparisons, how to handle counter resets in monotonic counters, how to group by a business time zone, how natural boundaries differ from arbitrary intervals, how to make time predicates use an index, and the common SQLSTATEs and cleanup. Every example gives measured `psql -X -P pager=off` output.
+
+- Function signatures and examples: [Datetime functions](/en/sql-language/functions-and-operators/datetime/), [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/), [Window functions](/en/sql-language/functions-and-operators/window/).
+- Type and syntax boundaries: [Compound types and date/time guide](/en/sql-language/guides/compound-types-and-datetime/), [Aggregates and window functions](/en/sql-language/guides/aggregation-and-window/).
+- Indexes and access paths: [Indexes complete guide](/en/sql-language/guides/indexes/), [EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/).
+- Common patterns: [Query patterns](/en/sql-language/query-patterns/).
+- SQLSTATE meanings and classes: [Error codes](/en/appendixes/errors/).
+
+Examples run in the `analytics` database under `public` and use only four tables: `events`, `metrics`, `readings` and `calibration`. Cleanup statements are at the end. Output is captured with `psql -X -P pager=off` and trailing spaces stripped. Create the database and table and insert five events first; row 6 is appended later as a late event:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE OR REPLACE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  ts TIMESTAMPTZ,
+  value DOUBLE
+);
+INSERT INTO public.events VALUES
+  (1, 'login',  TIMESTAMPTZ '2026-01-01 00:00:00+00', 10.0),
+  (2, 'logout', TIMESTAMPTZ '2026-01-01 00:30:00+00', 20.0),
+  (3, 'login',  TIMESTAMPTZ '2026-01-02 01:15:00+00', 30.0),
+  (4, 'logout', TIMESTAMPTZ '2026-01-02 01:45:00+00', 40.0),
+  (5, 'login',  TIMESTAMPTZ '2026-01-02 02:10:00+00', 50.0);
+SELECT id, kind, ts, value FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+ id |  kind  |           ts           | value
+----+--------+------------------------+-------
+  1 | login  | 2026-01-01 00:00:00+00 |    10
+  2 | logout | 2026-01-01 00:30:00+00 |    20
+  3 | login  | 2026-01-02 01:15:00+00 |    30
+  4 | logout | 2026-01-02 01:45:00+00 |    40
+  5 | login  | 2026-01-02 02:10:00+00 |    50
+(5 rows)
+```
+
+## Modeling the time column
+
+Each row in a time-series table is an "instant + value" observation, and the shape of the time column decides how every later query is written and what it costs:
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| Event time | `TIMESTAMPTZ` | Absolute instant, displayed in the session time zone; use it for logs, sensors and click streams |
+| Business clock time | `TIMESTAMP` | Wall-clock time without time zone; only for rules such as shifts or opening hours |
+| Bucket key after truncation | `TIMESTAMP` or `DATE` | The bucket key of an aggregate; computed in the session or business time zone |
+| Sequence / version | `BIGINT` | Unique tiebreaker when multiple records share an instant |
+
+- Use `TIMESTAMPTZ` for event time: it carries an absolute instant and displays consistently across time zones and sessions.
+- Write `TIMESTAMPTZ` literals with an offset (such as `+00`); do not write bare text and let the server guess from the session time zone.
+- Multiple records can share one instant; when `ORDER BY ts` is not unique, add a unique key (such as `id`), otherwise window results are nondeterministic.
+- Create a single-column index when the time column is filtered and ordered: indexes are single-column, so date and value columns each get their own.
+
+## Bucketing by fixed intervals
+
+`time_bucket(width, ts)` places an instant in the half-open interval `[start, start+width)`; `date_trunc` truncates to natural boundaries. Both round down along the time axis rather than from the first row:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT time_bucket(INTERVAL '1 hour', TIMESTAMPTZ '2026-01-01 00:37:00+00') AS hour_bucket,
+       time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2026-01-01 00:37:00+00') AS day_bucket,
+       time_bucket(INTERVAL '15 minutes', TIMESTAMPTZ '2026-01-01 00:14:59+00') AS before_boundary,
+       time_bucket(INTERVAL '15 minutes', TIMESTAMPTZ '2026-01-01 00:15:00+00') AS at_boundary;
+```
+
+```text
+SET
+      hour_bucket       |       day_bucket       |    before_boundary     |      at_boundary
+------------------------+------------------------+------------------------+------------------------
+ 2026-01-01 00:00:00+00 | 2026-01-01 00:00:00+00 | 2026-01-01 00:00:00+00 | 2026-01-01 00:15:00+00
+(1 row)
+```
+
+- `time_bucket` suits arbitrary widths: 15 minutes, 1 hour, 7 days; `date_trunc` suits whole hours, days, weeks, months, quarters and years.
+- Boundaries belong to the right side: `00:14:59` falls in the `00:00` bucket, `00:15:00` in the `00:15` bucket.
+- `date_trunc('week', ...)` truncates to Monday; `date_trunc('month', ...)` truncates to the first day at `00:00:00`.
+
+The optional `origin` argument of `time_bucket` shifts the alignment start; `date_trunc` has no such argument:
+
+```sql
+USE analytics;
+SELECT time_bucket(INTERVAL '1 hour', TIMESTAMPTZ '2026-01-01 00:37:00+00', TIMESTAMPTZ '2026-01-01 00:15:00+00') AS shifted,
+       time_bucket(INTERVAL '7 days', TIMESTAMPTZ '2026-01-03 08:05:00+00', TIMESTAMPTZ '2026-01-01 00:00:00+00') AS week_from_jan1;
+```
+
+```text
+SET
+        shifted         |     week_from_jan1
+------------------------+------------------------
+ 2026-01-01 00:15:00+00 | 2026-01-01 00:00:00+00
+(1 row)
+```
+
+- Without `origin`, buckets align to the Unix epoch; with it, they align to `origin` in steps of the width.
+- A 7-day bucket steps every 7 days from `origin`, so its weekday is set by `origin`; pass Monday midnight as `origin` for "weeks start on Monday".
+
+## Aggregating by bucket with deterministic order
+
+Aggregate by bucket after bucketing, and write `GROUP BY bucket ORDER BY bucket` for a deterministic bucket order:
+
+```sql
+USE analytics;
+SELECT time_bucket(INTERVAL '1 hour', ts) AS bucket, count(*) AS n, sum(value) AS total, round(avg(value), 1) AS avg
+FROM public.events
+GROUP BY bucket ORDER BY bucket;
+```
+
+```text
+SET
+         bucket         | n | total | avg
+------------------------+---+-------+------
+ 2026-01-01 00:00:00+00 | 3 |    35 | 11.7
+ 2026-01-02 01:00:00+00 | 2 |    70 |   35
+ 2026-01-02 02:00:00+00 | 1 |    50 |   50
+(3 rows)
+```
+
+Aggregate by bucket and category in two levels to get the count and total of each category in each bucket:
+
+```sql
+USE analytics;
+SELECT time_bucket(INTERVAL '1 hour', ts) AS bucket, kind, count(*) AS n, sum(value) AS total
+FROM public.events
+GROUP BY bucket, kind ORDER BY bucket, kind;
+```
+
+```text
+SET
+         bucket         |  kind  | n | total
+------------------------+--------+---+-------
+ 2026-01-01 00:00:00+00 | login  | 2 |    15
+ 2026-01-01 00:00:00+00 | logout | 1 |    20
+ 2026-01-02 01:00:00+00 | login  | 1 |    30
+ 2026-01-02 01:00:00+00 | logout | 1 |    40
+ 2026-01-02 02:00:00+00 | login  | 1 |    50
+(5 rows)
+```
+
+- Aggregate column names are recorded as measured: `count(*)` yields `count_star()`, `sum(value)` yields `sum("value")`; an alias such as `AS n` is clearer.
+- `GROUP BY` produces no row for a bucket with no data; when a continuous bucket sequence is needed, generate buckets explicitly and `LEFT JOIN`, see "Gap detection and filling".
+
+## Pivoting categories into columns
+
+Widen categories of one bucket into columns with `FILTER (WHERE ...)` conditional aggregates instead of hand-written `CASE WHEN`:
+
+```sql
+USE analytics;
+SELECT time_bucket(INTERVAL '1 hour', ts) AS bucket,
+       avg(value) FILTER (WHERE kind = 'login') AS login_avg,
+       avg(value) FILTER (WHERE kind = 'logout') AS logout_avg
+FROM public.events
+GROUP BY bucket ORDER BY bucket;
+```
+
+```text
+SET
+         bucket         | login_avg | logout_avg
+------------------------+-----------+------------
+ 2026-01-01 00:00:00+00 |       7.5 |         20
+ 2026-01-02 01:00:00+00 |        30 |         40
+ 2026-01-02 02:00:00+00 |        50 |
+(3 rows)
+```
+
+- With one column per category, put the category value in the `FILTER` predicate; a bucket without that category gets `NULL`.
+- When categories are dynamic (known only from the data), list the distinct categories first, then choose static columns or keep the long table.
+- The `PIVOT (...)` table clause can also turn rows into columns; see the [Advanced query constructs guide](/en/sql-language/guides/advanced-query-constructs/) for syntax and limits. `FILTER` conditional aggregates need no `GROUP BY` and keep the column count under control.
+
+## Gap detection and filling
+
+Bucket aggregates can be non-contiguous. Compare adjacent buckets with `lag` to find gaps first:
+
+```sql
+USE analytics;
+SELECT bucket, prev_bucket, date_diff('hour', prev_bucket, bucket) AS gap_hours
+FROM (
+  SELECT bucket, lag(bucket) OVER (ORDER BY bucket) AS prev_bucket
+  FROM (SELECT DISTINCT time_bucket(INTERVAL '1 hour', ts) AS bucket FROM public.events) b
+) t
+ORDER BY bucket;
+```
+
+```text
+SET
+         bucket         |      prev_bucket       | gap_hours
+------------------------+------------------------+-----------
+ 2026-01-01 00:00:00+00 |                        |
+ 2026-01-02 01:00:00+00 | 2026-01-01 00:00:00+00 |        25
+ 2026-01-02 02:00:00+00 | 2026-01-02 01:00:00+00 |         1
+(3 rows)
+```
+
+- `lag(bucket)` over the paired bucket list gives the previous bucket with data; `date_diff('hour', prev, bucket)` is the span.
+- The first row is `NULL` because there is no previous bucket; a span larger than the bucket width means a gap.
+
+When a continuous bucket sequence is needed, generate all buckets with `generate_series` and `LEFT JOIN` the data; empty buckets count as 0:
+
+```sql
+USE analytics;
+SELECT gs AS bucket, count(e.id) AS n
+FROM generate_series(
+       TIMESTAMPTZ '2026-01-01 00:00:00+00',
+       TIMESTAMPTZ '2026-01-01 03:00:00+00',
+       INTERVAL '1 hour'
+     ) AS t(gs)
+LEFT JOIN public.events e ON e.ts >= gs AND e.ts < gs + INTERVAL '1 hour'
+GROUP BY bucket ORDER BY bucket;
+```
+
+```text
+SET
+         bucket         | n
+------------------------+---
+ 2026-01-01 00:00:00+00 | 3
+ 2026-01-01 01:00:00+00 | 0
+ 2026-01-01 02:00:00+00 | 0
+ 2026-01-01 03:00:00+00 | 0
+(4 rows)
+```
+
+- The half-open interval `e.ts >= gs AND e.ts < gs + INTERVAL '1 hour'` puts each event in exactly one bucket.
+- After `LEFT JOIN`, `count(e.id)` is 0 rather than `NULL`; use `count(*)` to distinguish "no data" from "data is 0".
+
+For a sparse aggregate sequence, `fill` interpolates `NULL` along the `ORDER BY` axis:
+
+```sql
+USE analytics;
+WITH s(hour, n) AS (
+  VALUES (1, 3::BIGINT), (2, NULL::BIGINT), (3, NULL::BIGINT), (4, 6::BIGINT)
+)
+SELECT hour, n, fill(n) OVER (ORDER BY hour) AS filled
+FROM s ORDER BY hour;
+```
+
+```text
+SET
+ hour | n | filled
+------+---+--------
+    1 | 3 |      3
+    2 |   |      4
+    3 |   |      5
+    4 | 6 |      6
+(4 rows)
+```
+
+- `fill` interpolates linearly where both sides have values; a leading or trailing gap with no reference on one side stays `NULL`.
+- Filled values are a display and computation aid, not original observations written back; to zero-fill the ends, generate a dense series with `generate_series` first and then `coalesce`.
+
+## Adjacent comparison and rate of change
+
+`lag`/`lead` return the value of the previous and next rows; after ordering by time, take the difference. Use `date_diff('second', ...)` or subtract timestamps for the elapsed time:
+
+```sql
+USE analytics;
+SELECT ts, value,
+       value - lag(value) OVER (ORDER BY ts) AS delta,
+       round((value - lag(value) OVER (ORDER BY ts))
+             / (epoch(ts) - epoch(lag(ts) OVER (ORDER BY ts))), 4) AS per_second
+FROM public.events ORDER BY ts;
+```
+
+```text
+SET
+           ts           | value | delta | per_second
+------------------------+-------+-------+------------
+ 2026-01-01 00:00:00+00 |    10 |       |
+ 2026-01-01 00:30:00+00 |    20 |    10 |     0.0056
+ 2026-01-01 00:45:00+00 |     5 |   -15 |    -0.0167
+ 2026-01-02 01:15:00+00 |    30 |    25 |      3e-04
+ 2026-01-02 01:45:00+00 |    40 |    10 |     0.0056
+ 2026-01-02 02:10:00+00 |    50 |    10 |     0.0067
+(6 rows)
+```
+
+- The first row has no previous row, so its delta is `NULL`; do not treat `NULL` as 0.
+- Adjacent rows can span different durations, so subtracting values gives a per-row change, not a per-second rate.
+
+Divide the change by the elapsed time for a rate (change per second); avoid division by zero with `nullif` or a filter first:
+
+```sql
+USE analytics;
+SELECT ts, value,
+       date_diff('second', lag(ts) OVER (ORDER BY ts), ts) AS gap_seconds,
+       round((value - lag(value) OVER (ORDER BY ts))
+             / date_diff('second', lag(ts) OVER (ORDER BY ts), ts), 4) AS per_second
+FROM public.events ORDER BY ts;
+```
+
+```text
+SET
+           ts           | value | gap_seconds | per_second
+------------------------+-------+-------------+------------
+ 2026-01-01 00:00:00+00 |    10 |             |
+ 2026-01-01 00:30:00+00 |    20 |        1800 |     0.0056
+ 2026-01-01 00:45:00+00 |     5 |         900 |    -0.0167
+ 2026-01-02 01:15:00+00 |    30 |       88200 |      3e-04
+ 2026-01-02 01:45:00+00 |    40 |        1800 |     0.0056
+ 2026-01-02 02:10:00+00 |    50 |        1500 |     0.0067
+(6 rows)
+```
+
+- `date_diff('second', prev, ts)` gives whole seconds; the first row with a `NULL` gap has a `NULL` rate.
+- Control decimals with `round`; floating output can vary in decimal places with the value, so do not copy approximate values into prose.
+
+## Sliding windows and running totals
+
+A sliding aggregate over a number of rows uses `ROWS BETWEEN`; a row window ignores time gaps and only looks at rows in sort order:
+
+```sql
+USE analytics;
+SELECT ts, value,
+       sum(value) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rolling2,
+       round(avg(value) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 1) AS avg3,
+       sum(value) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total
+FROM public.events ORDER BY ts;
+```
+
+```text
+SET
+           ts           | value | rolling2 | avg3 | running_total
+------------------------+-------+----------+------+---------------
+ 2026-01-01 00:00:00+00 |    10 |       10 |   10 |            10
+ 2026-01-01 00:30:00+00 |    20 |       30 |   15 |            30
+ 2026-01-01 00:45:00+00 |     5 |       25 | 11.7 |            35
+ 2026-01-02 01:15:00+00 |    30 |       35 | 18.3 |            65
+ 2026-01-02 01:45:00+00 |    40 |       70 |   25 |           105
+ 2026-01-02 02:10:00+00 |    50 |       90 |   40 |           155
+(6 rows)
+```
+
+- `ROWS BETWEEN 1 PRECEDING AND CURRENT ROW` is "the latest two rows"; `UNBOUNDED PRECEDING` is "running total from the start".
+- When data is sparse, a row window spans a different real duration; use the `RANGE` window in the next section for a time span.
+
+A sliding aggregate over a time span uses `RANGE BETWEEN INTERVAL ... PRECEDING`, which only includes rows within the latest N minutes:
+
+```sql
+USE analytics;
+SELECT ts, value,
+       sum(value) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND CURRENT ROW) AS sum_30m,
+       count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND CURRENT ROW) AS n_30m
+FROM public.events ORDER BY ts;
+```
+
+```text
+SET
+           ts           | value | sum_30m | n_30m
+------------------------+-------+---------+-------
+ 2026-01-01 00:00:00+00 |    10 |      10 |     1
+ 2026-01-01 00:30:00+00 |    20 |      30 |     2
+ 2026-01-01 00:45:00+00 |     5 |      25 |     2
+ 2026-01-02 01:15:00+00 |    30 |      30 |     1
+ 2026-01-02 01:45:00+00 |    40 |      70 |     2
+ 2026-01-02 02:10:00+00 |    50 |      90 |     2
+(6 rows)
+```
+
+- A `RANGE` window compares time differences, not row numbers; the row count within the interval depends on the data.
+- Time window boundaries follow the `ORDER BY` key; with duplicate times, add a unique key first or accept ties.
+
+Previous/next rows and first value in the partition:
+
+```sql
+USE analytics;
+SELECT ts, value,
+       lag(value) OVER (ORDER BY ts) AS prev_value,
+       lead(value) OVER (ORDER BY ts) AS next_value,
+       first_value(value) OVER (ORDER BY ts) AS first_value,
+       last_value(value) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_value
+FROM public.events ORDER BY ts;
+```
+
+```text
+SET
+           ts           | value | prev_value | next_value | first_value | last_value
+------------------------+-------+------------+------------+-------------+------------
+ 2026-01-01 00:00:00+00 |    10 |            |         20 |          10 |         50
+ 2026-01-01 00:30:00+00 |    20 |         10 |          5 |          10 |         50
+ 2026-01-01 00:45:00+00 |     5 |         20 |         30 |          10 |         50
+ 2026-01-02 01:15:00+00 |    30 |          5 |         40 |          10 |         50
+ 2026-01-02 01:45:00+00 |    40 |         30 |         50 |          10 |         50
+ 2026-01-02 02:10:00+00 |    50 |         40 |            |          10 |         50
+(6 rows)
+```
+
+- `lag`/`lead` take the value of the previous and next rows; `first_value` takes the first row of the partition, and `last_value` defaults to the current row.
+- To take the last row of the whole partition, write `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`.
+
+## Top-N per group and distribution
+
+Aggregate per bucket first, then rank with `row_number()` and filter to get Top-N per bucket:
+
+```sql
+USE analytics;
+SELECT bucket, kind, total, rank
+FROM (
+  SELECT time_bucket(INTERVAL '1 day', ts) AS bucket, kind, sum(value) AS total,
+         row_number() OVER (PARTITION BY time_bucket(INTERVAL '1 day', ts) ORDER BY sum(value) DESC) AS rank
+  FROM public.events GROUP BY 1, 2
+) t
+WHERE rank <= 2
+ORDER BY bucket, rank;
+```
+
+```text
+SET
+         bucket         |  kind  | total | rank
+------------------------+--------+-------+------
+ 2026-01-01 00:00:00+00 | logout |    20 |    1
+ 2026-01-01 00:00:00+00 | login  |    15 |    2
+ 2026-01-02 00:00:00+00 | login  |    80 |    1
+ 2026-01-02 00:00:00+00 | logout |    40 |    2
+(4 rows)
+```
+
+- `row_number()` needs `ORDER BY`; when totals tie, add a unique key in an outer ordering, otherwise the result is nondeterministic.
+- Keep the window partition key aligned with the aggregate key: aggregate to buckets, then rank within a bucket.
+
+Use `percentile_cont` and statistical functions for the overall distribution:
+
+```sql
+USE analytics;
+SELECT round(percentile_cont(0.5) WITHIN GROUP (ORDER BY value), 1) AS p50,
+       round(percentile_cont(0.9) WITHIN GROUP (ORDER BY value), 1) AS p90,
+       round(avg(value), 1) AS mean,
+       round(stddev_samp(value), 2) AS sd
+FROM public.events;
+```
+
+```text
+SET
+ p50 | p90 | mean |  sd
+-----+-----+------+-------
+  25 |  45 | 25.8 | 17.44
+(1 row)
+```
+
+- `percentile_cont(0.5)` is the continuous percentile (linear interpolation); `percentile_disc` returns an actual value.
+- `percentile_cont` is an ordered-set aggregate taking `WITHIN GROUP (ORDER BY ...)`, not an ordinary window function.
+
+Daily summary of event count, total and first/last instant:
+
+```sql
+USE analytics;
+SELECT time_bucket(INTERVAL '1 day', ts) AS day,
+       count(*) AS events,
+       sum(value) AS total,
+       round(avg(value), 1) AS avg_value,
+       min(ts) AS first_event,
+       max(ts) AS last_event
+FROM public.events
+GROUP BY day ORDER BY day;
+```
+
+```text
+SET
+          day           | events | total | avg_value |      first_event       |       last_event
+------------------------+--------+-------+-----------+------------------------+------------------------
+ 2026-01-01 00:00:00+00 |      3 |    35 |      11.7 | 2026-01-01 00:00:00+00 | 2026-01-01 00:45:00+00
+ 2026-01-02 00:00:00+00 |      3 |   120 |        40 | 2026-01-02 01:15:00+00 | 2026-01-02 02:10:00+00
+(2 rows)
+```
+
+- `min(ts)` and `max(ts)` give the real first and last instants in the bucket, not just bucket boundaries.
+- Confirm the day boundary before daily stats: UTC day or business time zone day, see "Business time zone and local day".
+
+## Resetting monotonic counters
+
+A monotonically increasing counter (such as cumulative requests) resets to zero on process restart; subtracting directly gives negative values, so detect the wrap:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.metrics (ts TIMESTAMPTZ, name VARCHAR, counter BIGINT);
+INSERT INTO public.metrics VALUES
+  (TIMESTAMPTZ '2026-01-01 00:00:00+00', 'hits', 100),
+  (TIMESTAMPTZ '2026-01-01 01:00:00+00', 'hits', 130),
+  (TIMESTAMPTZ '2026-01-01 02:00:00+00', 'hits', 10),
+  (TIMESTAMPTZ '2026-01-01 03:00:00+00', 'hits', 40);
+SELECT ts, counter,
+       counter - lag(counter) OVER (ORDER BY ts) AS raw_delta,
+       CASE WHEN counter >= lag(counter) OVER (ORDER BY ts)
+            THEN counter - lag(counter) OVER (ORDER BY ts) END AS delta
+FROM public.metrics ORDER BY ts;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+           ts           | counter | raw_delta | delta
+------------------------+---------+-----------+-------
+ 2026-01-01 00:00:00+00 |     100 |           |
+ 2026-01-01 01:00:00+00 |     130 |        30 |    30
+ 2026-01-01 02:00:00+00 |      10 |      -120 |
+ 2026-01-01 03:00:00+00 |      40 |        30 |    30
+(4 rows)
+```
+
+- `raw_delta` is the raw difference; when the new value is smaller than the previous one (counter reset), it is negative.
+- The `delta` column yields `NULL` at a reset point, meaning that segment cannot be represented by an adjacent difference; take `counter` itself as the increment at a reset when that is the business rule.
+- When counters are grouped by name, add `PARTITION BY name` to the window to keep different counters apart.
+
+## Late events and out-of-order writes
+
+Events can arrive late (timestamp earlier than data already written). After appending a late event, a time-filtered query still returns rows in time order:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (6, 'login', TIMESTAMPTZ '2026-01-01 00:45:00+00', 5.0);
+SELECT id, kind, ts, value FROM public.events WHERE ts < TIMESTAMPTZ '2026-01-01 01:00:00+00' ORDER BY ts;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind  |           ts           | value
+----+--------+------------------------+-------
+  1 | login  | 2026-01-01 00:00:00+00 |    10
+  2 | logout | 2026-01-01 00:30:00+00 |    20
+  6 | login  | 2026-01-01 00:45:00+00 |     5
+(3 rows)
+```
+
+- Tables are not stored sorted by time; appending an earlier record does not move it to the front, so read with `ORDER BY ts`.
+- A late event enters its bucket only after re-aggregating with the half-open range; already produced aggregates do not update automatically.
+
+## Aligning events with calibration (ASOF join)
+
+To align event instants with a table of calibration instants (such as sensor bias corrections), use `ASOF LEFT JOIN`: it finds the closest calibration row "at or before" each event:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.calibration (sensor VARCHAR, ts TIMESTAMPTZ, bias DOUBLE);
+INSERT INTO public.calibration VALUES
+  ('s1', TIMESTAMPTZ '2026-01-01 00:00:00+00', 0.5),
+  ('s1', TIMESTAMPTZ '2026-01-02 00:00:00+00', 1.5);
+CREATE OR REPLACE TABLE public.readings (sensor VARCHAR, ts TIMESTAMPTZ, value DOUBLE);
+INSERT INTO public.readings VALUES
+  ('s1', TIMESTAMPTZ '2026-01-01 12:00:00+00', 10.0),
+  ('s1', TIMESTAMPTZ '2026-01-02 12:00:00+00', 20.0);
+SELECT r.ts, r.sensor, r.value, c.bias
+FROM public.readings r ASOF LEFT JOIN public.calibration c
+  ON r.ts >= c.ts AND r.sensor = c.sensor
+ORDER BY r.ts;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+           ts           | sensor | value | bias
+------------------------+--------+-------+------
+ 2026-01-01 12:00:00+00 | s1     |    10 |  0.5
+ 2026-01-02 12:00:00+00 | s1     |    20 |  1.5
+(2 rows)
+```
+
+- The `ASOF JOIN` condition is `r.ts >= c.ts`, taking the closest calibration row at or before the event instant.
+- When the calibration table is grouped by `sensor`, put the equality `r.sensor = c.sensor` in `ON` as well.
+- Without a matching calibration row, `LEFT JOIN` keeps the event row with a `NULL` bias.
+
+## Natural boundaries and ISO weeks
+
+`date_trunc` supports natural boundaries such as week, month, quarter and year; weekly stats start on Monday, and the ISO week number comes from `date_part('week', ...)`:
+
+```sql
+USE analytics;
+SELECT date_part('isodow', ts) AS dow, date_part('hour', ts) AS hour, count(*) AS n
+FROM public.events
+GROUP BY 1, 2 ORDER BY 1, 2;
+```
+
+```text
+SET
+ dow | hour | n
+-----+------+---
+   4 |    0 | 3
+   5 |    1 | 2
+   5 |    2 | 1
+(3 rows)
+```
+
+- `date_part('isodow', ts)` is 1 for Monday and 7 for Sunday; `date_part('dow', ...)` is 0 for Sunday.
+- The bucket granularity sets the number of result rows; for very fine granularity use `LIMIT` or state the truncation in prose.
+
+## Business time zone and local day
+
+`TIMESTAMPTZ` displays and buckets in the session time zone; the default session time zone is `UTC`. To report in a business time zone (such as `Asia/Shanghai`), convert to local time before bucketing or truncating:
+
+```sql
+USE analytics;
+SET TimeZone = 'Asia/Shanghai';
+SELECT time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2026-01-01 16:30:00+00') AS local_day_bucket,
+       date_trunc('day', TIMESTAMPTZ '2026-01-01 16:30:00+00') AS local_day;
+RESET TimeZone;
+SELECT date_trunc('day', TIMESTAMPTZ '2026-01-01 16:30:00+00') AS utc_day;
+```
+
+```text
+SET
+SET
+    local_day_bucket    |       local_day
+------------------------+------------------------
+ 2026-01-01 08:00:00+08 | 2026-01-02 00:00:00+08
+(1 row)
+
+RESET
+        utc_day
+------------------------
+ 2026-01-01 00:00:00+00
+(1 row)
+```
+
+- `SET TimeZone = 'Asia/Shanghai'` affects only the current session; `RESET TimeZone` returns to the instance default.
+- The same instant displays `+00` in a UTC session and `+08` in a Shanghai session; bucket local time shifts with the session time zone.
+- Without changing the session time zone, use `ts AT TIME ZONE 'Asia/Shanghai'` to convert each instant to local time before bucketing:
+
+```sql
+USE analytics;
+SELECT (ts AT TIME ZONE 'Asia/Shanghai')::DATE AS local_day, count(*) AS n, sum(value) AS total
+FROM public.events
+GROUP BY local_day ORDER BY local_day;
+```
+
+```text
+SET
+ local_day  | n | total
+------------+---+-------
+ 2026-01-01 | 3 |    35
+ 2026-01-02 | 3 |   120
+(2 rows)
+```
+
+- `AT TIME ZONE` returns a value without time zone; `::DATE` or `date_trunc` after it gives the business-zone day.
+- Events across a day boundary are assigned by business time zone; do not pass a UTC day as the business day.
+
+## Filtering time ranges
+
+Write time range filters as the half-open range `ts >= lower AND ts < upper` with offset literals; `BETWEEN` includes both ends:
+
+```sql
+USE analytics;
+SELECT id, kind, ts
+FROM public.events
+WHERE ts >= TIMESTAMPTZ '2026-01-01 00:00:00+00'
+  AND ts <  TIMESTAMPTZ '2026-01-02 00:00:00+00'
+ORDER BY ts;
+SELECT id, kind, ts
+FROM public.events
+WHERE ts BETWEEN TIMESTAMPTZ '2026-01-01 00:00:00+00' AND TIMESTAMPTZ '2026-01-01 01:00:00+00'
+ORDER BY ts;
+```
+
+```text
+SET
+ id |  kind  |           ts
+----+--------+------------------------
+  1 | login  | 2026-01-01 00:00:00+00
+  2 | logout | 2026-01-01 00:30:00+00
+  6 | login  | 2026-01-01 00:45:00+00
+(3 rows)
+
+ id |  kind  |           ts
+----+--------+------------------------
+  1 | login  | 2026-01-01 00:00:00+00
+  2 | logout | 2026-01-01 00:30:00+00
+  6 | login  | 2026-01-01 00:45:00+00
+(3 rows)
+```
+
+- The half-open range `[lower, upper)` tiles adjacent ranges without overlap or gaps; `BETWEEN` includes the upper bound and duplicates when tiling.
+- Boundary literals carry an offset (`+00`), not bare text; convert cross-time-zone boundaries to the same instant first.
+
+Time arithmetic and differences:
+
+```sql
+USE analytics;
+SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + INTERVAL '90 minutes' AS plus_90m,
+       TIMESTAMPTZ '2026-01-02 00:00:00+00' - TIMESTAMPTZ '2026-01-01 00:00:00+00' AS span,
+       date_diff('hour', TIMESTAMPTZ '2026-01-01 00:00:00+00', TIMESTAMPTZ '2026-01-02 00:00:00+00') AS hours,
+       date_part('epoch', TIMESTAMPTZ '2026-01-01 00:00:00+00') AS epoch_s;
+```
+
+```text
+SET
+        plus_90m        | span  | hours |  epoch_s
+------------------------+-------+-------+------------
+ 2026-01-01 01:30:00+00 | 1 day |    24 | 1767225600
+(1 row)
+```
+
+- Subtracting two instants yields `INTERVAL`; integer differences use `date_diff('hour', a, b)`.
+- `date_part('epoch', ts)` gives Unix seconds; `epoch(ts)` is the equivalent function.
+- Adding or subtracting `INTERVAL` yields a new instant; adding or subtracting integer days uses `date + n`.
+
+## Time predicates and indexes
+
+Equal and range predicates on the time column can use a single-column index; when the filter compares the bare column and does not wrap it in a function, the predicate can push down:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_ts_idx ON public.events (ts);
+SELECT id, value FROM public.events
+WHERE ts >= TIMESTAMPTZ '2026-01-01 00:00:00+00'
+  AND ts <  TIMESTAMPTZ '2026-01-01 01:00:00+00'
+ORDER BY ts;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                 MetricsJSON
+--------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_ts_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":6,"size_bytes":1368,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id | value
+----+-------
+  1 |    10
+  2 |    20
+  6 |     5
+(3 rows)
+```
+
+Catalog shape of the index:
+
+```sql
+USE analytics;
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+SET
+  index_name   | index_type | columns | rows_indexed | size_bytes | details
+---------------+------------+---------+--------------+------------+---------
+ events_ts_idx | BTREE      | ts      |            6 |       1368 | {}
+(1 row)
+```
+
+- `dataset_version_*`, `size_bytes` and the target path inside `MetricsJSON` vary by instance and data; output is recorded as measured and prose refers only to field names and `SHOW INDEXES`.
+- Write filters as `ts >= a AND ts < b`; do not write `strftime(ts, ...) = '...'`, `ts::DATE = ...` or `date_trunc('day', ts) = ...`, because these wrap the column in a function and block the index and pushdown.
+- Use `EXPLAIN` to confirm `Filters=(ts >= ...)` appears on the scan node; see [EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/).
+
+## Aggregate aliases and column names
+
+Aggregate result columns are recorded as measured: `count(*)` yields `count_star()`, `sum(value)` yields `sum("value")`, and `avg(value)` yields `avg("value")`; an `AS` alias is more readable.
+
+| Interface | Syntax | Notes |
+| --- | --- | --- |
+| Result column name | `AS n`, `AS total` | Always alias; do not rely on default names |
+| Aggregate input | `sum(value)` | The input column name appears in the result column name |
+| Count | `count(*)` | Result column name is `count_star()` |
+| Conditional aggregate | `count(*) FILTER (WHERE ...)` | Rows failing the condition are skipped |
+| Distinct count | `count(DISTINCT kind)` | Result column name is `count(DISTINCT kind)` |
+| Approximate distinct | `approx_count_distinct(kind)` | Faster on large data, with error |
+
+## Errors and limits
+
+Common errors in time-series statements are separated by SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT time_bucket(INTERVAL '0 hours', TIMESTAMPTZ '2026-01-01 00:00:00+00');
+-- ERROR: 22P02
+SELECT date_trunc('fortnight', TIMESTAMPTZ '2026-01-01 00:00:00+00');
+-- ERROR: 42883
+SELECT date_bin(INTERVAL '1 hour', TIMESTAMPTZ '2026-01-01 00:30:00+00', TIMESTAMPTZ '2026-01-01 00:00:00+00');
+-- ERROR: 0A000
+SELECT time_bucket(INTERVAL '-1 hour', TIMESTAMPTZ '2026-01-01 00:00:00+00');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42883
+ERROR:  0A000
+```
+
+| Symptom | SQLSTATE | Cause and handling |
+| --- | --- | --- |
+| `time_bucket` width 0 | `22P02` | Width cannot be 0; use a positive width. |
+| Unknown `date_trunc` field | `22P02` | Only `year`, `month`, `week`, `day`, `hour` and similar fields are accepted. |
+| `date_bin` does not exist | `42883` | This build has no `date_bin`; use `time_bucket(width, ts, origin)` instead. |
+| Negative `time_bucket` width | `0A000` | Width must be positive; negative widths are unsupported. |
+| Wrapping the time column in a function before filtering | no error but slow | Compare the bare column as `ts >= a AND ts < b`, see "Time predicates and indexes". |
+| `PIVOT` statement form | `22P02` | `PIVOT table ON column USING aggregate` disconnects the session; use the `PIVOT (...)` table clause or `FILTER (WHERE ...)` conditional aggregates. |
+
+## Cleanup
+
+Tables and indexes used by the examples can be cleaned up; the statements are idempotent:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS events_ts_idx;
+DROP TABLE IF EXISTS public.readings;
+PURGE TABLE IF EXISTS public.readings;
+DROP TABLE IF EXISTS public.calibration;
+PURGE TABLE IF EXISTS public.calibration;
+DROP TABLE IF EXISTS public.metrics;
+PURGE TABLE IF EXISTS public.metrics;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+## Related
+
+- [Datetime functions](/en/sql-language/functions-and-operators/datetime/)
+- [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/)
+- [Window functions](/en/sql-language/functions-and-operators/window/)
+- [Compound types and date/time guide](/en/sql-language/guides/compound-types-and-datetime/)
+- [Aggregates and window functions](/en/sql-language/guides/aggregation-and-window/)
+- [Indexes complete guide](/en/sql-language/guides/indexes/)
+- [EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/)
+- [Query patterns](/en/sql-language/query-patterns/)
+- [Error codes](/en/appendixes/errors/)
+- [Sensor frame series quality rules: measured](/en/sql-language/guides/sensor-series-quality-rules/): measured frame rate, timestamp-axis monotonicity, sample rate and time coverage metrics.

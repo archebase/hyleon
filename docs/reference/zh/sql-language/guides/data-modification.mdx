@@ -1,0 +1,741 @@
+---
+title: 数据修改完整指南
+description: INSERT、UPDATE、DELETE、MERGE INTO 与 TRUNCATE 的实测行为：写入形态、主键覆盖与唯一追加、ON CONFLICT、条件更新与删除、合并、清空、事务边界、限制与 SQLSTATE。
+sidebar:
+  order: 15
+---
+
+## 本章范围
+
+本页把改数据的五条语句讲全：`INSERT`、`UPDATE`、`DELETE`、`MERGE INTO` 与 `TRUNCATE`。先给写入语句一览与提交语义，再按“插入 → 冲突处理 → 更新 → 删除 → 合并 → 清空 → 用查询结果写入”的顺序给逐条实测，最后收在限制、SQLSTATE 与事务边界。
+
+- 语句语法与参数：[INSERT](/sql-language/dml/insert/)、[UPDATE](/sql-language/dml/update/)、[DELETE](/sql-language/dml/delete/)、[MERGE INTO](/sql-language/dml/merge-into/)、[TRUNCATE](/sql-language/dml/truncate/)。
+- 约束与唯一性：[约束完整指南](/sql-language/guides/constraints/)。
+- 事务边界、失败收场与同表多条写语句：[事务与写入语义](/sql-language/guides/transactions/)。
+- 写入后的维护与空间回收：[维护](/administration/maintenance/)。
+- SQLSTATE 含义：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，只用 `events`、`pk_demo`、`uniq_demo`、`labels`、`audit` 几张表，整页可以重跑；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。先建库、切换并准备演示表（第一块含 `\set VERBOSITY sqlstate`，后续错误示例只显示 SQLSTATE）：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT NOT NULL, label VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES (1, 'login', 10.50), (2, 'logout', 20.00), (3, 'login', 30.25);
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |  20.00
+  3 | login  |  30.25
+(3 rows)
+```
+
+## 写入语句一览
+
+| 语句 | 做什么 | 影响行数的返回 | 提交行为 |
+| --- | --- | --- | --- |
+| `INSERT` | 追加行；带 `ON CONFLICT` 时按冲突列更新或跳过 | `Count` 表 + `INSERT 0 N` 标签 | 单条语句原子；可放事务 |
+| `UPDATE` | 按 `WHERE` 改已有行的列值 | `Count` 表 + `UPDATE N` 标签 | 单条语句原子；可放事务 |
+| `DELETE` | 按 `WHERE` 删除行，写删除标记 | `Count` 表 + `DELETE N` 标签 | 单条语句原子；可放事务 |
+| `MERGE INTO` | 按匹配条件更新命中行、插入未命中行 | `Count` 表 + `MERGE` 标签 | 单条语句原子；可放事务 |
+| `TRUNCATE` | 清空整表，保留表结构 | 只有 `TRUNCATE TABLE` 标签 | 单条语句原子；可放事务，回滚撤销清空 |
+
+- `INSERT`、`UPDATE`、`DELETE`、`MERGE INTO` 都先打印 `Count` 表给出命中行数，再打印命令标签；命中 0 行也打印这两段（`Count` 为 0）。
+- 写入按语句提交：一条语句的行要么全部生效、要么报错；跨语句原子性由事务提供，见[事务与写入语义](/sql-language/guides/transactions/)。
+- 同一事务里可以对同一张表写多次、也可跨多张表写；它们一起提交或一起回滚（见“事务边界”）。
+- `UPDATE`/`DELETE` 写删除标记或新数据文件，不立刻回收空间；回收由 `VACUUM` 完成，见[维护](/administration/maintenance/)。
+- `RETURNING`、`UPDATE ... FROM`、`DELETE ... USING` 与带子查询的写入谓词在当前版本返回错误，见“限制与错误”。
+
+## 插入行
+
+`INSERT ... VALUES` 一次写多行时，`Count` 表与 `INSERT 0 N` 给出写入行数。省略列时按列顺序对应；列清单只写一部分时，其余列写 `NULL`：
+
+```sql
+INSERT INTO public.events (id, label) VALUES (4, 'signup'), (5, 'signup');
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |  20.00
+  3 | login  |  30.25
+  4 | signup |
+  5 | signup |
+(5 rows)
+```
+
+- 列清单 `(id, label)` 没有写 `amount`，新行 `amount` 为空。
+- 写入行数以 `Count` 表和 `INSERT 0 N` 标签为准：例如两行是 `Count` `2` 与 `INSERT 0 2`。
+- 行顺序不保证；查询结果要确定就写 `ORDER BY`。
+
+## 主键覆盖与唯一追加
+
+带主键的表普通 `INSERT` 按键覆盖已有行；只声明 `UNIQUE` 或无约束的表重复行直接追加。两种表都会在声明约束时打印一条 `NOTICE: 01000`（约束只记录、不强制）：
+
+```sql
+DROP TABLE IF EXISTS public.pk_demo;
+PURGE TABLE IF EXISTS public.pk_demo;
+DROP TABLE IF EXISTS public.uniq_demo;
+PURGE TABLE IF EXISTS public.uniq_demo;
+CREATE OR REPLACE TABLE public.pk_demo (id BIGINT PRIMARY KEY, label VARCHAR);
+CREATE OR REPLACE TABLE public.uniq_demo (id BIGINT UNIQUE, label VARCHAR);
+INSERT INTO public.pk_demo VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.uniq_demo VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.pk_demo VALUES (1, 'a-new');
+INSERT INTO public.uniq_demo VALUES (1, 'a-dup');
+SELECT 'pk' AS table_kind, id, label FROM public.pk_demo
+UNION ALL
+SELECT 'uniq', id, label FROM public.uniq_demo
+ORDER BY table_kind, id, label;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ table_kind | id | label
+------------+----+-------
+ pk         |  1 | a-new
+ pk         |  2 | b
+ uniq       |  1 | a
+ uniq       |  1 | a-dup
+ uniq       |  2 | b
+(5 rows)
+```
+
+- `pk_demo` 的主键 id=1 被新行 `a-new` 覆盖，仍是两行；`uniq_demo` 的唯一列 id=1 重复行 `a-dup` 被追加，变成三行。
+- `NOTICE: 01000` 只提示“主键/唯一约束已记录但不强制”；写唯一性靠 `ON CONFLICT`、严格唯一模式或应用层校验，见[约束完整指南](/sql-language/guides/constraints/)。
+- 需要“重复就报错”时开启 `SET hyleon_strict_unique = true`，没有 `ON CONFLICT` 的 `INSERT` 会返回 `0A000`。
+
+## 冲突处理 ON CONFLICT
+
+`INSERT ... ON CONFLICT (列) DO UPDATE` 在键不存在时插入、存在时更新。`DO NOTHING` 命中冲突时跳过该行，`Count` 为 0。先给 `ON CONFLICT (id)` 对未存在的行（新增）与已存在的行（更新）各跑一次：
+
+```sql
+INSERT INTO public.events VALUES (6, 'buy', 5.00) ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, amount = EXCLUDED.amount;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | label  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |  20.00
+  3 | login  |  30.25
+  4 | signup |
+  5 | signup |
+  6 | buy    |   5.00
+(6 rows)
+```
+
+```sql
+INSERT INTO public.events VALUES (1, 'relogin', 99.00) ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, amount = EXCLUDED.amount;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id |  label  | amount
+----+---------+--------
+  1 | relogin |  99.00
+  2 | logout  |  20.00
+  3 | login   |  30.25
+  4 | signup  |
+  5 | signup  |
+  6 | buy     |   5.00
+(6 rows)
+```
+
+命中冲突时再用 `DO NOTHING` 跳过：
+
+```sql
+INSERT INTO public.events VALUES (1, 'skip', 1.00) ON CONFLICT (id) DO NOTHING;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id |  label  | amount
+----+---------+--------
+  1 | relogin |  99.00
+  2 | logout  |  20.00
+  3 | login   |  30.25
+  4 | signup  |
+  5 | signup  |
+  6 | buy     |   5.00
+(6 rows)
+```
+
+- `ON CONFLICT (id) DO UPDATE` 的 `EXCLUDED.<列>` 是本次试图插入的行值；`DO UPDATE` 命中时返回 `Count` 为 1 与标签 `INSERT`。
+- `DO NOTHING` 命中冲突时返回 `Count` 为 0 与标签 `INSERT`，表不变。
+- 当前版本不校验 `ON CONFLICT` 的目标列是否声明了主键或唯一约束；需要严格语义时把 `ON CONFLICT` 的列与主键写一致。
+
+## 条件更新
+
+`UPDATE ... SET ... WHERE` 按谓词定位行，`Count` 表与 `UPDATE N` 给出命中行数。谓词没有命中时返回 `UPDATE 0`，表不变：
+
+```sql
+UPDATE public.events SET amount = amount + 1 WHERE label = 'login';
+SELECT id, label, amount FROM public.events ORDER BY id;
+UPDATE public.events SET label = 'idle' WHERE id = 99;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ id |  label  | amount
+----+---------+--------
+  1 | relogin |  99.00
+  2 | logout  |  20.00
+  3 | login   |  31.25
+  4 | signup  |
+  5 | signup  |
+  6 | buy     |   5.00
+(6 rows)
+
+ Count
+-------
+     0
+(1 row)
+
+UPDATE 0
+ id |  label  | amount
+----+---------+--------
+  1 | relogin |  99.00
+  2 | logout  |  20.00
+  3 | login   |  31.25
+  4 | signup  |
+  5 | signup  |
+  6 | buy     |   5.00
+(6 rows)
+```
+
+- 第一条 `UPDATE` 命中一行：标签 `login` 的第 3 行金额加 1 变成 `31.25`；第 1 行标签已改成 `relogin`，不命中。
+- 第二条 `WHERE id = 99` 没有命中，输出 `UPDATE 0`，表保持原样。
+- `SET` 的右侧可以用列引用与算术表达式；没有 `WHERE` 就是全表更新，执行前先用同条件的 `SELECT` 核对范围。
+- 浮点列上的运算会有精度差异；需要稳定十进制结果时用 `DECIMAL` 或先四舍五入。
+
+## 删除行
+
+`DELETE ... WHERE` 按谓词删除行，`Count` 表与 `DELETE N` 给出删除行数。`IN` 列表与等值比较一样可用；没有命中时返回 `DELETE 0`：
+
+```sql
+DELETE FROM public.events WHERE id IN (2, 3, 6);
+SELECT id, label, amount FROM public.events ORDER BY id;
+DELETE FROM public.events WHERE label = 'none';
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+ Count
+-------
+     3
+(1 row)
+
+DELETE 3
+ id |  label  | amount
+----+---------+--------
+  1 | relogin |  99.00
+  4 | signup  |
+  5 | signup  |
+(3 rows)
+
+ Count
+-------
+     0
+(1 row)
+
+DELETE 0
+ rows
+------
+    3
+(1 row)
+```
+
+- 第一条删除命中 3 行（id 为 2、3、6）；`DELETE 3` 的计数与 `Count` 表一致。
+- 第二条 `WHERE label = 'none'` 没有命中，返回 `DELETE 0`，`SELECT count(*)` 仍是 3。
+- 删除是写删除标记，不重写数据文件；空间由 `VACUUM` 回收，行不会因 `RESTORE` 回来。
+- 删除整张表用 `TRUNCATE`；删除对象本身用 `DROP TABLE`，两者语义不同，见[存储与生命周期](/administration/storage-and-lifecycle/)。
+
+## 合并数据 MERGE INTO
+
+`MERGE INTO` 用一个源集合与目标表按 `ON` 条件匹配：命中执行 `WHEN MATCHED`，未命中执行 `WHEN NOT MATCHED`。下例把 `id = 1` 更新为 `login-merged` 并插入新的 `id = 7`：
+
+```sql
+MERGE INTO public.events AS t
+USING (VALUES (1, 'login-merged', 11.00), (7, 'signup', 40.00)) AS s(id, label, amount)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, amount = s.amount
+WHEN NOT MATCHED THEN INSERT (id, label, amount) VALUES (s.id, s.label, s.amount);
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+ id |    label     | amount
+----+--------------+--------
+  1 | login-merged |  11.00
+  4 | signup       |
+  5 | signup       |
+  7 | signup       |  40.00
+(4 rows)
+```
+
+- 源集合 `(VALUES ...) AS s(id, label, amount)` 同时给了命中行（id=1）与未命中行（id=7）；更新 1 行、插入 1 行，合计 `Count` 为 2。
+- 源集合重复匹配同一目标行时，后写的源行生效（last-wins），不报错；要让结果确定，源集合里每个匹配键只出现一次。
+- 只写 `WHEN MATCHED` 时不插入未命中行；只写 `WHEN NOT MATCHED` 时只插入；分支按顺序求值。
+
+## 清空表 TRUNCATE
+
+`TRUNCATE` 清空整表数据，保留表结构，返回命令标签 `TRUNCATE TABLE`：
+
+```sql
+TRUNCATE TABLE public.events;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+TRUNCATE TABLE
+ rows
+------
+    0
+(1 row)
+```
+
+- `TRUNCATE` 是元数据操作，直接写删除标记，比逐行 `DELETE` 快；执行后 `SELECT count(*)` 为 0。
+- 清空后表仍可继续写入，结构不变。
+- `TRUNCATE` 参与事务：显式事务里的清空在 `ROLLBACK` 后撤销，事务内查询读到清空后的 0 行；`RESTART IDENTITY` 等选项当前版本返回 `42601`（语法错误），见“限制与错误”。
+
+显式事务里的 `TRUNCATE` 可以回滚；下面先重建两行数据，再在事务里清空、回滚并核对行数：
+
+```sql
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT NOT NULL, label VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES (1, 'login', 10.50), (2, 'logout', 20.00);
+BEGIN;
+TRUNCATE TABLE public.events;
+SELECT count(*) AS rows FROM public.events;
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+BEGIN
+TRUNCATE TABLE
+ rows
+------
+    0
+(1 row)
+
+ROLLBACK
+ rows
+------
+    2
+(1 row)
+```
+
+- 事务内 `TRUNCATE` 之后查询返回 0 行：写它的会话在事务里读到自己的未提交修改。
+- `ROLLBACK` 撤销本次清空，两行数据回来；要使清空生效就在事务里 `COMMIT`，或直接在自动提交下执行 `TRUNCATE`。
+
+## 用查询结果写入
+
+`INSERT INTO ... SELECT` 把查询结果作为行来源写入；列清单决定对应关系，可以按位置省略列：
+
+```sql
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+CREATE OR REPLACE TABLE public.labels (id BIGINT, new_label VARCHAR);
+INSERT INTO public.labels VALUES (2, 'beta'), (3, 'gamma');
+INSERT INTO public.events (id, label) SELECT id + 100, new_label FROM public.labels;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id  | label | amount
+-----+-------+--------
+ 102 | beta  |
+ 103 | gamma |
+(2 rows)
+```
+
+- `SELECT id + 100, new_label` 按列清单 `(id, label)` 写入，`amount` 为空。
+- 写入 `INSERT 0 2` 的 2 行来自源表两行；源表 `labels` 的列名不必与目标表一致，按位置对应。
+- `SELECT *` 的源列数与目标列数不一致时返回 `42804`（类型不匹配），显式写列清单更稳妥。
+
+## 限制与错误
+
+下面各块标出触发条件，错误行只保留 `ERROR:  <SQLSTATE>`。整块在同一条语句序列里执行，最后再查一次 `events` 确认失败语句没有留下副作用：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+UPDATE public.events SET label = 'x' WHERE id = 101 RETURNING id;
+-- ERROR: 0A000
+DELETE FROM public.events WHERE id = 101 RETURNING id;
+-- ERROR: 0A000
+UPDATE public.events AS t SET label = s.new_label FROM public.labels AS s WHERE t.id = s.id;
+-- ERROR: 58030
+DELETE FROM public.events USING public.labels AS s WHERE public.events.id = s.id;
+-- ERROR: 0A000
+UPDATE public.events SET label = 'x' WHERE id IN (SELECT id FROM public.labels);
+-- ERROR: 58030
+INSERT INTO public.events VALUES (NULL, 'bad', 1.00);
+-- ERROR: 22P02
+INSERT INTO public.events VALUES ('not-a-number', 'bad', 1.00);
+-- ERROR: 42601
+TRUNCATE TABLE public.events RESTART IDENTITY;
+SELECT id, label, amount FROM public.events ORDER BY id;
+```
+
+```text
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  58030
+ERROR:  0A000
+ERROR:  58030
+ERROR:  22P02
+ERROR:  42601
+ id  | label | amount
+-----+-------+--------
+ 102 | beta  |
+ 103 | gamma |
+(2 rows)
+```
+
+| 写法 | SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- | --- |
+| `UPDATE ... RETURNING` | `0A000` | 当前版本不支持 `UPDATE` 的 `RETURNING` | 先查询受影响行，再执行更新 |
+| `DELETE ... RETURNING` | `0A000` | 当前版本不支持 `DELETE` 的 `RETURNING` | 先查询再删，或改用 `MERGE ... RETURNING` |
+| `UPDATE ... FROM` | `0A000` | 当前版本不支持 `UPDATE` 的 `FROM` 关联 | 先取到目标值，再写 `SET` 常量或用子查询结果 |
+| `DELETE ... USING` | `58030` | 当前版本不支持 `DELETE` 的 `USING` | 先查出目标键，再用 `WHERE id IN (...)` 删除 |
+| `UPDATE ... WHERE ... IN (SELECT ...)` | `0A000` | 写入谓词里带子查询 | 先执行 `SELECT` 取到键值，再写 `WHERE id IN (...)` 常量列表 |
+| `INSERT` 写 `NULL` 到 `NOT NULL` 列 | `58030` | 列声明了 `NOT NULL` 又写入 `NULL` | 修正数据或省略该列 |
+| `INSERT` 类型不匹配 | `22P02` | 文本无法解析为目标类型 | 校验输入格式或显式 `CAST` |
+| `TRUNCATE ... RESTART IDENTITY` | `42601` | 当前版本不支持该选项 | 去掉选项，按普通 `TRUNCATE` 执行 |
+
+- 失败语句不改变表内容：上例最后 `events` 仍只有 `labels` 写入的 102、103 两行。
+- 约束类错误的 SQLSTATE 以实测为准：`NOT NULL` 是 `58030` 而不是 `23502`；表里的 SQLSTATE 都来自本轮实测。
+- 子查询谓词不能用于写入时，先把键值查出来再拼 `IN (...)` 列表，是当前版本的通用替代写法。
+
+## 事务边界
+
+### 单条写语句的提交与回滚
+
+显式事务里的 `UPDATE` 在 `ROLLBACK` 后撤销；事务内的同一连接读到自己的未提交新值，其他会话看不到：
+
+```sql
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES (1, 'login', 10.50), (2, 'logout', 20.00), (3, 'login', 30.25);
+BEGIN;
+UPDATE public.events SET amount = 99.00 WHERE id = 1;
+SELECT id, amount FROM public.events ORDER BY id;
+ROLLBACK;
+SELECT id, amount FROM public.events ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ id | amount
+----+--------
+  1 |  99.00
+  2 |  20.00
+  3 |  30.25
+(3 rows)
+
+ROLLBACK
+ id | amount
+----+--------
+  1 |  10.50
+  2 |  20.00
+  3 |  30.25
+(3 rows)
+```
+
+- 事务里的 `SELECT` 看到刚改的 `99.00`：写它的会话在事务内读到自己的未提交修改；`ROLLBACK` 后金额恢复为 `10.50`。
+- 同一事务只放一条写语句时，`COMMIT` 与 `ROLLBACK` 都可预期。
+
+### 两张表各写一条
+
+同一事务里给两张不同的表各写一条语句都能提交，两张表一起提交：
+
+```sql
+DROP TABLE IF EXISTS public.audit;
+PURGE TABLE IF EXISTS public.audit;
+CREATE OR REPLACE TABLE public.audit (id BIGINT, note VARCHAR);
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES (1, 'login', 10.50), (2, 'logout', 20.00);
+BEGIN;
+UPDATE public.events SET amount = amount + 1 WHERE id = 1;
+INSERT INTO public.audit VALUES (1, 'bumped');
+COMMIT;
+SELECT id, amount FROM public.events ORDER BY id;
+SELECT id, note FROM public.audit ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id | amount
+----+--------
+  1 |  11.50
+  2 |  20.00
+(2 rows)
+
+ id |  note
+----+--------
+  1 | bumped
+(1 row)
+```
+
+- `events` 的更新与 `audit` 的插入在同一个 `COMMIT` 之后都可见。
+- 同一事务写过的两张表一起提交或回滚：提交后都可见，任一条失败时两张表一起回滚；见[事务与写入语义](/sql-language/guides/transactions/)。
+
+### 同一张表两条写语句
+
+把同一张表的两个 `UPDATE` 放进一个事务时，两条语句都生效，`COMMIT` 成功：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b'), (3, 'c');
+BEGIN;
+UPDATE public.events SET label = 'x' WHERE id = 1;
+UPDATE public.events SET label = 'y' WHERE id = 2;
+COMMIT;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+ id | label
+----+-------
+  1 | x
+  2 | y
+  3 | c
+(3 rows)
+```
+
+- 两条 `UPDATE` 一起生效，读回看到 `1 | x`、`2 | y`、`3 | c`。
+- 同一事务里可以写同一张表多次、也可以跨多张表；任一条语句失败时整个事务回滚，重跑整个事务。
+
+## 写入后的核对
+
+- 核对行数用 `SELECT count(*)`；核对具体行用 `ORDER BY` 固定顺序。
+- 核对版本与空间：`pg_catalog.pg_relations.dataset_version` 随 `UPDATE`/`DELETE`/`OPTIMIZE` 推进，只追加的 `INSERT` 停在当前版本；空间从 `pg_relation_size`、`pg_total_relation_size` 与 `pg_reclaimable_bytes` 读取。
+- 写入后要回收旧版本与删除标记，按 `OPTIMIZE` → `VACUUM` → `ANALYZE TABLE` 的顺序在自动提交下执行，见[维护](/administration/maintenance/)。
+- 脚本化写入先固定 `USE analytics`，每条语句带明确 `WHERE`，并记录 `Count` 与命令标签里的行数；失败时按 SQLSTATE 分支，不按消息文本匹配。
+
+## 相关
+
+- [DML 概览](/sql-language/dml/)：语句排序与已知差异。
+- [INSERT](/sql-language/dml/insert/)、[UPDATE](/sql-language/dml/update/)、[DELETE](/sql-language/dml/delete/)、[MERGE INTO](/sql-language/dml/merge-into/)、[TRUNCATE](/sql-language/dml/truncate/)。
+- [约束完整指南](/sql-language/guides/constraints/)：主键、唯一、非空与严格唯一模式。
+- [事务与写入语义](/sql-language/guides/transactions/)：事务边界、失败收场与并发冲突。
+- [建表、写入与查询完整指南](/sql-language/guides/tables-and-queries/)：建表、写入与查询的全流程。
+- [修改数据](/tutorial/updates/)：最短路径的更新与删除练习。

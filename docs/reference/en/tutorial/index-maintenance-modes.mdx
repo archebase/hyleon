@@ -1,0 +1,416 @@
+---
+title: Index maintenance modes in practice
+description: "Quick start: use only index maintenance modes (mode=append, merge, retrain, consolidate) to bring an index on one table from partial coverage to full coverage and fold its segments, verifying the Mode column, MetricsJSON, hyleon_index coverage sets and error branches section by section."
+sidebar:
+  order: 72
+---
+
+## Scope
+
+[Index lifecycle](/en/tutorial/index-lifecycle/) shows an index from creation onward, and [Index operations and maintenance](/en/tutorial/index-operations/) puts several index types side by side. This page drills on **the modes that maintain an existing index**: you do not redefine columns or types — you name the index with `WITH (mode = ...)`, pull newly written fragments into the index, merge multiple segments into fewer, and retrain and consolidate vector index segments. Each section continues from the state the previous one left, runs one or a few maintenance statements, and immediately checks coverage through `covered_fragments`, `uncovered_fragments` and `rows_indexed` in `pg_catalog.hyleon_index`.
+
+Full syntax, option combinations and result columns are in [CREATE INDEX](/en/sql-language/ddl/create-index/); what covered and uncovered fragments mean is in [Index lifecycle](/en/tutorial/index-lifecycle/); the order of table-wide maintenance statements is in [Maintenance and upgrades](/en/tutorial/maintenance/); a side-by-side view of each mode for scalar and vector indexes is in [Index operations and maintenance](/en/tutorial/index-operations/).
+
+The page uses the `events` table in the `public` schema of database `analytics` for the scalar-index `append` and `merge` flow, then the `embeddings` table for the vector-index `retrain` and `consolidate` flow. All output below comes from one continuous run: captured with `psql -X -P pager=off` and stripped of trailing spaces; error examples start with `\set VERBOSITY sqlstate` so only the SQLSTATE is shown, marked in the SQL with `-- ERROR: <SQLSTATE>`. Values such as `dataset_version`, `segments`, `rows_indexed`, `size_bytes` and fragment ids in `MetricsJSON` vary with the instance, data and execution count — verify against your own instance rather than comparing absolute values across environments. `/tmp/hyleon-example/analytics` and `/tmp/hyleon-example/analytics/embeddings` are the example storage locations.
+
+## 1. Prepare the example database and initial index
+
+Start from an empty database: rebuild `analytics`, create `public.events` with three rows, and create a default `BTREE` index `events_idx`. This `CREATE INDEX` uses `mode = 'create'` (the default mode); every later section only maintains it with the other modes:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha', 'a'), (2, 'beta', 'b'), (3, 'gamma', 'a');
+CREATE INDEX events_idx ON public.events (id);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- `DROP DATABASE IF EXISTS`, `PURGE DATABASE IF EXISTS` and `CREATE DATABASE ... LOCATION` each return a one-row `ok` result set (`ok`, `----`, `(0 rows)`), not a command tag; `USE` and `CREATE TABLE` return command tags; `INSERT INTO ... VALUES` returns a `Count` result set followed by the `INSERT 0 3` tag.
+- `PURGE DATABASE IF EXISTS` clears a same-named tombstone, otherwise recreating the database would fail with `42P07`. Rerun this preparation block at the start of any section to return to a clean initial state.
+- `CREATE INDEX` returns three columns: `Mode` is the executed mode (`create` here), `Target` is the dataset path, and `MetricsJSON` records `created`, versions before and after, segment counts before and after, `rows_indexed` and `size_bytes`. `create` builds a complete index covering all current fragments, so `covered_fragments` is `{0}`.
+
+## 2. Maintenance modes at a glance
+
+In a maintenance mode the index already exists, so `ON <table>` and the column definition are optional — write just the index name. The mode is chosen with `WITH (mode = ...)`; omitting `mode` still means `create`:
+
+| Mode | What it does | Index requirement | Typical `MetricsJSON` difference |
+| --- | --- | --- | --- |
+| `append` | Adds uncovered fragments to the index; can also create a partial index | May or may not exist | Carries `requested_fragments`, `added_fragments`, `skipped_fragments` |
+| `merge` | Merges existing index segments into fewer segments | Must exist | Carries `num_indices_to_merge` |
+| `retrain` | Retrains a vector index model and replaces segments | Must exist; vector indexes only | Describes the replacement with `tasks`, `new_segments`, `removed_segments` |
+| `consolidate` | Consolidates vector segments by row budget or segment list | Must exist; vector indexes only | All-zero no-op metrics when there is nothing to consolidate |
+
+- `append` only processes uncovered fragments; already covered ids go to `skipped_fragments` and no duplicate segment is built. With no new fragments it returns a `tasks:0` no-op metric.
+- `merge` only reorganizes existing segments; it never pulls uncovered fragments in. New fragments still need `append` first.
+- `retrain` and `consolidate` apply to vector indexes only; calling them on a scalar index fails, see section 9.
+- Maintenance modes can run inside an explicit transaction, but their change takes effect immediately and is not rolled back with the transaction. Table-wide `OPTIMIZE`, `VACUUM` and `ANALYZE TABLE` must run under autocommit and return `0A000` inside an explicit transaction. On a read-only replica or read-only catalog they return `25006`.
+- The old standalone `OPTIMIZE INDEX` statement is gone; that legacy spelling returns `42601`. Rewrite it as `CREATE INDEX <index> WITH (mode = ...)`.
+
+## 3. Read the coverage set after writing
+
+Before maintaining the index, check whether it is behind: write two rows — they land in the unflushed write buffer — and query the coverage set in `pg_catalog.hyleon_index`. The index still only covers fragment 0 from creation, and `rows_indexed` is still 3:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (4, 'delta', 'b'), (5, 'epsilon', 'a');
+SELECT covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index
+WHERE index_name = 'events_idx';
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ covered_fragments | uncovered_fragments | rows_indexed
+-------------------+---------------------+--------------
+ {0}               | {}                  |            3
+(1 row)
+```
+
+- The insert returns both a `Count` result set and the `INSERT 0 2` tag; writing by itself does not advance index coverage.
+- The new rows are still in the write buffer, so `uncovered_fragments` is momentarily `{}`; `rows_indexed` is only 3 because the index counts active rows in fragment 0, which it covers. The next maintenance call on this index first compacts the buffer into a new fragment, and the coverage gap appears.
+
+## 4. Append new fragments
+
+Run `CREATE INDEX ... WITH (mode = 'append')` on the same index; with `FROM` omitted it processes every uncovered fragment. Write two more rows, append once, and you can see `requested_fragments` (fragment 1, produced by compressing the buffer) and `added_fragments` both recorded in the metrics, with the coverage set becoming `{0,1}`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (4, 'delta', 'b'), (5, 'epsilon', 'a');
+CREATE INDEX events_idx WITH (mode = 'append');
+SELECT covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index
+WHERE index_name = 'events_idx';
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                                                    MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":5,"dataset_version_after":6,"segments_before":1,"segments_after":2,"rows_indexed":7,"size_bytes":2680,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ covered_fragments | uncovered_fragments | rows_indexed
+-------------------+---------------------+--------------
+ {0,1}             | {}                  |            7
+(1 row)
+```
+
+- `Mode` is `append`, `created` is `false` (the index already exists), `dataset_version` moves from 5 to 6, and `segments_before:1` / `segments_after:2` show one more segment after the append.
+- `requested_fragments:[1]`, `added_fragments:[1]`, `skipped_fragments:[]`: the write buffer was compacted into a new fragment 1 and that fragment was pulled into the index.
+- Running the maintenance mode again with no new writes leaves the request list empty and returns a `tasks:0`, `new_segments:0` no-op metric with versions and segment counts unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_idx WITH (mode = 'append');
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                                                   MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":6,"dataset_version_after":6,"segments_before":2,"segments_after":2,"rows_indexed":7,"size_bytes":2680,"requested_fragments":[],"added_fragments":[],"skipped_fragments":[],"tasks":0,"new_segments":0,"removed_segments":0}
+(1 row)
+```
+
+- Both `dataset_version_before` and `dataset_version_after` are 6 and `tasks:0`: nothing is uncovered, so `append` is an idempotent no-op. Scripts can safely call it repeatedly.
+
+## 5. Append specific fragments with FROM
+
+`FROM (<query>)` only works with `append`: the query returns a single column of integer fragment ids, and only those fragments are processed. First look at the table's fragment list, then run an append with `FROM`; ids already covered by the index are recorded in `skipped_fragments`, and there is nothing new to add:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT fragments FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name = 'events';
+CREATE INDEX events_idx WITH (mode = 'append')
+  FROM (SELECT unnest(fragments) AS fragment_id FROM pg_catalog.hyleon_table
+        WHERE schema_name = 'public' AND table_name = 'events' ORDER BY fragment_id);
+```
+
+```text
+SET
+ fragments
+-----------
+ {0,1}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                                                      MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":6,"dataset_version_after":6,"segments_before":2,"segments_after":2,"rows_indexed":7,"size_bytes":2680,"requested_fragments":[0,1],"added_fragments":[],"skipped_fragments":[0,1],"tasks":0,"new_segments":0,"removed_segments":0}
+(1 row)
+```
+
+- `hyleon_table.fragments` lists all fragments in the current version; `requested_fragments:[0,1]` is the list supplied by `FROM`, and `skipped_fragments:[0,1]` says both are already covered, so `added_fragments:[]` and `tasks:0`.
+- Skipping is decided by diffing requested fragments against the current coverage set, so requesting an id does not rebuild a segment.
+- To pull every fragment produced by a write in one go, take the list from `hyleon_index.uncovered_fragments`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (6, 'zeta', 'a');
+CREATE INDEX events_idx WITH (mode = 'append')
+  FROM (SELECT unnest(uncovered_fragments) AS fragment_id FROM pg_catalog.hyleon_index
+        WHERE index_name = 'events_idx' ORDER BY fragment_id);
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  Mode  |                  Target                   |                                                                                                                                                    MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":7,"dataset_version_after":8,"segments_before":2,"segments_after":3,"rows_indexed":8,"size_bytes":3737,"requested_fragments":[2],"added_fragments":[2],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- After the single-row write the coverage gap shows up in `uncovered_fragments`; `append` first compresses the write buffer into fragment 2 during planning and then pulls it in, with `requested_fragments` and `added_fragments` both `[2]`.
+- `append` leaves `segments_after:3`, with the three index segments scattered; the next step folds them with `merge`.
+
+## 6. Merge index segments
+
+`merge` only reorganizes existing segments and does not change the coverage set: it merges segments according to `num_indices_to_merge`, and `removed_segments` counts the old segments replaced. Merge the two most recent of the three segments left by the previous step:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_idx WITH (mode = 'merge', num_indices_to_merge = 2);
+SELECT covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index
+WHERE index_name = 'events_idx';
+```
+
+```text
+SET
+ Mode  |                  Target                   |                                                                                                                            MetricsJSON
+-------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/events.lance | {"mode":"merge","index_name":"events_idx","created":false,"dataset_version_before":8,"dataset_version_after":9,"segments_before":3,"segments_after":2,"rows_indexed":8,"size_bytes":2680,"tasks":1,"new_segments":1,"removed_segments":2,"num_indices_to_merge":2}
+(1 row)
+
+ covered_fragments | uncovered_fragments | rows_indexed
+-------------------+---------------------+--------------
+ {0,1,2}           | {}                  |            8
+(1 row)
+```
+
+- `num_indices_to_merge:2` asks for two segments to be merged; `segments_before:3`, `segments_after:2`, `new_segments:1`, `removed_segments:2` record the replacement, and `size_bytes` drops accordingly.
+- After the merge the coverage set is still `{0,1,2}` and `rows_indexed` is still 8: `merge` does not touch coverage, it only reduces the segment count.
+- `num_indices_to_merge` is a positive integer (default 1); writing 0 fails, and writing it on any mode other than `merge` fails too — see section 9.
+
+## 7. Coverage keeps up after delete and optimize
+
+Delete and `OPTIMIZE` both rewrite data and produce a new version and new fragments. `OPTIMIZE` maintains existing indexes inline by default (`index_maintenance` defaults to `true`), so coverage keeps up. Delete one row and optimize, then check coverage still lines up:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DELETE FROM public.events WHERE id = 2;
+OPTIMIZE TABLE public.events;
+SELECT covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index
+WHERE index_name = 'events_idx';
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ covered_fragments | uncovered_fragments | rows_indexed
+-------------------+---------------------+--------------
+ {3,4}             | {}                  |            7
+(1 row)
+```
+
+- `DELETE` returns the `DELETE 1` tag. `OPTIMIZE` returns three columns `Operation`, `Target` and `MetricsJSON`; the metrics record the compaction counts `fragments_removed`, `fragments_added`, `files_removed` and `files_added`.
+- After compaction rewrites fragments the fragment ids are renumbered — the example's set moves from `{0,1,2}` to a new `{3,4}` — and the coverage set follows the new fragment ids, not fixed numbers.
+- `uncovered_fragments` is empty and `rows_indexed` drops from 8 to 7 (one row fewer): default `OPTIMIZE` maintained the index inline, so no separate `append` is needed.
+- To make `OPTIMIZE` touch data only, write `WITH (index_maintenance = false)` and then catch coverage up with a separate `CREATE INDEX ... WITH (mode = 'append')`; see [Write path walkthrough](/en/sql-language/guides/write-path-walkthrough/). `VACUUM` only reclaims old versions and does not change index coverage.
+
+## 8. Vector index retrain and consolidate
+
+`retrain` and `consolidate` apply to vector indexes only. Create a small table with an 8-dimensional vector column and an `IVF_PQ` index, then retrain and consolidate in turn:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.embeddings (id BIGINT, embedding FLOAT[8]);
+INSERT INTO public.embeddings
+SELECT i::BIGINT,
+       [ (i % 7)::FLOAT, (i % 11)::FLOAT, (i % 13)::FLOAT, (i % 17)::FLOAT,
+         (i % 19)::FLOAT, (i % 23)::FLOAT, (i % 29)::FLOAT, (i % 31)::FLOAT ]::FLOAT[8]
+FROM range(1, 301) t(i);
+CREATE INDEX events_embedding_idx ON public.embeddings
+  USING IVF_PQ (embedding)
+  WITH (num_partitions = 4, num_sub_vectors = 2, version = 'v3');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+   300
+(1 row)
+
+INSERT 0 300
+  Mode  |                    Target                     |                                                                                                                      MetricsJSON
+--------+-----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/embeddings.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":300,"size_bytes":11265,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- `CREATE INDEX ... USING IVF_PQ (embedding)` runs in `create` mode with `rows_indexed:300`, `segments_before:0`, `segments_after:1`, and `dataset_version` moving from 3 to 4.
+- Vector index type parameters (`num_partitions`, `num_sub_vectors`, `version`) take effect only in `create` and `append`; maintenance modes do not accept type parameters.
+
+Next retrain and consolidate this vector index. `retrain` rebuilds the model and replaces segments; `consolidate` consolidates segments by a row budget, and with only one segment returns an all-zero no-op metric:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_embedding_idx WITH (mode = 'retrain');
+CREATE INDEX events_embedding_idx WITH (mode = 'consolidate', max_rows_to_consolidate = 1048576);
+```
+
+```text
+SET
+  Mode   |                    Target                     |                                                                                                                       MetricsJSON
+---------+-----------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ retrain | /tmp/hyleon-example/analytics/embeddings.lance | {"mode":"retrain","index_name":"events_embedding_idx","created":false,"dataset_version_before":4,"dataset_version_after":5,"segments_before":1,"segments_after":1,"rows_indexed":300,"size_bytes":11265,"tasks":1,"new_segments":1,"removed_segments":1}
+(1 row)
+
+    Mode     |                    Target                     |                                                                                                                         MetricsJSON
+-------------+-----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ consolidate | /tmp/hyleon-example/analytics/embeddings.lance | {"mode":"consolidate","index_name":"events_embedding_idx","created":false,"dataset_version_before":5,"dataset_version_after":5,"segments_before":1,"segments_after":1,"rows_indexed":300,"size_bytes":11265,"tasks":0,"new_segments":0,"removed_segments":0}
+(1 row)
+```
+
+- `retrain`: `tasks:1`, `new_segments:1`, `removed_segments:1`, with the version moving from 4 to 5; the segment count stays 1 because one old segment was replaced by one new segment.
+- `consolidate`: with only one segment and nothing to consolidate it returns all-zero metrics, `dataset_version_before` and `after` both 5, with version and segment counts unchanged.
+- `retrain` and `consolidate` accept row-budget options such as `max_rows_per_task`, `max_rows_per_segment` or `max_rows_to_consolidate`; for `consolidate`, `max_rows_to_consolidate` and `segments_to_consolidate` are mutually exclusive and cannot be combined.
+- Calling these modes on a scalar index fails; old-format segments, indexes missing coverage bitmaps or mixing row-id / row-address domains are rejected and require rebuilding — see section 9.
+
+## 9. Error branches
+
+Parameter validation on maintenance modes returns `42804` (definition mismatch), and a missing index returns `42704`. These error blocks all continue from the `events_idx` left by section 7:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_idx WITH (mode = 'bogus');
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'append', num_indices_to_merge = 2);
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'merge', num_indices_to_merge = 0);
+-- ERROR: 42804
+CREATE INDEX IF NOT EXISTS events_idx WITH (mode = 'merge');
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'retrain');
+-- ERROR: 42804
+CREATE INDEX missing_idx WITH (mode = 'merge');
+-- ERROR: 42704
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42704
+```
+
+- Unknown mode `bogus`: `mode` accepts only `create`, `append`, `merge`, `retrain` or `consolidate`; any other value returns `42804`.
+- `num_indices_to_merge` is valid only with `merge` and must be greater than 0: writing it on `append` returns `42804`, and writing 0 on `merge` returns `42804` too.
+- `IF NOT EXISTS` is valid only for `mode = 'create'`; writing it on a maintenance mode returns `42804`.
+- `retrain` and `consolidate` apply to vector indexes only; running `retrain` on the scalar `events_idx` returns `42804`.
+- A named index that does not exist returns `42704`; create it with `CREATE INDEX` before running a maintenance mode.
+
+## 10. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Why is `uncovered_fragments` still empty after a write | The write buffer is not yet compacted; the next maintenance call on the index compacts it into a new fragment first, and the gap appears then |
+| Is `tasks:0` from `append` a failure | No — it means no uncovered fragments; it is an idempotent no-op metric |
+| Can `merge` pull uncovered fragments in | No; `merge` only reorganizes existing segments. New fragments need `append` first |
+| What if I only maintain one of several indexes | The other indexes stay on their own coverage sets and `uncovered_fragments` lists each gap; append per index |
+| Why did coverage ids change after compaction | `OPTIMIZE` rewrites fragments and renumbers fragment ids; the coverage set follows the new ids |
+| `retrain` / `consolidate` on a scalar index | Returns `42804`; these modes are for vector indexes only |
+| Do I need a manual `append` after `OPTIMIZE` | Usually not — `index_maintenance` defaults to `true` and maintains inline; only with `index_maintenance = false` is a separate append needed |
+
+## 11. Checklist
+
+- Check `covered_fragments`, `uncovered_fragments` and `rows_indexed` before and after each maintenance step.
+- After `append`, confirm `uncovered_fragments` is empty or note the gaps it lists.
+- After `merge`, confirm the segment count dropped and the coverage set did not change.
+- After `DELETE` and `OPTIMIZE`, check coverage again to confirm inline maintenance kept the index in step.
+- `retrain` / `consolidate` are for vector indexes only; a scalar index returns `42804`.
+- Error blocks carry `-- ERROR: <SQLSTATE>`, and their output blocks keep only the `ERROR:  <SQLSTATE>` lines.
+
+## 12. Related
+
+- [CREATE INDEX](/en/sql-language/ddl/create-index/): syntax, mode options, type parameters and result columns.
+- [Index lifecycle](/en/tutorial/index-lifecycle/): the full create, idempotent declaration, append, merge and rebuild flow.
+- [Index operations and maintenance](/en/tutorial/index-operations/): index type selection and maintenance order.
+- [Maintenance and upgrades](/en/tutorial/maintenance/): ordering and window planning for `OPTIMIZE`, `VACUUM` and `ANALYZE TABLE`.
+- [Indexes](/en/sql-language/guides/indexes/): the complete index reference with per-mode examples.

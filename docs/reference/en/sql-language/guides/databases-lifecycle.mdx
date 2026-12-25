@@ -1,0 +1,991 @@
+---
+title: "Database creation, location, read-only registration and lifecycle, measured"
+description: "A measured guide to CREATE DATABASE, USE, DROP DATABASE, RESTORE and PURGE: default and explicit LOCATION, location normalisation, the idempotence boundary of IF NOT EXISTS, when read-only registration is allowed and what it restricts, same-name/different-location conflicts, the tombstone left by DROP, restore and physical purge, database aliases, default-database protection and per-statement error branches."
+sidebar:
+  order: 80
+---
+
+## Scope
+
+A database is the outermost object in Hyleon: it has a name, a storage location and a state. `CREATE DATABASE` registers it, `USE` changes the current database, `DROP DATABASE` marks the registration and its whole subtree as a tombstone, `RESTORE` brings the tombstone back and `PURGE` physically removes the metadata store rows and the data. This page runs those statements in one session, in order: each step gives executable SQL followed by the real output captured with `psql -X -P pager=off`, and error branches keep only the SQLSTATE.
+
+- Statement pages: [CREATE DATABASE](/en/sql-language/ddl/create-database/), [DROP DATABASE](/en/sql-language/ddl/drop-database/), [RESTORE](/en/sql-language/ddl/restore/), [PURGE](/en/sql-language/ddl/purge/), [USE](/en/sql-language/other-statements/use/).
+- Shortest path for creating and switching databases: [Create your first database](/en/tutorial/databases/); how databases and schemas are organised: [Schemas and objects guide](/en/sql-language/guides/schemas-and-objects/).
+- How read-only transactions, read-only sessions and read-only services differ: [Read-only modes, sessions and boundaries](/en/sql-language/guides/read-only-operations/); multi-tenant layouts: [Multi-tenant isolation guide](/en/sql-language/guides/multi-tenant-isolation/).
+- Columns and meaning of `pg_database` and `pg_relations`: [System catalogs](/en/internals/system-catalogs/); the full error-code table: [Error codes](/en/appendixes/errors/).
+
+The examples use dedicated names such as `db_demo`, `db_plain` and `db_copy_src` and example paths under `/tmp/hyleon-example/`; the `location` in the output varies with the deployment, and the prose checks only columns, state and ownership. Details of location normalisation and `IF NOT EXISTS` are in the statement pages and the [Remote catalogs and object-storage databases guide](/en/sql-language/guides/remote-catalogs/).
+
+## 1. Create a database and a table in it
+
+`CREATE DATABASE ... LOCATION` registers a local database and attaches it; schemas, tables and rows you create afterwards live under that database's location. `USE` prints the command tag `SET`; confirm the target with `current_database()`:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS db_demo;
+PURGE DATABASE IF EXISTS db_demo;
+CREATE DATABASE db_demo LOCATION '/tmp/hyleon-example/db-demo';
+CREATE SCHEMA db_demo.raw;
+CREATE TABLE db_demo.raw.events (id BIGINT, kind VARCHAR);
+INSERT INTO db_demo.raw.events VALUES (1, 'login'), (2, 'logout');
+SELECT id, kind FROM db_demo.raw.events ORDER BY id;
+USE db_demo;
+SELECT current_database() AS db;
+SHOW SCHEMAS FROM db_demo;
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'db_demo' ORDER BY table_schema, table_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+SET
+   db
+---------
+ db_demo
+(1 row)
+
+  name  | state |              location
+--------+-------+------------------------------------
+ public | live  | /tmp/hyleon-example/db-demo/public
+ raw    | live  | /tmp/hyleon-example/db-demo/raw
+(2 rows)
+
+ table_schema | table_name
+--------------+------------
+ raw          | events
+(1 row)
+```
+
+- `DROP DATABASE IF EXISTS` and `PURGE DATABASE IF EXISTS` also return the `ok` result set when the object does not exist, so a script can clean up unconditionally before creating.
+- `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` return the server-defined `ok` result set (`ok`, `----`, `(0 rows)`), not a command tag; `CREATE SCHEMA` and `CREATE TABLE` return command tags; `INSERT ... VALUES` returns a `Count` result set followed by `INSERT 0 2`.
+- `SHOW SCHEMAS FROM <db>` shows each schema's subdirectory of the database location as `location`; `information_schema.tables` with a `table_catalog` filter lists only that database's tables.
+
+## 2. Omitting LOCATION versus an explicit LOCATION
+
+When `LOCATION` is omitted the server derives the location from the deployment's default storage root plus the database name; an explicit `LOCATION` registers the (normalised) directory as given. Create one database without a location and one with, then compare the `pg_database` columns:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS db_plain;
+PURGE DATABASE IF EXISTS db_plain;
+CREATE DATABASE db_plain;
+CREATE DATABASE db_sized LOCATION '/tmp/hyleon-example/db-sized';
+SELECT datname, state, storage, ownership, location FROM pg_catalog.pg_database WHERE datname IN ('db_plain', 'db_sized') ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname  | state | storage | ownership |                 location
+----------+-------+---------+-----------+------------------------------------------
+ db_plain | live  | local   | managed   | /tmp/hyleon-pg-regress/defaults/db_plain
+ db_sized | live  | local   | managed   | /tmp/hyleon-example/db-sized
+(2 rows)
+```
+
+- For a database created without `LOCATION`, `location` is the deployment default root plus the database name (the example environment uses `/tmp/hyleon-pg-regress/defaults`; check against the actual deployment on another instance).
+- A local `CREATE DATABASE` has `storage = local` and `ownership = managed`; both spellings register one metadata store row and copy no data.
+- The directory is resolved by the server, not by the client machine; the path must be an absolute path or object-storage namespace visible to the server.
+
+## 3. Location normalisation and same-name/different-location conflicts
+
+Locations are normalised first: trailing separators, `.` components, repeated separators and `file://` URIs all point at the same directory. Creating a database with a trailing slash records the location without it:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS db_path_norm;
+PURGE DATABASE IF EXISTS db_path_norm;
+CREATE DATABASE db_path_norm LOCATION '/tmp/hyleon-example/db-path-norm/';
+SELECT datname, location FROM pg_catalog.pg_database WHERE datname = 'db_path_norm';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname    |             location
+--------------+----------------------------------
+ db_path_norm | /tmp/hyleon-example/db-path-norm
+(1 row)
+```
+
+Spellings that normalise to the same directory are the same database location; registering the same name again with another spelling keeps only the first row:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS db_path_norm LOCATION 'file:///tmp/hyleon-example/db-path-norm';
+SELECT count(*) AS copies FROM pg_catalog.pg_database WHERE datname = 'db_path_norm';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ copies
+--------
+      1
+(1 row)
+```
+
+The same name at a different location does not move data; the second creation returns `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS db_other;
+PURGE DATABASE IF EXISTS db_other;
+CREATE DATABASE db_other LOCATION '/tmp/hyleon-example/db-other';
+-- ERROR: 42P07
+CREATE DATABASE db_other LOCATION '/tmp/hyleon-example/db-other-2';
+-- ERROR: 42P07
+CREATE DATABASE IF NOT EXISTS db_other LOCATION '/tmp/hyleon-example/db-other-2';
+SELECT datname, location FROM pg_catalog.pg_database WHERE datname = 'db_other';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname  |           location
+----------+------------------------------
+ db_other | /tmp/hyleon-example/db-other
+(1 row)
+
+ERROR:  42P07
+ERROR:  42P07
+```
+
+- Repeating a name without `IF NOT EXISTS` returns `42P07`, and `IF NOT EXISTS` with a different location also returns `42P07`: `IF NOT EXISTS` is idempotent only for the same name at the same location; it never overwrites or moves an existing registration.
+- The same name at the same location without `IF NOT EXISTS` returns `42P07` too, because the registration already exists; use `IF NOT EXISTS` for scripts that may run twice.
+- An occupied location cannot take a second read-write database: the location is the database's identity.
+
+## 4. Read-only registration
+
+When a read-write database already holds a location, a read-only database can be registered against it: `WITH (READ_ONLY = true)` makes `ownership` equal to `read-only`. Create a table and data in the read-write database, then register the read-only copy and check `pg_database`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS db_copy_src;
+PURGE DATABASE IF EXISTS db_copy_src;
+DROP DATABASE IF EXISTS db_copy_ro;
+PURGE DATABASE IF EXISTS db_copy_ro;
+CREATE DATABASE db_copy_src LOCATION '/tmp/hyleon-example/db-copy';
+USE db_copy_src;
+CREATE SCHEMA public;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'created'), (2, 'processed');
+SELECT id, label FROM public.events ORDER BY id;
+USE hyleon;
+CREATE DATABASE db_copy_ro LOCATION '/tmp/hyleon-example/db-copy' WITH (READ_ONLY = true);
+SELECT datname, state, storage, ownership, endpoint FROM pg_catalog.pg_database WHERE datname IN ('db_copy_src', 'db_copy_ro') ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |   label
+----+-----------
+  1 | created
+  2 | processed
+(2 rows)
+
+SET
+ ok
+----
+(0 rows)
+
+   datname   | state | storage | ownership | endpoint
+-------------+-------+---------+-----------+----------
+ db_copy_ro  | live  | local   | read-only |
+ db_copy_src | live  | local   | managed   |
+(2 rows)
+
+ERROR:  42P06
+```
+
+Read-only registration requires the location to exist already: `READ_ONLY = true` against a directory that does not exist returns `25006`; a read-only registration neither creates a directory nor writes data:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+CREATE DATABASE db_ro_missing LOCATION '/tmp/hyleon-example/db-never-created' WITH (READ_ONLY = true);
+-- ERROR: 25006
+CREATE DATABASE db_ro_no_loc WITH (READ_ONLY = true);
+```
+
+```text
+ERROR:  25006
+ERROR:  25006
+```
+
+```sql
+\set VERBOSITY sqlstate
+SELECT count(*) AS registered FROM pg_catalog.pg_database WHERE datname IN ('db_ro_missing', 'db_ro_no_loc');
+```
+
+```text
+ registered
+------------
+          0
+(1 row)
+```
+
+`WITH (...)` accepts only the two keys `READ_ONLY` and `ENDPOINT`; the boolean must be a valid boolean literal, and an unknown option, a plain string or a number all return `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+CREATE DATABASE db_bad_opt LOCATION '/tmp/hyleon-example/db-bad' WITH (MODE = 'rw');
+-- ERROR: 42601
+CREATE DATABASE db_bad_bool LOCATION '/tmp/hyleon-example/db-bad' WITH (READ_ONLY = 'readonly');
+-- ERROR: 42601
+CREATE DATABASE db_bad_bool2 LOCATION '/tmp/hyleon-example/db-bad' WITH (READ_ONLY = 2);
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+Check the read/write boundary of this read-only registration: connected to the read-only database you can read, write statements return `25006`, and reads resolve `public.events`; a failed write leaves the data unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+USE db_copy_ro;
+SELECT current_database() AS db, current_schema() AS sch;
+SELECT count(*) AS events FROM public.events;
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'db_copy_ro' ORDER BY table_schema, table_name;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (3, 'third');
+-- ERROR: 25006
+DROP TABLE public.events;
+-- ERROR: 25006
+CREATE TABLE public.notes (id BIGINT);
+SELECT count(*) AS events_after_attempts FROM db_copy_src.public.events;
+```
+
+```text
+SET
+     db     |  sch
+------------+--------
+ db_copy_ro | public
+(1 row)
+
+ events
+--------
+      2
+(1 row)
+
+ table_schema | table_name
+--------------+------------
+ public       | events
+(1 row)
+
+ events_after_attempts
+-----------------------
+                     2
+(1 row)
+
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+```
+
+- A read-only database has the same read path as a writable one; `USE` into a read-only database is itself allowed.
+- Read-only is decided by the target database's `ownership`: writes to `db_copy_ro` return `25006`, while a qualified name such as `db_copy_src.public.events` in the same session still writes to the writable database.
+- Read-only registration copies no data: `db_copy_ro` has the same `location` as `db_copy_src`; dropping and purging the source cleans up both at the end.
+
+## 5. Same-name conflicts and the idempotence boundary of read-only registration
+
+A location allows one read-write registration and one read-only registration. Re-registering the same read-only database (same name, same location, still read-only) is idempotent; using `IF NOT EXISTS` without `READ_ONLY` to try to turn it into a read-write registration is refused:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE DATABASE IF NOT EXISTS db_copy_ro LOCATION '/tmp/hyleon-example/db-copy' WITH (READ_ONLY = true);
+-- ERROR: 25006
+CREATE DATABASE IF NOT EXISTS db_copy_ro LOCATION '/tmp/hyleon-example/db-copy';
+CREATE DATABASE IF NOT EXISTS db_copy_ro LOCATION '/tmp/hyleon-example/db-copy' WITH (READ_ONLY = true);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  25006
+```
+
+Another read-write database trying to use the same location is refused; then count the live registrations at that location:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P07
+CREATE DATABASE db_copy_other LOCATION '/tmp/hyleon-example/db-copy';
+```
+
+```text
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+SELECT count(*) AS same_location FROM pg_catalog.pg_database WHERE location = '/tmp/hyleon-example/db-copy' AND state = 'live';
+```
+
+```text
+ same_location
+---------------
+             2
+(1 row)
+```
+
+- `IF NOT EXISTS` keeps the existing registration and compares no attribute other than matching the request; when the same-name, same-location registration does not match the new request, the statement returns an error.
+- One location holds two live registrations (one read-write, one read-only); after writes to the read-write database, the read-only registration reads the same data.
+
+## 6. DROP and the tombstone
+
+`DROP DATABASE` is a logical delete: the metadata store row and the whole subtree (schemas, tables) become `dropped`, and `pg_database` lists only `live` databases, so a lookup by name returns 0 rows; the data under the location stays. Create a database with a table, drop it, and check `pg_database` and `pg_relations`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS db_life;
+PURGE DATABASE IF EXISTS db_life;
+CREATE DATABASE db_life LOCATION '/tmp/hyleon-example/db-life';
+CREATE SCHEMA db_life.raw;
+CREATE TABLE db_life.raw.events (id BIGINT, kind VARCHAR);
+INSERT INTO db_life.raw.events VALUES (1, 'login');
+USE hyleon;
+DROP DATABASE db_life;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'db_life';
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'db_life' ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+
+ object_type | schema_name | object_name |  state
+-------------+-------------+-------------+---------
+ database    |             | db_life     | dropped
+ schema      | public      | public      | dropped
+ schema      | raw         | raw         | dropped
+ table       | raw         | events      | dropped
+(4 rows)
+```
+
+- After the drop the row is gone from `pg_database`, while the `database`, `schema` and `table` rows in `pg_relations` remain `dropped`.
+- `DROP DATABASE` has no `CASCADE` and no one-step `PURGE` clause; it is lifecycle DDL and must run in autocommit mode.
+- The name stays taken: creating a database with the same name while the tombstone exists returns `42P07` (next section); `IF EXISTS` only suppresses "object does not exist" errors and does not touch the tombstone.
+
+Dropping the same database again (it is no longer `live`) returns `42P01`; with `IF EXISTS` it returns `ok`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+DROP DATABASE db_life;
+DROP DATABASE IF EXISTS db_life;
+SELECT count(*) AS live_rows FROM pg_catalog.pg_database WHERE datname = 'db_life';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ live_rows
+-----------
+         0
+(1 row)
+
+ERROR:  42P01
+```
+
+## 7. RESTORE, PURGE and re-creating
+
+A tombstone has two ways out: `RESTORE` brings the whole subtree back to `live`; `PURGE` physically removes the metadata store rows and the datasets, with no undo. First check that re-creating the name while the tombstone exists is refused and that data survives `RESTORE`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P07
+CREATE DATABASE db_life LOCATION '/tmp/hyleon-example/db-life';
+RESTORE DATABASE db_life;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'db_life';
+USE db_life;
+SELECT id, kind FROM raw.events ORDER BY id;
+USE hyleon;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+ db_life | live
+(1 row)
+
+SET
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+SET
+ERROR:  42P07
+```
+
+`RESTORE` accepts only a tombstone: on a live database it returns `42P01`; when no tombstone exists, `RESTORE` and `PURGE` both return `42P01`, and with `IF EXISTS` they return `ok`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+RESTORE DATABASE db_life;
+DROP DATABASE db_life;
+PURGE DATABASE db_life;
+SELECT count(*) AS remaining FROM pg_catalog.pg_database WHERE datname = 'db_life';
+SELECT count(*) AS relation_rows FROM pg_catalog.pg_relations WHERE catalog_name = 'db_life';
+-- ERROR: 42P01
+RESTORE DATABASE db_life;
+-- ERROR: 42P01
+PURGE DATABASE db_life;
+RESTORE DATABASE IF EXISTS db_life;
+PURGE DATABASE IF EXISTS db_life;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+
+ relation_rows
+---------------
+             0
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P04
+ERROR:  42P01
+ERROR:  42P01
+```
+
+After `PURGE` the name and location are free, so the same name can be created immediately; the new database is fresh and does not contain the old table:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE db_life LOCATION '/tmp/hyleon-example/db-life';
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'db_life';
+SELECT count(*) AS relations FROM pg_catalog.pg_relations WHERE catalog_name = 'db_life';
+USE hyleon;
+DROP DATABASE db_life;
+PURGE DATABASE db_life;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+ db_life | live
+(1 row)
+
+ relations
+-----------
+         2
+(1 row)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `RESTORE` brings the whole subtree back in its `DROP`-time state: object ids, location, table data and dependent objects return together.
+- After `PURGE` no row for the database remains in `pg_relations` (only the new database's own `database` row, if re-created), and `RESTORE` is no longer possible.
+- In production: confirm the data is not needed, then `DROP`, then `PURGE`; adding `IF EXISTS` to both makes the script repeatable.
+
+## 8. Database aliases
+
+`ALTER DATABASE ... SET ALIAS TO` registers an alias for a database; the alias appears in `pg_database`, can be used with `USE`, and the data still exists once. After the rename the old name no longer qualifies objects; run `SET ALIAS TO` again to restore the original name:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS db_alias_src;
+PURGE DATABASE IF EXISTS db_alias_src;
+CREATE DATABASE db_alias_src LOCATION '/tmp/hyleon-example/db-alias';
+CREATE SCHEMA db_alias_src.public;
+CREATE TABLE db_alias_src.public.events (id BIGINT, label VARCHAR);
+INSERT INTO db_alias_src.public.events VALUES (1, 'created');
+USE db_alias_src;
+ALTER DATABASE db_alias_src SET ALIAS TO db_alias;
+USE db_alias;
+SELECT current_database() AS db;
+SELECT count(*) AS events FROM public.events;
+SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE 'db_alias%' ORDER BY datname;
+USE hyleon;
+ALTER DATABASE db_alias SET ALIAS TO db_alias_src;
+SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE 'db_alias%' ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ALTER DATABASE
+SET
+    db
+----------
+ db_alias
+(1 row)
+
+ events
+--------
+      1
+(1 row)
+
+   datname
+--------------
+ db_alias
+ db_alias_src
+(2 rows)
+
+SET
+ALTER DATABASE
+   datname
+--------------
+ db_alias_src
+(1 row)
+
+ERROR:  42P06
+```
+
+- The first `SET ALIAS` returns the command tag `ALTER DATABASE`; the alias is another name of the database, and `current_database()` returns the alias.
+- Setting an alias again or using a target name that is already taken returns `42P07`/`42804`, handled per the statement page; clean up the source database when done:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE db_alias_src;
+PURGE DATABASE db_alias_src;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 9. Transaction boundaries and default-database protection
+
+Database lifecycle DDL must run in autocommit mode: `CREATE DATABASE` and `DROP DATABASE` inside an explicit transaction both return `0A000`; `USE` inside an explicit transaction only prints `SET` and the switch is not rolled back:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE db_txn LOCATION '/tmp/hyleon-example/db-txn';
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+DROP DATABASE db_plain;
+ROLLBACK;
+BEGIN;
+USE db_plain;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ROLLBACK
+BEGIN
+ROLLBACK
+BEGIN
+SET
+ROLLBACK
+ERROR:  0A000
+ERROR:  0A000
+```
+
+The current session's default database cannot be dropped: `USE` into a database and then `DROP` it returns `42804`; `USE` another database first and the drop succeeds:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE DATABASE db_default_guard LOCATION '/tmp/hyleon-example/db-default-guard';
+USE db_default_guard;
+-- ERROR: 42804
+DROP DATABASE db_default_guard;
+USE hyleon;
+DROP DATABASE db_default_guard;
+PURGE DATABASE db_default_guard;
+SELECT count(*) AS remaining FROM pg_catalog.pg_database WHERE datname = 'db_default_guard';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+SET
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+
+ERROR:  42804
+```
+
+## 10. Missing targets and USE error branches
+
+`USE` on a missing target returns `42P01`; `DROP`, `RESTORE` and `PURGE` on a non-existent object return `42P01` too, and with `IF EXISTS` they return `ok`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+USE db_missing;
+-- ERROR: 42P01
+DROP DATABASE db_missing;
+DROP DATABASE IF EXISTS db_missing;
+-- ERROR: 42P01
+RESTORE DATABASE db_missing;
+RESTORE DATABASE IF EXISTS db_missing;
+-- ERROR: 42P01
+PURGE DATABASE db_missing;
+PURGE DATABASE IF EXISTS db_missing;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- `USE` only switches the session's default database and does not check writability; whether a write is refused is decided per statement by the target database's `ownership`.
+- Errors are returned one by one; a failure does not stop later statements, and scripts branch on SQLSTATE.
+
+## 11. Listing databases and cleaning up
+
+`SHOW DATABASES` has the three columns `name`, `state` and `location`; `pg_catalog.pg_database` has more (`storage`, `ownership`, `endpoint`, and so on). The last block lists the databases created on this page and cleans them all up so the page can be re-run:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SHOW DATABASES;
+SELECT datname, state, storage, ownership, location FROM pg_catalog.pg_database WHERE datname LIKE 'db_%' ORDER BY datname;
+DROP DATABASE IF EXISTS db_demo;
+PURGE DATABASE IF EXISTS db_demo;
+DROP DATABASE IF EXISTS db_plain;
+PURGE DATABASE IF EXISTS db_plain;
+DROP DATABASE IF EXISTS db_sized;
+PURGE DATABASE IF EXISTS db_sized;
+DROP DATABASE IF EXISTS db_path_norm;
+PURGE DATABASE IF EXISTS db_path_norm;
+DROP DATABASE IF EXISTS db_other;
+PURGE DATABASE IF EXISTS db_other;
+DROP DATABASE IF EXISTS db_copy_ro;
+PURGE DATABASE IF EXISTS db_copy_ro;
+DROP DATABASE IF EXISTS db_copy_src;
+PURGE DATABASE IF EXISTS db_copy_src;
+```
+
+```text
+SET
+     name     | state |                 location
+--------------+-------+-------------------------------------------
+ analytics    | live  | /tmp/hyleon-pg-regress/defaults/analytics
+ db_copy_ro   | live  | /tmp/hyleon-example/db-copy
+ db_copy_src  | live  | /tmp/hyleon-example/db-copy
+ db_demo      | live  | /tmp/hyleon-example/db-demo
+ db_other     | live  | /tmp/hyleon-example/db-other
+ db_path_norm | live  | /tmp/hyleon-example/db-path-norm
+ db_plain     | live  | /tmp/hyleon-pg-regress/defaults/db_plain
+ db_sized     | live  | /tmp/hyleon-example/db-sized
+ hyleon       | live  | /tmp/hyleon-example/lake
+ hyleon_ro    | live  | /tmp/hyleon-example/lake-ro
+ system       | live  |
+(11 rows)
+
+   datname    | state | storage | ownership |                 location
+--------------+-------+---------+-----------+------------------------------------------
+ db_copy_ro   | live  | local   | read-only | /tmp/hyleon-example/db-copy
+ db_copy_src  | live  | local   | managed   | /tmp/hyleon-example/db-copy
+ db_demo      | live  | local   | managed   | /tmp/hyleon-example/db-demo
+ db_other     | live  | local   | managed   | /tmp/hyleon-example/db-other
+ db_path_norm | live  | local   | managed   | /tmp/hyleon-example/db-path-norm
+ db_plain     | live  | local   | managed   | /tmp/hyleon-pg-regress/defaults/db_plain
+ db_sized     | live  | local   | managed   | /tmp/hyleon-example/db-sized
+(7 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+After cleanup none of this page's databases appear in either table; only the instance's built-in `analytics`, `hyleon`, `hyleon_ro` and `system` remain.
+
+## Limitations and errors
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `42P07` | A database of the same name exists (no `IF NOT EXISTS`, a different location, a same-name tombstone, or the location is held by another read-write database). | Use `IF NOT EXISTS` (same name and location only), `RESTORE`, `PURGE`, or another name/location. |
+| `42P01` | The target of `USE`, `DROP`, `RESTORE` or `PURGE` does not exist, or `RESTORE` targets a database that is already live. | Check the name and state; add `IF EXISTS` in scripts or query `pg_database`/`pg_relations` first. |
+| `42601` | An unknown option in `WITH`, or `READ_ONLY` is not a valid boolean literal. | Use only `READ_ONLY` and `ENDPOINT`, and boolean literals such as `true`/`false`. |
+| `25006` | The read-only registration's location does not exist, or an existing read-only registration was addressed without its read-only attribute; writes on a read-only database also return it. | Create the location and data first; use read-only databases for reads only; connect to the read-write database and `USE` it explicitly for writes. |
+| `0A000` | `CREATE DATABASE` or `DROP DATABASE` inside an explicit transaction. | Run it outside a transaction. |
+| `42804` | Dropping the session's default database, or setting an alias twice. | `USE` another database before dropping; handle aliases per the statement page. |
+| `location` differs from expectation | The location was normalised, or `LOCATION` was omitted and the default root was used. | Check `pg_database.location` for the final location. |
+
+## Related
+
+- [CREATE DATABASE](/en/sql-language/ddl/create-database/)
+- [DROP DATABASE](/en/sql-language/ddl/drop-database/)
+- [RESTORE](/en/sql-language/ddl/restore/)
+- [PURGE](/en/sql-language/ddl/purge/)
+- [USE](/en/sql-language/other-statements/use/)
+- [Databases guide](/en/sql-language/guides/databases/)
+- [Remote catalogs and object-storage databases guide](/en/sql-language/guides/remote-catalogs/)
+- [Read-only modes, sessions and boundaries](/en/sql-language/guides/read-only-operations/)
+- [Schemas and objects guide](/en/sql-language/guides/schemas-and-objects/)
+- [Error codes](/en/appendixes/errors/)

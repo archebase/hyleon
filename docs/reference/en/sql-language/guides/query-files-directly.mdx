@@ -1,0 +1,652 @@
+---
+title: Querying files directly guide
+description: Reading server-side CSV, JSON, Parquet and text files with table functions without creating a table first, covering function selection, file preparation, CSV options and type control, JSON and Parquet reads, file metadata, file listings, error branches, and type and path limits, with measured output for every block.
+sidebar:
+  order: 34
+---
+
+## Scope
+
+When the files already sit on the server's file system and their shape is stable, there is no need to fit a table schema before loading them: calling a read table function in `FROM` lets you filter, join and aggregate them like columns. This page covers that workflow: first the function selection and call forms, then a measured path through creating files, checking column types, reading CSV, reading JSON, reading Parquet, checking metadata and listing files, closing with error branches, type limits, path rules and a checklist.
+
+- Per-function signatures are in [Table functions](/en/sql-language/functions-and-operators/table-functions/); the table-function overview with basic `glob`, `read_csv` and `read_json` examples is in [Table function basics](/en/sql-language/function-guides/table-functions/).
+- Writing files back to the server with `COPY`, or importing and exporting whole tables, is covered by [COPY](/en/sql-language/other-statements/copy/) and the [Import and export guide](/en/sql-language/guides/import-and-export/); for client-local files use `\copy`, see [Bulk loading with COPY](/en/clients/copy-bulk-load/).
+- Object-store addresses are covered by the [Object storage guide](/en/sql-language/guides/object-storage/); the built-in extension that provides the Parquet table functions is described in the [Built-in extensions and functions guide](/en/sql-language/guides/built-in-extensions-and-functions/).
+- Examples run in the `analytics` database; output was captured with `psql -X -P pager=off` and trailing spaces stripped, and error examples start with `\set VERBOSITY sqlstate` so only SQLSTATE is shown. Paths resolve on the server's file system, independent of the client machine; the example files live under `/tmp/hyleon-example/query-files/` and you create them from the text shown before running the reads.
+
+## 1. Choosing a function
+
+| Need | Table function | Columns returned | Key point |
+| --- | --- | --- | --- |
+| Read CSV | `read_csv`, `read_csv_auto` | Columns from the header or `columns` | Write options explicitly; `read_csv_auto` infers automatically |
+| Read JSON records | `read_json`, `read_json_auto` | Inferred columns | One object per line or one JSON array |
+| Read JSON line by line | `read_ndjson` | Inferred columns | Accepts only one object per line |
+| Keep raw JSON | `read_json_objects`, `read_json_objects_auto` | `json` and `filename` columns | Feed into `json_each`/`json_tree` |
+| Read Parquet | `read_parquet`, `parquet_scan` | Columns from the file schema, plus partition columns | The two are equivalent; a `day=` layout yields a partition column |
+| Inspect Parquet metadata | `parquet_file_metadata`, `parquet_metadata`, `parquet_kv_metadata`, `parquet_schema` | File, row-group, column and footer details | Reads structure only, never data |
+| Read text or bytes | `read_text`, `read_blob` | `filename`, `content`, `size`, `last_modified` | `content` is VARCHAR lines or BLOB bytes respectively |
+| List files | `glob` | One `file` column, one row per path | Only `*` and `?` wildcards |
+| Export files | `COPY (...) TO '<path>'` | Command tag `Count` | `FORMAT parquet` for Parquet, `FORMAT csv, HEADER true` for CSV |
+
+- The CSV, JSON and Parquet readers all take a single path or a list of paths; a reader does not scan a directory by itself, so list files with `glob` first or pass a wildcard pattern.
+- Writing files uses [COPY](/en/sql-language/other-statements/copy/); only reading is a table function. A common round trip is `COPY ... TO` query results into a Parquet file and reading them back with `read_parquet`.
+- Both `read_csv` and `read_csv_auto` are accepted; the difference between explicit options and inference is covered in section 4. The JSON family behaves the same way: `read_json` and `read_json_auto` return the same shape of result.
+
+## 2. Preparing the example files
+
+The examples share the files under `/tmp/hyleon-example/query-files/`. Create the directory and the demo files first; the files are then read back with `read_csv`, `read_text` and `glob` to confirm their contents:
+
+```bash
+mkdir -p /tmp/hyleon-example/query-files
+cat > /tmp/hyleon-example/query-files/events.csv <<'CSV'
+id,kind,amount
+1,login,10.5
+2,logout,3
+3,login,7
+CSV
+cat > /tmp/hyleon-example/query-files/events-semi.csv <<'CSV'
+id;kind;amount
+1;login;10.5
+2;logout;3
+CSV
+cat > /tmp/hyleon-example/query-files/events-nohdr.csv <<'CSV'
+1,login
+2,logout
+CSV
+cat > /tmp/hyleon-example/query-files/events-extra.csv <<'CSV'
+id,kind,amount
+4,login,1.5
+CSV
+cat > /tmp/hyleon-example/query-files/ragged.csv <<'CSV'
+id,kind
+1,login
+2,logout,EXTRA
+CSV
+cat > /tmp/hyleon-example/query-files/events.ndjson <<'JSON'
+{"id":1,"kind":"login","amount":10.5}
+{"id":2,"kind":"logout","amount":3}
+JSON
+cat > /tmp/hyleon-example/query-files/array.json <<'JSON'
+[{"id":1,"kind":"login"},{"id":2,"kind":"logout"}]
+JSON
+mkdir -p /tmp/hyleon-example/query-files/day=2026-01-01 /tmp/hyleon-example/query-files/day=2026-01-02
+```
+
+With the files in place, prepare the write-side objects: the `COPY ... TO` statements below read from a table to produce Parquet. Create the database, the table and three rows, then `COPY` out two date-partitioned Parquet files:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 10.5), (2, 'logout', 3), (3, 'login', 7);
+COPY (SELECT 1::BIGINT AS id, 'login'::VARCHAR AS kind) TO '/tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet' (FORMAT parquet);
+COPY (SELECT 2::BIGINT AS id, 'logout'::VARCHAR AS kind) TO '/tmp/hyleon-example/query-files/day=2026-01-02/part-b.parquet' (FORMAT parquet);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+```
+
+- The two Parquet files are real files written by `COPY`; the `day=` directory names become a partition column when read, as section 6 shows.
+- `CREATE DATABASE IF NOT EXISTS` still returns an `ok` result set when the database exists; `DROP TABLE` followed by `PURGE TABLE` physically removes the old dataset, so the example can run repeatedly.
+- The files live under the server's storage directory: the owner matches the server process and permissions come from the deployment; the client machine cannot see them.
+
+## 3. Listing files and wildcard paths
+
+`glob` expands a pattern into file paths, one per row. The pattern supports only `*` and `?`, not `{...}` brace expansion; matching happens on the server's file system:
+
+```sql
+SELECT file FROM glob('/tmp/hyleon-example/query-files/*.csv') ORDER BY file;
+SELECT file FROM glob('/tmp/hyleon-example/query-files/day=*/part-*.parquet') ORDER BY file;
+```
+
+```text
+                      file
+-------------------------------------------------
+ /tmp/hyleon-example/query-files/events-extra.csv
+ /tmp/hyleon-example/query-files/events-nohdr.csv
+ /tmp/hyleon-example/query-files/events-semi.csv
+ /tmp/hyleon-example/query-files/events.csv
+ /tmp/hyleon-example/query-files/ragged.csv
+(5 rows)
+
+                             file
+--------------------------------------------------------------
+ /tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet
+ /tmp/hyleon-example/query-files/day=2026-01-02/part-b.parquet
+(2 rows)
+```
+
+`*` can match across directory segments; when nothing matches the result is 0 rows rather than an error, and braces are not expanded so the whole pattern matches no file:
+
+```sql
+SELECT file FROM glob('/tmp/hyleon-example/query-files/missing/*.csv') ORDER BY file;
+SELECT count(*) FROM glob('/tmp/hyleon-example/query-files/*.{csv,json}');
+```
+
+```text
+ file
+------
+(0 rows)
+
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- Paths are server paths; another client machine connected to the same instance sees the same files.
+- For several patterns, pass a list of paths or combine repeated `glob` calls with `UNION ALL`; do not expect braces to work.
+- `glob` lists paths only; it neither reads contents nor checks formats, which the read functions do according to their own format.
+
+## 4. Reading CSV
+
+`read_csv` reads a comma-separated CSV with a header: the header names the columns and the values decide their types; `DESCRIBE` shows the inferred result directly:
+
+```sql
+SELECT id, kind, amount FROM read_csv('/tmp/hyleon-example/query-files/events.csv') ORDER BY id;
+```
+
+```text
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |   10.5
+  2 | logout |      3
+  3 | login  |      7
+(3 rows)
+```
+
+```sql
+DESCRIBE SELECT * FROM read_csv('/tmp/hyleon-example/query-files/events.csv');
+```
+
+```text
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ amount      | DOUBLE      | YES  |     |         |
+(3 rows)
+```
+
+- Types follow the column contents: integers infer as `BIGINT`, decimals as `DOUBLE`, text as `VARCHAR`.
+- Run `DESCRIBE` before reading and compare the inferred types with the requirement; use `columns` from the next section when a fixed type is needed.
+- When only some columns are selected, the reader only processes the columns the query uses; do not `SELECT *` over wide files.
+
+### Delimiters and headerless files
+
+When the delimiter is not a comma write `delim` explicitly; for a file without a header write `header = false`, which names columns `column0`, `column1`, or use `names` to name them directly:
+
+```sql
+SELECT id, kind, amount FROM read_csv('/tmp/hyleon-example/query-files/events-semi.csv', delim=';') ORDER BY id;
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/events-nohdr.csv', header=false) ORDER BY column0;
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/events-nohdr.csv', header=false, names=['id', 'kind']) ORDER BY id;
+```
+
+```text
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |   10.5
+  2 | logout |      3
+(2 rows)
+
+ column0 | column1
+---------+---------
+       1 | login
+       2 | logout
+(2 rows)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `delim` takes a single character; a wrong value turns the whole line into one column without raising an error, as section 12 shows.
+- With `header = false` the first line is not skipped; the example has only two data rows. With `names` the columns are named by position and the count must match the data.
+- `header = true` is the default; writing it explicitly is equivalent to omitting it.
+
+### Type control and nulls
+
+When inferred types do not fit, declare columns and types with `columns`; use `all_varchar` to read everything as text. An empty string or a chosen token can be treated as NULL:
+
+```sql
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/events.csv', columns={'id': 'BIGINT', 'kind': 'VARCHAR', 'amount': 'DECIMAL(10,2)'}) ORDER BY id;
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/events.csv', all_varchar=true) ORDER BY id;
+SELECT id, kind, amount FROM read_csv('/tmp/hyleon-example/query-files/events.csv', nullstr='login') ORDER BY id;
+```
+
+```text
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |   3.00
+  3 | login  |   7.00
+(3 rows)
+
+ id |  kind  | amount
+----+--------+--------
+ 1  | login  | 10.5
+ 2  | logout | 3
+ 3  | login  | 7
+(3 rows)
+
+ id |  kind  | amount
+----+--------+--------
+  1 |        |   10.5
+  2 | logout |      3
+  3 |        |      7
+(3 rows)
+```
+
+- `columns` must correspond one-to-one with the file's columns: a missing or mismatched column fails the read with `22P02`; listing only some columns does not skip the rest.
+- `all_varchar = true` disables inference; every column becomes text and is left-aligned in psql; `CAST` it later when needed.
+- `nullstr` treats the given text as NULL; without it an empty string stays an empty string and does not become NULL automatically.
+
+### Alignment, skipping and padding
+
+For a file with uneven column counts the default infers columns from the widest row and names the extra ones from position; `null_padding = true` pads the short rows with NULL and `ignore_errors = true` drops bad rows:
+
+```sql
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/ragged.csv', null_padding=true) ORDER BY id;
+```
+
+```text
+ id |  kind  | column2
+----+--------+---------
+  1 | login  |
+  2 | logout | EXTRA
+(2 rows)
+```
+
+```sql
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/ragged.csv', ignore_errors=true) ORDER BY id;
+```
+
+```text
+ id | kind
+----+-------
+  1 | login
+(1 row)
+```
+
+- `ragged.csv` has two header columns but three values on the third line; the default read re-infers the file as three columns `column0`, `column1`, `column2` and treats the header as data, as section 12 shows.
+- `null_padding = true` keeps the header and fills the missing column with NULL; `ignore_errors = true` drops the bad row entirely and keeps only parsable rows.
+- Use both options with care on real data: the first turns misaligned data into normal rows, the second silently drops data; inspect the file before deciding.
+
+## 5. Reading JSON
+
+JSON records are read with `read_json`, which infers fields as columns; a one-object-per-line NDJSON file also works with `read_ndjson`, and a file holding one JSON array is accepted by `read_json` too:
+
+```sql
+SELECT * FROM read_json('/tmp/hyleon-example/query-files/events.ndjson') ORDER BY id;
+SELECT * FROM read_ndjson('/tmp/hyleon-example/query-files/events.ndjson') ORDER BY id;
+SELECT * FROM read_json('/tmp/hyleon-example/query-files/array.json') ORDER BY id;
+```
+
+```text
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |   10.5
+  2 | logout |      3
+(2 rows)
+
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |   10.5
+  2 | logout |      3
+(2 rows)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `read_json` and `read_json_auto` return the same result in this version; use `read_json_auto` explicitly when you want the inference step visible.
+- `read_ndjson` accepts only one object per line; given an array-format file it reads a single malformed record, so use `read_json` for array files.
+- For files whose fields differ, the inferred columns prevail; run `DESCRIBE` first and then decide whether to supply columns explicitly.
+
+### Keeping the raw JSON
+
+When you do not want fields split out, use `read_json_objects`: each row gives a `json` column plus the source path in `filename`, leaving the object for `json_each` or `json_tree` to expand:
+
+```sql
+SELECT json FROM read_json_objects('/tmp/hyleon-example/query-files/events.ndjson') ORDER BY json;
+```
+
+```text
+                 json
+---------------------------------------
+ {"id":1,"kind":"login","amount":10.5}
+ {"id":2,"kind":"logout","amount":3}
+(2 rows)
+```
+
+- `read_json_objects` returns `json` and `filename` columns; `filename` is the source path of each object, handy for grouping by source across several files.
+- Expanding the raw JSON further is covered by the `json_each`/`json_tree` examples in the function guides.
+
+## 6. Reading Parquet
+
+Parquet columns come from the file schema, not from inference. Use `read_parquet` on a single file or a wildcard pattern; `parquet_scan` is equivalent. Files laid out under `day=` directories bring out a partition column, which `hive_partitioning = false` turns off:
+
+```sql
+SELECT * FROM read_parquet('/tmp/hyleon-example/query-files/day=*/part-*.parquet') ORDER BY id;
+SELECT * FROM read_parquet('/tmp/hyleon-example/query-files/day=*/part-*.parquet', hive_partitioning=false) ORDER BY id;
+SELECT * FROM parquet_scan('/tmp/hyleon-example/query-files/day=*/part-*.parquet') ORDER BY id;
+```
+
+```text
+ id |  kind  |    day
+----+--------+------------
+  1 | login  | 2026-01-01
+  2 | logout | 2026-01-02
+(2 rows)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+ id |  kind  |    day
+----+--------+------------
+  1 | login  | 2026-01-01
+  2 | logout | 2026-01-02
+(2 rows)
+```
+
+- A `day=` directory name is read as a partition column named `day` whose type follows the value; turn it off explicitly when it is not wanted.
+- Writing Parquet uses `COPY (...) TO '<path>' (FORMAT parquet)`, which prints a `Count` table; the file can be read straight back with `read_parquet`. This block creates and fills its own table so it reproduces on its own:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 10.5), (2, 'logout', 3), (3, 'login', 7);
+COPY (SELECT id, kind FROM analytics.public.events WHERE id <= 2) TO '/tmp/hyleon-example/query-files/out.parquet' (FORMAT parquet);
+SELECT * FROM read_parquet('/tmp/hyleon-example/query-files/out.parquet') ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     2
+(1 row)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `out.parquet` here is a temporary file the example writes; delete it when cleaning up. The `COPY` path must be an absolute path the server can write.
+- Parquet reads do not infer types; list and nested types come back as the file schema describes them; read the metadata first when you need to see the schema.
+
+### File and column metadata
+
+To inspect file structure without reading data, use the Parquet metadata table functions: `parquet_file_metadata` gives file-level details, `parquet_metadata` gives row-group and column statistics, and `parquet_kv_metadata` gives key-value metadata:
+
+```sql
+SELECT file_name, num_rows, num_row_groups, format_version, file_size_bytes FROM parquet_file_metadata('/tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet');
+SELECT path_in_schema, type, stats_min, stats_max FROM parquet_metadata('/tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet') ORDER BY path_in_schema;
+```
+
+```text
+                          file_name                           | num_rows | num_row_groups | format_version | file_size_bytes
+--------------------------------------------------------------+----------+----------------+----------------+-----------------
+ /tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet |        1 |              1 |              1 |             342
+(1 row)
+
+ path_in_schema |    type    | stats_min | stats_max
+----------------+------------+-----------+-----------
+ id             | INT64      | 1         | 1
+ kind           | BYTE_ARRAY | login     | login
+(2 rows)
+```
+
+```sql
+SELECT * FROM parquet_kv_metadata('/tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet');
+SELECT path_in_schema, compression FROM parquet_metadata('/tmp/hyleon-example/query-files/day=2026-01-02/part-b.parquet') ORDER BY path_in_schema;
+```
+
+```text
+ file_name | key | value
+-----------+-----+-------
+(0 rows)
+
+ path_in_schema | compression
+----------------+-------------
+ id             | SNAPPY
+ kind           | SNAPPY
+(2 rows)
+```
+
+- `file_size_bytes` and `file_name` vary with the file and path; the values here come from the file just written and are not constants to compare across environments.
+- `stats_min`/`stats_max` are per-column statistics inside a row group, and compression is shown per column; `parquet_kv_metadata` returns 0 rows when there is no key-value metadata.
+- The metadata functions read the footer only and do not pull data rows into memory, which suits checking whether a file has data and whether column types agree.
+
+## 7. Reading text and bytes
+
+`read_text` reads text line by line and returns four columns `filename`, `content`, `size`, `last_modified`; `read_blob` reads raw bytes with `content` as BLOB:
+
+```sql
+SELECT filename, content, size FROM read_text('/tmp/hyleon-example/query-files/events.csv');
+SELECT filename, size, octet_length(content) AS bytes FROM read_blob('/tmp/hyleon-example/query-files/events.csv');
+```
+
+```text
+                 filename                  |    content     | size
+-------------------------------------------+----------------+------
+ /tmp/hyleon-example/query-files/events.csv | id,kind,amount+|   49
+                                           | 1,login,10.5  +|
+                                           | 2,logout,3    +|
+                                           | 3,login,7     +|
+                                           |                |
+(1 row)
+
+                 filename                  | size | bytes
+-------------------------------------------+------+-------
+ /tmp/hyleon-example/query-files/events.csv |   49 |    49
+(1 row)
+```
+
+- `read_text` joins the whole file into one VARCHAR value with line separators kept in the content; select only small results such as `filename`, `size` or `octet_length(content)` and never print a large file wholesale.
+- `size` is the file size in bytes and `last_modified` is the file modification time, which varies by file; the query here selects the first two columns only to keep environment-dependent values out of the output.
+- Use `read_blob`'s `content` (BLOB) as input to image, video and model functions; path and permission rules are the same as for reading CSV.
+
+## 8. Reading multiple files
+
+Several files can be given as a path list or a wildcard pattern; results concatenate in path and read order. Selecting `filename` shows which file each row came from:
+
+```sql
+SELECT filename, id, kind FROM read_csv(['/tmp/hyleon-example/query-files/events.csv', '/tmp/hyleon-example/query-files/events-extra.csv']) ORDER BY filename, id;
+```
+
+```text
+                    filename                     | id |  kind
+-------------------------------------------------+----+--------
+ /tmp/hyleon-example/query-files/events-extra.csv |  4 | login
+ /tmp/hyleon-example/query-files/events.csv       |  1 | login
+ /tmp/hyleon-example/query-files/events.csv       |  2 | logout
+ /tmp/hyleon-example/query-files/events.csv       |  3 | login
+(4 rows)
+```
+
+- The `filename` column needs no extra option and can be selected from the CSV, JSON, Parquet and text readers; read it first when you want to filter or group by source.
+- When any path in the list is missing the whole query fails with `58030` instead of returning a partial result; a wildcard pattern with no match fails the same way, as the next section shows.
+- When files disagree on column names the first file or the inferred result prevails; `DESCRIBE` each file before reading them together.
+
+## 9. Error branches
+
+The errors below show SQLSTATE only under `\set VERBOSITY sqlstate`; statements in one block are listed in execution order:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT id FROM read_csv('/tmp/hyleon-example/query-files/does-not-exist.csv');
+-- ERROR: 22P02
+SELECT id FROM read_csv('/tmp/hyleon-example/query-files');
+-- ERROR: 22P02
+SELECT id FROM read_parquet('/tmp/hyleon-example/query-files/events.csv');
+-- ERROR: 42804
+SELECT id FROM read_csv('/tmp/hyleon-example/query-files/events.csv', auto_detect=false);
+-- ERROR: 22P02
+SELECT id FROM read_json('/tmp/hyleon-example/query-files/events.csv');
+-- ERROR: 58030
+SELECT count(*) FROM read_csv('http://example.com/events.csv');
+```
+
+```text
+ERROR:  58030
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42804
+ERROR:  22P02
+ERROR:  58030
+```
+
+| Symptom | SQLSTATE | Trigger and fix |
+| --- | --- | --- |
+| File not found | `58030` | Wrong path, missing file or a wildcard with no match; check the server path and the `glob` result. |
+| Path is not a file | `22P02` | A directory or an unparsable path was passed to `read_csv`; pass a concrete file or a wildcard. |
+| Format mismatch | `22P02` | `read_parquet` on CSV, `read_json` on CSV and the like; pick the function that matches the extension. |
+| `auto_detect = false` without columns | `42804` | Inference was turned off without `columns`; write the column definitions or keep the default inference. |
+| Remote address | `58030` | An `http://` or `s3://` address was given but the instance has no access configured for it; read local server paths and use the [Object storage guide](/en/sql-language/guides/object-storage/) for object stores. |
+| `42501` | `42501` | The path escapes the directories the deployment allows; use a path inside the allowed prefix, see section 11. |
+
+- Branch on SQLSTATE, never on message text; `22P02` covers both a directory path and a format mismatch, so tell them apart from context.
+- `read_text`, `read_blob` and `glob` do not error on missing paths; they return 0 rows, so callers must check the row count themselves.
+- Under autocommit a failed read affects only that statement and the connection stays usable; inside an explicit transaction the failure puts the transaction in the failed state, later statements return `25P02`, and you must `ROLLBACK` first.
+
+## 10. Limits and types
+
+- File reads are read-only: a table function cannot be the target of `UPDATE` or `DELETE` (returns `42601`); to change a file, write a new one with `COPY ... TO`.
+- Paths resolve on the server's file system; for client-local files use `\copy` or `COPY ... FROM STDIN`, see [Bulk loading with COPY](/en/clients/copy-bulk-load/).
+- `read_csv` and `read_json` column types come from inference or `columns`; when inference fails, add `columns` or `all_varchar` rather than guessing the types.
+- Select only the columns you need and add `WHERE`/`LIMIT` for large files; readers do not guarantee row order, so write `ORDER BY` when order matters.
+- `glob` does not expand braces; combine several patterns with a list or `UNION ALL`.
+- Read results join, aggregate and window like tables; when the same files are queried repeatedly, materialise them with a table or `CREATE TABLE AS` so they are not re-parsed every time.
+- Parquet metadata fields such as `file_size_bytes`, `stats_min`, `stats_max` and statistics vary with the file and written content; use them to verify, not as cross-environment constants.
+
+## 11. Paths and permissions
+
+- File paths resolve on the server, and the directory prefixes and writable areas come from the deployment configuration; a path outside the allowed range or without read permission returns `42501`.
+- The examples use `/tmp/hyleon-example/query-files/` throughout; use an absolute path inside a directory the deployment allows, never a relative path.
+- Files written by `COPY ... TO` belong to the server process and are invisible on the client machine; to hand data to a client use `COPY ... TO STDOUT` or `\copy`.
+- Permissions follow the deployment and operating system; there is no per-file grant, so do not put sensitive files in the allowed directory.
+- After the examples, delete the files and directories you created under `/tmp/hyleon-example/query-files/`; do not touch files owned by others or by the deployment.
+
+## 12. Common mistakes
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42703
+SELECT id FROM read_csv('/tmp/hyleon-example/query-files/events.csv', header=false);
+-- ERROR: 42703
+SELECT id FROM read_csv('/tmp/hyleon-example/query-files/events.csv', delim=';');
+```
+
+```text
+ERROR:  42703
+ERROR:  42703
+```
+
+| Pattern | Actual behaviour |
+| --- | --- |
+| Selecting `id` after `header = false` | Columns become `column0`, `column1`, `column2`; selecting `id` returns `42703`. |
+| `delim = ';'` on a comma file | The whole line becomes one column with no `id`, returning `42703`; check the file delimiter first. |
+| Reading a two-header, three-value file directly | It is re-inferred as three columns `column0`, `column1`, `column2`, with the header treated as a data row. |
+| Using `read_parquet` on CSV | Returns `22P02`; choose the function that matches the file format. |
+| Reading a file by relative path | Paths resolve against the server's current directory, so the file is usually not found and returns `58030`; use absolute paths. |
+| Updating through a read function | `UPDATE`/`DELETE` targeting a read function returns `42601`; write the result back to a table before modifying it. |
+
+- `42703` means the column does not exist; in a read function it usually means the inferred column names do not match the ones in the query, so run `DESCRIBE` and rewrite.
+- Column names keep the case in the file; quote names with special characters or spaces using double quotes.
+
+## 13. Cleanup
+
+Delete the temporary files and table the examples created to restore a clean environment:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+```
+
+```bash
+rm -rf /tmp/hyleon-example/query-files
+```
+
+- Drop the table before deleting the files; `DROP TABLE` is a logical delete and `PURGE TABLE` physically removes the dataset, so do both to reclaim space.
+- The CSV, JSON and Parquet files in the directory are static; deleting the directory removes them, and the whole directory can go when the example files are no longer needed.
+
+## 14. Checklist
+
+- Files sit under a server storage path, given as absolute paths inside a prefix the deployment allows.
+- Run `glob` to confirm the files exist, then `DESCRIBE` to check inferred column names and types.
+- Delimiter, header, `columns` and `nullstr` are explicit; do not rely on inference for edge-case data.
+- For large files select only needed columns, add `WHERE` and `LIMIT`, and add `ORDER BY` for fixed order.
+- Before reading Parquet, check `parquet_file_metadata`/`parquet_metadata`; with a `day=` layout decide whether the partition column is wanted.
+- Branch errors on SQLSTATE only; match the `22P02` and `58030` conditions against this page.
+- Clean up the files, directories and tables you created, leaving deployment files alone.
+
+## 15. Frequently asked questions
+
+| Question | Answer |
+| --- | --- |
+| Can SQL read a file on the client machine? | No; paths resolve on the server. Use `\copy` or `COPY ... FROM STDIN` for client-local files. |
+| Does reading CSV infer types? | Yes; both `read_csv` and `read_csv_auto` infer, and `columns` fixes the types when needed. |
+| What is the difference between `read_csv` and `read_csv_auto`? | Both work by inference in this version; `columns` or `all_varchar` gives explicit control. |
+| What happens when I read a directory? | Passing a directory path to `read_csv` returns `22P02`; list the files with `glob` first. |
+| What is returned for a missing file? | `read_csv` and `read_parquet` return `58030`; `read_text`, `read_blob` and `glob` return 0 rows. |
+| Can I write files? | Use `COPY (...) TO '<path>'`; read functions are read-only. |
+| What if several files have different column names? | The inferred result prevails; `DESCRIBE` each file and rename columns in files or write `columns` explicitly. |
+| Is the row order of a read fixed? | No; add `ORDER BY` when order matters. |
+
+## 16. Related
+
+- [Table functions](/en/sql-language/functions-and-operators/table-functions/)
+- [Table function basics](/en/sql-language/function-guides/table-functions/)
+- [Import and export guide](/en/sql-language/guides/import-and-export/)
+- [COPY](/en/sql-language/other-statements/copy/)
+- [Bulk loading with COPY](/en/clients/copy-bulk-load/)
+- [Object storage guide](/en/sql-language/guides/object-storage/)
+- [Built-in extensions and functions guide](/en/sql-language/guides/built-in-extensions-and-functions/)

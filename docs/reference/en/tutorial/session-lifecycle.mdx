@@ -1,0 +1,589 @@
+---
+title: Connection and session lifecycle
+description: "Quick start: walk a connection from connect to disconnect and measure session parameters, transaction boundaries, failure handling, cross-session visibility, read-only catalogs and concurrent writes against psql."
+sidebar:
+  order: 12.6
+---
+
+## Scope
+
+After [Transactions and rollback](/en/tutorial/transactions/) and [Multi-session concurrency and write visibility](/en/tutorial/concurrency-and-sessions/), use this page to walk one connection from connect to disconnect: connection parameters and session defaults, reading, writing and resetting session settings, opening and closing an explicit transaction and handling its failure, visibility of in-transaction writes to other sessions, cross-session DDL visibility, the write boundary of a read-only catalog and the result when two sessions append to the same table. For connection parameter details see [Connections and psql](/en/clients/connecting-and-psql/), for statement syntax see [SET](/en/sql-language/other-statements/set/) and [RESET](/en/sql-language/other-statements/reset/), and for error codes see [Error codes](/en/appendixes/errors/).
+
+Every two-connection scenario on this page runs two real `psql` processes: session A runs a script with `pg_sleep` in the background, session B queries or writes while it waits, and then you compare A's end state with B's results before and after. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; blocks with `-- ERROR:` use `\set VERBOSITY sqlstate`. Deployment-dependent values (timezone, `search_path`, read-only catalog name) are those of the example instance.
+
+## 1. Prepare the example database
+
+Both connections use the `analytics` catalog on the same instance. Create the database, the table and two baseline rows once from a single connection:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` return an `ok` result set; `USE` prints as `SET` in psql.
+- The page is re-runnable: the leading `DROP` / `PURGE` clears leftovers from the previous run.
+- Section 4 writes the third row on top of the two `events` rows from section 1; sections 6 and 9 create their own `vis_demo` and `writers`, section 7 creates and drops `xvis`, and section 8 only reads the read-only catalog, all independent of earlier row counts.
+
+## 2. Connect
+
+The database name in the connection string sets the session's default catalog; after connecting, check the current catalog, schema, timezone and `search_path`. `current_setting()` reads a setting in an expression, and `SELECT 1` is the lightest connectivity check:
+
+```sql
+SELECT 1 AS connected;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SELECT current_setting('TimeZone') AS tz, current_setting('search_path') AS path;
+```
+
+```text
+ connected
+-----------
+         1
+(1 row)
+
+ catalog | schema
+---------+--------
+ hyleon   | public
+(1 row)
+
+ tz  |     path
+-----+--------------
+ UTC | hyleon.public
+(1 row)
+```
+
+- `current_database()` is the session's default catalog; a new connection defaults to the catalog configured for the deployment, `hyleon` here.
+- The default `search_path` is `<catalog>.public` and follows the default catalog; after `USE analytics` it becomes `analytics.public`.
+- Timezone and `search_path` are session-level settings whose values depend on deployment; on another deployment, trust `pg_settings` or `current_setting()`.
+
+Connecting to a database or role that does not exist fails at the connection stage: psql exits with an error and never reaches the query prompt:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d nosuch_db
+psql -X -P pager=off -h <host> -p 5432 -U no_such_role -d hyleon
+```
+
+```text
+psql: error: connection to server at "<host>", port 5432 failed: FATAL:  database "nosuch_db" does not exist; available databases: hyleon, hyleon_ro, analytics, system, temp
+psql: error: connection to server at "<host>", port 5432 failed: FATAL:  role "no_such_role" does not exist
+```
+
+- A missing database lists the databases available on the instance; a missing role fails directly. Neither establishes a session.
+- An unknown setting in the startup arguments (the connection string's `options`) is also rejected at connect time, not at the first query.
+- The authentication method is set by deployment configuration: `trust`, `password`, `md5` or `scram-sha-256`; a wrong password and a missing role both disconnect during authentication.
+
+## 3. Session settings and reset
+
+`SET` changes only the current session and `RESET` restores the default; what one connection changes, a new connection still reads as the default. First check, change and check again inside one psql session:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL'
+\set VERBOSITY sqlstate
+SHOW timezone;
+SET timezone = 'Asia/Shanghai';
+SET application_name = 'session-a';
+SHOW timezone;
+SELECT current_setting('application_name') AS app;
+RESET timezone;
+SHOW timezone;
+SQL
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+    app
+-----------
+ session-a
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+A new connection still reads the default timezone:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SHOW timezone;"
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- Session-level settings affect only the current connection: later statements on the same connection see the new value, other connections do not.
+- `RESET` restores a single setting to its default; `DISCARD ALL` resets the whole session, see the [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/).
+- Deployment-level read-only settings return `55P02` on `SET` and `RESET` and only change through the config file plus a restart; an unknown setting name returns `42704`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+RESET missing_setting;
+-- ERROR: 55P02
+SET hyleon_metadata_backend = 'memory';
+```
+
+```text
+ERROR:  42704
+ERROR:  55P02
+```
+
+- `55P02` means a setting that cannot be changed in a session; `42704` means the parameter name does not exist. Both fail at bind time without changing the session.
+- For the full list of deployment-level read-only settings and their source, check the `context` column of `pg_settings`, see the [Configuration index](/en/appendixes/config-index/).
+
+## 4. Opening and closing an explicit transaction
+
+An explicit transaction starts with `BEGIN`, ends with `COMMIT` and is undone by `ROLLBACK`; every statement auto-commits by default, and only multiple statements inside an explicit transaction share a commit point. DML is allowed inside a transaction, and writes are invisible to other sessions until commit while the writing session reads its own changes inside the transaction:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (3, 'archived');
+SELECT count(*) AS inside_tx FROM public.events;
+COMMIT;
+SELECT count(*) AS after_commit FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ inside_tx
+-----------
+         3
+(1 row)
+
+COMMIT
+ after_commit
+--------------
+            3
+(1 row)
+```
+
+- `BEGIN` equals `START TRANSACTION`, `COMMIT` equals `END`, `ROLLBACK` equals `ABORT`; you can add `READ ONLY` or `READ WRITE` to declare the access mode.
+- After `INSERT` inside the transaction, `count(*)` becomes 3: the writing session reads its own uncommitted write inside the transaction; other sessions see row 3 only after `COMMIT`.
+- `COMMIT` or `ROLLBACK` with no transaction in progress prints a `25P01` warning and the command tag without starting a transaction:
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT;
+ROLLBACK;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+```
+
+- Database-level DDL (`CREATE`/`DROP DATABASE`), `RESTORE`, `PURGE` and maintenance statements are rejected inside an explicit transaction with `0A000`; the transaction enters a failed state and later statements return `25P02`. Table, schema, index and column DDL commits or rolls back with the transaction:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE t_in_tx_db LOCATION '/tmp/hyleon-example/t_in_tx_db';
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+```
+
+- Database-level DDL and maintenance statements must run under autocommit; inside a transaction the statement is rejected and the transaction enters a failed state. Table, schema, index and column DDL commits or rolls back with the transaction.
+- Sequences are the exception: a sequence definition rolls back with the transaction, but numbers already taken are not returned, see the [Sequences guide](/en/sql-language/guides/sequences/).
+- Savepoints are not supported (syntax error `42601`); use whole-transaction rollback, idempotent writes or application-level compensation instead.
+
+## 5. A failed transaction affects only its own session
+
+After the first failing statement in a transaction, later statements return `25P02` until rollback; another connection is unaffected and keeps querying. Session A runs an erroring statement inside a transaction, then a plain query and a rollback:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL'
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SELECT * FROM public.no_such_table;
+SELECT 1 AS after_error;
+ROLLBACK;
+SELECT 1 AS recovered;
+SQL
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ recovered
+-----------
+         1
+(1 row)
+```
+
+- `SELECT * FROM public.no_such_table` returns `42P01`; the next `SELECT 1` in the same transaction does not run and returns `25P02` directly.
+- After `ROLLBACK` the session is usable again and the next statement returns its result as usual.
+- Another session can keep reading and writing its own objects while A holds the failed transaction; the failed state belongs to the connection only.
+
+Drivers should mark the transaction failed and roll back at once instead of retrying inside a failed transaction; retry after reconnecting or rolling back. Keep error messages and SQLSTATE apart: SQLSTATE is the stable contract, message text may change between versions.
+
+## 6. In-transaction writes are invisible to other sessions
+
+First prepare a baseline table `public.vis_demo` with one committed row:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.vis_demo;
+PURGE TABLE IF EXISTS public.vis_demo;
+CREATE TABLE public.vis_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.vis_demo VALUES (1, 'base');
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+Session A opens an explicit transaction, writes row 2 and keeps the transaction open for a while; session B queries while it waits and sees only committed rows. After A commits, B's next query sees the new row:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/session-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.vis_demo VALUES (2, 'pending');
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+sleep 1
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT count(*) AS visible FROM analytics.public.vis_demo;"
+wait $A
+cat /tmp/hyleon-example/session-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT count(*) AS visible_after FROM analytics.public.vis_demo;"
+```
+
+```text
+ visible
+---------
+       1
+(1 row)
+
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+ visible_after
+---------------
+             2
+(1 row)
+```
+
+- Before commit, B only sees committed rows; after A commits, B's next query sees the new row immediately.
+- `pg_sleep(2)` merely keeps A in the transaction for a moment so B can query during the wait; in real use replace it with anything that holds A in the transaction.
+- An explicit transaction takes a fixed snapshot when its first statement runs: queries in the transaction read that snapshot plus the transaction's own uncommitted changes, so a write committed by another connection while the transaction is open is invisible to it and only shows up to a new query after the transaction ends.
+
+## 7. Cross-session DDL visibility
+
+DDL auto-commits, so it is visible to other connections immediately. Session A creates a table and writes a row, B reads it at once; after A drops the table, B gets `42P01`:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/ddl-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.xvis (id BIGINT);
+INSERT INTO public.xvis VALUES (1);
+SELECT pg_sleep(2);
+DROP TABLE public.xvis;
+SQL
+A=$!
+sleep 1
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT count(*) AS during FROM analytics.public.xvis;"
+wait $A
+cat /tmp/hyleon-example/ddl-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -v VERBOSITY=sqlstate -c "SELECT count(*) FROM analytics.public.xvis;"
+```
+
+```text
+ during
+--------
+      1
+(1 row)
+
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+DROP TABLE
+ERROR:  42P01
+```
+
+- Creating the table and writing are visible to other sessions immediately; `DROP TABLE` is a logical delete, so the name is gone (`42P01`) while the object state stays visible in `pg_catalog.pg_relations`.
+- Database-level DDL and maintenance statements must run under autocommit; inside a session's transaction they return `0A000`. Table, schema, index and column DDL commits or rolls back with the transaction.
+- If another session still needs the table, check the object state first and `RESTORE TABLE` if needed, or use a new table.
+
+## 8. A read-only catalog rejects writes
+
+When session B connects to a read-only catalog (the example instance mounts `hyleon_ro` as read-only), reads work; check the current catalog first:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon_ro -c "SELECT current_database() AS catalog;"
+```
+
+```text
+ catalog
+----------
+ hyleon_ro
+(1 row)
+```
+
+Creating a table on the same read-only catalog returns `25006`, regardless of what session A does on a writable catalog:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon_ro -v VERBOSITY=sqlstate -c "CREATE TABLE public.ro_probe (id BIGINT);"
+```
+
+```text
+ERROR:  25006
+```
+
+- Writes (DDL, DML, maintenance) on a read-only catalog return `25006`; reads are unaffected.
+- The `ownership` and `state` columns of `pg_database` are the check entry point for the read-only boundary: a `read-only` catalog returns `25006` on writes; `hyleon_ro` comes from `ownership = "read-only"` in deployment configuration, while `analytics` is a local example catalog. Query it from the read-only connection:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon_ro -c "SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;"
+```
+
+```text
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+```
+
+- Which catalog a connection uses is set by the database name in the connection string; one instance can mount writable and read-only catalogs at the same time, see [Security and read-only access](/en/tutorial/security/) and [Database administration](/en/tutorial/admin-databases/).
+- To make an account read-only, give it a connection string for a read-only catalog rather than a writable catalog plus a convention.
+
+## 9. Two sessions writing the same table concurrently
+
+Two sessions each append a row to the same table; both rows are visible at the end, appended in commit order without overwriting each other. Create the table first:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.writers;
+PURGE TABLE IF EXISTS public.writers;
+CREATE TABLE public.writers (id BIGINT, writer VARCHAR);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+```
+
+Session A writes row 1 in the background and pauses, while B writes row 2 in the meantime:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/session-w1.log 2>&1 <<'SQL' &
+USE analytics;
+INSERT INTO public.writers VALUES (1, 'w1');
+SELECT pg_sleep(2);
+SQL
+W1=$!
+sleep 1
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL'
+USE analytics;
+INSERT INTO public.writers VALUES (2, 'w2');
+SQL
+wait $W1
+cat /tmp/hyleon-example/session-w1.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT id, writer FROM analytics.public.writers ORDER BY id;"
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+ id | writer
+----+--------
+  1 | w1
+  2 | w2
+(2 rows)
+```
+
+- Both appends land and both rows are visible ordered by `id`; whichever commits first appears first.
+- Tables written in one transaction commit or roll back together; see [Transaction and write semantics](/en/sql-language/guides/transactions/).
+- Concurrent DDL that hits a metadata store record changed by another session returns `40001`; the client retries the whole transaction after re-reading the object state.
+
+## 10. Common errors and limits
+
+| Scenario | Measured SQLSTATE or behaviour | Handling |
+| --- | --- | --- |
+| Connect to a missing database or role | `FATAL` at connect time, no session | Check the database name and available databases, or the role name |
+| Write inside a transaction before commit | Invisible to other sessions; the writing session reads its own uncommitted change inside the transaction | Query on another connection after commit to confirm |
+| Another session's commit during your transaction | Not visible: the transaction snapshot is taken at its first statement, and queries read that snapshot plus the transaction's own changes | Read it with a new query after the transaction ends |
+| Continue after a failed statement in a transaction | `25P02`, affects only this session | `ROLLBACK` immediately, or reconnect |
+| Catalog-level DDL inside a transaction | `0A000`, transaction enters failed state | Run catalog-level DDL under autocommit; table DDL follows the transaction |
+| `COMMIT` or `ROLLBACK` outside a transaction | `25P01` warning plus command tag | Nothing to handle |
+| Write to a read-only catalog | `25006` | Use a writable catalog; do not retry |
+| Change a deployment-level read-only setting in a session | `55P02` | Edit the config file and restart |
+| Set an unknown session parameter | `42704` | Check `pg_settings` and the configuration index |
+
+- Concurrent DDL: when two sessions create the same-named object, the later one gets `42P07` (`CREATE`); creating the same name after another session's `DROP` hits the same error group.
+- Savepoints are not supported (`42601`); use whole-transaction rollback or application-level compensation for partial rollback.
+- When one transaction writes several tables, those tables commit or roll back as a whole; other sessions see none of the transaction's writes before commit.
+
+## 11. Troubleshooting steps
+
+1. Record the database name in the connection string, the current catalog, `current_schema()` and `search_path`.
+2. For a connection failure, look at the error type: missing database, missing role and rejected startup parameters all fail at the connection stage.
+3. Classify statement failures by SQLSTATE: `42P01` missing object, `25P02` failed transaction, `0A000` unsupported, `25006` read-only, `55P02` read-only setting.
+4. After inspecting a failed transaction, remember `ROLLBACK`; do not leave it in the failed state.
+5. For cross-session issues, check the object state in `pg_relations` first, then compare commit order.
+
+| Symptom | Check first | Common SQLSTATE |
+| --- | --- | --- |
+| Cannot connect | Database name, role name, startup parameters | Connection-stage `FATAL` |
+| Just-written row is missing | Has the writing session committed, or is it still in a transaction | — |
+| Every later statement in a transaction fails | Is there already a failed statement | `25P02` |
+| Creating a database inside a transaction fails | Is it running under autocommit | `0A000`; table DDL follows the transaction |
+| Write to a read-only catalog fails | The database name in the connection string | `25006` |
+| Changing a setting fails | Is it deployment-level read-only, does the name exist | `55P02`, `42704` |
+
+## 12. Checklist
+
+- Can explain what is rejected at the connection stage and at the query stage.
+- Know the difference between session-level and deployment-level read-only settings, and how to restore defaults with `RESET`.
+- Can walk a transaction from `BEGIN` through a write to `COMMIT` and check row counts before and after commit.
+- Know a failed transaction affects only its own connection and roll back at once.
+- Can explain that in-transaction writes are invisible to other sessions, that a transaction takes its snapshot at its first statement, and that commits from other sessions only show up to a new query after the transaction ends.
+- Can verify the read-only catalog write boundary with `25006`.
+- Can reproduce the final result when two sessions append to the same table.
+- Stop the local instance and clean up the temporary directory after the examples.
+
+## 13. Related
+
+- [Transactions and rollback](/en/tutorial/transactions/): explicit transaction boundaries, failed state and transactional DDL.
+- [Multi-session concurrency and write visibility](/en/tutorial/concurrency-and-sessions/): session isolation, cross-session DDL and concurrent writes.
+- [Connections and psql](/en/clients/connecting-and-psql/): connection parameters, session semantics and scripting.
+- [Session context and session identity, measured](/en/sql-language/guides/session-context/): session identity, IDs, `search_path` and the temporary schema.
+- [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/): setting layers, `pg_settings` comparison and prepared statements.
+- [Common error troubleshooting](/en/tutorial/errors/): locate errors by SQLSTATE and regress.
+- [Security and read-only access](/en/tutorial/security/): read-only catalogs and access boundaries.

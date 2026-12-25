@@ -1,0 +1,635 @@
+---
+title: OPTIMIZE
+description: Compact a dataset (optionally by fragment) and maintain existing indexes inline in the same pass.
+sidebar:
+  order: 10
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`OPTIMIZE` runs a maintenance pass: it merges small data fragments into larger files, materialises deletions and rewrites data files, and by default maintains existing indexes inline. A `FRAGMENTS` clause restricts fragment compaction to the selected fragments. A successful statement returns three columns `Operation`, `Target` and `MetricsJSON` and creates a new dataset version; it does not reclaim disk space. The standalone `OPTIMIZE INDEX` statement is removed; maintain indexes through the modes of [CREATE INDEX](/en/sql-language/ddl/create-index/). Output is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+<Diagram
+src="/diagrams/optimize.svg"
+darkSrc="/diagrams/optimize-dark.svg"
+alt="OPTIMIZE syntax diagram"
+/>
+
+## Syntax
+
+```text
+optimize = "OPTIMIZE" , [ "TABLE" ] , [ target , [ fragments_clause ] , [ with_assignments ] ] ;
+fragments_clause = "FRAGMENTS" , ( "[" , [ integer , { "," , integer } ] , "]"
+                                 | "WHERE" , expression ) ;
+```
+
+- `OPTIMIZE`: compacts every `live` table in the current default database.
+- `OPTIMIZE [TABLE] <target>`: compacts one table or dataset path; `TABLE` is optional, and the target may be a table name or single-quoted dataset path.
+- A `FRAGMENTS` clause may follow `<target>`: `FRAGMENTS [12, 15, 27]` selects fragments by id list, `FRAGMENTS WHERE disk_bytes < 67108864` selects fragments by condition; the list may be empty (`FRAGMENTS []`).
+- `FRAGMENTS WHERE <expression>` takes a full scalar SQL expression returning BOOLEAN; it exposes three BIGINT columns, `fragment_id`, `num_rows` and `disk_bytes`, and supports arbitrary scalar expressions (`NOT`, `IN`, `BETWEEN`, `IS NULL`, arithmetic, `CASE`, `CAST`, functions and others) plus `AND`, `OR` and parentheses; columns may be qualified with the target table name (for example `events.fragment_id`).
+- Any form plus `WITH (key = value, ...)`: only valid after a form with a target; when combined with `FRAGMENTS`, `WITH` follows the `FRAGMENTS` clause.
+- `FRAGMENTS` applies only to a targeted `OPTIMIZE`; it is not accepted by bare `OPTIMIZE` or `VACUUM`.
+- The statement no longer accepts an `INDEX` branch; the old spelling `OPTIMIZE INDEX ...` returns a syntax error (`42601`).
+
+## Parameters
+
+| Parameter | Value | Notes | Error condition |
+| --- | --- | --- | --- |
+| `<target>` | 1–3 part table name or single-quoted dataset path | Table names resolve through `search_path`; paths point directly at a dataset. | Missing or invalid target returns `42601`. |
+| `TABLE` | Keyword | Optional; when written, a target must follow. | `OPTIMIZE TABLE` without a target returns `42601`. |
+| `WITH (...)` | `key = value` list | Values become JSON and are validated by the server; different targets support different keys. | `WITH` without a target returns `42601`; unknown keys return `58030`. |
+| `fragment_compaction` | Boolean, default `true` | Whether the fragment compaction stage runs. Writing `false` skips fragment compaction, reports a `null` stage in `MetricsJSON`, and leaves the other stages unchanged. | Non-boolean values return `58030`. |
+| `mem_wal_compaction` | Boolean, default `true` | Whether the MemWAL compaction stage runs. Writing `false` skips that stage. | Non-boolean values return `58030`. |
+| `max_mem_wal_generations`, `max_mem_wal_rows`, `max_mem_wal_bytes` | Non-negative integer | Bound the generations, rows and bytes admitted in one MemWAL compaction. | Negative values return `58030`. |
+| `index_maintenance` | Boolean | Whether existing indexes are maintained inline in the same pass; default `true`. | Non-boolean values error. |
+| `index_mode` | `append`, `merge`, `retrain` | Inline index maintenance mode; default `append`. | Other values return `58030`. |
+| `num_indices_to_merge` | Positive integer | Only for `index_mode = 'merge'`; number of index segments to merge. | Used with other modes returns `58030`. |
+| `FRAGMENTS [id, ...]` | Comma-separated integer literals; may be empty | Uses only the listed fragment ids as fragment compaction input; an empty list selects no fragment. | A non-integer list entry or missing `]` returns `42601`; an id that does not exist returns `58030`. |
+| `FRAGMENTS WHERE <expression>` | A scalar SQL expression returning BOOLEAN | Supports arbitrary scalar expressions (`NOT`, `IN`, `BETWEEN`, `IS NULL`, arithmetic, `CASE`, `CAST`, functions and others) with `AND`, `OR` and parentheses; NULL conditions do not match, and `IS NULL` selects them explicitly; columns may be qualified with the target table name (for example `events.fragment_id`). | Syntax errors return `42601`; subqueries return `0A000`; a non-BOOLEAN expression or aggregates, window expressions and similar constructs are rejected under WHERE rules. |
+| `fragment_id`, `num_rows`, `disk_bytes` | BIGINT columns | Fragment detail columns available to the `WHERE` expression: `fragment_id` is the id, `num_rows` is the row count, and `disk_bytes` is the disk bytes of base and overlay data files recorded in the manifest (not decoded memory); unknown `num_rows` or `disk_bytes` are SQL NULL. | Referencing an unknown column or table alias returns `42703`. |
+
+Compaction keys: `target_rows_per_fragment`, `max_rows_per_group`, `max_bytes_per_file`, `materialize_deletions`, `materialize_deletions_threshold`, `num_threads`, `batch_size`, `defer_index_remap`, `max_source_fragments`, `max_source_rows`, `max_source_bytes`, `max_overlays_per_fragment`. Defaults apply when omitted. `max_source_fragments`, `max_source_rows` and `max_source_bytes` bound the source fragment count, live row count and source file bytes admitted in one run; omitting them or writing 0 leaves the budget unset, and Hyleon imposes no fixed fragment cap. `max_overlays_per_fragment` bounds overlay files per fragment and defaults to 10. Compaction and MemWAL-related options also pass through `WITH`; inline index maintenance accepts only the three keys above, and the complete set of index options lives in [CREATE INDEX](/en/sql-language/ddl/create-index/).
+
+## Description
+
+- `OPTIMIZE` compacts data: merges small fragments, materialises deletions and rewrites files, producing a new dataset version; it does not reclaim old files.
+- By default the same pass maintains existing indexes inline: `index_mode` is `append`, `merge` or `retrain`; set `index_maintenance = false` to skip the index stage.
+- For fragment-level control or vector segment consolidation, use `CREATE INDEX ... WITH (mode = ...)`; the old `OPTIMIZE INDEX` statement and its standalone entry point are removed.
+- `FRAGMENTS` replaces only fragment compaction input: `FRAGMENTS [id, ...]` selects by id and `FRAGMENTS WHERE` evaluates a scalar SQL expression over current-version fragment details; other `OPTIMIZE` options and phases keep existing behavior, and the statement still uses the existing `OPTIMIZE` execution path and returns the same three columns. Rewritten fragments are replaced by output fragments with fresh ids; unselected fragments keep their ids, files and metadata.
+- `disk_bytes` in `FRAGMENTS WHERE` is the disk bytes of base and overlay data files recorded in the manifest, not decoded memory; unknown `num_rows` or `disk_bytes` values are SQL NULL, NULL conditions do not match, and `IS NULL` selects them explicitly.
+- `WHERE` expressions are bound and evaluated under WHERE rules; columns may be qualified with the target table name (for example `events.fragment_id`), unknown columns return `42703`, subqueries are not supported and return `0A000`, and aggregates, window expressions and similar constructs are rejected under WHERE rules.
+- Compaction and inline index maintenance return `Operation`, `Target` and `MetricsJSON`. `MetricsJSON` groups results by stage: `fragment_compaction` holds `fragments_removed`, `fragments_added`, `files_removed` and `files_added`; when there is buffered work (MemWAL) to compact, `mem_wal_compaction` adds `bytes_written`, `num_attempts`, `num_files_written`, `num_inserted_rows`, `num_updated_rows`, `num_deleted_rows` and `num_skipped_duplicates`. Passing `fragment_compaction = false` reports `fragment_compaction` as `null`, and with no buffered work there is no `mem_wal_compaction` field at all. The inline index stage is reflected in the dataset version and index coverage rather than a separate output row; metrics vary with data and instance, so compare with current output.
+- Bare `OPTIMIZE` processes every `live` table in the current default database.
+- It must run under autocommit; inside an explicit transaction it returns `0A000`; a read-only copy returns `25006`.
+- There is no background maintenance: fragments merge only when this statement runs; old files need [VACUUM](/en/sql-language/other-statements/vacuum/).
+
+## Common scenarios
+
+### 1. Prepare the demo table
+
+This section builds the `analytics.public.events` table used by the later examples: insert three rows and delete one, leaving a deletion marker to materialise. Each other scenario rebuilds the table so it can be run on its own:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.events VALUES (3, 'c');
+DELETE FROM public.events WHERE id = 2;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+- `CREATE DATABASE ... LOCATION` returns the `ok` result set; `USE`, `DROP TABLE` and `CREATE TABLE` return command tags; `INSERT` returns a `Count` result set plus the `INSERT 0 N` tag, and `DELETE` returns the `DELETE N` tag.
+- After the delete, the old fragment and the deletion marker stay in the dataset — exactly what `OPTIMIZE` on this page handles. Keep `IF NOT EXISTS` and `PURGE` when you need to rerun the block.
+
+### 2. Table compaction
+
+Rebuild the table with a pending deletion, then compact by table name; the output is the three-column compaction result:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.events VALUES (3, 'c');
+DELETE FROM public.events WHERE id = 2;
+OPTIMIZE TABLE analytics.public.events;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+```
+
+- Compaction targets the dataset's storage path; the `fragment_compaction` stage of `MetricsJSON` records counters such as `fragments_removed`, `fragments_added`, `files_removed` and `files_added`.
+- Counters vary with data and instance; `fragments_removed` of 0 means no fragment was merged on this run.
+- Compaction creates a new version; the old files are reclaimed only by [VACUUM](/en/sql-language/other-statements/vacuum/).
+
+### 3. Numeric options and inline index maintenance
+
+Bare `OPTIMIZE` processes every `live` table in the current default database; with a target you can pass `WITH` options. `num_threads` and `batch_size` bound resource use; `num_indices_to_merge` applies with `index_mode = 'merge'`; `index_maintenance = false` skips inline index maintenance:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.events VALUES (3, 'c');
+DELETE FROM public.events WHERE id = 2;
+OPTIMIZE;
+OPTIMIZE TABLE analytics.public.events WITH (num_threads = 2, batch_size = 256);
+OPTIMIZE TABLE analytics.public.events WITH (index_mode = 'merge', num_indices_to_merge = 2);
+OPTIMIZE TABLE analytics.public.events WITH (index_maintenance = false);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+```
+
+- The bare `OPTIMIZE` step did the merge, so the following `WITH` option statements all report 0 for `fragments_removed` and `files_removed`; whether the options took effect shows in the absence of an error and in the three-column shape.
+- `num_indices_to_merge` applies only with `index_mode = 'merge'`; using it with another mode returns `58030`.
+- To maintain a single index explicitly, use `CREATE INDEX <index> WITH (mode = 'merge', num_indices_to_merge = 2);` and the other modes; see [CREATE INDEX](/en/sql-language/ddl/create-index/).
+
+### 4. Skipping fragment compaction
+
+`fragment_compaction = false` skips the fragment compaction stage and keeps the other stages; the stage reports `null` in `MetricsJSON`. Use it to separate "flush / index-only" maintenance from "compact fragments":
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.lit_events;
+PURGE TABLE IF EXISTS public.lit_events;
+CREATE TABLE public.lit_events (id BIGINT, label VARCHAR);
+INSERT INTO public.lit_events VALUES (1, 'a');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (2, 'b');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (3, 'c');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'lit_events';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+                                                                  fragments_json
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ [{"fragment_id":0,"num_rows":1,"disk_bytes":416},{"fragment_id":1,"num_rows":1,"disk_bytes":416},{"fragment_id":2,"num_rows":1,"disk_bytes":416}]
+(1 row)
+```
+
+- Each of the three writes leaves one 1-row fragment (ids 0, 1, 2) and `fragments_json` lists them one by one; `disk_bytes` is the fragment data-file bytes and varies with data and instance.
+- Each `MetricsJSON` is only `{"fragment_compaction":null}`: fragment compaction was skipped and the MemWAL stage had no rows left to flush; `index_maintenance = false` skips index maintenance.
+- New rows written afterwards also land in pending data first; only an `OPTIMIZE` with the compaction stage merges several fragments into one.
+
+### 5. Select fragments by id list
+
+Build a table with three fragments, then let only fragments 0 and 1 take part in fragment compaction with `FRAGMENTS [0, 1]`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.lit_events;
+PURGE TABLE IF EXISTS public.lit_events;
+CREATE TABLE public.lit_events (id BIGINT, label VARCHAR);
+INSERT INTO public.lit_events VALUES (1, 'a');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (2, 'b');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (3, 'c');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+OPTIMIZE TABLE public.lit_events FRAGMENTS [0, 1] WITH (mem_wal_compaction = false, index_maintenance = false);
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'lit_events';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":{"fragments_removed":2,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+                                          fragments_json
+---------------------------------------------------------------------------------------------------
+ [{"fragment_id":2,"num_rows":1,"disk_bytes":416},{"fragment_id":3,"num_rows":2,"disk_bytes":638}]
+(1 row)
+```
+
+- Each of the three writes leaves one 1-row fragment (ids 0, 1, 2); `FRAGMENTS [0, 1]` merges only 0 and 1 into one new fragment (id 3, 2 rows), while unselected fragment 2 keeps its id, files and metadata.
+- `fragments_removed` and `files_removed` count only the rewritten fragments; `fragments_added` is the number of new output fragments.
+- Every id must exist in the current version's list; an id that does not exist returns `58030`.
+
+### 6. Empty selection and WHERE predicate
+
+`FRAGMENTS []` is valid and selects no fragment: it returns zero counters and leaves the fragment list unchanged. `FRAGMENTS WHERE` exposes `fragment_id`, `num_rows` and `disk_bytes` from the current version's fragment details; rows whose predicate is NULL do not match:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.lit_events;
+PURGE TABLE IF EXISTS public.lit_events;
+CREATE TABLE public.lit_events (id BIGINT, label VARCHAR);
+INSERT INTO public.lit_events VALUES (1, 'a');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (2, 'b');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (3, 'c');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+OPTIMIZE TABLE public.lit_events FRAGMENTS [] WITH (mem_wal_compaction = false, index_maintenance = false);
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'lit_events';
+OPTIMIZE TABLE public.lit_events FRAGMENTS WHERE disk_bytes >= 0 WITH (mem_wal_compaction = false, index_maintenance = false);
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'lit_events';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+                                                                  fragments_json
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ [{"fragment_id":0,"num_rows":1,"disk_bytes":416},{"fragment_id":1,"num_rows":1,"disk_bytes":416},{"fragment_id":2,"num_rows":1,"disk_bytes":416}]
+(1 row)
+
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":{"fragments_removed":3,"fragments_added":1,"files_removed":3,"files_added":1}}
+(1 row)
+
+                  fragments_json
+---------------------------------------------------
+ [{"fragment_id":3,"num_rows":3,"disk_bytes":638}]
+(1 row)
+```
+
+- `FRAGMENTS []`, like a `WHERE` that matches nothing, returns all-zero `fragment_compaction` counters and leaves the fragment list unchanged.
+- `WHERE disk_bytes >= 0` matches all three fragments and merges them into one 3-row fragment (id 3); `disk_bytes` is the byte count recorded in the manifest, not decoded memory.
+- `WHERE` expressions support `NOT`, `IN`, `BETWEEN`, `IS NULL`, arithmetic, `CASE`, `CAST` and functions, and may qualify columns with the table name; subqueries return `0A000` and unknown columns return `42703`.
+
+### 7. Combined expression
+
+This example covers functions, `NOT`, `IN`, `BETWEEN` and a table-qualified column together; the statement still returns `Operation`, `Target` and `MetricsJSON`:
+
+```sql
+USE analytics;
+OPTIMIZE TABLE analytics.public.events
+  FRAGMENTS WHERE events.fragment_id IN (0, 1)
+    AND NOT (abs(num_rows) < 0)
+    AND fragment_id BETWEEN 0 AND 1
+    AND disk_bytes IS NOT NULL;
+```
+
+### 8. Error scenarios (measured)
+
+Bare `OPTIMIZE` accepts no `WITH`; a missing target returns `42601`; the old `OPTIMIZE INDEX` spelling returns `42601`; a malformed `FRAGMENTS` list entry or `WHERE` syntax error returns `42601`; unknown columns return `42703`; subqueries return `0A000`; unknown options or invalid option values return `58030`; explicit transactions return `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+OPTIMIZE INDEX events_idx ON analytics.public.events;
+-- ERROR: 42601
+OPTIMIZE WITH (num_threads = 2);
+-- ERROR: 42601
+OPTIMIZE TABLE;
+-- ERROR: 42601
+OPTIMIZE INDEX;
+-- ERROR: 42601
+OPTIMIZE TABLE analytics.public.events FRAGMENTS [1.5];
+-- ERROR: 42601
+OPTIMIZE TABLE analytics.public.events FRAGMENTS WHERE;
+-- ERROR: 42703
+OPTIMIZE TABLE analytics.public.events FRAGMENTS WHERE unknown_field = 1;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events FRAGMENTS WHERE fragment_id IN (SELECT 1);
+-- ERROR: 42601
+OPTIMIZE FRAGMENTS [12];
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (bogus_key = 1);
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (fragment_compaction = 'no');
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (index_mode = 'bogus');
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (num_indices_to_merge = 2);
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42703
+ERROR:  0A000
+ERROR:  42601
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- Invalid values such as `fragment_compaction = 'no'` or `index_mode = 'bogus'`, and `num_indices_to_merge` without `index_mode = 'merge'`, all return `58030`.
+- A missing id such as `FRAGMENTS [999999]` also returns `58030`; check `fragments_json` first to confirm the ids.
+
+### 9. MemWAL compaction stage (primary key table, measured)
+
+A table with a primary key writes inserts into the buffered write log (MemWAL) first; by default `OPTIMIZE` compacts MemWAL before compacting fragments and reports the two stages separately in `MetricsJSON`. The primary key table below shows both stages after repeated inserts, then the output when the MemWAL stage is skipped. Creating a primary key table prints a `NOTICE:  01000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_mw;
+PURGE TABLE IF EXISTS public.events_mw;
+CREATE TABLE public.events_mw (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO public.events_mw VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.events_mw VALUES (2, 'b2'), (3, 'c');
+SELECT id, label FROM public.events_mw ORDER BY id;
+OPTIMIZE TABLE public.events_mw WITH (index_maintenance = false);
+OPTIMIZE TABLE public.events_mw WITH (mem_wal_compaction = false, index_maintenance = false);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | a
+  2 | b2
+  3 | c
+(3 rows)
+
+ Operation |                    Target                    |                                                                                                                                     MetricsJSON
+-----------+----------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events_mw.lance | {"mem_wal_compaction":{"bytes_written":1240,"num_attempts":2,"num_deleted_rows":0,"num_files_written":2,"num_inserted_rows":3,"num_skipped_duplicates":0,"num_updated_rows":0},"fragment_compaction":{"fragments_removed":2,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ Operation |                    Target                    |                                              MetricsJSON
+-----------+----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events_mw.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+```
+
+- The first `OPTIMIZE` reports two stages in `MetricsJSON`: `mem_wal_compaction` records `bytes_written`, `num_attempts`, `num_files_written`, `num_inserted_rows`, `num_updated_rows`, `num_deleted_rows` and `num_skipped_duplicates`; `fragment_compaction` records fragment and file counts.
+- The second `OPTIMIZE` passes `mem_wal_compaction = false`: there is no buffered work to compact, so `MetricsJSON` carries only `fragment_compaction` and no `mem_wal_compaction` field.
+- `bytes_written` and `num_attempts` vary with insert count and data; whether a stage field exists depends on whether that stage ran in this call.
+- The `mem_wal_compaction` stage appears only when there is buffered work this call can compact; with no such buffer (the second call above, or a table without a primary key optimized right after inserts) `MetricsJSON` carries only `fragment_compaction`.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| 42601 | `OPTIMIZE TABLE` without target, bare `OPTIMIZE` followed by `WITH`, or the removed `OPTIMIZE INDEX` syntax. | Supply a target; give a target before options; maintain indexes through [CREATE INDEX](/en/sql-language/ddl/create-index/) modes. |
+| 42601 | `FRAGMENTS` used with bare `OPTIMIZE` or without a target. | Write the target table or dataset path before the `FRAGMENTS` clause. |
+| 42601 | A `FRAGMENTS` list entry is not an integer literal, or the expression after `WHERE` has a syntax error. | Write integers in the list; write a full scalar SQL expression after `WHERE`. |
+| 42703 | The `WHERE` expression references an unknown column or table alias. | Use only `fragment_id`, `num_rows`, `disk_bytes`, or qualify with the target table name (for example `events.fragment_id`). |
+| 0A000 | The `WHERE` expression uses a subquery. | Subqueries are not supported; use a constant list or scalar expression instead. |
+| Expression is not BOOLEAN or is rejected | `WHERE` requires a BOOLEAN expression under WHERE rules and rejects aggregates, window expressions and similar constructs. | Write only a scalar condition returning BOOLEAN. |
+| 58030 | Unknown key, invalid `index_mode`, non-boolean `fragment_compaction`, or `num_indices_to_merge` with another mode. | Use only keys and values listed here. |
+| 58030 | A fragment id in `FRAGMENTS` does not exist. | Query `pg_class.fragments_json` to confirm the ids first. |
+| 0A000 | Executed inside an explicit transaction. | Run under autocommit. |
+| 25006 | Read-only catalog or read-only copy. | Use a writable catalog. |
+| Metrics differ from last run | Metrics depend on current data and instance. | Compare with current output, not absolute values across environments. |
+| Fragment compaction makes no change | `FRAGMENTS []` or `WHERE` matched no fragments. | Query `pg_class.fragments_json` to confirm fragment ids and stats, then adjust the list or condition. |
+| `fragment_compaction` is `null` | This `OPTIMIZE` explicitly skipped fragment compaction. | Remove `fragment_compaction = false` and rerun. |
+
+## Related
+
+- [VACUUM](/en/sql-language/other-statements/vacuum/)
+- [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/)
+- [CREATE INDEX](/en/sql-language/ddl/create-index/)
+- [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/)
+- [system catalogs](/en/internals/system-catalogs/)

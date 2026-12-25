@@ -1,0 +1,550 @@
+---
+title: Robotics and array export formats guide
+description: Export query results with COPY as a zarr array group or a LeRobot dataset directory - syntax, options, type mapping, artifact layout, readback checks, overwrite and rerun behaviour, error branches and limits.
+sidebar:
+  order: 32
+---
+
+## Scope
+
+This page covers two query-result export formats of `COPY`: `FORMAT zarr`, which writes a zarr v2 array group, and `FORMAT lerobot`, which writes one episode directory of a LeRobotDataset v3.0. Both only support `COPY (<query>) TO '<path>'`, and neither reads back. The page gives the options, the column-type mapping to array dtypes and feature dtypes, the artifact layout and metadata contents, how to check written files with SQL, and the rerun, overwrite and error behaviour.
+
+For syntax and shared options see [COPY](/en/sql-language/other-statements/copy/); for choosing between formats see the [Copy formats and semi-structured data guide](/en/sql-language/guides/copy-formats-and-semi-structured-data/); for the import/export workflow see the [Import and export guide](/en/sql-language/guides/import-and-export/); for object-storage targets see [Object storage](/en/sql-language/guides/object-storage/). Output on this page was captured with `psql -X -P pager=off` (trailing spaces stripped); file listings and JSON metadata were read with `find` and `cat`; error branches record the SQLSTATE captured with `\set VERBOSITY sqlstate`.
+
+## What the two formats are for
+
+Both formats start from one query result table and turn each output column into a persisted member of the artifact. They suit training data, replay data or array results that external tools must read directly:
+
+| Dimension | `FORMAT zarr` | `FORMAT lerobot` |
+| --- | --- | --- |
+| Artifact | One zarr v2 group: `.zgroup`, `.zattrs` and one array directory per column | One LeRobotDataset v3.0 directory: Parquet and JSON under `meta/` and `data/` |
+| Granularity | A column is an array; a row is the `frame` dimension | A column is a feature; one COPY writes one episode |
+| Typical use | Multimodal arrays saved per frame for array tools to read | Episode directories for a LeRobot trainer |
+| Extra columns | None | Five bookkeeping columns added: `episode_index`, `frame_index`, `timestamp`, `index`, `task_index` |
+| Ordering | `ORDER_COLUMN` names a selected column | `ORDER_COLUMN` names a selected column; `frame_index` is derived from the row number |
+| Readback | Opened by an external zarr reader | `read_parquet` reads the Parquet files under `data/` and `meta/` directly |
+
+- Both formats only support `COPY ... TO` and have no `FROM` direction. To read a written artifact back into the server, use `read_parquet` for the Parquet part and an external reader for the zarr part.
+- Both require at least one column in the query and both fix row order with `ORDER_COLUMN`; they do not accept `ORDER_BY`, `PER_THREAD_OUTPUT` or `PARTITION_BY`.
+
+## Prepare the example table
+
+Examples on this page share the `public.frames` table of the `analytics` database: one row is one frame, `xs` and `ys` are two coordinates and `label` is a text tag. Clean up leftovers first and create the table again; later examples export from it. The example directory is fixed at `/tmp/hyleon-example/exports`; substitute the path on another instance.
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.frames;
+PURGE TABLE IF EXISTS public.frames;
+CREATE TABLE public.frames (frame_index BIGINT, xs DOUBLE, ys DOUBLE, label VARCHAR);
+INSERT INTO public.frames VALUES
+  (0, 1.0, 2.0, 'a'),
+  (1, 3.0, 4.0, 'b'),
+  (2, 5.0, 6.0, 'c');
+SELECT frame_index, xs, ys, label FROM analytics.public.frames ORDER BY frame_index;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ frame_index | xs | ys | label
+-------------+----+----+-------
+           0 |  1 |  2 | a
+           1 |  3 |  4 | b
+           2 |  5 |  6 | c
+(3 rows)
+```
+
+- Where a table exists, `DROP TABLE` leaves a `dropped` record and `PURGE TABLE` clears the record, so the two outputs are `DROP TABLE` and an `ok` result set in turn; `CREATE TABLE` and `INSERT 0 3` are command tags. The `analytics` database must already exist; see [Databases](/en/sql-language/guides/databases/) for how to create it.
+- `frames` has three rows and four columns: `frame_index` holds 0, 1, 2; `xs` and `ys` are `DOUBLE`; `label` is `VARCHAR`. The zarr examples below turn these four columns into four one-dimensional arrays.
+
+## Export to a zarr array group
+
+`FORMAT zarr` writes each column of the query result as one array, and the whole artifact is a zarr v2 group. On the first export to an empty path, the target root is the group itself and each column name becomes an array directory of the same name:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT frame_index, xs, ys, label
+  FROM analytics.public.frames
+  ORDER BY frame_index
+) TO '/tmp/hyleon-example/exports/zarr-frames' (FORMAT zarr);
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+```
+
+A successful `COPY ... TO` returns one `Count` row whose value is the number of rows written. The target directory receives the group metadata and four array directories:
+
+```bash
+find /tmp/hyleon-example/exports/zarr-frames -type f | sort
+```
+
+```text
+SET
+/tmp/hyleon-example/exports/zarr-frames/.zattrs
+/tmp/hyleon-example/exports/zarr-frames/.zgroup
+/tmp/hyleon-example/exports/zarr-frames/frame_index/.zarray
+/tmp/hyleon-example/exports/zarr-frames/frame_index/.zattrs
+/tmp/hyleon-example/exports/zarr-frames/frame_index/0
+/tmp/hyleon-example/exports/zarr-frames/label/.zarray
+/tmp/hyleon-example/exports/zarr-frames/label/.zattrs
+/tmp/hyleon-example/exports/zarr-frames/label/0
+/tmp/hyleon-example/exports/zarr-frames/xs/.zarray
+/tmp/hyleon-example/exports/zarr-frames/xs/.zattrs
+/tmp/hyleon-example/exports/zarr-frames/xs/0
+/tmp/hyleon-example/exports/zarr-frames/ys/.zarray
+/tmp/hyleon-example/exports/zarr-frames/ys/.zattrs
+/tmp/hyleon-example/exports/zarr-frames/ys/0
+```
+
+- The root `.zgroup` is just `{"zarr_format": 2}`. Each array directory holds `.zarray` (shape, dtype, chunk shape and compressor), `.zattrs` (`_ARRAY_DIMENSIONS`) and the chunk file `0`.
+- The default `CHUNK_ROWS` is 1024, so three rows produce one chunk, `0`.
+- An array node name defaults to the column name. `frame_index`, `xs`, `ys` and `label` are all valid node names, so the directory names are the column names.
+
+The group `.zattrs` records the column mapping and row count at export time:
+
+```bash
+cat /tmp/hyleon-example/exports/zarr-frames/.zattrs
+```
+
+```text
+SET
+{"hyleon_export": {"version": 1, "rows": 3, "chunk_rows": 1024}, "columns": [{"name": "frame_index", "array": "frame_index"}, {"name": "xs", "array": "xs"}, {"name": "ys", "array": "ys"}, {"name": "label", "array": "label"}]}
+```
+
+- `hyleon_export` holds `version`, `rows` and `chunk_rows`; `columns` maps the query column names to array node names, so a reader can recover the original name when a column was renamed.
+- Each array's `.zarray` gives `dtype`, `shape`, `chunks` and `compressor`: a `BIGINT` column is written as `<i8`, a `DOUBLE` column as `<f8`, and a `VARCHAR` column as `<U<longest code point count>` (`<U1` in the example).
+
+## Exporting list columns
+
+A numeric list column is written as a two-dimensional array: the first dimension is frames, the second is list elements. The query below builds `DOUBLE[]` from `xs` and `ys`, aliases it as `observation.state`, sets `CHUNK_ROWS` to 2 and turns on zstd compression:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT frame_index,
+         [xs, ys]::DOUBLE[] AS "observation.state",
+         label
+  FROM analytics.public.frames
+  ORDER BY frame_index
+) TO '/tmp/hyleon-example/exports/zarr-state' (FORMAT zarr, CHUNK_ROWS 2, COMPRESSION 'zstd', COMPRESSION_LEVEL 5);
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+```
+
+The list column's `.zarray` has `shape` `[3, 2]`, `chunks` `[2, 2]`, and a `compressor` that records zstd at level 5:
+
+```bash
+cat /tmp/hyleon-example/exports/zarr-state/observation.state/.zarray
+```
+
+```text
+SET
+{"chunks": [2, 2], "compressor": {"id": "zstd", "level": 5}, "dtype": "<f8", "fill_value": 0.0, "filters": null, "order": "C", "shape": [3, 2], "zarr_format": 2}
+```
+
+- `CHUNK_ROWS 2` splits three rows into two chunks: `0.0` holds the first two rows and `1.0` holds the third. List columns key chunks as `<chunk_index>.0`, scalar columns as `<chunk_index>`.
+- `COMPRESSION` only accepts `zstd`; without it, nothing is compressed (`compressor` is `null` in `.zarray`). `COMPRESSION_LEVEL` ranges from 1 to 22, default 3.
+- Every row of a list column must carry the same number of elements, and the first row fixes that length. A mismatch returns `22P02` with a message starting with `cannot describe column`.
+- `_ARRAY_DIMENSIONS` is `["frame", "feature"]` for a list column and `["frame"]` for a scalar column; array tools open the array by these dimension names.
+
+## Values, NULLs and array node names
+
+Values are written as little-endian bytes by column type; `NULL` becomes the value named by the column's `fill_value`, and readers must map `fill_value` back:
+
+- A numeric `NULL` is written as 0, a float as 0.0 and a boolean as false; a `VARCHAR` `NULL` is written as an empty string and the column width still follows the longest value in the column.
+- `VARCHAR` is written as fixed-width UTF-32 little-endian code units; width counts code points, not bytes, for non-ASCII text.
+- Supported types: `BOOLEAN`, `TINYINT` through `BIGINT`, the matching unsigned integers, `FLOAT`, `DOUBLE`, `VARCHAR`, and lists of those types. `MAP`, `STRUCT` and `BLOB` are rejected with `22P02`.
+- A column name that starts with a dot, contains a slash or contains characters outside `[A-Za-z0-9_.-]` is renamed to `column_<column index>_<sanitized name>`; a valid name such as `a.b` keeps its name. The mapping between original names and node names is in the group `.zattrs` under `columns`.
+
+## Export to a LeRobot dataset
+
+`FORMAT lerobot` writes a query result as one episode directory of a LeRobotDataset v3.0. Query columns are the per-frame features of that episode; the five columns `episode_index`, `frame_index`, `timestamp`, `index` and `task_index` are generated by the format, and selecting any of those five names in the query is rejected. The export below writes one episode with `FPS 10`, task `pick` and robot type `humanoid`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT [xs, ys]::DOUBLE[] AS "observation.state",
+         [xs, ys]::DOUBLE[] AS action
+  FROM analytics.public.frames
+  ORDER BY frame_index
+) TO '/tmp/hyleon-example/exports/lerobot-demo' (FORMAT lerobot, FPS 10, TASK 'pick', ROBOT_TYPE 'humanoid');
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+```
+
+Besides the two Parquet data files, the directory holds three metadata files under `meta/`:
+
+```bash
+find /tmp/hyleon-example/exports/lerobot-demo -type f | sort
+```
+
+```text
+SET
+/tmp/hyleon-example/exports/lerobot-demo/data/chunk-000/file-000.parquet
+/tmp/hyleon-example/exports/lerobot-demo/meta/episodes/chunk-000/file-000.parquet
+/tmp/hyleon-example/exports/lerobot-demo/meta/info.json
+/tmp/hyleon-example/exports/lerobot-demo/meta/stats.json
+/tmp/hyleon-example/exports/lerobot-demo/meta/tasks.parquet
+```
+
+- `data/chunk-000/file-000.parquet` is the per-frame data: the query's selected feature columns plus the five bookkeeping columns.
+- `meta/info.json` describes the dataset; `meta/stats.json` gives the `min`, `max`, `mean`, `std` and `count` of each feature; `meta/tasks.parquet` is the task table and `meta/episodes/chunk-000/file-000.parquet` holds the episode row.
+- One COPY writes one episode; `EPISODE_INDEX` sets the episode number and `INDEX_OFFSET` sets the global start of the data index.
+
+## Read the per-frame data back
+
+The written Parquet reads back with `read_parquet`: the feature columns and the five bookkeeping columns come back together, and ordering by `frame_index` gives the frame sequence:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT "observation.state", action, episode_index, frame_index, "index", timestamp, task_index
+FROM read_parquet('/tmp/hyleon-example/exports/lerobot-demo/data/chunk-000/file-000.parquet')
+ORDER BY frame_index;
+```
+
+```text
+SET
+ observation.state | action | episode_index | frame_index | index | timestamp | task_index
+-------------------+--------+---------------+-------------+-------+-----------+------------
+ {1,2}             | {1,2}  |             0 |           0 |     0 |         0 |          0
+ {3,4}             | {3,4}  |             0 |           1 |     1 |       0.1 |          0
+ {5,6}             | {5,6}  |             0 |           2 |     2 |       0.2 |          0
+(3 rows)
+```
+
+- `frame_index` increases from 0 without gaps; `timestamp` is `frame_index / FPS`, so with FPS 10 the three rows are 0, 0.1 and 0.2; `index` equals `frame_index` under the default `INDEX_OFFSET 0`.
+- `episode_index` defaults to 0 and `task_index` defaults to 0: one COPY writes one episode and one task.
+
+## Dataset metadata files
+
+`meta/info.json` records the codebase version, fps, feature dtypes and shapes, and the shard parameters:
+
+```bash
+cat /tmp/hyleon-example/exports/lerobot-demo/meta/info.json
+```
+
+```text
+SET
+{"codebase_version": "v3.0", "robot_type": "humanoid", "total_episodes": 1, "total_frames": 3, "total_tasks": 1, "chunks_size": 1000, "data_files_size_in_mb": 100, "video_files_size_in_mb": 200, "fps": 10, "splits": {"train": "0:1"}, "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet", "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4", "features": {"observation.state": {"dtype": "float64", "shape": [2], "fps": 10}, "action": {"dtype": "float64", "shape": [2], "fps": 10}, "episode_index": {"dtype": "int64", "shape": [1], "fps": 10}, "frame_index": {"dtype": "int64", "shape": [1], "fps": 10}, "timestamp": {"dtype": "float32", "shape": [1], "fps": 10}, "index": {"dtype": "int64", "shape": [1], "fps": 10}, "task_index": {"dtype": "int64", "shape": [1], "fps": 10}}}
+```
+
+- `codebase_version` is `v3.0`; `total_frames` equals the three written rows.
+- The keys of `features` are the column names selected in the query; `observation.state` and `action` have `shape` `[2]` and `dtype` `float64`; the five bookkeeping columns have `shape` `[1]`.
+- `splits` records episode 0 as `0:1`; changing `EPISODE_INDEX` or `SPLIT` changes this value.
+
+`meta/stats.json` gives per-feature, per-dimension statistics; `std` is the population standard deviation and floats are printed as JSON doubles:
+
+```bash
+cat /tmp/hyleon-example/exports/lerobot-demo/meta/stats.json
+```
+
+```text
+SET
+{"observation.state": {"min": [1, 2], "max": [5, 6], "mean": [3, 4], "std": [1.6329931618554521, 1.6329931618554521], "count": [3]}, "action": {"min": [1, 2], "max": [5, 6], "mean": [3, 4], "std": [1.6329931618554521, 1.6329931618554521], "count": [3]}, "episode_index": {"min": [0], "max": [0], "mean": [0], "std": [0], "count": [3]}, "frame_index": {"min": [0], "max": [2], "mean": [1], "std": [0.81649658092772603], "count": [3]}, "timestamp": {"min": [0], "max": [0.20000000000000001], "mean": [0.10000000000000001], "std": [0.081649658092772609], "count": [3]}, "index": {"min": [0], "max": [2], "mean": [1], "std": [0.81649658092772603], "count": [3]}, "task_index": {"min": [0], "max": [0], "mean": [0], "std": [0], "count": [3]}}
+```
+
+- `observation.state` has `min` `[1, 2]`, `max` `[5, 6]` and `mean` `[3, 4]`: each dimension is aggregated on its own.
+- Bookkeeping columns have statistics too, all with `count` `[3]`; `episode_index` and `task_index` are 0 throughout, so `std` is 0.
+
+## LeRobot options
+
+| Option | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `FPS` | positive integer | `30` | Written to `fps` in `info.json` and sets the `timestamp` step; a fraction returns `22P02` |
+| `EPISODE_INDEX` | non-negative integer | `0` | Episode number written to the `episode_index` column and `splits` |
+| `TASK` | string | empty | Task text written to the `task` column of `meta/tasks.parquet` |
+| `ROBOT_TYPE` | string | empty | Written to `robot_type` in `info.json` |
+| `SPLIT` | non-empty string | `train` | Key under `splits` in `info.json`; an empty string returns `22P02` |
+| `INDEX_OFFSET` | non-negative integer | `0` | Start of the global `index` |
+| `ORDER_COLUMN` | selected column name | write order | Sort rows by this column before writing, see the next section |
+
+The export below combines `EPISODE_INDEX 5`, `INDEX_OFFSET 10` and `SPLIT 'eval'`. `episode_index` is 5, `index` starts at 10 and `splits` becomes `eval: 5:6`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT xs, ys
+  FROM analytics.public.frames
+  ORDER BY frame_index
+) TO '/tmp/hyleon-example/exports/lerobot-eval' (FORMAT lerobot, FPS 10, EPISODE_INDEX 5, INDEX_OFFSET 10, SPLIT 'eval');
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT xs, episode_index, frame_index, "index", task_index
+FROM read_parquet('/tmp/hyleon-example/exports/lerobot-eval/data/chunk-000/file-000.parquet')
+ORDER BY frame_index;
+```
+
+```text
+SET
+ xs | episode_index | frame_index | index | task_index
+----+---------------+-------------+-------+------------
+  1 |             5 |           0 |    10 |          0
+  3 |             5 |           1 |    11 |          0
+  5 |             5 |           2 |    12 |          0
+(3 rows)
+```
+
+- `EPISODE_INDEX` only changes the number; it need not be contiguous. `INDEX_OFFSET` only changes `index` and does not affect `frame_index`.
+- `splits` in `info.json` becomes `{"eval": "5:6"}`, an interval `[episode_index, episode_index + 1)`.
+- The scalar numeric column `xs` becomes a `float64` feature with `shape: [1]` in `info.json`.
+
+## Row order control
+
+Both formats buffer rows first and read them back in finalize: with `ORDER_COLUMN` they sort by that column, without it they use the buffer's write order. An `ORDER BY` inside the subquery is not guaranteed to survive to the write, so state `ORDER_COLUMN` whenever frame order matters:
+
+- The value of `ORDER_COLUMN` must be a column name already selected in the query (a string literal); otherwise it returns `22P02` with a message starting with `names the column`.
+- `FORMAT zarr` and `FORMAT lerobot` share the option; every zarr array and the lerobot Parquet are sorted by it.
+- Lerobot's `frame_index` is `row_number() OVER (ORDER BY <ORDER_COLUMN>) - 1`, and `timestamp` and `index` derive from `frame_index`, so all three describe the same row.
+- Without `ORDER_COLUMN`, zarr uses the buffer write order for rows and lerobot derives `frame_index` from that same row number; do not rely on a subquery `ORDER BY` for a stable frame order.
+- The engine-level options `ORDER_BY`, `PER_THREAD_OUTPUT` and `PARTITION_BY` cannot be combined with these formats; see the error branches below.
+
+## Rerun and overwrite behaviour
+
+Both formats only succeed when the target path is empty: when the target directory already holds a file of the same name, the export returns `58030` with `the path already exists` and does not overwrite. To write new content, remove the target directory first or use a new path:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-frames' (FORMAT zarr);
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+- The error names the first conflicting file (for example `frame_index/0` or `meta/stats.json`); files written before it are untouched, so after a failed rerun the target still holds the previous export.
+- The formats have no `APPEND` or `IF NOT EXISTS` option: every export either goes to an empty directory or a new prefix.
+- Stale chunks are not cleaned when a rerun writes fewer rows; because a rerun fails on existing files anyway, stale chunks only appear after hand-deleting files, so delete the whole directory or use a new prefix.
+- If an export fails midway (for example an earlier column has been written and a later column's chunk file already exists), the files written so far stay in the target directory; clean it before the next export as well.
+
+## Type mapping
+
+The two formats support different type ranges: zarr accepts numbers, booleans, text and lists of them; lerobot accepts only scalar numbers, booleans, text and numeric lists. Query column types map to `info.json` dtypes and `.zarray` dtypes as follows:
+
+| Query column type | LeRobot dtype | zarr dtype | Notes |
+| --- | --- | --- | --- |
+| `BOOLEAN` | `bool` | `\|b1` | Stored as a byte |
+| `TINYINT` / `SMALLINT` | `int8` / `int16` | `<i1` / `<i2` | Little-endian |
+| `INTEGER` / `BIGINT` | `int32` / `int64` | `<i4` / `<i8` | Little-endian |
+| `UTINYINT` through `UBIGINT` | `uint8` through `uint64` | `<u1` through `<u8` | Unsigned |
+| `FLOAT` / `DOUBLE` | `float32` / `float64` | `<f4` / `<f8` | Little-endian |
+| `VARCHAR` | `string` | `<U<width>` | Fixed-width UTF-32LE in zarr |
+| Numeric list | List of numbers | 2-D array | Row length must be identical |
+| `MAP` / `STRUCT` / `BLOB` | Rejected | Rejected | Returns `22P02` |
+
+- Lerobot feature names are the column names selected in the query, with no automatic `observation.` prefix. Alias columns yourself when you need a conventional key, for example `[xs, ys]::DOUBLE[] AS "observation.state"`.
+- Lerobot rejects string lists because LeRobot has no "vector of strings" feature; write text tags as a scalar column.
+- Neither format accepts empty lists or lists whose row lengths differ. For a numeric list, zarr takes the length from the first row; a whole-row `NULL` list is written as the `fill_value` value on every element.
+
+## zarr option errors
+
+Invalid option values are rejected at bind time with `22P02`; the message names the accepted range and the fix:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, COMPRESSION 'gzip');
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, COMPRESSION_LEVEL 99);
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, CHUNK_ROWS 0);
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, ORDER_COLUMN 'missing');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `COMPRESSION` only accepts `zstd`; omit it for no compression. Any other value such as `gzip` returns `22P02`.
+- `COMPRESSION_LEVEL` ranges from 1 to 22; `CHUNK_ROWS` ranges from 1 to 2147483647.
+- A name in `ORDER_COLUMN` that is not a selected column returns `22P02`, before any file is written.
+- A `CHUNK_ROWS` value that would buffer more than the allowed chunk size also returns `22P02` and asks to lower `CHUNK_ROWS`.
+
+## Unsupported types and empty results
+
+`MAP`, `STRUCT` and `BLOB` columns and string lists are rejected at bind time, and a query with no rows fails right after bind; both return `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+COPY (SELECT MAP {'xs': 1} AS m FROM analytics.public.frames LIMIT 1) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr);
+-- ERROR: 22P02
+COPY (SELECT [label, label] AS tags FROM analytics.public.frames LIMIT 1) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr);
+-- ERROR: 22P02
+COPY (SELECT xs AS a FROM analytics.public.frames WHERE false) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr);
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- A `MAP`, `STRUCT` or `BLOB` message reads `cannot write column <column>: the type <type> has no array representation`.
+- zarr accepts lists of strings; lerobot rejects them with a message starting with `a vector of strings has no LeRobot feature`.
+- An empty result returns `needs at least one row to write an array` in zarr and `needs at least one row to write an episode` in lerobot; the array shape and episode length come from actual rows, so empty arrays are not written.
+
+## Engine-level directory option rejections
+
+`ORDER_BY`, `PER_THREAD_OUTPUT` and `PARTITION_BY` turn the `COPY` into a directory output whose target path is handed to the format as a generated file name such as `data_0`. Both formats reject this shape and ask for `ORDER_COLUMN` instead, returning `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, PER_THREAD_OUTPUT true);
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, ORDER_BY 'frame_index');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- The message starts with `writes the target directory itself`, names the substituted `data_0` path and advises `Drop it, or order the rows with ORDER_COLUMN '<selected column>'`.
+- Switch to `ORDER_COLUMN 'frame_index'` and make sure the query selects that column.
+
+## lerobot option and column errors
+
+`FPS` must be a positive integer, `SPLIT` must not be empty, and `ORDER_COLUMN` must name a selected column. The query must not select the five bookkeeping column names, and string lists and unsupported types are rejected. All of these return `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/lerobot-bad' (FORMAT lerobot, FPS 0);
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/lerobot-bad' (FORMAT lerobot, FPS 2.5);
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/lerobot-bad' (FORMAT lerobot, SPLIT '');
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/lerobot-bad' (FORMAT lerobot, ORDER_COLUMN 'missing');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `FPS 0` reads `FPS must be between 1 and 2.14748e+09, 0 given`; `FPS 2.5` reads `FPS must be a positive whole number`.
+- `SPLIT ''` reads `SPLIT must name the split the episode belongs to`.
+- `ORDER_COLUMN 'missing'` reads `names the column missing, which the COPY query does not select`.
+- Selecting `frame_index`, `episode_index`, `timestamp`, `index` or `task_index` in the query reads `writes the <column> column itself; select it out of the query`.
+- A string list column reads `a vector of strings has no LeRobot feature`; `STRUCT`, `MAP` and `BLOB` columns read `has no LeRobot feature`.
+
+## Path and permission errors
+
+The target path must be writable on the server: a local path needs its parent directory, and object storage needs working credentials. Write failures and directory creation failures both return `58030`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+COPY (SELECT xs FROM analytics.public.frames) TO '/proc/hyleon-zarr' (FORMAT zarr);
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+- A missing parent directory such as `/proc/hyleon-zarr` reads `Failed to create directory "/proc/hyleon-zarr": No such file or directory`.
+- An existing target directory with a file of the same name reads `the export cannot write <file>: the path already exists`, see [Rerun and overwrite behaviour](#rerun-and-overwrite-behaviour).
+- Object-storage paths follow the deployment's storage configuration and credentials; missing credentials or a missing bucket also return `58030` with the failing path in the message.
+
+## Limits and error quick reference
+
+| Scenario | SQLSTATE | Behaviour or fix |
+| --- | --- | --- |
+| `COMPRESSION` other than `zstd` | `22P02` | Use `zstd` or omit it |
+| `COMPRESSION_LEVEL` outside 1–22 | `22P02` | Use an integer from 1 to 22 |
+| `CHUNK_ROWS` non-positive or too large | `22P02` | Use an integer from 1 to 2147483647 |
+| `ORDER_COLUMN` not a selected column | `22P02` | Select the column first or drop the option |
+| `MAP`/`STRUCT`/`BLOB` column | `22P02` | Cast to a supported scalar or numeric list |
+| List lengths differ | `22P02` | Give every row the same element count |
+| Empty result | `22P02` | Write at least one row |
+| `FPS` not a positive integer | `22P02` | Use a positive integer |
+| Empty `SPLIT` | `22P02` | Give a non-empty split name |
+| lerobot query selects a bookkeeping column | `22P02` | Remove the five names from the query |
+| Combined with `ORDER_BY`/`PER_THREAD_OUTPUT`/`PARTITION_BY` | `22P02` | Use `ORDER_COLUMN` instead |
+| Target path already holds a file | `58030` | Delete the target directory or use a new prefix |
+| Target parent directory missing | `58030` | Create the parent directory or use a writable path |
+
+- Neither format has a `FROM` direction, `APPEND` or `IF NOT EXISTS`; clean the target directory before a rerun.
+- Lerobot writes one episode per COPY; to write several episodes, run COPY once per episode number. `splits` and `tasks` do not merge several COPY results.
+- zarr writes `NULL` as the column `fill_value`, so readers map `fill_value` back; zarr string columns are fixed-width by the longest code point count in the column.
+- Object-storage targets follow the deployment storage configuration and credentials are never written in SQL; examples use local paths.
+
+## Related
+
+- [COPY](/en/sql-language/other-statements/copy/): syntax, shared options and CSV examples.
+- [Copy formats and semi-structured data guide](/en/sql-language/guides/copy-formats-and-semi-structured-data/): choosing between CSV, binary and semi-structured data.
+- [Import and export guide](/en/sql-language/guides/import-and-export/): import/export workflow and tooling.
+- [COPY DATASET](/en/sql-language/other-statements/copy-dataset/): writing query results as a dataset.
+- [Object storage](/en/sql-language/guides/object-storage/): object-storage paths and credentials.
+- [Statement output reference](/en/sql-language/statement-output-reference/): command tags versus result sets.

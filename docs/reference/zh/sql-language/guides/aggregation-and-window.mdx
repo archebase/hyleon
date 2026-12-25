@@ -1,0 +1,1153 @@
+---
+title: 聚合与窗口函数：原理、示例与选型
+description: 聚合与窗口函数的计算过程、分组与帧语义、实测示例，以及按场景选择函数的对照表。
+sidebar:
+  order: 10
+---
+
+## 本章范围
+
+聚合函数把多行合成一个值，窗口函数在保留明细行的同时按分组和顺序计算一列结果。本页先讲两者的计算过程、分组与帧的语义，再用同一份示例数据给出实测示例，最后按场景列出全部聚合函数与窗口函数的选型建议。
+
+- 语法、签名与每个函数的更多示例：[聚合函数](/sql-language/functions-and-operators/aggregation/)、[窗口函数](/sql-language/functions-and-operators/window/)。
+- 语句执行顺序与集合思维：[SQL 执行过程](/sql-language/how-sql-executes/)。
+- 执行与下推细节：[执行与下推](/internals/execution-and-pushdown/)。
+- 性能与计划：[查询调优](/sql-language/query-tuning/)、[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)。
+
+## 示例数据（实测）
+
+后续示例共用 `analytics.public.sales` 六行数据。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；表中金额为 DOUBLE、数量为 BIGINT。
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+## 聚合函数怎样计算
+
+### 分组执行
+
+一条带聚合的查询按下面的逻辑顺序处理数据：
+
+1. `FROM` 与 `JOIN` 找到原始行。
+2. `WHERE` 在分组前过滤原始行；这里不能使用聚合函数。
+3. `GROUP BY` 按一个或多个表达式把行分组；没有 `GROUP BY` 时整表是一组，聚合结果只有一行。
+4. 每组维护聚合状态并计算聚合函数。
+5. `HAVING` 过滤分组后的结果；它可以使用聚合函数。
+6. `SELECT` 计算输出列，`ORDER BY` 决定最终顺序。
+
+因此，过滤原始行用 `WHERE`，过滤分组结果用 `HAVING`；把条件写反是最常见的错误。聚合函数的输入是每组内的行，而不是整个查询结果。
+
+### 聚合状态
+
+每个分组在计算时都维护一个聚合状态：计数、求和、平均、最小值、最大值等只保留少量数值；中位数、精确分位数、模式、列表聚合需要保留更多信息；近似聚合用更小的摘要换取速度。按状态特点可以把聚合函数分成几类：
+
+| 类别 | 典型函数 | 状态特点 | 选型提示 |
+| --- | --- | --- | --- |
+| 增量、可合并 | `count`、`sum`、`avg`、`min`、`max`、`stddev`、`variance` | 每组只保留计数与少量累积值，可拆分后再合并 | 常规报表与分组统计优先 |
+| 对顺序敏感 | `string_agg`、`list`、`first`、`last`、`arg_min`、`arg_max` | 结果依赖组内顺序或并列取舍 | 显式写 `ORDER BY`，并加唯一键作为并列时的次序 |
+| 精确但状态较重 | `median`、`quantile_disc`、`mode`、`histogram_exact`、`array_agg` | 需要保留或排序组内取值 | 高基数组慎用，先检查分组粒度与内存 |
+| 近似摘要 | `approx_count_distinct`、`approx_quantile`、`approx_top_k`、`reservoir_quantile` | 用摘要换速度，结果不保证与精确值一致 | 大基数探索、监控与趋势；验收用精确函数 |
+| 状态组合 | `to_aggregate_state`、`combine`、`combine_aggr`、`finalize` | 显式构造、合并、结束聚合状态 | 需要先局部聚合并合并结果的管道 |
+
+聚合状态可以从输入创建、合并，再得到最终结果；这解释了为什么“先按天聚合再按月汇总”时，计数和求和可以合并，而中位数不能简单相加。需要跨批次或分布式合并时，可以显式使用 `to_aggregate_state`、`combine`、`combine_aggr` 与 `finalize`。
+
+### 聚合状态组合（实测）
+
+`to_aggregate_state(value, aggregate_name, arg_types)` 把值转成指定聚合的聚合状态；`finalize` 把状态转回值；`combine(state, state)` 合并两个状态；`combine_aggr(column[, multiplicity])` 合并一列里的全部状态，可带一个倍数。状态列的类型是 `AGGREGATE_STATE`，在 psql 里显示为它承载的值。下面的示例把 `analytics.public.sales` 按 region 聚合成分片状态，先打印每个分片，再合并：
+
+```sql
+USE analytics;
+WITH per_region AS (
+  SELECT region, to_aggregate_state(sum(amount), 'sum', ['DOUBLE']) AS st
+  FROM public.sales GROUP BY region
+)
+SELECT region, finalize(st) AS region_sum FROM per_region ORDER BY region;
+WITH per_region AS (
+  SELECT region, to_aggregate_state(count(*), 'count', ['BIGINT']) AS st
+  FROM public.sales GROUP BY region
+)
+SELECT region, finalize(st) AS region_rows FROM per_region ORDER BY region;
+WITH per_region AS (
+  SELECT region, to_aggregate_state(sum(amount), 'sum', ['DOUBLE']) AS st
+  FROM public.sales GROUP BY region
+)
+SELECT finalize(combine_aggr(st)) AS total_sum FROM per_region;
+WITH per_region AS (
+  SELECT region, to_aggregate_state(sum(amount), 'sum', ['DOUBLE']) AS st
+  FROM public.sales GROUP BY region
+)
+SELECT finalize(combine_aggr(st, 2)) AS doubled_sum FROM per_region;
+```
+
+```text
+SET
+ region | region_sum
+--------+------------
+ east   |        450
+ west   |        450
+(2 rows)
+
+ region | region_rows
+--------+-------------
+ east   |           3
+ west   |           3
+(2 rows)
+
+ total_sum
+-----------
+       900
+(1 row)
+
+ doubled_sum
+-------------
+        1800
+(1 row)
+```
+
+- 第二个参数写被组合的聚合名（`sum`、`count`、`min`、`max`），第三个参数用字符串列表写参数类型，这里是 `['DOUBLE']` 或 `['BIGINT']`，必须与值的类型一致。
+- `combine_aggr(st)` 把各分区的分片求和合并成 900，与整表 `sum(amount)` 的结果相同；可选的倍数 `2` 把它翻倍成 1800。
+- `combine(state, state)` 直接合并两个状态；`finalize(combine(to_aggregate_state(10.0, 'sum', ['DOUBLE']), to_aggregate_state(20.0, 'sum', ['DOUBLE'])))` 返回 30。
+- 这一版里只有增量聚合（`sum`、`count`、`min`、`max`）有可用的状态路径；`avg` 的状态转换尚未实现，会返回 `22P02`；合并不同聚合的状态返回 `42804`。
+- `to_aggregate_state` 传入未知的聚合名返回 `42883`；聚合状态是管道辅助手段，不替代 SQL 聚合函数。
+
+下面三条错误分支在同一实例上实测：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT to_aggregate_state(10.0, 'avg', ['DOUBLE']);
+-- ERROR: 42804
+SELECT finalize(combine(to_aggregate_state(10.0, 'sum', ['DOUBLE']), to_aggregate_state(20.0, 'min', ['DOUBLE'])));
+-- ERROR: 42883
+SELECT to_aggregate_state(10.0, 'no_such', ['DOUBLE']);
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42883
+```
+
+### 空值处理（实测）
+
+`count(*)` 统计所有行；`count(column)` 只统计该列非空的行；`sum`、`avg`、`min`、`max` 忽略空值：
+
+```sql
+WITH vals(id, v) AS (VALUES (1, 10.0), (2, NULL), (3, 30.0))
+SELECT count(*) AS rows, count(v) AS non_null, sum(v) AS total, avg(v) AS average, min(v) AS minimum, max(v) AS maximum
+FROM vals;
+```
+
+```text
+ rows | non_null | total | average | minimum | maximum
+------+----------+-------+---------+---------+---------
+    3 |        2 |  40.0 |      20 |    10.0 |    30.0
+(1 row)
+```
+
+三行中只有两个非空值：`count(*)` 返回 3，`count(v)` 返回 2，`avg(v)` 返回 20 而不是 13.33。需要把空值当 0 时显式使用 `coalesce`；如果整组都是空值，`sum`、`avg`、`min`、`max` 返回 NULL，而 `count` 返回 0。
+
+### 分组实测
+
+`WHERE` 在分组前过滤行，`HAVING` 在分组后过滤组：
+
+用到 `public.sales` 的小节在开头都先重建它，所以每节可以单独执行：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT region, count(*) AS rows, sum(amount) AS total, avg(amount) AS avg_amount, min(amount) AS min_amount, max(amount) AS max_amount
+FROM public.sales
+GROUP BY region
+ORDER BY region;
+SELECT region, sum(amount) AS total
+FROM public.sales
+GROUP BY region
+HAVING sum(amount) > 350
+ORDER BY region;
+```
+
+```text
+ region | rows | total | avg_amount | min_amount | max_amount
+--------+------+-------+------------+------------+------------
+ east   |    3 |   450 |        150 |        100 |        200
+ west   |    3 |   450 |        150 |         50 |        300
+(2 rows)
+
+ region | total
+--------+-------
+ east   |   450
+ west   |   450
+(2 rows)
+```
+
+两个分组的总和都为 450；`HAVING` 保留分组后的结果，不能改写成 `WHERE`。加 `ORDER BY` 保证输出顺序确定；没有 `ORDER BY` 时分组行的顺序不稳定。
+
+## 常用聚合示例
+
+### 顺序敏感聚合（实测）
+
+`string_agg` 把字符串连成文本，`list` 把值收集成列表；两者都按 `id` 排序。若组内有相同排序键，需要再补唯一列作为次序：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT string_agg(product, ',' ORDER BY id) AS products FROM public.sales;
+SELECT list(product ORDER BY id) AS products FROM public.sales;
+```
+
+```text
+                 products
+-------------------------------------------
+ widget,widget,gadget,widget,gadget,gadget
+(1 row)
+
+                  products
+---------------------------------------------
+ {widget,widget,gadget,widget,gadget,gadget}
+(1 row)
+```
+
+文本结果适合直接展示或写入报表；`list` 返回数组，适合后续继续做数组计算或交给程序。大组使用这类聚合会把全部值放进结果，先过滤或分批处理。
+
+### 分布实测
+
+同一组数据上计算集中趋势、离散程度、分布形状、相关与回归；结果只返回一行：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT
+  median(amount) AS med,
+  quantile_cont(amount, 0.25) AS q25,
+  quantile_disc(amount, 0.5) AS q50_disc,
+  mode(qty) AS mode_qty,
+  stddev(amount) AS sd,
+  variance(amount) AS var,
+  mad(amount) AS mad_amount,
+  skewness(amount) AS skew,
+  kurtosis(amount) AS kurt,
+  entropy(region) AS ent,
+  wavg(amount, qty) AS wavg_amount,
+  corr(amount, qty) AS corr_aq,
+  regr_slope(amount, qty) AS slope,
+  regr_r2(amount, qty) AS r2,
+  product(qty) AS qty_product,
+  count_if(amount > 100) AS over_100
+FROM public.sales;
+```
+
+```text
+ med | q25 | q50_disc | mode_qty |        sd         | var  | mad_amount |        skew        |   kurt    | ent |    wavg_amount     |       corr_aq       |       slope        |         r2          | qty_product | over_100
+-----+-----+----------+----------+-------------------+------+------------+--------------------+-----------+-----+--------------------+---------------------+--------------------+---------------------+-------------+----------
+ 125 | 100 |      100 |        2 | 89.44271909999159 | 8000 |         50 | 0.9433411780077235 | 0.5859375 |   1 | 123.52941176470588 | -0.6835990727814749 | -41.53846153846154 | 0.46730769230769226 |         240 |        3
+(1 row)
+```
+
+| 要看什么 | 用哪个函数 | 说明 |
+| --- | --- | --- |
+| 中间位置 | `median`、`quantile_cont`、`quantile` | `median` 是中间值；`quantile_cont` 按连续插值 |
+| 实际出现过的分位值 | `quantile_disc` | 返回组内真实值，不做插值 |
+| 常见值 | `mode` | 频率最高；并列时结果取决于实现顺序，需要明确业务排序 |
+| 波动大小 | `stddev`、`stddev_samp`、`variance`、`var_samp` | 样本标准差与样本方差（分母 n-1） |
+| 总体波动 | `stddev_pop`、`var_pop` | 全量数据作为总体时的标准差与方差 |
+| 抗异常值的离散度 | `mad` | 中位数绝对偏差；日期输入返回 INTERVAL |
+| 分布形状 | `skewness`、`kurtosis`、`kurtosis_pop` | 偏度看对称性，峰度看尾部 |
+| 不确定性 | `sem` | 均值的标准误 |
+| 加权平均 | `wavg`、`weighted_avg` | 第一个参数是值，第二个是权重 |
+| 类别多样性 | `entropy` | 以 2 为底的熵；分布越均匀熵越大 |
+| 线性关系 | `corr`、`covar_pop`、`covar_samp`、`regr_*` | 相关、协方差与回归的斜率/截距/R² 等 |
+| 频率分布 | `histogram`、`histogram_exact` | 返回 MAP；固定分箱用边界数组 |
+
+### 取值实测
+
+`min`/`max` 返回最小值/最大值本身；`arg_min`/`arg_max` 返回“另一列取得极值时同一行的值”；`first`/`last` 按指定顺序取首末值：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT
+  arg_min(product, amount) AS cheapest_product,
+  arg_max(product, amount) AS priciest_product,
+  first(product ORDER BY sold_at) AS first_product,
+  last(product ORDER BY sold_at) AS last_product
+FROM public.sales;
+```
+
+```text
+ cheapest_product | priciest_product | first_product | last_product
+------------------+------------------+---------------+--------------
+ widget           | gadget           | widget        | gadget
+(1 row)
+```
+
+- 只要极值本身：用 `min`/`max`。
+- 要极值所在行的其他列：用 `arg_min(product, amount)` 或 `arg_max`；别名有 `argmin`、`argmax`、`min_by`、`max_by`。
+- 取值本身可能为空时用 `arg_min_null`/`arg_max_null`；需要前 N 行且把 NULL 排在最后时用 `arg_min_nulls_last`/`arg_max_nulls_last`。
+- 取首末值必须写 `ORDER BY`；`first` 与 `arbitrary` 都取第一个值（NULL 参与），不要依赖未排序输入的“第一行”。
+- `any_value` 适合“组内任意一个值都可以”的场景；它不保证确定结果，不要用于验收。
+
+### 布尔位实测
+
+`bool_and` 要求分组内全部为真，`bool_or` 只要有一个为真，`count_if` 统计真值个数（均忽略 NULL）；位聚合对整数做按位与、或、异或：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+WITH flags(k, b) AS (VALUES (1, true), (2, false), (3, NULL))
+SELECT bool_and(b) AS all_true, bool_or(b) AS any_true, count_if(b) AS true_count FROM flags;
+SELECT bit_and(id) AS bit_and_id, bit_or(id) AS bit_or_id, bit_xor(id) AS bit_xor_id FROM public.sales;
+```
+
+```text
+ all_true | any_true | true_count
+----------+----------+------------
+ f        | t        |          1
+(1 row)
+
+ bit_and_id | bit_or_id | bit_xor_id
+------------+-----------+------------
+          0 |         7 |          7
+(1 row)
+```
+
+布尔聚合适合“是否全部成功”“是否存在命中”；位聚合适合标志位合并或集合位图；集合位图还可以用 `bitstring_agg` 从整数直接生成。
+
+### 近似聚合（实测）
+
+近似函数用更小的摘要换速度，在固定示例数据上结果如下：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT approx_count_distinct(region) AS approx_regions,
+       approx_quantile(amount, 0.5) AS approx_median
+FROM public.sales;
+```
+
+```text
+ approx_regions | approx_median
+----------------+---------------
+              2 |           125
+(1 row)
+```
+
+- `approx_count_distinct`：大基数去重计数，例如日活、独立设备数；不保证与 `count(DISTINCT ...)` 完全一致，监看趋势合适。
+- `approx_quantile`：大结果集的 p50/p95/p99，适合面板与告警阈值。
+- `approx_top_k`：找最常见的前 k 个值（重频项）；并列时返回顺序可能变化。
+- `reservoir_quantile`：可从分组值中按样本估计分位数，适合流式或大组。
+- `lttb`：对按 x 有序的 (x, y) 做 LTTB 降采样，适合把大量点画成趋势图。
+- 近似函数的结果可能随版本或数据分布变化；需要精确值时用 `count(DISTINCT ...)`、`median`、`quantile_disc` 或 `quantile_cont`。
+
+### 序列统计
+
+| 函数 | 输入 | 场景 |
+| --- | --- | --- |
+| `adjacent_duplicate_stats` | DOUBLE[] 序列 | 相邻重复统计：检查轨迹或采样序列的重复值 |
+| `stats` | 任意值 | 一次返回最小/最大、近似唯一数与空值标记的摘要 |
+| `bitstring_agg` | 整数与可选上下界 | 把出现的整数转成置位位图，适合覆盖集合 |
+| `index_continuity` | frame_index 与 source_frame_index | 检查帧索引与源索引是否连续、首个异常位置 |
+| `sample_rate_stats` | 纳秒时间戳与标称频率 | 检查采样数、实测频率与缺失比例 |
+| `timestamp_axis_stats` | 秒级时间戳、纳秒时间戳与容差比例 | 检查时间轴单调性、回退次数、帧率与偏差 |
+| `timestamp_coverage` | 纳秒时间戳、窗口起止 | 检查样本区间与首尾缺口 |
+| `trajectory_smoothness` | 时间戳、位置与姿态 | 计算逐帧速度、跳变与旋转平滑度 |
+| `variant_group_object` | 键与 VARIANT 值 | 把多行键值对合成一个 VARIANT 对象 |
+
+这些函数输入结构较专业，签名与更多示例见[聚合函数](/sql-language/functions-and-operators/aggregation/)与[函数索引](/sql-language/functions-and-operators/function-index/)。
+
+## 窗口函数怎样计算
+
+### 窗口帧
+
+窗口函数按下面的顺序确定每行的计算范围：
+
+1. `PARTITION BY` 把行分成若干分区；没有 `PARTITION BY` 时整个结果集是一个分区。窗口函数不会折叠行，输入几行就输出几行。
+2. `ORDER BY` 决定分区内的行序；排名、前后行与累计值都依赖这个顺序。
+3. 帧 `ROWS BETWEEN ...`、`RANGE BETWEEN ...` 决定当前行参与计算的行范围；没有写帧时，带 `ORDER BY` 的窗口默认是 `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`，即包含排序值相同的所有行；没有 `ORDER BY` 时是整个分区。
+4. `QUALIFY` 在窗口计算后过滤结果行；聚合函数仍在分组阶段计算。
+
+默认帧包含“排序值相同的行”这一点容易忽略：下面的对等行示例中，默认 `RANGE` 把两个 `k=1` 的行一起计入当前行，而显式 `ROWS` 只累计已扫描的行：
+
+```sql
+WITH t(k, v) AS (VALUES (1, 10), (1, 20), (2, 5))
+SELECT k, v,
+       sum(v) OVER (ORDER BY k) AS default_range,
+       sum(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rows_running
+FROM t ORDER BY k, v;
+```
+
+```text
+ k | v  | default_range | rows_running
+---+----+---------------+--------------
+ 1 | 10 |            30 |           10
+ 1 | 20 |            30 |           30
+ 2 |  5 |            35 |           35
+(3 rows)
+```
+
+### 帧变体（实测）
+
+除了 `ROWS` 与默认的 `RANGE`，帧还支持 `EXCLUDE CURRENT ROW`、按对等组计数的 `GROUPS`，以及带偏移量的 `RANGE`；帧也可以从 `CURRENT ROW` 开始、到 `UNBOUNDED FOLLOWING` 结束。下面四种写法都在 `analytics.public.sales` 上运行；`ROWS` 排除当前行，`GROUPS` 取前后各一个对等组，带间隔的 `RANGE` 取当前行之前该间隔内的行：
+
+```sql
+USE analytics;
+SELECT id, sum(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) AS running_excl FROM public.sales ORDER BY region, sold_at;
+SELECT id, sum(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS trailing FROM public.sales ORDER BY region, sold_at;
+SELECT id, sum(amount) OVER (PARTITION BY region ORDER BY sold_at GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS group_window FROM public.sales ORDER BY region, sold_at;
+SELECT id, sum(amount) OVER (PARTITION BY region ORDER BY sold_at RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS range_window FROM public.sales ORDER BY region, sold_at;
+```
+
+```text
+SET
+ id | running_excl
+----+--------------
+  1 |
+  2 |          100
+  3 |          250
+  4 |
+  5 |           50
+  6 |          350
+(6 rows)
+
+ id | trailing
+----+----------
+  1 |      450
+  2 |      350
+  3 |      200
+  4 |      450
+  5 |      400
+  6 |      100
+(6 rows)
+
+ id | group_window
+----+--------------
+  1 |          250
+  2 |          450
+  3 |          350
+  4 |          350
+  5 |          450
+  6 |          400
+(6 rows)
+
+ id | range_window
+----+--------------
+  1 |          100
+  2 |          250
+  3 |          350
+  4 |           50
+  5 |          350
+  6 |          400
+(6 rows)
+```
+
+- `EXCLUDE CURRENT ROW` 把当前行从帧里去掉：每个分区的第一行帧为空，返回 NULL；最后一行只累计同分区里在它之前的行。
+- 尾随帧 `CURRENT ROW AND UNBOUNDED FOLLOWING` 从当前行累加到分区末尾；east 分区 `id=3` 之后没有行，返回 200。
+- `GROUPS` 按对等组计数而不是按物理行计数；这里每个 `sold_at` 值都不相同，前后各一组等同于按 `sold_at` 顺序的相邻行。
+- `RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW` 取 `sold_at` 落在以当前行为终点的这一天区间内的行；示例时间戳恰好相隔一天，因此每行包含自己和前一天的行（前一行在其他分区时除外）。
+- 帧语法可与任意窗口聚合搭配；同一帧对 `sum`、`avg`、`count` 等函数都适用。
+
+### 窗口累计实测
+
+下面的查询同时展示默认累计、整个分区总计、显式 `ROWS` 累计和前后各一行的滑动窗口：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT id, region, sold_at, amount,
+       sum(amount) OVER (PARTITION BY region ORDER BY sold_at) AS running,
+       sum(amount) OVER (PARTITION BY region) AS partition_total,
+       sum(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_rows,
+       sum(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS around_row
+FROM public.sales ORDER BY region, sold_at;
+```
+
+```text
+ id | region |       sold_at       | amount | running | partition_total | running_rows | around_row
+----+--------+---------------------+--------+---------+-----------------+--------------+------------
+  1 | east   | 2026-01-01 09:00:00 |    100 |     100 |             450 |          100 |        250
+  2 | east   | 2026-01-02 09:00:00 |    150 |     250 |             450 |          250 |        450
+  3 | east   | 2026-01-03 09:00:00 |    200 |     450 |             450 |          450 |        350
+  4 | west   | 2026-01-01 10:00:00 |     50 |      50 |             450 |           50 |        350
+  5 | west   | 2026-01-02 10:00:00 |    300 |     350 |             450 |          350 |        450
+  6 | west   | 2026-01-03 10:00:00 |    100 |     450 |             450 |          450 |        400
+(6 rows)
+```
+
+- `PARTITION BY region ORDER BY sold_at` 且不写帧：按分区累计到当前行。
+- 只写 `PARTITION BY region` 不写 `ORDER BY`：整个分区参与，返回分区总计。
+- `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`：逐行累计，语义明确。
+- `ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING`：当前行及前后一行，适合移动平均或相邻对比。
+- `RANGE` 按排序值比较，边界是数值范围；并列值会一起进入帧。
+
+### 排名实测
+
+`row_number` 总是给出唯一行号；`rank` 并列同名次且名次跳号；`dense_rank` 并列不跳号；`percent_rank` 与 `cume_dist` 给出比例；`ntile` 分桶：
+
+```sql
+WITH scores(team, score) AS (VALUES ('a', 10), ('a', 20), ('a', 20), ('b', 5), ('b', 15))
+SELECT team, score,
+       row_number() OVER (PARTITION BY team ORDER BY score DESC) AS rn,
+       rank() OVER (PARTITION BY team ORDER BY score DESC) AS rnk,
+       dense_rank() OVER (PARTITION BY team ORDER BY score DESC) AS drnk,
+       percent_rank() OVER (PARTITION BY team ORDER BY score DESC) AS prnk,
+       cume_dist() OVER (PARTITION BY team ORDER BY score DESC) AS cdist,
+       ntile(2) OVER (PARTITION BY team ORDER BY score DESC) AS bucket
+FROM scores ORDER BY team, score DESC;
+```
+
+```text
+ team | score | rn | rnk | drnk | prnk |       cdist        | bucket
+------+-------+----+-----+------+------+--------------------+--------
+ a    |    20 |  1 |   1 |    1 |    0 | 0.6666666666666666 |      1
+ a    |    20 |  2 |   1 |    1 |    0 | 0.6666666666666666 |      1
+ a    |    10 |  3 |   3 |    2 |    1 |                  1 |      2
+ b    |    15 |  1 |   1 |    1 |    0 |                0.5 |      1
+ b    |     5 |  2 |   2 |    2 |    1 |                  1 |      2
+(5 rows)
+```
+
+| 需求 | 函数 | 说明 |
+| --- | --- | --- |
+| 每组取前 N 行且每行唯一编号 | `row_number` | 必须写完整 `ORDER BY`，并列时再补唯一列 |
+| 比赛名次，并列跳号 | `rank` | 10、20、20 得到 1、2、2、4 |
+| 密集名次，不跳号 | `dense_rank`、`rank_dense` | 10、20、20 得到 1、2、2、3 |
+| 相对排名百分比 | `percent_rank` | 排名位置归一化到 0 到 1 |
+| 累积分布 | `cume_dist` | 包含并列行，取值在 0 到 1 |
+| 分位数桶/百分位桶 | `ntile(n)` | 尽量平均分成 n 桶；桶边界取决于排序 |
+
+### 前后行实测
+
+`lag` 取前一行，`lead` 取后一行，可指定偏移量与非空默认值；`first_value`、`last_value`、`nth_value` 取帧内首行、末行与第 n 行：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT id, region, amount,
+       lag(amount, 1, 0) OVER (PARTITION BY region ORDER BY sold_at) AS prev_amount,
+       lead(amount, 1, 0) OVER (PARTITION BY region ORDER BY sold_at) AS next_amount,
+       first_value(amount) OVER (PARTITION BY region ORDER BY sold_at) AS first_amount,
+       last_value(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_amount,
+       nth_value(amount, 2) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS second_amount
+FROM public.sales ORDER BY region, sold_at;
+```
+
+```text
+ id | region | amount | prev_amount | next_amount | first_amount | last_amount | second_amount
+----+--------+--------+-------------+-------------+--------------+-------------+---------------
+  1 | east   |    100 |           0 |         150 |          100 |         200 |           150
+  2 | east   |    150 |         100 |         200 |          100 |         200 |           150
+  3 | east   |    200 |         150 |           0 |          100 |         200 |           150
+  4 | west   |     50 |           0 |         300 |           50 |         100 |           300
+  5 | west   |    300 |          50 |         100 |           50 |         100 |           300
+  6 | west   |    100 |         300 |           0 |           50 |         100 |           300
+(6 rows)
+```
+
+`last_value` 对帧敏感：默认帧只到当前行，所以取到的是当前行的值；要取整个分区的最后一行，必须写 `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`：
+
+```sql
+SELECT region, sold_at,
+       last_value(amount) OVER (PARTITION BY region ORDER BY sold_at) AS last_default,
+       last_value(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_full
+FROM public.sales ORDER BY region, sold_at;
+```
+
+```text
+ region |       sold_at       | last_default | last_full
+--------+---------------------+--------------+-----------
+ east   | 2026-01-01 09:00:00 |          100 |       200
+ east   | 2026-01-02 09:00:00 |          150 |       200
+ east   | 2026-01-03 09:00:00 |          200 |       200
+ west   | 2026-01-01 10:00:00 |           50 |       100
+ west   | 2026-01-02 10:00:00 |          300 |       100
+ west   | 2026-01-03 10:00:00 |          100 |       100
+(6 rows)
+```
+
+- 环比、同比或相邻对比：用 `lag`/`lead`，并写唯一排序键；首行没有前一行时默认值生效。
+- 组内基准值：用 `first_value`；取组内中间或固定序号行：用 `nth_value` 并明确帧。
+- 取分区总计后算占比：用不带 `ORDER BY` 的窗口聚合，或先聚合再开窗（见下文）。
+
+### 缺失值填充（实测）
+
+`fill` 在分区内用 `ORDER BY` 作为横轴，对 NULL 做线性插值：
+
+```sql
+WITH readings(day, usage) AS (VALUES (1, 10.0), (2, NULL), (3, NULL), (4, 40.0))
+SELECT day, usage, fill(usage) OVER (ORDER BY day) AS filled FROM readings ORDER BY day;
+```
+
+```text
+ day | usage | filled
+-----+-------+--------
+   1 |  10.0 |   10.0
+   2 |       |   20.0
+   3 |       |   30.0
+   4 |  40.0 |   40.0
+(4 rows)
+```
+
+`fill` 适合规则时间序列缺测补点；首尾没有两侧参照时不会被补成外推值。补点只用于展示或后续计算，不要把插值结果当成原始观测写回。
+
+### 过滤窗口结果（实测）
+
+`QUALIFY` 在窗口计算后过滤行，适合“每组取最新/最大一条”：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT id, region, amount FROM public.sales
+QUALIFY row_number() OVER (PARTITION BY region ORDER BY amount DESC) = 1
+ORDER BY region;
+```
+
+```text
+ id | region | amount
+----+--------+--------
+  3 | east   |    200
+  5 | west   |    300
+(2 rows)
+```
+
+也可以用子查询或 CTE 先算出 `row_number()` 再在外层 `WHERE` 过滤；`QUALIFY` 更紧凑。取 Top-N 时为每个分区提供唯一排序键，避免并列导致结果不确定。
+
+### 聚合后再开窗（实测）
+
+先按分区聚合，再把聚合结果作为窗口输入，可以计算占比、组内排名或与总计比较：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+WITH totals AS (
+  SELECT region, sum(amount) AS total
+  FROM public.sales GROUP BY region
+)
+SELECT region, total,
+       round(100.0 * total / sum(total) OVER (), 2) AS pct
+FROM totals ORDER BY region;
+```
+
+```text
+ region | total | pct
+--------+-------+-----
+ east   |   450 |  50
+ west   |   450 |  50
+(2 rows)
+```
+
+聚合负责把行折叠成组，窗口负责在组结果上保留每一行并增加列；两者组合时先决定“输出粒度是每组一行还是每行一行”。
+
+## 函数选型总表
+
+下表按用途归并全部聚合函数与窗口函数；括号内为别名或相关函数，签名和更多示例在对应函数参考页。
+
+### 基础数值
+
+| 函数 | 适用场景 |
+| --- | --- |
+| `count`、`count_star`、`count_if`（`countif`） | 统计行数与非空值；`count(*)` 统计全部行；`count_if` 统计布尔真值并忽略 NULL |
+| `sum`、`sum_no_overflow`、`fsum`、`kahan_sum`（`sumkahan`） | 数值求和；`sum_no_overflow` 避免溢出，`kahan_sum` 减少浮点累加误差 |
+| `avg`（`mean`）、`favg`、`decimal_average` | 数值平均值；`decimal_average` 保留 DECIMAL 精度 |
+| `min`、`max`、`product` | 最小值、最大值与分组乘积 |
+
+### 统计相关性
+
+| 函数 | 适用场景 |
+| --- | --- |
+| `median`、`quantile`、`quantile_cont`、`quantile_disc`、`mode`、`mad` | 中位数、通用/连续/离散分位、众数与中位数绝对偏差；`mad` 对日期返回 INTERVAL |
+| `stddev`、`stddev_samp`、`stddev_pop`、`variance`、`var_samp`、`var_pop`、`sem` | 样本/总体标准差与方差、均值标准误 |
+| `skewness`、`kurtosis`、`kurtosis_pop`、`entropy` | 偏度、峰度与类别分布熵 |
+| `histogram`、`histogram_exact`、`stats` | 频数分布 MAP（自动或指定分箱）、给定边界精确频数与 VARIANT 统计摘要 |
+| `corr`、`covar_pop`、`covar_samp`、`regr_count`、`regr_avgx`、`regr_avgy`、`regr_slope`、`regr_intercept`、`regr_r2`、`regr_sxx`、`regr_sxy`、`regr_syy` | 相关系数、协方差与线性回归统计量 |
+| `wavg`（`weighted_avg`）、`geomean`（`geometric_mean`） | 加权平均与正数几何平均 |
+
+### 列表近似统计
+
+| 函数 | 适用场景 |
+| --- | --- |
+| `array_agg`、`list`、`listagg`、`string_agg`（`group_concat`） | 收集数组/列表、连接字符串；大组注意内存 |
+| `first`、`last`、`arbitrary`、`any_value` | 按顺序取首尾值、取组内任意值；未排序时结果不保证确定 |
+| `arg_min`、`arg_min_null`、`arg_min_nulls_last`、`argmin`（`min_by`）；`arg_max`、`arg_max_null`、`arg_max_nulls_last`、`argmax`（`max_by`） | 取另一列最小/最大同行的值，支持 NULL 处理与排序时 NULL 置后 |
+| `bitstring_agg`、`variant_group_object` | 整数集合转位串；键值行合成 VARIANT 对象 |
+| `approx_count_distinct`、`approx_quantile`、`approx_top_k`、`reservoir_quantile` | 近似去重、近似分位、近似 Top-K 与蓄水池分位 |
+| `adjacent_duplicate_stats`、`index_continuity`、`lttb`、`sample_rate_stats`、`timestamp_axis_stats`、`timestamp_coverage`、`trajectory_smoothness` | 序列相邻重复、帧索引连续性、LTTB 降采样、样本率、时间轴与轨迹平滑统计 |
+
+### 聚合状态参考
+
+| 函数 | 适用场景 |
+| --- | --- |
+| `bool_and`、`bool_or`、`bit_and`、`bit_or`、`bit_xor` | 分组内布尔全部/任一为真，整数的按位与、或、异或 |
+| `to_aggregate_state`、`combine`、`combine_aggr`、`finalize`、`constant_or_null` | 聚合中间状态转换、合并、终结与 NULL 传播常量 |
+| `row_number`、`rank`、`rank_dense`（`dense_rank`）、`percent_rank`、`cume_dist`、`ntile` | 唯一行号、竞赛/密集排名、相对排名、累积分布与分桶 |
+| `lag`、`lead`、`first_value`、`last_value`、`nth_value`、`fill` | 前后行取值、窗口帧首尾/第 N 值、按 ORDER BY 线性插值；注意显式帧 |
+
+## 错误分支（实测）
+
+前面各节给出正常路径；这一节把聚合、窗口与分组子句的错误条件集中起来，每条 `-- ERROR:` 注释都是本实例实测的 SQLSTATE。前提与上面的示例相同：`analytics.public.sales` 已存在，六行数据齐备。`psql` 默认不中止脚本，报错后的语句照常执行，因此错误行连在同一个 `text` 块里。
+
+**子句位置与分组规则（`42804`）**
+
+聚合函数放进 `WHERE`、窗口函数放进 `WHERE` 或 `HAVING`、聚合函数嵌套、选择列里的非分组列、没有分组集时的 `GROUPING`、没有窗口函数的 `QUALIFY`，以及越界的 `ORDER BY` 位置，都返回 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+SELECT region FROM public.sales WHERE count(*) > 1;
+-- ERROR: 42804
+SELECT id, row_number() OVER (ORDER BY id) AS rn FROM public.sales WHERE row_number() OVER (ORDER BY id) = 1;
+-- ERROR: 42804
+SELECT region FROM public.sales GROUP BY region HAVING row_number() OVER (ORDER BY region) = 1;
+-- ERROR: 42804
+SELECT sum(avg(amount)) FROM public.sales GROUP BY region;
+-- ERROR: 42804
+SELECT region, product, sum(amount) FROM public.sales GROUP BY region;
+-- ERROR: 42804
+SELECT GROUPING(region) FROM public.sales;
+-- ERROR: 42804
+SELECT region, count(*) FROM public.sales GROUP BY region QUALIFY count(*) > 2 ORDER BY region;
+-- ERROR: 42804
+SELECT region, count(*) FROM public.sales GROUP BY region ORDER BY 5;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+```
+
+- `WHERE` 在分组前执行、`HAVING` 在分组后执行，但两者都不接受窗口函数；聚合条件移到 `HAVING`，窗口结果用 `QUALIFY` 或外层查询过滤。
+- 同一 `SELECT` 里聚合函数不能再套聚合函数；把内层聚合放进子查询，外层再聚合一次。
+- 选择列里不在聚合函数内的列必须出现在 `GROUP BY` 中；否则把它加进 `GROUP BY`，或用聚合函数包起来。
+- `GROUPING` 只适用于分组集；普通 `GROUP BY` 不接受它。
+- `QUALIFY` 要求选择列或 `QUALIFY` 子句中出现窗口函数；按聚合值过滤分组仍写在 `HAVING` 里。
+- `ORDER BY <位置>` 引用选择列；位置必须在 1 到输出列数之间。
+
+**函数查找与参数类型（`42883` 与 `42804`）**
+
+函数名不存在与参数类型不匹配都返回 `42883`；分位参数越出 `[-1, 1]` 与 `ntile` 分桶数非正属于输入错误（`42804` 与 `22P02`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT sum(product) FROM public.sales;
+-- ERROR: 42883
+SELECT total(amount) FROM public.sales;
+-- ERROR: 42883
+SELECT count(region, product) FROM public.sales;
+-- ERROR: 42883
+SELECT quantile_cont(product, 0.5) FROM public.sales;
+-- ERROR: 42883
+SELECT string_agg(region, 1) FROM public.sales;
+-- ERROR: 42804
+SELECT quantile_disc(amount, 2.0) FROM public.sales;
+-- ERROR: 22P02
+SELECT ntile(0) OVER (ORDER BY id) FROM public.sales;
+```
+
+```text
+SET
+ERROR:  42883
+ERROR:  42883
+ERROR:  42883
+ERROR:  42883
+ERROR:  42883
+ERROR:  42804
+ERROR:  22P02
+```
+
+- `sum`、`avg`、`quantile_cont` 与 `quantile_disc` 接受数值输入；传入 `product` 这样的文本列会报找不到匹配参数类型的函数，而不做隐式转换。文本列里存的是数字时先显式转换。
+- `count` 只接受一个表达式或 `*`；`count(region, product)` 与未注册的函数名 `total` 都报查找失败。
+- `string_agg` 的分隔符必须是文本值；传整数会报找不到匹配函数，而不做隐式转换。
+- 分位参数是 0 到 1 之间的概率（实现接受的范围是 `[-1, 1]`）；越界返回 `42804`，用户传入的分位值要在查询前校验。
+- `ntile` 的分桶数必须为正；零或负数返回 `22P02`，分桶数在客户端算好并先拒绝非正值。
+
+**窗口帧与排序（`42601`）**
+
+帧起点写在 `FOLLOWING`、终点写在 `PRECEDING` 时帧上下界方向相反，解析器报 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT id, sum(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) AS s FROM public.sales;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+- 帧边界必须从较早位置写到较晚位置：`UNBOUNDED PRECEDING` … `CURRENT ROW` … `UNBOUNDED FOLLOWING`；方向写反是语法错误，不是空结果。
+- `ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING` 是合法的，因为两端都是 `FOLLOWING`；只有起点在终点之后才被拒绝。
+- SQLSTATE 是稳定契约：按 `42804`、`42883`、`42601`、`22P02` 分支，不解析消息文本。
+
+## 性能误区
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 过滤分组结果用了 `WHERE` / 过滤原始行用了 `HAVING` | 聚合还没计算 / 分组已发生 | 用 `HAVING` / 用 `WHERE` 先缩行 |
+| `count(column)` 比 `count(*)` 少 | 该列有 NULL | 统计非空用 `count(column)`，统计行数用 `count(*)` |
+| 平均值为 450 而不是 150 | 空值或过滤条件误用 | 查 `WHERE` 与 `NULL` 处理 |
+| `mode` 结果不稳定 / `first`/`last` 结果每次不同 | 并列频率没有唯一定义 / 缺少 `ORDER BY` | 用频率排序加业务键或明确 Top-N / 补排序并加唯一列 |
+| 每组取一条出现重复 / `QUALIFY` 取 Top-N 不确定 | `row_number` 排序键并列 | 增加唯一列作为次序 |
+| `last_value` 只取到当前行 / `fill` 对首尾缺口没有补值 | 默认帧到当前行 / 只在两端之间插值 | 写 `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` / 业务上显式处理首尾缺失 |
+| 大组聚合内存高 | 列表/精确分位数/模式保留大量值 | 先过滤、用近似函数或分批处理 |
+| 窗口查询慢 | 分区和排序代价高，反复计算窗口 | 复用窗口定义、先过滤、评估排序索引 |
+
+上线前核对：
+
+- 过滤原始行用 `WHERE`，过滤分组用 `HAVING`，输出顺序用 `ORDER BY`；每个 `GROUP BY` 的非聚合列都在分组键中。
+- 依赖顺序的聚合与窗口都提供唯一排序键；帧敏感结果（`last_value`、`nth_value`、移动窗口）显式写帧。
+- 大基数场景优先 `approx_count_distinct`、`approx_quantile`，精确验收用精确函数；高基数组先估算结果行数与内存。
+- 窗口计算后用 `QUALIFY` 或外层 `WHERE` 过滤，避免无效计算；示例与上线数据不同时重新核对数值和并列情况。
+
+## 聚合窗口核对
+
+| 核对项 | 通过标准 |
+| --- | --- |
+| 分组键 | 所有非聚合列都在 GROUP BY 中 |
+| 过滤位置 | 原始行用 WHERE，分组用 HAVING |
+| 排序 | 结果用 ORDER BY 确定顺序 |
+| 窗口定义 | PARTITION BY 与 ORDER BY 完整 |
+| 排序唯一性 | 并列时补唯一列 |
+| 窗口帧 | 帧敏感值显式写帧 |
+| last_value | 帧包含全部所需行 |
+| nth_value | 帧范围与预期一致 |
+| fill | 首尾缺口业务上处理 |
+| 排名语义 | rank 与 dense_rank 区分 |
+| QUALIFY | 取 Top-N 有唯一排序键 |
+| NULL 处理 | count(列) 与 count(*) 区分 |
+| 均值核对 | WHERE 与 NULL 已确认 |
+| mode 稳定 | 并列时排序加业务键 |
+| 内存估算 | 大组列表与精确分位先评估 |
+| 近似函数 | 大基数使用近似并记录误差 |
+| 窗口复用 | 避免重复计算窗口 |
+| 排序索引 | 慢查询评估排序索引 |
+| 增量口径 | 移动窗口口径明确 |
+| 结果复现 | 固定数据与排序可复现 |
+
+| 演练或记录项 | 内容 |
+| --- | --- |
+| 示例数据 | 固定数据与行数 |
+| 聚合结果 | 分组键与聚合值 |
+| 窗口结果 | 分区、顺序与帧 |
+| 排序键 | 唯一排序列 |
+| 输入参数 | 分位值、Top-N 与阈值 |
+| NULL 口径 | 是否排除 NULL |
+| 近似误差 | 近似函数与精确值对比 |
+| 性能记录 | 扫描量、耗时与内存 |
+| 优化改动 | WHERE 下推、窗口复用或索引 |
+| 验收结论 | 数值与行为符合预期 |
+
+- 聚合与窗口示例使用 analytics 库的固定数据，修改数据后重新记录输出。
+- 高基数组优先近似函数，验收时用精确函数复核。
+- 窗口结果过滤在 QUALIFY 或外层 WHERE 完成。
+- 升级后重跑示例并对比分组、窗口与排序行为。
+- 错误按 SQLSTATE 记录，不解析消息文本。
+
+## 运行说明
+
+- 示例块在 analytics 库的 public schema 下执行。
+- 分组与窗口查询必须写 ORDER BY，才能得到确定顺序。
+- 依赖顺序的窗口值需要唯一排序键与显式帧。
+- 聚合结果过滤用 HAVING，原始行过滤用 WHERE。
+- 高基数组先估算行数与内存，必要时改用近似函数。
+- 修改示例数据后重新记录输出与并列结果。
+- 升级后对比函数签名、返回值与性能计划。
+
+## 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 聚合与窗口结果没有默认顺序 | 分组结果或并列排名的行顺序不稳定 | 在选择列上显式写 `ORDER BY` |
+| `ORDER BY <位置>` 按输出列计数 | 位置超出选择列返回 `42804` | 改写列名或修正位置 |
+| `count` 只接受一个参数 | `count(a, b)` 返回 `42883` | 只统计一个表达式，或用 `count(*)` 加条件 |
+| 同一 `SELECT` 内聚合函数不能嵌套 | `sum(avg(x))` 返回 `42804` | 先在子查询聚合，再在外层聚合 |
+| 窗口函数不能用于 `WHERE` 或 `HAVING` | 两者都返回 `42804` | 原始行用 `WHERE`、分组用 `HAVING`，窗口结果用 `QUALIFY` 或外层查询 |
+| `QUALIFY` 必须有窗口函数 | 只含聚合的 `QUALIFY` 返回 `42804` | 分组过滤留在 `HAVING`，或补一个窗口函数 |
+| 分位参数限定在 `[-1, 1]` | 越界值返回 `42804` | 查询前先校验用户传入的分位值 |
+| `ntile` 分桶数必须为正 | 零或负数返回 `22P02` | 分桶数在客户端算好并拒绝非正值 |
+| 帧边界必须按顺序 | 方向写反的帧返回 `42601` | 从较早边界写到较晚边界 |
+| 数值聚合不接受文本参数 | `sum(text)` 返回 `42883` | 聚合前显式转换列类型 |
+| 浮点累加有误差 | 大额求和与平均有小偏差 | 用 `kahan_sum` 或 decimal 类型，最后统一舍入 |
+| 近似函数以精确度换内存 | `approx_count_distinct`、`approx_quantile` 与精确值有差异 | 验收用精确函数，探索用近似函数 |
+| 精确函数保留分组状态 | `median`、`quantile_disc`、`mode` 与列表聚合占用分组内存 | 先过滤，改用近似函数，或按组批量处理 |
+| 没有语句超时设置 | 长聚合要由客户端取消 | 缩小扫描范围、提前过滤或分批 |
+| 统计信息可能过期 | 写入后 `EXPLAIN` 行数估计漂移 | 批量写入后运行 `ANALYZE TABLE` |
+
+## 相关
+
+- [聚合函数](/sql-language/functions-and-operators/aggregation/)
+- [窗口函数](/sql-language/functions-and-operators/window/)
+- [函数与运算符总览](/sql-language/functions-and-operators/)
+- [SQL 执行过程](/sql-language/how-sql-executes/)
+- [查询调优](/sql-language/query-tuning/)
+- [用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)
+- [建表、写入与查询](/tutorial/tables-and-queries/)
+- [传感器帧序列质量规则实测](/sql-language/guides/sensor-series-quality-rules/)：帧率、时间轴、帧索引与传感器时差的聚合函数实测与质量报告。

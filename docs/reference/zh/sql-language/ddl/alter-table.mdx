@@ -1,0 +1,741 @@
+---
+title: ALTER TABLE
+description: 交换表名、移动 schema、设置位置，以及改类型、增删列与改名的标准 ALTER TABLE 行为。
+sidebar:
+  order: 90
+---
+
+import Diagram from '@components/Diagram.astro';
+
+Hyleon 在 `ALTER TABLE` 上提供自有分支：`SWAP WITH`、`SET SCHEMA`、`SET LOCATION`，以及 `ADD PARTITION` 与 `ENABLE MEM_WAL`；改名、增删改列等其余写法按标准 `ALTER TABLE` 执行（实测支持 `ADD/DROP/ALTER COLUMN`、`RENAME COLUMN`、`RENAME TO`）。语句返回命令标签或 `ok` 结果集，不返回数据行。
+
+<Diagram
+src="/diagrams/alter-table.svg"
+darkSrc="/diagrams/alter-table-dark.svg"
+alt="ALTER TABLE syntax diagram"
+/>
+
+## 语法
+
+```text
+alter_table = "ALTER" , "TABLE" , qualified_name_1_3
+            , ( "SWAP" , "WITH" , qualified_name_1_3
+              | "SET" , "LOCATION" , string
+              | "SET" , "SCHEMA" , qualified_name_1_2 ) ;
+```
+
+- `ALTER TABLE <table> SWAP WITH <table>`：交换两个名字指向的对象，不复制数据。
+- `ALTER TABLE <table> SET SCHEMA <schema 或 catalog.schema>`：把表行移到另一个 schema，可以跨 catalog。
+- `ALTER TABLE <table> SET LOCATION '<uri>'`：能解析，但执行阶段固定报 0A000。
+
+## 参数
+
+| 参数 | 取值 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `<table>` | 1–3 段限定名 | 要改的表。 | 解析失败时报语法错误。 |
+| `SWAP WITH <table>` | 1–3 段限定名 | 另一个要交换的表。 | 两个名字不在同一个 catalog 时报错。 |
+| `SET SCHEMA <schema>` | 1 段（当前 catalog）或 2 段（`catalog.schema`） | 目标 schema。 | 目标不是 schema 名时报解析错误。 |
+| `SET LOCATION '<uri>'` | 单引号字符串 | 只做解析，不执行移动。 | 执行阶段固定报 0A000。 |
+
+## 描述
+
+自有分支的语义：
+
+- `SWAP WITH` 在名字层交换：两行的 id 与 location 都不动，交换的是名字指向哪一个对象，没有数据复制。两个名字都必须是同一个 catalog 里已注册的表。
+- `SET SCHEMA` 改表行的 catalog/schema，location 不跟随移动，仍是建表时记录的绝对路径。目标 schema 可以在另一个 catalog 里。
+- `SET LOCATION` 语法可解析，但执行阶段固定报 0A000：表的位置是建数据集时定下的，移动数据集要做「复制 + 切换行」，当前版本不提供。
+
+被 Hyleon 抢先拒绝的写法：
+
+| 42601 | Hyleon 抢先拒绝 `RESET`。 | 不写 `RESET`；需要改统计保留策略时查当前版本的设置。 |
+| 42601 | Hyleon 抢先拒绝 `SET (...)`。 | 不写 `SET (...)`。 |
+
+这两种写法优先于标准 `ALTER TABLE`。`ADD/DROP/ALTER COLUMN`、`RENAME COLUMN`、`RENAME TO` 等不在自有分支里，按标准 `ALTER TABLE` 执行；下面给出实测输出与边界。
+
+标准 `ALTER TABLE` 形态（`ADD/DROP/ALTER COLUMN`、`RENAME COLUMN`、`RENAME TO`）在显式事务里执行并随事务提交或回滚；Hyleon 自有分支（`SWAP WITH`、`SET SCHEMA`、`ADD PARTITION`、`ENABLE MEM_WAL`）在事务内返回 `0A000`，`SET LOCATION` 固定报 `0A000`。只读 catalog 上的写入会被拒绝（`25006`）。
+
+## 常见场景
+
+### 1. 把表移到另一个 schema
+
+同 catalog 内移动表只改元数据存储行，数据集位置不变：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+DROP SCHEMA IF EXISTS analytics.staging;
+PURGE SCHEMA IF EXISTS analytics.staging;
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b');
+CREATE SCHEMA analytics.staging;
+ALTER TABLE analytics.public.events SET SCHEMA analytics.staging;
+SELECT schema_name, object_name, location FROM pg_catalog.pg_relations
+WHERE object_type = 'table' AND object_name = 'events' ORDER BY schema_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE SCHEMA
+ ok
+----
+(0 rows)
+
+ schema_name | object_name |                 location
+-------------+-------------+-------------------------------------------
+ staging     | events      | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+移动后 schema 变为 `staging`，`location` 仍是建表时的路径。
+
+### 2. 把表移到另一个 catalog 的 schema
+
+`SET SCHEMA` 的两段写法可以指定另一个 catalog；表行移到目标库的 schema，数据位置不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_move;
+PURGE DATABASE IF EXISTS analytics_move;
+DROP DATABASE IF EXISTS analytics_archive;
+PURGE DATABASE IF EXISTS analytics_archive;
+CREATE DATABASE analytics_move LOCATION '/tmp/hyleon-example/db-move';
+CREATE DATABASE analytics_archive LOCATION '/tmp/hyleon-example/db-archive';
+CREATE TABLE analytics_move.public.events (id BIGINT);
+INSERT INTO analytics_move.public.events VALUES (7);
+ALTER TABLE analytics_move.public.events SET SCHEMA analytics_archive.public;
+SELECT schema_name, object_name FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics_archive' AND object_type = 'table' ORDER BY object_name;
+SELECT id FROM analytics_archive.public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+ schema_name | object_name
+-------------+-------------
+ public      | events
+(1 row)
+
+ id
+----
+  7
+(1 row)
+```
+
+移动后表出现在 `analytics_archive.public`，数据仍可读回（`id = 7`）。
+
+### 3. 交换两张表的名字
+
+`SWAP WITH` 用来做名字级回滚，不复制数据。下面建两张表并交换名字，再查询两张表的数据：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_shadow;
+PURGE TABLE IF EXISTS public.events_shadow;
+DROP TABLE IF EXISTS public.events_swap_a;
+PURGE TABLE IF EXISTS public.events_swap_a;
+CREATE TABLE public.events_swap_a (id BIGINT, label VARCHAR);
+INSERT INTO public.events_swap_a VALUES (1, 'live');
+CREATE TABLE public.events_shadow AS SELECT 2::BIGINT AS id, 'shadow' AS label;
+ALTER TABLE public.events_swap_a SWAP WITH public.events_shadow;
+SELECT 'events_swap_a' AS name, id, label FROM public.events_swap_a
+UNION ALL SELECT 'events_shadow' AS name, id, label FROM public.events_shadow
+ORDER BY name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SELECT 1
+ ok
+----
+(0 rows)
+
+     name      | id | label
+---------------+----+--------
+ events_shadow |  1 | live
+ events_swap_a |  2 | shadow
+(2 rows)
+```
+
+交换只改名字指向：`events_swap_a` 现在指向原 `events_shadow` 的数据，反之亦然；两行的 id 与 location 不变。
+
+### 4. 错误分支（实测）
+
+`SWAP WITH` 目标不存在返回 `42P01`；跨 catalog 交换返回 `0A000`；`SET LOCATION` 返回 `0A000`；`RESET` 与 `SET (...)` 被显式拒绝并返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+ALTER TABLE analytics.public.events_swap_a SWAP WITH analytics.public.missing;
+-- ERROR: 0A000
+ALTER TABLE analytics.public.events_swap_a SET LOCATION '/tmp/hyleon-example/analytics/events-v2.lance';
+-- ERROR: 42601
+ALTER TABLE analytics.public.events_swap_a RESET (statistics_retention);
+-- ERROR: 42601
+ALTER TABLE analytics.public.events_swap_a SET (statistics_retention = 30);
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  0A000
+ERROR:  42601
+ERROR:  42601
+```
+
+要换位置，先在目标位置建表，或用 `CREATE TABLE ... LOCATION` 登记已经在那里的数据集；跨 catalog 交换需先把两张表放到同一 catalog。
+
+### 5. 只读数据库拒绝移动
+
+只读副本不写 catalog；对只读副本里的表执行 `SET SCHEMA` 返回 `25006`，查询仍然可读：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_ro2;
+PURGE DATABASE IF EXISTS analytics_ro2;
+DROP DATABASE IF EXISTS analytics_src2;
+PURGE DATABASE IF EXISTS analytics_src2;
+CREATE DATABASE analytics_src2 LOCATION '/tmp/hyleon-example/db-src2';
+CREATE TABLE analytics_src2.public.events (id BIGINT);
+INSERT INTO analytics_src2.public.events VALUES (1);
+CREATE DATABASE analytics_ro2 LOCATION '/tmp/hyleon-example/db-src2' WITH (READ_ONLY = true);
+-- ERROR: 25006
+ALTER TABLE analytics_ro2.public.events SET SCHEMA public;
+SELECT id FROM analytics_ro2.public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+ERROR:  25006
+ id
+----
+  1
+(1 row)
+```
+
+### 6. 更名加列
+
+不在自有分支里的 `ALTER TABLE` 按标准语法执行，例如 `ADD COLUMN`、`RENAME TO`；下面的标准分支小节给出实测输出，改名只改名字，location 与 id 不变。
+
+### 7. 启用 MemWAL（实测）
+
+`ALTER TABLE <table> ENABLE MEM_WAL` 把表的数据集接到缓冲写入（MemWAL）：之后的写入先落在缓冲里，由读取或 `OPTIMIZE` 合并进数据版本。对已经启用的表重复执行是幂等的，返回 `ok` 结果集；数据与版本不变：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.wal_demo;
+PURGE TABLE IF EXISTS public.wal_demo;
+CREATE TABLE public.wal_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.wal_demo VALUES (1, 'a'), (2, 'b');
+ALTER TABLE public.wal_demo ENABLE MEM_WAL;
+ALTER TABLE public.wal_demo ENABLE MEM_WAL;
+SELECT id, label FROM public.wal_demo ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+- 第一次 `ENABLE MEM_WAL` 把数据集切到缓冲写入模式，第二次对同一张表再执行直接返回 `ok`，不报错。
+- 新表创建时默认已启用缓冲写入，所以这里的创建表与 `ENABLE MEM_WAL` 都不改变查询结果；这个分支主要用于把历史数据集（例如用 `COPY ... (FORMAT lance)` 导出后 `CREATE TABLE ... LOCATION` 登记的表）迁移到缓冲写入。
+- 带主键的表启用时会先检查主键列没有重复值；有重复时拒绝执行，先清理重复行再启用。
+- 分区表、远端命名空间表与只读 catalog 不支持这个分支，分别返回 `0A000`、`0A000` 与 `25006`；表不存在返回 `42P01`。
+- 必须在自动提交下执行；显式事务内返回 `0A000`。
+
+### 8. 添加分区叶（实测）
+
+`ALTER TABLE <table> ADD PARTITION <name> VALUES FROM (<lower>) TO (<upper>)` 在用 `PARTITIONED BY` 建好的分区表上登记一个整数区间，并创建对应分区叶数据集；语句返回 `ok` 结果集。下例建一张分区表、加一个分区叶，再用 `EXPLAIN` 看计划里的分区字段：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.part_demo;
+PURGE TABLE IF EXISTS public.part_demo;
+CREATE TABLE public.part_demo (event_id BIGINT, payload VARCHAR) PARTITIONED BY (event_id);
+ALTER TABLE public.part_demo ADD PARTITION p_0_100 VALUES FROM (0) TO (100);
+EXPLAIN SELECT event_id FROM public.part_demo WHERE event_id = 50;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ ok
+----
+(0 rows)
+
+  explain_key  |                                                                           explain_value
+---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=p_0_100, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=1, Partition Pruned=0, Filters=(event_id = 50), rows=0+
+               |
+(1 row)
+```
+
+- 区间名是标识符，区间写成 `FROM (<lower>) TO (<upper>)`，`lower` 必须小于 `upper`，且不能与已有分区重叠；同名分区重复添加返回 `58030`。
+- 分区叶是空数据集，位于表数据集目录的 `__partitions/<区间名>` 下；分区叶存在后表上的读取改为读分区叶，写入仍落表数据集，写入的行在表上查不到。
+- 当前版本没有 `DROP PARTITION` 语句，写它报 `42601`；`SORTED BY` 在 `CREATE TABLE` 上报 `42P01`。
+- 分区键约束、读写边界、清理与 `WITH` 选项的完整体验见[分区表与分区叶完整指南](/sql-language/guides/partitioned-tables/)。
+
+## 标准 ALTER TABLE 分支（实测）
+
+Hyleon 自有分支之外，其余写法按标准 `ALTER TABLE` 执行。以下示例在同一实例上顺序执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；先建库并切库：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+准备演示表并新增列 `extra`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE TABLE public.alter_demo (id BIGINT, note VARCHAR);
+INSERT INTO public.alter_demo VALUES (1, 'a'), (2, 'b');
+ALTER TABLE public.alter_demo ADD COLUMN extra INTEGER;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+```
+
+修改列类型 `note` 为 `TEXT`：
+
+```sql
+ALTER TABLE public.alter_demo ALTER COLUMN note TYPE TEXT;
+```
+
+```text
+ALTER TABLE
+```
+
+重命名列 `note` 为 `label`：
+
+```sql
+ALTER TABLE public.alter_demo RENAME COLUMN note TO label;
+```
+
+```text
+ALTER TABLE
+```
+
+删除列 `extra`：
+
+```sql
+ALTER TABLE public.alter_demo DROP COLUMN extra;
+```
+
+```text
+ALTER TABLE
+```
+
+重命名表为 `alter_demo_renamed`：
+
+```sql
+ALTER TABLE public.alter_demo RENAME TO alter_demo_renamed;
+```
+
+```text
+ALTER TABLE
+```
+
+查看最终结构并读回数据：
+
+```sql
+DESCRIBE public.alter_demo_renamed;
+SELECT id, label FROM public.alter_demo_renamed ORDER BY id;
+```
+
+```text
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ label       | VARCHAR     | YES  |     |         |
+(2 rows)
+
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+| 标准写法 | 实测输出 | 说明 |
+| --- | --- | --- |
+| `ADD COLUMN extra INTEGER` | `ALTER TABLE` | 新列加入表结构 |
+| `ALTER COLUMN note TYPE TEXT` | `ALTER TABLE` | 改列类型；显示类型归一化为 VARCHAR |
+| `RENAME COLUMN note TO label` | `ALTER TABLE` | 列名变更，数据保留 |
+| `DROP COLUMN extra` | `ALTER TABLE` | 列移除 |
+| `RENAME TO alter_demo_renamed` | `ALTER TABLE` | 表名变更，数据保留 |
+| `DESCRIBE` | 列名清单 | 查看改名与类型变更结果 |
+| 显式事务内执行标准 `ALTER TABLE` | `ALTER TABLE` | 结构改动随事务回滚 |
+| `SET LOCATION` | `0A000` | 当前版本不移动数据集 |
+
+显式事务内执行 `ALTER TABLE` 后回滚的实测输出：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+ALTER TABLE public.alter_demo_renamed ADD COLUMN tx_col INTEGER;
+ROLLBACK;
+SELECT count(*) AS tx_col_present
+FROM information_schema.columns
+WHERE table_name = 'alter_demo_renamed' AND column_name = 'tx_col';
+```
+
+```text
+SET
+BEGIN
+ALTER TABLE
+ROLLBACK
+ tx_col_present
+----------------
+              0
+(1 row)
+```
+
+- `ALTER TABLE` 返回命令标签 `ALTER TABLE`；`ROLLBACK` 后新列不存在，`tx_col_present` 为 0。不写 `ROLLBACK` 时，新列在 `COMMIT` 后保留。
+
+`SET LOCATION` 仍固定报 `0A000`：
+
+```sql
+CREATE OR REPLACE TABLE public.loc_probe (id BIGINT);
+-- ERROR: 0A000
+ALTER TABLE public.loc_probe SET LOCATION '/tmp/hyleon-example/loc-moved';
+```
+
+```text
+CREATE TABLE
+ERROR:  0A000
+```
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `42P01` | 交换目标不存在或表名不存在 | 确认两个表都在同一 catalog 且已注册；查 `pg_relations` |
+| `0A000` | 两个名字不在同一 catalog 时交换；`SET LOCATION` 当前不支持 | 同 catalog 交换；改在目标位置建表或 `CREATE TABLE ... LOCATION` 登记已有数据集 |
+| `42601` | Hyleon 抢先拒绝 `RESET` 或 `SET (...)`；语句语法错误 | 不写 `RESET` 或 `SET (...)`，查当前版本设置；对照语法与标准写法 |
+| `25006` | 对只读副本/只读 catalog 的表做状态转换或写入 | 只在拥有位置的读写数据库上执行 |
+| `ALTER COLUMN ... TYPE` 失败 | 类型转换不可用或变长数组长度不一致 | 先确认可转换与数据长度，再在自动提交下执行 |
+| `DROP COLUMN` 后读不到列 | 列已移除 | 确认依赖查询并先备份或重建 |
+| 列类型改后 system catalog 显示不同 | 声明类型与 system catalog 显示映射不同 | 用 `DESCRIBE` 与 `information_schema.columns` 对照 |
+| 表名或列名不存在 | 前一步改名或重命名；旧名仍在使用 | 用新名字更新查询与迁移脚本 |
+| `42703` / `42P07` / `58030` | 列不存在或改名后旧名 / 目标表名已存在 / 新增列名重复（实测返回 `58030`，不是 `42701`） | 更新查询列名 / 换名或先清理旧对象 / 换列名 |
+| `42804` / `22023` | 列类型转换不兼容 / 类型参数非法 | 改为可转换类型或重建表 / 核对类型与精度 |
+| `58030` | 改列类型或重写数据时 IO 失败 | 查存储与权限 |
+| `ALTER TABLE RESET` / `ALTER TABLE SET (...)` | 被显式拒绝 | 改用当前支持的设置、改写配置 |
+| 表名交换失败 / 数据读回不一致 | 两表不在同一 catalog 或目标缺失 / 改名、改类型后查询未更新 | 核对命名与注册状态 / 更新 SQL 与客户端映射 |
+
+## 参数核对
+
+| 参数或操作 | 核对项 | 常见问题 |
+| --- | --- | --- |
+| 目标表名 | 1–3 段限定名 | 拼错或旧名 |
+| ADD COLUMN / DROP COLUMN | 列名与类型 / 依赖查询与数据备份 | 列名重复 / 误删列 |
+| ALTER COLUMN TYPE | 类型是否可转换 | 数据不兼容 |
+| RENAME COLUMN / RENAME TO | 新列名唯一 / 新表名唯一 | 与已有列重名 / 目标已存在 |
+| SWAP WITH | 两表同 catalog 且都注册 | 跨 catalog 报错 |
+| SET SCHEMA | 目标 schema 存在或可建 | schema 不存在 |
+| SET LOCATION | 当前版本固定 `0A000` | 以为能移动数据 |
+| 事务模式 / 只读 catalog | 标准 `ALTER TABLE` 随事务回滚；自有分支在事务内 `0A000` / 不执行写操作 | 误以为回滚已清理 / 被拒绝 |
+| 类型显示 / 数据保留 | DESCRIBE 与 catalog 对照 / 改名后读回校验 | 误判类型 / 依赖旧名称 |
+| 迁移脚本 | 同步改名与改类型 | 旧脚本失败 |
+
+- 标准 `ALTER TABLE` 形态（加列、改列、重命名）随事务提交或回滚：在事务里执行可以回滚整批变更；需要保留变更时 `COMMIT`。自有分支（`SWAP WITH`、`SET SCHEMA`、`ADD PARTITION`、`ENABLE MEM_WAL`）在自动提交下执行，事务内返回 `0A000`。
+- 只读 catalog 拒绝 `SET SCHEMA` 与标准写操作；`SET LOCATION` 固定 `0A000`，要换位置先建表或复制 + 切换。
+- `RESET` 与 `SET (...)` 被显式拒绝，不要加入迁移脚本；`SWAP WITH` 需要两个表在同一 catalog 且都注册。
+- `SET SCHEMA` 不移动数据位置，location 保持建表时路径；改列类型会重写数据，先备份或确认可重跑。
+- 变长数组改定长要求现有值长度一致；改名后更新 SQL、视图、索引与客户端映射。
+- 改列类型后核对 `DESCRIBE` 与 `information_schema.columns`；执行前后检查 `pg_relations` 状态与依赖对象。
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| ALTER TABLE 只支持这几个分支吗 | 自有分支是 SWAP WITH、SET SCHEMA、SET LOCATION、ADD PARTITION 与 ENABLE MEM_WAL；其余按标准 ALTER TABLE 执行，实测支持 ADD/DROP/ALTER COLUMN 与 RENAME |
+| 能改列类型吗 / 能加列和删列吗 | 能，`ALTER COLUMN ... TYPE`；变长数组改定长要求长度一致 / 能，`ADD COLUMN` 与 `DROP COLUMN` 均实测返回 ALTER TABLE |
+| 能重命名列和表吗 / 改列类型后数据还在吗 | 能，`RENAME COLUMN` 与 `RENAME TO` 均实测可用 / 在，读回校验通过 |
+| 事务内能执行吗 / 能移动表位置吗 | 标准 `ALTER TABLE`（加列、改列、重命名）能随事务提交或回滚；自有分支（`SWAP WITH`、`SET SCHEMA`、`ADD PARTITION`、`ENABLE MEM_WAL`）在事务内返回 `0A000` / `SET LOCATION` 固定报 `0A000`，用建表或登记替代 |
+| SET SCHEMA 会移动数据吗 / SWAP WITH 会复制数据吗 | 不会，只改元数据存储行，location 不变 / 不会，只交换名字指向 |
+| 只读 catalog 能改表吗 / RESET 能改统计设置吗 | 不能，写入被拒 / 被显式拒绝 |
+| 改列名后旧查询还能用吗 / 改类型影响索引吗 | 不能，需要更新查询与脚本 / 涉及数据的结构变更，完成后重新核对索引与查询 |
+| 失败后怎么处理 | 按 SQLSTATE 定位；事务内先回滚，自动提交下重试 |
+
+| 任务 | 语句组合 | 核对 |
+| --- | --- | --- |
+| 加列后核对结构 | ADD COLUMN → DESCRIBE | 新列出现 |
+| 改列类型后读回 | ALTER COLUMN TYPE → SELECT | 值可读回 |
+| 改列名 / 重命名表 | RENAME COLUMN → 查询新列名 / RENAME TO → 查询新表名 | 旧查询更新 / 视图与脚本更新 |
+| 删除无用列 | 备份 → DROP COLUMN → 查询 | 依赖对象已处理 |
+| 跨 schema 移动 | SET SCHEMA → 查 pg_relations | location 不变 |
+| 交换两张表 | SWAP WITH → 查询两表 | 同 catalog 且已注册 |
+| 事务内改结构 | BEGIN → ALTER TABLE ADD COLUMN → COMMIT 或 ROLLBACK | 提交生效，回滚不生效 |
+| 事务内执行 / 设置位置 | BEGIN → ALTER TABLE ADD COLUMN → ROLLBACK / SET LOCATION | 回滚后列不存在 / 预期 `0A000`，改用建表或登记 |
+| 只读表操作 / 清理旧表 | 对只读 catalog 执行 / DROP TABLE 或 DROP VIEW | 预期拒绝，改可写实例 / 视图用 DROP VIEW |
+
+## 迁移记录
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 变更对象 | catalog、schema、表名、列名 |
+| 变更类型 | 加列、删列、改类型、改名、移动或交换 |
+| 执行模式 | 自动提交或事务（应为自动提交） |
+| 语句与输出 | 实际执行的 `ALTER TABLE`；命令标签或 SQLSTATE |
+| 数据与类型校验 | 行数与抽样读回；`DESCRIBE` 与 `information_schema` 对照 |
+| 依赖更新 | SQL、视图、索引、客户端映射 |
+| 回退方案 | 旧结构备份或重建步骤 |
+| 时间与版本 | 执行时间、版本与页脚 commit |
+
+- 视图删除用 `DROP VIEW`；`DROP TABLE` 遇到视图报 `42P01`；重命名表或列前先查依赖视图、查询与索引定义。
+- 改列类型后重新核对依赖视图与检索函数；加列后确认默认值与 NULL 语义是否符合应用预期。
+- 删列前确认没有查询、视图或导出脚本引用；交换表名后核对两个名字各自指向的数据。
+- 只读 catalog 上的对象只读共享，不改结构；改结构后重跑关键查询与 `EXPLAIN`。
+
+| 目的 | 命令 |
+| --- | --- |
+| 查看列定义 | `DESCRIBE public.alter_demo_renamed;` |
+| 查 system catalog 类型 | `information_schema.columns` |
+| 查对象位置与状态 | `pg_catalog.pg_relations` |
+| 查数据读回 / 索引 | `SELECT ... ORDER BY` / `SHOW INDEXES FROM ...` |
+| 查当前 catalog / 版本 | `SELECT current_database();` / `SELECT version();` |
+| 验证事务内回滚 | BEGIN → ALTER TABLE → ROLLBACK → 期望列不存在 |
+| 验证只读拒绝 | 在只读 catalog 执行写语句 |
+| 检查依赖 | 查视图与索引定义 |
+
+## ALTER TABLE 演练
+
+| 演练步骤 | 操作 | 通过标准 |
+| --- | --- | --- |
+| 1 确认当前库 | SELECT current_database() | 上下文正确 |
+| 2 准备示例表 | CREATE OR REPLACE TABLE | 表创建成功 |
+| 3 查看结构 | DESCRIBE 表 | 列定义完整 |
+| 4 加列 | ALTER TABLE ADD COLUMN | 返回 ALTER TABLE |
+| 5 核对加列 | DESCRIBE 表 | 新列出现 |
+| 6 改列类型 | ALTER COLUMN TYPE | 返回 ALTER TABLE |
+| 7 读回数据 | SELECT 带 ORDER BY | 值符合预期 |
+| 8 对照 catalog | information_schema.columns | 类型映射正确 |
+| 9 改列名 | RENAME COLUMN | 返回 ALTER TABLE |
+| 10 查询新列名 | SELECT 新列名 | 旧列名报错 |
+| 11 重命名表 | RENAME TO | 返回 ALTER TABLE |
+| 12 查询新表名 | SELECT 新表名 | 旧表名报错 |
+| 13 删列前备份 | 导出或建副本 | 可恢复 |
+| 14 删除列 | DROP COLUMN | 返回 ALTER TABLE |
+| 15 核对删除 | DESCRIBE 表 | 列已移除 |
+| 16 跨 schema 移动 | SET SCHEMA | 返回 ALTER TABLE |
+| 17 核对位置 | pg_relations.location | 位置不变 |
+| 18 交换表名 | SWAP WITH | 返回 ALTER TABLE |
+| 19 核对两表 | 分别查询两表 | 数据对应正确 |
+| 20 事务内尝试 | BEGIN 后 ALTER → ROLLBACK | 回滚后结构不变 |
+| 21 事务恢复 | ROLLBACK 后重查 | 会话正常 |
+| 22 只读尝试 | 只读 catalog 执行 | 返回 25006 |
+| 23 SET LOCATION 尝试 | 执行 SET LOCATION | 返回 0A000 |
+| 24 RESET 尝试 | 执行 RESET | 返回 42601 |
+| 25 SET 选项尝试 | 执行 SET (...) | 返回 42601 |
+| 26 类型冲突检查 | 不兼容类型转换 | 按 SQLSTATE 处理 |
+| 27 变长改定长 | 长度一致数据 | 转换成功 |
+| 28 检查依赖 | 视图与索引定义 | 清单完整 |
+| 29 清理示例 | 删除示例表 | 环境恢复 |
+| 30 记录变更 | 记录语句、输出与版本 | 字段完整 |
+
+| 变更方案核对 | 要求 | 风险 |
+| --- | --- | --- |
+| 目标表名 | 限定名准确 | 拼错或旧名 |
+| 加列 | 列名唯一与类型明确 | 重名（实测返回 58030） |
+| 删列 | 无依赖查询 | 误删数据 |
+| 改类型 | 可转换且长度一致 | 数据重写失败 |
+| 改列名 | 同步查询与脚本 | 42703 旧列名 |
+| 重命名表 | 同步视图与脚本 | 42P01 旧表名 |
+| 跨 schema | 目标 schema 存在 | schema 不存在 |
+| SET LOCATION | 当前固定 0A000 | 误以为移动数据 |
+| SWAP WITH | 同 catalog 且注册 | 跨 catalog 报错 |
+| SET SCHEMA | 不移动数据位置 | 误判 location |
+| 事务模式 | 随事务提交或回滚 | 回滚后结构不变 |
+| 只读 catalog | 只做查询 | 25006 |
+| RESET | 不使用 | 42601 |
+| SET 选项 | 不使用 | 42601 |
+| 类型显示 | DESCRIBE 与 catalog 对照 | 误判类型 |
+| 数据校验 | 行数与抽样读回 | 数据不一致 |
+| 索引影响 | 结构变更后复核 | 索引失效 |
+| 视图依赖 | 改名与改类型前检查 | 依赖失效 |
+| 客户端映射 | 类型与数组映射核对 | 解码错误 |
+| 备份 | 变更前可恢复 | 不可回退 |
+| 迁移脚本 | 同步新旧名称 | 旧脚本失败 |
+| 回退方案 | 有可执行步骤 | 无法恢复 |
+| 并发变更 | 避免同时 DDL | 对象锁冲突 |
+| 权限 | 运行账号有写权限 | 权限不足 |
+| 磁盘空间 | 重写数据有空间 | IO 失败 |
+| 日志记录 | 语句与 SQLSTATE 已记录 | 无法复盘 |
+| 版本记录 | 服务端版本与页脚 | 无法复现 |
+| 升级回归 | 重跑查询与 EXPLAIN | 行为变化 |
+| 清理 | 示例对象已删 | 残留对象 |
+| 通知 | 使用方知悉变更 | 调用方失败 |
+
+- 演练使用示例表与固定数据，结束后清理示例对象。
+- 改列类型会重写数据，先备份或确认可重跑。
+- 改名、改类型后同步查询、视图、索引与客户端映射。
+- 表结构变更随事务提交或回滚；只读 catalog 写入返回 25006。
+- 错误按 SQLSTATE 记录，不解析消息文本。
+- 升级后重跑结构查询与关键 EXPLAIN。
+
+## 相关
+
+- [CREATE TABLE ... LOCATION](/sql-language/ddl/create-table-location/)
+- [RESTORE](/sql-language/ddl/restore/)
+- [表结构与类型选择](/sql-language/guides/schema-and-types/)
+- [表结构演进与列变更完整指南](/sql-language/guides/schema-evolution/)
+- [错误码](/appendixes/errors/)

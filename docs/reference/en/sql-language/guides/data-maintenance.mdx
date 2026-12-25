@@ -1,0 +1,407 @@
+---
+title: Data maintenance operations guide
+description: Measure space and index coverage, compact with OPTIMIZE, reclaim with VACUUM, refresh statistics with ANALYZE TABLE, and verify the result, all with measured psql output and error branches.
+sidebar:
+  order: 24
+---
+
+## Scope
+
+This page treats data maintenance as one repeatable operation: record a baseline of space, fragments and index coverage, compact fragments and materialise deletions with `OPTIMIZE`, reclaim old versions with `VACUUM`, refresh the statistics summary with `ANALYZE TABLE`, and prove the result with the same queries. Each section states what to look at before and after the statements. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; byte counts, `MetricsJSON`, dataset versions and fragment ids vary with data, instance and execution history, so compare before and after on the same instance and never across environments.
+
+- Statement syntax and parameters: [OPTIMIZE](/en/sql-language/other-statements/optimize/), [VACUUM](/en/sql-language/other-statements/vacuum/), [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/), [CREATE INDEX](/en/sql-language/ddl/create-index/) and [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/).
+- Index options, coverage mechanics and replacement rebuilds: [Indexes complete guide](/en/sql-language/guides/indexes/).
+- Operational context and window order: [Space and reclamation operations](/en/tutorial/admin-space-and-maintenance/), [Monitoring](/en/administration/monitoring/) and [Storage and lifecycle](/en/administration/storage-and-lifecycle/).
+
+## What maintenance covers
+
+| Statement | What it changes | What it returns | What it does not do |
+| --- | --- | --- | --- |
+| `OPTIMIZE` | Merges small fragments, materialises buffered writes and deletions, rewrites data files, maintains indexes inline | `Operation` / `Target` / `MetricsJSON` with a `fragment_compaction` stage | Does not reclaim old version files |
+| `VACUUM` | Removes old versions and unreferenced files outside the retention set | `Operation` / `Target` / `MetricsJSON` with `bytes_removed` and `old_versions` | Does not merge fragments or rewrite data |
+| `ANALYZE TABLE` | Writes one summary row (`row_count`, `fragment_count`, `disk_bytes`, `snapshot_id`) | Seven-column summary row | Does not collect column statistics (`pg_stats` stays empty) |
+| `CREATE INDEX` with `mode = 'append'`, `'merge'` or `'retrain'` | Index segments and coverage | `Mode` / `Target` / `MetricsJSON` | Does not compact table data |
+
+The first three (`OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`) are lifecycle-maintenance statements: they need autocommit and return `0A000` inside an explicit transaction; `CREATE INDEX` maintenance modes can run inside a transaction but take effect immediately and are not rolled back. A read-only catalog returns `25006`. There is no background maintenance; files and fragments change only when these statements run.
+
+## Baseline: space, fragments and coverage
+
+Create a small table with a fixed-length vector column, insert data in two writes, add an `IVF_FLAT` index and then delete one row. Record what the space functions, the fragment list and the index coverage report say before any maintenance runs:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, embedding FLOAT[4]);
+INSERT INTO public.events VALUES (1, 'alpha', [1, 0, 0, 0]), (2, 'beta', [0, 1, 0, 0]);
+INSERT INTO public.events VALUES (3, 'gamma', [0.9, 0.1, 0, 0]);
+CREATE INDEX events_idx ON public.events USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+DELETE FROM public.events WHERE id = 2;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+Read the three space functions, the fragment list and the index coverage in one pass:
+
+```sql
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       2308 |       80428 |              2333
+(1 row)
+
+                  fragments_json
+---------------------------------------------------
+ [{"fragment_id":0,"num_rows":2,"disk_bytes":956}]
+(1 row)
+
+ index_name | dataset_version | covered_fragments | uncovered_fragments | rows_indexed
+------------+-----------------+-------------------+---------------------+--------------
+ events_idx |               5 | {0}               | {}                  |            2
+(1 row)
+```
+
+- `pg_relation_size` counts the bytes referenced by the current version, `pg_total_relation_size` adds old versions, index files and deletion files, and `pg_reclaimable_bytes` is what the next `VACUUM` can remove. The gap between `total_bytes` and `live_bytes` is the old-version footprint that only `VACUUM` clears.
+- The delete removed the row in place: the fragment list still shows one fragment with `num_rows` 2, and the index covers `{0}` with `rows_indexed` 2.
+- The recent writes still sit in the buffered write log until `OPTIMIZE` flushes them, so a write does not by itself add a fragment to `fragments_json`; `OPTIMIZE` is what turns buffered writes into fragments.
+- Assert the baseline: `reclaimable_bytes > 0` means old versions exist; a non-empty `uncovered_fragments` means the index is behind the data.
+
+## Compaction with OPTIMIZE
+
+`OPTIMIZE TABLE` flushes buffered writes, merges fragments, materialises deletions and, by default, maintains existing indexes inline in the same pass. It returns the `fragment_compaction` stage of `MetricsJSON` and leaves old files for `VACUUM`:
+
+```sql
+USE analytics;
+OPTIMIZE TABLE analytics.public.events;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+                  fragments_json
+---------------------------------------------------
+ [{"fragment_id":1,"num_rows":2,"disk_bytes":956}]
+(1 row)
+```
+
+- `fragments_removed` counts rewritten fragments, `fragments_added` the new output fragments, `files_removed` and `files_added` the data files behind them. A zero counter means that stage had nothing to merge on this run.
+- The rewritten fragment gets a fresh id (0 becomes 1); unselected fragments keep their ids, files and metadata. Each `OPTIMIZE` pass also advances the dataset version, even when it merges nothing.
+- `OPTIMIZE` does not reclaim `bytes_removed`; the old files remain until `VACUUM` runs. That is why the reclaimable count stays non-zero after compaction.
+- The same pass maintained the index: the inline stage is reflected in the dataset version and coverage, not in a separate output row. Verify it through `pg_catalog.hyleon_index`.
+
+## Covering indexes after compaction
+
+Read the coverage again, then check that vector retrieval returns the compacted rows:
+
+```sql
+USE analytics;
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ index_name | dataset_version | covered_fragments | uncovered_fragments | rows_indexed
+------------+-----------------+-------------------+---------------------+--------------
+ events_idx |               8 | {1}               | {}                  |            2
+(1 row)
+
+ id | label |  _distance
+----+-------+-------------
+  1 | alpha |           0
+  3 | gamma | 0.020000005
+(2 rows)
+```
+
+- After compaction the index covers the rewritten fragment `{1}` with no uncovered fragment, and `rows_indexed` equals the live row count (2).
+- `dataset_version` moved from 5 to 8 across the compaction pass: the version identifies the state the index now covers, and gap-free numbers are not guaranteed because the pass advances through intermediate versions.
+- The retrieval result is deterministic with `ORDER BY _distance, id`; without the order clause the row order is not guaranteed.
+
+## Index maintenance options
+
+`index_maintenance = false` skips the index stage of the pass. Use it when a large compaction must not rewrite the index, and cover the uncovered fragments later. Write a new row, compact with the index stage off, then read the fragment list and coverage:
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (4, 'delta', [0.1, 0, 0, 0.9]);
+OPTIMIZE TABLE analytics.public.events WITH (index_maintenance = false);
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+                                          fragments_json
+---------------------------------------------------------------------------------------------------
+ [{"fragment_id":1,"num_rows":2,"disk_bytes":956},{"fragment_id":2,"num_rows":1,"disk_bytes":733}]
+(1 row)
+
+ index_name | dataset_version | covered_fragments | uncovered_fragments | rows_indexed
+------------+-----------------+-------------------+---------------------+--------------
+ events_idx |               9 | {1}               | {2}                 |            2
+(1 row)
+```
+
+- The buffered write becomes fragment 2 when the pass flushes it. With the index stage off, the index keeps covering `{1}` only; fragment 2 lands in `uncovered_fragments` and `rows_indexed` stays 2.
+- Do not leave an index uncovered indefinitely: an uncovered fragment is scanned alongside the covered ones, so retrieval stays correct but loses the index-only path for those rows.
+- Cover the gap by running the same pass with the default (`index_maintenance` omitted) or by an explicit `CREATE INDEX ... WITH (mode = 'append')` over the uncovered fragments; see [Indexes complete guide](/en/sql-language/guides/indexes/).
+
+Run the default pass again to cover the uncovered fragment:
+
+```sql
+USE analytics;
+OPTIMIZE TABLE analytics.public.events;
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ index_name | dataset_version | covered_fragments | uncovered_fragments | rows_indexed
+------------+-----------------+-------------------+---------------------+--------------
+ events_idx |              10 | {1,2}             | {}                  |            3
+(1 row)
+```
+
+- The fragment stage reports all zeros (nothing to merge) while the inline index stage covers fragment 2: coverage becomes `{1,2}` and `rows_indexed` returns to 3. The two stages are independent.
+- `index_mode` selects the inline maintenance mode (`append`, `merge`, `retrain`); `index_mode = 'merge'` combines index segments and `num_indices_to_merge` bounds how many. `num_indices_to_merge` with any other mode returns `58030`; see the [Merging segments](/en/sql-language/guides/indexes/#merging-segments) section of the index guide.
+- `fragment_compaction = false` skips only the data stage and leaves the index stage unchanged; pass both switches when you want one stage alone.
+
+## Reclaiming space with VACUUM
+
+`VACUUM` removes old versions and unreferenced files outside the retention set. It returns `bytes_removed`, `old_versions` and the three `mem_wal_*` counters:
+
+```sql
+USE analytics;
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                                               MetricsJSON
+-----------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":12637,"old_versions":9,"mem_wal_generations_removed":3,"mem_wal_bytes_removed":108520,"mem_wal_wal_entries_removed":2}
+(1 row)
+```
+
+- `bytes_removed` and `old_versions` count only what this run removed; both are 0 when nothing outside the retention set is left.
+- The three `mem_wal_*` counters are always present because buffered writes are enabled on tables by default; they are 0 when no buffered log needs cleaning.
+- Retention options: `older_than_seconds` skips versions newer than the duration, `retain_n_versions` keeps at least that many versions, `error_if_tagged_old_versions` decides whether a tagged old version errors or is skipped, and `delete_unverified` includes files that fail verification, so use it only when no concurrent reader exists.
+
+Confirm the reclaimable count dropped and `total_bytes` shrank:
+
+```sql
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       3041 |        8466 |                 0
+(1 row)
+```
+
+- After `VACUUM`, `reclaimable_bytes` is 0: the next run has nothing to reclaim. `total_bytes` shrank to the current version plus the index.
+- `VACUUM` never merges fragments: if the fragment count is still high, run `OPTIMIZE` first, then `VACUUM`.
+- A second `VACUUM TABLE` reports all-zero counters; repeating it is safe but reclaims nothing.
+
+## Refreshing statistics with ANALYZE TABLE
+
+`ANALYZE TABLE` writes one summary row for the current version. Before the refresh `reltuples` is empty because `OPTIMIZE` and `VACUUM` advanced the version (a plain `INSERT` that only appends rows does not invalidate the summary); after it, the summary matches the data:
+
+```sql
+USE analytics;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT count(*) AS pg_stats_rows FROM pg_catalog.pg_stats;
+```
+
+```text
+SET
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+           |         2 |       3041
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              2 |       8466 | lance-version:000000000010
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         3 |         2 |       3041
+(1 row)
+
+ pg_stats_rows
+---------------
+             0
+(1 row)
+```
+
+- The seven-column summary reports `row_count`, `fragment_count`, `disk_bytes` and the `snapshot_id` the summary describes; statements that write a new version (`DELETE`, `OPTIMIZE`) invalidate it, a plain appending `INSERT` does not; until then `reltuples` mirrors `row_count`.
+- `disk_bytes` in the summary counts the current-version data files and equals `pg_relation_size`, while `pg_total_relation_size` adds old versions, index and deletion files.
+- `ANALYZE TABLE` collects no column statistics: `pg_stats` stays at 0 rows and `reltuples` is the only planner input refreshed.
+- Run `ANALYZE TABLE` after compaction and reclamation, not before, so the summary describes the final version.
+
+## Error branches
+
+Maintenance statements validate options and transaction boundaries before touching data. Invalid option names or values return `58030`, statement shape errors return `42601`, and running inside an explicit transaction returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (bogus_key = 1);
+-- ERROR: 58030
+VACUUM TABLE analytics.public.events WITH (older_than_seconds = -1);
+-- ERROR: 42601
+VACUUM FULL analytics.public.events;
+-- ERROR: 42601
+OPTIMIZE INDEX events_idx ON analytics.public.events;
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (index_mode = 'bogus');
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  58030
+ERROR:  42601
+ERROR:  42601
+ERROR:  58030
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- `VACUUM FULL` is removed and points at `OPTIMIZE <target>`; `OPTIMIZE INDEX` is removed and points at `CREATE INDEX ... WITH (mode = ...)`.
+- `index_mode = 'bogus'` and `bogus_key` both return `58030`; missing targets, a bare `VACUUM` with `WITH` and a malformed `FRAGMENTS` list return `42601`.
+- The transaction failure is checked before the target is touched: nothing changes under `0A000`.
+- On a read-only catalog every maintenance statement returns `25006`; run it on the writable catalog instead.
+- To find the id needed by `FRAGMENTS [id, ...]`, read `fragments_json` first; an id that does not exist returns `58030`.
+
+## Window order
+
+The measured order for a maintenance window is the order used on this page:
+
+| Step | Statement | Verify with |
+| --- | --- | --- |
+| 1. Baseline | Read-only space, fragment and coverage queries | `reclaimable_bytes`, `fragments_json`, `uncovered_fragments`, `reltuples` |
+| 2. Compact | `OPTIMIZE TABLE` | `fragment_compaction` counters in `MetricsJSON` |
+| 3. Cover indexes | Default pass or `CREATE INDEX ... WITH (mode = 'append')` | `pg_catalog.hyleon_index` coverage |
+| 4. Reclaim | `VACUUM TABLE` | `bytes_removed` and `reclaimable_bytes = 0` |
+| 5. Refresh summaries | `ANALYZE TABLE` | `reltuples = row_count`, `pg_stats` still 0 rows |
+
+- Do the steps in this order: compaction rewrites files and creates old versions, index coverage must follow the new fragments, reclamation clears those old versions, and the statistics summary should describe the final version.
+- Every statement in the table runs under autocommit and can be cancelled by the client (`57014`) with no partial result.
+- Record the before/after numbers and the dataset version for each step; byte counters change on every run, so the record is the only comparable evidence.
+- For fragment-level control use `FRAGMENTS [id, ...]` or `FRAGMENTS WHERE <expression>` on `OPTIMIZE`; see [OPTIMIZE](/en/sql-language/other-statements/optimize/).
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| Reclaimable bytes stay non-zero after `OPTIMIZE` | Compaction creates old versions; it never reclaims them | Run `VACUUM` after `OPTIMIZE` |
+| Fragments still many after `VACUUM` | `VACUUM` only cleans versions; it never merges | Run `OPTIMIZE` first |
+| Index coverage shows uncovered fragments | A write or `index_maintenance = false` left fragments without an index entry | Run the default `OPTIMIZE` pass or `CREATE INDEX ... WITH (mode = 'append')` |
+| `reltuples` is empty | `DELETE` or `OPTIMIZE` wrote a new version and invalidated the summary | Run `ANALYZE TABLE` after the last version-writing statement |
+| `pg_stats` has 0 rows | `ANALYZE TABLE` collects no column statistics | Expected; plans use `reltuples` only |
+| `0A000` | Statement ran inside an explicit transaction | Commit, then run under autocommit |
+| `25006` | Read-only catalog | Use the writable catalog |
+| `42601` | `VACUUM FULL`, `OPTIMIZE INDEX`, a bare statement with `WITH`, or a malformed `FRAGMENTS` list | Use the current spelling and include a target before `WITH` |
+| `58030` | Unknown or invalid option key/value, or a missing fragment id | Use the documented keys and ids from `fragments_json` |
+
+## Related
+
+- [Buffered writes (MemWAL), measured](/en/sql-language/guides/buffered-writes-and-memwal/)
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/)
+- [VACUUM](/en/sql-language/other-statements/vacuum/)
+- [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/)
+- [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/)
+- [Indexes complete guide](/en/sql-language/guides/indexes/)
+- [Space and reclamation operations](/en/tutorial/admin-space-and-maintenance/)
+- [Monitoring](/en/administration/monitoring/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)

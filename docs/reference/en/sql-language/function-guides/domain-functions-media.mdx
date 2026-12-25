@@ -1,0 +1,442 @@
+---
+title: Image, video and MCAP functions
+description: Decoding, scaling and back-projecting encoded images and video frames, plus reading MCAP channels, images, video and sensor data.
+sidebar:
+  order: 14
+---
+
+## Scope
+
+This page covers business-domain functions for imagery, video and recorded data: decode encoded images or streams, then convert coordinates with geometry functions; recordings are read by layer — channels, messages and images. Signatures and categories live in the [function reference](/en/sql-language/functions-and-operators/); this page covers input shapes, common combinations and caveats.
+
+| Shape | Notes |
+| --- | --- |
+| Encoded image | JPEG, PNG or WebP in `BYTEA`; functions returning encoded images default to JPEG with configurable quality and encoding |
+| Pixel plane | Decoded raw pixels described by plane and bit depth for per-pixel computation |
+| Image list | Ordered list from decoding multiple frames; elements remain encoded images |
+| Bitstream | H.264 or fMP4 bytes; frame numbers start at 0, fetched by frame number |
+| Recorded message | Channels, schemas, messages and attachments in MCAP files, filtered by topic and time range |
+
+## Media functions
+
+| Function | Purpose |
+| --- | --- |
+| `image_pixels` | Decode an image into raw pixel planes in the requested pixel encoding, returning bytes. |
+| `image_resize` | Scale encoded images proportionally so the longest side does not exceed a limit, with optional quality, returning the image. |
+| `reproject_image_to_3d` | Back-project pixels into 3D points using depth maps, camera intrinsics and poses, returning points with x, y, z (m) and depth d (mm). |
+| `decode_fmp4_frame` | Decode a specified frame from fMP4 init and media segments, returning JPEG or a requested encoding. |
+| `decode_fmp4_frames` | Decode multiple frames by frame-number list from fMP4 init and media segments, returning an image list. |
+| `decode_h264_all` | Decode all frames from an H.264 bitstream, returning frame numbers and image data. |
+| `decode_h264_frame` | Decode a specified H.264 frame, returning JPEG or a requested encoding. |
+| `decode_h264_frames` | Decode multiple H.264 frames by frame-number list, returning an image list. |
+| `encode_compressed_video` | Wrap a single compressed video frame as an MCAP CompressedVideo message with optional record time and frame_id, returning bytes. |
+| `frame_rate_stats` | Given timestamps and nominal frame rate, aggregate per group and report row count, median interval, median frame rate, effective frame rate and interval-outlier ratio. |
+| `h264_access_units` | Split an H.264 bitstream into access units, returning frame numbers, keyframe flags and data. |
+| `segment_frames` | Crop a frame table by time window and sample at a target frame rate, returning frame numbers, GOP positions and timestamps. |
+| `video_gop_split` | Split an H.264 bitstream by GOP, returning start/end frames, keyframe flags and segment bytes. |
+| `video_probe` | Read video container metadata, returning codec, dimensions, pixel format, frame count, frame rate and duration per stream. |
+| `mcap_channels` | Read MCAP channel table: channel id, topic, schema, message encoding and metadata. |
+| `mcap_schemas` | Read MCAP schema table: schema id, name, encoding, content and byte size. |
+| `mcap_topics` | Summarize MCAP topics: topic name, schema, message encoding, message count, first/last timestamps, channel and schema ids. |
+| `mcap_messages` | Read MCAP messages: channel, topic, sequence, log/publish times, message data and file offset. |
+| `mcap_episode` | Read MCAP summary: profile, writer library, start and end times. |
+| `mcap_camera_infos` | Read MCAP camera calibration messages: intrinsic matrix, distortion model/coefficients, image dimensions and timestamps. |
+| `mcap_images` | Read raw MCAP image messages: topic, image index, timestamp, width/height, encoding, step and pixel data. |
+| `mcap_images_fmp4_init` | Encode an MCAP image sequence as fMP4 init: pixel format, width/height, init bytes and segment, with optional GOP frame count. |
+| `mcap_images_fmp4_gops` | Encode an MCAP image sequence as fMP4 returning per-GOP segments: GOP index, first frame, frame count, time range and segment bytes. |
+| `mcap_images_fmp4_frames` | Encode an MCAP image sequence as fMP4 returning per-frame index: image index, GOP, position in GOP, timestamp and dimensions. |
+| `mcap_compressed_images` | Read compressed MCAP image messages: topic, image index, timestamp, compression format and image bytes. |
+| `mcap_access_units` | Read H.264 access units from MCAP: topic, frame index, keyframe flag, timestamp and data. |
+| `mcap_video_frames` | Read MCAP video frame by frame: frame and GOP index, keyframe flag, timestamps, frame size and payload, with optional GOP frame count. |
+| `mcap_video_gops` | Read MCAP video by GOP: GOP index, first frame, frame count, keyframe flag, time range, segment size and data. |
+| `mcap_video_tracks` | Read MCAP video tracks: topic, frame_id, image dimensions and nominal frame rate, with optional GOP frame count. |
+| `mcap_imu_samples` | Read MCAP IMU messages: timestamp, orientation quaternion, angular velocity and linear acceleration. |
+| `mcap_poses` | Read MCAP pose messages: timestamp, position and orientation quaternion. |
+
+## Composition validation
+
+1. Read recording: `mcap_channels` and `mcap_topics` identify topics, then `mcap_messages` by time range.
+2. Fetch images: image topics use `mcap_images`; video topics inspect tracks with `mcap_video_tracks` then decode by GOP or frame number.
+3. Decode and scale: decode first then `image_resize` for fixed sizes; for batches use list variants to fetch multiple frames at once.
+4. Back-projection: call `reproject_image_to_3d` with depth map, intrinsics and pose to get points with coordinates and depth.
+5. Frame rate and splitting: check with `frame_rate_stats` and split with `segment_frames` or `video_gop_split`.
+
+- Encoding must be supported; unsupported encodings error directly without silent conversion. Out-of-range frame numbers error — confirm total frames before fetching.
+- Filter large files by channel and time range before decoding to avoid reading all frames. Functions execute server-side; inputs must be table columns or expressions, never client local paths. Multi-frame results can be large — limit rows and paginate.
+- Single-frame functions run per row; batches use list variants to decode multiple frames with fewer round trips. Filter before decoding by topic and time range; avoid reading everything then filtering. Paginate large image-list results and set timeouts. Back-projection cost scales with pixels — validate parameters at low resolution before full size.
+
+| Input | Check | Common failure |
+| --- | --- | --- |
+| Encoded image | JPEG, PNG or WebP | Cannot decode |
+| Bitstream | Frame number in range | Frame number out of range |
+| Depth map | Bit depth and units match data | Clearly wrong values |
+| Intrinsics and pose | Dimensions match image size | Dimension mismatch |
+| MCAP file | Complete recording, topic exists | Channel or message missing |
+
+## Decoding and scaling images
+
+`image_pixels` decodes an image struct into raw pixels in the requested pixel encoding: the input is `{width, height, step, encoding, data, is_bigendian}` and the output is packed pixel bytes. `image_resize` scales an encoded image proportionally so the longest side does not exceed a limit and returns the input unchanged when it already fits. The example below outputs a 1×1 `rgb8` pixel plane as-is, then checks the byte count of a 2×2 image:
+
+```sql
+SELECT image_pixels({'width': 1, 'height': 1, 'step': 3, 'encoding': 'rgb8', 'is_bigendian': false, 'data': '\x00\x00\x00'::BLOB}, 'rgb8') AS px;
+SELECT octet_length(image_pixels({'width': 2, 'height': 2, 'step': 6, 'encoding': 'rgb8', 'is_bigendian': false, 'data': '\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c'::BLOB}, 'rgb8')) AS bytes;
+```
+
+```text
+    px
+----------
+ \x000000
+(1 row)
+
+ bytes
+-------
+    12
+(1 row)
+```
+
+- The second argument of `image_pixels` is the target pixel encoding; only `gray8`, `rgb8` and `mono16` are accepted, and other spellings such as `rgb24` error with `22P02`.
+- The output byte count is width × height × bytes per pixel; when `step` differs from `width`, the plane is decoded without counting row padding.
+- If `data` is too short to cover `step × height`, the call errors with `22P02`.
+
+Unlike `image_pixels`, `image_resize` takes encoded image bytes (JPEG, PNG or WebP) and returns encoded image bytes. Scaling an 8×8 PNG to a longest side of 4 and of 8 gives:
+
+```sql
+SELECT octet_length(image_resize(from_base64('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC'), 4)) AS resized;
+SELECT octet_length(image_resize(from_base64('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC'), 8)) AS unchanged;
+```
+
+```text
+ resized
+---------
+     207
+(1 row)
+
+ unchanged
+-----------
+        75
+(1 row)
+```
+
+- The two call forms are `image_resize(image, max_dim)` and `image_resize(image, max_dim, quality)`; `quality` matters only when the image is re-encoded (scaled down to JPEG), and when the image already fits the target size the input bytes are returned as-is.
+- Input that is not JPEG, PNG or WebP errors with `22P02` (`image_resize expects a JPEG, PNG, or WebP image`); a size limit below 1 also errors with `22P02`.
+- The aspect ratio is preserved and never stretched; the result is encoded bytes whose length varies with encoding and quality.
+
+## Frame rate statistics
+
+`frame_rate_stats` computes frame rate as an aggregate: the first argument is the per-row frame timestamp in seconds and the second is the nominal frame rate; it returns `rows`, `dt_median_s`, `fps_median`, `fps_effective` and `dt_outlier_ratio`. The example runs 4 uniformly spaced timestamps at 10 fps and 5 jittered timestamps at 20 fps:
+
+```sql
+SELECT frame_rate_stats(v, 10.0) AS stats FROM (VALUES (0.0), (0.1), (0.2), (0.3)) AS t(v);
+SELECT frame_rate_stats(v, 20.0) AS stats FROM (VALUES (0.0), (0.05), (0.11), (0.15), (0.24)) AS t(v);
+```
+
+```text
+                                                stats
+-----------------------------------------------------------------------------------------------------
+ {'rows': 4, 'dt_median_s': 0.1, 'fps_median': 10.0, 'fps_effective': 10.0, 'dt_outlier_ratio': 0.0}
+(1 row)
+
+                                                               stats
+-----------------------------------------------------------------------------------------------------------------------------------
+ {'rows': 5, 'dt_median_s': 0.055, 'fps_median': 18.181818181818183, 'fps_effective': 16.666666666666668, 'dt_outlier_ratio': 0.0}
+(1 row)
+```
+
+- Timestamps are floating-point seconds and gaps are computed per row; `fps_effective` derives from the first and last timestamp and row count, while `fps_median` uses the median gap.
+- With a single row or equal timestamps the medians are NaN (`nan`); that is a normal result, not an error.
+- The nominal frame rate is informational only and does not enter the calculation; normalise timestamps to seconds before comparing actual values.
+
+## Wrapping compressed video
+
+`encode_compressed_video` wraps single-frame compressed video data into MCAP CompressedVideo message bytes: the two-argument form carries the codec name and data, and the four-argument form adds a record time (nanoseconds) and `frame_id`:
+
+```sql
+SELECT encode_compressed_video('abc', 'abc'::BLOB) AS short_form;
+SELECT encode_compressed_video('h264', 'xyz'::BLOB, 1234567890::BIGINT, 'cam0') AS with_time;
+```
+
+```text
+       short_form
+------------------------
+ \x1a036162632203616263
+(1 row)
+
+                       with_time
+--------------------------------------------------------
+ \x0a07080110d2f1ec6f120463616d301a0378797a220468323634
+(1 row)
+```
+
+- The output is encoded message bytes that can be written directly into a recording as the `data` column of `mcap_messages`; the codec name and `frame_id` are stored in the message verbatim.
+- Empty data errors with `22P02`; the record time is a signed 64-bit integer stored in the message as-is.
+- Wrapping only packages the video data and does not validate that it decodes; validate codec compatibility on the read side.
+
+## Video files and bitstreams
+
+File functions read server-side paths: `video_probe` reads container information, `decode_h264_*` and `decode_fmp4_*` decode by frame number, and `h264_access_units` and `video_gop_split` split bitstreams. The example below uses the files prepared in the [Image, video and MCAP functions](/en/tutorial/media-functions/) tutorial, placed under `/tmp/hyleon-example/functions/` on the server:
+
+```sql
+SELECT stream_index, codec, width, height, fps FROM video_probe('/tmp/hyleon-example/functions/init.mp4');
+SELECT array_length(h264_access_units(b.content), 1) AS units, h264_access_units(b.content)[1].is_keyframe AS first_key FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+SELECT array_length(video_gop_split(b.content), 1) AS gops, video_gop_split(b.content)[1].first_frame AS first_frame, video_gop_split(b.content)[1].frame_count AS frames FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+```
+
+```text
+ stream_index | codec | width | height |  fps
+--------------+-------+-------+--------+-------
+            0 | h264  |    64 |     48 | 10240
+(1 row)
+
+ units | first_key
+-------+-----------
+     2 | t
+(1 row)
+
+ gops | first_frame | frames
+------+-------------+--------
+    1 |           0 |      2
+(1 row)
+```
+
+- `video_probe` is a table function with one row per video stream; `fps` follows the container time base and frame duration.
+- `h264_access_units` returns each access unit's frame index, keyframe flag and bytes; `video_gop_split` returns each GOP's first and last frame, keyframe start flag and segment bytes. Bytes that are not an H.264 bitstream (such as `abc`) do not error and return an empty list (`{}`).
+- An out-of-range frame number errors with `22P02` (for `decode_h264_frame` and other frame-number decoders); a missing file makes `video_probe` error with `58P01`.
+- Single-frame functions run per row — use the list variants for batches; frame numbers start at 0 for both H.264 and fMP4.
+
+fMP4 decoding pairs an init segment with a media segment:
+
+```sql
+SELECT octet_length(decode_fmp4_frame(i.content, f.content, 0)) AS frame_bytes FROM read_blob('/tmp/hyleon-example/functions/init.mp4') i, read_blob('/tmp/hyleon-example/functions/fragment.m4s') f;
+SELECT array_length(decode_fmp4_frames(i.content, f.content, [0, 1]), 1) AS frame_count FROM read_blob('/tmp/hyleon-example/functions/init.mp4') i, read_blob('/tmp/hyleon-example/functions/fragment.m4s') f;
+```
+
+```text
+ frame_bytes
+-------------
+        1608
+(1 row)
+
+ frame_count
+-------------
+           2
+(1 row)
+```
+
+- The init segment and media segment must come from the same encoded stream; an out-of-range frame-number list errors with `22P02` (frame 9 is beyond these 2 frames).
+- `decode_fmp4_frames` returns multiple frames as an image list directly; fetch only a few frames first when the result is large.
+
+## Writing MCAP with COPY and reading it back
+
+An MCAP file can be written from a query result: `COPY ... TO ... (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon')` writes the columns `topic`, `schema_name`, `schema_encoding`, `schema_data`, `message_encoding`, `sequence`, `log_time_ns`, `publish_time_ns` and `data` as a recording. The example writes a recording with two topics of 2 messages each, then reads the summary, channels, topics, schemas and messages:
+
+```sql
+COPY (
+  SELECT '/camera/image_raw' AS topic, 'sensor_msgs/msg/Image' AS schema_name, 'ros2msg' AS schema_encoding,
+         'uint32 height' AS schema_data, 'cdr' AS message_encoding, 1 AS sequence,
+         0::BIGINT AS log_time_ns, 0::BIGINT AS publish_time_ns, 'xxxx'::BLOB AS data
+  UNION ALL
+  SELECT '/camera/image_raw', 'sensor_msgs/msg/Image', 'ros2msg', 'uint32 height', 'cdr', 2, 1000000, 1000000, 'xxxx'::BLOB
+  UNION ALL
+  SELECT '/imu/data', 'sensor_msgs/msg/Imu', 'ros2msg', 'float64 x', 'cdr', 1, 0, 0, 'yyyyyyyy'::BLOB
+  UNION ALL
+  SELECT '/imu/data', 'sensor_msgs/msg/Imu', 'ros2msg', 'float64 x', 'cdr', 2, 1000000, 1000000, 'yyyyyyyy'::BLOB
+) TO '/tmp/hyleon-example/functions/copy_episode.mcap' (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon');
+```
+
+```text
+ Count
+-------
+     4
+(1 row)
+```
+
+```sql
+SELECT mcap_profile, mcap_library, recording_start_time_ns, recording_end_time_ns FROM mcap_episode('/tmp/hyleon-example/functions/copy_episode.mcap');
+SELECT channel_id, topic, message_encoding FROM mcap_channels('/tmp/hyleon-example/functions/copy_episode.mcap') ORDER BY channel_id;
+SELECT topic, message_count, first_log_time_ns, last_log_time_ns FROM mcap_topics('/tmp/hyleon-example/functions/copy_episode.mcap') ORDER BY topic;
+```
+
+```text
+ mcap_profile | mcap_library | recording_start_time_ns | recording_end_time_ns
+--------------+--------------+-------------------------+-----------------------
+ ros2         | hyleon        |                       0 |               1000000
+(1 row)
+
+ channel_id |       topic       | message_encoding
+------------+-------------------+------------------
+          1 | /camera/image_raw | cdr
+          2 | /imu/data         | cdr
+(2 rows)
+
+       topic       | message_count | first_log_time_ns | last_log_time_ns
+-------------------+---------------+-------------------+------------------
+ /camera/image_raw |             2 |                 0 |          1000000
+ /imu/data         |             2 |                 0 |          1000000
+(2 rows)
+```
+
+- `COPY ... TO ... (FORMAT mcap ...)` expects fixed column names and types: `topic` and `data` are required and the rest fall back to options or defaults; the write returns a `Count` table.
+- `mcap_episode`'s start and end times are the minimum and maximum `log_time_ns` of all messages; `mcap_topics` summarises message counts and first/last times per topic.
+
+Read messages by topic and sequence, selecting only the columns needed:
+
+```sql
+SELECT topic, sequence, log_time_ns, octet_length(data) AS data_bytes FROM mcap_messages('/tmp/hyleon-example/functions/copy_episode.mcap') ORDER BY topic, sequence;
+SELECT schema_id, name, encoding FROM mcap_schemas('/tmp/hyleon-example/functions/copy_episode.mcap') ORDER BY schema_id;
+```
+
+```text
+       topic       | sequence | log_time_ns | data_bytes
+-------------------+----------+-------------+------------
+ /camera/image_raw |        1 |           0 |          4
+ /camera/image_raw |        2 |     1000000 |          4
+ /imu/data         |        1 |           0 |          8
+ /imu/data         |        2 |     1000000 |          8
+(4 rows)
+
+ schema_id |         name          | encoding
+-----------+-----------------------+----------
+         1 | sensor_msgs/msg/Image | ros2msg
+         2 | sensor_msgs/msg/Imu   | ros2msg
+(2 rows)
+```
+
+- `mcap_messages` returns channel, topic, sequence, log and publish times, message data and file offset; output order does not follow file order, so write `ORDER BY` when order must be fixed.
+- When the file is missing, `mcap_*` functions error with `58030` and `video_probe` errors with `58P01`; a file that exists but is not an MCAP container errors with `22P02`.
+
+## Sampling frames by time window
+
+`segment_frames` takes a frame table rather than a file path: the table must carry the seven columns `episode_id`, `channel_id`, `frame_index`, `gop_index`, `frame_index_in_gop`, `log_time_ns` and `nominal_fps`, and the window is the half-open range `[start_ns, end_ns)`. The example uses a synthetic 6-frame table at 10 fps with 100 ms per frame, sampled at 5 fps, returning 3 sampled frames:
+
+```sql
+SELECT * FROM segment_frames((
+  SELECT 'ep1' AS episode_id, 1 AS channel_id, i::BIGINT AS frame_index,
+         (i / 2)::INTEGER AS gop_index, (i % 2)::INTEGER AS frame_index_in_gop,
+         (i * 100000000)::BIGINT AS log_time_ns, 10.0::DOUBLE AS nominal_fps
+  FROM generate_series(0, 5) t(i)
+), 'ep1', 1, 0, 1000000000, 0.0::DOUBLE, 10, 5.0::DOUBLE) ORDER BY ord;
+```
+
+```text
+ ord | frame_index | gop_index | frame_index_in_gop | log_time_ns
+-----+-------------+-----------+--------------------+-------------
+   0 |           0 |         0 |                  0 |           0
+   1 |           3 |         2 |                  1 |   300000000
+   2 |           5 |         2 |                  1 |   500000000
+(3 rows)
+```
+
+- After the frame table come seven parameters: `episode_id`, `channel_id`, `start_ns`, `end_ns`, `trim_ratio`, `max_frames` and `sample_fps`; `trim_ratio` is in `[0, 0.5)`, `max_frames` is at least 1, and both `sample_fps` and `nominal_fps` in the frame table must be finite and greater than 0.
+- The input can be any query result carrying all seven columns; the server reports the missing column by name, and `nominal_fps` in the frame table must not be NULL.
+- The returned columns are `ord`, `frame_index`, `gop_index`, `frame_index_in_gop` and `log_time_ns`; output follows `ord`, so write `ORDER BY ord` when order must be fixed.
+
+Narrowing the window to `[200000000, 700000000)` with `max_frames` set to 4 returns only the 4 frames inside the window; frame 0 outside the window is dropped:
+
+```sql
+SELECT * FROM segment_frames((
+  SELECT 'ep1' AS episode_id, 1 AS channel_id, i::BIGINT AS frame_index,
+         (i / 2)::INTEGER AS gop_index, (i % 2)::INTEGER AS frame_index_in_gop,
+         (i * 100000000)::BIGINT AS log_time_ns, 10.0::DOUBLE AS nominal_fps
+  FROM generate_series(0, 5) t(i)
+), 'ep1', 1, 200000000, 700000000, 0.0::DOUBLE, 4, 10.0::DOUBLE) ORDER BY ord;
+```
+
+```text
+ ord | frame_index | gop_index | frame_index_in_gop | log_time_ns
+-----+-------------+-----------+--------------------+-------------
+   0 |           2 |         1 |                  0 |   200000000
+   1 |           3 |         2 |                  1 |   300000000
+   2 |           4 |         2 |                  0 |   400000000
+   3 |           5 |         2 |                  1 |   500000000
+(4 rows)
+```
+
+- Frames outside the window (`log_time_ns` below `start_ns` or not below `end_ns`) are dropped; a mismatched `episode_id` or `channel_id` yields an empty result without an error — confirm both columns match the arguments first.
+- Sampling takes the smaller of the cap and the ideal count: `count = min(total, max_frames, total / nominal_fps × sample_fps)`; `max_frames` below 1, `trim_ratio` outside `[0, 0.5)` or `sample_fps` not greater than 0 all error with `22P02`.
+
+## Error branches
+
+The script below puts common media function errors together and uses `\set VERBOSITY sqlstate` to show SQLSTATE only: image bytes in an unsupported encoding, a pixel encoding that is not a packed plane, an out-of-range H.264 frame number, and a missing file:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT image_resize('abc'::BLOB, 4);
+-- ERROR: 22P02
+SELECT image_pixels({'width': 1, 'height': 1, 'step': 1, 'encoding': 'rgb8', 'is_bigendian': false, 'data': '\x00'::BLOB}, 'rgb24');
+-- ERROR: 22P02
+SELECT octet_length(decode_h264_frame(b.content, 5)) FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+-- ERROR: 58P01
+SELECT * FROM video_probe('/tmp/hyleon-example/functions/no_such.mp4');
+-- ERROR: 58030
+SELECT * FROM mcap_channels('/tmp/hyleon-example/functions/no_such.mcap');
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  58P01
+ERROR:  58030
+```
+
+- Wrong image bytes, a pixel encoding that is not a packed plane, out-of-range frame numbers and out-of-range parameters all error with `22P02`; `video_probe` on a missing file errors with `58P01`, and `mcap_*` on a missing file errors with `58030`.
+- Empty bytes or bytes that are not an H.264 bitstream passed to `h264_access_units` or `video_gop_split` do not error and return an empty list; only decoding functions error on invalid bytes.
+- Error message text is for humans; scripts branch on SQLSTATE only. See [Error codes](/en/appendixes/errors/) for the full table.
+
+## Recording checklist
+
+| Task | First | Then | Notes |
+| --- | --- | --- | --- |
+| Recording overview / calibration | `mcap_episode` / `mcap_camera_infos` | `mcap_channels`, `mcap_topics` / `reproject_image_to_3d` | Confirm integrity/time range; intrinsics match image size |
+| Read raw / compressed images | `mcap_images` / `mcap_compressed_images` | `image_pixels`, `image_resize` / decode and scale | Limit rows; supported compression |
+| Read video tracks / IMU / poses | `mcap_video_tracks` / `mcap_imu_samples` / `mcap_poses` | `mcap_video_gops`, `mcap_video_frames` / filter by time / align with images | GOP frame count; timestamp alignment; timestamps and quaternions |
+| Read messages | `mcap_messages` | Filter by topic and time | Data can be large |
+| Encode image sequence as fMP4 | `mcap_images_fmp4_init` | `mcap_images_fmp4_gops`, `mcap_images_fmp4_frames` | Set GOP frame count |
+| Decode H.264 single / all | `h264_access_units` / `decode_h264_all` | `decode_h264_frame` / `image_resize` | Frames start at 0; paginate large results |
+| Split GOP / probe container / frame rate stats | `video_gop_split` / `video_probe` / `frame_rate_stats` | `segment_frames` / choose decoder / adjust sampling | Time window and target rate; codec and dimensions; nominal rate and aggregate rows |
+| Wrap compressed video | `encode_compressed_video` | Write to MCAP | Record time and frame_id |
+
+Recording checklist: confirm time range and integrity with `mcap_episode`; check topic, schema and message counts with `mcap_channels` and `mcap_topics`; fetch messages by time range after selecting a topic instead of full scans; confirm encoding and dimensions for image topics and inspect tracks for video; verify intrinsics match image dimensions after reading calibration; confirm depth units, pose timestamps and coordinate system before 3D points; paginate multi-frame results and start tests with small time windows; check encoding and byte integrity on decode failures; check track total frames on out-of-range errors; verify signatures, parameters and return columns after upgrades.
+
+| Parameter or input | Check | Common issue |
+| --- | --- | --- |
+| Image bytes | Encoding and integrity | Truncated bytes or unknown encoding |
+| Frame number / target size | Between 0 and total frames / longest-side limit with proportional scaling | Out of range or negative / expecting stretch |
+| Encoding quality | Output quality and codec | Mismatch with downstream decoding |
+| Depth map / intrinsics / pose | Bit depth, units, dimensions / matrix dimensions and pixel coordinate system / quaternion order and timestamps | Depth unit mismatch / resolution mismatch / wrong frame or time |
+| MCAP file / time range | Complete recording, topic exists / start-end within recording range | Truncated file or topic typo / empty result or oversized range |
+| GOP frame count / frame rate / frame_id | Positive integer / nominal rate and timestamp units / matches track info | Too small inefficient, too large segments / ms vs seconds mix / wrong association |
+| List variants / local paths | Row count and pagination / cannot pass client paths | Fetching too many frames at once / must read table byte columns |
+
+## Error lookup
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| `22P02` text conversion failure | Byte column to image or binary format wrong | Check byte encoding |
+| `22023` invalid parameter | Frame number, size or GOP parameter out of range | Check parameter ranges |
+| `42P01` missing object / `42601` syntax error | Table/function arg reference wrong / function name or argument list syntax | Check system catalogs and signatures / function reference and statement pages |
+| `57014` statement cancelled | Client cancel or oversized result | Narrow time window, paginate or check client cancel |
+| `58030` storage IO failure | Reading file or uploading result failed | Check storage paths, permissions and network |
+| `53300` too many connections / `53200` out of memory | Too many concurrent decode tasks / too many frames or images in one result | Reuse connections and batch / limit rows, paginate, filter first |
+| `42P04`/`42P07` duplicate object | Demo table or temporary result conflict | Use `IF NOT EXISTS` or clean first |
+| `22012` division by zero | Zero denominator in statistics or time maths | Check time window and input rows |
+| `25006` read-only catalog | Writing temporary results to read-only objects | Use writable instance or catalog |
+| Unknown function | Function not loaded or name typo | Check function index and extension config |
+
+| Question | Answer |
+| --- | --- |
+| Why decode errors / wrong frame counts | Encoding unsupported or bytes incomplete / check time window, target rate and frame list |
+| Why abnormal back-projection / topic not found | Check depth units, intrinsics, pose / confirm names via channels and topics |
+| Why results are large / can local paths be passed | Filter time range and paginate by rows / no — inputs must be table bytes or expressions |
+| Will scaling stretch / which frame number starts / which image encodings work | Proportional scaling to longest-side limit / starts at 0 / JPEG, PNG and WebP input; JPEG default output with override |
+| How to read GOPs / how to check signatures / behaviour changed after upgrade | Use video_gops and video_frames with GOP frame count / function reference and index / compare reference and release notes, locate by SQLSTATE |
+
+- This page covers input shapes, composition order and boundaries; full signatures/parameters/return types live in the [function reference](/en/sql-language/functions-and-operators/); category pages give summaries and function pages detail parameters. Check the [function index](/en/appendixes/function-index/) before category pages when a function is missing. Functions evolve — verify signatures and return types after upgrades; unsupported encodings or parameters error directly — locate by error code; validate multi-function chains on small results before full data.
+
+## Related
+
+- [Functions and operators](/en/sql-language/functions-and-operators/)
+- [Function index](/en/appendixes/function-index/)
+- [Depth, stereo and perception geometry functions](/en/sql-language/function-guides/domain-functions-geometry/)
+- [Error codes](/en/appendixes/errors/)

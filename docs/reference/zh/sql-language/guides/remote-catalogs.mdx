@@ -1,0 +1,631 @@
+---
+title: 远端 catalog 与对象存储数据库完整指南
+description: "用 CREATE DATABASE ... WITH (ENDPOINT = ...) 登记远端数据库，核对 storage、ownership 与 endpoint 字段，理解服务端不可达时的只读降级，以及远端库的查询、写入边界、生命周期与错误分支，全部附实测 psql 输出。"
+sidebar:
+  order: 43
+---
+
+## 本页范围
+
+本页讲数据不在本机、由远端命名空间服务提供时的数据库侧用法：用 `CREATE DATABASE ... LOCATION '...' WITH (ENDPOINT = ...)` 登记一个远端数据库，从 `pg_database` 核对 `storage`、`ownership`、`endpoint` 与 `state`，看服务端在命名空间不可达时怎么把它降级成只读，再看远端库的查询、写入、删除、恢复与清理边界。
+
+- 语句语法与参数：[CREATE DATABASE](/sql-language/ddl/create-database/)、[DROP DATABASE](/sql-language/ddl/drop-database/)、[RESTORE](/sql-language/ddl/restore/)、[PURGE](/sql-language/ddl/purge/)。
+- 数据库的创建、位置、只读注册与切换：[数据库操作指南](/sql-language/guides/databases/)。
+- 挂载数据集目录与 REST 命名空间：[ATTACH](/sql-language/other-statements/attach/) 与 [ATTACH ...（数据集存储）](/sql-language/other-statements/attach-dataset/)。
+- 部署配置里的远端 catalog 条目：[服务端配置与启动校验指南](/sql-language/guides/server-configuration/) 与[配置参考](/administration/configuration/)。
+- 凭据与对象存储：[凭据与 secret 完整指南](/sql-language/guides/secrets-and-credentials/)、[对象存储完整指南](/sql-language/guides/object-storage/)。
+- SQLSTATE 全表：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 实例上执行，远端库统一命名为 `remote_lake`、`remote_ro`。每个场景从清理同名库开始，并在结束时删掉自己建的远端库，因此任意一节都可以单独重跑。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误 SQLSTATE 用 `\set VERBOSITY sqlstate` 捕获。`endpoint` 是示例地址 `http://127.0.0.1:9000`；示例环境里没有服务在听这个地址，用来演示命名空间不可达时的行为。部署里换成真实的命名空间服务地址即可。
+
+## 1. 远端库是什么
+
+数据库的 `storage` 有两类：`local` 与 `remote`。本地库的数据集目录由本实例创建与管理；远端库只登记命名空间地址，表与数据由该地址的服务提供。
+
+| 字段 | 本地库 | 远端库 |
+| --- | --- | --- |
+| `storage` | `local` | `remote` |
+| `ownership` | `managed` 或 `read-only` | `read-write` 或 `read-only` |
+| `endpoint` | 空 | `ENDPOINT` 的原值 |
+| `location` | 本地目录 | 命名空间地址，按原样保留 |
+| 谁创建数据目录 | `CREATE DATABASE` 创建目录 | 不创建目录，由命名空间服务提供 |
+| 实例是否在元数据存储里保存表行 | 是（`pg_relations` 有表行） | 否，只有数据库行 |
+
+- 给出 `WITH (ENDPOINT = '<url>')` 就登记为远端库，`storage` 写 `remote`；不给 `ENDPOINT` 时按本地库处理。
+- `ENDPOINT` 一旦给出，`storage` 就是 `remote`，与 `LOCATION` 写的是本地路径还是对象存储地址无关；`ownership` 由 `READ_ONLY` 决定：默认 `read-write`，写 `READ_ONLY = true` 时 `read-only`。
+- 远端库不调用本地建目录逻辑，也不会因为位置已被别的库占用而报错；本地库的占用检查只针对本地库。
+
+## 2. 登记远端数据库（实测）
+
+先建一个读写远端库，并从 `pg_database` 核对登记结果：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_lake;
+PURGE DATABASE IF EXISTS remote_lake;
+CREATE DATABASE remote_lake LOCATION 's3://lakehouse/analytics' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+SELECT datname, storage, ownership, endpoint, location, state FROM pg_catalog.pg_database WHERE datname = 'remote_lake';
+DROP DATABASE remote_lake;
+PURGE DATABASE remote_lake;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname   | storage | ownership  |       endpoint        |         location         | state
+-------------+---------+------------+-----------------------+--------------------------+-------
+ remote_lake | remote  | read-write | http://127.0.0.1:9000 | s3://lakehouse/analytics | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `CREATE DATABASE` 返回 `ok` 结果集（`ok`、`----`、`(0 rows)`），按实测照录。
+- `storage = remote`、`ownership = read-write`、`location` 保留 `s3://lakehouse/analytics` 原样、`endpoint` 保存登记值。
+- 命名空间不可达不阻止登记，登记行仍是 `live`；但之后对这张库的语句会按只读处理（见第 4 节）。
+- 末尾的 `DROP` 与 `PURGE` 让本块可重跑，也清掉这个库对后面 `SHOW` 语句的影响（见第 8 节）。
+
+再登记一个只读远端库：`READ_ONLY = true` 让 `ownership` 变成 `read-only`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_ro;
+PURGE DATABASE IF EXISTS remote_ro;
+CREATE DATABASE remote_ro LOCATION 's3://lakehouse/analytics_ro' WITH (ENDPOINT = 'http://127.0.0.1:9000', READ_ONLY = true);
+SELECT datname, storage, ownership, endpoint, state FROM pg_catalog.pg_database WHERE datname = 'remote_ro';
+DROP DATABASE remote_ro;
+PURGE DATABASE remote_ro;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+  datname  | storage | ownership |       endpoint        | state
+-----------+---------+-----------+-----------------------+-------
+ remote_ro | remote  | read-only | http://127.0.0.1:9000 | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `READ_ONLY = true` 时 `ownership` 为 `read-only`；`storage` 与 `endpoint` 不变。
+- 只读登记的直接效果是写入类语句返回 `25006`，与命名空间是否可达无关（见第 4 节）。
+
+## 3. 远端库的元数据存储形态
+
+`SHOW DATABASES` 把远端库与本地库列在一起，按 `location` 区分；`pg_relations` 里远端库只有一行数据库记录，没有 schema、表或索引行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_lake;
+PURGE DATABASE IF EXISTS remote_lake;
+CREATE DATABASE remote_lake LOCATION 's3://lakehouse/analytics' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+SHOW DATABASES;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'remote_lake' ORDER BY object_type, object_name;
+DROP DATABASE remote_lake;
+PURGE DATABASE remote_lake;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+    name     | state |               location
+-------------+-------+---------------------------------------
+ hyleon       | live  | /tmp/hyleon-example/lake
+ hyleon_ro    | live  | /tmp/hyleon-example/lake-ro
+ analytics   | live  | /tmp/hyleon-example/defaults/analytics
+ remote_lake | live  | s3://lakehouse/analytics
+ system      | live  |
+(5 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | remote_lake | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `SHOW DATABASES` 的列固定为 `name`、`state`、`location`，不显示 `storage` 与 `endpoint`；需要看这两个字段查 `pg_database`。
+- `SHOW DATABASES` 只读登记表，命名空间不可达也能列出来；需要访问命名空间服务的 `SHOW TABLES`、`SHOW SCHEMAS` 在不可达时会失败（见第 4 节）。
+- `pg_relations` 里只有 `object_type = database` 一行；远端库的表由命名空间服务列出，不落本实例的元数据存储行。
+
+## 4. 命名空间不可达时的只读降级
+
+服务端挂载远端库时会向命名空间服务发一次列举表请求。服务没有响应时，服务端把该库以只读方式提供，并在错误信息里带上原因。先登记再把会话切到 `remote_lake`，看它报告的默认 catalog 与 schema，并确认不触碰远端数据的查询照常返回：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_lake;
+PURGE DATABASE IF EXISTS remote_lake;
+CREATE DATABASE remote_lake LOCATION 's3://lakehouse/analytics' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+USE remote_lake;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SELECT 1 AS ok;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+   catalog   | schema
+-------------+--------
+ remote_lake | public
+(1 row)
+
+ ok
+----
+  1
+(1 row)
+```
+
+- `USE remote_lake` 返回命令标签 `SET`，会话的 `current_database()` 与 `current_schema()` 随之切到 `remote_lake` 与 `public`。
+- `SELECT 1` 这类不触碰远端数据的查询照常返回。
+- 命名空间不可达时，需要向命名空间服务发请求的 `SHOW TABLES` 返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE remote_lake;
+-- ERROR: 25006
+SHOW TABLES;
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `SHOW TABLES` 要列出命名空间里的表，服务不可达时返回 `25006`。
+- 只读降级只影响对远端库的语句；会话本身仍然可用。
+
+建表与写入同样返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE remote_lake;
+-- ERROR: 25006
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 25006
+INSERT INTO public.events VALUES (1);
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+```
+
+- `CREATE TABLE` 与 `INSERT` 都要访问命名空间服务，命名空间不可达时都返回 `25006`。
+- 修法是核对 `ENDPOINT` 地址与命名空间服务是否可达；`ALTER DATABASE` 不支持改 `ENDPOINT`，要改地址只能删库后重新登记（见第 6 节）。
+
+清理示例库：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE remote_lake;
+PURGE DATABASE remote_lake;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 删掉不可达的 `live` 远端库之后，`SHOW TABLES`、`SHOW SCHEMAS` 恢复正常（见第 8 节）。
+
+只读登记的远端库无论命名空间是否可达都拒绝写入。先建只读远端库并切过去：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_ro;
+PURGE DATABASE IF EXISTS remote_ro;
+CREATE DATABASE remote_ro LOCATION 's3://lakehouse/analytics_ro' WITH (ENDPOINT = 'http://127.0.0.1:9000', READ_ONLY = true);
+USE remote_ro;
+SELECT 1 AS ok;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ ok
+----
+  1
+(1 row)
+```
+
+- `remote_ro` 的 `ownership = read-only`；`USE remote_ro` 与 `SELECT 1` 正常返回。
+
+写入返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE remote_ro;
+-- ERROR: 25006
+CREATE TABLE public.events (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `remote_ro` 的 `ownership = read-only`，写入返回 `25006`，无论命名空间是否可达。
+- 要可写，登记时不写 `READ_ONLY`，或写 `READ_ONLY = false`。
+
+清理只读示例库：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE remote_ro;
+PURGE DATABASE remote_ro;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 5. 本地位置加 `ENDPOINT` 也算远端库
+
+`ENDPOINT` 一旦给出就按远端库登记，`LOCATION` 写本地路径也一样：`storage` 为 `remote`，`ownership` 为 `read-write`，不创建本地目录：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_local;
+PURGE DATABASE IF EXISTS remote_local;
+CREATE DATABASE remote_local LOCATION '/tmp/hyleon-example/remote-local' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+SELECT datname, storage, ownership, endpoint, location, state FROM pg_catalog.pg_database WHERE datname = 'remote_local';
+DROP DATABASE remote_local;
+PURGE DATABASE remote_local;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname    | storage | ownership  |       endpoint        |            location             | state
+--------------+---------+------------+-----------------------+---------------------------------+-------
+ remote_local | remote  | read-write | http://127.0.0.1:9000 | /tmp/hyleon-example/remote-local | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `storage` 是 `remote`，`ownership` 是 `read-write`，`location` 是给出的本地路径原样。
+- 这个组合下 `CREATE DATABASE` 不会创建 `/tmp/hyleon-example/remote-local` 目录；本地路径只作为命名空间的目标被记录下来。
+- 要本地库，就不要写 `ENDPOINT`；要远端库，就把 `LOCATION` 写成命名空间地址。
+
+## 6. 远端库的删除、恢复与清理
+
+远端库与本地库走同一套生命周期：`DROP` 把状态改为 `dropped` 并保留登记，`RESTORE` 改回 `live`，`PURGE` 物理删除登记行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_lake;
+PURGE DATABASE IF EXISTS remote_lake;
+CREATE DATABASE remote_lake LOCATION 's3://lakehouse/analytics' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+DROP DATABASE remote_lake;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'remote_lake';
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'remote_lake' ORDER BY object_type, object_name;
+RESTORE DATABASE remote_lake;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'remote_lake';
+DROP DATABASE remote_lake;
+PURGE DATABASE remote_lake;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'remote_lake';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+
+ object_type | object_name |  state
+-------------+-------------+---------
+ database    | remote_lake | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+   datname   | state
+-------------+-------
+ remote_lake | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+- `DROP DATABASE` 把库标记为 `dropped`：`pg_database` 只列 `live` 的库，删除后按名字查 `pg_database` 是 0 行；`dropped` 状态在 `pg_relations` 的 `database` 行里看。`RESTORE DATABASE` 改回 `live`，`storage`、`ownership`、`endpoint` 都不变。
+- `DROP DATABASE`、`RESTORE DATABASE` 与 `PURGE DATABASE` 都返回 `ok` 结果集，不是命令标签。
+- `PURGE DATABASE` 之后 `pg_relations` 里的 `database` 行也删除，`CREATE DATABASE` 能重新开始。
+- 处于 `live` 的远端库会让依赖列举 catalog 的语句失败（见第 8 节），所以做完就删掉。
+
+## 7. 错误分支（实测）
+
+下面这组错误按场景触发一次，`-- ERROR:` 注释标出预期 SQLSTATE。
+
+`LOCATION` 写成 `s3://...` 却不给 `ENDPOINT` 时，服务端按本地库处理，去读该地址的占用标记失败，返回 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_noep;
+PURGE DATABASE IF EXISTS remote_noep;
+-- ERROR: 58030
+CREATE DATABASE remote_noep LOCATION 's3://lakehouse/analytics';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  58030
+```
+
+- 对象存储或命名空间地址必须配 `ENDPOINT`；不给 `ENDPOINT` 时按本地库处理，服务端会去读该地址上的占用标记，对象存储地址没有可用凭据就返回 `58030`。
+- 错误发生在 `CREATE DATABASE` 本身，登记行不落库。
+
+给已存在的库名再 `CREATE` 一次、位置不同报 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_dup;
+PURGE DATABASE IF EXISTS remote_dup;
+CREATE DATABASE remote_dup LOCATION 's3://lakehouse/a' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+-- ERROR: 42P07
+CREATE DATABASE remote_dup LOCATION 's3://lakehouse/b' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+DROP DATABASE remote_dup;
+PURGE DATABASE remote_dup;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P07
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 同名库已存在时报 `42P07`，不迁移也不改位置；`IF NOT EXISTS` 且位置与只读属性一致时返回 `ok`。
+- `DROP` 之后同名库处于 `dropped`，再 `CREATE` 同样报 `42P07`，要先 `PURGE` 或 `RESTORE`。
+
+对 `live` 的库执行 `PURGE` 返回 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_live;
+PURGE DATABASE IF EXISTS remote_live;
+CREATE DATABASE remote_live LOCATION 's3://lakehouse/live' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+-- ERROR: 42P01
+PURGE DATABASE remote_live;
+DROP DATABASE remote_live;
+PURGE DATABASE remote_live;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P01
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `PURGE` 只作用于 `dropped` 的对象；对 `live` 的库执行返回 `42P01`，库仍是 `live`。
+- 删除当前会话的默认库返回 `42804`；先 `USE hyleon` 或别的库再删（与本地库相同）。
+
+## 8. 限制与常见问题
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 远端库的 `SHOW TABLES`、`SHOW SCHEMAS`、写入都报 `25006` | 命名空间不可达，库被降级为只读 | 核对 `ENDPOINT` 与服务端可达性；改地址需删库重登记 |
+| 只要有一个 `live` 的不可达远端库，`SHOW TABLES`、`SHOW SCHEMAS` 就报 `25006`，连 `SHOW TABLES FROM hyleon.public` 也一样 | `SHOW` 的 system catalog 查询会枚举挂载的全部 catalog（含远端库） | 先删掉或 `DROP` 不可达的远端库再执行 `SHOW`；或用 `pg_catalog` 直接查目录 |
+| 只读远端库写入报 `25006` | `ownership = read-only` | 去掉 `READ_ONLY` 重建，或换可写命名空间 |
+| `LOCATION 's3://...'` 报 `58030` | 给了对象存储地址但没给 `ENDPOINT` | 补 `ENDPOINT`，或改用本地目录 |
+| 给已存在库名 `CREATE` 报 `42P07` | 同名库已存在或处于 `dropped` | 换名、`RESTORE` 或先 `PURGE` |
+| 对 `live` 的库 `PURGE` 报 `42P01` | `PURGE` 只清理 tombstone | 先 `DROP` 再 `PURGE` |
+| 删除当前默认库报 `42804` | 当前会话默认 catalog 是目标库 | 先 `USE hyleon` 或别的库 |
+
+| 问题 | 回答 |
+| --- | --- |
+| 远端库的 `storage` 与 `ownership` 怎么定 | 给 `ENDPOINT` 就是 `remote`；`READ_ONLY = true` 是 `read-only`，否则 `read-write` |
+| 远端库会把数据拷贝到本地吗 | 不会；数据由命名空间服务提供，本实例只保存登记行 |
+| `LOCATION` 写本地路径加 `ENDPOINT` 是什么 | 仍按远端库登记，本地目录不会创建 |
+| 命名空间不可达时还能查吗 | 登记仍可用；`SELECT 1` 这类不碰远端的查询照常，需要列举或写入远端的语句返回 `25006` |
+| 怎么改 `ENDPOINT` | 当前版本 `ALTER DATABASE` 不支持改 `ENDPOINT`；删库后重新登记 |
+| 远端库与本地库生命周期一样吗 | 一样：`DROP` → `dropped`、`RESTORE` → `live`、`PURGE` 删除登记行 |
+
+## 9. 相关
+
+- [CREATE DATABASE](/sql-language/ddl/create-database/)
+- [DROP DATABASE](/sql-language/ddl/drop-database/)
+- [RESTORE](/sql-language/ddl/restore/)
+- [PURGE](/sql-language/ddl/purge/)
+- [数据库操作指南](/sql-language/guides/databases/)
+- [ATTACH](/sql-language/other-statements/attach/)
+- [ATTACH ...（数据集存储）](/sql-language/other-statements/attach-dataset/)
+- [服务端配置与启动校验指南](/sql-language/guides/server-configuration/)
+- [凭据与 secret 完整指南](/sql-language/guides/secrets-and-credentials/)
+- [对象存储完整指南](/sql-language/guides/object-storage/)
+- [存储与生命周期](/administration/storage-and-lifecycle/)
+- [错误码](/appendixes/errors/)
+- [外部资源、连接与 DISCONNECT 实测](/sql-language/guides/external-resources-and-connections/)：外部资源与 `CONNECT` 的逐条实测。

@@ -1,0 +1,615 @@
+---
+title: 查询调优
+description: 快速开始：固定基线、读计划、改写谓词、建单列索引、刷新统计并复测慢查询。
+sidebar:
+  order: 41
+---
+
+## 本章范围
+
+完成[SQL 执行过程](/tutorial/how-sql-executes/)与[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)后，用本页在示例表上走一遍调优闭环：固定基线与统计、读计划、改写谓词与分页、建单列索引、刷新统计并复测，每次都只改一个变量。完整方法与反模式见[查询调优](/sql-language/query-tuning/)，计划字段见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)。本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；示例在 `analytics` 库的 `public` schema 下执行。
+
+## 1. 准备示例表
+
+在 `analytics` 库的 `public` schema 下创建 `events` 并写入六行；`label` 有三类取值、`score` 各不相同，后续每个改写都在同一份数据上复测：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_label_idx;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (
+    id    BIGINT,
+    label VARCHAR,
+    ts    BIGINT,
+    score DOUBLE
+);
+INSERT INTO public.events VALUES
+    (1, 'alpha', 10, 0.9),
+    (2, 'beta',  20, 0.4),
+    (3, 'alpha', 30, 0.7),
+    (4, 'gamma', 40, 0.2),
+    (5, 'beta',  50, 0.8),
+    (6, 'alpha', 60, 0.5);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+- `CREATE DATABASE ... LOCATION` 登记数据位置；`USE analytics` 把会话默认 catalog 切到 `analytics`，后续块都在这条会话里执行。
+- `DROP INDEX IF EXISTS` 与 `DROP TABLE IF EXISTS` 让准备块可以重复运行；`DROP INDEX` 返回 `Count` 结果集，`DROP TABLE` 返回命令标签。
+- `CREATE OR REPLACE TABLE` 先删除同名表再重建；`INSERT` 返回 `Count` 结果集与 `INSERT 0 6` 标签。
+- 准备块之后的每个示例都依赖这张表，改数据前先固定一份基线。
+
+## 2. 固定基线与统计
+
+调优前先给数据拍一份基线：`ANALYZE TABLE` 写入统计摘要，`pg_class` 的扩展列给出摘要与空间：
+
+```sql
+ANALYZE TABLE public.events;
+SELECT reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         6 |              1 |      38067 | lance-version:000000000002
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         6 |         1 |      36565
+(1 row)
+```
+
+- `ANALYZE TABLE` 返回一行摘要（catalog、schema、table、`row_count`、`fragment_count`、`disk_bytes`、`snapshot_id`）；`reltuples`、`fragments` 与 `disk_bytes` 来自统计摘要与元信息。
+- `disk_bytes`、`snapshot_id` 随数据、文件布局与执行次数变化，不要跨实例比较绝对值；`reltuples` 与 `row_count` 是估算行数的来源。
+- 记录这份基线（行数、片段数与查询结果），后面每次只改一个变量再对照。
+- 没有统计摘要时估算行数不可靠；`pg_stats` 当前不收集列统计，始终为空。
+
+## 3. 先读计划
+
+对要调优的查询先看计划，确认谓词落在哪一层、估算行数是多少：
+
+```sql
+EXPLAIN SELECT id, score
+FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                                 explain_value
+---------------+----------------------------------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1                                                          +
+               | └── LanceTableScan_1, path=events.lance, Filters="(label = 'alpha'), optional: Dynamic Filter (score)", rows=1+
+               |
+(1 row)
+```
+
+- `EXPLAIN` 返回 `explain_key` 与 `explain_value` 两列；普通 `EXPLAIN` 的 `explain_key` 是 `physical_plan`，只给计划、不执行语句，`EXPLAIN ANALYZE` 才执行并把 `explain_key` 换成 `analyzed_plan`，补上 `actual_rows`、`act_bytes` 与耗时。
+- 计划文本是一棵两层的树：根算子是排序截断（`TopN_2`，`Order By="score DESC, id ASC"`，`Top=2`），子节点是扫描（`LanceTableScan_1`，`path=events.lance`）；每行末尾的 `rows=1` 是估算行数，`+` 是 psql 对多行值的行尾标记，不属于计划内容。
+- 谓词只依赖扫描列（这里是 `label` 与 `score`）时会下推到扫描节点：`Filters="(label = 'alpha'), optional: Dynamic Filter (score)"` 就挂在扫描节点那一行上；估算行数看 `rows=1`，它来自上一节 `ANALYZE TABLE` 写的统计摘要。
+- 算子名、参数名与顺序属于内部细节，跨版本可能变化；判断依据是谓词是否出现在扫描节点那一行、谓词与 `rows` 是否贴合，而不是算子名本身。改写后再看一次计划，对比谓词位置与估算行数，而不是只看耗时数字。
+
+## 4. 改写谓词并对照结果
+
+把过滤写成只依赖扫描列的形式：`label = 'alpha'` 与 `score >= 0.7` 都直接比较列：
+
+```sql
+SELECT id, score FROM public.events
+WHERE label = 'alpha' AND score >= 0.7
+ORDER BY score DESC, id;
+```
+
+```text
+ id | score
+----+-------
+  1 |   0.9
+  3 |   0.7
+(2 rows)
+```
+
+- 结果与改写前一致：`ORDER BY score DESC, id` 让并列分数也有确定顺序；改写的第一要求是结果集不变。
+- 对列包函数（例如 `lower(label) = 'alpha'`）、两侧都做类型转换或运行期参数参与，谓词通常无法下推；把函数在常量侧或应用层处理，或写入时统一大小写。
+- `EXPLAIN` 里出现 `Filters=(lower(label) = 'alpha')` 仍在下层只是说明表达式被下推，能否用索引取决于索引列；索引匹配的是 `label` 原值。
+- 一次只改一条：先改谓词，复测结果与计划，再加索引。
+
+把 `label` 包进函数后，计划里的过滤确实仍然出现在扫描节点上，但表达式本身留在了 `Filters=` 里；把它和上一节的计划对照，看的是过滤位置有没有变、谓词写法有没有变：
+
+```sql
+EXPLAIN SELECT id, score
+FROM public.events
+WHERE lower(label) = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                                     explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1                                                                 +
+               | └── LanceTableScan_1, path=events.lance, Filters="(lower(label) = 'alpha'), optional: Dynamic Filter (score)", rows=1+
+               |
+(1 row)
+```
+
+- `Filters=` 里变成 `(lower(label) = 'alpha')`：过滤仍然在扫描节点上，但表达式里的列已经被函数包住，后面对 `label` 原值建的单列索引匹配不上这样的谓词。
+- 计划形状本身不能证明“用了索引”；索引是否匹配，看谓词是否是对索引列的裸比较，见下一节建索引后的 `EXPLAIN ANALYZE`。
+
+## 5. 建单列索引
+
+`label` 是等值过滤的高频列，为它建一个单列 `BTREE` 索引：
+
+```sql
+CREATE INDEX events_label_idx ON public.events USING BTREE (label);
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                   MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_label_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":6,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- 当前索引只建一列；多列过滤拆成多个单列索引，等值与范围过滤用 `BTREE`，文本检索用 `INVERTED`，向量近邻用 `IVF_*`。
+- 返回 `Mode`、`Target` 与 `MetricsJSON` 三列：`rows_indexed` 核对索引覆盖行数，`size_bytes` 随数据与构建参数变化。
+- 建索引后重新执行 `ANALYZE TABLE`，避免估算仍按旧分布；索引是否生效看计划里谓词是否落在扫描节点，而不是看感觉。
+- 写多的表少建索引：索引随写入增长，需要维护；删除索引不会立即回收空间，按维护窗口 `VACUUM`。
+
+用 `SHOW INDEXES` 确认索引存在与覆盖情况：
+
+```sql
+SHOW INDEXES FROM public.events;
+```
+
+```text
+    index_name    | index_type | columns | rows_indexed | size_bytes | details
+------------------+------------+---------+--------------+------------+---------
+ events_label_idx | BTREE      | label   |            6 |       1462 | {}
+(1 row)
+```
+
+- `rows_indexed` 与表行数核对；部分覆盖时只计被覆盖 fragment 的活跃行数，未覆盖部分见 `pg_catalog.hyleon_index` 的 `uncovered_fragments`。
+- `size_bytes` 来自当前版本同步的段文件列表，随数据量、索引类型与维护变化。
+
+建完索引后重跑同一条查询并加 `ANALYZE`，看实际行数与扫描行数；`Filters=` 里的 `label = 'alpha'` 没有变，扫描节点读到的 3 行就是满足过滤的全部行（外层 `LIMIT 2` 只返回两行）：
+
+```sql
+EXPLAIN ANALYZE SELECT id, score
+FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                                                                                             explain_value
+---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1, actual_rows=2, act_bytes=32 bytes, time=45.83us                                                                                                                                 +
+               | └── TableScan_1, path=events.lance, Filters="(label = 'alpha'), optional: Dynamic Filter (score)", scan_wall=2.58ms, scan_parallelism=1, rows_scanned=3, bytes_decoded=96, ..., rows=1, actual_rows=3, act_bytes=48 bytes, time=2.42ms+
+               |
+(1 row)
+```
+
+- `explain_key` 变成 `analyzed_plan`；根算子多了 `actual_rows=2`（返回两行）、`act_bytes` 与 `time`，扫描节点多了 `scan_wall`、`scan_parallelism`、`rows_scanned` 与 `bytes_decoded`。
+- 估算 `rows=1` 与实际 `actual_rows=3` 的差距来自统计摘要只有行数类信息；`time` 与 `scan_wall` 随机器、负载与执行次数变化，只适合同一实例前后对比，不要写进固定输出。
+- 需要更细的下推判定与投影列时用 `EXPLAIN (FORMAT JSON)`；`Filters` 的定义与 JSON 明细见[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)。
+- 建索引后重新执行 `ANALYZE TABLE`，避免估算仍按旧分布；判断索引是否匹配谓词，看谓词是否还在扫描节点的 `Filters=` 里，而不是看计划形状有没有变。
+
+多列索引当前不支持，建索引时返回 `0A000`；需要按过滤列拆成多个单列索引：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+CREATE INDEX events_label_score_idx ON public.events USING BTREE (label, score);
+```
+
+```text
+ERROR:  0A000
+```
+
+## 6. 数据变化后统计会过期
+
+`CREATE INDEX`、`DELETE` 或 `OPTIMIZE` 都会推进数据版本，旧统计摘要不再代表当前数据：上一节建完索引后，`reltuples` 就已经是空（NULL），直到再次 `ANALYZE TABLE`。只追加的 `INSERT` 不写新版本，不会把本来就有效的摘要变过期，但也不会把已经过期的摘要修好；下面的 `INSERT` 之后 `reltuples` 仍是空，`fragments` 从 1 增到 2：
+
+```sql
+INSERT INTO public.events VALUES (7, 'alpha', 70, 0.6);
+SELECT reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+           |         2 |      38341
+(1 row)
+```
+
+- `reltuples` 为空是因为建索引写出的新版本让摘要过期了，`INSERT` 没有把它修好；要恢复估算，必须重新执行 `ANALYZE TABLE`。
+- `fragments` 从 1 增到 2 说明写入生成了新片段；新片段上的数据不会自动进到已有的索引，见下一节索引覆盖。
+- 估算行数为空时计划估算不可靠；先刷新统计，再判断计划或改写。
+- `INSERT` 先输出 `Count` 结果集再输出 `INSERT 0 1` 标签，按实际执行顺序记录。
+
+刷新统计后 `reltuples` 恢复为准确行数：
+
+```sql
+ANALYZE TABLE public.events;
+SELECT reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         7 |              2 |      80265 | lance-version:000000000004
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         7 |         2 |      38341
+(1 row)
+```
+
+- `ANALYZE TABLE` 只为当前数据集版本写一行摘要；`row_count` 与 `reltuples` 都变成 7。
+- 数据分布变化大时估算偏差要靠实际执行对照；统计摘要只记行数类信息，不收集列统计。
+
+## 7. 改写分页
+
+大偏移量分页先扫描再丢弃前 N 行；用基于上一页最后排序键的键值分页替代：
+
+```sql
+SELECT id, label, score FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+ id | label | score
+----+-------+-------
+  1 | alpha |   0.9
+  3 | alpha |   0.7
+(2 rows)
+```
+
+第二页用上一页最后一行 `(score, id) = (0.7, 3)` 作为过滤条件，排序与限制保持不变：
+
+```sql
+SELECT id, label, score FROM public.events
+WHERE label = 'alpha'
+  AND (score, id) < (0.7, 3)
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+ id | label | score
+----+-------+-------
+  7 | alpha |   0.6
+  6 | alpha |   0.5
+(2 rows)
+```
+
+- 键值分页把“扫描并丢弃前 N 行”变成“按排序键范围定位”，扫描量不随页码增长；需要固定的排序键（这里是 `score DESC, id`）。
+- 两页合起来正好覆盖 `label = 'alpha'` 的 4 行（id 1、3、7、6），与上面的结果集一致。
+- 没有 `ORDER BY` 的 `LIMIT` 结果不保证稳定；并列的排序键要补第二个键（这里是 `id`）。
+- `(score, id) < (0.7, 3)` 使用行值比较，与 `score < 0.7 OR (score = 0.7 AND id < 3)` 等价。
+
+## 8. 改写聚合
+
+先过滤再聚合，减少参与聚合的行；结果是确定的聚合值：
+
+```sql
+SELECT label, count(*) AS rows_n, round(avg(score), 2) AS avg_score
+FROM public.events
+WHERE label IN ('alpha', 'beta')
+GROUP BY label
+ORDER BY label;
+```
+
+```text
+ label | rows_n | avg_score
+-------+--------+-----------
+ alpha |      4 |      0.68
+ beta  |      2 |       0.6
+(2 rows)
+```
+
+- 聚合列名按实测记录（这里是 `rows_n` 与 `avg_score`）；聚合结果加 `ORDER BY` 才确定顺序。
+- 过滤在 `WHERE`，聚合结果的过滤在 `HAVING`；`GROUP BY` 前先收窄输入行，聚合后行数减少再连接。
+- 聚合真实计数按数据计算：`alpha` 有 4 行（1、3、6、7），`beta` 有 2 行。
+
+## 9. 索引覆盖与维护
+
+索引只覆盖建索引时的片段集合；之后写入生成的片段、或删除带来的版本变化，都会让覆盖出现缺口。上一节写入的行落在新片段 1 上，它没有进到第 5 节建的索引里；再删掉一行并重新分析，看 `pg_catalog.hyleon_index` 的覆盖列：`rows_indexed` 降到 5，`covered_fragments` 还是 `{0}`，片段 1 列在 `uncovered_fragments` 里：
+
+```sql
+DELETE FROM public.events WHERE id = 2;
+ANALYZE TABLE public.events;
+SELECT index_name, index_type, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         6 |              2 |      83937 | lance-version:000000000006
+(1 row)
+
+    index_name    | index_type | rows_indexed | covered_fragments | uncovered_fragments
+------------------+------------+--------------+-------------------+---------------------
+ events_label_idx | BTREE      |            5 | {0}               | {1}
+(1 row)
+```
+
+- `covered_fragments` 与 `uncovered_fragments` 是片段编号集合；`uncovered_fragments` 非空说明查询这个表时，落在未覆盖片段上的行要回退扫描。
+- `rows_indexed` 只计被覆盖片段的活跃行数；它与 `row_count` 的差值就是完整索引没覆盖到的部分。
+- 覆盖缺口不会自己消失；`VACUUM` 只回收旧版本，不碰索引；`OPTIMIZE` 默认会内联做索引维护（见 [OPTIMIZE](/sql-language/other-statements/optimize/)），不想让它顺手改索引时写 `index_maintenance = false`。
+
+用 `CREATE INDEX ... WITH (mode = 'append')` 做索引维护，把新片段追进索引；返回的 `MetricsJSON` 里 `mode` 变成 `append`，`added_fragments` 是被追加的片段：
+
+```sql
+CREATE INDEX events_label_idx ON public.events USING BTREE (label) WITH (mode = 'append');
+SELECT index_name, index_type, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                                                       MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_label_idx","created":false,"dataset_version_before":6,"dataset_version_after":7,"segments_before":1,"segments_after":2,"rows_indexed":6,"size_bytes":2702,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+    index_name    | index_type | rows_indexed | covered_fragments | uncovered_fragments
+------------------+------------+--------------+-------------------+---------------------
+ events_label_idx | BTREE      |            6 | {0,1}             | {}
+(1 row)
+```
+
+- `mode = 'append'` 只处理未覆盖的片段（这里请求与追加的都是 `[1]`），已有片段不重建；`mode = 'create'` 会重建整个索引，`mode = 'merge'` 合并已有索引段。
+- 维护后 `covered_fragments` 变成 `{0,1}`、`uncovered_fragments` 为空；`size_bytes` 随追加的段变化，不跨实例比较绝对值。
+- 索引维护模式在事务里可以执行，但立刻生效、不随 `ROLLBACK` 撤销；`CREATE INDEX`（`mode = 'create'`）与 `DROP INDEX` 才随事务提交或回滚。
+- 写多的表少建索引：索引随写入增长，需要维护；删除索引不会立即回收空间，按维护窗口 `VACUUM`。
+
+索引维护与统计刷新的错误分支同样是实测的：未知的 `mode` 值返回 `42804`；在事务里执行索引维护模式仍会成功但不随回滚撤销；对不存在的表执行 `ANALYZE TABLE` 返回 `42P01`；`psql` 默认不在错误处中止，`BEGIN`/`ROLLBACK` 与后续语句照常输出：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_label_idx ON public.events USING BTREE (label) WITH (mode = 'bogus');
+BEGIN;
+CREATE INDEX events_label_idx ON public.events USING BTREE (label) WITH (mode = 'append');
+ROLLBACK;
+SELECT index_name, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE index_name = 'events_label_idx';
+-- ERROR: 42P01
+ANALYZE TABLE public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42804
+BEGIN
+  Mode  |                  Target                   |                                                                                                                                                       MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_label_idx","created":false,"dataset_version_before":5,"dataset_version_after":6,"segments_before":1,"segments_after":2,"rows_indexed":7,"size_bytes":2702,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ROLLBACK
+    index_name    | covered_fragments | uncovered_fragments
+------------------+-------------------+---------------------
+ events_label_idx | {0,1}             | {}
+(1 row)
+
+ERROR:  42P01
+```
+
+- `mode` 只接受 `create`、`append`、`merge`、`retrain`、`consolidate`；写法错误返回 `42804`，与 `CREATE INDEX` 选项组合的报错同码。
+- 索引维护模式在事务内可执行但立即生效、不随事务回滚，放在自动提交下执行；`ROLLBACK` 后覆盖仍是 `{0,1}`。
+- `ANALYZE TABLE` 对不存在的表返回 `42P01`（对象不存在）；先确认表名与 schema。
+
+## 10. 用 JSON 明细看下推判定
+
+普通 `EXPLAIN` 只给计划文本；要程序化读取下推判定、投影列与估算基数，用 `EXPLAIN (FORMAT JSON)`。同一条查询的输出是一段 JSON 数组：根节点有 `name`、`children` 与 `extra_info`，扫描节点的 `extra_info` 里有下推判定、`Filters` 与 `Projections`（字段名以实际输出为准）：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, score
+FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                 explain_value
+---------------+--------------------------------------------------------------------------------
+ physical_plan | [                                                                             +
+               |     {                                                                         +
+               |         "name": "TOP_N",                                                      +
+               |         "children": [                                                         +
+               |             {                                                                 +
+               |                 "name": "__LANCE_TABLE_SCAN",                                 +
+               |                 "children": [],                                               +
+               |                 "extra_info": {                                               +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |                     "Lance Explain Verbose": "false",                         +
+               |                     "Lance Pushed Filter Parts": "1",                         +
+               |                     "Lance Pushdown Verdicts": "comparison:pushable",         +
+               |                     "Lance Dataset Cache Hit": "false",                       +
+               |                     "Lance Sampling Pushdown": "false",                       +
+               |                     "Lance Limit Offset Pushdown": "false",                   +
+               |                     "Lance Limit": "none",                                    +
+               |                     "Lance Offset": "0",                                      +
+               |                     "Lance Filter IR Bytes (Bind)": "39",                     +
+               |                     "Lance MemWAL": "true",                                   +
+               |                     "Projections": [                                          +
+               |                         "id",                                                 +
+               |                         "score"                                               +
+               |                     ],                                                        +
+               |                     "Filters": [                                              +
+               |                         "(label = 'alpha')",                                  +
+               |                         "optional: Dynamic Filter (score)"                    +
+               |                     ],                                                        +
+               |                     "Estimated Cardinality": "1"                              +
+               |                 }                                                             +
+               |             }                                                                 +
+               |         ],                                                                    +
+               |         "extra_info": {                                                       +
+               |             "Top": "2",                                                       +
+               |             "Order By": [                                                     +
+               |                 "score DESC",                                                 +
+               |                 "id ASC"                                                      +
+               |             ],                                                                +
+               |             "Estimated Cardinality": "1"                                      +
+               |         }                                                                     +
+               |     }                                                                         +
+               | ]
+(1 row)
+```
+
+- `comparison:pushable` 说明比较谓词可下推；`Projections` 只列查询用到的列（`id` 与 `score`），只选需要的列能减少扫描解码的列数。
+- `Filters` 是下推到扫描的谓词列表；`Estimated Cardinality` 是估算基数。字段名属于内部细节，随版本调整，只抽取下推判定、过滤与估算基数三类字段即可。
+- 需要实际行数时改用 `EXPLAIN ANALYZE`，需要下推判定与投影列时用 `EXPLAIN (FORMAT JSON)`；`EXPLAIN (FORMAT nonsense)` 这类未知格式返回 `22P02`，不会降级成文本计划：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+EXPLAIN (FORMAT nonsense) SELECT 1;
+```
+
+```text
+ERROR:  22P02
+```
+
+- 当前不收集列统计：`pg_catalog.pg_stats` 始终为空，估算只来自 `ANALYZE TABLE` 写的行数摘要；倾斜数据上估算偏差要用 `EXPLAIN ANALYZE` 的实际行数（`rows_scanned`、`actual_rows`）对照。确认这一点的语句：
+
+```sql
+SELECT count(*) AS stats_rows
+FROM pg_catalog.pg_stats
+WHERE tablename = 'events';
+```
+
+```text
+ stats_rows
+------------
+          0
+(1 row)
+```
+
+## 11. 反模式与改写对照
+
+| 反模式 | 问题 | 改写 |
+| --- | --- | --- |
+| `SELECT *` | 读全部列，网络与解码浪费 | 只选需要的列 |
+| 对列包函数，如 `lower(col) = 'x'` | 谓词无法下推，索引不匹配 | 常量侧处理或写入时统一大小写 |
+| `NOT IN` 带空值 | 结果可能为空 | 改 `NOT EXISTS` 或排除空值 |
+| 相关子查询 | 外层每行执行一次 | 改连接或窗口 |
+| 无 `ORDER BY` 的 `LIMIT` | 结果不固定 | 加排序键 |
+| 大偏移 `OFFSET` | 扫描并丢弃前 N 行 | 键值分页 |
+| 全表 `DISTINCT` | 排序与哈希开销大 | 确认粒度，必要时改 `GROUP BY` |
+| 多次扫描同一子查询 | 重复计算 | `WITH` 分步并看计划 |
+| 逐行写入 | 网络往返多 | `COPY` 或批量事务 |
+| 统计过期 | 估算行数偏差 | `ANALYZE TABLE` 刷新摘要 |
+| 索引只覆盖建索引时的片段 | 写入后 `uncovered_fragments` 不为空 | 看 `pg_catalog.hyleon_index`，用 `mode = 'append'` 补覆盖 |
+
+## 12. 复测与记录
+
+每次只改一个变量，并记录前后对照：
+
+| 字段 | 内容 |
+| --- | --- |
+| 查询 | 语句与参数 |
+| 数据 | 表规模、版本与统计摘要（`row_count`、`reltuples`） |
+| 改前 | 计划要点、谓词位置、扫描行数、返回行数、耗时 |
+| 改动 | 索引、谓词、统计或参数，只写一个 |
+| 改后 | 同上四项 |
+| 结论 | 保留还是回退，为什么 |
+
+- 同一数据、同一查询、同一参数下对比计划与耗时；不要跨数据量比较。
+- 记录扫描行数、返回行数与墙钟耗时；只看总耗时会掩盖扫描量变化。
+- 改索引后重跑 `ANALYZE TABLE`，避免估算仍按旧分布；把调优前后的计划存档，升版本后比对。
+- 改写未变快时保留更易读的版本并记录计划；改了结果集则先修语义再比性能。
+
+## 13. 检查清单
+
+- 调优目标与固定输入（数据、查询、参数）已确定。
+- 已用 `EXPLAIN` 查看计划、谓词位置与估算行数。
+- 数据变化后统计摘要已用 `ANALYZE TABLE` 刷新。
+- 每次只改一个变量并复测；改写前后结果集与排序一致。
+- 索引列与谓词匹配、写入负载可接受；`SHOW INDEXES` 核对覆盖行数。
+- 大偏移改键值分页，聚合前先过滤。
+- 长语句由客户端取消（返回 `57014`）；服务端没有语句超时参数。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 14. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 加了索引还是慢 | 看谓词是否匹配索引列、是否走了索引；函数包裹与类型转换会破坏匹配 |
+| 为什么 `reltuples` 变成空 | `CREATE INDEX`、`DELETE` 或 `OPTIMIZE` 写出新版本后摘要过期；重新执行 `ANALYZE TABLE` |
+| 为什么计划看起来一样但快了 | 数据量、缓存或统计变化；记录数据版本 |
+| 改完一条语句别的变慢 | 索引与统计影响全局，改完复测关键查询 |
+| 能不能直接改统计数字 | 通过 `ANALYZE TABLE` 刷新，不要手工改 |
+| 长语句超时怎么办 | 缩小范围、拆语句、加过滤；客户端取消返回 `57014` |
+| 为什么分页越来越慢 | 大偏移扫描并丢弃前 N 行，改键值分页 |
+| 怎么判断谓词是否下推 | 看谓词是否出现在扫描节点 |
+| 结果集变了怎么办 | 先核对空值、连接语义与聚合层级，语义正确优先 |
+
+## 15. 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 计划文本随版本变化 | 算子名与文本可能变化 | 关注谓词位置与估算行数 |
+| 统计不含列级信息 | 倾斜数据估算偏差 | 用实际行数验证 |
+| 无服务端语句超时参数 | 长查询需客户端取消 | 缩小范围、加过滤与客户端超时 |
+| 索引仅支持单列 | 多列条件需要拆分 | 建多个单列索引 |
+| 索引维护有成本 | 写多表索引拖慢写入 | 控制索引数量并安排维护 |
+| 并发与维护影响代价 | 复测结果波动 | 固定窗口与数据版本 |
+
+## 16. 相关
+
+- [SQL 执行过程](/tutorial/how-sql-executes/)
+- [用 EXPLAIN 看性能](/tutorial/explain-and-performance/)
+- [查询调优](/sql-language/query-tuning/)
+- [用 EXPLAIN 看性能完整指南](/sql-language/guides/explain-and-performance/)
+- [索引](/tutorial/indexes/)
+- [维护与升级](/tutorial/maintenance/)
+- [快速开始](/tutorial/)

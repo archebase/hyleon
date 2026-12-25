@@ -1,0 +1,521 @@
+---
+title: 日期时间特殊值与纳秒精度实测
+description: "日期时间类型的取值域与精度、infinity 与 -infinity 的写法、显示、比较、排序、聚合与运算、纳秒精度类型的显示与四舍五入、时区对 TIMESTAMPTZ_NS 显示的影响、线协议二进制编码里的 infinity 哨兵与微秒偏移，以及越界、转换与函数调用的错误分支。"
+sidebar:
+  order: 86
+---
+
+## 本页范围
+
+日期时间的日常用法在[日期与时间](/tutorial/datetime/)与[复合类型与日期时间完整指南](/sql-language/guides/compound-types-and-datetime/)里按“解析 → 取字段 → 分桶 → 时区”走了一遍；本页只补两种容易被忽略、写进表里或跨语言传输时会出问题的边界：
+
+- **无穷值**：`DATE`、`TIMESTAMP`、`TIMESTAMPTZ` 及其 `_S`、`_MS`、`_NS` 精度类型可以表示正无穷 `infinity` 与负无穷 `-infinity`，用来表达“至今”“早于一切”“没有上界的时间”。
+- **纳秒精度类型**：`TIMESTAMP_NS`、`TIMESTAMPTZ_NS` 与 `TIME_NS` 存的是纳秒，但转为微秒精度（`TIMESTAMP`、`TIMESTAMPTZ`、`TIME`）或走线协议二进制输出时按微秒取值，本页给出可以复现的四舍五入位置。
+- **二进制编码**：`Bind` 结果格式码为 `1` 时，无穷值按 PostgreSQL 的哨兵整数发送，`TIMESTAMPTZ_NS` 按微秒偏移发送，数组里的无穷元素与标量同值。
+
+- 日期时间函数签名与完整清单见[日期时间函数参考](/sql-language/functions-and-operators/datetime/)，函数组合见[字符串、正则与日期时间函数指南](/sql-language/function-guides/strings-regex-datetime/)。
+- 类型显示与映射见[数据类型](/sql-language/data-types/)与[类型转换](/tutorial/casts/)。
+- 线协议二进制逐值编码的完整布局见[二进制结果格式](/sql-language/guides/binary-result-format/)；本页只记日期时间相关的哨兵与纳秒偏移，其余类型不重复。
+- 整表按二进制格式搬运的 `COPY ... FORMAT binary` 与本页无关，文件布局见[COPY 二进制格式实测](/sql-language/guides/binary-copy/)。
+
+输出来自 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例先执行 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。二进制编码的字节来自一个只发原始协议报文的探针（`Parse` → `Bind` 结果格式码 `1` → `Describe(P)` → `Execute` → `Sync`），输出直接从 `RowDescription` 与 `DataRow` 报文抄录，与 `psql` 的文本输出无关。下文的字面量、时间戳与列名都是固定值，输出不随实例与执行时间变化；会话时区默认 `UTC`，带时区的值按 `UTC` 显示，只在第 6 节临时切到 `Asia/Shanghai` 做对照。
+
+## 1. 精度类型与取值域
+
+示例在 `analytics` 库的 `public` schema 下执行，整页可以重跑；先清掉同名旧库再建 `analytics`，后续每个 SQL 块都以 `USE analytics;` 开头：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+```
+
+- `DROP DATABASE` 与 `PURGE DATABASE` 各返回单行 `ok` 结果集；`CREATE DATABASE` 返回 `ok`；`USE` 返回 `SET`；`CREATE SCHEMA IF NOT EXISTS` 返回命令标签 `CREATE SCHEMA`。
+- 建库之后再写数据，目录位置固定为 `/tmp/hyleon-example/analytics`，换实例时按部署位置显示，本页示例与数据无关，只用到字面量。
+
+先把八种日期时间类型的写法与显示放到一起对照，值的类型用 `typeof` 读出来：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT '2026-01-01'::DATE AS d, '12:34:56'::TIME AS t, '2026-01-01 12:00:00'::TIMESTAMP AS ts, '2026-01-01 12:00:00+00'::TIMESTAMPTZ AS tz;
+SELECT '2026-01-01 12:00:00'::TIMESTAMP_S AS ts_s, '2026-01-01 12:00:00.123'::TIMESTAMP_MS AS ts_ms,
+       '2026-01-01 12:00:00.123456789'::TIMESTAMP_NS AS ts_ns, '2026-01-01 12:00:00.123456789+00'::TIMESTAMPTZ_NS AS tz_ns,
+       '12:34:56.123456789'::TIME_NS AS t_ns;
+SELECT typeof('2026-01-01'::DATE) AS a, typeof('12:34:56'::TIME) AS b, typeof('2026-01-01 12:00:00'::TIMESTAMP) AS c,
+       typeof('2026-01-01 12:00:00+00'::TIMESTAMPTZ) AS d, typeof('2026-01-01 12:00:00'::TIMESTAMP_S) AS e,
+       typeof('2026-01-01 12:00:00.123'::TIMESTAMP_MS) AS f, typeof('2026-01-01 12:00:00.123456789'::TIMESTAMP_NS) AS g,
+       typeof('2026-01-01 12:00:00.123456789+00'::TIMESTAMPTZ_NS) AS h, typeof('12:34:56.123456789'::TIME_NS) AS i;
+```
+
+```text
+SET
+     d      |    t     |         ts          |           tz
+------------+----------+---------------------+------------------------
+ 2026-01-01 | 12:34:56 | 2026-01-01 12:00:00 | 2026-01-01 12:00:00+00
+(1 row)
+
+        ts_s         |          ts_ms          |             ts_ns             |              tz_ns               |        t_ns
+---------------------+-------------------------+-------------------------------+----------------------------------+--------------------
+ 2026-01-01 12:00:00 | 2026-01-01 12:00:00.123 | 2026-01-01 12:00:00.123456789 | 2026-01-01 12:00:00.123456789+00 | 12:34:56.123456789
+(1 row)
+
+  a   |  b   |     c     |            d             |      e      |      f       |      g       |       h        |    i
+------+------+-----------+--------------------------+-------------+--------------+--------------+----------------+---------
+ DATE | TIME | TIMESTAMP | TIMESTAMP WITH TIME ZONE | TIMESTAMP_S | TIMESTAMP_MS | TIMESTAMP_NS | TIMESTAMPTZ_NS | TIME_NS
+(1 row)
+```
+
+- `typeof` 的显示名：`TIMESTAMP WITH TIME ZONE` 对应 `TIMESTAMPTZ`，`TIMESTAMPTZ_NS` 与 `TIME_NS` 按类型名原样显示。
+- `TIMESTAMP_S`、`TIMESTAMP_MS` 与 `TIMESTAMP_NS` 都保存完整的时间点，只是精度不同；`TIMESTAMPTZ_NS` 带时区语义，按会话时区显示。
+- 八种类型的字面量写法一致：`TIMESTAMP_NS '...'`、`TIMESTAMPTZ_NS '...'`、`TIME_NS '...'` 都是 `类型名 '字面量'` 的形式，也可以写 `CAST('...' AS 类型)`。
+
+各类型的合法取值域不同，越界在转换时报错；下表给出每种类型实测能写进去的上界与越界时的 SQLSTATE，下界写在下一条说明里：
+
+| 类型 | 实测上界 | 越过时的错误 | 备注 |
+| --- | --- | --- | --- |
+| `DATE` | `5881580-07-10` 之后越界 | `22008` | 存 int32 天，范围很宽，日常碰不到 |
+| `TIMESTAMP`、`TIMESTAMP_S`、`TIMESTAMP_MS`、`TIMESTAMPTZ` | `294247-01-10 04:00:54.775806` 之后越界 | `22008` | 存 int64 微秒 |
+| `TIMESTAMP_NS` | `2262-04-11 23:47:16.854775806` | `22P02` | 下界 `1677-09-21 00:12:43.145224192`，两端越界都报 `22P02` |
+| `TIMESTAMPTZ_NS` | `2262-04-11 23:47:16.854775806+00` | `22008` | 下界 `1677-09-21 00:12:43.145224192+00`，两端越界都报 `22008` |
+| `TIME`、`TIME_NS` | `24:00:00` | `22008` | 下界 `00:00:00`，负时间报 `22008` |
+
+- 纳秒类型的范围窄于 `TIMESTAMP`：`'0839-01-01 00:00:00'::TIMESTAMP` 可以，`::TIMESTAMP_NS` 报 `22P02`。
+- `DATE`、`TIMESTAMP` 的范围很宽（`DATE` 存 int32 天、`TIMESTAMP` 存 int64 微秒），日常几乎碰不到；表里给的是实测能写进去的上界，`5881580-07-11`、`294247-01-10 04:00:54.775807` 报 `22008`。
+- `TIMESTAMPTZ_NS` 的上下界在转换时算上时区偏移：带正偏移的同一时刻可能越过上界报 `22008`，见第 8 节。
+- `TIME` 接受 `24:00:00` 这个端点（不是 `23:59:59.999999` 的进位写法），`25:00:00` 与负时间报 `22008`。
+
+## 2. `infinity` 与 `-infinity` 的写法
+
+`DATE`、`TIMESTAMP`、`TIMESTAMPTZ` 与它们的精度变体都接受 `infinity` 与 `-infinity`；解析时大小写不敏感，也可以写成缩写 `inf` 与 `-inf`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT 'infinity'::DATE AS d_inf, '-infinity'::DATE AS d_ninf;
+SELECT 'inf'::DATE AS d_inf_short, 'Infinity'::DATE AS d_inf_case, '-inf'::TIMESTAMP AS ts_ninf_short;
+SELECT 'infinity'::TIMESTAMP AS ts_inf, 'infinity'::TIMESTAMPTZ AS tz_inf, '-infinity'::TIMESTAMPTZ AS tz_ninf;
+SELECT 'infinity'::TIMESTAMP_NS AS ns_inf, '-infinity'::TIMESTAMP_MS AS ms_ninf, '-infinity'::TIMESTAMP_S AS s_ninf, 'infinity'::TIMESTAMPTZ_NS AS tzns_inf;
+```
+
+```text
+SET
+  d_inf   |  d_ninf
+----------+-----------
+ infinity | -infinity
+(1 row)
+
+ d_inf_short | d_inf_case | ts_ninf_short
+-------------+------------+---------------
+ infinity    | infinity   | -infinity
+(1 row)
+
+  ts_inf  |  tz_inf  |  tz_ninf
+----------+----------+-----------
+ infinity | infinity | -infinity
+(1 row)
+
+  ns_inf  |  ms_ninf  |  s_ninf   | tzns_inf
+----------+-----------+-----------+----------
+ infinity | -infinity | -infinity | infinity
+(1 row)
+```
+
+- 文本显示统一写成小写 `infinity` 与 `-infinity`，不显示偏移与时区；`TIMESTAMPTZ` 的无穷值同样不带 `+00`。
+- 精度类型与对应基础类型用同一套哨兵：`TIMESTAMP_NS 'infinity'`、`TIMESTAMP_S '-infinity'` 都可以写，显示为 `infinity` / `-infinity`。
+- `infinity`、`-infinity` 是日期时间的特殊值，不是字符串：`'infinity'::DATE = 'infinity'::DATE` 为真，用 `isfinite` 区分它与有限日期。
+
+无法解析的日期时间字面量报 `22P02`，例如 `'now'` 走 `::DATE` 转换不是合法日期：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT 'now'::DATE AS d;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+- 当前版本不做相对时间关键字解析：`'now'`、`'today'` 走 `::DATE` 或 `::TIMESTAMP` 转换同样报 `22P02`，取当前时间用 `now()` 或 `CURRENT_TIMESTAMP`。
+- 错误 SQLSTATE 出现在 `psql` 的 `ERROR:  22P02` 行里；脚本文件里可能带 `psql:<file>:<行号>:` 前缀，写进文档前删掉前缀。
+
+## 3. 有限性与比较
+
+`isfinite(<日期时间值>)` 判断一个日期时间是否为有限值：有限返回 `t`，`infinity` 与 `-infinity` 都返回 `f`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT isfinite(DATE 'infinity') AS d_inf, isfinite(DATE '-infinity') AS d_ninf, isfinite(DATE '2026-01-01') AS d_ok;
+SELECT isfinite(TIMESTAMP 'infinity') AS ts_inf, isfinite(TIMESTAMPTZ '-infinity') AS tz_ninf, isfinite(TIMESTAMP '2026-01-01 00:00:00') AS ts_ok;
+```
+
+```text
+SET
+ d_inf | d_ninf | d_ok
+-------+--------+------
+ f     | f      | t
+(1 row)
+
+ ts_inf | tz_ninf | ts_ok
+--------+---------+-------
+ f      | f       | t
+(1 row)
+```
+
+- `isfinite` 接受 `DATE`、`TIMESTAMP`、`TIMESTAMPTZ`、`TIMESTAMP_S`、`TIMESTAMP_MS`、`TIMESTAMP_NS`；`TIMESTAMPTZ_NS` 与 `TIME` 没有对应重载，调用报 `42883`（见第 8 节）。
+- 过滤有限行用 `isfinite(d)`，不要写 `d <> 'infinity'`：`infinity` 与 `-infinity` 是不同的值，两个都要判断。
+
+比较与排序把 `-infinity` 排在所有有限值之前、`infinity` 排在所有有限值之后，同一类型内可以直接与有限值比较：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT DATE '-infinity' < DATE '2026-01-01' AS lt_ok, TIMESTAMP 'infinity' > TIMESTAMP '2026-01-01 00:00:00' AS gt_ok, DATE 'infinity' = DATE 'infinity' AS eq_inf;
+```
+
+```text
+SET
+ lt_ok | gt_ok | eq_inf
+-------+-------+--------
+ t     | t     | t
+(1 row)
+```
+
+- 同一类型内 `-infinity < 有限值 < infinity`；`= 'infinity'` 可以用，但排除两个无穷值仍要 `isfinite`。
+- 跨类型比较（如 `DATE 'infinity' < TIMESTAMP 'infinity'`）按共有类型的值比较，结果按实际比较输出，不要依赖隐式转换方向。
+
+## 4. 与 infinity 的加减
+
+给无穷值加减 `INTERVAL` 不会把它变有限，仍是同一方向的无穷值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT DATE 'infinity' + INTERVAL '1 day' AS d_plus, DATE '-infinity' - INTERVAL '1 day' AS d_minus;
+SELECT TIMESTAMP 'infinity' + INTERVAL '1 hour' AS ts_plus, TIMESTAMPTZ '-infinity' + INTERVAL '1 hour' AS tz_plus;
+SELECT DATE '2026-01-01' + INTERVAL '1 day' AS d_ok;
+```
+
+```text
+SET
+  d_plus  |  d_minus
+----------+-----------
+ infinity | -infinity
+(1 row)
+
+ ts_plus  |  tz_plus
+----------+-----------
+ infinity | -infinity
+(1 row)
+
+        d_ok
+---------------------
+ 2026-01-02 00:00:00
+(1 row)
+```
+
+- 无穷值加减 `INTERVAL` 仍是 `infinity` / `-infinity`；`DATE + INTERVAL` 的结果类型变成 `TIMESTAMP`，所以 `d_ok` 显示成 `2026-01-02 00:00:00`。
+- 两个时间戳相减求差值时，无穷值不参与：`infinity - 有限值` 报 `22P02`（第 8 节），不要用减法判断“距离多远”。
+- 要算有限值与无穷值的差，先判断方向再决定用哪个端点，或只对 `isfinite(t)` 的行相减。
+
+## 5. 在表里存 infinity
+
+`infinity` 是可直接写入列的值，排序、`min`/`max` 与 `BETWEEN` 都按第 3 节的顺序处理：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.temporal_bounds;
+PURGE TABLE IF EXISTS public.temporal_bounds;
+CREATE TABLE public.temporal_bounds (id INTEGER, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ);
+INSERT INTO public.temporal_bounds VALUES
+  (1, DATE '2026-01-01', TIMESTAMP '2026-01-01 00:00:00', TIMESTAMPTZ '2026-01-01 00:00:00+00'),
+  (2, DATE 'infinity', TIMESTAMP 'infinity', TIMESTAMPTZ 'infinity'),
+  (3, DATE '-infinity', TIMESTAMP '-infinity', TIMESTAMPTZ '-infinity');
+SELECT id, d, ts, tz FROM public.temporal_bounds ORDER BY d, id;
+SELECT min(d) AS min_d, max(d) AS max_d, count(*) FILTER (WHERE isfinite(d)) AS finite_rows FROM public.temporal_bounds;
+SELECT id FROM public.temporal_bounds WHERE d BETWEEN DATE '2026-01-01' AND DATE 'infinity' ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |     d      |         ts          |           tz
+----+------------+---------------------+------------------------
+  3 | -infinity  | -infinity           | -infinity
+  1 | 2026-01-01 | 2026-01-01 00:00:00 | 2026-01-01 00:00:00+00
+  2 | infinity   | infinity            | infinity
+(3 rows)
+
+   min_d   |  max_d   | finite_rows
+-----------+----------+-------------
+ -infinity | infinity |           1
+(1 row)
+
+ id
+----
+  1
+  2
+(2 rows)
+```
+
+- `ORDER BY d` 把 `-infinity` 排在最前、`infinity` 排在最后；`min`/`max` 取的是两个端点值本身。
+- `count(*) FILTER (WHERE isfinite(d))` 只计有限行；`BETWEEN '2026-01-01' AND 'infinity'` 包含 `infinity` 行，不包含 `-infinity` 行。
+- `public.temporal_bounds` 用完可 `DROP TABLE public.temporal_bounds;` 清理；`CREATE TABLE` 之后先 `DROP`/`PURGE` 同名旧表是示例的可重跑写法。
+
+## 6. 纳秒精度类型的显示与转换
+
+`TIMESTAMP_NS` 显示时保留九位小数；转成 `TIMESTAMP`（微秒精度）时第 7 位到第 9 位四舍五入成六位小数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT '2026-01-01 12:00:00.123456789'::TIMESTAMP_NS AS ns, '2026-01-01 12:00:00.123456789'::TIMESTAMP_NS::TIMESTAMP AS ts;
+SELECT '2026-01-01 12:00:00.1234564'::TIMESTAMP_NS::TIMESTAMP AS down, '2026-01-01 12:00:00.1234565'::TIMESTAMP_NS::TIMESTAMP AS half_up;
+SELECT '12:34:56.123456789'::TIME_NS AS t_ns, '12:34:56.123456789'::TIME_NS::TIME AS t;
+```
+
+```text
+SET
+              ns               |             ts
+-------------------------------+----------------------------
+ 2026-01-01 12:00:00.123456789 | 2026-01-01 12:00:00.123457
+(1 row)
+
+            down            |          half_up
+----------------------------+----------------------------
+ 2026-01-01 12:00:00.123456 | 2026-01-01 12:00:00.123457
+(1 row)
+
+        t_ns        |        t
+--------------------+-----------------
+ 12:34:56.123456789 | 12:34:56.123457
+(1 row)
+```
+
+- `…123456789` 转微秒成 `…123457`；`…1234564` 舍去、`…1234565` 进位，`…1234565` 是半位进上（不是银行家舍入）。
+- `TIME_NS` 与 `TIME` 的关系同 `TIMESTAMP_NS` 与 `TIMESTAMP`：`TIME_NS` 显示九位小数，转 `TIME` 时四舍五入到六位。
+- 要保留纳秒精度就留在 `_NS` 类型里读写；一旦转成微秒类型或走线协议二进制，纳秒位按四舍五入处理。
+
+`TIMESTAMPTZ_NS` 的显示按会话时区换算；二进制与比较不受会话时区影响（第 7 节）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT '2025-01-02 12:34:56.123456789+01'::TIMESTAMPTZ_NS AS tz_ns;
+SET timezone = 'Asia/Shanghai';
+SELECT '2025-01-02 12:34:56.123456789+01'::TIMESTAMPTZ_NS AS tz_ns_shanghai;
+RESET timezone;
+```
+
+```text
+SET
+              tz_ns
+----------------------------------
+ 2025-01-02 11:34:56.123456789+00
+(1 row)
+
+SET
+          tz_ns_shanghai
+----------------------------------
+ 2025-01-02 19:34:56.123456789+08
+(1 row)
+
+RESET
+```
+
+- 字面量里的 `+01` 是输入时区；显示时换成会话时区：`UTC` 下是 `11:34:56…+00`，`Asia/Shanghai` 下是 `19:34:56…+08`。
+- `SET timezone` / `RESET timezone` 是会话级设置，结束时 `RESET` 恢复；`RESET` 返回 `RESET` 命令标签。
+- 显示总是九位小数（有值时），时区偏移显示为 `+00`、`+08` 这类两位偏移。
+
+把带精度的值转成微秒类型时，能用与不能用的转换按实测列在下面：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT CAST(TIMESTAMPTZ_NS '2025-01-02 12:34:56.123456789+01' AS TIMESTAMPTZ) AS to_tz;
+SELECT CAST(TIMESTAMPTZ_NS '2025-01-02 12:34:56.123456789+01' AS TIMESTAMP_NS) AS to_ts_ns;
+SELECT CAST(TIMESTAMP_NS '2025-01-02 12:34:56.123456789' AS TIMESTAMP_MS) AS to_ms, CAST(TIMESTAMP_NS '2025-01-02 12:34:56.123456789' AS TIMESTAMP) AS to_ts;
+SELECT CAST(TIMESTAMPTZ '2025-01-02 12:34:56.123456+00' AS TIMESTAMPTZ_NS) AS tz_to_ns;
+```
+
+```text
+SET
+             to_tz
+-------------------------------
+ 2025-01-02 11:34:56.123457+00
+(1 row)
+
+           to_ts_ns
+-------------------------------
+ 2025-01-02 11:34:56.123456789
+(1 row)
+
+          to_ms          |           to_ts
+-------------------------+----------------------------
+ 2025-01-02 12:34:56.123 | 2025-01-02 12:34:56.123457
+(1 row)
+
+           tz_to_ns
+-------------------------------
+ 2025-01-02 12:34:56.123456+00
+(1 row)
+```
+
+- 可用的方向：`TIMESTAMPTZ_NS` → `TIMESTAMPTZ`（换算到 UTC 并四舍五入到微秒）、`TIMESTAMPTZ_NS` → `TIMESTAMP_NS`（去掉偏移保留纳秒）、`TIMESTAMP_NS` → `TIMESTAMP_MS` / `TIMESTAMP` / `TIMESTAMP_NS`、`TIMESTAMPTZ` → `TIMESTAMPTZ_NS`（补出零点纳秒）。
+- 不可用的方向：`TIMESTAMPTZ_NS` → `TIMESTAMP`、`TIMESTAMP_NS` → `TIMESTAMP_S`，两者都报 `22P02`（第 8 节）。
+- 从微秒类型往纳秒类型转会丢掉更高的精度，只补零不报错：`TIMESTAMPTZ → TIMESTAMPTZ_NS` 的 `…123456` 变成 `…123456000`。
+
+## 7. 线协议二进制编码
+
+`Bind` 的结果格式码为 `1` 时，日期时间按 PostgreSQL 的固定宽度整数发送：`DATE` 是相对 2000-01-01 的天数（4 字节），`TIMESTAMP` 与 `TIMESTAMPTZ` 是相对 2000-01-01 的微秒数（8 字节）。无穷值用整数的最大/最小值作哨兵，不走偏移计算：
+
+```text
+RowDescription d:date(fmt=1) dn:date(fmt=1)
+DataRow d=7fffffff dn=80000000
+RowDescription ts:timestamp(fmt=1) tsn:timestamp(fmt=1)
+DataRow ts=7fffffffffffffff tsn=8000000000000000
+RowDescription tz:timestamptz(fmt=1) tzn:timestamptz(fmt=1)
+DataRow tz=7fffffffffffffff tzn=8000000000000000
+```
+
+- `DATE 'infinity'` 是 `7fffffff`（`INT32_MAX`），`DATE '-infinity'` 是 `80000000`（`INT32_MIN`）。
+- `TIMESTAMP` 与 `TIMESTAMPTZ` 的 `infinity` 是 `7fffffffffffffff`（`INT64_MAX`），`-infinity` 是 `8000000000000000`（`INT64_MIN`）。
+- 哨兵不依赖日期范围换算，也不会与任何有限日期冲突：有限 `DATE` 的最大值换算成偏移是 `7fffd531`，仍小于哨兵 `7fffffff`。
+
+`TIMESTAMP_S`、`TIMESTAMP_MS` 与 `TIMESTAMP_NS` 的无穷值同样按 `timestamp` 的 8 字节哨兵发送；它们的 OID 仍是 `timestamp`，不因精度不同而变化：
+
+```text
+RowDescription ts_s:timestamp(fmt=1) ts_ms:timestamp(fmt=1) ts_ns:timestamp(fmt=1) tz_ns:timestamptz(fmt=1)
+DataRow ts_s=8000000000000000 ts_ms=7fffffffffffffff ts_ns=7fffffffffffffff tz_ns=8000000000000000
+```
+
+- `TIMESTAMP_S '-infinity'` 与 `TIMESTAMP_MS 'infinity'` 分别发 `8000000000000000` 与 `7fffffffffffffff`。
+- `TIMESTAMP_NS 'infinity'` 发 `7fffffffffffffff`；`TIMESTAMPTZ_NS '-infinity'` 的 OID 是 `timestamptz`，发 `8000000000000000`。
+- 客户端按 OID（`date` 1082、`timestamp` 1114、`timestamptz` 1184）解码即可，不需要区分 `_S`/`_MS`/`_NS`。
+
+有限的 `TIMESTAMPTZ_NS` 按微秒偏移发送：纳秒部分四舍五入到微秒后，减 2000-01-01 的微秒偏移：
+
+```text
+RowDescription tz_ns:timestamptz(fmt=1) tz:timestamptz(fmt=1)
+DataRow tz_ns=0002cdb651f43a41 tz=0002cdb72887de40
+```
+
+- `'2025-01-02 12:34:56.123456789+01'::TIMESTAMPTZ_NS` 先换成 UTC 的 `11:34:56.123456789`，再四舍五入到 `11:34:56.123457`，字节是 `0002cdb651f43a41`（789132896123457 微秒）——与 `'2025-01-02 11:34:56.123457+00'::TIMESTAMPTZ` 相同。
+- 同一时刻的 `TIMESTAMPTZ`（微秒精度）是 `0002cdb72887de40`（789132896123456 微秒）；两者差的就是四舍五入进位那 1 微秒。
+- 会话时区不影响二进制字节：`SET timezone = 'Asia/Shanghai'` 后用同一探针取同一行，`tz_ns` 仍是 `0002cdb651f43a41`。
+
+`TIMESTAMP_NS` 到微秒的舍入在二进制输出里同样发生：`…123456789` 的 `ts_ns` 是 `0002cdb72887de41`，比同值 `TIMESTAMP` 的 `0002cdb72887de40` 大 1 微秒。
+
+数组里的无穷元素与标量用同一个哨兵，元素长度按元素类型：
+
+```text
+RowDescription d_arr:date[](fmt=1)
+DataRow d_arr=00000001000000000000043a0000000200000001000000047fffffff0000000480000000
+RowDescription ts_arr:timestamp[](fmt=1)
+DataRow ts_arr=00000001000000000000045a0000000200000001000000087fffffffffffffff000000088000000000000000
+RowDescription tz_arr:timestamptz[](fmt=1)
+DataRow tz_arr=0000000100000000000004a00000000100000001000000087fffffffffffffff
+```
+
+- `['infinity'::DATE, '-infinity'::DATE]` 的数组头之后两个元素各 4 字节：`7fffffff`、`80000000`；数组 OID 是 `date[]`（1182）。
+- `['infinity'::TIMESTAMP, '-infinity'::TIMESTAMP]` 的两个元素各 8 字节：`7fffffffffffffff`、`8000000000000000`；数组 OID 是 `timestamp[]`（1115）。
+- `['infinity'::TIMESTAMPTZ]` 的数组 OID 是 `timestamptz[]`（1185），元素是 8 字节哨兵；用 `TIMESTAMPTZ_NS` 元素时同样由 `timestamptz[]` 承载，元素按微秒偏移，例如 `['2025-01-02 12:34:56.123456789+01'::TIMESTAMPTZ_NS]` 的数组元素是 `0002cdb651f43a41`。
+- 文本格式（格式码 `0`）下同一列显示为 `{infinity,-infinity}`，二进制没有花括号，只有维度段与元素段，布局见[二进制结果格式](/sql-language/guides/binary-result-format/)第 8 节。
+
+## 8. 错误分支
+
+- **无穷值相减**：两个时间戳求差时任意一侧是无穷值都报 `22P02`，不返回无穷差值。
+- **字面量无法解析**：`'now'::DATE` 等非日期文本报 `22P02`。
+- **越界**：`TIMESTAMP_NS` 下界右侧一位仍报 `22P02`；`TIMESTAMPTZ_NS` 上界后报 `22008`。
+- **不支持的重载**：`isfinite` 没有 `TIMESTAMPTZ_NS` 与 `TIME` 的重载，调用报 `42883`。
+- **不支持的转换**：`TIMESTAMPTZ_NS → TIMESTAMP` 与 `TIMESTAMP_NS → TIMESTAMP_S` 报 `22P02`。
+
+无穷值相减示例，单独一块捕获，`-- ERROR:` 标在失败语句上方：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT TIMESTAMP 'infinity' - TIMESTAMP '2026-01-01 00:00:00' AS ts_diff;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+`-infinity` 一侧同样报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT TIMESTAMPTZ '-infinity' - TIMESTAMPTZ '2026-01-01 00:00:00+00' AS tz_diff;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+## 9. 限制与核对清单
+
+- `infinity` 与 `-infinity` 只对 `DATE`、`TIMESTAMP`、`TIMESTAMPTZ` 及其 `_S`/`_MS`/`_NS` 精度类型有意义；`TIME`、`TIME_NS` 没有无穷值，`isfinite` 也不接受它们（`42883`）。
+- `isfinite` 不接受 `TIMESTAMPTZ_NS`，需要判断 `TIMESTAMPTZ_NS` 是否为无穷值时先转 `TIMESTAMPTZ`（会四舍五入到微秒，但不改变是否无穷）。
+- 纳秒精度只保存在 `TIMESTAMP_NS`、`TIMESTAMPTZ_NS`、`TIME_NS` 类型里；转微秒类型或走二进制结果格式时按四舍五入处理，第 7 位的进位会改变微秒值。
+- `TIMESTAMP_NS` 的合法区间只有 `1677-09-21 00:12:43.145224192` 到 `2262-04-11 23:47:16.854775806`，历史的日期必须先确认能落进这个区间再选 `_NS` 类型。
+- `TIMESTAMPTZ_NS` 不能直接转 `TIMESTAMP`；需要微秒时间戳时转 `TIMESTAMPTZ`，或先转 `TIMESTAMP_NS` 再转 `TIMESTAMP`。
+- `SET timezone` 只影响文本显示，不影响二进制编码与比较；跨时区读写时以 UTC 偏移与 OID 为准。
+
+核对清单：
+
+1. 表列存“至今/无上界”用 `DATE`/`TIMESTAMP` 的 `infinity`，不要用 `9999-12-31` 这类魔法值，查询时用 `isfinite(d)` 过滤有限行。
+2. 需要纳秒精度的时间列声明为 `TIMESTAMP_NS` 或 `TIMESTAMPTZ_NS`，并确认写入值在 `1677-09-21` 到 `2262-04-11` 之间。
+3. 客户端解二进制结果时按 OID 处理：`date` 的 `7fffffff`/`80000000` 是无穷哨兵，`timestamp`/`timestamptz` 的 `7fffffffffffffff`/`8000000000000000` 是无穷哨兵。
+4. 不要对可能为无穷值的时间戳做减法求差；先判断 `isfinite` 再用 `date_diff` 或有方向的区间计算。
+5. 转换前确认方向：`TIMESTAMPTZ_NS → TIMESTAMP` 与 `TIMESTAMP_NS → TIMESTAMP_S` 报 `22P02`。
+
+## 10. 相关
+
+- [日期与时间](/tutorial/datetime/)：日期时间的入门练习、截断与分桶、时区换算。
+- [复合类型与日期时间完整指南](/sql-language/guides/compound-types-and-datetime/)：日期时间的解析、格式化、分桶与过滤写法。
+- [二进制结果格式](/sql-language/guides/binary-result-format/)：`Bind` 二进制结果格式的逐列布局、OID 映射与数组维度段。
+- [类型转换](/tutorial/casts/)：`CAST` 与 `::` 的取整、精度与隐式边界。
+- [日期时间函数参考](/sql-language/functions-and-operators/datetime/)：`isfinite`、`date_part`、`date_diff`、`epoch`、`strftime` 等函数的签名与示例。
+- [错误码](/appendixes/errors/)：`22P02`、`22008`、`42883` 的条件与场景。

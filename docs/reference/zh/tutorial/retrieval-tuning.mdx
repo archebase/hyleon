@@ -1,0 +1,1116 @@
+---
+title: 检索调优
+description: 快速开始：理解向量、全文与混合检索的候选、打分与截断，按顺序调参并评估召回。
+sidebar:
+  order: 46
+---
+
+## 本章范围
+
+完成[向量检索](/tutorial/vector-search/)与[全文检索](/tutorial/full-text-and-hybrid-search/)后，用本页练习检索原理与调参：候选与打分、向量索引类型、全文分词、混合融合、过滤时机、召回评估与索引维护。完整原理见[检索是怎么工作的](/sql-language/how-retrieval-works/)，语法与参数见[向量检索](/sql-language/vector-search/)与[混合检索](/sql-language/hybrid-search/)。本页动手示例由 `psql -X -P pager=off` 捕获并去掉行尾空格；计划与明细里的节点名、字段名属于内部细节，随版本变化，正文按当前输出记录并说明判断依据（第 21 节）。
+
+## 1. 检索轮廓
+
+1. 把查询转成检索对象：查询向量，或按分词器切开的查询词。
+2. 找候选：走索引产生候选行，或扫描数据逐行计算。
+3. 打分：向量算距离，文本算相关度。
+4. 合并与截断：按分数排序，取前 k 行，可再按过滤条件筛选。
+
+- “走不走索引”决定候选怎么来：走索引是近似候选，扫描是精确但代价高。
+- 结果是否“正确”，取决于候选是否覆盖了应该返回的行。
+- 检索也是查询计划的一部分：索引是否可用、过滤是否下推、候选是否被截断都会体现在计划里。
+- 写完检索语句后先看 `EXPLAIN` 确认走了预期路径，再看结果是否符合预期。
+
+## 2. 向量检索
+
+- 向量列是定长数组，维度在声明时固定；查询向量维度必须一致。
+- 距离度量由索引的 `metric_type` 决定：`l2`、`cosine`、`dot`。
+- `l2` 是欧氏距离；返回列 `_distance` 是距离的平方，数值越小越近。
+- `cosine` 比较方向，`dot` 是内积；选哪种取决于向量是否归一化、语义是否看长度。
+- 查询向量不能为空；零向量在 `l2` 下与任何向量距离等于对方模长的平方。
+- 距离越小越近，内积越大越相似；排序方向不同，别混用阈值。
+- `l2` 阈值按平方设，别先开方再比较；`cosine` 只看方向，归一化向量时 `cosine` 与 `dot` 排序等价。
+- 图像特征常用 `l2`；嵌入模型通常给归一化向量，此时 `cosine` 与 `dot` 都合理。
+
+## 3. 向量索引类型
+
+| 机制 | 做什么 | 可调参数 |
+| --- | --- | --- |
+| IVF 分区 | 把向量聚成若干簇，查询只探查最近的若干簇 | 建索引时 `num_partitions`，查询时 `nprobes` |
+| 量化 | 用更短编码存向量，减少内存与计算 | `num_bits`、`num_sub_vectors` 或采样率 |
+| HNSW 图 | 分区内再建图，跳着搜索 | `hnsw_m`、`hnsw_ef_construction` 等建图参数 |
+| 重排 | 对候选行用原始向量重算距离 | `refine_factor` 放大候选 |
+
+| 索引 | 特点 | 适用 |
+| --- | --- | --- |
+| `IVF_FLAT` | 不做向量量化，只分簇 | 内存充足、要求高召回 |
+| `IVF_PQ` | 乘积量化，内存占用小 | 大数据量、可接受近似 |
+| `IVF_SQ` | 标量量化 | 中等精度与内存 |
+| `IVF_RQ` | 随机量化 | 维度可被 8 整除时 |
+| `IVF_HNSW_*` | 分区内再用图搜索 | 高召回、可接受建索引时间 |
+
+- `nprobes` 越大，探查分区越多，召回越高、延迟越大。
+- 量化越激进，内存越省、精度越低；高召回时选平坦存储或加大重排。
+- 建索引硬约束：`IVF_PQ` 的 `num_sub_vectors` 要整除维度、训练行数足够、分区数小于行数。
+- 没有索引也能检索（全表扫描），只是代价随数据量线性增长。
+- 向量从哪来：嵌入由外部模型生成，SQL 只负责存储与检索；查询向量与库内向量必须来自同一模型。
+
+## 4. 全文检索
+
+1. 写入与建索引时，按分词器把文本归一化（小写、去标点、可选词干）。
+2. 查询串同样切词，多个词之间是“或”关系：命中任意词即候选，命中词越多分数越高。
+3. 没有索引时按原文精确匹配并区分大小写；有索引时按分词器归一化，默认不区分大小写。
+
+| 参数 | 影响 |
+| --- | --- |
+| `base_tokenizer` | 切词方式 |
+| `language` | 词干与停用词的语言假设 |
+| `stem` | 是否保留词干，开启后不同词形更可能命中同一词 |
+
+- 查询串不解析布尔运算符，也不把引号当短语；需要组合条件时用 SQL 过滤或混合检索。
+- 同一份数据、同一个查询多次执行结果应一致，但分数相同的行为并列、顺序不保证；需要稳定顺序时补第二排序键。
+- 改分词器或 `stem` 会改变命中集合；改索引后重跑基线查询。
+- 没有索引时大小写与标点敏感，建索引后归一化，行为不同不是 bug，是索引语义。
+
+## 5. 混合检索
+
+1. 向量一路取 `k × oversample_factor` 个候选，得到距离。
+2. 文本一路取同样数量的候选，得到分数。
+3. 按行合并：同一行出现两次时，距离取最小、分数取最大。
+4. 两路各自在本批候选内归一化，再加权：`alpha` × 向量相似度 +（1 − `alpha`）× 文本分数。
+5. 按融合分降序取前 `k` 行。
+
+- `alpha` 越大越偏向向量，`oversample_factor` 越大候选越多、融合越稳，代价也越高。
+- 只被一路命中的行，另一路的列是空值。
+- 调参时先固定 `k` 与 `oversample_factor`，再调 `alpha` 方向；最后再调向量召回参数。
+- 混合查询同样受过滤时机与索引覆盖影响。
+
+## 6. 过滤时机
+
+| 时机 | 行为 | 结果 |
+| --- | --- | --- |
+| `prefilter => true` | 先按条件过滤，再在剩下的行里检索 | 返回行数可能不足 `k`，但都满足条件 |
+| `prefilter => false`（默认） | 先检索出 `k` 行，再按条件过滤 | 返回行数可能少于 `k` |
+
+- namespace-backed 表用 `filter` 字符串传条件；数据集表用外层 `WHERE`。
+- 条件选择性高时，先过滤能避免在无关行上算距离；条件选择性低时，先检索更省。
+- 过滤放在外层时，先取 `k` 行再过滤可能不足 `k` 行；提高 `k` 或改 prefilter。
+
+## 7. 调参顺序
+
+1. 先确认语义：距离度量选对、文本列分词器选对、`alpha` 方向对。
+2. 再定索引：按内存与召回要求选类型，用合理分区数建索引。
+3. 再调查询：加大 `nprobes` 或 `refine_factor` 提升召回，观察延迟。
+4. 最后看过滤：选择性高的条件用 prefilter，低选择性放外层。
+5. 每次只改一个参数，用固定查询集对比召回与延迟。
+
+- 普通 `EXPLAIN` 里走索引与全表扫描是同一个检索节点形状（`LanceVectorSearch_1`），不能用节点名判断有没有走索引；判断依据是 `EXPLAIN (FORMAT JSON)` 明细里的索引使用标记与探查数（JSON 里的 `… Use Index` 与 `… Nprobes` 两个字段，实测见第 21 节）。
+- `EXPLAIN (FORMAT JSON)` 明细能看到 `k`、`nprobes`、`refine_factor`、查询维度与下推过滤条件；绑定计划明细里用 `ANNSubIndex`/`ANNIvfPartition` 还是 `KNNVectorDistance` 区分走索引与扫描，实测见第 21 节。
+- `use_index => false` 会强制扫描：适合验证召回、对比结果，不适合生产大表。
+- 统计过期会让计划与代价估算失真；大量写入后跑 `ANALYZE TABLE`。
+
+## 8. 召回评估
+
+- 调参前先有一组固定查询：准备查询向量与对应应命中的行，或已知答案的文本查询。
+- 用 `use_index => false` 跑一次全表扫描作为基线并记录前 `k` 行。
+- 再用索引跑同样查询，比较前 `k` 行与基线的重合比例，这就是召回；同时记录延迟。
+- 评估集要覆盖真实查询分布：长尾查询、边界值、过滤条件都要有样本。
+- `k` 是返回行数上限，不是候选数量上限；候选由索引探查与重排共同决定。
+- 结果要可复现：固定查询、固定数据版本、固定参数，再比较前后差异。
+
+## 9. 索引维护
+
+- 索引随写入增长出新的段；未覆盖 fragment 或段多时查询会变慢。
+- 用 `CREATE INDEX` 的维护模式整理：`append` 追加未覆盖 fragment 的新段，`merge` 合并多段，`retrain` 重新训练聚类与量化，`consolidate` 整理向量段。
+- 用 `pg_catalog.hyleon_index` 查看覆盖与未覆盖 fragment。
+- 数据分布变化大、召回下降时重建或重训索引。
+- 改向量列类型或维度要先删索引，转换会重写列数据；大量写入后重跑 `ANALYZE TABLE`。
+- 索引跟随数据版本更新；跨版本比较召回时，确认两次检索读的是同一版本或都经过维护整理。
+
+## 10. 常见误区
+
+- 把距离与相似度混用：距离越小越近，内积越大越相似。
+- `l2` 阈值没有按平方设置，导致过滤过严或过松。
+- 以为 `k` 是候选上限；候选由索引探查与重排共同决定。
+- 不写 `ORDER BY` 却依赖稳定顺序；分数并列时顺序不保证。
+- 过滤放在外层却期望返回满 `k` 行；提高 `k` 或改 prefilter。
+- 改模型后混用新旧向量；换模型要整列重算并保留旧列回填。
+- 文本索引改分词器后不重跑基线，误以为结果变化是 bug。
+
+## 11. 性能考虑
+
+- 召回与延迟是一对权衡；每次只改一个参数并记录指标。
+- 索引类型按内存、召回、建索引时间与更新频率选择。
+- 过滤条件选择性高时先过滤；低选择性时先检索。
+- 只选择需要的列，减少返回与解码开销。
+- 大量写入后刷新统计，维护后再复测检索基线。
+- 写多查少的表评估索引维护成本，再决定是否建索引。
+
+## 12. 检查清单
+
+- 查询向量维度与列维度一致，度量与阈值语义匹配。
+- 索引类型匹配内存与召回目标。
+- 分区数小于行数且训练行数足够。
+- `nprobes` 与 `refine_factor` 满足召回与延迟平衡。
+- 分词器、`language` 与 `stem` 一致。
+- 混合检索的 `alpha`、`k` 与 `oversample_factor` 方向正确。
+- 过滤时机与选择性匹配，返回行数满足业务下限。
+- 示例执行完后停止本地实例并清理临时目录。
+- 评估记录包含数据版本与模型版本。
+
+## 13. 记录模板
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 时间与版本 | 执行时间、服务端版本与手册页脚 |
+| 数据 | 表规模、维度、数据版本与模型版本 |
+| 索引 | 类型、分区数、量化参数与段状态 |
+| 查询 | 查询向量或文本、`k`、探查参数与过滤 |
+| 结果 | 召回比例、延迟与返回行数 |
+| 结论 | 参数调整与基线结果 |
+
+## 14. 参数核对
+
+| 参数或输入 | 核对项 | 常见问题 |
+| --- | --- | --- |
+| 查询向量 | 维度与列一致、非空 | 维度不匹配或零向量 |
+| 度量 | `l2`、`cosine` 或 `dot` | 阈值方向错误 |
+| 分区数 | 小于行数且训练充分 | 训练行数不足 |
+| 子向量数 | 整除维度 | 建索引报错 |
+| `nprobes` | 召回目标 | 召回不足或延迟高 |
+| `refine_factor` | 召回与延迟平衡 | 候选不足 |
+| 分词器 | 切词与语言一致 | 命中集合不符 |
+| `alpha` | 方向与业务一致 | 结果偏向一方 |
+| 过滤时机 | 选择性匹配 | 返回不足 `k` 行 |
+
+## 15. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么没有明显该命中的行 | 召回不足；加大探查数或重排倍数，或换平坦索引 |
+| 为什么返回行数少于 k | 先检索后过滤；提高 k 或改 prefilter |
+| 文本检索大小写不一致 | 无索引时区分大小写；建索引或统一大小写 |
+| 距离数值为什么很大 | l2 返回距离的平方；按平方理解阈值 |
+| 混合结果偏向一方 | 调整 alpha 与候选数量 |
+| 建索引报训练错误 | 行数或维度不满足约束；调分区数或换类型 |
+| 怎么评估召回 | 用全表扫描作为基线比较前 k 行重合比例 |
+
+## 16. 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| ANN 为近似检索 | 可能漏召回 | 加大探查或重排，或扫描基线验证 |
+| 向量维度固定 | 换模型需重算整列 | 保留旧列回填后切换 |
+| 全文查询不支持布尔语法 | 复杂组合受限 | SQL 过滤或混合检索 |
+| 过滤后返回可能不足 `k` | 业务行数不足 | 提高 `k` 或 prefilter |
+| 索引随写入增长 | 段多查询变慢 | 维护模式整理与重建 |
+
+## 17. 排查步骤
+
+1. 记录查询、数据版本、索引与参数。
+2. 用 `EXPLAIN` 确认是否走索引与过滤下推。
+3. 用 `use_index => false` 跑基线对比召回。
+4. 检查度量、阈值与排序方向。
+5. 检查分词器与语言设置。
+6. 检查过滤时机与 `k` 是否导致行数不足。
+7. 检查索引覆盖与段数量，必要时维护或重建。
+8. 记录指标、调整与结论。
+
+## 18. 检索参数检查表
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 维度一致 | 查询向量与列声明维度一致 |
+| 度量匹配 | 阈值与 l2/cosine/dot 语义一致 |
+| 索引类型 | 内存、召回与更新频率匹配 |
+| 分区数 | 小于行数且训练行数足够 |
+| 子向量整除 | num_sub_vectors 整除维度 |
+| 探查数 | nprobes 满足召回目标 |
+| 重排倍数 | refine_factor 与召回、延迟平衡 |
+| 分词器 | base_tokenizer 与 language、stem 一致 |
+| 融合权重 | alpha 方向与业务语义一致 |
+| 过滤时机 | 高选择性 prefilter，低选择性外层过滤 |
+| 返回行数 | k 足够，过滤后仍满足业务下限 |
+| 计划核对 | EXPLAIN 显示预期索引与下推 |
+| 基线记录 | 扫描基线、索引结果与延迟已记录 |
+
+- 每次只改一个参数并记录基线。
+- 改分词器或模型后重跑召回评估。
+- 写入后刷新统计再比较延迟。
+- 维护后复测覆盖与段数量。
+- 固定数据版本再比较前后结果。
+
+## 19. 准备示例表与基线检索
+
+在 `analytics` 库建向量表 `public.feature_vectors` 并写入三行数据；先不建索引，用 `use_index => false` 强制全表扫描，记录前 `k` 行作为召回基线：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS feature_vectors_embedding_idx;
+DROP TABLE IF EXISTS public.feature_vectors;
+CREATE OR REPLACE TABLE public.feature_vectors (id BIGINT, embedding FLOAT[4]);
+INSERT INTO public.feature_vectors VALUES
+    (1, [1, 0, 0, 0]),
+    (2, [0, 1, 0, 0]),
+    (3, [0.9, 0.1, 0, 0]);
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+(2 rows)
+```
+
+- `use_index => false` 强制全表扫描，用来算召回基线；大表上不要这样跑。
+- 向量是定长数组 `FLOAT[4]`，查询向量维度必须与列声明一致；`l2` 返回距离的平方，阈值按平方设。
+- 结果顺序不保证，写 `ORDER BY` 固定比较口径；`k` 是返回行数上限，不是候选上限。
+- 本页后面的示例继续使用这张表与同一个会话；换新会话时先执行 `USE analytics;`。
+
+## 20. 索引、覆盖与混合检索对照
+
+建 `IVF_FLAT` 向量索引，记录索引与覆盖，再用 `use_index => true` 重跑同一条查询与基线对比：
+
+```sql
+CREATE INDEX feature_vectors_embedding_idx
+    ON public.feature_vectors
+    USING IVF_FLAT (embedding)
+    WITH (num_partitions = 1, metric_type = 'l2');
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, use_index => true, nprobes => 1)
+ORDER BY _distance, id;
+SELECT index_name, index_type, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'feature_vectors'
+ORDER BY index_name;
+```
+
+```text
+  Mode  |                       Target                       |                                                                                                                         MetricsJSON
+--------+----------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/feature_vectors.lance | {"mode":"create","index_name":"feature_vectors_embedding_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+(2 rows)
+
+          index_name           | index_type | rows_indexed | covered_fragments | uncovered_fragments
+-------------------------------+------------+--------------+-------------------+---------------------
+ feature_vectors_embedding_idx | IVF_FLAT   |            3 | {0}               | {}
+(1 row)
+```
+
+有索引的结果与扫描基线逐行一致，说明这组查询下索引没有漏召回；`nprobes` 越大探查分区越多、召回越高。
+
+混合检索按 `alpha` 在向量与文本两路之间加权；`alpha => 0.2` 更偏向文本一路：
+
+```sql
+DROP TABLE IF EXISTS public.documents;
+CREATE OR REPLACE TABLE public.documents (id BIGINT, body VARCHAR, embedding FLOAT[4]);
+INSERT INTO public.documents VALUES
+    (1, 'document one puppy', [0.1, 0.2, 0.3, 0.4]),
+    (2, 'document two dog', [0.9, 0.1, 0.1, 0.5]),
+    (3, 'other text puppy', [0.4, 0.3, 0.2, 0.1]);
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+    'analytics.public.documents',
+    'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+    'body', 'puppy',
+    k => 5, alpha => 0.2, oversample_factor => 4)
+ORDER BY _hybrid_score DESC;
+```
+
+```text
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | _distance  |   _score   | _hybrid_score
+----+------------+------------+---------------
+  1 |          0 | 0.47000363 |           0.6
+  3 | 0.20000002 | 0.47000363 |    0.54285717
+  2 |  0.6999999 |            |             0
+(3 rows)
+```
+
+- `alpha` 越大越偏向向量一路；调参时先固定 `k` 与 `oversample_factor`，再调 `alpha` 方向。
+- 只被一路命中的行，另一路的列是空值；`_hybrid_score` 相同的行并列、顺序不保证，需要稳定顺序时补第二排序键。
+- `MetricsJSON` 里的版本号、段数与 `size_bytes`，以及 `_score` 的具体数值随数据与索引配置变化，按当前输出核对。
+- 索引覆盖查 `pg_catalog.hyleon_index` 的 `covered_fragments` 与 `uncovered_fragments`；部分覆盖时先跑 `CREATE INDEX` 的维护模式补覆盖。
+
+## 21. 用 EXPLAIN 核对检索计划
+
+调参前先把“这条查询走了哪条路径”读成事实：普通 `EXPLAIN` 只给节点树与估算行数，`EXPLAIN (FORMAT JSON)` 的 `extra_info` 给出检索模式、`k`、`nprobes`、`refine_factor`、查询维度、是否用索引与下推过滤条件；`EXPLAIN ANALYZE` 才真正执行并给出 `actual_rows` 与耗时。本节接续第 20 节留下的状态（`feature_vectors` 3 行、索引覆盖 `{0}`；`documents` 3 行、还没有文本索引），只执行只读的 `EXPLAIN`，不改变数据。
+
+**节点形状：扫描与走索引一样。** 先看扫描基线（第 19 节的查询，强制 `use_index => false`）的普通计划：
+
+```sql
+EXPLAIN SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+  explain_key  |                        explain_value
+---------------+-------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By="_distance ASC, id ASC", rows=1        +
+               | └── LanceVectorSearch_1, path=feature_vectors.lance, rows=1+
+               |
+(1 row)
+```
+
+建索引后同一个查询走索引（`use_index => true, nprobes => 1`）的普通计划：
+
+```sql
+EXPLAIN SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, use_index => true, nprobes => 1)
+ORDER BY _distance, id;
+```
+
+```text
+  explain_key  |                        explain_value
+---------------+-------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By="_distance ASC, id ASC", rows=1        +
+               | └── LanceVectorSearch_1, path=feature_vectors.lance, rows=1+
+               |
+(1 row)
+```
+
+- 两段计划一模一样：都只有一个排序节点加一个 `LanceVectorSearch_1` 检索节点，带 `path=` 与估算行数 `rows=1`。普通 `EXPLAIN` 的节点形状不区分“走了索引”还是“全表扫描”，不能拿它当判断依据。
+- 判断依据在 `EXPLAIN (FORMAT JSON)` 的明细里：索引使用标记是 `false` 还是 `true`（`… Use Index` 字段），探查数是 `0` 还是传入的值（`… Nprobes` 字段）。
+- 估算行数 `rows=1` 来自 `ANALYZE TABLE` 写的行数摘要；检索实际返回几行由 `k` 与外层过滤决定，与估算不是一回事。
+
+**明细字段：扫描还是走索引。** 扫描基线（`use_index => false`）的 `EXPLAIN (FORMAT JSON)` 明细：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+  explain_key  |                                                                                                                     explain_value
+---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | [                                                                                                                                                                                                                                                     +
+               |     {                                                                                                                                                                                                                                                 +
+               |         "name": "ORDER_BY",                                                                                                                                                                                                                           +
+               |         "children": [                                                                                                                                                                                                                                 +
+               |             {                                                                                                                                                                                                                                         +
+               |                 "name": "LANCE_VECTOR_SEARCH",                                                                                                                                                                                                        +
+               |                 "children": [],                                                                                                                                                                                                                       +
+               |                 "extra_info": {                                                                                                                                                                                                                       +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/feature_vectors.lance",                                                                                                                                                               +
+               |                     "Lance Search Backend": "dataset_scan",                                                                                                                                                                                           +
+               |                     "Lance Vector Column": "embedding",                                                                                                                                                                                               +
+               |                     "Lance K": "2",                                                                                                                                                                                                                   +
+               |                     "Lance Nprobes": "0",                                                                                                                                                                                                             +
+               |                     "Lance Refine Factor": "0",                                                                                                                                                                                                       +
+               |                     "Lance Query Dim": "4",                                                                                                                                                                                                           +
+               |                     "Lance Prefilter": "false",                                                                                                                                                                                                       +
+               |                     "Lance Use Index": "false",                                                                                                                                                                                                       +
+               |                     "Lance Explain Verbose": "false",                                                                                                                                                                                                 +
+               |                     "Lance Dataset Cache Hit": "false",                                                                                                                                                                                               +
+               |                     "Lance Pushed Filter Parts": "0",                                                                                                                                                                                                 +
+               |                     "Lance Filter IR Bytes (Bind)": "0",                                                                                                                                                                                              +
+               |                     "Lance Plan (Bind)": [                                                                                                                                                                                                            +
+               |                         "ProjectionExec: expr=[id@3 as id, embedding@0 as embedding, _distance@2 as _distance]",                                                                                                                                      +
+               |                         "  LanceRead: uri=tmp/hyleon-example/analytics/feature_vectors.lance/data, projection=[id], source=stream(_rowid)",                                                                                                            +
+               |                         "    FilterExec: _distance@2 IS NOT NULL",                                                                                                                                                                                    +
+               |                         "      SortExec: TopK(fetch=2), expr=[_distance@2 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]",                                                                                                   +
+               |                         "        KNNVectorDistance: metric=l2",                                                                                                                                                                                       +
+               |                         "          LanceRead: uri=tmp/hyleon-example/analytics/feature_vectors.lance/data, projection=[embedding], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=--, refine_filter=--"+
+               |                     ],                                                                                                                                                                                                                                +
+               |                     "Projections": [                                                                                                                                                                                                                  +
+               |                         "id",                                                                                                                                                                                                                         +
+               |                         "_distance"                                                                                                                                                                                                                   +
+               |                     ],                                                                                                                                                                                                                                +
+               |                     "Estimated Cardinality": "1"                                                                                                                                                                                                      +
+               |                 }                                                                                                                                                                                                                                     +
+               |             }                                                                                                                                                                                                                                         +
+               |         ],                                                                                                                                                                                                                                            +
+               |         "extra_info": {                                                                                                                                                                                                                               +
+               |             "Order By": [                                                                                                                                                                                                                             +
+               |                 "_distance ASC",                                                                                                                                                                                                                      +
+               |                 "id ASC"                                                                                                                                                                                                                              +
+               |             ],                                                                                                                                                                                                                                        +
+               |             "Estimated Cardinality": "1"                                                                                                                                                                                                              +
+               |         }                                                                                                                                                                                                                                             +
+               |     }                                                                                                                                                                                                                                                 +
+               | ]
+(1 row)
+```
+
+- 索引使用标记（`… Use Index`）为 `false`、探查数（`… Nprobes`）为 `0`；绑定计划明细里是 `KNNVectorDistance: metric=l2` 扫描节点，外层多一个 `FilterExec: _distance@2 IS NOT NULL`，再往下是 `LanceRead` 扫描。
+- 是否 prefilter（`… Prefilter`）为 `false`、下推过滤段数（`… Pushed Filter Parts`）为 `0`，说明这条查询没有外层过滤条件要下推。
+- 路径（`… Path`）、`uri=` 与 `Estimated Cardinality` 是实例路径与估算值，随部署与数据变化；字段名属于内部细节，随版本调整。
+
+走索引（`use_index => true, nprobes => 1`）的明细：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, use_index => true, nprobes => 1)
+ORDER BY _distance, id;
+```
+
+```text
+  explain_key  |                                                                     explain_value
+---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | [                                                                                                                                                    +
+               |     {                                                                                                                                                +
+               |         "name": "ORDER_BY",                                                                                                                          +
+               |         "children": [                                                                                                                                +
+               |             {                                                                                                                                        +
+               |                 "name": "LANCE_VECTOR_SEARCH",                                                                                                       +
+               |                 "children": [],                                                                                                                      +
+               |                 "extra_info": {                                                                                                                      +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/feature_vectors.lance",                                                              +
+               |                     "Lance Search Backend": "dataset_scan",                                                                                          +
+               |                     "Lance Vector Column": "embedding",                                                                                              +
+               |                     "Lance K": "2",                                                                                                                  +
+               |                     "Lance Nprobes": "1",                                                                                                            +
+               |                     "Lance Refine Factor": "0",                                                                                                      +
+               |                     "Lance Query Dim": "4",                                                                                                          +
+               |                     "Lance Prefilter": "false",                                                                                                      +
+               |                     "Lance Use Index": "true",                                                                                                       +
+               |                     "Lance Explain Verbose": "false",                                                                                                +
+               |                     "Lance Dataset Cache Hit": "false",                                                                                              +
+               |                     "Lance Pushed Filter Parts": "0",                                                                                                +
+               |                     "Lance Filter IR Bytes (Bind)": "0",                                                                                             +
+               |                     "Lance Plan (Bind)": [                                                                                                           +
+               |                         "ProjectionExec: expr=[id@2 as id, embedding@3 as embedding, _distance@0 as _distance]",                                     +
+               |                         "  LanceRead: uri=tmp/hyleon-example/analytics/feature_vectors.lance/data, projection=[id, embedding], source=stream(_rowid)",+
+               |                         "    SortExec: TopK(fetch=2), expr=[_distance@0 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]",    +
+               |                         "      ANNSubIndex: name=feature_vectors_embedding_idx, k=2, deltas=1, metric=L2",                                           +
+               |                         "        ANNIvfPartition: uuid=fe24d85e-66c3-42f8-8f89-f34cac298308, minimum_nprobes=1, maximum_nprobes=Some(1), deltas=1"   +
+               |                     ],                                                                                                                               +
+               |                     "Projections": [                                                                                                                 +
+               |                         "id",                                                                                                                        +
+               |                         "_distance"                                                                                                                  +
+               |                     ],                                                                                                                               +
+               |                     "Estimated Cardinality": "1"                                                                                                     +
+               |                 }                                                                                                                                    +
+               |             }                                                                                                                                        +
+               |         ],                                                                                                                                           +
+               |         "extra_info": {                                                                                                                              +
+               |             "Order By": [                                                                                                                            +
+               |                 "_distance ASC",                                                                                                                     +
+               |                 "id ASC"                                                                                                                             +
+               |             ],                                                                                                                                       +
+               |             "Estimated Cardinality": "1"                                                                                                             +
+               |         }                                                                                                                                            +
+               |     }                                                                                                                                                +
+               | ]
+(1 row)
+```
+
+- 索引使用标记（`… Use Index`）为 `true`、探查数（`… Nprobes`）为 `1`；绑定计划明细里是 `ANNSubIndex: name=feature_vectors_embedding_idx, k=2, deltas=1, metric=L2`，下一行 `ANNIvfPartition` 给出本次探查的分区数（`minimum_nprobes`、`maximum_nprobes`）与 `deltas`。
+- `k`、探查数与 `refine_factor`（`… K`、`… Nprobes`、`… Refine Factor`）来自查询参数；查询维度（`… Query Dim`）来自查询向量维度，必须与列声明一致，不一致时查询报 `58030`（错误分支见第 25 节）。
+- `uuid=`、`deltas`、段数与路径随实例、数据版本与执行历史变化；缓存命中标记（`… Dataset Cache Hit`）是缓存观测值，不用于判断走没走索引。
+- 走索引的结果与扫描基线一致时，说明这组查询下没有漏召回；索引覆盖是否完整看 `pg_catalog.hyleon_index`，见第 20 节与第 22 节。
+
+**混合检索的计划。** `documents` 还没有文本索引，混合检索的明细里检索模式（`… Search Mode`）为 `hybrid`、文本索引（`… FTS Index`）为 `(flat scan)`，`alpha` 与 `oversample_factor` 原样回显：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+    'analytics.public.documents',
+    'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+    'body', 'puppy',
+    k => 5, alpha => 0.2, oversample_factor => 4)
+ORDER BY _hybrid_score DESC;
+```
+
+```text
+  explain_key  |                                   explain_value
+---------------+-----------------------------------------------------------------------------------
+ physical_plan | [                                                                                +
+               |     {                                                                            +
+               |         "name": "ORDER_BY",                                                      +
+               |         "children": [                                                            +
+               |             {                                                                    +
+               |                 "name": "LANCE_HYBRID_SEARCH",                                   +
+               |                 "children": [],                                                  +
+               |                 "extra_info": {                                                  +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/documents.lance",+
+               |                     "Lance Search Backend": "dataset_scan",                      +
+               |                     "Lance Search Mode": "hybrid",                               +
+               |                     "Lance K": "5",                                              +
+               |                     "Lance Prefilter": "false",                                  +
+               |                     "Lance Dataset Cache Hit": "false",                          +
+               |                     "Lance FTS Index": "(flat scan)",                            +
+               |                     "Lance Vector Column": "embedding",                          +
+               |                     "Lance Text Column": "body",                                 +
+               |                     "Lance Vector Query Dim": "4",                               +
+               |                     "Lance Text Query": "puppy",                                 +
+               |                     "Lance Nprobes": "0",                                        +
+               |                     "Lance Refine Factor": "0",                                  +
+               |                     "Lance Use Index": "true",                                   +
+               |                     "Lance Alpha": "0.200000",                                   +
+               |                     "Lance Oversample Factor": "4",                              +
+               |                     "Projections": [                                             +
+               |                         "id",                                                    +
+               |                         "_distance",                                             +
+               |                         "_score",                                                +
+               |                         "_hybrid_score"                                          +
+               |                     ],                                                           +
+               |                     "Estimated Cardinality": "1"                                 +
+               |                 }                                                                +
+               |             }                                                                    +
+               |         ],                                                                       +
+               |         "extra_info": {                                                          +
+               |             "Order By": "_hybrid_score DESC",                                    +
+               |             "Estimated Cardinality": "1"                                         +
+               |         }                                                                        +
+               |     }                                                                            +
+               | ]
+(1 row)
+```
+
+- 节点名是 `LANCE_HYBRID_SEARCH`，`extra_info` 同时带向量一路与文本一路的参数：向量列、文本列、向量查询维度、文本查询串、探查数、`refine_factor`、索引使用标记、`alpha` 与 `oversample_factor`（JSON 里一列 `… Vector Column`、`… Text Column`、`… Vector Query Dim`、`… Text Query`、`… Nprobes`、`… Refine Factor`、`… Use Index`、`… Alpha`、`… Oversample Factor`）。
+- 索引使用标记（`… Use Index`）为 `true` 表示这次查询允许用索引；`documents` 的 `embedding` 列还没有向量索引，文本索引要到第 23 节才建，所以文本索引字段（`… FTS Index`）是 `(flat scan)`；建完文本索引后再看这一列会变成索引名。
+- `_score` 与 `_hybrid_score` 并列时顺序不保证，写 `ORDER BY` 固定口径；`alpha` 与 `oversample_factor`（`… Alpha`、`… Oversample Factor`）回显查询参数，用来确认融合权重与候选倍数有没有传对。
+
+## 22. 写入后的覆盖与索引维护
+
+索引建好后继续写入，新行不会自动进入已有索引段；索引的 `rows_indexed` 仍停在 `3`，覆盖的 fragment 仍是 `{0}`。先写入第 `4` 行，再用 `use_index => true, nprobes => 1` 检索一次，并查 `pg_catalog.hyleon_index` 看覆盖：
+
+```sql
+INSERT INTO public.feature_vectors VALUES (4, [0, 0, 1, 0]);
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 4, use_index => true, nprobes => 1)
+ORDER BY _distance, id;
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'feature_vectors'
+ORDER BY index_name;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+  2 |           2
+  4 |   2.0000002
+(4 rows)
+
+          index_name           | rows_indexed | covered_fragments | uncovered_fragments
+-------------------------------+--------------+-------------------+---------------------
+ feature_vectors_embedding_idx |            3 | {0}               | {}
+(1 row)
+```
+
+- 新写入的行落在新的 fragment 里；索引只覆盖旧的 `{0}`，`rows_indexed` 仍是 `3`。
+- 覆盖不全时检索仍返回结果，但新行可能漏召回；写入后先看 `covered_fragments` 再决定是否维护。
+
+用 `CREATE INDEX` 的 `mode = 'append'` 把未覆盖的 fragment 追加上索引，再核对 `rows_indexed` 与覆盖：
+
+```sql
+CREATE INDEX feature_vectors_embedding_idx
+    WITH (mode = 'append');
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'feature_vectors'
+ORDER BY index_name;
+```
+
+```text
+  Mode  |                       Target                       |                                                                                                                                                             MetricsJSON
+--------+----------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/feature_vectors.lance | {"mode":"append","index_name":"feature_vectors_embedding_idx","created":false,"dataset_version_before":5,"dataset_version_after":6,"segments_before":1,"segments_after":2,"rows_indexed":4,"size_bytes":2148,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+          index_name           | rows_indexed | covered_fragments | uncovered_fragments
+-------------------------------+--------------+-------------------+---------------------
+ feature_vectors_embedding_idx |            4 | {0,1}             | {}
+(1 row)
+```
+
+- `append` 的 `MetricsJSON` 比 `create` 多 `requested_fragments`、`added_fragments` 与 `skipped_fragments`：本例请求并追加 `[1]`，`rows_indexed` 从 `3` 升到 `4`，覆盖变为 `{0,1}`。
+- 已存在的索引可以省略 `ON` 与列定义；写了 `ON` 时表、列、类型与参数必须与现有索引一致。
+
+追加以后再用 `mode = 'merge'` 把两个段合并成一个，段数回到 `1`，覆盖不变：
+
+```sql
+CREATE INDEX feature_vectors_embedding_idx
+    WITH (mode = 'merge', num_indices_to_merge = 2);
+SHOW INDEXES FROM public.feature_vectors;
+```
+
+```text
+ Mode  |                       Target                       |                                                                                                                                      MetricsJSON
+-------+----------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/feature_vectors.lance | {"mode":"merge","index_name":"feature_vectors_embedding_idx","created":false,"dataset_version_before":6,"dataset_version_after":7,"segments_before":2,"segments_after":1,"rows_indexed":4,"size_bytes":1208,"tasks":1,"new_segments":1,"removed_segments":2,"num_indices_to_merge":2}
+(1 row)
+
+          index_name           | index_type |  columns  | rows_indexed | size_bytes |                 details
+-------------------------------+------------+-----------+--------------+------------+-----------------------------------------
+ feature_vectors_embedding_idx | IVF_FLAT   | embedding |            4 |       1208 | {"num_partitions":1,"metric_type":"L2"}
+(1 row)
+```
+
+- `merge` 的 `MetricsJSON` 增加 `num_indices_to_merge` 与 `removed_segments`，`segments_before` 与 `segments_after` 反映合并效果。
+- `SHOW INDEXES` 的 `details` 显示索引参数，`rows_indexed` 与 `size_bytes` 是合并后的值；具体数值随数据与执行历史变化。
+- 追加、合并与重训的完整选项见[索引完整指南](/sql-language/guides/indexes/)。
+
+## 23. 全文检索实测
+
+没有全文索引时，`lance_fts` 按原文精确匹配，区分大小写：
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 5)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  1 | 0.47000363
+  3 | 0.47000363
+(2 rows)
+```
+
+- 第 `1`、`3` 行都含 `puppy`，分数相同、并列，顺序不保证；需要稳定顺序时补第二排序键。
+
+这次全文检索的明细里，文本一路还没有索引，文本索引字段（`… FTS Index`）是 `(flat scan)`：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, _score
+FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 5)
+ORDER BY _score DESC, id;
+```
+
+```text
+  explain_key  |                                   explain_value
+---------------+-----------------------------------------------------------------------------------
+ physical_plan | [                                                                                +
+               |     {                                                                            +
+               |         "name": "ORDER_BY",                                                      +
+               |         "children": [                                                            +
+               |             {                                                                    +
+               |                 "name": "LANCE_FTS",                                             +
+               |                 "children": [],                                                  +
+               |                 "extra_info": {                                                  +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/documents.lance",+
+               |                     "Lance Search Backend": "dataset_scan",                      +
+               |                     "Lance Search Mode": "fts",                                  +
+               |                     "Lance K": "5",                                              +
+               |                     "Lance Prefilter": "false",                                  +
+               |                     "Lance Dataset Cache Hit": "false",                          +
+               |                     "Lance FTS Index": "(flat scan)",                            +
+               |                     "Lance Text Column": "body",                                 +
+               |                     "Lance Query": "puppy",                                      +
+               |                     "Projections": [                                             +
+               |                         "id",                                                    +
+               |                         "_score"                                                 +
+               |                     ],                                                           +
+               |                     "Estimated Cardinality": "1"                                 +
+               |                 }                                                                +
+               |             }                                                                    +
+               |         ],                                                                       +
+               |         "extra_info": {                                                          +
+               |             "Order By": [                                                        +
+               |                 "_score DESC",                                                   +
+               |                 "id ASC"                                                         +
+               |             ],                                                                   +
+               |             "Estimated Cardinality": "1"                                         +
+               |         }                                                                        +
+               |     }                                                                            +
+               | ]
+(1 row)
+```
+
+- 检索模式（`… Search Mode`）为 `fts`，文本索引字段（`… FTS Index`）为 `(flat scan)`；查询串（`… Query`）原样回显，文本列（`… Text Column`）是 `body`，`k`（`… K`）是 `5`。
+- 没有索引时按原文精确匹配并区分大小写；明细里看不到分词器与 `stem`，这两项只在建索引后才能核对。
+
+在 `body` 列建 `INVERTED` 索引（`stem = true`）后再查，按分词归一化匹配，大小写不敏感，分数按词频重算：
+
+```sql
+CREATE INDEX docs_body_idx ON public.documents USING INVERTED (body) WITH (stem = true);
+SELECT id, _score
+FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 5)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.documents', 'body', 'PUPPY', k => 2)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                 MetricsJSON
+--------+----------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/documents.lance | {"mode":"create","index_name":"docs_body_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3899,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+- 建索引后 `PUPPY` 与 `puppy` 都命中，分数按词频排序（第 `3` 行分数高于第 `1` 行）；没有索引时大写查询返回 0 行。
+- 改分词器、`language` 或 `stem` 会改变命中集合，改完重跑基线查询，详见[全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)。
+
+建索引后再看一次明细，文本索引字段（`… FTS Index`）从 `(flat scan)` 变成索引名 `docs_body_idx`，其余字段与建索引前相同：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, _score
+FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 5)
+ORDER BY _score DESC, id;
+```
+
+```text
+  explain_key  |                                   explain_value
+---------------+-----------------------------------------------------------------------------------
+ physical_plan | [                                                                                +
+               |     {                                                                            +
+               |         "name": "ORDER_BY",                                                      +
+               |         "children": [                                                            +
+               |             {                                                                    +
+               |                 "name": "LANCE_FTS",                                             +
+               |                 "children": [],                                                  +
+               |                 "extra_info": {                                                  +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/documents.lance",+
+               |                     "Lance Search Backend": "dataset_scan",                      +
+               |                     "Lance Search Mode": "fts",                                  +
+               |                     "Lance K": "5",                                              +
+               |                     "Lance Prefilter": "false",                                  +
+               |                     "Lance Dataset Cache Hit": "false",                          +
+               |                     "Lance FTS Index": "docs_body_idx",                          +
+               |                     "Lance Text Column": "body",                                 +
+               |                     "Lance Query": "puppy",                                      +
+               |                     "Projections": [                                             +
+               |                         "id",                                                    +
+               |                         "_score"                                                 +
+               |                     ],                                                           +
+               |                     "Estimated Cardinality": "1"                                 +
+               |                 }                                                                +
+               |             }                                                                    +
+               |         ],                                                                       +
+               |         "extra_info": {                                                          +
+               |             "Order By": [                                                        +
+               |                 "_score DESC",                                                   +
+               |                 "id ASC"                                                         +
+               |             ],                                                                   +
+               |             "Estimated Cardinality": "1"                                         +
+               |         }                                                                        +
+               |     }                                                                            +
+               | ]
+(1 row)
+```
+
+- 文本索引字段（`… FTS Index`）是本次使用的索引名；还是 `(flat scan)` 说明没有走索引，回到第 4 节核对索引列与查询列是否一致。
+- 计划明细里看不到分词器、`language` 与 `stem` 的取值，这三项用 `SHOW INDEXES FROM public.documents` 的 `details` 列核对。
+
+## 24. 过滤时机实测
+
+同一个 `k => 2` 与 `WHERE id <> 1`，默认 `prefilter => false` 先取 `k` 行再过滤，返回行数不足 `k`：
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, use_index => true, nprobes => 1)
+WHERE id <> 1
+ORDER BY _distance, id;
+```
+
+```text
+ id |  _distance
+----+-------------
+  3 | 0.020000005
+(1 row)
+```
+
+加 `prefilter => true` 先按 `WHERE` 过滤再检索，返回满 `k` 行：
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, use_index => true, nprobes => 1, prefilter => true)
+WHERE id <> 1
+ORDER BY _distance, id;
+```
+
+```text
+ id |  _distance
+----+-------------
+  3 | 0.020000005
+  2 |           2
+(2 rows)
+```
+
+- 选择性高的条件（如只排除一行）先过滤能避免在无关行上算距离；选择性低时先检索再过滤更省。
+- 过滤放在外层时先取 `k` 行再过滤，可能不足 `k` 行；提高 `k` 或改 `prefilter => true`。
+
+两条查询只有 `prefilter` 不同，用 `EXPLAIN (FORMAT JSON)` 对照过滤放在哪一步。默认 `prefilter => false`：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, use_index => true, nprobes => 1)
+WHERE id <> 1
+ORDER BY _distance, id;
+```
+
+```text
+  explain_key  |                                                                       explain_value
+---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | [                                                                                                                                                         +
+               |     {                                                                                                                                                     +
+               |         "name": "ORDER_BY",                                                                                                                               +
+               |         "children": [                                                                                                                                     +
+               |             {                                                                                                                                             +
+               |                 "name": "LANCE_VECTOR_SEARCH",                                                                                                            +
+               |                 "children": [],                                                                                                                           +
+               |                 "extra_info": {                                                                                                                           +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/feature_vectors.lance",                                                                   +
+               |                     "Lance Search Backend": "dataset_scan",                                                                                               +
+               |                     "Lance Vector Column": "embedding",                                                                                                   +
+               |                     "Lance K": "2",                                                                                                                       +
+               |                     "Lance Nprobes": "1",                                                                                                                 +
+               |                     "Lance Refine Factor": "0",                                                                                                           +
+               |                     "Lance Query Dim": "4",                                                                                                               +
+               |                     "Lance Prefilter": "false",                                                                                                           +
+               |                     "Lance Use Index": "true",                                                                                                            +
+               |                     "Lance Explain Verbose": "false",                                                                                                     +
+               |                     "Lance Dataset Cache Hit": "false",                                                                                                   +
+               |                     "Lance Pushed Filter Parts": "1",                                                                                                     +
+               |                     "Lance Filter IR Bytes (Bind)": "35",                                                                                                 +
+               |                     "Lance Plan (Bind)": [                                                                                                                +
+               |                         "SortPreservingMergeExec: [_distance@2 ASC NULLS LAST]",                                                                          +
+               |                         "  ProjectionExec: expr=[id@2 as id, embedding@3 as embedding, _distance@0 as _distance]",                                        +
+               |                         "    LanceRead: uri=tmp/hyleon-example/analytics/feature_vectors.lance/data, projection=[embedding], source=stream(_rowid)",       +
+               |                         "      FilterExec: id@2 != 1",                                                                                                    +
+               |                         "        RepartitionExec: partitioning=RoundRobinBatch(22), input_partitions=1, maintains_sort_order=true",                       +
+               |                         "          LanceRead: uri=tmp/hyleon-example/analytics/feature_vectors.lance/data, projection=[id], source=stream(_rowid)",        +
+               |                         "            SortExec: TopK(fetch=2), expr=[_distance@0 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]", +
+               |                         "              ANNSubIndex: name=feature_vectors_embedding_idx, k=2, deltas=1, metric=L2",                                        +
+               |                         "                ANNIvfPartition: uuid=506b2ff2-b4c3-43a5-8c58-ec109405fb61, minimum_nprobes=1, maximum_nprobes=Some(1), deltas=1"+
+               |                     ],                                                                                                                                    +
+               |                     "Projections": [                                                                                                                      +
+               |                         "id",                                                                                                                             +
+               |                         "_distance"                                                                                                                       +
+               |                     ],                                                                                                                                    +
+               |                     "Filters": "(id != 1)",                                                                                                               +
+               |                     "Estimated Cardinality": "1"                                                                                                          +
+               |                 }                                                                                                                                         +
+               |             }                                                                                                                                             +
+               |         ],                                                                                                                                                +
+               |         "extra_info": {                                                                                                                                   +
+               |             "Order By": [                                                                                                                                 +
+               |                 "_distance ASC",                                                                                                                          +
+               |                 "id ASC"                                                                                                                                  +
+               |             ],                                                                                                                                            +
+               |             "Estimated Cardinality": "1"                                                                                                                  +
+               |         }                                                                                                                                                 +
+               |     }                                                                                                                                                     +
+               | ]
+(1 row)
+```
+
+加 `prefilter => true`：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, use_index => true, nprobes => 1, prefilter => true)
+WHERE id <> 1
+ORDER BY _distance, id;
+```
+
+```text
+  explain_key  |                                                                                                                            explain_value
+---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | [                                                                                                                                                                                                                                                                  +
+               |     {                                                                                                                                                                                                                                                              +
+               |         "name": "ORDER_BY",                                                                                                                                                                                                                                        +
+               |         "children": [                                                                                                                                                                                                                                              +
+               |             {                                                                                                                                                                                                                                                      +
+               |                 "name": "LANCE_VECTOR_SEARCH",                                                                                                                                                                                                                     +
+               |                 "children": [],                                                                                                                                                                                                                                    +
+               |                 "extra_info": {                                                                                                                                                                                                                                    +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/feature_vectors.lance",                                                                                                                                                                            +
+               |                     "Lance Search Backend": "dataset_scan",                                                                                                                                                                                                        +
+               |                     "Lance Vector Column": "embedding",                                                                                                                                                                                                            +
+               |                     "Lance K": "2",                                                                                                                                                                                                                                +
+               |                     "Lance Nprobes": "1",                                                                                                                                                                                                                          +
+               |                     "Lance Refine Factor": "0",                                                                                                                                                                                                                    +
+               |                     "Lance Query Dim": "4",                                                                                                                                                                                                                        +
+               |                     "Lance Prefilter": "true",                                                                                                                                                                                                                     +
+               |                     "Lance Use Index": "true",                                                                                                                                                                                                                     +
+               |                     "Lance Explain Verbose": "false",                                                                                                                                                                                                              +
+               |                     "Lance Dataset Cache Hit": "false",                                                                                                                                                                                                            +
+               |                     "Lance Pushed Filter Parts": "1",                                                                                                                                                                                                              +
+               |                     "Lance Filter IR Bytes (Bind)": "35",                                                                                                                                                                                                          +
+               |                     "Lance Plan (Bind)": [                                                                                                                                                                                                                         +
+               |                         "ProjectionExec: expr=[id@2 as id, embedding@3 as embedding, _distance@0 as _distance]",                                                                                                                                                   +
+               |                         "  LanceRead: uri=tmp/hyleon-example/analytics/feature_vectors.lance/data, projection=[id, embedding], source=stream(_rowid)",                                                                                                              +
+               |                         "    SortExec: TopK(fetch=2), expr=[_distance@0 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]",                                                                                                                  +
+               |                         "      ANNSubIndex: name=feature_vectors_embedding_idx, k=2, deltas=1, metric=L2",                                                                                                                                                         +
+               |                         "        ANNIvfPartition: uuid=506b2ff2-b4c3-43a5-8c58-ec109405fb61, minimum_nprobes=1, maximum_nprobes=Some(1), deltas=1",                                                                                                                +
+               |                         "        LanceRead: uri=tmp/hyleon-example/analytics/feature_vectors.lance/data, projection=[], num_fragments=2, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=id != Int64(1), refine_filter=id != Int64(1)"+
+               |                     ],                                                                                                                                                                                                                                             +
+               |                     "Projections": [                                                                                                                                                                                                                               +
+               |                         "id",                                                                                                                                                                                                                                      +
+               |                         "_distance"                                                                                                                                                                                                                                +
+               |                     ],                                                                                                                                                                                                                                             +
+               |                     "Filters": "(id != 1)",                                                                                                                                                                                                                        +
+               |                     "Estimated Cardinality": "1"                                                                                                                                                                                                                   +
+               |                 }                                                                                                                                                                                                                                                  +
+               |             }                                                                                                                                                                                                                                                      +
+               |         ],                                                                                                                                                                                                                                                         +
+               |         "extra_info": {                                                                                                                                                                                                                                            +
+               |             "Order By": [                                                                                                                                                                                                                                          +
+               |                 "_distance ASC",                                                                                                                                                                                                                                   +
+               |                 "id ASC"                                                                                                                                                                                                                                           +
+               |             ],                                                                                                                                                                                                                                                     +
+               |             "Estimated Cardinality": "1"                                                                                                                                                                                                                           +
+               |         }                                                                                                                                                                                                                                                          +
+               |     }                                                                                                                                                                                                                                                              +
+               | ]
+(1 row)
+```
+
+- 两者的下推过滤段数（`… Pushed Filter Parts`）都是 `1`、`Filters` 都是 `(id != 1)`：外层 `WHERE` 在两处都被识别成下推过滤条件；差别在过滤与检索的先后，看是否 prefilter（`… Prefilter`）是 `false` 还是 `true`。
+- `prefilter => false`：绑定计划明细里出现 `FilterExec: id@2 != 1`，它包在 `ANNSubIndex` 外层，即先按 `k` 取候选再过滤；`RepartitionExec` 的并行分区数随部署线程数变化。
+- `prefilter => true`：`FilterExec` 不再出现，`ANNSubIndex` 下的 `LanceRead` 带 `full_filter=id != Int64(1), refine_filter=id != Int64(1)`，过滤被带进检索里先做。
+- `uuid=`、`deltas`、路径与并行分区数随实例、数据与执行次数变化；判断过滤时机看是否 prefilter 的取值以及有没有外层 `FilterExec`。
+
+## 25. 错误分支
+
+向量检索的参数错误：维度不符或列不存在报 `58030`，空查询向量、`k => 0`、`nprobes => 0` 与 `filter` 用在普通表上报 `22P02`，未知命名参数报 `42804`：
+
+```sql
+-- ERROR: 58030
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0], k => 2);
+-- ERROR: 22P02
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [], k => 2);
+-- ERROR: 22P02
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 0);
+-- ERROR: 22P02
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, nprobes => 0);
+-- ERROR: 42804
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, bogus => 1);
+-- ERROR: 58030
+SELECT id FROM lance_vector_search('feature_vectors', 'missing', [1, 0, 0, 0], k => 2);
+-- ERROR: 22P02
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0], k => 2, filter => 'id = 1');
+```
+
+```text
+ERROR:  58030
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42804
+ERROR:  58030
+ERROR:  22P02
+```
+
+全文与混合检索的参数错误：数据集名写错报 `58030`，`k => 0` 报 `22P02`，分词器或语言不在白名单报 `58030`，`alpha` 超出 `[0, 1]` 或 `oversample_factor => 0` 报 `22P02`：
+
+```sql
+-- ERROR: 58030
+SELECT id FROM lance_fts('analytic.public.documents', 'body', 'puppy', k => 5);
+-- ERROR: 22P02
+SELECT id FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 0);
+-- ERROR: 58030
+CREATE INDEX bad_tok_idx ON public.documents USING INVERTED (body) WITH (base_tokenizer = 'nope');
+-- ERROR: 58030
+CREATE INDEX bad_lang_idx ON public.documents USING INVERTED (body) WITH (language = 'Klingon');
+-- ERROR: 22P02
+SELECT id FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', k => 5, alpha => 1.5);
+-- ERROR: 22P02
+SELECT id FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', k => 5, oversample_factor => 0);
+```
+
+```text
+ERROR:  58030
+ERROR:  22P02
+ERROR:  58030
+ERROR:  58030
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- 错误分支以 SQLSTATE 分类：参数取值不合法是 `22P02`，对象或选项不在白名单是 `58030`，未知参数名是 `42804`。
+- 更多检索错误与触发条件见[向量检索](/sql-language/vector-search/)、[全文检索](/sql-language/full-text-search/) 与[混合检索](/sql-language/hybrid-search/)。
+
+## 26. 清理
+
+删掉索引与示例表，让库不留下多余对象：
+
+```sql
+DROP INDEX IF EXISTS feature_vectors_embedding_idx;
+DROP INDEX IF EXISTS docs_body_idx;
+DROP TABLE IF EXISTS public.feature_vectors;
+DROP TABLE IF EXISTS public.documents;
+SELECT table_name FROM information_schema.tables WHERE table_catalog = 'analytics' AND table_schema = 'public' ORDER BY table_name;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+DROP TABLE
+ table_name
+------------
+(0 rows)
+```
+
+- 索引不存在时 `DROP INDEX IF EXISTS` 返回空 `Count` 结果集而不是报错；删表后 `information_schema.tables` 不再列出这两张表。
+- 整个示例库可以用 `DROP DATABASE IF EXISTS analytics;` 与 `PURGE DATABASE IF EXISTS analytics;` 收尾；本地实例按[收尾与进阶路径](/tutorial/next-steps/)停止进程并清理临时目录。
+
+## 27. 相关
+
+- [检索是怎么工作的](/sql-language/how-retrieval-works/)
+- [向量检索](/tutorial/vector-search/)
+- [全文检索](/tutorial/full-text-and-hybrid-search/)
+- [索引生命周期](/tutorial/index-lifecycle/)
+- [查询调优](/tutorial/query-tuning/)
+- [快速开始](/tutorial/)

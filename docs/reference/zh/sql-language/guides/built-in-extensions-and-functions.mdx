@@ -1,0 +1,584 @@
+---
+title: 内置扩展与函数完整指南
+description: 随实例装载的内置扩展清单、用 pg_extension 与 pg_proc 查扩展与函数的方式，以及 json、icu、parquet、physical_ai 各组函数的功能分类、实测示例、设置与错误分支。
+sidebar:
+  order: 33
+---
+
+## 本页范围
+
+本页讲随实例装载的内置扩展，以及怎样从系统视图里查清每个扩展提供了哪些函数：先看内置扩展清单与扩展开关，再用 `pg_catalog` 的 `pg_extension`、`pg_proc` 与 `pg_settings` 定位扩展与函数，然后按 `json`、`icu`、`parquet`、`physical_ai` 四组常用函数给出实测示例，最后收在设置、错误分支与限制。扩展仓库、`INSTALL`/`LOAD`/`UPDATE EXTENSIONS` 与函数库声明见[扩展与自建函数完整指南](/sql-language/guides/extensions-and-udf/)；部署视角的扩展与函数库管理见[扩展与函数库](/administration/extensions/)；逐函数签名与示例见[函数参考](/sql-language/functions-and-operators/)与[函数索引](/appendixes/function-index/)；`pg_catalog` 视图总览见[system catalog 与元数据](/internals/system-catalogs/)。
+
+本页输出由 `psql -X -P pager=off` 在隔离实例上捕获并去掉行尾空格；错误分支的 SQLSTATE 用 `\set VERBOSITY sqlstate` 捕获。扩展版本字符串随构建与部署变化，正文说明口径，示例只给出本实例的值。示例在 `analytics` 库执行，用到的对象自己创建、可清理。
+
+## 内置扩展清单
+
+随实例装载的扩展由部署构建决定，`pg_catalog.pg_extension` 列出每个已装载扩展及其版本：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT extname, extversion
+FROM pg_catalog.pg_extension
+ORDER BY extname;
+```
+
+```text
+SET
+    extname     |    extversion
+----------------+-------------------
+ core_functions | v0.1.0-8593407a3b
+ httpfs         | 77392a7207
+ icu            | v0.1.0-8593407a3b
+ json           | v0.1.0-8593407a3b
+ parquet        | v0.1.0-8593407a3b
+ physical_ai    | 8593407a3b
+(6 rows)
+```
+
+- `extversion` 随构建变化，正文不逐字比对；示例只给出本实例的值。
+- 六个已装载扩展的分工：`core_functions` 提供核心标量、聚合与窗口函数；`json` 提供 `json_*` 系列与 `json_each`/`json_tree` 表函数；`icu` 提供时区、排序规则与日历表函数；`parquet` 提供 Parquet 读写与元数据表函数；`httpfs` 提供 `http`/`https`/`s3` 协议别名；`physical_ai` 提供业务域函数与 `hyleon_functions()`。
+- 未装载的扩展不在 `pg_extension` 里；它们要先做仓库配置与安装，见[扩展与自建函数完整指南](/sql-language/guides/extensions-and-udf/)。
+
+## 扩展开关核对
+
+扩展相关设置先看 `pg_settings` 的当前值：运行期可读的开关、策略与语法扩展列表都在这里。`SHOW` 与 `pg_settings.setting` 的口径一致：
+
+```sql
+SHOW allow_extension_repositories;
+SHOW allow_community_extensions;
+SHOW active_grammar_extensions;
+SHOW extension_repository_directory;
+```
+
+```text
+ allow_extension_repositories
+------------------------------
+ undecided
+(1 row)
+
+ allow_community_extensions
+----------------------------
+ f
+(1 row)
+
+ active_grammar_extensions
+---------------------------
+ {physical_ai}
+(1 row)
+
+ extension_repository_directory
+--------------------------------
+
+(1 row)
+```
+
+- `allow_extension_repositories` 默认 `undecided`：拒绝新登记仓库（`42501`），但保留已有仓库的信任。
+- `allow_community_extensions` 部署默认 `false`；运行期不能改，`SET` 返回 `22P02`。
+- `active_grammar_extensions` 是部署级设置，默认 `{physical_ai}`；客户端修改返回 `55P02`。
+- `extension_repository_directory` 为空表示使用默认扩展目录。
+
+用 `pg_settings` 一次读出自动装载与签名策略，含取值类型与来源：
+
+```sql
+SELECT name, setting, vartype, source
+FROM pg_catalog.pg_settings
+WHERE name IN ('autoload_known_extensions', 'autoinstall_known_extensions',
+               'allow_unsigned_extensions', 'extension_directories')
+ORDER BY name;
+```
+
+```text
+             name             | setting |  vartype  | source
+------------------------------+---------+-----------+---------
+ allow_unsigned_extensions    | true    | BOOLEAN   | default
+ autoinstall_known_extensions | true    | BOOLEAN   | default
+ autoload_known_extensions    | true    | BOOLEAN   | default
+ extension_directories        | []      | VARCHAR[] | default
+(4 rows)
+```
+
+- `source` 在当前实现里始终是 `default`，会话 `SET` 也不改它；`vartype` 是设置值的类型。
+- `autoload_known_extensions` 与 `autoinstall_known_extensions` 为 `true` 时，查询依赖某个已知扩展会自动加载它；生产按部署策略收紧。
+- `allow_unsigned_extensions` 由部署配置 `engine.require_library_signature` 派生，只用于受控测试环境；运行期修改报「数据库运行中不能改该设置」。
+- 这些设置都是全局作用域；`SET` 只改运行期，不回写配置文件。
+
+## 从 system catalog 查函数
+
+`pg_catalog.pg_proc` 列出实例上的全部函数：`proname` 是函数名，`prokind` 区分普通函数（`f`）与聚合函数（`a`），`pronargs` 是参数个数，`prorettype` 是返回类型，重载各占一行。先看整体规模与聚合/普通函数的分布：
+
+```sql
+SELECT count(*) AS overloads, count(DISTINCT proname) AS names
+FROM pg_catalog.pg_proc;
+SELECT prokind, count(*) AS n
+FROM pg_catalog.pg_proc
+GROUP BY prokind
+ORDER BY prokind;
+```
+
+```text
+ overloads | names
+-----------+-------
+      3414 |  1308
+(1 row)
+
+ prokind |  n
+---------+------
+ a       | 1178
+ f       | 2236
+(2 rows)
+```
+
+- `overloads` 是函数行数（含重载与多签名），`names` 是去重后的函数名个数；`prokind` 为 `a` 是聚合函数、`f` 是普通函数。
+- `pg_proc` 不含表函数的列签名；表函数的列与参数看[函数参考](/sql-language/functions-and-operators/)里对应页。
+
+按函数名前缀看内置扩展各组的规模，用于判断某个前缀下有多少个名字与重载：
+
+```sql
+SELECT 'json' AS prefix, count(DISTINCT proname) AS names, count(*) AS overloads
+FROM pg_catalog.pg_proc WHERE proname LIKE 'json%'
+UNION ALL
+SELECT 'parquet', count(DISTINCT proname), count(*)
+FROM pg_catalog.pg_proc WHERE proname LIKE 'parquet%' OR proname LIKE 'read_%parquet%'
+UNION ALL
+SELECT 'mcap', count(DISTINCT proname), count(*)
+FROM pg_catalog.pg_proc WHERE proname LIKE 'mcap%'
+ORDER BY prefix;
+```
+
+```text
+ prefix  | names | overloads
+---------+-------+-----------
+ json    |    42 |       104
+ mcap    |    17 |        20
+ parquet |     9 |        25
+(3 rows)
+```
+
+- 前缀只是按命名快速估算规模，不等于扩展归属：`json%` 里还混着 `jsonb_*` 这 3 个不带扩展归属的名字，`mcap%` 里也有 3 个不带扩展归属的保留表函数；要按扩展精确统计，看[函数参考](/sql-language/functions-and-operators/)里按扩展分类的页。
+- `read_parquet` 这类 `read_*parquet*` 名字不在 `parquet%` 前缀里，要单独并进来。
+- 统计规模时用 `count(*)` 看重载、`count(DISTINCT proname)` 看名字；前缀计数只作估算，正文不要据此断言归属。
+
+查单个函数的签名与重载：
+
+```sql
+SELECT proname, prorettype, pronargs
+FROM pg_catalog.pg_proc
+WHERE proname = 'json_extract'
+ORDER BY prorettype, pronargs;
+```
+
+```text
+   proname    | prorettype | pronargs
+--------------+------------+----------
+ json_extract | JSON       |        2
+ json_extract | JSON       |        2
+ json_extract | JSON       |        2
+ json_extract | JSON       |        2
+ json_extract | JSON[]     |        2
+ json_extract | JSON[]     |        2
+(6 rows)
+```
+
+- `json_extract` 在 `pg_proc` 里有 6 行：4 个返回 `JSON`、2 个返回 `JSON[]`，`pronargs` 都是 2。
+- 参数类型看 `proargtypes`（如 `{VARCHAR,BIGINT}`）；逐函数的完整签名与示例以[函数参考](/sql-language/functions-and-operators/)为准。
+
+按函数名确认存在哪些 `mcap` 函数：
+
+```sql
+SELECT proname
+FROM pg_catalog.pg_proc
+WHERE proname LIKE 'mcap%'
+GROUP BY proname
+ORDER BY proname;
+```
+
+```text
+         proname
+-------------------------
+ mcap_access_units
+ mcap_camera_infos
+ mcap_channels
+ mcap_compressed_images
+ mcap_episode
+ mcap_images
+ mcap_images_fmp4_frames
+ mcap_images_fmp4_gops
+ mcap_images_fmp4_init
+ mcap_imu_samples
+ mcap_messages
+ mcap_poses
+ mcap_schemas
+ mcap_topics
+ mcap_video_frames
+ mcap_video_gops
+ mcap_video_tracks
+(17 rows)
+```
+
+- `mcap_*` 是读取 MCAP 录制文件的表函数与处理函数，用法见 [MCAP](/sql-language/functions-and-operators/mcap/)；`mcap_images_fmp4_*` 是分帧与 gop 相关的变体。
+- 以双下划线开头的系统保留名称在 `pg_proc` 里也能查到，不代表可以直接调用；列清单时加 `AND proname NOT LIKE '\_\_%' ESCAPE '\'` 排除。
+
+## json 扩展
+
+`json` 扩展提供 JSON 解析、提取、构造与展开函数，是内置扩展里用途最广的一组。先建一张带 `JSON` 列的表：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, doc JSON);
+INSERT INTO public.events VALUES
+  (1, '{"kind": "click", "score": 3, "tags": ["a", "b"]}'::JSON),
+  (2, '{"kind": "view", "score": 7, "tags": ["b"]}'::JSON);
+SELECT id, json_type(doc) AS kind, json_array_length(doc, '$.tags') AS tag_count
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind  | tag_count
+----+--------+-----------
+  1 | OBJECT |         2
+  2 | OBJECT |         1
+(2 rows)
+```
+
+- `json_type` 返回 `OBJECT`/`ARRAY`/`VARCHAR` 等类型名；`json_array_length(doc, '$.tags')` 取路径上的数组长度。
+- `DROP TABLE` 有旧表时留下 tombstone，`PURGE TABLE` 再清掉记录；两行输出依次是 `DROP TABLE` 与 `ok` 结果集。
+- `'...'::JSON` 把字符串转成 `JSON`；不是合法 JSON 时返回 `22P02`。
+
+按路径提取文本与数值：
+
+```sql
+SELECT id,
+       json_extract_string(doc, '$.kind') AS kind,
+       json_extract(doc, '$.score') AS score
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | kind  | score
+----+-------+-------
+  1 | click | 3
+  2 | view  | 7
+(2 rows)
+```
+
+- `json_extract` 保留 JSON 形态（`score` 列是 `JSON`，显示为 `3` 与 `7`）；`json_extract_string` 直接返回文本。
+- 路径不存在时 `json_extract` 返回 `NULL` 而不是报错；需要区分空值要走 `json_exists`。
+
+用 `json_each` 把 JSON 对象的顶层键值展开成行：
+
+```sql
+SELECT key, value, type
+FROM json_each('{"user": "alice", "score": 10, "active": true}'::JSON)
+ORDER BY key;
+```
+
+```text
+  key   |  value  |  type
+--------+---------+---------
+ active | true    | BOOLEAN
+ score  | 10      | UBIGINT
+ user   | "alice" | VARCHAR
+(3 rows)
+```
+
+- `value` 保留 JSON 形态：字符串带双引号，数值与布尔值原样；取文本要用 `json_extract_string`。
+- `type` 是推断类型（`BOOLEAN`、`UBIGINT`、`VARCHAR`）；`json_each` 返回多行，查询要写 `ORDER BY`。
+- `json_tree` 递归展开子节点，列含 `fullkey` 与 `path`，适合遍历嵌套结构。
+
+校验与构造：
+
+```sql
+SELECT json_valid('{"a": 1}') AS valid_doc,
+       json_valid('not json') AS invalid_doc;
+SELECT json_keys('{"x": 1, "y": 2}'::JSON) AS keys;
+SELECT json_object('name', 'Hyleon', 'year', 2026) AS doc;
+```
+
+```text
+ valid_doc | invalid_doc
+-----------+-------------
+ t         | f
+(1 row)
+
+ keys
+-------
+ {x,y}
+(1 row)
+
+             doc
+------------------------------
+ {"name":"Hyleon","year":2026}
+(1 row)
+```
+
+- `json_valid` 返回布尔值而不抛错，适合在写入前做校验；`json_keys` 返回键名的 `LIST`。
+- `json_object` 用「键, 值」成对参数构造对象；`json_pretty` 把单行 JSON 展开成带换行的多行文本。
+
+`json` 扩展的常见错误分支：非法 JSON 文本传入 `json_*` 函数或直接转型都返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT 'not json'::JSON;
+-- ERROR: 22P02
+SELECT json_extract('not json', '$.a');
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `'not json'::JSON` 的报错是解析失败；`json_extract` 接受文本参数时同样校验并返回 `22P02`。
+- 路径不存在不报错而是返回 `NULL`；要区分空值先判 `json_exists(doc, '$.path')`。
+
+## icu 扩展
+
+`icu` 扩展提供时区、排序规则与日历相关的标量与表函数。看时区表函数按名称过滤后的确定结果：
+
+```sql
+SELECT name, abbrev, utc_offset
+FROM pg_timezone_names()
+WHERE name IN ('UTC', 'Asia/Shanghai')
+ORDER BY name;
+```
+
+```text
+     name      | abbrev | utc_offset
+---------------+--------+------------
+ Asia/Shanghai | CTT    | 08:00:00
+ UTC           | UCT    | 00:00:00
+(2 rows)
+```
+
+- `pg_timezone_names()` 全量有几百行，示例只取两行；列含 `name`、`abbrev`、`utc_offset`。
+- `utc_offset` 是相对 UTC 的偏移；列随版本可能增加，只取需要的列并写 `ORDER BY`。
+
+日历名用 `icu_calendar_names()` 列举：
+
+```sql
+SELECT name
+FROM icu_calendar_names()
+WHERE name IN ('iso8601', 'gregorian')
+ORDER BY name;
+```
+
+```text
+   name
+-----------
+ gregorian
+ iso8601
+(2 rows)
+```
+
+- `icu_calendar_names()` 返回可选日历名；`iso8601` 与 `gregorian` 是最常用的两个。
+- `icu` 的另一大类是 `collate_*` 排序规则函数（如 `collate_en`），返回排序键字节串，用在 `ORDER BY` 里做本地化排序；完整名单见[函数索引](/appendixes/function-index/)。
+
+## parquet 扩展
+
+`parquet` 扩展提供 Parquet 文件的读写与元数据函数。先把查询结果写成 Parquet 文件再读回；父目录必须先存在，`COPY ... TO` 不会创建父目录：
+
+```sql
+\set VERBOSITY sqlstate
+COPY (SELECT id, label FROM (VALUES (1, 'alpha'), (2, 'beta')) AS t(id, label) ORDER BY id)
+TO '/tmp/hyleon-example/parquet/events.parquet' (FORMAT parquet);
+SELECT id, label
+FROM read_parquet('/tmp/hyleon-example/parquet/events.parquet')
+ORDER BY id;
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- `COPY ... TO ... (FORMAT parquet)` 返回 `Count` 结果集，行数是写出的行数。
+- `read_parquet` 读本地文件或通配路径；读对象存储路径需配置凭据，见[对象存储完整指南](/sql-language/guides/object-storage/)。
+
+用 `parquet_schema` 看文件里的列与物理类型：
+
+```sql
+SELECT column_id, name, type
+FROM parquet_schema('/tmp/hyleon-example/parquet/events.parquet')
+WHERE column_id > 0
+ORDER BY column_id;
+```
+
+```text
+ column_id | name  |    type
+-----------+-------+------------
+         1 | id    | INT32
+         2 | label | BYTE_ARRAY
+(2 rows)
+```
+
+- 结果只取 `column_id > 0` 的数据列：每列一行，`name` 是列名，`type` 是 Parquet 物理类型（`INT32`、`BYTE_ARRAY` 等）。
+- `column_id` 为 0 的行是文件根节点，名称随实现而定，示例用 `WHERE column_id > 0` 把根节点滤掉。
+- 落盘时 INT 类型可能收窄为 `INT32`；写前要保留宽类型就显式 `CAST`。
+
+`parquet` 扩展的其余常用函数：`parquet_metadata`、`parquet_file_metadata`、`parquet_full_metadata`、`parquet_kv_metadata` 都是表函数，返回文件级或行组级的元数据行；`parquet_scan` 是 `read_parquet` 的别名；`parquet_bloom_probe` 探查文件里的布隆过滤器。完整清单见[函数索引](/appendixes/function-index/)里 `parquet` 前缀的函数。
+
+## physical_ai 扩展
+
+`physical_ai` 扩展提供业务域函数与 `hyleon_functions()`。业务域函数按用途分成几组，用 `pg_proc` 按名字前缀看每组的名字数：
+
+```sql
+SELECT 'mcap' AS group_name, count(DISTINCT proname) AS names
+FROM pg_catalog.pg_proc WHERE proname LIKE 'mcap%'
+UNION ALL
+SELECT 'ai', count(DISTINCT proname) FROM pg_catalog.pg_proc WHERE proname LIKE 'ai_%'
+UNION ALL
+SELECT 'lance', count(DISTINCT proname) FROM pg_catalog.pg_proc WHERE proname LIKE 'lance_%'
+UNION ALL
+SELECT 'depth', count(DISTINCT proname) FROM pg_catalog.pg_proc WHERE proname LIKE 'depth_%'
+UNION ALL
+SELECT 'image/video', count(DISTINCT proname)
+FROM pg_catalog.pg_proc
+WHERE proname LIKE '%image%' OR proname LIKE 'video_%' OR proname LIKE 'h264_%'
+ORDER BY group_name;
+```
+
+```text
+ group_name  | names
+-------------+-------
+ ai          |     7
+ depth       |     8
+ image/video |    11
+ lance       |     3
+ mcap        |    17
+(5 rows)
+```
+
+- `ai_*` 是模型求值函数，见 [AI 求值函数](/sql-language/function-guides/ai-functions/)；`mcap_*` 是录制读取函数，见 [MCAP](/sql-language/functions-and-operators/mcap/)；`depth_*` 是深度编解码，见 [深度与立体](/sql-language/functions-and-operators/depth-stereo/)；几何与感知函数见 [感知几何](/sql-language/functions-and-operators/perception-geometry/)。
+- 前缀只覆盖用该前缀命名的函数；如 `image_resize`、`camera_reproject_error`、`stamp_sync` 这类不以组前缀开头的函数，按[函数参考](/sql-language/functions-and-operators/)里按业务域分类的页查看。
+- `hyleon_functions()` 列出已声明的 C 函数库函数与状态；自建函数的声明见[扩展与自建函数完整指南](/sql-language/guides/extensions-and-udf/)。
+
+## 设置与错误分支
+
+`LOAD` 对已装载扩展的行为：内置扩展已装载，`LOAD` 返回 `Success` 结果集而不是报错：
+
+```sql
+\set VERBOSITY sqlstate
+LOAD json;
+```
+
+```text
+ Success
+---------
+(0 rows)
+```
+
+- `LOAD json` 对已装载的扩展返回单列 `Success` 结果集，不报错；重复 `LOAD` 同样成功。
+- `LOAD json AS j` 可以给本次加载指定别名，同样返回 `Success`。
+
+对未安装的扩展，`LOAD` 与 `INSTALL` 都返回 `58030`——找不到扩展文件：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+LOAD no_such_extension;
+-- ERROR: 58030
+LOAD inet;
+-- ERROR: 58030
+INSTALL inet;
+```
+
+```text
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+```
+
+- `LOAD inet` 找不到扩展文件；`INSTALL inet` 因为运行环境不允许写默认扩展目录也返回 `58030`，错误消息里带目录路径。
+- `LOAD no_such_extension` 在候选扩展列表里找不到名字，同样返回 `58030`。
+
+运行期修改扩展开关会报错：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET allow_community_extensions = true;
+-- ERROR: 55P02
+SET active_grammar_extensions = [physical_ai];
+```
+
+```text
+ERROR:  22P02
+ERROR:  55P02
+```
+
+- `allow_community_extensions` 只由部署配置决定，`SET` 返回 `22P02`。
+- `active_grammar_extensions` 是部署级设置，客户端修改返回 `55P02`。
+
+登记仓库在默认策略下被拒绝、删除不存在的仓库也报错：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42501
+CREATE EXTENSION REPOSITORY analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+-- ERROR: 42P01
+DROP EXTENSION REPOSITORY no_such_repo;
+```
+
+```text
+ERROR:  42501
+ERROR:  42P01
+```
+
+- `allow_extension_repositories` 默认 `undecided` 时，带公钥的仓库定义返回 `42501`；`DROP EXTENSION REPOSITORY` 删除不存在的仓库返回 `42P01`。
+- 策略改为 `allowed` 后才能登记仓库；完整流程与公钥规则见[扩展与自建函数完整指南](/sql-language/guides/extensions-and-udf/)。
+
+## 限制与错误速查
+
+| 场景 | SQLSTATE | 行为或修正 |
+| --- | --- | --- |
+| 未安装的扩展执行 `LOAD`/`INSTALL` | `58030` | 先按仓库配置安装扩展，或改用已装载的内置扩展 |
+| 运行期改 `allow_community_extensions` | `22P02` | 该设置只由部署配置决定 |
+| 运行期改 `allow_unsigned_extensions` | 报错 | 该设置只在启动时读取，改配置文件后重启 |
+| 默认策略下登记扩展仓库 | `42501` | 先把 `allow_extension_repositories` 设为 `allowed` |
+| 删除不存在的扩展仓库 | `42P01` | 用 `DROP EXTENSION REPOSITORY IF EXISTS` 幂等 |
+| `'not json'::JSON` 或 `json_extract('not json', ...)` | `22P02` | 先用 `json_valid` 校验再转型 |
+| `json_extract` 路径不存在 | 返回 `NULL` | 路径写完整，如 `$.kind`；用 `json_exists` 判存在 |
+| `COPY ... TO` 目标父目录不存在 | `58P01` | 先建父目录再写文件 |
+
+- 内置扩展随构建决定，不能通过 `SET` 增删；启用或停用扩展开关要改部署配置并重启。
+- `pg_proc` 里以双下划线开头的函数名是系统保留名称，不要直接调用。
+- 扩展版本字符串随构建和部署变化，示例里的值只代表本实例。
+
+## 相关
+
+- [扩展与自建函数完整指南](/sql-language/guides/extensions-and-udf/)：扩展仓库、INSTALL/LOAD/UPDATE EXTENSIONS、函数库与 CREATE/DROP FUNCTION。
+- [扩展与函数库](/administration/extensions/)：部署视角的扩展与函数库管理、内置业务域函数分类。
+- [system catalog 与元数据](/internals/system-catalogs/)：`pg_extension`、`pg_proc`、`pg_settings` 等 `pg_catalog` 视图。
+- [JSON 与列表函数指南](/sql-language/function-guides/json-and-lists/)：JSON 与列表函数的任务组合。
+- [表函数基础](/sql-language/function-guides/table-functions/)：`json_each`、`json_tree`、`pg_timezone_names` 等表函数。
+- [对象存储完整指南](/sql-language/guides/object-storage/)：读写对象存储上的 Parquet 文件。
+- [函数索引](/appendixes/function-index/)：全部函数名与重载。

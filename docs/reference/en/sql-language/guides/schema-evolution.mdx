@@ -1,0 +1,926 @@
+---
+title: Schema evolution and column changes guide
+description: Measured behavior of ALTER TABLE add, drop, rename, type change and defaults, table rename and swap, how catalogs, views and indexes react, error branches and a checklist.
+sidebar:
+  order: 38
+---
+
+## Scope
+
+This page covers how an existing table changes shape over its lifetime: which standard branches of `ALTER TABLE` (`ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN ... TYPE`, `ALTER COLUMN ... SET/DROP NOT NULL`, `RENAME TO`) work on Hyleon, which are rejected, what changes in the data and the catalog after each action, how views and indexes react, and which SQLSTATE comes back on failure.
+
+The table lifecycle itself (`DROP`, `RESTORE`, `PURGE`) is in [storage and lifecycle](/en/administration/storage-and-lifecycle/); schema-level moves and ownership are in the [schemas and objects guide](/en/sql-language/guides/schemas-and-objects/) and the [schema lifecycle and object ownership guide](/en/sql-language/guides/schema-lifecycle/); dependencies between objects and drop ordering are in the [object dependencies and drop ordering guide](/en/sql-language/guides/object-dependencies/); creating tables, types and constraints is covered in the [tables and queries guide](/en/sql-language/guides/tables-and-queries/), the [table structure and type selection guide](/en/sql-language/guides/schema-and-types/) and the [constraints guide](/en/sql-language/guides/constraints/).
+
+- Statement syntax and parameters: [ALTER TABLE](/en/sql-language/ddl/alter-table/), [DESCRIBE and SUMMARIZE](/en/sql-language/other-statements/describe-and-summarize/), [SHOW statements](/en/sql-language/other-statements/show-shortcuts/), [CREATE INDEX](/en/sql-language/ddl/create-index/).
+- Transaction boundaries: [transaction and write semantics](/en/sql-language/guides/transactions/).
+- SQLSTATE meaning: [error codes](/en/appendixes/errors/).
+
+Examples run in the `public` schema of the `analytics` database; outputs are captured with `psql -X -P pager=off` and trailing spaces removed, and expected errors use `\set VERBOSITY sqlstate` so only the SQLSTATE shows. `dataset_version` numbers, index `size_bytes` and version fields inside `MetricsJSON` vary by instance and by execution history; the prose checks the field shapes only. Every SQL block rebuilds the tables it uses (`DROP TABLE IF EXISTS` followed by `CREATE OR REPLACE TABLE`), so any section can be re-run on its own; the first section starts by rebuilding the `analytics` database.
+
+## 1. Overview of evolution actions
+
+| Action | Syntax | Measured result | Effect on data |
+| --- | --- | --- | --- |
+| Add column | `ALTER TABLE t ADD COLUMN c TYPE` | Succeeds, returns `ALTER TABLE` | Existing rows get NULL in the new column; with `DEFAULT` they get the default |
+| Idempotent add | `ALTER TABLE t ADD COLUMN IF NOT EXISTS c TYPE` | Succeeds when the column exists, keeps its definition | Does not change the existing column type |
+| Drop column | `ALTER TABLE t DROP COLUMN c` | Succeeds, returns `ALTER TABLE` | The column leaves the schema and `SELECT *`; old values are not readable |
+| Drop with guard | `ALTER TABLE t DROP COLUMN IF EXISTS c` | Succeeds even when the column is missing | None |
+| Rename column | `ALTER TABLE t RENAME COLUMN a TO b` | Succeeds, returns `ALTER TABLE` | Data is kept; queries use the new name |
+| Change type | `ALTER TABLE t ALTER COLUMN c TYPE TYPE` | Some conversions work; unsupported ones return `58030` | Allowed conversions rewrite the column in place |
+| Set NOT NULL | `ALTER TABLE t ALTER COLUMN c SET NOT NULL` | Succeeds when no row holds NULL; `DESCRIBE` shows `null = NO`; a NULL row returns `58030` | Existing rows are checked: rejected when any holds NULL |
+| Drop NOT NULL | `ALTER TABLE t ALTER COLUMN c DROP NOT NULL` | Succeeds, returns `ALTER TABLE` | Only the column description changes |
+| Rename table | `ALTER TABLE t RENAME TO new_name` | Succeeds, returns `ALTER TABLE` | Only the name changes; location and id stay |
+| Swap table names | `ALTER TABLE a SWAP WITH b` | Succeeds, returns an `ok` result set | Exchanges which object each name points to; no data is copied |
+| Set default | `ALTER TABLE t ALTER COLUMN c SET DEFAULT ...` | Returns `0A000` | Not supported; defaults only take effect in `ADD COLUMN ... DEFAULT` |
+| Add constraint | `ALTER TABLE t ADD CONSTRAINT ...` | Returns `42804` | Constraints are not added by ALTER; declare them when creating the table |
+
+- `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN ... TYPE` and `RENAME TO` take the standard branch; `SWAP WITH`, `SET SCHEMA`, `SET LOCATION`, `ADD PARTITION` and `ENABLE MEM_WAL` are Hyleon-specific branches. See [ALTER TABLE](/en/sql-language/ddl/alter-table/) for the full syntax.
+- Every branch is an autocommit statement: inside an explicit transaction it returns `0A000`; in a read-only catalog it returns `25006`.
+- Schema evolution only changes the table definition; it does not delete data rows. Dropping a column, renaming a column and changing a column type all produce a new dataset version.
+
+## 2. Adding columns
+
+Create a small event table and insert two rows, then add two columns: one without a default, one with `DEFAULT`. Old rows are readable right away, with the new column filled from the default:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4);
+ALTER TABLE public.events ADD COLUMN region VARCHAR;
+ALTER TABLE public.events ADD COLUMN paid BOOLEAN DEFAULT false;
+SELECT id, kind, score, region, paid FROM public.events ORDER BY id;
+DESCRIBE public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ALTER TABLE
+ id |  kind  | score | region | paid
+----+--------+-------+--------+------
+  1 | login  |   0.9 |        | f
+  2 | logout |   0.4 |        | f
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ score       | DOUBLE      | YES  |     |         |
+ region      | VARCHAR     | YES  |     |         |
+ paid        | BOOLEAN     | YES  |     | false   |
+(5 rows)
+```
+
+- New columns are appended at the end of the column order; `region` has no default, so old rows read NULL (shown as an empty string by `psql`); `paid` has a default, so old rows read `f`.
+- The `default` column of `DESCRIBE` records the default text (booleans show `false`, text defaults are quoted); the `null` column stays `YES`, so use `SET NOT NULL` from the next section when a column must be non-null.
+- Adding a column appends a schema field without rewriting existing rows; the column order of `SELECT`, `DESCRIBE` and `information_schema.columns` agree.
+
+`ADD COLUMN IF NOT EXISTS` succeeds when the column already exists, does not compare types, does not raise an error, and does not change the existing column to the new type:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4);
+ALTER TABLE public.events ADD COLUMN region VARCHAR;
+ALTER TABLE public.events ADD COLUMN IF NOT EXISTS region INTEGER;
+SELECT id, kind, region FROM public.events ORDER BY id;
+DESCRIBE public.events;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ALTER TABLE
+ id |  kind  | region
+----+--------+--------
+  1 | login  |
+  2 | logout |
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ score       | DOUBLE      | YES  |     |         |
+ region      | VARCHAR     | YES  |     |         |
+(4 rows)
+```
+
+- `IF NOT EXISTS` is the idempotent form: writing `INTEGER` for a column that already exists as `VARCHAR` leaves `region` as `VARCHAR` in `DESCRIBE`.
+- Without `IF NOT EXISTS`, adding an existing column returns `58030` (see section 9).
+
+A `DEFAULT` added with the column also applies to rows inserted afterwards: an `INSERT` that omits the column gets the default. Add a `note` column with a default to a two-column table, look at the old rows, then insert one row:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+ALTER TABLE public.events ADD COLUMN note VARCHAR DEFAULT 'n/a';
+SELECT id, kind, note FROM public.events ORDER BY id;
+INSERT INTO public.events (id, kind) VALUES (3, 'login');
+SELECT id, kind, note FROM public.events ORDER BY id;
+DESCRIBE public.events;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ id |  kind  | note
+----+--------+------
+  1 | login  | n/a
+  2 | logout | n/a
+(2 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind  | note
+----+--------+------
+  1 | login  | n/a
+  2 | logout | n/a
+  3 | login  | n/a
+(3 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ note        | VARCHAR     | YES  |     | 'n/a'   |
+(3 rows)
+```
+
+- The default applies to old and new rows; to change the default, write it correctly once at `ADD COLUMN` time, because `SET DEFAULT` and `DROP DEFAULT` return `0A000`.
+- Declaring a default at `CREATE TABLE` time is also recorded in `DESCRIBE` and `information_schema.columns.column_default`; to change it, use "add a new column, backfill, drop the old column".
+
+## 3. Dropping and renaming columns
+
+After dropping a column, it disappears from `SELECT *`, `DESCRIBE` and `information_schema.columns` at the same time; the remaining columns and data are kept:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE, region VARCHAR);
+INSERT INTO public.events VALUES (1, 'login', 0.9, 'eu'), (2, 'logout', 0.4, 'us');
+ALTER TABLE public.events DROP COLUMN region;
+SELECT id, kind, score FROM public.events ORDER BY id;
+DESCRIBE public.events;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ id |  kind  | score
+----+--------+-------
+  1 | login  |   0.9
+  2 | logout |   0.4
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ score       | DOUBLE      | YES  |     |         |
+(3 rows)
+```
+
+- Dropping a column is a dataset schema change: the column definition is removed from the header and the new version no longer has the column; values from before the drop cannot be read with `SELECT`.
+- Dropping a column does not clean up view definitions that reference it: the view keeps its old SQL text and reports `42703` when queried (see section 7).
+- An index built on the dropped column needs handling on its own (see section 7).
+
+`DROP COLUMN IF EXISTS` succeeds even when the column does not exist, which makes scripts idempotent; `RENAME COLUMN` renames a column, keeps data, and later queries use the new name:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4);
+ALTER TABLE public.events DROP COLUMN IF EXISTS no_such_col;
+ALTER TABLE public.events RENAME COLUMN kind TO event_kind;
+SELECT id, event_kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ALTER TABLE
+ id | event_kind
+----+------------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- Column name casing: unquoted identifiers follow `preserve_identifier_case`; after `RENAME COLUMN` it is enough for the query to use the same name.
+- Failure branches for rename and drop match: a missing source column and a target name colliding with an existing column both return `58030` (see section 9).
+- After a rename, accessing the old name reports `42703`; applications, views and scripts that reference the column must be updated in the same change.
+
+## 4. Changing column types
+
+`ALTER TABLE ... ALTER COLUMN ... TYPE` converts an existing column to a target type. Not every conversion is supported: measured working cases include widening integers (`INTEGER` to `BIGINT`) and converting a variable-length array to a fixed-size vector when lengths match; other common conversions (`INTEGER` to `DOUBLE`, `VARCHAR` to `INTEGER`, `DOUBLE` to `INTEGER`) return `58030` and leave the column as it was.
+
+Start with the successful widening and fixed-size vector conversions. Create a table with an integer column and a variable-length array column, insert two rows, change the integer column to `BIGINT`, then look at the column list:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.types;
+CREATE OR REPLACE TABLE public.types (id BIGINT, n INTEGER, arr DOUBLE[]);
+INSERT INTO public.types VALUES (1, 7, [1.0, 2.0, 3.0, 4.0]), (2, 8, [1.0, 2.0]);
+ALTER TABLE public.types ALTER COLUMN n TYPE BIGINT;
+SELECT id, n FROM public.types ORDER BY id;
+DESCRIBE public.types;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ id | n
+----+---
+  1 | 7
+  2 | 8
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ n           | BIGINT      | YES  |     |         |
+ arr         | DOUBLE[]    | YES  |     |         |
+(3 rows)
+```
+
+- `INTEGER` to `BIGINT` succeeds and values read back unchanged; the `column_type` in `DESCRIBE` shows the new type.
+- Converting a variable-length array to fixed size requires every existing value to match the target length; try the conversion directly first, and the whole `ALTER` is rejected when the second row is too short:
+
+Now change `arr` to `FLOAT[4]`. The second row has length 2, which does not match the target dimension, so the conversion returns `58030`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+ALTER TABLE public.types ALTER COLUMN arr TYPE FLOAT[4];
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+Delete the mismatched row and retry; the conversion succeeds and values read back in integer form (`{1,2,3,4}`):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DELETE FROM public.types WHERE id = 2;
+ALTER TABLE public.types ALTER COLUMN arr TYPE FLOAT[4];
+SELECT id, arr FROM public.types ORDER BY id;
+DESCRIBE public.types;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ALTER TABLE
+ id |    arr
+----+-----------
+  1 | {1,2,3,4}
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ n           | BIGINT      | YES  |     |         |
+ arr         | FLOAT[4]    | YES  |     |         |
+(3 rows)
+```
+
+- A failed conversion leaves the original column intact (type and values unchanged), so it can be retried after fixing the data.
+- Converting a variable-length array to fixed size is the usual preparation for vector search: only `FLOAT[N]`/`DOUBLE[N]` can carry a vector index; validate existing lengths before changing the type (see the [vector search guide](/en/sql-language/guides/vector-search/)).
+- Unsupported type pairs return `58030` directly without writing partial results; the code does not distinguish "conversion not supported" from "data invalid" — both return the same SQLSTATE.
+
+When the column has an index, `ALTER COLUMN ... TYPE` reports `58030` first: an indexed column cannot change type directly; drop the index with `DROP INDEX`, change the type, then rebuild the index. The block below creates an index and changes the type (error), then drops the index and changes the type (success):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.itype;
+CREATE OR REPLACE TABLE public.itype (id BIGINT, n INTEGER);
+INSERT INTO public.itype VALUES (1, 7);
+CREATE INDEX events_idx ON public.itype (n);
+-- ERROR: 58030
+ALTER TABLE public.itype ALTER COLUMN n TYPE BIGINT;
+DROP INDEX events_idx;
+ALTER TABLE public.itype ALTER COLUMN n TYPE BIGINT;
+DESCRIBE public.itype;
+SELECT id, n FROM public.itype ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  Mode  |                  Target                  |                                                                                                                MetricsJSON
+--------+------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/itype.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":1,"size_bytes":1045,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ERROR:  58030
+ Count
+-------
+(0 rows)
+
+ALTER TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ n           | BIGINT      | YES  |     |         |
+(2 rows)
+
+ id | n
+----+---
+  1 | 7
+(1 row)
+```
+
+- Changing the type of an indexed column is rejected (`58030`); after dropping the index the same column changes type and data is kept (`7` reads back).
+- Drop the index, change the type, `CREATE INDEX` again: that is the fixed order for handling indexes during structural changes.
+
+## 5. NOT NULL and defaults boundaries
+
+`ALTER COLUMN ... SET NOT NULL` flips the column description to non-null (`DESCRIBE` shows `null = NO`) and checks existing rows: when the column holds a NULL it returns `58030`, otherwise it succeeds; `DROP NOT NULL` clears it and returns `ALTER TABLE`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, note VARCHAR);
+INSERT INTO public.events VALUES (1, 'login', 'a');
+ALTER TABLE public.events ALTER COLUMN kind SET NOT NULL;
+DESCRIBE public.events;
+ALTER TABLE public.events ALTER COLUMN kind DROP NOT NULL;
+DESCRIBE public.events;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ALTER TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | NO   |     |         |
+ note        | VARCHAR     | YES  |     |         |
+(3 rows)
+
+ALTER TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ note        | VARCHAR     | YES  |     |         |
+(3 rows)
+```
+
+When a row holds NULL, `SET NOT NULL` returns `58030` and `null` stays `YES` in `DESCRIBE`. Insert a NULL row first, then set the column non-null:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, NULL);
+-- ERROR: 58030
+ALTER TABLE public.events ALTER COLUMN kind SET NOT NULL;
+DESCRIBE public.events;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ERROR:  58030
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+(2 rows)
+
+ id | kind
+----+-------
+  1 | login
+  2 |
+(2 rows)
+```
+
+`ALTER COLUMN ... SET DEFAULT` and `DROP DEFAULT` are not supported and return `0A000`; `ADD CONSTRAINT` and `DROP CONSTRAINT` return `42804` and `0A000`. Declare constraints once when creating the table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT PRIMARY KEY, kind VARCHAR UNIQUE, score DOUBLE CHECK (score >= 0));
+DESCRIBE public.events;
+```
+
+```text
+SET
+DROP TABLE
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | NO   | PRI |         |
+ kind        | VARCHAR     | YES  | UNI |         |
+ score       | DOUBLE      | YES  |     |         |
+(3 rows)
+```
+
+`ALTER COLUMN ... SET DEFAULT`, `DROP DEFAULT`, `ADD CONSTRAINT` and `DROP CONSTRAINT` are not available on this instance; the four statements below trigger their SQLSTATE in turn:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+ALTER TABLE public.events ALTER COLUMN score SET DEFAULT 0;
+-- ERROR: 0A000
+ALTER TABLE public.events ALTER COLUMN score DROP DEFAULT;
+-- ERROR: 42804
+ALTER TABLE public.events ADD CONSTRAINT events_pk PRIMARY KEY (id);
+-- ERROR: 0A000
+ALTER TABLE public.events DROP CONSTRAINT events_pk;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  42804
+ERROR:  0A000
+```
+
+- The primary key shows `PRI` in the `key` column of `DESCRIBE` and the unique constraint shows `UNI`; the primary key column is automatically marked `null = NO`. A `CHECK` constraint is not shown in `DESCRIBE`'s `key` column; check the `constraint_type = CHECK` rows in `information_schema.table_constraints`.
+- Declaring a primary key or unique constraint at `CREATE TABLE` time emits `NOTICE:  01000` (a constraint declaration notice); the output block copies it as measured.
+- Constraint declaration, write behavior and strict uniqueness are covered in the [constraints guide](/en/sql-language/guides/constraints/); this page only notes that `ALTER` cannot add constraints.
+- Column defaults and constraints cannot be added to an existing table with `ALTER TABLE`; declare them at table creation, or build a new table, fill it, and swap names (see section 6).
+
+## 6. Table-level actions: rename, swap and moves
+
+`RENAME TO` only renames the table; location and table id stay and data queries work as before. The new name must not carry a schema qualifier:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+ALTER TABLE public.events ADD COLUMN region VARCHAR;
+ALTER TABLE public.events RENAME TO event_log;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_type = 'table' AND object_name IN ('events', 'event_log') ORDER BY object_name;
+SELECT id, kind, region FROM public.event_log ORDER BY id;
+ALTER TABLE public.event_log RENAME TO events;
+-- ERROR: 42601
+ALTER TABLE public.events RENAME TO public.event_log;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+ALTER TABLE
+ object_name | state
+-------------+-------
+ event_log   | live
+(1 row)
+
+ id |  kind  | region
+----+--------+--------
+  1 | login  |
+  2 | logout |
+(2 rows)
+
+ALTER TABLE
+ERROR:  42601
+```
+
+- `RENAME TO` only accepts an unqualified new name; writing `public.event_log` returns the syntax error `42601`.
+- After a rename, `pg_relations.object_name` shows the new name while `location` stays the path recorded at creation; indexes and views resolve by table name, so reference the new name after the rename.
+
+`SWAP WITH` exchanges two tables at the name level: the `id` and `location` of both rows stay put and only which object each name points to is swapped; no data is copied:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.swap_a;
+DROP TABLE IF EXISTS public.swap_b;
+CREATE OR REPLACE TABLE public.swap_a (id BIGINT, v VARCHAR);
+CREATE OR REPLACE TABLE public.swap_b (id BIGINT, v VARCHAR);
+INSERT INTO public.swap_a VALUES (1, 'from-a');
+INSERT INTO public.swap_b VALUES (2, 'from-b');
+ALTER TABLE public.swap_a SWAP WITH public.swap_b;
+SELECT 'swap_a' AS name, id, v FROM public.swap_a
+UNION ALL SELECT 'swap_b', id, v FROM public.swap_b
+ORDER BY name, id;
+SELECT object_name, location FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name IN ('swap_a', 'swap_b') ORDER BY object_name;
+```
+
+```text
+SET
+DROP TABLE
+DROP TABLE
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+  name  | id |   v
+--------+----+--------
+ swap_a |  2 | from-b
+ swap_b |  1 | from-a
+(2 rows)
+
+ object_name |                 location
+-------------+-------------------------------------------
+ swap_a      | /tmp/hyleon-example/analytics/swap_b.lance
+ swap_b      | /tmp/hyleon-example/analytics/swap_a.lance
+(2 rows)
+```
+
+- After the swap, `swap_a` reads `swap_b`'s data; both rows keep their own dataset paths in `location` — just the names swapped.
+- `SWAP WITH` fits an atomic "build new table, fill it, swap in" switch: the old name points at new data at once without moving data.
+- `SET SCHEMA` and `SET LOCATION` belong to schema moves and locations; see [ALTER TABLE](/en/sql-language/ddl/alter-table/) and the [schemas and objects guide](/en/sql-language/guides/schemas-and-objects/).
+
+## 7. Reading back after evolution: views and indexes
+
+After a column is dropped, a view that references it keeps the old SQL text and reports the column error `42703`; adding a column of the same name makes the view readable again (the new column reads NULL):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_view;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4);
+CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+ALTER TABLE public.events DROP COLUMN kind;
+-- ERROR: 42703
+SELECT id, kind FROM public.events_view ORDER BY id;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE viewname = 'events_view';
+ALTER TABLE public.events ADD COLUMN kind VARCHAR;
+SELECT id, kind FROM public.events_view ORDER BY id;
+```
+
+```text
+SET
+DROP VIEW
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+ALTER TABLE
+ERROR:  42703
+  viewname   |                              definition
+-------------+-----------------------------------------------------------------------
+ events_view | CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+(1 row)
+
+ALTER TABLE
+ id | kind
+----+------
+  1 |
+  2 |
+(2 rows)
+```
+
+- A view's `definition` is static SQL text; Hyleon does not parse it into dependencies, so dropping a column neither rewrites the view nor blocks the drop.
+- After the drop, querying the view reports `42703` (not `42P01`: the table is there, the column is gone); adding the column back restores the view but the values read NULL — the old values are gone.
+- For a column change that must preserve old data, build a new table with the new shape and backfill it, then `SWAP WITH` to switch (see section 6).
+
+Indexes and column evolution: after dropping an indexed column, the index row is still listed by `SHOW INDEXES`, but the dropped column itself cannot be queried; queries on the remaining columns still scan the table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4);
+CREATE INDEX events_idx ON public.events (kind);
+SHOW INDEXES FROM public.events;
+ALTER TABLE public.events DROP COLUMN kind;
+SHOW INDEXES FROM public.events;
+SELECT id, score FROM public.events ORDER BY id;
+EXPLAIN SELECT id, score FROM public.events WHERE id = 1;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                 MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":71,"dataset_version_after":72,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | kind    |            2 |       1462 | {}
+(1 row)
+
+ALTER TABLE
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | kind    |            2 |       1462 | {}
+(1 row)
+
+ id | score
+----+-------
+  1 |   0.9
+  2 |   0.4
+(2 rows)
+
+  explain_key  |                         explain_value
+---------------+---------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(id = 1), rows=1+
+               |
+(1 row)
+```
+
+- Dropping a column does not drop the index on that column; `SHOW INDEXES` still lists the original index and column name, so the index row outlives the column.
+- Querying the dropped column reports `42703`; querying other columns works as usual and the plan scans the table, filtering on the remaining columns, without using the index on the dropped column.
+- After dropping a column, `DROP INDEX` and `CREATE INDEX` as needed to avoid a leftover index that disagrees with plan selection; index drop and rebuild are in the [indexes guide](/en/sql-language/guides/indexes/).
+- The concrete `MetricsJSON` and `size_bytes` values vary by data and execution count; check the field shapes only.
+
+## 8. Versions and history
+
+Every structural `ALTER` advances the dataset version of the table; the version is recorded in `pg_relations.dataset_version`. On one table, adding a column and then renaming a column moves the version number each time:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login');
+SELECT dataset_version FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+ALTER TABLE public.events ADD COLUMN region VARCHAR;
+SELECT dataset_version FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+ALTER TABLE public.events RENAME COLUMN region TO area;
+SELECT dataset_version FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+      dataset_version
+----------------------------
+ lance-version:000000000077
+(1 row)
+
+ALTER TABLE
+      dataset_version
+----------------------------
+ lance-version:000000000081
+(1 row)
+
+ALTER TABLE
+      dataset_version
+----------------------------
+ lance-version:000000000084
+(1 row)
+```
+
+- Each `ALTER` writes a new version; the concrete number depends on how many writes the dataset had before, and cannot be compared across instances.
+- Reads after a structural change always see the latest version; old versions stay in the dataset until `VACUUM` reclaims them, see the [data maintenance guide](/en/sql-language/guides/data-maintenance/).
+- The statistics summary written by `ANALYZE TABLE` belongs to one version; after a structural change run `ANALYZE TABLE` again, or `reltuples` keeps the old value.
+
+## 9. Error branches
+
+All errors are triggered on the same `events` table, with statements independent of each other (each block builds the table anew); `\set VERBOSITY sqlstate` makes the output show only the SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9);
+-- ERROR: 42P01
+ALTER TABLE public.no_such_table ADD COLUMN x INTEGER;
+-- ERROR: 58030
+ALTER TABLE public.events ADD COLUMN id INTEGER;
+-- ERROR: 58030
+ALTER TABLE public.events RENAME COLUMN id TO kind;
+-- ERROR: 58030
+ALTER TABLE public.events DROP COLUMN no_such_col;
+-- ERROR: 58030
+ALTER TABLE public.events RENAME COLUMN no_such_col TO x;
+SELECT id, kind, score FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P01
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ id | kind  | score
+----+-------+-------
+  1 | login |   0.9
+(1 row)
+```
+
+| Trigger | Measured SQLSTATE | Handling |
+| --- | --- | --- |
+| `ALTER TABLE` on a missing table | `42P01` | Check `object_name` and `state` in `pg_relations` first |
+| `ADD COLUMN` with an existing column name | `58030` | Use `IF NOT EXISTS`, or pick another name |
+| `RENAME COLUMN` target name collides | `58030` | Check the column set first |
+| `DROP COLUMN` / `RENAME COLUMN` source column missing | `58030` | Check `DESCRIBE` first; use `IF EXISTS` in scripts |
+| Type change not convertible or length mismatch | `58030` | Fix the data or pick another target type |
+| `ALTER TABLE` inside an explicit transaction | `0A000` | Roll back and retry under autocommit |
+| `RENAME TO` with a schema-qualified name | `42601` | Write only the new table name without a schema |
+| `SET DEFAULT` / `DROP DEFAULT` | `0A000` | Declare defaults in `ADD COLUMN` or at table creation |
+| `ADD CONSTRAINT` | `42804` | Declare constraints at table creation |
+
+- Querying a view after its column was dropped reports `42703` (see section 7) and is not in the table above: it comes from the view text referencing a dropped column, not from the `ALTER` statement itself.
+- `ALTER TABLE` in a read-only catalog returns `25006`; `ALTER TABLE ... SET LOCATION` returns `0A000`; the full list is in [ALTER TABLE](/en/sql-language/ddl/alter-table/).
+- `58030` is a broad category code: column already exists, column missing and non-convertible type all return it, so it cannot be told apart by SQLSTATE alone — read it together with the statement and object state.
+
+## 10. Evolution checklist and related pages
+
+| Step | Action | Check |
+| --- | --- | --- |
+| 1 | Inspect the current shape: `DESCRIBE public.events` and `information_schema.columns` | Column names, types, defaults, nullability |
+| 2 | Pick the action: add, rename, change type or drop a column | Compare with the overview in section 1 |
+| 3 | Run `ALTER TABLE` under autocommit | Returns `ALTER TABLE` or `ok` |
+| 4 | Read data back: `SELECT ... ORDER BY` | Values kept or filled from the default |
+| 5 | Check dependencies: views, indexes, `pg_relations.dataset_version` | Rebuild a view that reports `42703`; rebuild indexes as needed |
+| 6 | Refresh the summary: `ANALYZE TABLE` | `reltuples` matches the latest version |
+
+- Change the structure first, then views, scripts and indexes that reference it; views and indexes are not updated automatically by column drops or renames.
+- When old data must remain available for rollback, build a new table and backfill it, then `SWAP WITH`; do not `DROP COLUMN` directly.
+- Structural change statements must run under autocommit; inside an explicit transaction they all return `0A000`.
+
+- [ALTER TABLE](/en/sql-language/ddl/alter-table/): syntax, Hyleon-specific branches and parameter table.
+- [Tables and queries guide](/en/sql-language/guides/tables-and-queries/): table creation, constraints and writes.
+- [Table structure and type selection](/en/sql-language/guides/schema-and-types/): type choices and measured column type changes.
+- [Constraints guide](/en/sql-language/guides/constraints/): constraint declaration, catalog shape and strict mode.
+- [Object dependencies and drop ordering guide](/en/sql-language/guides/object-dependencies/): views, sequences and schema subtree dependencies.
+- [Vector search guide](/en/sql-language/guides/vector-search/): variable-length arrays to fixed vectors and indexes.
+- [Indexes guide](/en/sql-language/guides/indexes/): index creation, maintenance and drop.
+- [System catalogs](/en/internals/system-catalogs/): columns of `pg_relations`, `pg_attribute` and `information_schema.columns`.
+- [Error codes](/en/appendixes/errors/): SQLSTATE classes and client handling.

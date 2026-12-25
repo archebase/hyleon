@@ -1,0 +1,695 @@
+---
+title: 接入与认证
+description: 客户端如何连接、认证、执行事务与 COPY，以及错误和会话参数的约定。
+sidebar:
+  order: 8
+---
+
+客户端使用标准 PostgreSQL 协议接入。本页讲接入时客户端能观察到的行为：认证方式、查询与事务、COPY、错误分类与会话参数；更上层的用法见[客户端](/clients/)。本页只覆盖客户端可观察的行为，不展开实现结构。
+
+## 会话建立
+
+- 连接参数包括主机、端口、用户与数据库；数据库选择会话默认 catalog。服务端默认报告 `server_version` 16.0（可由部署配置覆盖），会话时区默认 `UTC`。
+- 认证方式由部署配置决定：`trust`、`password`、`md5` 或 `scram-sha-256`；认证失败、用户不存在与密码错误都不会建立会话。
+
+启动消息带四类内容：用户、数据库、`application_name` 与 `options`。服务端按顺序处理：
+
+| 步骤 | 行为 | 失败结果 |
+| --- | --- | --- |
+| 读启动消息 | 解析参数；`options` 支持 `-c key=value` | 解析失败回 `08P01` 并断开 |
+| 认证 | 按部署配置选认证方式 | 认证失败直接断开，不建会话 |
+| 选库 | `database` 决定会话默认 catalog | 库不存在回 `3D000`，消息里带可用库列表 |
+| 应用启动参数 | 逐个应用 `options` 中的设置 | 只读或部署持有的设置回 `55P02` |
+| 回参数状态 | 把报告型设置发给客户端 | 无 |
+| 回后端键数据 | 给出进程号与密钥，供取消请求使用 | 无 |
+
+启动参数里名字未知的设置会走 `SET`，因此仍然报错，不会静默忽略。
+
+认证流程：客户端发启动消息声明用户与库；服务端按配置回认证请求（`trust` 直接通过，其余方式开始挑战）；客户端按方式回凭据或摘要；服务端校验（失败回错误并断开，成功回认证完成）；随后服务端回参数状态与后端键数据，客户端进入查询阶段。
+
+| 方式 | 客户端要做什么 | 适用 |
+| --- | --- | --- |
+| `trust` | 不发送凭据 | 本机开发、隔离环境 |
+| `password` | 明文密码 | 只在可信网络内 |
+| `md5` | 按服务端挑战计算摘要 | 兼容旧客户端 |
+| `scram-sha-256` | 多轮挑战应答，不在链路上传密码 | 生产默认选择 |
+
+认证在会话建立前完成，失败不会建会话，也不会进入查询阶段。客户端把凭据放在连接串或环境变量里时，不要写进日志。
+
+## 查询时序
+
+- 一次请求可以包含多条语句，按顺序执行；出错后剩余语句不执行。结果按行返回，服务端不缓存整张结果集；命令标签使用 PostgreSQL 写法（如 `CREATE TABLE`、`INSERT 0 1`、`BEGIN`）；prepared statement 可以在会话内复用。
+
+简单查询里多条语句按顺序执行，遇到错误立即停止并回就绪收尾。扩展查询把“解析、绑定、执行”拆开，解析只登记语句，执行才读数据；同一语句可以解析一次、执行多次，参数在绑定时给出：
+
+| 阶段 | 服务端动作 | 成功后回什么 |
+| --- | --- | --- |
+| 解析 | 解析语句、登记名字（可为空） | 解析完成 |
+| 绑定 | 把参数与结果格式绑定成一个门户 | 绑定完成 |
+| 描述 | 返回语句或门户的字段描述 | 行描述或参数描述 |
+| 执行 | 执行门户，返回数据 | 数据行与命令标签 |
+| 同步 | 结束本轮，清理失败状态并回就绪 | 就绪消息 |
+
+任何一步失败都会进入扩展查询失败状态：后续消息被跳过，直到客户端发同步；服务端在同步时清空失败标记；空闲状态下的同步还会清理门户。
+
+### 描述阶段的服务端行为
+
+描述（Describe）不执行语句，只从解析结果取列元数据。服务端按目标分两种：
+
+| 目标 | 回什么 | 备注 |
+| --- | --- | --- |
+| `Describe(S)` 预处理语句 | 参数描述（`ParameterDescription`）再跟行描述（`RowDescription`） | 行描述用语句记录的类型，格式码按文本 |
+| `Describe(P)` 门户 | 只回行描述，不回参数描述 | 行描述的格式码取自绑定时给的结果格式 |
+| 语句不返回行 | `NoData` | 如 `SET`、`CREATE TABLE` 等命令类语句 |
+
+解析时拿不到结果列的语句（元数据推迟到执行时绑定，例如没有列上下文推断参数类型的 `SELECT $1 AS n, $2 AS s`，或 `COPY FROM DATABASE`），描述直接失败：回 `0A000`，不发 `RowDescription` 或 `NoData`。服务端不会为这类语句猜一份列描述。
+
+- 描述失败把它推进扩展查询失败状态；客户端同步后本轮结束，就绪消息回到 `I`，语句没有被执行。
+- 这类语句的绑定不比对结果格式数量（此时列数未知），数量在 `Execute` 确定列数后才比对，不一致报 `08P01`；普通语句在绑定阶段就比对并直接报 `08P01`。
+- 结果格式数量与列数不一致的检查对两种语句都生效：普通语句在 `Bind`，推迟元数据的语句在 `Execute`。
+- 参数类型在解析时可推断时（参数用在列上下文里，或用 `CAST` 指定），语句没有推迟元数据，描述正常回行描述。
+- 行描述每列带格式码：`Describe(S)` 与文本结果格式的门户回 `0`；`Bind` 指定二进制结果格式后再 `Describe(P)`，两列格式码都是 `1`（2 列 `id`、`label` 的实测，`id` 类型 `int8`、`label` 类型 `varchar`）。
+
+| 阶段 | 消息 | 说明 |
+| --- | --- | --- |
+| 连接 | 启动消息 | 带协议版本、客户端参数与用户 |
+| 认证 | 认证请求与响应 | SCRAM 或 trust，由部署配置决定 |
+| 查询 | 查询与结果 | 简单查询：一条语句，返回行、命令标签或错误 |
+| 扩展查询 | 解析、绑定、描述、执行 | 预处理语句与参数占位符；描述见本节 |
+| 批量导入 | COPY 进入 | 客户端发送数据块，服务端逐块消费 |
+| 结束 | 终止消息 | 会话关闭；未提交事务回滚 |
+
+每轮结束回一个就绪消息，带三个状态之一：
+
+| 字节 | 状态 | 含义 |
+| --- | --- | --- |
+| `I` | 空闲 | 不在事务里 |
+| `T` | 事务中 | 显式事务已开始 |
+| `E` | 失败 | 本轮有语句报错，需要回滚 |
+
+客户端据此决定下一条语句能不能发；失败状态下只接受回滚类语句。`BEGIN`、`COMMIT`、`ROLLBACK` 控制显式事务；`INSERT`、`UPDATE`、`DELETE`、`MERGE` 在事务里执行并随事务回滚。显式事务内执行数据库级 DDL 或维护语句会被拒绝（`0A000`）；表、schema、索引、列与注释 DDL 随事务提交或回滚；`SAVEPOINT` 与 `ROLLBACK TO SAVEPOINT` 是语法错误。失败事务里的后续语句直接返回错误，直到回滚。`USE` 切换会话默认 catalog，连接池归还连接后该状态保留；需要固定 catalog 的请求显式写库名。会话之间不共享事务状态；取消请求只作用于目标会话。
+
+## COPY 取消请求
+
+- `COPY ... FROM STDIN` 与 `COPY ... TO STDOUT` 都支持，`CSV` 与 `binary` 两种格式；文件路径在服务端解析，与客户端机器无关；binary 格式要求列顺序与类型一致；`COPY TO STDOUT` 可以和后续语句放在同一条请求里，客户端先按复制协议读完整段复制数据再读后续结果。
+
+复制期间服务端与客户端交换复制专用消息：
+
+| 消息 | 方向 | 作用 |
+| --- | --- | --- |
+| 复制入响应（G） | 服务端到客户端 | 开始 `COPY ... FROM STDIN`，带列数与每列格式码 |
+| 复制出响应（H） | 服务端到客户端 | 开始 `COPY ... TO STDOUT`，带列数与每列格式码 |
+| 复制数据（d） | 双向 | 一块行数据 |
+| 复制完成（c） | 双向 | 数据发送结束 |
+| 复制失败（f） | 客户端到服务端 | 中止本次复制，消息文本进错误响应 |
+| 同步（S） | 客户端到服务端 | 复制期间被忽略 |
+
+复制入阶段收到其它消息按协议违规 `08P01` 处理。`COPY FROM STDIN` 结束前，同一请求里后续语句会等待复制完成再执行。客户端未发送结束标记时 COPY 会卡住，检查数据与结束标记是否完整。
+
+取消请求：启动后服务端回后端键数据（进程号与密钥）；客户端在独立连接上用这对值发取消请求，服务端找到对应会话并打断当前语句；被取消语句回 `57014`。取消只影响正在执行的语句，不改变事务状态；取消请求本身不回结果消息，也不结束会话。
+
+## 会话参数
+
+`SET` 与 `SHOW` 读写运行期参数；未知参数报错，不静默忽略。常用参数包括 `timezone`、`search_path` 与部署级只读参数。报告型设置在会话建立时用参数状态消息发给客户端；执行 `SET` 修改报告型设置后，服务端再发一次同名的参数状态消息。
+
+| 类别 | `SET` 能否修改 | 例子 |
+| --- | --- | --- |
+| 会话设置 | 能，只影响当前会话 | `timezone`、`search_path` |
+| 部署持有 | 不能，报 `55P02` | 数据目录、资源上限等部署项 |
+| 只读设置 | 不能，报 `55P02` | 版本类只读项 |
+| 报告型设置 | 能改，改后回参数状态消息 | 时区 |
+
+错误响应带 SQLSTATE 与消息文本；消息文本是面向人的说明，可能随版本调整；客户端按 SQLSTATE 分支，不要匹配消息文本；记录 SQLSTATE 与触发条件，便于跨版本比对。
+
+| SQLSTATE | 含义 |
+| --- | --- |
+| `0A000` | 能力不支持 |
+| `25006` | 只读 catalog |
+| `40001` | 并发冲突，可重试 |
+| `42P01` / `42P07` / `42601` | 对象不存在 / 重名 / 语法错误 |
+| `55000` | 对象状态不允许 |
+| `25P01` | 事务外 COMMIT/ROLLBACK 的警告 |
+| `25P02` | 失败事务里的后续语句 |
+| `3D000` | 数据库不存在 |
+| `55P02` | 只读或部署持有的设置不能改 |
+| `08P01` | 协议违规（随后断开连接） |
+| `57014` | 语句被取消（来自取消请求） |
+| `58030` | 存储 IO 失败 |
+
+错误与通知共用一套字段，当前只填四项：严重级别（S 与 V，固定为错误或通知的级别文本）、SQLSTATE（C，五字符错误码）、消息（M，面向人的文本，可能随版本调整；客户端按 SQLSTATE 分支）。没有位置、细节、提示与模式字段，客户端不要按 PostgreSQL 的完整字段集解析。
+
+| 现象 | SQLSTATE |
+| --- | --- |
+| 复制期间收到非复制消息 | `08P01` |
+| 启动参数解析失败 | `08P01` |
+| 认证阶段消息顺序错误 | `08P01` |
+| 连接上的消息长度与内容不符 | `08P01` |
+
+协议违规一律按 `08P01` 处理并断开连接。
+
+## 报文类型
+
+| 报文 | 方向 | 用途 |
+| --- | --- | --- |
+| 启动消息 | 客户端到服务端 | 建会话，带用户、库与启动参数 |
+| 认证请求 | 服务端到客户端 | 选认证方式，SCRAM 时带挑战数据 |
+| 参数状态 | 服务端到客户端 | 上报报告型设置 |
+| 后端键数据 | 服务端到客户端 | 取消请求用的进程号与密钥 |
+| 查询 | 客户端到服务端 | 简单查询，可含多条语句 |
+| 解析、绑定、描述、执行 | 客户端到服务端 | 扩展查询的四个阶段 |
+| 命令标签 | 服务端到客户端 | 语句完成标签 |
+| 就绪 | 服务端到客户端 | 本轮结束，带事务状态 |
+| 错误、通知 | 服务端到客户端 | 错误码与消息 |
+| 复制响应、数据、完成、失败 | 双向 | COPY 专用 |
+| 终止 | 客户端到服务端 | 正常关闭会话 |
+
+已知行为：普通 `EXPLAIN` 只返回物理计划，没有单独的逻辑计划；`DELETE ... RETURNING` 不支持，报 `0A000`（用 `MERGE ... RETURNING` 或先查询再删除）；`length`、`octet_length` 与 `size` 接受 `BLOB` 时返回 `BIGINT`；整数聚合的 `numeric` 舍入按 PostgreSQL 结果返回。
+
+会话结束时的清理：连接断开时，服务端回滚未提交的显式事务，释放门户与预处理语句，并清理临时对象；已提交的数据与写出的数据集版本保留。取消请求不结束会话，只打断当前语句。连接结束时的回滚与清理对客户端不可见，客户端只能观察到连接断开。
+
+## 错误边界实测
+
+以下行为在验证实例上实测确认，客户端可据此处理：
+
+| 场景 | 结果 | 错误码或说明 |
+| --- | --- | --- |
+| 事务外执行 `COMMIT`/`ROLLBACK` | 只回警告，不报错 | `25P01` |
+| 显式事务里执行数据库级 DDL 与维护语句 | 语句被拒绝 | `0A000` |
+| 失败事务里执行后续语句 | 语句被拒绝，直到回滚 | `25P02` |
+| 事务里用 `SAVEPOINT` 或 `ROLLBACK TO SAVEPOINT` | 语法错误 | `42601` |
+| 向只读 catalog 写入 | 语句被拒绝 | `25006` |
+| 取消请求打断正在执行的语句 | 语句取消，事务状态不变 | `57014` |
+| `SET` 一个不存在的参数（如 `statement_timeout`） | 报未识别配置参数 | 不静默忽略 |
+| 对结果列推迟确定的语句发描述 | 描述失败，语句未执行 | `0A000` |
+| 描述时回 `0A000` 后同步 | 就绪消息回到 `I`，语句仍可绑定执行 | `I` |
+| 结果格式数量与列数不一致（普通语句的绑定） | 绑定被拒绝 | `08P01` |
+| 结果格式数量与列数不一致（推迟元数据的语句） | 绑定成功，执行时被拒绝 | `08P01` |
+| 执行已不存在的门户 | 被拒绝 | `34000` |
+| 重复执行已执行过的 `COPY` 门户 | 第二次只回命令标签，不重发复制数据 | `COPY 0` |
+| 只读会话里 `COPY ... TO '<path>'` 的扩展查询 | 绑定成功，执行时被拒绝 | `25006` |
+
+客户端遇到 `25P02` 时先回滚再重试；遇到 `25P01` 可继续执行；只读 catalog 的 `25006` 需要切换可写 catalog 或改连接目标；描述阶段的 `0A000` 只说明列未知，同步后语句仍可用 `Bind` 加 `Execute` 执行。
+
+### 描述与结果格式实测
+
+用原语客户端探针在扩展查询里直接发 `Parse`、`Bind`、`Describe` 与 `Sync`，看服务端回的报文。下面的语句在 `analytics` 库执行：
+
+- 普通查询 `SELECT id, label FROM public.events ORDER BY id`：`Describe(S)` 回解析完成、`ParameterDescription count=0`、`RowDescription cols=2 names=id,label`、`ReadyForQuery status=I`。
+- 同一语句 `Bind` 成门户后 `Describe(P)` 回解析完成、`BindComplete`、`RowDescription cols=2 names=id,label`、`ReadyForQuery status=I`，没有参数描述。
+- `SET TimeZone = 'UTC'`：`Describe(S)` 回解析完成、`ParameterDescription count=0`、`NoData`、`ReadyForQuery status=I`。
+- `SELECT $1 AS n, $2 AS s`（参数类型只能由参数值决定）：`Describe(S)` 回解析完成、`ErrorResponse C=0A000`、`ReadyForQuery status=I`，没有行描述；错误消息是 `the result columns of this statement are known only when it executes, so it cannot be described before it runs`。
+- 同一语句 `Bind` 加 `Execute` 同一轮发送（中间不同步）照常返回数据行与 `SELECT 1`；绑定 3 个结果格式时 `Execute` 回 `ErrorResponse C=08P01`，消息是 `bind message has 3 result formats but query has 2 columns`。
+
+描述失败后客户端先同步收尾，再发下一轮；不要重发描述，直接用绑定加执行取结果。
+
+### 实测输出
+
+下面的场景按顺序在同一个会话里执行，先重建 `analytics` 库与 `public.events` 小表，再逐条触发错误边界。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误段用 `\set VERBOSITY sqlstate` 只打印 SQLSTATE，警告行 `WARNING:  25P01` 与命令标签照录。
+
+**1. 准备示例对象**
+
+重建 `analytics` 库与 `public.events` 小表，写入两行；后面的场景都在这套对象上执行：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 返回 `ok` 结果集（`(0 rows)`）；`INSERT` 先返回 `Count` 结果表，再返回 `INSERT 0 2`。
+- 各块在同一个会话里执行：`USE analytics` 把名称解析切到示例库；事务状态与会话参数只在当前会话有效。
+
+**2. 事务外的 COMMIT 与 ROLLBACK**
+
+没有显式事务时执行 `COMMIT` 或 `ROLLBACK` 只回警告 `25P01` 并打印命令标签，不开启事务：
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT;
+ROLLBACK;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+```
+
+- `WARNING:  25P01` 走标准错误，但不算失败：客户端可以继续执行，也不进入失败事务状态。
+- 只有 `BEGIN` 才开启显式事务；事务外的 `COMMIT` 与 `ROLLBACK` 都只是警告加命令标签。
+
+**3. SAVEPOINT 与 ROLLBACK TO SAVEPOINT**
+
+显式事务里写 `SAVEPOINT` 或 `ROLLBACK TO SAVEPOINT` 是语法错误 `42601`；同一事务仍可用 `ROLLBACK` 正常结束：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+SAVEPOINT sp1;
+-- ERROR: 42601
+ROLLBACK TO SAVEPOINT sp1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42601
+ERROR:  42601
+ROLLBACK
+```
+
+- `SAVEPOINT sp1` 与 `ROLLBACK TO SAVEPOINT sp1` 都返回 `42601`，没有保存点能力。
+- 事务里的 `ROLLBACK` 不受影响，返回命令标签 `ROLLBACK`。
+
+**4. 失败事务**
+
+显式事务里一条语句报错后，事务进入失败状态；后续语句即便本身合法也返回 `25P02`，直到 `ROLLBACK`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.missing_events;
+-- ERROR: 25P02
+SELECT 1 AS after_error;
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ rows
+------
+    2
+(1 row)
+```
+
+- `42P01` 来自缺表的语句；紧接着的 `SELECT 1` 返回 `25P02`，表示事务已经失败，不是它自己的错误。
+- `ROLLBACK` 之后会话回到空闲状态，后续查询正常返回；回滚前事务里的写入不保留。
+
+**5. 显式事务里的数据库级 DDL**
+
+数据库级 DDL（`CREATE`/`DROP DATABASE`）不能在显式事务里执行，返回 `0A000`，事务随之失败（后续语句 `25P02`）；回滚后会话恢复。表、schema、索引与列 DDL 可以放在事务里并随事务回滚：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE tx_events_db LOCATION '/tmp/hyleon-example/tx_events_db';
+-- ERROR: 25P02
+SELECT 1 AS after_ddl;
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+ rows
+------
+    2
+(1 row)
+```
+
+- `CREATE DATABASE` 在事务内被拒 `0A000`；下一句 `SELECT` 未真正执行，只返回 `25P02`。
+- `ROLLBACK` 之后 `count(*)` 仍是 2，事务里没有生效的写入。
+
+**6. 只读 catalog 拒绝写入**
+
+向只读 catalog 写入返回 `25006`，建表与建 schema 都一样：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.public.events (id BIGINT);
+-- ERROR: 25006
+CREATE SCHEMA hyleon_ro.public;
+```
+
+```text
+ERROR:  25006
+ERROR:  25006
+```
+
+- `hyleon_ro` 是部署自带的只读 catalog；写请求在语句执行前被拒绝。
+- 需要写入时切到可写 catalog；`25006` 不改变事务状态。
+
+**7. 会话参数**
+
+不存在的参数返回 `42704`；部署持有的参数返回 `55P02`；会话参数 `timezone` 可改，`RESET` 回到默认值：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+RESET statement_timeout;
+-- ERROR: 55P02
+SET server_version = '17.0';
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+ERROR:  42704
+ERROR:  55P02
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- `statement_timeout` 在这个版本不是运行期参数：`RESET` 它返回 `42704`（未识别配置参数），`SET` 同一个名字同样报 `42704`，不是静默忽略。
+- `server_version` 由部署配置持有，`SET` 报 `55P02`；只读参数同样报 `55P02`。
+- `SET timezone` 修改报告型设置，服务端随后再发一次参数状态消息；`RESET` 回到默认值 `UTC`。
+
+**8. 预处理语句**
+
+`PREPARE name AS <语句>` 在会话内登记预处理语句，`EXECUTE` 执行，`DEALLOCATE` 返回大写命令标签 `DROP <NAME>`；带显式类型清单的 `PREPARE name (type)` 当前未实现，返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PREPARE list_events AS SELECT id, label FROM public.events ORDER BY id;
+EXECUTE list_events;
+DEALLOCATE list_events;
+-- ERROR: 0A000
+PREPARE stats(BIGINT) AS SELECT id FROM public.events WHERE id = $1;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ id | label
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+DROP LIST_EVENTS
+ERROR:  0A000
+```
+
+- `PREPARE` 返回 `Success` 结果集（`(0 rows)`），`EXECUTE` 返回查询结果；`DEALLOCATE` 打印 `DROP LIST_EVENTS`。
+- 预处理语句是会话对象：连接池换了会话就要重新登记；`DEALLOCATE` 之后再 `EXECUTE` 报 `26000`。
+- 带类型清单的 `PREPARE` 返回 `0A000`；需要参数时用 `$1` 占位并在表达式里转换类型，语法见 [PREPARE](/sql-language/other-statements/prepare/)。
+
+**9. COPY ... FROM STDIN**
+
+`COPY ... FROM STDIN` 由客户端发送数据直到 `\.` 结束标记，服务端回 `COPY 2` 并写入两行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.copy_events;
+CREATE TABLE public.copy_events (id BIGINT, label VARCHAR);
+COPY public.copy_events FROM STDIN WITH (FORMAT csv);
+1,alpha
+2,beta
+\.
+SELECT id, label FROM public.copy_events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+COPY 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- `COPY 2` 是复制完成的命令标签，表示写入 2 行；`SELECT` 随后读回这两行。
+- `COPY` 可以和后续语句放在同一条请求里，后续语句等复制结束后按顺序执行；客户端没有发结束标记时复制会卡住。
+- 数据里的分隔符与换行按 `FORMAT csv` 规则处理；二进制格式要求列顺序与类型一致，输出不能直接粘贴。
+
+**10. COPY ... TO STDOUT**
+
+`COPY ... TO STDOUT` 把查询结果以 CSV 写到客户端，输出是纯数据，没有表头与行数：
+
+```sql
+\set VERBOSITY sqlstate
+COPY (SELECT id, label FROM analytics.public.copy_events ORDER BY id) TO STDOUT WITH (FORMAT csv);
+```
+
+```text
+1,alpha
+2,beta
+```
+
+- 数据行按 `ORDER BY id` 排序；列之间是逗号，行之间是换行，没有 psql 的表格边框与 `(N rows)`。
+- `COPY ... TO STDOUT` 读完后连接继续可用；同一条请求里的后续语句结果按顺序跟在复制数据之后。
+- 文件路径在服务端；需要写到客户端本地文件时用 psql 的 `\copy`，见 [COPY](/sql-language/other-statements/copy/)。
+
+**11. 同一条请求里的 COPY 与后续语句**
+
+`COPY ... TO STDOUT` 与后续语句在同一个 Query 消息里时，服务端按“复制出响应 → 复制数据 → 复制完成 → 命令标签 → 后续结果”的顺序回消息。下面的语句块在一条请求里先从标准输入写入一行、再统计行数，`COPY 1` 标签先输出、查询结果随后：
+
+```sql
+\set VERBOSITY sqlstate
+COPY public.copy_events (id, label) FROM STDIN (FORMAT csv);
+3,gamma
+\.
+SELECT count(*) AS rows_seen FROM public.copy_events;
+```
+
+```text
+COPY 1
+ rows_seen
+-----------
+         3
+(1 row)
+```
+
+- 复制入阶段服务端先回复制入响应，客户端把数据作为复制数据消息发完并送结束标记；复制完成前的后续语句排在队列里等复制结束。
+- 复制出的后续语句同样排在复制数据段之后；按协议逐条读取消息的客户端（读到复制完成再读行描述）不会错位。
+- 复制失败时本次复制回滚，排在后面的语句不再执行；客户端不要假设复制失败后还能拿到后续结果。
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 连接被拒绝 | 认证失败或监听地址不对 | 核对配置与客户端参数 |
+| 预处理语句找不到 | 会话被池化换连接，语句在另一会话 | 预处理在会话内创建，连接池要固定会话 |
+| COPY 卡住 | 客户端未发送结束标记 | 检查客户端是否发送完整数据与结束 |
+| 事务一直失败 | 之前语句报错未回滚 | 先 `ROLLBACK` 再重试 |
+| 事务外 COMMIT 只出警告 | 没有开启显式事务 | 正常现象，见 `25P01` |
+| SET 只读参数报 `55P02` | 参数由部署持有或只读 | 改部署配置或在会话里换可改参数 |
+| 连接报 `3D000` | 数据库名不存在 | 核对库名或先创建 catalog |
+| 认证一直失败 | 部署认证方式与客户端不一致 | 核对认证配置与连接串 |
+
+## 接入核对
+
+| 核对项 | 做法 | 期望 |
+| --- | --- | --- |
+| 启动参数 | 发送标准用户、库、`application_name` 与 `options` | 参数状态回传版本与时区 |
+| 认证方式 | 用部署配置的方式连接 | `trust` 不用于共享环境 |
+| 就绪状态 | 首条查询前检查状态字节 | `I` 空闲 |
+| 简单查询 | 发送多条语句观察出错后行为 | 出错后剩余语句不执行 |
+| 扩展查询 | 按解析、绑定、描述、执行、同步成轮发送 | 失败后同步清空失败状态 |
+| 事务状态 | 失败事务后继续发语句 | `25P02`，回滚后恢复 |
+| COPY 入 | 发送复制数据与结束标记 | 收到复制响应并按顺序消费 |
+| COPY 出 | 读完复制数据与完成 | 后续语句结果按顺序跟在复制数据之后 |
+| 取消 | 用本连接后端键数据在独立连接取消 | 被取消语句 `57014`，连接仍可用 |
+| 会话参数 | 修改报告型时区后继续查询 | 收到新的参数状态 |
+| 断开清理 | 断开后重连检查事务与预处理语句 | 未提交事务已回滚，旧语句不可用 |
+| 协议违规 | 复制期间发非复制消息 | `08P01` 并断开 |
+
+- 会话内复用预处理语句时固定连接；连接池换连接后必须重新准备。
+- 不要依赖错误消息文本或完整字段集；只按 SQLSTATE 与就绪状态分支。
+- 事务外 `COMMIT`/`ROLLBACK` 仅警告（`25P01`），不视为失败；显式事务失败必须先回滚。
+
+- 连接池测试确认不同会话之间的参数、事务与预处理语句互不共享，归还前状态复位。
+- 客户端断开时服务端清理门户、预处理语句与临时对象，已提交数据保留。
+- 复制期间不要发送普通查询或取消以外的非复制消息，否则按协议违规断连。
+- 服务端没有语句超时参数，客户端超时由驱动配置并在取消时返回 57014。
+
+## 协议阶段核对
+
+| 阶段 | 客户端动作 | 核对点 |
+| --- | --- | --- |
+| 启动 | 发送启动消息与标准参数 | 用户、库、application_name 与 options |
+| 认证 | 按部署方式响应挑战 | 28P01、28000 与连接断开 |
+| 启用 | 读取参数状态与后端键数据 | server_version、timezone 与取消键 |
+| 查询 | 发送简单或扩展查询 | 轮次、同步与就绪消息 |
+| 事务 | 读取状态字节并提交或回滚 | I、T、E 与 25P02 |
+| COPY | 复制消息交换与结束标记 | 08P01 与整批回滚 |
+| 取消 | 独立连接用后端键发取消请求 | 57014 与事务状态不变 |
+| 结束 | 发送终止消息 | 未提交事务回滚 |
+
+- 前一轮未收到就绪消息前不发下一轮。
+- 错误后先处理同步或回滚，再发后续请求。
+- 记录阶段、SQLSTATE 与事务状态。
+
+## 就绪消息与错误
+
+| 就绪状态 | 含义 | 客户端动作 |
+| --- | --- | --- |
+| I | 空闲 | 可发送下一条语句 |
+| T | 事务中 | 提交或回滚 |
+| E | 失败事务 | 先回滚，不重试原语句 |
+| 未知字节 | 协议异常 | 断开重建并记录 08P01 |
+
+- 失败事务中继续发送语句返回 25P02。
+- 取消只影响当前语句，不改变事务状态。
+- 协议错误与连接中断按 08 类处理。
+
+## 授权与配置边界
+
+| 配置项 | 作用 | 修改方式 |
+| --- | --- | --- |
+| 认证方式 | 决定握手流程 | 部署配置 |
+| 会话设置 | 影响当前会话 | SET 或启动参数 |
+| 部署持有设置 | 数据目录、资源上限等 | 启动参数写入返回 55P02 |
+| 只读设置 | 版本类等只读项 | 会话不可改，返回 55P02 |
+| 报告型设置 | 启动与变更时发参数状态 | 客户端更新本地值 |
+| options | 启动期应用设置 | 只放会话可改项 |
+
+- 只发标准启动键，不带自定义参数。
+- 会话参数不写入日志中的敏感位置。
+- 认证失败不会建立会话。
+
+## 状态机核对
+
+| 当前状态 | 输入 | 结果状态 | 说明 |
+| --- | --- | --- | --- |
+| 空闲 | BEGIN | 事务中 | 进入显式事务 |
+| 事务中 | COMMIT | 空闲 | 提交成功 |
+| 事务中 | ROLLBACK | 空闲 | 回滚成功 |
+| 事务中 | 语句报错 | 失败 | 等待回滚 |
+| 失败 | ROLLBACK | 空闲 | 恢复可用 |
+| 失败 | 其它语句 | 失败 | 返回 25P02 |
+| 任意 | 连接断开 | 关闭 | 未提交事务回滚 |
+
+- 数据库级 DDL 与维护语句在事务中返回 0A000；表、schema、索引与列 DDL 随事务提交或回滚。
+- 只能通过 SQL 改变事务状态。
+- 客户端断开不保留未提交事务。
+
+## 连接池接入
+
+| 事项 | 要求 | 检查 |
+| --- | --- | --- |
+| 会话复位 | 回滚、RESET 参数、切回默认 catalog | 归还前逐项执行 |
+| 预处理语句 | 每连接独立缓存 | 重连后清空 |
+| 临时对象 | 归还前清理 | 避免污染后续请求 |
+| 取消请求 | 使用本连接后端键 | 不影响其它会话 |
+| 超时 | 取连接、语句与空闲超时分层 | 避免误取消 |
+| 重连 | 重建后重跑会话初始化 | 核对参数与时区 |
+| 连接上限 | 池总和低于 max_connections | 留运维余量 |
+
+## 验证方法
+
+| 检查 | 方法 | 期望 |
+| --- | --- | --- |
+| 会话建立 | 连接并执行 SELECT 1 | 返回 1 |
+| 事务状态 | BEGIN、错误语句、ROLLBACK | 错误后返回 25P02，回滚后恢复 |
+| DDL 边界 | 事务内建库 | 返回 0A000；表 DDL 留在事务里 |
+| 取消 | 取消长查询 | 返回 57014，连接可用 |
+| COPY | 发送 COPY 与后续语句 | 先读复制数据段再读后续结果 |
+| 只读 | 只读实例写入 | 返回 25006 |
+| 参数状态 | SET timezone 后读取 | 收到最新参数状态 |
+
+## 检查清单
+
+- 启动消息只含标准参数。
+- 认证方式与部署配置一致。
+- 读取参数状态与后端键数据。
+- 按协议轮次发送查询与同步。
+- 读取就绪状态并处理失败事务。
+- COPY 按复制协议读取数据段并处理结束标记。
+- 取消使用本连接后端键。
+- 连接池归还前复位会话。
+- 错误按 SQLSTATE 分支并记录。
+- 示例与测试清理临时对象。
+
+
+## 会话参数速查
+
+| 设置 | 类别 | 修改方式 | 观察方式 |
+| --- | --- | --- | --- |
+| timezone | 会话设置、报告型 | SET | 参数状态或 SHOW |
+| search_path | 会话设置 | SET | SHOW 与名称解析 |
+| database | 启动或 USE | 连接串或 USE | current_database() |
+| application_name | 启动参数 | 连接串 | 会话视图 |
+| options | 启动期应用 | 连接串 | 启动结果与错误 |
+| 数据目录 | 部署持有 | 不可在会话改 | 55P02 |
+| 版本类只读项 | 只读设置 | 不可在会话改 | 55P02 |
+| 语法扩展开关 | 部署持有 | 配置文件 | 启动日志 |
+
+- 未知设置不静默忽略；按错误码处理。
+- 会话设置只影响当前会话。
+- 报告型设置改变后会再发参数状态。
+
+## 协议记录
+
+| 字段 | 内容 |
+| --- | --- |
+| 时间与版本 | 发生时间与服务端版本 |
+| 阶段 | 启动、认证、查询、事务、COPY、取消或关闭 |
+| 会话状态 | 就绪状态字节与会话参数 |
+| 错误 | SQLSTATE 与最小语句 |
+| 取消 | 是否使用本连接后端键 |
+| 连接池 | 是否经过池与是否复位 |
+| 结论 | 处理动作与复测结果 |
+
+- 不记录口令与完整连接串。
+- 取消与事务状态分开记录。
+- 协议异常按 08 类归档。
+- 协议记录与错误码页互相引用。
+
+
+## 相关
+
+- [system catalog](/internals/system-catalogs/)
+- [架构总览](/internals/architecture/)
+- [连接与协议](/clients/wire-protocol/)
+- [驱动](/clients/drivers/)

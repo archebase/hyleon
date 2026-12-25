@@ -1,0 +1,552 @@
+---
+title: 机器人与数组导出格式指南
+description: 用 COPY 把查询结果导出为 zarr 数组组和 LeRobot 数据集目录：语法、选项、类型映射、产物结构、回读核对、覆盖与重跑行为，以及错误分支与限制。
+sidebar:
+  order: 32
+---
+
+## 本页范围
+
+本页讲 `COPY` 的两个查询结果导出格式：`FORMAT zarr` 写出一个 zarr v2 数组组，`FORMAT lerobot` 写出一个 LeRobotDataset v3.0 的 episode 目录。两者都只写 `COPY (<query>) TO '<path>'`，都不读回；本页给出选项、列类型到数组类型与 feature 类型的映射、产物文件结构与元数据内容、怎样用 SQL 核对写出的文件，以及重跑、覆盖与错误分支。
+
+语法与通用选项见 [COPY](/sql-language/other-statements/copy/)；格式选择对照见[搬运格式与半结构化数据完整指南](/sql-language/guides/copy-formats-and-semi-structured-data/)；导入导出流程见[导入与导出完整指南](/sql-language/guides/import-and-export/)；对象存储目标见[对象存储](/sql-language/guides/object-storage/)。本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，文件清单与 JSON 元数据用 `find` 与 `cat` 读取；错误分支的 SQLSTATE 用 `\set VERBOSITY sqlstate` 捕获。
+
+## 两个格式的定位
+
+两个格式都从同一张查询结果表出发，把查询输出的每一列变成产物里的一个持久化成员，适合把训练数据、回放数据或数组结果落成外部工具能直接读取的目录：
+
+| 维度 | `FORMAT zarr` | `FORMAT lerobot` |
+| --- | --- | --- |
+| 产物 | 一个 zarr v2 group：`.zgroup`、`.zattrs` 与每列一个 array 目录 | 一个 LeRobotDataset v3.0 目录：`meta/` 与 `data/` 下的 Parquet 与 JSON |
+| 输入粒度 | 列即数组；行是 `frame` 维 | 列即 feature；一次 COPY 写一个 episode |
+| 典型用途 | 多模态数组按帧保存，交给数组工具读取 | 给 LeRobot 训练器提供 episode 目录 |
+| 附加列 | 无 | 自动补 `episode_index`、`frame_index`、`timestamp`、`index`、`task_index` 五列 |
+| 排序 | `ORDER_COLUMN` 指定已选列 | `ORDER_COLUMN` 指定已选列；`frame_index` 由行号派生 |
+| 读回 | 用服务端外部的 zarr 读取器打开 | 用 `read_parquet` 直接读 `data/` 与 `meta/` 下的 Parquet |
+
+- 两个格式都只支持 `COPY ... TO`，没有对应的 `FROM`；把写出的产物读回服务端用 `read_parquet` 读 Parquet 部分，zarr 部分用外部读取器打开。
+- 两个格式都要求查询至少有一列；都用 `ORDER_COLUMN` 固定行序，不接受 `ORDER_BY`、`PER_THREAD_OUTPUT` 与 `PARTITION_BY`。
+
+## 准备示例表
+
+本页示例共用 `analytics` 库的 `public.frames` 表：一行是一帧，`xs`、`ys` 是两维坐标，`label` 是文本标签。先清掉同名残留再建表；后续示例都从这张表导出。示例目录固定为 `/tmp/hyleon-example/exports`，换实例时替换路径。
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.frames;
+PURGE TABLE IF EXISTS public.frames;
+CREATE TABLE public.frames (frame_index BIGINT, xs DOUBLE, ys DOUBLE, label VARCHAR);
+INSERT INTO public.frames VALUES
+  (0, 1.0, 2.0, 'a'),
+  (1, 3.0, 4.0, 'b'),
+  (2, 5.0, 6.0, 'c');
+SELECT frame_index, xs, ys, label FROM analytics.public.frames ORDER BY frame_index;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ frame_index | xs | ys | label
+-------------+----+----+-------
+           0 |  1 |  2 | a
+           1 |  3 |  4 | b
+           2 |  5 |  6 | c
+(3 rows)
+```
+
+- `DROP TABLE` 有旧表时留下 `dropped` 记录，`PURGE TABLE` 再清掉记录，所以两行输出依次是 `DROP TABLE` 与 `ok` 结果集；`CREATE TABLE`、`INSERT 0 3` 是命令标签。`analytics` 库要先存在，创建方法见[数据库](/sql-language/guides/databases/)。
+- `frames` 有三行、四列：`frame_index` 取 0、1、2，`xs` 与 `ys` 是 `DOUBLE`，`label` 是 `VARCHAR`。后面的 zarr 示例把这四列做成四个一维数组。
+
+## 导出为 zarr 数组组
+
+`FORMAT zarr` 把查询结果的每一列写成一个 array，整个产物是一个 zarr v2 group。第一次写出到空路径：目标根直接就是 group，每个列名对应一个同名 array 目录：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT frame_index, xs, ys, label
+  FROM analytics.public.frames
+  ORDER BY frame_index
+) TO '/tmp/hyleon-example/exports/zarr-frames' (FORMAT zarr);
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+```
+
+`COPY ... TO` 成功时返回一行 `Count`，值是写出的行数。目标目录下生成 group 级元数据与四个 array 目录：
+
+```bash
+find /tmp/hyleon-example/exports/zarr-frames -type f | sort
+```
+
+```text
+SET
+/tmp/hyleon-example/exports/zarr-frames/.zattrs
+/tmp/hyleon-example/exports/zarr-frames/.zgroup
+/tmp/hyleon-example/exports/zarr-frames/frame_index/.zarray
+/tmp/hyleon-example/exports/zarr-frames/frame_index/.zattrs
+/tmp/hyleon-example/exports/zarr-frames/frame_index/0
+/tmp/hyleon-example/exports/zarr-frames/label/.zarray
+/tmp/hyleon-example/exports/zarr-frames/label/.zattrs
+/tmp/hyleon-example/exports/zarr-frames/label/0
+/tmp/hyleon-example/exports/zarr-frames/xs/.zarray
+/tmp/hyleon-example/exports/zarr-frames/xs/.zattrs
+/tmp/hyleon-example/exports/zarr-frames/xs/0
+/tmp/hyleon-example/exports/zarr-frames/ys/.zarray
+/tmp/hyleon-example/exports/zarr-frames/ys/.zattrs
+/tmp/hyleon-example/exports/zarr-frames/ys/0
+```
+
+- 根目录的 `.zgroup` 只有 `{"zarr_format": 2}`；每个 array 目录有 `.zarray`（形状、dtype、chunk 形状与压缩器）、`.zattrs`（`_ARRAY_DIMENSIONS`）与 chunk 文件 `0`。
+- 默认 `CHUNK_ROWS` 为 1024，三行数据只写一个 chunk `0`。
+- array 节点名默认取列名；`frame_index`、`xs`、`ys`、`label` 都是合法节点名，所以目录名就是列名。
+
+group 的 `.zattrs` 记录了导出时的列映射与行数：
+
+```bash
+cat /tmp/hyleon-example/exports/zarr-frames/.zattrs
+```
+
+```text
+SET
+{"hyleon_export": {"version": 1, "rows": 3, "chunk_rows": 1024}, "columns": [{"name": "frame_index", "array": "frame_index"}, {"name": "xs", "array": "xs"}, {"name": "ys", "array": "ys"}, {"name": "label", "array": "label"}]}
+```
+
+- `hyleon_export` 记 `version`、`rows`（行数）与 `chunk_rows`；`columns` 是查询列名到 array 节点名的映射，列名被改名时靠它还原原名。
+- 每个 array 的 `.zarray` 给出 `dtype`、`shape`、`chunks` 与 `compressor`；`BIGINT` 列写成 `<i8`，`DOUBLE` 列写成 `<f8`，`VARCHAR` 列写成 `<U<最长码点数>`（示例里是 `<U1`）。
+
+## 数值列表列的导出
+
+数值列表列写成一个二维 array：第一维是帧，第二维是列表元素。下面的查询把 `xs`、`ys` 拼成 `DOUBLE[]` 并别名成 `observation.state`，同时把 `CHUNK_ROWS` 设为 2、开启 zstd 压缩：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT frame_index,
+         [xs, ys]::DOUBLE[] AS "observation.state",
+         label
+  FROM analytics.public.frames
+  ORDER BY frame_index
+) TO '/tmp/hyleon-example/exports/zarr-state' (FORMAT zarr, CHUNK_ROWS 2, COMPRESSION 'zstd', COMPRESSION_LEVEL 5);
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+```
+
+列表列的 `.zarray` 里 `shape` 是 `[3, 2]`、`chunks` 是 `[2, 2]`，`compressor` 记下 zstd 与级别 5：
+
+```bash
+cat /tmp/hyleon-example/exports/zarr-state/observation.state/.zarray
+```
+
+```text
+SET
+{"chunks": [2, 2], "compressor": {"id": "zstd", "level": 5}, "dtype": "<f8", "fill_value": 0.0, "filters": null, "order": "C", "shape": [3, 2], "zarr_format": 2}
+```
+
+- `CHUNK_ROWS 2` 把三行分成两个 chunk：`0.0` 装前两行、`1.0` 装第三行；列表列的 chunk 键是 `<chunk_index>.0` 形式，标量列是 `<chunk_index>`。
+- `COMPRESSION` 只接受 `zstd`，不写时不压缩（`.zarray` 的 `compressor` 为 `null`）；`COMPRESSION_LEVEL` 取值 1 到 22，默认 3。
+- 列表列每一行的元素个数必须一致，长度由第一行决定；长度不一致报 `22P02`、消息以 `cannot describe column` 开头。
+- 整行的列表值为 `NULL`（如 `NULL::DOUBLE[]`）时整行写成 `fill_value` 表示的值（数值列表为 0.0）；一行空列表（如 `[]::DOUBLE[]`）在 zarr 里被拒绝，报 `cannot describe column <列>: its rows carry no values`。
+- 列表列的 `_ARRAY_DIMENSIONS` 是 `["frame", "feature"]`，标量列是 `["frame"]`；数组工具按这两个维度名打开。
+
+## 值、空值与数组节点名
+
+zarr 里的值按列类型写成小端字节；`NULL` 写成该列 `fill_value` 表示的值，读取端要按 `fill_value` 还原：
+
+- 数值列 `NULL` 写 0，浮点写 0.0，布尔写 false；`VARCHAR` 列的 `NULL` 写成空串，宽度仍按整列最长值决定。
+- `VARCHAR` 写成定宽 UTF-32 小端码元；非 ASCII 文本按码点数计宽度，不是按字节计。
+- 支持下列类型：`BOOLEAN`、`TINYINT` 到 `BIGINT`、对应的无符号整数、`FLOAT`、`DOUBLE`、`VARCHAR`，以及元素为这些类型的列表。`MAP`、`STRUCT`、`BLOB` 一律拒绝，返回 `22P02`。
+- 以点开头、含斜杠或含 `[A-Za-z0-9_.-]` 以外字符的列名会被改名成 `column_<列序号>_<清洗后的名字>`；`a.b` 这类合法名保留原名。原名与节点名的对应写在 group 的 `.zattrs` 的 `columns` 里。
+
+## 导出为 LeRobot 数据集
+
+`FORMAT lerobot` 把一个查询结果写成一个 LeRobotDataset v3.0 的 episode 目录。查询的列就是这一 episode 的逐帧 feature；`episode_index`、`frame_index`、`timestamp`、`index`、`task_index` 五列由格式自己生成，查询里再选这五个名字会被拒绝。下面用 `FPS 10`、任务 `pick`、机器人类型 `humanoid` 写一个 episode：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT [xs, ys]::DOUBLE[] AS "observation.state",
+         [xs, ys]::DOUBLE[] AS action
+  FROM analytics.public.frames
+  ORDER BY frame_index
+) TO '/tmp/hyleon-example/exports/lerobot-demo' (FORMAT lerobot, FPS 10, TASK 'pick', ROBOT_TYPE 'humanoid');
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+```
+
+目录里生成两个 Parquet 数据文件之外，还有 `meta/` 下的三个元数据文件：
+
+```bash
+find /tmp/hyleon-example/exports/lerobot-demo -type f | sort
+```
+
+```text
+SET
+/tmp/hyleon-example/exports/lerobot-demo/data/chunk-000/file-000.parquet
+/tmp/hyleon-example/exports/lerobot-demo/meta/episodes/chunk-000/file-000.parquet
+/tmp/hyleon-example/exports/lerobot-demo/meta/info.json
+/tmp/hyleon-example/exports/lerobot-demo/meta/stats.json
+/tmp/hyleon-example/exports/lerobot-demo/meta/tasks.parquet
+```
+
+- `data/chunk-000/file-000.parquet` 是逐帧数据：查询 select 出的 feature 列加五列 bookkeeping。
+- `meta/info.json` 是数据集描述；`meta/stats.json` 是各 feature 的 `min`、`max`、`mean`、`std`、`count`；`meta/tasks.parquet` 是任务表，`meta/episodes/chunk-000/file-000.parquet` 是 episode 行。
+- 一次 COPY 只写一个 episode；episode 号由 `EPISODE_INDEX` 指定，数据的全局起点由 `INDEX_OFFSET` 指定。
+
+## 读回逐帧数据
+
+写出的 Parquet 可以直接用 `read_parquet` 读回服务端核对：feature 列与五列 bookkeeping 一起读，按 `frame_index` 排序就是帧序：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT "observation.state", action, episode_index, frame_index, "index", timestamp, task_index
+FROM read_parquet('/tmp/hyleon-example/exports/lerobot-demo/data/chunk-000/file-000.parquet')
+ORDER BY frame_index;
+```
+
+```text
+SET
+ observation.state | action | episode_index | frame_index | index | timestamp | task_index
+-------------------+--------+---------------+-------------+-------+-----------+------------
+ {1,2}             | {1,2}  |             0 |           0 |     0 |         0 |          0
+ {3,4}             | {3,4}  |             0 |           1 |     1 |       0.1 |          0
+ {5,6}             | {5,6}  |             0 |           2 |     2 |       0.2 |          0
+(3 rows)
+```
+
+- `frame_index` 从 0 连续递增；`timestamp` 是 `frame_index / FPS`，所以 FPS 为 10 时三行是 0、0.1、0.2；`index` 在默认 `INDEX_OFFSET 0` 下与 `frame_index` 相同。
+- `episode_index` 默认 0，`task_index` 默认 0：一次 COPY 只写一个 episode 与一个任务。
+
+## 数据集元数据文件
+
+`meta/info.json` 记录 codebase 版本、fps、feature 的 dtype 与 shape 以及各分片参数：
+
+```bash
+cat /tmp/hyleon-example/exports/lerobot-demo/meta/info.json
+```
+
+```text
+SET
+{"codebase_version": "v3.0", "robot_type": "humanoid", "total_episodes": 1, "total_frames": 3, "total_tasks": 1, "chunks_size": 1000, "data_files_size_in_mb": 100, "video_files_size_in_mb": 200, "fps": 10, "splits": {"train": "0:1"}, "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet", "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4", "features": {"observation.state": {"dtype": "float64", "shape": [2], "fps": 10}, "action": {"dtype": "float64", "shape": [2], "fps": 10}, "episode_index": {"dtype": "int64", "shape": [1], "fps": 10}, "frame_index": {"dtype": "int64", "shape": [1], "fps": 10}, "timestamp": {"dtype": "float32", "shape": [1], "fps": 10}, "index": {"dtype": "int64", "shape": [1], "fps": 10}, "task_index": {"dtype": "int64", "shape": [1], "fps": 10}}}
+```
+
+- `codebase_version` 是 `v3.0`；`total_frames` 等于写出的行数 3。
+- `features` 的键就是查询里 select 出的列名，`observation.state` 与 `action` 的 `shape` 是 `[2]`、`dtype` 是 `float64`；五列 bookkeeping 的 `shape` 是 `[1]`。
+- `splits` 把 episode 0 记成 `0:1`；改 `EPISODE_INDEX` 或 `SPLIT` 时这个值跟着变。
+
+`meta/stats.json` 按 feature 给出逐维统计；`std` 是总体标准差，浮点按 JSON 双精度写法输出：
+
+```bash
+cat /tmp/hyleon-example/exports/lerobot-demo/meta/stats.json
+```
+
+```text
+SET
+{"observation.state": {"min": [1, 2], "max": [5, 6], "mean": [3, 4], "std": [1.6329931618554521, 1.6329931618554521], "count": [3]}, "action": {"min": [1, 2], "max": [5, 6], "mean": [3, 4], "std": [1.6329931618554521, 1.6329931618554521], "count": [3]}, "episode_index": {"min": [0], "max": [0], "mean": [0], "std": [0], "count": [3]}, "frame_index": {"min": [0], "max": [2], "mean": [1], "std": [0.81649658092772603], "count": [3]}, "timestamp": {"min": [0], "max": [0.20000000000000001], "mean": [0.10000000000000001], "std": [0.081649658092772609], "count": [3]}, "index": {"min": [0], "max": [2], "mean": [1], "std": [0.81649658092772603], "count": [3]}, "task_index": {"min": [0], "max": [0], "mean": [0], "std": [0], "count": [3]}}
+```
+
+- `observation.state` 的 `min` 为 `[1, 2]`、`max` 为 `[5, 6]`、`mean` 为 `[3, 4]`：两维分别统计。
+- bookkeeping 列也有统计，`count` 都是 `[3]`；`episode_index` 与 `task_index` 全为 0，所以 `std` 为 0。
+
+## LeRobot 选项
+
+| 选项 | 取值 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `FPS` | 正整数 | `30` | 写进 `info.json` 的 `fps`，并决定 `timestamp` 的步长；小数返回 `22P02` |
+| `EPISODE_INDEX` | 非负整数 | `0` | episode 号，写进 `episode_index` 列与 `splits` |
+| `TASK` | 字符串 | 空串 | 任务文本，写进 `meta/tasks.parquet` 的 `task` 列 |
+| `ROBOT_TYPE` | 字符串 | 空串 | 写进 `info.json` 的 `robot_type` |
+| `SPLIT` | 非空字符串 | `train` | 写进 `info.json` 的 `splits` 键；空串返回 `22P02` |
+| `INDEX_OFFSET` | 非负整数 | `0` | 全局 `index` 的起点 |
+| `ORDER_COLUMN` | 已选列名 | 按写入顺序 | 按该列排序后写盘，见下一节 |
+
+下面的导出把 `EPISODE_INDEX 5`、`INDEX_OFFSET 10`、`SPLIT 'eval'` 一起用上。`episode_index` 是 5，`index` 从 10 起，`splits` 变成 `eval: 5:6`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT xs, ys
+  FROM analytics.public.frames
+  ORDER BY frame_index
+) TO '/tmp/hyleon-example/exports/lerobot-eval' (FORMAT lerobot, FPS 10, EPISODE_INDEX 5, INDEX_OFFSET 10, SPLIT 'eval');
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT xs, episode_index, frame_index, "index", task_index
+FROM read_parquet('/tmp/hyleon-example/exports/lerobot-eval/data/chunk-000/file-000.parquet')
+ORDER BY frame_index;
+```
+
+```text
+SET
+ xs | episode_index | frame_index | index | task_index
+----+---------------+-------------+-------+------------
+  1 |             5 |           0 |    10 |          0
+  3 |             5 |           1 |    11 |          0
+  5 |             5 |           2 |    12 |          0
+(3 rows)
+```
+
+- `EPISODE_INDEX` 只改编号，不要求是连续的；`INDEX_OFFSET` 只改 `index`，不影响 `frame_index`。
+- `info.json` 的 `splits` 变成 `{"eval": "5:6"}`，区间是 `[episode_index, episode_index + 1)`。
+- 标量数值列 `xs` 在 `info.json` 里是 `shape: [1]` 的 `float64` feature。
+
+## 行序控制
+
+两种格式都把行先收进临时缓冲，再在 finalize 时按 `ORDER_COLUMN` 读回写出：给了 `ORDER_COLUMN` 就按那一列排序，没给就按缓冲写入顺序。查询里子查询的 `ORDER BY` 不保证保留到写盘，所以需要确定帧序时显式写 `ORDER_COLUMN`：
+
+- `ORDER_COLUMN` 的值必须是查询里已经 select 出来的列名（字符串字面量），否则返回 `22P02`、消息以 `names the column` 开头。
+- `FORMAT zarr` 与 `FORMAT lerobot` 共用同一个选项；zarr 的每个 array、lerobot 的 Parquet 都按它排序。
+- lerobot 的 `frame_index` 是 `row_number() OVER (ORDER BY <ORDER_COLUMN>) - 1`，`timestamp` 与 `index` 都由 `frame_index` 派生，所以三者与第 i 行同源。
+- 不给 `ORDER_COLUMN` 时，zarr 用缓冲写入顺序作行序，lerobot 用同一个行号派生 `frame_index`；需要稳定帧序时不要依赖子查询的 `ORDER BY`。
+- 引擎级选项 `ORDER_BY`、`PER_THREAD_OUTPUT`、`PARTITION_BY` 不能和这两个格式一起用，见下文错误分支。
+
+## 重跑与覆盖行为
+
+两个格式都只在目标路径为空时成功：目标目录已有同名文件时返回 `58030`，提示 `the path already exists`，不会覆盖。要写出新内容先删掉目标目录，或换一个新路径：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-frames' (FORMAT zarr);
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+- 错误指向第一个冲突文件（例如 `frame_index/0` 或 `meta/stats.json`），此前写出的文件不受影响，所以重跑失败后目标目录仍是上一次的内容。
+- 格式没有 `APPEND`、`IF NOT EXISTS` 之类的选项；每次导出要么写到空目录，要么换前缀。
+- 行数变少时旧 chunk 不会被清理；因为重跑本身就会因已有文件失败，旧 chunk 只会在手工删文件后留下歧义的目录，建议整目录删除或换前缀。
+- 写出过程在中途失败时（例如前面的列已写出、后面某列的 chunk 文件已存在），已经写出的文件留在目标目录；下一次导出前同样要清掉。
+
+## 类型映射
+
+两种格式对列类型的支持范围不同：zarr 支持数值、布尔、文本与它们的列表；lerobot 只接受标量数值、布尔、文本与元素为数值的列表。查询里的列类型按下列规则映射到 `info.json` 的 `dtype` 与 `.zarray` 的 `dtype`：
+
+| 查询列类型 | LeRobot dtype | zarr dtype | 说明 |
+| --- | --- | --- | --- |
+| `BOOLEAN` | `bool` | `\|b1` | 按字节存取 |
+| `TINYINT` / `SMALLINT` | `int8` / `int16` | `<i1` / `<i2` | 小端 |
+| `INTEGER` / `BIGINT` | `int32` / `int64` | `<i4` / `<i8` | 小端 |
+| `UTINYINT` 到 `UBIGINT` | `uint8` 到 `uint64` | `<u1` 到 `<u8` | 无符号 |
+| `FLOAT` / `DOUBLE` | `float32` / `float64` | `<f4` / `<f8` | 小端 |
+| `VARCHAR` | `string` | `<U<宽度>` | zarr 里是定宽 UTF-32LE |
+| 数值列表 | 元素为数值的列表 | 二维数组 | 行内长度必须一致 |
+| `MAP` / `STRUCT` / `BLOB` | 拒绝 | 拒绝 | 返回 `22P02` |
+
+- lerobot 的 feature 名就是查询里 select 出的列名，不自动加 `observation.` 前缀；需要约定键名就自己别名，例如 `[xs, ys]::DOUBLE[] AS "observation.state"`。
+- lerobot 里字符串列表被拒绝，因为 LeRobot 没有"字符串向量"这一 feature；要写标签文本就把它做成标量列。
+- 两个格式都不接受空列表与长度不一致的列表；`zarr` 对数值列表的长度按第一行确定，整行 `NULL` 的数值列表写成 `fill_value` 值。
+
+## zarr 选项错误
+
+非法选项值在 bind 阶段被拒绝，返回 `22P02`；错误消息写清理方式与合法范围：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, COMPRESSION 'gzip');
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, COMPRESSION_LEVEL 99);
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, CHUNK_ROWS 0);
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, ORDER_COLUMN 'missing');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `COMPRESSION` 只接受 `zstd`；不写就不压缩。`gzip` 等其它取值报 `22P02`。
+- `COMPRESSION_LEVEL` 的合法范围是 1 到 22；`CHUNK_ROWS` 是 1 到 2147483647。
+- `ORDER_COLUMN` 名称不是查询已选列时报 `22P02`；错误在写任何文件之前出现。
+- `CHUNK_ROWS` 过大导致单个 chunk 超过可缓冲字节数时也报 `22P02`，提示 `lower CHUNK_ROWS`。
+
+## 不支持的类型与空结果
+
+`MAP`、`STRUCT`、`BLOB` 列与字符串列表在 bind 阶段被拒绝；没有任何行时也在 bind 之后立刻报错；这两类错误同样返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+COPY (SELECT MAP {'xs': 1} AS m FROM analytics.public.frames LIMIT 1) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr);
+-- ERROR: 22P02
+COPY (SELECT [label, label] AS tags FROM analytics.public.frames LIMIT 1) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr);
+-- ERROR: 22P02
+COPY (SELECT xs AS a FROM analytics.public.frames WHERE false) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr);
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `MAP`、`STRUCT`、`BLOB` 的消息形如 `cannot write column <列>: the type <类型> has no array representation`。
+- 字符串元素列表在 zarr 里是支持的；lerobot 拒绝字符串列表（消息以 `a vector of strings has no LeRobot feature` 开头）。
+- 空结果集在 zarr 里报 `needs at least one row to write an array`，在 lerobot 里报 `needs at least one row to write an episode`；数组形状与 episode 长度必须由实际行数决定，不能写空数组。
+- 每行元素个数不一致的列表列在 zarr 里报 `cannot describe column <列>: its rows carry 2 and 3 values, and a column has one shape`；lerobot 对同样的输入报同一条消息（格式名换成 `lerobot`）。
+
+## 引擎级目录选项引起的拒绝
+
+`ORDER_BY`、`PER_THREAD_OUTPUT`、`PARTITION_BY` 会把 `COPY` 变成目录式输出，目标路径被改成交给格式的 `data_0` 一类文件名；两个格式都拒绝这种写法并提示改用 `ORDER_COLUMN`，返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, PER_THREAD_OUTPUT true);
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/zarr-bad' (FORMAT zarr, ORDER_BY 'frame_index');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- 消息以 `writes the target directory itself` 开头，给出被换掉的 `data_0` 路径，并提示 `Drop it, or order the rows with ORDER_COLUMN '<selected column>'`。
+- 改成 `ORDER_COLUMN 'frame_index'` 并确保查询选出了该列即可。
+
+## lerobot 选项与列错误
+
+`FPS` 必须是正整数、`SPLIT` 不能为空、`ORDER_COLUMN` 必须是已选列；查询里不能 select 五个 bookkeeping 列名；字符串列表与不受支持的类型被拒绝。这些都返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/lerobot-bad' (FORMAT lerobot, FPS 0);
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/lerobot-bad' (FORMAT lerobot, FPS 2.5);
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/lerobot-bad' (FORMAT lerobot, SPLIT '');
+-- ERROR: 22P02
+COPY (SELECT frame_index, xs FROM analytics.public.frames) TO '/tmp/hyleon-example/exports/lerobot-bad' (FORMAT lerobot, ORDER_COLUMN 'missing');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `FPS 0` 报 `FPS must be between 1 and 2.14748e+09, 0 given`；`FPS 2.5` 报 `FPS must be a positive whole number`。
+- `SPLIT ''` 报 `SPLIT must name the split the episode belongs to`。
+- `ORDER_COLUMN 'missing'` 报 `names the column missing, which the COPY query does not select`。
+- 查询里 select 了 `frame_index`、`episode_index`、`timestamp`、`index` 或 `task_index` 时报 `writes the <列> column itself; select it out of the query`。
+- 字符串列表列报 `a vector of strings has no LeRobot feature`；`STRUCT`、`MAP`、`BLOB` 列报 `has no LeRobot feature`。
+
+## 路径与权限错误
+
+目标路径在服务端上必须可写：本地路径要父目录存在，对象存储要凭据可用。写入失败与目录创建失败都返回 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+COPY (SELECT xs FROM analytics.public.frames) TO '/proc/hyleon-zarr' (FORMAT zarr);
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+- `/proc/hyleon-zarr` 这类不存在的父目录报 `Failed to create directory "/proc/hyleon-zarr": No such file or directory`。
+- 目标目录已存在且含同名文件时报 `the export cannot write <文件>: the path already exists`，见[重跑与覆盖行为](#重跑与覆盖行为)。
+- 对象存储路径按部署的存储配置与凭据解析；凭据缺失或桶不存在时同样返回 `58030`，消息里给出失败的路径。
+
+## 限制与错误速查表
+
+| 场景 | SQLSTATE | 行为或处理 |
+| --- | --- | --- |
+| `COMPRESSION` 非 `zstd` | `22P02` | 只接受 `zstd`，或不写 |
+| `COMPRESSION_LEVEL` 超出 1–22 | `22P02` | 写 1 到 22 的整数 |
+| `CHUNK_ROWS` 非正或超上限 | `22P02` | 写 1 到 2147483647 的整数 |
+| `ORDER_COLUMN` 不是已选列 | `22P02` | 先把该列 select 出来，或去掉该选项 |
+| 列类型为 `MAP`/`STRUCT`/`BLOB` | `22P02` | 先转成受支持的标量或数值列表 |
+| 列表长度不一致 | `22P02` | 让每行元素个数一致 |
+| 结果集为空 | `22P02` | 至少写一行 |
+| `FPS` 非整数或不在范围 | `22P02` | 写正整数 |
+| `SPLIT` 为空 | `22P02` | 给非空 split 名 |
+| lerobot 查询选了 bookkeeping 列 | `22P02` | 从查询里去掉这五个列名 |
+| 与 `ORDER_BY`/`PER_THREAD_OUTPUT`/`PARTITION_BY` 同用 | `22P02` | 改用 `ORDER_COLUMN` |
+| 目标路径已有文件 | `58030` | 先删目标目录或换前缀 |
+| 目标父目录不存在 | `58030` | 先建父目录，或换可写路径 |
+
+- 两个格式都没有 `FROM` 方向、`APPEND` 或 `IF NOT EXISTS`；重跑前必须清理目标目录。
+- lerobot 一次只写一个 episode；多个 episode 分多次 COPY 写到各自的 episode 号，`splits` 与 `tasks` 不会合并多个 COPY 的内容。
+- zarr 的 `NULL` 按列 `fill_value` 写出，读取端要按 `fill_value` 还原；zarr 的字符串列按整列最长码点数定宽。
+- 对象存储目标由部署的存储配置解析，凭据不写在 SQL 里；示例统一用本地路径。
+
+## 相关
+
+- [COPY](/sql-language/other-statements/copy/)：语法、通用选项与 CSV 示例。
+- [搬运格式与半结构化数据完整指南](/sql-language/guides/copy-formats-and-semi-structured-data/)：CSV、二进制与半结构化数据的取舍。
+- [导入与导出完整指南](/sql-language/guides/import-and-export/)：导入导出流程与工具链。
+- [COPY 数据集](/sql-language/other-statements/copy-dataset/)：把查询结果写成数据集。
+- [对象存储](/sql-language/guides/object-storage/)：对象存储路径与凭据。
+- [语句输出参考](/sql-language/statement-output-reference/)：命令标签与结果集的区别。

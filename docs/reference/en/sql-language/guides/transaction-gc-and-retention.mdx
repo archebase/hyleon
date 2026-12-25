@@ -1,0 +1,477 @@
+---
+title: Transaction GC and snapshot retention guide
+description: "Clean stale transactions, trim version history to the retention window and claim GC tasks with hyleon_transaction_gc(): the three hyleon_transaction_* settings, measured output, the boundary between retention and time travel, RESET behavior and error branches."
+sidebar:
+  order: 52
+---
+
+## Scope
+
+Hyleon has no background reclamation: stale transactions, old version files and buffered-write leftovers are only processed when `hyleon_transaction_gc()` is called explicitly. This page covers what GC does, which three settings control it, how to read, change and check those settings, how the retention window bounds how far back time travel can read, and the measured behavior of `RESET` and the error branches.
+
+- Where GC sits in operations and the maintenance window order: [Maintenance](/en/administration/maintenance/).
+- Reading historical versions with the snapshot options: [Time travel queries with snapshot options](/en/sql-language/guides/time-travel-queries/).
+- Data maintenance statements (`OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`): [Data maintenance complete guide](/en/sql-language/guides/data-maintenance/).
+- Transactional writes and version progression: [Transactions and write semantics](/en/sql-language/guides/transactions/), [Write path and metadata store walkthrough](/en/sql-language/guides/write-path-walkthrough/).
+- Meaning and defaults of the three settings: [Configuration index](/en/appendixes/config-index/), [Configuration reference](/en/administration/configuration/); reading, writing and scoping settings: [SQL settings complete guide](/en/sql-language/guides/sql-settings/).
+- Backup and GC: [Backup and restore](/en/administration/backup-and-restore/).
+- SQLSTATE meaning: [Error codes](/en/appendixes/errors/).
+
+The examples run in the `analytics` database, `public` schema, starting from a rebuilt `analytics` database. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; error examples start with `\set VERBOSITY sqlstate` so only the SQLSTATE remains. The measured values of `hyleon_transaction_timeout_seconds` and `hyleon_transaction_gc_task_claim_seconds` depend on the deployment configuration (the example instance writes 300 seconds in its config file); the text compares meaning and order of magnitude only. The built-in defaults of the three settings are fixed at 86400, 2592000 and 3600 seconds.
+
+## 1. What transaction GC does
+
+`hyleon_transaction_gc()` is an ordinary table function returning a single row and column `status` with value `ok`. It cleans transaction-level leftovers and does not change the contents of any data table; it performs four actions in order:
+
+1. Abort non-terminal transactions older than `hyleon_transaction_timeout_seconds` (stale transactions that started but neither committed nor rolled back).
+2. Trim the visible version history to the `hyleon_transaction_snapshot_retention_seconds` retention window and schedule a `version` reclamation task for old dataset versions older than the cleanup point.
+3. Schedule a `memwal_compact` task for long-uncompacted buffered writes (WAL) commits and a `memwal_sstable` cleanup task for buffered-write segments older than the compaction point.
+4. Claim and run GC tasks such as `version`, `dataset_path`, `memwal_tx`, `memwal_compact` and `memwal_sstable`; each call claims them one at a time and stops the current round after one task fails.
+
+| Action | Effect | Does not do |
+| --- | --- | --- |
+| Abort stale transactions | Transactions still uncommitted past the timeout are aborted and stop blocking version cleanup | Does not abort transactions still inside the active window |
+| Trim version history and old versions | Visible version history before the retention watermark is deleted; old dataset versions get a `version` task | Does not change the visible data of the current version |
+| Buffered-write cleanup | Consumes uncompacted buffered writes and cleans buffered-write segments older than the compaction point | Does not replace `OPTIMIZE` fragment compaction or `VACUUM` space reclamation |
+| Claim and run GC tasks | Runs version reclamation, dataset path cleanup and buffered-write cleanup task by task under the claim lease | One call does not guarantee draining all tasks |
+
+- GC is a standalone table function outside the maintenance statements; it does **not** run inside `OPTIMIZE`, `VACUUM` or `ANALYZE TABLE`, nor automatically alongside them.
+- There is no background scheduling: without calling `hyleon_transaction_gc()`, stale transactions and expired versions are not cleaned. A Kubernetes Job or maintenance client must call it explicitly on a window schedule.
+- It must run in autocommit; calling it inside an explicit transaction returns `0A000`.
+- When no metadata store is configured (for example an instance with only an in-memory database), it is a no-op and still returns `status=ok`.
+
+## 2. The three hyleon_transaction_* settings
+
+GC reads three settings. At startup the `[transaction]` config section writes them as global SQL settings; a session can `SET` temporary overrides and `RESET` back to the built-in defaults. Read the deployed values first:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SHOW hyleon_transaction_timeout_seconds;
+SHOW hyleon_transaction_snapshot_retention_seconds;
+SHOW hyleon_transaction_gc_task_claim_seconds;
+```
+
+```text
+SET
+ hyleon_transaction_timeout_seconds
+-----------------------------------
+                               300
+(1 row)
+
+ hyleon_transaction_snapshot_retention_seconds
+----------------------------------------------
+                                      2592000
+(1 row)
+
+ hyleon_transaction_gc_task_claim_seconds
+-----------------------------------------
+                                     300
+(1 row)
+```
+
+The same three rows appear in `pg_settings`, all with `vartype` `BIGINT`:
+
+```sql
+SELECT name, setting, vartype
+FROM pg_catalog.pg_settings
+WHERE name LIKE 'hyleon_transaction_%'
+ORDER BY name;
+```
+
+```text
+                     name                     | setting | vartype
+----------------------------------------------+---------+---------
+ hyleon_transaction_gc_task_claim_seconds      | 300     | BIGINT
+ hyleon_transaction_snapshot_retention_seconds | 2592000 | BIGINT
+ hyleon_transaction_timeout_seconds            | 300     | BIGINT
+(3 rows)
+```
+
+| Setting | Config key | Built-in default | Meaning | Boundary |
+| --- | --- | --- | --- | --- |
+| `hyleon_transaction_timeout_seconds` | `[transaction] transaction_timeout_seconds` | 86400 | Stale transaction timeout in seconds: `hyleon_transaction_gc()` aborts non-terminal transactions older than this | The config file requires a value greater than 0; a session `SET` accepts 0 and negative values, and GC treats it as at least 1 second; the upper bound is `3153600000`, and a larger value returns `22P02` when GC runs |
+| `hyleon_transaction_snapshot_retention_seconds` | `[transaction] snapshot_retention_seconds` | 2592000 | Snapshot retention window in seconds: commits within the window remain usable as snapshot points, older version history is trimmed; 0 disables time-based retention | The config file requires a non-negative value; a session `SET` accepts a negative value, but calling GC then returns `22P02`; the upper bound is `3153600000` |
+| `hyleon_transaction_gc_task_claim_seconds` | `[transaction] gc_task_claim_seconds` | 3600 | Claim lease in seconds for GC tasks; there is no heartbeat renewal after claiming, and an expired lease lets another call claim the task again | The config file requires a value greater than 0; a session `SET` accepts any integer, treated internally as at least 1 second; the upper bound is `3153600000`, and a larger value returns `22P02` when GC runs |
+
+- All three settings are in seconds; the `[transaction]` section writes global values at startup and a session-level `SET` only affects the values this connection reads the next time it calls GC; it does not write back to the file.
+- All three values follow the deployment configuration: the example instance's config file writes 300, 2592000 and 300, while the built-in defaults are 86400, 2592000 and 3600. Check against the actual values from `SHOW` and `pg_settings`.
+- Only the three names `hyleon_transaction_timeout_seconds`, `hyleon_transaction_snapshot_retention_seconds` and `hyleon_transaction_gc_task_claim_seconds` exist; any other name is an unknown setting (`42704`).
+
+## 3. Prepare the example database
+
+To observe how the retention window affects old versions, build an `events` table with several committed versions: table creation, two `INSERT`s, one `UPDATE` and one `DELETE`, five commits in total. Each commit takes one snapshot number, so the table has four readable data versions; after the block the current contents are two rows, `id = 1` with the updated label and `id = 3`. The whole block can be rerun:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+INSERT INTO public.events VALUES (3, 'gamma');
+UPDATE public.events SET label = 'ALPHA' WHERE id = 1;
+DELETE FROM public.events WHERE id = 2;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id | label
+----+-------
+  1 | ALPHA
+  3 | gamma
+(2 rows)
+```
+
+- `CREATE DATABASE` returns the server-defined `ok` result set; `USE` and `CREATE TABLE` print command tags, `INSERT` and `DELETE` print a `Count` result set followed by the command tag, transcribed from measured output.
+- The snapshot reads below use TSN numbers relative to the current commit; the numbers vary with the instance and the commits already recorded. Read the current commit `N` first as shown in section 6, then use `N-4..N`.
+
+## 4. Run GC once and check the return value
+
+Call `hyleon_transaction_gc()` directly, then `DESCRIBE` its output columns:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM hyleon_transaction_gc();
+DESCRIBE SELECT * FROM hyleon_transaction_gc();
+```
+
+```text
+ status
+--------
+ ok
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ status      | VARCHAR     | YES  |     |         |
+(1 row)
+```
+
+- The result has a single column `status` of type `VARCHAR` whose value is `ok`; both a successful cleanup and "nothing to clean" return `ok`, with no separate "no-op" flag.
+- Calling it twice in a row returns `ok` both times; every call tries to claim pending tasks again and returns immediately when there are none.
+- The return value does not show how many tasks were claimed or cleaned; to verify what GC actually did, look at the object state and space it indirectly affects, see section 5 and the [Data maintenance complete guide](/en/sql-language/guides/data-maintenance/).
+- In `pg_proc`, `hyleon_transaction_gc` is an ordinary table function (`prokind = 'f'`, `proretset = t`, `pronargs = 0`), not an aggregate.
+
+A read-only call needs no prerequisite objects: it can be called without creating any table or index and still returns `status=ok`.
+
+## 5. Retention window and old versions
+
+Time travel reads the versions the metadata store still retains; GC trims version history and old dataset versions before the retention watermark. `hyleon_transaction_snapshot_retention_seconds` is the retention window, default 30 days; GC computes the retention watermark as "current time minus the retention window" (the newest commit at or before that time), and versions at or above the watermark are kept.
+
+Shorten the retention window to one second and run GC; do this only on a temporary instance, since after GC the old versions no longer exist for any connection on the instance. Then read an old TSN:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_transaction_snapshot_retention_seconds = 1;
+SELECT * FROM hyleon_transaction_gc();
+SET hyleon_snapshot_tsn = 116;
+-- ERROR: 22P02
+SELECT count(*) AS old_tsn FROM public.events;
+RESET hyleon_snapshot_tsn;
+RESET hyleon_transaction_snapshot_retention_seconds;
+```
+
+```text
+SET
+SET
+ status
+--------
+ ok
+(1 row)
+
+SET
+ERROR:  22P02
+RESET
+RESET
+```
+
+- After GC the old snapshot fails with `22P02`; without `sqlstate` verbosity the message names the requested TSN and the watermark, for example `time travel snapshot 116 is older than the GC watermark 119`.
+- The watermark is the newest commit still kept by the retention policy; snapshots below it are unreadable, snapshots at or above it are still readable. The `116` here is the old version TSN on the capturing instance; on another instance use a value relative to the current commit, see section 6.
+- The `22P02` above only appears while **the current session still sets a short retention window**: GC trims the visible version history and raises the watermark to the newest commit inside the window, after which any TSN below the watermark is rejected.
+- After `RESET hyleon_transaction_snapshot_retention_seconds` back to the default (30 days), reading the same old TSN no longer trips the watermark check; if the manifest file for that version has not been removed by a `version` task, the read still returns the old version's two rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_tsn = 116;
+SELECT count(*) AS old_tsn FROM public.events;
+RESET hyleon_snapshot_tsn;
+```
+
+```text
+SET
+SET
+ old_tsn
+---------
+       2
+(1 row)
+
+RESET
+```
+
+- Whether an old version can be read back is decided by two things: whether the retention window allows it (the `22P02` watermark check) and whether a `version` task has already removed that version's manifest file (a missing manifest fails the read with `58030`). Restoring the default window does not bring a version back immediately; to keep reading old versions, set the window long enough and do not run GC inside the window.
+- Setting the retention window to 0 disables time-based retention: GC no longer trims version history by age, but `version` tasks already queued are still consumed. Deployments that need long time-travel reads must set the window to the oldest snapshot they plan to query and must not run GC inside that window.
+- The retention window only affects the trimming range of GC; it does not change the visible data of the current version: `SELECT` on the current table still returns two rows.
+
+## 6. Read the current commit number
+
+No function reports the current commit number; set `hyleon_snapshot_tsn` far above any commit and query; the error message contains it, then reset the option:
+
+```sql
+\set VERBOSITY verbose
+USE analytics;
+SET hyleon_snapshot_tsn = 999999;
+-- ERROR: 22P02
+SELECT count(*) AS later_tsn FROM public.events;
+RESET hyleon_snapshot_tsn;
+```
+
+```text
+SET
+SET
+ERROR:  22P02: Invalid Input Error: time travel snapshot 999999 is not available at current commit 119
+RESET
+```
+
+- On the capturing instance this message reports the current commit `119`; the number varies with the instance and advances with every commit, including commits from other sessions.
+- With the current commit at `N`, the five versions created by the preparation block are `N-4` (table creation, no rows), `N-3` (first insert), `N-2` (second insert), `N-1` (update) and `N` (delete). The `116` used in section 5 is `N-3` on the capturing instance; on another instance read `N` first and use relative numbers such as `N-3`.
+- `22P02` prints no message in `sqlstate` verbosity; switch to `VERBOSITY verbose` temporarily, or omit `\set`, when you need the current commit number.
+
+## 7. Session-level changes and RESET
+
+All three settings can be overridden with a session `SET`. Shorten the claim lease to 10 seconds; after `RESET` it returns to the **built-in default** 3600, not the 300 written in the deployment config file:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_transaction_gc_task_claim_seconds = 10;
+SHOW hyleon_transaction_gc_task_claim_seconds;
+RESET hyleon_transaction_gc_task_claim_seconds;
+SHOW hyleon_transaction_gc_task_claim_seconds;
+```
+
+```text
+SET
+SET
+ hyleon_transaction_gc_task_claim_seconds
+-----------------------------------------
+                                      10
+(1 row)
+
+RESET
+ hyleon_transaction_gc_task_claim_seconds
+-----------------------------------------
+                                    3600
+(1 row)
+```
+
+A single-setting `RESET` returns to the built-in default (timeout 86400, claim lease 3600, retention window 2592000), while neither `RESET ALL` nor `DISCARD ALL` clears these three settings:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_transaction_timeout_seconds = 10;
+RESET ALL;
+SHOW hyleon_transaction_timeout_seconds;
+RESET hyleon_transaction_timeout_seconds;
+SHOW hyleon_transaction_timeout_seconds;
+```
+
+```text
+SET
+SET
+RESET
+ hyleon_transaction_timeout_seconds
+-----------------------------------
+                                10
+(1 row)
+
+RESET
+ hyleon_transaction_timeout_seconds
+-----------------------------------
+                             86400
+(1 row)
+```
+
+- `SET <name>` only changes the current connection; `RESET <name>` returns to the built-in default, not the config file value. To restore the deployed value, reconnect the session or `SET` the number from the configuration again.
+- Neither `RESET ALL` nor `DISCARD ALL` resets these three settings: `RESET ALL` resets the protocol-level session settings and `DISCARD ALL` clears a different set of session state. Use `RESET <name>` or a single-setting form such as `RESET hyleon_transaction_timeout_seconds`; the full scope is in the [SQL settings complete guide](/en/sql-language/guides/sql-settings/).
+- The three settings are not read-only: a session can `SET` them and they return to the config file values after a restart; unlike read-only deployment-level settings (for example `hyleon_metadata_pool_size` returns `55P02`).
+- Setting a short retention window in a session only affects what this connection reads the next time it calls GC; other connections still use their own session value or the default.
+
+## 8. Error branches
+
+The following errors print only the SQLSTATE under `\set VERBOSITY sqlstate`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SET hyleon_transaction_timeout_seconds = 'abc';
+-- ERROR: 55P02
+SET hyleon_metadata_pool_size = 4;
+BEGIN;
+-- ERROR: 0A000
+SELECT * FROM hyleon_transaction_gc();
+ROLLBACK;
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  55P02
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+| Scenario | Measured SQLSTATE | Handling |
+| --- | --- | --- |
+| `SET` one of the three settings to a non-integer value (`'abc'`, `1.5`) | `22P02` | Write integer seconds; the unit is seconds |
+| `SET` a non-existent setting name (typo) | `42704` | Check the name; only three names exist under the `hyleon_transaction_` prefix |
+| `SET` a read-only deployment-level setting (such as `hyleon_metadata_pool_size`) | `55P02` | Change the config file and restart; the three GC settings are not read-only |
+| Call `hyleon_transaction_gc()` inside an explicit transaction | `0A000` | Call in autocommit; `ROLLBACK` first to end the transaction |
+| Call GC with a negative retention window | `22P02` | Write a non-negative value; config loading already rejects negatives |
+| Query after `SET hyleon_snapshot_tsn` to an unreadable TSN | `22P02` | Read the current commit first as in section 6; a version trimmed by GC cannot be read back |
+| Read an old TSN after its manifest was removed by GC | `58030` | The version is unreadable; enlarge the retention window and do not run GC inside it |
+
+- When `SET` fails the old value stays: reading it again returns the previous value.
+- Inside GC a negative `hyleon_transaction_snapshot_retention_seconds` is not silently treated as 0, but returns `22P02` with the allowed range; `hyleon_transaction_timeout_seconds` and `hyleon_transaction_gc_task_claim_seconds` accept 0 or negative values and treat them as at least 1 second internally.
+- Writes and maintenance on a read-only catalog return `25006`; GC cannot write on a read-only catalog.
+
+## 9. Observability and scheduling
+
+GC's pending and claimed task rows live in the metadata store's GC task record table, not exposed in a queryable system catalog view; the return value only has `status`. The observable indirect results are whether old versions can be read back, whether space drops, and the logs of failed GC claims.
+
+| Want to confirm | How to check | Note |
+| --- | --- | --- |
+| GC is callable | `SELECT * FROM hyleon_transaction_gc();` | Only shows `status=ok`, no task count |
+| The three settings in effect | `SHOW` or `pg_settings` | Deployed values and session values may differ |
+| Old versions still exist | Read by TSN; `22P02` (below the watermark) or `58030` (manifest removed) means trimmed | Must verify on a temporary instance |
+| Space is reclaimed | Check `pg_total_relation_size` and `pg_reclaimable_bytes` | GC does not replace `VACUUM` |
+| Claim lease expired | Check GC failure logs and task `attempts`; a task can be claimed again after `claim_expires_at` | No heartbeat renewal after claiming |
+
+Scheduling recommendations:
+
+| Scenario | Recommendation |
+| --- | --- |
+| Long-running transactions | Size `transaction_timeout_seconds` to the longest business transaction so GC can abort and clean stale transactions |
+| Snapshot retention | Make `snapshot_retention_seconds` cover the longest read-only snapshot or migration window; 0 disables time-based retention |
+| Concurrent Jobs | Leases expire after `gc_task_claim_seconds`; do not rely on claiming the same task concurrently to speed things up |
+| Local-file backend | The metadata store file is held by a single process, so GC only runs inside that process or during a shutdown window; the PostgreSQL backend supports concurrent claims by several Jobs |
+| Relation to backup | GC reclaims old version files and version history before the cleanup point; do not run GC during the backup window, or keep the retention window at least as long as the backup retention |
+| Relation to maintenance | GC does not replace `OPTIMIZE` compaction or `VACUUM` reclamation; the maintenance window order is in [Maintenance](/en/administration/maintenance/) |
+
+- GC deletes visible version history before the metadata store's cleanup point and records `version` reclamation tasks in the dataset; writes inside the window create new old versions, so a second GC run may be needed after the window.
+- Before a backup, confirm the retention window covers the backup retention; after shrinking the window and running GC, old versions cannot be recovered other than from backup.
+- With concurrent Job calls, other calls do not claim the same task until the claim lease expires; after expiry the task can be claimed again, so task processing must be idempotent.
+
+## 10. Limits and common misconceptions
+
+| Limit | Measured behavior | Alternative |
+| --- | --- | --- |
+| No background automatic GC | Without calling `hyleon_transaction_gc()` nothing is cleaned | Call it explicitly from a Job or maintenance client on a window schedule |
+| Return value has only the `status` column | Cannot see how many were claimed or cleaned | Check old-version readability, space and logs |
+| GC tasks are not exposed in system catalogs | Cannot observe the task table by query | Check logs and claim results |
+| `RESET` returns to the built-in default, not the deployed value | `RESET hyleon_transaction_timeout_seconds` gives 86400 | Reconnect the session or `SET` the configured value again |
+| `RESET ALL` / `DISCARD ALL` do not reset the three settings | Changed values remain in effect | Use a single-setting `RESET <name>` |
+| Cannot be called inside an explicit transaction | Returns `0A000` | Use autocommit |
+| A session `SET` of the retention window only affects this connection | Other connections still use their own value | Change the config file and align scheduling |
+| An old TSN trimmed by GC cannot be read back | `22P02` or `58030` | Enlarge the retention window and do not run GC inside it |
+| GC does not compact or reclaim space | No `OPTIMIZE` or `VACUUM` effect appears | Run those statements in maintenance order |
+
+- Do not use the `hyleon_transaction_gc()` return value to decide whether there is anything to clean: it returns `ok` even when there is nothing.
+- Do not set `hyleon_transaction_timeout_seconds` shorter than the longest transaction: GC will abort a still-running long transaction.
+- Do not run GC with a shortened retention window on an instance where time-travel reads or migration still need old snapshots.
+- The three settings are ordinary session settings; the scope and rollback rules of `SET` are the same as other session settings, see the [SQL settings complete guide](/en/sql-language/guides/sql-settings/); GC uses the session values it reads at call time.
+
+## 11. Checklist
+
+| Step | Command or query | Pass criterion |
+| --- | --- | --- |
+| Read the deployed values | `SHOW hyleon_transaction_*;` | The three values match expectations and the `[transaction]` section of the config file |
+| Check the session value | `SET` then `SHOW` | Only affects the current connection |
+| Run GC | `SELECT * FROM hyleon_transaction_gc();` | Returns a single row `status=ok`; called outside a transaction |
+| Verify the watermark | Shorten the window, run GC, read an old TSN | `22P02` appears with the watermark message |
+| Restore the session value | `RESET <name>` or reconnect | Value returns to the deployed or built-in default |
+| Scheduling | Job/client calls on a window schedule | Does not overlap the backup and maintenance windows |
+| Cleanup | `DROP DATABASE` and `PURGE DATABASE` | Example objects cleaned up |
+
+## 12. Cleanup
+
+Delete the demo database when done:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `DROP DATABASE` is a logical delete and `PURGE DATABASE` performs the physical cleanup; both return the server-defined `ok` result set.
+- No other objects conflict in the examples; the session settings touched in the examples (the retention window and similar) have been reset with `RESET`.
+
+## Related
+
+- [Maintenance](/en/administration/maintenance/)
+- [Time travel queries with snapshot options](/en/sql-language/guides/time-travel-queries/)
+- [Data maintenance complete guide](/en/sql-language/guides/data-maintenance/)
+- [Transactions and write semantics](/en/sql-language/guides/transactions/)
+- [Write path and metadata store walkthrough](/en/sql-language/guides/write-path-walkthrough/)
+- [SQL settings complete guide](/en/sql-language/guides/sql-settings/)
+- [Backup and restore](/en/administration/backup-and-restore/)
+- [Configuration index](/en/appendixes/config-index/)
+- [Error codes](/en/appendixes/errors/)

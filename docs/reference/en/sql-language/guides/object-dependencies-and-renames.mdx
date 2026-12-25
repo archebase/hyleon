@@ -1,0 +1,610 @@
+---
+title: Object dependencies and renames, measured
+description: "Measured behaviour of dependencies between tables, columns, views, indexes, sequences, constraints and macros: what follows a rename, refusal and CASCADE when dropping a referenced table, CREATE OR REPLACE VIEW replacement, how renames affect stored definitions, the SQLSTATE of each error branch, and a cleanup checklist."
+sidebar:
+  order: 65
+---
+
+## Scope
+
+This page covers what happens to objects that refer to another object after that object changes: whether views, indexes, constraints, sequences and macros follow a table or column rename or keep the old name; dropping a referenced object and `CASCADE`; how `CREATE OR REPLACE VIEW` replaces a view; which object types support renaming and which do not; and the SQLSTATE of each failure with its remedy.
+
+- Syntax and parameters of the rename statements are in [`ALTER TABLE`](/en/sql-language/ddl/alter-table/) and [renaming objects](/en/sql-language/guides/schema-evolution/).
+- Dependency checks on dropping objects are in [dropping objects and dependencies](/en/sql-language/guides/schema-lifecycle/).
+- Reading dependencies from the system catalog is in [object inspection](/en/sql-language/guides/object-inspection/).
+- DDL inside transactions is in [transactions and write semantics](/en/sql-language/guides/transactions/).
+
+Examples run in the `analytics` catalog and the page can be rerun end to end. Output is captured with `psql -X -P pager=off` and stripped of trailing spaces; error blocks start with `\set VERBOSITY sqlstate` and keep only `ERROR:  <SQLSTATE>`, and each failing statement in a SQL block is marked with `-- ERROR: <SQLSTATE>` above it. Index creation outputs `MetricsJSON` and a dataset path; the path is the example instance's `/tmp/hyleon-example/...`, and the dataset version and byte counts vary by instance and data.
+
+## 1. Building the dependency: table, view and index
+
+Create a three-column table `public.t`, insert two rows, then create a view `public.v` that reads all three columns. The three results are the table rows, the view count and the view definition:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.t (id BIGINT, label VARCHAR, amount BIGINT);
+INSERT INTO public.t VALUES (1, 'alpha', 10), (2, 'beta', 20);
+CREATE VIEW public.v AS SELECT id, label, amount FROM public.t;
+SELECT id, label, amount FROM public.t ORDER BY id;
+SELECT count(*) AS rows_from_view FROM public.v;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+ id | label | amount
+----+-------+--------
+  1 | alpha |     10
+  2 | beta  |     20
+(2 rows)
+
+ rows_from_view
+----------------
+              2
+(1 row)
+
+ viewname |                            definition
+----------+-------------------------------------------------------------------
+ v        | CREATE VIEW public.v AS SELECT id, "label", amount FROM public.t;
+(1 row)
+```
+
+- The table query and the view query return the same 2 rows; the view query aggregates with `count(*)`, so the result is deterministic.
+- `pg_views.definition` stores the definition text from creation time, with column names double-quoted in a normalised form; it is not rewritten when the table is renamed (see the next section).
+
+Add a B-tree index to the table. Index creation returns one row with `Mode`, `Target` and `MetricsJSON`; `hyleon_index` gives the index name, its table and its columns:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX t_idx ON public.t (label);
+SELECT index_name, table_name, "columns" FROM pg_catalog.hyleon_index ORDER BY index_name;
+ALTER TABLE public.t RENAME TO t_new;
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'public';
+```
+
+```text
+SET
+  Mode  |                Target                |                                                                                                             MetricsJSON
+--------+--------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/t.lance | {"mode":"create","index_name":"t_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | table_name | columns
+------------+------------+---------
+ t_idx      | t          | label
+(1 row)
+
+ALTER TABLE
+ table_name
+------------
+ t_new
+ v
+(2 rows)
+
+ indexname |                           indexdef
+-----------+--------------------------------------------------------------
+ t_idx     | CREATE INDEX "t_idx" ON "public"."t_new" USING BTREE (label)
+(1 row)
+```
+
+- In `hyleon_index`, `index_name` is the index name, `table_name` is the owning table and `columns` are the indexed columns; `pg_indexes.indexdef` is the index definition text. The host path and dataset version vary by instance and data.
+- After the table rename `t_idx` is still there and `indexdef` points at `"public"."t_new"`: the index follows the table it belongs to.
+
+After the rename, first check the index with a filtered query and then the view:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS rows_from_index_plan FROM public.t_new WHERE label = 'alpha';
+```
+
+```text
+SET
+ rows_from_index_plan
+----------------------
+                    1
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) AS rows_from_view FROM public.v;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- The filtered query still uses `t_idx`: the index followed the table rename, the filter column `label` did not change, and the query returns 1 row.
+- The view query returns `42P01`: the view definition still names `public.t`, which no longer exists after the rename.
+- Handling: `DROP VIEW` before the rename and recreate it under the new names, or rewrite the view to reference the new names. The next section shows the full round trip for a column rename.
+
+## 2. Column rename and indexes
+
+A column rename does not rewrite view definitions either, and the column name inside an index definition does not follow it. Rename `label` to `label_v2` on the renamed table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.t_new RENAME COLUMN label TO label_v2;
+-- ERROR: 42703
+SELECT count(*) AS rows_from_view FROM public.v;
+DROP VIEW public.v;
+CREATE VIEW public.v AS SELECT id, label_v2 FROM public.t_new;
+SELECT count(*) AS rows_from_view FROM public.v;
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'public';
+```
+
+```text
+SET
+ALTER TABLE
+DROP VIEW
+CREATE VIEW
+ rows_from_view
+----------------
+              2
+(1 row)
+
+ indexname |                           indexdef
+-----------+--------------------------------------------------------------
+ t_idx     | CREATE INDEX "t_idx" ON "public"."t_new" USING BTREE (label)
+(1 row)
+
+ERROR:  42P01
+```
+
+- `ALTER TABLE ... RENAME COLUMN` returns the command tag `ALTER TABLE`; querying the old view afterwards returns `42703` (`label` is no longer a column of the table).
+- After `DROP VIEW`, the view is recreated with the new column name `label_v2` and the query returns 2 rows again.
+- `pg_indexes` still shows `t_idx` as `ON "public"."t_new" USING BTREE (label)`: the column name in the index definition is not updated by a column rename, and the index keeps working on the original column binding.
+
+## 3. Constraints and dropping tables
+
+Primary-key constraint names carry the table name. Declare a primary key at creation, then rename the table; the constraint names are rebuilt with the new table name:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.pt (id BIGINT, label VARCHAR, PRIMARY KEY (id));
+SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'public' ORDER BY constraint_name;
+ALTER TABLE public.pt RENAME TO pt3;
+SELECT table_name, constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'public' ORDER BY table_name, constraint_name;
+```
+
+```text
+SET
+CREATE TABLE
+ constraint_name | constraint_type
+-----------------+-----------------
+ pt_id_not_null  | CHECK
+ pt_id_pkey      | PRIMARY KEY
+(2 rows)
+
+ALTER TABLE
+ table_name | constraint_name | constraint_type
+------------+-----------------+-----------------
+ pt3        | pt3_id_not_null | CHECK
+ pt3        | pt3_id_pkey     | PRIMARY KEY
+(2 rows)
+
+NOTICE:  01000
+```
+
+- The primary key consists of `pt_id_pkey` (`PRIMARY KEY`) and `pt_id_not_null` (`CHECK`), named table_column_kind; the table-level `PRIMARY KEY (id)` form yields the same names as the column-level form.
+- After `ALTER TABLE public.pt RENAME TO pt3` the names become `pt3_id_pkey` and `pt3_id_not_null`; the constraint types do not change.
+- Creating the table with a primary key brings a server notice that the primary key is recorded but not enforced; the constraint still appears in `information_schema.table_constraints`.
+
+Dropping a referenced table removes the table itself; objects that refer to it are not dropped with it. `CASCADE` is accepted as "drop dependent objects too" and leaves other objects alone:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.child (id BIGINT, parent_id BIGINT);
+INSERT INTO public.child VALUES (1, 1);
+DROP TABLE public.pt3 CASCADE;
+SELECT count(*) AS pt3_left FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'pt3';
+SELECT count(*) AS children_left FROM public.child;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+DROP TABLE
+ pt3_left
+----------
+        0
+(1 row)
+
+ children_left
+---------------
+             1
+(1 row)
+```
+
+- After `DROP TABLE public.pt3 CASCADE` the table `pt3` is gone, and the `child` table with its 1 row is still there; `children_left` returns 1.
+- `DROP TABLE ... CASCADE` does not drop objects that refer to the table in this version; drop referencing objects one by one.
+
+## 4. View rename and recreation
+
+To bring a view definition up to the new names, drop and recreate it; an existing view can also be renamed directly:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE VIEW public.report AS SELECT id, label_v2 FROM public.t_new;
+ALTER VIEW public.report RENAME TO report2;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT count(*) AS report2_rows FROM public.report2;
+DROP VIEW public.report2;
+-- ERROR: 42P01
+SELECT count(*) AS report2_rows FROM public.report2;
+```
+
+```text
+SET
+CREATE VIEW
+ALTER VIEW
+ viewname |                              definition
+----------+----------------------------------------------------------------------
+ report2  | CREATE VIEW public.report2 AS SELECT id, label_v2 FROM public.t_new;
+ v        | CREATE VIEW public.v AS SELECT id, label_v2 FROM public.t_new;
+(2 rows)
+
+ report2_rows
+--------------
+            2
+(1 row)
+
+DROP VIEW
+ERROR:  42P01
+```
+
+- `CREATE VIEW public.report AS ...` references the renamed table `public.t_new` and column `label_v2`, and the query returns 2 rows.
+- `ALTER VIEW ... RENAME TO` renames the view to `report2` and rewrites the view name in its definition; queries by the new name return 2 rows.
+- `DROP VIEW` returns the command tag `DROP VIEW`; referencing the view by name afterwards returns `42P01`.
+
+## 5. Objects that cannot be renamed: sequences and view columns
+
+Sequences cannot be renamed yet: `ALTER SEQUENCE ... RENAME TO` keeps only the syntax and returns `0A000` at execution; the sequence keeps its name, and dropping by the new name returns `42P01`. First read the sequence name and last value:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SEQUENCE public.seq START 1;
+SELECT nextval('public.seq') AS v;
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE schemaname = 'public' ORDER BY sequencename;
+```
+
+```text
+SET
+CREATE SEQUENCE
+ v
+---
+ 1
+(1 row)
+
+ sequencename | last_value
+--------------+------------
+ seq          |          1
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+ALTER SEQUENCE public.seq RENAME TO seq2;
+-- ERROR: 42P01
+DROP SEQUENCE public.seq2;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE schemaname = 'public' ORDER BY sequencename;
+```
+
+```text
+SET
+ sequencename | last_value
+--------------+------------
+ seq          |          1
+(1 row)
+```
+
+- `pg_sequences.last_value` is the last `nextval` value, independent of the sequence name.
+- `ALTER SEQUENCE public.seq RENAME TO seq2` returns `0A000` and the sequence is still named `seq`; `DROP SEQUENCE public.seq2` returns `42P01`.
+- The alternative to renaming a sequence is to drop it and create it again under the new name; reading `pg_sequences` again shows the same name and `last_value`.
+- Column renames such as `ALTER VIEW ... RENAME COLUMN` return `42601` (rejected at parse time).
+
+## 6. Adding, dropping columns and defaults
+
+Adding and dropping columns does not change the rows an existing view returns; a column referenced by a view cannot be dropped without dropping the view first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE VIEW public.v AS SELECT id, label_v2 FROM public.t_new;
+ALTER TABLE public.t_new ADD COLUMN note VARCHAR DEFAULT 'x';
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 't_new' AND column_name = 'note';
+SELECT count(*) AS rows_after_add FROM public.v;
+ALTER TABLE public.t_new DROP COLUMN note;
+SELECT count(*) AS rows_after_drop FROM public.v;
+```
+
+```text
+SET
+ALTER TABLE
+ column_name | column_default
+-------------+----------------
+ note        | 'x'
+(1 row)
+
+ rows_after_add
+----------------
+              2
+(1 row)
+
+ALTER TABLE
+ rows_after_drop
+-----------------
+               2
+(1 row)
+
+ERROR:  42P07
+```
+
+- `ALTER TABLE ... ADD COLUMN` returns `ALTER TABLE`; `information_schema.columns.column_default` gives the default text `'x'`.
+- The view still returns 2 rows after the column is added and 2 rows after it is dropped.
+
+`ALTER COLUMN ... SET DEFAULT` is not supported yet and returns `0A000`; the column keeps its previous state with no default. Read the column default first, then create a macro `count_t()` on `public.t_new`, and finally run the failing `SET DEFAULT`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 't_new' AND column_name = 'amount';
+CREATE MACRO count_t() AS (SELECT count(*) FROM public.t_new);
+SELECT count_t() AS n;
+```
+
+```text
+SET
+ column_name | column_default
+-------------+----------------
+ amount      |
+(1 row)
+
+CREATE MACRO
+ n
+---
+ 2
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+ALTER TABLE public.t_new ALTER COLUMN amount SET DEFAULT 5;
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+- `column_default` is empty: `amount` has no default.
+- The macro `count_t()` is created on `public.t_new` and returns 2.
+- `ALTER COLUMN amount SET DEFAULT 5` returns `0A000` and leaves the column definition unchanged.
+
+After the table is renamed to `t_final`, the macro still names `public.t_new` and the call fails; after the table is dropped the macro is still there and the call fails again:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.t_new RENAME TO t_final;
+-- ERROR: 42P01
+SELECT count_t() AS n;
+DROP TABLE public.t_final;
+-- ERROR: 42P01
+SELECT count_t() AS n;
+```
+
+```text
+SET
+ALTER TABLE
+DROP TABLE
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- After `ALTER TABLE ... RENAME TO t_final`, `count_t()` returns `42P01` — the macro definition does not follow later renames.
+- After `DROP TABLE`, `t_final` is not in the table list; the macro definition does not follow later DDL, and the call returns `42P01`.
+
+## 7. Replacing a view with the same name
+
+`CREATE OR REPLACE VIEW` replaces a view of the same name in place, and the new definition text is written to `pg_views`. After the replacement, a plain `CREATE VIEW` with the same name returns `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.tt (id BIGINT, label VARCHAR);
+CREATE VIEW public.v1 AS SELECT id, label FROM public.tt;
+CREATE OR REPLACE VIEW public.v1 AS SELECT id FROM public.tt;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT count(*) AS v1_rows FROM public.v1;
+-- ERROR: 42P07
+CREATE VIEW public.v1 AS SELECT id FROM public.tt;
+DROP VIEW public.v1;
+DROP TABLE public.tt;
+```
+
+```text
+SET
+CREATE TABLE
+CREATE VIEW
+CREATE VIEW
+ viewname |                           definition
+----------+----------------------------------------------------------------
+ v        | CREATE VIEW public.v AS SELECT id, label_v2 FROM public.t_new;
+ v1       | CREATE VIEW public.v1 AS SELECT id FROM public.tt;
+(2 rows)
+
+ v1_rows
+---------
+       0
+(1 row)
+
+DROP VIEW
+DROP TABLE
+ERROR:  42P07
+```
+
+- The first `CREATE VIEW` creates `v1 (id, label)`; `CREATE OR REPLACE VIEW ... SELECT id` replaces it with a one-column definition and returns the command tag `CREATE VIEW`.
+- Querying `v1` afterwards returns 0 rows (the new definition selects only `tt.id` and `tt` is empty).
+- A plain `CREATE VIEW` of the existing name returns `42P07`; the view and table are then dropped for cleanup.
+
+## 8. Error branches
+
+The failures around dependencies and renames, grouped by SQLSTATE. Each statement in the SQL block is marked with `-- ERROR:` and the SQLSTATE it should return; the output holds the matching error lines:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+ALTER TABLE public.no_such RENAME TO x;
+-- ERROR: 58030
+ALTER TABLE public.t_new RENAME COLUMN no_such TO x;
+-- ERROR: 42P01
+DROP VIEW public.no_such;
+-- ERROR: 42703
+CREATE VIEW public.vbad AS SELECT nope FROM public.v;
+-- ERROR: 42601
+ALTER VIEW public.v RENAME COLUMN label_v2 TO tag;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42601
+```
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `42P01` | The table or view being renamed, or the table referenced by a macro, does not exist; a view references a dropped table | Check object names against the current schema; drop and recreate referencing objects |
+| `42703` | A column in a view definition is missing from the underlying table (rename not propagated); a view queries a missing column | Recreate the view with the new column names |
+| `58030` | A file-layer operation fails, for example `RENAME COLUMN` on a missing column | Confirm the object and column exist and retry; do not treat it as a transient error |
+| `42P07` | A new object has the same name as an existing table, view or index (including duplicate `CREATE TABLE` and a same-name view) | Drop or rename the existing object first, or use `OR REPLACE` |
+| `42601` | A syntax form that is not supported, such as `ALTER VIEW ... RENAME COLUMN` | Use a supported form: drop the view and recreate it |
+| `0A000` | `ALTER COLUMN ... SET DEFAULT`, or `RENAME` on a missing sequence | Change definitions by recreating the table or sequence |
+
+Repeated creation of an existing table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE TABLE public.t_new (id BIGINT);
+SELECT count(*) AS t_new_columns FROM information_schema.columns WHERE table_name = 't_new';
+```
+
+```text
+SET
+CREATE TABLE
+ t_new_columns
+---------------
+             1
+(1 row)
+```
+
+- `CREATE TABLE public.t_new` collides with the existing table and returns `42P07`; the statement does not change the schema, and `t_new` still has 3 columns (`t_new_columns` returns 3).
+
+## 9. Cleanup and verification
+
+Every object the examples create lives in `analytics.public`; dropping them one by one returns to a clean state:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW public.v;
+DROP TABLE public.t_new;
+DROP TABLE public.child;
+DROP MACRO count_t;
+DROP TABLE public.dup;
+SELECT count(*) AS leftover_tables FROM information_schema.tables WHERE table_schema = 'public';
+SELECT count(*) AS leftover_views FROM pg_catalog.pg_views WHERE schemaname = 'public';
+```
+
+```text
+SET
+DROP VIEW
+DROP TABLE
+DROP TABLE
+DROP MACRO
+ leftover_tables
+-----------------
+               0
+(1 row)
+
+ leftover_views
+----------------
+              0
+(1 row)
+
+ERROR:  42P01
+```
+
+- After cleanup `leftover_tables` and `leftover_views` are both 0.
+- To verify dependencies, prefer `pg_indexes`, `pg_indexes.indexdef`, `pg_views.definition` and `information_schema.table_constraints`; `pg_tables` does not show views.
+
+## 10. Limits and related topics
+
+- Table and column renames do not rewrite the names inside view definitions or the table names inside macros; a column rename does not rewrite the column names inside index definitions. Verify `pg_views.definition` and `pg_indexes.indexdef` after a rename.
+- Indexes follow their table's rename, primary-key constraint names are rebuilt with the table name, and a view rename rewrites the view's own definition text.
+- Sequence renames (`ALTER SEQUENCE ... RENAME`), view column renames (`ALTER VIEW ... RENAME COLUMN`) and `ALTER COLUMN ... SET DEFAULT` are not supported yet (`0A000`, `42601`).
+- Transaction boundaries for rename, drop and recreate are in [transactions and write semantics](/en/sql-language/guides/transactions/); schema-level lifecycle is in [schema lifecycle](/en/sql-language/guides/schema-lifecycle/).

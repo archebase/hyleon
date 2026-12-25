@@ -1,0 +1,663 @@
+---
+title: Drivers
+description: Notes for connecting with standard PostgreSQL drivers, type mapping, pooling and error handling.
+sidebar:
+  order: 4
+---
+
+Hyleon uses standard PostgreSQL protocol, so standard PostgreSQL drivers connect directly. This page lists measured behaviour, checks and retry decisions from the driver perspective; see [Connections and protocol](/en/clients/wire-protocol/) and [Error codes](/en/appendixes/errors/) for connection and error details.
+
+## Integration
+
+- Connection parameters match PostgreSQL: host, port, user, database; omitting `dbname` uses the configured default catalog.
+- Deployment config chooses auth: `trust`, `password`, `md5` or `scram-sha-256`; never log credentials.
+- The server reports `server_version` 16.0 by default and session timezone defaults to `UTC`.
+- Drivers follow the standard PostgreSQL startup handshake without extra client libraries or plugins.
+
+Standard drivers handshake through startup message, auth, parameter reporting and readiness. Confirm four things:
+
+1. Startup parameters contain only standard fields (user, database, `application_name`), no custom keys.
+2. Auth method matches deployment config; connection strings carry standard parameters only.
+3. Use reported version and timezone from ParameterStatus messages; never hardcode.
+4. Check readiness before the first query and confirm idle session state.
+
+## Minimal verification measured
+
+After creating the `analytics` database, one connection runs handshake, session and version queries in order; output is captured with `psql -X -P pager=off` and trailing spaces removed:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SELECT 1 AS ok;
+SELECT current_database(), current_schema();
+SELECT version();
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ ok
+----
+  1
+(1 row)
+
+ current_database() | current_schema()
+--------------------+------------------
+ analytics          | public
+(1 row)
+
+          "version"()
+--------------------------------
+ PostgreSQL 16.0 (Hyleon v0.1.0)
+(1 row)
+```
+
+Run these queries after connecting a driver to verify handshake, current database/schema and reported version; the exact `version()` text may change between releases, so read `server_version` for compatibility decisions.
+
+## Transactions measured
+
+First: after a statement fails inside a transaction, the transaction enters a failed state:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM missing_table;
+```
+
+```text
+BEGIN
+ERROR:  42P01
+```
+
+Second: continuing in a failed transaction returns `25P02`; rolling back ends the transaction:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25P02
+SELECT 1 AS after_error;
+```
+
+```text
+ERROR:  25P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+ROLLBACK;
+```
+
+```text
+ROLLBACK
+```
+
+Third: database-level DDL inside an explicit transaction returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE demo_tx LOCATION '/tmp/hyleon-example/demo-tx';
+```
+
+```text
+BEGIN
+ERROR:  0A000
+```
+
+```sql
+\set VERBOSITY sqlstate
+ROLLBACK;
+```
+
+```text
+ROLLBACK
+```
+
+Fourth: `SAVEPOINT` is a syntax error `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+SAVEPOINT s1;
+```
+
+```text
+BEGIN
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+ROLLBACK;
+```
+
+```text
+ROLLBACK
+```
+
+- Default is autocommit; `BEGIN` starts an explicit transaction and `COMMIT` or `ROLLBACK` ends it.
+- Continuing in a failed transaction returns `25P02` and requires `ROLLBACK`; drivers must mark the transaction failed and roll back rather than reuse it.
+- Database-level DDL (create database, `DROP DATABASE`, `RESTORE`, `PURGE` and similar) must run under autocommit; inside explicit transactions it returns `0A000`; split multi-step database-level DDL outside transactions; table, schema, index and column DDL follows the transaction.
+- `SAVEPOINT` and `ROLLBACK TO SAVEPOINT` raise syntax error `42601`; handle multi-step compensation outside transactions step by step.
+- `USE` changes the session current catalog and persists when a pooled connection is returned; requests needing a fixed catalog should name it explicitly.
+- Session timezone comes from connection settings; connections in one pool may differ, so write timezone explicitly or convert across timezones.
+- Long transactions extend version retention; commit bulk writes in batches and watch conflict errors `40001`; retries replay the whole transaction.
+
+## Pooling
+
+Returned pool connections keep session state; the following state is not shared across connections but persists across reuse:
+
+| State | Set by | Effect after return |
+| --- | --- | --- |
+| Current catalog | `USE` | Later requests default to this database |
+| Session parameters | `SET` | Timezone, search path and similar persist |
+| Prepared statements | `PREPARE` or extended query | Valid only on the same connection |
+| Transaction state | `BEGIN` | Uncommitted transactions must roll back before return |
+
+Session parameters and prepared statements measured:
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET ALL;
+SHOW timezone;
+RESET timezone;
+```
+
+```text
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+
+RESET
+```
+
+```sql
+\set VERBOSITY sqlstate
+PREPARE q1 AS SELECT 1 AS ok;
+EXECUTE q1;
+DEALLOCATE q1;
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+ ok
+----
+  1
+(1 row)
+
+DROP Q1
+```
+
+- `SET timezone` changes the current connection timezone; `RESET ALL` or `RESET timezone` restores the default `UTC` (measured working).
+- `PREPARE` statements are valid only on the same connection; the `DEALLOCATE` command tag is `DROP Q1` (measured), so clients must not treat that tag as object DDL.
+- Pools can cache prepared statements to avoid repeated parsing; caches become invalid when the connection drops and must be cleaned per connection.
+- Extended-query portals are cleaned when synchronised and idle; do not accumulate unclosed portals in long transactions.
+- A connection serves one thread at a time; concurrent requests take their own connections for session isolation.
+- The connection cap is deployment `max_connections`; exhaustion returns `53300`; keep pool size below the cap with operational headroom.
+- For pooling, reset explicitly before returning ( `RESET ALL` or rollback), do not rely on the pool to clean hidden state; confirm the transaction has ended first.
+
+## Simple queries and multiple statements
+
+A simple query can carry several statements in one request; results come back in statement order, each statement with its own row description and command tag. First create the table, insert two rows, then read back a deterministic result:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'created'), (2, 'processed');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |   label
+----+-----------
+  1 | created
+  2 | processed
+(2 rows)
+```
+
+- The result set order is fixed by `ORDER BY`; drivers build result objects from each result set's column types and names. The `Count` table from `INSERT` and the `INSERT 0 2` command tag are two different responses, not one.
+- Multiple statements return results in execution order: a later statement's result set follows the earlier statement's; read them one by one rather than treating a whole round as one table.
+- When a later statement in the same request fails, earlier statements already took effect and the remaining statements of that request do not run (`psql -c` sends this shape); the same SQL in a psql script or on stdin is sent statement by statement, so execution continues after an error. Drivers must distinguish the request shapes and decide from the SQLSTATE whether to retry the whole batch.
+- psql reads stdin one statement per request, which is why the three statements above all succeed in sequence; a driver sending one multi-statement request follows the single-request rule.
+- Do not rely on undeclared ordering between statements; put a group of writes that must all succeed or all fail inside an explicit transaction (see [Transactions measured](#transactions-measured)).
+- Each statement returns its own row count and column description; an aggregate like `SELECT count(*)` returns one row whose column name is as measured (here `n`), not assumed to be `count`.
+
+## COPY and follow-up statements
+
+`COPY ... FROM STDIN` reads data from the client stream; `COPY` is one round of the copy protocol, and ordinary statements after it are parsed only once the copy data section has been read. Below, one connection imports two rows as CSV, then reads back the total row count and the largest `id`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+COPY public.events (id, label) FROM STDIN WITH (FORMAT csv);
+3,indexed
+4,archived
+\.
+SELECT count(*) AS n, max(id) AS max_id FROM public.events;
+```
+
+```text
+SET
+CREATE TABLE
+COPY 2
+ n | max_id
+---+--------
+ 4 |      4
+(1 row)
+```
+
+- `COPY 2` is the command tag for the copy path; a failed `COPY FROM STDIN` rolls back the whole copy, so the driver resends from the start instead of resuming.
+- The copy data section and the results of later statements appear in order in the same round; the client reads the copy data section first and only then parses the following row description and command tag, so copied rows are never mistaken for a later query's result.
+- `COPY TO STDOUT` runs the other way: the server sends copy data, then the completion message; drivers read by the copy protocol and process results of later statements in the same request only after the copy data ends.
+- Paths in copy statements are resolved by the server; local client files go through psql `\copy` or the `STDIN` stream. Option and format validation is in [COPY and bulk load](/en/clients/copy-bulk-load/).
+- Commit bulk imports in batches and record the batch number and failure position; avoid maintenance statements during an import and refresh statistics afterwards.
+
+## Cancellation and session recovery
+
+A statement is cancelled by sending a cancel request on a separate connection (using the backend key from the readiness phase of the connection); the cancelled statement returns `57014` and the connection stays usable. When the cancellation happens inside an explicit transaction the transaction enters the failed state (readiness `E`), and later statements report `25P02` until `ROLLBACK`; cancellation outside a transaction returns to idle. First put the connection in an explicit transaction and run one ordinary query to confirm the result set inside the transaction:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ id |   label
+----+-----------
+  1 | created
+  2 | processed
+(2 rows)
+```
+
+Once a statement fails inside the transaction the transaction enters the failed state; sending further statements then returns `25P02` and the transaction must be rolled back. Trigger the failure first:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT * FROM missing_table;
+```
+
+```text
+ERROR:  42P01
+```
+
+The next statement in the failed transaction does not run and returns `25P02`; after rollback the transaction ends and the connection returns to idle:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25P02
+SELECT 1 AS after_error;
+```
+
+```text
+ERROR:  25P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+ROLLBACK;
+```
+
+```text
+ROLLBACK
+```
+
+- Cancellation is how a client timeout or user interrupt is handled; the server has no statement timeout parameter, so timeouts are triggered by the driver or connection layer and return `57014`.
+- After a cancellation confirm the connection is usable outside the transaction: a cancellation inside a transaction enters the failed state, so `ROLLBACK` and retry first; do not drop the connection after a cancellation unless it has disconnected.
+- Statements in a failed transaction report `25P02` and produce no normal result set; the driver marks the transaction failed and rolls it back rather than reusing it.
+- After the transaction ends (commit or rollback) the readiness state byte returns to idle; a new request starts from a clean transaction state.
+- Recovery after a failure follows a fixed order: roll back the transaction → decide whether to retry from the SQLSTATE → confirm the connection is still usable before retrying (after a cancel or timeout, probe with a light query first).
+- Put multi-step compensation outside the transaction; `SAVEPOINT` and `ROLLBACK TO SAVEPOINT` are syntax errors `42601` (see [Transactions measured](#transactions-measured)).
+
+## Describe and deferred metadata
+
+Standard drivers usually send `Describe` first over the extended query to get column types before deciding parameter encodings and result formats. For a statement whose result columns are known only at execution (the typical case is `SELECT $1 AS n, $2 AS s` with no column context to infer parameter types), Hyleon fails Describe outright with `0A000` and sends no column description:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT $1::BIGINT AS n \bind 5 \g
+-- ERROR: 0A000
+SELECT $1 AS n \bind 5 \g
+```
+
+```text
+ n
+---
+ 5
+(1 row)
+
+ERROR:  0A000
+```
+
+- The `$1::BIGINT` cast makes the parameter type inferable at parse time and Describe returns the column; an untyped `$1` with no column context fails Describe with `0A000`.
+- A driver that receives this `0A000` must not treat it as a failed statement or connection error: send Sync to close the round, then take the result with Bind and Execute in the next round; the statement itself did not run.
+- Parameters in a column context (such as `WHERE id = $1` or `VALUES ($1, $2)`) have inferable types and are unaffected; compare directly with psql `\bind`: `SELECT id, label FROM public.events WHERE id = $1 \bind 1 \g` returns data rows normally.
+- Result-format count versus column count: an ordinary statement reports `08P01` at bind time; for a deferred-metadata statement the column count is unknown at bind time, so the check moves to execute and reports `08P01` there. Pass one result format per column, or use a protocol wildcard: zero formats (all text) or one format (all columns the same).
+- A driver that caches prepared statements and warms column types with `Describe(S)` sees `0A000` for the statements above; exclude them from the pre-describe cache or type the parameters.
+- Driver self-tests should cover: the path where a failed `Describe` is synchronised and then executed, the `08P01` result-format count mismatch, and the describe-only "columns without executing" case behind `\gdesc`. Full behaviour is in the [Describe phase](/en/clients/wire-protocol/#the-describe-phase-of-an-extended-query) of Connection and protocol.
+
+psql's `\gdesc` shows the describe phase directly. An ordinary query returns column names and types; first create `public.events` and insert two rows in the same session:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'created'), (2, 'processed');
+SELECT id, label FROM public.events ORDER BY id \gdesc
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Column |  Type
+--------+---------
+ id     | int8
+ label  | varchar
+(2 rows)
+```
+
+A parameterised statement with no column context reports `0A000`, and a command with no result prints that it has no result or no columns:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+SELECT $1 AS n, $2 AS s \gdesc
+```
+
+```text
+ERROR:  0A000
+```
+
+```sql
+\set VERBOSITY sqlstate
+SET TimeZone = 'UTC' \gdesc
+```
+
+```text
+The command has no result, or the result has no columns.
+```
+
+## Type mapping
+
+Drivers map server text results to language types following standard PostgreSQL behaviour; this page lists common differences.
+
+| SQL type | Common driver mapping | Notes |
+| --- | --- | --- |
+| `SMALLINT` / `INTEGER` / `BIGINT` | Integer types | Watch target language width; do not map large integers to 32-bit |
+| `FLOAT` / `DOUBLE` | Floating point | Text may use scientific notation; compare with tolerance |
+| `DECIMAL(p,s)` | Decimal or exact numeric | Preserve declared precision; do not convert to float first |
+| `BOOLEAN` | Boolean | Text form is `t`/`f`; drivers parse by type |
+| `DATE` / `TIMESTAMP` | Date/time objects | Timezone semantics depend on session timezone and column type; convert explicitly across zones |
+| `BLOB` | Byte array | Never treat as text; read/write large values in chunks |
+| `FLOAT[N]` | Array or vector type | Send retrieval vectors as array text; match type and dimension |
+| Arrays | Lists/arrays | Multi-dimensional arrays nest; distinguish empty array and NULL |
+| `JSON` | String or object | Auto-parse depends on driver; avoid double parsing |
+| NULL | Language null | Distinguish empty string and NULL via driver APIs; use `\pset null` in output |
+
+- Pass bound parameters using column types; do not stringify numbers and timestamps before sending.
+- Unify types before cross-language comparison; index columns must match query parameter types to avoid implicit-conversion plan regression.
+- `version()` text may change between versions; read `server_version` parameter for compatibility checks.
+
+Check the text form of common types with one query: booleans are `t`/`f`, `BLOB` is `\x`-prefixed hex text, arrays are brace lists, and decimals keep their declared precision:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT 1::BIGINT AS i, 1.25::DOUBLE AS f, 1.25::DECIMAL(10, 2) AS d, true AS b,
+       DATE '2026-01-02' AS dt, TIMESTAMP '2026-01-02 03:04:05' AS ts,
+       'abc'::BLOB AS raw, [1, 2, 3] AS arr;
+```
+
+```text
+SET
+ i |  f   |  d   | b |     dt     |         ts          |   raw    |   arr
+---+------+------+---+------------+---------------------+----------+---------
+ 1 | 1.25 | 1.25 | t | 2026-01-02 | 2026-01-02 03:04:05 | \x616263 | {1,2,3}
+(1 row)
+```
+
+- Every type arrives at the driver in the text form above; the driver picks its parser from the type OID in the row description rather than guessing from the text.
+- Booleans parse as `t`/`f`; some drivers also accept `true`/`false` and `1`/`0`, but do not rely on undocumented forms.
+- Decimal values are unquoted; drivers should preserve precision (or parse as a high-precision decimal) instead of converting to binary floating point before comparing.
+- `TIMESTAMP` has no timezone, `DATE` only a date; write timezone-aware values as `TIMESTAMPTZ` and convert according to the session timezone.
+- `BLOB`'s `\x` prefix is the text-protocol hex representation; drivers parse it into a byte array rather than concatenating it as an ordinary string.
+- Arrays use brace lists with comma-separated elements; elements with commas or spaces are double-quoted; `NULL` elements are written `NULL` and an empty array is `{}`.
+
+## Transactions and table DDL
+
+Table, schema, index and column DDL commit or roll back with the transaction; a driver can combine DDL and writes in one transaction and undo both on rollback. The block below creates a table and inserts one row inside a transaction, then confirms with `information_schema` that the table is gone after rollback:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+CREATE TABLE public.tx_events (id BIGINT);
+INSERT INTO public.tx_events VALUES (1);
+SELECT count(*) AS n FROM public.tx_events;
+ROLLBACK;
+SELECT count(*) AS n FROM information_schema.tables
+ WHERE table_schema = 'public' AND table_name = 'tx_events';
+```
+
+```text
+SET
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ n
+---
+ 1
+(1 row)
+
+ROLLBACK
+ n
+---
+ 0
+(1 row)
+```
+
+- `CREATE TABLE` inside the transaction returns the `CREATE TABLE` command tag; after rollback neither the table nor its row exists.
+- Database-level DDL (`CREATE DATABASE`, `DROP DATABASE`, `RESTORE`, `PURGE`) is the opposite: it only runs under autocommit and returns `0A000` inside a transaction.
+- Uncommitted writes are visible inside the same transaction; other connections see nothing until commit.
+- A failed transaction must be rolled back first; the connection can then run new transactions without being rebuilt.
+- Full measurements of transaction boundaries and write visibility are in [Transactions and rollback](/en/tutorial/transactions/) and [Concurrency and write visibility](/en/tutorial/concurrency-and-sessions/).
+
+## Bound execution of parameterised statements
+
+Parameters with column context have inferable types at describe time and can be bound and executed directly: `WHERE id > $1` makes the parameter type inferable and returns data rows as usual:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT id, label FROM public.events WHERE id > $1 ORDER BY id \bind 1 \g
+```
+
+```text
+SET
+ id |   label
+----+-----------
+  2 | processed
+(1 row)
+```
+
+- `\bind` infers the parameter type from column context; a value that cannot convert to that type returns `22P02` and only fails that statement, leaving the connection usable.
+- Type inference relies on column context, an explicit `CAST` or a function signature; with none of them the statement takes the "columns unknown" describe failure (`0A000`) branch.
+- More bound parameters than placeholders returns `08P01`; drivers must bind exactly the number of placeholders.
+
+## Session parameters reported by the server
+
+After the handshake drivers read version, timezone and search path from parameter status messages; the psql queries below show the measured values:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW server_version;
+SHOW timezone;
+SHOW search_path;
+SHOW application_name;
+```
+
+```text
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+ search_path
+--------------
+ analytics.public
+(1 row)
+
+ application_name
+------------------
+ psql
+(1 row)
+```
+
+- `server_version` defaults to `16.0` and `timezone` to `UTC`; deployment config and connection parameters can override the timezone, and drivers decide from the reported value.
+- `search_path` follows `USE` into the current catalog's `public` schema; after `USE` it looks like `analytics.public`.
+- `application_name` is set by the client startup parameter and defaults to `psql` in psql; drivers should fill in their own name for easier diagnostics.
+- Parameter status messages are sent only when a parameter changes; drivers should cache the current values instead of rereading them for every query.
+
+## Retry policy
+
+- Drivers classify errors by SQLSTATE; branching uses SQLSTATE only, message text goes to logs.
+- Retryable: `40001` concurrency conflict (replay whole transaction with backoff); `53300` connection saturation (shrink pool or back off); `57014` retry after idempotence check, connection stays usable.
+- Not directly retryable: `25P02` roll back first; `25006` switch to writable catalog; `55P02` edit deployment config; `0A000` rewrite or run outside transaction; `22P02`/`22023`/`22003` fix data; `42xxx` check object/syntax; `42501` adjust deployment permissions.
+- On connection drop (08 class) discard connection and rebuild, rerun session initialization; pools clear that connection's prepared-statement cache; back off after repeated failures and check probes/network.
+- Clients configure query timeouts (server has no statement timeout); on timeout use driver cancel mechanism, returning `57014`.
+- Pools configure max connections, idle eviction and health checks; applications bound retries with backoff and circuit breakers to avoid reconnect storms or duplicate writes.
+- Retried writes must be idempotent or deduplicated by business key; failed transactions roll back entirely, never retry a single statement.
+- Retry external calls and database writes separately; do not hold transactions across slow external calls.
+
+## Batch self-tests
+
+- Use `COPY` or batch parameter binding for bulk writes; send in chunks, not one round trip per row.
+- `COPY` may share a request with later statements: read the whole copy data segment before later results; failure rolls back the copy, retry the whole batch, never resume; binary requires matching column order and types.
+- Commit large imports in batches and record batch numbers and failure positions; avoid `OPTIMIZE`/`VACUUM` during import, run `ANALYZE TABLE` afterwards.
+- Session parameters such as `timezone` and `search_path` persist on connections; when returning pooled connections, drivers reset parameters, restore default catalog and clear prepared statements.
+- Server defaults and driver defaults may differ (e.g. timezone): trust ParameterStatus or set explicitly after connecting.
+- Driver self-tests cover handshake, auth failure, parameter reporting, simple/extended queries, `25P02` after failed transaction, `SAVEPOINT` returning `42601`, `COPY` bulk import, cancellation ( `57014` ) and reconnect.
+- Minimal self-test queries: `SELECT 1 AS ok;`, `SELECT current_database(), current_schema();`, `SHOW timezone;`, `SHOW server_version;`, `SELECT version();`.
+- Pool tests confirm session state resets on reuse; after reconnect old prepared statements are unusable and transaction state starts fresh.
+
+| Common failure | Cause | Handling |
+| --- | --- | --- |
+| Handshake failure/connection closed | Auth method/credentials mismatch | Check deployment config and connection string |
+| First query returns `08P01` | Client packs multiple requests | Send per round and await readiness |
+| `25P02` after failed transaction | Transaction in failed state | Driver marks failed and rolls back |
+| `0A000` for lifecycle DDL/maintenance in transaction | Requires autocommit | Move statements out of transaction |
+| `SAVEPOINT` returns `42601` | Savepoint syntax unsupported | Compensate outside transactions step by step |
+| Row count mismatch after bulk import | Header/batch issue or uncommitted transaction | Check `HEADER`, batch and commit semantics |
+| Connection unusable after cancel | Driver reused half-open connection | `57014` leaves connection usable; reconnect on anomaly |
+| Timezone differs from expected | Pool reused old session setting | Reset on return or `SET` explicitly after connect |
+
+## Driver implementation advice
+
+- On pool reuse handle session state: reset parameters, restore default catalog, clear prepared statements, confirm idle transaction state.
+- Count connection failures and reconnects separately; reinitialize session after reconnect, never carry old state.
+- Error objects keep SQLSTATE, statement class, object and transaction state; redact logs, never credentials or full connection strings.
+- Bounded backoff for retryable errors; fail fast with diagnostics for non-retryable errors.
+- Encapsulate bulk paths: configurable batch size, record batch number and row count, rerun whole batches on failure.
+- Treat a Describe-stage failure (`0A000`) as "columns unknown": sync to close the round and switch to bind plus execute; do not treat it as a failed statement and do not resend the same Describe.
+- Pass one result format per column, or the 0 (all text) / 1 (all columns the same) wildcard; an `08P01` means the count is wrong, fix it and retry.
+- Use a portal within the same round's `Bind` plus `Execute`; an idle Sync clears portals, so confirm no Sync happened before reusing a portal across rounds.
+- Self-tests cover protocol ordering, error classification, cancellation, COPY and pool reset, plus post-describe-failure sync-and-execute, result-format mismatch and cross-Sync portals; rerun after driver upgrades.
+
+## Driver integration checklist
+
+| Area | Check | Pass criterion |
+| --- | --- | --- |
+| Connection parameters | Standard fields only, correct database and user | Handshake succeeds and default catalog matches |
+| Auth | Method chosen by deployment config | Wrong password `28P01`, unknown account `28000` |
+| Version and timezone | Read ParameterStatus | No hardcoded version or timezone |
+| Query protocol | Send simple and extended queries round by round | Multi-statement results in order; request shape and post-error continuation handled |
+| Result set reading | Read result sets and command tags one by one | Do not merge the `Count` table and `INSERT 0 N` tag into one |
+| Parameter binding | Bind column-context parameters and execute directly | `\bind` returns data rows; invalid values report `22P02` |
+| Describe stage | Sync after a `Describe` failure (`0A000`), then bind and execute | Do not treat `0A000` as a failed statement; the statement still runs |
+| Result formats | One format per column, or the 0/1 wildcard | Mismatch returns `08P01`; ordinary statements at bind, deferred metadata at execute |
+| Portal lifecycle | `Bind` plus `Execute` in one round; no reusing portals across an idle Sync | Executing a portal after an idle Sync returns `34000` |
+| Transaction state | Read readiness status byte | Failed transactions roll back; later queries return `25P02` |
+| Table DDL in transactions | Create and insert inside a transaction, then roll back | Table and row are gone after rollback; command tags match |
+| Database-level DDL | Run under autocommit | In transaction returns `0A000`; table DDL follows the transaction |
+| Savepoints | Do not use `SAVEPOINT` | Returns `42601`; compensate outside transactions |
+| Read-only catalog | Writes return `25006` | Switch to writable catalog or primary |
+| Deployment settings | Changes return `55P02` | Edit config and restart |
+| Cancel and timeout | Cancel returns `57014` and connection stays usable | Client sets timeout; no server statement timeout |
+| Type mapping | Numeric, time, vector, NULL correct | Boolean `t`/`f`, `BLOB` hex, array braces and decimal precision verified |
+| Session parameters | Read version, timezone and `search_path` from ParameterStatus | No hardcoding; `application_name` carries the driver name |
+| Bulk import | `COPY` sent apart from later statements, batches rerunnable | Failures roll back and reruns do not duplicate |
+| Pool reset | Session state reset on return | Timezone, `search_path`, prepared statements cleared |
+| Reconnect | Session reinitialized | Old prepared statements unusable; transaction state idle |
+| Logging | Record SQLSTATE, object, batch and retry count | No credentials or full connection strings |
+| Self-test | Cover handshake, errors, cancel, COPY and reconnect | Pass after driver upgrades |
+
+- Automate these checks in CI or pre-release self-tests rather than relying on manual connection tests.
+- Rerun the same set after driver upgrades and compare actual `server_version` and `SHOW timezone;` output.
+- Document reasons for uncovered scenarios in test records; never skip by relaxing assertions.
+
+## Resources
+
+- Align pool limits with deployment `max_connections`, leaving headroom for operations and monitoring.
+- Fetch query results in bounded pages or streams; avoid loading large results fully into memory.
+- Driver logs record SQLSTATE, duration, object and batch number; omit parameter values and credentials.
+- Configure client timeouts, cancellation and retry budgets per workload; write retries must be idempotent.
+- Monitor pool waits, retry counts and cancellation counts; investigate dependencies and network first when rising.
+- Before driver upgrades or config changes, rerun connection, query, cancel and bulk import cases in staging.
+- Keep the latest self-test result and version record for comparison during incidents.
+
+## Related
+
+- [Connections and protocol](/en/clients/wire-protocol/)
+- [Connection pooling](/en/clients/connection-pooling/)
+- [Error handling](/en/clients/error-handling/)
+- [Bulk import and COPY](/en/clients/copy-bulk-load/)
+- [Result output format](/en/appendixes/output-format/)
+- [Error codes](/en/appendixes/errors/)

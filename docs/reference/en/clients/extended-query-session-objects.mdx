@@ -1,0 +1,455 @@
+---
+title: Statement and portal lifecycle in extended queries
+description: "How the extended query protocol registers named and unnamed statements and portals in a session: duplicate-name errors, replacement and clearing of unnamed objects, what simple queries and Sync clear, the 25P02 refusal in a failed transaction, Close and DISCARD ALL, unknown-name SQLSTATEs and the 4096 capacity limits."
+sidebar:
+  order: 3
+---
+
+## Scope
+
+An extended query splits one statement into `Parse`, `Bind`, `Describe`, `Execute` and `Sync` messages; `Parse` registers a prepared statement in the session and `Bind` binds it into a portal. Both statements and portals can carry a name or be unnamed (an empty string). This page covers how these session objects are created, replaced, cleared and dropped on one connection: when `42P05`, `42P03`, `26000`, `34000` or `54000` is returned, when an old object is silently overwritten, what `Sync` and simple queries clear, and where an explicit transaction or a failed transaction changes the boundary.
+
+- Connection and authentication, basic extended-query timing and error fields are in [Connections and protocol](/en/clients/wire-protocol/).
+- The server's per-message handling order and failure state are in [Protocol layer](/en/internals/wire-layer/).
+- Moving whole tables in binary format is in [COPY binary format, measured](/en/sql-language/guides/binary-copy/); binary encoding of result columns is in [Binary result format](/en/sql-language/guides/binary-result-format/).
+- How a pool resets a session before returning it is in [Connection pooling](/en/clients/connection-pooling/).
+
+The output on this page comes from a probe that sends raw protocol messages only: it sends messages in order and prints the message types the server returns, one per line — `ParseComplete`, `BindComplete`, `CloseComplete`, `ParameterDescription`, `RowDescription`, `DataRow`, `CommandComplete`, `ErrorResponse` and `ReadyForQuery` — where `ErrorResponse` keeps only the SQLSTATE (printed as `C=<SQLSTATE>`), `RowDescription` lists column names and type OIDs, and `ReadyForQuery` shows the status byte `I`, `T` or `E`. This is message-level output unrelated to `psql`'s text output, copied after stripping whitespace. Each output block is followed by the messages sent in order in that round; a named argument in parentheses is the statement or portal name in the message, and the empty string is shown as `''`.
+
+## Statements, portals and names
+
+The two kinds of session object on a connection are stored in the session by name:
+
+| Object | Created by | Name | Referenced by | SQLSTATE when missing |
+| --- | --- | --- | --- | --- |
+| Prepared statement | `Parse` | statement name, may be empty | `Bind`, `Describe(S)`, `Close(S)` | `26000` |
+| Portal | `Bind` | portal name, may be empty | `Execute`, `Describe(P)`, `Close(P)` | `34000` |
+
+- Names are local to the session: a statement or portal registered on a connection belongs to that session only and is not visible on another connection; whether objects survive a pool returning the connection depends on what ran before the return, see "Sync and transaction boundaries".
+- A non-empty name makes a named object; an empty name makes an unnamed object. Named objects are protected against duplicates; each unnamed object replaces or clears the previous one without a duplicate-name error.
+- Statement names and portal names are two separate namespaces: the same name (say `x`) can be both a statement and a portal without colliding.
+- A portal remembers the statement it was bound from; replacing or deleting that statement, or rewriting it with `Parse`, does not change the statement the already-bound portal refers to.
+
+Two unnamed statements sent through `psql`'s `\bind` return their results directly: each is its own round and they do not interfere with each other:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT 1 AS a \bind \g
+SELECT 2 AS b \bind \g
+```
+
+```text
+ a
+---
+ 1
+(1 row)
+
+ b
+---
+ 2
+(1 row)
+```
+
+- `psql`'s `\bind` sends an unnamed statement and an unnamed portal each time: the first and the second both run `Parse('')`, `Bind('')`, `Execute` and `Sync` in one round, so they never hit duplicate names and never leave a portal behind after `Sync`.
+- With `\bind` plus `\g`, psql sends `Parse`, `Bind` and `Execute` first and then `Sync`; to compare with the probe output here, look at the same messages — psql just renders them as a table.
+- Parameter conversion by column type and the result column description are in [Connections and protocol](/en/clients/wire-protocol/).
+
+## Named objects: duplicate-name errors
+
+Named objects are never silently replaced by a same-name `Parse` or `Bind`. `Parse` for an existing named statement returns `42P05`, and `Bind` for an existing named portal returns `42P03`; either puts the round into the extended-query failed state until a `Sync` produces the next ready message:
+
+```text
+ParseComplete
+ErrorResponse C=42P05
+ReadyForQuery I
+```
+
+```text
+ParseComplete
+BindComplete
+ErrorResponse C=42P03
+ReadyForQuery I
+```
+
+- First block: the round sends `Parse` for `dup` with `SELECT 1`, then `Parse` for the same name with `SELECT 2`, then `Sync`; the second `Parse` returns `42P05`. The duplicate named statement is not replaced; the original remains.
+- Second block: the round sends `Parse` for `st` with `SELECT 1`, `Bind` into the named portal `p1`, then `Bind` for the same portal `p1` again, then `Sync`; the second `Bind` returns `42P03`. The first portal remains.
+- The same rule applies to named statements and named portals; unnamed objects are exempt (see the next section).
+- After a failure the client sends `Sync` to end the round; the ready message comes back with `I` and the connection stays usable; further messages before `Sync` in the same round are skipped.
+- The message texts are `prepared statement "dup" already exists` and `cursor "p1" already exists`; they may change between versions, so branch on the SQLSTATE only.
+
+## Unnamed objects: every creation overwrites
+
+Unnamed objects are not protected against duplicates: each `Parse('')` in the session replaces the unnamed statement, each `Bind('')` replaces the unnamed portal, with no `42P05` or `42P03`. Two consecutive rounds each sending an unnamed `Parse('')` and `Bind('')` show the second statement in the second round:
+
+```text
+ParseComplete
+BindComplete
+RowDescription first:23
+DataRow 1
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+```text
+ParseComplete
+BindComplete
+RowDescription second:23
+DataRow 2
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+- Round 1 sends `Parse('')` for `SELECT 1 AS first`, `Bind('')`, `Describe(P)`, `Execute`, `Sync` in order; round 2 sends `Parse('')` for `SELECT 2 AS second`, `Bind('')`, `Describe(P)`, `Execute`, `Sync` in order. The rounds do not collide; the unnamed statement from round 2 replaces the one from round 1.
+- Two `Bind('')` messages for the unnamed portal in one round do not return `42P03` either: the second `Bind` simply replaces the portal bound by the first, and a later `Execute` uses the parameters from the last `Bind`.
+- By contrast, binding one named portal twice returns `42P03`; named and unnamed objects follow two different rules.
+
+A new unnamed statement clears the old unnamed portal: `Parse('')` for `SELECT 41 AS v` and `Bind('')` create a portal, then `Parse('')` for `SELECT 42 AS v` follows, and both `Describe(P)` and `Execute` for the unnamed portal return `34000`:
+
+```text
+ParseComplete
+BindComplete
+ParseComplete
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+- The round sends `Parse('')` for `SELECT 41 AS v`, `Bind('')` (the unnamed portal), `Parse('')` for `SELECT 42 AS v`, `Describe(P)`, `Execute` and `Sync` in order. The second `Parse('')` replaces the unnamed statement and removes the unnamed portal at the same time, so `Describe(P)` returns `34000` and the following `Execute` is skipped in this round.
+- When the unnamed statement is replaced, **named** portals bound to it are unaffected: a portal remembers the statement it was bound from. The same messages with the portal bound as the named portal `np` — `Describe(P)` and `Execute` on `np` — return the result of `SELECT 41 AS v`, not the rewritten `42`:
+
+```text
+ParseComplete
+BindComplete
+ParseComplete
+RowDescription v:23
+DataRow 41
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+- The round sends `Parse('')` for `SELECT 41 AS v`, `Bind('np', '')`, `Parse('')` for `SELECT 42 AS v`, `Describe(P)` for `np`, `Execute` for `np` and `Sync`.
+- The same holds for named statements: once a portal is bound, the statement it was bound from is not swapped out by a failed same-name `Parse` or by a later `Parse('')`.
+- A client that wants to "reuse one plan, run it with different parameters" uses a named statement `Parse('name', ...)` and `Bind`s named portals as needed; with an unnamed portal it must accept that the next `Bind('')` replaces it.
+
+## Simple queries and unnamed objects
+
+A simple query (the `Query` message) does not touch named objects but clears the unnamed statement and unnamed portal. After creating the unnamed statement and portal with extended queries and running one round, a simple query `SELECT 42 AS x` follows; `Execute` for the unnamed portal then returns `34000`:
+
+```text
+RowDescription x:23
+DataRow 42
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+- The first block is the output of the simple query `SELECT 42 AS x` in that round: a simple query returns only the result, with no `ParseComplete`-style extended messages.
+- The second block is the next round's `Execute('')` and `Sync`: the unnamed portal was cleared by the simple query at the end of the first round, so executing the unnamed portal returns `34000`. A `Bind('', '')` in the same session returns `26000` as well (the unnamed statement is gone too).
+- Named statements are unaffected by a simple query: `Parse('keep', 'SELECT 7 AS n')` and `Sync` first, then one simple query, and `Bind('', 'keep')` still binds and executes to `7`; another same-name `Parse` for `keep` still returns `42P05`:
+
+```text
+BindComplete
+RowDescription n:23
+DataRow 7
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=42P05
+ReadyForQuery I
+```
+
+- First block: the next extended round after the simple query sends `Bind('', 'keep')`, `Describe(P)`, `Execute`, `Sync`, showing the named statement is still alive.
+- Second block: a later `Parse('keep', 'SELECT 8')` and `Sync` in the same session return `42P05`.
+- Simple and extended queries can be mixed, but a client must not assume the unnamed statement or unnamed portal left by the previous extended round is still there; `Parse` and `Bind` again after a simple query.
+
+## Sync and transaction boundaries
+
+`Sync` ends the round and returns the ready message; what it clears depends on the current transaction state:
+
+| Moment | Transaction state | Statements | Portals |
+| --- | --- | --- | --- |
+| `Sync` | idle (`I`) | kept | **all cleared**, named portals too |
+| `Sync` | in transaction (`T`) or failed (`E`) | kept | kept |
+| Transaction ends, back to idle | `I` | kept | all cleared |
+| Simple query | any | unnamed cleared, named kept | unnamed cleared, named kept |
+| `DISCARD ALL` | idle | all cleared | all cleared |
+
+- In the idle state `Sync` clears **all** portals, not only unnamed ones: whatever a portal is called and whichever statement it was bound to, the next round cannot find it if the transaction was not in progress when `Sync` returned.
+- Inside a transaction `Sync` keeps portals: after `Parse('')`, `Bind('')`, `Execute` and `Sync` in an explicit transaction, the next round's `Execute('')` does not return `34000`; it executes the already finished portal again and returns `CommandComplete SELECT 0`:
+
+```text
+CommandComplete BEGIN
+ReadyForQuery T
+```
+
+```text
+ParseComplete
+BindComplete
+DataRow 1
+CommandComplete SELECT 1
+ReadyForQuery T
+```
+
+```text
+CommandComplete SELECT 0
+ReadyForQuery T
+```
+
+```text
+CommandComplete ROLLBACK
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+- In order: `BEGIN`; the extended round in the transaction (`Parse('')` for `SELECT 1 AS a`, `Bind('')`, `Execute`, `Sync`); the next round's `Execute('')` and `Sync`; `ROLLBACK`; the next round's `Execute('')` and `Sync` after the rollback.
+- A portal that has already executed is "exhausted": another `Execute` in the same round returns `SELECT 0`, and in the transaction another `Execute` after `Sync` returns `SELECT 0` too; only `ROLLBACK` or `COMMIT` returning to the idle state clears the portals, after which `Execute` returns `34000`.
+- Ordinary named portals do not survive a round either: they are gone after `Sync` in the idle state. The round sends `Parse('st', 'SELECT 3 AS n')`, `Bind('p1', 'st')`, `Execute('p1')` and `Sync`; the next round's `Execute('p1')` returns `34000`, while the statement `st` remains and a fresh `Bind('', 'st')` still works:
+
+```text
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+```text
+BindComplete
+RowDescription n:23
+DataRow 3
+CommandComplete SELECT 1
+ReadyForQuery I
+```
+
+- After a round ends with `Sync` in the idle state, the client should treat the previous round's portals as non-existent; to keep cursor semantics (one portal executed in several `Execute` messages), do it in an explicit transaction or send consecutive `Execute` messages in a round before `Sync`.
+- Portals in a transaction are always cleared at `COMMIT` or `ROLLBACK`; for paging across transactions use a named portal and accept it disappears with the transaction, or re-query with `LIMIT`/`OFFSET`.
+
+## Every message in a failed transaction
+
+After a statement fails in an explicit transaction the transaction enters the failed state (ready status byte `E`), and every statement returns `25P02` until `ROLLBACK` (or a rolling-back `COMMIT`). Every extended-query message is refused the same way — not only `Execute`, but `Parse`, `Bind`, `Describe(S)`, `Describe(P)`, `Close(S)` and `Close(P)` all return `25P02` directly in a failed transaction, creating or deleting no object:
+
+First `BEGIN`, then let one statement fail so the transaction enters the failed state (`E`):
+
+```text
+CommandComplete BEGIN
+ReadyForQuery T
+```
+
+```text
+ErrorResponse C=42P01
+ReadyForQuery E
+```
+
+In the failed state, `Parse('x1', 'SELECT 2 AS b')` and `Sync`:
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+Then `Bind('px', ...)`, `Describe(S)`, `Describe(P)`, `Execute`, `Close(S)` and `Close(P)` each in a round with `Sync`; all return `25P02` and the ready status stays `E`:
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+```text
+ErrorResponse C=25P02
+ReadyForQuery E
+```
+
+After `ROLLBACK` the transaction is idle again, the session status byte is `I` and extended queries work again:
+
+```text
+CommandComplete ROLLBACK
+ReadyForQuery I
+```
+
+- The output above is, in order, one `25P02` line each for the seven rounds `Parse`, `Bind`, `Describe(S)`, `Describe(P)`, `Execute`, `Close(S)` and `Close(P)`; the last block is the normal `ROLLBACK`.
+- In the failed state the client only needs the `ReadyForQuery` status byte: `E` means the transaction failed and further extended messages in the round are refused; `Sync` ends the round but the status byte is still `E`, so the client must `ROLLBACK` (or `COMMIT` to roll back) first.
+- `Sync` itself returns no error; it clears the extended-query failure flag and brings back `E`. Do not read it as "the transaction recovered".
+- The refusal happens before the message is parsed: in a failed transaction `Parse` for a syntactically invalid statement returns `25P02`, not `42601`; after rollback the same `Parse` returns the syntax error.
+- After `ROLLBACK` the statements created before the failure are still there (`ROLLBACK` does not clear statements), but returning to the idle state clears every portal (see the previous section), so `Parse` or `Bind` again as needed.
+
+## Close and DISCARD ALL
+
+`Close` removes one statement or portal by name and returns `CloseComplete`; removing a non-existent name is not an error. `Close(S)` on a statement also removes the portals bound to it:
+
+First `BEGIN` (inside a transaction portals survive `Sync`); the round sends `Parse('sx', 'SELECT 1 AS a')`, `Bind('px', 'sx')`, `Close(S)` for `sx` and `Sync`:
+
+```text
+CommandComplete BEGIN
+ReadyForQuery T
+```
+
+```text
+ParseComplete
+BindComplete
+CloseComplete
+ReadyForQuery T
+```
+
+The next round's `Execute('px')` returns `34000` (the portal went with the statement) and the ready status becomes `E`:
+
+```text
+ErrorResponse C=34000
+ReadyForQuery E
+```
+
+`ROLLBACK` returns to idle; opening a transaction again and sending `Bind('px', 'sx')` returns `26000` (the statement is gone too):
+
+```text
+CommandComplete ROLLBACK
+ReadyForQuery I
+```
+
+```text
+CommandComplete BEGIN
+ReadyForQuery T
+```
+
+```text
+ErrorResponse C=26000
+ReadyForQuery E
+```
+
+The final `ROLLBACK` returns to idle:
+
+```text
+CommandComplete ROLLBACK
+ReadyForQuery I
+```
+
+- `Close(S)` removes the statement and its portals; `Close(P)` removes only the portal and keeps the statement.
+- Removing a non-existent name: `Close('S', 'ghost')` and `Close('P', 'ghost')` both return `CloseComplete` with no error, so a client need not check whether the name exists first.
+- After `Close(P)`, `Execute` on that portal returns `34000`:
+
+```text
+ParseComplete
+BindComplete
+CloseComplete
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+- The round sends `Parse('')` for `SELECT 1 AS a`, `Bind('')`, `Close(P)` for the unnamed portal, `Execute('')` and `Sync`: the portal is closed before `Execute`, which returns `34000`.
+- `Close` is refused in a failed transaction too (see the previous section); `ROLLBACK` first.
+
+`DISCARD ALL` clears all prepared statements and portals in the session. `Parse('keeper', 'SELECT 1')` and `Sync` first, then the simple query `DISCARD ALL`; the next round's `Bind('', 'keeper')` returns `26000`:
+
+```text
+CommandComplete DISCARD ALL
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=26000
+ReadyForQuery I
+```
+
+- `DISCARD ALL` is a simple query and returns the command tag `DISCARD ALL`; it clears all named and unnamed statements and portals, which is why pools use it before returning a connection, see [Connection pooling](/en/clients/connection-pooling/).
+- `DISCARD ALL` is only available in the idle state: in an explicit transaction it is refused (`25001`), and in a failed transaction it is refused too (`25P02`).
+
+## Referring to a name that does not exist
+
+`Bind` and `Describe(S)` on a statement that does not exist return `26000`; `Execute` and `Describe(P)` on a portal that does not exist return `34000`; `Close` on a missing name returns no error (see the previous section):
+
+```text
+ErrorResponse C=26000
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=26000
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+```text
+ErrorResponse C=34000
+ReadyForQuery I
+```
+
+- In order: `Bind('', 'ghost')`, `Describe(S)` for `ghost`, `Execute('ghost')`, `Describe(P)` for `ghost`, each in a round with `Sync`.
+- All four "name does not exist" errors put the round into the extended-query failed state, and the ready message returns to `I` after `Sync`; no object is created.
+- The usual cause is a client holding the wrong name (for example executing the previous round's portal after `Sync` in the idle state, see "Sync and transaction boundaries"), or an object removed by `Close` or `DISCARD ALL`.
+- The message texts are `prepared statement does not exist` and `portal does not exist`; classify on the SQLSTATE only.
+
+## Capacity limits
+
+A session holds at most 4096 prepared statements and 4096 portals at a time. Creating a new named object beyond the limit returns `54000`; existing objects are unaffected:
+
+```text
+ErrorResponse C=54000
+ReadyForQuery I
+```
+
+- In one round, 4096 consecutive named `Parse` messages succeed (`ParseComplete` × 4096) and the 4097th `Parse` returns `54000`; the message text is `session already holds the maximum of 4096 prepared statements`.
+- Portals the same way: 4096 consecutive `Bind` messages into named portals from one statement succeed (`BindComplete` × 4096) and the 4097th returns `54000`; the message text is `session already holds the maximum of 4096 portals`.
+- The limit is per session and each connection counts its own; unnamed statements and unnamed portals count too, so `Close` or `DISCARD ALL` regularly to keep a long-lived session under the limit.
+- The limit only refuses new objects; existing statements and portals can still be described and executed; remove an old object and create again.
+
+## Troubleshooting table
+
+| Symptom | SQLSTATE | Cause | Remedy |
+| --- | --- | --- | --- |
+| `Parse` reports `prepared statement "x" already exists` | `42P05` | duplicate named statement (`x` was already parsed in this session) | use another name, or `Close(S)` first and `Parse` again |
+| `Bind` reports `cursor "p" already exists` | `42P03` | duplicate named portal | use another name, or `Close(P)` first |
+| `Bind`/`Describe(S)` reports `prepared statement does not exist` | `26000` | the statement name does not exist or was removed by `DISCARD ALL`/`Close` | `Parse` again and check the name |
+| `Execute`/`Describe(P)` reports `portal does not exist` | `34000` | the portal name does not exist; usual after reusing the previous round's portal after an idle `Sync`, after `Parse('')` replaced the unnamed statement, or after `Close(S)` removed the statement | `Bind` again in the new round, or keep the portal in an explicit transaction |
+| Any extended message in a failed transaction reports `current transaction is aborted...` | `25P02` | a statement failed in an explicit transaction, which is in the failed state | `ROLLBACK` first, then check the ready status byte is `I` |
+| Creating a new object reports `session already holds the maximum of 4096 ...` | `54000` | the session reached the statement or portal limit | `Close` old ones, or `DISCARD ALL` |
+| Unnamed objects disappear after a simple query | `26000` / `34000` | a simple query clears the unnamed statement and unnamed portal | `Parse` and `Bind` again afterwards |
+| Named portals disappear after an idle `Sync` | `34000` | an idle `Sync` clears all portals | do portals across rounds in an explicit transaction |
+
+- Branch on the SQLSTATE only; message texts may change between versions.
+- The extended-query failure state and the transaction failure state are two separate things: the former is set by a failing message in the round and cleared by `Sync`; the latter is set by a failing statement in an explicit transaction and ended by `ROLLBACK` (or `COMMIT`).
+- After one message fails (for example `Bind` with the wrong result format count returns `08P01`), the remaining messages before `Sync` in the round are skipped; the client should treat the round as failed and start a new one.
+
+## Limits and related pages
+
+- This page covers only object lifecycle at the message level; `PREPARE`/`EXECUTE`/`DEALLOCATE` are SQL-level prepared statements and live in a separate namespace from these protocol-level statements: `PREPARE shared` does not make `Parse('shared', ...)` return `42P05`, and `DEALLOCATE shared` does not remove a same-name protocol statement. See [PREPARE](/en/sql-language/other-statements/prepare/) and the [Session settings and statements guide](/en/sql-language/guides/session-settings-and-statements/).
+- The session object capacity limits are fixed at 4096; there is no setting to change them.
+- Messages refused in the failed state make no object changes (neither create nor delete); `Parse` or `Bind` again after the rollback.
+- The probe output has no instance-dependent fields (no port, process id or timestamp) and can be reproduced by sending the same message sequence again.
+- Portals survive across rounds only inside a transaction; for replayable results, re-query with `LIMIT`/`OFFSET` or `ORDER BY` instead of relying on a portal.
+
+Related pages:
+
+- [Connections and protocol](/en/clients/wire-protocol/): basic extended-query timing, describe stage, transaction state and error fields.
+- [Protocol layer](/en/internals/wire-layer/): per-message handling and failure state.
+- [Error handling](/en/clients/error-handling/): SQLSTATE classes and retries.
+- [Connection pooling](/en/clients/connection-pooling/): session reset, `DISCARD ALL` and prepared statements.
+- [Error codes](/en/appendixes/errors/): conditions for `42P05`, `42P03`, `26000`, `34000`, `25P02` and `54000`.
+- [Session settings and statements guide](/en/sql-language/guides/session-settings-and-statements/): `PREPARE`, `EXECUTE`, `DEALLOCATE` and `DISCARD ALL`.

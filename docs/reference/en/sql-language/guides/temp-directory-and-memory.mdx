@@ -1,0 +1,705 @@
+---
+title: Temporary Directory and Memory Limits Guide
+description: Measured guide to temporary directory, space cap, memory limit, threads and write buffers — setting overview, reading and changing, scope and rollback, memory literals, derived buffers, external file cache, boundaries between reading files and temporary files, error branches and limits.
+sidebar:
+  order: 35
+---
+
+## Scope
+
+This page covers the runtime settings that govern disk spill and memory: where the temporary directory is and how much space it may use, how to set the memory cap and how thread count and write buffers follow it, which settings are session-only and which are global, and what SQLSTATE an invalid value returns. Examples run on an isolated instance; output is captured with `psql -X -P pager=off` and stripped of trailing whitespace. Paths, byte counts, memory and thread counts vary with the deployment directory, machine size and configuration file; prose describes fields and magnitudes, not absolute values.
+
+- Setting syntax, scope rules and literals are in the [SQL settings complete guide](/en/sql-language/guides/sql-settings/); configuration file keys are in the [server configuration guide](/en/sql-language/guides/server-configuration/) and the [configuration reference](/en/administration/configuration/).
+- Write splitting and scan prefetch settings are in the [dataset tuning settings guide](/en/sql-language/guides/dataset-tuning-settings/); compaction and space reclamation are in the [data maintenance guide](/en/sql-language/guides/data-maintenance/).
+- Error codes for out-of-memory, cancelled queries and resource limits are in [error codes](/en/appendixes/errors/); the triage order is in [common error troubleshooting](/en/administration/troubleshooting-errors/).
+- Table functions that read external files are in [table functions](/en/sql-language/functions-and-operators/table-functions/) and the [query files directly guide](/en/sql-language/guides/query-files-directly/); credentials and the persistent file directory are in the [secrets guide](/en/sql-language/guides/secrets-and-credentials/).
+- The configuration keys `engine.memory_limit`, `engine.temp_directory`, `engine.max_temp_directory_size`, `engine.max_streaming_buffer_size` and `engine.threads` are written as same-named SQL settings at startup; a runtime `SET` affects the running process only and is not written back to the file.
+
+## 1. Settings at a glance
+
+Start by reading the temporary directory, memory and thread settings together from `pg_settings`: `setting` is the current value and `context` is the scope context; query `unit` and the other columns when needed.
+
+```sql
+SELECT name, setting, context
+FROM pg_catalog.pg_settings
+WHERE name IN (
+  'temp_directory', 'temp_file_encryption', 'max_temp_directory_size',
+  'max_memory', 'threads', 'async_threads',
+  'max_streaming_buffer_size', 'write_buffer_row_group_memory_limit',
+  'write_buffer_row_group_count', 'operator_memory_limit'
+)
+ORDER BY name;
+```
+
+```text
+                name                 |           setting            | context
+-------------------------------------+------------------------------+---------
+ async_threads                       | 96                           | default
+ max_memory                          | 38.3 GiB                     | default
+ max_streaming_buffer_size           | 10.0 MiB                     | default
+ max_temp_directory_size             | 90% of available disk space  | default
+ operator_memory_limit               |                              | default
+ temp_directory                      | /tmp/hyleon-example/hyleon-tmp | default
+ temp_file_encryption                | false                        | default
+ threads                             | 24                           | default
+ write_buffer_row_group_count        | 5                            | default
+ write_buffer_row_group_memory_limit | 314.5 MiB                    | default
+(10 rows)
+```
+
+| Setting | Purpose | Scope | Measured default | Configuration key |
+| --- | --- | --- | --- | --- |
+| `temp_directory` | Spill and temporary file directory; must be an absolute path | global | derived as `hyleon-tmp` below the directory of `metadata.path` | `engine.temp_directory` |
+| `max_temp_directory_size` | Space cap for the temporary directory | global | `90% of available disk space` | `engine.max_temp_directory_size` |
+| `temp_file_encryption` | Whether temporary files are encrypted | global | `false` | none |
+| `max_memory` | Engine memory cap; alias `memory_limit` | global | derived from machine capacity | `engine.memory_limit` |
+| `threads` | Worker thread count; alias `worker_threads` | global | derived from machine capacity | `engine.threads` |
+| `async_threads` | Async thread count; requires `threads` to be set alongside | global | derived from machine capacity | `engine.async_threads` |
+| `max_streaming_buffer_size` | Per-result streaming buffer cap; alias `streaming_buffer_size` | session | `10.0 MiB` | `engine.max_streaming_buffer_size` |
+| `write_buffer_row_group_memory_limit` | Byte cap for row-group write buffering, derived from `max_memory` and `threads` | session | 20% of `max_memory` divided by `threads` | none |
+| `write_buffer_row_group_count` | Row-group count cap for write buffering | session | `5` | none |
+| `operator_memory_limit` | Per-connection cap for sort and hash table intermediates; empty means no separate cap | session | empty | none |
+
+- `temp_directory`, `max_temp_directory_size`, `max_memory`, `threads` and `async_threads` have global scope: a `SET` applies to all connections opened afterwards. `max_streaming_buffer_size`, `operator_memory_limit` and the `write_buffer_row_group_*` pair apply to the current session only.
+- On the example instance `threads` is `24`, `max_memory` is `38.3 GiB` and `temp_directory` is `/tmp/hyleon-example/hyleon-tmp` (the `hyleon-tmp` directory next to the metadata file); other machines and deployment directories change these values.
+- The default `temp_directory` is derived by the deployment: `metadata.path` points at the metadata store records file, and the temporary directory is `hyleon-tmp` beside it.
+- Spelling rules for setting names, booleans, integers and memory literals are in section 4 of the [SQL settings complete guide](/en/sql-language/guides/sql-settings/); this page only covers the values relevant to temp directories and memory.
+
+## 2. Reading and changing
+
+Reset the settings this page uses first and confirm they are back at their defaults: `RESET` on a global setting restores the setting layer's reset value for this connection only, does not touch the configuration file and does not undo changes another session already made.
+
+```sql
+\set VERBOSITY sqlstate
+RESET temp_directory;
+RESET max_temp_directory_size;
+RESET temp_file_encryption;
+RESET max_memory;
+RESET threads;
+RESET async_threads;
+RESET max_streaming_buffer_size;
+SHOW temp_directory;
+SHOW max_memory;
+SHOW threads;
+```
+
+```text
+RESET
+RESET
+RESET
+RESET
+RESET
+RESET
+RESET
+ temp_directory
+----------------
+ .tmp
+(1 row)
+
+ max_memory
+------------
+ 38.3 GiB
+(1 row)
+
+ threads
+---------
+      24
+(1 row)
+```
+
+- After the run of `RESET` statements, `SHOW temp_directory` reads `.tmp`: that is the setting layer's reset value, not the directory derived from the configuration file; settings such as `max_memory` and `threads` return to the value written at startup.
+- Change a session setting with `SET` and read it with `SHOW` or `current_setting()`; to read several settings at once, use the `pg_settings` query above.
+- `SHOW` and `current_setting` return different codes for an unknown name (`42P01` versus `42704`); a script that branches on SQLSTATE must cover both, see section 9.
+
+Setting `temp_directory` to another absolute path is visible to the current session immediately; `RESET` then reads the setting layer's reset value `.tmp`, which differs from the directory derived at startup:
+
+```sql
+\set VERBOSITY sqlstate
+SET temp_directory = '/tmp/hyleon-example/tmpdir';
+SHOW temp_directory;
+SELECT name, setting, source FROM pg_catalog.pg_settings WHERE name = 'temp_directory';
+RESET temp_directory;
+SHOW temp_directory;
+```
+
+```text
+SET
+      temp_directory
+---------------------------
+ /tmp/hyleon-example/tmpdir
+(1 row)
+
+      name      |          setting          | source
+----------------+---------------------------+---------
+ temp_directory | /tmp/hyleon-example/tmpdir | default
+(1 row)
+
+RESET
+ temp_directory
+----------------
+ .tmp
+(1 row)
+```
+
+- `SET temp_directory` is a plain string assignment: it checks neither whether the directory exists nor whether it is writable, and creates nothing; a non-existent path still returns `SET`.
+- `pg_settings.source` stays `default`: a `SET` is a runtime override, not a configuration-file source; the column distinguishes "written by the configuration file" from "changed at runtime", not "local default".
+- The `.tmp` read after `RESET` is the setting layer's reset value, not a usable directory; production scripts should either `SET temp_directory` explicitly or write `engine.temp_directory` in the configuration file, never rely on what `RESET` leaves behind.
+- `temp_directory` must be an absolute path; a relative path in the configuration file fails startup validation (`engine.temp_directory` must be absolute), while a runtime `SET` performs no such check.
+
+## 3. Temporary space cap
+
+`max_temp_directory_size` caps the space the temporary directory may occupy. The default `90% of available disk space` is not a fixed byte count but is computed from the free space on the filesystem; an explicit value is parsed as a memory literal and displayed in real units:
+
+```sql
+\set VERBOSITY sqlstate
+SET max_temp_directory_size = '1GB';
+SHOW max_temp_directory_size;
+SET max_temp_directory_size = '5TB';
+SHOW max_temp_directory_size;
+RESET max_temp_directory_size;
+SHOW max_temp_directory_size;
+```
+
+```text
+SET
+ max_temp_directory_size
+-------------------------
+ 953.6 MiB
+(1 row)
+
+SET
+ max_temp_directory_size
+-------------------------
+ 4.5 TiB
+(1 row)
+
+RESET
+   max_temp_directory_size
+-----------------------------
+ 90% of available disk space
+(1 row)
+```
+
+- `1GB` displays as `953.6 MiB`: `G` is parsed as 1000³ and displayed on a 1024 scale, so estimate values in binary units; `5TB` similarly shows `4.5 TiB`.
+- `0` or a value that is not a valid memory literal returns `42601`; the previous value stays unchanged when a setting fails.
+- The cap is a setting value only: once reached, writes to temporary files fail, and which statement fails depends on the query's write path; plan capacity against both the cap and free disk space.
+- When the directory is short of space, raise the cap or clean the directory; do not set the cap to the whole disk on a shared machine, because a full disk affects every catalog.
+
+## 4. Temporary file encryption
+
+`temp_file_encryption` controls whether files written to the temporary directory are encrypted; the default is `false`. It is a runtime switch, needs no restart and does not touch existing files:
+
+```sql
+\set VERBOSITY sqlstate
+SET temp_file_encryption = true;
+SHOW temp_file_encryption;
+SET temp_file_encryption = false;
+SHOW temp_file_encryption;
+```
+
+```text
+SET
+ temp_file_encryption
+----------------------
+ t
+(1 row)
+
+SET
+ temp_file_encryption
+----------------------
+ f
+(1 row)
+```
+
+- Encryption applies to temporary files written afterwards; files already on disk are not rewritten.
+- Temporary files are cleaned up when a query ends and when the instance exits, but a crash can leave them behind; enable encryption on shared hosts when residual content is a concern.
+- The setting does not affect persistent data and is no substitute for storage permissions or read-only mount isolation.
+
+## 5. Memory limit and threads
+
+`max_memory` is the engine memory cap and `memory_limit` is its alias; both read and write the same setting. Lowering the cap changes `write_buffer_row_group_memory_limit` together with `SHOW max_memory`; `RESET` restores the value derived from machine capacity:
+
+```sql
+\set VERBOSITY sqlstate
+SET threads = 8;
+SHOW threads;
+SET max_memory = '4GB';
+SHOW max_memory;
+SHOW write_buffer_row_group_memory_limit;
+RESET max_memory;
+RESET threads;
+SHOW max_memory;
+SHOW threads;
+```
+
+```text
+SET
+ threads
+---------
+       8
+(1 row)
+
+SET
+ max_memory
+------------
+ 3.7 GiB
+(1 row)
+
+ write_buffer_row_group_memory_limit
+-------------------------------------
+ 84.7 MiB
+(1 row)
+
+RESET
+RESET
+ max_memory
+------------
+ 38.3 GiB
+(1 row)
+
+ threads
+---------
+      24
+(1 row)
+```
+
+- `max_memory` and `memory_limit` are two names for one setting: after `SET max_memory`, `SHOW memory_limit` returns the same value.
+- `write_buffer_row_group_memory_limit` is derived as `20% × max_memory ÷ threads`: at `4GB` with 24 threads it is `30.5 MiB`, and lowering threads to 8 raises it to `84.7 MiB`; changing either input recalculates it immediately.
+- `SET threads` accepts a positive integer; a non-integer form returns `42601` and a non-numeric string returns `22P02` (see section 9); the instance measured accepts values above 4096, so pick by physical thread count.
+- After setting a cap, look at `write_buffer_row_group_memory_limit` and `operator_memory_limit` before scheduling large aggregations, large sorts and writes; a cap that is too small fails at execution time, not at `SET`.
+
+Reading `max_memory` together with its alias returns the same value in both columns:
+
+```sql
+\set VERBOSITY sqlstate
+SET max_memory = '128MB';
+SHOW max_memory;
+SHOW memory_limit;
+RESET max_memory;
+SET max_memory = '1TB';
+SHOW max_memory;
+RESET max_memory;
+```
+
+```text
+SET
+ max_memory
+------------
+ 122.0 MiB
+(1 row)
+
+ memory_limit
+--------------
+ 122.0 MiB
+(1 row)
+
+RESET
+SET
+ max_memory
+------------
+ 931.3 GiB
+(1 row)
+
+RESET
+```
+
+- `128MB` displays as `122.0 MiB` and `1TB` as `931.3 GiB`: both are 1000-based parsing on a 1024-based display.
+- Error codes for invalid values: a value that is not a memory literal returns `42601`, and a value that parses but is too small to apply returns `53200` (see section 9).
+- Setting the cap above the machine's actual memory does not fail early; the operating system and the engine handle physical memory exhaustion at runtime, so keep monitoring host memory separately.
+
+## 6. Write buffers and row groups
+
+When writing data, the server buffers rows in memory until they form a row group and then writes it out: `write_buffer_row_group_memory_limit` is the byte cap and `write_buffer_row_group_count` is the row-group cap, and whichever is reached first triggers a flush. Both are derived from `max_memory` and `threads`, not independent configuration options:
+
+```sql
+\set VERBOSITY sqlstate
+SET max_memory = '4GB';
+SHOW write_buffer_row_group_memory_limit;
+SHOW write_buffer_row_group_count;
+SET threads = 8;
+SHOW write_buffer_row_group_memory_limit;
+RESET threads;
+RESET max_memory;
+SHOW write_buffer_row_group_memory_limit;
+```
+
+```text
+SET
+ write_buffer_row_group_memory_limit
+-------------------------------------
+ 30.5 MiB
+(1 row)
+
+ write_buffer_row_group_count
+------------------------------
+                            5
+(1 row)
+
+SET
+ write_buffer_row_group_memory_limit
+-------------------------------------
+ 84.7 MiB
+(1 row)
+
+RESET
+RESET
+ write_buffer_row_group_memory_limit
+-------------------------------------
+ 314.5 MiB
+(1 row)
+```
+
+- Row-group buffering appears only on the write path (loads, table rebuilds, partition appends); read queries do not change these two values; the read-side memory boundaries are `max_streaming_buffer_size` and `operator_memory_limit`.
+- Raising `threads` reduces the row-group buffer each thread gets; for bulk writes check both the row-group count and the per-row-group cap so groups do not become too small.
+- `write_buffer_row_group_memory_limit` and `write_buffer_row_group_count` are session settings: `SET` affects the current connection only and is not shared across connections.
+
+## 7. Scope and rollback
+
+A global `SET` inside an explicit transaction is not undone by `ROLLBACK` — this is what the instance measures — and a session setting behaves the same way:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET temp_file_encryption = true;
+SHOW temp_file_encryption;
+ROLLBACK;
+SHOW temp_file_encryption;
+SET temp_file_encryption = false;
+```
+
+```text
+BEGIN
+SET
+ temp_file_encryption
+----------------------
+ t
+(1 row)
+
+ROLLBACK
+ temp_file_encryption
+----------------------
+ t
+(1 row)
+
+SET
+```
+
+- Transaction rollback does not revert a `SET`; to restore a value, `SET` it back or `RESET` after `ROLLBACK`.
+- A global `SET` applies to connections opened afterwards; it affects the running process only and is never written back to the configuration file; a restart returns to the value derived from the file.
+
+`max_streaming_buffer_size` is a session setting: changing it inside a transaction and rolling back keeps the new value; the alias `streaming_buffer_size` is synonymous; `RESET` returns to the default:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET max_streaming_buffer_size = '1MiB';
+SHOW max_streaming_buffer_size;
+ROLLBACK;
+SHOW max_streaming_buffer_size;
+SET streaming_buffer_size = '2MiB';
+SHOW max_streaming_buffer_size;
+RESET streaming_buffer_size;
+SHOW max_streaming_buffer_size;
+```
+
+```text
+BEGIN
+SET
+ max_streaming_buffer_size
+---------------------------
+ 1.0 MiB
+(1 row)
+
+ROLLBACK
+ max_streaming_buffer_size
+---------------------------
+ 1.0 MiB
+(1 row)
+
+SET
+ max_streaming_buffer_size
+---------------------------
+ 2.0 MiB
+(1 row)
+
+RESET
+ max_streaming_buffer_size
+---------------------------
+ 10.0 MiB
+(1 row)
+```
+
+- `streaming_buffer_size` is an alias of `max_streaming_buffer_size`; both names write the same value.
+- The streaming buffer bounds how many bytes of a single query's result the server keeps buffered; once exceeded, the server waits for the client to fetch rather than keeping the whole result in memory.
+- An empty `operator_memory_limit` means no separate cap; to cap per-connection sort and hash memory, explicitly `SET operator_memory_limit = '256MB'`, using a value the current instance accepts.
+
+## 8. External file cache and the temporary directory
+
+When reading remote files, the server caches fetched blocks in memory; `enable_external_file_cache` controls caching and `external_file_cache_spill` controls whether evicted blocks go to the temporary directory. Cache is on and spill is off by default; turning caching off leaves the same query result:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW enable_external_file_cache;
+SHOW external_file_cache_spill;
+SHOW external_file_cache_local_max_block_size;
+SELECT id, kind FROM read_csv('/tmp/hyleon-example/tmpdir/events.csv') ORDER BY id;
+SET enable_external_file_cache = false;
+SELECT id, kind FROM read_csv('/tmp/hyleon-example/tmpdir/events.csv') ORDER BY id;
+RESET enable_external_file_cache;
+```
+
+```text
+ enable_external_file_cache
+----------------------------
+ t
+(1 row)
+
+ external_file_cache_spill
+---------------------------
+ f
+(1 row)
+
+ external_file_cache_local_max_block_size
+------------------------------------------
+                                    16384
+(1 row)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+SET
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+RESET
+```
+
+- The query above reads a local file; `cache_local_files` defaults to `false`, so local files are not cached by default and the `enable_external_file_cache` switch makes no visible difference here — both outputs are the same.
+- Remote files (object storage, HTTP) are always cached; with `external_file_cache_spill = true`, evicted blocks are written to `temp_directory` instead of being dropped, and the next read prefers the temporary directory.
+- When `temp_directory` is not writable or its space cap is full, spilling to it fails; confirm the directory and `max_temp_directory_size` before turning on `external_file_cache_spill`.
+- Block size and cache validation mode settings are listed in the `external_file_cache_*` rows of the [configuration index](/en/appendixes/config-index/); local and remote block caps differ by default.
+
+## 9. Error branches and SQLSTATE
+
+| Scenario | Measured SQLSTATE | Notes |
+| --- | --- | --- |
+| `max_memory` is not a memory literal (such as `abc`) | `42601` | parse failure; value unchanged |
+| `max_memory` parses but is too small to apply (such as `10B`) | `53200` | memory cap cannot be applied; value unchanged |
+| `max_temp_directory_size` is not a valid memory literal or is `0` | `42601` | parse failure; value unchanged |
+| `threads` is `0` or not an integer | `42601` | parse failure; value unchanged |
+| `threads` is a non-numeric string (such as `four`) | `22P02` | type conversion failure; value unchanged |
+| `SET` of an unknown setting name | `42704` | same as `current_setting()` |
+| `SHOW` of an unknown setting name | `42P01` | resolved as an object name |
+| Execution exceeding `max_execution_time` | `57014` | query cancelled; `max_execution_time` is in milliseconds, `0` means no limit |
+| Not enough memory for the current operation | `53200` | shrink the batch, reduce concurrency or raise `max_memory` |
+
+Invalid literals, unappliable caps and invalid thread counts all return an error and leave the previous value unchanged: a `max_memory` that is not a memory literal returns `42601`, and a value that parses but is too small to apply returns `53200`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+SET max_memory = 'abc';
+```
+
+```text
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 53200
+SET max_memory = '10B';
+```
+
+```text
+ERROR:  53200
+```
+
+```sql
+\set VERBOSITY sqlstate
+SHOW max_memory;
+```
+
+```text
+ max_memory
+------------
+ 38.3 GiB
+(1 row)
+```
+
+`threads` of `0` returns `42601`, a non-numeric string returns `22P02`, and `max_temp_directory_size` of `0` returns `42601`; none of them changes the previous value:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+SET threads = 0;
+```
+
+```text
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET threads = 'four';
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+SET max_temp_directory_size = '0';
+```
+
+```text
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+SHOW threads;
+SHOW max_temp_directory_size;
+```
+
+```text
+ threads
+---------
+      24
+(1 row)
+
+   max_temp_directory_size
+-----------------------------
+ 90% of available disk space
+(1 row)
+```
+- Similar invalid inputs return different codes: `abc` is a parse-level `42601`, while `four` is a type-conversion `22P02`; scripts that branch on SQLSTATE must cover both.
+- The previous value is unchanged after every failing statement; never design retry logic around "the value may have changed after a failed setting".
+- `max_execution_time` is a session setting: `1000` means one second and `0` means no limit; a timeout ends the query with `57014`, see [error codes](/en/appendixes/errors/).
+
+When `max_execution_time` is in effect, a long query is cancelled and returns `57014`; the default `0` imposes no limit:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW max_execution_time;
+SET max_execution_time = 1000;
+SHOW max_execution_time;
+SET max_execution_time = 0;
+SHOW max_execution_time;
+```
+
+```text
+ max_execution_time
+--------------------
+                  0
+(1 row)
+
+SET
+ max_execution_time
+--------------------
+               1000
+(1 row)
+
+SET
+ max_execution_time
+--------------------
+                  0
+(1 row)
+```
+
+- `max_execution_time` covers query execution time only, not queueing or waiting on the client; set it per session for business queries that need a timeout, not globally.
+- A timeout returns `57014`, the same SQLSTATE as a client cancel; confirm the query is idempotent before retrying.
+
+## 10. Limits
+
+| Limit | Measured behaviour | Alternative |
+| --- | --- | --- |
+| `temp_directory` performs no existence or writability check | any string returns `SET`; failure appears when a temporary file is written | pick an existing writable absolute path and pin it in the configuration file |
+| `RESET temp_directory` reads `.tmp` | not a usable directory | `SET` explicitly or use the configuration file; do not rely on `RESET` |
+| Transaction rollback does not undo `SET` | global and session settings keep the new value | `SET` back or `RESET` after `ROLLBACK` |
+| `max_memory` cap is not validated up front | an over-large value fails at runtime | estimate from host memory and concurrent connections |
+| Memory units parse as 1000-based and display on 1024-based | `1GB` shows `953.6 MiB` | write binary units to avoid misreading |
+| `operator_memory_limit` is empty by default | no separate cap on per-connection intermediates | set it explicitly when needed |
+| External file cache block size differs for local and remote | local defaults to 16384 bytes, remote to 2097152 bytes | tune by deployment network and file size |
+| `external_file_cache_spill` depends on the temporary directory | spill fails when the directory is not writable | confirm `temp_directory` and the space cap first |
+| `SET threads` above 4096 | the instance measured `SET` and accepted the value | pick by physical core count; do not exceed actual threads |
+| Engine memory cap is not a hard isolation | does not stop other processes from using host memory | set cgroups and monitoring at the host level |
+
+- Memory and temporary directory settings affect runtime behaviour only and do not change persistent data; record current values before a change to compare afterwards.
+- `max_memory` is the engine memory cap, not a per-connection cap; with many concurrent connections, the memory one connection can use depends on how many queries run at once and on the workload.
+- Keeping the temporary directory on a local disk separate from the data directory on shared storage is safer; set the space cap against free local disk space.
+- Temporary files are cleaned up when a query ends and when the instance exits; a crash leaves files that the next startup removes — do not delete the temporary directory of a running instance by hand.
+
+## 11. Verification and cleanup
+
+Confirm the settings are back at their defaults and clean up the example files and the example database:
+
+```sql
+\set VERBOSITY sqlstate
+RESET temp_directory;
+SHOW temp_directory;
+SHOW max_memory;
+SHOW threads;
+SHOW max_streaming_buffer_size;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+RESET
+ temp_directory
+----------------
+ .tmp
+(1 row)
+
+ max_memory
+------------
+ 38.3 GiB
+(1 row)
+
+ threads
+---------
+      24
+(1 row)
+
+ max_streaming_buffer_size
+---------------------------
+ 10.0 MiB
+(1 row)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- The example directories `/tmp/hyleon-example/tmpdir` and `/tmp/hyleon-example/analytics` live on the server filesystem and can be removed after the instance exits.
+- When `SHOW DATABASES` lists only `hyleon`, `hyleon_ro` and `system`, the example database is gone; never drop the default catalog.
+- After verification, `RESET` session settings and set global settings back to the deployment values; values that must persist belong in the configuration file followed by a restart.
+
+## Related
+
+- [SQL settings complete guide](/en/sql-language/guides/sql-settings/)
+- [Server configuration and startup validation guide](/en/sql-language/guides/server-configuration/)
+- [Dataset write and scan tuning settings guide](/en/sql-language/guides/dataset-tuning-settings/)
+- [Query files directly guide](/en/sql-language/guides/query-files-directly/)
+- [Data maintenance complete guide](/en/sql-language/guides/data-maintenance/)
+- [Configuration reference](/en/administration/configuration/)
+- [Configuration index](/en/appendixes/config-index/)
+- [Error codes](/en/appendixes/errors/)
+- [Table functions](/en/sql-language/functions-and-operators/table-functions/)
+- [SQL language guides](/en/sql-language/guides/)

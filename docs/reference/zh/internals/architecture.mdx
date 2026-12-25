@@ -1,0 +1,586 @@
+---
+title: 架构总览
+description: Hyleon 的组件分工、请求路径、部署方式与扩展点。
+sidebar:
+  order: 2
+---
+
+Hyleon 是面向多模态数据的分析型 PostgreSQL 服务。客户端用标准 PostgreSQL 驱动连接并发送 SQL，服务在同一个查询里完成对象解析、数据读取、向量检索与模型调用。本页给出组件分工、请求路径、部署与容量边界；其余页面展开各部分的对外行为。
+
+## 组件分工
+
+| 组件 | 职责 | 边界 |
+| --- | --- | --- |
+| SQL 接入与会话 | 连接、认证、会话状态、事务、COPY 传输与错误返回 | 不解析 SQL 语义 |
+| 服务控制与配置 | 启动、监听、配置校验与优雅退出 | 不处理查询 |
+| 语句处理 | 解析、改写与绑定，把语句交给执行 | 不处理存储与生命周期状态 |
+| 执行层 | 计划、算子与并行，下推过滤与投影 | 不决定对象是否存在 |
+| 元数据存储 | 对象身份、位置、生命周期状态、索引与统计信息 | 不存表数据 |
+| 数据集存储 | 数据文件的读写、索引、压缩与回收 | 不管理元数据存储记录 |
+| 多模态能力 | SQL 可调用的图像、视频、感知、质量与模型函数 | 不做接入与对象管理 |
+| 用户函数 | C 函数库的声明、加载与调用 | 不提供内置业务函数 |
+
+组件之间只通过接口协作：接入层不直接读数据，存储层不拼 SQL，元数据存储记录是两者共同的事实来源。
+
+请求路径：
+
+1. 客户端建立连接并完成认证，进入会话。
+2. 服务识别语句类型：Hyleon 扩展语句由 Hyleon 处理，标准 SQL 按标准语义执行。
+3. 部分语句在计划阶段改写为 system catalog 查询，例如列表类快捷语句。
+4. 元数据存储记录解析对象身份与存储位置，决定读写哪个数据集。
+5. 数据读取按需扫描列与行组，过滤与投影尽量在读取阶段完成；模型调用与检索留在同一个查询里。
+6. 结果行、命令标签或错误经连接返回，错误带 SQLSTATE。
+
+| 阶段 | 主责组件 | 观察点 |
+| --- | --- | --- |
+| 建连 | 接入层 | 认证、会话参数、连接上限 |
+| 解析与绑定 | 语句处理 | 对象解析、类型确定、错误码 |
+| 计划 | 执行层 | 访问路径、连接顺序、下推 |
+| 读取 | 数据存储 | 扫描行数、读取字节、删除标记 |
+| 提交 | 元数据存储记录 + 数据存储 | 数据版本与元数据存储记录的更新顺序 |
+| 返回 | 接入层 | 行、命令标签与错误 |
+
+任一时序阶段出问题，按该阶段的主责组件查对应页面，不要跨层猜。
+
+## 示例：一条请求的实际输出
+
+按请求路径走一遍：准备示例 catalog、建表、写入、查询，再从 system catalog 确认对象状态。输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE IF NOT EXISTS public.events (
+  id BIGINT,
+  kind VARCHAR,
+  event_date DATE
+);
+INSERT INTO public.events VALUES
+  (1, 'login', DATE '2026-01-01'),
+  (2, 'logout', DATE '2026-01-02');
+SELECT id, kind FROM public.events ORDER BY id;
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ table       | public      | events      | live
+(1 row)
+```
+
+## 按阶段观察（实测）
+
+请求路径里的六个阶段都能从客户端观察：下面用同一套 `analytics` 库与 `public.events` 表，按阶段依次执行，每段只看该阶段能观察到的输出。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误段用 `\set VERBOSITY sqlstate` 只打印 SQLSTATE。本节对象自己创建，可以从头重跑。
+
+**1. 建连与会话**
+
+会话建立后，参数状态带回部署的 `server_version` 与时区；`USE` 切换会话默认 catalog，`search_path`、`current_database()` 与 `current_schema()` 反映当前的名称解析位置。先 `USE hyleon` 离开示例库再重建一个干净的 `analytics` 库（会话不能删除自己所在的 catalog），随后切进新库并核对会话状态：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SHOW server_version;
+SHOW timezone;
+SHOW search_path;
+SELECT current_database() AS db, current_schema() AS schema;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+    db     | schema
+-----------+--------
+ analytics | public
+(1 row)
+```
+
+- `server_version` 是部署参数，默认 `16.0`，可由部署配置覆盖；时区默认 `UTC`。
+- `DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 返回 `ok` 结果集（`(0 rows)`）；两次 `USE` 各返回命令标签 `SET`，`SHOW` 只返回结果表。
+- `USE hyleon` 之后再删 `analytics`；会话所在的 catalog 默认库不能删，会返回 `42804`。
+- `search_path` 是 `<catalog>.<schema>` 的形式，`USE` 之后指向会话自己的 catalog。
+
+**2. 对象解析**
+
+建表、写入后再看两类 catalog 输出：`DESCRIBE` 读出列名与列类型；`pg_relations` 给出对象类型、所属 schema 与 `live` 状态。后面各阶段用的 `public.events` 就是这一块建出的对象：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES
+  (1, 'login', DATE '2026-01-01'),
+  (2, 'logout', DATE '2026-01-02'),
+  (3, 'login', DATE '2026-01-03');
+DESCRIBE public.events;
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ event_date  | DATE        | YES  |     |         |
+(3 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | public      | public      | live
+ table       | public      | events      | live
+(2 rows)
+```
+
+- `CREATE TABLE` 与 `INSERT 0 3` 是命令标签；`INSERT` 之前还会返回一张 `Count` 结果表。
+- `DESCRIBE` 的 `column_type` 是类型名，`null` 为 `YES` 表示列允许空值；`pg_relations` 每个对象一行。
+- 对象身份、位置与状态只记在元数据存储记录里，表数据在数据集；这条分工决定了后面各阶段的观察入口。
+
+**3. 解析与绑定阶段的错误**
+
+同一条写错的查询在不同阶段报不同的 SQLSTATE：语法错误在解析阶段，表名、列名与函数名在绑定阶段。四条错误语句连续执行，每条只看自己的 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT * FORM public.events;
+-- ERROR: 42P01
+SELECT * FROM public.missing_events;
+-- ERROR: 42703
+SELECT missing_col FROM public.events;
+-- ERROR: 42883
+SELECT missing_fn(1);
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42P01
+ERROR:  42703
+ERROR:  42883
+```
+
+- `42601` 是语法错误，语句还没进入对象解析；`42P01`、`42703` 与 `42883` 分别表示表、列与函数不存在。
+- 客户端按 SQLSTATE 定位阶段：`42` 类里指向对象名的错误先在 `pg_relations` 查对象状态与名称拼写，不要跨层猜。
+- 错误之后同一会话仍可继续执行，失败的语句不会改动对象状态。
+
+**4. 提交阶段：对象状态**
+
+`DROP TABLE` 只把对象状态改成 `dropped`，`RESTORE TABLE` 改回 `live`；两者都只改元数据存储行，不复制数据。删表后立刻查 `pg_relations`，再恢复并核对行数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+RESTORE TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+DROP TABLE
+ object_type | object_name |  state
+-------------+-------------+---------
+ table       | events      | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ table       | events      | live
+(1 row)
+
+ rows
+------
+    3
+(1 row)
+```
+
+- `DROP TABLE` 之后状态是 `dropped`，`RESTORE TABLE` 返回 `ok` 结果集并把状态改回 `live`；数据版本没有丢，`count(*)` 仍是 3。
+- `dropped` 的 tombstone 仍占着名字，普通 `CREATE TABLE` 撞上同名 tombstone 报 `42P07`；彻底解决要 `PURGE` 或先 `RESTORE`，见[存储与生命周期](/tutorial/lifecycle/)。
+- 生命周期语句不进显式事务：在 `BEGIN` 里执行 `DROP`/`RESTORE`/`PURGE` 会返回 `0A000`。
+
+**5. 提交阶段：数据版本与可见性**
+
+DML 在提交时产生新的数据版本。显式事务在第一条语句执行时取一个固定快照，事务内的查询读这个快照里的已提交版本加上本事务自己的修改：事务内写入的行在 `COMMIT` 之前对其他会话不可见，写它的本会话在事务内就已经能读到，提交后对其他会话可见；`ROLLBACK` 之后不留下行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (4, 'signup', DATE '2026-01-04');
+SELECT count(*) AS in_tx FROM public.events;
+COMMIT;
+SELECT count(*) AS after_commit FROM public.events;
+BEGIN;
+INSERT INTO public.events VALUES (5, 'signup', DATE '2026-01-05');
+ROLLBACK;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ in_tx
+-------
+     4
+(1 row)
+
+COMMIT
+ after_commit
+--------------
+            4
+(1 row)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+  3 | login
+  4 | signup
+(4 rows)
+```
+
+- `INSERT` 的 `Count` 结果表给出本语句影响的行数，值来自写入路径；查询是否看到新行取决于提交。
+- `in_tx` 是 4（写它的会话在事务内就读到刚写的行），`after_commit` 也是 4；`ROLLBACK` 的写入不留痕迹，行数回到 4。
+- 其他会话只能看到已提交版本；一个事务写过的多张表一起提交或一起回滚，详见[事务与写入语义](/sql-language/guides/transactions/)。
+
+**6. 只读边界与失败事务**
+
+只读 catalog 的写入在语句进入执行前被拒绝（`25006`）；接着在显式事务里执行数据库级 DDL，被拒绝（`0A000`）并让事务进入失败状态，后续语句返回 `25P02`，直到 `ROLLBACK`。表、schema、索引与列 DDL 则随事务提交或回滚：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.public.events (id BIGINT);
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE tx_events_db LOCATION '/tmp/hyleon-example/tx_events_db';
+-- ERROR: 25P02
+SELECT 1 AS after_ddl;
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+ERROR:  25006
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+ rows
+------
+    4
+(1 row)
+```
+
+- `CREATE TABLE hyleon_ro.public.events` 返回 `25006`：只读 catalog 拒写，切到可写 catalog 才能写。
+- `CREATE DATABASE tx_events_db` 在显式事务里返回 `0A000`；事务进入失败状态后，`SELECT 1` 也返回 `25P02`，不是它自己的错误。
+- `ROLLBACK` 之后会话恢复可用；回滚没有改变已提交的 `public.events` 行数。
+
+## 状态归属
+
+- `hyleon-server` 是单进程服务，监听 PostgreSQL 端口，连接与会话都在进程内；同一个进程可挂载多个 catalog：本实例管理的 catalog 以及指向其他位置的只读 catalog。
+- 嵌入式用法在进程内加载同一套运行时，不需要网络，也不需要先起服务端；发布制品、校验和回滚方式见[版本与发布说明](/appendixes/release-notes/)。
+
+| 形态 | 容量关注点 | 说明 |
+| --- | --- | --- |
+| 单机本地 | 本地磁盘与内存 | 元数据与数据同机，备份要一起做 |
+| 共享元数据存储 | 元数据数据库连接与容量 | 并发 DDL 冲突按 `40001` 重试 |
+| 只读共享 | 副本容量与查询并发 | 写路径被拒绝（`25006`），容量按读估算 |
+| 远端数据集服务 | 服务端能力与网络 | 服务不可达时降级只读 |
+| 目录挂载 | 目录规模与文件布局 | 没有元数据存储行，对象操作受限 |
+
+| 数据 | 存放位置 |
+| --- | --- |
+| 对象身份、位置、生命周期状态、索引与统计信息 | 元数据存储记录 |
+| 表数据与索引文件 | 数据集存储 |
+| 会话设置与临时文件 | 服务进程 |
+
+表数据始终在数据集里，元数据存储记录只记录“这张表在哪里”。移动对象位置（`SET SCHEMA`、`SET LOCATION`）只改元数据存储行，不会复制数据，物理清理必须显式执行。
+
+| 状态 | 存在哪里 | 变更方式 |
+| --- | --- | --- |
+| 对象身份、位置与生命周期 | 元数据存储记录 | DDL 写元数据存储行，状态在 live/dropped/purged 之间转换 |
+| 数据版本、文件与索引 | 数据集前缀 | 写版本语句提交新版本；维护语句整理与回收 |
+| 统计摘要 | 元数据存储行 | `ANALYZE TABLE` 写当前版本的一行摘要 |
+| 事务与会话参数 | 会话 | `BEGIN`/`COMMIT`/`ROLLBACK` 与 `SET` 改变会话状态 |
+| 空间数字 | 查询时计算 | 空间函数从数据集元信息计算，不落库 |
+
+状态归属决定排障入口：对象问题查 system catalog 与元数据存储，数据与空间问题查数据集前缀与空间函数，会话问题看事务状态与参数。
+
+## 容量规划
+
+| 需求 | 扩展点 | 说明 |
+| --- | --- | --- |
+| 加一条语句 | SQL 语句处理 | 作为 SQL 的一部分提供，客户端无需新协议 |
+| 加一个函数 | 用户函数 | C 函数库声明后当普通函数调用 |
+| 加一类数据读取 | 数据存储 | 新位置或新格式需要接入读取路径 |
+| 加一种多模态计算 | 多模态能力 | 图像、视频与模型函数随查询执行 |
+| 换元数据后端 | 元数据存储记录 | 共享部署改数据库后端；单机保持本地 |
+
+| 运维动作 | 对应机制 | 涉及组件与风险 |
+| --- | --- | --- |
+| 健康检查与对象状态 | system catalog 与空间函数 | 接入层与会话；探针与对象状态 |
+| 备份与恢复 | 元数据存储数据与数据集前缀分别备份，恢复后按状态校验 | 元数据存储记录 + 数据存储；路径与一致性 |
+| 维护窗口 | 维护语句由外部调度执行，没有后台任务 | 数据存储；保留集合与回收 |
+| 改配置重启 | 服务控制与配置 | 重启窗口与配置校验失败 |
+| 加只读 catalog | 元数据存储记录 | 位置与权限错误 |
+| 扩容存储 | 数据存储 | 路径迁移与备份一致性 |
+| 调整连接池 | 接入层与会话 | 连接数上限与排队 |
+| 升级与回退 | 不可变制品提升与回退，升级后重跑健康检查 | 全组件；兼容性与回退目标 |
+
+| 资源 | 配置键 | 规划要点 |
+| --- | --- | --- |
+| CPU 并行 | `threads`、`async_threads` | 查询并发与单查询并行共享核数；按峰值并发估算 |
+| 内存 | `memory_limit` | 排序、哈希与聚合的内存上限；并发高时留余量 |
+| 临时空间 | `temp_directory`、`max_temp_directory_size` | 溢写目录与上限；写满会导致查询失败 |
+| 连接数 | `max_connections` | 连接池总和低于上限，并留运维余量 |
+| 存储 | 数据库位置与数据集前缀 | 容量、增长速率与保留策略一起估算 |
+| 元数据 | metadata 后端与路径 | 共享部署用数据库后端，注意连接与备份 |
+
+估算顺序：先按并发与单查询资源算出峰值需求，再与部署上限取小，最后留出运维余量；上线前按资源逐项确认并在真实数据量上验证：
+
+| 检查项 | 检查 | 不通过时 |
+| --- | --- | --- |
+| 配置来源 | 最小配置可用，敏感值来自部署注入 | 补齐部署配置 |
+| 连接上限 | 池总和低于 `max_connections` | 缩小池或扩容 |
+| CPU | 峰值并发 × 单查询并行 ≤ 核数余量 | 降并发或加机器 |
+| 内存与线程 | 排序与哈希峰值在 `memory_limit` 内，`threads` 按峰值估算 | 降并发、加内存或调线程 |
+| 临时空间 | 目录存在、容量足够、路径绝对 | 扩容量或改查询 |
+| 数据库位置 | 可写、容量与保留策略匹配 | 调整位置或保留 |
+| 元数据后端 | 单机用本地文件，共享用数据库并验证连接 | 检查数据库后端 |
+| 只读副本 | 只读登记完成，写路径不指向副本 | 重新登记并核对写路径 |
+| 探针 | 启动与就绪探针通过 | 修配置或网络策略 |
+| 备份 | 元数据存储与数据集都有备份与演练 | 补备份并演练 |
+| 监控 | 错误率、延迟、空间与连接可观察 | 补指标与告警 |
+
+容量问答：加机器还是加内存看瓶颈是并行不足还是溢写（溢写优先加内存或改查询）；临时空间按最大排序与哈希溢写量估算并留余量；连接数受 `max_connections` 与内存限制；只读副本容量按副本规格与查询复杂度估算，不按主库容量套；存储增长按写入量 × 保留版本数 + 索引与临时文件估算。
+
+扩容与缩容顺序：先定位瓶颈资源（连接、CPU、内存、临时空间或存储），只动瓶颈对应的配置或机器，不同时改多个变量；扩容后复测同一查询集；缩容前确认水位与排队，避免削掉余量；记录每次变更的配置、数据量与观测结果。
+
+## 故障域
+
+| 故障 | 影响的组件 | 先看 |
+| --- | --- | --- |
+| 连接被拒 | 接入层与会话 | 探针、认证配置、网络策略 |
+| 查询报对象错误 | 元数据存储记录 | system catalog 与对象状态 |
+| 查询慢 | 执行层与数据读取 | 计划、统计与下推 |
+| 写入失败 | 数据存储 | 位置权限、容量与约束 |
+| 空间不回收 | 数据存储与维护 | 保留集合与回收语句 |
+| 扩展调用失败 | 多模态与用户函数 | 函数库路径、签名与调用参数 |
+
+故障域帮助判断“先修哪一层”：接入层问题换配置，对象状态问题换元数据存储记录，执行问题看计划，存储问题看容量与权限。架构页只描述边界与分工，具体行为以各章页面为准；容量数字以实测为准，不要照抄示例。
+
+## 部署形态
+
+| 形态 | 元数据与数据 | 容量关注 | 备份方式 |
+| --- | --- | --- | --- |
+| 单机本地 | 元数据与数据同机 | 本地磁盘、内存与临时目录 | 元数据与数据集一起备份 |
+| 共享元数据存储 | 元数据数据库与远端数据集 | 元数据连接数、并发 DDL 与容量 | 元数据数据库与数据集分别备份 |
+| 只读共享 | 只读副本与远端数据集 | 读并发、网络与缓存 | 源端备份，副本无需单独写备份 |
+| 远端数据集服务 | 服务端与网络 | 服务端能力、延迟与网络 | 远端备份策略 |
+| 目录挂载 | 目录与文件布局 | 目录规模与文件布局 | 随目录所在存储备份 |
+
+- 元数据与数据分开管理：移动对象位置不会复制数据，清理数据集前先确认元数据状态。
+- 只读实例拒绝写入、DDL 与维护，返回 25006；容量按读请求估算。
+- 远端服务不可达时按部署策略降级；记录端点、耗时与 SQLSTATE。
+
+## 请求链路观察
+
+| 阶段 | 观察方式 | 常见异常 |
+| --- | --- | --- |
+| 建连 | 客户端错误、会话参数 | 认证失败、库不存在、网络超时 |
+| 解析与绑定 | SQLSTATE、语句与对象名 | 42601、42P01、42703、42883 |
+| 计划 | EXPLAIN、估算行数 | 统计过期、谓词未下推 |
+| 读取 | EXPLAIN ANALYZE、扫描行数 | 扫描过大、过滤未生效 |
+| 提交 | 对象状态、数据版本 | 并发冲突、只读拒绝 |
+| 返回 | 行、命令标签、错误 | 取消、协议错误、编码问题 |
+
+- 按阶段定位主责组件，不跨层猜测。
+- 记录 SQLSTATE、对象、数据版本与时间。
+- 一次只改一个变量并复测。
+
+## 容量估算模板
+
+| 项目 | 估算方式 | 记录 |
+| --- | --- | --- |
+| 连接数 | 各应用池上限之和 + 运维余量 | 与 max_connections 对比 |
+| 内存 | 并发查询数 × 单查询内存上限 | 峰值与余量 |
+| 临时空间 | 排序、哈希与聚合溢出量 | 临时目录余量 |
+| 数据容量 | 当前版本引用 + 旧版本保留 + 索引 | 三个空间口径 |
+| 网络 | 扫描字节与结果传输量 | 远端延迟与带宽 |
+| 维护窗口 | 压实、回收、索引维护与统计耗时 | 窗口长度与重叠关系 |
+| 备份 | 全量大小 × 保留份数 + 增量 | 存储余量 |
+
+- 容量按峰值估算，并留出维护与故障恢复余量。
+- 元数据与数据分开估算。
+- 每次变更后更新容量基线。
+
+## 故障排查
+
+| 故障 | 影响范围 | 判断 | 处理 |
+| --- | --- | --- | --- |
+| 服务进程退出 | 本实例全部会话 | 探针失败、日志中断 | 重启并检查启动日志与存储 |
+| 元数据存储不可用 | 对象解析与 DDL | 连接元数据失败 | 恢复元数据服务并核对状态 |
+| 数据集存储不可用 | 读取与写入 | 58030、58P01 | 恢复存储或凭据 |
+| 只读副本故障 | 只读请求 | 连接失败或 25006 异常 | 切换只读入口 |
+| 网络分区 | 远端数据与客户端 | 超时与连接断开 | 检查网络与端点 |
+| 临时空间耗尽 | 聚合与排序 | 写入临时目录失败 | 清理或扩容临时目录 |
+| 连接打满 | 新连接 | 53300 | 缩小池、释放空闲连接或扩容 |
+
+- 故障处理前先判断是实例、元数据、数据集还是网络问题。
+- 只读故障与可写故障分开处理。
+- 记录故障时间线、影响面与恢复动作。
+
+## 变更影响面
+
+| 变更 | 影响 | 验证 |
+| --- | --- | --- |
+| 修改部署配置 | 启动、认证、连接 | 重启后核对配置与会话 |
+| 修改数据库位置 | 对象解析与读写 | 查 pg_relations 与位置 |
+| 修改表结构 | 客户端类型与查询 | 重读 system catalog 并重跑查询 |
+| 新增索引 | 计划与写入成本 | 查 SHOW INDEXES 与 EXPLAIN |
+| 修改保留策略 | 旧版本可见性与空间 | 核对三个空间口径 |
+| 升级服务端 | 协议、行为与制品 | 按升级清单验证 |
+| 变更扩展与函数库 | 函数可用性 | 调用测试与版本核对 |
+
+## 检查清单
+
+- 已确认部署形态、元数据与数据位置。
+- 已确认连接数、内存、临时空间与容量余量。
+- 已核对对象状态与数据版本。
+- 已按请求阶段定位问题组件。
+- 已记录 SQLSTATE、对象与时间。
+- 已验证故障域与恢复动作。
+- 已更新容量基线与运维记录。
+- 相关链接与页面分工一致。
+
+
+## 架构检查
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 组件边界 | 各组件职责与边界清晰 |
+| 状态归属 | 元数据、数据与会话分开 |
+| 请求阶段 | 能按阶段定位主责组件 |
+| 部署形态 | 容量与备份方式匹配 |
+| 容量基线 | 连接、内存、临时空间与数据有记录 |
+| 故障域 | 能区分实例、元数据、数据集与网络 |
+| 变更影响 | 变更后验证对象与查询 |
+| 观测入口 | 知道用 EXPLAIN、system catalog 与日志 |
+
+## 运行记录
+
+| 字段 | 内容 |
+| --- | --- |
+| 时间与版本 | 发生时间与服务端版本 |
+| 部署形态 | 元数据与数据位置 |
+| 阶段 | 请求阶段与主责组件 |
+| 状态 | 对象状态与数据版本 |
+| 容量 | 连接、内存与空间口径 |
+| 异常 | SQLSTATE 与处理动作 |
+| 结论 | 修复与复测结果 |
+
+- 记录保留版本、对象与复现信息。
+- 不记录口令与完整连接串。
+- 变更后更新容量基线。
+- 检查清单与运行记录配合使用。
+
+
+## 相关
+
+- [元数据存储与 catalog](/internals/metadata/)
+- [查询执行](/internals/execution-and-pushdown/)
+- [接入与认证](/internals/wire-layer/)
+- [system catalog](/internals/system-catalogs/)
+- [部署参数与默认值](/administration/configuration/)
+- [版本与回退](/administration/upgrades/)
+- [排障手册](/administration/troubleshooting-runbook/)
+- [监控](/administration/monitoring/)

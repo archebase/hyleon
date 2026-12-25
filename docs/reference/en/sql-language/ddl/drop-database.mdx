@@ -1,0 +1,389 @@
+---
+title: DROP DATABASE
+description: Logically delete a database while keeping metadata store rows and data.
+sidebar:
+  order: 30
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`DROP DATABASE` marks the database as deleted (tombstone) without deleting dataset data. The metadata store row and all schemas and tables in its subtree become `dropped`. `pg_database` lists only `live` databases, so querying it by name after the drop returns 0 rows; to see the `dropped` database record, query the `database` rows in `pg_relations`. The statement returns an `ok` result set, not data rows.
+
+<Diagram
+src="/diagrams/drop-database.svg"
+darkSrc="/diagrams/drop-database-dark.svg"
+alt="DROP DATABASE syntax diagram"
+/>
+
+## Syntax
+
+```text
+drop_database = "DROP" , "DATABASE" , [ "IF" , "EXISTS" ] , identifier ;
+```
+
+- `DROP DATABASE <name>`: reports `42P01` when the name does not exist.
+- `DROP DATABASE IF EXISTS <name>`: returns a command tag without error when the name does not exist.
+
+## Parameters
+
+| Parameter | Value | Notes | Error condition |
+| --- | --- | --- | --- |
+| `IF EXISTS` | None | Suppresses the missing-object error and returns a command tag. | — |
+| `<name>` | Single identifier, optionally double-quoted | Database name to drop. | Missing name returns `42601` |
+
+## Description
+
+`DROP DATABASE` is a logical delete. Measured effects:
+
+- `pg_database` lists only `state = 'live'` databases: after the drop, querying it by name returns 0 rows.
+- The database row remains in the metadata store with `state` changed to `dropped`; schema and table rows in the subtree become `dropped` too, and `pg_relations` still returns them.
+- Dataset data at the location is left untouched: not moved or deleted.
+- The name remains occupied; a tombstoned name cannot be created as another object, and a later same-name creation returns `42P07`.
+- Two ways to end a tombstone: `RESTORE` returns objects to live; `PURGE` physically removes metadata store rows and data with no undo.
+
+The session default database cannot be dropped; `USE` another database first; measured error is `42804`. Dropping a read-only registration ends the registration only and leaves the storage location and owner records untouched.
+
+`DROP DATABASE` has no `CASCADE` and no one-step `PURGE` clause; extra trailing input returns `42601`. It is a lifecycle DDL and must run under autocommit; inside an explicit transaction it returns `0A000`.
+
+## Common scenarios
+
+### 1. Drop an object
+
+Create a standalone database, drop it and inspect `pg_database` and `pg_relations`; output is captured with `psql -X -P pager=off` and trailing spaces stripped:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_drop;
+PURGE DATABASE IF EXISTS analytics_drop;
+CREATE DATABASE analytics_drop LOCATION '/tmp/hyleon-example/db-drop';
+DROP DATABASE analytics_drop;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics_drop';
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics_drop'
+ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+
+ object_type | schema_name |  object_name   |  state
+-------------+-------------+----------------+---------
+ database    |             | analytics_drop | dropped
+ schema      | public      | public         | dropped
+(2 rows)
+```
+
+After the drop `pg_database` no longer returns the row; in `pg_relations` the database row and the `public` schema row are both `dropped`, and the data is not deleted.
+
+### 2. Idempotent drop in scripts
+
+Repeated deployment scripts can use `IF EXISTS` so the second drop does not fail. It suppresses only the missing-object error:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics_idem LOCATION '/tmp/hyleon-example/db-idem';
+DROP DATABASE IF EXISTS analytics_idem;
+DROP DATABASE IF EXISTS analytics_idem;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+### 3. Drop a missing database
+
+Without `IF EXISTS`, a missing name is an error, not a no-op:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+DROP DATABASE analytics_retired;
+```
+
+```text
+ERROR:  42P01
+```
+
+### 4. Default database cannot be dropped
+
+The session default database cannot be dropped. Create `analytics_def`, switch into it and try to drop it; measured error is `42804`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics_def LOCATION '/tmp/hyleon-example/db-def';
+USE analytics_def;
+-- ERROR: 42804
+DROP DATABASE analytics_def;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+```
+
+Dropping the default database then returns:
+
+```text
+ERROR:  42804
+```
+
+Switch back to `hyleon` and clean it up:
+
+```sql
+USE hyleon;
+DROP DATABASE analytics_def;
+PURGE DATABASE analytics_def;
+```
+
+### 5. Dropped names cannot be recreated directly
+
+The tombstone still occupies the name. Create, drop and then create the same name again returns `42P07`, preventing silent orphaning of retained data; restore to keep data, or purge when it is no longer needed:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_archive;
+PURGE DATABASE IF EXISTS analytics_archive;
+CREATE DATABASE analytics_archive LOCATION '/tmp/hyleon-example/db-archive';
+DROP DATABASE analytics_archive;
+-- ERROR: 42P07
+CREATE DATABASE analytics_archive;
+RESTORE DATABASE analytics_archive;
+DROP DATABASE analytics_archive;
+PURGE DATABASE analytics_archive;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P07
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+### 6. Drop an entire subtree
+
+`DROP DATABASE` tombstone-marks schemas and tables under the database recursively, leaving dataset data at the location. Create a schema and table, drop the database and inspect all three levels:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_tree;
+PURGE DATABASE IF EXISTS analytics_tree;
+CREATE DATABASE analytics_tree LOCATION '/tmp/hyleon-example/db-tree';
+CREATE SCHEMA analytics_tree.staging;
+CREATE TABLE analytics_tree.staging.events (id BIGINT);
+DROP DATABASE analytics_tree;
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics_tree'
+ORDER BY object_type, schema_name, object_name;
+PURGE DATABASE analytics_tree;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ ok
+----
+(0 rows)
+
+ object_type | schema_name |  object_name   |  state
+-------------+-------------+----------------+---------
+ database    |             | analytics_tree | dropped
+ schema      | public      | public         | dropped
+ schema      | staging     | staging        | dropped
+ table       | staging     | events         | dropped
+(4 rows)
+
+ ok
+----
+(0 rows)
+```
+
+### 7. Drop a read-only registration
+
+Read-only registration does not own the location. Dropping it ends the registration only; the source database stays `live` and location/data are untouched:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_ro;
+PURGE DATABASE IF EXISTS analytics_ro;
+DROP DATABASE IF EXISTS analytics_ro_src;
+PURGE DATABASE IF EXISTS analytics_ro_src;
+CREATE DATABASE analytics_ro_src LOCATION '/tmp/hyleon-example/db-ro';
+CREATE DATABASE analytics_ro LOCATION '/tmp/hyleon-example/db-ro' WITH (READ_ONLY = true);
+DROP DATABASE analytics_ro;
+SELECT datname, ownership, state FROM pg_catalog.pg_database
+WHERE datname IN ('analytics_ro_src', 'analytics_ro') ORDER BY datname;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics_ro' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+     datname      | ownership | state
+------------------+-----------+-------
+ analytics_ro_src | managed   | live
+(1 row)
+
+ object_type | object_name  |  state
+-------------+--------------+---------
+ database    | analytics_ro | dropped
+(1 row)
+```
+
+`pg_database` lists only `live` databases, so only the source `analytics_ro_src` remains; the `dropped` state of the read-only registration `analytics_ro` shows in its `database` row in `pg_relations`. The source remains `live`; drop and purge the source when data must be removed.
+
+### 8. Unsupported trailing clauses
+
+`DROP DATABASE` has no `CASCADE` and no one-step `PURGE` clause; trailing input or a missing name both return `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+DROP DATABASE analytics PURGE;
+-- ERROR: 42601
+DROP DATABASE;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+```
+
+Physical cleanup is a separate `PURGE DATABASE` statement.
+
+### 9. Cannot drop inside an explicit transaction
+
+Lifecycle DDL must run under autocommit; dropping inside a transaction returns `0A000` and rollback leaves the database unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+DROP DATABASE analytics_drop;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| 42P01 | `IF EXISTS` omitted and database name missing. | Add `IF EXISTS` or confirm the name first. |
+| 42P07 (on a later `CREATE`) | Name still occupied by tombstone. | `RESTORE` or `PURGE` first. |
+| 42804 | Dropping the session default database. | `USE` another database first. |
+| 42601 | Trailing `PURGE`, `CASCADE` or other extra clause, or missing database name. | Remove the clause; run `PURGE` separately. |
+| 0A000 | Lifecycle DDL inside an explicit transaction. | Run outside transactions. |
+| `DROP DATABASE IF EXISTS` on a missing name | Idempotent suppression. | Returns a command tag without error. |
+| Read-only registration dropped | Registration ends; location and source data stay. | Check source state before cleaning up. |
+| Querying `pg_database` by name after the drop returns 0 rows | `pg_database` lists only `live` databases. | Read the `database` row in `pg_relations` for the `dropped` state and location. |
+
+## Related
+
+- [CREATE DATABASE](/en/sql-language/ddl/create-database/)
+- [RESTORE](/en/sql-language/ddl/restore/)
+- [PURGE](/en/sql-language/ddl/purge/)
+- [ALTER TABLE](/en/sql-language/ddl/alter-table/)

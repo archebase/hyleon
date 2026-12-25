@@ -1,0 +1,393 @@
+-- Database lifecycle and the pg_database surface. CREATE DATABASE names the location its data
+-- lives at and the options it is registered with; DROP is a logical tombstone that keeps the
+-- catalog row and the datasets; RESTORE takes the tombstone back; PURGE is the only statement that
+-- deletes data. Every registration this file creates is purged at the end, so a file that runs later
+-- on the shared store inherits nothing.
+--
+-- A location is asserted with LIKE on its last components: /tmp is a symlink to /private/tmp on
+-- macOS and a directory of its own on the CI image, and location is the recorded location.
+CREATE DATABASE dbm_lake LOCATION '/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_lake';
+ ok 
+----
+(0 rows)
+
+-- pg_database records where its data lives, how it is stored, who owns it, how a remote one is
+-- reached and whether it is live or dropped.
+SELECT datname, storage, ownership, state, endpoint,
+       location LIKE '%/catalog_databases/dbm_lake' AS location_is_the_storage
+FROM pg_catalog.pg_database WHERE datname = 'dbm_lake';
+ datname  | storage | ownership | state | endpoint | location_is_the_storage 
+----------+---------+-----------+-------+----------+-------------------------
+ dbm_lake | local   | managed   | live  |          | t
+(1 row)
+
+-- The new catalog is attached and usable right away.
+CREATE TABLE dbm_lake.public.events (id BIGINT, label VARCHAR);
+INSERT INTO dbm_lake.public.events VALUES (1, 'first');
+ Count 
+-------
+     1
+(1 row)
+
+SELECT count(*) FROM dbm_lake.public.events;
+ count_star() 
+--------------
+            1
+(1 row)
+
+-- Registering the same name twice needs IF NOT EXISTS, and the existing registration is kept.
+CREATE DATABASE dbm_lake LOCATION '/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_lake';
+ERROR:  Catalog Error: Database "dbm_lake" already exists
+CREATE DATABASE IF NOT EXISTS dbm_lake LOCATION '/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_lake';
+ ok 
+----
+(0 rows)
+
+-- Asking for a different location under an existing name is a mistake, not a request to move.
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS dbm_lake LOCATION '/tmp/hyleon-pg-regress/scratch/catalog_databases/elsewhere';
+ERROR:  42P07
+\set VERBOSITY default
+-- A read only registration reads a location another database owns and owns nothing itself.
+CREATE DATABASE dbm_ro LOCATION '/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_lake' WITH (READ_ONLY = true);
+ ok 
+----
+(0 rows)
+
+SELECT datname, ownership, state FROM pg_catalog.pg_database
+WHERE datname IN ('dbm_lake', 'dbm_ro') ORDER BY datname;
+ datname  | ownership | state 
+----------+-----------+-------
+ dbm_lake | managed   | live
+ dbm_ro   | read-only | live
+(2 rows)
+
+SELECT count(*) FROM dbm_ro.public.events;
+ count_star() 
+--------------
+            1
+(1 row)
+
+-- A remote database records the endpoint its service answers at and the storage that says the
+-- datasets belong to that service.
+CREATE DATABASE dbm_remote LOCATION 'dbm_remote_ns' WITH (ENDPOINT = 'http://127.0.0.1:9');
+ ok 
+----
+(0 rows)
+
+SELECT datname, storage, endpoint, state FROM pg_catalog.pg_database
+WHERE datname = 'dbm_remote';
+  datname   | storage |      endpoint      | state 
+------------+---------+--------------------+-------
+ dbm_remote | remote  | http://127.0.0.1:9 | live
+(1 row)
+
+-- All three are lifecycle objects: pg_relations lists the database rows, live ones included.
+SELECT object_type, catalog_name, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name IN ('dbm_lake', 'dbm_ro', 'dbm_remote')
+ORDER BY catalog_name, object_type, object_name;
+ object_type | catalog_name | object_name | state 
+-------------+--------------+-------------+-------
+ database    | dbm_lake     | dbm_lake    | live
+ schema      | dbm_lake     | public      | live
+ table       | dbm_lake     | events      | live
+ database    | dbm_remote   | dbm_remote  | live
+ database    | dbm_ro       | dbm_ro      | live
+(5 rows)
+
+-- DROP DATABASE ends visibility and keeps the catalog row and every dataset.
+SELECT object_id AS dbm_id FROM pg_catalog.pg_relations
+WHERE object_type = 'database' AND catalog_name = 'dbm_lake' \gset
+DROP DATABASE dbm_lake;
+ ok 
+----
+(0 rows)
+
+SELECT count(*) FROM duckdb_databases() WHERE database_name = 'dbm_lake';
+ count_star() 
+--------------
+            0
+(1 row)
+
+SELECT object_name AS datname, state FROM pg_catalog.pg_relations
+WHERE object_type = 'database' AND object_name = 'dbm_lake';
+ datname  |  state  
+----------+---------
+ dbm_lake | dropped
+(1 row)
+
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'dbm_lake' ORDER BY object_type, object_name;
+ object_type | object_name |  state  
+-------------+-------------+---------
+ database    | dbm_lake    | dropped
+ schema      | public      | dropped
+ table       | events      | dropped
+(3 rows)
+
+SELECT sign(count(*)) FROM glob('/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_lake/events.lance/**');
+ sign(count_star()) 
+--------------------
+                  1
+(1 row)
+
+-- A tombstone keeps the name: CREATE against it is refused, so the retained data cannot be
+-- silently orphaned; RESTORE or PURGE is the way forward.
+\set VERBOSITY sqlstate
+CREATE DATABASE dbm_lake LOCATION '/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_lake';
+ERROR:  42P07
+\set VERBOSITY default
+-- RESTORE takes the same row back: the id, the location, the subtree and the data are the ones
+-- the drop kept.
+RESTORE DATABASE dbm_lake;
+ ok 
+----
+(0 rows)
+
+SELECT count(*) FROM dbm_lake.public.events;
+ count_star() 
+--------------
+            1
+(1 row)
+
+SELECT (SELECT object_id FROM pg_catalog.pg_relations
+        WHERE object_type = 'database' AND catalog_name = 'dbm_lake') = :dbm_id AS same_id;
+ same_id 
+---------
+ t
+(1 row)
+
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'dbm_lake';
+ datname  | state 
+----------+-------
+ dbm_lake | live
+(1 row)
+
+-- RESTORE ... AS restores the same object under a new name. The old name is free again, and the
+-- owner record of the location names the database that now owns it.
+DROP DATABASE dbm_lake;
+ ok 
+----
+(0 rows)
+
+RESTORE DATABASE dbm_lake AS dbm_lake_restored;
+ ok 
+----
+(0 rows)
+
+SELECT count(*) FROM dbm_lake_restored.public.events;
+ count_star() 
+--------------
+            1
+(1 row)
+
+SELECT count(*) FROM duckdb_databases() WHERE database_name = 'dbm_lake';
+ count_star() 
+--------------
+            0
+(1 row)
+
+SELECT count(*) FROM pg_catalog.pg_database WHERE datname = 'dbm_lake';
+ count_star() 
+--------------
+            0
+(1 row)
+
+SELECT content FROM read_text('/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_lake/.hyleon_catalog_owner');
+      content      
+-------------------
+ dbm_lake_restored
+(1 row)
+
+-- DROP DATABASE tombstones the whole subtree; RESTORE brings the subtree back.
+CREATE SCHEMA dbm_lake_restored.s1;
+CREATE TABLE dbm_lake_restored.s1.kept (id BIGINT);
+INSERT INTO dbm_lake_restored.s1.kept VALUES (1);
+ Count 
+-------
+     1
+(1 row)
+
+DROP DATABASE dbm_lake_restored;
+ ok 
+----
+(0 rows)
+
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'dbm_lake_restored' ORDER BY object_type, object_name;
+ object_type | schema_name |    object_name    |  state  
+-------------+-------------+-------------------+---------
+ database    |             | dbm_lake_restored | dropped
+ schema      | public      | public            | dropped
+ schema      | s1          | s1                | dropped
+ table       | public      | events            | dropped
+ table       | s1          | kept              | dropped
+(5 rows)
+
+SELECT sign(count(*)) FROM glob('/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_lake/s1/kept.lance/**');
+ sign(count_star()) 
+--------------------
+                  1
+(1 row)
+
+RESTORE DATABASE dbm_lake_restored;
+ ok 
+----
+(0 rows)
+
+SELECT count(*) FROM dbm_lake_restored.s1.kept;
+ count_star() 
+--------------
+            1
+(1 row)
+
+-- PURGE is the only statement that deletes the datasets, and it leaves no row behind.
+DROP DATABASE dbm_lake_restored;
+ ok 
+----
+(0 rows)
+
+PURGE DATABASE dbm_lake_restored;
+ ok 
+----
+(0 rows)
+
+SELECT count(*) FROM pg_catalog.pg_database WHERE datname = 'dbm_lake_restored';
+ count_star() 
+--------------
+            0
+(1 row)
+
+SELECT count(*) FROM pg_catalog.pg_relations WHERE catalog_name = 'dbm_lake_restored';
+ count_star() 
+--------------
+            0
+(1 row)
+
+SELECT count(*) FROM glob('/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_lake/**');
+ count_star() 
+--------------
+            0
+(1 row)
+
+-- A live object is not a purge's to clean.
+\set VERBOSITY sqlstate
+PURGE DATABASE dbm_ro;
+ERROR:  42P01
+\set VERBOSITY default
+-- DROP on a read only registration ends the registration and leaves the location alone; PURGE ends
+-- the row and never deletes data the registration does not own.
+DROP DATABASE dbm_ro;
+ ok 
+----
+(0 rows)
+
+PURGE DATABASE dbm_ro;
+ ok 
+----
+(0 rows)
+
+SELECT sign(count(*)) FROM glob('/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_lake/events.lance/**');
+ sign(count_star()) 
+--------------------
+                  0
+(1 row)
+
+-- A default database cannot be dropped: the session has to move off it first.
+CREATE DATABASE dbm_default LOCATION '/tmp/hyleon-pg-regress/scratch/catalog_databases/dbm_default';
+ ok 
+----
+(0 rows)
+
+USE dbm_default;
+DROP DATABASE dbm_default;
+ERROR:  Binder Error: Cannot detach database "dbm_default" because it is the default database. Select a different database using `USE` to allow detaching this database
+USE hyleon;
+DROP DATABASE dbm_default;
+ ok 
+----
+(0 rows)
+
+PURGE DATABASE dbm_default;
+ ok 
+----
+(0 rows)
+
+-- DROP of a name that is not there needs IF EXISTS.
+DROP DATABASE dbm_missing;
+ERROR:  Catalog Error: Database "dbm_missing" does not exist
+DROP DATABASE IF EXISTS dbm_missing;
+ ok 
+----
+(0 rows)
+
+-- CREATE DATABASE with no LOCATION derives the location from server.default_storage_location.
+CREATE DATABASE dbm_derived;
+ ok 
+----
+(0 rows)
+
+SELECT datname, state, location LIKE '%/defaults/dbm_derived' AS derived_location
+FROM pg_catalog.pg_database WHERE datname = 'dbm_derived';
+   datname   | state | derived_location 
+-------------+-------+------------------
+ dbm_derived | live  | t
+(1 row)
+
+CREATE TABLE dbm_derived.public.events (id BIGINT);
+INSERT INTO dbm_derived.public.events VALUES (1);
+ Count 
+-------
+     1
+(1 row)
+
+SELECT count(*) FROM dbm_derived.public.events;
+ count_star() 
+--------------
+            1
+(1 row)
+
+DROP DATABASE dbm_derived;
+ ok 
+----
+(0 rows)
+
+RESTORE DATABASE dbm_derived;
+ ok 
+----
+(0 rows)
+
+SELECT count(*) FROM dbm_derived.public.events;
+ count_star() 
+--------------
+            1
+(1 row)
+
+DROP DATABASE dbm_derived;
+ ok 
+----
+(0 rows)
+
+PURGE DATABASE dbm_derived;
+ ok 
+----
+(0 rows)
+
+SELECT count(*) FROM pg_catalog.pg_relations WHERE catalog_name = 'dbm_derived';
+ count_star() 
+--------------
+            0
+(1 row)
+
+-- The registrations this file made go with it.
+DROP DATABASE dbm_remote;
+ ok 
+----
+(0 rows)
+
+PURGE DATABASE dbm_remote;
+ ok 
+----
+(0 rows)
+

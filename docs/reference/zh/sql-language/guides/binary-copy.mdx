@@ -1,0 +1,405 @@
+---
+title: COPY 二进制格式实测
+description: "COPY ... FORMAT binary 的实测：文件头与行记录的字节布局、按列类型解码、表与查询写出、往返读回、空表与 NULL、类型不匹配与截断文件的 SQLSTATE、选项冲突与不支持类型的错误分支。"
+sidebar:
+  order: 63
+---
+
+## 本页范围
+
+本页只讲 `COPY ... FORMAT binary` 的读写行为：写出的文件长什么样、哪些列类型能被二进制格式承载、读回时服务端核对什么、出错返回哪个 SQLSTATE。示例在本机隔离实例上执行，挂载可写的 `analytics` 库，所有块共用一条 `psql` 会话、按书写顺序执行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，错误段先 `\set VERBOSITY sqlstate`，只保留 `ERROR:  <SQLSTATE>`。二进制文件本身的字节随浮点表示与列值而定，页面里的十六进制按实测抄录；换实例、换值后按同样的偏移读取。
+
+`binary` 不是给人读的格式：文件头与每条记录的字节布局见下文，正确读法是用 `COPY ... FROM ... WITH (FORMAT binary)` 读回，或按本页的偏移用 `read_blob` 检查文件是否完整。跨版本或跨工具搬运改用 `csv`，见[COPY](/sql-language/other-statements/copy/) 与[搬文件与批量导入](/clients/copy-bulk-load/)。本页不重复那些页面的选项表与 CSV 示例。
+
+## 1. 写文件与读回
+
+先在 `analytics` 里建一张三列的表，写入两行：一行三列都有值，一行的 `label` 为 NULL、`score` 为负数。写入与查询结果如下：
+
+```sql
+USE analytics;
+CREATE TABLE public.bin_copy_events (id BIGINT, label VARCHAR, score DOUBLE);
+INSERT INTO public.bin_copy_events VALUES (1, 'alpha', 1.5), (2, NULL, -2.25);
+SELECT id, label, score FROM public.bin_copy_events ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label | score
+----+-------+-------
+  1 | alpha |   1.5
+  2 |       | -2.25
+(2 rows)
+```
+
+把整张表写成服务端文件，命令标签是 `COPY 2`，表示写出了 2 行：
+
+```sql
+COPY public.bin_copy_events TO '/tmp/hyleon-example/bin-copy/events.bin' WITH (FORMAT binary);
+```
+
+```text
+COPY 2
+```
+
+建一张同结构的表，把文件读回来再查：
+
+```sql
+CREATE TABLE public.bin_copy_target (id BIGINT, label VARCHAR, score DOUBLE);
+COPY public.bin_copy_target FROM '/tmp/hyleon-example/bin-copy/events.bin' WITH (FORMAT binary);
+SELECT id, label, score FROM public.bin_copy_target ORDER BY id;
+```
+
+```text
+CREATE TABLE
+COPY 2
+ id | label | score
+----+-------+-------
+  1 | alpha |   1.5
+  2 |       | -2.25
+(2 rows)
+```
+
+- 写与读的命令标签都是 `COPY N`：`TO` 给出写出行数，`FROM` 给出读入行数；空表写出与读回都是 `COPY 0`。
+- 读回要求列清单与列顺序与写出一致，类型按目标表声明；详见第 6 节。
+
+## 2. 文件字节布局
+
+二进制文件由 19 字节文件头、逐条记录与 2 字节结束标记组成。用 `read_blob` 按偏移检查 86 字节的 `events.bin`：头 19 字节、两条记录与结束标记各占多少字节、每段是什么：
+
+```sql
+SELECT size(content) AS total_bytes,
+       to_hex(content[1:11]) AS signature,
+       to_hex(content[12:15]) AS flags,
+       to_hex(content[16:19]) AS header_ext_len
+FROM read_blob('/tmp/hyleon-example/bin-copy/events.bin');
+```
+
+```text
+ total_bytes |       signature        |  flags   | header_ext_len
+-------------+------------------------+----------+----------------
+          86 | 5047434F50590AFF0D0A00 | 00000000 | 00000000
+(1 row)
+```
+
+第一个字段是 3 列、两条 3 字段记录。`content[20:21]` 起是第 1 条记录的字段数（`0003` 大端 16 位），随后是第一个字段的长度前缀与载荷：
+
+```sql
+SELECT to_hex(content[20:21]) AS row_fields,
+       to_hex(content[22:25]) AS id_len,
+       to_hex(content[26:33]) AS id_payload,
+       to_hex(content[34:37]) AS label_len,
+       to_hex(content[38:42]) AS label_payload
+FROM read_blob('/tmp/hyleon-example/bin-copy/events.bin');
+```
+
+```text
+ row_fields |  id_len  |    id_payload    | label_len | label_payload
+------------+----------+------------------+-----------+---------------
+ 0003       | 00000008 | 0000000000000001 | 00000005  | 616C706861
+(1 row)
+```
+
+- 文件头：11 字节签名 `PGCOPY\n\xff\r\n\x00`（`5047434F50590AFF0D0A00`），其后是大端 32 位的标志位与头扩展长度，两段实测都是 `00000000`；写出的文件不带 OID、不带头扩展。
+- 每条记录：大端 16 位的字段数，随后每个字段一个大端 32 位长度前缀加载荷；长度为 `FFFFFFFF` 表示 NULL，不跟载荷。
+- 文件末尾：`FF FF`（大端 16 位的 `-1`），表示记录到此为止。
+- `BIGINT` 载荷 8 字节大端（`1` 是 `0000000000000001`）；`VARCHAR` 是 UTF-8 字节（`alpha` 是 5 字节 `616C706861`），不带结尾符；`DOUBLE` 是 IEEE 754 双精度 8 字节大端（`1.5` 是 `3FF8000000000000`，`-2.25` 是 `C002000000000000`）。
+
+第 2 条记录的字段数是 `0003`，`label` 的 NULL 用 `FFFFFFFF` 表示，`score` 的两个负数与正数一样占 8 字节载荷：
+
+```sql
+SELECT to_hex(content[55:56]) AS second_fields,
+       to_hex(content[57:60]) AS second_id_len,
+       to_hex(content[61:68]) AS second_id_payload,
+       to_hex(content[69:72]) AS second_label_len,
+       to_hex(content[73:80]) AS second_score_len_payload,
+       to_hex(content[81:84]) AS second_score_payload,
+       to_hex(content[85:86]) AS trailer
+FROM read_blob('/tmp/hyleon-example/bin-copy/events.bin');
+```
+
+```text
+ second_fields | second_id_len | second_id_payload | second_label_len | second_score_len_payload | second_score_payload | trailer
+---------------+---------------+-------------------+------------------+--------------------------+----------------------+---------
+ 0003          | 00000008      | 0000000000000002  | FFFFFFFF         | 00000008C0020000         | 00000000             | FFFF
+(1 row)
+```
+
+- `content[73:80]` 是 `score` 的长度前缀 `00000008` 加载荷前 4 字节 `C0020000`，`content[81:84]` 是载荷后 4 字节 `00000000`；合起来 `C002000000000000` 是 `-2.25`。
+- 检查文件完整性时按这三段核对：头 19 字节的签名与标志位、每条记录的字段数、末尾的 `FF FF`。签名不对、记录字段数不符、读到一半没有数据，读回都会报 `22P04`（见第 6 节）。
+
+## 3. 列类型覆盖
+
+写文件时每种列类型按 PostgreSQL 二进制表示编码，读回时按目标列类型解码。用一个七列的表确认常见标量类型都能往返：
+
+```sql
+CREATE TABLE public.bin_typed (id BIGINT, flag BOOLEAN, ts TIMESTAMP, d DATE, u UUID, dec DECIMAL(10,2), b BLOB);
+INSERT INTO public.bin_typed VALUES (1, true, TIMESTAMP '2024-01-02 03:04:05', DATE '2024-01-02',
+  '11111111-2222-3333-4444-555555555555', 12.34, '\x0102'::BLOB);
+COPY public.bin_typed TO '/tmp/hyleon-example/bin-copy/typed.bin' WITH (FORMAT binary);
+CREATE TABLE public.bin_typed_target (id BIGINT, flag BOOLEAN, ts TIMESTAMP, d DATE, u UUID, dec DECIMAL(10,2), b BLOB);
+COPY public.bin_typed_target FROM '/tmp/hyleon-example/bin-copy/typed.bin' WITH (FORMAT binary);
+SELECT id, flag, ts, d, u, dec, octet_length(b) AS b_bytes FROM public.bin_typed_target;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COPY 1
+CREATE TABLE
+COPY 1
+ id | flag |         ts          |     d      |                  u                   |  dec  | b_bytes
+----+------+---------------------+------------+--------------------------------------+-------+---------
+  1 | t    | 2024-01-02 03:04:05 | 2024-01-02 | 11111111-2222-3333-4444-555555555555 | 12.34 |       3
+(1 row)
+```
+
+`JSON`、`TEXT[]` 与 `BIGINT[]` 也能往返：数组按元素类型编码，NULL 元素在数组载荷里保留。下面的示例把带 NULL 元素的数组与 `JSON` 文档写成文件再读回：
+
+```sql
+CREATE TABLE public.bin_arrays (id INTEGER, nums BIGINT[], doc JSON);
+INSERT INTO public.bin_arrays VALUES (1, ARRAY[NULL, 5]::BIGINT[], '{"a": 1}'), (2, ARRAY[NULL]::BIGINT[], '{"b": [1, 2]}');
+COPY public.bin_arrays TO '/tmp/hyleon-example/bin-copy/arrays.bin' WITH (FORMAT binary);
+CREATE TABLE public.bin_arrays_target (id INTEGER, nums BIGINT[], doc JSON);
+COPY public.bin_arrays_target FROM '/tmp/hyleon-example/bin-copy/arrays.bin' WITH (FORMAT binary);
+SELECT id, nums, doc FROM public.bin_arrays_target ORDER BY id;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+COPY 2
+CREATE TABLE
+COPY 2
+ id |   nums   |     doc
+----+----------+-------------
+  1 | {NULL,5} | {"a":1}
+  2 | {NULL}   | {"b":[1,2]}
+(2 rows)
+```
+
+- 支持的标量类型：布尔、整数族、浮点、`VARCHAR`、`BLOB`、日期、时间与时间戳（含 `TIMESTAMP WITH TIME ZONE`）、`DECIMAL`、`UUID`；`LIST` 与 `ARRAY` 按元素类型递归。
+- 数组里可以有 NULL 元素；带 NULL 子数组或嵌套不齐的数组没有二进制表示，写出报 `0A000`。
+- 不支持的列类型在写出时返回 `0A000`，例如 `STRUCT`、`MAP` 与 `INTERVAL`，见第 7 节。
+
+## 4. 用查询写出
+
+`COPY (SELECT ...) TO ... WITH (FORMAT binary)` 把查询结果写成文件，列名与类型取自查询的输出列，不受任何表结构约束：
+
+```sql
+COPY (SELECT 7::BIGINT AS id, 'x'::VARCHAR AS label) TO '/tmp/hyleon-example/bin-copy/query.bin' WITH (FORMAT binary);
+CREATE TABLE public.bin_query_target (id BIGINT, label VARCHAR);
+COPY public.bin_query_target FROM '/tmp/hyleon-example/bin-copy/query.bin' WITH (FORMAT binary);
+SELECT id, label FROM public.bin_query_target;
+```
+
+```text
+COPY 1
+CREATE TABLE
+COPY 1
+ id | label
+----+-------
+  7 | x
+(1 row)
+```
+
+空表写出一个只有文件头与结束标记的文件，读回 0 行、不报错：
+
+```sql
+CREATE TABLE public.bin_empty (id BIGINT, label VARCHAR);
+COPY public.bin_empty TO '/tmp/hyleon-example/bin-copy/empty.bin' WITH (FORMAT binary);
+COPY public.bin_empty FROM '/tmp/hyleon-example/bin-copy/empty.bin' WITH (FORMAT binary);
+SELECT count_star() AS rows FROM public.bin_empty;
+```
+
+```text
+CREATE TABLE
+COPY 0
+COPY 0
+ rows
+------
+    0
+(1 row)
+```
+
+- 查询写出的列顺序就是读回时目标表的列顺序；跨版本的查询列类型变了，读回按新类型解码，可能报 `22P02` 或 `22P04`。
+- 空表的二进制文件是 21 字节（19 字节头 + 2 字节结束标记），不需要额外处理。
+
+## 5. 服务端文件与客户端方向
+
+`COPY ... TO '/path'` 与 `FROM '/path'` 的路径由服务端解析，文件落在服务端磁盘；客户端本机文件用 `\copy`，见[搬文件与批量导入](/clients/copy-bulk-load/)。`TO STDOUT` 把二进制数据直接写到客户端，结果是带 `PGCOPY` 签名的字节流，不能当文本复制进文件：
+
+```sql
+COPY public.bin_copy_events TO STDOUT WITH (FORMAT binary);
+```
+
+- 命令标签仍是 `COPY 2`；`COPY ... TO STDOUT` 写出的数据段是带 `PGCOPY` 签名的原始字节，psql 把它直接放到标准输出，终端会把不可打印字节显示成乱码或空白。页面不把这段输出当可读结果抄录：需要检查字节时按第 2 节的偏移读服务端文件。
+- `TO STDOUT` 与 `TO '<path>'` 的字节布局相同，同一个库的两份文件可以互相替代。
+- `FROM STDIN` 由客户端按文件头的签名与记录格式发送字节；客户端没有发送完整字节流时，服务端在读到一半报 `22P04`。
+- 服务端目录不存在或无权写入时，`COPY ... TO` 报 `58P01`；文件不存在时 `COPY ... FROM` 也报 `58P01`。
+
+## 6. 读回的校验与错误分支
+
+读回时服务端先核对文件头与字段数，再按目标列类型逐字段解码；任一步失败整条 `COPY` 失败、目标表不写入任何行。先用列类型与列数都匹配的目标表确认正常路径，再看三种不匹配：列类型不同（`score` 是 `VARCHAR` 而不是 `DOUBLE`）、列顺序不同、列数不同：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.bin_bad_type (id BIGINT, label VARCHAR, score VARCHAR);
+-- ERROR: 22P02
+COPY public.bin_bad_type FROM '/tmp/hyleon-example/bin-copy/events.bin' WITH (FORMAT binary);
+CREATE TABLE public.bin_bad_order (score DOUBLE, id BIGINT, label VARCHAR);
+-- ERROR: 22P04
+COPY public.bin_bad_order FROM '/tmp/hyleon-example/bin-copy/events.bin' WITH (FORMAT binary);
+CREATE TABLE public.bin_bad_count (id BIGINT, label VARCHAR);
+-- ERROR: 22P04
+COPY public.bin_bad_count FROM '/tmp/hyleon-example/bin-copy/events.bin' WITH (FORMAT binary);
+```
+
+```text
+CREATE TABLE
+ERROR:  22P02
+CREATE TABLE
+ERROR:  22P04
+CREATE TABLE
+ERROR:  22P04
+```
+
+- 列类型不同：二进制格式不带类型标记，服务端按目标列的类型解码，字节数与类型对不上报 `22P02`（`DOUBLE` 的 8 字节被当成 `VARCHAR` 载荷读，长度前缀后面的字节不是该列要的内容，解码与期望不一致）。
+- 列顺序不同：第一条记录的字段数对得上（都是 3），但第一个字段的 8 字节被当成长度前缀解析，随后校验失败报 `22P04`；列数不同同样在记录头处报 `22P04`。
+- 失败的 `COPY` 不留下部分行：三类失败后目标表都是 0 行，见下面的核对。
+
+三种失败后目标表都是 0 行，说明 `COPY ... FROM` 是整批写入，不会留下半批数据：
+
+```sql
+SELECT count_star() AS rows FROM public.bin_bad_type;
+SELECT count_star() AS rows FROM public.bin_bad_order;
+SELECT count_star() AS rows FROM public.bin_bad_count;
+```
+
+```text
+ rows
+------
+    0
+(1 row)
+
+ rows
+------
+    0
+(1 row)
+
+ rows
+------
+    0
+(1 row)
+```
+
+文件不完整时同样报 `22P04`：把 86 字节的文件截掉 3 字节后再读，读回 0 行；文件不存在报 `58P01`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.bin_from_check (id BIGINT, label VARCHAR);
+-- ERROR: 22P04
+COPY public.bin_from_check FROM '/tmp/hyleon-example/bin-copy/truncated.bin' WITH (FORMAT binary);
+-- ERROR: 58P01
+COPY public.bin_from_check FROM '/tmp/hyleon-example/bin-copy/no_such.bin' WITH (FORMAT binary);
+SELECT count_star() AS rows FROM public.bin_from_check;
+```
+
+```text
+CREATE TABLE
+ERROR:  22P04
+ERROR:  58P01
+ rows
+------
+    0
+(1 row)
+```
+
+- 截断文件的错误消息是 `unexpected EOF in COPY data`，按 SQLSTATE 归类为 `22P04`。
+- 读回失败后目标表保持失败前的行数（空表读失败仍是 0 行），不会因为这次失败多出或丢失行。
+- 文件头签名不对、标志位带 OID、结束标记之后还有数据，也都报 `22P04`。
+
+## 7. 选项与不支持的写法
+
+二进制格式不带表头、分隔符或转义，写到 `binary` 上会被拒；错误消息是纯文本，脚本只按 SQLSTATE 分类：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+COPY public.bin_copy_events TO '/tmp/hyleon-example/bin-copy/dir.bin' WITH (FORMAT binary, HEADER true);
+-- ERROR: 42601
+COPY public.bin_copy_events TO '/tmp/hyleon-example/bin-copy/dir.bin' WITH (FORMAT binary, DELIMITER ',');
+-- ERROR: 42601
+COPY public.bin_copy_events TO '/tmp/hyleon-example/bin-copy/dir.bin' WITH (FORMAT binary, NULL 'x');
+```
+
+```text
+ERROR:  0A000
+ERROR:  42601
+ERROR:  42601
+```
+
+- `HEADER` 在二进制模式报 `0A000`（`cannot specify HEADER in BINARY mode`）；`DELIMITER` 与 `NULL` 报 `42601`（`cannot specify DELIMITER in BINARY mode`、`cannot specify NULL in BINARY mode`）。
+- `COPY ... TO` 的选项校验按 SQLSTATE 区分：同一组 `binary` 选项在 `STDOUT` 与文件方向都按本节返回；`FORMAT` 不是支持的格式报 `22023`，未知选项名报 `42601`，完整对照见[搬文件与批量导入](/clients/copy-bulk-load/)。
+
+不支持的列类型在写出时拒绝，读回也不接受；下面的查询用 `STRUCT`、`MAP`、`INTERVAL` 各写一次文件，三次都是 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+COPY (SELECT 1 AS id, {'a': 1} AS s) TO '/tmp/hyleon-example/bin-copy/struct.bin' WITH (FORMAT binary);
+-- ERROR: 0A000
+COPY (SELECT 1 AS id, MAP {'x': 1} AS m) TO '/tmp/hyleon-example/bin-copy/map.bin' WITH (FORMAT binary);
+-- ERROR: 0A000
+COPY (SELECT INTERVAL '1 day' AS span) TO '/tmp/hyleon-example/bin-copy/interval.bin' WITH (FORMAT binary);
+```
+
+```text
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+```
+
+- 列类型不支持时错误消息点出列名（`the binary format of column "s" has no PostgreSQL binary representation`），脚本按 `0A000` 处理。
+- 数组的嵌套不齐或含 NULL 子数组同样报 `0A000`；先展平成标量列，或改用 `csv`。
+- 目标目录不存在时 `COPY ... TO` 报 `58P01`；先建目录，或在 `COPY` 前用 `CREATE DATABASE`/目录准备步骤确认服务端可写。
+
+## 8. 检查清单与相关
+
+| 场景 | 操作 | 注意 |
+| --- | --- | --- |
+| 同部署搬表 | `COPY ... TO ... (FORMAT binary)` 再 `COPY ... FROM` | 两端的连接、列顺序与列类型一致；文件名与目录先准备好 |
+| 搬查询结果 | `COPY (SELECT ...) TO ... (FORMAT binary)` | 查询列顺序即读回目标表的列顺序 |
+| 检查文件是否完整 | `read_blob` 按第 2 节偏移核对三部分 | 头 19 字节 `PGCOPY` 签名与 `00000000` 标志位、记录字段数、`FFFF` 结束标记 |
+| 读回报 `22P04` | 核对列的个数、顺序与文件是否截断 | `22P04` 是读入数据与声明不符，先比对目标表 |
+| 读回报 `22P02` | 核对目标列类型与写出时列类型 | 二进制不带类型标记，类型变了要按新类型重写文件 |
+| 写出报 `0A000` | 看列类型是否在支持范围 | `STRUCT`、`MAP`、`INTERVAL` 与嵌套不齐的数组不能用二进制 |
+| 选格式 | 跨版本、跨工具用 `csv`；同版本内部搬动用 `binary` | 二进制文件不带表头，不能给人读 |
+
+- 二进制写出的可读性差，但保留了完整的类型与列顺序；跨环境搬运前先用小样本往返一次，再搬全量。
+- 写文件前确认目标目录已存在；读文件前确认文件完整（大小与记录数为预期值）。
+- 本页只覆盖 `binary` 的实测；选项全集、CSV 与数据集格式见[COPY](/sql-language/other-statements/copy/)、[搬文件与批量导入](/clients/copy-bulk-load/)与[导入与导出](/sql-language/guides/import-and-export/)。
+
+## 相关
+
+- [COPY](/sql-language/other-statements/copy/)
+- [搬文件与批量导入](/clients/copy-bulk-load/)
+- [导入与导出完整指南](/sql-language/guides/import-and-export/)
+- [数据集文件与表生命周期](/sql-language/guides/dataset-files-and-lifecycle/)
+- [错误码](/appendixes/errors/)

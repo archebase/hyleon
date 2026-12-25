@@ -1,0 +1,380 @@
+---
+title: Python SDK API reference
+description: hyleon-python connect(), Connection, positional parameters, the exception hierarchy and profile resolution, plus the C API boundary of the library package.
+sidebar:
+  order: 7
+---
+
+This page is the interface reference for the Python SDK: the parameters of `connect()` and profile resolution, the `Connection` methods, positional parameter binding, the exception hierarchy, the s3 and catalog options, and the C API in the `hyleon-library` archive. Installation, connection configuration and library package usage are on [SDK and command line](/en/clients/sdk-cli/); a quick walkthrough is on [Python SDK and embedding](/en/tutorial/sdk-cli/); library packages and release artifacts are described on [Release notes](/en/appendixes/release-notes/).
+
+This page describes the behaviour of `hyleon-python` on the current main branch. Interfaces ship with releases; check versions and artifacts against [Release notes](/en/appendixes/release-notes/) before upgrading.
+
+## Package layout
+
+`hyleon-python` is a small pure-Python package plus two native library files. Its public surface is deliberately small: it targets single-process batch work and embedding, not server replacement.
+
+| Module | Responsibility | Public |
+| --- | --- | --- |
+| `hyleon/__init__.py` | Exports `connect`, `Connection`, the exception classes and `__version__` | Yes |
+| `hyleon/_connection.py` | `connect()`, `Connection`, `ArrowBatchReader` and connection setup statements | Partly |
+| `hyleon/_profiles.py` | Profile file parsing plus `ConnectionConfig`, `Catalog` and `S3Settings` | No |
+| `hyleon/_params.py` | Positional parameter validation and `?` placeholder counting | No |
+| `hyleon/_native.py` | `ctypes` bindings for the `libhyleon.so` C ABI | No |
+| `hyleon/_errors.py` | Exception hierarchy and message-prefix mapping | Yes |
+| `hyleon/_version.py` | `__version__` string | Yes |
+
+```python
+import hyleon
+
+print(hyleon.__version__)
+```
+
+- The public entry point is `hyleon.connect(...)` plus `hyleon.Connection`; `profiles.toml` ships inside the package and `HYLEON_PROFILES` can point at your own file.
+- Importing `hyleon` requires `pyarrow`; its types carry the result tables and batches.
+- Native library lookup order: the file named by `HYLEON_LIBHYLEON_PATH`, then the packaged `hyleon/lib/libhyleon.so`; when neither exists, `connect()` raises `NativeLibraryError`.
+
+## connect signature
+
+The keyword arguments of `connect()` define the connection configuration; the only positional argument is `profile`.
+
+| Argument | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `profile` | `str` or `None` | `HYLEON_SDK_PROFILE` or `local` | Profile section to use |
+| `metadata_backend` | One of the two values of `hyleon_metadata_backend` | Inferred from profile and DSN | Metadata backend |
+| `metadata_dsn` | `str` or `None` | None | Explicit DSN; passing it selects `postgres` |
+| `metadata_path` | `str` or `None` | Profile value | Local metadata file path |
+| `catalogs` | Sequence of tables | Profile value | Catalogs attached at startup |
+| `threads` | `int` | `min(CPUs, 32)` | Parallelism; must be positive |
+| `memory_limit` | `str` | `8GB` | In-process memory limit |
+| `temp_directory` | `str` | `~/.cache/hyleon/tmp` | Spill directory |
+| `settings` | Mapping | `allow_community_extensions=false` | Settings applied with `SET GLOBAL` |
+| `s3` | Mapping | The profile `s3` section when present | Object storage region, endpoint and access style |
+| `library_path` | `str` | Auto-detected | Explicit `libhyleon.so` path |
+| `profiles_path` | `str` | `HYLEON_PROFILES` or packaged file | Explicit profile file |
+
+Resolution order is always explicit argument > environment variable > profile file. The configuration is immutable once `connect()` returns; to change a connection option, open another connection.
+
+```python
+import hyleon
+
+con = hyleon.connect(profile="local", threads=2, memory_limit="2GB")
+print(con.profile, con.closed)
+con.close()
+print(con.closed)
+```
+
+```text
+local False
+True
+```
+
+- `connect()` creates `temp_directory` and the parent directory of the metadata file before opening; a directory creation failure raises `HyleonError`.
+- `threads` of zero or less raises `ConfigurationError`; a missing or zero `threads` in the profile file falls back to `min(CPUs, 32)`.
+- Unknown keyword arguments are rejected by Python with `TypeError` rather than ignored; unknown keys inside the `s3` mapping are rejected by the resolver.
+- The metadata backend value names are exactly the strings reported by `SHOW hyleon_metadata_backend`: a local single-process setup uses the default value and a shared deployment uses `postgres`; there are no readable aliases, so use the value the runtime reports.
+- `connect()` runs setup statements internally: it sets `hyleon_metadata_backend` and `hyleon_metadata_path` or `hyleon_metadata_dsn`, applies every entry in `settings`, sets `active_grammar_extensions`, then attaches each entry in `catalogs`. If any fails, the connection is closed and the error is raised to the caller.
+- When `library_path` does not exist or lacks the core symbols, `NativeLibraryError` is raised without falling back to another library.
+- When `profiles_path` does not exist, `ConfigurationError` is raised and the message names the path that was checked.
+
+## Connection methods
+
+One `Connection` instance is one session. The object is not thread-safe; create one connection per thread.
+
+| Method or property | Returns | Notes |
+| --- | --- | --- |
+| `sql(sql, params=None)` | `pyarrow.Table` | Runs one statement; `?` positional parameters use prepared binding |
+| `execute(sql, params=None)` | `pyarrow.Table` | Alias of `sql`; DDL and writes return an empty table |
+| `fetch_record_batch(sql, params=None)` | `ArrowBatchReader` | Streams native batches, one per iteration |
+| `fetch_numpy(sql, params=None)` | Mapping of column names to arrays | Needs NumPy; BLOB, list and struct columns become object arrays |
+| `fetch_pandas(sql, params=None)` | `pandas.DataFrame` | Needs pandas; converts the whole `sql()` table |
+| `close()` | None | Idempotent; later queries raise `HyleonError` |
+| `closed` | `bool` | Whether the connection is closed |
+| `profile` | `str` | Effective profile name |
+| `catalogs` | Tuple | Resolved catalog names |
+| `engine_version` | `str` | Version text reported by the runtime |
+
+```python
+import hyleon
+
+with hyleon.connect(profile="local") as con:
+    table = con.sql("SELECT 1 AS answer")
+    print(type(table).__name__, table.schema.names, table.to_pylist())
+    empty = con.execute("CREATE TABLE memory.main.scratch (a INTEGER)")
+    print(empty.num_rows)
+```
+
+```text
+Table ['answer'] [{'answer': 1}]
+0
+```
+
+- `sql()` returns the complete `pyarrow.Table`; the full result is fetched into memory, so use it for small results and `fetch_record_batch()` for large ones.
+- `execute()` and `sql()` share one implementation, and the name expresses intent; DDL and `INSERT` return a zero-row table instead of `None`.
+- `fetch_numpy()` and `fetch_pandas()` are whole-table conversion helpers; a missing dependency raises `HyleonError` telling you to install `numpy` or `pandas`.
+- `sql()` requires a non-empty string; an empty or whitespace-only string raises `InvalidInputException` without sending a statement to the runtime.
+- Calling `sql()`, `execute()` or `fetch_record_batch()` after `close()` raises `HyleonError`; `close()` itself is idempotent.
+- A connection is also a context manager: leaving `with` closes it, including on exception paths.
+
+| Read path | Suitable for | Cost |
+| --- | --- | --- |
+| `sql()` / `execute()` | Small results, DDL | The whole result enters memory |
+| `fetch_record_batch()` | Large results, batch jobs | One batch per iteration; the caller processes columns |
+| `fetch_pandas()` | Analysis scripts | Source table converted to a DataFrame; needs pandas |
+| `fetch_numpy()` | Numeric work | Source table converted to per-column arrays; needs NumPy |
+
+`ArrowBatchReader` is a context manager that supports `with` and `iter()`; leaving `with` or finishing iteration releases the native cursor. Streaming statements accept positional parameters too.
+
+| Reader member | Purpose |
+| --- | --- |
+| `__iter__` / `__next__` | Returns the next Arrow batch per step, then stops iteration |
+| `read_all()` | Combines the remaining batches into one table |
+| `closed` | Whether the reader is released |
+| `close()` | Releases the native cursor; idempotent |
+| `__enter__` / `__exit__` | Closes on leaving the `with` scope |
+
+- The reader only holds the cursor and does not cache batches it returned; process large results batch by batch instead of collecting them into a list first.
+- `read_all()` keeps every remaining batch in memory, so only use it when little remains; process large results batch by batch.
+- After leaving `with` the reader is closed and iteration returns nothing; call `fetch_record_batch()` again to read a fresh stream.
+
+## Positional parameter binding
+
+`?` is the only positional placeholder; values go in `params` and bind in order of appearance.
+
+| Value type | Bind function | Notes |
+| --- | --- | --- |
+| `None` | `hyleon_bind_null` | Null value |
+| `bool` | `hyleon_bind_bool` | Boolean |
+| `int` | `hyleon_bind_int64` | 64-bit integer |
+| `float` | `hyleon_bind_double` | Double precision |
+| `str` | `hyleon_bind_varchar` | Text |
+| `bytes` / `bytearray` | `hyleon_bind_blob` | Binary |
+
+```python
+import hyleon
+
+with hyleon.connect(profile="local") as con:
+    row = con.sql(
+        "SELECT ?::BIGINT AS id, ?::DOUBLE AS score, ?::VARCHAR AS label, ?::BLOB AS raw, ?::BOOLEAN AS ok, ?::VARCHAR AS missing",
+        [7, 1.25, "text", b"\x00\xff", True, None],
+    ).to_pylist()
+    print(row)
+```
+
+```text
+[{'id': 7, 'score': 1.25, 'label': 'text', 'raw': b'\x00\xff', 'ok': True, 'missing': None}]
+```
+
+- Values are never interpolated into the SQL text; text with quotes and backslashes arrives as data unchanged.
+- Placeholder counting skips `?` inside single quotes, double quotes, line comments and block comments; a question mark in a string literal does not consume a parameter.
+- A parameter count that differs from the placeholder count raises `InvalidInputException`; the message gives the expected and actual counts.
+- Unsupported value types such as lists, mappings and date objects raise `InvalidInputException`, naming the position and type; convert them in the caller first.
+- `params` must be a sequence; passing a single string or bytes value raises `InvalidInputException` and suggests the `[value]` form.
+- Statements with parameters use the prepared path; when the native library lacks `hyleon_prepare` and friends, `NativeLibraryError` is raised naming the missing capability, and only statements without parameters can run.
+
+## Exception hierarchy
+
+Every exception derives from `HyleonError`; the `DatabaseError` branch represents errors reported by the runtime and maps to a more specific class by message prefix.
+
+| Exception class | Parent | Raised from |
+| --- | --- | --- |
+| `HyleonError` | `Exception` | Base class for all errors from the package |
+| `ConfigurationError` | `HyleonError` | Profile, environment or explicit options cannot be resolved |
+| `NativeLibraryError` | `HyleonError` | Library missing, unresolved symbols or load failure |
+| `DatabaseError` | `HyleonError` | Statement error reported by the runtime; fallback when the prefix is unknown |
+| `DataError` | `DatabaseError` | Value type or range unsuitable |
+| `OperationalError` | `DatabaseError` | I/O, memory and other run-time causes |
+| `IntegrityError` | `DatabaseError` | Constraint, transaction or catalog integrity conflict |
+| `ProgrammingError` | `DatabaseError` | Statement or parameters wrong for the session |
+| `BinderException` | `ProgrammingError` | Name or type could not be bound |
+| `CatalogException` | `ProgrammingError` | Object missing or already present (a catalog-level resolution error) |
+| `ParserException` | `ProgrammingError` | SQL text failed to parse |
+| `PermissionException` | `ProgrammingError` | Permission denied |
+| `ConstraintException` | `IntegrityError` | Table constraint violated |
+| `ConversionException` | `DataError` | Value cannot convert to the target type |
+| `IOException` | `OperationalError` | Input/output failed |
+| `InvalidInputException` | `ProgrammingError` | Argument value or combination is invalid |
+| `NotImplementedException` | `HyleonError` | Feature not implemented by the runtime |
+| `OutOfMemoryException` | `OperationalError` | Runtime out of memory |
+| `OutOfRangeException` | `DataError` | Value outside the type range |
+| `SerializationException` | `IntegrityError` | Concurrent modification conflict |
+| `TransactionException` | `IntegrityError` | Transaction in an invalid state |
+
+```python
+import hyleon
+
+with hyleon.connect(profile="local") as con:
+    try:
+        con.sql("SELECT * FROM memory.main.does_not_exist")
+    except hyleon.CatalogException as error:
+        print(isinstance(error, hyleon.ProgrammingError), error.sql.startswith("SELECT"))
+```
+
+```text
+True True
+```
+
+- The message prefix decides the class: `Binder Error`, `Catalog Error`, `Parser Error`, `Permission Error`, `Constraint Error`, `Conversion Error`, `Out of Range Error`, `Out of Memory Error`, `IO Error`, `Invalid Input Error`, `Not implemented Error`, `Serialization Error` and transaction prefixes each have a class; unknown prefixes land on `DatabaseError`.
+
+| Message prefix | Exception class | Typical trigger |
+| --- | --- | --- |
+| `Binder Error` | `BinderException` | Column, function or type binding failure |
+| `Catalog Error` | `CatalogException` | Table, view or function missing, or object name taken |
+| `Parser Error` | `ParserException` | SQL text syntax error |
+| `Permission Error` | `PermissionException` | Write to a read-only catalog or insufficient permission |
+| `Constraint Error` | `ConstraintException` | Primary key, unique or `NOT NULL` constraint violated |
+| `Conversion Error` | `ConversionException` | Value cannot convert to the target type |
+| `Out of Range Error` | `OutOfRangeException` | Number or timestamp outside the type range |
+| `Out of Memory Error` | `OutOfMemoryException` | `memory_limit` exceeded |
+| `IO Error` | `IOException` | File, directory or object-storage read/write failure |
+| `Invalid Input Error` | `InvalidInputException` | Invalid argument value or input format |
+| `Not implemented Error` | `NotImplementedException` | Capability not implemented |
+| `Serialization Error` | `SerializationException` | Concurrent modification conflict |
+| Transaction prefixes | `TransactionException` | Transaction in an invalid state |
+| Any other prefix | `DatabaseError` | Fallback; the raw message is kept |
+- Exception objects carry a `sql` attribute naming the statement that failed; the message is stripped of an `hyleon_*:` wrapper prefix before matching.
+- SDK exceptions classify by message prefix and carry no SQLSTATE field; scripts that must branch on SQLSTATE exactly should use a network connection and read the protocol error response.
+- Parameter validation and configuration resolution happen locally and raise `InvalidInputException` or `ConfigurationError` without reaching the runtime.
+- `NotImplementedException` derives from `HyleonError`, not `DatabaseError`; catching `HyleonError` covers everything, and category-specific handlers should note this branch.
+
+## Profile resolution
+
+The profile file is TOML: `[defaults]` holds values shared by all profiles and `[profiles.<name>]` holds per-profile values; the package ships only `local`, and other profiles are defined in a custom profile file.
+
+| Item | Source | Fallback |
+| --- | --- | --- |
+| Profile name | `profile` argument, `HYLEON_SDK_PROFILE`, default `local` | `local` |
+| Profile file | `profiles_path` argument, `HYLEON_PROFILES`, packaged `profiles.toml` | Packaged file |
+| `threads` | Argument, `[defaults].threads` | `min(CPUs, 32)` |
+| `memory_limit` | Argument, `[defaults].memory_limit` | `8GB` |
+| `temp_directory` | Argument, `[defaults].temp_directory` | `~/.cache/hyleon/tmp` |
+| `grammar_extensions` | Only from `[defaults].grammar_extensions`; `connect()` has no matching argument | `["physical_ai"]` |
+| `settings` | `[defaults.settings]` merged with the argument | `allow_community_extensions=false` |
+| Metadata backend | `metadata_backend`, profile section, DSN | `postgres` when a DSN is present, otherwise the local metadata backend |
+| DSN | `metadata_dsn`, variables listed in `metadata_dsn_env` | None |
+| Local metadata file | `metadata_path`, profile section | A local metadata file under `~/.cache/hyleon/` |
+| Catalog list | `catalogs` argument, profile section | The profile section value |
+| `s3` | The profile `s3` section merged with the argument | The profile section value |
+
+- An unknown profile raises `ConfigurationError` with the available profile names in the message.
+- Passing `metadata_dsn` together with the local value of the metadata backend (the default reported by `SHOW hyleon_metadata_backend`) is contradictory and raises `ConfigurationError`; there is no silent downgrade.
+- When the `postgres` backend has no available DSN, `ConfigurationError` lists the environment variables to set; local work uses `connect(profile='local')`.
+- A catalog entry without a `location` on a non-`postgres` backend raises `ConfigurationError`, because resolution by name needs the metadata service.
+- Catalog entries must be tables with a `name`; a bare string raises `ConfigurationError` pointing at the required `name` and `location`.
+- Allowed `s3` keys are `region`, `endpoint`, `virtual_hosted_style_request`, `access_key_id`, `secret_access_key` and `session_token`; any other key raises `ConfigurationError` listing the allowed set.
+
+```python
+import hyleon
+
+with hyleon.connect(profile="local", threads=3, memory_limit="2GB") as con:
+    print(con.profile, con.closed, con.sql("SELECT 1 AS ok").to_pylist())
+```
+
+```text
+local False [{'ok': 1}]
+```
+
+- An internal resolver (in an underscore-prefixed module) returns the complete resolved configuration; callers should override profile values through the explicit arguments of `connect()` instead of relying on internal functions.
+- Explicit arguments win over the profile file: the same `threads=3` overrides the default parallelism from the profile; after connecting, the `profile` property reports the effective profile name.
+- The resolved configuration is immutable, and its `repr()` shows DSNs and credentials as redacted, so logging a resolved object does not leak credentials.
+
+## s3 and environment variables
+
+Before opening the connection, `connect()` copies the s3 configuration into process environment variables for the object storage layer; existing variables are never overwritten.
+
+| s3 key | Environment variables written |
+| --- | --- |
+| `region` | `AWS_REGION`, `AWS_DEFAULT_REGION` |
+| `endpoint` | `AWS_ENDPOINT_URL`, `AWS_ENDPOINT` |
+| `virtual_hosted_style_request` | `AWS_VIRTUAL_HOSTED_STYLE_REQUEST` (`true` or `false`) |
+| `access_key_id` | `AWS_ACCESS_KEY_ID` |
+| `secret_access_key` | `AWS_SECRET_ACCESS_KEY` |
+| `session_token` | `AWS_SESSION_TOKEN` |
+
+- Fill-only: `AWS_*` variables already set by the caller keep their values; the s3 configuration never overrides them and never writes credentials to logs.
+- The `s3` configuration comes from the profile's `[profiles.<name>.s3]` section or the explicit `s3` argument; see the examples above.
+- Credentials should come from the environment (CI variables, instance role or managed configuration); never put keys in `profiles.toml` or code.
+- Environment variables are read once at `connect()`; changing them later does not affect an open session.
+
+## Catalog resolution
+
+With the `postgres` metadata backend a catalog entry may give only `name`: the SDK looks the name up in the metadata service, gets a location and catalog id, and attaches with the id. A local metadata backend only attaches a local directory by `location`.
+
+| Entry | Backend | Behaviour |
+| --- | --- | --- |
+| `name` only | `postgres` | Look up by name; attach with catalog id when found; raise `ConfigurationError` when missing |
+| `name` only | Local metadata backend | Raise `ConfigurationError` asking for `location` |
+| `name` and `location` | `postgres` | A same-named catalog in the metadata service still wins the resolution |
+| `name` and `location` | Local metadata backend | Attach the local directory by `location` |
+
+- Entries are read-only by default (`read_only = true`); set `read_only = false` explicitly to write.
+- Attaching with the id makes table names, snapshots and statistics come from the metadata service, matching what a network connection sees; a directory-only attach does not see renamed tables.
+- Resolution happens during connection setup; a failure closes the connection and raises `ConfigurationError`, never leaving a half-initialised session.
+- Several processes writing the same local metadata file fail; shared deployments use the `postgres` backend.
+
+## Library package and C API
+
+The `hyleon-library` archive provides the C API header `hyleon/hyleon.h` and the shared library `libhyleon.so` for embedders running the runtime in their own process; the Python SDK loads the same C API.
+
+| Symbol | Purpose |
+| --- | --- |
+| `hyleon_open` | Open an embedded session and return a handle |
+| `hyleon_close` | Close the handle |
+| `hyleon_execute` | Run a statement and discard result rows |
+| `hyleon_query_begin` | Start a query and return a result handle |
+| `hyleon_result_next_batch` | Fetch the next Arrow batch; returns 0 at end |
+| `hyleon_result_destroy` | Free the result handle |
+| `hyleon_version` | Return the runtime version text |
+| `hyleon_prepare`, `hyleon_bind_*`, `hyleon_execute_prepared`, `hyleon_prepared_destroy` | Prepared statements and positional binding |
+| `hyleon_last_error`, `hyleon_string_free` | Read the error message and free the error string |
+
+- Results are exported as Arrow `ArrowSchema` and `ArrowArray` C structures; batches are iterated until `hyleon_result_next_batch` returns 0.
+- Functions returning `int` return 0 on success and non-zero on failure; on failure `err` points at a library-allocated error string that must be freed with `hyleon_string_free`.
+- The two result structures free differently: call `release` on the `ArrowSchema` and hand the `ArrowArray` to the Arrow runtime; mixing the two leaks or double-frees.
+- Positional parameters are numbered from 1 in `?` order; when `hyleon_bind_*` returns non-zero the statement must not run.
+- `db_path_or_null` in `hyleon_open` only opens an existing local metadata file; pass `NULL` to use the in-process defaults. `--version` and `hyleon_version` return the same version text.
+- Declarations live in `hyleon/hyleon.h` with C linkage in both C and C++.
+
+```c
+#include <hyleon/hyleon.h>
+
+int main(void) {
+  char* err = NULL;
+  hyleon_handle* handle = hyleon_open(NULL, 2, "1GB", "/tmp/hyleon-example/tmp", &err);
+  if (!handle) {
+    return 1;
+  }
+  hyleon_result* result = NULL;
+  if (hyleon_query_begin(handle, "SELECT 1 AS answer", &result, &err) != 0) {
+    hyleon_close(handle);
+    return 1;
+  }
+  hyleon_result_destroy(result);
+  hyleon_close(handle);
+  return 0;
+}
+```
+
+- The call above only shows the signatures and release order; when `err` is set, free it with `hyleon_string_free`, which the example omits to keep the focus on signatures.
+- Batch reads must manage both `hyleon_result_destroy` and the batch `release` callback; embedded callers should release each batch as they finish it.
+- Each `hyleon_open` is one session; a handle is not thread-safe and callers must serialise access across threads.
+- `libhyleon.so` depends on the runtime library beside it; put both in one directory or point `LD_LIBRARY_PATH` at it.
+- Header and library versions must match the deployment; the library ships per release tag with no cross-version ABI promise.
+- C API errors are strings; callers that need SQLSTATE should use a network connection and not parse error text.
+
+## Limits
+
+- Linux x86_64 only; the wheel platform tag is `manylinux_2_36_x86_64`, with Python 3.11+ and pyarrow 14+.
+- Positional parameters support `None`, `bool`, `int`, `float`, `str`, `bytes` and `bytearray` only; there are no named or array parameters.
+- Connections are not thread-safe; `sql()` fetches the full result, and large results must use `fetch_record_batch()`.
+- A local metadata file can only be opened by one process at a time; multi-process sharing uses the `postgres` backend.
+- In-process use bypasses the network and has no server authentication, throttling or auditing; use a network connection when those are needed.
+- The `postgres` metadata backend requires `metadata_dsn` or a custom profile's `metadata_dsn_env`; without a DSN the connection fails during resolution and contacts no remote service.
+- SDK exceptions classify by message prefix rather than SQLSTATE; do not branch on exact exception-message text.
+
+## Related
+
+- [SDK and command line](/en/clients/sdk-cli/)
+- [Python SDK and embedding](/en/tutorial/sdk-cli/)
+- [Drivers](/en/clients/drivers/)
+- [Error handling](/en/clients/error-handling/)
+- [Release notes](/en/appendixes/release-notes/)

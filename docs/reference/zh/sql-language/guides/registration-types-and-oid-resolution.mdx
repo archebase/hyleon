@@ -1,0 +1,582 @@
+---
+title: 类型 OID 与登记类型实测
+description: "五个登记类型（regtype、regclass、regproc、regprocedure、regnamespace）把名字或数字 OID 解析成对象编号的实测：类型名与引擎类型名的 OID、数字字面量、对象名与三部分名边界、pg_type 的 typname 对照、format_type 的 typemod 修饰、未加别名时的列名，以及 SQLSTATE 错误分支。"
+sidebar:
+  order: 72
+---
+
+## 本页范围
+
+系统视图与 `pg_attribute` 用 OID 记录对象身份：列的 `atttypid` 是类型 OID，`pg_class.oid` 是表 OID，`pg_namespace.oid` 是 schema OID。人读的是名字，SQL 里比较的是 OID，两者之间靠**登记类型**（registration type）转换：`'integer'::pg_catalog.regtype` 得到 `23`，`'public.events'::pg_catalog.regclass` 得到表 OID，`'1255'::pg_catalog.regproc` 得到函数 OID。同一个名字也能写回对象的 OID，反过来把 OID 按类型名显示出来用 `format_type`。
+
+本页把五个登记类型的解析规则、可接受的输入形式和 `format_type` 的显示规则逐项实测：`regtype`、`regclass`、`regproc`、`regprocedure`、`regnamespace` 各自查哪张表、名字与数字 OID 字面量怎么解析、查不到返回什么、三部分名为什么不解析，`pg_type` 的 `typname` 与 OID 对照，`format_type(oid, typemod)` 的 `typemod` 修饰与数组类型，以及未加别名时列名会变成改写后的 SQL 文本这一现象。
+
+- 函数签名与逐函数示例见[系统信息函数完整指南](/sql-language/guides/system-information-functions/)与[转换函数](/sql-language/functions-and-operators/conversion/)；类型显示映射见[数据类型](/sql-language/data-types/)。
+- system catalog 视图的列与可读范围见[system catalog](/internals/system-catalogs/)；对象状态的查询与修复见[运维定位与修复完整指南](/sql-language/guides/operational-recovery/)。
+- 错误码含义见[错误码](/appendixes/errors/)；`::regclass` 与空间函数的边界见[运维定位与修复完整指南](/sql-language/guides/operational-recovery/)。
+
+示例在 `analytics` 库的 `public` schema 下执行。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例先用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。**类型 OID（`pg_type.oid`）由类型目录固定，在不同实例上相同；对象 OID（表、视图、schema、函数的编号）按实例内对象注册顺序分配，随实例变化**，页内涉及对象 OID 的输出只演示形态，正文说明怎么用等值比较得到确定结果。
+
+## 准备示例对象
+
+后面的示例共用 `analytics` 库与 `public.events` 一张表。先重建 `analytics`，建表并写入两行，再确认表名：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  ts TIMESTAMP,
+  score DECIMAL(10,2),
+  vec FLOAT[4]
+);
+INSERT INTO public.events VALUES
+  (1, 'login', TIMESTAMP '2026-01-01 08:00:00', 9.50, [1,2,3,4]),
+  (2, 'logout', TIMESTAMP '2026-01-01 09:30:00', 4.25, [4,3,2,1]);
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+`public.events` 有五列：`id BIGINT`、`kind VARCHAR`、`ts TIMESTAMP`、`score DECIMAL(10,2)` 与 `vec FLOAT[4]`。后文的类型 OID 与 `format_type` 示例都读这张表的列。
+
+## 1. 五个登记类型
+
+登记类型是 SQL 里的一类特殊类型名，写在 `::` 或 `CAST(... AS ...)` 的右侧，把一个文本字面量解析成对象 OID。Hyleon 当前支持五个，按解析目标分组：
+
+| 登记类型 | 解析目标 | 数据来源 | 典型用途 |
+| --- | --- | --- | --- |
+| `regtype` | 类型 OID | `pg_type.typname` 与引擎类型名到 OID 的映射 | `atttypid = 'int4'::regtype` |
+| `regclass` | 表、视图、序列 OID | `pg_class`（当前 catalog），再回退到表、视图、序列清单 | `attrelid = 'public.events'::regclass`、空间函数 |
+| `regproc` | 函数 OID | 函数清单里的函数名 | 按函数名取 OID |
+| `regprocedure` | 函数 OID | 与 `regproc` 同一份名称查找 | 带参数类型的写法与 `regproc` 等价 |
+| `regnamespace` | schema OID | schema 清单里的 schema 名 | 按 schema 名取 OID |
+
+这些类型名都能带 `pg_catalog.` 前缀，`'integer'::pg_catalog.regtype` 与 `'integer'::regtype` 等价；作为列类型写时同样可用（`SELECT pg_typeof('integer'::pg_catalog.regtype)` 是 `bigint`，见下文）。
+
+- 字面量可以是字符串字面量（单引号）或数字字面量；`::` 形式对两种字面量都进入登记类型解析，`CAST(... AS ...)` 形式只做整数转换、不按名字解析（见第 3 节与第 9 节）。
+- 五个登记类型的解析结果都是 OID 数值，参与比较、聚合与算术时按 `BIGINT` 处理。
+- 登记类型没有「打印成名字」的反向形态：`SELECT 'integer'::regtype` 打印的是 `23`，不是 `integer`；要显示名字用 `format_type`（第 7 节）。
+
+## 2. regtype：类型名与引擎类型名到 OID
+
+`regtype` 把一个类型名解析成 `pg_type.oid`。名字按两种写法查：先查 `pg_type.typname`（以及带 `pg_catalog.` 前缀的 `pg_catalog.<typname>`），查不到再按引擎类型名映射到对应的 `pg_type` 行。示例一次列出四种常见写法：
+
+```sql
+USE analytics;
+SELECT 'integer'::pg_catalog.regtype AS integer_oid,
+       'int4'::pg_catalog.regtype AS int4_oid,
+       'text'::pg_catalog.regtype AS text_oid,
+       'numeric'::pg_catalog.regtype AS numeric_oid;
+```
+
+```text
+SET
+ integer_oid | int4_oid | text_oid | numeric_oid
+-------------+----------+----------+-------------
+          23 |       23 |     1043 |        1700
+(1 row)
+```
+
+- `integer` 与 `int4` 都得到 `23`：`pg_type.typname` 这一行写的是 `int4`，`integer` 是引擎类型名，经映射落到同一个 OID。
+- `text` 得到 `1043`：与 `varchar` 同一个 OID，Hyleon 的字符串类型在 `pg_type` 里只有 `varchar` 一行，`text` 按别名解析。
+- 带 `pg_catalog.` 前缀的写法与裸名等价；再列几个常见名字与引擎别名：
+
+```sql
+USE analytics;
+SELECT 'pg_catalog.int4'::pg_catalog.regtype AS qualified_oid,
+       'int'::pg_catalog.regtype AS int_oid,
+       'bigint'::pg_catalog.regtype AS bigint_oid,
+       'varchar'::pg_catalog.regtype AS varchar_oid;
+```
+
+```text
+SET
+ qualified_oid | int_oid | bigint_oid | varchar_oid
+---------------+---------+------------+-------------
+            23 |      23 |         20 |        1043
+(1 row)
+```
+
+| 名字 | 解析结果 | 说明 |
+| --- | --- | --- |
+| `integer`、`int`、`int4` | `23` | 同一个类型 OID |
+| `bigint`、`int8` | `20` | `pg_type.typname` 写 `int8` |
+| `smallint`、`int2` | `21` | `pg_type.typname` 写 `int2` |
+| `double`、`float8` | `701` | 引擎名 `double` 映射到 `float8` |
+| `float`、`float4` | `700` | 引擎名 `float` 映射到 `float4` |
+| `varchar`、`text` | `1043` | `text` 是别名，没有单独的 `pg_type` 行 |
+| `boolean`、`bool` | `16` | `pg_type.typname` 写 `bool` |
+| `blob`、`bytea` | `17` | `pg_type.typname` 写 `bytea` |
+| `timestamp` | `1114` | 与 `pg_type.typname` 相同 |
+| `numeric`、`decimal` | `1700` | 引擎名 `decimal` 映射到 `numeric` |
+| `uuid` | `2950` | — |
+| `date` | `1082` | — |
+| `interval` | `1186` | — |
+
+- 名字查找**区分大小写**：`'BOOL'::regtype`、`'Integer'::regtype` 查不到，返回 NULL；写小写名字或 `pg_type.typname` 里的写法。
+- `'tinyint'::regtype` 返回 NULL：引擎的 `tinyint` 没有对应的 `pg_type` 行，不进别名表。
+- 类型名找不到时结果是 NULL，不报错（见第 9 节的空值判定）。
+
+### 2.1 用 OID 比较列类型
+
+登记类型的常见用法是用 `atttypid = 'int4'::regtype` 过滤或核对列类型，不需要知道数字 OID。下面查 `public.events` 的列类型，并把 `id` 列的 `BIGINT` 与 `int8` 比较：
+
+```sql
+USE analytics;
+SELECT a.attname, a.atttypid, format_type(a.atttypid, a.atttypmod) AS declared_type
+FROM pg_catalog.pg_attribute a
+WHERE a.attrelid = 'public.events'::pg_catalog.regclass AND a.attnum > 0
+ORDER BY a.attnum;
+```
+
+```text
+SET
+ attname | atttypid | declared_type
+---------+----------+---------------
+ id      |       20 | int8
+ kind    |     1043 | varchar
+ ts      |     1114 | timestamp
+ score   |     1700 | numeric(10,2)
+ vec     |     1021 | float4[]
+(5 rows)
+```
+
+`id` 的 `atttypid` 是 `20`，`'int8'::regtype` 也是 `20`。等值比较得到确定结果，不依赖实例：
+
+```sql
+USE analytics;
+SELECT a.attname
+FROM pg_catalog.pg_attribute a
+WHERE a.attrelid = 'public.events'::pg_catalog.regclass AND a.atttypid = 'int8'::pg_catalog.regtype
+ORDER BY a.attnum;
+```
+
+```text
+SET
+ attname
+---------
+ id
+(1 row)
+```
+
+- `FLOAT[4]` 在 system catalog 里按数组类型存：`atttypid` 是 `1021`（`float4[]`），`format_type` 显示 `float4[]`；维度只保留在 `DESCRIBE` 与类型本身里。
+- `DECIMAL(10,2)` 的 `atttypid` 是 `1700`（`numeric`），精度与标度存在 `atttypmod` 里，由 `format_type` 拼回 `numeric(10,2)`（第 7 节）。
+- 读列类型统一用 `pg_attribute.atttypid` 加 `format_type`；列名与 OID 的对照见[system catalog](/internals/system-catalogs/)。
+
+## 3. 数字 OID 字面量
+
+登记类型接受只含十进制数字的字符串字面量，把它原样当作 OID。数字 OID 用于脚本里按已知编号比对，或在跨实例时固定引用内置类型：
+
+```sql
+USE analytics;
+SELECT '23'::pg_catalog.regtype AS oid_text,
+       '1043'::pg_catalog.regtype AS varchar_oid,
+       '1700'::pg_catalog.regtype AS numeric_oid,
+       'missing_type'::pg_catalog.regtype AS missing;
+```
+
+```text
+SET
+ oid_text | varchar_oid | numeric_oid | missing
+----------+-------------+-------------+---------
+       23 |        1043 |        1700 |
+(1 row)
+```
+
+- `'23'::regtype` 与 `'integer'::regtype` 都得到 `23`；数字字面量不再查表，直接当 OID。
+- `'missing_type'` 是非数字名字，走到名字查找，查不到得到 NULL。
+- 只有整串是十进制数字才按 OID 处理：`'1.5'`、`'-1'`、`'99999999999'` 都不是合法 OID，按下文学名查找走，结果 NULL。
+- `'23'::regtype::text` 得到字符串 `23`；`'23'::regtype = 23` 是 `true`，可以直接和 `pg_class.oid` 比较。
+
+```sql
+USE analytics;
+SELECT '23'::pg_catalog.regtype = 23 AS equals_number,
+       '23'::pg_catalog.regtype::text AS as_text,
+       23::pg_catalog.regtype AS numeric_literal_cast;
+```
+
+```text
+SET
+ equals_number | as_text | numeric_literal_cast
+---------------+---------+----------------------
+ t             | 23      |                   23
+(1 row)
+```
+
+- `23::regtype`（不带引号的数字字面量）与 `'23'::regtype` 等价；前缀的 `::` 形式会进入解析，`CAST('integer' AS ...)` 走不到名字查找，见第 9 节。
+- 结果的类型是 `BIGINT`：可以参与算术、排序与聚合，不当作字符串截断。
+
+```sql
+USE analytics;
+SELECT pg_typeof('integer'::pg_catalog.regtype) AS cast_result_type,
+       'integer'::pg_catalog.regtype::text AS as_text;
+```
+
+```text
+SET
+ cast_result_type | as_text
+------------------+---------
+ bigint           | 23
+(1 row)
+```
+
+## 4. regclass：对象名到 OID 与三部分名边界
+
+`regclass` 把对象名解析成对象 OID：先查当前 catalog 的 `pg_class`（`relname` 或 `nspname.relname`），查不到再按表、视图、序列的顺序回退到各自的对象清单。示例查 `events` 的三种写法：
+
+```sql
+USE analytics;
+SELECT 'events'::pg_catalog.regclass AS one_part,
+       'public.events'::pg_catalog.regclass AS two_part,
+       'analytics.public.events'::pg_catalog.regclass AS three_part;
+```
+
+```text
+SET
+ one_part | two_part | three_part
+----------+----------+------------
+       15 |       15 |
+(1 row)
+```
+
+- 一段名 `events` 按会话的 `search_path` 解析（当前是 `analytics.public`），两段名 `public.events` 按 schema 解析，两者得到同一个对象 OID，输出里的 `12` 是实例内分配的编号。
+- **三部分名 `analytics.public.events` 解析为空**：`regclass` 只在当前 catalog 里找对象，跨 catalog 的限定名不解析，结果是 NULL。跨 catalog 传对象名时用限定名文本给空间函数（如 `pg_relation_size('analytics.public.events')`），或者先 `USE analytics`。
+- 不要按具体编号断言；用等值比较：
+
+```sql
+USE analytics;
+SELECT 'events'::pg_catalog.regclass = 'public.events'::pg_catalog.regclass AS same_object,
+       'missing'::pg_catalog.regclass IS NULL AS missing_is_null;
+```
+
+```text
+SET
+ same_object | missing_is_null
+-------------+-----------------
+ t           | t
+(1 row)
+```
+
+- `regclass` 也接受系统视图这类 `pg_class` 里的对象，带 schema 的一段名与不带 schema 的写法等价：
+
+```sql
+USE analytics;
+SELECT 'pg_catalog.pg_type'::pg_catalog.regclass = 'pg_type'::pg_catalog.regclass AS qualified_matches_unqualified;
+```
+
+```text
+SET
+ qualified_matches_unqualified
+-------------------------------
+ t
+(1 row)
+```
+
+- 表、视图、序列、`pg_catalog` 里的视图都在 `pg_class` 的覆盖范围里；找不到名字时返回 NULL，不报错。
+- 对象 OID 随实例变化：新实例里同一张表可能得到别的编号；文档或脚本里用 `'schema.table'::regclass` 表达式与 `attrelid`/`relid` 比较，不写死编号。
+
+## 5. regproc、regprocedure 与 regnamespace
+
+`regproc` 与 `regprocedure` 用同一份函数名查找：按函数名或 `schema.函数名` 查函数清单里的函数 OID。两者当前的行为一致：
+
+```sql
+USE analytics;
+SELECT 'pg_typeof'::pg_catalog.regproc = 'pg_catalog.pg_typeof'::pg_catalog.regproc AS same_proc,
+       'missing_fn'::pg_catalog.regproc IS NULL AS missing_proc_is_null;
+```
+
+```text
+SET
+ same_proc | missing_proc_is_null
+-----------+----------------------
+ t         | t
+(1 row)
+```
+
+`regnamespace` 按 schema 名解析成 schema OID，同样支持一段名与数字 OID 字面量：
+
+```sql
+USE analytics;
+SELECT 'public'::pg_catalog.regnamespace = 'pg_catalog'::pg_catalog.regnamespace AS same_ns,
+       'missing_ns'::pg_catalog.regnamespace IS NULL AS missing_ns_is_null;
+```
+
+```text
+SET
+ same_ns | missing_ns_is_null
+---------+--------------------
+ f       | t
+(1 row)
+```
+
+- `'public'` 与 `'pg_catalog'` 是两个不同的 schema，比较为 `f`；`'missing_ns'` 查不到，为 NULL。
+- `regproc` 与 `regprocedure` 都接受数字 OID 字面量；看 `pg_proc.oid` 时可直接比较：
+
+```sql
+USE analytics;
+SELECT '1255'::pg_catalog.regproc AS regproc_oid,
+       '1255'::pg_catalog.regprocedure AS regprocedure_oid;
+```
+
+```text
+SET
+ regproc_oid | regprocedure_oid
+-------------+------------------
+        1255 |             1255
+(1 row)
+```
+
+- 函数名查找也区分大小写；重载函数按名字只落到一个 OID，`regprocedure` 的带参数写法与 `regproc` 当前不做区分。
+- 对象 OID（函数、schema）与表 OID 一样随实例变化；要确定结果用等值比较，不写死数字。
+
+## 6. pg_type：typname 与 OID 的对照
+
+`pg_type` 是类型 OID 的对照表：`typname` 是类型名，`oid` 是登记类型与 `pg_attribute.atttypid` 使用的编号。查一组常见类型的对照：
+
+```sql
+USE analytics;
+SELECT oid, typname FROM pg_catalog.pg_type WHERE oid IN (16, 20, 23, 701, 1043, 1700) ORDER BY oid;
+```
+
+```text
+SET
+ oid  | typname
+------+---------
+   16 | bool
+   20 | int8
+   23 | int4
+  701 | float8
+ 1043 | varchar
+ 1700 | numeric
+(6 rows)
+```
+
+- `pg_type` 的 `typname` 是 PostgreSQL 短名（`int4`、`int8`、`varchar`）；引擎侧的类型名（`integer`、`bigint`、`double`）经映射到同一行，见第 2 节。
+- `pg_type` 的 OID 由类型目录固定，同一版本在不同实例上相同；列类型比较以 OID 为准，显示名用 `format_type`。
+- `pg_type` 的列与可读视图清单见[system catalog](/internals/system-catalogs/)；`typname` 在 `information_schema.columns` 侧的更多显示差异见[数据类型](/sql-language/data-types/)。
+
+## 7. format_type：声明类型名与 typemod 修饰
+
+`format_type(oid, typemod)` 按类型 OID 与修饰符返回声明的类型名，与 `pg_attribute.atttypid`、`atttypmod` 一起读。`typemod` 只有几种类型带装饰：`varchar(n)` 的 `typemod` 是 `n + 4`，`numeric(p,s)` 是打包的精度与标度（`p` 与 `s`），时间类型的 `typemod` 是精度；其他类型忽略 `typemod`，`-1` 表示没有修饰。先看普通标量与数组：
+
+```sql
+USE analytics;
+SELECT format_type(1007, 8) AS int4_mod, format_type(1016, 8) AS int8_mod,
+       format_type(1021, 8) AS float4_mod, format_type(1000, 8) AS bool_mod;
+```
+
+```text
+SET
+ int4_mod | int8_mod | float4_mod | bool_mod
+----------+----------+------------+----------
+ int4[]   | int8[]   | float4[]   | bool[]
+(1 row)
+```
+
+`int4[]`、`int8[]`、`float4[]`、`bool[]` 都忽略 `typemod`（传入 `8` 也不显示长度）：这些数组类型没有可打印的修饰，只显示元素类型加 `[]`。
+
+```sql
+USE analytics;
+SELECT format_type(1015, 14) AS varchar_mod, format_type(1183, 3) AS time_mod,
+       format_type(1270, 3) AS timetz_mod, format_type(1185, 3) AS timestamptz_mod;
+```
+
+```text
+SET
+  varchar_mod  | time_mod  | timetz_mod  | timestamptz_mod
+---------------+-----------+-------------+------------------
+ varchar(10)[] | time(3)[] | timetz(3)[] | timestamptz(3)[]
+(1 row)
+```
+
+- `varchar` 的 `typemod` 是长度加 4：`14` 显示成 `varchar(10)`；数组 `varchar[]` 同样带元素的长度。
+- `time`、`timetz`、`timestamptz`、`timestamp` 的 `typemod` 是小数位精度，`3` 显示成 `(3)`。
+- `numeric` 的数组与标量保留自己的 `(p,s)` 修饰，只有 `numeric[]` 会打印数组元素的修饰：
+
+```sql
+USE analytics;
+SELECT format_type(1115, 3) AS timestamp_mod, format_type(1231, 327686) AS numeric_array_mod,
+       format_type(1007, -1) AS int4_array, format_type(1700, 1179655) AS numeric_mod;
+```
+
+```text
+SET
+ timestamp_mod  | numeric_array_mod | int4_array |  numeric_mod
+----------------+-------------------+------------+---------------
+ timestamp(3)[] | numeric(5,2)[]    | int4[]     | numeric(18,3)
+(1 row)
+```
+
+- `numeric` 的 `typemod` 把精度与标度打包在一起：`327686` 解出 `numeric(5,2)`，`1179655` 解出 `numeric(18,3)`。
+- `-1` 表示没有修饰；`0` 对 `varchar` 得到 `varchar(0)`，对 `numeric` 得到不带括号的 `numeric`：
+
+```sql
+USE analytics;
+SELECT format_type(1043, -1) AS varchar_bare, format_type(1043, 14) AS varchar_10,
+       format_type(1700, -1) AS numeric_bare, format_type(1700, 0) AS numeric_zero;
+```
+
+```text
+SET
+ varchar_bare | varchar_10  | numeric_bare | numeric_zero
+--------------+-------------+--------------+--------------
+ varchar      | varchar(10) | numeric      | numeric
+(1 row)
+```
+
+- 未知 OID 或 NULL 返回 NULL，不报错：`format_type(NULL, -1)` 与 `format_type(999999, -1)` 都是空值。
+
+```sql
+USE analytics;
+SELECT format_type(NULL, -1) AS null_oid, format_type(999999, -1) AS unknown_oid;
+```
+
+```text
+SET
+ null_oid | unknown_oid
+----------+-------------
+          |
+(1 row)
+```
+
+## 8. 未加别名时的列名
+
+登记类型字面量在解析时会改写成一段查 OID 的子查询。**不加列别名时，结果集的列名是改写后的完整 SQL 文本**，不是 `'integer'::regtype` 这样的短名；调用方按列名读结果会被这个长列名影响。加一个 `AS 别名` 即可：
+
+```sql
+USE analytics;
+SELECT 'integer'::pg_catalog.regtype AS integer_oid;
+```
+
+```text
+SET
+ integer_oid
+-------------
+          23
+(1 row)
+```
+
+- 不加别名的 `SELECT 'integer'::regtype;` 输出里第一行是一整段 `(SELECT COALESCE((SELECT oid FROM pg_catalog.pg_type ...` 文本，列宽与列名都不可读；脚本里一律写 `AS`。
+- 别名只改列名，不改结果值：仍是 `BIGINT` 的 OID。
+- 同一规则适用于五个登记类型：把 `'events'::regclass`、`'public'::regnamespace` 等写进 `SELECT` 列表时都加别名。
+
+## 9. 错误分支与 SQLSTATE
+
+`::regtype` 与 `CAST(... AS regtype)` 的输入处理不同：`::` 形式会进入登记类型解析，`CAST` 形式不会被改写，非数字文本按普通类型转换处理并报错；数字文本在 `CAST` 形式下仍可转换：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT CAST('integer' AS pg_catalog.regtype) AS cast_form;
+SELECT CAST('23' AS pg_catalog.regtype) AS cast_form_oid;
+SELECT '23'::pg_catalog.regtype::int AS int_form;
+SELECT 23::pg_catalog.regtype AS numeric_literal_cast;
+```
+
+```text
+SET
+ERROR:  22P02
+ cast_form_oid
+---------------
+            23
+(1 row)
+
+ int_form
+----------
+       23
+(1 row)
+
+ numeric_literal_cast
+----------------------
+                   23
+(1 row)
+```
+
+- `CAST('integer' AS regtype)` 返回 `22P02`（字符串无法转成整数）：`CAST` 形式不走名称解析，只接受能转成整数的文本。要按名字解析，用 `'integer'::pg_catalog.regtype` 或 `'integer'::regtype`。
+- `CAST('23' AS regtype)`、`23::regtype` 与 `'23'::regtype` 都得到 `23`。
+- `'23'::regtype::int` 把 OID 再转成 `int`，得到 `23`；登记类型结果本身是 `BIGINT`，需要 `INTEGER` 时显式转换。
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `'BOOL'`、`'Integer'`、`'tinyint'` 解析为 NULL | 名字区分大小写，且 `tinyint` 不在别名表 | 写小写 `pg_type.typname` 或已列出的引擎别名 |
+| `'missing_type'`、`'missing'` 为 NULL | 名字在对应目录里查不到 | 先查 `pg_type`/`pg_class` 核对名字；NULL 不是错误 |
+| 三部分名 `::regclass` 为 NULL | `regclass` 只在当前 catalog 里找 | 用限定名文本传给空间函数，或先 `USE` 当前 catalog |
+| `'1.5'`、`'-1'`、超大整数为 NULL | 不是合法 OID 的十进制整串 | 写不带符号的十进制整数，或改用名字 |
+| `CAST('integer' AS regtype)` 报 `22P02` | `CAST` 形式不做名字解析 | 改用 `::` 形式 |
+| SELECT 的列名是一长段 SQL | 没写列别名，列名取自改写后的表达式 | 给每个登记类型字面量加 `AS 别名` |
+
+SQLSTATE 与条件名的完整表见[错误码](/appendixes/errors/)；`22P02` 属于数据异常类。
+
+## 10. 限制与注意
+
+| 能力 | 当前行为 | 替代做法 |
+| --- | --- | --- |
+| 登记类型结果打印成名字 | 只返回 OID 数值 | 用 `format_type(oid, typemod)` 显示类型名，或查 `pg_class`/`pg_type` |
+| `regclass` 跨 catalog 解析 | 三部分名解析为空 | 传限定名文本，或先 `USE <catalog>` |
+| `regprocedure` 按参数类型区分重载 | 与 `regproc` 一样只按名字查 | 用函数名查 `pg_proc` 或函数清单 |
+| `regtype` 区分数组类型名 | `'int4[]'::regtype` 为 NULL | 按数组 OID 或 `atttypid` 比较 |
+| `regtype` 的引擎名大小写 | 大写与混合大小写不识别 | 写小写名字 |
+| `format_type` 对数组的 `typemod` | 只有 `varchar[]`、`time[]`、`timestamp[]`、`numeric[]` 等带自身修饰的数组打印修饰 | 需要声明类型时以 `pg_attribute` 的 `format_type` 为准 |
+| `format_type` 未知 OID | 返回 NULL，不报错 | 先确认 OID 来自 `pg_type` |
+
+- 登记类型不改变对象存在性检查：`'missing'::regclass` 只是 NULL，不会因为解析失败把语句变失败；`pg_relation_size` 等函数拿 NULL 参数时的行为见[system catalog](/internals/system-catalogs/)。
+- 对象 OID 是实例内编号；不要把 `'events'::regclass` 的具体数字写进文档或断言，用等值比较或 `pg_class` 查询。
+- 输出里出现 `12`、`1255` 等数字时按“实例分配”的编号理解，正文给出的类型 OID 才跨实例固定。
+
+## 11. 核对清单
+
+- 按名字取 OID 用 `'名字'::pg_catalog.regtype` / `::regclass` / `::regproc` / `::regprocedure` / `::regnamespace`，并加 `AS` 别名。
+- 类型名写小写 `pg_type.typname` 或第 2 节列出的引擎别名；名字查不到得到 NULL 而不是报错，需要过滤时用 `IS NULL`。
+- 比较对象 OID 用 `= 'schema.table'::regclass` 或 `= 'int4'::regtype`，不写死数字。
+- 需要对象名时用 `format_type`；需要对象是否存在时查 `pg_class`/`pg_type`，不靠登记类型的 NULL 判定。
+- 三部分名不用于 `::regclass`；跨 catalog 的对象名用限定名文本传给空间函数。
+- 脚本里不用 `CAST('名字' AS regtype)`；按名字解析统一用 `::` 形式，数字 OID 两种写法都可以。
+
+## 相关
+
+- [系统信息函数完整指南](/sql-language/guides/system-information-functions/)
+- [数据类型](/sql-language/data-types/)
+- [system catalog](/internals/system-catalogs/)
+- [运维定位与修复完整指南](/sql-language/guides/operational-recovery/)
+- [转换函数](/sql-language/functions-and-operators/conversion/)
+- [错误码](/appendixes/errors/)

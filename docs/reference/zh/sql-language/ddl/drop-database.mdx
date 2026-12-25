@@ -1,0 +1,389 @@
+---
+title: DROP DATABASE
+description: 逻辑删除数据库，保留元数据存储行与数据集。
+sidebar:
+  order: 30
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`DROP DATABASE` 把数据库标记为已删除（tombstone），不删除数据集数据。元数据存储行以及子树里的 schema、表一起变成 `dropped`。`pg_database` 只列 `live` 的库，所以删除后按名字查 `pg_database` 返回 0 行；要看 `dropped` 的库记录，查 `pg_relations` 的 `database` 行。语句返回 `ok` 结果集，不返回数据行。
+
+<Diagram
+src="/diagrams/drop-database.svg"
+darkSrc="/diagrams/drop-database-dark.svg"
+alt="DROP DATABASE syntax diagram"
+/>
+
+## 语法
+
+```text
+drop_database = "DROP" , "DATABASE" , [ "IF" , "EXISTS" ] , identifier ;
+```
+
+- `DROP DATABASE <name>`：名字不存在时报错 `42P01`。
+- `DROP DATABASE IF EXISTS <name>`：名字不存在时返回命令标签，不报错。
+
+## 参数
+
+| 参数 | 取值 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `IF EXISTS` | 无 | 对象不存在时不报错，返回命令标签。 | — |
+| `<name>` | 单个 identifier，可加双引号 | 要删除的数据库名。 | 缺少名字时返回 `42601` |
+
+## 描述
+
+`DROP DATABASE` 是逻辑删除。实测执行后：
+
+- `pg_database` 只列 `state = 'live'` 的库：删除后按名字查 `pg_database` 返回 0 行。
+- 元数据存储里的数据库行保留，`state` 变为 `dropped`；子树里的 schema 和 table 行也一起变成 `dropped`，`pg_relations` 仍能查到它们。
+- 位置下的数据集原样保留，不移动、不删除。
+- 名字继续被占用，同名对象处在 tombstone 时不能直接创建或恢复成别的对象；后续建同名库返回 `42P07`。
+- 结束 tombstone 有两条路：`RESTORE` 把对象恢复成 live；`PURGE` 物理删除元数据存储行和数据集，且没有逆操作。
+
+会话当前使用的默认数据库不能 `DROP`，先 `USE` 到别的数据库；实测返回 `42804`。只读注册的 `DROP` 只结束注册，不碰存储位置和位置里的 owner 记录。
+
+`DROP DATABASE` 没有 `CASCADE`，也没有一步 `PURGE` 的子句；写多余内容会返回 `42601`。它是生命周期 DDL，必须在自动提交模式下执行，显式事务里执行返回 `0A000`。
+
+## 常见场景
+
+### 1. 删除对象
+
+先创建独立数据库，再删除并核对 `pg_database` 与 `pg_relations`；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_drop;
+PURGE DATABASE IF EXISTS analytics_drop;
+CREATE DATABASE analytics_drop LOCATION '/tmp/hyleon-example/db-drop';
+DROP DATABASE analytics_drop;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics_drop';
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics_drop'
+ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+
+ object_type | schema_name |  object_name   |  state
+-------------+-------------+----------------+---------
+ database    |             | analytics_drop | dropped
+ schema      | public      | public         | dropped
+(2 rows)
+```
+
+删除后 `pg_database` 里已经查不到这一行，`pg_relations` 里数据库行与 `public` schema 行都是 `dropped`；数据没有被删除。
+
+### 2. 在脚本里幂等删除
+
+部署脚本重复执行时，第二次删除用 `IF EXISTS` 不会报错。它只抑制“对象不存在”这一类错误：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics_idem LOCATION '/tmp/hyleon-example/db-idem';
+DROP DATABASE IF EXISTS analytics_idem;
+DROP DATABASE IF EXISTS analytics_idem;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+### 3. 删除不存在的数据库
+
+不加 `IF EXISTS` 时，名字不存在是错误，不是空操作：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+DROP DATABASE analytics_retired;
+```
+
+```text
+ERROR:  42P01
+```
+
+### 4. 默认数据库不能删除
+
+会话的默认数据库不能 `DROP`。下面创建 `analytics_def` 并切进去，再尝试删除它；实测返回 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics_def LOCATION '/tmp/hyleon-example/db-def';
+USE analytics_def;
+-- ERROR: 42804
+DROP DATABASE analytics_def;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+```
+
+随后删除默认库返回：
+
+```text
+ERROR:  42804
+```
+
+切回 `hyleon` 并清理该库：
+
+```sql
+USE hyleon;
+DROP DATABASE analytics_def;
+PURGE DATABASE analytics_def;
+```
+
+### 5. 删除后不能直接重建
+
+tombstone 仍占用名字。先创建、删除，再直接创建同名数据库会返回 `42P07`，避免把还在的数据静默孤儿化；要保留数据就恢复，确认不再需要时再物理清理：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_archive;
+PURGE DATABASE IF EXISTS analytics_archive;
+CREATE DATABASE analytics_archive LOCATION '/tmp/hyleon-example/db-archive';
+DROP DATABASE analytics_archive;
+-- ERROR: 42P07
+CREATE DATABASE analytics_archive;
+RESTORE DATABASE analytics_archive;
+DROP DATABASE analytics_archive;
+PURGE DATABASE analytics_archive;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P07
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+### 6. 删除整棵子树
+
+`DROP DATABASE` 递归 tombstone 数据库下的 schema 和表，数据集留在位置下。下面先建 schema 和表，再删库并查询三层对象：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_tree;
+PURGE DATABASE IF EXISTS analytics_tree;
+CREATE DATABASE analytics_tree LOCATION '/tmp/hyleon-example/db-tree';
+CREATE SCHEMA analytics_tree.staging;
+CREATE TABLE analytics_tree.staging.events (id BIGINT);
+DROP DATABASE analytics_tree;
+SELECT object_type, schema_name, object_name, state
+FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics_tree'
+ORDER BY object_type, schema_name, object_name;
+PURGE DATABASE analytics_tree;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ ok
+----
+(0 rows)
+
+ object_type | schema_name |  object_name   |  state
+-------------+-------------+----------------+---------
+ database    |             | analytics_tree | dropped
+ schema      | public      | public         | dropped
+ schema      | staging     | staging        | dropped
+ table       | staging     | events         | dropped
+(4 rows)
+
+ ok
+----
+(0 rows)
+```
+
+### 7. 删除只读注册
+
+只读注册不拥有位置。删除它只结束注册，源库继续是 `live`，位置与数据不动：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_ro;
+PURGE DATABASE IF EXISTS analytics_ro;
+DROP DATABASE IF EXISTS analytics_ro_src;
+PURGE DATABASE IF EXISTS analytics_ro_src;
+CREATE DATABASE analytics_ro_src LOCATION '/tmp/hyleon-example/db-ro';
+CREATE DATABASE analytics_ro LOCATION '/tmp/hyleon-example/db-ro' WITH (READ_ONLY = true);
+DROP DATABASE analytics_ro;
+SELECT datname, ownership, state FROM pg_catalog.pg_database
+WHERE datname IN ('analytics_ro_src', 'analytics_ro') ORDER BY datname;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics_ro' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+     datname      | ownership | state
+------------------+-----------+-------
+ analytics_ro_src | managed   | live
+(1 row)
+
+ object_type | object_name  |  state
+-------------+--------------+---------
+ database    | analytics_ro | dropped
+(1 row)
+```
+
+`pg_database` 只列 `live` 的库，删除后只剩源库 `analytics_ro_src`；只读注册 `analytics_ro` 的 `dropped` 状态在 `pg_relations` 的 `database` 行里看到。源库仍为 `live`；要清理数据时对源库执行 `DROP` 与 `PURGE`。
+
+### 8. 非法尾部子句
+
+`DROP DATABASE` 没有 `CASCADE`，也没有一步 `PURGE` 的子句；写多余内容或漏写数据库名都会返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+DROP DATABASE analytics PURGE;
+-- ERROR: 42601
+DROP DATABASE;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+```
+
+物理清理要另发 `PURGE DATABASE`。
+
+### 9. 显式事务里不能删除
+
+生命周期 DDL 必须在自动提交下执行；事务里执行 `DROP DATABASE` 返回 `0A000`，回滚后不变：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+DROP DATABASE analytics_drop;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 42P01 | 未写 `IF EXISTS`，且数据库名不存在。 | 补 `IF EXISTS`，或先确认名字。 |
+| 42P07（后续 `CREATE` 时） | 名字仍被 tombstone 占用。 | 先 `RESTORE` 或 `PURGE`。 |
+| 42804 | 删除会话当前使用的默认数据库。 | 先 `USE` 到其它数据库。 |
+| 42601 | 尾部写了 `PURGE`、`CASCADE` 等多余子句，或缺少数据库名。 | 去掉子句；物理清理另发 `PURGE`。 |
+| 0A000 | 在显式事务里执行生命周期 DDL。 | 放到事务外执行。 |
+| `DROP DATABASE IF EXISTS` 对不存在名字 | 幂等抑制错误。 | 返回命令标签，不报错。 |
+| 只读注册被删除 | 只结束注册，不删位置与源库数据。 | 核对源库状态后再决定是否清理。 |
+| 删除后按名字查 `pg_database` 返回 0 行 | `pg_database` 只列 `live` 的库。 | 查 `pg_relations` 的 `database` 行看 `dropped` 状态与位置。 |
+
+## 相关
+
+- [CREATE DATABASE](/sql-language/ddl/create-database/)
+- [RESTORE](/sql-language/ddl/restore/)
+- [PURGE](/sql-language/ddl/purge/)
+- [ALTER TABLE](/sql-language/ddl/alter-table/)

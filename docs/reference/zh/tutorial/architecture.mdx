@@ -1,0 +1,440 @@
+---
+title: 架构总览
+description: 快速开始：跟着一条请求走一遍，从建连、对象解析、读取到提交，观察每一层留下的实测输出。
+sidebar:
+  order: 45
+---
+
+## 本章范围
+
+学完[system catalog 与元数据](/tutorial/system-catalogs/)与[备份与恢复](/tutorial/backup-restore/)后，用本页跟着一条请求从连接走到提交，亲手看每一层能观察到什么。本页只做向导：组件分工、请求路径参考表、部署形态与容量模板的完整说明见[架构总览](/internals/architecture/)，数据读写见[数据存储](/internals/data-plane/)，对象记录见[元数据存储与 catalog](/internals/metadata/)。示例在验证实例上执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误段先 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+全页按一条请求的顺序组织：建连与会话 → 建表与对象解析 → 计划与读取 → 写入与提交 → 故障域。各节 SQL 块按顺序衔接，从头跑一遍就能得到本文的全部输出；`MetricsJSON` 的版本号与 `size_bytes`、空间字节、`location` 随实例、数据与执行次数变化，正文只说明字段含义。
+
+## 1. 建连与会话
+
+请求从建连开始：会话带上部署配置的默认值（`timezone`、`search_path`、`server_version`）和当前 catalog。先离开示例库，删掉旧的 `analytics` 再重建，然后切进新库核对会话状态。`USE` 切换会话默认 catalog，不能删会话所在的 catalog，所以先 `USE hyleon`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SHOW DATABASES;
+SHOW timezone;
+SHOW search_path;
+SELECT current_database() AS db, current_schema() AS schema;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+   name    | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+    db     | schema
+-----------+--------
+ analytics | public
+(1 row)
+```
+
+- `CREATE DATABASE`、`DROP DATABASE` 与 `PURGE DATABASE` 返回真实的 `ok` 结果集（`(0 rows)`），照录不删；`USE` 返回命令标签 `SET`，`SHOW` 只返回结果表。
+- `location` 来自 `[[catalog]]` 配置；`hyleon_ro` 的 `ownership` 是 `read-only`，第 5 节会看到它拒写。
+- 会话级设置只影响当前连接。`SET` 改值、`RESET` 回到启动值，新连接永远从启动值开始：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW timezone;
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+## 2. 建表与对象解析
+
+下一条请求建表并写入。解析阶段解析名字与类型，绑定阶段向元数据存储读对象状态。建完表后看三样东西：查询结果（数据在数据集里）、`DESCRIBE` 的列定义、`pg_relations` 的对象状态与位置（记录在元数据存储里）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events (
+  id BIGINT,
+  label VARCHAR,
+  payload JSON
+);
+INSERT INTO public.events VALUES
+  (1, 'alpha', '{"source":"web"}'),
+  (2, 'beta', '{"source":"app"}');
+SELECT id, label FROM public.events ORDER BY id;
+DESCRIBE public.events;
+SELECT object_type, schema_name, object_name, state, location
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ label       | VARCHAR     | YES  |     |         |
+ payload     | JSON        | YES  |     |         |
+(3 rows)
+
+ object_type | schema_name | object_name | state |                 location
+-------------+-------------+-------------+-------+-------------------------------------------
+ table       | public      | events      | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `CREATE TABLE` 只返回命令标签；`INSERT` 先返回一张 `Count` 结果表再返回 `INSERT 0 2`。对象状态在 `pg_relations` 里是 `live`，`location` 指向数据集路径——表数据在数据集里，元数据存储只记录“这张表在哪里”。
+- 写错查询时 SQLSTATE 直接指出阶段：`42601` 是语法错误（还没进入对象解析），`42P01`、`42703`、`42883` 分别是表、列、函数不存在（绑定阶段）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT * FORM public.events;
+-- ERROR: 42P01
+SELECT * FROM public.missing_events;
+-- ERROR: 42703
+SELECT missing_col FROM public.events;
+-- ERROR: 42883
+SELECT missing_fn(1);
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42P01
+ERROR:  42703
+ERROR:  42883
+```
+
+## 3. 计划与读取
+
+查询进入计划阶段，生成物理计划；执行层决定访问路径，过滤与投影尽量下推到数据读取。给 `label` 建单列索引 `events_idx`，然后用 `EXPLAIN` 看计划里的过滤与扫描，再执行同一条查询：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX IF NOT EXISTS events_idx ON public.events USING BTREE (label);
+SHOW INDEXES FROM analytics.public.events;
+EXPLAIN SELECT id, label FROM public.events WHERE label = 'alpha' ORDER BY id;
+SELECT id, label FROM public.events WHERE label = 'alpha' ORDER BY id;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | label   |            2 |       1462 | {}
+(1 row)
+
+  explain_key  |                                 explain_value
+---------------+--------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                            +
+               | └── Projection_2, rows=1                                                      +
+               |     └── LanceTableScan_1, path=events.lance, Filters=(label = 'alpha'), rows=1+
+               |
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+(1 row)
+```
+
+- `CREATE INDEX` 返回 `Mode`、`Target` 与 `MetricsJSON` 三列，版本号、`segments_*` 与 `size_bytes` 随实例与执行次数变化；`SHOW INDEXES` 确认索引已经落在 `events` 上。
+- 计划里能看到三层：`OrderBy` → `Projection` → 表扫描；`Filters=(label = 'alpha')` 与投影列都在扫描节点上，说明过滤与投影下推到了读取阶段。扫描节点名与列宽随版本变化，看结构看字段不看字面。
+
+## 4. 写入与提交
+
+写入提交新版本：显式事务里的修改在 `COMMIT` 前只有本会话可见，`ROLLBACK` 之后不留下行。提交后版本推进，对象状态不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (3, 'gamma', '{"source":"web"}');
+SELECT count(*) AS in_tx FROM public.events;
+COMMIT;
+SELECT count(*) AS committed FROM public.events;
+BEGIN;
+INSERT INTO public.events VALUES (4, 'delta', '{"source":"app"}');
+ROLLBACK;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ in_tx
+-------
+     3
+(1 row)
+
+COMMIT
+ committed
+-----------
+         3
+(1 row)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+```
+
+- `COMMIT` 之前本会话读到 3 行；提交后 `committed` 也是 3。第二条 `INSERT` 回滚后，表里只剩 `alpha`、`beta`、`gamma` 三行，`delta` 不在列表里。
+- 空间数字不落库，查询时从数据集元信息计算；对象位置在 `pg_relations` 里，索引定义在 `pg_indexes` 里。下面 `size_bytes` 的输出随实例、数据与执行次数变化：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT indexname AS index_name, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events' ORDER BY indexname;
+SELECT pg_relation_size('analytics.public.events') AS size_bytes;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname IN ('analytics', 'hyleon') ORDER BY datname;
+```
+
+```text
+SET
+ index_name |                              indexdef
+------------+--------------------------------------------------------------------
+ events_idx | CREATE INDEX "events_idx" ON "public"."events" USING BTREE (label)
+(1 row)
+
+ size_bytes
+------------
+      38206
+(1 row)
+
+  datname  | state
+-----------+-------
+ hyleon     | live
+ analytics | live
+(2 rows)
+```
+
+## 5. 故障域
+
+出问题时先判断在哪一层。`DROP TABLE` 只把对象状态改成 `dropped`，`RESTORE TABLE` 改回 `live`，两步都只动元数据存储行、不复制数据：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+RESTORE TABLE public.events;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+DROP TABLE
+ object_type | object_name |  state
+-------------+-------------+---------
+ table       | events      | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ rows
+------
+    3
+(1 row)
+```
+
+接着看两类典型边界：只读 catalog 上的写入在接入层被拒（`25006`）；catalog 级 DDL 放进显式事务，在提交前就报 `0A000`，事务进入失败状态后其他语句也报 `25P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.public.events (id BIGINT);
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+DROP DATABASE analytics;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+SELECT count(*) AS rows FROM analytics.public.events;
+```
+
+```text
+SET
+ERROR:  25006
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+ rows
+------
+    3
+(1 row)
+```
+
+- `25006` 表示目标 catalog 只读：读仍然可用，写入要换可写 catalog。
+- `0A000` 表示语句不支持放在显式事务里；`25P02` 是事务失败后的连带结果，不是它自己的错误。`ROLLBACK` 之后会话恢复可用，回滚没有改变已提交的行数。
+
+| 故障域 | 先查 | 常见 SQLSTATE |
+| --- | --- | --- |
+| 接入与会话 | 认证、连接参数、连接上限 | `28P01`、`28000`、`53300` |
+| 语句与计划 | 对象名、类型、语法与统计 | `42P01`、`42601`、`42804` |
+| 数据读取 | 数据集位置、文件与空间 | `58030`、`25006` |
+| 提交与并发 | 事务状态、数据版本与冲突 | `40001`、`0A000` |
+| 维护与空间 | 保留集合、回收与维护记录 | `25006`、`57014` |
+| 扩展与函数 | 扩展状态、库路径与签名 | `58030`、`42501` |
+| 配置 | 启动日志、配置键与退出码 | 退出码 1/2 |
+| 进程 | 探针、日志与资源上限 | 连接超时或进程退出 |
+
+## 6. 常见误区
+
+- 把元数据存储记录当表数据；两者分开备份与维护。
+- 对象问题查数据存储或会话；对象身份与状态在元数据存储里。
+- 数据问题只查元数据存储行；实际数据版本与文件在数据集前缀。
+- 以为 `DROP` 会删除数据；逻辑删除仍保留数据，`PURGE` 才物理清理。
+- 以为存在后台自动维护；维护语句由外部调度执行。
+- 把会话设置当全局配置；`SET` 只影响当前会话。
+- 跨层猜问题；按请求阶段找主责组件与观察点。
+
+## 7. 排障思路
+
+1. 判断问题阶段：建连、解析绑定、计划、读取、提交或返回。
+2. 连接问题查接入层与会话参数。
+3. 对象问题查 system catalog 与 `pg_relations`。
+4. 数据读取问题查数据集前缀、文件与扫描行数。
+5. 提交与并发问题查事务状态、数据版本与冲突 SQLSTATE。
+6. 空间与回收问题查空间函数与维护记录。
+7. 扩展与函数问题查加载状态与函数声明。
+8. 记录阶段、组件、SQLSTATE 与处理动作。
+
+## 8. 检查清单
+
+- 能说出组件职责与边界。
+- 能按请求阶段定位主责组件。
+- 知道对象状态、数据版本与会话状态的归属。
+- 按部署形态理解容量关注点。
+- 运维动作与对应机制匹配。
+- 示例执行完后停止本地实例并清理临时目录。
+- 能按故障域给出排查入口与 SQLSTATE。
+
+## 9. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| hyleon-server 是单进程吗 | 是；连接、会话与挂载的 catalog 都在进程内 |
+| 表数据存在哪里 | 数据集存储；元数据存储只记录位置与元数据 |
+| 移动表会复制数据吗 | 不会；只改元数据存储记录 |
+| 空间数字持久化吗 | 不；查询时从数据集元信息计算 |
+| 有后台自动维护吗 | 没有；维护语句由外部调度执行 |
+| 怎么定位问题在哪个组件 | 按请求阶段与观察点找主责组件 |
+| 只读共享能写吗 | 不能；写路径返回 `25006` |
+
+## 10. 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 单进程服务 | 进程退出影响所有连接 | 按部署形态规划冗余与回退 |
+| 无后台自动维护 | 旧版本与空间累积 | 计划任务执行维护 |
+| catalog 与数据分处存储 | 需成对备份与恢复 | 按备份流程统一时点 |
+| 只读 catalog 拒绝写入 | 返回 `25006` | 写入可写实例 |
+| 元数据后端影响备份 | 共享后端需单独备份 | 按部署方案管理 metadata |
+
+## 11. 相关
+
+- [架构总览](/internals/architecture/)：组件分工、请求路径参考表、部署形态与容量模板
+- [数据存储](/internals/data-plane/)：表数据如何组织与读写
+- [元数据存储与 catalog](/internals/metadata/)：对象记录在哪里
+- [system catalog 与元数据](/tutorial/system-catalogs/)
+- [备份与恢复](/tutorial/backup-restore/)
+- [快速开始](/tutorial/)

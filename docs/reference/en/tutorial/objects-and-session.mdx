@@ -1,0 +1,645 @@
+---
+title: Temporary objects, secrets and reusable definitions
+description: "Quick start: use temporary tables and views as session-local staging, store external access credentials in secrets, reuse expressions with macros, and define enum types, with measured output and SQLSTATE."
+sidebar:
+  order: 17.6
+---
+
+## Scope
+
+After [Text and binary encoding](/en/tutorial/encoding-text-and-binary/) and [Views](/en/tutorial/views/), work through four object kinds that are not ordinary tables: temporary tables and views that exist only in the current connection, secrets that hold external access credentials, macros that save an expression or query under a name, and enum types created with `CREATE TYPE` to constrain a value list. For the full object model and error branches see [Temporary objects and session work data](/en/sql-language/guides/temporary-objects/) and [Secrets and credentials](/en/sql-language/guides/secrets-and-credentials/); for statement syntax see [CREATE SECRET](/en/sql-language/ddl/create-secret/), [CREATE MACRO](/en/sql-language/ddl/create-macro/) and [CREATE TYPE](/en/sql-language/ddl/create-type/).
+
+Examples run in the `public` schema of the `analytics` database. Output was captured with `psql -X -P pager=off` and trailing whitespace removed; error examples use `\set VERBOSITY sqlstate` to keep only the SQLSTATE and mark the statement with `-- ERROR: <SQLSTATE>`. The absolute path of `secret_directory` and deployment-level settings vary by deployment, so prose only states what they mean. The values `AKIDEXAMPLE` and `secret-example` in this page are placeholders; never replace them with real credentials.
+
+## 1. Prepare the example database and table
+
+Switch back to the default catalog, rebuild `analytics`, then create `public.events` with three rows: two kinds and three amounts. The staging tables, macros and views below all build on these three rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount BIGINT);
+INSERT INTO public.events VALUES
+  (1, 'login', 10),
+  (2, 'logout', 20),
+  (3, 'login', 30);
+SELECT id, kind, amount FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |     10
+  2 | logout |     20
+  3 | login  |     30
+(3 rows)
+```
+
+- `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` return `ok` result sets; psql shows `USE` as `SET`.
+- The page can be rerun: the opening `USE hyleon`, `DROP` and `PURGE` clear the previous run and rebuild in fixed order.
+- Every temporary object in the following sections is dropped right away; at the end only `public.events` remains in `analytics`.
+
+## 2. Temporary tables
+
+`CREATE TEMPORARY TABLE` creates a table that belongs to the current connection. You can write, query and aggregate it like a persistent table, but it never enters the catalog and never touches persistent tables. Create `stage_events` with two rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TEMPORARY TABLE stage_events (id BIGINT, kind VARCHAR, amount BIGINT);
+INSERT INTO stage_events VALUES
+  (1, 'login', 10),
+  (3, 'login', 30);
+SELECT id, kind, amount FROM stage_events ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | kind  | amount
+----+-------+--------
+  1 | login |     10
+  3 | login |     30
+(2 rows)
+```
+
+- An unqualified temporary table name resolves to the session's temporary schema, not to a table under `public` through `search_path`.
+- Writes return the same tags as persistent tables: `INSERT 0 2`.
+- A temporary table exists only in the current connection; other connections cannot see it.
+
+A temporary table is not registered in the metadata store. `information_schema.tables` finds it (`table_catalog` is `temp`, `table_schema` is `main`, `table_type` is `LOCAL TEMPORARY`); `pg_class.relpersistence` is `t`; `pg_relations` does not find it at all:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT table_catalog, table_schema, table_name, table_type
+FROM information_schema.tables
+WHERE table_name = 'stage_events';
+SELECT relname, relkind, relpersistence
+FROM pg_catalog.pg_class
+WHERE relname = 'stage_events';
+SELECT count(*) AS in_pg_relations
+FROM pg_catalog.pg_relations
+WHERE object_name = 'stage_events';
+```
+
+```text
+ table_catalog | table_schema |  table_name  |   table_type
+---------------+--------------+--------------+-----------------
+ temp          | main         | stage_events | LOCAL TEMPORARY
+(1 row)
+
+   relname    | relkind | relpersistence
+--------------+---------+----------------
+ stage_events | r       | t
+(1 row)
+
+ in_pg_relations
+-----------------
+               0
+(1 row)
+```
+
+- `table_catalog` is `temp` and `table_schema` is `main`, unlike the `hyleon` / `public` of persistent tables.
+- `pg_relations` registers persistent objects only and cannot find the temporary table; when troubleshooting "where did the table go", check `information_schema.tables` or `pg_class` first.
+- `SHOW TABLES` and `pg_catalog.pg_tables` do not list temporary tables either.
+
+When a temporary table shares a name with a persistent table, the unqualified name resolves to the temporary table first, while `public.events` still points at the persistent table:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TEMPORARY TABLE events (id BIGINT, kind VARCHAR, amount BIGINT);
+INSERT INTO events VALUES (99, 'temp', 1);
+SELECT id, kind, amount FROM events ORDER BY id;
+SELECT id, kind, amount FROM public.events ORDER BY id;
+DROP TABLE events;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | kind | amount
+----+------+--------
+ 99 | temp |      1
+(1 row)
+
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |     10
+  2 | logout |     20
+  3 | login  |     30
+(3 rows)
+
+DROP TABLE
+```
+
+- Unqualified `events` resolves to the temporary table and returns one row; `public.events` still returns three rows.
+- `DROP TABLE events` drops the temporary table; the persistent table is untouched.
+
+Temporary tables are handy for ETL staging: derive a result with `CREATE TEMPORARY TABLE ... AS`, then write it back or aggregate it. `DESCRIBE` shows columns and types, and after `DROP` the object is gone and querying it reports `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TEMPORARY TABLE staging AS
+  SELECT id, kind, amount * 2 AS doubled
+  FROM public.events
+  WHERE kind = 'login';
+DESCRIBE SELECT * FROM staging;
+SELECT id, kind, doubled FROM staging ORDER BY id;
+DROP TABLE staging;
+```
+
+```text
+SELECT 2
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ doubled     | BIGINT      | YES  |     |         |
+(3 rows)
+
+ id | kind  | doubled
+----+-------+---------
+  1 | login |      20
+  3 | login |      60
+(2 rows)
+
+DROP TABLE
+```
+
+- `CREATE TEMPORARY TABLE ... AS` returns `SELECT 2` (the derived row count), not a command tag.
+- The type of `doubled` is inferred from the expression as `BIGINT`.
+- Drop derived tables when done; they take no metadata store row and disappear when the connection ends.
+
+Temporary tables support neither indexes nor statistics or maintenance: `CREATE INDEX` and `ANALYZE TABLE` report `42P01` and `OPTIMIZE` reports `58030`; `pg_class.reltuples` shows the live row count:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TEMPORARY TABLE t_maint (id BIGINT, label VARCHAR);
+INSERT INTO t_maint VALUES (1, 'a'), (2, 'b');
+-- ERROR: 42P01
+CREATE INDEX t_maint_idx ON t_maint (id);
+-- ERROR: 42P01
+ANALYZE TABLE t_maint;
+-- ERROR: 58030
+OPTIMIZE t_maint;
+SELECT relname, reltuples FROM pg_catalog.pg_class WHERE relname = 't_maint';
+DROP TABLE t_maint;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  58030
+ relname | reltuples
+---------+-----------
+ t_maint |         2
+(1 row)
+
+DROP TABLE
+```
+
+- These statements resolve objects through the catalog and cannot find a temporary table; land the data in a persistent table when you need indexes or statistics.
+- A temporary table stays usable after failed maintenance, and `DROP` still works.
+
+## 3. Temporary views
+
+`CREATE TEMPORARY VIEW` creates a view definition that belongs to the current connection. Like a temporary table it is absent from `pg_relations`, and in `pg_class` its `relkind` is `v` and `relpersistence` is `t`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TEMPORARY VIEW login_totals AS
+  SELECT kind, sum(amount) AS total
+  FROM public.events
+  WHERE kind = 'login'
+  GROUP BY kind;
+SELECT kind, total FROM login_totals;
+SELECT relname, relkind, relpersistence
+FROM pg_catalog.pg_class
+WHERE relname = 'login_totals';
+SELECT count(*) AS in_relations
+FROM pg_catalog.pg_relations
+WHERE object_name = 'login_totals';
+DROP VIEW login_totals;
+```
+
+```text
+CREATE VIEW
+ kind  | total
+-------+-------
+ login |    40
+(1 row)
+
+   relname    | relkind | relpersistence
+--------------+---------+----------------
+ login_totals | v       | t
+(1 row)
+
+ in_relations
+--------------
+            0
+(1 row)
+
+DROP VIEW
+```
+
+- Creating and dropping a temporary view print `CREATE VIEW` / `DROP VIEW`, without the word `TEMPORARY`.
+- A temporary view can reference persistent and temporary tables; after `DROP` it is gone and other connections never saw it.
+
+## 4. Session scope of temporary objects
+
+Temporary objects belong to the current connection: `USE` to another catalog leaves them reachable by name; `DISCARD ALL` resets session settings but keeps them; a temporary object created inside an explicit transaction disappears on `ROLLBACK`, while a temporary table created outside a transaction keeps its rows when writes inside a transaction roll back:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TEMPORARY TABLE t_scope (id BIGINT);
+INSERT INTO t_scope VALUES (1), (2);
+USE hyleon;
+SELECT count(*) AS in_hyleon FROM t_scope;
+USE analytics;
+BEGIN;
+INSERT INTO t_scope VALUES (99);
+ROLLBACK;
+SELECT id FROM t_scope ORDER BY id;
+DISCARD ALL;
+SELECT count(*) AS after_discard FROM t_scope;
+BEGIN;
+CREATE TEMPORARY TABLE t_rb (id BIGINT);
+ROLLBACK;
+-- ERROR: 42P01
+SELECT count(*) FROM t_rb;
+DROP TABLE t_scope;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+SET
+ in_hyleon
+----------
+        2
+(1 row)
+
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ id
+----
+  1
+  2
+(2 rows)
+
+DISCARD ALL
+ after_discard
+---------------
+             2
+(1 row)
+
+BEGIN
+CREATE TABLE
+ROLLBACK
+ERROR:  42P01
+DROP TABLE
+```
+
+- Temporary objects are not owned by the current catalog: after `USE hyleon`, `t_scope` is still queryable, and its `table_catalog` in `information_schema.tables` is always `temp`.
+- `DISCARD ALL` leaves `t_scope` in place with the same row count; connection-pool reset must `DROP` explicitly.
+- A temporary table created inside a transaction vanishes on `ROLLBACK` and reports `42P01` afterwards; a table created outside a transaction keeps its rows when writes inside a transaction roll back.
+
+## 5. Secret credential objects
+
+`CREATE SECRET` declares a named credential object that stores access parameters for object storage or external services. The name, `TYPE` and options decide which addresses the secret matches and where it is stored; a successful create returns `CREATE SECRET` and never echoes credential values:
+
+```sql
+\set VERBOSITY sqlstate
+DROP SECRET IF EXISTS tutorial_s3;
+CREATE SECRET tutorial_s3 (
+  TYPE S3,
+  KEY_ID 'AKIDEXAMPLE',
+  SECRET 'secret-example',
+  REGION 'us-east-1'
+);
+```
+
+```text
+DROP SECRET
+CREATE SECRET
+```
+
+- Without `SCOPE`, the type's default scope applies; for s3 that is the `s3://`, `s3n://` and `s3a://` prefixes.
+- Credential values (`KEY_ID`, `SECRET`) are not echoed; `CREATE SECRET` returns a command tag, not a result row.
+- A secret created without options is temporary and lives only in the current process; to keep it across restarts add `PERSISTENT` and confirm the deployment setting `allow_persistent_secrets` is `true`.
+
+`OR REPLACE` rewrites a same-named secret and `IF NOT EXISTS` skips an existing name; creating a duplicate name directly reports `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+DROP SECRET IF EXISTS tutorial_s3;
+CREATE SECRET tutorial_s3 (TYPE S3, KEY_ID 'AKIDEXAMPLE', SECRET 'secret-example', REGION 'us-east-1');
+-- ERROR: 22P02
+CREATE SECRET tutorial_s3 (TYPE S3, KEY_ID 'AKIDEXAMPLE', SECRET 'secret-example', REGION 'us-east-1');
+CREATE SECRET IF NOT EXISTS tutorial_s3 (TYPE S3, KEY_ID 'other-key', SECRET 'other-secret', REGION 'us-east-1');
+CREATE OR REPLACE SECRET tutorial_s3 (TYPE S3, KEY_ID 'AKIDEXAMPLE', SECRET 'secret-rotated', REGION 'us-east-1');
+DROP SECRET tutorial_s3;
+```
+
+```text
+DROP SECRET
+CREATE SECRET
+ERROR:  22P02
+CREATE SECRET
+CREATE SECRET
+DROP SECRET
+```
+
+- Creating a duplicate name without `OR REPLACE` or `IF NOT EXISTS` reports `22P02`.
+- `IF NOT EXISTS` does not overwrite existing credentials; use `CREATE OR REPLACE SECRET` to rotate.
+- After `DROP SECRET` the name is gone; `DROP SECRET` on a missing name reports `22P02`, so scripts use `IF EXISTS`.
+
+Error branches: an unknown type or a missing required option reports `22P02`, an option name not in the type's parameter table reports `42804`, and dropping a missing name reports `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+DROP SECRET IF EXISTS tutorial_bad;
+-- ERROR: 22P02
+CREATE SECRET tutorial_bad (TYPE nosuch, KEY_ID 'AKIDEXAMPLE');
+-- ERROR: 42804
+CREATE SECRET tutorial_bad (TYPE S3, KEY_ID 'AKIDEXAMPLE', NOPE 'x');
+-- ERROR: 22P02
+DROP SECRET tutorial_bad;
+```
+
+```text
+DROP SECRET
+ERROR:  22P02
+ERROR:  42804
+ERROR:  22P02
+```
+
+- `22P02` is invalid input (unknown type, missing required option, missing object); `42804` is an option name not in the parameter table.
+- Option names are case-insensitive; never write credential values into prose, logs or tickets, and this page uses placeholders only.
+- For more secret types, `SCOPE`, persistent storage and redaction see [Secrets and credentials](/en/sql-language/guides/secrets-and-credentials/).
+
+## 6. Macros
+
+`CREATE MACRO` saves an expression or query under a name: a scalar macro returns one expression, a table macro returns a table. Create the scalar macro `double_it`, call it on a constant and on table columns, then drop it:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE MACRO double_it(x) AS x * 2;
+SELECT double_it(21) AS doubled;
+SELECT id, double_it(amount) AS doubled FROM public.events ORDER BY id;
+DROP MACRO double_it;
+```
+
+```text
+SET
+CREATE MACRO
+ doubled
+---------
+      42
+(1 row)
+
+ id | doubled
+----+---------
+  1 |      20
+  2 |      40
+  3 |      60
+(3 rows)
+
+DROP MACRO
+```
+
+- A macro body is not evaluated at creation; each call recomputes with the supplied values.
+- A macro behaves like an ordinary function in `SELECT` lists and expressions; alias the column at the call site.
+- Removal uses `DROP MACRO`; calling it afterwards reports `42883` (no function or macro with that name).
+
+A table macro returns a query result and is called in `FROM`; filter the `login` rows into a table macro and order by a column:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE MACRO login_rows() AS TABLE
+  SELECT id, amount FROM public.events WHERE kind = 'login';
+SELECT id, amount FROM login_rows() ORDER BY id;
+DROP MACRO login_rows;
+```
+
+```text
+CREATE MACRO
+ id | amount
+----+--------
+  1 |     10
+  3 |     30
+(2 rows)
+
+DROP MACRO
+```
+
+- A table macro re-executes its query on every call; `FROM login_rows()` still accepts `WHERE` and `ORDER BY`.
+- Column names come from the query in the definition; `DROP MACRO` removes the definition without affecting the table it reads.
+- `CREATE FUNCTION` is handled as a user-defined function statement in Hyleon; use `CREATE MACRO` for macros and see [User-defined functions](/en/tutorial/user-functions/) for function declarations. For full macro behavior (creation-time validation, scope and the `DROP FUNCTION` difference) see the [Macros guide](/en/sql-language/guides/macros/).
+
+### Trigger syntax parses but does not run
+
+Triggers are often grouped with macros as "reusable logic": `CREATE TRIGGER` syntax parses, but this version has no execution path and reports `0A000` at creation. Create an audit table as the trigger body target first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.audit (id BIGINT, kind VARCHAR);
+-- ERROR: 0A000
+CREATE TRIGGER trg_events AFTER INSERT ON public.events
+FOR EACH ROW
+INSERT INTO public.audit VALUES (NEW.id, NEW.kind);
+DROP TABLE public.audit;
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  0A000
+DROP TABLE
+```
+
+- Trigger syntax is accepted, but `CREATE TRIGGER` returns `0A000` during execution and does not register a usable object.
+- Combine macros or a transaction in the application layer for change-coupled logic; do not rely on triggers for consistency. See [CREATE TRIGGER](/en/sql-language/ddl/create-trigger/) for statement details.
+
+## 7. Enum types
+
+`CREATE TYPE ... AS ENUM (...)` defines a constrained set of text labels; an enum value in an expression has the enum type, and `typeof` shows its value list. In a table column it is stored and shown as `VARCHAR`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+SELECT typeof('happy'::mood) AS t;
+CREATE TABLE public.feelings (id BIGINT, feeling mood);
+DESCRIBE SELECT * FROM public.feelings;
+DROP TABLE public.feelings;
+DROP TYPE mood;
+```
+
+```text
+CREATE TYPE
+             t
+----------------------------
+ ENUM('sad', 'ok', 'happy')
+(1 row)
+
+CREATE TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ feeling     | VARCHAR     | YES  |     |         |
+(2 rows)
+
+DROP TABLE
+DROP TYPE
+```
+
+- Enum values follow declaration order, not literal text order; cast to `::VARCHAR` when text is needed.
+- Creating a table with an enum type succeeds, but `DESCRIBE` shows the column type as `VARCHAR`: values are not checked after landing, so keep validation in the application layer.
+- Creating a duplicate type reports `42P07` and dropping a missing type reports `42P01`; columns land as `VARCHAR`, so dropping the type does not affect existing tables.
+
+Dropping a missing type and creating a duplicate both fail; dropping the name first lets the block rerun:
+
+```sql
+\set VERBOSITY sqlstate
+DROP TYPE IF EXISTS custom_mood;
+-- ERROR: 42P01
+DROP TYPE custom_mood;
+CREATE TYPE custom_mood AS ENUM ('sad', 'ok', 'happy');
+-- ERROR: 42P07
+CREATE TYPE custom_mood AS ENUM ('sad', 'ok', 'happy');
+SELECT typeof('happy'::custom_mood) AS t;
+DROP TYPE custom_mood;
+```
+
+```text
+DROP TYPE
+ERROR:  42P01
+CREATE TYPE
+ERROR:  42P07
+             t
+----------------------------
+ ENUM('sad', 'ok', 'happy')
+(1 row)
+
+DROP TYPE
+```
+
+- `DROP TYPE` on a missing type reports `42P01`; scripts use `DROP TYPE IF EXISTS`.
+- `CREATE TYPE` on a duplicate name reports `42P07`; drop first when a block must repeat.
+
+## 8. Common pitfalls
+
+| Writing | Actual result | Correct approach |
+| --- | --- | --- |
+| `SHOW TABLES` after `CREATE TEMP TABLE t` | Not listed; `SHOW TABLES` lists persistent tables only | Use `information_schema.tables` or `pg_class` |
+| `CREATE INDEX` on a temporary table | Reports `42P01` | Land the data in a persistent table when you need indexes |
+| Looking up a temporary table in `pg_relations` | Not found | Use `information_schema.tables` or `pg_class` |
+| Expecting `DISCARD ALL` to drop temporary tables | They remain | `DROP` explicitly on connection reset |
+| `CREATE SECRET` with an existing name | Reports `22P02` | Use `CREATE OR REPLACE SECRET` or `IF NOT EXISTS` |
+| Unknown option `NOPE` on an s3 secret | Reports `42804` | Use option names from the type's parameter table |
+| Treating `CREATE FUNCTION` as a macro | Handled as a user-defined function statement | Use `CREATE MACRO` for macros |
+| Expecting enum columns to validate values on write | Columns store `VARCHAR` without validation | Validate values in the application layer |
+| Expecting dropping a type to validate or change existing columns | Columns are `VARCHAR`; dropping the type leaves tables intact | Keep value constraints in the application and trust `DESCRIBE` for column types |
+
+## 9. Limits
+
+- Temporary objects are visible only to the current connection and vanish when the session ends; they are not written to catalog tables such as `pg_relations` and `hyleon_table`.
+- Temporary tables have no indexes or maintenance: `CREATE INDEX` and `ANALYZE TABLE` report `42P01`, and `OPTIMIZE` reports `58030`.
+- A temporary view cannot replace a same-named persistent object; name conflicts follow `CREATE VIEW` rules.
+- Secret credentials are never echoed; persistent secrets need the deployment setting `allow_persistent_secrets` set to `true` and a writable `secret_directory`.
+- Enum columns degrade to `VARCHAR` after landing and are not validated on write; type labels are defined only by `CREATE TYPE`, and `ALTER TYPE` cannot append values.
+- Trigger syntax parses, but this version has no execution path: `CREATE TRIGGER` reports `0A000`.
+
+## 10. Related
+
+- Temporary objects and session work data: [Temporary objects and session work data](/en/sql-language/guides/temporary-objects/).
+- Full secret model and error branches: [Secrets and credentials](/en/sql-language/guides/secrets-and-credentials/).
+- Views and sequences: [Views](/en/tutorial/views/), [Sequences](/en/tutorial/sequences/).
+- User-defined functions and extensions: [User-defined functions](/en/tutorial/user-functions/), [Extensions and user functions](/en/tutorial/extensions/).
+- Types and compound values: [Data types](/en/tutorial/data-types/), [Compound types and four semi-structured values](/en/tutorial/structs-and-lists/).
+- Error code appendix: [Error codes](/en/appendixes/errors/).
+
+## Clean up
+
+Temporary objects and secrets were dropped in their sections; finally drop the example table and database:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+DROP TABLE
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```

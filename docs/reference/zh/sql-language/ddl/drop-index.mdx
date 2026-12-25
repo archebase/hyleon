@@ -1,0 +1,334 @@
+---
+title: DROP INDEX
+description: 删除索引的元数据存储行；索引文件由 VACUUM 回收。
+sidebar:
+  order: 140
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`DROP INDEX` 删除一个索引的元数据存储行。它只写索引名，不接受 `ON <table>`：索引是 catalog 对象，目标由它自己的元数据存储行决定。语句返回 `Count` 结果集（实测为 0 行）。
+
+<Diagram
+src="/diagrams/drop-index.svg"
+darkSrc="/diagrams/drop-index-dark.svg"
+alt="DROP INDEX syntax diagram"
+/>
+
+## 语法
+
+```text
+drop_index = "DROP" , "INDEX" , [ "IF" , "EXISTS" ] , dotted_identifier ;
+```
+
+- `DROP INDEX <index>`：名字不存在时报错 `42704`。
+- `DROP INDEX IF EXISTS <index>`：名字不存在时返回命令标签，不报错。
+
+## 参数
+
+| 参数 | 取值 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `IF EXISTS` | 无 | 索引不存在时不报错，返回命令标签。 | — |
+| `<index>` | dotted 词扫描 | 要删除的索引名。 | 缺失时返回 `42601` |
+
+## 描述
+
+`DROP INDEX` 只移除索引的元数据存储行，不回收文件：
+
+- 索引从 `pg_index`、`pg_indexes` 与 `SHOW INDEXES` 的 live 结果中消失。
+- 索引文件留到 `VACUUM` 时回收。
+- 表被 `DROP TABLE` 时，表上的索引行一起 tombstone；索引展示面默认只列 live 索引。
+- `RESTORE` 表会带回索引行；`PURGE` 表才删除它们。
+
+索引名是 catalog 内的名字，不带 catalog/schema。写 `ON <table>` 会报语法错误 `42601`。`DROP INDEX` 随事务提交或回滚：事务里执行后提交生效，回滚保留索引。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+## 常见场景
+
+### 1. 准备索引（实测）
+
+先创建表、写入两行并建索引，查看索引列表：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events;
+PURGE TABLE IF EXISTS analytics.public.events;
+CREATE TABLE analytics.public.events (id BIGINT, label VARCHAR);
+INSERT INTO analytics.public.events VALUES (1,'alpha'),(2,'beta');
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (label);
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | label   |            2 |       1462 | {}
+(1 row)
+```
+
+`DROP INDEX` 返回 `Count` 结果集（0 行）；`CREATE INDEX` 各模式返回 `Mode`、`Target`、`MetricsJSON` 三列。`SHOW INDEXES` 的 `rows_indexed` 与 `size_bytes` 来自当前版本同步的元数据快照，部分覆盖时 `rows_indexed` 只计被覆盖 fragment 的活跃行数，`size_bytes` 随实例、数据与段文件列表变化；`details` 为 JSON 对象。
+
+### 2. 删除索引
+
+索引不再被查询使用时，直接删掉它的元数据存储行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX events_idx;
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+```
+
+删除后 `SHOW INDEXES` 返回 0 行。
+
+### 3. 幂等删除
+
+脚本重复执行时，索引可能已经不在了。加 `IF EXISTS` 不报错；不加时返回 `42704`：
+
+```sql
+\set VERBOSITY sqlstate
+DROP INDEX IF EXISTS events_idx;
+```
+
+```text
+ Count
+-------
+(0 rows)
+```
+
+随后删除不存在的索引返回 `42704`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+DROP INDEX events_idx;
+```
+
+```text
+ERROR:  42704
+```
+
+### 4. 带 ON 目标的写法被拒绝
+
+`DROP INDEX` 只认索引名，没有目标表；写 `ON <table>` 返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+DROP INDEX events_idx ON analytics.public.events;
+```
+
+```text
+ERROR:  42601
+```
+
+缺少索引名同样返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+DROP INDEX;
+```
+
+```text
+ERROR:  42601
+```
+
+### 5. DROP TABLE 后索引行随表 tombstone
+
+表被删除后，索引行也进入 tombstone，live 结果里查不到；恢复表会带回索引行，随后可再删除与物理清理：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (label);
+DROP TABLE analytics.public.events;
+SELECT count(*) FROM pg_catalog.pg_indexes WHERE schemaname = 'public' AND tablename = 'events';
+RESTORE TABLE analytics.public.events;
+SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname = 'public' AND tablename = 'events';
+DROP TABLE analytics.public.events;
+PURGE TABLE analytics.public.events;
+SELECT count(*) FROM pg_catalog.pg_indexes WHERE schemaname = 'public' AND tablename = 'events';
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":5,"dataset_version_after":6,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+DROP TABLE
+ count_star()
+--------------
+            0
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ indexname
+------------
+ events_idx
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- `DROP TABLE` 后 live 的 `pg_indexes` 计数为 0。
+- `RESTORE TABLE` 后索引行恢复，查询得到 `events_idx`。
+- `PURGE TABLE` 后索引行被物理删除，计数为 0。
+
+### 6. 显式事务里删除索引
+
+索引 DDL 随事务提交或回滚：事务里执行 `DROP INDEX` 成功，提交后索引消失，回滚则保留。先准备表与索引：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events_tx;
+PURGE TABLE IF EXISTS analytics.public.events_tx;
+CREATE TABLE analytics.public.events_tx (id BIGINT);
+CREATE INDEX events_tx_idx ON analytics.public.events_tx USING BTREE (id);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+  Mode  |                    Target                    |                                                                                                                 MetricsJSON
+--------+----------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events_tx.lance | {"mode":"create","index_name":"events_tx_idx","created":true,"dataset_version_before":2,"dataset_version_after":3,"segments_before":0,"segments_after":1,"rows_indexed":0,"size_bytes":713,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+在事务里删除后回滚，索引仍在：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+DROP INDEX events_tx_idx;
+ROLLBACK;
+SELECT count(*) AS idx_after_rollback FROM pg_indexes WHERE indexname = 'events_tx_idx';
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+(0 rows)
+
+ROLLBACK
+ idx_after_rollback
+--------------------
+                  1
+(1 row)
+```
+
+再在事务里删除并提交，索引消失：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+DROP INDEX events_tx_idx;
+COMMIT;
+SELECT count(*) AS idx_after_commit FROM pg_indexes WHERE indexname = 'events_tx_idx';
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+(0 rows)
+
+COMMIT
+ idx_after_commit
+------------------
+                0
+(1 row)
+```
+
+- 事务里 `DROP INDEX` 成功执行，提交后 `pg_indexes` 不再列出该索引；回滚则索引原样保留。
+- 事务进行期间其他语句读到的仍是已提交状态，所以提交前用 `pg_indexes` 查不到变化，提交后再查才消失。
+
+### 7. 回收索引文件
+
+`DROP INDEX` 只删元数据存储行，文件仍在。对表执行 `VACUUM TABLE` 会回收不再被引用的索引文件；维护语句的输出含部署路径与字节指标，随实例变化，不在这里粘贴。维护行为见 [VACUUM](/sql-language/other-statements/vacuum/)。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 42704 | 索引不存在，且未写 `IF EXISTS`。 | 确认索引名，或补 `IF EXISTS`。 |
+| 42601 | 写了 `ON <table>`，或缺少索引名。 | 只写索引名，并补全名字。 |
+| 0A000 | 在显式事务里执行数据库级 DDL 或维护语句。 | 移到事务外执行；`DROP INDEX` 可以在事务里执行并随事务回滚。 |
+| live 结果查不到索引 | 表被 `DROP TABLE`，索引行随表 tombstone。 | 用 `RESTORE TABLE` 带回，或 `PURGE` 物理清理。 |
+| 索引文件仍占用空间 | `DROP INDEX` 只删元数据存储行。 | 对表执行 `VACUUM TABLE` 回收。 |
+| `DROP INDEX IF EXISTS` 遇不存在名字 | 幂等抑制错误。 | 返回命令标签，不报错。 |
+| `SHOW INDEXES` 的 `size_bytes` 变化 | 字节数取决于实例与数据。 | 用当前实例的输出核对，不要跨环境比较绝对值。 |
+
+## 索引删除检查表
+
+- 删除前用 `SHOW INDEXES` 或 `pg_indexes` 确认索引存在与目标表。
+- 脚本删除加 `IF EXISTS`，避免重复执行时返回 42704。
+- 只写索引名，不写 `ON <table>`。
+- 需要在事务里删索引时把 `DROP INDEX` 写在事务里，随事务提交或回滚。
+- 删除后需要释放空间时，再执行 `VACUUM TABLE`。
+- 表删除后索引行随表 tombstone，确认用 `RESTORE` 还是 `PURGE`。
+
+## 相关
+
+- [CREATE INDEX](/sql-language/ddl/create-index/)
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [VACUUM](/sql-language/other-statements/vacuum/)

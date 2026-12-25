@@ -1,0 +1,1125 @@
+---
+title: Whole-database logical export and reload (EXPORT / IMPORT DATABASE) measured
+description: "Use EXPORT DATABASE to write a whole catalog as schema.sql, load.sql and one data file per table, then IMPORT DATABASE to reload it into an empty catalog: directory layout, objects included, CSV and Parquet format options, error branches and SQLSTATEs, transaction behaviour, why indexes are not rebuilt, and the SHOW INDEXES cross-catalog trap."
+sidebar:
+  order: 70
+---
+
+## Scope
+
+The [Import and export complete guide](/en/sql-language/guides/import-and-export/) covers `COPY` between a single table, a query result and CSV or binary files; the [Database copy (COPY FROM DATABASE) complete guide](/en/sql-language/guides/database-copy/) covers copying between two catalogs in the same instance; the [Backup and restore complete guide](/en/administration/backup-and-restore/) covers backup scope, restore semantics and reload steps. This page covers `EXPORT DATABASE` and `IMPORT DATABASE` on their own: exactly which files the export directory holds, what `schema.sql` and `load.sql` contain, which objects travel with the export and which do not, how format options (`FORMAT parquet`, `DELIMITER`, `HEADER`, `COMPRESSION`) change the files and the reload statements, the error branches and SQLSTATEs of export and import, how they differ inside a transaction, why a reload is not atomic, and the easiest trap after a reload: `IMPORT DATABASE` does not rebuild indexes, and `SHOW INDEXES` with a one- or two-part table name does not scope to the current catalog.
+
+Statement syntax, parameter tables and per-statement examples are on [EXPORT](/en/sql-language/other-statements/export/) and [IMPORT](/en/sql-language/other-statements/import/). The examples run in the `analytics` database under the `public` and `sales` schemas; output was captured with `psql -X -P pager=off` and trailing spaces stripped. Error examples start with `\set VERBOSITY sqlstate` and keep only `ERROR:  <SQLSTATE>`; the SQL marks each failing statement with `-- ERROR: <SQLSTATE>` above it. `ls`, `cat` and `od` output was captured on the server host. Export directories live under `/tmp/hyleon-example/`; version numbers, `size_bytes` and `rows_indexed` in `MetricsJSON` vary with the instance, data and execution count, so the text only explains what the fields mean.
+
+## 1. How this differs from the neighbouring statements
+
+Four ways of moving data, told apart by granularity and direction:
+
+| Way | Granularity | Source and destination | Server-side directory | Indexes |
+| --- | --- | --- | --- | --- |
+| `COPY` | one table or one query | tables, query results, files, client streams | optional (paths resolve on the server) | none; a dataset written by `COPY ... TO` has no indexes |
+| `COPY FROM DATABASE` | the whole catalog | two catalogs in the same instance | not involved | object structure is copied with the schema |
+| `EXPORT DATABASE` / `IMPORT DATABASE` | the whole catalog (`public` and other schemas) | the instance and one server-side directory | a directory the server can read and write | **not exported and not rebuilt**; create them after the reload |
+| Backing up the metadata store and dataset directories | the instance | metadata file and dataset directories | --- | copied with the dataset directories |
+
+- `EXPORT DATABASE` and `IMPORT DATABASE` come as a pair: the directory is produced by the export, and the import restores from its `schema.sql` and `load.sql`. Neither passes through the client; paths resolve on the server.
+- Use `COPY` when you need a subset of tables or a single query result; use `COPY FROM DATABASE` between two catalogs of the same instance; use this pair only to move a whole catalog across instances.
+- The export is a logical snapshot: structure plus current data, without deleted versions, configuration, function declarations or credentials.
+
+## 2. Prepare the example database
+
+Drop the same-named database, create `analytics`, and prepare one set of objects in each of the `public` and `sales` schemas: a table with several column types (strings with quotes, commas and newlines, plus NULL), a view, a sequence, a table with a default, primary key and unique constraint, and one index. In the output, `NOTICE:  01000` comes from the primary key and unique constraints being recorded but not enforced, and `CREATE INDEX` returns a three-column result table:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS sales;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, ratio DOUBLE, flag BOOLEAN, day DATE, ts TIMESTAMP);
+INSERT INTO public.events VALUES
+  (1, 'login', 0.5, true, DATE '2026-01-01', TIMESTAMP '2026-01-01 10:00:00'),
+  (2, 'say "hi", ok', NULL, false, NULL, NULL),
+  (3, 'line1' || chr(10) || 'line2', 1.25, true, DATE '2026-02-03', TIMESTAMP '2026-02-03 04:05:06');
+CREATE TABLE sales.orders (order_id BIGINT, amount DECIMAL(10, 2));
+INSERT INTO sales.orders VALUES (10, 100.50), (11, 200.00);
+CREATE VIEW public.event_labels AS SELECT id, label FROM public.events WHERE id <= 2;
+CREATE SEQUENCE public.seq START 1;
+CREATE TABLE public.with_default (id BIGINT PRIMARY KEY, tag VARCHAR DEFAULT 'none', CONSTRAINT tag_unique UNIQUE (tag));
+INSERT INTO public.with_default (id) VALUES (1);
+CREATE INDEX events_idx ON public.events (id);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+CREATE SEQUENCE
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- Every later section starts from this state; the preparation block drops and recreates the database, so it can be re-run as a whole.
+- `label` and `day` in `public.events` are keywords, so `schema.sql` double-quotes them (section 4); `public.events` already has the `events_idx` index, which the later index check after a reload relies on.
+
+## 3. The export directory and its three files
+
+`EXPORT DATABASE <catalog> TO '<directory>'` writes `analytics` to the server-side directory `/tmp/hyleon-example/export-guide`. It returns a single-row `Success` result set, not a data row:
+
+```sql
+USE analytics;
+EXPORT DATABASE analytics TO '/tmp/hyleon-example/export-guide';
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+The export directory gets one file per schema and table: `schema.sql` holds the object definitions, `load.sql` holds the `COPY` statements that read the data, and each table gets one data file named `<schema>_<table>.csv`: `public.events` becomes `public_events.csv` and `sales.orders` becomes `sales_orders.csv`:
+
+```bash
+ls /tmp/hyleon-example/export-guide
+```
+
+```text
+load.sql
+public_events.csv
+public_with_default.csv
+sales_orders.csv
+schema.sql
+```
+
+`schema.sql` writes schemas, sequences, tables and views in that order, one statement per line:
+
+```bash
+cat /tmp/hyleon-example/export-guide/schema.sql
+```
+
+```text
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE SCHEMA sales;
+CREATE SEQUENCE public.seq INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START 1 NO CYCLE;
+CREATE TABLE public.events(id BIGINT, "label" VARCHAR, ratio DOUBLE, flag BOOLEAN, "day" DATE, ts TIMESTAMP);
+CREATE TABLE public.with_default(id BIGINT, tag VARCHAR DEFAULT('none'), PRIMARY KEY(id), UNIQUE(tag));
+CREATE TABLE sales.orders(order_id BIGINT, amount DECIMAL(10,2));
+CREATE VIEW public.event_labels AS SELECT id, "label" FROM public.events WHERE (id <= 2);
+```
+
+`load.sql` has one `COPY ... FROM` per table, with the format and CSV details spelled out in the options:
+
+```bash
+cat /tmp/hyleon-example/export-guide/load.sql
+```
+
+```text
+COPY public.events FROM '/tmp/hyleon-example/export-guide/public_events.csv' (FORMAT 'csv', allow_quoted_nulls false, quote '"', delimiter ',', header 1);
+COPY public.with_default FROM '/tmp/hyleon-example/export-guide/public_with_default.csv' (FORMAT 'csv', allow_quoted_nulls false, force_not_null 'id', quote '"', delimiter ',', header 1);
+COPY sales.orders FROM '/tmp/hyleon-example/export-guide/sales_orders.csv' (FORMAT 'csv', allow_quoted_nulls false, quote '"', delimiter ',', header 1);
+```
+
+The data file is CSV with a header row and one record per line; a value containing a comma, a double quote or a newline is quoted whole, a double quote inside a field is written as two double quotes, and NULL is an empty field:
+
+```bash
+cat /tmp/hyleon-example/export-guide/public_events.csv
+```
+
+```text
+id,label,ratio,flag,day,ts
+1,login,0.5,true,2026-01-01,2026-01-01 10:00:00
+2,"say ""hi"", ok",,false,,
+3,"line1
+line2",1.25,true,2026-02-03,2026-02-03 04:05:06
+```
+
+- `schema.sql` writes `CREATE SCHEMA IF NOT EXISTS public` for `public` and a bare `CREATE SCHEMA sales` for other schemas (here `sales`): both work when reloading into an empty catalog, but when the target already has a `sales` schema, `IMPORT DATABASE` fails right there with `42P06` (section 11).
+- Column names that are keywords or need to keep their exact form are double-quoted (`"label"`, `"day"`); type names match the table definition: `BIGINT`, `VARCHAR`, `DOUBLE`, `BOOLEAN`, `DATE`, `TIMESTAMP`, `DECIMAL(10,2)`.
+- `DEFAULT('none')`, `PRIMARY KEY(id)` and `UNIQUE(tag)` are written into the table definition; `force_not_null 'id'` appears in the `COPY` options for `public.with_default` because `id` is the primary key and a `NOT NULL` column, while every column of `public.events` is nullable and its `COPY` has no `force_not_null`.
+- Paths in `load.sql` are absolute server paths: after moving the directory, update `load.sql` or read the CSV manually with `COPY ... FROM`; both `schema.sql` and `load.sql` are server-generated text, so do not hand-edit them before a reload.
+- `schema.sql` has no `CREATE INDEX`: `events_idx` is not in the export (section 13).
+
+## 4. Which objects schema.sql exports
+
+Comparing objects before and after the export shows what travels with it:
+
+| Object | Written to schema.sql | Notes |
+| --- | --- | --- |
+| schemas | yes | `public` gets `IF NOT EXISTS`, other schemas a plain `CREATE SCHEMA` |
+| tables and column definitions | yes | column names, types, `DEFAULT`, `PRIMARY KEY`, `UNIQUE` are all written |
+| views | yes | written as `CREATE VIEW ... AS SELECT ...`, with the definition text taken from the system catalog |
+| sequences | yes | writes `INCREMENT BY`, `MINVALUE`, `MAXVALUE`, `START` and `NO CYCLE`; `START` is the sequence's next value, not the value it was created with |
+| indexes | no | no `CREATE INDEX`; rebuild them from their definition after the reload, or after a manual `COPY` reload |
+| constraint enforcement | recorded only | primary key and unique constraints come back as definition text and still work under recorded-but-not-enforced semantics |
+| configuration, extensions, function declarations, secrets | no | the export covers the objects and data of one catalog only |
+| deleted versions, tombstones | no | the export is the current logical structure and current data |
+
+- The sequence value travels with the export: if `SELECT nextval('public.seq')` drew two values before the export, `START` in `schema.sql` is the next value (for example `START 3`), and `nextval` continues from there after the reload without repeating numbers.
+- A read-only catalog can be exported too: `EXPORT DATABASE` only reads the metadata store and data files and does not require a writable catalog; `hyleon_ro` is an empty catalog, so its export directory holds just `schema.sql` (one line, `CREATE SCHEMA IF NOT EXISTS public;`) and an empty `load.sql`.
+- The list of exported objects comes from the current records in the metadata store: check `pg_catalog.pg_relations` and `SHOW INDEXES` before exporting to confirm everything is in place.
+
+## 5. load.sql and the shape of CSV values
+
+Each `COPY` in `load.sql` follows the CSV conventions of the export: `FORMAT 'csv'`, `quote '"'`, `delimiter ','`, `header 1`, plus `allow_quoted_nulls false`, which means **a quoted empty string is not NULL**. NULL is therefore a bare empty field in the CSV, while an empty string is written as `""`, and the two do not get confused on the way back in.
+
+The data file for `public.with_default` is small enough to compare:
+
+```bash
+cat /tmp/hyleon-example/export-guide/public_with_default.csv
+```
+
+```text
+id,tag
+1,none
+```
+
+```bash
+cat /tmp/hyleon-example/export-guide/sales_orders.csv
+```
+
+```text
+order_id,amount
+10,100.50
+11,200.00
+```
+
+- A `DECIMAL(10,2)` value is written with two decimal places (`100.50`, `200.00`) and comes back as its column type without losing precision.
+- Values with commas, double quotes and newlines are quoted; `quote '"'` makes `COPY` read them back by the same rule, and `allow_quoted_nulls false` keeps empty strings and NULL apart.
+- The column order in the files matches `schema.sql`; for a manual reload, either create the table in that order or write `COPY ... (column list)`.
+
+## 6. Export options
+
+The `( options )` of `EXPORT DATABASE` change the output format and the CSV conventions, and are mirrored into `load.sql`, so the import needs no extra arguments.
+
+#### 6.1 FORMAT parquet
+
+`(FORMAT parquet)` writes each table's data as `.parquet` instead of `.csv`, and the `COPY` in `load.sql` becomes `FORMAT 'parquet'` with no CSV options:
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/export-parquet' (FORMAT parquet);
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+```bash
+ls /tmp/hyleon-example/export-parquet
+```
+
+```text
+load.sql
+public_events.parquet
+public_with_default.parquet
+sales_orders.parquet
+schema.sql
+```
+
+```bash
+cat /tmp/hyleon-example/export-parquet/load.sql
+```
+
+```text
+COPY public.events FROM '/tmp/hyleon-example/export-parquet/public_events.parquet' (FORMAT 'parquet');
+COPY public.with_default FROM '/tmp/hyleon-example/export-parquet/public_with_default.parquet' (FORMAT 'parquet');
+COPY sales.orders FROM '/tmp/hyleon-example/export-parquet/sales_orders.parquet' (FORMAT 'parquet');
+```
+
+- `schema.sql` is identical to the CSV export: only the data files and the `COPY` form in `load.sql` change.
+- The Parquet export keeps the multi-line string, NULL and decimal by column type; after the reload, `SELECT` matches the CSV export (section 10).
+
+#### 6.2 DELIMITER and HEADER
+
+`DELIMITER '|'` changes the CSV delimiter and `HEADER false` drops the header row; the `COPY` options in `load.sql` get `delimiter '|'` and `header false` to match. The two options can be combined:
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/export-delim' (DELIMITER '|', HEADER false);
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+```bash
+cat /tmp/hyleon-example/export-delim/load.sql
+```
+
+```text
+COPY public.events FROM '/tmp/hyleon-example/export-delim/public_events.csv' (FORMAT 'csv', allow_quoted_nulls false, quote '"', header false, delimiter '|');
+COPY public.with_default FROM '/tmp/hyleon-example/export-delim/public_with_default.csv' (FORMAT 'csv', allow_quoted_nulls false, force_not_null 'id', quote '"', header false, delimiter '|');
+COPY sales.orders FROM '/tmp/hyleon-example/export-delim/sales_orders.csv' (FORMAT 'csv', allow_quoted_nulls false, quote '"', header false, delimiter '|');
+```
+
+```bash
+cat /tmp/hyleon-example/export-delim/public_events.csv
+```
+
+```text
+1|login|0.5|true|2026-01-01|2026-01-01 10:00:00
+2|"say ""hi"", ok"||false||
+3|"line1
+line2"|1.25|true|2026-02-03|2026-02-03 04:05:06
+```
+
+- The file has no header row: the first line is data. The quoting rules are unchanged: a field containing the delimiter or a newline is still double-quoted.
+- `header false` and `delimiter '|'` in `load.sql` correspond one-to-one with the export options, so the reload reads the files by the same conventions.
+
+#### 6.3 COMPRESSION
+
+`COMPRESSION 'zstd'` writes data files compressed with zstd while keeping the `.csv` file name, and the `COPY` in `load.sql` gains a `compression 'zstd'` option:
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/export-zstd' (COMPRESSION 'zstd');
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+```bash
+cat /tmp/hyleon-example/export-zstd/load.sql
+```
+
+```text
+COPY public.events FROM '/tmp/hyleon-example/export-zstd/public_events.csv' (FORMAT 'csv', allow_quoted_nulls false, delimiter ',', header 1, quote '"', compression 'zstd');
+COPY public.with_default FROM '/tmp/hyleon-example/export-zstd/public_with_default.csv' (FORMAT 'csv', allow_quoted_nulls false, force_not_null 'id', delimiter ',', header 1, quote '"', compression 'zstd');
+COPY sales.orders FROM '/tmp/hyleon-example/export-zstd/sales_orders.csv' (FORMAT 'csv', allow_quoted_nulls false, delimiter ',', header 1, quote '"', compression 'zstd');
+```
+
+The file starts with the zstd magic number `28 b5 2f fd`, so `cat` shows garbage:
+
+```bash
+od -An -tx1 -N4 /tmp/hyleon-example/export-zstd/public_events.csv
+```
+
+```text
+ 28 b5 2f fd
+```
+
+- Compression applies to data files only; `schema.sql` and `load.sql` stay plain text, and the reload decompresses automatically through `compression 'zstd'` in `load.sql`.
+- The file name does not change with compression: the suffix tells you nothing, so look at the `load.sql` option or the file header.
+
+## 7. Export targets and directory reuse
+
+`EXPORT DATABASE <catalog> TO '<directory>'` and `EXPORT DATABASE '<directory>'` differ only in where the catalog comes from: the first names the catalog explicitly (so it works from another catalog's context), the second exports **the catalog the current session is in**, so run `USE analytics` first (or connect to `analytics`):
+
+```sql
+USE hyleon;
+EXPORT DATABASE analytics TO '/tmp/hyleon-example/export-other';
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/export-current';
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+```
+
+- Both directories have the same file set as `export-guide`: `load.sql`, the three CSV files and `schema.sql`. The call that omits the catalog name wrote `analytics` because the leading `USE analytics` had put the session in `analytics`.
+- In a session connected to another database, a bare `EXPORT DATABASE '/path'` exports that current database (for example `hyleon`), not the one most recently `USE`d; when reusing a session across blocks, always `USE` explicitly or name the catalog.
+
+The export directory is not cleared: exporting again into a directory that already has files overwrites same-named files, while **old files left behind by a previous format stay**. Export Parquet first and then CSV into the same directory:
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/export-reuse' (FORMAT parquet);
+EXPORT DATABASE '/tmp/hyleon-example/export-reuse';
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+```bash
+ls /tmp/hyleon-example/export-reuse
+```
+
+```text
+load.sql
+public_events.csv
+public_events.parquet
+public_with_default.csv
+public_with_default.parquet
+sales_orders.csv
+sales_orders.parquet
+schema.sql
+```
+
+- `load.sql` was written by the last export and points at the CSV files; the `.parquet` files are leftovers from the previous one.
+- To re-export into the same directory, remove the whole directory first with `rm -rf`, or check that `load.sql` points at the current format; a directory mixing two formats makes a manual reload easy to get wrong.
+
+## 8. Export error branches and transaction behaviour
+
+These four are the most common export failures: a catalog that does not exist, a missing path in the syntax, a target directory that does not exist, and an unknown format name:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 3D000
+EXPORT DATABASE no_such_catalog TO '/tmp/hyleon-example/export-guide';
+-- ERROR: 42601
+EXPORT DATABASE TO '/tmp/hyleon-example/export-guide';
+-- ERROR: 58030
+EXPORT DATABASE '/tmp/hyleon-example/export-no-such-dir/sub';
+-- ERROR: 42883
+EXPORT DATABASE '/tmp/hyleon-example/export-bad' (FORMAT NOTAFORMAT);
+```
+
+```text
+SET
+ERROR:  3D000
+ERROR:  42601
+ERROR:  58030
+ERROR:  42883
+```
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `3D000` | `EXPORT DATABASE <unknown catalog> TO ...` | check the catalog name (`SHOW DATABASES`) |
+| `42601` | the path is omitted (as in `EXPORT DATABASE TO '...'`) | write `EXPORT DATABASE [<catalog>] '<directory>'` |
+| `58030` | the target directory does not exist, the path is a regular file, or it is not writable | create a writable server-side directory first; paths resolve on the server |
+| `42883` | `(FORMAT ...)` names an unknown format | use `parquet` or omit `FORMAT` to get CSV |
+
+`EXPORT DATABASE` can run inside an explicit transaction and returns `Success`, not `0A000`; but the files it writes are not affected by a rollback: they are still there after `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+EXPORT DATABASE '/tmp/hyleon-example/export-tx';
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ Success
+---------
+(0 rows)
+
+ROLLBACK
+```
+
+```bash
+ls /tmp/hyleon-example/export-tx
+```
+
+```text
+load.sql
+public_events.csv
+public_with_default.csv
+sales_orders.csv
+schema.sql
+```
+
+- The export reads tables and writes files: the transaction only wraps the SQL side, so `ROLLBACK` does not remove the export directory on disk.
+- Concurrent writes during an export can leave the CSVs and `schema.sql` out of step; run the export in a write-quiet window and verify row counts and object state afterwards.
+
+## 9. Reloading into an empty catalog
+
+The reload target is an empty catalog. Drop and recreate `analytics_import`, `USE` it, and `IMPORT DATABASE` reads the directory's `schema.sql` and `load.sql` and returns a single-row `Success` result set:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_import;
+PURGE DATABASE IF EXISTS analytics_import;
+CREATE DATABASE analytics_import LOCATION '/tmp/hyleon-example/analytics-import';
+USE analytics_import;
+IMPORT DATABASE '/tmp/hyleon-example/export-guide';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Success
+---------
+(0 rows)
+```
+
+Check the reloaded state item by item: schemas, tables, rows, the view, the sequence, defaults and constraints, and column types:
+
+```sql
+USE analytics_import;
+SHOW SCHEMAS;
+SHOW TABLES FROM public;
+SELECT id, label FROM public.events ORDER BY id;
+SELECT order_id, amount FROM sales.orders ORDER BY order_id;
+SELECT * FROM public.event_labels ORDER BY id;
+SELECT nextval('public.seq') AS next_seq;
+DESCRIBE public.with_default;
+```
+
+```text
+SET
+  name  | state |                  location
+--------+-------+--------------------------------------------
+ public | live  | /tmp/hyleon-example/analytics-import/public
+ sales  | live  | /tmp/hyleon-example/analytics-import/sales
+(2 rows)
+
+     name     | state |                        location
+--------------+-------+--------------------------------------------------------
+ events       | live  | /tmp/hyleon-example/analytics-import/events.lance
+ with_default | live  | /tmp/hyleon-example/analytics-import/with_default.lance
+(2 rows)
+
+ id |    label
+----+--------------
+  1 | login
+  2 | say "hi", ok
+  3 | line1       +
+    | line2
+(3 rows)
+
+ order_id | amount
+----------+--------
+       10 | 100.50
+       11 | 200.00
+(2 rows)
+
+ id |    label
+----+--------------
+  1 | login
+  2 | say "hi", ok
+(2 rows)
+
+ next_seq
+----------
+        1
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | NO   | PRI |         |
+ tag         | VARCHAR     | YES  | UNI | 'none'  |
+(2 rows)
+```
+
+- Both schema `public` and schema `sales` were created under the `analytics_import` location; `sales` does not show in `SHOW TABLES FROM public`, and querying `sales.orders` on its own returns two rows (`100.50`, `200.00`).
+- The three rows of `public.events` match the source row by row: the double quotes and comma in `say "hi", ok` come back as they were; the newline in `line1\nline2` is shown by psql with a `+` continuation.
+- The view `public.event_labels` is recreated from its definition; the sequence `public.seq` is restored with `START`, and `nextval` starts at 1 (no values were drawn before the export).
+- In `with_default`, `id` is still the `NOT NULL` primary key (`null` is `NO`, `key` is `PRI`), and `tag` keeps its default and unique mark; the `key` column of `DESCRIBE` is not an enforced constraint, and write behaviour still follows the constraint-recorded semantics.
+- Objects other than tables and data are covered by the scope table in section 4; indexes are not in the reloaded result and are checked in section 13.
+
+Checking indexes after the reload: only a three-part name scopes to the target catalog. `IMPORT DATABASE` leaves no index rows on the reloaded table:
+
+```sql
+USE analytics_import;
+SHOW INDEXES FROM analytics_import.public.events;
+SELECT index_name, index_type, columns, rows_indexed FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics_import' ORDER BY index_name;
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+
+ index_name | index_type | columns | rows_indexed
+------------+------------+---------+--------------
+(0 rows)
+```
+
+- Both return 0 rows: the reloaded `events` has no index. To restore indexes on the reloaded catalog, `CREATE INDEX` again from the exported index definition; index names are unique within the instance, so a same-named index returns `42P07` while the source catalog still holds `events_idx` (section 13).
+- Do not check indexes with a one- or two-part table name: `SHOW INDEXES FROM public.events` matches across catalogs and shows the source catalog's index, which looks like the index came along with the import (section 13).
+
+## 10. Format options at reload time
+
+When the export used `FORMAT parquet`, the `COPY ... (FORMAT 'parquet')` statements in `load.sql` let the reload read the files as they are; no arguments are passed to `IMPORT DATABASE`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_pq;
+PURGE DATABASE IF EXISTS analytics_pq;
+CREATE DATABASE analytics_pq LOCATION '/tmp/hyleon-example/analytics-pq';
+USE analytics_pq;
+IMPORT DATABASE '/tmp/hyleon-example/export-parquet';
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Success
+---------
+(0 rows)
+
+ id |    label
+----+--------------
+  1 | login
+  2 | say "hi", ok
+  3 | line1       +
+    | line2
+(3 rows)
+```
+
+When the export used `DELIMITER '|'` and `HEADER false`, the `COPY` in `load.sql` carries the same options and the reloaded data matches the default CSV export:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_plain;
+PURGE DATABASE IF EXISTS analytics_plain;
+CREATE DATABASE analytics_plain LOCATION '/tmp/hyleon-example/analytics-plain';
+USE analytics_plain;
+IMPORT DATABASE '/tmp/hyleon-example/export-delim';
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Success
+---------
+(0 rows)
+
+ id |    label
+----+--------------
+  1 | login
+  2 | say "hi", ok
+  3 | line1       +
+    | line2
+(3 rows)
+```
+
+- The reload reads the files with the options written in `load.sql`: `load.sql` and the data files are generated together, so export format options do not need to be repeated at reload time.
+- For a manual reload (without `IMPORT DATABASE`), write `COPY ... FROM` with the same options as in `load.sql`; otherwise a file exported with `header false` or `compression 'zstd'` reads as misaligned or garbage.
+
+## 11. Reload conflicts and error branches
+
+Reloading into a catalog that already has the objects fails; the SQLSTATE depends on which object is hit first. `analytics_import` already has both the `public` and `sales` schemas (from the previous import), so importing the same directory again fails at `CREATE SCHEMA sales` with `42P06`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_import;
+-- ERROR: 42P06
+IMPORT DATABASE '/tmp/hyleon-example/export-guide';
+```
+
+```text
+SET
+ERROR:  42P06
+```
+
+When the export directory contains only the `public` schema, the colliding object is a table and the code is `42P07`: first create and export a table in `analytics_single`, then import into `analytics_conflict`, which already has a same-named table:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_single;
+PURGE DATABASE IF EXISTS analytics_single;
+CREATE DATABASE analytics_single LOCATION '/tmp/hyleon-example/analytics-single';
+USE analytics_single;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+EXPORT DATABASE '/tmp/hyleon-example/export-single';
+DROP DATABASE IF EXISTS analytics_conflict;
+PURGE DATABASE IF EXISTS analytics_conflict;
+CREATE DATABASE analytics_conflict LOCATION '/tmp/hyleon-example/analytics-conflict';
+USE analytics_conflict;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (99, 'kept');
+-- ERROR: 42P07
+IMPORT DATABASE '/tmp/hyleon-example/export-single';
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Success
+---------
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P07
+ id | kind
+----+------
+ 99 | kept
+(1 row)
+```
+
+- With an existing same-named table, `IMPORT DATABASE` returns `42P07` and the existing table and data stay untouched (`99 | kept` is still there); to reload again, use an empty catalog, or create the objects from `schema.sql` and load the CSV with `COPY ... FROM` only.
+- An existing same-named non-`public` schema fails earlier with `42P06`; both codes appear on import, so pick by which objects the target already has.
+
+A missing directory returns `58P01`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_import;
+-- ERROR: 58P01
+IMPORT DATABASE '/tmp/hyleon-example/export-missing-dir';
+```
+
+```text
+SET
+ERROR:  58P01
+```
+
+A reload on a read-only catalog is refused with `25006`, and the import does not run:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+IMPORT DATABASE '/tmp/hyleon-example/export-guide';
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+Other directory-content failures (these directories were prepared by hand, not by a SQL block on this page; the outcomes were measured under the same conditions):
+
+| Condition | SQLSTATE | Result |
+| --- | --- | --- |
+| the directory exists but `schema.sql` or `load.sql` is missing (empty directory, only `schema.sql`, or only `schema.sql` and `load.sql`) | `58P01` | no object is created; the catalog is still empty apart from the default `public` schema |
+| `schema.sql` and `load.sql` are present but a CSV file referenced by `load.sql` is missing | `58030` | `schema.sql` took effect before the failure: the two `public` tables `events` and `with_default` were created (0 rows), while `sales`, the sequence and the view were not; these half-built objects from the failed import must be cleaned up before retrying |
+
+- The second case shows that **`IMPORT DATABASE` is not atomic under autocommit**: `schema.sql` runs first, and when the `COPY` in `load.sql` fails, the objects created before it stay in the catalog. When you need atomicity, run the import in an explicit transaction (section 12); `ROLLBACK` removes the created objects too.
+- Before importing, check that the directory is complete (`ls` shows `schema.sql`, `load.sql` and one file per table) and import into an empty catalog; do not retry an incomplete directory repeatedly.
+
+## 12. Importing inside a transaction
+
+`IMPORT DATABASE` can run inside an explicit transaction and is transactional: the import is visible within the transaction, and `ROLLBACK` removes every object it created:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_tx;
+PURGE DATABASE IF EXISTS analytics_tx;
+CREATE DATABASE analytics_tx LOCATION '/tmp/hyleon-example/analytics-tx';
+USE analytics_tx;
+BEGIN;
+IMPORT DATABASE '/tmp/hyleon-example/export-guide';
+SELECT count(*) AS events_rows FROM public.events;
+ROLLBACK;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+BEGIN
+ Success
+---------
+(0 rows)
+
+ events_rows
+-------------
+           3
+(1 row)
+
+ROLLBACK
+```
+
+After `ROLLBACK`, `analytics_tx` holds only the default `public` schema; none of the tables, schema, view or sequence created by the import remain:
+
+```sql
+SELECT object_type, object_name FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics_tx' ORDER BY 1, 2;
+```
+
+```text
+ object_type | object_name
+-------------+--------------
+ database    | analytics_tx
+ schema      | public
+(2 rows)
+```
+
+When an import inside a transaction fails, the transaction enters the failed state and later statements return `25P02`; after `ROLLBACK` no half-built objects remain:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_tx;
+BEGIN;
+-- ERROR: 58P01
+IMPORT DATABASE '/tmp/hyleon-example/export-missing-dir';
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+SELECT object_type, object_name FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics_tx' ORDER BY 1, 2;
+```
+
+```text
+SET
+BEGIN
+ERROR:  58P01
+ERROR:  25P02
+ROLLBACK
+ object_type | object_name
+-------------+--------------
+ database    | analytics_tx
+ schema      | public
+(2 rows)
+```
+
+- Unlike `EXPORT DATABASE` in section 8 — which succeeds inside a transaction and leaves the files on disk after a rollback — import is transactional the other way round: the objects it creates are undone by `ROLLBACK`, while the external directory is unaffected.
+- Putting `IMPORT DATABASE` in a transaction is the way to give an incomplete directory's half-built objects a single cleanup path (`ROLLBACK`); check row counts and the object list before `COMMIT`.
+- After a failed import inside a transaction, do not run other statements (they all return `25P02`); `ROLLBACK` first and deal with the cause.
+
+## 13. Indexes are not rebuilt, and the SHOW INDEXES cross-catalog match
+
+The reloaded `analytics_import.public.events` has no index (checked in section 9). Yet running `SHOW INDEXES FROM public.events` in the reloaded catalog — or even the two-part `SHOW INDEXES FROM analytics_import.public.events` — shows a row for `events_idx`, and that row is the **source catalog `analytics`**'s index, not the reloaded catalog's:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_import;
+SHOW INDEXES FROM public.events;
+SHOW INDEXES FROM analytics_import.public.events;
+SELECT index_name, catalog_name, table_name, rows_indexed FROM pg_catalog.hyleon_index ORDER BY catalog_name, index_name;
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+
+ index_name | catalog_name | table_name | rows_indexed
+------------+--------------+------------+--------------
+ events_idx | analytics    | events     |            3
+(1 row)
+```
+
+- `SHOW INDEXES FROM <table>` with a one-part name (`events`) or a two-part name (`public.events`) matches `pg_catalog.hyleon_index` by table name and schema name only, **without scoping to the current catalog**: when two catalogs have same-named tables, index rows from both are listed, whatever catalog the session is in.
+- Only a three-part name (`analytics_import.public.events`) adds the catalog condition; to scope to the current catalog, write the three-part name, or query `pg_catalog.hyleon_index` with `WHERE catalog_name = 'analytics_import'` directly.
+- Take `catalog_name` in `pg_catalog.hyleon_index` as the source of truth for index ownership: the third query above returns just the `analytics` row, showing the reloaded catalog has no index.
+- The same cross-catalog match explains why the [restore drill](/en/tutorial/backup-restore-drill/) saw `events_idx` from `SHOW INDEXES FROM public.events` after a reload: it was looking at the source catalog's index.
+
+To restore indexes after a reload, recreate them from the exported index definition. Index names are unique within the instance, so creating `events_idx` on `analytics_import` fails with `42P07` while the source catalog still holds the name; a different name works:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_import;
+-- ERROR: 42P07
+CREATE INDEX events_idx ON public.events (id);
+CREATE INDEX events_import_idx ON public.events (id);
+SHOW INDEXES FROM analytics_import.public.events;
+```
+
+```text
+SET
+ERROR:  42P07
+  Mode  |                      Target                      |                                                                                                                   MetricsJSON
+--------+--------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics-import/events.lance | {"mode":"create","index_name":"events_import_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+    index_name     | index_type | columns | rows_indexed | size_bytes | details
+-------------------+------------+---------+--------------+------------+---------
+ events_import_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+```
+
+Now `analytics_import` has its own `events_import_idx`; running the one-part `SHOW INDEXES FROM public.events` again lists indexes from both catalogs, which is the cross-catalog match at work:
+
+```sql
+USE analytics_import;
+SHOW INDEXES FROM public.events;
+SELECT index_name, catalog_name, rows_indexed FROM pg_catalog.hyleon_index ORDER BY catalog_name, index_name;
+```
+
+```text
+SET
+    index_name     | index_type | columns | rows_indexed | size_bytes | details
+-------------------+------------+---------+--------------+------------+---------
+ events_idx        | BTREE      | id      |            3 |       1335 | {}
+ events_import_idx | BTREE      | id      |            3 |       1335 | {}
+(2 rows)
+
+    index_name     |   catalog_name   | rows_indexed
+-------------------+------------------+--------------
+ events_idx        | analytics        |            3
+ events_import_idx | analytics_import |            3
+(2 rows)
+```
+
+- To restore indexes after a reload: read the definition from the source catalog's `SHOW CREATE INDEX` or `pg_catalog.pg_indexes.indexdef`, then `CREATE INDEX` on the reloaded catalog; when the name collides, drop the source index first or pick another index name.
+- Building the index file is not enough: after a reload, check fragment coverage on the new table, run `OPTIMIZE` or `CREATE INDEX ... WITH (mode = 'append')` when needed, and inspect `covered_fragments` and `uncovered_fragments` in `pg_catalog.hyleon_index`.
+- Index names being instance-wide unique, and the `42P07` on `CREATE INDEX`, also show up on other pages; check `index_name` in `pg_catalog.hyleon_index` before creating a same-named index in another catalog.
+
+## 14. Cleanup
+
+The catalogs and directories used by the walkthrough live under `/tmp/hyleon-example/`. Drop the seven catalogs this page created by name, then remove the export directories:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_import;
+PURGE DATABASE IF EXISTS analytics_import;
+DROP DATABASE IF EXISTS analytics_pq;
+PURGE DATABASE IF EXISTS analytics_pq;
+DROP DATABASE IF EXISTS analytics_plain;
+PURGE DATABASE IF EXISTS analytics_plain;
+DROP DATABASE IF EXISTS analytics_single;
+PURGE DATABASE IF EXISTS analytics_single;
+DROP DATABASE IF EXISTS analytics_conflict;
+PURGE DATABASE IF EXISTS analytics_conflict;
+DROP DATABASE IF EXISTS analytics_tx;
+PURGE DATABASE IF EXISTS analytics_tx;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+```bash
+rm -rf /tmp/hyleon-example/export-guide /tmp/hyleon-example/export-parquet /tmp/hyleon-example/export-delim /tmp/hyleon-example/export-zstd /tmp/hyleon-example/export-other /tmp/hyleon-example/export-current /tmp/hyleon-example/export-reuse /tmp/hyleon-example/export-single /tmp/hyleon-example/export-tx /tmp/hyleon-example/export-ro
+```
+
+- `DROP DATABASE` only tombstones the catalog; `PURGE DATABASE` removes the metadata store records and the directory; `DROP` then `PURGE` with `IF EXISTS` makes the cleanup block re-runnable.
+- Export directories are plain files and are not removed by dropping catalogs; leave them in place and the next export into the same directory keeps old files (section 7).
+
+## 15. Checklist and limits
+
+Before a launch or migration, check in this order:
+
+1. Check the catalog name and path: the directory in `EXPORT DATABASE <catalog> TO '<server directory>'` exists and is writable by the server; when omitting the catalog name, confirm the session is in the catalog to export.
+2. Check the directory after the export: `ls` shows `schema.sql`, `load.sql` and one data file per table; `cat schema.sql` and `cat load.sql` show the object list and options; query row counts again as the target for post-reload reconciliation.
+3. Confirm the export directory is clean: clear it before re-exporting so no old file from a previous format is left behind.
+4. Reload into an empty catalog: the target has no same-named schema or table (`42P06` and `42P07` both mean the target is not empty); a read-only catalog cannot be reloaded (`25006`).
+5. Reconcile after the reload: object list (`pg_relations`), row counts and totals, views, sequences, defaults and constraints; indexes are not in the reloaded result — rebuild them from their definition (and check with a three-part `SHOW INDEXES`).
+6. For the full migration and recovery picture see the [Backup and restore complete guide](/en/administration/backup-and-restore/); for copying between catalogs in the same instance use [COPY FROM DATABASE](/en/sql-language/guides/database-copy/); for single-table moves use the [Import and export complete guide](/en/sql-language/guides/import-and-export/).
+
+Limits and caveats:
+
+- The export is a logical snapshot on a server-side directory; the client only sees the SQL result, never the directory. A directory that cannot be written, or a path that is a file, returns `58030`.
+- The export directory is not cleaned up by a transaction rollback and does not drop old files on re-export; concurrent writes during the export can leave the files out of step with the current data, so run the export in a write-quiet window.
+- `IMPORT DATABASE` is not atomic under autocommit: `schema.sql` takes effect first, and when reading data in `load.sql` fails (such as `58030` from a missing CSV), created schemas and tables stay behind; put the import in an explicit transaction when you need atomicity and `ROLLBACK` on failure.
+- A reload does not rebuild indexes; index names are unique within the instance and a name collision returns `42P07`.
+- The reload target is a whole catalog; when you only need some tables, use `COPY (SELECT ...) TO` or `COPY ... FROM` rather than exporting the whole database.
+- The export does not include configuration, extension repository definitions, `CREATE FUNCTION` declarations, secrets, deleted versions or tombstone records.
+
+## Related
+
+- [EXPORT](/en/sql-language/other-statements/export/): syntax, parameters and per-statement examples for `EXPORT DATABASE`.
+- [IMPORT](/en/sql-language/other-statements/import/): syntax, parameters and per-statement examples for `IMPORT DATABASE`.
+- [Import and export complete guide](/en/sql-language/guides/import-and-export/): moving data with `COPY` between tables, queries and files.
+- [Database copy (COPY FROM DATABASE) complete guide](/en/sql-language/guides/database-copy/): copying between two catalogs in the same instance.
+- [Backup and restore complete guide](/en/administration/backup-and-restore/): backup scope, restore semantics and logical reload.
+- [Restore drill: validating a backup and reloading a database](/en/tutorial/backup-restore-drill/): the end-to-end drill from export to reload.
+- [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/): listing index rows and how names resolve.
+- [Error codes](/en/appendixes/errors/): SQLSTATE classes and handling.

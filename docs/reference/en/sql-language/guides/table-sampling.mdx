@@ -1,0 +1,584 @@
+---
+title: "Table sampling: TABLESAMPLE and USING SAMPLE, measured"
+description: "Sampling on a table reference: the TABLESAMPLE and USING SAMPLE spellings, the SYSTEM / BERNOULLI / RESERVOIR methods, percentages and ROWS, REPEATABLE seeds, how sampling combines with WHERE, aggregation, joins and LIMIT, the sampling plan nodes and pushdown conditions, error branches and limits."
+sidebar:
+  order: 85
+---
+
+## Scope
+
+Randomly reading part of a large table to look at a distribution is a routine way to explore data, spot-check quality, or try out a query. Hyleon follows the standard SQL `TABLESAMPLE` clause and also accepts the `USING SAMPLE` spelling written after a `FROM` table reference; both feed the same sampling operator and differ only in where they sit, how the method, unit and seed are written. This page covers sampling end to end using one five-row `public.events` table and one hundred-row `public.hundred` table: how the three methods (`SYSTEM`, `BERNOULLI`, `RESERVOIR`) behave, percentage sampling versus row-count sampling, `REPEATABLE` seeds, and how sampling combines with `WHERE`, aggregation, joins and `LIMIT`.
+
+A plain table has buffered writes enabled by default, so sampling is done by an execution-layer sampling operator rather than pushed into the scan; the measurements here describe that default shape. Sampling picks rows with random numbers, so **apart from `100 PERCENT`, `0 PERCENT` and a fixed `REPEATABLE` seed, the row count and the rows themselves can differ on every run**. Every example on this page uses a reproducible form and says which step is random.
+
+- For the syntax rules of the sampling clause and methods, see the `USING SAMPLE` entry of [SELECT](/en/sql-language/dml/select/); this page covers sampling itself.
+- For sampling over server files, table functions and query-writing patterns, see [Select clause forms](/en/sql-language/guides/select-clause-forms/); [Advanced query constructs](/en/sql-language/guides/advanced-query-constructs/) has an introductory `USING SAMPLE` example.
+- Table writes and the buffered (MemWAL) shape: [Buffered writes and MemWAL, measured](/en/sql-language/guides/buffered-writes-and-memwal/); query plans and pushdown: [EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/), [EXPLAIN options and output formats](/en/sql-language/guides/explain-options-and-formats/).
+- Pagination and truncation of large results: [Sorting and pagination](/en/sql-language/guides/sorting-and-pagination/); error code meanings: [Error codes](/en/appendixes/errors/).
+
+Examples run in the `public` schema of the `analytics` catalog; the page drops and recreates the catalog, so it can be replayed as a whole. Outputs are captured with `psql -X -P pager=off` and trailing spaces are removed; error examples run `\set VERBOSITY sqlstate` first and keep only the SQLSTATE. The sample tables keep fixed column counts and row counts, random-sampling examples fix the seed with `REPEATABLE`, and the output matches on re-run.
+
+## 1. Prepare the sample catalog and tables
+
+The page shares two tables: `public.events` has five rows and three columns and serves as the small-table control for full and zero sampling; `public.hundred` generates 100 rows of `id` with `range(1, 101)` and carries the random and seeded sampling examples. Drop the old catalog, recreate `analytics` and insert:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, score INTEGER);
+INSERT INTO public.events VALUES
+  (1, 'alpha', 10),
+  (2, 'beta', 20),
+  (3, 'gamma', 30),
+  (4, 'delta', 40),
+  (5, 'epsilon', 50);
+SELECT id, label, score FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+ id |  label  | score
+----+---------+-------
+  1 | alpha   |    10
+  2 | beta    |    20
+  3 | gamma   |    30
+  4 | delta   |    40
+  5 | epsilon |    50
+(5 rows)
+```
+
+- `CREATE DATABASE` returns a single-row `ok` result set; `CREATE TABLE` and `INSERT 0 5` are command tags; the final query reads the rows back to confirm.
+- The five rows of `public.events` are `alpha` through `epsilon` with `score` running from 10 to 50 in steps of 10; percentage sampling below uses `100 PERCENT` and `0 PERCENT` as the two determined controls.
+- Section 5 creates `public.hundred` later; the other sections read these two tables.
+
+## 2. Two spellings: TABLESAMPLE and USING SAMPLE
+
+`TABLESAMPLE` sits after the `FROM` table reference and before its alias, shaped `TABLESAMPLE <method> (<count> <unit>) [REPEATABLE (<seed>)]`; `USING SAMPLE` follows the table reference, shaped `USING SAMPLE <count> <unit> [ (<method>) ]`, with the method written either as a function or in parentheses. Both return every row at 100%; add `ORDER BY` to make the output deterministic:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT id, label FROM public.events TABLESAMPLE SYSTEM (100 PERCENT) ORDER BY id;
+SELECT count(*) AS all_rows FROM public.events TABLESAMPLE SYSTEM (100 PERCENT);
+```
+
+```text
+SET
+ id |  label
+----+---------
+  1 | alpha
+  2 | beta
+  3 | gamma
+  4 | delta
+  5 | epsilon
+(5 rows)
+
+ all_rows
+----------
+        5
+(1 row)
+```
+
+- The first statement is `TABLESAMPLE SYSTEM (100 PERCENT)`: `100 PERCENT` hits every row, all five are returned, and `ORDER BY id` fixes the order.
+- The second `count(*)` is also 5; `100 PERCENT` returns the whole table for any table.
+- The `USING SAMPLE` spelling is equivalent, with the method in parentheses or in function form; see section 6. Both spellings produce the same plan node (section 7).
+- Alias, join and subquery placement rules are in section 8: write `TABLESAMPLE` before the alias, give every joined table reference its own sample, and do not sample a `LATERAL` subquery.
+
+## 3. The three sampling methods
+
+The method goes after `TABLESAMPLE` or in the parentheses of `USING SAMPLE`, as `SYSTEM`, `BERNOULLI` or `RESERVOIR`. The three differ in sampling granularity and row-count guarantees: `BERNOULLI` hits each row independently with the given probability and the row count fluctuates around the expectation; `SYSTEM` samples by block, coarsely; `RESERVOIR` takes an exact number of rows, either quantised from a percentage or given as `ROWS`. The determined boundaries of all three, at 100% and 0%:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS system_rows FROM public.events TABLESAMPLE SYSTEM (100 PERCENT);
+SELECT count(*) AS bernoulli_rows FROM public.events TABLESAMPLE BERNOULLI (100 PERCENT);
+SELECT count(*) AS reservoir_rows FROM public.events TABLESAMPLE RESERVOIR (100 PERCENT);
+SELECT count(*) AS reservoir_zero FROM public.events TABLESAMPLE RESERVOIR (0 PERCENT);
+```
+
+```text
+SET
+ system_rows
+-------------
+           5
+(1 row)
+
+ bernoulli_rows
+----------------
+              5
+(1 row)
+
+ reservoir_rows
+----------------
+              5
+(1 row)
+
+ reservoir_zero
+----------------
+              0
+(1 row)
+```
+
+- `SYSTEM`, `BERNOULLI` and `RESERVOIR` all return the five rows at `100 PERCENT`; `RESERVOIR (0 PERCENT)` returns no rows.
+- The randomness differs: `BERNOULLI` hits row by row with a count near the percentage; `SYSTEM` samples by block coarse enough that 50% on the 100-row table swings widely; `RESERVOIR` takes exactly `floor(rows × percent)` rows or the number given by `ROWS`. The `public.hundred` table with a fixed `REPEATABLE` seed shows these differences in sections 4 and 5.
+- `RESERVOIR (0 PERCENT)` (zero rows) and `100 PERCENT` (all rows) are determined; use only those two percentages or a `REPEATABLE` seed when a fixed, regression-friendly result is needed.
+
+## 4. Percentages and row counts
+
+The unit is written after the number: `PERCENT` is a percentage and `ROWS` a row count; `%` is also accepted, and `ROWS` cannot be written as `%`. A percentage is relative to **the number of rows scanned**; a `ROWS` value larger than the table returns every row. Create the 100-row `public.hundred` and use `RESERVOIR` to get determined row counts:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.hundred;
+CREATE TABLE public.hundred AS SELECT i AS id FROM range(1, 101) t(i);
+SELECT count(*) FROM public.hundred;
+SELECT count(*) AS sampled_rows FROM public.hundred TABLESAMPLE RESERVOIR (10 PERCENT);
+SELECT count(*) AS sampled_rows FROM public.hundred TABLESAMPLE RESERVOIR (25 ROWS);
+```
+
+```text
+SET
+DROP TABLE
+SELECT 100
+ count_star()
+--------------
+          100
+(1 row)
+
+ sampled_rows
+--------------
+           10
+(1 row)
+
+ sampled_rows
+--------------
+           25
+(1 row)
+```
+
+- `public.hundred` has 100 rows; `TABLESAMPLE RESERVOIR (10 PERCENT)` quantises 10% to `floor(100 × 10%) = 10` rows; `RESERVOIR (25 ROWS)` takes 25 rows directly.
+- `RESERVOIR` rounds a percentage down (`floor`): `RESERVOIR (10 PERCENT)` takes 10 rows on the 100-row table on every run, but which rows it takes is random; add `REPEATABLE` to fix the rows.
+- The unit of `ROWS` is a count; `ROWS` and a percentage cannot both be written, and an omitted unit means rows. A `ROWS` value above the total returns every row, as the small table below shows.
+
+On the five-row table, compare the two `ROWS` behaviours: below the row count it takes the given number, above it returns everything:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS system_rows FROM public.events TABLESAMPLE SYSTEM (2 ROWS);
+SELECT count(*) AS reservoir_rows FROM public.events TABLESAMPLE RESERVOIR (3 ROWS);
+SELECT count(*) AS system_all FROM public.events TABLESAMPLE SYSTEM (10 ROWS);
+```
+
+```text
+SET
+ system_rows
+-------------
+           2
+(1 row)
+
+ reservoir_rows
+----------------
+              3
+(1 row)
+
+ system_all
+------------
+          5
+(1 row)
+```
+
+- `SYSTEM (2 ROWS)` takes 2 of the 5 rows; `RESERVOIR (3 ROWS)` takes 3; `SYSTEM (10 ROWS)` exceeds 5 and returns all 5.
+- `ROWS` gives a count only; which rows are picked depends on random numbers, so use `REPEATABLE` (section 6) to pin the rows.
+- Between percentage and row count, `ROWS` is the more direct; a percentage suits a sampling ratio that should scale with the table size.
+
+## 5. Fixing the seed with `REPEATABLE`
+
+Sampling picks rows with random numbers, so a re-run gives different results. `REPEATABLE (<seed>)` follows the method and names a numeric seed; with the same data, seed and method the chosen rows are fixed, and another seed gives another set of rows. On the 100-row table, `REPEATABLE (7)` compares the three methods:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT id FROM public.hundred TABLESAMPLE RESERVOIR (5 ROWS) REPEATABLE (7) ORDER BY id;
+SELECT id FROM public.hundred TABLESAMPLE SYSTEM (5 ROWS) REPEATABLE (7) ORDER BY id;
+SELECT count(*) AS reservoir_10pct FROM public.hundred TABLESAMPLE RESERVOIR (10 PERCENT) REPEATABLE (7);
+```
+
+```text
+SET
+ id
+----
+ 33
+ 49
+ 58
+ 94
+ 98
+(5 rows)
+
+ id
+----
+ 15
+ 35
+ 55
+ 75
+ 95
+(5 rows)
+
+ reservoir_10pct
+-----------------
+              10
+(1 row)
+```
+
+- `RESERVOIR (5 ROWS) REPEATABLE (7)` fixes rows `33`, `49`, `58`, `94`, `98`; `SYSTEM (5 ROWS) REPEATABLE (7)` fixes `15`, `35`, `55`, `75`, `95`. Re-run with the same seed: the two outputs are identical line by line.
+- `RESERVOIR (10 PERCENT) REPEATABLE (7)` fixes 10 rows; the percentage quantisation of `RESERVOIR` does not depend on the seed, which only picks the rows.
+- The seed goes after the sampling and outside the `TABLESAMPLE` parentheses; `REPEATABLE` must be followed by a numeric literal, and a string or a missing argument reports `42601` (section 10).
+- The same seed does not mean the same rows across methods: `SYSTEM` and `RESERVOIR` use different sampling algorithms and give different rows for one seed.
+
+Below, a percentage sample per method with one seed shows the row-count characters of the three; re-running confirms the numbers:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS bernoulli_rep FROM public.hundred TABLESAMPLE BERNOULLI (50 PERCENT) REPEATABLE (7);
+SELECT count(*) AS system_rep FROM public.hundred TABLESAMPLE SYSTEM (50 PERCENT) REPEATABLE (7);
+SELECT count(*) AS reservoir_rep FROM public.hundred TABLESAMPLE RESERVOIR (50 PERCENT) REPEATABLE (7);
+```
+
+```text
+SET
+ bernoulli_rep
+---------------
+            58
+(1 row)
+
+ system_rep
+------------
+        100
+(1 row)
+
+ reservoir_rep
+---------------
+            50
+(1 row)
+```
+
+- `BERNOULLI (50 PERCENT) REPEATABLE (7)` hits 58 rows — each row independently at 50%, so the count wobbles around the expectation of 50; the same seed fixes it at 58 on re-run and another seed moves it.
+- `SYSTEM (50 PERCENT) REPEATABLE (7)` hits 100 rows — block sampling is coarse enough that 50% can still return the whole table; a percentage does not make `SYSTEM` land near the percentage.
+- `RESERVOIR (50 PERCENT) REPEATABLE (7)` is exactly 50 rows — it takes `floor(100 × 50%)` rows; use `RESERVOIR` when the row count must be predictable.
+
+## 6. The `USING SAMPLE` spelling
+
+`USING SAMPLE` puts the sample in its own clause after the table reference: `USING SAMPLE <count> <unit>` or `USING SAMPLE <sample function>(<count> <unit>) [REPEATABLE (<seed>)]`; `USING SAMPLE <count> <unit> (<method>)` is also accepted. It feeds the same sampling operator as `TABLESAMPLE`, and the same method, count and seed select the same rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS using_sample FROM public.hundred USING SAMPLE 10 ROWS (reservoir);
+SELECT count(*) AS using_sample_pct FROM public.hundred USING SAMPLE 50 PERCENT (reservoir);
+SELECT id FROM public.hundred USING SAMPLE reservoir(5 ROWS) REPEATABLE (7) ORDER BY id;
+```
+
+```text
+SET
+ using_sample
+--------------
+           10
+(1 row)
+
+ using_sample_pct
+------------------
+               50
+(1 row)
+
+ id
+----
+ 33
+ 49
+ 58
+ 94
+ 98
+(5 rows)
+```
+
+- `USING SAMPLE 10 ROWS (reservoir)` equals `TABLESAMPLE RESERVOIR (10 ROWS)`; `USING SAMPLE 50 PERCENT (reservoir)` fixes 50 rows.
+- `USING SAMPLE reservoir(5 ROWS) REPEATABLE (7)` returns exactly the five rows of `TABLESAMPLE RESERVOIR (5 ROWS) REPEATABLE (7)` in section 5, showing both spellings share one sampling algorithm.
+- `USING SAMPLE` without a method uses the default method; percentages, row counts and seeds follow the same unit rules as `TABLESAMPLE`. Scripts can use either spelling; the examples on this page use `TABLESAMPLE`.
+
+## 7. Sampling with filters, aggregation and joins
+
+Sampling acts on the table reference in the `FROM` phase of the logical order: `WHERE` filters after sampling, `ORDER BY` and `LIMIT` truncate after sampling and filtering, and aggregation sums after sampling. First, `WHERE`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT id FROM public.hundred TABLESAMPLE RESERVOIR (10 ROWS) REPEATABLE (7) ORDER BY id;
+SELECT count(*) AS kept FROM (SELECT id FROM public.hundred TABLESAMPLE RESERVOIR (10 ROWS) REPEATABLE (7)) s WHERE s.id <= 50;
+SELECT count(*) AS limited FROM (SELECT id FROM public.hundred TABLESAMPLE RESERVOIR (10 ROWS) REPEATABLE (7) ORDER BY id LIMIT 3) t;
+```
+
+```text
+SET
+ id
+----
+  7
+ 20
+ 21
+ 24
+ 41
+ 49
+ 57
+ 60
+ 72
+ 80
+(10 rows)
+
+ kept
+------
+    6
+(1 row)
+
+ limited
+---------
+       3
+(1 row)
+```
+
+- The first query fixes 10 rows: `7`, `20`, `21`, `24`, `41`, `49`, `57`, `60`, `72`, `80`, the fixed result of `RESERVOIR (10 ROWS) REPEATABLE (7)`.
+- The second query adds `WHERE id <= 50` on those 10 rows and keeps `7`, `20`, `21`, `24`, `41`, `49`, six rows — `WHERE` filters after sampling, not before.
+- The third query runs `ORDER BY id LIMIT 3` over the sampled rows and takes the first three in order. The difference between sampling and `LIMIT`: `LIMIT` takes the first rows in order; sampling takes random rows.
+
+In a join, each table reference carries its own sample and its own alias; the sampled result joins the other table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT a.id, a.label FROM public.events a TABLESAMPLE SYSTEM (100 PERCENT) JOIN public.events b TABLESAMPLE SYSTEM (100 PERCENT) ON a.id = b.id ORDER BY a.id;
+```
+
+```text
+SET
+ id |  label
+----+---------
+  1 | alpha
+  2 | beta
+  3 | gamma
+  4 | delta
+  5 | epsilon
+(5 rows)
+```
+
+- With `TABLESAMPLE SYSTEM (100 PERCENT)` on both sides, each side returns five rows and the `id` join returns five; `100 PERCENT` is only the control, and any other percentage samples each side independently.
+- A joined table reference without an alias cannot take `TABLESAMPLE` and reports `42601` (`JOIN <table> TABLESAMPLE ...`), see section 10; give both sides aliases and each can sample.
+- With aggregation, `SELECT count(*) FROM ... TABLESAMPLE` counts the sampled rows; to estimate a distribution from a sample, use `RESERVOIR` with `REPEATABLE` so the input is fixed.
+
+## 8. Placement and spelling limits
+
+`TABLESAMPLE` is part of the table reference and is constrained by position: it must come before the alias, a table reference takes at most one sample, and `LATERAL` subqueries and unaliased joined table references cannot take a sample; subqueries, views and CTEs can. Each point was executed on the instance:
+
+- Before the alias: `FROM public.events TABLESAMPLE SYSTEM (100 PERCENT) e` is legal; an alias before the sample (`TABLESAMPLE SYSTEM (100 PERCENT) AS e`, or `... AS e TABLESAMPLE ...`) reports `42601`.
+- Subqueries, CTEs and views: `FROM (SELECT * FROM public.events) s TABLESAMPLE SYSTEM (100 PERCENT)`, `WITH s AS (SELECT * FROM public.events TABLESAMPLE SYSTEM (100 PERCENT)) SELECT count(*) FROM s` and `FROM public.events_view TABLESAMPLE ...` all return 5 rows in the run.
+- `LATERAL` subqueries: `FROM LATERAL (SELECT * FROM public.events) t TABLESAMPLE SYSTEM (100 PERCENT)` reports `42601`.
+- Table functions: `FROM generate_series(1, 5) TABLESAMPLE SYSTEM (100 PERCENT)` returns 5 rows; a `LATERAL` table function cannot take a sample either (`42601`).
+- Two `TABLESAMPLE` clauses on one table reference report `42601`.
+
+## 9. Sampling in the plan
+
+The plan node matches the method: `SYSTEM` and `BERNOULLI` produce a `StreamingSample` node, `RESERVOIR` a `ReservoirSample` node; the node itself shows `rows=0` because the sampled row count is only known at run time. On a plain table the sampling is done by that operator and the scan node keeps its sampling pushdown flag off (the matching `EXPLAIN (FORMAT JSON)` field is `false`):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (100 PERCENT);
+EXPLAIN SELECT count(*) FROM public.hundred TABLESAMPLE RESERVOIR (10 ROWS);
+```
+
+```text
+SET
+  explain_key  |                     explain_value
+---------------+-------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1+
+               | └── StreamingSample_2, rows=0                        +
+               |     └── LanceTableScan_1, path=events.lance, rows=5  +
+               |
+(1 row)
+
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1 +
+               | └── ReservoirSample_2, rows=0                         +
+               |     └── LanceTableScan_1, path=hundred.lance, rows=100+
+               |
+(1 row)
+```
+
+- The first is `SYSTEM (100 PERCENT)`: the plan has `StreamingSample` above a scan that reads 5 rows; the second is `RESERVOIR (10 ROWS)`: `ReservoirSample` sits above a scan of 100 rows and takes 10 of them.
+- Sampling happens above the scan: the scan reads every row and the sampling operator picks rows by method and count. A plain table has buffered writes enabled by default, so sampling is not pushed into the scan and the sampling pushdown field in `EXPLAIN (FORMAT JSON)` is `false` (see [EXPLAIN options and output formats](/en/sql-language/guides/explain-options-and-formats/) for the field); the scan layer only pushes percentage `SYSTEM` sampling down for tables without buffered writes.
+- The `path=` in the plan is the table's relative dataset name (such as `events.lance`), not a deployment path; with sampling, `Estimated Cardinality` is the pre-sampling cardinality.
+
+`USING SAMPLE` produces the same nodes as `TABLESAMPLE`; `USING SAMPLE n PERCENT` and `USING SAMPLE n ROWS` land as `StreamingSample` and `ReservoirSample` respectively:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT count(*) FROM public.hundred TABLESAMPLE BERNOULLI (10 PERCENT);
+EXPLAIN SELECT count(*) FROM public.hundred TABLESAMPLE RESERVOIR (10 PERCENT);
+EXPLAIN SELECT count(*) FROM public.hundred USING SAMPLE 10 ROWS;
+EXPLAIN SELECT count(*) FROM public.hundred USING SAMPLE 10 PERCENT;
+```
+
+```text
+SET
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1 +
+               | └── StreamingSample_2, rows=0                         +
+               |     └── LanceTableScan_1, path=hundred.lance, rows=100+
+               |
+(1 row)
+
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1 +
+               | └── ReservoirSample_2, rows=0                         +
+               |     └── LanceTableScan_1, path=hundred.lance, rows=100+
+               |
+(1 row)
+
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1 +
+               | └── ReservoirSample_2, rows=0                         +
+               |     └── LanceTableScan_1, path=hundred.lance, rows=100+
+               |
+(1 row)
+
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | UngroupedAggregate_3, Aggregates=count_star(), rows=1 +
+               | └── StreamingSample_2, rows=0                         +
+               |     └── LanceTableScan_1, path=hundred.lance, rows=100+
+               |
+(1 row)
+```
+
+- `BERNOULLI (10 PERCENT)` and `USING SAMPLE 10 PERCENT` are both `StreamingSample`; `RESERVOIR (10 PERCENT)` and `USING SAMPLE 10 ROWS` are both `ReservoirSample`.
+- The two spellings produce the same plan node; `USING SAMPLE` only puts the count first and the method in parentheses.
+
+## 10. Error branches
+
+Errors in the sampling clause come from syntax shape, values and placement; `\set VERBOSITY sqlstate` keeps only the SQLSTATE. The block below gives each wrong spelling and its return code in turn:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE;
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (101 PERCENT);
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (-1 PERCENT);
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (2 ROWS) REPEATABLE;
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (100 PERCENT) AS e;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+- `TABLESAMPLE` without a count or method: `42601`.
+- A percentage outside `0` to `100` (`101 PERCENT` or `-1 PERCENT`): `42601`; an alias written before `TABLESAMPLE` is also `42601`, and the correct form puts the alias after the sample.
+- `REPEATABLE` without a numeric seed, an unknown method with an out-of-range percentage, and `BERNOULLI` with `ROWS` return the codes below:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+SELECT count(*) FROM public.events TABLESAMPLE UNKNOWN (100 PERCENT);
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE BERNOULLI (2 ROWS);
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (100.5 PERCENT);
+-- ERROR: 42601
+SELECT count(*) FROM public.events TABLESAMPLE SYSTEM (100 PERCENT) REPEATABLE ('x');
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+- An unknown method (`UNKNOWN`) reports `0A000`; `BERNOULLI` cannot take `ROWS` (`BERNOULLI (2 ROWS)` reports `42601`) — take rows by count with `SYSTEM (n ROWS)` or `RESERVOIR (n ROWS)`.
+- A fractional percentage (`100.5 PERCENT`) and a string seed (`REPEATABLE ('x')`) are both `42601`; a seed accepts only a numeric literal.
+
+## 11. Limits and notes
+
+| Limit | Detail |
+| --- | --- |
+| Results are random | Apart from `100 PERCENT`, `0 PERCENT` and a fixed `REPEATABLE` seed, the row count and the chosen rows can change every run; do not put sampled output into a fixed assertion |
+| `SYSTEM` is coarse | `SYSTEM` samples by block, so a percentage is not a row share: 10% on the 100-row table can return nothing or everything |
+| `BERNOULLI` count wobbles | Each row hits independently and the count wobbles around the expectation; use `RESERVOIR` for an exact count |
+| `RESERVOIR` takes exact rows | A percentage is quantised as `floor(rows × percent)`; `ROWS` above the total returns every row |
+| Not pushed down by default | A plain table has buffered writes enabled by default, so sampling runs in the `StreamingSample`/`ReservoirSample` operator; the scan layer only pushes `SYSTEM` percentage sampling down for tables without buffered writes, and the sampling pushdown flag is off |
+| Placement and aliases | `TABLESAMPLE` precedes the alias; one sample per table reference; `LATERAL` subqueries and table functions cannot take a sample |
+| Not a substitute for `LIMIT` | Sampling takes random rows and guarantees no order; use `ORDER BY ... LIMIT` for the first rows in order |
+| Writes and transactions | Sampling is a read-only clause that does not change table data; `TABLESAMPLE` cannot be used on the target of `UPDATE`/`DELETE` |
+
+## 12. Checklist
+
+| Check | Pass criterion |
+| --- | --- |
+| Sampling goal | Use `RESERVOIR` with `REPEATABLE` for a fixed input in estimation or exploration; `BERNOULLI` for spot checks |
+| Method choice | `RESERVOIR` for an exact row count; `BERNOULLI` for independent per-row hits; `SYSTEM` only when the block granularity is acceptable |
+| Unit | `PERCENT` and `ROWS` are not mixed; `ROWS` above the total returns every row |
+| Fixed result | Use only `100 PERCENT`/`0 PERCENT` or `REPEATABLE (seed)` for reproducible output and state the seed in the prose |
+| Filter and truncation | Confirm `WHERE`/`LIMIT` act after sampling; do not write sampling as a filter |
+| Plan check | `EXPLAIN` shows a `StreamingSample` or `ReservoirSample` node above the scan |
+| Error branches | `42601` and `0A000` come from real runs and are marked with `-- ERROR: <SQLSTATE>` |
+
+## 13. Related
+
+- [Query statement](/en/sql-language/dml/select/): the `SELECT` syntax and the `USING SAMPLE` entry, the full order of query clauses.
+- [Select clause forms](/en/sql-language/guides/select-clause-forms/): `ORDER BY`, `LIMIT`, `TABLESAMPLE` and the other result-modifier clauses and their order.
+- [Advanced query constructs](/en/sql-language/guides/advanced-query-constructs/): `USING SAMPLE` combined with `GROUPING SETS`, `PIVOT` and similar constructs.
+- [Sorting and pagination](/en/sql-language/guides/sorting-and-pagination/): deterministic `ORDER BY` and `LIMIT`/`OFFSET` writing, and how it differs from random sampling.
+- [EXPLAIN options and output formats](/en/sql-language/guides/explain-options-and-formats/): the `EXPLAIN (FORMAT JSON)` fields and what the sampling pushdown field means.
+- [Buffered writes and MemWAL, measured](/en/sql-language/guides/buffered-writes-and-memwal/): the buffered-write shape of a plain table and how it affects sampling pushdown.
+- [Database lifecycle, location, read-only registration, measured](/en/sql-language/guides/databases-lifecycle/): creating and cleaning the sample catalog.
+- [Error codes](/en/appendixes/errors/): the triggers and handling of `42601` and `0A000`.

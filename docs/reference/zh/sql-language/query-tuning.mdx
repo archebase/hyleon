@@ -1,0 +1,559 @@
+---
+title: 查询调优
+description: 从目标到计划：统计、谓词下推、索引选择、连接与聚合、排序与分页，常见反模式、改写对照与验证方法。
+sidebar:
+  order: 4
+---
+
+## 本页范围
+
+本页讲怎么把一条慢查询调快：先定目标，再读计划，找到瓶颈，一次只改一个变量，最后用同一数据与同一查询复测。原理见[SQL 是怎么执行的](/sql-language/how-sql-executes/)与[查询执行](/internals/execution-and-pushdown/)；计划字段与实测示例见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)。
+
+## 调优流程
+
+1. 定目标：降延迟、降扫描量还是降资源占用？目标不同，改法不同。
+2. 固定输入：同一份数据、同一个查询、同一组参数；否则前后不可比。
+3. 读计划：看最内层扫描做了什么、行数与字节、谓词在哪一层。
+4. 找瓶颈：扫描太多、连接顺序不对、聚合溢出、排序过大、统计过期。
+5. 改一个变量：索引、谓词写法、连接顺序、统计或参数，只改一个。
+6. 复测并记录：延迟、扫描行数、返回行数一起看。
+
+| 看什么 | 说明 |
+| --- | --- |
+| 扫描节点 | 读了哪张表、用了哪些列、有没有谓词 |
+| 行数 | 估算 `rows` 与实际 `actual_rows` 的差距 |
+| 字节 | 扫描读取字节与输出字节 |
+| 谓词位置 | 在扫描节点说明已下推；在上层说明没有 |
+| 连接 | 连接方式与两侧行数估算 |
+| 聚合与排序 | 是否物化、是否落盘 |
+| 限制 | 截断位置与行数 |
+
+- 普通 `EXPLAIN` 只给计划；`EXPLAIN ANALYZE` 会执行并给出实际行数、字节与耗时。`EXPLAIN (FORMAT JSON)` 供程序读取计划明细。
+- 计划文本与算子名属实现细节，跨版本可能变化；判断依据是谓词位置与扫描行。
+- 扫描节点的墙钟耗时比跨线程累计耗时更能说明真实代价。
+
+## 准备示例（实测）
+
+本页示例在同一份数据上走完“读计划 → 改写 → 建索引 → 复测”的闭环。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，示例在 `analytics` 库的 `public` schema 下执行。
+
+先建表并写入六行；`label` 有三类取值、`score` 各不相同，`ts` 是单调递增的整数键：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_label_idx;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (
+    id    BIGINT,
+    label VARCHAR,
+    ts    BIGINT,
+    score DOUBLE
+);
+INSERT INTO public.events VALUES
+    (1, 'alpha', 10, 0.9),
+    (2, 'beta',  20, 0.4),
+    (3, 'alpha', 30, 0.7),
+    (4, 'gamma', 40, 0.2),
+    (5, 'beta',  50, 0.8),
+    (6, 'alpha', 60, 0.5);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+- `CREATE DATABASE ... LOCATION` 登记数据位置；`USE analytics` 把会话默认 catalog 切到 `analytics`，后续块都在这条会话里执行。
+- `DROP INDEX IF EXISTS` 与 `DROP TABLE IF EXISTS` 让准备块可以重复运行；`DROP INDEX` 返回 `Count` 结果集，`DROP TABLE` 返回命令标签。
+- `CREATE OR REPLACE TABLE` 先删除同名表再重建；`INSERT` 返回 `Count` 结果集与 `INSERT 0 6` 标签。
+
+调优前先给数据拍一份基线：`ANALYZE TABLE` 写入统计摘要，`pg_class` 的扩展列给出摘要与空间：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ANALYZE TABLE public.events;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         6 |              1 |      38069 | lance-version:000000000002
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         6 |         1 |      36565
+(1 row)
+```
+
+- `ANALYZE TABLE` 返回一行摘要（`catalog`、`schema`、`table`、`row_count`、`fragment_count`、`disk_bytes`、`snapshot_id`）；`reltuples` 与 `row_count` 是估算行数的来源。
+- `disk_bytes` 与 `snapshot_id` 随数据、文件布局与执行次数变化，不要跨实例比较绝对值；示例只表示列名与量级。
+- 记录这份基线（行数、片段数与查询结果），后面每次只改一个变量再对照。
+
+## 谓词下推
+
+- 估算行数来自 `ANALYZE TABLE` 写的统计摘要；没有摘要时估算不可靠。`DELETE`、`OPTIMIZE` 产生新版本后，旧摘要不再代表当前版本，需要重新执行 `ANALYZE TABLE`；只追加的 `INSERT` 不会让摘要失效。
+- 估算与实际差一个数量级时，先更新统计，再决定加索引或改语句。统计摘要只记行数类信息，不收集列级统计；对倾斜数据，估算偏差要靠实际行数验证。
+
+先读基准查询的计划：`label` 与 `score` 都只依赖扫描列，过滤出现在扫描节点的 `Filters=` 上：
+
+```sql
+EXPLAIN SELECT id, score
+FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                                 explain_value
+---------------+----------------------------------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1                                                          +
+               | └── LanceTableScan_1, path=events.lance, Filters="(label = 'alpha'), optional: Dynamic Filter (score)", rows=1+
+               |
+(1 row)
+```
+
+- 计划文本里的算子名、参数名与顺序属实现细节，随版本、机器与负载变化；本页只按形状、谓词位置与估算行数阅读，不按算子名做断言。
+- 第一行是根算子（这里是 `TopN_2`），子节点在后续行用 `└──` 缩进；扫描节点带 `path` 与下推的 `Filters=`。
+
+把过滤写成只依赖扫描列的形式，结果确定且不依赖索引；再对列包函数的同义写法读一次计划做对照：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT id, score FROM public.events
+WHERE label = 'alpha' AND score >= 0.7
+ORDER BY score DESC, id;
+EXPLAIN SELECT id, score FROM public.events
+WHERE lower(label) = 'alpha'
+ORDER BY score DESC, id LIMIT 2;
+```
+
+```text
+ id | score
+----+-------
+  1 |   0.9
+  3 |   0.7
+(2 rows)
+
+  explain_key  |                                                     explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1                                                                 +
+               | └── LanceTableScan_1, path=events.lance, Filters="(lower(label) = 'alpha'), optional: Dynamic Filter (score)", rows=1+
+               |
+(1 row)
+```
+
+- 对列包函数的过滤虽然仍写进扫描节点的 `Filters=`，但表达式按原列无法用索引匹配；`label = 'alpha'` 才能与 `label` 上的索引对齐。
+- 改写后先核对结果集，再看计划；结果一致（这里两行、顺序确定）才比较代价。
+
+把过滤条件写成只依赖扫描列通常能下推；以下写法容易让下推失效：
+
+| 写法 | 为什么失效 | 改写 |
+| --- | --- | --- |
+| 对列包函数，例如 `lower(col) = 'x'` | 下推到扫描后无法用原列计算 | 统一大小写或改用可下推比较 |
+| 两侧都做类型转换 | 转换在两侧不等价，无法下推 | 把转换放到常量侧或改列类型 |
+| 运行期参数参与 | 值在执行时才确定 | 改为常量或预处理后执行 |
+| 不确定函数 | 每行结果不同 | 改成常数或拆成两步 |
+| 模式匹配选项不支持 | 扫描不支持该匹配方式 | 改用支持的前缀匹配或应用层过滤 |
+
+- 改写后看谓词是否出现在扫描节点；出现在上层说明还没下推。
+- 下推不是越深越好：保留少量过滤在上层可减少重复计算，但会增加读取量。
+
+## 索引选择
+
+- 索引只建一列；查询常按哪些列过滤就分别建索引。标量索引服务等值、范围与模式匹配；向量索引服务近邻检索，两者用途不同。
+- 选择性高的列适合建索引；低选择性列建了收益小。写多的表少建索引：索引随写入增长，需要整理；索引是否生效看计划里谓词是否落在扫描上，而不是看感觉；建索引后重跑统计，避免估算仍按旧分布。
+
+| 主题 | 建议 |
+| --- | --- |
+| 连接顺序 | 先过滤再连接，减少参与连接的行 |
+| 连接条件 | 写在外层 `ON` 或 `WHERE`，避免隐式条件 |
+| 聚合 | 尽量在连接前减少行数；聚合后行数少，再连接 |
+| 大聚合 | 估算内存，必要时分批 |
+| 窗口 | 只对需要的行做窗口；先过滤后开窗 |
+| 排序 | 排序键尽量与索引或过滤后的少量行一致 |
+
+## 索引实测
+
+`label` 是等值过滤的高频列，为它建一个单列 `BTREE` 索引，再用 `SHOW INDEXES` 确认覆盖情况；索引返回 `Mode`、`Target` 与 `MetricsJSON` 三列：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_label_idx ON public.events USING BTREE (label);
+SHOW INDEXES FROM public.events;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                   MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_label_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":6,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+    index_name    | index_type | columns | rows_indexed | size_bytes | details
+------------------+------------+---------+--------------+------------+---------
+ events_label_idx | BTREE      | label   |            6 |       1462 | {}
+(1 row)
+```
+
+- `rows_indexed` 与表行数核对；部分覆盖时只计被覆盖 fragment 的活跃行数，未覆盖部分见 `pg_catalog.hyleon_index` 的 `uncovered_fragments`。
+- `size_bytes` 与 `MetricsJSON` 里的数值随数据、环境与执行次数变化，按当前实例核对。
+- 建索引后重新执行 `ANALYZE TABLE`，避免估算仍按旧分布；`SHOW INDEXES FROM` 可直接查看索引行，`pg_indexes` 可按表名过滤查询。
+
+索引只建一列；多列索引当前不支持，建索引时返回 `0A000`，把过滤列拆成多个单列索引：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+CREATE INDEX events_label_score_idx ON public.events USING BTREE (label, score);
+-- ERROR: 42703
+SELECT id, score FROM public.events WHERE lable = 'alpha';
+```
+
+```text
+ERROR:  0A000
+ERROR:  42703
+```
+
+- 多列索引返回 `0A000`，按过滤列拆成多个单列索引。
+- 列名写错返回 `42703`；错误按 SQLSTATE 分支，见[错误码](/appendixes/errors/)。
+
+用 `EXPLAIN ANALYZE` 量一次实际代价：`scan_wall`、`rows_scanned` 与 `bytes_decoded` 在扫描节点上，`actual_rows` 是各算子实际输出的行数：
+
+```sql
+EXPLAIN ANALYZE SELECT id, score
+FROM public.events
+WHERE label = 'alpha'
+ORDER BY score DESC, id
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                                                                                             explain_value
+---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TopN_2, Top=2, Order By="score DESC, id ASC", rows=1, actual_rows=2, act_bytes=32 bytes, time=19.35us                                                                                                                                 +
+               | └── TableScan_1, path=events.lance, Filters="(label = 'alpha'), optional: Dynamic Filter (score)", scan_wall=2.03ms, scan_parallelism=1, rows_scanned=3, bytes_decoded=96, ..., rows=1, actual_rows=3, act_bytes=48 bytes, time=1.97ms+
+               |
+(1 row)
+```
+
+- 普通 `EXPLAIN` 的 `explain_key` 是 `physical_plan`；加 `ANALYZE` 后变成 `analyzed_plan`，并在每个算子上补充 `actual_rows`、`act_bytes`、`time` 等运行字段。
+- 耗时随机器与负载变化，适合同一实例上对比两次执行，不适合当固定基线；`EXPLAIN ANALYZE` 会执行语句，写入类语句先确认可重复执行。
+- 判断索引是否生效看谓词是否落在扫描节点、以及前后的扫描行数与墙钟耗时，而不是按算子名做字符串断言。
+
+## 排序分页
+
+- 排序代价随行数增长；先用过滤缩小结果再排序。`ORDER BY` 与 `LIMIT` 一起用时，尽量让排序键有确定顺序并减少参与行数。
+- 大偏移量分页会扫描并丢弃前 N 行；用基于上一页键值的分页替代。没有 `ORDER BY` 的 `LIMIT` 结果不保证稳定。
+
+| 反模式 | 问题 | 改写 |
+| --- | --- | --- |
+| `SELECT *` | 读全部列，网络与解码浪费 | 只选需要的列 |
+| 对列包函数 | 谓词无法下推 | 常量侧处理或改列值 |
+| `NOT IN` 带空值 | 结果可能为空 | 改 `NOT EXISTS` 或排除空值 |
+| 相关子查询 | 外层每行执行一次 | 改连接或窗口 |
+| 无 `ORDER BY` 的 `LIMIT` | 结果不固定 | 加排序 |
+| `DISTINCT` 全表去重 | 排序与哈希开销大 | 确认粒度，必要时改 `GROUP BY` |
+| 多次扫描同一子查询 | 重复计算 | `WITH` 分步并看计划 |
+| 逐行写入 | 网络往返多 | 改 `COPY` 或批量事务 |
+
+| 原写法 | 改写后 | 关注点 |
+| --- | --- | --- |
+| `lower(col) = 'abc'` | `col = 'ABC'` 且列值统一大小写 | 下推与正确性 |
+| `WHERE id IN (SELECT ...)` | `EXISTS` 或连接 | 大子查询 |
+| 逐行 `INSERT` | `COPY` | 往返与提交粒度 |
+| 大偏移 `OFFSET` | 键值分页 | 扫描量 |
+| 先连接再过滤 | 先过滤再连接 | 参与连接的行数 |
+| 未索引的等值过滤 | 建单列索引 | 选择性 |
+
+## 连接实测
+
+准备一张小维度表 `labels`，把 `label` 映射到分组 `grp`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.labels (label VARCHAR, grp VARCHAR);
+INSERT INTO public.labels VALUES ('alpha', 'a'), ('beta', 'b'), ('gamma', 'a');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+先连接、再按分组过滤，过滤只落在 `labels` 一侧；`events` 一侧的行照常参与连接：
+
+```sql
+EXPLAIN SELECT e.id, e.label, e.score
+FROM public.events e JOIN public.labels l ON e.label = l.label
+WHERE l.grp = 'a'
+ORDER BY e.id;
+```
+
+```text
+  explain_key  |                                    explain_value
+---------------+-------------------------------------------------------------------------------------
+ physical_plan | OrderBy_5, Order By=id ASC, rows=6                                                 +
+               | └── Projection_4, rows=6                                                           +
+               |     └── HashJoin_3, INNER JOIN, label = label, rows=6                              +
+               |         ├── LanceTableScan_1(build), path=labels.lance, Filters=(grp = 'a'), rows=1+
+               |         └── LanceTableScan_2(probe), path=events.lance, rows=6                     +
+               |
+(1 row)
+```
+
+把过滤下推到一侧子查询后再连接，结果不变，连接节点上参与的行数明显减少：
+
+```sql
+SELECT e.id, e.label, e.score
+FROM (SELECT id, label, score FROM public.events WHERE label IN (SELECT label FROM public.labels WHERE grp = 'a')) e
+ORDER BY e.id;
+```
+
+```text
+ id | label | score
+----+-------+-------
+  1 | alpha |   0.9
+  3 | alpha |   0.7
+  4 | gamma |   0.2
+  6 | alpha |   0.5
+(4 rows)
+```
+
+```sql
+EXPLAIN SELECT e.id, e.label, e.score
+FROM (SELECT id, label, score FROM public.events WHERE label IN (SELECT label FROM public.labels WHERE grp = 'a')) e
+ORDER BY e.id;
+```
+
+```text
+  explain_key  |                                    explain_value
+---------------+-------------------------------------------------------------------------------------
+ physical_plan | OrderBy_5, Order By=id ASC, rows=1                                                 +
+               | └── Projection_4, rows=1                                                           +
+               |     └── HashJoin_3, SEMI JOIN, label = #0, rows=1                                  +
+               |         ├── LanceTableScan_1(build), path=labels.lance, Filters=(grp = 'a'), rows=1+
+               |         └── LanceTableScan_2(probe), path=events.lance, rows=6                     +
+               |
+(1 row)
+```
+
+- 改写前后结果集必须一致（这里是确定的四行）；不一致说明语义变了，先修语义再比代价。
+- 改写后连接方式与两侧行数估算都会变；看的是行数估算与参与连接的行，不要按算子名判断好坏。
+- 连接条件写在 `ON` 或 `WHERE` 里都要显式写出，并和过滤条件分开。
+
+## 分页实测
+
+`LIMIT ... OFFSET` 先排序再丢弃前 N 行；键值分页用上一页最后一个排序键做条件，返回同样的两行：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT id, score FROM public.events ORDER BY id LIMIT 2 OFFSET 4;
+SELECT id, score FROM public.events WHERE id > 4 ORDER BY id LIMIT 2;
+```
+
+```text
+ id | score
+----+-------
+  5 |   0.8
+  6 |   0.5
+(2 rows)
+
+ id | score
+----+-------
+  5 |   0.8
+  6 |   0.5
+(2 rows)
+```
+
+- 键值分页要有一个唯一的排序键（这里 `id`）；并列值要补第二排序键，否则翻页可能漏行或重复。
+- `OFFSET` 越往后扫描越多；键值分页每页只扫描满足条件的行，代价随页数线性增长。
+- 没有 `ORDER BY` 的 `LIMIT` 结果不保证稳定，写分页语句必须带确定的排序。
+
+## 验证清单
+
+- 同一数据、同一查询、同一参数下对比计划与耗时；不要跨数据量比较。
+- 记录扫描行数、返回行数与墙钟耗时；只看总耗时会掩盖扫描量变化。
+- 改索引后重跑 `ANALYZE TABLE`，避免估算仍按旧分布；把调优前后的计划存档，升版本后比对是否保持。
+
+| 现象 | 先查 | 再改 |
+| --- | --- | --- |
+| 扫描行数远大于返回 | 谓词是否下推 | 改写谓词或加索引 |
+| 索引没生效 | 索引列与谓词是否匹配 | 建匹配索引 |
+| 估算与实际差很多 | 统计是否过期 | 跑 `ANALYZE TABLE` |
+| 聚合慢 | 参与行数与内存 | 先过滤或分批 |
+| 分页慢 | 偏移量大小 | 键值分页 |
+| 写入慢 | 是否逐行与事务大小 | 改 `COPY` 或批量提交 |
+
+与其它页的分工：原理与常见误区见[SQL 是怎么执行的](/sql-language/how-sql-executes/)；计划字段与实测输出见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)；执行器与下推见[查询执行](/internals/execution-and-pushdown/)；检索调优见[检索是怎么工作的](/sql-language/how-retrieval-works/)。
+
+| 观测手段 | 用途 |
+| --- | --- |
+| `EXPLAIN` | 看计划，不执行 |
+| `EXPLAIN ANALYZE` | 看实际行数、字节与耗时 |
+| `EXPLAIN (FORMAT JSON)` | 程序读取计划明细 |
+| `SHOW INDEXES` | 确认索引是否存在、参数是什么 |
+| system catalog 查询 | 看对象状态、位置与大小 |
+| `ANALYZE TABLE` | 刷新统计摘要 |
+| 客户端取消/取消请求 | 打断长语句（返回 `57014`，连接仍可用）；服务端没有语句超时运行期参数 |
+
+先用 `EXPLAIN` 确认路径，再用 `EXPLAIN ANALYZE` 量代价；不要跳过第一步直接改语句。超时由客户端驱动或连接层设置，取消后检查幂等性；不要寻找或修改不存在的服务端语句超时设置。
+
+## 调优记录
+
+| 场景 | 思路 |
+| --- | --- |
+| 多表连接慢 | 先分别测每张表的过滤后行数，再决定连接顺序 |
+| 聚合慢 | 先在子查询里过滤与预聚合，再连接 |
+| 窗口慢 | 缩小分区与排序范围，避免全表开窗 |
+| 大结果导出 | 用 `COPY` 而不是查询后逐行取 |
+| JSON 字段查询 | 需要频繁过滤的字段抽成独立列 |
+| 向量加过滤 | 先过滤或改 prefilter，按选择性选 |
+| 批量写入慢 | 合并事务、用 `COPY`、装载后建索引 |
+| 统计总是不准 | 数据分布变化后重建统计；倾斜数据看实际行数 |
+
+| 记录字段 | 内容 |
+| --- | --- |
+| 查询 | 语句与参数 |
+| 数据 | 表规模与版本 |
+| 改前 | 计划要点、扫描行数、返回行数、耗时 |
+| 改动 | 索引、谓词、统计或参数，只写一个 |
+| 改后 | 同上四项 |
+| 结论 | 保留还是回退，为什么 |
+
+| 问题 | 回答 |
+| --- | --- |
+| 加了索引还是慢 | 看谓词是否匹配索引列、是否走了索引 |
+| 计划看起来一样但快了 | 数据量、缓存或统计变化；记录数据版本 |
+| 改完一条语句别的变慢 | 索引与统计影响全局，改完复测关键查询 |
+| 能不能直接改统计数字 | 通过 `ANALYZE TABLE` 刷新，不要手工改 |
+| 长语句超时怎么办 | 缩小范围、拆语句、加过滤；客户端驱动可取消（`57014`），服务端没有语句超时参数 |
+
+## 三个常见改写的走查
+
+改写前后都用同一份数据、同一条查询与同一组参数复测；三个例子都在本页前面“准备示例（实测）”的 `analytics.public.events` 上执行过，输出见对应小节。
+
+### 1. 过滤没下推
+
+计划里扫描行数远大于返回行数，扫描节点上没有谓词；常见原因是条件里包了函数或两侧都做了转换。改写为对列的直接比较，或在写入时统一值格式，再看谓词是否落到扫描节点。实测对照见[谓词下推](#谓词下推)：`lower(label) = 'alpha'` 与 `label = 'alpha'` 的扫描节点过滤串不同，只有后者能对齐 `label` 上的索引。
+
+### 2. 连接前没过滤
+
+两张表连接后行数很大，再过滤掉大部分。把过滤分别下推到两侧子查询，再连接，参与连接的行数会明显减少；结果不变，计划更短。实测的“先连接后过滤”与“过滤后连接”两次计划与结果见[连接实测](#连接实测)。
+
+### 3. 分页偏移大
+
+大偏移分页先扫描再丢弃前 N 行。改写为键值分页：记住上一页最后一个排序键，下一页用大于该键的条件过滤，配合排序与限制，扫描量随页数线性增长而不是随偏移量平方增长。实测的 `OFFSET` 与键值分页对照见[分页实测](#分页实测)。
+
+## 检索调优
+
+检索语句的调优和普通查询不同：候选数量由索引、探查参数与过滤时机决定。先确认度量与索引类型，再调 `nprobes` 与 `refine_factor`，最后看过滤选择性决定是否用 prefilter。不要按普通查询的思路去加排序或覆盖索引。
+
+- `DELETE`、`OPTIMIZE` 之后统计会过期；调优前先跑 `ANALYZE TABLE`。
+- 压实与回收改变文件数，可能改变扫描代价；维护后再复测。
+- 建索引后用 `CREATE INDEX ... WITH (mode = 'merge' | 'consolidate')` 整理索引段，避免段太多拖慢检索；维护窗口与调优窗口分开，避免同时改动多个变量。
+
+## 调优速查
+
+| 症状 | 先看 | 改法 |
+| --- | --- | --- |
+| 扫描行多 | 谓词位置 | 改写使过滤只依赖扫描列 |
+| 没有索引 | 谓词与索引列 | 建单列索引 |
+| 估算偏差大 | 统计摘要 | 跑 `ANALYZE TABLE` |
+| 连接后行数暴涨 | 连接条件与过滤顺序 | 先过滤再连接 |
+| 聚合慢 | 参与行数 | 预聚合或先过滤 |
+| 排序慢 | 参与行数 | 减少行数、对齐索引 |
+| 分页慢 | 偏移量 | 键值分页 |
+| 检索慢 | `nprobes` 与候选 | 调探查参数或换索引类型 |
+| 检索漏行 | 召回 | 加探查与重排 |
+| 写入慢 | 逐行与事务大小 | `COPY` 或批量提交 |
+
+- 先量后改：没有计划与统计的对比就不算调优；一次一个变量，否则不知道该保留哪个改动。
+- 先改数据与谓词，再改索引，最后才调参数；语义正确优先：改写后先核对结果集再比性能。
+
+| 记录字段 | 内容 |
+| --- | --- |
+| 查询 | 按 label 过滤并排序取前 20 行 |
+| 改前 | 全表扫描，扫描 10 万行，返回 20 行，1200 ms |
+| 改动 | 在 label 上建单列索引 |
+| 改后 | 走索引扫描，扫描 20 行，返回 20 行，15 ms |
+| 结论 | 保留；写入后重跑统计，确认计划稳定 |
+
+- 会话超时不是性能目标：调大客户端超时只让慢查询跑完，不等于更快；服务端没有语句超时参数。
+- 缓存与并行会改变单次观测；比较时固定数据、并发与参数；调优结论要写清数据规模与版本，换环境后重新验证。
+- 调优不是一次性的：数据分布、索引与版本变化后都要复查计划与统计。
+
+## 回归记录
+
+| 检查项 | 通过标准 | 不通过时 |
+| --- | --- | --- |
+| 目标明确 | 写清要降延迟、扫描量还是资源占用 | 先定目标再改语句 |
+| 输入固定 | 数据版本、查询与参数一致 | 固定基线后重测 |
+| 计划已读 | 看过扫描节点、谓词位置、行数与字节 | 先 `EXPLAIN` 再改 |
+| 统计新鲜 | 数据变化后跑过 `ANALYZE TABLE` | 刷新统计再判断 |
+| 单个变量 | 一次只改索引、谓词、统计或参数之一 | 回退后逐项验证 |
+| 谓词可下推 | 过滤只依赖扫描列，谓词在扫描节点 | 改写谓词或预处理 |
+| 索引匹配 | 索引列与过滤条件一致，计划显示使用 | 调整索引或改写谓词 |
+| 连接顺序 | 先过滤再连接，连接条件明确 | 改写子查询或连接顺序 |
+| 聚合与排序 | 参与行数受控，无意外溢写 | 先过滤、预聚合或分批 |
+| 分页方式 | 大偏移改为键值分页 | 调整分页键与排序 |
+| 检索参数 | 度量、索引类型与 `nprobes`/`refine_factor` 已核对 | 按检索页调参 |
+| 结果正确 | 改写前后结果集一致 | 先修语义再比性能 |
+| 回归记录 | 记录扫描行、返回行、耗时与数据版本 | 补记录后归档 |
+| 超时处理 | 客户端取消或驱动超时；确认幂等 | 不依赖服务端语句超时 |
+
+| 阶段 | 动作 | 产物 |
+| --- | --- | --- |
+| 基线 | 固定数据、查询与参数，保存计划与指标 | 基线记录 |
+| 定位 | 按扫描、连接、聚合、排序、统计逐项排查 | 瓶颈说明 |
+| 改写 | 只改一个变量，保留可回退版本 | 改动说明 |
+| 复测 | 对比计划、扫描行、返回行与耗时 | 对比记录 |
+| 回归 | 复测关键查询与维护后的计划 | 回归结果 |
+| 归档 | 记录数据规模、版本与结论 | 调优记录 |
+
+## 调优常见误区
+
+- 只凭总耗时判断，不看扫描行数与字节；扫描量变化可能被耗时掩盖。
+- 一次改索引、谓词与参数多个变量，无法判断收益来源。
+- 未固定数据版本与参数就比较计划；不同数据量下计划本来就会变化。
+- 认为加了索引就会走索引；先看谓词是否匹配索引列与计划位置。
+- 依赖服务端语句超时参数；服务端没有该参数，取消由客户端驱动完成。
+- 只看根节点耗时，忽略扫描节点的墙钟耗时与读取字节。
+- 调优后不更新统计；`DELETE`/`OPTIMIZE` 产生新版本后旧摘要已失效。
+- 改写后不核对结果集，性能变好但语义发生变化。
+
+## 相关
+
+- [SQL 是怎么执行的](/sql-language/how-sql-executes/)
+- [用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)
+- [查询执行](/internals/execution-and-pushdown/)
+- [检索是怎么工作的](/sql-language/how-retrieval-works/)
+- [维护](/administration/maintenance/)

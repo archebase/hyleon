@@ -1,0 +1,380 @@
+---
+title: Python SDK 接口参考
+description: hyleon-python 的 connect、Connection、参数绑定、错误层级与 profile 解析规则，以及库包的 C API 边界。
+sidebar:
+  order: 7
+---
+
+本页是 Python SDK 的接口参考：`connect()` 的参数与 profile 解析、`Connection` 的方法、位置参数绑定、异常层级、s3 与 catalog 选项，以及 `hyleon-library` 归档里的 C API。安装、连接配置与库包用法见 [SDK 与命令行](/clients/sdk-cli/)；快速上手见[Python SDK 与嵌入](/tutorial/sdk-cli/)；库包的 C API 与发布制品见[版本与发布说明](/appendixes/release-notes/)。
+
+本页描述当前主分支上 `hyleon-python` 的行为；各接口随版本发布，升级前按[版本与发布说明](/appendixes/release-notes/)核对版本与制品。
+
+## 包组成
+
+`hyleon-python` 是一个纯 Python 包加两个原生库文件，公开面很小；设计目标是单进程批处理与嵌入，不替代服务端。
+
+| 模块 | 职责 | 对外可见 |
+| --- | --- | --- |
+| `hyleon/__init__.py` | 导出 `connect`、`Connection`、异常类、`__version__` | 是 |
+| `hyleon/_connection.py` | `connect()`、`Connection`、`ArrowBatchReader` 与连接初始化语句 | 部分 |
+| `hyleon/_profiles.py` | profile 文件解析与 `ConnectionConfig`、`Catalog`、`S3Settings` | 否 |
+| `hyleon/_params.py` | 位置参数校验与 `?` 占位符计数 | 否 |
+| `hyleon/_native.py` | `ctypes` 绑定 `libhyleon.so` 的 C ABI | 否 |
+| `hyleon/_errors.py` | 异常层级与按消息前缀映射的异常类 | 是 |
+| `hyleon/_version.py` | `__version__` 字符串 | 是 |
+
+```python
+import hyleon
+
+print(hyleon.__version__)
+```
+
+- 公开入口只有 `hyleon.connect(...)` 与 `hyleon.Connection`；`profiles.toml` 随包发布，可用 `HYLEON_PROFILES` 指向自己的文件。
+- 导入 `hyleon` 时就依赖 `pyarrow`；`pyarrow` 的类型用于结果表与批次。
+- 原生库查找顺序：`HYLEON_LIBHYLEON_PATH` 指向的文件，其次包内 `hyleon/lib/libhyleon.so`；两者都不存在时抛 `NativeLibraryError`。
+
+## connect 签名
+
+`connect()` 的关键字参数决定连接配置；位置参数只有 `profile` 一个。
+
+| 参数 | 类型 | 默认 | 作用 |
+| --- | --- | --- | --- |
+| `profile` | `str` 或 `None` | `HYLEON_SDK_PROFILE` 或 `local` | 选择 profile 段 |
+| `metadata_backend` | `hyleon_metadata_backend` 的两个取值之一 | 由 profile 与 DSN 推断 | 元数据后端 |
+| `metadata_dsn` | `str` 或 `None` | 无 | 显式 DSN；传它即选 `postgres` |
+| `metadata_path` | `str` 或 `None` | profile 值 | 本地元数据文件路径 |
+| `catalogs` | 表序列 | profile 值 | 启动时挂载的 catalog 列表 |
+| `threads` | `int` | `min(CPU, 32)` | 并行度，必须为正整数 |
+| `memory_limit` | `str` | `8GB` | 进程内内存上限 |
+| `temp_directory` | `str` | `~/.cache/hyleon/tmp` | 溢写目录 |
+| `settings` | 映射 | `allow_community_extensions=false` | 以 `SET GLOBAL` 应用的设置 |
+| `s3` | 映射 | profile 带 `s3` 段时取该值 | 对象存储区域、端点与访问方式 |
+| `library_path` | `str` | 自动查找 | 显式指定 `libhyleon.so` |
+| `profiles_path` | `str` | `HYLEON_PROFILES` 或包内文件 | 指定 profile 文件 |
+
+解析顺序固定为：显式参数 > 环境变量 > profile 文件；`connect()` 返回后配置不可变，修改连接参数只能新建连接。
+
+```python
+import hyleon
+
+con = hyleon.connect(profile="local", threads=2, memory_limit="2GB")
+print(con.profile, con.closed)
+con.close()
+print(con.closed)
+```
+
+```text
+local False
+True
+```
+
+- `connect()` 在打开连接前会创建 `temp_directory` 与元数据文件的父目录；目录创建失败抛 `HyleonError`。
+- `threads` 小于等于 0 时抛 `ConfigurationError`；profile 文件里 `threads` 为 0 或缺省时回落到 `min(CPU, 32)`。
+- 未知参数直接由 Python 报 `TypeError`，不会被静默忽略；`s3` 映射里的未知键由解析层拒绝。
+- 元数据后端的取值名就是 `SHOW hyleon_metadata_backend` 报告的字符串：本地单进程用默认取值，共享部署用 `postgres`；名称当前没有可读别名，按运行时实际报告的值填写。
+- `connect()` 内部执行初始化语句：设置 `hyleon_metadata_backend`、`hyleon_metadata_path` 或 `hyleon_metadata_dsn`，应用 `settings` 里的每项，设置 `active_grammar_extensions`，然后逐个挂载 `catalogs`；任何一条失败都会关闭连接并把错误抛给调用方。
+- `library_path` 指向的文件不存在或缺少核心符号时抛 `NativeLibraryError`，不尝试回退到别的库。
+- `profiles_path` 指向的文件不存在时抛 `ConfigurationError`，消息里带实际查找路径。
+
+## Connection 方法
+
+`Connection` 的一个实例对应一个会话；对象不是线程安全的，每个线程各建一个连接。
+
+| 方法或属性 | 返回 | 说明 |
+| --- | --- | --- |
+| `sql(sql, params=None)` | `pyarrow.Table` | 执行一条语句；`?` 位置参数走预编译绑定 |
+| `execute(sql, params=None)` | `pyarrow.Table` | `sql` 的别名，DDL 与写入返回空表 |
+| `fetch_record_batch(sql, params=None)` | `ArrowBatchReader` | 流式读取，每次迭代取一个原生批次 |
+| `fetch_numpy(sql, params=None)` | 列名到数组的字典 | 需要 NumPy；BLOB、列表与结构列变成对象数组 |
+| `fetch_pandas(sql, params=None)` | `pandas.DataFrame` | 需要 pandas；由 `sql()` 的表整体转换 |
+| `close()` | 无 | 可重复调用；之后任何查询抛 `HyleonError` |
+| `closed` | `bool` | 连接是否已关闭 |
+| `profile` | `str` | 实际生效的 profile 名 |
+| `catalogs` | 元组 | 解析后的 catalog 名称 |
+| `engine_version` | `str` | 运行时返回的版本文本 |
+
+```python
+import hyleon
+
+with hyleon.connect(profile="local") as con:
+    table = con.sql("SELECT 1 AS answer")
+    print(type(table).__name__, table.schema.names, table.to_pylist())
+    empty = con.execute("CREATE TABLE memory.main.scratch (a INTEGER)")
+    print(empty.num_rows)
+```
+
+```text
+Table ['answer'] [{'answer': 1}]
+0
+```
+
+- `sql()` 返回完整的 `pyarrow.Table`；结果全部取回内存，小结果用 `sql()`，大结果改用 `fetch_record_batch()`。
+- `execute()` 与 `sql()` 是同一个实现，只是名字表达意图；DDL 与 `INSERT` 返回零行的表而不是 `None`。
+- `fetch_numpy()` 与 `fetch_pandas()` 是整表转换的便捷入口；缺依赖时抛 `HyleonError`，提示安装 `numpy` 或 `pandas`。
+- `sql()` 要求非空字符串；空字符串或只有空白抛 `InvalidInputException`，不向运行时发语句。
+- 连接关闭后再调用 `sql()`、`execute()` 或 `fetch_record_batch()` 抛 `HyleonError`；`close()` 本身幂等。
+- 连接对象同时是上下文管理器，`with` 退出时关闭连接，异常路径也会关闭。
+
+| 读取方式 | 适合 | 代价 |
+| --- | --- | --- |
+| `sql()` / `execute()` | 小结果、DDL | 结果全部进内存 |
+| `fetch_record_batch()` | 大结果、批处理 | 每次迭代取一个批次，列由调用方处理 |
+| `fetch_pandas()` | 分析脚本 | 整表转成 DataFrame，需要 pandas |
+| `fetch_numpy()` | 数值计算 | 整表转成按列数组，需要 NumPy |
+
+`ArrowBatchReader` 是上下文管理器，支持 `with` 与 `iter()`；`with` 退出或迭代结束后释放原生游标。流式读取的语句同样接受位置参数。
+
+| 读取器成员 | 作用 |
+| --- | --- |
+| `__iter__` / `__next__` | 每次返回下一个 Arrow 批次，结束后停止迭代 |
+| `read_all()` | 把剩余批次合并成一张表一次返回 |
+| `closed` | 读取器是否已释放 |
+| `close()` | 释放原生游标；可重复调用 |
+| `__enter__` / `__exit__` | 配合 `with` 在离开作用域时关闭 |
+
+- 读取器只持有游标，不缓存已返回的批次；大结果在循环里逐批处理，不要先收集成列表。
+- `read_all()` 会把剩余批次都留在内存里，只适合确认剩余量不大的场景；大结果按批处理。
+- 离开 `with` 后读取器关闭，再迭代不会返回数据；需要重新读取时再调用 `fetch_record_batch()`。
+
+## 位置参数绑定
+
+`?` 是唯一的位置占位符；参数放在 `params` 序列里，按出现顺序绑定。
+
+| 参数值类型 | 绑定函数 | 说明 |
+| --- | --- | --- |
+| `None` | `hyleon_bind_null` | 空值 |
+| `bool` | `hyleon_bind_bool` | 布尔 |
+| `int` | `hyleon_bind_int64` | 64 位整数 |
+| `float` | `hyleon_bind_double` | 双精度浮点 |
+| `str` | `hyleon_bind_varchar` | 文本 |
+| `bytes` / `bytearray` | `hyleon_bind_blob` | 二进制 |
+
+```python
+import hyleon
+
+with hyleon.connect(profile="local") as con:
+    row = con.sql(
+        "SELECT ?::BIGINT AS id, ?::DOUBLE AS score, ?::VARCHAR AS label, ?::BLOB AS raw, ?::BOOLEAN AS ok, ?::VARCHAR AS missing",
+        [7, 1.25, "text", b"\x00\xff", True, None],
+    ).to_pylist()
+    print(row)
+```
+
+```text
+[{'id': 7, 'score': 1.25, 'label': 'text', 'raw': b'\x00\xff', 'ok': True, 'missing': None}]
+```
+
+- 参数不拼接进 SQL 字符串；带引号与反斜杠的文本按原样作为数据送达。
+- 占位符计数忽略单引号、双引号、行注释与块注释里的 `?`；字符串字面量里的问号不占参数位。
+- 参数个数与占位符个数不一致时抛 `InvalidInputException`，消息里给出预期个数与实际个数。
+- 不支持的值类型（如列表、字典、日期对象）抛 `InvalidInputException`，并指出位置与类型名；需要时先在调用方完成转换。
+- `params` 不能是单个字符串或字节串，必须是序列；传一个标量会抛 `InvalidInputException` 并提示写出 `[value]` 形式。
+- 带参数的语句走预编译路径；原生库缺少 `hyleon_prepare` 等符号时抛 `NativeLibraryError` 并说明缺少的能力，此时只能使用不带参数的语句。
+
+## 错误层级
+
+所有异常都继承自 `HyleonError`；`DatabaseError` 分支表示运行时报告的错误，按消息前缀映射到更具体的类。
+
+| 异常类 | 父类 | 触发来源 |
+| --- | --- | --- |
+| `HyleonError` | `Exception` | 包内所有错误的基类 |
+| `ConfigurationError` | `HyleonError` | profile、环境变量或显式参数无法解析 |
+| `NativeLibraryError` | `HyleonError` | 找不到原生库、缺符号或加载失败 |
+| `DatabaseError` | `HyleonError` | 运行时报告的语句错误，前缀无法识别时的兜底 |
+| `DataError` | `DatabaseError` | 值类型或值域不合适 |
+| `OperationalError` | `DatabaseError` | 输入输出、内存等运行期原因 |
+| `IntegrityError` | `DatabaseError` | 约束、事务或 catalog 完整性冲突 |
+| `ProgrammingError` | `DatabaseError` | 语句或参数对当前会话不合适 |
+| `BinderException` | `ProgrammingError` | 名称或类型绑定失败 |
+| `CatalogException` | `ProgrammingError` | 对象缺失或已存在（catalog 级解析错误） |
+| `ParserException` | `ProgrammingError` | SQL 文本解析失败 |
+| `PermissionException` | `ProgrammingError` | 权限拒绝 |
+| `ConstraintException` | `IntegrityError` | 表约束被违反 |
+| `ConversionException` | `DataError` | 值无法转换为目标类型 |
+| `IOException` | `OperationalError` | 输入输出失败 |
+| `InvalidInputException` | `ProgrammingError` | 参数值或参数组合本身无效 |
+| `NotImplementedException` | `HyleonError` | 运行时不支持的能力 |
+| `OutOfMemoryException` | `OperationalError` | 运行时内存不足 |
+| `OutOfRangeException` | `DataError` | 值超出类型范围 |
+| `SerializationException` | `IntegrityError` | 并发修改冲突 |
+| `TransactionException` | `IntegrityError` | 事务处于无效状态 |
+
+```python
+import hyleon
+
+with hyleon.connect(profile="local") as con:
+    try:
+        con.sql("SELECT * FROM memory.main.does_not_exist")
+    except hyleon.CatalogException as error:
+        print(isinstance(error, hyleon.ProgrammingError), error.sql.startswith("SELECT"))
+```
+
+```text
+True True
+```
+
+- 消息前缀决定异常类：`Binder Error`、`Catalog Error`、`Parser Error`、`Permission Error`、`Constraint Error`、`Conversion Error`、`Out of Range Error`、`Out of Memory Error`、`IO Error`、`Invalid Input Error`、`Not implemented Error`、`Serialization Error` 与 `Transaction` 相关前缀各有对应类；未知前缀落到 `DatabaseError`。
+
+| 消息前缀 | 异常类 | 典型触发 |
+| --- | --- | --- |
+| `Binder Error` | `BinderException` | 列名、函数名或类型绑定失败 |
+| `Catalog Error` | `CatalogException` | 表、视图或函数不存在，或对象重名 |
+| `Parser Error` | `ParserException` | SQL 文本语法错误 |
+| `Permission Error` | `PermissionException` | 只读 catalog 上写入、权限不足 |
+| `Constraint Error` | `ConstraintException` | 主键、唯一约束或 `NOT NULL` 被违反 |
+| `Conversion Error` | `ConversionException` | 值无法转换为目标类型 |
+| `Out of Range Error` | `OutOfRangeException` | 数值或时间超出类型范围 |
+| `Out of Memory Error` | `OutOfMemoryException` | 超过 `memory_limit` |
+| `IO Error` | `IOException` | 文件、目录或对象存储读写失败 |
+| `Invalid Input Error` | `InvalidInputException` | 参数值无效或输入格式错误 |
+| `Not implemented Error` | `NotImplementedException` | 能力未实现 |
+| `Serialization Error` | `SerializationException` | 并发修改冲突 |
+| `Transaction` 相关前缀 | `TransactionException` | 事务处于无效状态 |
+| 其它前缀 | `DatabaseError` | 兜底；消息原文保留 |
+- 异常对象带 `sql` 属性，记录触发失败的那条 SQL；错误消息去掉 `hyleon_*:` 包装前缀后再匹配。
+- SDK 的异常按消息前缀分类，不携带 SQLSTATE 字段；脚本要按 SQLSTATE 精确分支时，走网络连接并读取协议错误响应。
+- 参数校验与配置解析在本地完成，抛出的是 `InvalidInputException` 或 `ConfigurationError`，不会触达运行时。
+- `NotImplementedException` 继承自 `HyleonError` 而不是 `DatabaseError`；捕获 `HyleonError` 可以覆盖全部错误，按类别处理时注意这一支。
+
+## profile 解析
+
+profile 文件使用 TOML：`[defaults]` 是全体共用的默认值，`[profiles.<name>]` 是各 profile 的取值；包内只自带 `local` 一段，其他 profile 在自定义 profile 文件中定义。
+
+| 项 | 取值来源 | 缺省 |
+| --- | --- | --- |
+| profile 名 | `profile` 参数、`HYLEON_SDK_PROFILE`、默认 `local` | `local` |
+| profile 文件 | `profiles_path` 参数、`HYLEON_PROFILES`、包内 `profiles.toml` | 包内文件 |
+| `threads` | 参数、`[defaults].threads` | `min(CPU, 32)` |
+| `memory_limit` | 参数、`[defaults].memory_limit` | `8GB` |
+| `temp_directory` | 参数、`[defaults].temp_directory` | `~/.cache/hyleon/tmp` |
+| `grammar_extensions` | 只来自 `[defaults].grammar_extensions`，`connect()` 没有对应参数 | `["physical_ai"]` |
+| `settings` | `[defaults.settings]` 与参数合并 | `allow_community_extensions=false` |
+| 元数据后端 | `metadata_backend`、profile 段、DSN | 有 DSN 用 `postgres`，否则取本地元数据后端 |
+| DSN | `metadata_dsn`、`metadata_dsn_env` 列出的环境变量 | 无 |
+| 本地元数据文件 | `metadata_path`、profile 段 | `~/.cache/hyleon/` 下的本地元数据文件 |
+| catalog 列表 | `catalogs` 参数、profile 段 | profile 段的值 |
+| `s3` | profile 的 `s3` 段与参数合并 | profile 段的值 |
+
+- profile 名不存在时抛 `ConfigurationError`，消息列出可用 profile 名。
+- 同时给出 `metadata_dsn` 与 `metadata_backend` 的本地取值（`SHOW hyleon_metadata_backend` 报告的默认值）是矛盾配置，直接抛 `ConfigurationError`，不做静默降级。
+- `postgres` 后端没有可用的 DSN 时抛 `ConfigurationError`，消息里列出应设置的环境变量；`local` 场景用 `connect(profile='local')`。
+- 非 `postgres` 后端上出现没有 `location` 的 catalog 条目时抛 `ConfigurationError`，因为按名解析需要元数据服务。
+- catalog 条目必须是带 `name` 的表；只写字符串会抛 `ConfigurationError` 并提示需要 `name` 与 `location`。
+- `s3` 允许的键是 `region`、`endpoint`、`virtual_hosted_style_request`、`access_key_id`、`secret_access_key` 与 `session_token`；出现其它键抛 `ConfigurationError`，消息列出全部允许键。
+
+```python
+import hyleon
+
+with hyleon.connect(profile="local", threads=3, memory_limit="2GB") as con:
+    print(con.profile, con.closed, con.sql("SELECT 1 AS ok").to_pylist())
+```
+
+```text
+local False [{'ok': 1}]
+```
+
+- 内部解析入口 `resolve_config()`（在下划线的模块里）返回完整解析结果；调用方应通过 `connect()` 的显式参数覆盖 profile 值，不依赖内部函数。
+- 显式参数优先于 profile 文件：同一个 `threads=3` 会覆盖 profile 里的默认并行度；连接建立后 `profile` 属性给出实际生效的 profile 名。
+- 解析结果不可变，解析对象的 `repr()` 会把 DSN 与凭据显示为已脱敏；日志里打印解析结果不会泄露凭据。
+
+## s3 与环境变量
+
+`connect()` 在打开连接前把 s3 配置写进进程环境变量，供运行时读取对象存储；已存在的变量不会被覆盖。
+
+| s3 键 | 写入的环境变量 |
+| --- | --- |
+| `region` | `AWS_REGION`、`AWS_DEFAULT_REGION` |
+| `endpoint` | `AWS_ENDPOINT_URL`、`AWS_ENDPOINT` |
+| `virtual_hosted_style_request` | `AWS_VIRTUAL_HOSTED_STYLE_REQUEST`（`true` 或 `false`） |
+| `access_key_id` | `AWS_ACCESS_KEY_ID` |
+| `secret_access_key` | `AWS_SECRET_ACCESS_KEY` |
+| `session_token` | `AWS_SESSION_TOKEN` |
+
+- 只补缺：调用方已经设置的 `AWS_*` 变量保持原值，s3 配置不会覆盖它们，也不会被写进日志。
+- `s3` 配置来自 profile 的 `[profiles.<name>.s3]` 段或显式 `s3` 参数；示例见上文。
+- 凭据优先由运行环境注入（CI 变量、实例角色或受管配置）；不要把密钥写进 `profiles.toml` 或代码。
+- 环境变量在 `connect()` 时读取一次；连接建立后修改变量不会影响已经打开的会话。
+
+## catalog 解析
+
+`postgres` 元数据后端下，catalog 条目可以只给 `name`：SDK 会先按名字查元数据服务，拿到位置与 catalog id 后带 id 挂载；本地元数据后端只按 `location` 挂载本地目录。
+
+| 条目 | 后端 | 行为 |
+| --- | --- | --- |
+| 只给 `name` | `postgres` | 按名字查元数据服务；查到后带 catalog id 挂载；查不到抛 `ConfigurationError` |
+| 只给 `name` | 本地元数据后端 | 抛 `ConfigurationError`，提示需要 `location` |
+| 给 `name` 与 `location` | `postgres` | 元数据服务里有同名 catalog 时仍按解析结果挂载 |
+| 给 `name` 与 `location` | 本地元数据后端 | 按 `location` 挂载本地目录 |
+
+- 条目默认只读（`read_only = true`）；要写入时显式设 `read_only = false`。
+- 带 id 挂载后，表名、快照与统计信息来自元数据服务，与网络连接看到的一致；仅按目录挂载看不到改名后的表。
+- 解析在连接初始化阶段完成，失败即关闭连接并抛 `ConfigurationError`，不会留下半初始化的会话。
+- 跨实例共享元数据存储时，多进程并发写同一个本地元数据文件会失败；共享场景使用 `postgres` 后端。
+
+## 库包与 C API
+
+`hyleon-library` 归档提供 C API 头文件 `hyleon/hyleon.h` 与共享库 `libhyleon.so`，供嵌入方在自己的进程里直接调用；Python SDK 也通过同一套 C API 加载运行时。
+
+| 符号 | 作用 |
+| --- | --- |
+| `hyleon_open` | 打开嵌入式会话，返回句柄 |
+| `hyleon_close` | 关闭句柄 |
+| `hyleon_execute` | 执行语句，丢弃结果行 |
+| `hyleon_query_begin` | 开始一条查询，返回结果句柄 |
+| `hyleon_result_next_batch` | 取下一批 Arrow 数据，结束返回 0 |
+| `hyleon_result_destroy` | 释放结果句柄 |
+| `hyleon_version` | 返回运行时的版本文本 |
+| `hyleon_prepare`、`hyleon_bind_*`、`hyleon_execute_prepared`、`hyleon_prepared_destroy` | 预编译与位置参数绑定 |
+| `hyleon_last_error`、`hyleon_string_free` | 读取错误消息与释放错误字符串 |
+
+- 结果以 Arrow 的 `ArrowSchema` 与 `ArrowArray` C 结构导出；批量结果按批迭代，直到 `hyleon_result_next_batch` 返回 0。
+- 返回 `int` 的函数 0 表示成功、非 0 表示失败；失败时 `err` 指向由库分配的错误字符串，用完调用 `hyleon_string_free` 释放。
+- 结果结构的两块内存分别释放：`ArrowSchema` 调 `release` 回调，`ArrowArray` 交给 Arrow 运行时管理；混用会泄漏或重复释放。
+- 位置参数从 1 开始计数，与 SQL 里 `?` 的出现顺序一致；`hyleon_bind_*` 返回非 0 时语句不能继续执行。
+- `hyleon_open` 的 `db_path_or_null` 只用于打开已有本地元数据文件，传 `NULL` 时使用进程内默认配置；`--version` 与 `hyleon_version` 返回同一版本文本。
+- 符号声明见头文件 `hyleon/hyleon.h`，C 与 C++ 都按 C 链接方式声明。
+
+```c
+#include <hyleon/hyleon.h>
+
+int main(void) {
+  char* err = NULL;
+  hyleon_handle* handle = hyleon_open(NULL, 2, "1GB", "/tmp/hyleon-example/tmp", &err);
+  if (!handle) {
+    return 1;
+  }
+  hyleon_result* result = NULL;
+  if (hyleon_query_begin(handle, "SELECT 1 AS answer", &result, &err) != 0) {
+    hyleon_close(handle);
+    return 1;
+  }
+  hyleon_result_destroy(result);
+  hyleon_close(handle);
+  return 0;
+}
+```
+
+- 上面的调用只演示函数签名与资源释放顺序；`err` 非空时按约定调用 `hyleon_string_free`，示例里为聚焦签名省略了错误输出。
+- 结果按批读取时要同时管理 `hyleon_result_destroy` 与批次结构的 `release` 回调；嵌入式调用方应逐批处理完即释放。
+- 每个 `hyleon_open` 对应一个会话；句柄不是线程安全的，跨线程使用要在调用方自行串行化。
+- `libhyleon.so` 依赖同目录的运行时库；直接链接时把两者放同一目录，或用 `LD_LIBRARY_PATH` 指定。
+- 头文件与库版本要与部署版本一致；库包随发布 tag 一起构建，不提供跨版本 ABI 兼容承诺。
+- C API 的错误以字符串返回；需要 SQLSTATE 的调用方走网络连接，不要解析错误文本。
+
+## 限制
+
+- 平台只有 Linux x86_64；wheel 平台标记是 `manylinux_2_36_x86_64`，依赖 Python 3.11 以上与 pyarrow 14 以上。
+- 位置参数只支持 `None`、`bool`、`int`、`float`、`str`、`bytes` 与 `bytearray`；没有命名参数与数组参数。
+- 连接不是线程安全的；`sql()` 一次取回全部结果，大结果必须用 `fetch_record_batch()`。
+- 本地元数据文件同一时刻只能被一个进程打开；多进程共享改用 `postgres` 后端。
+- 进程内使用不经过网络，没有服务端的认证、限流与审计；需要这些能力时走网络连接。
+- `postgres` metadata 后端依赖 `metadata_dsn` 或自定义 profile 的 `metadata_dsn_env`；没有 DSN 时连接在解析阶段就失败，不连接任何远端。
+- SDK 异常按消息前缀分类而不是 SQLSTATE；分支逻辑不要依赖异常类与消息文本的逐字对应。
+
+## 相关
+
+- [SDK 与命令行](/clients/sdk-cli/)
+- [Python SDK 与嵌入](/tutorial/sdk-cli/)
+- [驱动](/clients/drivers/)
+- [错误处理](/clients/error-handling/)
+- [版本与发布说明](/appendixes/release-notes/)

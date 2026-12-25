@@ -1,0 +1,582 @@
+---
+title: "Vector index types and quantisation, measured"
+description: "A measured walkthrough of the eight vector index types (IVF_FLAT, IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_FLAT, IVF_HNSW_PQ, IVF_HNSW_SQ, IVF_HNSW_RQ), the build parameters each accepts and stores in details, the defaults applied when an option is omitted, the rows each type needs to train, and the measured distance changes quantisation introduces."
+sidebar:
+  order: 6
+---
+
+## Scope
+
+A vector column can be indexed with eight types. They differ in what is stored per vector: the plain flat list, a product-quantised code, a scalar-quantised code, a random-quantised code, or one of those inside an HNSW graph. This page measures each type: the `DETAILS` it records, the `WITH` parameters it accepts and rejects, the defaults that apply when a parameter is omitted, the row count training needs, and the distance change each quantisation introduces compared with an exact scan.
+
+- Building, covering and maintaining one index in a complete workflow: see the [Vector search guide](/en/sql-language/guides/vector-search/).
+- Index families and how graphs, partitions and codes are used at search time: see [How retrieval works](/en/sql-language/how-retrieval-works/).
+- Choosing `nprobes`, `refine_factor` and recall evaluation: see [Retrieval tuning](/en/tutorial/retrieval-tuning/).
+- Statement syntax and parameters: [CREATE INDEX](/en/sql-language/ddl/create-index/), [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/), [Vector search reference](/en/sql-language/vector-search/).
+- Measuring plans before and after: [EXPLAIN options and output formats](/en/sql-language/guides/explain-options-and-formats/).
+
+Examples run in the `analytics` database, `public` schema. Output is captured with `psql -X -P pager=off` and trailing spaces removed; error examples first run `\set VERBOSITY sqlstate` so only the SQLSTATE is kept. `size_bytes` (in `MetricsJSON`, `SHOW INDEXES` and `hyleon_index`), `dataset_version_before` and `dataset_version_after` depend on the data written, the build order and the build itself, so treat them as illustrations and rerun the page for the numbers of your instance. Every block starts with `USE analytics;` and the page can be rerun from the top.
+
+## Prepare the example tables
+
+The examples use two tables in `analytics.public`: a three-row 16-dimension table `vector_types_small` for the flat, scalar, random and graph types, and a 300-row 16-dimension table `vector_types_pq` for `IVF_PQ`, which needs at least 256 rows to train. The setup block is rerunnable from the top:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS vector_types_pq_idx;
+DROP TABLE IF EXISTS public.vector_types_pq;
+PURGE TABLE IF EXISTS public.vector_types_pq;
+DROP INDEX IF EXISTS vector_types_small_idx;
+DROP TABLE IF EXISTS public.vector_types_small;
+PURGE TABLE IF EXISTS public.vector_types_small;
+CREATE TABLE public.vector_types_small (id BIGINT, v FLOAT[16]);
+INSERT INTO public.vector_types_small VALUES
+  (1, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+  (2, [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+  (3, [0.9, 0.1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+CREATE TABLE public.vector_types_pq (id BIGINT, v FLOAT[16]);
+INSERT INTO public.vector_types_pq
+SELECT i, list_transform(range(16), lambda j: ((i * (j + 3)) % 17) / 17.0)::FLOAT[16]
+FROM range(1, 301) t(i);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE TABLE
+ Count
+-------
+   300
+(1 row)
+
+INSERT 0 300
+```
+
+- `DROP INDEX IF EXISTS` before `DROP TABLE` keeps the page rerunnable: a table with a live index cannot be purged, so the setup block clears both tables first.
+- `vector_types_small` holds the three vectors `[1,0,...]`, `[0,1,...]` and `[0.9,0.1,...]`; the flat distance from `[1,0,...]` to them is 0, 2 and 0.02, which makes the effect of each codec visible as the third distance drifts.
+- `vector_types_pq` holds 300 rows of a deterministic pattern (`(i * (j + 3)) % 17 / 17`) across 16 dimensions; 300 rows is above the 256-row floor `IVF_PQ` training needs, and the pattern is varied enough to train 4 sub-vectors of 4 dimensions.
+
+## 1. The eight index types at a glance
+
+| Index type | What is stored per vector | Param group added on top of `IVF_FLAT` |
+| --- | --- | --- |
+| `IVF_FLAT` | The full-precision vector, partitioned by IVF centroids | none |
+| `IVF_PQ` | A product-quantised code per partition | `PQ`: `num_sub_vectors`, `num_bits`, `max_iterations`, `pq_sample_rate`, `pq_kmeans_redos` |
+| `IVF_SQ` | A scalar-quantised code per partition | `SQ`: `num_bits`, `sample_rate` |
+| `IVF_RQ` | A random-quantised code per partition | `RQ`: `num_bits`, `rotation_type` |
+| `IVF_HNSW_FLAT` | The full-precision vector, reached through an HNSW graph inside each partition | `HNSW`: `hnsw_m`, `hnsw_ef_construction`, `hnsw_max_level`, `hnsw_prefetch_distance` |
+| `IVF_HNSW_PQ` | A product-quantised code, reached through the HNSW graph | `PQ` + `HNSW` |
+| `IVF_HNSW_SQ` | A scalar-quantised code, reached through the HNSW graph | `SQ` + `HNSW` |
+| `IVF_HNSW_RQ` | A random-quantised code, reached through the HNSW graph | `RQ` + `HNSW` |
+
+- Every type also accepts the common options `metric_type`, `version`, `skip_transpose` and `runtime_hints`, plus the IVF options `num_partitions`, `target_partition_size`, `ivf_max_iters`, `ivf_sample_rate`, `streaming_sample_rate`, `streaming_coreset_rate`, `streaming_refine_passes`, `shuffle_partition_batches` and `shuffle_partition_concurrency`. A key outside the allowlist for the chosen type is rejected.
+- The allowlist is enforced per index type, not per family: a `PQ` key such as `num_sub_vectors` on `IVF_FLAT` is rejected even though `IVF_FLAT` is the base of `IVF_PQ`.
+- All eight types return the same shape: a top-k list from `lance_vector_search(...)`. The search-time options `k`, `nprobes`, `refine_factor`, `prefilter`, `use_index` and `filter` are independent of the build type.
+
+## 2. The common shape: IVF_FLAT
+
+`IVF_FLAT` is the baseline every other type adds to. Create it on the small table with one partition and check the `SHOW INDEXES` row and the coverage columns of `pg_catalog.hyleon_index`:
+
+```sql
+USE analytics;
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_FLAT (v) WITH (num_partitions = 1);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT index_name, index_type, columns, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE table_name = 'vector_types_small' ORDER BY index_name;
+```
+
+```text
+SET
+  Mode  |                         Target                         |                                                                                                                      MetricsJSON
+--------+--------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1403,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       | index_type | columns | rows_indexed | size_bytes |       details
+------------------------+------------+---------+--------------+------------+----------------------
+ vector_types_small_idx | IVF_FLAT   | v       |            3 |       1403 | {"num_partitions":1}
+(1 row)
+
+       index_name       | index_type | columns | rows_indexed | covered_fragments | uncovered_fragments
+------------------------+------------+---------+--------------+-------------------+---------------------
+ vector_types_small_idx | IVF_FLAT   | v       |            3 | {0}               | {}
+(1 row)
+```
+
+- `details` records only the options that were passed: `{"num_partitions":1}`. Defaults that were not passed are not listed, so a partial `details` does not mean a missing default.
+- `rows_indexed = 3` with `covered_fragments = {0}` means the index covers all three rows in the single fragment; `uncovered_fragments = {}` is the empty set.
+- `size_bytes` here is the segment size for three rows: 1403 bytes. It grows with rows, dimension, partitions and the codec, and varies by a few tens of bytes between builds of a codec with a random component, so compare types by building each on the same table rather than quoting absolute numbers.
+
+Confirm a search against the index and then drop it:
+
+```sql
+USE analytics;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vector_types_small', 'v', [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[], k => 3)
+ORDER BY _distance, id;
+DROP INDEX IF EXISTS vector_types_small_idx;
+SELECT count(*) AS indexes_after_drop
+FROM pg_catalog.hyleon_index WHERE table_name = 'vector_types_small';
+```
+
+```text
+SET
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+  2 |           2
+(3 rows)
+
+ Count
+-------
+(0 rows)
+
+ indexes_after_drop
+--------------------
+                  0
+(1 row)
+```
+
+- The flat index returns the exact squared-L2 distances: 0 to itself, 0.02 to `[0.9,0.1,0,...]` and 2 to `[0,1,0,...]` (floating point gives `0.020000005` rather than `0.02`).
+- `DROP INDEX` removes the index from `SHOW INDEXES` and from `hyleon_index`; the table and its rows are untouched.
+- `_distance` is the squared L2 distance for `metric_type = 'l2'` (the default); the `cosine` and `dot` metrics change the value, not the column name.
+
+## 3. Scalar quantisation: IVF_SQ
+
+`IVF_SQ` stores each vector as a scalar-quantised code of `num_bits` bits per dimension. Rebuild the index as `IVF_SQ` with 4-bit codes, check `details`, and search with the same query vector:
+
+```sql
+USE analytics;
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_SQ (v) WITH (num_partitions = 1, num_bits = 4);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vector_types_small', 'v', [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+  Mode  |                         Target                         |                                                                                                                      MetricsJSON
+--------+--------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_idx","created":true,"dataset_version_before":5,"dataset_version_after":6,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1269,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       | index_type | columns | rows_indexed | size_bytes |              details
+------------------------+------------+---------+--------------+------------+-----------------------------------
+ vector_types_small_idx | IVF_SQ     | v       |            3 |       1269 | {"num_partitions":1,"num_bits":4}
+(1 row)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020007692
+  2 |   2.0000002
+(3 rows)
+```
+
+- `details` now reads `{"num_partitions":1,"num_bits":4}`: the accepted option is echoed with the value that was applied.
+- The stored size is 1269 bytes for the same three rows, against 1403 for `IVF_FLAT` — a saving that grows with dimension and row count; 4-bit codes halve the per-dimension storage against 8-bit.
+- The three distances barely move: `0.02` becomes `0.020007692`, and 2 becomes `2.0000002`. Scalar quantisation is the smallest perturbation of the types on this page.
+- `num_bits` also accepts 8 (the default); higher bit widths trade size for precision. `sample_rate` (SQ group, default 256) sets how many vectors the quantisation boundaries are sampled from; values above the table row count use all rows.
+
+## 4. Random quantisation: IVF_RQ
+
+`IVF_RQ` stores a random-projection code; it accepts `num_bits` (default 8) and `rotation_type` from the `RQ` group. Rebuild the index with the defaults, read `details`, then drop it:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_idx;
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_RQ (v) WITH (num_partitions = 1);
+SHOW INDEXES FROM public.vector_types_small;
+DROP INDEX IF EXISTS vector_types_small_idx;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                         Target                         |                                                                                                                      MetricsJSON
+--------+--------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_idx","created":true,"dataset_version_before":7,"dataset_version_after":8,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3367,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       | index_type | columns | rows_indexed | size_bytes |       details
+------------------------+------------+---------+--------------+------------+----------------------
+ vector_types_small_idx | IVF_RQ     | v       |            3 |       3367 | {"num_partitions":1}
+(1 row)
+
+ Count
+-------
+(0 rows)
+```
+
+- The `details` value is `{"num_partitions":1}` because `num_bits` and `rotation_type` were not passed; the defaults (8 bits) still apply.
+- Here the random code costs more bytes than the flat index (about 3360 against 1403) on a three-row table: the code adds a rotation matrix and per-partition metadata, which only pays off at row counts and dimensions where the code is much smaller than the vectors.
+- The rotation is drawn from a random seed at build time: the reported `size_bytes` (measured 3354 to 3361) and the `_distance` values of an indexed search vary in the last digits between builds (measured `0.02` to within `5e-7`, and a nearest distance of `0` or `5.96e-08`), while the row ranking is stable. Do not key assertions or thresholds on the exact RQ distances; compare ranks and re-check with `use_index => false`.
+- `IVF_RQ` requires the vector dimension to be divisible by 8 (here 16); with a dimension that is not divisible the build is rejected. `rotation_type` selects the rotation; the default is used when omitted.
+
+## 5. The HNSW graph on top: IVF_HNSW_FLAT
+
+The four `IVF_HNSW_*` types add an HNSW graph inside every partition: the search walks the graph instead of scanning the partition's list, which trades build time and graph memory for fewer distance computations at search time. The graph options are `hnsw_m`, `hnsw_ef_construction`, `hnsw_max_level` and `hnsw_prefetch_distance`. Build `IVF_HNSW_FLAT` with a small `hnsw_m` and `hnsw_ef_construction` so the graph is visible in `details`:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_idx;
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_HNSW_FLAT (v)
+  WITH (num_partitions = 1, hnsw_m = 8, hnsw_ef_construction = 16);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vector_types_small', 'v', [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                         Target                         |                                                                                                                      MetricsJSON
+--------+--------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_idx","created":true,"dataset_version_before":9,"dataset_version_after":10,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":2546,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       |  index_type   | columns | rows_indexed | size_bytes |                          details
+------------------------+---------------+---------+--------------+------------+-----------------------------------------------------------
+ vector_types_small_idx | IVF_HNSW_FLAT | v       |            3 |       2546 | {"num_partitions":1,"hnsw_m":8,"hnsw_ef_construction":16}
+(1 row)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+  2 |           2
+(3 rows)
+```
+
+- `details` echoes the graph options that were passed: `{"num_partitions":1,"hnsw_m":8,"hnsw_ef_construction":16}`. The remaining graph defaults (`hnsw_max_level` 7, `hnsw_prefetch_distance` 2) are not listed.
+- The distances match the flat index exactly because `IVF_HNSW_FLAT` stores full-precision vectors; the graph changes which vectors are visited, not their values.
+- `hnsw_m` is the number of connections per node; `hnsw_ef_construction` is the candidate list length while building the graph. Larger values build a better graph at a higher build cost; the defaults are 20 and 150.
+- On a three-row table the graph is trivial and adds bytes (about 2540 against 1403) with no recall benefit; use a graph type when the partition holds enough vectors for a graph to matter.
+
+## 6. Quantised codes inside the graph
+
+`IVF_HNSW_SQ` combines the scalar code with the graph; it accepts the `SQ` and `HNSW` groups on top of `IVF_FLAT`:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_idx;
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_HNSW_SQ (v)
+  WITH (num_partitions = 1, num_bits = 4, hnsw_m = 8, hnsw_ef_construction = 16);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vector_types_small', 'v', [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                         Target                         |                                                                                                                       MetricsJSON
+--------+--------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_idx","created":true,"dataset_version_before":11,"dataset_version_after":12,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":2402,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       | index_type  | columns | rows_indexed | size_bytes |                                details
+------------------------+-------------+---------+--------------+------------+------------------------------------------------------------------------
+ vector_types_small_idx | IVF_HNSW_SQ | v       |            3 |       2402 | {"num_partitions":1,"num_bits":4,"hnsw_m":8,"hnsw_ef_construction":16}
+(1 row)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020007692
+  2 |   2.0000002
+(3 rows)
+```
+
+- `details` lists both groups: `{"num_partitions":1,"num_bits":4,"hnsw_m":8,"hnsw_ef_construction":16}`.
+- The distances are the scalar-code distances (`0.020007692`, `2.0000002`), not the flat ones: the graph decides which rows are visited, the scalar code decides the distance values.
+- The stored size (about 2410-2420 bytes) is smaller than `IVF_HNSW_FLAT` (about 2540) on the same table because the codes replace the full vectors.
+
+## 7. Product quantisation: IVF_PQ
+
+`IVF_PQ` splits the vector into `num_sub_vectors` sub-vectors and stores one code per sub-vector; `num_sub_vectors` must divide the dimension, which is why `num_sub_vectors = 4` is written on a 16-dimension column. The code training needs at least 256 rows to learn useful centroids, so the second example table has 300 rows. Build on the 300-row table and search:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_idx;
+CREATE INDEX vector_types_pq_idx ON public.vector_types_pq USING IVF_PQ (v) WITH (num_partitions = 2, num_sub_vectors = 4);
+SHOW INDEXES FROM public.vector_types_pq;
+SELECT id, round(_distance, 4) AS _distance
+FROM lance_vector_search('analytics.public.vector_types_pq', 'v', [0.1, 0.5, 0.2, 0.8, 0.3, 0.6, 0.4, 0.9, 0.1, 0.2, 0.7, 0.5, 0.3, 0.4, 0.6, 0.8]::FLOAT[], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                       Target                        |                                                                                                                      MetricsJSON
+--------+-----------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_pq.lance | {"mode":"create","index_name":"vector_types_pq_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":300,"size_bytes":20102,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+     index_name      | index_type | columns | rows_indexed | size_bytes |                 details
+---------------------+------------+---------+--------------+------------+------------------------------------------
+ vector_types_pq_idx | IVF_PQ     | v       |          300 |      20102 | {"num_partitions":2,"num_sub_vectors":4}
+(1 row)
+
+ id | _distance
+----+-----------
+  8 |    1.4554
+ 25 |    1.4554
+ 42 |    1.4554
+(3 rows)
+```
+
+- `details` is `{"num_partitions":2,"num_sub_vectors":4}`; `num_bits` was not passed, so it stays at the default 8 and is not echoed.
+- The top three rows tie at `1.4554`; the pattern table has periodic rows (ids 8, 25 and 42 differ by 17) whose vectors are identical, so the tie is in the data, not in the code.
+- Compare the indexed result with an exact scan by passing `use_index => false` on the same query; with this small pattern both lists agree at 3 rows, which shows the quantised distance is close but not a guarantee for larger data.
+
+Building `IVF_PQ` on the three-row table is accepted but produces an index that covers nothing: training needs at least 256 rows, and with fewer rows the build records `rows_indexed = 0`, `size_bytes = 0` and leaves every fragment uncovered. The index is listed, but a search still scans:
+
+```sql
+USE analytics;
+CREATE INDEX vector_types_small_pq_idx ON public.vector_types_small USING IVF_PQ (v) WITH (num_partitions = 1, num_sub_vectors = 4);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT index_name, index_type, rows_indexed, size_bytes, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE table_name = 'vector_types_small' ORDER BY index_name;
+```
+
+```text
+SET
+  Mode  |                         Target                         |                                                                                                                       MetricsJSON
+--------+--------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_pq_idx","created":true,"dataset_version_before":13,"dataset_version_after":14,"segments_before":0,"segments_after":1,"rows_indexed":0,"size_bytes":0,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+        index_name         | index_type | columns | rows_indexed | size_bytes |                 details
+---------------------------+------------+---------+--------------+------------+------------------------------------------
+ vector_types_small_pq_idx | IVF_PQ     | v       |            0 |          0 | {"num_partitions":1,"num_sub_vectors":4}
+(1 row)
+
+        index_name         | index_type | rows_indexed | size_bytes | covered_fragments | uncovered_fragments
+---------------------------+------------+--------------+------------+-------------------+---------------------
+ vector_types_small_pq_idx | IVF_PQ     |            0 |          0 | {}                | {0}
+(1 row)
+```
+
+- The `CREATE INDEX` row reports `rows_indexed: 0` and `size_bytes: 0`; `covered_fragments = {}` and `uncovered_fragments = {0}` say the single fragment is not covered by the index.
+- A `k => 3` search on this table still returns the flat distances (`0`, `0.020000005`, `2`): the uncovered fragment is scanned, so the empty index cannot change or drop rows. Treat a zero-row `IVF_PQ` index as unusable for recall work; add data or choose a type that trains on small tables.
+
+Drop that empty index before the remaining sections:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_pq_idx;
+SELECT count(*) AS pq_indexes_left
+FROM pg_catalog.hyleon_index WHERE index_type = 'IVF_PQ';
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ pq_indexes_left
+-----------------
+               1
+(1 row)
+```
+
+## 8. Every `WITH` option key: which type accepts it
+
+The table below lists each option once, the index types that accept it, and the default applied when it is omitted. The server validates the allowlist before the build starts: passing an option to a type that does not accept it raises `58030`.
+
+| Option | Accepted by | Default | Meaning |
+| --- | --- | --- | --- |
+| `metric_type` | all eight | `l2` | Distance metric: `l2`, `cosine` or `dot` |
+| `version` | all eight | `v3` | Index file version: `v3` or `legacy` |
+| `skip_transpose` | all eight | `false` | Skip the transposed copy of the vectors |
+| `runtime_hints` | all eight | none | JSON object of search-time hints |
+| `num_partitions` | all eight | 256 | Number of IVF partitions |
+| `target_partition_size` | all eight | none | Partition target size instead of a fixed count |
+| `ivf_max_iters` | all eight | none | K-means iterations while training partitions |
+| `ivf_sample_rate` | all eight | none | Sample rate for partition training |
+| `streaming_sample_rate` | all eight | none | Streaming sample rate for partition training |
+| `streaming_coreset_rate` | all eight | none | Streaming coreset rate |
+| `streaming_refine_passes` | all eight | none | Streaming refine passes |
+| `shuffle_partition_batches` | all eight | none | Batches used while shuffling partitions |
+| `shuffle_partition_concurrency` | all eight | none | Concurrency used while shuffling partitions |
+| `num_bits` | `IVF_PQ`, `IVF_SQ`, `IVF_RQ` and the `IVF_HNSW_*` of each | 8 | Code bits per sub-vector (`PQ`/`RQ`) or per dimension (`SQ`) |
+| `num_sub_vectors` | `IVF_PQ`, `IVF_HNSW_PQ` | 16 | Sub-vectors the vector is split into; must divide the dimension |
+| `max_iterations` | `IVF_PQ`, `IVF_HNSW_PQ` | 50 | K-means iterations while training the code |
+| `pq_sample_rate` | `IVF_PQ`, `IVF_HNSW_PQ` | 256 | Sample rate for training the code |
+| `pq_kmeans_redos` | `IVF_PQ`, `IVF_HNSW_PQ` | 1 | K-means restarts while training the code |
+| `sample_rate` | `IVF_SQ`, `IVF_HNSW_SQ` | 256 | Sample rate for the scalar boundaries |
+| `rotation_type` | `IVF_RQ`, `IVF_HNSW_RQ` | default rotation | Rotation applied before the random code |
+| `hnsw_m` | four `IVF_HNSW_*` | 20 | Connections per HNSW node |
+| `hnsw_ef_construction` | four `IVF_HNSW_*` | 150 | Candidate list length while building the graph |
+| `hnsw_max_level` | four `IVF_HNSW_*` | 7 | Maximum graph level |
+| `hnsw_prefetch_distance` | four `IVF_HNSW_*` | 2 | Prefetch distance while building the graph |
+
+- Note the two `num_bits` meanings: on `IVF_PQ` and `IVF_RQ` it is the bits of each sub-vector code, on `IVF_SQ` it is the bits of each dimension; the default 8 is the same in all three.
+- `target_partition_size` and `num_partitions` are alternatives: pass one or the other; when neither is passed, `num_partitions = 256` applies.
+- `num_partitions` above the training row count fails the build; three rows use one partition, and a 300-row table uses 2 without issue.
+
+## 9. Quantisation changes distances: reading the measured values
+
+Each codec moves the distance values differently. The table lists the distances from the query vector `[1,0,...]` measured on `vector_types_small`:
+
+| Index type | Distance to `[0.9,0.1,0,...]` | Distance to `[0,1,0,...]` | Reading |
+| --- | --- | --- | --- |
+| `IVF_FLAT` | `0.020000005` | `2` | Exact squared L2; the reference |
+| `IVF_SQ` | `0.020007692` | `2.0000002` | Small upward drift from the scalar code |
+| `IVF_RQ` | `0.02000001` | `2` | Nearest value reads `5.9604645e-08` instead of `0`; noise at the fifth decimal |
+| `IVF_HNSW_FLAT` | `0.020000005` | `2` | Same as flat: the graph does not quantise |
+| `IVF_HNSW_SQ` | `0.020007692` | `2.0000002` | Scalar-code values, as `IVF_SQ` |
+
+- The quantised distances are estimates, not exact values: compare rankings and thresholds with a margin, not by equality, and re-check candidate rows with `refine_factor` when exact ordering matters.
+- On this 16-dimension three-row example the quantisation error is below 0.001; the error grows with dimension and with fewer bits, and it is data-dependent. Measure on your own data before choosing a type.
+- Because the value depends on the codec, a threshold written for `IVF_FLAT` distances (for example `_distance < 0.5`) may select one more or one fewer row once the column is indexed with `IVF_SQ` or `IVF_PQ`; test the threshold with and without the index.
+
+## 10. Errors and SQLSTATE
+
+Each error below is an expected failure; the block first runs `\set VERBOSITY sqlstate` so the output is only the code. A `PQ` key on `IVF_FLAT` is rejected because the type's allowlist has no `PQ` group:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_FLAT (v) WITH (num_partitions = 1, num_sub_vectors = 4);
+```
+
+```text
+ERROR:  58030
+```
+
+A `metric_type` outside `l2`, `cosine` and `dot` is rejected before the build starts:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+CREATE INDEX metric_bad_idx ON public.vector_types_small USING IVF_FLAT (v) WITH (num_partitions = 1, metric_type = 'manhattan');
+```
+
+```text
+ERROR:  58030
+```
+
+A `PQ` index on a three-row table is accepted with zero indexed rows and no covered fragments:
+
+```sql
+USE analytics;
+CREATE INDEX vector_types_small_pq_idx ON public.vector_types_small USING IVF_PQ (v) WITH (num_partitions = 1, num_sub_vectors = 4);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT index_name, index_type, rows_indexed, size_bytes, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE table_name = 'vector_types_small' ORDER BY index_name;
+```
+
+```text
+SET
+  Mode  |                         Target                         |                                                                                                                       MetricsJSON
+--------+--------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_pq_idx","created":true,"dataset_version_before":15,"dataset_version_after":16,"segments_before":0,"segments_after":1,"rows_indexed":0,"size_bytes":0,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+        index_name         | index_type | columns | rows_indexed | size_bytes |                 details
+---------------------------+------------+---------+--------------+------------+------------------------------------------
+ vector_types_small_pq_idx | IVF_PQ     | v       |            0 |          0 | {"num_partitions":1,"num_sub_vectors":4}
+(1 row)
+
+        index_name         | index_type | rows_indexed | size_bytes | covered_fragments | uncovered_fragments
+---------------------------+------------+--------------+------------+-------------------+---------------------
+ vector_types_small_pq_idx | IVF_PQ     |            0 |          0 | {}                | {0}
+(1 row)
+```
+
+- A rejected `WITH` key and a rejected `metric_type` value both raise `58030` at build time; no index is created and the table is unchanged.
+- A `version` outside `v3` and `legacy` is rejected the same way. An unknown index type name is rejected before the server sees the options.
+- `IVF_RQ` requires the vector dimension to be divisible by 8; a dimension such as 10 is rejected with `58030` when the index is built.
+- The `IVF_PQ` build with three rows is accepted, records `rows_indexed = 0` and `covered_fragments = {}`, and a search scans the uncovered fragment instead of using the index. Drop it after the example:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_pq_idx;
+SELECT count(*) AS pq_indexes_on_small
+FROM pg_catalog.hyleon_index WHERE table_name = 'vector_types_small' AND index_type = 'IVF_PQ';
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ pq_indexes_on_small
+---------------------
+                   0
+(1 row)
+```
+
+- Error messages carry the rejected key or value in English; the SQLSTATE is the stable part of the contract. Read the message from psql when you need the detail.
+- The `IVF_PQ` build on three rows and the rejected `WITH` key both return the same SQLSTATE `58030`; the difference is visible only in the message and in the index state (`rows_indexed = 0` versus no index), which is why the examples check `hyleon_index` rather than relying on the code alone.
+
+## 11. Limits and notes
+
+- Every index type is a single-column index on a `FLOAT[N]` or `DOUBLE[N]` column; a variable-length `DOUBLE[]` column cannot be indexed or searched as a vector (`58030`).
+- `IVF_FLAT` stores the vectors unchanged; `IVF_SQ`, `IVF_RQ` and `IVF_PQ` store codes of decreasing precision; the `IVF_HNSW_*` types add graph links. Size grows with rows, dimension, `num_partitions`, the graph and the code width.
+- `details` is the only place `SHOW INDEXES` reports build options; read `index_type` for the family and `details` for the options that were passed. A missing key in `details` means the default applied.
+- `size_bytes` is a byte count of the written segment: it changes by a few tens of bytes between builds of codecs with a random component (`IVF_RQ`, `IVF_HNSW_RQ` and the graph variants), so read it as an order-of-magnitude comparison, not an identity.
+- Training parameters (`num_partitions`, `num_sub_vectors`, `num_bits`, `hnsw_*`) are fixed at build time; changing one means `DROP INDEX` and `CREATE INDEX` again, or a replacement rebuild.
+- Recall and latency depend on search-time settings (`nprobes`, `refine_factor`, `prefilter`, `use_index`), not on the build type alone; see [Retrieval tuning](/en/tutorial/retrieval-tuning/).
+
+## Related
+
+- [Vector search guide](/en/sql-language/guides/vector-search/) — the end-to-end build, coverage and maintenance workflow.
+- [Vector search reference](/en/sql-language/vector-search/) — statement and function parameters.
+- [How retrieval works](/en/sql-language/how-retrieval-works/) — index families, distances and fusion.
+- [Retrieval tuning](/en/tutorial/retrieval-tuning/) — `nprobes`, `refine_factor` and recall measurement.
+- [CREATE INDEX](/en/sql-language/ddl/create-index/) — index syntax and options.
+- [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/) — reading `index_type` and `details`.

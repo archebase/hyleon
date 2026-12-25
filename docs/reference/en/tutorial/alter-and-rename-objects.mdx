@@ -1,0 +1,729 @@
+---
+title: "Altering and renaming objects: measured ALTER statements"
+description: "Quick start: run the standard ALTER TABLE branches and the ALTER forms for schemas, views, sequences and databases one by one, and compare each statement's real result, transaction boundary and SQLSTATE."
+sidebar:
+  order: 62
+---
+
+## Scope
+
+After you create objects, almost the next thing you do is change them: rename a table, add or drop a column, move a table to another schema, rename a view, rename a sequence, rename a database. Those are `ALTER` statements, but support differs widely by object type: some really change the object, some keep only the syntax and return `0A000` at execution, and some are `42601` right at parse time. This page runs the common `ALTER` forms one by one, with `psql -X -P pager=off` output for each, and spells out the command tag or result set, transaction boundary and error branches.
+
+- Statement pages: [ALTER TABLE](/en/sql-language/ddl/alter-table/), [ALTER DATABASE](/en/sql-language/ddl/alter-database/), [ALTER SCHEMA](/en/sql-language/ddl/alter-schema/), [ALTER VIEW](/en/sql-language/ddl/alter-view/), [ALTER SEQUENCE](/en/sql-language/ddl/alter-sequence/).
+- Adding, dropping and retyping columns: [Schema evolution and column changes complete guide](/en/sql-language/guides/schema-evolution/).
+- Creating, replacing and renaming views: [Views complete guide](/en/sql-language/guides/views-and-view-definitions/).
+- The full database alias walkthrough: [Databases guide](/en/sql-language/guides/databases/).
+- Dependencies and drop order, and recovery after drop: [Object dependencies and drop order complete guide](/en/sql-language/guides/object-dependencies/), [Storage and lifecycle](/en/tutorial/lifecycle/).
+- SQLSTATE meanings and troubleshooting actions: [Error codes](/en/appendixes/errors/), [Incident response drill from error to regression](/en/tutorial/incident-response-drill/).
+
+Examples run in the `analytics` database starting from a re-runnable preparation block; executing them top to bottom reproduces the output. Output was captured with `psql -X -P pager=off` and trailing spaces stripped; error blocks start with `\set VERBOSITY sqlstate` and keep only the SQLSTATE. Deployment paths use the documented `/tmp/hyleon-example/...` form; actual values follow the deployment configuration.
+
+## 1. Preparation: a re-runnable object set
+
+Switch back to the default catalog `hyleon`, clear any leftover `analytics`, recreate the database, the `public.events` table and two rows. This block can run repeatedly; every later section starts from this state:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` return real server result sets (the ` ok` column, the `----` separator and `(0 rows)`), copied verbatim; `CREATE TABLE` and `INSERT 0 2` are command tags, and `INSERT ... VALUES` prints a `Count` result set first.
+- `DROP` then `PURGE`: `DROP` only sets a tombstone, while `PURGE` removes the record and the data directory; `IF EXISTS` makes the block safe to re-run.
+- The two `events` rows (`id` 1 and 2) are the baseline for checking renames below.
+
+## 2. Overview: which ALTER statements really change objects
+
+Conclusions first, then verified one by one. The table lists statement, form and measured behavior; `0A000` means execution rejects it, `42601` means parse time rejects it:
+
+| Statement | Form | Measured behavior | Returns |
+| --- | --- | --- | --- |
+| `ALTER TABLE` | `RENAME TO` | Renames the table | `ALTER TABLE` |
+| `ALTER TABLE` | `RENAME COLUMN` | Renames a column | `ALTER TABLE` |
+| `ALTER TABLE` | `ADD COLUMN [IF NOT EXISTS]` | Adds a column | `ALTER TABLE` |
+| `ALTER TABLE` | `DROP COLUMN [IF EXISTS]` | Drops a column and its data | `ALTER TABLE` |
+| `ALTER TABLE` | `ALTER COLUMN ... TYPE` | Changes a column type | `ALTER TABLE` |
+| `ALTER TABLE` | `ALTER COLUMN ... SET/DROP NOT NULL` | Changes column nullability | `ALTER TABLE` |
+| `ALTER TABLE` | `SET SCHEMA` | Moves the table row to another schema | `ok` result set |
+| `ALTER TABLE` | `SWAP WITH` | Swaps what two names point to | `ok` result set |
+| `ALTER DATABASE` | `SET ALIAS TO` | Registers an alias | `ALTER DATABASE` |
+| `ALTER VIEW` | `RENAME TO` | Renames the view | `ALTER VIEW` |
+| `ALTER SCHEMA` | `RENAME TO` / `SET` | Always `0A000` / `42601` | error |
+| `ALTER SEQUENCE` | `RENAME TO` / options | Always `0A000` | error |
+| `ALTER TYPE`, `ALTER MACRO` | any form | `42601` | error |
+| `ALTER INDEX`, `ALTER TRIGGER` | any form | `42601` | error |
+
+- The forms that really change objects only modify metadata store records or which name points where; they never copy data, and a table dataset's `location` does not move on rename, schema move or swap.
+- The forms that only keep syntax and reject at execution (`ALTER SCHEMA`, `ALTER SEQUENCE`) have alternatives on their statement pages; the forms rejected at parse time (`ALTER TYPE`, `ALTER MACRO`, `ALTER INDEX`, `ALTER TRIGGER`) must not go into migration scripts at all.
+- Each statement page has its own grammar diagram and parameters; this page compares them side by side and covers combinations, transaction boundaries and error branches.
+
+## 3. ALTER TABLE: renaming tables and columns
+
+A rename only changes the table row's name; `location` and the object id stay the same and data remains readable. Rename `events` to `events_old`, then its `label` column to `name`, and check the column definition with `information_schema.columns`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events RENAME TO events_old;
+ALTER TABLE public.events_old RENAME COLUMN label TO name;
+SELECT table_name, column_name, data_type, is_nullable
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events_old'
+ORDER BY ordinal_position;
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;
+```
+
+```text
+SET
+ALTER TABLE
+ALTER TABLE
+ table_name | column_name |     data_type     | is_nullable
+------------+-------------+-------------------+-------------
+ events_old | id          | bigint            | YES
+ events_old | name        | character varying | YES
+(2 rows)
+
+ table_name
+------------
+ events_old
+(1 row)
+```
+
+- `ALTER TABLE <table> RENAME TO <new name>` returns the command tag `ALTER TABLE`; the old name stops working immediately and only the new name appears in `information_schema.tables`.
+- `RENAME COLUMN` also returns `ALTER TABLE`; column order is unchanged and `is_nullable` stays `YES`.
+- Renaming does not affect data: the column query still shows two columns, and the query in the next section still returns two rows.
+
+### Renaming back and adding a column
+
+Rename back to `events` and add a `status` column. `ADD COLUMN IF NOT EXISTS` succeeds when the column already exists, without error or definition change:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events_old RENAME TO events;
+ALTER TABLE public.events ADD COLUMN IF NOT EXISTS status VARCHAR;
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+ALTER TABLE
+ALTER TABLE
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ name        | character varying
+ status      | character varying
+(3 rows)
+```
+
+- The new column is appended at the end; existing columns keep their definitions, and existing rows get NULL for the new column.
+- `ADD COLUMN` without `IF NOT EXISTS` on an existing column returns `58030`; do not use it to probe whether a column exists.
+- After a column rename the old column name stops working and `SELECT old_name` returns `42703`; check `information_schema.columns` for the new name.
+
+### Dropping columns and changing nullability
+
+`DROP COLUMN` removes the column definition and discards the column's data; `ALTER COLUMN ... SET/DROP NOT NULL` only changes the column's `is_nullable` property:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events DROP COLUMN IF EXISTS status;
+ALTER TABLE public.events ALTER COLUMN name SET NOT NULL;
+ALTER TABLE public.events ALTER COLUMN name DROP NOT NULL;
+SELECT column_name, is_nullable
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ column_name | is_nullable
+-------------+-------------
+ id          | YES
+ name        | YES
+(2 rows)
+```
+
+- `DROP COLUMN IF EXISTS` returns `ALTER TABLE` for an existing column; the column disappears from `information_schema.columns` and its data is discarded.
+- `SET NOT NULL` and `DROP NOT NULL` both return `ALTER TABLE`; the example ends after `DROP NOT NULL`, so both columns allow NULL.
+- Drop is irreversible: `COPY` data out or back it up first; there is no operation to `RESTORE` a column after `DROP COLUMN`.
+
+### Changing a column type
+
+`ALTER COLUMN <column> TYPE <type>` changes the declared column type and returns `ALTER TABLE`; in the current version `VARCHAR` and `VARCHAR(100)` both map to a plain character type, `data_type` stays `character varying`, and existing rows are kept:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events ALTER COLUMN name TYPE VARCHAR;
+ALTER TABLE public.events ALTER COLUMN name TYPE VARCHAR(100);
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+SELECT id, name FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ALTER TABLE
+ALTER TABLE
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ name        | character varying
+(2 rows)
+
+ id | name
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- Type changes return `ALTER TABLE` and keep existing rows; `VARCHAR(100)` does not truncate and `data_type` still shows `character varying`.
+- On a table with an index `ALTER COLUMN ... TYPE` returns `0A000` (see the limits on [ALTER TABLE](/en/sql-language/ddl/alter-table/)); `DROP INDEX` first.
+- Type changes are risky: incompatible values fail during conversion, so back up first or verify inside a transaction.
+
+## 4. ALTER TABLE: moving between schemas and swapping names
+
+These two are not the standard `ALTER TABLE`; they are Hyleon-specific branches that return an `ok` result set rather than a command tag, and both require autocommit.
+
+### Moving a table to another schema
+
+Create the `app` schema, then move the table row with `ALTER TABLE public.events SET SCHEMA app`. Only the table row's `schema_name` changes; the dataset location is unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS app;
+ALTER TABLE public.events SET SCHEMA app;
+SELECT table_schema, table_name
+FROM information_schema.tables
+WHERE table_schema = 'app' AND table_name = 'events';
+SELECT schema_name, object_name, location
+FROM pg_catalog.pg_relations
+WHERE object_type = 'table' AND object_name = 'events';
+```
+
+```text
+SET
+CREATE SCHEMA
+ ok
+----
+(0 rows)
+
+ table_schema | table_name
+--------------+------------
+ app          | events
+(1 row)
+
+ schema_name | object_name |                 location
+-------------+-------------+-------------------------------------------
+ app         | events      | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `SET SCHEMA` returns an `ok` result set (` ok`, `----`, `(0 rows)`); do not judge success from a command tag.
+- The table now appears in the `app` schema; `location` is still the absolute path recorded at creation, and the dataset did not move.
+- A missing target schema returns `42P01`; write fully qualified names and use the new name after the move.
+
+### Swapping what two names point to
+
+`SWAP WITH` does not copy data; it swaps what each of the two table names points to. Create `s_a` (one row) and `s_b` (two rows) in the same schema; after the swap the names exchange and data follows the names:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.s_a;
+PURGE TABLE IF EXISTS public.s_a;
+DROP TABLE IF EXISTS public.s_b;
+PURGE TABLE IF EXISTS public.s_b;
+CREATE TABLE public.s_a (id BIGINT, label VARCHAR);
+INSERT INTO public.s_a VALUES (1, 'one');
+CREATE TABLE public.s_b (id BIGINT, label VARCHAR);
+INSERT INTO public.s_b VALUES (2, 'two'), (3, 'three');
+ALTER TABLE public.s_a SWAP WITH public.s_b;
+SELECT 's_a' AS tbl, count(*) AS rows FROM public.s_a
+UNION ALL SELECT 's_b', count(*) FROM public.s_b
+ORDER BY tbl;
+SELECT object_name, location
+FROM pg_catalog.pg_relations
+WHERE object_type = 'table' AND object_name IN ('s_a', 's_b')
+ORDER BY object_name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ ok
+----
+(0 rows)
+
+ tbl | rows
+-----+------
+ s_a |    2
+ s_b |    1
+(2 rows)
+
+ object_name |                location
+-------------+----------------------------------------
+ s_a         | /tmp/hyleon-example/analytics/s_b.lance
+ s_b         | /tmp/hyleon-example/analytics/s_a.lance
+(2 rows)
+```
+
+- `SWAP WITH` returns an `ok` result set; before the swap `s_a` had one row and `s_b` two, after it they exchange to two and one.
+- Both rows' `location` follow the names: `s_a` points at the original `s_b` dataset and `s_b` at the original `s_a` dataset; what changed is which dataset a name points to, not the dataset files.
+- `SWAP WITH` also works across schemas: both rows' `schema_name` exchange together (after swapping `app.events` with a table from another schema, the row's schema and object name both change); to keep tables in their original schema, swap within the same schema.
+- Both tables must be in the same catalog; cross-catalog swaps return `0A000`, a missing target returns `42P01`, and swapping a table with itself returns `40001`.
+
+### Schema moves and swaps are rejected inside transactions
+
+`SET SCHEMA` and `SWAP WITH` return `0A000` in an explicit transaction and can only run under autocommit:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+ALTER TABLE app.events SET SCHEMA public;
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+ALTER TABLE public.s_a SWAP WITH public.s_b;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- Hyleon-specific branches return `0A000` inside a transaction; a failed transaction must be `ROLLBACK` before anything else.
+- Standard branches (`RENAME TO`, `ADD COLUMN`, `RENAME COLUMN` and so on) run inside a transaction and commit or roll back with it; see section 7.
+
+## 5. ALTER VIEW: renaming views
+
+Renaming a view changes only the name, not the definition, and copies no data. Create the view `events_v` (reading `app.events`, the table moved above), rename it to `events_view`, then check `pg_views`; the old name is gone immediately:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE VIEW public.events_v AS SELECT id, name FROM app.events;
+ALTER VIEW public.events_v RENAME TO events_view;
+SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT count(*) AS rows FROM public.events_view;
+```
+
+```text
+SET
+CREATE VIEW
+ALTER VIEW
+  viewname
+-------------
+ events_view
+(1 row)
+
+ rows
+------
+    2
+(1 row)
+```
+
+- `ALTER VIEW` returns the command tag `ALTER VIEW`; view names are unique within the catalog and the old name stops working immediately.
+- An occupied target name returns `42P07`; a missing view returns `42P01`, and `IF EXISTS` makes it succeed silently.
+- `ALTER VIEW ... AS <query>` is `42601`; to change a definition, `DROP VIEW` then `CREATE VIEW`, or use `CREATE OR REPLACE VIEW`.
+
+Renaming a view onto an existing table or view returns `42P07`, and a missing source name returns `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+ALTER VIEW public.events_view RENAME TO s_a;
+-- ERROR: 42P01
+ALTER VIEW public.events_v RENAME TO events_again;
+```
+
+```text
+SET
+ERROR:  42P07
+ERROR:  42P01
+```
+
+- The first renames the view onto the existing table `s_a` and is rejected with `42P07`; the second uses the stale source name `events_v` and returns `42P01`.
+- Views and tables share one namespace, so a new name cannot collide with an existing object.
+
+## 6. ALTER SCHEMA and ALTER SEQUENCE: syntax only
+
+The parser accepts both statements, but execution rejects every form. `ALTER SCHEMA ... RENAME TO` and `ALTER SEQUENCE` option changes and renames return `0A000`, while `SET`/`RESET` options return `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS archive;
+-- ERROR: 0A000
+ALTER SCHEMA archive RENAME TO archive_v2;
+-- ERROR: 42601
+ALTER SCHEMA archive SET search_path = public;
+```
+
+```text
+SET
+CREATE SCHEMA
+ERROR:  0A000
+ERROR:  42601
+```
+
+- `ALTER SCHEMA ... RENAME TO` returns `0A000` whether or not the schema exists and whether or not `IF EXISTS` is written; `SET`/`RESET` options always return `42601`.
+- To change a schema name: create the new schema, rebuild or migrate objects, and drop the old schema; the statement page has the full alternative.
+
+`ALTER SEQUENCE` options and renames also keep only syntax, and `RESTART` or `SET` forms are `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SEQUENCE public.events_seq;
+-- ERROR: 0A000
+ALTER SEQUENCE public.events_seq INCREMENT BY 5;
+-- ERROR: 0A000
+ALTER SEQUENCE IF EXISTS no_such_seq INCREMENT BY 2;
+-- ERROR: 42601
+ALTER SEQUENCE public.events_seq RESTART WITH 50;
+```
+
+```text
+SET
+CREATE SEQUENCE
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  42601
+```
+
+- `ALTER SEQUENCE` returns `0A000` for option changes or `RENAME TO`, whether or not the sequence exists and whether or not `IF EXISTS` is written; `RESTART [WITH n]` and `SET` are not in the grammar and return `42601`.
+- To change sequence parameters: create a new sequence with the new parameters, switch the default, and drop the old one; the statement page has the full alternative.
+
+## 7. Transaction boundaries: which ALTER statements roll back
+
+Standard `ALTER TABLE` branches (`RENAME TO`, `ADD COLUMN`, `RENAME COLUMN` and so on) run inside an explicit transaction and commit or roll back with it; after rollback the object name and column definitions are restored. Hyleon-specific branches (`SET SCHEMA`, `SWAP WITH`) return `0A000` inside transactions:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+ALTER TABLE app.events ADD COLUMN IF NOT EXISTS note VARCHAR;
+ALTER TABLE app.events RENAME COLUMN name TO title;
+ALTER TABLE app.events RENAME TO events_tx;
+SELECT table_name, column_name
+FROM information_schema.columns
+WHERE table_name LIKE 'events%'
+ORDER BY table_name, column_name;
+ROLLBACK;
+SELECT table_name, column_name
+FROM information_schema.columns
+WHERE table_name LIKE 'events%'
+ORDER BY table_name, column_name;
+```
+
+```text
+SET
+BEGIN
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ table_name  | column_name
+-------------+-------------
+ events      | id
+ events      | name
+ events_view | id
+ events_view | name
+(4 rows)
+
+ROLLBACK
+ table_name  | column_name
+-------------+-------------
+ events      | id
+ events      | name
+ events_view | id
+ events_view | name
+(4 rows)
+```
+
+- All three `ALTER TABLE` statements return the command tag `ALTER TABLE`; after rollback the table name, column name and column definitions are restored, `note` does not exist, and nothing half-done remains.
+- Failed standard branches leave no intermediate state; to change several objects atomically, put them in one transaction and commit or roll back together.
+- Rejection of `SET SCHEMA`/`SWAP WITH` inside transactions is in section 4; `ALTER DATABASE`, `ALTER VIEW` and similar statements do not participate in transactions and take effect immediately.
+
+## 8. Error branches: SQLSTATE quick reference
+
+This block collects common errors in one run: renaming onto an occupied name in the same schema, a missing source object, a missing column, and unsupported statements. Each statement is marked with its expected SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE app.events_dup (id BIGINT);
+-- ERROR: 42P07
+ALTER TABLE app.events RENAME TO events_dup;
+-- ERROR: 42P01
+ALTER TABLE public.no_such_table RENAME TO nope;
+-- ERROR: 58030
+ALTER TABLE app.events RENAME COLUMN no_such_col TO c2;
+-- ERROR: 42601
+ALTER TYPE mood RENAME TO mood2;
+-- ERROR: 42601
+ALTER INDEX events_idx RENAME TO events_idx2;
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  42P07
+ERROR:  42P01
+ERROR:  58030
+ERROR:  42601
+ERROR:  42601
+```
+
+- `42P07`: the target name is occupied; choose a non-conflicting name.
+- `42P01`: the source object does not exist or was renamed; check `pg_relations.state` before deciding whether to `RESTORE`.
+- `58030`: the column does not exist (`RENAME COLUMN`, `DROP COLUMN` and `ALTER COLUMN` share this code, not the standard `42703`); check `information_schema.columns`.
+- `42601`: there is no `ALTER TYPE`, `ALTER MACRO`, `ALTER INDEX` or `ALTER TRIGGER` statement; drop and recreate, or use the alternative on the statement page.
+- Any `ALTER` write on a read-only catalog returns `25006`; reads, `SHOW` and `EXPLAIN` work as usual.
+
+### Errors inside a transaction
+
+A rejected `ALTER` inside a transaction changes nothing, but the failed state persists until `ROLLBACK`; continuing in a failed transaction returns `25P02` for every statement:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42601
+ALTER TYPE mood RENAME TO mood2;
+ROLLBACK;
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'app' AND table_name = 'events' ORDER BY table_name;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42601
+ROLLBACK
+ table_name
+------------
+ events
+(1 row)
+```
+
+- A failed `ALTER` returns an error line and puts the transaction into a failed state; `ROLLBACK` restores the session, and no object changed.
+- Scripts branch on SQLSTATE: `0A000`/`42601` mean unsupported, take another path; `42P07`/`42P01` mean check object state first; `25006` means use a writable catalog.
+
+## 9. ALTER DATABASE: registering an alias
+
+`ALTER DATABASE <db> SET ALIAS TO <alias>` registers an alias for a database. After the change `pg_database` shows both the original and alias rows: the alias row's `location` is empty and the original row keeps its `location`; `USE` the alias afterwards and `current_database()` returns the alias:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+ALTER DATABASE analytics SET ALIAS TO analytics_alias;
+SELECT datname, state, location, ownership
+FROM pg_catalog.pg_database
+WHERE datname LIKE 'analytics%'
+ORDER BY datname;
+USE analytics_alias;
+SELECT current_database();
+```
+
+```text
+SET
+ALTER DATABASE
+     datname     | state |           location           | ownership
+-----------------+-------+------------------------------+-----------
+ analytics       | live  | /tmp/hyleon-example/analytics | managed
+ analytics_alias | live  |                              |
+(2 rows)
+
+SET
+ current_database()
+--------------------
+ analytics_alias
+(1 row)
+```
+
+- `SET ALIAS TO` returns the command tag `ALTER DATABASE`, not an `ok` result set; the alias row has `state` `live` and empty `location` and `ownership`.
+- After `USE` of the alias, `current_database()` returns the alias; the original row is still present and keeps its `location` and `ownership`.
+- **After the alias is set the old name can no longer be `USE`d** (`USE analytics` reports no such catalog), and tables and views are reached through the alias; this is current behavior, so replace the database name with the alias in scripts.
+- Setting an alias on a database that already has one, or onto an occupied name, returns `42804`; a missing database without `IF EXISTS` also returns `42804`.
+- The current version has no `ALTER DATABASE ... SET LOCATION` or endpoint change; location and endpoint are fixed when `CREATE DATABASE` runs, and changing them means dropping and recreating the database.
+- An alias row cannot be cleaned up by `DROP DATABASE`/`PURGE DATABASE` (the name does not exist and returns `42P01`); pointing the alias back at the original name (`ALTER DATABASE analytics_alias SET ALIAS TO analytics`) restores `analytics`.
+
+Setting `SET ALIAS TO` a second time returns `42804`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 42804
+ALTER DATABASE analytics SET ALIAS TO analytics_alias;
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+Pointing the alias back at the original name restores `analytics`, so the cleanup below can use the original name:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+ALTER DATABASE analytics_alias SET ALIAS TO analytics;
+USE analytics;
+SELECT current_database();
+```
+
+```text
+SET
+ALTER DATABASE
+SET
+ current_database()
+--------------------
+ analytics
+(1 row)
+```
+
+- `ALTER DATABASE analytics_alias SET ALIAS TO analytics` returns the command tag `ALTER DATABASE`; `USE analytics` and `current_database()` then return the original name.
+- This is the only way to reclaim an alias in the current version: there is no `DROP ALIAS` statement, and `DROP DATABASE`/`PURGE DATABASE` cannot remove the alias row.
+
+## 10. Cleanup and regression
+
+Clean up after the walkthrough: `DROP` then `PURGE`, and confirm nothing remains:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname LIKE 'analytics%' ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+- `DROP DATABASE` and `PURGE DATABASE` both return an `ok` result set; `PURGE` is irreversible, so confirm the objects and paths first.
+- After cleanup the `pg_database` filter returns a `(0 rows)` result with header; that is a clean state, not an error.
+- Write a regression case for each rename type in three lines: object name before → run `ALTER` → new name found after, old name returns `42P01`.
+
+### Common questions
+
+| Question | Answer |
+| --- | --- |
+| The old name cannot be found after `RENAME TO` | Normal; the old name stops working immediately, qualify with the new name or `USE` the new database name |
+| `SET SCHEMA` returns `ok` instead of a tag | Hyleon-specific branches return an `ok` result set; judge success by the result set |
+| Why does `ALTER SEQUENCE` return `0A000` | Current version does not implement option changes or renames; switch to a new sequence instead |
+| Why does `ALTER TYPE` return `42601` | There is no such statement; drop and recreate, or use the enum type page's alternative |
+| `SELECT` returns `42703` after a column rename | The old column name stopped working; check `information_schema.columns` for the new name |
+| `ALTER TABLE ... TYPE` returns `0A000` | The table has an index; `DROP INDEX` first, then rebuild it |
+| `SET SCHEMA` inside a transaction returns `0A000` | Hyleon-specific branches require autocommit; `ROLLBACK` and re-run |
+| `USE` on the original database name says no such catalog | The database has an alias; `USE` the alias, or point the alias back at the original name |
+| Does renaming move data | No; `location` is unchanged, only which name points where changes |
+| How to undo a mistake | `RENAME TO` back; deleted column definitions cannot be `RESTORE`d, only recreated |
+
+## 11. Limits
+
+- This page covers object name and definition `ALTER`; session parameters use `SET`/`RESET`, see [Session settings and statement execution complete guide](/en/sql-language/guides/session-settings-and-statements/).
+- Any `ALTER` write on a read-only catalog returns `25006`; reads and `SHOW` work as usual; see [Read-only mode, read-only sessions and read-only boundaries complete guide](/en/sql-language/guides/read-only-operations/).
+- Index replacement and rebuild, and vector retraining, are not in `ALTER INDEX`; use the maintenance modes of `CREATE INDEX`; see [Indexes complete guide](/en/sql-language/guides/indexes/).
+- `MetricsJSON`, `size_bytes` and version numbers vary per execution; the text explains field meanings only and does not treat values as contracts.
+- Error message text may change between versions; regression cases rely only on SQLSTATE and expected results.
+
+## 12. Related
+
+- [ALTER TABLE](/en/sql-language/ddl/alter-table/)
+- [ALTER DATABASE](/en/sql-language/ddl/alter-database/)
+- [ALTER SCHEMA](/en/sql-language/ddl/alter-schema/)
+- [ALTER VIEW](/en/sql-language/ddl/alter-view/)
+- [ALTER SEQUENCE](/en/sql-language/ddl/alter-sequence/)
+- [Schema evolution and column changes complete guide](/en/sql-language/guides/schema-evolution/)
+- [Views complete guide](/en/sql-language/guides/views-and-view-definitions/)
+- [Databases guide](/en/sql-language/guides/databases/)
+- [Object dependencies and drop order complete guide](/en/sql-language/guides/object-dependencies/)
+- [Storage and lifecycle](/en/tutorial/lifecycle/)
+- [Error codes](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

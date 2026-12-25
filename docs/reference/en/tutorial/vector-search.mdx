@@ -1,0 +1,552 @@
+---
+title: Vector search
+description: "Quick start: build fixed-size vector columns, run nearest-neighbour search, create IVF_FLAT indexes, cover new writes and convert variable lists to fixed vectors."
+sidebar:
+  order: 6
+---
+
+## Scope
+
+After [Data types](/en/tutorial/data-types/), practise vector columns and nearest-neighbour search on one small table: create a fixed-length vector column, run exact search, build an `IVF_FLAT` index, compare indexed and scanned results, cover new writes, and convert a variable-length list column to a fixed vector. Full index parameters, metric behaviour and limits are in [Vector search guide](/en/sql-language/guides/vector-search/); retrieval principles are in [Retrieval tuning](/en/tutorial/retrieval-tuning/). Examples run in the `analytics` database, `public` schema; output is captured with `psql -X -P pager=off` and trailing spaces stripped. `MetricsJSON`, `size_bytes`, dataset versions and fragment ids vary with instance, data and execution history, so compare columns and row counts rather than absolute values.
+
+## 1. Prepare the database and the vector table
+
+Create `analytics`, switch into it, and create `public.feature_vectors` with a fixed-length `FLOAT[8]` column and three rows. `[1, 0, 0, 0, 0, 0, 0, 0]` is the query vector used throughout; row `3` is close to it, row `2` is farthest:
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS feature_vectors_embedding_idx;
+DROP TABLE IF EXISTS public.feature_vectors;
+CREATE OR REPLACE TABLE public.feature_vectors (
+    id        BIGINT,
+    embedding FLOAT[8]
+);
+INSERT INTO public.feature_vectors VALUES
+    (1, [1, 0, 0, 0, 0, 0, 0, 0]),
+    (2, [0, 1, 0, 0, 0, 0, 0, 0]),
+    (3, [0.9, 0.1, 0, 0, 0, 0, 0, 0]);
+SELECT count(*) FROM public.feature_vectors;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ count_star()
+--------------
+            3
+(1 row)
+```
+
+- Recreating the database, dropping the table and recreating it keep the block re-runnable; `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` return the `ok` result set, so the output starts with three `ok` tables.
+- Vector columns must be declared as fixed-length arrays `FLOAT[N]` or `DOUBLE[N]`; the element type follows the declaration and both forms can be indexed and searched.
+- A variable-length `DOUBLE[]` column reads and writes, but retrieval and index creation on it fail at bind time with `58030` (section 7).
+- Written vectors must match the declared dimension; the server does not pad or truncate.
+
+## 2. Nearest-neighbour search without an index
+
+`lance_vector_search` takes the table or dataset path, the vector column and the query vector, and returns every dataset column plus `_distance`. Without an index on the column it scans the table and computes the distance for every row, so the result is exact:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0, 0, 0, 0, 0], k => 2)
+ORDER BY _distance, id;
+```
+
+```text
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+(2 rows)
+```
+
+- Positional arguments are the table or dataset path, the vector column and the query vector; table names resolve through `search_path`. `k` caps returned rows, defaults to 10 and must be greater than 0.
+- `_distance` is the squared Euclidean distance: row `1` equals the query vector (`0`), row `3` differs by `0.1` in two dimensions (`0.02`), row `2` differs by `1` in two dimensions (`2`). Set thresholds in squared units; do not take square roots.
+- Returned order is not guaranteed; write `ORDER BY _distance, id` for a deterministic top-k. A `k` larger than the row count simply returns all rows.
+
+Run the same search with a zero query vector: squared distance to a zero vector equals the row's squared norm, which makes the metric visible:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [0, 0, 0, 0, 0, 0, 0, 0], k => 3)
+ORDER BY id;
+```
+
+```text
+ id | _distance
+----+------------
+  1 |          1
+  2 |          1
+  3 | 0.81999993
+(3 rows)
+```
+
+- Rows `1` and `2` are unit vectors with squared norm `1`; row `3` has squared norm `0.9² + 0.1² = 0.82` (displayed with floating-point rounding).
+- An empty query vector returns `22P02`; a query vector whose dimension differs from the column returns `58030` (section 8).
+- Do not retrieve with `ORDER BY list_distance(...) LIMIT k`: it scans and sorts the whole table and cannot use a vector index. The pgvector names `l2_distance`, `inner_product`, `cosine_similarity` and `<->` do not exist.
+
+## 3. Create an IVF_FLAT index
+
+Create one single-column index on `embedding` with `IVF_FLAT` and one partition; `CREATE INDEX` returns the three-column `Mode`/`Target`/`MetricsJSON` table and `SHOW INDEXES` shows the accepted build parameters in `details`:
+
+```sql
+CREATE INDEX feature_vectors_embedding_idx
+    ON public.feature_vectors
+    USING IVF_FLAT (embedding)
+    WITH (num_partitions = 1);
+SHOW INDEXES FROM public.feature_vectors;
+```
+
+```text
+  Mode  |                       Target                       |                                                                                                                          MetricsJSON
+--------+----------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/feature_vectors.lance | {"mode":"create","index_name":"feature_vectors_embedding_idx","created":true,"dataset_version_before":64,"dataset_version_after":65,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1208,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+          index_name           | index_type |  columns  | rows_indexed | size_bytes |       details
+-------------------------------+------------+-----------+--------------+------------+----------------------
+ feature_vectors_embedding_idx | IVF_FLAT   | embedding |            3 |       1208 | {"num_partitions":1}
+(1 row)
+```
+
+- `Target` is the table's dataset path on the server; `MetricsJSON` reports the build: `mode` `create`, `created` `true`, version before and after, `rows_indexed` and `size_bytes`. Version numbers, `size_bytes` and `tasks` vary with instance and data.
+- `rows_indexed` counts the active rows the index covers; check it against the table row count. `details` echoes the accepted `WITH` options.
+- `WITH` options are type-specific: `IVF_FLAT` accepts `num_partitions` and `metric_type`; `IVF_PQ` also accepts `num_sub_vectors`, `num_bits` and `max_iterations`. A key outside the allowlist for the index type returns `58030` (section 8). `metric_type` accepts `l2`, `cosine` and `dot`; see the [Vector search guide](/en/sql-language/guides/vector-search/) for metric behaviour.
+- Index names are unique per instance; creating an existing name without `IF NOT EXISTS` returns `42P07` (section 8).
+
+Read the coverage columns from the catalog view; `covered_fragments` lists the fragment ids the index covers and `uncovered_fragments` the rest:
+
+```sql
+SELECT index_name, index_type, columns, rows_indexed, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'feature_vectors'
+ORDER BY index_name;
+```
+
+```text
+          index_name           | index_type |  columns  | rows_indexed | dataset_version | covered_fragments | uncovered_fragments
+-------------------------------+------------+-----------+--------------+-----------------+-------------------+---------------------
+ feature_vectors_embedding_idx | IVF_FLAT   | embedding |            3 |              65 | {13}              | {}
+(1 row)
+```
+
+- `covered_fragments` is the union of all index segments and `uncovered_fragments` is the table's fragment snapshot minus covered; both are arrays of fragment ids for the current version. The fragment id and `dataset_version` vary with execution history.
+- `rows_indexed = 3` with empty `uncovered_fragments` means the index covers every current fragment of the table.
+
+## 4. Search with the index and compare to the scan
+
+With the index present, search with `nprobes` to control how many partitions are probed; one partition covers the whole table:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0, 0, 0, 0, 0],
+                         k => 2, use_index => true, nprobes => 1)
+ORDER BY _distance, id;
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0, 0, 0, 0, 0],
+                         k => 2, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+(2 rows)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+(2 rows)
+```
+
+- `use_index` defaults to true; without an index on the column, search falls back to a full scan without error.
+- `use_index => false` forces a scan and is the exact baseline; run it next to the indexed query to check for recall loss. On three rows with one partition the two agree.
+- `nprobes` trades recall for latency: larger values probe more partitions. `refine_factor` re-ranks more candidates and raises recall; see the [Vector search guide](/en/sql-language/guides/vector-search/) for measured recall figures.
+
+## 5. Write after the index is built
+
+The index covers the fragments that existed when it was built. Insert a fourth row and read the coverage and search result again:
+
+```sql
+INSERT INTO public.feature_vectors VALUES (4, [0.8, 0.2, 0, 0, 0, 0, 0, 0]);
+SELECT count(*) FROM public.feature_vectors;
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'feature_vectors';
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0, 0, 0, 0, 0], k => 4)
+ORDER BY _distance, id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ count_star()
+--------------
+            4
+(1 row)
+
+          index_name           | rows_indexed | covered_fragments | uncovered_fragments
+-------------------------------+--------------+-------------------+---------------------
+ feature_vectors_embedding_idx |            3 | {13}              | {}
+(1 row)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+  4 |  0.03906436
+  2 |           2
+(4 rows)
+```
+
+- The table now has four rows and search returns row `4`, but `rows_indexed` stays `3`: the new row is not in the covered fragments yet and is scanned separately.
+- Indexes cover manifest fragments only; rows not yet flushed into the manifest are scanned separately and do not appear in coverage.
+- Extend coverage with `mode = 'append'` as shown next; see the [Indexes complete guide](/en/sql-language/guides/indexes/) for merge, retrain and rebuild modes.
+
+## 6. Extend index coverage with mode = append
+
+`CREATE INDEX ... WITH (mode = 'append')` takes just the index name and indexes the fragments not yet covered; the `append` `MetricsJSON` reports `requested_fragments`, `added_fragments` and `skipped_fragments`:
+
+```sql
+CREATE INDEX feature_vectors_embedding_idx WITH (mode = 'append');
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'feature_vectors';
+```
+
+```text
+  Mode  |                       Target                       |                                                                                                                                                               MetricsJSON
+--------+----------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/feature_vectors.lance | {"mode":"append","index_name":"feature_vectors_embedding_idx","created":false,"dataset_version_before":66,"dataset_version_after":67,"segments_before":1,"segments_after":2,"rows_indexed":4,"size_bytes":2212,"requested_fragments":[14],"added_fragments":[14],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+          index_name           | rows_indexed | covered_fragments | uncovered_fragments
+-------------------------------+--------------+-------------------+---------------------
+ feature_vectors_embedding_idx |            4 | {13,14}           | {}
+(1 row)
+```
+
+- After the append, `rows_indexed` grows from `3` to `4` and `covered_fragments` grows to include the new fragment; the appended fragment id is listed in `requested_fragments` and `added_fragments`.
+- `created` is `false` here: `append` extends the existing index instead of creating a new one; `segments_before` is `1` and `segments_after` is `2`.
+- Maintenance statements such as `append` must run under autocommit; inside an explicit transaction they return `0A000`.
+
+## 7. Convert a variable-length list to a fixed vector
+
+Variable lists can be stored and converted to fixed vectors with `ALTER COLUMN ... TYPE`; existing values must share one length, otherwise the conversion fails. Create a variable-list table first and confirm that retrieval and indexing reject it with `58030`:
+
+```sql
+DROP TABLE IF EXISTS public.feature_vectors_v;
+CREATE OR REPLACE TABLE public.feature_vectors_v (
+    id        BIGINT,
+    embedding DOUBLE[]
+);
+INSERT INTO public.feature_vectors_v VALUES
+    (1, [1, 0, 0, 0, 0, 0, 0, 0]),
+    (2, [0, 1, 0, 0, 0, 0, 0, 0]);
+```
+
+```text
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+Run indexing and retrieval against the variable-list column; both fail with `58030` at bind time:
+
+```sql
+-- ERROR: 58030
+CREATE INDEX feature_vectors_v_idx ON public.feature_vectors_v USING IVF_FLAT (embedding) WITH (num_partitions = 1);
+-- ERROR: 58030
+SELECT id
+FROM lance_vector_search('feature_vectors_v', 'embedding', [1, 0, 0, 0, 0, 0, 0, 0], k => 2);
+```
+
+```text
+ERROR:  58030
+ERROR:  58030
+```
+
+- The variable list column reads and writes, but both retrieval and index creation fail at bind time with `58030`; convert the column before indexing or searching it.
+- `\set VERBOSITY sqlstate` keeps only the SQLSTATE in error output, and the `-- ERROR:` comments mark the expected codes.
+
+Change the column type; the ALTER TABLE tag confirms the rewrite:
+
+```sql
+ALTER TABLE public.feature_vectors_v
+    ALTER COLUMN embedding TYPE DOUBLE[8];
+```
+
+```text
+ALTER TABLE
+```
+
+Search the converted table; it is now a fixed-length `DOUBLE[8]` column:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors_v', 'embedding', [1, 0, 0, 0, 0, 0, 0, 0], k => 2)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+-----------
+  1 |         0
+  2 |         2
+(2 rows)
+```
+
+- Type changes rewrite datasets; normalise lengths or split tables before converting when existing values differ, and back up or confirm reruns first.
+- Drop dependent indexes before type changes and rebuild afterwards.
+
+## 8. Error branches
+
+An inserted vector whose length differs from the declared dimension fails with `22P02`:
+
+```sql
+-- ERROR: 22P02
+INSERT INTO public.feature_vectors VALUES (5, [1, 0, 0]);
+```
+
+```text
+ERROR:  22P02
+```
+
+Query vectors cannot be empty (`22P02`); a dimension mismatch between the query vector and the column raises `58030`:
+
+```sql
+-- ERROR: 22P02
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [], k => 2);
+-- ERROR: 58030
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0], k => 2);
+```
+
+```text
+ERROR:  22P02
+ERROR:  58030
+```
+
+An existing index name fails with `42P07`; an index option outside the allowlist returns `58030`:
+
+```sql
+-- ERROR: 42P07
+CREATE INDEX feature_vectors_embedding_idx ON public.feature_vectors USING IVF_FLAT (embedding) WITH (num_partitions = 1);
+-- ERROR: 58030
+CREATE INDEX feature_vectors_bad_idx ON public.feature_vectors USING IVF_FLAT (embedding) WITH (num_partitions = 1, bogus = 1);
+```
+
+```text
+ERROR:  42P07
+ERROR:  58030
+```
+
+The index column must be a fixed-length vector column and the index type must match it; indexing `id` with `IVF_FLAT` or `embedding` with `BTREE` returns `58030`:
+
+```sql
+-- ERROR: 58030
+CREATE INDEX feature_vectors_id_idx ON public.feature_vectors USING IVF_FLAT (id) WITH (num_partitions = 1);
+-- ERROR: 58030
+CREATE INDEX feature_vectors_btree_idx ON public.feature_vectors USING BTREE (embedding);
+```
+
+```text
+ERROR:  58030
+ERROR:  58030
+```
+
+Query `k` must be greater than 0 and `nprobes` must be positive (`22P02`); an unknown search argument raises `42804`:
+
+```sql
+-- ERROR: 22P02
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0, 0, 0, 0, 0], k => 0);
+-- ERROR: 22P02
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0, 0, 0, 0, 0], k => 2, nprobes => 0);
+-- ERROR: 42804
+SELECT id FROM lance_vector_search('feature_vectors', 'embedding', [1, 0, 0, 0, 0, 0, 0, 0], k => 2, bogus => 1);
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42804
+```
+
+## 9. IVF_PQ behaviour on a small table
+
+`IVF_PQ` is a quantised index; on a small table it builds without error but indexes no rows, so `rows_indexed` is `0` and the index covers nothing. Prepare a three-row table with an 8-dimension column, then build `IVF_PQ` with two sub-vectors:
+
+```sql
+DROP TABLE IF EXISTS public.feature_vectors_pq;
+CREATE OR REPLACE TABLE public.feature_vectors_pq (id BIGINT, embedding FLOAT[8]);
+INSERT INTO public.feature_vectors_pq VALUES
+    (1, [1, 0, 0, 0, 0, 0, 0, 0]),
+    (2, [0, 1, 0, 0, 0, 0, 0, 0]),
+    (3, [0.9, 0.1, 0, 0, 0, 0, 0, 0]);
+```
+
+```text
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+```sql
+CREATE INDEX feature_vectors_pq_idx ON public.feature_vectors_pq USING IVF_PQ (embedding) WITH (num_partitions = 1, num_sub_vectors = 2);
+SHOW INDEXES FROM public.feature_vectors_pq;
+```
+
+```text
+  Mode  |                        Target                         |                                                                                                                     MetricsJSON
+--------+-------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/feature_vectors_pq.lance | {"mode":"create","index_name":"feature_vectors_pq_idx","created":true,"dataset_version_before":29,"dataset_version_after":30,"segments_before":0,"segments_after":1,"rows_indexed":0,"size_bytes":0,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       | index_type |  columns  | rows_indexed | size_bytes |                 details
+------------------------+------------+-----------+--------------+------------+------------------------------------------
+ feature_vectors_pq_idx | IVF_PQ     | embedding |            0 |          0 | {"num_partitions":1,"num_sub_vectors":2}
+(1 row)
+```
+
+- `rows_indexed` and `size_bytes` are `0` because the quantiser had too few rows to train; check `rows_indexed` after any `IVF_PQ` build, and add data or use `IVF_FLAT` on small tables.
+- `num_sub_vectors` must divide the vector dimension; this table has 8 dimensions and `num_sub_vectors = 2` is accepted.
+- `IVF_FLAT` builds fully on the same three rows (section 3) and is the starting point for small data.
+
+## 10. Clean up
+
+Remove the indexes and example tables so the database is left without stray objects:
+
+```sql
+DROP INDEX IF EXISTS feature_vectors_embedding_idx;
+DROP INDEX IF EXISTS feature_vectors_pq_idx;
+DROP TABLE IF EXISTS public.feature_vectors;
+DROP TABLE IF EXISTS public.feature_vectors_v;
+DROP TABLE IF EXISTS public.feature_vectors_pq;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+DROP TABLE
+DROP TABLE
+```
+
+- `DROP INDEX IF EXISTS` returns an empty `Count` result set instead of an error when the index is missing; `DROP TABLE` is a logical delete and can be brought back with `RESTORE TABLE`, while `PURGE TABLE` removes it for good.
+- Check `SHOW INDEXES FROM public.feature_vectors` before dropping a table to confirm the indexes you expect remain.
+- After a local instance shuts down, stop the process and remove the temporary directory as described in [Wrap up and next steps](/en/tutorial/next-steps/).
+
+## 11. Parameter and limit reference
+
+| Scenario | Behaviour |
+| --- | --- |
+| Variable lists as vector columns in retrieval | Bind-time error `58030`; convert to `FLOAT[N]`/`DOUBLE[N]` first |
+| Index on a variable length column | Returns `58030`; convert the column first |
+| Index option outside the allowlist | Returns `58030`; check accepted `WITH` options |
+| `IVF_PQ` on a small table | Builds but `rows_indexed = 0`; use `IVF_FLAT` or add data |
+| Inserted vector length mismatch | `22P02`; no automatic padding |
+| Empty query vector | `22P02`; the query vector must have the column dimension |
+| Query vector dimension mismatch | `58030` |
+| Wrong column type for the index | `58030`; the index column must be a fixed-length vector |
+| Duplicate index name | `42P07`; rename or use `IF NOT EXISTS` |
+| `k` or `nprobes` not positive | `22P02`; unknown query argument `42804` |
+| Read-only catalog | Writes rejected with `25006`; switch to a writable catalog |
+
+| Parameter | Purpose | Typical values or constraints |
+| --- | --- | --- |
+| `num_partitions` | IVF partitions at index build | Not exceeding training rows |
+| `num_sub_vectors` | PQ sub-vector count | Must divide the vector dimension |
+| `num_bits` | Quantisation bits (`IVF_PQ` only) | Trade-off between recall and size |
+| `metric_type` | Distance metric | `l2`, `cosine` or `dot` |
+| `max_iterations` | Training iteration cap (`IVF_PQ` only) | Adjust for training needs |
+| `k` | Returned row cap | Must be greater than 0 |
+| `use_index` | Whether to use indexes | Defaults to true; falls back to scans |
+| `nprobes` | Probed partitions at query time | Larger raises recall and latency |
+| `refine_factor` | Candidate refinement multiplier | Restores recall; large values add latency |
+
+- Index names are unique per instance; `details` echoes the accepted build parameters.
+- With partial coverage `rows_indexed` counts only active rows of covered fragments; check `covered_fragments` and `uncovered_fragments` in `pg_catalog.hyleon_index`.
+
+## 12. Checklist
+
+- Vector column declaration matches the dimensions and uses `FLOAT[N]` or `DOUBLE[N]`, not a variable array.
+- Write and query vectors match the declared dimension and are non-empty; verify lengths before writing.
+- Index type and options are on the allowlist and `num_partitions` does not exceed the training rows; check `rows_indexed` after the build, especially for `IVF_PQ`.
+- Retrieval uses `lance_vector_search` with `ORDER BY _distance, id`; compare indexed and scanned results.
+- After writes, check `uncovered_fragments` in `pg_catalog.hyleon_index` and extend coverage with `mode = 'append'`, or rebuild.
+- Convert variable lists to fixed arrays with consistent lengths before indexing or searching.
+- Drop example indexes and tables when done.
+
+## 13. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Can vector columns use variable arrays | They read and write, but cannot be searched or indexed; convert to `FLOAT[N]`/`DOUBLE[N]` |
+| What distance is `_distance` | Squared Euclidean distance by default |
+| Is result order stable | Not without `ORDER BY`; add `ORDER BY _distance, id` |
+| What is the default of `use_index` | true; tables without an index fall back to full scans |
+| How does `nprobes` relate to recall | Larger values probe more partitions and raise recall and latency |
+| What does `refine_factor` do | Re-ranks more candidates and restores recall |
+| What does `IVF_PQ` do on three rows | Builds with `rows_indexed = 0`; use `IVF_FLAT` on small data |
+| Can index names repeat | No; index names are unique per instance |
+| Can vector columns change type | Yes, via `ALTER COLUMN TYPE`; existing lengths must match |
+| How do new writes reach the index | They are scanned separately until `mode = 'append'` covers their fragment |
+
+## 14. Related
+
+- [Vector search guide](/en/sql-language/guides/vector-search/)
+- [Retrieval tuning](/en/tutorial/retrieval-tuning/)
+- [Full-text and hybrid search](/en/tutorial/full-text-and-hybrid-search/)
+- [Indexes](/en/tutorial/indexes/)
+- [Index lifecycle](/en/tutorial/index-lifecycle/)
+- [Data types](/en/sql-language/data-types/)
+- [Quick start](/en/tutorial/)

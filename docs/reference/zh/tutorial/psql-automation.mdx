@@ -1,0 +1,635 @@
+---
+title: psql 脚本自动化
+description: 快速开始：用 psql 稳定运行脚本、控制输出、按 SQLSTATE 处理错误并接入自动化检查。
+sidebar:
+  order: 50
+---
+
+## 本章范围
+
+完成[客户端接入](/tutorial/client-integration/)后，用本页练习 psql 脚本自动化：启动方式、连接参数、会话信息、元命令、输出格式、会话显示、错误显示、脚本模板与自动化检查。完整选项与实测见[psql 客户端指南](/clients/psql/)，元命令逐条行为见[psql 元命令参考](/clients/psql-meta-commands/)，连接细节见[连接与 psql](/clients/connecting-and-psql/)。
+
+本页示例都在 `analytics` 库执行，`public.events` 有 `id BIGINT`、`kind VARCHAR`、`amount DOUBLE` 三列和三行数据。需要对象的段落在 SQL 块开头先写准备语句（建库、`USE`、`DROP TABLE IF EXISTS`、建表、写入），各段从干净状态开始，不依赖上一段留下的对象。所有输出由 `psql -X -P pager=off` 在验证实例上捕获并去掉行尾空格；环境相关的端口、耗时与目录路径随实例变化，正文注明。
+
+## 1. 启动方式
+
+| 用法 | 启动方式 | 特点 |
+| --- | --- | --- |
+| 交互式 | 直接连库 | 提示符、补全、pager、输出可随时切换 |
+| 单条命令 | `psql -c "SELECT 1"` | 执行完退出，不进入提示符 |
+| 脚本文件 | `psql -f setup.sql` | 按文件顺序执行，适合初始化与回归 |
+| 标准输入 | `psql < setup.sql` | 同上，适合管道 |
+
+常用调用方式：
+
+| 方式 | 用途 |
+| --- | --- |
+| `psql -X -c "<SQL>"` | 执行单条语句后退出；脚本与校验常用 |
+| `psql -X -f <file>` | 执行文件里的语句 |
+| `psql -X < <file>` | 从标准输入读语句 |
+| `psql -X -v ON_ERROR_STOP=1 -f <file>` | 第一条错误即停，推荐用于初始化与 CI |
+| `-P pager=off` | 关闭分页，输出直接打印 |
+| `\copy <table> FROM STDIN` | 客户端读取数据并发送给服务端 |
+
+## 2. 连接参数与优先级
+
+连接参数按以下优先级解析：命令行参数、环境变量、连接串、本机配置文件；推荐固定使用 `-X` 与 `-P pager=off`，避免本机 `.psqlrc` 影响脚本输出。
+
+| 参数或选项 | 作用 | 脚本建议 |
+| --- | --- | --- |
+| `-h` / `PGHOST` | 主机地址 | 放在环境变量或受管配置 |
+| `-p` / `PGPORT` | 端口 | 显式指定，避免本机默认值 |
+| `-U` / `PGUSER` | 用户名 | 由部署注入，不写入脚本正文 |
+| `-d` / `PGDATABASE` | 默认 catalog | 连接后核对 `current_database()` |
+| `-X` | 跳过本机配置文件 | 自动化始终开启 |
+| `-P pager=off` | 关闭分页 | 自动化始终开启 |
+| `-v ON_ERROR_STOP=1` | 出错立即停止 | 初始化与迁移脚本开启 |
+| `-v VERBOSITY=sqlstate` | 错误只显示 SQLSTATE | 脚本按 SQLSTATE 分支 |
+
+## 3. 会话信息
+
+新会话的默认 catalog 是 `hyleon`；用 `-d analytics` 连接，或在脚本里先确保示例 catalog 存在再 `USE analytics` 切过去。连上后先确认当前库、时区与服务端版本：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SELECT current_database() AS db, current_setting('timezone') AS tz;
+SHOW server_version;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+    db     | tz
+-----------+-----
+ analytics | UTC
+(1 row)
+
+ server_version
+----------------
+ 16.0
+(1 row)
+```
+
+`CREATE DATABASE IF NOT EXISTS` 已存在时也返回 `ok` 结果集，`USE analytics` 返回 `SET` 标签；`current_database()` 是当前 catalog，`current_setting('timezone')` 取会话时区，`server_version` 默认 `16.0`，部署可以用 `[session]` 的 `server_version` 覆盖。列宽随值宽度变化，`db` 与 `tz` 的表头按实测对齐，复制时以 psql 输出为准。
+
+`version()` 把服务端版本与构建版本拼在一行，适合写进日志或工单：
+
+```sql
+SELECT version();
+```
+
+```text
+                "version"()
+-------------------------------------------
+ PostgreSQL 16.0 (Hyleon v0.1.0-8f44f7e948)
+(1 row)
+```
+
+构建版本号随制品变化；脚本断言只解析 `PostgreSQL 16.0` 或 `server_version`，不要把构建号写进断言。
+
+## 4. 常用元命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `\l` | 列出 catalog |
+| `\dn` | 列出 schema |
+| `\dt` | 列出表 |
+| `\d <table>` | 看列与类型 |
+| `\df` | 列出函数 |
+| `\x` | 切换展开显示 |
+| `\timing` | 显示每条语句耗时 |
+| `\pset null '<text>'` | 指定 NULL 的显示文本 |
+| `\copy` | 客户端侧的 COPY，路径在本机 |
+| `\set VERBOSITY sqlstate` | 错误只显示 SQLSTATE |
+
+- 元命令以反斜杠开头，不需要分号；SQL 语句需要分号结束。
+- `\d` 等元命令依赖 `pg_catalog` 与 `information_schema`，两者可读。
+- 元命令不能和 SQL 拼在同一请求：`-c '\dt SELECT 1;'` 会把 `SELECT` 当作 `\dt` 的参数，实测打印 `Did not find any relation named "SELECT".` 与 `\dt: extra argument "1;" ignored`，SQL 不执行。
+- 表上有索引时 `\d <table>` 仍正常输出，并在列清单后追加 `Indexes:` 段；索引的类型、行数与覆盖信息用 `SHOW INDEXES` 或 `pg_indexes` 查。
+
+在 `analytics` 库的 `public.events` 上执行常用元命令，输出由 psql 捕获；`\dn` 在 Hyleon 上列 `main` 与 `public`，实测列表里 `public` 出现两次：
+
+```sql
+\dt
+\d public.events
+\dn
+```
+
+```text
+        List of relations
+ Schema |  Name  | Type  | Owner
+--------+--------+-------+-------
+ public | events | table | hyleon
+(1 row)
+
+               Table "public.events"
+ Column |  Type   | Collation | Nullable | Default
+--------+---------+-----------+----------+---------
+ id     | int8    |           |          |
+ kind   | varchar |           |          |
+ amount | float8  |           |          |
+
+List of schemas
+  Name  | Owner
+--------+-------
+ public | hyleon
+(1 row)
+```
+
+- `\dt` 列出当前 catalog 的表（`pg_tables` 按 `current_database()` 过滤），每个关系一行；`\d public.events` 的表没有索引时不带 `Indexes:` 段，加索引后会多出该段。
+- `\d public.events` 输出列名、类型、排序规则、可空与默认值；类型按 PostgreSQL 兼容名显示（`int8`、`varchar`、`float8`）。
+- `\dn` 只列 schema（`pg_namespace` 按 `current_database()` 过滤），不列 catalog；`\l` 才列出 catalog 与编码。
+
+## 5. 基础脚本示例
+
+自包含准备示例 catalog、建表、写入并查询；输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  amount DOUBLE
+);
+INSERT INTO public.events VALUES (1, 'login', 1.5), (2, 'logout', 2.5), (3, 'login', 3.5);
+SELECT id, kind, amount FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |    1.5
+  2 | logout |    2.5
+  3 | login  |    3.5
+(3 rows)
+```
+
+- `CREATE DATABASE` 返回 `ok` 结果集，`USE` 返回 `SET`，`CREATE TABLE` 返回命令标签；`INSERT INTO ... VALUES` 返回 `Count` 结果集再跟 `INSERT 0 3` 标签。
+- 多语句按执行顺序输出；查询结果加 `ORDER BY` 保证确定。
+- 脚本中的对象先 `DROP TABLE IF EXISTS` 再 `CREATE OR REPLACE TABLE`，保证重复运行结果一致。
+
+## 6. 输出格式
+
+输出格式由 `\pset format` 或命令行选项决定。同一查询（在 `analytics` 库的 `public.events` 上）在三种常用输出模式下分别捕获：
+
+| 模式 | 命令 |
+| --- | --- |
+| 默认对齐 | `psql -X -P pager=off -c "SELECT id, kind FROM public.events ORDER BY id;"` |
+| 无对齐、无表头 | `psql -X -P pager=off -A -t -c "SELECT id, kind FROM public.events ORDER BY id;"` |
+| CSV | `psql -X -P pager=off --csv -c "SELECT id, kind FROM public.events ORDER BY id;"` |
+
+默认对齐：
+
+```text
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+  3 | login
+(3 rows)
+```
+
+`-A -t`：
+
+```text
+1|login
+2|logout
+3|login
+```
+
+`--csv`：
+
+```text
+id,kind
+1,login
+2,logout
+3,login
+```
+
+- 默认对齐适合人读与文档示例；脚本消费用 `-A -t` 或 `--csv`，不要解析对齐表格。
+- `-A -t` 用分隔符连接列并省略表头与行数；`--csv` 输出带表头的 CSV 行。
+- 只要表头、不要对齐时用 `-A`（不加 `-t`），输出 `id|kind` 表头行后接数据行，最后一行是 `(3 rows)`。
+- 中文列对齐受终端字符宽度影响，出现错位时改用 `-A` 或 CSV 输出。
+- 管道消费时用 `-A -t -F ','`；记录文档示例仍按默认表格格式，不要混用两种格式。
+
+## 7. 会话显示与 NULL
+
+展开显示、NULL 文本与计时都是会话级显示选项，不改变服务端返回的数据；在交互会话或脚本里用 `\x`、`\pset`、`\timing` 切换。
+
+`\x` 是开关，执行一次打开、再执行一次关闭；打开后每条记录以 `-[ RECORD N ]` 开头，字段逐行对齐：
+
+```sql
+\x
+SELECT id, kind, amount FROM public.events ORDER BY id;
+```
+
+```text
+Expanded display is on.
+-[ RECORD 1 ]--
+id     | 1
+kind   | login
+amount | 1.5
+-[ RECORD 2 ]--
+id     | 2
+kind   | logout
+amount | 2.5
+-[ RECORD 3 ]--
+id     | 3
+kind   | login
+amount | 3.5
+```
+
+`\pset null` 指定 NULL 的显示文本，默认是空串；设成 `NULL` 后可与空字符串区分：
+
+```sql
+\pset null NULL
+SELECT NULL::BIGINT AS a, 1 AS b;
+```
+
+```text
+Null display is "NULL".
+  a   | b
+------+---
+ NULL | 1
+(1 row)
+```
+
+`\timing` 打开后每条语句输出一行 `Time: <毫秒> ms`，值随执行时机变化，只在交互排查时使用，不要写入自动化断言：
+
+```sql
+\timing
+SELECT 1 AS a;
+```
+
+```text
+Timing is on.
+ a
+---
+ 1
+(1 row)
+
+Time: 0.470 ms
+```
+
+- `\x` 适合宽表或列很多的单行查看；脚本消费时仍用 `-A -t` 或 `--csv`。
+- 展开显示与 NULL 文本只影响 psql 的打印，不影响结果集与导出文件内容。
+- 设置只在当前会话生效；`-X` 不读 `~/.psqlrc` 时需要在脚本里显式设置。
+- `\x auto` 打开自动切换（宽记录才展开），实测提示为 `Expanded display is used automatically.`。
+
+## 8. 错误显示与 SQLSTATE
+
+错误默认显示完整消息；`-v VERBOSITY=sqlstate` 或 `\set VERBOSITY sqlstate` 只显示 SQLSTATE，便于脚本按码分支：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d analytics -v VERBOSITY=sqlstate -c "SELECT * FROM public.missing_table;"
+```
+
+```text
+ERROR:  42P01
+```
+
+三种 VERBOSITY 的实测差异：
+
+| 取值 | 错误输出 | 适用 |
+| --- | --- | --- |
+| `default` | `ERROR:  Catalog Error: Table with name missing_table does not exist!` 加 `LINE 1:` 定位与 `^` 指针 | 交互排查 |
+| `sqlstate` | `ERROR:  42P01` 一行 | 脚本分支、文档输出块 |
+| `verbose` | `ERROR:  42P01: Catalog Error: ...` 加 `LINE 1:` 定位 | 需要同时看码与消息时 |
+
+- `-v VERBOSITY=sqlstate` 让错误只显示 SQLSTATE；脚本里也可写 `\set VERBOSITY sqlstate`。
+- 错误消息文本随版本与上下文变化，默认消息里还有 `Did you mean "pg_catalog.hyleon_table"?` 这类提示；脚本分支只看 SQLSTATE，不匹配消息文本。
+- 错误消息可能带 `psql:<file>:` 定位前缀；文档只保留 `ERROR:  <SQLSTATE>`。
+- 脚本失败但退出码为 0，通常是没有加 `ON_ERROR_STOP=1`。
+- 退出码要同时检查：单条 `-c` 出错返回 1，脚本文件出错停止返回 3。
+- 事务失败后继续执行返回 `25P02`，先 `ROLLBACK` 再重试。
+
+## 9. 脚本模板
+
+常见的非交互脚本骨架：
+
+```bash
+export PGHOST=<host> PGPORT=5432 PGUSER=hyleon PGDATABASE=analytics
+psql -X -P pager=off -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -f init.sql
+psql -X -P pager=off -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -c "SELECT 1 AS connected;"
+```
+
+- 把连接参数放在环境变量或受管配置里，避免凭据进入命令行历史与脚本正文。
+- 初始化脚本用 `-f` 并显式开启 `ON_ERROR_STOP`；结果确认用 `-c` 捕获单行输出，便于自动化解析。
+- 需要导出一批数据到本机时用 `\copy (... TO 'file' WITH (FORMAT csv, HEADER true))`；要写到服务端路径时用服务端 `COPY ... TO`。
+- 初始化脚本按“建库、建表、写入、校验”分段，每段失败即停；长脚本加 `\echo` 标记阶段便于定位。
+
+下面是 `init.sql` 的最小内容，按段执行并核对结果：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  amount DOUBLE
+);
+INSERT INTO public.events VALUES (1, 'login', 1.5), (2, 'logout', 2.5), (3, 'login', 3.5);
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ n
+---
+ 3
+(1 row)
+```
+
+脚本里用 `\echo` 标记阶段，出错时 `ON_ERROR_STOP=1` 在该阶段停下并返回退出码 3；`VERBOSITY=sqlstate` 时错误行是 `psql:<file>:<行>: ERROR:  <SQLSTATE>`：
+
+```bash
+cat > /tmp/hyleon-example/psql-script.sql <<'EOF'
+\echo '--- step 1 ---'
+SELECT 1 AS a;
+\echo '--- step 2 ---'
+SELECT * FROM public.missing_table;
+\echo '--- step 3 ---'
+SELECT 2 AS b;
+EOF
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d analytics -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -f /tmp/hyleon-example/psql-script.sql
+```
+
+```text
+--- step 1 ---
+ a
+---
+ 1
+(1 row)
+
+--- step 2 ---
+ERROR:  42P01
+```
+
+- 脚本文件出错时错误行带 `psql:<file>:<行>:` 定位前缀，上面输出块按文档约定只保留 `ERROR:  <SQLSTATE>` 这一行。
+- 去掉 `ON_ERROR_STOP=1` 时脚本继续执行到 `--- step 3 ---` 且退出码为 0，失败不会被发现。
+- `\echo` 输出到标准输出，错误输出到标准错误；重定向时两者可能交错，先分离再按阶段合并。
+- 同样的脚本用标准输入送入（`psql ... < script.sql`）时，错误行不带文件定位前缀；`ON_ERROR_STOP=1` 时退出码同样是 3。
+
+## 10. 常用查看命令
+
+脚本里核对对象与会话状态时，优先用只读查询与 `SHOW`，不要解析 `\d` 的表格。下面三段输出由 psql 在 `analytics` 库捕获，列宽随数据变化：
+
+```sql
+USE analytics;
+\dt
+SHOW search_path;
+\df lower
+```
+
+```text
+SET
+        List of relations
+ Schema |  Name  | Type  | Owner
+--------+--------+-------+-------
+ public | events | table | hyleon
+ public | events | table | hyleon
+(2 rows)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+                       List of functions
+ Schema | Name  | Result data type | Argument data types | Type
+--------+-------+------------------+---------------------+------
+ main   | lower | varchar          | string VARCHAR      | func
+(1 row)
+```
+
+- `SHOW search_path` 返回当前 schema 搜索路径；`USE <db>` 切库后路径随库变化，先确认再按名查表。
+- `\dt` 只列当前库当前 schema 下的表；跨 schema 的对象用 `\dt *.*` 或直接查 `pg_relations`。
+- `\df <name>` 列出函数的 schema、结果类型与参数类型；内建函数位于 `main` schema，业务函数可用 `pg_proc` 查。
+- 需要机器可读结果时改用 `-A -t` 或 `--csv`，不要解析 `\d`、`\dt` 的对齐表格。
+- 元命令的输出格式随 psql 版本与列宽变化；判断对象状态时查 `pg_relations` 的 `state` 列。
+- 元命令的报错是客户端报错，不带 SQLSTATE，例如 `\zz` 打印 `invalid command \zz`、`\d public.missing` 打印 `Did not find any relation named "public.missing".`，退出码仍是 0。
+
+## 11. 调用方式与退出码
+
+同一段 SQL 用 `-c`、`-f` 与标准输入三种方式调用，输出格式一致；区别在于错误时是否停止与退出码：
+
+| 调用方式 | 遇到错误 | 退出码 | 适用 |
+| --- | --- | --- | --- |
+| `psql -c "<SQL>"` | 立即结束，打印错误 | 1 | 单条校验、结果确认 |
+| `psql -f <file>`（含 `ON_ERROR_STOP=1`） | 第一条错误即停 | 3 | 初始化、迁移、CI |
+| `psql -f <file>`（不含 `ON_ERROR_STOP`） | 继续执行后续语句 | 通常为 0 | 交互补数据，自动化禁用 |
+| `psql < <file>` | 同 `-f` | 同 `-f` | 管道拼接 |
+
+- `-c` 里的多条语句用分号分隔，按顺序执行并输出；出错后不再执行后续语句。
+- `-c` 遇到元命令（如 `\dt`）也能执行，但元命令与 SQL 不要拼在同一次 `-c` 里。
+- 自动化里对三种方式都显式传 `-v ON_ERROR_STOP=1`，再检查退出码与 `VERBOSITY=sqlstate` 的输出。
+- 退出码与输出分开判断：0 表示进程正常结束，不代表 SQL 全部成功；失败记录以 SQLSTATE 为准。
+
+下面用失败的语句 `SELECT * FROM public.missing_table` 对比三种调用方式的实际退出码：
+
+| 调用 | 实测退出码 | 后续语句 |
+| --- | --- | --- |
+| `psql -X -P pager=off -c "SELECT * FROM public.missing_table;"` | 1 | 同一次 `-c` 里的后续语句不执行 |
+| `psql -X -P pager=off -v ON_ERROR_STOP=1 -f script.sql` | 3 | 不执行 |
+| `psql -X -P pager=off -v ON_ERROR_STOP=1` 读标准输入 | 3 | 不执行 |
+| `psql -X -P pager=off -f script.sql`（无 `ON_ERROR_STOP`） | 0 | 继续执行 |
+
+同一段 `SELECT 1 AS a; SELECT 2 AS b;` 用 `-c` 与标准输入执行，输出都是两个结果表、各带 `(1 row)`；区别只在出错时的退出码与是否继续。
+
+## 12. 事务与 DDL
+
+显式事务包住 DML；事务里的失败会让后续语句返回 `25P02`，`ROLLBACK` 后恢复。下面在 `analytics` 库用 `VERBOSITY=sqlstate` 捕获：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d analytics -v VERBOSITY=sqlstate <<'SQL'
+BEGIN;
+SELECT 1 AS a;
+SELECT * FROM public.missing_table;
+SELECT 2 AS b;
+ROLLBACK;
+SQL
+```
+
+```text
+BEGIN
+ a
+---
+ 1
+(1 row)
+
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+```
+
+- 脚本中显式事务包住 DML 与表 DDL；数据库级 DDL 放到自动提交执行。
+- 数据库级 DDL 与维护语句在显式事务内返回 `0A000`；不要用事务包住建库、删库、恢复或维护语句。
+- 失败事务继续发送语句返回 `25P02`；模板里在错误处理分支执行 `ROLLBACK`。
+- 并发冲突返回 `40001`，整体重试事务并重新读取状态。
+- 维护语句必须在自动提交下执行；索引维护模式在事务内可执行但立即生效、不随事务回滚。
+- `ROLLBACK` 之后事务内的写入回滚；下面在事务内写入一行、查一次行数、回滚后再查一次：
+
+```sql
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (4, 'login', 4.5);
+SELECT count(*) AS n FROM public.events;
+ROLLBACK;
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ n
+---
+ 3
+(1 row)
+
+ROLLBACK
+ n
+---
+ 3
+(1 row)
+```
+
+事务内 `INSERT` 的 `Count` 表计 1 行、`INSERT 0 1`；同事务里的 `SELECT count(*)` 仍看到已提交的 3 行，因为该语句执行前写入尚未在查询快照里可见；`ROLLBACK` 后再查仍是 3 行——先确认当前事务是否已提交，再判断写入可见性。
+
+## 13. 数据导入导出
+
+- 客户端本地文件用 `\copy` 或 `COPY ... FROM STDIN`；服务端路径用 `COPY ... FROM '<path>'`。
+- 导出查询结果到本机用 `\copy (SELECT ...) TO 'file' WITH (FORMAT csv, HEADER true)`。
+- 大结果不要抓进 psql 输出；用服务端 `COPY ... TO` 或加 `LIMIT`、聚合。
+- 导入按批次提交，失败只重试失败批次，并核对行数。
+- CSV 选项与表头、分隔符匹配，导入前后核对行数。
+
+客户端侧的 `\copy` 导出返回 `COPY <n>`，文件写到本机路径；导回后用查询核对行数（在 `analytics` 库执行，输出由 psql 捕获）：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d analytics -c "\copy (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-export.csv' WITH (FORMAT csv, HEADER true)"
+cat /tmp/hyleon-example/events-export.csv
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d analytics -c "DROP TABLE IF EXISTS public.events_import;" -c "CREATE OR REPLACE TABLE public.events_import (id BIGINT, kind VARCHAR);" -c "\copy public.events_import FROM '/tmp/hyleon-example/events-export.csv' WITH (FORMAT csv, HEADER true)" -c "SELECT count(*) AS n FROM public.events_import;"
+```
+
+```text
+COPY 3
+id,kind
+1,login
+2,logout
+3,login
+DROP TABLE
+CREATE TABLE
+COPY 3
+ n
+---
+ 3
+(1 row)
+```
+
+服务端路径的 `COPY ... TO` 与客户端 `\copy` 的区别是计数形态：服务端 `COPY ... TO '<path>'` 返回 `Count` 结果集，客户端 `\copy ... TO` 返回 `COPY <n>` 标签：
+
+```sql
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-export-2.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+ Count
+-------
+     3
+(1 row)
+```
+
+- CSV 文件带表头时导入也写 `HEADER true`，否则表头会当数据行；选项不匹配会解析失败或写错行。
+- `COPY <n>` 与 `Count` 的计数是传输行数，不含表头；导入后用 `SELECT count(*)` 或聚合核对总量。
+- 服务端路径的 `COPY ... TO` 计数与 `COPY <n>` 相同，输出形态不同：服务端给 `Count` 结果集，客户端给标签；客户端 `\copy` 的路径在本机，服务端 `COPY` 的路径在服务端。
+
+## 14. 常见任务
+
+| 任务 | 建议命令 |
+| --- | --- |
+| 执行初始化脚本 | `psql -X -P pager=off -v ON_ERROR_STOP=1 -f init.sql` |
+| 执行单条查询并退出 | `psql -X -P pager=off -c "SELECT 1 AS connected;"` |
+| 只输出 SQLSTATE | `psql -X -P pager=off -v VERBOSITY=sqlstate -c "<SQL>"` |
+| 批量导出为 CSV | `\copy (SELECT ...) TO 'file' WITH (FORMAT csv, HEADER true)` |
+| 检查对象状态 | `SELECT object_name, state FROM pg_catalog.pg_relations;` |
+| 管道取带表头的数据 | `psql -X -P pager=off -A -F ',' -c "<SQL>"` |
+
+## 15. 自动化检查清单
+
+| 检查项 | 做法 | 原因 |
+| --- | --- | --- |
+| 跳过本机配置 | 加 `-X` | 避免 `.psqlrc` 漂移输出与行为 |
+| 关闭分页 | 加 `-P pager=off` | 防止分页卡住脚本 |
+| 错误即停 | 加 `-v ON_ERROR_STOP=1` | 避免失败后继续执行 |
+| 错误只留 SQLSTATE | 加 `-v VERBOSITY=sqlstate` | 按 SQLSTATE 分支与记录 |
+| 退出码检查 | 同时检查进程退出码与输出 | 区分 `-c` 与脚本错误停止 |
+| 对象准备 | 用 `CREATE ... IF NOT EXISTS` 或显式检查 | 保证脚本可重复运行 |
+| 清理 | 脚本结束清理临时对象或显式保留 | 避免污染下一轮 |
+| 批量导出 | 用服务端 `COPY ... TO` | 不要把全量结果抓进 psql 输出 |
+| 大结果 | 加 `LIMIT` 或聚合 | 输出可控且确定 |
+| 敏感信息 | 不在命令行历史、脚本与日志出现凭据 | 使用环境变量或受管配置 |
+| 验证 | 跑构建输出检查与 `git diff --check` | 输出格式与链接通过 |
+
+## 16. 常见问题
+
+| 问题 | 处理 |
+| --- | --- |
+| 连不上或认证失败 | 核对 host/port/user/dbname、部署认证方式与网络；密码错误 `28P01`、账号不存在 `28000` |
+| 只读库写不进去 | 返回 `25006`；改连可写 catalog 或主实例 |
+| 找不到表 | 先看 `search_path` 与 `current_database()`，再查 `pg_relations` 状态 |
+| 脚本失败但退出码为 0 | 未加 `ON_ERROR_STOP=1`；显式开启并检查退出码 |
+| 输出与本机不同 | 固定 `-X -P pager=off`；列宽由数据与服务端版本决定 |
+| 错误消息里带定位前缀 | 脚本文件错误可能带 `psql:<file>: ERROR:`；文档只保留 `ERROR:  <SQLSTATE>` |
+| 元命令报错 | 检查反斜杠与参数；元命令不需要分号，也不能和 SQL 拼在同一请求 |
+| 想查已删除对象 | `SHOW` 默认不列；查 `pg_relations` 的 `state` |
+| `\d` 看不到索引 | `\d` 的 `Indexes:` 段只列索引名、访问方法与列；索引明细用 `SHOW INDEXES` 或 `pg_indexes` 查 |
+| 事务里语句全报 `25P02` | 事务已因前一条错误中止；先 `ROLLBACK` 再重试 |
+
+## 17. 相关
+
+- [客户端接入](/tutorial/client-integration/)
+- [psql 客户端指南](/clients/psql/)
+- [psql 元命令参考](/clients/psql-meta-commands/)
+- [连接与 psql](/clients/connecting-and-psql/)
+- [常见错误排查](/tutorial/errors/)
+- [导入与导出](/tutorial/import-and-export/)
+- [结果输出格式](/appendixes/output-format/)
+- [快速开始](/tutorial/)

@@ -1,0 +1,50 @@
+#[macro_use]
+pub mod guard;
+
+mod arrow_export;
+mod cache_config;
+mod dataset;
+mod dir_namespace;
+mod exec;
+#[cfg(test)]
+mod failure_paths;
+mod index;
+mod index_lifecycle;
+mod index_metadata;
+mod knn;
+mod knn_scan;
+mod mem_wal;
+mod mem_wal_dml;
+mod mem_wal_read;
+mod mem_wal_registry;
+mod mem_wal_replay;
+mod mem_wal_replay_cache;
+mod mem_wal_search;
+mod mem_wal_sharding;
+mod mem_wal_txn;
+mod mem_wal_visibility;
+mod merge;
+mod metadata_export;
+mod namespace;
+mod object_store;
+mod optimize;
+mod optimize_fragments;
+mod out;
+pub mod outcome;
+mod projection;
+mod query_table;
+mod scan;
+mod schema_evolution;
+mod search;
+mod session;
+mod stream;
+mod take;
+#[cfg(test)]
+pub mod test_support;
+mod types;
+mod update;
+mod util;
+mod vacuum;
+mod vector;
+mod write;
+mod write_pipeline;

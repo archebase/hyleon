@@ -1,0 +1,946 @@
+---
+title: 幂等写入与合并：ON CONFLICT 与 MERGE INTO
+description: 快速开始：用 INSERT ... ON CONFLICT 做 upsert、用 MERGE INTO 做整表合并，覆盖冲突列、EXCLUDED、DO NOTHING、分支顺序、删除、RETURNING、严格唯一模式、事务回滚与实测错误分支。
+sidebar:
+  order: 63
+---
+
+## 本章范围
+
+完成[修改数据](/tutorial/updates/)与[建表、写入与查询](/tutorial/tables-and-queries/)后，用本页练习两类幂等写入：`INSERT ... ON CONFLICT (id) DO UPDATE` 在键已存在时更新、不存在时插入；`MERGE INTO` 按 `ON` 条件把源集合与目标表匹配，命中走 `WHEN MATCHED`、未命中走 `WHEN NOT MATCHED`。本页只走最短路径：建一张带主键的目标表与一张暂存表，先用普通 `INSERT` 看主键只记录不强制，再用 `ON CONFLICT` 做 upsert，接着用 `MERGE INTO` 完成更新、插入、删除整表合并，再看分支顺序、`RETURNING`、事务回滚与错误 SQLSTATE，最后清理对象。完整规则、写入语句一览与事务边界见[数据修改完整指南](/sql-language/guides/data-modification/)与[约束完整指南](/sql-language/guides/constraints/)，`MERGE INTO` 的源侧匹配（`WHEN NOT MATCHED BY SOURCE` / `BY TARGET`）与分支动作矩阵见 [MERGE INTO 的分支与源侧匹配实测](/sql-language/guides/merge-source-matching/)，语句语法见 [INSERT](/sql-language/dml/insert/) 与 [MERGE INTO](/sql-language/dml/merge-into/)。本页示例在验证实例上执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 1. 准备示例库与两张表
+
+先清掉同名库再建 `analytics`（位置固定写 `/tmp/hyleon-example/analytics`），再建两张表：目标表 `public.events` 声明主键 `id`，暂存表 `public.stage` 也声明主键 `id`；两张表各写入一批行，`events` 是当前快照，`stage` 是待合并的增量。声明主键的建表语句会打印 `NOTICE:  01000`（主键只记录、不强制，理由见第 2 节）：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.stage;
+PURGE TABLE IF EXISTS public.stage;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+CREATE TABLE public.stage (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+INSERT INTO public.events VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);
+INSERT INTO public.stage VALUES (1, 'alpha-updated', 12), (2, 'beta-updated', 22), (4, 'delta', 40);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+SELECT id, label, quantity FROM public.stage ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label | quantity
+----+-------+----------
+  1 | alpha |       10
+  2 | beta  |       20
+  3 | gamma |       30
+(3 rows)
+
+ id |     label     | quantity
+----+---------------+----------
+  1 | alpha-updated |       12
+  2 | beta-updated  |       22
+  4 | delta         |       40
+(3 rows)
+```
+
+- `CREATE DATABASE ... LOCATION`、`DROP DATABASE` 与 `PURGE DATABASE` 都返回 `ok` 结果集，按实测照录；`DROP TABLE`、`INSERT` 按实测返回命令标签或 `Count` 表。
+- 两张表都声明了主键，所以 `CREATE TABLE` 各打印一条 `NOTICE:  01000`：主键被记录但不强制唯一，写唯一性要靠冲突处理或严格唯一模式。
+- `stage` 有 `id = 1`、`2`（键在 `events` 里已存在）与 `id = 4`（键在 `events` 里不存在），后文的合并示例都用这张表。
+
+## 2. 普通 INSERT 与重复键：主键只记录不强制
+
+带主键的表上执行普通 `INSERT`，重复的键不会报错，而是按主键覆盖整行——没写出来的列会被写成 NULL。下面对 `id = 1` 写整行、对 `id = 2` 只写 `id` 与 `label` 两列，看 `quantity` 的变化：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (1, 'alpha-plain', 99);
+INSERT INTO public.events (id, label) VALUES (2, 'beta-only');
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |    label    | quantity
+----+-------------+----------
+  1 | alpha-plain |       99
+  2 | beta-only   |
+  3 | gamma       |       30
+(3 rows)
+```
+
+- 两次 `INSERT` 都返回 `Count` 表与 `INSERT 0 1` 标签；`id = 1` 的 `quantity` 从 10 变成 99，`id = 2` 的 `quantity` 从 20 变成 NULL，`id = 3` 不变。
+- 普通 `INSERT` 的覆盖是“整行替换”：没给值的列写 NULL；想只更新给定的列、保留其余列，用下一节的 `ON CONFLICT ... DO UPDATE`。
+- 表行数没变（仍是 3 行）：主键上不会出现重复行；主键不存在的普通 `INSERT` 就是新增一行。
+
+## 3. ON CONFLICT DO UPDATE：命中则更新、未命中则插入
+
+重建 `public.events` 并写入三行，再用 `INSERT ... ON CONFLICT (id) DO UPDATE` 写一条已存在的键（`id = 2`）与一条不存在的键（`id = 4`）。命中时按 `SET` 更新，未命中时按 `VALUES` 插入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+INSERT INTO public.events VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);
+INSERT INTO public.events VALUES (2, 'beta-2', 25) ON CONFLICT (id) DO UPDATE SET label = excluded.label, quantity = excluded.quantity;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (4, 'delta', 40) ON CONFLICT (id) DO UPDATE SET label = excluded.label, quantity = excluded.quantity;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | label  | quantity
+----+--------+----------
+  1 | alpha  |       10
+  2 | beta-2 |       25
+  3 | gamma  |       30
+(3 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | label  | quantity
+----+--------+----------
+  1 | alpha  |       10
+  2 | beta-2 |       25
+  3 | gamma  |       30
+  4 | delta  |       40
+(4 rows)
+```
+
+- 两次都返回 `Count` 表（`1`）与标签 `INSERT`（不带行数）；`ON CONFLICT` 不返回 `INSERT 0 1` 这种命令标签。
+- 第一次 `id = 2` 命中已有行，更新成 `beta-2`、`quantity = 25`；第二次 `id = 4` 没有命中，插入新行。
+- `excluded` 指向本次试图插入的行：`excluded.label`、`excluded.quantity` 就是 `VALUES` 里给的值。
+- `ON CONFLICT (id)` 的 `id` 是冲突列，必须写在括号里，并与 `DO UPDATE` / `DO NOTHING` 一起出现；省略冲突列返回 `42804`（见错误分支）。
+
+## 4. 更新表达式：EXCLUDED 与原表列
+
+`DO UPDATE SET` 右侧可以引用原表的列与 `excluded` 列。下面先给 `id = 2` 累加数量（`events.quantity + excluded.quantity`），再只改 `id = 4` 的 `label`（不写 `quantity`，该列保持原值）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (2, 'beta', 5) ON CONFLICT (id) DO UPDATE SET quantity = events.quantity + excluded.quantity;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (4, 'delta-2', 99) ON CONFLICT (id) DO UPDATE SET label = excluded.label;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | label  | quantity
+----+--------+----------
+  1 | alpha  |       10
+  2 | beta-2 |       30
+  3 | gamma  |       30
+  4 | delta  |       40
+(4 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id |  label  | quantity
+----+---------+----------
+  1 | alpha   |       10
+  2 | beta-2  |       30
+  3 | gamma   |       30
+  4 | delta-2 |       40
+(4 rows)
+```
+
+- `quantity = events.quantity + excluded.quantity` 命中时把旧值 25 加上本次给的值 5，得到 30；原表列要带表名限定，否则列名在两张表里同名会报 `42702`。
+- 只写 `label = excluded.label` 时，未出现在 `SET` 里的 `quantity` 保持不变（仍是 40）；这与第 2 节普通 `INSERT` 整行覆盖不同。
+- 未命中（插入）时，`SET` 里的表达式不参与：插入的就是 `VALUES` 里的行值。
+
+## 5. DO NOTHING：命中时跳过
+
+`ON CONFLICT (id) DO NOTHING` 在键已存在时跳过该行，不报错、不改原行，返回 `Count` 为 0 与标签 `INSERT`；键不存在时照常插入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (1, 'skip-me', 0) ON CONFLICT (id) DO NOTHING;
+SELECT id, label, quantity FROM public.events WHERE id = 1;
+INSERT INTO public.events VALUES (5, 'epsilon', 50) ON CONFLICT (id) DO NOTHING;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | label | quantity
+----+-------+----------
+  1 | alpha |       10
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id |  label  | quantity
+----+---------+----------
+  1 | alpha   |       10
+  2 | beta-2  |       30
+  3 | gamma   |       30
+  4 | delta-2 |       40
+  5 | epsilon |       50
+(5 rows)
+```
+
+- 命中 `id = 1` 时 `Count` 为 0，原行 `alpha`、`quantity = 10` 不变；`id = 5` 不存在，插入一行，返回 `Count` 为 1。
+- 需要“不存在才写、存在不动”的幂等插入时用 `DO NOTHING`；需要“存在则更新”时用 `DO UPDATE`。两种都返回 `INSERT` 标签，不是 `INSERT 0 N`。
+
+## 6. 用 INSERT ... SELECT 做批量 upsert
+
+`INSERT ... SELECT ... ON CONFLICT` 把查询结果当数据源批量写入：`stage` 有三行（`id = 1`、`2` 命中，`id = 4` 新增），一条语句完成更新与插入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events (id, label, quantity)
+SELECT id, label, quantity FROM public.stage
+ON CONFLICT (id) DO UPDATE SET label = excluded.label, quantity = excluded.quantity;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+INSERT
+ id |     label     | quantity
+----+---------------+----------
+  1 | alpha-updated |       12
+  2 | beta-updated  |       22
+  3 | gamma         |       30
+  4 | delta         |       40
+  5 | epsilon       |       50
+(5 rows)
+```
+
+- `SELECT` 读到的 `stage` 三行里，`id = 1`、`2` 命中并更新，`id = 4` 插入；`Count` 为 3，标签仍是 `INSERT`。
+- 未在 `SELECT` 里给值的列（这里给了三列）保持原值；要保留旧值就只在 `SET` 里写需要更新的列。
+
+## 7. 匹配列不要求主键或唯一约束
+
+`ON CONFLICT (列)` 的匹配按 `MERGE` 语义执行：列上不要求声明主键或唯一约束，所有与源行相等的目标行都会被更新。下面的 `public.tags` 没有主键，两行 `red` 都会被 `red` 的更新命中：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.tags;
+PURGE TABLE IF EXISTS public.tags;
+CREATE TABLE public.tags (name VARCHAR, hits INTEGER);
+INSERT INTO public.tags VALUES ('red', 1), ('red', 2), ('blue', 3);
+INSERT INTO public.tags VALUES ('red', 10) ON CONFLICT (name) DO UPDATE SET hits = tags.hits + excluded.hits;
+SELECT name, hits FROM public.tags ORDER BY name, hits;
+INSERT INTO public.tags VALUES ('blue', 1) ON CONFLICT (name) DO UPDATE SET hits = tags.hits + excluded.hits;
+SELECT name, hits FROM public.tags ORDER BY name, hits;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     2
+(1 row)
+
+INSERT
+ name | hits
+------+------
+ blue |    3
+ red  |   11
+ red  |   12
+(3 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ name | hits
+------+------
+ blue |    4
+ red  |   11
+ red  |   12
+(3 rows)
+```
+
+- `public.tags` 没有主键也没有唯一约束；`ON CONFLICT (name) DO UPDATE` 把 `name = 'red'` 的两行都更新成 `1 + 10 = 11` 与 `2 + 10 = 12`，`Count` 为 2。
+- `hits = tags.hits + excluded.hits` 要带表名限定；写成 `hits = hits + excluded.hits` 返回 `42702`（列名有歧义），见错误分支。
+- 语义上 `ON CONFLICT` 被改写成 `MERGE`：匹配是逐行的，不是唯一索引查找；需要唯一语义时把冲突列与主键写一致。
+
+## 8. 严格唯一模式 hyleon_strict_unique
+
+`hyleon_strict_unique = true` 时，没有冲突处理的普通 `INSERT` 遇到主键表就直接拒绝（`0A000`）；带 `ON CONFLICT` 的 upsert 不受影响。下面在严格模式下先跑普通 `INSERT`（预期失败），再跑 `ON CONFLICT DO UPDATE`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_strict_unique = true;
+SHOW hyleon_strict_unique;
+-- ERROR: 0A000
+INSERT INTO public.events VALUES (1, 'alpha', 10);
+INSERT INTO public.events VALUES (1, 'alpha-strict', 11) ON CONFLICT (id) DO UPDATE SET label = excluded.label, quantity = excluded.quantity;
+SELECT id, label, quantity FROM public.events WHERE id = 1;
+RESET hyleon_strict_unique;
+SHOW hyleon_strict_unique;
+```
+
+```text
+SET
+SET
+ hyleon_strict_unique
+---------------------
+ t
+(1 row)
+
+ERROR:  0A000
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id |    label     | quantity
+----+--------------+----------
+  1 | alpha-strict |       11
+(1 row)
+
+RESET
+ hyleon_strict_unique
+---------------------
+ f
+(1 row)
+```
+
+- 严格模式下 `INSERT INTO public.events VALUES (1, ...)` 没有声明冲突处理，返回 `0A000`；`ON CONFLICT (id) DO UPDATE` 正常执行，把 `id = 1` 更新成 `alpha-strict`、`quantity = 11`。
+- `SHOW hyleon_strict_unique` 返回 `t` / `f` 两态；`SET` 只影响当前会话，`RESET` 回到会话默认值（这里是 `f`）。
+- 严格唯一模式的作用是“拒绝没有声明冲突处理的插入”，不是“保证表里没有重复键”；要保证唯一性还要靠主键、冲突列或应用层校验。
+
+## 9. MERGE INTO：用暂存表整表合并
+
+重建 `public.events` 并写入三行，然后用 `MERGE INTO ... USING public.stage` 做一次整表合并：`ON t.id = s.id` 命中走 `WHEN MATCHED THEN UPDATE`，未命中走 `WHEN NOT MATCHED THEN INSERT`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+INSERT INTO public.events VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);
+MERGE INTO public.events AS t
+USING public.stage AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT (id, label, quantity) VALUES (s.id, s.label, s.quantity);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     3
+(1 row)
+
+ id |     label     | quantity
+----+---------------+----------
+  1 | alpha-updated |       12
+  2 | beta-updated  |       22
+  3 | gamma         |       30
+  4 | delta         |       40
+(4 rows)
+```
+
+- `stage` 的 `id = 1`、`2` 命中并更新成 `alpha-updated`、`beta-updated`；`id = 4` 未命中，插入 `delta`；`events` 原有的 `id = 3` 没有出现在源集合里，保持不动。
+- `MERGE INTO` 只返回 `Count` 表（3），不打印命令标签；分支里的 `s.<列>` 是源行，`t.<列>` 是目标表的现有行。
+- `WHEN NOT MATCHED THEN INSERT` 的列清单与 `VALUES` 要显式列出，并按源集合的列名取值。
+
+## 10. 分支顺序与 AND 条件
+
+`WHEN MATCHED` 分支按书写顺序求值，先命中的分支生效；可以用 `AND <条件>` 让分支只在条件成立时执行。下面把 `delta > 30` 的匹配行累加到 `quantity`，其余匹配行改 `label`，未匹配行插入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (1, 5), (2, 50), (9, 60)) AS s(id, delta)
+ON t.id = s.id
+WHEN MATCHED AND s.delta > 30 THEN UPDATE SET quantity = t.quantity + s.delta
+WHEN MATCHED THEN UPDATE SET label = 'small'
+WHEN NOT MATCHED THEN INSERT (id, label, quantity) VALUES (s.id, 'new', s.delta);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ id |    label     | quantity
+----+--------------+----------
+  1 | small        |       12
+  2 | beta-updated |       72
+  3 | gamma        |       30
+  4 | delta        |       40
+  9 | new          |       60
+(5 rows)
+```
+
+- 源集合 `(VALUES (1, 5), (2, 50), (9, 60))` 里，`id = 2` 命中带 `AND s.delta > 30` 的分支，`quantity = 20 + 50 = 70`；`id = 1` 的 `delta` 是 5，落到下一个 `WHEN MATCHED` 分支，`label` 改成 `small`；`id = 9` 未命中，插入 `new`。
+- 分支顺序决定命中哪一个；把无条件分支写在前面会吞掉后面的条件分支。要“匹配且满足条件才更新、否则不动”，把条件写在第一个分支里并只保留一个分支。
+- `quantity = t.quantity + s.delta` 里 `t.` 限定目标表的现有行，`s.` 限定源行；`UPDATE` 里不写 `t.label =` 这种带表名限定的赋值（返回 `42601`，见错误分支）。
+
+## 11. 匹配行删除与 RETURNING
+
+`WHEN MATCHED THEN DELETE` 在命中时删除目标行；`RETURNING` 返回被删除或被更新的行。下面先删 `id = 3` 并返回被删的行，再只删除 `quantity > 30` 的 `id = 2`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (3)) AS s(id)
+ON t.id = s.id
+WHEN MATCHED THEN DELETE
+RETURNING t.id, t.label;
+MERGE INTO public.events AS t
+USING (VALUES (2)) AS s(id)
+ON t.id = s.id
+WHEN MATCHED AND t.quantity > 30 THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id | label
+----+-------
+  3 | gamma
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ id | label | quantity
+----+-------+----------
+  1 | small |       12
+  4 | delta |       40
+  9 | new   |       60
+(3 rows)
+```
+
+- `RETURNING t.id, t.label` 返回被删除的 `id = 3` 一行；这条语句只有一行命中，结果确定。
+- 带 `AND t.quantity > 30` 的删除分支命中 `id = 2`（`quantity = 70`），`id = 1` 的 `quantity = 12` 不满足条件，不被删除；表里剩 `id = 1`、`4`、`9`。
+- 不写 `WHERE` 的 `WHEN MATCHED THEN DELETE` 会删掉所有匹配行；删除前先用同样的 `ON` 条件查一遍受影响行。
+- 多条命中行的 `RETURNING` 顺序不保证；要确定顺序时在应用层排序，或为单行场景另写查询。
+
+## 12. DO NOTHING：匹配时不改、未匹配时不做
+
+`WHEN MATCHED THEN DO NOTHING` 与 `WHEN NOT MATCHED THEN DO NOTHING` 都是显式的“不做”：前者跳过匹配行，后者不给未匹配行插入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (1, 'ignored')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN DO NOTHING;
+SELECT id, label FROM public.events WHERE id = 1;
+MERGE INTO public.events AS t
+USING (VALUES (77, 'nobody')) AS s(id, label)
+ON t.id = s.id
+WHEN NOT MATCHED THEN DO NOTHING;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     0
+(1 row)
+
+ id | label
+----+-------
+  1 | small
+(1 row)
+
+ Count
+-------
+     0
+(1 row)
+
+ rows
+------
+    3
+(1 row)
+```
+
+- `id = 1` 命中 `WHEN MATCHED THEN DO NOTHING`，`Count` 为 0，`label` 仍是 `small`；`id = 77` 未命中 `WHEN NOT MATCHED THEN DO NOTHING`，`Count` 为 0，表行数仍是 3。
+- 只有 `WHEN MATCHED THEN DO NOTHING` 时，未匹配行默认不插入；要同时处理两侧就把两个分支都写出来。
+
+## 13. MERGE 的源：查询结果与重复源行
+
+`USING` 后面可以是 `VALUES`、子查询、CTE 或已存在的表。下面用子查询与一个从 `events` 算出来的源合并，再演示同一源集合里重复的匹配键：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- source from a query over an existing table
+MERGE INTO public.events AS t
+USING (SELECT id, 'tag-' || label AS label FROM public.events WHERE id = 4) AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label;
+SELECT id, label FROM public.events WHERE id = 4;
+-- source from a VALUES list with a computed column
+MERGE INTO public.events AS t
+USING (SELECT 9 AS id, 'nine-' || 'merged' AS label) AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label;
+SELECT id, label FROM public.events WHERE id = 9;
+-- source duplicate keys: last source row wins
+MERGE INTO public.events AS t
+USING (VALUES (1, 'first'), (1, 'last')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label;
+SELECT id, label FROM public.events WHERE id = 1;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ id |   label
+----+-----------
+  4 | tag-delta
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ id |    label
+----+-------------
+  9 | nine-merged
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+ id | label
+----+-------
+  1 | last
+(1 row)
+```
+
+- 源集合是子查询 `(SELECT ...) AS s` 时，`s` 上要给出结果列，`ON` 与 `SET` 按列名取；`'tag-' || label` 这类表达式在源里先算好。
+- 重复源行的 `Count` 是 2（两行都参与了匹配），但同一目标行只保留最后一次的源值——`id = 1` 的 `label` 最终是 `last`；要让结果确定，源集合里每个匹配键只保留一行。
+- 一条 `MERGE` 内的匹配基于语句开始时的快照，看不到这条语句自己刚插入的行。
+
+## 14. 事务边界：回滚 upsert 与 MERGE
+
+upsert 与 `MERGE` 都在自动提交下生效；放进显式事务后可以整体 `ROLLBACK`。下面在 `BEGIN` 里做 upsert 与 `MERGE ... DELETE`，事务内看到改动，`ROLLBACK` 后恢复原值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (1, 'rolled-back', 999) ON CONFLICT (id) DO UPDATE SET label = excluded.label;
+SELECT id, label, quantity FROM public.events WHERE id = 1;
+ROLLBACK;
+SELECT id, label, quantity FROM public.events WHERE id = 1;
+BEGIN;
+MERGE INTO public.events AS t
+USING (VALUES (9)) AS s(id)
+ON t.id = s.id
+WHEN MATCHED THEN DELETE;
+SELECT count(*) AS rows FROM public.events WHERE id = 9;
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events WHERE id = 9;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id |    label    | quantity
+----+-------------+----------
+  1 | rolled-back |       12
+(1 row)
+
+ROLLBACK
+ id | label | quantity
+----+-------+----------
+  1 | last  |       12
+(1 row)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+ rows
+------
+    0
+(1 row)
+
+ROLLBACK
+ rows
+------
+    1
+(1 row)
+```
+
+- 事务里的 `ON CONFLICT DO UPDATE` 返回 `Count 1` 与 `INSERT` 标签，查询看到 `rolled-back`；`ROLLBACK` 后 `id = 1` 回到 `last`、`quantity = 12`。
+- 事务里的 `MERGE ... WHEN MATCHED THEN DELETE` 把 `id = 9` 删掉（`rows = 0`）；`ROLLBACK` 后 `id = 9` 又回来（`rows = 1`）。
+- 写入失败的事务里继续执行会返回 `25P02`，要先 `ROLLBACK`；批量 upsert 按批提交，避免长事务。
+
+## 15. 错误分支
+
+### 15.1 ON CONFLICT 的错误
+
+下面把 `ON CONFLICT` 的常见写法错误放在一块，只看 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT DO NOTHING;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT (missing) DO UPDATE SET label = excluded.label;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT (id) DO UPDATE SET nope = excluded.label;
+-- ERROR: 42601
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT (id) DO UPDATE;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT (id) DO UPDATE SET label = excluded.label RETURNING id;
+-- ERROR: 0A000
+INSERT INTO public.events VALUES (50, 'x', 1) RETURNING id;
+-- ERROR: 42P01
+INSERT INTO public.missing VALUES (1) ON CONFLICT (id) DO NOTHING;
+-- ERROR: 42702
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT (id) DO UPDATE SET label = label || excluded.label;
+-- ERROR: 42702
+INSERT INTO public.tags VALUES ('red', 1) ON CONFLICT (name) DO UPDATE SET hits = hits + excluded.hits;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42601
+ERROR:  42804
+ERROR:  0A000
+ERROR:  42P01
+ERROR:  42702
+ERROR:  42702
+```
+
+| 语句 | SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- | --- |
+| `ON CONFLICT DO NOTHING`（省略冲突列） | `42804` | 没有写冲突列。 | 写成 `ON CONFLICT (id) DO NOTHING`。 |
+| `ON CONFLICT (missing)` | `42804` | 冲突列在目标表里不存在。 | 冲突列写目标表的列名。 |
+| `DO UPDATE SET nope = ...` | `42804` | `SET` 里的列在目标表里不存在。 | 写目标表已有的列。 |
+| `DO UPDATE` 后没有 `SET` | `42601` | 缺少 `SET` 子句。 | 写 `DO UPDATE SET ...`，或改用 `DO NOTHING`。 |
+| `ON CONFLICT ... RETURNING` | `42804` | `ON CONFLICT` 分支被改写成 `MERGE`，不支持 `RETURNING`。 | 需要返回行时用 `MERGE ... RETURNING`。 |
+| 普通 `INSERT ... RETURNING` | `0A000` | 当前版本 `INSERT` 不支持 `RETURNING`。 | 插入后再 `SELECT`。 |
+| 目标表不存在 | `42P01` | 表名在当前 schema 下不存在。 | 先建表或 `USE` 到正确的 catalog。 |
+| `label = label \|\| excluded.label` | `42702` | 原表列与 `excluded` 同名未限定。 | 写 `events.label = events.label \|\| excluded.label`。 |
+| `hits = hits + excluded.hits` | `42702` | `SET` 右侧的原表列未限定。 | 写 `tags.hits + excluded.hits`。 |
+
+- 错误之后同一块里的下一条语句照常执行，`psql` 默认不因报错中止脚本。
+- 上表只固定 SQLSTATE 与触发条件；错误消息原文随版本变化，脚本按 SQLSTATE 分支。
+- 写成 `ON CONFLICT` 的语句经过 `MERGE` 改写，部分错误（如找不到列）以 `42804` 返回而不是 `42703`；按 SQLSTATE 分支时按上表处理。
+
+### 15.2 MERGE INTO 的错误
+
+`MERGE` 的常见错误：没有 `WHEN` 分支、`NOT MATCHED` 配了 `UPDATE`、目标表不存在、`SET` 左侧写成带表名的列：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id WHEN NOT MATCHED THEN UPDATE SET label = 'x';
+-- ERROR: 42P01
+MERGE INTO public.missing_tbl AS t USING (VALUES (1)) AS s(id) ON t.id = s.id WHEN MATCHED THEN DELETE;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1, 'x')) AS s(id, label) ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.label = s.label;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42P01
+ERROR:  42601
+```
+
+| 语句 | SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- | --- |
+| `MERGE` 只有 `ON`，没有 `WHEN` | `42601` | `MERGE` 至少要有一个 `WHEN` 分支。 | 补 `WHEN MATCHED` 或 `WHEN NOT MATCHED`。 |
+| `WHEN NOT MATCHED THEN UPDATE` | `42601` | 未匹配行在目标表里没有行可更新。 | `WHEN NOT MATCHED` 只配 `INSERT` 或 `DO NOTHING`。 |
+| 目标表不存在 | `42P01` | 目标表名解析不到。 | 先建表或改表名。 |
+| `SET t.label = s.label` | `42601` | `SET` 左侧的列带表名限定。 | 写 `SET label = s.label`，右侧用 `t.` / `s.` 限定。 |
+
+### 15.3 严格唯一模式的错误
+
+严格唯一模式打开时，不带冲突处理的普通 `INSERT` 被拒绝；`ON CONFLICT` 正常执行。最后一行是 `INSERT` 的列数不匹配（`Binder` 错误，`42804`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_strict_unique = true;
+-- ERROR: 0A000
+INSERT INTO public.events VALUES (1, 'strict-dup', 1);
+RESET hyleon_strict_unique;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (1, 'x');
+```
+
+```text
+SET
+SET
+ERROR:  0A000
+RESET
+ERROR:  42804
+```
+
+- 严格模式下普通 `INSERT` 返回 `0A000`，提示声明 `ON CONFLICT` 或 `SET hyleon_strict_unique = false`；`RESET hyleon_strict_unique` 关闭严格模式后，`INSERT` 的列数少于表列数返回 `42804`。
+- 严格唯一模式是会话级设置，`SET` 与 `RESET` 都在当前连接里生效；写完记得恢复默认值。
+
+## 16. 清理示例对象
+
+把本页用到的表删干净，并核对 `public` 下没有残留：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.stage;
+PURGE TABLE IF EXISTS public.stage;
+DROP TABLE IF EXISTS public.tags;
+PURGE TABLE IF EXISTS public.tags;
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+- 先删表再 `PURGE TABLE`；`SHOW TABLES FROM analytics.public` 为空表示清理完成。保留数据库 `analytics` 给其他教程使用也可以，需要时用 `DROP DATABASE` / `PURGE DATABASE` 清理。
+
+## 17. 检查清单
+
+- 写 upsert 时冲突列写在 `ON CONFLICT (...)` 里：`ON CONFLICT (id) DO UPDATE SET ...` 或 `ON CONFLICT (id) DO NOTHING`；省略冲突列返回 `42804`。
+- `DO UPDATE` 只更新需要的列，未写的列保持旧值；普通 `INSERT` 是整行覆盖，未写的列变 NULL。
+- `SET` 右侧引用原表列时用表名限定（`events.quantity`）或 `excluded.<列>`；不加限定有同名冲突时报 `42702`。
+- `ON CONFLICT` 的匹配按 `MERGE` 语义逐行进行，不要求主键或唯一约束；需要唯一语义时把冲突列与主键写一致。
+- `MERGE` 至少有一个 `WHEN` 分支；`WHEN NOT MATCHED` 只配 `INSERT` / `DO NOTHING`；`WHEN MATCHED` 分支按顺序求值，条件分支写在前面。
+- `MERGE` 的 `SET` 左侧不写表名限定；右侧的源列用 `s.`，目标列用 `t.`。
+- `INSERT ... RETURNING` 返回 `0A000`，`ON CONFLICT ... RETURNING` 返回 `42804`；需要返回受影响行用 `MERGE ... RETURNING`。
+- 批量写入用 `INSERT ... SELECT ... ON CONFLICT` 或 `MERGE ... USING <表>`；确认源集合里每个匹配键只有一行，顺序才确定。
+- 严格唯一模式下没有冲突处理的 `INSERT` 返回 `0A000`；upsert 与 `MERGE` 照常工作。
+- 多步写入放显式事务，失败后先 `ROLLBACK`；错误按 SQLSTATE 分支，不匹配消息文本。
+
+## 18. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| `INSERT` 重复主键为什么没报错 | 主键只记录不强制；普通 `INSERT` 按主键覆盖整行，未写的列变 NULL。要更新单列用 `ON CONFLICT ... DO UPDATE`。 |
+| 为什么 `ON CONFLICT DO UPDATE` 返回 `INSERT` 而不是 `INSERT 0 1` | `ON CONFLICT` 被改写成 `MERGE`，返回 `Count` 表与标签 `INSERT`；行数看 `Count`，不看标签。 |
+| `ON CONFLICT` 的冲突列要不要声明主键 | 不要求；匹配按逐行 `MERGE` 语义，所有相等的目标行都会被更新；需要唯一语义时把冲突列与主键写一致。 |
+| `excluded` 是什么 | 本次试图插入的行；用 `excluded.<列>` 取它的值，也可以直接用 `VALUES` 里的值。 |
+| 只想更新、不想插入 | `WHEN MATCHED THEN UPDATE`（只写这一个分支）；`ON CONFLICT` 的 `DO UPDATE` 命中未匹配时仍会插入，要跳过未匹配用 `DO NOTHING`。 |
+| `MERGE` 没匹配到会怎样 | 有 `WHEN NOT MATCHED` 分支时按它插入或 `DO NOTHING`；没有该分支时未匹配行不处理。 |
+| 源集合里同一个键有多行 | 逐行命中，后写的源行生效（last-wins）；结果不确定，请让源集合每个键只出现一行。 |
+| `MERGE` 和 `ON CONFLICT` 怎么选 | 单条按键 upsert 用 `INSERT ... ON CONFLICT`；要把暂存表整体合并（更新、插入、删除）用 `MERGE INTO`。 |
+| `RETURNING` 什么时候能用 | 当前版本 `INSERT` 不支持（`0A000`），`ON CONFLICT` 不支持（`42804`）；`MERGE ... RETURNING` 可用。 |
+
+## 19. 限制
+
+- 当前版本 `INSERT ... RETURNING` 返回 `0A000`；`ON CONFLICT ... RETURNING` 返回 `42804`。`MERGE ... RETURNING` 返回影响行。
+- `ON CONFLICT` 的冲突列必须写在括号里，且被改写成 `MERGE` 执行；匹配按逐行相等比较，不要求唯一约束，也不保证只命中一行。
+- `MERGE` 的 `WHEN NOT MATCHED` 只能配 `INSERT` 或 `DO NOTHING`；`SET` 左侧不能带表名限定（`42601`）。
+- 一条 `MERGE` / `ON CONFLICT` 语句内的匹配基于同一快照，看不到语句自己刚插入的行；同一批里重复的键会各自生效。
+- upsert 与 `MERGE` 都随事务提交或回滚；失败事务里继续执行返回 `25P02`，要先 `ROLLBACK`。
+- 严格唯一模式只拒绝没有冲突处理的普通 `INSERT`（`0A000`），不保证表里没有重复键；唯一性还要靠冲突列与主键。
+- 只读 catalog 上的 upsert 与 `MERGE` 返回 `25006`，先在可写 catalog 上执行。
+
+## 20. 相关
+
+- [修改数据](/tutorial/updates/)
+- [建表、写入与查询](/tutorial/tables-and-queries/)
+- [数据修改完整指南](/sql-language/guides/data-modification/)
+- [约束完整指南](/sql-language/guides/constraints/)
+- [INSERT](/sql-language/dml/insert/)
+- [MERGE INTO](/sql-language/dml/merge-into/)
+- [MERGE INTO 的分支与源侧匹配实测](/sql-language/guides/merge-source-matching/)
+- [事务与回滚](/tutorial/transactions/)
+- [严格唯一模式](/sql-language/guides/constraints/)
+- [错误码](/appendixes/errors/)
+- [SQL 语言指南](/sql-language/guides/)

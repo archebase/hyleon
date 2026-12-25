@@ -1,0 +1,440 @@
+---
+title: 用 EXPLAIN 看性能
+description: 快速开始：用 EXPLAIN 读计划、确认索引与下推，并收住慢查询。
+sidebar:
+  order: 11
+---
+
+## 本章范围
+
+完成前面的建表与查询教程后，用本页练习用 `EXPLAIN` 看计划、判断过滤是否下推、确认索引入口并收住慢查询。本页复用[建表、写入与查询](/tutorial/tables-and-queries/)创建的 `public.telemetry`；完整字段、索引对照与慢查询排查见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)，改写方法见[查询调优](/sql-language/query-tuning/)。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；计划文本里的算子名、参数名与耗时随版本、机器与负载变化，页面贴出的输出只用来看形状、过滤位置与估算/实际行数，不要按算子名或耗时做断言。
+
+## 1. 准备示例表
+
+在 `analytics` 库的 `public` schema 下重新创建 `telemetry` 并写入三行；如果已按前面的教程创建过，执行同样的语句也会得到一致结果。后续各节都连到 `analytics` 库执行：
+
+```sql
+CREATE OR REPLACE TABLE public.telemetry (
+    id        BIGINT,
+    device_id VARCHAR,
+    ts        BIGINT,
+    speed     DOUBLE
+);
+INSERT INTO public.telemetry VALUES
+    (1, 'car-01', 1, 12.5),
+    (2, 'car-02', 2, 8.0),
+    (3, 'car-01', 3, 20.0);
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+## 2. 建一个单列索引
+
+`device_id` 的等值过滤可以先建一个单列 `BTREE` 索引；索引输出使用与建表相同的计数形态，`MetricsJSON` 里的版本号、`size_bytes` 等随实例与数据变化：
+
+```sql
+CREATE INDEX telemetry_device_idx ON public.telemetry USING BTREE (device_id);
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                     MetricsJSON
+--------+----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"create","index_name":"telemetry_device_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+刚建好索引后运行 `ANALYZE TABLE public.telemetry;` 更新统计摘要，估算行数才会反映最新数据。它返回七列摘要，`disk_bytes` 与 `snapshot_id` 随数据与执行次数变化：
+
+```sql
+ANALYZE TABLE public.telemetry;
+```
+
+```text
+  catalog  | schema |   table   | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+-----------+-----------+----------------+------------+----------------------------
+ analytics | public | telemetry |         3 |              1 |      42834 | lance-version:000000000004
+(1 row)
+```
+
+- 当前索引按单列建立；多列过滤需要拆成多个单列索引，不要期待一个多列索引。
+- `ANALYZE TABLE` 只写行数摘要，不收集列统计；数据变化后重跑。
+- 维护语句必须在自动提交下执行；放进显式事务会返回 `0A000`。
+
+## 3. 看第一次执行计划
+
+```sql
+EXPLAIN SELECT device_id, speed
+FROM public.telemetry
+WHERE device_id = 'car-01'
+ORDER BY speed DESC;
+```
+
+```text
+  explain_key  |                                   explain_value
+---------------+------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=speed DESC, rows=1                                            +
+               | └── LanceTableScan_1, path=telemetry.lance, Filters=(device_id = 'car-01'), rows=1+
+               |
+(1 row)
+```
+
+`EXPLAIN` 返回两列：`explain_key` 与 `explain_value`。普通 `EXPLAIN` 的 `explain_key` 是 `physical_plan`；加 `ANALYZE` 后变成 `analyzed_plan`。`explain_value` 里是树形计划文本：第一行是根算子 `OrderBy_2`，子节点用 `└──` 缩进连接，扫描节点 `LanceTableScan_1` 带访问路径 `path=telemetry.lance` 和下推的过滤条件 `Filters=(device_id = 'car-01')`，每个算子末尾是估算行数 `rows=1`。`+` 是 psql 对多行值的行尾标记，不是计划内容。算子名、参数名与顺序属于内部细节，不保证跨版本一致，读计划时只看形状、过滤位置与估算行数。
+
+## 4. 读计划字段
+
+| 字段或概念 | 含义 | 用法 |
+| --- | --- | --- |
+| `explain_key` | 计划类别：`physical_plan` 或 `analyzed_plan` | 加 `ANALYZE` 后关注实际值 |
+| `explain_value` | 树形计划文本 | 只看形状、过滤位置与估算行数 |
+| `rows` | 算子估算行数 | 与实际行数差距大时先更新统计 |
+| `actual_rows` | 算子实际输出行数 | 与 `rows` 对照 |
+| `act_bytes` | 实际输出字节数 | 判断中间结果是否过大 |
+| `time` | 算子自身耗时 | 同实例对比，不作跨机器基线 |
+| `rows_scanned` | 扫描读取行数 | 判断是否接近全表扫描 |
+| `bytes_decoded` | 扫描解码字节数 | 结合列裁剪判断 |
+| `scan_wall` | 扫描墙钟耗时 | 判断扫描是否是瓶颈 |
+| `scan_parallelism` | 扫描并行度 | 判断并行是否生效 |
+| `Filters` | 扫描节点下推的过滤条件 | 依赖连接或聚合的过滤不会在这里 |
+| 统计摘要 | `ANALYZE TABLE` 更新的摘要 | 数据变化后重跑 |
+
+## 5. 确认过滤下推
+
+- 过滤条件只依赖扫描列时，会尽量下推到扫描节点；在计划里看 `Filters=...` 是否跟在那一行扫描节点后面。上一节的计划里 `Filters=(device_id = 'car-01')` 紧跟在 `LanceTableScan_1` 后面，说明谓词已经下推到扫描。
+- 过滤依赖连接结果、聚合结果或窗口计算时，只能在更上面的节点执行；不要期待它们出现在扫描节点上。
+- 当前计划里没有单独的“索引节点”；判断索引是否生效，看扫描行的访问信息、`EXPLAIN (FORMAT JSON)` 的明细，或建索引前后对比扫描行数与耗时。
+- 向量检索与文本检索的明细在 `EXPLAIN (FORMAT JSON)` 的 `physical_plan` 里，节点带 `name`、`children` 与 `extra_info`；普通 `EXPLAIN` 不显示这些明细。
+
+| 现象 | 先试什么 |
+| --- | --- |
+| 扫描行数远大于返回行数 | 改写过滤，让它只依赖扫描列 |
+| 计划里看不到下推过滤 | 检查过滤是否引用了连接或聚合结果 |
+| 估算行数与实际差异大 | 先执行 `ANALYZE TABLE` 再比较 |
+| 扫描行数接近全表 | 建匹配的单列索引并确认访问路径 |
+| 返回列过多 | 只选需要的列，减少解码与中间字节 |
+| 返回行太多 | 加过滤或 `LIMIT` 收住结果 |
+| 聚合耗时长 | 先过滤再聚合，减少输入行 |
+| 排序耗时长 | 缩小结果集或检查内存配置 |
+
+## 6. 连接的计划
+
+先建一张两行的设备表，再对两张表做连接，过滤 `speed > 10` 并排序；输出里连接条件与下推过滤分别落在连接节点和扫描节点上：
+
+```sql
+DROP TABLE IF EXISTS public.telemetry_devices;
+PURGE TABLE IF EXISTS public.telemetry_devices;
+CREATE TABLE public.telemetry_devices (device_id VARCHAR, model VARCHAR);
+INSERT INTO public.telemetry_devices VALUES ('car-01', 'sedan'), ('car-02', 'suv');
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```sql
+EXPLAIN SELECT d.device_id, d.model, t.speed
+FROM public.telemetry_devices d
+JOIN public.telemetry t ON t.device_id = d.device_id
+WHERE t.speed > 10
+ORDER BY t.speed DESC;
+```
+
+```text
+  explain_key  |                                     explain_value
+---------------+---------------------------------------------------------------------------------------
+ physical_plan | OrderBy_4, Order By=speed DESC, rows=2                                               +
+               | └── HashJoin_3, INNER JOIN, device_id = device_id, rows=2                            +
+               |     ├── LanceTableScan_1(build), path=telemetry.lance, Filters=(speed > 10.0), rows=1+
+               |     └── LanceTableScan_2(probe), path=telemetry_devices.lance, rows=2                +
+               |
+(1 row)
+```
+
+- `Filters=(speed > 10.0)` 只依赖 `telemetry` 的列，下推到了 build 侧的扫描节点；连接键 `device_id = device_id` 出现在 `HashJoin_3` 上。
+- 连接节点带 `build` 与 `probe` 两个子扫描；排序节点 `OrderBy_4` 在最上层。
+
+## 7. 聚合与排序截断的计划
+
+聚合与 `LIMIT` 会把整条计划压缩成一个或少数节点，先看估算行数与下推信息：
+
+```sql
+EXPLAIN SELECT device_id, count(*) AS n
+FROM public.telemetry
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+  explain_key  |               explain_value
+---------------+-------------------------------------------
+ physical_plan | LanceExec_1, path=telemetry.lance, rows=1+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN SELECT device_id, speed
+FROM public.telemetry
+ORDER BY speed DESC
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                        explain_value
+---------------+----------------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By=speed DESC, rows=2                                                  +
+               | └── LanceTableScan_1, path=telemetry.lance, Filters=optional: Dynamic Filter (speed), rows=3+
+               |
+(1 row)
+```
+
+- 聚合投影类计划只显示一个 `LanceExec_1` 节点和估算行数；算子内部的分组细节不在普通 `EXPLAIN` 里展开。
+- `ORDER BY ... LIMIT` 会计划成 `TopN`，并把 `Top=2` 写到节点上；扫描节点带 `optional: Dynamic Filter` 表示为 TopN 生成的动态过滤。
+
+## 8. 看实际执行
+
+`EXPLAIN ANALYZE` 会真实执行语句，把 `explain_key` 换成 `analyzed_plan`，并在每个算子上补充实际输出行数、字节数与耗时。执行前先确认语句可重复执行；对写入语句只用 `EXPLAIN`，避免重复写入。
+
+```sql
+EXPLAIN ANALYZE SELECT device_id, speed
+FROM public.telemetry
+WHERE device_id = 'car-01'
+ORDER BY speed DESC;
+```
+
+```text
+  explain_key  |                                                                                               explain_value
+---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | OrderBy_2, Order By=speed DESC, rows=1, actual_rows=2, act_bytes=48 bytes, time=87.51us                                                                                                                   +
+               | └── TableScan_1, path=telemetry.lance, Filters=(device_id = 'car-01'), scan_wall=2.02ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, ..., rows=1, actual_rows=2, act_bytes=48 bytes, time=1.93ms+
+               |
+(1 row)
+```
+
+- 扫描节点上多了 `scan_wall`、`scan_parallelism`、`rows_scanned` 与 `bytes_decoded`；根节点带 `actual_rows`、`act_bytes` 与 `time`。上面两次实测的耗时每次不同，属于正常现象。
+- 估算 `rows` 与 `actual_rows` 差距大时，先重新执行 `ANALYZE TABLE`，再判断是不是计划问题。
+- `time`、`scan_wall` 随机器与负载变化，适合同一实例前后对比，不要写进固定输出或跨机器比较。
+- 需要更细的字段时用 `EXPLAIN (FORMAT JSON)`，但不要把整段 JSON 粘进常规排障记录，只抽取关键节点与字段。
+
+## 9. JSON 明细
+
+`EXPLAIN (FORMAT JSON)` 把同样的计划输出成 JSON：根节点有 `name`、`children` 与 `extra_info`。扫描节点的 `extra_info` 带下推判定、下推后的过滤、投影列与估算基数；下推判定取值为 `comparison:pushable` 时说明比较谓词可下推。以下是同一条查询的完整 JSON 明细，字段名属于内部细节，随版本调整：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT device_id, speed
+FROM public.telemetry
+WHERE device_id = 'car-01'
+ORDER BY speed DESC;
+```
+
+```text
+  explain_key  |                                   explain_value
+---------------+-----------------------------------------------------------------------------------
+ physical_plan | [                                                                                +
+               |     {                                                                            +
+               |         "name": "ORDER_BY",                                                      +
+               |         "children": [                                                            +
+               |             {                                                                    +
+               |                 "name": "__LANCE_TABLE_SCAN",                                    +
+               |                 "children": [],                                                  +
+               |                 "extra_info": {                                                  +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/telemetry.lance",+
+               |                     "Lance Explain Verbose": "false",                            +
+               |                     "Lance Pushed Filter Parts": "1",                            +
+               |                     "Lance Pushdown Verdicts": "comparison:pushable",            +
+               |                     "Lance Dataset Cache Hit": "false",                          +
+               |                     "Lance Sampling Pushdown": "false",                         +
+               |                     "Lance Limit Offset Pushdown": "false",                     +
+               |                     "Lance Limit": "none",                                       +
+               |                     "Lance Offset": "0",                                         +
+               |                     "Lance Filter IR Bytes (Bind)": "44",                        +
+               |                     "Lance MemWAL": "true",                                      +
+               |                     "Projections": [                                             +
+               |                         "device_id",                                             +
+               |                         "speed"                                                  +
+               |                     ],                                                           +
+               |                     "Filters": "(device_id = 'car-01')",                         +
+               |                     "Estimated Cardinality": "1"                                 +
+               |                 }                                                                +
+               |             }                                                                    +
+               |         ],                                                                       +
+               |         "extra_info": {                                                          +
+               |             "Order By": "speed DESC",                                            +
+               |             "Estimated Cardinality": "1"                                         +
+               |         }                                                                        +
+               |     }                                                                            +
+               | ]
+(1 row)
+```
+
+- 下推判定为 `comparison:pushable` 说明比较谓词可下推；下推片段数为 1 表示整条过滤作为一个片段下推到扫描。
+- 投影列只列出查询用到的列（这里是 `device_id` 与 `speed`）；只选需要的列能减少扫描解码的列数。
+- 明细字段名随版本调整，读 JSON 时抽取下推判定、过滤与估算基数三类字段即可；不要把整段 JSON 写入常规排障记录。
+
+## 10. 按顺序排查慢查询
+
+1. 用 `EXPLAIN` 看计划形状与估算行数，先确认语句写法和返回范围是否合理。
+2. 看过滤条件是否下推到扫描节点，必要时改写谓词让它只依赖扫描列。
+3. 看访问路径是否使用了预期索引；没有索引时先建匹配的单列索引并更新统计。
+4. 需要实际数据时再加 `ANALYZE`，对比 `rows` 与 `actual_rows`。
+5. 检查是否只取了需要的列、是否用 `LIMIT` 收住返回行数。
+6. 检查维护状态：旧版本与碎片是否堆积，是否需要 `OPTIMIZE`、`VACUUM` 或 `CREATE INDEX` 的维护模式。
+7. 仍然慢时检查连接数是否接近部署上限；连接打满返回 `53300`。
+8. 把前后计划、SQLSTATE、数据规模与处理动作写进排障记录。
+
+## 11. 取消长语句
+
+服务端没有语句级超时参数；需要中断长语句时由客户端取消。在 psql 里按 Ctrl-C，或在驱动里调用取消接口，语句返回 `57014`，连接仍然可用：
+
+- 取消只影响当前语句，不自动回滚已开启的事务；先检查事务状态再继续。
+- 只在语句幂等时重试；写入语句被取消后先确认是否已部分生效。
+- 作业编排脚本应设置合理的客户端超时并记录取消原因，不要盲目重试。
+
+| 配置键 | 作用 | 默认 |
+| --- | --- | --- |
+| `server.connect_timeout_ms` | 建立连接阶段的毫秒上限 | 10000 |
+| `server.idle_timeout_ms` | 空闲连接的毫秒上限，0 表示不限制 | 0 |
+| `server.write_timeout_ms` | 一次响应写出的毫秒上限 | 30000 |
+| `server.shutdown_timeout_ms` | 停止服务时等待连接收尾的毫秒数 | 5000 |
+
+## 12. 维护
+
+数据变化后先更新统计，再判断计划是否变化；维护语句没有后台自动任务，需要按窗口主动执行。三条语句各自返回一行结果：`ANALYZE TABLE` 返回七列摘要，`OPTIMIZE` 与 `VACUUM` 返回 `Operation`、`Target` 与 `MetricsJSON`：
+
+```sql
+ANALYZE TABLE public.telemetry;
+OPTIMIZE TABLE public.telemetry;
+VACUUM TABLE public.telemetry;
+```
+
+```text
+  catalog  | schema |   table   | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+-----------+-----------+----------------+------------+----------------------------
+ analytics | public | telemetry |         3 |              1 |      42834 | lance-version:000000000004
+(1 row)
+
+ Operation |                    Target                    |                                              MetricsJSON
+-----------+----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/telemetry.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                    Target                    |                                                              MetricsJSON
+-----------+----------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/telemetry.lance | {"bytes_removed":2153,"old_versions":3,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":35100,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+- `ANALYZE TABLE` 更新行数等统计摘要，用于改善估算行数。
+- `OPTIMIZE` 压实数据与文件，不负责回收空间；`VACUUM` 回收旧版本释放空间。例子里的数据没有可压实片段，所以 `OPTIMIZE` 的指标全为 0，`VACUUM` 回收了 3 个旧版本。
+- `MetricsJSON` 里的字节数与版本数随数据与执行次数变化；`disk_bytes` 与 `snapshot_id` 同样随实例变化。
+- 索引未覆盖 fragment 或碎片多时用 `CREATE INDEX ... WITH (mode = ...)` 维护，先用 `pg_catalog.hyleon_index` 查看覆盖与未覆盖 fragment；维护前后可用空间函数核对释放量。
+- 维护语句在显式事务内返回 `0A000`，必须放在自动提交下执行；只读 catalog 上返回 `25006`。
+
+## 13. 记录模板
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 时间与版本 | 执行时间、服务端版本与手册页脚 |
+| 查询语句 | 脱敏后的 SQL |
+| 计划类别 | `physical_plan` 或 `analyzed_plan` |
+| 估算与实际 | `rows` 与 `actual_rows` 对比 |
+| 下推情况 | `Filters` 所在节点 |
+| 索引使用 | 访问路径与索引名 |
+| 耗时 | 算子耗时与扫描墙钟 |
+| 数据规模 | 表行数与返回行数 |
+| 处理动作 | 改写、索引、统计或维护 |
+| 结果 | 前后对比与遗留限制 |
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么计划文本跨版本不可比 | 算子名与参数属于内部细节，只看形状、过滤位置与估算 |
+| 为什么没有单独的索引节点 | 当前计划用扫描节点的访问信息与明细表达索引使用 |
+| 没写 `ANALYZE` 会执行吗 | 不会；`EXPLAIN` 只看计划，`EXPLAIN ANALYZE` 才执行 |
+| 写入语句能加 `ANALYZE` 吗 | 不要复用写入语句；确认不会重复写入后再执行 |
+| 服务端能设置语句超时吗 | 没有运行期参数；用客户端取消，返回 `57014` |
+| 怎么确认向量检索用了索引 | 看 `EXPLAIN (FORMAT JSON)` 明细里的检索路径与索引信息 |
+| 计划里的 `+` 是什么 | psql 对多行值的行尾标记，不是计划文本的一部分 |
+
+## 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 无语句超时参数 | 长语句只能客户端取消 | 缩小范围、加过滤或索引 |
+| 无后台自动维护 | 旧版本与碎片堆积 | 按窗口执行维护语句 |
+| 计划文本随版本变化 | 不能按算子名写断言 | 只看形状、过滤位置与估算 |
+| `EXPLAIN ANALYZE` 会执行 | 写入可能重复 | 写入语句只用 `EXPLAIN` |
+| 索引仅支持单列 | 多列条件需要拆分 | 建多个单列索引 |
+| 列统计不收集 | 估算可能偏离实际 | 更新摘要并用实际执行对照 |
+
+## 索引类型选择
+
+| 查询形态 | 索引类型 | 说明 |
+| --- | --- | --- |
+| 等值过滤 | `BTREE` | 单列索引，适合 `device_id = ...` |
+| 范围过滤 | `BTREE` | 单列范围条件 |
+| 文本检索 | `INVERTED` | 全文检索索引 |
+| 向量近邻 | `IVF_FLAT` 等 | 按数据量设置分区数与距离度量 |
+| 混合检索 | 向量索引与倒排索引 | 两路候选再融合 |
+| 无索引检索 | 扫描 | 结果精确但耗时随数据量增长 |
+| 多列过滤 | 多个单列索引 | 当前不支持多列索引 |
+| 唯一性约束 | `ON CONFLICT` 或严格模式 | 不依赖唯一索引强制 |
+
+## 查询改写对照
+
+| 原查询问题 | 改写方向 | 验证方式 |
+| --- | --- | --- |
+| 扫描行数远大于返回行数 | 让过滤条件只依赖扫描列 | 重看 `Filters` 位置与扫描行数 |
+| 过滤引用了聚合结果 | 先在子查询或公共表表达式里聚合再过滤 | 对比中间行数 |
+| 返回列过多 | 只选需要的列 | 对比 `bytes_decoded` |
+| 返回行过多 | 加过滤或 `LIMIT` | 对比返回行数 |
+| 多次重复扫描大表 | 先过滤再连接或聚合 | 对比扫描行数与耗时 |
+| 排序前数据量过大 | 先过滤与聚合再排序 | 对比排序耗时 |
+| 写入后统计过期 | 重新执行 `ANALYZE TABLE` | 对比估算与实际行数 |
+| 旧文件堆积 | 维护窗口执行 `OPTIMIZE` 与 `VACUUM` | 对比空间指标与扫描耗时 |
+
+## 上线回归清单
+
+- 关键查询在改动前后各保存一份 `EXPLAIN` 与 `EXPLAIN ANALYZE` 结果。
+- 确认过滤条件已下推，扫描行数与返回行数没有数量级差异。
+- 确认新建索引被访问路径使用，并在写入后复核维护成本。
+- 数据变化后重新执行 `ANALYZE TABLE`，确认估算接近实际。
+- 写入语句只用 `EXPLAIN` 验证计划，避免重复写入。
+- 客户端取消长语句后检查连接可用与事务状态。
+- 维护语句在自动提交下执行，避免 `0A000`。
+- 把计划对比、SQLSTATE 与处理动作写进变更记录。
+- 升级前后复跑关键查询，确认结果与耗时没有回退。
+- 清理演示表与索引，或保留在隔离环境供回归使用。
+- 用同一实例的数据规模对比前后耗时，不把跨机器耗时当基线。
+- 慢查询触发客户端取消时，记录取消次数与 SQLSTATE 供复盘。
+- 向量与文本检索同时调参时，一次只改一个参数并留存计划对比。
+- 共享环境只读连接不要尝试维护语句，确认权限边界后再操作。
+
+## 相关
+
+- [用 EXPLAIN 看性能完整指南](/sql-language/guides/explain-and-performance/)
+- [EXPLAIN](/sql-language/other-statements/explain/)
+- [查询调优](/sql-language/query-tuning/)
+- [维护](/administration/maintenance/)
+- [监控](/administration/monitoring/)
+- [建表、写入与查询](/tutorial/tables-and-queries/)
+- [快速开始](/tutorial/)

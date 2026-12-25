@@ -1,0 +1,695 @@
+---
+title: Connections and authentication
+description: How clients connect, authenticate, run transactions and COPY, and conventions for errors and session parameters.
+sidebar:
+  order: 8
+---
+
+Clients connect using the standard PostgreSQL protocol. This page covers observable behaviour: auth methods, queries and transactions, COPY, errors and session parameters; higher-level usage is in [Clients](/en/clients/). It covers client-observable behaviour only and omits implementation structure.
+
+## Session creation
+
+- Connection parameters are host, port, user and database; the database selects the session default catalog. The server reports `server_version` 16.0 by default (overridable by deployment) and session timezone defaults to `UTC`.
+- Deployment config chooses auth: `trust`, `password`, `md5` or `scram-sha-256`; failed auth, unknown users and wrong passwords never establish sessions.
+
+Startup messages carry four things: user, database, `application_name` and `options`. The server processes them in order:
+
+| Step | Behaviour | Failure |
+| --- | --- | --- |
+| Read startup | Parse parameters; `options` supports `-c key=value` | Parse failure returns `08P01` and disconnects |
+| Auth | Choose method by deployment config | Auth failure disconnects without session |
+| Select database | `database` selects default catalog | Missing database returns `3D000` with available database list |
+| Apply startup options | Apply `options` settings one by one | Read-only or deployment-owned settings return `55P02` |
+| Send ParameterStatus | Report settings to client | None |
+| Send BackendKeyData | Provide process id and secret for cancel | None |
+
+Unknown setting names in startup options go through `SET` and still error rather than being ignored.
+
+Auth flow: client sends startup message with user and database; server sends auth request per config (`trust` passes immediately, others challenge); client returns credentials/digest; server verifies (error and disconnect on failure, auth complete on success); server then sends ParameterStatus and BackendKeyData and the client enters query phase.
+
+| Method | Client action | Fit |
+| --- | --- | --- |
+| `trust` | Send no credentials | Local development, isolated environments |
+| `password` | Plain-text password | Trusted networks only |
+| `md5` | Digest from server challenge | Legacy clients |
+| `scram-sha-256` | Multi-round challenge-response; no password on the wire | Production default |
+
+Auth completes before session creation; failure creates no session and never enters query phase. Keep credentials out of logs when supplied via connection string or environment.
+
+## Query timing
+
+- One request can contain multiple statements executed in order; the remainder does not run after an error. Results return row by row without caching the whole result set; command tags use PostgreSQL forms (such as `CREATE TABLE`, `INSERT 0 1`, `BEGIN`); prepared statements are reusable within a session.
+
+Simple queries execute multiple statements in order, stop at first error and end with ReadyForQuery. Extended queries split parse, bind and execute: parse only registers the statement; execute reads data; one statement can parse once and execute multiple times with parameters bound at bind time:
+
+| Stage | Server action | Success reply |
+| --- | --- | --- |
+| Parse | Parse statement and register name (may be empty) | Parse complete |
+| Bind | Bind parameters and result formats into a portal | Bind complete |
+| Describe | Return field descriptions for statement or portal | Row/parameter description |
+| Execute | Execute portal and return data | Data rows and command tag |
+| Sync | End round, clear failure state and send readiness | ReadyForQuery |
+
+Failure at any stage enters extended-query failure state: later messages are skipped until the client sends Sync; the server clears the failure flag on Sync; Syncing while idle also cleans portals.
+
+### Server behaviour in the Describe stage
+
+Describe does not execute the statement; it reads column metadata from the parse result. The server answers according to the target:
+
+| Target | Reply | Notes |
+| --- | --- | --- |
+| `Describe(S)` a prepared statement | A parameter description (`ParameterDescription`) then a row description (`RowDescription`) | Row description uses the types recorded on the statement with text format codes |
+| `Describe(P)` a portal | Row description only, no parameter description | Format codes come from the result formats bound at bind time |
+| Statement returns no rows | `NoData` | Command statements such as `SET` or `CREATE TABLE` |
+
+A statement whose columns cannot be known at parse time (metadata deferred to execution, such as `SELECT $1 AS n, $2 AS s` with no column context to infer parameter types, or `COPY FROM DATABASE`) fails the Describe outright: the server returns `0A000` and sends no `RowDescription` or `NoData`. It does not guess a column description for such statements.
+
+- A failed Describe moves the round into extended-query failure state; after the client Syncs the round ends, the ready message returns to `I`, and the statement was not executed.
+- Binding such a statement does not compare the result-format count (the column count is unknown yet); the count is compared when `Execute` has run the statement and determined the columns, and a mismatch returns `08P01`. An ordinary statement compares it during bind and returns `08P01` there.
+- The result-format count check applies to both kinds: ordinary statements during `Bind`, statements with deferred metadata during `Execute`.
+- When the parameter types can be inferred at parse time (the parameter is used in a column context or cast with `CAST`), the statement has no deferred metadata and Describe returns the row description normally.
+- Each row-description column carries a format code: `Describe(S)` and text-format portals return `0`; after `Bind` asks for the binary result format, `Describe(P)` returns format code `1` on both columns (measured on the two-column `id`, `label` query, `id` of type `int8` and `label` of type `varchar`).
+
+| Phase | Message | Notes |
+| --- | --- | --- |
+| Connect | Startup message | Protocol version, client params and user |
+| Auth | Auth request/response | SCRAM or trust per deployment |
+| Query | Query and results | Simple query: one statement; rows, command tag or error |
+| Extended query | Parse, Bind, Describe, Execute | Prepared statements and parameter placeholders; Describe is covered above |
+| Bulk import | COPY in | Client sends data blocks; server consumes in chunks |
+| End | Terminate message | Session closed; uncommitted transactions roll back |
+
+Each round ends with ReadyForQuery carrying one of three status bytes:
+
+| Byte | State | Meaning |
+| --- | --- | --- |
+| `I` | Idle | Not in a transaction |
+| `T` | In transaction | Explicit transaction started |
+| `E` | Failed | Statement in this round errored; rollback required |
+
+Clients decide whether to send the next statement from this; failed state accepts rollback statements only. `BEGIN`, `COMMIT` and `ROLLBACK` control explicit transactions; `INSERT`, `UPDATE`, `DELETE` and `MERGE` run in transactions and roll back with them. Database-level DDL and maintenance statements in explicit transactions are rejected ( `0A000` ); table, schema, index, column and comment DDL commits or rolls back with the transaction; `SAVEPOINT` and `ROLLBACK TO SAVEPOINT` are syntax errors. Later statements in failed transactions return errors until rollback. `USE` switches the session default catalog and persists when pooled connections return; requests needing a fixed catalog qualify names explicitly. Sessions never share transaction state; cancel requests affect only the target session.
+
+## COPY cancel requests
+
+- `COPY ... FROM STDIN` and `COPY ... TO STDOUT` are supported in `CSV` and `binary` formats; file paths resolve on the server, unrelated to the client machine; binary requires matching column order and types; `COPY TO STDOUT` may share one request with later statements, and clients read the whole copy data segment before later results.
+
+Copy exchanges dedicated messages:
+
+| Message | Direction | Purpose |
+| --- | --- | --- |
+| CopyInResponse (G) | Server → client | Starts `COPY ... FROM STDIN` with column count and format codes |
+| CopyOutResponse (H) | Server → client | Starts `COPY ... TO STDOUT` with column count and format codes |
+| CopyData (d) | Both | One block of row data |
+| CopyDone (c) | Both | End of data |
+| CopyFail (f) | Client → server | Abort copy; text enters ErrorResponse |
+| Sync (S) | Client → server | Ignored during copy |
+
+Other messages during copy-in are protocol violations ( `08P01` ). Before `COPY FROM STDIN` finishes, later statements in the same request wait for completion. Copy hangs when the client never sends the end marker; verify complete data and end marker.
+
+Cancel requests: after startup the server sends BackendKeyData (process id and secret); clients send cancel requests on a separate connection using these values; the server locates the session and interrupts the current statement, returning `57014`. Cancellation affects only the running statement and not transaction state; cancel requests return no result message and do not end sessions.
+
+## Session parameters
+
+`SET` and `SHOW` read and write runtime parameters; unknown parameters error rather than being ignored. Common ones include `timezone`, `search_path` and deployment read-only parameters. Reportable settings are sent in ParameterStatus at session start; `SET` on a reportable setting sends another ParameterStatus with the same name.
+
+| Class | `SET` allowed | Examples |
+| --- | --- | --- |
+| Session settings | Yes, current session only | `timezone`, `search_path` |
+| Deployment-owned | No, returns `55P02` | Data directory, resource limits and similar |
+| Read-only settings | No, returns `55P02` | Version read-only items |
+| Reportable settings | Yes; sends ParameterStatus after change | Timezone |
+
+Error responses carry SQLSTATE and message text; message text is human-oriented and may change between versions; clients branch on SQLSTATE, never message text; record SQLSTATE and triggering conditions for cross-version comparison.
+
+| SQLSTATE | Meaning |
+| --- | --- |
+| `0A000` | Unsupported capability |
+| `25006` | Read-only catalog |
+| `40001` | Concurrency conflict, retryable |
+| `42P01` / `42P07` / `42601` | Missing object / duplicate name / syntax error |
+| `55000` | Object state disallows operation |
+| `25P01` | Warning for COMMIT/ROLLBACK outside transaction |
+| `25P02` | Later statements in failed transaction |
+| `3D000` | Missing database |
+| `55P02` | Read-only or deployment-owned setting cannot change |
+| `08P01` | Protocol violation (disconnects afterwards) |
+| `57014` | Statement cancelled (cancel request) |
+| `58030` | Storage IO failure |
+
+Errors and notices share one field set with four populated fields: severity (S and V, fixed to error or notice text), SQLSTATE (C, five-character code), message (M, human-oriented text that may change; branch on SQLSTATE). There are no position, detail, hint or schema fields; do not parse the full PostgreSQL field set.
+
+| Symptom | SQLSTATE |
+| --- | --- |
+| Non-copy message during copy | `08P01` |
+| Startup parameter parse failure | `08P01` |
+| Wrong message order during auth | `08P01` |
+| Message length/content mismatch on connection | `08P01` |
+
+Protocol violations always return `08P01` and disconnect.
+
+## Message types
+
+| Message | Direction | Purpose |
+| --- | --- | --- |
+| Startup message | Client → server | Create session with user, database and startup params |
+| Auth request | Server → client | Select method; SCRAM carries challenge |
+| ParameterStatus | Server → client | Report settings |
+| BackendKeyData | Server → client | Process id and secret for cancel |
+| Query | Client → server | Simple query with one or more statements |
+| Parse, Bind, Describe, Execute | Client → server | Four extended-query phases |
+| CommandComplete | Server → client | Statement completion tag |
+| ReadyForQuery | Server → client | End of round with transaction state |
+| Error, Notice | Server → client | Error code and message |
+| Copy response, data, done, fail | Both | COPY-specific |
+| Terminate | Client → server | Close session cleanly |
+
+Known behaviour: plain `EXPLAIN` returns only the physical plan without a separate logical plan; `DELETE ... RETURNING` is unsupported and returns `0A000` (use `MERGE ... RETURNING` or query then delete); `length`, `octet_length` and `size` return `BIGINT` for `BLOB`; integer aggregate `numeric` rounding follows PostgreSQL results.
+
+Session cleanup: on disconnect the server rolls back uncommitted explicit transactions, releases portals and prepared statements and drops temporary objects; committed data and written dataset versions remain. Cancel requests do not end sessions, only interrupt the current statement. Rollback and cleanup on disconnect are invisible to clients, who only observe the disconnect.
+
+## Error boundary examples
+
+The following behaviour was confirmed on a verification instance and is what clients can rely on:
+
+| Scenario | Result | Code or note |
+| --- | --- | --- |
+| `COMMIT`/`ROLLBACK` outside transaction | Warning only, no error | `25P01` |
+| Database-level DDL and maintenance in explicit transaction | Statement rejected | `0A000` |
+| Statement after failed transaction | Rejected until rollback | `25P02` |
+| `SAVEPOINT` or `ROLLBACK TO SAVEPOINT` in transaction | Syntax error | `42601` |
+| Write to read-only catalog | Statement rejected | `25006` |
+| Cancel request interrupts running statement | Statement cancelled; transaction state unchanged | `57014` |
+| `SET` unknown parameter (e.g. `statement_timeout`) | Unrecognized configuration parameter | Not ignored |
+| Describe a statement whose result columns are known only at execution | Describe fails; statement not executed | `0A000` |
+| Sync after the Describe `0A000` | Ready status returns to `I`; the statement can still bind and execute | `I` |
+| Result-format count differs from column count (bind of an ordinary statement) | Bind rejected | `08P01` |
+| Result-format count differs from column count (statement with deferred metadata) | Bind succeeds; Execute rejects | `08P01` |
+| Execute a portal that no longer exists | Rejected | `34000` |
+| Execute an already executed `COPY` portal again | The second Execute returns only a command tag and sends no copy data | `COPY 0` |
+| Extended-query `COPY ... TO '<path>'` in a read-only session | Bind succeeds; Execute rejects | `25006` |
+
+Clients roll back and retry on `25P02`; may continue on `25P01`; switch to writable catalog or connection target on `25006`; a Describe-stage `0A000` only means the columns are unknown, and after Sync the statement still runs through `Bind` and `Execute`.
+
+### Measured Describe and result formats
+
+A raw client probe sends `Parse`, `Bind`, `Describe` and `Sync` directly over the extended query and records the server's messages. The statements below run in the `analytics` catalog:
+
+- Ordinary query `SELECT id, label FROM public.events ORDER BY id`: `Describe(S)` returns parse complete, `ParameterDescription count=0`, `RowDescription cols=2 names=id,label`, `ReadyForQuery status=I`.
+- The same statement bound into a portal and described with `Describe(P)` returns parse complete, `BindComplete`, `RowDescription cols=2 names=id,label`, `ReadyForQuery status=I`, with no parameter description.
+- `SET TimeZone = 'UTC'`: `Describe(S)` returns parse complete, `ParameterDescription count=0`, `NoData`, `ReadyForQuery status=I`.
+- `SELECT $1 AS n, $2 AS s` (parameter types decided only by the values): `Describe(S)` returns parse complete, `ErrorResponse C=0A000`, `ReadyForQuery status=I`, with no row description; the message is `the result columns of this statement are known only when it executes, so it cannot be described before it runs`.
+- The same statement sent as `Bind` plus `Execute` in one round (no Sync between) still returns data rows and `SELECT 1`; binding three result formats makes `Execute` return `ErrorResponse C=08P01` with the message `bind message has 3 result formats but query has 2 columns`.
+
+After a failed Describe, Sync to end the round and start the next one; do not resend the Describe — go straight to binding and executing for the result.
+
+### Measured output
+
+The scenarios below run in order in one session: first rebuild the `analytics` catalog and the small `public.events` table, then trigger each error boundary in turn. Output was captured with `psql -X -P pager=off` and trailing spaces stripped; error blocks set `\set VERBOSITY sqlstate` so only SQLSTATE is printed, while `WARNING:  25P01` lines and command tags are reproduced as is.
+
+**1. Prepare the example objects**
+
+Rebuild the `analytics` catalog and the small `public.events` table, then write two rows; every later scenario works on these objects:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` return an `ok` result set (`(0 rows)`); `INSERT` returns a `Count` result table first, then the tag `INSERT 0 2`.
+- The blocks share one session: `USE analytics` switches name resolution to the demo catalog, and transaction state and session parameters only live in the current session.
+
+**2. COMMIT and ROLLBACK outside a transaction**
+
+Running `COMMIT` or `ROLLBACK` without an explicit transaction only emits the `25P01` warning and prints the command tag without starting a transaction:
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT;
+ROLLBACK;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+```
+
+- `WARNING:  25P01` goes to standard error but is not a failure: clients may continue and no failed transaction state is entered.
+- Only `BEGIN` starts an explicit transaction; `COMMIT` and `ROLLBACK` outside one are just a warning plus a tag.
+
+**3. SAVEPOINT and ROLLBACK TO SAVEPOINT**
+
+Inside an explicit transaction, `SAVEPOINT` or `ROLLBACK TO SAVEPOINT` is syntax error `42601`; the same transaction still ends normally with `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+SAVEPOINT sp1;
+-- ERROR: 42601
+ROLLBACK TO SAVEPOINT sp1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42601
+ERROR:  42601
+ROLLBACK
+```
+
+- Both `SAVEPOINT sp1` and `ROLLBACK TO SAVEPOINT sp1` return `42601`; there is no savepoint support.
+- The `ROLLBACK` in the transaction is unaffected and returns the command tag `ROLLBACK`.
+
+**4. Failed transactions**
+
+After a statement fails in an explicit transaction the transaction enters the failed state; later statements return `25P02` even when they are valid themselves, until `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.missing_events;
+-- ERROR: 25P02
+SELECT 1 AS after_error;
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ rows
+------
+    2
+(1 row)
+```
+
+- `42P01` comes from the missing-table statement; the `SELECT 1` right after it returns `25P02`, meaning the transaction has failed, not that the statement is wrong.
+- After `ROLLBACK` the session is idle again and later queries return normally; writes from the transaction are not kept.
+
+**5. Database-level DDL inside an explicit transaction**
+
+Database-level DDL (`CREATE`/`DROP DATABASE`) cannot run inside an explicit transaction: it returns `0A000` and fails the transaction (later statements return `25P02`); rollback restores the session. Table, schema, index and column DDL can stay inside the transaction and rolls back with it:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE tx_events_db LOCATION '/tmp/hyleon-example/tx_events_db';
+-- ERROR: 25P02
+SELECT 1 AS after_ddl;
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+ rows
+------
+    2
+(1 row)
+```
+
+- `CREATE DATABASE` is rejected inside the transaction with `0A000`; the next `SELECT` never really runs and only returns `25P02`.
+- After `ROLLBACK` `count(*)` is still 2: nothing in the transaction took effect.
+
+**6. Read-only catalog refuses writes**
+
+Writing to a read-only catalog returns `25006`, for tables and schemas alike:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.public.events (id BIGINT);
+-- ERROR: 25006
+CREATE SCHEMA hyleon_ro.public;
+```
+
+```text
+ERROR:  25006
+ERROR:  25006
+```
+
+- `hyleon_ro` is the read-only catalog shipped with the deployment; write requests are rejected before the statement executes.
+- Switch to a writable catalog to write; `25006` does not change transaction state.
+
+**7. Session parameters**
+
+An unknown parameter returns `42704`; deployment-owned parameters return `55P02`; the session parameter `timezone` can be changed and `RESET` restores its default:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+RESET statement_timeout;
+-- ERROR: 55P02
+SET server_version = '17.0';
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+ERROR:  42704
+ERROR:  55P02
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- `statement_timeout` is not a runtime parameter in this version: `RESET` on it returns `42704` (unrecognized configuration parameter), and `SET` on the same name reports `42704` too instead of silently ignoring it.
+- `server_version` is owned by deployment config, so `SET` reports `55P02`; read-only parameters report the same.
+- `SET timezone` changes a reported setting, and the server follows up with another parameter status message; `RESET` restores the default `UTC`.
+
+**8. Prepared statements**
+
+`PREPARE name AS <statement>` registers a prepared statement in the session, `EXECUTE` runs it and `DEALLOCATE` returns the upper-case command tag `DROP <NAME>`; `PREPARE name (type)` with an explicit type list is not implemented yet and returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PREPARE list_events AS SELECT id, label FROM public.events ORDER BY id;
+EXECUTE list_events;
+DEALLOCATE list_events;
+-- ERROR: 0A000
+PREPARE stats(BIGINT) AS SELECT id FROM public.events WHERE id = $1;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ id | label
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+DROP LIST_EVENTS
+ERROR:  0A000
+```
+
+- `PREPARE` returns a `Success` result set (`(0 rows)`) and `EXECUTE` returns the query result; `DEALLOCATE` prints `DROP LIST_EVENTS`.
+- Prepared statements are session objects: a pooled connection that switches sessions must register them again; `EXECUTE` after `DEALLOCATE` returns `26000`.
+- `PREPARE` with a type list returns `0A000`; to pass parameters use `$1` and convert the type in the expression. See [PREPARE](/en/sql-language/other-statements/prepare/).
+
+**9. COPY ... FROM STDIN**
+
+`COPY ... FROM STDIN` has the client send data up to the `\.` end marker; the server replies with `COPY 2` and writes two rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.copy_events;
+CREATE TABLE public.copy_events (id BIGINT, label VARCHAR);
+COPY public.copy_events FROM STDIN WITH (FORMAT csv);
+1,alpha
+2,beta
+\.
+SELECT id, label FROM public.copy_events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+COPY 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- `COPY 2` is the copy completion tag and means two rows were written; the `SELECT` then reads those two rows back.
+- `COPY` may share a request with later statements, which run in order after the copy finishes; if the client never sends the end marker the copy hangs.
+- Separators and newlines in the data follow the `FORMAT csv` rules; the binary format requires matching column order and types, and its output cannot be pasted.
+
+**10. COPY ... TO STDOUT**
+
+`COPY ... TO STDOUT` writes the query result to the client as CSV: plain data, with no header and no row count:
+
+```sql
+\set VERBOSITY sqlstate
+COPY (SELECT id, label FROM analytics.public.copy_events ORDER BY id) TO STDOUT WITH (FORMAT csv);
+```
+
+```text
+1,alpha
+2,beta
+```
+
+- Rows are ordered by `ORDER BY id`; columns are comma-separated and rows are newline-separated, with none of psql's grid lines or `(N rows)`.
+- `COPY ... TO STDOUT` leaves the connection usable afterwards; later statements in the same request return their results in order after the copy data.
+- File paths are server-side; to write a client-local file use psql's `\copy`. See [COPY](/en/sql-language/other-statements/copy/).
+
+**11. COPY and later statements in one request**
+
+When `COPY ... TO STDOUT` shares one Query message with later statements, the server sends messages in the order “copy-out response → copy data → copy done → command tag → later results”. The block below writes one row from standard input and then counts rows in a single request; the `COPY 1` tag comes first and the query result follows:
+
+```sql
+\set VERBOSITY sqlstate
+COPY public.copy_events (id, label) FROM STDIN (FORMAT csv);
+3,gamma
+\.
+SELECT count(*) AS rows_seen FROM public.copy_events;
+```
+
+```text
+COPY 1
+ rows_seen
+-----------
+         3
+(1 row)
+```
+
+- In the copy-in phase the server first returns the copy-in response; the client sends the data as copy data messages and the end marker, and later statements queue until the copy finishes.
+- Later statements after copy-out also follow the copy data segment; a client that reads messages one by one (reads copy done before row descriptions) stays aligned.
+- When the copy fails, this copy rolls back and queued later statements do not run; clients must not assume later results arrive after a failed copy.
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| Connection refused | Auth failure or wrong listen address | Check config and client parameters |
+| Prepared statement missing | Connection pool switched sessions | Prepare within the session and pin sessions in pools |
+| COPY hangs | Client never sent end marker | Check complete data and end marker |
+| Transaction stays failed | Earlier error not rolled back | `ROLLBACK` then retry |
+| COMMIT outside transaction warns | No explicit transaction started | Normal; see `25P01` |
+| SET read-only param returns `55P02` | Deployment-owned or read-only | Edit deployment config or use a writable param |
+| Connection returns `3D000` | Database name missing | Check name or create catalog |
+| Auth keeps failing | Auth method mismatch | Check auth config and connection string |
+
+## Connection checks
+
+| Check | Approach | Expected |
+| --- | --- | --- |
+| Startup parameters | Send standard user, database, `application_name` and `options` | ParameterStatus reports version and timezone |
+| Auth method | Connect using deployment method | `trust` not used in shared environments |
+| Readiness | Check status byte before first query | `I` idle |
+| Simple query | Send multiple statements and observe error behaviour | Later statements skipped after error |
+| Extended query | Send Parse, Bind, Describe, Execute, Sync in rounds | Sync clears failure state after error |
+| Transaction state | Continue sending after failed transaction | `25P02` until rollback |
+| Copy in | Send copy data and end marker | Consume CopyInResponse in order |
+| Copy out | Read copy data and done | Later statement results follow the copy data in order |
+| Cancel | Cancel on separate connection with this session's BackendKeyData | Cancelled statement returns `57014`; connection stays usable |
+| Session parameters | Change reportable timezone then query | Another ParameterStatus arrives |
+| Disconnect cleanup | Reconnect after disconnect and check state | Uncommitted transaction rolled back; old statements unusable |
+| Protocol violation | Send non-copy message during copy | `08P01` and disconnect |
+
+- Pin sessions when reusing prepared statements; re-prepare after pools switch connections.
+- Never rely on error message text or full field sets; branch on SQLSTATE and readiness state.
+- `COMMIT`/`ROLLBACK` outside transactions only warn ( `25P01` ), not failures; failed explicit transactions must roll back first.
+
+- Pool tests confirm parameters, transactions and prepared statements never cross sessions and reset before return.
+- Disconnect cleanup releases portals, prepared statements and temporary objects while keeping committed data.
+- Do not send normal queries or non-copy messages during copy; protocol violations disconnect.
+- The server has no statement timeout parameter; configure client timeouts in drivers and cancellation returns 57014.
+
+## Protocol stage checks
+
+| Stage | Client action | Check |
+| --- | --- | --- |
+| Startup | Send startup message and standard parameters | User, database, application_name and options |
+| Auth | Respond to challenges per deployment | 28P01, 28000 and disconnects |
+| Enable | Read parameter status and backend key data | server_version, timezone and cancel key |
+| Query | Send simple or extended queries | Rounds, Sync and ready messages |
+| Transaction | Read status byte and commit or roll back | I, T, E and 25P02 |
+| COPY | Exchange copy messages and end marker | 08P01 and whole-batch rollback |
+| Cancel | Send cancel from a separate connection with backend key | 57014 and unchanged transaction state |
+| Close | Send terminate message | Uncommitted transactions roll back |
+
+- Never send the next round before receiving ready messages.
+- After errors handle Sync or rollback before further requests.
+- Record stage, SQLSTATE and transaction state.
+
+## Ready messages and errors
+
+| Ready status | Meaning | Client action |
+| --- | --- | --- |
+| I | Idle | Send the next statement |
+| T | In transaction | Commit or roll back |
+| E | Failed transaction | Roll back first; do not retry the statement |
+| Unknown byte | Protocol anomaly | Disconnect, rebuild and record 08P01 |
+
+- Further statements in failed transactions return 25P02.
+- Cancellation affects only the current statement and leaves transaction state unchanged.
+- Protocol errors and disconnects fall under class 08.
+
+## Auth and configuration boundaries
+
+| Setting | Effect | How to change |
+| --- | --- | --- |
+| Auth method | Determines handshake | Deployment configuration |
+| Session settings | Affect current session | SET or startup parameters |
+| Deployment-held settings | Data directory, resource limits and similar | Startup parameters return 55P02 |
+| Read-only settings | Version-like read-only items | Sessions cannot change; return 55P02 |
+| Reported settings | Send parameter status at startup and change | Client updates local values |
+| options | Applies settings during startup | Only session-changeable items |
+
+- Send standard startup keys only, without custom parameters.
+- Never write session parameters to sensitive log locations.
+- Failed auth establishes no session.
+
+## State machine checks
+
+| Current state | Input | Result state | Notes |
+| --- | --- | --- | --- |
+| Idle | BEGIN | In transaction | Starts explicit transaction |
+| In transaction | COMMIT | Idle | Commits successfully |
+| In transaction | ROLLBACK | Idle | Rolls back successfully |
+| In transaction | Statement error | Failed | Waits for rollback |
+| Failed | ROLLBACK | Idle | Restores usability |
+| Failed | Other statements | Failed | Returns 25P02 |
+| Any | Disconnect | Closed | Uncommitted transactions roll back |
+
+- Database-level DDL and maintenance statements inside transactions return 0A000.
+- Only SQL changes transaction state.
+- Client disconnects do not keep uncommitted transactions.
+
+## Connection pool integration
+
+| Item | Requirement | Check |
+| --- | --- | --- |
+| Session reset | Roll back, RESET parameters, return to default catalog | Run before returning connections |
+| Prepared statements | Per-connection caches | Clear after reconnects |
+| Temporary objects | Clean before return | Avoid polluting later requests |
+| Cancel requests | Use this connection's backend key | Do not affect other sessions |
+| Timeouts | Layer acquisition, statement and idle timeouts | Avoid accidental cancellation |
+| Reconnect | Rerun session initialisation after rebuild | Verify parameters and timezone |
+| Connection limits | Pool totals below max_connections | Keep operations headroom |
+
+## Verification methods
+
+| Check | Method | Expected |
+| --- | --- | --- |
+| Session establishment | Connect and run SELECT 1 | Returns 1 |
+| Transaction state | BEGIN, failing statement, ROLLBACK | 25P02 after error; recovered after rollback |
+| DDL boundaries | Create database inside transaction | Returns 0A000; table DDL stays inside |
+| Cancellation | Cancel a long query | Returns 57014; connection usable |
+| COPY | Send COPY and later statements | Read the copy data segment before later results |
+| Read-only | Writes on read-only instances | Returns 25006 |
+| Parameter status | SET timezone then read | Receives latest parameter status |
+
+## Checklist
+
+- Startup messages contain standard parameters only.
+- Auth matches deployment configuration.
+- Parameter status and backend key data are read.
+- Queries and Sync follow protocol rounds.
+- Ready state is read and failed transactions handled.
+- COPY reads its copy data segment per copy protocol and handles end markers.
+- Cancellation uses this connection's backend key.
+- Pooling resets sessions before return.
+- Errors branch on SQLSTATE and are recorded.
+- Examples and tests clean temporary objects.
+
+
+## Session parameter quick reference
+
+| Setting | Class | How to change | How to observe |
+| --- | --- | --- | --- |
+| timezone | Session, reported | SET | Parameter status or SHOW |
+| search_path | Session | SET | SHOW and name resolution |
+| database | Startup or USE | Connection string or USE | current_database() |
+| application_name | Startup parameter | Connection string | Session view |
+| options | Startup application | Connection string | Startup result and errors |
+| Data directory | Deployment-held | Not changeable in sessions | 55P02 |
+| Version-like read-only items | Read-only | Not changeable in sessions | 55P02 |
+| Grammar extension switches | Deployment-held | Configuration file | Startup logs |
+
+- Unknown settings are never silently ignored; handle by error code.
+- Session settings affect only the current session.
+- Reported settings resend parameter status after changes.
+
+## Protocol record
+
+| Field | Content |
+| --- | --- |
+| Time and version | Event time and server version |
+| Stage | Startup, auth, query, transaction, COPY, cancellation or close |
+| Session state | Ready status byte and session parameters |
+| Error | SQLSTATE and minimal statement |
+| Cancellation | Whether this connection's backend key was used |
+| Pooling | Whether pooled and whether reset |
+| Conclusion | Actions and retest results |
+
+- Never record passwords or full connection strings.
+- Record cancellation and transaction state separately.
+- Archive protocol anomalies under class 08.
+- Cross-reference protocol records with error codes.
+
+
+## Related
+
+- [system catalog](/en/internals/system-catalogs/)
+- [Architecture overview](/en/internals/architecture/)
+- [Connections and protocol](/en/clients/wire-protocol/)
+- [Drivers](/en/clients/drivers/)

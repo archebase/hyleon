@@ -1,0 +1,809 @@
+---
+title: 数据质量校验与异常筛查实测
+description: 快速开始：对一张埋了缺陷的订单表做质量体检——重复主键、空值、类型与格式、取值域、跨表孤儿行、分位数与 IQR/Z 分数离群值，合成规则报告、修复并复测，全部给出 psql 实测输出。
+sidebar:
+  order: 77
+---
+
+## 本章范围
+
+[聚合与分组](/tutorial/aggregation/)讲汇总，[查询写法](/tutorial/query-patterns/)与[临时查询与探索式分析](/tutorial/ad-hoc-analysis/)讲分析口径；本页把数据质量从“抽看一下”变成一套可重复执行的流程：先定义规则，再逐条量出违规行数，把结果合成一张校验报告，修复后用同一份报告复测。
+
+全页只建两张表：`analytics.public.customers`（7 行客户）与 `analytics.public.customer_orders`（11 行订单）。订单表故意埋了七类缺陷：重复主键、缺少客户编号、金额为空、负数金额、状态大小写不一致、日期超出窗口、客户编号指向不存在的客户；客户表里另有一个格式错误的邮箱，订单表里另有一个离群金额。每类缺陷都在前面的小节里被单独测出，最后统一收进报告并在修复后归零。
+
+本页示例在 `analytics` 库的 `public` schema 下实际执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。规则的分组与窗口细节见[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)，类型转换见[类型转换](/tutorial/casts/)，JSON 与列表的取值见[JSON 与列表](/tutorial/json/)。
+
+## 1. 准备示例库与表
+
+先清掉上一次留下的同名库再按示例路径重建 `analytics`，建好客户表与订单表并写入示例行。`DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 都返回单行 `ok` 结果集，`USE` 返回 `SET`，建 schema、建表与写入返回命令标签或 `Count` 表：
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE OR REPLACE TABLE public.customers (
+  customer_id BIGINT,
+  name VARCHAR,
+  email VARCHAR,
+  region VARCHAR
+);
+INSERT INTO public.customers VALUES
+  (101, 'Ada', 'ada@example.com', 'north'),
+  (102, 'Bo', 'bo@example.com', 'north'),
+  (103, 'Cy', 'cy@example.com', 'south'),
+  (104, 'Di', 'di-at-example.com', 'south'),
+  (105, 'Ed', 'ed@example.com', 'east'),
+  (106, 'Fi', 'fi@example.com', 'east'),
+  (107, 'Gu', 'gu@example.com', 'west');
+CREATE OR REPLACE TABLE public.customer_orders (
+  order_id BIGINT,
+  customer_id BIGINT,
+  amount DOUBLE,
+  status VARCHAR,
+  order_date DATE
+);
+INSERT INTO public.customer_orders VALUES
+  (1, 101, 120.00, 'paid', DATE '2024-03-01'),
+  (2, 102, 80.50, 'paid', DATE '2024-03-02'),
+  (3, 103, 55.00, 'paid', DATE '2024-03-02'),
+  (4, 104, 9999.00, 'paid', DATE '2024-03-03'),
+  (5, 101, NULL, 'pending', DATE '2024-03-03'),
+  (5, 101, NULL, 'pending', DATE '2024-03-03'),
+  (6, 105, -20.00, 'paid', DATE '2024-03-04'),
+  (7, 106, 40.00, 'PAID', DATE '2024-03-04'),
+  (8, 107, 60.00, 'cancelled', DATE '2025-12-31'),
+  (9, 999, 45.00, 'paid', DATE '2024-03-05'),
+  (10, NULL, 30.00, 'paid', DATE '2024-03-05');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     7
+(1 row)
+
+INSERT 0 7
+CREATE TABLE
+ Count
+-------
+    11
+(1 row)
+
+INSERT 0 11
+```
+
+- 订单表 11 行、客户表 7 行。订单 `5` 出现两行且五个字段完全相同（重复主键）；订单 `10` 的 `customer_id` 为空；订单 `5` 的 `amount` 为空（两行都空）；订单 `6` 的金额是 `-20`；订单 `7` 的状态写成 `PAID`；订单 `8` 的日期是 `2025-12-31`；订单 `9` 的 `customer_id` 是 `999`，客户表里没有这个编号。
+- 客户 `104` 的邮箱写成 `di-at-example.com`（少了 `@`）；订单 `4` 的金额 `9999` 相对其余订单是离群值。
+- 两张表都带 `CREATE OR REPLACE TABLE`，整页从头重跑时不会被同名对象挡住。
+
+## 2. 重复记录：按主键找多份
+
+重复主键是最先要查的缺陷：同一 `order_id` 出现多次时，后续的汇总与连接都会把一份订单算两遍。按 `order_id` 分组，只留下 `count(*) > 1` 的组，并按主键排序让结果确定：
+
+```sql
+USE analytics;
+SELECT order_id, count(*) AS copies
+FROM public.customer_orders
+GROUP BY order_id
+HAVING count(*) > 1
+ORDER BY order_id;
+```
+
+```text
+SET
+ order_id | copies
+----------+--------
+        5 |      2
+(1 row)
+```
+
+`order_id = 5` 有两份。只看主键组数还不知道重复的两行是否一模一样，再把五个字段一起分组，用 `copies` 列标出每份重复的条数：
+
+```sql
+USE analytics;
+SELECT order_id, customer_id, amount, status, order_date, count(*) AS copies
+FROM public.customer_orders
+GROUP BY order_id, customer_id, amount, status, order_date
+HAVING count(*) > 1
+ORDER BY order_id;
+```
+
+```text
+SET
+ order_id | customer_id | amount | status  | order_date | copies
+----------+-------------+--------+---------+------------+--------
+        5 |         101 |        | pending | 2024-03-03 |      2
+(1 row)
+```
+
+- 重复行按“分组计数 + `HAVING count(*) > 1`”找，结果按分组键排序；不用 `DISTINCT` 先看总行数，那样只能知道有重复、说不出是哪几行。
+- 五个字段一起分组时 `amount` 为空的行也参与分组（`GROUP BY` 把 NULL 当作同一组），所以两条完全一样的空金额行能被归到同一组。
+
+## 3. 必填键与空值
+
+必填字段的空值用条件聚合一次数清：`count(*) FILTER (WHERE ... IS NULL)` 对每个关键列各数一次，`total_rows` 用来核对行数：
+
+```sql
+USE analytics;
+SELECT
+  count(*) AS total_rows,
+  count(*) FILTER (WHERE order_id IS NULL) AS null_order_id,
+  count(*) FILTER (WHERE customer_id IS NULL) AS null_customer_id,
+  count(*) FILTER (WHERE amount IS NULL) AS null_amount,
+  count(*) FILTER (WHERE status IS NULL) AS null_status,
+  count(*) FILTER (WHERE order_date IS NULL) AS null_order_date
+FROM public.customer_orders;
+```
+
+```text
+SET
+ total_rows | null_order_id | null_customer_id | null_amount | null_status | null_order_date
+------------+---------------+------------------+-------------+-------------+-----------------
+         11 |             0 |                1 |           2 |           0 |               0
+(1 row)
+```
+
+- 11 行里 `customer_id` 空 1 行（订单 `10`）、`amount` 空 2 行（订单 `5` 的两条重复行）、`order_id`、`status` 与 `order_date` 都不空。
+- `FILTER (WHERE ...)` 的写法与 `SUM(CASE WHEN ... THEN 1 ELSE 0 END)` 等价，前者读起来更直白；`count(*) FILTER` 的列名按实测是 `count_star() FILTER (WHERE (...))`，这里给了别名 `null_customer_id` 等，结果列名更短也更好引用。
+
+## 4. 类型与格式：安全转换与正则
+
+原始数据常常以文本形式到达，直接 `CAST` 遇到一个坏值就会让整条脚本中断。先用 `try_cast` 把转不动的值变成 NULL，再对 NULL 计数，就能把“哪几行转不动”单独列出来：
+
+```sql
+USE analytics;
+SELECT raw, try_cast(raw AS DOUBLE) AS parsed
+FROM (VALUES ('12.5'), ('abc'), ('-3')) AS t(raw)
+ORDER BY raw;
+SELECT count(*) AS unparsable
+FROM (VALUES ('12.5'), ('abc'), ('-3')) AS t(raw)
+WHERE try_cast(raw AS DOUBLE) IS NULL;
+```
+
+```text
+SET
+ raw  | parsed
+------+--------
+ -3   |     -3
+ 12.5 |   12.5
+ abc  |
+(3 rows)
+
+ unparsable
+------------
+          1
+(1 row)
+```
+
+- `try_cast('abc' AS DOUBLE)` 返回 NULL，其余两个值正常转成数字并参与排序；`unparsable` 数出 1 行。
+- 需要报错而不是静默变空时用 `CAST`，失效分支见第 11 节 `22P02`。
+
+邮箱这类固定格式用正则校验：`regexp_matches` 命中返回 `t`、不命中返回 `f`，`WHERE NOT regexp_matches(...)` 留下格式不对的行：
+
+```sql
+USE analytics;
+SELECT customer_id, email
+FROM public.customers
+WHERE NOT regexp_matches(email, '^[^@\s]+@[^@\s]+\.[^@\s]+$')
+ORDER BY customer_id;
+```
+
+```text
+SET
+ customer_id |       email
+-------------+-------------------
+         104 | di-at-example.com
+(1 row)
+```
+
+- 正则 `'^[^@\s]+@[^@\s]+\.[^@\s]+$'` 要求恰好一个 `@`、两侧非空且不含空白、域名里至少有一个点；`customer_id = 104` 的 `di-at-example.com` 没有 `@`，被留下。
+- 正则写错（例如字符类没闭合）在解析期就报 `22P02`，见第 11 节。
+
+## 5. 取值域：范围、枚举与日期窗口
+
+取值域检查把三类越界写进同一个 `WHERE`：金额必须为正、状态只能是小写枚举值之一、日期不能晚于窗口上界。命中的行连同原值一起返回，方便直接看是哪一列越界：
+
+```sql
+USE analytics;
+SELECT order_id, amount, status, order_date
+FROM public.customer_orders
+WHERE amount <= 0
+   OR status NOT IN ('paid', 'pending', 'cancelled')
+   OR order_date > DATE '2024-12-31'
+ORDER BY order_id;
+```
+
+```text
+SET
+ order_id | amount |  status   | order_date
+----------+--------+-----------+------------
+        6 |    -20 | paid      | 2024-03-04
+        7 |     40 | PAID      | 2024-03-04
+        8 |     60 | cancelled | 2025-12-31
+(3 rows)
+```
+
+- 订单 `6` 金额 `-20` 越下界、订单 `7` 状态 `PAID` 不在枚举集合、订单 `8` 日期 `2025-12-31` 晚于 `2024-12-31`，三行命中。
+- `NOT IN` 区分大小写：`PAID` 与 `paid` 是两个不同的字符串，所以 `status NOT IN ('paid', 'pending', 'cancelled')` 能抓出大小写不一致。
+
+只看违规行还不够，状态的分布能看出枚举里哪些值写歪了。按 `status` 分组列出每个值出现的次数：
+
+```sql
+USE analytics;
+SELECT status, count(*) AS rows
+FROM public.customer_orders
+GROUP BY status
+ORDER BY status;
+```
+
+```text
+SET
+  status   | rows
+-----------+------
+ PAID      |    1
+ cancelled |    1
+ paid      |    7
+ pending   |    2
+(4 rows)
+```
+
+除了 `paid` 与 `cancelled` 这类合法值，还有单独成组的 `PAID`（1 行）与 `pending`（2 行）；`pending` 不在 `NOT IN` 的非法值里，但状态集合本身是否包含 `pending` 要以业务口径决定，分布表是核对口径的依据。
+
+## 6. 跨表引用完整性：孤儿行
+
+`customer_orders.customer_id` 引用 `customers.customer_id`。找出引用了不存在客户的行，用 `LEFT JOIN` 后筛 `c.customer_id IS NULL`；先排除 `o.customer_id IS NULL` 的行，把“缺编号”与“编号指向不存在的客户”分开算：
+
+```sql
+USE analytics;
+SELECT o.order_id, o.customer_id
+FROM public.customer_orders AS o
+LEFT JOIN public.customers AS c ON o.customer_id = c.customer_id
+WHERE o.customer_id IS NOT NULL
+  AND c.customer_id IS NULL
+ORDER BY o.order_id;
+```
+
+```text
+SET
+ order_id | customer_id
+----------+-------------
+        9 |         999
+(1 row)
+```
+
+- 订单 `9` 的 `customer_id = 999` 在客户表里找不到，是孤儿行；订单 `10` 的 `customer_id` 为空，属于第 3 节的必填缺陷，不计入这里。
+- 等价写法是 `NOT EXISTS (SELECT 1 FROM public.customers AS c WHERE c.customer_id = o.customer_id)`；`LEFT JOIN ... IS NULL` 在数据量大时更直观。
+
+## 7. 离群值筛查：分位数、IQR 与 Z 分数
+
+先看金额的分布：只统计 `amount IS NOT NULL AND amount > 0` 的行（空值与非正数已在前面单独计过，不重复算进来）。`round` 把均值与标准差保留两位，`quantile_cont` 给出四分位与中位数：
+
+```sql
+USE analytics;
+SELECT
+  count(*) AS priced_rows,
+  round(avg(amount), 2) AS mean,
+  round(stddev_samp(amount), 2) AS sd,
+  quantile_cont(amount, 0.25) AS q1,
+  quantile_cont(amount, 0.5) AS median,
+  quantile_cont(amount, 0.75) AS q3
+FROM public.customer_orders
+WHERE amount IS NOT NULL AND amount > 0;
+```
+
+```text
+SET
+ priced_rows |  mean   |   sd    |  q1   | median |   q3
+-------------+---------+---------+-------+--------+--------
+           8 | 1303.69 | 3513.55 | 43.75 |   57.5 | 90.375
+(1 row)
+```
+
+平均值被 `9999` 拉到 `1303.69`、标准差 `3513.55`，而中位数只有 `57.5`。用四分位距（IQR）给一个不依赖均值的判据：上界 = `q3 + 1.5 × IQR`、下界 = `q1 - 1.5 × IQR`，落在界外的行列为离群值：
+
+```sql
+USE analytics;
+WITH q AS (
+  SELECT
+    quantile_cont(amount, 0.25) AS q1,
+    quantile_cont(amount, 0.75) AS q3
+  FROM public.customer_orders
+  WHERE amount IS NOT NULL AND amount > 0
+)
+SELECT o.order_id, o.amount,
+  round(q.q1 - 1.5 * (q.q3 - q.q1), 2) AS lower_fence,
+  round(q.q3 + 1.5 * (q.q3 - q.q1), 2) AS upper_fence
+FROM public.customer_orders AS o CROSS JOIN q
+WHERE o.amount IS NOT NULL
+  AND (o.amount < q.q1 - 1.5 * (q.q3 - q.q1) OR o.amount > q.q3 + 1.5 * (q.q3 - q.q1))
+ORDER BY o.order_id;
+```
+
+```text
+SET
+ order_id | amount | lower_fence | upper_fence
+----------+--------+-------------+-------------
+        4 |   9999 |      -26.19 |      160.31
+(1 row)
+```
+
+再用 Z 分数（`(x - 均值) / 标准差`）核对同一批行，阈值取 `|z| > 1.5`：
+
+```sql
+USE analytics;
+WITH stats AS (
+  SELECT avg(amount) AS mean, stddev_samp(amount) AS sd
+  FROM public.customer_orders
+  WHERE amount IS NOT NULL AND amount > 0
+)
+SELECT o.order_id, o.amount, round((o.amount - s.mean) / s.sd, 2) AS z
+FROM public.customer_orders AS o CROSS JOIN stats AS s
+WHERE o.amount IS NOT NULL AND o.amount > 0
+  AND abs((o.amount - s.mean) / s.sd) > 1.5
+ORDER BY o.order_id;
+```
+
+```text
+SET
+ order_id | amount |  z
+----------+--------+------
+        4 |   9999 | 2.47
+(1 row)
+```
+
+- 两种判据都只标出订单 `4`（`9999`）：IQR 界是 `[-26.19, 160.31]`，Z 分数是 `2.47`。
+- 把订单 `4` 排除后再算一次均值、标准差与中位数，能看出均值型统计量对离群的敏感、中位数对它不敏感：
+
+```sql
+USE analytics;
+SELECT
+  'all priced rows' AS scope,
+  round(avg(amount), 2) AS mean,
+  round(stddev_samp(amount), 2) AS sd,
+  quantile_cont(amount, 0.5) AS median
+FROM public.customer_orders
+WHERE amount IS NOT NULL AND amount > 0
+UNION ALL
+SELECT
+  'without order 4',
+  round(avg(amount), 2),
+  round(stddev_samp(amount), 2),
+  quantile_cont(amount, 0.5)
+FROM public.customer_orders
+WHERE amount IS NOT NULL AND amount > 0 AND order_id <> 4
+ORDER BY scope;
+```
+
+```text
+SET
+      scope      |  mean   |   sd    | median
+-----------------+---------+---------+--------
+ all priced rows | 1303.69 | 3513.55 |   57.5
+ without order 4 |    61.5 |   30.43 |     55
+(2 rows)
+```
+
+- 排除订单 `4` 后均值从 `1303.69` 降到 `61.5`、标准差从 `3513.55` 降到 `30.43`，中位数只从 `57.5` 变成 `55`。汇报金额时用中位数或“去掉离群后的均值”，并在正文注明口径。
+- `1.5 × IQR` 与 `|z| > 1.5` 只是常用起点；阈值按业务选，脚本里写清用了哪个判据。
+
+## 8. 清洗子集上的分组汇总
+
+数据有缺陷时，分组汇总要显式写出过滤条件，别让违规行混进结果。按 `region` 汇总状态为 `paid`、金额为正、日期在窗口内的订单：
+
+```sql
+USE analytics;
+SELECT
+  c.region,
+  count(*) AS orders,
+  round(sum(o.amount), 2) AS total,
+  round(avg(o.amount), 2) AS average
+FROM public.customer_orders AS o
+JOIN public.customers AS c ON o.customer_id = c.customer_id
+WHERE o.amount > 0
+  AND o.status = 'paid'
+  AND o.order_date <= DATE '2024-12-31'
+GROUP BY c.region
+ORDER BY c.region;
+```
+
+```text
+SET
+ region | orders | total | average
+--------+--------+-------+---------
+ north  |      2 | 200.5 |  100.25
+ south  |      2 | 10054 |    5027
+(2 rows)
+```
+
+- `south` 的合计 `10054` 里有订单 `4` 的 `9999`，均值被拉到 `5027`；这正是要先做第 7 节离群值筛查的原因。修复后这份汇总会变（见第 10 节）。
+- 过滤条件 `o.amount > 0`、`o.status = 'paid'` 与 `o.order_date <= DATE '2024-12-31'` 与第 5 节的取值域规则一一对应。
+- 状态为 `pending` 的行与 `status` 为空的组不在这份汇总里；要涵盖就另写口径。
+
+## 9. 把规则合成一张校验报告
+
+前面各节是逐条查的。真正交付时把它们合成一张表：每条规则一个 `violations` 计数，再用 `violations > 0` 标出失败的规则，按失败优先、规则名排序。`UNION ALL` 把八条规则的结果拼起来：
+
+```sql
+USE analytics;
+WITH checks AS (
+  SELECT 'duplicate_order_id' AS rule, count(*) AS violations
+  FROM (SELECT order_id FROM public.customer_orders GROUP BY order_id HAVING count(*) > 1) AS d
+  UNION ALL
+  SELECT 'missing_customer_id', count(*)
+  FROM public.customer_orders WHERE customer_id IS NULL
+  UNION ALL
+  SELECT 'non_positive_amount', count(*)
+  FROM public.customer_orders WHERE amount <= 0
+  UNION ALL
+  SELECT 'status_out_of_set', count(*)
+  FROM public.customer_orders WHERE status NOT IN ('paid', 'pending', 'cancelled')
+  UNION ALL
+  SELECT 'order_date_out_of_window', count(*)
+  FROM public.customer_orders WHERE order_date > DATE '2024-12-31'
+  UNION ALL
+  SELECT 'orphan_customer', count(*)
+  FROM public.customer_orders AS o
+  WHERE o.customer_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM public.customers AS c WHERE c.customer_id = o.customer_id)
+  UNION ALL
+  SELECT 'bad_email_format', count(*)
+  FROM public.customers
+  WHERE NOT regexp_matches(email, '^[^@\s]+@[^@\s]+\.[^@\s]+$')
+  UNION ALL
+  SELECT 'amount_outlier_iqr', count(*)
+  FROM public.customer_orders AS o
+  CROSS JOIN (
+    SELECT quantile_cont(amount, 0.25) AS q1, quantile_cont(amount, 0.75) AS q3
+    FROM public.customer_orders WHERE amount IS NOT NULL AND amount > 0
+  ) AS q
+  WHERE o.amount IS NOT NULL AND o.amount > 0
+    AND (o.amount < q.q1 - 1.5 * (q.q3 - q.q1) OR o.amount > q.q3 + 1.5 * (q.q3 - q.q1))
+)
+SELECT rule, violations, violations > 0 AS fail
+FROM checks
+ORDER BY fail DESC, rule;
+```
+
+```text
+SET
+           rule           | violations | fail
+--------------------------+------------+------
+ amount_outlier_iqr       |          1 | t
+ bad_email_format         |          1 | t
+ duplicate_order_id       |          1 | t
+ missing_customer_id      |          1 | t
+ non_positive_amount      |          1 | t
+ order_date_out_of_window |          1 | t
+ orphan_customer          |          1 | t
+ status_out_of_set        |          1 | t
+(8 rows)
+```
+
+- 八条规则各命中 1 行，`fail` 全为 `t`：重复主键、缺少客户编号、非正金额、状态越界、日期越窗、孤儿客户、邮箱格式错误与 IQR 离群值。
+- 规则名用英文小写下划线，便于脚本按名字分支；`ORDER BY fail DESC, rule` 让失败的规则排在前面，结果行序确定。
+- 报告里的 `amount_outlier_iqr` 用子查询现算四分位，不依赖前面的输出，整条 SQL 单独拿出来也能跑。
+
+## 10. 修复并复测
+
+修复按规则逐类处理：重复行用 `CREATE OR REPLACE TABLE ... AS SELECT DISTINCT` 去掉（CTAS 的标签是 `SELECT N`）；状态统一成小写；把孤儿行与缺编号行指向存在的客户；把非正金额与离群金额改成合理值；把日期移回窗口内；最后修好邮箱：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.customer_orders AS
+SELECT DISTINCT order_id, customer_id, amount, status, order_date
+FROM public.customer_orders;
+UPDATE public.customer_orders SET status = lower(status) WHERE status <> lower(status);
+UPDATE public.customer_orders SET customer_id = 101 WHERE order_id = 9;
+UPDATE public.customer_orders SET customer_id = 102 WHERE customer_id IS NULL;
+UPDATE public.customer_orders SET amount = 25.00 WHERE order_id = 6;
+UPDATE public.customer_orders SET amount = 99.00 WHERE order_id = 4;
+UPDATE public.customer_orders SET order_date = DATE '2024-03-06' WHERE order_id = 8;
+UPDATE public.customers SET email = 'di@example.com' WHERE customer_id = 104;
+```
+
+```text
+SET
+SELECT 10
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+```
+
+- `CREATE OR REPLACE TABLE ... AS SELECT DISTINCT` 返回 `SELECT 10`，说明去重后剩 10 行（订单 `5` 从 2 份变成 1 份）；随后 7 条 `UPDATE` 各返回 `UPDATE 1`。
+- 每条 `UPDATE` 都用主键或明确的谓词定位一行，不用“全部改掉”再靠复查兜底。
+- 当前版本的 `UPDATE` / `DELETE` 不支持 `RETURNING`（返回 `0A000`，见第 11 节）；需要看改了哪些行，就在 `UPDATE` 前后各查一次。
+
+修复后用同一份报告复测：
+
+```sql
+USE analytics;
+WITH checks AS (
+  SELECT 'duplicate_order_id' AS rule, count(*) AS violations
+  FROM (SELECT order_id FROM public.customer_orders GROUP BY order_id HAVING count(*) > 1) AS d
+  UNION ALL
+  SELECT 'missing_customer_id', count(*)
+  FROM public.customer_orders WHERE customer_id IS NULL
+  UNION ALL
+  SELECT 'non_positive_amount', count(*)
+  FROM public.customer_orders WHERE amount <= 0
+  UNION ALL
+  SELECT 'status_out_of_set', count(*)
+  FROM public.customer_orders WHERE status NOT IN ('paid', 'pending', 'cancelled')
+  UNION ALL
+  SELECT 'order_date_out_of_window', count(*)
+  FROM public.customer_orders WHERE order_date > DATE '2024-12-31'
+  UNION ALL
+  SELECT 'orphan_customer', count(*)
+  FROM public.customer_orders AS o
+  WHERE o.customer_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM public.customers AS c WHERE c.customer_id = o.customer_id)
+  UNION ALL
+  SELECT 'bad_email_format', count(*)
+  FROM public.customers
+  WHERE NOT regexp_matches(email, '^[^@\s]+@[^@\s]+\.[^@\s]+$')
+  UNION ALL
+  SELECT 'amount_outlier_iqr', count(*)
+  FROM public.customer_orders AS o
+  CROSS JOIN (
+    SELECT quantile_cont(amount, 0.25) AS q1, quantile_cont(amount, 0.75) AS q3
+    FROM public.customer_orders WHERE amount IS NOT NULL AND amount > 0
+  ) AS q
+  WHERE o.amount IS NOT NULL AND o.amount > 0
+    AND (o.amount < q.q1 - 1.5 * (q.q3 - q.q1) OR o.amount > q.q3 + 1.5 * (q.q3 - q.q1))
+)
+SELECT rule, violations, violations > 0 AS fail
+FROM checks
+ORDER BY fail DESC, rule;
+```
+
+```text
+SET
+           rule           | violations | fail
+--------------------------+------------+------
+ amount_outlier_iqr       |          0 | f
+ bad_email_format         |          0 | f
+ duplicate_order_id       |          0 | f
+ missing_customer_id      |          0 | f
+ non_positive_amount      |          0 | f
+ order_date_out_of_window |          0 | f
+ orphan_customer          |          0 | f
+ status_out_of_set        |          0 | f
+(8 rows)
+```
+
+八条规则的 `violations` 全部为 `0`、`fail` 全为 `f`。再看修复后的分组汇总，`south` 回到了 `154`、`average` 为 `77`，`north` 变成 `4` 单（订单 `9`、`10` 补上了客户编号）并多了 `east` 的 2 单：
+
+```sql
+USE analytics;
+SELECT
+  c.region,
+  count(*) AS orders,
+  round(sum(o.amount), 2) AS total,
+  round(avg(o.amount), 2) AS average
+FROM public.customer_orders AS o
+JOIN public.customers AS c ON o.customer_id = c.customer_id
+WHERE o.amount > 0
+  AND o.status = 'paid'
+  AND o.order_date <= DATE '2024-12-31'
+GROUP BY c.region
+ORDER BY c.region;
+```
+
+```text
+SET
+ region | orders | total | average
+--------+--------+-------+---------
+ east   |      2 |    65 |    32.5
+ north  |      4 | 275.5 |   68.88
+ south  |      2 |   154 |      77
+(3 rows)
+```
+
+- 修复前后的数字对得上：`south` 从 `10054` 降到 `154`（去掉了 `9999` 的离群值，并有补编号的订单落入），三个 `region` 的总额从两行（`north` `200.5`、`south` `10054`）变成三行（`east` `65`、`north` `275.5`、`south` `154`）。
+- 修完只说明规则过了；下游如果缓存了旧汇总，需要在修复后重跑一次。
+
+## 11. 错误分支
+
+质量校验脚本最常见的错误是把“坏数据”当成“要报错”：`CAST` 遇到坏值会中断整段脚本，而 `try_cast` 只把坏值变成 NULL。下面五条是这一页最常撞上的错误，逐条实测。
+
+错误一：`UPDATE` 带 `RETURNING` 在当前版本不支持，返回 `0A000`；改为 `UPDATE` 前后各查一次：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+UPDATE public.customer_orders SET status = 'paid' WHERE order_id = 1 RETURNING order_id;
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+错误二：`CAST('abc' AS INTEGER)` 转不动，返回 `22P02`；用 `try_cast` 可以把坏值变成 NULL 而不中断：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT CAST('abc' AS INTEGER);
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+错误三：`quantile_cont` 只接受数值列，传 `VARCHAR` 的 `status` 返回 `42883`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT quantile_cont(status, 0.5) FROM public.customer_orders;
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+错误四：表名写错或表已被清理时查询返回 `42P01`；正则表达式写坏（字符类没有闭合）在解析期返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT regexp_matches('x', '[unclosed');
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+- 每个错误只用一行 `-- ERROR: <SQLSTATE>` 标在真正报错的那句语句上方；同块的 `USE analytics` 照常成功，输出里的 `SET` 来自它。
+- 只把 SQLSTATE 当分支依据，不要匹配错误消息文本；错误码的完整清单见[错误码](/appendixes/errors/)。
+
+## 12. 清理示例对象
+
+确认数字无误后清理本页创建的对象：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.customer_orders;
+DROP TABLE IF EXISTS public.customers;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+DROP TABLE
+DROP TABLE
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 清理顺序是先删表、再 `USE hyleon` 离开 `analytics`、最后 `DROP DATABASE` 与 `PURGE DATABASE`；删表返回 `DROP TABLE`，删库与清理返回 `ok` 结果集。
+- 清理后 `analytics` 不再存在；要重新演练从第 1 节开始。
+
+## 13. 检查清单
+
+- 规则先写清：每条规则给出名称、谓词与阈值（如 `1.5 × IQR`、日期窗口上界），并写进报告 SQL。
+- 重复按“分组计数 + `HAVING count(*) > 1`”找，结果按分组键排序；只看总行数说不出是哪几行。
+- 空值用 `count(*) FILTER (WHERE ... IS NULL)` 逐列数，同时给出 `total_rows` 核对。
+- 外部文本用 `try_cast` 探出坏值，需要报错时再用 `CAST`；正则用 `regexp_matches` 并对 `WHERE NOT` 过滤。
+- 取值域的三类越界（范围、枚举、日期窗口）放同一个 `WHERE`；枚举大小写不一致单独用分布表核对。
+- 孤儿行用 `LEFT JOIN ... c.customer_id IS NULL` 找，先排除外键为 NULL 的行。
+- 离群值用 IQR 与 Z 分数两种判据交叉核对，并把均值与中位数都算出来对照。
+- 修复后必须用同一份报告复测，再重跑分组汇总确认口径变化。
+- 清理示例对象，确认没有遗留的库、表与后台进程。
+
+## 14. 限制与常见问题
+
+| 限制或问题 | 实测行为 | 处理 |
+| --- | --- | --- |
+| `UPDATE` / `DELETE ... RETURNING` | 返回 `0A000`，当前版本不支持 | 改前后各查一次 |
+| `CAST` 遇到坏值 | 返回 `22P02`，脚本中断 | 先用 `try_cast` 探出坏值 |
+| `quantile_cont` 传 `VARCHAR` | 返回 `42883` | 只对数值列传 |
+| 正则写坏 | 解析期返回 `22P02` | 检查字符类与转义 |
+| 表名写错或已清理 | 返回 `42P01` | 先确认对象存在，或重跑第 1 节 |
+| 金额为负或为零 | 范围规则命中 | 按口径修正或剔除 |
+| `NOT IN` 的大小写 | `PAID` 与 `paid` 视为不同值 | 统一大小写后再查枚举 |
+| 重复主键 | 汇总与连接会重复计数 | 先按主键去重再汇总 |
+| 外键为 NULL | `LEFT JOIN` 也会标出，混进孤儿计数 | 先排除 `customer_id IS NULL` |
+| 均值被离群值拉高 | 汇总失真 | 用中位数或去掉离群后的均值 |
+| `DISTINCT` 直接去重 | 只能看行数变化，不知道哪几行重复 | 先分组计数再定位 |
+
+- 数据质量校验与[事务与回滚](/tutorial/transactions/)的分工：本页只读、校验与定点修复，事务边界与失败回滚见事务页。
+- 错误处理的通用模式（重试、按 SQLSTATE 分支）见[客户端错误处理](/clients/error-handling/)。
+
+## 15. 相关
+
+- [聚合与分组](/tutorial/aggregation/)
+- [查询写法](/tutorial/query-patterns/)
+- [临时查询与探索式分析](/tutorial/ad-hoc-analysis/)
+- [报表查询](/tutorial/reporting/)
+- [类型转换](/tutorial/casts/)
+- [正则表达式](/tutorial/regex/)
+- [JSON 与列表](/tutorial/json/)
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)
+- [数据修改完整指南](/sql-language/guides/data-modification/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

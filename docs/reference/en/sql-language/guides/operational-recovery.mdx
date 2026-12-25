@@ -1,0 +1,441 @@
+---
+title: Operational diagnosis and recovery guide
+description: "Diagnosis and repair paths for six common operational problems: session environment, object state, accidental deletion recovery, dependent views, maintenance inside a transaction and error codes, all with measured psql output and error branches."
+sidebar:
+  order: 42
+---
+
+## Scope
+
+This guide collects the six problems operators hit most often into runnable diagnosis and repair paths: the session environment is wrong (current catalog, default schema, search path, temporary directory), the object is missing or deleted (`live` / `dropped` / `purged`), an accidental deletion needs restore or rebuild, a view depends on a dropped base table, a maintenance statement is stuck in a transaction, and an error code needs locating. Each path gives the diagnosis query, the repair action and the measured output.
+
+Full object lifecycle semantics are in the [Schema lifecycle and object ownership guide](/en/sql-language/guides/schema-lifecycle/) and [Storage and lifecycle](/en/administration/storage-and-lifecycle/); setting scope rules are in the [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/), temporary directories and memory limits in the [Temporary directory and memory limits guide](/en/sql-language/guides/temp-directory-and-memory/); maintenance options are in the [Data maintenance guide](/en/sql-language/guides/data-maintenance/); the full SQLSTATE table is in [Error codes](/en/appendixes/errors/).
+
+Examples run in the `analytics` database and use the object names `ops_demo` and `ops_view`. Every scenario starts by rebuilding `analytics` and `ops_demo`, so any section can be re-run on its own. Output is captured with `psql -X -P pager=off` and trailing spaces are stripped; error SQLSTATEs are captured with `\set VERBOSITY sqlstate`. The `temp_directory` path and the `max_memory` value vary with deployment and machine size; the prose only names the fields.
+
+## 1. Session environment
+
+First build the example database and table shared by this page: switch to the default catalog, clear any same-named `analytics` and `ops_demo`, rebuild them and insert two rows. Every later scenario starts from this state; the preparation block uses `IF EXISTS` and `PURGE` so it can be re-run:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.ops_demo;
+DROP VIEW IF EXISTS public.ops_view;
+PURGE TABLE IF EXISTS public.ops_demo;
+CREATE TABLE public.ops_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.ops_demo VALUES (1, 'a'), (2, 'b');
+SELECT id, label FROM public.ops_demo ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+DROP VIEW
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+- `DROP DATABASE IF EXISTS` and `PURGE DATABASE IF EXISTS` both return an `ok` result set; `USE`, `DROP TABLE` and `DROP VIEW` return command tags; `CREATE TABLE` returns a `Count` result set followed by its command tag.
+- `ops_demo` has two columns, `id` and `label`, and two rows; later scenarios drop it, restore it and reference it from a view.
+
+With that in place, confirm which catalog the session is connected to, what the default schema is, and where the search path and temporary directory point. These values decide whether later queries can resolve objects and where temporary files land. Reading them out is always the first diagnosis step:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+RESET ALL;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SHOW search_path;
+SHOW temp_directory;
+SHOW max_memory;
+SHOW enable_external_file_cache;
+```
+
+```text
+SET
+RESET
+ catalog | schema
+---------+--------
+ hyleon   | public
+(1 row)
+
+ search_path
+--------------
+ hyleon.public
+(1 row)
+
+ temp_directory
+----------------
+ .tmp
+(1 row)
+
+ max_memory
+------------
+ 38.3 GiB
+(1 row)
+
+ enable_external_file_cache
+----------------------------
+ t
+(1 row)
+```
+
+- `current_database()` is the session catalog and `current_schema()` the default schema; `SHOW search_path` gives the resolution order, where `hyleon.public` means the current catalog's `public` first.
+- After `RESET`, `temp_directory` reads `.tmp`: that is the setting-layer reset value, not a usable directory. The deployment's real path is derived from its metadata location; check it with `SHOW` and do not treat the example path as a fixed contract.
+- `max_memory` is derived from machine size; `enable_external_file_cache` is on by default. `RESET ALL` first clears temporary changes made in this session and then gives the baseline.
+- Switching the session to `analytics` changes the catalog and the search path together:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+RESET ALL;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SHOW search_path;
+```
+
+```text
+SET
+RESET
+  catalog  | schema
+-----------+--------
+ analytics | public
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+```
+
+- `USE <catalog>` switches the session's default catalog, and `search_path` becomes `<catalog>.public` with it. Without `USE` the session connects to `hyleon`, so `public.events` resolves to `hyleon` rather than `analytics`.
+- Temporary changes to the search path use `SET search_path`; `RESET search_path` leaves an empty string, not `public`. To get back to the default, `USE` again or `SET` explicitly:
+
+```sql
+\set VERBOSITY sqlstate
+SET search_path = 'public';
+SHOW search_path;
+RESET search_path;
+SHOW search_path;
+```
+
+```text
+SET
+ search_path
+--------------
+ hyleon.public
+(1 row)
+
+RESET
+ search_path
+-------------
+(1 row)
+```
+
+- `SET search_path = 'public'` does not change the `hyleon.public` already resolved in this session; the empty string read after `RESET search_path` is what has to be fixed explicitly.
+- Point the temporary directory at another path, then reset it, to confirm the change took effect and can be undone:
+
+```sql
+\set VERBOSITY sqlstate
+SET temp_directory = '/tmp/hyleon-example/tmpdir';
+SHOW temp_directory;
+RESET temp_directory;
+SHOW temp_directory;
+```
+
+```text
+SET
+      temp_directory
+---------------------------
+ /tmp/hyleon-example/tmpdir
+(1 row)
+
+RESET
+ temp_directory
+----------------
+ .tmp
+(1 row)
+```
+
+- `SET temp_directory` only assigns a string and does not check that the directory exists; after `RESET` the value is back to the `.tmp` reset value.
+
+| Symptom | Diagnosis query | Action |
+| --- | --- | --- |
+| A table looks missing but should exist | `current_database()`, `SHOW search_path` | `USE <catalog>` first; write fully qualified names |
+| A search-path change had no effect | `SHOW search_path` | Session `SET` only affects the current connection; set it again after reconnecting |
+| Temporary files land in an unexpected directory | `SHOW temp_directory` | `SET` it explicitly in the session, or change the configuration file and restart |
+| Memory limit does not match expectations | `SHOW max_memory` | Check it against the deployment configuration; do not treat example values as a contract |
+
+## 2. Object missing: check the state first
+
+An object lifecycle has three states: `live` (readable and writable), `dropped` (logically deleted, restorable with `RESTORE`), and `purged` (physically removed, unrecoverable). When a table name cannot be resolved, check `pg_relations` first to see which state it is in, then decide between restore and rebuild. The `ops_demo` left by the section 1 preparation block has two rows; drop it here and read its state in `pg_relations`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.ops_demo;
+SELECT object_name, object_type, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+DROP TABLE
+ object_name | object_type |  state
+-------------+-------------+---------
+ analytics   | database    | live
+ public      | schema      | live
+ ops_demo    | table       | dropped
+(3 rows)
+```
+
+- `DROP TABLE` only returns the `DROP TABLE` command tag; the object row stays and its state changes from `live` to `dropped`.
+- Querying `pg_relations` with `state = 'live'` hides deleted tables; do not filter out `dropped` rows during diagnosis, or you will wrongly conclude the table never existed.
+- While the name is held by a `dropped` row, creating a table with the same name returns `42P07`; use `RESTORE TABLE` to recover or `PURGE TABLE` to remove it physically.
+
+| State | How it is reached | Queryable | Recovery |
+| --- | --- | --- | --- |
+| `live` | Created or `RESTORE` | Yes | — |
+| `dropped` | `DROP TABLE` | No, returns `42P01` | `RESTORE TABLE` |
+| `purged` | `PURGE TABLE` | No; the row is gone | Unrecoverable, rebuild only |
+
+## 3. Recovering an accidental deletion: `RESTORE` or rebuild
+
+When the table is in the `dropped` state, `RESTORE TABLE` brings it back to `live` with its data and row count intact:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+RESTORE TABLE public.ops_demo;
+SELECT count(*) AS rows_restored FROM public.ops_demo;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ rows_restored
+---------------
+             2
+(1 row)
+```
+
+- `RESTORE TABLE` returns an `ok` result set; the row count is the 2 rows from before the delete, so nothing was lost.
+- `RESTORE` on a table that is already `live` returns `42P07`; check `state` as in the previous section before restoring.
+- If the table was `PURGE`d before the delete, the object row is gone and `RESTORE` cannot find it, returning `42P01`; rebuilding is the only option:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+RESTORE TABLE public.ops_missing;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- Adding `PURGE` after a delete makes it unrecoverable; confirm the deletion scope before running it and do not `PURGE` casually.
+
+## 4. Views and dependent objects
+
+A view's dependency does not become invalid when its base table is dropped: the definition stays and queries fail with `42P01`; restoring the base table makes the view usable again. Create a view and query it once:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.ops_view;
+CREATE VIEW public.ops_view AS SELECT id, label FROM public.ops_demo;
+SELECT count(*) AS view_rows FROM public.ops_view;
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+ view_rows
+-----------
+         2
+(1 row)
+```
+
+Drop the base table and query the dependent view:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.ops_demo;
+```
+
+```text
+SET
+DROP TABLE
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) AS view_rows_after_drop FROM public.ops_view;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+Restore the base table and the view works again:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+RESTORE TABLE public.ops_demo;
+SELECT count(*) AS view_rows_after_restore FROM public.ops_view;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ view_rows_after_restore
+-------------------------
+                       2
+(1 row)
+```
+
+- After dropping the base table the view definition is still in `pg_views`, but the query cannot resolve the base table and returns `42P01`; the view itself needs no rebuild.
+- `RESTORE TABLE` brings the base table back to `live`, so the view is immediately queryable with the same row count. Restore before rebuilding: a rebuild creates a new object and a new data directory, and whether the view points at it depends on the name and definition.
+- If the base table has already been `PURGE`d, the view cannot be recovered automatically; rebuild the base table first and the view definition can point at the same-named table again. Check the column names and types referenced by `pg_views.definition` before rebuilding.
+
+## 5. Maintenance stuck in a transaction
+
+Maintenance statements and database-level DDL (`CREATE`/`DROP DATABASE`, `RESTORE`, `PURGE`) must run in autocommit mode. Running them inside an explicit transaction returns `0A000` and the transaction enters a failed state; the repair order is `ROLLBACK` and then re-run the single statement, never continue in the failed transaction. Table, schema, index and column DDL commits or rolls back with the transaction:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.ops_demo VALUES (3, 'c');
+-- ERROR: 0A000
+OPTIMIZE TABLE public.ops_demo;
+ROLLBACK;
+SELECT count(*) AS rows_after_rollback FROM public.ops_demo;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  0A000
+ROLLBACK
+ rows_after_rollback
+---------------------
+                   2
+(1 row)
+```
+
+- The `INSERT` made earlier in the transaction is also undone by `ROLLBACK`, so the row count is back to 2; `0A000` means the capability is not implemented, here because the maintenance statement is not supported inside a transaction.
+- `OPTIMIZE`, `VACUUM` and `ANALYZE TABLE` run in autocommit mode and return `0A000` inside a transaction; index maintenance modes `CREATE INDEX ... WITH (mode = ...)` can run inside a transaction but take effect immediately and are not rolled back. After a failure, confirm the `ROLLBACK` was not skipped.
+- When you need "write first, then maintain", split it into two session actions: commit the write first, then run the maintenance statement on its own.
+
+| Symptom | SQLSTATE | Cause | Action |
+| --- | --- | --- | --- |
+| `OPTIMIZE`/`VACUUM`/`ANALYZE TABLE` inside a transaction | `0A000` | Maintenance statements do not support explicit transactions | `ROLLBACK` first, then re-run in autocommit mode |
+| Sending statements after a failed transaction | `25P02` | The transaction is in the failed state | `ROLLBACK` immediately; do not retry the original statement |
+| `SAVEPOINT` or `ROLLBACK TO SAVEPOINT` | `42601` | This version has no savepoints | Roll back the whole transaction or compensate in the application |
+| Creating tables or writing to a read-only catalog | `25006` | The catalog is read-only or a read-only replica | Switch to a writable catalog; retrying is pointless |
+
+## 6. Locating common error codes
+
+The following group triggers one error per scenario; the `-- ERROR:` comments show the expected SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+DROP TABLE public.ops_missing;
+-- ERROR: 42P07
+CREATE TABLE public.ops_demo (id BIGINT);
+-- ERROR: 42601
+SAVEPOINT s1;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42601
+```
+
+- `42P01`: the object name does not resolve, or the object was `PURGE`d; check `pg_relations` and `search_path` first.
+- `42P07`: an object with that name already exists, typically when creating a table while the name is `live` or `dropped`; `RESTORE` or pick another name first.
+- `42601`: syntax error, including unsupported savepoints and unsupported transaction isolation syntax.
+- Not every error appears as `ERROR:`: `COMMIT`/`ROLLBACK` outside a transaction emit `WARNING:  <SQLSTATE>` (for example `25P01`), and a repeated `BEGIN` inside a transaction is `25001`; distinguish "statement failed" from "notice" by severity level.
+- SQLSTATE is the stable contract and message text changes between versions; scripts branch on SQLSTATE, never on message text. The full table is in [Error codes](/en/appendixes/errors/).
+
+## 7. Diagnosis checklist
+
+| Check | Command or query | Pass criterion |
+| --- | --- | --- |
+| Session environment | `SELECT current_database(), current_schema(); SHOW search_path;` | catalog, schema and search path match expectations |
+| Temporary directory and memory | `SHOW temp_directory; SHOW max_memory;` | Consistent with the deployment configuration; do not rely on the value after `RESET` |
+| Object state | `pg_catalog.pg_relations` filtered by `catalog_name` | The target object's `state` is `live`, or you know it needs `RESTORE` |
+| Restore result | Row count after `RESTORE TABLE` | `ok` result set and the same row count as before the delete |
+| Dependent view | Query the view after dropping the base table | `42P01` is expected; the view works again after `RESTORE` |
+| Maintenance and session | Whether `OPTIMIZE` runs inside a transaction | Run in autocommit mode; `ROLLBACK` first if inside a transaction |
+| Error codes | Capture with `\set VERBOSITY sqlstate` | Matches the `-- ERROR: <SQLSTATE>` comment |
+
+- The diagnosis order is fixed: read the session environment, check object state, check dependent objects, then read the error code; change one variable per step and re-run the same query to compare.
+- Confirm object state and cleanup scope before recovery actions; `PURGE` is irreversible.
+- Clean up example objects when done; the difference between `DROP TABLE` and `PURGE TABLE` is in [Storage and lifecycle](/en/sql-language/guides/schema-lifecycle/).
+
+## Related
+
+- [Session context and session identity, measured](/en/sql-language/guides/session-context/)
+- [Storage and lifecycle](/en/sql-language/guides/schema-lifecycle/)
+- [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/)
+- [Temporary directory and memory limits guide](/en/sql-language/guides/temp-directory-and-memory/)
+- [Data maintenance guide](/en/sql-language/guides/data-maintenance/)
+- [Schema evolution and column changes guide](/en/sql-language/guides/schema-evolution/)
+- [Error codes](/en/appendixes/errors/)
+- [SQL language guides](/en/sql-language/guides/)

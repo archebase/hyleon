@@ -1,0 +1,227 @@
+---
+title: 配置变更与故障处置
+description: 核对生效配置、按 SQLSTATE 分类故障、核对事务与对象状态，并给出修复后的复测与回归顺序。
+sidebar:
+  order: 58
+---
+
+## 本章范围
+
+本页把配置改动与线上故障都当成可复核的流程：改配置前取基线、改后核对生效值；报错先按 SQLSTATE 分类，再查事务与对象状态，最后复现、修复与复测。配置键与默认值见[配置参考](/administration/configuration/)与[配置索引](/appendixes/config-index/)，错误码含义见[错误码](/appendixes/errors/)，排障全表见[常见错误排查](/administration/troubleshooting-errors/)。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；示例只写 SQLSTATE，不粘贴消息文本。
+
+## 1. 生效配置核对
+
+启动时写入的设置在会话里直接可读：`SHOW` 读单个值，`current_setting()` 在表达式里读。改配置前先把这几个值记成基线：
+
+```sql
+SHOW hyleon_default_catalog;
+SHOW TimeZone;
+SELECT current_setting('hyleon_default_catalog') AS catalog,
+       current_setting('search_path') AS search_path;
+```
+
+```text
+ hyleon_default_catalog
+-----------------------
+ hyleon
+(1 row)
+
+ TimeZone
+----------
+ UTC
+(1 row)
+
+ catalog | search_path
+---------+--------------
+ hyleon   | hyleon.public
+(1 row)
+```
+
+- `hyleon_default_catalog` 来自 `server.default_catalog`，`TimeZone` 来自 `session.timezone`；`search_path` 的默认值 `<catalog>.public` 随默认 catalog 变化。
+- 配置文件键在启动期生效；启动后用 `SET` 只改当前会话，不回写文件。
+- 部署级只读设置（`hyleon_metadata_*`、`server_version`、`active_grammar_extensions`）在会话里改返回 `55P02`。
+
+## 2. 会话设置的临时改动
+
+需要临时切换时区或参数时用 `SET`，验证完用 `RESET` 回到启动值；`SET` 只影响当前连接，不影响其它会话：
+
+```sql
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- `RESET` 回到启动值（这里是 `UTC`），而不是删除设置；对未知设置 `RESET` 返回 `42704`。
+- 持久生效的改动写回配置文件并重启，再用上一节的基线查询核对。
+- 改动前记录要改的键、目标值与回退值；改动后核对 `--print-config` 与启动退出码。
+
+## 3. 配置类错误的 SQLSTATE
+
+配置与设置类错误按 SQLSTATE 分类，连续执行四条错误语句时 psql 按顺序输出：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 55P02
+SET hyleon_metadata_path = '/tmp/hyleon-example/other-metadata.db';
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 22P02
+SET threads = 'not-a-number';
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE txn_ddl_db LOCATION '/tmp/hyleon-example/txn_ddl_db';
+ROLLBACK;
+-- ERROR: 42601
+SAVEPOINT sp1;
+```
+
+```text
+ERROR:  55P02
+ERROR:  42704
+ERROR:  22P02
+BEGIN
+ERROR:  0A000
+ROLLBACK
+ERROR:  42601
+```
+
+| 触发条件 | 实测 SQLSTATE | 处理 |
+| --- | --- | --- |
+| 改部署级只读设置 | `55P02` | 改配置文件并重启 |
+| 设置名不存在 | `42704` | 查[配置索引](/appendixes/config-index/) |
+| 值的类型或范围不合法 | `22P02` | 按设置类型改值 |
+| 显式事务里执行数据库级 DDL 或维护语句 | `0A000` | 回滚后自动提交执行；表、schema、索引与列 DDL 随事务 |
+| `SAVEPOINT` 写法 | `42601` | 拆语句或用应用层补偿 |
+
+## 4. 故障分类与第一手证据
+
+收到报错先收集第一手证据，再判断类别；按 SQLSTATE 分支，不匹配消息文本。示例接续前面的示例状态：`analytics` 已建、`analytics.public.events` 存在且 `public` schema 可写。
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 42601
+CREATE INDEX events_idx ON public.events USING BTREE (id) WHERE;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42601
+```
+
+| 类别 | SQLSTATE | 先查什么 |
+| --- | --- | --- |
+| 解析与语法 | `42601`、`42704` | 对照语句页、关键字表与配置索引 |
+| 对象与状态 | `42P01`、`42P07`、`42P04`、`3D000` | 对象名、catalog 与对象状态 |
+| 类型与参数 | `42804`、`42883`、`22P02`、`22003`、`22023` | 参数、类型与输入范围 |
+| 权限与只读 | `42501`、`25006`、`55P02` | 部署目录、只读实例与配置来源 |
+| 事务与并发 | `25P02`、`0A000`、`40001` | 回滚、改自动提交或重放事务 |
+| 存储与依赖 | `58030`、`58P01` | 路径、库、选项与存储配置 |
+| 取消与资源 | `57014`、`53300`、`53200` | 缩小范围、连接池或并发 |
+| 连接协议 | `08006`、`08P01` | 丢弃连接、重建会话 |
+
+## 5. 只读 catalog 的错误路径
+
+只读 catalog 上的写操作按 `25006` 拒绝；先把会话切进只读 catalog 才能看到这条错误（`USE` 本身返回 `SET`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_table (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- 报告 `25006` 时先确认连接目标是不是只读 catalog；换可写 catalog 或走主实例。
+- 只读实例上的维护与生命周期状态转换同样按 `25006` 拒绝。
+
+## 6. 失败事务与对象状态核对
+
+事务里的语句报错后事务进入失败状态，后续语句返回 `25P02`，直到回滚。把它与对象状态放在一起核对：
+
+| 状态 | 观察方式 | 下一步 |
+| --- | --- | --- |
+| 空闲 | 能继续查询 | 正常执行 |
+| 事务中 | 已 `BEGIN` 未结束 | 提交或回滚 |
+| 失败事务 | 后续语句 `25P02` | 先 `ROLLBACK` |
+| 对象不存在 | `42P01` | 核对名称、catalog 与 `pg_relations.state` |
+| 对象为 tombstone | `42P01` 且 `state = dropped` | `RESTORE` 或 `PURGE` |
+| 只读 catalog | `25006` | 换可写 catalog |
+
+- 对象状态用 `SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_name;` 核对。
+- 失败事务上继续发语句只会得到 `25P02`，掩盖原始错误；先回滚再复现。
+- 并发冲突（`40001`）整体回滚后重试事务并缩短持锁，不重试单条。
+
+## 7. 修复后复测与回归
+
+修复后按“同一实例、同一语句、同一对象”复测，并记录修复前后 SQLSTATE 与输出：
+
+1. 记录时间、SQLSTATE、完整语句、目标对象与客户端版本。
+2. 判断类别后只改一个变量复测；记录修复前后 SQLSTATE。
+3. 核对事务状态与对象状态，必要时先回滚或先 `RESTORE`。
+4. 把最小复现写进回归用例，断言动作而不是消息文本。
+5. 更新错误分类表、告警规则与排障手册的对应条目。
+
+| 复测项 | 通过判据 |
+| --- | --- |
+| 语句成功 | 不再返回原 SQLSTATE，返回预期结果 |
+| 对象状态 | `pg_relations.state` 为 `live` |
+| 事务边界 | 失败事务回滚后能继续执行 |
+| 只读边界 | 只读 catalog 仍按 `25006` 拒绝写入 |
+| 回归用例 | 最小复现保留在演练集里 |
+
+## 8. 排障记录模板
+
+| 字段 | 内容 |
+| --- | --- |
+| 时间与版本 | 操作时间、`SELECT version()` 输出、页脚 commit |
+| 现象 | SQLSTATE、完整语句、目标对象 |
+| 类别 | 语法、对象、权限、事务、存储或资源 |
+| 状态 | 事务状态、对象状态、只读与否 |
+| 动作 | 修复动作、复测结果、回退情况 |
+| 后续 | 回归用例、告警或文档更新 |
+
+## 9. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么改动配置文件里的键没生效 | 配置键启动期生效，需要重启 |
+| `SET` 之后为什么另一个连接没变化 | `SET` 只影响当前会话 |
+| `25P02` 是什么 | 失败事务中继续执行语句；先回滚 |
+| 怎么知道对象是不是 tombstone | 查 `pg_relations.state` 是否为 `dropped` |
+| `55P02` 和 `42704` 怎么区分 | 前者是部署级只读设置，后者是设置名不存在 |
+| 消息文本能作为判断依据吗 | 不能；SQLSTATE 才是稳定契约 |
+
+## 相关
+
+- [运维操作总览](/tutorial/admin-operations-overview/)
+- [配置参考](/administration/configuration/)
+- [配置索引](/appendixes/config-index/)
+- [常见错误排查](/administration/troubleshooting-errors/)
+- [错误码](/appendixes/errors/)
+- [错误处理](/clients/error-handling/)

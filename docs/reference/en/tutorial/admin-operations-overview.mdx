@@ -1,0 +1,291 @@
+---
+title: Operations overview
+description: The five operational faces (observability, space, maintenance, backup and upgrade, configuration and triage), measured evidence queries, change preconditions and the hands-on pages in this manual.
+sidebar:
+  order: 53
+---
+
+## Scope
+
+The previous pages walk through one-off setup and maintenance by role; this page splits day-to-day operations into five faces and says what each face watches, which read-only queries gather evidence, and when a change window is required. Every step links to an executable page in this manual instead of repeating its body. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; objects and byte counts on the verification instance vary with data and execution count.
+
+## The five faces of operations
+
+| Face | Question to answer | What to observe | Hands-on page |
+| --- | --- | --- | --- |
+| Observability | Is the service available, are objects and space healthy | Connection, object state, space metrics, index coverage | [Observability and health checks](/en/tutorial/admin-observability/) |
+| Space | Where is data, how much do old versions hold, when can it be reclaimed | Catalog locations, lifecycle state, reclaimable bytes | [Space and reclamation operations](/en/tutorial/admin-space-and-maintenance/) |
+| Maintenance | When and how to compact, vacuum, maintain indexes and refresh statistics | Maintenance output, statistics summaries, execution order | [Space and reclamation operations](/en/tutorial/admin-space-and-maintenance/) |
+| Backup and upgrade | Can we roll back, and did behaviour survive the upgrade | Backup readability, version check, key-query replay | [Backup, upgrade and cutover operations](/en/tutorial/admin-backup-upgrade/) |
+| Configuration and triage | Did the change take effect, what class is the error | Effective settings, SQLSTATE classification, object state | [Configuration changes and incident handling](/en/tutorial/admin-config-and-errors/) |
+
+Run routine checks from top to bottom: confirm availability first, then capacity, then whether maintenance needs scheduling, then verify changes and backups. Read-only observation can run at any time; writes (lifecycle, maintenance, configuration) belong in a window and start from a recorded baseline.
+
+## The shared evidence query set
+
+All five faces read the same evidence first: the version, the catalog list, and the object state of the catalog under investigation. The block below runs those three queries in one session; it works on any deployment and writes nothing:
+
+```sql
+SELECT version();
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+USE analytics;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+                "version"()
+-------------------------------------------
+ PostgreSQL 16.0 (Hyleon v0.1.0-8f44f7e948)
+(1 row)
+
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+
+SET
+  catalog  | schema
+-----------+--------
+ analytics | public
+(1 row)
+
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+(2 rows)
+```
+
+- The `version()` text changes with the release; the example shows a verification instance. Check compatibility via `server_version`, not by parsing this text.
+- `datname`, `ownership` and `state` are a deployment declaration: `managed` means the deployment owns the catalog, `read-only` means a read-only share, `system` has no ownership value.
+- The object list above has no table rows because this catalog has no tables yet; a catalog with tables adds `table` rows at the end.
+- `USE analytics` pins the catalog for the rest of the session; run it before any unqualified name so the result does not depend on the session default.
+
+## Conventions for operational queries
+
+Operational queries run in one session: start with `USE analytics` to pin the catalog, then run the query selecting only the needed columns and ordering the result so dashboards and tickets never see unstable order. The block below assumes `analytics` exists with no tables yet; see [Database administration](/en/tutorial/admin-databases/) for creating it.
+
+```sql
+USE analytics;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+  catalog  | schema
+-----------+--------
+ analytics | public
+(1 row)
+
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+(2 rows)
+```
+
+- The example runs on an instance where `analytics` has no tables, so `object_name` lists only the catalog and schema rows; a deployment with tables adds `table` rows at the end.
+- Observation queries write no data: `pg_relations`, `pg_database`, `SHOW` statements and `pg_*_size` functions read metadata for the current version and can run at any time.
+- Capture the version alongside every investigation; verify the version number and the footer commit with `SELECT version();`.
+- A query that returns no rows is different from a query that fails: inventory filters return `(0 rows)` with a header, while a missing table on `ANALYZE TABLE` raises `42P01`.
+
+## Baseline record before a change
+
+Before any change window, record one baseline block: catalog list, object counts by type and the space metrics. The example below creates a table first so the baseline has something to measure; on an existing deployment run the same queries unchanged:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+SELECT object_type, count(*) AS objects
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+GROUP BY object_type
+ORDER BY object_type;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ object_type | objects
+-------------+---------
+ database    |       1
+ schema      |       1
+ table       |       1
+(3 rows)
+
+ live_bytes | reclaimable_bytes
+------------+-------------------
+      35334 |                 0
+(1 row)
+```
+
+- The count by `object_type` is the quickest way to see that a table exists and that no unexpected level appeared.
+- `live_bytes` and `reclaimable_bytes` come from dataset metadata at query time and vary with data and execution count; compare before and after within the same instance and window.
+- Record the result of this block verbatim in the change ticket; after the change rerun the same queries and compare row counts and object states.
+
+## Object state transitions and drop ordering
+
+State changes are visible through `pg_relations`. Dropping a table marks it `dropped` (a tombstone) while the row stays; `PURGE` removes the row and the files. The block walks one table through the transition:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+DROP TABLE
+ object_name | object_type |  state
+-------------+-------------+---------
+ analytics   | database    | live
+ public      | schema      | live
+ events      | table       | dropped
+(3 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PURGE TABLE public.events;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+(2 rows)
+```
+
+- `DROP` keeps the object as a tombstone so it can still be `RESTORE`d; `PURGE` removes the metadata store row and the dataset files and is irreversible.
+- Only `live` objects can be dropped and maintained; only `dropped` objects can be `RESTORE`d or `PURGE`d.
+- Purge ordering follows the dependency tree: drop or purge children before their parent, then purge the schema or database.
+- Maintenance and lifecycle statements run under autocommit; inside an explicit transaction they return `0A000`.
+
+## Preconditions for change operations
+
+Write operations share one set of preconditions; each hands-on page expands its own:
+
+1. Record a baseline: object state, the three space metrics and key query results.
+2. Confirm the transaction boundary: database-level DDL and maintenance statements must run under autocommit and return `0A000` in an explicit transaction; table DDL commits or rolls back with the transaction.
+3. Confirm object state: only `live` objects can be dropped and maintained; only `dropped` objects can be `RESTORE`d or `PURGE`d.
+4. Prepare rollback: keep the previous configuration, confirm backups are readable, confirm the last release artifact is still available.
+5. Re-measure after the change: rerun the baseline query, compare before and after, record SQLSTATE and actions taken.
+
+## Order of execution across the five faces
+
+| Scenario | Order | Note |
+| --- | --- | --- |
+| Routine inspection | Observability → space → indexes and statistics → backup status | Read-only, no data change |
+| After a write burst | Space baseline → OPTIMIZE → VACUUM → ANALYZE → re-measure | In a window, statements under autocommit |
+| Release | Confirm backup → verify configuration → upgrade → version and key-query check | Confirm the rollback target first |
+| Incident | Collect SQLSTATE → classify → check transaction and object state → reproduce → fix | Locate before changing; never continue inside a failed transaction |
+
+## Page responsibilities per face
+
+| Face | Pages in this manual | What is expanded elsewhere |
+| --- | --- | --- |
+| Observability | Health check, object state, space, index coverage, statistics summary | This section gives commands and criteria only |
+| Space and maintenance | Lifecycle transitions, compaction and reclamation, statistics refresh | Statement syntax and examples are on statement pages |
+| Backup and upgrade | Backup readability check, post-upgrade behaviour check | Release artifacts and process live in the administration chapter |
+| Configuration and triage | Effective-setting check, SQLSTATE classification, post-fix retest | Error definitions live in the appendixes |
+
+- Statement syntax, parameters and full examples follow the statement pages: [OPTIMIZE](/en/sql-language/other-statements/optimize/), [VACUUM](/en/sql-language/other-statements/vacuum/), [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/) and [CREATE INDEX](/en/sql-language/ddl/create-index/).
+- Configuration keys and SQL settings follow [Configuration reference](/en/administration/configuration/) and [Configuration index](/en/appendixes/config-index/); error meanings follow [Error codes](/en/appendixes/errors/).
+
+## Common fields for operational records
+
+| Field | When it is required | Example |
+| --- | --- | --- |
+| Time and version | Every operation | Operation time, `SELECT version()` output, footer commit |
+| Catalog and object | Operations touching object state or space | `analytics.public.events`, state transitions |
+| Command and output | Maintenance, backup, upgrade | Statement, returned `Operation`/`Target`/`MetricsJSON` |
+| Space metrics | Before and after reclamation | live, total, reclaimable bytes |
+| Exception | When something failed | SQLSTATE, minimal reproduction, action taken |
+| Verifier | Change window | Executor and reviewer |
+
+## Cleaning up the example objects
+
+The operations pages create `analytics` and its objects; clean them up when the run ends:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+- Drop and purge in that order: `PURGE` only accepts a `dropped` object, and `DROP` alone leaves a tombstone.
+- After `PURGE` the `analytics` row disappears from `pg_database`; a filter for it returns `(0 rows)`.
+- Never `PURGE` a catalog whose location another catalog still reads; check with `SHOW DATABASES` first.
+
+## Common questions
+
+| Question | Answer |
+| --- | --- |
+| Do observation queries affect production | No; they read metadata and current-version statistics only |
+| Why `USE analytics` before operational queries | Pinning the catalog makes name resolution independent of the session default and reproducible on another instance |
+| Why can't writes go inside a transaction | Database-level DDL and maintenance statements support autocommit only and return `0A000` in an explicit transaction |
+| What to check first when space does not shrink | Confirm `VACUUM` has run, then review the three space metrics and index coverage |
+| What else to watch during maintenance | Write load, object state, maintenance output and the SQLSTATE of failures |
+| Can values in configuration and operations records be compared across instances | No; bytes, versions and paths vary by instance and data |
+| Why does an inventory query return a header with `(0 rows)` instead of an error | Inventory filters return empty results; a missing table only raises `42P01` on statements like `ANALYZE TABLE` |
+
+## Related
+
+- [Database administration](/en/tutorial/admin-databases/)
+- [Observability and health checks](/en/tutorial/admin-observability/)
+- [Space and reclamation operations](/en/tutorial/admin-space-and-maintenance/)
+- [Backup, upgrade and cutover operations](/en/tutorial/admin-backup-upgrade/)
+- [Configuration changes and incident handling](/en/tutorial/admin-config-and-errors/)
+- [Administration](/en/administration/)

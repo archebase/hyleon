@@ -1,0 +1,512 @@
+---
+title: "External resources, CONNECT and DISCONNECT: measured"
+description: "Statement-by-statement measurements of the external resource and connection family: both SHOW EXTERNAL RESOURCES spellings, name and type validation on CREATE, REGISTER and DESTROY EXTERNAL RESOURCE, ATTACH TO and CONNECT TO EXTERNAL RESOURCE, the four CONNECT targets (no target, LOCAL, catalog name, location string), DISCONNECT, every SQLSTATE on the way, the session state left after a failure and the file a location string creates."
+sidebar:
+  order: 84
+---
+
+## Scope
+
+In the external-data statement group, `ATTACH`, `DETACH` and `USE` each have a page of their own; this page covers their three relatives: **external resources** (`EXTERNAL RESOURCE`), **connections** (`CONNECT`) and **disconnect** (`DISCONNECT`). The division of labour is simple: an external resource registers where to find something and how to connect, `ATTACH TO` mounts a resource as a catalog, `CONNECT` binds the current session to a catalog or a resource, and `DISCONNECT` ends that connection.
+
+No external resource type is registered in this version, and no catalog declares connect capability, so what the measurements below show is **validation and error branches**: what each form actually returns, what state it leaves behind and how to clean up, so that it does not end up in a script as if it were a working feature. Every output is captured with `psql -X -P pager=off` on an isolated instance with trailing spaces removed; error blocks run `\set VERBOSITY sqlstate` first and keep only `ERROR:  <SQLSTATE>`.
+
+- Syntax, parameters and per-statement examples: [CONNECT](/en/sql-language/other-statements/connect/), [DISCONNECT](/en/sql-language/other-statements/disconnect/), [EXTERNAL RESOURCE](/en/sql-language/other-statements/external-resource/).
+- Mounting a dataset directory as a catalog and unmounting it: [ATTACH](/en/sql-language/other-statements/attach/), [ATTACH ... (dataset storage)](/en/sql-language/other-statements/attach-dataset/), [DETACH](/en/sql-language/other-statements/detach/).
+- Switching the current catalog: [USE](/en/sql-language/other-statements/use/); session and setting scope: [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/).
+- Object storage and directory mounts: [Object storage guide](/en/sql-language/guides/object-storage/); remote databases: [Remote catalogs and object-storage databases guide](/en/sql-language/guides/remote-catalogs/).
+- Error code meanings and classes: [Error codes](/en/appendixes/errors/); the SQLSTATE quick table is section 14.
+
+## 1. Statements and targets at a glance
+
+Sort the group by what each statement does. The second column is the record it acts on and the third is the measured result:
+
+| Statement | Acts on | Measured result in this version |
+| --- | --- | --- |
+| `SHOW EXTERNAL RESOURCES`, `SHOW ALL EXTERNAL RESOURCES` | Lists registered external resources | Both return 8 columns and 0 rows; the two spellings agree |
+| `CREATE EXTERNAL RESOURCE 'type' AS name` | Creates and provisions a resource by type | Unregistered type `58030`; missing `AS` name or empty type `42804` |
+| `REGISTER EXTERNAL RESOURCE 'type' AS name FROM expression` | Registers a resource from an existing handle map | `FROM` not a map `58030`; empty type `42804` |
+| `DESTROY EXTERNAL RESOURCE name` | Destroys a registered resource | Unregistered name `22P02` |
+| `ATTACH TO EXTERNAL RESOURCE name AS alias` | Mounts a registered resource as a catalog | Unregistered name `22P02` |
+| `CONNECT TO EXTERNAL RESOURCE name` | Connects to a registered resource | Unregistered name `22P02` |
+| `ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE 'type' AS alias` | Creates and mounts a temporary resource | Unregistered type `58030` |
+| `CONNECT TO NEW TEMPORARY EXTERNAL RESOURCE 'type'` | Creates and connects a temporary resource | Unregistered type `58030` |
+| `CONNECT` | Connection target | Syntax only, `0A000` |
+| `CONNECT LOCAL` | Local connection | Syntax only, `0A000` |
+| `CONNECT <catalog name>` | Connects to a mounted catalog | Target does not support connect, `22P02` |
+| `CONNECT '<location>'` | Mounts the location as a temporary catalog, then connects | Not a database file `58030`; existing file or new path `22P02`, a new path is left behind |
+| `DISCONNECT` | Ends the current connection | No active connection, `22P02` |
+
+- Two spellings carry `EXTERNAL RESOURCE`, but the prefix decides the effect: `ATTACH TO ...` produces a mount, `CONNECT TO ...` produces a connection. Neither accepts a string type as the direct target (`42601`).
+- Every statement requires either an existing target name or a registered type; this version has neither registered resource types nor a catalog with connect capability, so none of them reaches the connected state.
+- Do not build a script on these statements. For external data, mount a dataset directory with `ATTACH`, or follow [Object storage guide](/en/sql-language/guides/object-storage/) for writing and querying datasets.
+
+## 2. Prepare the sample catalog
+
+The examples run in the `public` schema of the `analytics` catalog; recreate it and insert two rows first. This block also clears the old `analytics` and its location directory, and every later block continues from this data:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` each return a single-row `ok` result set; `USE` returns `SET`; `CREATE TABLE` returns a command tag; `INSERT` returns a `Count` result set followed by `INSERT 0 2`.
+- Clear an old database occupying `/tmp/hyleon-example/analytics` before creating one there; when the location belongs to another database, `CREATE DATABASE` returns `42P01`, so repeated runs pair `DROP` with `PURGE`.
+- Every section starts with `USE analytics`; blocks run in document order and the whole page can be replayed.
+
+## 3. Listing external resources: SHOW EXTERNAL RESOURCES
+
+Start with the resource list. With nothing registered it is a zero-row result set with eight columns: `name`, `type`, `managed`, `state`, `reference`, `uri`, `attached_db_type` and `handle`:
+
+```sql
+SHOW EXTERNAL RESOURCES;
+```
+
+```text
+ name | type | managed | state | reference | uri | attached_db_type | handle
+------+------+---------+-------+-----------+-----+------------------+--------
+(0 rows)
+```
+
+`SHOW EXTERNAL RESOURCES` and `SHOW ALL EXTERNAL RESOURCES` produce the same output: **both return the resource list, not the setting list**. `ALL` is an optional modifier and does not turn the statement into `SHOW ALL`:
+
+```sql
+SHOW ALL EXTERNAL RESOURCES;
+```
+
+```text
+ name | type | managed | state | reference | uri | attached_db_type | handle
+------+------+---------+-------+-----------+-----+------------------+--------
+(0 rows)
+```
+
+- Both spellings return the same 8 columns and the same 0 rows; `ALL` neither changes the result set nor the columns.
+- `SHOW ALL` on its own is the session parameter list, with the three columns `name`, `setting` and `description`; it is not the resource list, so do not mix the two.
+- Other word orders such as `SHOW EXTERNAL RESOURCE ALL` and `SHOW ALL EXTERNAL` are syntax errors, `42601`.
+
+## 4. Creating a resource: name and type
+
+The first argument of `CREATE EXTERNAL RESOURCE` is the resource **type** (a string literal); the identifier after `AS` is the **name** recorded in the list. A missing name, an empty type string and an unregistered type each fail differently:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE EXTERNAL RESOURCE 'analytics_res';
+-- ERROR: 58030
+CREATE EXTERNAL RESOURCE 's3' AS analytics_res;
+-- ERROR: 42804
+CREATE EXTERNAL RESOURCE '' AS empty_type_res;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  58030
+ERROR:  42804
+```
+
+- `CREATE EXTERNAL RESOURCE 'analytics_res'` has no `AS` name: `42804`, and the message says `EXTERNAL RESOURCE requires a name (AS <name>)`. Without `AS`, the literal is read as a type, not a name.
+- `CREATE EXTERNAL RESOURCE 's3' AS analytics_res` has both, but `s3` is not registered as a resource type: `58030` (an IO-class error) with the message `unknown resource type "s3"`.
+- An empty type string is `42804` with `a resource type is required`. Empty type and missing name share a code.
+- Options go in parentheses after the name, for example `CREATE EXTERNAL RESOURCE 's3' AS r1 (FORMAT 'parquet')`: the syntax accepts them and passes them to the create function; with an unregistered type the statement still ends with `58030` before option validation matters.
+- No resource type is registered in this version, so the "type exists" branch is unreachable; every `CREATE EXTERNAL RESOURCE` error path stops at the type check.
+
+## 5. Registering a resource: REGISTER ... FROM
+
+`REGISTER EXTERNAL RESOURCE` does not provision by type on the spot; it takes a resource handle map from the `FROM` expression. `FROM` must be something castable to a `VARCHAR`-to-`VARCHAR` map; scalars and empty types fail at the map cast and the type check respectively:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+REGISTER EXTERNAL RESOURCE 's3' AS reg_res FROM 1;
+-- ERROR: 42804
+REGISTER EXTERNAL RESOURCE '' AS reg_res FROM MAP {'a': 'b'};
+-- ERROR: 42804
+REGISTER EXTERNAL RESOURCE 's3' FROM MAP {'a': 'b'};
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  42804
+ERROR:  42804
+```
+
+- `REGISTER EXTERNAL RESOURCE 's3' AS reg_res FROM 1`: the integer constant cannot become a handle map, the cast throws and the SQLSTATE is `58030` with `Unimplemented type for cast (INTEGER -> MAP(VARCHAR, VARCHAR))`.
+- `REGISTER EXTERNAL RESOURCE '' AS reg_res FROM MAP {'a': 'b'}`: the map itself is fine, but the empty type string is `42804`.
+- `REGISTER EXTERNAL RESOURCE 's3' FROM MAP {'a': 'b'}`: a valid type and a valid map, but the `AS` name is missing, `42804`; `AS` is not optional.
+- `REGISTER` only reaches the registration stage with a valid map and a registered type; no type is registered in this version, so the success path is unreachable as well.
+
+## 6. Referring to an unregistered resource: ATTACH TO, CONNECT TO and DESTROY
+
+`ATTACH TO EXTERNAL RESOURCE <name>`, `CONNECT TO EXTERNAL RESOURCE <name>` and `DESTROY EXTERNAL RESOURCE <name>` all look the name up first; a missing name returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+ATTACH TO EXTERNAL RESOURCE analytics_box AS box;
+-- ERROR: 22P02
+CONNECT TO EXTERNAL RESOURCE analytics_box;
+-- ERROR: 22P02
+DESTROY EXTERNAL RESOURCE analytics_box;
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- All three statements get a name with no resource behind it: `22P02` with `no external resource named "analytics_box" is registered` for `ATTACH TO`, and `external resource "analytics_box" is not registered` for `CONNECT TO` and `DESTROY`.
+- The `AS box` alias of `ATTACH TO EXTERNAL RESOURCE ... AS box` does not survive the failure: after the error `SHOW DATABASES` does not list `box`.
+- `CONNECT TO EXTERNAL RESOURCE` fails while resolving the target name, before any "already connected" check; the session has no active connection anyway.
+- `ATTACH TO EXTERNAL RESOURCE 's3' AS box` treats a type literal as the target and is a syntax error, `42601`, not `22P02`; `CONNECT TO EXTERNAL RESOURCE 's3'` is the same. Use `NEW TEMPORARY EXTERNAL RESOURCE` from the next section to reference a type.
+
+## 7. Creating a temporary resource by type: NEW TEMPORARY EXTERNAL RESOURCE
+
+`ATTACH TO` and `CONNECT TO` also accept a create-on-the-spot target, `NEW TEMPORARY EXTERNAL RESOURCE '<type>'`. It skips the registered name and provisions by type; an unregistered type fails in provisioning:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE 's3' AS box;
+-- ERROR: 58030
+CONNECT TO NEW TEMPORARY EXTERNAL RESOURCE 's3';
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  58030
+```
+
+- `ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE 's3' AS box` and `CONNECT TO NEW TEMPORARY EXTERNAL RESOURCE 's3'` both return `58030` with the same message as `CREATE EXTERNAL RESOURCE 's3'`: `unknown resource type "s3"`.
+- The only difference between the two statements is `AS <alias>`: `ATTACH TO` needs an alias, `CONNECT TO` does not; the provisioning error is the same.
+- `NEW TEMPORARY EXTERNAL RESOURCE` and `CREATE EXTERNAL RESOURCE` reach the same create function; the measured SQLSTATE is identical.
+
+## 8. The four CONNECT target forms
+
+The target of `CONNECT` decides which path it checks. No target and `LOCAL` keep only the syntax and do not execute:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+CONNECT;
+-- ERROR: 0A000
+CONNECT LOCAL;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+```
+
+- `CONNECT` without a target and `CONNECT LOCAL` both return `0A000` (not implemented); neither checks the session state nor changes the current catalog.
+- A catalog name is resolved first and then must declare connect capability; the local databases, the read-only catalog and `system` all do not, so the answer is `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+CONNECT hyleon;
+-- ERROR: 22P02
+CONNECT hyleon_ro;
+-- ERROR: 22P02
+CONNECT system;
+-- ERROR: 22P02
+CONNECT analytics;
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `CONNECT hyleon` (the default catalog), `CONNECT hyleon_ro` (the read-only catalog), `CONNECT system` and `CONNECT analytics` (the catalog the session is using) all return `22P02`: the catalog resolves, but it has no connect capability.
+- Resolving a catalog name for `CONNECT` is not `USE`: `USE analytics` switches the current catalog and succeeds, while `CONNECT analytics` checks connect capability and fails; the current catalog stays `analytics` afterwards (section 10).
+- When the target is a location string, the location is mounted temporarily first and then the mounted object's connect capability is checked; a path that is not a database file fails earlier, at the mount:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+CONNECT '/tmp/hyleon-example/connect-target';
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+- `CONNECT '/tmp/hyleon-example/connect-target'` creates a 12 KiB local database file at the path when it does not exist yet, then returns `22P02` because the newly mounted object has no connect capability. **The file is not cleaned up**; it stays at the path, so delete it or use a different path before replaying.
+- A location that is an existing directory or has a missing parent fails in the mount; `CONNECT '<location>' (<options>)` passes the options to the mount. Section 11 covers both failure paths and the read-only option.
+- A location string is mounted as a **hidden temporary catalog** that is unmounted on failure; it would stay until `DISCONNECT` on success, and no connection succeeds in this version.
+
+## 9. After a failed CONNECT: state and files
+
+A failed `CONNECT '<location>'` has two sides: whether the session state was disturbed, and what remains on disk. Session first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW DATABASES;
+SELECT current_database() AS db;
+```
+
+```text
+SET
+   name    | state |             location
+-----------+-------+-----------------------------------
+ analytics | live  | /tmp/hyleon-example/analytics
+ hyleon    | live  | /tmp/hyleon-example/local/lake
+ hyleon_ro | live  | /tmp/hyleon-example/local/lake-ro
+ system    | live  |
+(4 rows)
+
+    db
+-----------
+ analytics
+(1 row)
+```
+
+- After the failure `SHOW DATABASES` still lists these four catalogs and no temporary catalog, and `current_database()` is still `analytics`.
+- Now the disk: if the path of `CONNECT` did not exist before, the file stays. One shell command confirms it:
+
+```bash
+test -f /tmp/hyleon-example/connect-target && echo created || echo missing
+```
+
+```text
+created
+```
+
+- `test -f ...` prints `created` right after the section above; the file is the local database file that `CONNECT` created; remove it with `rm -f /tmp/hyleon-example/connect-target`.
+- The file holds no objects and belongs to no catalog; neither `SHOW DATABASES` nor `pg_database` lists it.
+- Replaying the page requires deleting this file before this section; otherwise `CONNECT` opens the existing file, still returns `22P02`, and the "creates a file" step no longer happens.
+
+## 10. DISCONNECT
+
+There is no active connection in this version, so `DISCONNECT` always returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+DISCONNECT;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+- `DISCONNECT` has one check: whether the session has an active connection. Without one it is `22P02` with `DISCONNECT: no active CONNECT`; it does not look at the catalog and does not refuse because the session is not in the default catalog.
+- `DISCONNECT` after a failed `CONNECT` is still `22P02`: no connection was ever made, so there is nothing to disconnect.
+- Every `DISCONNECT` checks the session state on its own; repeated calls without an active connection each report `22P02`.
+
+## 11. Other CONNECT failure paths: directories and read-only
+
+When the location is an existing directory or its parent is missing, the error happens at the mount and returns `58030` and `58P01` respectively:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+CONNECT '/tmp/hyleon-example/analytics';
+-- ERROR: 58P01
+CONNECT '/tmp/hyleon-example/no-such-dir/target';
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  58P01
+```
+
+- `CONNECT '/tmp/hyleon-example/analytics'` points at a directory: `58030` with `Could not read from file ...: Is a directory`. The location must be a database file.
+- `CONNECT '/tmp/hyleon-example/no-such-dir/target'` has a missing parent: `58P01` (file does not exist); no directory is created for you.
+- `CONNECT '<location>' (READ_ONLY)` passes the option to the mount: it gives `22P02` for an existing file because connect capability is still checked, and `25006` for a path that does not exist, because a read-only open cannot create a database:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+CONNECT '/tmp/hyleon-example/connect-target' (READ_ONLY);
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+- `CONNECT '<location>' (READ_ONLY)` returns `22P02` for the `/tmp/hyleon-example/connect-target` created above; the same spelling with a path that does not exist returns `25006`.
+- There is no `AS` alias in the syntax: `CONNECT '<location>' AS nope` is `42601`.
+- A location string is mounted as a **hidden temporary catalog** that is unmounted on failure; it would stay until `DISCONNECT` on success, and no connection succeeds in this version.
+
+## 12. USE keeps working after a failure
+
+These errors do not wedge the session. In one session, in order: a failed `CONNECT`, a `USE` switch, and a `USE` switch back:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+CONNECT hyleon;
+USE hyleon;
+SELECT current_database() AS db;
+USE analytics;
+SELECT current_database() AS db;
+```
+
+```text
+SET
+ERROR:  22P02
+SET
+   db
+--------
+ hyleon
+(1 row)
+
+SET
+    db
+-----------
+ analytics
+(1 row)
+```
+
+- After `CONNECT hyleon` returns `22P02`, `USE hyleon` in the same session still returns `SET` and makes `current_database()` `hyleon`; `USE analytics` switches back and the session reads `analytics` again.
+- These are ordinary statement errors, not failed-transaction states (they are not inside an explicit transaction), and later statements run as usual.
+- The only visible session state that changes is `current_database()` on `USE`; a failed `CONNECT` writes no connection state that any view shows.
+- Use `USE <catalog name>` to switch catalogs; `USE` succeeds with `SET` and changes `current_database()`, while `CONNECT` only checks connect capability and never changes what `USE` set.
+
+## 13. Relation to ATTACH and DETACH
+
+`ATTACH`, `ATTACH TO EXTERNAL RESOURCE` and `CONNECT` all produce objects reachable by name, but their products and lifetimes differ:
+
+| Action | Product | How to undo | Shows in `SHOW DATABASES`? |
+| --- | --- | --- | --- |
+| `ATTACH '<directory>' AS <alias> (TYPE LANCE)` | A mount, queried as `<alias>.<schema>.<table>` | `DETACH <alias>` | Yes |
+| `ATTACH TO EXTERNAL RESOURCE <name> AS <alias>` | A registered external resource mounted as a catalog | `DETACH <alias>` | Yes on success (unreachable here) |
+| `CONNECT <catalog name>` | A connection for this session, no new catalog | `DISCONNECT` | No, only connection state |
+| `CONNECT '<location>'` | A hidden temporary catalog plus a connection | `DISCONNECT` (unmounts the temporary catalog first) | No, hidden |
+| `USE <catalog name>` | The session's default catalog | Another `USE` | No, it changes the default |
+
+- Why `CONNECT` cannot connect to a mount: dataset directories mounted with `ATTACH` and local databases declare no connect capability, so `CONNECT lake` is `22P02` just like `CONNECT analytics`. To query mounted content by name, use a qualified name or `USE <alias>` rather than `CONNECT`.
+- See [ATTACH](/en/sql-language/other-statements/attach/) and [DETACH](/en/sql-language/other-statements/detach/) for the full mount lifecycle, and [USE](/en/sql-language/other-statements/use/) for switching catalogs.
+- `ATTACH TO EXTERNAL RESOURCE <unregistered name>` is `22P02`: it creates no mount and leaves no entry in `SHOW DATABASES`; the list after the error equals the list before it.
+
+## 14. Error and SQLSTATE quick table
+
+| Case | Statement | SQLSTATE | Message gist |
+| --- | --- | --- | --- |
+| Missing `AS` name on create | `CREATE EXTERNAL RESOURCE 'type'` | `42804` | `EXTERNAL RESOURCE requires a name (AS <name>)` |
+| Empty type on create | `CREATE EXTERNAL RESOURCE '' AS name` | `42804` | `a resource type is required` |
+| Unregistered type | `CREATE EXTERNAL RESOURCE 's3' AS name` | `58030` | `unknown resource type "s3"` |
+| `FROM` is not a map | `REGISTER EXTERNAL RESOURCE 's3' AS r FROM 1` | `58030` | `Unimplemented type for cast (INTEGER -> MAP(...))` |
+| Missing `AS` name on register | `REGISTER EXTERNAL RESOURCE 's3' FROM MAP {'a': 'b'}` | `42804` | name is required |
+| Resource name not registered | `ATTACH TO` / `CONNECT TO` / `DESTROY` `EXTERNAL RESOURCE name` | `22P02` | `no external resource named ... is registered` |
+| Temporary resource type not registered | `ATTACH TO` / `CONNECT TO` `NEW TEMPORARY EXTERNAL RESOURCE 's3'` | `58030` | `unknown resource type "s3"` |
+| Type literal used as a target | `ATTACH TO EXTERNAL RESOURCE 's3' AS x` | `42601` | syntax error at parse time |
+| Connect without a target | `CONNECT` | `0A000` | `CONNECT with no target is not yet implemented` |
+| Local connect | `CONNECT LOCAL` | `0A000` | not implemented |
+| Target catalog has no connect capability | `CONNECT <catalog name>` | `22P02` | `the attached database does not support CONNECT` |
+| Location is a directory | `CONNECT '/tmp/hyleon-example/analytics'` | `58030` | `Could not read from file ...: Is a directory` |
+| Location parent directory missing | `CONNECT '/tmp/hyleon-example/no-such-dir/target'` | `58P01` | file does not exist |
+| Location is an existing file or a new path | `CONNECT '/tmp/hyleon-example/connect-target'` | `22P02` | the mount works but has no connect capability |
+| Read-only open of a missing database | `CONNECT '<new path>' (READ_ONLY)` | `25006` | `Cannot open database ... in read-only mode` |
+| `AS` after a location string | `CONNECT '<location>' AS nope` | `42601` | syntax error |
+| Disconnect without an active connection | `DISCONNECT` | `22P02` | `DISCONNECT: no active CONNECT` |
+
+- Message texts may change between versions; group by SQLSTATE in scripts. The error lines on this page keep only the SQLSTATE.
+- There is no success row in this table: this version has no registered resource type and no catalog with connect capability.
+
+## 15. Cleanup and replay
+
+Remove the objects built on this page to return to the starting state:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `DROP DATABASE` and `PURGE DATABASE` each return a single-row `ok` result set; `DROP` first, then `PURGE`.
+- This removes the metadata registration and the location directory of `analytics`; the file that `CONNECT` created at `/tmp/hyleon-example/connect-target` is not part of it and needs a separate `rm -f`.
+- Before replaying the whole page, make sure `/tmp/hyleon-example/analytics` is not held by another database and delete `/tmp/hyleon-example/connect-target`; the preparation block in section 2 recreates the catalog and table.
+
+## 16. Limits and related
+
+- No external resource type is registered and no catalog declares connect capability, so the success paths of `CREATE`, `REGISTER`, `ATTACH TO`, `CONNECT` and `CONNECT TO` are unreachable.
+- `SHOW ALL EXTERNAL RESOURCES` and `SHOW EXTERNAL RESOURCES` return the same resource list, not the `SHOW ALL` setting list; `SHOW ALL` itself returns the three-column setting list.
+- `CONNECT '<location>'` creates a local database file at the target path and does not clean it up on failure; do not point it at an important existing file, and delete it before replaying.
+- `DISCONNECT` only succeeds with an active connection; no connection can be established in this version, so it always returns `22P02`.
+- Statement syntax and per-statement examples: [CONNECT](/en/sql-language/other-statements/connect/), [DISCONNECT](/en/sql-language/other-statements/disconnect/), [EXTERNAL RESOURCE](/en/sql-language/other-statements/external-resource/).
+- Related guides: [Object storage guide](/en/sql-language/guides/object-storage/), [Remote catalogs and object-storage databases guide](/en/sql-language/guides/remote-catalogs/), [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/).
+- Grammar diagrams and EBNF: [Syntax](/en/sql-language/syntax-conventions/); the full SQLSTATE table: [Error codes](/en/appendixes/errors/).
+
+## 17. Checklist
+
+- Read the `SHOW EXTERNAL RESOURCES` output: eight columns and a `(0 rows)` footer; `SHOW ALL EXTERNAL RESOURCES` prints the same.
+- Match every `-- ERROR:` marker with its statement: the three `CREATE` statements mark `42804`, `58030`, `42804`, the three `REGISTER` statements `58030`, `42804`, `42804`, and `ATTACH TO` / `CONNECT TO` / `DESTROY` each mark `22P02`.
+- The four catalog names tried with `CONNECT` each return `22P02`; no target and `LOCAL` return `0A000`.
+- After `CONNECT '<location>'`, confirm the file appears at the target path and delete it during cleanup.
+- `USE` still returns `SET` after the failures on this page; `DISCONNECT` always returns `22P02`.
+- Delete `/tmp/hyleon-example/connect-target` before replaying, and confirm the previous `analytics` was `DROP`ped and `PURGE`d.

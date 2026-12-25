@@ -1,0 +1,821 @@
+---
+title: Image, video and MCAP functions
+description: "Quick start: process media data with image scaling/decoding, video frame extraction and MCAP recording readers."
+sidebar:
+  order: 28
+---
+
+## Scope
+
+After basic queries, explore media domain functions: image scaling and decoding, video and H.264/fMP4 frame handling, and MCAP recording readers for channels, images, video and sensor data. See [Function reference](/en/sql-language/functions-and-operators/) for signatures and [Image, video and MCAP function guide](/en/sql-language/function-guides/domain-functions-media/) for input shapes and composition details. Output on this page was captured with `psql -X -P pager=off` on an isolated instance and trimmed of trailing spaces; the example files live under `/tmp/hyleon-example/functions/`; Section 0 gives the measured SQL that builds them, and the video samples are supplied by the deployment.
+
+## 0. Build the example files (measured)
+
+The examples read server-readable files: encoded images, H.264 bitstreams, fMP4 segments and MCAP recordings. Put the following files in the server-readable `/tmp/hyleon-example/functions/` directory so the paths match the examples verbatim:
+
+| File | Content | Used by | How it is produced |
+| --- | --- | --- | --- |
+| `episode.mcap` | Recording: 2 image messages and 2 IMU messages | `mcap_episode`, `mcap_topics`, `mcap_messages` and others | `COPY ... TO ... (FORMAT mcap ...)`, see below |
+| `frames.mcap` | Recording: 6 frames of 2×1 mono8 images | `mcap_images`, `mcap_images_fmp4_*` | Same as above |
+| `imu.mcap` | Recording: 1 IMU message | `mcap_imu_samples` | Same as above |
+| `video.mcap` | Recording: 2 H.264 compressed video frames | `mcap_video_*`, `mcap_access_units` | Built from `frames.h264` access units, see Section 4 |
+| `frames.h264` | H.264 bitstream (2 frames) | `decode_h264_*`, `h264_access_units`, `video_gop_split` | Server-side sample file |
+| `init.mp4` | fMP4 initialization segment | `decode_fmp4_*`, `video_probe` | Server-side sample file |
+| `fragment.m4s` | fMP4 media segment | `decode_fmp4_*` | Server-side sample file |
+
+- Files are read by the server: the path must be absolute and readable by the runtime account; client-local paths are rejected.
+- Create the directory on the server first: `COPY ... TO '<path>'` writes the file but does not create parent directories.
+- `episode.mcap`, `frames.mcap`, `imu.mcap` and `video.mcap` are written from query results with `COPY ... TO ... (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon')`, so readers can rebuild them on any instance. `frames.h264`, `init.mp4` and `fragment.m4s` are server-side sample files supplied by the deployment; SQL does not generate them.
+- Names and paths are the example convention; on a shared deployment, swap in the corresponding files under a controlled directory.
+
+### Column contract for recordings
+
+The input to `COPY ... TO ... (FORMAT mcap ...)` is a query result, and columns are taken by name: `topic` and `data` are required; `schema_name`, `schema_encoding`, `schema_data`, `message_encoding`, `sequence`, `log_time_ns` and `publish_time_ns` fall back to defaults when omitted. Writing returns a `Count` table. `data` holds the message payload bytes; the examples below use CDR-encoded synthetic payloads: a 2×1 mono8 image and an IMU sample with 9.81 m/s² of gravity. Convert hexadecimal literals to `BLOB` with `from_hex(...)`.
+
+### Write episode.mcap
+
+Two messages each on an image topic and an IMU topic, with `log_time_ns` at 0 and 1000000. A CTE carries the two payloads and expands them by message count:
+
+```sql
+\set VERBOSITY sqlstate
+COPY (
+  WITH payloads(topic, schema_name, n, hex) AS (VALUES
+    ('/camera/image_raw', 'sensor_msgs/msg/Image', 2,
+     '0001000000000000000000000400000063616d000100000002000000060000006d6f6e6f3800000002000000020000007f7f'),
+    ('/imu/data', 'sensor_msgs/msg/Imu', 2,
+     '00010000000000000000000004000000696d7500000000000000000000000000000000000000000000000000000000000000f03f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000009a9999999999b93f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001f85eb51b89e2340000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000')
+  )
+  SELECT p.topic, p.schema_name, 'ros2msg' AS schema_encoding, 'cdr' AS message_encoding,
+         from_hex(p.hex) AS data, (t.i + 1)::BIGINT AS sequence, (t.i * 1000000)::BIGINT AS log_time_ns
+  FROM payloads p
+  CROSS JOIN generate_series(0, p.n - 1) AS t(i)
+) TO '/tmp/hyleon-example/functions/episode.mcap' (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon');
+```
+
+```text
+ Count
+-------
+     4
+(1 row)
+```
+
+- The image payload is 50 bytes and the IMU payload is 316 bytes; `sequence` starts at 1 and `log_time_ns` is 0 and 1000000.
+- When `schema_data` is omitted, `mcap_schemas` still reports `encoding` from `schema_encoding`; the schema name comes from the `schema_name` column.
+- The combination of `topic` and `sequence` keeps every message unique within the recording.
+
+### Write frames.mcap
+
+Six frames of 2×1 mono8 images, one message per frame; the same image payload is repeated six times:
+
+```sql
+\set VERBOSITY sqlstate
+COPY (
+  SELECT '/camera/image_raw' AS topic, 'sensor_msgs/msg/Image' AS schema_name, 'ros2msg' AS schema_encoding,
+         'cdr' AS message_encoding, from_hex('0001000000000000000000000400000063616d000100000002000000060000006d6f6e6f3800000002000000020000007f7f') AS data,
+         (t.i + 1)::BIGINT AS sequence, (t.i * 1000000)::BIGINT AS log_time_ns
+  FROM generate_series(0, 5) AS t(i)
+) TO '/tmp/hyleon-example/functions/frames.mcap' (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon');
+```
+
+```text
+ Count
+-------
+     6
+(1 row)
+```
+
+### Write imu.mcap
+
+A single message on the IMU topic only, read by the `mcap_imu_samples` example:
+
+```sql
+\set VERBOSITY sqlstate
+COPY (
+  SELECT '/imu/data' AS topic, 'sensor_msgs/msg/Imu' AS schema_name, 'ros2msg' AS schema_encoding,
+         'cdr' AS message_encoding, from_hex('00010000000000000000000004000000696d7500000000000000000000000000000000000000000000000000000000000000f03f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000009a9999999999b93f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001f85eb51b89e2340000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000') AS data,
+         1::BIGINT AS sequence, 0::BIGINT AS log_time_ns
+) TO '/tmp/hyleon-example/functions/imu.mcap' (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon');
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+```
+
+### Check the written recordings
+
+After writing, confirm the file contents with the recording summary and message functions; Section 4 continues with topics, messages and images:
+
+```sql
+SELECT mcap_profile, mcap_library, recording_start_time_ns, recording_end_time_ns
+FROM mcap_episode('/tmp/hyleon-example/functions/episode.mcap');
+SELECT topic, message_count FROM mcap_topics('/tmp/hyleon-example/functions/episode.mcap') ORDER BY topic;
+SELECT topic, sequence, octet_length(data) AS data_bytes
+FROM mcap_messages('/tmp/hyleon-example/functions/episode.mcap') ORDER BY topic, sequence;
+```
+
+```text
+ mcap_profile | mcap_library | recording_start_time_ns | recording_end_time_ns
+--------------+--------------+-------------------------+-----------------------
+ ros2         | hyleon        |                       0 |               1000000
+(1 row)
+
+       topic       | message_count
+-------------------+---------------
+ /camera/image_raw |             2
+ /imu/data         |             2
+(2 rows)
+
+       topic       | sequence | data_bytes
+-------------------+----------+------------
+ /camera/image_raw |        1 |         50
+ /camera/image_raw |        2 |         50
+ /imu/data         |        1 |        316
+ /imu/data         |        2 |        316
+(4 rows)
+```
+
+- The written recordings have the same format the examples read: `mcap_episode` gives profile, writing library and time range, and `mcap_topics` summarises message counts per topic.
+- `data_bytes` is the payload length, decided by the input to `from_hex(...)`; change the payload and these two numbers are the check.
+- Writing and reading happen on the same instance; on another instance, rerun this section to rebuild the files without depending on repository files.
+
+### Video sample files
+
+`frames.h264`, `init.mp4` and `fragment.m4s` are server-side samples: an H.264 bitstream of 2 frames plus an fMP4 initialization segment and media segment from the same stream. SQL does not generate them; the deployment places same-named files in `/tmp/hyleon-example/functions/` or a controlled directory. Section 3 uses them to demonstrate `video_probe`, `decode_h264_*` and `decode_fmp4_*`.
+
+## 1. Data shapes
+
+| Shape | Notes |
+| --- | --- |
+| Encoded image | JPEG, PNG or WebP in `BYTEA`; returned images default to JPEG |
+| Pixel plane | Decoded raw pixels described by plane and bit depth |
+| Image list | Ordered list from decoding multiple frames; elements remain encoded images |
+| Bitstream | H.264 or fMP4 bytes; frame numbers start at 0 |
+| Recording message | Channels, schemas, messages and attachments in MCAP files |
+| Recording file | Server-readable path or byte column in a table |
+
+## 2. Image processing
+
+Start by decoding an encoded image into raw pixels, then check its length and the resize result. `image_pixels` takes a pixel encoding and returns bytes; `image_resize` scales an encoded image proportionally so the longest side does not exceed the limit. The example below uses a 1×1 PNG and a 2×2 target size:
+
+```sql
+SELECT image_pixels({'width': 1, 'height': 1, 'step': 3, 'encoding': 'rgb8', 'is_bigendian': false, 'data': '\x00\x00\x00'::BLOB}, 'rgb8') AS result;
+SELECT octet_length(image_resize(from_base64('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), 2, 2)) AS result;
+```
+
+```text
+  result
+----------
+ \x000000
+(1 row)
+
+ result
+--------
+     70
+(1 row)
+```
+
+- The target encoding of `image_pixels` must be supported; bytes that are not JPEG, PNG or WebP fail with `22P02`.
+- `image_resize` scales proportionally and never stretches; the longest side stays within the limit, and an optional quality argument controls encoding quality.
+- The result is encoded image bytes whose length depends on encoding and quality; the byte counts here only check against this page's data.
+
+Depth images and camera intrinsics can reproject pixels into 3D points. `reproject_image_to_3d` takes a 16-bit depth image, camera intrinsics and a pose, and returns a point list with `x`, `y`, `z` (metres) and `d` (millimetres):
+
+```sql
+SELECT reproject_image_to_3d(
+  {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x00\x00\x01\x00\x02\x00\x03\x00'::BLOB},
+  {'width': 16, 'height': 16, 'distortion_model': 'plumb_bob',
+   'k': [100.0, 0.0, 8.0, 0.0, 100.0, 8.0, 0.0, 0.0, 1.0],
+   'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+   'p': [100.0, 0.0, 8.0, 0.0, 0.0, 100.0, 8.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+   'd': [0.0, 0.0, 0.0, 0.0, 0.0]},
+  {'t_ns': TIMESTAMP '2026-01-01 00:00:00', 'position': [0.0, 0.0, 0.0], 'orientation': [0.0, 0.0, 0.0, 1.0]}
+) AS result;
+```
+
+```text
+                                                                                    result
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"{'x': -7.000000000000001e-05, 'y': -8e-05, 'z': 0.001, 'd': 1}","{'x': -0.00012, 'y': -0.00016, 'z': 0.002, 'd': 2}","{'x': -0.00015, 'y': -0.00024, 'z': 0.003, 'd': 3}"}
+(1 row)
+```
+
+- Depth must be 16-bit (`mono16`); a wrong bit depth or encoding yields wrong values or an error. Reprojection runs row by row; validate parameters on a low-resolution sample before batches.
+- Intrinsics `k`/`r`/`p` must match the image size, and the pose is the camera-to-world transform; mismatched matrix dimensions or pixel coordinate systems make results unusable.
+- The returned point list follows input pixel order; large images produce large result sets, so check parameters on a few rows first.
+
+## 3. Video decoding
+
+Check the container first, then decode by frame index. `video_probe` reads a video container and returns codec, dimensions, frame count and frame rate for each video stream:
+
+```sql
+SELECT stream_index, codec, width, height, fps FROM video_probe('/tmp/hyleon-example/functions/init.mp4');
+```
+
+```text
+ stream_index | codec | width | height |  fps
+--------------+-------+-------+--------+-------
+            0 | h264  |    64 |     48 | 10240
+(1 row)
+```
+
+- `video_probe` is a table function and returns one row per video stream; `fps` follows the container time base and frame duration.
+- For H.264 bitstreams, `decode_h264_all` decodes all frames, `decode_h264_frame` decodes one frame, and `decode_h264_frames` decodes a list of frames; frame numbers start at 0:
+
+```sql
+SELECT array_length(decode_h264_all(b.content), 1) AS frame_count FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+SELECT octet_length(decode_h264_frame(b.content, 0)) AS frame_bytes FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+SELECT array_length(decode_h264_frames(b.content, [0, 1]), 1) AS frame_count FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+```
+
+```text
+ frame_count
+-------------
+           2
+(1 row)
+
+ frame_bytes
+-------------
+        1967
+(1 row)
+
+ frame_count
+-------------
+           2
+(1 row)
+```
+
+- The bitstream is a `BLOB` column or the result of `read_blob(...)`; an out-of-range frame number fails with `22P02`.
+- List variants return an image list; page large results by row count. Single-frame functions run row by row.
+
+When you only need the stream structure rather than decoded images, split access units with `h264_access_units` and group GOPs with `video_gop_split`; both return arrays of structs, read by index and field name:
+
+```sql
+SELECT array_length(h264_access_units(b.content), 1) AS units,
+       h264_access_units(b.content)[1].is_keyframe AS first_key
+FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+SELECT array_length(video_gop_split(b.content), 1) AS gops,
+       video_gop_split(b.content)[1].first_frame AS first_frame,
+       video_gop_split(b.content)[1].frame_count AS frames
+FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+```
+
+```text
+ units | first_key
+-------+-----------
+     2 | t
+(1 row)
+
+ gops | first_frame | frames
+------+-------------+--------
+    1 |           0 |      2
+(1 row)
+```
+
+- The 2-frame bitstream splits into 2 access units, the first an IDR keyframe (`is_keyframe` is `t`); `video_gop_split` cuts 1 GOP with 2 frames.
+- The `data` field of an access unit is the frame payload; select only scalar fields when checking counts and the keyframe flag, so whole frames are not pulled back.
+- Every call re-splits the stream; indexing the result once in a block is cheaper than calling again.
+
+For fMP4 segments, pass the initialization segment `init.mp4` first and the media segment `fragment.m4s` second:
+
+```sql
+SELECT octet_length(decode_fmp4_frame(i.content, f.content, 0)) AS frame_bytes
+FROM read_blob('/tmp/hyleon-example/functions/init.mp4') i,
+     read_blob('/tmp/hyleon-example/functions/fragment.m4s') f;
+SELECT array_length(decode_fmp4_frames(i.content, f.content, [0, 1]), 1) AS frame_count
+FROM read_blob('/tmp/hyleon-example/functions/init.mp4') i,
+     read_blob('/tmp/hyleon-example/functions/fragment.m4s') f;
+```
+
+```text
+ frame_bytes
+-------------
+        1608
+(1 row)
+
+ frame_count
+-------------
+           2
+(1 row)
+```
+
+- The initialization segment and media segment must come from the same encoded stream; mismatches fail decoding.
+- `decode_fmp4_frames` decodes a list of frames by index; frame numbers start at 0.
+- Read a few frames first to check, then widen the range.
+
+## 4. MCAP recording readers
+
+Read an MCAP recording in four layers: recording summary, channels and topics first, then messages by topic and time window. The following shows the summary, topics, channels and schemas of `episode.mcap`:
+
+```sql
+SELECT mcap_profile, mcap_library, recording_start_time_ns, recording_end_time_ns
+FROM mcap_episode('/tmp/hyleon-example/functions/episode.mcap');
+SELECT topic, message_count, first_log_time_ns, last_log_time_ns
+FROM mcap_topics('/tmp/hyleon-example/functions/episode.mcap')
+ORDER BY topic;
+SELECT channel_id, topic, message_encoding
+FROM mcap_channels('/tmp/hyleon-example/functions/episode.mcap')
+ORDER BY channel_id;
+SELECT schema_id, name, encoding
+FROM mcap_schemas('/tmp/hyleon-example/functions/episode.mcap')
+ORDER BY schema_id;
+```
+
+```text
+ mcap_profile | mcap_library | recording_start_time_ns | recording_end_time_ns
+--------------+--------------+-------------------------+-----------------------
+ ros2         | hyleon        |                       0 |               1000000
+(1 row)
+
+       topic       | message_count | first_log_time_ns | last_log_time_ns
+-------------------+---------------+-------------------+------------------
+ /camera/image_raw |             2 |                 0 |          1000000
+ /imu/data         |             2 |                 0 |          1000000
+(2 rows)
+
+ channel_id |       topic       | message_encoding
+------------+-------------------+------------------
+          1 | /camera/image_raw | cdr
+          2 | /imu/data         | cdr
+(2 rows)
+
+ schema_id |         name          | encoding
+-----------+-----------------------+----------
+         1 | sensor_msgs/msg/Image | ros2msg
+         2 | sensor_msgs/msg/Imu   | ros2msg
+(2 rows)
+```
+
+- `mcap_episode` gives profile, writing library and recording start/end times in nanoseconds.
+- `mcap_topics` summarises message count and first/last time per topic; `mcap_channels` lists channels and message encoding; `mcap_schemas` lists schema names and encodings.
+- Confirm topic names and message counts before choosing a time window.
+
+Read messages by topic and sequence, selecting only needed columns to avoid pulling large byte payloads:
+
+```sql
+SELECT topic, sequence, log_time_ns, octet_length(data) AS data_bytes
+FROM mcap_messages('/tmp/hyleon-example/functions/episode.mcap')
+ORDER BY topic, sequence;
+```
+
+```text
+       topic       | sequence | log_time_ns | data_bytes
+-------------------+----------+-------------+------------
+ /camera/image_raw |        1 |           0 |         50
+ /camera/image_raw |        2 |     1000000 |         50
+ /imu/data         |        1 |           0 |        316
+ /imu/data         |        2 |     1000000 |        316
+(4 rows)
+```
+
+- `mcap_messages` returns channel, topic, sequence, record and publish times, message data and file offset; filter by `topic` and time before selecting data.
+- Result order is not guaranteed to follow file order; add `ORDER BY` when you need a fixed order.
+- `data` holds encoded message bytes whose size varies with message content.
+
+Use dedicated readers for image and sensor topics. `mcap_images` reads raw image messages and `mcap_imu_samples` reads IMU messages:
+
+```sql
+SELECT source_topic, image_index, width, height, encoding
+FROM mcap_images('/tmp/hyleon-example/functions/frames.mcap')
+ORDER BY source_topic, image_index;
+```
+
+```text
+   source_topic    | image_index | width | height | encoding
+-------------------+-------------+-------+--------+----------
+ /camera/image_raw |           0 |     2 |      1 | mono8
+ /camera/image_raw |           1 |     2 |      1 | mono8
+ /camera/image_raw |           2 |     2 |      1 | mono8
+ /camera/image_raw |           3 |     2 |      1 | mono8
+ /camera/image_raw |           4 |     2 |      1 | mono8
+ /camera/image_raw |           5 |     2 |      1 | mono8
+(6 rows)
+```
+
+```sql
+SELECT source_topic, sample_index, linear_acceleration_z
+FROM mcap_imu_samples('/tmp/hyleon-example/functions/imu.mcap')
+ORDER BY source_topic, sample_index;
+```
+
+```text
+ source_topic | sample_index | linear_acceleration_z
+--------------+--------------+-----------------------
+ /imu/data    |            0 |                  9.81
+(1 row)
+```
+
+- `mcap_images` returns topic, image index, timestamps, width, height, encoding, step and pixel data; select only needed columns to avoid pulling pixels.
+- `mcap_imu_samples` returns timestamps, orientation quaternion, angular velocity and linear acceleration.
+- A topic with no messages returns an empty result rather than failing; `episode.mcap`, for example, has no pose or camera intrinsics messages:
+
+```sql
+SELECT source_topic, pose_index FROM mcap_poses('/tmp/hyleon-example/functions/episode.mcap') ORDER BY source_topic;
+SELECT source_topic, camera_index FROM mcap_camera_infos('/tmp/hyleon-example/functions/episode.mcap') ORDER BY source_topic;
+```
+
+```text
+ source_topic | pose_index
+--------------+------------
+(0 rows)
+
+ source_topic | camera_index
+--------------+--------------
+(0 rows)
+```
+
+Image sequences can be encoded as fMP4 with the `mcap_images_fmp4_*` family. Fetch the initialization segment first, then per-GOP segments and the frame index:
+
+```sql
+SELECT source_topic, width, height, pixel_format, init_bytes
+FROM mcap_images_fmp4_init('/tmp/hyleon-example/functions/frames.mcap', 3);
+SELECT source_topic, gop_index, image_count, width, height, pixel_format
+FROM mcap_images_fmp4_gops('/tmp/hyleon-example/functions/frames.mcap', 3)
+ORDER BY gop_index;
+SELECT source_topic, image_index, gop_index, index_in_gop, width, height
+FROM mcap_images_fmp4_frames('/tmp/hyleon-example/functions/frames.mcap', 3)
+ORDER BY image_index;
+```
+
+```text
+   source_topic    | width | height | pixel_format | init_bytes
+-------------------+-------+--------+--------------+------------
+ /camera/image_raw |     2 |      1 | gray8        |        758
+(1 row)
+
+   source_topic    | gop_index | image_count | width | height | pixel_format
+-------------------+-----------+-------------+-------+--------+--------------
+ /camera/image_raw |         0 |           3 |     2 |      1 | gray8
+ /camera/image_raw |         1 |           3 |     2 |      1 | gray8
+(2 rows)
+
+   source_topic    | image_index | gop_index | index_in_gop | width | height
+-------------------+-------------+-----------+--------------+-------+--------
+ /camera/image_raw |           0 |         0 |            0 |     2 |      1
+ /camera/image_raw |           1 |         0 |            1 |     2 |      1
+ /camera/image_raw |           2 |         0 |            2 |     2 |      1
+ /camera/image_raw |           3 |         1 |            0 |     2 |      1
+ /camera/image_raw |           4 |         1 |            1 |     2 |      1
+ /camera/image_raw |           5 |         1 |            2 |     2 |      1
+(6 rows)
+```
+
+- The second argument is the GOP grouping size; 6 frames split into 2 GOPs of 3 frames each.
+- `mcap_images_fmp4_init` returns pixel format, dimensions and init bytes; `mcap_images_fmp4_gops` returns first frame, frame count and segment bytes per GOP; `mcap_images_fmp4_frames` returns the per-frame index.
+- Segment byte length varies with pixel format and GOP size; the numbers above check against the fixed sample.
+
+### Recorded video (video.mcap)
+
+Recordings that carry a video track are read with a separate set of functions: `mcap_video_tracks` for the track, `mcap_video_frames` per frame, `mcap_video_gops` per GOP, and `mcap_access_units` for access units. Build `video.mcap` following the Section 0 convention: split `frames.h264` into access units, wrap each with `encode_compressed_video` as a `CompressedVideo` message, and write it with `COPY ... TO ... (FORMAT mcap ...)`:
+
+```sql
+\set VERBOSITY sqlstate
+COPY (
+  SELECT '/cam_0/compressed' AS topic, 'foxglove.CompressedVideo' AS schema_name, 'protobuf' AS schema_encoding,
+         'protobuf' AS message_encoding,
+         encode_compressed_video('h264', a.au.data, (1000000000 + a.au.frame_index)::BIGINT, 'cam0') AS data,
+         (a.au.frame_index + 1)::BIGINT AS sequence, (1000000000 + a.au.frame_index) AS log_time_ns
+  FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b,
+       LATERAL (SELECT unnest(h264_access_units(b.content)) AS au) a
+) TO '/tmp/hyleon-example/functions/video.mcap' (FORMAT mcap, PROFILE 'ros2', LIBRARY 'hyleon');
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+```
+
+- `encode_compressed_video('h264', <frame bytes>, <record time in ns>, <frame_id>)` wraps one frame as a `CompressedVideo` message; only when `schema_name` is `foxglove.CompressedVideo` do the video track functions recognise the column as video.
+- `frames.h264` splits into 2 access units: the first frame is a keyframe and the second is not; timestamps start at 1000000000 ns and increase by 1 per frame.
+
+Inspect the track first, then read by frame, by GOP and by access unit:
+
+```sql
+SELECT source_topic, frame_id, image_width, image_height, nominal_fps
+FROM mcap_video_tracks('/tmp/hyleon-example/functions/video.mcap', 20);
+SELECT source_topic, frame_index, gop_index, frame_index_in_gop, is_keyframe, frame_time_ns, frame_bytes
+FROM mcap_video_frames('/tmp/hyleon-example/functions/video.mcap', 20)
+ORDER BY frame_index;
+SELECT source_topic, gop_index, first_frame_index, frame_count, starts_with_keyframe
+FROM mcap_video_gops('/tmp/hyleon-example/functions/video.mcap', 20)
+ORDER BY gop_index;
+SELECT source_topic, frame_index, is_keyframe, octet_length(data) AS data_bytes
+FROM mcap_access_units('/tmp/hyleon-example/functions/video.mcap')
+ORDER BY frame_index;
+```
+
+```text
+   source_topic    | frame_id | image_width | image_height | nominal_fps
+-------------------+----------+-------------+--------------+-------------
+ /cam_0/compressed | cam0     |          64 |           64 |       1e+09
+(1 row)
+
+   source_topic    | frame_index | gop_index | frame_index_in_gop | is_keyframe | frame_time_ns | frame_bytes
+-------------------+-------------+-----------+--------------------+-------------+---------------+-------------
+ /cam_0/compressed |           0 |         0 |                  0 | t           |    1000000000 |        1380
+ /cam_0/compressed |           1 |         0 |                  1 | f           |    1000000001 |          24
+(2 rows)
+
+   source_topic    | gop_index | first_frame_index | frame_count | starts_with_keyframe
+-------------------+-----------+-------------------+-------------+----------------------
+ /cam_0/compressed |         0 |                 0 |           2 | t
+(1 row)
+
+   source_topic    | frame_index | is_keyframe | data_bytes
+-------------------+-------------+-------------+------------
+ /cam_0/compressed |           0 | t           |       1380
+ /cam_0/compressed |           1 | f           |         24
+(2 rows)
+```
+
+- The second argument is the GOP grouping size; with a 20-frame setting the 2 frames form one GOP, so `frame_count` is 2 and `starts_with_keyframe` is true.
+- `image_width` and `image_height` from `mcap_video_tracks` are parsed from the keyframe bitstream; `nominal_fps` derives from the track's first and last timestamps and the frame count.
+- `frame_bytes` and `data_bytes` from `mcap_access_units` count the same frame data: 1380 bytes for the keyframe and 24 bytes for the second frame.
+- Select scalar columns only when reading GOPs and frames; `segment_data` and `data` are the frame payloads and would pull many bytes from a large recording.
+
+## 5. Composition flow
+
+1. Start with `mcap_episode` and `mcap_channels` to confirm the recording range and topics.
+2. Use `mcap_topics` to confirm message counts and time ranges before reading messages.
+3. Use `mcap_images` for image topics; check `mcap_video_tracks` first for video topics.
+4. Decode before `image_resize`; use list variants for batches.
+5. Call `reproject_image_to_3d` with a depth image, intrinsics and pose when you need 3D points.
+6. Use `frame_rate_stats`, `segment_frames` or `video_gop_split` for frame rates and segmentation.
+7. Use `mcap_images_fmp4_init`, `mcap_images_fmp4_gops` and `mcap_images_fmp4_frames` to replay an image sequence.
+
+## 6. Common errors
+
+Branch on SQLSTATE, not on message text:
+
+```sql
+\set VERBOSITY sqlstate
+-- Missing recording file
+SELECT * FROM mcap_episode('/tmp/hyleon-example/functions/missing.mcap');
+-- ERROR: 58030
+```
+
+```text
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- Bytes that are not JPEG, PNG or WebP
+SELECT octet_length(image_resize(from_base64('AAAA'), 2, 2));
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- Frame number out of range
+SELECT octet_length(decode_h264_frame(b.content, 99)) AS frame_bytes FROM read_blob('/tmp/hyleon-example/functions/frames.h264') b;
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- No matching table function signature
+SELECT * FROM video_probe('/tmp/hyleon-example/functions/init.mp4', 1);
+-- ERROR: 42883
+```
+
+```text
+ERROR:  42883
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- Table function called as a scalar
+SELECT mcap_topics('/tmp/hyleon-example/functions/episode.mcap');
+-- ERROR: 42804
+```
+
+```text
+ERROR:  42804
+```
+
+The video track functions also return `58030` when the file cannot be read, and a GOP grouping size of 0 returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+-- missing recording file
+SELECT * FROM mcap_video_tracks('/tmp/hyleon-example/functions/missing.mcap', 20);
+-- ERROR: 58030
+```
+
+```text
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- GOP grouping size must be a positive integer
+SELECT source_topic, gop_index FROM mcap_video_gops('/tmp/hyleon-example/functions/video.mcap', 0);
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+```
+
+- A missing or unreadable file returns `58030`; check the path, permissions and runtime account.
+- The GOP grouping size must be a positive integer; 0 or a negative number returns `22P02`. Arguments are validated during binding and no partial result is returned.
+- Wrong byte format or an out-of-range frame number returns `22P02`; verify input encoding, frame range and arguments.
+- A mismatched function name or argument list returns `42883`; table functions belong in `FROM`, and calling one as a scalar returns `42804`.
+- Mark failing SQL blocks with `-- ERROR: <SQLSTATE>`; the output block keeps only the SQLSTATE.
+
+## 7. Input checks
+
+| Input | Check | Typical error |
+| --- | --- | --- |
+| Encoded image | JPEG, PNG or WebP | Cannot decode (`22P02`) |
+| Bitstream | Frame number within range | Frame out of range (`22P02`) |
+| Depth image | Bit depth and units match the data | Wrong values |
+| Intrinsics and pose | Dimensions match the image size | Dimension mismatch |
+| MCAP file | Complete recording, topic exists | Missing file (`58030`) or empty result |
+| Time range | Start/end within the recording | Empty or oversized result |
+
+## 8. Troubleshooting
+
+| Symptom | Likely cause | Action |
+| --- | --- | --- |
+| `22P02` text conversion failure | Wrong byte column or binary format, or frame number out of range | Check byte encoding and frame range |
+| `22023` invalid argument value | Frame, size or GOP argument out of range | Check argument ranges |
+| `42P01` object missing | Wrong table or function reference | Check system catalogs and function signatures |
+| `42601` syntax error | Wrong function name or argument list | Compare with function reference |
+| `42883` function missing | Table function argument list mismatch | Check signature and argument count |
+| `42804` scalar table function call | Calling a table function in `SELECT` | Move it to `FROM` |
+| `57014` statement cancelled | Client cancel or oversized result | Narrow the time window, page results |
+| `58030` storage IO failure | Reading a file or writing output failed | Check storage path, permissions and network |
+| `53200` out of memory | Too many frames or images returned at once | Limit rows, page, filter first |
+| `25006` write to read-only object | Writing temporary results to a read-only object | Use a writable instance or catalog |
+
+## 9. Performance
+
+- Filter by channel and time range before decoding large files; avoid decoding everything at once.
+- Single-frame functions run row by row; prefer list variants for batches to reduce round trips.
+- Filter before decoding: narrow input by topic and time window.
+- Limit and page rows when returning image lists to avoid oversized results.
+- Reprojection cost grows with pixel count; validate parameters at low resolution first.
+- Select only needed columns to reduce decoding and intermediate bytes.
+
+## 10. Client practices
+
+- Media functions run on the server; input must be a table column or expression, never a client-local path.
+- Path arguments point to server-readable files; on shared deployments use a deployment-controlled directory.
+- Treat binary results as byte streams on the client; do not print them to logs.
+- Read large result sets in batches and set client cancel and timeout policies.
+- Record function name, arguments, input file and returned column count for reproducibility.
+
+## 11. Checklist
+
+- Input encoding, file completeness and time range verified.
+- Frame numbers, sizes and GOP arguments within supported ranges.
+- Camera intrinsics, pose and image dimensions match.
+- Result row count and memory under control, paged or filtered.
+- Server file paths and permissions correct.
+- Temporary tables cleaned up and the local instance stopped after examples.
+- Recording files filtered by time window before reading topic messages.
+- Batch decode jobs record total, processed and failed counts.
+- Client sends no local paths; server file paths are readable.
+- Intrinsics and pose dimensions match the image size.
+- Frame or image lists are limited and paged.
+- No binary content written to logs.
+- Large inputs sampled first to confirm encoding and argument ranges.
+
+## 12. Record template
+
+| Field | Content |
+| --- | --- |
+| Time and version | Execution time, server version and manual footer |
+| Function | Function name, arguments and returned columns |
+| Input | File path, encoding, dimensions and time range |
+| Result | Row count, image or video frame count |
+| Exceptions | SQLSTATE and failing sample |
+| Performance | Elapsed time, paging and filters |
+
+## 13. Parameter checks
+
+| Argument or input | Check | Common problem |
+| --- | --- | --- |
+| Encoded image | JPEG, PNG or WebP | Unsupported encoding or truncated bytes |
+| Frame number | Starts at 0 and within total frames | Frame out of range |
+| Target size | Longest-side limit and proportional scaling | Expecting a stretch |
+| Encoding quality | Output quality and encoding type | Downstream decode mismatch |
+| Depth and intrinsics | Bit depth, units and dimensions | Depth units or resolution mismatch |
+| MCAP and time window | Complete recording, topic exists, start/end | Misspelled topic or oversized range |
+| GOP size | Positive integer | Too small is inefficient, too large makes long segments |
+| Input file path | Server-readable, absolute | Passed a client-local path |
+
+## 14. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Why does decoding fail | Unsupported encoding, incomplete bytes or out-of-range argument |
+| Why is the frame count wrong | Check the frame list, time window and target frame rate |
+| Why are reprojected results wrong | Check depth units, pose timestamps and coordinate system |
+| Why is the topic not found | Check topic names via `mcap_channels` and `mcap_topics` |
+| How to handle large files | Filter by topic and time window, decode, limit rows |
+| Why is a list result NULL | Index out of range or empty list |
+| Why does a function return `42804` | A table function called as a scalar; move it to `FROM` |
+
+## 15. Limits
+
+| Limit | Impact | Workaround |
+| --- | --- | --- |
+| Only specific encodings supported | Unsupported encodings fail | Transcode on the server first |
+| No silent format conversion | Downstream must match output encoding | Specify output encoding and quality explicitly |
+| Server-side file paths only | Client-local files cannot be read | Upload to a controlled server directory first |
+| Large results consume memory | Too many frames or images at once | Filter, page and limit rows |
+| No statement-level timeout parameter | Long decodes can only be cancelled by the client | Narrow the time window and batch |
+
+## 16. Recording troubleshooting steps
+
+1. Confirm the recording file is complete and server-readable.
+2. Check start/end times and file extent with the summary function.
+3. Check topics, schemas and message counts with channel and topic functions.
+4. Filter messages by time range once a topic is chosen; avoid full reads.
+5. Check encoding and dimensions for image topics; check track info first for video topics.
+6. Read calibration and check intrinsics match image dimensions.
+7. On unexpected 3D points, check depth units, pose timestamps and coordinate system.
+8. Record function, arguments, input file and returned row count for reproducibility.
+
+### Choose functions by task
+
+| Task | First | Then | Notes |
+| --- | --- | --- | --- |
+| Recording overview | Summary function | Channel and topic functions | Confirm completeness and time range |
+| Read calibration | Camera info function | Reprojection function | Intrinsics match dimensions |
+| Read raw images | Raw image function | Pixel and resize functions | Limit returned rows |
+| Read compressed images | Compressed image function | Decode and resize | Supported compression formats |
+| Read video tracks | Video track function | GOP or frame readers | Specify GOP size |
+| Read IMU | IMU message function | Align with image time | Timestamps and quaternions |
+| Read poses | Pose message function | Reproject or align | Position and orientation |
+| Read messages | Message function | Filter by topic and time | Data may be large |
+
+## 17. Paging
+
+- Single-frame functions run row by row; use list variants for batches to reduce round trips.
+- Filter by topic and time range before decoding.
+- Control row counts with limits and paging; avoid pulling many frames at once.
+- Long tasks return `57014` on client cancel; inspect partial results first.
+- Record start position and page size in paging arguments for reruns.
+- Batch jobs record total, processed and failed counts.
+
+| Paging argument | Meaning | Notes |
+| --- | --- | --- |
+| Time window | Start/end time range | Oversized ranges return too many rows |
+| Topic | Target topic name | Misspelling yields empty results |
+| Frame list | Frame numbers to decode | Out-of-range fails |
+| Row limit | Maximum rows per call | Combine with paging |
+| GOP size | Grouping size | Too small is inefficient |
+| Target size | Resize longest side | Decode before resizing |
+
+## 18. Path checks
+
+- Media functions read only server-readable file paths or byte columns.
+- On shared deployments use the deployment's controlled directory, not client-local paths.
+- Control access and retention of exported images or video frames by data classification.
+- A missing or unreadable file returns a storage IO error; check the path and permissions first.
+- Read-only catalogs reject writing temporary results; use a writable instance.
+- Logs must not record binary content or sensitive parts of full file paths.
+- Confirm disk and temporary space before batch jobs.
+- Verify a sample read and decode before changing file paths.
+
+## 19. Common task reference
+
+| Task | Key functions | Check result |
+| --- | --- | --- |
+| Check image encoding and size | Image decode function | Width, height and encoding |
+| Proportional resize | Resize function | Longest-side limit |
+| Reproject point cloud | Reprojection function | Point coordinates and depth |
+| Decode one video frame | H.264 or fMP4 single-frame functions | Frame number and encoding |
+| Decode multiple frames | List variant functions | Returned frame count and order |
+| Split by GOP | GOP split function | Start/end frames and segments |
+| Frame rate statistics | Frame rate stats function | Interval median and ratio |
+| Probe video container | Container probe function | Codec, size and timing |
+| Read recorded images | MCAP image function | Encoding, dimensions and pixels |
+| Read recorded video | MCAP video functions | Frame and GOP index |
+| Encode image sequence as fMP4 | `mcap_images_fmp4_*` | Init bytes, GOPs and frame index |
+
+## 20. Related
+
+- [Image, video and MCAP function guide](/en/sql-language/function-guides/domain-functions-media/)
+- [Functions and operators](/en/sql-language/functions-and-operators/)
+- [Function index](/en/appendixes/function-index/)
+- [Depth, stereo and perception geometry functions](/en/sql-language/function-guides/domain-functions-geometry/)
+- [Robotics and array export formats guide](/en/sql-language/guides/robotics-export-formats/)
+- [Errors](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

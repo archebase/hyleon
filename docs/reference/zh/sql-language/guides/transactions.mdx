@@ -1,0 +1,1782 @@
+---
+title: 事务与写入语义
+description: 显式事务的范围、写入何时可见、提交粒度与并发冲突的处理方式。
+sidebar:
+  order: 12
+---
+
+## 本章范围
+
+本页讲一次写入在什么时候生效、事务能包住什么、失败后怎么收场，以及提交后谁看得到、回滚留下什么、版本怎么推进。示例在 `analytics` 库的 `public` schema 下执行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。先建库并切库：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events;
+PURGE TABLE IF EXISTS analytics.public.events;
+CREATE TABLE analytics.public.events (id BIGINT, kind VARCHAR);
+INSERT INTO analytics.public.events VALUES (1, 'login'), (2, 'logout');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+## 事务范围
+
+默认每条语句自动提交；要跨语句控制生效时机时开显式事务：
+
+```sql
+BEGIN;
+INSERT INTO analytics.public.events (id, kind) VALUES (3, 'archived');
+COMMIT;
+```
+
+- `BEGIN` 与 `START TRANSACTION` 等价，`COMMIT` 与 `END` 等价，`ROLLBACK` 与 `ABORT` 等价；可以写 `READ ONLY` 或 `READ WRITE` 声明访问模式。
+- 事务内可以再次执行 DML；提交前其他会话查不到这些写入，写它的会话在同一事务里读到自己的未提交修改，提交后才对其他会话可见。没有进行中的事务时执行 `COMMIT` 或 `ROLLBACK` 返回 `25P01` 警告并打印命令标签，不会开启事务。
+
+| 操作 | 事务内行为 |
+| --- | --- |
+| `INSERT`、`UPDATE`、`DELETE`、`MERGE`、`TRUNCATE` | 可执行，随事务提交或回滚，同一事务可跨多张表；事务内的查询读到本事务自己的修改 |
+| 表、schema、索引、列与注释 DDL（`CREATE`/`ALTER`/`DROP TABLE`、`CREATE`/`DROP SCHEMA`、`CREATE`/`DROP INDEX`、标准 `ALTER TABLE`、`COMMENT ON`） | 随事务提交或回滚；`ALTER TABLE` 自有分支（`SWAP WITH`、`SET SCHEMA`、`ADD PARTITION`、`ENABLE MEM_WAL`）返回 `0A000` |
+| `CREATE`/`DROP DATABASE`、`RESTORE`、`PURGE`、`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE` | 被拒绝，报 `0A000`；放在自动提交下执行 |
+| `CREATE`/`DROP SEQUENCE` | 随事务提交或回滚；序列取值（`nextval`/`setval`）不回滚，见[序列完整指南](/sql-language/guides/sequences/) |
+| `SAVEPOINT`、`ROLLBACK TO SAVEPOINT` | 语法错误 `42601`，不支持 |
+| `COPY ... FROM` | 与 `INSERT` 走同一条写入路径，随事务回滚 |
+| `SET`、`SET LOCAL`、`RESET` 改会话级设置 | 随事务提交或回滚；`SET LOCAL` 只在当前事务有效；全局级设置与 `USE` 不回退，见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/) |
+
+表、schema、索引、列与注释 DDL 是事务的一部分，随事务回滚；catalog 级 DDL（`CREATE`/`DROP DATABASE`）、生命周期 DDL（`RESTORE`、`PURGE`）与维护语句（`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`）必须在自动提交下执行，放进事务会返回 `0A000` 并让事务进入失败状态。序列是例外：序列定义可随事务回滚，但已经取出的号不随回滚退回。
+
+`ALTER TABLE` 的标准形态（`ADD/DROP/ALTER COLUMN`、`RENAME COLUMN`、`RENAME TO`）随事务提交或回滚；`ALTER TABLE` 的自有分支（`SWAP WITH`、`SET SCHEMA`、`ADD PARTITION`、`ENABLE MEM_WAL`）与 `SET LOCATION` 在事务内返回 `0A000`，见[ALTER TABLE](/sql-language/ddl/alter-table/)。
+
+## 失败处理
+
+事务里第一条失败语句之后，后续语句直接返回错误（`25P02`），直到回滚：
+
+```sql
+ROLLBACK;
+```
+
+驱动应当把事务标记为失败并立即回滚，不要在失败事务里继续重试。保存点当前不支持（语法报 `42601`），用整事务回滚、幂等写入或应用层补偿替代。
+
+写入可见性：
+
+- 写入一起提交：`INSERT`、`UPDATE`、`DELETE` 与 `MERGE` 都会产生新的数据版本；一次事务写多张表时，这些表作为一个整体提交，任一语句失败则全部回滚。提交前其他会话看不到本次事务的任何写入。
+- 提交成功后按名查询即可看到新版本；删除与更新通过删除标记与行标识定位，旧数据版本在被清理前仍可读。计划在提交后查询时，先确认会话在正确的 catalog 与 schema 下。
+
+并发与冲突：
+
+- DDL 读对象记录后带版本条件写回；期间有别的语句改了同一条记录时报 `40001`，可重试。
+- 只读 catalog 拒绝写入，报 `25006`；这不是瞬时错误，重试没有意义。
+- 唯一约束冲突报 `23505`；普通写入主键重复按主键覆盖、只声明 UNIQUE 的表重复行追加；严格唯一模式要求声明 `ON CONFLICT`，缺冲突策略报 `0A000`。
+- `DELETE ... RETURNING` 不支持，报 `0A000`；需要返回被删行时改用 `MERGE ... RETURNING`，或先查询再删除。
+
+## 示例（实测）
+
+示例在 `analytics.public.txn_demo` 上执行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，错误输出使用 `\set VERBOSITY sqlstate`。
+
+准备演示表：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE TABLE analytics.public.txn_demo (id BIGINT, label VARCHAR);
+```
+
+```text
+CREATE TABLE
+```
+
+**事务提交后可见**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+INSERT INTO analytics.public.txn_demo VALUES (1, 'a'), (2, 'b');
+COMMIT;
+SELECT id, label FROM analytics.public.txn_demo ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+COMMIT
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+**回滚撤销写入**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+INSERT INTO analytics.public.txn_demo VALUES (3, 'c');
+ROLLBACK;
+SELECT count(*) AS rows FROM analytics.public.txn_demo;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ rows
+------
+    2
+(1 row)
+```
+
+**失败事务把事务置为失败状态**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM analytics.public.missing_table;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+```
+
+- 第一条错误后事务进入失败状态，后续语句不执行并返回 `25P02`；回滚后事务结束，后续查询恢复正常。
+- 驱动收到 `25P02` 时不要在同一事务里重试，先 `ROLLBACK` 再重新组织语句。
+
+**只读事务拒绝写入**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN READ ONLY;
+-- ERROR: 25006
+INSERT INTO analytics.public.txn_demo VALUES (3, 'c');
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  25006
+ROLLBACK
+```
+
+**只读事务里读取计数**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN READ ONLY;
+SELECT count(*) AS rows FROM analytics.public.txn_demo;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ rows
+------
+    2
+(1 row)
+
+ROLLBACK
+```
+
+只读事务里写入返回 `25006`；读取与回滚正常。只读事务适合报表与核对数据；需要写入时去掉 `READ ONLY` 或显式写 `READ WRITE`。
+
+**事务外的 COMMIT / ROLLBACK**
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT;
+ROLLBACK;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+```
+
+没有进行中的事务时执行 `COMMIT` 或 `ROLLBACK`，输出 `WARNING: 25P01` 并打印命令标签，不会开启事务；脚本可按退出码继续，但不要把它当成功提交的依据。
+
+**表 DDL 放在事务里**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+CREATE TABLE analytics.public.tx_ddl (id BIGINT);
+INSERT INTO analytics.public.tx_ddl (id) VALUES (1);
+ROLLBACK;
+SELECT count(*) AS tx_ddl_tables FROM information_schema.tables WHERE table_catalog = 'analytics' AND table_name = 'tx_ddl';
+```
+
+```text
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ tx_ddl_tables
+---------------
+             0
+(1 row)
+```
+
+表、schema、索引、列与注释 DDL 是事务的一部分：`CREATE TABLE`、`ALTER TABLE`、`CREATE INDEX` 与 `COMMENT ON` 随执行它们的事务回滚。catalog 级 DDL（`CREATE`/`DROP DATABASE`）、生命周期 DDL（`RESTORE`、`PURGE`）与维护语句（`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`）仍然只在自动提交下运行：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE IF NOT EXISTS analytics_ddl_probe;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+`0A000` 拒绝会让事务进入失败状态：后续语句返回 `25P02`，直到 `ROLLBACK`。catalog 级、生命周期与维护语句放在自动提交下执行，失败时用 `RESTORE`/`PURGE` 或后续语句补偿。
+
+**SAVEPOINT 在事务里**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+SAVEPOINT s1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42601
+ROLLBACK
+```
+
+保存点当前不支持，语法报 `42601`；用整事务回滚、幂等写入或应用层补偿替代。
+
+## 可见性与版本（实测）
+
+上一节演示了能不能提交与回滚；这一节逐块看“提交后看到什么、失败后剩什么、版本有没有推进”。下面所有块在同一连接里按顺序执行，先建一张演示表并写入一行基线：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_visibility (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_visibility VALUES (1, 'base');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+**事务内读到自己的未提交写入，其他会话看不到**
+
+在显式事务里写入第 2 行，事务内先查一次，提交后再查一次：
+
+```sql
+BEGIN;
+INSERT INTO public.tx_visibility VALUES (2, 'pending');
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+COMMIT;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+
+COMMIT
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+```
+
+- 写它的会话在事务内就能查到这一行：提交前事务内的查询返回基线一行加上刚写的第 2 行，`COMMIT` 之后同一个会话仍看到两行。
+- “别的会话看不到未提交的写入”要用两个连接核对：A 开事务写入后先不提交，B 连到同一个 `analytics` 查 `count_star()` 仍是 1；A 提交后 B 再查变为 2；A 回滚则 B 始终看到 1。
+- 两个连接要连到同一个实例上的同一个 catalog；不同实例各管各的对象记录，互相看不到对方的写入。
+- 事务内读取的是本事务快照里的已提交版本加上本事务自己的未提交修改：快照在事务的第一条语句执行时取，事务进行期间其他会话提交的写入，本事务看不到，要等事务结束后的新查询才读得到；完整实测见[事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)。
+
+**回滚丢弃写入，版本回到提交前**
+
+在事务里删除第 2 行并查询，随后直接回滚；回滚后行仍在，`dataset_version` 也回到事务前的值：
+
+```sql
+BEGIN;
+DELETE FROM public.tx_visibility WHERE id = 2;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+ROLLBACK;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+SELECT object_name, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'tx_visibility';
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id | label
+----+-------
+  1 | base
+(1 row)
+
+ROLLBACK
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+
+  object_name  |      dataset_version
+---------------+----------------------------
+ tx_visibility | lance-version:000000000002
+(1 row)
+```
+
+- `DELETE` 与 `UPDATE` 在事务内读到的是该事务自己的视图；`ROLLBACK` 之后按名查询仍是提交前的行。
+- 回滚的写入不留下数据，`dataset_version` 回到事务前的值：事务内读到的新版本号只是该事务的待提交版本，`ROLLBACK` 后既不保留也不占号，下一个提交拿到同一个编号；不要拿版本号做“有没有回滚过”的判据。
+- `dataset_version` 的数值随实例、写入次数与执行历史变化；页面只说明“是否推进”与“回滚后回到原值”，写进断言前要重新实测。
+- 需要干净基线时重新 `CREATE OR REPLACE TABLE` 或 `PURGE` 后再建，不要依赖版本号回到原值。
+- 事务内的版本推进、跨表一起提交与回滚恢复的逐块实测见[数据写入与片段缓存](/internals/writes-and-fragments/)的事务写入路径一节。
+
+**失败事务：后续语句全部 `25P02`，先回滚再继续**
+
+在一个事务里让第二条 `INSERT` 失败，观察后续语句与 `COMMIT` 的结果，再回滚验证数据：
+
+```sql
+BEGIN;
+INSERT INTO public.tx_visibility VALUES (3, 'after');
+-- ERROR: 42P01
+INSERT INTO public.missing_table VALUES (1);
+-- ERROR: 25P02
+INSERT INTO public.tx_visibility VALUES (4, 'never');
+COMMIT;
+ROLLBACK;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+WARNING:  25P01
+ROLLBACK
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+```
+
+- 第一条错误让事务进入失败状态，之后每条语句（包括 `COMMIT`）都返回 `25P02`，事务回滚结束；没有活动事务时再执行 `ROLLBACK` 只给 `25P01` 警告并打印命令标签。
+- 失败事务不再接受新语句：`COMMIT` 只返回 `25P02`，不会把前面的 `INSERT` 提交掉；要恢复只能先 `ROLLBACK` 再重新开始。
+- 驱动应在收到 `25P02` 后立即回滚，不要在同一事务里重试原语句。
+
+**语句在解析阶段失败时整条事务作废**
+
+一条语句在解析阶段失败（这里是不支持的 `SAVEPOINT`），与运行期失败一样把事务置为失败状态：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+BEGIN;
+INSERT INTO public.tx_visibility VALUES (5, 'lost');
+SAVEPOINT sp1;
+COMMIT;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42601
+ROLLBACK
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+```
+
+- `SAVEPOINT` 返回语法错误 `42601` 并让事务进入失败状态；此时 psql 打印的 `ROLLBACK` 是服务端结束事务时给出的命令标签。
+- 事务进入失败状态后，脚本里后续的 `COMMIT` 返回 `25P02`；把 `BEGIN` 与 `COMMIT` 配对的脚本要先检查上一条语句的 SQLSTATE。
+
+**嵌套 BEGIN 只发警告**
+
+在已经打开的事务里再次执行 `BEGIN`，不会开启第二个事务，也不报错，只返回 `25001` 警告，事务保持打开：
+
+```sql
+BEGIN;
+BEGIN;
+SELECT count_star() AS rows FROM public.tx_visibility;
+ROLLBACK;
+```
+
+```text
+BEGIN
+WARNING:  25001
+BEGIN
+ rows
+------
+    2
+(1 row)
+
+ROLLBACK
+```
+
+- `25001` 是警告：事务已处于活动状态，内层 `BEGIN` 被忽略；末尾的一次 `ROLLBACK` 就结束了整个事务。
+- 不要把嵌套 `BEGIN` 当作保存点；保存点当前不支持（`42601`），用整事务回滚或应用层补偿替代。
+
+**冗余控制只认裸形式**
+
+`COMMIT`、`END`、`ROLLBACK`、`ABORT` 在事务外只发 `25P01` 警告并打印命令标签；结尾可以写 `WORK` 或 `TRANSACTION`，效果相同。带结尾写法的四种形式在事务外同样只给警告：
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT WORK;
+END TRANSACTION;
+ROLLBACK WORK;
+ABORT TRANSACTION;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+WARNING:  25P01
+ROLLBACK
+```
+
+在 `COMMIT`、`END`、`ROLLBACK`、`ABORT`、`BEGIN`、`START TRANSACTION` 后加其他词不是冗余控制，而是语法错误：事务外返回 `42601`，没有警告，也不改事务状态：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+COMMIT garbage;
+-- ERROR: 42601
+END WORK garbage;
+-- ERROR: 42601
+ROLLBACK garbage;
+-- ERROR: 42601
+ABORT TRANSACTION garbage;
+-- ERROR: 42601
+START TRANSACTION garbage;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+事务里写带多余词的 `BEGIN` 返回 `42601`，并让事务进入失败状态；下一条语句报 `25P02`，`ROLLBACK` 后恢复：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+BEGIN garbage;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42601
+ERROR:  25P02
+ROLLBACK
+```
+
+- 裸形式（可带 `WORK` / `TRANSACTION`）才是冗余控制并给 `25P01` / `25001` 警告；其他写法按语法错误 `42601` 处理。
+- 事务外的语法错误不改事务状态；事务里的语法错误让事务进入失败状态，要 `ROLLBACK` 才能恢复；`BEGIN garbage` 不算保存点。
+- 扩展查询下行为相同：裸 `COMMIT` 等回警告与命令标签，带多余词回 `42601`。
+
+**别名等价与读写事务**
+
+`START TRANSACTION` 与 `BEGIN` 等价、`END` 与 `COMMIT` 等价、`ABORT` 与 `ROLLBACK` 等价；`BEGIN READ WRITE` 显式声明读写事务：
+
+```sql
+START TRANSACTION;
+INSERT INTO public.tx_visibility VALUES (7, 'via-start');
+END;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+BEGIN READ WRITE;
+INSERT INTO public.tx_visibility VALUES (8, 'read-write');
+ABORT;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id |   label
+----+-----------
+  1 | base
+  2 | pending
+  7 | via-start
+(3 rows)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ id |   label
+----+-----------
+  1 | base
+  2 | pending
+  7 | via-start
+(3 rows)
+```
+
+- `START TRANSACTION` 打印的命令标签仍是 `BEGIN`，`END` 打印 `COMMIT`，`ABORT` 打印 `ROLLBACK`；日志与脚本按命令标签判断时不要只认关键字。
+- `BEGIN READ WRITE` 与 `BEGIN` 行为一致：写成功提交，`ABORT` 撤销写入；需要明确表达意图时写全 `READ WRITE`。
+- 这两个别名只影响提交与回滚的写法，不改变版本语义：`ABORT` 之后行内容回到提交前，`dataset_version` 也回到事务前的值。
+
+**两个连接核对隔离的步骤**
+
+不同会话之间的可见性只能从第二个连接核对。下面的序列把“A 事务内写入未提交 → B 查询 → A 提交 → B 再查”的实测结果列出来（两个连接都连 `analytics`）：
+
+| 步骤 | 连接 A | 连接 B 的查询 | 实测结果 |
+| --- | --- | --- | --- |
+| 1 | `BEGIN` + `INSERT` 第 9 行，未提交 | `SELECT count_star() FROM analytics.public.tx_visibility` | `3`（看不到第 9 行） |
+| 2 | `COMMIT` | 再次执行同一查询 | `4`（看到第 9 行） |
+| 3 | 若 `ROLLBACK` 而非提交 | 再次执行同一查询 | 保持 `3` |
+
+- 连接 B 必须连到同一个实例上的同一个 catalog；换个实例，看到的只是它自己的数据。
+- 核对时用聚合或带 `ORDER BY` 的确定查询，不要依赖未排序的 `SELECT *` 行序。
+- 上面的计数是在本页 `tx_visibility` 表（基线 1 行、提交后 2 行、别名小节提交后 3 行）上实测的；按自己的数据行数换算，不要照抄数字。
+
+**只读事务与只读 catalog 的边界**
+
+`BEGIN READ ONLY` 打开只读事务，读正常、写返回 `25006`；只读 catalog 上建表也返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+BEGIN READ ONLY;
+SELECT count_star() AS rows FROM public.tx_visibility;
+INSERT INTO public.tx_visibility VALUES (6, 'rejected');
+ROLLBACK;
+```
+
+```text
+BEGIN
+ rows
+------
+    3
+(1 row)
+
+ERROR:  25006
+ROLLBACK
+```
+
+```sql
+-- ERROR: 25006
+USE hyleon_ro;
+BEGIN;
+CREATE TABLE public.tx_ro (id BIGINT);
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25006
+ROLLBACK
+```
+
+- 只读事务里的读照常返回；第一条写语句报 `25006` 后事务进入失败状态，后续语句返回 `25P02`，`ROLLBACK` 收场。
+- 只读 catalog 上的 `CREATE TABLE` 报 `25006`，不是 `0A000`；这是 catalog 的 ownership 限制，不是显式事务的限制，自动提交下同样报 `25006`。
+- 只读边界不是瞬时错误，不要重试；切换到可写 catalog 或去掉 `READ ONLY`。
+
+**会展开成多条语句的语句在只读事务里也被拒绝**
+
+`IMPORT DATABASE`、`COPY FROM DATABASE`、`PRAGMA import_database(...)` 与 `PRAGMA copy_database(...)` 这类在服务端会展开成多条语句的语句，在只读事务（以及 `SET default_transaction_read_only = on` 的会话）里同样被拒绝并返回 `25006`，不会产生部分对象或部分数据：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN READ ONLY;
+-- ERROR: 25006
+PRAGMA import_database('/tmp/hyleon-example/analytics-export');
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  25006
+ROLLBACK
+```
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN READ ONLY;
+-- ERROR: 25006
+COPY FROM DATABASE analytics TO hyleon_ro;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  25006
+ROLLBACK
+```
+
+- 两条都在执行前被拒绝，事务进入失败状态；`ROLLBACK` 后连接可以继续查询。
+- 只读会话（`SET default_transaction_read_only = on`）下同样返回 `25006`，无需显式事务。
+- 需要在只读事务里搬运数据时，改为可写会话，或在读会话里用 `COPY ... TO STDOUT` 逐表导出。
+- 文件方向的 `COPY ... TO '<path>'` 在只读事务里同样返回 `25006`，目标文件不创建也不改写；事务随之进入失败状态，后续语句返回 `25P02`，`ROLLBACK` 后恢复。要导出数据用 `COPY ... TO STDOUT`，或先切回可写会话。
+
+## 事务控制语法与错误分支（实测）
+
+前面各节假设事务控制语句写对了。这一节把事务控制语句本身当成被测对象：`BEGIN`、`START TRANSACTION`、`COMMIT`、`END`、`ROLLBACK`、`ABORT` 后面能接哪些词、哪些写法会被拒绝、被拒绝后事务处于什么状态，以及只读事务与只读会话的边界。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误行用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。每个小节开头都有自己的准备块，重建 `analytics` 库与两行的 `public.tx_demo`，小节之间互不依赖。
+
+### 别名、结尾词与选项
+
+六个事务控制关键字成对等价：`BEGIN` 与 `START TRANSACTION` 等价、`END` 与 `COMMIT` 等价、`ABORT` 与 `ROLLBACK` 等价；结尾可以带 `WORK` 或 `TRANSACTION`，效果相同。`START TRANSACTION` 打印的命令标签是 `BEGIN`，`END` 打印 `COMMIT`，`ABORT` 打印 `ROLLBACK`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.tx_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_demo VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+START TRANSACTION;
+INSERT INTO public.tx_demo VALUES (3, 'via-start');
+END;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id |   label
+----+-----------
+  1 | alpha
+  2 | beta
+  3 | via-start
+(3 rows)
+```
+
+带结尾词的写法与裸形式等价；`BEGIN TRANSACTION READ ONLY` 声明只读事务，`BEGIN WORK` 与 `COMMIT WORK`、`ROLLBACK TRANSACTION` 只是同一组语句的另一种写法：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN TRANSACTION READ ONLY;
+SELECT count(*) AS n FROM public.tx_demo;
+ROLLBACK TRANSACTION;
+BEGIN WORK;
+INSERT INTO public.tx_demo VALUES (4, 'via-begin-work');
+COMMIT WORK;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ n
+---
+ 3
+(1 row)
+
+ROLLBACK
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id |     label
+----+----------------
+  1 | alpha
+  2 | beta
+  3 | via-start
+  4 | via-begin-work
+(4 rows)
+```
+
+`BEGIN` 后面只接受 `READ ONLY`、`READ WRITE`、`WORK`、`TRANSACTION` 这几个词。隔离级别、`DEFERRABLE`、两个访问模式一起写、把 `READ ONLY` 放在 `TRANSACTION` 前面，都返回 `42601`；这些语句根本没有开启事务，所以后续语句照常执行，同一会话里的 `SELECT` 仍能读到前一块提交的行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+-- ERROR: 42601
+BEGIN DEFERRABLE;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+-- ERROR: 42601
+BEGIN READ ONLY READ WRITE;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+-- ERROR: 42601
+BEGIN READ ONLY TRANSACTION;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+ERROR:  42601
+ id |     label
+----+----------------
+  1 | alpha
+  2 | beta
+  3 | via-start
+  4 | via-begin-work
+(4 rows)
+
+ERROR:  42601
+ id |     label
+----+----------------
+  1 | alpha
+  2 | beta
+  3 | via-start
+  4 | via-begin-work
+(4 rows)
+
+ERROR:  42601
+ id |     label
+----+----------------
+  1 | alpha
+  2 | beta
+  3 | via-start
+  4 | via-begin-work
+(4 rows)
+
+ERROR:  42601
+ id |     label
+----+----------------
+  1 | alpha
+  2 | beta
+  3 | via-start
+  4 | via-begin-work
+(4 rows)
+```
+
+- 四个 `BEGIN` 变体没有改写数据：返回 `42601` 的语句没有开启事务，后面的 `SELECT` 仍看到前一块提交的 4 行。
+- `READ ONLY` 与 `READ WRITE` 只能二选一；`BEGIN READ ONLY READ WRITE` 不是 PostgreSQL 的“最后一个生效”，而是解析错误。
+- 事务外解析失败的 `BEGIN` 不改变事务状态，也不会把下一条语句置为 `25P02`；脚本按 SQLSTATE 判断即可。事务内解析失败的 `BEGIN` 会让事务进入失败状态（见下文“失败状态与嵌套 BEGIN”）。
+- `ISOLATION LEVEL` 这类标准页写出的选项当前未实现，需要隔离级别语义时按已提交数据语义写查询。
+
+### 只读事务与只读会话
+
+`BEGIN READ ONLY` 下的查询正常返回，写入返回 `25006`，而且与其它语句失败一样把事务置为失败状态：第一条写语句报 `25006` 之后，同事务里的下一条 `SELECT` 报 `25P02`，直到 `ROLLBACK`；回滚后行数不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.tx_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_demo VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+-- ERROR: 25006
+INSERT INTO public.tx_demo VALUES (5, 'rejected');
+-- ERROR: 25P02
+SELECT count(*) AS n FROM public.tx_demo;
+ROLLBACK;
+SELECT count(*) AS n FROM public.tx_demo;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25006
+ERROR:  25P02
+ROLLBACK
+ n
+---
+ 2
+(1 row)
+```
+
+回滚后重新以只读事务打开并只读查询，事务正常结束：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+SELECT count(*) AS n FROM public.tx_demo;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ n
+---
+ 2
+(1 row)
+
+ROLLBACK
+```
+
+`SET SESSION default_transaction_read_only TO on` 把会话默认访问模式改成只读：自动提交下的写入同样报 `25006`，之后开的事务继承 `on`；改回 `off` 后写入恢复：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_transaction_read_only TO on;
+SELECT current_setting('default_transaction_read_only') AS ro;
+-- ERROR: 25006
+INSERT INTO public.tx_demo VALUES (5, 'ro-session');
+BEGIN;
+SELECT current_setting('default_transaction_read_only') AS ro;
+ROLLBACK;
+SET SESSION default_transaction_read_only TO off;
+INSERT INTO public.tx_demo VALUES (5, 'rw-session');
+SELECT count(*) AS n FROM public.tx_demo;
+```
+
+```text
+SET
+SET
+ ro
+----
+ on
+(1 row)
+
+ERROR:  25006
+BEGIN
+ ro
+----
+ on
+(1 row)
+
+ROLLBACK
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ n
+---
+ 3
+(1 row)
+```
+
+- `current_setting('default_transaction_read_only')` 读的是会话默认值，不是当前事务的访问模式：`BEGIN READ ONLY` 之后它仍返回 `off`，当前是否只读看写入有没有被 `25006` 拒绝。
+- 自动提交下的写入被 `25006` 拒绝时不会开启事务，下一条语句照常执行；显式只读事务里的 `25006` 会让事务失败，要先 `ROLLBACK`。
+- `transaction_read_only`、`transaction_isolation` 这两个运行期设置名当前不存在，读写它们返回 `42704`；需要只读时用 `BEGIN READ ONLY` 或 `default_transaction_read_only`。
+- 只读事务、只读会话与只读 catalog 的 `25006` 都是权限边界，不是瞬时错误，不重试。
+
+### 失败状态与嵌套 BEGIN
+
+在活跃事务里再次执行裸 `BEGIN` 只发 `WARNING:  25001`，事务不被嵌套、仍保持打开，最后一条 `COMMIT` 结束整个事务；事务外的第二次 `COMMIT` 只发 `25P01` 警告并打印命令标签：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.tx_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_demo VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+BEGIN;
+BEGIN;
+SELECT count(*) AS n FROM public.tx_demo;
+COMMIT;
+COMMIT;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+WARNING:  25001
+BEGIN
+WARNING:  25001
+BEGIN
+ n
+---
+ 2
+(1 row)
+
+COMMIT
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+```
+
+所以嵌套 `BEGIN` 不能当保存点用：`SAVEPOINT`、`ROLLBACK TO SAVEPOINT`、`RELEASE SAVEPOINT` 在事务内外都返回 `42601`，需要部分回滚时拆事务或按业务键补偿。
+
+事务里遇到解析错误则不同：与运行期错误一样，失败的语句把事务置为失败状态，后续语句（包括 `COMMIT` 和写语句）一律返回 `25P02`，直到 `ROLLBACK`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.tx_demo VALUES (6, 'before-error');
+-- ERROR: 42601
+SAVEPOINT s1;
+-- ERROR: 25P02
+INSERT INTO public.tx_demo VALUES (7, 'after-error');
+COMMIT;
+ROLLBACK;
+SELECT count(*) AS n FROM public.tx_demo;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42601
+ERROR:  25P02
+ROLLBACK
+WARNING:  25P01
+ROLLBACK
+ n
+---
+ 2
+(1 row)
+```
+
+- 第一行 `INSERT` 随事务一起回滚，最后的计数回到 2；`COMMIT` 因 `25P02` 被丢弃，psql 接着打印的 `ROLLBACK` 是服务端结束失败事务时给出的命令标签，脚本里写的 `ROLLBACK` 再发一次 `25P01` 警告并打印命令标签。
+- 失败事务里第一条错误后的每个语句都返回 `25P02`；驱动收到 `25P02` 应立即回滚，不要在同一事务里重试原语句。
+- 区分三种“事务看起来没开”的情况：`WARNING:  25001` 表示事务已打开，内层 `BEGIN` 被忽略；`WARNING:  25P01` 表示当前没有事务，命令标签只是回执；`ERROR:  42601` 表示事务控制语句本身写错，事务外不改变状态，事务内会让事务失败。
+
+### 分支速查
+
+| 写法或场景 | 结果 | 事务状态 | 说明 |
+| --- | --- | --- | --- |
+| `START TRANSACTION` / `BEGIN` | `BEGIN` 标签 | 事务中 | 两条等价，标签统一为 `BEGIN` |
+| `END` / `COMMIT` | `COMMIT` 标签 | 空闲 | 两条等价，标签统一为 `COMMIT` |
+| `ABORT` / `ROLLBACK` | `ROLLBACK` 标签 | 空闲 | 两条等价，标签统一为 `ROLLBACK` |
+| 结尾加 `WORK` 或 `TRANSACTION` | 与裸形式相同 | 同裸形式 | `BEGIN WORK`、`COMMIT WORK`、`ROLLBACK WORK`、`ABORT WORK` 都可执行 |
+| `BEGIN READ ONLY` | `BEGIN` | 只读事务 | 写入 `25006`，并使事务失败 |
+| `BEGIN READ WRITE` | `BEGIN` | 读写事务 | 与裸 `BEGIN` 等价 |
+| `BEGIN ISOLATION LEVEL ...`、`BEGIN DEFERRABLE` | `42601` | 不开启事务 | 事务外不改变状态 |
+| `BEGIN READ ONLY READ WRITE`、`BEGIN READ ONLY TRANSACTION` | `42601` | 不开启事务 | 两个访问模式只能二选一，选项必须在 `TRANSACTION` 之后 |
+| 事务内 `BEGIN` | `WARNING:  25001` + `BEGIN` | 事务中 | 内层被忽略，不是保存点 |
+| 事务外 `COMMIT` / `ROLLBACK` | `WARNING:  25P01` + 命令标签 | 空闲 | 不开事务，不算成功提交 |
+| `SAVEPOINT`、`ROLLBACK TO SAVEPOINT`、`RELEASE SAVEPOINT` | `42601` | 事务外不变，事务内变失败 | 当前不支持保存点 |
+| 事务内解析错误 | `42601`，后续 `25P02` | 失败 | 直到 `ROLLBACK` |
+| 事务内运行期错误 | 对应 SQLSTATE，后续 `25P02` | 失败 | 直到 `ROLLBACK` |
+| `SET SESSION default_transaction_read_only TO on` | `SET` | 空闲 | 之后自动提交的写入也报 `25006` |
+
+- 用命令标签判断结果时按标签而不是关键字：`START TRANSACTION` 打印 `BEGIN`，`END` 打印 `COMMIT`，`ABORT` 打印 `ROLLBACK`。
+- 用 SQLSTATE 而不是消息文本判断状态：`25001` 与 `25P01` 是警告，`42601` 是语法错误，`25006` 是只读边界，`25P02` 是失败事务。
+- 事务控制语句自身失败时，脚本不要继续把 `COMMIT` 当成成功依据；先看上一条语句的 SQLSTATE 与警告。
+- 保存点当前不支持，需要部分回滚时把可失败的工作拆成独立事务，或按业务键重写；只读边界要么改访问模式，要么换可写 catalog。
+
+## 一个事务里的多条写语句（实测）
+
+前面各小节每个事务只放一条写语句。事务里也可以放多条写语句，无论在同一张表还是跨多张表：它们一起提交、一起回滚。下面先给出正常提交的写法，再给出回滚与失败场景。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，每个块各自建表、互不依赖。
+
+### 可正常提交的写法
+
+同一张表只放一条 `UPDATE`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.tx_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_demo VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_one_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_one_demo VALUES (1, 'a'), (2, 'b'), (3, 'c');
+BEGIN;
+UPDATE public.tx_one_demo SET label = 'X' WHERE id = 1;
+COMMIT;
+SELECT id, label FROM public.tx_one_demo ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+ id | label
+----+-------
+  1 | X
+  2 | b
+  3 | c
+(3 rows)
+```
+
+同一张表两条 `INSERT`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_batch_demo (id BIGINT, label VARCHAR);
+BEGIN;
+INSERT INTO public.tx_batch_demo VALUES (1, 'a');
+INSERT INTO public.tx_batch_demo VALUES (2, 'b');
+COMMIT;
+SELECT id, label FROM public.tx_batch_demo ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+两张表各写一条：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_multi_t1 (id BIGINT, label VARCHAR);
+CREATE OR REPLACE TABLE public.tx_multi_t2 (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_multi_t1 VALUES (1, 'a');
+INSERT INTO public.tx_multi_t2 VALUES (1, 'x');
+BEGIN;
+INSERT INTO public.tx_multi_t1 VALUES (2, 'b');
+INSERT INTO public.tx_multi_t2 VALUES (2, 'y');
+COMMIT;
+SELECT 't1' AS tbl, count(*) AS rows FROM public.tx_multi_t1
+UNION ALL SELECT 't2', count(*) FROM public.tx_multi_t2
+ORDER BY tbl;
+```
+
+```text
+SET
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ tbl | rows
+-----+------
+ t1  |    2
+ t2  |    2
+(2 rows)
+```
+
+- 同一张表里 `INSERT` 与 `UPDATE`/`DELETE` 任意组合、多条 `INSERT` 也都能提交。
+- 一个事务写多张表时，这些表作为一个整体提交：任一语句失败，所有表一起回滚（见下文）。
+
+### 同一张表两条 `UPDATE` 一起提交
+
+建表写入 3 行，再在一个事务里先后更新第 1、2 行并提交；两条更新都生效：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_commit_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_commit_demo VALUES (1, 'a'), (2, 'b'), (3, 'c');
+BEGIN;
+UPDATE public.tx_commit_demo SET label = 'X' WHERE id = 1;
+UPDATE public.tx_commit_demo SET label = 'Y' WHERE id = 2;
+COMMIT;
+SELECT id, label FROM public.tx_commit_demo ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+ id | label
+----+-------
+  1 | X
+  2 | Y
+  3 | c
+(3 rows)
+```
+
+两条 `UPDATE` 都打印 `UPDATE 1`，`COMMIT` 成功：第 1 行是 `X`，第 2 行是 `Y`。
+
+- 一个事务里可以有任意多条 `INSERT`、`UPDATE`、`DELETE` 语句，无论在同一张表还是多张表，它们一起提交、一起回滚。
+- 任一语句失败或显式 `ROLLBACK` 会撤销事务里的所有写入：没有表留下部分结果。
+
+### 跨表写入一起回滚
+
+在一个事务里写两张表，随后回滚；两张表都不保留本次写入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_atomic_a (id BIGINT, label VARCHAR);
+CREATE OR REPLACE TABLE public.tx_atomic_b (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_atomic_a VALUES (1, 'a');
+INSERT INTO public.tx_atomic_b VALUES (1, 'x');
+BEGIN;
+INSERT INTO public.tx_atomic_a VALUES (2, 'b');
+INSERT INTO public.tx_atomic_b VALUES (2, 'y');
+ROLLBACK;
+SELECT 'a' AS tbl, count(*) AS rows FROM public.tx_atomic_a
+UNION ALL SELECT 'b', count(*) FROM public.tx_atomic_b
+ORDER BY tbl;
+```
+
+```text
+SET
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ tbl | rows
+-----+------
+ a   |    1
+ b   |    1
+(2 rows)
+```
+
+- 两张表都只保留事务前的那一行：被回滚的写入在两张表里都消失。
+- 事务里任一语句失败得到同样结果——自 `BEGIN` 以来写过的所有表一起回滚。
+
+| 同一事务内的写入 | 提交结果 | 处理 |
+| --- | --- | --- |
+| 同一张表一条或多条 `UPDATE`/`DELETE` | 成功 | 正常提交 |
+| 同一张表多条 `INSERT` | 成功 | 正常提交 |
+| 同一张表 `INSERT` 与 `UPDATE`/`DELETE` | 成功 | 正常提交 |
+| 多张表各有写入 | 成功 | 作为一个整体提交；任一失败全部回滚 |
+| 任一语句失败 | 需要 `ROLLBACK` | 自 `BEGIN` 以来写过的每张表都回滚 |
+
+## 事务内读自己的写入（实测）
+
+写它的会话在事务里读到自己的未提交修改：`UPDATE` 之后查到新值，`INSERT` 之后查到新行，`DELETE` 与 `TRUNCATE` 之后查到被删掉的行已经不在；`ROLLBACK` 之后全部回到事务前的状态。其他会话在 `COMMIT` 之前看不到这些修改，跨会话核对见[多会话并发与写入可见性](/tutorial/concurrency-and-sessions/)。
+
+先重建 `analytics` 与两行演示表：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_ryw (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_ryw VALUES (1, 'base'), (2, 'keep');
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+在同一个事务里依次 `UPDATE`、`INSERT`、`DELETE`，每一步后查询；随后 `ROLLBACK`：
+
+```sql
+BEGIN;
+UPDATE public.tx_ryw SET label = 'changed' WHERE id = 1;
+INSERT INTO public.tx_ryw VALUES (3, 'added');
+SELECT id, label FROM public.tx_ryw ORDER BY id;
+DELETE FROM public.tx_ryw WHERE id = 2;
+SELECT id, label FROM public.tx_ryw ORDER BY id;
+ROLLBACK;
+SELECT id, label FROM public.tx_ryw ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  label
+----+---------
+  1 | changed
+  2 | keep
+  3 | added
+(3 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id |  label
+----+---------
+  1 | changed
+  3 | added
+(2 rows)
+
+ROLLBACK
+ id | label
+----+-------
+  1 | base
+  2 | keep
+(2 rows)
+```
+
+- 第一条查询看到 `changed` 与刚插入的 `added`：事务内的查询读自己的未提交修改，不等 `COMMIT`。
+- `DELETE` 之后查询只剩下 `1` 与 `3`：被删的第 2 行对本事务也不可见，与 `INSERT`/`UPDATE` 一样。
+- `ROLLBACK` 之后回到两行原始数据；要保留修改就把它 `COMMIT`。
+
+`TRUNCATE` 同样参与事务：把清空放进事务后查询拿到 0 行，`ROLLBACK` 之后行数恢复为 2：
+
+```sql
+BEGIN;
+TRUNCATE TABLE public.tx_ryw;
+SELECT count(*) AS rows_after_truncate FROM public.tx_ryw;
+ROLLBACK;
+SELECT count(*) AS rows_after_rollback FROM public.tx_ryw;
+```
+
+```text
+BEGIN
+TRUNCATE TABLE
+ rows_after_truncate
+---------------------
+                   0
+(1 row)
+
+ROLLBACK
+ rows_after_rollback
+---------------------
+                   2
+(1 row)
+```
+
+- `TRUNCATE` 是普通的事务内写入：事务内查询拿到清空后的 0 行，`ROLLBACK` 撤销清空并恢复两行。
+- 要让清空生效就在事务里 `COMMIT`，或直接在自动提交下执行 `TRUNCATE`。
+
+| 事务内语句 | 事务内查询看到什么 | `ROLLBACK` 之后 |
+| --- | --- | --- |
+| `INSERT` | 新行已在结果里 | 新行消失 |
+| `UPDATE` | 改后的新值 | 恢复旧值 |
+| `DELETE` | 被删的行不在结果里 | 行重新出现 |
+| `TRUNCATE` | 0 行 | 清空前的行数 |
+
+## SQLSTATE 速查
+
+| SQLSTATE 或状态 | 场景 | 处理 |
+| --- | --- | --- |
+| `0A000` | 事务里的 catalog 级 DDL、生命周期 DDL 与维护语句（`CREATE`/`DROP DATABASE`、`RESTORE`、`PURGE`、`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`），`DELETE ... RETURNING`，未实现的语句 | 移到自动提交；改用 `MERGE ... RETURNING`；查语句页限制 |
+| `25P02` | 失败事务里的后续语句 | 先 `ROLLBACK`，再重试业务 |
+| `25P01`（警告） | 没有事务时执行 `COMMIT`/`ROLLBACK` | 先 `BEGIN`；不要靠警告判断成功 |
+| `25006` | 只读事务或只读 catalog 上写入 | 去掉 `READ ONLY`，或换可写 catalog |
+| `42601` | 事务里的 `SAVEPOINT` | 不支持保存点；拆语句或用应用层补偿 |
+| `40001` | 元数据存储记录被并发修改 | 重试整个事务 |
+| `23505` | 严格唯一模式下唯一约束冲突 | 检查业务键；重试用 `ON CONFLICT` |
+| `55000` | 对象状态不允许（如 `upgradeable`） | 先 `RESTORE` 或按语句页处理状态 |
+| `57014` | 语句被取消 | 先检查事务状态，再决定继续或回滚 |
+| 失败状态 | psql 提示符 `!` | 先 `ROLLBACK` |
+
+## 错误处理
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| `25P02` 连续出现 | 失败事务里继续发语句 | 先 `ROLLBACK` 再重试 |
+| `25P01` 警告 | 没有活动事务就 `COMMIT`/`ROLLBACK` | 核对 `BEGIN` 是否执行成功 |
+| `0A000` | 事务内执行 catalog 级 DDL、生命周期 DDL 或维护语句 | 移到自动提交下；表/schema/索引/列/注释 DDL 可以在事务里执行 |
+| `25006` | 只读模式或只读 catalog 写入 | 去掉 `READ ONLY` 或换可写 catalog |
+| `42601` | 使用 `SAVEPOINT` 或语法错误 | 改写为整事务回滚 |
+| `40001` | 并发修改同一元数据存储记录 | 重试整个事务 |
+| `23505` | 严格唯一冲突 | 检查业务键或用 `ON CONFLICT` |
+| `57014` | 长语句被取消 | 检查事务状态后再继续或回滚 |
+| 提交后查不到数据 | 会话在别的 catalog/schema 或提交未发生 | 核对 `USE` 与 `COMMIT` |
+| 回滚后数据仍在 | 写入在事务外或已提交 | 确认语句是否在 `BEGIN` 之后 |
+| 跨表写入部分可见 | 失败让整事务回滚 | 重新执行事务里的全部语句；所有表一起回滚 |
+| 连接重连后状态异常 | 旧连接事务状态未延续或预处理语句失效 | 重新开始事务，不沿用旧状态 |
+
+| 操作或模式 | 核对项 | 注意事项 |
+| --- | --- | --- |
+| 单条写入 | 默认自动提交 | 无需 `BEGIN` |
+| 多语句写入 | `BEGIN` 后执行 DML，可跨多张表放任意多条；一起提交或回滚（见[一个事务里的多条写语句](#一个事务里的多条写语句实测)） | 提交前任何会话（包括本会话）都看不到未提交写入 |
+| 失败收场 | 立即 `ROLLBACK` | 不要在 `25P02` 下继续 |
+| 只读核对 | `BEGIN READ ONLY` | 写入报 `25006` |
+| 表/schema/索引/列/注释 DDL | 在事务里执行 | 随事务回滚；catalog 级、生命周期与维护语句在事务内报 `0A000` |
+| 保存点 | 不支持 | `42601`，改用应用补偿 |
+| 唯一性 | 严格模式 + `ON CONFLICT` | 普通写入 UNIQUE 表重复行追加 |
+| 删除返回行 | `MERGE ... RETURNING` | `DELETE RETURNING` 报 `0A000` |
+| 并发冲突 | `40001` 重试整个事务 | `25006`/`23505` 不盲目重试 |
+| 长语句取消 | `57014` 后查状态 | 可能仍在事务中 |
+| 连接池 | 每个连接独立会话 | 重连后重置状态 |
+| 客户端提示符 | `=`、`*`、`!` | 看到 `!` 先回滚 |
+
+并发与重试策略：
+
+- `40001` 表示并发修改了同一元数据存储记录，重试整个事务，不要只重试单条语句。
+- `23505` 与 `25006` 属于数据或权限状态错误，先改数据、换 catalog 或处理冲突。
+- `57014` 取消后连接仍可用，但事务可能处于进行中或失败状态，先检查再决定继续或回滚。
+- 写入失败后不要在失败事务中继续；`ROLLBACK` 后重新组织语句。
+- 一个事务写多张表时作为一个整体提交或回滚；失败或 `ROLLBACK` 后重新执行事务的全部语句。
+- 严格唯一模式下用 `ON CONFLICT` 处理冲突，避免盲目重试；只读事务或只读 catalog 上的写入直接拒绝，不重试。
+- 重试前记录 SQLSTATE、事务状态与业务键。
+
+## 客户端核对
+
+- psql 提示符 `=` 空闲、`*` 事务中、`!` 事务失败；看到 `!` 先 `ROLLBACK`。
+- 驱动重试按 SQLSTATE 分支：`40001` 重试整个事务，`25P02` 先回滚，`23505` 与 `25006` 不是瞬时错误。
+- 取消长语句返回 `57014`；取消后先检查事务状态，再决定继续还是回滚。连接池复用时每个连接是独立会话，事务状态不跨连接共享；驱动重连后不要沿用旧连接的预处理语句；更多 psql 用法见[连接与 psql](/clients/connecting-and-psql/)与[驱动](/clients/drivers/)。
+
+事务检查清单：
+
+- 需要原子性再开 `BEGIN`；单条写入用自动提交；事务里可以放 DML 与表/schema/索引/列/注释 DDL，catalog 级、生命周期、维护语句与 `SAVEPOINT` 放外面。
+- 失败后先 `ROLLBACK`；不要在 `25P02` 状态下继续重试；只读核对用 `BEGIN READ ONLY`，写入前确认不是只读事务或只读 catalog。
+- `40001` 重试整个事务；`23505` 与 `25006` 先改数据或换 catalog，不做盲目重试。
+- 需要返回被删行时改用 `MERGE ... RETURNING`，不要尝试 `DELETE ... RETURNING`。
+- 取消长语句（`57014`）后先检查事务状态，再决定继续或回滚；客户端按 SQLSTATE 分支；psql 提示符 `!` 表示事务失败，先回滚。
+- 只读与失败场景的输出来自验证实例；业务写入后按[备份与恢复](/administration/backup-and-restore/)确认恢复路径。
+
+| 问题 | 回答 |
+| --- | --- |
+| 自动提交下能回滚吗 | 不能。语句执行完就提交，要回滚必须在 `BEGIN` 之后执行 |
+| 事务里 DDL 报错后还能继续吗 | 不能，后续语句返回 `25P02`，先 `ROLLBACK` 再重新组织语句 |
+| 一次事务写多张表是原子的吗 | 是；事务里写过的所有表一起提交或一起回滚 |
+| 同一张表一个事务能放两条 `UPDATE`/`DELETE` 吗 | 能；它们和事务里的其余写入一起提交或回滚 |
+| 冲突后重试整条语句还是整个事务 | `40001` 重试整个事务；`23505` 与 `25006` 不是瞬时错误，先改数据或换 catalog |
+| 只读会话能开事务吗 | 能，但写入会被拒绝（`25006`）；只读由 catalog 注册或会话访问模式决定 |
+| 事务会影响 DDL 的可见性吗 | 表、schema、索引、列与注释 DDL 随事务提交或回滚；catalog 级、生命周期与维护语句不能在事务里执行 |
+| 事务外 COMMIT 会怎样 | 返回 `25P01` 警告并打印命令标签，不开事务 |
+| SAVEPOINT 支持吗 | 不支持，语法错误 `42601` |
+| 只读事务能查询吗 | 能，查询正常返回，回滚结束 |
+| 失败事务怎么恢复 | `ROLLBACK` 后重新开始事务 |
+| 取消语句后连接还能用吗 | 能，返回 `57014`，先检查事务状态 |
+| 怎么判断当前事务状态 | psql 提示符 `=`、`*`、`!` 或查询事务状态 |
+
+## 写入核对
+
+| 场景 | 行为 | 检查方式 |
+| --- | --- | --- |
+| 未提交写入 | 事务内可查、其他会话看不到 | 在第二个连接查询同一对象 |
+| 提交后写入 | 按名查询可见新版本 | 提交后查询行数与关键列 |
+| 回滚后写入 | 新版本不保留 | 回滚后重新查询 |
+| 数据版本推进 | 成功提交才产生新版本；事务内读到待提交版本，回滚后回到提交前的值，且不消耗版本号 | 查 `pg_relations.dataset_version`，见[可见性与版本](#可见性与版本实测) |
+| 删除与更新 | 写删除标记/行标识，不重写全部数据 | `VACUUM` 后核对可回收量 |
+| 跨表写入 | 事务里写过的表一起提交 | 提交后逐表查询；失败时所有表一起回滚 |
+| 只读事务写入 | 拒绝并返回 `25006` | 去掉 `READ ONLY` 或换会话 |
+| 只读 catalog 写入 | 拒绝并返回 `25006` | 换可写 catalog 或实例 |
+| 表/schema/索引/列/注释 DDL 在事务内 | 随事务提交或回滚 | catalog 级、生命周期与维护语句报 `0A000` |
+| 语句取消 | 返回 `57014`，事务状态不变 | 检查当前事务状态 |
+| 连接断开 | 未提交显式事务回滚 | 重连后重新开始事务 |
+
+- 并发核对：两个会话同时修改同一 catalog 对象，预期其中一个返回 `40001`；重试整个事务，确认最终一致。
+- 隔离核对：会话 A 开事务写入后暂不提交，会话 B 查询确认看不到；A 提交后 B 重新查询可见；若 A 回滚则 B 仍看不到。两个连接的逐块实测见[可见性与版本](#可见性与版本实测)。
+- 记录核对：记录当前 catalog、schema、事务状态、执行的语句与结果；不要把凭据写入记录。
+
+## 故障演练
+
+| 演练场景 | 操作 | 预期 |
+| --- | --- | --- |
+| 失败后继续执行 | 事务里执行失败语句后再发查询 | 返回 `25P02`；回滚后恢复 |
+| 事务外提交 | 无事务执行 `COMMIT` | 仅 `25P01` 警告与命令标签 |
+| 事务内建表 | `BEGIN` 后执行 `CREATE TABLE` | 随事务提交或回滚 |
+| 保存点尝试 | 事务内执行 `SAVEPOINT` | 返回 `42601` |
+| 只读事务写入 | `BEGIN READ ONLY` 后写入 | 返回 `25006` |
+| 并发 DDL | 两会话同时修改同一对象 | 一方 `40001`，重试整个事务 |
+| 长语句取消 | 执行长查询并取消 | 返回 `57014`；检查事务状态 |
+| 连接断开恢复 | 事务中直接断连接 | 未提交内容回滚；重连后正常 |
+| 跨表回滚 | 事务先后写两张表后回滚 | 两张表均无本次写入 |
+| 严格唯一冲突 | 严格模式下重复写入 | 缺冲突策略 `0A000` 或冲突 `23505` |
+
+| 记录字段 | 内容 |
+| --- | --- |
+| 时间与实例 | 时间、实例地址、服务端版本 |
+| 会话与连接 | 连接标识、catalog、schema、事务状态 |
+| 语句 | 脱敏后的语句序列 |
+| 预期与实际结果 | 命令标签或 SQLSTATE |
+| 事务收场 | 提交、回滚或连接断开后的状态 |
+| 可见性核对 | 其他会话是否看到写入 |
+| 结论与后续 | 是否需要补偿、重试或文档更新 |
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 事务边界 | 只有需要原子性的多语句在 `BEGIN` 内 |
+| DDL 位置 | DDL 与生命周期操作在自动提交下执行 |
+| 失败处理 | 失败事务先 `ROLLBACK`，不在 `25P02` 下继续 |
+| 只读边界 | 只读事务/catalog 写入被拒并能识别 `25006` |
+| 并发处理 | `40001` 重试整个事务；不盲目重试 `25006`/`23505` |
+| 取消处理 | `57014` 后检查事务状态再继续或回滚 |
+| 跨表一致性 | 多表写入作为一个整体提交或回滚；失败后重跑整个事务 |
+| 连接池 | 归还前回滚事务、复位会话状态 |
+
+## 事务状态速查
+
+| 当前状态 | 可执行的操作 | 禁止的操作 |
+| --- | --- | --- |
+| 空闲 | 任何语句；用 BEGIN 开事务 | 无 |
+| 事务中 | DML、查询、SET、表/schema/索引/列/注释 DDL、COMMIT/ROLLBACK | catalog 级/生命周期/维护语句、SAVEPOINT |
+| 事务失败 | ROLLBACK 后重新开始 | 继续业务语句 |
+| 只读事务 | 查询、SET、ROLLBACK | INSERT/UPDATE/DELETE/DDL |
+| 只读 catalog | 查询、SET | 任何写入、维护、DDL |
+| 自动提交 | 单条语句自动生效 | 回滚单条已提交语句 |
+| 显式事务 | 多语句、多表原子提交或回滚 | catalog 级、生命周期与维护语句 |
+| 取消后 | 检查状态后继续或回滚 | 假定事务一定失败 |
+| 连接断开 | 重连后新事务 | 沿用旧预处理语句 |
+| 连接池归还 | 回滚并复位会话 | 携带未提交事务 |
+| DDL 后 | 自动提交下继续 | 把 DDL 放进事务 |
+| 冲突后 | 整事务重试 | 只重试单条写入 |
+
+- 速查只给状态与动作方向；具体 SQLSTATE 与处理见上表。校验事务状态用 psql 提示符或会话查询；不确定时先 ROLLBACK 再重来。
+
+## 相关
+
+- [TRANSACTION](/sql-language/other-statements/transaction/)
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)
+- [DML 概览](/sql-language/dml/)
+- [用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)
+- [常见错误排查](/administration/troubleshooting-errors/)
+- [错误码](/appendixes/errors/)

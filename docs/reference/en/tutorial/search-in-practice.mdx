@@ -1,0 +1,433 @@
+---
+title: "Search in practice: vector, full-text and hybrid search compared"
+description: "Quick start: run all three retrieval modes on one small table with a vector and a text column, compare scores and filter timing, check the plan and trigger each error branch."
+sidebar:
+  order: 46
+---
+
+## Scope
+
+[Vector search](/en/tutorial/vector-search/) and [Full-text and hybrid search](/en/tutorial/full-text-and-hybrid-search/) introduce the two retrieval styles separately; this page puts them on one table, uses one query vector and one query text to compare the columns and scores of the three retrieval modes, then looks at filter timing, the query plan and six common errors. Syntax and parameters are in [Vector search](/en/sql-language/vector-search/), [Full-text search](/en/sql-language/full-text-search/) and [Hybrid search](/en/sql-language/hybrid-search/); index parameters and limits are in [Full-text and hybrid search guide](/en/sql-language/guides/full-text-and-hybrid-search/) and [Vector search guide](/en/sql-language/guides/vector-search/); principles are in [How retrieval works](/en/sql-language/how-retrieval-works/).
+
+Examples run in database `analytics`, schema `public`, and the whole page only depends on `analytics.public.events`. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; `MetricsJSON`, `size_bytes`, data versions and index paths vary with the instance, data and execution history, so compare column names, row counts and ordering. Each SQL block continues after the previous one; in a new session run `USE analytics;` first.
+
+## 1. Prepare the database and table
+
+Recreate database `analytics` and switch into it: `DROP DATABASE IF EXISTS` and `PURGE DATABASE IF EXISTS` make the preparation block rerunnable; `PURGE` physically deletes the old dataset directory, only run it on the example database. Then create the table (drop and purge a table of the same name first so the block is rerunnable); the four rows carry both a `FLOAT[4]` vector column and a text column: row `1` points in the same direction as the query vector, row `2` is farthest from it, and rows `1` and `2` both contain `brown` and `dog`:
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+```
+
+```sql
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id        BIGINT,
+  label     VARCHAR,
+  body      VARCHAR,
+  embedding FLOAT[4]
+);
+INSERT INTO public.events VALUES
+  (1, 'one',   'the quick brown fox jumps over the lazy dog', [1, 0, 0, 0]::FLOAT[4]),
+  (2, 'two',   'a brown dog naps in the sun',                [0, 1, 0, 0]::FLOAT[4]),
+  (3, 'three', 'fox cubs play by the river',                 [0.8, 0.2, 0, 0]::FLOAT[4]),
+  (4, 'four',  'sunny morning at the river bank',            [0, 0, 1, 0]::FLOAT[4]);
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+```
+
+`body` is the text column and `embedding` is the fixed-length vector column. Below, `[1, 0, 0, 0]` is the query vector and `'brown dog'` is the query text; rows `2` and `4` tie at `2` in `l2` squared distance, so the ordering adds `id` as a second sort key.
+
+## 2. Create the vector and full-text indexes
+
+Create a one-partition `IVF_FLAT` index on `embedding`, then a default-parameter inverted index on `body`. Both statements return the three columns `Mode`, `Target` and `MetricsJSON`; the before/after versions inside `MetricsJSON` and the `size_bytes` vary with the instance and data:
+
+```sql
+USE analytics;
+CREATE INDEX events_embedding_idx ON public.events
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+CREATE INDEX events_body_idx ON public.events USING INVERTED (body);
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1208,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_body_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":4361,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+A `WITH` option outside the allow list returns `58030`; without `WITH` the vector index uses the defaults `metric_type = 'l2'` and `num_partitions = 256`, so set a small partition count on a small table. Check the covered row count with `SHOW INDEXES` after creating the indexes:
+
+```sql
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+      index_name      | index_type |  columns  | rows_indexed | size_bytes |                 details
+----------------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_body_idx      | INVERTED   | body      |            4 |       4361 | {}
+ events_embedding_idx | IVF_FLAT   | embedding |            4 |       1208 | {"num_partitions":1,"metric_type":"L2"}
+(2 rows)
+```
+
+`details` echoes the accepted `WITH` options, and the vector index shows `metric_type` as upper-case `L2`; `rows_indexed` is the number of active rows the index covers, check it against the table row count.
+
+## 3. Vector nearest-neighbour search
+
+With query vector `[1, 0, 0, 0]`, take the 5 nearest rows. The score is `l2` squared distance, smaller is nearer; result order is not guaranteed, so write `ORDER BY _distance, id` to fix it:
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 5)
+ORDER BY _distance, id;
+```
+
+```text
+ id | label | _distance
+----+-------+-----------
+  1 | one   |         0
+  3 | three |      0.08
+  2 | two   |         2
+  4 | four  |         2
+(4 rows)
+```
+
+Row `1` is the query vector itself, distance `0`; row `3` differs by `0.2`, `0.2`, `0`, `0` in the four dimensions, squared sum `0.08`; rows `2` and `4` each differ by `1` in one dimension, squared sum `2` each, and `id` decides their order. Set thresholds on the squared value too, do not take a square root first.
+
+## 4. Full-text search and hybrid search
+
+On the same data, switch to query text `'brown dog'`: `lance_fts` returns matching rows plus `_score`, and `lance_hybrid_search` gives `_distance`, `_score` and `_hybrid_score` together. For a row matched by only one path, the other path's column is NULL:
+
+```sql
+SELECT id, label, _score
+FROM lance_fts('analytics.public.events', 'body', 'brown dog', k => 3)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id | label |  _score
+----+-------+-----------
+  2 | two   | 1.4523084
+  1 | one   |  1.219939
+(2 rows)
+```
+
+Both rows match `brown` and `dog`; row `2` matches more terms in a shorter text, so its score is higher. Run the same text through hybrid search and the vector path is added:
+
+```sql
+SELECT id, label, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+  'body', 'brown dog', k => 3, alpha => 0.5)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id | label | _distance |  _score   | _hybrid_score
+----+-------+-----------+-----------+---------------
+  1 | one   |         0 |  1.219939 |           0.5
+  2 | two   |         2 | 1.4523084 |           0.5
+  3 | three |      0.08 |           |          0.48
+(3 rows)
+```
+
+The highest hybrid score goes to rows close on both paths; row `3` is matched by the vector path only, its `_score` is empty, and `_hybrid_score` still comes from the vector path. Larger `alpha` favours the vector path: `1` leaves only the vector path, while `0.2` leans the fused score towards text:
+
+```sql
+SELECT id, label, _distance, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+  'body', 'brown dog', k => 2, alpha => 1)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id | label | _distance | _hybrid_score
+----+-------+-----------+---------------
+  1 | one   |         0 |             1
+  3 | three |      0.08 |          0.96
+(2 rows)
+```
+
+```sql
+SELECT id, label, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+  'body', 'brown dog', k => 3, alpha => 0.2)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id | label | _distance |  _score   | _hybrid_score
+----+-------+-----------+-----------+---------------
+  2 | two   |         2 | 1.4523084 |           0.8
+  1 | one   |         0 |  1.219939 |           0.2
+  3 | three |      0.08 |           |         0.192
+(3 rows)
+```
+
+At `alpha => 0.2` the text path leads: row `2` has the higher `_score` and gets fused score `0.8`; row `3` is matched by the vector path only, its `_score` is empty and its fused score is `0.192`. At `alpha => 0` every row not matched by text ties at `0` and the order is not guaranteed; to fix the result, raise `alpha` or add an outer `WHERE _hybrid_score > 0`.
+
+## 5. Filter timing
+
+`prefilter` decides whether the outer `WHERE` applies before or after retrieval. The default `prefilter => false` takes the top `k` candidates and then filters, which may leave 0 rows; `prefilter => true` filters first and retrieves inside the narrowed set. Compare the 2 nearest rows while excluding row `1`:
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 2)
+ORDER BY _distance, id;
+```
+
+```text
+ id | label | _distance
+----+-------+-----------
+  1 | one   |         0
+  3 | three |      0.08
+(2 rows)
+```
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 2)
+WHERE label = 'four';
+```
+
+```text
+ id | label | _distance
+----+-------+-----------
+(0 rows)
+```
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 2, prefilter => true)
+WHERE label = 'four';
+```
+
+```text
+ id | label | _distance
+----+-------+-----------
+  4 | four  |         2
+(1 row)
+```
+
+The first two show "take the top k rows, then filter": the candidate set `{one, three}` has no `four`, so 0 rows come back; with `prefilter` enabled the search runs on rows that satisfy the condition first, so row `4` is returned even though it is farthest. Hybrid search accepts `prefilter` too, with the filter in the outer `WHERE`:
+
+```sql
+SELECT id, label
+FROM lance_hybrid_search(
+  'analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+  'body', 'brown dog', k => 3, prefilter => true)
+WHERE id <> 1
+ORDER BY id;
+```
+
+```text
+ id | label
+----+-------
+  2 | two
+  3 | three
+  4 | four
+(3 rows)
+```
+
+`filter` is the other path: it hands the predicate string to retrieval directly and is only available on tables mounted as a catalog. Writing `filter` on a regular table returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 2, filter => 'id = 3');
+```
+
+```text
+ERROR:  22P02
+```
+
+## 6. Check the retrieval plan with EXPLAIN
+
+Retrieval is also part of the query plan: `EXPLAIN` shows the retrieval node and the dataset it reads. Look at a vector search plan first:
+
+```sql
+EXPLAIN SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 3);
+```
+
+```text
+  explain_key  |                 explain_value
+---------------+------------------------------------------------
+ physical_plan | LanceVectorSearch_1, path=events.lance, rows=1+
+               |
+(1 row)
+```
+
+The path and row count in the plan vary with the instance, dataset and execution history; read only the node type and the dataset name. `use_index => false` forces a scan as an exact baseline: the result matches the indexed path, but note that a scan has no candidate cut-off; do not run it like this on a large table:
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 5, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id | label | _distance
+----+-------+-----------
+  1 | one   |         0
+  3 | three |      0.08
+  2 | two   |         2
+  4 | four  |         2
+(4 rows)
+```
+
+## 7. Error branches
+
+The six error classes below all trigger on the same table, and error blocks keep only the SQLSTATE; see [Hybrid search](/en/sql-language/hybrid-search/) for the complete hybrid error table. A query vector whose dimension differs from the column returns `58030`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0]::FLOAT[2], k => 1);
+```
+
+```text
+ERROR:  58030
+```
+
+`k => 0` returns `22P02`; an empty query vector returns `42804`; a regular column or a missing table returns `58030`; passing the vector column as the text column of `lance_fts` returns `58030`; a hybrid `alpha` outside 0 to 1 returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 0);
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', []::FLOAT[0]);
+```
+
+```text
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.events', 'label', [1, 0, 0, 0]::FLOAT[4], k => 1);
+```
+
+```text
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.no_such', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 1);
+```
+
+```text
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT * FROM lance_fts('analytics.public.events', 'embedding', 'brown', k => 1);
+```
+
+```text
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], 'body', 'brown', k => 1, alpha => 1.5);
+```
+
+```text
+ERROR:  22P02
+```
+
+| Error | SQLSTATE | Trigger |
+| --- | --- | --- |
+| Dimension mismatch | `58030` | query vector length differs from the vector column dimension |
+| `k` not positive | `22P02` | `k => 0` or smaller |
+| Empty query vector | `42804` | query vector is an empty array |
+| Wrong column type | `58030` | a regular column in the vector slot, a vector column in the text slot |
+| Missing table | `58030` | the table in the path is not in the current schema |
+| `alpha` out of range | `22P02` | `alpha` below 0 or above 1 |
+
+## 8. Cleanup
+
+The example objects live in database `analytics`; drop the table or the whole database when done. `PURGE DATABASE` physically deletes the dataset directory, only run it on the example database:
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 9. Limits and related pages
+
+- All three retrieval modes return the table columns plus retrieval columns; `lance_vector_search` adds `_distance`, `lance_fts` adds `_score`, and `lance_hybrid_search` adds `_distance`, `_score` and `_hybrid_score`. Result order is only fixed when you write `ORDER BY`.
+- The vector column must be a fixed-length array whose dimension matches the query vector; without an index the scan is exact, with an index retrieval is approximate.
+- Full-text tokenizers and the `stem` parameter belong to the index and require a rebuild; query text does not parse boolean operators or phrases.
+- Resource and limit details are in [Vector search](/en/sql-language/vector-search/), [Full-text search](/en/sql-language/full-text-search/), [Hybrid search](/en/sql-language/hybrid-search/) and [Retrieval tuning](/en/tutorial/retrieval-tuning/).

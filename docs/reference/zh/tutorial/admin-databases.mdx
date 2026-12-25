@@ -1,0 +1,226 @@
+---
+title: 数据库管理
+description: 运维视角创建与切换 catalog、挂载只读共享、核对对象与位置、按生命周期删除与清理。
+sidebar:
+  order: 54
+---
+
+## 本章范围
+
+本页把数据库（catalog）当成运维对象来操作：建库、切换会话、挂载只读共享、核对位置与所有权、按生命周期删除与清理。语法细节见 [CREATE DATABASE](/sql-language/ddl/create-database/) 与 [DROP DATABASE](/sql-language/ddl/drop-database/)，存储与回收的完整说明见[存储与生命周期](/administration/storage-and-lifecycle/)。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；路径按 `/tmp/hyleon-example/...` 约定书写，字节数随实例与数据变化。
+
+## 1. 建库与切换
+
+挂载的 catalog 在启动时由部署配置决定；服务端另有一条 `CREATE DATABASE` 入口，按名创建并登记位置。建库前先看已有 catalog，建完立刻核对位置与所有权：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SELECT datname, ownership, state
+FROM pg_catalog.pg_database
+WHERE datname = 'analytics';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+  datname  | ownership | state
+-----------+-----------+-------
+ analytics | managed   | live
+(1 row)
+```
+
+- `CREATE DATABASE` 返回服务端定义的 `ok` 结果集，不是命令标签；`USE` 只影响当前会话，不改变其它连接。
+- `IF NOT EXISTS` 让重复执行不报错；省略位置时按 `[server]` 的 `default_storage_location` 加库名推导，部署没配默认位置时必须写 `LOCATION`。
+- `ownership` 是部署声明，不是访问控制列表：`managed` 由本部署拥有，`read-only` 表示只读共享。
+
+## 2. 位置与挂载核对
+
+catalog 的状态存于元数据存储、在 system catalog 里可见，运维核对以 `SHOW DATABASES` 与 `pg_database` 为准。`pg_database` 只返回名字与状态，适合按名字过滤与排序；`SHOW DATABASES` 多一列部署时挂载的 `location`：
+
+```sql
+SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+  datname  | state
+-----------+-------
+ hyleon     | live
+ hyleon_ro  | live
+ analytics | live
+ system    | live
+(4 rows)
+```
+
+- `SHOW DATABASES` 的 `location` 列显示部署挂载路径，适合核对该 catalog 指向哪里；输出顺序是部署顺序，不代表固定顺序，需要顺序时用 `ORDER BY`。
+- `system` 的 `location` 为空，它是 system catalog，不指向数据目录。
+- 同名 catalog 不能指向两个不同位置；同一本地位置也不能挂两个 catalog，启动期就会报错。
+
+## 3. 只读共享
+
+报表或审计需要读同一份数据但不该写时，用只读注册或只读挂载；两者都按部署侧的限制生效：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics_ro
+    LOCATION '/tmp/hyleon-example/analytics'
+    WITH (READ_ONLY = true);
+SELECT datname, ownership, state
+FROM pg_catalog.pg_database
+WHERE datname = 'analytics_ro';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+   datname    | ownership | state
+--------------+-----------+-------
+ analytics_ro | read-only | live
+(1 row)
+```
+
+写请求打到只读 catalog 报 `25006`：先切进只读 catalog，再尝试建表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_table (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- 只读注册是 catalog 级声明，只读挂载是数据集目录级参数；完整对比见[安全](/administration/security/)的“只读共享实测”。
+- 把只读 catalog 给报表账号单独连接串，不要给可写账号再靠约定不写。
+
+## 4. 删除与清理
+
+生命周期对象只有三个状态：`live`、`dropped`、`purged`。`DROP DATABASE` 是逻辑删除，`RESTORE` 可取回，`PURGE` 才是物理清理且不可逆。先删后看状态，再决定恢复还是清理：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_stage;
+PURGE DATABASE IF EXISTS analytics_stage;
+DROP DATABASE IF EXISTS analytics_ro;
+SELECT datname, state FROM pg_catalog.pg_database
+WHERE datname IN ('analytics', 'analytics_ro', 'analytics_stage')
+ORDER BY datname;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics_ro' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+  datname  | state
+-----------+-------
+ analytics | live
+(1 row)
+
+ object_type |  object_name  |  state
+-------------+---------------+---------
+ database    | analytics_ro  | dropped
+(1 row)
+```
+
+- `analytics_ro` 只被 `DROP` 而没有 `PURGE`，所以 `pg_relations` 里它的 `database` 行是 `dropped`；`pg_database` 只列 `live` 的库，查不到它。`analytics_stage` 没有创建过，`DROP IF EXISTS` 与 `PURGE IF EXISTS` 都是无操作。
+- 对 `dropped` 的库执行 `PURGE` 后 `pg_relations` 里的登记行也删除，`RESTORE` 也不再可用；`PURGE` 接受 live 对象时按实际 SQLSTATE 拒绝（见下表）。
+- 删除与查询分开发，`DROP DATABASE` 不与其他语句混在同一个请求里。
+
+除 `IF EXISTS` 外，`DROP` 与 `PURGE` 的目标必须存在，否则按 `42P01` 拒绝；对 `dropped` 的库重复 `DROP` 也按 `42P01` 拒绝。清理顺序与状态转换如下：
+
+| 状态 | `DROP` | `RESTORE` | `PURGE` |
+| --- | --- | --- | --- |
+| `live` | 变成 `dropped` | `42P04` | `42P01` |
+| `dropped` | `42P01` | 变成 `live` | 变成 `purged`，行消失 |
+| `purged` | `42P01` | `42P01` | `42P01` |
+| 不存在 | `42P01` | `42P01` | `42P01` |
+
+表中的状态都读 `pg_relations` 的 `database` 行：`pg_database` 只列 `live` 的库，`dropped` 的库不在其中。
+
+- 恢复一个 live 对象（`RESTORE DATABASE analytics`）实测返回 `42P04`：对象还在用，不需要恢复。
+- 缺省与不存在的目标都按 `42P01` 返回；建库撞上同名 live 或 tombstone 返回 `42P07`，要替换时先 `RESTORE` 或 `PURGE`。
+
+## 5. 错误路径实测
+
+连续执行四条错误语句，psql 按顺序输出 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P04
+RESTORE DATABASE analytics;
+-- ERROR: 42P01
+USE no_such_db;
+-- ERROR: 42P01
+DROP DATABASE no_such_db;
+-- ERROR: 42P07
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+```
+
+```text
+ERROR:  42P04
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P07
+```
+
+| 场景 | 实测 SQLSTATE | 处理 |
+| --- | --- | --- |
+| `RESTORE` 一个 live 的库 | `42P04` | 对象还在用，不需要恢复 |
+| `USE` 不存在的库 | `42P01` | 先 `SHOW DATABASES` 核对挂载名 |
+| `DROP` 不存在的库（不带 `IF EXISTS`） | `42P01` | 加 `IF EXISTS` 或核对名字 |
+| `PURGE` 一个 live 的库 | `42P01` | 先 `DROP` 再 `PURGE` |
+| 建库撞上同名对象或 tombstone | `42P07` | 换名、`RESTORE` 或 `PURGE` |
+
+## 6. 切换与清理顺序
+
+| 步骤 | 命令 | 核对 |
+| --- | --- | --- |
+| 1. 看已有 catalog | `SHOW DATABASES` | 名字与位置不冲突 |
+| 2. 建库 | `CREATE DATABASE analytics LOCATION ...` | 返回 `ok`，`pg_database` 为 live |
+| 3. 切会话 | `USE analytics` | `current_database()` 为 `analytics` |
+| 4. 建对象 | `CREATE TABLE ...` | `pg_relations` 全部 live |
+| 5. 逻辑删除 | `DROP DATABASE` | `pg_relations` 的 `database` 行为 dropped（`pg_database` 只列 live） |
+| 6. 恢复或清理 | `RESTORE` / `PURGE` | 恢复后 live，清理后消失 |
+
+- 清理前确认库内对象已不再被引用，备份可读，位置路径正确。
+- 只读 catalog 不参与写路径与状态转换；在只读 catalog 上做删除返回 `25006`。
+- 示例里的库名与路径都是一次性的：执行完用 `DROP` 与 `PURGE` 清理，或换验证实例再跑。
+
+## 7. 限制与常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 建库返回的 `ok` 是伪输出吗 | 不是；生命周期语句返回服务端定义的结果集，按实测照录 |
+| 为什么 `SHOW DATABASES` 和 `pg_database` 行数一样但列不同 | 前者多 `location` 一列，后者只有名字与状态，按用途选 |
+| 同名 catalog 能换位置吗 | 不能；本地位置不能挂在两个 catalog 上，同名也不能指向不同位置 |
+| `DROP` 之后数据还在吗 | 在；`RESTORE` 可取回，`PURGE` 不可逆 |
+| 删除一个库前要检查什么 | 对象状态、备份可读、位置上是否还在被只读副本引用 |
+| 库删掉以后 `SHOW TABLES` 报什么 | 对象不存在报 `42P01`；`SHOW DATABASES` 里也看不到 purged 的库 |
+
+## 相关
+
+- [运维操作总览](/tutorial/admin-operations-overview/)
+- [CREATE DATABASE](/sql-language/ddl/create-database/)
+- [DROP DATABASE](/sql-language/ddl/drop-database/)
+- [存储与生命周期](/administration/storage-and-lifecycle/)
+- [安全](/administration/security/)

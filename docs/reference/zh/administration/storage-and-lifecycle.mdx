@@ -1,0 +1,598 @@
+---
+title: 存储与生命周期
+description: catalog 与数据位置、对象生命周期、表移动与空间回收。
+sidebar:
+  order: 3
+---
+
+本页讲数据放在哪里、对象怎么从 live 到 dropped 再到 purged，以及空间怎么查看与回收。
+
+## 两类资产
+
+部署里有两类资产，分开备份、分开清理：
+
+- **元数据存储数据**：记录对象身份、位置、数据集版本与生命周期状态。
+- **数据集**：对象存储或本地磁盘上的表数据，按数据文件与索引组织。
+
+元数据存储记录不是数据本身。备份与清理时不能拿一份代替另一份。
+
+## 数据库位置
+
+服务端按 `[[catalog]]` 挂载 catalog，每个 catalog 有：
+
+| 键 | 含义 |
+| --- | --- |
+| `name` | catalog 名，也是 `database` 连接参数可用的名字 |
+| `location` | 数据位置；相对路径按 catalog 的存储根解析 |
+| `storage` | 元数据存储数据的来源 |
+| `ownership` | `managed`、`read-write` 或 `read-only`；是声明，不是访问控制列表 |
+| `endpoint` | 远程 namespace 的地址 |
+
+创建数据库时可以给出位置，省略时用 `[server]` 的 `default_storage_location` 加数据库名推导。同名的两个库不能指向不同位置。
+
+## 生命周期实测
+
+生命周期对象是 database、schema 与 table。状态只有三个：
+
+| 状态 | 可见性 | 按名解析 | 数据 |
+| --- | --- | --- | --- |
+| `live` | `pg_catalog` 与 `SHOW` 可见 | 可见 | 保留 |
+| `dropped` | 只在扩展列与 `INCLUDE DROPPED` 中可见 | 42P01 | 保留 |
+| `purged` | 不可见 | 42P01 | 已删除 |
+
+建表、删除、查看状态并恢复；输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+DROP TABLE public.events;
+SELECT object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_name;
+RESTORE TABLE public.events;
+SELECT count(*) FROM public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP TABLE
+ object_name |  state
+-------------+---------
+ analytics   | live
+ events      | dropped
+ public      | live
+(3 rows)
+
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            2
+(1 row)
+```
+
+- `DROP` 是逻辑删除，留下 tombstone；元数据存储记录、统计数据、索引记录与数据都保留。
+- `RESTORE` 是 `DROP` 的逆操作，带回 id、位置、整棵子树与派生对象。恢复时用 `AS` 子句换名。
+- `PURGE` 是唯一的物理清理，没有逆操作，只接受 dropped 对象。部分完成的 `PURGE` 可以重跑，从断点继续；这类对象不能再 `RESTORE`。
+- column、index 与 statistics 是派生对象，跟随父对象，没有独立状态；上例恢复后计数仍为 2。
+- 上例的 `pg_relations` 查询把 schema 行也列了出来：`public` 是 `analytics` 自带的 schema，`events` 是表；schema 的状态与表一起变化，见下文的 schema 生命周期。
+
+### schema 生命周期
+
+`DROP SCHEMA` 一次把 schema 与其全部表标成 `dropped`，数据集保留；`RESTORE SCHEMA` 把整棵子树恢复为 `live`，表里的数据还在。`PURGE SCHEMA` 才删除 schema 与表的数据。`DROP SCHEMA` 不接受 `CASCADE`，写了返回 `0A000`，因为 `DROP` 本来就带着整棵子树走。
+
+先建 `analytics` 库与 `staging` schema，写入一行再删 schema：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE OR REPLACE TABLE staging.events (id BIGINT, label VARCHAR);
+INSERT INTO staging.events VALUES (1, 'first');
+DROP SCHEMA staging;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+DROP SCHEMA
+ object_type | schema_name | object_name |  state
+-------------+-------------+-------------+---------
+ database    |             | analytics   | live
+ schema      | public      | public      | live
+ schema      | staging     | staging     | dropped
+ table       | staging     | events      | dropped
+(4 rows)
+```
+
+上例的 `CREATE SCHEMA` 与 `CREATE TABLE` 返回命令标签，`DROP SCHEMA` 返回 `DROP SCHEMA`；`DROP` 之后按名查 `staging.events` 返回 `42P01`，但记录还在：
+
+```sql
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM staging.events;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+恢复后 schema 与表回到 `live`，表可以继续读，行数仍是 1：
+
+```sql
+USE analytics;
+RESTORE SCHEMA staging;
+SELECT count(*) FROM staging.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            1
+(1 row)
+```
+
+`PURGE SCHEMA` 之后记录与数据都不在；`RESTORE SCHEMA` 换名恢复用 `AS <new_name>`，旧名字释放后可以新建同名 schema：
+
+```sql
+USE analytics;
+DROP SCHEMA staging;
+PURGE SCHEMA staging;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ database    |             | analytics   | live
+ schema      | public      | public      | live
+(2 rows)
+```
+
+- `DROP SCHEMA` 之后 `pg_relations` 里 schema 与表都是 `dropped`；`SHOW TABLES FROM analytics.staging` 返回空表。
+- `RESTORE SCHEMA` 恢复 schema 及其表，不恢复被 `PURGE` 过的数据。
+- `PURGE SCHEMA` 之后 `pg_relations` 里不再有这几行；再 `RESTORE SCHEMA` 返回 `3F000`（schema 不存在）。
+
+### 数据库生命周期
+
+`DROP DATABASE` 把数据库连同其下所有 schema 与表一起标成 `dropped`；`RESTORE DATABASE` 恢复整棵树，`PURGE DATABASE` 之后记录与数据都删除。下列示例用独立的位置 `analytics-stage`，与 `analytics` 互不影响；先清掉可能残留的同名库，再建库、建表并删除：
+
+```sql
+DROP DATABASE IF EXISTS analytics_stage;
+PURGE DATABASE IF EXISTS analytics_stage;
+CREATE DATABASE analytics_stage LOCATION '/tmp/hyleon-example/analytics-stage';
+CREATE SCHEMA analytics_stage.raw;
+CREATE TABLE analytics_stage.raw.events (id BIGINT);
+INSERT INTO analytics_stage.raw.events VALUES (1);
+DROP DATABASE analytics_stage;
+SELECT datname, state, storage, ownership FROM pg_catalog.pg_database WHERE datname = 'analytics_stage';
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics_stage' ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+ datname | state | storage | ownership
+---------+-------+---------+-----------
+(0 rows)
+
+ object_type |   object_name   |  state
+-------------+-----------------+---------
+ database    | analytics_stage | dropped
+ schema      | public          | dropped
+ schema      | raw             | dropped
+ table       | events          | dropped
+(4 rows)
+```
+
+`pg_database` 只列 `live` 的库，所以 `DROP DATABASE` 之后按名字查 `pg_database` 是 0 行；`dropped` 状态在 `pg_relations` 的 `database` 行里看，`storage` 与 `ownership` 是挂载时的声明（`pg_relations` 不列这两列，需要时查 `pg_database` 的 live 行或 `SHOW DATABASES`）。恢复后整棵树回到 `live`，表数据还在：
+
+```sql
+RESTORE DATABASE analytics_stage;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics_stage';
+SELECT count(*) FROM analytics_stage.raw.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+     datname     | state
+-----------------+-------
+ analytics_stage | live
+(1 row)
+
+ count_star()
+--------------
+            1
+(1 row)
+```
+
+`PURGE DATABASE` 之后 `pg_relations` 里的 `database` 行也删除；再用 `RESTORE DATABASE` 会返回 `42P01`。数据库名被 `dropped` 记录占用时，新建同名数据库返回 `42P07`，先 `RESTORE` 或 `PURGE` 再建。
+
+```sql
+DROP DATABASE analytics_stage;
+PURGE DATABASE analytics_stage;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics_stage';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+### 对象状态的错误分支
+
+`DROP` 带 `IF EXISTS` 时幂等；不带时再删一次返回 `42P01`。`PURGE` 只接受 `dropped` 对象：对 `live` 对象执行返回 `42P01`（拒绝清理仍占着名字的 live 表），对从未存在的对象也返回 `42P01`。恢复已 `PURGE` 的对象同样返回 `42P01`（表找不到）或 `3F000`（schema 找不到）；部分 `PURGE` 的对象不能 `RESTORE`，返回 `55000`。只读 catalog 上的状态转换返回 `25006`，查询照旧可用。
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.life_err;
+PURGE TABLE IF EXISTS public.life_err;
+CREATE TABLE public.life_err (id BIGINT);
+-- ERROR: 42P01
+PURGE TABLE public.life_err;
+DROP TABLE public.life_err;
+-- ERROR: 42P01
+DROP TABLE public.life_err;
+-- ERROR: 42P07
+CREATE TABLE public.life_err (id BIGINT);
+CREATE OR REPLACE TABLE public.life_err (id BIGINT);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  42P01
+DROP TABLE
+ERROR:  42P01
+ERROR:  42P07
+CREATE TABLE
+```
+
+- 不带 `IF EXISTS` 的第二次 `DROP` 返回 `42P01`；带 `IF EXISTS` 的 `DROP` 与 `PURGE` 重复执行返回 `ok` 结果集。
+- 先 `DROP` 再 `CREATE` 同名表撞上 tombstone 返回 `42P07`；`CREATE OR REPLACE` 才会显式替换（见下节）。
+- `RESTORE ... AS` 换名恢复，旧名字释放；`RESTORE` 不顶替任何 `live` 对象。
+- 显式事务里执行生命周期 DDL（`DROP`、`RESTORE`、`PURGE`、`CREATE`/`DROP DATABASE` 等 catalog 级语句）返回 `0A000`；先回滚再在自动提交下重试。表、schema 等对象级 DDL 随事务提交或回滚。
+
+`DROP TABLE` 之后对象按名不可见，查 `pg_relations` 仍能看到 `dropped` 行；对象状态相关的完整 SQLSTATE 见[错误码](/appendixes/errors/)。
+
+### CREATE OR REPLACE
+
+tombstone 占着名字，普通 `CREATE` 撞上同名 tombstone 报 42P07。`CREATE OR REPLACE` 是显式替换：先清理 tombstone 与数据，再创建新对象。
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT);
+DROP TABLE public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT);
+INSERT INTO public.events VALUES (1);
+SELECT count(*) FROM public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ count_star()
+--------------
+            1
+(1 row)
+```
+
+替换后统计与索引不继承；新表只统计新结构写入的行。`CREATE OR REPLACE` 直接清理 tombstone 与数据再建表，不需要先 `PURGE`。
+
+### 移动表
+
+表可以换 schema，或与另一张表交换身份，元数据存储记录跟着变，数据不复制。`SET SCHEMA` 只改元数据存储记录里的 schema，`location` 保持建表时的路径：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first');
+CREATE SCHEMA IF NOT EXISTS archive;
+ALTER TABLE public.events SET SCHEMA archive;
+SELECT object_name, schema_name, location FROM pg_catalog.pg_relations
+WHERE object_name = 'events' AND catalog_name = 'analytics';
+ALTER TABLE archive.events SET SCHEMA public;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+CREATE SCHEMA
+ ok
+----
+(0 rows)
+
+ object_name | schema_name |                 location
+-------------+-------------+-------------------------------------------
+ events      | archive     | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ ok
+----
+(0 rows)
+```
+
+`SWAP WITH` 交换两张表的身份：数据与位置跟着名字走，两行的 `object_id` 与 `location` 不变。下面两张表写入不同标签，交换后按名字读回的是对方的数据：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.events_shadow;
+PURGE TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events_shadow;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+CREATE TABLE public.events_shadow (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'live');
+INSERT INTO public.events_shadow VALUES (2, 'shadow');
+ALTER TABLE public.events SWAP WITH public.events_shadow;
+SELECT 'events' AS name, id, label FROM public.events
+UNION ALL
+SELECT 'events_shadow' AS name, id, label FROM public.events_shadow
+ORDER BY name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+     name      | id | label
+---------------+----+--------
+ events        |  2 | shadow
+ events_shadow |  1 | live
+(2 rows)
+```
+
+- `SET SCHEMA` 不复制数据、不改位置；目标 schema 不存在或同名表已存在时报错，先建 schema 或换名。
+- `SWAP WITH` 要求两张表在同一 catalog 且都已注册：目标不存在返回 `42P01`，跨 catalog 交换返回 `0A000`。
+- `SET LOCATION` 在当前版本能解析，但执行阶段固定返回 `0A000`：表的位置是建数据集时定下的，移动数据集要做「复制 + 切换行」，当前版本不提供。要换位置，先在目标位置建表，或用 `CREATE TABLE ... LOCATION` 登记已经在那里的数据集。
+- 只读数据库里的表不能 `SET SCHEMA`（返回 `25006`）；改完 schema 后更新查询、视图、索引与客户端里的限定名。
+- 完整分支与错误示例见 [ALTER TABLE](/sql-language/ddl/alter-table/) 的「移动表」与「只读数据库拒绝移动」小节。
+
+## 回收实测
+
+空间在查询时从数据集元信息计算，不落库：
+
+| 函数 | 返回 |
+| --- | --- |
+| `pg_relation_size` | 当前数据集版本引用的文件字节 |
+| `pg_total_relation_size` | 数据集前缀下全部文件字节，含旧版本、索引与删除文件 |
+| `pg_reclaimable_bytes` | 下一次 `VACUUM` 会移除的字节；`VACUUM` 后为 0 |
+| `pg_database_size` | 库内全部表的 `pg_total_relation_size` 之和，含 dropped 对象 |
+
+准备一行数据并查询四个口径（表名按限定名文本传入；三部分名字加 `::regclass` 会返回空值）：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first');
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes,
+       pg_database_size('analytics') AS db_bytes;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ live_bytes | total_bytes | reclaimable_bytes | db_bytes
+------------+-------------+-------------------+----------
+        634 |        1546 |               392 |     1546
+(1 row)
+```
+
+`OPTIMIZE` 压实数据、产生新版本，不回收磁盘；`VACUUM` 删除保留集合之外的旧版本与无引用文件。两步分开执行，缺一步就留空间或留碎片。字节数随数据量与执行次数变化，示例只表示列名与量级。
+
+## 物理清理实测
+
+删除并物理清理演示表，再列出表：
+
+```sql
+USE analytics;
+DROP TABLE public.events;
+PURGE TABLE public.events;
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+- `PURGE` 之后 `pg_relations` 与 `SHOW TABLES` 都看不到该对象，数据被删除且不可恢复。
+- `CREATE DATABASE`、`DROP SCHEMA` 等语句在服务端返回 `ok` 结果集，`DROP TABLE` 与 `DROP INDEX` 返回 `Count` 结果集；`CREATE INDEX` 各模式返回 `Mode`、`Target`、`MetricsJSON` 三列，按实测原样记录。
+- `pg_relations` 查询会把 `database`、`schema` 与 `table` 都列出；`state` 为 `live` 或 `dropped`。
+- 示例块按顺序在同一会话执行：`USE analytics` 让后续块解析到 `analytics`；换新会话执行时先切到 `analytics`。
+- 示例里的位置是 `/tmp/hyleon-example/...`；在你的部署里会按配置的存储根解析。
+
+## 限制
+
+| 场景 | 行为 |
+| --- | --- |
+| 同名 live 对象 | 42P07 |
+| 同名 tombstone | 42P07；先 `RESTORE` 或 `PURGE` |
+| 对 live 对象执行 `PURGE` | 42P01，拒绝清理仍占着名字的 live 对象 |
+| 对象已部分 purge 后 `RESTORE` | 55000 |
+| 恢复已 `PURGE` 或不存在的对象 | 42P01（表或数据库找不到）或 3F000（schema 找不到） |
+| 显式事务里执行 catalog 级生命周期 DDL | 0A000 |
+| 只读 catalog 上的状态转换 | 25006 |
+| 并发 DDL 撞上旧行版本 | 40001，可重试 |
+| `PURGE` 目标数据集仍被别的行引用 | 拒绝，先处理引用方 |
+
+## 相关
+
+- [元数据存储与 catalog](/internals/metadata/)
+- [数据存储](/internals/data-plane/)
+- [system catalog](/internals/system-catalogs/)
+- [维护](/administration/maintenance/)
+- [多租户隔离设计指南](/sql-language/guides/multi-tenant-isolation/)：租户库的位置、删库与恢复。
+- [备份与恢复](/administration/backup-and-restore/)

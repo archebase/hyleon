@@ -1,0 +1,1067 @@
+---
+title: psql 元命令参考
+description: psql 反斜杠命令的行为参考：解析规则、会话与文件切换、变量替换、条件与动态执行、输出控制，以及实测支持的边界。
+sidebar:
+  order: 3
+---
+
+## 本页范围
+
+[psql 客户端指南](/clients/psql/) 讲连接、常用选项与脚本模板；[psql 输出形态与采集](/sql-language/psql-output-patterns/) 讲输出块怎么写。本页讲元命令本身：反斜杠命令怎么解析、每个命令改的是哪一层状态、脚本里怎么组合它们，以及在 Hyleon 上实测到哪些边界。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；端口、耗时与目录路径随实例变化。元命令不经过 SQL 解析器，直接读 system catalog 或改客户端状态；需要稳定解析结果时用 SQL 查 `pg_catalog`。
+
+## 准备示例对象
+
+本页示例都使用 `analytics` 库的 `public.events` 表（三列、三行）。先建库建表、写入数据并切到 `analytics`，后面的示例都在这个连接上进行：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+\c analytics
+CREATE OR REPLACE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  amount DOUBLE
+);
+INSERT INTO public.events VALUES (1, 'login', 1.5), (2, 'logout', 2.5), (3, 'login', 3.5);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+You are now connected to database "analytics" as user "hyleon".
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `\c analytics` 换到示例 catalog；同一段里的后续元命令与 SQL 都在这个连接上执行。
+- `public.events` 的列是 `id`（`BIGINT`）、`kind`（`VARCHAR`）与 `amount`（`DOUBLE`），三行数据供 `\gdesc`、`\gx`、`\dt` 与 `\d` 示例使用。
+- 换实例或换路径时替换 `LOCATION` 的目录；输出里的端口与用户名随实例配置变化。
+
+## 元命令怎么被解析
+
+- 行首（或行内 SQL 之后的换行处）出现反斜杠时，客户端把它当作元命令，不再发给服务端。
+- 元命令写在一行里，不带分号；SQL 语句带分号。同一段输入里两者交替出现时按出现顺序执行。
+- 命令名大小写敏感：`\dt` 有效，`\DT` 不是元命令。
+- 参数以空白分隔；带空格的参数用单引号包住。元命令不改变事务状态，也不写 `BEGIN`、`COMMIT` 之类的命令标签。
+- 未知命令打印 `invalid command \name` 到标准错误，继续执行后面的行；脚本与标准输入下退出码保持 0，`-c` 下单条命令失败时退出码为 1。
+- 元命令的报错是客户端报错，不带 SQLSTATE；SQL 错误的 SQLSTATE 才是脚本分支的依据。
+- `\?` 列出当前客户端的全部元命令，`\h <语句>` 看语句帮助；帮助文本是客户端自带的，Hyleon 不支持的语句以本手册的语句页为准。
+
+同一行里 SQL 与反斜杠的边界实测：`\watch` 可以接在查询行尾，其余元命令在 SQL 之后会先执行查询或在解析处报错。
+
+```sql
+SELECT 1 AS a \watch 0.1 c=2
+```
+
+```text
+Fri Dec 18 12:31:26 2026 (every 0.1s)
+
+ a
+---
+ 1
+(1 row)
+
+Fri Dec 18 12:31:26 2026 (every 0.1s)
+
+ a
+---
+ 1
+(1 row)
+```
+
+- 时间戳与间隔随执行变化，输出形态固定：时间行、空行、结果表。
+- 把 `\echo`、`\set` 这类元命令接在 SQL 后面而不是另起一行，反斜杠前的文本会被当 SQL 解析；需要组合时把元命令写到独立行。
+
+元命令错误与后续执行（`/tmp/hyleon-example/meta-err.sql` 内容为 `\echo before`、`\nosuchcmd arg`、`\echo after`、`SELECT 1 AS a;`）。默认模式下错误写到标准错误，后续行继续执行，退出码 0：
+
+```bash
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d analytics \
+  -f /tmp/hyleon-example/meta-err.sql
+```
+
+```text
+before
+after
+ a
+---
+ 1
+(1 row)
+```
+
+- 标准错误里是一行 `psql:/tmp/hyleon-example/meta-err.sql:2: error: invalid command \nosuchcmd`（标准输入时没有文件前缀，只有 `invalid command \nosuchcmd`）；标准输出里是 `before`、`after` 与查询结果，脚本退出码为 0。
+- 元命令错误算客户端错误：脚本与标准输入下默认不停止、退出码 0；加 `-v ON_ERROR_STOP=1` 时与 SQL 错误一样立即停止，退出码 3，此时标准输出只有 `before`，`after` 与查询都不执行。
+- `-c` 模式只执行一条命令，元命令失败时退出码为 1（例如 `-c '\nosuchcmd'`）；`-c '\d no_such'` 也返回 1，而脚本与标准输入下 `\d no_such` 打印提示后退出码仍是 0。
+- 元命令错误没有 SQLSTATE；文档里不把 `invalid command` 归入[错误码](/appendixes/errors/)。脚本里用 `ON_ERROR_STOP=1` 兜底，并检查退出码。
+
+## 连接与会话
+
+| 命令 | 改什么 | 说明 |
+| --- | --- | --- |
+| `\c [dbname]` | 当前连接 | 换库会重开连接，复位会话状态 |
+| `\conninfo` | 无 | 打印当前连接的库、用户、主机与端口 |
+| `\encoding [enc]` | 客户端编码 | 当前实测 `UTF8` |
+| `\set`、`\unset` | 客户端变量 | 不经过服务端 |
+| `\x`、`\pset`、`\timing` | 客户端输出状态 | 不经过服务端，不影响事务 |
+| `\q` | 客户端退出 | 后续输入不再执行 |
+
+`\conninfo`：
+
+```sql
+\conninfo
+```
+
+```text
+You are connected to database "analytics" as user "hyleon" on host "127.0.0.1" at port "44981".
+```
+
+`\c` 切库成功（从 `analytics` 切到 `hyleon`，再查当前库）：
+
+```sql
+\c hyleon
+SELECT current_database() AS db;
+```
+
+```text
+You are now connected to database "hyleon" as user "hyleon".
+  db
+-------
+ hyleon
+(1 row)
+```
+
+`\c` 到不存在的库会失败；报错写到标准错误，会话结束，后面的输入不再执行（脚本退出码 2）：
+
+```bash
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d analytics -c '\c no_such_db'
+```
+
+```text
+\connect: connection to server at "127.0.0.1", port 44981 failed: FATAL:  database "no_such_db" does not exist; available databases: hyleon, hyleon_ro, analytics, psi_test, system, temp
+```
+
+- `\c` 成功后连接是新的，会话设置（时区、`search_path` 等）回到默认；需要沿用设置在换库后重新执行。
+- 换库失败没有“回退到原连接”：客户端打印 `\connect: ... failed` 后直接结束会话（标准输入与 `-f` 退出码 2，单条 `-c` 退出码 1）。脚本里先核对库名，或在 `\if` 里判断后再换库。
+- 报错里的 available databases 列出当前挂载的 catalog：`system` 是 system catalog 自身，`temp` 只在有临时对象时出现；只读挂载的 catalog 只接受读查询（写操作 `25006`）。
+- `\conninfo` 的端口是实例实际监听端口；实例换了端口，输出随之变化。
+- `\q` 立即结束客户端，后续行不执行；未提交事务由服务端按连接关闭处理，脚本提前 `\q` 前确认事务边界。
+
+切回示例 catalog，后面的元命令示例继续在 `analytics` 上执行：
+
+```sql
+\c analytics
+```
+
+```text
+You are now connected to database "analytics" as user "hyleon".
+```
+
+## 变量与替换
+
+psql 变量在本地维护：`\set` 赋值，`\unset` 删除，SQL 里用 `:name` 引用。替换发生在语句发送之前，服务端看到的是替换后的文本。
+
+```sql
+\set n 5
+SELECT :n AS n;
+```
+
+```text
+ n
+---
+ 5
+(1 row)
+```
+
+`\echo` 打印特殊变量当前值：
+
+```sql
+\echo :AUTOCOMMIT :ON_ERROR_STOP :VERBOSITY :QUIET :ECHO :SHOW_CONTEXT
+```
+
+```text
+on off default off none errors
+```
+
+| 写法 | 作用 | 实测 |
+| --- | --- | --- |
+| `:name` | 原样替换为变量文本 | `\set n 5` 后 `SELECT :n` 得到 `5` |
+| `:'name'` | 替换为单引号字符串常量 | `\set v hello` 后 `SELECT :'v'` 得到 `hello` |
+| `:"name"` | 替换为双引号标识符 | 适合表名、列名 |
+| `:name` 未定义 | 替换为空串，SQL 里留下残缺语法 | 报 `syntax error at or near ":"` |
+| `-v name=value` + 标准输入 | 启动时设置变量，输入里的 `:name` 生效 | `psql -v n=5` 读脚本时有效 |
+| `-v name=value` + `-c` | `-c` 的语句不经过变量替换 | 报 `syntax error at or near ":"` |
+
+- `-c` 与 `-f` 的差别：`-c` 直接执行，不替换变量；`-f` 与标准输入走脚本解析，变量替换生效。脚本模板把参数放变量再 `-f`，或直接用 `-v` 配标准输入。
+- 未定义变量会替换成空串，只剩 `SELECT :n` 这样的残缺语句交给服务端报错；脚本里用之前先 `\set` 或 `\unset`。
+- `\set` 不带参数时列出全部变量；变量值带空格时用单引号包住。
+
+## 错误与状态变量
+
+每条语句执行后，客户端把结果写进几个特殊变量：`:ERROR`（`true`/`false`）、`:SQLSTATE`（五位码，成功为 `00000`）、`:ROW_COUNT`（最近一条语句影响或返回的行数）。脚本可以在 SQL 之后用 `\echo` 打印它们，按状态分支，而不用解析错误消息文本。
+
+```sql
+\set VERBOSITY sqlstate
+SELECT 1 AS a;
+\echo ERROR=:ERROR SQLSTATE=:SQLSTATE ROW_COUNT=:ROW_COUNT
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+\echo ERROR=:ERROR SQLSTATE=:SQLSTATE ROW_COUNT=:ROW_COUNT
+```
+
+```text
+ a
+---
+ 1
+(1 row)
+
+ERROR=false SQLSTATE=00000 ROW_COUNT=1
+ERROR:  42P01
+ERROR=true SQLSTATE=42P01 ROW_COUNT=0
+```
+
+- 上例输出按 2>&1 合并流录制：`ERROR:  42P01` 在标准错误，`\echo` 的几行在标准输出；只捕获标准输出时看不到 `ERROR:` 行，但 `:SQLSTATE` 与 `:ERROR` 仍然是更新后的值。
+- 成功语句把 `:ERROR` 置 `false`、`:SQLSTATE` 置 `00000`；失败语句置 `true` 与对应 SQLSTATE，`:ROW_COUNT` 为 0。示例先设 `\set VERBOSITY sqlstate`，错误行只剩 SQLSTATE，不抄消息原文。
+- `INSERT`、`SELECT` 等语句之后 `:ROW_COUNT` 给出影响或返回的行数；`DDL` 与元命令可能不改这个值，需要时自己在语句后立即读取。
+- 这三个变量是客户端在每次响应后写入的，不是服务端参数；`-c` 语句与 SQL 同块时同样按执行顺序更新。
+- 错误消息原文要输出时用 `\errverbose` 或 `\set VERBOSITY verbose`，脚本分支只看 `:SQLSTATE` 与 `:ERROR`。
+
+## 查询缓冲与结果
+
+| 命令 | 作用 | 说明 |
+| --- | --- | --- |
+| `\p` | 显示当前查询缓冲 | 不执行、不清空 |
+| `\r` | 清空查询缓冲 | 不执行已输入内容 |
+| `\g` | 执行缓冲里的查询 | 可接选项与文件名 |
+| `\gx` | 执行并强制展开显示 | 相当于 `\g` 加 `\x` |
+| `\gdesc` | 只看结果列名与类型 | 不执行语句 |
+| `\gset [PREFIX]` | 把单行结果写入 psql 变量 | 空结果或多行结果不赋值并打印提示 |
+| `\gexec` | 把结果第一列当 SQL 依次执行 | 空结果不执行 |
+| `\watch [[i=]SEC] [c=N]` | 重复执行上一条查询 | `c` 限定次数 |
+| `\bind [PARAM]...` | 给 `$1` 等占位符绑定参数 | 与 `\g` 配合 |
+| `\g <file>` | 结果写到文件 | 不改变当前结果的后续输出 |
+| `\w <file>` | 把缓冲写入文件 | 不执行 |
+
+`\gdesc` 只返回列定义：
+
+```sql
+SELECT id, kind FROM public.events ORDER BY id \gdesc
+```
+
+```text
+ Column |  Type
+--------+---------
+ id     | int8
+ kind   | varchar
+(2 rows)
+```
+
+- `\gdesc` 只走描述阶段、不执行语句：普通查询回列名与类型。结果列要等执行时才能确定的语句（例如没有列上下文推断参数类型的 `SELECT $1 AS n, $2 AS s`）描述报 `0A000`；无结果命令（如 `SET`）打印“The command has no result, or the result has no columns.”。详见[描述阶段](/clients/wire-protocol/#扩展查询的描述阶段)。
+
+`\bind` 绑定参数后 `\g` 执行：
+
+```sql
+SELECT $1::INT AS a \bind 5 \g
+```
+
+```text
+ a
+---
+ 5
+(1 row)
+```
+
+`\gx` 展开结果：
+
+```sql
+SELECT id, kind FROM public.events ORDER BY id \gx
+```
+
+```text
+-[ RECORD 1 ]
+id   | 1
+kind | login
+-[ RECORD 2 ]
+id   | 2
+kind | logout
+-[ RECORD 3 ]
+id   | 3
+kind | login
+```
+
+`\gset` 把一行的列名写成变量名；`\gexec` 把结果第一列逐行执行：
+
+```sql
+SELECT 'SELECT 1 AS a' AS cmd \gexec
+SELECT 1 AS step, 'ok' AS msg \gset
+\echo step=:step
+```
+
+```text
+ a
+---
+ 1
+(1 row)
+
+step=1
+```
+
+| 结果形态 | `\gset` 行为（实测） | `\gexec` 行为 |
+| --- | --- | --- |
+| 恰好一行 | 每列写成一个变量 | 执行第一列的值 |
+| 空结果 | 打印 `no rows returned for \gset`，不修改变量 | 不执行任何语句 |
+| 多行 | 打印 `more than one row returned for \gset`，不修改变量 | 按行顺序逐个执行 |
+
+`\gset` 遇到空结果或多行结果只打印提示，变量保持上一次的值；下面用 `events` 的三行数据同一条查询依次取一行、空结果与多行：
+
+```sql
+SELECT id, kind FROM public.events WHERE id = 1 \gset
+\echo id=:id kind=:kind
+SELECT id, kind FROM public.events WHERE id = 999 \gset
+\echo id=:id
+SELECT id, kind FROM public.events ORDER BY id \gset
+\echo id=:id
+```
+
+```text
+id=1 kind=login
+id=1
+id=1
+```
+
+- 前三行标准输出是 `\echo` 的结果；`no rows returned for \gset` 与 `more than one row returned for \gset` 两条提示写在标准错误，变量仍是 `id=1`。
+- 用 `\gset` 前先用聚合或 `LIMIT 1` 把结果收成恰好一行，或在 `\if` 里判断变量是否已赋值。
+
+- `\gset` 的变量名就是结果列名；列名带大写或特殊字符时用 `\echo :"Name"` 引用。NULL 值的列不写变量。
+- `\gset` 与 `\gexec` 自身不产生结果集；输出块里只出现它们执行或打印的内容。
+- `\gexec` 的列 `cmd` 只是列名，第一列的值才是要执行的 SQL；值为空的行跳过。
+- `\watch` 没有查询缓冲时打印 `\watch cannot be used with an empty query`；`c=N` 执行满 N 次结束。
+- `\p` 与 `\r` 只影响缓冲，不发送到服务端；`\w` 把缓冲存盘以便复用。
+
+## 条件块
+
+`\if <expr>` 到 `\endif` 之间是条件块，`\elif`、`\else` 分支可选。条件为 `true` 或非零数字时执行第一条分支，其余分支跳过。
+
+```sql
+\if 1
+SELECT 'yes' AS branch;
+\else
+SELECT 'no' AS branch;
+\endif
+```
+
+```text
+ branch
+--------
+ yes
+(1 row)
+```
+
+- 条件表达式支持 psql 变量与比较；`\if` 与 `\endif` 必须成对，缺少 `\endif` 时输入结束打印 `reached EOF without finding closing \endif(s)`。
+- 块内未被选中的 SQL 不会发给服务端；块内的元命令同样按分支跳过。
+- 条件块可以嵌套；长脚本用条件块把可选的校验步骤包起来，按变量决定是否执行。
+
+## 输出控制
+
+| 命令 | 作用 | 实测提示 |
+| --- | --- | --- |
+| `\pset null 'NULL'` | NULL 显示文本 | `Null display is "NULL".` |
+| `\pset format csv` | 切换 CSV 输出 | `Output format is csv.` |
+| `\pset format aligned` | 切回对齐表格 | `Output format is aligned.` |
+| `\pset border 2` | 四边框 | `Border style is 2.` |
+| `\pset tuples_only on` | 只输出数据行 | 配合 `-A -t` |
+| `\x on` / `\x off` | 展开显示开关 | `Expanded display is on.` |
+| `\x auto` | 窄终端自动展开 | `Expanded display is used automatically.` |
+| `\timing on` / `off` | 每条语句后打印耗时 | `Time: 1.387 ms` |
+
+`\pset null` 让 NULL 可辨识：
+
+```sql
+\pset null 'NULL'
+SELECT NULL::BIGINT AS missing;
+```
+
+```text
+Null display is "NULL".
+ missing
+---------
+    NULL
+(1 row)
+```
+
+`\pset format csv` 与切回对齐：
+
+```sql
+\pset format csv
+SELECT 1 AS a, 2 AS b;
+\pset format aligned
+SELECT 1 AS a, 2 AS b;
+```
+
+```text
+Output format is csv.
+a,b
+1,2
+Output format is aligned.
+ a | b
+---+---
+ 1 | 2
+(1 row)
+```
+
+`\x` 展开显示；未设 `\pset null` 时 NULL 列显示为空文本：
+
+```sql
+\x
+SELECT 1 AS id, 'login' AS kind, NULL::TEXT AS note;
+```
+
+```text
+Expanded display is on.
+-[ RECORD 1 ]
+id   | 1
+kind | login
+note |
+```
+
+`\pset border 2`：
+
+```sql
+\pset border 2
+SELECT 1 AS a;
+```
+
+```text
+Border style is 2.
++---+
+| a |
++---+
+| 1 |
++---+
+(1 row)
+```
+
+- `\pset` 第一个参数是选项名，第二个是值；省略值表示显示当前设置。`\pset` 只影响客户端排版，不改服务端返回的内容。
+- `\x` 默认把 NULL 显示为空文本；需要区分 NULL 时先 `\pset null`。`\x` 与 `\gx` 的区别是 `\gx` 只对那一条结果展开。
+- `\pset format` 支持 `aligned`、`unaligned`、`csv`、`html`；文档示例统一对齐格式，脚本消费用 `-A -t` 或 `--csv`。
+- `\timing` 的耗时随实例与负载变化，文档不把具体毫秒写成契约；记录形态时写 `Time: <ms> ms`。
+- 输出格式规则与采集方法见[结果输出格式](/appendixes/output-format/)与 [psql 输出形态与采集](/sql-language/psql-output-patterns/)。
+
+## 文件与脚本
+
+| 命令 | 作用 | 说明 |
+| --- | --- | --- |
+| `\i <file>` | 执行文件里的 SQL 与元命令 | 路径相对当前工作目录 |
+| `\ir <file>` | 同上，路径相对当前脚本目录 | 嵌套脚本用 |
+| `\o <file>` / `\o` | 把查询结果重定向到文件 / 关闭 | 不带参数关闭 |
+| `\qecho <text>` | 写入 `\o` 的输出流 | 与 `\echo` 不同 |
+| `\warn <text>` | 写标准错误 | 不污染结果流 |
+| `\echo <text>` | 写标准输出 | `-n` 不换行 |
+| `\q` | 退出客户端 | 后续输入不执行 |
+
+`\echo` 与 `\warn` 写不同流，`\echo -n` 不换行：
+
+```sql
+\echo hello world
+\echo -n no-newline
+\echo done
+```
+
+```text
+hello world
+no-newlinedone
+```
+
+`\o` 把查询结果写到文件，`\o` 不带参数关闭重定向：
+
+```sql
+\o /tmp/hyleon-example/out.txt
+SELECT 1 AS a;
+\o
+SELECT 2 AS b;
+```
+
+```text
+ b
+---
+ 2
+(1 row)
+```
+
+- `\o` 只重定向查询结果，不重定向 `\echo`；要写进同一文件用 `\qecho`。
+- `\i` 执行的文件里可以继续包含 `\i`；`\ir` 解析到当前脚本所在目录，适合随仓库分发的脚本。
+- `\i` 找不到文件时打印 `<path>: No such file or directory`，退出码保持 0，后续行继续执行。
+- `\echo -n` 后的下一行输出紧接在同一行；`\warn` 适合在脚本里输出提示而不污染结果流。
+
+## 对象查看命令
+
+`\d` 家族直接查 `pg_catalog` 并排版，输出是对齐表格。`\dt`、`\dn` 带 `(N rows)` 行数 footer，`\d <table>` 不带 footer。
+
+```sql
+\dt
+\d public.events
+```
+
+```text
+        List of relations
+ Schema |  Name  | Type  | Owner
+--------+--------+-------+-------
+ public | events | table | hyleon
+(1 row)
+
+               Table "public.events"
+ Column |  Type   | Collation | Nullable | Default
+--------+---------+-----------+----------+---------
+ id     | int8    |           |          |
+ kind   | varchar |           |          |
+ amount | float8  |           |          |
+```
+
+```sql
+\dn
+```
+
+```text
+List of schemas
+  Name  | Owner
+--------+-------
+ public | hyleon
+(1 row)
+```
+
+| 命令 | 列出什么 | 实测备注 |
+| --- | --- | --- |
+| `\dt [PATTERN]` | 当前 schema 的表 | 带 `(N rows)`；写 `schema.*` 时按该 schema 匹配 |
+| `\d <NAME>` | 表、视图、索引、序列的列与定义 | 不带 footer |
+| `\dt+` | 表加持久化、访问方法与大小 | 额外列有 `Size`、`Access method` |
+| `\dn` | schema | 只列当前 catalog 的 schema；`pg_namespace` 按 `current_database()` 过滤 |
+| `\di` | 索引 | 没有索引时打印 `Did not find any relations.` |
+| `\df [NAME]` | 函数与聚合 | 按名字过滤，重载各占一行 |
+| `\du`、`\dg` | 角色 | 当前只有 `hyleon` |
+| `\l`、`\l+` | catalog 列表 | `+` 加大小与表空间 |
+| `\db` | 表空间 | 返回内置 `pg_default` |
+| `\dconfig` | 非默认配置参数 | 不带参数可用；带名字或模式过滤时当前实现报错，见下文限制 |
+| `\dv [PATTERN]` | 视图 | 只列 `current_schema` 的视图；写 `schema.*` 按该 schema 匹配 |
+| `\ds`、`\dm` | 序列、物化视图 | 没有对象时打印 `Did not find any relations.` |
+| `\dx` | 已装载的扩展与版本 | 列是名字、版本、schema 与描述 |
+| `\dA` | 访问方法 | 内置 `art`（索引）与 `lance`（表） |
+| `\dT`、`\dF`、`\dD`、`\dL` | 数据类型、文本检索配置、域、过程语言 | 当前版本都只打印列头与 `(0 rows)` |
+| `\dp [PATTERN]`、`\z [PATTERN]` | 表、视图、序列的访问权限 | `\z` 是 `\dp` 的别名；当前没有授权行 |
+| `\da [PATTERN]` | 聚合函数 | 当前实现按类型列转换失败，见下文限制 |
+| `\df <NAME>` | 按名字过滤的函数与聚合 | 同一重载返回多行，次序与内容不稳定，不要写进固定输出 |
+| `\dconfig [PATTERN]` | 非默认配置参数 | 不带参数返回 0 行；带名字或模式时当前实现报错 |
+| `\sf <NAME>` | 函数定义 | 当前版本不打印定义，输出为空 |
+| `\sv <VIEW>` | 视图定义 | 打印 `CREATE OR REPLACE VIEW ... AS` 与定义文本 |
+
+- `\d public.events` 显示列名、类型、Collation、Nullable 与 Default；类型是内部类型名（`int8`、`varchar`、`float8`），与 `DESCRIBE` 显示的 SQL 类型名可以不同。
+- `\dn` 通过 `pg_namespace` 只列当前 catalog 的 schema（这里是 `analytics` 的 `public` 一行）；`\di` 在没有索引时返回提示而不是错误，退出码保持 0。
+- 元命令输出适合交互查看；脚本需要列清单时用 `information_schema.columns` 或 `pg_catalog.pg_attribute`，索引用 `SHOW INDEXES`。
+- `\dt` 只列当前 schema 的表；要看指定 schema 的表，写 `\dt <schema>.*`（schema 不存在时打印 `Did not find any relation named ...`）。对象名称解析规则与跨 schema 用法见[连接与 psql](/clients/connecting-and-psql/)与 [SHOW INDEXES](/sql-language/other-statements/show-indexes/)。
+
+## 对象清单的其余命令
+
+`\d` 家族不止 `\dt`、`\dn` 与 `\d <table>`：视图、扩展、访问方法、类型、域、语言、权限与序列各有对应的清单命令。它们都直接查 `pg_catalog`，输出同样是带列头的对齐表，并带 `(N rows)` footer。
+
+先建一个视图，后面 `\dv` 与 `\sv` 都用它：
+
+```sql
+CREATE OR REPLACE VIEW public.login_events AS
+SELECT id, kind FROM public.events WHERE kind = 'login';
+```
+
+```text
+CREATE VIEW
+```
+
+`\dv` 列出当前 schema 的视图；写 `public.*` 限定 schema 后只剩示例视图 `login_events`：
+
+```sql
+\dv public.*
+```
+
+```text
+          List of relations
+ Schema |     Name     | Type | Owner
+--------+--------------+------+-------
+ public | login_events | view | hyleon
+(1 row)
+```
+
+不带模式时 `\dv` 还会列出 `main` 下的 14 个兼容视图；这些视图的名称与条数随版本变化，不写进固定输出，要看完整清单先在 `analytics` 里执行 `\dv` 核对。
+
+`\dA` 列出访问方法，`\dx` 列出已装载的扩展与版本：
+
+```sql
+\dA
+```
+
+```text
+List of access methods
+ Name  | Type
+-------+-------
+ art   | Index
+ lance | Table
+(2 rows)
+```
+
+```sql
+\dx
+```
+
+```text
+               List of installed extensions
+      Name      |      Version      | Schema | Description
+----------------+-------------------+--------+-------------
+ core_functions | v0.1.0-8593407a3b |
+ httpfs         | 77392a7207        |
+ icu            | v0.1.0-8593407a3b |
+ json           | v0.1.0-8593407a3b |
+ parquet        | v0.1.0-8593407a3b |
+ physical_ai    | 8593407a3b        |
+(6 rows)
+```
+
+- `\dx` 的 `Version` 列是扩展版本串，随实例构建变化（`v0.1.0-<commit>` 是内置扩展，`httpfs`、`physical_ai` 带各自的版本串）；写进文档时按实例重新捕获，不要手工补版本号。
+- `\dx` 的 `Schema` 与 `Description` 两列为空时按实测保留空列，不要删列。
+
+`\dT`、`\dF`、`\dD` 与 `\dL` 各自列出数据类型、文本检索配置、域与过程语言；当前版本只打印列头与 `(0 rows)`：
+
+```sql
+\dT
+```
+
+```text
+     List of data types
+ Schema | Name | Description
+--------+------+-------------
+(0 rows)
+```
+
+```sql
+\dF
+```
+
+```text
+List of text search configurations
+ Schema | Name | Description
+--------+------+-------------
+(0 rows)
+```
+
+```sql
+\dD
+```
+
+```text
+                        List of domains
+ Schema | Name | Type | Collation | Nullable | Default | Check
+--------+------+------+-----------+----------+---------+-------
+(0 rows)
+```
+
+```sql
+\dL
+```
+
+```text
+          List of languages
+ Name | Owner | Trusted | Description
+------+-------+---------+-------------
+(0 rows)
+```
+
+- 空清单不是错误：四条命令都退出码 0，输出只说明该类对象在当前实例里没有条目。
+- 类型与函数另有更完整的入口：[数据类型](/sql-language/data-types/) 与 [函数索引](/appendixes/function-index/)；`\dT` 与 `\dF` 只覆盖 system catalog 里登记的条目。
+
+`\ds` 与 `\dm` 分别列序列与物化视图；示例库里没有这类对象，两条命令都打印提示：
+
+```sql
+\ds
+\dm
+```
+
+```text
+Did not find any relations.
+Did not find any relations.
+```
+
+创建一个序列后，`\ds` 会列出它；用完删掉：
+
+```sql
+CREATE SEQUENCE public.event_seq;
+\ds
+DROP SEQUENCE public.event_seq;
+```
+
+```text
+CREATE SEQUENCE
+           List of relations
+ Schema |   Name    |   Type   | Owner
+--------+-----------+----------+-------
+ public | event_seq | sequence | hyleon
+(1 row)
+
+DROP SEQUENCE
+```
+
+- 提示走标准错误，脚本退出码保持 0；没有序列与物化视图时两条命令都只打印提示。
+- 序列的列与当前值用 `pg_catalog.pg_sequences` 查，`\ds` 只列名称、类型与所有者。
+
+`\dp` 列出访问权限，`\z` 是同一命令的别名；对单张表用模式过滤只看一行：
+
+```sql
+\dp public.events
+```
+
+```text
+                             Access privileges
+ Schema |  Name  | Type  | Access privileges | Column privileges | Policies
+--------+--------+-------+-------------------+-------------------+----------
+ public | events | table |                   |                   |
+(1 row)
+```
+
+```sql
+\z public.events
+```
+
+```text
+                             Access privileges
+ Schema |  Name  | Type  | Access privileges | Column privileges | Policies
+--------+--------+-------+-------------------+-------------------+----------
+ public | events | table |                   |                   |
+(1 row)
+```
+
+- 当前版本没有授权行，`Access privileges`、`Column privileges` 与 `Policies` 三列都为空；`\dp` 不带模式时列出全部 `main` 兼容视图与 `public` 下的对象。
+- 权限模型见[安全](/administration/security/)；`\dp` 只展示元数据存储记录的权限列，不做授权操作。
+
+`\dn+` 在 `\dn` 的基础上多出 `Access privileges` 与 `Description` 两列：
+
+```sql
+\dn+
+```
+
+```text
+                 List of schemas
+  Name  | Owner | Access privileges | Description
+--------+-------+-------------------+-------------
+ public | hyleon |                   |
+(1 row)
+```
+
+- `\dn` 与 `\dn+` 都通过 `pg_namespace` 只列当前 catalog 的 schema，这里只有 `analytics` 的 `public` 一行；切到别的 catalog 后列的是该 catalog 的 schema。
+- 查 schema 用 `pg_catalog.pg_namespace`（按 `current_database()` 过滤；跨 catalog 的 schema 清单用 `information_schema.schemata`），结果按 `nspname` 排序后稳定。
+
+`\dconfig` 不带参数返回非默认配置参数；示例实例的会话参数都是默认值，所以是 0 行：
+
+```sql
+\dconfig
+```
+
+```text
+List of non-default configuration parameters
+ Parameter | Value
+-----------+-------
+(0 rows)
+```
+
+- 带名字或模式过滤（如 `\dconfig timezone`）当前实现报错，见下文限制与实测边界；看单个参数用 `SHOW <name>` 或 `pg_catalog.pg_settings`。
+
+## 定义查看与查询重组
+
+`\sv` 打印视图定义；`\sf` 打印函数定义。用 `\sv public.login_events` 取上面建好的视图：
+
+```sql
+\sv public.login_events
+```
+
+```text
+CREATE OR REPLACE VIEW public.login_events AS
+CREATE VIEW public.login_events AS SELECT id, kind FROM public.events WHERE (kind = 'login')
+```
+
+- 输出由两行组成：`CREATE OR REPLACE VIEW <名字> AS` 与 `CREATE VIEW <名字> AS <定义文本>`；定义文本是服务端规范化后的形态，括号与别名保留。
+- `\sv` 对同名视图重复执行结果一致；视图不存在时打印 `ERROR:  (not available)`（客户端查 `pg_catalog.pg_views` 拿不到定义行）。
+- `\sf` 在示例实例上对内置函数（如 `\sf abs`）与自定义函数都打印不出定义；当前版本没有可用的函数定义文本，内置函数的 `pg_catalog.pg_proc.prosrc` 也是空串，改查[函数索引](/appendixes/function-index/)或 [CREATE FUNCTION](/sql-language/functions-and-operators/udf/create-function/)。
+
+`\crosstabview` 把查询结果的前三列当成行标签、列标签与单元格，旋转成二维表。它跟在查询后面，不另起语句：
+
+```sql
+SELECT kind, id, amount FROM public.events ORDER BY kind, id \crosstabview
+```
+
+```text
+  kind  |  1  |  3  |  2
+--------+-----+-----+-----
+ login  | 1.5 | 3.5 |
+ logout |     |     | 2.5
+(2 rows)
+```
+
+- 第一列是行标签、第二列是列标签、第三列是单元格值；`amount` 的值 1.5、3.5 落在 `login` 行的 `1`、`3` 列下，2.5 落在 `logout` 行的 `2` 列下。
+- 列头顺序是列标签在结果里出现的顺序（这里是 `id` 的 1、3、2），不是数值或字母排序；要固定列顺序，先对查询结果排序，或改用 `\gset` 与 SQL 的 `CASE` 透视。
+- 结果少于三列时打印 `\crosstabview: query must return at least three columns`，退出码保持 0。
+- `\crosstabview` 只改变客户端排版，不改变服务端返回的列；脚本里要在 SQL 里做透视，见[查询写法](/tutorial/query-patterns/)的行转列。
+
+## 环境变量与交互输入
+
+`\setenv` 把值写进当前进程的环境变量，`\getenv` 把环境变量读回 psql 变量；两者都不经过服务端：
+
+```sql
+\setenv DEMO_MODE strict
+\getenv demo DEMO_MODE
+\echo demo=:demo
+```
+
+```text
+demo=strict
+```
+
+- `\getenv <varname> <envvar>` 读环境变量到 psql 变量；只写一个参数时当前客户端打印 `\getenv: missing required argument`。
+- `\setenv` 只影响客户端进程与其子进程（如 `\!` 起的命令）；不会进入服务端会话。
+- 用环境变量在脚本里传运行参数时，先 `\getenv` 再在 `\if` 里判断；找不到环境变量时变量为空串。
+
+`\prompt` 在终端上提示并读一行输入；用 `-f` 或标准输入跑脚本时，它从标准输入读一行而不是终端。脚本文件 `/tmp/hyleon-example/prompt-test.sql` 的内容是 `\prompt 'name? ' who` 与 `\echo got :who` 两行；管道把 `hello` 作为输入喂给脚本：
+
+```bash
+printf 'hello\n' | psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d analytics \
+  -f /tmp/hyleon-example/prompt-test.sql
+```
+
+```text
+name? got hello
+```
+
+- 提示文本 `name? ` 写标准输出，不换行；读到的值写进 `\prompt` 给的变量名，例子里是 `who`。
+- 在交互会话里从终端读；在管道与脚本里从标准输入读一行，脚本里后面的 SQL 要写在 `\prompt` 之后的输入里或另一个文件里。
+- 非交互脚本更推荐用 `\getenv` 或 `-v name=value`，行为不依赖标准输入是否还有剩余行。
+
+`\ef`、`\ev` 调用外部编辑器改函数/视图定义，`\e` 编辑当前查询缓冲；三者都要外部编辑器，实测时用 `EDITOR=true` 等只读编辑器跑通：
+
+```sql
+\ev public.login_events
+```
+
+```text
+No changes
+```
+
+- 设置的编辑器不返回改动时打印 `No changes`；`\e` 与 `\ef` 同理。
+- 无终端的自动化脚本不要调用这三条命令；改定义直接用 `CREATE OR REPLACE` 语句。
+
+## 输出格式开关
+
+`\a`、`\H`、`\T`、`\C` 与 `\f` 只改客户端排版，不改服务端返回的内容，也不影响事务状态。
+
+`\a` 在对齐与不对齐输出间切换；不对齐模式只按字段分隔符拼数据行：
+
+```sql
+\a
+SELECT kind, amount FROM public.events ORDER BY id;
+\a
+```
+
+```text
+Output format is unaligned.
+kind|amount
+login|1.5
+logout|2.5
+login|3.5
+(3 rows)
+Output format is aligned.
+```
+
+`\f` 改字段分隔符，只有不对齐模式用得到；写完改回默认：
+
+```sql
+\a
+\f ';'
+SELECT 1 AS a, 2 AS b;
+\f ';'
+\a
+```
+
+```text
+Output format is unaligned.
+Field separator is ";".
+a;b
+1;2
+(1 row)
+Field separator is ";".
+Output format is aligned.
+```
+
+- 两条命令都先打印一行提示（`Output format is unaligned.`、`Field separator is ";".`），提示行在结果前面，属于输出块的一部分。
+- 对齐模式下的列宽由客户端按内容算，不在正文手改；分隔符只影响不对齐与 `-A` 输出。
+- `\f '|'` 与直接用 `\a` 后默认的 `|` 相同；脚本里用 `-A -F <sep>` 传更稳。
+
+`\C` 给下一张表格加标题，`\T` 给对齐输出加表属性，`\H` 切 HTML 输出；都是客户端排版，建议用完即关：
+
+```sql
+\C 'Event rows'
+SELECT 1 AS a;
+\C
+\H
+SELECT 1 AS a;
+\H
+```
+
+```text
+Title is "Event rows".
+Event rows
+ a
+---
+ 1
+(1 row)
+
+Title is unset.
+Output format is html.
+<table border="1">
+  <tr>
+    <th align="center">a</th>
+  </tr>
+  <tr valign="top">
+    <td align="right">1</td>
+  </tr>
+</table>
+<p>(1 row)<br />
+</p>
+Output format is aligned.
+```
+
+- `\C` 设标题后只作用于随后的表格；`\C` 不带参数打印 `Title is unset.` 并把标题清掉。
+- `\H` 切成 HTML 输出后，每个结果都变成 `<table ...>` 片段，`<p>(N rows)<br /></p>` 是行数 footer；再执行一次 `\H` 切回对齐模式。
+- `\T 'Event rows'` 设表属性（打印 `Table attributes are "Event rows".`），在 HTML 输出里作为 `<table border="1" Event rows>` 的属性出现；`\T` 不带参数清掉。
+
+## 受限模式与大对象
+
+`\restrict <key>` 进入受限模式：之后只允许 `\unrestrict <key>`，其他元命令与 `\!` 都被拒绝；键不对时 `\unrestrict` 报错并留在受限模式：
+
+```sql
+\restrict mykey
+\! echo shell-command
+\unrestrict mykey
+SELECT 1 AS a;
+```
+
+```text
+backslash commands are restricted; only \unrestrict is allowed
+ a
+---
+ 1
+(1 row)
+```
+
+- `\restrict` 只限制元命令与 `\!`，SQL 语句照常执行；上面的 `SELECT 1 AS a` 在 `\unrestrict` 之后执行。
+- 键写错时 `\unrestrict` 打印 `\unrestrict: wrong key` 并继续处于受限模式；受限模式下只有 `\unrestrict` 可用，连 `\q` 也发不出去。
+- 受限模式是客户端状态，与事务、会话设置无关；脚本里用保持一致的键，或在输入结束时由客户端自动结束约束。
+
+大对象命令（`\lo_list`、`\lo_import`、`\lo_export`、`\lo_unlink`）在当前版本打不开：它们要读 `pg_catalog.pg_largeobject_metadata`，而 Hyleon 没有这张表。`\lo_list` 实测报：
+
+```text
+ERROR:  Catalog Error: Table with name pg_largeobject_metadata does not exist!
+```
+
+- 该报错来自客户端发出的 system catalog 查询，`psql` 退出码 `-c` 为 1、脚本为 0；没有 SQLSTATE，文档不把它归入[错误码](/appendixes/errors/)。
+- 大文件与小数据集内容不要存在数据库内部：写文件、对象存储或数据集，见 [COPY 与批量导入](/clients/copy-bulk-load/) 与 [对象存储](/sql-language/guides/object-storage/)。
+
+## 事务里的元命令
+
+事务由 SQL 的 `BEGIN`、`COMMIT`、`ROLLBACK` 控制；元命令本身不进入事务，也不打印事务标签。在事务里执行 `\dt` 只读 system catalog，不改变事务状态：
+
+```sql
+BEGIN;
+\dt
+ROLLBACK;
+```
+
+```text
+BEGIN
+        List of relations
+ Schema |  Name  | Type  | Owner
+--------+--------+-------+-------
+ public | events | table | hyleon
+(1 row)
+
+ROLLBACK
+```
+
+- 元命令失败不把事务置为失败状态；只有 SQL 错误才让事务进入需要回滚的状态。
+- 失败事务里仍可用 `\dt` 等命令读 catalog；要继续工作先 `ROLLBACK`（见[事务](/sql-language/guides/transactions/)）。
+- `\c` 会换连接并结束当前事务状态；在事务中换库前先提交或回滚。
+
+## 限制与实测边界
+
+| 行为 | 实测结果 | 替代做法 |
+| --- | --- | --- |
+| 带索引的表执行 `\d <table>` | 正常输出列清单，并在 `Indexes:` 段列出索引名、类型与列（如 `"events_idx" BTREE (id)`） | 索引明细用 `SHOW INDEXES` 或 `pg_indexes` |
+| `\d <不存在的对象>` | 打印 `Did not find any relation named "<name>".`；脚本退出码 0，`-c` 退出码 1 | 查 `pg_catalog.pg_relations` 确认对象状态 |
+| `\di` 没有索引 | 打印 `Did not find any relations.`，退出码 0 | 空结果不是错误 |
+| 未知命令 | 打印 `invalid command \name`；脚本退出码 0，`-c` 退出码 1 | 用 `\?` 核对 |
+| `\csv` | 打印 `invalid command \csv`；`--csv` 是命令行选项 | 用 `\pset format csv` 或 `psql --csv` |
+| `\watch` 空缓冲 | 打印 `\watch cannot be used with an empty query` | 先输入查询再 `\watch` |
+| `\dconfig <NAME>` 按名称或模式过滤 | 当前实现报 `Binder Error: Referenced column "pg_catalog" not found in FROM clause!` | 用 `SHOW ALL` 或查 `pg_catalog.pg_settings` |
+| `\da [PATTERN]` 列聚合函数 | 当前实现报 `Conversion Error: Could not convert string 'BIGINT' to INT32 when casting from source column prorettype` | 查 `pg_catalog.pg_proc` 并按 `prokind = 'a'` 过滤，或查函数索引 |
+| `\lo_list`、`\lo_import`、`\lo_export`、`\lo_unlink` | 报 `Catalog Error: Table with name pg_largeobject_metadata does not exist!` | 当前版本没有大对象；文件与数据集内容走 COPY、对象存储或数据集 |
+| `\df <NAME>` 按名字过滤 | 同一函数返回多行重复的重载，行序与内容在不同次执行间不稳定 | 查 `pg_catalog.pg_proc` 或函数索引；不要把 `\df <NAME>` 的输出写成固定输出 |
+| `\sf <NAME>` | 不打印定义，输出为空，退出码 0 | 内置函数的 `pg_catalog.pg_proc.prosrc` 也是空串；用[函数索引](/appendixes/function-index/)或函数页 |
+| `\sv <VIEW>` 查不存在的视图 | 打印 `ERROR:  (not available)`；`-c` 退出码 1，脚本与标准输入退出码 0 | 先在 `pg_catalog.pg_views` 确认视图存在 |
+| `-c` 里的 `:name` | 不经过变量替换，服务端报语法错误 | 用 `-f` 或标准输入 |
+| 同一行 SQL 后接非 `\watch` 元命令 | 反斜杠前文本被当 SQL 解析，可能报语法错误 | 元命令另起一行 |
+
+`\d public.events` 在表上有索引时，列清单之后多出一段 `Indexes:`，列出每个索引的名字、访问方法与列；`-c` 与脚本、标准输入下都正常输出，退出码 0：
+
+```sql
+\dt
+\d public.events
+```
+
+```text
+        List of relations
+ Schema |  Name  | Type  | Owner
+--------+--------+-------+-------
+ public | events | table | hyleon
+(1 row)
+
+               Table "public.events"
+ Column |  Type   | Collation | Nullable | Default
+--------+---------+-----------+----------+---------
+ id     | int8    |           |          |
+ kind   | varchar |           |          |
+ amount | float8  |           |          |
+Indexes:
+    "events_idx" BTREE (id)
+```
+
+- `Indexes:` 段只列索引名、访问方法（这里 `BTREE`）与索引列；索引类型、行数、字节与覆盖信息用 `SHOW INDEXES` 或查 `pg_indexes`。`\d` 输出随对象结构变化，不要按行号解析。
+- `\restrict`、`\unrestrict` 这类新版本命令以本机 `psql --version` 与 `\?` 为准；本手册不对未实测命令承诺行为。
+- 二进制 `COPY`、`\copy` 的本机路径语义见[COPY 与批量导入](/clients/copy-bulk-load/)；输出模式切换见 [psql 输出形态与采集](/sql-language/psql-output-patterns/)。
+
+## 常见问题
+
+| 问题 | 处理 |
+| --- | --- |
+| 元命令报 SQL 语法错误 | 元命令与 SQL 写在同一行或同一请求；元命令另起一行，SQL 以分号结束 |
+| `invalid command` | 命令名拼错或本版本没有该命令；用 `\?` 查 |
+| `\d` 带索引的表没有 `Indexes:` 段 | 确认索引建在当前 catalog 的表上，并且当前连接在该 catalog；索引明细查 `SHOW INDEXES` 或 `pg_indexes` |
+| `\dt` 看不到表 | 确认当前 catalog 与 schema；用 `\dt <schema>.*` 查指定 schema；已删除对象查 `pg_relations` |
+| `\c` 到不存在的库 | 看报错里的 available databases 列表，核对库名 |
+| 变量没替换 | `-c` 不替换变量；改用 `-f` 或标准输入，或 `\set` 后在输入里引用 |
+| 展开模式看不到 NULL | 先 `\pset null 'NULL'` |
+| `\echo` 没出现在输出文件里 | `\o` 只重定向查询结果；要写同一流用 `\qecho` |
+| `\gset` 没赋值 | 结果为空或超过一行会打印提示；先用聚合或 `LIMIT 1` 收成一行 |
+
+## 相关
+
+- [psql 客户端指南](/clients/psql/)
+- [连接与 psql](/clients/connecting-and-psql/)
+- [psql 输出形态与采集](/sql-language/psql-output-patterns/)
+- [结果输出格式](/appendixes/output-format/)
+- [COPY 与批量导入](/clients/copy-bulk-load/)
+- [system catalog](/internals/system-catalogs/)
+- [错误码](/appendixes/errors/)

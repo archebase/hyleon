@@ -1,0 +1,1014 @@
+---
+title: 报表查询
+description: "快速开始：在实测数据上用分组汇总、条件聚合、分组取前几、时间分桶、累计与环比、占比、多维小计与校验 SQL 完成报表查询，并对照 psql 输出与错误码。"
+sidebar:
+  order: 54
+---
+
+## 本章范围
+
+完成[聚合与分组](/tutorial/aggregation/)与[窗口函数](/tutorial/window/)后，用本页在示例订单表上走一遍报表查询：先定义口径与粒度，再做分组汇总、条件聚合、分组取前几、时间分桶、累计与环比、占比与多维小计，最后用校验 SQL 与导出核对结果。查询写法见[查询写法](/tutorial/query-patterns/)，函数细节见[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)，时间序列建模见[时间序列指南](/sql-language/guides/time-series/)。本页示例在 `analytics` 库的 `public` schema 下实际执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 1. 准备数据库与示例表
+
+创建 `analytics` 库并切换进去；`\set VERBOSITY sqlstate` 让后面的错误示例只输出 SQLSTATE。示例表 `public.orders` 有八笔订单，覆盖两个类目、两个区域、两种状态与三个月份：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.orders (
+  order_id BIGINT,
+  category VARCHAR,
+  region VARCHAR,
+  status VARCHAR,
+  amount DECIMAL(10,2),
+  order_date DATE
+);
+INSERT INTO public.orders VALUES
+  (1, 'books', 'east', 'paid',     10.00, DATE '2026-01-01'),
+  (2, 'books', 'east', 'paid',     20.00, DATE '2026-01-02'),
+  (3, 'books', 'west', 'paid',     30.00, DATE '2026-01-02'),
+  (4, 'toys',  'east', 'paid',     40.00, DATE '2026-02-01'),
+  (5, 'toys',  'west', 'refunded', 15.00, DATE '2026-02-03'),
+  (6, 'toys',  'west', 'paid',     25.00, DATE '2026-03-05'),
+  (7, 'books', 'west', 'paid',     35.00, DATE '2026-03-05'),
+  (8, 'toys',  'east', 'paid',      5.00, DATE '2026-03-09');
+SELECT order_id, category, region, status, amount, order_date
+FROM public.orders ORDER BY order_id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     8
+(1 row)
+
+INSERT 0 8
+ order_id | category | region |  status  | amount | order_date
+----------+----------+--------+----------+--------+------------
+        1 | books    | east   | paid     |  10.00 | 2026-01-01
+        2 | books    | east   | paid     |  20.00 | 2026-01-02
+        3 | books    | west   | paid     |  30.00 | 2026-01-02
+        4 | toys     | east   | paid     |  40.00 | 2026-02-01
+        5 | toys     | west   | refunded |  15.00 | 2026-02-03
+        6 | toys     | west   | paid     |  25.00 | 2026-03-05
+        7 | books    | west   | paid     |  35.00 | 2026-03-05
+        8 | toys     | east   | paid     |   5.00 | 2026-03-09
+(8 rows)
+```
+
+- 订单表的每一行代表一笔订单；`status` 有 `paid` 与 `refunded` 两种取值，`amount` 是定点小数 `DECIMAL(10,2)`。
+- `CREATE DATABASE` 返回 `ok` 结果集，`USE` 返回 `SET`，建表返回命令标签与 `Count` 结果集，`INSERT` 返回 `INSERT 0 8`。
+- `CREATE OR REPLACE TABLE` 让示例块可重复执行，也能直接替换同名的已删除表（墓碑）。
+- 查询统一写 `ORDER BY`，结果顺序才确定。
+
+## 2. 报表口径
+
+写 SQL 之前先把口径定清楚；口径不同，同名的指标会算出不同的数：
+
+| 项 | 本页口径 | 注意 |
+| --- | --- | --- |
+| 粒度 | 一笔订单一行 | 汇总前确认一行代表什么 |
+| 维度 | `category`、`region`、月 | 分组键为空时 NULL 自成一组 |
+| 指标 | 订单数、金额合计 | `count(*)` 计行数；聚合忽略 NULL |
+| 状态 | 收入看 `paid`，退款单列 | 先过滤再聚合，口径写进 SQL |
+| 时间 | `order_date` 按月分桶 | 日期列没有时区；时间戳列见第 10 节 |
+| 排序 | 显式 `ORDER BY` | 结果顺序不默认保证 |
+| 精度 | 金额用 `DECIMAL(10,2)` | 浮点不直接做金额比较 |
+
+先看整表的订单数与金额按状态怎么分布，确认“收入口径”与“全量口径”的差别：
+
+```sql
+USE analytics;
+SELECT status, count(*) AS orders, sum(amount) AS total
+FROM public.orders
+GROUP BY status
+ORDER BY status;
+```
+
+```text
+SET
+  status  | orders | total
+----------+--------+--------
+ paid     |      7 | 165.00
+ refunded |      1 |  15.00
+(2 rows)
+```
+
+- `paid` 是 7 笔、`165.00`；`refunded` 是 1 笔、`15.00`。后面的汇总默认只统计 `paid`。
+- 这个查询没有 `WHERE`，能看到过滤会漏掉的行；先看分布再定口径，避免同名指标口径不一。
+- 分组键 `status` 放在 `ORDER BY` 里，输出顺序固定。
+
+## 3. 分组汇总
+
+`GROUP BY` 按类目分组，每组一行；`count(*)` 与 `sum(amount)` 分别给出订单数与金额合计：
+
+```sql
+SELECT category, count(*) AS orders, sum(amount) AS total
+FROM public.orders
+WHERE status = 'paid'
+GROUP BY category
+ORDER BY category;
+```
+
+```text
+ category | orders | total
+----------+--------+-------
+ books    |      4 | 95.00
+ toys     |      3 | 70.00
+(2 rows)
+```
+
+- `books` 4 笔 `95.00`，`toys` 3 笔 `70.00`；合计 `165.00` 与第 2 节的 `paid` 合计一致。
+- 非聚合列必须出现在分组键里；不在 `GROUP BY` 又不在聚合里的列会返回 `42804`（第 13 节）。
+- 分组键含 NULL 时 NULL 自成一组，不并入其他组。
+- 需要过滤分组结果时用 `HAVING` 或子查询外过滤；先过滤原始行能减少聚合输入。
+
+用 `HAVING` 过滤分组后的结果，只保留金额合计超过 50 的类目：
+
+```sql
+SELECT category, sum(amount) AS total
+FROM public.orders
+WHERE status = 'paid'
+GROUP BY category
+HAVING sum(amount) > 50
+ORDER BY category;
+```
+
+```text
+ category | total
+----------+-------
+ books    | 95.00
+ toys     | 70.00
+(2 rows)
+```
+
+- 这里两个类目都超过 50，所以两行都保留；把阈值改成 80 会只剩 `books`。
+- `HAVING` 在分组后执行，条件里写聚合表达式或分组键；不要写非聚合列。
+- 想先缩小行再聚合，用 `WHERE`；想筛选分组结果，用 `HAVING`。
+
+对比 `WHERE` 与 `HAVING` 的差别：前者过滤行，后者过滤组：
+
+```sql
+SELECT category, sum(amount) AS total
+FROM public.orders
+WHERE amount >= 20
+GROUP BY category
+ORDER BY category;
+SELECT category, sum(amount) AS total
+FROM public.orders
+GROUP BY category
+HAVING min(amount) >= 20
+ORDER BY category;
+```
+
+```text
+ category | total
+----------+-------
+ books    | 85.00
+ toys     | 65.00
+(2 rows)
+
+ category | total
+----------+-------
+(0 rows)
+```
+
+- `WHERE amount >= 20` 只保留金额不小于 20 的行，再按类目求和。
+- `HAVING min(amount) >= 20` 要求组内最小金额不小于 20；两组都有更小的订单，因此没有组留下，返回 `(0 rows)`。
+- `HAVING` 里用 `min(amount)` 表示“组内所有行都满足”；用 `WHERE` 表示“只统计满足条件的行”，两者口径完全不同。
+
+## 4. 条件聚合与去重计数
+
+`FILTER (WHERE ...)` 只在条件为真的行上聚合，不必写多个子查询；下面的查询同时给出全部订单与东部区域的订单数和金额：
+
+```sql
+SELECT category,
+       count(*) AS orders,
+       sum(amount) AS total,
+       count(*) FILTER (WHERE region = 'east') AS east_orders,
+       sum(amount) FILTER (WHERE region = 'east') AS east_total
+FROM public.orders
+WHERE status = 'paid'
+GROUP BY category
+ORDER BY category;
+```
+
+```text
+ category | orders | total | east_orders | east_total
+----------+--------+-------+-------------+------------
+ books    |      4 | 95.00 |           2 |      30.00
+ toys     |      3 | 70.00 |           2 |      45.00
+(2 rows)
+```
+
+- `count(*) FILTER (WHERE region = 'east')` 只统计东部的行；两个类目的东部订单各 2 笔。
+- `FILTER` 不改变分组；分组键与过滤条件互不影响。
+- 需要多个口径时，用同一查询的并列条件聚合比多个子查询更省一次扫描。
+
+`count(DISTINCT ...)` 统计去重后的取值个数；与 `count(*)` 对照可以看出一组里有多少种取值：
+
+```sql
+SELECT category, count(DISTINCT region) AS regions, count(*) AS orders
+FROM public.orders
+GROUP BY category
+ORDER BY category;
+```
+
+```text
+ category | regions | orders
+----------+---------+--------
+ books    |       2 |      4
+ toys     |       2 |      4
+(2 rows)
+```
+
+- `books` 与 `toys` 都覆盖 `east`、`west` 两个区域，所以 `regions` 都是 2。
+- `count(DISTINCT ...)` 忽略 NULL；`count(*)` 统计行数，两者不要混用。
+- 去重计数只用于看基数；需要精确去重的报表前先确认空值与大小写。
+
+用条件聚合做状态交叉表：同一行里并列看 `paid`、`refunded` 与总订单数：
+
+```sql
+SELECT category,
+       count(*) FILTER (WHERE status = 'paid') AS paid,
+       count(*) FILTER (WHERE status = 'refunded') AS refunded,
+       count(*) AS total
+FROM public.orders
+GROUP BY category
+ORDER BY category;
+```
+
+```text
+ category | paid | refunded | total
+----------+------+----------+-------
+ books    |    4 |        0 |     4
+ toys     |    3 |        1 |     4
+(2 rows)
+```
+
+- `books` 没有退款单，`refunded` 为 0；`toys` 有一笔退款。
+- 交叉表把 `status` 的取值展开成列；列名用别名写清楚。
+- 新增状态取值时列不会自动增加；要么补 `FILTER` 条件，要么改为按 `status` 分组的行式结果。
+
+## 5. 分组取前几
+
+分组取前几先用窗口函数在组内排序编号，再在外层按编号过滤；下面的查询取每个类目金额最高的两笔 `paid` 订单：
+
+```sql
+SELECT category, order_id, amount
+FROM (
+  SELECT category, order_id, amount,
+         row_number() OVER (PARTITION BY category ORDER BY amount DESC, order_id) AS rn
+  FROM public.orders
+  WHERE status = 'paid'
+) t
+WHERE rn <= 2
+ORDER BY category, rn;
+```
+
+```text
+ category | order_id | amount
+----------+----------+--------
+ books    |        7 |  35.00
+ books    |        3 |  30.00
+ toys     |        4 |  40.00
+ toys     |        6 |  25.00
+(4 rows)
+```
+
+- 内层 `row_number() OVER (PARTITION BY category ORDER BY amount DESC, order_id)` 在类目内按金额降序编号，`order_id` 作为并列排序键保证编号唯一。
+- 外层过滤 `rn <= 2` 后按 `category, rn` 排序，每类恰好两行。
+- `row_number` 总是给出不重复的序号；需要并列名次时改用 `rank` 或 `dense_rank`，下一块对照三者差异。
+
+有并列值时三种排名函数的差别：两笔订单金额同为 `30.00` 时，`rank` 跳号，`dense_rank` 不跳号，`row_number` 强行分先后：
+
+```sql
+SELECT category, order_id, amount,
+       row_number() OVER (PARTITION BY category ORDER BY amount DESC) AS rn,
+       rank() OVER (PARTITION BY category ORDER BY amount DESC) AS rnk,
+       dense_rank() OVER (PARTITION BY category ORDER BY amount DESC) AS drnk
+FROM (VALUES
+  (1, 'books', 30.00),
+  (2, 'books', 30.00),
+  (3, 'books', 10.00),
+  (4, 'toys',  50.00)
+) AS t(order_id, category, amount)
+ORDER BY category, rnk, order_id;
+```
+
+```text
+ category | order_id | amount | rn | rnk | drnk
+----------+----------+--------+----+-----+------
+ books    |        1 |  30.00 |  1 |   1 |    1
+ books    |        2 |  30.00 |  2 |   1 |    1
+ books    |        3 |  10.00 |  3 |   3 |    2
+ toys     |        4 |  50.00 |  1 |   1 |    1
+(4 rows)
+```
+
+- `row_number` 给两笔 `30.00` 订单编号 1 与 2；`rank` 都给 1，下一笔 `10.00` 跳到 3；`dense_rank` 都给 1，下一笔是 2。
+- 用 `rank` 取前 N 时，如果第 N 名有并列，会返回超过 N 行；要恰好 N 行用 `row_number` 并加唯一排序键。
+- 输出里保留别名 `rn`、`rnk`、`drnk` 便于对照；正式报表通常只输出业务列。
+
+## 6. 时间分桶
+
+把日期列按月分桶，按月汇总 `paid` 订单数与金额：
+
+```sql
+SELECT date_trunc('month', order_date)::DATE AS month,
+       count(*) AS orders,
+       sum(amount) AS total
+FROM public.orders
+WHERE status = 'paid'
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+   month    | orders | total
+------------+--------+-------
+ 2026-01-01 |      3 | 60.00
+ 2026-02-01 |      1 | 40.00
+ 2026-03-01 |      3 | 65.00
+(3 rows)
+```
+
+- `date_trunc('month', order_date)` 返回本月第一天零点的时间戳；`::DATE` 转回日期，输出只到天。
+- `GROUP BY 1` 按第一个选择项分组的表达式分组；`ORDER BY 1` 让桶键有序。
+- 显示为月初是截断结果，不代表订单都在月初；桶的边界由 `date_trunc` 决定。
+- 没有数据的月份不会自动补行；需要连续月份时用本节后面的生成序列左连接。
+
+把上月的合计取出来做对比：`LAG` 按月份顺序取上一行的 `total`，没有上月时为空：
+
+```sql
+WITH monthly AS (
+  SELECT date_trunc('month', order_date)::DATE AS month, sum(amount) AS total
+  FROM public.orders
+  WHERE status = 'paid'
+  GROUP BY 1
+)
+SELECT month, total,
+       LAG(total) OVER (ORDER BY month) AS prev_total,
+       total - LAG(total) OVER (ORDER BY month) AS diff
+FROM monthly
+ORDER BY month;
+```
+
+```text
+   month    | total | prev_total |  diff
+------------+-------+------------+--------
+ 2026-01-01 | 60.00 |            |
+ 2026-02-01 | 40.00 |      60.00 | -20.00
+ 2026-03-01 | 65.00 |      40.00 |  25.00
+(3 rows)
+```
+
+- 1 月的 `prev_total` 为空；2 月相对 1 月减少 `20.00`，3 月相对 2 月增加 `25.00`。
+- `LAG(total) OVER (ORDER BY month)` 依赖明确的排序键；同一个 `month` 只出现一次，排序才确定。
+- 与 1 月比较的表达式在 1 月所在行返回 NULL，这是 `LAG` 的首行行为；需要补 0 时用 `coalesce`。
+
+数据没有某个月时，结果里连这一行都没有；先生成 1 月到 4 月的月份序列，再左连接汇总结果补 0：
+
+```sql
+SELECT months.m AS month, coalesce(t.total, 0) AS total
+FROM (
+  SELECT date_trunc('month', d)::DATE AS m
+  FROM generate_series(DATE '2026-01-01', DATE '2026-04-01', INTERVAL 1 MONTH) AS g(d)
+) months
+LEFT JOIN (
+  SELECT date_trunc('month', order_date)::DATE AS month, sum(amount) AS total
+  FROM public.orders
+  WHERE status = 'paid'
+  GROUP BY 1
+) t ON t.month = months.m
+ORDER BY 1;
+```
+
+```text
+   month    | total
+------------+-------
+ 2026-01-01 | 60.00
+ 2026-02-01 | 40.00
+ 2026-03-01 | 65.00
+ 2026-04-01 |  0.00
+(4 rows)
+```
+
+- 4 月没有订单，仍然输出一行 `total` 为 `0.00`。
+- `generate_series(DATE '2026-01-01', DATE '2026-04-01', INTERVAL 1 MONTH)` 生成连续月份；左连接后缺失月份用 `coalesce` 补 0。
+- 先生成日历再左连接，比在报表层手工补行可核对；月份上下界要覆盖报表时间范围。
+- 生成序列是表函数，行顺序不保证；输出仍要 `ORDER BY`。
+
+## 7. 累计汇总
+
+累计汇总用窗口函数的帧来定义“从第一行到当前行”；下面的查询按日期与订单号排序，给出逐行的累计金额：
+
+```sql
+SELECT order_date, order_id, amount,
+       sum(amount) OVER (
+         ORDER BY order_date, order_id
+         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+       ) AS running_total
+FROM public.orders
+WHERE status = 'paid'
+ORDER BY order_date, order_id;
+```
+
+```text
+ order_date | order_id | amount | running_total
+------------+----------+--------+---------------
+ 2026-01-01 |        1 |  10.00 |         10.00
+ 2026-01-02 |        2 |  20.00 |         30.00
+ 2026-01-02 |        3 |  30.00 |         60.00
+ 2026-02-01 |        4 |  40.00 |        100.00
+ 2026-03-05 |        6 |  25.00 |        125.00
+ 2026-03-05 |        7 |  35.00 |        160.00
+ 2026-03-09 |        8 |   5.00 |        165.00
+(7 rows)
+```
+
+- `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` 从第一行累加到当前行；最后一行的 `165.00` 等于总金额。
+- 同一天的订单按 `order_id` 区分先后，累计结果才确定；只写 `ORDER BY order_date` 时同日顺序不保证。
+- 需要按类目累计时在窗口里加 `PARTITION BY category`（下一块）；整表累计与按类目累计不能混在同一个窗口里。
+- 累计列名与聚合列名按实测记录，谓词过滤先于窗口函数执行。
+
+按类目分区做累计：每个类目单独从第一行开始累加：
+
+```sql
+SELECT category, order_date, order_id, amount,
+       sum(amount) OVER (
+         PARTITION BY category
+         ORDER BY order_date, order_id
+         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+       ) AS running_total
+FROM public.orders
+WHERE status = 'paid'
+ORDER BY category, order_date, order_id;
+```
+
+```text
+ category | order_date | order_id | amount | running_total
+----------+------------+----------+--------+---------------
+ books    | 2026-01-01 |        1 |  10.00 |         10.00
+ books    | 2026-01-02 |        2 |  20.00 |         30.00
+ books    | 2026-01-02 |        3 |  30.00 |         60.00
+ books    | 2026-03-05 |        7 |  35.00 |         95.00
+ toys     | 2026-02-01 |        4 |  40.00 |         40.00
+ toys     | 2026-03-05 |        6 |  25.00 |         65.00
+ toys     | 2026-03-09 |        8 |   5.00 |         70.00
+(7 rows)
+```
+
+- `books` 的累计从 `10.00` 到 `95.00`，`toys` 从 `40.00` 到 `70.00`，两组各自回到类目合计。
+- `PARTITION BY category` 把窗口切成独立分区，排序键在每个分区内重新生效。
+- 分区累计的期末值等于该类目的分组汇总；要和第 3 节的汇总对得上。
+
+用移动帧算近三行平均：帧是 `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW`，不足三行时按已有行计算：
+
+```sql
+SELECT order_date, order_id, amount,
+       round(avg(amount) OVER (
+         ORDER BY order_date, order_id
+         ROWS BETWEEN 2 PRECEDING AND CURRENT ROW
+       ), 2) AS avg3
+FROM public.orders
+WHERE status = 'paid'
+ORDER BY order_date, order_id;
+```
+
+```text
+ order_date | order_id | amount | avg3
+------------+----------+--------+-------
+ 2026-01-01 |        1 |  10.00 |    10
+ 2026-01-02 |        2 |  20.00 |    15
+ 2026-01-02 |        3 |  30.00 |    20
+ 2026-02-01 |        4 |  40.00 |    30
+ 2026-03-05 |        6 |  25.00 | 31.67
+ 2026-03-05 |        7 |  35.00 | 33.33
+ 2026-03-09 |        8 |   5.00 | 21.67
+(7 rows)
+```
+
+- 前两行只有 1 行与 2 行可平均，输出 `10` 与 `15`；从第三行起是最近三行的平均。
+- `avg` 返回 `DOUBLE`；不写 `round` 时会输出完整精度（如 `31.666666666666668`），报表里用 `round(..., 2)` 固定显示位数。
+- 移动平均依赖帧与排序；改帧边界（`PRECEDING` / `FOLLOWING`）结果就变，先写清楚窗口再核对数值。
+
+窗口定义较长时用 `WINDOW` 子句命名，多个窗口列共享同一个定义：
+
+```sql
+SELECT category, order_id, amount,
+       sum(amount) OVER w AS running
+FROM public.orders
+WHERE status = 'paid'
+WINDOW w AS (
+  PARTITION BY category
+  ORDER BY order_date, order_id
+  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+)
+ORDER BY category, order_date, order_id;
+```
+
+```text
+ category | order_id | amount | running
+----------+----------+--------+---------
+ books    |        1 |  10.00 |   10.00
+ books    |        2 |  20.00 |   30.00
+ books    |        3 |  30.00 |   60.00
+ books    |        7 |  35.00 |   95.00
+ toys     |        4 |  40.00 |   40.00
+ toys     |        6 |  25.00 |   65.00
+ toys     |        8 |   5.00 |   70.00
+(7 rows)
+```
+
+- `WINDOW w AS (...)` 命名后，`OVER w` 引用同一分区与帧；结果与第 7 节分区累计一致。
+- 一个查询里多个窗口使用相同定义时，命名避免重复写 `OVER (...)` 造成不一致。
+- `WINDOW` 子句写在 `WHERE`、`GROUP BY`、`HAVING` 之后；别名只在当前查询可见。
+
+## 8. 占比
+
+占比用窗口对聚合结果求总和作分母：先按类目聚合，再用 `sum(sum(amount)) OVER ()` 取全部类目的合计：
+
+```sql
+SELECT category, sum(amount) AS total,
+       round(100.0 * sum(amount) / sum(sum(amount)) OVER (), 2) AS pct
+FROM public.orders
+WHERE status = 'paid'
+GROUP BY category
+ORDER BY category;
+```
+
+```text
+ category | total |  pct
+----------+-------+-------
+ books    | 95.00 | 57.58
+ toys     | 70.00 | 42.42
+(2 rows)
+```
+
+- `books` 占 `57.58`，`toys` 占 `42.42`；两项相加是 `100.00`。
+- `100.0` 把除法从整数除法转成小数运算；`round(..., 2)` 保留两位小数。
+- 分母为 0 时结果与写法有关，本页数据非空；报表前先确认口径下有没有行。
+
+环比增长率用 `LAG` 取上月合计做分母，乘以 `100.0` 转成百分数：
+
+```sql
+WITH monthly AS (
+  SELECT date_trunc('month', order_date)::DATE AS month, sum(amount) AS total
+  FROM public.orders
+  WHERE status = 'paid'
+  GROUP BY 1
+)
+SELECT month, total,
+       round(100.0 * (total - LAG(total) OVER (ORDER BY month)) / LAG(total) OVER (ORDER BY month), 1) AS growth_pct
+FROM monthly
+ORDER BY month;
+```
+
+```text
+   month    | total | growth_pct
+------------+-------+------------
+ 2026-01-01 | 60.00 |
+ 2026-02-01 | 40.00 |      -33.3
+ 2026-03-01 | 65.00 |       62.5
+(3 rows)
+```
+
+- 1 月没有上月，`growth_pct` 为空；2 月为 `-33.3`，3 月为 `62.5`。
+- 增长率只在上一期有值时有意义；分母为 0 时返回 NULL 或报错，取决于表达式。
+- 环比与累计是两个口径：增长率看相邻期，累计看从起点到当前。
+
+退款率用条件聚合算占比：分子是状态为 `refunded` 的订单数，分母是类目总订单数：
+
+```sql
+SELECT category,
+       count(*) AS orders,
+       count(*) FILTER (WHERE status = 'refunded') AS refunded,
+       round(100.0 * count(*) FILTER (WHERE status = 'refunded') / count(*), 2) AS refund_pct
+FROM public.orders
+GROUP BY category
+ORDER BY category;
+```
+
+```text
+ category | orders | refunded | refund_pct
+----------+--------+----------+------------
+ books    |      4 |        0 |          0
+ toys     |      4 |        1 |         25
+(2 rows)
+```
+
+- `books` 退款率为 `0`，`toys` 为 `25`；`toys` 的 4 笔订单中有 1 笔退款。
+- 分子分母都按同一过滤口径统计；不要一边过滤一边不过滤。
+- 输出里的 `0` 与 `25` 是 `DOUBLE` 类型，显示位数由 psql 决定；金额仍用 `DECIMAL`。
+
+## 9. 多维小计
+
+`ROLLUP` 按列的顺序逐级小计，最后再给总计；下面的查询先按类目再按区域小计，最后一行是全部 `paid` 订单：
+
+```sql
+SELECT category, region, sum(amount) AS total
+FROM public.orders
+WHERE status = 'paid'
+GROUP BY ROLLUP (category, region)
+ORDER BY category NULLS LAST, region NULLS LAST;
+```
+
+```text
+ category | region | total
+----------+--------+--------
+ books    | east   |  30.00
+ books    | west   |  65.00
+ books    |        |  95.00
+ toys     | east   |  45.00
+ toys     | west   |  25.00
+ toys     |        |  70.00
+          |        | 165.00
+(7 rows)
+```
+
+- 小计行的分组键为空（NULL），总计 `165.00` 落在最后一行的 `total`。
+- `ROLLUP (category, region)` 生成 `(category, region)`、`(category)` 与 `()` 三种分组；`CUBE` 会展开所有列组合。
+- 分组键本身可能有 NULL 值，单看空值分不清是数据还是小计；用 `GROUPING()`（下一块）区分。
+- 小计行与明细行混在一起；下游消费时用 `GROUPING()` 标志过滤或加 `report_level` 列。
+
+用 `GROUPING()` 给每个分组键打标记：`0` 说明该列参与了分组，`1` 说明该列是被小计消掉的：
+
+```sql
+SELECT category, region, sum(amount) AS total,
+       GROUPING(category) AS gc,
+       GROUPING(region) AS gr
+FROM public.orders
+WHERE status = 'paid'
+GROUP BY ROLLUP (category, region)
+ORDER BY gc, category NULLS LAST, gr, region NULLS LAST;
+```
+
+```text
+ category | region | total  | gc | gr
+----------+--------+--------+----+----
+ books    | east   |  30.00 |  0 |  0
+ books    | west   |  65.00 |  0 |  0
+ books    |        |  95.00 |  0 |  1
+ toys     | east   |  45.00 |  0 |  0
+ toys     | west   |  25.00 |  0 |  0
+ toys     |        |  70.00 |  0 |  1
+          |        | 165.00 |  1 |  1
+(7 rows)
+```
+
+- 类目小计行 `gc = 0, gr = 1`；总计行 `gc = 1, gr = 1`；明细行两列都是 `0`。
+- `GROUPING(category)` 返回 `1` 表示这一行不是按类目分组的；用小计标志列排序，小计行排在明细之后。
+- 不用 `GROUPING()` 时，数据里真实存在的 NULL 分组键会被误认成小计。
+
+`GROUPING SETS` 明确列出要算的每一种分组，顺序与集合顺序一致：
+
+```sql
+SELECT category, region, sum(amount) AS total
+FROM public.orders
+WHERE status = 'paid'
+GROUP BY GROUPING SETS ((category), (region), ())
+ORDER BY category NULLS LAST, region NULLS LAST;
+```
+
+```text
+ category | region | total
+----------+--------+--------
+ books    |        |  95.00
+ toys     |        |  70.00
+          | east   |  75.00
+          | west   |  90.00
+          |        | 165.00
+(5 rows)
+```
+
+- `(category)`、`(region)` 与 `()` 各出若干行：按类目两行、按区域两行（`east` `75.00`、`west` `90.00`），加一行总计。
+- `GROUPING SETS` 比 `ROLLUP` 灵活：只列需要的组合，不会多出列组合。
+- 行序按 `category NULLS LAST, region NULLS LAST` 排；`NULLS LAST` 让空值排在同组最后。
+
+## 10. 时间戳列的分桶
+
+日期列之外，报表里也常见带时分秒的时间戳列。准备一张访问表 `public.visits`，写成固定时间戳：
+
+```sql
+CREATE OR REPLACE TABLE public.visits (
+  id BIGINT,
+  visited_at TIMESTAMP,
+  channel VARCHAR
+);
+INSERT INTO public.visits VALUES
+  (1, TIMESTAMP '2026-07-01 09:15:00', 'web'),
+  (2, TIMESTAMP '2026-07-01 14:30:00', 'web'),
+  (3, TIMESTAMP '2026-07-02 10:00:00', 'app'),
+  (4, TIMESTAMP '2026-07-08 08:00:00', 'app');
+SELECT id, visited_at, channel FROM public.visits ORDER BY id;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ id |     visited_at      | channel
+----+---------------------+---------
+  1 | 2026-07-01 09:15:00 | web
+  2 | 2026-07-01 14:30:00 | web
+  3 | 2026-07-02 10:00:00 | app
+  4 | 2026-07-08 08:00:00 | app
+(4 rows)
+```
+
+- `visited_at` 是 `TIMESTAMP`；时间戳比日期多出时间部分，归桶时仍用 `date_trunc`。
+- 时间戳写完整秒，输出才可复现；不要用 `now()` 产生固定输出。
+- 示例表在本节独立创建，不影响 `orders`。
+
+按天与渠道两个维度分桶，能看出同一天不同渠道的访问量：
+
+```sql
+SELECT date_trunc('day', visited_at) AS day, channel, count(*) AS visits
+FROM public.visits
+GROUP BY 1, 2
+ORDER BY 1, 2;
+```
+
+```text
+         day         | channel | visits
+---------------------+---------+--------
+ 2026-07-01 00:00:00 | web     |      2
+ 2026-07-02 00:00:00 | app     |      1
+ 2026-07-08 00:00:00 | app     |      1
+(3 rows)
+```
+
+- `date_trunc('day', visited_at)` 把时间戳截断到当天零点；输出仍显示完整时间戳。
+- `GROUP BY 1, 2` 按两个选择项分组；`ORDER BY 1, 2` 让桶与渠道顺序固定。
+- 时间戳列与日期列混用时，比较前先统一类型或显式转换。
+
+按周分桶：`date_trunc('week', ...)` 返回周一的零点，注意 7 月 1 日所在周从 6 月 29 日开始：
+
+```sql
+SELECT date_trunc('week', visited_at) AS week, count(*) AS visits
+FROM public.visits
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+        week         | visits
+---------------------+--------
+ 2026-06-29 00:00:00 |      3
+ 2026-07-06 00:00:00 |      1
+(2 rows)
+```
+
+- `2026-07-01` 是周三，所在周的周一是 `2026-06-29`；跨月的周会落到上个月。
+- `week` 粒度按 ISO 周规则归桶；使用前用确定时间戳验证边界。
+- 自然周与自然月是两种口径；报表写清“按周”指周一还是周日开始。
+
+`time_bucket` 用固定间隔分桶，不局限于日历边界；下面的查询把 `paid` 订单按 5 天分桶：
+
+```sql
+SELECT time_bucket(INTERVAL '5 days', order_date) AS bucket, sum(amount) AS total
+FROM public.orders
+WHERE status = 'paid'
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+   bucket   | total
+------------+-------
+ 2026-01-01 | 60.00
+ 2026-01-31 | 40.00
+ 2026-03-02 | 60.00
+ 2026-03-07 |  5.00
+(4 rows)
+```
+
+- 桶起点是 `2026-01-01`、`2026-01-31`、`2026-03-02`、`2026-03-07`，不是月初；每个桶的起止由间隔长度决定。
+- `time_bucket(INTERVAL '5 days', order_date)` 返回桶起点；`order_date` 是日期列，输出也是日期。
+- 自然周期用 `date_trunc`，固定长度窗口用 `time_bucket`；两者不要混当同一种口径。
+- 桶内没有行时不会自动补，需要连续桶时先左连接生成序列（第 6 节）。
+
+## 11. 校验与导出
+
+报表结果交付前用校验 SQL 对照口径：分组汇总的合计应等于整表合计，差值为 0：
+
+```sql
+SELECT sum(amount) AS all_total
+FROM public.orders
+WHERE status = 'paid';
+SELECT sum(total) AS by_category
+FROM (
+  SELECT category, sum(amount) AS total
+  FROM public.orders
+  WHERE status = 'paid'
+  GROUP BY category
+) t;
+SELECT (SELECT sum(total) FROM (SELECT category, sum(amount) AS total FROM public.orders WHERE status = 'paid' GROUP BY category) t)
+     - (SELECT sum(amount) FROM public.orders WHERE status = 'paid') AS diff;
+```
+
+```text
+ all_total
+-----------
+    165.00
+(1 row)
+
+ by_category
+-------------
+      165.00
+(1 row)
+
+ diff
+------
+ 0.00
+(1 row)
+```
+
+- `all_total` 与 `by_category` 都是 `165.00`，`diff` 为 `0.00`；过滤口径一致时才成立。
+- 校验 SQL 与报表 SQL 用同一 `WHERE` 条件；口径不同时差值不为 0 是预期的。
+- 把校验写进脚本并断言差值为 0，比人眼看结果可靠。
+
+校验前先记录基线：总行数、收入口径行数与收入合计：
+
+```sql
+SELECT count(*) AS total_rows,
+       count(*) FILTER (WHERE status = 'paid') AS paid_rows,
+       sum(amount) FILTER (WHERE status = 'paid') AS paid_total
+FROM public.orders;
+```
+
+```text
+ total_rows | paid_rows | paid_total
+------------+-----------+------------
+          8 |         7 |     165.00
+(1 row)
+```
+
+- 八行订单里 `paid` 七行、合计 `165.00`；后续数据变更后重跑这条查询，对比基线。
+- 基线记录表名、行数与合计；报表 SQL 改动后重算并与基线对照。
+- 数据量或口径变化时，同时更新基线并记录变更原因。
+
+小结果用 psql 默认表格；要导出文件时用 `COPY` 并加 `ORDER BY` 固定顺序。先导出 CSV：
+
+```sql
+COPY (
+  SELECT category, sum(amount) AS total
+  FROM public.orders
+  WHERE status = 'paid'
+  GROUP BY category
+  ORDER BY category
+) TO STDOUT (FORMAT csv, HEADER);
+```
+
+```text
+category,total
+books,95.00
+toys,70.00
+```
+
+- `FORMAT csv, HEADER` 默认逗号分隔；没有引号，因为列里没有逗号或换行。
+- `ORDER BY` 写在 `COPY` 子查询里，导出文件的行顺序才确定。
+- 导出结果只含报表需要的两列；大结果先过滤、聚合再导出。
+
+自定义分隔符用 `DELIMITER`；下面用竖线输出，适合下游按行拆分：
+
+```sql
+COPY (
+  SELECT category, sum(amount) AS total
+  FROM public.orders
+  WHERE status = 'paid'
+  GROUP BY category
+  ORDER BY category
+) TO STDOUT (FORMAT csv, DELIMITER '|', HEADER);
+```
+
+```text
+category|total
+books|95.00
+toys|70.00
+```
+
+- `DELIMITER '|'` 把分隔符换成竖线，表头与数据行按同一分隔符输出。
+- 字段本身含分隔符或换行时要转义，否则下游解析错列；优先用标准 CSV。
+- 导出到文件用 `TO '/path'` 或客户端 `\copy`；`STDOUT` 写到客户端标准输出。
+
+## 12. 性能与索引
+
+- 报表查询先过滤再分组，减少聚合输入行数；过滤列不要包函数，时间范围写范围条件便于下推。
+- 频繁按类目或日期过滤时考虑单列索引，是否生效用 `EXPLAIN` 核对；计划里的算子名与顺序随版本变化，本页不粘贴计划文本。
+- 统计摘要过期时先 `ANALYZE TABLE` 再看计划；数据变化后重新记录第 11 节的基线。
+- 只返回报表需要的列与行；分页加唯一排序键，大偏移改键值分页。
+- 聚合前不要把明细拉回客户端；先在服务端聚合后再导出。
+- 长语句由客户端取消（返回 `57014`）；服务端没有语句超时参数，用过滤与批次控制范围。
+
+## 13. 错误示例
+
+报表查询最常见的错误是聚合列没写进 `GROUP BY`、列名或函数名拼错、在 `WHERE` 里写窗口函数。用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE：
+
+```sql
+-- ERROR: 42804
+SELECT category, order_id, sum(amount) FROM public.orders GROUP BY category;
+-- ERROR: 42703
+SELECT category, sum(amout) FROM public.orders GROUP BY category;
+-- ERROR: 42883
+SELECT category, summa(amount) FROM public.orders GROUP BY category;
+-- ERROR: 42804
+SELECT category, amount FROM public.orders WHERE row_number() OVER () = 1;
+-- ERROR: 42P01
+SELECT count(*) FROM public.missing_orders;
+```
+
+```text
+ERROR:  42804
+ERROR:  42703
+ERROR:  42883
+ERROR:  42804
+ERROR:  42P01
+```
+
+- `SELECT category, order_id, sum(amount) ... GROUP BY category` 返回 `42804`：`order_id` 不在分组键里，也不是聚合。
+- `amout` 拼错返回 `42703`（列不存在）；`summa` 拼错返回 `42883`（函数不存在）。
+- 在 `WHERE` 里用窗口函数返回 `42804`；窗口函数只能写在 `SELECT` 或 `ORDER BY` 中，过滤窗口结果要包到子查询。
+- 表名写错返回 `42P01`；核对表名、schema 与当前 catalog。
+- 错误码按 SQLSTATE 分支处理；完整说明见[错误码](/appendixes/errors/)。
+
+## 14. 清理
+
+删除本页创建的表，方便重跑并保持实例干净：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.visits;
+DROP TABLE IF EXISTS public.orders;
+```
+
+```text
+SET
+DROP TABLE
+DROP TABLE
+```
+
+- `DROP TABLE IF EXISTS` 让清理可重复执行；不带 `IF EXISTS` 时名字不存在会返回 `42P01`。
+- `DROP TABLE` 只删表定义并保留数据集；需要彻底移除用 `PURGE TABLE`。
+- 清理后用 `SHOW TABLES` 确认对象状态；只删本页创建的对象。
+
+## 15. 检查清单
+
+- 粒度、维度、指标与过滤口径已确认，状态口径写进 SQL。
+- 分组汇总的非聚合列都在 `GROUP BY` 里；需要筛选组结果用 `HAVING`。
+- 分组取前几有唯一排序键；并列阈值用 `row_number`，需要并列名次用 `rank` 或 `dense_rank`。
+- 时间分桶写明粒度与边界；缺失月份用生成序列左连接补 0。
+- 累计与移动计算写清窗口排序与帧；报告中的期末累计等于合计。
+- 占比分母口径与舍入规则确认；多维小计用 `GROUPING()` 区分小计行。
+- 校验 SQL 断言合计差值为 0；导出带 `ORDER BY` 与合适的格式。
+- 示例表用完清理，本地实例结束后停止并清理临时目录。
+
+## 16. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么报表行数比预期多 | 分组粒度不对，或缺少状态过滤 |
+| 为什么分组报错 `42804` | 非聚合列不在 `GROUP BY` 中，也没有进聚合函数 |
+| 为什么排名结果并列 | 排名函数本身会给并列名次；要唯一序号用 `row_number` 加唯一排序键 |
+| 为什么缺失某个月 | 数据里没有该月订单；先生成月份序列再左连接 |
+| 为什么累计值顺序不对 | 排序键不唯一或帧没写；显式写 `ROWS BETWEEN ...` 与唯一排序键 |
+| 为什么占比合计不是 100 | 舍入误差；按业务规则说明或调整显示位数 |
+| 为什么日期分桶显示月初 | `date_trunc` 返回区间起点，不代表订单都在月初 |
+| 小计行的空值是真 NULL 还是小计 | 用 `GROUPING()` 判断：`1` 是小计消掉的列 |
+| 报表导出用什么格式 | 小结果用 psql 默认表格；批量导出用 `COPY ... TO STDOUT (FORMAT csv)` |
+| 报表变慢先看什么 | 先看过滤与下推，再看索引与统计摘要 |
+
+## 17. 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 没有语句级超时参数 | 长报表只能客户端取消（`57014`） | 缩小范围、分批与加索引 |
+| 行级过滤只能靠 `WHERE` / `HAVING` | 没有报表层权限过滤 | 只读 catalog 或在应用层限制 |
+| 不写 `ORDER BY` 时行顺序不保证 | 输出可能变化 | 报表 SQL 一律写 `ORDER BY` |
+| 小计行的分组键为空值 | 单看空值分不清是数据还是小计 | 用 `GROUPING()` 标志列区分 |
+| 聚合列名随表达式变化 | 下游按列名取数会失败 | 用 `AS` 写出稳定别名 |
+
+## 18. 相关
+
+- [聚合与分组](/tutorial/aggregation/)
+- [窗口函数](/tutorial/window/)
+- [查询写法](/tutorial/query-patterns/)
+- [数据质量校验与异常筛查实测](/tutorial/data-quality/)
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)
+- [时间序列](/sql-language/guides/time-series/)
+- [导出查询结果](/tutorial/copy-export/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

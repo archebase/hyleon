@@ -1,0 +1,682 @@
+---
+title: "Constraints and uniqueness: measured primary key, unique, not-null and check behaviour"
+description: "Quick start: build a table with primary key, unique, not-null and check constraints, verify them in the system catalog, then measure ordinary writes that overwrite or append, the 58030 error on NOT NULL, CHECK not being enforced, ON CONFLICT, strict unique mode, constraint naming and the clean-up."
+sidebar:
+  order: 64
+---
+
+## Scope
+
+After [Creating tables, writing and querying](/en/tutorial/tables-and-queries/), this page walks the shortest path through the four constraint kinds: primary key, unique, not-null and check. It creates a table that declares all four, explains what the `NOTICE:  01000` at creation time means, and checks the constraint shape in `information_schema` and `pg_attribute`. It then measures ordinary writes: the primary key overwrites, the unique constraint appends, not-null rejects with `58030`, and check constraints do not intercept. Next come `ON CONFLICT` and strict unique mode for handling conflicts, the generated constraint names and how a table rename rewrites them, and what `ALTER TABLE` can and cannot change; the page ends by cleaning up. Full rules, naming details and the import path are in the [Constraints guide](/en/sql-language/guides/constraints/); write statements are in [INSERT](/en/sql-language/dml/insert/) and [UPDATE](/en/sql-language/dml/update/), and upserts and whole-table merges in [Idempotent writes and merges](/en/tutorial/upsert-and-merge/). Examples run on a verification instance; output is captured with `psql -X -P pager=off` and trailing spaces are stripped, and error examples use `\set VERBOSITY sqlstate` to keep only the SQLSTATE.
+
+## 1. Prepare the example database and the constrained table
+
+Drop and recreate `analytics` at the fixed location `/tmp/hyleon-example/analytics`, then create `public.events` declaring all four constraint kinds: primary key `id`, unique `code`, not-null `value` and the check `CHECK (value > 0)`. The script starts with `\set VERBOSITY sqlstate`, so creating the table prints one `NOTICE:  01000` for the primary key and one for the unique constraint (recorded, not enforced — explained in section 2):
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT PRIMARY KEY,
+  code VARCHAR UNIQUE,
+  value DOUBLE NOT NULL,
+  CHECK (value > 0)
+);
+INSERT INTO public.events VALUES (1, 'alpha', 1.0), (2, 'beta', 2.0), (3, 'gamma', 3.0);
+SELECT id, code, value FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | code  | value
+----+-------+-------
+  1 | alpha |     1
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+```
+
+- The table declares two constraints that are "recorded but not enforced": the primary key on `id` and the unique constraint on `code`, hence the two `NOTICE:  01000` lines before `CREATE TABLE`.
+- `value DOUBLE NOT NULL` and `CHECK (value > 0)` are part of the definition too; later sections show that they behave differently.
+- The query is ordered by `id`, so the result of the three inserted rows is deterministic.
+
+## 2. Verify constraints and columns in the system catalog
+
+Constraint declarations are readable from the system catalog: `information_schema.table_constraints` lists names and types, `information_schema.columns` gives column types and nullability, and `pg_attribute.attnotnull` gives each column's not-null flag:
+
+```sql
+USE analytics;
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY constraint_name;
+SELECT column_name, data_type, is_nullable
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+SELECT attname, attnotnull
+FROM pg_catalog.pg_attribute
+WHERE attrelid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = 'events')
+ORDER BY attnum;
+```
+
+```text
+SET
+    constraint_name    | constraint_type
+-----------------------+-----------------
+ events_code_key       | UNIQUE
+ events_id_not_null    | CHECK
+ events_id_pkey        | PRIMARY KEY
+ events_value_check    | CHECK
+ events_value_not_null | CHECK
+(5 rows)
+
+ column_name |     data_type     | is_nullable
+-------------+-------------------+-------------
+ id          | bigint            | NO
+ code        | character varying | YES
+ value       | double precision  | NO
+(3 rows)
+
+ attname | attnotnull
+---------+------------
+ id      | t
+ code    | f
+ value   | t
+(3 rows)
+```
+
+- `constraint_type` takes only four values: `PRIMARY KEY`, `UNIQUE`, `CHECK` and `FOREIGN KEY`; the `CHECK` rows include both `CHECK (expr)` (`events_value_check`) and `NOT NULL` (`events_id_not_null`, `events_value_not_null`).
+- Constraint names are generated from the table name, column name and constraint kind: primary key `<table>_<column>_pkey`, unique `<table>_<column>_key`, not-null `<table>_<column>_not_null`, check `<table>_<column>_check`.
+- The columns whose `is_nullable` is `NO` (`id`, `value`) report `t` in `pg_attribute.attnotnull`; `code` is nullable and reports `f`.
+
+## 3. Ordinary writes: the primary key overwrites, the unique constraint appends
+
+Recreate `public.events` and use plain `INSERT` to observe conflicts: write `id = 1`, then write `id = 1` again — the query keeps only the later row; then write a new `id` whose `code` repeats an existing row — both rows remain:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT PRIMARY KEY,
+  code VARCHAR UNIQUE,
+  value DOUBLE NOT NULL,
+  CHECK (value > 0)
+);
+INSERT INTO public.events VALUES (1, 'alpha', 1.0);
+INSERT INTO public.events VALUES (1, 'zeta', 9.0);
+SELECT id, code, value FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (2, 'alpha', 2.0);
+SELECT id, code, value FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code | value
+----+------+-------
+  1 | zeta |     9
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code  | value
+----+-------+-------
+  1 | zeta  |     9
+  2 | alpha |     2
+(2 rows)
+```
+
+- A duplicate primary key overwrites: after the second write of `id = 1`, `code` changed from `alpha` to `zeta` and `value` from `1` to `9`; the old values are gone and no error was raised.
+- The unique constraint does not intercept duplicates: the new row with `code = 'alpha'` sits alongside the existing one.
+- Every successful plain write returns a `Count` result set followed by the `INSERT 0 N` command tag, recorded as measured.
+
+## 4. Not-null and check constraints
+
+Writing `NULL` into a `NOT NULL` column is rejected with `58030` and the row is not written; writing a negative `value` is not intercepted by `CHECK (value > 0)`; updating an existing row to `NULL` also returns `58030`, while updating it to a negative number succeeds:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+INSERT INTO public.events VALUES (3, 'x', NULL);
+SELECT id, code, value FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (3, 'x', -1.0);
+SELECT id, code, value FROM public.events ORDER BY id;
+-- ERROR: 58030
+UPDATE public.events SET value = NULL WHERE id = 2;
+UPDATE public.events SET value = -5 WHERE id = 2;
+SELECT id, code, value FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ERROR:  58030
+ id | code  | value
+----+-------+-------
+  1 | zeta  |     9
+  2 | alpha |     2
+(2 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code  | value
+----+-------+-------
+  1 | zeta  |     9
+  2 | alpha |     2
+  3 | x     |    -1
+(3 rows)
+
+ERROR:  58030
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ id | code  | value
+----+-------+-------
+  1 | zeta  |     9
+  2 | alpha |    -5
+  3 | x     |    -1
+(3 rows)
+```
+
+- Writing `NULL` into a `NOT NULL` column (`INSERT` or `UPDATE`) returns `58030`, the row is not written and the primary key sequence does not advance (the write with key `3` fails, and the next write with key `3` succeeds).
+- `CHECK (value > 0)` is only recorded in the system catalog; the write path does not evaluate it, so `value = -1` and `value = -5` are both stored.
+- Enforce value ranges in a query before writing or in the application: a declared constraint does not mean it is enforced.
+
+## 5. Handling conflicts with ON CONFLICT
+
+The primary key and unique constraints only show conflict semantics through `ON CONFLICT`: `DO UPDATE` changes the existing row, `DO NOTHING` skips it, and the conflict column can be the primary key `id` or the unique column `code`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT PRIMARY KEY,
+  code VARCHAR UNIQUE,
+  value DOUBLE NOT NULL,
+  CHECK (value > 0)
+);
+INSERT INTO public.events VALUES (1, 'alpha', 1.0), (2, 'beta', 2.0);
+INSERT INTO public.events VALUES (1, 'alpha', 10.0), (3, 'gamma', 3.0)
+  ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value;
+SELECT id, code, value FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (2, 'beta', 20.0) ON CONFLICT (id) DO NOTHING;
+SELECT id, code, value FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (4, 'beta', 4.0) ON CONFLICT (code) DO NOTHING;
+SELECT id, code, value FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+INSERT
+ id | code  | value
+----+-------+-------
+  1 | alpha |    10
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | code  | value
+----+-------+-------
+  1 | alpha |    10
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | code  | value
+----+-------+-------
+  1 | alpha |    10
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+```
+
+- `INSERT ... ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value` updates `value` for the existing `id = 1` and inserts a new row for the missing `id = 3`; `ON CONFLICT` is rewritten to `MERGE` internally, so it returns a `Count` result set and the `INSERT` tag — read the row count from `Count`.
+- `ON CONFLICT (id) DO NOTHING` skips the conflicting row and reports `Count` of `0`.
+- Using the unique column `code` as the conflict column works the same way: `(4, 'beta', 4.0)` conflicts with the existing `beta` and is skipped by `DO NOTHING`, so nothing is inserted.
+- For `ON CONFLICT` behaviour, `EXCLUDED` values and the full `MERGE INTO` usage see [Idempotent writes and merges](/en/tutorial/upsert-and-merge/).
+
+## 6. Strict unique mode
+
+`hyleon_strict_unique` is a connection-level switch, off by default; when on, writes into a table with a primary key must declare `ON CONFLICT`, otherwise they return `0A000`. `ON CONFLICT` writes still run, and turning the switch off restores the ordinary overwrite behaviour:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_strict_unique = true;
+-- ERROR: 0A000
+INSERT INTO public.events VALUES (1, 'strict', 1.0);
+INSERT INTO public.events VALUES (1, 'strict', 11.0) ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value;
+SELECT id, code, value FROM public.events ORDER BY id;
+SET hyleon_strict_unique = false;
+INSERT INTO public.events VALUES (1, 'loose', 99.0);
+SELECT id, code, value FROM public.events ORDER BY id;
+```
+
+```text
+SET
+SET
+ERROR:  0A000
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | code  | value
+----+-------+-------
+  1 | alpha |    11
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code  | value
+----+-------+-------
+  1 | loose |    99
+  2 | beta  |     2
+  3 | gamma |     3
+(3 rows)
+```
+
+- In strict mode a plain `INSERT` returns `0A000` and the row is not written; a write with `ON CONFLICT (id) DO UPDATE` succeeds and sets `value` to `11` for `id = 1`.
+- After `SET hyleon_strict_unique = false`, a plain `INSERT` of `id = 1` overwrites the whole row again, leaving `(1, 'loose', 99)`.
+- Strict unique mode is connection-local and does not affect other connections; it only constrains `INSERT`, does not check that the `ON CONFLICT` column equals the declared primary key, and does not serialise concurrent writers.
+
+## 7. Constraint names and table renames
+
+An explicit `CONSTRAINT <name>` is not kept: constraint names are always generated from the table name, column names and constraint kind. A multi-column primary key joins the column names in declaration order; `ALTER TABLE ... RENAME TO` rewrites the constraint-name prefix:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.t_named;
+PURGE TABLE IF EXISTS public.t_named;
+CREATE TABLE public.t_named (
+  a BIGINT,
+  b BIGINT,
+  CONSTRAINT custom_pk PRIMARY KEY (a, b),
+  CONSTRAINT custom_uq UNIQUE (b)
+);
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name = 't_named'
+ORDER BY constraint_name;
+ALTER TABLE public.t_named RENAME TO t_named_v2;
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name = 't_named_v2'
+ORDER BY constraint_name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+NOTICE:  01000
+CREATE TABLE
+  constraint_name   | constraint_type
+--------------------+-----------------
+ t_named_a_b_pkey   | PRIMARY KEY
+ t_named_a_not_null | CHECK
+ t_named_b_key      | UNIQUE
+ t_named_b_not_null | CHECK
+(4 rows)
+
+ALTER TABLE
+    constraint_name    | constraint_type
+-----------------------+-----------------
+ t_named_v2_a_b_pkey   | PRIMARY KEY
+ t_named_v2_a_not_null | CHECK
+ t_named_v2_b_key      | UNIQUE
+ t_named_v2_b_not_null | CHECK
+(4 rows)
+```
+
+- The table declared `CONSTRAINT custom_pk PRIMARY KEY (a, b)` and `CONSTRAINT custom_uq UNIQUE (b)`, yet the system catalog shows the generated `t_named_a_b_pkey` and `t_named_b_key`.
+- After the rename, the prefix of all four constraint names changes from `t_named_` to `t_named_v2_`; constraint names are not stable identifiers — read the current values from `information_schema.table_constraints`.
+
+## 8. Changing constraints
+
+`ALTER TABLE` can change only a few things: adding a primary key or unique constraint returns `42804`, and `ALTER COLUMN ... SET NOT NULL` changes nullability; adding a named `CHECK` constraint returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.t_alt;
+PURGE TABLE IF EXISTS public.t_alt;
+CREATE TABLE public.t_alt (id BIGINT, code VARCHAR);
+-- ERROR: 42804
+ALTER TABLE public.t_alt ADD PRIMARY KEY (id);
+-- ERROR: 42804
+ALTER TABLE public.t_alt ADD CONSTRAINT t_alt_code_uq UNIQUE (code);
+ALTER TABLE public.t_alt ALTER COLUMN code SET NOT NULL;
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name = 't_alt'
+ORDER BY constraint_name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  42804
+ERROR:  42804
+ALTER TABLE
+   constraint_name   | constraint_type
+---------------------+-----------------
+ t_alt_code_not_null | CHECK
+(1 row)
+```
+
+- `ALTER TABLE ... ADD PRIMARY KEY (id)` and `ADD CONSTRAINT ... UNIQUE (code)` both return `42804` and create nothing; declare the constraints when creating the table and load the data afterwards.
+- `ALTER COLUMN code SET NOT NULL` succeeds and records a `CHECK` constraint row `t_alt_code_not_null`.
+
+Adding a named `CHECK` constraint returns `0A000`; `ALTER COLUMN ... DROP NOT NULL` succeeds and removes the matching `*_not_null` constraint row:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.t_alt2;
+PURGE TABLE IF EXISTS public.t_alt2;
+CREATE TABLE public.t_alt2 (id BIGINT, code VARCHAR NOT NULL, qty INTEGER DEFAULT 1);
+-- ERROR: 0A000
+ALTER TABLE public.t_alt2 ADD CONSTRAINT t_alt2_chk CHECK (qty > 0);
+ALTER TABLE public.t_alt2 ALTER COLUMN code DROP NOT NULL;
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_schema = 'public' AND table_name = 't_alt2'
+ORDER BY constraint_name;
+DROP TABLE public.t_alt2;
+PURGE TABLE IF EXISTS public.t_alt2;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  0A000
+ALTER TABLE
+ constraint_name | constraint_type
+-----------------+-----------------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `code VARCHAR NOT NULL` records `t_alt2_code_not_null` at creation; `ADD CONSTRAINT ... CHECK (qty > 0)` returns `0A000` and creates nothing.
+- `ALTER COLUMN code DROP NOT NULL` succeeds and the corresponding `CHECK` constraint row disappears, leaving an empty result.
+
+`ALTER COLUMN ... SET DEFAULT` returns `0A000`; defaults can only be declared in the `CREATE TABLE` column definition:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.t_alt3 (id BIGINT, code VARCHAR);
+-- ERROR: 0A000
+ALTER TABLE public.t_alt3 ALTER COLUMN code SET DEFAULT 'x';
+DROP TABLE public.t_alt3;
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  0A000
+DROP TABLE
+```
+
+- `ALTER TABLE ... ALTER COLUMN code SET DEFAULT 'x'` returns `0A000` and the column keeps no default; put the default in the `CREATE TABLE` column definition (see section 9).
+
+## 9. Default values
+
+`DEFAULT` applies only when the column is omitted: an `INSERT` that lists only `id` gets the default values, while an explicit `NULL` into a `NOT NULL` column that has a `DEFAULT` is still rejected with `58030`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.t_defaults;
+PURGE TABLE IF EXISTS public.t_defaults;
+CREATE TABLE public.t_defaults (
+  id BIGINT PRIMARY KEY,
+  state VARCHAR DEFAULT 'new',
+  qty INTEGER NOT NULL DEFAULT 1
+);
+INSERT INTO public.t_defaults (id) VALUES (1);
+-- ERROR: 58030
+INSERT INTO public.t_defaults VALUES (2, NULL, NULL);
+SELECT id, state, qty FROM public.t_defaults ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  58030
+ id | state | qty
+----+-------+-----
+  1 | new   |   1
+(1 row)
+```
+
+- `INSERT INTO public.t_defaults (id) VALUES (1)` leaves the omitted `state` at its default `new` and `qty` at its default `1`.
+- `INSERT INTO public.t_defaults VALUES (2, NULL, NULL)` explicitly writes `NULL` into `qty` (`NOT NULL DEFAULT 1`) and is rejected with `58030`, so the row is not written; `DEFAULT` does not replace an explicit `NULL`.
+
+## 10. Clean up the example objects
+
+Drop every table used on this page and confirm nothing is left in `public`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.t_named_v2;
+PURGE TABLE IF EXISTS public.t_named_v2;
+DROP TABLE IF EXISTS public.t_alt;
+PURGE TABLE IF EXISTS public.t_alt;
+DROP TABLE IF EXISTS public.t_defaults;
+PURGE TABLE IF EXISTS public.t_defaults;
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+- Drop the tables and then `PURGE TABLE`; an empty `SHOW TABLES FROM analytics.public` means the clean-up is complete. The `analytics` database is left for other tutorials; drop it with `DROP DATABASE` / `PURGE DATABASE` when needed.
+
+## 11. Error quick reference
+
+| Scenario | SQLSTATE | Meaning | Handling |
+| --- | --- | --- | --- |
+| Declaring a primary key or unique constraint | `01000` | `NOTICE`, the constraint is recorded but not enforced | Use `ON CONFLICT` or strict unique mode when uniqueness matters |
+| Writing `NULL` into a `NOT NULL` column | `58030` | Rejected by `INSERT` and `UPDATE`, the row is not written | Supply a value, add a default, or drop the write |
+| Missing `ON CONFLICT` in strict unique mode | `0A000` | Write rejected | Add `ON CONFLICT (key) DO ...` or turn `hyleon_strict_unique` off |
+| `ALTER TABLE ... ADD PRIMARY KEY` / `ADD CONSTRAINT ... UNIQUE` | `42804` | Adding constraints with `ALTER` is unsupported | Rebuild the table declaring the constraints, then load data |
+| `ALTER TABLE ... ADD CONSTRAINT ... CHECK` / `ALTER COLUMN ... SET DEFAULT` | `0A000` | Unsupported | Declare them in the table definition |
+| A `CHECK` constraint does not stop an invalid value | none | Check constraints are not evaluated | Validate in a query before writing or in the application |
+
+- `23502`, `23505` and `23514` are standard constraint codes, but the current write path does not return them in these examples: not-null violations report `58030`, and unique and check constraints do not intercept.
+- Error examples keep only the SQLSTATE; scripts branch on the SQLSTATE, not on message text.
+
+## 12. Checklist
+
+- Verify constraints in the system catalog: `information_schema.table_constraints`, `information_schema.columns` and `pg_attribute.attnotnull`.
+- Remember the default behaviour of the four constraint kinds: primary key overwrites, unique appends, not-null rejects (`58030`), check does not intercept.
+- When uniqueness matters, either write `ON CONFLICT (key) DO UPDATE/DO NOTHING` or enable `hyleon_strict_unique` so writes without conflict handling return `0A000`.
+- `ALTER TABLE` cannot add primary key, unique or check constraints; rebuild the table when needed.
+- Constraint names are generated from table and column names and the explicit `CONSTRAINT <name>` is not kept; renaming the table rewrites the prefix.
+- `DEFAULT` applies only to omitted columns; an explicit `NULL` is still rejected by `NOT NULL`.
+
+## 13. Limits
+
+- Primary key and unique constraints are recorded but not enforced; plain `INSERT` overwrites by primary key and appends on unique columns. Enforce uniqueness with `ON CONFLICT`, strict unique mode or the application.
+- `CHECK` constraints are not evaluated; `NOT NULL` is the only constraint the write path enforces, with SQLSTATE `58030` rather than the standard `23502`.
+- Strict unique mode only constrains `INSERT` on the current connection, does not check that the `ON CONFLICT` column equals the primary key, and does not serialise concurrent writers.
+- `ALTER TABLE` cannot add primary key or unique constraints (`42804`), check constraints or `SET DEFAULT` (`0A000`).
+- Writes into a read-only catalog return `25006`; run them on a writable catalog first.
+
+## 14. Related
+
+- [Creating tables, writing and querying](/en/tutorial/tables-and-queries/)
+- [Modifying data](/en/tutorial/updates/)
+- [Idempotent writes and merges](/en/tutorial/upsert-and-merge/)
+- [Constraints guide](/en/sql-language/guides/constraints/)
+- [Data modification guide](/en/sql-language/guides/data-modification/)
+- [INSERT](/en/sql-language/dml/insert/)
+- [UPDATE](/en/sql-language/dml/update/)
+- [Errors](/en/appendixes/errors/)

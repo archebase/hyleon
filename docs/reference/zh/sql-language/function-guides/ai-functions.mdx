@@ -1,0 +1,432 @@
+---
+title: AI 求值函数
+description: 用配置的模型做文本求值、结构化 JSON 求值、条件判断与图片输入，含模型服务凭据配置、提示词模板、实测输出、错误分支与限制。
+sidebar:
+  order: 18
+---
+
+## 本页范围
+
+本页讲 AI 求值函数的完整用法：怎么准备模型服务与凭据、七条 `ai_*` 函数各自做什么、提示词模板与图片输入怎么组织、批量调用时发生什么、哪些错误返回哪个 SQLSTATE，以及超时、并发与重试的设置。逐个函数的签名与示例见 [AI 函数](/sql-language/functions-and-operators/ai/)，函数按分类索引见[函数索引](/sql-language/functions-and-operators/function-index/)，部署配置的键名见[配置参考](/administration/configuration/)。本页示例用 `psql -X -P pager=off` 在配置了本地模型服务的实例上捕获并去掉行尾空格；模型返回的具体文本由所使用的模型决定，输出里的 `demo-model` 与文本只是录制时的值。
+
+## 1. 函数选择
+
+| 任务 | 函数 | 返回值 | 说明 |
+| --- | --- | --- | --- |
+| 对提示词求文本 | `ai_eval` | `VARCHAR` | 模板里的 `{0}`、`{1}` 依次代入后续参数 |
+| 按 JSON Schema 求结构化结果 | `ai_eval_json` | `JSON` | 第一参数是 Schema，第二参数是提示词模板 |
+| 判断条件是否成立 | `ai_pred` | `BOOLEAN` | 适合把自然语言判据变成表里的布尔列 |
+| 带图求文本 | `ai_eval_with_img` | `VARCHAR` | 图片为 JPEG、PNG 或 WebP 的 `BLOB`，或多张 `BLOB[]` |
+| 带图求结构化结果 | `ai_eval_json_with_img` | `JSON` | 在 `ai_eval_json` 的参数之后追加图片参数 |
+| 带图做条件判断 | `ai_pred_with_img` | `BOOLEAN` | 在 `ai_pred` 的参数之后追加图片参数 |
+| 重新加载模型与凭据配置 | `ai_refresh_config` | `BOOLEAN` | 固定返回 `true`；改配置后调用再复测 |
+
+- 文本类结果用 `ai_eval`，需要稳定的字段结构时用 `ai_eval_json`；判断类用 `ai_pred`，在 SQL 里直接当布尔表达式参与 `WHERE` 或聚合。
+- 带图变体与对应文本函数参数一致，只是最后多一个图片参数；图片可以是一张 `BLOB`，也可以是一次传多张的 `BLOB[]`。
+- 模型输出是外部结果，服务端只做结构校验（JSON 是否合法、布尔值能否解析），不判断内容对错；业务规则由调用方校验。
+
+## 2. 模型与凭据配置
+
+AI 函数调用部署配置的模型服务，配置分三层，按顺序解析：
+
+| 层 | 怎么设 | 说明 |
+| --- | --- | --- |
+| 部署配置 `[engine]` | `ai_secret`、`ai_model` 两个键 | 启动时写成 SQL 设置 `ai_secret`、`ai_model`；改部署配置并刷新 |
+| 会话设置 | `SET ai_secret`、`SET ai_model`、`SET ai_request_options` 等 | 只影响当前连接，持续到会话结束或 `RESET` |
+| 模型服务 secret | `CREATE SECRET ... (TYPE ai_provider, ...)` | 保存服务地址、密钥、默认模型与请求路径；`ai_secret` 写它的名字 |
+
+模型与地址的解析顺序是：
+
+1. 模型名先看 `ai_model`，为空时取 secret 的 `default_model`；两者都为空时调用报错。
+2. 服务地址取 secret 的 `base_url`，必须带 `http://` 或 `https://`；请求路径按 `api_type` 决定。
+3. 请求头里的 `Authorization: Bearer <api_key>` 取 secret 的 `api_key`；不传 `api_key` 时不带该请求头。
+4. `ai_request_options` 或 secret 的 `request_options` 是合并进请求体的 JSON 对象；两者都设时以 SQL 设置为准。
+
+`ai_provider` secret 的选项：
+
+| 选项 | 必填 | 说明 |
+| --- | --- | --- |
+| `api_type` | 是 | `openai` 表示 Responses 接口，请求发往 `<base_url>/responses`；`chat`、`openai_chat`、`chat_completions` 表示 chat/completions 接口，请求发往 `<base_url>/chat/completions` |
+| `base_url` | 是 | 模型服务地址，只接受 `http://` 或 `https://`；末尾多余斜杠会去掉 |
+| `api_key` | 否 | 作为 `Authorization: Bearer` 发送 |
+| `default_model` | 否 | `ai_model` 为空时使用的模型名 |
+| `chat_path` | 否 | 只用于 chat/completions 接口，以 `/` 开头，作为替换的请求路径（相对 `base_url` 的主机与端口）；不设时用 `<base_url>/chat/completions` |
+| `request_options` | 否 | 合并进请求体的 JSON 对象；`ai_request_options` 非空时被它覆盖 |
+
+创建并选用一个 chat/completions secret；后续示例都用它。示例在同一会话里先建 secret、再 `SET`，下面是这条会话的命令标签与第一句求值的输出：
+
+```sql
+CREATE OR REPLACE SECRET demo_ai (
+  TYPE ai_provider,
+  API_TYPE 'chat',
+  BASE_URL 'http://127.0.0.1:18080/v1',
+  DEFAULT_MODEL 'demo-model',
+  API_KEY 'demo-key'
+);
+SET ai_secret = 'demo_ai';
+SELECT ai_eval('hello');
+```
+
+```text
+CREATE SECRET
+SET
+  ai_eval('hello')
+--------------------
+ [demo-model] hello
+(1 row)
+```
+
+- 示例里的 `http://127.0.0.1:18080/v1` 是示例环境里的模型服务地址；换成实际部署的地址与密钥要在服务端配置，不要把密钥写进 SQL 文本、文档或日志。
+- `CREATE SECRET` 对同名 secret 会报"already exists"；重复执行示例时用 `CREATE OR REPLACE SECRET` 或先 `DROP SECRET`。
+- `api_type` 写 `openai` 的 Responses 接口变体见第 7 节；`api_type` 不是上述取值时调用报 `0A000`。
+- secret 的选项只在调用时校验：`base_url` 不是 HTTP 地址、`chat_path` 不以 `/` 开头等，都是首次调用时报 `22P02`，创建 secret 本身成功。
+
+## 3. 提示词模板与参数
+
+`ai_eval` 的第一参数是提示词模板，后续位置参数依次替换模板里的 `{0}`、`{1}`、`{2}`……占位符从 `0` 开始按位置编号：
+
+```sql
+SET ai_secret = 'demo_ai';
+SELECT ai_eval('Translate {0} into {1}: {2}', '小鸭', 'English', '你好');
+```
+
+```text
+ ai_eval('Translate {0} into {1}: {2}', '小鸭', 'English', '你好')
+-------------------------------------------------------------------
+ [demo-model] Translate 小鸭 into English: 你好
+(1 row)
+```
+
+- 参数个数必须与模板引用的占位符个数完全一致：多了、少了都报 `22P02`，提示词不会发出。
+- 只用 `{}` 或 `{name}` 这类占位符报 `22P02`，占位符只认按位置编号的 `{0}`、`{1}`……
+- 参数里的 NULL 让该行结果直接返回 NULL，该行不发起模型调用；模板文本里的 `NULL` 字面量不受影响。
+- 后续参数接受任意类型（`ANY`），非字符串值按文本代入模板；需要格式化的日期、小数先自己 `CAST` 成文本。
+- 多行输入用一段提示词模板加一个行级参数读取同一行数据的列，例如 `ai_eval('Review: {0}', label)`；不要把整列值拼进一个模板。
+- 模板只做字符串替换，不做转义，模型收到的就是替换后的文本；需要防提示词注入时在业务侧过滤或改用固定提示词。
+
+## 4. 结构化 JSON 求值
+
+`ai_eval_json` 的第一参数是 JSON Schema（文本或 JSON），第二参数是提示词模板，之后是模板参数。返回值是规范化后的 JSON：空白与转义由服务端重写，仍是一个 `JSON` 值：
+
+```sql
+SET ai_secret = 'demo_ai';
+SELECT id,
+       ai_eval_json('{"sentiment": "VARCHAR"}', 'Classify the sentiment of: {0}', label) AS sentiment
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id |        sentiment
+----+--------------------------
+  1 | {"sentiment":"positive"}
+  2 | {"sentiment":"positive"}
+  3 | {"sentiment":"positive"}
+(3 rows)
+```
+
+- Schema 要与期望的结果字段对应；模型返回的内容不是合法 JSON 时报 `22P02`，提示词不会重试。
+- 返回的 `JSON` 列在表格里按文本显示，字符串值带双引号；要取字段用 `->>`、要断言用 `::JSON` 比较。
+- Schema 为空字符串时不附加结构化格式要求，等价于要求模型返回任意 JSON；Schema 写错（不是合法 JSON）不会在调用前报错，而是由模型结果决定后续结果。
+- 结果字段缺失或多余不会被服务端按 Schema 拒绝；服务端只做 JSON 解析与规范化，字段校验由调用方用 `->>` 取值或 `CAST` 断言。
+
+## 5. 条件判断
+
+`ai_pred` 把提示词描述的条件交给模型判断，返回 `BOOLEAN`；用它把文字评论转成布尔列：
+
+```sql
+SET ai_secret = 'demo_ai';
+SELECT id,
+       ai_pred('The review is positive: {0}', label) AS positive
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | positive
+----+----------
+  1 | t
+  2 | f
+  3 | t
+(3 rows)
+```
+
+- 模型回答接受 JSON 布尔值、`yes`/`no` 文本，或含布尔字段 `answer` 的 JSON 对象；都给不出时抛 `22P02`。
+- 同一批次的多行（例如一张表里带 `ai_pred` 的投影）会合并成一次模型调用：服务端把每行渲染后的提示词打包成一个 batch 请求，要求模型按数组返回结果；batch 结果条数与输入行数不一致时整条语句报 `22P02`。
+- 结果作为普通布尔列参与 `WHERE`、`COUNT(*) FILTER (WHERE positive)` 等聚合；服务端不做缓存，同一行重复求值会重复调用模型。
+- 判断标准要看稳定结果时，把判据写成可判定的明确条件（数值阈值、关键词集合）；自然语言审美的判据变化会让同一输入得到不同结果。
+
+## 6. 图片输入
+
+带图函数在对应文本函数的参数之后追加一个图片参数，接受一张 `BLOB` 或 `BLOB[]`。图片类型按字节头识别，只支持 JPEG、PNG 与 WebP：
+
+```sql
+SET ai_secret = 'demo_ai';
+SELECT ai_eval_with_img('describe the image',
+  from_base64('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==')) AS description;
+```
+
+```text
+          description
+-------------------------------
+ [demo-model] 1 image received
+(1 row)
+```
+
+- 传入的 `BLOB` 不是 JPEG、PNG 或 WebP（按魔数判断）时报 `22P02`；`BLOB[]` 为空或含 NULL 同样报错。
+- 一张图片也可以来自表里的列，例如 `ai_eval_with_img('what is shown', frame)`；多张一次传时用列表，例如 `[img1, img2]`。
+- 单次调用允许的图片张数上限由 `ai_max_images_per_call` 决定，默认 64，范围 1 到 1024；超过上限报 `22P02`。
+- `ai_eval_json_with_img` 与 `ai_pred_with_img` 的参数顺序分别是：Schema（仅 json 变体）、提示词模板、模板参数、图片参数、可选的选项结构。
+- 图片字节走请求体，模型服务要能接收 base64 编码的图片；大图先按业务需要缩放，避免每次调用都传原始字节。
+
+## 7. 模型接口与请求路由
+
+`api_type` 决定请求打到哪个路径，以及从响应的哪里取结果：
+
+| `api_type` | 请求路径 | 响应取文本的位置 | 结果形状 |
+| --- | --- | --- | --- |
+| `openai`（默认） | `<base_url>/responses` | Responses 流式事件里 `response.output_text.done` 事件的 `text` | 文本 |
+| `chat` / `openai_chat` / `chat_completions` | `<base_url>/chat/completions`，或 secret 的 `chat_path` | `choices[0].message.content` | 文本 |
+| 其他取值 | 不发起请求 | — | 调用报 `0A000`：`ai_provider api_type '<值>' is not implemented` |
+
+- `chat_path` 以 `/` 开头时替换默认路径；它替换的是整个请求路径，不会接在 `base_url` 的路径之后：`base_url` 为 `http://host/v1`、`chat_path` 为 `/chat/completions` 时请求发往 `/chat/completions`。`base_url` 已经以 `/chat/completions` 结尾时不再追加，通常无需设置 `chat_path`。
+- 用 `openai` 的 Responses 接口时，请求体是 `{"model": ..., "stream": true, "input": [...]}`，服务端解析流式响应；上游返回的不是有效事件流时调用报 `22P02`（消息里有 `OpenAI Responses stream does not contain completed output text`）。
+- 请求超时、重试与并发见第 10 节；`ai_request_options` 合并进请求体顶层字段，用于覆盖请求构建器写入的字段（例如 `temperature`、`max_tokens`）。
+
+### 模型请求时序（实测）
+
+一次 `ai_eval` 调用从会话里读出 `ai_secret` 指向的 secret，按 `api_type` 组装请求发往模型服务，再把模型返回的文本或 JSON 交回结果集。下图是一个 `chat` 接口 secret 的调用时序：会话设置决定用哪个 secret、哪个模型，secret 决定地址、密钥与请求路径，模型服务只看到请求体里的提示词与图片：
+
+```text
+  psql 会话                        hyleon-server                        模型服务
+     │                              │                                  │
+     │ SELECT ai_eval('hello')      │                                  │
+     │──────────────────────────────▶│                                  │
+     │                              │ 读 ai_secret = 'demo_ai'         │
+     │                              │ 解析 secret：base_url、api_type  │
+     │                              │ 选 ai_model，空则取 default_model│
+     │                              │ POST /v1/chat/completions        │
+     │                              │ Authorization: Bearer <api_key>  │
+     │                              │──────────────────────────────────▶│
+     │                              │                                  │ 模型推理
+     │                              │ choices[0].message.content       │
+     │                              │◀──────────────────────────────────│
+     │ [demo-model] hello           │                                  │
+     │◀──────────────────────────────│                                  │
+     │                              │                                  │
+```
+
+- 同一会话里第一次调用会解析并缓存配置；改 `ai_secret`、`ai_model`、`ai_request_options` 或 secret 内容后缓存失效，下一次调用重新解析。
+- 配置解析在发起 HTTP 请求之前完成；`base_url`、`chat_path`、`api_type` 不合法时请求根本不会发出，直接报 `22P02` 或 `0A000`。
+- `ai_secret` 指向的 secret 不存在时按没有 secret 处理：`api_type` 取默认的 `openai`，模型名只能来自 `ai_model`，为空就报 `AI functions require a model`。
+- 一次批量调用在模型服务这一段只发一个请求，但请求体里带着这一批所有行的提示词；模型返回的数组按 `index` 对回各行。
+
+### 批量请求体
+
+`ai_pred` 与 `ai_eval` 在投影里遇到同一数据块的多行时，服务端把提示词拼成一个 JSON 载荷发给模型：
+
+```text
+{"items":[
+  {"index":0,"prompt":"Evaluate the following predicate. Return only a JSON object with exactly one boolean field named \"answer\", ...\n\nPredicate:\nThe review is positive: great product"},
+  {"index":1,"prompt":"... The review is positive: terrible product"}
+]}
+```
+
+- 模型要返回 `{"results":[{"index":0,"result":{"answer":true}},{"index":1,"result":{"answer":false}}]}` 这类结构；`results` 数组的条数必须等于输入行数。
+- 返回条数不符、`results` 不是数组、某一项的 `result` 不是合法 JSON 或布尔值时，整条语句报 `22P02`（如 `LLM batch response returned 0 results for 1 inputs`）。
+- 行参数为 NULL 的行不进入 `items`，结果直接为 NULL；系统提示词（选项结构）不同的行各自单独发请求。
+
+## 8. 错误分支（实测）
+
+AI 函数的配置与参数错误统一映射到两个 SQLSTATE：多数是 `22P02`，只有 `api_type` 不受支持是 `0A000`。错误块只记 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+-- 未配置模型服务
+-- ERROR: 22P02
+SELECT ai_eval('hello');
+-- 选项结构里出现 system 以外的字段
+-- ERROR: 22P02
+SELECT ai_eval('hello', {'temp': 0.2}::STRUCT(temp DOUBLE));
+-- 模板用了不支持的占位符写法
+-- ERROR: 22P02
+SELECT ai_eval('Translate {} to English', 'hello');
+-- 参数个数多于占位符
+-- ERROR: 22P02
+SELECT ai_eval('Translate {0} to English', 'hello', 'extra');
+-- 参数个数少于占位符
+-- ERROR: 22P02
+SELECT ai_eval('Translate {0} and {1}', 'hello');
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+| 现象（来自实测消息） | SQLSTATE | 原因与处理 |
+| --- | --- | --- |
+| `AI functions require a model; set ai_model or create an ai_provider secret with default_model` | `22P02` | `ai_model` 与 secret 的 `default_model` 都为空；补模型名 |
+| `ai_provider secret requires api_type` / `requires base_url` | `22P02` | secret 缺 `api_type` 或 `base_url`；补全后重建 secret |
+| `ai_provider base_url must be an http:// or https:// URL` | `22P02` | `base_url` 不是 HTTP 地址；改成 `http://` 或 `https://` |
+| `ai_provider secret chat_path '...' must start with '/'` | `22P02` | `chat_path` 写成相对路径；以 `/` 开头 |
+| `ai_provider api_type '...' is not implemented` | `0A000` | `api_type` 不是 `openai` 或 chat 系列；改用受支持的取值 |
+| `prompt template has an unsupported placeholder at offset N` | `22P02` | 模板里有 `{}` 或 `{name}`；改成 `{0}`、`{1}`… |
+| `prompt template has a placeholder at offset N whose argument index is too large` | `22P02` | 占位符编号溢出，模板最多引用 18446744073709551615 个参数；把编号改成实际参数的位置 |
+| `prompt template references argument {N}, got M arguments` / `prompt template names N argument(s)...` | `22P02` | 模板占位符与参数个数不一致；对齐两者 |
+| `unknown AI option 'x'; the options struct takes only 'system'` | `22P02` | 选项结构只接受 `system` 字段 |
+| `image argument must be a JPEG, PNG, or WebP BLOB; got unknown binary` | `22P02` | 图片字节不是受支持格式；换图或先解码 |
+| `image argument contains N images, but at most M are allowed` | `22P02` | 单次图片数超过 `ai_max_images_per_call`；减少张数或调大设置 |
+| `ai_request_options is not valid JSON` / `must be a JSON object` | `22P02` | 设置值不是合法 JSON 对象；改成对象文本或清空 |
+| `LLM response for ai_eval_json must be valid JSON` | `22P02` | 模型没返回合法 JSON；检查提示词或换模型 |
+| `LLM response for ai_pred must be a boolean...` | `22P02` | 模型没按布尔格式作答；检查提示词 |
+| `LLM batch response returned N results for M inputs` | `22P02` | 批量结果条数与输入不一致；重试或缩小批量 |
+| `AI provider request to ... exceeded ai_total_timeout_s=...` | `58030` | 多次尝试后仍超时；检查网络、模型服务与超时设置 |
+
+- 这些错误都让整条语句失败并回滚该请求；多行批量调用里有一行返回不合法，整条语句失败，不会只把那一行置空。
+- 错误消息是英文原文，文档与监控只看 SQLSTATE 与是否成功；排查时按上表的措辞找原因。
+- 超时与重试类的错误是 `58030`（IO 错误类）；`ai_total_timeout_s` 从第一次尝试算起，超时后不会再用剩余预算重试。
+- 把错误示例放进脚本时用 `\set VERBOSITY sqlstate`，输出只有 `ERROR:  <SQLSTATE>`，不依赖英文消息文本。
+
+## 9. 选项结构与系统提示词
+
+带选项变体在最后接受一个 `STRUCT(system VARCHAR)`：`system` 字段作为系统提示词发给模型，其他字段一律报 `22P02`。选项结构对 `ai_eval`、`ai_eval_json`、`ai_pred` 及带图变体都适用：
+
+```sql
+SET ai_secret = 'demo_ai';
+SELECT ai_eval('Translate {0} to English', '你好',
+               {'system': 'You are a translator'}::STRUCT(system VARCHAR)) AS reply;
+```
+
+```text
+                 reply
+----------------------------------------
+ [demo-model] Translate 你好 to English
+(1 row)
+```
+
+- 选项结构也可以由行里的列构造，例如 `{'system': CASE WHEN id = 1 THEN 'You are a reviewer' ELSE 'You are an editor' END}::STRUCT(system VARCHAR)`；批量调用时系统提示词不同的行会逐行发起调用，不再合并成一个 batch。
+- 选项结构为 NULL 时等价于不传，使用默认系统提示词；`system` 字段为 NULL 时同样按未设置处理。
+- 不传选项结构时没有任何系统提示词；要固定模型角色与语气时在 SQL 里写死。
+- `ai_pred` 的选项结构放在模板参数之后；带图函数放在图片参数之后。
+
+## 10. 超时、重试与并发
+
+每个 `ai_*` 调用都受下列设置控制，作用域都是 `global`，在会话里 `SET` 后对新会话也生效：
+
+| 设置 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- |
+| `ai_secret` | `openai` | 任意 secret 名 | 选用的 `ai_provider` secret 名 |
+| `ai_model` | 空 | 任意模型名 | 覆盖 secret 的 `default_model` |
+| `ai_connect_timeout_s` | 30 | 1–86400 | 单次 HTTP 连接超时（秒） |
+| `ai_http_timeout_s` | 600 | 1–86400 | 单次 HTTP 读写超时（秒） |
+| `ai_total_timeout_s` | 900 | 1–86400 | 整个调用（含所有重试与退避）的墙钟上限（秒） |
+| `ai_max_concurrency` | 0 | 0–1024 | 同一服务地址的并发调用上限；0 表示不限制 |
+| `ai_max_images_per_call` | 64 | 1–1024 | 单次调用接受的图片张数上限 |
+| `ai_retries` | 0 | 0–10 | 可重试失败后的重试次数 |
+| `ai_retry_backoff_ms` | 250 | 0–30000 | 首次重试的退避毫秒数；每次翻倍，封顶 30000 |
+| `ai_request_options` | 空 | JSON 对象文本 | 合并进请求体的额外字段 |
+
+当前会话的 AI 设置总览（`pg_settings` 查询，实测）：
+
+```sql
+SELECT name, setting, context, source
+FROM pg_settings
+WHERE name LIKE 'ai_%'
+ORDER BY name;
+```
+
+```text
+          name          | setting | context | source
+------------------------+---------+---------+---------
+ ai_connect_timeout_s   | 30      | default | default
+ ai_http_timeout_s      | 600     | default | default
+ ai_max_concurrency     | 0       | default | default
+ ai_max_images_per_call | 64      | default | default
+ ai_model               |         | default | default
+ ai_request_options     |         | default | default
+ ai_retries             | 0       | default | default
+ ai_retry_backoff_ms    | 250     | default | default
+ ai_secret              | openai  | default | default
+ ai_total_timeout_s     | 900     | default | default
+(10 rows)
+```
+
+- 可重试的状态是 HTTP `408`、`425`、`429`、`500`、`502`、`503`、`504` 与传输层失败（连接被拒、超时）；其余 4xx/5xx 与响应格式错误不重试，直接报 `22P02`。
+- 退避从 `ai_retry_backoff_ms` 起每次翻倍：250 → 500 → 1000 …… 最大 30000；下一次尝试的时刻超过 `ai_total_timeout_s` 时不再重试，直接报超时。
+- `ai_max_concurrency` 按服务地址全实例共享：同一 `base_url` 上的并发调用超过上限时排队等待，跨会话、跨连接都计入；多个模型服务各自独立计数。
+- 模型服务、凭据名或模型名改动后用 `ai_refresh_config` 重新解析配置；它固定返回 `true`，即使当前没有配置任何模型也不报错：
+
+```sql
+SELECT ai_refresh_config();
+```
+
+```text
+ ai_refresh_config()
+---------------------
+ t
+(1 row)
+```
+
+- 修改 `ai_secret`、`ai_model`、`ai_request_options` 等设置会让当前会话的已解析配置失效，下一次调用重新解析；改部署配置后刷新一次再测。
+- 设置的范围校验在 `SET` 时生效：`ai_max_images_per_call = 0`、`ai_retries = 11`、`ai_total_timeout_s = 0` 这类超界值直接报错，不会静默截断。
+- 一次批量调用只发起一次模型请求，但一次请求里渲染了多行提示词；提示词长度与行数成正比，批量前先按行数估算请求体大小。
+
+## 11. 批量调用与表驱动
+
+把 AI 函数写进查询的投影列表时，服务端对同一个数据块里的行做批处理：同一个提示词模板、同一个系统提示词的行合并成一次请求，模型返回按 `index` 对齐的数组。下面用三行评论分别求值，第二行文本为 NULL：
+
+```sql
+SET ai_secret = 'demo_ai';
+WITH reviews(id, txt) AS (
+  VALUES (1, 'great product'), (2, NULL), (3, 'terrible product')
+)
+SELECT id, ai_eval('Review: {0}', txt) AS reply
+FROM reviews
+ORDER BY id;
+```
+
+```text
+ id |                 reply
+----+---------------------------------------
+  1 | [demo-model] Review: great product
+  2 |
+  3 | [demo-model] Review: terrible product
+(3 rows)
+```
+
+- 参数为 NULL 的行不参与批量请求，结果直接是 NULL；上例第 2 行返回空值。
+- 模板参数与结果的对应关系靠模型按 `index` 回填；模型少回或回错行的结果让整条语句报 `22P02`，重试前先把行数减少。
+- 系统提示词（选项结构）不同的行不合并；要批量就把选项结构写成常量或省略。
+- 行数很多时模型请求可能很大：先 `LIMIT` 抽样确认提示词与结果，再放全量；模型输出有延迟，按行数乘以单次延迟估算语句耗时。
+
+## 12. 限制与注意事项
+
+- 模型输出不受服务端约束：`ai_eval` 返回什么文本就是什么文本；结果长度没有上限检查，长文本会直接进结果集。
+- 服务端不做重试以外的容错：模型返回非法 JSON 或不符合 Schema 时语句直接失败；需要容错时在调用方包一层 SQL 逻辑，或把结果落到临时表再校验后使用。
+- 调用是易失函数（volatile）：同一条语句里的同一行可能对同一提示词调用多次（例如出现在 `SELECT` 与 `ORDER BY` 两处），改写查询避免重复求值。
+- 提示词与图片会完整发往模型服务；不要在提示词里放密钥、个人数据等不应离开部署的内容。
+- 结果顺序与并发：批量结果按输入行对齐，与模型返回顺序无关；多行结果需要稳定顺序时写 `ORDER BY`。
+- 调用成本与延迟随模型而定；给每条语句设好 `ai_total_timeout_s` 与 `ai_retries`，批任务记录调用行数与失败 SQLSTATE。
+- `ai_refresh_config` 只让当前实例的配置缓存失效，改了模型名、凭据或部署配置后调用一次再复测；不要把它当作健康检查。
+
+## 13. 检查清单
+
+- 部署的 `[engine].ai_secret`、`ai_model` 与 secret 里的 `api_type`、`base_url`、`default_model` 已核对。
+- 提示词里的 `{0}`、`{1}` 与参数个数、顺序一致；没有 `{}`、`{name}` 这类占位符。
+- 模型名或服务地址改动后调用了 `ai_refresh_config` 再复测。
+- 结构化输出用 `ai_eval_json` 并校验返回字段；判断类用 `ai_pred` 并核对布尔语义。
+- 图片输入是 JPEG、PNG 或 WebP 的字节，张数不超过 `ai_max_images_per_call`。
+- 按行调用时估算批量大小与耗时；会话设置 `ai_total_timeout_s`、`ai_retries`、`ai_max_concurrency` 按业务目标调整。
+- 错误处理只看 SQLSTATE，不依赖英文消息文本；不可重试的 `22P02` 直接换输入或换模型。
+
+## 相关
+
+- [AI 函数](/sql-language/functions-and-operators/ai/)
+- [深度、立体与感知几何函数](/sql-language/function-guides/domain-functions-geometry/)
+- [配置参考](/administration/configuration/)
+- [配置索引](/appendixes/config-index/)
+- [函数指南](/sql-language/function-guides/)

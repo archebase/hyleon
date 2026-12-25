@@ -1,0 +1,564 @@
+---
+title: "Restore drill: backup checks and whole-database reload"
+description: "Quick start: run a repeatable restore drill on an isolated instance, check the export directory item by item, reload it into an empty catalog, reconcile rows and indexes, walk the object-state drill and its error branches, with measured psql output."
+sidebar:
+  order: 59
+---
+
+## Scope
+
+After [Backup and restore](/en/tutorial/backup-restore/) and [Space and reclaim operations](/en/tutorial/admin-space-and-maintenance/), use this page to turn "can the backup be restored?" into a drill you can follow step by step, with output for each step: prepare a minimal set of objects, record the baseline, take a logical export, inspect the export directory, reload it into an empty catalog, reconcile item by item, walk the `DROP`/`RESTORE` object-state drill, then cover the error branches and clean up. Backup scope and recovery semantics are in the [Backup and restore guide](/en/administration/backup-and-restore/), statement parameters in [RESTORE](/en/sql-language/ddl/restore/), and the formats and options for moving data in the [Import and export guide](/en/sql-language/guides/import-and-export/).
+
+The drill only touches the two catalogs `analytics` and `analytics_reload` and the example files created here under `/tmp/hyleon-example/`; every step can be rerun top to bottom on the same instance — the preparation block in section 1 clears the same-named catalogs first, and the SQL blocks below run in order, each with its output in the immediately following `text` block. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; error blocks start with `\set VERBOSITY sqlstate`, mark expected errors with `-- ERROR: <SQLSTATE>` in the SQL, and keep only the SQLSTATE in the output. `MetricsJSON`, `size_bytes` and `dataset_version_*` vary by instance, data and runs; the prose explains the fields and comparisons stay inside one drill rather than across environments.
+
+## 1. Prepare the database and example objects
+
+Switch back to the default catalog `hyleon`, clear any leftover `analytics_reload` and `analytics`, then create `analytics`, create `public.events`, insert four rows, build the `events_idx` index and query the rows. This block can run repeatedly; every later section starts from this state:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_reload;
+PURGE DATABASE IF EXISTS analytics_reload;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES
+  (1, 'login',  10.50),
+  (2, 'logout', 20.25),
+  (3, 'login',  35.00),
+  (4, 'logout', 12.75);
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+SELECT id, kind, amount FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |  20.25
+  3 | login  |  35.00
+  4 | logout |  12.75
+(4 rows)
+```
+
+- `DROP DATABASE` only sets a tombstone; `PURGE DATABASE` removes the metadata store rows and the directory. Run `DROP` then `PURGE`, and `IF EXISTS` makes the preparation block safe to rerun. `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` return real server result sets (an ` ok` column, `----` separator and `(0 rows)`), recorded as measured.
+- `CREATE TABLE`, `INSERT 0 4` and `CREATE INDEX` return command tags or result tables. `CREATE INDEX` returns `Mode`, `Target` and `MetricsJSON`; `rows_indexed` is 4, while the version, byte count and segment counts inside `MetricsJSON` vary by instance and run.
+- Example objects live under `/tmp/hyleon-example/analytics`; `events` has four rows with an `amount` total of 78.50, the baseline numbers every later section reconciles against.
+
+## 2. Record the baseline
+
+Before the drill, record three baselines: rows and total, object states, and the index. After restoring, compare each one against these numbers instead of just checking that a query runs without error:
+
+```sql
+USE analytics;
+SELECT count(*) AS row_count,
+       count(*) FILTER (WHERE kind = 'login') AS login_rows,
+       sum(amount) AS amount_total
+FROM public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ row_count | login_rows | amount_total
+-----------+------------+--------------
+         4 |          2 |        78.50
+(1 row)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+```
+
+- `row_count` is 4, `login_rows` is 2 and `amount_total` is 78.50: the three numbers are the fingerprint of this data version. `amount` is `DECIMAL(10,2)`, so the total prints with two decimals.
+- All three rows in `pg_relations` — `database`, `schema`, `table` — are `live`; the visible `state` values are `live` and `dropped`, and the row disappears after `PURGE`.
+- Record the catalog name, object names, row counts and total in the baseline; after a restore or reload run the same queries and require every item to match before calling the drill passed.
+
+## 3. Logical export
+
+Use `EXPORT DATABASE` to write the structure and data of `analytics` to the server-side directory `/tmp/hyleon-example/backup`. The command writes a server path only — no data travels through the client — and returns a single-row `Success` result set. Query the row count afterwards; that number is the target the reload must match:
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/backup';
+SELECT count(*) AS exported_rows FROM public.events;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ exported_rows
+---------------
+             4
+(1 row)
+```
+
+- `EXPORT DATABASE` outputs a single-row `Success` result set (`Success` column, separator and `(0 rows)`), returned by the server just like the `ok` result set from `CREATE DATABASE`; record it as measured.
+- `exported_rows` is 4, matching `row_count` from section 2. The export directory must exist and be writable on the server; the server resolves the path and the client never sees the directory.
+- `schema.sql` in the export directory only holds `CREATE SCHEMA IF NOT EXISTS public;` and `CREATE TABLE public.events(...)`; index definitions are not exported. `IMPORT DATABASE` only builds objects from `schema.sql` and does not rebuild indexes, so recreate the index on the reloaded catalog separately (section 5).
+
+## 4. Inspect the export directory
+
+Before reloading, inspect the export directory: the file list, the contents of `schema.sql` and `load.sql`, the CSV line count and column order. These steps run on the server host and, together with the SQL, make up the "backup is readable" evidence:
+
+```bash
+ls /tmp/hyleon-example/backup
+```
+
+```text
+load.sql
+public_events.csv
+schema.sql
+```
+
+```bash
+cat /tmp/hyleon-example/backup/schema.sql
+```
+
+```text
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE TABLE public.events(id BIGINT, kind VARCHAR, amount DECIMAL(10,2));
+```
+
+```bash
+cat /tmp/hyleon-example/backup/load.sql
+```
+
+```text
+COPY public.events FROM '/tmp/hyleon-example/backup/public_events.csv' (FORMAT 'csv', allow_quoted_nulls false, quote '"', delimiter ',', header 1);
+```
+
+```bash
+wc -l /tmp/hyleon-example/backup/public_events.csv
+```
+
+```text
+5 /tmp/hyleon-example/backup/public_events.csv
+```
+
+- The export directory always holds three files: `schema.sql` for object definitions, `load.sql` for the `COPY` statement that reads the CSV, and `public_events.csv` for table data. The file name is built as `<schema>_<table>.csv`.
+- The column order and types in `schema.sql` match the table definition: `id BIGINT`, `kind VARCHAR`, `amount DECIMAL(10,2)`. `CREATE SCHEMA IF NOT EXISTS public` does not fail with `42P06` when the target catalog already has `public`.
+- `wc -l` reports 5 — one header line plus four data rows, consistent with `exported_rows`. `load.sql` writes the server path, so the directory must stay where it is at reload time; if you move the directory, update `load.sql` or pass the path with `COPY ... FROM` by hand.
+
+You can also look at the CSV directly to confirm column order and delimiter:
+
+```bash
+cat /tmp/hyleon-example/backup/public_events.csv
+```
+
+```text
+id,kind,amount
+1,login,10.50
+2,logout,20.25
+3,login,35.00
+4,logout,12.75
+```
+
+- The header is `id,kind,amount`, in the same order as `schema.sql`; `DECIMAL(10,2)` is written as `10.50` and read back per the column type without losing precision.
+- The CSV has no quotes because none of the four values contains a comma, quote or newline; values that do are quoted on export and read back with `quote '"'` from `load.sql`.
+- `EXPORT DATABASE` exports at whole-database granularity; when you only need some tables, export a query result with `COPY (SELECT ...) TO`; see [Export query results](/en/tutorial/copy-export/).
+
+## 5. Reload into an empty catalog and reconcile
+
+The reload target is an empty catalog. Clear the old `analytics_reload` and recreate it, then run `IMPORT DATABASE` on the export directory: it builds objects from `schema.sql`, reads data from `load.sql` and returns a single-row `Success` result set. Then list the tables, query the data rows and check indexes, once with an unqualified table name and once with the three-part name scoped to `analytics_reload`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_reload;
+PURGE DATABASE IF EXISTS analytics_reload;
+CREATE DATABASE analytics_reload LOCATION '/tmp/hyleon-example/analytics-reload';
+USE analytics_reload;
+IMPORT DATABASE '/tmp/hyleon-example/backup';
+SHOW TABLES;
+SELECT id, kind, amount FROM public.events ORDER BY id;
+SHOW INDEXES FROM public.events;
+SHOW INDEXES FROM analytics_reload.public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Success
+---------
+(0 rows)
+
+  name  | state |                     location
+--------+-------+--------------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics-reload/events.lance
+(1 row)
+
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |  20.25
+  3 | login  |  35.00
+  4 | logout |  12.75
+(4 rows)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            4 |       1335 | {}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+```
+
+- Reloaded rows match the source row for row: `id`, `kind` and `amount` are identical across the four rows; `location` points into the new database at `/tmp/hyleon-example/analytics-reload/events.lance`, independent of the source directory.
+- The `events_idx` returned by `SHOW INDEXES FROM public.events` is not the reloaded catalog's index: `SHOW INDEXES` with a one-part or two-part table name matches across catalogs by table name and schema name, and with the two-part `public.events` there is a same-named table in both `analytics` and `analytics_reload`, so the row listed is the source catalog `analytics`'s index (`rows_indexed` 4, `size_bytes` 1335).
+- Only the explicit three-part `SHOW INDEXES FROM analytics_reload.public.events` scopes to the reloaded catalog, and it returns 0 rows: **`IMPORT DATABASE` does not rebuild indexes**. Create the index separately from its exported definition, as the next section shows.
+- `SHOW TABLES` lists only one row, `events`, confirming the import built objects from `schema.sql`; the `public` schema is supplied by `CREATE SCHEMA IF NOT EXISTS public`.
+
+#### 5.1 Rebuilding the index after the reload
+
+Neither `schema.sql` nor the CSV files carry an index definition; to restore an index after a reload, recreate it from the definition used to build it. Index names are unique within the instance, so creating `events_idx` on `analytics_reload` while the source catalog `analytics` still holds the name returns `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_reload;
+-- ERROR: 42P07
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+A different index name works; check the reloaded catalog's index with the three-part name, where `rows_indexed` is 4 and covers the four reloaded rows:
+
+```sql
+USE analytics_reload;
+CREATE INDEX events_import_idx ON public.events USING BTREE (id);
+SHOW INDEXES FROM analytics_reload.public.events;
+```
+
+```text
+SET
+  Mode  |                      Target                      |                                                                                                                   MetricsJSON
+--------+--------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics-reload/events.lance | {"mode":"create","index_name":"events_import_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+    index_name     | index_type | columns | rows_indexed | size_bytes | details
+-------------------+------------+---------+--------------+------------+---------
+ events_import_idx | BTREE      | id      |            4 |       1335 | {}
+(1 row)
+```
+
+- Two ways out of the name collision: drop the source catalog's index first and reuse the name on the reloaded catalog, or pick another index name (as here with `events_import_idx`); `index_name` and `catalog_name` in `pg_catalog.hyleon_index` tell you which catalog an index belongs to.
+- After rebuilding the index, run `OPTIMIZE` or `CREATE INDEX ... WITH (mode = 'append')` as needed to synchronise coverage, and check `covered_fragments` and `uncovered_fragments` in `pg_catalog.hyleon_index`.
+- For the export directory layout, format options and further error branches see [Whole-database logical export and reload (EXPORT / IMPORT DATABASE) measured](/en/sql-language/guides/export-import-database/).
+
+Now reconcile against the section 2 baseline item by item: row count, grouped counts, total and object states:
+
+```sql
+USE analytics_reload;
+SELECT count(*) AS row_count,
+       count(*) FILTER (WHERE kind = 'login') AS login_rows,
+       sum(amount) AS amount_total
+FROM public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics_reload'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ row_count | login_rows | amount_total
+-----------+------------+--------------
+         4 |          2 |        78.50
+(1 row)
+
+ object_type |   object_name    | state
+-------------+------------------+-------
+ database    | analytics_reload | live
+ schema      | public           | live
+ table       | events           | live
+(3 rows)
+```
+
+- `row_count` 4, `login_rows` 2 and `amount_total` 78.50 are identical to the source baseline in section 2; the `database`, `schema` and `table` rows of `analytics_reload` in `pg_relations` are all `live`.
+- Reconcile in order: check object states are `live` first, then rows and total, then indexes and space. Stop and investigate on any mismatch instead of patching data into the target.
+- `analytics_reload` is a separate catalog at `/tmp/hyleon-example/analytics-reload`; once the drill is verified, clean it up in section 8 rather than leaving it on the instance.
+
+## 6. Object-state drill: DROP and RESTORE
+
+Beyond checking the backup, walk "what if an object is gone" once: after a logical delete (`DROP`) the object state becomes `dropped` and the data is still there, but a lookup by name fails with `42P01`; `RESTORE` puts it back to `live` with its data and index intact. Do this on the source catalog `analytics`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+DROP TABLE
+ object_type | object_name |  state
+-------------+-------------+---------
+ table       | events      | dropped
+(1 row)
+```
+
+While `events` is `dropped`, querying it by name returns `42P01`, indistinguishable from an object that never existed — check `state` in `pg_relations` to tell "dropped" from "never existed":
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM public.events;
+```
+
+```text
+ERROR:  42P01
+```
+
+Restore it, then check the state and row count:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+RESTORE TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT count(*) FROM public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ table       | events      | live
+(1 row)
+
+ count_star()
+--------------
+            4
+(1 row)
+```
+
+- `DROP TABLE` is a logical delete: the state becomes `dropped` and data plus index remain; `RESTORE TABLE` returns a single-row `ok` result set and the state returns to `live`, with `count(*)` still 4.
+- `RESTORE` only brings back a `DROP`ped object record; it is not a backup restore. When data is wrongly deleted or overwritten, only backups help; `PURGE` removes both record and data and has no inverse.
+- In the drill record, note all three states — before delete, after delete and after restore. State transitions must run in autocommit mode; inside an explicit transaction they return `0A000`.
+
+## 7. Error branches
+
+Four common failure classes in a restore drill: restoring an object that already exists, an object that does not exist, `PURGE` on a live object, and importing a directory that does not exist. Use `\set VERBOSITY sqlstate` to keep SQLSTATE only:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 42P07
+RESTORE TABLE analytics.public.events;
+-- ERROR: 42P01
+RESTORE TABLE analytics.public.no_such_table;
+-- ERROR: 42P01
+PURGE TABLE analytics.public.no_such_table;
+-- ERROR: 42P01
+PURGE TABLE analytics.public.events;
+-- ERROR: 58P01
+IMPORT DATABASE '/tmp/hyleon-example/no-such-dir';
+```
+
+```text
+ERROR:  42P07
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  58P01
+```
+
+- `RESTORE TABLE analytics.public.events` returns `42P07`: `events` is `live` at this point and `RESTORE` never replaces a live object; the target must be `dropped`.
+- `RESTORE` and `PURGE` both return `42P01` for a table that does not exist; `PURGE` on a live table also returns `42P01` — `PURGE` only deletes the record a `DROP` left behind, so `DROP` first and then `PURGE`.
+- `IMPORT DATABASE` on a missing directory returns `58P01`: the directory must be generated by `EXPORT DATABASE`, exist and be readable on the server.
+- When you need the message text, check the raw error on the verification instance; this page fixes only the SQLSTATE and the trigger condition. See [Errors](/en/appendixes/errors/) for the full SQLSTATE reference.
+
+Back on the target catalog, look at two import-related errors: importing an empty catalog succeeds, importing again over an existing table returns `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_reload;
+-- ERROR: 42P07
+IMPORT DATABASE '/tmp/hyleon-example/backup';
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+- `analytics_reload` already imported `events`, so a second `IMPORT DATABASE` fails at `CREATE TABLE` on the same-name table with `42P07`, leaving the existing table and data untouched.
+- To re-import, use a fresh empty catalog, or build objects from `schema.sql` and reload only with `COPY ... FROM` over the CSV; do not drop the target table and import in place — a mid-way failure leaves half the objects behind.
+- Creating a second catalog with the same storage location as an existing catalog is also rejected (`42P01`): `location` must not overlap, and the two example catalogs point at their own directories.
+
+## 8. Clean up the example objects
+
+After the drill, delete both catalogs created on this page and confirm nothing is left: `DROP` then `PURGE`, and `SHOW DATABASES` shows only the three deployment catalogs:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE analytics_reload;
+PURGE DATABASE analytics_reload;
+DROP TABLE analytics.public.events;
+PURGE TABLE analytics.public.events;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY 1;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+SHOW DATABASES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ object_name | state
+-------------+-------
+ analytics   | live
+ public      | live
+(2 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name   | state |          location
+----------+-------+----------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system   | live  |
+(3 rows)
+```
+
+- Clean `analytics_reload` first, then `analytics`: `DROP` only sets a tombstone and `PURGE` actually removes rows and directories; after both are cleared, `SHOW DATABASES` shows only the deployment catalogs `hyleon`, `hyleon_ro` and `system`.
+- Check `pg_relations` once more: `analytics` has only the `database` and `schema` rows left, confirming the table is cleared.
+- Only delete the catalogs and objects created on this page; leave deployment catalogs `hyleon`, `hyleon_ro` and `system` alone. The export directory `/tmp/hyleon-example/backup` and `/tmp/hyleon-example/analytics*` are server example files — keep or remove them per deployment convention; they do not affect catalog state.
+
+## 9. Checklist
+
+- Baseline recorded: catalog name, object names, states, row count, grouped counts and total in the source.
+- Export directory exists and is readable: `schema.sql`, `load.sql` and `<schema>_<table>.csv` are all present; CSV lines = header + data rows.
+- Column order and types in the export match the table definition; `DECIMAL` values are written with two decimals.
+- Reload target is an empty catalog whose location does not overlap the source; `IMPORT DATABASE` returns a single-row `Success`.
+- Post-reload reconciliation: all object states `live`, row count and total equal to baseline, `SHOW INDEXES FROM analytics_reload.public.events` returns 0 rows until the index is recreated; the three-part name scopes to the reloaded catalog, while the one- or two-part name matches across catalogs.
+- Object-state drill covers `DROP` → state `dropped` → query fails `42P01` → `RESTORE` → state `live` → row count unchanged.
+- Error branches cover `42P07` (existing object), `42P01` (missing object, `PURGE` on a live table) and `58P01` (missing directory).
+- Clean up after the drill: `SHOW DATABASES` and `pg_relations` show no leftovers; record date, participants and outcome.
+
+## 10. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Why doesn't the reloaded row count match | The target catalog was not cleared, or the CSV column order in `load.sql` differs from `schema.sql` |
+| Why does `IMPORT DATABASE` fail with `42P07` | The target already has a same-named schema or table; use a fresh catalog, or build objects from `schema.sql` and load only with `COPY ... FROM` |
+| Why does `RESTORE` fail with `42P07` | The target object is `live` and needs no restore; restore only applies to `dropped` objects |
+| Why does `PURGE TABLE` fail with `42P01` | The table is still `live`; run `DROP TABLE` first, then `PURGE TABLE` |
+| Why is there no index in the export | Logical export holds only `schema.sql` and CSV; `IMPORT DATABASE` does not rebuild indexes, so recreate them with `CREATE INDEX` from the definition after the reload (section 5.1) and check with a three-part `SHOW INDEXES` |
+| After the reload `SHOW INDEXES FROM public.events` shows `events_idx`; does that mean the index was restored? | No: a one- or two-part name matches across catalogs and returns the source catalog `analytics`'s index. Check the reloaded catalog with `SHOW INDEXES FROM analytics_reload.public.events` |
+| Why can't the reload catalog reuse the location | One `location` belongs to exactly one catalog; reusing it returns `42P01` |
+| Why does querying a `dropped` table fail with `42P01` | After a logical delete the name no longer resolves; check `pg_relations.state` and restore with `RESTORE` |
+| Should the drill run in production | No; run it on an isolated instance or verification environment and record objects, state changes, duration and operator |
+
+## 11. Limits
+
+- `EXPORT DATABASE` and `IMPORT DATABASE` work at whole-database granularity and restore only from `schema.sql` plus `load.sql`; for per-table or filtered exports use `COPY ... TO`, see [Export query results](/en/tutorial/copy-export/) and [Import and export](/en/tutorial/import-and-export/).
+- A logical export covers table definitions and data: neither `schema.sql` nor the CSV holds index definitions, and `IMPORT DATABASE` does not rebuild indexes either (the reloaded catalog shows 0 index rows in section 5), so recreate the index with `CREATE INDEX` from the definition after the reload (section 5.1); a manual CSV reload needs indexes recreated separately too. Deployment configuration, extension repository definitions, `CREATE FUNCTION` declarations and secrets are also outside the export and recorded and restored separately.
+- `RESTORE` only recovers objects a `DROP` left behind; after `PURGE` you can only rebuild from backup metadata store records and dataset prefixes.
+- Reload reads CSV per column type without validating values; if a column type changed or the CSV was edited by hand, `COPY` fails or reads per the new type — rerun the reconciliation queries after any reload.
+- `MetricsJSON`, `size_bytes` and `dataset_version_*` change on every run; compare only before/after within one drill.
+
+## 12. Related
+
+- [Backup and restore](/en/tutorial/backup-restore/)
+- [Backup and restore guide](/en/administration/backup-and-restore/)
+- [Import and export](/en/tutorial/import-and-export/)
+- [Export query results](/en/tutorial/copy-export/)
+- [Storage and lifecycle](/en/tutorial/lifecycle/)
+- [RESTORE](/en/sql-language/ddl/restore/), [PURGE](/en/sql-language/ddl/purge/)
+- [EXPORT](/en/sql-language/other-statements/export/), [IMPORT](/en/sql-language/other-statements/import/)
+- [Errors](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

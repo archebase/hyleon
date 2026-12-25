@@ -1,0 +1,686 @@
+---
+title: "VARIANT semi-structured type, measured"
+description: "Reading a VARIANT value and its type labels, measured: variant_typeof and variant_type labels, how a VARIANT column shows up in DESCRIBE and the system catalog, variant_extract / variant_extract_string / variant_exists / variant_keys / variant_array_length, variant_normalize, variant_contains, comparison, ordering and grouping, casting to VARCHAR / JSON / scalars, the variant_group_object / variant_group_array / variant_comparator aggregates, the Parquet round trip, and error branches (SQLSTATE 22P02 / 42883 / 58030)."
+sidebar:
+  order: 69
+---
+
+## Scope of This Page
+
+`VARIANT` is Hyleon's semi-structured value type: one column can hold numbers, text, booleans, arrays and objects, and you read it with the `variant_*` functions by path or by type, with no fixed structure up front. For JSON column types and conversions see [JSON, lists, structs and maps complete guide](/en/sql-language/guides/json-lists-and-structs/) and [Compound types and date/time complete guide](/en/sql-language/guides/compound-types-and-datetime/); for per-function signatures and examples see [JSON functions](/en/sql-language/functions-and-operators/json/); for the type overview see [Data types](/en/sql-language/data-types/).
+
+This page follows the order "where the value comes from → how it is stored → how it is read → how it is compared → how it is cast → how it is aggregated → how it is written out" and measures `VARIANT`: the type labels `variant_typeof` and `variant_type` return, how a `VARIANT` column shows up in `DESCRIBE` and the system catalog, reading through `variant_extract` / `variant_extract_string` / `variant_exists` / `variant_keys` / `variant_array_length`, `variant_normalize`, `variant_contains`, equality, ordering and grouping, casting between `VARIANT` and `VARCHAR`, `JSON` and scalar types, the aggregates `variant_group_object` / `variant_group_array` and the `variant_comparator` sort key, the Parquet round trip, and error branches.
+
+Examples run in the `public` schema of the `analytics` database, and output is captured with `psql -X -P pager=off` and stripped of trailing whitespace; error examples start with `\set VERBOSITY sqlstate` so only `ERROR:  <SQLSTATE>` remains. Every example starts with `USE analytics;` and the page can be run in order. The hex string `variant_comparator` returns and the bytes of the Parquet variant encoding are encoding details; the text only explains what the fields mean.
+
+## 1. Preparing the Example Table
+
+Create the `analytics` database and a two-column table `variants` in `public`: `id` is BIGINT and `doc` is `VARIANT`. The five rows cover two objects with different key sets, an array, JSON `null` and SQL `NULL`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.variants;
+PURGE TABLE IF EXISTS public.variants;
+CREATE TABLE public.variants (id BIGINT, doc VARIANT);
+INSERT INTO public.variants VALUES
+  (1, '{"kind":"click","n":3}'::JSON::VARIANT),
+  (2, '{"kind":"view","n":1,"tags":["a","b"]}'::JSON::VARIANT),
+  (3, '[10,20]'::JSON::VARIANT),
+  (4, 'null'::JSON::VARIANT),
+  (5, NULL);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `CREATE DATABASE` and `PURGE TABLE` return a one-row `ok` result set; `CREATE TABLE` and `DROP TABLE` return command tags; `INSERT ... VALUES` returns a `Count` result set followed by `INSERT 0 5`. These are what the server really returns.
+- Objects in `doc` are cast from JSON text: `'{"kind":"click","n":3}'::JSON::VARIANT` is an object, `'null'::JSON::VARIANT` is a variant null (`VARIANT_NULL`), while SQL `NULL` is the column's missing value; both display as empty.
+
+## 2. Type Labels: variant_typeof and variant_type
+
+`variant_typeof` returns the full type label of a value: scalars use the type name (`UINT64`, `BOOL_TRUE`, `VARCHAR`, `INT32`), compounds carry their sub-type (`ARRAY(2)`, `OBJECT(a)`). First the labels of three JSON scalars:
+
+```sql
+USE analytics;
+SELECT variant_typeof('1'::JSON::VARIANT) AS t_num, variant_typeof('true'::JSON::VARIANT) AS t_bool, variant_typeof('"x"'::JSON::VARIANT) AS t_str;
+```
+
+```text
+SET
+ t_num  |  t_bool   |  t_str
+--------+-----------+---------
+ UINT64 | BOOL_TRUE | VARCHAR
+(1 row)
+```
+
+Both `null` and SQL `NULL` give `VARIANT_NULL`, but they mean different things: the first is a JSON null inside the value, the second is a missing column value:
+
+```sql
+USE analytics;
+SELECT variant_typeof('null'::JSON::VARIANT) AS t_null, variant_typeof(NULL::VARIANT) AS t_null_col;
+```
+
+```text
+SET
+    t_null    |  t_null_col
+--------------+--------------
+ VARIANT_NULL | VARIANT_NULL
+(1 row)
+```
+
+Array labels carry the element count and object labels carry the key sequence:
+
+```sql
+USE analytics;
+SELECT variant_typeof('[1,2]'::JSON::VARIANT) AS t_arr, variant_typeof('{"a":1}'::JSON::VARIANT) AS t_obj;
+```
+
+```text
+SET
+  t_arr   |   t_obj
+----------+-----------
+ ARRAY(2) | OBJECT(a)
+(1 row)
+```
+
+How the value is cast decides its label: a text literal cast straight to `VARIANT` stays `VARCHAR`, an integer becomes `INT32`, an integer list becomes `ARRAY(2)`:
+
+```sql
+USE analytics;
+SELECT variant_typeof('1'::VARIANT) AS t_text, variant_typeof(1::VARIANT) AS t_int, variant_typeof([1,2]::INT[]::VARIANT) AS t_list;
+```
+
+```text
+SET
+ t_text  | t_int |  t_list
+---------+-------+----------
+ VARCHAR | INT32 | ARRAY(2)
+(1 row)
+```
+
+`variant_type` gives only the major type (`OBJECT`, `ARRAY`) and an empty string for `NULL`; use `variant_typeof` when you need key names or element counts:
+
+```sql
+USE analytics;
+SELECT variant_type('{"kind":"click","n":3}'::JSON::VARIANT) AS obj, variant_type('[1,2]'::JSON::VARIANT) AS arr, variant_type(NULL::VARIANT) AS empty;
+```
+
+```text
+SET
+  obj   |  arr  | empty
+--------+-------+-------
+ OBJECT | ARRAY |
+(1 row)
+```
+
+The five rows read back in order: object rows report their keys, the array row its element count, and both `VARIANT_NULL` and SQL `NULL` report `VARIANT_NULL`:
+
+```sql
+USE analytics;
+SELECT id, doc, variant_typeof(doc) AS t FROM public.variants ORDER BY id;
+```
+
+```text
+SET
+ id |                  doc                   |           t
+----+----------------------------------------+-----------------------
+  1 | {'kind': click, 'n': 3}                | OBJECT(kind, n)
+  2 | {'kind': view, 'n': 1, 'tags': [a, b]} | OBJECT(kind, n, tags)
+  3 | [10, 20]                               | ARRAY(2)
+  4 |                                        | VARIANT_NULL
+  5 |                                        | VARIANT_NULL
+(5 rows)
+```
+
+- `variant_typeof` cannot tell `VARIANT_NULL` from SQL `NULL`; to tell "key missing" from "key present but null", use `variant_exists` plus `variant_extract`.
+- The key order in an object label follows the key order written; objects with different key sets have different labels (rows 1 and 2).
+
+## 3. Storage and Catalog Display
+
+`DESCRIBE` shows the column type as `VARIANT`:
+
+```sql
+USE analytics;
+DESCRIBE public.variants;
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ doc         | VARIANT     | YES  |     |         |
+(2 rows)
+```
+
+`information_schema.columns` and `pg_attribute` show a `VARIANT` column as `character varying` (`pg_attribute.atttypid` is the `varchar` oid), unlike the `VARIANT` in `DESCRIBE`:
+
+```sql
+USE analytics;
+SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 'variants' ORDER BY ordinal_position;
+```
+
+```text
+SET
+ column_name |     data_type     | udt_name
+-------------+-------------------+----------
+ id          | bigint            |
+ doc         | character varying |
+(2 rows)
+```
+
+```sql
+USE analytics;
+SELECT attname, format_type(atttypid, atttypmod) AS typ FROM pg_attribute WHERE attrelid = 'variants'::regclass AND attnum > 0 ORDER BY attnum;
+```
+
+```text
+SET
+ attname |   typ
+---------+---------
+ id      | int8
+ doc     | varchar
+(2 rows)
+```
+
+- Trust `DESCRIBE` for the column type; when filtering `VARIANT` columns through the system catalog match `character varying`, not `variant`.
+- Like `INTERVAL` and `JSON` columns, `VARIANT` is a column type the catalog maps onto a standard type.
+
+## 4. Reading Values: the variant_extract Family
+
+`variant_extract` reads an object key or an array index and still returns `VARIANT`; `variant_extract_string` casts the extracted value to text:
+
+```sql
+USE analytics;
+SELECT variant_extract('{"a":1,"b":[10,20]}'::JSON::VARIANT, 'a') AS a, variant_extract_string('{"a":"x"}'::JSON::VARIANT, 'a') AS s;
+```
+
+```text
+SET
+ a | s
+---+---
+ 1 | x
+(1 row)
+```
+
+Array indexes are 1-based; an out-of-range index and a missing key both return empty, not an error:
+
+```sql
+USE analytics;
+SELECT variant_extract('[10,20]'::JSON::VARIANT, 1) AS first, variant_extract('[10,20]'::JSON::VARIANT, 2) AS second;
+```
+
+```text
+SET
+ first | second
+-------+--------
+ 10    | 20
+(1 row)
+```
+
+`variant_exists` tests whether a key exists, and `variant_extract` on a missing key returns empty:
+
+```sql
+USE analytics;
+SELECT variant_extract('{"a":1}'::JSON::VARIANT, 'missing') AS missing, variant_exists('{"a":1}'::JSON::VARIANT, 'a') AS has_a, variant_exists('{"a":1}'::JSON::VARIANT, 'b') AS has_b;
+```
+
+```text
+SET
+ missing | has_a | has_b
+---------+-------+-------
+         | t     | f
+(1 row)
+```
+
+`variant_keys` lists the keys of an object and `variant_array_length` returns the length of an array; on a non-array it returns 0:
+
+```sql
+USE analytics;
+SELECT variant_keys('{"a":1,"b":2}'::JSON::VARIANT) AS keys;
+```
+
+```text
+SET
+ keys
+-------
+ {a,b}
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT variant_array_length('[1,2,3]'::JSON::VARIANT) AS arr_len, variant_array_length('{"a":1}'::JSON::VARIANT) AS obj_len;
+```
+
+```text
+SET
+ arr_len | obj_len
+---------+---------
+       3 |       0
+(1 row)
+```
+
+Reading `kind` from the table rows: only the object rows have a value, the array row and the null rows are empty:
+
+```sql
+USE analytics;
+SELECT id, variant_extract_string(doc, 'kind') AS kind FROM public.variants ORDER BY id;
+```
+
+```text
+SET
+ id | kind
+----+-------
+  1 | click
+  2 | view
+  3 |
+  4 |
+  5 |
+(5 rows)
+```
+
+- The result of `variant_extract` is still `VARIANT`; cast it with `::BIGINT` or `::VARCHAR` when you need a scalar (see section 6).
+- Calling `variant_keys` on a non-object returns an empty array and calling `variant_array_length` on a non-array returns 0: on a type mismatch these functions return "no result" rather than an error.
+- A missing key, a JSON null and a SQL `NULL` all show as empty in `variant_extract`: call `variant_exists` first when you need to tell them apart.
+
+## 5. Normalization, Comparison and Grouping
+
+`variant_normalize` orders the keys of an object (alphabetically) and the label of the returned value lists the keys in that order:
+
+```sql
+USE analytics;
+SELECT variant_normalize('{"b":2,"a":1}'::JSON::VARIANT) AS normalized, variant_typeof(variant_normalize('{"b":2,"a":1}'::JSON::VARIANT)) AS t;
+```
+
+```text
+SET
+    normalized    |      t
+------------------+--------------
+ {'a': 1, 'b': 2} | OBJECT(a, b)
+(1 row)
+```
+
+`variant_contains` tests whether the right value is contained in the left one: objects must match key by key, and values of different types do not match:
+
+```sql
+USE analytics;
+SELECT variant_contains('{"a":1,"b":2}'::JSON::VARIANT, '{"a":1}'::JSON::VARIANT) AS subset, variant_contains('{"a":1}'::JSON::VARIANT, '{"a":1,"b":2}'::JSON::VARIANT) AS superset, variant_contains('{"a":1}'::JSON::VARIANT, '{"a":"1"}'::JSON::VARIANT) AS mismatch;
+```
+
+```text
+SET
+ subset | superset | mismatch
+--------+----------+----------
+ t      | f        | f
+(1 row)
+```
+
+Equality compares by value, so the same value matches directly; `ORDER BY` and `GROUP BY` work on `VARIANT`, with nulls first and arrays before objects:
+
+```sql
+USE analytics;
+SELECT id FROM public.variants WHERE doc = '{"kind":"click","n":3}'::JSON::VARIANT ORDER BY id;
+```
+
+```text
+SET
+ id
+----
+  1
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT id, doc FROM public.variants ORDER BY doc, id;
+```
+
+```text
+SET
+ id |                  doc
+----+----------------------------------------
+  4 |
+  5 |
+  3 | [10, 20]
+  1 | {'kind': click, 'n': 3}
+  2 | {'kind': view, 'n': 1, 'tags': [a, b]}
+(5 rows)
+```
+
+```sql
+USE analytics;
+SELECT doc, count(*) AS n FROM public.variants GROUP BY doc ORDER BY doc;
+```
+
+```text
+SET
+                  doc                   | n
+----------------------------------------+---
+                                        | 2
+ [10, 20]                               | 1
+ {'kind': click, 'n': 3}                | 1
+ {'kind': view, 'n': 1, 'tags': [a, b]} | 1
+(4 rows)
+```
+
+- `variant_normalize` only reorders object keys; it does not change the values. Comparison and grouping do not need normalization first: `doc = '...'::VARIANT` matches equal rows directly.
+- Two rows with different key orders are different values, and their labels differ (`OBJECT(kind, n)` versus `OBJECT(kind, n, tags)`); `GROUP BY doc` groups by value and does not merge them.
+- `variant_contains` is type-sensitive: `1` and `"1"` do not match.
+
+## 6. Casting to Text, JSON and Scalars
+
+`VARIANT` casts to `VARCHAR` and `JSON`: text prints the object literal form and JSON prints compact JSON text:
+
+```sql
+USE analytics;
+SELECT id, doc::VARCHAR AS text, doc::JSON AS json FROM public.variants WHERE id IN (1, 3) ORDER BY id;
+```
+
+```text
+SET
+ id |          text           |          json
+----+-------------------------+------------------------
+  1 | {'kind': click, 'n': 3} | {"kind":"click","n":3}
+  3 | [10, 20]                | [10,20]
+(2 rows)
+```
+
+An extracted `VARIANT` sub-value casts to a scalar type when the scalar is convertible:
+
+```sql
+USE analytics;
+SELECT variant_extract(doc, 'n')::BIGINT AS n FROM public.variants WHERE id = 1;
+```
+
+```text
+SET
+ n
+---
+ 3
+(1 row)
+```
+
+A scalar `VARIANT` also casts straight to an integer or a boolean:
+
+```sql
+USE analytics;
+SELECT ('1'::VARIANT)::INTEGER AS int_cast, ('true'::JSON::VARIANT)::BOOLEAN AS bool_cast;
+```
+
+```text
+SET
+ int_cast | bool_cast
+----------+-----------
+        1 | t
+(1 row)
+```
+
+- Casting to `VARCHAR` or `JSON` works for both compounds and scalars; casting to a scalar type only works for values that can be converted.
+- Casting an object or an array to a scalar type returns `22P02` (see section 9).
+
+## 7. Aggregates and the Sort Key
+
+`variant_group_object` folds multiple rows of key/value pairs into one object, and `variant_group_array` folds multiple rows into one array:
+
+```sql
+USE analytics;
+SELECT variant_group_object(k, v) AS obj FROM (VALUES ('a', '1'::JSON::VARIANT), ('b', '2'::JSON::VARIANT)) t(k, v);
+```
+
+```text
+SET
+       obj
+------------------
+ {'a': 1, 'b': 2}
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT variant_group_array(doc) AS docs FROM public.variants WHERE id <= 2;
+```
+
+```text
+SET
+                               docs
+-------------------------------------------------------------------
+ [{'kind': click, 'n': 3}, {'kind': view, 'n': 1, 'tags': [a, b]}]
+(1 row)
+```
+
+`variant_comparator` returns the binary sort key of a `VARIANT` value for comparing values by encoding; the hex content depends on the value's encoding and is not a stable contract:
+
+```sql
+USE analytics;
+SELECT variant_comparator('{"a":1}'::JSON::VARIANT) AS cmp;
+```
+
+```text
+SET
+                cmp
+------------------------------------
+ \x0f620002028000000000000000020000
+(1 row)
+```
+
+- `variant_group_object` takes two columns: a key and a `VARIANT` value; `variant_group_array` collects all input rows into an array, with NULL rows showing as `NULL` elements.
+- Use the `variant_comparator` result when you need to compare two objects by normalized encoding; to test two values for equality write `=` (section 5).
+
+## 8. Parquet Round Trip
+
+A `VARIANT` column can be written out as Parquet and read back; the type is still `VARIANT` after reading, and the type label of every value is unchanged:
+
+```sql
+USE analytics;
+COPY (SELECT id, doc FROM public.variants ORDER BY id) TO '/tmp/hyleon-example/variant/variants.parquet' (FORMAT parquet);
+```
+
+```text
+SET
+ Count
+-------
+     5
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT id, variant_typeof(doc) AS t FROM read_parquet('/tmp/hyleon-example/variant/variants.parquet') ORDER BY id;
+```
+
+```text
+SET
+ id |           t
+----+-----------------------
+  1 | OBJECT(kind, n)
+  2 | OBJECT(kind, n, tags)
+  3 | ARRAY(2)
+  4 | VARIANT_NULL
+  5 | VARIANT_NULL
+(5 rows)
+```
+
+```sql
+USE analytics;
+DESCRIBE SELECT * FROM read_parquet('/tmp/hyleon-example/variant/variants.parquet');
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ doc         | VARIANT     | YES  |     |         |
+(2 rows)
+```
+
+`variant_to_parquet_variant` returns the Parquet variant encoding as a struct (two byte segments, `metadata` and `value`), and `variant_bytes_to_variant` joins the two segments back into a `VARIANT`:
+
+```sql
+USE analytics;
+SELECT variant_to_parquet_variant('{"a":1}'::JSON::VARIANT) AS pv;
+```
+
+```text
+SET
+                                                            pv
+--------------------------------------------------------------------------------------------------------------------------
+ {'metadata': '\\x01\\x01\\x00\\x01a', 'value': '\\x02\\x01\\x00\\x00\\x09\\x18\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}
+(1 row)
+```
+
+```sql
+USE analytics;
+WITH t AS (SELECT variant_to_parquet_variant('{"a":1}'::JSON::VARIANT)::STRUCT(metadata BLOB, value BLOB) AS pv)
+SELECT variant_typeof(variant_bytes_to_variant(pv.metadata || pv.value)) AS t, variant_bytes_to_variant(pv.metadata || pv.value) AS v FROM t;
+```
+
+```text
+SET
+     t     |    v
+-----------+----------
+ OBJECT(a) | {'a': 1}
+(1 row)
+```
+
+- The Parquet round trip preserves the `VARIANT` type and its sub-type labels: object key sets, array lengths and nulls all match what was written.
+- The return type of `variant_to_parquet_variant` is a `PARQUET_VARIANT` struct, not `VARIANT`; to read the value back, cast to `STRUCT(metadata BLOB, value BLOB)` to take the two segments and then call `variant_bytes_to_variant`.
+- The hex content of the two segments depends on the value's encoding; the text only explains what the fields mean, and the round trip is checked by the value and its type label.
+
+## 9. Error Branches and SQLSTATEs
+
+Casting an object or array `VARIANT` to a scalar type returns `22P02`; it does not force the object to text and then convert:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT ('{"a":1}'::JSON::VARIANT)::INTEGER AS obj_int;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT doc::INTEGER AS int_cast FROM public.variants WHERE id = 3;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+A missing function and a wrong argument type both return `42883`; `variant_compare` does not exist (use `variant_comparator` for encoding comparison), and `variant_extract` accepts only a `VARCHAR` key or a `UINTEGER` index:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT variant_compare('{"a":1}'::VARIANT, '{"a":2}'::VARIANT) AS cmp;
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT variant_extract('{"a":1}'::JSON::VARIANT, 1.5) AS bad_arg;
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+Creating a scalar index on a `VARIANT` column returns `58030` (the layer below refuses to index a nested field); to filter on a `VARIANT` column, extract the scalar first and index that, for example a computed column or an expression query:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+CREATE INDEX variants_idx ON public.variants (doc);
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+| Symptom | SQLSTATE | Cause | Handling |
+| --- | --- | --- | --- |
+| Casting an object or array to a scalar | `22P02` | The value is not a convertible scalar | `variant_extract` the sub-value first, then cast |
+| Function missing or argument type mismatch | `42883` | You wrote the nonexistent `variant_compare`, or the index is not an integer | Use `variant_comparator`; write the index as an integer |
+| Index on a `VARIANT` column | `58030` | The layer below refuses to index a nested field | Extract the value into a scalar column first, then index that column |
+
+- Under `\set VERBOSITY sqlstate` a conversion error prints only `ERROR:  22P02`; the value and type name in the message vary by release, so branch on the SQLSTATE.
+- An error does not put the session into failed state; a script can run the next statement after it.
+
+## 10. Limits
+
+| Limit | Explanation | Handling |
+| --- | --- | --- |
+| Shown as `character varying` in the catalog | `information_schema.columns` and `pg_attribute` do not show `VARIANT` | Check the column type with `DESCRIBE` |
+| `VARIANT_NULL` and SQL `NULL` share a label | `variant_typeof` does not tell them apart | Call `variant_exists` first, then `variant_extract` |
+| Non-object / non-array calls return empty | `variant_keys` returns an empty array and `variant_array_length` returns 0 without an error | Check `variant_typeof` first |
+| No scalar index | `CREATE INDEX ... (doc)` returns `58030` | Build a scalar or expression column and index that |
+| `variant_compare` does not exist | Returns `42883` | Use the `variant_comparator` encoding |
+| `variant_comparator` output is an encoding | The hex string depends on the value's encoding | Use it only for sorting and comparison, not as a stable value |
+
+## 11. Check List
+
+- Check the value's type label before writing: `variant_typeof` confirms objects, arrays, scalars and nulls.
+- Read with `variant_extract` (a `VARCHAR` key, or an integer index starting at 1) and `variant_extract_string`; tell "missing key", "JSON null" and "SQL NULL" apart.
+- Cast to `VARCHAR` / `JSON` when you need text or JSON; extract the sub-value and cast `::<type>` when you need a scalar.
+- Compare and group directly with `=`, `ORDER BY`, `GROUP BY`; use `variant_comparator` when you need a reliable encoding comparison.
+- Check the column type with `DESCRIBE` after creating the table; when using the system catalog filter on `character varying`.
+- Do not build a scalar index on a `VARIANT` column; extract it into a scalar column first.
+
+## 12. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Why does a `VARIANT` column show as `character varying` in `information_schema` | The catalog maps `VARIANT` to `character varying`; `DESCRIBE` shows `VARIANT`, and `DESCRIBE` is the reference |
+| Why is `variant_typeof(doc)` `VARIANT_NULL` | The value is `'null'::JSON::VARIANT` or the column is SQL `NULL`; use `IS NULL` and `variant_exists` to tell them apart |
+| Why is reading a missing key not an error | A missing key or out-of-range index returns empty in `variant_extract`; call `variant_exists` first |
+| Can an object be cast straight to an integer | No, it returns `22P02`; extract the scalar with `variant_extract` first, then cast |
+| How do I compare two `VARIANT` objects | Use the `variant_comparator` encoding; `=` only tests equality |
+| Can a `VARIANT` be indexed | No, `CREATE INDEX` returns `58030`; extract the field you filter on into a scalar column |
+| Is a column still `VARIANT` after reading it back from Parquet | Yes, the type and sub-type labels are unchanged |
+
+## 13. Related
+
+- [JSON, lists, structs and maps complete guide](/en/sql-language/guides/json-lists-and-structs/)
+- [Compound types and date/time complete guide](/en/sql-language/guides/compound-types-and-datetime/)
+- [Data types](/en/sql-language/data-types/)
+- [JSON functions](/en/sql-language/functions-and-operators/json/)
+- [Query result export formats: JSON and Parquet guide](/en/sql-language/guides/query-result-export-formats/)
+- [Object inspection complete guide](/en/sql-language/guides/object-inspection/)

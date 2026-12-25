@@ -1,0 +1,1110 @@
+---
+title: 连接、集合运算与子查询完整指南
+description: "内连接、外连接、交叉连接、自然连接、位置连接、半连接与反连接、ASOF 连接、LATERAL 连接与子查询写法；UNION、INTERSECT、EXCEPT 的集合运算、优先级与类型规则；连接与聚合统计、计划形态，以及错误分支与 SQLSTATE 的实测行为。"
+sidebar:
+  order: 57
+---
+
+## 本页范围
+
+本页把“多表怎么拼、结果集怎么合并、子查询怎么用”讲全：`JOIN ... ON` 与 `USING` 的内连接、`LEFT`/`RIGHT`/`FULL` 外连接、`CROSS JOIN` 与逗号连接、`NATURAL JOIN`、`POSITIONAL JOIN`、`SEMI JOIN`/`ANTI JOIN`、`ASOF JOIN`、`LATERAL` 连接，以及标量、`EXISTS`、`IN`、`FROM` 四类子查询；接着是 `UNION`、`INTERSECT`、`EXCEPT` 及其 `ALL` 变体的去重规则、优先级、`ORDER BY` 位置与类型对齐；最后给出连接加聚合的统计写法、`EXPLAIN` 计划形态、错误分支、检查清单与常见问题。每节先给可执行的 SQL，再给 `psql -X -P pager=off` 捕获并去掉行尾空格的实测输出。
+
+- 逻辑执行顺序（`FROM` → `WHERE` → `GROUP BY` → `HAVING` → `SELECT` → `ORDER BY`）：[SQL 是怎么执行的](/sql-language/how-sql-executes/)。
+- 空值的三值逻辑、`NOT IN` 陷阱与 `JOIN` 里的 NULL：[空值完整指南](/sql-language/guides/null-semantics/)。
+- 分组、聚合与窗口：[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)。
+- 分组集、透视、递归 CTE、`LATERAL` 与 `QUALIFY` 的组合用法：[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)。
+- 排序键、空值位置与分页：[排序、空值位置与分页完整指南](/sql-language/guides/sorting-and-pagination/)。
+- 谓词下推、连接顺序与计划：[查询调优](/sql-language/query-tuning/)、[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)。
+- 教程里的循序渐进版本：[多表连接](/tutorial/joins/)。`SELECT` 的完整语法：[SELECT](/sql-language/dml/select/)。错误码全表：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行；先把同名旧库删掉再重建，整页可以重跑。输出由 `psql -X -P pager=off` 捕获，错误示例先执行 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。
+
+## 1. 准备示例数据
+
+整页共用五张表：`public.users`（用户维度，4 行）、`public.events`（事件事实，5 行；`user_id = 99` 没有对应用户，用来演示外连接）、`public.returns`（退货事件，2 行）、`public.tags_a` 与 `public.tags_b`（标签集合，各有重复值，用来演示集合运算）。先删掉同名旧库再重建并写入：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.users (user_id BIGINT, name VARCHAR, region VARCHAR);
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, user_id BIGINT, amount DOUBLE);
+CREATE TABLE public.returns (event_id BIGINT, reason VARCHAR);
+CREATE TABLE public.tags_a (tag VARCHAR);
+CREATE TABLE public.tags_b (tag VARCHAR);
+INSERT INTO public.users VALUES (10, 'alice', 'east'), (11, 'bob', 'west'), (12, 'carol', 'east'), (13, 'dave', 'west');
+INSERT INTO public.events VALUES (1, 'login', 10, 0), (2, 'pay', 10, 120), (3, 'pay', 11, 80), (4, 'login', 12, 0), (5, 'pay', 99, 50);
+INSERT INTO public.returns VALUES (2, 'duplicate'), (5, 'fraud');
+INSERT INTO public.tags_a VALUES ('x'), ('x'), ('y'), ('z');
+INSERT INTO public.tags_b VALUES ('x'), ('x'), ('y'), ('w');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+```
+
+- `CREATE DATABASE` 与 `PURGE DATABASE` 返回单行 `ok` 结果集（不是占位符，照录）；`USE` 打印 `SET`；`CREATE TABLE` 与 `INSERT 0 N` 是命令标签，`Count` 表是 `INSERT ... VALUES` 的写入行数摘要。
+- 其余各块都在同一个会话里执行，会话停在 `analytics`；单独复制某一块时，如果会话还在默认库，先加一句 `USE analytics;`。
+- 两张事实表的关系：`events.user_id` 指向 `users.user_id`，`returns.event_id` 指向 `events.id`；`events` 里的 `user_id = 99` 在 `users` 里没有对应行，`users` 里的 `user_id = 13` 在 `events` 里没有事件，两侧各留一个缺口供外连接演示。
+
+## 2. 连接写法总览
+
+下表按写法列出支持情况与结果行数规则，后面每节逐一实测：
+
+| 写法 | 支持的连接词 | 未匹配行如何处理 | 输出列 |
+| --- | --- | --- | --- |
+| 内连接 | `JOIN`、`INNER JOIN`、逗号连接加 `WHERE` | 丢弃 | 两侧全部列 |
+| 左外连接 | `LEFT JOIN`、`LEFT OUTER JOIN` | 保留左表行，右表列填 NULL | 两侧全部列 |
+| 右外连接 | `RIGHT JOIN`、`RIGHT OUTER JOIN` | 保留右表行，左表列填 NULL | 两侧全部列 |
+| 全外连接 | `FULL JOIN`、`FULL OUTER JOIN` | 两侧都保留，缺的一侧填 NULL | 两侧全部列 |
+| 交叉连接 | `CROSS JOIN`、逗号分隔 `FROM` | 笛卡尔积，不过滤 | 两侧全部列 |
+| 自然连接 | `NATURAL JOIN`、`NATURAL LEFT/RIGHT/FULL JOIN` | 按同名且同类型的列自动等值 | 合并同名列，只保留一份 |
+| 位置连接 | `POSITIONAL JOIN` | 按行位置左对齐，行数取两侧较大者 | 两侧全部列 |
+| 半连接 | `SEMI JOIN` | 左表匹配到的行保留一行，右表列不输出 | 只有左表列 |
+| 反连接 | `ANTI JOIN` | 左表匹配不到的行保留一行，右表列不输出 | 只有左表列 |
+| 近似时间连接 | `ASOF JOIN`、`ASOF LEFT/RIGHT/FULL JOIN` | 按不等式条件取最近一行 | 两侧全部列 |
+| 相关横向连接 | `LATERAL`（配 `JOIN` / `CROSS JOIN` / `LEFT JOIN`） | 按外层每行求值子查询 | 两侧全部列 |
+
+- `LEFT SEMI JOIN`、`LEFT ANTI JOIN` 不是 Hyleon 支持的写法，报语法错误 `42601`；`SEMI JOIN`、`ANTI JOIN` 直接写，不带 `LEFT`/`RIGHT` 前缀。
+- 所有连接都要求写连接条件：`ON` 或 `USING`；`CROSS JOIN` 不带条件，写了 `ON` 是 `42601`。
+
+## 3. 内连接：ON 与 USING
+
+`JOIN ... ON <条件>` 按条件把两侧的行配对；只保留两侧都匹配的行。连接键列名不同时用 `ON`，两侧都叫 `user_id`，不等时写：
+
+```sql
+SELECT e.id, e.kind, u.name
+FROM public.events e
+JOIN public.users u ON e.user_id = u.user_id
+ORDER BY e.id;
+```
+
+```text
+ id | kind  | name
+----+-------+-------
+  1 | login | alice
+  2 | pay   | alice
+  3 | pay   | bob
+  4 | login | carol
+(4 rows)
+```
+
+- 两侧表都起了别名（`e`、`u`），`ON e.user_id = u.user_id` 用限定名指列；只有 `user_id = 99` 的 `id = 5` 没有对应用户，被内连接丢弃；`users` 里没有事件的 `dave` 也不会出现。
+- 5 行事件配出 4 行：`user_id = 10` 的两条事件各匹配一次。
+
+列名相同又想自动合并时用 `USING (列名)`：它按列名等值连接，输出里同名列只保留一份（放在最前），而且可以用不带表名的 `列名` 引用：
+
+```sql
+SELECT *
+FROM public.events JOIN public.users USING (user_id)
+ORDER BY id;
+```
+
+```text
+ id | kind  | user_id | amount | name  | region
+----+-------+---------+--------+-------+--------
+  1 | login |      10 |      0 | alice | east
+  2 | pay   |      10 |    120 | alice | east
+  3 | pay   |      11 |     80 | bob   | west
+  4 | login |      12 |      0 | carol | east
+(4 rows)
+```
+
+- `USING (user_id)` 等价于 `ON events.user_id = users.user_id`，但输出列里 `user_id` 只出现一次（合并列排在两侧其余列之前）；其余列仍是左侧、右侧依次拼接。
+- `USING` 里写的列名必须在**两侧**表里都存在，否则报 `42703`（见错误一节）。
+- 不写 `USING` 而写 `ON` 时，`user_id` 在两侧都存在，直接 `SELECT user_id` 报歧义 `42702`；加了表别名或表名限定就能引用。
+
+## 4. 外连接：LEFT、RIGHT 与 FULL
+
+外连接保留一侧（或两侧）没匹配上的行，缺的一侧列填 NULL。先看 `LEFT JOIN`：保留全部事件，`user_id = 99` 的事件没有用户，`name` 为 NULL：
+
+```sql
+SELECT e.id, e.kind, u.name
+FROM public.events e
+LEFT JOIN public.users u ON e.user_id = u.user_id
+ORDER BY e.id;
+```
+
+```text
+ id | kind  | name
+----+-------+-------
+  1 | login | alice
+  2 | pay   | alice
+  3 | pay   | bob
+  4 | login | carol
+  5 | pay   |
+(5 rows)
+```
+
+- 5 行事件全部保留；只有 `id = 5` 的 `name` 是 NULL。
+- 反过来写就是 `RIGHT JOIN`，保留右表的全部用户，`dave` 没有事件：
+
+```sql
+SELECT e.id, u.user_id, u.name
+FROM public.events e
+RIGHT JOIN public.users u ON e.user_id = u.user_id
+ORDER BY u.user_id, e.id;
+```
+
+```text
+ id | user_id | name
+----+---------+-------
+  1 |      10 | alice
+  2 |      10 | alice
+  3 |      11 | bob
+  4 |      12 | carol
+    |      13 | dave
+(5 rows)
+```
+
+- `dave`（`user_id = 13`）出现一次，`e.id` 为 NULL；`alice` 的两条事件各出现一次。
+- `FULL OUTER JOIN` 两侧都保留，`events` 的缺口与 `users` 的缺口各占一行：
+
+```sql
+SELECT e.id, e.user_id, u.user_id, u.name
+FROM public.events e
+FULL OUTER JOIN public.users u ON e.user_id = u.user_id
+ORDER BY e.id NULLS LAST, u.user_id;
+```
+
+```text
+ id | user_id | user_id | name
+----+---------+---------+-------
+  1 |      10 |      10 | alice
+  2 |      10 |      10 | alice
+  3 |      11 |      11 | bob
+  4 |      12 |      12 | carol
+  5 |      99 |         |
+    |         |      13 | dave
+(6 rows)
+```
+
+- 输出里有两个 `user_id` 列（两侧各一份，列名相同）；`id = 5` 的事件右半边为 NULL，`dave` 那行左半边为 NULL。
+- 用 `USING (user_id)` 时同名列合并成一份，取非空的一侧，`FULL` 连接下也成立：
+
+```sql
+SELECT user_id, name, region
+FROM public.events FULL OUTER JOIN public.users USING (user_id)
+ORDER BY user_id NULLS LAST, name;
+```
+
+```text
+ user_id | name  | region
+---------+-------+--------
+      10 | alice | east
+      10 | alice | east
+      11 | bob   | west
+      12 | carol | east
+      13 | dave  | west
+      99 |       |
+(6 rows)
+```
+
+- `USING` 合并后的 `user_id` 在两侧都缺的时候才是 NULL；这里 `99` 与 `13` 都各自保留。
+- 外连接里没匹配上的列是 NULL，`WHERE` 里用 `IS NULL` 可以筛出“没有匹配”的行（反连接写法，见第 7 节）；`ON` 里写的过滤条件只影响匹配，不会删掉左表行，左表过滤要写在 `WHERE` 里。
+
+## 5. 交叉连接与逗号连接
+
+`CROSS JOIN` 返回两侧的笛卡尔积，不加条件；后面接 `WHERE` 当过滤用。两个 `login` 事件与两个 `east` 用户配出 4 行：
+
+```sql
+SELECT e.id, u.name
+FROM public.events e
+CROSS JOIN public.users u
+WHERE e.kind = 'login' AND u.region = 'east'
+ORDER BY e.id, u.name;
+```
+
+```text
+ id | name
+----+-------
+  1 | alice
+  1 | carol
+  4 | alice
+  4 | carol
+(4 rows)
+```
+
+- `CROSS JOIN` 不带 `ON`；写了 `ON` 报 `42601`（见错误一节）。
+- 逗号分隔的 `FROM` 是交叉连接的另一种写法，把连接条件放 `WHERE` 里，效果相同：
+
+```sql
+SELECT e.id, u.name
+FROM public.events e, public.users u
+WHERE e.user_id = u.user_id AND e.kind = 'pay'
+ORDER BY e.id;
+```
+
+```text
+ id | name
+----+-------
+  2 | alice
+  3 | bob
+(2 rows)
+```
+
+- 逗号连接漏写 `WHERE` 条件就退化成笛卡尔积（5 × 4 = 20 行）；推荐写显式的 `JOIN ... ON`，过滤位置一目了然。
+
+## 6. 自然连接与位置连接
+
+`NATURAL JOIN` 自动找两侧**同名且同类型**的列做等值连接，并把同名列合并输出一份。`tags_a` 与 `tags_b` 都只有 `tag` 一列，按它内连接：`x` 在两侧各出现两次，配出 4 行，`y` 配出 1 行，共 5 行：
+
+```sql
+SELECT *
+FROM public.tags_a NATURAL JOIN public.tags_b
+ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ x
+ x
+ x
+ x
+ y
+(5 rows)
+```
+
+- 输出只有一份 `tag` 列；`z`（只有 `tags_a` 有）与 `w`（只有 `tags_b` 有）都被丢弃。
+- `NATURAL LEFT JOIN` 保留左表没配上的 `z`：
+
+```sql
+SELECT * FROM public.tags_a NATURAL LEFT JOIN public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ x
+ x
+ x
+ x
+ y
+ z
+(6 rows)
+```
+
+- 两侧没有同名同类型的列时报 `42804`（不默默退化成笛卡尔积），错误消息会建议改用 `CROSS JOIN`：
+
+```sql
+SELECT * FROM (VALUES (1)) t1(a) NATURAL JOIN (VALUES ('x')) t2(b);
+```
+
+```text
+ERROR:  42804
+```
+
+`POSITIONAL JOIN` 不看列名，按**行位置**把右侧的行左对齐拼到左侧上；行数取两侧较大者，多出来的一侧为 NULL。右侧两行、左侧两行：
+
+```sql
+SELECT *
+FROM (VALUES (1, 'a'), (2, 'b')) AS t1(id, x)
+POSITIONAL JOIN (VALUES (9), (8)) AS t2(y);
+```
+
+```text
+ id | x | y
+----+---+---
+  1 | a | 9
+  2 | b | 8
+(2 rows)
+```
+
+- 位置连接只按行的顺序配对，两侧的行数不同时短的补 NULL；它不比较任何键，结果取决于输入的行序，不要拿它按业务键连接。
+
+## 7. 半连接与反连接
+
+`SEMI JOIN` 只判断“左表这一行有没有匹配”，匹配就保留一行，右侧列不输出；`ANTI JOIN` 反过来，保留匹配不到的左表行。两者都直接写在 `JOIN` 位置，**不带** `LEFT`/`RIGHT` 前缀：
+
+```sql
+SELECT *
+FROM public.events SEMI JOIN public.users ON events.user_id = users.user_id
+ORDER BY id;
+```
+
+```text
+ id | kind  | user_id | amount
+----+-------+---------+--------
+  1 | login |      10 |      0
+  2 | pay   |      10 |    120
+  3 | pay   |      11 |     80
+  4 | login |      12 |      0
+(4 rows)
+```
+
+- `events` 里有用户的 4 行被保留（`id = 1, 2, 3, 4`），`id = 5` 没有用户被丢弃；输出只有 `events` 的列。
+- 半连接也可以用 `USING (user_id)` 写，效果一样：
+
+```sql
+SELECT * FROM public.events SEMI JOIN public.users USING (user_id) ORDER BY id;
+```
+
+```text
+ id | kind  | user_id | amount
+----+-------+---------+--------
+  1 | login |      10 |      0
+  2 | pay   |      10 |    120
+  3 | pay   |      11 |     80
+  4 | login |      12 |      0
+(4 rows)
+```
+
+- 反连接保留 `users` 里没有事件的一行（`dave`）：
+
+```sql
+SELECT *
+FROM public.users ANTI JOIN public.events ON events.user_id = users.user_id
+ORDER BY user_id;
+```
+
+```text
+ user_id | name | region
+---------+------+--------
+      13 | dave | west
+(1 row)
+```
+
+- `LEFT SEMI JOIN` 与 `LEFT ANTI JOIN` 不是支持的写法，都是语法错误 `42601`：
+
+```sql
+SELECT * FROM public.events LEFT SEMI JOIN public.users ON events.user_id = users.user_id;
+```
+
+```text
+ERROR:  42601
+```
+
+```sql
+SELECT * FROM public.events LEFT ANTI JOIN public.users ON events.user_id = users.user_id;
+```
+
+```text
+ERROR:  42601
+```
+
+- `SEMI JOIN`、`ANTI JOIN` 必须带 `ON` 或 `USING`；不写连接条件报 `42601`。
+- 不写 `SEMI`/`ANTI` 关键字时，`EXISTS`/`NOT EXISTS` 子查询表达同样的语义（见第 10 节）；两种写法都要保证连接键唯一或去重逻辑正确，否则 `JOIN ... DISTINCT` 的写法会放大行数。
+
+## 8. ASOF 连接
+
+`ASOF JOIN` 用不等式条件找“最近的一行”：典型是给每条事件找同用户上一条事件。`ON e.id > f.id AND e.user_id = f.user_id` 取 `f.id` 最大且仍小于 `e.id` 的同用户事件。
+
+```sql
+SELECT e.id, e.kind, e.amount, f.id AS prev_id, f.amount AS prev_amount
+FROM public.events e
+ASOF JOIN public.events f ON e.id > f.id AND e.user_id = f.user_id
+ORDER BY e.id;
+```
+
+```text
+ id | kind | amount | prev_id | prev_amount
+----+------+--------+---------+-------------
+  2 | pay  |    120 |       1 |           0
+(1 row)
+```
+
+- 只有 `id = 2`（`alice`）有同用户的上一条事件 `id = 1`；其余事件没有更早的同用户事件，`ASOF JOIN` 不保留未匹配行，所以只有 1 行。
+- 想保留未匹配的事件行用 `ASOF LEFT JOIN`：
+
+```sql
+SELECT e.id, e.user_id, f.id AS prev_id
+FROM public.events e
+ASOF LEFT JOIN public.events f ON e.id > f.id AND e.user_id = f.user_id
+ORDER BY e.id;
+```
+
+```text
+ id | user_id | prev_id
+----+---------+---------
+  1 |      10 |
+  2 |      10 |       1
+  3 |      11 |
+  4 |      12 |
+  5 |      99 |
+(5 rows)
+```
+
+- `ASOF LEFT JOIN` 保留全部 5 行，没有上一条事件的补 NULL。
+- `ON` 里必须有一条且只有一条不等式（`>`、`>=`、`<`、`<=` 之一）；只写等值条件报 `42804`（`Missing ASOF JOIN inequality`），两条不等式也报 `42804`：
+
+```sql
+SELECT * FROM public.events ASOF JOIN public.users ON events.user_id = users.user_id;
+```
+
+```text
+ERROR:  42804
+```
+
+- 写 `LEFT ASOF JOIN`（`LEFT` 在 `ASOF` 前面）是语法错误 `42601`；顺序是 `ASOF LEFT JOIN`。
+- 等值条件（如 `e.user_id = f.user_id`）与不等式写在同一个 `ON` 里，用来按分组做“最近一行”对齐。
+
+## 9. LATERAL 连接
+
+`LATERAL` 让 `FROM` 里的子查询按外层每一行求值，子查询里能引用外层表的列。下面给每个用户取金额最大的一条事件，用 `LEFT JOIN LATERAL ... ON true` 保留没有事件的用户：
+
+```sql
+SELECT u.name, x.kind, x.amount
+FROM public.users u
+LEFT JOIN LATERAL (
+  SELECT e.kind, e.amount
+  FROM public.events e
+  WHERE e.user_id = u.user_id
+  ORDER BY e.amount DESC, e.id DESC
+  LIMIT 1
+) x ON true
+ORDER BY u.user_id;
+```
+
+```text
+ name  | kind  | amount
+-------+-------+--------
+ alice | pay   |    120
+ bob   | pay   |     80
+ carol | login |      0
+ dave  |       |
+(4 rows)
+```
+
+- 子查询里 `e.user_id = u.user_id` 引用了外层的 `u`；`ORDER BY e.amount DESC, e.id DESC LIMIT 1` 每组取一行，并列用 `e.id` 兜底保证确定。
+- 没有事件的 `dave` 被 `LEFT JOIN` 保留，`kind` 与 `amount` 为 NULL；改用 `CROSS JOIN LATERAL` 则丢掉没有匹配的用户。
+- `LATERAL` 可以显式写在 `JOIN` 后面（`CROSS JOIN LATERAL`、`LEFT JOIN LATERAL`），也可以写在逗号 `FROM` 后面；实测把引用外层列的子查询直接放进 `JOIN` 与逗号 `FROM` 也能执行（隐式 `LATERAL`），显式写出 `LATERAL` 让意图更清楚。
+- 详细用法与 `QUALIFY`/`row_number()` 的替代写法见[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)与[排序、空值位置与分页完整指南](/sql-language/guides/sorting-and-pagination/)。
+
+## 10. 子查询写法：标量、EXISTS、IN 与 FROM
+
+标量子查询写在表达式里，必须返回至多一行一列；这里对每个用户数一次事件数：
+
+```sql
+SELECT u.name,
+       (SELECT count(*) FROM public.events e WHERE e.user_id = u.user_id) AS events
+FROM public.users u
+ORDER BY u.user_id;
+```
+
+```text
+ name  | events
+-------+--------
+ alice |      2
+ bob   |      1
+ carol |      1
+ dave  |      0
+(4 rows)
+```
+
+- 子查询引用外层 `u.user_id` 是相关子查询，按每行求值；`dave` 返回 0 而不是 NULL，因为 `count(*)` 对空集返回 0。
+- 标量子查询返回多行时不是取第一行，而是报 `22P02`：
+
+```sql
+SELECT (SELECT name FROM public.users) AS x;
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+SELECT (SELECT name FROM public.users WHERE user_id = -1) AS x;
+```
+
+```text
+ x
+---
+
+(1 row)
+```
+
+- 没有行时标量子查询返回单行 NULL。
+- `EXISTS` 只判断子查询是否返回行，不关心返回什么；找有过 `pay` 的用户：
+
+```sql
+SELECT u.name
+FROM public.users u
+WHERE EXISTS (
+  SELECT 1 FROM public.events e WHERE e.user_id = u.user_id AND e.kind = 'pay'
+)
+ORDER BY u.user_id;
+```
+
+```text
+ name
+-------
+ alice
+ bob
+(2 rows)
+```
+
+- 只有 `alice` 与 `bob` 有 `pay` 事件；`carol` 只有 `login`，`dave` 没有事件，都被排除。
+- `IN (SELECT ...)` 用于拿一张小表当清单；找有退货的事件：
+
+```sql
+SELECT id
+FROM public.events
+WHERE id IN (SELECT event_id FROM public.returns)
+ORDER BY id;
+```
+
+```text
+ id
+----
+  2
+  5
+(2 rows)
+```
+
+- `returns.event_id` 里的 `2` 与 `5` 各匹配一条事件。
+- `NOT IN` 遇到子查询结果里有 NULL 时一行都不返回，改用 `NOT EXISTS`。先造一张含 NULL 的 `users2`：
+
+```sql
+CREATE OR REPLACE TABLE public.users2 (user_id BIGINT, name VARCHAR);
+INSERT INTO public.users2 VALUES (10, 'alice'), (NULL, 'nobody');
+SELECT id
+FROM public.events
+WHERE user_id NOT IN (SELECT user_id FROM public.users2)
+ORDER BY id;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id
+----
+(0 rows)
+```
+
+```sql
+SELECT id
+FROM public.events e
+WHERE NOT EXISTS (SELECT 1 FROM public.users2 u WHERE u.user_id = e.user_id)
+ORDER BY id;
+```
+
+```text
+ id
+----
+  3
+  4
+  5
+(3 rows)
+```
+
+- `NOT IN` 的子查询结果里有一个 NULL，整个条件对每一行都是“未知”，返回 0 行；`NOT EXISTS` 返回 3 行（`3`、`4`、`5`）。更多三值逻辑见[空值完整指南](/sql-language/guides/null-semantics/)。
+- `FROM` 里的子查询是一个结果集，外层当表来查，必须起别名。下面先按用户汇总金额，再按汇总结果排序：
+
+```sql
+SELECT name, total
+FROM (
+  SELECT u.name AS name, sum(e.amount) AS total
+  FROM public.users u JOIN public.events e ON e.user_id = u.user_id
+  GROUP BY u.name
+) AS s
+ORDER BY name;
+```
+
+```text
+ name  | total
+-------+-------
+ alice |   120
+ bob   |    80
+ carol |     0
+(3 rows)
+```
+
+- `AS s` 是子查询别名；没有对应事件、也没在结果里的 `dave` 不出现，原因是内连接丢掉了未匹配行，而非子查询。
+- CTE 与集合运算可以组合：先分别算 `pay` 事件与已被退货的事件，再用 `UNION ALL` 合并：
+
+```sql
+WITH paid AS (SELECT user_id, amount FROM public.events WHERE kind = 'pay'),
+     returned AS (SELECT e.user_id, e.amount FROM public.events e JOIN public.returns r ON r.event_id = e.id)
+SELECT user_id, amount FROM paid UNION ALL SELECT user_id, amount FROM returned ORDER BY user_id, amount;
+```
+
+```text
+ user_id | amount
+---------+--------
+      10 |    120
+      10 |    120
+      11 |     80
+      99 |     50
+      99 |     50
+(5 rows)
+```
+
+- `user_id = 10` 的 `120` 与 `user_id = 99` 的 `50` 各出现两次：一次来自 `paid`，一次来自 `returned`；`UNION ALL` 不去重。
+
+## 11. 集合运算：UNION、INTERSECT 与 EXCEPT
+
+集合运算纵向合并两个查询的结果。规则：两侧列数必须相同（否则 `42804`）；列类型不同时按两侧共同类型对齐（见后面的强制转换）；只有第一段的列名是输出列名；最后可以写一个 `ORDER BY`，作用于合并后的结果。`tags_a` 是 `x, x, y, z`，`tags_b` 是 `x, x, y, w`。
+
+`UNION` 去重，`UNION ALL` 不去重：
+
+```sql
+SELECT tag FROM public.tags_a UNION SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ w
+ x
+ y
+ z
+(4 rows)
+```
+
+```sql
+SELECT tag FROM public.tags_a UNION ALL SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ w
+ x
+ x
+ x
+ x
+ y
+ y
+ z
+(8 rows)
+```
+
+`INTERSECT` 取交集并去重，`INTERSECT ALL` 按重复次数取较小值：
+
+```sql
+SELECT tag FROM public.tags_a INTERSECT SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ x
+ y
+(2 rows)
+```
+
+```sql
+SELECT tag FROM public.tags_a INTERSECT ALL SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ x
+ x
+ y
+(3 rows)
+```
+
+`EXCEPT` 取差集（左侧有、右侧没有）并去重，`EXCEPT ALL` 按重复次数相减：
+
+```sql
+SELECT tag FROM public.tags_a EXCEPT SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ z
+(1 row)
+```
+
+```sql
+SELECT tag FROM public.tags_a EXCEPT ALL SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ z
+(1 row)
+```
+
+- `UNION` 的 8 行输入去重后剩 4 行（`w, x, y, z`）；`UNION ALL` 保留 8 行。
+- `INTERSECT` 返回 `x` 与 `y` 两行；`INTERSECT ALL` 返回 `x, x, y` 三行（`x` 两侧各两次，取 2；`y` 两侧各一次，取 1）。
+- `EXCEPT` 与 `EXCEPT ALL` 都只返回 `z` 一行（`x` 出现两次被两侧各抵消两份，`y` 同样被抵消，`z` 只在左侧）；`w` 只在右侧，不属于差集。
+- 优先级：`INTERSECT` 高于 `UNION` 与 `EXCEPT`，同级从左到右结合。下面两条对照：
+
+```sql
+SELECT 1 AS n UNION SELECT 2 INTERSECT SELECT 2 UNION SELECT 3 ORDER BY n;
+```
+
+```text
+ n
+---
+ 1
+ 2
+ 3
+(3 rows)
+```
+
+```sql
+SELECT 1 AS n UNION SELECT 2 INTERSECT SELECT 2 ORDER BY n;
+```
+
+```text
+ n
+---
+ 1
+ 2
+(2 rows)
+```
+
+- 第一条：`INTERSECT` 先算，`{2} INTERSECT {2} = {2}`，再 `{1} UNION {2} UNION {3} = {1, 2, 3}`；如果按从左到右结合，结果会是 `{2, 3}`。
+- 第二条：`{1} UNION ({2} INTERSECT {2}) = {1, 2}`；按从左到右结合则是 `({1} UNION {2}) INTERSECT {2} = {2}`。实测结果是 `{1, 2}`，确认 `INTERSECT` 优先于 `UNION`。`EXCEPT` 与 `UNION` 同级，从左到右结合。
+- 需要不同顺序时用括号：`(SELECT ...) UNION (SELECT ...)` 显式分组。
+
+```sql
+(SELECT 1 AS n) UNION (SELECT 2 AS n) ORDER BY n;
+```
+
+```text
+ n
+---
+ 1
+ 2
+(2 rows)
+```
+
+- 括号里的每个分支各自独立；括号外只能写一个 `ORDER BY`。
+- 列类型不同时按共同类型对齐，结果是强制转换后的值：
+
+```sql
+SELECT tag FROM public.tags_a UNION SELECT 1 ORDER BY 1;
+```
+
+```text
+ tag
+-----
+ 1
+ x
+ y
+ z
+(4 rows)
+```
+
+- `tag` 是 `VARCHAR`，`1` 被转成字符串 `'1'` 参与合并与排序；`ORDER BY 1` 按第一个输出列排序。
+- `ORDER BY` 只能写在整条集合运算的最后；写在某一分支后面是语法错误 `42601`：
+
+```sql
+SELECT 1 AS n UNION SELECT 2 ORDER BY n UNION SELECT 3;
+```
+
+```text
+ERROR:  42601
+```
+
+- 列数不同的两个查询做集合运算报 `42804`：
+
+```sql
+SELECT 1 AS n UNION SELECT 1, 2;
+```
+
+```text
+ERROR:  42804
+```
+
+- 集合运算两侧的列名只取第一段；`UNION SELECT 1 AS m` 之后不能按 `m` 排序，只能按第一段的列名或序号排序。
+
+## 12. 连接与聚合统计
+
+外连接后统计“每个用户的订单数与金额”，没事件的用户保留为 0；用 `coalesce` 把缺失的 NULL 换成可读文本：
+
+```sql
+SELECT coalesce(u.name, '(unknown)') AS name, count(*) AS events, coalesce(sum(e.amount), 0) AS total
+FROM public.events e
+LEFT JOIN public.users u ON e.user_id = u.user_id
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+   name    | events | total
+-----------+--------+-------
+ (unknown) |      1 |    50
+ alice     |      2 |   120
+ bob       |      1 |    80
+ carol     |      1 |     0
+(4 rows)
+```
+
+- `user_id = 99` 的事件没有用户，`coalesce` 后落到 `(unknown)` 一行；分组键用输出列序号 `1` 引用别名。
+- `count(*)` 数的是连接后的行数，包括没匹配上的行；`count(u.user_id)` 只数非 NULL，即匹配上的行数：
+
+```sql
+SELECT count(*) AS rows, count(u.user_id) AS matched
+FROM public.events e
+LEFT JOIN public.users u ON e.user_id = u.user_id;
+```
+
+```text
+ rows | matched
+------+---------
+    5 |       4
+(1 row)
+```
+
+- `rows = 5`、`matched = 4`：差的一行就是没有用户的 `id = 5`。外连接后用 `count(列)` 还是 `count(*)` 会直接影响统计口径。
+
+## 13. 计划形态
+
+用 `EXPLAIN` 看连接与集合运算的计划节点；算子名与估算行数随版本与统计变化，只看形状与过滤位置：
+
+```sql
+EXPLAIN SELECT e.id, u.name FROM public.events e JOIN public.users u ON e.user_id = u.user_id ORDER BY e.id;
+```
+
+```text
+  explain_key  |                         explain_value
+---------------+----------------------------------------------------------------
+ physical_plan | OrderBy_5, Order By=id ASC, rows=5                            +
+               | └── Projection_4, rows=5                                      +
+               |     └── HashJoin_3, INNER JOIN, user_id = user_id, rows=5     +
+               |         ├── LanceTableScan_1(build), path=events.lance, rows=5+
+               |         └── LanceTableScan_2(probe), path=users.lance, rows=4 +
+               |
+(1 row)
+```
+
+- 内连接在计划里是 `HashJoin` 节点，一侧标 `(build)`，另一侧标 `(probe)`；过滤若存在会下推到对应的扫描节点。
+
+```sql
+EXPLAIN SELECT e.id, u.name FROM public.events e LEFT JOIN public.users u ON e.user_id = u.user_id ORDER BY e.id;
+```
+
+```text
+  explain_key  |                         explain_value
+---------------+----------------------------------------------------------------
+ physical_plan | OrderBy_5, Order By=id ASC, rows=5                            +
+               | └── Projection_4, rows=5                                      +
+               |     └── HashJoin_3, RIGHT JOIN, user_id = user_id, rows=5     +
+               |         ├── LanceTableScan_1(build), path=events.lance, rows=5+
+               |         └── LanceTableScan_2(probe), path=users.lance, rows=4 +
+               |
+(1 row)
+```
+
+- 左连接的节点里可能显示 `RIGHT JOIN`：执行器可以把外连接的两侧交换后按右连接语义执行，顺序与语义不变；不要按连接节点上的方向文字断言，按结果核对。
+- 半连接与反连接在计划里是 `HashJoin` 的 `SEMI JOIN`、`ANTI JOIN` 节点：
+
+```sql
+EXPLAIN SELECT * FROM public.events SEMI JOIN public.users ON events.user_id = users.user_id;
+```
+
+```text
+  explain_key  |                       explain_value
+---------------+------------------------------------------------------------
+ physical_plan | Projection_4, rows=1                                      +
+               | └── HashJoin_3, SEMI JOIN, user_id = user_id, rows=1      +
+               |     ├── LanceTableScan_1(build), path=users.lance, rows=4 +
+               |     └── LanceTableScan_2(probe), path=events.lance, rows=5+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN SELECT * FROM public.users ANTI JOIN public.events ON events.user_id = users.user_id;
+```
+
+```text
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | HashJoin_3, ANTI JOIN, user_id = user_id, rows=0      +
+               | ├── LanceTableScan_1(build), path=events.lance, rows=5+
+               | └── LanceTableScan_2(probe), path=users.lance, rows=4 +
+               |
+(1 row)
+```
+
+- 交叉连接在计划里是 `CrossProduct`，`WHERE` 过滤下推到对应一侧的扫描节点。
+- 集合运算在计划里是 `Union` 节点，两侧各接一个扫描；`UNION` 去重会在 `Union` 上再加一个分组节点：
+
+```sql
+EXPLAIN SELECT tag FROM public.tags_a UNION SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+  explain_key  |                        explain_value
+---------------+-------------------------------------------------------------
+ physical_plan | OrderBy_6, Order By=tag ASC, rows=8                        +
+               | └── HashGroupBy_5, Groups=#0, rows=8                       +
+               |     └── Projection_4, rows=8                               +
+               |         └── Union_3                                        +
+               |             ├── LanceTableScan_1, path=tags_a.lance, rows=4+
+               |             └── LanceTableScan_2, path=tags_b.lance, rows=4+
+               |
+(1 row)
+```
+
+- 计划里的 `rows=` 是估算值，`EXPLAIN ANALYZE` 才给出实际行数；节点名与统计数字不要写进断言，按形状、过滤位置与结果核对。
+
+## 14. 错误与限制
+
+下面这些错误分支都用 `\set VERBOSITY sqlstate` 捕获，只保留 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42702
+SELECT user_id FROM public.events JOIN public.users ON events.user_id = users.user_id;
+-- ERROR: 42804
+SELECT * FROM public.events JOIN public.users ON events.user_id = users.nonexistent;
+-- ERROR: 42703
+SELECT * FROM public.events JOIN public.users USING (nope);
+-- ERROR: 42601
+SELECT * FROM public.events CROSS JOIN public.users ON events.user_id = users.user_id;
+```
+
+```text
+SET
+ERROR:  42702
+ERROR:  42804
+ERROR:  42703
+ERROR:  42601
+```
+
+| 场景 | 实测 SQLSTATE | 处理 |
+| --- | --- | --- |
+| 未限定列名在两侧都存在 | `42702` | 用表名/别名限定，或改用 `USING` 合并同名列 |
+| `ON` 里写了表上不存在的列 | `42804` | 核对列名与表别名 |
+| `USING` 里的列名少了一侧 | `42703` | `USING` 的列必须在两侧都存在 |
+| `CROSS JOIN` 写了 `ON` | `42601` | `CROSS JOIN` 不带条件，过滤写 `WHERE` |
+| `LEFT SEMI JOIN` / `LEFT ANTI JOIN` | `42601` | 直接写 `SEMI JOIN` / `ANTI JOIN`，不带方向前缀 |
+| `SEMI`/`ANTI` 不写连接条件 | `42601` | 必须带 `ON` 或 `USING` |
+| `ASOF JOIN` 没有不等式条件或写了多条 | `42804` | `ON` 里只放一条 `>`/`>=`/`<`/`<=` 条件，等值条件另加 |
+| `LEFT ASOF JOIN` | `42601` | 写成 `ASOF LEFT JOIN` |
+| `NATURAL JOIN` 两侧没有同名同类型列 | `42804` | 改用显式 `JOIN ... ON` 或 `CROSS JOIN` |
+| 标量子查询返回多于一行 | `22P02` | 用聚合、`LIMIT 1` 或改成表子查询 |
+| 集合运算两侧列数不同 | `42804` | 用 `NULL::类型` 补齐列数或改用 `JOIN` |
+| `UNION` 类型的列被 `SELECT` 按原类型读取 | 强制转换为共同类型 | 显式 `CAST` 后再合并 |
+| `ORDER BY` 写在集合运算某一分支后 | `42601` | `ORDER BY` 只写在整条集合运算的最后 |
+| `NOT IN` 子查询结果含 NULL | 返回 0 行（不报错） | 改用 `NOT EXISTS` 或 `IS DISTINCT FROM` |
+
+- 错误示例里只写 SQLSTATE，消息文本可能随版本变化；脚本按 SQLSTATE 分支。
+- 限制：`LEFT SEMI`、`LEFT ANTI`、`LEFT ASOF` 三组写法不是支持的语法；`NATURAL JOIN` 依赖同名同类型的列，列名不同不要硬凑；`POSITIONAL JOIN` 按行序而不是键连接，不适合业务查询。
+
+## 15. 检查清单
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 连接类型 | 内连接、外连接、半/反连接选对；未匹配行是否保留有明确理由 |
+| 连接条件 | 写显式 `JOIN ... ON` 或 `USING`，避免逗号连接漏写条件 |
+| 列限定 | 两侧同名列都加表别名限定，或统一用 `USING` |
+| 过滤位置 | 左表过滤写在 `WHERE`，匹配条件写在 `ON` |
+| 半/反连接 | 用 `SEMI JOIN`/`ANTI JOIN` 或 `EXISTS`/`NOT EXISTS`，不用 `JOIN` 加 `DISTINCT` 放大去重 |
+| NULL 支撑 | 外连接后用 `coalesce` 处理缺失值；`count(*)` 与 `count(列)` 的口径核对过 |
+| 子查询 | 标量子查询至多返回一行；`IN`/`NOT IN` 的子查询确认没有 NULL，否则用 `EXISTS` |
+| 集合运算 | 两侧列数、列序一致；`UNION`/`UNION ALL`、`INTERSECT`/`EXCEPT` 与 `ALL` 是否去重按需选择 |
+| 排序 | `ORDER BY` 写在最后，或包一层子查询；并列值补唯一键 |
+| 计划核对 | 连接是 `HashJoin`/`CrossProduct`，集合运算是 `Union`；只核对形状与下推位置 |
+| 错误分支 | 歧义列、未知列、非法 `SEMI`/`ASOF` 写法按 SQLSTATE 分支 |
+
+## 16. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| `JOIN` 与 `INNER JOIN` 有区别吗 | 没有；`JOIN` 默认就是内连接 |
+| 为什么 `SELECT user_id` 报歧义 | 两张表都有 `user_id`，必须限定表名或用 `USING (user_id)` 合并 |
+| `LEFT JOIN` 后 `WHERE` 里写右表条件为什么把左表行也丢了 | `WHERE` 对连接后的结果过滤，右表为 NULL 的行被 `右表列 IS NULL` 类条件筛掉；要保留左表行，右表条件放在 `ON` 里 |
+| 左连接后统计事件数该用 `count(*)` 还是 `count(列)` | 要保留没有事件的用户时，`count(*)` 会把 NULL 撑出的一行也算进去；`count(右表列)` 只数匹配行 |
+| `SEMI JOIN` 和 `EXISTS` 等价吗 | 语义相同：只判断是否有匹配，不放大行数；`EXISTS` 可写相关条件，`SEMI JOIN` 一次连接表达更直观 |
+| `NOT IN` 子查询为什么一行都不返回 | 子查询结果里有 NULL；改用 `NOT EXISTS` |
+| `UNION` 与 `UNION ALL` 选哪个 | 需要去重用 `UNION`，不需要时用 `UNION ALL` 省掉去重开销 |
+| 集合运算的列名取哪一段 | 取第一段查询的列名；后续分支的别名不能作为外层 `ORDER BY` 的列名 |
+| `INTERSECT` 与 `UNION` 谁先算 | `INTERSECT` 优先，同级从左到右；需要时加括号 |
+| `ASOF JOIN` 和普通 `JOIN` 的区别 | `ON` 里要有一条不等式，取满足不等式与等值条件的最近一行；`ASOF LEFT JOIN` 保留未匹配行 |
+| `POSITIONAL JOIN` 能按主键对齐吗 | 不能；它按行位置配对，结果依赖输入行序 |
+| 连接后行数比两张表都多正常吗 | 正常：一对多或重复连接键会放大行数；先用 `GROUP BY` 或去重键核对基数 |
+
+## 17. 清理示例对象
+
+演示结束后删掉整页用到的表；库本身保留到其它页面复用：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.users2;
+DROP TABLE IF EXISTS public.returns;
+DROP TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.users;
+DROP TABLE IF EXISTS public.tags_a;
+DROP TABLE IF EXISTS public.tags_b;
+```
+
+```text
+SET
+DROP TABLE
+DROP TABLE
+DROP TABLE
+DROP TABLE
+DROP TABLE
+DROP TABLE
+```
+
+- 需要彻底清理库时再执行 `DROP DATABASE analytics;`，之后可以用 `PURGE DATABASE analytics;` 物理清理；生命周期操作见[存储与生命周期](/administration/storage-and-lifecycle/)。
+
+## 相关
+
+- [SQL 是怎么执行的](/sql-language/how-sql-executes/)：逻辑阶段顺序、`FROM` 与 `WHERE` 的关系。
+- [空值完整指南](/sql-language/guides/null-semantics/)：`NOT IN` 陷阱、连接里的 NULL、三值逻辑。
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)：`GROUP BY`、`HAVING` 与窗口。
+- [进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)：分组集、透视、递归、`LATERAL` 与 `QUALIFY`。
+- [排序、空值位置与分页完整指南](/sql-language/guides/sorting-and-pagination/)：排序键、分页与 `TopN`。
+- [查询调优](/sql-language/query-tuning/) 与[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)：连接顺序、过滤下推与计划阅读。
+- [多表连接](/tutorial/joins/)：教程里的基础连接示例。
+- [SELECT](/sql-language/dml/select/)：`SELECT` 的完整语法与参数。
+- [错误码](/appendixes/errors/)：SQLSTATE 分类与处理。

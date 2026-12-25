@@ -1,0 +1,543 @@
+---
+title: 时间旅行与快照读取
+description: 快速开始：用 hyleon_snapshot_tsn 与 hyleon_snapshot_time 读取表的历史版本，从报错里读出当前提交编号，按 TSN 与时间逐版本核对输出，处理只读边界、事务与错误分支，并核对保留窗口与 GC 水位。
+sidebar:
+  order: 69
+---
+
+## 本章范围
+
+数据被改错或删掉后，想知道“变更之前长什么样”，用时间旅行：把会话选项 `hyleon_snapshot_tsn` 或 `hyleon_snapshot_time` 设为过去的某个提交，该连接上的每次读取就都读那个版本的快照。本页从一张小表出发，用五个提交走完一遍：看默认值、准备数据、从报错里读出当前提交编号、按 TSN 逐版本读取、按时间读取、确认快照只读、看快照与事务的关系，最后核对保留窗口、GC 水位与错误分支。两个选项的完整语义、保留策略与限制见[快照选项与时间旅行查询](/sql-language/guides/time-travel-queries/)；版本如何随写入与维护推进见[写入路径与元数据存储实测](/sql-language/guides/write-path-walkthrough/)与[数据写入与片段缓存](/internals/writes-and-fragments/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，先重建 `analytics` 再跑。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误块以 `\set VERBOSITY sqlstate` 开头，只保留 SQLSTATE。**快照编号（TSN）是实例级的提交编号**：本页在验证实例上捕获到的当前提交是 `7`，五步操作对应 TSN `3` 到 `7`；换一个实例，编号会不同，第 3 节演示怎么用一条报错读出自己实例的当前提交 `N`，后面各节都改成 `N-4`、`N-3`、`N-2`、`N-1`、`N` 即可照做。
+
+## 1. 两个快照选项的默认值
+
+两个选项都是普通会话设置：`SHOW` 读、`SET` 改、`RESET` 回到当前视图。默认值表示“不指定快照”：`hyleon_snapshot_tsn` 为 `-1`，`hyleon_snapshot_time` 为空。
+
+```sql
+\set VERBOSITY sqlstate
+SHOW hyleon_snapshot_tsn;
+SHOW hyleon_snapshot_time;
+```
+
+```text
+ hyleon_snapshot_tsn
+--------------------
+                 -1
+(1 row)
+
+ hyleon_snapshot_time
+---------------------
+
+(1 row)
+```
+
+| 选项 | 类型 | 默认 | 含义 |
+| --- | --- | --- | --- |
+| `hyleon_snapshot_tsn` | 整数 | `-1` | 要读取的提交快照编号；`-1` 表示当前提交，小于 `-1` 的值在查询时返回 `22P02`。 |
+| `hyleon_snapshot_time` | 字符串 | 空 | UTC 时间戳，`YYYY-MM-DD HH:MM:SS`；解析为不晚于该时间的最新一次提交，为空表示不指定时间。 |
+
+- 两个选项同一时间只能设一个；都设了之后下一次查询返回 `22P02`。
+- 选项是会话级的：在一条连接上 `SET` 不会改变另一条连接读到的内容。
+
+## 2. 准备示例库
+
+重建 `analytics` 并让 `public.events` 留下五个提交版本：建表、两次 `INSERT`、一次 `UPDATE` 和一次 `DELETE`。每次提交占用一个快照编号，所以这张表有五个可读版本（建表那次是空表）；块跑完后当前内容是两行：`id = 1` 带更新后的标签，`id = 3`（第 2 行已删除）。
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+INSERT INTO public.events VALUES (3, 'gamma');
+UPDATE public.events SET label = 'ALPHA' WHERE id = 1;
+DELETE FROM public.events WHERE id = 2;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id | label
+----+-------
+  1 | ALPHA
+  3 | gamma
+(2 rows)
+```
+
+- `DROP DATABASE IF EXISTS` + `PURGE DATABASE IF EXISTS` + `CREATE DATABASE ... LOCATION` 让准备块可以整块重跑，并把版本编号从一个已知的起点开始；`PURGE` 会物理删除旧数据集目录，只在示例库上执行。
+- 五个提交按顺序是：建表（空表）、插入两行、插入一行、更新一行（`UPDATE 1`）、删除一行（`DELETE 1`）。`INSERT` 返回 `Count` 行数结果集，`UPDATE` 与 `DELETE` 返回命令标签。
+- 当前数据只有两行：`1 | ALPHA` 与 `3 | gamma`。之后的读取都相对这五个版本展开。
+
+## 3. 从报错里读出当前提交编号
+
+没有函数报告当前提交的快照编号，但越界的 TSN 会触发一条报错，消息里写着它。用 `\set VERBOSITY verbose` 让报错带上消息文本；设一个远大于任何提交的 TSN 再查询，读出当前提交 `N`，然后重置选项：
+
+```sql
+\set VERBOSITY verbose
+USE analytics;
+SET hyleon_snapshot_tsn = 999999;
+-- ERROR: 22P02
+SELECT count(*) AS later_tsn FROM public.events;
+RESET hyleon_snapshot_tsn;
+```
+
+```text
+SET
+SET
+ERROR:  22P02: Invalid Input Error: time travel snapshot 999999 is not available at current commit 7
+RESET
+```
+
+- 这条消息在本页捕获的实例上给出当前提交 `7`；编号因实例而异，并且随每次提交前进（包括其他会话的提交）。`VERBOSITY sqlstate` 只打印 `ERROR:  22P02`，`VERBOSITY verbose` 才带消息文本。
+- 以当前提交 `N` 计，示例的五个版本就是 `N-4`（建表，空表）、`N-3`（第一次插入）、`N-2`（第二次插入）、`N-1`（更新）和 `N`（删除）。本页捕获实例上 `N` 是 `7`，可读版本是 `3`、`4`、`5`、`6`、`7`；在别的实例上先读出 `N`，再把下面各节的 TSN 换成 `N-4` 到 `N`。
+- 越界 TSN 的错误 SQLSTATE 是 `22P02`；消息里带当前提交编号，正好用来为示例选 TSN。
+
+## 4. 按 TSN 读取更早的版本
+
+把 `hyleon_snapshot_tsn` 设为某次提交的 TSN，查询，再设成下一个 TSN 查询。下面五次读取把 `events` 的整段历史走一遍：建表后（`3`，空表）、第一次 `INSERT` 后（`4`）、第二次 `INSERT` 后（`5`）、`UPDATE` 后（`6`）、`DELETE` 后（`7`）。最后一次读取重置选项，回到当前数据：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_tsn = 3;
+SELECT id, label FROM public.events ORDER BY id;
+SET hyleon_snapshot_tsn = 4;
+SELECT id, label FROM public.events ORDER BY id;
+SET hyleon_snapshot_tsn = 5;
+SELECT id, label FROM public.events ORDER BY id;
+SET hyleon_snapshot_tsn = 6;
+SELECT id, label FROM public.events ORDER BY id;
+SET hyleon_snapshot_tsn = 7;
+SELECT id, label FROM public.events ORDER BY id;
+RESET hyleon_snapshot_tsn;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+SET
+ id | label
+----+-------
+(0 rows)
+
+SET
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+SET
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+
+SET
+ id | label
+----+-------
+  1 | ALPHA
+  2 | beta
+  3 | gamma
+(3 rows)
+
+SET
+ id | label
+----+-------
+  1 | ALPHA
+  3 | gamma
+(2 rows)
+
+RESET
+ id | label
+----+-------
+  1 | ALPHA
+  3 | gamma
+(2 rows)
+```
+
+- 每次提交让快照编号前进一，快照看到的是不晚于其 TSN 的最新一次提交：`3` 是建表后的空表，`4` 是第一次插入后的两行，`5` 加上第二次插入的三行，`6` 显示更新后的 `ALPHA`，`7` 显示删除后的两行。
+- `SET hyleon_snapshot_tsn` 本身不改变任何东西，下一次查询才读取选中的版本。`RESET hyleon_snapshot_tsn` 回到 `-1`（当前数据），最后一次读取与 `DELETE` 版本一致。
+- 落在两次提交之间的 TSN 解析为不晚于它的最新提交：`2`（建表之前）读取 `events` 得到零行，而不是报错。
+- 选项生效期间读取是稳定的：同一 TSN 的两次查询看到相同的行，即使期间其他会话有提交。
+
+## 5. 按时间读取
+
+`hyleon_snapshot_time` 取 `YYYY-MM-DD HH:MM:SS` 形式的 UTC 时间戳，解析为提交时间不晚于该秒的最新一次提交。用示例数据：在任何提交之前的时间读到零行，在所有提交之后的时间读到当前内容。先取 `2001-01-01 00:00:00`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_time = '2001-01-01 00:00:00';
+SELECT count(*) AS before_commits FROM public.events;
+RESET hyleon_snapshot_time;
+```
+
+```text
+SET
+SET
+ before_commits
+----------------
+              0
+(1 row)
+
+RESET
+```
+
+再把时间设到所有示例提交之后（`2099-01-01 00:00:00`），读出当前的两行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_time = '2099-01-01 00:00:00';
+SELECT id, label FROM public.events ORDER BY id;
+RESET hyleon_snapshot_time;
+```
+
+```text
+SET
+SET
+ id | label
+----+-------
+  1 | ALPHA
+  3 | gamma
+(2 rows)
+
+RESET
+```
+
+- 时间戳是 UTC，按一秒精度与提交时间比较：在 `events` 第一次提交之前的时间读到零行，在最后一次提交之后的时间读到当前内容。
+- 该值接受 `2026-12-22 21:29:30`、`2026-12-22T21:29:30` 和 `2026-12-22 21:29:30Z` 三种写法；不接受 `+00` 偏移后缀（`22P02`），该值始终按 UTC 解释。
+- 解析出的 TSN 服从与直接给 TSN 相同的边界：晚于当前提交的时间解析为当前提交并被接受；早于保留窗口的提交被 `22P02` 拒绝（第 8 节）。
+
+## 6. 快照是只读的
+
+快照选项生效期间，连接读取一个固定的历史版本；针对该版本的写入、DDL 与维护语句一律以 `25006` 被拒。示例把快照设为第一次插入后的两行版本（TSN `4`），依次尝试一条 `INSERT`、一条 `DELETE`、一条 `DROP` 和一条维护语句，再确认快照读出的行数没有变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_tsn = 4;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (5, 'epsilon');
+-- ERROR: 25006
+DELETE FROM public.events WHERE id = 1;
+-- ERROR: 25006
+DROP TABLE public.events;
+-- ERROR: 25006
+OPTIMIZE TABLE public.events;
+SELECT count(*) AS still_readable FROM public.events;
+RESET hyleon_snapshot_tsn;
+```
+
+```text
+SET
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ still_readable
+----------------
+              2
+(1 row)
+
+RESET
+```
+
+- 快照生效时，`INSERT`、`DELETE`、`DROP` 与维护语句都返回 `25006`；快照数据保持不变，`still_readable` 仍是 2 行。
+- 读取照常可用：`SELECT`、`SHOW`、`DESCRIBE` 都按快照版本返回结果，不受快照限制。
+- `CREATE TABLE` 会成功，因为它创建新对象而不是读取快照；但在同一快照会话里对新建表写入会被 `25006` 拒绝，所以需要建表的会话应先 `RESET` 快照。
+- 要写入，先 `RESET hyleon_snapshot_tsn`（以及 `hyleon_snapshot_time`）；连接回到当前提交，写入恢复可用。
+
+## 7. 快照与事务
+
+由选项固定的快照在事务第一次访问元数据时绑定，之后事务里的每条语句都复用它。在事务内、第一次读取之前设置该选项是允许的并会生效；在同一事务读取之后再改，下一条查询返回 `22P02`。先演示设置后读取，提交后选项仍保持设置状态（该设置不是事务性的）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET hyleon_snapshot_tsn = 4;
+SELECT count(*) AS at_4 FROM public.events;
+COMMIT;
+SELECT count(*) AS after_commit FROM public.events;
+RESET hyleon_snapshot_tsn;
+SELECT count(*) AS after_reset FROM public.events;
+```
+
+```text
+SET
+BEGIN
+SET
+ at_4
+------
+    2
+(1 row)
+
+COMMIT
+ after_commit
+--------------
+            2
+(1 row)
+
+RESET
+ after_reset
+-------------
+           2
+(1 row)
+```
+
+- 事务按 TSN `4` 读取（`at_4` 是 2 行版本）；`COMMIT` 之后会话仍保持那个快照（`after_commit` 也是 2）；`RESET` 恢复当前视图（`after_reset` 也是 2，因为当前恰好也是两行，但它读的是当前提交而不是 TSN `4`）。
+
+在同一事务里读取之后再换快照：`SET` 本身被接受，下一条查询才返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET hyleon_snapshot_tsn = 7;
+SELECT count(*) AS at_7 FROM public.events;
+SET hyleon_snapshot_tsn = 6;
+-- ERROR: 22P02
+SELECT count(*) AS try_read FROM public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+SET
+ at_7
+------
+    2
+(1 row)
+
+SET
+ERROR:  22P02
+ROLLBACK
+```
+
+- 事务内读取之后再换快照返回 `22P02`（不加 `VERBOSITY sqlstate` 时消息是 `snapshot options cannot change inside a transaction`）；应回滚并在 `BEGIN` 之前设置选项。
+- 不要把快照读取与写入混在同一事务里：写入以 `25006` 失败并让事务进入失败状态，后续语句返回 `25P02` 直到 `ROLLBACK`。
+
+## 8. 保留窗口与 GC 水位
+
+时间旅行读取的是元数据存储仍然保留的版本。保留窗口是 `hyleon_transaction_snapshot_retention_seconds`（配置键 `transaction.snapshot_retention_seconds`），默认 30 天；事务 GC（`hyleon_transaction_gc()`）在该窗口之外推进水位，水位之前的快照不可读。先看默认值：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW hyleon_transaction_snapshot_retention_seconds;
+```
+
+```text
+ hyleon_transaction_snapshot_retention_seconds
+----------------------------------------------
+                                      2592000
+(1 row)
+```
+
+下面的操作把保留窗口缩到一秒，运行 `hyleon_transaction_gc()` 使其生效，然后读一个旧 TSN。只应在临时实例上运行：窗口缩到一秒后，旧版本在窗口之外；恢复默认窗口后旧版本才重新可读。
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_transaction_snapshot_retention_seconds = 1;
+SELECT * FROM hyleon_transaction_gc();
+SET hyleon_snapshot_tsn = 3;
+-- ERROR: 22P02
+SELECT count(*) AS old_tsn FROM public.events;
+RESET hyleon_snapshot_tsn;
+RESET hyleon_transaction_snapshot_retention_seconds;
+```
+
+```text
+SET
+SET
+ status
+--------
+ ok
+(1 row)
+
+SET
+ERROR:  22P02
+RESET
+RESET
+```
+
+- 窗口内旧快照可读；窗口外的快照在查询时返回 `22P02`，不加 `VERBOSITY sqlstate` 时消息是 `time travel snapshot 3 is older than the GC watermark <水位>`（尖括号是占位符）：水位是按提交时间落在保留窗口之外的最新提交编号，随各次提交的时间与运行时刻变化，这里不写死具体数字。
+- 水位是保留策略仍然保留的最新提交；低于它的快照不可读。恢复默认窗口（`RESET hyleon_transaction_snapshot_retention_seconds`）后水位回落到旧提交，旧快照重新可读，所以要在窗口内读历史版本。
+- 使用默认的 30 天窗口且未运行 GC 时，示例的所有版本都保持可读。需要长时间旅行读取的部署应把 `snapshot_retention_seconds` 调到计划查询的最旧快照，并且不要在这个窗口内运行 GC。
+
+## 9. 错误分支
+
+两个最常见的分支是同时设置两个选项与格式错误的时间；`SET` 本身都能接受，第一次查询时才返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_tsn = 7;
+SET hyleon_snapshot_time = '2026-12-22 21:29:30';
+-- ERROR: 22P02
+SELECT count(*) FROM public.events;
+RESET hyleon_snapshot_tsn;
+RESET hyleon_snapshot_time;
+SET hyleon_snapshot_time = 'not-a-time';
+-- ERROR: 22P02
+SELECT count(*) FROM public.events;
+RESET hyleon_snapshot_time;
+```
+
+```text
+SET
+SET
+SET
+ERROR:  22P02
+RESET
+RESET
+SET
+ERROR:  22P02
+RESET
+```
+
+小于 `-1` 的 TSN 同样在查询时报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_snapshot_tsn = -2;
+-- ERROR: 22P02
+SELECT count(*) FROM public.events;
+RESET hyleon_snapshot_tsn;
+```
+
+```text
+SET
+SET
+ERROR:  22P02
+RESET
+```
+
+| 语句 | SQLSTATE | 条件 |
+| --- | --- | --- |
+| `SET hyleon_snapshot_tsn = <晚于当前>` 后查询 | `22P02` | TSN 超过当前提交或早于 GC 水位 |
+| `SET hyleon_snapshot_time = '<时间>'` 后查询 | `22P02` | 时间戳格式错误、早于 Unix 纪元、带 `+00` 后缀，或解析出的提交已在水位之前 |
+| 两个选项都设置后再查询 | `22P02` | `set only one of hyleon_snapshot_tsn, hyleon_snapshot_time` |
+| 事务内读取之后 `SET hyleon_snapshot_tsn = <新值>` | `22P02` | `snapshot options cannot change inside a transaction` |
+| `SET hyleon_snapshot_tsn = -2`（小于 `-1`） | `22P02` | `hyleon_snapshot_tsn must be between -1 and 9223372036854775807` |
+| 快照生效期间写入/DDL/维护 | `25006` | 时间旅行快照是只读的 |
+| 事务内写入失败后的下一条语句 | `25P02` | 先回滚事务 |
+
+- 同时设置两个选项时 `SET` 接受，由下一次需要解析快照的查询报错。
+- 格式错误的时间或越界的 TSN 也在第一次查询时出现，而不是在 `SET` 时。
+- `SET hyleon_snapshot_tsn` 接受任意整数；只有与当前提交或 GC 水位对照时才能决定它是否可用。
+
+## 10. 清理
+
+示例跑完后清理本页创建的对象：删掉 `analytics` 库并 `PURGE` 回收数据目录：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 先切回 `hyleon` 库再删 `analytics`：连接还挂在要删除的库上时 `DROP DATABASE` 会被拒绝（`55006`）。
+- `DROP DATABASE IF EXISTS` 只标记删除，`PURGE` 才会删掉底层数据目录；`PURGE DATABASE IF EXISTS` 在库不存在时也返回成功，准备块与清理块可以整块重跑。
+
+## 11. 检查清单与限制
+
+| 项 | 要求 | 为什么 |
+| --- | --- | --- |
+| 先读 N | 用越界 TSN 的报错读出当前提交编号 | 快照编号因实例而异，硬编码会读错版本 |
+| 一次性解析 | 同一会话里读多个版本前先固定 TSN | TSN 每次提交前进一 |
+| 读完就 `RESET` | 写入前先 `RESET hyleon_snapshot_tsn` 与 `hyleon_snapshot_time` | 快照只读，写入返回 `25006` |
+| 连接池不残留 | 归还连接前清掉快照选项 | 选项是会话级的，会带到下一次请求 |
+| 保留窗口 | 旅行读取不超出 `hyleon_transaction_snapshot_retention_seconds` | 窗口外的快照返回 `22P02` |
+| 时间按 UTC | 写 `YYYY-MM-DD HH:MM:SS`，不带偏移后缀 | 带 `+00` 后缀返回 `22P02` |
+| 只读事务 | 不把快照读取与写入混在同一事务 | 写入失败后事务进入 `25P02` |
+
+| 限制或问题 | 实测行为 | 处理 |
+| --- | --- | --- |
+| 没有函数报告当前 TSN | 只能用越界报错读出当前提交编号 | 从 `22P02` 消息里读 `current commit` |
+| 两个选项只能设一个 | 同时设置后查询返回 `22P02` | 用 `RESET` 清掉其中一个再设 |
+| 事务内读后改快照 | 下一条查询返回 `22P02` | 回滚并在 `BEGIN` 前设置 |
+| 快照生效期间写入 | `25006` | 先 `RESET` 快照选项 |
+| 早于 GC 水位的 TSN | `22P02` | 在保留窗口内读，或调大窗口 |
+| 时间带偏移后缀 | `22P02` | 用 UTC 字面量，不带 `+00` |
+| 快照之后新建的表 | 快照仍显示快照时刻的零行；`CREATE TABLE` 在当前数据库里建新对象 | 新建对象要用当前视图 |
+
+- 快照是只读的、连接级的；服务端没有 “as of” 列或查询语法，选项切换的是该连接上所有读取的视图。
+- 旧版本在 `VACUUM` 之前仍占存储；时间旅行读取本身不钉住版本，保留策略与 GC 决定快照能读多久。
+- 快照选项与其他会话参数一样是会话设置：`RESET ALL` 会把它们一起重置，`DISCARD ALL` 会清掉它们。
+
+## 12. 相关
+
+- [事务与回滚](/tutorial/transactions/)
+- [事务与写入语义](/sql-language/guides/transactions/)
+- [快照选项与时间旅行查询](/sql-language/guides/time-travel-queries/)
+- [写入路径与元数据存储实测](/sql-language/guides/write-path-walkthrough/)
+- [数据写入与片段缓存](/internals/writes-and-fragments/)
+- [事务 GC 与快照保留完整指南](/sql-language/guides/transaction-gc-and-retention/)
+- [SQL 设置完整指南](/sql-language/guides/sql-settings/)
+- [只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)
+- [维护](/administration/maintenance/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

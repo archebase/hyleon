@@ -1,0 +1,841 @@
+---
+title: PRAGMA statements, measured
+description: "Measured behaviour of the three PRAGMA forms: reading version, platform, database_list, database_size, show_tables, show_tables_expanded, table_info, storage_info and collations; assignment scope and literals; parameterised pragma and pragma_* table functions; protocol-layer setting differences; deployment settings and failed transactions; and the error branches with SQLSTATE."
+sidebar:
+  order: 64
+---
+
+## Scope
+
+`PRAGMA` is a group of server-parsed statements, not a client shortcut: `PRAGMA <name>` reads or runs a pragma, `PRAGMA <setting> = <value>` changes a setting, and `PRAGMA <name>(<args>)` calls a parameterised pragma. This page measures all three forms: the named pragma that read runtime information and object lists, the literal and scope rules of the assignment form, how parameterised pragma relate to `pragma_*` table functions, and the SQLSTATE returned by each error branch.
+
+- The [PRAGMA](/en/sql-language/other-statements/pragma/) statement page gives the syntax diagram, EBNF, parameter table and per-item examples; scope, literal types and rollback rules for settings are in the [SQL settings guide](/en/sql-language/guides/sql-settings/); the statement pages for `SET` and `RESET` are [SET](/en/sql-language/other-statements/set/) and [RESET](/en/sql-language/other-statements/reset/).
+
+Examples run on an isolated verification instance that mounts the writable `analytics` catalog and holds `public.events (id BIGINT, label VARCHAR)` with index `events_idx`. All blocks share one `psql` session and run in written order, starting with `USE analytics`. Output is captured with `psql -X -P pager=off` and stripped of trailing spaces; error blocks start with `\set VERBOSITY sqlstate` and keep only `ERROR:  <SQLSTATE>`, and the SQL blocks mark each failing statement with `-- ERROR: <SQLSTATE>` above it. The `seq` column is the internal catalog number and `memory_limit` is the instance memory limit; both vary by instance and deployment, and `library_version` carries a build number that varies by build. The text describes columns and conventions only and never compares absolute values.
+
+## 1. Starting point: session and version
+
+The examples start in the `analytics` catalog. The first block switches to it and reads the version once; `PRAGMA version` output comes in the next section:
+
+```sql
+USE analytics;
+SELECT version();
+```
+
+```text
+SET
+                "version"()
+-------------------------------------------
+ PostgreSQL 16.0 (Hyleon v0.1.0-382a9e3ae3)
+(1 row)
+```
+
+- `USE analytics` returns the command tag `SET`; unqualified names resolve against `analytics` from then on.
+- `SELECT version()` returns a single line in the form `PostgreSQL 16.0 (Hyleon v0.1.0-<build>)`; the version and build number vary by deployment.
+
+## 2. Reading runtime information: version and platform
+
+Named pragma return a result set directly: `PRAGMA version` gives the `library_version`, `source_id` and `codename` columns, and `PRAGMA platform` gives the platform identifier:
+
+```sql
+PRAGMA version;
+PRAGMA platform;
+```
+
+```text
+  library_version  | source_id  |    codename
+-------------------+------------+-----------------
+ v0.1.0-382a9e3ae3 | 0123456789 | Unknown Version
+(1 row)
+
+  platform
+-------------
+ linux_amd64
+(1 row)
+```
+
+- `library_version` is the version string with the build number; `source_id` is a fixed numeric source identifier; `codename` is currently `Unknown Version`.
+- `platform` is the runtime platform identifier, for example `linux_amd64`; it changes with the platform.
+- The parameterised form `pragma_version()` returns the same result set as `PRAGMA version`; see section 11:
+
+```sql
+SELECT * FROM pragma_version();
+```
+
+```text
+  library_version  | source_id  |    codename
+-------------------+------------+-----------------
+ v0.1.0-382a9e3ae3 | 0123456789 | Unknown Version
+(1 row)
+```
+
+## 3. Listing catalogs: database_list
+
+`PRAGMA database_list` lists the live catalogs of the instance with the columns `seq`, `name` and `file`:
+
+```sql
+PRAGMA database_list;
+```
+
+```text
+  seq  |   name    | file
+-------+-----------+------
+ 23090 | hyleon     |
+ 23097 | hyleon_ro  |
+ 26744 | analytics |
+(3 rows)
+```
+
+- `seq` is the internal catalog number, stable only within one instance and varying with the instance and creation order; rows are ordered by name.
+- `file` is currently an empty string: the location of a local catalog is not shown here; use `SHOW DATABASES` or `pg_database.location` for the location.
+- Only `live` catalogs are listed. A scratch database run through `CREATE` → `DROP` → `RESTORE` → `PURGE` appears in `database_list` only while it is `live`, and its `seq` changes after `RESTORE`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE analytics_scratch LOCATION '/tmp/hyleon-example/analytics-scratch';
+PRAGMA database_list;
+DROP DATABASE analytics_scratch;
+PRAGMA database_list;
+RESTORE DATABASE analytics_scratch;
+PRAGMA database_list;
+DROP DATABASE analytics_scratch;
+PURGE DATABASE analytics_scratch;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+  seq  |       name        | file
+-------+-------------------+------
+ 23090 | hyleon             |
+ 23097 | hyleon_ro          |
+ 26744 | analytics         |
+ 26781 | analytics_scratch |
+(4 rows)
+
+ ok
+----
+(0 rows)
+
+  seq  |   name    | file
+-------+-----------+------
+ 23090 | hyleon     |
+ 23097 | hyleon_ro  |
+ 26744 | analytics |
+(3 rows)
+
+ ok
+----
+(0 rows)
+
+  seq  |       name        | file
+-------+-------------------+------
+ 23090 | hyleon             |
+ 23097 | hyleon_ro          |
+ 26744 | analytics         |
+ 26788 | analytics_scratch |
+(4 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- Lifecycle statements each return a single-row `ok` result set; after `DROP` the name disappears from `database_list`, and after `RESTORE` it comes back with a new `seq`.
+- For the full list including `dropped` catalogs use `SHOW DATABASES INCLUDE DROPPED`, see [SHOW](/en/sql-language/other-statements/show-shortcuts/).
+
+There is a sibling named pragma, `PRAGMA show_databases`, which returns only the `database_name` column of the live catalogs, in the same order as `database_list`:
+
+```sql
+PRAGMA show_databases;
+```
+
+```text
+ database_name
+---------------
+ hyleon
+ hyleon_ro
+ analytics
+(3 rows)
+```
+
+## 4. Database size: database_size
+
+`PRAGMA database_size` returns the size, block statistics and memory limit of each catalog. Direct execution does not guarantee row order; for a deterministic order use the table function `pragma_database_size()` with `ORDER BY`, projecting three columns here:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT database_name, database_size, memory_limit
+FROM pragma_database_size()
+ORDER BY database_name;
+```
+
+```text
+ database_name | database_size | memory_limit
+---------------+---------------+--------------
+ hyleon         | 0 bytes       | 48.0 GiB
+ hyleon_ro      | 0 bytes       | 48.0 GiB
+ analytics     | 0 bytes       | 48.0 GiB
+(3 rows)
+```
+
+- `database_size` returns `0 bytes` on the example instance: the column counts blocks and does not reflect Hyleon dataset files; use `pg_relation_size`, `pg_total_relation_size`, `pg_reclaimable_bytes` and `pg_database_size` for table and catalog space in [Monitoring](/en/administration/monitoring/).
+- `memory_limit` is the memory limit of the instance and varies with deployment configuration and machine; `total_blocks`, `used_blocks` and `free_blocks` currently return `0`.
+
+## 5. Listing tables: show_tables and show_tables_expanded
+
+`PRAGMA show_tables` lists only the tables of the **current catalog**; with `analytics` current it lists `events`:
+
+```sql
+PRAGMA show_tables;
+```
+
+```text
+  name
+--------
+ events
+(1 row)
+```
+
+`PRAGMA show_tables_expanded` lists tables across catalogs and adds the columns `database`, `schema`, `column_names`, `column_types` and `temporary`:
+
+```sql
+PRAGMA show_tables_expanded;
+```
+
+```text
+ database  | schema |  name  | column_names |   column_types   | temporary
+-----------+--------+--------+--------------+------------------+-----------
+ analytics | public | events | {id,label}   | {BIGINT,VARCHAR} | f
+(1 row)
+```
+
+- `show_tables` filters by the current catalog: in the `hyleon` catalog it returns 0 rows, in `analytics` it lists `events`.
+- `show_tables_expanded` is not limited to a catalog and lists every live table of the instance; `column_names` and `column_types` are arrays of the matching column lists.
+- A dropped table no longer appears in either list; for an object list with state use `SHOW TABLES INCLUDE DROPPED` or `pg_catalog.pg_relations`.
+
+## 6. Table structure: table_info and storage_info
+
+`PRAGMA table_info` takes the table name as an argument and returns the columns `cid`, `name`, `type`, `notnull`, `dflt_value` and `pk`:
+
+```sql
+PRAGMA table_info('analytics.public.events');
+```
+
+```text
+ cid | name  |  type   | notnull | dflt_value | pk
+-----+-------+---------+---------+------------+----
+   0 | id    | BIGINT  | f       |            | f
+   1 | label | VARCHAR | f       |            | f
+(2 rows)
+```
+
+The table name follows the session's resolution rules: a short name or a one-, two- or three-part qualified name; all three forms are equivalent in the `analytics` session:
+
+```sql
+\set VERBOSITY sqlstate
+PRAGMA table_info('events');
+PRAGMA table_info('public.events');
+```
+
+```text
+ cid | name  |  type   | notnull | dflt_value | pk
+-----+-------+---------+---------+------------+----
+   0 | id    | BIGINT  | f       |            | f
+   1 | label | VARCHAR | f       |            | f
+(2 rows)
+
+ cid | name  |  type   | notnull | dflt_value | pk
+-----+-------+---------+---------+------------+----
+   0 | id    | BIGINT  | f       |            | f
+   1 | label | VARCHAR | f       |            | f
+(2 rows)
+```
+
+- The argument is the table name inside a string literal: `'events'`, `'public.events'` and `'analytics.public.events'` all resolve to the same table.
+- A missing table returns `42P01` (see section 12); `PRAGMA table_info` without an argument returns `42883`.
+- `pk` and `dflt_value` come from the object definition and are empty strings when there is no primary key or default.
+
+`PRAGMA storage_info('table')` returns segment statistics of the storage layer; the column layout is kept for compatibility and currently always returns 0 rows for Hyleon tables:
+
+```sql
+PRAGMA storage_info('analytics.public.events');
+```
+
+```text
+ row_group_id | column_name | column_id | column_path | segment_id | segment_type | start | count | compression | stats | has_updates | persistent | block_id | block_offset | additional_block_ids
+--------------+-------------+-----------+-------------+------------+--------------+-------+-------+-------------+-------+-------------+------------+----------+--------------+----------------------
+(0 rows)
+```
+
+- The layout is kept so read-only tools shaped for PostgreSQL can read it; this version returns no segment information, and the real space accounting uses `pg_catalog.hyleon_table` and `hyleon_index`.
+- A missing table returns `42P01` as well.
+
+## 7. Collations: collations and pragma_collations()
+
+`PRAGMA collations` and the table function `pragma_collations()` return the available collation list; direct execution prints about 144 rows, so this block only counts them and picks a few common names:
+
+```sql
+SELECT count(*) AS collations FROM pragma_collations();
+SELECT collname FROM pragma_collations() WHERE collname IN ('C', 'en', 'POSIX') ORDER BY collname;
+```
+
+```text
+ collations
+------------
+        144
+(1 row)
+
+ collname
+----------
+ en
+(1 row)
+```
+
+- The only column is `collname`, ordered by name; the count varies by build and platform.
+- To find a specific rule, filter directly with `SELECT ... FROM pragma_collations() WHERE ...` instead of pulling the whole list to the client.
+
+## 8. Assignment form: changing a setting with PRAGMA
+
+`PRAGMA <setting> = <value>` changes a setting and returns the command tag `SET`; `SHOW` and `current_setting()` read the new value afterwards. First switch `default_null_order` from its default `NULLS_LAST` to `NULLS_FIRST` and back:
+
+```sql
+PRAGMA default_null_order = 'NULLS_FIRST';
+SHOW default_null_order;
+PRAGMA default_null_order = 'NULLS_LAST';
+SHOW default_null_order;
+```
+
+```text
+SET
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+SET
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+```
+
+- Setting names and values are case-insensitive: `PRAGMA DEFAULT_NULL_ORDER = 'nulls_first'` works the same way.
+- Literals are checked against the setting's value type: boolean settings accept `true`, `false`, `1` and `'true'`, as this round trip of `enable_progress_bar` shows:
+
+```sql
+PRAGMA enable_progress_bar = true;
+SHOW enable_progress_bar;
+PRAGMA enable_progress_bar = false;
+SHOW enable_progress_bar;
+```
+
+```text
+SET
+ enable_progress_bar
+---------------------
+ t
+(1 row)
+
+SET
+ enable_progress_bar
+---------------------
+ f
+(1 row)
+```
+
+Enum settings accept only valid values; the value of `enable_profiling` is a format name, an empty string means off, and `RESET` is how you turn it off:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW enable_profiling;
+PRAGMA enable_profiling = 'json';
+SHOW enable_profiling;
+RESET enable_profiling;
+SHOW enable_profiling;
+```
+
+```text
+ enable_profiling
+------------------
+
+(1 row)
+
+SET
+ enable_profiling
+------------------
+ json
+(1 row)
+
+RESET
+ enable_profiling
+------------------
+
+(1 row)
+```
+
+Invalid values return `22P02`, including writing the format name as `'false'` or `'true'`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+PRAGMA enable_profiling = 'false';
+-- ERROR: 22P02
+PRAGMA enable_profiling = 'true';
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+```
+
+Settings with units are converted and read back in binary units: write `'256MB'` and `SHOW` reports the converted value:
+
+```sql
+PRAGMA memory_limit = '256MB';
+SHOW memory_limit;
+RESET memory_limit;
+SHOW memory_limit;
+```
+
+```text
+SET
+ memory_limit
+--------------
+ 244.1 MiB
+(1 row)
+
+RESET
+ memory_limit
+--------------
+ 48.0 GiB
+(1 row)
+```
+
+- The default of `memory_limit` follows the deployment memory limit (`48.0 GiB` here); do not compare absolute values. `RESET` restores the default.
+- `PRAGMA` assignment writes the same setting as `SET`: after a change, `SHOW`, `current_setting()` and `pg_settings.setting` all report the new value. Scope and transactional rollback rules are in the [SQL settings guide](/en/sql-language/guides/sql-settings/).
+- A missing setting name returns `42704` (see section 12); for details on engine session settings that do not roll back inside a transaction see the [query profiling and logging guide](/en/sql-language/guides/query-profiling-and-logging/).
+
+## 9. PRAGMA cannot change protocol-layer parameters
+
+`PRAGMA <setting> = <value>` accepts only engine-side setting names; the protocol-layer session parameters (`application_name`, `default_transaction_read_only` and the rest of `SHOW ALL`) are not engine setting names, so assigning them with `PRAGMA` returns `42704`. `TimeZone` is the exception, with a name on both sides; see section 10:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+PRAGMA application_name = 'pragma-demo';
+-- ERROR: 42704
+PRAGMA default_transaction_read_only = true;
+```
+
+```text
+ERROR:  42704
+ERROR:  42704
+```
+
+- Change protocol-layer parameters with `SET`, see the [SQL settings guide](/en/sql-language/guides/sql-settings/); `PRAGMA` reports `42704` for them and does not change the value.
+- Only setting names visible in `pg_settings` (engine settings) accept `PRAGMA` assignment; `application_name` and `default_transaction_read_only` are not in `pg_settings`.
+
+## 10. Difference from SET: timezone measured
+
+`TimeZone` is both an engine setting name and a protocol-layer parameter. `PRAGMA timezone = 'Asia/Shanghai'` changes the engine-side value: `pg_settings.setting` and `TIMESTAMPTZ` rendering follow it, while `SHOW timezone` and `current_setting('timezone')` read the protocol-layer session value and still report `UTC`:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW timezone;
+PRAGMA timezone = 'Asia/Shanghai';
+SHOW timezone;
+SELECT current_setting('timezone') AS setting_value;
+SELECT '2024-01-01 00:00:00+00'::TIMESTAMPTZ::VARCHAR AS rendered;
+SELECT setting FROM pg_settings WHERE name = 'TimeZone';
+RESET timezone;
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+
+SET
+ timezone
+----------
+ UTC
+(1 row)
+
+ setting_value
+---------------
+ UTC
+(1 row)
+
+        rendered
+------------------------
+ 2024-01-01 08:00:00+08
+(1 row)
+
+    setting
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+```
+
+`SET timezone = 'Asia/Tokyo'`, by contrast, updates the protocol-layer value as well, so `SHOW timezone` and the rendering both become Tokyo time:
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Tokyo';
+SHOW timezone;
+SELECT '2024-01-01 00:00:00+00'::TIMESTAMPTZ::VARCHAR AS rendered;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+SET
+  timezone
+------------
+ Asia/Tokyo
+(1 row)
+
+        rendered
+------------------------
+ 2024-01-01 09:00:00+09
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- `SHOW timezone` / `current_setting('timezone')` read the protocol-layer session value; the `TimeZone` row of `pg_settings` and the actual `TIMESTAMPTZ` rendering use the engine value. `PRAGMA` changes only the latter, `SET` changes both.
+- The difference appears only on the connection that ran `PRAGMA timezone`; a new connection goes back to the deployment's `session.timezone`. Change the time zone with `SET TimeZone` or `SET TIME ZONE`, not with `PRAGMA`.
+- To restore the default inside the session use `RESET timezone`; the engine value is not kept after the connection closes.
+
+## 11. Parameterised pragma and pragma_* table functions
+
+Some pragma have a table function of the same name that can go into a `FROM` clause, take `WHERE`, `ORDER BY` or join other tables. `pragma_metadata_info()` returns block statistics of the metadata store (`block_id`, `total_blocks`, `free_blocks`, `free_list`) and currently always 0 rows:
+
+```sql
+SELECT * FROM pragma_metadata_info();
+```
+
+```text
+ block_id | total_blocks | free_blocks | free_list
+----------+--------------+-------------+-----------
+(0 rows)
+```
+
+- `pragma_user_agent()` returns one `user_agent` row with the library version and platform identifier; `pragma_metadata_info()` returns block statistics of the metadata store and currently always 0 rows.
+- `pragma_show('table')` returns column information in a MySQL shape (`column_name`, `column_type`, `null`, `key`, `default`, `extra`), with different columns than `PRAGMA table_info`:
+
+```sql
+SELECT * FROM pragma_show('events');
+```
+
+```text
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ label       | VARCHAR     | YES  |     |         |
+(2 rows)
+```
+
+- Name resolution works like `PRAGMA table_info`, against the current session: in the `analytics` catalog `'events'` resolves to `analytics.public.events`; in any other catalog write the qualified name.
+- Not every pragma has a table function: `pragma_functions()` and `pragma_database_list()` do not exist and report `42883`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42883
+SELECT * FROM pragma_functions();
+-- ERROR: 42883
+SELECT * FROM pragma_database_list();
+```
+
+```text
+ERROR:  42883
+ERROR:  42883
+```
+
+- Registered `pragma_*` table functions can be listed from the system views with `SELECT proname FROM pg_catalog.pg_proc WHERE proname LIKE 'pragma%' ORDER BY 1;`.
+- Parameterised pragma share a name space with table functions: `PRAGMA <name>(args)` resolves as a function name and reports `42883` when no such function exists.
+
+## 12. Error branches
+
+The next block lists the common errors at once, with one `-- ERROR: <SQLSTATE>` marker above each failing statement:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42883
+PRAGMA no_such_pragma;
+-- ERROR: 42704
+PRAGMA no_such_setting = 1;
+-- ERROR: 42704
+PRAGMA version = 1;
+-- ERROR: 42601
+PRAGMA temp.temp_directory;
+-- ERROR: 42883
+PRAGMA table_info;
+-- ERROR: 42P01
+PRAGMA table_info('analytics.public.nope');
+-- ERROR: 42883
+PRAGMA database_list('extra');
+```
+
+```text
+ERROR:  42883
+ERROR:  42704
+ERROR:  42704
+ERROR:  42601
+ERROR:  42883
+ERROR:  42P01
+ERROR:  42883
+```
+
+| Statement | SQLSTATE | Cause | Handling |
+| --- | --- | --- | --- |
+| `PRAGMA no_such_pragma` | `42883` | pragma name not registered | check the [function index](/en/appendixes/function-index/) or the `pragma_*` functions in `pg_proc` |
+| `PRAGMA no_such_setting = 1` | `42704` | setting name does not exist | check the name in `pg_settings` or the [configuration index](/en/appendixes/config-index/) |
+| `PRAGMA version = 1` | `42704` | the assignment form resolves setting names, and `version` is not a setting | change a setting with `PRAGMA <setting> = <value>` or `SET` |
+| `PRAGMA temp.temp_directory` | `42601` | a dotted qualified name is not a valid pragma or setting name | write a bare setting name such as `temp_directory` |
+| `PRAGMA table_info` | `42883` | a parameterised pragma without arguments fails to resolve as a function name | pass a table string such as `PRAGMA table_info('events')` |
+| `PRAGMA table_info('...')` | `42P01` | the table does not exist | check the name with `SHOW TABLES` or `SHOW TABLES INCLUDE DROPPED` first |
+| `PRAGMA database_list('extra')` | `42883` | a no-argument pragma called with parentheses and arguments | drop the parentheses and arguments |
+
+- A syntax error (for example an omitted name) returns `42601`; an invalid literal type or enum value returns `22P02`.
+- The number and types of parameterised pragma arguments are checked against the function signature; a wrong argument also returns `42883`.
+
+## 13. Syntax boundary: multiple values and a trailing comma
+
+The grammar accepts a comma after the expression in `PRAGMA <setting> = <expression>` but does not accept several values. A trailing comma writes the value as usual, and `SHOW` reads it afterwards:
+
+```sql
+\set VERBOSITY sqlstate
+PRAGMA default_null_order = 'NULLS_FIRST',;
+SHOW default_null_order;
+PRAGMA default_null_order = 'NULLS_LAST';
+SHOW default_null_order;
+```
+
+```text
+SET
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+SET
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+```
+
+Writing two values returns `42601` and leaves the setting unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+PRAGMA default_null_order = 'NULLS_FIRST', 'NULLS_LAST';
+```
+
+```text
+ERROR:  42601
+```
+
+- `PRAGMA` takes a single value expression; to change several settings write several `PRAGMA` or `SET` statements.
+- The trailing comma is accepted by the optional `[ "," ]` part of the EBNF grammar; it is not the recommended spelling and the manual examples do not rely on it.
+
+## 14. Deployment-level settings and failed transactions
+
+`PRAGMA <setting> = <value>` does not go through the deployment-level and read-only checks of `SET`. The deployment-level, read-only setting `hyleon_metadata_pool_size` shows the contrast: `SET` reports `55P02`, while `PRAGMA` changes the value and reads it back:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW hyleon_metadata_pool_size;
+-- ERROR: 55P02
+SET hyleon_metadata_pool_size = 4;
+PRAGMA hyleon_metadata_pool_size = 4;
+SHOW hyleon_metadata_pool_size;
+PRAGMA hyleon_metadata_pool_size = 8;
+SHOW hyleon_metadata_pool_size;
+```
+
+```text
+ hyleon_metadata_pool_size
+--------------------------
+                        8
+(1 row)
+
+ERROR:  55P02
+SET
+ hyleon_metadata_pool_size
+--------------------------
+                        4
+(1 row)
+
+SET
+ hyleon_metadata_pool_size
+--------------------------
+                        8
+(1 row)
+```
+
+- `hyleon_metadata_pool_size` is written by the deployment configuration `[metadata] pool_size`; `SET` and `RESET` both report `55P02` (`cant_change_runtime_param`), see the [SQL settings guide](/en/sql-language/guides/sql-settings/). `PRAGMA` assignment changes it temporarily, and the example writes the deployment value back at the end.
+- Do not change deployment-level settings with `PRAGMA`: it bypasses the read-only check, affects only the current connection, disagrees with the deployment configuration and is lost when the connection closes. Change deployment-level settings in the configuration file and restart.
+- Inside a failed transaction `PRAGMA` returns `25P02` like any other statement, and recovers after `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+-- ERROR: 25P02
+PRAGMA version;
+-- ERROR: 25P02
+PRAGMA default_null_order = 'NULLS_FIRST';
+ROLLBACK;
+PRAGMA version;
+```
+
+```text
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ERROR:  25P02
+ROLLBACK
+  library_version  | source_id  |    codename
+-------------------+------------+-----------------
+ v0.1.0-382a9e3ae3 | 0123456789 | Unknown Version
+(1 row)
+```
+
+- `PRAGMA version` after `ROLLBACK` returns normally; in the failed state both reading and assigning pragma are rejected.
+- For transaction recovery and SQLSTATE details see [Transactions and write semantics](/en/sql-language/guides/transactions/).
+
+## 15. PRAGMA without an equals sign only accepts registered pragma names
+
+Without an equals sign `PRAGMA <name>` resolves against **registered pragma names** and does not read a setting: names such as `version`, `platform`, `database_list`, `show_tables` and `table_info` find a pragma; setting names such as `default_null_order` and `threads` are not pragma names, and reading a setting uses `SHOW <setting>` or `current_setting('<setting>')`. Calling a setting name directly returns `42883`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42883
+PRAGMA default_null_order;
+-- ERROR: 42883
+PRAGMA threads;
+```
+
+```text
+ERROR:  42883
+ERROR:  42883
+```
+
+- `PRAGMA <name>` reports `42883` when no pragma of that name exists; it is not the way to read a setting, which is `SHOW` or `current_setting()`.
+- Registered pragma names include `version`, `platform`, `database_list`, `database_size`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `storage_info`, `collations`, `metadata_info`, `user_agent`, `functions`, `extension_versions`, and the switch names in section 16.
+
+## 16. Switch pragma: enable_* and disable_*
+
+Some pragma names map switches straight to `SET`: `enable_profiling`, `enable_profile`, `enable_progress_bar` and the matching `disable_*`. `PRAGMA enable_profiling` turns query profiling on with the default format `query_tree`, and `PRAGMA enable_progress_bar` sets the progress bar to `t`; `PRAGMA disable_profiling` turns profiling off and returns a single-row `Success` result set:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW enable_profiling;
+SHOW enable_progress_bar;
+PRAGMA enable_profiling;
+SHOW enable_profiling;
+PRAGMA disable_profiling;
+SHOW enable_profiling;
+PRAGMA enable_progress_bar;
+SHOW enable_progress_bar;
+PRAGMA disable_progress_bar;
+SHOW enable_progress_bar;
+```
+
+```text
+ enable_profiling
+------------------
+
+(1 row)
+
+ enable_progress_bar
+---------------------
+ f
+(1 row)
+
+SET
+ enable_profiling
+------------------
+ query_tree
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ enable_profiling
+------------------
+
+(1 row)
+
+SET
+ enable_progress_bar
+---------------------
+ t
+(1 row)
+
+SET
+ enable_progress_bar
+---------------------
+ f
+(1 row)
+```
+
+- Switch pragma are sugar for `SET <setting> = <value>`: `enable_profiling` corresponds to `SET enable_profiling = <default format>`, and `enable_progress_bar` to `SET enable_progress_bar = true`.
+- `PRAGMA disable_profiling` returns a single-row `Success` result set (`Success` column, separator and `(0 rows)`), not a command tag; `SHOW enable_profiling` reading an empty string means profiling is off.
+- The same batch registers `enable_verification`, `verify_parallelism`, `enable_optimizer`, `enable_checkpoint_on_shutdown`, `enable_print_progress_bar`, `disable_object_cache` and similar names; the settings behind them are not part of the public contract, and writing the concrete setting with `SET` is more direct day to day, see the [SQL settings guide](/en/sql-language/guides/sql-settings/).
+
+## 17. How PRAGMA relates to neighbouring statements
+
+| Task | Use | Notes |
+| --- | --- | --- |
+| Read the current value of an engine setting | `SHOW <setting>` or `current_setting('<setting>')` | reads both protocol-layer parameters and engine settings, see the [SQL settings guide](/en/sql-language/guides/sql-settings/) |
+| Read a setting's boot value, type and source | `pg_catalog.pg_settings` | columns such as `setting`, `vartype` and `source` |
+| Change an engine or protocol-layer setting | `SET <setting> = <value>` / `RESET` | scope and rollback rules depend on the setting |
+| Change an engine setting | `PRAGMA <setting> = <value>` | engine setting names only; see section 9 |
+| Read version, platform, object lists | `PRAGMA version`, `PRAGMA platform`, `PRAGMA show_tables` | read-only, changes no state |
+| Inspect a table structure | `PRAGMA table_info('table')` or `DESCRIBE` | column definitions and types |
+| Table-function form | `pragma_version()`, `pragma_table_info('table')`, and so on | supports `WHERE`, `ORDER BY` and joins |
+
+- A change that must persist goes into the configuration file and a restart; runtime `SET` never writes back to the file, and `PRAGMA` assignment affects only the current connection (except global settings, see the [SQL settings guide](/en/sql-language/guides/sql-settings/)).
+- For `DESCRIBE` and `SUMMARIZE` see the [object inspection guide](/en/sql-language/guides/object-inspection/); the statement page is [PRAGMA](/en/sql-language/other-statements/pragma/).
+
+## 18. Limits and cautions
+
+- `PRAGMA <name>` resolves only against registered pragma names and reports `42883` when none exists; it does not read settings. `PRAGMA <setting> = <value>` resolves setting names and reports `42704` when none exists.
+- `PRAGMA` assignment does not go through the read-only and deployment-level checks of `SET` (see section 14), and it never writes back to the configuration file.
+- The output columns of named pragma are a compatibility contract; column names and row counts may change across versions, so scripts must not depend on exact row counts or exact `seq` values.
+- `database_size`, `storage_info` and `metadata_info` do not currently return real data-usage statistics; use the space functions and `hyleon_table` for the space accounting.
+- `PRAGMA` cannot change protocol-layer parameters (see section 9); for the `PRAGMA timezone` versus `SHOW timezone` difference see section 10.
+- Error examples keep only the SQLSTATE; the full error message changes across versions, so branch on the code, not the message text.
+
+## 19. Related
+
+- [PRAGMA](/en/sql-language/other-statements/pragma/)
+- [SET](/en/sql-language/other-statements/set/)
+- [RESET](/en/sql-language/other-statements/reset/)
+- [SQL settings guide](/en/sql-language/guides/sql-settings/)
+- [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/)
+- [Query profiling and logging guide](/en/sql-language/guides/query-profiling-and-logging/)
+- [Object inspection guide](/en/sql-language/guides/object-inspection/)
+- [system catalog](/en/internals/system-catalogs/)
+- [Error codes](/en/appendixes/errors/)
+- [Configuration reference](/en/appendixes/config-index/)

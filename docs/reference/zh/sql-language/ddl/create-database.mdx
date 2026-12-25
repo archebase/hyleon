@@ -1,0 +1,378 @@
+---
+title: CREATE DATABASE
+description: 创建数据库，登记存储位置、只读属性与远端端点。
+sidebar:
+  order: 10
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`CREATE DATABASE` 在元数据存储里登记一个数据库。登记成功后，该数据库会出现在 `pg_database` 中，可以直接在里面建 schema 和表。语句返回 `ok` 结果集，不返回数据行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+<Diagram
+src="/diagrams/create-database.svg"
+darkSrc="/diagrams/create-database-dark.svg"
+alt="CREATE DATABASE syntax diagram"
+/>
+
+## 语法
+
+```text
+create_database = "CREATE" , "DATABASE" , [ "IF" , "NOT" , "EXISTS" ] , identifier
+                , [ "LOCATION" , string ]
+                , [ "WITH" , "(" , database_option , { "," , database_option } , ")" ] ;
+
+database_option = "READ_ONLY" , "=" , boolean
+                | "ENDPOINT" , "=" , string ;
+```
+
+- `CREATE DATABASE <name>`：省略 `LOCATION`，位置由部署的默认存储位置派生。
+- `CREATE DATABASE <name> LOCATION '<uri>'`：显式指定本地目录或远端命名空间。
+- `CREATE DATABASE IF NOT EXISTS <name> ...`：同名、同位置的重复登记幂等；位置不同仍然报错。
+- `CREATE DATABASE ... WITH (READ_ONLY = <bool>)`：登记只读副本。
+- `CREATE DATABASE ... WITH (ENDPOINT = '<endpoint>')`：登记远端数据库，并记录访问端点。
+
+## 参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `IF NOT EXISTS` | 同名注册已存在且位置一致时返回 `ok`；位置不一致或同名 live 对象已存在报 `42P07`。 |
+| `<name>` | 单个 identifier，可以加双引号。 |
+| `LOCATION '<uri>'` | 单引号字符串。本地目录、对象存储命名空间或远端 URI；省略时由默认位置派生。 |
+| `READ_ONLY = <bool>` | 布尔文字，接受 `true/false`、`on/off`、`yes/no`、`t/f`、`1/0`，大小写不敏感；写普通字符串报 `42601`。 |
+| `ENDPOINT = '<endpoint>'` | 单引号字符串。给出后登记为 remote 数据库，`pg_database.endpoint` 记录该值。 |
+
+## 描述
+
+数据库的存储位置就是它的身份。catalog 以规范化后的位置做唯一约束：同一个位置只允许一个读写注册，可以再登记一个 `READ_ONLY = true` 的只读副本。只读副本不拥有位置，也不写数据；写入返回 `25006`。
+
+位置会先规范化：结尾分隔符、`.` 组件、重复分隔符和 file URI 都指向同一目录。所以 `/tmp/hyleon-example/analytics`、`/tmp/hyleon-example/analytics/` 和 `file:///tmp/hyleon-example/analytics` 是同一个数据库位置。
+
+生命周期和 catalog 状态绑定：
+
+- `DROP DATABASE` 不删元数据存储行，只把对象标记为 `dropped`（tombstone）。
+- tombstone 状态下同名再建会被拒绝并返回 `42P07`；先 `RESTORE` 或 `PURGE`。
+- `RESTORE` 把对象恢复为 live；`PURGE` 物理清理数据并删除元数据存储行。
+
+创建数据库是生命周期 DDL，必须在自动提交模式下执行；显式事务里执行返回 `0A000`。`WITH` 只接受 `READ_ONLY` 与 `ENDPOINT`，其他键返回 `42601`。
+
+## 常见场景
+
+### 1. 创建数据库
+
+下面的语句创建 `analytics_demo`，在里面建 `raw` schema 与表，写入一行，再查库状态：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_demo;
+PURGE DATABASE IF EXISTS analytics_demo;
+CREATE DATABASE analytics_demo LOCATION '/tmp/hyleon-example/db-demo';
+CREATE SCHEMA analytics_demo.raw;
+CREATE TABLE analytics_demo.raw.events (id BIGINT, kind VARCHAR);
+INSERT INTO analytics_demo.raw.events VALUES (1, 'login');
+SELECT id, kind FROM analytics_demo.raw.events ORDER BY id;
+SELECT datname, state, storage, ownership, endpoint FROM pg_catalog.pg_database WHERE datname = 'analytics_demo';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+    datname     | state | storage | ownership | endpoint
+----------------+-------+---------+-----------+----------
+ analytics_demo | live  | local   | managed   |
+(1 row)
+```
+
+`pg_database` 显示 `storage = local`、`ownership = managed`、状态为 `live`；路径由服务端解析，与客户端所在机器无关。
+
+### 2. 省略 LOCATION 使用默认位置
+
+省略 `LOCATION` 时，服务端用部署配置的默认存储位置加数据库名推导位置：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_default_demo;
+PURGE DATABASE IF EXISTS analytics_default_demo;
+CREATE DATABASE analytics_default_demo;
+SELECT datname, state, location FROM pg_catalog.pg_database WHERE datname = 'analytics_default_demo';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+        datname         | state |                       location
+------------------------+-------+-------------------------------------------------------
+ analytics_default_demo | live  | /tmp/hyleon-example/defaults/analytics_default_demo
+(1 row)
+```
+
+输出里的 `location` 由部署的默认位置决定（示例环境的默认位置是 `/tmp/hyleon-example/defaults`）；生产环境按实际部署配置核对。
+
+### 3. 在部署脚本里幂等初始化
+
+`IF NOT EXISTS` 只对同名同位置幂等：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics_demo LOCATION '/tmp/hyleon-example/db-demo';
+```
+
+```text
+ ok
+----
+(0 rows)
+```
+
+同名但位置不同仍返回 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P07
+CREATE DATABASE IF NOT EXISTS analytics_demo LOCATION '/tmp/hyleon-example/db-demo-other';
+```
+
+```text
+ERROR:  42P07
+```
+
+不加 `IF NOT EXISTS` 重复创建同名数据库同样返回 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P07
+CREATE DATABASE analytics_demo LOCATION '/tmp/hyleon-example/db-demo';
+```
+
+```text
+ERROR:  42P07
+```
+
+### 4. 登记对象存储上的远端数据库
+
+数据在对象存储上时，`LOCATION` 写对象存储命名空间，`ENDPOINT` 写访问入口：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS remote_lake;
+PURGE DATABASE IF EXISTS remote_lake;
+CREATE DATABASE remote_lake LOCATION 's3://lakehouse/analytics' WITH (ENDPOINT = 'http://127.0.0.1:9000', READ_ONLY = false);
+SELECT datname, storage, ownership, endpoint, state FROM pg_catalog.pg_database WHERE datname = 'remote_lake';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname   | storage | ownership  |       endpoint        | state
+-------------+---------+------------+-----------------------+-------
+ remote_lake | remote  | read-write | http://127.0.0.1:9000 | live
+(1 row)
+```
+
+`storage` 为 `remote`、`ownership` 为 `read-write`，`endpoint` 保存登记值，状态为 `live`。
+
+### 5. 给其他团队登记只读副本
+
+同一个位置已有读写注册时，可以再登记一个只读副本：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_ro;
+PURGE DATABASE IF EXISTS analytics_ro;
+DROP DATABASE IF EXISTS analytics_src;
+PURGE DATABASE IF EXISTS analytics_src;
+CREATE DATABASE analytics_src LOCATION '/tmp/hyleon-example/db-src';
+CREATE DATABASE analytics_ro LOCATION '/tmp/hyleon-example/db-src' WITH (READ_ONLY = true);
+SELECT datname, state, storage, ownership, endpoint FROM pg_catalog.pg_database WHERE datname IN ('analytics_src','analytics_ro') ORDER BY datname;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+    datname    | state | storage | ownership | endpoint
+---------------+-------+---------+-----------+----------
+ analytics_ro  | live  | local   | read-only |
+ analytics_src | live  | local   | managed   |
+(2 rows)
+```
+
+只读副本 `ownership = read-only`；在只读副本里写入返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_test (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+### 6. tombstone 生命周期
+
+`DROP DATABASE` 之后元数据存储行处于 `dropped`；此时同名重建返回 `42P07`。要保留数据先 `RESTORE`，确认不需要再 `DROP` + `PURGE`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_demo;
+PURGE DATABASE IF EXISTS analytics_demo;
+CREATE DATABASE analytics_demo LOCATION '/tmp/hyleon-example/db-demo';
+DROP DATABASE analytics_demo;
+-- ERROR: 42P07
+CREATE DATABASE analytics_demo LOCATION '/tmp/hyleon-example/db-demo';
+RESTORE DATABASE analytics_demo;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics_demo';
+DROP DATABASE analytics_demo;
+PURGE DATABASE analytics_demo;
+SELECT count(*) AS remaining FROM pg_catalog.pg_database WHERE datname = 'analytics_demo';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P07
+ ok
+----
+(0 rows)
+
+    datname     | state
+----------------+-------
+ analytics_demo | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+```
+
+### 7. 选项排查
+
+`WITH` 只接受 `READ_ONLY` 和 `ENDPOINT`；未知选项或非法布尔值返回 `42601`，显式事务内执行返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+CREATE DATABASE bad_option LOCATION '/tmp/hyleon-example/bad' WITH (MODE = 'rw');
+-- ERROR: 42601
+CREATE DATABASE bad_bool LOCATION '/tmp/hyleon-example/bad' WITH (READ_ONLY = 'readonly');
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE txn_db LOCATION '/tmp/hyleon-example/txn';
+ROLLBACK;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+选项名写错、`READ_ONLY` 写成普通字符串都返回 `42601`；错误值不会登记数据库。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 42P07 | 同名数据库已存在（同位置无 `IF NOT EXISTS`、位置不同、或同名 tombstone）。 | 用 `IF NOT EXISTS`（仅同位置）、`RESTORE`、`PURGE`，或换名字/位置。 |
+| 42601 | `WITH` 里有未知选项、`READ_ONLY` 布尔值非法，或用了旧拼写 `PATH` / 位次 `READ ONLY` / 位次 `ENDPOINT`。 | 改成 `LOCATION` 和 `WITH (... )`，使用合法布尔文字。 |
+| 25006 | 在只读副本里写入。 | 连接读写库；只读副本仅用于查询。 |
+| 0A000 | 在显式事务里执行 `CREATE DATABASE`。 | 放到事务外执行。 |
+| 默认位置缺失 | 省略 `LOCATION`，但部署未配置默认存储位置。 | 显式写 `LOCATION`，或配置默认位置。 |
+| `location` 与预想不同 | 位置经过规范化，或使用了部署默认位置。 | 查 `pg_database.location` 确认最终位置。 |
+
+## 相关
+
+- [DROP DATABASE](/sql-language/ddl/drop-database/)
+- [RESTORE](/sql-language/ddl/restore/)
+- [PURGE](/sql-language/ddl/purge/)
+- [ALTER TABLE](/sql-language/ddl/alter-table/)
+- [远端 catalog 与对象存储数据库完整指南](/sql-language/guides/remote-catalogs/)

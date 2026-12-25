@@ -1,0 +1,285 @@
+---
+title: ANALYZE TABLE
+description: Write one summary row for a table's current dataset version.
+sidebar:
+  order: 30
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`ANALYZE TABLE` reads the current dataset version and writes one summary row for the table. The summary feeds `pg_class.reltuples` and related metadata and returns seven columns; it does not collect or store column statistics. Output is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+<Diagram
+src="/diagrams/analyze-table.svg"
+darkSrc="/diagrams/analyze-table-dark.svg"
+alt="ANALYZE TABLE syntax diagram"
+/>
+
+## Syntax
+
+```text
+analyze_table = "ANALYZE" , "TABLE" , dotted_identifier ;
+```
+
+- `ANALYZE TABLE <table>`: writes a summary for the specified table. The number of name parts is not capped during parsing.
+
+## Parameters
+
+| Parameter | Value | Notes | Error condition |
+| --- | --- | --- | --- |
+| `TABLE` | Required keyword | Selects this statement's summary path; without `TABLE` it is not handled as this statement. | Omitting `TABLE` does not raise this statement's error and falls back to generic `ANALYZE` semantics. |
+| `<table>` | One or more identifiers, optionally quoted | Resolved through `search_path`; a two-part name first tries schema, then catalog plus default schema. | Missing table returns `42P01`. |
+| Trailing content | Not allowed | Such as `(id)` or `WITH (...)`. | Returns `42601`. |
+
+## Description
+
+- The result has seven columns: `catalog`, `schema`, `table`, `row_count`, `fragment_count`, `disk_bytes`, `snapshot_id`.
+- Each table keeps one summary row for the current dataset version; repeating on the same version updates that row instead of adding rows.
+- `INSERT` only appends rows and does not change the version the old summary points at, so the summary stays served; `DELETE` and `OPTIMIZE` write a new version and the old summary stops being served: `pg_class.reltuples` returns NULL until `ANALYZE TABLE` runs again.
+- `pg_stats` stays empty: this statement does not collect column statistics.
+- The target must be a table; the statement runs under autocommit and returns `0A000` inside an explicit transaction.
+- `ANALYZE` without `TABLE` is not handled by this statement and writes no summary.
+
+## Common scenarios
+
+### 1. Collect a summary for the current version
+
+Create a table, insert three rows, run `ANALYZE TABLE` and inspect `pg_class.reltuples`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      36581 | lance-version:000000000002
+(1 row)
+
+ reltuples
+-----------
+         3
+(1 row)
+```
+
+The seven-column summary reports 3 rows, 1 fragment, on-disk bytes and the current `snapshot_id`; `reltuples` is 3.
+
+### 2. Realign the summary after writes
+
+`INSERT` only appends rows and the summary stays served; run `ANALYZE TABLE` again when the summary should reflect the new row count:
+
+```sql
+\set VERBOSITY sqlstate
+ANALYZE TABLE analytics.public.events;
+INSERT INTO public.events VALUES (4, 'delta');
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT count(*) AS pg_stats_rows FROM pg_catalog.pg_stats;
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      36581 | lance-version:000000000002
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ reltuples
+-----------
+         3
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         4 |              2 |      72133 | lance-version:000000000002
+(1 row)
+
+ reltuples
+-----------
+         4
+(1 row)
+
+ pg_stats_rows
+---------------
+             0
+(1 row)
+```
+
+After the insert `reltuples` still reports the old value 3 (`INSERT` does not invalidate the summary); after another `ANALYZE TABLE` it becomes 4. `pg_stats` still has 0 rows, confirming no column statistics are collected.
+
+### 3. Realign the summary after DELETE
+
+`DELETE` writes a new version; after deleting a row `reltuples` returns NULL, and another `ANALYZE TABLE` realigns it:
+
+```sql
+\set VERBOSITY sqlstate
+ANALYZE TABLE analytics.public.events;
+DELETE FROM public.events WHERE id = 4;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         4 |              2 |      72133 | lance-version:000000000002
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ reltuples
+-----------
+
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      75030 | lance-version:000000000004
+(1 row)
+
+ reltuples
+-----------
+         3
+(1 row)
+```
+
+After `DELETE` `reltuples` returns NULL; after re-analysis the summary row count returns to 3.
+
+### 4. Name resolution
+
+`public.events` resolves through schema first; a one-part name resolves through the current `search_path`; both target the same table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ANALYZE TABLE public.events;
+ANALYZE TABLE events;
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      75030 | lance-version:000000000004
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      75030 | lance-version:000000000004
+(1 row)
+```
+
+### 5. Boundaries (measured)
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+ANALYZE TABLE analytics.public.events (id);
+-- ERROR: 42P01
+ANALYZE TABLE analytics.public.missing;
+-- ERROR: 0A000
+ANALYZE analytics.public.events;
+-- ERROR: 42601
+ANALYZE TABLE;
+BEGIN;
+-- ERROR: 0A000
+ANALYZE TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ROLLBACK
+ERROR:  42601
+ERROR:  42P01
+ERROR:  0A000
+ERROR:  42601
+ERROR:  0A000
+```
+
+- Extra column list or tokens after the table name: `42601`; write the table name only.
+- Missing table: `42P01`; confirm table name and schema first.
+- `ANALYZE` without `TABLE`: `0A000` and no summary.
+- Missing table name: `42601`.
+- Inside an explicit transaction: `0A000`; rollback leaves the state unchanged.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| 42601 | Extra column list or tokens after the name, or missing table name | Write only `ANALYZE TABLE <table>`. |
+| 42P01 | No record of the table in the metadata store | Confirm table name and schema. |
+| 0A000 | Executed inside an explicit transaction, or `ANALYZE` without `TABLE` | Run outside transactions; write the full `ANALYZE TABLE`. |
+| `pg_stats` stays empty | This statement does not collect column statistics | Use another entry point when column stats are needed. |
+| `reltuples` is NULL | The dataset moved to a new version (`DELETE`, `OPTIMIZE`, ...) | Run `ANALYZE TABLE` again on the new version. |
+| Repeated run on the same version | Updates the current summary row instead of adding rows | Expected; no cleanup needed. |
+| Target is not a table | The statement applies to tables only | Run on tables and use other statements for other objects. |
+
+## Common questions
+
+| Question | Answer |
+| --- | --- |
+| Why is `reltuples` empty | The dataset moved to a new version (`DELETE`, `OPTIMIZE`, ...); run `ANALYZE TABLE` again |
+| Does it collect column statistics | No; `pg_stats` stays empty |
+| Can I write `ANALYZE analytics.public.events` | No; returns `0A000` and requires `TABLE` |
+| Can it run inside an explicit transaction | No; returns `0A000` |
+| Can the table name be one part | Yes; resolved through `search_path` |
+| Can a column list follow the name | No; returns `42601` |
+| What error does a missing table return | `42P01` |
+| Does the summary store multiple rows | One row per current version; repeated runs update it |
+| Why does `snapshot_id` change | Writes or deletes may produce a new version |
+| Does `disk_bytes` change | Yes; depends on current version and instance |
+
+## Checklist
+
+- Rerun `ANALYZE TABLE` after `DELETE` or `OPTIMIZE` so `reltuples` matches the current version; a plain appending `INSERT` does not invalidate the summary.
+- Write the table name only; no column list or `WITH`.
+- Run under autocommit, not inside an explicit transaction.
+- Confirm table name, schema and `search_path`; qualify cross-schema names.
+- Use another entry point for column statistics; this statement writes table-level summary only.
+- Rerun as needed after `OPTIMIZE` or `VACUUM`.
+- Keep the seven-column output to verify row count, fragments and disk bytes.
+
+## Related
+
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/)
+- [VACUUM](/en/sql-language/other-statements/vacuum/)
+- [CREATE TABLE ... LOCATION](/en/sql-language/ddl/create-table-location/)

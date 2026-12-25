@@ -1,0 +1,598 @@
+---
+title: Storage and lifecycle
+description: Catalog and data locations, object lifecycle, moving tables and reclaiming space.
+sidebar:
+  order: 3
+---
+
+This page covers where data lives, how an object moves from live to dropped to purged, and how to inspect and reclaim space.
+
+## Two kinds of asset
+
+A deployment has two kinds of asset, backed up and cleaned up separately:
+
+- **Metadata store data**: records object identity, location, dataset version and lifecycle state.
+- **Datasets**: table data in object storage or on local disk, organised as data files and indexes.
+
+A metadata store record is not the data. A backup of one cannot replace the other.
+
+## Database locations
+
+The server mounts catalogs from `[[catalog]]` entries. Each catalog has:
+
+| Key | Meaning |
+| --- | --- |
+| `name` | Catalog name, also usable as the `database` connection parameter |
+| `location` | Data location; relative paths resolve against the catalog's storage root |
+| `storage` | Where the metadata store data comes from |
+| `ownership` | `managed`, `read-write` or `read-only`; a declaration, not an access control list |
+| `endpoint` | Address of a remote namespace |
+
+A database can be created with a location; when omitted, `[server]` `default_storage_location` plus the database name is used. Two databases with the same name cannot point at different locations.
+
+## Lifecycle measured
+
+Lifecycle objects are databases, schemas and tables. There are three states:
+
+| State | Visibility | Name resolution | Data |
+| --- | --- | --- | --- |
+| `live` | Visible in `pg_catalog` and `SHOW` | Visible | Kept |
+| `dropped` | Visible only in extension columns and with `INCLUDE DROPPED` | 42P01 | Kept |
+| `purged` | Not visible | 42P01 | Deleted |
+
+Create, drop, inspect state and restore; output captured with `psql -X -P pager=off` and trailing spaces stripped:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+DROP TABLE public.events;
+SELECT object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_name;
+RESTORE TABLE public.events;
+SELECT count(*) FROM public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP TABLE
+ object_name |  state
+-------------+---------
+ analytics   | live
+ events      | dropped
+ public      | live
+(3 rows)
+
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            2
+(1 row)
+```
+
+- `DROP` is a logical delete that leaves a dropped record; metadata store records, statistics, index records and data are kept.
+- `RESTORE` is the inverse of `DROP` and brings back the id, location, subtree and derived objects. Use the `AS` clause to restore under a new name.
+- `PURGE` is the only physical cleanup, has no inverse, and accepts dropped objects only. A partially completed `PURGE` can be rerun from its checkpoint, but such an object can no longer be restored.
+- Columns, indexes and statistics are derived objects; they follow their parent and have no independent state. The restored table above still counts 2 rows.
+- The `pg_relations` query above also lists the schema row: `public` comes with `analytics` and `events` is the table. A schema changes state together with its tables; see the schema lifecycle below.
+
+### Schema lifecycle
+
+`DROP SCHEMA` marks a schema and all its tables `dropped` in one step and keeps the datasets; `RESTORE SCHEMA` brings the whole subtree back to `live`, with the table data intact. Only `PURGE SCHEMA` deletes the schema and its tables' data. `DROP SCHEMA` does not accept `CASCADE` and returns `0A000`, because `DROP` already carries the subtree with it.
+
+Create the `analytics` database and a `staging` schema, write one row and drop the schema:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE OR REPLACE TABLE staging.events (id BIGINT, label VARCHAR);
+INSERT INTO staging.events VALUES (1, 'first');
+DROP SCHEMA staging;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+DROP SCHEMA
+ object_type | schema_name | object_name |  state
+-------------+-------------+-------------+---------
+ database    |             | analytics   | live
+ schema      | public      | public      | live
+ schema      | staging     | staging     | dropped
+ table       | staging     | events      | dropped
+(4 rows)
+```
+
+`CREATE SCHEMA` and `CREATE TABLE` return command tags and `DROP SCHEMA` returns `DROP SCHEMA`. After the drop, looking up `staging.events` by name returns `42P01`, while the records remain:
+
+```sql
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM staging.events;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+After a restore the schema and table are `live` again, the table is readable and still holds 1 row:
+
+```sql
+USE analytics;
+RESTORE SCHEMA staging;
+SELECT count(*) FROM staging.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            1
+(1 row)
+```
+
+After `PURGE SCHEMA` neither records nor data remain. `RESTORE SCHEMA ... AS <new_name>` restores under a new name and frees the old one, so a new schema can take that name:
+
+```sql
+USE analytics;
+DROP SCHEMA staging;
+PURGE SCHEMA staging;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ database    |             | analytics   | live
+ schema      | public      | public      | live
+(2 rows)
+```
+
+- After `DROP SCHEMA` the schema and its tables are `dropped` in `pg_relations`; `SHOW TABLES FROM analytics.staging` returns an empty table.
+- `RESTORE SCHEMA` restores the schema and its tables; it does not bring back data that a `PURGE` removed.
+- After `PURGE SCHEMA` those rows are gone from `pg_relations`; a later `RESTORE SCHEMA` returns `3F000` (schema does not exist).
+
+### Database lifecycle
+
+`DROP DATABASE` marks a database together with every schema and table in it `dropped`; `RESTORE DATABASE` restores the whole tree; `PURGE DATABASE` removes both records and data. The examples below use a separate location, `analytics-stage`, and leave `analytics` alone. Clear any leftover database of the same name first, then create, drop and inspect:
+
+```sql
+DROP DATABASE IF EXISTS analytics_stage;
+PURGE DATABASE IF EXISTS analytics_stage;
+CREATE DATABASE analytics_stage LOCATION '/tmp/hyleon-example/analytics-stage';
+CREATE SCHEMA analytics_stage.raw;
+CREATE TABLE analytics_stage.raw.events (id BIGINT);
+INSERT INTO analytics_stage.raw.events VALUES (1);
+DROP DATABASE analytics_stage;
+SELECT datname, state, storage, ownership FROM pg_catalog.pg_database WHERE datname = 'analytics_stage';
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics_stage' ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+ datname | state | storage | ownership
+---------+-------+---------+-----------
+(0 rows)
+
+ object_type |   object_name   |  state
+-------------+-----------------+---------
+ database    | analytics_stage | dropped
+ schema      | public          | dropped
+ schema      | raw             | dropped
+ table       | events          | dropped
+(4 rows)
+```
+
+`pg_database` lists only `live` databases, so querying it by name after `DROP DATABASE` returns 0 rows; the `dropped` state shows in the `database` row in `pg_relations`. `storage` and `ownership` are the declarations from the mount (not shown in `pg_relations`; read them from the live `pg_database` row or `SHOW DATABASES`). After a restore the whole tree is `live` and the data is still there:
+
+```sql
+RESTORE DATABASE analytics_stage;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics_stage';
+SELECT count(*) FROM analytics_stage.raw.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+     datname     | state
+-----------------+-------
+ analytics_stage | live
+(1 row)
+
+ count_star()
+--------------
+            1
+(1 row)
+```
+
+After `PURGE DATABASE` the `database` row in `pg_relations` is gone too and a later `RESTORE DATABASE` returns `42P01`. While a `dropped` record still holds the name, creating a database with the same name returns `42P07`: restore or purge first.
+
+```sql
+DROP DATABASE analytics_stage;
+PURGE DATABASE analytics_stage;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics_stage';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+### Error branches for object state
+
+`DROP` is idempotent with `IF EXISTS`; without it, a second drop returns `42P01`. `PURGE` accepts `dropped` objects only: on a `live` object it returns `42P01` (it refuses to purge a live table that still holds the name), and on an object that never existed it also returns `42P01`. Restoring an already purged object likewise returns `42P01` (table not found) or `3F000` (schema not found); a partially purged object cannot be `RESTORE`d and returns `55000`. A state change on a read-only catalog returns `25006`, while reads keep working.
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.life_err;
+PURGE TABLE IF EXISTS public.life_err;
+CREATE TABLE public.life_err (id BIGINT);
+-- ERROR: 42P01
+PURGE TABLE public.life_err;
+DROP TABLE public.life_err;
+-- ERROR: 42P01
+DROP TABLE public.life_err;
+-- ERROR: 42P07
+CREATE TABLE public.life_err (id BIGINT);
+CREATE OR REPLACE TABLE public.life_err (id BIGINT);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  42P01
+DROP TABLE
+ERROR:  42P01
+ERROR:  42P07
+CREATE TABLE
+```
+
+- A second `DROP` without `IF EXISTS` returns `42P01`; repeated `DROP` and `PURGE` with `IF EXISTS` return an `ok` result set.
+- `DROP` then `CREATE` of the same table hits the dropped record and returns `42P07`; only `CREATE OR REPLACE` replaces it explicitly (next section).
+- `RESTORE ... AS` restores under a new name and frees the old one; `RESTORE` never replaces a `live` object.
+- Catalog-level lifecycle DDL (`DROP`, `RESTORE`, `PURGE`, `CREATE`/`DROP DATABASE`) inside an explicit transaction returns `0A000`; roll back and retry outside a transaction. Table and schema DDL commits or rolls back with the transaction.
+
+After `DROP TABLE` the object is invisible by name but the catalog still shows a `dropped` row. The full set of SQLSTATEs for object state is in [Error codes](/en/appendixes/errors/).
+
+### CREATE OR REPLACE
+
+The dropped record holds the name, so plain `CREATE` on that name reports 42P07. `CREATE OR REPLACE` is an explicit replacement: it cleans up the dropped record and data first, then creates the new object.
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT);
+DROP TABLE public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT);
+INSERT INTO public.events VALUES (1);
+SELECT count(*) FROM public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ count_star()
+--------------
+            1
+(1 row)
+```
+
+Statistics and indexes are not inherited by the replacement; the new table only counts rows written with the new structure. `CREATE OR REPLACE` clears the dropped record and data and recreates the table, so no prior `PURGE` is needed.
+
+### Moving tables
+
+A table can change schema, or swap identities with another table; the metadata store record follows, and data is not copied. `SET SCHEMA` only changes the schema in the metadata store record; `location` stays the path chosen when the table was created:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first');
+CREATE SCHEMA IF NOT EXISTS archive;
+ALTER TABLE public.events SET SCHEMA archive;
+SELECT object_name, schema_name, location FROM pg_catalog.pg_relations
+WHERE object_name = 'events' AND catalog_name = 'analytics';
+ALTER TABLE archive.events SET SCHEMA public;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+CREATE SCHEMA
+ ok
+----
+(0 rows)
+
+ object_name | schema_name |                 location
+-------------+-------------+-------------------------------------------
+ events      | archive     | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ ok
+----
+(0 rows)
+```
+
+`SWAP WITH` swaps the identities of two tables: data and location follow the names, and both rows keep their `object_id` and `location`. The two tables below hold different labels, and after the swap each name reads back the other's data:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.events_shadow;
+PURGE TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events_shadow;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+CREATE TABLE public.events_shadow (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'live');
+INSERT INTO public.events_shadow VALUES (2, 'shadow');
+ALTER TABLE public.events SWAP WITH public.events_shadow;
+SELECT 'events' AS name, id, label FROM public.events
+UNION ALL
+SELECT 'events_shadow' AS name, id, label FROM public.events_shadow
+ORDER BY name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+     name      | id | label
+---------------+----+--------
+ events        |  2 | shadow
+ events_shadow |  1 | live
+(2 rows)
+```
+
+- `SET SCHEMA` does not copy data or change the location; a missing target schema or a table of the same name already there errors, so create the schema or rename first.
+- `SWAP WITH` needs two registered tables in the same catalog: a missing target returns `42P01` and a cross-catalog swap returns `0A000`.
+- `SET LOCATION` parses in the current version but always returns `0A000` at execution: a table's location is fixed when its dataset is created, and moving a dataset means copy plus row switch, which this version does not provide. To change location, create the table at the target location first, or use `CREATE TABLE ... LOCATION` to register a dataset that is already there.
+- A table in a read-only database cannot run `SET SCHEMA` (returns `25006`); after a schema change, update qualified names in queries, views, indexes and clients.
+- The full branches and error examples are in [ALTER TABLE](/en/sql-language/ddl/alter-table/) under "Moving tables" and "Read-only database refuses moves".
+
+## Reclamation examples
+
+Space is computed from dataset metadata at query time and never stored:
+
+| Function | Returns |
+| --- | --- |
+| `pg_relation_size` | File bytes referenced by the current dataset version |
+| `pg_total_relation_size` | File bytes under the dataset prefix, including old versions, indexes and deletion files |
+| `pg_reclaimable_bytes` | Bytes the next `VACUUM` removes; zero after `VACUUM` |
+| `pg_database_size` | Sum of `pg_total_relation_size` for all tables in the database, including dropped objects |
+
+Prepare one row and query the four measures (pass table names as qualified text; a three-part name cast with `::regclass` returns a null value):
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first');
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes,
+       pg_database_size('analytics') AS db_bytes;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ live_bytes | total_bytes | reclaimable_bytes | db_bytes
+------------+-------------+-------------------+----------
+        634 |        1546 |               392 |     1546
+(1 row)
+```
+
+`OPTIMIZE` compacts data and produces a new version without reclaiming disk; `VACUUM` removes old versions outside the retained set and unreferenced files. Run them separately, or space or fragments remain. Byte counts vary with data volume and run count; examples show column names and scale only.
+
+## Physical cleanup examples
+
+Drop and purge the demo table, then list tables:
+
+```sql
+USE analytics;
+DROP TABLE public.events;
+PURGE TABLE public.events;
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+- After `PURGE` neither `pg_relations` nor `SHOW TABLES` shows the object; data is deleted and cannot be restored.
+- `CREATE DATABASE`, `DROP SCHEMA` and similar statements return an `ok` result set on the server, while `DROP TABLE` and `DROP INDEX` return a `Count` result set; `CREATE INDEX` modes return `Mode`, `Target` and `MetricsJSON`, recorded as measured.
+- `pg_relations` queries list `database`, `schema` and `table` rows; `state` is `live` or `dropped`.
+- Run the example blocks in order in one session: `USE analytics` makes later blocks resolve to `analytics`; in a new session switch to `analytics` first.
+- Example locations are `/tmp/hyleon-example/...`; in your deployment they resolve against the configured storage root.
+
+## Limits
+
+| Scenario | Behaviour |
+| --- | --- |
+| Same-named live object | 42P07 |
+| Same-named dropped record | 42P07; `RESTORE` or `PURGE` first |
+| `PURGE` on a live object | 42P01: refuses to purge a live object that still holds the name |
+| `RESTORE` after a partially purged object | 55000 |
+| `RESTORE` of a purged or missing object | 42P01 (table or database not found) or 3F000 (schema not found) |
+| Catalog-level lifecycle DDL inside an explicit transaction | 0A000 |
+| State change on a read-only catalog | 25006 |
+| Concurrent DDL hits an old row version | 40001, retryable |
+| `PURGE` target dataset still referenced by another row | Rejected; handle referencing objects first |
+
+## Related
+
+- [Metadata store and catalogs](/en/internals/metadata/)
+- [Data storage](/en/internals/data-plane/)
+- [System catalogs](/en/internals/system-catalogs/)
+- [Maintenance](/en/administration/maintenance/)
+- [Multi-tenant isolation design guide](/en/sql-language/guides/multi-tenant-isolation/): tenant catalog locations, drop and restore.
+- [Backup and restore](/en/administration/backup-and-restore/)

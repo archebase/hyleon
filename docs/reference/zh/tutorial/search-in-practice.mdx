@@ -1,0 +1,432 @@
+---
+title: 检索实战：向量、全文与混合检索对照
+description: 快速开始：在一张带向量列和文本列的小表上同时跑三种检索，对比分数与过滤时机，核对计划，并逐个触发错误分支。
+sidebar:
+  order: 46
+---
+
+## 本章范围
+
+[向量检索](/tutorial/vector-search/)与[全文检索与混合检索](/tutorial/full-text-and-hybrid-search/)分开介绍了两种检索的写法；本页把它们放到同一张表上，用同一组查询向量和查询文本对照三种检索的返回列与分数，再看过滤时机、计划与六类常见错误。语法与参数见[向量检索](/sql-language/vector-search/)、[全文检索](/sql-language/full-text-search/)与[混合检索](/sql-language/hybrid-search/)；索引参数与限制见[全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)与[向量检索完整指南](/sql-language/guides/vector-search/)；原理见[检索是怎么工作的](/sql-language/how-retrieval-works/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，全页只依赖 `analytics.public.events`。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；`MetricsJSON`、`size_bytes`、数据版本与索引路径随实例、数据与执行历史变化，比较时看列名、行数与排序。每块 SQL 都在上一块之后继续执行；换会话时先执行 `USE analytics;`。
+
+## 1. 准备库与对照表
+
+重建 `analytics` 库并切换进去：`DROP DATABASE IF EXISTS` 与 `PURGE DATABASE IF EXISTS` 让准备块可以整块重跑，`PURGE` 会物理删除旧数据集目录，只在示例库上执行。然后建表（先 `DROP` 再 `PURGE` 同名表，让准备块可以整块重跑），四行数据同时带 `FLOAT[4]` 向量列与文本列：第 `1` 行向量是查询向量的同一方向，第 `2` 行离它最远，第 `1`、`2` 行的文本都含 `brown` 与 `dog`：
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+```
+
+```sql
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id        BIGINT,
+  label     VARCHAR,
+  body      VARCHAR,
+  embedding FLOAT[4]
+);
+INSERT INTO public.events VALUES
+  (1, 'one',   'the quick brown fox jumps over the lazy dog', [1, 0, 0, 0]::FLOAT[4]),
+  (2, 'two',   'a brown dog naps in the sun',                [0, 1, 0, 0]::FLOAT[4]),
+  (3, 'three', 'fox cubs play by the river',                 [0.8, 0.2, 0, 0]::FLOAT[4]),
+  (4, 'four',  'sunny morning at the river bank',            [0, 0, 1, 0]::FLOAT[4]);
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+```
+
+`body` 是文本列，`embedding` 是定长向量列。下面先用 `[1, 0, 0, 0]` 作查询向量、`'brown dog'` 作查询文本；第 `2` 行与第 `4` 行在 `l2` 平方距离上并列 `2`，排序都补第二排序键 `id`。
+
+## 2. 建向量索引与全文索引
+
+在 `embedding` 上建一个分区的 `IVF_FLAT` 索引，再在 `body` 上建默认参数的倒排索引。两条语句都返回 `Mode`、`Target`、`MetricsJSON` 三列；`MetricsJSON` 里的版本前后值与 `size_bytes` 随实例与数据变化：
+
+```sql
+USE analytics;
+CREATE INDEX events_embedding_idx ON public.events
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+CREATE INDEX events_body_idx ON public.events USING INVERTED (body);
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1208,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_body_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":4361,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`WITH` 选项不在放行表里返回 `58030`；不带 `WITH` 时向量索引用默认的 `metric_type = 'l2'` 与 `num_partitions = 256`，小表上把分区数设小。索引建好后再用 `SHOW INDEXES` 核对覆盖行数：
+
+```sql
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+      index_name      | index_type |  columns  | rows_indexed | size_bytes |                 details
+----------------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_body_idx      | INVERTED   | body      |            4 |       4361 | {}
+ events_embedding_idx | IVF_FLAT   | embedding |            4 |       1208 | {"num_partitions":1,"metric_type":"L2"}
+(2 rows)
+```
+
+`details` 回显 `WITH` 里被接受的选项，向量索引的 `metric_type` 显示为大写 `L2`；`rows_indexed` 是索引覆盖的活跃行数，和表行数核对。
+
+## 3. 向量近邻检索
+
+用查询向量 `[1, 0, 0, 0]` 取最近 5 行。分数是 `l2` 平方距离，越小越近；结果顺序不保证，写 `ORDER BY _distance, id` 固定顺序：
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 5)
+ORDER BY _distance, id;
+```
+
+```text
+ id | label | _distance
+----+-------+-----------
+  1 | one   |         0
+  3 | three |      0.08
+  2 | two   |         2
+  4 | four  |         2
+(4 rows)
+```
+
+第 `1` 行是查询向量本身，距离为 `0`；第 `3` 行四个维度各差 `0.2`、`0.2`、`0`、`0`，平方和 `0.08`；第 `2` 行与第 `4` 行各有一个维度差 `1`，平方和都是 `2`，靠 `id` 决定先后。阈值也按平方设，不要先开方再比较。
+
+## 4. 全文检索与混合检索
+
+同样的数据换成文本查询 `'brown dog'`：`lance_fts` 返回命中的行和 `_score`，`lance_hybrid_search` 同时给 `_distance`、`_score` 与 `_hybrid_score`。只被一路命中的行，另一路的列是 NULL：
+
+```sql
+SELECT id, label, _score
+FROM lance_fts('analytics.public.events', 'body', 'brown dog', k => 3)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id | label |  _score
+----+-------+-----------
+  2 | two   | 1.4523084
+  1 | one   |  1.219939
+(2 rows)
+```
+
+两行都命中 `brown` 与 `dog`，第 `2` 行命中的词更多、文本更短，分数更高。同样的文本走混合检索时再叠上向量一路：
+
+```sql
+SELECT id, label, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+  'body', 'brown dog', k => 3, alpha => 0.5)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id | label | _distance |  _score   | _hybrid_score
+----+-------+-----------+-----------+---------------
+  1 | one   |         0 |  1.219939 |           0.5
+  2 | two   |         2 | 1.4523084 |           0.5
+  3 | three |      0.08 |           |          0.48
+(3 rows)
+```
+
+混合分最高的是两路都靠近的行；第 `3` 行只被向量一路命中，`_score` 为空，仍按向量一路给出 `_hybrid_score`。`alpha` 越大越偏向向量：调到 `1` 只剩向量一路，调到 `0.2` 时融合分更偏向文本一路：
+
+```sql
+SELECT id, label, _distance, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+  'body', 'brown dog', k => 2, alpha => 1)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id | label | _distance | _hybrid_score
+----+-------+-----------+---------------
+  1 | one   |         0 |             1
+  3 | three |      0.08 |          0.96
+(2 rows)
+```
+
+```sql
+SELECT id, label, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+  'body', 'brown dog', k => 3, alpha => 0.2)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id | label | _distance |  _score   | _hybrid_score
+----+-------+-----------+-----------+---------------
+  2 | two   |         2 | 1.4523084 |           0.8
+  1 | one   |         0 |  1.219939 |           0.2
+  3 | three |      0.08 |           |         0.192
+(3 rows)
+```
+
+`alpha => 0.2` 时文本一路排在最前：`_score` 高是第 `2` 行，融合分就是 `0.8`；第 `3` 行只被向量一路命中，`_score` 为空，融合分 `0.192`。`alpha => 0` 时所有文本未命中的行融合分并列 `0`，顺序不保证，需要固定结果时把 `alpha` 调大或加外层 `WHERE _hybrid_score > 0`。
+
+## 5. 过滤时机
+
+`prefilter` 决定外层 `WHERE` 在检索之前还是之后生效。默认 `prefilter => false`：先取前 `k` 行候选，再过滤，可能剩下 0 行；`prefilter => true`：先按条件缩小范围再检索。取最近 2 行并排除第 `1` 行对比：
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 2)
+ORDER BY _distance, id;
+```
+
+```text
+ id | label | _distance
+----+-------+-----------
+  1 | one   |         0
+  3 | three |      0.08
+(2 rows)
+```
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 2)
+WHERE label = 'four';
+```
+
+```text
+ id | label | _distance
+----+-------+-----------
+(0 rows)
+```
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 2, prefilter => true)
+WHERE label = 'four';
+```
+
+```text
+ id | label | _distance
+----+-------+-----------
+  4 | four  |         2
+(1 row)
+```
+
+前两条说明“先取前 k 行再过滤”：候选 `{one, three}` 里没有 `four`，所以返回 0 行；开了 `prefilter` 后先在满足条件的行里检索，第 `4` 行虽然距离最远也能返回。混合检索同样接受 `prefilter`，过滤条件写在外层 `WHERE`：
+
+```sql
+SELECT id, label
+FROM lance_hybrid_search(
+  'analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+  'body', 'brown dog', k => 3, prefilter => true)
+WHERE id <> 1
+ORDER BY id;
+```
+
+```text
+ id | label
+----+-------
+  2 | two
+  3 | three
+  4 | four
+(3 rows)
+```
+
+`filter` 是另一条路：它把谓词字符串交给检索直接执行，只在挂载为 catalog 的表上可用。普通表上写 `filter` 返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 2, filter => 'id = 3');
+```
+
+```text
+ERROR:  22P02
+```
+
+## 6. 用 EXPLAIN 核对检索计划
+
+检索也是查询计划的一部分：`EXPLAIN` 里能看到检索节点与它读的数据集。先看一次向量检索的计划：
+
+```sql
+EXPLAIN SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 3);
+```
+
+```text
+  explain_key  |                 explain_value
+---------------+------------------------------------------------
+ physical_plan | LanceVectorSearch_1, path=events.lance, rows=1+
+               |
+(1 row)
+```
+
+计划里的路径与行数随实例、数据集与执行历史变化，只看节点类型与读的数据集名称。`use_index => false` 强制走扫描，适合作精确基线：结果与带索引时一致，但要注意扫描没有候选截断；大表上不要这样跑：
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 5, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id | label | _distance
+----+-------+-----------
+  1 | one   |         0
+  3 | three |      0.08
+  2 | two   |         2
+  4 | four  |         2
+(4 rows)
+```
+
+## 7. 错误分支
+
+下面六类错误都在同一张表上触发，错误块只留 SQLSTATE；混合检索的完整错误表见[混合检索](/sql-language/hybrid-search/)。查询向量维度与列不一致返回 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0]::FLOAT[2], k => 1);
+```
+
+```text
+ERROR:  58030
+```
+
+`k => 0` 返回 `22P02`；空查询向量返回 `42804`；对普通列或不存在的表返回 `58030`；`lance_fts` 的文本列传成向量列返回 `58030`；混合检索的 `alpha` 超出 0 到 1 返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 0);
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', []::FLOAT[0]);
+```
+
+```text
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.events', 'label', [1, 0, 0, 0]::FLOAT[4], k => 1);
+```
+
+```text
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.no_such', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 1);
+```
+
+```text
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT * FROM lance_fts('analytics.public.events', 'embedding', 'brown', k => 1);
+```
+
+```text
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], 'body', 'brown', k => 1, alpha => 1.5);
+```
+
+```text
+ERROR:  22P02
+```
+
+| 错误 | SQLSTATE | 触发条件 |
+| --- | --- | --- |
+| 维度不符 | `58030` | 查询向量长度与向量列维度不一致 |
+| `k` 不是正数 | `22P02` | `k => 0` 或更小 |
+| 空查询向量 | `42804` | 查询向量是空数组 |
+| 列类型不对 | `58030` | 向量列位置放普通列，文本列位置放向量列 |
+| 表不存在 | `58030` | 路径里的表不在当前 schema |
+| `alpha` 越界 | `22P02` | `alpha` 小于 0 或大于 1 |
+
+## 8. 清理
+
+示例对象在 `analytics` 库里；用完删表或整库清理。`PURGE DATABASE` 会物理删除数据集目录，只在示例库上执行：
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 9. 限制与相关
+
+- 三种检索都返回原表列再加检索列；`lance_vector_search` 追加 `_distance`，`lance_fts` 追加 `_score`，`lance_hybrid_search` 追加 `_distance`、`_score` 与 `_hybrid_score`。结果顺序只有写 `ORDER BY` 才确定。
+- 向量列必须是定长数组，维度要与查询向量一致；没有索引时扫描全表，结果是精确的，有索引时是近似检索。
+- 全文检索的分词器与 `stem` 参数要改索引并重建；查询串不解析布尔运算符与短语。

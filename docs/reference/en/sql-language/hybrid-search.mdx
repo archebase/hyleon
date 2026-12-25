@@ -1,0 +1,383 @@
+---
+title: Hybrid search
+description: lance_hybrid_search syntax, arguments, score fusion, index writing and limits, with measured output for each block.
+sidebar:
+  order: 8
+---
+
+## Scope
+
+`lance_hybrid_search` is a table function: it runs a vector KNN search and a full-text search together, ranks the rows by a fused score and returns them. Neither side needs an index; without one that side scans the data. This page gives the syntax, arguments, score fusion and how to write the indexes. For tuning and recall evaluation see the [full-text and hybrid search guide](/en/sql-language/guides/full-text-and-hybrid-search/); the component functions are in [Vector search](/en/sql-language/vector-search/) and [Full-text search](/en/sql-language/full-text-search/).
+
+Examples run in the `analytics` database, `public` schema; the setup block at the start can be re-run as a whole. Output is captured with `psql -X -P pager=off` and trailing spaces removed; error blocks set `\set VERBOSITY sqlstate` first and keep only the SQLSTATE. `MetricsJSON`, `size_bytes`, dataset versions and the instance directory in index paths vary by instance, data and execution history; the prose only explains what the fields mean.
+
+## Syntax
+
+```text
+lance_hybrid_search(<path>, <vector_column>, <vector>, <text_column>, <text>
+                    [, k => 10, alpha => 0.5, oversample_factor => 4,
+                       nprobes => N, refine_factor => N,
+                       use_index => true, prefilter => false])
+```
+
+| Form | Writing |
+| --- | --- |
+| Positional arguments | All five are required: dataset, vector column, query vector, text column and query text. |
+| Named arguments | `name => value`, in any order and omittable; every one has a default. |
+| Table function call | Appears in the `FROM` clause and can take `WHERE` and `ORDER BY`. |
+
+## Arguments
+
+Positional arguments:
+
+| Argument | Type | Notes | Error conditions |
+| --- | --- | --- | --- |
+| `<path>` | VARCHAR | A table name or a dataset path. Table names resolve through `search_path`. | A missing table or column returns `58030`. |
+| `<vector_column>` | VARCHAR | The vector column; must be a fixed-size array `FLOAT[N]` or `DOUBLE[N]`. | A plain column or a variable-length list returns `58030`. |
+| `<vector>` | `FLOAT[]` or `DOUBLE[]` | The query vector; the dimension must match the column and the array must not be empty. | A dimension mismatch returns `58030`. |
+| `<text_column>` | VARCHAR | The text column to search. | A non-text column returns `58030`. |
+| `<text>` | VARCHAR | The query text. | Too few positional arguments return `42883`. |
+
+Named arguments:
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `k` | BIGINT | 10 | Rows to return; must be greater than 0. |
+| `alpha` | FLOAT | 0.5 | Fusion weight from 0 to 1; larger values favour the vector side. |
+| `oversample_factor` | INTEGER | 4 | Each side contributes `k × oversample_factor` rows to fusion; must be at least 1. |
+| `nprobes` | BIGINT | unset | Partitions probed by the vector search; must be greater than 0. |
+| `refine_factor` | BIGINT | unset | Re-ranking multiplier for the vector search; must be greater than 0. |
+| `use_index` | BOOLEAN | `true` | When true, the vector side uses the vector index; without an index it falls back to a scan. |
+| `prefilter` | BOOLEAN | `false` | When true, apply the outer `WHERE` before searching. |
+
+- `k => 0`, `oversample_factor => 0`, `alpha => 1.5`, `nprobes => 0` and `refine_factor => 0` all return `22P02`.
+- There is no `explain_verbose` argument; passing it returns `42804`.
+- The `filter` keyword is accepted but ignored and gives the same result as omitting it; filter with an outer `WHERE`, see [Filtering](#filtering).
+
+## Description
+
+- Positional arguments select the dataset, vector column, query vector, text column and query text; named arguments control the fusion weight, candidate multiplier and filtering timing.
+- The result carries every column of the dataset plus three FLOAT columns: `_distance`, `_score` and `_hybrid_score`; rows are ordered by `_hybrid_score` descending. A row hit by only one side has NULL on the other side's column.
+- Each side takes `k × oversample_factor` candidates and merges them by row; the fused score is `alpha` × vector similarity + `(1 - alpha)` × text score, with each term normalized by the batch minimum and maximum, then the top `k` rows are taken.
+- The vector-side metric is decided by the vector index `metric_type` (default `l2`, returning a squared distance); without an index it scans with `l2`. Text-side matching rules are in [Full-text search](/en/sql-language/full-text-search/).
+
+## Example table
+
+Create the `analytics` database, switch into it, create the table with a vector column and insert three rows; every following section uses this table:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id        BIGINT,
+  label     VARCHAR,
+  text      VARCHAR,
+  embedding FLOAT[4]
+);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy', [0.1, 0.2, 0.3, 0.4]::FLOAT[4]),
+  (2, 'two',   'document two dog',   [0.9, 0.1, 0.1, 0.5]::FLOAT[4]),
+  (3, 'three', 'other text puppy',   [0.4, 0.3, 0.2, 0.1]::FLOAT[4]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `DROP TABLE` plus `PURGE TABLE` makes the setup re-runnable; recreating a table without purging returns `42P07`.
+- Declare the vector column `FLOAT[N]` or `DOUBLE[N]` and the text column `VARCHAR`; an inserted vector must match the declared dimension.
+
+## Hybrid search without indexes
+
+With no index on either side the search scans the data: the vector side uses the squared `l2` distance, the text side matches the raw text exactly. The query vector is close to row `1` and the text `puppy` hits rows `1` and `3`; row `2` is hit only by the vector side, so `_score` is NULL:
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.5)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id | _distance  |   _score   | _hybrid_score
+----+------------+------------+---------------
+  1 |          0 | 0.47000363 |          0.75
+  3 | 0.20000002 | 0.47000363 |     0.6071428
+  2 |  0.6999999 |            |             0
+(3 rows)
+```
+
+- A row hit by only one side has NULL on the other column; row `2` has no text score.
+- The fused score normalizes each side by its batch minimum and maximum and then weights them; with `alpha => 0.5` row `1`'s `0.75` and row `3`'s `0.6071428` both draw on the two sides.
+- Rows are ordered by `_hybrid_score` descending; `ORDER BY _hybrid_score DESC, id` fixes the order on ties.
+
+## Writing indexes
+
+Each side can have an index: an `IVF_*` index on the vector column and an `INVERTED` index on the text column. With the indexes, the vector side computes `_distance` using the index metric and the text side matches after tokenizer normalization:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE INDEX events_idx ON analytics.public.events
+  USING IVF_FLAT (embedding) WITH (num_partitions = 1, metric_type = 'l2');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SHOW INDEXES FROM analytics.public.events;
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.5)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | index_type |  columns  | rows_indexed | size_bytes |                 details
+-----------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_idx      | IVF_FLAT   | embedding |            3 |       1144 | {"num_partitions":1,"metric_type":"L2"}
+ events_text_idx | INVERTED   | text      |            3 |       3900 | {}
+(2 rows)
+
+ id | _distance  |   _score   | _hybrid_score
+----+------------+------------+---------------
+  3 | 0.20000002 | 0.52354836 |     0.8571428
+  1 |          0 | 0.44713858 |           0.5
+  2 |  0.6999999 |            |             0
+(3 rows)
+```
+
+- With the text index the text scores are recomputed after tokenizer normalization (row `3` `0.52354836`, row `1` `0.44713858`) and the fused scores change with them; `_distance` still uses the squared `l2` distance.
+- Index names are unique per instance; each side may have one index, or neither side may have any.
+- Vector index parameters are in [Vector search](/en/sql-language/vector-search/); text index parameters are in [Full-text search](/en/sql-language/full-text-search/).
+
+## Fusion weight alpha
+
+A larger `alpha` favours the vector side and a smaller one favours the text side. The query vector is close to row `1`, and `puppy` hits rows `1` and `3`:
+
+```sql
+SELECT id, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.9)
+ORDER BY _hybrid_score DESC, id;
+SELECT id, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.1)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id | _hybrid_score
+----+---------------
+  1 |           0.9
+  3 |     0.7428571
+  2 |             0
+(3 rows)
+
+ id | _hybrid_score
+----+---------------
+  3 |     0.9714285
+  1 |           0.1
+  2 |             0
+(3 rows)
+```
+
+- `alpha => 0.9` leans towards the vector side and row `1` comes first; `alpha => 0.1` leans towards text and row `3` comes first.
+- `alpha` must be between 0 and 1; an out-of-range or non-finite value returns `22P02`.
+- A larger `oversample_factor` brings more candidates into fusion and makes it steadier at a higher cost; the tuning order is in the [full-text and hybrid search guide](/en/sql-language/guides/full-text-and-hybrid-search/).
+
+## Filtering
+
+Hybrid search filters with an outer `WHERE`; with `prefilter => true` the outer condition is applied before the search, and fewer than `k` rows may come back:
+
+```sql
+SELECT id, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.5, prefilter => true)
+WHERE label = 'three'
+ORDER BY _hybrid_score DESC, id;
+SELECT id
+FROM lance_hybrid_search(
+  'analytics.public.events',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'text', 'puppy',
+  k => 5, alpha => 0.5)
+WHERE label = 'three'
+ORDER BY id;
+```
+
+```text
+ id | _hybrid_score
+----+---------------
+  3 |           0.5
+(1 row)
+
+ id
+----
+  3
+(1 row)
+```
+
+- `prefilter => false` (the default) takes `k` rows first and then filters, so a highly selective condition may return fewer than `k` rows; `prefilter => true` filters first and then searches.
+- The `filter` keyword is accepted but ignored; filter with an outer `WHERE`. `prefilter => true` works with the outer `WHERE`.
+- Tables mounted as a catalog also filter with an outer `WHERE`.
+
+## Plan
+
+Use `EXPLAIN (FORMAT JSON)` and read `extra_info` in `physical_plan`: search mode, `k`, both sides' parameters, `alpha`, `oversample_factor` and the index state are all there; without an index the index state shows `(flat scan)`:
+
+```sql
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'text', 'puppy', k => 5, alpha => 0.5);
+```
+
+```text
+  explain_key  |                             explain_value
+---------------+------------------------------------------------------------------------
+ physical_plan | [                                                                     +
+               |     {                                                                 +
+               |         "name": "LANCE_HYBRID_SEARCH",                                +
+               |         "children": [],                                               +
+               |         "extra_info": {                                               +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |             "Lance Search Backend": "dataset_scan",                   +
+               |             "Lance Search Mode": "hybrid",                            +
+               |             "Lance K": "5",                                           +
+               |             "Lance Prefilter": "false",                               +
+               |             "Lance Dataset Cache Hit": "false",                       +
+               |             "Lance FTS Index": "events_text_idx",                     +
+               |             "Lance Vector Column": "embedding",                       +
+               |             "Lance Text Column": "text",                              +
+               |             "Lance Vector Query Dim": "4",                            +
+               |             "Lance Text Query": "puppy",                              +
+               |             "Lance Nprobes": "0",                                     +
+               |             "Lance Refine Factor": "0",                               +
+               |             "Lance Use Index": "true",                                +
+               |             "Lance Alpha": "0.500000",                                +
+               |             "Lance Oversample Factor": "4",                           +
+               |             "Projections": "id",                                      +
+               |             "Estimated Cardinality": "1"                              +
+               |         }                                                             +
+               |     }                                                                 +
+               | ]
+(1 row)
+```
+
+- The path and the dataset cache hit in the plan vary by instance and execution history; read the index state and bind plan to tell whether the index was used.
+- A plain `EXPLAIN` shows only the operator name and none of these details.
+- To see which indexes a table has, run `SHOW INDEXES FROM <table>`.
+
+## Errors
+
+Each error below was measured on this instance; the value after `-- ERROR:` is the SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', k => 0);
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', oversample_factor => 0);
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', alpha => 1.5);
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', nprobes => 0);
+-- ERROR: 22P02
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', refine_factor => 0);
+-- ERROR: 42804
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy', explain_verbose => true);
+-- ERROR: 42883
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'embedding', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text');
+-- ERROR: 58030
+SELECT * FROM lance_hybrid_search('analytics.public.events', 'label', [0.1,0.2,0.3,0.4]::FLOAT[4], 'text', 'puppy');
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42883
+ERROR:  58030
+```
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `22P02` | `k`, `nprobes` or `refine_factor` is zero or negative; `oversample_factor` is below 1; `alpha` is out of range. | Pass values in range; omit `nprobes` and `refine_factor` to use the defaults. |
+| `42804` | A named argument does not exist (such as `explain_verbose`). | Drop it; use `EXPLAIN (FORMAT JSON)` for plan details. |
+| `42883` | Fewer than five positional arguments; no matching function signature. | Pass all five positional arguments. |
+| `58030` | The vector column is not a fixed-size array; the text column is not a text type; table or column missing. | Declare `FLOAT[N]` or `DOUBLE[N]`; check the table name and `search_path`. |
+
+- Error messages are English; the SQLSTATE is the stable classification; this page fixes only the SQLSTATE and the trigger.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| Fewer than `k` rows returned | An outer `WHERE` filters after retrieval | Raise `k`, or use `prefilter => true` |
+| The search returns rows without indexes | Each side falls back to a scan | Use the scan result as a baseline before indexing to check recall |
+| Change `alpha` and the order changes | Fusion is a normalized weighted sum of both sides | Fix `k` and `oversample_factor` first, then tune `alpha` |
+| Row order not fixed | Rows are ordered only by `_hybrid_score`; ties depend on input | Add a second sort key `id` |
+| `filter` has no effect | The keyword is ignored | Use an outer `WHERE`, or `prefilter => true` |
+| Text side is case-sensitive | Without an inverted index matching is exact on the raw text | Create an `INVERTED` index, or query with the original case |
+| New rows not covered by an index | An index does not cover new fragments automatically | Rebuild the index or run index maintenance |
+
+## Related
+
+- [Full-text and hybrid search guide](/en/sql-language/guides/full-text-and-hybrid-search/)
+- [How retrieval works](/en/sql-language/how-retrieval-works/)
+- [Vector search](/en/sql-language/vector-search/)
+- [Full-text search](/en/sql-language/full-text-search/)
+- [CREATE INDEX](/en/sql-language/ddl/create-index/)
+- [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/)
+- [Functions and operators](/en/sql-language/functions-and-operators/)

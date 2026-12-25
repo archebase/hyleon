@@ -1,0 +1,539 @@
+---
+title: 整库复制与跨 catalog 迁移
+description: 快速开始：用 COPY FROM DATABASE 在 catalog 之间搬整库，覆盖默认复制、(SCHEMA) 与 (DATA) 两种限定、迁移后核对、事务回滚、错误分支与清理。
+sidebar:
+  order: 65
+---
+
+## 本章范围
+
+完成[存储与生命周期](/tutorial/lifecycle/)与[备份与恢复](/tutorial/backup-restore/)后，用本页练习把一整库对象搬进另一个 catalog：先建一个带表、索引、视图与序列的源库，再用 `COPY FROM DATABASE` 的三种形态各搬一次，搬到目标后逐项核对，最后看事务里的回滚与出错时的 SQLSTATE。本页只走最短路径，讲清默认复制、`(SCHEMA)` 与 `(DATA)` 的差别与结果集；语句形态与对象范围的完整规则见[整库复制完整指南](/sql-language/guides/database-copy/)，数据库的创建、位置与只读注册见[数据库操作指南](/sql-language/guides/databases/)，只读边界见[只读模式完整指南](/sql-language/guides/read-only-operations/)。本页示例在验证实例上执行，`analytics` 为源库、`analytics_copy` 为目标库，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 1. 准备源库与目标库
+
+先清掉同名库再建 `analytics`（位置固定写 `/tmp/hyleon-example/analytics`），建一张表 `public.events` 写入三行，再给表建 BTREE 索引 `events_idx`、视图 `events_v` 与序列 `events_seq`。最后建一个空的目标库 `analytics_copy`，后面各节都从它开始复制：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+DROP DATABASE IF EXISTS analytics_copy;
+PURGE DATABASE IF EXISTS analytics_copy;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, ts TIMESTAMPTZ);
+INSERT INTO public.events VALUES (1, 'login', '2026-01-01 00:00:00+00'), (2, 'logout', '2026-01-02 00:00:00+00'), (3, 'signup', '2026-01-03 00:00:00+00');
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+CREATE VIEW public.events_v AS SELECT id, label FROM public.events;
+CREATE SEQUENCE public.events_seq;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+CREATE VIEW
+CREATE SEQUENCE
+ id | label
+----+--------
+  1 | login
+  2 | logout
+  3 | signup
+(3 rows)
+```
+
+- `DROP DATABASE` 与 `PURGE DATABASE` 都返回服务端真实的 `ok` 结果集（`ok` + 分隔线 + `(0 rows)`），按实测照录；`PURGE` 只清理已 `dropped` 的对象，所以每次都是先 `DROP` 再 `PURGE`。
+- `CREATE INDEX` 返回 `Mode`、`Target` 与 `MetricsJSON` 三列：`rows_indexed`、`size_bytes` 与 `dataset_version_*` 随数据与执行次数变化，正文只解释字段口径。
+- 目标库的名字是 `analytics_copy`，源库是 `analytics`；两者都写全名，复制语句里不写 schema 或表名。
+
+## 2. 默认复制：整库搬进另一个 catalog
+
+目标 catalog 先建好并保持为空，再用默认形态把 `analytics` 整库复制到 `analytics_copy`：
+
+```sql
+USE hyleon;
+CREATE DATABASE analytics_copy LOCATION '/tmp/hyleon-example/analytics_copy';
+COPY FROM DATABASE analytics TO analytics_copy;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+- 默认复制返回一行 `Success` 结果集（表头 `Success`、分隔线 `---------`、`(0 rows)`），与 `ATTACH`、`PREPARE` 的返回形态一致，不打印 `CREATE TABLE` 这类命令标签。
+- 复制是在服务端展开成多条语句执行的，但整条语句作为一个整体提交；中途失败不会留下半个 schema 或半张表。
+
+切进目标库，按对象逐项核对：schema、表、行与视图都在，`location` 指向目标库自己的目录：
+
+```sql
+USE analytics_copy;
+SHOW SCHEMAS;
+SHOW TABLES;
+SELECT id, label FROM public.events ORDER BY id;
+SELECT table_name FROM information_schema.views WHERE table_catalog = current_database() ORDER BY table_name;
+```
+
+```text
+SET
+  name  | state |                 location
+--------+-------+------------------------------------------
+ public | live  | /tmp/hyleon-example/analytics_copy/public
+(1 row)
+
+  name  | state |                    location
+--------+-------+------------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics_copy/events.lance
+(1 row)
+
+ id | label
+----+--------
+  1 | login
+  2 | logout
+  3 | signup
+(3 rows)
+
+ table_name
+------------
+ events_v
+(1 row)
+```
+
+- `SHOW TABLES` 在目标库只看得到 `events`，但默认复制同时带走了索引 `events_idx`、视图 `events_v` 与序列 `events_seq`；索引、视图与序列不是表，不占 `SHOW TABLES` 的行。
+- `information_schema.views` 按当前 catalog（`current_database()`）过滤，不带过滤会跨 catalog 列出同名视图。
+- 目标库的 `location` 是目标库自己的路径，不是源库路径的别名：复制是独立的拷贝，之后对任一侧的写入互不影响。
+
+用 `pg_class` 的 `relkind` 把三类对象一次看全：`r` 表、`v` 视图、`S` 序列：
+
+```sql
+USE analytics_copy;
+SELECT relname, relkind FROM pg_catalog.pg_class WHERE relkind IN ('S', 'v', 'r') ORDER BY relkind, relname;
+```
+
+```text
+SET
+  relname   | relkind
+------------+---------
+ events_seq | S
+ events     | r
+ events_v   | v
+(3 rows)
+```
+
+- `pg_class` 里的对象与源库同名同类型；索引与视图的定义随复制一起建立，不需要手工重建。
+
+## 3. 只复制结构：`(SCHEMA)`
+
+`(SCHEMA)` 只建对象定义，不搬行。目标库为空库时执行，schema、表、索引、视图与序列都会建出来，表里 0 行：
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_copy;
+PURGE DATABASE IF EXISTS analytics_copy;
+CREATE DATABASE analytics_copy LOCATION '/tmp/hyleon-example/analytics_copy';
+COPY FROM DATABASE analytics TO analytics_copy (SCHEMA);
+USE analytics_copy;
+SHOW TABLES;
+SELECT count(*) AS events_rows FROM public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+SET
+  name  | state |                    location
+--------+-------+------------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics_copy/events.lance
+(1 row)
+
+ events_rows
+-------------
+           0
+(1 row)
+```
+
+- `(SCHEMA)` 也返回一行 `Success` 结果集；它建出的是空表，行要另用 `(DATA)` 或 `INSERT` 补。
+- `(SCHEMA)` 不是幂等的：目标已有同名对象时再执行一次会报 `42P07`，不覆盖。
+
+## 4. 只复制数据：`(DATA)`
+
+`(DATA)` 只把源表的行追加进目标已有同名表，不建对象。目标上一步已经由 `(SCHEMA)` 建好了表结构，现在把三行数据补进去，再核对：
+
+```sql
+USE hyleon;
+COPY FROM DATABASE analytics TO analytics_copy (DATA);
+USE analytics_copy;
+SELECT count(*) AS events_rows FROM public.events;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+SET
+ events_rows
+-------------
+           3
+(1 row)
+
+ id | label
+----+--------
+  1 | login
+  2 | logout
+  3 | signup
+(3 rows)
+```
+
+- `(DATA)` 返回 `Count` 结果集：每张被复制的源表占一行，值是追加的行数；顺序按表名排序，与源表的创建顺序无关。
+- `(DATA)` 不做去重，也不做列映射：目标是「结构已有、数据为空」时正好补齐；若目标已有同键的行，再执行一次会把同样的行再追加一遍。
+
+重复执行一次 `(DATA)` 看追加语义：
+
+```sql
+USE hyleon;
+COPY FROM DATABASE analytics TO analytics_copy (DATA);
+USE analytics_copy;
+SELECT count(*) AS events_rows FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+SET
+ events_rows
+-------------
+           6
+(1 row)
+```
+
+- 行数从 3 变成 6：`(DATA)` 只是按源表逐行追加，不回滚、不合并、不检查主键；这也说明它不能作为幂等的重放手段。
+- 需要幂等时，先把目标数据清掉再 `(DATA)`，或改用 `INSERT ... ON CONFLICT` 一类的写入语句，见[幂等写入与合并](/tutorial/upsert-and-merge/)。
+
+## 5. 目标已有对象时的冲突
+
+对已经有对象的非空目标再执行默认复制或 `(SCHEMA)`，按对象重名报 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 42P07
+COPY FROM DATABASE analytics TO analytics_copy;
+-- ERROR: 42P07
+COPY FROM DATABASE analytics TO analytics_copy (SCHEMA);
+```
+
+```text
+SET
+ERROR:  42P07
+ERROR:  42P07
+```
+
+- 报错发生在语句开始，不留下部分对象；目标不是空库时复制整体失败，不会覆盖已有对象。
+- 冲突只针对「目标已有同名对象」；`(DATA)` 不建对象，目标是空表时追加成功，同表再追加会继续累加行数。
+- 想重新整库搬一遍，先 `DROP DATABASE` + `PURGE DATABASE` 重建空目标库，再按第 2 节的顺序执行。
+
+## 6. 事务里的整库复制
+
+默认复制与 `(SCHEMA)` 可以在显式事务里执行，回滚后目标恢复原样：
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_tx;
+PURGE DATABASE IF EXISTS analytics_tx;
+CREATE DATABASE analytics_tx LOCATION '/tmp/hyleon-example/analytics_tx';
+BEGIN;
+COPY FROM DATABASE analytics TO analytics_tx;
+ROLLBACK;
+USE analytics_tx;
+SHOW TABLES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+BEGIN
+ Success
+---------
+(0 rows)
+
+ROLLBACK
+SET
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+提交后对象与数据都在，与自动提交时一致：
+
+```sql
+USE hyleon;
+BEGIN;
+COPY FROM DATABASE analytics TO analytics_tx;
+COMMIT;
+USE analytics_tx;
+SHOW TABLES;
+SELECT count(*) AS events_rows FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Success
+---------
+(0 rows)
+
+COMMIT
+SET
+  name  | state |                   location
+--------+-------+----------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics_tx/events.lance
+(1 row)
+
+ events_rows
+-------------
+           3
+(1 row)
+```
+
+- 整库复制在服务端展开成多条语句执行，但作为一个整体提交或回滚：`ROLLBACK` 不会留下半个 schema 或半张表。
+- 事务里的复制仍要求目标 catalog 可写；对只读目标的拒绝发生在语句开始，见下一节。
+- 复制本身不修改源 catalog 的会话状态，也不要求 `USE` 源库。
+
+## 7. 错误分支
+
+| 场景 | SQLSTATE | 触发写法 |
+| --- | --- | --- |
+| 目标已有同名对象 | `42P07` | 对非空目标执行默认复制或 `(SCHEMA)` |
+| 源 catalog 不存在 | `3D000` | `COPY FROM DATABASE no_such_db TO analytics_copy` |
+| 目标 catalog 不存在 | `3D000` | `COPY FROM DATABASE analytics TO no_such_target` |
+| 目标是只读 catalog | `25006` | 目标是 `read-only` 的 catalog（默认复制与 `(SCHEMA)`） |
+| 目标缺表或 schema | `42P01` | `(DATA)` 对没有同名表的库执行 |
+| 源与目标是同一个 catalog | `42804` | `COPY FROM DATABASE analytics TO analytics` |
+| 列结构不一致 | `42804` | `(DATA)` 写进列类型或列数不同的目标表 |
+| 语法错误 | `42601` | 省略 `TO`、写成 `COPY DATABASE ... TO ...` 或段数不对 |
+
+源或目标 catalog 不存在时在绑定阶段就报 `3D000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 3D000
+COPY FROM DATABASE no_such_db TO analytics_copy;
+-- ERROR: 3D000
+COPY FROM DATABASE analytics TO no_such_target;
+```
+
+```text
+SET
+ERROR:  3D000
+ERROR:  3D000
+```
+
+目标是只读 catalog 时在语句开始被拒绝，报 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 25006
+COPY FROM DATABASE analytics TO hyleon_ro;
+-- ERROR: 25006
+COPY FROM DATABASE analytics TO hyleon_ro (SCHEMA);
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+```
+
+源与目标是同一个 catalog 时报 `42804`（绑定阶段拒绝自复制）；不写 `TO` 目标是语法错误，报 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 42804
+COPY FROM DATABASE analytics TO analytics;
+-- ERROR: 42601
+COPY FROM DATABASE analytics;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42601
+```
+
+- 源或目标 catalog 不存在（`3D000`）在绑定阶段就返回，早于只读判定（`25006`）与对象冲突（`42P07`）。
+- 只读拒绝发生在展开之前，不会留下部分对象；`(DATA)` 缺表时也不写任何行。
+- `(DATA)` 对没有对应同名表的库执行报 `42P01`：目标缺表时先 `(SCHEMA)` 建结构，再补数据。
+
+## 8. 清理示例对象
+
+按「先删目标、再删源」的顺序清理本页建的三个数据库：
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_copy;
+PURGE DATABASE IF EXISTS analytics_copy;
+DROP DATABASE IF EXISTS analytics_tx;
+PURGE DATABASE IF EXISTS analytics_tx;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SHOW DATABASES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name   | state |              location
+----------+-------+-------------------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system   | live  |
+(3 rows)
+```
+
+- 删除用 `DROP DATABASE` + `PURGE DATABASE` 两步：`DROP` 把库标成 `dropped`，`PURGE` 才删掉底层数据集目录。
+- 清理后 `SHOW DATABASES` 只剩部署自带的 `hyleon`、`hyleon_ro` 与 `system`；示例库 `analytics` 与目标库都已删掉。
+- `hyleon` 与 `hyleon_ro` 的位置是部署配置的路径，随实例变化；示例里写的是 `/tmp/hyleon-example/...` 这一示例路径口径，核对时以实际部署为准。
+
+## 9. 检查清单
+
+- 复制目标先建好并保持空库：`SHOW TABLES` 在目标里 0 行，再执行默认复制或 `(SCHEMA)`。
+- 默认复制与 `(SCHEMA)` 返回一行 `Success` 结果集；`(DATA)` 返回 `Count` 结果集，逐表给出行数。
+- 目标库建好后逐项核对：`SHOW SCHEMAS`、`SHOW TABLES`、`pg_class` 的 `relkind` 与 `information_schema.views`。
+- 源库是只读关闭的：目标 catalog 必须可写；只读 catalog 报 `25006`。
+- `(DATA)` 不做去重与列映射：重复执行会累加行数，需要幂等时先清目标或改用 `ON CONFLICT`。
+- `(SCHEMA)` 不幂等：目标已有同名对象时重跑报 `42P07`，先清目标再重试。
+- 整库复制放显式事务里可回滚；失败事务里继续执行返回 `25P02`，要先 `ROLLBACK`。
+- 报错按 SQLSTATE 分支：`3D000`、`25006`、`42P07`、`42P01`、`42804`、`42601`，不匹配消息文本。
+- 清理按「目标 → 源」顺序 `DROP` + `PURGE`，最后用 `SHOW DATABASES` 核对。
+
+## 10. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| `COPY FROM DATABASE` 能只搬一张表吗 | 不能，只支持 catalog 到 catalog；按对象搬运用 `CREATE TABLE ... AS SELECT` 或 `COPY`。 |
+| 为什么默认复制不打印 `CREATE TABLE` | 返回的是一行 `Success` 结果集，不是逐条命令标签；对象与行都要再去目标库核对。 |
+| `(SCHEMA)` 和 `(DATA)` 能一起写吗 | 语法里没有 `(SCHEMA, DATA)`；先执行 `(SCHEMA)` 建结构，再执行 `(DATA)` 补数据。 |
+| 目标不是空库会怎样 | 默认复制或 `(SCHEMA)` 遇到同名对象报 `42P07`，不覆盖已有对象。 |
+| 复制后源库会变吗 | 不会，源库的对象与行保持不变；复制是读源写目标。 |
+| 能跨实例搬整库吗 | 这套语句搬的是同一实例里的 catalog；跨实例用 `EXPORT DATABASE` / `IMPORT DATABASE` 或对象存储，见[导入与导出](/tutorial/import-and-export/)。 |
+| 复制要不要 `USE` 源库 | 不需要，源与目标都按语句里写的名字解析。 |
+| 目标库可以放在对象存储上吗 | 可以，目标 catalog 的位置决定文件写到哪；位置由 `CREATE DATABASE ... LOCATION` 指定，见[数据库操作指南](/sql-language/guides/databases/)。 |
+
+## 11. 限制
+
+- 只支持 catalog 到 catalog，不能只挑表或 schema；目标与源同名、目标是只读 catalog 或缺同名表时按 `42804`、`25006`、`42P01` 拒绝。
+- `(SCHEMA)` 不幂等，目标已有同名对象时报 `42P07`；`(DATA)` 不做去重与列映射，重复执行会累加行数。
+- 没有 `COPY TO DATABASE` 方向；把整库搬出去用 `EXPORT DATABASE`，搬进来用本语句或 `IMPORT DATABASE`。
+- 复制不改源库，也不检查目标库的权限之外约束（只有只读与可写两种 catalog）。
+- 复制以 catalog 为单位，不按对象逐条授权；需要对象级控制时用只读 catalog 或会话权限。
+- 复制是同一实例内的对象搬运；跨实例或跨部署的整库迁移用导出目录上传再导入。
+
+## 12. 相关
+
+- [整库复制（COPY FROM DATABASE）完整指南](/sql-language/guides/database-copy/)
+- [数据库操作指南](/sql-language/guides/databases/)
+- [存储与生命周期](/tutorial/lifecycle/)
+- [备份与恢复](/tutorial/backup-restore/)
+- [恢复演练：备份校验与整库回灌](/tutorial/backup-restore-drill/)
+- [导入与导出](/tutorial/import-and-export/)
+- [只读模式完整指南](/sql-language/guides/read-only-operations/)
+- [幂等写入与合并](/tutorial/upsert-and-merge/)
+- [错误码](/appendixes/errors/)
+- [SQL 语言指南](/sql-language/guides/)

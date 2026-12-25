@@ -1,0 +1,731 @@
+---
+title: "Algorithm gateway and execute_job, measured"
+description: "A measured walkthrough of the four algorithm_* settings and the execute_job table function: the input and output columns of the three job templates (generic, hand-pose, stereo-depth), batching and batch size, gateway address and timeouts, refusal and timeout error branches, setting semantics inside transactions, and deterministic ordering with job_fingerprint."
+sidebar:
+  order: 81
+---
+
+## Scope of this page
+
+Hyleon can send the rows in hand to an external HTTP service through an **algorithm gateway** and read the result rows back: `execute_job(job name, params JSON, input table)` is the single entry point, and four `algorithm_*` settings control the gateway address, the timeouts and the rows per batch. This page measures each piece: the defaults and range checks of the four settings, the input and output columns of the three job templates, how multi-row input is split into batches, how the answer frame is validated, and the SQLSTATE a gateway refusal, a timeout, a failed connection or a misconfigured setting produces.
+
+- Settings list and defaults: the "algorithm gateway (algo)" and "functions and operators" entries of the [Configuration index](/en/appendixes/config-index/).
+- Per-function examples of `job_fingerprint`: [Utility Functions](/en/sql-language/functions-and-operators/utility/) and [System, sequence and utility functions](/en/sql-language/function-guides/system-and-utility/).
+- Domain functions (image, video, depth, geometry): [Image, video and MCAP functions](/en/sql-language/function-guides/domain-functions-media/) and [Depth, stereo and perception geometry functions](/en/sql-language/function-guides/domain-functions-geometry/).
+- Scoping and rollback semantics of `SET`, `RESET` and `SHOW`: [SQL Settings Complete Guide](/en/sql-language/guides/sql-settings/) and [Session settings and statement execution: complete guide](/en/sql-language/guides/session-settings-and-statements/).
+- Meaning of the error codes: [Error codes](/en/appendixes/errors/).
+
+Examples run in the `analytics` database. To make them reproducible this page assumes the algorithm gateway listens on `http://127.0.0.1:8090` and implements the `SKA1` request and answer frame described below (the gateway is provided by the deployment; this page does not include a gateway implementation); without a gateway `execute_job` fails to connect, as section 8 shows. Output is captured with `psql -X -P pager=off` and stripped of trailing whitespace; error examples first run `\set VERBOSITY sqlstate` so only `ERROR:  <SQLSTATE>` is kept. The `algorithm_gateway_url` is recorded as this local address; substitute the real gateway address in your deployment.
+
+## 1. The four algorithm_* settings
+
+| Setting | Type | Default | Accepted range | Meaning |
+| --- | --- | --- | --- | --- |
+| `algorithm_gateway_url` | VARCHAR | `http://127.0.0.1:8090` | starts with `http://` or `https://` | Gateway base address; requests go to `<base>/v1/run/<job name>` |
+| `algorithm_timeout_ms` | UBIGINT | `3600000` | 1 to 86400000 | Read/write timeout of one gateway call, milliseconds |
+| `algorithm_connect_timeout_ms` | UBIGINT | `30000` | 1 to 86400000 | Connect timeout of one gateway call, milliseconds |
+| `algorithm_batch_rows` | UBIGINT | `512` | 1 to 65536 | Input rows one request carries; the gateway runs one job per request, so this is also how many job runs a query costs |
+
+- All four are writable session settings: read with `SHOW <name>` or `current_setting('<name>')`, change with `SET <name> = <value>`, restore with `RESET <name>`.
+- Trailing slashes on the address are removed; the base address may carry a path prefix, and the request path becomes `<prefix>/v1/run/<job name>`.
+- The range check happens when `execute_job` reads the setting, not at `SET` time: change the value out of range, then call `execute_job`, and it reports `22P02`. Section 6 shows the measurement.
+- A malformed value (non-integer, text) fails at `SET` time with `22P02`.
+
+Look at the current values one at a time; `SHOW` and `pg_catalog.pg_settings` report the same result:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW algorithm_gateway_url;
+SHOW algorithm_timeout_ms;
+SHOW algorithm_connect_timeout_ms;
+SHOW algorithm_batch_rows;
+```
+
+```text
+SET
+ algorithm_gateway_url
+-----------------------
+ http://127.0.0.1:8090
+(1 row)
+
+ algorithm_timeout_ms
+----------------------
+              3600000
+(1 row)
+
+ algorithm_connect_timeout_ms
+------------------------------
+                        30000
+(1 row)
+
+ algorithm_batch_rows
+----------------------
+                  512
+(1 row)
+```
+
+`pg_catalog.pg_settings` lists the same four names and values, with `context` equal to `default`:
+
+```sql
+SELECT name, setting FROM pg_catalog.pg_settings WHERE name LIKE 'algorithm_%' ORDER BY name;
+```
+
+```text
+             name             |        setting
+------------------------------+-----------------------
+ algorithm_batch_rows         | 512
+ algorithm_connect_timeout_ms | 30000
+ algorithm_gateway_url        | http://127.0.0.1:8090
+ algorithm_timeout_ms         | 3600000
+(4 rows)
+```
+
+## 2. Prepare the example database
+
+The examples use only the `analytics` database and `execute_job`; create the database and switch into it. `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` return a one-row `ok` result set, and `USE` returns `SET`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+```
+
+## 3. The three execute_job job templates
+
+The third argument of `execute_job(job name, params JSON, input table)` is any row source: a subquery, a `SELECT`, a table or `VALUES`. It must carry the **input columns the chosen job template declares**, with the column count, types and order all matching. The job name selects the column set: `hand-pose` and `stereo-depth` are built-in templates, and every other name (for example `stereo-calib`) uses the generic template.
+
+| Job name | Input columns (in order) | Output columns (in order) |
+| --- | --- | --- |
+| Any other name (generic template) | `name VARCHAR`, `value JSON`, `blob BLOB` | `name VARCHAR`, `kind VARCHAR`, `value JSON`, `blob BLOB` |
+| `hand-pose` | `frame_index BIGINT`, `log_time_ns BIGINT`, `data BLOB` | `frame_index BIGINT`, `log_time_ns BIGINT`, `hand VARCHAR`, `keypoint_index INTEGER`, `x DOUBLE`, `y DOUBLE`, `z DOUBLE`, `u DOUBLE`, `v DOUBLE`, `score DOUBLE`, `valid BOOLEAN` |
+| `stereo-depth` | `frame_index BIGINT`, `log_time_ns BIGINT`, `left BLOB`, `right BLOB`, `intrinsics VARCHAR` | `frame_index BIGINT`, `log_time_ns BIGINT`, `width INTEGER`, `height INTEGER`, `valid_ratio DOUBLE`, `min_depth DOUBLE`, `max_depth DOUBLE`, `mean_depth DOUBLE`, `payload BLOB` |
+
+- A job name may only carry letters, digits, `_`, `-` and `.`; an empty name or any other character reports `22P02`. The job name is validated after binding and before the request is sent.
+- When the input column count or types do not match the template, binding reports `22P02` and no request is sent.
+- A NULL in an input row also reports `22P02`.
+- Job names are case-sensitive: `Hand-Pose` uses the generic template and does not match `hand-pose`.
+
+The output columns of all three templates can be checked with `DESCRIBE`; `DESCRIBE` reads column metadata only and sends no request.
+
+Output columns of the generic template:
+
+```sql
+DESCRIBE SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'calib' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+```
+
+```text
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ name        | VARCHAR     | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ value       | JSON        | YES  |     |         |
+ blob        | BLOB        | YES  |     |         |
+(4 rows)
+```
+
+Output columns of `hand-pose`:
+
+```sql
+DESCRIBE SELECT * FROM execute_job('hand-pose', '{}',
+  (SELECT 1::BIGINT AS frame_index, 1::BIGINT AS log_time_ns, '\x00'::BLOB AS data));
+```
+
+```text
+  column_name   | column_type | null | key | default | extra
+----------------+-------------+------+-----+---------+-------
+ frame_index    | BIGINT      | YES  |     |         |
+ log_time_ns    | BIGINT      | YES  |     |         |
+ hand           | VARCHAR     | YES  |     |         |
+ keypoint_index | INTEGER     | YES  |     |         |
+ x              | DOUBLE      | YES  |     |         |
+ y              | DOUBLE      | YES  |     |         |
+ z              | DOUBLE      | YES  |     |         |
+ u              | DOUBLE      | YES  |     |         |
+ v              | DOUBLE      | YES  |     |         |
+ score          | DOUBLE      | YES  |     |         |
+ valid          | BOOLEAN     | YES  |     |         |
+(11 rows)
+```
+
+Output columns of `stereo-depth`:
+
+```sql
+DESCRIBE SELECT * FROM execute_job('stereo-depth', '{}',
+  (SELECT 1::BIGINT AS frame_index, 1::BIGINT AS log_time_ns,
+          '\x00'::BLOB AS left, '\x00'::BLOB AS right, '{}'::VARCHAR AS intrinsics));
+```
+
+```text
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ frame_index | BIGINT      | YES  |     |         |
+ log_time_ns | BIGINT      | YES  |     |         |
+ width       | INTEGER     | YES  |     |         |
+ height      | INTEGER     | YES  |     |         |
+ valid_ratio | DOUBLE      | YES  |     |         |
+ min_depth   | DOUBLE      | YES  |     |         |
+ max_depth   | DOUBLE      | YES  |     |         |
+ mean_depth  | DOUBLE      | YES  |     |         |
+ payload     | BLOB        | YES  |     |         |
+(9 rows)
+```
+
+## 4. The generic template: stereo-calib
+
+A job name outside the built-in list uses the generic template: three input columns `name`, `value` and `blob`, and one extra output column `kind`. In the example below `kind` is decided by the gateway and the sample answer is `table`; `value` stays JSON and `blob` stays raw bytes. First send one calibration row:
+
+```sql
+SELECT * FROM execute_job('stereo-calib', '{"episode_id":"ep-9"}',
+  (SELECT 'calib' AS name, '{"fx":1}'::JSON AS value, 'bytes'::BLOB AS blob));
+```
+
+```text
+ name  | kind  |  value   |     blob
+-------+-------+----------+--------------
+ calib | table | {"fx":1} | \x6279746573
+(1 row)
+```
+
+With multi-row input the gateway answers row by row; result order is not guaranteed, so write `ORDER BY` for a deterministic order. The example sends three rows `k0`, `k1` and `k2`:
+
+```sql
+SELECT name, kind, value
+FROM execute_job('stereo-calib', '{}',
+  (SELECT 'k' || i AS name, to_json({'i': i}) AS value, '\x00'::BLOB AS blob
+   FROM range(3) AS t(i)))
+ORDER BY name;
+```
+
+```text
+ name | kind  |  value
+------+-------+---------
+ k0   | table | {"i":0}
+ k1   | table | {"i":1}
+ k2   | table | {"i":2}
+(3 rows)
+```
+
+- The input columns must be named `name`, `value` and `blob`; the names describe frame fields to the gateway, not just aliases in the subquery.
+- The JSON in `value` is sent as text and read back as text before turning into JSON; the `value` the gateway returns must be valid JSON or the call fails.
+- The `kind` column of the generic template is filled by the gateway; the sample gateway on this page fills `table`. With another gateway or job, follow that gateway's contract and do not treat `table` as a promise.
+
+## 5. hand-pose and stereo-depth
+
+`hand-pose` returns one row per keypoint per frame: the input is a frame index, a timestamp and an encoded image, and the output is `hand` (`left` or `right`), a keypoint index and `x`, `y`, `z`, `u`, `v`, `score`, `valid`. The example sends two frames:
+
+```sql
+SELECT * FROM execute_job('hand-pose', '{"episode_id":"ep-1"}',
+  (SELECT i AS frame_index, 1000 + i AS log_time_ns, 'frame'::BLOB AS data
+   FROM range(2) AS t(i)))
+ORDER BY frame_index, keypoint_index;
+```
+
+```text
+ frame_index | log_time_ns | hand | keypoint_index |  x  |  y   | z | u | v | score | valid
+-------------+-------------+------+----------------+-----+------+---+---+---+-------+-------
+           0 |        1000 | left |              0 | 1.5 | -2.5 | 3 | 4 | 5 |  0.75 | t
+           1 |        1001 | left |              1 | 1.5 | -2.5 | 3 | 4 | 5 |  0.75 | t
+(2 rows)
+```
+
+- One input frame may return several rows (one keypoint set per hand); the row count is decided by the gateway, so write `ORDER BY` for a deterministic order.
+- `frame_index` and `log_time_ns` pass through unchanged; `hand` is `VARCHAR`, here `left`; `valid` is boolean, here `t`.
+
+`stereo-depth` takes two more images and a calibration text on input, and returns the image size, valid ratio, depth range, mean depth and payload bytes. The example sends two frames:
+
+```sql
+SELECT frame_index, log_time_ns, width, height, valid_ratio, mean_depth
+FROM execute_job('stereo-depth', '{}',
+  (SELECT i AS frame_index, 100 + i AS log_time_ns,
+          'left-frame'::BLOB AS left, 'right-frame'::BLOB AS right,
+          '{"fx":100}'::VARCHAR AS intrinsics
+   FROM range(2) AS t(i)))
+ORDER BY frame_index;
+```
+
+```text
+ frame_index | log_time_ns | width | height | valid_ratio | mean_depth
+-------------+-------------+-------+--------+-------------+------------
+           0 |         100 |   960 |    600 |         0.5 |        2.5
+           1 |         101 |   960 |    600 |         0.5 |        2.5
+(2 rows)
+```
+
+- `intrinsics` is JSON text passed through as `VARCHAR`, not a JSON type; make sure the column type is `VARCHAR` before writing it.
+- The remaining output columns (`min_depth`, `max_depth`, `payload`) are filled by the gateway, and the numbers vary with gateway and input.
+- All three templates share the same batching and error rules; they differ only in input and output columns.
+
+## 6. Batching and algorithm_batch_rows
+
+One `execute_job` call splits the input rows by `algorithm_batch_rows`: each batch is one HTTP request, and the gateway runs one job per request. After `SET algorithm_batch_rows = 2` and five input rows, the gateway receives three requests (2 rows, 2 rows, 1 row) and returns 5 rows in total:
+
+```sql
+SET algorithm_batch_rows = 2;
+SELECT count(*) FROM execute_job('stereo-calib', '{}',
+  (SELECT 'n' || i AS name, to_json({'i': i}) AS value, '\x00'::BLOB AS blob
+   FROM range(5) AS t(i)));
+RESET algorithm_batch_rows;
+```
+
+```text
+SET
+ count_star()
+--------------
+            5
+(1 row)
+
+RESET
+```
+
+- Each batch request carries the same `params` JSON and its own input rows; the gateway runs each request independently, so there is no ordering or shared state between batches.
+- Batch size decides how many job runs one query costs: raise `algorithm_batch_rows` for fewer requests on large inputs, lower it to make each batch lighter.
+- Out-of-range values (0 or above 65536) report `22P02` at call time; section 9 shows the measurement.
+- Batches share no computation state; when you need cross-batch consistency, aggregate the result in SQL.
+
+## 7. Request and answer frames
+
+`execute_job` and the gateway exchange a binary frame: request and answer both start with the 4-byte magic `SKA1`, followed by the params JSON (u32 length prefix), a field count (u32), and then each field as "name length u16 + name + value type u8 + row count u64 + data of that type".
+
+| Value type code | Type | Encoding per row |
+| --- | --- | --- |
+| 1 | `INT64` | 8-byte little-endian integer |
+| 2 | `DOUBLE` | 8-byte little-endian float |
+| 3 | `STRING` | u32 length prefix + bytes |
+| 4 | `BLOB` | u32 length prefix + bytes |
+| 5 | `BOOLEAN` | 1 byte, 0 or 1 |
+
+- The request frame carries the template's input columns; the answer frame must carry every output column of the template with matching types, or the call fails (see section 8).
+- The params JSON sits at the frame header unchanged; `execute_job` does not validate its content and leaves it to the gateway.
+- When the gateway is unreachable, refuses, times out, or returns a non-frame or an incomplete column set, `execute_job` fails as shown in section 8; these errors fail the whole query.
+
+## 8. Gateway refusals and transport errors
+
+When the gateway returns a status outside 2xx, `execute_job` reports `58030`; when the refusal body is a JSON object with a `message`, the error text includes it. The example makes the gateway return HTTP 500 with `{"status":"error","message":"episode unknown"}`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/fail500';
+-- ERROR: 58030
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+```
+
+```text
+SET
+SET
+ERROR:  58030
+```
+
+When the same gateway returns a malformed JSON refusal, the error text explains where parsing failed:
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/failbad';
+-- ERROR: 58030
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+When the reply is not an `SKA1` frame, the frame format error reports `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/notframe';
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+SET algorithm_gateway_url = 'http://127.0.0.1:8090';
+```
+
+```text
+SET
+ERROR:  22P02
+SET
+```
+
+When the answer frame leaves out an output column the template requires, it reports `22P02`; it reports the same when a column's type code does not match the template:
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/missing';
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/wrongtype';
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+SET algorithm_gateway_url = 'http://127.0.0.1:8090';
+```
+
+```text
+SET
+ERROR:  22P02
+SET
+ERROR:  22P02
+SET
+```
+
+When the gateway does not answer within `algorithm_timeout_ms`, the connection failure reports `58030`; a wrong address or an unreachable gateway reports the same code:
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/slow';
+SET algorithm_timeout_ms = 200;
+-- ERROR: 58030
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_timeout_ms;
+SET algorithm_gateway_url = 'http://127.0.0.1:1';
+-- ERROR: 58030
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_gateway_url;
+```
+
+```text
+SET
+SET
+ERROR:  58030
+RESET
+SET
+ERROR:  58030
+RESET
+```
+
+- An empty gateway address reports `22P02` ("must name the algorithm gateway"); an address without `http://` or `https://` also reports `22P02`.
+- Connection failure, timeout and non-2xx HTTP are all `58030` (IO error); frame format, missing columns, type mismatch and bad input columns or params are `22P02` (Invalid Input). Clients can branch on the SQLSTATE.
+- The gateway call happens at execution time; a failure inside a transaction is handled like any failing statement, and later statements wait for `ROLLBACK`.
+- The timeout is the read/write timeout of one request, not a ceiling for the whole query; the total time of a multi-batch query is the sum over its batches.
+
+## 9. Error branches for parameters and settings
+
+Error examples run under `\set VERBOSITY sqlstate`, keeping only the SQLSTATE. First, a job template whose input columns do not match:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT * FROM execute_job('hand-pose', '{}', (SELECT 1::BIGINT AS a));
+-- ERROR: 22P02
+SELECT * FROM execute_job('hand-pose', '{}',
+  (SELECT 'a' AS frame_index, 1::BIGINT AS log_time_ns, '\x00'::BLOB AS data));
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob, 1 AS extra));
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+An invalid or empty job name:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM execute_job('bad job!', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+-- ERROR: 22P02
+SELECT * FROM execute_job('', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+```
+
+A NULL input row also reports `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, NULL::JSON AS value, '\x00'::BLOB AS blob));
+```
+
+```text
+ERROR:  22P02
+```
+
+When a setting is out of range, `SET` itself succeeds and the call reports `22P02` when it reads the setting:
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_batch_rows = 0;
+-- ERROR: 22P02
+SELECT count(*) FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_batch_rows;
+SET algorithm_batch_rows = 65537;
+-- ERROR: 22P02
+SELECT count(*) FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_batch_rows;
+```
+
+```text
+SET
+ERROR:  22P02
+RESET
+SET
+ERROR:  22P02
+RESET
+```
+
+Out-of-range values for the three timeout and batch settings likewise report `22P02` at call time:
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_timeout_ms = 0;
+-- ERROR: 22P02
+SELECT count(*) FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_timeout_ms;
+SET algorithm_connect_timeout_ms = 0;
+-- ERROR: 22P02
+SELECT count(*) FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_connect_timeout_ms;
+```
+
+```text
+SET
+ERROR:  22P02
+RESET
+SET
+ERROR:  22P02
+RESET
+```
+
+A non-integer text value fails at `SET` time:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET algorithm_timeout_ms = 'abc';
+```
+
+```text
+ERROR:  22P02
+```
+
+Two wrong gateway addresses (empty, or missing `http://`/`https://`) report `22P02` at call time:
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_gateway_url = '';
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+SET algorithm_gateway_url = 'not-a-url';
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_gateway_url;
+```
+
+```text
+SET
+ERROR:  22P02
+SET
+ERROR:  22P02
+RESET
+```
+
+| Scenario | SQLSTATE | Handling |
+| --- | --- | --- |
+| Job name has a disallowed character or is empty | `22P02` | Use only letters, digits, `_`, `-` and `.`, and not an empty name |
+| Input column count, type or name does not match the template | `22P02` | Rewrite the input table against the column lists in section 3 |
+| An input row carries a NULL column | `22P02` | Filter or fill the value in SQL |
+| A setting value is out of range | `22P02` | Bring it into range before calling |
+| `SET` gets non-integer text | `22P02` | Write an integer |
+| Gateway address is empty or lacks a scheme | `22P02` | Write `http://<host>:<port>` |
+| Gateway answer is not `SKA1`, misses columns or has a wrong type code | `22P02` | Check that the gateway implements the full template and the type codes match |
+| Gateway HTTP status outside 2xx | `58030` | Handle the business refusal by the `message` in the error text |
+| Gateway unreachable or timed out | `58030` | Check address, port and `algorithm_timeout_ms` |
+
+## 10. Deterministic results and job_fingerprint
+
+`execute_job` does not guarantee result order: the gateway handles each batch independently, and rows can be reordered within and across batches. Write `ORDER BY` for a deterministic order (as in `ORDER BY frame_index, keypoint_index` and `ORDER BY name` above), or take only aggregates (`count(*)`).
+
+`job_fingerprint(version text, params text)` takes the first 12 hex characters of the SHA-256 of the two texts joined as `version|params`, for idempotency and de-duplication:
+
+```sql
+SELECT job_fingerprint('v1', '{"episode_id":"ep-1"}') AS fingerprint;
+SELECT job_fingerprint('v1', '{"episode_id":"ep-2"}') AS other;
+SELECT job_fingerprint('v1', '{"episode_id":"ep-1"}') = job_fingerprint('v1', '{"episode_id":"ep-1"}') AS same;
+```
+
+```text
+ fingerprint
+--------------
+ 8bb9bb7f5f37
+(1 row)
+
+    other
+--------------
+ 2da3f4f4ac2e
+(1 row)
+
+ same
+------
+ t
+(1 row)
+```
+
+- The same arguments give the same fingerprint and any change gives a different one; treating `version` as the job version and the params as the serialised input of this run gives a de-duplicable identifier for one job run.
+- `job_fingerprint` does not escape, it only joins the two literal strings with `|`; params text that itself contains `|` is ambiguous with the separator: `('a', 'b|c')` and `('a|b', 'c')` give the same fingerprint, so two different (version, params) inputs can collide. Normalise params (for example as JSON or escaped) when they may contain `|`.
+- When either argument is `NULL` it returns `NULL` without error.
+- The fingerprint is only for de-duplication and does not replace a business key; a `PRIMARY KEY` or unique index on the fingerprint column constrains it more reliably.
+
+Measured join ambiguity and the `NULL` argument:
+
+```sql
+SELECT job_fingerprint('a', 'b|c') AS one, job_fingerprint('a|b', 'c') AS two;
+SELECT job_fingerprint(NULL, 'x') IS NULL AS null_arg;
+```
+
+```text
+     one      |     two
+--------------+--------------
+ a52dd81bfd5e | a52dd81bfd5e
+(1 row)
+
+ null_arg
+----------
+ t
+(1 row)
+```
+
+## 11. Setting scope and transactions
+
+`algorithm_*` are writable session settings; the measured behaviour is:
+
+| Operation | Result |
+| --- | --- |
+| `SET algorithm_batch_rows = 7` | Changes the current connection only; new connections still read the default |
+| `SET` inside a transaction, then `ROLLBACK` | Not rolled back: `7` is still read after the rollback |
+| `SET LOCAL` inside a transaction, then `COMMIT` or `ROLLBACK` | Lasts only in the transaction; afterwards the session-layer value (`512`) returns |
+| `RESET algorithm_batch_rows` | Restores the built-in default `512` |
+
+A plain `SET` in a transaction does not roll back, while `SET LOCAL` lasts only inside the transaction:
+
+```sql
+BEGIN;
+SET algorithm_batch_rows = 7;
+SHOW algorithm_batch_rows;
+ROLLBACK;
+SHOW algorithm_batch_rows;
+RESET algorithm_batch_rows;
+```
+
+```text
+BEGIN
+SET
+ algorithm_batch_rows
+----------------------
+                    7
+(1 row)
+
+ROLLBACK
+ algorithm_batch_rows
+----------------------
+                    7
+(1 row)
+
+RESET
+```
+
+```sql
+BEGIN;
+SET LOCAL algorithm_batch_rows = 9;
+SHOW algorithm_batch_rows;
+COMMIT;
+SHOW algorithm_batch_rows;
+```
+
+```text
+BEGIN
+SET
+ algorithm_batch_rows
+----------------------
+                    9
+(1 row)
+
+COMMIT
+ algorithm_batch_rows
+----------------------
+                  512
+(1 row)
+```
+
+- Session visibility: a plain `SET` affects only the current connection; other connections (including new ones) still read the default. To agree on values across connections, fix them in the deployment contract and `SET` them in each connection.
+- Transaction rollback: a plain `SET` is not rolled back by `ROLLBACK`; for a value that lasts only inside a transaction use `SET LOCAL`, which returns to the session-layer value after `COMMIT` or `ROLLBACK`.
+- `RESET` restores the built-in default (`512`, `30000`, `3600000`, `http://127.0.0.1:8090`), not the deployment configuration; the examples `RESET` back to the default at the end.
+- Every example block starts with `USE analytics;`, so the whole page can be rerun from the top.
+
+## 12. Limits and common misconceptions
+
+- `execute_job` supports only the generic, `hand-pose` and `stereo-depth` templates; job names other than `hand-pose` and `stereo-depth` always use the generic template and do not auto-detect new column layouts.
+- The gateway address is not checked for reachability: a correct address with no gateway running only fails at execution time with `58030`.
+- There are no retries: one failed request (non-2xx, timeout, connection failure) fails at once, and retrying is up to the caller.
+- The params JSON is not parsed: `execute_job` forwards it to the gateway as is, and a bad param is refused by the gateway.
+- A NULL in an input row fails outright rather than skipping the row; filter in SQL first.
+- Frame sizes are bounded: one field row carries at most 1 MiB; params JSON carries at most 1 MiB; at most 4096 fields; a field name carries at most 4096 bytes. Exceeding these reports `22P02`.
+- The gateway need not return as many rows as it received; the result set has whatever the gateway returns. Joining rows back to the source table by `frame_index` or `name` is done in SQL.
+- Batches have no guaranteed order and share no state; sort or aggregate across batches in SQL.
+
+## 13. Check list
+
+| Item | How to check |
+| --- | --- |
+| Gateway address reachable and with a scheme | `SHOW algorithm_gateway_url;`, address starts with `http://` or `https://` |
+| Timeout and batch size within range | `SHOW algorithm_timeout_ms;`, `SHOW algorithm_batch_rows;`, values in range |
+| Input columns match the template | `DESCRIBE` the input table and compare names, types and order against section 3 |
+| Output columns match the template | `DESCRIBE` the `execute_job(...)` outer query |
+| Deterministic result order | The query writes `ORDER BY` or only takes aggregates |
+| Error classification handled | Branch on SQLSTATE: params and frames `22P02`, transport and gateway `58030` |
+| De-duplication identifier | `job_fingerprint(version, params)` gives the same value for the same input |
+| Settings restored | `RESET <name>` at the end so no session-layer override is left behind |
+
+## 14. Related
+
+- [Configuration index](/en/appendixes/config-index/): the four `algorithm_*` settings and defaults.
+- [Utility Functions](/en/sql-language/functions-and-operators/utility/) and [System, sequence and utility functions](/en/sql-language/function-guides/system-and-utility/): per-function examples of `job_fingerprint`.
+- [SQL Settings Complete Guide](/en/sql-language/guides/sql-settings/): `SET`, `RESET`, `SHOW` and scope.
+- [Session settings and statement execution: complete guide](/en/sql-language/guides/session-settings-and-statements/): setting rollback inside transactions.
+- [Image, video and MCAP functions](/en/sql-language/function-guides/domain-functions-media/) and [Depth, stereo and perception geometry functions](/en/sql-language/function-guides/domain-functions-geometry/): encoding, decoding and geometry conversion among the domain functions.
+- [Error codes](/en/appendixes/errors/): conditions and derivation of `22P02` and `58030`.

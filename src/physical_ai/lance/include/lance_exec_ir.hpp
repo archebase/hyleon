@@ -1,0 +1,32 @@
+#pragma once
+
+#include "duckdb.hpp"
+
+#include <cstdint>
+#include <string>
+
+namespace duckdb {
+
+class LogicalAggregate;
+class LogicalGet;
+class LogicalOrder;
+class LogicalProjection;
+struct LanceScanBindData;
+
+struct LanceExecIRFilterInput {
+  string filter_ir_msg;
+  vector<idx_t> extra_scan_col_ids;
+};
+
+struct LanceExecIRTailPlan {
+  const LogicalOrder* order = nullptr;
+  const LogicalProjection* post_projection = nullptr;
+};
+
+bool TryEncodeLanceExecIRv1(const LogicalGet& scan_get, const LanceScanBindData& scan_bind,
+                            const LanceExecIRFilterInput& filter,
+                            const vector<const vector<unique_ptr<Expression>>*>& projection_stack,
+                            const LogicalAggregate& aggregate, const LanceExecIRTailPlan& tail,
+                            string& out_exec_ir);
+
+}

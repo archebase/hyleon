@@ -1,0 +1,731 @@
+---
+title: 算法网关与 execute_job 实测
+description: "算法网关的四个 algorithm_* 设置与 execute_job 表函数的实测：三种任务模板（通用、hand-pose、stereo-depth）的输入输出列、批量与批大小、网关地址与超时、拒绝与超时等错误分支、事务里的设置语义，以及结果确定性配合 job_fingerprint 的用法。"
+sidebar:
+  order: 81
+---
+
+## 本页范围
+
+Hyleon 可以通过 **算法网关** 把手上的数据行送到一个外部 HTTP 服务上跑算法，再取回结果行：`execute_job(任务名, 参数 JSON, 输入表)` 是唯一入口，网关地址、超时与每批行数由四个 `algorithm_*` 设置控制。本页逐项实测：四个设置的默认值与范围校验、三种任务模板的输入输出列、多行输入怎么按批发送、网关返回帧的校验，以及网关拒绝、超时、连接失败与配置写错时的 SQLSTATE。
+
+- 设置清单与默认值：[配置索引](/appendixes/config-index/) 的“算法网关（algo）”与“函数与运算符”相关条目。
+- `job_fingerprint` 的逐函数示例见 [实用函数](/sql-language/functions-and-operators/utility/) 与[系统与实用函数](/sql-language/function-guides/system-and-utility/)。
+- 业务域函数（图像、视频、深度、点云）见[图像、视频与 MCAP 函数](/sql-language/function-guides/domain-functions-media/) 与[深度、立体与感知几何函数](/sql-language/function-guides/domain-functions-geometry/)。
+- `SET`、`RESET`、`SHOW` 的作用域与回滚语义见[SQL 设置完整指南](/sql-language/guides/sql-settings/)与[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+- 错误码含义见[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库执行。为了让示例可复现，本页假设算法网关监听在 `http://127.0.0.1:8090`，并实现下文的 `SKA1` 请求与应答帧（网关由部署方提供；本页不包含网关实现）；没有网关时 `execute_job` 会报连接失败，见第 8 节。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例先执行 `\set VERBOSITY sqlstate`，只保留 `ERROR:  <SQLSTATE>`。示例里的 `algorithm_gateway_url` 按此本机地址记录，换部署按实际网关地址替换。
+
+## 1. 四个 algorithm_* 设置
+
+| 设置 | 类型 | 默认值 | 允许范围 | 含义 |
+| --- | --- | --- | --- | --- |
+| `algorithm_gateway_url` | VARCHAR | `http://127.0.0.1:8090` | 以 `http://` 或 `https://` 开头 | 网关基址；请求发往 `<基址>/v1/run/<任务名>` |
+| `algorithm_timeout_ms` | UBIGINT | `3600000` | 1 到 86400000 | 一次网关调用的读写超时，毫秒 |
+| `algorithm_connect_timeout_ms` | UBIGINT | `30000` | 1 到 86400000 | 一次网关调用的连接超时，毫秒 |
+| `algorithm_batch_rows` | UBIGINT | `512` | 1 到 65536 | 一次请求携带的输入行数；网关每请求跑一个任务，所以它也是一次查询的任务次数 |
+
+- 四个设置都是可写会话设置：`SHOW <名>` 或 `current_setting('<名>')` 读，`SET <名> = <值>` 改，`RESET <名>` 回默认。
+- 地址末尾多余的斜杠会去掉；基址可以带路径前缀，请求路径是 `<前缀>/v1/run/<任务名>`。
+- 范围校验发生在 `execute_job` 读设置的时候，不在 `SET` 时：先把值改到范围外，再调用 `execute_job`，报 `22P02`。第 6 节有实测。
+- 写错值（非整数、带文字）在 `SET` 时直接报 `22P02`。
+
+逐条看当前值；`SHOW` 与 `pg_catalog.pg_settings` 给出同样的结果：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW algorithm_gateway_url;
+SHOW algorithm_timeout_ms;
+SHOW algorithm_connect_timeout_ms;
+SHOW algorithm_batch_rows;
+```
+
+```text
+SET
+ algorithm_gateway_url
+-----------------------
+ http://127.0.0.1:8090
+(1 row)
+
+ algorithm_timeout_ms
+----------------------
+              3600000
+(1 row)
+
+ algorithm_connect_timeout_ms
+------------------------------
+                        30000
+(1 row)
+
+ algorithm_batch_rows
+----------------------
+                  512
+(1 row)
+```
+
+`pg_catalog.pg_settings` 列出同样的四个名字与值，`context` 是 `default`：
+
+```sql
+SELECT name, setting FROM pg_catalog.pg_settings WHERE name LIKE 'algorithm_%' ORDER BY name;
+```
+
+```text
+             name             |        setting
+------------------------------+-----------------------
+ algorithm_batch_rows         | 512
+ algorithm_connect_timeout_ms | 30000
+ algorithm_gateway_url        | http://127.0.0.1:8090
+ algorithm_timeout_ms         | 3600000
+(4 rows)
+```
+
+## 2. 准备示例库
+
+本页示例只用到 `analytics` 库和 `execute_job`；先建库并切进去。建库、`DROP DATABASE` 与 `PURGE DATABASE` 返回单行 `ok` 结果集，`USE` 返回 `SET`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+```
+
+## 3. execute_job 的三个任务模板
+
+`execute_job(任务名, 参数 JSON, 输入表)` 的第三参数是任意的行来源：子查询、`SELECT`、表、`VALUES` 都行；它必须有**指定任务模板要求的输入列**，而且列数、类型与顺序都要对上。任务名决定读哪套列：`hand-pose` 与 `stereo-depth` 是内置模板，其余名字（例如 `stereo-calib`）走通用模板。
+
+| 任务名 | 输入列（按顺序） | 输出列（按顺序） |
+| --- | --- | --- |
+| 其他名字（通用模板） | `name VARCHAR`、`value JSON`、`blob BLOB` | `name VARCHAR`、`kind VARCHAR`、`value JSON`、`blob BLOB` |
+| `hand-pose` | `frame_index BIGINT`、`log_time_ns BIGINT`、`data BLOB` | `frame_index BIGINT`、`log_time_ns BIGINT`、`hand VARCHAR`、`keypoint_index INTEGER`、`x DOUBLE`、`y DOUBLE`、`z DOUBLE`、`u DOUBLE`、`v DOUBLE`、`score DOUBLE`、`valid BOOLEAN` |
+| `stereo-depth` | `frame_index BIGINT`、`log_time_ns BIGINT`、`left BLOB`、`right BLOB`、`intrinsics VARCHAR` | `frame_index BIGINT`、`log_time_ns BIGINT`、`width INTEGER`、`height INTEGER`、`valid_ratio DOUBLE`、`min_depth DOUBLE`、`max_depth DOUBLE`、`mean_depth DOUBLE`、`payload BLOB` |
+
+- 任务名只允许字母、数字、`_`、`-` 与 `.`；空任务名或含其他字符报 `22P02`。任务名的校验在绑定之后、发请求之前。
+- 任务的输入列数或类型与模板不一致时，绑定阶段就报 `22P02`，请求不会发出。
+- 输入行里出现 NULL 的列也会报 `22P02`。
+- 任务名区分大小写：`Hand-Pose` 走通用模板，不匹配 `hand-pose`。
+
+三套模板的输出列可以直接用 `DESCRIBE` 核对；`DESCRIBE` 只读列元数据，不发请求。
+
+通用模板的输出列：
+
+```sql
+DESCRIBE SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'calib' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+```
+
+```text
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ name        | VARCHAR     | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ value       | JSON        | YES  |     |         |
+ blob        | BLOB        | YES  |     |         |
+(4 rows)
+```
+
+`hand-pose` 的输出列：
+
+```sql
+DESCRIBE SELECT * FROM execute_job('hand-pose', '{}',
+  (SELECT 1::BIGINT AS frame_index, 1::BIGINT AS log_time_ns, '\x00'::BLOB AS data));
+```
+
+```text
+  column_name   | column_type | null | key | default | extra
+----------------+-------------+------+-----+---------+-------
+ frame_index    | BIGINT      | YES  |     |         |
+ log_time_ns    | BIGINT      | YES  |     |         |
+ hand           | VARCHAR     | YES  |     |         |
+ keypoint_index | INTEGER     | YES  |     |         |
+ x              | DOUBLE      | YES  |     |         |
+ y              | DOUBLE      | YES  |     |         |
+ z              | DOUBLE      | YES  |     |         |
+ u              | DOUBLE      | YES  |     |         |
+ v              | DOUBLE      | YES  |     |         |
+ score          | DOUBLE      | YES  |     |         |
+ valid          | BOOLEAN     | YES  |     |         |
+(11 rows)
+```
+
+`stereo-depth` 的输出列：
+
+```sql
+DESCRIBE SELECT * FROM execute_job('stereo-depth', '{}',
+  (SELECT 1::BIGINT AS frame_index, 1::BIGINT AS log_time_ns,
+          '\x00'::BLOB AS left, '\x00'::BLOB AS right, '{}'::VARCHAR AS intrinsics));
+```
+
+```text
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ frame_index | BIGINT      | YES  |     |         |
+ log_time_ns | BIGINT      | YES  |     |         |
+ width       | INTEGER     | YES  |     |         |
+ height      | INTEGER     | YES  |     |         |
+ valid_ratio | DOUBLE      | YES  |     |         |
+ min_depth   | DOUBLE      | YES  |     |         |
+ max_depth   | DOUBLE      | YES  |     |         |
+ mean_depth  | DOUBLE      | YES  |     |         |
+ payload     | BLOB        | YES  |     |         |
+(9 rows)
+```
+
+## 4. 通用模板：stereo-calib
+
+任务名不在内置清单里时走通用模板：输入三列 `name`、`value`、`blob`，输出多一列 `kind`。下表例子里 `kind` 由网关决定，示例回的是 `table`；`value` 保持 JSON、`blob` 保持原始字节。先送回一行标定数据：
+
+```sql
+SELECT * FROM execute_job('stereo-calib', '{"episode_id":"ep-9"}',
+  (SELECT 'calib' AS name, '{"fx":1}'::JSON AS value, 'bytes'::BLOB AS blob));
+```
+
+```text
+ name  | kind  |  value   |     blob
+-------+-------+----------+--------------
+ calib | table | {"fx":1} | \x6279746573
+(1 row)
+```
+
+多行输入时网关逐行返回；结果顺序不保证，写 `ORDER BY` 取确定顺序。例子送入三行 `k0`、`k1`、`k2`：
+
+```sql
+SELECT name, kind, value
+FROM execute_job('stereo-calib', '{}',
+  (SELECT 'k' || i AS name, to_json({'i': i}) AS value, '\x00'::BLOB AS blob
+   FROM range(3) AS t(i)))
+ORDER BY name;
+```
+
+```text
+ name | kind  |  value
+------+-------+---------
+ k0   | table | {"i":0}
+ k1   | table | {"i":1}
+ k2   | table | {"i":2}
+(3 rows)
+```
+
+- 输入列的列名必须叫 `name`、`value`、`blob`；列名用于向网关描述帧里的字段，不看子查询里的别名顺序以外的名字。
+- `value` 列的 JSON 按文本送出、按文本收回来再转成 JSON；网关返回的 `value` 必须是合法 JSON，否则报错。
+- 通用模板的 `kind` 列由网关填；本页示例网关填的是 `table`。换网关或换任务时，以那台网关的约定为准，不要拿 `table` 当契约。
+
+## 5. hand-pose 与 stereo-depth
+
+`hand-pose` 每帧每个关键点一行：输入是帧号、时间与编码图像，输出是 `hand`（`left` 或 `right`）、关键点下标与 `x`、`y`、`z`、`u`、`v`、`score`、`valid`。例子送入两帧：
+
+```sql
+SELECT * FROM execute_job('hand-pose', '{"episode_id":"ep-1"}',
+  (SELECT i AS frame_index, 1000 + i AS log_time_ns, 'frame'::BLOB AS data
+   FROM range(2) AS t(i)))
+ORDER BY frame_index, keypoint_index;
+```
+
+```text
+ frame_index | log_time_ns | hand | keypoint_index |  x  |  y   | z | u | v | score | valid
+-------------+-------------+------+----------------+-----+------+---+---+---+-------+-------
+           0 |        1000 | left |              0 | 1.5 | -2.5 | 3 | 4 | 5 |  0.75 | t
+           1 |        1001 | left |              1 | 1.5 | -2.5 | 3 | 4 | 5 |  0.75 | t
+(2 rows)
+```
+
+- 一帧输入可能返回多行（左右手各一组关键点），行数由网关决定；取确定顺序要写 `ORDER BY`。
+- `frame_index` 与 `log_time_ns` 原样透传；`hand` 是 `VARCHAR`，示例为 `left`；`valid` 是布尔，示例为 `t`。
+
+`stereo-depth` 的输入多了左右两幅图像与一份标定文本，输出是尺寸、有效率、深度范围、均值与载荷字节。例子送入两帧：
+
+```sql
+SELECT frame_index, log_time_ns, width, height, valid_ratio, mean_depth
+FROM execute_job('stereo-depth', '{}',
+  (SELECT i AS frame_index, 100 + i AS log_time_ns,
+          'left-frame'::BLOB AS left, 'right-frame'::BLOB AS right,
+          '{"fx":100}'::VARCHAR AS intrinsics
+   FROM range(2) AS t(i)))
+ORDER BY frame_index;
+```
+
+```text
+ frame_index | log_time_ns | width | height | valid_ratio | mean_depth
+-------------+-------------+-------+--------+-------------+------------
+           0 |         100 |   960 |    600 |         0.5 |        2.5
+           1 |         101 |   960 |    600 |         0.5 |        2.5
+(2 rows)
+```
+
+- `intrinsics` 是 `VARCHAR` 原样透传的 JSON 文本，不是 JSON 类型；写入前确认列类型是 `VARCHAR`。
+- 其余输出列（`min_depth`、`max_depth`、`payload`）同样由网关填，数值随网关与输入变化。
+- 三个模板共享同一批处理、同一套错误规则；区别只在输入输出列。
+
+## 6. 批量与 algorithm_batch_rows
+
+一次 `execute_job` 调用把输入行按 `algorithm_batch_rows` 分批送网关：每一批是一次 HTTP 请求，网关每请求跑一次任务。`SET algorithm_batch_rows = 2` 后送入 5 行，网关收到 3 次请求（2 行、2 行、1 行），总计返回 5 行：
+
+```sql
+SET algorithm_batch_rows = 2;
+SELECT count(*) FROM execute_job('stereo-calib', '{}',
+  (SELECT 'n' || i AS name, to_json({'i': i}) AS value, '\x00'::BLOB AS blob
+   FROM range(5) AS t(i)));
+RESET algorithm_batch_rows;
+```
+
+```text
+SET
+ count_star()
+--------------
+            5
+(1 row)
+
+RESET
+```
+
+- 每批请求带同样的 `参数 JSON`（`params`）与该批的输入行；网关按请求独立执行，批与批之间没有顺序保证、也没有共享状态。
+- 批大小决定一次查询要跑几次任务：行数多时把 `algorithm_batch_rows` 调大可以减少请求数，调小让单批更轻。
+- 范围外（0 或大于 65536）的值在调用时报 `22P02`；例子见第 9 节。
+- 批与批之间不共享计算状态；需要跨批一致时在 SQL 侧按结果聚合。
+
+## 7. 请求与应答帧
+
+`execute_job` 与网关之间交换的是二进制帧：请求与应答都从 4 字节魔数 `SKA1` 开始，随后是参数 JSON（u32 长度前缀）、字段个数（u32），再逐个字段写「名字长度 u16 + 名字 + 值类型 u8 + 行数 u64 + 该类型的数据」。
+
+| 值类型码 | 类型 | 每行编码 |
+| --- | --- | --- |
+| 1 | `INT64` | 8 字节小端整数 |
+| 2 | `DOUBLE` | 8 字节小端浮点 |
+| 3 | `STRING` | u32 长度前缀 + 字节 |
+| 4 | `BLOB` | u32 长度前缀 + 字节 |
+| 5 | `BOOLEAN` | 1 字节，0 或 1 |
+
+- 请求的帧携带模板的输入列，应答的帧必须带齐模板的全部输出列、类型一致，否则报错（见第 8 节）。
+- 参数 JSON 原样放在帧头；`execute_job` 不校验它的内容，网关自己解释。
+- 网关不可达、拒绝、超时、返回非帧或列不齐时，`execute_job` 按第 8 节报错；这些错误让整条查询失败。
+
+## 8. 网关拒绝与传输错误
+
+网关返回 2xx 以外的状态码时，`execute_job` 报 `58030`；如果拒绝体是 JSON 对象转的 `message`，错误消息会带上它。例子让网关返回 HTTP 500 与 `{"status":"error","message":"episode unknown"}`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/fail500';
+-- ERROR: 58030
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+```
+
+```text
+SET
+SET
+ERROR:  58030
+```
+
+同一网关返回非法 JSON 的拒绝体时，错误消息解释解析失败的位置：
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/failbad';
+-- ERROR: 58030
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+返回的不是 `SKA1` 帧时，按帧格式错误报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/notframe';
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+SET algorithm_gateway_url = 'http://127.0.0.1:8090';
+```
+
+```text
+SET
+ERROR:  22P02
+SET
+```
+
+应答帧漏掉模板要求的输出列时报 `22P02`；应答帧里某列的类型码与模板不符时同样报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/missing';
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/wrongtype';
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+SET algorithm_gateway_url = 'http://127.0.0.1:8090';
+```
+
+```text
+SET
+ERROR:  22P02
+SET
+ERROR:  22P02
+SET
+```
+
+网关在 `algorithm_timeout_ms` 内没有应答按连接失败报 `58030`；地址写错或连不上也用同一个码：
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_gateway_url = 'http://127.0.0.1:8090/slow';
+SET algorithm_timeout_ms = 200;
+-- ERROR: 58030
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_timeout_ms;
+SET algorithm_gateway_url = 'http://127.0.0.1:1';
+-- ERROR: 58030
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_gateway_url;
+```
+
+```text
+SET
+SET
+ERROR:  58030
+RESET
+SET
+ERROR:  58030
+RESET
+```
+
+- 网关地址为空时 `execute_job` 报 `22P02`（“must name the algorithm gateway”）；地址不以 `http://` 或 `https://` 开头也报 `22P02`。
+- 连接失败、超时、HTTP 非 2xx 都是 `58030`（IO 错误）；帧格式、缺列、类型不符、输入列与参数错误都是 `22P02`（Invalid Input）。客户端按 SQLSTATE 分类即可。
+- 网关调用发生在执行期；事务里调用失败按普通语句失败处理，后续语句要等 `ROLLBACK`。
+- 超时是单次请求的读写超时，不是整条查询的总上限；多批查询的总耗时是各批之和。
+
+## 9. 参数与设置的错误分支
+
+错误示例都在 `\set VERBOSITY sqlstate` 下只保留 SQLSTATE。先看任务模板与输入列不对：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT * FROM execute_job('hand-pose', '{}', (SELECT 1::BIGINT AS a));
+-- ERROR: 22P02
+SELECT * FROM execute_job('hand-pose', '{}',
+  (SELECT 'a' AS frame_index, 1::BIGINT AS log_time_ns, '\x00'::BLOB AS data));
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob, 1 AS extra));
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+任务名不合法或为空：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM execute_job('bad job!', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+-- ERROR: 22P02
+SELECT * FROM execute_job('', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+```
+
+输入行里出现 NULL 也报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, NULL::JSON AS value, '\x00'::BLOB AS blob));
+```
+
+```text
+ERROR:  22P02
+```
+
+设置值超出允许范围时，`SET` 本身成功，调用时读设置才发现越界并报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_batch_rows = 0;
+-- ERROR: 22P02
+SELECT count(*) FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_batch_rows;
+SET algorithm_batch_rows = 65537;
+-- ERROR: 22P02
+SELECT count(*) FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_batch_rows;
+```
+
+```text
+SET
+ERROR:  22P02
+RESET
+SET
+ERROR:  22P02
+RESET
+```
+
+三个超时与批量设置的越界值同样在调用时报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_timeout_ms = 0;
+-- ERROR: 22P02
+SELECT count(*) FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_timeout_ms;
+SET algorithm_connect_timeout_ms = 0;
+-- ERROR: 22P02
+SELECT count(*) FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_connect_timeout_ms;
+```
+
+```text
+SET
+ERROR:  22P02
+RESET
+SET
+ERROR:  22P02
+RESET
+```
+
+设置写成非整数文本在 `SET` 时就失败：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET algorithm_timeout_ms = 'abc';
+```
+
+```text
+ERROR:  22P02
+```
+
+网关地址的两种写错（空地址、不带 `http://` 或 `https://`）都在调用时报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+SET algorithm_gateway_url = '';
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+SET algorithm_gateway_url = 'not-a-url';
+-- ERROR: 22P02
+SELECT * FROM execute_job('stereo-calib', '{}',
+  (SELECT 'a' AS name, '{}'::JSON AS value, '\x00'::BLOB AS blob));
+RESET algorithm_gateway_url;
+```
+
+```text
+SET
+ERROR:  22P02
+SET
+ERROR:  22P02
+RESET
+```
+
+| 场景 | SQLSTATE | 处理 |
+| --- | --- | --- |
+| 任务名含不允许的字符或为空 | `22P02` | 任务名只用字母、数字、`_`、`-`、`.`，且不能为空 |
+| 输入列数、类型或名字与模板不符 | `22P02` | 按第 3 节的列清单重写输入表 |
+| 输入行里有 NULL 列 | `22P02` | 在 SQL 侧过滤或补值 |
+| 设置值超出范围 | `22P02` | 调到范围内再调用 |
+| `SET` 写非整数值 | `22P02` | 写整数 |
+| 网关地址为空或不带协议 | `22P02` | 写成 `http://<主机>:<端口>` |
+| 网关应答帧不是 `SKA1`、缺列或类型码不符 | `22P02` | 检查网关是否实现完整模板、类型码是否一致 |
+| 网关 HTTP 非 2xx | `58030` | 按错误消息里的 `message` 处理业务拒绝 |
+| 网关连接失败或超时 | `58030` | 检查地址、端口与 `algorithm_timeout_ms` |
+
+## 10. 结果确定性与 job_fingerprint
+
+`execute_job` 的返回行序不保证：网关每一批独立处理，批内与批间都可能重排。取确定顺序要写 `ORDER BY`（如上文的 `ORDER BY frame_index, keypoint_index` 与 `ORDER BY name`），或者只取聚合结果（`count(*)`）。
+
+`job_fingerprint(版本文本, 参数文本)` 对两个文本拼成的 `版本|参数` 取 SHA-256 的前 12 个十六进制字符，用于幂等与去重：
+
+```sql
+SELECT job_fingerprint('v1', '{"episode_id":"ep-1"}') AS fingerprint;
+SELECT job_fingerprint('v1', '{"episode_id":"ep-2"}') AS other;
+SELECT job_fingerprint('v1', '{"episode_id":"ep-1"}') = job_fingerprint('v1', '{"episode_id":"ep-1"}') AS same;
+```
+
+```text
+ fingerprint
+--------------
+ 8bb9bb7f5f37
+(1 row)
+
+    other
+--------------
+ 2da3f4f4ac2e
+(1 row)
+
+ same
+------
+ t
+(1 row)
+```
+
+- 相同参数得到相同指纹，任一参数变化指纹就变；把 `版本` 当成任务版本、把参数当成本次输入的序列化文本，就能给一次任务运行打上可去重的标识。
+- `job_fingerprint` 不做转义，只把两个字面串按 `|` 连接；参数文本本身含 `|` 时会与分隔符混淆：`('a', 'b|c')` 与 `('a|b', 'c')` 得到同一个指纹，说明两个不同的（版本，参数）输入可以撞到同一个值。参数里可能含 `|` 时先做规范化（如改 JSON 或转义）。
+- 任一参数是 `NULL` 时返回 `NULL`，不报错。
+- 指纹只用于去重，不替代业务唯一键；把指纹写进表用 `PRIMARY KEY` 或唯一索引约束更可靠。
+
+拼接歧义与 `NULL` 参数的实测：
+
+```sql
+SELECT job_fingerprint('a', 'b|c') AS one, job_fingerprint('a|b', 'c') AS two;
+SELECT job_fingerprint(NULL, 'x') IS NULL AS null_arg;
+```
+
+```text
+     one      |     two
+--------------+--------------
+ a52dd81bfd5e | a52dd81bfd5e
+(1 row)
+
+ null_arg
+----------
+ t
+(1 row)
+```
+
+## 11. 设置的作用域与事务
+
+`algorithm_*` 是可写会话设置，行为按实测记：
+
+| 操作 | 结果 |
+| --- | --- |
+| `SET algorithm_batch_rows = 7` | 只改当前连接；新连接读到的仍是默认值 |
+| 事务内 `SET` 后 `ROLLBACK` | 不回退：回滚后仍读到 `7` |
+| 事务内 `SET LOCAL` 后 `COMMIT` 或 `ROLLBACK` | 只留在事务里，结束后回到会话层值（`512`） |
+| `RESET algorithm_batch_rows` | 回内置默认 `512` |
+
+事务里普通 `SET` 不回退，与事务里 `SET LOCAL` 只留在事务内：
+
+```sql
+BEGIN;
+SET algorithm_batch_rows = 7;
+SHOW algorithm_batch_rows;
+ROLLBACK;
+SHOW algorithm_batch_rows;
+RESET algorithm_batch_rows;
+```
+
+```text
+BEGIN
+SET
+ algorithm_batch_rows
+----------------------
+                    7
+(1 row)
+
+ROLLBACK
+ algorithm_batch_rows
+----------------------
+                    7
+(1 row)
+
+RESET
+```
+
+```sql
+BEGIN;
+SET LOCAL algorithm_batch_rows = 9;
+SHOW algorithm_batch_rows;
+COMMIT;
+SHOW algorithm_batch_rows;
+```
+
+```text
+BEGIN
+SET
+ algorithm_batch_rows
+----------------------
+                    9
+(1 row)
+
+COMMIT
+ algorithm_batch_rows
+----------------------
+                  512
+(1 row)
+```
+
+- 会话可见性：普通 `SET` 只影响当前连接，其他（含新建）连接读到的仍是默认值；要跨连接统一取值请在部署侧约定并各自 `SET`。
+- 事务回退：普通 `SET` 不随 `ROLLBACK` 回退；要“只在事务里生效”就用 `SET LOCAL`，`COMMIT` 或 `ROLLBACK` 后回到会话层值。
+- `RESET` 回内置默认（`512`、`30000`、`3600000`、`http://127.0.0.1:8090`），不回部署配置；示例都在结束时 `RESET` 回默认。
+- 每个示例块都以 `USE analytics;` 开头，整页可以从头重跑。
+
+## 12. 限制与常见误区
+
+- `execute_job` 只支持通用、`hand-pose`、`stereo-depth` 三套模板；名字不在 `hand-pose`、`stereo-depth` 里的任务一律按通用模板处理，不会自动识别新的列布局。
+- 不校验网关地址的可达性：地址写对了但网关没起，要到执行期才报 `58030`。
+- 不重试：一次请求失败（非 2xx、超时、连接失败）直接报错，重试由调用方决定。
+- 不解析 `参数 JSON`：`execute_job` 原样转给网关，参数写错由网关拒绝。
+- 输入行里的 NULL 直接报错，不会跳过该行；先在 SQL 侧过滤。
+- 帧的大小有上限：单个字段一行最多 1 MiB；参数 JSON 最多 1 MiB；字段数最多 4096；字段名最多 4096 字节。超出报 `22P02`。
+- 网关返回的行数与输入行数不要求相等；网关返回多少行，结果集就有多少行。按 `frame_index` 或 `name` 关联回原表由 SQL 侧完成。
+- 批与批之间顺序不保证，也不共享状态；需要跨批排序或聚合时在 SQL 侧做。
+
+## 13. 核对清单
+
+| 项 | 核对方式 |
+| --- | --- |
+| 网关地址可达、带协议 | `SHOW algorithm_gateway_url;`，地址以 `http://` 或 `https://` 开头 |
+| 超时与批大小合规 | `SHOW algorithm_timeout_ms;`、`SHOW algorithm_batch_rows;`，数值在范围内 |
+| 输入列符合模板 | 对输入表 `DESCRIBE`，按第 3 节列清单核对列名、类型与顺序 |
+| 输出列符合模板 | 对 `execute_job(...)` 外层 `DESCRIBE` |
+| 结果顺序确定 | 查询写 `ORDER BY` 或只取聚合 |
+| 错误分类处理 | 按 SQLSTATE 分支：参数与帧 `22P02`，传输与网关 `58030` |
+| 去重标识 | `job_fingerprint(版本, 参数)` 相同输入得到相同值 |
+| 设置复位 | 结束时 `RESET <名>` 回默认，不留会话级覆盖 |
+
+## 14. 相关
+
+- [配置索引](/appendixes/config-index/)：四个 `algorithm_*` 设置与默认值。
+- [实用函数](/sql-language/functions-and-operators/utility/) 与[系统与实用函数](/sql-language/function-guides/system-and-utility/)：`job_fingerprint` 的逐函数示例。
+- [SQL 设置完整指南](/sql-language/guides/sql-settings/)：`SET`、`RESET`、`SHOW` 与作用域。
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)：事务里的设置回滚。
+- [图像、视频与 MCAP 函数](/sql-language/function-guides/domain-functions-media/) 与[深度、立体与感知几何函数](/sql-language/function-guides/domain-functions-geometry/)：同属业务域函数的编码、解码与几何换算。
+- [错误码](/appendixes/errors/)：`22P02` 与 `58030` 的条件与判定。

@@ -1,0 +1,596 @@
+---
+title: SET LOCAL scope, measured
+description: "Where SET LOCAL stops on each layer of settings: on a global-level setting such as default_null_order it stays inside the current transaction, returns to the session-layer value after ROLLBACK or COMMIT, never writes the global value and never leaks to other sessions; it overrides a SET SESSION value; how it interacts with a plain SET before it and with RESET after it; global-only settings (threads, memory_limit) refuse SET LOCAL (42P01); SET LOCAL search_path; plus error branches and SQLSTATEs."
+sidebar:
+  order: 68
+---
+
+## Scope of This Page
+
+The general walkthrough for changing settings inside an explicit transaction (repeated `SET` in one transaction, mixing `SET LOCAL` and `SET`, `search_path`, `RESET`, failed transactions) is in sections 2 and 3 of [Session settings and statement execution complete guide](/en/sql-language/guides/session-settings-and-statements/); the syntax of `SET` and `RESET` and literal forms are in [SQL settings complete guide](/en/sql-language/guides/sql-settings/). This page singles out `SET LOCAL` and measures it layer by layer: how `SET LOCAL` on a global-level setting avoids writing the global value and never leaks to other sessions, which value it restores after overriding `SET SESSION`, what a plain `SET` followed by `SET LOCAL` leaves behind after a rollback, whether `RESET` clears a `SET LOCAL` value, which settings refuse `SET LOCAL` (`42P01`), and what `SET LOCAL search_path` results in.
+
+Examples run in the `public` schema of the `analytics` database, and output is captured with `psql -X -P pager=off` and stripped of trailing whitespace; error examples start with `\set VERBOSITY sqlstate` so only `ERROR:  <SQLSTATE>` remains. Every example starts with `USE analytics;` and restores the global setting it changed, so the page can be run in order. Scope and defaults come from the [Configuration index](/en/appendixes/config-index/); statement syntax is in [SET](/en/sql-language/other-statements/set/), [RESET](/en/sql-language/other-statements/reset/) and [BEGIN / COMMIT / ROLLBACK](/en/sql-language/other-statements/transaction/).
+
+## 1. Three Layers of Settings and Where SET LOCAL Stops
+
+Runtime settings fall into layers, and `SET LOCAL` behaves differently in each:
+
+| Layer | Typical settings | `SET` | `SET LOCAL` (inside a transaction) | Transaction `ROLLBACK` | Other sessions |
+| --- | --- | --- | --- | --- | --- |
+| Session-level (`scope = session`) | `timezone`, `search_path`, `enable_progress_bar`, `default_transaction_read_only` | Current connection only | Until `COMMIT` or `ROLLBACK` | Back to the session value before the transaction | Not visible |
+| Global-level (`scope = global`, has a session layer) | `default_null_order`, `default_order`, `errors_as_json`, `max_execution_time` | Takes effect immediately for the current session and later ones | Until `COMMIT` or `ROLLBACK`, without writing the global value | Back to the session value before the transaction (the one `SET SESSION` set, if any) | Plain `SET` is visible immediately; `SET LOCAL` is not |
+| Global-only (no session layer) | `threads`, `memory_limit` | Changes the global value | Refused, `42P01`; the transaction enters failed state | — | — |
+| Deployment-owned, read-only | `hyleon_metadata_path`, `hyleon_metadata_backend`, `hyleon_metadata_dsn`, `hyleon_metadata_pool_size` | Refused, `55P02` | Refused, `55P02` | — | — |
+
+- The "session layer" is the override the current connection keeps for itself: a plain `SET` writes the global value and records a copy in the connection's session layer too, so the current connection and later connections both read the new value.
+- Some global settings have no session layer (`threads` and `memory_limit` measured this way); `SET LOCAL` has nowhere to stage a value and returns `42P01`; the remaining global settings (such as `default_null_order`) follow the table above.
+- To find out whether a global setting has a session layer, run `SET LOCAL <name> = <value>` inside a transaction: success means "global-level with a session layer"; `42P01` means "global-only".
+
+Create the `analytics` database and switch into it; `CREATE DATABASE` returns a single-row `ok` result set and `USE` returns `SET`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+```
+
+`pg_settings` lists only engine-layer settings; protocol-layer settings such as `timezone` and `default_transaction_read_only` are read through `SHOW` or `current_setting()`. First check `context` and `source` for four engine settings:
+
+```sql
+USE analytics;
+SELECT name, setting, context, source FROM pg_catalog.pg_settings WHERE name IN ('default_null_order', 'threads', 'memory_limit', 'enable_progress_bar') ORDER BY name;
+SHOW timezone;
+SHOW search_path;
+```
+
+```text
+SET
+        name         |  setting   | context | source
+---------------------+------------+---------+---------
+ default_null_order  | NULLS_LAST | default | default
+ enable_progress_bar | false      | default | default
+ memory_limit        | 48.0 GiB   | default | default
+ threads             | 30         | default | default
+(4 rows)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+```
+
+- `source` of `default` means the default value is in effect; `context` is a field of the engine view and does not describe the scope — use the `Scope` column of the configuration index for that.
+- `SHOW timezone` and `SHOW search_path` come from protocol-layer session settings; neither has a row in `pg_settings`.
+
+## 2. SET LOCAL on a Global-Level Setting Never Writes the Global Value
+
+A global-level setting such as `default_null_order` has a session layer, so `SET LOCAL` takes effect inside the transaction but stays in this connection's transaction only: `ROLLBACK` returns to the pre-transaction value:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET LOCAL default_null_order = 'NULLS_FIRST';
+SELECT current_setting('default_null_order') AS v;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS v;
+```
+
+```text
+SET
+BEGIN
+SET
+      v
+-------------
+ NULLS_FIRST
+(1 row)
+
+ROLLBACK
+     v
+------------
+ NULLS_LAST
+(1 row)
+```
+
+Running the same statements with `COMMIT` instead of `ROLLBACK` reads the new value inside the transaction and the session value after the commit:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET LOCAL default_null_order = 'NULLS_FIRST';
+SELECT current_setting('default_null_order') AS v;
+COMMIT;
+SELECT current_setting('default_null_order') AS v;
+```
+
+```text
+SET
+BEGIN
+SET
+      v
+-------------
+ NULLS_FIRST
+(1 row)
+
+COMMIT
+     v
+------------
+ NULLS_LAST
+(1 row)
+```
+
+Reading the same setting from a brand-new connection (a new `psql` process) right after shows the default `NULLS_LAST`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT current_setting('default_null_order') AS v;
+```
+
+```text
+SET
+     v
+------------
+ NULLS_LAST
+(1 row)
+```
+
+- `SET LOCAL default_null_order = 'NULLS_FIRST'` is visible inside the transaction only; after `COMMIT` or `ROLLBACK` neither the current connection nor a new one reads it.
+- Contrast with the plain `SET` in section 9: a plain `SET` changes the global value immediately and is not rolled back.
+- On a session-level setting such as `timezone`, `SET LOCAL` also ends with `COMMIT` or `ROLLBACK`; the walkthrough is in section 2 of [Session settings and statement execution complete guide](/en/sql-language/guides/session-settings-and-statements/).
+
+Querying `pg_settings` inside the transaction shows the temporary value too: both `setting` and `reset_val` read `NULLS_FIRST` while `source` stays `default`; after `ROLLBACK` both columns are back at `NULLS_LAST`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET LOCAL default_null_order = 'NULLS_FIRST';
+SELECT name, setting, source, reset_val FROM pg_catalog.pg_settings WHERE name = 'default_null_order';
+ROLLBACK;
+SELECT name, setting, source, reset_val FROM pg_catalog.pg_settings WHERE name = 'default_null_order';
+```
+
+```text
+SET
+BEGIN
+SET
+        name        |   setting   | source  |  reset_val
+--------------------+-------------+---------+-------------
+ default_null_order | NULLS_FIRST | default | NULLS_FIRST
+(1 row)
+
+ROLLBACK
+        name        |  setting   | source  | reset_val
+--------------------+------------+---------+------------
+ default_null_order | NULLS_LAST | default | NULLS_LAST
+(1 row)
+```
+
+- A `source` of `default` means the value comes from the default rather than a configuration file; the temporary in-transaction value shows up in both the `setting` and `reset_val` columns.
+- To read the value in effect, use `pg_settings.setting` or `current_setting()`; the two agree.
+
+## 3. SET LOCAL Overrides the Session Layer
+
+When the session layer already holds an override (from `SET SESSION`), `SET LOCAL` inside a transaction overrides it, and `ROLLBACK` or `COMMIT` restores the session-layer value — not the default:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_null_order = 'NULLS_FIRST';
+BEGIN;
+SET LOCAL default_null_order = 'NULLS_LAST';
+SELECT current_setting('default_null_order') AS v;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS v;
+RESET default_null_order;
+```
+
+```text
+SET
+SET
+BEGIN
+SET
+     v
+------------
+ NULLS_LAST
+(1 row)
+
+ROLLBACK
+      v
+-------------
+ NULLS_FIRST
+(1 row)
+
+RESET
+```
+
+- `SET SESSION default_null_order = 'NULLS_FIRST'` sets the session value of the current connection to `NULLS_FIRST`; `SET LOCAL default_null_order = 'NULLS_LAST'` inside the transaction overrides it.
+- `ROLLBACK` restores the session value `NULLS_FIRST` from before the transaction, not the default `NULLS_LAST`.
+- The final `RESET default_null_order` restores the session layer to the default and drops this connection's override of the global value.
+
+## 4. Plain SET Followed by SET LOCAL in One Transaction
+
+When a plain `SET` (which changes the global value directly) is followed by `SET LOCAL` in the same transaction, `ROLLBACK` undoes the `SET LOCAL` part and keeps the plain `SET` part:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_null_order = 'NULLS_FIRST';
+SET LOCAL default_null_order = 'NULLS_LAST';
+SELECT current_setting('default_null_order') AS v;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS v;
+RESET default_null_order;
+```
+
+```text
+SET
+BEGIN
+SET
+SET
+     v
+------------
+ NULLS_LAST
+(1 row)
+
+ROLLBACK
+      v
+-------------
+ NULLS_FIRST
+(1 row)
+
+RESET
+```
+
+- Both statements run inside the transaction; the value read is the last one, written by `SET LOCAL`.
+- After `ROLLBACK` the value is what the plain `SET` wrote — the global value `NULLS_FIRST`, not the pre-transaction `NULLS_LAST`.
+- A global value already changed by a plain `SET` is not restored by `ROLLBACK`; undo it by setting the original value again. On a session-level setting, a plain `SET` followed by `SET LOCAL` both roll back; see section 3 of [Session settings and statement execution complete guide](/en/sql-language/guides/session-settings-and-statements/).
+
+## 5. RESET Does Not Clear a SET LOCAL Value
+
+A `RESET` inside a transaction resets the session layer and the global value; a value set with `SET LOCAL` in the same transaction is not cleared by `RESET`, so the transaction still reads the `SET LOCAL` value and only `ROLLBACK` brings `NULLS_LAST` back:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET LOCAL default_null_order = 'NULLS_FIRST';
+RESET default_null_order;
+SELECT current_setting('default_null_order') AS v;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS v;
+```
+
+```text
+SET
+BEGIN
+SET
+RESET
+      v
+-------------
+ NULLS_FIRST
+(1 row)
+
+ROLLBACK
+     v
+------------
+ NULLS_LAST
+(1 row)
+```
+
+- After `RESET` the transaction still reads `NULLS_FIRST`, the value `SET LOCAL` gave it: `RESET` clears the session-layer override, while the temporary `SET LOCAL` value keeps shadowing it until the transaction ends.
+- After `ROLLBACK`, `NULLS_LAST` is back; the other way round — a plain `SET` followed by `RESET` — reads the default inside the transaction (see [SQL settings complete guide](/en/sql-language/guides/sql-settings/)).
+- To undo `SET LOCAL` inside a transaction, wait for `COMMIT` or `ROLLBACK`; `RESET` does not replace a rollback.
+
+## 6. SET SESSION and RESET SESSION of a Global-Level Setting in a Transaction
+
+A `SET SESSION` of a global-level setting is bound by the transaction boundary too: it takes effect inside the transaction at once, `ROLLBACK` returns to the pre-transaction session value, and `COMMIT` keeps it in the session layer; it never writes the global value and other sessions do not see it:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET SESSION default_null_order = 'NULLS_FIRST';
+SELECT current_setting('default_null_order') AS inside;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS after_rb;
+```
+
+```text
+SET
+BEGIN
+SET
+   inside
+-------------
+ NULLS_FIRST
+(1 row)
+
+ROLLBACK
+  after_rb
+------------
+ NULLS_LAST
+(1 row)
+```
+
+A `RESET SESSION` inside a transaction restores the session layer to its default, and `ROLLBACK` brings the pre-transaction session value back:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_null_order = 'NULLS_FIRST';
+BEGIN;
+RESET SESSION default_null_order;
+SELECT current_setting('default_null_order') AS inside;
+ROLLBACK;
+SELECT current_setting('default_null_order') AS after_rb;
+RESET SESSION default_null_order;
+```
+
+```text
+SET
+SET
+BEGIN
+SET
+   inside
+------------
+ NULLS_LAST
+(1 row)
+
+ROLLBACK
+  after_rb
+-------------
+ NULLS_FIRST
+(1 row)
+
+SET
+```
+
+- Difference between a plain `SET SESSION` and `SET LOCAL`: the former stays in the session layer after `COMMIT`, the latter disappears after `COMMIT` too.
+- Neither block changes the global value; other sessions still read the original one. Only a plain `SET` (without `SESSION`) changes the global value immediately — see section 9.
+- A plain `SET SESSION` run outside a transaction (autocommit) stays in the session layer at once and does not roll back with any transaction.
+
+## 7. Global-Only Settings Refuse SET LOCAL
+
+A global-only setting without a session layer cannot use `SET LOCAL`: the statement returns `42P01` and puts the current transaction into failed state, where later statements return `25P02` until `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42P01
+SET LOCAL threads = 2;
+ROLLBACK;
+SELECT current_setting('threads') AS t;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ROLLBACK
+ t
+----
+ 30
+(1 row)
+```
+
+`memory_limit` refuses `SET LOCAL` the same way:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42P01
+SET LOCAL memory_limit = '4GB';
+ROLLBACK;
+SELECT current_setting('memory_limit') AS m;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ROLLBACK
+    m
+----------
+ 48.0 GiB
+(1 row)
+```
+
+- The error message says the option cannot be set locally; clients branch on `42P01` and must not depend on the message text.
+- `ROLLBACK` is the recovery step after the failed transaction; afterwards `threads` and `memory_limit` still hold their original values.
+- To change these two settings temporarily, set the global value with `SET` outside a transaction and set it back afterwards, or pin it in the deployment configuration.
+
+## 8. Session-Level Engine Settings Follow the Same Rule
+
+An engine setting that is session-level (such as `enable_progress_bar`) follows the same rule as the protocol-layer `timezone`: `SET LOCAL` lasts until the transaction ends:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET LOCAL enable_progress_bar = 't';
+SELECT current_setting('enable_progress_bar') AS v;
+ROLLBACK;
+SELECT current_setting('enable_progress_bar') AS v;
+```
+
+```text
+SET
+BEGIN
+SET
+ v
+---
+ t
+(1 row)
+
+ROLLBACK
+ v
+---
+ f
+(1 row)
+```
+
+- Inside the transaction it reads `t`; after `ROLLBACK` it is back at the default `f`.
+- To tell whether an engine setting is session-level, check the `Scope` column of the [Configuration index](/en/appendixes/config-index/), or whether it accepts `SET LOCAL` outside a transaction.
+
+## 9. Plain SET on a Global-Level Setting: Immediate and Not Rolled Back
+
+In contrast to `SET LOCAL`, a plain `SET` on a global-level setting writes the global value at once and keeps it after `ROLLBACK`; other sessions and later connections see the new value immediately:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_null_order = 'NULLS_FIRST';
+SHOW default_null_order;
+ROLLBACK;
+SHOW default_null_order;
+SET default_null_order = 'NULLS_LAST';
+```
+
+```text
+SET
+BEGIN
+SET
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+ROLLBACK
+ default_null_order
+--------------------
+ NULLS_FIRST
+(1 row)
+
+SET
+```
+
+- After `ROLLBACK`, `SHOW default_null_order` still reads `NULLS_FIRST`: global-level settings do not roll back with the transaction.
+- The last statement, `SET default_null_order = 'NULLS_LAST'`, puts the global value back to the default so the instance is not left changed.
+- Use `SET LOCAL` when a change should only last for this transaction; don't use a plain `SET`.
+
+## 10. SET LOCAL search_path Versus Plain SET search_path
+
+`search_path` is a session-level (protocol-layer) setting. A plain `SET search_path` inside a transaction keeps the new value after `COMMIT` and returns to the pre-transaction value on `ROLLBACK`; `SET LOCAL search_path` returns to the pre-transaction value after `COMMIT` as well:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SCHEMA IF EXISTS staging_tx;
+PURGE SCHEMA IF EXISTS staging_tx;
+CREATE SCHEMA staging_tx;
+BEGIN;
+SET LOCAL search_path = 'analytics.staging_tx';
+SHOW search_path;
+COMMIT;
+SHOW search_path;
+DROP SCHEMA staging_tx;
+PURGE SCHEMA staging_tx;
+```
+
+```text
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+BEGIN
+SET
+     search_path
+----------------------
+ analytics.staging_tx
+(1 row)
+
+COMMIT
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+```
+
+- The block creates the `staging_tx` schema before switching and drops and purges it at the end, so it can run again.
+- Inside the transaction `SHOW search_path` reads `analytics.staging_tx`; after `COMMIT` it is back at `analytics.public`.
+- For plain `SET search_path` with `ROLLBACK` and `COMMIT`, the `42P01` for a missing schema and how `USE` behaves inside a transaction, see section 3 of [Session settings and statement execution complete guide](/en/sql-language/guides/session-settings-and-statements/).
+- `search_path` holds a single schema at a time; pointing it at a missing schema returns `42P01` and keeps the old value, as described in section 2 of [Session settings and statement execution complete guide](/en/sql-language/guides/session-settings-and-statements/).
+
+## 11. Error Branches at a Glance
+
+| Scenario | Result | What to do |
+| --- | --- | --- |
+| `SET LOCAL` outside a transaction | `WARNING:  01000`, value unchanged | Use `SET`, or put the statement after `BEGIN` |
+| `SET LOCAL` on a global-only setting inside a transaction (`threads`, `memory_limit`) | `42P01`, transaction enters failed state | `ROLLBACK`, then change the global value with `SET` outside the transaction, or pin it in the deployment configuration |
+| Transaction fails after `SET LOCAL` | Later statements return `25P02` | `ROLLBACK` first; the setting rolls back with the transaction |
+| Plain `SET` on a global-level setting, then `ROLLBACK` | The value the `SET` wrote stays | Use `SET LOCAL` for rollback, or set the original value again |
+| `SET LOCAL` on a session-level setting, then `COMMIT` | Back to the pre-transaction session value | Use `SET` when the change must outlive the transaction |
+| `SET` with an unknown setting name | `42704` | Check the name against the configuration index |
+| `SET` on a deployment-owned read-only setting | `55P02` | Change the deployment configuration and restart |
+| `SET LOCAL` with an invalid enum value | `42601` | Rewrite with a value the setting accepts |
+
+- Error message text may change between versions; branch on SQLSTATE.
+
+## 12. Limitations and Notes
+
+- `SET LOCAL` is valid only inside an explicit transaction; outside one it only prints a `01000` warning and changes nothing.
+- Global-only settings (no session layer) cannot use `SET LOCAL`; `threads` and `memory_limit` return `42P01` when measured. To change them temporarily, use a plain `SET` on the global value and restore it by hand.
+- A plain `SET` on a global-level setting takes effect immediately and does not roll back: when a plain `SET` precedes `SET LOCAL` in the same transaction, the plain `SET` value is what remains after rollback.
+- `SET LOCAL` overrides the session-layer value; `ROLLBACK` and `COMMIT` both restore the session value from before the transaction, which is not necessarily the default.
+- `RESET` inside a transaction resets the session layer and the global value, but does not clear a temporary `SET LOCAL` value from the same transaction; undo `SET LOCAL` only with `ROLLBACK` or by waiting for `COMMIT`. `RESET` outside restores only the current connection and does not rewrite what other connections already saw of the global value.
+- `search_path`, `default_transaction_read_only` and `timezone` are protocol-layer session settings and do not appear in `pg_settings`; scope comes from the [Configuration index](/en/appendixes/config-index/).
+- `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` are not supported (`42601`): a failed transaction can only be rolled back whole.
+
+## 13. Cleanup
+
+The only things this page creates are the `analytics` database and a temporary `staging_tx` schema; `staging_tx` is already dropped and purged at the end of the example. To remove the example database:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## Related
+
+- [Session settings and statement execution complete guide](/en/sql-language/guides/session-settings-and-statements/): scope and rollback of `SET`/`RESET`/`SHOW`/`USE`, explicit transactions, prepared statements and `DISCARD ALL`.
+- [SQL settings complete guide](/en/sql-language/guides/sql-settings/): syntax for `SHOW`, `current_setting`, `SET` and `RESET`, literal forms and scope.
+- [Read-only mode, read-only sessions and read-only boundaries complete guide](/en/sql-language/guides/read-only-operations/): read-only transactions, read-only sessions, read-only catalogs and `default_transaction_read_only` rollback.
+- [Transactions and rollback](/en/tutorial/transactions/): explicit transaction boundaries, failed state and lifecycle DDL.
+- [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/): transaction visibility and `40001` conflicts across concurrent transactions.
+- [Configuration index](/en/appendixes/config-index/): scope, default and matching configuration key for every setting.
+- [SET](/en/sql-language/other-statements/set/), [RESET](/en/sql-language/other-statements/reset/), [BEGIN / COMMIT / ROLLBACK](/en/sql-language/other-statements/transaction/): statement pages.

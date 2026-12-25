@@ -1,0 +1,769 @@
+---
+title: Buffered writes (MemWAL), measured
+description: "New tables buffer writes by default: rows land in the buffered write log and are immediately readable, OPTIMIZE compacts the buffer into fragments, VACUUM reclaims it, plus the primary-key compaction stage, skipping compaction, UPDATE and DELETE, ENABLE MEM_WAL, index coverage, cross-session visibility and error branches."
+sidebar:
+  order: 74
+---
+
+## Scope of this page
+
+Plain tables and primary-key tables in Hyleon buffer their writes by default (**buffered writes**, MemWAL): an `INSERT` does not create a new data fragment straight away but first appends to the dataset's log-structured buffer, and reads merge the buffer with the committed fragments. `OPTIMIZE` compacts the buffer into fragments; `VACUUM` reclaims the buffer and old versions. This page walks the whole path with measured output: the dataset version and fragment list after writes, the buffer marker in the plan, the `OPTIMIZE` result (including the primary-key `mem_wal_compaction` stage and skipping compaction), `UPDATE` and `DELETE` behaviour, the three `mem_wal_*` counters of `VACUUM`, the `ENABLE MEM_WAL` branch, index coverage of unflushed buffered rows, cross-session visibility and error branches.
+
+- Full syntax and options of the maintenance statements: [OPTIMIZE](/en/sql-language/other-statements/optimize/), [VACUUM](/en/sql-language/other-statements/vacuum/), [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/).
+- The full write-to-version walkthrough: [Write path and metadata store, measured](/en/sql-language/guides/write-path-walkthrough/); space accounting and maintenance orchestration: [Data maintenance guide](/en/sql-language/guides/data-maintenance/).
+- Primary-key concurrency and coverage: [Primary-key tables and concurrency, measured](/en/sql-language/guides/primary-key-tables-and-concurrency/); index coverage: [Indexes guide](/en/sql-language/guides/indexes/).
+- Where buffered writes sit in the internals chapter: [Writes and fragments](/en/internals/writes-and-fragments/); terminology: [Glossary](/en/appendixes/glossary/).
+
+Examples run in the `analytics` catalog under the `public` schema. Output is captured with `psql -X -P pager=off` and stripped of trailing whitespace; error examples use `\set VERBOSITY sqlstate` to keep only the SQLSTATE. Byte counts (`live_bytes`, `total_bytes`, `size_bytes`), byte and version counters inside `MetricsJSON`, `dataset_version` and fragment ids vary with instance, data and execution history; the prose explains what each value means and which relations are stable.
+
+## 1. Prepare the example catalog and table
+
+Rebuild the `analytics` catalog and the plain (no primary key) `public.events` table, insert two rows and then append one more, then read three things: the rows, the dataset version and fragment list recorded in the metadata store (`pg_catalog.hyleon_table`), and the three space functions:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+INSERT INTO public.events VALUES (3, 'gamma');
+SELECT id, label FROM public.events ORDER BY id;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+
+ dataset_version | fragments
+-----------------+-----------
+               0 | {}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+      69414 |       71789 |                 0
+(1 row)
+```
+
+- `DROP DATABASE`, `PURGE DATABASE`, `CREATE DATABASE` and `PURGE TABLE` return the `ok` result set while `USE` returns `SET`; `DROP TABLE` and `CREATE TABLE` are command tags; `INSERT` returns a `Count` result set followed by the `INSERT 0 N` tag. Tags and result sets are recorded as measured.
+- After two `INSERT` statements totalling three rows, `dataset_version` is still `0` and `fragments` is the empty `{}`: every row sits in the buffered write log and no data fragment exists yet.
+- Among the three space functions, `live_bytes` is clearly larger than a three-row table would be — it includes the bytes held by the buffered writes; `total_bytes` also includes old files not yet reclaimed, and `reclaimable_bytes` is `0`, so `VACUUM` has nothing to reclaim yet.
+
+## 2. Writes land in the buffer first: the fragment list stays empty
+
+Insert one more row and check again: `count_star()` counts four rows immediately, yet `dataset_version` and `fragments` are unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (4, 'delta');
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';
+SELECT count_star() AS rows_now FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ dataset_version | fragments
+-----------------+-----------
+               0 | {}
+(1 row)
+
+ rows_now
+----------
+        4
+(1 row)
+```
+
+- Buffered writes are transparent to reads: a row inserted in the same session is visible right away, with no `OPTIMIZE` needed.
+- As long as no compaction runs, `dataset_version` and `fragments` stay the same, so polling the dataset version or the fragment list to detect new data misses the rows still in the buffer.
+- The `rows_now` column name comes from the alias on `count_star()`; without an alias the column is named `count_star()`.
+
+## 3. The buffer marker in the plan
+
+Run `EXPLAIN (FORMAT JSON)` on this table: the scan node's `extra_info` carries a buffered-write marker whose value is `"true"` (the full field name and output are in the output block below), meaning the dataset uses buffered writes:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN (FORMAT JSON) SELECT id, label FROM public.events WHERE id = 1;
+```
+
+```text
+SET
+  explain_key  |                              explain_value
+---------------+-------------------------------------------------------------------------
+ physical_plan | [                                                                      +
+               |     {                                                                  +
+               |         "name": "__LANCE_TABLE_SCAN",                                  +
+               |         "children": [],                                                +
+               |         "extra_info": {                                                +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |             "Lance Explain Verbose": "false",                          +
+               |             "Lance Pushed Filter Parts": "1",                          +
+               |             "Lance Pushdown Verdicts": "comparison:pushable",          +
+               |             "Lance Dataset Cache Hit": "false",                        +
+               |             "Lance Sampling Pushdown": "false",                        +
+               |             "Lance Limit Offset Pushdown": "false",                    +
+               |             "Lance Limit": "none",                                     +
+               |             "Lance Offset": "0",                                       +
+               |             "Lance Filter IR Bytes (Bind)": "35",                      +
+               |             "Lance MemWAL": "true",                                    +
+               |             "Projections": [                                           +
+               |                 "id",                                                  +
+               |                 "label"                                                +
+               |             ],                                                         +
+               |             "Filters": "(id = 1)",                                     +
+               |             "Estimated Cardinality": "200"                             +
+               |         }                                                              +
+               |     }                                                                  +
+               | ]
+(1 row)
+```
+
+- The buffered-write marker in `extra_info` reads `"true"`: the dataset has buffered writes enabled, regardless of whether the buffer currently holds rows. It stays `"true"` after compaction too.
+- The same node also carries the dataset location, pushdown verdicts, `Filters`, `Projections` and `Estimated Cardinality` (field names as in the output block), read the same way as in [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/).
+- Buffered writes do not become a separate operator in the plan: the scan node reads fragments and the buffer together, and query results do not depend on whether rows are still in the buffer.
+
+## 4. OPTIMIZE compacts the buffer into fragments
+
+Run `OPTIMIZE` on the plain `public.events` table: the buffer is compacted into one data fragment, the dataset version advances, a fragment id appears in `fragments`, and `live_bytes` drops back to the size of the fragment:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+OPTIMIZE TABLE public.events;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ Operation |                   Target                   |                                              MetricsJSON
+-----------+--------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               3 | {0}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |      108565 |                31
+(1 row)
+```
+
+- For a plain table `MetricsJSON` carries only the `fragment_compaction` stage (here all zeros, because there are no fragments to merge); the buffered-write compaction is not reported as a separate counter. Read the effect from the result columns instead: the version goes `0` → `3` and `fragments` goes `{}` → `{0}`.
+- After compaction `live_bytes` falls from roughly 70 KB to 1670 bytes — the earlier buffered writes have moved into the fragment; `total_bytes` grows instead (roughly 72 KB to 108 KB) because old versions and buffer files are still waiting for `VACUUM`.
+- `reclaimable_bytes` rises from `0` to a few dozen bytes: that is what `VACUUM` can reclaim now, usually a little metadata.
+- The version jumped by 3 (`0` → `3`); do not read it as “three inserts”. The version counter follows internal commit steps of the dataset; to tell whether compaction happened, look for fragment ids in `fragments`.
+
+## 5. VACUUM reclaims the buffer and old versions
+
+Run `VACUUM` right after compaction; three `mem_wal_*` counters report the buffered-write generations, bytes and WAL entries cleared this time:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+VACUUM TABLE public.events;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ Operation |                   Target                   |                                                              MetricsJSON
+-----------+--------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":1063,"old_versions":2,"mem_wal_generations_removed":3,"mem_wal_bytes_removed":104526,"mem_wal_wal_entries_removed":2}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               3 | {0}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |        2976 |                 0
+(1 row)
+```
+
+- `bytes_removed` and `old_versions` count reclaimed data versions; `mem_wal_generations_removed`, `mem_wal_bytes_removed` and `mem_wal_wal_entries_removed` are the buffered-write generations, bytes and log entries cleared this time. The three counters are always present and read `0` when there is nothing to clean.
+- `VACUUM` produces no new version: `dataset_version` is still `3` and `fragments` is still `{0}`; it reclaims old versions and already-compacted buffer content outside the retained set.
+- After reclamation `total_bytes` drops from roughly 108 KB to about 3 KB (2976 here) and `reclaimable_bytes` returns to `0`. Byte counts vary with instance and data; judge by direction and by whether the reclaimable figure returns to zero.
+- On a table that only received `INSERT`s and no `OPTIMIZE`, `VACUUM` mostly clears the buffer log (`mem_wal_bytes_removed` is large, `bytes_removed` is `0`): the writes are still in the buffer and there is no old data version to reclaim.
+
+## 6. The MemWAL compaction stage on primary-key tables
+
+Create a primary-key `public.pk_events` table and insert three rows. `CREATE TABLE` prints one `NOTICE:  01000` (the primary key is recorded, not enforced); with `\set VERBOSITY sqlstate` only the code is shown:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.pk_events;
+PURGE TABLE IF EXISTS public.pk_events;
+CREATE TABLE public.pk_events (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO public.pk_events VALUES (1, 'alpha'), (2, 'beta');
+INSERT INTO public.pk_events VALUES (3, 'gamma');
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'pk_events';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ dataset_version | fragments
+-----------------+-----------
+               0 | {}
+(1 row)
+```
+
+`OPTIMIZE` on a primary-key table compacts the buffered writes first and then merges fragments, so `MetricsJSON` has two stages: `mem_wal_compaction` and `fragment_compaction`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+OPTIMIZE TABLE public.pk_events;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'pk_events';
+```
+
+```text
+SET
+ Operation |                    Target                     |                                                                                                                                     MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/pk_events.lance | {"mem_wal_compaction":{"bytes_written":1240,"num_attempts":2,"num_deleted_rows":0,"num_files_written":2,"num_inserted_rows":3,"num_skipped_duplicates":0,"num_updated_rows":0},"fragment_compaction":{"fragments_removed":2,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               8 | {2}
+(1 row)
+```
+
+- The `mem_wal_compaction` stage reports what the buffer compaction wrote: `bytes_written`, `num_files_written`, `num_inserted_rows`, `num_updated_rows`, `num_deleted_rows`, `num_skipped_duplicates` and `num_attempts` (inserting an existing key in a primary-key table overwrites by key; duplicate rows show up in `num_skipped_duplicates`).
+- The `fragment_compaction` stage is the fragment merge that follows: `fragments_removed` 2, `fragments_added` 1, ending with `fragments` `{2}` and `dataset_version` `8`.
+- The two stages appear in that order inside one `MetricsJSON`; only primary-key tables get a `mem_wal_compaction` stage — a plain table's `MetricsJSON` has only `fragment_compaction` (see section 4).
+
+## 7. Skipping MemWAL compaction
+
+`OPTIMIZE ... WITH (mem_wal_compaction = false)` runs only the fragment stage and leaves the buffered writes untouched. First on the plain table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.skip_demo;
+PURGE TABLE IF EXISTS public.skip_demo;
+CREATE TABLE public.skip_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.skip_demo VALUES (1, 'a'), (2, 'b');
+OPTIMIZE TABLE public.skip_demo WITH (mem_wal_compaction = false);
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'skip_demo';
+OPTIMIZE TABLE public.skip_demo;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'skip_demo';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/skip_demo.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               2 | {}
+(1 row)
+
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/skip_demo.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               3 | {0}
+(1 row)
+```
+
+Then insert one row into the primary-key table and run `OPTIMIZE` with `mem_wal_compaction = false`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.pk_events VALUES (4, 'delta');
+OPTIMIZE TABLE public.pk_events WITH (mem_wal_compaction = false);
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'pk_events';
+SELECT count_star() AS rows_now FROM public.pk_events;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/pk_events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               8 | {2}
+(1 row)
+
+ rows_now
+----------
+        4
+(1 row)
+```
+
+- With `mem_wal_compaction = false` on a plain table, `OPTIMIZE` does not move the buffer into fragments: the version moves from `0` to `2` and `fragments` stays `{}`; a following plain `OPTIMIZE` compacts it (version `3`, `fragments {0}`).
+- With `mem_wal_compaction = false` on a primary-key table, `dataset_version` stays `8` and `fragments` stays `{2}`; the new `id = 5` row remains in the buffer, and `count_star()` still counts 4 rows because buffered writes are transparent to reads.
+- Skipping compaction suits “merge fragments now, handle the buffer later”; decide whether both stages finished by `fragments` and `dataset_version` advancing, not by the `Operation` column alone.
+
+## 8. UPDATE and DELETE also land in the buffer
+
+One update and one delete on the primary-key table: both return a `Count` result set followed by the command tag (`UPDATE 1`, `DELETE 1`), queries see the new values, and the dataset version and fragment list stay unchanged — modifications also go to the buffer first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE public.pk_events SET label = 'alpha-2' WHERE id = 1;
+DELETE FROM public.pk_events WHERE id = 2;
+SELECT id, label FROM public.pk_events ORDER BY id;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'pk_events';
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id |  label
+----+---------
+  1 | alpha-2
+  3 | gamma
+  4 | delta
+(3 rows)
+
+ dataset_version | fragments
+-----------------+-----------
+               8 | {2}
+(1 row)
+```
+
+Run `VACUUM` again to reclaim those buffered writes and old versions:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+VACUUM TABLE public.pk_events;
+SELECT id, label FROM public.pk_events ORDER BY id;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'pk_events';
+```
+
+```text
+SET
+ Operation |                    Target                     |                                                               MetricsJSON
+-----------+-----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/pk_events.lance | {"bytes_removed":137065,"old_versions":7,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":74232,"mem_wal_wal_entries_removed":2}
+(1 row)
+
+ id |  label
+----+---------
+  1 | alpha-2
+  3 | gamma
+  4 | delta
+(3 rows)
+
+ dataset_version | fragments
+-----------------+-----------
+               8 | {2}
+(1 row)
+```
+
+- `UPDATE` and `DELETE` writing the buffer produce no new version, so `dataset_version` stays at `8` after the last compaction; confirm row-level results through the `Count` result set and the `UPDATE 1`/`DELETE 1` tags.
+- `VACUUM` reports the buffered content it cleared in `mem_wal_generations_removed` and `mem_wal_wal_entries_removed`; `bytes_removed` and `old_versions` may be `0`, meaning there was no old data version to reclaim that time.
+- Updated and deleted rows remain readable after `VACUUM`; `VACUUM` never changes query results, it only reclaims space.
+
+## 9. Enabling buffered writes: ALTER TABLE ... ENABLE MEM_WAL
+
+New tables already buffer writes by default; `ALTER TABLE <table> ENABLE MEM_WAL` on a table that already has it enabled is idempotent and returns the `ok` result set both times without changing data or version:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.wal_demo;
+PURGE TABLE IF EXISTS public.wal_demo;
+CREATE TABLE public.wal_demo (id BIGINT, label VARCHAR);
+ALTER TABLE public.wal_demo ENABLE MEM_WAL;
+ALTER TABLE public.wal_demo ENABLE MEM_WAL;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'wal_demo';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ dataset_version | fragments
+-----------------+-----------
+               2 | {}
+(1 row)
+```
+
+- Both `ALTER TABLE ... ENABLE MEM_WAL` calls return the `ok` result set (`ok`, `----`, `(0 rows)`), not a command tag; the freshly created empty table has `dataset_version` `2` and `fragments` `{}`.
+- The branch exists to move a legacy dataset (for example a table exported with `COPY ... (FORMAT lance)` and registered with `CREATE TABLE ... LOCATION`) onto buffered writes; a new table is created in buffered-write mode already, so no call is needed.
+- Executing it inside an explicit transaction returns `0A000` (section 12); a missing table returns `42P01`.
+
+## 10. Indexes and buffered writes that are not yet compacted
+
+Create a BTREE index on the primary-key table: `CREATE INDEX` returns the `Mode`, `Target` and `MetricsJSON` columns, and `rows_indexed` covers the live rows of the current version's fragments. Inserting another row afterwards leaves it in the buffer, outside `covered_fragments` and outside the `rows_indexed` count:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS pk_events_idx;
+CREATE INDEX pk_events_idx ON public.pk_events USING BTREE (id);
+SELECT index_name, rows_indexed, size_bytes, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE index_name = 'pk_events_idx';
+INSERT INTO public.pk_events VALUES (5, 'epsilon');
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE index_name = 'pk_events_idx';
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                    Target                     |                                                                                                                  MetricsJSON
+--------+-----------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/pk_events.lance | {"mode":"create","index_name":"pk_events_idx","created":true,"dataset_version_before":11,"dataset_version_after":12,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  index_name   | rows_indexed | size_bytes | dataset_version | covered_fragments | uncovered_fragments
+---------------+--------------+------------+-----------------+-------------------+---------------------
+ pk_events_idx |            3 |       1335 |              12 | {2,3,4}           | {}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  index_name   | rows_indexed | covered_fragments | uncovered_fragments
+---------------+--------------+-------------------+---------------------
+ pk_events_idx |            3 | {2,3,4}           | {}
+(1 row)
+```
+
+- When the index is built, the table's 3 rows are already in fragments: `rows_indexed` is `3` and `covered_fragments` is `{2,3,4}`; `MetricsJSON` advances `dataset_version_before` to `dataset_version_after` (here `11` → `12`), since creating an index also produces a new version.
+- The later `INSERT` (`id = 5`) only writes the buffer: the index still shows `rows_indexed` `3`, `covered_fragments` `{2,3,4}` and `uncovered_fragments` `{}` — a persisted index does not cover rows still buffered and uncompacted.
+- To bring those rows into index coverage, run `OPTIMIZE` (a primary-key table compacts the buffer first and then merges fragments, section 6); index coverage then follows the fragment list.
+- Full index coverage rules are in the [Indexes guide](/en/sql-language/guides/indexes/) and [CREATE INDEX](/en/sql-language/ddl/create-index/).
+
+## 11. Cross-session visibility
+
+Buffered writes do not change transaction isolation: another session cannot see an `INSERT` before it commits, and sees it after. First create an empty `public.vis_demo` and insert one committed baseline row:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.vis_demo;
+PURGE TABLE IF EXISTS public.vis_demo;
+CREATE TABLE public.vis_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.vis_demo VALUES (1, 'base');
+SELECT id, label FROM public.vis_demo ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | base
+(1 row)
+```
+
+Now use two sessions: session A opens an explicit transaction, inserts a second row and stays in the transaction for two seconds; session B sees only row 1 before A commits and both rows once A commits:
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/session-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO analytics.public.vis_demo VALUES (2, 'pending');
+\! sleep 2
+COMMIT;
+SQL
+A=$!
+sleep 1
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT id, label FROM analytics.public.vis_demo ORDER BY id;"
+wait $A
+cat /tmp/hyleon-example/session-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT id, label FROM analytics.public.vis_demo ORDER BY id;"
+```
+
+```text
+ id | label
+----+-------
+  1 | base
+(1 row)
+
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+```
+
+- Before the commit, B sees only the committed row 1; after A commits, B's next query sees both rows immediately, with no `OPTIMIZE` needed.
+- Buffered writes have the same visibility as any other write: uncommitted rows are invisible to other sessions and visible right after commit, while the writing session sees its own uncommitted rows.
+- `\! sleep` is psql's shell escape and produces no SQL output; in practice any operation that keeps A inside the transaction works.
+- Cross-session isolation details are in [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/).
+
+## 12. Error branches
+
+`mem_wal_compaction` accepts only booleans; a non-boolean returns `58030`. The `max_mem_wal_rows` family of limits accepts only non-negative integers; a negative returns `58030`. `ENABLE MEM_WAL` on a missing table returns `42P01`; inside an explicit transaction it returns `0A000` — the statement is rejected while the transaction stays open and rolls back cleanly with a `ROLLBACK` command tag:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+OPTIMIZE TABLE public.events WITH (mem_wal_compaction = 'yes');
+-- ERROR: 58030
+OPTIMIZE TABLE public.events WITH (max_mem_wal_rows = -1);
+-- ERROR: 42P01
+ALTER TABLE public.missing_wal_table ENABLE MEM_WAL;
+BEGIN;
+-- ERROR: 0A000
+ALTER TABLE public.wal_demo ENABLE MEM_WAL;
+ROLLBACK;
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  58030
+ERROR:  42P01
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- `mem_wal_compaction`, `max_mem_wal_generations`, `max_mem_wal_rows` and `max_mem_wal_bytes` are options of `OPTIMIZE ... WITH (...)`; invalid values all return `58030`.
+- `ENABLE MEM_WAL` is a Hyleon-specific `ALTER TABLE` branch and must run under autocommit; inside an explicit transaction it returns `0A000`.
+- `ENABLE MEM_WAL` accepts table names only; a missing table returns `42P01`, unsupported branches such as partitioned tables and remote-namespace tables return `0A000`, and a read-only catalog returns `25006` (see the limits section of [ALTER TABLE](/en/sql-language/ddl/alter-table/)).
+- In the error block each `-- ERROR: <SQLSTATE>` marker sits above its expected-failing statement, and the `ERROR:  <SQLSTATE>` lines in the output block correspond one to one in execution order.
+
+## 13. Fields and semantics quick reference
+
+| What to check | Where to look | Semantics |
+| --- | --- | --- |
+| Whether a fragment exists | `fragments` in `pg_catalog.hyleon_table` | `{}` while rows are only buffered; fragment ids appear after `OPTIMIZE` compacts |
+| Dataset version | `pg_catalog.hyleon_table.dataset_version` | Buffered writes do not advance it; `OPTIMIZE` (even with compaction skipped) does |
+| Buffer and fragment footprint | `pg_relation_size` | Includes buffered writes not yet compacted; falls after compaction |
+| Reclaimable bytes | `pg_reclaimable_bytes` | Only what `VACUUM` can reclaim (old versions and files); rises briefly after compaction and returns to zero after `VACUUM` |
+| Total footprint | `pg_total_relation_size` | Includes old version files; falls after `VACUUM` |
+| Primary-key compaction detail | `MetricsJSON.mem_wal_compaction` of `OPTIMIZE` | Only primary-key tables carry this stage |
+| Buffer cleanup counters | `MetricsJSON.mem_wal_*` of `VACUUM` | All three always present, `0` when nothing to clean |
+| Plan marker | The buffered-write marker in `extra_info` of `EXPLAIN (FORMAT JSON)` (output block in section 3) | Dataset uses buffered writes; independent of whether rows are buffered right now |
+| Index coverage | `rows_indexed`, `covered_fragments` in `pg_catalog.hyleon_index` | Covers fragments only, not rows still buffered |
+
+- Byte counts, version numbers, fragment ids and `MetricsJSON` counters vary with instance, data and execution history; the page uses them to explain structure and direction only.
+- Buffered writes need no explicit switch in queries; the complete write path is in [Write path and metadata store, measured](/en/sql-language/guides/write-path-walkthrough/).
+
+## 14. Limits and notes
+
+- Inserting without ever running `OPTIMIZE` lets the buffer grow, leaving `live_bytes` far above the fragment size; run `OPTIMIZE` and `VACUUM` in your maintenance windows, following the [Data maintenance guide](/en/sql-language/guides/data-maintenance/).
+- Buffered rows do not enter the fragment list, do not advance the version and do not enter index coverage; monitoring scripts that rely on those signals should use `count_star()` or a query to read the data, or run `OPTIMIZE` first.
+- `VACUUM` reclaims the buffer but does not merge it into fragments; to turn the buffer into fragments, run `OPTIMIZE`.
+- An `OPTIMIZE` that skips `mem_wal_compaction` leaves the buffer untouched; when skipping, make sure the caller runs a full `OPTIMIZE` later.
+- Tables buffer writes by default; `ENABLE MEM_WAL` is an idempotent branch and should not be called inside an explicit transaction.
+
+## 15. Cleanup and verification
+
+Before finishing, drop the tables and index created on this page and clear their tombstones:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS pk_events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.pk_events;
+PURGE TABLE IF EXISTS public.pk_events;
+DROP TABLE IF EXISTS public.skip_demo;
+PURGE TABLE IF EXISTS public.skip_demo;
+DROP TABLE IF EXISTS public.wal_demo;
+PURGE TABLE IF EXISTS public.wal_demo;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `DROP INDEX` returns a `Count` result set first; `DROP TABLE` is a logical delete returning a command tag; `PURGE TABLE` physically clears the object and returns the `ok` result set.
+- Order matters: `DROP` before `PURGE`; the name is freed only after `PURGE` and can then be reused.
+
+## Related
+
+- [Data maintenance guide](/en/sql-language/guides/data-maintenance/)
+- [Write path and metadata store, measured](/en/sql-language/guides/write-path-walkthrough/)
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/)
+- [VACUUM](/en/sql-language/other-statements/vacuum/)
+- [ALTER TABLE](/en/sql-language/ddl/alter-table/)
+- [Writes and fragments](/en/internals/writes-and-fragments/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [Maintenance](/en/administration/maintenance/)

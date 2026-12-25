@@ -1,0 +1,1153 @@
+---
+title: "Aggregates and window functions: mechanics, examples and selection"
+description: "How aggregate and window functions compute, grouping and frame semantics, measured examples, and selection tables by scenario."
+sidebar:
+  order: 10
+---
+
+## Scope
+
+Aggregate functions collapse many rows into one value, while window functions keep detail rows and compute a column over partitions and ordering. This page explains how both compute, grouping and frame semantics, measured examples on one dataset, and full selection references for aggregate and window functions.
+
+- Syntax, signatures and more examples: [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/), [Window functions](/en/sql-language/functions-and-operators/window/).
+- Statement order and set thinking: [How SQL executes](/en/sql-language/how-sql-executes/).
+- Execution and pushdown: [Execution and pushdown](/en/internals/execution-and-pushdown/).
+- Performance and plans: [Query tuning](/en/sql-language/query-tuning/), [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/).
+
+## Demo data (measured)
+
+The examples share six rows in `analytics.public.sales`. Output is captured with `psql -X -P pager=off` and trailing spaces removed; amount is DOUBLE and qty is BIGINT.
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+## How aggregate functions are calculated
+
+### Grouping order
+
+A query with aggregates processes data in this logical order:
+
+1. `FROM` and `JOIN` produce the input rows.
+2. `WHERE` filters raw rows before grouping; aggregate functions cannot be used here.
+3. `GROUP BY` groups rows by one or more expressions; without `GROUP BY` the whole input is one group and aggregation returns one row.
+4. Each group maintains its aggregate state and evaluates aggregate functions.
+5. `HAVING` filters grouped results; aggregate functions are allowed here.
+6. `SELECT` computes output columns and `ORDER BY` sets the final order.
+
+Filter raw rows with `WHERE` and grouped results with `HAVING`; mixing them up is the most common mistake. Aggregate input is the rows within one group, not the whole query result.
+
+### Aggregate state
+
+Each group maintains an aggregate state while computing: counts, sums, averages, minima and maxima keep only a few numbers; medians, exact quantiles, modes and list aggregates retain more information; approximate aggregates trade exactness for smaller summaries. Functions fall into several state groups:
+
+| Class | Typical functions | State behaviour | Selection hint |
+| --- | --- | --- | --- |
+| Incremental, mergeable | `count`, `sum`, `avg`, `min`, `max`, `stddev`, `variance` | Keeps counts and a few accumulated values per group; partial states can merge | Prefer for ordinary reports and grouped metrics |
+| Order-sensitive | `string_agg`, `list`, `first`, `last`, `arg_min`, `arg_max` | Result depends on row order or tie handling | Write `ORDER BY` explicitly and add a unique tie-breaker |
+| Exact but state-heavy | `median`, `quantile_disc`, `mode`, `histogram_exact`, `array_agg` | Retains or sorts values within each group | Avoid at very high cardinality; check grouping and memory |
+| Approximate summary | `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `reservoir_quantile` | Uses a summary for speed; not guaranteed exact | Large-cardinality exploration, monitoring and trends; use exact functions for acceptance |
+| State composition | `to_aggregate_state`, `combine`, `combine_aggr`, `finalize` | Explicitly creates, merges and finalises aggregate states | Pipelines that aggregate locally and merge results |
+
+An aggregate state can be created from input, merged, then finalized. That is why “aggregate by day, then summarize by month” can combine counts and sums directly, while medians cannot simply be added. Use `to_aggregate_state`, `combine`, `combine_aggr` and `finalize` when merging partial results across batches or workers.
+
+### Aggregate state composition (measured)
+
+`to_aggregate_state(value, aggregate_name, arg_types)` turns a value into an aggregate state for the named aggregate; `finalize` turns a state back into a value; `combine(state, state)` merges two states and `combine_aggr(column[, multiplicity])` merges all states in a column, with an optional multiplicity. The state column has type `AGGREGATE_STATE` and its display in psql is the underlying value. The examples aggregate `analytics.public.sales` by region into partial states, print each partial state, then merge them:
+
+```sql
+USE analytics;
+WITH per_region AS (
+  SELECT region, to_aggregate_state(sum(amount), 'sum', ['DOUBLE']) AS st
+  FROM public.sales GROUP BY region
+)
+SELECT region, finalize(st) AS region_sum FROM per_region ORDER BY region;
+WITH per_region AS (
+  SELECT region, to_aggregate_state(count(*), 'count', ['BIGINT']) AS st
+  FROM public.sales GROUP BY region
+)
+SELECT region, finalize(st) AS region_rows FROM per_region ORDER BY region;
+WITH per_region AS (
+  SELECT region, to_aggregate_state(sum(amount), 'sum', ['DOUBLE']) AS st
+  FROM public.sales GROUP BY region
+)
+SELECT finalize(combine_aggr(st)) AS total_sum FROM per_region;
+WITH per_region AS (
+  SELECT region, to_aggregate_state(sum(amount), 'sum', ['DOUBLE']) AS st
+  FROM public.sales GROUP BY region
+)
+SELECT finalize(combine_aggr(st, 2)) AS doubled_sum FROM per_region;
+```
+
+```text
+SET
+ region | region_sum
+--------+------------
+ east   |        450
+ west   |        450
+(2 rows)
+
+ region | region_rows
+--------+-------------
+ east   |           3
+ west   |           3
+(2 rows)
+
+ total_sum
+-----------
+       900
+(1 row)
+
+ doubled_sum
+-------------
+        1800
+(1 row)
+```
+
+- The second argument names the aggregate being composed (`sum`, `count`, `min`, `max`); the third lists the argument types as strings, here `['DOUBLE']` or `['BIGINT']`, and must match the value's type.
+- `combine_aggr(st)` over the per-region states sums the partial sums into 900, the same value as `sum(amount)` over the whole table; the optional multiplicity `2` doubles it to 1800.
+- `combine(state, state)` merges two states directly; `finalize(combine(to_aggregate_state(10.0, 'sum', ['DOUBLE']), to_aggregate_state(20.0, 'sum', ['DOUBLE'])))` returns 30.
+- Only the incremental aggregates (`sum`, `count`, `min`, `max`) have a usable state path in this version; the `avg` state cast is not implemented and returns `22P02`, and combining states from different aggregates returns `42804`.
+- An unknown aggregate name in `to_aggregate_state` returns `42883`; the aggregate state is a pipeline helper, not a replacement for SQL aggregates.
+
+These three error branches are measured on the same instance:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT to_aggregate_state(10.0, 'avg', ['DOUBLE']);
+-- ERROR: 42804
+SELECT finalize(combine(to_aggregate_state(10.0, 'sum', ['DOUBLE']), to_aggregate_state(20.0, 'min', ['DOUBLE'])));
+-- ERROR: 42883
+SELECT to_aggregate_state(10.0, 'no_such', ['DOUBLE']);
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42883
+```
+
+### NULL handling (measured)
+
+`count(*)` counts all rows; `count(column)` counts non-NULL values; `sum`, `avg`, `min` and `max` ignore NULLs:
+
+```sql
+WITH vals(id, v) AS (VALUES (1, 10.0), (2, NULL), (3, 30.0))
+SELECT count(*) AS rows, count(v) AS non_null, sum(v) AS total, avg(v) AS average, min(v) AS minimum, max(v) AS maximum
+FROM vals;
+```
+
+```text
+ rows | non_null | total | average | minimum | maximum
+------+----------+-------+---------+---------+---------
+    3 |        2 |  40.0 |      20 |    10.0 |    30.0
+(1 row)
+```
+
+Only two of three rows are non-NULL: `count(*)` returns 3, `count(v)` returns 2, and `avg(v)` returns 20 rather than 13.33. Use `coalesce` when NULL should count as zero; if a whole group is NULL, `sum`, `avg`, `min` and `max` return NULL while `count` returns 0.
+
+### Grouping examples (measured)
+
+`WHERE` filters rows before grouping; `HAVING` filters groups after grouping:
+
+Every section that uses `public.sales` rebuilds it at the start, so each section can run on its own:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT region, count(*) AS rows, sum(amount) AS total, avg(amount) AS avg_amount, min(amount) AS min_amount, max(amount) AS max_amount
+FROM public.sales
+GROUP BY region
+ORDER BY region;
+SELECT region, sum(amount) AS total
+FROM public.sales
+GROUP BY region
+HAVING sum(amount) > 350
+ORDER BY region;
+```
+
+```text
+ region | rows | total | avg_amount | min_amount | max_amount
+--------+------+-------+------------+------------+------------
+ east   |    3 |   450 |        150 |        100 |        200
+ west   |    3 |   450 |        150 |         50 |        300
+(2 rows)
+
+ region | total
+--------+-------
+ east   |   450
+ west   |   450
+(2 rows)
+```
+
+Both groups total 450; `HAVING` filters the grouped result and cannot be replaced by `WHERE`. Add `ORDER BY` for deterministic order; without it, group row order is unstable.
+
+## Common aggregate examples
+
+### Order-sensitive aggregates (measured)
+
+`string_agg` joins strings into text and `list` collects values into a list; both order by `id`. When the ordering key has ties, add a unique column as the tie-breaker:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT string_agg(product, ',' ORDER BY id) AS products FROM public.sales;
+SELECT list(product ORDER BY id) AS products FROM public.sales;
+```
+
+```text
+                 products
+-------------------------------------------
+ widget,widget,gadget,widget,gadget,gadget
+(1 row)
+
+                  products
+---------------------------------------------
+ {widget,widget,gadget,widget,gadget,gadget}
+(1 row)
+```
+
+Text form suits reports and display; `list` returns an array for further array calculations or applications. Large groups keep every value in the result, so filter or batch first.
+
+### Distribution examples (measured)
+
+One query returns centre, spread, shape, correlation and regression metrics for the whole table; it returns a single row:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT
+  median(amount) AS med,
+  quantile_cont(amount, 0.25) AS q25,
+  quantile_disc(amount, 0.5) AS q50_disc,
+  mode(qty) AS mode_qty,
+  stddev(amount) AS sd,
+  variance(amount) AS var,
+  mad(amount) AS mad_amount,
+  skewness(amount) AS skew,
+  kurtosis(amount) AS kurt,
+  entropy(region) AS ent,
+  wavg(amount, qty) AS wavg_amount,
+  corr(amount, qty) AS corr_aq,
+  regr_slope(amount, qty) AS slope,
+  regr_r2(amount, qty) AS r2,
+  product(qty) AS qty_product,
+  count_if(amount > 100) AS over_100
+FROM public.sales;
+```
+
+```text
+ med | q25 | q50_disc | mode_qty |        sd         | var  | mad_amount |        skew        |   kurt    | ent |    wavg_amount     |       corr_aq       |       slope        |         r2          | qty_product | over_100
+-----+-----+----------+----------+-------------------+------+------------+--------------------+-----------+-----+--------------------+---------------------+--------------------+---------------------+-------------+----------
+ 125 | 100 |      100 |        2 | 89.44271909999159 | 8000 |         50 | 0.9433411780077235 | 0.5859375 |   1 | 123.52941176470588 | -0.6835990727814749 | -41.53846153846154 | 0.46730769230769226 |         240 |        3
+(1 row)
+```
+
+| Question | Function | Note |
+| --- | --- | --- |
+| Middle position | `median`, `quantile_cont`, `quantile` | `median` is the middle value; `quantile_cont` interpolates continuously |
+| Quantile from observed values | `quantile_disc` | Returns real values from the group without interpolation |
+| Most frequent value | `mode` | Highest frequency; ties depend on execution order, so define a business tie-breaker |
+| Sample spread | `stddev`, `stddev_samp`, `variance`, `var_samp` | Sample standard deviation/variance (n-1 denominator) |
+| Population spread | `stddev_pop`, `var_pop` | Standard deviation/variance when the data is the full population |
+| Outlier-resistant spread | `mad` | Median absolute deviation; date input returns INTERVAL |
+| Distribution shape | `skewness`, `kurtosis`, `kurtosis_pop` | Skewness for symmetry, kurtosis for tails |
+| Uncertainty | `sem` | Standard error of the mean |
+| Weighted average | `wavg`, `weighted_avg` | First argument is value, second is weight |
+| Category diversity | `entropy` | Base-2 entropy; higher when categories are more even |
+| Linear relation | `corr`, `covar_pop`, `covar_samp`, `regr_*` | Correlation, covariance and regression slope/intercept/R² |
+| Frequency distribution | `histogram`, `histogram_exact` | Returns MAP; fixed bins use a boundary array |
+
+### Values at extremes (measured)
+
+`min`/`max` return the extreme value itself; `arg_min`/`arg_max` return another column from the row whose sort column is extreme; `first`/`last` take first/last values in the requested order:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT
+  arg_min(product, amount) AS cheapest_product,
+  arg_max(product, amount) AS priciest_product,
+  first(product ORDER BY sold_at) AS first_product,
+  last(product ORDER BY sold_at) AS last_product
+FROM public.sales;
+```
+
+```text
+ cheapest_product | priciest_product | first_product | last_product
+------------------+------------------+---------------+--------------
+ widget           | gadget           | widget        | gadget
+(1 row)
+```
+
+- Only the extreme value: use `min`/`max`.
+- Other columns from the extreme row: use `arg_min(product, amount)` or `arg_max`; aliases include `argmin`, `argmax`, `min_by` and `max_by`.
+- When the returned value may itself be NULL use `arg_min_null`/`arg_max_null`; for the first N rows with NULLs last use `arg_min_nulls_last`/`arg_max_nulls_last`.
+- Always write `ORDER BY` for first/last values; `first` and `arbitrary` take the first value (NULL included), so do not rely on “first row” of unsorted input.
+- `any_value` fits when any value in the group is acceptable; it is not deterministic and must not be used for acceptance checks.
+
+### Boolean bit examples (measured)
+
+`bool_and` requires all booleans true, `bool_or` requires any true, and `count_if` counts true values (all ignore NULL); bit aggregates combine integers with bitwise AND, OR and XOR:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+WITH flags(k, b) AS (VALUES (1, true), (2, false), (3, NULL))
+SELECT bool_and(b) AS all_true, bool_or(b) AS any_true, count_if(b) AS true_count FROM flags;
+SELECT bit_and(id) AS bit_and_id, bit_or(id) AS bit_or_id, bit_xor(id) AS bit_xor_id FROM public.sales;
+```
+
+```text
+ all_true | any_true | true_count
+----------+----------+------------
+ f        | t        |          1
+(1 row)
+
+ bit_and_id | bit_or_id | bit_xor_id
+------------+-----------+------------
+          0 |         7 |          7
+(1 row)
+```
+
+Boolean aggregates suit “did everything succeed” and “was anything matched”; bit aggregates suit flag merging or set bitmaps; `bitstring_agg` builds a bitmap directly from integer values.
+
+### Approximate aggregates (measured)
+
+Approximate functions trade exactness for smaller summaries; on the fixed demo data:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT approx_count_distinct(region) AS approx_regions,
+       approx_quantile(amount, 0.5) AS approx_median
+FROM public.sales;
+```
+
+```text
+ approx_regions | approx_median
+----------------+---------------
+              2 |           125
+(1 row)
+```
+
+- `approx_count_distinct`: large-cardinality distinct counts such as daily active users or distinct devices; it need not match `count(DISTINCT ...)` exactly, so trends and monitoring fit.
+- `approx_quantile`: p50/p95/p99 on large result sets for dashboards and alert thresholds.
+- `approx_top_k`: frequent items, returning the top k values; order may change on ties.
+- `reservoir_quantile`: estimates quantiles from a sampled group, useful for streaming or large groups.
+- `lttb`: down-samples x-ordered (x, y) points with LTTB for trend charts.
+- Approximate results may change across versions or data distributions; use `count(DISTINCT ...)`, `median`, `quantile_disc` or `quantile_cont` when exact values are required.
+
+### Sequence statistics
+
+| Function | Input | Scenario |
+| --- | --- | --- |
+| `adjacent_duplicate_stats` | DOUBLE[] sequence | Adjacent duplicate statistics for trajectory or sampled sequences |
+| `stats` | Any value | One-shot summary with min/max, approximate unique count and NULL flags |
+| `bitstring_agg` | Integers and optional bounds | Builds a set bitmap from integer values |
+| `index_continuity` | frame_index and source_frame_index | Checks frame/source index continuity and first mismatch |
+| `sample_rate_stats` | Nanosecond timestamps and nominal rate | Checks sample count, measured rate and missing ratio |
+| `timestamp_axis_stats` | Second/nanosecond timestamps and tolerance | Checks time-axis monotonicity, regressions, FPS and deviation |
+| `timestamp_coverage` | Nanosecond timestamps and window bounds | Checks sample ranges and head/tail gaps |
+| `trajectory_smoothness` | Timestamps, positions and orientations | Per-frame speed, jumps and rotation smoothness |
+| `variant_group_object` | Key and VARIANT value | Builds a VARIANT object from key/value rows |
+
+These functions take specialized inputs; see [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/) and the [Function index](/en/sql-language/functions-and-operators/function-index/) for signatures and more examples.
+
+## How window functions are calculated
+
+### Window frames
+
+A window function determines each row's calculation scope in this order:
+
+1. `PARTITION BY` splits rows into partitions; without it the whole result set is one partition. Window functions do not collapse rows: input row count equals output row count.
+2. `ORDER BY` sets order within a partition; ranking, offset and running calculations depend on it.
+3. The frame (`ROWS BETWEEN ...`, `RANGE BETWEEN ...`) selects rows for the current row. Without an explicit frame and with `ORDER BY`, the default is `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, including all rows with the same ordering value; without `ORDER BY`, the whole partition participates.
+4. `QUALIFY` filters rows after window calculation; aggregate functions still run during grouping.
+
+The default frame includes peers with the same ordering value, which is easy to overlook. In the peer example below, default `RANGE` includes both `k=1` rows for each current row while explicit `ROWS` accumulates only scanned rows:
+
+```sql
+WITH t(k, v) AS (VALUES (1, 10), (1, 20), (2, 5))
+SELECT k, v,
+       sum(v) OVER (ORDER BY k) AS default_range,
+       sum(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rows_running
+FROM t ORDER BY k, v;
+```
+
+```text
+ k | v  | default_range | rows_running
+---+----+---------------+--------------
+ 1 | 10 |            30 |           10
+ 1 | 20 |            30 |           30
+ 2 |  5 |            35 |           35
+(3 rows)
+```
+
+### Frame variants (measured)
+
+Besides `ROWS` and the default `RANGE`, the frame supports `EXCLUDE CURRENT ROW`, `GROUPS` counting peer groups, and `RANGE` with an offset; a frame can also start at `CURRENT ROW` and end at `UNBOUNDED FOLLOWING`. These four forms run on `analytics.public.sales`; `ROWS` excludes the current row, `GROUPS` takes one peer group on each side, and `RANGE` with an interval takes the rows within the interval before the current row:
+
+```sql
+USE analytics;
+SELECT id, sum(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) AS running_excl FROM public.sales ORDER BY region, sold_at;
+SELECT id, sum(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS trailing FROM public.sales ORDER BY region, sold_at;
+SELECT id, sum(amount) OVER (PARTITION BY region ORDER BY sold_at GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS group_window FROM public.sales ORDER BY region, sold_at;
+SELECT id, sum(amount) OVER (PARTITION BY region ORDER BY sold_at RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS range_window FROM public.sales ORDER BY region, sold_at;
+```
+
+```text
+SET
+ id | running_excl
+----+--------------
+  1 |
+  2 |          100
+  3 |          250
+  4 |
+  5 |           50
+  6 |          350
+(6 rows)
+
+ id | trailing
+----+----------
+  1 |      450
+  2 |      350
+  3 |      200
+  4 |      450
+  5 |      400
+  6 |      100
+(6 rows)
+
+ id | group_window
+----+--------------
+  1 |          250
+  2 |          450
+  3 |          350
+  4 |          350
+  5 |          450
+  6 |          400
+(6 rows)
+
+ id | range_window
+----+--------------
+  1 |          100
+  2 |          250
+  3 |          350
+  4 |           50
+  5 |          350
+  6 |          400
+(6 rows)
+```
+
+- `EXCLUDE CURRENT ROW` removes the current row from the frame: the first row of each region has an empty frame and returns NULL, and the last row sums only the preceding rows of its region.
+- A trailing frame `CURRENT ROW AND UNBOUNDED FOLLOWING` sums from the current row to the partition end; east `id=3` returns 200 because no later row is in its partition.
+- `GROUPS` counts peer groups rather than physical rows; here every `sold_at` value is distinct, so one group on each side equals the neighbours in `sold_at` order.
+- `RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW` covers the rows whose `sold_at` is within the one-day range ending at the current row; the demo timestamps are exactly one day apart, so each row includes itself and the previous day's row unless that row is in another partition.
+- The frame syntax combines with any window aggregate; the same frame applies to `sum`, `avg`, `count` and the others.
+
+### Window totals (measured)
+
+This query shows default running, whole-partition total, explicit `ROWS` running and a one-row-before-and-after sliding window at once:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT id, region, sold_at, amount,
+       sum(amount) OVER (PARTITION BY region ORDER BY sold_at) AS running,
+       sum(amount) OVER (PARTITION BY region) AS partition_total,
+       sum(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_rows,
+       sum(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS around_row
+FROM public.sales ORDER BY region, sold_at;
+```
+
+```text
+ id | region |       sold_at       | amount | running | partition_total | running_rows | around_row
+----+--------+---------------------+--------+---------+-----------------+--------------+------------
+  1 | east   | 2026-01-01 09:00:00 |    100 |     100 |             450 |          100 |        250
+  2 | east   | 2026-01-02 09:00:00 |    150 |     250 |             450 |          250 |        450
+  3 | east   | 2026-01-03 09:00:00 |    200 |     450 |             450 |          450 |        350
+  4 | west   | 2026-01-01 10:00:00 |     50 |      50 |             450 |           50 |        350
+  5 | west   | 2026-01-02 10:00:00 |    300 |     350 |             450 |          350 |        450
+  6 | west   | 2026-01-03 10:00:00 |    100 |     450 |             450 |          450 |        400
+(6 rows)
+```
+
+- `PARTITION BY region ORDER BY sold_at` with no frame: running from partition start to current row.
+- `PARTITION BY region` with no `ORDER BY`: whole partition, returning the partition total.
+- `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`: row-by-row running total with explicit semantics.
+- `ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING`: current row plus neighbours for moving averages or adjacent comparison.
+- `RANGE` compares ordering values; ties enter the frame together.
+
+### Ranking examples (measured)
+
+`row_number` always produces unique row numbers; `rank` gives ties the same rank and skips numbers; `dense_rank` gives ties the same rank without gaps; `percent_rank` and `cume_dist` give ratios; `ntile` splits into buckets:
+
+```sql
+WITH scores(team, score) AS (VALUES ('a', 10), ('a', 20), ('a', 20), ('b', 5), ('b', 15))
+SELECT team, score,
+       row_number() OVER (PARTITION BY team ORDER BY score DESC) AS rn,
+       rank() OVER (PARTITION BY team ORDER BY score DESC) AS rnk,
+       dense_rank() OVER (PARTITION BY team ORDER BY score DESC) AS drnk,
+       percent_rank() OVER (PARTITION BY team ORDER BY score DESC) AS prnk,
+       cume_dist() OVER (PARTITION BY team ORDER BY score DESC) AS cdist,
+       ntile(2) OVER (PARTITION BY team ORDER BY score DESC) AS bucket
+FROM scores ORDER BY team, score DESC;
+```
+
+```text
+ team | score | rn | rnk | drnk | prnk |       cdist        | bucket
+------+-------+----+-----+------+------+--------------------+--------
+ a    |    20 |  1 |   1 |    1 |    0 | 0.6666666666666666 |      1
+ a    |    20 |  2 |   1 |    1 |    0 | 0.6666666666666666 |      1
+ a    |    10 |  3 |   3 |    2 |    1 |                  1 |      2
+ b    |    15 |  1 |   1 |    1 |    0 |                0.5 |      1
+ b    |     5 |  2 |   2 |    2 |    1 |                  1 |      2
+(5 rows)
+```
+
+| Need | Function | Note |
+| --- | --- | --- |
+| Top N rows per group with unique numbering | `row_number` | Always write a complete `ORDER BY` and add a unique tie-breaker |
+| Competition rank with gaps | `rank` | 10, 20, 20 gives 1, 2, 2, 4 |
+| Dense rank without gaps | `dense_rank`, `rank_dense` | 10, 20, 20 gives 1, 2, 2, 3 |
+| Relative rank percentage | `percent_rank` | Normalises rank position to 0–1 |
+| Cumulative distribution | `cume_dist` | Includes ties, value in 0–1 |
+| Quantile buckets | `ntile(n)` | Splits into n buckets as evenly as possible; boundaries follow order |
+
+### Offset examples (measured)
+
+`lag` reads a previous row and `lead` a following row, with offset and a non-NULL default; `first_value`, `last_value` and `nth_value` return values from the first, last and nth frame rows:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT id, region, amount,
+       lag(amount, 1, 0) OVER (PARTITION BY region ORDER BY sold_at) AS prev_amount,
+       lead(amount, 1, 0) OVER (PARTITION BY region ORDER BY sold_at) AS next_amount,
+       first_value(amount) OVER (PARTITION BY region ORDER BY sold_at) AS first_amount,
+       last_value(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_amount,
+       nth_value(amount, 2) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS second_amount
+FROM public.sales ORDER BY region, sold_at;
+```
+
+```text
+ id | region | amount | prev_amount | next_amount | first_amount | last_amount | second_amount
+----+--------+--------+-------------+-------------+--------------+-------------+---------------
+  1 | east   |    100 |           0 |         150 |          100 |         200 |           150
+  2 | east   |    150 |         100 |         200 |          100 |         200 |           150
+  3 | east   |    200 |         150 |           0 |          100 |         200 |           150
+  4 | west   |     50 |           0 |         300 |           50 |         100 |           300
+  5 | west   |    300 |          50 |         100 |           50 |         100 |           300
+  6 | west   |    100 |         300 |           0 |           50 |         100 |           300
+(6 rows)
+```
+
+`last_value` is frame-sensitive: the default frame stops at the current row, so it returns the current value; getting the last row of the whole partition requires `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`:
+
+```sql
+SELECT region, sold_at,
+       last_value(amount) OVER (PARTITION BY region ORDER BY sold_at) AS last_default,
+       last_value(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_full
+FROM public.sales ORDER BY region, sold_at;
+```
+
+```text
+ region |       sold_at       | last_default | last_full
+--------+---------------------+--------------+-----------
+ east   | 2026-01-01 09:00:00 |          100 |       200
+ east   | 2026-01-02 09:00:00 |          150 |       200
+ east   | 2026-01-03 09:00:00 |          200 |       200
+ west   | 2026-01-01 10:00:00 |           50 |       100
+ west   | 2026-01-02 10:00:00 |          300 |       100
+ west   | 2026-01-03 10:00:00 |          100 |       100
+(6 rows)
+```
+
+- Period-over-period or adjacent comparison: use `lag`/`lead` with a unique ordering key; the default applies when the previous/next row is missing.
+- Group baseline: `first_value`; fixed ordinal row within a group: `nth_value` with an explicit frame.
+- Partition total then share: use a window aggregate without `ORDER BY`, or aggregate first and open a window (below).
+
+### Filling missing values (measured)
+
+`fill` linearly interpolates NULLs within a partition using `ORDER BY` as the x-axis:
+
+```sql
+WITH readings(day, usage) AS (VALUES (1, 10.0), (2, NULL), (3, NULL), (4, 40.0))
+SELECT day, usage, fill(usage) OVER (ORDER BY day) AS filled FROM readings ORDER BY day;
+```
+
+```text
+ day | usage | filled
+-----+-------+--------
+   1 |  10.0 |   10.0
+   2 |       |   20.0
+   3 |       |   30.0
+   4 |  40.0 |   40.0
+(4 rows)
+```
+
+`fill` suits regular time series with gaps; leading and trailing gaps have no two-sided reference and are not extrapolated. Treat filled points as display or computation aids, not as original observations written back.
+
+### Filtering window results (measured)
+
+`QUALIFY` filters after window calculation, ideal for “latest/largest row per group”:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+SELECT id, region, amount FROM public.sales
+QUALIFY row_number() OVER (PARTITION BY region ORDER BY amount DESC) = 1
+ORDER BY region;
+```
+
+```text
+ id | region | amount
+----+--------+--------
+  3 | east   |    200
+  5 | west   |    300
+(2 rows)
+```
+
+You can also compute `row_number()` in a subquery or CTE and filter in an outer `WHERE`; `QUALIFY` is more compact. Give each partition a unique ordering key for Top-N so ties do not make results unstable.
+
+### Aggregate then window (measured)
+
+Aggregate first, then use the result as window input for shares, within-group ranks or comparison to totals:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount DOUBLE, qty BIGINT, sold_at TIMESTAMP
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100.0, 2, TIMESTAMP '2026-01-01 09:00:00'),
+  (2, 'east', 'widget', 150.0, 3, TIMESTAMP '2026-01-02 09:00:00'),
+  (3, 'east', 'gadget', 200.0, 1, TIMESTAMP '2026-01-03 09:00:00'),
+  (4, 'west', 'widget', 50.0, 5, TIMESTAMP '2026-01-01 10:00:00'),
+  (5, 'west', 'gadget', 300.0, 2, TIMESTAMP '2026-01-02 10:00:00'),
+  (6, 'west', 'gadget', 100.0, 4, TIMESTAMP '2026-01-03 10:00:00');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+```
+
+```sql
+WITH totals AS (
+  SELECT region, sum(amount) AS total
+  FROM public.sales GROUP BY region
+)
+SELECT region, total,
+       round(100.0 * total / sum(total) OVER (), 2) AS pct
+FROM totals ORDER BY region;
+```
+
+```text
+ region | total | pct
+--------+-------+-----
+ east   |   450 |  50
+ west   |   450 |  50
+(2 rows)
+```
+
+Aggregation folds rows into groups while windows keep each grouped row and add columns; when combining them decide first whether output grain is one row per group or one row per input row.
+
+## Function selection reference
+
+Tables below group all aggregate and window functions by purpose; aliases and related functions appear in parentheses, with signatures and more examples in the function reference.
+
+### Basic numeric
+
+| Functions | Typical scenarios |
+| --- | --- |
+| `count`, `count_star`, `count_if` (`countif`) | Count rows and non-null values; `count(*)` counts all rows; `count_if` counts true values ignoring NULL |
+| `sum`, `sum_no_overflow`, `fsum`, `kahan_sum` (`sumkahan`) | Numeric sums; `sum_no_overflow` avoids overflow, `kahan_sum` reduces float accumulation error |
+| `avg` (`mean`), `favg`, `decimal_average` | Numeric averages; `decimal_average` keeps DECIMAL precision |
+| `min`, `max`, `product` | Minimum, maximum and group product |
+
+### Statistics correlation
+
+| Functions | Typical scenarios |
+| --- | --- |
+| `median`, `quantile`, `quantile_cont`, `quantile_disc`, `mode`, `mad` | Median, generic/continuous/discrete quantiles, mode and median absolute deviation; `mad` returns INTERVAL for dates |
+| `stddev`, `stddev_samp`, `stddev_pop`, `variance`, `var_samp`, `var_pop`, `sem` | Sample/population standard deviation and variance, standard error of mean |
+| `skewness`, `kurtosis`, `kurtosis_pop`, `entropy` | Skewness, kurtosis and categorical distribution entropy |
+| `histogram`, `histogram_exact`, `stats` | Frequency MAP (auto or explicit bins), exact frequencies by boundaries and VARIANT stats summary |
+| `corr`, `covar_pop`, `covar_samp`, `regr_count`, `regr_avgx`, `regr_avgy`, `regr_slope`, `regr_intercept`, `regr_r2`, `regr_sxx`, `regr_sxy`, `regr_syy` | Correlation, covariance and linear regression statistics |
+| `wavg` (`weighted_avg`), `geomean` (`geometric_mean`) | Weighted average and geometric mean for positive numbers |
+
+### Approximate statistics
+
+| Functions | Typical scenarios |
+| --- | --- |
+| `array_agg`, `list`, `listagg`, `string_agg` (`group_concat`) | Collect arrays/lists, concatenate strings; mind memory on large groups |
+| `first`, `last`, `arbitrary`, `any_value` | First/last by order or arbitrary value in group; nondeterministic without ordering |
+| `arg_min`, `arg_min_null`, `arg_min_nulls_last`, `argmin` (`min_by`); `arg_max`, `arg_max_null`, `arg_max_nulls_last`, `argmax` (`max_by`) | Values from max/min companion column with NULL handling and nulls-last ordering |
+| `bitstring_agg`, `variant_group_object` | Convert integer sets to bitstrings; build VARIANT objects from key-value rows |
+| `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `reservoir_quantile` | Approximate distinct counts, quantiles, top-K and reservoir quantiles |
+| `adjacent_duplicate_stats`, `index_continuity`, `lttb`, `sample_rate_stats`, `timestamp_axis_stats`, `timestamp_coverage`, `trajectory_smoothness` | Adjacent duplicates, frame index continuity, LTTB downsampling, sample rates, time axis and trajectory smoothness stats |
+
+### Aggregate state reference
+
+| Functions | Typical scenarios |
+| --- | --- |
+| `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor` | Group booleans all/any true; integer bitwise AND, OR, XOR |
+| `to_aggregate_state`, `combine`, `combine_aggr`, `finalize`, `constant_or_null` | Aggregate state conversion, merging, finalisation and NULL-propagating constants |
+| `row_number`, `rank`, `rank_dense` (`dense_rank`), `percent_rank`, `cume_dist`, `ntile` | Unique row numbers, competition/dense rank, relative rank, cumulative distribution and bucketing |
+| `lag`, `lead`, `first_value`, `last_value`, `nth_value`, `fill` | Previous/next values, frame first/last/Nth values, linear interpolation by ORDER BY; mind explicit frames |
+
+## Error branches (measured)
+
+The examples above cover the success paths; this section collects the error conditions of aggregate, window and grouping clauses. Every `-- ERROR:` comment is a SQLSTATE measured on this instance. The objects are the same as above: `analytics.public.sales` exists with its six rows. `psql` does not stop on error by default, so later statements still run and the error lines stay in the same `text` block.
+
+**Clause placement and grouping rules (`42804`)**
+
+An aggregate in `WHERE`, a window function in `WHERE` or `HAVING`, a nested aggregate, a non-grouped column in the select list, `GROUPING` without grouping sets, a `QUALIFY` without a window function, and an out-of-range `ORDER BY` position all return `42804`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+SELECT region FROM public.sales WHERE count(*) > 1;
+-- ERROR: 42804
+SELECT id, row_number() OVER (ORDER BY id) AS rn FROM public.sales WHERE row_number() OVER (ORDER BY id) = 1;
+-- ERROR: 42804
+SELECT region FROM public.sales GROUP BY region HAVING row_number() OVER (ORDER BY region) = 1;
+-- ERROR: 42804
+SELECT sum(avg(amount)) FROM public.sales GROUP BY region;
+-- ERROR: 42804
+SELECT region, product, sum(amount) FROM public.sales GROUP BY region;
+-- ERROR: 42804
+SELECT GROUPING(region) FROM public.sales;
+-- ERROR: 42804
+SELECT region, count(*) FROM public.sales GROUP BY region QUALIFY count(*) > 2 ORDER BY region;
+-- ERROR: 42804
+SELECT region, count(*) FROM public.sales GROUP BY region ORDER BY 5;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+```
+
+- `WHERE` runs before grouping and `HAVING` runs after grouping, but neither accepts window functions; move the aggregate condition to `HAVING`, and filter window results with `QUALIFY` or an outer query.
+- An aggregate cannot be the argument of another aggregate in the same `SELECT`; compute the inner aggregate in a subquery and aggregate again outside.
+- Every select-list column that is not inside an aggregate must appear in `GROUP BY`; otherwise add it to `GROUP BY` or wrap it in an aggregate.
+- `GROUPING` only applies to grouping sets; plain `GROUP BY` does not accept it.
+- `QUALIFY` expects a window function in the `SELECT` list or the `QUALIFY` clause; group filtering with an aggregate stays in `HAVING`.
+- `ORDER BY <position>` refers to select-list columns; the position must be between 1 and the number of output columns.
+
+**Function lookups and argument types (`42883` and `42804`)**
+
+A function name that does not exist and a function argument type that does not match both return `42883`. A quantile parameter outside `[-1, 1]` and a non-positive `ntile` bucket count are input errors (`42804` and `22P02`):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT sum(product) FROM public.sales;
+-- ERROR: 42883
+SELECT total(amount) FROM public.sales;
+-- ERROR: 42883
+SELECT count(region, product) FROM public.sales;
+-- ERROR: 42883
+SELECT quantile_cont(product, 0.5) FROM public.sales;
+-- ERROR: 42883
+SELECT string_agg(region, 1) FROM public.sales;
+-- ERROR: 42804
+SELECT quantile_disc(amount, 2.0) FROM public.sales;
+-- ERROR: 22P02
+SELECT ntile(0) OVER (ORDER BY id) FROM public.sales;
+```
+
+```text
+SET
+ERROR:  42883
+ERROR:  42883
+ERROR:  42883
+ERROR:  42883
+ERROR:  42883
+ERROR:  42804
+ERROR:  22P02
+```
+
+- `sum`, `avg`, `quantile_cont` and `quantile_disc` accept numeric input; passing a text column such as `product` reports that no function matches the argument types rather than casting implicitly. Cast explicitly when a text column holds numbers.
+- `count` takes one expression or `*`; `count(region, product)` and the unregistered name `total` both fail lookup.
+- The `string_agg` separator must be a text value; passing an integer reports no matching function instead of casting.
+- The quantile parameter is a probability between 0 and 1 (the range accepted by the implementation is `[-1, 1]`); out-of-range values return `42804`, so validate user-supplied quantiles before the query.
+- `ntile` requires a positive bucket count; a zero or negative value returns `22P02`, so compute the bucket count in the client and reject non-positive values first.
+
+**Window frames and ordering (`42601`)**
+
+A frame that starts at `FOLLOWING` and ends at `PRECEDING` reverses the frame bounds, which the parser rejects with `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT id, sum(amount) OVER (PARTITION BY region ORDER BY sold_at ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) AS s FROM public.sales;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+- Frame bounds must run from an earlier position to a later one: `UNBOUNDED PRECEDING` … `CURRENT ROW` … `UNBOUNDED FOLLOWING`; a bound written in the wrong direction is a syntax error, not an empty result.
+- `ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING` is valid because both ends are `FOLLOWING`; only a start bound after the end bound is rejected.
+- SQLSTATE is the stable contract: branch on `42804`, `42883`, `42601` and `22P02`, never on the message text.
+
+## Performance pitfalls
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| Filtering grouped results with `WHERE` / raw rows with `HAVING` | Aggregation has not happened / grouping already happened | Use `HAVING` / narrow rows with `WHERE` first |
+| `count(column)` less than `count(*)` | Column contains NULL | Use `count(column)` for non-nulls and `count(*)` for rows |
+| Average 450 instead of 150 | NULL handling or filters misused | Check `WHERE` and `NULL` behaviour |
+| `mode` unstable / `first`/`last` vary per run | Ties have no unique definition / missing `ORDER BY` | Order by frequency plus business key or explicit Top-N / add ordering and unique column |
+| Duplicates in per-group one row / nondeterministic `QUALIFY` Top-N | `row_number` sort keys tie | Add a unique column to ordering |
+| `last_value` stops at current row / `fill` leaves edge gaps | Default frame ends at current row / only interpolates between endpoints | Specify `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` / handle edge gaps in business logic |
+| High memory for large-group aggregates | List/exact quantile/mode retain many values | Filter first, use approximate functions or batch |
+| Slow window queries | Partitioning and sorting cost, repeated window computation | Reuse window definitions, filter first, evaluate ordering indexes |
+
+Pre-launch checks:
+
+- Filter raw rows with `WHERE`, grouped rows with `HAVING`, order output with `ORDER BY`; every non-aggregate column in `GROUP BY` must be a grouping key.
+- Order-dependent aggregates and windows need unique sort keys; frame-sensitive results (`last_value`, `nth_value`, moving windows) require explicit frames.
+- Prefer `approx_count_distinct` and `approx_quantile` for high cardinality; exact reconciliation uses exact functions; estimate result rows and memory for high-cardinality arrays first.
+- Filter window results with `QUALIFY` or an outer `WHERE` to avoid wasted computation; recheck values and ties when example data differs from production.
+
+## Aggregate window checks
+
+| Check | Pass criterion |
+| --- | --- |
+| Grouping keys | All non-aggregate columns in GROUP BY |
+| Filter placement | WHERE on raw rows, HAVING on groups |
+| Ordering | Final output ordered by ORDER BY |
+| Window definition | PARTITION BY and ORDER BY complete |
+| Sort uniqueness | Add unique column on ties |
+| Window frame | Explicit frame for frame-sensitive values |
+| last_value | Frame includes all needed rows |
+| nth_value | Frame range matches expectation |
+| fill | Handle edge gaps in business logic |
+| Ranking semantics | rank vs dense_rank distinguished |
+| QUALIFY | Unique ordering key for Top-N |
+| NULL handling | count(column) vs count(*) distinguished |
+| Average check | WHERE and NULL confirmed |
+| mode stability | Tie ordering plus business key |
+| Memory estimate | Evaluate large lists and exact quantiles |
+| Approximate functions | Use for high cardinality and record error |
+| Window reuse | Avoid recomputing windows |
+| Ordering indexes | Evaluate ordering indexes for slow queries |
+| Incremental scope | Moving window definition explicit |
+| Reproducibility | Fixed data and ordering reproducible |
+
+| Drill or record item | Content |
+| --- | --- |
+| Example data | Fixed data and row counts |
+| Aggregate results | Grouping keys and aggregate values |
+| Window results | Partition, order and frame |
+| Sort keys | Unique ordering column |
+| Input parameters | Quantile, Top-N and thresholds |
+| NULL semantics | Whether NULL is excluded |
+| Approximation error | Approximate vs exact comparison |
+| Performance record | Rows scanned, time and memory |
+| Optimisation changes | WHERE pushdown, window reuse or index |
+| Acceptance | Values and behaviour match expectations |
+
+- Aggregate and window examples use fixed data in analytics; re-record output after data changes.
+- Prefer approximate functions for high cardinality and verify acceptance with exact functions.
+- Filter window results in QUALIFY or an outer WHERE.
+- After upgrades rerun examples and compare grouping, windows and ordering.
+- Record errors by SQLSTATE, never parse message text.
+
+## Notes for running examples
+
+- Example blocks run under the public schema of analytics.
+- Group and window queries need ORDER BY for deterministic order.
+- Order-dependent window values need unique sort keys and explicit frames.
+- Filter aggregates with HAVING and raw rows with WHERE.
+- Estimate rows and memory for high-cardinality arrays; switch to approximate functions when needed.
+- Re-record output and tie behaviour after changing example data.
+- After upgrades compare function signatures, return values and query plans.
+
+## Limits
+
+| Limit | Impact | Alternative |
+| --- | --- | --- |
+| No default order for aggregate or window results | Rows of a grouped result or ranking tie can come back in any order | Add an explicit `ORDER BY` on the select list |
+| `ORDER BY <position>` counts output columns | A position past the select list returns `42804` | Reference the column name or fix the position |
+| One aggregate argument per `count` | `count(a, b)` returns `42883` | Count one expression or use `count(*)` with a filter |
+| Aggregate functions cannot nest in one `SELECT` | `sum(avg(x))` returns `42804` | Aggregate in a subquery, then aggregate outside |
+| Window functions not allowed in `WHERE` or `HAVING` | Both return `42804` | Filter raw rows with `WHERE`, groups with `HAVING`, window results with `QUALIFY` or an outer query |
+| `QUALIFY` needs a window function | A group-only `QUALIFY` returns `42804` | Keep group filters in `HAVING` or add a window function |
+| Quantile parameter limited to `[-1, 1]` | Out-of-range values return `42804` | Validate user-supplied quantiles before the query |
+| `ntile` bucket count must be positive | Zero or negative returns `22P02` | Compute the bucket count in the client and reject non-positive values |
+| Frame bounds must be ordered | A reversed frame returns `42601` | Write the frame from an earlier bound to a later one |
+| Numeric aggregates reject text arguments | `sum(text)` returns `42883` | Cast the column explicitly before aggregating |
+| Floating-point accumulation | Small errors in large sums and averages | Use `kahan_sum` or a decimal type, or round at the end |
+| Approximate functions trade exactness for memory | `approx_count_distinct` and `approx_quantile` differ from exact values | Use exact functions for acceptance, approximate for exploration |
+| Exact functions retain group state | `median`, `quantile_disc`, `mode` and list aggregates use group memory | Filter first, use approximate functions or batch by group |
+| No statement timeout setting | Long aggregates are cancelled by the client | Narrow the scan, filter early or batch |
+| Statistics can be stale | `EXPLAIN` row estimates drift after writes | Run `ANALYZE TABLE` after bulk writes |
+
+## Related
+
+- [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/)
+- [Window functions](/en/sql-language/functions-and-operators/window/)
+- [Functions and operators overview](/en/sql-language/functions-and-operators/)
+- [How SQL executes](/en/sql-language/how-sql-executes/)
+- [Query tuning](/en/sql-language/query-tuning/)
+- [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/)
+- [Tables, writes and queries](/en/tutorial/tables-and-queries/)
+- [Sensor frame series quality rules: measured](/en/sql-language/guides/sensor-series-quality-rules/): measured frame rate, timestamp axis, frame index and sensor delta aggregates, and a quality report.

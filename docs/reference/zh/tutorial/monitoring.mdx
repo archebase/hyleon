@@ -1,0 +1,540 @@
+---
+title: 监控与容量
+description: 快速开始：在示例表上实测连接检查、对象状态、空间统计、统计摘要、索引覆盖、维护指标与计划，并设计告警与容量记录。
+sidebar:
+  order: 33
+---
+
+## 本章范围
+
+完成[维护与升级](/tutorial/maintenance/)后，用本页在示例表上走一遍监控：准备对象、核对连接与会话、看对象状态、查空间统计与统计摘要、观察索引覆盖与维护指标、读计划、走错误分支，再设计告警与容量记录。完整观测入口与看板设计见[监控](/administration/monitoring/)，维护语句的顺序见[维护与升级](/tutorial/maintenance/)，对象状态的语义见[存储与生命周期](/tutorial/lifecycle/)。本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；示例在 `analytics` 库的 `public` schema 下执行，空间字节、`size_bytes`、`MetricsJSON`、`snapshot_id` 与计划耗时随实例、数据与执行次数变化，不跨环境比较绝对值。
+
+## 1. 准备示例对象
+
+在 `analytics` 库的 `public` schema 下创建 `events` 并写入三行，建一个单列索引并收集一次统计摘要；后续每节都在这份数据上继续，第 7 节再追加一行：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (
+    id BIGINT,
+    kind VARCHAR,
+    ts DATE
+);
+INSERT INTO public.events VALUES
+    (1, 'login', DATE '2026-01-01'),
+    (2, 'logout', DATE '2026-01-02'),
+    (3, 'login', DATE '2026-01-03');
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+ANALYZE TABLE public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      41507 | lance-version:000000000004
+(1 row)
+```
+
+- `CREATE DATABASE ... LOCATION` 返回 `ok` 结果集；`USE analytics` 把会话默认 catalog 切到 `analytics`，`search_path` 随之变成 `analytics.public`。
+- `DROP INDEX IF EXISTS` 与 `DROP TABLE IF EXISTS` 让准备块可以重复运行：`DROP INDEX` 返回 `Count` 结果集，`DROP TABLE` 返回命令标签。
+- `CREATE TABLE` 与 `INSERT` 先返回 `Count` 计数表，再返回命令标签；`CREATE INDEX` 返回 `Mode`、`Target` 与 `MetricsJSON` 三列表，`Target` 是数据集的实际路径。
+- `ANALYZE TABLE` 返回 7 列摘要；`disk_bytes` 与 `snapshot_id` 属于当前实例与当前版本，`row_count` 是这次写入的行数。
+
+## 2. 连接与会话核对
+
+监控的第一步是确认连得上、会话落在预期的库与 schema。`SELECT 1` 的列名就是别名，`SHOW` 语句各返回一列一行，`current_database()` 与 `current_schema()` 反映当前的名称解析位置：
+
+```sql
+USE analytics;
+SELECT 1 AS alive;
+SHOW server_version;
+SHOW timezone;
+SHOW search_path;
+SELECT current_database() AS db, current_schema() AS schema;
+```
+
+```text
+SET
+ alive
+-------
+     1
+(1 row)
+
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+    db     | schema
+-----------+--------
+ analytics | public
+(1 row)
+```
+
+- `SELECT 1 AS alive` 返回单行单列，成功说明进程在监听、认证与 catalog 可用；探针与连接检查分开记录。
+- `server_version`、`timezone` 与 `search_path` 是会话级参数，可以用 `SHOW <参数名>` 读取，也可以查 `pg_settings`。
+- `search_path` 随 `USE` 改变，默认是 `<当前 catalog>.<当前 schema>`；用 `SHOW <未列出的名字>` 会按对象名解析并报 `42P01`，查不存在的参数要用 `pg_settings`。
+
+## 3. 对象状态核对
+
+`SHOW` 列出对象入口，`pg_catalog.pg_relations` 按 `state` 汇总生命周期状态；`SHOW TABLES` 与 `SHOW INDEXES` 默认只列 `live` 对象：
+
+```sql
+USE analytics;
+SHOW TABLES;
+SHOW INDEXES FROM analytics.public.events;
+SELECT state, count(*) AS objects
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+GROUP BY state
+ORDER BY state;
+```
+
+```text
+SET
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+
+ state | objects
+-------+---------
+ live  |       3
+(1 row)
+```
+
+- `SHOW TABLES` 省略 `FROM` 时用当前 catalog 与 schema；`SHOW INDEXES FROM` 的 `FROM` 不能省，`rows_indexed` 与 `size_bytes` 来自当前版本的索引元数据快照。
+- `pg_relations` 的 `object_type` 分 database、schema 与 table 三类；`GROUP BY state` 得到 `live`、`dropped` 与 `purged` 的数量，示例里 `analytics` 库只有三个 `live` 对象。
+- `DROP` 之后对象进入 `dropped` 状态，`SHOW TABLES` 不再列出它，`pg_relations` 仍能查到；`PURGE` 清掉 `dropped` 行：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.events_scratch;
+CREATE TABLE public.events_scratch (id BIGINT);
+DROP TABLE public.events_scratch;
+SELECT object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events_scratch'
+ORDER BY object_name;
+SHOW TABLES;
+PURGE TABLE public.events_scratch;
+SELECT object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events_scratch';
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+DROP TABLE
+  object_name   |  state
+----------------+---------
+ events_scratch | dropped
+(1 row)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ object_name | state
+-------------+-------
+(0 rows)
+```
+
+- 建一张临时表、立即 `DROP`，`pg_relations` 查到 `events_scratch` 为 `dropped`，而 `SHOW TABLES` 只列 `live` 的 `events`。
+- `PURGE TABLE` 之后 `pg_relations` 里查不到 `events_scratch`：`PURGE` 不可逆，执行前先确认对象状态是 `dropped`。
+- `events_scratch` 与 `analytics.public.events` 是两张不同的表，演示不影响后续示例的数据。
+
+## 4. 空间统计
+
+空间口径用四个函数一次查出：`pg_relation_size` 是当前版本引用的文件字节，`pg_total_relation_size` 含旧版本、索引与删除文件，`pg_reclaimable_bytes` 是下一次 `VACUUM` 能回收的字节，`pg_database_size` 是库内全部表的合计：
+
+```sql
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes,
+       pg_database_size('analytics') AS db_bytes;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes | db_bytes
+------------+-------------+-------------------+----------
+       2153 |       41507 |               753 |    41507
+(1 row)
+```
+
+- 四个函数的参数都是表的限定名文本（如 `'analytics.public.events'`）；当前版本的 `total_bytes` 含索引段，`reclaimable_bytes` 是尚未回收的旧版本与删除标记占用。
+- 字节数随写入、删除与回收变化，示例只展示列与量级；对比前后时用同一窗口内的两次查询。
+- 空间函数在查询时计算；语句被客户端取消时返回 `57014`，不返回部分结果。
+
+空间函数还有两处不报错的边界：三部分限定名加 `::regclass` 解析不到对象、返回空值；不存在的库名让 `pg_database_size` 返回 0：
+
+```sql
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS by_text,
+       pg_relation_size('analytics.public.events'::regclass) AS by_regclass,
+       pg_database_size('nope') AS missing_db;
+```
+
+```text
+SET
+ by_text | by_regclass | missing_db
+---------+-------------+------------
+    2153 |             |          0
+(1 row)
+```
+
+- `by_text` 有值而 `by_regclass` 为空：三部分限定名的 `::regclass` 不做跨 catalog 解析；把表名当文本传，或用两段名 `'public.events'::regclass`。
+- `missing_db` 为 0：`pg_database_size` 对不存在的库名返回 0 而不是报错；监控查询里不能只按 0 判断库是空的，先核对库名。
+- 表不存在时 `pg_relation_size` 与 `pg_total_relation_size` 同样返回空值、`pg_reclaimable_bytes` 返回 0；把空值当真值会导致误报。
+
+## 5. 统计摘要
+
+`ANALYZE TABLE` 为当前数据版本写一行摘要，`pg_class` 的 `reltuples`、`fragments` 与 `disk_bytes` 从这行摘要与当前版本读；`pg_stats` 是兼容视图，当前不收集列统计：
+
+```sql
+USE analytics;
+SELECT reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT count(*) AS pg_stats_rows FROM pg_catalog.pg_stats;
+```
+
+```text
+SET
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         3 |         1 |       2153
+(1 row)
+
+ pg_stats_rows
+---------------
+             0
+(1 row)
+```
+
+- `reltuples` 来自最近一次 `ANALYZE TABLE` 的摘要；`fragments` 与 `disk_bytes` 按当前版本计算。
+- `pg_stats` 返回 0 行：当前不收集列统计，列级统计要自己用聚合查询得到。
+- 摘要里的 `row_count` 与 `reltuples` 都是这次统计写下的值；`disk_bytes`、`snapshot_id` 随实例、数据与执行次数变化，按当前实例核对。
+- 统计摘要过期时查询计划估算会偏离实际，维护或大写入后重跑分析。
+
+## 6. 统计摘要过期与刷新
+
+`DELETE` 让数据集进入新版本，旧摘要不再对应当前数据：`reltuples` 变为 NULL，直到重新 `ANALYZE TABLE`。示例接着上一节的数据，删掉 `id = 3` 的一行并重新统计：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+DELETE FROM public.events WHERE id = 3;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+ANALYZE TABLE public.events;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+ reltuples
+-----------
+         3
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ reltuples
+-----------
+
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      43110 | lance-version:000000000005
+(1 row)
+
+ reltuples
+-----------
+         2
+(1 row)
+```
+
+- 删除前 `reltuples` 是 3；`DELETE` 返回 `Count` 计数表与 `DELETE 1` 标签，随后 `reltuples` 变为 NULL（表头下只有空值行）。
+- `ANALYZE TABLE` 为新的数据版本写摘要，`row_count` 变成 2、`snapshot_id` 推进一个版本，再查 `reltuples` 恢复为 2。
+- 只追加的 `INSERT` 不会让摘要过期；`DELETE`、`OPTIMIZE` 合并或 `CREATE INDEX` 等写出新版本的语句会让旧摘要失效，维护后记得重跑分析。
+
+## 7. 索引覆盖与追加
+
+`pg_catalog.hyleon_index` 给出索引的覆盖情况，`pg_catalog.hyleon_table` 给出表的 fragment 快照。写入新行后执行 `CREATE INDEX ... WITH (mode = 'append')`，把新 fragment 纳入索引覆盖：
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (4, 'login', DATE '2026-01-04');
+CREATE INDEX events_idx ON public.events USING BTREE (id) WITH (mode = 'append');
+SELECT index_name, index_type, rows_indexed, size_bytes, dataset_version,
+       covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+SELECT table_name, dataset_version, fragments
+FROM pg_catalog.hyleon_table
+WHERE table_name = 'events';
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  Mode  |                  Target                   |                                                                                                                                                    MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":6,"dataset_version_after":7,"segments_before":1,"segments_after":2,"rows_indexed":3,"size_bytes":2392,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | rows_indexed | size_bytes | dataset_version | covered_fragments | uncovered_fragments
+------------+------------+--------------+------------+-----------------+-------------------+---------------------
+ events_idx | BTREE      |            3 |       2392 |               7 | {0,1}             | {}
+(1 row)
+
+ table_name | dataset_version | fragments
+------------+-----------------+-----------
+ events     |               7 | {0,1}
+(1 row)
+```
+
+- `INSERT` 写入新行后，`append` 模式的 `CREATE INDEX` 只处理新 fragment：`MetricsJSON` 的 `requested_fragments`、`added_fragments` 都是 `[1]`，`tasks` 为 1，`new_segments` 为 1。
+- `hyleon_index` 的 `covered_fragments` 是当前索引覆盖的 fragment 号集合，`uncovered_fragments` 是表 fragment 快照与它的差集；示例里两者分别是 `{0,1}` 与 `{}`，索引与表都在版本 7。
+- `rows_indexed` 是索引覆盖的活跃行数；部分覆盖时只计被覆盖 fragment 的行数，不能当整表行数。
+- 写入产生新 fragment 后 `uncovered_fragments` 增长，此时再执行 `append`、`merge` 或重建；覆盖列与版本跨环境不同，按当前输出核对。
+
+## 8. 维护指标
+
+`OPTIMIZE` 与 `VACUUM` 都返回 `Operation`、`Target` 与 `MetricsJSON` 三列表；`OPTIMIZE` 合并 fragment，`VACUUM` 回收旧版本与删除标记占用的字节：
+
+```sql
+USE analytics;
+OPTIMIZE TABLE public.events;
+VACUUM TABLE public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":11772,"old_versions":9,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":71167,"mem_wal_wal_entries_removed":1}
+(1 row)
+```
+
+- `OPTIMIZE` 的 `MetricsJSON` 给出 `fragment_compaction` 的 `fragments_removed`、`fragments_added`、`files_removed` 与 `files_added`；返回的 `Operation` 是 `optimize`。
+- `VACUUM` 的 `MetricsJSON` 给出 `bytes_removed`、`old_versions` 与内存段相关的计数；返回的 `Operation` 是 `vacuum`。`bytes_removed` 与 `old_versions` 随执行次数与数据变化。
+- 维护语句在自动提交下执行；显式事务里 `OPTIMIZE`、`VACUUM` 与 `ANALYZE TABLE` 都返回 `0A000`，只读 catalog 返回 `25006`。
+- `VACUUM` 后 `pg_reclaimable_bytes` 归零或下降；`OPTIMIZE` 不与磁盘回收等价。
+
+## 9. 查询计划
+
+`EXPLAIN` 返回 `explain_key` 与 `explain_value` 两列，普通 `EXPLAIN` 只看形状、不执行语句；`EXPLAIN ANALYZE` 真实执行语句并补充实际行数、读取字节与耗时：
+
+```sql
+USE analytics;
+EXPLAIN SELECT id, kind FROM public.events WHERE id = 2;
+EXPLAIN ANALYZE SELECT id, kind FROM public.events WHERE id = 2;
+```
+
+```text
+SET
+  explain_key  |                         explain_value
+---------------+---------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(id = 2), rows=1+
+               |
+(1 row)
+
+  explain_key  |                                                                                     explain_value
+---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TableScan_1, path=events.lance, Filters=(id = 2), scan_wall=3.80ms, scan_parallelism=1, rows_scanned=1, bytes_decoded=24, ..., rows=1, actual_rows=1, act_bytes=24 bytes, time=3.71ms+
+               |
+(1 row)
+```
+
+- 普通 `EXPLAIN` 的 `explain_key` 是 `physical_plan`：`LanceTableScan_1` 是扫描节点，`Filters=(id = 2)` 是下推到扫描的谓词，`rows=1` 是估算行数；结尾的 `+` 是 psql 对多行值的续行标记。
+- `EXPLAIN ANALYZE` 的 `explain_key` 变成 `analyzed_plan`，节点补充 `scan_wall`、`rows_scanned`、`bytes_decoded`、`actual_rows` 与 `time`；`scan_wall` 与 `time` 是本次执行的耗时，随机器、负载与执行次数变化。
+- 计划文本里的节点名与字段名属于内部命名，跨版本可能变化；判断下推看谓词出现在哪个节点，不按名字做字符串断言。
+- 写入语句不要加 `ANALYZE`，除非确实要执行并观察；只看形状时用普通 `EXPLAIN`。
+
+## 10. 错误分支
+
+监控查询的常见错误按 SQLSTATE 分类；示例在 `\set VERBOSITY sqlstate` 下捕获，每行只留 `ERROR:  <SQLSTATE>`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42704
+RESET statement_timeout;
+-- ERROR: 42804
+SELECT pg_total_relation_size('analytics.public.events', 1);
+-- ERROR: 58030
+OPTIMIZE TABLE public.events WITH (index_mode = 'bogus');
+-- ERROR: 42601
+SHOW TABLES FROM analytics.public.extra;
+```
+
+```text
+SET
+ERROR:  42704
+ERROR:  42804
+ERROR:  58030
+ERROR:  42601
+```
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `42704` | `RESET` 一个不存在的运行期参数（服务端没有语句超时参数） | 长查询用客户端取消（`57014`）或改部署配置 |
+| `42804` | 空间函数多传了第二个参数 | 只传表名文本；两个参数的形式不支持 |
+| `58030` | `OPTIMIZE ... WITH (index_mode = ...)` 传了未知的索引模式 | 只用支持的 `index_mode` 取值 |
+| `42601` | `SHOW TABLES FROM` 超过两段名 | 写一段 schema 或两段 catalog.schema |
+
+- 错误消息文本随版本调整，页面只固定 SQLSTATE 与触发条件；完整分类见[错误码](/appendixes/errors/)。
+- `pg_relation_size` 这类只读函数对不存在的表返回空值、`pg_database_size` 对不存在的库返回 0，不抛 SQLSTATE；这类“静默空值”要单独判断。
+- `57014` 只能由客户端取消触发；服务端没有语句超时运行期参数。
+
+## 11. 告警设计
+
+| 维度 | 建议 |
+| --- | --- |
+| 指标 | 错误率、延迟分位、连接数、队列、空间与回收量 |
+| 阈值 | 基于历史分位，不用拍脑袋固定值 |
+| 分级 | 页面级、团队级、通知级三档，按影响定 |
+| 抑制 | 同一根因只报一次，避免告警风暴 |
+| 恢复 | 记录关闭条件与恢复通知 |
+
+- 告警按 SQLSTATE 聚合错误率，不依赖消息文本。
+- 空间告警按趋势与可回收量，不按单次字节数；回收前空间不会下降。
+- 索引告警关注 `hyleon_index.uncovered_fragments` 增长与 `size_bytes` 变化。
+- 统计摘要告警看 `pg_class.reltuples` 是否为空、是否与行数偏离。
+- 探针失败与连接失败分开告警，定位实例摘除还是凭据问题。
+
+## 12. 容量演练
+
+1. 记录当前数据量、空间与增长趋势。
+2. 估算写入峰值的空间增量与维护后的可回收空间。
+3. 模拟空间阈值触发，验证告警与处理流程。
+4. 演练维护窗口内的写入降载与恢复。
+5. 复核备份窗口与恢复计划是否满足容量增长。
+6. 把数据量、空间、增长与处理动作写进容量记录。
+
+| 记录项 | 内容 | 核对 |
+| --- | --- | --- |
+| 数据量 | 表数与行数 | 与上次记录对比 |
+| 空间 | live、total、reclaimable 与 db 字节 | 增长与回收趋势 |
+| 写入峰值 | 峰值与持续时间 | 是否触发降载 |
+| 维护后空间 | 回收后可回收字节 | 是否归零或下降 |
+| 索引覆盖 | 覆盖与未覆盖 fragment 数量 | 未覆盖是否增长 |
+| 维护指标 | 压实、回收、索引与统计结果 | 是否在窗口内完成 |
+| 备份窗口 | 备份时长与数据量 | 是否满足恢复目标 |
+| 预案 | 阈值、告警与处理动作 | 演练是否通过 |
+
+## 13. 检查清单
+
+- 连接检查与探针检查均通过并分别记录。
+- 对象状态按 `live`、`dropped` 与 `purged` 汇总。
+- 空间四个口径与统计摘要均已采样；`::regclass` 边界已核对。
+- 索引覆盖、未覆盖 fragment 与版本已采样。
+- 维护指标字段与返回列已记录。
+- 计划用 `EXPLAIN` 查看，写入语句未加 `ANALYZE`。
+- 告警阈值基于历史分位，分级与抑制规则明确。
+- 容量演练包含数据量、空间、增长与处理动作。
+- 示例执行完后清理临时对象。
+
+## 14. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 怎么判断服务可用 | 连接执行 `SELECT 1`，并检查探针与日志 |
+| 空间函数传表名报空值 | 用两段或三段限定名文本，不要加 `::regclass` |
+| 为什么 `reltuples` 变为空 | `DELETE`/`OPTIMIZE` 写出新版本后摘要过期，需重新 `ANALYZE TABLE` |
+| `pg_stats` 为什么为空 | 当前不收集列统计 |
+| 怎么查看索引覆盖 | 查 `pg_catalog.hyleon_index` 的 `covered_fragments` 与 `uncovered_fragments` |
+| 为什么 `rows_indexed` 小于表行数 | 索引部分覆盖时只计被覆盖 fragment 的活跃行数 |
+| 索引维护用什么语句 | `CREATE INDEX` 的 `append`、`merge`、`retrain` 与 `consolidate` 模式 |
+| `EXPLAIN ANALYZE` 会执行语句吗 | 会；包括写入语句，只看计划用 `EXPLAIN` |
+| 告警阈值怎么定 | 基于历史分位，按影响分级并抑制重复告警 |
+| 容量演练做什么 | 验证增长估算、告警触发、降载与恢复流程 |
+
+## 15. 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 无语句超时运行期参数 | 长观测查询只能客户端取消 | 加过滤、限制与分批 |
+| `pg_stats` 不收集列统计 | 列统计为空 | 使用表级统计摘要 |
+| 空间与摘要随数据变化 | 数值不能跨窗口直接比较 | 记录同窗口前后值并按趋势 |
+| 错误消息可能变化 | 依赖文本的告警不稳定 | 按 SQLSTATE 聚合 |
+| 探针依赖部署 | 无探针环境无法判断摘除 | 连接检查与日志联合判断 |
+| 索引覆盖受版本约束 | 跨版本比较结果不同 | 固定数据版本或维护后再比较 |
+| 空间函数对缺失对象静默返回空值或 0 | 误把空值当真实数值 | 先核对对象名，再判断数值 |
+
+## 16. 相关
+
+- [维护与升级](/tutorial/maintenance/)
+- [监控](/administration/monitoring/)
+- [备份与恢复](/tutorial/backup-restore/)
+- [索引生命周期](/tutorial/index-lifecycle/)
+- [用 EXPLAIN 看性能](/tutorial/explain-and-performance/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

@@ -1,0 +1,870 @@
+---
+title: 数据建模
+description: 从需求到表：类型选择、键与唯一性、分区与排序、索引策略、宽表与 JSON、生命周期与演进，以及评审清单；全部示例在 psql 上实测。
+sidebar:
+  order: 5
+---
+
+## 本页范围
+
+本页讲表怎么设计：列类型、键、索引、分区与排序、半结构化数据、生命周期与演进。语法细节见[数据类型](/sql-language/data-types/)、[DDL](/sql-language/ddl/)与各语句页；查询侧的性能手段见[查询调优](/sql-language/query-tuning/)。
+
+本页把一个事件表从设计到演练走完一遍：先定访问方式，再选类型与键，建索引并核对索引覆盖，读写 JSON 与向量列，加列演进，最后演练 DROP、RESTORE 与 PURGE。每个示例的 SQL 都能执行，输出由 `psql -X -P pager=off` 在 `analytics` 库上捕获并去掉行尾空格；`MetricsJSON` 里的版本号、`size_bytes` 与 `fragment` 数，以及 `disk_bytes`、`snapshot_id` 随实例、数据与执行次数变化，正文只说明字段含义，不把具体数值当契约。
+
+1. 写下访问方式：哪些过滤、哪些连接、哪些排序、哪些聚合，比写字段清单更重要。
+2. 拆实体与关系：稳定标识、可变属性、事件与明细分开建模。
+3. 选列类型：先满足值域与精度，再考虑存储与转换成本。
+4. 定键与唯一性：业务键、代理键、是否需要强制唯一。
+5. 定布局：分区与排序键按主要过滤条件选；索引按谓词建。
+6. 定生命周期：位置、保留策略、维护窗口。
+7. 用真实数据量做一次小规模验证，再定稿。
+
+## 访问模式
+
+示例需求：按设备与时间范围查事件，按类型统计金额，偶尔按来源过滤，并对事件做近邻检索。
+
+| 访问方式 | 设计倾向 |
+| --- | --- |
+| 按时间范围查明细 | 时间列与范围裁剪，必要时按时间分区 |
+| 按主键等值查一行 | 主键或业务键单列索引 |
+| 按维度聚合 | 维度列与度量列分开，预聚合可另建汇总表 |
+| 两表按键连接 | 连接键类型一致、单列索引 |
+| 半结构化字段偶尔查 | JSON，必要时把字段抽成列 |
+| 近邻检索 | 定长向量列与向量索引 |
+| 全文检索 | 文本列与倒排索引 |
+
+先写访问模式再写字段，能避免“表建好了但查询都不走索引”。示例表的访问方式有五条：按 `device_id` 过滤、按 `kind` 统计、按 `occurred_at` 过滤时间范围、按 `payload->>'source'` 偶尔过滤、按 `embedding` 做近邻检索。
+
+| 数据量 | 建议 |
+| --- | --- |
+| 百万级以内 | 单表即可，按过滤列建索引 |
+| 千万级 | 考虑分区与排序键，控制文件数量 |
+| 亿级以上 | 分区与归档策略，按时间或业务维度切分 |
+| 单行很大 | 大对象按引用存，避免宽表全列扫描 |
+| 更新频繁 | 控制索引数量，避免写放大 |
+
+分区数与文件数量要一起看：分区过细会让元数据与维护开销上升。
+
+## 准备示例库（实测）
+
+准备示例库与表：先 `USE hyleon` 离开上一个会话的库，删库并重建 `analytics`，再进库清掉同名旧表。`DROP` 与 `PURGE` 让这段可以重复执行，`PURGE` 不可逆，只用于清掉旧表残留。
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+`CREATE DATABASE` 返回 `ok` 结果集；`USE` 切到 `analytics` 并打印 `SET`；后面的示例块都接在这个会话上。`DROP DATABASE IF EXISTS` 与 `CREATE DATABASE IF NOT EXISTS` 在对象不存在时仍返回同样的输出。
+
+## 类型选择（实测）
+
+| 数据 | 推荐 | 注意 |
+| --- | --- | --- |
+| 标识与计数 | SMALLINT、INTEGER、BIGINT | 按范围选，避免过早用大类型 |
+| 金额与精确小数 | DECIMAL(p,s) | 不用浮点存金额 |
+| 科学计算 | FLOAT、DOUBLE | 接受近似与误差 |
+| 文本 | VARCHAR、TEXT | 长度限制按业务声明 |
+| 二进制 | BLOB | 图像、编码视频等大对象 |
+| 布尔 | BOOLEAN | 不要用字符串代替 |
+| 时间点 | TIMESTAMP WITH TIME ZONE | 跨时区场景显式带时区 |
+| 日期 | DATE | 只关心日期时 |
+| 向量 | FLOAT[N]、DOUBLE[N] | 维度固定，查询向量必须同维度 |
+| 数组 | 元素类型数组 | 变长数组不能当向量列检索 |
+| 半结构化 | JSON | 需要频繁过滤的字段抽成列 |
+| 交互标识 | UUID | 随机写友好，索引单列 |
+
+建事件表并写入三行：`amount` 用 `DECIMAL(10, 2)` 存金额，`occurred_at` 带时区，`payload` 放低频过滤的属性，`embedding` 用定长 `FLOAT[4]`。主键通过 `PRIMARY KEY` 声明，建表时返回 `NOTICE:  01000`，说明主键只记录、不强制，下一节演练它的写入行为。
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.events (
+  id BIGINT PRIMARY KEY,
+  device_id BIGINT,
+  kind VARCHAR,
+  amount DECIMAL(10, 2),
+  occurred_at TIMESTAMP WITH TIME ZONE,
+  payload JSON,
+  embedding FLOAT[4]
+);
+INSERT INTO public.events (id, device_id, kind, amount, occurred_at, payload, embedding) VALUES
+  (1, 101, 'login',  12.50, TIMESTAMPTZ '2026-07-01 08:00:00+00', '{"source":"web","tags":["a"]}',      [0.10, 0.20, 0.30, 0.40]),
+  (2, 101, 'logout',  4.80, TIMESTAMPTZ '2026-07-01 09:15:00+00', '{"source":"web","tags":["a","b"]}',  [0.20, 0.10, 0.40, 0.30]),
+  (3, 102, 'login',  21.00, TIMESTAMPTZ '2026-07-02 10:30:00+00', '{"source":"app","tags":["b"]}',      [0.30, 0.40, 0.10, 0.20]);
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+用 `DESCRIBE` 看声明类型、用 `information_schema.columns` 看 system catalog 里的类型名；两边名字不同（如 `DECIMAL(10,2)` 对 `numeric`、`JSON` 对 `jsonb`、`FLOAT[4]` 对 `float4[]`）：
+
+```sql
+DESCRIBE public.events;
+SELECT column_name, data_type FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+```
+
+```text
+ column_name |       column_type        | null | key | default | extra
+-------------+--------------------------+------+-----+---------+-------
+ id          | BIGINT                   | NO   | PRI |         |
+ device_id   | BIGINT                   | YES  |     |         |
+ kind        | VARCHAR                  | YES  |     |         |
+ amount      | DECIMAL(10,2)            | YES  |     |         |
+ occurred_at | TIMESTAMP WITH TIME ZONE | YES  |     |         |
+ payload     | JSON                     | YES  |     |         |
+ embedding   | FLOAT[4]                 | YES  |     |         |
+(7 rows)
+
+ column_name |        data_type
+-------------+--------------------------
+ id          | bigint
+ device_id   | bigint
+ kind        | character varying
+ amount      | numeric
+ occurred_at | timestamp with time zone
+ payload     | jsonb
+ embedding   | float4[]
+(7 rows)
+```
+
+- `DESCRIBE` 保留声明写法（`DECIMAL(10,2)`、`JSON`、`FLOAT[4]`），`information_schema.columns` 给标准类型名；文档与接口以 `DESCRIBE` 与建表语句为准，映射规则见[数据类型](/sql-language/data-types/)。
+- 类型定得越窄，存储与解码成本越低；改类型会重写列数据，有索引时还要先删索引。
+- 高频过滤字段不要留在 JSON 里，见“宽表与 JSON”。
+
+## 键与唯一性（实测）
+
+先看带主键的表：重复主键的普通写入被后写入的值覆盖，查询只剩一行，建表打印 `NOTICE:  01000`。两次 `INSERT 0 1` 都出现在同一个输出块里：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.event_ids (id BIGINT PRIMARY KEY, kind VARCHAR);
+INSERT INTO public.event_ids VALUES (1, 'login');
+INSERT INTO public.event_ids VALUES (1, 'logout');
+SELECT id, kind FROM public.event_ids ORDER BY id;
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind
+----+--------
+  1 | logout
+(1 row)
+```
+
+只声明 `UNIQUE` 的表不会去重：第二次写入同值的行照常追加，`code` 列出现两行 `a`；随后打开严格唯一模式，缺少 `ON CONFLICT` 的写入返回 `0A000`，关闭后带 `ON CONFLICT` 的写入恢复执行：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.event_codes (id BIGINT, code VARCHAR UNIQUE);
+INSERT INTO public.event_codes VALUES (1, 'a');
+INSERT INTO public.event_codes VALUES (2, 'a');
+SELECT id, code FROM public.event_codes ORDER BY id;
+SET hyleon_strict_unique = true;
+-- ERROR: 0A000
+INSERT INTO public.event_codes VALUES (3, 'a');
+SET hyleon_strict_unique = false;
+INSERT INTO public.event_codes VALUES (3, 'a') ON CONFLICT (code) DO NOTHING;
+SELECT id, code FROM public.event_codes ORDER BY id;
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code
+----+------
+  1 | a
+  2 | a
+(2 rows)
+
+SET
+ERROR:  0A000
+SET
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | code
+----+------
+  1 | a
+  2 | a
+(2 rows)
+```
+
+- 主键表普通写入按主键覆盖（后写生效）；只声明 `UNIQUE` 或无约束的表重复行追加；需要报错时用 `ON CONFLICT` 或严格唯一模式。
+- `ON CONFLICT DO NOTHING` 先返回 `Count` 结果集（本次 `0`），再返回 `INSERT` 标签。
+- 严格唯一模式按连接生效，默认关闭；完整语义与边界见[表操作、写入与查询完整指南](/sql-language/guides/tables-and-queries/)的“约束行为”。
+- 业务键用于去重与幂等写入，代理键用于关联与稳定引用；需要“插入或更新”时用 `ON CONFLICT`，而不是先查再写。
+- 唯一性依赖数据库强制的流程要显式开启严格模式，或在应用层保证；外键约束按当前能力记录与展示，写入时按部署配置处理，见[能力矩阵](/appendixes/capability-matrix/)。
+
+## 索引策略（实测）
+
+- 索引是派生结构：按查询谓词建，而不是按列建满。
+- 单列索引分别服务等值、范围与模式匹配；向量索引按检索需求选类型与参数；倒排索引用于全文检索。
+- 选择性高的列收益大，低选择性列建了几乎没用；写多的表少建索引，索引随写入增长并需要整理；建索引后刷新统计，避免估算按旧分布。
+
+按三条访问方式各建一个索引：`device_id` 与 `kind` 各建 `BTREE` 单列索引，`embedding` 建 `IVF_FLAT` 向量索引；建完用 `SHOW INDEXES` 核对类型、列、覆盖行数与 `details`：
+
+```sql
+CREATE INDEX events_device_idx ON public.events USING BTREE (device_id);
+CREATE INDEX events_kind_idx ON public.events USING BTREE (kind);
+CREATE INDEX events_embedding_idx ON public.events USING IVF_FLAT (embedding) WITH (num_partitions = 1, metric_type = 'l2');
+SHOW INDEXES FROM public.events;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                   MetricsJSON
+--------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_device_idx","created":true,"dataset_version_before":6,"dataset_version_after":7,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1345,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_kind_idx","created":true,"dataset_version_before":7,"dataset_version_after":8,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":8,"dataset_version_after":9,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes |                 details
+----------------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_device_idx    | BTREE      | device_id |            3 |       1345 | {}
+ events_embedding_idx | IVF_FLAT   | embedding |            3 |       1144 | {"num_partitions":1,"metric_type":"L2"}
+ events_kind_idx      | BTREE      | kind      |            3 |       1462 | {}
+(3 rows)
+```
+
+刷新统计后，空间摘要给出 `row_count`、`fragment_count`、`disk_bytes` 与 `snapshot_id`；`disk_bytes` 与 `snapshot_id` 随实例、数据与执行次数变化：
+
+```sql
+ANALYZE TABLE public.events;
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              2 |     233659 | lance-version:000000000009
+(1 row)
+```
+
+建索引之后用 `EXPLAIN` 看过滤条件下推到哪里：等值条件与时间范围条件都出现在扫描节点的 `Filters=` 里，不需要额外过滤节点；`rows` 是估算行数，按实际数据量会不同：
+
+```sql
+EXPLAIN SELECT id, kind FROM public.events WHERE device_id = 101 AND occurred_at >= TIMESTAMPTZ '2026-07-01 00:00:00+00';
+```
+
+```text
+  explain_key  |                                                                 explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters="(device_id = 101), (occurred_at >= '2026-07-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE)", rows=1+
+               |
+(1 row)
+```
+
+两条过滤条件都下推后执行同一条查询，返回两行：
+
+```sql
+SELECT id, kind FROM public.events WHERE device_id = 101 AND occurred_at >= TIMESTAMPTZ '2026-07-01 00:00:00+00' ORDER BY id;
+SELECT count(*) AS events, count(DISTINCT device_id) AS devices FROM public.events;
+```
+
+```text
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+ events | devices
+--------+---------
+      3 |       2
+(1 row)
+```
+
+- `CREATE INDEX` 返回 `Mode`、`Target`、`MetricsJSON` 三列；`rows_indexed` 是索引覆盖的活跃行数，`size_bytes` 与版本号随实例、数据与执行次数变化。
+- `SHOW INDEXES` 列出索引类型、列、覆盖行数与 `details`；索引定义文本用 `pg_catalog.pg_indexes`，覆盖与未覆盖 fragment 用 `pg_catalog.hyleon_index`。建索引的完整选项与维护模式见 [CREATE INDEX](/sql-language/ddl/create-index/)。
+- 当前只支持单列索引；成对出现的过滤条件分别建单列索引。
+- 索引建在已有数据的表上时 `rows_indexed` 等于当前行数；建在空表上时为 0，建完再写入的数据由后续索引维护覆盖。
+
+按三条访问方式各查一次，确认结果与排序确定：
+
+```sql
+SELECT id, device_id, kind FROM public.events WHERE device_id = 101 ORDER BY id;
+SELECT kind, count(*) AS events, sum(amount) AS total_amount FROM public.events GROUP BY kind ORDER BY kind;
+SELECT id, payload->>'source' AS source FROM public.events WHERE payload->>'source' = 'web' ORDER BY id;
+```
+
+```text
+ id | device_id |  kind
+----+-----------+--------
+  1 |       101 | login
+  2 |       101 | logout
+(2 rows)
+
+  kind  | events | total_amount
+--------+--------+--------------
+ login  |      2 |        33.50
+ logout |      1 |         4.80
+(2 rows)
+
+ id | source
+----+--------
+  1 | web
+  2 | web
+(2 rows)
+```
+
+## 宽表与 JSON（实测）
+
+| 方案 | 优点 | 代价 |
+| --- | --- | --- |
+| 宽表 | 读取一次到位，连接少 | 稀疏列多、演进成本高 |
+| JSON | 结构灵活，演进容易 | 过滤与类型检查在运行时，难以统计 |
+| 多表与连接 | 结构清晰、可复用 | 连接成本与查询复杂度 |
+
+经验：稳定且高频过滤的字段抽出成列；低频可变属性放 JSON；实体关系明确时用多表。
+
+- 示例的 `source` 与 `tags` 放在 `payload` 里，按需读取；`source` 若要常用来过滤，就抽成列并建索引（“演进评审”的加列示范同一条路径）。
+- 按 JSON 路径取值：`payload->>'source'` 取文本，`payload->'tags'` 取 JSON 值（输出保留 JSON 写法）。
+
+```sql
+SELECT id, payload->>'source' AS source, payload->'tags' AS tags FROM public.events ORDER BY id;
+SELECT id, payload->>'source' AS source FROM public.events WHERE payload->>'source' = 'web' ORDER BY id;
+```
+
+```text
+ id | source |   tags
+----+--------+-----------
+  1 | web    | ["a"]
+  2 | web    | ["a","b"]
+  3 | app    | ["b"]
+(3 rows)
+
+ id | source
+----+--------
+  1 | web
+  2 | web
+(2 rows)
+```
+
+- JSON 列上的过滤条件会出现在扫描节点的 `Filters=` 里，但 JSON 路径上的过滤无法靠索引定位；数据量大时把高频字段抽成列再建索引。
+- 高频过滤字段不要留在 JSON 里，见“访问模式”与“演进评审”。
+
+## 多表与汇总表（实测）
+
+实体关系明确时用多表：把设备属性拆到独立的 `devices` 表，按 `device_id` 连接后再按区域与类型聚合；连接键两侧都是 `BIGINT`，与单表聚合结果一致：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.devices (device_id BIGINT PRIMARY KEY, name VARCHAR, region VARCHAR);
+INSERT INTO public.devices VALUES (101, 'edge-a', 'cn'), (102, 'edge-b', 'us');
+SELECT e.kind, d.region, count(*) AS events
+FROM public.events AS e JOIN public.devices AS d ON e.device_id = d.device_id
+GROUP BY e.kind, d.region ORDER BY d.region, e.kind;
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  kind  | region | events
+--------+--------+--------
+ login  | cn     |      1
+ logout | cn     |      1
+ login  | us     |      1
+(3 rows)
+```
+
+用 `LEFT JOIN` 看连接不上时的结果：`devices` 里只有 `101`，`device_id = 102` 的行在 `name` 列上是空值：
+
+```sql
+CREATE TABLE public.devices2 (device_id BIGINT, name VARCHAR, region VARCHAR);
+INSERT INTO public.devices2 VALUES (101, 'edge-a', 'cn');
+SELECT e.id, e.kind, d.name
+FROM public.events AS e LEFT JOIN public.devices2 AS d ON e.device_id = d.device_id
+ORDER BY e.id;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind  |  name
+----+--------+--------
+  1 | login  | edge-a
+  2 | logout | edge-a
+  3 | login  |
+(3 rows)
+```
+
+高频聚合可以另建汇总表：按天与类型写入 `summary_kind_daily`，查询时先看汇总再回明细；汇总与明细当场聚合的结果一致：
+
+```sql
+CREATE TABLE public.summary_kind_daily (day DATE, kind VARCHAR, events BIGINT, total_amount DECIMAL(14, 2));
+INSERT INTO public.summary_kind_daily
+SELECT CAST(occurred_at AS DATE) AS day, kind, count(*) AS events, sum(amount) AS total_amount
+FROM public.events GROUP BY 1, 2;
+SELECT day, kind, events, total_amount FROM public.summary_kind_daily ORDER BY day, kind;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+    day     |  kind  | events | total_amount
+------------+--------+--------+--------------
+ 2026-07-01 | login  |      1 |        12.50
+ 2026-07-01 | logout |      1 |         4.80
+ 2026-07-02 | login  |      1 |        21.00
+(3 rows)
+```
+
+- 汇总表要随写入维护：新增或修改事件后重新计算对应日期的汇总；查询只用汇总时比明细聚合读得少。
+- 实体关系明确时用多表；只偶尔读取、结构常变的属性放 JSON；高频过滤字段抽出成列，见“宽表与 JSON”。
+- 汇总表与明细的聚合列名按实测记录（`count(*)` 起别名 `events`、`sum(amount)` 起别名 `total_amount`），不要假设列名。
+
+## 向量列与检索（实测）
+
+向量列声明为定长数组，维度与嵌入模型一致；换模型要整列重算，记录模型名与版本，和表一起管理。向量、文本与业务列可以放在同一张表，检索时用表函数；图像与视频一般存编码字节或路径，解码在查询里做，大对象按引用存。
+
+```sql
+SELECT id, embedding FROM public.events ORDER BY id;
+SELECT id, device_id FROM lance_vector_search('analytics.public.events', 'embedding', [1.0,0.0,0.0,0.0]::FLOAT[4], k => 3) ORDER BY id;
+```
+
+```text
+ id |     embedding
+----+-------------------
+  1 | {0.1,0.2,0.3,0.4}
+  2 | {0.2,0.1,0.4,0.3}
+  3 | {0.3,0.4,0.1,0.2}
+(3 rows)
+
+ id | device_id
+----+-----------
+  1 |       101
+  2 |       101
+  3 |       102
+(3 rows)
+```
+
+- 定长列读回仍是定长数组，打印成 `{...}`；变长 `DOUBLE[]` 是普通 list，能读写但不能当向量列检索。
+- 向量索引按检索需求选类型与参数；`lance_vector_search` 的 `k` 与索引选项见[向量检索](/sql-language/vector-search/)，换向量列类型要先删索引。
+
+## 分区与布局（实测）
+
+- 分区键影响读取裁剪与文件布局，不改变查询结果；按主要过滤条件选择，分区键当前只支持整数列。
+- 分区粒度过细会产生大量小文件，增加维护与元数据开销；过粗则裁剪不充分。
+- 排序键与查询的排序、范围过滤对齐，能减少读取量。
+- 布局选项在建表时声明，具体参数见 [CREATE TABLE](/sql-language/ddl/create-table/)；数据量增长后再调整布局需要重写数据，规划时留出余量。
+- 分区键约束、`ADD PARTITION` 添加分区叶与分区叶存在时的读写边界见[分区表与分区叶完整指南](/sql-language/guides/partitioned-tables/)；`SORTED BY` 当前版本不支持。
+
+建一张按整数分区键 `day_id` 分区的表并写入三行，查询结果与未分区表一致；计划里 `Partition Column` 显示分区键，`Partition Pruning` 是本次裁剪方式：
+
+```sql
+CREATE TABLE public.ev_part (id BIGINT, device_id BIGINT, kind VARCHAR, day_id BIGINT) PARTITIONED BY (day_id);
+INSERT INTO public.ev_part VALUES (1, 101, 'login', 20260701), (2, 101, 'logout', 20260701), (3, 102, 'login', 20260702);
+SELECT id, day_id, kind FROM public.ev_part ORDER BY day_id, id;
+EXPLAIN SELECT id, kind FROM public.ev_part WHERE day_id = 20260702;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  day_id  |  kind
+----+----------+--------
+  1 | 20260701 | login
+  2 | 20260701 | logout
+  3 | 20260702 | login
+(3 rows)
+
+  explain_key  |                                                                               explain_value
+---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=ev_part.lance, Partition Column=day_id, Partition Pruning=full-scan, Partition Selected=0, Partition Pruned=0, Filters=(day_id = 20260702), rows=1+
+               |
+(1 row)
+```
+
+- `day_id` 是整数列，可作为分区键；用 `VARCHAR` 之类做分区键会报错，只支持整数列。
+- 小表上 `Partition Pruning` 可能是 `full-scan`：裁剪是否生效看计划里 `Partition Selected` 与 `Partition Pruned` 的数字，不要按计划名字做断言。
+- 分区数与文件数量要一起看：分区过细会让元数据与维护开销上升。
+
+## 演进评审（实测）
+
+- 加列、改列与嵌套结构变化在数据集内提交新版本，旧版本读取不受影响。改类型会重写列数据，有索引时先删索引。
+- 重命名、移动 schema 用 `ALTER TABLE` 的标准分支，改名前确认依赖方；改名只改名字与元数据存储记录，不移动数据。
+- 破坏性变更走新表或新列，再切换读写，避免原地修改；演进步骤写进变更记录，升级或迁移时按记录核对。
+
+给事件表加一列 `region`，`DESCRIBE` 核对列顺序与类型；新列对已有行返回空值，新写入的行可以带上非空值：
+
+```sql
+ALTER TABLE public.events ADD COLUMN region VARCHAR;
+DESCRIBE public.events;
+INSERT INTO public.events (id, device_id, kind, amount, occurred_at, payload, embedding, region)
+VALUES (4, 102, 'logout', 9.00, TIMESTAMPTZ '2026-07-02 11:00:00+00', '{"source":"app","tags":[]}', [0.25, 0.35, 0.15, 0.25], 'cn');
+SELECT id, region FROM public.events ORDER BY id;
+```
+
+```text
+ALTER TABLE
+ column_name |       column_type        | null | key | default | extra
+-------------+--------------------------+------+-----+---------+-------
+ id          | BIGINT                   | NO   | PRI |         |
+ device_id   | BIGINT                   | YES  |     |         |
+ kind        | VARCHAR                  | YES  |     |         |
+ amount      | DECIMAL(10,2)            | YES  |     |         |
+ occurred_at | TIMESTAMP WITH TIME ZONE | YES  |     |         |
+ payload     | JSON                     | YES  |     |         |
+ embedding   | FLOAT[4]                 | YES  |     |         |
+ region      | VARCHAR                  | YES  |     |         |
+(8 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | region
+----+--------
+  1 |
+  2 |
+  3 |
+  4 | cn
+(4 rows)
+```
+
+- `ADD COLUMN` 只改元数据存储里的列定义，不重写已有行；已有查询不受影响，`ALTER TABLE` 返回 `ALTER TABLE` 标签。
+- 加列后已有行在新列上是空值；要按新列过滤时先回填（或用新表切换），不要直接依赖空值语义。
+- 加列之后对整表做 `UPDATE` 可能返回 `58030`（写事务失败）；在这个版本里把要改的值用 `INSERT` 带列写入或改用新表回填更稳，完整限制见[数据修改完整指南](/sql-language/guides/data-modification/)。
+
+重命名表用 `ALTER TABLE ... RENAME TO`：改完名字变了，`location` 仍是原数据集路径，数据不搬家；查询用新名字照常读，最后清理掉它：
+
+```sql
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.ev_old;
+PURGE TABLE IF EXISTS public.ev_old;
+PURGE TABLE IF EXISTS public.ev_new;
+DROP TABLE IF EXISTS public.ev_new;
+CREATE TABLE public.ev_old (id BIGINT, kind VARCHAR);
+INSERT INTO public.ev_old VALUES (1, 'login');
+ALTER TABLE public.ev_old RENAME TO ev_new;
+SELECT object_name, location FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'ev_new';
+SELECT id, kind FROM public.ev_new ORDER BY id;
+DROP TABLE public.ev_new;
+PURGE TABLE public.ev_new;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ALTER TABLE
+ object_name |                 location
+-------------+-------------------------------------------
+ ev_new      | /tmp/hyleon-example/analytics/ev_old.lance
+(1 row)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- 改名只改元数据存储记录与对象名，`location` 不变；改名前确认依赖方。
+
+| 反模式 | 问题 |
+| --- | --- |
+| 用浮点存金额 | 精度丢失，对账不一致 |
+| 用字符串存时间 | 比较与排序出错，无法用时间函数 |
+| JSON 里高频过滤 | 无法下推与统计，只能全量扫描 |
+| 一个字段塞多种含义 | 取值域混乱，索引失效 |
+| 无主键/业务键 | 无法去重与幂等写入 |
+| 索引建满所有列 | 写放大，维护成本高 |
+| 分区过细 | 小文件多，元数据膨胀 |
+| 向量维度与模型不匹配 | 检索结果无意义 |
+
+1. 每个高频过滤、连接、排序都有对应的列类型与索引。
+2. 金额用定点，时间用带时区类型，向量定长且与模型一致。
+3. 键能满足去重与幂等，唯一性要求有明确实现方式。
+4. 分区与排序键按主要过滤条件选择，粒度合理。
+5. 高频过滤字段不在 JSON 里。
+6. 生命周期与保留策略明确，维护任务已排期。
+7. 演进路径已写清：加列、改类型、换模型的步骤与影响。
+8. 用真实数据量验证过主要查询的计划与耗时。
+
+## 生命周期（实测）
+
+- 表位置用 `LOCATION` 指定，相对路径按 catalog 的存储根解析。
+- `DROP` 是逻辑删除，`RESTORE` 可恢复，`PURGE` 不可逆；规划时区分“删除”与“清理”。
+- 旧版本与删除标记由维护语句回收；没有后台自动维护，需要计划任务。
+- 保留策略决定旧版本留多久，影响空间与恢复能力；长期归档可以按时间分区或分表，降低单表规模。
+
+建一张小表演练删除、恢复与清理：`DROP TABLE` 后 `pg_relations` 里状态变为 `dropped`，`RESTORE TABLE` 返回 `ok` 并带回数据，`PURGE` 后该行不再出现：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.lc (id BIGINT PRIMARY KEY, kind VARCHAR);
+INSERT INTO public.lc VALUES (1, 'login'), (2, 'logout');
+DROP TABLE public.lc;
+SELECT object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'lc';
+RESTORE TABLE public.lc;
+SELECT id, kind FROM public.lc ORDER BY id;
+DROP TABLE public.lc;
+PURGE TABLE public.lc;
+SELECT object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'lc';
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP TABLE
+ object_name |  state
+-------------+---------
+ lc          | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ object_name | state
+-------------+-------
+(0 rows)
+```
+
+- `DROP TABLE` 返回 `DROP TABLE`，对象状态变为 `dropped`；`RESTORE TABLE` 返回 `ok` 结果集并带回数据与索引。
+- `PURGE` 不可逆，执行前确认对象状态是 `dropped`；示例在最后清掉了 `lc`，后续不再依赖它。
+- 删除示例库前同样确认没有依赖：`DROP DATABASE` 之后 `PURGE DATABASE` 才清掉元数据存储记录。
+
+| 检查 | 做法 |
+| --- | --- |
+| 备份范围 | 覆盖元数据存储数据与数据集文件 |
+| 恢复演练 | 定期恢复并校验对象状态、行数与查询 |
+| 清理前确认 | `PURGE` 前确认备份可读、对象与路径正确 |
+| 保留周期 | 旧版本留多久、归档到哪里、何时 `PURGE` |
+
+## 重构现有表
+
+1. 复制表结构建新表并逐列调整类型与布局。
+2. 写入时双写或按批次回填，确认新旧表行数一致。
+3. 查询切到新表并观察计划与耗时。
+4. 确认无读流量后删除旧表并按保留策略清理。
+5. 记录重构前后的字段映射与验证结果。
+6. 不要在原地做大范围类型变更；用新表切换更容易回退。
+
+## 建模交付物
+
+一次建模评审至少产出四件东西：
+
+| 交付物 | 内容 |
+| --- | --- |
+| 访问模式清单 | 高频过滤、连接、排序、聚合，以及各自的期望延迟 |
+| 表定义 | 列、类型、键、布局、索引与位置 |
+| 数据量估算 | 行数、单行大小、增长速率与保留周期 |
+| 演进计划 | 加列、改类型、换模型时的步骤与回退 |
+
+把四件东西放在一起评审，比只看 DDL 更容易发现“表能建但查询跑不动”。
+
+- 明确哪些字段是敏感数据，是否需要脱敏或单独存表；明确保留周期：旧版本留多久、归档到哪里、何时 `PURGE`；明确删除语义：逻辑删除可恢复，物理清理不可逆，二者在流程里分开。
+- 明确维护窗口：压实与回收由外部调度执行，建模时就把窗口排进计划；明确访问边界：只读 catalog 上的表不参与写路径。
+- 从其他数据库迁来：先看[SQL 兼容性与差异](/appendixes/sql-compatibility/)，把类型映射与不支持的写法落到表设计上。部署形态影响建模：只读 catalog 上的表不参与写；共享元数据存储的并发写冲突要按业务处理。支持级别见[能力矩阵](/appendixes/capability-matrix/)：多列索引、唯一约束强制、外键等按矩阵与语句页确认。
+
+把每次建模的关键决策记下来，便于后续演进：
+
+| 决策 | 记录内容 |
+| --- | --- |
+| 类型选择 | 为什么用这个类型与精度 |
+| 键与唯一性 | 去重与幂等怎么保证 |
+| 布局 | 分区与排序键为什么这样选 |
+| 索引 | 每个索引对应哪条查询 |
+| 半结构化 | 哪些字段放 JSON、何时抽列 |
+| 生命周期 | 保留与清理策略 |
+| 未采用方案 | 为什么没有选另一种结构 |
+
+- 建模是持续过程：数据量与访问模式变化后重新评估分区、索引与汇总表。先小规模验证再定稿，避免大表返工。
+- 表设计评审要有访问模式与数据量做支撑，不接受“先建了再说”；记录未采用方案，后续演进时能快速判断哪些选择仍然成立。
+- 表结构变更与数据回填分开做，先加列再切读写；好的表设计让常见查询变得平凡：过滤走索引，连接键一致，排序有依据。
+
+## 建模评审
+
+| 评审问题 | 结论要点 | 记录到哪里 |
+| --- | --- | --- |
+| 主要过滤条件是什么 | 时间范围、设备、类别或业务键 | 访问模式清单 |
+| 是否按时间裁剪 | 时间列是否带时区、是否分区 | 表定义与布局 |
+| 金额与精度怎么存 | DECIMAL 精度与小数位明确 | 类型选择记录 |
+| 唯一性怎么保证 | ON CONFLICT、严格唯一或应用层去重 | 键与唯一性记录 |
+| 去重键是否稳定 | 业务键与代理键分工 | 访问模式清单 |
+| 高频字段是否在 JSON | 高频过滤字段抽成列 | 半结构化记录 |
+| 大对象如何存放 | 按路径或外部标识引用 | 表定义 |
+| 向量模型与维度 | 模型名、版本与定长维度 | 演进计划 |
+| 分区粒度是否合理 | 分区数与预计文件数匹配 | 数据量估算 |
+| 排序键是否对齐查询 | 与主要排序和范围过滤一致 | 表定义 |
+| 索引是否对应查询 | 每个索引服务一条查询 | 索引记录 |
+| 写多场景索引数量 | 控制索引数量避免写放大 | 索引记录 |
+| 统计刷新计划 | 写入或导入后执行 ANALYZE TABLE | 维护计划 |
+| 保留周期与清理 | 旧版本保留、归档与 PURGE 时点 | 生命周期记录 |
+| 删除语义是否区分 | 逻辑删除与物理清理分开 | 生命周期记录 |
+| 只读边界是否明确 | 只读 catalog 不参与写路径 | 部署与权限记录 |
+| 演进步骤是否可回退 | 新表或新列先切读写 | 演进计划 |
+| 未采用方案是否记录 | 记录原因便于后续判断 | 设计决策记录 |
+| 小规模验证结果 | 真实数据量下计划与耗时 | 验证记录 |
+| 敏感字段处理 | 脱敏或单独存表 | 合规记录 |
+
+| 方案 | 适用 | 代价 |
+| --- | --- | --- |
+| 单表加索引 | 数据量可控、过滤集中 | 大表扫描与文件数量上升 |
+| 按时间分区 | 时间范围查询与归档 | 分区过细导致小文件多 |
+| JSON 扩展字段 | 低频可变属性 | 过滤下推与统计受限 |
+| 拆宽表 | 列多且冷热差异大 | 查询需多表组装 |
+| 汇总表 | 高频聚合指标 | 写入时维护汇总 |
+| 大对象按引用 | 图像、视频等大文件 | 需管理引用生命周期 |
+| 严格唯一模式 | 依赖数据库保证唯一 | 与冲突策略配合 |
+| 新表重建 | 大范围类型或布局变更 | 需要回填与切换窗口 |
+| 多列过滤拆单列索引 | 多个独立过滤条件 | 应用层去重 |
+| 只读 catalog 分实例 | 报表与分析隔离 | 写入需切换实例 |
+
+- 评审时把访问模式、表定义、数据量估算与演进计划放在一起核对；任一字段缺少对应过滤或索引时先补设计再建表。
+- 方案对比只记录关键取舍与回退方式，不替代实测；最终以真实数据量下的 EXPLAIN 与回归结果为准。
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 要不要用宽表 | 过滤高频、列稳定的字段适合宽表；稀疏可变属性放 JSON |
+| 唯一约束能保证不重复吗 | 主键表普通写入按主键覆盖、查询一行；只声明 UNIQUE 或无约束的表不去重，重复行追加；需要报错时用 ON CONFLICT 或严格唯一 |
+| 向量列能用变长数组吗 | 不能，向量列必须是定长数组 |
+| 索引越多越好吗 | 不是，写放大与维护成本随索引增长 |
+| 时间列用带时区吗 | 跨时区场景用带时区类型，并显式写入时区 |
+| 大字段放同一张表吗 | 高频查询的列与大对象分开，必要时按引用存 |
+| 改类型要注意什么 | 会重写列数据，有索引时先删索引，最好用新表切换 |
+| 分区粒度怎么定 | 分区键只支持整数列；按主要范围过滤选粒度，并数清文件数量 |
+| JSON 过滤为什么慢 | JSON 路径上的过滤无法走索引；高频字段抽成列再建索引 |
+
+## 相关
+
+- [数据类型](/sql-language/data-types/)
+- [DDL](/sql-language/ddl/)
+- [查询调优](/sql-language/query-tuning/)
+- [检索是怎么工作的](/sql-language/how-retrieval-works/)
+- [数据建模教程](/tutorial/data-modeling/)
+- [存储与生命周期](/administration/storage-and-lifecycle/)

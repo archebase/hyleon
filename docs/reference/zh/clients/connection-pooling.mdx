@@ -1,0 +1,867 @@
+---
+title: 连接池
+description: 池大小怎么定、会话状态怎么复位、prepared statement 与事务怎么配合、健康检查与断线重连，以及常见反模式。
+sidebar:
+  order: 8
+---
+
+本页讲客户端连接池的设计与运维：池大小、连接生命周期、会话状态、prepared statement、健康检查与重连。协议行为见[连接与协议](/clients/wire-protocol/)，驱动检查项见[驱动](/clients/drivers/)，错误分类见[错误处理](/clients/error-handling/)。
+
+## 连接池用途
+
+建连接要做握手、认证与会话初始化，成本远高于复用已就绪的连接；服务端连接数是有限资源，打满时新连接报 `53300`。池把连接复用与并发度控制分开：并发度由池大小决定，不再随请求数增长。
+
+| 因素 | 影响 |
+| --- | --- |
+| 服务端上限 | `max_connections` 是硬上限，池总和必须低于它并留余量 |
+| 应用并发 | 同时需要查询的线程数决定池下限 |
+| 查询时长 | 长查询占住连接，池要按最坏情况估算 |
+| 数据库与账号数量 | 每个库、每个账号各有一组池时，总量按组累加 |
+| 运维余量 | 留出备份、排障与滚动升级用的连接 |
+
+估算公式：池大小 ≈ 峰值并发查询数 × 平均查询时长 / 目标排队时间，再与 `max_connections` 取小。不要按请求数设池，按并发设。
+
+| 输入 | 取值 |
+| --- | --- |
+| 峰值并发查询 | 80 |
+| 平均查询时长 | 50 ms |
+| 目标排队时间 | 10 ms |
+| 估算池大小 | 80 × 50 / 10 = 400，需与上限取小 |
+| 服务端 `max_connections` | 128 |
+| 结论 | 池总量必须远小于 128，例如每实例 64，并留出运维余量 |
+
+估算只给数量级，上线后用等待时间与 `53300` 次数校正。池与应用层并发的关系：
+
+| 做法 | 结果 |
+| --- | --- |
+| 线程池与连接池同大小 | 每个线程都有连接，队列在服务端排队 |
+| 连接池小于线程池 | 线程在取连接处排队，可控 |
+| 请求内多次取连接 | 并发被放大，容易耗尽池 |
+| 异步任务单独池 | 后台任务不挤占在线查询 |
+| 按请求类型分池 | 慢查询与快查询隔离 |
+
+原则：连接池比线程池略小，排队发生在应用侧而不是服务端。
+
+## 池模式
+
+| 模式 | 连接归属 | 会话状态 | 适用 |
+| --- | --- | --- | --- |
+| 按连接（会话） | 一个客户端长期占用 | 可跨请求保留 | 需要复用 prepared statement 或会话设置 |
+| 按事务 | 每个事务归还 | 不跨事务保留 | 高并发、短事务、无会话依赖 |
+| 按语句 | 每条语句归还 | 不可依赖 | 极少见，事务语义受限 |
+
+选模式看应用是否依赖会话状态：依赖就按连接池，否则按事务池能把连接数压得更低。切模式前确认事务边界与 prepared statement 生命周期。池的最小单位是连接，事务的最小单位是事务；一个请求内可以跑多个事务，但同一时刻只占一条连接。事务结束前不要归还连接——归还即意味着回滚或提交完成。跨多个请求的“长事务”会把连接长期占住，只读查询也用事务时提交或回滚后再归还。
+
+连接生命周期：
+
+1. 取连接后确认可用：必要时执行一次轻量查询。
+2. 请求结束前复位会话状态（回滚未提交事务、重置会话参数）。
+3. 归还连接；池检查连接是否仍然健康。
+4. 空闲超时后关闭并重建，避免长期空闲连接被中间设备断开。
+
+归还连接前必须处理：
+
+| 状态 | 风险 | 复位方式 |
+| --- | --- | --- |
+| 未提交事务 | 下一个请求继承事务 | 回滚 |
+| 会话参数 | 时区、`search_path` 或驱动参数泄漏 | `RESET` 或重新设置 |
+| 当前 catalog | 上一个请求切过库 | 显式切换回默认 |
+| 临时表与游标 | 残留对象影响后续请求 | 删除或使用独立连接 |
+| 错误状态 | 连接在失败事务里 | 回滚后再归还 |
+
+池化环境里不要依赖“下一个请求会自己设置”，复位要显式。prepared statement 缓存按连接管理：连接重建后缓存必须清空；事务池模式下跨请求复用 prepared statement 要保证语句在归还前已创建且连接未被重建；语句名冲突时按连接隔离命名或使用驱动侧自动命名。扩展查询的 portal 在同步且空闲时清理，长事务里不要堆积未关闭的 portal。
+
+## 会话状态复位（实测）
+
+池化连接按会话复用；归还前不复位，下一个请求就会继承时区、`application_name` 或 `search_path`。下面的输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。先在 `analytics` 里准备一张共用小表：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.pool_state (id BIGINT, label VARCHAR);
+INSERT INTO public.pool_state VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.pool_state ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+改会话参数后执行 `DISCARD ALL`：`timezone` 与 `application_name` 回到默认值；`USE` 切换过的当前 catalog 与随之变化的 `search_path` 不在参数复位范围内，仍是 `analytics`：
+
+```sql
+\set VERBOSITY sqlstate
+SET timezone = 'Asia/Shanghai';
+SET application_name = 'pool-example';
+SHOW timezone;
+SHOW application_name;
+DISCARD ALL;
+SHOW timezone;
+SHOW application_name;
+SHOW search_path;
+SELECT current_database();
+```
+
+```text
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+ application_name
+------------------
+ pool-example
+(1 row)
+
+DISCARD ALL
+ timezone
+----------
+ UTC
+(1 row)
+
+ application_name
+------------------
+ psql
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ current_database()
+--------------------
+ analytics
+(1 row)
+```
+
+- `RESET <参数>` 把该参数恢复为默认值，`DISCARD ALL` 复位协议层的会话设置并清掉扩展查询协议里准备好的语句与 portal；`RESET ALL` 只复位协议层的会话设置（`TimeZone`、`application_name` 等），引擎设置（如 `enable_progress_bar`、`search_path`）要逐个 `RESET <名>`。
+- `application_name` 的默认值来自连接握手时客户端上报的值（psql 为 `psql`）；池化连接把参数写回自己的会话标识，便于服务端日志定位请求。
+- `DISCARD ALL` 与 `RESET ALL` 都复位参数，但都不复位 `USE` 切换的当前 catalog 与由它派生的 `search_path`（实测 `USE analytics` 后两者仍为 `analytics` / `analytics.public`）；连接池归还前要显式 `USE <默认 catalog>`，否则下一个请求仍落在上一个请求的库上。
+- `DISCARD ALL` 只在空闲状态可用；显式事务里执行返回 `25001`（见下文“事务状态与失败复位”）。
+
+## 会话切换与连接状态（实测）
+
+`USE` 切换当前 catalog 并同步 `search_path`；在显式事务里执行 `USE` 也会切换，且 `ROLLBACK` 不会撤销这次切换（仍停在切换后的 catalog）：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SELECT current_database(), current_schema();
+USE analytics;
+SELECT current_database(), current_schema();
+SHOW search_path;
+USE hyleon;
+BEGIN;
+USE analytics;
+SELECT current_database();
+ROLLBACK;
+SELECT current_database();
+```
+
+```text
+SET
+ current_database() | current_schema()
+--------------------+------------------
+ hyleon              | public
+(1 row)
+
+SET
+ current_database() | current_schema()
+--------------------+------------------
+ analytics          | public
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+SET
+BEGIN
+SET
+ current_database()
+--------------------
+ analytics
+(1 row)
+
+ROLLBACK
+ current_database()
+--------------------
+ analytics
+(1 row)
+```
+
+## 事务状态与失败复位（实测）
+
+失败事务里继续发语句返回 `25P02`，在失败事务里执行 `DISCARD ALL` 同样被拒绝并返回 `25001`；回滚后连接才回到空闲，计数恢复到事务前：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.pool_state VALUES (3, 'gamma');
+ROLLBACK;
+SELECT count(*) FROM public.pool_state;
+BEGIN;
+-- ERROR: 25001
+DISCARD ALL;
+-- ERROR: 25P02
+SELECT 1 AS after;
+ROLLBACK;
+SELECT count(*) FROM public.pool_state;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ count_star()
+--------------
+            2
+(1 row)
+
+BEGIN
+ERROR:  25001
+ERROR:  25P02
+ROLLBACK
+ count_star()
+--------------
+            2
+(1 row)
+```
+
+只读事务里写入返回 `25006`；回滚后数据不变，连接仍可继续使用：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+-- ERROR: 25006
+INSERT INTO public.pool_state VALUES (4, 'delta');
+ROLLBACK;
+SELECT id, label FROM public.pool_state ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25006
+ROLLBACK
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+## prepared statement 生命周期（实测）
+
+`PREPARE` 与 `EXECUTE` 按连接隔离；`DEALLOCATE` 后同一连接再执行返回 `26000`，服务端命令标签是 `DROP <名字>`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PREPARE pool_query AS SELECT id, label FROM public.pool_state WHERE id = $1;
+EXECUTE pool_query(1);
+DEALLOCATE pool_query;
+-- ERROR: 26000
+EXECUTE pool_query(1);
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+(1 row)
+
+DROP POOL_QUERY
+ERROR:  26000
+```
+
+- prepared statement 是连接内对象：新连接上 `EXECUTE` 同名语句报 `26000`；连接重建后按需重新准备。
+- 连接池缓存 prepared statement 时要在连接被重建后清空缓存；驱动侧的命名空间按连接隔离，避免同名冲突。
+
+`DISCARD ALL` 清的是协议层的预编译语句与门户，SQL 级 `PREPARE` 登记的语句不在它的复位范围内：同一连接上 `DISCARD ALL` 之后仍可 `EXECUTE`，删除要靠 `DEALLOCATE`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PREPARE pool_query AS SELECT id, label FROM public.pool_state WHERE id = $1;
+DISCARD ALL;
+EXECUTE pool_query(1);
+DEALLOCATE pool_query;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+DISCARD ALL
+ id | label
+----+-------
+  1 | alpha
+(1 row)
+
+DROP POOL_QUERY
+```
+
+- `DISCARD ALL` 之后 `EXECUTE pool_query(1)` 仍返回 `1 | alpha`，命令标签是 `DROP POOL_QUERY` 的 `DEALLOCATE` 才删掉它。
+- 归还路径若依赖 `DISCARD ALL` 清预处理句柄，SQL 级 `PREPARE` 会漏；要么显式 `DEALLOCATE`，要么只依赖协议层预编译语句并在连接重建后重建缓存。
+- 会话变量同样不随 `DISCARD ALL` 清除，见 [SQL 设置完整指南](/sql-language/guides/session-settings-and-statements/)第 7 节。
+
+## 门户生命周期（实测）
+
+扩展查询的 portal 也是会话对象；同一轮里 `Bind` 加 `Execute`（中间不同步）正常取结果，但空闲状态的 `Sync` 会清掉没有执行的门户。用原语客户端探针分别在自动提交与显式事务里绑定门户、同步、再执行，测得：
+
+```text
+--- parse + bind + sync (autocommit, idle)
+ParseComplete
+BindComplete
+ReadyForQuery status=I
+--- execute the portal after sync
+ErrorResponse C=34000 M=portal does not exist
+ReadyForQuery status=I
+```
+
+```text
+--- BEGIN
+CommandComplete BEGIN
+ReadyForQuery status=T
+--- parse + bind + sync (explicit transaction)
+ParseComplete
+BindComplete
+ReadyForQuery status=T
+--- execute the portal after sync
+DataRow
+CommandComplete SELECT 1
+ReadyForQuery status=T
+--- ROLLBACK
+CommandComplete ROLLBACK
+ReadyForQuery status=I
+```
+
+- 空闲状态（事务外）的同步清理未执行的门户：跨轮再执行同一门户报 `34000`。要在下一轮执行门户，就在同一轮里发 `Bind` 与 `Execute`，中间不要 `Sync`。
+- 显式事务里的同步不清理门户（状态字节 `T`），下一轮执行仍 `DataRow` 并得到 `SELECT 1`；提交或回滚后回到空闲，门户随会话清理。
+- 门户与预处理语句都在连接内：连接池归还或重建后旧门户不可用；长事务里不要在多次同步之间堆积未执行的门户。
+- 连接池自测要覆盖：同一轮 `Bind` 加 `Execute`、跨空闲同步执行门户报 `34000`，以及事务内跨同步执行门户成功。
+
+## 会话参数清单（实测）
+
+`SHOW ALL` 列出会话层可观察的参数与当前值；池化连接归还前要复位的就是这批参数的本会话改动：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW ALL;
+```
+
+```text
+             name              | setting  | description
+-------------------------------+----------+-------------
+ DateStyle                     | ISO, MDY |
+ IntervalStyle                 | postgres |
+ TimeZone                      | UTC      |
+ application_name              | psql     |
+ client_encoding               | UTF8     |
+ default_transaction_read_only | off      |
+ extra_float_digits            | 1        |
+ in_hot_standby                | off      |
+ integer_datetimes             | on       |
+ is_superuser                  | off      |
+ max_identifier_length         | 63       |
+ scram_iterations              | 4096     |
+ server_encoding               | UTF8     |
+ server_version                | 16.0     |
+ server_version_num            | 160000   |
+ session_authorization         | hyleon    |
+ standard_conforming_strings   | on       |
+(17 rows)
+```
+
+- 上表按示例账号 `hyleon` 实测；`session_authorization` 随连接账号变化，`application_name` 随握手时上报的值变化，其余行与默认部署一致。
+- `TimeZone`、`application_name`、`search_path` 与 `default_transaction_read_only` 是池化连接最常残留的会话状态；`SHOW <参数>` 读当前值，`RESET` 或 `DISCARD ALL` 复位。
+- `server_version`、`server_encoding` 这类只读参数不能改；`in_hot_standby`、`scram_iterations` 改或复位都返回 `55P02`。
+- 服务端没有语句超时运行期参数：查询或设置 `statement_timeout` 分别报 `42P01` 与 `42704`（未知设置）；超时与取消由客户端实现，取消返回 `57014`。
+
+## 复位范围逐项对照（实测）
+
+池化连接归还前要复位的状态分成三层：协议层会话参数、引擎设置、以及当前 catalog 与临时对象。三层的复位命令与作用范围不同，混用会漏掉状态。下面先看最常残留的两个协议层参数：`TimeZone` 与 `application_name` 各改一次后用 `RESET ALL` 一次复位：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET TimeZone = 'Asia/Shanghai';
+SET application_name = 'pool-example';
+SELECT current_setting('TimeZone') AS tz, current_setting('application_name') AS app_name;
+RESET ALL;
+SELECT current_setting('TimeZone') AS tz, current_setting('application_name') AS app_name;
+```
+
+```text
+SET
+SET
+SET
+      tz       |   app_name
+---------------+--------------
+ Asia/Shanghai | pool-example
+(1 row)
+
+RESET
+ tz  | app_name
+-----+----------
+ UTC | psql
+(1 row)
+```
+
+- 两个参数都在 `RESET ALL` 的复位范围内，回到启动值：`TimeZone` 是 `UTC`，`application_name` 回到握手时上报的 `psql`。
+- 同一层里还有 `default_transaction_read_only`（改为 `on` 后随 `RESET ALL` 回到 `off`，已实测）；`SHOW ALL` 列出的 17 行协议层参数清单见[SQL 设置完整指南](/sql-language/guides/sql-settings/)。
+- `RESET ALL` 的命令标签是 `RESET`；`RESET <参数>` 单独复位一个参数，命令标签同样是 `RESET`。
+- `SHOW <参数>` 与 `current_setting('<参数>')` 读到同一个值；参数表里写 `TimeZone`，也接受 `timezone` 小写写法。
+
+引擎设置不在 `RESET ALL` 的复位范围内，要逐个 `RESET <名>`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET enable_progress_bar = true;
+SHOW enable_progress_bar;
+RESET ALL;
+SHOW enable_progress_bar;
+RESET enable_progress_bar;
+SHOW enable_progress_bar;
+```
+
+```text
+SET
+SET
+ enable_progress_bar
+---------------------
+ t
+(1 row)
+
+RESET
+ enable_progress_bar
+---------------------
+ t
+(1 row)
+
+RESET
+ enable_progress_bar
+---------------------
+ f
+(1 row)
+```
+
+- `RESET ALL` 之后 `enable_progress_bar` 仍是 `t`，说明引擎设置没有被复位；显式 `RESET enable_progress_bar` 才回到默认的 `f`。
+- 连接池归还时若只执行 `RESET ALL`，`enable_progress_bar` 这类引擎设置会带到下一个使用者；清单里的引擎设置要逐个 `RESET <名>`，或把连接池的复位实现改成逐个复位。
+- `search_path` 也属于引擎侧，但由 `USE` 派生；`SET search_path` 改不动它，`RESET search_path` 会把值清空，见[客户端接入](/tutorial/client-integration/)第 5 节的实测。
+
+`DISCARD ALL` 清协议层的语句与门户，但不删除临时表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TEMP TABLE pool_tmp (id BIGINT);
+INSERT INTO pool_tmp VALUES (1), (2);
+SELECT count(*) AS tmp_rows FROM pool_tmp;
+DISCARD ALL;
+SELECT count(*) AS tmp_rows FROM pool_tmp;
+DROP TABLE pool_tmp;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ tmp_rows
+----------
+        2
+(1 row)
+
+DISCARD ALL
+ tmp_rows
+----------
+        2
+(1 row)
+
+DROP TABLE
+```
+
+- `DISCARD ALL` 之后临时表 `pool_tmp` 还在，两行数据也还在；它不释放会话里的临时对象。
+- 归还连接前要显式 `DROP` 自己建的临时表，或干脆不在池化连接上建临时表；`DISCARD ALL` 只覆盖参数、协议层预编译语句与 portal 这几类状态。
+- SQL 级 `PREPARE` 登记的语句不在 `DISCARD ALL` 的复位范围内：同一连接上 `EXECUTE` 仍可执行，要用 `DEALLOCATE` 删除；协议层的预编译语句才由 `DISCARD ALL` 清掉。见 [SQL 设置完整指南](/sql-language/guides/session-settings-and-statements/)第 7 节的实测。
+- 上表 `DROP TABLE` 是示例自己的清理；不清理时临时表会跟着会话一直留到连接关闭，下一个请求再建同名表会撞名。
+
+`RESET ALL`、`DISCARD ALL` 与 `USE` 的复位范围汇总：
+
+| 状态 | `RESET <名>` | `RESET ALL` | `DISCARD ALL` | 复位方式 |
+| --- | --- | --- | --- | --- |
+| 协议层参数（`timezone`、`application_name`、`default_transaction_read_only`） | 复位单项 | 复位全部 | 复位全部 | `RESET ALL` 或 `DISCARD ALL` |
+| 引擎设置（`enable_progress_bar` 等） | 复位单项 | 不复位 | 不复位 | 逐个 `RESET <名>` |
+| `search_path` | 清空（`USE` 派生的值不恢复） | 不复位 | 不复位 | 显式 `USE <默认 catalog>` |
+| 当前 catalog | 不变 | 不变 | 不变 | 显式 `USE <默认 catalog>` |
+| 协议层预编译语句 / portal | 不变 | 不变 | 清空 | `DISCARD ALL` |
+| SQL 级 `PREPARE` 语句 | 不变 | 不变 | 不变 | 显式 `DEALLOCATE` |
+| 临时表 | 不变 | 不变 | 不变 | 显式 `DROP TABLE` |
+| 未提交事务 | 不可在事务内执行 | 不可在事务内执行 | 事务内返回 `25001` | 先 `ROLLBACK` |
+
+## 复位顺序（实测）
+
+归还路径按固定顺序执行三步：先回滚未提交事务，再 `RESET ALL`（或 `DISCARD ALL`），最后 `USE <默认 catalog>`。顺序颠倒或漏步都会留下状态：
+
+- 未提交事务里执行 `DISCARD ALL` 返回 `25001`，所以必须先 `ROLLBACK`；失败事务里第一条错误之后的所有语句都返回 `25P02`，连 `COMMIT` 也不例外。
+- `RESET ALL` 与 `DISCARD ALL` 都不改当前 catalog，最后一步 `USE <默认 catalog>` 不能省；漏掉它，下一个请求仍落在上一个请求的库上。
+- 三步中任何一步失败都不应把连接放回池；连接被视为不可信，直接关闭重建。
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 25001
+DISCARD ALL;
+-- ERROR: 25P02
+SELECT 1 AS in_failed_txn;
+ROLLBACK;
+USE hyleon;
+SELECT current_database() AS db;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25001
+ERROR:  25P02
+ROLLBACK
+SET
+  db
+-------
+ hyleon
+(1 row)
+```
+
+- `BEGIN` 之后业务语句失败进入 `25P02` 状态，事务内继续发语句（包括 `DISCARD ALL`）都被拒绝；`ROLLBACK` 把连接带回空闲，之后 `USE hyleon` 才生效。
+- 上面的 `25001` 是事务内执行 `DISCARD ALL` 的拒绝码；`25P02` 是失败事务里继续发语句的拒绝码，两者要分开判定。
+- 空闲状态下三步可以连续执行：无事务时 `ROLLBACK` 返回警告 `25P01` 并仍报 `ROLLBACK` 标签，不改会话状态，脚本可以直接套用同一顺序。
+
+## 只读池与可写池（实测）
+
+只读 catalog 与可写 catalog 分开建池：只读池连 `hyleon_ro` 这类只读 catalog，写池连可写 catalog。`USE` 切换到只读 catalog 后，`search_path` 随之派生成 `hyleon_ro.public`，写入被拒绝并返回 `25006`；切回可写 catalog 后 `search_path` 也跟着换回来：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+SELECT current_database() AS db;
+SHOW search_path;
+-- ERROR: 25006
+CREATE TABLE public.pool_ro (id BIGINT);
+USE hyleon;
+SELECT current_database() AS db;
+SHOW search_path;
+```
+
+```text
+SET
+    db
+----------
+ hyleon_ro
+(1 row)
+
+   search_path
+-----------------
+ hyleon_ro.public
+(1 row)
+
+ERROR:  25006
+SET
+  db
+-------
+ hyleon
+(1 row)
+
+ search_path
+--------------
+ hyleon.public
+(1 row)
+```
+
+- 只读错误是 `25006`，不是断线：连接仍然可用，池收到它不应重连，而应把它当业务错误交回调用方。
+- 读写池分开配置时，两条池各自固定连接目标；写请求落到只读池会稳定返回 `25006`，比在写池里偶发只读写错误更容易定位。
+- 只读池的容量按只读副本的上限单独估算；只读池与写池的监控分开建。
+
+## 复用连接上的错误分类（实测）
+
+池化连接上遇到的错误分两类：断线类（`08` 开头）与业务类（`42P01`、`42703` 等）。业务错误只结束当前语句，自动提交下连接继续可用，不应触发重连；下面在同一连接上先读一次正常行，再触发两个业务错误，最后再读一次：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT 1 AS healthy;
+-- ERROR: 42703
+SELECT missing_column FROM public.pool_state;
+-- ERROR: 42P01
+SELECT id FROM public.missing_table;
+SELECT 1 AS still_healthy;
+```
+
+```text
+SET
+ healthy
+---------
+       1
+(1 row)
+
+ERROR:  42703
+ERROR:  42P01
+ still_healthy
+---------------
+             1
+(1 row)
+```
+
+- 两个错误都在自动提交下各自结束当前语句，连接保持可用，`SELECT 1 AS still_healthy` 正常返回；错误之后不需要重新连接。
+- 归到断线类才丢弃并重建连接：`08006`、`08P01` 这类错误表示连接本身失效；业务错误按 SQLSTATE 交回调用方，不重连、不重试。
+- 失败事务里的 `25P02` 是事务状态错误，按“先回滚再决定是否重试事务”处理，同样是业务分支而不是断线分支。
+
+## 健康检查
+
+| 检查 | 做法 |
+| --- | --- |
+| 取连接时 | 执行轻量查询，失败则丢弃并重建 |
+| 空闲连接 | 定期探活，失败即关闭 |
+| 连续失败 | 熔断并退避，避免重连风暴 |
+| 服务端探针 | 与部署探针配合，区分实例问题与网络问题 |
+
+- 断线后丢弃连接，重建后重跑会话初始化（参数、时区、默认库）；重连后不要复用旧连接上的 prepared statement 与临时对象。
+- 重连次数有限并退避；连续失败时告警而不是无限重试。
+- 正在执行的请求收到连接错误时，按[错误处理](/clients/error-handling/)判断是否可重试；不要把 `42P01`、`25006` 等业务错误误判为断线并重连。
+- 故障演练覆盖：服务端重启（池丢弃坏连接并恢复）、连接数打满（请求快速失败而不是无限排队）、中间设备断链（空闲探活识别坏连接）、长事务占满池（监控告警并定位请求）、池耗尽后的降级（快速失败、排队上限与熔断）。
+
+| 超时 | 作用 |
+| --- | --- |
+| 连接超时 | 建连阶段上限，避免请求卡在建连 |
+| 取连接超时 | 池内等待上限，超过就快速失败 |
+| 客户端语句超时/取消 | 由客户端驱动查询超时或取消请求实现；服务端没有单条语句超时运行期参数，取消返回 `57014` 且连接仍可用 |
+| 空闲超时 | 关闭长期空闲连接 |
+
+超时分层设置：取连接超时应小于请求总超时，客户端语句超时与取消应小于业务允许的最长等待。
+
+## 关键配置
+
+| 配置 | 说明 |
+| --- | --- |
+| 池上限 | 活跃连接上限 |
+| 池下限 | 预热连接数 |
+| 取连接超时 | 池内等待上限 |
+| 空闲超时 | 关闭空闲连接 |
+| 最大生命周期 | 连接最长存活时间，到期重建 |
+| 探活查询 | 取连接时的轻量检查 |
+| 复位策略 | 归还时的会话复位方式 |
+
+| 场景 | 建议 |
+| --- | --- |
+| 多账号 | 每个账号一组池，总量计入上限 |
+| 多库 | 切换库有会话成本，按库分组池 |
+| 只读副本 | 读池与写池分开，避免只读错误混入写路径 |
+| 租户隔离 | 每租户一组小池，或共享池但显式设置会话参数 |
+
+- 只读 catalog 的池独立配置，写请求不要走只读池；只读查询可在只读副本上跑，池要按副本上限设置。
+- 批量任务用单独池与单独超时，避免与在线请求争连接；批量导入占住一条连接较长时间，池要为长请求预留少量长连接。
+- `COPY` 与普通查询分开池或分开限流：批量任务打满池会让在线查询排队。导入批次之间允许提交，但不要在一个事务里跑完整批；导入完成后跑统计，再让在线查询使用新数据；导入期间避免在同一连接上再跑长事务。
+- 框架连接池显式设置上限、超时与复位策略，不用默认值直接上生产；请求作用域内只取一次连接；框架管理事务边界时确认异常路径也回滚；异步池按事件循环配置，避免跨线程共享连接；连接池初始化放在应用启动阶段，失败即启动失败。
+
+## 换池步骤
+
+监控项：池大小、活跃连接数、空闲连接数与等待队列长度；取连接等待时间与超时次数；重连次数与连接错误按 SQLSTATE 分类；服务端连接数与 `53300` 出现次数；慢查询与取消次数（`57014`）。
+
+告警建议：
+
+- 对取连接等待时间与超时次数设告警，等待上升通常早于业务报错。
+- 对 `53300`、连接建立失败与重连率设告警，区分服务端容量与网络问题。
+- 监控池使用率与最大生命周期重建次数。
+- 按 SQLSTATE 分类连接错误；`42P01`、`25006` 等业务错误单独计，不触发重连告警。
+- 对慢查询与取消次数建立面板；取消多说明客户端超时或交互中断，不是服务端超时。
+- 告警阈值随池配置一起评审；换池或迁移后按基线重新校准。
+
+换池或迁移步骤：
+
+1. 记录当前连接数、池配置与 `53300` 出现频率作为基线。
+2. 新池按相同复位策略配置，先接小流量。
+3. 观察取连接等待、重连与错误率，确认没有会话状态泄漏。
+4. 全量切换后重跑 system catalog 查询，确认约束与类型可读。
+5. 保留回退到旧池的路径，直到稳定一个发布周期；更新监控面板与告警阈值。
+
+## 排障
+
+| 现象 | 先查 | 处理 |
+| --- | --- | --- |
+| 取连接等待变长 | 活跃连接数、等待队列、查询时长 | 缩小单请求占用或扩容，检查长事务 |
+| 服务端报 `53300` | 各实例池总和与 `max_connections` | 缩小池或扩容，退避重试 |
+| 建连超时 | 网络、监听地址与认证配置 | 核对连接串与网络策略 |
+| 探活失败但服务正常 | 探活查询与池配置 | 用轻量查询，区分业务错误与断线 |
+| 重连风暴 | 连续失败次数与退避设置 | 熔断并退避，确认实例状态 |
+| 下个请求继承事务 | 归还路径是否回滚 | 异常路径也回滚后归还 |
+| 会话参数或 catalog 泄漏 | 归还前复位逻辑 | 显式 `RESET` 并切回默认库 |
+| prepared statement 丢失 | 连接是否被重建 | 重建后清空缓存并重新准备 |
+| 事务池下临时表不可用 | 池模式与会话依赖 | 改按连接池或不用临时表 |
+| 只读错误 `25006` 混入写路径 | 读写池是否分离 | 拆分读池与写池，固定连接目标 |
+| 长事务占满池 | 事务时长与占用连接 | 拆分事务、加超时与告警 |
+| 批量导入挤占在线查询 | `COPY` 与在线查询是否分池 | 独立池与限流，批次间提交 |
+
+| 反模式 | 问题 |
+| --- | --- |
+| 池比 `max_connections` 还大 | 打满服务端连接，触发 `53300` |
+| 不复位事务就归还 | 下个请求继承事务，产生隐蔽错误 |
+| 池里放长事务 | 连接被长期占用，其他请求排队 |
+| 每个请求新建连接 | 握手认证成本高，连接数抖动 |
+| 重连风暴 | 故障时放大负载 |
+| 忽略空闲超时 | 中间设备断链后取到坏连接 |
+| 在池里共享 prepared statement 名 | 重名冲突与缓存错配 |
+
+检查清单：
+
+1. 池总大小低于 `max_connections` 并留运维余量；池上限、取连接超时与空闲超时写入配置并纳入评审。
+2. 归还路径（含异常路径）都回滚事务并复位会话参数。
+3. 连接重建后清空 prepared statement 缓存。
+4. 取连接、客户端语句与空闲三层超时都已设置。
+5. 健康检查与熔断已启用，重连有退避。
+6. 监控与告警覆盖池大小、等待时间、重连、`53300` 与池耗尽。
+7. 迁移或换池后重跑 system catalog 查询，确认约束与类型可读。
+8. 故障演练覆盖重启、打满与断链三类场景。
+
+## 容量核对
+
+| 核对项 | 方式 | 期望 |
+| --- | --- | --- |
+| 服务端连接上限 | 查部署配置的 `max_connections` | 各实例池总和与该值留出余量 |
+| 池上限配置 | 查应用与框架的池配置 | 显式写上限、超时与复位策略 |
+| 取连接等待 | 看等待时间与超时次数 | 无持续增长与频繁超时 |
+| `53300` 计数 | 按时间与实例聚合 | 无集中爆发；出现时先缩池或扩容 |
+| 事务复位 | 异常路径与正常路径各测一次 | 归还连接无残留事务 |
+| 会话参数复位 | 修改 `timezone` 或 `search_path` 后归还 | 下个请求看到默认值或显式设置值 |
+| 当前 catalog 复位 | 执行 `USE analytics;` 后归还 | 下个请求回到默认 catalog |
+| prepared statement 生命周期 | 连接重建后执行旧语句 | 语句失效并按需重新准备 |
+| 只读池隔离 | 检查读写池目标 | 写请求不落到只读 catalog（`25006`） |
+| 取消行为 | 取消长查询（`57014`） | 连接仍可用，不触发重连风暴 |
+| 重连退避 | 注入连接失败 | 重试有上限并退避，不放大负载 |
+| 池耗尽降级 | 压测占满池 | 新请求快速失败或排队有上限 |
+| 监控覆盖 | 检查看板与告警规则 | 等待、超时、重连、`53300`、取消均在面板上 |
+
+- 容量核对与部署的 `max_connections`、只读副本数量和应用实例数一并计算，不要只看单个实例。
+- 压测与故障演练在 staging 进行，记录开始结束时间、池配置、并发与失败模式，再更新告警阈值。
+- 连接池变更（上限、模式、超时、复位策略）纳入评审并保留回退配置；变更后观察至少一个业务周期。
+- 应用发布与连接池配置同步部署，避免新代码按旧池参数运行造成连接堆积。
+
+| 阶段 | 动作 |
+| --- | --- |
+| 变更前 | 保存配置、基线与回退方案 |
+| 灰度 | 小流量接管新池，观察等待与错误率 |
+| 全量 | 切换并复核只读/可写路径与会话复位 |
+| 收尾 | 更新面板与告警阈值，归档演练记录 |
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 池多大合适 | 按并发与查询时长估算，且低于服务端上限 |
+| 要不要每次 `SET` | 不依赖继承设置，归还前复位，取用时显式设置 |
+| prepared statement 能跨请求复用吗 | 能，但必须在同一连接且连接未被重建 |
+| 重连后报语句不存在 | 旧连接上的 prepared statement 已失效，重建后重新准备 |
+| `53300` 怎么处理 | 缩小池或扩容，退避重试 |
+| 事务池能用临时表吗 | 不建议，会话状态不保证跨事务保留 |
+| 为什么不能按请求数设池 | 池由并发与查询时长决定，请求数会随流量波动 |
+| 连接池需要健康检查吗 | 取连接时轻量查询、空闲定期探活，失败丢弃重建 |
+| 换池后怎么验证 | 重跑 system catalog 查询并测试事务复位、会话复位与重连 |
+
+- 池大小按并发与查询时长估算，并低于服务端上限。
+- 会话状态必须显式复位，prepared statement 缓存随连接重建清空。
+- 健康检查、退避重连与熔断是池的必备能力；监控覆盖池耗尽、重连与 `53300`，故障要演练。
+- 池的目标是稳定与可预期，不是把并发开到最大；池参数是容量契约，变更要评审并同步更新监控阈值。
+
+## 连接池核对
+
+| 核对项 | 做法 | 期望 |
+| --- | --- | --- |
+| 连接上限 | max_connections 与池上限 | 池上限低于连接上限 |
+| 空闲超时 | idle_timeout_ms | 回收空闲连接 |
+| 连接超时 | connect_timeout_ms | 设置客户端连接超时 |
+| 写入超时 | write_timeout_ms | 长写入评估窗口 |
+| 关闭超时 | shutdown_timeout_ms | 停机时优雅排空 |
+| 事务归还 | 归还前回滚未提交事务 | 避免残留事务 |
+| 会话参数 | 归还前 RESET 会话设置 | 避免设置泄漏 |
+| 当前 catalog | 归还前切回默认 catalog | 避免误连库 |
+| prepared 语句 | 连接重建后旧语句失效 | 重新准备 |
+| 空闲检测 | 健康探针与空闲检测 | 发现失效连接 |
+| 断线重连 | 重连次数与退避 | 避免雪崩 |
+| 失败重试 | 按 SQLSTATE 分支 | 不盲目重试所有错误 |
+| 只读池 | 报表独立只读池 | 写入应返回 25006 |
+| 可写池 | 应用独立可写池 | 避免共用可写账号 |
+| 取消处理 | 客户端取消 57014 | 确认连接复用安全 |
+| 连接失败 | 28P01/28000/3D000 | 不重试认证错误 |
+| 连接被打满 | 53300 处理 | 排队或限流 |
+| 长查询 | 客户端超时与取消 | 避免占满连接 |
+| 批量写入 | 批次大小与事务边界 | 控制占用时间 |
+| COPY 导入 | 独立连接与超时 | 避免阻塞业务 |
+| 监控指标 | 连接数、等待时间与错误率 | 看板可观察 |
+| 告警 | 空闲耗尽与错误率阈值 | 可触发并验证 |
+| 换池步骤 | 先停流量再排空旧池 | 连接平滑切换 |
+| 容量规划 | 并发峰值与每连接内存 | 预留冗余 |
+| 多租户 | 按租户隔离池或连接串 | 避免互相影响 |
+| 框架集成 | 连接生命周期钩子 | 归还时复位 |
+| 测试 | 并发与断线演练 | 结果记录 |
+| 部署变更 | 池配置走评审 | 保留基线 |
+| 升级回归 | 重连与错误分支验证 | 行为一致 |
+| 凭据 | 由环境变量或受管配置 | 不写进脚本 |
+| 日志 | 记录 SQLSTATE 与操作 | 不含凭据 |
+| 清理 | 停止实例并清理连接 | 无残留进程 |
+| 连接生命周期 | 创建、使用、归还与关闭 | 无连接泄漏 |
+| 最大生命周期 | 按连接年龄回收 | 避免长连接老化 |
+| 登录重试 | 认证失败不重试 | 按 SQLSTATE 处理 |
+| 连接保活 | 空闲前探活 | 减少失效连接 |
+| 池等待队列 | 超时与排队上限 | 避免请求堆积 |
+| 只读切换 | 只读连接串独立 | 避免误写 |
+| 会话时区 | 归还前恢复默认 | 避免会话泄漏 |
+| 应用名 | 设置 application_name | 便于排查 |
+| 慢查询 | 客户端取消与超时 | 释放连接槽位 |
+| 演练记录 | 并发、断线与恢复 | 结果可复核 |
+| 变更回退 | 保留旧池配置 | 可快速回退 |
+| 连接串安全 | 凭据不写连接串 | 使用环境变量 |
+
+- 核对项与演练结果记录时间、SQLSTATE 与连接池配置基线。
+- 只读池与可写池分开监控，容量规划按并发峰值评估。

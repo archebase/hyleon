@@ -1,0 +1,368 @@
+---
+title: Transactions and rollback
+description: "Quick start: control when writes take effect with BEGIN, COMMIT and ROLLBACK, and recover failed transactions."
+sidebar:
+  order: 12
+---
+
+## Scope
+
+After [Create, write and query](/en/tutorial/tables-and-queries/) and [Common error troubleshooting](/en/tutorial/errors/), practise transaction boundaries: when writes take effect, what rollback undoes and how failed transactions recover. See [Transactions and write semantics](/en/sql-language/guides/transactions/) for full semantics, concurrency and write visibility, and [Error codes](/en/appendixes/errors/) for the full list. Output here is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+## 1. Prepare the example table
+
+This page uses a separate `public.tx_demo` to avoid affecting the earlier `telemetry` table:
+
+```sql
+CREATE OR REPLACE TABLE public.tx_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_demo VALUES (1, 'committed');
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+## 2. Rolling back in a transaction
+
+Open an explicit transaction, write a row, query inside the transaction and run `ROLLBACK`:
+
+```sql
+BEGIN;
+INSERT INTO public.tx_demo VALUES (2, 'rolled-back');
+SELECT id, label FROM public.tx_demo ORDER BY id;
+ROLLBACK;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |   label
+----+-----------
+  1 | committed
+(1 row)
+
+ROLLBACK
+ id |   label
+----+-----------
+  1 | committed
+(1 row)
+```
+
+Querying again after rollback still shows only row 1, so row 2 did not take effect; inside the transaction, uncommitted writes do not replace committed results — follow the actual return.
+
+## 3. Commit writes
+
+Put the same write in an explicit transaction and end with `COMMIT`:
+
+```sql
+BEGIN;
+INSERT INTO public.tx_demo VALUES (3, 'committed-2');
+COMMIT;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id |    label
+----+-------------
+  1 | committed
+  3 | committed-2
+(2 rows)
+```
+
+Row 3 is visible after commit; all tables written in one transaction commit together, so a committed multi-table transaction becomes visible as one unit.
+
+## 4. Recover a failed transaction
+
+After the first failed statement in a transaction, later statements return `25P02` until rollback. Use `\set VERBOSITY sqlstate` to keep SQLSTATE only:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+```
+
+1. After a failure, identify the transaction state (the ready message reports `E` for a failed transaction) and use the SQLSTATE to determine the cause.
+2. After a failure do not send business statements; drivers typically roll back immediately and mark the transaction failed.
+3. After rollback rerun the original query to confirm data matches pre-transaction state, then decide whether to retry the whole transaction.
+4. Retry only idempotent writes automatically; for non-idempotent writes confirm whether part of the write took effect.
+
+## 5. Autocommit rules
+
+Every statement commits automatically by default; explicit transactions control when writes take effect across statements:
+
+| Statement | Notes |
+| --- | --- |
+| `BEGIN`, `START TRANSACTION` | Open an explicit transaction |
+| `COMMIT`, `END` | Commit the transaction |
+| `ROLLBACK`, `ABORT` | Roll back the transaction |
+| `BEGIN READ ONLY` | Open a read-only transaction |
+| `BEGIN READ WRITE` | Open a read-write transaction |
+| `COMMIT` without transaction | Returns `25P01` warning and command tag; does not start a transaction |
+| `ROLLBACK` without transaction | Returns `25P01` warning and command tag; does not start a transaction |
+
+## 6. Redundant transaction control and trailing words
+
+Transaction control statements may end with `WORK` or `TRANSACTION`, or omit them. Outside a transaction, `COMMIT`, `END`, `ROLLBACK` and `ABORT` only emit a `25P01` warning and print the command tag without starting a transaction. The same four bare forms with the optional ending only warn too:
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT WORK;
+END TRANSACTION;
+ROLLBACK WORK;
+ABORT TRANSACTION;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+WARNING:  25P01
+ROLLBACK
+```
+
+Adding any other word after `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `BEGIN` or `START TRANSACTION` is a syntax error rather than redundant control: outside a transaction it returns `42601`, emits no warning and leaves the transaction state unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+COMMIT garbage;
+-- ERROR: 42601
+END WORK garbage;
+-- ERROR: 42601
+ROLLBACK garbage;
+-- ERROR: 42601
+ABORT TRANSACTION garbage;
+-- ERROR: 42601
+START TRANSACTION garbage;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+A `BEGIN` with trailing words inside a transaction also returns `42601`, but this time the syntax error puts the transaction into the failed state: the next statement returns `25P02` and the session is usable again only after `ROLLBACK`. A bare nested `BEGIN` merely emits the `25001` warning and leaves the transaction usable:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+BEGIN garbage;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42601
+ERROR:  25P02
+ROLLBACK
+```
+
+- Only the bare ending, optionally with `WORK` / `TRANSACTION`, counts as redundant control and emits the `25P01` / `25001` warnings; every other spelling is a syntax error (`42601`).
+- A syntax error outside a transaction leaves the transaction state alone; inside a transaction it puts the transaction into the failed state (later statements return `25P02`) until you `ROLLBACK`.
+- The extended query protocol (for example psql `\bind`) handles transaction control the same way: bare `COMMIT` and friends return the warning and command tag, while trailing-word spellings return `42601`.
+
+## 7. Statement limits inside transactions
+
+| Operation | Behaviour in transaction |
+| --- | --- |
+| `INSERT`, `UPDATE`, `DELETE`, `MERGE` | Allowed; commit or roll back with the transaction, across tables in the same transaction |
+| Table, schema, index, column and comment DDL (`CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP SCHEMA`, `CREATE`/`DROP INDEX`, `COMMENT ON`) | Commits or rolls back with the transaction |
+| Catalog-level DDL (`CREATE DATABASE`, `DROP DATABASE`), lifecycle DDL (`RESTORE`, `PURGE`) and maintenance (`OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`) | Rejected with `0A000`; run these under autocommit |
+| `COPY ... FROM` | Uses the same write path as `INSERT` and rolls back with the transaction |
+| `SAVEPOINT`, `ROLLBACK TO SAVEPOINT` | Syntax error `42601`; unsupported |
+| `DELETE ... RETURNING` | Unsupported, returns `0A000`; use `MERGE ... RETURNING` or query then delete |
+
+Catalog-level DDL, lifecycle DDL and maintenance statements must run under autocommit; running them in an explicit transaction rejects the statement with `0A000` and puts the transaction into failed state. Savepoints are unsupported today; use whole-transaction rollback, idempotent writes or application compensation.
+
+A transaction may hold several write statements on one table or across several tables; they commit together and roll back together. Two `UPDATE` statements in one transaction both take effect:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_two_updates (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_two_updates VALUES (1, 'a'), (2, 'b'), (3, 'c');
+BEGIN;
+UPDATE public.tx_two_updates SET label = 'X' WHERE id = 1;
+UPDATE public.tx_two_updates SET label = 'Y' WHERE id = 2;
+COMMIT;
+SELECT id, label FROM public.tx_two_updates ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+ id | label
+----+-------
+  1 | X
+  2 | Y
+  3 | c
+(3 rows)
+```
+
+Both rows changed and `COMMIT` succeeded. See [Transactions and write semantics](/en/sql-language/guides/transactions/) for multi-table rollback and the full combinations.
+
+## 8. SQLSTATE reference
+
+| SQLSTATE | Scenario | Handling |
+| --- | --- | --- |
+| `25P02` | Statements after a failed transaction | `ROLLBACK` first, then start a new transaction |
+| `25P01` | Commit or rollback without active transaction | Check transaction state; do not rely on it to start a transaction |
+| `0A000` | Catalog-level DDL, lifecycle DDL or maintenance in a transaction | Commit or roll back, then run under autocommit |
+| `42601` | Unsupported syntax such as savepoints | Remove savepoints; roll back or compensate in the application |
+| `40001` | Concurrent modification version conflict | Roll back and retry the transaction as a whole |
+| `25006` | Write to read-only catalog | Switch to writable instance or catalog; do not retry |
+| `23505` | Unique conflict in strict unique mode | Apply conflict policy or do not rely on uniqueness |
+| `57014` | Long statement cancelled by client | Check transaction state and idempotence before continuing |
+| `42P01` | Queried table or object missing | Fix qualified name or create the object outside the transaction |
+| `0A000` (DELETE RETURNING) | Unsupported returning form | Use `MERGE ... RETURNING` or query then delete |
+
+## 9. Write visibility
+
+- Writes commit together; data changes create new versions and committed results become visible to later queries.
+- Before commit other sessions cannot see those writes, while the writing session reads its own uncommitted changes inside the transaction; rollback undoes writes in this transaction.
+- Updates and deletes locate rows by identifiers and delete markers; old versions stay readable until cleaned up; run `OPTIMIZE` and `VACUUM` in maintenance windows to reclaim space.
+- Confirm the session is in the right catalog and schema after commit; use fully qualified names to avoid ambiguity.
+- A transaction that writes several tables commits or rolls back as one unit; a failure in any statement rolls every table back.
+
+## 10. Concurrency conflicts
+
+- DDL writes object records with version conditions; concurrent modification of the same record returns `40001` and can be retried as a whole.
+- Writes to read-only catalogs return `25006`; this is a permission issue and retrying is pointless.
+- Plain writes with a duplicate primary key overwrite by key and UNIQUE-only tables append duplicates; strict unique mode requires `ON CONFLICT` to apply a conflict policy and returns `0A000` without one.
+- Keep transactions short and access objects in a fixed order to reduce conflict windows; confirm rollback before retrying.
+
+## 11. Client practices
+
+- Drivers mark transactions failed after a failure following `BEGIN`; catch SQLSTATE and run `ROLLBACK` immediately.
+- Do not retry statements inside a failed transaction; roll back first, then decide by SQLSTATE whether to retry as a whole.
+- Long transactions hold resources; commit bulk writes in batches and retry only the failed batch.
+- Cancel long statements from the client to get `57014` while keeping the connection usable; check transaction state first.
+- Roll back uncommitted transactions and reset session settings before returning pooled connections so the next user does not inherit state.
+
+## 12. Checklist
+
+- Pair explicit transactions: every `BEGIN` has a `COMMIT` or `ROLLBACK`.
+- Run catalog-level DDL, lifecycle DDL and maintenance statements under autocommit; table/schema/index/column/comment DDL can run inside the transaction.
+- Roll back failed transactions before sending new business statements.
+- Design application compensation for multi-table writes and record commit results per table.
+- Retry concurrency conflicts (`40001`) as a whole; fix targets on read-only writes (`25006`).
+- After writes, compare returned results with a fresh query.
+- Clean up demo tables and stop local instances with temporary directories afterwards.
+- Mark transaction boundaries and commit points in script comments and keep maintenance statements out.
+- Commit bulk imports in batches and record rows and results per batch.
+- Verify row counts after rollback to confirm data matches pre-transaction state.
+- Record retry attempts and backoff policy to avoid infinite retries.
+- Rehearse failed transactions and concurrency conflicts in staging.
+
+## 13. Record template
+
+| Field | Content |
+| --- | --- |
+| Time and version | Time, server version and manual footer |
+| Transaction statements | `BEGIN`, writes, `COMMIT` or `ROLLBACK` |
+| SQLSTATE | Failure code and failure point |
+| Action | Roll back, retry or compensation policy |
+| Result | Row counts and query results before and after |
+| Concurrency | Whether other sessions conflicted |
+
+## Common questions
+
+| Question | Answer |
+| --- | --- |
+| Do I need to commit manually by default | No; each statement commits automatically unless inside an explicit transaction |
+| Can I create tables inside a transaction | Yes; table DDL commits or rolls back with the transaction; catalog-level and lifecycle DDL return `0A000` and must run outside |
+| Are savepoints supported | No; `SAVEPOINT` and `ROLLBACK TO SAVEPOINT` return `42601` |
+| Why do all statements fail after one error | The transaction is failed; run `ROLLBACK` first; later statements return `25P02` |
+| Why are not all tables visible after commit | A failure rolled the transaction back; re-run every statement of the transaction |
+| Does a cancelled write still take effect | Check transaction state and idempotence first; confirm whether part took effect before retrying |
+
+## Transaction troubleshooting steps
+
+1. Check the prompt or driver state first: in transaction, failed or idle.
+2. Record SQLSTATE and the failing statement; confirm whether you are in an explicit transaction.
+3. Run `ROLLBACK` immediately on a failed transaction, then rerun the original query.
+4. Check statement type: move catalog-level DDL, lifecycle DDL and maintenance out of transactions.
+5. Check read/write targets: handle read-only catalog writes by `25006` and do not retry.
+6. Roll back concurrency conflicts (`40001`) and retry as a whole; shorten transactions and batches.
+7. Cancel from the client when needed; confirm `57014` and then check transaction state.
+8. Record transaction statements, SQLSTATE and results in troubleshooting notes.
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| Every statement in a transaction fails | Transaction is failed | `ROLLBACK` first, then retry |
+| CREATE DATABASE or maintenance returns `0A000` | Catalog-level DDL, lifecycle DDL or maintenance inside an explicit transaction | Move out and run under autocommit |
+| Other tables invisible after commit | The transaction rolled back or was never committed | Re-run every statement of the transaction and check row counts per table |
+| Transaction never ends | Client did not commit or roll back | Check connection state and roll back to release resources |
+| Savepoint returns `42601` | Savepoints unsupported | Roll back the whole transaction or compensate in the application |
+| Data remains after rollback | It was committed before rollback, or no transaction was active | Check whether you were really in an explicit transaction |
+
+## Related
+
+- [Transactions and write semantics](/en/sql-language/guides/transactions/)
+- [Multiple sessions and write visibility](/en/tutorial/concurrency-and-sessions/)
+- [Connection and session lifecycle](/en/tutorial/session-lifecycle/)
+- [Common error troubleshooting](/en/tutorial/errors/)
+- [Error codes](/en/appendixes/errors/)
+- [Error handling](/en/clients/error-handling/)
+- [Create, write and query](/en/tutorial/tables-and-queries/)
+- [Quick start](/en/tutorial/)

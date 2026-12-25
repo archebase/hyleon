@@ -1,0 +1,484 @@
+---
+title: A complete psql script, measured
+description: "Quick start: run a re-runnable initialisation script through psql from an empty example database: idempotent database and table creation, a committed transaction and a rolled-back failure, \\gset variables, SQLSTATE branching, ON_ERROR_STOP and cleanup."
+sidebar:
+  order: 74
+---
+
+## Scope
+
+After [psql script automation](/en/tutorial/psql-automation/), this page runs one **complete, re-runnable initialisation script** end to end: start from an empty `analytics`, create the database and tables idempotently, insert seed rows, commit a batch inside a transaction, trigger an error inside a transaction and roll it back, capture a query result into a psql variable with `\gset`, branch on `SQLSTATE`, decide with `ON_ERROR_STOP` whether the script stops or continues, and clean up to an empty database. Each section continues from the state the previous one left; only section 1 and section 12 empty or clean up objects.
+
+The script skeleton and per-command meta-commands are in [psql script automation](/en/tutorial/psql-automation/); `psql` options and exit codes are in [psql](/en/clients/psql/); transaction semantics are in [Transactions and rollback](/en/tutorial/transactions/); SQLSTATE meanings are in [Error codes](/en/appendixes/errors/); idempotent table creation and `CREATE TABLE` options are in [CREATE TABLE](/en/sql-language/ddl/create-table/).
+
+Every output here is captured with `psql -X -P pager=off` on the verification instance with trailing spaces stripped; error output uses `\set VERBOSITY sqlstate` so only `ERROR:  <SQLSTATE>` remains, and `-- ERROR: <SQLSTATE>` in a SQL block marks the statement expected to fail. `Count` result sets, command tags and `ERROR:` lines follow the actual execution order.
+
+## 1. Empty the example database and recreate it
+
+The first script section makes `analytics` clean before recreating it at the example path: `DROP DATABASE IF EXISTS` removes a database of the same name and `PURGE DATABASE IF EXISTS` removes the tombstone, otherwise the same location cannot be reused; `CREATE DATABASE ... LOCATION` creates the database at the example path and returns an `ok` result set; `USE analytics` switches into it, then the `public` schema and the two tables are created:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE TABLE IF NOT EXISTS public.batches (
+  batch_id BIGINT,
+  batch_name VARCHAR,
+  loaded_rows BIGINT
+);
+CREATE TABLE IF NOT EXISTS public.items (
+  id BIGINT,
+  batch_id BIGINT,
+  amount DOUBLE
+);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+```
+
+- `DROP DATABASE IF EXISTS`, `PURGE DATABASE IF EXISTS` and `CREATE DATABASE` each return a one-row `ok` result set (`ok`, `----`, `(0 rows)`), not a command tag; `USE` returns the `SET` tag.
+- `CREATE SCHEMA IF NOT EXISTS` and `CREATE TABLE IF NOT EXISTS` return command tags; when the object already exists the tag is the same and nothing is raised.
+- The two tables are the targets of the writes that follow: `public.batches` records batches and loaded row counts, `public.items` records the detail rows; later sections write only to these two tables.
+- Recreating without dropping first also fails with `42P07` (database exists); after `DROP` alone the tombstone still holds the name, so recreating the same database fails with `42P07` too. Dropping and purging first is what makes the script re-runnable.
+
+## 2. Re-run the table-creation section idempotently
+
+Run the table statements from section 1 again unchanged and confirm the re-run raises nothing and leaves no duplicates; then check `pg_catalog.hyleon_table` to confirm both tables exist:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE IF NOT EXISTS public.batches (
+  batch_id BIGINT,
+  batch_name VARCHAR,
+  loaded_rows BIGINT
+);
+CREATE TABLE IF NOT EXISTS public.items (
+  id BIGINT,
+  batch_id BIGINT,
+  amount DOUBLE
+);
+SELECT table_name
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name IN ('batches', 'items')
+ORDER BY table_name;
+```
+
+```text
+CREATE TABLE
+CREATE TABLE
+ table_name
+------------
+ batches
+ items
+(2 rows)
+```
+
+- The re-run returns two `CREATE TABLE` command tags with no `Count` and no `ERROR`; `IF NOT EXISTS` only compares names and does not compare column definitions.
+- The `pg_catalog.hyleon_table` query returns two rows, `batches` and `items`; `ORDER BY table_name` makes the order deterministic.
+- When the goal is to change the definition rather than keep the table, use `CREATE OR REPLACE TABLE` (drops and recreates) or `ALTER TABLE`; do not expect `IF NOT EXISTS` to change structure.
+
+## 3. Insert seed rows
+
+Before loading, the script adds one seed batch with `batch_id = 1` and `loaded_rows = 0`; `INSERT` returns a `Count` result set followed by the `INSERT 0 1` tag:
+
+```sql
+\set VERBOSITY sqlstate
+INSERT INTO public.batches VALUES (1, 'seed', 0);
+SELECT batch_id, batch_name, loaded_rows FROM public.batches ORDER BY batch_id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ batch_id | batch_name | loaded_rows
+----------+------------+-------------
+        1 | seed       |           0
+(1 row)
+```
+
+- `INSERT INTO ... VALUES` first prints a `Count` result set (1 row) and then the `INSERT 0 1` command tag; both appear, in order, in one output block.
+- The query uses `ORDER BY batch_id`, so its result is deterministic; `COUNT` and command tags are recorded as measured.
+- The seed row has `loaded_rows` set to 0; the next section updates it to the actual number of detail rows inside a transaction.
+
+## 4. Commit a batch inside a transaction
+
+One load batch goes inside an explicit transaction: insert two `items` rows, update the matching batch's `loaded_rows` to 2, confirm inside the transaction, then `COMMIT`. `\set ON_ERROR_STOP on` stops the script at the first failing statement instead of leaving a half-finished transaction open:
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP on
+BEGIN;
+INSERT INTO public.items VALUES (1, 1, 10.5), (2, 1, 20.0);
+UPDATE public.batches SET loaded_rows = 2 WHERE batch_id = 1;
+SELECT b.batch_id, b.loaded_rows, count(i.id) AS item_rows, sum(i.amount) AS total
+FROM public.batches b
+LEFT JOIN public.items i ON i.batch_id = b.batch_id
+GROUP BY b.batch_id, b.loaded_rows
+ORDER BY b.batch_id;
+COMMIT;
+```
+
+```text
+BEGIN
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ batch_id | loaded_rows | item_rows | total
+----------+-------------+-----------+-------
+        1 |           2 |         2 |  30.5
+(1 row)
+
+COMMIT
+```
+
+- `BEGIN` and `COMMIT` each return a command tag; in between the order is the `Count` result set of `INSERT` → `INSERT 0 2` → the `Count` result set of `UPDATE` → `UPDATE 1` → the query result table → `COMMIT`.
+- The `UPDATE` inside the transaction changed 1 row; the aggregate query `LEFT JOIN`s batches to items and groups by batch, giving `item_rows` 2 and `total` 30.5, matching `loaded_rows` 2.
+- `ON_ERROR_STOP on` only decides whether to stop on an error; a successful transaction still commits. With it off the script keeps running after an error and may exit 0, so do not run automation that way.
+
+## 5. Trigger an error inside a transaction and roll back
+
+A failed batch leaves no trace: insert one item row inside a transaction, run a query that raises an error, the transaction enters the failed state and later statements in it return `25P02`, and after `ROLLBACK` the inserted row is gone. `\set ON_ERROR_STOP off` lets the script continue through the error so you can see `25P02` and the count after the rollback:
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP off
+BEGIN;
+INSERT INTO public.items VALUES (3, 1, 7.25);
+-- ERROR: 42P01
+SELECT count(*) FROM public.missing_table;
+-- ERROR: 25P02
+SELECT 1 AS after_failure;
+ROLLBACK;
+SELECT count(*) AS item_count FROM public.items;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ item_count
+------------
+          2
+(1 row)
+```
+
+- Output follows statement order: `BEGIN`, the `Count` result set of `INSERT` and `INSERT 0 1`, the failing line `ERROR:  42P01`, `25P02`, `ROLLBACK`, and finally the count table after the rollback.
+- Statements after the failing one all return `25P02` while inside the failed transaction, until `ROLLBACK` ends it; after the rollback `item_count` is 2, so the third item row was not kept.
+- A failing statement produces no result set, only an `ERROR:  <SQLSTATE>` line; `ROLLBACK` is an ordinary statement and produces a command tag.
+- In a real script, roll back a failed transaction first, then let the caller decide whether to retry the whole transaction or give up; do not put `ROLLBACK` in a branch that may be skipped.
+
+## 6. Capture a query result into a variable with \gset
+
+`\gset` captures the first row of a query result into psql variables: after `SELECT max(batch_id) AS next_id ... \gset`, `:next_id` is 1, and the next line's `INSERT` uses it plus one as the new batch id without a hard-coded constant:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT max(batch_id) AS next_id FROM public.batches \gset
+INSERT INTO public.batches VALUES (:next_id + 1, 'batch-2', 0);
+SELECT batch_id, batch_name, loaded_rows FROM public.batches ORDER BY batch_id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ batch_id | batch_name | loaded_rows
+----------+------------+-------------
+        1 | seed       |           2
+        2 | batch-2    |           0
+(2 rows)
+```
+
+- `\gset` prints nothing; the variable name is the column alias `next_id`, and the value comes from the first row of the result.
+- Variable substitution happens before psql sends the statement to the server: `:next_id + 1` expands to `1 + 1`, inserting the batch with `batch_id = 2`.
+- `\gset` expects the query to return one row: with several rows psql prints `more than one row returned for \gset` and does not assign the variable; add an aggregate or `LIMIT 1` before `\gset`.
+- `:next_id` keeps its old value until the next `\gset` or `\unset`; do not treat it as always current.
+
+## 7. Interpolate a variable as a literal
+
+A string variable used as `:'name'` is quoted as a SQL literal, so a value containing a single quote does not break the statement; here `batch_label` is `batch-2`, used to filter batches, then one new item row is inserted with `batch_id = 2`:
+
+```sql
+\set VERBOSITY sqlstate
+\set batch_label 'batch-2'
+SELECT count(*) AS matched FROM public.batches WHERE batch_name = :'batch_label';
+INSERT INTO public.items VALUES (4, 2, 5.0);
+```
+
+```text
+ matched
+---------
+       1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+- `\set batch_label 'batch-2'` defines a string variable; `:'batch_label'` expands to the quoted `'batch-2'`, and the query returns `matched` 1.
+- The `INSERT` confirms one row with a `Count` result set and the `INSERT 0 1` tag.
+- Numeric variables use the unquoted `:next_id` form; do not put that inside a string literal or the substituted text stays quoted.
+- Variables exist only in the current psql session; a new session does not inherit them, so a script sets them itself each run.
+
+## 8. Append a second batch and check the totals
+
+The second load reuses the section 4 transaction pattern but without opening a transaction: insert one item row, update `loaded_rows` for `batch_id = 2` to 2, then check the batch table and the item totals:
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP on
+INSERT INTO public.items VALUES (5, 2, 12.0);
+UPDATE public.batches SET loaded_rows = 2 WHERE batch_id = 2;
+SELECT batch_id, loaded_rows FROM public.batches ORDER BY batch_id;
+SELECT count(*) AS item_count, sum(amount) AS total_amount FROM public.items;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ batch_id | loaded_rows
+----------+-------------
+        1 |           2
+        2 |           2
+(2 rows)
+
+ item_count | total_amount
+------------+--------------
+          4 |         47.5
+(1 row)
+```
+
+- The two `Count` result sets belong to `INSERT` and `UPDATE`; the command tags are `INSERT 0 1` and `UPDATE 1`.
+- Both batches have `loaded_rows` 2; there are 4 item rows totalling 47.5, matching the two rows from section 4 (30.5) plus this section's 5.0 + 12.0.
+- Under autocommit each statement takes effect on its own; when it must be all-or-nothing, wrap the work in an explicit transaction as in section 4.
+
+## 9. Continue on error: decide the next step from SQLSTATE
+
+With `ON_ERROR_STOP off` the script continues past errors and the code stays in the psql variable `:SQLSTATE` (alongside the boolean `:ERROR` and `:LAST_ERROR_SQLSTATE`). In the block below the table `items` already exists, so creating it again returns `42P07`, then `\echo` prints `:SQLSTATE`, and the next query still returns its rows:
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP off
+-- ERROR: 42P07
+CREATE TABLE public.items (id BIGINT);
+\echo error_code=:SQLSTATE
+SELECT count(*) AS item_count FROM public.items;
+```
+
+```text
+ERROR:  42P07
+error_code=42P07
+ item_count
+------------
+          4
+(1 row)
+```
+
+- The `ERROR:  42P07` line comes from the previous table statement and appears **before** `error_code=42P07` and the query table output; order follows actual execution.
+- `:SQLSTATE` is the SQLSTATE of the most recent statement and is `00000` after a successful one; `\echo` only prints on the psql side and is not a server result.
+- With `ON_ERROR_STOP off` the script runs to the end and may exit 0; to branch on SQLSTATE test `\if :ERROR` or handle it in the calling script, never rely on the exit code alone.
+- Switching `\set ON_ERROR_STOP off` here to `on` is the behaviour in section 10.
+
+## 10. Stop on error: ON_ERROR_STOP on
+
+Running the same table error with `ON_ERROR_STOP=1` in a script file: `\echo` marks two stages, the second raises `42P07` and the script stops immediately without running the third stage; `psql -f` exits with code 3 (a single `-c` exits 1). Save the content below as `/tmp/hyleon-example/stop-demo.sql` and run it:
+
+```bash
+cat > /tmp/hyleon-example/stop-demo.sql <<'SQL'
+\set VERBOSITY sqlstate
+\echo '--- step 1 ---'
+SELECT count(*) AS item_count FROM public.items;
+\echo '--- step 2 ---'
+CREATE TABLE public.items (id BIGINT);
+\echo '--- step 3 ---'
+SELECT 42 AS never;
+SQL
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d analytics -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -f /tmp/hyleon-example/stop-demo.sql
+```
+
+```text
+--- step 1 ---
+ item_count
+------------
+          4
+(1 row)
+
+```
+
+```text
+--- step 2 ---
+ERROR:  42P07
+```
+
+- The section 1 count is the 4 item rows left by section 8; stage 2 raises `42P07` and the script stops at `--- step 2 ---`, so neither `--- step 3 ---` nor `SELECT 42` appears.
+- For a script file the error line carries the `psql:<file>:<line>:` location prefix; the output block above keeps only `ERROR:  <SQLSTATE>` as the documentation conventions require.
+- Statements before the failing one already took effect and are not rolled back by the stop; wrap the step in an explicit transaction when it must be atomic, as in section 4.
+- Initialisation and migration scripts always use `-v ON_ERROR_STOP=1` (or `\set ON_ERROR_STOP on` at the top of a block) and check the exit code: `-f` stops with 3, `-c` exits 1. Without `ON_ERROR_STOP` the script runs on to stage 3 and exits 0, hiding the failure.
+- `\echo` writes to standard output and errors to standard error; when redirecting, the two can interleave, so separate them and merge by stage in a consuming script.
+
+## 11. Savepoints do not work, and the error summary
+
+If a script carries over PostgreSQL's `SAVEPOINT` and `ROLLBACK TO SAVEPOINT`, both return `42601` (syntax error); they do not open a savepoint, and the query after them still runs:
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP off
+-- ERROR: 42601
+SAVEPOINT sp1;
+-- ERROR: 42601
+ROLLBACK TO SAVEPOINT sp1;
+SELECT count(*) AS item_count FROM public.items;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ item_count
+------------
+          4
+(1 row)
+```
+
+- Each savepoint statement returns one `ERROR:  42601`; the `SELECT` still returns `item_count` 4.
+- For multi-step compensation, work outside a transaction step by step: record the steps already done and run compensating statements in reverse after a failure; do not rely on savepoints.
+- This section shares the same objects as sections 9 and 10 and can run right after them in the same session.
+
+## 12. Clean up the script objects
+
+To finish, drop `public.batches` and `public.items` and `PURGE` their tombstones, then confirm neither table remains in `pg_catalog.hyleon_table`; the `analytics` database is kept for other examples:
+
+```sql
+\set VERBOSITY sqlstate
+\set ON_ERROR_STOP on
+DROP TABLE IF EXISTS public.batches;
+PURGE TABLE IF EXISTS public.batches;
+DROP TABLE IF EXISTS public.items;
+PURGE TABLE IF EXISTS public.items;
+SELECT count(*) AS table_count
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name IN ('batches', 'items');
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ table_count
+-------------
+           0
+(1 row)
+```
+
+- `DROP TABLE` returns a command tag and `PURGE TABLE` returns a one-row `ok` result set; both appear in one output block.
+- `table_count` 0 means both tables are gone; `DROP` only leaves a tombstone and `PURGE` actually frees the name so a table with the same name can be created again.
+- The examples do not drop the `analytics` database itself: section 1 already clears it with `DROP DATABASE` and `PURGE DATABASE` at the start of every run.
+- Re-running the whole page returns to the clean starting state from section 1.
+
+## 13. Script skeleton quick reference
+
+Combining the sections above into a re-runnable script, the order and fixed spellings are:
+
+| Step | Spelling | Notes |
+| --- | --- | --- |
+| Connect | `psql -X -P pager=off -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -d hyleon -f script.sql` | `-X` skips local config, `-P pager=off` turns off paging, `ON_ERROR_STOP=1` stops at the first error |
+| Reset | `DROP DATABASE IF EXISTS analytics; PURGE DATABASE IF EXISTS analytics; CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics'; USE analytics;` | drop, purge the tombstone, then create, so it is re-runnable |
+| Create objects | `CREATE SCHEMA IF NOT EXISTS public; CREATE TABLE IF NOT EXISTS ...` | a re-run returns the same command tags |
+| Write data | `INSERT INTO ... VALUES ...;` | returns a `Count` result set and `INSERT 0 N` |
+| Transactions | `BEGIN; ... COMMIT;` / `ROLLBACK;` after an error | table, schema, index and column DDL can commit with the transaction; database-level DDL and maintenance statements run under autocommit |
+| Capture variables | `SELECT ... AS name \gset` | the first row becomes `:name`; quote strings as `:'name'` |
+| On error | `:ERROR`, `:SQLSTATE` | branch on SQLSTATE only, never match error message text |
+| Cleanup | `DROP TABLE IF EXISTS ...; PURGE TABLE IF EXISTS ...;` | `DROP` leaves a tombstone, `PURGE` frees the name |
+
+- A script goes from connection parameters through reset, object creation and data writes to cleanup in this order; stopping at each failure depends on `ON_ERROR_STOP=1`, so never treat exit code 0 as success on its own.
+- Variables and `\echo` act only on the psql side and do not affect the server; see [psql script automation](/en/tutorial/psql-automation/) for the full behaviour of `\gset` and `\if`.
+- `SAVEPOINT` and `ROLLBACK TO SAVEPOINT` return `42601`, and database-level DDL or maintenance statements inside an explicit transaction return `0A000`; design scripts to avoid them.
+
+## 14. Limits and common questions
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Re-run raises `42P07` | a database or tombstone from the previous run still holds the name without `PURGE` | run `DROP DATABASE IF EXISTS` then `PURGE DATABASE IF EXISTS` first |
+| Script fails but exits 0 | `ON_ERROR_STOP=1` is missing and later statements keep running | add `-v ON_ERROR_STOP=1` or `\set ON_ERROR_STOP on` at the top, and check the exit code |
+| Every later statement returns `25P02` after an error in a transaction | the transaction is in the failed state | `ROLLBACK` first, then decide whether to retry the whole transaction |
+| `SAVEPOINT` returns `42601` | savepoints are not supported | compensate step by step outside the transaction |
+| `:name` does not expand as a string | unquoted `:name` or a misspelled variable name | quote strings as `:'name'`, numbers as `:name`; check with `\echo :name` |
+| `DETAIL` or message text changes between versions | message text is not a stable contract | read only `SQLSTATE`; error blocks keep only `ERROR:  <SQLSTATE>` |
+
+- Environment-dependent values (port, build number, `MetricsJSON`, `size_bytes`, version) vary by instance; scripts assert only `SQLSTATE`, row counts and structure, not these absolute values.
+- Examples here run in the `public` schema of the `analytics` database; the example path is always `/tmp/hyleon-example/analytics`.
+- Full statement syntax and parameters are in [CREATE TABLE](/en/sql-language/ddl/create-table/), [DROP DATABASE](/en/sql-language/ddl/drop-database/), [PURGE](/en/sql-language/ddl/purge/) and [DROP TABLE](/en/sql-language/ddl/drop-table/).
+
+## 15. Related
+
+- [psql script automation](/en/tutorial/psql-automation/): invocation, meta-commands, output formats, script templates and automation checks.
+- [psql](/en/clients/psql/): client options, exit codes and output modes.
+- [Transactions and rollback](/en/tutorial/transactions/): explicit transactions, failed transactions and autocommit rules.
+- [Common error troubleshooting](/en/tutorial/errors/): errors by SQLSTATE and recovery actions.
+- [Error codes](/en/appendixes/errors/): the SQLSTATE table and meanings.
+- [CREATE TABLE](/en/sql-language/ddl/create-table/): `IF NOT EXISTS`, `OR REPLACE` and column definitions.
+- [Storage and lifecycle](/en/tutorial/lifecycle/): `DROP`, `RESTORE`, `PURGE` and tombstones.

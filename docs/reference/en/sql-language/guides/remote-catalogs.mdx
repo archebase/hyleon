@@ -1,0 +1,631 @@
+---
+title: Remote catalogs and object-storage databases guide
+description: "Register a remote database with CREATE DATABASE ... WITH (ENDPOINT = ...), check the storage, ownership and endpoint fields, understand the read-only fallback when the namespace service is unreachable, and the query, write, lifecycle and error boundaries of remote databases, all with measured psql output."
+sidebar:
+  order: 43
+---
+
+## Scope
+
+This guide covers the database side of data that does not live on the local machine and is served by a remote namespace service: register a remote database with `CREATE DATABASE ... LOCATION '...' WITH (ENDPOINT = ...)`, check `storage`, `ownership`, `endpoint` and `state` in `pg_database`, see how the server falls back to read-only when the namespace is unreachable, and the query, write, drop, restore and purge boundaries of remote databases.
+
+- Statement syntax and parameters: [CREATE DATABASE](/en/sql-language/ddl/create-database/), [DROP DATABASE](/en/sql-language/ddl/drop-database/), [RESTORE](/en/sql-language/ddl/restore/), [PURGE](/en/sql-language/ddl/purge/).
+- Creating databases, locations, read-only registration and switching: [Databases operations guide](/en/sql-language/guides/databases/).
+- Mounting dataset directories and REST namespaces: [ATTACH](/en/sql-language/other-statements/attach/) and [ATTACH ... (dataset storage)](/en/sql-language/other-statements/attach-dataset/).
+- Remote catalog entries in the deployment configuration: [Server configuration and startup validation guide](/en/sql-language/guides/server-configuration/) and [Configuration reference](/en/administration/configuration/).
+- Credentials and object storage: [Secrets and credentials guide](/en/sql-language/guides/secrets-and-credentials/), [Object storage complete guide](/en/sql-language/guides/object-storage/).
+- Full SQLSTATE table: [Error codes](/en/appendixes/errors/).
+
+Examples run on the `analytics` instance and name the remote databases `remote_lake` and `remote_ro`. Each scenario clears the same-named databases first and drops the remote database it created at the end, so any section can be re-run on its own. Output is captured with `psql -X -P pager=off` and trailing spaces are stripped; error SQLSTATEs are captured with `\set VERBOSITY sqlstate`. `endpoint` is the example address `http://127.0.0.1:9000`; nothing listens on that address in the example environment, which demonstrates the behaviour when the namespace is unreachable. In a deployment, use the real namespace service address.
+
+## 1. What a remote database is
+
+A database's `storage` is either `local` or `remote`. The dataset directory of a local database is created and managed by this instance; a remote database only records a namespace address, and the tables and data come from the service at that address.
+
+| Field | Local database | Remote database |
+| --- | --- | --- |
+| `storage` | `local` | `remote` |
+| `ownership` | `managed` or `read-only` | `read-write` or `read-only` |
+| `endpoint` | empty | the `ENDPOINT` value as given |
+| `location` | local directory | namespace address, kept verbatim |
+| Who creates the data directory | `CREATE DATABASE` creates it | not created here; the namespace service provides it |
+| Does the instance keep table rows in the metadata store | yes (`pg_relations` has table rows) | no, only the database row |
+
+- Giving `WITH (ENDPOINT = '<url>')` registers the database as remote and sets `storage` to `remote`; without `ENDPOINT` it is a local database.
+- Once `ENDPOINT` is given, `storage` is `remote` regardless of whether `LOCATION` is a local path or an object-storage address; `ownership` comes from `READ_ONLY`: `read-write` by default, `read-only` with `READ_ONLY = true`.
+- A remote database does not run the local directory creation logic and does not fail because another database already claims the location; the location claim check applies to local databases only.
+
+## 2. Registering a remote database (measured)
+
+Create a read-write remote database first and check the registration in `pg_database`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_lake;
+PURGE DATABASE IF EXISTS remote_lake;
+CREATE DATABASE remote_lake LOCATION 's3://lakehouse/analytics' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+SELECT datname, storage, ownership, endpoint, location, state FROM pg_catalog.pg_database WHERE datname = 'remote_lake';
+DROP DATABASE remote_lake;
+PURGE DATABASE remote_lake;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname   | storage | ownership  |       endpoint        |         location         | state
+-------------+---------+------------+-----------------------+--------------------------+-------
+ remote_lake | remote  | read-write | http://127.0.0.1:9000 | s3://lakehouse/analytics | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `CREATE DATABASE` returns the `ok` result set (`ok`, `----`, `(0 rows)`); record it as measured.
+- `storage = remote`, `ownership = read-write`, `location` keeps `s3://lakehouse/analytics` verbatim, and `endpoint` stores the value given.
+- An unreachable namespace does not block the registration; the row stays `live`, but later statements against this database are served read-only (section 4).
+- The trailing `DROP` and `PURGE` make the block re-runnable and also remove this database's effect on later `SHOW` statements (section 8).
+
+Now register a read-only remote database: `READ_ONLY = true` makes `ownership` `read-only`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_ro;
+PURGE DATABASE IF EXISTS remote_ro;
+CREATE DATABASE remote_ro LOCATION 's3://lakehouse/analytics_ro' WITH (ENDPOINT = 'http://127.0.0.1:9000', READ_ONLY = true);
+SELECT datname, storage, ownership, endpoint, state FROM pg_catalog.pg_database WHERE datname = 'remote_ro';
+DROP DATABASE remote_ro;
+PURGE DATABASE remote_ro;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+  datname  | storage | ownership |       endpoint        | state
+-----------+---------+-----------+-----------------------+-------
+ remote_ro | remote  | read-only | http://127.0.0.1:9000 | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- With `READ_ONLY = true`, `ownership` is `read-only`; `storage` and `endpoint` are unchanged.
+- The direct effect of a read-only registration is that write statements return `25006`, whether or not the namespace is reachable (section 4).
+
+## 3. How a remote database appears in the metadata store
+
+`SHOW DATABASES` lists remote databases alongside local ones; tell them apart by `location`. In `pg_relations` a remote database has only the database row, with no schema, table or index rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_lake;
+PURGE DATABASE IF EXISTS remote_lake;
+CREATE DATABASE remote_lake LOCATION 's3://lakehouse/analytics' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+SHOW DATABASES;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'remote_lake' ORDER BY object_type, object_name;
+DROP DATABASE remote_lake;
+PURGE DATABASE remote_lake;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+    name     | state |               location
+-------------+-------+---------------------------------------
+ hyleon       | live  | /tmp/hyleon-example/lake
+ hyleon_ro    | live  | /tmp/hyleon-example/lake-ro
+ analytics   | live  | /tmp/hyleon-example/defaults/analytics
+ remote_lake | live  | s3://lakehouse/analytics
+ system      | live  |
+(5 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | remote_lake | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `SHOW DATABASES` always has the columns `name`, `state` and `location`; it does not show `storage` or `endpoint`, so query `pg_database` for those two.
+- `SHOW DATABASES` reads the registration only and lists the remote database even when the namespace is unreachable; `SHOW TABLES` and `SHOW SCHEMAS`, which call the namespace service, fail when it is unreachable (section 4).
+- `pg_relations` has a single `object_type = database` row; the tables of a remote database are listed by the namespace service and are not recorded as metadata store rows on this instance.
+
+## 4. Read-only fallback when the namespace is unreachable
+
+When the server attaches a remote database it sends one table-listing request to the namespace service. If the service does not answer, the server serves that database read-only and puts the reason into the error message. Register the database first, switch the session to `remote_lake`, check the default catalog and schema it reports, and confirm that a query which does not touch remote data still returns:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_lake;
+PURGE DATABASE IF EXISTS remote_lake;
+CREATE DATABASE remote_lake LOCATION 's3://lakehouse/analytics' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+USE remote_lake;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SELECT 1 AS ok;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+   catalog   | schema
+-------------+--------
+ remote_lake | public
+(1 row)
+
+ ok
+----
+  1
+(1 row)
+```
+
+- `USE remote_lake` returns the command tag `SET`; the session's `current_database()` and `current_schema()` switch to `remote_lake` and `public`.
+- A query that never touches remote data, such as `SELECT 1`, returns normally.
+- With the namespace unreachable, `SHOW TABLES`, which must ask the namespace service, returns `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE remote_lake;
+-- ERROR: 25006
+SHOW TABLES;
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `SHOW TABLES` lists the tables in the namespace; the service being unreachable returns `25006`.
+- The read-only fallback affects statements against the remote database only; the session stays usable.
+
+Creating a table and writing return `25006` as well:
+
+```sql
+\set VERBOSITY sqlstate
+USE remote_lake;
+-- ERROR: 25006
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 25006
+INSERT INTO public.events VALUES (1);
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+```
+
+- `CREATE TABLE` and `INSERT` both need the namespace service, and both return `25006` when it is unreachable.
+- The fix is to verify the `ENDPOINT` address and that the namespace service is reachable; `ALTER DATABASE` cannot change `ENDPOINT`, so changing the address means dropping the database and registering it again (section 6).
+
+Clean up the example database:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE remote_lake;
+PURGE DATABASE remote_lake;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- After the unreachable `live` remote database is removed, `SHOW TABLES` and `SHOW SCHEMAS` work again (section 8).
+
+A remote database registered read-only refuses writes whether or not the namespace is reachable. Create the read-only remote database and switch to it first:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_ro;
+PURGE DATABASE IF EXISTS remote_ro;
+CREATE DATABASE remote_ro LOCATION 's3://lakehouse/analytics_ro' WITH (ENDPOINT = 'http://127.0.0.1:9000', READ_ONLY = true);
+USE remote_ro;
+SELECT 1 AS ok;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ ok
+----
+  1
+(1 row)
+```
+
+- `remote_ro` has `ownership = read-only`; `USE remote_ro` and `SELECT 1` return normally.
+
+A write returns `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE remote_ro;
+-- ERROR: 25006
+CREATE TABLE public.events (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `remote_ro` has `ownership = read-only`, so the write returns `25006` whether or not the namespace is reachable.
+- To make it writable, register without `READ_ONLY`, or with `READ_ONLY = false`.
+
+Clean up the read-only example database:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE remote_ro;
+PURGE DATABASE remote_ro;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 5. A local location plus `ENDPOINT` is still a remote database
+
+Once `ENDPOINT` is given the database is registered as remote even when `LOCATION` is a local path: `storage` is `remote`, `ownership` is `read-write`, and no local directory is created:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_local;
+PURGE DATABASE IF EXISTS remote_local;
+CREATE DATABASE remote_local LOCATION '/tmp/hyleon-example/remote-local' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+SELECT datname, storage, ownership, endpoint, location, state FROM pg_catalog.pg_database WHERE datname = 'remote_local';
+DROP DATABASE remote_local;
+PURGE DATABASE remote_local;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname    | storage | ownership  |       endpoint        |            location             | state
+--------------+---------+------------+-----------------------+---------------------------------+-------
+ remote_local | remote  | read-write | http://127.0.0.1:9000 | /tmp/hyleon-example/remote-local | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `storage` is `remote`, `ownership` is `read-write`, and `location` is the local path as given.
+- In this combination `CREATE DATABASE` does not create the `/tmp/hyleon-example/remote-local` directory; the local path is only recorded as the namespace target.
+- For a local database, leave out `ENDPOINT`; for a remote database, write `LOCATION` as the namespace address.
+
+## 6. Dropping, restoring and purging a remote database
+
+Remote databases share the local lifecycle: `DROP` marks the state `dropped` and keeps the registration, `RESTORE` sets it back to `live`, and `PURGE` physically removes the registration row:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_lake;
+PURGE DATABASE IF EXISTS remote_lake;
+CREATE DATABASE remote_lake LOCATION 's3://lakehouse/analytics' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+DROP DATABASE remote_lake;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'remote_lake';
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'remote_lake' ORDER BY object_type, object_name;
+RESTORE DATABASE remote_lake;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'remote_lake';
+DROP DATABASE remote_lake;
+PURGE DATABASE remote_lake;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'remote_lake';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+
+ object_type | object_name |  state
+-------------+-------------+---------
+ database    | remote_lake | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+   datname   | state
+-------------+-------
+ remote_lake | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+- `DROP DATABASE` marks the database `dropped`: `pg_database` lists only `live` databases, so querying it by name after the drop returns 0 rows; the `dropped` state shows in the `database` row in `pg_relations`. `RESTORE DATABASE` sets it back to `live` with `storage`, `ownership` and `endpoint` unchanged.
+- `DROP DATABASE`, `RESTORE DATABASE` and `PURGE DATABASE` all return the `ok` result set, not a command tag.
+- After `PURGE DATABASE` the `database` row in `pg_relations` is gone too, and `CREATE DATABASE` can start over.
+- A `live` remote database makes statements that enumerate catalogs fail (section 8), so drop it when done.
+
+## 7. Error branches (measured)
+
+The errors below are triggered once per scenario; the `-- ERROR:` comments mark the expected SQLSTATE.
+
+When `LOCATION` is an `s3://...` address without `ENDPOINT`, the server treats it as a local database and the read of the location's claim marker fails, returning `58030`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_noep;
+PURGE DATABASE IF EXISTS remote_noep;
+-- ERROR: 58030
+CREATE DATABASE remote_noep LOCATION 's3://lakehouse/analytics';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  58030
+```
+
+- An object-storage or namespace address needs `ENDPOINT`; without it the database is handled as local, the server reads the claim marker at that location, and an object-storage address without usable credentials returns `58030`.
+- The error happens in `CREATE DATABASE` itself; no registration row is written.
+
+Creating an already existing database name with a different location returns `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_dup;
+PURGE DATABASE IF EXISTS remote_dup;
+CREATE DATABASE remote_dup LOCATION 's3://lakehouse/a' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+-- ERROR: 42P07
+CREATE DATABASE remote_dup LOCATION 's3://lakehouse/b' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+DROP DATABASE remote_dup;
+PURGE DATABASE remote_dup;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P07
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- An existing same-named database returns `42P07`; it is neither moved nor migrated. With `IF NOT EXISTS` and matching location and read-only flag, the statement returns `ok`.
+- After `DROP` the name is `dropped`; `CREATE` returns `42P07` again until `PURGE` or `RESTORE`.
+
+`PURGE` on a `live` database returns `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS remote_live;
+PURGE DATABASE IF EXISTS remote_live;
+CREATE DATABASE remote_live LOCATION 's3://lakehouse/live' WITH (ENDPOINT = 'http://127.0.0.1:9000');
+-- ERROR: 42P01
+PURGE DATABASE remote_live;
+DROP DATABASE remote_live;
+PURGE DATABASE remote_live;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P01
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `PURGE` applies to `dropped` objects only; on a `live` database it returns `42P01` and the database stays `live`.
+- Dropping the session's default database returns `42804`; `USE hyleon` or another database first, as with local databases.
+
+## 8. Limits and frequently asked questions
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| `SHOW TABLES`, `SHOW SCHEMAS` and writes on a remote database all return `25006` | namespace unreachable, database falls back to read-only | check `ENDPOINT` and reachability; changing the address needs drop and re-register |
+| A single `live`, unreachable remote database makes `SHOW TABLES` and `SHOW SCHEMAS` return `25006`, even `SHOW TABLES FROM hyleon.public` | the `SHOW` catalog query enumerates every attached catalog, remote ones included | drop the unreachable remote database before running `SHOW`, or query `pg_catalog` directly |
+| write on a read-only remote database returns `25006` | `ownership = read-only` | re-register without `READ_ONLY`, or use a writable namespace |
+| `LOCATION 's3://...'` returns `58030` | object-storage address without `ENDPOINT` | add `ENDPOINT` or use a local directory |
+| `CREATE` on an existing database name returns `42P07` | same-named database exists or is `dropped` | rename, `RESTORE`, or `PURGE` first |
+| `PURGE` on a `live` database returns `42P01` | `PURGE` only clears tombstones | `DROP` first, then `PURGE` |
+| dropping the current default database returns `42804` | the session default catalog is the target | `USE hyleon` or another database first |
+
+| Question | Answer |
+| --- | --- |
+| How are `storage` and `ownership` decided | `ENDPOINT` makes it `remote`; `READ_ONLY = true` gives `read-only`, otherwise `read-write` |
+| Does a remote database copy data locally | no; the namespace service provides the data, this instance keeps only the registration row |
+| What is a local path `LOCATION` plus `ENDPOINT` | still registered as remote; the local directory is not created |
+| Can I still query when the namespace is unreachable | registration remains; `SELECT 1` and other queries not touching remote data work, statements that list or write remote data return `25006` |
+| How do I change `ENDPOINT` | `ALTER DATABASE` does not change `ENDPOINT` in this version; drop and register again |
+| Is the lifecycle the same as for local databases | yes: `DROP` → `dropped`, `RESTORE` → `live`, `PURGE` removes the registration row |
+
+## 9. Related
+
+- [CREATE DATABASE](/en/sql-language/ddl/create-database/)
+- [DROP DATABASE](/en/sql-language/ddl/drop-database/)
+- [RESTORE](/en/sql-language/ddl/restore/)
+- [PURGE](/en/sql-language/ddl/purge/)
+- [Databases operations guide](/en/sql-language/guides/databases/)
+- [ATTACH](/en/sql-language/other-statements/attach/)
+- [ATTACH ... (dataset storage)](/en/sql-language/other-statements/attach-dataset/)
+- [Server configuration and startup validation guide](/en/sql-language/guides/server-configuration/)
+- [Secrets and credentials guide](/en/sql-language/guides/secrets-and-credentials/)
+- [Object storage complete guide](/en/sql-language/guides/object-storage/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [Error codes](/en/appendixes/errors/)
+- [External resources, CONNECT and DISCONNECT: measured](/en/sql-language/guides/external-resources-and-connections/): measured external resource and `CONNECT` statements.

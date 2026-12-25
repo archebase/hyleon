@@ -1,0 +1,861 @@
+---
+title: Grouping window functions
+description: "Catalogue, call forms, measured output, null handling, ranking, offsets, running totals and distribution calculations for aggregate and window functions."
+sidebar:
+  order: 8
+---
+
+## Scope
+
+This guide covers grouping and window computation by task: aggregate call forms and grouping semantics, common aggregate patterns and their edge cases, and window ranking, offsets, distribution and frame semantics, plus common null, tie and frame boundary issues. See [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/) for principles and query patterns and [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/) plus [Window functions](/en/sql-language/functions-and-operators/window/) for per-function signatures. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; error output uses `VERBOSITY=sqlstate` and keeps only the SQLSTATE.
+
+## Sample data
+
+The examples in this page run against `analytics.public.events`: four event rows where `logout` has a NULL `score`, so null handling and ordering can be compared side by side. Rebuild the table and load the four rows in `analytics` first:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES
+  (1, 'login1', 'login', 0.9),
+  (2, 'logout', 'logout', NULL),
+  (3, 'login2', 'login', 0.7),
+  (4, 'signup', 'signup', 0.85);
+
+SELECT id, label, kind, score FROM analytics.public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ id | label  |  kind  | score
+----+--------+--------+-------
+  1 | login1 | login  |   0.9
+  2 | logout | logout |
+  3 | login2 | login  |   0.7
+  4 | signup | signup |  0.85
+(4 rows)
+```
+
+- `id` is unique and fixes the ordering; `kind` is the grouping key; `score` has one NULL to contrast aggregates that ignore NULL with `FILTER` counts.
+- The prepare block runs `DROP TABLE` and then `PURGE TABLE` so re-running it does not collide with the marker a dropped object leaves behind; do this only when the data need not survive.
+- The `ok` result sets and command tags in the output are what the server really returns: `CREATE DATABASE` returns an `ok` result set, `CREATE TABLE` returns a command tag, and both are reproduced as measured.
+- The remaining examples run on this table; the temporary table `weekly` is dropped at the end.
+
+## Aggregate call forms
+
+- Aggregates combine many input rows into one value; without `GROUP BY` the whole table forms one group.
+- `GROUP BY` groups by columns and outputs one row per group; non-aggregate SELECT columns must appear in grouping keys.
+- `FILTER` filters input rows before aggregation without changing group counts.
+- Aggregates ignore NULL by default; COUNT(*) counts all rows while COUNT(column) ignores NULL.
+- Wrap aggregate results in `COALESCE` to treat NULL as zero.
+- Add `ORDER BY` when aggregate result order must be deterministic.
+
+## Whole-table summary
+
+`count(*)` counts every row while `sum`, `avg`, `min` and `max` ignore the NULL `score`:
+
+```sql
+SELECT count(*) AS n, sum(score) AS total, avg(score) AS mean, min(score) AS lo, max(score) AS hi FROM analytics.public.events;
+```
+
+```text
+ n | total |        mean        | lo  | hi
+---+-------+--------------------+-----+-----
+ 4 |  2.45 | 0.8166666666666668 | 0.7 | 0.9
+(1 row)
+```
+
+- `count(*)` is 4 rows, but `avg(score)` uses only the 3 non-NULL values, giving `0.8166666666666668`.
+- `min` and `max` skip NULL: `lo` is 0.7 and `hi` is 0.9.
+- Floating-point display digits follow the type and computation; do not round to a fixed number of places by hand. Use `round` when a fixed scale is required.
+
+## Row count versus non-null count
+
+The difference between `count(*)` and `count(score)` is the number of NULL rows in that column:
+
+```sql
+SELECT count(*) AS rows, count(score) AS scored, count(*) - count(score) AS missing FROM analytics.public.events;
+```
+
+```text
+ rows | scored | missing
+------+--------+---------
+    4 |      3 |       1
+(1 row)
+```
+
+- `rows` is 4, `scored` is 3 and the difference is 1, exactly the NULL on the `logout` row.
+- This gives the NULL share without a second scan; `avg(score) IS NULL` only says a group is all NULL, not whether some values are NULL.
+
+## Grouped aggregation
+
+Group by `kind` and compute each group's row count and average score:
+
+```sql
+SELECT kind, count(*) AS n, round(avg(score), 3) AS avg_score FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | n | avg_score
+--------+---+-----------
+ login  | 2 |       0.8
+ logout | 1 |
+ signup | 1 |      0.85
+(3 rows)
+```
+
+- `logout` has a single NULL, so `avg(score)` is NULL; wrap the input in `COALESCE` before aggregating when NULL should count as zero.
+- Columns not in the grouping key must be wrapped in an aggregate; otherwise binding fails with `42804`, as shown under Common errors.
+- Grouped output needs `ORDER BY` to have a deterministic order.
+
+## Conditional aggregation with FILTER
+
+`FILTER` filters rows entering the aggregate only; it does not remove groups:
+
+```sql
+SELECT kind, count(*) FILTER (WHERE score >= 0.8) AS high, count(*) FILTER (WHERE score IS NULL) AS missing, count(*) AS n FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | high | missing | n
+--------+------+---------+---
+ login  |    1 |       0 | 2
+ logout |    0 |       1 | 1
+ signup |    1 |       0 | 1
+(3 rows)
+```
+
+- The `logout` group is still in the result: `high` and `missing` are 0, they merely count rows that match the condition.
+- `count(*) FILTER (WHERE score IS NULL)` is another way to count NULLs and agrees with rows minus non-null values.
+- Several conditional metrics can live in one grouped query, avoiding multiple scans of the same table.
+
+## NULL handling in groups
+
+Compare `sum`, `avg` and `avg(COALESCE(...))` in a single grouped query:
+
+```sql
+SELECT kind, sum(score) AS total, avg(score) AS mean, avg(COALESCE(score, 0)) AS mean0 FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | total | mean | mean0
+--------+-------+------+-------
+ login  |   1.6 |  0.8 |   0.8
+ logout |       |      |     0
+ signup |  0.85 | 0.85 |  0.85
+(3 rows)
+```
+
+- For `logout`, `sum` and `avg` are NULL; only `avg(COALESCE(score, 0))` is 0.
+- `COALESCE` changes the input of this one aggregate and does not change NULLs in the table; count the original NULLs with `count(*) - count(score)`.
+- An empty group (no matching rows) differs from a group containing NULL: an empty query returns one row of 0 and NULLs.
+
+## Empty results and HAVING
+
+With no matching rows an aggregate still returns one row: `count(*)` is 0 and the other aggregates are NULL:
+
+```sql
+SELECT count(*) AS n, sum(score) AS total, avg(score) AS mean FROM analytics.public.events WHERE kind = 'nope';
+```
+
+```text
+ n | total | mean
+---+-------+------
+ 0 |       |
+(1 row)
+```
+
+- An aggregate query with no input rows still returns one row with `count(*)` 0; a `GROUP BY` query returns zero rows when there are no groups. The two behave differently.
+- `HAVING` filters after grouping and keeps only qualifying groups:
+
+```sql
+SELECT kind, count(*) AS n FROM analytics.public.events GROUP BY kind HAVING count(*) > 1 ORDER BY kind;
+```
+
+```text
+ kind  | n
+-------+---
+ login | 2
+(1 row)
+```
+
+- `HAVING count(*) > 1` keeps only `login`, the only group with 2 rows.
+- `HAVING` conditions apply to groups while `WHERE` conditions apply to rows; both can appear in one query.
+
+## Ordered aggregates and arg functions
+
+`array_agg` and `string_agg` collect group values in `ORDER BY` order; `arg_max` and `arg_min` return the other column's value from the max or min row:
+
+```sql
+SELECT kind, array_agg(label ORDER BY id) AS labels, string_agg(label, ',' ORDER BY id) AS csv FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  |     labels      |      csv
+--------+-----------------+---------------
+ login  | {login1,login2} | login1,login2
+ logout | {logout}        | logout
+ signup | {signup}        | signup
+(3 rows)
+```
+
+- `array_agg` sorts by `id` inside the aggregate argument, which is what makes the result order deterministic.
+- `string_agg` takes the separator between the value and its `ORDER BY`, here a comma.
+- `arg_max(label, score)` returns the `label` from the row with the largest `score`; `logout` has NULL score, so both arg aggregates are NULL.
+
+```sql
+SELECT kind, arg_max(label, score) AS top_label, arg_min(label, score) AS low_label FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | top_label | low_label
+--------+-----------+-----------
+ login  | login1    | login2
+ logout |           |
+ signup | signup    | signup
+(3 rows)
+```
+
+- For `login` the top score maps to `login1` and the low score to `login2`; a group whose `score` is NULL does not participate.
+- Per-function pages define NULL handling for `arg_min` and `arg_max`; switch to variants such as `arg_max_null` when NULL should be considered.
+
+## Boolean aggregates
+
+`bool_and`, `bool_or` and `count_if` reduce a condition to a boolean or a count:
+
+```sql
+SELECT kind, bool_and(score >= 0.5) AS all_high, bool_or(score > 0.8) AS any_high, count_if(score >= 0.8) AS n_high FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | all_high | any_high | n_high
+--------+----------+----------+--------
+ login  | t        | t        |      1
+ logout |          |          |
+ signup | t        | t        |      1
+(3 rows)
+```
+
+- For `logout`, `score` is NULL, so the condition `score >= 0.5` is NULL, which makes `all_high` and `any_high` NULL rather than `false`.
+- `count_if(score >= 0.8)` counts rows where the condition is true and ignores NULL.
+- Use `COALESCE(score >= 0.5, false)` when NULL should count as `false`.
+
+## Distinct counts
+
+Compare exact and approximate distinct counting:
+
+```sql
+SELECT approx_count_distinct(kind) AS approx_kinds, count(DISTINCT kind) AS kinds FROM analytics.public.events;
+```
+
+```text
+ approx_kinds | kinds
+--------------+-------
+            3 |     3
+(1 row)
+```
+
+- The sample has only 3 distinct `kind` values, so the approximate and exact counts are both 3. At scale the approximate count can differ from `count(DISTINCT ...)` but uses less memory.
+- `count(DISTINCT kind)` ignores NULL; to count NULL as its own group, use `COALESCE(kind, 'unknown')` first.
+- Accuracy bounds and scale limits are documented on the function pages.
+
+## Grouping sets and ROLLUP
+
+`GROUP BY ROLLUP(kind)` adds a whole-table subtotal row on top of the detail groups:
+
+```sql
+SELECT kind, sum(score) AS total FROM analytics.public.events GROUP BY ROLLUP(kind) ORDER BY kind NULLS LAST;
+```
+
+```text
+  kind  | total
+--------+-------
+ login  |   1.6
+ logout |
+ signup |  0.85
+        |  2.45
+(4 rows)
+```
+
+- The subtotal row has a NULL `kind`; real data can have a NULL `kind` group too, so the two are told apart by position and query semantics.
+- The subtotal `total` is 2.45, matching the whole-table `sum(score)`.
+- `ORDER BY kind NULLS LAST` puts the subtotal row last; always state it explicitly when order matters.
+
+## Quantiles and most frequent values
+
+`approx_quantile` and `approx_top_k` produce an approximate quantile and most frequent values:
+
+```sql
+SELECT approx_quantile(score, 0.5) AS median, approx_top_k(kind, 2) AS top FROM analytics.public.events;
+```
+
+```text
+ median |      top
+--------+----------------
+   0.85 | {login,logout}
+(1 row)
+```
+
+- `approx_quantile(score, 0.5)` is 0.85; an approximate algorithm may return a neighbouring actual value rather than the exact median.
+- `approx_top_k(kind, 2)` returns the two most frequent values; ties have no guaranteed order, so sort or assert as a set.
+- Use exact functions such as `quantile_cont` or `median` when an exact quantile is required, and check their cost on the function pages.
+
+## Mode, first and last
+
+`mode` returns the most frequent value, while `first` and `last` return the first and last value in an order:
+
+```sql
+SELECT mode(kind) AS most_common, first(id ORDER BY id) AS first_id, last(id ORDER BY id) AS last_id FROM analytics.public.events;
+```
+
+```text
+ most_common | first_id | last_id
+-------------+----------+---------
+ login       |        1 |       4
+(1 row)
+```
+
+- `mode(kind)` is `login` because it appears twice; when values tie, which one wins is not guaranteed.
+- `first(id ORDER BY id)` and `last(id ORDER BY id)` both take the order argument, which makes the result deterministic.
+- `first` and `last` do not ignore NULL; see the function pages for how they treat NULL.
+
+## Aggregate function catalogue
+
+Aggregates fall into counting and boolean, statistics and quantiles, arg functions, ordered collection and approximate aggregation. For every function and signature see [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/).
+
+| Purpose | Example functions | Notes |
+| --- | --- | --- |
+| Counting and boolean | `count`, `count_if`, `bool_and`, `bool_or` | Row counts, conditional counts and boolean group tests |
+| Sums and averages | `sum`, `avg`, `favg`, `fsum` | Numeric rollups; float and decimal return types differ |
+| Extremes and arg | `min`, `max`, `arg_max`, `arg_min` | Extremes, and another column's value at the extreme row |
+| Statistics and distribution | `stddev_samp`, `variance`, `corr`, `covar_pop` | Standard deviation, variance, correlation and covariance |
+| Quantiles and ranking | `approx_quantile`, `quantile_cont`, `mode` | Quantiles, median and mode |
+| Collection and concatenation | `array_agg`, `string_agg`, `list` | Collect group values into lists or strings |
+| Approximate aggregation | `approx_count_distinct`, `approx_top_k` | Approximate distinct counts and frequent values |
+
+- For the full list and signatures see [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/).
+- Approximate aggregates (approximate distinct counts, quantiles, top-k) trade precision for cost.
+- `arg_max`, `arg_min` and `_null` variants differ on NULL handling and ties; check the function pages.
+- Ordered-set aggregates (quantiles, median, mode and similar) take arguments in per-function order.
+
+## Window call forms
+
+- Window functions use `OVER` clauses and preserve rows while adding computed values.
+- Windows consist of `PARTITION BY`, `ORDER BY` and frame clauses; omitting partitions treats the whole table as one window.
+- Without `ORDER BY` window order is undefined; add `ORDER BY` inside windows and outside for deterministic results.
+- Ranking functions differ on ties: rank skips, dense_rank does not skip and row_number is unique per row.
+- `lag` and `lead` take offset rows; out-of-range rows return defaults or NULL.
+- `first_value`, `last_value` and `nth_value` depend on window frames; under default frames last_value may not return the partition's last row.
+
+## Ranking measured
+
+`rank`, `dense_rank` and `row_number` treat the tied 20s differently:
+
+```sql
+SELECT v, rank() OVER (ORDER BY v) AS rk, dense_rank() OVER (ORDER BY v) AS dr, row_number() OVER (ORDER BY v) AS rn FROM (VALUES (10), (20), (20), (30)) AS t(v) ORDER BY v;
+```
+
+```text
+ v  | rk | dr | rn
+----+----+----+----
+ 10 |  1 |  1 |  1
+ 20 |  2 |  2 |  2
+ 20 |  2 |  2 |  3
+ 30 |  4 |  3 |  4
+(4 rows)
+```
+
+- Both 20 rows tie at rank 2; the next row jumps to 4 while dense_rank stays at 2 and the next row is 3.
+- row_number distinguishes tied rows by row sequence; order by a business key to make it stable.
+- Outer `ORDER BY v` fixes output order; rows with equal values still depend on input order unless a unique column is added.
+
+## Distribution measured
+
+`cume_dist`, `percent_rank` and `ntile` describe each row's relative position in the window:
+
+```sql
+SELECT v, cume_dist() OVER (ORDER BY v) AS cd, percent_rank() OVER (ORDER BY v) AS pr, ntile(2) OVER (ORDER BY v) AS bucket FROM (VALUES (10), (20), (20), (30)) AS t(v) ORDER BY v;
+```
+
+```text
+ v  |  cd  |         pr         | bucket
+----+------+--------------------+--------
+ 10 | 0.25 |                  0 |      1
+ 20 | 0.75 | 0.3333333333333333 |      1
+ 20 | 0.75 | 0.3333333333333333 |      2
+ 30 |    1 |                  1 |      2
+(4 rows)
+```
+
+- `cume_dist` is 0.75 for both tied 20 rows: the share of rows less than or equal to the current value is 3/4.
+- `percent_rank` is identical for tied values and equals `(rank - 1) / (rows - 1)`; ties do not consume extra ranks.
+- `ntile(2)` splits 4 rows evenly into 2 buckets; tied values land in different buckets by window order, so fix the order first.
+- Decimal places follow psql display and numeric types; never truncate manually.
+
+## Offset retrieval measured
+
+`lag` and `lead` fetch preceding and following rows; the third argument of `lag` is the replacement for out-of-range rows:
+
+```sql
+SELECT v, lag(v) OVER (ORDER BY v) AS prev, lead(v) OVER (ORDER BY v) AS nxt, lag(v, 2, 0) OVER (ORDER BY v) AS prev2 FROM (VALUES (10), (20), (30)) AS t(v) ORDER BY v;
+```
+
+```text
+ v  | prev | nxt | prev2
+----+------+-----+-------
+ 10 |      |  20 |     0
+ 20 |   10 |  30 |     0
+ 30 |   20 |     |    10
+(3 rows)
+```
+
+- `lag` and `lead` default to the previous and next rows and return NULL out of range.
+- `lag(v, 2, 0)` looks two rows back and substitutes 0 for NULL outside the window; the offset can be any non-negative integer expression.
+- Offset functions can carry `PARTITION BY` and fetch rows inside a partition; the partition boundary is out of range too.
+
+## Partitioning and ordering
+
+`PARTITION BY` cuts the window into disjoint partitions that rank and order independently:
+
+```sql
+SELECT kind, label, row_number() OVER (PARTITION BY kind ORDER BY score DESC NULLS LAST, label) AS rn FROM analytics.public.events ORDER BY kind, rn;
+```
+
+```text
+  kind  | label  | rn
+--------+--------+----
+ login  | login1 |  1
+ login  | login2 |  2
+ logout | logout |  1
+ signup | signup |  1
+(4 rows)
+```
+
+- `row_number` restarts at 1 in every `kind` partition; the two `login` rows order as `login1`, then `login2` under `score DESC NULLS LAST`.
+- The `logout` `score` is NULL; `NULLS LAST` puts it at the end of the partition. Without it, NULL position depends on implementation and data.
+- The partition key differs from the order key: `kind` sets the window scope while `score` sets the order inside it; add a unique column (here `label`) for ties.
+
+## Running totals and shares
+
+Without an explicit frame, a window with `ORDER BY` defaults to `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, meaning "running up to the current order value":
+
+```sql
+SELECT id, kind, score, sum(score) OVER (ORDER BY id) AS running FROM analytics.public.events ORDER BY id;
+```
+
+```text
+ id |  kind  | score | running
+----+--------+-------+---------
+  1 | login  |   0.9 |     0.9
+  2 | logout |       |     0.9
+  3 | login  |   0.7 |     1.6
+  4 | signup |  0.85 |    2.45
+(4 rows)
+```
+
+- Ordered by `id`, `sum(score) OVER (ORDER BY id)` accumulates row by row; a NULL row contributes no value and the running total stays unchanged.
+- On the same row, `count(*) OVER (PARTITION BY kind)` gives the partition row count.
+- For each row's share, divide its value by the partition total:
+
+```sql
+SELECT id, kind, score, count(*) OVER (PARTITION BY kind) AS kind_rows, round(score / sum(score) OVER (PARTITION BY kind), 4) AS share FROM analytics.public.events ORDER BY id;
+```
+
+```text
+ id |  kind  | score | kind_rows | share
+----+--------+-------+-----------+--------
+  1 | login  |   0.9 |         2 | 0.5625
+  2 | logout |       |         1 |
+  3 | login  |   0.7 |         2 | 0.4375
+  4 | signup |  0.85 |         1 |      1
+(4 rows)
+```
+
+- `round(..., 4)` fixes the ratio to 4 decimals so floating-point tails do not vary with versions or evaluation paths.
+- The `logout` `score` is NULL, so its share is NULL too; decide how NULL should affect the denominator before comparing.
+- The difference between a partition running total and a whole-table one is only the window scope:
+
+```sql
+SELECT id, kind, score, sum(score) OVER (PARTITION BY kind ORDER BY id) AS running FROM analytics.public.events ORDER BY kind, id;
+```
+
+```text
+ id |  kind  | score | running
+----+--------+-------+---------
+  1 | login  |   0.9 |     0.9
+  3 | login  |   0.7 |     1.6
+  2 | logout |       |
+  4 | signup |  0.85 |    0.85
+(4 rows)
+```
+
+- `PARTITION BY kind` restarts accumulation at each partition's first row; the two `login` rows accumulate to 1.6.
+- The whole-table cumulative order by `id` yields 0.9, 0.9, 1.6 and 2.45.
+- The two window functions differ in both partition and order; the difference comes from scope, not from the function itself.
+
+## Window frames
+
+Frame clauses set each row's window extent; `ROWS` offsets physical rows while `RANGE` offsets ordered values:
+
+```sql
+SELECT v, sum(v) OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rows_sum, sum(v) OVER (ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS range_sum FROM (VALUES (1), (2), (2), (3)) AS t(v) ORDER BY v;
+```
+
+```text
+ v | rows_sum | range_sum
+---+----------+-----------
+ 1 |        1 |         1
+ 2 |        3 |         5
+ 2 |        5 |         5
+ 3 |        8 |         8
+(4 rows)
+```
+
+- The order value 2 appears twice: `ROWS` accumulates up to the current physical row, giving 5 on the second row; `RANGE` includes tied values in the same frame and gives 5 on both.
+- The default frame is exactly `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`; write `ROWS` explicitly for row-by-row accumulation.
+- Frames apply within a partition and affect only framed window functions.
+
+## Offset functions and frames
+
+With `ORDER BY`, the default frame for `lag` and `lead` behaves like a running frame and follows the ordering:
+
+```sql
+SELECT id, kind, lag(score) OVER (PARTITION BY kind ORDER BY id) AS prev_score, coalesce(lag(score) OVER (PARTITION BY kind ORDER BY id), 0) AS prev_or_zero, score - lag(score) OVER (PARTITION BY kind ORDER BY id) AS delta FROM analytics.public.events ORDER BY kind, id;
+```
+
+```text
+ id |  kind  | prev_score | prev_or_zero |        delta
+----+--------+------------+--------------+----------------------
+  1 | login  |            |            0 |
+  3 | login  |        0.9 |          0.9 | -0.20000000000000007
+  2 | logout |            |            0 |
+  4 | signup |            |            0 |
+(4 rows)
+```
+
+- `coalesce(lag(...), 0)` fills each partition's first row with 0; `delta` is still NULL on that row.
+- For the two `login` rows, `delta` is -0.20000000000000007; floating-point subtraction leaves a tail, so never compare it for exact equality with decimals.
+- Offset values at a partition boundary are NULL and never cross partitions.
+
+## First and last values
+
+`first_value` and `last_value` depend on the frame: under the default frame `last_value` grows with the current row:
+
+```sql
+SELECT id, kind, first_value(label) OVER (PARTITION BY kind ORDER BY id) AS first_label, last_value(label) OVER (PARTITION BY kind ORDER BY id) AS last_default, last_value(label) OVER (PARTITION BY kind ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_unbounded FROM analytics.public.events ORDER BY kind, id;
+```
+
+```text
+ id |  kind  | first_label | last_default | last_unbounded
+----+--------+-------------+--------------+----------------
+  1 | login  | login1      | login1       | login2
+  3 | login  | login1      | login2       | login2
+  2 | logout | logout      | logout       | logout
+  4 | signup | signup      | signup       | signup
+(4 rows)
+```
+
+- `last_default` is `login1` then `login2` across the two `login` rows because the default frame ends at the current row.
+- Written as `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`, `last_unbounded` is `login2` on both rows.
+- `nth_value` is constrained by the frame the same way; fetching the nth row of a whole partition also needs an unbounded frame.
+
+## Moving windows
+
+Use `ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING` to compute a moving average:
+
+```sql
+SELECT id, score, avg(score) OVER () AS avg_all, avg(score) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS avg3 FROM analytics.public.events ORDER BY id;
+```
+
+```text
+ id | score |      avg_all       |        avg3
+----+-------+--------------------+--------------------
+  1 |   0.9 | 0.8166666666666668 |                0.9
+  2 |       | 0.8166666666666668 |                0.8
+  3 |   0.7 | 0.8166666666666668 | 0.7749999999999999
+  4 |  0.85 | 0.8166666666666668 | 0.7749999999999999
+(4 rows)
+```
+
+- `avg_all` is the whole-column average while `avg3` averages the previous, current and next row; NULL rows do not enter the denominator.
+- Boundary rows have only one neighbour and the frame shrinks on its own: the first row's `avg3` uses the current and next rows.
+- The moving window has a fixed row count and deterministic order from the outer `ORDER BY`.
+
+## Bucketing
+
+`ntile(n)` distributes a partition across n buckets as evenly as possible:
+
+```sql
+SELECT id, kind, ntile(2) OVER (ORDER BY id) AS bucket FROM analytics.public.events ORDER BY id;
+```
+
+```text
+ id |  kind  | bucket
+----+--------+--------
+  1 | login  |      1
+  2 | logout |      1
+  3 | login  |      2
+  4 | signup |      2
+(4 rows)
+```
+
+- 4 rows split into 2 buckets: the first two rows are bucket 1 and the last two are bucket 2; when not divisible, earlier buckets take the extra row.
+- Without `PARTITION BY` the whole table is one window; fix the order first or bucket membership follows input order.
+
+## NULL ordering position
+
+When the order key contains NULL, write `NULLS LAST` or `NULLS FIRST` explicitly:
+
+```sql
+SELECT label, score, row_number() OVER (ORDER BY score DESC NULLS LAST, label) AS rn FROM analytics.public.events ORDER BY rn;
+```
+
+```text
+ label  | score | rn
+--------+-------+----
+ login1 |   0.9 |  1
+ signup |  0.85 |  2
+ login2 |   0.7 |  3
+ logout |       |  4
+(4 rows)
+```
+
+- `score DESC NULLS LAST` puts the `logout` NULL last and sorts the other three rows from highest to lowest score.
+- When order keys tie, fall back to `label` so `row_number` results are unique.
+- Without a `NULLS` clause the NULL position follows the sort direction; state it explicitly when stability across versions matters.
+
+## Combining grouping and windows
+
+Aggregates and windows can appear in one query: `GROUP BY` first yields per-group row counts, then a window accumulates group results:
+
+```sql
+SELECT kind, count(*) AS n, sum(count(*)) OVER (ORDER BY kind) AS running FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | n | running
+--------+---+---------
+ login  | 2 |       2
+ logout | 1 |       3
+ signup | 1 |       4
+(3 rows)
+```
+
+- Window functions see the output of `GROUP BY`, so `count(*)` is each group's row count and `sum(count(*))` accumulates group row counts ordered by `kind`.
+- The window's `ORDER BY` sets accumulation order while the statement's `ORDER BY` only sets result row order.
+- A window function cannot be wrapped in another aggregate in the same `SELECT`; use a subquery or CTE for two levels.
+
+## First row per group
+
+"Take the highest-scoring row per group" uses a subquery with `row_number`:
+
+```sql
+SELECT kind, label, score FROM (SELECT kind, label, score, row_number() OVER (PARTITION BY kind ORDER BY score DESC NULLS LAST, label) AS rn FROM analytics.public.events) AS ranked WHERE rn = 1 ORDER BY kind;
+```
+
+```text
+  kind  | label  | score
+--------+--------+-------
+ login  | login1 |   0.9
+ logout | logout |
+ signup | signup |  0.85
+(3 rows)
+```
+
+- The inner query partitions by `kind` and ranks by `score DESC NULLS LAST`; the outer filter keeps `rn = 1`.
+- `logout` has only a NULL row and is selected too; add `WHERE score IS NOT NULL` in the outer query when a group needs a real score.
+- Unlike grouped `arg_max`, this keeps the whole row while `arg_max` returns a single column's value.
+
+## Running total and share scenarios
+
+A small `weekly` table demonstrates weekly running totals and per-group shares:
+
+```sql
+DROP TABLE IF EXISTS analytics.public.weekly;
+CREATE TABLE analytics.public.weekly (week VARCHAR, kind VARCHAR, n BIGINT);
+INSERT INTO analytics.public.weekly VALUES ('w1', 'login', 2), ('w1', 'logout', 1), ('w2', 'login', 3), ('w2', 'logout', 1), ('w3', 'login', 1);
+```
+
+```text
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `weekly` has three columns, `week`, `kind` and `n`, and 5 rows; `n` is the count for that kind in that week.
+- The aggregates and windows run on this table; the block at the end of the example drops it.
+
+Accumulate within each `kind` partition and across groups by `week`:
+
+```sql
+SELECT week, kind, n, sum(n) OVER (PARTITION BY kind ORDER BY week) AS kind_running, sum(n) OVER (ORDER BY week RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS total_running FROM analytics.public.weekly ORDER BY week, kind;
+```
+
+```text
+ week |  kind  | n | kind_running | total_running
+------+--------+---+--------------+---------------
+ w1   | login  | 2 |            2 |             3
+ w1   | logout | 1 |            1 |             3
+ w2   | login  | 3 |            5 |             7
+ w2   | logout | 1 |            2 |             7
+ w3   | login  | 1 |            6 |             8
+(5 rows)
+```
+
+- `kind_running` accumulates inside one `kind` only; `total_running` accumulates over the `week` `RANGE` frame, so the week's `login` and `logout` rows share running values 3 and 7.
+- The two window functions on one row each have their own partition and frame and do not affect each other.
+- Outer `ORDER BY week, kind` fixes the output order.
+
+For share calculations use one window for the whole-table total and another for the group total:
+
+```sql
+SELECT week, kind, n, round(n * 100.0 / sum(n) OVER (), 1) AS pct, round(n * 100.0 / sum(n) OVER (PARTITION BY kind), 1) AS kind_pct FROM analytics.public.weekly ORDER BY week, kind;
+```
+
+```text
+ week |  kind  | n | pct  | kind_pct
+------+--------+---+------+----------
+ w1   | login  | 2 |   25 |     33.3
+ w1   | logout | 1 | 12.5 |       50
+ w2   | login  | 3 | 37.5 |       50
+ w2   | logout | 1 | 12.5 |       50
+ w3   | login  | 1 | 12.5 |     16.7
+(5 rows)
+```
+
+- `pct` is this row's share of all 8 counts while `kind_pct` is the share within that `kind`.
+- Multiply by `100.0` to turn the value into a decimal before `round(..., 1)`; this avoids integer division truncation.
+- To sort by a share, compute it first and then `ORDER BY` it instead of relying on window output order.
+
+Drop the temporary table:
+
+```sql
+DROP TABLE analytics.public.weekly;
+```
+
+```text
+DROP TABLE
+```
+
+- `DROP TABLE` returns the command tag `DROP TABLE`; the table is dropped at the end of the example and the create block's `DROP TABLE IF EXISTS` covers reruns.
+
+## Nulls and ties
+
+- Aggregates ignore NULL; count null share with `count(*) - count(column)` or conditional aggregation.
+- NULL ordering in windows follows per-function rules; specify `NULLS FIRST` or `NULLS LAST` when supported.
+- When mixing ranking with row_number add a unique tiebreaker.
+- Grouping keys containing NULL form their own group and never merge with other groups.
+- `FILTER` filters aggregate input only and never removes groups.
+
+## Common errors
+
+Error examples use `-- ERROR:` plus the SQLSTATE, and the output block keeps only the SQLSTATE:
+
+## Non-grouped column outside an aggregate
+
+The SELECT list contains a column missing from `GROUP BY`, so binding fails with `42804`:
+
+```sql
+-- ERROR: 42804
+SELECT kind, label, count(*) FROM analytics.public.events GROUP BY kind;
+```
+
+```text
+ERROR:  42804
+```
+
+- Handling: add `label` to `GROUP BY`, or replace it with an aggregate such as `any_value(label)` or `arg_max(label, score)`.
+- `any_value` returns an arbitrary value from the group, which is not deterministic; decide which aggregate to use before writing a fixed assertion.
+
+## Aggregate argument type mismatch
+
+`sum` does not accept strings: `sum(label)` fails with `42883` and lists candidate overloads:
+
+```sql
+-- ERROR: 42883
+SELECT sum(label) FROM analytics.public.events;
+```
+
+```text
+ERROR:  42883
+```
+
+- Handling: cast first, `sum(CAST(label AS BIGINT))`, or confirm which column is actually meant to be summed.
+- The candidate function list in the message is the entry point for overload problems; check argument types first.
+
+## Unknown function name
+
+A misspelled function name or a name from another database idiom fails with `42883`:
+
+```sql
+-- ERROR: 42883
+SELECT nvl(score, 0) FROM analytics.public.events;
+```
+
+```text
+ERROR:  42883
+```
+
+- `nvl` is not a name in this function library; the equivalent function is `COALESCE` or `coalesce`.
+- The message suggests the nearest function name (here `ntile`); check the [function index](/en/sql-language/functions-and-operators/function-index/) first.
+
+## Window function argument mismatch
+
+`rank` takes no arguments, so `rank(1) OVER ()` fails with `42883`:
+
+```sql
+-- ERROR: 42883
+SELECT rank(1) OVER () FROM analytics.public.events;
+```
+
+```text
+ERROR:  42883
+```
+
+- `rank`, `dense_rank` and `row_number` take no arguments; the ranking function with an argument is `ntile(n)`.
+- When a window function name overlaps a regular function name, overloads are resolved by argument count and type; the candidate signatures in the error message are the reference.
+
+## Checklist
+
+- Aggregate grouping keys, filters and NULL handling confirmed.
+- Non-grouped columns covered by aggregates.
+- Window functions define partitions, ordering and required frames.
+- Outer queries specify deterministic ordering.
+- Ranking ties and row_number tiebreakers checked.
+- Random or input-order-dependent results excluded from fixed assertions.
+- Function argument and return types confirmed.
+- Stop local instances and clean temporary directories after examples.
+
+## Related
+
+- [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/)
+- [Aggregate functions](/en/sql-language/functions-and-operators/aggregation/)
+- [Window functions](/en/sql-language/functions-and-operators/window/)
+- [Using functions](/en/tutorial/using-functions/)
+- [Function guides](/en/sql-language/function-guides/)

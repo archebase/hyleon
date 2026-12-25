@@ -1,0 +1,391 @@
+---
+title: PURGE
+description: 物理清理被 DROP 的对象，删除元数据存储行与数据集数据。
+sidebar:
+  order: 120
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`PURGE` 是唯一做物理清理的语句，也是唯一没有逆操作的动作。它只接受 `dropped` 对象，删除元数据存储行、子树行和位置下的数据集数据。语句返回 `ok` 结果集，不返回数据行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+<Diagram
+src="/diagrams/purge.svg"
+darkSrc="/diagrams/purge-dark.svg"
+alt="PURGE syntax diagram"
+/>
+
+## 语法
+
+```text
+purge = "PURGE" , ( "DATABASE" , [ "IF" , "EXISTS" ] , identifier
+                  | "SCHEMA" , [ "IF" , "EXISTS" ] , qualified_name_1_2
+                  | "TABLE" , [ "IF" , "EXISTS" ] , qualified_name_1_3 ) ;
+```
+
+- `PURGE DATABASE [IF EXISTS] <name>`：清理整个数据库及其子树。
+- `PURGE SCHEMA [IF EXISTS] <schema 或 catalog.schema>`：清理 schema 及其表。
+- `PURGE TABLE [IF EXISTS] <table 或 schema.table 或 catalog.schema.table>`：清理单张表。
+
+## 参数
+
+| 参数 | 取值 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `IF EXISTS` | 无 | 对象不存在时返回命令标签，不报错。 | — |
+| `<name>` | identifier；`DATABASE` 1 段，`SCHEMA` 1–2 段，`TABLE` 1–3 段 | 要清理的对象，必须是 `dropped`。 | 对象仍是 `live` 或不存在时报 `42P01`；名字段数超出时报 `42601`。 |
+
+## 描述
+
+`PURGE` 是 `DROP` 之后的第二步，执行后对象不可见、不能再 `RESTORE`：
+
+- 只处理 `dropped` 对象。先 `DROP`，再 `PURGE`；对象仍是 `live` 时拒绝并返回 `42P01`。
+- 删除范围包括元数据存储行、子树行和位置下的数据集数据。
+- 可重入：执行前先写 `purge_started_at`，中途失败对象仍是 `dropped`，重复执行从断点继续。
+- 部分 `PURGE` 的对象不能 `RESTORE`（`55000`）。
+- 别的元数据存储行（`live` 或 `dropped`，可以在任何 catalog）仍指向这个位置下的数据集时，`PURGE` 拒绝执行，避免删掉别的对象还在读的数据。
+- 只读注册不拥有位置，`PURGE` 只结束它的注册行，不删不属于它的数据。
+
+`PURGE LOCATION` 是旧拼写：位置不是对象，语句返回 `42601`，提示改用 `DROP DATABASE` 与 `PURGE DATABASE`。`PURGE` 是生命周期 DDL，必须在自动提交模式下执行，显式事务里执行返回 `0A000`。
+
+## 常见场景
+
+### 1. 清理被删除的数据库
+
+数据库 `DROP` 后数据还在；先删再物理清理，最后核对 `pg_database` 行已消失：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_purged;
+PURGE DATABASE IF EXISTS analytics_purged;
+CREATE DATABASE analytics_purged LOCATION '/tmp/hyleon-example/db-purged';
+DROP DATABASE analytics_purged;
+PURGE DATABASE analytics_purged;
+SELECT count(*) AS remaining FROM pg_catalog.pg_database WHERE datname = 'analytics_purged';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+```
+
+### 2. 清理一个 schema
+
+schema 的清理范围是它和它的表；先建 `staging` 与表，再删除并清理，最后核对 `pg_relations` 只剩 database 与 public schema：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+DROP SCHEMA IF EXISTS analytics.staging;
+PURGE SCHEMA IF EXISTS analytics.staging;
+CREATE SCHEMA analytics.staging;
+CREATE TABLE analytics.staging.events (id BIGINT);
+DROP SCHEMA analytics.staging;
+PURGE SCHEMA analytics.staging;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ database    |             | analytics   | live
+ schema      | public      | public      | live
+(2 rows)
+```
+
+### 3. 清理单张表
+
+表级清理只删这一张表和它的数据集：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT);
+DROP TABLE public.events;
+PURGE TABLE public.events;
+SELECT count(*) AS remaining FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+```
+
+### 4. 用 IF EXISTS 幂等清理
+
+`IF EXISTS` 对不存在的名字返回 `ok`；不加时返回 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+PURGE DATABASE IF EXISTS analytics_retired;
+```
+
+```text
+ ok
+----
+(0 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+PURGE DATABASE analytics_retired;
+```
+
+```text
+ERROR:  42P01
+```
+
+### 5. 对象还是 live 时拒绝清理
+
+对象仍在 `live` 状态时 `PURGE` 返回 `42P01`，先 `DROP` 再清理：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+PURGE DATABASE analytics;
+```
+
+```text
+ERROR:  42P01
+```
+
+正确的顺序是先 tombstone，再物理清理：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+### 6. 表移到别的数据库后清理原数据库
+
+表可以从一个数据库移到另一个数据库，数据集留在原位置。清理原数据库会删除该位置下的数据集，包括仍被其他数据库的行指向的数据集；清理顺序要先把移走的表处理掉：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+DROP DATABASE IF EXISTS analytics_archive;
+PURGE DATABASE IF EXISTS analytics_archive;
+CREATE DATABASE analytics_archive LOCATION '/tmp/hyleon-example/db-archive';
+CREATE TABLE analytics_archive.public.events_archive (id BIGINT);
+INSERT INTO analytics_archive.public.events_archive VALUES (1);
+ALTER TABLE analytics_archive.public.events_archive SET SCHEMA analytics.public;
+DROP TABLE analytics.public.events_archive;
+PURGE TABLE analytics.public.events_archive;
+DROP DATABASE analytics_archive;
+PURGE DATABASE analytics_archive;
+SELECT count(*) AS remaining FROM pg_catalog.pg_database WHERE datname = 'analytics_archive';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+```
+
+### 7. PURGE LOCATION 是旧拼写
+
+位置不是对象；写 `PURGE LOCATION` 返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+PURGE LOCATION '/tmp/hyleon-example/db-loc';
+```
+
+```text
+ERROR:  42601
+```
+
+应改用数据库级的 tombstone 与清理。
+
+### 8. 显式事务里不能清理
+
+`PURGE` 是生命周期 DDL；在显式事务里执行返回 `0A000`，回滚后对象仍保持 dropped：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_tx;
+PURGE DATABASE IF EXISTS analytics_tx;
+CREATE DATABASE analytics_tx LOCATION '/tmp/hyleon-example/db-tx';
+DROP DATABASE analytics_tx;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+在显式事务里执行清理：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+PURGE DATABASE analytics_tx;
+```
+
+```text
+BEGIN
+ERROR:  0A000
+```
+
+```sql
+ROLLBACK;
+```
+
+```text
+ROLLBACK
+```
+
+
+### 9. 完整清理顺序
+
+1. 确认不再需要数据，备份或导出。
+2. 先 `DROP DATABASE` / `DROP SCHEMA` / `DROP TABLE`，让对象进入 `dropped`。
+3. 用 `pg_relations` 核对 `state`（`pg_database` 只列 `live` 的库）。
+4. 执行 `PURGE` 物理清理；需要幂等时加 `IF EXISTS`。
+5. 清理后核对 `pg_relations`，库再复查 `pg_database`。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 42P01 | 对象仍是 `live`，或名字不存在且未写 `IF EXISTS`。 | 先 `DROP` 再 `PURGE`；脚本加 `IF EXISTS`。 |
+| 42601 | `PURGE LOCATION` 旧拼写，或名字段数超出。 | 用 `DROP DATABASE` + `PURGE DATABASE`。 |
+| 0A000 | 在显式事务里执行生命周期 DDL。 | 放到事务外执行。 |
+| 55000（后续 `RESTORE` 时） | 对象被部分 `PURGE`。 | 不能恢复；按清理结果处理。 |
+| 清理后别的 database 里的表打不开 | 那张表的数据集在原数据库的位置下，已随原数据库一起删除。 | 清理原数据库前先 `DROP` / `PURGE` 这些表。 |
+| `PURGE ... IF EXISTS` 对不存在名字 | 幂等抑制错误。 | 返回 `ok` 结果集，不报错。 |
+| 空实例清理后 `pg_database` 仍显示其它库 | 正常现象。 | 用过滤查询核对目标库是否消失。 |
+
+## 相关
+
+- [DROP DATABASE](/sql-language/ddl/drop-database/)
+- [RESTORE](/sql-language/ddl/restore/)
+- [CREATE DATABASE](/sql-language/ddl/create-database/)

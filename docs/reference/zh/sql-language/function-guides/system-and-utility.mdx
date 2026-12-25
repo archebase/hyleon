@@ -1,0 +1,987 @@
+---
+title: 系统、序列与辅助函数
+description: 用系统会话、序列、UUID、压缩与辅助函数查询会话信息、检查对象与权限、生成标量并完成断言与分支，含实测输出与组合用法。
+sidebar:
+  order: 5
+---
+
+## 本页范围
+
+本页按任务组合讲解系统会话、序列、UUID、压缩与辅助函数：什么时候用、如何核对签名、如何得到确定输出，以及安全与性能注意点。逐个函数的完整签名与示例见[系统会话函数](/sql-language/functions-and-operators/system/)、[序列函数](/sql-language/functions-and-operators/sequence/)、[UUID 函数](/sql-language/functions-and-operators/uuid/)、[压缩函数](/sql-language/functions-and-operators/compression/)与[辅助函数](/sql-language/functions-and-operators/utility/)。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误输出用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE，同一块里多条语句按执行顺序连续记录，出错语句之后的语句继续执行。
+
+## 1. 选择函数
+
+| 任务 | 分类 | 注意 |
+| --- | --- | --- |
+| 查询当前 catalog 与 schema | 系统会话函数 | 值随连接与会话变化 |
+| 查询会话身份 | 系统会话函数 | 只读，不修改会话 |
+| 查看搜索路径与 schema 可见性 | 系统会话函数 | 随 `USE` 与 `search_path` 变化 |
+| 读取、设置会话参数 | 系统会话函数 | 未知名称报 `42704` |
+| 核对对象定义 | 系统会话函数 | 输出是 SQL 文本，随对象变化 |
+| 核对权限判断 | 系统会话函数 | 返回布尔值，参数缺失或类型不符报 `42804` |
+| 查看空间占用 | 系统会话函数 | 字节数随数据与维护变化 |
+| 查看实例与连接信息 | 系统会话函数 | 时间与地址随部署变化 |
+| 生成或推进序列 | 序列函数 | 序列不是事务性的 |
+| 生成 UUID | UUID 函数 | 随机或时间排序，输出不固定 |
+| 压缩与解压二进制 | 压缩函数 | BLOB 输入输出，注意 CPU |
+| 断言与分支 | 辅助函数 | 条件不满足时抛错 |
+| 调用 lambda | 辅助函数 | 参数类型需明确 |
+| 生成排序键或索引键 | 辅助函数 | 按列与排序规则生成 |
+
+- 先在对应分类页确认签名、参数顺序与返回类型，再组合调用。
+- 系统会话函数适合观测与校验；写入类操作仍需显式语句。
+- 随机输出不要写进固定结果断言；需要确定输出时先过滤或聚合，或断言版本号。
+- 示例在 `analytics` 库的 `public` schema 下执行。先重建本页使用的 `analytics.public.events` 三行数据，后面的块按顺序依赖这份数据：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4), (3, 'login', 0.7);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `DROP TABLE` 后再 `PURGE TABLE` 清掉同名 tombstone，重复执行准备块不会撞以 `42P07`。
+- `CREATE DATABASE ... IF NOT EXISTS` 与 `DROP TABLE IF EXISTS` / `PURGE TABLE IF EXISTS` 让准备块可以反复执行。
+- 本页所有块都从 `\set VERBOSITY sqlstate` 开始，错误只显示 SQLSTATE；需要看完整消息时去掉这一行。
+- 只跑某一节时先跑本准备块；每块之间会延续会话状态（当前 catalog、设置、序列值）。
+
+## 2. 会话与连接标识
+
+在 `analytics` 会话里，`current_catalog()` 与 `current_database()` 都返回当前 catalog，`current_schema()` 返回当前 schema；三个用户相关函数都返回会话账号：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT current_catalog() AS catalog, current_database() AS database, current_schema() AS schema;
+SELECT current_user AS usr, session_user AS sess, current_role AS role;
+```
+
+```text
+  catalog  | database  | schema
+-----------+-----------+--------
+ analytics | analytics | public
+(1 row)
+
+  usr  | sess  | role
+-------+-------+-------
+ hyleon | hyleon | hyleon
+(1 row)
+```
+
+`current_connection_id()` 与 `current_transaction_id()` 标识连接与事务；`current_query()` 返回当前语句的 SQL 文本：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT current_connection_id() > 0 AS has_conn_id, current_transaction_id() IS NOT NULL AS has_tx_id;
+SELECT current_query() AS q;
+```
+
+```text
+ has_conn_id | has_tx_id
+-------------+-----------
+ t           | t
+(1 row)
+
+              q
+-----------------------------
+ SELECT current_query() AS q
+(1 row)
+```
+
+- 会话身份函数只读，不修改会话；值随连接与会话变化，不要写进固定断言。
+- `current_database()` 与 `current_catalog()` 同义，都随 `USE` 改变；`current_schema()` 随 `search_path` 改变。
+- `current_query()` 返回的是正在执行的这条语句本身；日志里用它关联慢查询。
+- 需要固定 catalog 的请求显式写库名，不要依赖连接池继承的 `USE` 状态。
+
+## 3. 搜索路径与可见性
+
+`current_schemas(false)` 返回显式可见的 schema，`current_schemas(true)` 连同隐式 schema 一起返回；`in_search_path` 判断一对 `(catalog, schema)` 是否在搜索路径里：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT current_schemas(false) AS visible, current_schemas(true) AS with_implicit;
+SELECT current_setting('timezone') AS tz;
+```
+
+```text
+ visible  |           with_implicit
+----------+------------------------------------
+ {public} | {main,public,main,main,pg_catalog}
+(1 row)
+
+ tz
+-----
+ UTC
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT in_search_path('analytics', 'public') AS in_path;
+SELECT pg_table_is_visible('public.events') AS table_visible;
+SELECT pg_function_is_visible('pg_size_pretty') AS fn_visible;
+SHOW search_path;
+```
+
+```text
+SET
+ in_path
+---------
+ t
+(1 row)
+
+ table_visible
+---------------
+ t
+(1 row)
+
+ fn_visible
+------------
+ t
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+```
+
+- `USE analytics` 会把 `search_path` 切到 `analytics.public`，同时改变 `current_schema()` 与 `*_is_visible` 的结果。
+- `current_schemas(true)` 的结果包含隐式 schema，具体列表取决于当前会话；不要把它们写进业务逻辑。
+- `pg_table_is_visible` 与 `pg_function_is_visible` 判断名字在搜索路径中是否可见，结果随 `search_path` 变化。
+- `in_search_path('catalog', 'schema')` 要求两个参数，只传一个报 `42883`。
+
+## 4. 会话参数
+
+`current_setting` 读取会话参数；`SHOW` 打印当前值：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT current_setting('timezone') AS tz;
+```
+
+```text
+ tz
+-----
+ UTC
+(1 row)
+```
+
+未知名称报 `42704`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+```
+
+```text
+ERROR:  42704
+```
+
+`getvariable` 读取变量或配置项；未定义的变量返回 `NULL`，不报错。示例里 `timezone` 是会话参数，`getvariable` 对它也返回 `NULL`，取值要用 `current_setting`：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT getvariable('timezone') IS NULL AS timezone_is_null;
+SELECT getvariable('no_such_variable') IS NULL AS missing_is_null;
+```
+
+```text
+ timezone_is_null
+------------------
+ t
+(1 row)
+
+ missing_is_null
+-----------------
+ t
+(1 row)
+```
+
+`set_config` 设置参数并返回传入的值；示例把 `jit` 设为 `false` 后返回 `false`。未知参数报 `42704`，`RESET ALL` 恢复会话默认：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT set_config('jit', 'false', true) AS jit;
+SELECT current_setting('jit') AS jit_now;
+RESET ALL;
+SELECT current_setting('jit') AS jit_reset;
+-- ERROR: 42704
+SELECT set_config('no_such_setting', 'x', false);
+```
+
+```text
+  jit
+-------
+ false
+(1 row)
+
+ jit_now
+---------
+ off
+(1 row)
+
+RESET
+ jit_reset
+-----------
+ off
+(1 row)
+
+ERROR:  42704
+```
+
+- `current_setting` 不认的名字报 `42704`，`getvariable` 对同样名字返回 `NULL`；核对配置项是否存在用 `current_setting`。
+- `set_config` 的值写法要与参数类型一致；未知名称同样报 `42704`，不静默忽略。
+- 实测 `set_config('jit', 'false', true)` 会返回传入值，但 `current_setting('jit')` 仍是 `off`；核对设置是否生效要看 `current_setting`，不要只看返回值。
+- 跨会话生效要写配置文件，`SET` 与 `set_config` 只影响当前会话。
+- 部署级设置在会话内修改会被拒绝（`55P02`），需要改部署配置。
+
+## 5. 对象定义
+
+`pg_get_viewdef('视图', false)` 返回视图定义的 SQL 文本；输出里的标识符引用与限定名以实测为准：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.event_view;
+CREATE VIEW public.event_view AS SELECT id, kind FROM public.events WHERE score > 0.5;
+SELECT pg_get_viewdef('public.event_view'::REGCLASS, false) AS viewdef;
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+                                         viewdef
+------------------------------------------------------------------------------------------
+ CREATE VIEW public.event_view AS SELECT id, kind FROM public.events WHERE (score > 0.5);
+(1 row)
+```
+
+`pg_get_userbyid` 返回用户 id 对应的用户名；`pg_has_role` 判断当前角色是否拥有指定角色：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT pg_get_userbyid(10) AS userbyid;
+SELECT pg_has_role(current_user, 'hyleon') AS has_role;
+```
+
+```text
+ userbyid
+----------
+ hyleon
+(1 row)
+
+ has_role
+----------
+ t
+(1 row)
+```
+
+- `pg_get_viewdef` 需要 `REGCLASS` 参数并给出布尔参数；只传名字会报 `22P02`。
+- 定义文本用于核对或存档，不要把它当作跨版本的稳定输出；对象改名或改定义后要重新取。
+- 对象定义函数只读；要改定义用 `CREATE OR REPLACE VIEW` 或 `ALTER VIEW`，见 [CREATE VIEW](/sql-language/ddl/create-view/)。
+- `pg_get_userbyid` 只对有权限看到的用户有意义；核对返回的账号与部署的 `[auth]` 配置一致即可。
+
+## 6. 权限判断
+
+`has_table_privilege`、`has_any_column_privilege`、`has_database_privilege` 与 `has_schema_privilege` 返回布尔值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT has_table_privilege('public.events', 'SELECT') AS table_select;
+SELECT has_any_column_privilege('public.events', 'SELECT') AS any_column;
+SELECT has_database_privilege('analytics', 'CREATE') AS db_create;
+SELECT has_schema_privilege('analytics', 'public', 'USAGE') AS schema_usage;
+```
+
+```text
+SET
+ table_select
+--------------
+ t
+(1 row)
+
+ any_column
+------------
+ t
+(1 row)
+
+ db_create
+-----------
+ t
+(1 row)
+
+ schema_usage
+--------------
+ t
+(1 row)
+```
+
+- 权限判断对当前会话账号返回结果；Hyleon 服务端只配置一个账号，读权限与写权限按 catalog 的只读属性区分。
+- 只读 catalog（`hyleon_ro`）上的写入返回 `25006`，与权限判断无关；只读挂在部署配置里。
+- 权限函数返回布尔值；参数个数或类型不对报 `42804` 或 `42883`。
+- 权限结果只用于自检或诊断，不作为客户端鉴权依据。
+
+## 7. 空间与实例信息
+
+`pg_size_pretty` 把字节数格式化为可读大小；空间类函数返回字节数，值随数据与维护变化：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT pg_size_pretty(1048576) AS pretty_mib, pg_size_pretty(2048) AS pretty_kib;
+SELECT pg_size_pretty(-1) AS pretty_neg;
+SELECT pg_database_size(current_database()) > 0 AS db_has_size;
+SELECT pg_table_size('public.events') > 0 AS table_has_size;
+```
+
+```text
+SET
+ pretty_mib | pretty_kib
+------------+------------
+ 1.0 MiB    | 2.0 KiB
+(1 row)
+
+ pretty_neg
+------------
+ -1 byte
+(1 row)
+
+ db_has_size
+-------------
+ t
+(1 row)
+
+ table_has_size
+----------------
+ t
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT pg_relation_size('public.events') > 0 AS rel_has_size;
+SELECT pg_total_relation_size('public.events') >= pg_relation_size('public.events') AS total_ge_rel;
+SELECT pg_indexes_size('public.events') >= 0 AS idx_size_nonneg;
+```
+
+```text
+SET
+ rel_has_size
+--------------
+ t
+(1 row)
+
+ total_ge_rel
+--------------
+ t
+(1 row)
+
+ idx_size_nonneg
+-----------------
+ t
+(1 row)
+```
+
+`pg_postmaster_start_time` 与 `pg_conf_load_time` 返回服务启动与配置加载时间；`getdatabaseencoding` 与 `pg_encoding_to_char` 互查编码名称：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT pg_postmaster_start_time() IS NOT NULL AS started, pg_conf_load_time() IS NOT NULL AS loaded;
+SELECT getdatabaseencoding() AS encoding, pg_encoding_to_char(pg_char_to_encoding('UTF8')) AS roundtrip;
+SELECT get_block_size(current_database()) AS block_size;
+```
+
+```text
+ started | loaded
+---------+--------
+ t       | t
+(1 row)
+
+ encoding | roundtrip
+----------+-----------
+ UTF8     | UTF8
+(1 row)
+
+ block_size
+------------
+          0
+(1 row)
+```
+
+- 空间字节随数据、索引与维护变化；示例用 `> 0` 或大小比较断言，不写固定数值。
+- `pg_relation_size` 是当前版本的字节数，`pg_total_relation_size` 包含索引与元数据，`pg_indexes_size` 只统计索引；三个口径不要混用。
+- `get_block_size` 的返回值由存储实现决定，示例实例上是 0；不要依赖它做分页计算。
+- 时间与地址类函数随部署变化，示例只断言非空。
+
+## 8. 临时 schema 与网络信息
+
+`pg_my_temp_schema` 返回当前会话临时 schema 的 id（无临时对象时为 0）；`pg_is_other_temp_schema` 判断它是否属于其他会话：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT pg_my_temp_schema() AS temp_schema_id, pg_is_other_temp_schema(pg_my_temp_schema()) AS other;
+SELECT inet_server_addr() IS NULL AS server_addr_null, inet_server_port() IS NULL AS server_port_null;
+```
+
+```text
+ temp_schema_id | other
+----------------+-------
+              0 | f
+(1 row)
+
+ server_addr_null | server_port_null
+------------------+------------------
+ t                | t
+(1 row)
+```
+
+- 示例实例上没有临时对象，`pg_my_temp_schema()` 返回 0；实测创建临时表后它仍返回 0，核对临时 schema 归属时不要依赖它非零。
+- `inet_server_addr`、`inet_server_port`、`inet_client_addr`、`inet_client_port` 在本地连接上空值；示例用 `IS NULL` 断言，不写具体地址。
+- 临时对象只在会话内可见，断开即清；不要把它当业务数据。
+
+## 9. 睡眠函数
+
+`pg_sleep` 按秒、`sleep_ms` 按毫秒暂停并返回 `NULL`；示例传 0 不实际等待：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT pg_sleep(0) IS NULL AS slept, sleep_ms(0) IS NULL AS slept_ms;
+```
+
+```text
+ slept | slept_ms
+-------+----------
+ t     | t
+(1 row)
+```
+
+- 两个函数都返回 `NULL`，用于限速或串行化重试；不要在事务里长时间睡眠占住连接。
+- 服务端没有语句级超时参数；取消长语句由客户端发起，返回 `57014` 且连接仍可用。
+
+## 10. 序列函数
+
+`nextval` 推进序列并返回新值；`currval` 返回当前会话最近取到的值；`setval` 设置当前值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.seq_demo;
+CREATE SEQUENCE public.seq_demo;
+SELECT nextval('public.seq_demo') AS n1;
+SELECT nextval('public.seq_demo') AS n2;
+SELECT currval('public.seq_demo') AS current;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ n1
+----
+  1
+(1 row)
+
+ n2
+----
+  2
+(1 row)
+
+ current
+---------
+       2
+(1 row)
+```
+
+`setval` 默认把下一个值设为 `n + 1`；第三参数为 `false` 时下一个 `nextval` 直接返回该值。事务回滚不会退回序列值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT setval('public.seq_demo', 100);
+SELECT nextval('public.seq_demo') AS n3;
+BEGIN;
+SELECT nextval('public.seq_demo') AS in_tx;
+ROLLBACK;
+SELECT nextval('public.seq_demo') AS after_rollback;
+```
+
+```text
+SET
+ setval('public.seq_demo', 100)
+--------------------------------
+                            100
+(1 row)
+
+ n3
+-----
+ 101
+(1 row)
+
+BEGIN
+ in_tx
+-------
+   102
+(1 row)
+
+ROLLBACK
+ after_rollback
+----------------
+            103
+(1 row)
+```
+
+未取号就调用 `currval` 返回 `55000`；不存在的序列返回 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.seq_never;
+CREATE SEQUENCE public.seq_never;
+-- ERROR: 55000
+SELECT currval('public.seq_never');
+-- ERROR: 42P01
+SELECT currval('public.no_such_seq');
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ERROR:  55000
+ERROR:  42P01
+```
+
+`setval('...', 10, false)` 把下一个值设为 10，随后 `nextval` 直接返回 10：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT setval('public.seq_never', 10, false);
+SELECT nextval('public.seq_never') AS n4;
+```
+
+```text
+SET
+ setval('public.seq_never', 10, false)
+---------------------------------------
+                                    10
+(1 row)
+
+ n4
+----
+ 10
+(1 row)
+```
+
+- 序列是实例级对象；使用前先创建序列。
+- 序列取号不会因事务回滚而退回，可能产生空洞；并发写入下可保证唯一递增，但业务上仍需核对号段。
+- `currval` 只反映当前会话最近取到的值；其他会话推进序列不会改变本会话看到的值。
+
+## 11. UUID 函数
+
+`uuid_extract_version` 返回 UUID 的版本号；`uuidv4()` 生成随机 UUIDv4，`uuidv7()` 生成按时间排序的 UUIDv7：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT uuid_extract_version('019482e4-1441-7aad-8127-eec99573b0a0') AS v7, uuid_extract_version('00000000-0000-4000-8000-000000000000') AS v4;
+SELECT uuid_extract_version(uuidv7()) AS generated_v7;
+SELECT uuidv4() IS NOT NULL AS has_value, uuid_extract_version(uuidv4()) AS generated_v4;
+-- ERROR: 22P02
+SELECT uuid_extract_version('not-a-uuid');
+```
+
+```text
+ v7 | v4
+----+----
+  7 |  4
+(1 row)
+
+ generated_v7
+--------------
+            7
+(1 row)
+
+ has_value | generated_v4
+-----------+--------------
+ t         |            4
+(1 row)
+
+ERROR:  22P02
+```
+
+- `uuidv4()` 与 `uuidv7()` 每次调用生成新值，输出不固定；需要固定输出时只断言版本号或是否非空。
+- `uuid_extract_version` 对非法 UUID 返回 `22P02`。
+- 主键用 UUID 时索引仍建单列；随机写与顺序写按业务选择。
+
+## 12. 压缩函数
+
+`zstd_compress` 与 `zstd_decompress` 的输入输出都是 `BLOB`；对固定输入与级别压缩输出确定，解压往返得到原始字节：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT zstd_compress('abc'::BLOB, 1) AS compressed;
+SELECT zstd_decompress(zstd_compress('abc'::BLOB, 3)) AS roundtrip;
+SELECT typeof(zstd_compress('abc'::BLOB, 1)) AS compressed_type;
+-- ERROR: 22P02
+SELECT zstd_decompress('\x00'::BLOB);
+```
+
+```text
+         compressed
+----------------------------
+ \x28b52ffd2003190000616263
+(1 row)
+
+ roundtrip
+-----------
+ \x616263
+(1 row)
+
+ compressed_type
+-----------------
+ BLOB
+(1 row)
+
+ERROR:  22P02
+```
+
+- 二进制结果以十六进制转义显示；注意 `roundtrip` 是解压后的 `'abc'`，不是压缩字节。
+- 解压非压缩格式的字节返回 `22P02`。
+- 压缩会消耗 CPU 与内存，批量处理时控制并发与批大小；大对象按引用存，避免频繁解压与重写。
+
+## 13. 辅助函数
+
+`invoke` 调用 lambda；`switch` 按映射返回匹配值，找不到时返回默认值；`alias` 返回表达式在结果里的列名；`job_fingerprint` 对两个文本生成稳定指纹；`is_histogram_other_bin` 判断桶值：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT invoke(lambda x: x + 1, 1) AS invoked;
+SELECT switch('a', MAP {'a': 'x', 'b': 'y'}, 'z') AS matched;
+SELECT switch('c', MAP {'a': 'x', 'b': 'y'}, 'fallback') AS fallback;
+SELECT alias(42 + 1) AS aliased;
+SELECT job_fingerprint('events', 'daily') AS fingerprint;
+SELECT is_histogram_other_bin(1) AS other_bin;
+```
+
+```text
+ invoked
+---------
+       2
+(1 row)
+
+ matched
+---------
+ x
+(1 row)
+
+ fallback
+----------
+ fallback
+(1 row)
+
+ aliased
+---------
+ aliased
+(1 row)
+
+ fingerprint
+--------------
+ d75413d00765
+(1 row)
+
+ other_bin
+-----------
+ f
+(1 row)
+```
+
+`create_sort_key` 按排序规则生成可比较的键，`index_key` 对空结构体返回 `NULL`：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT create_sort_key(1, 'ASC NULLS LAST') AS sort_key;
+SELECT index_key(NULL::STRUCT, 'abc') AS null_key;
+```
+
+```text
+      sort_key
+--------------------
+ 108086391073669120
+(1 row)
+
+ null_key
+----------
+
+(1 row)
+```
+
+`index_key` 传普通结构体与排序字符串返回 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+SELECT index_key({'a': 1}, 'ASC') AS bad_key;
+```
+
+```text
+ERROR:  42804
+```
+
+`assert_true` 成功时返回一个 NULL 行：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT assert_true(1 = 1) AS ok;
+```
+
+```text
+ ok
+----
+
+(1 row)
+```
+
+条件不满足时 `assert_true` 与 `error('...')` 一样抛错，SQLSTATE 为 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT error('boom');
+-- ERROR: 22P02
+SELECT assert_true(false, 'check failed');
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+```
+
+| 函数 | 作用 | 注意 |
+| --- | --- | --- |
+| `assert_true` | 断言条件为真 | 失败抛 `22P02`，可带消息 |
+| `error` | 抛出带消息的错误 | 返回 `22P02`；用于受控失败路径 |
+| `invoke` | 调用 lambda | 参数类型明确 |
+| `switch` | 按映射返回匹配值 | 缺省值可选；等价于 CASE WHEN |
+| `alias` | 返回表达式名称 | 写了列别名时返回别名，否则返回表达式文本 |
+| `create_sort_key` | 生成可比较排序键 | 按给定排序规则，返回 `BIGINT` |
+| `index_key` | 为索引生成索引键 | 按列生成，返回 `BLOB` |
+| `job_fingerprint` | 生成稳定作业指纹 | 用于去重与幂等 |
+| `is_histogram_other_bin` | 判断直方图“其他”桶 | 返回布尔值 |
+
+- `assert_true` 与 `error` 会把失败显式暴露，不要在生产查询里用它们做业务分支。
+- `switch` 的参数与映射类型要匹配；不确定时用 CASE WHEN。
+- `alias(expr)` 在写了 `AS name` 时返回 `name`；不写别名时返回表达式文本。
+- `create_sort_key(1, 'ASC NULLS LAST')` 返回 `BIGINT` 的键；`index_key(NULL::STRUCT, 'abc')` 返回 `NULL`，传普通结构体与排序字符串返回 `42804`（均为实测）。
+- `job_fingerprint` 用于幂等去重，不替代业务唯一键。
+
+## 14. 错误分支（实测）
+
+下面这些调用都会失败；块里的 `-- ERROR:` 注释标出每条语句的预期 SQLSTATE，输出里的错误行一一对应：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT pg_size_pretty('x');
+-- ERROR: 42804
+SELECT obj_description(1);
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 42P01
+SELECT currval('public.no_such_seq');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42704
+ERROR:  42P01
+```
+
+- `pg_size_pretty` 只接受数值，传文本报 `22P02`。
+- `obj_description` 需要两个参数，只传一个报 `42804`。
+- `current_setting` 与 `set_config` 对未知参数名报 `42704`，不静默忽略。
+- 错误块里的多条语句按顺序执行，一条报错不影响后面的语句。
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| `42883` 函数不存在 | 函数名拼错、未收录或参数个数不对 | 查函数索引与签名；`in_search_path` 需要两个参数 |
+| `42704` 设置不存在 | `current_setting` 名称错误 | 查配置索引与会话参数 |
+| `42804` 类型不匹配 | 参数或 lambda 类型不符 | 显式转换或改写表达式 |
+| `22P02` 输入转换失败 | 参数值不合法 | 修正输入 |
+| `55000` 序列未取号 | 未 `nextval` 就调用 `currval` | 先取号，或改用 `setval` 设置当前值 |
+| `42P01` 序列不存在 | `currval`/`nextval` 的目标名不存在 | 核对序列名与 schema |
+| `57014` 语句被取消 | 客户端取消 | 缩小范围并分批重试 |
+| `25006` 只读实例 | 写入类调用落在只读目标 | 切到可写实例 |
+
+## 15. 输出确定性
+
+- 会话身份函数返回当前连接的值；同一连接内稳定，跨连接可能不同。
+- 序列函数随取号变化；固定输出示例不要直接断言当前值。
+- UUID 生成函数每次返回新值；只断言版本或格式。
+- 压缩输出对固定输入与级别确定，可写入输出块；`roundtrip` 是解压后的原始字节。
+- 空间字节与时间类函数随实例、数据与执行次数变化；示例用 `> 0`、`IS NOT NULL` 或大小比较断言。
+- `assert_true` 成功时返回一行空值；失败时抛 `22P02`。
+- 任何需要固定顺序的查询都写 `ORDER BY`。
+
+## 16. 系统函数速查
+
+| 函数 | 用途 | 注意 |
+| --- | --- | --- |
+| current_catalog | 当前 catalog | 随 USE 变化 |
+| current_database | 当前数据库 | 与 current_catalog 同义场景 |
+| current_schema | 当前 schema | 随 search_path 变化 |
+| current_schemas | 可见 schema 列表 | 按搜索顺序返回；`true` 含隐式 schema |
+| current_user | 当前会话用户 | 只读 |
+| session_user | 会话初始用户 | 只读 |
+| current_role | 当前角色 | 只读 |
+| current_connection_id | 当前连接标识 | 随连接变化 |
+| current_setting | 会话参数值 | 未知名称报 42704 |
+| getvariable | 读取变量或配置项 | 未定义返回 NULL |
+| set_config | 设置会话参数 | 返回传入值；核对生效看 `current_setting`；未知名称报 42704 |
+| in_search_path | schema 是否在搜索路径 | 两个参数：catalog 与 schema |
+| current_query | 当前 SQL 文本 | 随语句变化 |
+| current_query_id | 当前查询标识 | 用于日志关联 |
+| current_transaction_id | 当前事务标识 | 随事务变化 |
+| pg_table_is_visible | 表是否在搜索路径可见 | 随 search_path 变化 |
+| pg_get_viewdef | 视图定义文本 | 需 REGCLASS 与布尔参数 |
+| pg_get_userbyid | 用户 id 对应账号 | 只读 |
+| pg_has_role | 是否拥有角色 | 只读 |
+| has_table_privilege | 表权限判断 | 返回布尔值 |
+| has_any_column_privilege | 任意列权限判断 | 返回布尔值 |
+| has_database_privilege | 数据库权限判断 | 返回布尔值 |
+| has_schema_privilege | schema 权限判断 | 返回布尔值 |
+| pg_size_pretty | 格式化字节数 | 只接受数值 |
+| pg_database_size | 数据库占用字节 | 随数据变化 |
+| pg_relation_size | 当前版本引用字节 | 三个空间口径之一 |
+| pg_table_size | 表占用字节 | 与关系大小口径不同 |
+| pg_total_relation_size | 表与索引总字节 | 三个空间口径之一 |
+| pg_indexes_size | 索引占用字节 | 只统计索引 |
+| pg_postmaster_start_time | 服务启动时间 | 随部署变化 |
+| pg_conf_load_time | 配置加载时间 | 随部署变化 |
+| getdatabaseencoding | 数据库编码 | 通常为 UTF8 |
+| get_block_size | 存储块大小 | 由存储实现决定 |
+| pg_my_temp_schema | 当前会话临时 schema id | 无临时对象时为 0 |
+| inet_server_addr / inet_server_port | 服务端地址与端口 | 本地连接为空值 |
+| pg_sleep / sleep_ms | 暂停并返回 NULL | 不宜长占连接 |
+| hyleon_functions | 自建函数清单 | 查询声明与状态 |
+
+- 观测类函数只读；需要修改会话时用 SET 或 USE。
+- 空间字节数随数据与维护变化，比较时用同一时间窗。
+- 输出需要确定顺序时加 ORDER BY。
+
+## 17. 序列与 UUID 对照
+
+| 场景 | 函数或做法 | 注意 |
+| --- | --- | --- |
+| 取下一个号 | nextval | 不回滚，可能空洞 |
+| 查看当前号 | currval | 需先取号，未取号报 55000 |
+| 设置当前号 | setval | 两参数时下一个值 +1；三参数 `false` 时下一个值就是它 |
+| 生成随机 UUID | uuidv4 | 每次新值 |
+| 生成时间排序 UUID | uuidv7 | 每次新值 |
+| 校验 UUID 版本 | uuid_extract_version | 返回版本号 |
+| 序列主键 | nextval 或序列函数 | 业务上核对号段 |
+| UUID 主键 | uuidv4/uuidv7 | 索引仍单列 |
+
+- 随机输出不写入固定断言。
+- 序列取号与回滚无关，业务失败可能留下空洞。
+- UUID 主键按随机写与顺序写权衡。
+
+## 18. 压缩与辅助函数组合
+
+| 组合 | 示例 | 注意 |
+| --- | --- | --- |
+| 压缩后解压 | zstd_decompress(zstd_compress(...)) | 输入为 BLOB，解压结果回到原始字节 |
+| 断言条件 | assert_true(condition) | 失败抛 22P02 |
+| 受控失败 | error('message') | 返回 22P02 |
+| 调用 lambda | invoke(lambda x: x + 1, 1) | 参数类型明确 |
+| 条件映射 | switch(key, MAP mapping, default) | 类型匹配；缺省值可选 |
+| 作业指纹 | job_fingerprint('events', 'daily') | 用于去重 |
+| 排序键 | create_sort_key(1, 'ASC NULLS LAST') | 按排序规则，返回 BIGINT |
+| 索引键 | index_key(...) | 按列生成，返回 BLOB |
+
+- 断言与错误函数不要用于生产业务分支。
+- 压缩批量处理限制并发。
+- 指纹不替代业务唯一键。
+
+## 19. 排障步骤
+
+1. 记录 SQLSTATE、函数名与参数。
+2. 确认函数分类与签名，核对参数个数（如 `in_search_path` 需要两个参数）。
+3. 核对参数类型、数量与顺序。
+4. 核对会话参数与 search_path；`USE` 会改 `search_path`。
+5. 核对序列是否存在、是否取过号（`currval` 未取号报 `55000`）。
+6. 核对随机输出是否被当作固定结果。
+7. 核对 BLOB 输入与压缩格式。
+8. 修复后重跑并核对输出。
+9. 记录处理动作与版本。
+10. 更新基线示例。
+
+- 输出不稳定先检查排序与随机性。
+- 只读实例上的写入类调用按 25006 处理。
+- 失败后不要修改函数定义来掩盖输入错误。
+
+## 20. 记录模板
+
+| 字段 | 内容 |
+| --- | --- |
+| 时间与版本 | 调用时间与服务端版本 |
+| 函数 | 名称、分类与签名 |
+| 参数 | 名称、类型与值 |
+| 会话 | 当前 catalog、schema 与设置 |
+| 结果 | 输出或 SQLSTATE |
+| 确定性 | 是否固定输出或随机值 |
+| 处理 | 临时绕过与根因修复 |
+| 结论 | 采用或调整 |
+
+## 21. 检查清单
+
+- 已确认函数分类、签名与返回类型。
+- 会话身份与设置按当前连接核对；`USE` 会改变 `search_path`。
+- 序列取号与并发、回滚影响已评估；`currval` 只在取号之后调用。
+- UUID 随机输出未写入固定断言；只断言版本号。
+- 压缩输入为 BLOB 且并发受控。
+- 空间字节与时间类输出未写成固定数值。
+- 辅助函数失败路径按 SQLSTATE 处理。
+- 输出需要确定顺序时写了 `ORDER BY`。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 22. 相关
+
+- [系统会话函数](/sql-language/functions-and-operators/system/)
+- [序列函数](/sql-language/functions-and-operators/sequence/)
+- [UUID 函数](/sql-language/functions-and-operators/uuid/)
+- [压缩函数](/sql-language/functions-and-operators/compression/)
+- [辅助函数](/sql-language/functions-and-operators/utility/)
+- [函数使用](/tutorial/using-functions/)
+- [函数指南](/sql-language/function-guides/)
+- [系统信息函数完整指南](/sql-language/guides/system-information-functions/)

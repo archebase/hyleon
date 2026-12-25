@@ -1,0 +1,614 @@
+---
+title: 数据集文件与表生命周期指南
+description: "表的数据集目录里有什么、CREATE TABLE ... LOCATION、COPY ... TO 与数据集注册如何放置数据、DROP、RESTORE 与 PURGE 在文件上做什么，以及实测错误分支。"
+sidebar:
+  order: 45
+---
+
+## 本页范围
+
+表的数据不存放在行内，而是放在数据集目录里；元数据存储里有一行记录表名、位置与版本。本页沿着这条边界从头走到尾：目录结构、三种放置数据的方式、哪些语句改元数据存储行、哪些语句改文件、`DROP`、`RESTORE`、`PURGE` 的生命周期，以及 `OPTIMIZE` 与 `VACUUM` 对文件和字节的影响。本页用实测的文件系统检查补充语句页，不重复它们的语法。
+
+- 建表、列定义与表选项：[表、写入与查询](/sql-language/guides/tables-and-queries/)。
+- `LOCATION` 语法与注册形式：[CREATE TABLE ... LOCATION](/sql-language/ddl/create-table-location/)。
+- 用 `COPY` 写数据集：[COPY ... TO（数据集格式）](/sql-language/other-statements/copy-dataset/)。
+- 压缩、回收与统计：[数据维护指南](/sql-language/guides/data-maintenance/)、[OPTIMIZE](/sql-language/other-statements/optimize/)、[VACUUM](/sql-language/other-statements/vacuum/)。
+- 删除、恢复与清理对象：[存储与生命周期](/administration/storage-and-lifecycle/)、[对象依赖与删除顺序](/sql-language/guides/object-dependencies/)。
+- 下文 system catalog 查询的列含义：[系统视图](/internals/system-catalogs/)、[数据存储](/internals/data-plane/)。
+
+示例在 `analytics` 库的 `analytics.public.events` 表上执行；文件检查用 `glob()` 列出示例环境挂载的 `/tmp/hyleon-example/...` 下的实例目录。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误码用 `\set VERBOSITY sqlstate` 捕获。文件条目数、字节数和版本号随数据、实例与执行历史变化，每段输出只是正文规则的快照。
+
+## 1. 准备示例数据库
+
+每节都从同一状态开始：在 `analytics` 的位置重建库，建 `analytics.public.events` 表并写两行。先删库再清库，所以整页可重复执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- `DROP DATABASE IF EXISTS` 与 `PURGE DATABASE IF EXISTS` 在库不存在时也返回 `ok` 结果集；`CREATE DATABASE ... LOCATION` 同样返回 `ok` 结果集。
+- `CREATE TABLE` 返回 `CREATE TABLE` 标签；`INSERT INTO ... VALUES` 先返回 `Count` 结果集，再返回 `INSERT 0 2` 标签。
+- 准备块总是从刚创建的 `analytics` 开始，因此 `events` 不可能已经存在。
+
+**1.1 动文件之前先读元数据存储行**
+
+`pg_relations` 回答表住在哪里、当前是哪个版本；先读它，因为下文每个文件系统检查都依赖 `location` 列：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT object_name, object_type, state, location, dataset_version
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events'
+ORDER BY object_type;
+```
+
+```text
+SET
+ object_name | object_type | state |                 location                  |      dataset_version
+-------------+-------------+-------+-------------------------------------------+----------------------------
+ events      | table       | live  | /tmp/hyleon-example/analytics/events.lance | lance-version:000000000002
+(1 row)
+```
+
+- `pg_relations` 每个对象一行；`table` 行在 `location` 里放数据集目录，在 `dataset_version` 里放当前版本。
+- 这一列的 `dataset_version` 带 `lance-version:` 前缀，`hyleon_table` 里则是整数；两个视图描述的是同一个版本。
+
+## 2. 数据集目录里有什么
+
+数据集目录是一棵目录树，不是一个文件。建表后里面是事务与版本文件；写入后还会出现缓冲写状态，合并之后才有数据文件。先在建表后立刻列出条目：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS entries_after_create FROM glob('/tmp/hyleon-example/analytics/events.lance/**');
+```
+
+```text
+SET
+ entries_after_create
+----------------------
+                   15
+(1 row)
+```
+
+- `entries_after_create` 是刚 `CREATE TABLE` 后的整树条目数：`_transactions/` 下的事务记录、`_versions/` 下带编号的版本清单与版本提示文件，以及 generation 目录下的缓冲写元数据。表还没有行，所以不存在数据文件。
+- `glob()` 用 `/**` 列出整棵目录树；单个 `*` 只列直接子项，而且目录本身不返回，所以 `glob('.../events.lance/*')` 可能为空，尽管目录里有内容。
+
+写入先经过缓冲写区，再由维护步骤合并成数据文件。插入一行后再数一次条目和数据文件：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (3, 'gamma');
+SELECT count(*) AS entries_after_insert FROM glob('/tmp/hyleon-example/analytics/events.lance/**');
+SELECT count(*) AS data_files FROM glob('/tmp/hyleon-example/analytics/events.lance/data/*.lance');
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ entries_after_insert
+----------------------
+                   25
+(1 row)
+
+ data_files
+------------
+          0
+(1 row)
+```
+
+- 插入后条目数跳增，因为缓冲写状态放在数据集目录内的一个 generation 目录下；此时 `data/*.lance` 仍可能是空的，行照样能从缓冲区读到。
+- `data/` 下每个 fragment 一个不可变文件；一个 fragment 最多覆盖会话的行数与字节上限，所以一次写入可以产生多个文件。上限见[数据集写入与扫描调优设置指南](/sql-language/guides/dataset-tuning-settings/)。
+- 不要直接改数据集目录下的文件：元数据存储行、版本清单和文件名必须保持一致。
+
+## 3. 表数据放在哪里
+
+当前版本有三种放置方式，区别在于是否写元数据存储行，以及是否搬动数据：
+
+| 方式 | 语句 | 元数据存储行 | 文件 |
+| --- | --- | --- | --- |
+| 在指定位置建表 | `CREATE TABLE ... LOCATION '<uri>'` | 为表新增一行 | 新建数据集目录；不写 `LOCATION` 时落在 `<catalog>/<table>.lance` |
+| 注册已有数据集 | `CREATE TABLE schema.table LOCATION '<uri>'` | 为表新增一行 | 无；目录已经存在 |
+| 由查询写数据集 | `COPY (SELECT ...) TO '<uri>' (FORMAT lance, mode 'overwrite')` | 无 | 新建目录，或在 `overwrite` 模式下替换 |
+
+**3.1 省略 LOCATION 时的默认位置**
+
+不写 `LOCATION` 时，表落在由数据库位置与表名推导出的路径；`pg_relations.location` 给出解析后的绝对路径：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events_default (id BIGINT);
+SELECT object_name, location FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events_default';
+```
+
+```text
+SET
+CREATE TABLE
+  object_name   |                     location
+----------------+---------------------------------------------------
+ events_default | /tmp/hyleon-example/analytics/events_default.lance
+(1 row)
+```
+
+- 解析路径按 `<数据库位置>/<表名>.lance` 计算，与名字里的 schema 无关；库位置是 `/tmp/hyleon-example/analytics`，所以 `public.events_default` 解析到 `/tmp/hyleon-example/analytics/events_default.lance`。目录位置需要固定或放在别处时写 `LOCATION`。
+- 显式 `LOCATION` 解析后按原样保留：相对路径相对数据库位置解析，绝对路径原样使用。
+
+**3.2 用 COPY 写数据集，再注册为表**
+
+`COPY ... TO (FORMAT lance)` 写数据集目录但不建元数据存储行，所以该目录只能按路径读。接着用注册形式加一张表，不搬动数据：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/analytics/copy/events_copy.lance' (FORMAT lance, mode 'overwrite');
+SELECT count(*) AS catalog_rows FROM pg_catalog.pg_relations
+WHERE location = '/tmp/hyleon-example/analytics/copy/events_copy.lance';
+CREATE TABLE public.events_copy LOCATION '/tmp/hyleon-example/analytics/copy/events_copy.lance';
+SELECT id, label FROM public.events_copy ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ catalog_rows
+--------------
+            0
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+```
+
+- `COPY` 返回写出行数的 `Count` 结果集，元数据存储里仍然没有这个目录的行。
+- 注册形式接受两段或三段名，不带列定义；返回 `CREATE TABLE`，之后按表名就能读到同一份数据。
+- 数据集目录保持原路径：注册不复制、不改名、不重新编码。
+
+**3.3 注册另一张表拥有的数据集时的限制**
+
+已经属于一张 live 表的目录也可以再注册成第二个名字。第二个名字读到同样的行；但只要还有任何元数据存储行（live 或 dropped）记录这个数据集，`PURGE` 就拒绝删除它，所以两个名字都被 drop 之后会互相卡住。本节用一个单独的数据集展示这个限制，以免影响 `events_copy`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/analytics/copy/events_shown.lance' (FORMAT lance, mode 'overwrite');
+CREATE TABLE public.events_shown_owner LOCATION '/tmp/hyleon-example/analytics/copy/events_shown.lance';
+CREATE TABLE public.events_shared LOCATION '/tmp/hyleon-example/analytics/copy/events_shown.lance';
+SELECT count(*) AS rows_visible FROM public.events_shared;
+DROP TABLE public.events_shared;
+-- ERROR: 42P01
+PURGE TABLE public.events_shared;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ rows_visible
+--------------
+            3
+(1 row)
+
+DROP TABLE
+ERROR:  42P01
+```
+
+- 第二个名字只增加一行元数据存储记录；`rows_visible` 与 `events_shown_owner` 一致。
+- `DROP TABLE` 后第二个名字保留为 `dropped` 行，`PURGE` 返回 `42P01`，因为 `events_shown_owner` 仍记录同一个数据集目录。
+- 因此对已有数据集再注册一个名字是单向的：脚本里一个数据集只保留一个名字；如果以后可能需要 `PURGE` 它，就不要把同一目录注册成第二个名字。
+
+## 4. 目录条目与生命周期状态
+
+`DROP` 只改对象状态；`RESTORE` 把状态改回来；`PURGE` 删除元数据存储行和它拥有的文件。每步都核对目录条目数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events_life (id BIGINT) LOCATION '/tmp/hyleon-example/analytics/public/events_life.lance';
+INSERT INTO public.events_life VALUES (1), (2);
+SELECT count(*) AS entries_after_insert FROM glob('/tmp/hyleon-example/analytics/public/events_life.lance/**');
+DROP TABLE public.events_life;
+SELECT state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events_life';
+SELECT count(*) AS entries_after_drop FROM glob('/tmp/hyleon-example/analytics/public/events_life.lance/**');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ entries_after_insert
+----------------------
+                   15
+(1 row)
+
+DROP TABLE
+  state
+---------
+ dropped
+(1 row)
+
+ entries_after_drop
+--------------------
+                 15
+(1 row)
+```
+
+- `DROP TABLE` 后 `pg_relations` 行保留且 `state = dropped`，按名字看不见表，但数据集条目都还在磁盘上。
+- `RESTORE TABLE` 带回同一个目录和同样的行；对已删除的表执行 `PURGE TABLE` 会删除元数据存储行与目录：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+RESTORE TABLE public.events_life;
+SELECT count(*) AS rows_after_restore FROM public.events_life;
+DROP TABLE public.events_life;
+PURGE TABLE public.events_life;
+SELECT count(*) AS entries_after_purge FROM glob('/tmp/hyleon-example/analytics/public/events_life.lance/**');
+SELECT count(*) AS catalog_rows FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events_life';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ rows_after_restore
+--------------------
+                  2
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ entries_after_purge
+---------------------
+                   0
+(1 row)
+
+ catalog_rows
+--------------
+            0
+(1 row)
+```
+
+- `PURGE TABLE` 后元数据存储行和数据集目录都没了；`glob()` 不再返回条目，`pg_relations` 里也没有这一行。
+- purge 是唯一不经重写就删除数据集文件的语句：`DROP` 与 `RESTORE` 从不搬数据，`TRUNCATE` 写删除标记而不是删文件。
+- 删库对整棵目录树遵循同样规则：`DROP DATABASE` 保留文件，`PURGE DATABASE` 删除文件；见[数据库操作指南](/sql-language/guides/databases/)。
+
+## 5. 维护语句对文件的影响
+
+空间由三个函数报告：当前版本引用的字节、数据集前缀下的全部字节、下一次 `VACUUM` 能回收的字节。先在共享的 `events` 表上测量维护前后的值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+OPTIMIZE TABLE public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+      69414 |       72133 |                 0
+(1 row)
+
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |       73652 |                31
+(1 row)
+```
+
+- 有压缩工作时 `OPTIMIZE` 压缩 fragment 并重写文件；`Operation` 结果带 `MetricsJSON`，含 fragment 与文件计数，三个空间度量随重写内容变化。
+- `VACUUM` 删除没有保留版本引用的版本文件并清理缓冲写状态；执行后 `reclaimable_bytes` 为零：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+VACUUM TABLE public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+SELECT count(*) AS entries_after_vacuum FROM glob('/tmp/hyleon-example/analytics/events.lance/**');
+```
+
+```text
+SET
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":1063,"old_versions":2,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":69414,"mem_wal_wal_entries_removed":1}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |        3175 |                 0
+(1 row)
+
+ entries_after_vacuum
+----------------------
+                   15
+(1 row)
+```
+
+- 字节数和条目数随数据、版本历史与执行次数变化；可依赖的是方向：可回收字节降到零，总字节随之下降。
+- 两条语句都要求 autocommit；在显式事务里返回 `0A000`。
+- `ANALYZE TABLE` 写一行统计摘要；它读数据集但不重写文件。
+
+## 6. 错误分支
+
+下面的错误分支是区别于普通 SQL 的那部分：它们来自位置与生命周期规则，而不是类型。每个错误块只含一条失败语句，并在语句上方标 `-- ERROR: <SQLSTATE>`；每个块都以 `USE analytics` 开头，所以可以单独运行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+CREATE TABLE public.events_bad LOCATION '/tmp/hyleon-example/analytics/bad' 'extra';
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+- 位置后面再跟一个字符串是解析错误 `42601`；位置必须是单个字符串字面量。
+- 创建同名已存在的表返回 `42P07`，即普通的重复表错误，无论已有表是否带位置。
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+CREATE TABLE events_one_part LOCATION '/tmp/hyleon-example/analytics/one.lance';
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+PURGE TABLE public.events;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- 注册形式拒绝一段名，返回 `42601`；名字至少要包含 schema 和表。
+- `PURGE TABLE` 只接受已删除的对象；live 的 `events` 表返回 `42P01` 并保留文件。
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_probe (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `25006` 表示目标 catalog 只读；读仍然可用。完整错误边界表见[数据存储](/internals/data-plane/)。
+
+表 DDL 随事务提交或回滚：事务里建表后回滚，`pg_relations` 里不留下对象；数据库级 DDL（`CREATE`/`DROP DATABASE`、`RESTORE`、`PURGE`）与维护语句在显式事务里返回 `0A000` 并让事务进入失败状态：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_in_tx;
+PURGE TABLE IF EXISTS public.events_in_tx;
+BEGIN;
+CREATE TABLE public.events_in_tx (id BIGINT);
+ROLLBACK;
+SELECT count(*) AS in_relations_after_rb
+FROM pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events_in_tx';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+BEGIN
+CREATE TABLE
+ROLLBACK
+ in_relations_after_rb
+-----------------------
+                     0
+(1 row)
+```
+
+- 事务里 `CREATE TABLE` 返回命令标签 `CREATE TABLE`；`ROLLBACK` 后 `events_in_tx` 不在 `pg_relations` 里，`COMMIT` 后才保留。
+- 数据库级 DDL 与维护语句必须在 autocommit 下执行；放进事务返回 `0A000`，先 `ROLLBACK` 再在事务外重跑。
+- 失败语句之后事务仍然打开；用 `ROLLBACK` 结束事务，再把会话切回需要的 catalog。
+
+## 7. 限制
+
+| 限制 | 现象 | 处理 |
+| --- | --- | --- |
+| 数据集文件不是 SQL 对象 | `pg_relations` 列的是表，不是文件；文件系统要通过 `glob()` 等函数读 | 身份用元数据存储行，`glob()` 只用于文件系统检查 |
+| `CREATE DATASET` 不存在 | 该语句返回 `42601`；表是唯一拥有数据集存储的对象 | 用 `CREATE TABLE ... LOCATION` 创建，或用不带括号的注册形式 |
+| 不直接编辑文件 | 删除或修改数据集目录下的文件会破坏元数据存储行与版本清单 | 用 `PURGE` 与 `VACUUM`；不要直接动文件 |
+| 一个位置一个所有者 | 两行元数据存储记录可以指向同一目录，但维护与 purge 按名字生效 | 一个数据集只保留一个拥有者；purge 前先处理重复名字 |
+| 缓冲写不是数据文件 | 行能从缓冲区读到，但数据文件可能还不存在 | 对比文件与行数前先跑 `OPTIMIZE` 或 `VACUUM` |
+
+- 文件系统检查反映的是实例看到的目录：远程部署时数据集在对象存储里，本地 `glob()` 返回空。
+- 条目数与字节数只作参考，会随运行变化；不要写死在脚本或测试里。
+
+## 8. 清理
+
+删除并清理本页创建的示例表，再确认剩下什么。`PURGE TABLE` 只接受已删除的表，并拒绝仍有其他元数据存储行记录的数据集；3.3 节留下的共享数据集从任何一个名字都无法 purge，所以清理到 `events_shared` 为止并注明这一点：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_copy;
+PURGE TABLE public.events_copy;
+DROP TABLE IF EXISTS public.events_life;
+-- ERROR: 42P01
+PURGE TABLE public.events_life;
+DROP TABLE IF EXISTS public.events_default;
+PURGE TABLE public.events_default;
+DROP TABLE IF EXISTS public.events_shown_owner;
+-- ERROR: 42P01
+PURGE TABLE public.events_shown_owner;
+SELECT object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_type = 'table'
+ORDER BY object_name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ERROR:  42P01
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ERROR:  42P01
+    object_name     |  state
+--------------------+---------
+ events             | live
+ events_shared      | dropped
+ events_shown_owner | dropped
+(3 rows)
+```
+
+- 本块撤掉了 `events_copy`、`events_life` 与 `events_default`；`events_shown_owner` 与 `events_shared` 都记录 `/tmp/hyleon-example/analytics/copy/events_shown.lance`，只要另一行还在，两边的 purge 都会被拒绝并返回 `42P01`。
+- 这个拒绝就是 3.3 节展示的边界：只有当没有任何其他元数据存储行记录该目录时，共享数据集才能被 purge；要把示例实例恢复干净，按第 1 节重建 `analytics` 库，而不是 purge 共享名字。
+- 示例库最后剩下本页创建的 `events` 表，以及本页无法 purge 的共享数据集对应的两行。
+
+## 9. 检查清单
+
+| 检查项 | 通过条件 |
+| --- | --- |
+| 位置明确 | `pg_relations.location` 给出表的绝对路径 |
+| 目录符合预期 | `glob('<位置>/**')` 列出预期条目；缓冲区合并后出现 `data/*.lance` |
+| 注册形式 | 名字至少含 schema 与表，不带列定义 |
+| 生命周期 | `DROP` 保留文件，`RESTORE` 复用文件，`PURGE` 删除文件 |
+| 空间 | 在 `OPTIMIZE`、`VACUUM` 前后对比三个度量 |
+| 错误 | 按 SQLSTATE 分支（`42P07`、`42P01`、`0A000`、`42601`、`58030`、`25006`） |
+
+## 10. 相关
+
+- [CREATE TABLE ... LOCATION](/sql-language/ddl/create-table-location/)
+- [COPY ... TO（数据集格式）](/sql-language/other-statements/copy-dataset/)
+- [数据维护指南](/sql-language/guides/data-maintenance/)
+- [对象依赖与删除顺序指南](/sql-language/guides/object-dependencies/)
+- [存储与生命周期](/administration/storage-and-lifecycle/)
+- [数据存储](/internals/data-plane/)
+- [system catalog 视图](/internals/system-catalogs/)

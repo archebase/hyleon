@@ -1,0 +1,945 @@
+---
+title: Idempotent writes and merges with ON CONFLICT and MERGE INTO
+description: "Quick start: upserts with INSERT ... ON CONFLICT, whole-table merges with MERGE INTO, conflict columns, EXCLUDED, DO NOTHING, branch order, deletes, RETURNING, strict unique mode, transaction rollback and the measured error branches."
+sidebar:
+  order: 63
+---
+
+## Scope
+
+After [Modifying data](/en/tutorial/updates/) and [Creating tables, writing and querying](/en/tutorial/tables-and-queries/), this page practices two kinds of idempotent writes: `INSERT ... ON CONFLICT (id) DO UPDATE` updates when the key exists and inserts when it does not; `MERGE INTO` matches a source set against the target table by the `ON` condition, running `WHEN MATCHED` for matched rows and `WHEN NOT MATCHED` for unmatched rows. The page takes the shortest path: build a target table with a primary key and a staging table, see that a plain `INSERT` only records the primary key, run an upsert with `ON CONFLICT`, then use `MERGE INTO` for a full merge of updates, inserts and deletes, look at branch order, `RETURNING`, transaction rollback and error SQLSTATEs, and clean up. Full rules, the write-statement overview and transaction boundaries are in [Data modification guide](/en/sql-language/guides/data-modification/) and [Constraints guide](/en/sql-language/guides/constraints/); source-side matching (`WHEN NOT MATCHED BY SOURCE` / `BY TARGET`) and the branch action matrix are in [MERGE INTO branches and source-side matching, measured](/en/sql-language/guides/merge-source-matching/); statement syntax is in [INSERT](/en/sql-language/dml/insert/) and [MERGE INTO](/en/sql-language/dml/merge-into/). Every example runs on a verification instance; output is captured with `psql -X -P pager=off` and trailing spaces are stripped, and error examples use `\set VERBOSITY sqlstate` to keep only the SQLSTATE.
+
+## 1. Prepare the example database and two tables
+
+Drop and recreate `analytics` at the fixed location `/tmp/hyleon-example/analytics`, then create two tables: the target `public.events` declares primary key `id`, and the staging table `public.stage` declares primary key `id` as well; each table gets a batch of rows, `events` is the current snapshot and `stage` is the increment to merge. Creating a table with a primary key prints `NOTICE:  01000` (the key is recorded but not enforced, explained in section 2):
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.stage;
+PURGE TABLE IF EXISTS public.stage;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+CREATE TABLE public.stage (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+INSERT INTO public.events VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);
+INSERT INTO public.stage VALUES (1, 'alpha-updated', 12), (2, 'beta-updated', 22), (4, 'delta', 40);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+SELECT id, label, quantity FROM public.stage ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label | quantity
+----+-------+----------
+  1 | alpha |       10
+  2 | beta  |       20
+  3 | gamma |       30
+(3 rows)
+
+ id |     label     | quantity
+----+---------------+----------
+  1 | alpha-updated |       12
+  2 | beta-updated  |       22
+  4 | delta         |       40
+(3 rows)
+```
+
+- `CREATE DATABASE ... LOCATION`, `DROP DATABASE` and `PURGE DATABASE` return `ok` result sets, copied as measured; `DROP TABLE` and `INSERT` return command tags or a `Count` table.
+- Both tables declare a primary key, so each `CREATE TABLE` prints a `NOTICE:  01000`: the key is recorded but not enforced; uniqueness comes from conflict handling or strict unique mode.
+- `stage` has `id = 1` and `2` (keys that already exist in `events`) and `id = 4` (a key that does not); the merge examples below all use this table.
+
+## 2. Plain INSERT and duplicate keys: the primary key is only recorded
+
+A plain `INSERT` into a table with a primary key does not raise an error on a duplicate key; it overwrites the whole row by primary key, and columns that are not supplied become NULL. Below, `id = 1` gets a full row while `id = 2` gets only `id` and `label`, so watch `quantity`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (1, 'alpha-plain', 99);
+INSERT INTO public.events (id, label) VALUES (2, 'beta-only');
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |    label    | quantity
+----+-------------+----------
+  1 | alpha-plain |       99
+  2 | beta-only   |
+  3 | gamma       |       30
+(3 rows)
+```
+
+- Both `INSERT` statements return a `Count` table and the `INSERT 0 1` tag; `id = 1` changes `quantity` from 10 to 99, `id = 2` changes `quantity` from 20 to NULL, and `id = 3` stays as it was.
+- A plain `INSERT` replaces the whole row: columns without a value become NULL. To update only the given columns and keep the rest, use `ON CONFLICT ... DO UPDATE` in the next section.
+- The row count is still 3: a primary key never produces duplicate rows; a plain `INSERT` with an absent key adds a row.
+
+## 3. ON CONFLICT DO UPDATE: update when matched, insert when not
+
+Recreate `public.events` with three rows, then use `INSERT ... ON CONFLICT (id) DO UPDATE` once for an existing key (`id = 2`) and once for an absent key (`id = 4`). A match runs `SET`, and a miss inserts from `VALUES`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+INSERT INTO public.events VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);
+INSERT INTO public.events VALUES (2, 'beta-2', 25) ON CONFLICT (id) DO UPDATE SET label = excluded.label, quantity = excluded.quantity;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (4, 'delta', 40) ON CONFLICT (id) DO UPDATE SET label = excluded.label, quantity = excluded.quantity;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | label  | quantity
+----+--------+----------
+  1 | alpha  |       10
+  2 | beta-2 |       25
+  3 | gamma  |       30
+(3 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | label  | quantity
+----+--------+----------
+  1 | alpha  |       10
+  2 | beta-2 |       25
+  3 | gamma  |       30
+  4 | delta  |       40
+(4 rows)
+```
+
+- Both statements return a `Count` table (`1`) and the `INSERT` tag without a row count: `ON CONFLICT` does not return a tag like `INSERT 0 1`.
+- The first statement matches `id = 2` and updates it to `beta-2` with `quantity = 25`; the second misses `id = 4` and inserts a new row.
+- `excluded` points at the row this statement tries to insert: `excluded.label` and `excluded.quantity` are the values from `VALUES`.
+- The column in `ON CONFLICT (id)` is the conflict column; it must be written in parentheses together with `DO UPDATE` or `DO NOTHING`. Omitting it returns `42804` (see the error section).
+
+## 4. Update expressions: EXCLUDED and original table columns
+
+The right-hand side of `DO UPDATE SET` can reference columns of the original table and of `excluded`. Below, `id = 2` accumulates quantity (`events.quantity + excluded.quantity`), then only `label` is updated for `id = 4` (leaving `quantity` at its old value):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (2, 'beta', 5) ON CONFLICT (id) DO UPDATE SET quantity = events.quantity + excluded.quantity;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (4, 'delta-2', 99) ON CONFLICT (id) DO UPDATE SET label = excluded.label;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | label  | quantity
+----+--------+----------
+  1 | alpha  |       10
+  2 | beta-2 |       30
+  3 | gamma  |       30
+  4 | delta  |       40
+(4 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id |  label  | quantity
+----+---------+----------
+  1 | alpha   |       10
+  2 | beta-2  |       30
+  3 | gamma   |       30
+  4 | delta-2 |       40
+(4 rows)
+```
+
+- On a match, `quantity = events.quantity + excluded.quantity` adds the old value 25 and the supplied value 5 to get 30; qualify the original column with the table name, otherwise a same-named column in both sides raises `42702`.
+- With only `label = excluded.label` in `SET`, the untouched `quantity` keeps its value (still 40); this differs from the whole-row overwrite of a plain `INSERT` in section 2.
+- On a miss (insert), expressions in `SET` do not participate: the inserted row is the one from `VALUES`.
+
+## 5. DO NOTHING: skip when matched
+
+`ON CONFLICT (id) DO NOTHING` skips a row whose key exists without an error or a change, returning `Count` 0 and the `INSERT` tag; an absent key is inserted as usual:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (1, 'skip-me', 0) ON CONFLICT (id) DO NOTHING;
+SELECT id, label, quantity FROM public.events WHERE id = 1;
+INSERT INTO public.events VALUES (5, 'epsilon', 50) ON CONFLICT (id) DO NOTHING;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | label | quantity
+----+-------+----------
+  1 | alpha |       10
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id |  label  | quantity
+----+---------+----------
+  1 | alpha   |       10
+  2 | beta-2  |       30
+  3 | gamma   |       30
+  4 | delta-2 |       40
+  5 | epsilon |       50
+(5 rows)
+```
+
+- Matching `id = 1` gives `Count` 0 and leaves `alpha` with `quantity = 10`; `id = 5` does not exist and is inserted with `Count` 1.
+- Use `DO NOTHING` for "write only if absent" idempotent inserts and `DO UPDATE` for "update if present". Both return the `INSERT` tag, not `INSERT 0 N`.
+
+## 6. Batch upserts with INSERT ... SELECT
+
+`INSERT ... SELECT ... ON CONFLICT` uses a query result as the data source: `stage` has three rows (`id = 1` and `2` match, `id = 4` is new), so one statement performs the updates and the insert:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events (id, label, quantity)
+SELECT id, label, quantity FROM public.stage
+ON CONFLICT (id) DO UPDATE SET label = excluded.label, quantity = excluded.quantity;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+INSERT
+ id |     label     | quantity
+----+---------------+----------
+  1 | alpha-updated |       12
+  2 | beta-updated  |       22
+  3 | gamma         |       30
+  4 | delta         |       40
+  5 | epsilon       |       50
+(5 rows)
+```
+
+- Of the three rows read from `stage`, `id = 1` and `2` match and update, `id = 4` is inserted; `Count` is 3 and the tag is still `INSERT`.
+- Columns not given in `SELECT` (three columns are given here) keep their old values; to keep old values, write only the columns that need updating in `SET`.
+
+## 7. The match column needs no primary key or unique constraint
+
+`ON CONFLICT (column)` matches with `MERGE` semantics: the column does not need a primary key or unique constraint, and every target row equal to the source row is updated. `public.tags` below has no primary key, and both `red` rows match the `red` update:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.tags;
+PURGE TABLE IF EXISTS public.tags;
+CREATE TABLE public.tags (name VARCHAR, hits INTEGER);
+INSERT INTO public.tags VALUES ('red', 1), ('red', 2), ('blue', 3);
+INSERT INTO public.tags VALUES ('red', 10) ON CONFLICT (name) DO UPDATE SET hits = tags.hits + excluded.hits;
+SELECT name, hits FROM public.tags ORDER BY name, hits;
+INSERT INTO public.tags VALUES ('blue', 1) ON CONFLICT (name) DO UPDATE SET hits = tags.hits + excluded.hits;
+SELECT name, hits FROM public.tags ORDER BY name, hits;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     2
+(1 row)
+
+INSERT
+ name | hits
+------+------
+ blue |    3
+ red  |   11
+ red  |   12
+(3 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ name | hits
+------+------
+ blue |    4
+ red  |   11
+ red  |   12
+(3 rows)
+```
+
+- `public.tags` has neither a primary key nor a unique constraint; `ON CONFLICT (name) DO UPDATE` updates both `name = 'red'` rows to `1 + 10 = 11` and `2 + 10 = 12`, with `Count` 2.
+- `hits = tags.hits + excluded.hits` needs the table qualifier; writing `hits = hits + excluded.hits` returns `42702` (ambiguous column), see the error section.
+- Semantically `ON CONFLICT` is rewritten into `MERGE`: matching is row by row, not a unique-index lookup. When you need unique semantics, keep the conflict column aligned with the primary key.
+
+## 8. Strict unique mode: hyleon_strict_unique
+
+With `hyleon_strict_unique = true`, a plain `INSERT` without conflict handling into a table with a primary key is refused (`0A000`); an upsert with `ON CONFLICT` is unaffected. Below, a plain `INSERT` runs first in strict mode (expected to fail), then `ON CONFLICT DO UPDATE`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_strict_unique = true;
+SHOW hyleon_strict_unique;
+-- ERROR: 0A000
+INSERT INTO public.events VALUES (1, 'alpha', 10);
+INSERT INTO public.events VALUES (1, 'alpha-strict', 11) ON CONFLICT (id) DO UPDATE SET label = excluded.label, quantity = excluded.quantity;
+SELECT id, label, quantity FROM public.events WHERE id = 1;
+RESET hyleon_strict_unique;
+SHOW hyleon_strict_unique;
+```
+
+```text
+SET
+SET
+ hyleon_strict_unique
+---------------------
+ t
+(1 row)
+
+ERROR:  0A000
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id |    label     | quantity
+----+--------------+----------
+  1 | alpha-strict |       11
+(1 row)
+
+RESET
+ hyleon_strict_unique
+---------------------
+ f
+(1 row)
+```
+
+- In strict mode, `INSERT INTO public.events VALUES (1, ...)` declares no conflict handling and returns `0A000`; `ON CONFLICT (id) DO UPDATE` runs normally and updates `id = 1` to `alpha-strict` with `quantity = 11`.
+- `SHOW hyleon_strict_unique` returns `t` or `f`; `SET` affects only the current session and `RESET` returns to the session default (here `f`).
+- Strict unique mode refuses inserts that declare no conflict handling; it does not guarantee the table has no duplicate keys. Uniqueness still rests on the primary key, the conflict column or application checks.
+
+## 9. MERGE INTO: merging a staging table in one pass
+
+Recreate `public.events` with three rows, then merge with `MERGE INTO ... USING public.stage`: `ON t.id = s.id` sends matches to `WHEN MATCHED THEN UPDATE` and misses to `WHEN NOT MATCHED THEN INSERT`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+INSERT INTO public.events VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);
+MERGE INTO public.events AS t
+USING public.stage AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT (id, label, quantity) VALUES (s.id, s.label, s.quantity);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     3
+(1 row)
+
+ id |     label     | quantity
+----+---------------+----------
+  1 | alpha-updated |       12
+  2 | beta-updated  |       22
+  3 | gamma         |       30
+  4 | delta         |       40
+(4 rows)
+```
+
+- `stage` rows `id = 1` and `2` match and become `alpha-updated` and `beta-updated`; `id = 4` misses and inserts `delta`; existing `id = 3` is not in the source set and stays untouched.
+- `MERGE INTO` returns only a `Count` table (3) with no command tag; `s.<column>` is the source row and `t.<column>` the existing target row.
+- `WHEN NOT MATCHED THEN INSERT` must list its columns and `VALUES` explicitly, taking values from the source columns.
+
+## 10. Branch order and AND conditions
+
+`WHEN MATCHED` branches are evaluated in written order, and the first match wins; `AND <condition>` limits a branch to rows where the condition holds. Below, matches with `delta > 30` accumulate into `quantity`, other matches get a new `label`, and misses are inserted:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (1, 5), (2, 50), (9, 60)) AS s(id, delta)
+ON t.id = s.id
+WHEN MATCHED AND s.delta > 30 THEN UPDATE SET quantity = t.quantity + s.delta
+WHEN MATCHED THEN UPDATE SET label = 'small'
+WHEN NOT MATCHED THEN INSERT (id, label, quantity) VALUES (s.id, 'new', s.delta);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ id |    label     | quantity
+----+--------------+----------
+  1 | small        |       12
+  2 | beta-updated |       72
+  3 | gamma        |       30
+  4 | delta        |       40
+  9 | new          |       60
+(5 rows)
+```
+
+- Of the source `(VALUES (1, 5), (2, 50), (9, 60))`, `id = 2` hits the branch with `AND s.delta > 30` and `quantity = 20 + 50 = 70`; `id = 1` has `delta` 5 and falls to the next `WHEN MATCHED` branch, which sets `label` to `small`; `id = 9` misses and inserts `new`.
+- Branch order decides which branch runs; an unconditional branch placed first swallows the conditional branches after it. For "update only when matched and the condition holds, otherwise leave it alone", write the condition in the only branch.
+- In `quantity = t.quantity + s.delta`, `t.` qualifies the existing target row and `s.` the source row; do not write a table-qualified assignment such as `t.label =` on the left of `SET` (returns `42601`, see the error section).
+
+## 11. Deleting matched rows and RETURNING
+
+`WHEN MATCHED THEN DELETE` deletes matched target rows; `RETURNING` returns the deleted or updated rows. Below, `id = 3` is deleted and returned, then only `id = 2` with `quantity > 30` is deleted:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (3)) AS s(id)
+ON t.id = s.id
+WHEN MATCHED THEN DELETE
+RETURNING t.id, t.label;
+MERGE INTO public.events AS t
+USING (VALUES (2)) AS s(id)
+ON t.id = s.id
+WHEN MATCHED AND t.quantity > 30 THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id | label
+----+-------
+  3 | gamma
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ id | label | quantity
+----+-------+----------
+  1 | small |       12
+  4 | delta |       40
+  9 | new   |       60
+(3 rows)
+```
+
+- `RETURNING t.id, t.label` returns the single deleted row with `id = 3`; the statement matched exactly one row, so the result is deterministic.
+- The delete branch with `AND t.quantity > 30` matches `id = 2` (`quantity = 70`); `id = 1` with `quantity = 12` does not satisfy the condition and stays. The table is left with `id = 1`, `4` and `9`.
+- `WHEN MATCHED THEN DELETE` without a condition deletes every matched row; run the same `ON` condition as a `SELECT` first to see the affected rows.
+- The order of `RETURNING` rows is not guaranteed when several rows match; sort on the client, or run a separate query for single-row cases.
+
+## 12. DO NOTHING: change nothing when matched, do nothing when not matched
+
+`WHEN MATCHED THEN DO NOTHING` and `WHEN NOT MATCHED THEN DO NOTHING` are explicit no-ops: the first skips matched rows, the second inserts nothing for unmatched rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (1, 'ignored')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN DO NOTHING;
+SELECT id, label FROM public.events WHERE id = 1;
+MERGE INTO public.events AS t
+USING (VALUES (77, 'nobody')) AS s(id, label)
+ON t.id = s.id
+WHEN NOT MATCHED THEN DO NOTHING;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     0
+(1 row)
+
+ id | label
+----+-------
+  1 | small
+(1 row)
+
+ Count
+-------
+     0
+(1 row)
+
+ rows
+------
+    3
+(1 row)
+```
+
+- `id = 1` hits `WHEN MATCHED THEN DO NOTHING` with `Count` 0 and `label` stays `small`; `id = 77` misses `WHEN NOT MATCHED THEN DO NOTHING` with `Count` 0, and the table still has 3 rows.
+- With only `WHEN MATCHED THEN DO NOTHING`, unmatched rows are not inserted by default; write both branches to handle both sides.
+
+## 13. MERGE sources: query results and duplicate source rows
+
+`USING` takes `VALUES`, a subquery, a CTE or an existing table. Below, a source computed from `events` is merged, then a source set with a duplicate match key is shown:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- source from a query over an existing table
+MERGE INTO public.events AS t
+USING (SELECT id, 'tag-' || label AS label FROM public.events WHERE id = 4) AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label;
+SELECT id, label FROM public.events WHERE id = 4;
+-- source from a VALUES list with a computed column
+MERGE INTO public.events AS t
+USING (SELECT 9 AS id, 'nine-' || 'merged' AS label) AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label;
+SELECT id, label FROM public.events WHERE id = 9;
+-- source duplicate keys: last source row wins
+MERGE INTO public.events AS t
+USING (VALUES (1, 'first'), (1, 'last')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label;
+SELECT id, label FROM public.events WHERE id = 1;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ id |   label
+----+-----------
+  4 | tag-delta
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ id |    label
+----+-------------
+  9 | nine-merged
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+ id | label
+----+-------
+  1 | last
+(1 row)
+```
+
+- With a subquery source `(SELECT ...) AS s`, `s` carries the result columns and `ON` and `SET` read them by name; expressions such as `'tag-' || label` are computed in the source.
+- With duplicate source rows `Count` is 2 (both rows take part in matching), but a single target row keeps only the last source value: `label` for `id = 1` ends as `last`. Keep one source row per match key when the result must be deterministic.
+- Matching inside one `MERGE` uses the snapshot at statement start and does not see rows the statement itself has just inserted.
+
+## 14. Transaction boundaries: rolling back an upsert or a MERGE
+
+Upserts and `MERGE` take effect under autocommit; inside an explicit transaction they roll back as a unit. Below, `BEGIN` wraps an upsert and a `MERGE ... DELETE`: the changes are visible inside the transaction and revert after `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (1, 'rolled-back', 999) ON CONFLICT (id) DO UPDATE SET label = excluded.label;
+SELECT id, label, quantity FROM public.events WHERE id = 1;
+ROLLBACK;
+SELECT id, label, quantity FROM public.events WHERE id = 1;
+BEGIN;
+MERGE INTO public.events AS t
+USING (VALUES (9)) AS s(id)
+ON t.id = s.id
+WHEN MATCHED THEN DELETE;
+SELECT count(*) AS rows FROM public.events WHERE id = 9;
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events WHERE id = 9;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id |    label    | quantity
+----+-------------+----------
+  1 | rolled-back |       12
+(1 row)
+
+ROLLBACK
+ id | label | quantity
+----+-------+----------
+  1 | last  |       12
+(1 row)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+ rows
+------
+    0
+(1 row)
+
+ROLLBACK
+ rows
+------
+    1
+(1 row)
+```
+
+- The upsert inside the transaction returns `Count 1` and the `INSERT` tag, and the query sees `rolled-back`; after `ROLLBACK`, `id = 1` is back to `last` with `quantity = 12`.
+- `MERGE ... WHEN MATCHED THEN DELETE` inside the transaction removes `id = 9` (`rows = 0`); after `ROLLBACK`, `id = 9` is back (`rows = 1`).
+- Statements after a failed transaction return `25P02`; `ROLLBACK` first. Commit batch upserts in batches and avoid long transactions.
+
+## 15. Error branches
+
+### 15.1 ON CONFLICT errors
+
+The common `ON CONFLICT` mistakes in one block, SQLSTATE only:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT DO NOTHING;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT (missing) DO UPDATE SET label = excluded.label;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT (id) DO UPDATE SET nope = excluded.label;
+-- ERROR: 42601
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT (id) DO UPDATE;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT (id) DO UPDATE SET label = excluded.label RETURNING id;
+-- ERROR: 0A000
+INSERT INTO public.events VALUES (50, 'x', 1) RETURNING id;
+-- ERROR: 42P01
+INSERT INTO public.missing VALUES (1) ON CONFLICT (id) DO NOTHING;
+-- ERROR: 42702
+INSERT INTO public.events VALUES (1, 'x', 1) ON CONFLICT (id) DO UPDATE SET label = label || excluded.label;
+-- ERROR: 42702
+INSERT INTO public.tags VALUES ('red', 1) ON CONFLICT (name) DO UPDATE SET hits = hits + excluded.hits;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  42601
+ERROR:  42804
+ERROR:  0A000
+ERROR:  42P01
+ERROR:  42702
+ERROR:  42702
+```
+
+| Statement | SQLSTATE | Trigger | Fix |
+| --- | --- | --- | --- |
+| `ON CONFLICT DO NOTHING` (no conflict column) | `42804` | The conflict column is missing. | Write `ON CONFLICT (id) DO NOTHING`. |
+| `ON CONFLICT (missing)` | `42804` | The conflict column does not exist in the target table. | Use a column of the target table. |
+| `DO UPDATE SET nope = ...` | `42804` | The `SET` column does not exist in the target table. | Use an existing column. |
+| `DO UPDATE` without `SET` | `42601` | The `SET` clause is missing. | Write `DO UPDATE SET ...`, or use `DO NOTHING`. |
+| `ON CONFLICT ... RETURNING` | `42804` | The `ON CONFLICT` branch is rewritten into `MERGE` and does not support `RETURNING`. | Use `MERGE ... RETURNING` when rows must be returned. |
+| Plain `INSERT ... RETURNING` | `0A000` | This version's `INSERT` does not support `RETURNING`. | Insert, then `SELECT`. |
+| Target table does not exist | `42P01` | The table name does not exist in the current schema. | Create the table, or `USE` the right catalog. |
+| `label = label \|\| excluded.label` | `42702` | The original-table column and `excluded` share a name and are unqualified. | Write `events.label = events.label \|\| excluded.label`. |
+| `hits = hits + excluded.hits` | `42702` | The original-table column on the right of `SET` is unqualified. | Write `tags.hits + excluded.hits`. |
+
+- The next statement in a block still runs after an error; `psql` does not abort the script by default.
+- The table fixes SQLSTATE and trigger only; error messages change between versions, so scripts branch on SQLSTATE.
+- An `ON CONFLICT` statement is rewritten as `MERGE`, so some errors (such as a missing column) return `42804` rather than `42703`; follow the table above when branching.
+
+### 15.2 MERGE INTO errors
+
+Common `MERGE` errors: no `WHEN` branch, `NOT MATCHED` paired with `UPDATE`, a missing target table, and a table-qualified column on the left of `SET`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id WHEN NOT MATCHED THEN UPDATE SET label = 'x';
+-- ERROR: 42P01
+MERGE INTO public.missing_tbl AS t USING (VALUES (1)) AS s(id) ON t.id = s.id WHEN MATCHED THEN DELETE;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1, 'x')) AS s(id, label) ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.label = s.label;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42P01
+ERROR:  42601
+```
+
+| Statement | SQLSTATE | Trigger | Fix |
+| --- | --- | --- | --- |
+| `MERGE` with `ON` only, no `WHEN` | `42601` | A `MERGE` needs at least one `WHEN` branch. | Add `WHEN MATCHED` or `WHEN NOT MATCHED`. |
+| `WHEN NOT MATCHED THEN UPDATE` | `42601` | An unmatched row has no target row to update. | Pair `WHEN NOT MATCHED` only with `INSERT` or `DO NOTHING`. |
+| Target table does not exist | `42P01` | The target name does not resolve. | Create the table or fix the name. |
+| `SET t.label = s.label` | `42601` | The left-hand column of `SET` is table-qualified. | Write `SET label = s.label`, qualifying the right side with `t.` / `s.`. |
+
+### 15.3 Strict unique mode errors
+
+With strict unique mode on, a plain `INSERT` without conflict handling is refused while `ON CONFLICT` runs normally. The last statement is an `INSERT` with too few values (a binder error, `42804`):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_strict_unique = true;
+-- ERROR: 0A000
+INSERT INTO public.events VALUES (1, 'strict-dup', 1);
+RESET hyleon_strict_unique;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (1, 'x');
+```
+
+```text
+SET
+SET
+ERROR:  0A000
+RESET
+ERROR:  42804
+```
+
+- In strict mode the plain `INSERT` returns `0A000` and asks for `ON CONFLICT` or `SET hyleon_strict_unique = false`; after `RESET hyleon_strict_unique` turns strict mode off, an `INSERT` with fewer values than columns returns `42804`.
+- Strict unique mode is a session setting: `SET` and `RESET` apply to the current connection; restore the default when done.
+
+## 16. Clean up the example objects
+
+Drop the tables used on this page and confirm nothing is left under `public`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.stage;
+PURGE TABLE IF EXISTS public.stage;
+DROP TABLE IF EXISTS public.tags;
+PURGE TABLE IF EXISTS public.tags;
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+- Drop the tables, then `PURGE TABLE`; `SHOW TABLES FROM analytics.public` empty means cleanup is done. Keeping the `analytics` database for other tutorials is fine; drop and purge it when it is no longer needed.
+
+## 17. Checklist
+
+- For an upsert, put the conflict column in `ON CONFLICT (...)`: `ON CONFLICT (id) DO UPDATE SET ...` or `ON CONFLICT (id) DO NOTHING`; omitting it returns `42804`.
+- `DO UPDATE` changes only the columns listed in `SET`; others keep old values. A plain `INSERT` replaces the whole row and sets missing columns to NULL.
+- Qualify original-table columns on the right of `SET` (`events.quantity`) or use `excluded.<column>`; unqualified same-named columns raise `42702`.
+- `ON CONFLICT` matches row by row with `MERGE` semantics and needs no primary key or unique constraint; keep the conflict column aligned with the primary key when unique semantics matter.
+- `MERGE` needs at least one `WHEN` branch; `WHEN NOT MATCHED` pairs only with `INSERT` / `DO NOTHING`; `WHEN MATCHED` branches run in order, so put conditional branches first.
+- Do not table-qualify the left side of `SET` in `MERGE`; qualify source columns with `s.` and target columns with `t.` on the right.
+- `INSERT ... RETURNING` returns `0A000` and `ON CONFLICT ... RETURNING` returns `42804`; use `MERGE ... RETURNING` when affected rows must be returned.
+- For batch writes use `INSERT ... SELECT ... ON CONFLICT` or `MERGE ... USING <table>`; keep one source row per match key so the result is deterministic.
+- In strict unique mode, a plain `INSERT` without conflict handling returns `0A000`; upserts and `MERGE` still work.
+- Put multi-step writes in an explicit transaction and `ROLLBACK` first on failure; branch on SQLSTATE, not on message text.
+
+## 18. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Why did a duplicate primary key not raise an error? | The primary key is recorded but not enforced; a plain `INSERT` replaces the whole row by key and sets missing columns to NULL. Use `ON CONFLICT ... DO UPDATE` to update selected columns. |
+| Why does `ON CONFLICT DO UPDATE` return `INSERT` instead of `INSERT 0 1`? | `ON CONFLICT` is rewritten as `MERGE`, which returns a `Count` table and the `INSERT` tag; read the row count from `Count`, not the tag. |
+| Does the conflict column need a primary key? | No; matching is row by row with `MERGE` semantics and every equal target row is updated. Keep the conflict column aligned with the primary key when unique semantics matter. |
+| What is `excluded`? | The row this statement tries to insert; read its values with `excluded.<column>`, or use the values from `VALUES` directly. |
+| How to update only, never insert? | Write only `WHEN MATCHED THEN UPDATE`. `ON CONFLICT`'s `DO UPDATE` still inserts on a miss; use `DO NOTHING` to skip misses. |
+| What happens when `MERGE` matches nothing? | A `WHEN NOT MATCHED` branch inserts or does nothing; without that branch unmatched rows are ignored. |
+| What if the source set has several rows for one key? | Matching is per row and the last source row wins; the result is non-deterministic, so keep one source row per key. |
+| `MERGE` or `ON CONFLICT`? | Use `INSERT ... ON CONFLICT` for a single keyed upsert; use `MERGE INTO` for a full staging-table merge (update, insert, delete). |
+| When is `RETURNING` available? | Not on `INSERT` in this version (`0A000`) and not on `ON CONFLICT` (`42804`); `MERGE ... RETURNING` works. |
+
+## 19. Limits
+
+- This version returns `0A000` for `INSERT ... RETURNING` and `42804` for `ON CONFLICT ... RETURNING`; `MERGE ... RETURNING` returns affected rows.
+- The `ON CONFLICT` conflict column must be in parentheses and the statement is rewritten into `MERGE`; matching is row-by-row equality with no unique-constraint requirement and no single-row guarantee.
+- `MERGE`'s `WHEN NOT MATCHED` pairs only with `INSERT` or `DO NOTHING`; the left side of `SET` cannot be table-qualified (`42601`).
+- Matching inside one `MERGE` / `ON CONFLICT` statement uses one snapshot and does not see rows the statement itself has just inserted; duplicate keys in one batch each take effect.
+- Upserts and `MERGE` commit or roll back with the transaction; statements after a failed transaction return `25P02`, so `ROLLBACK` first.
+- Strict unique mode refuses only plain `INSERT` without conflict handling (`0A000`) and does not guarantee the table has no duplicate keys; uniqueness rests on the conflict column and primary key.
+- Upserts and `MERGE` on a read-only catalog return `25006`; run them on a writable catalog.
+
+## 20. Related
+
+- [Modifying data](/en/tutorial/updates/)
+- [Creating tables, writing and querying](/en/tutorial/tables-and-queries/)
+- [Data modification guide](/en/sql-language/guides/data-modification/)
+- [Constraints guide](/en/sql-language/guides/constraints/)
+- [INSERT](/en/sql-language/dml/insert/)
+- [MERGE INTO](/en/sql-language/dml/merge-into/)
+- [MERGE INTO branches and source-side matching, measured](/en/sql-language/guides/merge-source-matching/)
+- [Transactions and rollback](/en/tutorial/transactions/)
+- [Error codes](/en/appendixes/errors/)
+- [SQL language guides](/en/sql-language/guides/)

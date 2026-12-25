@@ -1,0 +1,596 @@
+---
+title: SELECT 子句形态与关系优先写法指南
+description: "SELECT 的两种排序写法（SELECT 优先与 FROM 优先）、子句顺序与省略规则、TABLE 简写、星号列修饰与 COLUMNS、同一查询在两种写法下的计划对照，以及错误分支与 SQLSTATE 的实测行为。"
+sidebar:
+  order: 58
+---
+
+## 本页范围
+
+本页讲 `SELECT` 语句的**写法形态**：一条查询除了“先写 `SELECT`、再写 `FROM`”之外，还有“先写 `FROM`、再写 `SELECT`”的关系优先写法，以及等价的 `TABLE` 简写。页内按“子句顺序与省略规则 → 两种写法的等价性 → 星号列修饰 → 计划对照 → 错误分支”展开，每节先给可执行的 SQL，再给 `psql -X -P pager=off` 捕获并去掉行尾空格的实测输出。
+
+- `SELECT` 的完整语法、参数与各子句语义：[SELECT](/sql-language/dml/select/)。
+- 逻辑执行顺序与集合语义：[SQL 是怎么执行的](/sql-language/how-sql-executes/)。
+- `ORDER BY`、`LIMIT` 与分页细节：[排序、空值位置与分页完整指南](/sql-language/guides/sorting-and-pagination/)。
+- 连接、子查询与集合运算：[连接、集合运算与子查询完整指南](/sql-language/guides/joins-set-operations-and-subqueries/)。
+- 分组集、透视、递归与星号列修饰：[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)。
+- 同一主题的写法速查：[查询写法速查](/sql-language/query-patterns/)。
+- 错误码全表：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，用 `public.events` 一张表串起多数小节；示例先删掉同名旧库再重建，整页可以重跑。输出由 `psql -X -P pager=off` 捕获，错误示例先执行 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。
+
+## 准备示例数据
+
+整页共用 `public.events` 表：`id`、`kind`、`user_id`、`amount` 四列，五行数据覆盖两种事件类型与一个空 `amount`。先删掉同名旧库再重建并写入：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, user_id BIGINT, amount DOUBLE);
+INSERT INTO public.events VALUES
+  (1, 'login', 10, 0),
+  (2, 'pay',   10, 120),
+  (3, 'pay',   11, 80),
+  (4, 'login', 12, 0),
+  (5, 'pay',   99, 50);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+## 两种排序写法
+
+一条 `SELECT` 的骨架由 `SELECT` 子句与 `FROM` 子句构成，这两个子句**谁先谁后都可以**，其余子句（`WHERE`、`GROUP BY`、`HAVING`、`WINDOW`、`QUALIFY`、`USING SAMPLE`、`ORDER BY`、`LIMIT`/`OFFSET`）固定跟在后面。先写 `SELECT` 是日常写法；先写 `FROM` 是关系优先写法，两者查询同一张表时结果与计划一致（见后文计划对照）。
+
+SELECT 优先写法，也是最常见的写法：
+
+```sql
+USE analytics;
+SELECT id, kind, amount FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id | kind  | amount
+----+-------+--------
+  1 | login |      0
+  2 | pay   |    120
+  3 | pay   |     80
+  4 | login |      0
+  5 | pay   |     50
+(5 rows)
+```
+
+同一查询换成 FROM 优先写法，结果逐行相同：
+
+```sql
+USE analytics;
+FROM public.events SELECT id, kind, amount ORDER BY id;
+```
+
+```text
+SET
+ id | kind  | amount
+----+-------+--------
+  1 | login |      0
+  2 | pay   |    120
+  3 | pay   |     80
+  4 | login |      0
+  5 | pay   |     50
+(5 rows)
+```
+
+- 两种写法的子句语义完全相同：`SELECT` 列出输出列，`FROM` 指定数据源；谁先写只影响阅读习惯，不改变结果。
+- `FROM` 优先时，`SELECT` 子句仍可省略（此时等价于 `SELECT *`），见下一节的省略规则。
+- 两种写法不能在同一条查询里重复出现：同一子句写两遍返回 `42601`（见错误分支）。
+
+## 子句顺序与省略规则
+
+`FROM` 优先写法里，`SELECT` 子句是**可选的**；`FROM` 之后可以直接跟 `WHERE`、`GROUP BY`、`HAVING`、`WINDOW`、`QUALIFY`、`USING SAMPLE`、`ORDER BY`、`LIMIT` 等尾随子句。一旦写了 `SELECT`，尾随子句就按标准顺序跟在 `SELECT` 之后。
+
+`FROM` 后直接跟 `WHERE`、不写 `SELECT`，等价于 `SELECT *`，过滤条件照样生效：
+
+```sql
+USE analytics;
+FROM public.events WHERE amount >= 100;
+```
+
+```text
+SET
+ id | kind | user_id | amount
+----+------+---------+--------
+  2 | pay  |      10 |    120
+(1 row)
+```
+
+`FROM` 后接 `SELECT`、再跟 `WHERE`，与常见写法结果一致：
+
+```sql
+USE analytics;
+FROM public.events SELECT id, amount WHERE amount >= 100 ORDER BY id;
+```
+
+```text
+SET
+ id | amount
+----+--------
+  2 |    120
+(1 row)
+```
+
+`SELECT` 子句放在 `FROM` 之后时，`GROUP BY`、`HAVING`、`ORDER BY` 按标准顺序跟在 `SELECT` 后面：
+
+```sql
+USE analytics;
+FROM public.events SELECT kind, count(*) AS n, sum(amount) AS total GROUP BY kind ORDER BY kind;
+```
+
+```text
+SET
+ kind  | n | total
+-------+---+-------
+ login | 2 |     0
+ pay   | 3 |   250
+(2 rows)
+```
+
+`WHERE` 不能写 `SELECT` 之前（`FROM ... WHERE ... SELECT ...` 会报错）：`FROM` 之后若要先过滤，过滤条件跟在 `SELECT` 之后；不写 `SELECT` 时才允许 `WHERE` 直接跟在 `FROM` 后。下面两条在 `FROM` 与 `SELECT` 之间插入 `WHERE` 或 `GROUP BY` 的写法都是语法错误：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+FROM public.events WHERE amount >= 100 SELECT id, amount ORDER BY id;
+-- ERROR: 42601
+FROM public.events GROUP BY kind SELECT kind, count(*) AS n;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+```
+
+`ORDER BY` 与 `LIMIT` 等结果修饰既可在 `SELECT` 之后，也可在省略 `SELECT` 的 `FROM` 之后直接出现：
+
+```sql
+USE analytics;
+FROM public.events ORDER BY id DESC LIMIT 2;
+```
+
+```text
+SET
+ id | kind  | user_id | amount
+----+-------+---------+--------
+  5 | pay   |      99 |     50
+  4 | login |      12 |      0
+(2 rows)
+```
+
+子句顺序与省略规则速查：
+
+| 写法 | 是否合法 | 说明 |
+| --- | --- | --- |
+| `SELECT ... FROM ... WHERE ... ORDER BY ...` | 合法 | 标准写法；尾随子句按标准顺序跟着 `FROM` |
+| `FROM ... SELECT ... WHERE ... ORDER BY ...` | 合法 | `FROM` 优先写法；尾随子句按标准顺序跟着 `SELECT` |
+| `FROM ... WHERE ...`（省略 `SELECT`） | 合法 | 等价于 `SELECT *`，过滤条件直接跟在 `FROM` 后 |
+| `FROM ... GROUP BY ...`（省略 `SELECT` 且无聚合） | 被绑定阶段拒绝 | 分组后仍有非聚合列（如 `id`）会报错，见错误分支 |
+| `FROM ... WHERE ... SELECT ...` | 非法 | `WHERE` 不能写在 `SELECT` 之前，报 `42601` |
+| `FROM ... GROUP BY ... SELECT ...` | 非法 | 分组不能在 `SELECT` 之前，报 `42601` |
+| `SELECT ... FROM ... SELECT ...` | 非法 | 同一语句重复写 `SELECT`，报 `42601` |
+| `FROM ... FROM ...` | 非法 | 同一语句重复写 `FROM`，报 `42601` |
+
+## TABLE 简写
+
+`TABLE <表名>` 是 `SELECT * FROM <表名>` 的简写，只接受一个表名（可带 schema 或 catalog 限定），并允许在末尾追加 `ORDER BY` 与 `LIMIT`/`OFFSET` 等结果修饰；不能带 `WHERE`、`SELECT` 或别名。
+
+列出表全部行与全部列：
+
+```sql
+USE analytics;
+TABLE public.events;
+```
+
+```text
+SET
+ id | kind  | user_id | amount
+----+-------+---------+--------
+  1 | login |      10 |      0
+  2 | pay   |      10 |    120
+  3 | pay   |      11 |     80
+  4 | login |      12 |      0
+  5 | pay   |      99 |     50
+(5 rows)
+```
+
+`TABLE` 末尾追加 `ORDER BY` 与 `LIMIT` 的同义写法，与 `SELECT * FROM ... ORDER BY ... LIMIT ...` 一致：
+
+```sql
+USE analytics;
+TABLE public.events ORDER BY id DESC LIMIT 2;
+```
+
+```text
+SET
+ id | kind  | user_id | amount
+----+-------+---------+--------
+  5 | pay   |      99 |     50
+  4 | login |      12 |      0
+(2 rows)
+```
+
+- `TABLE` 的目标只能是表或视图名，不能写表函数、子查询或 `VALUES`。
+- `TABLE` 后带 `WHERE` 报 `42601`；目标不存在报 `42P01`：见错误分支。
+- `TABLE` 不能起别名、不能带列别名，需要这些时改写为 `SELECT`。
+
+## 星号列修饰与 COLUMNS
+
+`SELECT` 的输出列上可以修饰星号：`* EXCLUDE (列, ...)` 从结果里排除列，`* REPLACE (表达式 AS 列, ...)` 用表达式替换同名列，`COLUMNS(<正则>)` 按列名正则选出一组列。三者都可与 `FROM` 优先写法组合。
+
+`EXCLUDE` 去掉不需要的列，其余列按表里顺序输出：
+
+```sql
+USE analytics;
+SELECT * EXCLUDE (user_id) FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id | kind  | amount
+----+-------+--------
+  1 | login |      0
+  2 | pay   |    120
+  3 | pay   |     80
+  4 | login |      0
+  5 | pay   |     50
+(5 rows)
+```
+
+`REPLACE` 用表达式替换同名列，列位置保持不变：
+
+```sql
+USE analytics;
+SELECT * REPLACE (amount * 2 AS amount) FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id | kind  | user_id | amount
+----+-------+---------+--------
+  1 | login |      10 |      0
+  2 | pay   |      10 |    240
+  3 | pay   |      11 |    160
+  4 | login |      12 |      0
+  5 | pay   |      99 |    100
+(5 rows)
+```
+
+`COLUMNS` 用正则挑列，可以直接放在 `SELECT` 列表里，也可以套聚合：
+
+```sql
+USE analytics;
+SELECT COLUMNS('^(id|amount)$') FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id | amount
+----+--------
+  1 |      0
+  2 |    120
+  3 |     80
+  4 |      0
+  5 |     50
+(5 rows)
+```
+
+`COLUMNS` 套聚合时对选中的列逐个聚合，结果为单行：
+
+```sql
+USE analytics;
+SELECT max(COLUMNS('amount')) FROM public.events;
+```
+
+```text
+SET
+ amount
+--------
+    120
+(1 row)
+```
+
+星号修饰也能用在 `FROM` 优先写法里：
+
+```sql
+USE analytics;
+FROM public.events SELECT COLUMNS('^(id|amount)$') ORDER BY id LIMIT 2;
+```
+
+```text
+SET
+ id | amount
+----+--------
+  1 |      0
+  2 |    120
+(2 rows)
+```
+
+- `EXCLUDE` 与 `REPLACE` 里写的列必须存在，未知列报 `42703`；`COLUMNS(<正则>)` 没有匹配到任何列时，是语法或绑定错误，按 SQLSTATE 分支。
+- `COLUMNS(*)` 与 `COLUMNS('...')` 的选择范围是当前 `FROM` 可见的列；需要限定时把表达式放到子查询或 CTE 里。
+- 星号列修饰的完整行为（多列组合、嵌套表达式、与 `GROUP BY` 的交互）见[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)。
+
+## 两种写法的等价与计划对照
+
+`FROM ... SELECT ...` 与 `SELECT ... FROM ...` 不只是结果相同，查询计划也一致：重写不会引入额外的算子。先看 `SELECT` 优先写法的计划：
+
+```sql
+USE analytics;
+EXPLAIN SELECT id, amount FROM public.events WHERE amount >= 100 ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                 explain_value
+---------------+--------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                            +
+               | └── Projection_2, rows=1                                                      +
+               |     └── LanceTableScan_1, path=events.lance, Filters=(amount >= 100.0), rows=1+
+               |
+(1 row)
+```
+
+同一查询的 `FROM` 优先写法，`EXPLAIN` 输出的算子链、过滤下推与排序键完全相同：
+
+```sql
+USE analytics;
+EXPLAIN FROM public.events SELECT id, amount WHERE amount >= 100 ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                 explain_value
+---------------+--------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                            +
+               | └── Projection_2, rows=1                                                      +
+               |     └── LanceTableScan_1, path=events.lance, Filters=(amount >= 100.0), rows=1+
+               |
+(1 row)
+```
+
+- 计划里的 `rows=` 是估算，随统计与数据变化；两段对照只比较算子链、下推条件与排序键，不比较估算值。
+- 想确认某个改写有没有引入额外代价，用 `EXPLAIN` 对照计划，而不是肉眼比较 SQL 文本；方法与下推判定见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)。
+
+## 与连接、CTE 与窗口组合
+
+`FROM` 优先写法可以和连接、CTE、窗口一起用：`FROM` 开头处列出数据源与连接，`SELECT` 列输出列。
+
+自连接取同 `user_id` 的相邻两条记录，把连接条件全部写在 `FROM` 里的 `ON`：
+
+```sql
+USE analytics;
+FROM public.events AS e JOIN public.events AS f
+  ON e.user_id = f.user_id AND e.id < f.id
+SELECT e.id AS earlier, f.id AS later ORDER BY earlier, later;
+```
+
+```text
+SET
+ earlier | later
+---------+-------
+       1 |     2
+(1 row)
+```
+
+`WITH` 写在最前面，CTE 定义完再用 `FROM` 优先写法查它：
+
+```sql
+USE analytics;
+WITH paid AS (SELECT id, amount FROM public.events WHERE kind = 'pay')
+FROM paid SELECT id, amount ORDER BY id;
+```
+
+```text
+SET
+ id | amount
+----+--------
+  2 |    120
+  3 |     80
+  5 |     50
+(3 rows)
+```
+
+窗口函数与 `WINDOW` 子句放在 `SELECT` 之后（`WINDOW` 不能写在 `FROM` 与 `SELECT` 之间）：
+
+```sql
+USE analytics;
+FROM public.events SELECT id, sum(amount) OVER w AS running
+WINDOW w AS (ORDER BY id) ORDER BY id;
+```
+
+```text
+SET
+ id | running
+----+---------
+  1 |       0
+  2 |     120
+  3 |     200
+  4 |     200
+  5 |     250
+(5 rows)
+```
+
+`QUALIFY` 同样放在 `SELECT` 之后，按窗口结果过滤：
+
+```sql
+USE analytics;
+FROM public.events SELECT id, kind QUALIFY row_number() OVER (PARTITION BY kind ORDER BY id) = 1 ORDER BY id;
+```
+
+```text
+SET
+ id | kind
+----+-------
+  1 | login
+  2 | pay
+(2 rows)
+```
+
+## 限制与错误
+
+`FROM` 优先写法与 `TABLE` 简写的限制集中在“子句位置”与“目标形态”两类；错误示例只固定 SQLSTATE 与触发条件，消息文本以当前版本实测为准。
+
+`FROM` 与 `SELECT` 之间不能插入 `WHERE` 或 `GROUP BY`，两者都报 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+FROM public.events WHERE amount >= 100 SELECT id, amount;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+同一语句重复写 `SELECT` 或 `FROM` 同样是语法错误：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT id, kind FROM public.events FROM public.events;
+-- ERROR: 42601
+SELECT id, kind FROM public.events SELECT id;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+```
+
+`TABLE` 不能带 `WHERE`，写 `WHERE` 报 `42601`；目标不存在报 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+TABLE public.events WHERE id = 1;
+-- ERROR: 42P01
+TABLE public.missing_events;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42P01
+```
+
+`EXCLUDE` 与 `REPLACE` 引用了不存在的列都报 `42703`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42703
+SELECT * EXCLUDE (missing_col) FROM public.events;
+-- ERROR: 42703
+SELECT * REPLACE (1 AS missing_col) FROM public.events;
+```
+
+```text
+SET
+ERROR:  42703
+ERROR:  42703
+```
+
+`SELECT` 里既不在 `GROUP BY` 也不在聚合函数里的列，在 `FROM` 优先写法里同样被拒绝，返回 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+SELECT id, kind FROM public.events WHERE id = 1 GROUP BY kind;
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+限制与错误速查：
+
+| 场景 | 结果 | 说明 |
+| --- | --- | --- |
+| `FROM ... WHERE ... SELECT ...` | `42601` | `WHERE` 不能写在 `SELECT` 之前 |
+| `FROM ... GROUP BY ... SELECT ...` | `42601` | 分组不能在 `SELECT` 之前 |
+| `SELECT ... FROM ... SELECT ...` | `42601` | 同一语句重复写 `SELECT` |
+| `FROM ... FROM ...` | `42601` | 同一语句重复写 `FROM` |
+| `TABLE ... WHERE ...` | `42601` | `TABLE` 只接受结果修饰，不接受过滤 |
+| `TABLE <不存在的对象>` | `42P01` | 目标解析不到表或视图 |
+| `SELECT * EXCLUDE (不存在的列)` | `42703` | 列不在可见列里 |
+| `SELECT * REPLACE (表达式 AS 不存在的列)` | `42703` | 被替换的列不存在 |
+| `SELECT` 列既不在 `GROUP BY` 也不在聚合里 | `42804` | 绑定阶段拒绝 |
+
+- `FROM ... GROUP BY <键>`（省略 `SELECT`）在分组键覆盖全部可见列时才合法；分组后仍有非聚合列时返回 `42804`，不是 `42601`。
+- `SELECT` 没有 `FROM` 子句时仍可执行（例如 `SELECT 1 AS answer;`），此时没有 `FROM` 优先写法可言。
+- `WINDOW`、`QUALIFY`、`USING SAMPLE` 是 `SELECT` 之后的尾随子句，不能插在 `FROM` 与 `SELECT` 之间（报 `42601`）。
+
+## 写法核对清单
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 选用写法 | 页内统一用 `SELECT` 优先或 `FROM` 优先；改写时用 `EXPLAIN` 对照计划 |
+| 子句位置 | `WHERE`、`GROUP BY` 只出现在 `SELECT` 之后或省略 `SELECT` 时直接跟 `FROM` |
+| 尾随子句 | `ORDER BY`/`LIMIT` 写在最后，或省略 `SELECT` 时直接跟 `FROM` |
+| `TABLE` 用法 | 只用于 `SELECT * FROM <表>` 的等价场景；需要过滤或别名时改写为 `SELECT` |
+| 星号修饰 | `EXCLUDE`/`REPLACE` 的列存在；`COLUMNS` 正则能匹配到列 |
+| 结果确定性 | 写 `ORDER BY`、聚合或只返回单行 |
+| 错误分支 | 修正位置与列名；按 SQLSTATE 分支，不匹配消息文本 |
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| `FROM t SELECT ...` 和 `SELECT ... FROM t` 有区别吗 | 没有；同一查询的结果与计划一致，计划对照见上文 |
+| `FROM t WHERE ...` 不写 `SELECT` 合法吗 | 合法，等价于 `SELECT *`；但 `FROM t WHERE ... SELECT ...` 非法，`WHERE` 不能在 `SELECT` 之前 |
+| `FROM t GROUP BY k` 为什么不写 `SELECT` 会报错 | 分组后仍有非聚合列时绑定失败；写全 `SELECT` 列或改为聚合 |
+| `TABLE t` 能带 `WHERE` 吗 | 不能，报 `42601`；需要过滤时写 `SELECT * FROM t WHERE ...` |
+| `TABLE t` 能带 `ORDER BY`、`LIMIT` 吗 | 能；它们是结果修饰，可跟在 `TABLE t` 之后 |
+| `COLUMNS` 写在哪里 | 写在 `SELECT` 列表里，可套聚合；不在 `FROM` 里 |
+| 重复写 `SELECT` 或 `FROM` 为什么不吞掉一个 | 是语法错误 `42601`，不会隐式取其中一个 |
+
+## 相关
+
+- [SELECT](/sql-language/dml/select/)：`SELECT` 的完整语法、参数与各子句说明。
+- [SQL 是怎么执行的](/sql-language/how-sql-executes/)：逻辑顺序、集合、过滤与窗口。
+- [排序、空值位置与分页完整指南](/sql-language/guides/sorting-and-pagination/)：`ORDER BY`、`LIMIT` 与分页。
+- [连接、集合运算与子查询完整指南](/sql-language/guides/joins-set-operations-and-subqueries/)：连接、子查询与集合运算。
+- [进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)：分组集、透视、递归与星号列修饰。
+- [查询写法速查](/sql-language/query-patterns/)：常见写法的组合与改写。
+- [用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)：计划对照与下推判定。
+- [错误码](/appendixes/errors/)：SQLSTATE 分类与处理。
+- [查询语句速查](/tutorial/queries/)：按语句组逐条执行并对照实测输出。

@@ -1,0 +1,740 @@
+---
+title: Cohort and retention analysis
+description: "Quick start: define cohorts, build day-offset and weekly retention matrices, channel cohorts, rolling 7-day active users, new versus returning users and longest active streaks on one event table, with psql output and SQLSTATEs."
+sidebar:
+  order: 67
+---
+
+## Scope
+
+After [Aggregation and grouping](/en/tutorial/aggregation/), [Window functions](/en/tutorial/window/), [Reporting queries](/en/tutorial/reporting/) and [Funnel and attribution analysis](/en/tutorial/funnel-analysis/), this page walks through cohort and retention analysis on one user event table: define the events and the definitions, then compute each user's first event day, weekly buckets, day-offset and weekly retention matrices, channel cohorts, rolling 7-day active users, new versus returning users and longest active streaks, and finish with validation queries and cleanup. Aggregation and window syntax is covered in [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/); time bucketing in [Time series analysis](/en/sql-language/guides/time-series/); arithmetic and integer division in the [Operators guide](/en/sql-language/guides/operators/). Examples run in the `public` schema of the `analytics` database; output was captured with `psql -X -P pager=off` and trailing spaces removed. Error examples use `\set VERBOSITY sqlstate` so that only the SQLSTATE is shown.
+
+## 1. Prepare the database and the event table
+
+Recreate the `analytics` database and switch into it: `DROP DATABASE IF EXISTS` and `PURGE DATABASE IF EXISTS` make the preparation block re-runnable, and `PURGE` physically removes the old dataset directory, so run it on the example database only. `public.retention_events` holds 18 activity events for eight users in January 2026, one row per user per active date, with `channel` naming the channel of that activity:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.retention_events (
+  event_id   BIGINT,
+  user_id    VARCHAR,
+  event_date DATE,
+  channel    VARCHAR
+);
+INSERT INTO public.retention_events VALUES
+  ( 1, 'u1', DATE '2026-01-01', 'web'),
+  ( 2, 'u1', DATE '2026-01-02', 'web'),
+  ( 3, 'u1', DATE '2026-01-08', 'web'),
+  ( 4, 'u2', DATE '2026-01-01', 'app'),
+  ( 5, 'u2', DATE '2026-01-04', 'app'),
+  ( 6, 'u2', DATE '2026-01-09', 'web'),
+  ( 7, 'u3', DATE '2026-01-02', 'web'),
+  ( 8, 'u3', DATE '2026-01-10', 'web'),
+  ( 9, 'u4', DATE '2026-01-05', 'app'),
+  (10, 'u4', DATE '2026-01-12', 'app'),
+  (11, 'u4', DATE '2026-01-19', 'app'),
+  (12, 'u5', DATE '2026-01-05', 'web'),
+  (13, 'u6', DATE '2026-01-06', 'app'),
+  (14, 'u6', DATE '2026-01-13', 'app'),
+  (15, 'u7', DATE '2026-01-12', 'web'),
+  (16, 'u7', DATE '2026-01-13', 'web'),
+  (17, 'u8', DATE '2026-01-12', 'web'),
+  (18, 'u8', DATE '2026-01-26', 'web');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+    18
+(1 row)
+
+INSERT 0 18
+```
+
+- Eight users, twelve active dates and eighteen events; the first event day of users `u1` through `u8` ranges from `2026-01-01` to `2026-01-12`.
+- `event_date` is a `DATE` rather than a timestamp: day granularity answers "was the user active on this day"; `event_id` is a stable identifier for ordering only and takes no part in the retention maths.
+- `channel` records the channel of each activity; "first channel" takes the channel on the first event day, see section 7.
+
+## 2. Definitions
+
+Write the definitions down before reading the numbers. This page fixes them as follows:
+
+| Item | Definition on this page | Note |
+| --- | --- | --- |
+| Entity | A user, one row per user | First decide "a person" or "a visit" |
+| Cohort | Users grouped by the calendar week of their first event day | Weeks start on Monday; `DATE_TRUNC('week', ...)` |
+| Retention | The user is still active on day N after the first event day | Offset 0 is the first day; only `DATE` differences |
+| Day offset | `event_date - first_day`, in days | `DATE - DATE` returns `BIGINT` |
+| Week offset | The day offset divided by 7, rounded down | `/` is float division; use `//` for integer division |
+| Active | At least one event on that day | Several events for one user on one day count once |
+| Ratio | The denominator is the cohort size, written in SQL | Do not do it in your head, and do not divide one retained count by another |
+
+Start by computing each user's first event day, last event day and event count to confirm the data shape, then move on to retention:
+
+```sql
+USE analytics;
+SELECT user_id, min(event_date) AS first_day, max(event_date) AS last_day, count(*) AS events
+FROM public.retention_events
+GROUP BY user_id
+ORDER BY first_day, user_id;
+```
+
+```text
+SET
+ user_id | first_day  |  last_day  | events
+---------+------------+------------+--------
+ u1      | 2026-01-01 | 2026-01-08 |      3
+ u2      | 2026-01-01 | 2026-01-09 |      3
+ u3      | 2026-01-02 | 2026-01-10 |      2
+ u4      | 2026-01-05 | 2026-01-19 |      3
+ u5      | 2026-01-05 | 2026-01-05 |      1
+ u6      | 2026-01-06 | 2026-01-13 |      2
+ u7      | 2026-01-12 | 2026-01-13 |      2
+ u8      | 2026-01-12 | 2026-01-26 |      2
+(8 rows)
+```
+
+- The latest `first_day` is `2026-01-12` (`u7`, `u8`), the earliest is `2026-01-01` (`u1`, `u2`); `u5` appears only once, on its first day.
+- `events` and `last_day - first_day` show each user's activity span: `u4` from `01-05` to `01-19`, `u8` from `01-12` to `01-26`.
+- The first event day is the user's cohort assignment; every "day N" or "week N" below is relative to it.
+
+## 3. Weekly buckets of active users and events
+
+Ignoring users and looking at the overall picture, group by calendar week and count active users and events:
+
+```sql
+USE analytics;
+SELECT DATE_TRUNC('week', event_date)::DATE AS week_start, count(DISTINCT user_id) AS active_users, count(*) AS events
+FROM public.retention_events
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+SET
+ week_start | active_users | events
+------------+--------------+--------
+ 2025-12-29 |            3 |      5
+ 2026-01-05 |            6 |      6
+ 2026-01-12 |            4 |      5
+ 2026-01-19 |            1 |      1
+ 2026-01-26 |            1 |      1
+(5 rows)
+```
+
+- The 2025-12-29 week straddles 2025 and 2026, covering events on `2026-01-01`, `01-02` and `01-04`: three users and five events.
+- The 2026-01-05 week is the busiest with six users and six events; the weeks of `2026-01-19` and `2026-01-26` each have one user and one event.
+- `DATE_TRUNC('week', ...)` returns a `TIMESTAMP`; `::DATE` cuts it to a date so output is shorter and comparisons more stable.
+
+## 4. Cohorts and week offsets
+
+A cohort groups users by the week of their first event day, and the week offset uses integer division rounded down. First look at each user's cohort and maximum day offset:
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+)
+SELECT f.user_id,
+       f.first_day,
+       DATE_TRUNC('week', f.first_day)::DATE AS cohort_week,
+       count(*) AS active_days,
+       max(e.event_date - f.first_day) AS max_day_offset
+FROM first_seen f
+JOIN public.retention_events e USING (user_id)
+GROUP BY f.user_id, f.first_day
+ORDER BY f.first_day, f.user_id;
+```
+
+```text
+SET
+ user_id | first_day  | cohort_week | active_days | max_day_offset
+---------+------------+-------------+-------------+----------------
+ u1      | 2026-01-01 | 2025-12-29  |           3 |              7
+ u2      | 2026-01-01 | 2025-12-29  |           3 |              8
+ u3      | 2026-01-02 | 2025-12-29  |           2 |              8
+ u4      | 2026-01-05 | 2026-01-05  |           3 |             14
+ u5      | 2026-01-05 | 2026-01-05  |           1 |              0
+ u6      | 2026-01-06 | 2026-01-05  |           2 |              7
+ u7      | 2026-01-12 | 2026-01-12  |           2 |              1
+ u8      | 2026-01-12 | 2026-01-12  |           2 |             14
+(8 rows)
+```
+
+- `cohort_week` has three values: `2025-12-29` holds `u1`, `u2`, `u3`; `2026-01-05` holds `u4`, `u5`, `u6`; `2026-01-12` holds `u7`, `u8`.
+- `max_day_offset` is the largest day difference from the first event day: `u4` and `u8` both reach 14 days, `u5` stays at 0.
+- `active_days` counts the distinct dates a user appears on; it need not equal the event count, and in this table each user has at most one event per day.
+
+## 5. Retention by day offset (D0, D1, D7, D14)
+
+Convert each user's active days into day offsets relative to the first event day, deduplicate and count per offset. Start with the four key offsets:
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+),
+day_offsets AS (
+  SELECT DISTINCT e.user_id, e.event_date - f.first_day AS day_offset
+  FROM public.retention_events e
+  JOIN first_seen f USING (user_id)
+)
+SELECT count(DISTINCT f.user_id) AS cohort_users,
+       count(DISTINCT CASE WHEN d.day_offset = 0 THEN f.user_id END) AS d0,
+       count(DISTINCT CASE WHEN d.day_offset = 1 THEN f.user_id END) AS d1,
+       count(DISTINCT CASE WHEN d.day_offset = 7 THEN f.user_id END) AS d7,
+       count(DISTINCT CASE WHEN d.day_offset = 14 THEN f.user_id END) AS d14
+FROM first_seen f
+JOIN day_offsets d USING (user_id);
+```
+
+```text
+SET
+ cohort_users | d0 | d1 | d7 | d14
+--------------+----+----+----+-----
+            8 |  8 |  2 |  3 |   2
+(1 row)
+```
+
+- `cohort_users` is 8 and `d0` is 8 for every user: everyone is active once on the first event day.
+- `d1` is 2 (`u1` and `u7` are active the next day), `d7` is 3 (`u1`, `u4`, `u6`) and `d14` is 2 (`u4` and `u8`).
+- The day offset is first deduplicated with `SELECT DISTINCT e.user_id, e.event_date - f.first_day`, then counted with `count(DISTINCT CASE WHEN ...)`; a repeated offset is never counted twice.
+
+List every offset that occurs and express it as a share of the cohort size:
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+),
+day_offsets AS (
+  SELECT DISTINCT e.user_id, e.event_date - f.first_day AS day_offset
+  FROM public.retention_events e
+  JOIN first_seen f USING (user_id)
+)
+SELECT d.day_offset,
+       count(DISTINCT d.user_id) AS retained_users,
+       round(100.0 * count(DISTINCT d.user_id) / (SELECT count(*) FROM first_seen), 1) AS retention_pct
+FROM day_offsets d
+GROUP BY d.day_offset
+ORDER BY d.day_offset;
+```
+
+```text
+SET
+ day_offset | retained_users | retention_pct
+------------+----------------+---------------
+          0 |              8 |           100
+          1 |              2 |            25
+          3 |              1 |          12.5
+          7 |              3 |          37.5
+          8 |              2 |            25
+         14 |              2 |            25
+(6 rows)
+```
+
+- Only six day offsets occur: `0`, `1`, `3`, `7`, `8`, `14`; `u2` on `01-04` is offset 3, and `u2` and `u3` on `01-09` and `01-10` are offset 8.
+- `round(100.0 * ..., 1)` divides in floating point and rounds to one decimal place; the denominator is the whole cohort `8`, not the active users that day.
+- Offset 7 retains 37.5%, above offset 3's 12.5%: "returning some day within the first week" and "returning on day 7" are not monotonic, so the full day-offset list says more than D1/D7/D14 alone.
+
+## 6. Weekly cohort retention matrix
+
+Group users by the week of their first event day, convert each user's active days into week offsets (`(event_date - first_day) // 7`), and count users still active in each week:
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+),
+weekly AS (
+  SELECT f.user_id,
+         DATE_TRUNC('week', f.first_day)::DATE AS cohort_week,
+         (e.event_date - f.first_day) // 7 AS week_offset
+  FROM public.retention_events e
+  JOIN first_seen f USING (user_id)
+)
+SELECT cohort_week,
+       count(DISTINCT user_id) AS cohort_size,
+       count(DISTINCT CASE WHEN week_offset = 0 THEN user_id END) AS w0,
+       count(DISTINCT CASE WHEN week_offset = 1 THEN user_id END) AS w1,
+       count(DISTINCT CASE WHEN week_offset = 2 THEN user_id END) AS w2
+FROM weekly
+GROUP BY cohort_week
+ORDER BY cohort_week;
+```
+
+```text
+SET
+ cohort_week | cohort_size | w0 | w1 | w2
+-------------+-------------+----+----+----
+ 2025-12-29  |           3 |  3 |  3 |  0
+ 2026-01-05  |           3 |  3 |  2 |  1
+ 2026-01-12  |           2 |  2 |  0 |  1
+(3 rows)
+```
+
+- The three cohorts have sizes 3, 3 and 2; `w0` equals the cohort size every time (week 0 contains the first day).
+- The 2025-12-29 cohort retains three users in week 1 (`u1` at offset 7, `u2` and `u3` at offset 8), the 2026-01-05 cohort retains two (`u4` and `u6` at offset 7), and the 2026-01-12 cohort retains none.
+- `(event_date - first_day) // 7` is floor integer division: an offset of 8 days falls in week 1, whereas `/` yields 1.14 and an equality test silently drops the user.
+
+Turn the counts into shares of the cohort size to get the familiar retention matrix:
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+),
+weekly AS (
+  SELECT f.user_id,
+         DATE_TRUNC('week', f.first_day)::DATE AS cohort_week,
+         (e.event_date - f.first_day) // 7 AS week_offset
+  FROM public.retention_events e
+  JOIN first_seen f USING (user_id)
+),
+sizes AS (
+  SELECT cohort_week, count(DISTINCT user_id) AS cohort_size
+  FROM weekly GROUP BY cohort_week
+)
+SELECT w.cohort_week,
+       s.cohort_size,
+       round(100.0 * count(DISTINCT CASE WHEN w.week_offset = 0 THEN w.user_id END) / s.cohort_size, 1) AS w0_pct,
+       round(100.0 * count(DISTINCT CASE WHEN w.week_offset = 1 THEN w.user_id END) / s.cohort_size, 1) AS w1_pct,
+       round(100.0 * count(DISTINCT CASE WHEN w.week_offset = 2 THEN w.user_id END) / s.cohort_size, 1) AS w2_pct
+FROM weekly w
+JOIN sizes s USING (cohort_week)
+GROUP BY w.cohort_week, s.cohort_size
+ORDER BY w.cohort_week;
+```
+
+```text
+SET
+ cohort_week | cohort_size | w0_pct | w1_pct | w2_pct
+-------------+-------------+--------+--------+--------
+ 2025-12-29  |           3 |    100 |    100 |      0
+ 2026-01-05  |           3 |    100 |   66.7 |   33.3
+ 2026-01-12  |           2 |    100 |      0 |     50
+(3 rows)
+```
+
+- The 2025-12-29 cohort is 100% for `w0` and `w1` and 0% for `w2`; the 2026-01-05 cohort is 66.7% and 33.3%; the 2026-01-12 cohort is 0% and 50%.
+- The 100% values come from a denominator of the cohort size and a numerator of `count(DISTINCT user_id)`; `u7` being active on `01-13` (offset 1 day, week 0) does not add anyone to week 1.
+- Small cohorts make percentages jump: the cohorts here have only two or three users, so read `cohort_size` alongside the percentages.
+
+## 7. Channel cohorts
+
+Treat the "first channel" as a grouping dimension: take each user's channel on the first event day, then look at week-1 retention per channel:
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day, min(channel) AS first_channel
+  FROM public.retention_events
+  GROUP BY user_id
+),
+weekly AS (
+  SELECT f.user_id,
+         f.first_channel,
+         (e.event_date - f.first_day) // 7 AS week_offset
+  FROM public.retention_events e
+  JOIN first_seen f USING (user_id)
+)
+SELECT first_channel,
+       count(DISTINCT user_id) AS cohort_users,
+       count(DISTINCT CASE WHEN week_offset = 1 THEN user_id END) AS w1_users,
+       round(100.0 * count(DISTINCT CASE WHEN week_offset = 1 THEN user_id END) / count(DISTINCT user_id), 1) AS w1_pct
+FROM weekly
+GROUP BY first_channel
+ORDER BY first_channel;
+```
+
+```text
+SET
+ first_channel | cohort_users | w1_users | w1_pct
+---------------+--------------+----------+--------
+ app           |            3 |        3 |    100
+ web           |            5 |        2 |     40
+(2 rows)
+```
+
+- The `app` channel has three users (`u2`, `u4`, `u6`) and all three retain in week 1; the `web` channel has five users and retains two (`u1` and `u3`).
+- `first_channel` uses `min(channel)` to take each user's earliest channel; every user has one event on the first day in this table, so `min` is deterministic.
+- Channel and cohort combine: put both `cohort_week` and `first_channel` in the `SELECT` and group by both.
+
+## 8. Rolling 7-day active users
+
+Retention asks "is the user still here on day N of the cohort", while rolling 7-day active users ask "how many distinct users were active in the 7 days ending on a given day". Use a correlated subquery per distinct event date:
+
+```sql
+USE analytics;
+WITH days AS (
+  SELECT DISTINCT event_date FROM public.retention_events
+),
+rolling AS (
+  SELECT d.event_date,
+         (SELECT count(DISTINCT e.user_id)
+          FROM public.retention_events e
+          WHERE e.event_date BETWEEN d.event_date - 6 AND d.event_date) AS rolling_7d_users
+  FROM days d
+)
+SELECT event_date, rolling_7d_users
+FROM rolling
+ORDER BY event_date;
+```
+
+```text
+SET
+ event_date | rolling_7d_users
+------------+------------------
+ 2026-01-01 |                2
+ 2026-01-02 |                3
+ 2026-01-04 |                3
+ 2026-01-05 |                5
+ 2026-01-06 |                6
+ 2026-01-08 |                6
+ 2026-01-09 |                5
+ 2026-01-10 |                6
+ 2026-01-12 |                7
+ 2026-01-13 |                7
+ 2026-01-19 |                3
+ 2026-01-26 |                1
+(12 rows)
+```
+
+- `rolling_7d_users` counts distinct users whose `event_date` lies between the day itself and six days earlier; `2026-01-05` covers `12-30` through `01-05` and returns 5.
+- This is not the sum of daily active counts: `2026-01-08` has one active user that day, but the rolling window covering `01-02` to `01-08` holds six distinct users.
+- Only dates that occur in the event table appear; gap dates such as `01-03` are absent. For a continuous calendar, pad with `generate_series` as shown in [Time series analysis](/en/sql-language/guides/time-series/).
+
+## 9. New versus returning users
+
+Split each day's active users into "first seen that day" and "seen before", the other side of the retention table:
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+)
+SELECT e.event_date,
+       count(DISTINCT CASE WHEN e.event_date = f.first_day THEN e.user_id END) AS new_users,
+       count(DISTINCT CASE WHEN e.event_date > f.first_day THEN e.user_id END) AS returning_users
+FROM public.retention_events e
+JOIN first_seen f USING (user_id)
+GROUP BY e.event_date
+ORDER BY e.event_date;
+```
+
+```text
+SET
+ event_date | new_users | returning_users
+------------+-----------+-----------------
+ 2026-01-01 |         2 |               0
+ 2026-01-02 |         1 |               1
+ 2026-01-04 |         0 |               1
+ 2026-01-05 |         2 |               0
+ 2026-01-06 |         1 |               0
+ 2026-01-08 |         0 |               1
+ 2026-01-09 |         0 |               1
+ 2026-01-10 |         0 |               1
+ 2026-01-12 |         2 |               1
+ 2026-01-13 |         0 |               2
+ 2026-01-19 |         0 |               1
+ 2026-01-26 |         0 |               1
+(12 rows)
+```
+
+- `2026-01-01` has two new users (`u1`, `u2`) and zero returning; `2026-01-05` has two new (`u4`, `u5`); `2026-01-13` has two returning (`u6`, `u7`).
+- The new-user counts sum to the cohort size; a user is counted once per day, which `count(DISTINCT ...)` guarantees.
+- The day's active total is `new_users + returning_users`; this table has no same-day repeats, so the check agrees on every row.
+
+## 10. Longest active streak
+
+Use the classic "date minus row number" grouping to find consecutive active runs: after ordering a user's dates, consecutive dates share the same `event_date - row_number()`, so grouping by it and counting gives the length of each run:
+
+```sql
+USE analytics;
+WITH user_days AS (
+  SELECT DISTINCT user_id, event_date FROM public.retention_events
+),
+grouped AS (
+  SELECT user_id, event_date,
+         event_date - CAST(row_number() OVER (PARTITION BY user_id ORDER BY event_date) AS INTEGER) AS streak_key
+  FROM user_days
+),
+streaks AS (
+  SELECT user_id, streak_key, count(*) AS streak_len, min(event_date) AS streak_start
+  FROM grouped
+  GROUP BY user_id, streak_key
+)
+SELECT user_id, max(streak_len) AS longest_streak
+FROM streaks
+GROUP BY user_id
+ORDER BY longest_streak DESC, user_id;
+```
+
+```text
+SET
+ user_id | longest_streak
+---------+----------------
+ u1      |              2
+ u7      |              2
+ u2      |              1
+ u3      |              1
+ u4      |              1
+ u5      |              1
+ u6      |              1
+ u8      |              1
+(8 rows)
+```
+
+- `u1` and `u7` both have a longest streak of 2 days (`u1` on `01-01` and `01-02`, `u7` on `01-12` and `01-13`); every other user is at 1.
+- `event_date - CAST(row_number() AS INTEGER)` relies on `DATE - INTEGER` returning `DATE`; writing `DATE - BIGINT` returns `42883`, see section 12.
+- `SELECT DISTINCT user_id, event_date` deduplicates first; otherwise several events on one day shift the row numbers and merge non-consecutive dates into one run.
+
+## 11. Validation and cleanup
+
+Before wrapping up, run validation queries to confirm the earlier numbers add up: totals, offset range and duplicate dates:
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day FROM public.retention_events GROUP BY user_id
+)
+SELECT count(*) AS users,
+       (SELECT count(DISTINCT event_date) FROM public.retention_events) AS active_days,
+       (SELECT count(*) FROM public.retention_events) AS events,
+       sum(CASE WHEN first_day IS NULL THEN 1 ELSE 0 END) AS missing_first_day
+FROM first_seen;
+```
+
+```text
+SET
+ users | active_days | events | missing_first_day
+-------+-------------+--------+-------------------
+     8 |          12 |     18 |                 0
+(1 row)
+```
+
+- `users` is 8, `active_days` is 12 and `events` is 18, matching the preparation block; `missing_first_day` is 0, so every user has a first event day.
+- That `users` value is the denominator `cohort_users` from section 5.
+
+Next check the day offsets and duplicate dates: offsets must never be negative, and no user may have more than one event on a date:
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day FROM public.retention_events GROUP BY user_id
+),
+day_offsets AS (
+  SELECT DISTINCT e.user_id, e.event_date - f.first_day AS day_offset
+  FROM public.retention_events e JOIN first_seen f USING (user_id)
+)
+SELECT count(*) AS offset_rows,
+       count(DISTINCT user_id) AS users_with_events,
+       min(day_offset) AS min_offset,
+       max(day_offset) AS max_offset,
+       count(*) FILTER (WHERE day_offset < 0) AS negative_offsets
+FROM day_offsets;
+```
+
+```text
+SET
+ offset_rows | users_with_events | min_offset | max_offset | negative_offsets
+-------------+-------------------+------------+------------+------------------
+          18 |                 8 |          0 |         14 |                0
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT user_id,
+       count(*) AS events,
+       count(DISTINCT event_date) AS active_days,
+       count(*) - count(DISTINCT event_date) AS duplicate_days
+FROM public.retention_events
+GROUP BY user_id
+HAVING count(*) <> count(DISTINCT event_date)
+ORDER BY user_id;
+```
+
+```text
+SET
+ user_id | events | active_days | duplicate_days
+---------+--------+-------------+----------------
+(0 rows)
+```
+
+- `offset_rows` is 18, `min_offset` is 0, `max_offset` is 14 and `negative_offsets` is 0, so the first event day was chosen correctly and the difference is not reversed.
+- The duplicate-date check returns 0 rows, meaning each user has at most one event per day, so `active_days` can be compared to the event count directly.
+- Clean up after validation passes: drop the table, switch back to `hyleon`, then drop and physically purge the `analytics` database:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.retention_events;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+DROP TABLE
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- Once cleanup finishes, the `analytics` database no longer exists; to repeat the walkthrough, start again at section 1.
+
+## 12. Error branches
+
+Errors in retention SQL cluster around dates and division: a wrong `DATE_TRUNC` unit, subtracting a string from a date, subtracting `BIGINT` from a date, an invalid date and integer division by zero. Each is measured below.
+
+Error one: the second argument of `DATE_TRUNC` must be a valid unit; `fortnight` returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT DATE_TRUNC('fortnight', event_date) FROM public.retention_events LIMIT 1;
+-- ERROR: 22P02
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+Error two: a `DATE` is not implicitly converted when subtracted from a string literal, returning `42804`; write the string as `DATE '...'` first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_date - '2026-01-01' FROM public.retention_events LIMIT 1;
+-- ERROR: 42804
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+Error three: no function matches `DATE - BIGINT`, returning `42883`; only `DATE - INTEGER` exists, so cast the row number with `CAST(... AS INTEGER)`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_date - CAST(row_number() OVER (ORDER BY event_date) AS BIGINT) AS d FROM public.retention_events LIMIT 1;
+-- ERROR: 42883
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+Error four: the invalid date literal `2026-02-30` returns `22008`; date literals are validated at parse time:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT DATE '2026-02-30' AS d;
+-- ERROR: 22008
+```
+
+```text
+SET
+ERROR:  22008
+```
+
+Error five: integer division `//` by zero returns `22012`; `/` and `//` by zero yield `Infinity` and an error respectively, so confirm the denominator before computing a ratio:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT (event_date - event_date) // 0 FROM public.retention_events LIMIT 1;
+-- ERROR: 22012
+```
+
+```text
+SET
+ERROR:  22012
+```
+
+- Each of the five errors is marked only on the statement that fails, and `USE analytics` succeeds in the same block; the `SET` line in the output comes from `USE analytics`, while `\set` is a psql meta-command that produces no output.
+- When adding dates and strings, or comparing with `INTERVAL`, convert to the same type first rather than relying on implicit conversion.
+
+## 13. Checklist
+
+- Fix the definitions first: entity, cohort, retention, day offset, week offset and denominator all appear in the prose and the SQL.
+- Take the first event day with `min(event_date)` and the day offset as `event_date - first_day`; deduplicate same-day events first.
+- Compute the week offset with `// 7` rounded down, not `/` which yields fractions.
+- Put the cohort size in the denominator in SQL; use `round(..., 1)` to fix the decimals.
+- For a rolling window, filter by date range in a correlated subquery and count with `count(DISTINCT user_id)`.
+- For streaks, `SELECT DISTINCT user_id, event_date` first, then group by `DATE - INTEGER`.
+- Run the three validation queries — totals, offset range and duplicate dates — before delivering.
+- Clean up the example objects and confirm no database, table or background process is left behind.
+
+## 14. Limits and FAQ
+
+| Limit or question | Measured behaviour | Handling |
+| --- | --- | --- |
+| Wrong `DATE_TRUNC` unit | Returns `22P02` | Use a valid unit such as `day`, `week`, `month`, `quarter`, `year` |
+| `DATE - '2026-01-01'` | Returns `42804` | Write `DATE '2026-01-01'` |
+| `DATE - BIGINT` | Returns `42883` | `CAST(... AS INTEGER)` before subtracting |
+| Invalid date `2026-02-30` | Returns `22008` | Date literals are validated at parse time |
+| Integer division `// 0` | Returns `22012`; `/ 0` yields `Infinity` | Confirm the denominator before computing a ratio |
+| Several events on one day | Without deduplication both counts and row numbers go wrong | `SELECT DISTINCT` or `count(DISTINCT ...)` |
+| Week offset via `/` | Yields fractions like `1.14` and equality misses rows | Use `// 7` |
+| Summing daily active counts over a window | Gives "user-days", not distinct users | Count distinct users over the date range |
+| Very small cohorts | Percentages swing widely | Read `cohort_size` together with the percentage |
+| Gap dates | Results only include dates with events | Use `generate_series` for a continuous calendar |
+
+- Retention versus funnel: retention asks "is the user still here on day or week N", a funnel asks "did the user complete the steps"; both can share one event table.
+- For other long-to-wide rewrites see [Time series analysis](/en/sql-language/guides/time-series/); for bucketing and share reports see [Reporting queries](/en/tutorial/reporting/).
+
+## 15. Related
+
+- [Aggregation and grouping](/en/tutorial/aggregation/)
+- [Window functions](/en/tutorial/window/)
+- [Reporting queries](/en/tutorial/reporting/)
+- [Funnel and attribution analysis](/en/tutorial/funnel-analysis/)
+- [Query patterns](/en/tutorial/query-patterns/)
+- [Sessionization and sequence analysis](/en/tutorial/session-patterns/): derive sessions from out-of-order events with window functions and summarize duration and paths.
+- [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/)
+- [Time series analysis](/en/sql-language/guides/time-series/)
+- [Operators guide](/en/sql-language/guides/operators/)
+- [Error codes](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

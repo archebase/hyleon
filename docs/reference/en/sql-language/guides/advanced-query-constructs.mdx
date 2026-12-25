@@ -1,0 +1,747 @@
+---
+title: Advanced query constructs guide
+description: "Grouping sets, CUBE, ROLLUP and GROUPING, PIVOT and UNPIVOT, recursive CTEs, WITH ORDINALITY, sampling, star modifiers and advanced join constructs with measured behavior, syntax and error branches."
+sidebar:
+  order: 26
+---
+
+## Scope
+
+This guide covers the constructs used when writing more complex queries: multi-dimensional subtotals (`GROUPING SETS`, `CUBE`, `ROLLUP` and `GROUPING`), turning rows into columns (`PIVOT`) and turning columns back into rows (`UNPIVOT`), recursive CTEs, row numbers on a result table (`WITH ORDINALITY`), sampling, star column modifiers (`EXCLUDE`, `REPLACE`, `COLUMNS`), and the boundaries of `LATERAL` and `QUALIFY`. Each construct gets a runnable example with `psql -X -P pager=off` output, then its limits and error branches.
+
+- Logical query order and set semantics: [How SQL executes](/en/sql-language/how-sql-executes/)
+- Aggregation and window functions: [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/), [Query patterns](/en/sql-language/query-patterns/)
+- Window and grouping function catalog: [Aggregation functions](/en/sql-language/functions-and-operators/aggregation/), [Window functions](/en/sql-language/functions-and-operators/window/)
+- Grouping, bucketing and alignment over time: [Time series analysis guide](/en/sql-language/guides/time-series/)
+- Statement syntax: [SELECT](/en/sql-language/dml/select/)
+
+Examples run in the `analytics` database, and every block is self-contained or rebuilds the sample tables first. Output is captured with `psql -X -P pager=off` and trailing spaces are stripped. The first block sets `\set VERBOSITY sqlstate`, so error examples show only the SQLSTATE.
+
+## 1. Example data
+
+The whole page shares six rows in `analytics.public.sales`: two regions and two products. A small organization tree `public.tree` is also created for the recursive CTE section.
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.sales (
+  id BIGINT, region VARCHAR, product VARCHAR, amount BIGINT
+);
+INSERT INTO public.sales VALUES
+  (1, 'east', 'widget', 100),
+  (2, 'east', 'widget', 150),
+  (3, 'east', 'gadget', 200),
+  (4, 'west', 'widget', 50),
+  (5, 'west', 'gadget', 300),
+  (6, 'west', 'gadget', 100);
+CREATE OR REPLACE TABLE public.tree (id BIGINT, parent_id BIGINT, name VARCHAR);
+INSERT INTO public.tree VALUES
+  (1, NULL, 'root'), (2, 1, 'east'), (3, 1, 'west'),
+  (4, 2, 'east-a'), (5, 2, 'east-b'), (6, 3, 'west-a');
+SELECT region, product, amount FROM public.sales ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+ region | product | amount
+--------+---------+--------
+ east   | widget  |    100
+ east   | widget  |    150
+ east   | gadget  |    200
+ west   | widget  |     50
+ west   | gadget  |    300
+ west   | gadget  |    100
+(6 rows)
+```
+
+- `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` return an `ok` result set; `USE` prints as `SET` in psql.
+- `CREATE OR REPLACE` rebuilds the tables, so the page reruns without manual cleanup.
+- Later sections use these two tables; column widths and values reflect this sample data.
+
+## 2. Grouping sets: several subtotals in one query
+
+Each combination of grouping keys in `GROUP BY` is called a grouping set. `GROUPING SETS` lists which grouping sets to compute; the result stacks the rows of every grouping set as if with `UNION ALL`, and the summed-over dimension shows NULL.
+
+```sql
+USE analytics;
+SELECT region, product, sum(amount) AS total
+FROM public.sales
+GROUP BY GROUPING SETS ((region, product), (region), ())
+ORDER BY grouping(region), grouping(product), region NULLS LAST, product NULLS LAST;
+```
+
+```text
+SET
+ region | product | total
+--------+---------+-------
+ east   | gadget  |   200
+ east   | widget  |   250
+ west   | gadget  |   400
+ west   | widget  |    50
+ east   |         |   450
+ west   |         |   450
+        |         |   900
+(7 rows)
+```
+
+- `((region, product), (region), ())` lists three grouping sets: by region and product, by region, and the grand total; the total row has NULL in both `region` and `product`.
+- A blank in a subtotal row is not a group whose value is NULL; tell them apart with `grouping()`, as shown in section 3.
+- List only the grouping sets you need instead of stitching several queries together; one statement sees a consistent version and gives a deterministic result.
+
+`GROUPING SETS` can also list a subset of dimensions, summing `region` and `product` separately:
+
+```sql
+USE analytics;
+SELECT region, product, sum(amount) AS total
+FROM public.sales
+GROUP BY GROUPING SETS ((region), (product), ())
+ORDER BY region NULLS LAST, product NULLS LAST;
+```
+
+```text
+SET
+ region | product | total
+--------+---------+-------
+ east   |         |   450
+ west   |         |   450
+        | gadget  |   600
+        | widget  |   300
+        |         |   900
+(5 rows)
+```
+
+- Each grouping set appears once; when `region` and `product` are both selected but not in the same grouping set, the other dimension is NULL.
+- With NULL data present, a subtotal row and a group whose column is genuinely NULL both display as blank; use `grouping()` to tell them apart (section 3).
+
+## 3. ROLLUP and CUBE
+
+`ROLLUP` is shorthand for a `GROUPING SETS` list: it subtotals column by column from left to right, producing prefix grouping sets such as `(a, b)`, `(a)` and `()`.
+
+```sql
+USE analytics;
+SELECT region, product, sum(amount) AS total, grouping(region, product) AS g
+FROM public.sales
+GROUP BY ROLLUP (region, product)
+ORDER BY g, region NULLS LAST, product NULLS LAST;
+```
+
+```text
+SET
+ region | product | total | g
+--------+---------+-------+---
+ east   | gadget  |   200 | 0
+ east   | widget  |   250 | 0
+ west   | gadget  |   400 | 0
+ west   | widget  |    50 | 0
+ east   |         |   450 | 1
+ west   |         |   450 | 1
+        |         |   900 | 3
+(7 rows)
+```
+
+- `g = 0` is a detail group, `g = 1` is a region subtotal, and `g = 3` is the grand total.
+- A blank in a subtotal row is not necessarily a NULL value; `grouping()` returns a bitmask marking which columns were rolled up.
+
+`CUBE` lists every combination of dimensions: with two dimensions that is `(region, product)`, `(region)`, `(product)` and `()`.
+
+```sql
+USE analytics;
+SELECT region, product, sum(amount) AS total, grouping(region) AS gr, grouping(product) AS gp
+FROM public.sales
+GROUP BY CUBE (region, product)
+ORDER BY gr, gp, region NULLS LAST, product NULLS LAST;
+```
+
+```text
+SET
+ region | product | total | gr | gp
+--------+---------+-------+----+----
+ east   | gadget  |   200 |  0 |  0
+ east   | widget  |   250 |  0 |  0
+ west   | gadget  |   400 |  0 |  0
+ west   | widget  |    50 |  0 |  0
+ east   |         |   450 |  0 |  1
+ west   |         |   450 |  0 |  1
+        | gadget  |   600 |  1 |  0
+        | widget  |   300 |  1 |  0
+        |         |   900 |  1 |  1
+(9 rows)
+```
+
+- `CUBE` output is the complement of `ROLLUP` plus the total: at most `2^n` grouping sets for n dimensions.
+- Combine `grouping(region)` and `grouping(product)` to distinguish detail rows, subtotals along one axis, and the grand total.
+
+## 4. GROUPING: telling subtotal rows from NULL groups
+
+`grouping(col)` returns 0 for a detail group and 1 where that column was rolled up; with several arguments the values are combined as a bitmask. A blank column alone cannot identify a subtotal row, so sorting and filtering should rely on it.
+
+```sql
+USE analytics;
+SELECT region, grouping(region) AS is_total, sum(amount) AS total
+FROM public.sales
+GROUP BY ROLLUP (region)
+HAVING grouping(region) = 1
+ORDER BY is_total, region NULLS LAST;
+```
+
+```text
+SET
+ region | is_total | total
+--------+----------+-------
+        |        1 |   900
+(1 row)
+```
+
+- `HAVING grouping(region) = 1` keeps only the total row; use `= 0` for detail rows, or a condition such as `grouping(region) = 1 OR sum(amount) > 100`.
+- Only on `g = 0` rows is `region` a real grouping key value; on subtotal rows `region` is not a business value and must not be used as one in application code.
+- Without `grouping()`, ordering by `region` leaves subtotal rows and NULL groups where NULL ordering rules put them, so output is unstable; order by `grouping(...)` to make it deterministic.
+
+## 5. PIVOT: rows into columns
+
+The `PIVOT` table clause turns rows into columns using the values of a chosen column. Its shape is `PIVOT (aggregate FOR column IN (value, ...) [GROUP BY column, ...])`; you must write `GROUP BY` to aggregate by the remaining columns:
+
+```sql
+USE analytics;
+SELECT * FROM public.sales
+PIVOT (sum(amount) FOR product IN ('widget', 'gadget') GROUP BY region)
+ORDER BY region;
+```
+
+```text
+SET
+ region | widget | gadget
+--------+--------+--------
+ east   |    250 |    200
+ west   |     50 |    400
+(2 rows)
+```
+
+- Column order follows the order in `IN ('widget', 'gadget')`, not the order in the data; values not listed in `IN` do not appear in the result.
+- Output column names are the grouped column plus the value name by default; alias with `AS`, and with several aggregates the name is `value_alias`.
+
+```sql
+USE analytics;
+SELECT * FROM public.sales
+PIVOT (sum(amount) AS total, count(*) AS n FOR product IN ('widget', 'gadget') GROUP BY region)
+ORDER BY region;
+```
+
+```text
+SET
+ region | widget_total | widget_n | gadget_total | gadget_n
+--------+--------------+----------+--------------+----------
+ east   |          250 |        2 |          200 |        1
+ west   |           50 |        1 |          400 |        2
+(2 rows)
+```
+
+- Each `IN` value pairs with each aggregate alias to create a column: `widget_total`, `widget_n`, `gadget_total`, `gadget_n`.
+- Without `GROUP BY`, `PIVOT` treats every column before the pivot as a grouping key; a table with a unique column such as `id` then produces one row per `id` instead of a region summary, so usually write `GROUP BY` explicitly.
+
+`PIVOT` also works on a subquery result, filtering rows before pivoting:
+
+```sql
+USE analytics;
+SELECT * FROM (SELECT region, product, amount FROM public.sales WHERE amount >= 100) AS p
+PIVOT (sum(amount) FOR product IN ('widget', 'gadget') GROUP BY region)
+ORDER BY region;
+```
+
+```text
+SET
+ region | widget | gadget
+--------+--------+--------
+ east   |    250 |    200
+ west   |        |    400
+(2 rows)
+```
+
+- Rows from the subquery are the input to `PIVOT`: do filtering and joins in the subquery; `west`'s `widget` was filtered out by `amount >= 100`, so its cell is NULL.
+- To get 0 instead of NULL for a missing product, wrap the column in `coalesce(widget, 0)` outside `PIVOT`; `PIVOT` itself returns NULL.
+
+The `PIVOT` statement form `PIVOT table ON column USING aggregate ...` is not available in this build: executing it disconnects the session with `22P02`. Do not use it; use the table clause form above.
+
+## 6. UNPIVOT: columns back into rows
+
+`UNPIVOT` expands a set of columns into `(name, value)` rows, useful for turning a wide table produced by `PIVOT` or `FILTER` back into a long table:
+
+```sql
+USE analytics;
+SELECT * FROM (
+  SELECT region,
+         sum(amount) FILTER (WHERE product = 'widget') AS widget,
+         sum(amount) FILTER (WHERE product = 'gadget') AS gadget
+  FROM public.sales GROUP BY region
+) AS p
+UNPIVOT (total FOR product IN (widget, gadget))
+ORDER BY region, product;
+```
+
+```text
+SET
+ region | product | total
+--------+---------+-------
+ east   | gadget  |   200
+ east   | widget  |   250
+ west   | gadget  |   400
+ west   | widget  |    50
+(4 rows)
+```
+
+- `total FOR product IN (widget, gadget)` puts the value into `total` and the source column name into `product`.
+- `UNPIVOT` skips NULL values by default; write `INCLUDE NULLS` to keep them, or `EXCLUDE NULLS` explicitly to skip them.
+
+```sql
+USE analytics;
+SELECT * FROM (
+  SELECT 'east' AS region, 100::BIGINT AS widget, NULL::BIGINT AS gadget
+) AS p
+UNPIVOT INCLUDE NULLS (total FOR product IN (widget, gadget));
+```
+
+```text
+SET
+ region | product | total
+--------+---------+-------
+ east   | widget  |   100
+ east   | gadget  |
+(2 rows)
+```
+
+- `INCLUDE NULLS` keeps the `gadget` row with an empty value; the default and `EXCLUDE NULLS` output only the non-null row.
+- The value column type is the common type of the input columns; `CAST` mixed types to the same type in the subquery first.
+- `UNPIVOT` is not a standalone statement outside `FROM`; put the wide table in a subquery or CTE first.
+
+## 7. Recursive CTEs
+
+A `WITH RECURSIVE` CTE has two parts: a non-recursive seed query and a recursive query that references the CTE itself. The recursive part runs repeatedly until it produces no new rows. The `RECURSIVE` keyword is required; referencing the CTE without it returns `42804`.
+
+```sql
+USE analytics;
+WITH RECURSIVE series(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT n + 1 FROM series WHERE n < 5
+)
+SELECT n FROM series ORDER BY n;
+```
+
+```text
+SET
+ n
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+(5 rows)
+```
+
+- The seed `SELECT 1` produces the first row; the recursive part `SELECT n + 1 FROM series WHERE n < 5` appends rows until the `WHERE` stops matching.
+- A recursive query must have a terminating condition; otherwise it keeps producing rows until the statement is canceled. An outer `LIMIT` truncates the output but does not stop the recursion itself.
+
+A recursive CTE can also generate a date series as the skeleton for filling gaps:
+
+```sql
+USE analytics;
+WITH RECURSIVE days(d) AS (
+  SELECT DATE '2026-01-01'
+  UNION ALL
+  SELECT d + INTERVAL 1 DAY FROM days WHERE d < DATE '2026-01-04'
+)
+SELECT d FROM days ORDER BY d;
+```
+
+```text
+SET
+     d
+------------
+ 2026-01-01
+ 2026-01-02
+ 2026-01-03
+ 2026-01-04
+(4 rows)
+```
+
+- The termination condition `d < DATE '2026-01-04'` makes the last row `2026-01-04`; adding `INTERVAL 1 DAY` to a DATE keeps the DATE type.
+- The output column type comes from the seed query; a seed written as `DATE '2026-01-01'` yields a DATE in the outer query.
+
+Recursive CTEs handle hierarchical data: walk down from the root while building a path:
+
+```sql
+USE analytics;
+WITH RECURSIVE descendants(id, name, depth, path) AS (
+  SELECT id, name, 0, name FROM public.tree WHERE parent_id IS NULL
+  UNION ALL
+  SELECT t.id, t.name, d.depth + 1, d.path || '/' || t.name
+  FROM public.tree AS t JOIN descendants AS d ON t.parent_id = d.id
+)
+SELECT id, name, depth, path FROM descendants ORDER BY path;
+```
+
+```text
+SET
+ id |  name  | depth |       path
+----+--------+-------+------------------
+  1 | root   |     0 | root
+  2 | east   |     1 | root/east
+  4 | east-a |     2 | root/east/east-a
+  5 | east-b |     2 | root/east/east-b
+  3 | west   |     1 | root/west
+  6 | west-a |     2 | root/west/west-a
+(6 rows)
+```
+
+- The seed selects roots (`parent_id IS NULL`); the recursive query joins `tree` to `descendants` with `t.parent_id = d.id` to attach the next level.
+- `depth` and `path` are computed in the recursive query; names and types come from the CTE's column list.
+- Cycles in the data (a `parent_id` pointing back to an ancestor) make the recursion never stop; track visited ids in the recursive part or cap `depth`.
+
+## 8. WITH ORDINALITY: numbering a result table
+
+Table functions such as `unnest` and `generate_series` can add `WITH ORDINALITY` to pair each row with a 1-based ordinal column:
+
+```sql
+USE analytics;
+SELECT * FROM unnest([10, 20, 30]) WITH ORDINALITY AS t(v, ord);
+```
+
+```text
+SET
+ v  | ord
+----+-----
+ 10 |   1
+ 20 |   2
+ 30 |   3
+(3 rows)
+```
+
+- `AS t(v, ord)` is the column alias list: the result table is named `t` and its two columns are `v` and `ord`.
+- The ordinal starts at 1 and numbers rows in the result table's output order; the table function's order is its own choice and is not a stable ordering contract.
+
+```sql
+USE analytics;
+SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS t(n, ord);
+```
+
+```text
+SET
+ n | ord
+---+-----
+ 1 |   1
+ 2 |   2
+ 3 |   3
+(3 rows)
+```
+
+- `generate_series(1, 3)` produces three integer rows; here `ord` happens to equal `n`, but they differ with another start value.
+- To filter or join by ordinal use `WHERE ord <= k`, not "sort then take rows".
+
+## 9. Sampling
+
+`USING SAMPLE` follows the table reference in `FROM` and samples by row count or percentage. At 100 PERCENT it returns every row, so with `ORDER BY` the output is deterministic:
+
+```sql
+USE analytics;
+SELECT * FROM public.sales USING SAMPLE 100 PERCENT (bernoulli) ORDER BY id;
+```
+
+```text
+SET
+ id | region | product | amount
+----+--------+---------+--------
+  1 | east   | widget  |    100
+  2 | east   | widget  |    150
+  3 | east   | gadget  |    200
+  4 | west   | widget  |     50
+  5 | west   | gadget  |    300
+  6 | west   | gadget  |    100
+(6 rows)
+```
+
+- `USING SAMPLE 100 PERCENT (bernoulli)` keeps each row with a probability; at 100% all rows pass, and `(bernoulli)` is the sampling method.
+- `USING SAMPLE N ROWS` returns at most N rows; which rows are chosen is random and changes between runs or instances, so do not depend on a fixed output.
+- Sample order is not guaranteed; add `ORDER BY` or aggregate the sample when you need deterministic output.
+- Sample counts or percentages are upper bounds or expectations, not exact contracts; use `LIMIT` when you need an exact row count.
+
+## 10. Star column modifiers: EXCLUDE and REPLACE
+
+`SELECT *` can be followed by `EXCLUDE (column, ...)` to drop columns, or `REPLACE (expression AS column, ...)` to substitute columns in the output; both modify only the output columns, not the table definition:
+
+```sql
+USE analytics;
+SELECT * EXCLUDE (product) FROM public.sales WHERE id <= 2 ORDER BY id;
+```
+
+```text
+SET
+ id | region | amount
+----+--------+--------
+  1 | east   |    100
+  2 | east   |    150
+(2 rows)
+```
+
+- `EXCLUDE (product)` drops the `product` column; `WHERE` and `ORDER BY` can still reference excluded columns because they act on the table.
+- `REPLACE (amount * 10 AS amount)` replaces `amount` in the output with a computed value; the column name and position stay the same.
+
+```sql
+USE analytics;
+SELECT * REPLACE (amount * 10 AS amount) FROM public.sales WHERE id <= 2 ORDER BY id;
+```
+
+```text
+SET
+ id | region | product | amount
+----+--------+---------+--------
+  1 | east   | widget  |   1000
+  2 | east   | widget  |   1500
+(2 rows)
+```
+
+- The name after `AS` in `REPLACE` must match the original column name; the replacement expression may reference other columns in the same row.
+- To both exclude and replace, chain them: `SELECT * EXCLUDE (id) REPLACE (amount * 10 AS amount)`; the column order is still the original table order.
+- Modifiers go after the star and before `FROM`; any other position is parsed as a column alias or is a syntax error.
+
+## 11. Combining subqueries, CTEs and windows
+
+An ordinary CTE is defined with `WITH` and referenced by name, and can be referenced several times in one query; computing a share from a summary is a typical use:
+
+```sql
+USE analytics;
+WITH totals AS (
+  SELECT region, sum(amount) AS total FROM public.sales GROUP BY region
+)
+SELECT region, total, total * 100.0 / (SELECT sum(total) FROM totals) AS share_pct
+FROM totals ORDER BY region;
+```
+
+```text
+SET
+ region | total | share_pct
+--------+-------+-----------
+ east   |   450 |        50
+ west   |   450 |        50
+(2 rows)
+```
+
+- The CTE's names and types come from its definition; the outer query references them by name, and `total` within a row is the result of `sum(amount)`.
+- The subquery `(SELECT sum(total) FROM totals)` references the same CTE's summary; with two region rows the shares are 50 and 50.
+
+CTEs combined with window functions are the standard way to take the first row per group: rank in a window, then filter in the outer query.
+
+```sql
+USE analytics;
+WITH ranked AS (
+  SELECT region, amount, row_number() OVER (PARTITION BY region ORDER BY amount DESC) AS rn
+  FROM public.sales
+)
+SELECT region, amount FROM ranked WHERE rn = 1 ORDER BY region;
+```
+
+```text
+SET
+ region | amount
+--------+--------
+ east   |    200
+ west   |    300
+(2 rows)
+```
+
+- `PARTITION BY region ORDER BY amount DESC` ranks within each region by amount descending; the outer `WHERE rn = 1` picks the top row per group.
+- Window functions run before `WHERE`, so a window result cannot be used directly in `WHERE`; wrap it in a CTE or subquery.
+- Ties depend on whether the sort key is unique; for a strict single row add a unique key to `ORDER BY` (for example `amount DESC, id`).
+
+A subquery in `FROM` is likewise a result set the outer query can treat as a table:
+
+```sql
+USE analytics;
+SELECT region, total FROM (
+  SELECT region, sum(amount) AS total FROM public.sales GROUP BY region
+) AS s ORDER BY total DESC, region;
+```
+
+```text
+SET
+ region | total
+--------+-------
+ east   |   450
+ west   |   450
+(2 rows)
+```
+
+- `AS s` is the subquery alias; column names come from the subquery's output.
+- The ordering sits in the outer query and applies to the summarized rows.
+
+## 12. LATERAL and QUALIFY
+
+A `LATERAL` subquery can reference columns of preceding tables, which is handy for per-row aggregation or lookups; the common "top N per group" pattern can also be expressed with `LATERAL`:
+
+```sql
+USE analytics;
+SELECT s.id, l.top_amount
+FROM public.sales AS s,
+LATERAL (SELECT max(amount) AS top_amount FROM public.sales AS x WHERE x.region = s.region) AS l
+ORDER BY s.id LIMIT 3;
+```
+
+```text
+SET
+ id | top_amount
+----+------------
+  1 |        200
+  2 |        200
+  3 |        200
+(3 rows)
+```
+
+- Inside the `LATERAL` subquery you can write `x.region = s.region` to reference the current outer row; a plain subquery cannot do that.
+- The `LATERAL` subquery runs once per outer row and is expensive on large tables; prefer a window function when one can express the same query.
+- Using `ON` after `LATERAL` to set the join condition is also valid; without it, the join is a cross join followed by filtering.
+
+`QUALIFY` filters window function results directly, saving a CTE layer:
+
+```sql
+USE analytics;
+SELECT region, amount, row_number() OVER (PARTITION BY region ORDER BY amount DESC) AS rn
+FROM public.sales
+QUALIFY rn = 1
+ORDER BY region;
+```
+
+```text
+SET
+ region | amount | rn
+--------+--------+----
+ east   |    200 |  1
+ west   |    300 |  1
+(2 rows)
+```
+
+- `QUALIFY` filters after the window function runs; `rn` is an alias defined in the same layer and can be referenced in `QUALIFY`.
+- The equivalent is the CTE in section 11 (rank, then `WHERE rn = 1`); `QUALIFY` is shorter, while the CTE form reads more clearly and is portable across dialects.
+
+## 13. Limits and error branches
+
+| Scenario | Statement | Result |
+| --- | --- | --- |
+| Recursive CTE missing `RECURSIVE` | `WITH t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t ...)` | `42804` |
+| Recursion without a terminating condition | `WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t)` | keeps producing rows until canceled or cut by `LIMIT`; no error |
+| `PIVOT` statement form | `PIVOT table ON column USING aggregate ...` | connection disconnects with `22P02`; not usable |
+| `PIVOT` without `GROUP BY` | `PIVOT (sum(x) FOR c IN (...))` on a table with an `id` column | one row per `id`, not a summary |
+| `PIVOT` `IN` missing a value | `IN ('widget')` while the data has `gadget` | `gadget` is absent, no error |
+| `ROLLUP` confused with NULL groups | order by `region` only | subtotal and NULL group positions are unstable |
+| `UNPIVOT` mixed column types | `IN (widget, gadget)` with different column types | `CAST` the columns to one type first |
+| `WITH ORDINALITY` relies on order | take rows by ordering on `ord` | ordinal follows the result table's order; function order is not guaranteed |
+| `USING SAMPLE` expecting exact rows | treating `USING SAMPLE 3 ROWS` as exactly 3 rows | sampling is random; changes with instance and data |
+| `EXCLUDE` in the wrong position | `SELECT product EXCLUDE (amount)` | parse error `42601` |
+
+Recursion without a terminating condition eventually gets canceled by the client; recurse only when needed and use `generate_series` for closed-form series:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t;
+-- ERROR: 42804
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- Add the `RECURSIVE` keyword: `WITH RECURSIVE t(n) AS (...)`.
+- The termination condition is the `WHERE` inside the recursive query; `LIMIT` only truncates output and does not stop recursion.
+
+Use the `PIVOT` table clause form, with `GROUP BY` written after `FOR ... IN (...)`:
+
+```sql
+USE analytics;
+SELECT * FROM public.sales
+PIVOT (sum(amount) FOR product IN ('widget', 'gadget') GROUP BY region)
+ORDER BY region;
+```
+
+```text
+SET
+ region | widget | gadget
+--------+--------+--------
+ east   |    250 |    200
+ west   |     50 |    400
+(2 rows)
+```
+
+- The statement form `PIVOT public.sales ON region USING sum(amount)` disconnects the session; do not use it.
+- Without `GROUP BY`, the result groups by every remaining table column; with a unique column there is one row per value, not a summary.
+
+## 14. Common pitfalls
+
+| Pitfall | Actual behavior | Advice |
+| --- | --- | --- |
+| Treating a `ROLLUP` subtotal as a detail row | The rolled-up column shows blank | Separate and filter with `grouping()` |
+| Assuming `CUBE` and `ROLLUP` return the same rows | `CUBE` lists all combinations and returns more rows | Pick the summary levels you need |
+| Omitting the `WITH RECURSIVE` keyword | Self-reference returns `42804` | Always write `WITH RECURSIVE` |
+| Recursion with no termination | Recursion continues until canceled | Add a boundary or depth cap in the recursive part's `WHERE` |
+| Using the `PIVOT` statement form | Session disconnects with `22P02` | Use the `PIVOT (...)` table clause with `GROUP BY` |
+| Treating `PIVOT` NULL as 0 | A missing value yields NULL | Wrap with `coalesce` outside `PIVOT` |
+| Assuming `UNPIVOT` keeps nulls | NULLs are skipped by default | Write `INCLUDE NULLS` when needed |
+| Using `ord` as a stable sequence | The ordinal follows the result table's output order | Add an explicit `ORDER BY` for a stable order |
+| Using `USING SAMPLE` like `LIMIT` | Sampling is random and row counts are approximate | Use `LIMIT` for exact counts |
+| Referencing a window alias in `QUALIFY` | Same-layer aliases are usable | Make sure the alias is defined before `QUALIFY` |
+| Using `LATERAL` like a plain subquery | A plain subquery cannot reference outer columns | Write `LATERAL` when an outer row is referenced |
+
+## 15. Checklist
+
+| Item | Pass criterion |
+| --- | --- |
+| Subtotal identification | Every rolled-up dimension has a `grouping()` column and stable output ordering |
+| Grouping set selection | Only the needed grouping sets are listed; `CUBE` vs `ROLLUP` is a deliberate choice |
+| Recursion boundary | The recursive part has a terminating `WHERE` or depth cap, and `RECURSIVE` is written |
+| Pivot direction | `PIVOT (...)` table clause with `GROUP BY` for rows to columns; `UNPIVOT` for columns to rows |
+| Pivot nulls | NULLs from `PIVOT` are wrapped with `coalesce`; `INCLUDE NULLS` for `UNPIVOT` is explicit |
+| Ordinal column | `WITH ORDINALITY` is auxiliary only; result order comes from `ORDER BY` |
+| Sampling | No code depends on the exact row count or order of `USING SAMPLE` |
+| Column modifiers | `EXCLUDE` / `REPLACE` change only output columns, not the table |
+| Windows and CTEs | Window results are not filtered in the same-layer `WHERE`; wrap in a CTE or use `QUALIFY` |
+| Reproducibility | Every example rebuilds its data and matches `psql -X -P pager=off` output |
+
+## 16. Related
+
+- [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/): grouping, frames and aggregation state.
+- [Query patterns](/en/sql-language/query-patterns/): short examples for subtotals, pivoting and common patterns.
+- [How SQL executes](/en/sql-language/how-sql-executes/): logical order of subqueries, CTEs and windows.
+- [Time series analysis guide](/en/sql-language/guides/time-series/): bucketing, gap filling and `ASOF` joins.
+- [SELECT](/en/sql-language/dml/select/): full syntax for `WITH`, set operations and result modifiers.
+- [Aggregation functions](/en/sql-language/functions-and-operators/aggregation/) and [Window functions](/en/sql-language/functions-and-operators/window/): signatures and examples.
+- [Table functions](/en/sql-language/function-guides/table-functions/): the source of `unnest`, `generate_series` and `WITH ORDINALITY`.
+- [Temporary objects and session-only working data guide](/en/sql-language/guides/temporary-objects/): session-local CTEs and intermediate results.
+- [Errors](/en/appendixes/errors/): SQLSTATE classes and client handling.

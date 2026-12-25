@@ -1,0 +1,435 @@
+---
+title: SQL statement processing
+description: How extension statements differ from standard SQL, how SHOW and prepared statements are rewritten and executed, what syntax diagrams and EBNF express, and how statement coverage and new statements are maintained.
+sidebar:
+  order: 6
+---
+
+## Scope
+
+Hyleon adds a set of extension statements on top of standard SQL; clients need no special protocol and send the same SQL, with the service deciding handling by statement content. This page covers how statements are classified, how `SHOW` and prepared statements are rewritten and executed on the server, what syntax diagrams and EBNF express, and how statement coverage and new statements are maintained. For the syntax, parameters and errors of individual statements see [SHOW statements](/en/sql-language/other-statements/show-shortcuts/), [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/), [PREPARE](/en/sql-language/other-statements/prepare/) and the [statement index](/en/appendixes/statement-index/).
+
+Every output on this page is captured with `psql -X -P pager=off` and trailing spaces stripped; error examples start with `\set VERBOSITY sqlstate` so only SQLSTATE is kept. `location` is the absolute path resolved by the server; `MetricsJSON` and `size_bytes` vary with the instance, the data and the execution count, and the prose states only the field meaning.
+
+## Statement kinds
+
+Statements fall into two kinds by how they are handled; the leading words and structure decide, independent of the client driver:
+
+| Kind | Examples | Handling |
+| --- | --- | --- |
+| Extension statements | Lifecycle, indexes, maintenance, statistics, SHOW listing statements, user function declarations | Parsed and executed by Hyleon, or rewritten at parse time into system catalog queries |
+| Standard SQL | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, etc. | Parsed and executed with standard semantics |
+
+| Leading words or structure | Group |
+| --- | --- |
+| `CREATE`, `ALTER`, `DROP` (standard objects) | DDL (standard SQL object definitions) |
+| `CREATE DATABASE`, `CREATE INDEX`, `DROP DATABASE`, `DROP INDEX`, `RESTORE`, `PURGE`, `ALTER TABLE` | DDL (lifecycle and indexes) |
+| `SELECT` | DML (queries) |
+| `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE` | DML (writes) |
+| `SHOW`, `DESCRIBE`, `SUMMARIZE`, `COMMENT` | Other statements (object inspection) |
+| `OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`, `CHECKPOINT` | Other statements (maintenance) |
+| `COPY`, `COPY ... TO`, `EXPORT`, `IMPORT` | Other statements (data transfer) |
+| `ATTACH`, `DETACH`, `CONNECT`, `DISCONNECT`, `EXTERNAL RESOURCE` | Other statements (external data) |
+| `INSTALL`, `LOAD`, `UPDATE EXTENSIONS`, `EXTENSION REPOSITORY` | Other statements (extensions) |
+| `BEGIN`, `COMMIT`, `ROLLBACK`, `SET`, `RESET`, `USE` | Other statements (session state) |
+| `EXPLAIN`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CALL`, `PRAGMA` | Other statements (statement execution) |
+| `CREATE FUNCTION`, `DROP FUNCTION` | Functions and operators (UDF) |
+
+| Category | Statements | Notes |
+| --- | --- | --- |
+| Lifecycle | `CREATE DATABASE`, `DROP DATABASE`, `RESTORE`, `PURGE` | Run under autocommit; return server-defined results, not standard command tags |
+| Indexes | `CREATE INDEX`, `DROP INDEX`, `ALTER TABLE` | An index is a derived object under a catalog; single column; `CREATE INDEX` modes return `Mode`, `Target`, `MetricsJSON` |
+| Maintenance | `OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`, `CHECKPOINT` | Return `Operation`, `Target`, `MetricsJSON` or a summary table; `CHECKPOINT` reports `0A000` in this version; maintain indexes with `CREATE INDEX` modes |
+| SHOW statements | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW INDEXES`, `SHOW CREATE TABLE` | Rewritten to system catalog queries; `SHOW CREATE TABLE` returns rebuild text instead |
+| Data transfer | `COPY`, `EXPORT`, `IMPORT` | File paths on the server; `COPY ... TO` of a dataset uses `FORMAT lance` |
+| User functions | `CREATE FUNCTION ... LANGUAGE C`, `DROP FUNCTION` | Instance-level objects without catalog or schema |
+| Transactions/config | `BEGIN`, `COMMIT`, `ROLLBACK`, `SET`, `SHOW` | Standard-consistent parts follow standard semantics |
+
+## Preparing the example database
+
+Every example on this page runs in the `analytics` database under the `public` schema. First switch back to the default catalog, rebuild `analytics`, create `public.events` with two rows of demo data, then inspect the objects with `SHOW TABLES`:
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `DROP DATABASE`, `PURGE DATABASE`, `DROP TABLE` and `PURGE TABLE` keep the setup re-runnable; `CREATE DATABASE` and `PURGE` return a single-row `ok` result set, `DROP TABLE` and `CREATE TABLE` return command tags, and `INSERT` returns a `Count` result set followed by the `INSERT 0 2` tag.
+- `SHOW TABLES` returns three columns `name`, `state` and `location`, listing only `live` objects; the `state` column shows `dropped` only in the `INCLUDE DROPPED` example below.
+
+## SHOW rewrite
+
+`SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES` and `SHOW INDEXES` are rewritten at parse time into system catalog queries; they are not client-side behaviour. `SHOW CREATE TABLE` returns rebuild text directly rather than another result set. The rewrite changes only how the statement is planned, not permissions, read-only behaviour or result semantics: targets resolve the same way, using the default catalog and schema set by `USE`.
+
+| Need | SHOW form | Equivalent system catalog query |
+| --- | --- | --- |
+| Databases and state | `SHOW DATABASES` | `SELECT datname AS name, state, location FROM pg_catalog.pg_database ORDER BY datname` |
+| Objects in a database | `SHOW TABLES FROM analytics.public` | `SELECT object_name AS name, state, location FROM pg_catalog.pg_relations WHERE object_type = 'table' AND catalog_name = 'analytics' AND schema_name = 'public' AND state = 'live' ORDER BY object_name` |
+| Indexes on a table | `SHOW INDEXES FROM analytics.public.events` | `SELECT index_name, index_type, columns, rows_indexed, size_bytes, details FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name` |
+| Rebuild text | `SHOW CREATE TABLE analytics.public.events` | Composed from `pg_relations` and index info; direct queries expose more columns |
+
+Running the SHOW form and the equivalent query in one block produces identical output line for line, which shows SHOW is just shorter:
+
+```sql
+USE analytics;
+SHOW TABLES FROM analytics.public;
+SELECT object_name AS name, state, location
+FROM pg_catalog.pg_relations
+WHERE object_type = 'table' AND catalog_name = 'analytics' AND schema_name = 'public' AND state = 'live'
+ORDER BY object_name;
+```
+
+```text
+SET
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- Target resolution for SHOW: `SHOW SCHEMAS` takes one name part for `FROM`; `SHOW TABLES` takes zero, one or two parts; `SHOW INDEXES` requires `FROM` and takes one to three parts; `SHOW CREATE TABLE` takes one to three parts. A wrong number of parts or `ON` instead of `FROM` returns `42601`.
+- A missing target is not an error; the result has no rows. To tell "never existed" from "dropped", inspect the `state` column with `INCLUDE DROPPED`.
+- For more columns or custom filters query the [system catalog](/en/internals/system-catalogs/) directly instead of relying on SHOW's fixed columns.
+
+## Inspecting an index and the rebuild text
+
+Create an index on `events`, then look at it through `SHOW CREATE TABLE` and `SHOW INDEXES`. The text from `SHOW CREATE TABLE` writes `CREATE TABLE` first, then lists `CREATE INDEX` statements ordered by index name:
+
+```sql
+USE analytics;
+CREATE INDEX events_idx ON public.events (id);
+SHOW CREATE TABLE analytics.public.events;
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ table_name |                                          create_sql
+------------+----------------------------------------------------------------------------------------------
+ events     | CREATE TABLE "analytics"."public"."events" ("id" BIGINT, "kind" VARCHAR, "event_date" DATE);+
+            | CREATE INDEX "events_idx" ON "analytics"."public"."events" USING BTREE (id);
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            2 |       1335 | {}
+(1 row)
+```
+
+- `CREATE INDEX` returns three columns `Mode` / `Target` / `MetricsJSON`; `rows_indexed` and `size_bytes` in `MetricsJSON` and the values in the following `SHOW INDEXES` come from the same snapshot and vary with data and instance.
+- `SHOW CREATE TABLE` double-quotes the table, column and outer names; `create_sql` is a single text value that psql marks with `+` for continuation.
+- `SHOW INDEXES` lists `live` indexes only; index rows belong to the table and have no lifecycle of their own.
+
+## Lifecycle and INCLUDE DROPPED
+
+`DROP TABLE` is a logical delete: the object state becomes `dropped`, its record and data are kept, and the default listing no longer shows it. With `INCLUDE DROPPED` the `state` column shows `dropped`; `RESTORE TABLE` brings it back to `live` in the default listing. The example then cleans up the demo table:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.show_demo;
+PURGE TABLE IF EXISTS public.show_demo;
+CREATE TABLE public.show_demo (id BIGINT, label VARCHAR);
+DROP TABLE public.show_demo;
+SHOW TABLES FROM analytics.public INCLUDE DROPPED;
+RESTORE TABLE public.show_demo;
+SHOW TABLES FROM analytics.public;
+DROP TABLE public.show_demo;
+PURGE TABLE public.show_demo;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+   name    |  state  |                   location
+-----------+---------+----------------------------------------------
+ events    | live    | /tmp/hyleon-example/analytics/events.lance
+ show_demo | dropped | /tmp/hyleon-example/analytics/show_demo.lance
+(2 rows)
+
+ ok
+----
+(0 rows)
+
+   name    | state |                   location
+-----------+-------+----------------------------------------------
+ events    | live  | /tmp/hyleon-example/analytics/events.lance
+ show_demo | live  | /tmp/hyleon-example/analytics/show_demo.lance
+(2 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `SHOW TABLES` lists `live` objects by default; `INCLUDE DROPPED` lists `dropped` and `live` together and lets `state` tell them apart.
+- `RESTORE TABLE` and `DROP TABLE` return command tags; `PURGE TABLE` returns a single-row `ok` result set.
+- `SHOW CREATE TABLE` does not accept `INCLUDE DROPPED`; adding it returns `42601`.
+
+## DESCRIBE and SUMMARIZE
+
+`DESCRIBE` and `SUMMARIZE` are not SHOW rewrites: the former reads metadata store records and returns the column list, the latter scans data to compute statistics. Both resolve their target by table name and do not go through SHOW's listing columns:
+
+```sql
+USE analytics;
+DESCRIBE public.events;
+SUMMARIZE public.events;
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ event_date  | DATE        | YES  |     |         |
+(3 rows)
+
+ column_name | column_type |    min     |    max     | approx_unique |         avg         |        std         |    q25     |    q50     |    q75     | count | null_percentage
+-------------+-------------+------------+------------+---------------+---------------------+--------------------+------------+------------+------------+-------+-----------------
+ id          | BIGINT      | 1          | 2          |             2 | 1.5                 | 0.7071067811865476 | 1          | 2          | 2          |     2 |            0.00
+ kind        | VARCHAR     | login      | logout     |             2 |                     |                    |            |            |            |     2 |            0.00
+ event_date  | DATE        | 2026-01-01 | 2026-01-02 |             2 | 2026-01-01 12:00:00 |                    | 2026-01-01 | 2026-01-01 | 2026-01-02 |     2 |            0.00
+(3 rows)
+```
+
+- `DESCRIBE` returns column name, type, nullability, key, default and extra info, in table definition order.
+- `SUMMARIZE` scans the data and returns per-column min, max, approximate distinct count, quantiles and null percentage; the values vary with data and scan batches, and are deterministic on a small table.
+- For more columns query the [system catalog](/en/internals/system-catalogs/) directly rather than piecing columns together from SHOW and DESCRIBE.
+
+## Prepared statements
+
+`PREPARE` parses a statement once and binds it to the current session; `EXECUTE` runs it with parameters and `DEALLOCATE` releases it. A prepared statement is a session object: changing sessions in a connection pool requires re-preparing. `PREPARE name (type, ...)` with an explicit type list is not implemented yet and returns `0A000`; use `$1` placeholders and convert types in the expression. Running a statement after it has been released returns `26000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PREPARE q_event AS SELECT id, kind FROM public.events WHERE id = $1;
+EXECUTE q_event(1);
+DEALLOCATE q_event;
+-- ERROR: 26000
+EXECUTE q_event(1);
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+DROP Q_EVENT
+ERROR:  26000
+```
+
+- `PREPARE` returns a single-row `Success` result set, not a command tag; `EXECUTE` returns result rows; `DEALLOCATE` prints a `DROP <NAME IN UPPERCASE>` tag, and releasing a name that does not exist also prints the tag without error.
+- Preparing the same name again redefines the statement without error; `DEALLOCATE ALL` returns `42601`.
+- A prepared statement lives only in its session; in a connection pool, releasing it when a connection is returned is more reliable.
+
+## Syntax diagrams and EBNF
+
+A syntax diagram expresses only statement shape: keywords, optional branches and repetition. Options, defaults and errors go in the parameter table and limits section, not into the diagram. Diagram and EBNF come from the same statement definition; when they disagree, EBNF wins.
+
+| Diagram element | Meaning | Example |
+| --- | --- | --- |
+| Rounded box | Keyword or literal, written as is | `CREATE`, `'s3://...'` |
+| Square box | Sub-rule or placeholder, replaced from the parameter table | table name, expression |
+| Arrow and branch | Left to right; a branch is a choice | optional clause |
+| Loop | Repetition | column list, multiple names |
+| Skip line | Optional segment can be left out | `IF NOT EXISTS` |
+
+| EBNF notation | Meaning | Example |
+| --- | --- | --- |
+| `"..."` | Keyword or literal token, written as is | `"CREATE"` |
+| `<name>` | Sub-rule or placeholder | `<qualified name>` |
+| `? ... ?` | Placeholder | `? expression ?` |
+| `[ ... ]` | Optional, zero or one occurrence | `[ IF NOT EXISTS ]` |
+| `{ ... }` | Repetition, zero or more occurrences | `{ , <name> }` |
+| `( ... )` | Grouping | `( "TEMP" \| "TEMPORARY" )` |
+| `\|` | Alternative | `"ASC" \| "DESC"` |
+| `;` | End of statement | trailing semicolon |
+
+- Each page gives its EBNF complete in a single code block, wrapped and expanded by default; placeholder values, types and defaults are in the parameter table; error conditions are in the limits and errors section.
+- Reading a diagram: follow arrows from the start; pick one branch at a fork; loop as needed at a loop; stop at the end. The diagram says nothing about type checks, defaults, transaction limits or error codes.
+- A statement page has six fixed sections: Syntax → Parameters → Description → Common scenarios and examples → Limits and errors → Related.
+
+## Statement coverage and grammar extension switches
+
+Top-level statement alternatives are registered by category; every alternative has its own page and gaps are recorded in an explicit list, currently empty. Statement pages come in two kinds: pages for lifecycle, index, maintenance and retrieval semantics, and pages covering standard SQL statements; both are maintained from the same statement definition.
+
+- Coverage runs at build time: bilingual pairing, links, completeness of parameters and examples, and generated-artifact drift. The statement index lists every statement page by category for lookup by name.
+- `active_grammar_extensions` controls the grammar extensions loaded at startup and includes `physical_ai` by default; `allow_parser_override_extension` decides parser override behaviour and defaults to `DEFAULT`, with `FALLBACK` and `STRICT` also accepted (case-insensitive). Extension switches only affect whether a statement is recognised, not the semantics of a recognised statement.
+- Both are deployment-level settings: `active_grammar_extensions` cannot be changed at runtime and `SET` returns `55P02`; `allow_community_extensions` is fixed to `false` at startup and `SET` returns `22P02`.
+
+```sql
+\set VERBOSITY sqlstate
+SHOW active_grammar_extensions;
+SHOW allow_parser_override_extension;
+-- ERROR: 55P02
+SET active_grammar_extensions = '[]';
+-- ERROR: 22P02
+SET allow_community_extensions = true;
+```
+
+```text
+ active_grammar_extensions
+---------------------------
+ {physical_ai}
+(1 row)
+
+ allow_parser_override_extension
+---------------------------------
+ DEFAULT
+(1 row)
+
+ERROR:  55P02
+ERROR:  22P02
+```
+
+- Read the current value of `active_grammar_extensions` with `SHOW` or `pg_settings`; the value follows the deployment configuration and the one here is from the verification instance.
+- `SHOW allow_parser_override_extension` prints `DEFAULT`, which skips parser override extensions; `FALLBACK` falls back to the standard parser when an extension override fails, and `STRICT` raises extension parse errors.
+- To change these settings edit the configuration file and restart; do not `SET` them in a session.
+
+## Statement grouping
+
+Statement pages appear in the sidebar, the chapter overview and the [statement index](/en/appendixes/statement-index/); all three share one grouping and order:
+
+| Chapter | Group order | Basis within a group |
+| --- | --- | --- |
+| [DDL](/en/sql-language/ddl/) | Databases → schemas → tables → restore and purge → indexes → views → sequences → types → macros → secrets → triggers → collations | Create → alter → drop within an object; databases, schemas and tables share one lifecycle |
+| [DML](/en/sql-language/dml/) | Queries → writes | Read before write; writes follow insert → update → delete → merge → truncate |
+| [Other statements](/en/sql-language/other-statements/) | Maintenance → data transfer → extensions → session state → object inspection → external data → statement execution | Grouped by purpose, ordered by operation flow |
+
+- DDL expands by object level: databases (CREATE/ALTER/DROP DATABASE), schemas (CREATE/ALTER/DROP SCHEMA), tables (CREATE TABLE, CREATE TABLE ... LOCATION, ALTER TABLE, DROP TABLE), restore and purge (RESTORE, PURGE), indexes (CREATE/DROP INDEX), views (CREATE/ALTER VIEW), sequences (CREATE/ALTER/DROP SEQUENCE), types (CREATE/DROP TYPE), macros (CREATE/DROP MACRO), secrets (CREATE/DROP SECRET), triggers (CREATE/DROP TRIGGER), collations (DROP COLLATION only; there is no CREATE COLLATION, and DROP COLLATION is not implemented and returns `0A000`).
+- The seven groups of other statements: maintenance (`OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`, `CHECKPOINT`); data transfer (`COPY`, `COPY ... TO`, `EXPORT`, `IMPORT`); extensions (`INSTALL`, `LOAD`, `UPDATE EXTENSIONS`, `EXTENSION REPOSITORY`); session state (`BEGIN`/`COMMIT`/`ROLLBACK`, `SET`, `RESET`, `USE`); object inspection (`SHOW` statements, `DESCRIBE`, `SUMMARIZE`, `COMMENT`); external data (`ATTACH`, `DETACH`, `CONNECT`, `DISCONNECT`, `EXTERNAL RESOURCE`); statement execution (`EXPLAIN`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CALL`, `PRAGMA`).
+- Grouping and order do not change parsing rules: every statement parses by its own grammar, and ordering only shapes navigation, chapter overviews and the statement index; change all three together.
+- Grouping does not change support level (see the [capability matrix](/en/appendixes/capability-matrix/)).
+
+## Parsing error triage
+
+Errors from the parsing and binding phases keep only their SQLSTATE. The following small statements trigger a syntax error, a missing object and a missing column respectively:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SHOW TABLES ON public;
+-- ERROR: 42601
+SHOW INDEXES;
+-- ERROR: 42601
+SHOW SCHEMAS FROM analytics.public;
+-- ERROR: 42P01
+SELECT id FROM public.missing_table;
+-- ERROR: 42703
+SELECT missing_col FROM public.events;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42P01
+ERROR:  42703
+```
+
+| Phase | SQLSTATE | Common causes | Check first |
+| --- | --- | --- | --- |
+| Parsing | `42601` | Keywords, parentheses, missing target, old spelling or wrong part count | The statement page syntax and EBNF |
+| Parsing/binding | `42704` | Setting or object name does not exist | The config index or catalog |
+| Binding | `42P01` | Table or view does not exist | Catalog and `search_path` |
+| Binding | `42703` | Column does not exist | Object definition and column case |
+| Binding | `42883` | Function or overload does not exist | Function index and signature |
+| Binding | `42804` | Parameter or option type mismatch | Parameter table and types |
+| Binding/execution | `0A000` | Unsupported capability or database-level DDL in a transaction | Limits section and transaction boundaries |
+| Parsing/execution | `22P02`, `22003` | Parameter or literal format, out of range | Input values and column type |
+
+- Database-level DDL in an explicit transaction returns `0A000` (table, schema, index and column DDL follows the transaction); a statement in a failed transaction returns `25P02`; a write to a read-only catalog returns `25006`.
+- Identify the phase first, then look at the page for that phase instead of guessing across layers; fix parsing errors before checking binding and permissions.
+
+## Adding and adjusting statements
+
+| Step | Action | Check |
+| --- | --- | --- |
+| 1 | Register the group and order in the statement order metadata | Sidebar and index order match |
+| 2 | Add the statement definition and parameters | Syntax, parameters and errors complete |
+| 3 | Add annotations and examples | Examples self-contained, runnable, deterministic |
+| 4 | Generate the statement page and diagram | Generated-artifact checks pass |
+| 5 | Update the statement index and overview | Entry points reachable |
+| 6 | Add the coverage mapping | No coverage gap |
+| 7 | Run the build and checks | All pass |
+
+- Do not hand-edit generated artifacts; ordering and grouping come from one metadata file. Adding or removing a statement page means updating both languages, navigation and related links together.
+- Example output matches psql's default format; error examples use only `-- ERROR: <SQLSTATE>` and `ERROR:  <SQLSTATE>`.
+- Limits state transaction, read-only, permission and unsupported-writing rules.
+
+## Related
+
+- [Writing conventions](/en/preface/conventions/)
+- [DDL](/en/sql-language/ddl/), [DML](/en/sql-language/dml/), [Other statements](/en/sql-language/other-statements/)
+- [SHOW statements](/en/sql-language/other-statements/show-shortcuts/), [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/)
+- [DESCRIBE and SUMMARIZE](/en/sql-language/other-statements/describe-and-summarize/), [PREPARE](/en/sql-language/other-statements/prepare/)
+- [Query execution](/en/internals/execution-and-pushdown/)
+- [System catalogs](/en/internals/system-catalogs/), [Metadata and catalog](/en/internals/metadata/)
+- [Architecture overview](/en/internals/architecture/), [Statement index](/en/appendixes/statement-index/)

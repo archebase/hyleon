@@ -1,0 +1,741 @@
+---
+title: ALTER TABLE
+description: Swap table names, move schemas, set locations, and standard ALTER TABLE forms for types, columns and renames.
+sidebar:
+  order: 90
+---
+
+import Diagram from '@components/Diagram.astro';
+
+Hyleon provides its own `ALTER TABLE` branches: `SWAP WITH`, `SET SCHEMA`, `SET LOCATION`, plus `ADD PARTITION` and `ENABLE MEM_WAL`; rename and add/drop/alter column forms follow standard `ALTER TABLE` syntax (measured support for `ADD/DROP/ALTER COLUMN`, `RENAME COLUMN`, `RENAME TO`). The statement returns a command tag or an `ok` result set, never data rows.
+
+<Diagram
+src="/diagrams/alter-table.svg"
+darkSrc="/diagrams/alter-table-dark.svg"
+alt="ALTER TABLE syntax diagram"
+/>
+
+## Syntax
+
+```text
+alter_table = "ALTER" , "TABLE" , qualified_name_1_3
+            , ( "SWAP" , "WITH" , qualified_name_1_3
+              | "SET" , "LOCATION" , string
+              | "SET" , "SCHEMA" , qualified_name_1_2 ) ;
+```
+
+- `ALTER TABLE <table> SWAP WITH <table>`: Swap the objects that two names point to, without copying data.
+- `ALTER TABLE <table> SET SCHEMA <schema or catalog.schema>`: Move the table row to another schema; may cross catalogs.
+- `ALTER TABLE <table> SET LOCATION '<uri>'`: Parses, but always raises 0A000 at execution time.
+
+## Parameters
+
+| Parameter | Value | Notes | Error condition |
+| --- | --- | --- | --- |
+| `<table>` | 1–3 part qualified name | The table to change. | A parse failure raises a syntax error. |
+| `SWAP WITH <table>` | 1–3 part qualified name | The other table to swap. | Raises an error when the two names are not in the same catalog. |
+| `SET SCHEMA <schema>` | 1 part (current catalog) or 2 parts (`catalog.schema`) | Target schema. | A parse error is raised when the target is not a schema name. |
+| `SET LOCATION '<uri>'` | single-quoted string | Parse only; no move is performed. | Always raises 0A000 at execution time. |
+
+## Description
+
+The semantics of the Hyleon branches:
+
+- `SWAP WITH` swaps at the name level: the ids and locations of both rows stay put; what changes is which object each name points to, and no data is copied. Both names must be tables registered in the same catalog.
+- `SET SCHEMA` changes the catalog/schema of the table row; the location does not move with it and remains the absolute path recorded at table creation. The target schema may be in another catalog.
+- `SET LOCATION` is syntactically valid but always raises 0A000 at execution time: a table's location is fixed when the dataset is created, and moving a dataset would require "copy + switch row", which the current version does not provide.
+
+Forms that Hyleon rejects first:
+
+| 42601 | Hyleon explicitly rejects `RESET`. | Do not write `RESET`; use the current settings for statistics retention. |
+| 42601 | Hyleon explicitly rejects `SET (...)`. | Do not write `SET (...)`. |
+
+These two forms take precedence over the standard `ALTER TABLE`. `ADD/DROP/ALTER COLUMN`, `RENAME COLUMN`, `RENAME TO` and other forms are not among the Hyleon branches and run with the standard syntax; measured output and boundaries follow.
+
+Standard `ALTER TABLE` forms (`ADD/DROP/ALTER COLUMN`, `RENAME COLUMN`, `RENAME TO`) run inside an explicit transaction and commit or roll back with it; Hyleon-specific branches (`SWAP WITH`, `SET SCHEMA`, `ADD PARTITION`, `ENABLE MEM_WAL`) return `0A000` inside a transaction, and `SET LOCATION` always raises `0A000`. Writes on a read-only catalog are rejected (`25006`).
+
+## Common scenarios
+
+### 1. Move a table to another schema
+
+A same-catalog move only changes the metadata store row; the dataset location stays:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+DROP SCHEMA IF EXISTS analytics.staging;
+PURGE SCHEMA IF EXISTS analytics.staging;
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b');
+CREATE SCHEMA analytics.staging;
+ALTER TABLE analytics.public.events SET SCHEMA analytics.staging;
+SELECT schema_name, object_name, location FROM pg_catalog.pg_relations
+WHERE object_type = 'table' AND object_name = 'events' ORDER BY schema_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE SCHEMA
+ ok
+----
+(0 rows)
+
+ schema_name | object_name |                 location
+-------------+-------------+-------------------------------------------
+ staging     | events      | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+After the move the schema is `staging` while `location` remains the path recorded at table creation.
+
+### 2. Move a table to another catalog's schema
+
+The two-part `SET SCHEMA` form can target another catalog; the table row moves to that catalog's schema and the dataset location stays:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_move;
+PURGE DATABASE IF EXISTS analytics_move;
+DROP DATABASE IF EXISTS analytics_archive;
+PURGE DATABASE IF EXISTS analytics_archive;
+CREATE DATABASE analytics_move LOCATION '/tmp/hyleon-example/db-move';
+CREATE DATABASE analytics_archive LOCATION '/tmp/hyleon-example/db-archive';
+CREATE TABLE analytics_move.public.events (id BIGINT);
+INSERT INTO analytics_move.public.events VALUES (7);
+ALTER TABLE analytics_move.public.events SET SCHEMA analytics_archive.public;
+SELECT schema_name, object_name FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics_archive' AND object_type = 'table' ORDER BY object_name;
+SELECT id FROM analytics_archive.public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+ schema_name | object_name
+-------------+-------------
+ public      | events
+(1 row)
+
+ id
+----
+  7
+(1 row)
+```
+
+The table now appears in `analytics_archive.public` and its data reads back ( `id = 7`).
+
+### 3. Swap two table names
+
+`SWAP WITH` supports name-level rollback without copying data. Create two tables, swap their names and read both back:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_shadow;
+PURGE TABLE IF EXISTS public.events_shadow;
+DROP TABLE IF EXISTS public.events_swap_a;
+PURGE TABLE IF EXISTS public.events_swap_a;
+CREATE TABLE public.events_swap_a (id BIGINT, label VARCHAR);
+INSERT INTO public.events_swap_a VALUES (1, 'live');
+CREATE TABLE public.events_shadow AS SELECT 2::BIGINT AS id, 'shadow' AS label;
+ALTER TABLE public.events_swap_a SWAP WITH public.events_shadow;
+SELECT 'events_swap_a' AS name, id, label FROM public.events_swap_a
+UNION ALL SELECT 'events_shadow' AS name, id, label FROM public.events_shadow
+ORDER BY name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SELECT 1
+ ok
+----
+(0 rows)
+
+     name      | id | label
+---------------+----+--------
+ events_shadow |  1 | live
+ events_swap_a |  2 | shadow
+(2 rows)
+```
+
+The swap only redirects names: `events_swap_a` now points to the data of the original `events_shadow` and vice versa; ids and locations of both rows are unchanged.
+
+### 4. Error branches (measured)
+
+A missing `SWAP WITH` target returns `42P01`; a cross-catalog swap returns `0A000`; `SET LOCATION` returns `0A000`; `RESET` and `SET (...)` are rejected with `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+ALTER TABLE analytics.public.events_swap_a SWAP WITH analytics.public.missing;
+-- ERROR: 0A000
+ALTER TABLE analytics.public.events_swap_a SET LOCATION '/tmp/hyleon-example/analytics/events-v2.lance';
+-- ERROR: 42601
+ALTER TABLE analytics.public.events_swap_a RESET (statistics_retention);
+-- ERROR: 42601
+ALTER TABLE analytics.public.events_swap_a SET (statistics_retention = 30);
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  0A000
+ERROR:  42601
+ERROR:  42601
+```
+
+To change location, create a table at the target location or register an existing dataset with `CREATE TABLE ... LOCATION`; for a cross-catalog swap first bring both tables into the same catalog.
+
+### 5. Read-only database rejects moves
+
+A read-only copy does not write the catalog; `SET SCHEMA` on a table in a read-only copy returns `25006` while reads still work:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_ro2;
+PURGE DATABASE IF EXISTS analytics_ro2;
+DROP DATABASE IF EXISTS analytics_src2;
+PURGE DATABASE IF EXISTS analytics_src2;
+CREATE DATABASE analytics_src2 LOCATION '/tmp/hyleon-example/db-src2';
+CREATE TABLE analytics_src2.public.events (id BIGINT);
+INSERT INTO analytics_src2.public.events VALUES (1);
+CREATE DATABASE analytics_ro2 LOCATION '/tmp/hyleon-example/db-src2' WITH (READ_ONLY = true);
+-- ERROR: 25006
+ALTER TABLE analytics_ro2.public.events SET SCHEMA public;
+SELECT id FROM analytics_ro2.public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+ERROR:  25006
+ id
+----
+  1
+(1 row)
+```
+
+### 6. Rename add columns
+
+Outside the Hyleon-specific branches, `ALTER TABLE` follows standard syntax, such as `ADD COLUMN` and `RENAME TO`; the measured standard-branch section below shows outputs. Renaming only changes names; location and id stay unchanged.
+
+### 7. Enable MemWAL (measured)
+
+`ALTER TABLE <table> ENABLE MEM_WAL` attaches the table's dataset to buffered writes (MemWAL): later writes land in the buffer first and are merged into a data version by reads or `OPTIMIZE`. Running it again on an already enabled table is idempotent and returns an `ok` result set; data and version do not change:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.wal_demo;
+PURGE TABLE IF EXISTS public.wal_demo;
+CREATE TABLE public.wal_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.wal_demo VALUES (1, 'a'), (2, 'b');
+ALTER TABLE public.wal_demo ENABLE MEM_WAL;
+ALTER TABLE public.wal_demo ENABLE MEM_WAL;
+SELECT id, label FROM public.wal_demo ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+- The first `ENABLE MEM_WAL` switches the dataset to buffered writes; the second on the same table returns `ok` without error.
+- New tables already enable buffered writes by default, so creating the table here and running `ENABLE MEM_WAL` both leave query results unchanged; the branch is mainly for migrating historical datasets (for example ones exported with `COPY ... (FORMAT lance)` and registered through `CREATE TABLE ... LOCATION`) to buffered writes.
+- For a primary key table it first checks that the key columns hold no duplicate values; duplicates are refused, so clean them up before enabling.
+- Partitioned tables, remote namespace tables and read-only catalogs do not support this branch and return `0A000`, `0A000` and `25006` respectively; a missing table returns `42P01`.
+- It must run under autocommit; inside an explicit transaction it returns `0A000`.
+
+### 8. Add a partition leaf (measured)
+
+`ALTER TABLE <table> ADD PARTITION <name> VALUES FROM (<lower>) TO (<upper>)` registers an integer range on a table created with `PARTITIONED BY` and creates the matching partition leaf dataset; the statement returns an `ok` result set. The example creates a partitioned table, adds one partition leaf and reads the partition fields from `EXPLAIN`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.part_demo;
+PURGE TABLE IF EXISTS public.part_demo;
+CREATE TABLE public.part_demo (event_id BIGINT, payload VARCHAR) PARTITIONED BY (event_id);
+ALTER TABLE public.part_demo ADD PARTITION p_0_100 VALUES FROM (0) TO (100);
+EXPLAIN SELECT event_id FROM public.part_demo WHERE event_id = 50;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ ok
+----
+(0 rows)
+
+  explain_key  |                                                                           explain_value
+---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=p_0_100, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=1, Partition Pruned=0, Filters=(event_id = 50), rows=0+
+               |
+(1 row)
+```
+
+- The range name is an identifier and the range is written `FROM (<lower>) TO (<upper>)`; `lower` must be below `upper` and must not overlap an existing partition. Adding the same range name again returns `58030`.
+- A partition leaf is an empty dataset under `__partitions/<range name>` in the table dataset directory; once leaves exist, reads on the table switch to the leaves while writes still land in the table dataset, so written rows are invisible through the table.
+- This version has no `DROP PARTITION` statement and writing it returns `42601`; `SORTED BY` on `CREATE TABLE` returns `42P01`.
+- For partition key constraints, read and write boundaries, cleanup and `WITH` options, see the [Partitioned tables and partition leaves guide](/en/sql-language/guides/partitioned-tables/).
+
+## Standard ALTER TABLE branches (measured)
+
+Outside Hyleon's own branches, other forms run with standard `ALTER TABLE` syntax. The examples below run in order on the same instance; output is captured with `psql -X -P pager=off` and trailing spaces stripped. Create and switch database first:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+Prepare the demo table and add column `extra`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE TABLE public.alter_demo (id BIGINT, note VARCHAR);
+INSERT INTO public.alter_demo VALUES (1, 'a'), (2, 'b');
+ALTER TABLE public.alter_demo ADD COLUMN extra INTEGER;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ALTER TABLE
+```
+
+Change column `note` to `TEXT`:
+
+```sql
+ALTER TABLE public.alter_demo ALTER COLUMN note TYPE TEXT;
+```
+
+```text
+ALTER TABLE
+```
+
+Rename column `note` to `label`:
+
+```sql
+ALTER TABLE public.alter_demo RENAME COLUMN note TO label;
+```
+
+```text
+ALTER TABLE
+```
+
+Drop column `extra`:
+
+```sql
+ALTER TABLE public.alter_demo DROP COLUMN extra;
+```
+
+```text
+ALTER TABLE
+```
+
+Rename the table to `alter_demo_renamed`:
+
+```sql
+ALTER TABLE public.alter_demo RENAME TO alter_demo_renamed;
+```
+
+```text
+ALTER TABLE
+```
+
+Inspect the final schema and read back data:
+
+```sql
+DESCRIBE public.alter_demo_renamed;
+SELECT id, label FROM public.alter_demo_renamed ORDER BY id;
+```
+
+```text
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ label       | VARCHAR     | YES  |     |         |
+(2 rows)
+
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+| Standard form | Measured output | Note |
+| --- | --- | --- |
+| `ADD COLUMN extra INTEGER` | `ALTER TABLE` | New column added to schema |
+| `ALTER COLUMN note TYPE TEXT` | `ALTER TABLE` | Type changed; display type normalises to VARCHAR |
+| `RENAME COLUMN note TO label` | `ALTER TABLE` | Column renamed with data kept |
+| `DROP COLUMN extra` | `ALTER TABLE` | Column removed |
+| `RENAME TO alter_demo_renamed` | `ALTER TABLE` | Table renamed with data kept |
+| `DESCRIBE` | Column list | Inspect rename and type change result |
+| Standard `ALTER TABLE` inside explicit transaction | `ALTER TABLE` | Structural change rolls back with the transaction |
+| `SET LOCATION` | `0A000` | Current version does not move datasets |
+
+Measured output for `ALTER TABLE` inside an explicit transaction followed by rollback:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+ALTER TABLE public.alter_demo_renamed ADD COLUMN tx_col INTEGER;
+ROLLBACK;
+SELECT count(*) AS tx_col_present
+FROM information_schema.columns
+WHERE table_name = 'alter_demo_renamed' AND column_name = 'tx_col';
+```
+
+```text
+SET
+BEGIN
+ALTER TABLE
+ROLLBACK
+ tx_col_present
+----------------
+              0
+(1 row)
+```
+
+- `ALTER TABLE` returns the `ALTER TABLE` command tag; after `ROLLBACK` the new column is absent and `tx_col_present` is 0. Without `ROLLBACK`, the column remains after `COMMIT`.
+
+`SET LOCATION` still always reports `0A000`:
+
+```sql
+CREATE OR REPLACE TABLE public.loc_probe (id BIGINT);
+-- ERROR: 0A000
+ALTER TABLE public.loc_probe SET LOCATION '/tmp/hyleon-example/loc-moved';
+```
+
+```text
+CREATE TABLE
+ERROR:  0A000
+```
+
+## Limitations
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| `42P01` | Swap target missing or table missing | Confirm both tables are in the same catalog and registered; check catalog and `pg_relations` |
+| `0A000` | Names not in same catalog when swapping; `SET LOCATION` unsupported | Swap within same catalog; create at target or register existing with `CREATE TABLE ... LOCATION` |
+| `42601` | `RESET` or `SET (...)` rejected early; syntax error | Omit `RESET`/`SET (...)` and check current settings; compare syntax and standard forms |
+| `25006` | Read-only replica/catalog table state transition or writes | Run only on writable database owning the location |
+| `ALTER COLUMN ... TYPE` fails | Type conversion unavailable or variable-array lengths differ | Confirm convertibility and data lengths, then run under autocommit |
+| Column unreadable after `DROP COLUMN` | Column removed | Check dependent queries and back up or rebuild first |
+| Catalog type differs after type change | Declared and system catalog display types differ | Compare `DESCRIBE` and `information_schema.columns` |
+| Table or column missing | Renamed earlier; old names still used | Update queries and migration scripts with new names |
+| `42703` / `42P07` / `58030` | Column missing or old name / target table exists / duplicate new column (measured as `58030`, not `42701`) | Update query columns / rename or clean old objects / choose new column name |
+| `42804` / `22023` | Incompatible column cast / invalid type parameters | Convert to compatible type or rebuild table / check type and precision |
+| `58030` | IO failure when changing column type or rewriting data | Check storage and permissions |
+| `ALTER TABLE RESET` / `ALTER TABLE SET (...)` | Explicitly rejected | Use supported settings or rewrite configuration |
+| Swap fails / readback mismatch | Tables not in same catalog or missing target / query not updated after rename or type change | Check names and registration / update SQL and client mapping |
+
+## Parameter checks
+
+| Parameter or operation | Check | Common issue |
+| --- | --- | --- |
+| Target table name | 1–3-part qualified name | Typo or old name |
+| ADD COLUMN / DROP COLUMN | Column name and type / dependent queries and backups | Duplicate column / accidental column drop |
+| ALTER COLUMN TYPE | Convertibility of types | Incompatible data |
+| RENAME COLUMN / RENAME TO | New column unique / new table unique | Duplicate column / target exists |
+| SWAP WITH | Both tables in same catalog and registered | Cross-catalog error |
+| SET SCHEMA | Target schema exists or creatable | Schema missing |
+| SET LOCATION | Fixed `0A000` in current version | Assuming data moves |
+| Transaction mode / read-only catalog | Standard `ALTER TABLE` rolls back with the transaction; Hyleon-specific branches return `0A000` inside a transaction / no write operations | Assuming rollback cleaned up / rejected |
+| Type display / data retained | DESCRIBE vs catalog / readback after rename | Misjudged type / old names used |
+| Migration scripts | Update renames and type changes together | Old scripts fail |
+
+- Standard `ALTER TABLE` forms (add/alter column, rename) commit or roll back with the transaction: inside a transaction they can be rolled back as a batch and `COMMIT` keeps the change. Hyleon-specific branches (`SWAP WITH`, `SET SCHEMA`, `ADD PARTITION`, `ENABLE MEM_WAL`) run under autocommit and return `0A000` inside a transaction.
+- Read-only catalogs reject `SET SCHEMA` and standard writes; `SET LOCATION` is fixed `0A000` — create a new table or copy then switch.
+- `RESET` and `SET (...)` are explicitly rejected — do not add them to migration scripts; `SWAP WITH` requires both tables registered in the same catalog.
+- `SET SCHEMA` does not move data and location stays at table creation; changing column types rewrites data — back up or confirm repeatability first.
+- Variable arrays converted to fixed require matching existing lengths; after renames update SQL, views, indexes and client mappings.
+- After column type changes compare `DESCRIBE` and `information_schema.columns`; check `pg_relations` state and dependent objects before and after execution.
+
+## Common questions
+
+| Question | Answer |
+| --- | --- |
+| Does ALTER TABLE support only these branches | Own branches are SWAP WITH, SET SCHEMA, SET LOCATION, ADD PARTITION and ENABLE MEM_WAL; standard branches run as standard ALTER TABLE, with measured ADD/DROP/ALTER COLUMN and RENAME |
+| Can column types change / can columns be added and dropped | Yes, `ALTER COLUMN ... TYPE`; variable-to-fixed requires equal lengths / yes, `ADD COLUMN` and `DROP COLUMN` both return ALTER TABLE |
+| Can columns and tables be renamed / does data survive type changes | Yes, `RENAME COLUMN` and `RENAME TO` work / yes, readback validates data |
+| Can it run in a transaction / can table location move | Standard `ALTER TABLE` (add/alter column, rename) commits or rolls back with the transaction; Hyleon-specific branches (`SWAP WITH`, `SET SCHEMA`, `ADD PARTITION`, `ENABLE MEM_WAL`) return `0A000` inside a transaction / `SET LOCATION` returns `0A000`; create or register instead |
+| Does SET SCHEMA move data / does SWAP WITH copy data | No, metadata store row only and location unchanged / no, only swaps name targets |
+| Can read-only catalogs alter tables / can RESET change statistics settings | No, writes rejected / explicitly rejected |
+| Do old queries work after renames / do type changes affect indexes | No, update queries and scripts / structural changes touch data — recheck indexes and queries afterwards |
+| How to handle failures | Locate by SQLSTATE; roll back inside transactions and retry under autocommit |
+
+| Task | Statement combination | Check |
+| --- | --- | --- |
+| Add column and inspect structure | ADD COLUMN → DESCRIBE | New column appears |
+| Read back after type change | ALTER COLUMN TYPE → SELECT | Values readable |
+| Rename column / rename table | RENAME COLUMN → query new column / RENAME TO → query new table | Old queries updated / views and scripts updated |
+| Drop unused column | Back up → DROP COLUMN → query | Dependent objects handled |
+| Move across schemas | SET SCHEMA → query pg_relations | location unchanged |
+| Swap two tables | SWAP WITH → query both tables | Same catalog and registered |
+| Change structure | Standard ALTER TABLE may run in a transaction; Hyleon-specific branches under autocommit | Hyleon-specific branches return `0A000` inside explicit transaction |
+| DDL in transaction / set location | BEGIN → ALTER TABLE ADD COLUMN → ROLLBACK / SET LOCATION | After rollback the column is gone / expect `0A000`, create or register instead |
+| Read-only table / clean old tables | Run on read-only catalog / DROP TABLE or DROP VIEW | Expect rejection; use writable instance / views use DROP VIEW |
+
+## Migration records
+
+| Field | Content |
+| --- | --- |
+| Changed objects | catalog, schema, table name, column name |
+| Change type | Add column, drop column, type change, rename, move or swap |
+| Execution mode | Standard ALTER TABLE forms may run in a transaction; Hyleon-specific branches must run under autocommit |
+| Statement and output | Executed `ALTER TABLE`; command tag or SQLSTATE |
+| Data and type checks | Row counts and sample readback; `DESCRIBE` vs `information_schema` |
+| Dependency updates | SQL, views, indexes, client mappings |
+| Rollback plan | Old structure backup or rebuild steps |
+| Time and version | Execution time, version and footer commit |
+
+- Drop views with `DROP VIEW`; `DROP TABLE` on a view returns `42P01`; check dependent views, queries and index definitions before renaming tables or columns.
+- Recheck dependent views and retrieval functions after column type changes; confirm default and NULL semantics after adding columns.
+- Confirm no query, view or export script references a column before dropping it; verify both name targets after swapping tables.
+- Read-only catalog objects are shared read-only — do not alter structures; rerun key queries and `EXPLAIN` after structural changes.
+
+| Goal | Command |
+| --- | --- |
+| Inspect column definitions | `DESCRIBE public.alter_demo_renamed;` |
+| Check system catalog types | `information_schema.columns` |
+| Check object location and state | `pg_catalog.pg_relations` |
+| Check readback / indexes | `SELECT ... ORDER BY` / `SHOW INDEXES FROM ...` |
+| Check current catalog / version | `SELECT current_database();` / `SELECT version();` |
+| Verify in-transaction rollback | BEGIN → ALTER TABLE → ROLLBACK → expect the column absent |
+| Verify read-only rejection | Run write on read-only catalog |
+| Check dependencies | Query view and index definitions |
+
+## ALTER TABLE drills
+
+| Drill step | Action | Pass criterion |
+| --- | --- | --- |
+| 1 Confirm database | SELECT current_database() | Context correct |
+| 2 Prepare example table | CREATE OR REPLACE TABLE | Table created |
+| 3 Inspect structure | DESCRIBE table | Columns complete |
+| 4 Add column | ALTER TABLE ADD COLUMN | Returns ALTER TABLE |
+| 5 Verify add | DESCRIBE table | New column appears |
+| 6 Change column type | ALTER COLUMN TYPE | Returns ALTER TABLE |
+| 7 Read back | SELECT with ORDER BY | Values match expectation |
+| 8 Compare catalogs | information_schema.columns | Type mapping correct |
+| 9 Rename column | RENAME COLUMN | Returns ALTER TABLE |
+| 10 Query new column | SELECT new column | Old column errors |
+| 11 Rename table | RENAME TO | Returns ALTER TABLE |
+| 12 Query new table | SELECT new table | Old table errors |
+| 13 Back up before drop | Export or copy | Recoverable |
+| 14 Drop column | DROP COLUMN | Returns ALTER TABLE |
+| 15 Verify drop | DESCRIBE table | Column removed |
+| 16 Move across schemas | SET SCHEMA | Returns ALTER TABLE |
+| 17 Check location | pg_relations.location | Unchanged |
+| 18 Swap table names | SWAP WITH | Returns ALTER TABLE |
+| 19 Check both tables | Query both tables | Data targets match |
+| 20 Try in transaction | ALTER after BEGIN → ROLLBACK | Structure unchanged after rollback |
+| 21 Transaction recovery | Re-query after ROLLBACK | Session normal |
+| 22 Read-only attempt | Run on read-only catalog | Returns 25006 |
+| 23 SET LOCATION attempt | Run SET LOCATION | Returns 0A000 |
+| 24 RESET attempt | Run RESET | Returns 42601 |
+| 25 SET option attempt | Run SET (...) | Returns 42601 |
+| 26 Type conflict check | Incompatible cast | Handle by SQLSTATE |
+| 27 Variable to fixed | Equal-length data | Conversion succeeds |
+| 28 Check dependencies | View and index definitions | Inventory complete |
+| 29 Clean examples | Drop example tables | Environment restored |
+| 30 Record change | Record statements, output and version | Fields complete |
+
+| Change plan check | Requirement | Risk |
+| --- | --- | --- |
+| Target table name | Qualified name accurate | Typo or old name |
+| Add column | Unique name and explicit type | Duplicate name (measured as 58030) |
+| Drop column | No dependent queries | Data loss |
+| Change type | Convertible and matching lengths | Rewrite failure |
+| Rename column | Update queries and scripts | 42703 old column |
+| Rename table | Update views and scripts | 42P01 old table |
+| Move schema | Target schema exists | Schema missing |
+| SET LOCATION | Fixed 0A000 currently | Assuming data moves |
+| SWAP WITH | Same catalog and registered | Cross-catalog error |
+| SET SCHEMA | Does not move location | Misjudging location |
+| Transaction mode | Standard ALTER TABLE commits or rolls back with the transaction | Structure unchanged after rollback |
+| Read-only catalog | Queries only | 25006 |
+| RESET | Do not use | 42601 |
+| SET options | Do not use | 42601 |
+| Type display | Compare DESCRIBE and catalog | Misjudged type |
+| Data checks | Row counts and sample readback | Data inconsistency |
+| Index impact | Recheck after structural change | Invalid indexes |
+| View dependencies | Check before renames/types | Broken dependencies |
+| Client mapping | Type and array mapping checked | Decode errors |
+| Backup | Recoverable before change | No rollback |
+| Migration scripts | Update old and new names | Old scripts fail |
+| Rollback plan | Executable steps | No recovery |
+| Concurrent DDL | Avoid simultaneous DDL | Object lock conflicts |
+| Permissions | Runtime account writable | Permission denied |
+| Disk space | Space for rewrites | IO failure |
+| Log records | Statements and SQLSTATE recorded | No review trail |
+| Version record | Server version and footer | Not reproducible |
+| Upgrade regression | Rerun queries and EXPLAIN | Behaviour changes |
+| Cleanup | Example objects dropped | Residual objects |
+| Notification | Users informed of change | Caller failures |
+
+- Drills use example tables and fixed data; clean up example objects afterwards.
+- Changing column types rewrites data; back up or confirm repeatability first.
+- Update queries, views, indexes and client mappings after renames and type changes.
+- Table structural changes commit or roll back with the transaction; reads on a read-only catalog return 25006.
+- Record errors by SQLSTATE, never parse message text.
+- Rerun structural queries and key EXPLAIN plans after upgrades.
+
+## Related
+
+- [CREATE TABLE ... LOCATION](/en/sql-language/ddl/create-table-location/)
+- [RESTORE](/en/sql-language/ddl/restore/)
+- [Schema and type choices](/en/sql-language/guides/schema-and-types/)
+- [Schema evolution and column changes guide](/en/sql-language/guides/schema-evolution/)
+- [Error codes](/en/appendixes/errors/)

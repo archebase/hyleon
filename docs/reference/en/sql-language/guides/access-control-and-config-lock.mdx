@@ -1,0 +1,430 @@
+---
+title: Access Control and Configuration Lock Walkthrough
+description: "Measured walkthrough of enable_external_access, allowed_paths, allowed_directories, allowed_configs, disabled_filesystems and lock_configuration: files and remote paths refused once external access is off, exemption lists that still let named paths through, and configuration that can no longer be changed once locked, with psql output and SQLSTATE."
+sidebar:
+  order: 60
+---
+
+## Scope of This Page
+
+An instance has two locking-down switches: `enable_external_access` decides whether external files and remote paths can be read or written, and `lock_configuration` decides whether configuration can still be changed. This page walks through their measured effect with a set of replayable examples: a file round trip with external access on, the refusal once it is turned off, how the exemption lists are prepared before the switch is flipped, why `disabled_filesystems` cannot be reversed, which `SET` statements are refused once configuration is locked, and the SQLSTATE each step returns.
+
+- Scopes, value types and general error branches of settings: [SQL Settings Complete Guide](/en/sql-language/guides/sql-settings/); the keys in the server configuration file and cross-key validation: [Server Configuration and Startup Validation Guide](/en/sql-language/guides/server-configuration/).
+- Read-only catalogs, read-only sessions and the other read-only boundaries are a separate topic: [Read-Only Mode, Read-Only Sessions and Read-Only Boundaries](/en/sql-language/guides/read-only-operations/); extension loading policy: [Built-in Extensions and Functions Guide](/en/sql-language/guides/built-in-extensions-and-functions/).
+- Type, default and description of every setting: [Configuration Index](/en/appendixes/config-index/); full SQLSTATE table: [Error Codes](/en/appendixes/errors/).
+
+The examples run in the `analytics` database under the `public` schema. Output was captured with `psql -X -P pager=off` on an isolated instance and stripped of trailing spaces; error blocks start with `\set VERBOSITY sqlstate` to keep only the SQLSTATE. Values that vary by deployment — `threads`, the temporary directory that shows up automatically in `allowed_directories` — are described by their relationship, not by absolute value.
+
+**One run changes the instance; a restart restores it.** `enable_external_access = false`, `disabled_filesystems` and `lock_configuration = true` are all instance-level switches: after a session runs `SET`, new sessions read the closed or locked value too. The example blocks on this page must be executed in order on the same fresh instance; restart the instance before replaying. Section 9 lists the full limitations.
+
+## 1. Prepare the Example Database
+
+Recreate `analytics`, create `public.events` and insert two rows first. Every later example builds on this state:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES (1, 'login', 12.50), (2, 'logout', 3.25);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+`DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` return a single-row `ok` result set; `DROP TABLE` and `PURGE TABLE` return command tags; `CREATE TABLE` and `INSERT ... VALUES` return a `Count` result table followed by the command tag.
+
+## 2. Default State
+
+Read the two switches and the exemption lists first. `enable_external_access` and `lock_configuration` default to the unrestricted end (`t` and `f`); `allowed_paths`, `allowed_directories` and `allowed_configs` default to empty lists:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW enable_external_access;
+SHOW lock_configuration;
+SHOW allowed_paths;
+SHOW allowed_directories;
+SHOW allowed_configs;
+SHOW disabled_filesystems;
+```
+
+```text
+ enable_external_access
+------------------------
+ t
+(1 row)
+
+ lock_configuration
+--------------------
+ f
+(1 row)
+
+ allowed_paths
+---------------
+ {}
+(1 row)
+
+ allowed_directories
+---------------------
+ {}
+(1 row)
+
+ allowed_configs
+-----------------
+ {}
+(1 row)
+
+ disabled_filesystems
+----------------------
+
+(1 row)
+```
+
+- `enable_external_access` defaults to `t`, letting external files and remote paths be read and written; `lock_configuration` defaults to `f`, so configuration can be changed.
+- The `{}` of `allowed_paths`, `allowed_directories` and `allowed_configs` is an empty list; the empty string of `disabled_filesystems` means no file system is disabled.
+- Policy switches such as `allow_unredacted_secrets`, `allow_persistent_secrets`, `allow_community_extensions` and `allow_extension_repositories` depend on the deployment; see the related pages.
+
+## 3. File Round Trip While External Access Is On
+
+With external access on, `COPY ... TO` writes a file and `read_csv` reads it back. Confirm the round trip first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/analytics/out.csv' (FORMAT csv);
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/analytics/out.csv');
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+```
+
+`COPY` returns a `Count` result table followed by the `COPY 2` command tag; the number of rows read back matches.
+
+## 4. Exemption Lists Before External Access Is Turned Off
+
+`allowed_paths` and `allowed_directories` only determine which paths remain readable and writable after external access is turned off, and the lists themselves can only be changed while `enable_external_access` is still `true`. So set the lists first, then close the switch. Both settings are `VARCHAR[]`; the displayed directory list gets a trailing slash and automatically includes the temporary directory `/tmp/hyleon-example/local/hyleon-tmp/`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET allowed_paths = ['/tmp/hyleon-example/analytics/allowed.csv'];
+SHOW allowed_paths;
+SET allowed_directories = ['/tmp/hyleon-example/local/lake'];
+SHOW allowed_directories;
+```
+
+```text
+SET
+SET
+               allowed_paths
+--------------------------------------------
+ {/tmp/hyleon-example/analytics/allowed.csv}
+(1 row)
+
+SET
+       allowed_directories
+----------------------------------
+ {/tmp/hyleon-example/local/lake/}
+(1 row)
+```
+
+- `SET ... = ['...']` and the string form `'[...]'` are equivalent; paths in the list still pass once external access is off, other paths still return `42501`.
+- The lists only take effect while external access is off; when it is on, other paths stay reachable as usual.
+- After external access is turned off in the next section, `out.csv` is not in the list and gets refused with `42501`; the listed `allowed.csv` and files under the `local/lake` directory remain readable and writable.
+
+Directory exemptions only apply to directories that already exist; here the storage directory of the default catalog `hyleon`, `/tmp/hyleon-example/local/lake`, is listed in `allowed_directories`, and it exists from instance start. Files written there stay readable and writable after external access is off; files written under the `analytics` directory are not in the list and still get refused with `42501`.
+
+## 5. External Access Off: Tables Still Query, Files Refused
+
+After `SET enable_external_access = false` in the session, reading the table is unchanged, but `COPY ... TO` and `read_csv` both return `42501`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET enable_external_access = false;
+SHOW enable_external_access;
+SELECT id, kind, amount FROM public.events ORDER BY id;
+-- ERROR: 42501
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/analytics/out.csv' (FORMAT csv);
+-- ERROR: 42501
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/analytics/out.csv');
+```
+
+```text
+SET
+SET
+ enable_external_access
+------------------------
+ f
+(1 row)
+
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |  12.50
+  2 | logout |   3.25
+(2 rows)
+
+ERROR:  42501
+ERROR:  42501
+```
+
+- Both file operations return `ERROR:  42501` (permission error); classify by SQLSTATE, and take the error message text from the actual version.
+- Table data lives in the catalog's storage and is not affected by this switch; what is refused is external files and remote paths.
+- Once the switch is off, `RESET` or `SET ... = true` in the same session both return `22P02`; you can only reopen it by restarting the instance:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+RESET enable_external_access;
+-- ERROR: 22P02
+SET enable_external_access = true;
+SHOW enable_external_access;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ enable_external_access
+------------------------
+ f
+(1 row)
+```
+
+- The two `22P02` lines correspond to `RESET` and `SET`; `SHOW` still reads `f`, confirming the value did not change.
+- The switch is instance-wide: a new connection also reads `enable_external_access` as `f`; only a restart restores the default.
+- The exemption lists cannot be changed once external access is off either: `SET` and `RESET` both return `22P02`, and the lists keep what they held before the switch was turned off:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET allowed_paths = ['/tmp/hyleon-example/analytics/other.csv'];
+-- ERROR: 22P02
+RESET allowed_paths;
+SHOW allowed_paths;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+               allowed_paths
+--------------------------------------------
+ {/tmp/hyleon-example/analytics/allowed.csv}
+(1 row)
+```
+
+- The output still shows `allowed_paths` as the `{/tmp/hyleon-example/analytics/allowed.csv}` set before the switch was turned off; the two `22P02` lines say the exemption lists cannot be edited after the fact.
+
+Paths on the lists are not affected by the switch. In the same off state, writing to the listed `allowed.csv` and reading it back works, and so does reading a file under the exempt directory:
+
+```sql
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/analytics/allowed.csv' (FORMAT csv);
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/analytics/allowed.csv');
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO '/tmp/hyleon-example/local/lake/allowed-demo.csv' (FORMAT csv);
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/local/lake/allowed-demo.csv');
+-- ERROR: 58030
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/local/lake/missing.csv');
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+ERROR:  58030
+```
+
+- Writing `allowed.csv` in `allowed_paths` works and reads back the same row count; it is outside the `42501` refusal.
+- Writing `allowed-demo.csv` under the `allowed_directories` directory `/tmp/hyleon-example/local/lake` also works: the directory exemption covers files in that directory even when they are not in `allowed_paths`.
+- `missing.csv` in the same directory returns `58030` (IO error, no matching file), not `42501`: the path passed the permission check and failed at the file system layer.
+- The difference between the exempted paths and the unlisted path (`out.csv` in the previous section) is the comparison this section demonstrates.
+
+## 6. Boundaries of disabled_filesystems
+
+`disabled_filesystems` takes file system names to disable a whole class, for example `LocalFileSystem`. The first setting takes effect but cannot be reversed afterwards: setting another name or running `RESET` both return `22P02`, and the effect lasts until the instance restarts:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET disabled_filesystems = 'LocalFileSystem';
+SHOW disabled_filesystems;
+```
+
+```text
+SET
+SET
+ disabled_filesystems
+----------------------
+
+(1 row)
+```
+
+With file systems disabled, reading a local file in the same session returns `42501`, and setting another file system name returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42501
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/analytics/out.csv');
+-- ERROR: 22P02
+SET disabled_filesystems = 'HTTPFileSystem';
+```
+
+```text
+ERROR:  42501
+ERROR:  22P02
+```
+
+- `SHOW disabled_filesystems` still shows the empty string, yet the local file read already returns `42501`: the setting's effect shows up in file access, not in its displayed value.
+- Any later file system name returns `22P02`; restoring local file access requires an instance restart. The switch affects the whole instance, so confirm no other session is reading or writing local files before trying it.
+
+## 7. Locking Configuration: lock_configuration and allowed_configs
+
+After `lock_configuration = true`, ordinary settings can no longer be changed with `SET` — even `SET lock_configuration = false` itself is refused; setting names listed in `allowed_configs` are the only remaining exception. Put `threads` in the exemption list before locking, then lock and try changing settings:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET allowed_configs = ['threads'];
+SHOW allowed_configs;
+SET lock_configuration = true;
+SHOW lock_configuration;
+SET threads = 4;
+SHOW threads;
+-- ERROR: 22P02
+SET default_order = 'DESC';
+```
+
+```text
+SET
+SET
+ allowed_configs
+-----------------
+ {threads}
+(1 row)
+
+SET
+ lock_configuration
+--------------------
+ t
+(1 row)
+
+SET
+ threads
+---------
+       4
+(1 row)
+
+ERROR:  22P02
+```
+
+- `threads` is in `allowed_configs`, so it can still be changed to `4` after locking; `default_order` is not in the list and returns `22P02` without changing its value.
+- `allowed_configs` takes setting names, not patterns; the list only exempts "configuration can still be changed after locking", not the external access switch.
+- Locking is instance-wide: a locked instance no longer accepts new sessions (a connection reports `FATAL ... configuration has been locked`); restart the instance after this section.
+
+## 8. Common Errors and SQLSTATE
+
+| Operation | SQLSTATE | Reason |
+| --- | --- | --- |
+| Read or write a file after external access is off | `42501` | File system operations disabled by configuration |
+| `SET enable_external_access = true` or `RESET` after external access is off | `22P02` | External access cannot be re-enabled at runtime |
+| Change `allowed_paths` or `allowed_directories` after external access is off | `22P02` | Exemption lists can only be changed while external access is on |
+| Change a setting not in `allowed_configs` after locking | `22P02` | Configuration is locked |
+| `SET lock_configuration = false` after locking | `22P02` | The locked state itself is locked |
+| Change `disabled_filesystems` or `RESET` it once set | `22P02` | File system disable cannot be reversed |
+| File missing under an exempt directory | `58030` | File system reachable but no matching file |
+
+## 9. Limitations and Notes
+
+- `enable_external_access`, `disabled_filesystems` and `lock_configuration` are all instance-level switches: after `SET`, new sessions see the same value, and closing or locking cannot be undone at runtime — restart the instance after verifying.
+- The page runs its examples in the order "turn external access off, then disable file systems, then lock configuration"; locking comes last because a locked instance refuses new sessions and later examples could not run.
+- These examples run on an isolated instance; do not follow them on a production instance. `disabled_filesystems` directly affects all local file access on the instance.
+- `allowed_paths` takes complete file paths, `allowed_directories` takes directories or directory prefixes; paths in neither list are not let through.
+- The displayed `threads` value depends on machine size; the `4` in the example only shows the change succeeded, not the default.
+
+## 10. Cleanup and Restore
+
+Restart the verification instance after the examples and every switch returns to its initial state; drop the `analytics` database, example table and files under `/tmp/hyleon-example/analytics` as needed:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 11. Related
+
+- [SQL Settings Complete Guide](/en/sql-language/guides/sql-settings/)
+- [Server Configuration and Startup Validation Guide](/en/sql-language/guides/server-configuration/)
+- [Read-Only Mode, Read-Only Sessions and Read-Only Boundaries](/en/sql-language/guides/read-only-operations/)
+- [Built-in Extensions and Functions Guide](/en/sql-language/guides/built-in-extensions-and-functions/)
+- [Configuration Index](/en/appendixes/config-index/)
+- [Error Codes](/en/appendixes/errors/)
+- [Security](/en/administration/security/)

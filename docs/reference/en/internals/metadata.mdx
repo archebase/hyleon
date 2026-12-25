@@ -1,0 +1,676 @@
+---
+title: Metadata store and catalogs
+description: How the metadata store records object identity, lifecycle state, concurrent changes and statistics.
+sidebar:
+  order: 3
+---
+
+Metadata store records are the control plane for objects: every database, schema, table and index has a record describing what it is, where it lives and its state. Table data is not in metadata; metadata answers whether an object exists, where it is and whether it can be written. Output is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+A catalog and the metadata store are different things: a catalog is the SQL database container you reference with `USE analytics`, `catalog_name` and `catalog.schema.table`; object records live in the metadata store, and views such as `pg_relations` and `pg_database` are only read entry points onto it.
+
+Each of the three terms on this page names one thing: a catalog is the database container, a system catalog is a set of read-only system views, and the metadata store is where records live. Where this page says “metadata store record” or “metadata store row” it means the object records described here; “the catalog's storage root” is the base that relative locations resolve against; “the system catalog shows” is the value seen in the views. For the fixed phrasings see [Writing conventions](/en/preface/conventions/) and the [glossary](/en/appendixes/glossary/).
+
+## Record content
+
+| Object | Record content |
+| --- | --- |
+| database, schema, table | Name, parent, storage location, lifecycle state, cleanup time |
+| index | Name, type, columns, parameters, rows, size and synchronization snapshot |
+| statistics | Row-count summary and collection time for the current data version |
+| function | Name, argument/return types, library, disabled flag |
+
+Objects are organized as database → schema → table → index/statistics. Tables record storage location and statistics; indexes and statistics follow tables without independent lifecycle.
+
+Synchronization snapshots for indexes and tables: `hyleon_table` stores `dataset_version`, `location` and `fragments` (the current fragment list), while `hyleon_index` stores `dataset_version`, `metadata` (index segment metadata), `covered_fragments` and `uncovered_fragments`. These fields are synchronized from the current dataset version manifest and define no independent semantics; SQL exposes coverage and uncovered fragments through the read-only `pg_catalog.hyleon_index` and `pg_catalog.hyleon_table` views. `rows_indexed` and `size_bytes` are computed from the synchronized segment coverage and file list: under partial coverage `rows_indexed` counts only active rows of covered fragments, and `size_bytes` comes from the current segment file list.
+
+| Part | Content |
+| --- | --- |
+| Object identity | Object id, qualified name (catalog, schema, name) and type |
+| Location | Object path; relative paths resolve against the catalog's storage root |
+| State | `live`, `dropped`, `purged` and transition times |
+| Data version | Current dataset version for tables; empty for database and schema rows |
+| Statistics summary | Row-count and space summary written by the latest `ANALYZE TABLE` |
+| Fragment cache | Fragment details (`fragments_json`) and cached version for the table's current version; reads compare against the current manifest version and rebuild on mismatch |
+| Extension columns | State, location, version and summary projected from metadata store rows as system catalog extension columns |
+
+- Storage location is database identity: one writable registration per location, plus optional read-only copies; location spellings are normalized so trailing/duplicate separators and file URIs refer to the same directory.
+- Schema and table locations may be relative to the catalog's storage root and resolve to absolute paths at read/write time; instance-managed catalogs have their own location; read-only replica catalogs point at other instances or external storage.
+- Names and locations are maintained separately: names resolve objects, locations point at data; normalized-equal locations are the same location. Object records in the metadata store are read-only; object changes go through SQL statements, with state transitions and location changes in the same DDL.
+
+## Record columns measured
+
+`pg_catalog.pg_relations` exposes the lifecycle row fields directly; describe the view to see the columns and their types (output captured with `psql -X -P pager=off` and stripped of trailing spaces):
+
+```sql
+\set VERBOSITY sqlstate
+DESCRIBE pg_catalog.pg_relations;
+```
+
+```text
+   column_name   | column_type | null | key | default | extra
+-----------------+-------------+------+-----+---------+-------
+ object_type     | VARCHAR     | YES  |     |         |
+ catalog_name    | VARCHAR     | YES  |     |         |
+ schema_name     | VARCHAR     | YES  |     |         |
+ object_name     | VARCHAR     | YES  |     |         |
+ object_id       | BIGINT      | YES  |     |         |
+ state           | VARCHAR     | YES  |     |         |
+ location        | VARCHAR     | YES  |     |         |
+ dataset_version | VARCHAR     | YES  |     |         |
+(8 rows)
+```
+
+- `object_type`, `catalog_name`, `schema_name` and `object_name` identify the row; `object_id` is the internal id; `state` is the lifecycle state; `location` and `dataset_version` are the storage fields.
+- `dataset_version` is `VARCHAR` in this view (the `dataset_version` column of `hyleon_table`/`hyleon_index` is `BIGINT`); database and schema rows leave it empty.
+
+## Lifecycle state
+
+| State | Meaning | Resolvable by name |
+| --- | --- | --- |
+| `live` | Normal object | Yes |
+| `dropped` | Deleted but record and data retained | No |
+| `purged` | Physically cleaned; record and data deleted | No |
+
+- `DROP` is logical: invisible, but record and data stay; `RESTORE` returns it to `live` with identical identity and location.
+- `PURGE` is the only irreversible operation: accepts only dropped objects, deletes record and data, and rejects datasets still referenced by other objects.
+- A read-only catalog (`ownership = "read-only"`) refuses writes to its objects and table-object state transitions with `25006`; that is a catalog declaration, not a metadata store mode (see “Read-only declaration and the metadata store” below). Name resolution matches `live` objects only; `dropped` objects need state queries or include options; `CREATE` does not revive tombstones and same-name dropped objects return `42P07`.
+
+| Stage | Metadata store record | Data | Visibility |
+| --- | --- | --- | --- |
+| Create | New live row | Dataset prefix created | Immediately visible |
+| Write | Data version updated | New version committed | Visible after commit |
+| DROP | State becomes dropped | Retained | Invisible by name, queryable in system catalogs |
+| RESTORE | State back to live | Retained | Visible again |
+| PURGE | Row deleted | Data deleted | Unrecoverable |
+
+Concurrency: DDL reads an object record then writes back with a version condition; if another statement changed the same record first, the write returns `40001` and clients may retry or re-read state; duplicate names return `42P07` and missing objects return `42P01`, `3D000` or `3F000` by operation.
+
+- DDL on one object runs serially; later concurrent DDL sees state committed by earlier ones. Under autocommit a single statement is one atomic update that commits at the statement boundary.
+- Modifications in an explicit transaction commit as a whole: tables and objects written by the transaction become visible together at one commit number, and on failure or rollback the versions and data return to their pre-transaction state; see “Transaction records” below. A commit records a new commit number and then registers each table's new version as visible.
+- A data write commits a new dataset version first, then updates the record's version field; a failed commit rolls the data version back, so records and data stay consistent as before the commit and clients can retry the whole transaction.
+- Clients read record snapshots, not guaranteed to see in-flight versions; system catalog queries take no locks and long queries see the starting view.
+
+## Statistics
+
+- `ANALYZE TABLE` writes one summary row for the current data version with row count and collection time; statements that write a new version (`DELETE`, `OPTIMIZE`) make the old summary stop representing current data and `pg_class.reltuples` returns NULL until analysis runs again; a plain appending `INSERT` does not invalidate the summary.
+- Each table retains several recent summaries, configurable per table; column statistics are not collected and `pg_stats` is an empty view; summaries bind to data versions.
+- Writes and DDL update data versions and metadata store records through their commit paths; metadata keeps only location and versions, not table data. The system catalog extension columns and `SHOW` queries read these records, reflecting the latest commit.
+
+## Statistics measured
+
+Create a demo table with two rows and query `reltuples` first (no summary on the new version, so it is empty), then run `ANALYZE TABLE public.stats_demo;` and query again:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.stats_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.stats_demo VALUES (1, 'a'), (2, 'b');
+SELECT reltuples::BIGINT AS reltuples_before FROM pg_catalog.pg_class WHERE relname = 'stats_demo';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ reltuples_before
+------------------
+
+(1 row)
+```
+
+After `ANALYZE TABLE public.stats_demo;` writes the summary row for the current data version, query the same column:
+
+```sql
+USE analytics;
+SELECT reltuples::BIGINT AS reltuples_after FROM pg_catalog.pg_class WHERE relname = 'stats_demo';
+```
+
+```text
+SET
+ reltuples_after
+-----------------
+               2
+(1 row)
+```
+
+- `ANALYZE TABLE` itself returns one analysis summary row (catalog, schema, table, row count, fragment count, `disk_bytes` and current snapshot id); only the before/after `pg_class.reltuples` values are shown here.
+- A later `DELETE` or `OPTIMIZE` that writes a new version makes `reltuples` empty again until statistics are collected again; a plain appending `INSERT` does not.
+
+## Write path
+
+1. DDL inserts or updates a metadata store record, writing state transitions and location changes together.
+2. A data write commits a new dataset version first, then updates the record's version field.
+3. Deletes are state transitions plus data markers and do not remove files immediately.
+4. Maintenance statements locate the dataset through the record and update summaries and space statistics.
+5. The fragment detail cache rebuilds on demand: querying `pg_class.fragments_json` compares the cached version with the current manifest version and, on mismatch, reads the manifest and writes the cache back.
+6. Writes inside an explicit transaction record the transaction and its participants first; at commit the visibility and each table's version field are registered together, and a rollback removes the transaction records and restores the version fields to their pre-transaction values; see the next section.
+
+## Transaction records
+
+Explicit transaction state lives in its own metadata store records: the transaction itself, every table it modified, the visibility of each commit, and the GC tasks awaiting collection. These records are not exposed through system catalog views; what clients can observe is the result: the version number read inside the transaction before commit, the version after commit, the value after rollback, and the transaction identity `current_transaction_id()`.
+
+| Record | Content | Observable effect |
+| --- | --- | --- |
+| Transaction | Transaction id, state (open / committed / aborted), snapshot number and commit number, creation and update time | `current_transaction_id()` stays the same inside a transaction and changes after `COMMIT` or `ROLLBACK` |
+| Participant | Each table the transaction modified, its pre-transaction version, its in-transaction new version, dataset path and write mode | After commit every table's `dataset_version` becomes the version number seen inside the transaction together; after rollback they all return to the pre-transaction value |
+| Visibility | The dataset version and path of each table at each commit number | Which versions are visible; `pg_relations.dataset_version` and `hyleon_table.dataset_version` read the same version |
+| Commit | The commit number and time of the latest commit | The commit number increases with each commit; a transaction's version number only becomes visible to other sessions after commit |
+| GC task | Versions awaiting reclamation, dataset path and claim lease | Claimed and executed by `hyleon_transaction_gc()`, see [Maintenance](/en/administration/maintenance/) |
+
+- Right after an `UPDATE` inside a transaction, `pg_relations.dataset_version` already shows the in-transaction version number; after `ROLLBACK` it returns to the pre-transaction value and the rollback consumes no version number, so the next commit takes the same number. See the transaction write path in [Data writes and fragment caching](/en/internals/writes-and-fragments/) for measured blocks.
+- Transaction records are written only by explicit transactions; autocommit statements leave no transaction rows behind. `hyleon_transaction_gc()` cleans up transactions and reclaims stale ones, and the `[transaction]` config keys set the retention window.
+- Writes on a read-only catalog are rejected before execution (`25006`), so they leave no transaction records; database-level DDL, lifecycle statements and maintenance statements cannot run in an explicit transaction (`0A000`).
+
+## External display
+
+Objects and their state are exposed through the system catalogs: `pg_class`, `pg_database` and `pg_namespace` carry state and location columns, `pg_relations` summarizes lifecycle objects, and `SHOW` statements list the same objects. See [System catalogs](/en/internals/system-catalogs/) for the columns and usage.
+
+| Question | Where to look |
+| --- | --- |
+| Which fields a record has | System catalogs and the extension columns above |
+| When and how a record is written | The write path and concurrency sections here |
+| Whether an object can be restored | State in the system catalogs and the lifecycle section |
+
+## Read-only declaration and the metadata store
+
+Read-only is not a second form of the metadata store; it is a declaration of one catalog. `ownership = "read-only"` sits on a `[[catalog]]` entry in the deployment configuration and shows up as `pg_database.ownership` and `pg_database.state`. The metadata store is shared across the instance and writable and read-only catalogs sit side by side; the ownership of `hyleon`, `hyleon_ro` and `analytics` can be compared in the same `pg_database` query:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+```
+
+- The `ownership` column puts writable and read-only catalogs on the same record surface: `analytics` and `hyleon` are `managed`, `hyleon_ro` carries the read-only declaration; the metadata store has no second “read-only” switch.
+- After switching to the read-only catalog, writes to its own objects and table creation still return `25006`; the object is resolved first, so a missing object reports `42P01` as in any session:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 25006
+CREATE SCHEMA staging;
+-- ERROR: 42P01
+INSERT INTO public.events VALUES (1, 'alpha');
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  42P01
+```
+
+- In the same session and on the same metadata store, switching back to the writable catalog lets the write through; the read-only declaration gates the target catalog, not the metadata store and not the session:
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (3, 'gamma');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+```
+
+- A session whose current catalog is read-only can still write to another catalog by qualifying the name: after `USE hyleon_ro;`, `INSERT INTO analytics.public.events ...` succeeds; `25006` appears only when the target catalog carries the read-only declaration.
+- A read-only catalog refuses table-data writes and table-object DDL; catalog-level statements such as `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` follow the ownership of the target database and are not a read-only switch of the metadata store — see [Read-only mode, read-only sessions and read-only boundaries guide](/en/sql-language/guides/read-only-operations/).
+- When triaging, check `pg_database.ownership` first: with `read-only`, switch to a writable catalog or change the deployment declaration; when a `managed` catalog still returns `25006`, check for a read-only transaction or read-only session.
+
+## State transitions measured
+
+Walk create, drop, restore, drop again and purge on a demo table, checking `pg_relations` state after each step; outputs are captured with `psql -X -P pager=off` and stripped of trailing spaces:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.meta_demo (id BIGINT);
+DROP TABLE public.meta_demo;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'meta_demo';
+RESTORE TABLE public.meta_demo;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'meta_demo';
+DROP TABLE public.meta_demo;
+PURGE TABLE public.meta_demo;
+SELECT count(*) AS rows FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'meta_demo';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+DROP TABLE
+ object_type | object_name |  state
+-------------+-------------+---------
+ table       | meta_demo   | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ table       | meta_demo   | live
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ rows
+------
+    0
+(1 row)
+```
+
+- After `DROP` the record stays in `pg_relations` with state `dropped` and is invisible by name; `RESTORE` flips the same row back to `live` with unchanged identity and location.
+- `PURGE` accepts dropped objects only: calling `PURGE` on a `live` table is rejected (error); after purge `pg_relations` no longer has the row.
+- Run these statements under autocommit; database-level DDL in an explicit transaction returns `0A000`, see [transactions and write semantics](/en/sql-language/guides/transactions/).
+- Object-state visibility follows `pg_relations` and `pg_database`; `SHOW` shortcuts list live objects only.
+
+## Record queries measured
+
+Use the system catalogs to inspect catalog and object records (output captured with `psql -X -P pager=off` and stripped of trailing spaces):
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+SELECT datname, state, location FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+  datname  | state |           location
+-----------+-------+------------------------------
+ analytics | live  | /tmp/hyleon-example/analytics
+(1 row)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+```
+
+- `pg_database` gives a catalog's identity, state and location, but lists only `state = 'live'` databases; `pg_relations` summarizes lifecycle rows and state for database, schema and table objects, and a dropped database appears only there. Both read metadata store records.
+- For more columns (ownership, summary, space) query `pg_class`, `pg_database` or `SHOW` shortcuts; records of a read-only catalog are readable too.
+
+| Record part | Where to query |
+| --- | --- |
+| Object identity | `pg_relations` object_type, catalog_name, schema_name, object_name; catalogs via `pg_database.datname` |
+| Location | `pg_database.location`; table location via the system catalog location column |
+| State | `pg_database.state` (live only), `pg_relations.state` (includes dropped) |
+| Statistics and fragments | `pg_class.reltuples`, `fragments`, `disk_bytes`, `fragments_json` |
+| Ownership | `pg_database.ownership` |
+| Index records | `pg_indexes` indexname, indexdef; coverage snapshots in `pg_catalog.hyleon_index` and `pg_catalog.hyleon_table` |
+
+## Location normalization measured
+
+Location spellings that normalize to the same directory are the same database location; `CREATE DATABASE IF NOT EXISTS` on the same normalized location succeeds and keeps the existing registration. Create a database with a trailing slash, repeat the creation with a `file://` URI and query the record (output captured with `psql -X -P pager=off` and stripped of trailing spaces):
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS norm_demo;
+PURGE DATABASE IF EXISTS norm_demo;
+CREATE DATABASE IF NOT EXISTS norm_demo LOCATION '/tmp/hyleon-example/norm-demo/';
+CREATE DATABASE IF NOT EXISTS norm_demo LOCATION 'file:///tmp/hyleon-example/norm-demo';
+SELECT datname, location, state FROM pg_catalog.pg_database WHERE datname = 'norm_demo';
+DROP DATABASE IF EXISTS norm_demo;
+PURGE DATABASE IF EXISTS norm_demo;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+  datname  |           location           | state
+-----------+------------------------------+-------
+ norm_demo | /tmp/hyleon-example/norm-demo | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- Both creations return the one-row `ok` result set; the trailing slash and the `file://` URI normalize to the same stored location `/tmp/hyleon-example/norm-demo`, and the second `IF NOT EXISTS` leaves the registration untouched.
+- `DROP DATABASE` keeps a dropped record; `PURGE DATABASE` removes the row and its directory, so the block can be re-run.
+
+## Dataset version measured
+
+`pg_relations` carries the catalog `location` and the current `dataset_version` for every live object; `UPDATE`, `DELETE` and maintenance statements advance the version token, a plain appending `INSERT` stays in the current version, and maintenance statements read it back from the same record. Create a fresh table with one row and inspect the records (output captured with `psql -X -P pager=off` and stripped of trailing spaces):
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.ver_demo;
+PURGE TABLE IF EXISTS public.ver_demo;
+CREATE OR REPLACE TABLE public.ver_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.ver_demo VALUES (1, 'first');
+SELECT object_type, object_name, state, location, dataset_version
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name IN ('public', 'ver_demo')
+ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ object_type | object_name | state |                  location                   |      dataset_version
+-------------+-------------+-------+---------------------------------------------+----------------------------
+ schema      | public      | live  | /tmp/hyleon-example/analytics/public         |
+ table       | ver_demo    | live  | /tmp/hyleon-example/analytics/ver_demo.lance | lance-version:000000000002
+(2 rows)
+```
+
+- The schema row has an empty `dataset_version`; it is not a dataset. The table row records the dataset directory `.../ver_demo.lance` and a version token.
+- `CREATE DATABASE` and `PURGE TABLE` return the server's one-row `ok` result set; `DROP TABLE` prints its command tag even when `IF EXISTS` skips nothing; `CREATE OR REPLACE TABLE` rewrites the table and resets its data version.
+
+Write one more row, update it, delete it, and read `dataset_version` after each step:
+
+```sql
+USE analytics;
+INSERT INTO public.ver_demo VALUES (2, 'second');
+SELECT object_name, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'ver_demo';
+UPDATE public.ver_demo SET label = 'updated' WHERE id = 1;
+SELECT object_name, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'ver_demo';
+DELETE FROM public.ver_demo WHERE id = 2;
+SELECT object_name, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'ver_demo';
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ object_name |      dataset_version
+-------------+----------------------------
+ ver_demo    | lance-version:000000000002
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ object_name |      dataset_version
+-------------+----------------------------
+ ver_demo    | lance-version:000000000004
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ object_name |      dataset_version
+-------------+----------------------------
+ ver_demo    | lance-version:000000000007
+(1 row)
+```
+
+- An `INSERT ... VALUES` returns a `Count` result set and an `INSERT 0 N` tag; `UPDATE` and `DELETE` print their command tags. The `Count` result set comes from the row count of the insert; the metadata store record is updated after the data commit.
+- `UPDATE` and `DELETE` advance `dataset_version`, even when no new file is written: deletes are recorded as delete markers on a new version. A plain appending `INSERT` stays in the current version (see the example above). The token values depend on internal commits, so treat them as counters, not literals.
+- The record's version is the single value maintenance statements and readers compare against; after writes, old statistics summaries remain bound to the previous version (see [Statistics measured](#statistics-measured)).
+
+`ANALYZE TABLE` reads the current version and writes one summary row for it; query the record again to confirm the version is unchanged:
+
+```sql
+USE analytics;
+ANALYZE TABLE public.ver_demo;
+SELECT object_name, state, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'ver_demo';
+```
+
+```text
+SET
+  catalog  | schema |  table   | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+----------+-----------+----------------+------------+----------------------------
+ analytics | public | ver_demo |         1 |              1 |      79123 | lance-version:000000000007
+(1 row)
+
+ object_name | state |      dataset_version
+-------------+-------+----------------------------
+ ver_demo    | live  | lance-version:000000000007
+(1 row)
+```
+
+- `ANALYZE TABLE` returns the summary row it wrote, and its `snapshot_id` matches the record's `dataset_version`; the version does not change because analysis does not write data.
+- `disk_bytes` and the token values vary with the instance and the data; the structure of the outputs is the contract.
+
+## Index and fragment records measured
+
+Index and fragment snapshots are readable from the read-only views `pg_catalog.hyleon_table` and `pg_catalog.hyleon_index`; the same values appear on `pg_class` as `fragments` and `fragments_json`. Create a table, add a BTREE index and query the three objects (output captured with `psql -X -P pager=off` and stripped of trailing spaces):
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b');
+CREATE INDEX events_kind_idx ON public.events USING BTREE (kind);
+SELECT table_name, dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';
+SELECT index_name, index_type, dataset_version, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE table_name = 'events';
+SELECT relname, reltuples, fragments, disk_bytes, fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_kind_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ table_name | dataset_version | fragments
+------------+-----------------+-----------
+ events     |               4 | {0}
+(1 row)
+
+   index_name    | index_type | dataset_version | covered_fragments | uncovered_fragments
+-----------------+------------+-----------------+-------------------+---------------------
+ events_kind_idx | BTREE      |               4 | {0}               | {}
+(1 row)
+
+ relname | reltuples | fragments | disk_bytes |                  fragments_json
+---------+-----------+-----------+------------+---------------------------------------------------
+ events  |           |         1 |       1669 | [{"fragment_id":0,"num_rows":2,"disk_bytes":637}]
+(1 row)
+```
+
+- `hyleon_table` shows the table `fragments` as a list of fragment ids (here `{0}`); `hyleon_index` shows the index row with `covered_fragments` `{0}` and an empty `uncovered_fragments`, meaning the index covers the only fragment.
+- `pg_class.fragments` (integer count) and `pg_class.fragments_json` (fragment entries with `num_rows` and `disk_bytes`) expose the same snapshot; `reltuples` is empty until `ANALYZE TABLE` runs on the current version.
+- `rows_indexed` and `size_bytes` on the index view count only active rows of covered fragments; a fragment written after the index exists appears in `uncovered_fragments` until an index maintenance mode covers it.
+
+## Metadata division
+
+| Question | Metadata | Data |
+| --- | --- | --- |
+| Does the object exist | Yes | No |
+| Where is the data | Yes (location) | No |
+| How many rows | Summary estimate | Yes (actual scan) |
+| Space usage | Location and summary | Yes (space functions) |
+| Can it be dropped | State and references | No |
+
+Troubleshoot metadata first to confirm object and state, then data to confirm content and space. Location and version in records are primary troubleshooting evidence; object records are read-only — change state through statement pages and DDL or maintenance statements.
+
+## Object state troubleshooting
+
+| Symptom | Check | Handling |
+| --- | --- | --- |
+| Object missing | Is it in `pg_relations` and `live`? | Check state; dropped needs `RESTORE` |
+| CREATE returns `42P07` | Same-name object is dropped | Rename, or `RESTORE`/`PURGE` first |
+| Object invisible | State is not live | Check `pg_relations` state |
+| Wrong location | Object `location` vs the catalog's storage root | Check location and normalized path |
+| Version not advancing | Did the write commit and update version field | Query `pg_relations` again to confirm commit |
+| Space figure unchanged | Maintenance run? Space functions use current version | Check definition and maintenance |
+| Stale query results | Old version or stale summary | Confirm version; `ANALYZE` if needed |
+| Old name still resolves after rename | Client cache or uncommitted rename | Query `pg_relations` again to confirm commit |
+| Read-only `25006` | Catalog ownership is read-only | Switch to writable catalog |
+
+## State checks
+
+| Goal | Query or approach | Focus |
+| --- | --- | --- |
+| Catalogs and state | `SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;` | Live/read-only copies and locations |
+| Objects and state | `SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;` | Dropped objects and tombstones |
+| Table location and version | `SELECT object_name, location, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'events';` | Location and current data version |
+| Statistics summary | `SELECT relname, reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';` | Empty `reltuples` means current version not analyzed |
+| Object columns | `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'events' ORDER BY ordinal_position;` | Types and column order |
+| Object existence | `SELECT count(*) FROM pg_catalog.pg_relations WHERE object_name = 'events' AND state = 'live';` | Result 1 means resolvable by name |
+| Dropped objects | `SELECT object_name, state FROM pg_catalog.pg_relations WHERE state = 'dropped' ORDER BY object_name;` | Whether `RESTORE` is available |
+
+| Check | Expected |
+| --- | --- |
+| CREATE same name after DROP | Returns `42P07` until `RESTORE` or `PURGE` |
+| `PURGE` on live object | Rejected ( `55000` ) |
+| State transition on read-only copy | Returns `25006` |
+| Concurrent DDL hitting old version | Returns `40001`, retryable |
+| Query by name after drop | Returns `42P01` |
+| `reltuples` after a new-version write (`DELETE`, `OPTIMIZE`) | Empty until `ANALYZE TABLE` runs again |
+| State after restore | Returns to `live` with same location and identity |
+
+- After every state transition, rename, move or restore check `state`, `location` and `dataset_version` in `pg_relations` against expectations.
+- Two registrations with normalized-equal `location` are the same location; writable and read-only registrations must not share a location.
+- Troubleshooting records include qualified name, state, location, data version and key SQLSTATE; never credentials.
+
+## Related
+
+- [Architecture overview](/en/internals/architecture/)
+- [Data storage](/en/internals/data-plane/)
+- [system catalog](/en/internals/system-catalogs/)
+- [DROP DATABASE](/en/sql-language/ddl/drop-database/)
+- [Transaction and write semantics](/en/sql-language/guides/transactions/)
+- [Maintenance](/en/administration/maintenance/)

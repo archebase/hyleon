@@ -1,0 +1,515 @@
+---
+title: 对象查看完整指南
+description: "用 SHOW 语句、SHOW INDEXES、DESCRIBE、SUMMARIZE 与 COMMENT ON 查看对象清单、列结构、分布统计与说明文字：语句分工、返回列、system catalog 对照、删除与恢复后的可见性、批注生命周期与错误分支。"
+sidebar:
+  order: 40
+---
+
+## 本页范围
+
+对象查看回答“库里有什么、表是什么结构、数据长什么样、谁负责这个对象”这四个问题，分别对应 `SHOW` 系列、`DESCRIBE`、`SUMMARIZE` 与 `COMMENT ON`。四条路径各有固定的返回列与成本：`SHOW` 与 `DESCRIBE` 读元数据存储记录，`SUMMARIZE` 扫描数据计算统计，`COMMENT ON` 写元数据。
+
+- 语句语法与逐参数说明：[SHOW 语句](/sql-language/other-statements/show-shortcuts/)、[SHOW INDEXES](/sql-language/other-statements/show-indexes/)、[DESCRIBE 与 SUMMARIZE](/sql-language/other-statements/describe-and-summarize/)、[COMMENT ON](/sql-language/other-statements/comment/)。
+- 对象状态与 system catalog 列：[system catalog](/internals/system-catalogs/)、[元数据存储与 catalog](/internals/metadata/)。
+- 对象生命周期（删除、恢复、清理）：[Schema 生命周期与对象归属完整指南](/sql-language/guides/schema-lifecycle/)、[对象依赖与删除顺序完整指南](/sql-language/guides/object-dependencies/)。
+- 表结构与列变更：[表结构演进与列变更完整指南](/sql-language/guides/schema-evolution/)。
+- 索引覆盖与维护：[索引完整指南](/sql-language/guides/indexes/)、[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+
+本页示例在同一验证实例上执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；示例库与对象统一用 `analytics`、`analytics.public.events` 与 `events_idx`。路径、`size_bytes`、`MetricsJSON` 与 `snapshot_id` 随实例、数据与执行次数变化，正文只说明字段口径，核对时在同一实例上做前后对照。
+
+## 分工：四条路径各自回答什么
+
+| 路径 | 回答的问题 | 成本 | 返回形态 |
+| --- | --- | --- | --- |
+| `SHOW` 系列 | 实例里有哪些 catalog、schema、表、视图、索引，对象处于什么状态、位置在哪 | 读元数据存储记录 | 固定列的结果集 |
+| `DESCRIBE` | 这张表有哪些列、声明类型是什么；当前 schema 或实例里有哪些表与视图 | 读元数据存储记录 | 列清单或表清单 |
+| `SUMMARIZE` | 每列的数据分布：最小值、最大值、近似基数、分位数与空值占比 | 扫描数据 | 每列一行 |
+| `COMMENT ON` | 给表、列写说明文字，或把它清掉 | 写元数据 | 命令标签 `ALTER ON` |
+| system catalog | 自定义过滤、取 SHOW 不给的列、核对状态与依赖 | 读元数据存储记录 | 由查询决定 |
+
+- 先看有没有对象：`SHOW` 给最窄的固定列；需要自定义过滤或 SHOW 没有的列（依赖、定义原文、版本）时直接查 system catalog。
+- 看列与类型用 `DESCRIBE`；看分布用 `SUMMARIZE`；两者不要互相当替代。
+- 是否只读：`SHOW`、`DESCRIBE`、`SUMMARIZE` 只读；`COMMENT ON` 改元数据，不改数据，但会出现在 `SHOW CREATE TABLE` 的重建文本里。
+
+## 准备示例对象
+
+先清掉同名旧对象，重建 `analytics` 库、`public.events` 表与 `events_idx` 索引。块可以重复执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS app;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'alpha', 0.9), (2, 'beta', 0.4), (3, 'gamma', 0.7);
+CREATE INDEX events_idx ON public.events USING BTREE (label);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- `CREATE DATABASE`、`PURGE DATABASE` 返回 `ok` 结果集（`(0 rows)`）；`CREATE INDEX` 返回 `Mode` / `Target` / `MetricsJSON` 三列表。
+- `MetricsJSON` 里的 `size_bytes`、`dataset_version_before` 与 `dataset_version_after` 随实例与数据变化，照录一次实测值即可。
+- 每节另起新会话（新的 `psql` 进程）时，先 `USE analytics` 切进示例库；对象状态存在存储里，跨会话可见。
+
+## 1. 列出 catalog、schema、表与索引
+
+`SHOW` 系列按对象层次给出清单：`SHOW DATABASES` 列出实例挂载的全部 catalog，`SHOW SCHEMAS FROM <catalog>` 列出该 catalog 的 schema，`SHOW TABLES FROM <catalog>.<schema>` 列出表，`SHOW INDEXES FROM <table>` 列出表上的索引。`FROM` 的段数限制见[SHOW 语句](/sql-language/other-statements/show-shortcuts/)：
+
+```sql
+USE analytics;
+SHOW DATABASES;
+SHOW SCHEMAS FROM analytics;
+SHOW TABLES FROM analytics.public;
+SHOW INDEXES FROM public.events;
+```
+
+```text
+SET
+   name    | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+
+  name  | state |              location
+--------+-------+-------------------------------------
+ app    | live  | /tmp/hyleon-example/analytics/app
+ public | live  | /tmp/hyleon-example/analytics/public
+(2 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | label   |            3 |       1462 | {}
+(1 row)
+```
+
+- 列表类语句返回固定三列 `name`、`state`、`location`，按 `name` 排序；`SHOW INDEXES` 返回 `index_name`、`index_type`、`columns`、`rows_indexed`、`size_bytes`、`details`，按 `index_name` 排序。
+- `state` 取 `live`、`dropped` 或 `purged` 之一；默认只列 `live` 对象，见第 5 节。
+- `location` 是对象位置，路径随部署变化；脚本不要依赖它的具体形式。
+- `details` 是索引参数文本，没有参数时是 `{}`；`rows_indexed` 与 `size_bytes` 随数据版本变化。
+
+## 2. 查看对象的列与重建语句
+
+`DESCRIBE` 读元数据存储记录，返回每列一行：`column_name`、`column_type`、`null`、`key`、`default`、`extra`。`SHOW CREATE TABLE` 给出可重建对象的重建文本，先表定义，再按索引名列出索引。两条语句配合看“结构是什么、怎么重建出来”：
+
+```sql
+USE analytics;
+DESCRIBE public.events;
+SHOW CREATE TABLE public.events;
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ label       | VARCHAR     | YES  |     |         |
+ score       | DOUBLE      | YES  |     |         |
+(3 rows)
+
+ table_name |                                         create_sql
+------------+--------------------------------------------------------------------------------------------
+ events     | CREATE TABLE "analytics"."public"."events" ("id" BIGINT, "label" VARCHAR, "score" DOUBLE);+
+            | CREATE INDEX "events_idx" ON "analytics"."public"."events" USING BTREE (label);
+(1 row)
+```
+
+- `DESCRIBE` 的 `null`、`key`、`default`、`extra` 当前是占位列；键与约束的语义以 system catalog 为准。
+- `DESCRIBE` 接受 1 到 3 段限定名：`events`、`public.events`、`analytics.public.events`；视图与表一样可以 `DESCRIBE`。
+- `SHOW CREATE TABLE` 只对 `live` 表返回文本；`create_sql` 里的对象名带完整限定的双引号，按确定性顺序排索引。
+- 表定义与索引定义都在同一个 `create_sql` 文本里；不要手工拆分这个文本当 DDL 执行，按它核对结构即可。
+
+## 3. 列出表与视图
+
+`DESCRIBE TABLES` 只有一列 `name`，列出当前 schema 的表与视图，按名字排序；带 `FROM` 时列出指定 schema 或 catalog.schema 的范围。`DESCRIBE ALL [TABLES]` 返回实例内每张表一行，带列名与类型列表：
+
+```sql
+USE analytics;
+DESCRIBE TABLES FROM analytics.public;
+DESCRIBE ALL TABLES;
+```
+
+```text
+SET
+  name
+--------
+ events
+(1 row)
+
+ database  | schema |  name  |   column_names   |      column_types       | temporary
+-----------+--------+--------+------------------+-------------------------+-----------
+ analytics | public | events | {id,label,score} | {BIGINT,VARCHAR,DOUBLE} | f
+(1 row)
+```
+
+- `DESCRIBE TABLES` 的 `FROM` 写 1 段 schema 或 2 段 catalog.schema；省略时用当前 catalog 与当前 schema。
+- `DESCRIBE ALL` 的额外列：`database`、`schema`、`name`、`column_names`、`column_types`、`temporary`；普通表 `temporary` 是 `f`。
+- `DESCRIBE TABLES` 与 `SUMMARIZE TABLES` 输出一致；`SUMMARIZE` 不接受 `FROM` 或 `ALL`，写错返回 `42601`。
+- 视图也出现在表清单里；视图的列与类型同样可以 `DESCRIBE`。
+
+## 4. 按列统计分布
+
+`SUMMARIZE` 扫描数据，返回每列一行：`column_name`、`column_type`、`min`、`max`、`approx_unique`、`avg`、`std`、`q25`、`q50`、`q75`、`count`、`null_percentage`。`SUMMARIZE <query>` 先算查询结果再统计，大表先过滤再统计：
+
+```sql
+USE analytics;
+SUMMARIZE public.events;
+SUMMARIZE SELECT label, score FROM public.events WHERE score > 0.5;
+```
+
+```text
+SET
+ column_name | column_type |  min  |  max  | approx_unique |        avg         |        std         |         q25         | q50 |        q75         | count | null_percentage
+-------------+-------------+-------+-------+---------------+--------------------+--------------------+---------------------+-----+--------------------+-------+-----------------
+ id          | BIGINT      | 1     | 3     |             3 | 2.0                | 1.0                | 1                   | 2   | 3                  |     3 |            0.00
+ label       | VARCHAR     | alpha | gamma |             3 |                    |                    |                     |     |                    |     3 |            0.00
+ score       | DOUBLE      | 0.4   | 0.9   |             3 | 0.6666666666666666 | 0.2516611478423583 | 0.47500000000000003 | 0.7 | 0.8500000000000001 |     3 |            0.00
+(3 rows)
+
+ column_name | column_type |  min  |  max  | approx_unique | avg |        std         | q25 | q50 | q75 | count | null_percentage
+-------------+-------------+-------+-------+---------------+-----+--------------------+-----+-----+-----+-------+-----------------
+ label       | VARCHAR     | alpha | gamma |             2 |     |                    |     |     |     |     2 |            0.00
+ score       | DOUBLE      | 0.7   | 0.9   |             2 | 0.8 | 0.1414213562373096 | 0.7 | 0.8 | 0.9 |     2 |            0.00
+(2 rows)
+```
+
+- 数值类型给 `avg`、`std` 与三个分位数；文本、布尔、`BLOB`、数组、`JSON` 与定长向量列只有 `min`、`max`、`approx_unique`、`count`、`null_percentage`，均值列留空。
+- `count` 是总行数（含空值行）；`null_percentage` 是空值占比（百分数），空表时为空。
+- `approx_unique` 是近似值，不保证精确；要精确计数写 `count(DISTINCT ...)`。
+- `SUMMARIZE` 不写回元数据存储，也不替代 `ANALYZE TABLE` 的统计摘要；大表上的统计开销要单独估。
+
+## 5. 写注解并读回来
+
+`COMMENT ON TABLE` 与 `COMMENT ON COLUMN` 写说明文字，返回命令标签 `ALTER ON`；`IS NULL` 清除注释。注释是元数据，可以从 `information_schema.tables` 与 `information_schema.columns` 读回来，也会进入 `SHOW CREATE TABLE` 的重建文本：
+
+```sql
+USE analytics;
+COMMENT ON TABLE public.events IS 'event ledger';
+COMMENT ON COLUMN public.events.label IS 'processing state';
+SELECT table_name, TABLE_COMMENT
+FROM information_schema.tables
+WHERE table_catalog = 'analytics' AND table_schema = 'public'
+ORDER BY table_name;
+SELECT column_name, COLUMN_COMMENT
+FROM information_schema.columns
+WHERE table_catalog = 'analytics' AND table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+SHOW CREATE TABLE public.events;
+```
+
+```text
+SET
+ALTER ON
+ALTER ON
+ table_name | TABLE_COMMENT
+------------+---------------
+ events     | event ledger
+(1 row)
+
+ column_name |  COLUMN_COMMENT
+-------------+------------------
+ id          |
+ label       | processing state
+ score       |
+(3 rows)
+
+ table_name |                                         create_sql
+------------+--------------------------------------------------------------------------------------------
+ events     | CREATE TABLE "analytics"."public"."events" ("id" BIGINT, "label" VARCHAR, "score" DOUBLE);+
+            | COMMENT ON TABLE "analytics"."public"."events" IS 'event ledger';                         +
+            | COMMENT ON COLUMN "analytics"."public"."events"."label" IS 'processing state';            +
+            | CREATE INDEX "events_idx" ON "analytics"."public"."events" USING BTREE (label);
+(1 row)
+```
+
+- `COMMENT ON` 成功时返回 `ALTER ON`（不是 `COMMENT`）命令标签；没有注释的列在 `COLUMN_COMMENT` 里为空。
+- `SHOW CREATE TABLE` 的重建文本按顺序带出 `COMMENT ON TABLE` 与 `COMMENT ON COLUMN` 语句，位置在表定义之后、索引定义之前。
+- 注释只存文本，不改变执行、权限或存储；不要在注释里放业务逻辑或密钥。
+- 清除注释用 `COMMENT ON ... IS NULL`：返回 `ALTER ON`，读回来为空。
+
+## 6. 用 system catalog 核对
+
+`SHOW` 与 `DESCRIBE` 只给固定列；按 catalog 汇总、核对状态或取 SHOW 不给的列时，直接查 system catalog。`information_schema.columns` 给出 SQL 标准风格的类型名，`column_type` 给出声明类型，两者口径不同：
+
+```sql
+USE analytics;
+SELECT nspname AS schema_name, state
+FROM pg_catalog.pg_namespace
+WHERE nscatalog = 'analytics'
+ORDER BY nspname;
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_catalog = 'analytics' AND table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+SELECT index_name, index_type, columns, rows_indexed, size_bytes
+FROM pg_catalog.hyleon_index
+WHERE catalog_name = 'analytics'
+ORDER BY index_name;
+```
+
+```text
+SET
+ schema_name | state
+-------------+-------
+ app         | live
+ public      | live
+(2 rows)
+
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ label       | character varying
+ score       | double precision
+(3 rows)
+
+ index_name | index_type | columns | rows_indexed | size_bytes
+------------+------------+---------+--------------+------------
+ events_idx | BTREE      | label   |            3 |       1462
+(1 row)
+```
+
+- `pg_catalog.hyleon_index` 给出 SHOW INDEXES 之外的覆盖与定义列；`pg_catalog.hyleon_table` 给出表的 fragment 清单快照。
+- `information_schema.columns.data_type` 是标准类型名（`character varying`、`double precision`）；`DESCRIBE` 的 `column_type` 是声明类型（`VARCHAR`、`DOUBLE`）。同类型两种写法不要混用。
+- 查对象状态用 `pg_catalog.pg_relations`，查 schema 用 `pg_catalog.pg_namespace`，查列表与定义用 SHOW；三处读同一份 catalog。
+- 依赖关系（视图引用哪个表、序列被谁引用）只在 system catalog 里查，见[对象依赖与删除顺序完整指南](/sql-language/guides/object-dependencies/)。
+
+## 7. 删除、恢复与清理后的可见性
+
+对象状态由元数据存储记录：`DROP` 把对象标记为 `dropped`，`RESTORE` 恢复成 `live`，`PURGE` 移除它的记录。默认列表只列 `live`，`INCLUDE DROPPED` 把 `dropped` 对象也列出来；`pg_catalog.pg_relations` 与列表语句给出同一份状态，可以对照：
+
+```sql
+USE analytics;
+DROP TABLE public.events;
+SHOW TABLES FROM analytics.public;
+SHOW TABLES FROM analytics.public INCLUDE DROPPED;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+DROP TABLE
+ name | state | location
+------+-------+----------
+(0 rows)
+
+  name  |  state  |                 location
+--------+---------+-------------------------------------------
+ events | dropped | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ object_type | object_name |  state
+-------------+-------------+---------
+ schema      | public      | live
+ table       | events      | dropped
+(2 rows)
+```
+
+- 默认 `SHOW TABLES` 不列 `dropped` 对象；要核对被删对象是否还在，加 `INCLUDE DROPPED`，或查 `pg_catalog.pg_relations`。
+- `DROP` 不删数据文件：`location` 仍在，对象位置不变；`RESTORE` 后用同一路径与版本恢复。
+- `PURGE` 才把对象的元数据存储记录移除并清理存储；`PURGE` 后的对象在 `INCLUDE DROPPED` 列表里也看不到：
+- `SHOW SCHEMAS` 与 `SHOW DATABASES` 同样接受 `INCLUDE DROPPED`；`SHOW CREATE TABLE` 不接受它（`42601`）。
+
+先恢复再清理，对照两个状态：
+
+```sql
+USE analytics;
+RESTORE TABLE public.events;
+SHOW TABLES FROM analytics.public INCLUDE DROPPED;
+DROP TABLE public.events;
+PURGE TABLE public.events;
+SHOW TABLES FROM analytics.public INCLUDE DROPPED;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+- `RESTORE TABLE` 返回 `ok` 结果集，把对象状态改回 `live`；之后 `SHOW TABLES` 与不带 `INCLUDE DROPPED` 的列表都能看到它。
+- `PURGE` 返回 `ok` 结果集，对象的元数据存储记录被移除，`INCLUDE DROPPED` 也列不出来。
+- 被删除对象的 `DESCRIBE` 与 `SUMMARIZE` 返回 `42P01`；索引随表状态一起进入 `dropped` 或随 `PURGE` 移除，见[对象依赖与删除顺序完整指南](/sql-language/guides/object-dependencies/)。
+
+## 8. 错误分支与 SQLSTATE
+
+`SHOW` 语句不是普通语句：写错语法返回 `42601`，没有退回普通查询的兜底行为。目标不存在时，`SHOW` 的列表类语句返回空结果，而 `DESCRIBE` 与 `SUMMARIZE` 报 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SHOW INDEXES public.events;  -- ERROR: 42601
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE public.missing;  -- ERROR: 42P01
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SUMMARIZE public.missing;  -- ERROR: 42P01
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- `SHOW INDEXES` 必须写 `FROM`：`SHOW INDEXES public.events` 报 `42601`，`SHOW INDEXES FROM public.events` 合法。
+- `DESCRIBE` 与 `SUMMARIZE` 的目标不存在报 `42P01`；`SHOW TABLES FROM analytics.missing` 返回 0 行，不报错。
+- `DESCRIBE ... WHERE ...`、`SUMMARIZE ALL`、`SHOW CREATE TABLE ... INCLUDE DROPPED` 都是语法错误 `42601`；要过滤先写成查询。
+
+`COMMENT ON` 的对象种类有支持边界：表、列可以写注释；schema、database、index、view 等种类当前返回错误：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COMMENT ON SCHEMA app IS 'app schema';  -- ERROR: 0A000
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COMMENT ON DATABASE analytics IS 'analytics database';  -- ERROR: 0A000
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COMMENT ON INDEX events_idx IS 'support index';  -- ERROR: 42704
+```
+
+```text
+SET
+ERROR:  42704
+```
+
+- `COMMENT ON SCHEMA` 与 `COMMENT ON DATABASE` 返回 `0A000`（不支持）；先确认目标种类再写注释。
+- `COMMENT ON INDEX <name>` 报 `42704`（找不到对象），即使索引存在也按名字解析不到；索引说明写在表注释或应用侧的元数据表里。
+- `COMMENT ON VIEW` 与 `COMMENT ON SEQUENCE` 等种类同样不支持；需要说明时写在表注释里或业务元数据表。
+
+| 错误 | 触发条件 | 处理 |
+| --- | --- | --- |
+| `42601` | `SHOW INDEXES` 缺 `FROM`、`DESCRIBE ... WHERE`、`SUMMARIZE ALL`、`SHOW CREATE TABLE ... INCLUDE DROPPED` | 按各语句语法改写 |
+| `42P01` | `DESCRIBE` / `SUMMARIZE` 的目标不存在或已被 `PURGE` | 先 `SHOW TABLES INCLUDE DROPPED` 核对状态 |
+| `0A000` | `COMMENT ON SCHEMA` / `COMMENT ON DATABASE` 等不支持的种类 | 改写到支持的种类，或放业务元数据表 |
+| `42704` | `COMMENT ON INDEX` 按名解析不到索引 | 索引说明写到表注释 |
+| `42704` | `SHOW` / `COMMENT` 的目标名字解析不到 | 核对段数与大小写引号写法 |
+
+## 9. 限制
+
+- `SHOW` 只返回固定列；要额外列（定义原文、依赖、版本）或自定义过滤，查 system catalog。
+- `DESCRIBE` 的 `null`、`key`、`default`、`extra` 当前只是占位，不承载约束语义；约束看[约束完整指南](/sql-language/guides/constraints/)与 system catalog。
+- `SUMMARIZE` 扫描数据，成本随行数增长；大表先过滤或抽样，或改用 `ANALYZE TABLE` 的摘要。
+- `COMMENT ON` 只支持表与列两种对象；schema、database、index、view、sequence 等种类返回错误。
+- `SHOW` 与 `DESCRIBE` 都不改变对象状态；删除、恢复与清理走 `DROP`、`RESTORE` 与 `PURGE`。
+
+## 10. 查询速查
+
+| 要看的 | 写法 |
+| --- | --- |
+| 实例里的 catalog | `SHOW DATABASES;` |
+| catalog 下的 schema | `SHOW SCHEMAS FROM analytics;` |
+| schema 里的表 | `SHOW TABLES FROM analytics.public;` |
+| 表上的索引 | `SHOW INDEXES FROM public.events;` |
+| 表的重建文本 | `SHOW CREATE TABLE public.events;` |
+| 列与声明类型 | `DESCRIBE public.events;` |
+| 当前 schema 的表清单 | `DESCRIBE TABLES;` |
+| 实例里每张表的列清单 | `DESCRIBE ALL TABLES;` |
+| 列分布统计 | `SUMMARIZE public.events;` |
+| 写表注释 | `COMMENT ON TABLE public.events IS '...';` |
+| 清除注释 | `COMMENT ON COLUMN public.events.label IS NULL;` |
+| 对象状态 | `SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY 1, 2;` |
+| 被删对象是否还在 | `SHOW TABLES FROM analytics.public INCLUDE DROPPED;` |
+| 索引覆盖与定义 | `SELECT * FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics';` |
+
+## 相关
+
+- [SHOW 语句](/sql-language/other-statements/show-shortcuts/)
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [DESCRIBE 与 SUMMARIZE](/sql-language/other-statements/describe-and-summarize/)
+- [COMMENT ON](/sql-language/other-statements/comment/)
+- [system catalog 与元数据](/internals/system-catalogs/)
+- [Schema 生命周期与对象归属完整指南](/sql-language/guides/schema-lifecycle/)
+- [对象依赖与删除顺序完整指南](/sql-language/guides/object-dependencies/)
+- [表结构演进与列变更完整指南](/sql-language/guides/schema-evolution/)
+- [索引完整指南](/sql-language/guides/indexes/)
+- [系统信息函数完整指南](/sql-language/guides/system-information-functions/)
+- [用 SQL 查看元数据存储中的对象记录实测](/sql-language/guides/browsing-the-metadata-store/)

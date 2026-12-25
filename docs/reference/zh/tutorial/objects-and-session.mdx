@@ -1,0 +1,645 @@
+---
+title: 临时对象、凭据与可复用定义
+description: 快速开始：用临时表与临时视图做会话级中转、用 secret 保存外部访问凭据、用宏复用表达式，并核对枚举与类型定义，附带实测输出与 SQLSTATE。
+sidebar:
+  order: 17.6
+---
+
+## 本章范围
+
+完成[文本与二进制编码](/tutorial/encoding-text-and-binary/)与[视图](/tutorial/views/)后，用本页把四类“不属于普通表”的对象走一遍：只在当前连接里存在的临时表与临时视图、保存外部访问凭据的 secret、把表达式或查询保存成名字的宏，以及用 `CREATE TYPE` 定义限制取值的枚举。对象模型与错误分支的完整说明见[临时对象与会话级工作数据完整指南](/sql-language/guides/temporary-objects/)、[凭据与 secret 完整指南](/sql-language/guides/secrets-and-credentials/)，逐语句语法见 [CREATE SECRET](/sql-language/ddl/create-secret/)、[CREATE MACRO](/sql-language/ddl/create-macro/)、[CREATE TYPE](/sql-language/ddl/create-type/)。
+
+本页示例在 `analytics` 库的 `public` schema 下执行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE 并在 SQL 里用 `-- ERROR: <SQLSTATE>` 标注。`secret_directory` 的绝对路径与部署级设置的值随部署变化，正文只说明口径；示例里的 `AKIDEXAMPLE`、`secret-example` 都是占位值，不要换成真实凭据。
+
+## 1. 准备示例库与表
+
+先切回默认 catalog 重建 `analytics`，再切进去建 `public.events` 并写入 3 行：两种 `kind`、三个金额，后面的临时表、宏与视图都基于这 3 行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount BIGINT);
+INSERT INTO public.events VALUES
+  (1, 'login', 10),
+  (2, 'logout', 20),
+  (3, 'login', 30);
+SELECT id, kind, amount FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |     10
+  2 | logout |     20
+  3 | login  |     30
+(3 rows)
+```
+
+- `DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 返回 `ok` 结果集；`USE` 在 psql 里显示为 `SET`。
+- 整页可以反复执行：开头的 `USE hyleon`、`DROP` 与 `PURGE` 把上一次的残留清掉，再按固定顺序重建。
+- 后续每节的临时对象用完后立即 `DROP`；整页结束时 `analytics` 里只剩 `public.events`。
+
+## 2. 临时表
+
+`CREATE TEMPORARY TABLE` 建一张只属于当前连接的表。它可以像持久表一样写入、查询、聚合，但不会写进 catalog，也不影响持久表。先建 `stage_events` 并写入两行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TEMPORARY TABLE stage_events (id BIGINT, kind VARCHAR, amount BIGINT);
+INSERT INTO stage_events VALUES
+  (1, 'login', 10),
+  (3, 'login', 30);
+SELECT id, kind, amount FROM stage_events ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | kind  | amount
+----+-------+--------
+  1 | login |     10
+  3 | login |     30
+(2 rows)
+```
+
+- 临时表名不加 schema 时解析到当前会话的临时 schema，不经过 `search_path` 解析成 `public` 下的表。
+- 写入的返回与持久表相同：`INSERT 0 2`。
+- 临时表只存在于当前连接，其它连接看不到它。
+
+临时表不登记在元数据存储里：`information_schema.tables` 能查到它（`table_catalog` 是 `temp`、`table_schema` 是 `main`、`table_type` 是 `LOCAL TEMPORARY`），`pg_class` 的 `relpersistence` 是 `t`，而 `pg_relations` 查不到它：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT table_catalog, table_schema, table_name, table_type
+FROM information_schema.tables
+WHERE table_name = 'stage_events';
+SELECT relname, relkind, relpersistence
+FROM pg_catalog.pg_class
+WHERE relname = 'stage_events';
+SELECT count(*) AS in_pg_relations
+FROM pg_catalog.pg_relations
+WHERE object_name = 'stage_events';
+```
+
+```text
+ table_catalog | table_schema |  table_name  |   table_type
+---------------+--------------+--------------+-----------------
+ temp          | main         | stage_events | LOCAL TEMPORARY
+(1 row)
+
+   relname    | relkind | relpersistence
+--------------+---------+----------------
+ stage_events | r       | t
+(1 row)
+
+ in_pg_relations
+-----------------
+               0
+(1 row)
+```
+
+- `table_catalog` 是 `temp`、`table_schema` 是 `main`，与持久表的 `hyleon` / `public` 不同。
+- `pg_relations` 只登记持久对象，查不到临时表；排障时“表去哪了”先看 `information_schema.tables` 或 `pg_class`。
+- `SHOW TABLES` 与 `pg_catalog.pg_tables` 同样不列临时表。
+
+临时表与持久表同名时，未限定的名字先命中临时表，限定名 `public.events` 仍指向持久表：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TEMPORARY TABLE events (id BIGINT, kind VARCHAR, amount BIGINT);
+INSERT INTO events VALUES (99, 'temp', 1);
+SELECT id, kind, amount FROM events ORDER BY id;
+SELECT id, kind, amount FROM public.events ORDER BY id;
+DROP TABLE events;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | kind | amount
+----+------+--------
+ 99 | temp |      1
+(1 row)
+
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |     10
+  2 | logout |     20
+  3 | login  |     30
+(3 rows)
+
+DROP TABLE
+```
+
+- 未限定的 `events` 命中临时表，只返回 1 行；`public.events` 仍是 3 行。
+- `DROP TABLE events` 删掉的是临时表，持久表不受影响。
+
+临时表常用来做 ETL 中转：先用 `CREATE TEMPORARY TABLE ... AS` 从持久表派生结果，再写回或聚合；`DESCRIBE` 显示列与类型，`DROP` 后对象消失，再查报 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TEMPORARY TABLE staging AS
+  SELECT id, kind, amount * 2 AS doubled
+  FROM public.events
+  WHERE kind = 'login';
+DESCRIBE SELECT * FROM staging;
+SELECT id, kind, doubled FROM staging ORDER BY id;
+DROP TABLE staging;
+```
+
+```text
+SELECT 2
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ doubled     | BIGINT      | YES  |     |         |
+(3 rows)
+
+ id | kind  | doubled
+----+-------+---------
+  1 | login |      20
+  3 | login |      60
+(2 rows)
+
+DROP TABLE
+```
+
+- `CREATE TEMPORARY TABLE ... AS` 的返回是 `SELECT 2`（派生的行数），不是命令标签。
+- `doubled` 的类型由表达式推导为 `BIGINT`。
+- 派生表用完就 `DROP`；它不占元数据存储行，连接断开也会自动消失。
+
+临时表上不能建索引，也不能做统计与维护：`CREATE INDEX` 与 `ANALYZE TABLE` 报 `42P01`，`OPTIMIZE` 报 `58030`；`pg_class.reltuples` 显示实时行数：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TEMPORARY TABLE t_maint (id BIGINT, label VARCHAR);
+INSERT INTO t_maint VALUES (1, 'a'), (2, 'b');
+-- ERROR: 42P01
+CREATE INDEX t_maint_idx ON t_maint (id);
+-- ERROR: 42P01
+ANALYZE TABLE t_maint;
+-- ERROR: 58030
+OPTIMIZE t_maint;
+SELECT relname, reltuples FROM pg_catalog.pg_class WHERE relname = 't_maint';
+DROP TABLE t_maint;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  58030
+ relname | reltuples
+---------+-----------
+ t_maint |         2
+(1 row)
+
+DROP TABLE
+```
+
+- 这些按 catalog 对象解析的语句找不到临时表；需要索引或统计时把数据落到持久表再做。
+- 维护失败的临时表仍可用，`DROP` 不受影响。
+
+## 3. 临时视图
+
+`CREATE TEMPORARY VIEW` 建一个只属于当前连接的视图定义；它和临时表一样不写进 `pg_relations`，`pg_class` 里 `relkind` 是 `v`、`relpersistence` 是 `t`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TEMPORARY VIEW login_totals AS
+  SELECT kind, sum(amount) AS total
+  FROM public.events
+  WHERE kind = 'login'
+  GROUP BY kind;
+SELECT kind, total FROM login_totals;
+SELECT relname, relkind, relpersistence
+FROM pg_catalog.pg_class
+WHERE relname = 'login_totals';
+SELECT count(*) AS in_relations
+FROM pg_catalog.pg_relations
+WHERE object_name = 'login_totals';
+DROP VIEW login_totals;
+```
+
+```text
+CREATE VIEW
+ kind  | total
+-------+-------
+ login |    40
+(1 row)
+
+   relname    | relkind | relpersistence
+--------------+---------+----------------
+ login_totals | v       | t
+(1 row)
+
+ in_relations
+--------------
+            0
+(1 row)
+
+DROP VIEW
+```
+
+- 临时视图的创建与删除输出是 `CREATE VIEW` / `DROP VIEW`，没有 `TEMPORARY` 字样。
+- 临时视图可以引用持久表和临时表；删除后立即消失，其它连接从未见过它。
+
+## 4. 临时对象的会话作用域
+
+临时对象属于当前连接：`USE` 切换到别的 catalog 后仍能按名字访问；`DISCARD ALL` 复位会话设置但不删除临时对象；显式事务里建的临时对象随 `ROLLBACK` 消失，事务外建的临时表在事务内写入后回滚只丢写入、表仍在：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TEMPORARY TABLE t_scope (id BIGINT);
+INSERT INTO t_scope VALUES (1), (2);
+USE hyleon;
+SELECT count(*) AS in_hyleon FROM t_scope;
+USE analytics;
+BEGIN;
+INSERT INTO t_scope VALUES (99);
+ROLLBACK;
+SELECT id FROM t_scope ORDER BY id;
+DISCARD ALL;
+SELECT count(*) AS after_discard FROM t_scope;
+BEGIN;
+CREATE TEMPORARY TABLE t_rb (id BIGINT);
+ROLLBACK;
+-- ERROR: 42P01
+SELECT count(*) FROM t_rb;
+DROP TABLE t_scope;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+SET
+ in_hyleon
+----------
+        2
+(1 row)
+
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ id
+----
+  1
+  2
+(2 rows)
+
+DISCARD ALL
+ after_discard
+---------------
+             2
+(1 row)
+
+BEGIN
+CREATE TABLE
+ROLLBACK
+ERROR:  42P01
+DROP TABLE
+```
+
+- 临时对象不按当前 catalog 归属：`USE hyleon` 之后 `t_scope` 仍可查，`information_schema.tables` 里它的 `table_catalog` 始终是 `temp`。
+- `DISCARD ALL` 之后 `t_scope` 仍在，行数不变；连接池复位要显式 `DROP`。
+- 事务内建的临时表随 `ROLLBACK` 消失，再查报 `42P01`；事务外建的临时表在事务内写入后回滚，表仍在、写入撤销。
+
+## 5. secret 凭据对象
+
+`CREATE SECRET` 声明一个有名字的凭据对象，保存对象存储或外部服务的访问参数。名字、`TYPE` 与选项一起决定这条 secret 匹配哪些地址、存到哪；创建成功返回 `CREATE SECRET`，凭据值不回显：
+
+```sql
+\set VERBOSITY sqlstate
+DROP SECRET IF EXISTS tutorial_s3;
+CREATE SECRET tutorial_s3 (
+  TYPE S3,
+  KEY_ID 'AKIDEXAMPLE',
+  SECRET 'secret-example',
+  REGION 'us-east-1'
+);
+```
+
+```text
+DROP SECRET
+CREATE SECRET
+```
+
+- 不写 `SCOPE` 时取类型的默认作用域，s3 的默认作用域是 `s3://`、`s3n://`、`s3a://` 前缀。
+- 凭据值（`KEY_ID`、`SECRET`）不回显；`CREATE SECRET` 只返回命令标签，不返回结果行。
+- 默认创建的 secret 是临时的，只存在于当前进程；要跨重启保留，加 `PERSISTENT` 并确认部署的 `allow_persistent_secrets` 为 `true`。
+
+`OR REPLACE` 改写同名 secret，`IF NOT EXISTS` 在同名已存在时跳过；同名重复创建直接报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+DROP SECRET IF EXISTS tutorial_s3;
+CREATE SECRET tutorial_s3 (TYPE S3, KEY_ID 'AKIDEXAMPLE', SECRET 'secret-example', REGION 'us-east-1');
+-- ERROR: 22P02
+CREATE SECRET tutorial_s3 (TYPE S3, KEY_ID 'AKIDEXAMPLE', SECRET 'secret-example', REGION 'us-east-1');
+CREATE SECRET IF NOT EXISTS tutorial_s3 (TYPE S3, KEY_ID 'other-key', SECRET 'other-secret', REGION 'us-east-1');
+CREATE OR REPLACE SECRET tutorial_s3 (TYPE S3, KEY_ID 'AKIDEXAMPLE', SECRET 'secret-rotated', REGION 'us-east-1');
+DROP SECRET tutorial_s3;
+```
+
+```text
+DROP SECRET
+CREATE SECRET
+ERROR:  22P02
+CREATE SECRET
+CREATE SECRET
+DROP SECRET
+```
+
+- 同名重复创建不写 `OR REPLACE` 或 `IF NOT EXISTS` 报 `22P02`。
+- `IF NOT EXISTS` 不覆盖已有凭证；要换凭证用 `CREATE OR REPLACE SECRET`。
+- `DROP SECRET` 删除后名字不存在；对不存在的名字 `DROP SECRET` 报 `22P02`，脚本用 `IF EXISTS`。
+
+错误分支：类型名不认识或选项缺必填值报 `22P02`，选项名不在该类型的参数表里报 `42804`，删除不存在的名字报 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+DROP SECRET IF EXISTS tutorial_bad;
+-- ERROR: 22P02
+CREATE SECRET tutorial_bad (TYPE nosuch, KEY_ID 'AKIDEXAMPLE');
+-- ERROR: 42804
+CREATE SECRET tutorial_bad (TYPE S3, KEY_ID 'AKIDEXAMPLE', NOPE 'x');
+-- ERROR: 22P02
+DROP SECRET tutorial_bad;
+```
+
+```text
+DROP SECRET
+ERROR:  22P02
+ERROR:  42804
+ERROR:  22P02
+```
+
+- `22P02` 是输入值无效（类型名、必填选项、不存在的对象），`42804` 是选项名不在参数表里。
+- 选项名不区分大小写；凭据值不要写进正文、日志或工单，本页只用占位值。
+- 更多 secret 类型、`SCOPE`、持久存储与脱敏见[凭据与 secret 完整指南](/sql-language/guides/secrets-and-credentials/)。
+
+## 6. 宏
+
+`CREATE MACRO` 把表达式或查询保存成名字：标量宏返回一个表达式，表宏返回一张表。先建标量宏 `double_it`，对常量与表列各调用一次，再删除：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE MACRO double_it(x) AS x * 2;
+SELECT double_it(21) AS doubled;
+SELECT id, double_it(amount) AS doubled FROM public.events ORDER BY id;
+DROP MACRO double_it;
+```
+
+```text
+SET
+CREATE MACRO
+ doubled
+---------
+      42
+(1 row)
+
+ id | doubled
+----+---------
+  1 |      20
+  2 |      40
+  3 |      60
+(3 rows)
+
+DROP MACRO
+```
+
+- 宏体在创建时不求值；每次调用按传入的值重新计算。
+- 宏可以和普通函数一样出现在 `SELECT` 列表与表达式中，列别名按调用处写。
+- 删除用 `DROP MACRO`；删除后再调用报 `42883`（找不到同名函数或宏）。
+
+表宏返回查询结果，调用时写在 `FROM` 里；先把 `login` 行过滤成表宏，再按列排序：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE MACRO login_rows() AS TABLE
+  SELECT id, amount FROM public.events WHERE kind = 'login';
+SELECT id, amount FROM login_rows() ORDER BY id;
+DROP MACRO login_rows;
+```
+
+```text
+CREATE MACRO
+ id | amount
+----+--------
+  1 |     10
+  3 |     30
+(2 rows)
+
+DROP MACRO
+```
+
+- 表宏每次调用重新执行查询，写 `FROM login_rows()` 后仍可加 `WHERE`、`ORDER BY`。
+- 表宏的列名来自定义里的查询；`DROP MACRO` 删除定义，不影响它读的表。
+- `CREATE FUNCTION` 在 Hyleon 里按自建函数语句处理，宏用 `CREATE MACRO`；自建函数见[自定义函数](/tutorial/user-functions/)。 宏的完整行为（创建时校验、作用域、与 `DROP FUNCTION` 的区别）见[宏完整指南](/sql-language/guides/macros/)。
+
+### 触发器语法可解析但不执行
+
+触发器常和宏一起被当作“可复用逻辑”：`CREATE TRIGGER` 语法能解析，但当前版本没有执行路径，创建时直接报 `0A000`；先建一张审计表作为触发体的目标，便于对照：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.audit (id BIGINT, kind VARCHAR);
+-- ERROR: 0A000
+CREATE TRIGGER trg_events AFTER INSERT ON public.events
+FOR EACH ROW
+INSERT INTO public.audit VALUES (NEW.id, NEW.kind);
+DROP TABLE public.audit;
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  0A000
+DROP TABLE
+```
+
+- 触发器语法已收录，`CREATE TRIGGER` 执行阶段返回 `0A000`，不会登记成可用对象。
+- 需要变更联动时在应用层用宏或事务组合，不要依赖触发器保证一致性；语句细节见 [CREATE TRIGGER](/sql-language/ddl/create-trigger/)。
+
+## 7. 枚举类型
+
+`CREATE TYPE ... AS ENUM (...)` 定义一组受限的文本标签；表达式里的枚举值是枚举类型，`typeof` 显示它的取值列表。落在表列上时，列按 `VARCHAR` 存储与显示：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+SELECT typeof('happy'::mood) AS t;
+CREATE TABLE public.feelings (id BIGINT, feeling mood);
+DESCRIBE SELECT * FROM public.feelings;
+DROP TABLE public.feelings;
+DROP TYPE mood;
+```
+
+```text
+CREATE TYPE
+             t
+----------------------------
+ ENUM('sad', 'ok', 'happy')
+(1 row)
+
+CREATE TABLE
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ feeling     | VARCHAR     | YES  |     |         |
+(2 rows)
+
+DROP TABLE
+DROP TYPE
+```
+
+- 枚举的取值顺序按声明顺序，而不是字面文本顺序；需要文本时显式 `::VARCHAR`。
+- 建表时写枚举类型可以成功，但 `DESCRIBE` 里列类型是 `VARCHAR`：落表后不校验取值，取值校验放在应用层。
+- 同名类型重复创建报 `42P07`，删除不存在的类型报 `42P01`；列类型落表后是 `VARCHAR`，删类型不会影响已有的表。
+
+删除不存在的类型与重复创建都报错，先 `DROP TYPE name` 再建同名类型可以反复执行：
+
+```sql
+\set VERBOSITY sqlstate
+DROP TYPE IF EXISTS custom_mood;
+-- ERROR: 42P01
+DROP TYPE custom_mood;
+CREATE TYPE custom_mood AS ENUM ('sad', 'ok', 'happy');
+-- ERROR: 42P07
+CREATE TYPE custom_mood AS ENUM ('sad', 'ok', 'happy');
+SELECT typeof('happy'::custom_mood) AS t;
+DROP TYPE custom_mood;
+```
+
+```text
+DROP TYPE
+ERROR:  42P01
+CREATE TYPE
+ERROR:  42P07
+             t
+----------------------------
+ ENUM('sad', 'ok', 'happy')
+(1 row)
+
+DROP TYPE
+```
+
+- `DROP TYPE` 不存在的类型报 `42P01`，脚本用 `DROP TYPE IF EXISTS`。
+- `CREATE TYPE` 同名重复报 `42P07`；需要重复执行时先 `DROP`。
+
+## 8. 常见误区
+
+| 写法 | 实际结果 | 正确做法 |
+| --- | --- | --- |
+| `CREATE TEMP TABLE t` 之后 `SHOW TABLES` 找它 | 查不到，`SHOW TABLES` 只列持久表 | 用 `information_schema.tables` 或 `pg_class` |
+| 在临时表上 `CREATE INDEX` | 报 `42P01` | 需要索引时把数据落到持久表 |
+| 用 `pg_relations` 查临时表 | 查不到 | 用 `information_schema.tables` 或 `pg_class` |
+| 以为 `DISCARD ALL` 会清掉临时表 | 临时表仍在 | 连接复位时显式 `DROP` |
+| 同名 secret 再 `CREATE SECRET` | 报 `22P02` | 用 `CREATE OR REPLACE SECRET` 或 `IF NOT EXISTS` |
+| s3 secret 写未知选项 `NOPE` | 报 `42804` | 按类型参数表改选项名 |
+| 把 `CREATE FUNCTION` 当宏用 | 按自建函数语句处理 | 宏用 `CREATE MACRO` |
+| 期望枚举列写入时校验取值 | 列按 `VARCHAR` 存，不校验 | 取值校验放在应用层 |
+| 期望删类型会校验并影响已有表的列 | 列是 `VARCHAR`，删类型不影响表 | 取值约束放在应用层，列类型以 `DESCRIBE` 为准 |
+
+## 9. 限制
+
+- 临时对象只在当前连接可见，连接断开或会话结束即消失；它们不写进 catalog 的 `pg_relations` 与 `hyleon_table`。
+- 临时表不支持索引与维护语句：`CREATE INDEX`、`ANALYZE TABLE` 报 `42P01`，`OPTIMIZE` 报 `58030`。
+- 临时视图不能与持久对象同名替换；同名冲突按 `CREATE VIEW` 的规则处理。
+- secret 的凭据值不回显；持久 secret 需要部署的 `allow_persistent_secrets` 为 `true` 且 `secret_directory` 可写。
+- 枚举落表后退化为 `VARCHAR`，不在写入时校验取值；类型标签只能通过 `CREATE TYPE` 定义，不能 `ALTER TYPE` 追加。
+- 触发器语法可解析，但当前版本没有执行路径，`CREATE TRIGGER` 报 `0A000`。
+
+## 10. 相关
+
+- 临时对象与会话级工作数据：[临时对象与会话级工作数据完整指南](/sql-language/guides/temporary-objects/)。
+- secret 的完整模型与错误分支：[凭据与 secret 完整指南](/sql-language/guides/secrets-and-credentials/)。
+- 视图与序列：[视图](/tutorial/views/)、[序列](/tutorial/sequences/)。
+- 自定义函数与扩展：[自定义函数](/tutorial/user-functions/)、[扩展装载与自建函数](/tutorial/extensions/)。
+- 类型与复合值：[数据类型](/tutorial/data-types/)、[复合类型与四类半结构化值](/tutorial/structs-and-lists/)。
+- 错误码附录：[错误码](/appendixes/errors/)。
+
+## 清理示例
+
+临时对象与 secret 已在本页各节删除；最后清掉示例表与示例库：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+DROP TABLE
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```

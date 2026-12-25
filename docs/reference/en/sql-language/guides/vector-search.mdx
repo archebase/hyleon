@@ -1,0 +1,662 @@
+---
+title: Vector search complete guide
+description: Complete operations guide for fixed-length vector columns, nearest-neighbour retrieval, vector index types and metrics, index coverage and maintenance, error branches and tuning checks, all with measured psql output.
+sidebar:
+  order: 5
+---
+
+## Scope
+
+This page is the long-form companion to the quick start [Vector search](/en/tutorial/vector-search/): it builds a vector table, runs nearest-neighbour retrieval with and without an index, creates vector indexes with each option that changes the result, inspects coverage, compares metrics, converts variable-length lists and closes with error branches, limits and checklists.
+
+- Statement syntax and parameters: [Vector search reference](/en/sql-language/vector-search/), [CREATE INDEX](/en/sql-language/ddl/create-index/), [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/).
+- Principles, index families and recall evaluation: [How retrieval works](/en/sql-language/how-retrieval-works/), [Retrieval tuning](/en/tutorial/retrieval-tuning/).
+- Recall measurement, tuning order and the plan view: [EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/).
+
+Examples run in the `analytics` database under the `public` schema. Each section drops and recreates its own objects, so the page can be rerun from the top; the [Index selection at search time](/en/sql-language/guides/vector-search/#index-selection-at-search-time) section carries its own setup block and can be run on its own. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; `MetricsJSON`, `size_bytes`, dataset versions and fragment ids vary with data, environment and execution history, so compare against the current instance output.
+
+## Example table
+
+Create the database, switch to it and write three rows with a fixed-length `FLOAT[4]` vector column:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_embedding_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, embedding FLOAT[4]);
+INSERT INTO public.events VALUES
+    (1, 'alpha', [1, 0, 0, 0]),
+    (2, 'beta', [0, 1, 0, 0]),
+    (3, 'gamma', [0.9, 0.1, 0, 0]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+Check the row count:
+
+```sql
+USE analytics;
+SELECT count(*) FROM public.events;
+```
+
+```text
+SET
+ count_star()
+--------------
+            3
+(1 row)
+```
+
+- A vector column must be declared as a fixed-length array `FLOAT[N]` or `DOUBLE[N]`; both map from the declaration and both support indexing and retrieval.
+- A variable-length `DOUBLE[]` reads and writes, but cannot act as a vector column: retrieval and index creation fail at bind time with `58030`.
+- Write vectors must match the declared dimension; the server does not pad or truncate. A length mismatch fails `INSERT` with `22P02`.
+- `DROP TABLE IF EXISTS` plus `PURGE TABLE IF EXISTS` make the block rerunnable: without `PURGE`, re-creating a same-name table reports `42P07`.
+
+## Nearest-neighbour search without an index
+
+`lance_vector_search` takes the table (or dataset path), the vector column and the query vector, and returns every dataset column plus a `_distance` column. Without an index on the column it scans the table and computes the distance for every row, so the result is exact:
+
+```sql
+USE analytics;
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0], k => 4)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ id | label |  _distance
+----+-------+-------------
+  1 | alpha |           0
+  3 | gamma | 0.020000005
+  2 | beta  |           2
+(3 rows)
+```
+
+- Positional arguments are table name or dataset path, vector column and query vector; table names resolve through `search_path`. `k` caps returned rows, defaults to 10 and must be greater than 0.
+- `_distance` is the squared L2 distance by default: `[1,0,0,0]` versus `[0.9,0.1,0,0]` gives `0.02`, and versus `[0,1,0,0]` gives `2`. Set thresholds in squared units; do not take square roots.
+- Returned order is not guaranteed; write `ORDER BY _distance, id` for deterministic top-k. `k` larger than the row count simply returns all rows.
+- Query vectors cannot be empty (`22P02`); the dimension must match the column (`58030`).
+
+Run the same query with a zero query vector to see the property the squared-L2 metric has: a zero vector's distance to any row equals that row's squared norm:
+
+```sql
+USE analytics;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [0, 0, 0, 0], k => 3)
+ORDER BY id;
+```
+
+```text
+SET
+ id | _distance
+----+------------
+  1 |          1
+  2 |          1
+  3 | 0.81999993
+(3 rows)
+```
+
+- Do not retrieve with `ORDER BY list_distance(...) LIMIT k`: that scans and sorts the whole table and never uses a vector index. The pgvector names `l2_distance`, `inner_product`, `cosine_similarity` and `<->` do not exist.
+
+## Building a vector index
+
+Create one single-column index on `embedding` with `IVF_FLAT` and one partition; the result row is a three-column table `Mode`, `Target` and `MetricsJSON`:
+
+```sql
+USE analytics;
+CREATE INDEX events_embedding_idx ON public.events
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+Inspect the index through `SHOW INDEXES` and through `pg_catalog.hyleon_index`, which adds the coverage columns:
+
+```sql
+USE analytics;
+SHOW INDEXES FROM public.events;
+SELECT index_name, index_type, columns, rows_indexed, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+```
+
+```text
+SET
+      index_name      | index_type |  columns  | rows_indexed | size_bytes |                 details
+----------------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_embedding_idx | IVF_FLAT   | embedding |            3 |       1144 | {"num_partitions":1,"metric_type":"L2"}
+(1 row)
+
+      index_name      | index_type |  columns  | rows_indexed | dataset_version | covered_fragments | uncovered_fragments
+----------------------+------------+-----------+--------------+-----------------+-------------------+---------------------
+ events_embedding_idx | IVF_FLAT   | embedding |            3 |               4 | {0}               | {}
+(1 row)
+```
+
+- Partitions must not exceed the training rows; three rows use one partition, so small data should start with `IVF_FLAT`.
+- `IVF_PQ` training needs at least 256 rows and `num_sub_vectors` dividing the dimension; with fewer rows it returns `58030`, so use `IVF_FLAT` or add data.
+- `WITH` options are type-specific; a key outside the allowlist raises `58030`. `metric_type` accepts `l2`, `cosine` and `dot`; anything else raises `58030`.
+- Index names are unique per instance; an index is a catalog object. `details` records the build parameters that were accepted (`{"num_partitions":1,"metric_type":"L2"}`).
+- `rows_indexed` and `size_bytes` come from the version-synchronised metadata snapshot: under partial coverage `rows_indexed` counts only active rows of covered fragments; `size_bytes` depends on current data, build parameters and the segment file list. Check `covered_fragments` and `uncovered_fragments` in `pg_catalog.hyleon_index` and re-read `SHOW INDEXES` after changing data or environment.
+- `rows_indexed = 3` with `covered_fragments = {0}` means the index covers every current fragment of the table; `uncovered_fragments = {}` is the empty set.
+
+## Searching with the index
+
+With the index present, search with `nprobes` to control how many partitions are probed; here one partition is the whole table:
+
+```sql
+USE analytics;
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0],
+                         k => 3, nprobes => 1)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ id | label |  _distance
+----+-------+-------------
+  1 | alpha |           0
+  3 | gamma | 0.020000005
+  2 | beta  |           2
+(3 rows)
+```
+
+`use_index => false` forces a scan; run the same query with the switch off as the exact baseline. On three rows the index and scan agree; with more data, any difference between the two is recall loss from the approximate index, recovered with `nprobes` or `refine_factor`:
+
+```sql
+USE analytics;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0],
+                         k => 3, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+  2 |           2
+(3 rows)
+```
+
+- `use_index` defaults to true; without any index on the column, search falls back to a full scan without erroring.
+- Larger `nprobes` gives higher recall and latency; `refine_factor` re-ranks more candidates and also raises recall.
+- Vector indexes are approximate: on 100,000 rows, 64 dimensions and 64 partitions, measured recall@10 is 0.40 for `IVF_PQ` at `nprobes=8` and 0.50 at `nprobes=32`, rising to 0.90 with `refine_factor=8`; `IVF_FLAT` gives 0.70 and 1.00. Results vary with data; measure on your own data before launch.
+
+## Writes after the index is built
+
+The index covers the fragments that existed when it was built. Write a fourth row and look at the index again:
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (4, 'delta', [0.8, 0.2, 0, 0]);
+SELECT count(*) FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ count_star()
+--------------
+            4
+(1 row)
+```
+
+Search and read the index metadata:
+
+```sql
+USE analytics;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0], k => 5)
+ORDER BY _distance, id;
+SHOW INDEXES FROM public.events;
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE table_name = 'events';
+```
+
+```text
+SET
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+  4 |  0.03906436
+  2 |           2
+(4 rows)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes |                 details
+----------------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_embedding_idx | IVF_FLAT   | embedding |            3 |       1144 | {"num_partitions":1,"metric_type":"L2"}
+(1 row)
+
+      index_name      | rows_indexed | covered_fragments | uncovered_fragments
+----------------------+--------------+-------------------+---------------------
+ events_embedding_idx |            3 | {0}               | {}
+(1 row)
+```
+
+- The new row is returned and the table count is 4, but `rows_indexed` stays 3: the row is not in the covered fragments yet, and it is scanned separately.
+- Indexes cover manifest fragments only; rows not yet flushed into the manifest are scanned separately and do not appear in coverage.
+- Run `CREATE INDEX ... WITH (mode = 'append')` to cover the newly written fragments, merge or retrain when data drifts, and rebuild when recall drops; see [Indexes complete guide](/en/sql-language/guides/indexes/).
+
+## Choosing the metric
+
+`metric_type` is an index build option; it is not a query option. To switch metrics, drop the index, then build the new one. Rebuild the same table with `cosine`:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS events_embedding_idx;
+CREATE INDEX events_embedding_idx ON public.events
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'cosine');
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":6,"dataset_version_after":7,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1216,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+Search this cosine index:
+
+```sql
+USE analytics;
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0], k => 4)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ id | label |  _distance
+----+-------+-------------
+  1 | alpha |           0
+  3 | gamma | 0.006116271
+  4 | delta | 0.029857457
+  2 | beta  |           1
+(4 rows)
+```
+
+- With `l2` the same query returns `0`, `0.020000005`, `0.03906436`, `2`; the distances are different because the metric defines what `_distance` means.
+- `l2` returns squared Euclidean distance; with an index, `cosine` returns `1 − cosine similarity` and `dot` returns `1 − inner product`; without any index the scan always returns squared L2 distance. Changing the metric means dropping and rebuilding the index, never editing the query.
+- Build a second index with another metric on the same column while the first still exists, and retrieval keeps using the first index's metric: drop the old index first to switch.
+- Reading `_distance`: smaller is closer for all three metrics, so set thresholds in one direction and never assume a larger value is a better match. For normalised vectors `cosine` and `dot` order identically.
+
+### What each metric returns (measured)
+
+The formula behind `_distance` depends on whether an index is used. Create a two-dimensional table and query `[1, 0]` against `[1, 0]`, `[0.5, 0.5]` and `[0.2, 0.8]` with a cosine index, then a dot index, then no index:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.metric_demo;
+PURGE TABLE IF EXISTS public.metric_demo;
+CREATE TABLE public.metric_demo (id BIGINT, embedding FLOAT[2]);
+INSERT INTO public.metric_demo VALUES (1, [1, 0]), (2, [0.5, 0.5]), (3, [0.2, 0.8]);
+DROP INDEX IF EXISTS metric_demo_idx;
+CREATE INDEX metric_demo_idx ON public.metric_demo USING IVF_FLAT (embedding) WITH (num_partitions = 1, metric_type = 'cosine');
+SELECT id, _distance FROM lance_vector_search('metric_demo', 'embedding', [1, 0], k => 3) ORDER BY _distance, id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+(0 rows)
+
+  Mode  |                     Target                     |                                                                                                                  MetricsJSON
+--------+------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/metric_demo.lance | {"mode":"create","index_name":"metric_demo_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1152,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id | _distance
+----+------------
+  1 |          0
+  2 | 0.29289317
+  3 | 0.75746435
+(3 rows)
+```
+
+The cosine index returns `1 − cosine similarity`: `[0.5, 0.5]` has cosine 0.7071 against `[1, 0]`, so `0.29289317`; `[0.2, 0.8]` has cosine 0.2425, so `0.75746435`. Drop it and build a `dot` index on the same table, then drop it and scan:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS metric_demo_idx;
+CREATE INDEX metric_demo_idx ON public.metric_demo USING IVF_FLAT (embedding) WITH (num_partitions = 1, metric_type = 'dot');
+SELECT id, _distance FROM lance_vector_search('metric_demo', 'embedding', [1, 0], k => 3) ORDER BY _distance, id;
+DROP INDEX IF EXISTS metric_demo_idx;
+SELECT id, _distance FROM lance_vector_search('metric_demo', 'embedding', [1, 0], k => 3) ORDER BY _distance, id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                     Target                     |                                                                                                                  MetricsJSON
+--------+------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/metric_demo.lance | {"mode":"create","index_name":"metric_demo_idx","created":true,"dataset_version_before":5,"dataset_version_after":6,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1146,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id | _distance
+----+-----------
+  1 |         0
+  2 |       0.5
+  3 |       0.8
+(3 rows)
+
+ Count
+-------
+(0 rows)
+
+ id | _distance
+----+-----------
+  1 |         0
+  2 |       0.5
+  3 | 1.2800001
+(3 rows)
+```
+
+- `dot` returns `1 − inner product` (`[0.5, 0.5]` against `[1, 0]` is 0.5, so `0.5`; `[0.2, 0.8]` is 0.2, so `0.8`); it is not the inner product itself and does not sort descending.
+- With no index the scan returns squared L2 distance whatever metrics exist on the table: `[0.2, 0.8]` against `[1, 0]` gives `0.64 + 0.64 = 1.28`, not `0.8`.
+- Every metric sorts ascending and smaller is closer. To switch to another metric, drop the old index first, then build the new one.
+- For normalised vectors `cosine` and `dot` order identically; on unnormalised vectors they differ.
+
+Clean up the demo table:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.metric_demo;
+```
+
+## Index selection at search time
+
+`use_index` is a boolean switch; `nprobes` and `refine_factor` tune the candidate set, and `k` caps returned rows. All of them are named arguments of `lance_vector_search`:
+
+This section brings its own setup: it rebuilds `public.events` with a cosine index, so the section can be run on its own from any position:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP INDEX IF EXISTS events_embedding_idx;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, embedding FLOAT[4]);
+INSERT INTO public.events VALUES
+    (1, 'alpha', [1, 0, 0, 0]),
+    (2, 'beta', [0, 1, 0, 0]),
+    (3, 'gamma', [0.9, 0.1, 0, 0]),
+    (4, 'delta', [0.8, 0.2, 0, 0]);
+CREATE INDEX events_embedding_idx ON public.events
+    USING IVF_FLAT (embedding) WITH (num_partitions = 1, metric_type = 'cosine');
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ Count
+-------
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1216,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0],
+                         k => 4, use_index => true, nprobes => 1, refine_factor => 2)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.006116271
+  4 | 0.029857516
+  2 |           1
+(4 rows)
+```
+
+- `nprobes` unset uses the index default; larger values probe more partitions. `refine_factor` unset means no refinement pass.
+- With `use_index => true` and no index on the column, the query scans instead of erroring.
+- `prefilter` defaults to false; `filter` is only available on namespace-backed tables and errors with `22P02` elsewhere — use an outer `WHERE` instead. `prefilter => true` without an explicit `filter` on a namespace-backed table also errors.
+
+## Converting a variable-length list
+
+`ALTER COLUMN ... TYPE` converts a variable-length list to a fixed-length vector column; existing values must share one length. Create a variable-length table and confirm that retrieval and index creation fail before the conversion:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.feature_vectors_v;
+CREATE OR REPLACE TABLE public.feature_vectors_v (
+    id        BIGINT,
+    embedding DOUBLE[]
+);
+INSERT INTO public.feature_vectors_v VALUES
+    (1, [1, 0, 0, 0, 0, 0, 0, 0]),
+    (2, [0, 1, 0, 0, 0, 0, 0, 0]);
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+`SELECT ... lance_vector_search` on the variable list returns `58030`, and so does `CREATE INDEX ... USING IVF_FLAT` on that column. Change the column type, then create the index and search:
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS fv_v_idx;
+ALTER TABLE public.feature_vectors_v
+    ALTER COLUMN embedding TYPE DOUBLE[8];
+CREATE INDEX fv_v_idx ON public.feature_vectors_v
+    USING IVF_FLAT (embedding) WITH (num_partitions = 1);
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ALTER TABLE
+  Mode  |                        Target                        |                                                                                                               MetricsJSON
+--------+------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/feature_vectors_v.lance | {"mode":"create","index_name":"fv_v_idx","created":true,"dataset_version_before":6,"dataset_version_after":7,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1338,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+Search the converted column:
+
+```sql
+USE analytics;
+SELECT id, _distance
+FROM lance_vector_search('feature_vectors_v', 'embedding', [1, 0, 0, 0, 0, 0, 0, 0], k => 2)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ id | _distance
+----+-----------
+  1 |         0
+  2 |         2
+(2 rows)
+```
+
+- Column type changes rewrite the dataset; back up or confirm the change can be rerun before running it.
+- Drop the index before a type change on an indexed column; with the index still in place the change raises `Cast rewrites column data and invalidates any index on the affected column(s)`.
+- When existing values have different lengths the conversion fails; pad the data first or split the table.
+
+## Error branches
+
+The table below collects the error conditions; each `-- ERROR:` comment is the SQLSTATE measured on this instance.
+
+```sql
+USE analytics;
+SELECT id FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0], k => 0);
+-- ERROR: 22P02
+SELECT id FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0], k => 1);
+-- ERROR: 58030
+SELECT id FROM lance_vector_search('analytics.public.events', 'embedding', [], k => 1);
+-- ERROR: 22P02
+SELECT id FROM lance_vector_search('analytics.public.events', 'no_such_col', [1, 0, 0, 0], k => 1);
+-- ERROR: 58030
+SELECT id FROM lance_vector_search('analytics.public.events', 'label', [1, 0, 0, 0], k => 1);
+-- ERROR: 58030
+SELECT id FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0], k => 1, filter => 'label = ''alpha''');
+-- ERROR: 22P02
+```
+
+| SQLSTATE | Condition | Handling |
+| --- | --- | --- |
+| `22P02` | `k` is 0 or negative; query vector is an empty array; `filter` on a table that is not namespace-backed; write vector length mismatch | Pass a positive `k`, a non-empty vector; replace `filter` with an outer `WHERE`; fix the write dimension |
+| `58030` | Query dimension differs from the column; vector column is a variable-length list or a plain column; unknown table or column; `IVF_PQ` without enough rows; rejected `WITH` option or `metric_type` | Match the dimension; declare `FLOAT[N]`/`DOUBLE[N]`; check names and `search_path`; use `IVF_FLAT` or add data; check the allowlist |
+
+- Error messages carry the triggering condition in English; the SQLSTATE is the stable part of the contract. Error blocks on this page keep only SQLSTATE; read the message from psql when you need detail.
+- `58030` is the catch-all for bind-time vector errors, so resolve by checking column type, dimension, object name and index option in that order.
+
+## Limits and behaviours
+
+| Scenario | Behaviour |
+| --- | --- |
+| Variable list as vector column, or index on a variable array column | `58030` at bind or index creation; declare `FLOAT[N]`/`DOUBLE[N]` or convert with `ALTER COLUMN TYPE` |
+| `IVF_PQ` with fewer than 256 rows | Training returns `58030`; use `IVF_FLAT` or add data |
+| `WITH` option outside the allowlist, unsupported `metric_type` | `58030`; check the accepted options |
+| No index and `use_index => true` | Falls back to a full scan without error |
+| Index column is not a fixed vector (plain column, list) | Index creation returns `58030` |
+| Write vector length mismatch | Write fails with `22P02`; no padding |
+| Wrong table or column name | Treated as a missing object (`58030`); check the catalog and `search_path` |
+| Read-only catalog | Writes rejected with `25006`; use a writable instance |
+| `filter` on a plain table / `prefilter` without `filter` | `22P02`; use `WHERE` outside the function |
+| Index metric is fixed at build time | Changing `metric_type` requires dropping and rebuilding the index |
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| Retrieval or index creation returns `58030` | Column is not a fixed vector, unsupported type, insufficient PQ rows or rejected option | Use `FLOAT[N]`/`DOUBLE[N]`; use `IVF_FLAT` or add data; check the allowlist |
+| Empty results or unstable order | `k` or filters too strict; missing `ORDER BY` | Check parameters and data; add `ORDER BY _distance, id` |
+| Distance differs from expectation | Metric is `l2` (squared) unless the index says otherwise | Set thresholds on squared values; check `metric_type` in `SHOW INDEXES` |
+| Index unused or low recall | No index, small `nprobes`, approximate index | Check `SHOW INDEXES` and `pg_catalog.hyleon_index`; raise `nprobes` or `refine_factor` |
+| `rows_indexed` smaller than the row count | New rows not covered by the index | Append or rebuild the index; check `covered_fragments` |
+| Column type change fails | Existing values have differing lengths | Pad first or split the table |
+| Index name conflict | Index names are unique per instance | Rename or drop the old index |
+| Wrong table or schema | Typo or different `search_path` | Check the system catalog and `search_path` |
+
+## Search checks
+
+- Declare vector columns as `FLOAT[N]` or `DOUBLE[N]` and keep write dimensions matching; convert variable lists with `ALTER COLUMN TYPE` and validate lengths first.
+- Search with `lance_vector_search`, never `ORDER BY list_distance(...) LIMIT k`; add `ORDER BY _distance, id` for deterministic results; read `_distance` in the metric's units.
+- Start small data with `IVF_FLAT`; check `IVF_PQ` row and dimension constraints before building; verify `rows_indexed` and `covered_fragments` after each build or write.
+- Tune `nprobes` and `refine_factor` against `use_index => false` as the exact baseline; re-check after index maintenance or upgrades.
+- Drop an index before changing a column type or switching metrics; rebuild after changing the metric.
+
+| Task | Steps | Completion signal |
+| --- | --- | --- |
+| Minimal vector table and one search | CREATE DATABASE → CREATE TABLE → INSERT / `lance_vector_search` with `ORDER BY` | Row count query returns expected rows; search returns k rows with `_distance` |
+| Build an `IVF_FLAT` index and search | CREATE INDEX with `num_partitions` / `use_index => true` and `nprobes` | Visible in `SHOW INDEXES`; returns results and distances |
+| Inspect coverage and writes | INSERT after build / `SHOW INDEXES` and `pg_catalog.hyleon_index` | `rows_indexed` matches covered fragments; new rows searchable |
+| Switch metric | DROP INDEX → CREATE INDEX with the new `metric_type` | `details` shows the new metric; distances change accordingly |
+| Convert variable list to fixed | `ALTER COLUMN TYPE` → CREATE INDEX → search | ALTER TABLE succeeds; index created; search returns distances |
+| Handle errors | Reproduce each SQLSTATE in the table above | Fix the input matching the handling column |
+
+| Question | Answer |
+| --- | --- |
+| Can vector columns use variable-length arrays | Readable and writable, not retrievable or indexable; need fixed `FLOAT[N]`/`DOUBLE[N]` |
+| What distance is `_distance` | Squared L2 by default; `cosine` and `dot` according to the index's `metric_type`; read `SHOW INDEXES.details` |
+| Is result order stable | Not guaranteed; add `ORDER BY _distance, id` |
+| What is `use_index`'s default | true; without an index it falls back to a full scan |
+| How many rows does `IVF_PQ` need | At least 256 with `num_sub_vectors` dividing the dimension; fewer rows return `58030` |
+| Can index names repeat / can a column type change | No, unique per instance; yes via `ALTER COLUMN TYPE` when existing lengths match |
+| Does a type change rewrite data | Yes; back up or confirm repeatability, and drop the index first |
+| Does a new write update the index | No; `rows_indexed` stays until append, merge, retrain or rebuild covers the new fragment |
+| What happens with a bad `WITH` parameter | Rejected with `58030`; check the allowlist |
+
+## Related
+
+- [Vector search reference](/en/sql-language/vector-search/)
+- [Functions and operators](/en/sql-language/functions-and-operators/)
+- [Function index](/en/appendixes/function-index/)
+- [Indexes complete guide](/en/sql-language/guides/indexes/)
+- [Schema and type choices](/en/sql-language/guides/schema-and-types/)
+- [Error codes](/en/appendixes/errors/)

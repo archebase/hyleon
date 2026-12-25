@@ -1,0 +1,607 @@
+---
+title: Maintenance and upgrades
+description: "Quick start: understand OPTIMIZE, VACUUM, ANALYZE TABLE and index maintenance modes, ordering, windows and upgrade checks."
+sidebar:
+  order: 32
+---
+
+## Scope
+
+After [Backup and restore](/en/tutorial/backup-restore/), practise maintenance and upgrades: shared rules for three maintenance statements and index maintenance modes, ordering, maintenance windows, verification metrics and regression before/after upgrades. See [Maintenance](/en/administration/maintenance/) for full statement options and errors, [OPTIMIZE](/en/sql-language/other-statements/optimize/) for compaction and [CREATE INDEX](/en/sql-language/ddl/create-index/) for index maintenance. Output on this page is captured with `psql -X -P pager=off` and trailing spaces removed; examples run in the `analytics` database and its `public` schema with the `/tmp/hyleon-example` convention, and `MetricsJSON` and space bytes vary with the instance, data and runs, so the text only explains the fields.
+
+## Prepare the example table
+
+Create the demo table `analytics.public.events` with four rows, then delete one row to leave a pending deletion: every maintenance example below starts from this data. `DROP INDEX IF EXISTS`, `DROP TABLE IF EXISTS` and `PURGE TABLE IF EXISTS` make the prepare block repeatable:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+INSERT INTO public.events VALUES (4, 'delta');
+DELETE FROM public.events WHERE id = 2;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+- `CREATE DATABASE ... LOCATION` returns the `ok` result set; `USE`, `DROP TABLE` and `CREATE TABLE` return command tags; `INSERT` returns a `Count` result set followed by the `INSERT 0 N` tag; `DELETE` returns the `DELETE N` tag.
+- A `DELETE` pushes the dataset to a new version and leaves the old version behind (a plain appending `INSERT` stays in the current version), which is exactly what `OPTIMIZE` and `VACUUM` below work on.
+- Every maintenance example relies on this table; recapture the output whenever the data or order changes.
+
+## 1. Why maintenance is needed
+
+- Hyleon has no background automatic maintenance: without explicit statements, old files and index fragments remain.
+- `DELETE`, `UPDATE` and `OPTIMIZE` advance data versions and create old versions and reclaimable space; a plain appending `INSERT` does not.
+- Statistics go stale after writes, causing plan estimates to drift.
+- Maintenance is explicitly scheduled in operations windows, running maintenance statements and index maintenance modes in a fixed order.
+- Maintenance records keep space, fragment and index state before and after.
+
+## 2. Maintenance statements
+
+| Statement | Purpose | Notes |
+| --- | --- | --- |
+| `OPTIMIZE` | Merge data fragments, materialise deletes and rewrite files | Produces new versions; does not reclaim disk |
+| `VACUUM` | Delete old versions and unreferenced files outside retention | Does not merge data fragments |
+| `CREATE INDEX ... WITH (mode = ...)` | Maintain indexes: append, merge, retrain or organise segments | Index name only; `ON` optional |
+| `ANALYZE TABLE` | Refresh statistics summary | Does not collect column statistics |
+
+- Targets are table names (resolved via `search_path`) or dataset paths; `TABLE` is optional.
+- `OPTIMIZE` and `VACUUM` without targets apply to all `live` tables in the current database; `OPTIMIZE TABLE` and `VACUUM TABLE` require targets.
+- `OPTIMIZE` accepts a `FRAGMENTS` clause selecting fragments by id list or `WHERE` expression; `WITH (...)` can accompany it, as documented on the OPTIMIZE page.
+- Index maintenance uses `CREATE INDEX` modes and writes only the index name; the standalone `OPTIMIZE INDEX` statement was removed and old syntax returns `42601`.
+- `ANALYZE TABLE` takes a table name only; bare `ANALYZE` is not handled by this statement.
+- The three maintenance statements return `Operation`, `Target` and `MetricsJSON`; `ANALYZE TABLE` returns a 7-column summary; `CREATE INDEX` modes return `Mode`, `Target` and `MetricsJSON`.
+- Maintenance statements (`OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`) run under autocommit and return `0A000` inside an explicit transaction; index maintenance modes (`CREATE INDEX ... WITH (mode = ...)`) can run inside a transaction but take effect immediately and are not rolled back.
+- Read-only replicas or catalogs return `25006`; client-cancelled statements return `57014`.
+
+## 3. Shared rules
+
+- Do not wrap maintenance in transactions; rerun steps to retry or roll back.
+- Confirm targets and impact before running; batch large tables or schedule at low peak.
+- Writes compete with compaction during maintenance; shed load or stop writes if needed.
+- Statements return operation, target and metrics; record key metrics.
+- Run statistics after maintenance so plans do not use stale summaries.
+- Never run backups and maintenance concurrently, to avoid reading intermediate states.
+
+## 4. OPTIMIZE
+
+- `OPTIMIZE` compacts data: merges small fragments, materialises deletes and rewrites files, producing a new dataset version; it does not reclaim old files.
+- By default it maintains existing indexes inline: `index_maintenance` defaults to `true` and `index_mode` supports `append`, `merge` and `retrain`; disable inline maintenance with `index_maintenance = false`.
+- `FRAGMENTS [id, ...]` selects fragments by id list; `FRAGMENTS WHERE <expression>` selects by condition; the list may be empty.
+- `FRAGMENTS WHERE` exposes `fragment_id`, `num_rows` and `disk_bytes` as `BIGINT` columns and supports scalar expressions with `AND`, `OR`, `NOT`, `IN`, `BETWEEN` and `IS NULL`.
+- `FRAGMENTS` is allowed only on targeted `OPTIMIZE`, never on bare `OPTIMIZE` or `VACUUM`.
+- Bare `OPTIMIZE` cannot take `WITH`; old `OPTIMIZE INDEX ...` syntax returns `42601`.
+- Unknown `num_rows` or `disk_bytes` are SQL NULL; unknown columns or table aliases return `42703`.
+- `FRAGMENTS WHERE` rejects subqueries with `0A000` and non-boolean expressions under `WHERE` rules.
+
+Run a targeted `OPTIMIZE` on the prepared table, then check the space functions before and after:
+
+```sql
+OPTIMIZE TABLE analytics.public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ live_bytes | reclaimable_bytes
+------------+-------------------
+       1670 |              2911
+(1 row)
+```
+
+- The three columns are `Operation`, `Target` and `MetricsJSON`: `Target` is the dataset path and `MetricsJSON` records this compaction's `fragments_removed`, `fragments_added`, `files_removed` and `files_added` counts.
+- After compaction `live_bytes` is unchanged while `reclaimable_bytes` grows: `OPTIMIZE` only produces a new version, old files still occupy space and `VACUUM` must reclaim them.
+- Byte counts and fragment counts vary with data, file layout and runs; watch trends rather than exact equality, and treat `reclaimable_bytes > 0` as the signal that space is still reclaimable.
+- `OPTIMIZE` must run under autocommit; an explicit transaction returns `0A000`.
+
+## 5. VACUUM and ANALYZE TABLE
+
+- `VACUUM` removes old versions and unreferenced files outside retention without merging fragments; `pg_reclaimable_bytes` reaches zero after reclamation.
+- `VACUUM` without targets applies to all `live` tables; `VACUUM TABLE` requires a target.
+- `ANALYZE TABLE` writes one summary row for the current dataset version: rows, fragments, `disk_bytes` and snapshot id.
+- Statements that write a new version (`DELETE`, `OPTIMIZE`) make old summaries stale and `pg_class.reltuples` becomes NULL until analysis reruns; a plain appending `INSERT` does not.
+- `ANALYZE TABLE` does not collect column statistics; `pg_stats` stays empty.
+- Old files remain after `OPTIMIZE`; space drops only after reclamation.
+
+Run `VACUUM` on the space left reclaimable by the previous compaction, then write a statistics summary for the current version:
+
+```sql
+VACUUM TABLE analytics.public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":4353,"old_versions":5,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":69413,"mem_wal_wal_entries_removed":1}
+(1 row)
+
+ live_bytes | reclaimable_bytes
+------------+-------------------
+       1670 |                 0
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |       3314 | lance-version:000000000006
+(1 row)
+
+ reltuples
+-----------
+         3
+(1 row)
+```
+
+- `VACUUM` returns `Operation`, `Target` and `MetricsJSON`; `bytes_removed` and `old_versions` are the bytes and old versions reclaimed this run, and `mem_wal_*` are the WAL counters cleaned up with them. `reclaimable_bytes` reaches zero afterwards.
+- `VACUUM` only deletes old versions and unreferenced files outside retention; it does not merge data fragments, which is `OPTIMIZE`'s job.
+- `ANALYZE TABLE` returns a 7-column summary (`catalog`, `schema`, `table`, `row_count`, `fragment_count`, `disk_bytes`, `snapshot_id`); `pg_class.reltuples` reflects that summary.
+- `disk_bytes`, `snapshot_id` and reclaimed bytes vary with data and runs; the numbers here come from one real execution.
+
+## 6. Index maintenance modes
+
+| Mode | Action | Requirement |
+| --- | --- | --- |
+| `append` | Append new segments or build segments for uncovered fragments | May create partial indexes when missing |
+| `merge` | Merge existing index segments | Index must exist |
+| `retrain` | Retrain a vector index and replace segments | Vector indexes only; must exist |
+| `consolidate` | Organise vector segments by row budget or segment list | Vector indexes only; must exist |
+
+- Maintaining an existing index writes only the index name; `ON` may be omitted, and when present columns, types and parameters must match the existing index.
+- `create` and `replace` create or replace-rebuild; `IF NOT EXISTS` applies only to `create`.
+- `retrain` and `consolidate` apply only to vector indexes; running them on scalar indexes errors.
+- Old-format segments, missing coverage bitmaps or mixed row-id / row-address domains are rejected and require rebuilds.
+- `CREATE INDEX` returns `Mode`, `Target` and `MetricsJSON`; inspect covered and uncovered fragments via `pg_catalog.hyleon_index`.
+
+Build a `BTREE` index `events_idx` on the table, then append with `append`, merge index segments with `merge`, and verify coverage rows with `SHOW INDEXES`:
+
+```sql
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+CREATE INDEX events_idx WITH (mode = 'append');
+CREATE INDEX events_idx WITH (mode = 'merge', num_indices_to_merge = 2);
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":6,"dataset_version_after":7,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                                                   MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":7,"dataset_version_after":7,"segments_before":1,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"requested_fragments":[],"added_fragments":[],"skipped_fragments":[],"tasks":0,"new_segments":0,"removed_segments":0}
+(1 row)
+
+ Mode  |                  Target                   |                                                                                                                            MetricsJSON
+-------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/events.lance | {"mode":"merge","index_name":"events_idx","created":false,"dataset_version_before":7,"dataset_version_after":7,"segments_before":1,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":0,"new_segments":0,"removed_segments":0,"num_indices_to_merge":2}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+```
+
+- `create` builds the index and pushes `dataset_version` from 6 to 7 with `segments_before` 0 and `segments_after` 1; `rows_indexed` is 3.
+- `append` and `merge` take the index name only (`ON` optional) when the index already exists; this run added no fragments so `requested_fragments`, `added_fragments` and `skipped_fragments` are empty and `tasks` is 0.
+- The return has three columns only, `Mode`, `Target` and `MetricsJSON`; `SHOW INDEXES FROM` gives `index_name`, `index_type`, `columns`, `rows_indexed`, `size_bytes` and `details`.
+- `retrain` and `consolidate` apply to vector indexes only; `merge`, `retrain` and `consolidate` require an existing index and return `42704` otherwise.
+- `size_bytes`, `dataset_version_*` and `segments_*` in `MetricsJSON` vary with data and execution order; read them from the current output.
+
+## 7. Maintenance order
+
+The fixed order is compaction, reclamation, index, statistics.
+
+1. `OPTIMIZE` merges fragments and materialises deletes, producing new versions and maintaining indexes inline by default.
+2. `VACUUM` removes old versions and unreferenced files to reclaim disk space.
+3. Run targeted `CREATE INDEX ... WITH (mode = 'append'/'merge'/'retrain'/'consolidate')` when needed.
+4. `ANALYZE TABLE` refreshes statistics summaries for plan estimates.
+5. Sample queries and space checks, recording metrics before and after.
+
+- Compaction alone leaves old files; reclamation alone does not organise fragments.
+- Prioritise index work by query importance; avoid retraining everything each time.
+- Rerun statistics after data changes.
+- Writes create new versions and maintenance organises old versions; writes during the window create more old versions that may require another reclamation pass later.
+
+## 8. Maintenance windows
+
+| Stage | Action | Notes |
+| --- | --- | --- |
+| Confirm targets | List tables, fragments and indexes | Prioritise large tables and estimate window length |
+| Notify | Announce window and impact | Shed load on write-heavy services |
+| Compaction | `OPTIMIZE`, optionally with `FRAGMENTS` and `WITH` | Write amplification is high; avoid peaks |
+| Reclamation | `VACUUM` | Run after compaction for meaningful reclamation |
+| Index | `CREATE INDEX ... WITH (mode = ...)` | Prioritise by query importance |
+| Statistics | `ANALYZE TABLE` | Required after maintenance |
+| Verification | Sample queries and space checks | Record before/after numbers |
+
+- Avoid concurrent DDL and large queries during the window.
+- Cancel long maintenance from clients for `57014`; check completed steps first.
+- On failure, record SQLSTATE and target and rerun steps.
+- On failures check SQLSTATE first: `0A000` for explicit transactions, `57014` for cancellation and `58030` for storage issues.
+
+## 9. Verification metrics
+
+| Metric | Focus | How to check |
+| --- | --- | --- |
+| Rows and fragments | Fragment count drops after compaction | Summary or table stats |
+| Space | Reclaimable space remains before reclamation | Compare space functions |
+| Reclaimable space | Drops or reaches zero after reclamation | `pg_reclaimable_bytes` |
+| Index state | Names, modes and retrain flags | `SHOW INDEXES FROM` and `hyleon_index` |
+| Statistics summary | Rows, fragments, `disk_bytes` and snapshot id | `ANALYZE TABLE` result |
+| Plans | Estimates and scanned rows after maintenance | `EXPLAIN` |
+
+- Old files still occupy space after `OPTIMIZE`; space drops after reclamation.
+- `ANALYZE TABLE` does not collect column statistics; column-stats entries remain empty.
+- Metric bytes change with runs and data; watch trends rather than exact equality.
+- Record key numbers: rows, fragments, reclaimable space and index state.
+- Verify with `SHOW INDEXES`, `pg_class` and `pg_reclaimable_bytes` after maintenance.
+
+Check the statistics summary and space after index maintenance; creating the index advances the dataset to a new version, the old summary stops serving, `reltuples` turns empty and one more `ANALYZE TABLE` realigns it:
+
+```sql
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+           |         1 |       1670
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |       5650 | lance-version:000000000007
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         3 |         1 |       1670
+(1 row)
+
+ live_bytes | reclaimable_bytes
+------------+-------------------
+       1670 |                 0
+(1 row)
+```
+
+- After `ANALYZE TABLE`, `reltuples` goes from empty back to 3: `CREATE INDEX` advanced the dataset version and the old summary expired; `DELETE` and `OPTIMIZE` expire it the same way, a plain appending `INSERT` does not.
+- `fragments` and `disk_bytes` come from `pg_class` metadata; `disk_bytes` and `live_bytes` are different measures, so do not mix them.
+- `pg_reclaimable_bytes` of 0 means there is no reclaimable space right now; query it before and after maintenance to compare.
+- Bytes and `snapshot_id` vary with data and runs; the numbers here come from one real execution.
+
+## 10. Error handling
+
+| SQLSTATE or symptom | Likely cause | Handling |
+| --- | --- | --- |
+| `0A000` | Maintenance inside an explicit transaction | Rerun under autocommit |
+| `25006` | Read-only replica or catalog | Switch to a writable instance |
+| `57014` | Statement cancelled by client | Check completed steps and batch |
+| `42P01` | Table or index missing | Check target and catalog |
+| `42601` | Syntax error or removed `OPTIMIZE INDEX` form | Check statement pages and index maintenance modes |
+| `42703` | Unknown column in `FRAGMENTS WHERE` | Check `fragment_id`, `num_rows` and `disk_bytes` |
+| `58030` | Unknown option or storage issue | Check options and storage state |
+| Plans still slow after maintenance | Statistics not refreshed or indexes not organised | Run `ANALYZE TABLE` and index maintenance |
+
+Run one example of each common error with `VERBOSITY` set to `sqlstate` so only the SQLSTATE shows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+-- ERROR: 42601
+OPTIMIZE TABLE;
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'merge');
+-- ERROR: 42601
+OPTIMIZE INDEX events_idx;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+ERROR:  42601
+ERROR:  42704
+ERROR:  42601
+```
+
+- Running a maintenance statement inside an explicit transaction returns `0A000`; roll back, run under autocommit and retry the step; `ROLLBACK` returns the `ROLLBACK` command tag.
+- `OPTIMIZE TABLE` without a target returns `42601`; the removed `OPTIMIZE INDEX` form returns `42601` too, so use `CREATE INDEX ... WITH (mode = ...)` for index maintenance.
+- `CREATE INDEX <index> WITH (mode = 'merge')` returns `42704` when the index does not exist; run `create` or switch to `append` first.
+- Mark expected failures with `-- ERROR: <SQLSTATE>` and keep only the `ERROR:  <SQLSTATE>` lines in the output block, without the psql location prefix.
+
+## 11. Pre-upgrade checks
+
+- Confirm current and target deployment versions and record the pre-upgrade version.
+- Save key object lists, row counts, space and index state.
+- Save `EXPLAIN` results and timing for key queries.
+- Confirm backups are usable and restore drills completed.
+- Confirm the maintenance window and rollback point.
+- Check extension and user function declarations and prepare redeclaration after restart.
+- Record upgrade steps, owners, checks and rollback steps.
+
+## 12. Post-upgrade checks
+
+- Verify service startup and connections and confirm health checks pass.
+- Check catalogs and object states for accessible tables, indexes and views.
+- Sample key tables and verify row counts and sorted results.
+- Check index state and statistics summaries; run `ANALYZE TABLE` if needed.
+- Compare key query plans and space before and after maintenance.
+- Check extensions and function declarations; declarations live in the metadata store and are restored on restart without replay in startup scripts.
+- Record upgrade results, anomalies and actions.
+
+## 13. Performance and batching
+
+- Batch large table maintenance or run at low peak to avoid write peaks.
+- Organise only needed indexes to reduce write amplification and window time.
+- Lower write load before maintenance to reduce new versions during compaction.
+- Sample after maintenance rather than running full scans.
+- Record start and end times for long tasks to evaluate window length.
+- Compaction needs temporary space close to target table data; estimate the total when maintaining several tables in one window.
+
+## 14. Client practices
+
+- Maintenance scripts avoid explicit transactions; execute step by step and record each result.
+- Clients check exit status and SQLSTATE to distinguish cancellation from failure.
+- Notify services before the window and prepare rollback steps.
+- Upgrade scripts record version, checks and verification results.
+- Keep maintenance commands separate from business writes.
+
+## 15. Checklist
+
+- Maintenance targets and impact are confirmed.
+- Order is compaction, reclamation, index, statistics.
+- Maintenance runs under autocommit outside business peaks.
+- Writable instance and catalog are correct; read-only targets are skipped.
+- Old `OPTIMIZE INDEX` syntax is absent from new scripts.
+- After maintenance, record rows, fragments, space and index state.
+- Backups are usable before upgrades and objects/plans verified afterwards.
+- Extensions and function declarations can be rebuilt after restarts.
+- Stop local instances and clean temporary directories after examples.
+
+## 16. Record template
+
+| Field | Content |
+| --- | --- |
+| Time and version | Maintenance or upgrade time and version |
+| Target | Tables, indexes and catalogs |
+| Steps | Compaction, reclamation, index, statistics and verification |
+| Fragments | Selection method, requested/added/skipped and tasks |
+| Metrics | Rows, fragment counts, space and index state |
+| Exceptions | SQLSTATE, targets and actions |
+| Rollback | Backup, rollback point and owner |
+
+## 17. Parameter checks
+
+| Input | Check | Common issue |
+| --- | --- | --- |
+| Target table | Name and schema correct | Missing or maintaining wrong table |
+| Target index | Index name exists | Old `OPTIMIZE INDEX` syntax returns `42601` |
+| `FRAGMENTS` | Only on targeted `OPTIMIZE` | Error on bare `OPTIMIZE` or `VACUUM` |
+| `FRAGMENTS WHERE` | Column names and types | Unknown columns return `42703` |
+| Maintenance order | Compaction, reclamation, index, statistics | Compaction without reclamation |
+| Transaction mode | Autocommit | Explicit transactions return `0A000` |
+| Read-only target | Catalog or replica writable | Returns `25006` |
+| Window | Avoids business peaks | Write conflicts or timeouts |
+| Statistics | Rerun after data changes | Plan estimate drift |
+
+## 18. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Why does space not drop after OPTIMIZE | Compaction creates new versions; VACUUM reclaims space |
+| Does VACUUM merge fragments | No; it only removes old versions and unreferenced files |
+| Is OPTIMIZE INDEX still available | No; the standalone statement was removed and returns 42601; use CREATE INDEX modes |
+| Does OPTIMIZE maintain indexes by default | Yes; index_maintenance defaults to true |
+| Can FRAGMENTS be used with VACUUM | No; only with targeted OPTIMIZE |
+| Can maintenance run in transactions | No; explicit transactions return `0A000` |
+| Can read-only replicas run maintenance | No; returns `25006` |
+| Does ANALYZE TABLE collect column statistics | No; it writes table-level statistics summaries |
+| Why rerun statistics after maintenance | Data changes make summaries stale and affect plan estimates |
+| Must functions be redeclared after upgrades | No; declarations live in the metadata store and are restored on restart; check `hyleon_functions()` state |
+
+## 19. Limits
+
+| Limit | Impact | Workaround |
+| --- | --- | --- |
+| No background maintenance | Old files and fragments accumulate | Schedule explicit maintenance windows |
+| Maintenance statements do not support transactions | Whole batches cannot roll back | Run step by step and record each result |
+| `FRAGMENTS` applies only to targeted `OPTIMIZE` | Bare `OPTIMIZE` and `VACUUM` cannot use it | Specify a target or run full-table maintenance |
+| `FRAGMENTS WHERE` rejects subqueries and aggregates | Complex selection limited | Query fragment ids first and use a list |
+| Read-only targets reject maintenance | Returns `25006` | Run on writable instances |
+| Maintenance has write amplification | Peaks affect writes | Avoid peaks and shed load |
+| No statement-level timeout parameter | Long maintenance depends on client cancellation | Batch and narrow targets |
+
+## 20. Troubleshooting steps
+
+1. Record maintenance or upgrade time, version, targets and steps.
+2. Confirm target tables, indexes and catalogs exist and are writable.
+3. Check for maintenance inside explicit transactions.
+4. Check whether reclamation or statistics were skipped.
+5. Check old `OPTIMIZE INDEX` syntax and `FRAGMENTS` placement.
+6. Check space, fragments and index state against expectations.
+7. On failure or cancellation, check completed steps.
+8. On upgrade anomalies, check object states, plans and function declarations.
+9. Record SQLSTATE, metrics and actions.
+
+## 21. Maintenance troubleshooting checklist
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| Maintenance returns `0A000` | Running in explicit transaction | Rerun under autocommit |
+| Maintenance returns `25006` | Target is read-only replica or catalog | Switch to writable instance |
+| Maintenance returns `42601` | Syntax error or old OPTIMIZE INDEX syntax | Use CREATE INDEX modes |
+| `FRAGMENTS WHERE` returns `42703` | Unknown column or table alias | Use fragment_id, num_rows, disk_bytes |
+| Space unchanged after compaction | Reclamation skipped | Run VACUUM |
+| Space still high after reclamation | Old versions or uncompacted fragments remain | Compact before reclamation |
+| Plan estimates drift | Stale statistics | Run ANALYZE TABLE |
+| Index queries slower | Index fragments unorganised | Organise with CREATE INDEX maintenance modes |
+| Maintenance cancelled | Client cancellation or short window | Check completed steps and batch |
+
+## 22. Maintenance record example
+
+| Field | Example content | Check |
+| --- | --- | --- |
+| Time | Window start and end | Matches notification |
+| Version | Current deployment version | Matches release record |
+| Target | Table names and schemas | Checked against list |
+| Steps | Compaction, reclamation, index, statistics | Correct order |
+| Fragments | Selection method and requested/added/skipped | Matches actuals |
+| Space | Reclaimable space before and after | Drops after reclamation |
+| Fragments | Fragment counts before and after | Drops after compaction |
+| Index | Index names, modes and retrain results | Matches needs |
+| Statistics | Rows, bytes and snapshot id | Summary refreshed |
+| Plans | Key query scanned rows | Compared with pre-upgrade |
+| Concurrency | Writes and queries in window | No peak conflicts |
+| Rollback | Backup and rollback point | Available |
+
+## 23. FRAGMENTS selection
+
+`FRAGMENTS` is available only on targeted `OPTIMIZE` and accepts an id list or condition expression:
+
+| Form | Example | Effect |
+| --- | --- | --- |
+| Id list | `OPTIMIZE TABLE t FRAGMENTS [12, 15, 27]` | Compacts only listed fragments |
+| Empty list | `OPTIMIZE TABLE t FRAGMENTS []` | Selects no fragments |
+| Condition | `OPTIMIZE TABLE t FRAGMENTS WHERE disk_bytes < 67108864` | Selects by fragment metadata |
+| Combined options | `OPTIMIZE TABLE t FRAGMENTS [12] WITH (index_maintenance = false)` | `WITH` follows `FRAGMENTS` |
+
+- `FRAGMENTS WHERE` exposes `fragment_id`, `num_rows` and `disk_bytes`, all `BIGINT`.
+- It supports `NOT`, `IN`, `BETWEEN`, `IS NULL`, arithmetic, `CASE`, `CAST`, functions, `AND`, `OR` and parentheses.
+- Unknown `num_rows` or `disk_bytes` are SQL NULL; rows with NULL conditions do not match.
+- Unknown columns or table aliases return `42703`; subqueries return `0A000`.
+- Bare `OPTIMIZE` cannot take `WITH`; `VACUUM` does not accept `FRAGMENTS`.
+- Columns may be qualified with target table names, for example `events.fragment_id`.
+
+## 24. Index maintenance commands
+
+Index maintenance writes only index names; `ON` may be omitted, and existing indexes must match columns, types and parameters:
+
+| Scenario | Command example | Notes |
+| --- | --- | --- |
+| Append segments | `CREATE INDEX events_idx WITH (mode = 'append');` | Appends segments or handles uncovered fragments |
+| Merge segments | `CREATE INDEX events_idx WITH (mode = 'merge', num_indices_to_merge = 2);` | Merges existing index segments |
+| Retrain vector index | `CREATE INDEX embedding_idx WITH (mode = 'retrain');` | Vector indexes only |
+| Organise vector segments | `CREATE INDEX embedding_idx WITH (mode = 'consolidate', max_rows_to_consolidate = 1048576);` | Vector indexes only |
+
+- `append` can create a partial index when missing; specify fragments with `FROM (<query>)`.
+- `merge`, `retrain` and `consolidate` require an existing index; vector segment work uses a row budget or segment list.
+- `retrain` and `consolidate` error on non-vector indexes; old-format segments, missing coverage bitmaps or domain mismatches are rejected.
+- Results return `Mode`, `Target` and `MetricsJSON`; inspect covered and uncovered fragments via `pg_catalog.hyleon_index`.
+- All `CREATE INDEX` modes can run inside a transaction but take effect immediately and are not rolled back; maintenance statements return `0A000` inside a transaction.
+
+## 25. OPTIMIZE options
+
+| Option | Type | Notes |
+| --- | --- | --- |
+| `index_maintenance` | Boolean | Whether to maintain existing indexes inline; default `true` |
+| `index_mode` | String | Inline mode: `append`, `merge` or `retrain`; default `append` |
+| `num_indices_to_merge` | Positive integer | Used only with `merge` |
+| `target_rows_per_fragment` | Positive integer | Target rows per fragment after compaction |
+| `max_rows_per_group` | Positive integer | Maximum rows per row group |
+| `max_bytes_per_file` | Positive integer | Byte limit per data file |
+| `materialize_deletions` | Boolean | Whether to materialise deletes |
+| `materialize_deletions_threshold` | Numeric | Materialisation threshold |
+| `num_threads` | Positive integer | Compaction parallelism |
+| `batch_size` | Positive integer | Batch size |
+| `max_source_fragments` | Non-negative integer | Source fragment cap per compaction; 0 means unlimited |
+| `max_overlays_per_fragment` | Positive integer | Overlay files per fragment; default 10 |
+
+- Inline index maintenance accepts only the three maintenance-related options; see CREATE INDEX for full index parameters.
+- Unknown options return `58030`; non-boolean or non-positive values error.
+- Option values are serialised as JSON and validated by the server; defaults apply when omitted.
+
+## 26. Maintenance SQLSTATE
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `0A000` | Maintenance statement (`OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`) inside explicit transactions | Rerun under autocommit; index maintenance modes may run inside a transaction |
+| `42601` | Missing targets, `OPTIMIZE TABLE` without target, `WITH` after bare `OPTIMIZE`, old `OPTIMIZE INDEX` syntax, `FRAGMENTS` syntax errors | Check statement syntax |
+| `42703` | Unknown column or table alias in `FRAGMENTS WHERE` | Use `fragment_id`, `num_rows` and `disk_bytes` |
+| `42P01` | Target table or index missing | Check catalogs and object names |
+| `25006` | Maintenance on read-only replicas or catalogs | Switch to writable instances |
+| `57014` | Statement cancelled by client | Check completed steps and batch retries |
+| `58030` | Unknown options, non-boolean values or storage issues | Check options and storage state |
+| `42P07` | Creating a same-name index without idempotent options | Use `IF NOT EXISTS` or replace-rebuild |
+
+- After handling errors, check target state and produced versions.
+- Do not rerun the whole batch blindly; locate the failing step first.
+
+## 27. Maintenance drill
+
+1. Prepare an example table and index; record rows, space and index state.
+2. Run `OPTIMIZE` and observe fragment counts and version changes.
+3. Run `VACUUM` and confirm reclaimable space drops.
+4. Run an index maintenance mode and verify `Mode` and coverage.
+5. Run `ANALYZE TABLE` and check the summary and plan estimates.
+6. Record drill results, duration, anomalies and rollback steps.
+
+- Run drills in isolated environments or at low peak to avoid production impact.
+- Track issues found in drills to closure.
+- Keep drill scripts and output for post-upgrade comparison.
+- Record drill time, version and participants.
+- Confirm backups and rollback points before drills.
+- Run one maintenance target at a time for clearer attribution.
+- Clean up demo objects and temporary directories after drills.
+
+## 28. Related
+
+- [Backup and restore](/en/tutorial/backup-restore/)
+- [Maintenance](/en/administration/maintenance/)
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/)
+- [CREATE INDEX](/en/sql-language/ddl/create-index/)
+- [Upgrades](/en/administration/upgrades/)
+- [Quick start](/en/tutorial/)

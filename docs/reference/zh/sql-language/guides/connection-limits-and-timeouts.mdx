@@ -1,0 +1,257 @@
+---
+title: 服务器连接限制与超时实测
+description: 服务端 [server] 一节里限制连接数与连接阶段的六个键的实测指南：max_connections、max_message_size、connect_timeout_ms、idle_timeout_ms、write_timeout_ms 与 shutdown_timeout_ms 的默认值、启动校验、达到上限时客户端看到什么、怎么在本机复现，以及排障时该改哪一个。
+sidebar:
+  order: 73
+---
+
+## 本页范围
+
+本页把 `[server]` 一节里管连接数量、消息大小与连接各阶段时限的六个配置键讲全：`max_connections`、`max_message_size`、`connect_timeout_ms`、`idle_timeout_ms`、`write_timeout_ms` 与 `shutdown_timeout_ms`。每个键都给出默认值、合法取值、写错时的启动校验信息，以及达到限制后客户端与服务端各自看到什么。这些都是部署配置键，不是 SQL 设置：`pg_settings` 里查不到它们，运行期也不能用 `SET` 改，只能改配置文件并重启生效。
+
+- 全部配置键与分节见[服务端配置与启动校验指南](/sql-language/guides/server-configuration/)与[配置参考](/administration/configuration/)；SQL 设置与配置键的分工见 [SQL 设置完整指南](/sql-language/guides/sql-settings/)。
+- 连接握手阶段的错误（账号不存在、库不存在、认证失败）见[常见错误排查](/administration/troubleshooting-errors/)的“连接与认证探针实测”；连接池大小怎么估见[连接池](/clients/connection-pooling/)。
+- 客户端协议层面的消息与错误字段见[连接协议](/clients/wire-protocol/)；错误码分类见[错误码](/appendixes/errors/)。
+- 本页示例在独立的本地实例上执行：配置与[手动启动本地隔离实例](/clients/getting-started/#手动启动本地隔离实例)相同，只改 `[server]` 里的一个或几个键。输出里的端口随实例不同，写作 `<port>` 或省略；超时与大小阈值是示例取值，部署里按实际需要调整。
+
+## 1. 六个键一览
+
+下表是 `[server]` 里与连接资源有关的键、默认值与合法范围。取值来自 `--print-config` 的规范化输出与启动校验：
+
+| 键 | 类型 | 默认值 | 合法范围 | 管什么 |
+| --- | --- | --- | --- | --- |
+| `max_connections` | positive integer | 128 | 大于 0 | 同时接受的连接数上限 |
+| `max_message_size` | integer | 1073741822 | 1024 到 1073741822 | 单条协议消息的字节上限 |
+| `connect_timeout_ms` | positive integer | 10000 | 大于 0 | 建立连接阶段（握手前）读消息的毫秒上限 |
+| `idle_timeout_ms` | non-negative integer | 0 | 0 表示不限制 | 连接在两条消息之间空闲等待的毫秒上限 |
+| `write_timeout_ms` | non-negative integer | 30000 | 0 表示不限制 | 一次响应写出的毫秒上限 |
+| `shutdown_timeout_ms` | positive integer | 5000 | 大于 0 | 停止服务时等待连接收尾的毫秒数 |
+
+- 这六个键都不是 SQL 设置，`SHOW` 与 `pg_settings` 读不到；用 `--print-config` 核对生效值，输出里归在 `[server]` 下。
+- `connect_timeout_ms`、`shutdown_timeout_ms` 必须大于 0；`idle_timeout_ms`、`write_timeout_ms` 可以写 0，表示不设上限。
+- `max_message_size` 的两端都有限：小于 1024 或大于 1073741822 都会被拒绝，上界与协议里四字节长度字段算出的最大值一致。
+
+用 `--print-config` 读出默认值，确认六个键都没有被配置文件覆盖：
+
+```bash
+hyleon-server --print-config --config /tmp/hyleon-example/local/hyleon.toml | grep -E '^\[server\]|max_connections|max_message_size|connect_timeout_ms|idle_timeout_ms|write_timeout_ms|shutdown_timeout_ms'
+```
+
+```text
+[server]
+connect_timeout_ms = 10000
+idle_timeout_ms = 0
+max_connections = 128
+max_message_size = 1073741822
+shutdown_timeout_ms = 5000
+write_timeout_ms = 30000
+```
+
+## 2. 启动校验：写错值时的错误信息
+
+这些键在启动加载配置时就校验，不合法的值让进程在开始监听之前退出，错误信息带配置文件路径与键名。下面用一份从 `/tmp/hyleon-example/local/hyleon.toml` 拷贝并改掉一个键的配置逐个验证；退出码非 0，`--print-config` 同样报错，不会打印规范化配置：
+
+```bash
+sed 's/^port = 0/port = 0\nmax_message_size = 100/' /tmp/hyleon-example/local/hyleon.toml > /tmp/hyleon-example/local/bad.toml
+hyleon-server --print-config --config /tmp/hyleon-example/local/bad.toml
+```
+
+```text
+hyleon-server: could not load the configuration: /tmp/hyleon-example/local/bad.toml: server.max_message_size must be between 1024 and 1073741822
+```
+
+逐个键的实测错误信息如下：
+
+| 写入的键值 | 实测错误信息（去掉配置路径后的部分） |
+| --- | --- |
+| `max_connections = 0` | `server.max_connections must be positive` |
+| `max_connections = -1` | `server.max_connections must be positive` |
+| `max_message_size = 100` | `server.max_message_size must be between 1024 and 1073741822` |
+| `max_message_size = 1073741823` | `server.max_message_size must be between 1024 and 1073741822` |
+| `connect_timeout_ms = 0` | `server.connect_timeout_ms must be positive` |
+| `idle_timeout_ms = -1` | `server.idle_timeout_ms must not be negative` |
+| `write_timeout_ms = -5` | `server.write_timeout_ms must not be negative` |
+| `shutdown_timeout_ms = 0` | `server.shutdown_timeout_ms must be positive` |
+
+- 合法边界值都能通过校验：`idle_timeout_ms = 0`、`write_timeout_ms = 0`、`connect_timeout_ms = 1`、`max_connections = 1`、`max_message_size = 1024` 与 `max_message_size = 1073741822` 实测都接受。
+- 同一个键在 `[server]` 里写两次（例如模板里已有 `shutdown_timeout_ms` 又追加一行）不是校验错误，而是 TOML 解析错误：`cannot redefine existing integer 'shutdown_timeout_ms'`，报错位置带行号与列号。改值时替换原行，不要追加。
+- 报错信息里的路径就是传给 `--config` 的路径；上面示例用了 `/tmp/hyleon-example/local/bad.toml`，所以正文按示例路径抄录。
+
+## 3. max_connections：连接数打满
+
+`max_connections` 限制同时处于已接受状态的连接数。把上限调到 2，开两条连接各执行一个 5 秒的查询占住名额，再开第三条，第三条在握手阶段就被拒绝：
+
+```bash
+# 实例以 max_connections = 2 启动后
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'select pg_sleep(5)' &
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'select pg_sleep(5)' &
+sleep 0.9
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'select 1'
+```
+
+```text
+psql: error: connection to server at "127.0.0.1", port <port> failed: FATAL:  sorry, too many clients already
+```
+
+- 被拒绝的连接不进入 SQL 执行路径：psql 打印 `psql: error:` 行并以退出码 2 结束，不进入提示符；握手 `FATAL` 行不受 `\set VERBOSITY sqlstate` 影响，看不到 SQLSTATE。
+- SQLSTATE 是 `53300`（`too_many_connections`），在协议 ErrorResponse 的 `C` 字段里；把服务端回的原始报文字段拆开可以看到 `SFATAL  VFATAL  C53300  Msorry, too many clients already`，读法与另外两个握手探针一起见[常见错误排查](/administration/troubleshooting-errors/)的“握手阶段的 SQLSTATE 字段实测”。
+- 名额在连接结束时释放；两条占位查询结束后第三条连接可以正常建立。上限针对的是连接，不是并发查询数——一条连接上的多条语句不额外占用名额。
+- 客户端侧的处理是缩小连接池、释放空闲连接或扩容，不要用重试硬撞；连接池尺寸与 `max_connections` 的关系见[连接池](/clients/connection-pooling/)。
+
+## 4. connect_timeout_ms：握手迟迟不发完
+
+`connect_timeout_ms` 限制建立连接阶段——从接受连接到收到完整的启动报文——读消息最多等多久。下面的探针只建 TCP 连接、一个字节也不发，服务端在 1 秒后（实例配置 `connect_timeout_ms = 1000`）回一条 `FATAL` 并关闭连接：
+
+```python
+import socket
+
+s = socket.create_connection(("127.0.0.1", port))
+s.settimeout(5)
+data = s.recv(256)   # 服务端在 connect_timeout_ms 之后发来的错误报文
+```
+
+实测回的是一帧 ErrorResponse，拆开字段是：
+
+```text
+S=FATAL  V=FATAL  C=08P01  M=client closed the connection during startup
+```
+
+- psql 正常建连时发送启动报文的时间可以忽略，这条超时只在客户端连上后不发启动报文或发到一半停住时触发；自研客户端或网络中间层卡住握手时才会看到。
+- 启动阶段读消息的超时取 `connect_timeout_ms` 与 `idle_timeout_ms` 中较小的非零值：`idle_timeout_ms` 为 0 或不大于 `connect_timeout_ms` 时看 `connect_timeout_ms`，否则看 `idle_timeout_ms`。两个键一起配小时，握手等多久以更小的那个为准。
+- 错误码是 `08P01`（`protocol_violation`），按连接关闭处理；客户端不要把握手阶段 `FATAL` 当语句错误重试。
+- 连接建立后，等待下一条消息的超时改由 `idle_timeout_ms` 管，见下一节。
+
+## 5. idle_timeout_ms：两条消息之间等太久
+
+`idle_timeout_ms` 限制连接在两条消息之间空闲等待的时间；默认 0 表示不限制。把实例配成 `idle_timeout_ms = 2000`，在同一个 `psql` 会话里先查一行，停 4 秒再查第二行，第一条查询照常返回，第二条查询时连接已被服务端关闭：
+
+```bash
+(printf 'select 1;\n'; sleep 4; printf 'select 2;\n') | psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon
+```
+
+```text
+ 1
+---
+ 1
+(1 row)
+
+server closed the connection unexpectedly
+connection to server was lost
+```
+
+- 服务端在空闲满 2 秒时关闭连接；客户端看到的是 psql 的“server closed the connection unexpectedly”行，没有 `ERROR:` 行，也没有 SQLSTATE。psql 在这两行之间还会打印两行以制表符开头的说明文字（`This probably means the server terminated abnormally` 等），输出块不收录制表符缩进的提示行，只保留首尾两行。脚本按连接关闭（psql 退出码 2）而不是按错误码分类。
+- 空闲只看两条消息之间的等待；正在执行的语句不受 `idle_timeout_ms` 影响。把同一条查询换成 4 秒的 `select pg_sleep(4)`，在 `idle_timeout_ms = 2000` 的实例上照常返回，因为执行期间服务端在读客户端消息之外还在跑查询。
+- 客户端读结果集时停顿太久同样会撞上 `idle_timeout_ms`：在 `idle_timeout_ms = 2000` 的实例上发一条大结果查询，隔 1 秒才开始读，连接在开始读之后约 2 秒被服务端关闭。需要长连接慢读大结果时把 `idle_timeout_ms` 留 0 或设得比读取间隔大。
+- `idle_timeout_ms` 不是客户端连接超时：它管服务端侧的空闲等待，客户端自己的连接超时（如 `connect_timeout`）在客户端生效。设置它不会缩短语句执行时间，也不会取消慢查询；取消见[错误码](/appendixes/errors/)里的 `57014`。
+
+## 6. max_message_size：单条消息太大
+
+`max_message_size` 限制单条协议消息的字节数，默认 1073741822。把实例配成 `max_message_size = 4096`，发一条 5000 字节以上的查询（`SELECT '<5000 个 x>';` 加上命令标签，消息长度 5015），服务端先回 `FATAL`，再关闭连接：
+
+```bash
+LONG=$(python3 -c "print(\"SELECT '\" + 'x'*5000 + \"';\")")
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c "$LONG"
+```
+
+```text
+FATAL:  invalid message length 5015
+server closed the connection unexpectedly
+connection to server was lost
+```
+
+- 消息长度在读取消息头时检查：超过上限时服务端打印 `FATAL:  invalid message length <实际长度>` 并断开，`<实际长度>` 是这条消息的长度字段值（含四字节长度本身）。psql 看到的是先后两行：`FATAL` 行与“server closed the connection unexpectedly”。
+- 这条错误是 `FATAL` 级别、SQLSTATE `08P01`（`protocol_violation`）；原始报文字段拆开是 `SFATAL  VFATAL  C08P01  Minvalid message length 5015`。与 `max_connections` 打满一样，握手阶段的 `FATAL` 行不受 `\set VERBOSITY sqlstate` 影响。
+- 这条限制也适用于 `COPY FROM STDIN` 的批量写入消息与扩展协议里绑定的参数；把长 SQL 拆成多条语句、改用参数化或调大 `max_message_size`。
+- 上限不是越小越好：下限 1024，上限 1073741822；写错范围时启动校验就拒绝（见第 2 节）。
+
+## 7. write_timeout_ms：客户端不收响应
+
+`write_timeout_ms` 限制一次响应写出的耗时，默认 30000；0 表示不限制。下面用原始连接建好会话后发一条产生大结果的查询，之后完全不读——服务端在写满内核缓冲区后卡住，超过 1 秒（实例配置 `write_timeout_ms = 1000`）就中断这条连接：
+
+```python
+import socket, struct
+
+s = socket.create_connection(("127.0.0.1", port))
+params = b"user\x00hyleon\x00database\x00hyleon\x00\x00"
+body = struct.pack("!I", 196608) + params
+s.sendall(struct.pack("!I", len(body) + 4) + body)
+s.recv(4096)  # 启动响应
+
+q = b"SELECT 'xxxx...' AS pad FROM range(5000000);"
+s.sendall(b"Q" + struct.pack("!I", len(q) + 5) + q + b"\x00")
+# 不读响应，等 3 秒以上再尝试读
+```
+
+实测的现象：
+
+- 客户端不读响应时，服务端在 `write_timeout_ms` 到期后中止这条连接；服务端日志打印一行 `hyleon-server: the connection ended on an error no handler caught: the client stopped accepting bytes`，随后客户端读到已关闭的连接。
+- 触发点是“一次响应写不出去”，不是“查询算得久”：读取响应的等待不计入写入超时；客户端正常读时，`write_timeout_ms` 到期前一直卡住的情况不会发生。
+- 客户端侧表现为连接中断；脚本重连后重试前先确认语句是否可重复执行，写入类语句可能已经生效。
+- 默认 30000 对正常读取的客户端足够；极端慢的客户端或大结果集可以调大，0 表示不设上限。
+
+## 8. shutdown_timeout_ms：停止服务时的排空窗口
+
+`shutdown_timeout_ms`（默认 5000）是收到停止信号后等待连接结束的毫秒数。服务端在收到 `SIGTERM` 后：关闭监听、中断正在执行的会话、关闭客户端套接字，然后在窗口内等待连接数量归零；窗口到期还没归零则不再等，把剩下的连接交给进程退出处理。
+
+```bash
+# 实例以 shutdown_timeout_ms = 500 启动，端口从启动日志读取
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'select pg_sleep(4)' &
+sleep 0.8
+kill -TERM <hyleon-server 进程号>
+```
+
+实测：
+
+- 收到信号后服务端立刻中断正在跑的语句，客户端看到连接被关闭（`server closed the connection unexpectedly`）；进程很快退出，实测这次停机在 100 毫秒量级，没有等到 500 毫秒窗口。窗口是上限，不是固定等待。
+- 如果有连接在窗口内仍未结束，日志打印 `<N> connection(s) did not end within <shutdown_timeout_ms>ms of the stop and are left to the process exit`，这类连接的收尾质量取决于进程退出时内核怎么收场。
+- `shutdown_timeout_ms` 只影响停止时的等待时长：调大给写事务更多收尾时间，调小让进程更快退出。它不影响正常运行时连接的读写超时。
+- 停止与重启的常规流程见[维护与升级](/administration/maintenance/)与[升级](/administration/upgrades/)。
+
+## 9. 本机复现步骤
+
+在一个独立目录里起隔离实例，把要测的键写进 `[server]`；目录结构与配置文件都放在 `/tmp/hyleon-example/local` 下：
+
+```bash
+mkdir -p /tmp/hyleon-example/local/lake /tmp/hyleon-example/local/lake-ro /tmp/hyleon-example/local/library
+sed -e 's|@LAKE@|/tmp/hyleon-example/local/lake|g' \
+    -e 's|@LAKE_RO@|/tmp/hyleon-example/local/lake-ro|g' \
+    -e 's|@METADATA@|/tmp/hyleon-example/local/metadata.local|g' \
+    -e 's|@LIBRARY_DIR@|/tmp/hyleon-example/local/library|g' \
+    -e 's|/tmp/hyleon-pg-regress/defaults|/tmp/hyleon-example/local/defaults|g' \
+    config.example.toml > /tmp/hyleon-example/local/hyleon.toml
+# 在 [server] 下加一行，例如：
+#   max_connections = 2
+#   idle_timeout_ms = 2000
+hyleon-server --config /tmp/hyleon-example/local/hyleon.toml > /tmp/hyleon-example/local/hyleon-server.log 2>&1 &
+for i in $(seq 1 200); do grep -q 'listening on' /tmp/hyleon-example/local/hyleon-server.log && break; sleep 0.1; done
+sed -n 's/.*listening on [^:]*:\([0-9]*\).*/\1/p' /tmp/hyleon-example/local/hyleon-server.log | head -1
+```
+
+- 一个目录只能被一个进程打开：本地文件后端的元数据存储数据文件带独占锁，第二个进程用同一路径启动会报 `Could not set lock on file` 并退出。测多组配置时，每组用独立目录或独立元数据文件。
+- 端口由系统分配（`port = 0`），每次不同，从启动日志的 `listening on` 行取；示例里的 `<port>` 就是这个值。
+- 停实例用 `kill -TERM <pid>`，确认没有残留的 `hyleon-server` 进程再改配置重起。
+
+## 10. 排障对照
+
+| 客户端看到的 | 对应键或原因 | 处理 |
+| --- | --- | --- |
+| `FATAL:  sorry, too many clients already`（`53300`） | `max_connections` 打满 | 缩小连接池、释放空闲连接或调大上限；连接池估算见[连接池](/clients/connection-pooling/) |
+| 连接建立后迟迟没有响应，随后被关闭（`08P01`） | `connect_timeout_ms` 到期；客户端握手未完成 | 检查客户端或中间层是否卡在启动报文；自研客户端核对握手顺序 |
+| 空闲一阵后下一条查询报 `server closed the connection unexpectedly` | `idle_timeout_ms` 到期 | 把 `idle_timeout_ms` 设为 0 或大于连接池的空闲回收间隔；连接池定期探活 |
+| `FATAL:  invalid message length <N>` | 单条消息超过 `max_message_size` | 拆小语句或参数、或调大上限 |
+| 响应写到一半连接中断，日志有 `the client stopped accepting bytes` | `write_timeout_ms` 到期，客户端不读响应 | 客户端及时读完结果集；导出大结果用 `COPY` 或 `LIMIT` 分批 |
+| 停止时日志有 `connection(s) did not end within ...ms` | `shutdown_timeout_ms` 内连接未收尾 | 调大窗口让写事务收尾，或先停客户端再停服务 |
+| 启动报 `server.<键> must ...` | 键值不合法 | 按第 2 节的合法范围改配置并重启 |
+| 启动报 `cannot redefine existing integer '<键>'` | 同一个键写了两次 | 替换原行，不要追加 |
+
+- 这些错误多发生在握手或连接层，`\set VERBOSITY sqlstate` 打不出来；按 psql 退出码、`FATAL` 行与服务端日志分类。SQLSTATE 从协议 ErrorResponse 的 `C` 字段读（`53300`、`08P01`）。
+- 客户端重试策略：`53300` 退避后重试并减小并发；`08P01` 与连接被关闭属于连接级失败，重新建连前先确认语句是否已执行（写入语句可能生效）。
+- 排障顺序与更完整的错误分类见[常见错误排查](/administration/troubleshooting-errors/)与[排障手册](/administration/troubleshooting-runbook/)。
+
+## 11. 限制与相关
+
+- 这是部署配置键：改配置文件并重启才生效，运行期没有对应的 SQL 设置，也不能用 `SET` 调整。改前保留上一份可用配置。
+- 上限的数值随部署与机器而定；本页给出的超时、连接数与消息大小是示例取值，不是推荐值。
+- `max_connections` 只管连接数，不管并发查询数；并发控制与排队在客户端连接池里做。
+- 超时到期后服务端直接关闭连接，不发送 SQLSTATE 的 `ERROR` 行（`53300` 与 `08P01` 是在握手阶段以 `FATAL` 返回的）。
+- 相关：[服务端配置与启动校验指南](/sql-language/guides/server-configuration/)、[配置参考](/administration/configuration/)、[连接池](/clients/connection-pooling/)、[连接协议](/clients/wire-protocol/)、[常见错误排查](/administration/troubleshooting-errors/)、[错误码](/appendixes/errors/)、[手动启动本地隔离实例](/clients/getting-started/#手动启动本地隔离实例)。

@@ -1,0 +1,686 @@
+---
+title: 序列完整指南
+description: 序列的创建选项、取号函数、回绕与越界报错、事务边界、system catalog 形态、号段分配与迁移，全部附实测输出。
+sidebar:
+  order: 16
+---
+
+## 本章范围
+
+本页把序列从头到尾讲全：`CREATE SEQUENCE` 的每个选项、`nextval`、`currval`、`setval` 三个取号函数、回绕与越界报错、`setval` 的 `is_called` 语义、序列在事务里的边界、`pg_catalog.pg_sequences` 的形态、号段批量分配与删除前的依赖核对。每段示例给出 `psql -X -P pager=off` 的实测输出。
+
+- 语句语法与参数：[CREATE SEQUENCE](/sql-language/ddl/create-sequence/)、[ALTER SEQUENCE](/sql-language/ddl/alter-sequence/)、[DROP SEQUENCE](/sql-language/ddl/drop-sequence/)。
+- 函数签名与示例：[序列函数](/sql-language/functions-and-operators/sequence/)。
+- 最短入门路径：[序列](/tutorial/sequences/)。
+- 事务边界与失败处理：[事务与写入语义](/sql-language/guides/transactions/)。
+- SQLSTATE 含义与分类：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，只用 `sq_demo`、`sq_opts`、`sq_ovf` 等几张序列，每个小节自建自清，可以单独重跑；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。先建库并切换：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+```
+
+## 序列是什么
+
+序列是一个独立的命名对象，按步长递增（或递减）地发放整数；它不绑定任何表，取值由 `nextval` 显式推进。序列定义只记录起始值、步长、上下界和是否回绕，取值状态单独推进。
+
+| 概念 | 含义 | 查看方式 |
+| --- | --- | --- |
+| 起始值 `start_value` | 第一次取号的候选值，默认 `1` | `pg_sequences.start_value` |
+| 步长 `increment_by` | 每次推进的量，可为负数，默认 `1` | `pg_sequences.increment_by` |
+| 下界 `min_value` | 可取到的最小值，默认 `1` | `pg_sequences.min_value` |
+| 上界 `max_value` | 可取到的最大值，默认 `9223372036854775807` | `pg_sequences.max_value` |
+| 回绕 `cycle` | 到达边界后是否回到另一端 | `pg_sequences.cycle` |
+| 当前值 `last_value` | 最近一次取到的值；未取号时为空 | `pg_sequences.last_value` |
+
+- 序列属于 catalog 内的 schema；名字按 `search_path` 解析，跨库用 `<catalog>.<schema>.<序列>` 限定。
+- 序列本身不承担唯一约束：主键重复时按主键覆盖，唯一性靠表约束、`ON CONFLICT` 或严格唯一模式保证。
+- 序列取值不随事务回滚；序列定义（`CREATE`/`DROP SEQUENCE`）反而在显式事务里可回滚，见“事务边界”。
+
+## 创建序列
+
+最简单的序列只给名字，其余取默认值：起始值 `1`、步长 `1`、下界 `1`、上界为有符号 64 位整数上限、不回绕。下面创建后立即在 `pg_catalog.pg_sequences` 里核对形态：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_inspect;
+CREATE SEQUENCE public.sq_inspect START 10 INCREMENT 2 MAXVALUE 100;
+SELECT sequencename, start_value, min_value, max_value, increment_by, cycle, last_value
+FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_inspect';
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ sequencename | start_value | min_value | max_value | increment_by | cycle | last_value
+--------------+-------------+-----------+-----------+--------------+-------+------------
+ sq_inspect   |          10 |         1 |       100 |            2 | f     |
+(1 row)
+```
+
+- `last_value` 在第一次取号前为空：序列还没推进过，没有“当前值”。
+- 不给 `MINVALUE` 时下界取默认 `1`；负数步长要把下界一起设好，否则从 `1` 往下走会被下界挡住。
+- 选项组合不合法时在解析阶段就报 `42601`，例如 `START 1 MINVALUE 10`、`INCREMENT 0`、`MINVALUE 1 MAXVALUE -1`。
+- 同名序列已存在再建报 `42P07`；`IF NOT EXISTS` 跳过同名对象，不核对参数。
+
+## 取号函数
+
+三个函数都以序列的限定名（`'<schema>.<序列>'` 或 `'<catalog>.<schema>.<序列>'`）作参数，返回 `BIGINT`：
+
+| 函数 | 作用 | 是否推进 |
+| --- | --- | --- |
+| `nextval('schema.seq')` | 返回下一个值并推进序列 | 是 |
+| `currval('schema.seq')` | 返回会话最近一次取到的值 | 否 |
+| `setval('schema.seq', 值)` | 把序列当前值设为指定值 | 否 |
+
+- `nextval` 每调用一次推进一次；一次查询里写多个 `nextval` 会按书写顺序依次取号。
+- `currval` 依赖本会话或序列最近一次取号结果，未取过号时为空或报错，先取一次再读。
+- `setval` 的返回值就是传入的值；它把“最近一次值”改成该值，但不推进。
+- 参数是字符串字面量；参数个数不对报 `42883`，序列不存在报 `42P01`。
+
+### nextval 与 currval
+
+起始值 `10`、步长 `2` 的序列，两次 `nextval` 依次得到 `10` 与 `12`，`currval` 读到最近一次取到的 `12`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_demo;
+CREATE SEQUENCE public.sq_demo START 10 INCREMENT 2;
+SELECT nextval('public.sq_demo') AS first_value;
+SELECT nextval('public.sq_demo') AS second_value;
+SELECT currval('public.sq_demo') AS current_value;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ first_value
+-------------
+          10
+(1 row)
+
+ second_value
+--------------
+           12
+(1 row)
+
+ current_value
+---------------
+            12
+(1 row)
+```
+
+- `currval` 不推进序列：读两次 `currval` 得到同一个值。
+- 取号不要求列或表存在；测试序列时直接 `SELECT nextval(...)` 即可。
+- 同一条 `SELECT` 里并排写 `nextval` 和 `currval`，结果随求值顺序推进，不要依赖并列列之间的次序。
+
+### setval 与 is_called
+
+`setval` 有两个重载：`setval('schema.seq', 值)` 把“最近一次值”改到该值并视为已取过，下一次 `nextval` 直接返回该值；带第三参数 `false` 表示该值“尚未取过”，下一次 `nextval` 返回的仍是该值。下面先建序列，取到 `100` 后再取恢复点，最后用 `is_called = false` 回拨到 `50`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_setval;
+CREATE SEQUENCE public.sq_setval START 10 INCREMENT 2;
+SELECT setval('public.sq_setval', 100) AS set_to;
+SELECT nextval('public.sq_setval') AS next_after_set;
+SELECT setval('public.sq_setval', 50, false) AS set_uncalled;
+SELECT nextval('public.sq_setval') AS next_after_uncalled;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ set_to
+--------
+    100
+(1 row)
+
+ next_after_set
+----------------
+            102
+(1 row)
+
+ set_uncalled
+--------------
+           50
+(1 row)
+
+ next_after_uncalled
+---------------------
+                  50
+(1 row)
+```
+
+- `setval('seq', 100)` 之后再 `nextval` 得到 `100 + 步长`，因为 `100` 已被视为“取过”。
+- `setval('seq', 50, false)` 之后第一次 `nextval` 返回 `50` 本身，第二次才返回 `50 + 步长`。
+- `setval` 的值必须落在 `[min_value, max_value]` 内，越界报 `22003`。
+- `setval` 不会被回滚：事务里改了值再 `ROLLBACK`，序列仍停在改过的位置。
+
+### 在表里使用序列值
+
+表列默认值可以写 `nextval`；每插入一行就取一次号。下面建表时把 `id` 默认值绑定到序列，插入两行后按 `id` 查回：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.sq_t;
+DROP SEQUENCE IF EXISTS public.sq_id;
+CREATE SEQUENCE public.sq_id START 1 INCREMENT 1;
+CREATE TABLE public.sq_t (id BIGINT DEFAULT nextval('public.sq_id'), label VARCHAR);
+INSERT INTO public.sq_t (label) VALUES ('a'), ('b');
+SELECT id, label FROM public.sq_t ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+DROP SEQUENCE
+CREATE SEQUENCE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+- `DEFAULT nextval(...)` 在每次插入时求值；省略 `id` 列时自动取下一个号。
+- 批量插入多行时每行取一次号，取号次数等于插入行数；行顺序不保证对应号段顺序，需要时用 `ORDER BY`。
+- 显式给 `id` 值不会推进序列；两种方式混用时注意号段冲突。
+- 先建序列、再建表；`DEFAULT` 里引用的序列名必须在插入时能解析到。
+
+## 步长、上下界与回绕
+
+`INCREMENT` 决定步长，`MINVALUE`/`MAXVALUE` 决定取值区间，`CYCLE` 决定到达边界后是否回到另一端。下面的序列起始 `5`、步长 `3`、区间 `[1, 20]`、开启回绕；连续取 8 次，到上界 `20` 之后回绕到 `1`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_opts;
+CREATE SEQUENCE public.sq_opts START 5 INCREMENT 3 MINVALUE 1 MAXVALUE 20 CYCLE;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ v
+---
+ 5
+(1 row)
+
+ v
+---
+ 8
+(1 row)
+
+ v
+----
+ 11
+(1 row)
+
+ v
+----
+ 14
+(1 row)
+
+ v
+----
+ 17
+(1 row)
+
+ v
+----
+ 20
+(1 row)
+
+ v
+---
+ 1
+(1 row)
+
+ v
+---
+ 4
+(1 row)
+```
+
+- 回绕后的第一个值落在区间内：上界 `20` 之后回到 `1`，之后按步长 `3` 继续。
+- 到达上界（步长为正）或下界（步长为负）且没有 `CYCLE` 时，下一次取号报 `2200H`，序列停在边界值。
+- 负步长配 `MINVALUE`/`MAXVALUE` 反向递减；例如 `START 1 INCREMENT -1 MINVALUE -2 MAXVALUE 1 CYCLE` 依次给出 `1, 0, -1, -2, 1, ...`。
+- `NO CYCLE` 是默认；显式写 `NO MINVALUE` / `NO MAXVALUE` 回到默认上下界。
+
+## 越界与错误
+
+### 到达边界后继续取号
+
+用一个上界 `2`、不回绕的序列把越界跑一次；打开 `\set VERBOSITY sqlstate` 只看 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_ovf;
+CREATE SEQUENCE public.sq_ovf START 1 INCREMENT 1 MAXVALUE 2;
+SELECT nextval('public.sq_ovf') AS v;
+SELECT nextval('public.sq_ovf') AS v;
+-- ERROR: 2200H
+SELECT nextval('public.sq_ovf') AS third;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ v
+---
+ 1
+(1 row)
+
+ v
+---
+ 2
+(1 row)
+
+ERROR:  2200H
+```
+
+- 越界后序列的 `last_value` 留在上界 `2`；开 `CYCLE` 或在允许范围内重建，才能继续取号。
+- 与 `setval` 一起用时，先确认当前值没有到边界。
+
+### setval 越界、对象不存在与重名
+
+下面把 `setval` 越界、未定义序列与同名重名三类错误放到一个块里，序列 `sq_ovf` 由上一块建好（用 `IF NOT EXISTS` 保证孤立执行也能跑）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_ovf;
+CREATE SEQUENCE public.sq_ovf START 1 INCREMENT 1 MAXVALUE 2;
+-- ERROR: 22003
+SELECT setval('public.sq_ovf', 99);
+-- ERROR: 42P01
+SELECT nextval('public.no_such_seq');
+-- ERROR: 42P07
+CREATE SEQUENCE public.sq_ovf;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ERROR:  22003
+ERROR:  42P01
+ERROR:  42P07
+```
+
+| 现象 | SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- | --- |
+| 取号越界 | `2200H` | 到达 `MAXVALUE`（正向）或 `MINVALUE`（负向）且未开 `CYCLE` | 放开上界或加 `CYCLE`；或重建序列 |
+| `setval` 越界 | `22003` | 设置值小于 `MINVALUE` 或大于 `MAXVALUE` | 把值调到区间内 |
+| 序列不存在 | `42P01` | `nextval`/`currval`/`setval` 的名字解析不到 | 检查 schema、catalog 限定与对象是否已删除 |
+| 同名序列已存在 | `42P07` | 重复 `CREATE SEQUENCE` | 改名字、先 `DROP`，或用 `IF NOT EXISTS` |
+| 参数个数不对 | `42883` | `nextval()` / 多传参数 | 按签名传 1 个名称字符串 |
+| 选项组合非法 | `42601` | `START` 小于 `MINVALUE`、步长为 `0`、`MINVALUE >= MAXVALUE` | 按解析阶段检查的规则改参数 |
+
+## 查看序列
+
+`pg_catalog.pg_sequences` 按 schema 列出序列，不按当前 catalog 过滤（跨 catalog 的序列都能看到），用 `schemaname` 限定；`information_schema` 没有序列视图。
+
+### 取号前后对照
+
+下面建一个序列，取一次号前后各查一次 `last_value`；未取号时 `last_value IS NULL` 为真：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_see;
+CREATE SEQUENCE public.sq_see START 10 INCREMENT 2 MAXVALUE 100;
+SELECT sequencename, last_value IS NULL AS taken FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_see';
+SELECT nextval('public.sq_see') AS v;
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_see';
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ sequencename | taken
+--------------+-------
+ sq_see       | t
+(1 row)
+
+ v
+----
+ 10
+(1 row)
+
+ sequencename | last_value
+--------------+------------
+ sq_see       |         10
+(1 row)
+```
+
+- `pg_sequences` 列有 `schemaname`、`sequencename`、`sequenceowner`、`data_type`、`start_value`、`min_value`、`max_value`、`increment_by`、`cycle`、`cache_size`、`last_value`。
+- 未取过号时 `last_value` 为空，用 `IS NULL` 判断，不要拿它做数值比较或算术。
+- `setval(..., false)` 之后 `last_value` 不随之变化，下一次 `nextval` 才写入新值。
+- 没有序列列表视图的 `information_schema` 查询会报 `42P01`；查序列统一走 `pg_catalog.pg_sequences`。
+
+### 跨库限定名
+
+`pg_catalog.pg_sequences` 是实例级视图，不按当前 catalog 过滤；序列名本身的解析仍按会话所在 catalog 的 `search_path`。下面在 `analytics` 建 `sq_scope`，切到 `hyleon` 后看 `pg_sequences` 仍能查到，但只有写全 `<catalog>.<schema>.<序列>` 才能跨库取号：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_scope;
+CREATE SEQUENCE public.sq_scope START 42;
+SELECT nextval('analytics.public.sq_scope') AS qualified_value;
+USE hyleon;
+SELECT sequencename, start_value, last_value FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_scope';
+-- ERROR: 42P01
+SELECT nextval('public.sq_scope') AS unqualified_in_hyleon;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ qualified_value
+-----------------
+              42
+(1 row)
+
+SET
+ sequencename | start_value | last_value
+--------------+-------------+------------
+ sq_scope     |          42 |         42
+(1 row)
+
+ERROR:  42P01
+```
+
+- `pg_sequences` 能看到所有 catalog 的序列；`schemaname` 只区分 schema，不区分 catalog，跨库同名要额外按会话所在库判断。
+- 跨库取号要写全 `<catalog>.<schema>.<序列>`；只写 `<schema>.<序列>` 时按当前 `USE` 的库解析，当前库没有该序列就报 `42P01`。
+- 建序列只能建在当前 catalog；要建到别的库，先 `USE <catalog>`。
+
+## 事务边界
+
+序列有两类状态，事务行为相反：
+
+| 状态 | 事务内行为 |
+| --- | --- |
+| 序列定义（`CREATE`/`DROP SEQUENCE`） | 随事务提交或回滚；回滚后对象恢复或消失 |
+| 序列取值（`nextval`/`setval`） | 立即生效，回滚不回退已分配的值 |
+
+### 取号不回滚
+
+事务里取到 `1` 再 `ROLLBACK`，之后的 `nextval` 接着返回 `2`，中间的空号不会补回：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_rollback;
+CREATE SEQUENCE public.sq_rollback START 1;
+BEGIN;
+SELECT nextval('public.sq_rollback') AS inside_value;
+ROLLBACK;
+SELECT nextval('public.sq_rollback') AS after_rollback;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+BEGIN
+ inside_value
+--------------
+            1
+(1 row)
+
+ROLLBACK
+ after_rollback
+----------------
+              2
+(1 row)
+```
+
+- 序列取值不回滚：事务失败后已取出的号就作废，这是序号出现空洞的常见来源。
+- `setval` 与 `nextval` 一样立即生效，回滚不回退。
+- 需要连续编号时在应用层记录号段，或接受空洞后用业务编号规则。
+
+### 序列定义可回滚
+
+事务里 `CREATE SEQUENCE` 后事务内可见，`ROLLBACK` 后消失（`count_star()` 归 `0`）；`DROP SEQUENCE` 后事务内不可见，`ROLLBACK` 后恢复。下面一次演示创建与回滚：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_tx_ddl;
+BEGIN;
+CREATE SEQUENCE public.sq_tx_ddl START 1;
+SELECT count(*) AS inside_tx FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_tx_ddl';
+ROLLBACK;
+SELECT count(*) AS after_tx FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_tx_ddl';
+```
+
+```text
+SET
+DROP SEQUENCE
+BEGIN
+CREATE SEQUENCE
+ inside_tx
+-----------
+         1
+(1 row)
+
+ROLLBACK
+ after_tx
+----------
+        0
+(1 row)
+```
+
+- 序列定义可回滚：事务里建了序列又在同事务删掉，回滚后回到事务开始前的状态。
+- `CREATE/DROP TABLE` 等其他对象 DDL 与序列 DDL 一样随事务提交或回滚；数据库级 DDL、`RESTORE`、`PURGE` 与维护语句在显式事务里报 `0A000`，见[事务与写入语义](/sql-language/guides/transactions/)。
+- 重命名与改参数当前不支持：`ALTER SEQUENCE` 直接报 `0A000`，需要新参数时重建。
+
+## 号段分配
+
+批量写入时先取一批号再分发，比逐行取号少交互，也便于记录与补偿：
+
+1. 确认序列当前值与业务表状态。
+2. 取一个起始值（`nextval`），按步长算出本批号段。
+3. 在应用层记录号段起止、批次与时间。
+4. 把号段绑定到批量写入的参数后提交。
+5. 提交后回查写入行数与号段使用量。
+6. 剩余未用号码记录在册，避免下次重复分配。
+
+### 按步长推进的批量号段
+
+把步长设成批大小，取一次 `nextval` 就能用偏移推出整段号码。下面建一个步长 `5`、起始 `100` 的序列，取号后按偏移写入三行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.sq_batch;
+DROP SEQUENCE IF EXISTS public.sq_batch_seq;
+CREATE SEQUENCE public.sq_batch_seq START 100 INCREMENT 5;
+SELECT nextval('public.sq_batch_seq') AS batch_start;
+CREATE TABLE public.sq_batch (id BIGINT, label VARCHAR);
+INSERT INTO public.sq_batch VALUES (100, 'x'), (105, 'y'), (110, 'z');
+SELECT id, label FROM public.sq_batch ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+DROP SEQUENCE
+CREATE SEQUENCE
+ batch_start
+-------------
+         100
+(1 row)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id  | label
+-----+-------
+ 100 | x
+ 105 | y
+ 110 | z
+(3 rows)
+```
+
+- 号段大小与步长对齐：步长设成批大小，取一次 `nextval` 就能用偏移推出整段号码，无需逐行取号。
+- 取号失败或事务回滚会留下空洞；号段记录应写到可核对的位置，重试时按记录续号。
+- 并发会话共享同一序列时，各会话的号段会交错，只能保证不重复，不保证连续。
+
+## 修改与删除
+
+`ALTER SEQUENCE` 当前版本在解析后直接报 `0A000`：重命名与改参数都不支持，要换参数只能重建。
+
+### ALTER SEQUENCE 的边界
+
+下面建序列后试两次 `ALTER SEQUENCE`，两种写法都报 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_alt;
+CREATE SEQUENCE public.sq_alt START 1;
+-- ERROR: 0A000
+ALTER SEQUENCE public.sq_alt INCREMENT BY 5;
+-- ERROR: 0A000
+ALTER SEQUENCE public.sq_alt RENAME TO sq_alt2;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ERROR:  0A000
+ERROR:  0A000
+```
+
+- 删除用 `DROP SEQUENCE`；同名不存在报 `42P01`，`IF EXISTS` 时静默成功。
+- 一次只能删一个序列，写成名字列表报 `0A000`；`CASCADE` 与 `RESTRICT` 都被接受，当前没有依赖级联。
+- 删除序列不会撤销已分配的值；依赖该序列的 `DEFAULT` 或应用写入会在取号时报 `42P01`。
+- 删除后重建会从 `START` 重新开始，旧号段可能复用；需要续号时先 `setval` 把起点调到已用最大值之后。
+
+### 删除与重建
+
+下面建一个序列，取一次号后删除，再 `nextval` 报 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_drop;
+CREATE SEQUENCE public.sq_drop START 1;
+SELECT nextval('public.sq_drop') AS v;
+DROP SEQUENCE public.sq_drop;
+-- ERROR: 42P01
+SELECT nextval('public.sq_drop') AS after_drop;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ v
+---
+ 1
+(1 row)
+
+DROP SEQUENCE
+ERROR:  42P01
+```
+
+- 删除后的取号报 `42P01`，不是静默返回 0；已写入业务表的值仍然保留。
+- `DROP SEQUENCE` 在显式事务里同样可回滚：事务中删掉后回滚，序列和它的 `last_value` 都恢复。
+
+## 清理
+
+示例用完的序列与辅助表需要清理；下面的清理语句可以重复执行：
+
+```sql
+DROP SEQUENCE IF EXISTS public.sq_demo;
+DROP SEQUENCE IF EXISTS public.sq_setval;
+DROP SEQUENCE IF EXISTS public.sq_opts;
+DROP SEQUENCE IF EXISTS public.sq_ovf;
+DROP SEQUENCE IF EXISTS public.sq_inspect;
+DROP SEQUENCE IF EXISTS public.sq_id;
+DROP SEQUENCE IF EXISTS public.sq_rollback;
+DROP SEQUENCE IF EXISTS public.sq_tx_ddl;
+DROP SEQUENCE IF EXISTS public.sq_alt;
+DROP SEQUENCE IF EXISTS public.sq_see;
+DROP SEQUENCE IF EXISTS public.sq_scope;
+DROP SEQUENCE IF EXISTS public.sq_batch_seq;
+DROP SEQUENCE IF EXISTS public.sq_drop;
+DROP TABLE IF EXISTS public.sq_t;
+DROP TABLE IF EXISTS public.sq_batch;
+```
+
+```text
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP TABLE
+DROP TABLE
+```
+
+## 相关
+
+- [CREATE SEQUENCE](/sql-language/ddl/create-sequence/)
+- [ALTER SEQUENCE](/sql-language/ddl/alter-sequence/)
+- [DROP SEQUENCE](/sql-language/ddl/drop-sequence/)
+- [序列函数](/sql-language/functions-and-operators/sequence/)
+- [序列（教程）](/tutorial/sequences/)
+- [事务与写入语义](/sql-language/guides/transactions/)
+- [错误码](/appendixes/errors/)

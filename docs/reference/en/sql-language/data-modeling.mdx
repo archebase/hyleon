@@ -1,0 +1,870 @@
+---
+title: Data modeling
+description: "From requirements to tables: type choices, keys and uniqueness, partitioning and sorting, index strategy, wide tables and JSON, lifecycle and evolution, with a review checklist; all examples measured with psql."
+sidebar:
+  order: 5
+---
+
+## Scope
+
+This page explains table design: column types, keys, indexes, partitioning and sorting, semi-structured data, lifecycle and evolution. Syntax details live in [Data types](/en/sql-language/data-types/), [DDL](/en/sql-language/ddl/) and statement pages; query-side performance techniques live in [Query tuning](/en/sql-language/query-tuning/).
+
+The page walks one event table from design to rehearsal: settle access patterns first, then pick types and keys, build indexes and check index coverage, read JSON and vector columns, evolve by adding a column, and finally rehearse DROP, RESTORE and PURGE. Every SQL example runs; outputs were captured with `psql -X -P pager=off` on the `analytics` database with trailing spaces stripped. Version numbers, `size_bytes` and fragment counts inside `MetricsJSON`, plus `disk_bytes` and `snapshot_id`, vary with the instance, data and execution history; the prose explains what the fields mean and never treats concrete numbers as a contract.
+
+1. Write down access patterns: filters, joins, sorting and aggregations matter more than a field list.
+2. Separate entities and relationships: stable identifiers, mutable attributes, events and details modeled separately.
+3. Choose column types: satisfy domain and precision first, then storage and cast costs.
+4. Set keys and uniqueness: business keys, surrogate keys, whether enforcement is needed.
+5. Set layout: partitions and sort keys follow main filters; indexes follow predicates.
+6. Set lifecycle: location, retention policy, maintenance window.
+7. Validate on a small scale with realistic data volumes before freezing.
+
+## Access patterns
+
+Example requirement: query events by device and time range, aggregate amounts by kind, occasionally filter by source, and do nearest-neighbour retrieval on events.
+
+| Access pattern | Design tendency |
+| --- | --- |
+| Time-range detail queries | Time column + range pruning; partition by time if needed |
+| Point lookup by primary key | Primary/business-key single-column index |
+| Aggregation by dimension | Separate dimensions and measures; pre-aggregate in summary tables |
+| Two-table key joins | Matching join-key types and single-column indexes |
+| Occasional semi-structured queries | JSON; extract fields to columns when needed |
+| Nearest-neighbour retrieval | Fixed vector column + vector index |
+| Full-text retrieval | Text column + inverted index |
+
+Write access patterns before fields to avoid "tables built but no query uses indexes". The example table has five access patterns: filter by `device_id`, aggregate by `kind`, filter a time range on `occurred_at`, occasionally filter `payload->>'source'`, and retrieve nearest neighbours on `embedding`.
+
+| Data volume | Advice |
+| --- | --- |
+| Up to millions | Single table; index filter columns |
+| Tens of millions | Consider partitions and sort keys; control file count |
+| Hundreds of millions+ | Partitions + archival strategy by time or business dimension |
+| Very wide rows | Store large objects by reference; avoid full-row scans |
+| Frequent updates | Limit indexes to avoid write amplification |
+
+Review partition count together with file count: over-fine partitions raise metadata and maintenance overhead.
+
+## Prepare the example database (measured)
+
+Prepare the example database and table: `USE hyleon` to leave the previous database, drop and recreate `analytics`, then enter it and clear same-named leftovers. `DROP` and `PURGE` make this block re-runnable; `PURGE` is irreversible and only used to clear old table residue.
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+`CREATE DATABASE` returns an `ok` result set; `USE` switches to `analytics` and prints `SET`; the example blocks below continue on this session. `DROP DATABASE IF EXISTS` and `CREATE DATABASE IF NOT EXISTS` return the same output when the object does not exist.
+
+## Type choices (measured)
+
+| Data | Recommended | Notes |
+| --- | --- | --- |
+| Identifiers and counts | SMALLINT, INTEGER, BIGINT | Choose by range; avoid oversized types early |
+| Money and exact decimals | DECIMAL(p,s) | Never store money as floating point |
+| Scientific computing | FLOAT, DOUBLE | Accept approximation and error |
+| Text | VARCHAR, TEXT | Declare length limits per business needs |
+| Binary | BLOB | Large objects such as images and encoded video |
+| Boolean | BOOLEAN | Do not substitute strings |
+| Timestamps | TIMESTAMP WITH TIME ZONE | Use zoned types explicitly across timezones |
+| Dates | DATE | When only the date matters |
+| Vectors | FLOAT[N], DOUBLE[N] | Fixed dimension; query vectors must match |
+| Arrays | Typed arrays | Variable arrays cannot be vector columns |
+| Semi-structured | JSON | Extract frequently filtered fields into columns |
+| Interaction identifiers | UUID | Write-friendly; single-column index |
+
+Create the event table and insert three rows: `amount` uses `DECIMAL(10, 2)` for money, `occurred_at` carries a zone, `payload` holds low-frequency attributes, and `embedding` is a fixed `FLOAT[4]`. Declaring `PRIMARY KEY` returns `NOTICE:  01000` at table creation, meaning the primary key is recorded, not enforced; the next section rehearses its write behaviour.
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.events (
+  id BIGINT PRIMARY KEY,
+  device_id BIGINT,
+  kind VARCHAR,
+  amount DECIMAL(10, 2),
+  occurred_at TIMESTAMP WITH TIME ZONE,
+  payload JSON,
+  embedding FLOAT[4]
+);
+INSERT INTO public.events (id, device_id, kind, amount, occurred_at, payload, embedding) VALUES
+  (1, 101, 'login',  12.50, TIMESTAMPTZ '2026-07-01 08:00:00+00', '{"source":"web","tags":["a"]}',      [0.10, 0.20, 0.30, 0.40]),
+  (2, 101, 'logout',  4.80, TIMESTAMPTZ '2026-07-01 09:15:00+00', '{"source":"web","tags":["a","b"]}',  [0.20, 0.10, 0.40, 0.30]),
+  (3, 102, 'login',  21.00, TIMESTAMPTZ '2026-07-02 10:30:00+00', '{"source":"app","tags":["b"]}',      [0.30, 0.40, 0.10, 0.20]);
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+Use `DESCRIBE` for declared types and `information_schema.columns` for the type names in system catalogs; the two differ (`DECIMAL(10,2)` vs `numeric`, `JSON` vs `jsonb`, `FLOAT[4]` vs `float4[]`):
+
+```sql
+DESCRIBE public.events;
+SELECT column_name, data_type FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+```
+
+```text
+ column_name |       column_type        | null | key | default | extra
+-------------+--------------------------+------+-----+---------+-------
+ id          | BIGINT                   | NO   | PRI |         |
+ device_id   | BIGINT                   | YES  |     |         |
+ kind        | VARCHAR                  | YES  |     |         |
+ amount      | DECIMAL(10,2)            | YES  |     |         |
+ occurred_at | TIMESTAMP WITH TIME ZONE | YES  |     |         |
+ payload     | JSON                     | YES  |     |         |
+ embedding   | FLOAT[4]                 | YES  |     |         |
+(7 rows)
+
+ column_name |        data_type
+-------------+--------------------------
+ id          | bigint
+ device_id   | bigint
+ kind        | character varying
+ amount      | numeric
+ occurred_at | timestamp with time zone
+ payload     | jsonb
+ embedding   | float4[]
+(7 rows)
+```
+
+- `DESCRIBE` keeps the declared spelling (`DECIMAL(10,2)`, `JSON`, `FLOAT[4]`), while `information_schema.columns` reports standard type names; documentation and interfaces follow `DESCRIBE` and the table DDL. The mapping rules are in [Data types](/en/sql-language/data-types/).
+- Narrower types reduce storage and decoding cost; changing types rewrites column data and requires dropping indexes first.
+- Do not leave frequently filtered fields in JSON — see "Wide tables and JSON".
+
+## Keys and uniqueness (measured)
+
+Start with a table that has a primary key: a plain write with a duplicate primary key is overwritten by the later value, the query returns one row, and creation prints `NOTICE:  01000`. Both `INSERT 0 1` tags appear in the same output block:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.event_ids (id BIGINT PRIMARY KEY, kind VARCHAR);
+INSERT INTO public.event_ids VALUES (1, 'login');
+INSERT INTO public.event_ids VALUES (1, 'logout');
+SELECT id, kind FROM public.event_ids ORDER BY id;
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind
+----+--------
+  1 | logout
+(1 row)
+```
+
+A table declared with only `UNIQUE` does not deduplicate: the second insert appends as usual and the `code` column shows two rows of `a`; then strict unique mode is switched on, an insert without `ON CONFLICT` returns `0A000`, and after switching off, an insert with `ON CONFLICT` succeeds again:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.event_codes (id BIGINT, code VARCHAR UNIQUE);
+INSERT INTO public.event_codes VALUES (1, 'a');
+INSERT INTO public.event_codes VALUES (2, 'a');
+SELECT id, code FROM public.event_codes ORDER BY id;
+SET hyleon_strict_unique = true;
+-- ERROR: 0A000
+INSERT INTO public.event_codes VALUES (3, 'a');
+SET hyleon_strict_unique = false;
+INSERT INTO public.event_codes VALUES (3, 'a') ON CONFLICT (code) DO NOTHING;
+SELECT id, code FROM public.event_codes ORDER BY id;
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | code
+----+------
+  1 | a
+  2 | a
+(2 rows)
+
+SET
+ERROR:  0A000
+SET
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | code
+----+------
+  1 | a
+  2 | a
+(2 rows)
+```
+
+- A primary-key table overwrites by primary key on plain writes (later value wins); UNIQUE-only or unconstrained tables append duplicates; use `ON CONFLICT` or strict unique mode when an error is needed.
+- `ON CONFLICT DO NOTHING` returns a `Count` result set first (0 here), then the `INSERT` tag.
+- Strict unique mode is per connection and off by default; see the "constraint behaviour" section of the [Complete guide to tables, writes and queries](/en/sql-language/guides/tables-and-queries/) for full semantics and limits.
+- Business keys provide deduplication and idempotent writes; surrogate keys provide joins and stable references; for "insert or update" use `ON CONFLICT` instead of query-then-write.
+- Processes relying on database-enforced uniqueness must enable strict mode explicitly or guarantee it in the application; foreign key constraints are recorded and displayed per current capability and handled per deployment config on writes — see the [capability matrix](/en/appendixes/capability-matrix/).
+
+## Index strategy (measured)
+
+- Indexes are derived structures built for query predicates, not every column.
+- Single-column indexes serve equality, range and pattern matching separately; vector indexes pick type/parameters per retrieval needs; inverted indexes serve full-text retrieval.
+- High-selectivity columns gain most; low-selectivity columns gain little; write-heavy tables keep fewer indexes since indexes grow with writes and need maintenance; refresh statistics after building indexes.
+
+Build one index per access pattern: `BTREE` single-column indexes on `device_id` and `kind`, plus an `IVF_FLAT` vector index on `embedding`; then check type, columns, coverage and `details` with `SHOW INDEXES`:
+
+```sql
+CREATE INDEX events_device_idx ON public.events USING BTREE (device_id);
+CREATE INDEX events_kind_idx ON public.events USING BTREE (kind);
+CREATE INDEX events_embedding_idx ON public.events USING IVF_FLAT (embedding) WITH (num_partitions = 1, metric_type = 'l2');
+SHOW INDEXES FROM public.events;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                   MetricsJSON
+--------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_device_idx","created":true,"dataset_version_before":6,"dataset_version_after":7,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1345,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_kind_idx","created":true,"dataset_version_before":7,"dataset_version_after":8,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":8,"dataset_version_after":9,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes |                 details
+----------------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_device_idx    | BTREE      | device_id |            3 |       1345 | {}
+ events_embedding_idx | IVF_FLAT   | embedding |            3 |       1144 | {"num_partitions":1,"metric_type":"L2"}
+ events_kind_idx      | BTREE      | kind      |            3 |       1462 | {}
+(3 rows)
+```
+
+After refreshing statistics, the space summary reports `row_count`, `fragment_count`, `disk_bytes` and `snapshot_id`; `disk_bytes` and `snapshot_id` vary with the instance, data and execution history:
+
+```sql
+ANALYZE TABLE public.events;
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              2 |     233659 | lance-version:000000000009
+(1 row)
+```
+
+- `CREATE INDEX` returns three columns, `Mode`, `Target`, `MetricsJSON`; `rows_indexed` is the active row count the index covers, while `size_bytes` and version numbers vary with the instance, data and execution history.
+- `SHOW INDEXES` lists index type, columns, coverage and `details`; use `pg_catalog.pg_indexes` for index definitions and `pg_catalog.hyleon_index` for covered and uncovered fragments. Full options and maintenance modes for index creation are in [CREATE INDEX](/en/sql-language/ddl/create-index/).
+- Only single-column indexes are supported today; paired filter conditions get separate single-column indexes.
+- An index built on a table with data has `rows_indexed` equal to the current row count; one built on an empty table reports 0, and later writes are covered by subsequent index maintenance.
+
+Build the index first, then look at where filters are pushed with `EXPLAIN`: equality and time-range conditions both appear in the scan node's `Filters=`, with no extra filter node; `rows` is an estimate that varies with actual data volume:
+
+```sql
+EXPLAIN SELECT id, kind FROM public.events WHERE device_id = 101 AND occurred_at >= TIMESTAMPTZ '2026-07-01 00:00:00+00';
+```
+
+```text
+  explain_key  |                                                                 explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters="(device_id = 101), (occurred_at >= '2026-07-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE)", rows=1+
+               |
+(1 row)
+```
+
+Run the filtered query and two summary queries; both filters are pushed down and the query returns two rows:
+
+```sql
+SELECT id, kind FROM public.events WHERE device_id = 101 AND occurred_at >= TIMESTAMPTZ '2026-07-01 00:00:00+00' ORDER BY id;
+SELECT count(*) AS events, count(DISTINCT device_id) AS devices FROM public.events;
+```
+
+```text
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+ events | devices
+--------+---------
+      3 |       2
+(1 row)
+```
+
+Query each of the three access patterns once to confirm results and ordering are deterministic:
+
+```sql
+SELECT id, device_id, kind FROM public.events WHERE device_id = 101 ORDER BY id;
+SELECT kind, count(*) AS events, sum(amount) AS total_amount FROM public.events GROUP BY kind ORDER BY kind;
+SELECT id, payload->>'source' AS source FROM public.events WHERE payload->>'source' = 'web' ORDER BY id;
+```
+
+```text
+ id | device_id |  kind
+----+-----------+--------
+  1 |       101 | login
+  2 |       101 | logout
+(2 rows)
+
+  kind  | events | total_amount
+--------+--------+--------------
+ login  |      2 |        33.50
+ logout |      1 |         4.80
+(2 rows)
+
+ id | source
+----+--------
+  1 | web
+  2 | web
+(2 rows)
+```
+
+## Wide tables and JSON (measured)
+
+| Option | Advantages | Costs |
+| --- | --- | --- |
+| Wide table | One read, fewer joins | Sparse columns, costly evolution |
+| JSON | Flexible structure, easy evolution | Runtime filtering/type checks, hard statistics |
+| Multiple tables + joins | Clear structure, reusable | Join cost and query complexity |
+
+Rule of thumb: extract stable, frequently filtered fields into columns; put low-frequency mutable attributes in JSON; use multiple tables when relationships are clear.
+
+- In the example, `source` and `tags` live in `payload` and are read on demand; if `source` becomes a common filter, extract it into a column and build an index — the same path the "Evolution review" add-column example takes.
+- Read JSON by path: `payload->>'source'` yields text, `payload->'tags'` yields the JSON value (output keeps JSON spelling).
+
+```sql
+SELECT id, payload->>'source' AS source, payload->'tags' AS tags FROM public.events ORDER BY id;
+SELECT id, payload->>'source' AS source FROM public.events WHERE payload->>'source' = 'web' ORDER BY id;
+```
+
+```text
+ id | source |   tags
+----+--------+-----------
+  1 | web    | ["a"]
+  2 | web    | ["a","b"]
+  3 | app    | ["b"]
+(3 rows)
+
+ id | source
+----+--------
+  1 | web
+  2 | web
+(2 rows)
+```
+
+- A filter on a JSON column shows up in the scan node's `Filters=`, but filtering on a JSON path cannot be located by an index; at volume, extract frequently filtered fields into columns and index them.
+- Do not leave frequently filtered fields in JSON — see "Access patterns" and "Evolution review".
+
+## Multiple tables and summary tables (measured)
+
+Use multiple tables when entity relationships are clear: move device attributes to a separate `devices` table, join on `device_id`, then aggregate by region and kind; both join-key sides are `BIGINT`, and the result matches single-table aggregation:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.devices (device_id BIGINT PRIMARY KEY, name VARCHAR, region VARCHAR);
+INSERT INTO public.devices VALUES (101, 'edge-a', 'cn'), (102, 'edge-b', 'us');
+SELECT e.kind, d.region, count(*) AS events
+FROM public.events AS e JOIN public.devices AS d ON e.device_id = d.device_id
+GROUP BY e.kind, d.region ORDER BY d.region, e.kind;
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  kind  | region | events
+--------+--------+--------
+ login  | cn     |      1
+ logout | cn     |      1
+ login  | us     |      1
+(3 rows)
+```
+
+Use `LEFT JOIN` to see unmatched results: `devices` has only `101`, so rows with `device_id = 102` have a null `name`:
+
+```sql
+CREATE TABLE public.devices2 (device_id BIGINT, name VARCHAR, region VARCHAR);
+INSERT INTO public.devices2 VALUES (101, 'edge-a', 'cn');
+SELECT e.id, e.kind, d.name
+FROM public.events AS e LEFT JOIN public.devices2 AS d ON e.device_id = d.device_id
+ORDER BY e.id;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind  |  name
+----+--------+--------
+  1 | login  | edge-a
+  2 | logout | edge-a
+  3 | login  |
+(3 rows)
+```
+
+Frequent aggregates can get a summary table: write `summary_kind_daily` per day and kind, then query the summary before the detail; the summary matches aggregation over the detail on the spot:
+
+```sql
+CREATE TABLE public.summary_kind_daily (day DATE, kind VARCHAR, events BIGINT, total_amount DECIMAL(14, 2));
+INSERT INTO public.summary_kind_daily
+SELECT CAST(occurred_at AS DATE) AS day, kind, count(*) AS events, sum(amount) AS total_amount
+FROM public.events GROUP BY 1, 2;
+SELECT day, kind, events, total_amount FROM public.summary_kind_daily ORDER BY day, kind;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+    day     |  kind  | events | total_amount
+------------+--------+--------+--------------
+ 2026-07-01 | login  |      1 |        12.50
+ 2026-07-01 | logout |      1 |         4.80
+ 2026-07-02 | login  |      1 |        21.00
+(3 rows)
+```
+
+- Summary tables must be maintained with writes: after inserting or changing events, recompute the summary for the affected dates; queries that read only the summary read less than detail aggregation.
+- Use multiple tables when entity relationships are clear; put occasional, frequently changing attributes in JSON; extract frequently filtered fields into columns — see "Wide tables and JSON".
+- Record summary and detail aggregate column names as measured (`count(*)` aliased `events`, `sum(amount)` aliased `total_amount`); do not assume names.
+
+## Vector columns and retrieval (measured)
+
+Declare vector columns as fixed arrays whose dimension matches the embedding model; changing models requires recomputing the whole column — record the model name and version with the table. Vector, text and business columns can share a table with retrieval via table functions; images and videos are usually stored as encoded bytes or paths and decoded in queries, with large objects stored by reference.
+
+```sql
+SELECT id, embedding FROM public.events ORDER BY id;
+SELECT id, device_id FROM lance_vector_search('analytics.public.events', 'embedding', [1.0,0.0,0.0,0.0]::FLOAT[4], k => 3) ORDER BY id;
+```
+
+```text
+ id |     embedding
+----+-------------------
+  1 | {0.1,0.2,0.3,0.4}
+  2 | {0.2,0.1,0.4,0.3}
+  3 | {0.3,0.4,0.1,0.2}
+(3 rows)
+
+ id | device_id
+----+-----------
+  1 |       101
+  2 |       101
+  3 |       102
+(3 rows)
+```
+
+- Fixed-length columns read back as fixed arrays, printed as `{...}`; a variable `DOUBLE[]` is a plain list that reads and writes but cannot be searched as a vector column.
+- Vector indexes pick type and parameters per retrieval needs; see [Vector search](/en/sql-language/vector-search/) for `k` and index options of `lance_vector_search`; drop the index before changing a vector column's type.
+
+## Partitioning and layout (measured)
+
+- A partition key affects pruning and file layout without changing results; choose by main filters. Partition keys currently support only integer columns.
+- Over-fine partitions create many small files and raise maintenance/metadata overhead; over-coarse partitions prune poorly.
+- Sort keys aligned with query ordering and range filters reduce reads.
+- Layout options are declared at table creation (see [CREATE TABLE](/en/sql-language/ddl/create-table/)); changing layout later rewrites data, so leave headroom in planning.
+- For partition key constraints, registering partition leaves with `ADD PARTITION` and the read/write boundary while leaves exist, see the [Partitioned tables and partition leaves guide](/en/sql-language/guides/partitioned-tables/); `SORTED BY` is not supported in this version.
+
+Create a table partitioned by the integer key `day_id`, insert three rows, and confirm the query result matches an unpartitioned table; the plan shows the partition key in `Partition Column` and the pruning in `Partition Pruning`:
+
+```sql
+CREATE TABLE public.ev_part (id BIGINT, device_id BIGINT, kind VARCHAR, day_id BIGINT) PARTITIONED BY (day_id);
+INSERT INTO public.ev_part VALUES (1, 101, 'login', 20260701), (2, 101, 'logout', 20260701), (3, 102, 'login', 20260702);
+SELECT id, day_id, kind FROM public.ev_part ORDER BY day_id, id;
+EXPLAIN SELECT id, kind FROM public.ev_part WHERE day_id = 20260702;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  day_id  |  kind
+----+----------+--------
+  1 | 20260701 | login
+  2 | 20260701 | logout
+  3 | 20260702 | login
+(3 rows)
+
+  explain_key  |                                                                               explain_value
+---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=ev_part.lance, Partition Column=day_id, Partition Pruning=full-scan, Partition Selected=0, Partition Pruned=0, Filters=(day_id = 20260702), rows=1+
+               |
+(1 row)
+```
+
+- `day_id` is an integer column so it can be a partition key; a `VARCHAR` key is rejected — only integer columns are supported.
+- On a small table `Partition Pruning` may be `full-scan`: whether pruning took effect is in `Partition Selected` and `Partition Pruned`, not in the plan name; do not assert on plan names.
+- Review partition count together with file count: over-fine partitions raise metadata and maintenance overhead.
+
+## Evolution review (measured)
+
+- Adding/changing columns and nested structures commits new versions in datasets; reads of old versions are unaffected. Changing types rewrites column data — drop indexes first.
+- Rename and schema moves use standard `ALTER TABLE` branches; confirm dependents before renaming. A rename changes only the name and metadata store record, not the data location.
+- Breaking changes go to new tables or columns then switch read/write paths rather than editing in place; record evolution steps in change logs and check them during upgrades and migrations.
+
+Add a `region` column to the event table and check column order and type with `DESCRIBE`; the new column is null for existing rows, and newly inserted rows can carry a non-null value:
+
+```sql
+ALTER TABLE public.events ADD COLUMN region VARCHAR;
+DESCRIBE public.events;
+INSERT INTO public.events (id, device_id, kind, amount, occurred_at, payload, embedding, region)
+VALUES (4, 102, 'logout', 9.00, TIMESTAMPTZ '2026-07-02 11:00:00+00', '{"source":"app","tags":[]}', [0.25, 0.35, 0.15, 0.25], 'cn');
+SELECT id, region FROM public.events ORDER BY id;
+```
+
+```text
+ALTER TABLE
+ column_name |       column_type        | null | key | default | extra
+-------------+--------------------------+------+-----+---------+-------
+ id          | BIGINT                   | NO   | PRI |         |
+ device_id   | BIGINT                   | YES  |     |         |
+ kind        | VARCHAR                  | YES  |     |         |
+ amount      | DECIMAL(10,2)            | YES  |     |         |
+ occurred_at | TIMESTAMP WITH TIME ZONE | YES  |     |         |
+ payload     | JSON                     | YES  |     |         |
+ embedding   | FLOAT[4]                 | YES  |     |         |
+ region      | VARCHAR                  | YES  |     |         |
+(8 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | region
+----+--------
+  1 |
+  2 |
+  3 |
+  4 | cn
+(4 rows)
+```
+
+- `ADD COLUMN` changes only the column definition in the metadata store and does not rewrite existing rows; existing queries are unaffected and `ALTER TABLE` returns the `ALTER TABLE` tag.
+- After adding a column, existing rows are null in it; backfill (or switch via a new table) before filtering on the new column rather than relying on null semantics.
+- After adding a column, an `UPDATE` across the whole table may return `58030` (write transaction failure); in this version writing the value through an `INSERT` with the column, or rebuilding via a new table, is safer — see the [Complete guide to data modification](/en/sql-language/guides/data-modification/).
+
+Rename a table with `ALTER TABLE ... RENAME TO`: the name changes, `location` keeps the original dataset path, and the data does not move; queries read by the new name as usual, then clean it up:
+
+```sql
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.ev_old;
+PURGE TABLE IF EXISTS public.ev_old;
+PURGE TABLE IF EXISTS public.ev_new;
+DROP TABLE IF EXISTS public.ev_new;
+CREATE TABLE public.ev_old (id BIGINT, kind VARCHAR);
+INSERT INTO public.ev_old VALUES (1, 'login');
+ALTER TABLE public.ev_old RENAME TO ev_new;
+SELECT object_name, location FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'ev_new';
+SELECT id, kind FROM public.ev_new ORDER BY id;
+DROP TABLE public.ev_new;
+PURGE TABLE public.ev_new;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ALTER TABLE
+ object_name |                 location
+-------------+-------------------------------------------
+ ev_new      | /tmp/hyleon-example/analytics/ev_old.lance
+(1 row)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- A rename changes only the metadata store record and object name; `location` is unchanged — confirm dependents first.
+
+| Anti-pattern | Problem |
+| --- | --- |
+| Floating point for money | Precision loss, reconciliation mismatches |
+| Strings for timestamps | Wrong comparison/sorting; time functions unusable |
+| Frequently filtered JSON | No pushdown/statistics; full scans only |
+| One field with many meanings | Confusing domains and unusable indexes |
+| No primary/business key | No deduplication or idempotent writes |
+| Index every column | Write amplification, high maintenance |
+| Over-fine partitions | Many small files, metadata bloat |
+| Vector dimension/model mismatch | Meaningless retrieval results |
+
+1. Every frequent filter, join and sort has matching column types and indexes.
+2. Money uses fixed point, time uses zoned types, vectors are fixed-length and match models.
+3. Keys support deduplication and idempotence; uniqueness enforcement has a clear mechanism.
+4. Partitions and sort keys follow main filters with reasonable granularity.
+5. Frequently filtered fields are not in JSON.
+6. Lifecycle and retention are clear; maintenance jobs are scheduled.
+7. Evolution paths are documented: steps and impact of adding columns, changing types, swapping models.
+8. Main query plans and durations verified with realistic data volumes.
+
+## Lifecycle (measured)
+
+- Table location is specified with `LOCATION`; relative paths resolve against the catalog's storage root.
+- `DROP` is logical delete, `RESTORE` recovers, `PURGE` is irreversible — distinguish "delete" from "cleanup" in planning.
+- Old versions and delete markers are reclaimed by maintenance statements; there is no background maintenance, so schedule tasks.
+- Retention decides how long old versions stay and affects space and recoverability; long-term archives can partition or split tables by time to reduce single-table scale.
+
+Use a small table to rehearse delete, restore and cleanup: after `DROP TABLE` the `pg_relations` state becomes `dropped`; `RESTORE TABLE` returns `ok` and brings the data back; after `PURGE` the row is gone:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.lc (id BIGINT PRIMARY KEY, kind VARCHAR);
+INSERT INTO public.lc VALUES (1, 'login'), (2, 'logout');
+DROP TABLE public.lc;
+SELECT object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'lc';
+RESTORE TABLE public.lc;
+SELECT id, kind FROM public.lc ORDER BY id;
+DROP TABLE public.lc;
+PURGE TABLE public.lc;
+SELECT object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'lc';
+```
+
+```text
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP TABLE
+ object_name |  state
+-------------+---------
+ lc          | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ object_name | state
+-------------+-------
+(0 rows)
+```
+
+- `DROP TABLE` returns `DROP TABLE` and sets the object state to `dropped`; `RESTORE TABLE` returns an `ok` result set and brings back data and indexes.
+- `PURGE` is irreversible — confirm the object state is `dropped` first; the example clears `lc` at the end and does not depend on it afterwards.
+- Confirm no dependents before dropping an example database; `DROP DATABASE` followed by `PURGE DATABASE` clears the metadata store record.
+
+| Check | What to do |
+| --- | --- |
+| Backup scope | Cover metadata store data and dataset files |
+| Restore rehearsal | Restore periodically and verify object state, row counts and queries |
+| Pre-cleanup confirmation | Before `PURGE`, confirm backups are readable and objects and paths are correct |
+| Retention period | How long old versions stay, where archives go, when to `PURGE` |
+
+## Restructuring an existing table
+
+1. Copy the table structure into a new table and adjust types and layout column by column.
+2. Dual-write or backfill in batches, confirming old/new row counts match.
+3. Switch queries to the new table and observe plans and durations.
+4. After read traffic stops, drop old tables and clean per retention.
+5. Record before/after field mapping and verification results.
+6. Avoid large in-place type changes; switching via new tables makes rollback easier.
+
+## Modeling deliverables
+
+A modeling review produces at least four deliverables:
+
+| Deliverable | Content |
+| --- | --- |
+| Access pattern list | Frequent filters, joins, sorts, aggregations and expected latencies |
+| Table definition | Columns, types, keys, layout, indexes and location |
+| Volume estimate | Row counts, row size, growth rate and retention period |
+| Evolution plan | Steps and rollback for adding columns, changing types, swapping models |
+
+Reviewing all four together catches "the table builds but queries cannot run" better than reviewing DDL alone.
+
+- Identify sensitive fields and whether masking or separate tables are needed; define retention: how long old versions stay, where archives go, when to `PURGE`; define delete semantics: logical deletes are recoverable, physical cleanup is irreversible — separate them in processes.
+- Define maintenance windows: compaction and reclamation run from external scheduling, so schedule windows during modeling; define access boundaries: tables on read-only catalogs do not take part in write paths.
+- Migrating from other databases: read [SQL compatibility and differences](/en/appendixes/sql-compatibility/) first and map types/unsupported syntax into table design. Deployment shape affects modeling: tables on read-only catalogs are not written; concurrent write conflicts on shared metadata stores need business handling. Support levels are in the [capability matrix](/en/appendixes/capability-matrix/): multi-column indexes, unique enforcement, foreign keys per matrix and statement pages.
+
+Record key modeling decisions for future evolution:
+
+| Decision | Record content |
+| --- | --- |
+| Type choice | Why this type and precision |
+| Keys and uniqueness | How dedupe and idempotence are guaranteed |
+| Layout | Why these partitions and sort keys |
+| Indexes | Which query each index serves |
+| Semi-structured | Which fields stay in JSON, when to extract |
+| Lifecycle | Retention and cleanup policy |
+| Rejected options | Why another structure was not chosen |
+
+- Modeling is ongoing: re-evaluate partitions, indexes and summary tables when data volume or access patterns change. Validate on a small scale before freezing to avoid large rework.
+- Table design reviews need access patterns and data volumes as evidence — no "build first, think later"; record rejected options so later evolution can quickly judge what still holds.
+- Separate table structure changes from data backfill: add columns first, then switch read/write paths. Good table design makes common queries mundane: filters use indexes, join keys match, sorting has a basis.
+
+## Modeling review
+
+| Review question | Decision point | Where to record |
+| --- | --- | --- |
+| What are the main filters | Time range, device, category or business key | Access pattern list |
+| Is time pruning used | Zoned time column and partitioning | Table definition and layout |
+| How is money precision stored | Explicit DECIMAL precision and scale | Type choice record |
+| How is uniqueness enforced | ON CONFLICT, strict unique mode or app dedupe | Keys and uniqueness record |
+| Are dedupe keys stable | Business key vs surrogate key roles | Access pattern list |
+| Are frequent fields in JSON | Extract frequently filtered fields into columns | Semi-structured record |
+| How are large objects stored | By path or external id reference | Table definition |
+| Vector model and dimension | Model name, version and fixed dimension | Evolution plan |
+| Is partition granularity right | Partition count matches expected file count | Volume estimate |
+| Do sort keys align with queries | Match main sorting and range filters | Table definition |
+| Does each index serve a query | Each index maps to one query | Index record |
+| Index count for write-heavy tables | Limit indexes to avoid write amplification | Index record |
+| Statistics refresh plan | Run ANALYZE TABLE after writes or imports | Maintenance plan |
+| Retention and cleanup | Old-version retention, archival and PURGE timing | Lifecycle record |
+| Are delete semantics separated | Logical delete vs physical cleanup | Lifecycle record |
+| Is read-only boundary explicit | Read-only catalogs excluded from writes | Deployment/permission record |
+| Is evolution rollbackable | New table/column read-write cut-over first | Evolution plan |
+| Are rejected options recorded | Record rationale for future judgement | Design decision log |
+| Small-scale validation result | Plans and durations on realistic data | Verification record |
+| Sensitive field handling | Masking or separate table | Compliance record |
+
+| Option | Fit | Costs |
+| --- | --- | --- |
+| Single table with indexes | Controlled volume, concentrated filters | Large scans and file growth |
+| Time partitioning | Time-range queries and archival | Over-fine partitions create small files |
+| JSON extension fields | Low-frequency mutable attributes | Limited pushdown and statistics |
+| Split wide tables | Many columns with mixed hot/cold access | Queries assemble multiple tables |
+| Summary tables | Frequent aggregate metrics | Maintain summaries on writes |
+| Large objects by reference | Large images and videos | Manage reference lifecycle |
+| Strict unique mode | Database-enforced uniqueness | Must pair with conflict policy |
+| Rebuild into new table | Broad type or layout changes | Backfill and cut-over window |
+| Single-column indexes for multi-filters | Independent filter conditions | Application-level dedupe |
+| Separate read-only instances | Reporting/analysis isolation | Writes switch instances |
+
+- Review access patterns, table definition, volume estimate and evolution plan together; if any field lacks a matching filter or index, fix design before creating tables.
+- Option comparisons record key tradeoffs and rollback paths only; they do not replace measurements — confirm with EXPLAIN and regression results on realistic data.
+
+## Common questions
+
+| Question | Answer |
+| --- | --- |
+| Should I use a wide table | Wide tables suit frequently filtered, stable columns; sparse mutable attributes go to JSON |
+| Do unique constraints guarantee no duplicates | A primary-key table overwrites by key and returns one row; UNIQUE-only or unconstrained tables append duplicates; use `ON CONFLICT` or strict unique mode when an error is needed |
+| Can vector columns use variable arrays | No; vector columns must be fixed arrays |
+| Are more indexes better | No; write amplification and maintenance grow with indexes |
+| Should time columns be zoned | Use zoned types across timezones and write explicit zones |
+| Should large fields share a table | Separate frequently queried columns from large objects; store by reference when needed |
+| What to watch when changing types | It rewrites column data; drop indexes first, and prefer switching via a new table |
+| How to choose partition granularity | Partition keys support integer columns only; pick granularity by main range filters and count files |
+| Why is JSON filtering slow | Filters on JSON paths cannot use indexes; extract frequently filtered fields into columns and index them |
+
+## Related
+
+- [Data types](/en/sql-language/data-types/)
+- [DDL](/en/sql-language/ddl/)
+- [Query tuning](/en/sql-language/query-tuning/)
+- [How retrieval works](/en/sql-language/how-retrieval-works/)
+- [Data modeling tutorial](/en/tutorial/data-modeling/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)

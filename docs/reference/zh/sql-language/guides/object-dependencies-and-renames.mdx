@@ -1,0 +1,610 @@
+---
+title: 对象依赖与改名实测
+description: "表、列、视图、索引、序列、约束与宏之间的依赖实测：改名后依赖对象是否跟着变、删表时的拒绝与 CASCADE、CREATE OR REPLACE VIEW 的替换规则、对象改名对定义文本的影响、错误分支的 SQLSTATE，以及清理与核对清单。"
+sidebar:
+  order: 65
+---
+
+## 本页范围
+
+本页讲 Hyleon 里“改了一个对象之后，引用它的对象会怎样”。内容包括：表改名与列改名时，依赖它的视图、索引、约束、序列与宏是跟着改还是停在旧名字上；删除被引用对象时的行为与 `CASCADE`；`CREATE OR REPLACE VIEW` 替换同名视图的规则；哪些对象类型支持改名、哪些不支持；以及每类失败返回的 SQLSTATE 与处理方式。
+
+- 改名语句本身的语法与参数见 [`ALTER TABLE`](/sql-language/ddl/alter-table/) 与[重命名对象](/sql-language/guides/schema-evolution/)。
+- 删除对象时的依赖检查见[删除与依赖](/sql-language/guides/schema-lifecycle/)。
+- 依赖在 system catalog 里的查看方式见[对象检查](/sql-language/guides/object-inspection/)。
+- 事务里的 DDL 见[事务与写入语义](/sql-language/guides/transactions/)。
+
+示例在 `analytics` 库执行，可整页重跑；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误块先 `\set VERBOSITY sqlstate`，只保留 `ERROR:  <SQLSTATE>`，SQL 块里在每个报错语句上方标 `-- ERROR: <SQLSTATE>`。索引创建结果里带 `MetricsJSON` 与数据集路径，路径是示例实例的 `/tmp/hyleon-example/...`，数据集版本号与字节数随实例与数据变化。
+
+## 1. 建立依赖：表、视图与索引
+
+先建一张三列的表 `public.t`，写入两行，再建一个引用全部三列的视图 `public.v`。下面三张结果分别是表数据、视图查询与视图定义：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.t (id BIGINT, label VARCHAR, amount BIGINT);
+INSERT INTO public.t VALUES (1, 'alpha', 10), (2, 'beta', 20);
+CREATE VIEW public.v AS SELECT id, label, amount FROM public.t;
+SELECT id, label, amount FROM public.t ORDER BY id;
+SELECT count(*) AS rows_from_view FROM public.v;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+ id | label | amount
+----+-------+--------
+  1 | alpha |     10
+  2 | beta  |     20
+(2 rows)
+
+ rows_from_view
+----------------
+              2
+(1 row)
+
+ viewname |                            definition
+----------+-------------------------------------------------------------------
+ v        | CREATE VIEW public.v AS SELECT id, "label", amount FROM public.t;
+(1 row)
+```
+
+- 表查询与视图查询都返回同样的 2 行；视图查询按 `count(*)` 聚合，结果确定。
+- `pg_views.definition` 记录的是创建时的定义文本，列名按规范形式加双引号；表改名后这里不会自动更新，见下文。
+
+给表加一个 B-tree 索引。索引创建返回 `Mode`、`Target` 与 `MetricsJSON` 三列的一行，`hyleon_index` 给出索引名、所属表与列：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX t_idx ON public.t (label);
+SELECT index_name, table_name, "columns" FROM pg_catalog.hyleon_index ORDER BY index_name;
+ALTER TABLE public.t RENAME TO t_new;
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'public';
+```
+
+```text
+SET
+  Mode  |                Target                |                                                                                                             MetricsJSON
+--------+--------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/t.lance | {"mode":"create","index_name":"t_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | table_name | columns
+------------+------------+---------
+ t_idx      | t          | label
+(1 row)
+
+ALTER TABLE
+ table_name
+------------
+ t_new
+ v
+(2 rows)
+
+ indexname |                           indexdef
+-----------+--------------------------------------------------------------
+ t_idx     | CREATE INDEX "t_idx" ON "public"."t_new" USING BTREE (label)
+(1 row)
+```
+
+- `hyleon_index` 的 `index_name` 是索引名，`table_name` 是所属表，`columns` 是被索引的列；`pg_indexes.indexdef` 是索引定义文本。主机路径与数据集版本随实例、数据变化。
+- 改表名之后 `t_idx` 仍在，`indexdef` 的目标变成 `"public"."t_new"`——索引跟着自己所属的表走了。
+
+改名之后先用带条件的查询验证索引，再查视图：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS rows_from_index_plan FROM public.t_new WHERE label = 'alpha';
+```
+
+```text
+SET
+ rows_from_index_plan
+----------------------
+                    1
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) AS rows_from_view FROM public.v;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- 带条件的查询仍能用 `t_idx`：索引跟着表改名，条件列 `label` 没有变，查询照常返回 1 行。
+- 视图查询报 `42P01`：视图定义里记的还是旧表名 `public.t`，表改名后视图没有跟着改。
+- 处理方式：改表名之前先 `DROP VIEW`，改完再按新名字重建，或把视图改成引用新名字。下一节给出列改名的完整往返。
+
+## 2. 列改名与索引
+
+列改名同样不会改写视图定义，索引定义里的列名也不会跟着改。把表改名后的 `label` 列改成 `label_v2`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.t_new RENAME COLUMN label TO label_v2;
+-- ERROR: 42703
+SELECT count(*) AS rows_from_view FROM public.v;
+DROP VIEW public.v;
+CREATE VIEW public.v AS SELECT id, label_v2 FROM public.t_new;
+SELECT count(*) AS rows_from_view FROM public.v;
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = 'public';
+```
+
+```text
+SET
+ALTER TABLE
+DROP VIEW
+CREATE VIEW
+ rows_from_view
+----------------
+              2
+(1 row)
+
+ indexname |                           indexdef
+-----------+--------------------------------------------------------------
+ t_idx     | CREATE INDEX "t_idx" ON "public"."t_new" USING BTREE (label)
+(1 row)
+
+ERROR:  42P01
+```
+
+- `ALTER TABLE ... RENAME COLUMN` 返回命令标签 `ALTER TABLE`；之后查旧视图报 `42703`（`label` 列在表里已经找不到）。
+- `DROP VIEW` 后按新列名 `label_v2` 重建视图，查询恢复为 2 行。
+- `pg_indexes` 里 `t_idx` 仍是 `ON "public"."t_new" USING BTREE (label)`：索引定义里的列名没有随列改名更新，索引按原始列绑定工作。
+
+## 3. 约束与删除表
+
+主键约束的名字带表名。建表时声明主键，再把表改名，约束名会按新表名重建：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.pt (id BIGINT, label VARCHAR, PRIMARY KEY (id));
+SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'public' ORDER BY constraint_name;
+ALTER TABLE public.pt RENAME TO pt3;
+SELECT table_name, constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'public' ORDER BY table_name, constraint_name;
+```
+
+```text
+SET
+CREATE TABLE
+ constraint_name | constraint_type
+-----------------+-----------------
+ pt_id_not_null  | CHECK
+ pt_id_pkey      | PRIMARY KEY
+(2 rows)
+
+ALTER TABLE
+ table_name | constraint_name | constraint_type
+------------+-----------------+-----------------
+ pt3        | pt3_id_not_null | CHECK
+ pt3        | pt3_id_pkey     | PRIMARY KEY
+(2 rows)
+
+NOTICE:  01000
+```
+
+- 主键由 `pt_id_pkey`（`PRIMARY KEY`）与 `pt_id_not_null`（`CHECK`）两条约束组成，名字是“表名_列名_类型”；表级 `PRIMARY KEY (id)` 与列级写法产生的约束名一致。
+- `ALTER TABLE public.pt RENAME TO pt3` 之后两条约束名变成 `pt3_id_pkey` 与 `pt3_id_not_null`，约束类型不变。
+- `CREATE TABLE` 带主键时服务端提示主键“只记录不强制”；约束本身仍出现在 `information_schema.table_constraints` 里。
+
+删除被引用表时，普通 `DROP TABLE` 之后表本身消失，引用它的对象不会被一并删除；`CASCADE` 显式表达“连带删除依赖对象”的写法当前被接受，其他对象不受影响：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.child (id BIGINT, parent_id BIGINT);
+INSERT INTO public.child VALUES (1, 1);
+DROP TABLE public.pt3 CASCADE;
+SELECT count(*) AS pt3_left FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'pt3';
+SELECT count(*) AS children_left FROM public.child;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+DROP TABLE
+ pt3_left
+----------
+        0
+(1 row)
+
+ children_left
+---------------
+             1
+(1 row)
+```
+
+- `DROP TABLE public.pt3 CASCADE` 之后 `pt3` 已经不存在，`child` 表与它的 1 行数据仍在；`children_left` 返回 1。
+- 当前 `DROP TABLE ... CASCADE` 不会删除引用该表的对象；需要清理引用方时按对象逐个 `DROP`。
+
+## 4. 视图改名与重建
+
+把视图定义更新到新名字的做法是先删除再重建；已有的视图可以直接改名：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE VIEW public.report AS SELECT id, label_v2 FROM public.t_new;
+ALTER VIEW public.report RENAME TO report2;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT count(*) AS report2_rows FROM public.report2;
+DROP VIEW public.report2;
+-- ERROR: 42P01
+SELECT count(*) AS report2_rows FROM public.report2;
+```
+
+```text
+SET
+CREATE VIEW
+ALTER VIEW
+ viewname |                              definition
+----------+----------------------------------------------------------------------
+ report2  | CREATE VIEW public.report2 AS SELECT id, label_v2 FROM public.t_new;
+ v        | CREATE VIEW public.v AS SELECT id, label_v2 FROM public.t_new;
+(2 rows)
+
+ report2_rows
+--------------
+            2
+(1 row)
+
+DROP VIEW
+ERROR:  42P01
+```
+
+- `CREATE VIEW public.report AS ...` 引用了改名后的表 `public.t_new` 与列 `label_v2`，查询返回 2 行。
+- `ALTER VIEW ... RENAME TO` 把视图改名成 `report2`，定义里的视图名随之改写；查询按新名字照常返回 2 行。
+- `DROP VIEW` 返回命令标签 `DROP VIEW`，之后按名字引用该视图返回 `42P01`。
+
+## 5. 不支持改名的对象：序列与视图列
+
+序列当前不支持改名：`ALTER SEQUENCE ... RENAME TO` 只保留语法，执行阶段返回 `0A000`；序列保持原名，按新名字删除返回 `42P01`。先看序列当前的名字与最后值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SEQUENCE public.seq START 1;
+SELECT nextval('public.seq') AS v;
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE schemaname = 'public' ORDER BY sequencename;
+```
+
+```text
+SET
+CREATE SEQUENCE
+ v
+---
+ 1
+(1 row)
+
+ sequencename | last_value
+--------------+------------
+ seq          |          1
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+ALTER SEQUENCE public.seq RENAME TO seq2;
+-- ERROR: 42P01
+DROP SEQUENCE public.seq2;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE schemaname = 'public' ORDER BY sequencename;
+```
+
+```text
+SET
+ sequencename | last_value
+--------------+------------
+ seq          |          1
+(1 row)
+```
+
+- `pg_sequences.last_value` 是最后一次 `nextval` 的值，与序列名无关。
+- `ALTER SEQUENCE public.seq RENAME TO seq2` 报 `0A000`，序列名仍是 `seq`；`DROP SEQUENCE public.seq2` 报 `42P01`。
+- 序列改名的替代做法是删除后按新名字重建；重新看 `pg_sequences`，名字与 `last_value` 都没有变化。
+- `ALTER VIEW ... RENAME COLUMN` 一类的视图列改名报 `42601`（解析阶段拒绝）。
+
+## 6. 加列、删列与默认值
+
+加列与删列不影响已有视图的查询结果；视图引用的列不能在没有删除视图的情况下直接删除：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE VIEW public.v AS SELECT id, label_v2 FROM public.t_new;
+ALTER TABLE public.t_new ADD COLUMN note VARCHAR DEFAULT 'x';
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 't_new' AND column_name = 'note';
+SELECT count(*) AS rows_after_add FROM public.v;
+ALTER TABLE public.t_new DROP COLUMN note;
+SELECT count(*) AS rows_after_drop FROM public.v;
+```
+
+```text
+SET
+ALTER TABLE
+ column_name | column_default
+-------------+----------------
+ note        | 'x'
+(1 row)
+
+ rows_after_add
+----------------
+              2
+(1 row)
+
+ALTER TABLE
+ rows_after_drop
+-----------------
+               2
+(1 row)
+
+ERROR:  42P07
+```
+
+- `ALTER TABLE ... ADD COLUMN` 返回 `ALTER TABLE`；`information_schema.columns.column_default` 给出默认值文本 `'x'`。
+- 新增列之后视图仍返回 2 行；删除新增列之后视图仍返回 2 行。
+
+`ALTER COLUMN ... SET DEFAULT` 当前不支持，返回 `0A000`；表列保持原来的无默认值状态。下面先看该列默认值，再建一个引用 `public.t_new` 的宏 `count_t()`，最后执行报错的 `SET DEFAULT`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 't_new' AND column_name = 'amount';
+CREATE MACRO count_t() AS (SELECT count(*) FROM public.t_new);
+SELECT count_t() AS n;
+```
+
+```text
+SET
+ column_name | column_default
+-------------+----------------
+ amount      |
+(1 row)
+
+CREATE MACRO
+ n
+---
+ 2
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+ALTER TABLE public.t_new ALTER COLUMN amount SET DEFAULT 5;
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+- `column_default` 为空串，说明 `amount` 没有默认值。
+- 宏 `count_t()` 建在 `public.t_new` 上，调用返回 2。
+- `ALTER COLUMN amount SET DEFAULT 5` 报 `0A000`，列定义不变。
+
+把表改名成 `t_final` 后，宏里写的表名仍是 `public.t_new`，调用失败；删表后宏仍在，调用同样失败：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.t_new RENAME TO t_final;
+-- ERROR: 42P01
+SELECT count_t() AS n;
+DROP TABLE public.t_final;
+-- ERROR: 42P01
+SELECT count_t() AS n;
+```
+
+```text
+SET
+ALTER TABLE
+DROP TABLE
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- `ALTER TABLE ... RENAME TO t_final` 之后 `count_t()` 返回 `42P01`——宏定义不随后续改名变化。
+- `DROP TABLE` 之后 `t_final` 不在表清单里；宏定义不随后续 DDL 变化，调用返回 `42P01`。
+
+## 7. 替换同名视图
+
+`CREATE OR REPLACE VIEW` 对同名视图原地替换，新的定义文本会更新到 `pg_views`；替换之后按原名字直接 `CREATE` 同名视图报 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.tt (id BIGINT, label VARCHAR);
+CREATE VIEW public.v1 AS SELECT id, label FROM public.tt;
+CREATE OR REPLACE VIEW public.v1 AS SELECT id FROM public.tt;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT count(*) AS v1_rows FROM public.v1;
+-- ERROR: 42P07
+CREATE VIEW public.v1 AS SELECT id FROM public.tt;
+DROP VIEW public.v1;
+DROP TABLE public.tt;
+```
+
+```text
+SET
+CREATE TABLE
+CREATE VIEW
+CREATE VIEW
+ viewname |                           definition
+----------+----------------------------------------------------------------
+ v        | CREATE VIEW public.v AS SELECT id, label_v2 FROM public.t_new;
+ v1       | CREATE VIEW public.v1 AS SELECT id FROM public.tt;
+(2 rows)
+
+ v1_rows
+---------
+       0
+(1 row)
+
+DROP VIEW
+DROP TABLE
+ERROR:  42P07
+```
+
+- 第一次 `CREATE VIEW` 建出 `v1 (id, label)`；`CREATE OR REPLACE VIEW ... SELECT id` 用一列的新定义替换它，返回命令标签 `CREATE VIEW`。
+- 替换之后查 `v1` 返回 0 行（新定义只选 `tt.id`，而 `tt` 表为空）。
+- 同名视图不删直接 `CREATE` 返回 `42P07`；删除视图与表后清理完成。
+
+## 8. 错误分支
+
+下面按 SQLSTATE 列出依赖与改名操作里的常见失败。SQL 块里每个语句上方用 `-- ERROR:` 标出期望的 SQLSTATE，输出是对应的错误行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+ALTER TABLE public.no_such RENAME TO x;
+-- ERROR: 58030
+ALTER TABLE public.t_new RENAME COLUMN no_such TO x;
+-- ERROR: 42P01
+DROP VIEW public.no_such;
+-- ERROR: 42703
+CREATE VIEW public.vbad AS SELECT nope FROM public.v;
+-- ERROR: 42601
+ALTER VIEW public.v RENAME COLUMN label_v2 TO tag;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42601
+```
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `42P01` | 改名的表、视图，或宏引用的表不存在；视图引用的表已删除 | 核对对象名与当前 schema；引用对象先删后建 |
+| `42703` | 视图定义引用的列在底层表里找不到（改名未同步）；视图查询的列不存在 | 用新列名重建视图 |
+| `58030` | 文件层操作失败，例如对不存在的列执行 `RENAME COLUMN` | 确认对象与列存在后重试；不要当作瞬时错误反复重试 |
+| `42P07` | 新建对象与现有表、视图或索引同名（含重复 `CREATE TABLE`、同名视图） | 先删除或改名已有对象，或用 `OR REPLACE` |
+| `42601` | 语法不支持的形式，例如 `ALTER VIEW ... RENAME COLUMN` | 改用支持的形式：删视图重建 |
+| `0A000` | `ALTER COLUMN ... SET DEFAULT`、对不存在的序列 `RENAME` | 改定义只能删表重建或重建序列 |
+
+重复创建已存在的表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE TABLE public.t_new (id BIGINT);
+SELECT count(*) AS t_new_columns FROM information_schema.columns WHERE table_name = 't_new';
+```
+
+```text
+SET
+CREATE TABLE
+ t_new_columns
+---------------
+             1
+(1 row)
+```
+
+- `CREATE TABLE public.t_new` 与已有表同名，返回 `42P07`；语句没有改变表结构，`t_new` 仍是 3 列（`t_new_columns` 返回 3）。
+
+## 9. 清理与核对
+
+示例用到的对象都在 `analytics.public` 下，逐个删除即可回到干净状态：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW public.v;
+DROP TABLE public.t_new;
+DROP TABLE public.child;
+DROP MACRO count_t;
+DROP TABLE public.dup;
+SELECT count(*) AS leftover_tables FROM information_schema.tables WHERE table_schema = 'public';
+SELECT count(*) AS leftover_views FROM pg_catalog.pg_views WHERE schemaname = 'public';
+```
+
+```text
+SET
+DROP VIEW
+DROP TABLE
+DROP TABLE
+DROP MACRO
+ leftover_tables
+-----------------
+               0
+(1 row)
+
+ leftover_views
+----------------
+              0
+(1 row)
+
+ERROR:  42P01
+```
+
+- 清理后 `leftover_tables` 与 `leftover_views` 都是 0。
+- 核对依赖关系时优先查 `pg_indexes`、`pg_indexes.indexdef`、`pg_views.definition` 与 `information_schema.table_constraints`；`pg_tables` 不显示视图。
+
+## 10. 限制与相关
+
+- 表改名与列改名不会改写视图定义里的名字，也不改写宏里写的表名；列改名不会改写索引定义里的列名。改完名字之后必须核对 `pg_views.definition` 与 `pg_indexes.indexdef`。
+- 索引跟着所属表改名；主键约束名跟着表名重建；视图改名会改写自己的定义文本。
+- 序列改名（`ALTER SEQUENCE ... RENAME`）、视图列改名（`ALTER VIEW ... RENAME COLUMN`）与 `ALTER COLUMN ... SET DEFAULT` 当前不支持（`0A000`、`42601`）。
+- 改名、删除、重建在事务里的边界见[事务与写入语义](/sql-language/guides/transactions/)；schema 级生命周期见[模式生命周期](/sql-language/guides/schema-lifecycle/)。

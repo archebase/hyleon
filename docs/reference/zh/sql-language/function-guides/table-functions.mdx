@@ -1,0 +1,887 @@
+---
+title: 表函数基础
+description: 用表函数在 FROM 中生成序列、展开 JSON、查询语句结果与读取文件；含实测输出、依赖条件、错误分支与路径安全。
+sidebar:
+  order: 7
+---
+
+## 本页范围
+
+表函数出现在 `FROM` 里，返回一组行，像普通表一样参与过滤、连接与聚合。本页按任务讲序列生成、列表展开、JSON 展开、查询字符串、文件读取、检索入口与 system catalog 表函数的用法：先给选择表与调用形态，再逐类给实测输出、依赖条件与错误分支，最后收在限制、SQLSTATE 与排查。
+
+- 逐函数的签名、参数与示例见[表函数](/sql-language/functions-and-operators/table-functions/)与[函数索引](/sql-language/functions-and-operators/function-index/)。
+- 检索类表函数见[向量检索](/sql-language/guides/vector-search/)与[全文检索与混合检索](/sql-language/guides/full-text-and-hybrid-search/)。
+- 函数类别的总览见[函数指南](/sql-language/function-guides/)。
+- 输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例开头执行 `\set VERBOSITY sqlstate`，只显示 SQLSTATE；同一块里多条语句按执行顺序连续输出。
+
+## 1. 选择表函数
+
+| 需求 | 表函数 | 返回 | 依赖条件 |
+| --- | --- | --- | --- |
+| 生成编号或日期序列 | `generate_series` | 序列值一行一个 | 起止与步长类型匹配 |
+| 展开列表 | `unnest` | 每个元素一行 | 输入是列表或数组 |
+| 重复一行 | `repeat_row` | 指定列重复指定次数 | `num_rows` 用命名参数 |
+| 展开顶层 JSON | `json_each` | 键值行，含 `key`、`value`、`type` | 输入是 JSON |
+| 递归展开 JSON | `json_tree` | 树节点行，含 `fullkey`、`path` | 输入是 JSON，控制深度 |
+| 执行查询字符串 | `query` | 字符串查询的结果行 | 字符串确定且受控 |
+| 按名称查表 | `query_table` | 表或视图的全部列 | 对象存在且可见 |
+| 列文件路径 | `glob` | 匹配的路径一行一个 | 服务端可读路径 |
+| 读 CSV 或 JSON | `read_csv`、`read_json` 等 | 文件内容按列返回 | 服务端可读路径 |
+| 看表的摘要 | `summary` | 表的一行摘要统计 | 传入子查询 |
+| 看时区名 | `pg_timezone_names` | 时区名、缩写与偏移 | 无 |
+| 看分区树 | `pg_partition_tree` | 分区层级行 | 对象存在 |
+| 看已声明函数 | `hyleon_functions` | 函数名、状态与库 | 已声明或挂载函数库 |
+| 做向量、全文或混合检索 | `lance_vector_search`、`lance_fts`、`lance_hybrid_search` | 命中行与分数列 | 数据集与对应索引 |
+
+- 表中只列常用入口，完整 41 个函数名以[表函数](/sql-language/functions-and-operators/table-functions/)为准。
+- 先确认签名与返回列，再写查询；列名按函数页与实测结果读，不按位置猜。
+- 需要固定输出顺序时显式写 `ORDER BY`；不依赖函数返回顺序。
+
+## 2. 调用形态
+
+- 表函数写在 `FROM` 后，可以带 `LIMIT`、`WHERE` 与 `ORDER BY`，也能和普通表连接或聚合。
+- 标量形态与表形态不同：`SELECT generate_series(1, 10, 2)` 返回一个列表值，`SELECT * FROM generate_series(1, 5)` 返回多行。需要逐行时用 `FROM`，需要整组列表时用标量调用。
+- 表函数可以起列别名：`FROM generate_series(1, 3) AS g(id)` 之后按 `g.id` 引用；不起别名时列名是函数名。
+- 表函数不能直接作为 `UPDATE`/`DELETE` 的目标；它只读。
+- 读取文件、数据集与函数库的路径由服务端解析，客户端本地文件要用 `\copy` 或 `COPY ... FROM STDIN`。
+- 序列与文件示例用 `/tmp/hyleon-example/...` 下的路径；示例执行前先在服务端建好目录与文件。
+
+## 3. 生成序列
+
+`generate_series` 有标量与表两种形态：标量调用返回列表，`FROM` 调用逐行返回。逐行形态对每个值写一行：
+
+```sql
+SELECT * FROM generate_series(1, 5) ORDER BY 1;
+```
+
+```text
+ generate_series
+-----------------
+               1
+               2
+               3
+               4
+               5
+(5 rows)
+```
+
+标量调用带步长时一次返回整组列表；步长可以是正数或负数：
+
+```sql
+SELECT generate_series(1, 10, 2) AS n;
+```
+
+```text
+      n
+-------------
+ {1,3,5,7,9}
+(1 row)
+```
+
+单参数形态从 0 开始到给定值；算行数时直接聚合，不把整列拉回客户端：
+
+```sql
+SELECT * FROM generate_series(3) ORDER BY 1;
+SELECT count(*) AS n FROM generate_series(1, 100) AS t(v);
+```
+
+```text
+ generate_series
+-----------------
+               0
+               1
+               2
+               3
+(4 rows)
+
+  n
+-----
+ 100
+(1 row)
+```
+
+- 双参数形态是起止闭区间，包含两端；单参数形态等价于从 0 开始。
+- 起止顺序反了（`5` 到 `1`、步长为正）返回空集，不报错。
+- 负步长从大到小生成；步长为 0 报 `42804`。
+
+步长为负时从大到小生成：
+
+```sql
+SELECT * FROM generate_series(5, 1, -2) ORDER BY 1;
+```
+
+```text
+ generate_series
+-----------------
+               1
+               3
+               5
+(3 rows)
+```
+
+起点大于终点且步长为正，不报错，返回 0 行：
+
+```sql
+SELECT * FROM generate_series(5, 1) ORDER BY 1;
+```
+
+```text
+ generate_series
+-----------------
+(0 rows)
+```
+
+步长为 0 是非法参数，返回 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM generate_series(1, 3, 0);
+-- ERROR: 42804
+```
+
+```text
+ERROR:  42804
+```
+
+### 日期与时间序列
+
+时间类型序列要求起止是时间戳、步长是 `INTERVAL`。按天展开一段闭区间：
+
+```sql
+SELECT * FROM generate_series(DATE '2024-01-01', DATE '2024-01-05', INTERVAL 1 DAY) ORDER BY 1;
+```
+
+```text
+   generate_series
+---------------------
+ 2024-01-01 00:00:00
+ 2024-01-02 00:00:00
+ 2024-01-03 00:00:00
+ 2024-01-04 00:00:00
+ 2024-01-05 00:00:00
+(5 rows)
+```
+
+按月展开时，`INTERVAL 1 MONTH` 在每个月的同一日推进：
+
+```sql
+SELECT * FROM generate_series(TIMESTAMP '2024-01-01', TIMESTAMP '2024-04-01', INTERVAL 1 MONTH) ORDER BY 1;
+```
+
+```text
+   generate_series
+---------------------
+ 2024-01-01 00:00:00
+ 2024-02-01 00:00:00
+ 2024-03-01 00:00:00
+ 2024-04-01 00:00:00
+(4 rows)
+```
+
+- 时间序列的返回类型是 `TIMESTAMP` 或 `TIMESTAMP WITH TIME ZONE`，与输入类型一致；按日期取整用 `CAST(... AS DATE)`。
+- 时间序列的步长不能是 0；带时区的输入按会话时区显示。
+- `generate_series` 也接受 `TIMESTAMP WITH TIME ZONE` 输入，结果保留时区偏移。
+
+## 4. 过滤、连接与聚合
+
+表函数在 `FROM` 里和普通表一样可过滤。取 1 到 10 中的偶数：
+
+```sql
+SELECT n FROM generate_series(1, 10) AS t(n) WHERE n % 2 = 0 ORDER BY n;
+```
+
+```text
+ n
+----
+  2
+  4
+  6
+  8
+ 10
+(5 rows)
+```
+
+下面先准备一张表并写入三行，后续连接与摘要示例共用：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.tf_demo;
+CREATE OR REPLACE TABLE public.tf_demo (id BIGINT, label VARCHAR, amount INT);
+INSERT INTO public.tf_demo VALUES (1, 'created', 10), (2, 'processed', 20), (3, 'archived', 30);
+SELECT id, label, amount FROM public.tf_demo ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |   label   | amount
+----+-----------+--------
+  1 | created   |     10
+  2 | processed |     20
+  3 | archived  |     30
+(3 rows)
+```
+
+`generate_series` 与聚合函数一起用，返回一行汇总：
+
+```sql
+SELECT count(*) AS n, sum(v) AS total FROM generate_series(1, 4) AS t(v);
+```
+
+```text
+ n | total
+---+-------
+ 4 |    10
+(1 row)
+```
+
+表函数与表做内连接，只保留匹配的行；序列生成编号，表给出标签：
+
+```sql
+SELECT g.id, d.label FROM generate_series(1, 3) AS g(id) JOIN analytics.public.tf_demo d ON d.id = g.id ORDER BY g.id;
+```
+
+```text
+ id |   label
+----+-----------
+  1 | created
+  2 | processed
+  3 | archived
+(3 rows)
+```
+
+左连接让没有匹配的编号也出现在结果里，缺失的列用 `COALESCE` 补默认值：
+
+```sql
+SELECT g.id, COALESCE(d.label, 'missing') AS label FROM generate_series(1, 4) AS g(id) LEFT JOIN analytics.public.tf_demo d ON d.id = g.id ORDER BY g.id;
+```
+
+```text
+ id |   label
+----+-----------
+  1 | created
+  2 | processed
+  3 | archived
+  4 | missing
+(4 rows)
+```
+
+- 表函数在连接里按普通行集处理，连接条件写在 `ON` 里，过滤写在 `WHERE` 里。
+- 需要“补齐缺失的日期或编号”时，用序列生成全量，再左连接业务表。
+- 先过滤再连接，避免把整段序列带进后续排序。
+
+## 5. 展开列表
+
+`unnest` 把列表展开成多行。标量调用返回每个元素一行；`FROM` 调用可以起列别名：
+
+```sql
+SELECT unnest([10, 20, 30]) AS v;
+```
+
+```text
+ v
+----
+ 10
+ 20
+ 30
+(3 rows)
+```
+
+`FROM` 调用加 `ORDER BY` 与 `DISTINCT`，重复元素会被保留或去重：
+
+```sql
+SELECT * FROM unnest([1, 2, 2]) AS t(v) ORDER BY v;
+SELECT DISTINCT v FROM unnest([1, 2, 2, 3]) AS t(v) ORDER BY v;
+```
+
+```text
+ v
+---
+ 1
+ 2
+ 2
+(3 rows)
+
+ v
+---
+ 1
+ 2
+ 3
+(3 rows)
+```
+
+空列表返回 0 行，不报错；结构元素按 `STRUCT` 原样显示：
+
+```sql
+SELECT * FROM unnest([]::INT[]) AS t(v);
+SELECT * FROM unnest([{'a': 1}, {'a': 2}]) ORDER BY 1;
+```
+
+```text
+ v
+---
+(0 rows)
+
+  unnest
+----------
+ {'a': 1}
+ {'a': 2}
+(2 rows)
+```
+
+- `unnest` 不保证元素顺序；需要顺序时写 `ORDER BY`。
+- 列表为 `NULL` 或空时返回 0 行；不要把空结果当成错误。
+- `unnest` 与列表函数（`list_*`）配合：先展开成行再聚合，或先返回完整列表再交给下游。
+
+## 6. 重复一行
+
+`repeat_row` 把给定的列值重复 `num_rows` 次。列名默认是 `column0`、`column1`，按给定顺序排列；`num_rows` 是命名参数：
+
+```sql
+SELECT * FROM repeat_row('x', num_rows := 2);
+SELECT * FROM repeat_row(1, 'a', num_rows := 2);
+```
+
+```text
+ column0
+---------
+ x
+ x
+(2 rows)
+
+ column0 | column1
+---------+---------
+       1 | a
+       1 | a
+(2 rows)
+```
+
+- `num_rows` 必须用命名参数 `num_rows := N` 传，位置参数作为列值处理。
+- 列数按传入的列值数量决定；至少给一个列值，`repeat_row(num_rows := 2)` 报 `42804`。
+- 缺少 `num_rows` 或传错类型返回 `42883`。
+
+## 7. 展开 JSON
+
+`json_each` 把 JSON 对象的顶层键值对展开成行，`json_tree` 递归展开子节点。先看 `json_each` 的三个常用列：
+
+```sql
+SELECT key, value, type FROM json_each('{"a": 1, "b": "x", "c": true}'::JSON) ORDER BY key;
+```
+
+```text
+ key | value |  type
+-----+-------+---------
+ a   | 1     | UBIGINT
+ b   | "x"   | VARCHAR
+ c   | true  | BOOLEAN
+(3 rows)
+```
+
+完整列还包含 `atom`、`id`、`parent`、`fullkey` 与 `path`，`id` 与 `parent` 构成树结构：
+
+```sql
+SELECT * FROM json_each('{"a": 1, "b": [10, 20]}'::JSON) ORDER BY id;
+```
+
+```text
+ key |  value  |  type   | atom | id | parent | fullkey | path
+-----+---------+---------+------+----+--------+---------+------
+ a   | 1       | UBIGINT | 1    |  2 |        | $.a     | $
+ b   | [10,20] | ARRAY   |      |  4 |        | $.b     | $
+(2 rows)
+```
+
+JSON 数组也按索引展开，`key` 是下标、`fullkey` 是 `$[i]` 路径：
+
+```sql
+SELECT key, value, type, fullkey FROM json_each('[10, 20, 30]'::JSON) ORDER BY id;
+```
+
+```text
+ key | value |  type   | fullkey
+-----+-------+---------+---------
+ 0   | 10    | UBIGINT | $[0]
+ 1   | 20    | UBIGINT | $[1]
+ 2   | 30    | UBIGINT | $[2]
+(3 rows)
+```
+
+`json_tree` 返回根节点与全部子节点，每行带 `fullkey` 与 `path`：
+
+```sql
+SELECT key, type, atom, id, parent, fullkey, path FROM json_tree('{"a": {"b": 1}}'::JSON) ORDER BY id;
+```
+
+```text
+ key |  type   | atom | id | parent | fullkey | path
+-----+---------+------+----+--------+---------+------
+     | OBJECT  |      |  0 |        | $       | $
+ a   | OBJECT  |      |  2 |      0 | $.a     | $
+ b   | UBIGINT | 1    |  4 |      2 | $.a.b   | $.a
+(3 rows)
+```
+
+空对象在 `json_each` 返回 0 行，在 `json_tree` 返回根对象一行：
+
+```sql
+SELECT key, value, type FROM json_each('{}'::JSON) ORDER BY key;
+SELECT key, fullkey, path, type FROM json_tree('{}'::JSON) ORDER BY id;
+```
+
+```text
+ key | value | type
+-----+-------+------
+(0 rows)
+
+ key | fullkey | path |  type
+-----+---------+------+--------
+     | $       | $    | OBJECT
+(1 row)
+```
+
+输入不是合法 JSON 时返回 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM json_each('not json'::JSON);
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+```
+
+- `json_each` 只展开顶层；`json_tree` 递归展开全部层级。
+- `type` 是元素的 JSON 类型（`UBIGINT`、`VARCHAR`、`BOOLEAN`、`ARRAY`、`OBJECT` 等），随输入变化。
+- 结果顺序不保证；需要固定顺序时按 `id`、`key` 或 `fullkey` 排序。
+- 展开后用 `WHERE` 过滤路径，避免整棵树进入上层。
+
+把 JSON 列展开成行时，在 `FROM` 后并列 `json_each(列)` 就是横向连接：
+
+```sql
+SELECT t.id, j.key, j.value FROM (SELECT 1 AS id, '{"k": 5}'::JSON AS doc UNION ALL SELECT 2, '{"k": 7}'::JSON) AS t, json_each(t.doc) AS j ORDER BY t.id, j.key;
+```
+
+```text
+ id | key | value
+----+-----+-------
+  1 | k   | 5
+  2 | k   | 7
+(2 rows)
+```
+
+## 8. 执行查询字符串
+
+`query` 执行一段 SQL 字符串，并把结果行当表返回。只写确定的查询：
+
+```sql
+SELECT * FROM query('SELECT 1 AS a, 2 AS b');
+```
+
+```text
+ a | b
+---+---
+ 1 | 2
+(1 row)
+```
+
+查询字符串可以引用已存在的表，外层再排序：
+
+```sql
+SELECT * FROM query('SELECT id, label FROM analytics.public.tf_demo ORDER BY id') ORDER BY id;
+```
+
+```text
+ id |   label
+----+-----------
+  1 | created
+  2 | processed
+  3 | archived
+(3 rows)
+```
+
+查询字符串里的对象不存在时返回 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM query('SELECT * FROM analytics.public.no_such_table');
+-- ERROR: 42P01
+```
+
+```text
+ERROR:  42P01
+```
+
+- 不要把未校验的用户输入拼进查询字符串；参数化或白名单校验后再拼。
+- `query` 的结果列名与类型由字符串里的查询决定，以实际结果为准。
+- `query` 与 `query_table` 的区别：前者执行任意查询字符串，后者只按名称取出表或函数。
+
+## 9. 按名称查表
+
+`query_table` 按名称返回表、视图或表函数的全部列；名称可以带 schema 或 catalog 前缀：
+
+```sql
+SELECT * FROM query_table('analytics.public.tf_demo') ORDER BY id;
+```
+
+```text
+ id |   label   | amount
+----+-----------+--------
+  1 | created   |     10
+  2 | processed |     20
+  3 | archived  |     30
+(3 rows)
+```
+
+名称不存在时返回 `42P01`；函数名本身不存在返回 `42883`：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM query_table('analytics.public.no_such_table');
+-- ERROR: 42P01
+```
+
+```text
+ERROR:  42P01
+```
+
+函数名不存在是另一类错误，返回 `42883`：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM no_such_table_function();
+-- ERROR: 42883
+```
+
+```text
+ERROR:  42883
+```
+
+- `query_table` 的第二个参数是布尔选项，不传时按默认取全部列；数组形态可一次列多张表的名称。
+- `query_table` 只读取对象，结果行顺序不保证；写 `ORDER BY`。
+- 名称按服务端解析；对象须在会话可见的 catalog 与 schema 里。
+
+## 10. 查看表摘要
+
+`summary` 对表做一行摘要，要求传入子查询；每行带一个 `summary` 列，其余列与输入列一致：
+
+```sql
+SELECT * FROM summary((SELECT id, label FROM analytics.public.tf_demo)) ORDER BY id;
+```
+
+```text
+    summary     | id |   label
+----------------+----+-----------
+ [1, created]   |  1 | created
+ [2, processed] |  2 | processed
+ [3, archived]  |  3 | archived
+(3 rows)
+```
+
+- `summary` 需要 `TABLE` 参数，直接写表名会报 Binder 错误；用子查询形态 `(SELECT ...)`。
+- `summary` 的结果嵌套在列表里做展示，不改变行数；空输入返回 0 行。
+- 输入列很多时只选需要的列，避免摘要列表过长。
+
+## 11. 列出文件
+
+`glob` 按模式列服务端路径。模式只支持 `*` 与 `?` 通配符，不支持花括号展开：
+
+```sql
+SELECT file FROM glob('/tmp/hyleon-example/tf/*.csv') ORDER BY file;
+```
+
+```text
+               file
+-----------------------------------
+ /tmp/hyleon-example/tf/people.csv
+ /tmp/hyleon-example/tf/people2.csv
+(2 rows)
+```
+
+没有匹配时返回 0 行，不报错；模式里写了不存在的目录也一样：
+
+```sql
+SELECT file FROM glob('/tmp/hyleon-example/tf/missing/*.csv') ORDER BY file;
+```
+
+```text
+ file
+------
+(0 rows)
+```
+
+- 路径按服务端文件系统解析，与客户端所在机器无关。
+- 通配符按 `*` 与 `?` 匹配；需要多条模式时传路径数组，或用 `UNION ALL` 合并多次 `glob`。
+- 路径越出部署允许的目录会报 `42501`；没有读权限或路径不可读时按部署配置报错。
+
+## 12. 读取 CSV
+
+`read_csv` 按文件头解析列名与类型；`read_csv_auto` 是自动推断形式。先在服务端建好演示文件 `/tmp/hyleon-example/tf/people.csv`（表头加两行）：
+
+```text
+id,name,score
+1,alice,9
+2,bob,7
+```
+
+读取整文件并按 `id` 排序：
+
+```sql
+SELECT * FROM read_csv('/tmp/hyleon-example/tf/people.csv') ORDER BY id;
+```
+
+```text
+ id | name  | score
+----+-------+-------
+  1 | alice |     9
+  2 | bob   |     7
+(2 rows)
+```
+
+`header = false` 时不跳过表头，列名变成 `column0`、`column1` 等；需要看推断出的列类型用 `DESCRIBE`：
+
+```sql
+SELECT * FROM read_csv('/tmp/hyleon-example/tf/people.csv', header = false) LIMIT 3;
+DESCRIBE SELECT * FROM read_csv('/tmp/hyleon-example/tf/people.csv');
+```
+
+```text
+ column0 | column1 | column2
+---------+---------+---------
+ id      | name    | score
+ 1       | alice   | 9
+ 2       | bob     | 7
+(3 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ name        | VARCHAR     | YES  |     |         |
+ score       | BIGINT      | YES  |     |         |
+(3 rows)
+```
+
+一次读多个文件时传路径列表，结果按文件顺序拼接：
+
+```sql
+SELECT * FROM read_csv(['/tmp/hyleon-example/tf/people.csv', '/tmp/hyleon-example/tf/people2.csv']) ORDER BY id;
+```
+
+```text
+ id | name  | score
+----+-------+-------
+  1 | alice |     9
+  2 | bob   |     7
+  3 | carol |     8
+(3 rows)
+```
+
+- 文件不存在或没有匹配的文件时返回 `58030`，不返回空结果集。
+- 需要精确类型时在 `columns` 选项里显式写列定义，或用 `DESCRIBE` 先核验推断结果。
+- 大文件先 `LIMIT` 抽样，只选需要的列。
+
+## 13. 读取 JSON
+
+`read_json` 读 JSON 文件成表，`read_ndjson` 按行读 NDJSON，`read_json_objects` 每个 JSON 对象一行并带源文件名。演示文件 `/tmp/hyleon-example/tf/people.json` 是每行一个对象：
+
+```text
+{"id":1,"name":"alice"}
+{"id":2,"name":"bob"}
+```
+
+`read_json` 把字段推断成列：
+
+```sql
+SELECT * FROM read_json('/tmp/hyleon-example/tf/people.json') ORDER BY id;
+```
+
+```text
+ id | name
+----+-------
+  1 | alice
+  2 | bob
+(2 rows)
+```
+
+`read_ndjson` 按行解析，结果列与 `read_json` 一致：
+
+```sql
+SELECT * FROM read_ndjson('/tmp/hyleon-example/tf/people.json') ORDER BY id;
+```
+
+```text
+ id | name
+----+-------
+  1 | alice
+  2 | bob
+(2 rows)
+```
+
+`read_json_objects` 不拆字段，每行给一个 `json` 列和 `filename` 列，适合先保留原文再处理：
+
+```sql
+SELECT json, filename FROM read_json_objects('/tmp/hyleon-example/tf/people.json') ORDER BY filename, json;
+```
+
+```text
+          json           |             filename
+-------------------------+-----------------------------------
+ {"id":1,"name":"alice"} | /tmp/hyleon-example/tf/people.json
+ {"id":2,"name":"bob"}   | /tmp/hyleon-example/tf/people.json
+(2 rows)
+```
+
+- `read_json` 与 `read_json_auto` 都会推断结构；字段不一致时以实际推断的列为准，必要时显式指定列。
+- `read_json_objects` 保留原始 JSON 文本，更适合把对象交给 `json_each` 或 `json_tree` 继续展开。
+- 路径与权限规则与 `read_csv` 相同；文件不存在返回 `58030`。
+
+## 14. 读取原始字节
+
+`read_blob` 按文件返回路径与字节大小，适合先确认文件存在与体积；演示文件 `/tmp/hyleon-example/tf/notes.txt` 是两行文本：
+
+```text
+hello
+world
+```
+
+只选 `filename` 与 `size` 两列：
+
+```sql
+SELECT filename, size FROM read_blob('/tmp/hyleon-example/tf/notes.txt');
+```
+
+```text
+            filename             | size
+---------------------------------+------
+ /tmp/hyleon-example/tf/notes.txt |   12
+(1 row)
+```
+
+- `read_blob` 返回整个文件的字节；不要把它直接拉进 psql 输出，只选 `filename` 与 `size`。
+- 需要按行读文本时，先看 `read_text`（返回 `filename`、`content`、`size`、`last_modified` 四列）；`content` 按行拼接。
+- 路径与权限规则与 `read_csv` 相同；文件不存在返回 `58030`。
+
+## 15. 检索表函数
+
+- 向量检索用 `lance_vector_search`，全文检索用 `lance_fts`，混合检索用 `lance_hybrid_search`。
+- 检索函数返回数据集列加分数列：向量检索带 `_distance`，全文带 `_score`，混合带 `_hybrid_score`。
+- 先建对应索引；没有索引时退回扫描路径，结果与性能可能不同。
+- 过滤、top-k 与参数按函数页和检索指南设置；按分数列显式排序。
+- 不要用距离排序函数替代检索表函数。
+
+## 16. 系统与 catalog 表函数
+
+常量型表函数不需要输入：`pg_timezone_names` 列时区，`hyleon_functions` 列已声明函数，`pg_partition_tree` 列分区层级。
+
+按名称取两个时区，验证偏移与夏令时标记：
+
+```sql
+SELECT name, abbrev, utc_offset, is_dst FROM pg_timezone_names() WHERE name IN ('UTC', 'Asia/Shanghai') ORDER BY name;
+```
+
+```text
+     name      | abbrev | utc_offset | is_dst
+---------------+--------+------------+--------
+ Asia/Shanghai | CTT    | 08:00:00   | f
+ UTC           | UCT    | 00:00:00   | f
+(2 rows)
+```
+
+非分区表在 `pg_partition_tree` 返回 0 行；没有声明函数时 `hyleon_functions` 返回空的 `name` 与 `state` 列：
+
+```sql
+SELECT relid, parentrelid, isleaf, level FROM pg_partition_tree('pg_class'::REGCLASS) ORDER BY level, relid;
+SELECT name, state FROM hyleon_functions() ORDER BY name;
+```
+
+```text
+ relid | parentrelid | isleaf | level
+-------+-------------+--------+-------
+(0 rows)
+
+ name | state
+------+-------
+(0 rows)
+```
+
+- `pg_timezone_names` 的 `utc_offset` 是当前偏移，`is_dst` 是夏令时标记；时区名用于会话设置与换算，不要硬编码偏移。
+- `pg_partition_tree` 用 `REGCLASS` 传对象；非分区表返回 0 行。
+- `hyleon_functions` 只列已声明或挂载的函数；声明方式见[扩展与函数库](/administration/extensions/)。
+
+## 17. 文件路径安全
+
+- 不在 SQL 里写凭据或密钥；对象存储凭据由部署或会话配置提供。
+- 路径限定在允许的存储前缀与函数库目录内；越界返回 `42501`。
+- 读取失败时检查路径、权限与格式，不要反复重试同一错误路径。
+- 大文件读取要控制行数、列数与并发；必要时先 `LIMIT` 抽样。
+- 输出只保留需要的列；不要把整个文件抓进 psql 输出。
+- 客户端本地文件用 psql 的 `\copy` 或 `COPY ... FROM STDIN`，不写服务端路径。
+
+## 18. 常见错误
+
+| SQLSTATE | 现象 | 可能原因 | 处理 |
+| --- | --- | --- | --- |
+| `42883` | `no_such_table_function` 报错 | 函数名或参数个数、类型不匹配 | 查表函数页与签名，核对参数类型 |
+| `42883` | `repeat_row` 参数报错 | 缺少 `num_rows` 命名参数或类型不对 | 用 `num_rows := N` 传行数 |
+| `42804` | `generate_series` 步长为 0 | 步长 0 非法 | 改成正数或负数步长 |
+| `42P01` | `query_table` 或 `query` 里的对象不存在 | 表名、schema 或 catalog 写错 | 核对对象名与当前 catalog |
+| `22P02` | `json_each` 输入不是合法 JSON | 字符串不是合法 JSON | 修正输入或先做类型检查 |
+| `58030` | 读文件报错 | 文件不存在或格式不匹配 | 核对路径、权限与格式 |
+| `42501` | 路径越界 | 文件路径不在允许目录 | 使用配置目录内的路径 |
+| `57014` | 语句被取消 | 客户端取消 | 缩小范围并分批读取 |
+
+- 错误输出只写 `ERROR:  <SQLSTATE>`；SQL 块里用 `-- ERROR: <SQLSTATE>` 标记。
+- 空结果不是错误：`glob` 没有匹配、`unnest` 空列表、`json_each` 空对象都返回 0 行。
+- 表格输出与错误行不混在同一个输出块里。
+
+## 19. 性能考虑
+
+- 读文件只选需要的列与行；先 `LIMIT` 抽样确认格式。
+- 大 JSON 展开后按路径过滤，避免整棵树进入上层。
+- 表函数与其他表连接前先过滤与聚合。
+- 检索表函数先建索引，确认过滤时机与 `k` 值。
+- 输出写 `ORDER BY` 与 `LIMIT`，保证确定且可控。
+
+## 20. 检查清单
+
+- 已确认表函数签名、输入参数与返回列。
+- 文件路径在服务端允许目录内，路径与权限已在目标实例核对。
+- 查询字符串不拼接未校验输入。
+- JSON 展开有行数控制与确定性排序。
+- 检索函数使用对应索引与参数。
+- 大结果控制行数、列数与并发。
+- 错误按 SQLSTATE 分支记录。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 21. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 表函数能像普通表一样连接吗 | 能；在 `FROM` 中返回行，可过滤、连接与聚合 |
+| 为什么表函数输出顺序不固定 | 没有 `ORDER BY`；按业务键或 `id`/`path` 排序 |
+| `generate_series` 什么时候返回列表，什么时候返回行 | 标量调用返回列表，`FROM` 调用逐行返回 |
+| 文件路径是客户端还是服务端 | 服务端路径；本地文件用 `\copy` 或 `COPY STDIN` |
+| `glob` 或 `read_csv` 为什么报 `42501` | 路径越界；使用允许目录内的路径 |
+| `json_each` 空对象为什么零行 | 空对象没有键值对 |
+| 检索表函数没有索引会怎样 | 退回扫描路径；结果与性能可能不同 |
+| `query` 能执行任意 SQL 吗 | 能执行查询字符串；避免拼接未校验输入 |
+| 读取失败返回什么 SQLSTATE | 常见 `58030`；路径越界 `42501` |
+
+## 22. 相关
+
+- [表函数](/sql-language/functions-and-operators/table-functions/)
+- [函数索引](/sql-language/functions-and-operators/function-index/)
+- [标量函数基础](/sql-language/function-guides/scalar-basics/)
+- [JSON、列表与结构函数](/sql-language/function-guides/json-and-lists/)
+- [系统、序列与辅助函数](/sql-language/function-guides/system-and-utility/)
+- [函数使用](/tutorial/using-functions/)
+- [导入与导出](/tutorial/import-and-export/)
+- [函数指南](/sql-language/function-guides/)

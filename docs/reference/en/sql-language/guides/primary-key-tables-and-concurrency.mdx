@@ -1,0 +1,819 @@
+---
+title: Primary-key tables and concurrent writes, measured
+description: "How a table that declares a PRIMARY KEY behaves differently from a table without one under concurrent writes: rewrites, appends, TRUNCATE and maintenance never return 40001 on a primary-key table, the first commit per row wins, DDL still conflicts, and how to keep concurrent writes correct without locks, with error branches and trade-offs."
+sidebar:
+  order: 67
+---
+
+## Scope of This Page
+
+This page measures "does the table declare a primary key" against "does a concurrent write hit `40001`": what a table with `PRIMARY KEY` returns under concurrent writes and which value is left behind, what a table without a primary key (or with only `UNIQUE`) returns in the same scenario, which operations still conflict on a primary-key table, and how to keep concurrent writes correct when there are no row locks and no table locks.
+
+- The general conflict rules (when a snapshot is taken, appends never conflict, a rewrite racing an append, DDL and maintenance meeting an open transaction, session state after a conflict and retries) are in [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/).
+- Primary keys and unique constraints: declaration, overwrite and strict unique mode are covered in the [Constraints guide](/en/sql-language/guides/constraints/) and [Constraints and uniqueness](/en/tutorial/constraints-and-uniqueness/).
+- There are no row locks, no `SELECT ... FOR UPDATE`, no `LOCK TABLE` and no advisory lock functions: section 8 measures those statements and functions, and section 9 covers the alternatives.
+
+The examples run on an isolated verification instance that mounts the writable `hyleon` catalog and the read-only `hyleon_ro` catalog. Multi-connection scenarios use two real `psql` processes: session A runs in the background and pauses inside its transaction, session B writes while A waits, and then A's log is printed. Output was captured with `psql -X -P pager=off` and stripped of trailing spaces; scripts with `-- ERROR:` markers start with `\set VERBOSITY sqlstate` and keep only `ERROR:  <SQLSTATE>`. The `pg_sleep` duration only sets the overlap window; the text does not depend on absolute timing. Each concurrent script writes a readiness marker with `\! echo ready > /tmp/hyleon-example/<name>-ready` after session A's first write statement and waits for that marker before starting session B, instead of relying on a fixed sleep to win the race. Each section's preparation block drops and purges same-named objects first, then creates a table and inserts fixed rows, so it can be replayed on its own.
+
+## 1. Concurrent Behaviour of the Two Kinds of Table
+
+| Scenario | Table with `PRIMARY KEY` | Table without a primary key (including `UNIQUE`-only tables) |
+| --- | --- | --- |
+| Two sessions `UPDATE` the same table concurrently (different rows) | Both succeed, `UPDATE 1`, each row keeps the value it was written with | The later writer gets `40001` at that statement |
+| Two sessions `UPDATE` the same row concurrently | Both succeed; the first committed value stays, the later commit has no effect | The later writer gets `40001` at that statement |
+| One session `UPDATE`s while another session `INSERT`s | Both succeed | The later writer gets `40001` |
+| One session `UPDATE`s while another session `TRUNCATE`s | Both succeed, the table ends up empty | The later writer gets `40001` |
+| One session `UPDATE`s while another session runs `OPTIMIZE` | Both succeed | The maintenance statement gets `40001` |
+| One session `UPDATE`s while another session runs `ALTER TABLE ADD COLUMN` | The DDL succeeds; the transaction gets `40001` at `COMMIT` and rolls back whole | The DDL gets `40001` at that statement |
+| One session `INSERT`s while another session `INSERT`s the same primary key | Both succeed; the first committed value stays | Both succeed, both rows persist (no de-duplication) |
+
+- An ordinary write to a primary-key table overwrites by primary key (see the [Constraints guide](/en/sql-language/guides/constraints/)); under concurrent writes it does no snapshot conflict check: both sessions succeed, each row keeps the earlier committed write, and the later commit for the same key is silently skipped — no error, no notice.
+- A table without a primary key (including a `UNIQUE`-only table) follows the rules in [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/): a rewrite conflicts with any concurrent write to the same table, and the later writer gets `40001`.
+- DDL still conflicts on a primary-key table; the conflict just shows up at `COMMIT`: the DDL has already committed and the transaction rolls back in full.
+- What decides the behaviour is whether the table declares a primary key, not the write statement; `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` and `OPTIMIZE` on a primary-key table never take part in `40001` conflict decisions.
+
+## 2. Prepare the Example Database
+
+The block below creates the `analytics` database and two tables: `public.events` with `PRIMARY KEY` and `public.events_plain` without one. Both tables get `(1, 10)` and `(2, 20)`; creating the primary-key table prints one `NOTICE:  01000` saying the primary key is recorded with overwrite semantics:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO public.events VALUES (1, 10), (2, 20);
+DROP TABLE IF EXISTS public.events_plain;
+PURGE TABLE IF EXISTS public.events_plain;
+CREATE TABLE public.events_plain (id BIGINT, v BIGINT);
+INSERT INTO public.events_plain VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `CREATE DATABASE`, `DROP DATABASE`, `PURGE` and `DROP TABLE` return the real server `ok` result set (`(0 rows)`), not fabricated output; `CREATE TABLE` and `INSERT 0 2` are command tags.
+- `events` and `events_plain` start with the same contents, and every concurrent scenario below runs on both so the contrast is visible.
+
+## 3. Primary-Key Table: Single-Session Writes Overwrite by Key
+
+Start with a single session: writing a duplicate primary key to a primary-key table overwrites by key and only the last value survives; writing a duplicate to a table without a primary key appends a row:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (1, 99);
+SELECT id, v FROM public.events ORDER BY id;
+INSERT INTO public.events_plain VALUES (1, 99);
+SELECT id, v FROM public.events_plain ORDER BY id, v;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | v
+----+----
+  1 | 99
+  2 | 20
+(2 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | v
+----+----
+  1 | 10
+  1 | 99
+  2 | 20
+(3 rows)
+```
+
+- The primary-key table `events` still has two rows: `id = 1` was overwritten with `99`.
+- The table without a primary key, `events_plain`, gained a third row: `id = 1` is now both `99` and `10`.
+- This is single-session semantics; under concurrency "overwrite by primary key" means each row keeps the earlier committed write, as the next section shows.
+
+## 4. Primary-Key Table, Concurrent Rewrites: Both Sessions Succeed
+
+First prepare two fixed rows in `public.events`. Session A opens a transaction, changes `id = 2` to `12` and stays inside the transaction; session B changes `id = 1` to `13` while A waits; A then commits. Both sessions succeed with no `40001`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events;
+PURGE TABLE IF EXISTS analytics.public.events;
+CREATE TABLE analytics.public.events (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO analytics.public.events VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```bash
+rm -f /tmp/hyleon-example/pk-row-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/pk-row-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.events SET v = 12 WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/pk-row-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/pk-row-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.events SET v = 13 WHERE id = 1;
+SQL
+wait $A
+cat /tmp/hyleon-example/pk-row-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.events ORDER BY id;
+SQL
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+ id | v
+----+----
+  1 | 13
+  2 | 12
+(2 rows)
+```
+
+- B's `UPDATE` does not fail at the statement, and A's `COMMIT` does not either: both print `UPDATE 1`, and the result is `id = 1` with B's `13` and `id = 2` with A's `12`.
+- Run the same script against the table without a primary key created in section 2, `events_plain`, and B's `UPDATE` gets `ERROR:  40001` right at the statement, see section 6.
+- Conflicts merge by row rather than replacing the whole table: the two sessions touched different rows and did not interfere.
+
+## 5. Primary-Key Table, Same Row: the First Commit Wins
+
+Prepare the two rows in `public.events` again. When two sessions touch the same row, the later commit silently has no effect: session A opens a transaction and changes `id = 2` to `12`, staying in the transaction; session B changes the same `id = 2` to `13` and commits; A then commits. The value that stays is B's `13`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events;
+PURGE TABLE IF EXISTS analytics.public.events;
+CREATE TABLE analytics.public.events (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO analytics.public.events VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```bash
+rm -f /tmp/hyleon-example/pk-same-ready /tmp/hyleon-example/pk-same-b-committed
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/pk-same-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.events SET v = 12 WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/pk-same-ready
+\! while [ ! -f /tmp/hyleon-example/pk-same-b-committed ]; do sleep 0.05; done
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/pk-same-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.events SET v = 13 WHERE id = 2;
+SQL
+echo committed > /tmp/hyleon-example/pk-same-b-committed
+wait $A
+cat /tmp/hyleon-example/pk-same-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.events ORDER BY id;
+SQL
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+SET
+ id | v
+----+----
+  1 | 10
+  2 | 13
+(2 rows)
+```
+
+- B's `UPDATE` returns `UPDATE 1` and commits; A's `COMMIT` also succeeds, but the `12` A wrote never takes effect and B's `13` is what remains.
+- Concurrent rewrites on a primary-key table keep the **first committed** write per row; a later commit for the same key is silently dropped. Neither session sees `40001` or `23505` — only `UPDATE 1` and `COMMIT`.
+- This means a primary-key table's concurrent writes are not "last write wins": when you need "last write wins", do not rely on the primary key; use an explicit timestamp or version column and re-read the latest value before writing.
+- In session A's log the `UPDATE 1` is the in-transaction statement tag; swap the table for a table without a primary key and the later session gets `40001` at the statement while the first commit stays, see [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/).
+
+## 6. Contrast: a Table Without a Primary Key Returns 40001 on a Concurrent Rewrite
+
+Prepare the table without a primary key, `events_plain`, first. Run the same concurrent-rewrite script against it: session A opens a transaction and changes `id = 2` to `12`; B changes `id = 1` to `13`. B's statement gets `40001` outright, and A's rewrite commits:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events_plain;
+PURGE TABLE IF EXISTS analytics.public.events_plain;
+CREATE TABLE analytics.public.events_plain (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.events_plain VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```bash
+rm -f /tmp/hyleon-example/plain-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/plain-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.events_plain SET v = 12 WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/plain-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/plain-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.events_plain SET v = 13 WHERE id = 1;
+SQL
+wait $A
+cat /tmp/hyleon-example/plain-a.log
+```
+
+```text
+SET
+ERROR:  40001
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+```
+
+- B's `UPDATE` is rejected at the statement and the `13` is never written; A's rewrite commits as usual.
+- Conflicts are per table and per snapshot: B changed `id = 1` and A changed `id = 2` and it still conflicts.
+- Compare section 4: the same script on the primary-key table lets both sessions succeed. Whether a conflict happens depends on whether the table declares a primary key, not on the write statement or the row being written.
+- A `UNIQUE`-only table is treated like a table without a primary key and also returns `40001`; the concurrency difference between `PRIMARY KEY` and `UNIQUE` is the one dividing line in this set of measurements.
+
+## 7. Operations That Still Conflict on a Primary-Key Table
+
+On a primary-key table, DML, `TRUNCATE` and `OPTIMIZE` do not conflict, but DDL does. Prepare `public.events` again; session A opens a transaction and rewrites `id = 2` while session B runs `ALTER TABLE ... ADD COLUMN`. The DDL succeeds, A gets `40001` at `COMMIT` and rolls back in full:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events;
+PURGE TABLE IF EXISTS analytics.public.events;
+CREATE TABLE analytics.public.events (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO analytics.public.events VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```bash
+rm -f /tmp/hyleon-example/pk-ddl-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/pk-ddl-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.events SET v = 12 WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/pk-ddl-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/pk-ddl-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE analytics.public.events ADD COLUMN note VARCHAR;
+SQL
+wait $A
+cat /tmp/hyleon-example/pk-ddl-a.log
+```
+
+```text
+SET
+ALTER TABLE
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+ERROR:  40001
+```
+
+- The DDL succeeds on B without being rejected at the statement; A's `COMMIT` receives `40001` and the transaction rolls back in full.
+- Compare section 6: on a table without a primary key, `ALTER TABLE` gets `40001` on B at the statement and A commits as usual. A primary-key table pushes the conflict to `COMMIT`.
+- `CREATE INDEX` and `ALTER TABLE` are DDL and still conflict on a primary-key table; `OPTIMIZE` and `TRUNCATE` are treated as DML and do not.
+- Handle concurrent DDL as in section 8 of [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/): the loser rolls back the whole transaction and retries, rereading object state before retrying.
+
+## 8. No Row Locks and No Table Locks: Every Lock Statement Is Rejected
+
+Hyleon provides no row locks and no table locks. `SELECT ... FOR UPDATE` / `FOR SHARE` / `FOR NO KEY UPDATE` / `FOR KEY SHARE`, `LOCK TABLE` and its mode variants are all treated as syntax errors and return `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT id FROM public.events FOR UPDATE;
+-- ERROR: 42601
+SELECT id FROM public.events FOR SHARE;
+-- ERROR: 42601
+SELECT id FROM public.events FOR NO KEY UPDATE;
+-- ERROR: 42601
+SELECT id FROM public.events FOR KEY SHARE;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+LOCK TABLE public.events;
+-- ERROR: 42601
+LOCK TABLE public.events IN ACCESS EXCLUSIVE MODE;
+-- ERROR: 42601
+LOCK public.events IN SHARE MODE NOWAIT;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+Advisory lock functions do not exist and return `42883` as unknown functions:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT pg_advisory_lock(1);
+-- ERROR: 42883
+SELECT pg_try_advisory_lock(1);
+-- ERROR: 42883
+SELECT pg_advisory_xact_lock(1);
+```
+
+```text
+SET
+ERROR:  42883
+ERROR:  42883
+ERROR:  42883
+```
+
+Lock-related system catalog views and functions do not exist either: querying `pg_locks` or `pg_stat_activity` returns `42P01`, and `pg_blocking_pids` returns `42883`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM pg_catalog.pg_locks;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM pg_catalog.pg_stat_activity;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT pg_blocking_pids(1);
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+`pg_catalog` has no view whose name contains `lock` or `activity`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT viewname
+FROM pg_catalog.pg_views
+WHERE schemaname = 'pg_catalog'
+  AND (viewname LIKE '%lock%' OR viewname LIKE '%activity%')
+ORDER BY viewname;
+```
+
+```text
+SET
+ viewname
+----------
+(0 rows)
+```
+
+- A statement that fails with `42601` never executes and the session stays usable; `42883` and `42P01` are statement-level errors too and, outside a transaction, do not affect following statements.
+- There is no "lock a row and let other sessions wait until it is released" semantic; any design that serialises through `FOR UPDATE` has to be rewritten as a whole, see the next section.
+- `SAVEPOINT` is unsupported as well (`42601`), see [SQL compatibility and differences](/en/appendixes/sql-compatibility/).
+
+## 9. Writing Concurrent Code Without Locks
+
+### 9.1 When You Need Conflict Detection: Use a Table Without a Primary Key
+
+A table without a primary key (or with only `UNIQUE`) has snapshot conflict detection: when another session writes the same table after this snapshot, the later writer gets `40001` right away. Treating a row as a "lock row" gives you a fail-fast, preemptive mutual exclusion (`try lock`) with no queueing. First create the lock table and write one row:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_lock;
+PURGE TABLE IF EXISTS public.events_lock;
+CREATE TABLE public.events_lock (name VARCHAR, holder VARCHAR);
+INSERT INTO public.events_lock VALUES ('nightly', 'free');
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+With the lock row as the mutex, a contender either gets it or fails fast, and never queues:
+
+```bash
+rm -f /tmp/hyleon-example/lockrow-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/lockrow-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.events_lock SET holder = 'worker-a' WHERE name = 'nightly';
+\! echo ready > /tmp/hyleon-example/lockrow-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/lockrow-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.events_lock SET holder = 'worker-b' WHERE name = 'nightly';
+SQL
+wait $A
+cat /tmp/hyleon-example/lockrow-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT name, holder FROM analytics.public.events_lock;
+SQL
+```
+
+```text
+SET
+ERROR:  40001
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+  name   |  holder
+---------+----------
+ nightly | worker-a
+(1 row)
+```
+
+- The precondition is a lock table without a primary key, `events_lock (name VARCHAR, holder VARCHAR)`, holding `('nightly', 'free')`; A rewrites `holder` inside its transaction and B gets `40001` at once when it rewrites the same row, without waiting for A.
+- This is a fail-fast `try lock`: the losing session gets `40001` on the spot and the application decides whether to retry, back off or skip; there is no queueing and no wake-up.
+- Conflicts are per table, so the lock granularity is the whole `events_lock` table: lock rows with different names still conflict with each other. For finer granularity use several lock tables, or split keys across tables.
+- Do not declare `PRIMARY KEY` on the lock table: the rules in sections 4 and 5 would then apply and the pattern would stop working.
+
+### 9.2 When You Need Idempotent Writes: `ON CONFLICT`
+
+`ON CONFLICT` on a primary-key table handles conflicts by primary key: `DO NOTHING` skips the conflicting row, `DO UPDATE` sets it to the `EXCLUDED` values:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, v BIGINT);
+INSERT INTO public.events VALUES (1, 10);
+INSERT INTO public.events VALUES (1, 99) ON CONFLICT (id) DO NOTHING;
+SELECT id, v FROM public.events ORDER BY id;
+INSERT INTO public.events VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;
+SELECT id, v FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | v
+----+----
+  1 | 10
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | v
+----+----
+  1 | 99
+(1 row)
+```
+
+- An ordinary write to a primary-key table overwrites by primary key; `ON CONFLICT DO NOTHING` skips the conflicting row (`Count` 0) and `DO UPDATE` rewrites it to the `EXCLUDED` value.
+- Under concurrent writes a primary-key table does no `40001` conflict check (sections 4 and 5); `ON CONFLICT` handles primary-key duplicates between the write and rows already in the table, not conflicts between concurrent sessions.
+- For the full `ON CONFLICT` behaviour and error branches see [Idempotent writes and MERGE INTO](/en/tutorial/upsert-and-merge/).
+
+### 9.3 When You Need Duplicate Primary Keys to Error: Strict Unique Mode
+
+An ordinary primary-key table overwrites duplicate keys without an error. When you need an error on conflict, turn on strict unique mode `hyleon_strict_unique`: a plain `INSERT` without `ON CONFLICT` returns `0A000`, while a write with `ON CONFLICT` runs as usual:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET hyleon_strict_unique = true;
+-- ERROR: 0A000
+INSERT INTO public.events VALUES (1, 123);
+INSERT INTO public.events VALUES (1, 123) ON CONFLICT (id) DO NOTHING;
+SELECT id, v FROM public.events ORDER BY id;
+SET hyleon_strict_unique = false;
+```
+
+```text
+SET
+SET
+ERROR:  0A000
+ Count
+-------
+     0
+(1 row)
+
+INSERT
+ id | v
+----+----
+  1 | 99
+(1 row)
+
+SET
+```
+
+- Strict unique mode changes only "error or overwrite on a primary-key conflict", not the concurrency decision: concurrent writes to a primary-key table still never return `40001`.
+- Strict unique mode is a session setting; the example turns it back to `false` at the end so no instance-level side effect remains. The full rules are in the [Constraints guide](/en/sql-language/guides/constraints/).
+
+## 10. Error Branches and SQLSTATE
+
+| Scenario | SQLSTATE | Notes |
+| --- | --- | --- |
+| `SELECT ... FOR UPDATE` / `FOR SHARE` / `FOR NO KEY UPDATE` / `FOR KEY SHARE` | `42601` | Syntax error; the statement does not execute and the session stays usable |
+| `LOCK TABLE ...` and its mode variants, `LOCK ... NOWAIT` | `42601` | Syntax error |
+| `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_xact_lock` | `42883` | Function does not exist |
+| Querying `pg_catalog.pg_locks` or `pg_catalog.pg_stat_activity` | `42P01` | View does not exist |
+| `pg_blocking_pids` | `42883` | Function does not exist |
+| A table without a primary key rewriting against a concurrent write | `40001` | The session continues; inside an explicit transaction later statements return `25P02`, so `ROLLBACK` first |
+| A primary-key table rewriting against concurrent DDL | `40001` | At `COMMIT`; the whole transaction rolls back |
+| A write without `ON CONFLICT` under strict unique mode | `0A000` | Unsupported write without a conflict strategy in this version |
+| `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` | `42601` | Savepoints are unsupported |
+
+- `40001` is handled by rolling back the whole transaction and retrying, see section 9 of [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/).
+- Error message texts may change between versions; branch on SQLSTATE.
+
+## 11. Limits and Notes
+
+- Concurrent DML, `TRUNCATE` and `OPTIMIZE` on a primary-key table do not take part in `40001` conflict decisions; when two sessions rewrite the same row, the first committed write stays and the later commit silently has no effect — no error and no notice. When you need "concurrent writes conflict and retry", do not declare a primary key on the table that needs that semantic.
+- Concurrent DDL and `CREATE INDEX` still conflict on a primary-key table, at `COMMIT`; the loser rolls back the whole transaction and retries.
+- There are no row locks, no `LOCK TABLE`, no advisory locks and no `pg_locks` / `pg_stat_activity`; `SELECT ... FOR UPDATE`-style statements are always `42601`, and `pg_advisory_lock`-style functions are always `42883`.
+- For a "try to take it or fail at once" mutual exclusion, use a table without a primary key as the lock table (section 9.1); it decides conflicts per table, has no wait queue and its granularity is the whole table.
+- Concurrent writes on a primary-key table merge by row and let the first commit win, which is the opposite of a "last write wins" intuition; when you need "last write wins", compare an explicit version or timestamp column and re-read the latest value before writing.
+- Bound retry loops and back off; repeated `40001` means several sessions are contending for the same table, so stagger writes at the application level or shorten transactions.
+- For the overwrite semantics of primary keys, strict unique mode and `ON CONFLICT`, see the [Constraints guide](/en/sql-language/guides/constraints/); for the full conflict rules see [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/).
+
+## 12. Related
+
+- [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/): conflict rules at a glance, snapshot visibility, rollback and retry after `40001`.
+- [Constraints guide](/en/sql-language/guides/constraints/): primary key overwrite, unique constraints, strict unique mode and `ON CONFLICT`.
+- [Constraints and uniqueness](/en/tutorial/constraints-and-uniqueness/): a quick-start drill on the four constraint kinds.
+- [Idempotent writes and MERGE INTO](/en/tutorial/upsert-and-merge/): measured usage of `ON CONFLICT` and `MERGE INTO`.
+- [Transactions and rollback](/en/tutorial/transactions/): explicit transaction boundaries and failed transactions.
+- [Multiple sessions and write visibility](/en/tutorial/concurrency-and-sessions/): the introductory multi-session drill.
+- [Data modification guide](/en/sql-language/guides/data-modification/): write behaviour of INSERT, UPDATE, DELETE, MERGE and TRUNCATE.
+- [SQL compatibility and differences](/en/appendixes/sql-compatibility/): behaviour that differs from PostgreSQL and how to rewrite it.

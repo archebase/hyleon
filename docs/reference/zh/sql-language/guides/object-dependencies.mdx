@@ -1,0 +1,780 @@
+---
+title: 对象依赖与删除顺序完整指南
+description: 视图、序列与 schema 子树之间的依赖关系怎么记录、引用已删对象的视图怎么表现、删表、删 schema、RESTORE 与 PURGE 的先后顺序，以及依赖核对语句与错误分支。
+sidebar:
+  order: 29
+---
+
+## 本章范围
+
+本页把「对象之间谁引用谁」这件事讲全：Hyleon 记录了哪些依赖、哪些关系只能靠查询核对、基表被 `DROP` 之后视图还能不能查、`RESTORE` / `PURGE` 之后视图与序列怎么变、删 schema 的子树边界在哪、跨 schema 的视图和视图链怎么沿着对象集合一起清理，以及每一步的实测错误分支。
+
+视图本身的创建、替换与定义查看见[视图完整指南](/sql-language/guides/views-and-view-definitions/)；schema 的限定名与对象归属见 [Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/) 与 [schema 生命周期与对象归属完整指南](/sql-language/guides/schema-lifecycle/)；`DROP`/`RESTORE`/`PURGE` 的通用语义见[存储与生命周期](/administration/storage-and-lifecycle/)；`pg_depend`、`pg_constraint`、`pg_views` 的列见[system catalog](/internals/system-catalogs/)。
+
+- 语句语法与参数：[CREATE VIEW](/sql-language/ddl/create-view/)、[ALTER TABLE](/sql-language/ddl/alter-table/)、[DROP TABLE](/sql-language/ddl/drop-table/)、[DROP SCHEMA](/sql-language/ddl/drop-schema/)、[RESTORE](/sql-language/ddl/restore/)、[PURGE](/sql-language/ddl/purge/)、[CREATE SEQUENCE](/sql-language/ddl/create-sequence/)、[DROP SEQUENCE](/sql-language/ddl/drop-sequence/)。
+- 数据维护与回收：[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+- SQLSTATE 含义与分类：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库执行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。`pg_views.definition` 等文本列与 `pg_class` 的行数随实例变化，正文只按列名与行数核对。每节的 SQL 块都从重建 `analytics` 库开始，因此任意一节都可以单独重跑。
+
+## 1. 依赖关系一览
+
+依赖描述的是「谁引用谁」：一个对象被另一个对象引用，删除被引用者之前就要先处理引用者，否则引用者会变成悬空引用。先把各类关系与 Hyleon 的记录方式列清楚，再逐节实测：
+
+| 关系 | 例子 | Hyleon 记录在哪 | 删除时表现 |
+| --- | --- | --- | --- |
+| 视图引用基表 | `CREATE VIEW public.events_view AS SELECT ... FROM public.events` | 视图定义文本（`pg_views.definition`） | 删基表后视图查询报 `42P01`，视图定义仍在 |
+| 视图引用视图 | `CREATE VIEW ... AS SELECT ... FROM v1` | 视图定义文本 | 与基表相同，沿视图链逐层失败 |
+| 索引引用表 | `CREATE INDEX events_idx ON public.events ...` | `pg_indexes` 的 `indexdef` | 索引随表走，`DROP TABLE` 后索引行消失 |
+| 序列 | `CREATE SEQUENCE` 不绑定表 | `pg_sequences`、`information_schema.sequences` | 不随表删除，显式 `DROP SEQUENCE` |
+| 外键 | `REFERENCES` | `information_schema.table_constraints` | 不校验，不影响删除顺序 |
+| schema 与对象 | 表、视图都属于 schema | `pg_relations` 的 `schema_name` 与 `state` | `DROP SCHEMA` 把子树里的表标记为 `dropped` |
+
+- 视图、索引、序列都「依赖」它们引用的表或 schema 存在，但 Hyleon 不维护可以阻止删除的依赖边：`DROP TABLE` 不会因为还有视图引用它就失败，`DROP VIEW` 也不会级联删除视图。
+- `pg_catalog.pg_depend` 在本实例上对表和视图返回 0 行，不能拿它当依赖图来源；判断依赖要按本页的查询方式核对。
+- 约束也不阻断删除：`pg_constraint` 的行提供主键与非空信息，但删除表不受约束影响。
+
+先建一张带主键的表和它的视图，看依赖查询在有引用关系时的输出：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4), (3, 'login', 0.7);
+CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT count(*) AS depend_rows FROM pg_catalog.pg_depend;
+SELECT conname, contype FROM pg_catalog.pg_constraint WHERE conname = 'PRIMARY KEY(id)';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE VIEW
+  viewname   |                              definition
+-------------+-----------------------------------------------------------------------
+ events_view | CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+(1 row)
+
+ depend_rows
+-------------
+           0
+(1 row)
+
+     conname     | contype
+-----------------+---------
+ PRIMARY KEY(id) | p
+(1 row)
+
+NOTICE:  01000
+```
+
+- `pg_views.definition` 保留完整定义文本，视图名、基表名与列引用都在里面；但定义文本是 SQL 文本，Hyleon 不把这段文本里的引用登记成可查询的依赖行。
+- `pg_depend` 对这张表与视图返回 0 行；`pg_constraint` 的 `PRIMARY KEY(id)` 行属于表结构，不是跨对象依赖。
+- 建主键表时服务端会发一条 `NOTICE:  01000`（约束声明提示），按实测照录在输出块里。
+
+## 2. 基表被删之后
+
+`DROP TABLE` 只改表的状态，视图不跟着变。直接在视图上查询会报 `42P01`；`RESTORE TABLE` 把表恢复成 live 之后，同一个视图又可以查询，数据也回来了：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4), (3, 'login', 0.7);
+CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+DROP TABLE public.events;
+-- ERROR: 42P01
+SELECT * FROM public.events_view;
+SELECT viewname FROM pg_catalog.pg_views WHERE viewname = 'events_view' ORDER BY viewname;
+RESTORE TABLE public.events;
+SELECT id, kind FROM public.events_view ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE VIEW
+DROP TABLE
+  viewname
+-------------
+ events_view
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+  3 | login
+(3 rows)
+
+ERROR:  42P01
+```
+
+- 基表 `dropped` 之后视图查询报 `42P01`（表不存在）；视图定义仍留在 `pg_views`，没有随基表一起删除。
+- `RESTORE TABLE` 之后视图重新可读，返回的行与删表前一致：视图不缓存数据，每次查询都重新解析基表。
+- 视图按名字引用基表，不缓存表结构；重建同名表后视图不需要重新创建，查询会自动落到新表上。
+
+## 3. 序列与表的边界
+
+序列是独立命名对象，不绑定表，也不依赖表的存在：删表不影响序列，删序列也不影响表。序列的独立生命周期与 `nextval` 的推进见[序列完整指南](/sql-language/guides/sequences/)；这里只核对它与表的删除顺序无关：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE SEQUENCE app.order_seq START WITH 1 INCREMENT BY 1;
+CREATE TABLE public.orders (id BIGINT, label VARCHAR);
+SELECT nextval('app.order_seq');
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE schemaname = 'app' ORDER BY sequencename;
+DROP TABLE public.orders;
+SELECT nextval('app.order_seq');
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE schemaname = 'app' ORDER BY sequencename;
+DROP SEQUENCE app.order_seq;
+-- ERROR: 42P01
+SELECT nextval('app.order_seq');
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE SEQUENCE
+CREATE TABLE
+ nextval('app.order_seq')
+--------------------------
+                        1
+(1 row)
+
+ sequencename | last_value
+--------------+------------
+ order_seq    |          1
+(1 row)
+
+DROP TABLE
+ nextval('app.order_seq')
+--------------------------
+                        2
+(1 row)
+
+ sequencename | last_value
+--------------+------------
+ order_seq    |          2
+(1 row)
+
+DROP SEQUENCE
+ERROR:  42P01
+```
+
+- `DROP TABLE public.orders` 之后序列照常取号，`last_value` 从 1 推进到 2：序列不因为表不在而失效。
+- `DROP SEQUENCE` 之后 `nextval` 报 `42P01`：序列已经不存在，`nextval` 无法解析名字；序列行也从 `pg_sequences` 消失。
+- 表结构与序列之间唯一的「联系」是应用里的命名习惯；脚本里清理表时不要把序列一起删，除非确认没有别的表或作业在用。
+
+## 4. 删除 schema 的子树边界
+
+`DROP SCHEMA` 把 schema 与它下面的表一起标成 `dropped`，但视图不在这棵子树里：视图定义还留在 `pg_views`，查它照旧返回删表前的数据。用 `pg_relations` 看状态、用 `pg_namespace` 看 schema 行，就能看清子树边界在哪：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'first'), (2, 'second');
+CREATE VIEW app.items_v AS SELECT id, label FROM app.items;
+DROP VIEW app.items_v;
+DROP SCHEMA app;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY schema_name, object_name;
+SELECT nspname, state FROM pg_catalog.pg_namespace WHERE nscatalog = 'analytics' ORDER BY nspname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+DROP VIEW
+DROP SCHEMA
+ object_type | schema_name | object_name |  state
+-------------+-------------+-------------+---------
+ schema      | app         | app         | dropped
+ table       | app         | items       | dropped
+ schema      | public      | public      | live
+ database    |             | analytics   | live
+(4 rows)
+
+ nspname | state
+---------+-------
+ public  | live
+(1 row)
+```
+
+- `DROP SCHEMA app` 之后 `pg_relations` 里 `app` 与 `app.items` 都是 `dropped`，`public` 与 `analytics` 保持 `live`：schema 子树里的表随 schema 一起标成 `dropped`。
+- 视图不在 `pg_relations` 里，schema 子树的状态表看不到它；schema 里有 live 视图时 `DROP SCHEMA` 仍直接成功，视图随子树从 `pg_views` 里消失，不需要先 `DROP VIEW`。
+- `pg_namespace` 里 `app` 的 `state` 也是 `dropped`；要恢复子树用 `RESTORE SCHEMA`，要彻底清理用 `DROP SCHEMA` 后 `PURGE SCHEMA`。
+
+## 5. RESTORE 与 PURGE 之后
+
+`RESTORE SCHEMA` 把子树恢复成 live；`PURGE` 之后表与数据集被物理清理，视图不随 `DROP SCHEMA` 与 `RESTORE SCHEMA` 保留，要恢复视图只能在表恢复后重新 `CREATE VIEW`。示例先 `DROP VIEW` 清掉视图，再看恢复与清理：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'first'), (2, 'second');
+CREATE VIEW app.items_v AS SELECT id, label FROM app.items;
+DROP VIEW app.items_v;
+DROP SCHEMA app;
+RESTORE SCHEMA app;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY schema_name, object_name;
+SELECT id, label FROM app.items ORDER BY id;
+DROP SCHEMA app;
+PURGE SCHEMA app;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY schema_name, object_name;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'app' ORDER BY viewname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+DROP VIEW
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | app         | app         | live
+ table       | app         | items       | live
+ schema      | public      | public      | live
+ database    |             | analytics   | live
+(4 rows)
+
+ id | label
+----+--------
+  1 | first
+  2 | second
+(2 rows)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | public      | public      | live
+ database    |             | analytics   | live
+(2 rows)
+
+ viewname
+----------
+(0 rows)
+```
+
+- `RESTORE SCHEMA` 之后 `app` 与 `app.items` 回到 `live`，表里原来的两行还在：`RESTORE` 恢复的是 catalog 子树与数据集，不恢复视图。
+- `PURGE SCHEMA` 之后 `pg_relations` 里只剩 `public` 与 `analytics`；`pg_views` 里 `items_v` 已随 `DROP VIEW` 清掉，不再有残留。
+- 视图不跟着 `RESTORE` 回来；要恢复视图只能在表恢复后重新 `CREATE VIEW`。`DROP SCHEMA` 本身会带走视图，不必先 `DROP VIEW`；视图依赖基表，只删表不删视图时表被 `DROP` 后查视图报 `42P01`。
+
+## 6. 跨 schema 的视图
+
+视图可以引用另一个 schema 的表。下面 `app.items` 同时被 `app.event_ids` 与跨 schema 的 `public.items_v` 引用；对象类型核对用 `information_schema.tables` 与 `pg_views`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+CREATE TABLE app.items (id BIGINT, event_id BIGINT);
+INSERT INTO app.items VALUES (1, 11), (2, 22);
+CREATE VIEW app.event_ids AS SELECT id FROM app.items;
+CREATE VIEW public.items_v AS SELECT id FROM app.items;
+SELECT schemaname, viewname FROM pg_catalog.pg_views WHERE viewname IN ('items_v', 'event_ids') ORDER BY schemaname, viewname;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public' AND viewname = 'items_v';
+SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema IN ('app', 'public') AND table_name IN ('items', 'items_v') ORDER BY table_schema, table_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+CREATE VIEW
+ schemaname | viewname
+------------+-----------
+ app        | event_ids
+ public     | items_v
+(2 rows)
+
+ viewname |                       definition
+----------+---------------------------------------------------------
+ items_v  | CREATE VIEW public.items_v AS SELECT id FROM app.items;
+(1 row)
+
+ table_schema | table_name | table_type
+--------------+------------+------------
+ app          | items      | BASE TABLE
+ public       | items_v    | VIEW
+(2 rows)
+```
+
+- `pg_views` 按 `schemaname` 列出视图所在 schema；`public.items_v` 的定义文本里保留 `app.items` 的跨 schema 引用。
+- `information_schema.tables` 把 `app.items` 与 `public.items_v` 区分成 `BASE TABLE` 与 `VIEW`，是核对「这个名字到底是表还是视图」的入口；`pg_relations` 只列表与 schema，看不到视图。
+- 跨 schema 引用不改变生命周期：删 `app.items` 后两个视图都报 `42P01`，与在同一 schema 里一样。
+
+## 7. 视图链与同名视图
+
+视图可以建在另一个视图上；删掉中间视图后，下游视图解析不到基表。不同 schema 允许同名视图，按限定名分别访问，`pg_views` 用 `schemaname` 区分：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, event_id BIGINT);
+INSERT INTO app.items VALUES (1, 11), (2, 22);
+CREATE VIEW app.event_ids AS SELECT id FROM app.items;
+CREATE VIEW public.items_v AS SELECT id FROM app.items;
+CREATE VIEW public.items_v_over AS SELECT id FROM public.items_v;
+SELECT schemaname, viewname FROM pg_catalog.pg_views WHERE viewname IN ('items_v', 'items_v_over') ORDER BY schemaname, viewname;
+SELECT * FROM public.items_v_over ORDER BY id;
+DROP VIEW public.items_v;
+-- ERROR: 42P01
+SELECT * FROM public.items_v_over;
+-- ERROR: 42P01
+SELECT * FROM public.items_v;
+DROP VIEW public.items_v_over;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+ schemaname |   viewname
+------------+--------------
+ public     | items_v
+ public     | items_v_over
+(2 rows)
+
+ id
+----
+  1
+  2
+(2 rows)
+
+DROP VIEW
+DROP VIEW
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- `public.items_v_over` 引用 `public.items_v`，后者又引用 `app.items`；`DROP VIEW public.items_v` 之后下游视图报 `42P01`，因为中间那一层已经不在了。
+- 视图定义只记直接引用，不追认间接引用；清理前先按 `definition` 文本或逐层查询确认下游视图。
+- 删除视图链要从下游往上游删：先删 `items_v_over`，再删 `items_v`，最后才轮到基表。
+
+## 8. 依赖核对语句
+
+清理前用下面这几条查询核对引用关系；结果都按名字排序，便于与输出块对照：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'first'), (2, 'second');
+CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+CREATE VIEW app.event_ids AS SELECT id FROM public.events;
+SELECT viewname, definition FROM pg_catalog.pg_views WHERE schemaname IN ('app', 'public') ORDER BY schemaname, viewname;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY schema_name, object_name;
+SELECT count(*) AS depend_rows FROM pg_catalog.pg_depend;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+CREATE VIEW
+  viewname   |                              definition
+-------------+-----------------------------------------------------------------------
+ event_ids   | CREATE VIEW app.event_ids AS SELECT id FROM public.events;
+ events_view | CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+(2 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | app         | app         | live
+ table       | app         | items       | live
+ table       | public      | events      | live
+ schema      | public      | public      | live
+ database    |             | analytics   | live
+(5 rows)
+
+ depend_rows
+-------------
+           0
+(1 row)
+```
+
+- `pg_views.definition` 是核对引用的主要依据：按 `definition` 里出现的 `schema.table` 找到引用者；这里 `app.event_ids` 引用 `public.events`。
+- `pg_relations` 列出表、schema 与 database 行的状态；视图不在里面，别用它的行数判断「没有对象在引用这张表」。
+- `pg_depend` 在此实例上不返回依赖行，脚本不要依赖它的行数做判断。
+
+## 9. 错误分支实测
+
+依赖关系相关的错误集中在三类：对已删对象查询、删错对象类型、在不存在或已删的 schema 上操作。下面先建好对象，再依次触发错误；错误行由 `\set VERBOSITY sqlstate` 收成 `ERROR:  <SQLSTATE>`，SQL 块上方的 `-- ERROR:` 注释标出预期失败的语句：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+CREATE VIEW public.events_view AS SELECT id, kind FROM public.events;
+DROP TABLE public.events;
+-- ERROR: 42P01
+SELECT * FROM public.events_view;
+-- ERROR: 42P01
+DROP TABLE public.events_view;
+-- ERROR: 0A000
+DROP SCHEMA app CASCADE;
+-- ERROR: 3F000
+DROP SCHEMA app_nosuch;
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE VIEW
+DROP TABLE
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  0A000
+ERROR:  3F000
+ERROR:  42P01
+```
+
+| 场景 | 写法 | SQLSTATE | 说明与处理 |
+| --- | --- | --- | --- |
+| 基表被删后查视图 | `SELECT * FROM public.events_view;` | `42P01` | 先 `RESTORE TABLE` 再查，或重建基表 |
+| 用 `DROP TABLE` 删视图 | `DROP TABLE public.events_view;` | `42P01` | 视图只能用 `DROP VIEW` 删 |
+| 删 schema 时带 `CASCADE` | `DROP SCHEMA app CASCADE;` | `0A000` | 不支持；`DROP SCHEMA` 本身带走子树 |
+| 对不存在的 schema 执行 `DROP` | `DROP SCHEMA app_nosuch;` | `3F000` | 先查 `pg_namespace`，或用 `IF EXISTS` |
+| 查不存在的表 | `SELECT * FROM public.no_such_table;` | `42P01` | 先查 `pg_relations` 的 `state` |
+| 基表被 `PURGE` 后再查视图 | `SELECT * FROM app.items_v;`（清理后） | `58030` | 数据集已删；重建同名表会读到空表，先 `DROP VIEW` |
+| 在已删 schema 上再删 | `DROP SCHEMA app;`（`dropped` 状态） | `3F000` | 按 schema 不存在处理；先 `RESTORE SCHEMA` 或 `PURGE SCHEMA` |
+
+- `DROP TABLE` 用来删视图时报的是 `42P01`，不是 `42809`；错误码不会告诉你「对象是视图」，要靠 `information_schema.tables` 或 `pg_views` 判断。
+- `DROP SCHEMA` 不带 `CASCADE`；要删子树直接写 `DROP SCHEMA <schema>`，它对包含视图的 live schema 直接成功，视图随子树一起消失。
+- 被 `PURGE` 掉的基表对应的视图不是「不存在」，而是「存在但解析失败」，SQLSTATE 变成 `58030`；清理脚本要按名字 `DROP VIEW` 收尾。
+
+## 10. 清理顺序
+
+把依赖关系落到脚本上，顺序可以固定成「先视图、再表、最后 schema」；每一步都能用 `pg_relations` 与 `pg_views` 核对：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+CREATE TABLE app.items (id BIGINT, event_id BIGINT);
+INSERT INTO app.items VALUES (1, 11), (2, 22);
+CREATE VIEW app.event_ids AS SELECT id FROM app.items;
+CREATE VIEW public.items_v AS SELECT id FROM app.items;
+CREATE VIEW public.items_v_over AS SELECT id FROM public.items_v;
+DROP VIEW public.items_v_over;
+DROP VIEW public.items_v;
+DROP VIEW app.event_ids;
+DROP SCHEMA app;
+PURGE SCHEMA app;
+DROP TABLE public.events;
+PURGE TABLE public.events;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname IN ('app', 'public') ORDER BY schemaname, viewname;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY schema_name, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+CREATE VIEW
+CREATE VIEW
+DROP VIEW
+DROP VIEW
+DROP VIEW
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ viewname
+----------
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ schema      | public      | public      | live
+ database    |             | analytics   | live
+(2 rows)
+```
+
+- 先 `DROP VIEW` 清掉所有引用者，再删表与 schema；`pg_views` 为空说明没有视图残留，`pg_relations` 只剩 `public` 与 `analytics` 说明子树已清干净。
+- `DROP ... IF EXISTS` 让清理脚本可以重复执行；`PURGE` 只能对 dropped 对象执行，放在 `DROP` 之后。
+- 如果只是暂时不需要基表，跳过 `PURGE` 保留 `RESTORE` 的可能；一旦确认不用再恢复，再按上面的顺序物理清理。
+
+## 11. 检查清单与相关
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 删表前 | 在 `pg_views.definition` 里搜一遍表名，确认没有视图引用它 |
+| 删 schema 前 | `DROP SCHEMA` 带走整棵子树与视图；要保留视图定义就先另存 `pg_views.definition` 再重建 |
+| 恢复边界 | 需要恢复就只 `DROP` 不 `PURGE`；`PURGE` 后按名字 `DROP VIEW` 收尾 |
+| 视图链 | 从下游往上游删视图，最后删基表 |
+| 序列 | 序列不随表删除；确认没有作业在取号后再单独 `DROP SEQUENCE` |
+| 依赖查询 | 用 `pg_views.definition` 与 `pg_relations` 核对；不要依赖 `pg_depend` 的行数 |
+
+- [视图完整指南](/sql-language/guides/views-and-view-definitions/)：视图的创建、替换、注册与定义查看。
+- [Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)：限定名解析、schema 内对象与 catalog 形态。
+- [schema 生命周期与对象归属完整指南](/sql-language/guides/schema-lifecycle/)：schema 的创建、删除、恢复与跨 schema 搬家。
+- [序列完整指南](/sql-language/guides/sequences/)：序列选项、取号函数与事务边界。
+- [存储与生命周期](/administration/storage-and-lifecycle/)：`DROP`、`RESTORE`、`PURGE` 与空间回收。
+- [system catalog](/internals/system-catalogs/)：`pg_views`、`pg_relations`、`pg_depend` 的列与含义。
+- [错误码](/appendixes/errors/)：SQLSTATE 分类与客户端处理。

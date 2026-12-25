@@ -1,0 +1,650 @@
+---
+title: 深度、立体与感知几何函数
+description: 深度图编解码、视差转换与立体校正，关键点与时间戳对齐，相机重投影、几何对象与坐标参考，含实测输出、参数签名与错误分支。
+sidebar:
+  order: 15
+---
+
+## 本页范围
+
+本页按任务讲深度、立体与感知几何函数：深度图编解码与视差换算、立体校正、关键点与时间戳对齐、相机重投影、几何对象与坐标参考，以及反投影到三维点的组合。完整签名与逐函数示例见[深度立体函数](/sql-language/functions-and-operators/depth-stereo/)、[感知几何函数](/sql-language/functions-and-operators/perception-geometry/)、[图像视频函数](/sql-language/functions-and-operators/image-video/)；AI 求值函数单独见 [AI 求值函数](/sql-language/function-guides/ai-functions/)。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误输出用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。同一块里多条语句按执行顺序连续记录。
+
+## 1. 数据形态
+
+| 形态 | 说明 |
+| --- | --- |
+| 深度图 | `STRUCT(width, height, step, encoding, is_bigendian, data)`，16 位无符号深度（`mono16`） |
+| 视差图 | 同一结构里的 `mono16` 像素，值为像素视差；与焦距、基线换算成毫米深度 |
+| 立体图像对 | 左右两张编码图像加两份相机标定（`pinhole`、`radtan`、`fisheye`、`equidistant`） |
+| 相机标定 | `STRUCT(width, height, distortion_model, k, r, p, d)`，`k` 为 3×3、`r` 为 3×3、`p` 为 3×4、`d` 为畸变系数 |
+| 位姿 | `STRUCT(t_ns TIMESTAMP_NS, position DOUBLE[3], orientation DOUBLE[4])`，四元数顺序 `x, y, z, w` |
+| 关键点 | `DOUBLE[]`，每帧 21 个手部关键点 × 3 坐标 = 63 个值；或二维关键点 `DOUBLE[]` 与三维点配对 |
+| 时间戳 | `BIGINT` 纳秒（`stamp_*`）或 `TIMESTAMP_NS`（关键点、位姿） |
+| 几何对象 | `GEOMETRY`，由 WKT、WKB 或 GeoJSON 构造，可带坐标参考（CRS） |
+
+- 深度图必须是 `mono16` 且 `data` 长度为 `width × height × 2`；其他编码直接报 `22P02`。
+- 时间戳一律纳秒：`stamp_pair_delta`、`stamp_spread` 的毫秒输出由纳秒差值除以 `10^6` 得到；传入秒或微秒会得到放大的毫秒值。
+- 相机标定的 `k` 按行主序 9 个值；`p` 是 3×4 的 12 个值，右目投影矩阵的平移分量给出基线。
+
+## 2. 深度图函数
+
+`depth_compress_png`、`depth_compress_rvl`、`depth_compress_ffv1` 把 16 位深度图压成字节串；`depth_decompress_png`、`depth_decompress_rvl`、`depth_decompress_ffv1` 解回同结构的深度图。先看一个深度图结构长什么样：
+
+```sql
+USE analytics;
+SELECT {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x00\x00\x01\x00\x02\x00\x03\x00'::BLOB} AS depth_image;
+```
+
+```text
+SET
+                                                             depth_image
+-------------------------------------------------------------------------------------------------------------------------------------
+ {'width': 4, 'height': 1, 'step': 8, 'encoding': mono16, 'is_bigendian': false, 'data': '\\x00\\x00\\x01\\x00\\x02\\x00\\x03\\x00'}
+(1 row)
+```
+
+三种编码对同一张 4×1 深度图的字节长度不同，往返解码后与原结构相等：
+
+```sql
+USE analytics;
+WITH img AS (
+  SELECT {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x64\x00\xC8\x00\xF4\x01\x2C\x01'::BLOB} AS d
+)
+SELECT octet_length(depth_compress_png(d)) AS png_bytes,
+       octet_length(depth_compress_rvl(d)) AS rvl_bytes,
+       octet_length(depth_compress_ffv1(d)) AS ffv1_bytes
+FROM img;
+```
+
+```text
+SET
+ png_bytes | rvl_bytes | ffv1_bytes
+-----------+-----------+------------
+        95 |        16 |        250
+(1 row)
+```
+
+```sql
+USE analytics;
+WITH img AS (
+  SELECT {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x64\x00\xC8\x00\xF4\x01\x2C\x01'::BLOB} AS d
+)
+SELECT depth_decompress_png(depth_compress_png(d)) = d AS png_roundtrip,
+       depth_decompress_rvl(depth_compress_rvl(d)) = d AS rvl_roundtrip,
+       depth_decompress_ffv1(depth_compress_ffv1(d)) = d AS ffv1_roundtrip
+FROM img;
+```
+
+```text
+SET
+ png_roundtrip | rvl_roundtrip | ffv1_roundtrip
+---------------+---------------+----------------
+ t             | t             | t
+(1 row)
+```
+
+- 编码与解码函数必须成对：PNG 的字节只能用 `depth_decompress_png` 解，FFV1 对 FFV1，RVL 对 RVL。
+- 往返校验用 `depth_decompress_*(depth_compress_*(img)) = img`：结构比较包含 `width`、`height`、`step`、`encoding`、`is_bigendian` 与 `data` 全部字段。
+- 用错解码函数会报错（`22P02`）：`depth_decompress_rvl` 解 PNG 字节不会得到深度值。
+
+### 视差转深度
+
+`depth_from_disparity(image, focal, baseline)` 用 `深度 = 焦距 × 基线 / 视差` 把 16 位视差图换算为毫米深度图。结果仍是同样的深度图结构，维度和编码保持不变：
+
+```sql
+USE analytics;
+WITH img AS (
+  SELECT {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x64\x00\xC8\x00\xF4\x01\x2C\x01'::BLOB} AS d
+)
+SELECT (depth_from_disparity(d, 500.0, 0.12)).width AS width,
+       (depth_from_disparity(d, 500.0, 0.12)).height AS height,
+       (depth_from_disparity(d, 500.0, 0.12)).encoding AS encoding
+FROM img;
+```
+
+```text
+SET
+ width | height | encoding
+-------+--------+----------
+     4 |      1 | mono16
+(1 row)
+```
+
+- 输出固定是毫米深度：`深度 = round(焦距 × 基线 / 视差 × 1000)`，焦距按像素、基线按米；超过 65535 的值截到 65535。
+- 视差为 0 的像素保留 0；焦距与基线都必须为正，否则报 `22P02`。
+- 调用前先用 `depth_valid_stats` 确认视差像素的分布，避免把整张零视差图当成有效深度。
+
+### 深度有效统计
+
+`depth_valid_stats(image, min_mm, max_mm)` 统计落在 `[min_mm, max_mm]` 范围内的像素比例、零值比例与边缘密度（相邻像素差超过量程 5% 的计数除以有效像素数）：
+
+```sql
+USE analytics;
+SELECT depth_valid_stats(
+  {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x64\x00\x00\x00\xC8\x00\x00\x00'::BLOB},
+  0, 1000
+) AS stats;
+```
+
+```text
+SET
+                            stats
+--------------------------------------------------------------
+ {'valid_ratio': 0.5, 'zero_ratio': 0.5, 'edge_density': 1.0}
+(1 row)
+```
+
+把范围收窄到只覆盖一部分像素，`valid_ratio` 下降而 `zero_ratio` 不变：
+
+```sql
+USE analytics;
+SELECT depth_valid_stats(
+  {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x00\x00\x0A\x00\x14\x00\x1E\x00'::BLOB},
+  0, 30
+) AS stats;
+```
+
+```text
+SET
+                             stats
+----------------------------------------------------------------
+ {'valid_ratio': 0.75, 'zero_ratio': 0.25, 'edge_density': 1.0}
+(1 row)
+```
+
+- 三个比值都在 `[0, 1]`：`valid_ratio` 是范围内非零像素占比，`zero_ratio` 是零像素占比，`edge_density` 是有效像素里的边缘占比。
+- `min_mm` 必须满足 `0 <= min_mm < max_mm`，否则返回 `22P02`。
+- 量程 `max_mm - min_mm` 的 5% 是边缘判定的固定阈值，量程越大阈值越宽、边缘越少。
+
+## 3. 立体校正
+
+`stereo_rectify(left_image, right_image, left_camera, right_camera, distortion_model)` 用左右相机标定把立体图像对校正为行对齐，返回左右校正后的图像。输入图像按标定的 `width × height` 一致，`distortion_model` 取 `pinhole`、`radtan`、`fisheye` 或 `equidistant`，并且要与标定里的 `distortion_model` 一致：
+
+```sql
+USE analytics;
+WITH pair AS (
+  SELECT
+    {'width': 2, 'height': 2, 'step': 2, 'encoding': 'gray8', 'is_bigendian': false,
+     'data': '\x00\x40\x80\xFF'::BLOB} AS img,
+    {'width': 2, 'height': 2, 'distortion_model': 'pinhole',
+     'k': [2.0, 0.0, 1.0, 0.0, 2.0, 1.0, 0.0, 0.0, 1.0],
+     'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+     'p': [2.0, 0.0, 1.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+     'd': [0.0, 0.0, 0.0, 0.0, 0.0]} AS cam_left,
+    {'width': 2, 'height': 2, 'distortion_model': 'pinhole',
+     'k': [2.0, 0.0, 1.0, 0.0, 2.0, 1.0, 0.0, 0.0, 1.0],
+     'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+     'p': [2.0, 0.0, 1.0, -0.5, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+     'd': [0.0, 0.0, 0.0, 0.0, 0.0]} AS cam_right
+)
+SELECT (stereo_rectify(img, img, cam_left, cam_right, 'pinhole')).left_rect.width AS left_width,
+       (stereo_rectify(img, img, cam_left, cam_right, 'pinhole')).right_rect.height AS right_height,
+       octet_length((stereo_rectify(img, img, cam_left, cam_right, 'pinhole')).left_rect.data) AS left_bytes
+FROM pair;
+```
+
+```text
+SET
+ left_width | right_height | left_bytes
+------------+--------------+------------
+          2 |            2 |          4
+(1 row)
+```
+
+- 返回 `STRUCT(left_rect, right_rect)`，两个字段的结构与输入图像相同，编码是 `gray8`。
+- 基线必须为正：右目投影矩阵 `p` 的平移分量让相对位姿的基线为正，否则报 `22P02`。
+- 只接受紧凑像素平面（如 `gray8`、`mono16`）且能被缩成灰度平面的编码；JPEG/PNG 编码要先解成平面，`rgb8` 不能缩成灰度平面。
+- 畸变模型只接受 `pinhole`、`radtan`、`fisheye`、`equidistant`；`plumb_bob` 这类名字报 `22P02`。
+- 校正映射按图像尺寸缓存；批量处理同一尺寸、同一标定的图像时复用映射，尺寸变化会重建。
+
+## 4. 时间戳对齐
+
+三个时间函数都用 `BIGINT` 纳秒输入，输出里的毫秒字段是把纳秒差换算成毫秒的结果。
+
+### 左右目时差
+
+`stamp_pair_delta(left_ns, right_ns)` 是按行聚合函数：对每行取 `|right_ns - left_ns|`，返回 `rows`、`p50_ms`、`p95_ms`、`max_ms` 与超时最严重的 `worst_frame_index`：
+
+```sql
+USE analytics;
+SELECT stamp_pair_delta(l, r) AS delta
+FROM (
+  SELECT (i * 10000000)::BIGINT AS l,
+         (i * 10000000 + 2000000)::BIGINT AS r
+  FROM range(5) t(i)
+);
+```
+
+```text
+SET
+                                      delta
+----------------------------------------------------------------------------------
+ {'rows': 5, 'p50_ms': 2.0, 'p95_ms': 2.0, 'max_ms': 2.0, 'worst_frame_index': 0}
+(1 row)
+```
+
+同一组帧里只有第 4 帧（`i = 3`）有 5 毫秒偏差，最大时差和 `worst_frame_index` 都落在那帧：
+
+```sql
+USE analytics;
+SELECT stamp_pair_delta(l, r) AS delta
+FROM (
+  SELECT (i * 10000000)::BIGINT AS l,
+         (i * 10000000 + CASE WHEN i = 3 THEN 5000000 ELSE 1000000 END)::BIGINT AS r
+  FROM range(4) t(i)
+);
+```
+
+```text
+SET
+                                             delta
+------------------------------------------------------------------------------------------------
+ {'rows': 4, 'p50_ms': 1.0, 'p95_ms': 4.399999999999999, 'max_ms': 5.0, 'worst_frame_index': 3}
+(1 row)
+```
+
+- 输入是 `BIGINT` 纳秒，输出字段以 `_ms` 结尾，等于纳秒差除以 `10^6`。
+- 分位数按排序后的样本插值得到，对同一组输入是确定值；`worst_frame_index` 是时差最大那行的行号（从 0 开始）。
+- NULL 时间戳的行被跳过；全部行都 NULL 时整个聚合返回 NULL。
+
+### 三路时间戳离散度
+
+`stamp_spread(video_ns, depth_ns, pose_ns, threshold_ms)` 按行取三路时间戳的最大差，返回参与统计的 `rows`、最大差超过阈值的 `exceeded` 行数、`max_spread_ms` 与 `p95_spread_ms`：
+
+```sql
+USE analytics;
+SELECT stamp_spread(v, d, p, 5.0) AS spread
+FROM (
+  SELECT (i * 10000000)::BIGINT AS v,
+         (i * 10000000 + 1000000)::BIGINT AS d,
+         (i * 10000000 + CASE WHEN i = 3 THEN 5000000 ELSE 3000000 END)::BIGINT AS p
+  FROM range(4) t(i)
+);
+```
+
+```text
+SET
+                                        spread
+--------------------------------------------------------------------------------------
+ {'rows': 4, 'exceeded': 0, 'max_spread_ms': 5.0, 'p95_spread_ms': 4.699999999999999}
+(1 row)
+```
+
+- `threshold_ms` 是超限判断的阈值，单位毫秒；`exceeded` 统计 `max_spread_ms` 超过它的行数。
+- 第 4 帧的位姿与视频差 5 毫秒，`max_spread_ms` 反映这一差；示例阈值 5.0，`exceeded` 为 0（恰好等于阈值不算超限）。
+
+### 时间戳配对
+
+`stamp_sync(left_ns_list, right_ns_list, tolerance)` 把两组升序时间戳按容差配对，返回 `STRUCT(l_idx, r_idx)[]`；省略容差时按 0（只配完全相等的时间戳）：
+
+```sql
+USE analytics;
+SELECT stamp_sync([0, 10, 20, 30]::BIGINT[], [1, 11, 25]::BIGINT[], 5) AS pairs;
+```
+
+```text
+SET
+                                       pairs
+------------------------------------------------------------------------------------
+ {"{'l_idx': 0, 'r_idx': 0}","{'l_idx': 1, 'r_idx': 1}","{'l_idx': 2, 'r_idx': 2}"}
+(1 row)
+```
+
+返回的列表可以用 `unnest` 展开成行，看每对的下标：
+
+```sql
+USE analytics;
+SELECT unnest(stamp_sync([0, 10, 20, 30]::BIGINT[], [11, 12, 30]::BIGINT[], 5)) AS pairs;
+```
+
+```text
+SET
+          pairs
+--------------------------
+ {'l_idx': 1, 'r_idx': 0}
+ {'l_idx': 3, 'r_idx': 2}
+(2 rows)
+```
+
+- 两组输入必须升序；配对按顺序双指针推进：当前一对在容差内就成对，否则丢弃较早的那个时间戳继续。
+- 下标从 0 开始；返回的是配对下标而不是时间戳，需要时间值时用下标回查原数组。
+- 省略容差时按 0 处理（只配完全相等的时间戳）；容差不能为负。
+- 容差内没有配对的行跳过；结果为空列表时返回 `[]`。
+
+## 5. 手部关键点平滑度
+
+`hand_keypoints_smoothness(timestamp_ns, keypoints, valid)` 是按组聚合函数：每帧传 21 个关键点 × 3 坐标共 63 个 `DOUBLE`，`valid` 为假或 NULL 的帧跳过。返回按帧的 `STRUCT` 列表，每行包含 `frame_index`、残差、速度、加速度、抖动比例与异常比例等字段。下面四帧按 30 fps 间隔（33.3 毫秒）逐帧平移，`r[2]` 是第 1 帧（下标从 0 起）的指标：
+
+```sql
+USE analytics;
+SELECT r[1].frame_index AS first_frame,
+       len(r) AS frames,
+       r[2].max_speed AS frame1_max_speed,
+       r[2].max_step AS frame1_max_step
+FROM (
+  SELECT hand_keypoints_smoothness(t, k, v) AS r
+  FROM (
+    VALUES
+      (TIMESTAMP_NS '1970-01-01 00:00:00',           [i * 1.0 for i in range(63)], TRUE),
+      (TIMESTAMP_NS '1970-01-01 00:00:00.033333333', [i * 1.0 + 0.1 for i in range(63)], TRUE),
+      (TIMESTAMP_NS '1970-01-01 00:00:00.066666666', [i * 1.0 + 0.2 for i in range(63)], TRUE),
+      (TIMESTAMP_NS '1970-01-01 00:00:00.1',         [i * 1.0 + 0.3 for i in range(63)], TRUE)
+  ) frames(t, k, v)
+);
+```
+
+```text
+SET
+ first_frame | frames | frame1_max_speed  |    frame1_max_step
+-------------+--------+-------------------+-----------------------
+           0 |      4 | 5.196152474668231 | 0.0037037037037037563
+(1 row)
+```
+
+相邻帧间隔超过 0.1 秒时，后一帧开始新的一段，前面的帧只有一帧，速度和残差都是 `NaN`：
+
+```sql
+USE analytics;
+SELECT r[2].max_speed AS second_frame_speed,
+       r[2].max_step AS second_frame_step
+FROM (
+  SELECT hand_keypoints_smoothness(t, k, v) AS r
+  FROM (
+    VALUES
+      (TIMESTAMP_NS '1970-01-01 00:00:00', [i * 1.0 for i in range(63)], TRUE),
+      (TIMESTAMP_NS '1970-01-01 00:00:00.5', [i * 1.0 + 0.1 for i in range(63)], TRUE),
+      (TIMESTAMP_NS '1970-01-01 00:00:01', [i * 1.0 + 0.2 for i in range(63)], TRUE)
+  ) frames(t, k, v)
+);
+```
+
+```text
+SET
+ second_frame_speed | second_frame_step
+--------------------+-------------------
+                NaN |               NaN
+(1 row)
+```
+
+- 每帧必须是 63 个值（21 个手部关键点，每点 `x, y, z`）；数量不对会报错。
+- 时间戳是 `TIMESTAMP_NS`；`valid` 为 `FALSE` 或 `NULL` 的帧不计入结果，返回列表长度小于输入行数。
+- 相邻帧间隔必须大于 0 且不超过 0.1 秒，否则该帧另起一段；残差需要连续 3 帧、恢复需要连续 4 帧，段内不足时对应字段为 `NaN`。
+- 关键点两两重合（如 `repeat([1.0], 63)`）时参考尺度为 0，整段指标都是 `NaN`；用真实关键点或互不重合的坐标。
+- 结果按组返回，用 `GROUP BY` 分区；`r[i]` 按输入行顺序对应。
+- 每个元素有 16 个字段，需要哪个就直接取 `r[i].<字段>`：
+
+| 字段 | 含义 |
+| --- | --- |
+| `frame_index` | 帧序号 |
+| `max_residual` / `mean_residual` | 残差的最大值与均值 |
+| `max_accel` / `max_step` / `max_speed` | 加速度、单步位移与速度的最大值 |
+| `wrist_jump` / `shape_jump` | 手腕跳变与形状跳变 |
+| `bone_max_change` / `bone_mean_change` | 骨骼长度的最大与平均变化 |
+| `reversal_ratio` | 运动方向反转比例 |
+| `scale_ratio` | 尺度变化比例 |
+| `abnormal_015` / `abnormal_030` / `abnormal_060` | 残差超过 0.15 / 0.30 / 0.60 的关节点占 21 个的比例 |
+| `recovery` | 恢复比：回弹幅度与幅度之比 |
+
+## 6. 相机重投影误差
+
+`camera_reproject_error(kp2d, kp3d, camera)` 把三维关键点按针孔内参投影到图像，与二维关键点逐一比较，返回均方根误差（像素）。`kp2d` 每点 2 个坐标，`kp3d` 每点 3 个坐标，点数一致：
+
+```sql
+USE analytics;
+WITH cam AS (
+  SELECT {'width': 640, 'height': 480, 'distortion_model': 'pinhole',
+          'k': [500.0, 0.0, 320.0, 0.0, 500.0, 240.0, 0.0, 0.0, 1.0],
+          'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+          'p': [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+          'd': [0.0, 0.0, 0.0, 0.0, 0.0]} AS c
+)
+SELECT camera_reproject_error([320.0, 240.0, 570.0, 490.0],
+                              [0.0, 0.0, 1.0, 1.0, 1.0, 2.0], c) AS rms
+FROM cam;
+```
+
+```text
+SET
+ rms
+-----
+   0
+(1 row)
+```
+
+把一个二维点平移 5 像素后，均方根误差是 `sqrt(5^2/2) ≈ 3.5355`：
+
+```sql
+USE analytics;
+WITH cam AS (
+  SELECT {'width': 640, 'height': 480, 'distortion_model': 'pinhole',
+          'k': [500.0, 0.0, 320.0, 0.0, 500.0, 240.0, 0.0, 0.0, 1.0],
+          'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+          'p': [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+          'd': [0.0, 0.0, 0.0, 0.0, 0.0]} AS c
+)
+SELECT camera_reproject_error([320.0, 240.0, 575.0, 490.0],
+                              [0.0, 0.0, 1.0, 1.0, 1.0, 2.0], c) AS rms
+FROM cam;
+```
+
+```text
+SET
+        rms
+--------------------
+ 3.5355339059327378
+(1 row)
+```
+
+- `kp3d` 只有 3 个坐标每点、`kp2d` 只有 2 个坐标每点；数量不匹配报 `22P02`。
+- `z == 0` 的点被跳过，不计入误差；所有点都被跳过时报 `22P02`。
+- 只用到内参 `k`（`focal_x`、`focal_y`、`center_x`、`center_y`）；畸变系数不参与投影计算。
+- 投影公式是 `u = fx * x / z + cx`、`v = fy * y / z + cy`；验证时先用完全一致的点拿到 0 误差，再引入偏差。
+
+## 7. 几何对象
+
+几何类型是 `GEOMETRY`，可以直接用 WKT 字面量构造，或从 WKB、GeoJSON 构造。`vertex_extract(geom, axis)` 取点的单个坐标轴：
+
+```sql
+USE analytics;
+SELECT vertex_extract('POINT Z (1 2 3)'::GEOMETRY, 'X') AS x,
+       vertex_extract('POINT Z (1 2 3)'::GEOMETRY, 'Y') AS y,
+       vertex_extract('POINT Z (1 2 3)'::GEOMETRY, 'Z') AS z;
+```
+
+```text
+SET
+ x | y | z
+---+---+---
+ 1 | 2 | 3
+(1 row)
+```
+
+`st_astext`/`st_aswkt`、`st_asgeojson`、`st_aswkb`/`st_asbinary` 把几何对象转成 WKT、GeoJSON 与 WKB；WKT 与 GeoJSON 的坐标精度可能不同：
+
+```sql
+USE analytics;
+SELECT st_astext('POINT (1 2)'::GEOMETRY) AS wkt,
+       st_asgeojson('POINT (1 2)'::GEOMETRY) AS geojson,
+       st_aswkb('POINT (1 2)'::GEOMETRY) AS wkb;
+```
+
+```text
+SET
+     wkt     |                 geojson                  |                     wkb
+-------------+------------------------------------------+----------------------------------------------
+ POINT (1 2) | {"type":"Point","coordinates":[1.0,2.0]} | \x0101000000000000000000f03f0000000000000040
+(1 row)
+```
+
+`st_geomfromgeojson` 从 GeoJSON 文本构造几何对象；`st_geomfromwkb` 从 WKB 字节构造：
+
+```sql
+USE analytics;
+SELECT st_geomfromgeojson('{"type":"Point","coordinates":[1,2]}') AS geom;
+```
+
+```text
+SET
+    geom
+-------------
+ POINT (1 2)
+(1 row)
+```
+
+坐标参考系由 `st_crs` 读取，未设置时为空；`st_setcrs(geom, crs)` 设置后返回带 CRS 的几何对象：
+
+```sql
+USE analytics;
+SELECT st_crs(st_setcrs('POINT (1 2)'::GEOMETRY, 'EPSG:4326')) AS crs,
+       st_crs('POINT (1 2)'::GEOMETRY) AS default_crs;
+```
+
+```text
+SET
+    crs    | default_crs
+-----------+-------------
+ EPSG:4326 |
+(1 row)
+```
+
+`st_intersects_extent(geom1, geom2)` 判断两个几何对象的边界框是否相交（只看包围盒，不做精确几何相交）：
+
+```sql
+USE analytics;
+SELECT st_intersects_extent('POINT (1 1)'::GEOMETRY, 'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))'::GEOMETRY) AS inside,
+       st_intersects_extent('POINT (5 5)'::GEOMETRY, 'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))'::GEOMETRY) AS outside;
+```
+
+```text
+SET
+ inside | outside
+--------+---------
+ t      | f
+(1 row)
+```
+
+- `vertex_extract` 的轴取 `'X'`、`'Y'`、`'Z'`、`'M'`；其他值报 `42804`。二维点只有 `X`/`Y`，取 `Z` 或 `M` 返回 NULL。
+- 几何转换先确认坐标参考：不同 CRS 的几何直接比较或相交判断没有意义。
+- `st_intersects_extent` 按包围盒判断：大的多边形即使不与点内部相交，包围盒相交也会返回 `true`；需要精确判断时用几何谓词扩展函数。
+- 无法解析的 WKT/WKB/GeoJSON 报 `22P02`；空几何（如 `POINT EMPTY`）是合法值。
+
+## 8. 反投影到三维点
+
+`reproject_image_to_3d(depth, camera, pose)` 用深度图、相机内参与位姿把像素反投影为三维点列表，每点含 `x`、`y`、`z`（米）与深度 `d`（毫米）：
+
+```sql
+USE analytics;
+SELECT reproject_image_to_3d(
+  {'width': 2, 'height': 1, 'step': 4, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x00\x04\xe8\x03'::BLOB},
+  {'width': 2, 'height': 1, 'distortion_model': 'pinhole',
+   'k': [2.0, 0.0, 1.0, 0.0, 2.0, 0.5, 0.0, 0.0, 1.0],
+   'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+   'p': [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+   'd': []},
+  {'t_ns': TIMESTAMP_NS '1970-01-01 00:00:00', 'position': [0.0, 0.0, 0.0], 'orientation': [0.0, 0.0, 0.0, 1.0]}
+) AS pts;
+```
+
+```text
+SET
+                                                 pts
+-----------------------------------------------------------------------------------------------------
+ {"{'x': -0.512, 'y': -0.256, 'z': 1.024, 'd': 1024}","{'x': 0.0, 'y': -0.25, 'z': 1.0, 'd': 1000}"}
+(1 row)
+```
+
+- 深度图是 `mono16`；相机 `k` 与位姿决定投影方向；`position` 是平移，`orientation` 是四元数。
+- 返回点是深度图每个非零像素一个点；零深度像素跳过，结果条数可能小于像素数。
+- 反投影的代价与像素数成正比；先在小分辨率上验证内参与位姿，再放到全尺寸数据上。
+
+## 9. 常见错误
+
+错误示例在验证实例上执行，`\set VERBOSITY sqlstate` 让 psql 只输出 SQLSTATE；预期错误的语句用 `-- ERROR:` 标注：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT depth_valid_stats({'width': 2, 'height': 1, 'step': 4, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x00\x00\x01\x00'::BLOB}, 100, 50);
+-- ERROR: 22P02
+SELECT depth_from_disparity({'width': 2, 'height': 1, 'step': 2, 'encoding': 'gray8', 'is_bigendian': false, 'data': '\x01\x02'::BLOB}, 500.0, 0.12);
+-- ERROR: 22P02
+SELECT st_geomfromgeojson('{"type":"Point"}');
+-- ERROR: 42804
+SELECT vertex_extract('POINT (1 2)'::GEOMETRY, 'Q');
+-- ERROR: 22P02
+SELECT ai_eval('hello {0}', 'world');
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42804
+ERROR:  22P02
+```
+
+立体校正的畸变模型名不在支持列表时同样返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT stereo_rectify(
+  {'width': 2, 'height': 1, 'step': 2, 'encoding': 'gray8', 'is_bigendian': false, 'data': '\x01\x02'::BLOB},
+  {'width': 2, 'height': 1, 'step': 2, 'encoding': 'gray8', 'is_bigendian': false, 'data': '\x01\x02'::BLOB},
+  {'width': 2, 'height': 1, 'distortion_model': 'pinhole', 'k': [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0], 'r': [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0], 'p': [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0], 'd': []},
+  {'width': 2, 'height': 1, 'distortion_model': 'pinhole', 'k': [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0], 'r': [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0], 'p': [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0], 'd': []},
+  'plumb_bob'
+);
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `22P02` | 深度图不是 `mono16`、量程不合法、畸变模型不支持、图像编码不能缩成灰度平面、基线不为正、GeoJSON/WKB 不合法、关键点数量不对 | 对照函数页核对输入编码、结构与参数 |
+| `42804` | `vertex_extract` 的轴名不是 `X`/`Y`/`Z`/`M` | 用四个合法轴名之一 |
+| `42883` | 函数名不存在，或参数类型不匹配（如把数组当深度图传入） | 查函数索引与扩展装载状态；看函数签名，补全 `STRUCT` 或类型转换 |
+
+## 10. 限制与注意事项
+
+| 注意点 | 说明 | 做法 |
+| --- | --- | --- |
+| 时间戳单位 | `stamp_*` 输出是毫秒，输入必须纳秒 | 先把时间戳统一成 `BIGINT` 纳秒 |
+| 深度图编码 | 只接受 `mono16` 且长度与像素数匹配 | 编码前核对 `width × height × 2` |
+| 深度往返 | 编解码函数必须成对 | 用往返比较 `= img` 校验 |
+| 立体校正基线 | 基线必须为正 | 检查右目 `p` 的平移分量 |
+| 校正编码 | 只接受紧凑灰度平面 | 先解码为 `gray8` 或 `mono16` 平面 |
+| 关键点数量 | 手部关键点每帧 63 个值 | 用 `repeat([x], 63)` 或按真实数据构造 |
+| 重投影内参 | 只读 `k`，不处理畸变 | 需要畸变校正时先校正图像 |
+| 几何 CRS | 默认 CRS 为空，转换前先确认 | 用 `st_crs` 读取、`st_setcrs` 设置 |
+| 包围盒相交 | `st_intersects_extent` 只看包围盒 | 精确相交用空间扩展的函数 |
+| AI 函数 | 需要配置模型与凭据 | 见 [AI 求值函数](/sql-language/function-guides/ai-functions/) |
+
+## 11. 检查清单
+
+深度链路先用小样本确认编码、位深与换算单位；视差转深度确认焦距与基线单位一致；立体校正后检查行对齐与图像尺寸；时间戳统一为纳秒并确保升序，再用配对与统计函数；几何对象读出后先查 CRS，再转换格式或做相交判断；重投影前核对内参、图像尺寸与坐标系；关键点先确认每帧数量与有效标记；AI 提示词与凭据按 AI 求值函数页准备。
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么深度解码数值异常 / 视差转深度不对 | 编解码函数不配对或视差图不是 `mono16` / 检查焦距与基线的单位 |
+| 为什么立体校正报错 | 基线为负、图像编码不能缩成灰度或畸变模型不支持 |
+| 为什么时间对齐结果异常 | 时间戳不是纳秒或输入未升序，`stamp_sync` 按升序配对 |
+| 为什么关键点结果比输入行少 | `valid` 为假或 NULL 的帧被跳过，时间戳为 NULL 的行也跳过 |
+| 为什么重投影误差不为 0 | 二维点与三维点没有对应，或内参、图像尺寸不一致 |
+| 怎么查几何 CRS | 用 `st_crs(geom)`；未设置时为 NULL |
+| 为什么 AI 调用报错 | 未配置模型或凭据，见 [AI 求值函数](/sql-language/function-guides/ai-functions/) |
+
+## 12. 相关
+
+- [函数指南](/sql-language/function-guides/)
+- [深度立体函数](/sql-language/functions-and-operators/depth-stereo/)
+- [感知几何函数](/sql-language/functions-and-operators/perception-geometry/)
+- [图像、视频与 MCAP 函数](/sql-language/function-guides/domain-functions-media/)
+- [AI 求值函数](/sql-language/function-guides/ai-functions/)
+- [错误码](/appendixes/errors/)

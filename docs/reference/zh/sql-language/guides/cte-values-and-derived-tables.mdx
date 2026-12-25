@@ -1,0 +1,818 @@
+---
+title: 结果集构造与 CTE 指南
+description: "用 VALUES、WITH CTE 与 FROM 子查询构造结果集：列名与类型、可见性与遮蔽、物化提示、与集合运算和窗口的组合、驱动 INSERT 与建表、计划形态与错误分支的实测行为。"
+sidebar:
+  order: 59
+---
+
+## 本页范围
+
+[连接、集合运算与子查询完整指南](/sql-language/guides/joins-set-operations-and-subqueries/)讲 `UNION`、`INTERSECT`、`EXCEPT` 的去重与优先级，[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)讲递归 CTE 的层级遍历；本页讲**怎么先把一个结果集搭出来，再拿它组合、引用与写入**：`VALUES` 作为临时行集、`WITH` 公共表表达式（CTE）的定义与引用、`FROM` 里的子查询，以及它们和集合运算、窗口、`INSERT` 与建表的组合。每节给出可执行 SQL 与 `psql -X -P pager=off` 实测输出（去掉行尾空格）；错误块先 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。
+
+- 集合运算的去重、优先级与类型对齐：[连接、集合运算与子查询完整指南](/sql-language/guides/joins-set-operations-and-subqueries/)。
+- 递归 CTE 的层级遍历：[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)。
+- 窗口排名与每组取前 N：[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)。
+- 查询结果的落表与追加：[用查询结果建表与写入](/tutorial/query-result-tables/)。
+- `SELECT` 的完整子句顺序：[SELECT 子句形态与关系优先写法指南](/sql-language/guides/select-clause-forms/)。
+- 语句语法与参数：[SELECT](/sql-language/dml/select/)、[INSERT](/sql-language/dml/insert/)。
+- 错误码全表：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行；第 1 节先清掉同名对象再重建，整页可以重跑。输出由 `psql -X -P pager=off` 捕获；计划文本里的节点名与字段名属于内部命名，跨版本可能变化，正文只说明字段含义。
+
+## 1. 准备示例库与事件表
+
+先删掉同名库与表再重建 `analytics`，建一张 `public.events` 表并写入五行事件：`kind` 有重复值、`event_date` 为日期、`amount` 为金额。整段可以重复执行，后面的查询都读这张表并按 `ORDER BY` 固定顺序：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.audit;
+PURGE TABLE IF EXISTS public.audit;
+DROP TABLE IF EXISTS public.kind_totals;
+PURGE TABLE IF EXISTS public.kind_totals;
+CREATE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  event_date DATE,
+  amount DECIMAL(10,2)
+);
+INSERT INTO public.events VALUES
+  (1, 'login',    DATE '2026-01-01', 12.50),
+  (2, 'logout',   DATE '2026-01-02', 3.25),
+  (3, 'login',    DATE '2026-01-03', 20.00),
+  (4, 'purchase', DATE '2026-01-04', 1240.00),
+  (5, 'login',    DATE '2026-01-05', 8.75);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `DROP DATABASE`、`PURGE DATABASE`、`CREATE DATABASE` 与 `DROP TABLE`、`PURGE TABLE` 返回单行 `ok` 结果集（`ok`、`----`、`(0 rows)`），不是命令标签；`CREATE TABLE` 与 `INSERT INTO ... VALUES` 按实测返回 `Count` 结果表再跟命令标签。
+- 每段 SQL 先 `USE analytics` 切到示例库；`\set VERBOSITY sqlstate` 只影响错误输出格式，不改变执行。
+- 五行事件的分布：`login` 三行、`logout` 一行、`purchase` 一行，用来演示集合运算与分组。
+
+查一遍表，确认五行都在、顺序确定：
+
+```sql
+USE analytics;
+SELECT id, kind, event_date, amount FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id |   kind   | event_date | amount
+----+----------+------------+---------
+  1 | login    | 2026-01-01 |   12.50
+  2 | logout   | 2026-01-02 |    3.25
+  3 | login    | 2026-01-03 |   20.00
+  4 | purchase | 2026-01-04 | 1240.00
+  5 | login    | 2026-01-05 |    8.75
+(5 rows)
+```
+
+## 2. VALUES 作为行集
+
+`VALUES` 后面跟一组带括号的行，写在查询位置就是一张临时结果集。没有列名时，列名按位置依次是 `col0`、`col1`…：
+
+```sql
+USE analytics;
+VALUES (1, 'login'), (2, 'logout');
+```
+
+```text
+SET
+ col0 |  col1
+------+--------
+    1 | login
+    2 | logout
+(2 rows)
+```
+
+- 输出列名是 `col0`、`col1`，不是标准 SQL 惯用的 `column1`；外层引用这些列要写 `col0`。
+- `VALUES` 可以独立出现在查询位置，也可以放在 `FROM`、子查询或 CTE 里。
+
+放进 `FROM` 时，用 `AS v(col, ...)` 同时指定表别名与列名，列名按顺序一一对应：
+
+```sql
+USE analytics;
+SELECT * FROM (VALUES (1, 'login'), (2, 'logout')) AS v(id, kind) ORDER BY id;
+```
+
+```text
+SET
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `FROM` 子查询给了列名就能按业务名字引用；只给表别名 `AS v` 时列名仍是 `col0`、`col1`：
+
+```sql
+USE analytics;
+SELECT * FROM (VALUES (1, 'login'), (2, 'logout')) AS v ORDER BY 1;
+```
+
+```text
+SET
+ col0 |  col1
+------+--------
+    1 | login
+    2 | logout
+(2 rows)
+```
+
+- 按位置排序用 `ORDER BY 1`，结果与按列名排序一致。
+- 类型推断决定后续能不能直接参与算术或比较：`DESCRIBE` 显示整数推断为 `INTEGER`、文本为 `VARCHAR`：
+
+```sql
+USE analytics;
+DESCRIBE (SELECT * FROM (VALUES (1, 'login'), (2, 'logout')) AS v(id, kind));
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | INTEGER     | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+(2 rows)
+```
+
+- 整数推断为 `INTEGER` 而不是 `BIGINT`；要和 `BIGINT` 列比较或写入时，先在 `VALUES` 里显式写 `1::BIGINT`。
+- `VALUES` 里的表达式按行求值，列名取别名：
+
+```sql
+USE analytics;
+SELECT v.id + 1 AS next_id FROM (VALUES (1), (2)) AS v(id) ORDER BY next_id;
+```
+
+```text
+SET
+ next_id
+---------
+       2
+       3
+(2 rows)
+```
+
+`VALUES` 最常用的场景是当小维表做连接：不用建表，直接把常量对照表写在 `JOIN` 里：
+
+```sql
+USE analytics;
+SELECT e.id, e.kind, d.label
+FROM public.events AS e
+JOIN (VALUES ('login', 'signed in'), ('logout', 'signed out'), ('purchase', 'paid')) AS d(kind, label)
+  ON e.kind = d.kind
+ORDER BY e.id;
+```
+
+```text
+SET
+ id |   kind   |   label
+----+----------+------------
+  1 | login    | signed in
+  2 | logout   | signed out
+  3 | login    | signed in
+  4 | purchase | paid
+  5 | login    | signed in
+(5 rows)
+```
+
+- 常量维度的 `kind` 与 `events.kind` 对上，五行都有标签；两侧列数不同没关系，只按 `kind` 连接。
+- `VALUES` 行集不落盘，也不在元数据存储里留下记录；需要复用时写进 CTE 或临时表。
+
+## 3. WITH 定义 CTE
+
+`WITH 名字 AS (查询)` 定义一个命名结果集，后面的主查询与其它 CTE 按名字引用。最简写法是“先筛再取列”：
+
+```sql
+USE analytics;
+WITH login_events AS (
+  SELECT id, kind, amount FROM public.events WHERE kind = 'login'
+)
+SELECT id, amount FROM login_events ORDER BY id;
+```
+
+```text
+SET
+ id | amount
+----+--------
+  1 |  12.50
+  3 |  20.00
+  5 |   8.75
+(3 rows)
+```
+
+- CTE 与 `FROM` 里的子查询等价，区别是可以被后面的多个 CTE 与主查询按名字引用，不用重复写子查询。
+- 同一层 `WITH` 可以定义多个 CTE，用逗号分隔：
+
+```sql
+USE analytics;
+WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y)
+SELECT a.x, b.y FROM a CROSS JOIN b;
+```
+
+```text
+SET
+ x | y
+---+---
+ 1 | 2
+(1 row)
+```
+
+- 每个 CTE 名在本层唯一；同名 CTE 写两次报 `42601`，见第 7 节。
+
+后面的 CTE 可以引用前面的 CTE，按定义顺序链式写：
+
+```sql
+USE analytics;
+WITH first AS (SELECT id, kind FROM public.events WHERE kind = 'login'),
+     second AS (SELECT id FROM first WHERE id > 1)
+SELECT id FROM second ORDER BY id;
+```
+
+```text
+SET
+ id
+----
+  3
+  5
+(2 rows)
+```
+
+- 引用是单向的：`first` 能被 `second` 看到，反过来在 `first` 里引用还没定义的 CTE 报 `42P01`，见第 7 节。
+- 解析按书写顺序进行，不按依赖拓扑重排。
+
+同一个 CTE 可以在主查询里多次引用，各引用看到的是同一定义：
+
+```sql
+USE analytics;
+WITH per_kind AS (
+  SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind
+)
+SELECT kind, total, total * 100.0 / (SELECT sum(total) FROM per_kind) AS share_pct
+FROM per_kind ORDER BY total DESC, kind;
+```
+
+```text
+SET
+   kind   |  total  |     share_pct
+----------+---------+-------------------
+ purchase | 1240.00 | 96.53561697158428
+ login    |   41.25 | 3.211366290385364
+ logout   |    3.25 | 0.253016738030362
+(3 rows)
+```
+
+- 两层引用：`per_kind` 既作为主查询的数据源，也作为标量子查询 `(SELECT sum(total) FROM per_kind)` 的数据源。
+- 占比列按 `total * 100.0 / sum` 计算，得到多位小数；`DECIMAL` 的清单位数是 2，乘法提升到浮点后按 `psql` 默认输出抄录。
+
+CTE 的列名默认来自定义查询的输出；需要在外层改列名时，在 `WITH 名字(列清单) AS (...)` 里写列清单：
+
+```sql
+USE analytics;
+WITH x(a, b) AS (SELECT id, kind FROM public.events WHERE id = 1)
+SELECT a, b FROM x;
+```
+
+```text
+SET
+ a |   b
+---+-------
+ 1 | login
+(1 row)
+```
+
+- 列清单里的名字与定义查询的列按位置对应，一一改名；不写列清单时列名来自定义查询输出。
+- 输出里的 `a` 与 `b` 就是定义的 `id` 与 `kind`。
+
+### 列名与表名
+
+CTE 的名字与表处在同一命名空间，定义后会遮蔽同名表；要访问被遮蔽的表，写限定名：
+
+```sql
+USE analytics;
+WITH events AS (SELECT 99 AS id)
+SELECT c.id AS cte_id, e.id AS table_id
+FROM events AS c JOIN public.events AS e ON e.id = 1;
+```
+
+```text
+SET
+ cte_id | table_id
+--------+----------
+     99 |        1
+(1 row)
+```
+
+- CTE 名 `events` 遮蔽同一查询里的 `public.events`；`public.events` 用限定名仍能解析到表本身，所以同一条查询里可以既有 CTE 又有表。
+- 同名遮蔽只发生在这条语句内，语句结束后不残留。
+
+### CTE 内的列重名
+
+CTE 定义查询里出现同名输出列时，列名自动追加 `_1` 后缀，而不是报错：
+
+```sql
+USE analytics;
+WITH x AS (SELECT 1 AS a, 2 AS a) SELECT * FROM x;
+```
+
+```text
+SET
+ a | a_1
+---+-----
+ 1 |   2
+(1 row)
+```
+
+- 定义查询输出 `a, a` 时第二列变成 `a_1`；外层按 `a_1` 引用。
+- 不同 CTE 的列名互不进同一个命名空间，只在各自定义里检查重名。
+
+### 物化提示
+
+默认情况下 CTE 可能被展开到引用它的地方；写 `MATERIALIZED` 明确要求先算出 CTE 结果再复用：
+
+```sql
+USE analytics;
+WITH x AS MATERIALIZED (SELECT id FROM public.events WHERE kind = 'login')
+SELECT count(*) FROM x;
+```
+
+```text
+SET
+ count_star()
+--------------
+            3
+(1 row)
+```
+
+- 本例 `count(*)` 得到 3：CTE 先物化出三行 `login` 的 id 再聚合。
+- `MATERIALIZED` 只是语法提示，跨版本可能变化；不要依赖某条查询是否真的物化，只按结果核对。
+
+### CTE 与窗口的组合
+
+`WHERE` 不能直接引用窗口函数的结果，所以先在 CTE 里算窗口排名，再在外层按排名过滤：
+
+```sql
+USE analytics;
+WITH ranked AS (
+  SELECT id, kind, event_date,
+         row_number() OVER (PARTITION BY kind ORDER BY event_date DESC, id DESC) AS rn
+  FROM public.events
+)
+SELECT id, kind, event_date FROM ranked WHERE rn = 1 ORDER BY kind;
+```
+
+```text
+SET
+ id |   kind   | event_date
+----+----------+------------
+  5 | login    | 2026-01-05
+  2 | logout   | 2026-01-02
+  4 | purchase | 2026-01-04
+(3 rows)
+```
+
+- `row_number() OVER (PARTITION BY kind ORDER BY event_date DESC, id DESC)` 在每个 `kind` 内按日期倒序排名，`id` 作为兜底排序键避免并列；外层 `WHERE rn = 1` 取每组第一行。
+- 结果按 `kind` 排序输出：`login` 取到 `2026-01-05` 的 `id` 5，`logout` 是 `id` 2，`purchase` 是 `id` 4。
+- 等价写法是 `QUALIFY` 直接过滤窗口结果；`QUALIFY` 的边界见[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)。
+
+### CTE 与集合运算的组合
+
+两个 CTE 各给一段结果再合并，按第一段的列名排序：
+
+```sql
+USE analytics;
+WITH a AS (SELECT 1 AS n), b AS (SELECT 2 AS n)
+SELECT n FROM a
+UNION ALL
+SELECT n FROM b
+ORDER BY n;
+```
+
+```text
+SET
+ n
+---
+ 1
+ 2
+(2 rows)
+```
+
+- 集合运算的去重、优先级与 `ALL` 变体规则见[连接、集合运算与子查询完整指南](/sql-language/guides/joins-set-operations-and-subqueries/)。
+- 直接对表做带筛选的 `UNION ALL` 时，排序写在最后一个分支之后，作用于合并后的整个结果：
+
+```sql
+USE analytics;
+SELECT id, kind FROM public.events WHERE kind = 'login'
+UNION ALL
+SELECT id, kind FROM public.events WHERE kind = 'logout'
+ORDER BY id;
+```
+
+```text
+SET
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+  3 | login
+  5 | login
+(4 rows)
+```
+
+- `login` 三行与 `logout` 一行合并成四行，按 `id` 排序；`UNION ALL` 不去重，`login` 的三行都保留。
+
+`UNION ALL BY NAME` 按列名而不是位置合并两侧结果，缺的列补 NULL：
+
+```sql
+USE analytics;
+SELECT 1 AS a, 2 AS b
+UNION ALL BY NAME
+SELECT 3 AS b, 4 AS c
+ORDER BY a;
+```
+
+```text
+SET
+ a | b | c
+---+---+---
+ 1 | 2 |
+   | 3 | 4
+(2 rows)
+```
+
+- 左侧列 `a, b`，右侧列 `b, c`：合并结果取并集列 `a, b, c`，`a` 只在左侧有、`c` 只在右侧有，缺的填 NULL。
+- 按位置合并的 `UNION` 要求两侧列数相同，列数不同报 `42804`（见第 7 节）；`BY NAME` 不要求列数相同。
+
+## 4. 递归 CTE
+
+`WITH RECURSIVE` 的 CTE 由起始查询与引用自身的递归查询组成，递归部分反复执行直到不再产生新行。数字序列：
+
+```sql
+USE analytics;
+WITH RECURSIVE series(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT n + 1 FROM series WHERE n < 5
+)
+SELECT n FROM series ORDER BY n;
+```
+
+```text
+SET
+ n
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+(5 rows)
+```
+
+- 起始查询 `SELECT 1` 产生第一行；递归部分 `SELECT n + 1 FROM series WHERE n < 5` 逐层追加，直到 `WHERE` 不再命中。
+- 递归必须写 `RECURSIVE` 关键字；漏写时引用自己报 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT * FROM t;
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- 递归查询一定要有终止条件；外层 `LIMIT` 只截断输出、不会让递归本身停止。日期序列的终止条件写在递归部分的 `WHERE` 里：
+
+```sql
+USE analytics;
+WITH RECURSIVE days(d) AS (
+  SELECT DATE '2026-01-01'
+  UNION ALL
+  SELECT d + INTERVAL 1 DAY FROM days WHERE d < DATE '2026-01-04'
+)
+SELECT d FROM days ORDER BY d;
+```
+
+```text
+SET
+     d
+------------
+ 2026-01-01
+ 2026-01-02
+ 2026-01-03
+ 2026-01-04
+(4 rows)
+```
+
+- `d < DATE '2026-01-04'` 决定最后一行是 `2026-01-04`；日期加 `INTERVAL 1 DAY` 保持 `DATE` 类型。
+- 输出列的类型由起始查询决定；层级遍历与环的处理见[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)。
+
+## 5. 用 CTE 驱动写入与建表
+
+`WITH` 可以放在 `INSERT` 前面，先把要写入的行算好再插：
+
+```sql
+USE analytics;
+CREATE TABLE public.audit (kind VARCHAR, total DECIMAL(10,2));
+WITH totals AS (SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind)
+INSERT INTO public.audit
+SELECT kind, total FROM totals WHERE total > 10
+ORDER BY kind;
+SELECT kind, total FROM public.audit ORDER BY kind;
+```
+
+```text
+SET
+CREATE TABLE
+INSERT 0 2
+   kind   |  total
+----------+---------
+ login    |   41.25
+ purchase | 1240.00
+(2 rows)
+```
+
+- `INSERT` 与 `CREATE TABLE` 各自返回命令标签与 `Count` 结果表；`WITH totals AS (...)` 只在该 `INSERT` 语句内可见。
+- 筛选条件 `total > 10` 在 CTE 之后的外层，写入两行：`login` 41.25 与 `purchase` 1240.00；`logout` 3.25 不写。
+
+`CREATE TABLE ... AS` 前面同样可以写 `WITH`；CTAS 先把查询结果建表，再返回 `SELECT n` 结果集与 `Count` 表：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.kind_totals AS
+WITH totals AS (SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind)
+SELECT kind, total FROM totals;
+SELECT kind, total FROM public.kind_totals ORDER BY kind;
+```
+
+```text
+SET
+SELECT 3
+   kind   |  total
+----------+---------
+ login    |   41.25
+ logout   |    3.25
+ purchase | 1240.00
+(3 rows)
+```
+
+- `CREATE OR REPLACE TABLE ... AS` 一步建出目标表，输出先是一条 `SELECT 3` 结果集（被选中的行数），再返回 `Count` 结果表；按实测顺序记录，不改成 `CREATE TABLE`。
+- 之前 `INSERT` 写入的 `public.audit` 仍在，后面第 8 节一并清理。
+
+## 6. 计划形态
+
+`EXPLAIN` 返回 `explain_key` 与 `explain_value` 两列，只给物理计划，不执行语句。集合运算在计划里是一个合并节点，下面挂各分支的扫描：
+
+```sql
+USE analytics;
+EXPLAIN SELECT id FROM public.events WHERE kind = 'login'
+UNION ALL
+SELECT id FROM public.events WHERE kind = 'logout';
+```
+
+```text
+SET
+  explain_key  |                               explain_value
+---------------+----------------------------------------------------------------------------
+ physical_plan | Union_3                                                                   +
+               | ├── LanceTableScan_1, path=events.lance, Filters=(kind = 'login'), rows=1 +
+               | └── LanceTableScan_2, path=events.lance, Filters=(kind = 'logout'), rows=1+
+               |
+(1 row)
+```
+
+- `Union_3` 是合并节点，两个子节点 `LanceTableScan_1`、`LanceTableScan_2` 各带自己的下推过滤 `Filters=`；`rows=1` 是估算行数。
+- 计划文本里的节点名与字段名属于内部命名，跨版本可能变化；判断结构看节点层级与 `Filters=` 位置，不要按名字做字符串断言。
+
+CTE 的计划按引用展开：先筛出 `login` 分组，再在外层聚合后过滤：
+
+```sql
+USE analytics;
+EXPLAIN WITH x AS (SELECT kind, count(*) AS n FROM public.events GROUP BY kind)
+SELECT kind, n FROM x WHERE n > 1;
+```
+
+```text
+SET
+  explain_key  |               explain_value
+---------------+--------------------------------------------
+ physical_plan | Filter_2, rows=0                          +
+               | └── LanceExec_1, path=events.lance, rows=3+
+               |
+(1 row)
+```
+
+- `Filter_2` 在顶层过滤 `n > 1`，下面 `LanceExec_1` 挂着带 `Filters=` 的扫描；`rows=0` 是估算行数，以统计为准。
+- CTE 名不出现在计划文本里：计划给的是展开后的算子树，这说明 CTE 是写法的组织工具，不是执行单元。
+
+## 7. 错误分支
+
+以下每条 `-- ERROR:` 注释都是实测 SQLSTATE。`psql` 默认不中止脚本，报错后的语句照常执行，因此错误行连在同一个 `text` 块里；前提与前面各节相同（`analytics.public.events` 已建好）。
+
+同层两个同名 CTE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH x AS (SELECT 1 AS a), x AS (SELECT 2 AS a) SELECT * FROM x;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+- 同一层 `WITH` 里 CTE 名重复，解析直接报 `42601`。
+
+CTE 引用还没定义的 CTE（前向引用）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- `a` 的定义里引用 `b`，而 `b` 排在后面；解析按书写顺序，返回 `42P01`（对象不存在）。
+- 修正方式是调换顺序，让被引用的 CTE 写在前面。
+
+集合运算两侧列数不同：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT 1 AS a UNION ALL SELECT 1, 2;
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- 两侧列数不同（`1` 列对比 `2` 列）返回 `42804`；`BY NAME` 不受此限，见第 3 节。
+
+引用不存在的 CTE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT * FROM missing_cte;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- CTE 名写错或忘记定义时返回 `42P01`；大小写不同也算不同的名字。
+
+`UPDATE` 的 `IN` 子查询里写 CTE 会被拒绝：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE public.events SET amount = amount + 1 WHERE id IN (WITH c AS (SELECT 2 AS id) SELECT id FROM c);
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+- 当前实现不支持 `UPDATE` 里带子查询的写入谓词，返回 `0A000`；把要改的行先写进临时表或按主键直接列出来。
+- 相关写入限制见[数据修改完整指南](/sql-language/guides/data-modification/)。
+
+两侧类型不同但可以对齐时不是错误，而是按共同类型强制转换：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT 1 AS a UNION ALL SELECT 'x';
+```
+
+```text
+SET
+ a
+---
+ 1
+ x
+(2 rows)
+```
+
+- `1` 与 `'x'` 合并时按共同类型 `VARCHAR` 对齐，整数被转成字符串参与合并与排序；需要保留数值类型时两侧都写数值。
+- 无法对齐的类型才报错；集合运算的类型规则见[连接、集合运算与子查询完整指南](/sql-language/guides/joins-set-operations-and-subqueries/)。
+
+## 8. 清理示例对象
+
+示例用完删掉本节建的对象；`DROP` 留下 tombstone，接着 `PURGE` 才物理清理，否则同名对象重建会报 `42P07`：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.audit;
+PURGE TABLE IF EXISTS public.audit;
+DROP TABLE IF EXISTS public.kind_totals;
+PURGE TABLE IF EXISTS public.kind_totals;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+| 对象 | 创建于 | 清理方式 |
+| --- | --- | --- |
+| `public.audit` | 第 5 节 `WITH ... INSERT` | `DROP TABLE` 后 `PURGE TABLE` |
+| `public.kind_totals` | 第 5 节 `CREATE OR REPLACE TABLE ... AS` | 同上 |
+| `analytics` 库 | 第 1 节 | 收尾时 `USE hyleon` 后 `DROP DATABASE` 再 `PURGE DATABASE` |
+
+## 9. 限制与常见问题
+
+- `VALUES` 的默认列名是 `col0`、`col1`…，不是 `column1`；引用默认列名要按 `col0` 写。
+- `VALUES` 里整数推断为 `INTEGER`；与 `BIGINT` 列比较或写入前先显式写类型。
+- CTE 名与表同名时遮蔽表；访问被遮蔽的表要写限定名，且遮蔽只在当前语句内有效。
+- CTE 只能引用在它之前定义的 CTE；前向引用报 `42P01`。
+- 同一层 CTE 重名报 `42601`；CTE 列重名自动加 `_1` 后缀，不报错。
+- `MATERIALIZED` 是提示，不应作为跨版本行为依赖；按结果核对。
+- 递归 CTE 漏写 `RECURSIVE` 报 `42804`；没有终止条件会一直产生行直到被客户端取消，外层 `LIMIT` 不能让它停下来。
+- `WITH` 放在 `UPDATE` 的写入谓词子查询里返回 `0A000`。
+- 集合运算两侧列数不同报 `42804`；类型可对齐时按共同类型强制转换，不报错。
+
+| 问题 | 回答 |
+| --- | --- |
+| 用 VALUES 还是临时表 | 常量对照、小维表连接用 `VALUES`；需要跨语句复用或写入时用 CTE 或临时表（见[临时对象与会话级工作数据完整指南](/sql-language/guides/temporary-objects/)） |
+| CTE 与 FROM 子查询选哪个 | 要被多次引用、要给名字用 CTE；只在一条语句里用一次用 `FROM (查询) AS 别名` |
+| 怎么给 CTE 改列名 | 写 `WITH 名字(列清单) AS (...)` |
+| 怎么在 CTE 里筛选窗口结果 | 先在 CTE 里 `row_number()`，外层按排名列过滤；或直接用 `QUALIFY` |
+| 怎么按列名合并两个结果 | `UNION ALL BY NAME`，缺列补 NULL |
+| 怎么生成数字或日期序列 | `WITH RECURSIVE` 加终止条件；能闭式生成时也可用表函数 |
+| 递归为什么一直跑 | 递归部分的 `WHERE` 没写终止条件，或数据里有环 |
+
+## 相关
+
+- [连接、集合运算与子查询完整指南](/sql-language/guides/joins-set-operations-and-subqueries/)：`UNION`/`INTERSECT`/`EXCEPT` 的去重与优先级、子查询写法。
+- [进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)：递归 CTE 的层级遍历、`WITH ORDINALITY`、`QUALIFY`。
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)：窗口帧与排名函数。
+- [用查询结果建表与写入](/tutorial/query-result-tables/)：`CREATE TABLE ... AS`、`LIKE`、`INSERT ... SELECT`。
+- [数据修改完整指南](/sql-language/guides/data-modification/)：`INSERT`、`UPDATE`、`DELETE` 的写入实测与限制。
+- [临时对象与会话级工作数据完整指南](/sql-language/guides/temporary-objects/)：临时表与临时视图。
+- [SELECT 子句形态与关系优先写法指南](/sql-language/guides/select-clause-forms/)：`SELECT` 的完整子句顺序与 `TABLE` 简写。

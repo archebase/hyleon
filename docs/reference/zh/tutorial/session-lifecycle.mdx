@@ -1,0 +1,589 @@
+---
+title: 连接与会话生命周期
+description: 快速开始：从建立连接到断开连接，逐段实测会话参数、显式事务边界、失败处理、跨会话可见性、只读 catalog 与并发写入的 psql 行为。
+sidebar:
+  order: 12.6
+---
+
+## 本章范围
+
+完成[事务与回滚](/tutorial/transactions/)与[多会话并发与写入可见性](/tutorial/concurrency-and-sessions/)后，用本页把一条连接从建立到断开走一遍：连接参数与会话默认值、会话级设置的读写与复位、显式事务的开合与失败处理、事务内写入对其他会话的可见性、跨会话的 DDL 可见性、只读 catalog 的写边界，以及两个会话同时写同一张表时的结果。连接参数细节见[连接与 psql](/clients/connecting-and-psql/)，语句语法见 [SET](/sql-language/other-statements/set/) 与 [RESET](/sql-language/other-statements/reset/)，错误码见[错误码](/appendixes/errors/)。
+
+本页所有“两条连接”的场景都用两条真实的 `psql` 进程执行：会话 A 在后台运行带 `pg_sleep` 的脚本，会话 B 在等待期间发起查询或写入，然后核对 A 的结束状态与 B 的前后结果。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；带 `-- ERROR:` 的块加 `\set VERBOSITY sqlstate`。与部署相关的值（时区、`search_path`、只读 catalog 名）以本示例实例为准。
+
+## 1. 准备示例库
+
+两条连接都连到同一个实例上的 `analytics` catalog。先建库、建表并写入两行基线；这一步只需一条连接执行一次：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 返回 `ok` 结果集；`USE` 在 psql 里显示为 `SET`。
+- 整页可以反复执行：开头的 `DROP` / `PURGE` 把上一次的残留清掉。
+- 第 4 节在第 1 节写入的两行 `events` 上继续写第 3 行；第 6 节与第 9 节各自新建 `vis_demo` 与 `writers`，第 7 节新建并删除 `xvis`，第 8 节只在只读 catalog 上读，都不依赖前面的行数。
+
+## 2. 建立连接
+
+连接串里的库名决定会话默认 catalog；连上后先确认当前 catalog、schema、时区与 `search_path`。`current_setting()` 在表达式里读设置，`SELECT 1` 是最轻的连通性检查：
+
+```sql
+SELECT 1 AS connected;
+SELECT current_database() AS catalog, current_schema() AS schema;
+SELECT current_setting('TimeZone') AS tz, current_setting('search_path') AS path;
+```
+
+```text
+ connected
+-----------
+         1
+(1 row)
+
+ catalog | schema
+---------+--------
+ hyleon   | public
+(1 row)
+
+ tz  |     path
+-----+--------------
+ UTC | hyleon.public
+(1 row)
+```
+
+- `current_database()` 是会话默认 catalog；新连接默认连到部署配置的默认 catalog，本示例是 `hyleon`。
+- `search_path` 的默认值 `<catalog>.public` 随默认 catalog 变化；`USE analytics` 之后它会变成 `analytics.public`。
+- 时区与 `search_path` 是会话级设置，值随部署配置；换部署后以 `pg_settings` 或 `current_setting()` 的实际返回为准。
+
+连到不存在的库或不存在的角色都建立不了会话，psql 在连接阶段就报错退出，不会进入查询提示符：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d nosuch_db
+psql -X -P pager=off -h <host> -p 5432 -U no_such_role -d hyleon
+```
+
+```text
+psql: error: connection to server at "<host>", port 5432 failed: FATAL:  database "nosuch_db" does not exist; available databases: hyleon, hyleon_ro, analytics, system, temp
+psql: error: connection to server at "<host>", port 5432 failed: FATAL:  role "no_such_role" does not exist
+```
+
+- 库不存在时错误消息里带当前实例的可用库列表；角色不存在时直接报错，两种情况都不建立会话。
+- 启动参数（连接串的 `options`）里写未知设置同样在连接阶段被拒绝，不会等到第一条查询才失败。
+- 认证方式由部署配置决定：`trust`、`password`、`md5` 或 `scram-sha-256`；密码错误与用户不存在都在认证阶段断开。
+
+## 3. 会话设置与复位
+
+`SET` 只改当前会话，`RESET` 把它恢复成默认值；一条连接改过之后，另一条新连接读到的仍是默认值。先在一个 psql 会话里查看、修改、再查看：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL'
+\set VERBOSITY sqlstate
+SHOW timezone;
+SET timezone = 'Asia/Shanghai';
+SET application_name = 'session-a';
+SHOW timezone;
+SELECT current_setting('application_name') AS app;
+RESET timezone;
+SHOW timezone;
+SQL
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+    app
+-----------
+ session-a
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+换一条新连接查看，时区仍是默认值：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SHOW timezone;"
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- 会话级设置只影响当前连接：同一连接上的后续语句看到新值，其他连接不受影响。
+- `RESET` 把单个设置恢复成默认值；`DISCARD ALL` 复位整个会话，见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+- 部署级只读设置在 `SET`、`RESET` 时都返回 `55P02`，改配置文件并重启才生效；未知设置名返回 `42704`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+RESET missing_setting;
+-- ERROR: 55P02
+SET hyleon_metadata_backend = 'memory';
+```
+
+```text
+ERROR:  42704
+ERROR:  55P02
+```
+
+- `55P02` 是“设置不能在会话里改”；`42704` 是“参数名不存在”。两者都发生在绑定阶段，不会改动当前会话。
+- 部署级只读设置的完整名单与来源看 `pg_settings` 的 `context` 列，见[配置索引](/appendixes/config-index/)。
+
+## 4. 显式事务的开合
+
+显式事务用 `BEGIN` 开始、`COMMIT` 结束、`ROLLBACK` 撤销；每条语句默认自动提交，只有显式事务内的多条语句才共享提交点。事务内可以执行 DML，写入在提交前对其他会话不可见，写它的会话在事务内读得到自己的修改：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (3, 'archived');
+SELECT count(*) AS inside_tx FROM public.events;
+COMMIT;
+SELECT count(*) AS after_commit FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ inside_tx
+-----------
+         3
+(1 row)
+
+COMMIT
+ after_commit
+--------------
+            3
+(1 row)
+```
+
+- `BEGIN` 与 `START TRANSACTION` 等价，`COMMIT` 与 `END` 等价，`ROLLBACK` 与 `ABORT` 等价；可以写 `READ ONLY` 或 `READ WRITE` 声明访问模式。
+- 事务内 `INSERT` 之后查询 `count(*)` 变成 3：写它的会话在事务里读到自己未提交的写入；其他会话要等 `COMMIT` 之后才看到第 3 行。
+- 没有进行中的事务时执行 `COMMIT` 或 `ROLLBACK` 返回 `25P01` 警告并打印命令标签，不会开启事务：
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT;
+ROLLBACK;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+```
+
+- 数据库级 DDL（`CREATE`/`DROP DATABASE`）、`RESTORE`、`PURGE` 与维护语句在显式事务里被拒绝，报 `0A000`；事务进入失败状态，后面的语句返回 `25P02`。表、schema、索引与列 DDL 则随事务提交或回滚：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE t_in_tx_db LOCATION '/tmp/hyleon-example/t_in_tx_db';
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+```
+
+- 数据库级 DDL 与维护语句必须在自动提交下执行；放进事务会让整条语句被拒绝，事务进入失败状态。表、schema、索引与列 DDL 随事务提交或回滚。
+- 序列是例外：序列定义可随事务回滚，但已经取出的号不随回滚退回，见[序列完整指南](/sql-language/guides/sequences/)。
+- 保存点当前不支持（语法报 `42601`），用整事务回滚、幂等写入或应用层补偿替代。
+
+## 5. 失败事务只影响当前会话
+
+事务里第一条失败语句之后，后续语句直接返回 `25P02`，直到回滚；另一条连接不受影响，照常查询。会话 A 在事务里执行一条报错语句，再执行一条普通查询并回滚：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL'
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SELECT * FROM public.no_such_table;
+SELECT 1 AS after_error;
+ROLLBACK;
+SELECT 1 AS recovered;
+SQL
+```
+
+```text
+SET
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ recovered
+-----------
+         1
+(1 row)
+```
+
+- `SELECT * FROM public.no_such_table` 报 `42P01`；同一事务里的下一条 `SELECT 1` 不执行，直接返回 `25P02`。
+- `ROLLBACK` 之后会话恢复正常，下一条语句照常返回结果。
+- 另一个会话在 A 开着失败事务期间照常读写它自己的对象，失败状态只属于当前连接。
+
+驱动应当把事务标记为失败并立即回滚，不要在失败事务里继续重试；重连或回滚后重试。错误消息与 SQLSTATE 分开看：SQLSTATE 是稳定契约，消息文本可能随版本调整。
+
+## 6. 事务内的写入对其他会话不可见
+
+先准备一张基线表 `public.vis_demo`，写一行已提交的行：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.vis_demo;
+PURGE TABLE IF EXISTS public.vis_demo;
+CREATE TABLE public.vis_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.vis_demo VALUES (1, 'base');
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+会话 A 开显式事务写入第 2 行并保持事务打开一段时间；会话 B 在等待期间查询，只看到已提交的行。A 提交后，B 再查就多出这一行：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/session-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.vis_demo VALUES (2, 'pending');
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+sleep 1
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT count(*) AS visible FROM analytics.public.vis_demo;"
+wait $A
+cat /tmp/hyleon-example/session-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT count(*) AS visible_after FROM analytics.public.vis_demo;"
+```
+
+```text
+ visible
+---------
+       1
+(1 row)
+
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+ visible_after
+---------------
+             2
+(1 row)
+```
+
+- 事务提交前，B 只看到已提交的行；A 提交后 B 的下一次查询立刻看到新行。
+- `pg_sleep(2)` 只是让 A 停在事务里一小会儿，方便 B 在等待期间查询；实际使用时可以换成任意让 A 停在事务里的操作。
+- 显式事务在第一条语句执行时取一个固定快照：事务里的查询读这个快照加上本事务自己的未提交修改；一个连接开着事务时，其他连接提交的写入对它的事务内查询不可见，要等事务结束后的新查询才看得到。
+
+## 7. 跨会话的 DDL 可见性
+
+DDL 是自动提交的，提交后立即对其他连接可见。会话 A 建表并写入一行，B 立即能读到；A 删表后，B 再查报 `42P01`：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/ddl-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.xvis (id BIGINT);
+INSERT INTO public.xvis VALUES (1);
+SELECT pg_sleep(2);
+DROP TABLE public.xvis;
+SQL
+A=$!
+sleep 1
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT count(*) AS during FROM analytics.public.xvis;"
+wait $A
+cat /tmp/hyleon-example/ddl-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -v VERBOSITY=sqlstate -c "SELECT count(*) FROM analytics.public.xvis;"
+```
+
+```text
+ during
+--------
+      1
+(1 row)
+
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+DROP TABLE
+ERROR:  42P01
+```
+
+- 建表与写入对其他会话立即可见；`DROP TABLE` 是逻辑删除，按名不可见（`42P01`），对象状态可在 `pg_catalog.pg_relations` 看到。
+- 数据库级 DDL 与维护语句必须在自动提交下执行；在一个会话的事务里它们会报 `0A000`。表、schema、索引与列 DDL 随事务提交或回滚。
+- 另一个会话想继续用这张表时，先确认对象状态，必要时 `RESTORE TABLE` 或改用新表。
+
+## 8. 只读 catalog 拒绝写入
+
+会话 B 连到只读 catalog（示例实例挂载了只读的 `hyleon_ro`）时读正常；先确认当前 catalog：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon_ro -c "SELECT current_database() AS catalog;"
+```
+
+```text
+ catalog
+----------
+ hyleon_ro
+(1 row)
+```
+
+在同一个只读 catalog 上建表，返回 `25006`；这与会话 A 在可写 catalog 上做什么无关：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon_ro -v VERBOSITY=sqlstate -c "CREATE TABLE public.ro_probe (id BIGINT);"
+```
+
+```text
+ERROR:  25006
+```
+
+- 只读 catalog 的写请求（DDL、DML、维护）返回 `25006`，读不受影响。
+- `pg_database` 的 `ownership` 与 `state` 是只读边界的核对入口：`read-only` 的 catalog 写请求返回 `25006`；`hyleon_ro` 来自部署配置里的 `ownership = "read-only"`，`analytics` 是本地示例 catalog。在只读连接上查它：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon_ro -c "SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;"
+```
+
+```text
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+```
+
+- 连到哪个 catalog 由连接串的库名决定；同一个实例可以同时挂可写与只读 catalog，见[安全与只读访问](/tutorial/security/)与[数据库管理](/tutorial/admin-databases/)。
+- 想让某个账号只能读时，给它只读 catalog 的连接串，不要给它可写 catalog 再靠约定。
+
+## 9. 两个会话同时写同一张表
+
+两个会话各自往同一张表追加一行，最终都能查到；写入按提交顺序追加，不会互相覆盖。先建表：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.writers;
+PURGE TABLE IF EXISTS public.writers;
+CREATE TABLE public.writers (id BIGINT, writer VARCHAR);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+```
+
+会话 A 在后台写入第 1 行后停一会儿，B 在此期间写入第 2 行：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/session-w1.log 2>&1 <<'SQL' &
+USE analytics;
+INSERT INTO public.writers VALUES (1, 'w1');
+SELECT pg_sleep(2);
+SQL
+W1=$!
+sleep 1
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL'
+USE analytics;
+INSERT INTO public.writers VALUES (2, 'w2');
+SQL
+wait $W1
+cat /tmp/hyleon-example/session-w1.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT id, writer FROM analytics.public.writers ORDER BY id;"
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+ id | writer
+----+--------
+  1 | w1
+  2 | w2
+(2 rows)
+```
+
+- 两个会话的追加都落库，按 `id` 排序可见两行；谁先提交谁先出现。
+- 一个事务写过的多张表一起提交或一起回滚；见[事务与写入语义](/sql-language/guides/transactions/)。
+- 并发 DDL 撞上其他会话修改过的对象记录时返回 `40001`，客户端整体重试事务；重试前重新读取对象状态。
+
+## 10. 常见错误与限制
+
+| 场景 | 实测 SQLSTATE 或行为 | 处理 |
+| --- | --- | --- |
+| 连接不存在的库或角色 | 连接阶段 `FATAL`，不建立会话 | 核对库名与可用库列表、角色名 |
+| 事务提交前写入 | 其他会话看不到；写它的会话在事务内读得到自己的未提交修改 | 在另一个连接上提交后再查询确认 |
+| 事务内其他会话的提交 | 不可见：事务的快照在第一条语句时取，事务内查询读快照加本事务自己的修改 | 事务结束后用新查询读取 |
+| 失败事务里继续执行语句 | `25P02`，只影响当前会话 | 立即 `ROLLBACK`，换连接或重连 |
+| 事务里的数据库级 DDL | `0A000`，事务进入失败状态 | 在自动提交下执行数据库级 DDL；表 DDL 随事务 |
+| 事务外 `COMMIT` 或 `ROLLBACK` | `25P01` 警告，打印命令标签 | 不需要处理 |
+| 只读 catalog 写入 | `25006` | 换可写 catalog，不重试 |
+| 会话里改部署级只读设置 | `55P02` | 改配置文件并重启 |
+| 会话里设置未知参数 | `42704` | 对照 `pg_settings` 与配置索引 |
+
+- 并发 DDL：两个会话同时创建同名对象，后到者报 `42P07`（`CREATE`）；`DROP` 之后另一会话再建同名对象也会命中这组错误。
+- 不支持保存点（`42601`）；需要部分回滚时用整事务回滚或应用层补偿。
+- 一个事务写多张表时，这些表作为一个整体提交或回滚；提交前其他会话看不到本次事务的任何写入。
+
+## 11. 排查步骤
+
+1. 记录连接串里的库名、当前 catalog、`current_schema()` 与 `search_path`。
+2. 连接失败先看错误类型：库不存在、角色不存在或启动参数被拒都发生在连接阶段。
+3. 语句失败按 SQLSTATE 分区：`42P01` 对象不存在、`25P02` 失败事务、`0A000` 不支持、`25006` 只读、`55P02` 只读设置。
+4. 写完排查后记住 `ROLLBACK`，不要停在失败事务里。
+5. 跨会话问题先用 `pg_relations` 确认对象状态，再核对提交顺序。
+
+| 现象 | 先查 | 常见 SQLSTATE |
+| --- | --- | --- |
+| 连不上 | 库名、角色名、启动参数 | 连接阶段 `FATAL` |
+| 查不到刚写入的行 | 写入会话是否已提交、是否在事务里 | — |
+| 事务里后续语句全错 | 是否已有一条语句失败 | `25P02` |
+| 事务里建库或维护失败 | 是否为 catalog 级/生命周期 DDL 或维护语句 | `0A000` |
+| 写入只读 catalog 失败 | 连接串的库名 | `25006` |
+| 改设置失败 | 设置是否部署级只读、名字是否存在 | `55P02`、`42704` |
+
+## 12. 检查清单
+
+- 能说出连接阶段与查询阶段各自会拒绝什么。
+- 知道会话级设置与部署级只读设置的区别，会用 `RESET` 恢复默认值。
+- 能按 `BEGIN` → 写入 → `COMMIT` 走完一个事务并核对提交前后行数。
+- 知道失败事务只影响当前连接，并会立即 `ROLLBACK`。
+- 能解释事务内写入对其他会话不可见、事务的快照在第一条语句时取、其他会话的提交要等事务结束后的新查询才可见。
+- 能核实只读 catalog 的写边界与 `25006`。
+- 能复现两个会话同时追加到同一张表的最终结果。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 13. 相关
+
+- [事务与回滚](/tutorial/transactions/)：显式事务边界、失败状态与生命周期 DDL。
+- [多会话并发与写入可见性](/tutorial/concurrency-and-sessions/)：会话隔离、跨会话 DDL 与并发写入。
+- [连接与 psql](/clients/connecting-and-psql/)：连接参数、会话语义与脚本用法。
+- [会话上下文与会话身份实测](/sql-language/guides/session-context/)：会话身份、编号、`search_path` 与临时 schema。
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)：设置分层、`pg_settings` 对照与预处理语句。
+- [常见错误排查](/tutorial/errors/)：按 SQLSTATE 定位错误并回归。
+- [安全与只读访问](/tutorial/security/)：只读 catalog 与访问边界。

@@ -1,0 +1,500 @@
+---
+title: VACUUM
+description: 回收数据集中保留集合之外的旧版本文件。
+sidebar:
+  order: 20
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`VACUUM` 删除保留集合之外的旧版本与无引用文件，把数据集占用的磁盘收回来。它只做版本清理，不合并数据片段；与普通数据库的 `VACUUM` 语义不同。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；示例在 `analytics` 库的 `public` schema 下执行。
+
+<Diagram
+src="/diagrams/vacuum.svg"
+darkSrc="/diagrams/vacuum-dark.svg"
+alt="VACUUM syntax diagram"
+/>
+
+## 语法
+
+```text
+vacuum = "VACUUM" , [ "TABLE" ] , [ target , [ with_assignments ] ] ;
+```
+
+- `VACUUM`：清理当前默认库全部 `live` 表的旧版本。
+- `VACUUM [TABLE] <target>`：清理一个表或一个数据集路径；`TABLE` 可省略。
+- 以上形式加 `WITH (key = value, ...)`：只能跟在有目标的形态后。
+
+## 参数
+
+| 参数 | 取值 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `<target>` | 1-3 段表名，或单引号数据集路径 | 表名按 `search_path` 补全；路径直接指向数据集。 | 目标不合法时返回 `42601`；表不存在返回 `58030`。 |
+| `TABLE` | 关键字 | 可以省略；显式写时后面必须跟目标。 | `VACUUM TABLE` 后没有目标返回 `42601`。 |
+| `WITH (...)` | `key = value` 列表 | 选项值转成 JSON 后交给服务端；键名在此不校验。 | 无目标时写 `WITH` 返回 `42601`；未知键或非法值返回 `58030`。 |
+| `older_than_seconds` | 整数秒，默认 0 | 只清理早于该时长的版本。 | 负数返回 `58030`。 |
+| `retain_n_versions` | 正整数 | 至少保留的版本数。 | 与保留集合冲突时返回 `58030`。 |
+| `delete_unverified` | BOOLEAN，默认 `false` | 是否把无法验证的旧文件也纳入删除。 | 传非法值返回 `58030`。 |
+| `error_if_tagged_old_versions` | BOOLEAN，默认 `true` | 遇到带 tag 的旧版本时报错还是跳过。 | 传非法值返回 `58030`。 |
+
+## 描述
+
+- `VACUUM` 只看保留集合：当前版本与保留策略覆盖的旧版本会留下，其余旧版本与无引用文件被删除。
+- 它不合并数据片段，也不重写数据文件。需要整理片段时先跑 [OPTIMIZE](/sql-language/other-statements/optimize/)。
+- 结果返回 `Operation`、`Target`、`MetricsJSON` 三列；清理指标随数据与实例变化，字段结构如下：
+
+| `MetricsJSON` 字段 | 含义 |
+| --- | --- |
+| `bytes_removed` | 本次删除的旧版本与无引用文件的字节数；没有可回收内容时为 0 |
+| `old_versions` | 本次删除的旧版本数 |
+| `mem_wal_generations_removed` | 随旧版本一起清理的缓冲写入（MemWAL）代数 |
+| `mem_wal_bytes_removed` | 清理的 MemWAL 字节数 |
+| `mem_wal_wal_entries_removed` | 清理的 MemWAL WAL 条目数 |
+
+- 表默认开启缓冲写入（MemWAL），`MetricsJSON` 总带 `mem_wal_*` 三项；没有可清理的 WAL 时这三项为 0，不会省略。
+- 只往表里 `INSERT` 时写入先落在 MemWAL 里、不产生新的数据版本；`VACUUM` 这时清的是 WAL 条目（`mem_wal_bytes_removed`、`mem_wal_wal_entries_removed` 非 0，`bytes_removed` 与 `old_versions` 为 0）。产生旧版本的是 `UPDATE`、`DELETE`、`OPTIMIZE` 这类提交新版本的语句。
+- 裸 `VACUUM` 逐个清理当前默认库全部 `live` 表，每个表一行，按表在元数据存储中的顺序返回；表多时结果的顺序不保证，需要稳定顺序时逐表写 `VACUUM TABLE <table>`。
+- 首词为 `VACUUM` 的语句都走这条语句；`VACUUM FULL` 返回 `42601`，提示改用 `OPTIMIZE <target>`。
+- 必须在自动提交下执行；显式事务内返回 `0A000`。
+- 只读 catalog 上 `VACUUM` 不报错，返回 0 行结果（`Operation`/`Target`/`MetricsJSON` 只有表头）；写入仍按只读边界返回 `25006`。
+- 没有后台自动清理：不执行这条语句，旧版本文件会一直留在存储上。
+
+## 常见场景
+
+各场景的 SQL 块自带准备：先删掉同名表再建表写入，不依赖上一节的残留对象。`Target` 列是数据集的实际位置，`bytes_removed`、`old_versions` 与 `mem_wal_*` 随实例、数据与执行次数变化，示例值按当前输出记录，不跨环境比较绝对值。
+
+### 1. 写表后清理旧版本
+
+建表并写入两行后，表上有一个预置数据版本；第一次 `VACUUM` 回收它的文件。`Target` 是表对应的数据集路径：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'created'), (2, 'processed');
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Operation |                  Target                   |                                                           MetricsJSON
+-----------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":385,"old_versions":1,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+- `bytes_removed` 与 `old_versions` 非 0，说明这次清掉了建表时预置的旧版本。
+- `DROP TABLE` 之后紧跟一句 `PURGE TABLE IF EXISTS`：删除是逻辑删除，先清掉同名残留才能按原位置重建表。
+
+### 2. 再次清理已无内容可清
+
+建表、写入并第一次 `VACUUM` 之后，再 `INSERT` 一行并连续执行两次 `VACUUM`：`INSERT` 只写 MemWAL，第一次清理掉一条 WAL 记录（`mem_wal_wal_entries_removed` 为 1），第二次已无内容可清，指标全 0：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'created'), (2, 'processed');
+VACUUM TABLE analytics.public.events;
+INSERT INTO public.events VALUES (3, 'archived');
+VACUUM TABLE analytics.public.events;
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Operation |                  Target                   |                                                           MetricsJSON
+-----------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":386,"old_versions":1,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                  Target                   |                                                            MetricsJSON
+-----------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":0,"old_versions":0,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":1032,"mem_wal_wal_entries_removed":1}
+(1 row)
+
+ Operation |                  Target                   |                                                          MetricsJSON
+-----------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":0,"old_versions":0,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+`mem_wal_bytes_removed` 的值取决于这次写入的大小与实例的 WAL 状态；`bytes_removed` 与 `old_versions` 为 0 说明这次没有旧版本可回收。
+
+### 3. 更新与删除后的回收
+
+`UPDATE` 与 `DELETE` 提交新版本，旧版本要等 `VACUUM` 才回收；`OPTIMIZE` 先合并片段，`VACUUM` 再删掉被替换的旧版本与 WAL 代数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b'), (3, 'c');
+DELETE FROM public.events WHERE id = 2;
+OPTIMIZE TABLE analytics.public.events;
+VACUUM TABLE analytics.public.events;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":4349,"old_versions":5,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":34302,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ id | label
+----+-------
+  1 | a
+  3 | c
+(2 rows)
+```
+
+`DELETE` 只写删除标记，`OPTIMIZE` 物化删除，`VACUUM` 回收旧版本文件；三条语句都不改变剩余的行 `1` 与 `3`。`MetricsJSON` 里的片段数与字节数随数据变化，按当前输出核对。
+
+### 4. 保留窗口
+
+`retain_n_versions` 至少保留指定数量的版本，其余旧版本才回收。下面的表连续 `UPDATE` 两次后有三个旧版本：`retain_n_versions = 2` 留下最近两版并回收更早的，再收紧到 1 时再回收一版，最后没有内容可清：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a');
+UPDATE public.events SET label = 'b' WHERE id = 1;
+UPDATE public.events SET label = 'c' WHERE id = 1;
+VACUUM TABLE analytics.public.events WITH (retain_n_versions = 2);
+VACUUM TABLE analytics.public.events WITH (retain_n_versions = 1);
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":2217,"old_versions":3,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":34080,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ Operation |                  Target                   |                                                            MetricsJSON
+-----------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":1100,"old_versions":1,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ Operation |                  Target                   |                                                          MetricsJSON
+-----------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":0,"old_versions":0,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+`older_than_seconds` 只清理早于该时长的版本；`delete_unverified = true` 会删除无法校验的旧文件，只在确认没有并发读者时使用；`error_if_tagged_old_versions = false` 遇到带 tag 的旧版本时跳过而不报错。
+
+### 5. 整库清理
+
+省略目标时 `VACUUM` 逐个清理当前默认库的全部 `live` 表，每个表一行。下面的库里有两张表：`events` 只有一次写入，`labels` 被 `UPDATE` 过，分到各自一条指标行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a');
+CREATE TABLE public.labels (id BIGINT, name VARCHAR);
+INSERT INTO public.labels VALUES (1, 'x');
+UPDATE public.labels SET name = 'y' WHERE id = 1;
+VACUUM;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":386,"old_versions":1,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+ vacuum    | /tmp/hyleon-example/analytics/labels.lance | {"bytes_removed":2211,"old_versions":3,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":34076,"mem_wal_wal_entries_removed":0}
+(2 rows)
+```
+
+- 结果按表逐行返回，`Target` 是每张表的数据集路径；不需要保留 `events_idx` 这类索引时也可以只建表。
+- 两条指标加在一起的 `bytes_removed` 才是整库这次回收的字节数；有表没有可清内容时那一行全 0。
+
+### 6. 数据集路径目标
+
+`<target>` 也可以直接写单引号的数据集路径，与写表名走同一套保留集合；路径按部署里的位置书写：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+VACUUM TABLE '/tmp/hyleon-example/analytics/events.lance';
+```
+
+```text
+SET
+ Operation |                  Target                   |                                                          MetricsJSON
+-----------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":0,"old_versions":0,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+路径目标不经过 `search_path` 补全；表名与路径指向同一张表时输出格式一致。
+
+### 7. 错误场景（实测）
+
+先建出目标表，再执行一组预期报错的语句。`VACUUM FULL` 已移除，返回 `42601`；裸 `VACUUM` 后写 `WITH` 返回 `42601`；`VACUUM TABLE` 后缺目标返回 `42601`；负秒数、非法布尔值、未知键与不存在的表返回 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+```
+
+`psql` 默认不在错误处中止，后续错误按执行顺序连续输出：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+VACUUM FULL analytics.public.events;
+-- ERROR: 42601
+VACUUM WITH (older_than_seconds = 0);
+-- ERROR: 42601
+VACUUM TABLE;
+-- ERROR: 58030
+VACUUM TABLE analytics.public.events WITH (older_than_seconds = -1);
+-- ERROR: 58030
+VACUUM TABLE analytics.public.events WITH (delete_unverified = 'maybe');
+-- ERROR: 58030
+VACUUM TABLE analytics.public.events WITH (unknown_key = 1);
+-- ERROR: 58030
+VACUUM TABLE analytics.public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+```
+
+### 8. 事务与只读边界
+
+先建出目标表，再分别看事务与只读 catalog 两条边界。显式事务里执行 `VACUUM` 返回 `0A000`，`ROLLBACK` 后在自动提交下才能执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+VACUUM TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+只读 catalog 上写入返回 `25006`，`VACUUM` 不报错、返回 0 行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_vacuum (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+VACUUM;
+USE analytics;
+```
+
+```text
+SET
+ Operation | Target | MetricsJSON
+-----------+--------+-------------
+(0 rows)
+
+SET
+```
+
+- 只读 catalog 上的 `VACUUM` 返回空结果集：没有可写的 catalog，也就没有可清理的版本。
+- 事务里报 `0A000` 后事务被标记为失败，下一条语句前先 `ROLLBACK`；`ROLLBACK` 之后的语句才能在自动提交下执行。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 42601 | 使用已移除的 `VACUUM FULL`，裸 `VACUUM` 后写 `WITH`，或 `VACUUM TABLE` 后缺目标。 | 改用 [OPTIMIZE](/sql-language/other-statements/optimize/)；先给目标；补目标或写成裸 `VACUUM`。 |
+| 58030 | 键名未知、值为负、布尔值非法，或表/路径不存在。 | 只使用本页列出的键与合法值；核对目标表名或路径。 |
+| 0A000 | 在显式事务里执行。 | 提交事务后单独执行。 |
+| 25006 | 只读 catalog 上的写入；`VACUUM` 本身在只读 catalog 上返回 0 行、不报错。 | 换可写 catalog。 |
+| 旧版本仍在 | 只跑了 `OPTIMIZE`。 | 再执行一次 `VACUUM`。 |
+| 数据片段仍很多 | 只跑了 `VACUUM`。 | 再执行一次 `OPTIMIZE`。 |
+| 表刚建出就执行 `VACUUM` 返回全 0 | 没有超出保留集合的版本可清。 | 正常现象；先写入或 `UPDATE` 出旧版本再清。 |
+| 只有 `INSERT` 时 `bytes_removed` 为 0 | 写入落在 MemWAL 里，不产生旧数据版本。 | 看 `mem_wal_*` 三项；需要回收旧版本先 `UPDATE`、`DELETE` 或 `OPTIMIZE`。 |
+
+## 相关
+
+- [OPTIMIZE](/sql-language/other-statements/optimize/)
+- [ANALYZE TABLE](/sql-language/other-statements/analyze-table/)
+- [PURGE](/sql-language/ddl/purge/)
+- [空间与回收操作](/tutorial/admin-space-and-maintenance/)

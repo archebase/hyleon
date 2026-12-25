@@ -1,0 +1,946 @@
+---
+title: Transaction snapshots and concurrent write conflicts, measured
+description: "When an explicit transaction takes its snapshot and what it can see, how concurrent writes to the same table conflict: pure appends never conflict, a rewrite conflicts with any concurrent write to that table, what DDL and maintenance statements do when they meet an open transaction, and how a conflicted session rolls back and retries."
+sidebar:
+  order: 66
+---
+
+## Scope of This Page
+
+This page covers what happens when two or more connections write to the same instance at once: which statement starts the fixed snapshot an explicit transaction reads from, whether a transaction can see a write another session committed just now, which session succeeds and which one gets `40001` when two connections write the same table, which kinds of writes never conflict, how DDL and maintenance statements behave against a concurrent transaction, and how a session rolls back and retries after a conflict.
+
+- Transaction boundaries, rollback and failed state are in [Transactions and rollback](/en/tutorial/transactions/) and [Transactions and write semantics](/en/sql-language/guides/transactions/).
+- The introductory drill on per-session settings and on uncommitted writes staying invisible is in [Multiple sessions and write visibility](/en/tutorial/concurrency-and-sessions/).
+- SQLSTATE classes and decisions are in [Errors](/en/appendixes/errors/); read-only boundaries are in the [Read-only modes, sessions and boundaries guide](/en/sql-language/guides/read-only-operations/); maintenance statements are in the [Data maintenance complete guide](/en/sql-language/guides/data-maintenance/).
+
+The examples run on an isolated verification instance that mounts the writable `hyleon` catalog and the read-only `hyleon_ro` catalog. Multi-connection scenarios use two real `psql` processes: session A runs in the background and pauses inside its transaction, session B writes while A waits, and then A's log is printed. Output was captured with `psql -X -P pager=off` and stripped of trailing spaces; scripts with `-- ERROR:` markers start with `\set VERBOSITY sqlstate` and keep only `ERROR:  <SQLSTATE>`. The `pg_sleep` duration only sets the overlap window; the text does not depend on absolute timing. Each concurrent script writes a readiness marker with `\! echo ready > /tmp/hyleon-example/<name>-ready` after session A's first write statement and waits for that marker before starting session B, instead of relying on a fixed sleep to win the race. Each section's preparation block drops and purges same-named objects first, then creates a table and inserts fixed rows, so it can be replayed on its own.
+
+## 1. Conflict Rules at a Glance
+
+| Scenario | Result | Handling |
+| --- | --- | --- |
+| Two sessions both append (`INSERT`, `COPY FROM`) to the same table | Both succeed and both sets of rows persist | Nothing to retry |
+| One session rewrites (`UPDATE`, `DELETE`, `TRUNCATE`) while another session writes the same table | The rewriting transaction gets `40001`: at the conflicting statement (the later writer) or at `COMMIT` (the rewriting transaction arrived first but the other transaction committed first) | Roll back the whole transaction and retry; re-read the latest data before retrying |
+| The append starts first and the rewrite commits first | The rewrite succeeds; the append transaction gets `40001` at `COMMIT`, but its row was published together with that rewrite commit | Look the business key up once before retrying to avoid duplicate inserts |
+| Two sessions write different tables | Both succeed | Nothing to do |
+| One session only reads while another writes | The read succeeds and sees the committed version inside its own transaction snapshot | End the transaction or start a new one if you need the latest value |
+| DDL (`ALTER TABLE`, `CREATE INDEX`) against a concurrent write to the same table | The later writer gets `40001` | Retry the whole transaction |
+| Maintenance statements such as `OPTIMIZE` against a concurrent transaction | The later writer gets `40001` | Run maintenance after the writing sessions finish |
+| A transaction reading its own writes | Always sees its own uncommitted changes | Other sessions see them only after commit |
+
+- The deciding factor is the kind of write: an append-only write does not overwrite existing rows, so appends never conflict with each other; rewriting existing rows builds on the current data version and conflicts with any concurrent write to the same table.
+- Only the later party fails; the first party commits as usual. The loser rolls back its whole transaction and retries.
+- The table above covers tables without a primary key (including `UNIQUE`-only tables). Concurrent DML, `TRUNCATE` and `OPTIMIZE` on a table with `PRIMARY KEY` do not take part in `40001` conflict decisions: both sessions succeed, and each row keeps the first committed write; concurrent DDL on a primary-key table still conflicts, at `COMMIT`. See [Primary-key tables and concurrent writes, measured](/en/sql-language/guides/primary-key-tables-and-concurrency/) for the measurements.
+
+## 2. Prepare the Example Database
+
+The block below creates the `analytics` database and the `public.conflict_demo` table with two rows (`1, 10` and `2, 20`). Sections 3 and 4 share this table; every later section creates its own table:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.conflict_demo;
+PURGE TABLE IF EXISTS public.conflict_demo;
+CREATE TABLE public.conflict_demo (id BIGINT, v BIGINT);
+INSERT INTO public.conflict_demo VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `CREATE DATABASE`, `PURGE` and `DROP TABLE` return the server's real `ok` result set (`(0 rows)`), not pseudo output; `CREATE TABLE` and `INSERT 0 2` are command tags.
+- The two rows are the starting point for the next sections: section 3 reads `1, 10` and `2, 20`, and the first write in section 4 changes `id = 1` to `11`.
+
+## 3. Transaction Snapshot: the Committed Version at the First Statement
+
+An explicit transaction takes a snapshot when its first statement runs, and later queries in the transaction read that snapshot rather than the latest commit. Session A reads once inside its transaction and pauses for 2 seconds; meanwhile session B changes `id = 1` from `10` to `11` and commits; A reads again and still sees `10`; only after A commits does a new transaction read `11`:
+
+```bash
+rm -f /tmp/hyleon-example/snapshot-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/snapshot-a.log 2>&1 <<'SQL' &
+USE analytics;
+BEGIN;
+SELECT id, v FROM analytics.public.conflict_demo ORDER BY id;
+\! echo ready > /tmp/hyleon-example/snapshot-a-ready
+\! sleep 2
+SELECT id, v FROM analytics.public.conflict_demo ORDER BY id;
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/snapshot-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+UPDATE analytics.public.conflict_demo SET v = 11 WHERE id = 1;
+SQL
+wait $A
+cat /tmp/hyleon-example/snapshot-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_demo ORDER BY id;
+SQL
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+SET
+BEGIN
+ id | v
+----+----
+  1 | 10
+  2 | 20
+(2 rows)
+
+ id | v
+----+----
+  1 | 10
+  2 | 20
+(2 rows)
+
+COMMIT
+SET
+ id | v
+----+----
+  1 | 11
+  2 | 20
+(2 rows)
+```
+
+- The output first shows B's `UPDATE` (`SET`, a `Count` result set and `UPDATE 1`) and then A's log: both queries in A see `v = 10`, so B's update is invisible inside A's transaction.
+- After A commits, the next transaction (the autocommit query in `psql` here) reads `v = 11`; a single statement outside a transaction reads the latest committed version at that moment.
+- The snapshot is taken when the transaction's first statement executes, not at `BEGIN`: if you pause after `BEGIN` while another session commits and only then run the first query, that commit is visible; once a query or write has run in the transaction, the snapshot is fixed.
+- A writing transaction takes its snapshot the same way: the first write fixes it, later reads and writes use that snapshot, and any commit from another session after that snapshot makes the conflict decision hold, as the next section shows.
+- Read-only transactions and plain reads never conflict and never block writes; they just read committed versions through their own snapshot.
+
+## 4. Two Sessions Rewriting the Same Table: the Later Writer Gets `40001`
+
+Continuing from the previous section's data (`v = 11` and `20`). Session A opens a transaction and changes `id = 2` to `12`, then pauses; session B runs an `UPDATE` on `id = 1` while A waits:
+
+```bash
+rm -f /tmp/hyleon-example/conflict-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_demo SET v = 12 WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/conflict-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.conflict_demo SET v = 13 WHERE id = 1;
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_demo ORDER BY id;
+SQL
+```
+
+```text
+SET
+ERROR:  40001
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+ id | v
+----+----
+  1 | 11
+  2 | 12
+(2 rows)
+```
+
+- B's `UPDATE` is rejected when the statement runs; session B is a single autocommit statement, so it gets `40001` directly with no other side effect, and the value `13` B wanted to write never lands.
+- A's rewrite commits as usual: `id = 2` becomes `12`, and `id = 1` is still `11` (the value B wrote in section 3; A's snapshot predates it, but A never touched `id = 1`, so there is no conflict).
+- Conflicts are scoped to a **table**: on the same table, any write by another session after this transaction's snapshot (appends included) makes the rewriting transaction fail, regardless of which rows it writes. B changed `id = 1` and A changed `id = 2`, yet they conflict.
+- If B runs that `UPDATE` inside an explicit transaction too, it gets `40001` at the statement in the same way; from then on B's session returns `25P02` until `ROLLBACK`, see section 9.
+- When two sessions rewrite the same table, only one can commit and the other retries its whole transaction.
+
+## 5. Append vs Rewrite: First Committer Wins, the Rewriting Transaction Gets `40001` at `COMMIT`
+
+Prepare a table first. Session A opens a transaction and rewrites `id = 1`, then pauses; session B appends a row while A waits (autocommit). Here the **append commits first**: B succeeds and A gets `40001` at `COMMIT`, so none of A's changes land:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_commit;
+PURGE TABLE IF EXISTS analytics.public.conflict_commit;
+CREATE TABLE analytics.public.conflict_commit (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_commit VALUES (1, 10);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-commit-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-commit-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_commit SET v = 11 WHERE id = 1;
+\! echo ready > /tmp/hyleon-example/conflict-commit-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-commit-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+INSERT INTO analytics.public.conflict_commit VALUES (2, 20);
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-commit-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_commit ORDER BY id;
+SQL
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+ERROR:  40001
+SET
+ id | v
+----+----
+  1 | 10
+  2 | 20
+(2 rows)
+```
+
+- The output first shows B's append (`INSERT 0 1`) and then A's log: A's `UPDATE` and `pg_sleep` return normally and `COMMIT` reports `40001`.
+- A's rewrite does not take effect: `id = 1` is still `10` and only B's appended `id = 2` persists. An append does not need to read existing data, so committing first wins; the rewriting transaction checks at commit, sees a commit on the same table after its snapshot, and fails as a whole.
+- When both sides append there is no conflict, see the next section; when both sessions rewrite existing rows, the one that took its snapshot and committed first wins and the later committer fails at `COMMIT`, or the later writer fails at the statement (section 4).
+- For the transaction state after a conflict statement or `COMMIT` returns `40001`, see section 9.
+
+### 5.1 Append First, Rewrite Commits First: a Rejected Append Transaction May Still Leave Its Row
+
+The reverse order: session A appends a row inside a transaction and pauses, and session B rewrites `id = 1` and commits while A waits. Here the **rewrite commits first**: B succeeds and A's `COMMIT` gets `40001`. But A's appended row is already in the table — B's rewrite commit published A's pending append along with it.
+
+```bash
+rm -f /tmp/hyleon-example/conflict-append-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-append-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO analytics.public.conflict_commit VALUES (2, 20);
+\! echo ready > /tmp/hyleon-example/conflict-append-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SELECT id, v FROM analytics.public.conflict_commit ORDER BY id;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-append-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_commit SET v = 11 WHERE id = 1;
+COMMIT;
+SQL
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_commit ORDER BY id;
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-append-a.log
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+SET
+ id | v
+----+----
+  1 | 11
+  2 | 20
+(2 rows)
+
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+ERROR:  40001
+ id | v
+----+----
+  1 | 11
+  2 | 20
+(2 rows)
+```
+
+- The output first shows B's rewrite (`UPDATE 1`, `COMMIT`), then a third connection's query (`1 | 11`, `2 | 20`, while A's transaction is still open), and finally A's log: `INSERT 0 1` and `pg_sleep` return normally, `COMMIT` reports `40001`, and the `SELECT` still sees `2 | 20`.
+- The third connection already sees row 2 while A has not reached `COMMIT`; A then gets `40001`, but the row does not disappear. So `40001` only says "this transaction did not turn out to be the committer" and does **not** mean the transaction left nothing behind — look the business key up once before retrying (`SELECT` or a unique constraint) so you do not insert twice.
+- This does not contradict section 6 (append-only writes never conflict): pure appends never conflict with each other, but an append conflicts with a rewrite; when handling a conflict, treat "a conflict happened" and "the transaction left rows behind" as separate judgments.
+
+## 6. Two Append-Only Sessions Never Conflict
+
+An append-only write does not read existing rows or change an existing version, so appends never conflict with each other. Create the table first; session A appends a row inside a transaction and pauses, and session B appends a row while A waits. Both commit:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_append;
+PURGE TABLE IF EXISTS analytics.public.conflict_append;
+CREATE TABLE analytics.public.conflict_append (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_append VALUES (1, 10);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-append-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-append-a.log 2>&1 <<'SQL' &
+USE analytics;
+BEGIN;
+INSERT INTO analytics.public.conflict_append VALUES (2, 20);
+\! echo ready > /tmp/hyleon-example/conflict-append-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-append-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+INSERT INTO analytics.public.conflict_append VALUES (3, 30);
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-append-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_append ORDER BY id;
+SQL
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+ id | v
+----+----
+  1 | 10
+  2 | 20
+  3 | 30
+(3 rows)
+```
+
+- B's append commits first and A's append still commits after the wait; all three rows are in the table, as the `id` ordering shows.
+- `COPY ... FROM` is an append write too and never conflicts with `INSERT` just as `INSERT` does not conflict with itself.
+- Once a transaction contains any rewriting statement (`UPDATE`, `DELETE`, `TRUNCATE`), the whole transaction counts as a rewrite, see sections 5 and 8.
+
+## 7. Concurrent Writes to Different Tables Do Not Interfere
+
+Conflicts are per table: when two sessions write different tables, each succeeds even if both are inside transactions. Create both tables first; session A rewrites `public.conflict_a` and session B rewrites `public.conflict_b`, and both commit:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_a;
+PURGE TABLE IF EXISTS analytics.public.conflict_a;
+DROP TABLE IF EXISTS analytics.public.conflict_b;
+PURGE TABLE IF EXISTS analytics.public.conflict_b;
+CREATE TABLE analytics.public.conflict_a (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_a VALUES (1, 10);
+CREATE TABLE analytics.public.conflict_b (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_b VALUES (1, 100);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-ab-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-ab-a.log 2>&1 <<'SQL' &
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_a SET v = 11 WHERE id = 1;
+\! echo ready > /tmp/hyleon-example/conflict-ab-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-ab-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_b SET v = 200 WHERE id = 1;
+COMMIT;
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-ab-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT 'a' AS tbl, id, v FROM analytics.public.conflict_a
+UNION ALL
+SELECT 'b', id, v FROM analytics.public.conflict_b
+ORDER BY tbl, id;
+SQL
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+ tbl | id |  v
+-----+----+-----
+ a   |  1 |  11
+ b   |  1 | 200
+(2 rows)
+```
+
+- B commits first and A commits afterwards: both tables keep their rewrite, with no `40001`.
+- When one transaction writes several tables, each table is compared against other sessions by the same rule; if any one of them conflicts, the whole transaction is treated as conflicting and all tables roll back together before the retry.
+- The qualified name decides the table, even across schemas: `analytics.public.conflict_a` and `analytics.public.conflict_b` are two different tables; the same qualified name is the same table.
+
+## 8. DDL and Maintenance Statements Against a Concurrent Transaction
+
+Statements such as `ALTER TABLE`, `CREATE INDEX` and `OPTIMIZE` also record changes per table, so they are mutually exclusive with concurrent writes by other sessions to the same table. Create the table first; while session A has a rewriting transaction open, session B runs `ALTER TABLE ... ADD COLUMN` and gets `40001` at the statement:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_ddl;
+PURGE TABLE IF EXISTS analytics.public.conflict_ddl;
+CREATE TABLE analytics.public.conflict_ddl (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_ddl VALUES (1, 10);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-ddl-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-ddl-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_ddl SET v = 11 WHERE id = 1;
+\! echo ready > /tmp/hyleon-example/conflict-ddl-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-ddl-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE analytics.public.conflict_ddl ADD COLUMN w BIGINT DEFAULT 0;
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-ddl-a.log
+```
+
+```text
+SET
+ERROR:  40001
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+```
+
+- `ALTER TABLE` gets `40001` at the statement and A's rewrite commits as usual; the column is not added.
+- DDL against **another table** (for example `CREATE TABLE` a new table or changing a different table) does not conflict with A's transaction; both succeed.
+- `CREATE INDEX` and `OPTIMIZE` get `40001` in the same spot (while A has a rewriting transaction open): both record a change on the table's data version. `ANALYZE TABLE` only reads the current version and writes a statistics summary, so it does not conflict with a concurrent transaction.
+- `DELETE` is a rewrite: session A `DELETE`s a row in a transaction while session B runs `UPDATE` on the same table, and B's `UPDATE` gets `40001`:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_del;
+PURGE TABLE IF EXISTS analytics.public.conflict_del;
+CREATE TABLE analytics.public.conflict_del (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_del VALUES (1, 10), (2, 20);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-del-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-del-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+DELETE FROM analytics.public.conflict_del WHERE id = 2;
+\! echo ready > /tmp/hyleon-example/conflict-del-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-del-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.conflict_del SET v = 99 WHERE id = 1;
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-del-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_del ORDER BY id;
+SQL
+```
+
+```text
+SET
+ERROR:  40001
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+SET
+ id | v
+----+----
+  1 | 10
+(1 row)
+```
+
+- `TRUNCATE` is a rewrite too: A `TRUNCATE`s inside a transaction, B's concurrent `UPDATE` gets `40001`, and the table is empty after A commits.
+- An `UPDATE` that matches no rows (`UPDATE 0`) still counts as a rewrite: it still takes the table's write record and conflicts with concurrent writes.
+- When two sessions run DDL on the same object at once (for example both `ALTER TABLE ... ADD COLUMN`), the later writer gets `40001` too; a same-name `CREATE TABLE` collision lands on `42P07`, see [Errors](/en/appendixes/errors/).
+
+## 9. After a Conflict: Session State, Rollback and Retry
+
+### 9.1 A Conflict at the Statement: the Session Continues and Can Retry
+
+Create the table first. After session B's autocommit `UPDATE` gets `40001` at the statement, the session stays usable. Once A has committed, running the same `UPDATE` again succeeds:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_retry;
+PURGE TABLE IF EXISTS analytics.public.conflict_retry;
+CREATE TABLE analytics.public.conflict_retry (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_retry VALUES (1, 10);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-retry-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-retry-a.log 2>&1 <<'SQL' &
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_retry SET v = 11 WHERE id = 1;
+\! echo ready > /tmp/hyleon-example/conflict-retry-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-retry-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE analytics.public.conflict_retry SET v = 12 WHERE id = 1;
+SQL
+wait $A
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+UPDATE analytics.public.conflict_retry SET v = 12 WHERE id = 1;
+SQL
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+SELECT id, v FROM analytics.public.conflict_retry ORDER BY id;
+SQL
+cat /tmp/hyleon-example/conflict-retry-a.log
+```
+
+```text
+SET
+ERROR:  40001
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+SET
+ id | v
+----+----
+  1 | 12
+(1 row)
+
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+COMMIT
+```
+
+- B's first `UPDATE` reports `40001` and after A commits B's next run of the same statement succeeds; the final value is `v = 12`.
+- Before retrying, read the latest data once (retrying the `UPDATE` directly works too here) to confirm the value still matches what you expect; retry the whole transaction, not just the failed statement.
+- If B runs the `UPDATE` inside an explicit transaction and gets `40001`, its later statements report `25P02`; `ROLLBACK` to end the failed transaction first, then open a new transaction and retry the whole unit of work.
+
+### 9.2 A Conflict at `COMMIT`: the Commit Fails and the Transaction Ends
+
+Create the table first. Session A's rewriting transaction gets `40001` at `COMMIT`: the commit does not happen, all of A's changes are discarded and the transaction ends. A's next query returns normally (reading the data after B's commit), and a further `ROLLBACK` only produces a `25P01` warning:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.conflict_commit_state;
+PURGE TABLE IF EXISTS analytics.public.conflict_commit_state;
+CREATE TABLE analytics.public.conflict_commit_state (id BIGINT, v BIGINT);
+INSERT INTO analytics.public.conflict_commit_state VALUES (1, 10);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```bash
+rm -f /tmp/hyleon-example/conflict-state-a-ready
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/conflict-state-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+UPDATE analytics.public.conflict_commit_state SET v = 11 WHERE id = 1;
+\! echo ready > /tmp/hyleon-example/conflict-state-a-ready
+SELECT pg_sleep(2);
+COMMIT;
+SELECT id, v FROM analytics.public.conflict_commit_state ORDER BY id;
+ROLLBACK;
+SELECT 1 AS after_rollback;
+SQL
+A=$!
+for i in $(seq 1 100); do [ -f /tmp/hyleon-example/conflict-state-a-ready ] && break; sleep 0.05; done
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon <<'SQL' 2>&1
+USE analytics;
+INSERT INTO analytics.public.conflict_commit_state VALUES (2, 20);
+SQL
+wait $A
+cat /tmp/hyleon-example/conflict-state-a.log
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ pg_sleep(2)
+-------------
+
+(1 row)
+
+ERROR:  40001
+ id | v
+----+----
+  1 | 10
+  2 | 20
+(2 rows)
+
+WARNING:  25P01
+ROLLBACK
+ after_rollback
+----------------
+              1
+(1 row)
+```
+
+- After `COMMIT` returns `40001` the transaction is already over (a failed commit is equivalent to a rollback); the next `SELECT` runs normally and reads the two rows after B's write, with no `25P02`.
+- Running `ROLLBACK` afterwards is redundant: with no active transaction it only reports `WARNING:  25P01` and prints `ROLLBACK`, leaving later statements unaffected.
+- To retry, `BEGIN` again and replay the whole transaction; re-read the data first, because B's write may have changed the row's value.
+
+## 10. Error Branches and SQLSTATE
+
+| Scenario | SQLSTATE | Notes |
+| --- | --- | --- |
+| Rewrite conflicts with a concurrent write on the same table (the later writer) | `40001` | Returned at the conflicting statement; an explicit transaction then returns `25P02` until `ROLLBACK` |
+| Rewriting transaction arrived first, the append commits first, the rewrite conflicts at `COMMIT` | `40001` | The commit does not take effect, the transaction ends, all changes are discarded |
+| Append started first, rewrite commits first, the append conflicts at `COMMIT` | `40001` | The appended row was already published with the rewrite commit and stays in the table; query the business key before retrying |
+| Continuing to run statements in the failed transaction after a conflict | `25P02` | `ROLLBACK` first, then retry the whole transaction |
+| Running `ROLLBACK` when the transaction has already ended | `25P01` (warning) | Harmless; it only prints `ROLLBACK` |
+| Two sessions concurrently `CREATE TABLE` the same name | `42P07` | A name collision, unrelated to write conflicts; pick another name |
+| Writing to a read-only catalog | `25006` | Unrelated to concurrency; use a writable catalog |
+| Running catalog-level DDL or maintenance inside a transaction | `0A000` | Unrelated to concurrency; run it under autocommit |
+
+- `40001` is a **transient** error: roll back the whole transaction and retry later; do not retry just the failed statement, and do not keep sending statements after the conflict.
+- `40001` differs from `25P02`: the former is the conflict itself, the latter is a transaction that has already failed and accepts only `ROLLBACK`.
+- The `retry the transaction` wording in the message text is only a hint; branch on SQLSTATE and never match the message text.
+
+## 11. Limits and Notes
+
+- Conflict decisions are per table and per transaction snapshot: any write by another session after this snapshot counts as a conflict, regardless of which row it writes and whether it appends or rewrites.
+- These rules cover tables without a primary key. Concurrent DML, `TRUNCATE` and `OPTIMIZE` on a table with `PRIMARY KEY` do not take part in `40001` conflict decisions (both sessions succeed and each row keeps the first committed write); only DDL still conflicts, at `COMMIT`. See [Primary-key tables and concurrent writes, measured](/en/sql-language/guides/primary-key-tables-and-concurrency/) for the measurements.
+- Concurrent append-only writes never conflict and are not checked for uniqueness; use a unique constraint or `ON CONFLICT` when you need uniqueness, see [Constraints and uniqueness](/en/tutorial/constraints-and-uniqueness/).
+- There is no "lock the table" or "wait for the other transaction" behaviour: a second session's write fails immediately with `40001` and does not queue behind the first transaction.
+- A long transaction keeps an old snapshot; other sessions' writes are not blocked by it, but the long transaction is more likely to hit `40001` when it commits; keep transaction windows short and move read-only queries outside transactions.
+- An explicit transaction sees one fixed snapshot: it cannot read rows another session committed after the snapshot. End the transaction or start a new one when you need the latest value.
+- `40001` does not mean the transaction left nothing behind: when the append starts first and the rewrite commits first, the appended row is published with the rewrite commit (section 5.1); query the business key before retrying to avoid duplicate inserts.
+- Bound retry loops and back off; repeated `40001` usually means several sessions are contending for a hot table, so stagger writes at the application level or shorten transactions.
+- DDL and maintenance statements take part in conflict decisions too, see section 8; schedule bulk maintenance in the write lull.
+
+## 12. Related
+
+- [Transactions and rollback](/en/tutorial/transactions/): explicit transaction boundaries, rollback and failed transactions.
+- [Multiple sessions and write visibility](/en/tutorial/concurrency-and-sessions/): the introductory multi-session drill and per-session settings.
+- [Primary-key tables and concurrent writes, measured](/en/sql-language/guides/primary-key-tables-and-concurrency/): primary-key tables stay out of `40001` conflict decisions under concurrent writes, the first commit per row wins, and the lock statements with their lock-free alternatives.
+- [Transactions and write semantics](/en/sql-language/guides/transactions/): commit granularity, multi-table transactions, versions and rollback.
+- [Writes and fragment cache](/en/internals/writes-and-fragments/): the internal view from a write to version advancement.
+- [Data maintenance complete guide](/en/sql-language/guides/data-maintenance/): `OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`.
+- [Errors](/en/appendixes/errors/): classes and handling for `40001`, `25P02` and `25P01`.

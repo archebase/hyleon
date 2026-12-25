@@ -1,0 +1,365 @@
+---
+title: 空间与回收操作
+description: 用可重跑的准备块与实测步骤做空间的观察、压实、回收、统计刷新与索引维护，并给出维护窗口顺序、错误分支与限制。
+sidebar:
+  order: 56
+---
+
+## 本章范围
+
+本页把容量问题当成一次可复核的操作：先取空间基线，再写入与删除观察回收量变化，按“压实 → 回收 → 统计”的顺序执行，核对索引覆盖，最后验证结果。每一步都能在同一个隔离实例上从上到下重跑，并附实测输出。语句语法与完整示例见 [OPTIMIZE](/sql-language/other-statements/optimize/)、[VACUUM](/sql-language/other-statements/vacuum/) 与 [ANALYZE TABLE](/sql-language/other-statements/analyze-table/)，存储原理见[存储与生命周期](/administration/storage-and-lifecycle/)。
+
+输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；字节数、`MetricsJSON`、数据集版本与快照编号随实例、数据与执行次数变化，示例只表示列名与量级。
+
+## 1. 准备：可重跑的一组对象
+
+本页接续[观测与健康检查](/tutorial/admin-observability/)留下的 `analytics.public.events` 表（2 行）与 `events_idx` 索引；在全新实例上先按顺序跑[观测与健康检查](/tutorial/admin-observability/)，或直接从这一块开始。这个准备块先切回默认 catalog、清掉上一轮留下的库和对象，再建库、建表、写入两行、建索引并写统计摘要。准备块前后的 `reclaimable_bytes` 就是后面各节对比的基线。
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (label);
+ANALYZE TABLE analytics.public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      40539 | lance-version:000000000004
+(1 row)
+```
+
+- `DROP DATABASE` 只打 tombstone，`PURGE DATABASE` 才移除行与文件，所以后面的 `CREATE DATABASE IF NOT EXISTS` 总是从空位置开始。
+- `DROP TABLE` 与 `PURGE TABLE` 在建表前清掉旧表和文件；`IF EXISTS` 让这段可以安全重跑。
+- `MetricsJSON` 与 `ANALYZE TABLE` 的七列摘要每次执行都变；照抄列名，不照抄具体数值。
+
+## 2. 观察基线
+
+写入后先取一次基线：当前版本引用多少字节、下一次 `VACUUM` 会移除多少字节。先删一行让回收量离开起始值，再读两项口径：
+
+```sql
+USE analytics;
+DELETE FROM public.events WHERE id = 2;
+SELECT count(*) AS rows_left FROM public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ rows_left
+-----------
+         1
+(1 row)
+
+ live_bytes | reclaimable_bytes
+------------+-------------------
+       1670 |              1769
+(1 row)
+```
+
+- `pg_reclaimable_bytes` 是下一次 `VACUUM` 会移除的字节；删除一行后它上升，说明旧版本文件在等待回收。
+- `live_bytes` 是当前版本引用的文件字节；查询时从数据集元信息计算，不落库。
+- 表名按限定名文本传入；三部分名加 `::regclass` 会返回空值。
+- 删除先返回 `Count` 结果行，再返回 `DELETE 1` 标签；按执行顺序把两者都记进输出，和 psql 打印的一致。
+
+## 3. 压实（OPTIMIZE）
+
+压实合并 fragment 并物化删除标记，不回收磁盘；输出是 `Operation`/`Target`/`MetricsJSON` 三列：
+
+```sql
+USE analytics;
+OPTIMIZE TABLE analytics.public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+```
+
+- `MetricsJSON` 里的 `fragments_removed` 与 `fragments_added` 是这次压实合并的 fragment 数；数值随数据与写入次数变化。
+- 压实后 `pg_reclaimable_bytes` 不会下降；回收是下一步的 `VACUUM`。
+- `OPTIMIZE` 默认内联维护已有索引；只维护索引时用 `CREATE INDEX` 的维护模式，见下面第 7 节[索引维护](#7-索引维护)。
+
+## 4. 回收（VACUUM）
+
+`VACUUM` 删除旧版本与不在保留集里的未引用文件；之后 `pg_reclaimable_bytes` 回到 0：
+
+```sql
+USE analytics;
+VACUUM TABLE analytics.public.events;
+SELECT pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+SELECT count(*) AS rows_left FROM public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":8456,"old_versions":7,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":34302,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ reclaimable_bytes
+-------------------
+                 0
+(1 row)
+
+ rows_left
+-----------
+         1
+(1 row)
+```
+
+- `bytes_removed`、`old_versions` 与 `mem_wal_*` 描述这一次回收，随执行次数变化；判断效果看 `reclaimable_bytes` 是否归零，不看单个数字。
+- 回收不改数据：`rows_left` 与回收前一致。
+- 只有旧版本被移除后 `pg_reclaimable_bytes` 才是 0；`OPTIMIZE` 不能替代 `VACUUM`。
+- `VACUUM TABLE` 与 `OPTIMIZE` 一样返回 `Operation`/`Target`/`MetricsJSON` 三列，`Operation` 为 `vacuum`。
+
+## 5. 统计刷新（ANALYZE TABLE）
+
+写完、删完或压实后刷新统计摘要；规划时的行数估算来自它。摘要是单行、七列的结果：
+
+```sql
+USE analytics;
+ANALYZE TABLE analytics.public.events;
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         1 |              1 |       3694 | lance-version:000000000008
+(1 row)
+```
+
+- `row_count`、`fragment_count` 与 `disk_bytes` 是分析时的快照；`snapshot_id` 把摘要绑定到一个数据集版本。
+- 统计不会在后台自动跑：写完没跑 `ANALYZE TABLE`，估算仍用旧分布。
+- 列名照实测抄；列宽随版本变化，照抄前重新采集。
+- 删除并回收后摘要的 `row_count` 降到实际行数、`disk_bytes` 缩到新的活字节；摘要里仍是删除前的行数，说明它已陈旧。
+
+## 6. 维护窗口里的顺序
+
+例行维护顺序固定：`OPTIMIZE` → `VACUUM` → 索引维护（`CREATE INDEX` 模式）→ `ANALYZE TABLE`。维护语句必须在自动提交下执行；显式事务里报 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+VACUUM TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+| 顺序 | 语句 | 作用 | 不做 |
+| --- | --- | --- | --- |
+| 1 | `OPTIMIZE` | 合并 fragment、物化删除 | 回收磁盘 |
+| 2 | `VACUUM` | 删除旧版本与未引用文件 | 改数据 |
+| 3 | `CREATE INDEX ... (mode = ...)` | 维护已有索引 | 压实数据 |
+| 4 | `ANALYZE TABLE` | 写统计摘要 | 维护索引 |
+
+- 维护、备份与升级互斥：一次窗口只排一种。
+- 维护前记基线（空间三项口径与行数），结束后对比；失败时记录 SQLSTATE、最小语句与对象状态。
+- 只读 catalog 上的维护报 `25006`；在可写 catalog 上做维护。
+
+## 7. 索引维护
+
+索引随写入增长并留下覆盖缺口；`CREATE INDEX` 的维护模式用同名索引声明并刷新覆盖。通过 `pg_catalog.hyleon_index` 看索引覆盖：
+
+```sql
+USE analytics;
+SELECT index_name, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+SET
+ index_name | covered_fragments | uncovered_fragments
+------------+-------------------+---------------------
+ events_idx | {1}               | {}
+(1 row)
+```
+
+- `covered_fragments` 与 `uncovered_fragments` 是 fragment 编号列表；存在未覆盖的 fragment 时，受影响的查询仍要扫描它们。
+- 每次写入与维护后 fragment 编号都会变：看 `uncovered_fragments` 是否为空，不看编号值。
+- 维护模式的语法、参数与返回值见 [CREATE INDEX](/sql-language/ddl/create-index/) 的维护一节；完整实测见[维护](/administration/maintenance/)。
+- 只读实例不允许维护；写多的表少带索引以减少维护面。
+
+## 8. 维护失败分支
+
+回收相关的代码路径按具体 SQLSTATE 失败；处置前先记下类别：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.no_such_table;
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+ANALYZE TABLE analytics.public.no_such_table;
+-- ERROR: 42804
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (label) WITH (mode = 'bogus');
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE OR REPLACE TABLE public.events_ro (id BIGINT, label VARCHAR);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `OPTIMIZE TABLE` 对不存在的表报 `58030`；`VACUUM TABLE` 与 `ANALYZE TABLE` 对不存在的表报 `42P01`。
+- `CREATE INDEX ... WITH (mode = ...)` 的未知模式值报 `42804`；取值清单见语句页。
+- 任何写操作（含维护）打到只读 catalog 都报 `25006`；在可写 catalog 上做维护。
+- 维护语句必须在自动提交下执行；显式事务里报 `0A000`，`ROLLBACK` 后不留部分效果。
+
+## 9. 限制与失败方式
+
+| 场景 | 行为 | 处置 |
+| --- | --- | --- |
+| 显式事务里的维护语句 | `0A000`；回滚后改自动提交重跑 | 维护语句单独发 |
+| 只读 catalog 上的维护 | `25006` | 在可写 catalog 上做 |
+| 维护参数写错 | `58030` 或 `42601`；看语句页 | 按语句页的限制一节改 |
+| `VACUUM` 后空间没降 | 确认对象是 live、路径与保留策略正确 | 跑 `ANALYZE` 看摘要与行数 |
+| 统计摘要不更新 | 没跑 `ANALYZE TABLE` | 写入后手工跑一次 |
+| `OPTIMIZE TABLE` 打在不存在的表上 | `58030` | 核对限定表名与 catalog |
+
+- 没有后台维护：不发语句就没有压实或回收；由外部调度器执行维护语句。
+- 维护语句返回三列，`CREATE INDEX` 返回 `Mode`/`Target`/`MetricsJSON`；列名照实测抄。
+- 高影响操作（`PURGE`、`VACUUM`）先说明影响并确认备份可读。
+
+## 10. 清理示例对象
+
+维护窗口结束时清理本页创建的对象，让下一轮从准备块重新开始：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+- 先 `DROP DATABASE` 再 `PURGE DATABASE` 会移除元数据存储行与位置上的文件；`IF EXISTS` 让这段可以安全重跑。
+- `PURGE` 之后 `analytics` 行从 `pg_database` 消失，随后的筛选查询返回 `(0 rows)`。
+- 其他 catalog 仍在读同一个位置时不要 `PURGE`；先用 `SHOW DATABASES` 确认。
+
+## 11. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么 `OPTIMIZE` 没释放空间 | `OPTIMIZE` 只压实；回收要接着跑 `VACUUM` |
+| 为什么 `pg_reclaimable_bytes` 不是 0 | 旧版本文件还没被回收；`VACUUM` 后归 0 |
+| 维护能放在一个事务里吗 | 不能；显式事务报 `0A000` |
+| 维护后行数变了吗 | 没变；`VACUUM` 不改数据 |
+| `ANALYZE TABLE` 要定期跑吗 | 写完或变更后跑；估算与摘要不会自动刷新 |
+| 索引维护和 `OPTIMIZE` 是什么关系 | `OPTIMIZE` 内联维护已有索引；独立维护用 `CREATE INDEX` 模式 |
+| 为什么每轮后覆盖的 fragment 编号会变 | fragment 被压实与回收重写；看 `uncovered_fragments` 是否为空，不看编号 |
+
+## 相关
+
+- [运维操作总览](/tutorial/admin-operations-overview/)
+- [观测与健康检查](/tutorial/admin-observability/)
+- [OPTIMIZE](/sql-language/other-statements/optimize/)
+- [VACUUM](/sql-language/other-statements/vacuum/)
+- [ANALYZE TABLE](/sql-language/other-statements/analyze-table/)
+- [存储与生命周期](/administration/storage-and-lifecycle/)
+- [维护](/administration/maintenance/)

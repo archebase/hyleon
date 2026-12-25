@@ -1,0 +1,523 @@
+---
+title: Migration guide
+description: Steps, differences, measured verification and error codes for migrating from PostgreSQL or other relational databases to Hyleon.
+sidebar:
+  order: 10
+---
+
+Migration has four phases: assess, export, load, verify, and only then cut over. Keep the source database available until cutover as a rollback path. The examples on this page run step by step on `analytics` and `analytics.public.events`; every SQL block is followed by its `psql -X -P pager=off` output with trailing spaces stripped. See the [capability matrix](/en/appendixes/capability-matrix/) for boundaries and [SQL compatibility and differences](/en/appendixes/sql-compatibility/) for SQL differences.
+
+Steps 1–5 run in order on one instance and their output is captured in sequence: steps 1 and 2 clean up same-named objects before creating them, step 3 loads data into the table from step 2, step 4 builds the index and step 5 checks the same table. Step 4 uses `IF NOT EXISTS` and can be rerun; step 6 and the measured blocks below it either clean up first or only read, so they can run on their own. `MetricsJSON`, `size_bytes` and `dataset_version_*` vary with the instance, data and execution history; the text explains what the fields mean, so do not compare absolute values across environments.
+
+## Pre-migration assessment
+
+| Item | Confirm |
+| --- | --- |
+| Objects | Database, schema, table, view, sequence, index, constraint, function and trigger inventory |
+| Data volume | Total rows, largest table, row size, need for batched loading |
+| Queries | Window, CTE, JSON, array, regex and retrieval queries; mark rewrites against the [capability matrix](/en/appendixes/capability-matrix/) |
+| Transactions | Flows depending on database-level DDL (`CREATE`/`DROP DATABASE`) or maintenance statements together with DML in one transaction; table, schema, index and column DDL can share a transaction with DML |
+| Constraints | Which uniqueness relies on database enforcement; use `ON CONFLICT` or strict mode |
+| Clients | Drivers, pools and bulk-write methods; self-test per [Drivers](/en/clients/drivers/) |
+| Rollback | Cutover window, source read-only time and rollback criteria |
+| Rewrites | Read [SQL compatibility and differences](/en/appendixes/sql-compatibility/) first and mark each statement needing changes |
+
+## PostgreSQL migration steps
+
+The six steps run in order: create the catalog, create tables, load data, create indexes, verify, cut over. Each step gives the SQL block first, then its measured output and notes.
+
+### 1 Create catalog
+
+Drop any same-named database first, then create `analytics` at the example location `/tmp/hyleon-example/analytics`; `USE` switches the session default catalog and `CREATE SCHEMA IF NOT EXISTS public` ensures the default schema exists:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+```
+
+- `CREATE DATABASE` registers the database in the metadata store and returns an `ok` result set; `DROP DATABASE` and `PURGE DATABASE` return the same shape, and `IF EXISTS` keeps reruns quiet.
+- Omitting `LOCATION` uses the deployment default storage location; without a configured default it is required. Locations are normalized: `/tmp/hyleon-example/analytics`, the trailing-slash form and the `file://` form all name the same database.
+- `USE analytics` switches the session default catalog and returns the `SET` command tag; unqualified object names resolve in `analytics` from then on.
+- Run only in autocommit: `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` in an explicit transaction return `0A000`.
+
+### 2 Create tables
+
+Export source DDL with `pg_dump --schema-only` and rewrite per the capability matrix: remove unsupported storage clauses and object types, split multi-column indexes into single-column ones. The block below drops any old `events` in `analytics` and creates the rewritten table: four columns, `id`, `label`, `payload` as `JSON` and `created_at` as `TIMESTAMPTZ`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT,
+  label VARCHAR,
+  payload JSON,
+  created_at TIMESTAMPTZ
+);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+```
+
+- `DROP TABLE` leaves a tombstone and `PURGE TABLE` really removes the old table and data; both print a command tag or an `ok` result set, recorded as measured.
+- Primary and unique constraints can stay: they are recorded and shown in system catalogs, and table creation prints `NOTICE:  01000` saying the constraint is recorded only and not enforced by the write path. Overwrite-by-key on primary-key tables and append behavior on UNIQUE-only tables are measured in [Constraint behavior measured](#constraint-behavior-measured).
+- To register an existing dataset or point at external storage use `CREATE TABLE ... LOCATION`; see [CREATE TABLE ... LOCATION](/en/sql-language/ddl/create-table-location/).
+- Table DDL commits or rolls back with the transaction; `CREATE`/`DROP DATABASE`, `RESTORE`, `PURGE` and maintenance statements run under autocommit only.
+
+### 3 Load data
+
+Prefer COPY with CSV. Prepare a CSV on the migration host (header `id,label,payload,created_at`, `payload` a double-quoted JSON string) and load it with `\copy`, which reads the file on the client. `\copy` accepts only a 1–2 part table name, not the three-part `analytics.public.events`:
+
+```bash
+cat > /tmp/hyleon-example/events.csv <<'CSV'
+id,label,payload,created_at
+1,alpha,"{""kind"":""order""}",2024-01-01 00:00:00+00
+2,beta,"{""kind"":""refund""}",2024-01-02 00:00:00+00
+CSV
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+\copy public.events (id, label, payload, created_at) FROM '/tmp/hyleon-example/events.csv' WITH (FORMAT csv, HEADER true)
+SELECT count(*) AS rows FROM analytics.public.events;
+```
+
+```text
+SET
+COPY 2
+ rows
+------
+    2
+(1 row)
+```
+
+- `\copy` returns the `COPY 2` command tag, where the number is the rows loaded in this run; check the total with `SELECT count(*)` afterwards.
+- Server-side `COPY public.events FROM '/tmp/hyleon-example/events.csv' WITH (FORMAT csv, HEADER true)` reads a server path and prints a `Count` table (`Count` column plus `(1 row)`) instead; use driver COPY FROM STDIN to stream large loads.
+- A column list matches by position; a malformed CSV (for example an unterminated quote or a row with the wrong column count) returns `22P04` (`bad_copy_file_format`).
+- Load into an empty table before creating indexes; on load failure restart the whole batch instead of adding indexes while writing.
+
+### 4 Create indexes
+
+Create indexes after loading data to reduce write amplification. Indexes are single-column; create separate indexes for columns frequently filtered together. The block builds `events_idx` on `created_at` and then lists the index row with `SHOW INDEXES`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX IF NOT EXISTS events_idx ON analytics.public.events (created_at);
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1368,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type |  columns   | rows_indexed | size_bytes | details
+------------+------------+------------+--------------+------------+---------
+ events_idx | BTREE      | created_at |            2 |       1368 | {}
+(1 row)
+```
+
+- `CREATE INDEX` returns three columns: `Mode` is `create`, `Target` is the actual dataset location, and `MetricsJSON` carries `rows_indexed`, `size_bytes` and `dataset_version_*` that vary with data and execution history.
+- `SHOW INDEXES FROM analytics.public.events` returns the index columns; `SHOW INDEXES` returns fixed columns only, so query `pg_catalog.hyleon_index` and `pg_catalog.pg_indexes` for coverage and definitions.
+- Multi-column and `UNIQUE` indexes return `0A000`; split them into single-column indexes and leave uniqueness to `ON CONFLICT` or strict unique mode, see [Common rewrites](#common-rewrites).
+- Retrieval index usage and parameters are in [Vector search](/en/sql-language/vector-search/) and [Full-text search](/en/sql-language/full-text-search/).
+
+### 5 Verify
+
+After loading and index creation, verify in four checks: row count and time range, a sample by business field, a filter on a `payload` field, and column types from `information_schema.columns`. The queries continue from the steps above and also run on their own:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS rows, min(created_at) AS first_at, max(created_at) AS last_at FROM analytics.public.events;
+SELECT count(*) FROM analytics.public.events WHERE payload->>'kind' = 'order';
+SELECT column_name, data_type FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+ rows |        first_at        |        last_at
+------+------------------------+------------------------
+    2 | 2024-01-01 00:00:00+00 | 2024-01-02 00:00:00+00
+(1 row)
+
+ count_star()
+--------------
+            1
+(1 row)
+
+ column_name |        data_type
+-------------+--------------------------
+ id          | bigint
+ label       | character varying
+ payload     | jsonb
+ created_at  | timestamp with time zone
+(4 rows)
+```
+
+- The first statement checks row count and time range; the `count(*)` column is named `count_star()`, and `min`/`max` on `TIMESTAMPTZ` return offset-bearing strings.
+- The second filters on `payload->>'kind'` to reconcile per-kind counts against the source; a `JSON` column displays as `jsonb` in `information_schema.columns`, and the catalog value type is authoritative.
+- The third checks column names and types. Filtering only by `table_schema` and `table_name` matches same-named tables in several catalogs, so add `table_catalog` to narrow it.
+- Then query source and target together to compare row counts, time ranges and sample details; check constraint declarations are readable (`information_schema.columns` and `pg_catalog` queries should rerun after pool migration).
+
+### 6 Cut over
+
+Before cutover, confirm the target instance's catalog mounts and the session's default database and schema:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW DATABASES;
+SELECT current_database(), current_schema();
+```
+
+```text
+   name    | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+
+ current_database() | current_schema()
+--------------------+------------------
+ hyleon              | public
+(1 row)
+```
+
+- `SHOW DATABASES` lists mounted catalogs and locations; `analytics` points at the example location set in step 1, while `hyleon` and `hyleon_ro` depend on the deployment.
+- Set `dbname` to the target catalog name (`analytics` here) in the connection string so the session default database is the target; `current_database()` and `current_schema()` confirm where the session lands.
+- After switching connection strings to Hyleon, set the source read-only and keep a rollback window; watch SQLSTATE distribution and slow queries, branching per [Error codes](/en/appendixes/errors/).
+- On rollback switch connection strings back; replay data written to Hyleon idempotently by business key rather than relying on transaction rollback.
+
+## Key differences
+
+| Topic | PostgreSQL | Hyleon | Migration handling |
+| --- | --- | --- | --- |
+| Object model | One instance, many databases | Connection parameter selects default catalog; database name is catalog name | Set `dbname` to catalog; names have at most 3 parts |
+| Object lifecycle | DROP deletes immediately | DROP is logical; RESTORE recovers and PURGE physically cleans | Cleanup scripts use PURGE; accidental drops use RESTORE |
+| DDL transactions | Allowed in transactions | Table, schema, index, column and comment DDL commits or rolls back with the transaction; database-level DDL (`CREATE`/`DROP DATABASE`) and maintenance statements return `0A000` | Run database-level DDL and maintenance statements under autocommit; other DDL goes inside the transaction |
+| Subtransactions | SAVEPOINT supported | SAVEPOINT is a syntax error (`42601`) | Retry the whole transaction |
+| Primary/unique constraints | Enforced on write | Recorded and displayed; primary-key tables overwrite by key on plain writes, UNIQUE-only or unconstrained tables append duplicates; strict mode without `ON CONFLICT` returns `0A000` | Use `ON CONFLICT` or strict mode |
+| Indexes | Multi-column, unique, expression | Single-column; `UNIQUE` and multi-column return `0A000` | Split into single-column indexes |
+| DELETE returning rows | RETURNING supported | `DELETE ... RETURNING` returns `0A000` | Query then delete, or `MERGE ... RETURNING` |
+| EXPLAIN | Logical and physical plans | Physical plan only | Use `EXPLAIN ANALYZE` for actual rows and pushdown |
+| BLOB length | length returns integer | length returns BIGINT | Read as 64-bit integer in clients |
+| Column statistics | ANALYZE collects column stats | `ANALYZE TABLE` writes row summaries only; `pg_stats` empty | Do not rely on column stats for tuning |
+| Identifier case | Unquoted folds lowercase | Preserves spelling by default | Normalize lowercase, or set `preserve_identifier_case` |
+| Timezone | Session parameter | Defaults UTC, configurable by deployment | Verify timezone semantics after cutover |
+| Replication | Logical and physical | Not provided | Use application-level sync or dual writes |
+| Functions | Procedural languages such as PL/pgSQL | Scalar/table functions from C libraries | Move business logic to the app or implement in C |
+| Extensions | Installable extensions | Only controlled extensions and libraries | Assess dependencies, replace or remove |
+
+### Constraint behavior measured
+
+Three tables side by side: one with a primary key, one with only a `UNIQUE` declaration, one unconstrained. The primary-key and unique tables both print `NOTICE:  01000` at creation; plain writes never error, the primary-key table overwrites by key and the unique and unconstrained tables append the duplicate row:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_pk;
+PURGE TABLE IF EXISTS public.events_pk;
+DROP TABLE IF EXISTS public.events_u;
+PURGE TABLE IF EXISTS public.events_u;
+DROP TABLE IF EXISTS public.events_plain;
+PURGE TABLE IF EXISTS public.events_plain;
+CREATE TABLE public.events_pk (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO public.events_pk VALUES (1, 'a');
+INSERT INTO public.events_pk VALUES (1, 'b');
+SELECT id, label FROM public.events_pk ORDER BY id;
+CREATE TABLE public.events_u (id BIGINT UNIQUE, label VARCHAR);
+INSERT INTO public.events_u VALUES (1, 'a');
+INSERT INTO public.events_u VALUES (1, 'b');
+SELECT id, label FROM public.events_u ORDER BY id, label;
+CREATE TABLE public.events_plain (id BIGINT, label VARCHAR);
+INSERT INTO public.events_plain VALUES (1, 'a');
+INSERT INTO public.events_plain VALUES (1, 'b');
+SELECT id, label FROM public.events_plain ORDER BY id, label;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | b
+(1 row)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | a
+  1 | b
+(2 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | a
+  1 | b
+(2 rows)
+```
+
+- After two writes of the same `id`, the primary-key table holds one row with the later `label` `b`; the unique table keeps two rows, and the unconstrained table appends the duplicate too.
+- The unique table prints `NOTICE:  01000` at creation as well; the unconstrained table does not.
+- `NOTICE:  01000` records the constraint declaration at creation; it is a notice, not an error, and scripts should not branch on it.
+- To reject duplicates on write use `ON CONFLICT (<key>) DO UPDATE` / `DO NOTHING`, or enable strict unique mode; strict mode without `ON CONFLICT` returns `0A000`, see [Constraints](/en/sql-language/guides/constraints/).
+
+### Error code checks
+
+Lifecycle state errors and object-name conflicts each have a stable SQLSTATE: `PURGE` / `RESTORE` on a missing tombstone or a live object returns `42P01`, and creating a table when a live object holds the name returns `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+RESTORE TABLE analytics.public.no_such_table;
+-- ERROR: 42P07
+CREATE TABLE analytics.public.events (id BIGINT);
+-- ERROR: 42P01
+PURGE TABLE analytics.public.events;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42P01
+```
+
+| Operation | Scenario | SQLSTATE |
+| --- | --- | --- |
+| `RESTORE` | Tombstone missing | `42P01` for databases and tables, `3F000` for schemas |
+| `RESTORE` | Same-name live object exists | `42P07` |
+| `RESTORE` | Object partially purged | `55000` |
+| `PURGE` | Object still `live` or missing | `42P01` |
+| `PURGE` | Re-purging an already-purged object or object still referenced | No separate lock-conflict code is measured: missing or already-purged objects return `42P01` |
+| `PURGE` | Storage IO failure | `58030` |
+| Space functions | Statement cancelled (client cancel or timeout) | `57014` |
+| Any DDL | Read-only catalog / database-level DDL in transaction / concurrency conflict | `25006` / `0A000` / `40001` |
+
+- `42P01` and `42P07` both point at object names or state: read `pg_catalog.pg_relations.state` first, then decide between `RESTORE`, `PURGE` or a different name.
+- The three errors above run in sequence without affecting each other; the `SET` tag stays before the error lines, and output blocks record SQLSTATE only, never parsing message text.
+
+Client checklist:
+
+- Classify by SQLSTATE: `0A000` unsupported capability, `42P01`/`42P07` object name or state, `25006` read-only rejection, `57014` cancelled statement (client cancel or timeout), `40001` concurrency conflict retry.
+- Idempotent writes use `ON CONFLICT (<key>) DO UPDATE` or `DO NOTHING`; production may enable strict unique mode.
+- Catalog reads use `pg_catalog` only: `pg_class`, `pg_database`, `pg_namespace`, `pg_index`, `pg_indexes`, `pg_catalog.hyleon_index`, `pg_catalog.hyleon_table` and `pg_relations`; `SHOW` returns fixed columns, query `pg_catalog` for more.
+- Use space functions for space numbers rather than traversing object storage; `RESTORE` works only on `dropped` objects and `PURGE` is irreversible, so read `pg_relations.state` first.
+- After pool migration rerun `information_schema` and `pg_catalog` queries to confirm constraints remain readable; confirm repeatability before quantifying plans with `EXPLAIN ANALYZE`.
+
+### Common rewrites
+
+The measured block below collects the rewrites that come up most often: PostgreSQL forms for `UNIQUE` indexes, multi-column indexes, `DELETE ... RETURNING`, `SAVEPOINT`, `VACUUM FULL`, `REINDEX` and `ANALYZE`, with the SQLSTATE each one returns on Hyleon. `\set VERBOSITY sqlstate` makes every error line show only the SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+CREATE UNIQUE INDEX events_uniq ON analytics.public.events (label);
+-- ERROR: 0A000
+CREATE INDEX events_multi ON analytics.public.events (id, label);
+-- ERROR: 0A000
+DELETE FROM analytics.public.events RETURNING id;
+-- ERROR: 42601
+SAVEPOINT sp1;
+-- ERROR: 42601
+VACUUM FULL analytics.public.events;
+-- ERROR: 42601
+REINDEX TABLE analytics.public.events;
+-- ERROR: 0A000
+ANALYZE analytics.public.events;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  0A000
+```
+
+| Source form | Migration form | Measured result | Reason |
+| --- | --- | --- | --- |
+| `CREATE UNIQUE INDEX ...` | Single-column index plus `ON CONFLICT`, or app dedupe | `0A000` | Unique indexes unsupported |
+| `CREATE INDEX ... (a, b)` | One single-column index per column | `0A000` | Multi-column indexes unsupported |
+| `DELETE ... RETURNING *` | `SELECT` then `DELETE`, or `MERGE ... RETURNING` | `0A000` | DELETE does not support RETURNING |
+| `SAVEPOINT` partial rollback | Roll back whole transaction and retry | `42601` | Subtransactions unsupported |
+| `VACUUM FULL` | `OPTIMIZE TABLE` | `42601` | Not an Hyleon statement |
+| `REINDEX` | Drop and `CREATE INDEX ... WITH (mode = 'merge' \| 'consolidate')` | `42601` | Not an Hyleon statement |
+| `ANALYZE` updates column stats | `ANALYZE TABLE` writes row summaries | `0A000` | Column stats not collected |
+| `OPTIMIZE INDEX <index>` | `CREATE INDEX <index> WITH (mode = 'append' \| 'merge' \| 'retrain' \| 'consolidate')` | `42601` | Standalone statement removed |
+| Create table then write in one transaction | No rewrite needed: the table and the writes commit in one transaction | Supported | Table DDL commits or rolls back with the transaction |
+| `COPY ... FROM 'events.csv'` (relative path) | `\copy` or an absolute path | `58030` | File path resolves on the server; missing file |
+| Choose plans by column stats | Use `EXPLAIN ANALYZE` for actual plans | — | Row summaries only |
+
+Regression focus: row counts and sampled details match source (compare timestamps/numbers at source precision); ordering, aggregation and pagination of key queries match, checking plan changes with `EXPLAIN ANALYZE`; indexes and constraints visible in system catalogs, rerunning system catalog queries after pool migration; error handling branches on SQLSTATE with retry policy covering `40001` and `57014`; backups and restore drilled, reading object state before `RESTORE`/`PURGE`; maintenance scripts run in windows and after cutover run `OPTIMIZE`/`VACUUM` once before stats updates; slow-query inventory checked against source; client connections and timeouts reset for the new database and included in rollback drills.
+
+Numeric and function differences: unparameterized `numeric` precision does not fully match PostgreSQL — use explicit `numeric(p,s)` in reconciliation; integer aggregate `numeric` rounding follows PostgreSQL results — cast explicitly when fixed results are required; `length`, `octet_length` and `size` return `BIGINT` for `BLOB`, not `integer`.
+
+## Other databases
+
+Steps match PostgreSQL: export DDL/data, rewrite types and syntax, load, create indexes, verify, cut over. Map types by target semantics first and `CAST` explicitly in SQL.
+
+| Source type | Hyleon form | Notes |
+| --- | --- | --- |
+| TINYINT, SMALLINT | SMALLINT or INTEGER | Choose by range; MySQL TINYINT(1) is boolean |
+| INT, INTEGER / BIGINT | INTEGER / BIGINT | Use BIGINT above 32 bits |
+| DECIMAL, NUMERIC | DECIMAL(p, s) | Declare original precision and scale |
+| FLOAT, REAL, DOUBLE | FLOAT or DOUBLE | Choose by precision |
+| CHAR, VARCHAR, TEXT, NVARCHAR, VARCHAR2 | VARCHAR | CHAR and TEXT stored as VARCHAR |
+| DATETIME, TIMESTAMP | TIMESTAMP or TIMESTAMPTZ | Use TIMESTAMPTZ when timezone semantics needed |
+| DATE, TIME | DATE, TIME | |
+| BLOB, BYTEA, VARBINARY | BLOB | length returns byte count |
+| JSON, JSONB | JSON | Displays as `jsonb` in system catalogs |
+| ENUM, SET | VARCHAR | Enforce values in app or CHECK |
+| AUTO_INCREMENT, IDENTITY | BIGINT with sequence | Follow CREATE SEQUENCE page |
+| Arrays | LIST | Use `FLOAT[N]` or `DOUBLE[N]` fixed vectors for KNN |
+| UUID | UUID | |
+
+## Pre-migration checklist
+
+Verification checklist: row counts match source per object; sampled details match column by column at source precision; indexes and constraints visible in system catalogs; key query counts, ordering and aggregates match; pool/timeout/retry policy branches on SQLSTATE; rollback path drilled once.
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| Objects missing after connect | `dbname` is not target catalog | Use catalog name or `USE` first |
+| CREATE DATABASE in transaction returns `0A000` | Database-level DDL (`CREATE`/`DROP DATABASE`) and maintenance statements support autocommit only | Move these statements out of the transaction; table, schema, index and column DDL can stay inside |
+| Duplicate insert does not error | Primary-key tables overwrite by key; UNIQUE tables do not deduplicate | Use `ON CONFLICT` or strict mode |
+| `\copy` reports missing file | File path parsed by client | Check migration host path or use STDIN |
+| `COPY ... FROM` returns `58030` | File path resolves on the server | Put the file where the server can read it, or use `\copy` |
+| Query slower than source | Missing index or statistics | Build single-column index; inspect actual plans |
+| Identifier case differs | Unquoted identifiers preserve spelling | Normalize names or set `preserve_identifier_case` |
+| Cleanup does not delete data | DROP is logical | Use `PURGE` for physical cleanup |
+
+| Check | Pass criterion | If failing |
+| --- | --- | --- |
+| Catalog mount | Target catalog mounted by deployment or creatable; location writable | Fix deployment or create location |
+| Schema and objects | Database, schema, table, index inventory mapped | Mark untranslatable objects and define alternatives |
+| DDL rewrite | Unsupported clauses removed, multi-column indexes split, database-level DDL moved out of transactions | Rewrite item by item per capability matrix |
+| Type mapping | Every source type has target type and `CAST` plan | Complete mapping and spot-check read/write |
+| Data load | COPY path, CSV header and batch plan fixed | Validate with a small sample load |
+| Indexes and stats | Indexes built after load; plans verified with `EXPLAIN ANALYZE` | Rebuild single-column indexes and run `ANALYZE TABLE` |
+| Uniqueness policy | `ON CONFLICT` or strict unique mode decided | Assign business dedupe ownership |
+| Transaction boundaries | Database-level DDL and maintenance statements moved out of transactions; flows keeping table DDL and DML in one transaction checked for whole-transaction commit/rollback | Check each transaction boundary |
+| Rollback window | Source read-only time, connection switch and replay plan fixed | Add rollback drill |
+| Backup and restore | Source backup readable; restore drill passed | Re-back up and drill |
+| Client compatibility | Driver, pool, timeout and SQLSTATE branching self-tested | Retest per driver page |
+| Monitoring and alerts | SQLSTATE, error rate and slow query dashboards ready | Add monitoring before cutover |
+
+## Migration commands
+
+| Goal | Command or entry |
+| --- | --- |
+| Export source DDL | `pg_dump --schema-only` |
+| Client-side CSV load | `\copy public.events FROM '/tmp/hyleon-example/events.csv' WITH (FORMAT csv, HEADER true)` |
+| Server-side file load | `COPY public.events FROM '/tmp/hyleon-example/events.csv' (FORMAT csv, HEADER true)` |
+| Inspect columns and types | `information_schema.columns` ordered by `ordinal_position` |
+| Inspect object state | `SELECT object_name, state FROM pg_catalog.pg_relations ORDER BY object_name;` |
+| Inspect plans and actual rows | `EXPLAIN` and `EXPLAIN ANALYZE` |
+| Maintenance | `OPTIMIZE TABLE`, `VACUUM TABLE`, `ANALYZE TABLE` |
+| Logical export and reload | `EXPORT DATABASE` then create objects from `schema.sql` and reload with `COPY ... FROM` |
+
+- Store migration checklist, difference table and rollback steps in one change ticket before cutover; after cutover run sample queries, `EXPLAIN ANALYZE` and maintenance statements to confirm connections, objects and plans.
+- Roll back both connection strings and client config, replaying written data by idempotency key; pause source write batches during the window and keep the source read-only for at least one business cycle after cutover.
+
+## Related
+
+- [Capability matrix](/en/appendixes/capability-matrix/), [Error codes](/en/appendixes/errors/), [Statement index](/en/appendixes/statement-index/)
+- [SQL compatibility and differences](/en/appendixes/sql-compatibility/), [Glossary](/en/appendixes/glossary/)
+- [Data types](/en/sql-language/data-types/), [COPY and bulk import](/en/clients/copy-bulk-load/), [Drivers](/en/clients/drivers/)
+- [Import and export](/en/sql-language/guides/import-and-export/), [Constraints](/en/sql-language/guides/constraints/)

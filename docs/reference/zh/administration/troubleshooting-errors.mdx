@@ -1,0 +1,681 @@
+---
+title: 常见错误排查
+description: 按 SQLSTATE 分类定位常见错误、收集可复现信息、核对事务与对象状态并做回归检查。
+sidebar:
+  order: 22
+---
+
+## 本章范围
+
+本页按 SQLSTATE 归并常见错误，给出实测复现、排查顺序、恢复动作与回归检查。错误码全表见[错误码](/appendixes/errors/)；语法与参数对照语句页；客户端重试见[错误处理](/clients/error-handling/)。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+## SQLSTATE 契约
+
+- 错误消息文本会随版本调整，SQLSTATE 是稳定契约；排障与重试逻辑按 SQLSTATE 分支，不匹配消息原文。
+- psql 默认输出包含消息与 SQLSTATE；要只看 SQLSTATE，在脚本开头执行 `\set VERBOSITY sqlstate`。
+- 自动化读取错误时不要把 `psql:<file>: ERROR:` 定位前缀当成错误内容；取 `ERROR:  <SQLSTATE>` 这一行。
+- 示例错误块只写 `-- ERROR: <SQLSTATE>` 与 `ERROR:  <SQLSTATE>`，不粘完整消息文本。
+- 断线、认证、对象、事务、并发、取消与资源上限属于不同类别，处理方式不同。
+
+## 错误类别
+
+| 类别 | SQLSTATE | 处理方向 |
+| --- | --- | --- |
+| 解析与语法 | `42601`、`42704` | 对照语句页、关键字表与配置索引 |
+| 对象与状态 | `42P01`、`42P07`、`42P04`、`3D000` | 核对对象名、catalog 与对象状态 |
+| 类型与参数 | `42804`、`42883`、`22P02`、`22003`、`22023` | 修正参数、类型与输入范围 |
+| 权限与只读 | `42501`、`25006`、`55P02` | 核对部署目录、只读实例与配置来源 |
+| 事务与并发 | `25P02`、`0A000`、`40001` | 回滚、改自动提交或重放事务 |
+| 存储与依赖 | `58030`、`58P01` | 核对路径、库、选项与存储配置 |
+| 取消与资源 | `57014`、`53300`、`53200` | 缩小范围、缩小连接池或降低并发 |
+| 连接协议 | `08006`、`08P01` | 丢弃连接、重建会话并检查协议轮次 |
+
+## 常用实测 SQLSTATE
+
+| SQLSTATE | 常见原因 | 处理 |
+| --- | --- | --- |
+| `0A000` | 显式事务里执行数据库级 DDL 或维护语句；不支持的能力（如 `SET LOCATION`、`UNIQUE` 索引、跨 catalog 交换、不带 `TABLE` 的 `ANALYZE`、`CHECKPOINT` 及其函数形态，包括藏在子查询、CTE、视图、`COPY` 查询与 `PREPARE` 里的调用）。 | 回滚后自动提交执行；改用支持的写法。表、schema、索引与列 DDL 可以放在事务里。 |
+| `22P02` | 参数/取值非法：`k <= 0`、普通表用 `filter`、UDF 库路径/空 namespace、缺失元数据存储行、写出中途错误、调用已删除 C 函数。 | 修正参数、路径或对象；已删除函数用 `CREATE FUNCTION` 重建。 |
+| `22023` | 参数取值非法；也用于事务与设置相关的状态错误。 | 修正参数；事务失败时先 `ROLLBACK` 再重试整个事务。 |
+| `25006` | 对只读副本/catalog 写入、建表、维护或移动表。 | 在拥有位置的读写数据库执行。 |
+| `42601` | 语法/解析错误：缺目标、`RESET`/`SET (...)`、`VACUUM FULL`、`SHOW INDEXES ON`、UDF 语言不是 `C`、1 段名登记表。 | 对照语句页语法与示例修正。 |
+| `42704` | 设置名或索引不存在（如 `CREATE INDEX ... WITH (mode = 'merge')` 指定缺失索引）。 | 查[配置索引](/appendixes/config-index/)或先 `CREATE INDEX`。 |
+| `42804` | 选项/布尔值非法、UDF 限定名/签名不匹配、跨库替换同一符号、同名 alias 重复挂载。 | 使用合法值；裸函数名；匹配库签名。 |
+| `42P01` | 表/对象或 tombstone 不存在；`PURGE` 对 live 对象；`RESTORE` 目标缺失。 | 先确认对象状态与名字；需要时先 `DROP`。 |
+| `42P07` | 同名对象已存在（建索引/建库/函数/恢复冲突、tombstone 占名）。 | 用 `IF NOT EXISTS`/`OR REPLACE`、`RESTORE`/`PURGE`，或换名。 |
+| `58030` | 存储/文件缺失、库缺失、未知分词器、索引参数非法、读取失败写出路径。 | 核对路径、库、参数与部署存储配置。 |
+| `42501` | 库路径越界，或权限不足。 | 放到允许目录，核对部署权限。 |
+| `55P02` | 修改部署级设置（如 `active_grammar_extensions`）。 | 改配置文件并重启，不在会话 `SET`。 |
+| `57014` | 语句被客户端取消或连接超时。 | 缩小范围、加索引；服务端无语句超时参数。 |
+| `40001` | 并发冲突导致事务失败。 | 回滚后整体重试事务。 |
+| `25P02` | 失败事务中继续执行语句。 | 先 `ROLLBACK`，不要续跑。 |
+| `42703` | 列不存在或改名后仍用旧名。 | 更新列名或查询。 |
+
+## 准备排查环境
+
+以下示例的数据准备块共享：建 `analytics` 库、`analytics.public.events` 小表和 `events_idx` 索引。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；`MetricsJSON` 里的版本号、`size_bytes` 与任务数随实例、数据与执行次数变化。已有同名对象时 `CREATE ... IF NOT EXISTS` 不报错，`COUNT` 与命令标签按实测照录：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE IF NOT EXISTS public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+CREATE INDEX IF NOT EXISTS events_idx ON public.events (id);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- 建库返回 `ok` 结果集；`CREATE TABLE` 与 `INSERT` 先返回 `Count` 结果表，再返回命令标签。
+- `MetricsJSON` 是索引构建摘要：`created` 表示是否新建，`rows_indexed` 是本次覆盖的活跃行数，`size_bytes` 与 `dataset_version_*` 随数据与执行次数变化。
+- 准备块在排查页开头执行一次；下面的错误示例共用这些对象，执行顺序按出现顺序。
+
+## 逐条复现常用错误
+
+把最常遇到的错误语句放在一个块里连续执行：每条语句都以错误结束，psql 在 `\set VERBOSITY sqlstate` 下只输出 SQLSTATE，定位前缀 `psql:<file>:<line>:` 不进入文档输出：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE INDEX events_idx ON public.events (id);
+-- ERROR: 0A000
+CREATE INDEX events_multi_idx ON public.events (id, kind);
+-- ERROR: 42883
+SELECT * FROM hyleon_missing_field('id');
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+-- ERROR: 42703
+SELECT phone FROM public.events;
+-- ERROR: 3F000
+CREATE TABLE public.missing_schema.events (id BIGINT);
+```
+
+```text
+SET
+ERROR:  42P07
+ERROR:  0A000
+ERROR:  42883
+ERROR:  42P01
+ERROR:  42703
+ERROR:  3F000
+```
+
+| 语句 | SQLSTATE | 原因 | 处理 |
+| --- | --- | --- | --- |
+| `CREATE INDEX events_idx ON public.events (id)` | `42P07` | 索引名已存在 | 换名，或先 `DROP INDEX` |
+| `CREATE INDEX events_multi_idx ON public.events (id, kind)` | `0A000` | 当前版本索引只支持单列 | 把多列过滤拆成多个单列索引 |
+| `SELECT * FROM hyleon_missing_field('id')` | `42883` | 表函数不存在 | 查函数清单与声明 |
+| `SELECT * FROM public.missing_table` | `42P01` | 表名解析不到对象 | 核对 schema、名字大小写与 `search_path` |
+| `SELECT phone FROM public.events` | `42703` | `events` 没有 `phone` 列 | 查列名，改查询或改表 |
+| `CREATE TABLE public.missing_schema.events ...` | `3F000` | schema 不存在 | 先 `CREATE SCHEMA` |
+
+这些语句互不依赖，失败不会改动对象；同一个块里继续执行下一条是安全的。
+
+## 事务内错误的两个分支
+
+显式事务遇到错误有两种后果：维护语句被拒绝但事务仍可回滚；普通语句失败后事务进入失败状态，后续语句一律返回 `25P02`，直到 `ROLLBACK`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE public.events;
+ROLLBACK;
+BEGIN;
+-- ERROR: 42703
+SELECT phone FROM public.events;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  42703
+ERROR:  25P02
+ROLLBACK
+```
+
+- `OPTIMIZE TABLE` 是维护语句，在显式事务内被 `0A000` 拒绝，事务本身没有失败，`ROLLBACK` 正常结束。
+- 第二个事务里 `SELECT phone` 失败后事务进入失败状态，`SELECT 1` 返回 `25P02`，不执行；`ROLLBACK` 清掉失败状态。
+- 应用层在捕获 `25P02` 时先回滚整个事务，再决定是否重放；不要把失败事务里的语句当普通错误逐条重试。
+
+## 对象状态的成因与修复
+
+对象名冲突和找不到表，常常来自生命周期状态而不是拼写：`DROP` 后对象处于 `dropped`，数据仍在，名字仍被占；`RESTORE` 取回，`PURGE` 才释放名字。下面按顺序走一遍并核对 `pg_relations` 的 `state`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+-- ERROR: 42P01
+SELECT * FROM public.events;
+RESTORE TABLE public.events;
+SELECT count_star() FROM public.events;
+DROP TABLE public.events;
+PURGE TABLE public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+CREATE INDEX events_idx ON public.events (id);
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE object_name = 'events';
+SHOW TABLES FROM public;
+```
+
+```text
+SET
+DROP TABLE
+ERROR:  42P01
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":2,"dataset_version_after":3,"segments_before":0,"segments_after":1,"rows_indexed":0,"size_bytes":713,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ object_name | state
+-------------+-------
+ events      | live
+(1 row)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `DROP` 返回 `DROP TABLE` 标签；随后查询返回 `42P01`，因为表已不在 `live` 状态。
+- `RESTORE TABLE` 返回 `ok` 结果集；恢复后 `count_star()` 仍是 2 行，输出列名是 `count_star()`（不是 `count`）。
+- `PURGE TABLE` 会连同索引一起清掉，所以重建表后要再 `CREATE INDEX events_idx` 建回索引，后面的 `pg_indexes` 查询才能看到它；`CREATE INDEX` 返回 `Mode`/`Target`/`MetricsJSON` 三列。
+- 再次 `DROP` 后 `PURGE TABLE` 返回 `ok` 并释放名字，此时才能用原名重建表。
+- `SHOW TABLES FROM public` 默认只列 live 对象，所以 dropped 期间为空。
+
+用 `SHOW` 与 `pg_relations` 直接看状态，不用猜：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SHOW TABLES FROM public;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE object_name = 'events';
+RESTORE TABLE public.events;
+SHOW TABLES FROM public;
+```
+
+```text
+SET
+DROP TABLE
+ name | state | location
+------+-------+----------
+(0 rows)
+
+ object_name |  state
+-------------+---------
+ events      | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `SHOW TABLES` 只列 live 对象；`pg_relations` 保留 dropped 行，`state` 列直接给出状态。
+- `RESTORE` 返回 `ok` 结果集；恢复后 `SHOW TABLES` 重新列出该表。
+- 取消 `DROP` 前先确认没有依赖对象引用它；`PURGE` 之后名字才可用于新建。
+
+## 用系统视图定位对象
+
+排障第一步是确认对象与索引是否存在、是什么状态。同一会话里查 `pg_relations` 与 `pg_indexes` 即可看到表与索引的当前记录；索引定义里包含类型与列：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT object_type, catalog_name, schema_name, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events' ORDER BY indexname;
+```
+
+```text
+ object_type | catalog_name | schema_name | object_name | state
+-------------+--------------+-------------+-------------+-------
+ table       | analytics    | public      | events      | live
+(1 row)
+
+ indexname  |                            indexdef
+------------+-----------------------------------------------------------------
+ events_idx | CREATE INDEX "events_idx" ON "public"."events" USING BTREE (id)
+(1 row)
+```
+
+- `pg_relations` 一行对应一个对象；`state` 是 `live` 或 `dropped`，`location` 是数据集路径。
+- `pg_indexes` 的 `indexdef` 给出重建索引所需的完整语句，可直接用于核对索引列与类型。
+- 生产查询要按 `catalog_name`、`schema_name` 与 `object_name` 过滤，避免把其他库的对象带进结果。
+
+## 实测错误示例
+
+多个错误语句连续执行时，psql 按顺序输出 SQLSTATE；错误块会保留命令标签（如 `BEGIN`/`ROLLBACK`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'merge');
+-- ERROR: 42601
+OPTIMIZE WITH (num_threads = 2);
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (bogus_key = 1);
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+ERROR:  42704
+ERROR:  42601
+ERROR:  58030
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+事务内错误会让事务进入失败状态；继续执行语句返回 `25P02`，先 `ROLLBACK` 再重试。数据库级 DDL 与维护语句在显式事务内一律返回 `0A000`；表、schema、索引与列 DDL 随事务提交或回滚，其他错误只影响当前语句。
+
+## 只读与部署边界实测
+
+上一节的对象与事务错误都能在当前 catalog 内修复；只读 catalog 与部署级配置的拒绝原因在部署里，改会话改不动。下面前半段在只读 catalog `hyleon_ro` 上建表，后半段切回可写的 `analytics` 逐条触发部署边界错误；`\set VERBOSITY sqlstate` 只保留 SQLSTATE。各条错误互不依赖，失败后下一条照常执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_probe (id BIGINT);
+USE analytics;
+-- ERROR: 55P02
+SET server_version = '17.0';
+-- ERROR: 55P02
+RESET hyleon_metadata_path;
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 22P02
+SET threads = 'abc';
+-- ERROR: 22023
+SET timezone = 'not-a-zone';
+```
+
+```text
+SET
+ERROR:  25006
+SET
+ERROR:  55P02
+ERROR:  55P02
+ERROR:  42704
+ERROR:  22P02
+ERROR:  22023
+```
+
+| 写法 | SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- | --- |
+| 只读 catalog 上 `CREATE TABLE` | `25006` | 目标 catalog 的 `ownership` 是 `read-only` | 切到可写 catalog 或换可写实例；重试没有意义 |
+| `SET server_version = '17.0'` | `55P02` | 部署级只读设置不允许会话修改 | 改配置文件并重启，见[配置参考](/administration/configuration/) |
+| `RESET hyleon_metadata_path` | `55P02` | 部署级设置同样不能 `RESET` | 同上 |
+| `current_setting('no_such_setting')` | `42704` | 设置名不存在 | 对照[配置索引](/appendixes/config-index/)核对拼写 |
+| `SET threads = 'abc'` | `22P02` | 值的类型不合法 | 按设置类型改值 |
+| `SET timezone = 'not-a-zone'` | `22023` | 取值不在允许集合内 | 写合法时区名，如 `UTC` |
+
+- 只读拒绝看 `SELECT datname, ownership, state FROM pg_catalog.pg_database`：`ownership = read-only` 的 catalog 上写入与 DDL 一律 `25006`，读不受影响；确认方法见[安全](/administration/security/)的只读共享一节。
+- `55P02` 表示这个设置由部署决定，`SET` 与 `RESET` 都被拒绝；这类设置包括 `server_version`、`hyleon_metadata_path`、`hyleon_metadata_dsn` 等 `hyleon_metadata_*` 与 `active_grammar_extensions`。
+- `42704` 是设置名不存在（`current_setting`、`SET`、`RESET` 都返回），`SHOW` 未知名按对象名解析返回 `42P01`；两个码不要混用。
+- `22P02` 是值的类型或字面量不合法，`22023` 是取值不在允许范围；脚本按 SQLSTATE 分支，不匹配消息文本。
+- 只读 catalog 上 `USE` 之前先确认库存在：`USE` 不存在的库返回 `42P01`，会话留在原 catalog，容易把后续错误看成“只读没生效”。
+
+扩展类权限错误也走 `42501`。默认部署让 `allow_extension_repositories` 停在 `undecided`，此时登记仓库被拒：
+
+```sql
+SHOW allow_extension_repositories;
+```
+
+```text
+ allow_extension_repositories
+------------------------------
+ undecided
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42501
+CREATE EXTENSION REPOSITORY IF NOT EXISTS analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+```
+
+```text
+ERROR:  42501
+```
+
+- `42501` 有两个来源：扩展仓库策略未放行（`undecided`/`forbidden`），以及函数库路径越出 `dynamic_library_path`。前者改部署策略，后者把库放到允许目录；都见[扩展与函数库](/administration/extensions/)。
+- 排查 `42501` 时先 `SHOW allow_extension_repositories` 与 `SHOW hyleon_dynamic_library_path`，确认是策略问题还是路径问题，再改配置。
+
+## 连接与认证探针实测
+
+会话建立不起来时的错误发生在认证握手阶段，不经过 SQL 执行路径，psql 在 stderr 打印 `psql: error:` 行并以退出码 2 结束，不进入提示符。下表是在验证实例（`trust` 认证、未配置 TLS）上实测的结果；输出中的服务端地址写作 `127.0.0.1:<port>`，端口与可用库列表随实例不同：
+
+| 探针 | 命令 | 实测输出 | 退出码 |
+| --- | --- | --- | --- |
+| 库不存在 | `psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d nosuchdb -c 'SELECT 1'` | `psql: error: connection to server at "127.0.0.1", port <port> failed: FATAL:  database "nosuchdb" does not exist; available databases: hyleon, hyleon_ro, analytics, system, temp` | 2 |
+| 账号不存在 | `psql -X -P pager=off -h 127.0.0.1 -p <port> -U ghost -d hyleon -c 'SELECT 1'` | `psql: error: connection to server at "127.0.0.1", port <port> failed: FATAL:  role "ghost" does not exist` | 2 |
+| 强制加密 | `psql "host=127.0.0.1 port=<port> user=hyleon dbname=hyleon sslmode=require" -X -P pager=off -c 'SELECT 1'` | `psql: error: connection to server at "127.0.0.1", port <port> failed: server does not support SSL, but SSL was required` | 2 |
+| 正常连接 | `psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -c 'SELECT 1 AS connected'` | `connected` 结果列输出 `1`，退出码 0 | 0 |
+
+- 连接类失败在 psql 侧不属于 SQLSTATE 输出（`\set VERBOSITY sqlstate` 影响不到握手阶段的 `FATAL` 行）；脚本按退出码与 `FATAL` 行分类，不要把 `psql: error:` 当成语句错误。
+- 服务端的认证失败码：账号不存在为 `28000`，密码错误为 `28P01`（`trust` 认证不校验密码）；认证方式与只读边界见[安全](/administration/security/)。
+- 库不存在的报错会列出实例当前可用的库名；这是正常的 catalog 列表提示，不是信息泄漏，按网络策略限制可连接来源。
+- `sslmode=require` 是客户端单方面要求；实例未做 TLS 监听时直接失败。加密由部署入口终止，不在这条链路上。
+- 以上探针都用独立的 `psql` 进程执行，失败不会改动实例状态；把实例地址换成实际部署时，把 `<port>` 换成启动日志打印的端口。
+
+### 握手阶段的 SQLSTATE 字段实测
+
+psql 把握手失败打印成 `FATAL:` 行，看不到 SQLSTATE；SQLSTATE 在协议 ErrorResponse 的 `C` 字段里。把服务端回的原始报文按字段拆开，就能对上上表的探针结果：`S` 严重级别、`V` 非本地化严重级别、`C` SQLSTATE、`M` 消息文本。下面三段是读原始报文字段得到的实测值（`method = "password"` 的实例用错口令、`method = "password"` 的实例用不存在的账号、`max_connections = 2` 的实例开满两条连接后的第三条连接）：
+
+```text
+错口令：   SFATAL  VFATAL  C28P01  Mpassword authentication failed for user "hyleon"
+账号不存在：SFATAL  VFATAL  C28000  Mrole "ghost" does not exist
+连接数打满：SFATAL  VFATAL  C53300  Msorry, too many clients already
+```
+
+- 字段次序与含义见[连接协议](/clients/wire-protocol/)的“错误字段”：`C` 字段就是 SQLSTATE，与 `\set VERBOSITY sqlstate` 打印的码一致。
+- 账号不存在在口令交换之前就被拒绝，`trust` 与密码方式返回同一个 `28000`；口令错误要到认证应答之后才返回 `28P01`。
+- 连接数打满返回 `FATAL` 级别的 `53300`，连接直接关闭；`trust` 认证的实例同样适用。调大 `max_connections` 前先查连接池与空闲连接。
+- 客户端按字段读取 SQLSTATE，按退出码或连接关闭分类握手失败；不要解析 `FATAL:` 文本，也不要把握手失败当作语句错误重试。
+
+## 取消与并发实测
+
+`57014` 只能由客户端发起取消来触发：服务端没有语句超时运行期参数，长语句要么客户端 `Ctrl-C`，要么驱动用启动时拿到的后端键数据在独立连接上发取消请求（读法见[连接协议](/clients/wire-protocol/)的取消请求一节）。psql 跑脚本时发 `SIGINT`，psql 打印 `Cancel request sent`，随后输出 `ERROR:  57014`，并以退出码 3 结束脚本。下例在 `psql -f` 执行的长查询上发 `SIGINT`（脚本开头加 `\set VERBOSITY sqlstate`），只保留 SQLSTATE 行并去掉 `psql:<file>:<line>:` 前缀：
+
+```bash
+cat > /tmp/hyleon-example/cancel.sql <<'SQL'
+\set VERBOSITY sqlstate
+SELECT count(DISTINCT md5(i::VARCHAR)) FROM range(30000000) t(i);
+SELECT 1 AS still_alive;
+SQL
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d hyleon -f /tmp/hyleon-example/cancel.sql > /tmp/cancel-doc.out 2>&1 &
+PID=$!
+sleep 1
+kill -INT "$PID"
+wait "$PID"; STATUS=$?
+sed -e 's/^psql:[^:]*:[0-9]*: //' -e 's/[[:space:]]*$//' /tmp/cancel-doc.out
+echo "exit=$STATUS"
+```
+
+```text
+Cancel request sent
+ERROR:  57014
+exit=3
+```
+
+- 取消只打断当前语句：自动提交下，连接不被断开，客户端复用该连接执行下一条查询正常；脚本不再继续后面的语句，退出码为 3。
+- 取消发生在显式事务里时，语句返回 `57014` 后事务进入失败状态，后续语句直到 `ROLLBACK` 都报 `25P02`；`ROLLBACK` 后状态回到空闲。
+- 并发冲突返回 `40001`：并发修改同一元数据存储记录（或同一对象的元数据）时，后到的写入失败，客户端应回滚并整体重放事务。`40001` 不会由单会话触发，两个会话的时间窗难以在文档里稳定复现；触发条件与重试写法的完整说明见[错误码](/appendixes/errors/)与[事务与写入语义](/sql-language/guides/transactions/)。
+- 资源类错误与取消不同：连接数超限 `53300`、内存不足 `53200` 都在执行路径上返回，按[错误类别](#错误类别)缩小范围或降低并发，不要靠重试解决。
+- 取消后不要假设语句执行了一半：被取消的语句不会返回部分结果；维护语句被取消后先查对象状态与当前版本再决定是否重跑，见[维护](/administration/maintenance/)。
+
+## 修复与回归核对实测
+
+修完一个错误后，用同一条复现语句确认 SQLSTATE 消失、数据与状态回到预期。下面把一个失败事务回滚后重查，并把只读 catalog 上被拒的建表改到可写 catalog 重做，最后删掉核对用对象：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.fix_probe;
+PURGE TABLE IF EXISTS public.fix_probe;
+CREATE TABLE public.fix_probe (id BIGINT, label VARCHAR);
+INSERT INTO public.fix_probe VALUES (1, 'alpha');
+BEGIN;
+-- ERROR: 42703
+SELECT missing_col FROM public.fix_probe;
+-- ERROR: 25P02
+SELECT 1 AS after_error;
+ROLLBACK;
+SELECT id, label FROM public.fix_probe ORDER BY id;
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_only (id BIGINT);
+USE analytics;
+CREATE TABLE public.ro_only (id BIGINT);
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE object_name = 'ro_only';
+DROP TABLE public.ro_only;
+PURGE TABLE public.ro_only;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+BEGIN
+ERROR:  42703
+ERROR:  25P02
+ROLLBACK
+ id | label
+----+-------
+  1 | alpha
+(1 row)
+
+SET
+ERROR:  25006
+SET
+CREATE TABLE
+ object_name | state
+-------------+-------
+ ro_only     | live
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- 失败事务先 `ROLLBACK` 再看数据：`ROLLBACK` 后同一会话的查询正常返回，`fix_probe` 的写入仍在（它在事务外提交）。
+- `25006` 的修复是把同一条 `CREATE TABLE` 放到可写 catalog 执行；成功后再用 `pg_relations` 确认对象 `state = live`。
+- 修复后删掉核对用的临时对象（`DROP TABLE` 再 `PURGE TABLE`），不要留在实例里污染下一轮排查。
+- 回归不只核对 SQLSTATE：还要核对返回行、对象状态、`SHOW INDEXES` 覆盖与计划是否回到预期；维护类修复后补跑 `ANALYZE TABLE`。
+- 更新配置或部署后重跑探针、`SELECT 1` 与抽样查询；新出现的 SQLSTATE 场景补进回归用例。
+
+## 分步排查
+
+1. 记录时间、SQLSTATE、完整语句与目标对象；保存客户端与版本信息。
+2. 判断类别：语法（`42601`/`42704`）、对象状态（`42P01`/`42P07`）、权限/只读（`25006`/`42501`/`55P02`）、参数（`22P02`/`42804`）、存储（`58030`）、事务/并发（`0A000`/`25P02`/`40001`/`57014`）。
+3. 查对象是否存在与状态：`pg_catalog.pg_relations`、`SHOW DATABASES`、`SHOW INDEXES`；索引覆盖查 `pg_catalog.hyleon_index`，表 fragment 快照查 `pg_catalog.hyleon_table`。
+4. 查表名/schema/`search_path` 与大小写；限定名按实际对象补齐。
+5. 查只读副本与事务状态；只读先换读写库，事务先回滚。
+6. 查配置与存储：`dynamic_library_path`、默认存储位置、对象存储前缀与凭据。
+7. 只改一个变量复测；记录修复前后 SQLSTATE 与输出。
+
+## 事务状态核对
+
+| 状态 | 观察方式 | 下一步 |
+| --- | --- | --- |
+| 空闲 | 就绪消息 `I` 或能继续查询 | 正常执行 |
+| 事务中 | 就绪消息 `T` | 提交或回滚 |
+| 失败事务 | 就绪消息 `E`，后续语句 `25P02` | 先 `ROLLBACK` |
+| 只读会话 | `pg_database` 的 `ownership` | 切可写实例 |
+| 自动提交要求 | 语句类型是数据库级 DDL 或维护 | 移出显式事务；表、schema、索引与列 DDL 可留在事务里 |
+
+- 失败事务不要继续重试原语句。
+- 并发冲突 `40001` 回滚后整体重放事务。
+- 只读拒绝写入 `25006`，不是权限不足 `42501`。
+
+## 对象状态核对
+
+| 状态 | 含义 | 可执行操作 |
+| --- | --- | --- |
+| `live` | 对象可用 | 查询、写入、维护 |
+| `dropped` | 逻辑删除，数据保留 | `RESTORE` 恢复；`PURGE` 清理 |
+| `purged` | 物理清理完成 | 对象不可恢复 |
+
+| 查询 | 目的 |
+| --- | --- |
+| `SHOW DATABASES` | 数据库列表与状态 |
+| `SHOW TABLES FROM analytics.public` | schema 内对象与状态 |
+| `SHOW INDEXES FROM analytics.public.events` | 索引定义与可用性 |
+| `SELECT datname, ownership, state FROM pg_catalog.pg_database` | 数据库只读状态 |
+| `SELECT object_name, state FROM pg_catalog.pg_relations WHERE state = 'dropped'` | 可恢复对象 |
+
+## 权限与配置核对
+
+- `42501` 先核对部署允许目录与权限，再核对对象权限；不要把路径越界当成普通权限问题。
+- `55P02` 表示在会话里改了部署级设置；改配置文件并重启，不在会话 `SET`。
+- 函数库缺失 `58030`、路径越界 `42501`；确认 `dynamic_library_path` 与库文件版本。
+- 扩展未安装或未加载时先查仓库、安装与加载顺序。
+- 凭据问题不贴完整连接串；核对认证方式与账号，返回 `28P01` 或 `28000`。
+
+## 常见症状对照
+
+| 症状 | 先查 | 处理 |
+| --- | --- | --- |
+| 连接成功但查询报表不存在 | `search_path`、对象是否 dropped、名字大小写 | 补全限定名；`RESTORE` 恢复 dropped 对象 |
+| 建表/建库报已存在 | 是否同名 live 对象或 tombstone | 换名、`RESTORE`、`PURGE` 或 `OR REPLACE` |
+| 写入/维护全部失败 | 是否只读副本 | 换可写数据库或主实例 |
+| 建索引报 `0A000` | 是否 `UNIQUE`、多列或路径目标 | 改单列、去 `UNIQUE`、写表名 |
+| 建索引报 `42804` | 选项组合非法、选项类型不匹配，或对标量索引执行 `retrain` / `consolidate` | 按选项组合约束修正；只对向量索引重训或整理 |
+| 表迁移后数据读不到 | 是否移到别的数据库且原库被 `PURGE` | 先处理移走的表，再清理原数据库 |
+| `ANALYZE` 后计划仍不新 | 是否 `DELETE`/`OPTIMIZE` 推进了版本 | 维护后重新执行 `ANALYZE TABLE` |
+| 维护后空间未释放 | 是否只跑了 `OPTIMIZE` | 再跑 `VACUUM` 回收旧版本 |
+| COPY/ATTACH 报 `58030` | 文件/库路径、前缀、权限 | 核对服务端路径与存储配置 |
+| UDF 声明/调用失败 | 库是否在搜索目录、符号/签名、是否已删除 | 查 `hyleon_functions()` 与 SQLSTATE |
+| 设置改不了 `55P02` | 部署级设置 | 改配置文件并重启 |
+
+## 提交可复现信息
+
+至少包含：SQLSTATE 与完整语句、执行时间与版本、目标对象与位置、相关 `SHOW`/`pg_relations` 输出、最小复现步骤、是否在事务/只读副本、以及采用的临时绕过。不要贴凭据、完整连接串或生产敏感数据；日志只取相关片段。
+
+## 排查记录模板
+
+| 字段 | 内容 |
+| --- | --- |
+| 时间与版本 | 发生时间、`version()` 或启动版本 |
+| SQLSTATE | 仅错误码 |
+| 语句 | 完整 SQL 与参数 |
+| 对象 | 库、schema、表、索引、路径 |
+| 状态 | `live`/`dropped`、只读与否、事务状态 |
+| 复现 | 最小步骤与频率 |
+| 处理 | 临时绕过与根因修复 |
+| 回归 | 相关查询、维护与检查结果 |
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么不要按消息文本判断错误 | 消息会变，SQLSTATE 是稳定契约 |
+| psql 脚本怎么只输出 SQLSTATE | 开头执行 `\set VERBOSITY sqlstate` |
+| 脚本错误行有定位前缀怎么办 | 取 `ERROR: <SQLSTATE>` 行，去掉 `psql:<file>:` 前缀 |
+| 事务内出错后还能继续吗 | 先 `ROLLBACK`；否则返回 `25P02` |
+| live 对象能直接 PURGE 吗 | 不能，先 `DROP`；实测返回 `42P01` |
+| RESTORE 缺失对象报什么 | 数据库/表 `42P01`，schema `3F000` |
+| 只读副本怎么确认 | 查 `pg_database` 的 `ownership`；写入返回 `25006` |
+| 维护报 `42704` 是什么 | 索引维护模式（如 `CREATE INDEX ... WITH (mode = 'merge')`）指定的索引不存在 |
+| 维护报 `42601` 是什么 | 缺目标、缺索引名、选项语法错误，或使用已删除的 `OPTIMIZE INDEX` 写法 |
+| UDF 库缺失报什么 | `58030`；路径越界 `42501` |
+
+## 错误处置与重试判定
+
+按 SQLSTATE 决定是重试还是先改状态，再按“重试、修复、上报”三选一处理：
+
+| 类别 | SQLSTATE | 重试 | 处置 |
+| --- | --- | --- | --- |
+| 连接与协议 | `08006`、`08P01` | 是 | 丢弃连接重建会话，按协议轮次重发后先同步 |
+| 并发冲突 | `40001` | 是 | 回滚后整体重放事务，带退避与上限 |
+| 取消 | `57014` | 视幂等性 | 确认取消来源并缩小范围；维护语句取消后先查对象状态 |
+| 事务失败态 | `25P02` | 否 | 先 `ROLLBACK`，再决定是否重放 |
+| 只读 | `25006` | 否 | 切可写 catalog 或可写实例 |
+| 语法与设置名 | `42601`、`42704`、`42703` | 否 | 对照语句页、关键字表与配置索引修正 |
+| 对象与状态 | `42P01`、`42P07`、`3F000` | 否 | 核对名字、`search_path` 与对象 `state`，必要时 `RESTORE` |
+| 类型与参数 | `22P02`、`22003`、`22023`、`42804` | 否 | 修正输入与类型，不做重试 |
+| 权限与配置 | `42501`、`55P02` | 否 | 核对部署目录、扩展策略或配置来源 |
+| 存储 | `58030`、`58P01` | 否 | 核对路径、库文件、选项与存储配置 |
+| 资源上限 | `53300`、`53200` | 退避后 | 缩小连接池或降低并发 |
+| 认证 | `28000`、`28P01` | 否 | 核对账号与认证方式，见“连接与认证探针实测” |
+
+- 重试要有上限与退避；只重试幂等操作或整个事务，并记录每次重试的 SQLSTATE 与结果。
+- 表里的“否”表示重试同样的语句不会改变结果：先改状态或配置，再复测。
+- 对象缺失先核对状态（`live`/`dropped`/`purged`）与名字，不要用 `CREATE ... IF NOT EXISTS` 掩盖拼写错误。
+
+## 预防与回归用例
+
+把本页实测过的场景编成最小回归用例，每次修复或升级后跑一遍：
+
+| 维度 | 用例 | 通过标准 |
+| --- | --- | --- |
+| 语法 | 错误写法与修正后写法各跑一次 | 前者报 SQLSTATE，后者成功 |
+| 对象状态 | `live`、`dropped`、`purged` 各状态操作一次 | 操作结果符合状态定义 |
+| 事务 | 自动提交与显式事务各跑一次 | 事务边界符合规则 |
+| 只读 | 只读 catalog 上建表 | 返回 `25006`，切可写 catalog 后成功 |
+| 取消 | 长查询上发取消 | 返回 `57014`，连接仍可用 |
+| 存储 | 路径缺失与路径越界 | 分别报 `58030` 与 `42501` |
+| 配置 | 会话设置与部署级设置 | 作用域与拒绝码符合实测 |
+| 隔离 | 不同 catalog 与 schema 下重名对象 | 名字解析按限定名走 |
+| 文档 | 示例输出与实测输出对比 | 一致 |
+
+- 脚本固定用 `psql -X -P pager=off`，自动化再加 `-v ON_ERROR_STOP=1`；错误分支按 SQLSTATE 实现并测试。
+- 数据库级 DDL 与维护语句放自动提交；表、schema、索引与列 DDL 可以和数据一起放在事务里；失败事务统一先回滚再决定是否重放；只读请求走只读 catalog 并区分连接串。
+- 维护前记录空间与行数基线、维护后补跑 `ANALYZE TABLE`；函数库放受控目录并核对签名。
+- 日志记录 SQLSTATE、对象与版本，不记录凭据与完整连接串；新增或修复的错误场景补进回归与排查记录。
+- 更新配置或部署后重跑探针、`SELECT 1` 与抽样查询。
+
+## 相关
+
+- [错误码](/appendixes/errors/)
+- [客户端错误处理](/clients/error-handling/)
+- [排障手册](/administration/troubleshooting-runbook/)
+- [维护](/administration/maintenance/)
+- [配置参考](/administration/configuration/)

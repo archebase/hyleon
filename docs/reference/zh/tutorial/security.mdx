@@ -1,0 +1,517 @@
+---
+title: 安全与只读访问
+description: 快速开始：理解认证方式、访问边界、只读共享与隔离选项，核对凭据与上线安全基线。
+sidebar:
+  order: 35
+---
+
+## 本章范围
+
+完成[配置与设置](/tutorial/configuration/)后，用本页练习安全与只读访问：威胁模型、认证方式、传输与网络、访问边界、隔离选项、只读共享、函数库边界、凭据管理与安全演练。完整说明、只读实测与命令见[安全](/administration/security/)，部署配置键见[配置参考](/administration/configuration/)。本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；示例统一使用 `/tmp/hyleon-example` 下的 `analytics` 库，认证、传输与网络部分按实际部署核对。
+
+## 1. 威胁模型
+
+| 边界 | 一侧 | 另一侧 | 主要风险 |
+| --- | --- | --- | --- |
+| 客户端到服务端 | 应用与用户 | 接入与认证 | 弱认证、明文传输、凭据泄漏 |
+| 服务端到元数据存储记录 | 元数据后端 | 元数据数据库 | 数据库凭据泄漏或权限过大 |
+| 服务端到数据存储 | 数据读取 | 位置与文件系统 | 越权读写路径、跨租户访问 |
+| 服务端到外部服务 | AI 与多模态调用 | 外部端点 | 数据外发、凭据外泄 |
+| 函数库 | SQL 调用 | 加载的库 | 不可信来源、签名缺失 |
+| 只读副本 | 报表账号 | 只读 catalog | 误当可写使用、连接串写错 |
+
+配置与部署逐个边界确认：谁能进、用什么凭据、能看到什么、出错时留下什么记录。
+
+## 2. 认证方式
+
+认证在 `[auth]` 配置；服务端按部署配置一个认证账号：
+
+| 方式 | 说明 | 使用建议 |
+| --- | --- | --- |
+| `trust` | 不校验密码 | 只用于本机隔离回归 |
+| `password` | 明文密码校验 | 仅在可信网络内使用，并配合入口加密 |
+| `md5` | MD5 口令校验 | 兼容老客户端 |
+| `scram-sha-256` | 加盐挑战应答 | 推荐 |
+
+- 认证失败：密码错误为 `28P01`，账号不存在为 `28000`。
+- 权限按 catalog 的只读与可写区分，不提供按用户授权。
+- `trust` 与未加密连接只允许出现在 loopback 或隔离网络。
+- 生产部署的认证方式、账号与口令由部署受管配置提供，不写入文档或日志。
+
+### 确认会话与账号
+
+连上实例后先确认会话身份与关键设置：当前 catalog、登录账号、服务端版本与基础设置。输出由 `psql -X -P pager=off` 捕获：
+
+```sql
+SELECT current_database() AS db, current_user AS usr;
+SHOW server_version;
+SHOW TimeZone;
+SHOW client_encoding;
+SHOW standard_conforming_strings;
+```
+
+```text
+  db   |  usr
+-------+-------
+ hyleon | hyleon
+(1 row)
+
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ TimeZone
+----------
+ UTC
+(1 row)
+
+ client_encoding
+-----------------
+ UTF8
+(1 row)
+
+ standard_conforming_strings
+-----------------------------
+ on
+(1 row)
+```
+
+- `current_user` 是部署配置的唯一认证账号，不区分用户；同一会话里只有一个登录身份。
+- `server_version`、`TimeZone`、`client_encoding` 与 `standard_conforming_strings` 是排查兼容性与客户端行为时的基础设置；与部署基线不一致时按配置核对。
+- 这里只确认会话本身；认证方式、口令与传输加密由部署配置决定，不在 SQL 层核对。
+
+## 3. 网络边界
+
+- 服务端配置里没有传输加密选项；加密由部署入口终止，入口策略由部署决定。
+- 共享部署用网络策略限制来源地址，只暴露到客户端所在网段。
+- 把本地回归模板复制到共享环境是配置错误，凭据与免认证入口会一起暴露。
+- 外部服务调用走受控端点与独立凭据，避免数据外发到未授权地址。
+- 网络策略与入口配置变更后重新核对可达性与认证行为。
+
+## 4. 访问边界
+
+Hyleon 按部署配置一个认证账号，访问边界按 catalog 的只读与可写区分，不提供按用户的 SQL 授权：
+
+| 想要的效果 | 做法 | 不要这样做 |
+| --- | --- | --- |
+| 报表只能读 | 只读注册的 catalog，给报表单独连接串 | 给报表可写 catalog 再“自觉不写” |
+| 应用只能写自己的库 | 独立实例或独立可写 catalog | 多应用共用一个可写账号 |
+| 某类数据不对外 | 网络策略限制来源与入口 | 只靠 SQL 层过滤 |
+| 外部调用隔离 | 单独的 secret 目录与受控外部端点 | 把密钥写进 SQL 或配置文件 |
+
+写请求打到只读 catalog 报 `25006`；认证失败为 `28P01`（密码错误）或 `28000`（账号不存在）。
+
+### 只读注册与读写边界
+
+先建两个共用同一数据位置的 catalog：`analytics_east` 可写，用来写入数据；`analytics_ro` 以 `READ_ONLY = true` 注册，读同一份数据。只读注册要求位置已存在，所以先建可写 catalog 并写入数据，再注册只读副本：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP DATABASE IF EXISTS analytics_east;
+PURGE DATABASE IF EXISTS analytics_east;
+DROP DATABASE IF EXISTS analytics_ro;
+PURGE DATABASE IF EXISTS analytics_ro;
+CREATE DATABASE analytics_east LOCATION '/tmp/hyleon-example/analytics-east';
+USE analytics_east;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout'), (3, 'login');
+USE hyleon;
+CREATE DATABASE analytics_ro LOCATION '/tmp/hyleon-example/analytics-east' WITH (READ_ONLY = true);
+SELECT datname, ownership, state FROM pg_catalog.pg_database WHERE datname IN ('analytics_east', 'analytics_ro') ORDER BY datname;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+SET
+ ok
+----
+(0 rows)
+
+    datname     | ownership | state
+----------------+-----------+-------
+ analytics_east | managed   | live
+ analytics_ro   | read-only | live
+(2 rows)
+```
+
+- `CREATE DATABASE`、`DROP DATABASE` 与 `PURGE DATABASE` 返回 `ok` 结果集；`USE` 返回 `SET`；`DROP TABLE`、`CREATE TABLE` 返回命令标签；`INSERT ... VALUES` 返回 `Count` 结果集与 `INSERT 0 3`。
+- `pg_database.ownership` 为 `managed` 的 catalog 可写，为 `read-only` 的只读；`state` 为 `live` 表示已注册。只读注册不复制数据，`analytics_ro` 的 `location` 与 `analytics_east` 相同。
+- 只读注册要求位置已存在：在该位置建好数据后再注册；位置不存在时 `CREATE DATABASE ... WITH (READ_ONLY = true)` 返回 `25006`。
+
+连到只读 catalog 读数据正常；写请求返回 `25006`：
+
+```sql
+USE analytics_ro;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+  3 | login
+(3 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (4, 'delta');
+-- ERROR: 25006
+UPDATE public.events SET kind = 'delta' WHERE id = 1;
+-- ERROR: 25006
+DELETE FROM public.events WHERE id = 1;
+-- ERROR: 25006
+CREATE TABLE public.notes (id BIGINT);
+-- ERROR: 25006
+DROP TABLE public.events;
+-- ERROR: 25006
+OPTIMIZE TABLE public.events;
+-- ERROR: 25006
+VACUUM TABLE public.events;
+-- ERROR: 25006
+CREATE INDEX events_idx ON public.events (id);
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+```
+
+- 只读 catalog 的读路径与可写 catalog 一致；`USE` 切到只读 catalog 本身是允许的。
+- `INSERT`、`UPDATE`、`DELETE`、`CREATE TABLE`、`DROP TABLE`、`CREATE INDEX` 与维护语句 `OPTIMIZE`、`VACUUM` 等写请求都返回 `25006`；错误逐条返回，前一条不会阻止后面的语句继续执行。
+- `USE analytics_ro` 之后忘记切回会让后续写请求全部失败；脚本里显式 `USE` 可写 catalog 或用 `analytics_ro` 前缀限定对象。
+
+## 5. 隔离选项
+
+| 选项 | 隔离什么 | 代价 |
+| --- | --- | --- |
+| 只读注册 | 写能力 | 只读账号仍需独立连接串 |
+| 独立 catalog | 数据范围 | 元数据存储记录与存储按份管理 |
+| 独立实例 | 进程与凭据 | 资源成本、运维复杂度 |
+| 网络策略 | 来源地址 | 需要入口与网络配合 |
+| 外部服务独立凭据 | 外部调用权限 | 凭据轮换与配额管理 |
+| 备份分开 | 恢复影响面 | 备份数量与恢复流程 |
+
+隔离按数据敏感度与影响面选择，不要只靠一种手段。
+
+## 6. 只读共享
+
+不想让某个账号写数据时，用只读注册或只读挂载：
+
+- 只读注册：在注册 catalog 时指定只读所有权；写请求返回 `25006`。
+- 只读挂载：把数据集以只读方式挂载；查询只读可见，写入被拒绝。
+- 报表使用独立只读连接串，不与应用共用可写账号。
+- 只读 catalog 上维护语句同样返回 `25006`；维护需切到可写实例。
+- 只读共享不替代网络策略与凭据管理，仍需限制来源与轮换凭据。
+
+### 只读挂载数据集
+
+除只读注册 catalog 外，还可以把单个数据集以只读方式挂载；先写出一个数据集，再以 `LANCE_READ_ONLY true` 挂到 `lake_ro`：
+
+```sql
+USE analytics;
+DETACH IF EXISTS lake_ro;
+COPY (SELECT 1::BIGINT AS id, 'first'::VARCHAR AS label) TO '/tmp/hyleon-example/ro-data/events.lance'
+    (FORMAT lance, mode 'overwrite');
+ATTACH '/tmp/hyleon-example/ro-data' AS lake_ro (TYPE LANCE, LANCE_READ_ONLY true);
+SELECT id, label FROM lake_ro.events ORDER BY id;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | first
+(1 row)
+```
+
+挂载后的数据集读取正常；写入返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 25006
+INSERT INTO lake_ro.events VALUES (2, 'second');
+-- ERROR: 25006
+CREATE TABLE lake_ro.derived (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+```
+
+- `COPY ... TO ... (FORMAT lance)` 只返回 `Count` 结果集，没有额外的命令标签；`ATTACH` 与 `DETACH` 返回 `Success` 结果集。
+- `LANCE_READ_ONLY true` 让挂载的 catalog 只读：查询正常，`INSERT`、`CREATE TABLE` 等写入返回 `25006`；去掉该选项即可写。
+- 在 `pg_catalog.pg_database` 里，注册的 catalog 有 `ownership`（`managed` 或 `read-only`），挂载出来的 `lake_ro` 的 `ownership` 为空；区分只读来源时两者都看。
+- 只读挂载只覆盖挂载的数据集，不是权限系统；需要按 catalog 隔离读写时用只读注册，见[只读共享实测](/administration/security/)。
+- 用完后执行 `DETACH lake_ro;` 卸载，避免后续示例误连到旧挂载。
+
+同一个 alias 已经挂载时再次 `ATTACH` 返回 `42804`；先 `DETACH IF EXISTS` 再挂载：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+ATTACH '/tmp/hyleon-example/ro-data' AS lake_ro (TYPE LANCE, LANCE_READ_ONLY true);
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- 重复挂载同一个 alias 是错误，不会覆盖已有挂载；例子的挂载块用 `DETACH IF EXISTS lake_ro;` 保证可重复执行。
+- `ATTACH` 的完整选项与错误见[挂载与卸载](/sql-language/other-statements/attach-dataset/)。
+
+## 7. 函数库边界
+
+- 自建函数库必须放在部署指定的函数库目录，并在声明时由 SQL 登记。
+- 库来源要可信；签名校验按部署配置保留，生产不关闭签名要求。
+- 声明函数名不带 schema，符号必须与函数名一致。
+- 库路径越界返回 `42501`，库缺失或加载失败返回 `58030`。
+- 函数声明是实例级对象，记在元数据存储里，重启后自动恢复，不需要在启动脚本里重新声明。
+- 不把不可信库文件或来自非受控渠道的扩展装入生产实例。
+
+### 函数库搜索目录与缺失库
+
+`SHOW hyleon_dynamic_library_path;` 给出部署配置的函数库搜索目录，随部署变化，页内不粘贴固定路径。库文件必须放在该目录下；声明一个不在搜索目录里的库会失败：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+CREATE FUNCTION udf_missing(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf_missing' LANGUAGE C;
+```
+
+```text
+ERROR:  58030
+```
+
+- 库不在搜索目录或文件缺失时，声明返回 `58030`；`CREATE FUNCTION` 的符号名与 `LANGUAGE C` 写法见[CREATE FUNCTION](/sql-language/functions-and-operators/udf/create-function/)。
+- 库路径带 `..` 或 `/` 时在解析阶段被拒绝，返回 `22P02`；位于搜索目录之外的库文件按路径声明返回 `42501`，不要把库放到搜索目录之外再试图加载。
+- 声明成功后用 `SELECT name, state FROM hyleon_functions() ORDER BY name;` 核对状态。
+
+## 8. 凭据管理
+
+- 凭据由部署受管配置提供，不写入 SQL、文档、日志或 issue。
+- 外部服务凭据放在独立 secret 目录，按调用范围配置。
+- 数据目录、元数据连接串与外部端点凭据分别管理。
+- 凭据轮换按固定周期执行，轮换前准备回退与验证步骤。
+- 日志与告警只记录时间、对象与版本，不记录凭据或完整连接串。
+- 容器边界与部署策略共同限制运行用户与挂载目录。
+
+## 9. 安全演练
+
+1. 记录演练范围、版本与参与人。
+2. 验证未认证连接被拒绝，错误 SQLSTATE 符合预期。
+3. 验证只读连接写请求返回 `25006`。
+4. 验证网络策略限制非预期来源地址。
+5. 验证函数库路径与签名配置符合要求。
+6. 验证凭据轮换流程与回退步骤。
+7. 验证日志不含凭据与敏感数据。
+8. 记录演练结果、问题与整改动作。
+
+## 10. 上线检查
+
+- 认证方式不是 `trust`，口令由受管配置提供。
+- 传输由部署入口加密，来源地址受网络策略限制。
+- 报表与应用的连接串和 catalog 所有权匹配。
+- 只读对象与可写对象分开，写请求返回 `25006`。
+- 函数库来源可信，签名配置保留。
+- 外部服务凭据独立管理，未写入 SQL 或配置文件。
+- 日志不记录凭据、完整连接串与生产数据。
+- 备份与恢复流程包含安全边界核对。
+
+## 11. 事件响应
+
+- 发现异常时先隔离入口或连接，保留日志与现场。
+- 按 SQLSTATE、时间、账号与来源地址定位影响范围。
+- 轮换可能泄漏的凭据并重新验证入口。
+- 核对数据访问记录与只读/可写边界是否被绕过。
+- 修复后重跑安全检查与关键查询。
+- 记录事件时间线、影响、处理动作与复盘结论。
+
+## 12. 常见误区
+
+- 把本地回归模板复制到共享环境，导致 `trust` 与免认证入口暴露。
+- 给报表可写 catalog，靠应用“自觉不写”。
+- 多应用共用一个可写账号，无法区分写入来源。
+- 只靠 SQL 过滤敏感数据，不做网络与 catalog 隔离。
+- 把密钥写进 SQL 或配置文件。
+- 关闭函数库签名校验或加载不可信库文件。
+- 日志与 issue 中粘贴连接串、口令或生产数据。
+
+## 13. 性能
+
+- 只读连接同样消耗连接配额；报表连接池与生产连接上限协同配置。
+- 批量任务使用独立只读连接，避免占用业务写入连接。
+- 网络策略与入口检查不影响查询计划，但影响连接建立与超时。
+- 安全演练在隔离环境或低峰进行，避免影响生产。
+- 凭据轮换安排窗口并保留回退。
+
+## 14. 客户端实践
+
+- 客户端从受管配置读取连接参数，不硬编码凭据。
+- 连接字符串与凭据不写入日志、错误消息或监控标签。
+- 报表与写入应用使用不同连接与 catalog。
+- 客户端捕获 `28P01`、`28000` 与 `25006` 并区分提示。
+- 轮换凭据后重启或刷新连接池并验证。
+
+## 15. 检查清单
+
+- 认证方式与口令符合部署要求。
+- 传输加密与网络策略已配置并核对。
+- 只读与可写边界按应用分开。
+- 函数库路径与签名配置符合要求。
+- 外部服务凭据独立且未写入 SQL。
+- 日志与告警不含凭据与敏感数据。
+- 安全演练已执行并记录问题。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 16. 记录模板
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 时间与版本 | 检查时间、服务端版本与手册页脚 |
+| 边界 | 客户端、元数据、存储、外部服务与函数库 |
+| 认证 | 认证方式、账号与失败 SQLSTATE |
+| 访问 | 只读与可写 catalog 清单与连接串用途 |
+| 凭据 | 凭据来源、轮换时间与回退 |
+| 异常 | 发现的问题、影响范围与处理动作 |
+
+## 17. 参数核对
+
+| 参数或输入 | 核对项 | 常见问题 |
+| --- | --- | --- |
+| `[auth]` | 认证方式、账号与口令 | 非 trust 未配置口令或口令泄漏 |
+| 网络入口 | 来源地址限制与加密 | 共享环境暴露免认证入口 |
+| catalog 所有权 | 只读与可写分离 | 报表使用可写 catalog |
+| 函数库 | 路径、来源与签名 | 加载不可信库或关闭签名 |
+| secret 目录 | 独立管理与轮换 | 凭据写入 SQL 或配置文件 |
+| 日志 | 脱敏与最小片段 | 记录连接串与生产数据 |
+
+## 18. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 支持按用户授权吗 | 不支持；按部署账号与 catalog 只读/可写区分 |
+| 认证失败返回什么 SQLSTATE | 密码错误 28P01，账号不存在 28000 |
+| 只读连接写入报什么错 | 25006 |
+| 传输加密在哪配置 | 服务端无加密选项，由部署入口终止 |
+| 函数库签名能关闭吗 | 只用于受控测试环境，生产不关闭 |
+| 凭据应该放哪里 | 部署受管配置与独立 secret 目录，不写进 SQL 或日志 |
+| 怎么验证只读边界 | 用只读连接发起写请求确认返回 25006 |
+
+## 19. 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 不提供按用户 SQL 授权 | 无法在库内区分用户权限 | 用独立 catalog、连接串与网络隔离 |
+| 服务端无传输加密选项 | 需部署入口提供加密 | 在入口终止加密并限制来源 |
+| 单认证账号 | 无法按用户审计 | 按应用/报表使用独立实例或连接边界 |
+| 凭据与权限需部署配合 | 单靠 SQL 无法隔离 | 部署与网络策略共同配置 |
+| 函数库来源需受控 | 不可信库会进入进程 | 签名校验与受控渠道 |
+
+## 20. 排查步骤
+
+1. 记录时间、账号、来源地址、目标 catalog 与 SQLSTATE。
+2. 认证失败时核对方式、账号与口令配置。
+3. 写入失败为 `25006` 时核对 catalog 所有权与连接串。
+4. 核对网络策略与入口加密配置。
+5. 核对函数库路径、来源与签名状态。
+6. 核对 secret 来源与轮换记录。
+7. 检查日志是否包含敏感信息。
+8. 修复后复测认证、只读边界与网络访问。
+
+## 21. 凭据轮换清单
+
+1. 列出凭据用途、责任人与轮换周期。
+2. 生成新凭据并更新受管配置与 secret 目录。
+3. 在隔离环境验证新凭据连接与调用。
+4. 滚动更新实例与连接池并观察错误率。
+5. 确认旧凭据停用并记录时间。
+6. 验证回退步骤仍可用。
+7. 记录轮换结果与异常。
+
+| 凭据 | 位置 | 轮换注意 |
+| --- | --- | --- |
+| 认证口令 | [auth] 配置 | 不写日志，轮换后验证连接 |
+| 元数据连接串 | 部署配置 | 脱敏展示，确认权限最小 |
+| 外部服务密钥 | secret 目录 | 独立配额与受控端点 |
+| 备份与存储凭据 | 部署系统 | 与恢复演练一起验证 |
+| 函数库签名 | 部署配置 | 不影响已声明函数 |
+
+## 22. 相关
+
+- [配置与设置](/tutorial/configuration/)
+- [安全](/administration/security/)
+- [配置参考](/administration/configuration/)
+- [自定义函数](/tutorial/user-functions/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

@@ -1,0 +1,426 @@
+---
+title: SHOW statements
+description: Syntax, target resolution, columns, ordering and errors of SHOW statements, how they relate to system catalog queries, and measured examples.
+sidebar:
+  order: 170
+---
+
+## Scope
+
+SHOW is a group of statements in the server grammar, not a client-side shortcut: the server recognises them directly and plans each as a query over the system catalogs. A form that does not match the grammar is a syntax error (`42601`); there is no fallback to a plain SHOW. When you need more columns or custom filters, query the [system catalog](/en/internals/system-catalogs/) directly. Examples on this page ran on a verification instance; outputs were captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+## Syntax
+
+```text
+show_databases = "SHOW" ( "DATABASES" | "CATALOGS" ) [ "INCLUDE" "DROPPED" ] ;
+show_schemas   = "SHOW" "SCHEMAS" [ "FROM" qualified_name ] [ "INCLUDE" "DROPPED" ] ;
+show_tables    = "SHOW" "TABLES" [ "FROM" qualified_name ] [ "INCLUDE" "DROPPED" ] ;
+show_indexes   = "SHOW" "INDEXES" [ "FROM" qualified_name ] [ "INCLUDE" "DROPPED" ] ;
+show_create    = "SHOW" "CREATE" "TABLE" qualified_name ;
+```
+
+- `SHOW DATABASES` and `SHOW CATALOGS` are synonyms and list every catalog mounted on the instance.
+- `SHOW SCHEMAS [FROM <catalog>]` lists schemas; `FROM` takes exactly one part.
+- `SHOW TABLES [FROM [<catalog>.]<schema>]` lists tables; `FROM` takes one or two parts.
+- `SHOW INDEXES FROM <table>` lists indexes on a table; `FROM` is required and takes 1 to 3 parts.
+- `SHOW CREATE TABLE <name>` returns the rebuild text for a table; takes 1 to 3 parts.
+- Listing statements (`DATABASES` / `CATALOGS`, `SCHEMAS`, `TABLES`, `INDEXES`) accept `INCLUDE DROPPED` at the end to include `dropped` objects; `SHOW CREATE TABLE` does not accept it.
+
+## Parameters
+
+| Parameter | Value | Notes | Error condition |
+| --- | --- | --- | --- |
+| `FROM <catalog>` | 1 name part | Target catalog of `SHOW SCHEMAS`. | More than 1 part returns `42601`. |
+| `FROM [<catalog>.]<schema>` | 1 part (schema) or 2 parts (catalog.schema) | Target of `SHOW TABLES`. Omitted parts use the current catalog or schema. | More than 2 parts returns `42601`. |
+| `FROM <table>` | 1 to 3 parts: table, schema.table, catalog.schema.table | Target table of `SHOW INDEXES`. | A missing `FROM`, more than three parts, or `ON` returns `42601`; a dataset path returns `0A000`. |
+| `<name>` | 1 to 3 parts | Target table of `SHOW CREATE TABLE`. | More than 3 parts returns `42601`. |
+| `INCLUDE DROPPED` | None | Listing statements also list `dropped` objects. | On `SHOW CREATE TABLE` it returns `42601`; a token other than `DROPPED` after `INCLUDE` returns `42601`. |
+
+Names match exactly as written: unquoted words are case-sensitive, so `SHOW TABLES FROM analytics.Public` matches nothing; to keep or use a case, double-quote the name, as in `"analytics"."public"` or `"MixedCase"`. Quoted names are still subject to the same part limits.
+
+## Description
+
+### Target resolution
+
+| Statement | `FROM` parts | Default |
+| --- | --- | --- |
+| `SHOW SCHEMAS` | 0 or 1 (catalog) | Current catalog |
+| `SHOW TABLES` | 0, 1 (schema) or 2 (catalog.schema) | Current catalog and schema |
+| `SHOW INDEXES` | 1 to 3 (table, schema.table, catalog.schema.table) | one-part matches by table name and two-part by schema and table across catalogs, not scoped to the current catalog; only three parts scope to a catalog |
+| `SHOW CREATE TABLE` | 1 to 3 | Same as above |
+
+- A missing target is not an error: the statement returns an empty result (0 rows).
+- `FROM` is mandatory for `SHOW INDEXES`; it is optional for `SHOW SCHEMAS` and `SHOW TABLES`, where omitting it uses the current catalog, and the current schema as well for `SHOW TABLES`.
+- One- and two-part names in `SHOW INDEXES` are not scoped to the current catalog: when two catalogs have same-named tables, index rows from both are listed; write the three-part `catalog.schema.table` to scope to a catalog. See section 11 of [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/) for the measurement.
+- The current catalog comes from `USE` or the connection parameter; the current schema defaults to `public`.
+
+### Columns
+
+| Statement | Columns |
+| --- | --- |
+| `SHOW DATABASES`, `SHOW CATALOGS` | `name`, `state`, `location` |
+| `SHOW SCHEMAS` | `name`, `state`, `location` |
+| `SHOW TABLES` | `name`, `state`, `location` |
+| `SHOW INDEXES` | `index_name`, `index_type`, `columns`, `rows_indexed`, `size_bytes`, `details` |
+| `SHOW CREATE TABLE` | `table_name`, `create_sql` |
+
+- `state` is one of `live`, `dropped` or `purged`; by default only `live` objects are listed, and `INCLUDE DROPPED` adds `dropped` objects.
+- `location` is the object location and may be a server path; scripts must not depend on its exact form.
+- `SHOW INDEXES` `rows_indexed` and `size_bytes` come from the metadata snapshot synchronized with the current dataset version: under partial coverage `rows_indexed` counts only active rows of covered fragments and `size_bytes` is computed from the current segment file list; query coverage and uncovered fragments in `pg_catalog.hyleon_index` and the table fragment snapshot in `pg_catalog.hyleon_table`. The values vary with the instance, data and execution count.
+- `details` is the index parameter text; without parameters it is `{}`.
+- `create_sql` in `SHOW CREATE TABLE` is deterministic text: `CREATE TABLE` first, then indexes sorted by name. It is returned for `live` tables only; after the object is `DROP`ped the statement returns an empty result (0 rows).
+
+### Ordering and visibility
+
+- Listing statements sort by `name`; `SHOW INDEXES` sorts by `index_name`.
+- An object appears in a listing whenever it is `live`; `dropped` objects appear only in listings with `INCLUDE DROPPED`.
+- `SHOW CREATE TABLE` only sees `live` tables; after a table is `DROP`ped it returns 0 rows, and `INCLUDE DROPPED` does not change that (it is a syntax error on this statement anyway).
+- SHOW statements are read-only: they change neither data nor object state.
+
+## Common scenarios
+
+Each subsection is a self-contained example; demo objects are created inside the subsection and outputs come from the verification instance.
+
+### 1. List databases, schemas and tables
+
+Create a table in the `analytics` database, then inspect the catalog, schema and table listings. `SHOW DATABASES` lists every catalog mounted on the instance; `SHOW SCHEMAS` takes the catalog as its `FROM` (1 part); `SHOW TABLES` takes catalog.schema as its `FROM` (2 parts):
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+SHOW DATABASES;
+SHOW SCHEMAS FROM analytics;
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+   name    | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+
+  name  | state |              location
+--------+-------+-------------------------------------
+ public | live  | /tmp/hyleon-example/analytics/public
+(1 row)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- The `location` column of `SHOW DATABASES` is the catalog location: `hyleon` and `hyleon_ro` are the deployment's own catalogs, `system` has no location (empty), and `analytics` points at the example directory.
+- `SHOW SCHEMAS FROM analytics` lists only schemas in `analytics`; `SHOW TABLES FROM analytics.public` lists only tables in `public`.
+- The `location` values are absolute paths resolved on the server and vary with the deployment and example directory.
+
+### 2. Include dropped objects
+
+`DROP TABLE` is a logical delete: the object state becomes `dropped`, it is invisible by name, but its record and data remain. The default listing does not show it; with `INCLUDE DROPPED` it appears; `RESTORE TABLE` returns it to `live` and it reappears in the default listing. The example then cleans up the demo table:
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+DROP TABLE IF EXISTS public.show_demo;
+PURGE TABLE IF EXISTS public.show_demo;
+CREATE TABLE public.show_demo (id BIGINT, label VARCHAR);
+DROP TABLE public.show_demo;
+SHOW TABLES FROM analytics.public;
+SHOW TABLES FROM analytics.public INCLUDE DROPPED;
+RESTORE TABLE public.show_demo;
+SHOW TABLES FROM analytics.public;
+DROP TABLE public.show_demo;
+PURGE TABLE public.show_demo;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+   name    |  state  |                   location
+-----------+---------+----------------------------------------------
+ events    | live    | /tmp/hyleon-example/analytics/events.lance
+ show_demo | dropped | /tmp/hyleon-example/analytics/show_demo.lance
+(2 rows)
+
+ ok
+----
+(0 rows)
+
+   name    | state |                   location
+-----------+-------+----------------------------------------------
+ events    | live  | /tmp/hyleon-example/analytics/events.lance
+ show_demo | live  | /tmp/hyleon-example/analytics/show_demo.lance
+(2 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- After `DROP` the default listing has no `show_demo`; the `INCLUDE DROPPED` listing shows it with state `dropped`.
+- After `RESTORE TABLE` the same row becomes `live` with the same location; after `PURGE` the record is gone and no listing returns it.
+- Use `INCLUDE DROPPED`, or query the `state` column of `pg_catalog.pg_relations` directly, when checking whether a table was dropped and can be restored.
+
+### 3. List indexes on a table
+
+Create a single-column index on `events`, then inspect `SHOW INDEXES` and `SHOW CREATE TABLE`. `FROM` on `SHOW INDEXES` accepts 1 to 3 parts; `rows_indexed` and `size_bytes` vary with data and instance:
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+CREATE INDEX events_kind_idx ON public.events (kind);
+SHOW INDEXES FROM analytics.public.events;
+SHOW CREATE TABLE analytics.public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_kind_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | index_type | columns | rows_indexed | size_bytes | details
+-----------------+------------+---------+--------------+------------+---------
+ events_kind_idx | BTREE      | kind    |            2 |       1462 | {}
+(1 row)
+
+ table_name |                                     create_sql
+------------+-------------------------------------------------------------------------------------
+ events     | CREATE TABLE "analytics"."public"."events" ("id" BIGINT, "kind" VARCHAR);          +
+            | CREATE INDEX "events_kind_idx" ON "analytics"."public"."events" USING BTREE (kind);
+(1 row)
+```
+
+- `CREATE INDEX` returns three columns, `Mode` / `Target` / `MetricsJSON`; the `rows_indexed` and `size_bytes` in `MetricsJSON` come from the same snapshot as the following `SHOW INDEXES` values and vary with data and instance.
+- `SHOW INDEXES` returns fixed columns only; query `pg_catalog.pg_indexes` for index definition text and `pg_catalog.hyleon_index` for covered and uncovered fragments.
+- The `create_sql` from `SHOW CREATE TABLE` writes `CREATE TABLE` first, then lists `CREATE INDEX` statements sorted by index name; table, column and qualifier names are all double-quoted.
+
+### 4. Case, quoting and empty results
+
+Names match exactly as written: bare words are case-sensitive and quotes keep case. The example creates a mixed-case schema and table, then compares quoted and unquoted queries:
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+CREATE SCHEMA "MixedCase";
+CREATE TABLE "MixedCase"."Orders" (id BIGINT);
+SHOW SCHEMAS FROM analytics;
+SHOW TABLES FROM analytics."MixedCase";
+SHOW TABLES FROM analytics.mixedcase;
+SHOW TABLES FROM "analytics"."public";
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+CREATE SCHEMA
+CREATE TABLE
+   name    | state |                location
+-----------+-------+----------------------------------------
+ MixedCase | live  | /tmp/hyleon-example/analytics/MixedCase
+ public    | live  | /tmp/hyleon-example/analytics/public
+(2 rows)
+
+  name  | state |                      location
+--------+-------+-----------------------------------------------------
+ Orders | live  | /tmp/hyleon-example/analytics/MixedCase/Orders.lance
+(1 row)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `analytics."MixedCase"` matches `MixedCase`; `analytics.mixedcase` matches nothing and returns 0 rows instead of an error.
+- The quoted `"analytics"."public"` and the unquoted form both match `public`.
+- A missing target (misspelled schema or table) returns 0 rows; query `pg_catalog.pg_relations` to tell a typo from an object whose state changed.
+
+### 5. Invalid forms (measured)
+
+A SHOW form that does not match the grammar returns `42601` with no fallback; a `SHOW INDEXES` target written as a dataset path parses but fails during planning with `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+-- ERROR: 42601
+SHOW INDEXES ON analytics.public.events;
+-- ERROR: 42601
+SHOW INDEXES analytics.public.events;
+-- ERROR: 42601
+SHOW INDEXES FROM analytics.public.events INCLUDE ACTIVE;
+-- ERROR: 42601
+SHOW SCHEMAS FROM analytics.public;
+-- ERROR: 42601
+SHOW TABLES FROM analytics.public.extra;
+-- ERROR: 42601
+SHOW CREATE TABLE analytics.public.events INCLUDE DROPPED;
+-- ERROR: 42601
+SHOW DATABASES FROM analytics;
+-- ERROR: 0A000
+SHOW INDEXES FROM '/tmp/hyleon-example/analytics/events.lance';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  0A000
+```
+
+## Limits and errors
+
+| Symptom | SQLSTATE | Cause and handling |
+| --- | --- | --- |
+| `SHOW INDEXES requires FROM <table>` | 42601 | `FROM` is missing or written as `ON`; use `SHOW INDEXES FROM <table>`. |
+| `SHOW SCHEMAS FROM takes one catalog name` | 42601 | `SHOW SCHEMAS FROM` has more than one part; write only the catalog name. |
+| `SHOW TABLES FROM takes a catalog and a schema` | 42601 | `SHOW TABLES FROM` has more than two parts; write one part (schema) or two (catalog.schema). |
+| `SHOW CREATE TABLE requires a table name` | 42601 | `SHOW CREATE TABLE` has more than three parts. |
+| `syntax error at or near "INCLUDE"` | 42601 | `INCLUDE DROPPED` on `SHOW CREATE TABLE`, or a token other than `DROPPED` after `INCLUDE`. |
+| `syntax error at or near "FROM"` | 42601 | `FROM` on `SHOW DATABASES`. |
+| `SHOW INDEXES` target written as a dataset path | 0A000 | Indexes are recorded for catalog tables only; use a table name. |
+| A name with different case returns 0 rows | — | Bare words match as written; use the actual case or double-quote the name. |
+| An object is missing from the result | — | Only `live` objects are listed by default; add `INCLUDE DROPPED` or check the `state` column in `pg_relations`. |
+| You need location, version or fragment counts | — | SHOW returns fixed columns only; query `pg_catalog.pg_relations`, `pg_catalog.hyleon_table` and `pg_catalog.hyleon_index`. |
+
+## Relation to system catalog queries
+
+SHOW statements plan as system catalog queries over metadata store records, so scripts can swap them with catalog reads:
+
+| SHOW statement | Equivalent content |
+| --- | --- |
+| `SHOW DATABASES`, `SHOW CATALOGS` | Rows in `pg_relations` with `object_type = 'database'` |
+| `SHOW SCHEMAS` | Rows with `object_type = 'schema'` |
+| `SHOW TABLES` | Rows with `object_type = 'table'` |
+| `SHOW INDEXES` | Index rows in the system catalog, filtered by the name parts |
+| `SHOW CREATE TABLE` | The rebuild-text table function, restricted to `live` tables |
+
+- System catalog queries expose more columns (version, space, fragment count); use them when you need those.
+- `SHOW CATALOGS` and `SHOW DATABASES` are synonyms and return the same columns and rows.
+- SHOW statements are read-only; object changes go through DDL or maintenance statements.
+
+## Related
+
+- [System catalogs](/en/internals/system-catalogs/)
+- [SQL statement handling](/en/internals/grammar/)
+- [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/)
+- [Statement index](/en/appendixes/statement-index/)

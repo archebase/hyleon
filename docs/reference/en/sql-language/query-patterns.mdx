@@ -1,0 +1,1139 @@
+---
+title: Query patterns
+description: Common query patterns - deduplication, top-N per group, rows to columns, time buckets, windows, missing values, JSON, arrays, regex, paging, shares and error branches - each with a statement and measured output.
+sidebar:
+  order: 7
+---
+
+## Scope
+
+This page lists patterns by what you want to do: each gives one example statement, its output measured on the sample data, and notes. Examples use `analytics.public.events` with the table and rows below; outputs were captured with `psql -X -P pager=off` and trailing spaces stripped. Different data gives different output. Function availability follows the [function index](/en/appendixes/function-index/). Tuning and index use live in [Query tuning](/en/sql-language/query-tuning/), table design in [Data modeling](/en/sql-language/data-modeling/), and per-function examples in the [function guides](/en/sql-language/function-guides/).
+
+## Sample data
+
+```sql
+CREATE OR REPLACE TABLE public.events (
+  id BIGINT,
+  device_id BIGINT,
+  kind VARCHAR,
+  occurred_at TIMESTAMP WITH TIME ZONE,
+  payload JSON,
+  tags VARCHAR[]
+);
+INSERT INTO public.events VALUES
+ (1, 1, 'alarm',  '2026-07-01 08:00:00+00', '{"user":"alice","tags":["a","b"]}', ['a','b']),
+ (2, 1, 'normal', '2026-07-01 09:00:00+00', '{"user":"bob","tags":["b"]}', ['b']),
+ (3, 2, 'alarm',  '2026-07-01 10:00:00+00', '{"user":"carol","tags":[]}', []),
+ (4, 2, 'normal', '2026-07-02 08:30:00+00', '{"user":"dave"}', ['c']),
+ (5, 1, 'alarm',  '2026-07-02 11:00:00+00', '{"user":"erin","tags":["a"]}', ['a']),
+ (6, 2, 'normal', '2026-07-02 12:00:00+00', '{"user":"frank","tags":["a","b"]}', ['a','b']),
+ (7, 1, NULL,     '2026-07-03 07:00:00+00', NULL, []),
+ (8, 2, 'alarm',  '2026-07-03 09:00:00+00', '{"user":"grace","tags":["c"]}', ['c']);
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     8
+(1 row)
+
+INSERT 0 8
+```
+
+- The table lives in the `public` schema of the `analytics` database; create the database first via [Creating your first database](/en/tutorial/databases/) if needed. `CREATE OR REPLACE TABLE` makes the preparation block rerunnable.
+- There are two devices, three kinds (one row with a NULL `kind`) and three days; one `payload` is NULL (`id = 7`) and some `tags` lists are empty.
+- Each device has distinct `occurred_at` values, which makes `LAG` and paging demonstrations deterministic.
+- Different table structure or rows give different output; replace the output blocks with measured results before committing.
+
+The full row shape is below; later patterns select only the columns they need:
+
+```sql
+SELECT id, device_id, kind, occurred_at, payload, tags
+FROM public.events
+ORDER BY id;
+```
+
+```text
+ id | device_id |  kind  |      occurred_at       |              payload              | tags
+----+-----------+--------+------------------------+-----------------------------------+-------
+  1 |         1 | alarm  | 2026-07-01 08:00:00+00 | {"tags":["a","b"],"user":"alice"} | {a,b}
+  2 |         1 | normal | 2026-07-01 09:00:00+00 | {"tags":["b"],"user":"bob"}       | {b}
+  3 |         2 | alarm  | 2026-07-01 10:00:00+00 | {"tags":[],"user":"carol"}        | {}
+  4 |         2 | normal | 2026-07-02 08:30:00+00 | {"user":"dave"}                   | {c}
+  5 |         1 | alarm  | 2026-07-02 11:00:00+00 | {"tags":["a"],"user":"erin"}      | {a}
+  6 |         2 | normal | 2026-07-02 12:00:00+00 | {"tags":["a","b"],"user":"frank"} | {a,b}
+  7 |         1 |        | 2026-07-03 07:00:00+00 |                                   | {}
+  8 |         2 | alarm  | 2026-07-03 09:00:00+00 | {"tags":["c"],"user":"grace"}     | {c}
+(8 rows)
+```
+
+- The JSON column is recorded as measured: key order differs from the insertion order (the server re-serializes), so compare content by JSON semantics rather than string order.
+- A NULL `kind` and a NULL `payload` both display blank in the table; see "Missing values" for telling empty strings from NULL.
+
+## Deduplication
+
+```sql
+SELECT COUNT(DISTINCT device_id) AS devices, COUNT(DISTINCT kind) AS kinds
+FROM analytics.public.events;
+```
+
+```text
+ devices | kinds
+---------+-------
+       2 |     2
+(1 row)
+```
+
+- `COUNT(DISTINCT ...)` ignores NULLs: `kind` has three values including one NULL row, hence 2.
+- For multi-column distinct counts, build a key first or group and count.
+- Exact multi-column distinct counts are expensive on large tables; confirm you need exact values.
+
+## Row and non-null counts
+
+```sql
+SELECT COUNT(*) AS rows, COUNT(kind) AS with_kind,
+       COUNT(*) FILTER (WHERE kind = 'alarm') AS alarms
+FROM analytics.public.events;
+```
+
+```text
+ rows | with_kind | alarms
+------+-----------+--------
+    8 |         7 |      4
+(1 row)
+```
+
+- `COUNT(*)` counts all rows, `COUNT(kind)` counts non-null rows; their difference is the NULL row count.
+- `FILTER (WHERE ...)` counts only matching rows and yields 0 when none match.
+- An unaliased `COUNT(*)` is named `count_star()`, not `count`; record the measured name.
+
+## Top-N per group
+
+```sql
+SELECT device_id, kind, COUNT(*) AS n
+FROM analytics.public.events
+GROUP BY device_id, kind
+QUALIFY ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY COUNT(*) DESC, kind) <= 3
+ORDER BY device_id, n DESC, kind;
+```
+
+```text
+ device_id |  kind  | n
+-----------+--------+---
+         1 | alarm  | 2
+         1 | normal | 1
+         1 |        | 1
+         2 | alarm  | 2
+         2 | normal | 2
+(5 rows)
+```
+
+- `QUALIFY` filters window results directly, avoiding a subquery layer.
+- Window `ORDER BY` needs a deterministic tie-breaker; here device 1 ties `normal` with NULL and the `kind` sort puts `normal` before NULL.
+- Equivalent: compute `ROW_NUMBER` in a subquery and filter outside.
+
+To take the latest row per group, use a window subquery or `DISTINCT ON`:
+
+```sql
+SELECT id, device_id, kind, occurred_at
+FROM (
+  SELECT id, device_id, kind, occurred_at,
+         ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY occurred_at DESC, id DESC) AS rn
+  FROM analytics.public.events
+) t
+WHERE rn = 1
+ORDER BY device_id;
+```
+
+```text
+ id | device_id | kind  |      occurred_at
+----+-----------+-------+------------------------
+  7 |         1 |       | 2026-07-03 07:00:00+00
+  8 |         2 | alarm | 2026-07-03 09:00:00+00
+(2 rows)
+```
+
+```sql
+SELECT DISTINCT ON (device_id) device_id, id, occurred_at
+FROM analytics.public.events
+ORDER BY device_id, occurred_at DESC;
+```
+
+```text
+ device_id | id |      occurred_at
+-----------+----+------------------------
+         1 |  7 | 2026-07-03 07:00:00+00
+         2 |  8 | 2026-07-03 09:00:00+00
+(2 rows)
+```
+
+- Both forms need a unique column in the sort (here `id`) to break ties; otherwise the result is undefined for equal timestamps.
+- `DISTINCT ON`'s `ORDER BY` must start with the `DISTINCT ON` expression.
+
+## Rows to columns
+
+```sql
+SELECT device_id,
+       COUNT(*) FILTER (WHERE kind = 'alarm') AS alarms,
+       COUNT(*) FILTER (WHERE kind = 'normal') AS normals
+FROM analytics.public.events
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+ device_id | alarms | normals
+-----------+--------+---------
+         1 |      2 |       1
+         2 |      2 |       2
+(2 rows)
+```
+
+- `FILTER (WHERE ...)` counts matching rows and yields 0 when none match.
+- `SUM(CASE WHEN ... THEN 1 ELSE 0 END)` is an alternative.
+- Too many categories bloats columns; consider a long table and pivot in the application.
+
+## Group filtering
+
+```sql
+SELECT kind, COUNT(*) AS n
+FROM analytics.public.events
+GROUP BY kind
+HAVING COUNT(*) >= 2
+ORDER BY n DESC, kind;
+```
+
+```text
+  kind  | n
+--------+---
+ alarm  | 4
+ normal | 3
+(2 rows)
+```
+
+- `WHERE` filters rows before grouping, `HAVING` filters groups after grouping; use `HAVING` here.
+- A NULL group key forms its own group; exclude NULLs in `WHERE` if you do not want that group.
+
+## Group subtotals
+
+```sql
+SELECT kind, COUNT(*) AS n, GROUPING(kind) AS is_total
+FROM analytics.public.events
+GROUP BY ROLLUP (kind)
+ORDER BY is_total, kind NULLS LAST, n DESC;
+```
+
+```text
+  kind  | n | is_total
+--------+---+----------
+ alarm  | 4 |        0
+ normal | 3 |        0
+        | 1 |        0
+        | 8 |        1
+(4 rows)
+```
+
+- `ROLLUP (kind)` adds a grand total row: the `is_total = 1` row is the total (`n = 8`), and `n = 1` is the NULL `kind` group.
+- Without `GROUPING(kind)` both rows show `kind` as blank and their order is undefined; `GROUPING` tells the subtotal from the NULL group and makes the ordering deterministic.
+- When no total row is needed, use plain `GROUP BY`; `GROUP BY ROLLUP (a, b)` adds a subtotal level per dimension, each with its own blank rows that `GROUPING` disambiguates.
+
+## First and last time per group
+
+```sql
+SELECT device_id, min(occurred_at) AS first_seen, max(occurred_at) AS last_seen
+FROM analytics.public.events
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+ device_id |       first_seen       |       last_seen
+-----------+------------------------+------------------------
+         1 | 2026-07-01 08:00:00+00 | 2026-07-03 07:00:00+00
+         2 | 2026-07-01 10:00:00+00 | 2026-07-03 09:00:00+00
+(2 rows)
+```
+
+- `min`/`max` work directly on time types and ignore NULLs.
+- To fetch the whole row at that time, use a window function or `arg_min`/`arg_max`.
+
+## Time buckets
+
+```sql
+SELECT date_trunc('day', occurred_at) AS day, COUNT(*) AS n
+FROM analytics.public.events
+GROUP BY 1
+ORDER BY day;
+```
+
+```text
+          day           | n
+------------------------+---
+ 2026-07-01 00:00:00+00 | 3
+ 2026-07-02 00:00:00+00 | 3
+ 2026-07-03 00:00:00+00 | 2
+(3 rows)
+```
+
+- `date_trunc` field names are case-insensitive; `GROUP BY 1` groups by the first output column.
+- For a fixed time zone, convert explicitly to the session or target zone before truncating.
+- Weekly truncation depends on the ISO-week definition; verify it.
+
+Bucket by week; all eight rows fall into the week starting Monday 2026-06-29:
+
+```sql
+SELECT date_trunc('week', occurred_at) AS week, COUNT(*) AS n
+FROM analytics.public.events
+GROUP BY 1
+ORDER BY week;
+```
+
+```text
+          week          | n
+------------------------+---
+ 2026-06-29 00:00:00+00 | 8
+(1 row)
+```
+
+Filter time ranges with a half-open interval so boundary rows are neither duplicated nor missed:
+
+```sql
+SELECT id, occurred_at
+FROM analytics.public.events
+WHERE occurred_at >= TIMESTAMP WITH TIME ZONE '2026-07-02 00:00:00+00'
+  AND occurred_at < TIMESTAMP WITH TIME ZONE '2026-07-03 00:00:00+00'
+ORDER BY occurred_at, id;
+```
+
+```text
+ id |      occurred_at
+----+------------------------
+  4 | 2026-07-02 08:30:00+00
+  5 | 2026-07-02 11:00:00+00
+  6 | 2026-07-02 12:00:00+00
+(3 rows)
+```
+
+- A timestamp-with-time-zone literal needs its offset (`+00`); without one it is interpreted in the session time zone.
+- Match types on both sides instead of comparing a date string against a timestamp column.
+
+## Filling gaps in a date series
+
+```sql
+SELECT d.day, coalesce(c.n, 0) AS n
+FROM (SELECT CAST(g AS DATE) AS day FROM generate_series(DATE '2026-07-01', DATE '2026-07-03', INTERVAL 1 DAY) AS t(g)) d
+LEFT JOIN (SELECT CAST(date_trunc('day', occurred_at) AS DATE) AS day, count(*) AS n
+           FROM analytics.public.events GROUP BY 1) c
+  ON c.day = d.day
+ORDER BY d.day;
+```
+
+```text
+    day     | n
+------------+---
+ 2026-07-01 | 3
+ 2026-07-02 | 3
+ 2026-07-03 | 2
+(3 rows)
+```
+
+- Generate a date skeleton with `generate_series`, then `LEFT JOIN` the aggregate to fill missing days with 0.
+- Cast both join keys to `DATE` to avoid implicit timestamp/date conversion.
+- Build the skeleton from start, end and step, not from a row count.
+
+## Converting time zones
+
+```sql
+SELECT id, occurred_at, occurred_at AT TIME ZONE 'Asia/Shanghai' AS shanghai
+FROM analytics.public.events
+ORDER BY id
+LIMIT 2;
+```
+
+```text
+ id |      occurred_at       |      shanghai
+----+------------------------+---------------------
+  1 | 2026-07-01 08:00:00+00 | 2026-07-01 16:00:00
+  2 | 2026-07-01 09:00:00+00 | 2026-07-01 17:00:00
+(2 rows)
+```
+
+- `AT TIME ZONE` converts a timestamp-with-time-zone to local wall-clock time (without time zone) in the target zone.
+- The session time zone (default `UTC` on this instance) controls the `+00` suffix; for cross-zone reports convert explicitly before bucketing.
+
+## Offset from a baseline
+
+```sql
+SELECT id, occurred_at, occurred_at - min(occurred_at) OVER () AS since_first
+FROM analytics.public.events
+ORDER BY id
+LIMIT 3;
+```
+
+```text
+ id |      occurred_at       | since_first
+----+------------------------+-------------
+  1 | 2026-07-01 08:00:00+00 | 00:00:00
+  2 | 2026-07-01 09:00:00+00 | 01:00:00
+  3 | 2026-07-01 10:00:00+00 | 02:00:00
+(3 rows)
+```
+
+- `min(occurred_at) OVER ()` is an empty-partition window over the whole table; subtracting it gives the offset.
+- The offset type is `INTERVAL`, not an integer.
+
+## Moving calculations
+
+```sql
+SELECT occurred_at,
+       COUNT(*) AS n,
+       SUM(COUNT(*)) OVER (ORDER BY date_trunc('day', occurred_at)) AS running
+FROM analytics.public.events
+GROUP BY occurred_at
+ORDER BY occurred_at;
+```
+
+```text
+      occurred_at       | n | running
+------------------------+---+---------
+ 2026-07-01 08:00:00+00 | 1 |       3
+ 2026-07-01 09:00:00+00 | 1 |       3
+ 2026-07-01 10:00:00+00 | 1 |       3
+ 2026-07-02 08:30:00+00 | 1 |       6
+ 2026-07-02 11:00:00+00 | 1 |       6
+ 2026-07-02 12:00:00+00 | 1 |       6
+ 2026-07-03 07:00:00+00 | 1 |       8
+ 2026-07-03 09:00:00+00 | 1 |       8
+(8 rows)
+```
+
+- Aggregate first, then window: the window runs over the aggregate result.
+- Rows sharing a sort key (the same day) are peers and get the same running value; for a per-row running total use a unique sort key.
+- The window `ORDER BY` defines the running order; without it the order is undefined.
+
+Per-row running total per device, with an explicit frame:
+
+```sql
+SELECT id, device_id, occurred_at,
+       sum(id) OVER (PARTITION BY device_id ORDER BY occurred_at
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_id
+FROM analytics.public.events
+ORDER BY device_id, occurred_at;
+```
+
+```text
+ id | device_id |      occurred_at       | running_id
+----+-----------+------------------------+------------
+  1 |         1 | 2026-07-01 08:00:00+00 |          1
+  2 |         1 | 2026-07-01 09:00:00+00 |          3
+  5 |         1 | 2026-07-02 11:00:00+00 |          8
+  7 |         1 | 2026-07-03 07:00:00+00 |         15
+  3 |         2 | 2026-07-01 10:00:00+00 |          3
+  4 |         2 | 2026-07-02 08:30:00+00 |          7
+  6 |         2 | 2026-07-02 12:00:00+00 |         13
+  8 |         2 | 2026-07-03 09:00:00+00 |         21
+(8 rows)
+```
+
+- Without a frame the default is `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, so peer rows share a value; `ROWS` accumulates row by row.
+- Partition and sort keys must match the business definition; each device's `occurred_at` is unique here, so the sort key is deterministic.
+
+## Comparing neighbouring rows
+
+```sql
+SELECT device_id, occurred_at,
+       LAG(occurred_at) OVER (PARTITION BY device_id ORDER BY occurred_at) AS prev,
+       date_diff('second', LAG(occurred_at) OVER (PARTITION BY device_id ORDER BY occurred_at), occurred_at) AS gap_s
+FROM analytics.public.events
+ORDER BY device_id, occurred_at;
+```
+
+```text
+ device_id |      occurred_at       |          prev          | gap_s
+-----------+------------------------+------------------------+-------
+         1 | 2026-07-01 08:00:00+00 |                        |
+         1 | 2026-07-01 09:00:00+00 | 2026-07-01 08:00:00+00 |  3600
+         1 | 2026-07-02 11:00:00+00 | 2026-07-01 09:00:00+00 | 93600
+         1 | 2026-07-03 07:00:00+00 | 2026-07-02 11:00:00+00 | 72000
+         2 | 2026-07-01 10:00:00+00 |                        |
+         2 | 2026-07-02 08:30:00+00 | 2026-07-01 10:00:00+00 | 81000
+         2 | 2026-07-02 12:00:00+00 | 2026-07-02 08:30:00+00 | 12600
+         2 | 2026-07-03 09:00:00+00 | 2026-07-02 12:00:00+00 | 75600
+(8 rows)
+```
+
+- `LAG`/`LEAD` take the previous/next row within the partition and order; the first row has no predecessor and yields NULL.
+- Confirm both columns are time types in the same zone before subtracting; `date_diff('second', a, b)` returns `b - a` in seconds.
+- The first row can take a default: `lag(occurred_at, 1, occurred_at)` makes its gap 0.
+
+## Missing values
+
+```sql
+SELECT device_id, COALESCE(kind, 'unknown') AS kind, NULLIF(kind, '') IS NULL AS no_kind
+FROM analytics.public.events
+ORDER BY device_id, kind;
+```
+
+```text
+ device_id |  kind   | no_kind
+-----------+---------+---------
+         1 | alarm   | f
+         1 | alarm   | f
+         1 | normal  | f
+         1 | unknown | t
+         2 | alarm   | f
+         2 | alarm   | f
+         2 | normal  | f
+         2 | normal  | f
+(8 rows)
+```
+
+- `COALESCE` returns the first non-null value; `NULLIF(a, b)` returns NULL when the two are equal.
+- `NULLIF(kind, '')` turns empty strings into NULL so both count the same way.
+- Guard division by zero with `NULLIF`: `x / NULLIF(y, 0)` yields NULL when the denominator is 0.
+- Do not conflate empty string and NULL; settle the definition before counting.
+
+Put NULL into its own labelled group:
+
+```sql
+SELECT CASE WHEN kind IS NULL THEN 'unknown' ELSE kind END AS kind, count(*) AS n
+FROM analytics.public.events
+GROUP BY 1
+ORDER BY n DESC, kind;
+```
+
+```text
+  kind   | n
+---------+---
+ alarm   | 4
+ normal  | 3
+ unknown | 1
+(3 rows)
+```
+
+- Grouping by `kind` directly yields a blank NULL group; `CASE` merges it into an explicit value, making output and ordering clearer.
+- Confirm NULL is semantically equivalent to that value before merging, otherwise keep them separate.
+
+## Extracting JSON
+
+```sql
+SELECT id, json_extract_string(payload, '$.user') AS user_name,
+       json_array_length(json_extract(payload, '$.tags')) AS tag_count
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | user_name | tag_count
+----+-----------+-----------
+  1 | alice     |         2
+  2 | bob       |         1
+  3 | carol     |         0
+  4 | dave      |
+  5 | erin      |         1
+  6 | frank     |         2
+  7 |           |
+  8 | grace     |         1
+(8 rows)
+```
+
+- A missing path returns NULL and so does the array length; apply `COALESCE(..., 0)` if the business rule needs 0.
+- Extract frequently filtered JSON fields into their own columns instead of pulling them per query.
+- Use `json_value(payload, '$.key')` or `json_extract(payload, '$.key')` for scalars; a missing key also returns NULL.
+
+Check the JSON type first to tell NULL from OBJECT:
+
+```sql
+SELECT id, json_type(payload) AS payload_type
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | payload_type
+----+--------------
+  1 | OBJECT
+  2 | OBJECT
+  3 | OBJECT
+  4 | OBJECT
+  5 | OBJECT
+  6 | OBJECT
+  7 |
+  8 | OBJECT
+(8 rows)
+```
+
+- `json_type(NULL)` returns NULL (rendered blank), not the string `NULL` and not `OBJECT`.
+- Confirm a JSON field exists before comparing it; a dedicated column can be indexed directly.
+
+```sql
+SELECT id, json_extract_string(payload, '$.user') AS user_name
+FROM analytics.public.events
+WHERE json_extract_string(payload, '$.tags') LIKE '%a%'
+ORDER BY id;
+```
+
+```text
+ id | user_name
+----+-----------
+  1 | alice
+  5 | erin
+  6 | frank
+(3 rows)
+```
+
+- Matching JSON arrays requires casting to text (`json_extract_string`) first; this cannot push down, so use it only on small tables or after narrowing with other predicates.
+- For membership tests use `list_contains` (lists) or `json_contains` (JSON values) instead of string LIKE tricks.
+
+## Unnesting arrays
+
+```sql
+SELECT id, unnest(tags) AS tag
+FROM analytics.public.events
+ORDER BY id, tag;
+```
+
+```text
+ id | tag
+----+-----
+  1 | a
+  1 | b
+  2 | b
+  4 | c
+  5 | a
+  6 | a
+  6 | b
+  8 | c
+(8 rows)
+```
+
+- `unnest` expands a list into rows; an empty list produces no rows.
+- After expanding, group and count or join against a dimension table.
+- List element types must agree; mixed types are promoted to a wider type.
+
+Count each tag:
+
+```sql
+SELECT tag, COUNT(*) AS n
+FROM (SELECT unnest(tags) AS tag FROM analytics.public.events) t
+GROUP BY tag
+ORDER BY tag;
+```
+
+```text
+ tag | n
+-----+---
+ a   | 3
+ b   | 3
+ c   | 2
+(3 rows)
+```
+
+- Expand into a derived relation first, then group; avoid mixing aggregates and `unnest` in the same SELECT.
+- Rows with an empty list contribute no tags; to count "rows without tags" use `array_length(tags) = 0` or `list_contains`.
+
+Membership test and element transform:
+
+```sql
+SELECT id, list_contains(tags, 'a') AS has_a
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | has_a
+----+-------
+  1 | t
+  2 | f
+  3 | f
+  4 | f
+  5 | t
+  6 | t
+  7 | f
+  8 | f
+(8 rows)
+```
+
+```sql
+SELECT id, list_transform(tags, lambda x: x || '!') AS tagged
+FROM analytics.public.events
+ORDER BY id
+LIMIT 3;
+```
+
+```text
+ id | tagged
+----+---------
+  1 | {a!,b!}
+  2 | {b!}
+  3 | {}
+(3 rows)
+```
+
+- Lambda syntax is `lambda x: expression`; the old `->` arrow form returns `42804` asking for `lambda`.
+- `list_contains` returns a boolean; `list_transform` returns a new list and does not modify the column.
+
+## Regex filtering
+
+```sql
+SELECT id, kind
+FROM analytics.public.events
+WHERE regexp_full_match(CAST(device_id AS VARCHAR), '1')
+ORDER BY id;
+```
+
+```text
+ id |  kind
+----+--------
+  1 | alarm
+  2 | normal
+  5 | alarm
+  7 |
+(4 rows)
+```
+
+- Use `regexp_full_match` for whole-string matches and `regexp_matches` for partial matches (returns match list).
+- Cast numeric columns to VARCHAR before regex; the example matches `'1'` against device ids.
+- Regex filters usually cannot use prefix pruning; switch to equality or a prefix match when possible (for example `kind LIKE 'al%'`).
+
+```sql
+SELECT id, kind
+FROM analytics.public.events
+WHERE kind LIKE 'al%'
+ORDER BY id;
+```
+
+```text
+ id | kind
+----+-------
+  1 | alarm
+  3 | alarm
+  5 | alarm
+  8 | alarm
+(4 rows)
+```
+
+- The prefix pattern `LIKE 'al%'` can prune; a leading wildcard `%al` cannot.
+- Use `regexp_replace` for substitution, not inside a filter as a side effect.
+
+## Generating series
+
+```sql
+SELECT g AS n
+FROM generate_series(1, 5) AS t(g)
+ORDER BY g;
+```
+
+```text
+ n
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+(5 rows)
+```
+
+```sql
+SELECT n FROM range(3) AS t(n);
+```
+
+```text
+ n
+---
+ 0
+ 1
+ 2
+(3 rows)
+```
+
+- `generate_series` is used in table-function position and works as a date skeleton; `range` generates integers starting at 0.
+- Two arguments give a closed start/end range; use the step overload for a stride.
+- Watch the return type when mixing with time series: integer and timestamp are different overloads.
+
+## Group concatenation
+
+```sql
+SELECT device_id, string_agg(kind, ',' ORDER BY kind) AS kinds
+FROM analytics.public.events
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+ device_id |           kinds
+-----------+---------------------------
+         1 | alarm,alarm,normal
+         2 | alarm,alarm,normal,normal
+(2 rows)
+```
+
+- `string_agg` ignores NULL; wrap in `COALESCE` if empty strings should appear.
+- The order comes from `ORDER BY`; without it the result is undefined.
+- Result length is bounded by the single-value limit; expand into rows for very long lists.
+
+Only distinct values per group:
+
+```sql
+SELECT string_agg(DISTINCT kind, ',' ORDER BY kind) AS kinds
+FROM analytics.public.events;
+```
+
+```text
+    kinds
+--------------
+ alarm,normal
+(1 row)
+```
+
+- `DISTINCT` deduplicates before concatenation; NULL is still ignored.
+
+## Classifying rows
+
+```sql
+SELECT id,
+       CASE WHEN kind = 'alarm' THEN 'high'
+            WHEN kind = 'normal' THEN 'low'
+            ELSE 'other' END AS severity
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | severity
+----+----------
+  1 | high
+  2 | low
+  3 | high
+  4 | low
+  5 | high
+  6 | low
+  7 | other
+  8 | high
+(8 rows)
+```
+
+- `CASE` evaluates in order, first match wins; put the strictest condition first.
+- Without `ELSE`, unmatched rows yield NULL.
+- With many rules, build a mapping table and join instead for maintainability.
+
+## Key-based paging
+
+```sql
+SELECT id, occurred_at
+FROM analytics.public.events
+WHERE device_id = 1
+ORDER BY occurred_at, id
+LIMIT 20;
+```
+
+```text
+ id |      occurred_at
+----+------------------------
+  1 | 2026-07-01 08:00:00+00
+  2 | 2026-07-01 09:00:00+00
+  5 | 2026-07-02 11:00:00+00
+  7 | 2026-07-03 07:00:00+00
+(4 rows)
+```
+
+`LIMIT`/`OFFSET` paging works for small offsets, but large offsets scan and discard earlier rows:
+
+```sql
+SELECT id, device_id
+FROM analytics.public.events
+ORDER BY id
+LIMIT 2 OFFSET 2;
+```
+
+```text
+ id | device_id
+----+-----------
+  3 |         2
+  4 |         2
+(2 rows)
+```
+
+Key-based paging remembers the last `(occurred_at, id)` of the previous page and filters with a greater-than condition:
+
+```sql
+SELECT id, occurred_at
+FROM analytics.public.events
+WHERE (occurred_at, id) > (TIMESTAMP WITH TIME ZONE '2026-07-02 08:30:00+00', 4)
+ORDER BY occurred_at, id;
+```
+
+```text
+ id |      occurred_at
+----+------------------------
+  5 | 2026-07-02 11:00:00+00
+  6 | 2026-07-02 12:00:00+00
+  7 | 2026-07-03 07:00:00+00
+  8 | 2026-07-03 09:00:00+00
+(4 rows)
+```
+
+- The sort key needs a unique tie-breaker or pages repeat or skip rows; a `(occurred_at, id)` row comparison does it in one go.
+- Row-value comparison columns must be in the same order as `ORDER BY`, or page boundaries go wrong.
+- Paging is sequential after the first page; use `OFFSET` or aggregate first if you need random access.
+
+## Shares
+
+```sql
+SELECT kind, COUNT(*) AS n,
+       ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 1) AS pct
+FROM analytics.public.events
+GROUP BY kind
+ORDER BY n DESC, kind;
+```
+
+```text
+  kind  | n | pct
+--------+---+------
+ alarm  | 4 |   50
+ normal | 3 | 37.5
+        | 1 | 12.5
+(3 rows)
+```
+
+- The denominator is a window sum over the total; guard zero with `NULLIF`.
+- Ranking uses `RANK`/`DENSE_RANK`/`ROW_NUMBER`, which differ on ties.
+- Round for display at the presentation layer; do not round before aggregating.
+
+Per-device share using a scalar total or a constant:
+
+```sql
+SELECT device_id, COUNT(*) AS n, COUNT(*)::DOUBLE / 8 AS share
+FROM analytics.public.events
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+ device_id | n | share
+-----------+---+-------
+         1 | 4 |   0.5
+         2 | 4 |   0.5
+(2 rows)
+```
+
+- The denominator 8 is a constant for the sample data only; real queries should use `SUM(COUNT(*)) OVER ()` or a scalar subquery rather than a literal.
+- The share type depends on the division: `100.0 * ...` yields DOUBLE, so does `count(*)::DOUBLE / ...`.
+
+Per-row share of the whole table with an empty-partition window:
+
+```sql
+SELECT id, device_id, kind,
+       COUNT(*) OVER () AS total_rows,
+       ROUND(100.0 * id / COUNT(*) OVER (), 1) AS id_pct
+FROM analytics.public.events
+ORDER BY id
+LIMIT 3;
+```
+
+```text
+ id | device_id |  kind  | total_rows | id_pct
+----+-----------+--------+------------+--------
+  1 |         1 | alarm  |          8 |   12.5
+  2 |         1 | normal |          8 |     25
+  3 |         2 | alarm  |          8 |   37.5
+(3 rows)
+```
+
+- `OVER ()` has no partition or order and counts the whole table; with `GROUP BY` it runs over the grouped result.
+
+## Semi joins and anti joins
+
+```sql
+SELECT e.id
+FROM analytics.public.events AS e
+WHERE e.kind = 'normal' AND EXISTS (
+  SELECT 1 FROM analytics.public.events AS x WHERE x.device_id = e.device_id AND x.kind = 'alarm'
+)
+ORDER BY e.id;
+```
+
+```text
+ id
+----
+  2
+  4
+  6
+(3 rows)
+```
+
+- Use `EXISTS` for existence checks instead of joining and deduplicating; the example returns three `normal` rows on devices that had an alarm.
+- Anti join uses `NOT EXISTS`; watch NULL comparison semantics.
+
+```sql
+SELECT e.id
+FROM analytics.public.events AS e
+WHERE NOT EXISTS (
+  SELECT 1 FROM analytics.public.events AS x WHERE x.device_id = e.device_id AND x.kind = 'alarm'
+)
+ORDER BY e.id;
+```
+
+```text
+ id
+----
+(0 rows)
+```
+
+- Both devices have an alarm row in the sample data, so the anti join returns zero rows; that is expected, not a bug.
+- Do not mix up the correlated columns: `x.kind` and `e.device_id` come from different row sets.
+
+## Set operations
+
+```sql
+SELECT kind FROM analytics.public.events
+UNION
+SELECT 'unknown'
+ORDER BY kind;
+```
+
+```text
+  kind
+---------
+ alarm
+ normal
+ unknown
+
+(4 rows)
+```
+
+- `UNION` deduplicates, `UNION ALL` keeps duplicates; skip deduplication when you can.
+- `INTERSECT` and `EXCEPT` also deduplicate; use their `ALL` variants to keep duplicates.
+- Both sides must have compatible column counts and types.
+
+## Common error branches
+
+SQLSTATE is the stable error contract; message text changes between versions. The most common query mistakes below were captured with `\set VERBOSITY sqlstate`; the output follows execution order:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42703
+SELECT nope FROM analytics.public.events;
+-- ERROR: 42601
+SELECT FROM analytics.public.events;
+-- ERROR: 22P02
+SELECT id FROM analytics.public.events WHERE device_id = 'abc';
+-- ERROR: 42883
+SELECT nope_fn(1);
+-- ERROR: 42804
+SELECT id, sum(id) FROM analytics.public.events;
+```
+
+```text
+ERROR:  42703
+ERROR:  42601
+ERROR:  22P02
+ERROR:  42883
+ERROR:  42804
+```
+
+- A wrong column name returns `42703`; check the schema with `DESCRIBE` or the system catalog.
+- Syntax errors (missing or extra keywords, missing column) return `42601`.
+- Conversion failure returns `22P02`; convert on the constant side explicitly when comparing mismatched types.
+- A missing function or argument mismatch returns `42883`.
+- Mixing aggregate and non-aggregate columns without grouping returns `42804`; add the column to `GROUP BY` or wrap it in an aggregate.
+
+| Symptom | Likely cause | Action |
+| --- | --- | --- |
+| `42703` column does not exist | typo in column name or table alias | check schema and alias |
+| `42601` syntax error | missing or extra keyword, incomplete statement | compare with the statement syntax diagram |
+| `22P02` conversion failed | string to number/time failed, incompatible types | clean input or cast explicitly |
+| `42883` function does not exist | wrong name or argument count/type | check the function index and signature |
+| `42804` aggregate/column mix | non-aggregate column not in `GROUP BY` | add `GROUP BY` or an aggregate |
+| `22012` division by zero | zero denominator | guard with `NULLIF` or filter rows |
+| `57014` statement cancelled | client cancel or timeout | narrow scope, add filters or batch |
+
+## Pattern checklist
+
+1. Results are deterministic: ordered, aggregated or a single row; no reliance on implicit order.
+2. Filter before joining: fewer rows enter the join.
+3. Frequently filtered fields are not buried in JSON.
+4. Window sort keys are unique and stable.
+5. Empty string, NULL and defaults have an agreed definition.
+6. Denominators, division by zero and empty arrays are guarded.
+7. Decide whether the NULL group should be kept before grouping.
+
+## Choosing a pattern
+
+| Goal | Pattern | Watch out for |
+| --- | --- | --- |
+| Distinct count | `COUNT(DISTINCT col)` | NULL not counted |
+| Top-N per group | `QUALIFY` or subquery `ROW_NUMBER` | unique sort key; explicit tie handling |
+| Latest row per group | `DISTINCT ON` or window subquery | unique tie-breaker in the sort |
+| Rows to columns | `COUNT(*) FILTER (WHERE ...)` | column explosion with many categories |
+| Group filter | `HAVING` | `WHERE` before `HAVING` |
+| Group subtotals | `ROLLUP` + `GROUPING(kind)` | total row and NULL group both show blank; use `GROUPING` |
+| Time bucket | `date_trunc` | time zone and week definition first |
+| Fill date gaps | `generate_series` + `LEFT JOIN` | join keys both DATE |
+| Zone conversion | `AT TIME ZONE` | returns local time (no zone) |
+| Per-row running total | window aggregate + `ROWS` frame | default frame gives peers the same value |
+| Neighbour gap | `LAG`/`LEAD` + `date_diff` | first row NULL; default available |
+| Missing values | `COALESCE`/`NULLIF` | keep empty string and NULL apart |
+| JSON access | `json_extract_string` | missing key returns NULL |
+| Expand array | `unnest` | empty arrays produce no rows |
+| Array membership | `list_contains` | returns boolean; hard to push down |
+| Array transform | `list_transform(..., lambda x: ...)` | use `lambda` syntax; `->` arrow returns `42804` |
+| Regex match | `regexp_full_match` / `regexp_matches` | leading wildcard cannot prune |
+| Prefix match | `LIKE 'abc%'` | can use prefix pruning |
+| Generate series | `generate_series` / `range` | closed range, matching types |
+| Group concat | `string_agg(... ORDER BY ...)` | undefined order without ORDER BY |
+| Classification | `CASE` | first match wins |
+| Key-based paging | `(sort_key, id) > (...)` | column order matches ORDER BY |
+| Share | window sum / scalar subquery | do not hardcode the denominator |
+| Existence | `EXISTS` / `NOT EXISTS` | not join-then-dedup |
+| Set operations | `UNION` / `INTERSECT` / `EXCEPT` | dedupe by default; use `ALL` to keep duplicates |
+
+## Performance hints
+
+- Write predicates as simple comparisons on scan columns: both show up in the scan node's `Filters=`, but `WHERE kind = 'alarm'` can use an index on `kind` while `lower(kind) = 'alarm'` cannot; confirm semantics match before rewriting.
+- Extract frequently filtered JSON fields and array elements into their own columns, then index them; indexes serve equality, range and prefix matches.
+- Window and aggregate cost grows with row count: filter first, group next, window last, and select only needed columns.
+- Prefer key-based paging; a large `OFFSET` scans and discards earlier rows.
+- Align the sort key with the filtered, small row set and add a unique tie-breaker.
+- Use `EXPLAIN ANALYZE` to read scanned rows and actual output per operator instead of guessing; operator names and plan text are implementation details, read predicate placement and row counts.
+
+## Frequently asked questions
+
+| Question | Answer |
+| --- | --- |
+| Why is `COUNT(DISTINCT kind)` 2 and not 3 | aggregates ignore NULL |
+| Can `QUALIFY` filter window results directly | yes; the equivalent is computing `ROW_NUMBER` in a subquery and filtering outside |
+| What does `OVER ()` compute with `GROUP BY` | the grand total over the grouped result |
+| Which week does weekly truncation pick | the ISO week starting Monday for `date_trunc('week', ...)` |
+| Why is `LAG` NULL on the first row | there is no previous row; pass a default or use `COALESCE` |
+| What does a missing JSON key return | NULL; apply `COALESCE` if a default is needed |
+| Why do rows increase after `unnest` | one row per list element; empty lists produce none |
+| `regexp_matches` vs `regexp_full_match` | partial match returns a match list / whole-string match returns a boolean |
+| Why do pages repeat or skip rows | sort key not unique or column order differs from ORDER BY |
+| Why does `NOT EXISTS` return no rows | every device has a matching row in the sample data; other data has rows |
+
+## Limits and errors
+
+| Limit | Effect | Alternative |
+| --- | --- | --- |
+| Regex and JSON field filters usually do not push down | more scanning on large tables | extract to columns and index, or narrow with pushdown-friendly predicates first |
+| Window functions cannot appear directly in `WHERE` | needs an outer filter | `QUALIFY` or a subquery |
+| A window without `ORDER BY` frame computes by peers | peer rows share a running value | write a `ROWS` frame and a unique sort key |
+| Multi-column distinct counting is expensive | slow on large tables | build a key first or group first |
+| Large-offset paging scans and discards rows | slower as pages advance | key-based paging |
+| The `ROLLUP` total row and NULL group both show blank and order is undefined | ambiguous result | use `GROUPING(kind)` to tell them apart and order by it |
+| No statement timeout setting | long queries can only be cancelled by the client (`57014`) | filters, paging and cancel |
+
+- Branch on SQLSTATE, not message text; see [Error codes](/en/appendixes/errors/) for the full list.
+- A query pattern is a starting point: confirm correctness, then work on indexes and pushdown in [Query tuning](/en/sql-language/query-tuning/).
+
+## Related
+
+- [Function index](/en/appendixes/function-index/)
+- [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/)
+- [Function guides](/en/sql-language/function-guides/)
+- [Query tuning](/en/sql-language/query-tuning/)
+- [Data modeling](/en/sql-language/data-modeling/)
+- [Tutorial: Query patterns](/en/tutorial/query-patterns/)

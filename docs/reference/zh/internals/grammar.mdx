@@ -1,0 +1,435 @@
+---
+title: SQL 语句处理
+description: 扩展语句与标准 SQL 如何区分、SHOW 与预处理语句如何改写与执行、语法图与 EBNF 表达什么，以及语句覆盖与新增语句如何维护。
+sidebar:
+  order: 6
+---
+
+## 本页范围
+
+Hyleon 在标准 SQL 之上增加了一批扩展语句，客户端不需要专用协议：同样用 SQL 发送，服务端按语句内容决定处理方式。本页说明语句如何分类、`SHOW` 与预处理语句在服务端怎么改写和执行、语法图与 EBNF 表达什么、语句覆盖与新增语句怎么维护。具体语句的语法、参数与错误见[SHOW 语句](/sql-language/other-statements/show-shortcuts/)、[SHOW INDEXES](/sql-language/other-statements/show-indexes/)、[PREPARE](/sql-language/other-statements/prepare/) 与[语句索引](/appendixes/statement-index/)。
+
+本页所有输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例先 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。`location` 列是服务端解析后的绝对路径，`MetricsJSON` 与 `size_bytes` 随实例、数据与执行次数变化，正文只说明口径与字段含义。
+
+## 语句分类
+
+按处理方式把语句分两类，判断依据是语句开头的词与结构，与客户端驱动无关：
+
+| 类型 | 例子 | 处理方式 |
+| --- | --- | --- |
+| 扩展语句 | 生命周期、索引、维护、统计、SHOW 列表语句、用户函数声明 | 由 Hyleon 解析并执行，或在解析时改写成对 system catalog 的查询 |
+| 标准 SQL | `SELECT`、`INSERT`、`UPDATE`、`DELETE`、`CREATE TABLE` 等 | 按标准语义解析并执行 |
+
+| 开头词或结构 | 归到 |
+| --- | --- |
+| `CREATE`、`ALTER`、`DROP`（标准对象） | DDL（标准 SQL 对象定义） |
+| `CREATE DATABASE`、`CREATE INDEX`、`DROP DATABASE`、`DROP INDEX`、`RESTORE`、`PURGE`、`ALTER TABLE` | DDL（生命周期与索引） |
+| `SELECT` | DML（查询） |
+| `INSERT`、`UPDATE`、`DELETE`、`MERGE`、`TRUNCATE` | DML（写入） |
+| `SHOW`、`DESCRIBE`、`SUMMARIZE`、`COMMENT` | 其他语句（对象查看） |
+| `OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`、`CHECKPOINT` | 其他语句（维护） |
+| `COPY`、`COPY ... TO`、`EXPORT`、`IMPORT` | 其他语句（数据搬运） |
+| `ATTACH`、`DETACH`、`CONNECT`、`DISCONNECT`、`EXTERNAL RESOURCE` | 其他语句（外部数据） |
+| `INSTALL`、`LOAD`、`UPDATE EXTENSIONS`、`EXTENSION REPOSITORY` | 其他语句（扩展管理） |
+| `BEGIN`、`COMMIT`、`ROLLBACK`、`SET`、`RESET`、`USE` | 其他语句（会话状态） |
+| `EXPLAIN`、`PREPARE`、`EXECUTE`、`DEALLOCATE`、`CALL`、`PRAGMA` | 其他语句（语句执行） |
+| `CREATE FUNCTION`、`DROP FUNCTION` | 函数与运算符（UDF） |
+
+| 类别 | 语句 | 特点 |
+| --- | --- | --- |
+| 生命周期 | `CREATE DATABASE`、`DROP DATABASE`、`RESTORE`、`PURGE` | 自动提交下执行；返回服务端定义的结果集，不是标准命令标签 |
+| 索引 | `CREATE INDEX`、`DROP INDEX`、`ALTER TABLE` | 索引是 catalog 下的派生对象；单列；`CREATE INDEX` 各模式返回 `Mode`、`Target`、`MetricsJSON` |
+| 维护 | `OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`、`CHECKPOINT` | 返回 `Operation`、`Target`、`MetricsJSON` 或摘要表；`CHECKPOINT` 当前返回 `0A000`；索引维护用 `CREATE INDEX` 模式 |
+| SHOW 语句 | `SHOW DATABASES`、`SHOW SCHEMAS`、`SHOW TABLES`、`SHOW INDEXES`、`SHOW CREATE TABLE` | 除 `SHOW CREATE TABLE` 外都改写成对 system catalog 的查询 |
+| 数据搬运 | `COPY`、`EXPORT`、`IMPORT` | 文件路径在服务端；`COPY ... TO` 写数据集用 `FORMAT lance` |
+| 用户函数 | `CREATE FUNCTION ... LANGUAGE C`、`DROP FUNCTION` | 实例级对象，无 catalog 与 schema |
+| 事务与配置 | `BEGIN`、`COMMIT`、`ROLLBACK`、`SET`、`SHOW` | 与标准 SQL 一致的部分由标准语义处理 |
+
+## 准备示例库
+
+本页全部示例在 `analytics` 库的 `public` schema 下执行。先切回默认 catalog 重建 `analytics`，建 `public.events` 两行演示数据，再用 `SHOW TABLES` 看当前对象：
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `DROP DATABASE`、`PURGE DATABASE`、`DROP TABLE` 与 `PURGE TABLE` 让准备块可重复执行；`CREATE DATABASE` 与 `PURGE` 返回单行 `ok` 结果集，`DROP TABLE` 与 `CREATE TABLE` 返回命令标签，`INSERT` 返回 `Count` 结果集与 `INSERT 0 2` 标签。
+- `SHOW TABLES` 返回三列 `name`、`state`、`location`，只列 `live` 对象；`state` 列在后面的 `INCLUDE DROPPED` 示例里才会出现 `dropped`。
+
+## SHOW 语句的改写
+
+`SHOW DATABASES`、`SHOW SCHEMAS`、`SHOW TABLES` 与 `SHOW INDEXES` 在解析阶段就改写成对 system catalog 的查询，不是客户端行为；`SHOW CREATE TABLE` 直接返回重建文本，不改写成结果集之外的语句。改写只改变计划方式，不改变权限、只读属性与结果语义：同样按 `USE` 决定的默认 catalog 与 schema 解析目标。
+
+| 需求 | SHOW 写法 | 等价 system catalog 查询 |
+| --- | --- | --- |
+| 看数据库与状态 | `SHOW DATABASES` | `SELECT datname AS name, state, location FROM pg_catalog.pg_database ORDER BY datname` |
+| 看某库的对象 | `SHOW TABLES FROM analytics.public` | `SELECT object_name AS name, state, location FROM pg_catalog.pg_relations WHERE object_type = 'table' AND catalog_name = 'analytics' AND schema_name = 'public' AND state = 'live' ORDER BY object_name` |
+| 看某表的索引 | `SHOW INDEXES FROM analytics.public.events` | `SELECT index_name, index_type, columns, rows_indexed, size_bytes, details FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name` |
+| 看重建文本 | `SHOW CREATE TABLE analytics.public.events` | 由 `pg_relations` 与索引信息拼出；直接查询可拿到更多列 |
+
+把 SHOW 与等价查询放在同一个块里执行，两段输出逐行一致，说明 SHOW 只是写法更短：
+
+```sql
+USE analytics;
+SHOW TABLES FROM analytics.public;
+SELECT object_name AS name, state, location
+FROM pg_catalog.pg_relations
+WHERE object_type = 'table' AND catalog_name = 'analytics' AND schema_name = 'public' AND state = 'live'
+ORDER BY object_name;
+```
+
+```text
+SET
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- SHOW 的目标解析规则：`SHOW SCHEMAS` 的 `FROM` 接受 1 段 catalog；`SHOW TABLES` 接受 0、1 或 2 段；`SHOW INDEXES` 要求 `FROM` 且接受 1 到 3 段；`SHOW CREATE TABLE` 接受 1 到 3 段。段数不对或写成 `ON` 报 `42601`。
+- 目标不存在时不报错，返回 0 行结果；要区分“对象不存在”和“对象已删除”，用 `INCLUDE DROPPED` 看 `state` 列。
+- 需要更多列或自定义过滤时直接查 [system catalog](/internals/system-catalogs/)，不要依赖 SHOW 的固定列。
+
+## 查看索引与重建文本
+
+对上一步的 `events` 建一个索引，再分别用 `SHOW CREATE TABLE` 与 `SHOW INDEXES` 看它如何出现在重建文本与索引列表里。`SHOW CREATE TABLE` 的文本先写 `CREATE TABLE`，再按索引名排序列出 `CREATE INDEX`：
+
+```sql
+USE analytics;
+CREATE INDEX events_idx ON public.events (id);
+SHOW CREATE TABLE analytics.public.events;
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ table_name |                                          create_sql
+------------+----------------------------------------------------------------------------------------------
+ events     | CREATE TABLE "analytics"."public"."events" ("id" BIGINT, "kind" VARCHAR, "event_date" DATE);+
+            | CREATE INDEX "events_idx" ON "analytics"."public"."events" USING BTREE (id);
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            2 |       1335 | {}
+(1 row)
+```
+
+- `CREATE INDEX` 返回 `Mode` / `Target` / `MetricsJSON` 三列；`MetricsJSON` 里的 `rows_indexed`、`size_bytes` 与随后 `SHOW INDEXES` 的数值来自同一快照，随数据与实例变化。
+- `SHOW CREATE TABLE` 的表名、列名与外层名字都带双引号；`create_sql` 列是单行文本，psql 用 `+` 标记续行。
+- `SHOW INDEXES` 只列 `live` 索引；索引行随表存在，没有独立生命周期。
+
+## 生命周期与 INCLUDE DROPPED
+
+`DROP TABLE` 是逻辑删除：对象状态变 `dropped`，记录与数据保留，默认列表看不到它；加 `INCLUDE DROPPED` 后 `state` 列出现 `dropped`；`RESTORE TABLE` 把它恢复为 `live`，默认列表里重新出现。示例随后清理演示表：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.show_demo;
+PURGE TABLE IF EXISTS public.show_demo;
+CREATE TABLE public.show_demo (id BIGINT, label VARCHAR);
+DROP TABLE public.show_demo;
+SHOW TABLES FROM analytics.public INCLUDE DROPPED;
+RESTORE TABLE public.show_demo;
+SHOW TABLES FROM analytics.public;
+DROP TABLE public.show_demo;
+PURGE TABLE public.show_demo;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+   name    |  state  |                   location
+-----------+---------+----------------------------------------------
+ events    | live    | /tmp/hyleon-example/analytics/events.lance
+ show_demo | dropped | /tmp/hyleon-example/analytics/show_demo.lance
+(2 rows)
+
+ ok
+----
+(0 rows)
+
+   name    | state |                   location
+-----------+-------+----------------------------------------------
+ events    | live  | /tmp/hyleon-example/analytics/events.lance
+ show_demo | live  | /tmp/hyleon-example/analytics/show_demo.lance
+(2 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `SHOW TABLES` 默认只列 `live`；`INCLUDE DROPPED` 把 `dropped` 与 `live` 一起列，靠 `state` 区分。
+- `RESTORE TABLE` 与 `DROP TABLE` 都返回命令标签；`PURGE TABLE` 返回单行 `ok` 结果集。
+- `SHOW CREATE TABLE` 不接受 `INCLUDE DROPPED`，带它报 `42601`。
+
+## DESCRIBE 与 SUMMARIZE
+
+`DESCRIBE` 与 `SUMMARIZE` 不是 SHOW 改写：前者读元数据存储记录返回列清单，后者扫描数据算统计摘要。两者都按表名解析目标，不经过 SHOW 的列表列：
+
+```sql
+USE analytics;
+DESCRIBE public.events;
+SUMMARIZE public.events;
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ event_date  | DATE        | YES  |     |         |
+(3 rows)
+
+ column_name | column_type |    min     |    max     | approx_unique |         avg         |        std         |    q25     |    q50     |    q75     | count | null_percentage
+-------------+-------------+------------+------------+---------------+---------------------+--------------------+------------+------------+------------+-------+-----------------
+ id          | BIGINT      | 1          | 2          |             2 | 1.5                 | 0.7071067811865476 | 1          | 2          | 2          |     2 |            0.00
+ kind        | VARCHAR     | login      | logout     |             2 |                     |                    |            |            |            |     2 |            0.00
+ event_date  | DATE        | 2026-01-01 | 2026-01-02 |             2 | 2026-01-01 12:00:00 |                    | 2026-01-01 | 2026-01-01 | 2026-01-02 |     2 |            0.00
+(3 rows)
+```
+
+- `DESCRIBE` 返回列名、类型、是否可空、键、默认值与附加信息；列顺序按表定义顺序。
+- `SUMMARIZE` 扫描数据，返回每列的最小值、最大值、近似去重数、分位与空值比例；数值随数据与扫描批次变化，小表上是确定值。
+- 需要更多列时直接查 [system catalog](/internals/system-catalogs/)，不要在 SHOW 与 DESCRIBE 之间拼列。
+
+## 预处理语句
+
+`PREPARE` 把语句解析一次并绑定到当前会话；`EXECUTE` 按参数执行，`DEALLOCATE` 释放。预处理语句是会话对象：连接池换了会话就要重建。带显式类型清单的 `PREPARE name (type, ...)` 当前未实现，返回 `0A000`；参数用 `$1` 占位、类型在表达式里转换。释放后再执行同名语句报 `26000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+PREPARE q_event AS SELECT id, kind FROM public.events WHERE id = $1;
+EXECUTE q_event(1);
+DEALLOCATE q_event;
+-- ERROR: 26000
+EXECUTE q_event(1);
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+DROP Q_EVENT
+ERROR:  26000
+```
+
+- `PREPARE` 返回单行 `Success` 结果集，不是命令标签；`EXECUTE` 返回结果行；`DEALLOCATE` 打印 `DROP <名字大写>` 标签，释放不存在的名字也打印标签、不报错。
+- 同名再 `PREPARE` 会重新定义语句，不报错；`DEALLOCATE ALL` 返回 `42601`。
+- 预处理语句只在当前会话有效；连接池归还连接时由归还逻辑清理更可靠。
+
+## 语法图与 EBNF
+
+语法图只表达语句形状：关键字、可选分支与重复；选项、默认值与错误写在参数表与限制段，不画进图。图与 EBNF 来自同一份语句定义，图与 EBNF 不一致时以 EBNF 为准。
+
+| 图元 | 含义 | 例子 |
+| --- | --- | --- |
+| 圆角框 | 关键字或字面量，照写 | `CREATE`、`'s3://...'` |
+| 方框 | 子规则或占位符，按参数表替换 | 表名、表达式 |
+| 箭头与分支 | 从左到右；分支表示二选一 | 可选子句 |
+| 回环 | 重复 | 列清单、多个名字 |
+| 直线跳过 | 可选段可省略 | `IF NOT EXISTS` |
+
+| EBNF 写法 | 含义 | 例子 |
+| --- | --- | --- |
+| `"..."` | 关键字或字面符号，照写 | `"CREATE"` |
+| `<name>` | 子规则或占位符 | `<qualified name>` |
+| `? ... ?` | 占位符 | `? expression ?` |
+| `[ ... ]` | 可选，出现零次或一次 | `[ IF NOT EXISTS ]` |
+| `{ ... }` | 重复，出现零次或多次 | `{ , <name> }` |
+| `( ... )` | 分组 | `( "TEMP" \| "TEMPORARY" )` |
+| `\|` | 二选一 | `"ASC" \| "DESC"` |
+| `;` | 语句结束 | 末尾分号 |
+
+- 每页的 EBNF 以单个代码块完整给出、自动换行并默认展开；占位符的取值、类型与默认值写在参数表；错误条件写在限制与错误段。
+- 读图顺序：从起点沿箭头读；遇分支按业务选一条路径；遇回环可重复或跳过；到终点即语句结束。图不表达类型检查、默认值、事务限制与错误码。
+- 语句页固定六段：语法 → 参数 → 描述 → 常见场景与示例 → 限制与错误 → 相关。
+
+## 语句覆盖与语法扩展开关
+
+顶层语句备选按类别登记；每个备选都有归属页面，缺口用显式清单登记，当前为 0。语句页分两类：写生命周期、索引、维护与检索等语义的页面，以及覆盖标准 SQL 语句的页面；两者按同一份语句定义维护。
+
+- 覆盖检查在构建期执行：双语配对、链接、参数与示例是否齐全、生成物是否漂移；语句索引按类别给出全部语句页，便于按名字查找。
+- `active_grammar_extensions` 控制启动时加载的语法扩展开关，默认包含 `physical_ai`；`allow_parser_override_extension` 决定解析器覆盖扩展的行为，部署默认 `DEFAULT`，可选 `FALLBACK` 或 `STRICT`（不区分大小写）；扩展开关只影响语句能否被识别，不改变已识别语句的语义。
+- 这两个是部署级设置：`active_grammar_extensions` 运行期不能改，`SET` 返回 `55P02`；`allow_community_extensions` 启动时固定为 `false`，`SET` 返回 `22P02`。
+
+```sql
+\set VERBOSITY sqlstate
+SHOW active_grammar_extensions;
+SHOW allow_parser_override_extension;
+-- ERROR: 55P02
+SET active_grammar_extensions = '[]';
+-- ERROR: 22P02
+SET allow_community_extensions = true;
+```
+
+```text
+ active_grammar_extensions
+---------------------------
+ {physical_ai}
+(1 row)
+
+ allow_parser_override_extension
+---------------------------------
+ DEFAULT
+(1 row)
+
+ERROR:  55P02
+ERROR:  22P02
+```
+
+- 读 `active_grammar_extensions` 的当前值用 `SHOW` 或查 `pg_settings`；值按部署配置变化，这里以验证实例为准。
+- `allow_parser_override_extension` 的 `SHOW` 输出是 `DEFAULT`：不调用解析器覆盖扩展；`FALLBACK` 让扩展解析失败时回退到标准解析，`STRICT` 把扩展解析错误直接报出。
+- 需要改这些设置时改配置文件并重启，不在会话里 `SET`。
+
+## 语句分组
+
+语句页同时出现在侧栏、章概览页与[语句索引](/appendixes/statement-index/)里，三处使用同一套分组与顺序：
+
+| 章节 | 分组顺序 | 组内依据 |
+| --- | --- | --- |
+| [DDL](/sql-language/ddl/) | 数据库 → schema → 表 → 恢复清理 → 索引 → 视图 → 序列 → 类型 → 宏 → 密钥 → 触发器 → 排序规则 | 对象内按 建立 → 修改 → 删除；数据库、schema 与表共用一套生命周期 |
+| [DML](/sql-language/dml/) | 查询 → 写入 | 先读后写；写入按 增 → 改 → 删 → 合并 → 清空 |
+| [其他语句](/sql-language/other-statements/) | 维护 → 数据搬运 → 扩展管理 → 会话状态 → 对象查看 → 外部数据 → 语句执行 | 按用途分组，组内按操作流程 |
+
+- DDL 按对象层次展开：数据库（CREATE/ALTER/DROP DATABASE）、schema（CREATE/ALTER/DROP SCHEMA）、表（CREATE TABLE、CREATE TABLE ... LOCATION、ALTER TABLE、DROP TABLE）、恢复清理（RESTORE、PURGE）、索引（CREATE/DROP INDEX）、视图（CREATE/ALTER VIEW）、序列（CREATE/ALTER/DROP SEQUENCE）、类型（CREATE/DROP TYPE）、宏（CREATE/DROP MACRO）、密钥（CREATE/DROP SECRET）、触发器（CREATE/DROP TRIGGER）、排序规则（DROP COLLATION；无 CREATE COLLATION，DROP COLLATION 当前未实现，返回 `0A000`）。
+- 其他语句七组代表：维护（`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`、`CHECKPOINT`）；数据搬运（`COPY`、`COPY ... TO`、`EXPORT`、`IMPORT`）；扩展管理（`INSTALL`、`LOAD`、`UPDATE EXTENSIONS`、`EXTENSION REPOSITORY`）；会话状态（`BEGIN`/`COMMIT`/`ROLLBACK`、`SET`、`RESET`、`USE`）；对象查看（`SHOW` 系列、`DESCRIBE`、`SUMMARIZE`、`COMMENT`）；外部数据（`ATTACH`、`DETACH`、`CONNECT`、`DISCONNECT`、`EXTERNAL RESOURCE`）；语句执行（`EXPLAIN`、`PREPARE`、`EXECUTE`、`DEALLOCATE`、`CALL`、`PRAGMA`）。
+- 分组与顺序不改变解析规则：每条语句仍按各自的语法解析，编排只影响导航、概览页与语句索引的呈现；调整顺序时三处一起改。
+- 归类不改变语句的支持程度（看[能力矩阵](/appendixes/capability-matrix/)）。
+
+## 解析错误定位
+
+解析与绑定阶段的错误只保留 SQLSTATE。下面用几条最小语句分别触发语法错误、对象不存在与列不存在：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SHOW TABLES ON public;
+-- ERROR: 42601
+SHOW INDEXES;
+-- ERROR: 42601
+SHOW SCHEMAS FROM analytics.public;
+-- ERROR: 42P01
+SELECT id FROM public.missing_table;
+-- ERROR: 42703
+SELECT missing_col FROM public.events;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42P01
+ERROR:  42703
+```
+
+| 阶段 | SQLSTATE | 常见原因 | 先查 |
+| --- | --- | --- | --- |
+| 解析 | `42601` | 关键字、括号、缺目标、旧写法或段数不对 | 对照语句页语法与 EBNF |
+| 解析/绑定 | `42704` | 设置名或对象名不存在 | 查配置索引或 catalog |
+| 绑定 | `42P01` | 表或视图不存在 | catalog 与 `search_path` |
+| 绑定 | `42703` | 列不存在 | 对象定义与列名大小写 |
+| 绑定 | `42883` | 函数或重载不存在 | 函数索引与签名 |
+| 绑定 | `42804` | 参数或选项类型不匹配 | 参数表与类型 |
+| 绑定/执行 | `0A000` | 不支持的能力或事务内数据库级 DDL | 限制段与事务边界 |
+| 解析/执行 | `22P02`、`22003` | 参数或字面量格式、取值越界 | 输入值与列类型 |
+
+- 显式事务里执行数据库级 DDL 报 `0A000`（表、schema、索引与列 DDL 随事务），失败事务里继续发语句报 `25P02`，只读 catalog 上写报 `25006`。
+- 先看阶段再查对应页面，不跨层猜测；修复解析错误后再检查绑定与权限。
+
+## 新增与调整语句
+
+| 步骤 | 动作 | 检查 |
+| --- | --- | --- |
+| 1 | 在语句顺序元数据登记分组与顺序 | 侧栏与索引顺序一致 |
+| 2 | 补语句定义与参数 | 语法、参数与错误齐全 |
+| 3 | 补人工注解与示例 | 示例自包含、可执行、输出确定 |
+| 4 | 生成语句页与语法图 | 生成物检查通过 |
+| 5 | 更新语句索引与概览页 | 入口可达 |
+| 6 | 补覆盖映射 | 覆盖率检查无缺口 |
+| 7 | 运行构建与检查 | 全部通过 |
+
+- 不手改生成物；排序与分组以同一份元数据为准。新增或删除语句页时中英文同步，导航与相关链接一起改。
+- 示例输出与 psql 默认格式一致，错误示例只写 `-- ERROR: <SQLSTATE>` 与 `ERROR:  <SQLSTATE>`。
+- 限制写清事务、只读、权限与不支持的写法。
+
+## 相关
+
+- [书写约定](/preface/conventions/)
+- [DDL](/sql-language/ddl/)、[DML](/sql-language/dml/)、[其他语句](/sql-language/other-statements/)
+- [SHOW 语句](/sql-language/other-statements/show-shortcuts/)、[SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [DESCRIBE 与 SUMMARIZE](/sql-language/other-statements/describe-and-summarize/)、[PREPARE](/sql-language/other-statements/prepare/)
+- [查询执行](/internals/execution-and-pushdown/)
+- [system catalog](/internals/system-catalogs/)、[元数据存储与 catalog](/internals/metadata/)
+- [架构总览](/internals/architecture/)、[语句索引](/appendixes/statement-index/)

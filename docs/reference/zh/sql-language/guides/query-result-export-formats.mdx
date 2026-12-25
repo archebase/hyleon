@@ -1,0 +1,821 @@
+---
+title: 查询结果导出格式：JSON 与 Parquet 指南
+description: 用 COPY ... TO 把查询结果写出为 JSON 行、JSON 数组、NDJSON/JSONL 与 Parquet：格式对照、选项与错误分支、列类型映射、read_json 与 read_parquet 读回、COPY FROM 装载、重跑覆盖与空表行为，附逐块实测输出。
+sidebar:
+  order: 33
+---
+
+## 本页范围
+
+除了 CSV 与数据集格式，`COPY ... TO '<path>'` 还能把查询结果写成 `FORMAT json`、`FORMAT ndjson`（别名 `jsonl`）与 `FORMAT parquet` 三类文件。本页讲这组格式的**写出选项、列类型映射、读回核对、重跑覆盖与错误分支**：先给格式对照，再逐格式给选项与实测输出，最后收在读回、错误速查与核对清单。
+
+- 格式对照与 CSV、二进制、数据集格式的取舍见[搬运格式与半结构化数据完整指南](/sql-language/guides/copy-formats-and-semi-structured-data/)；语法与通用选项见 [COPY](/sql-language/other-statements/copy/)。
+- 把查询结果写成数据集或数组目录见[机器人与数组导出格式指南](/sql-language/guides/robotics-export-formats/) 与 [COPY 数据集](/sql-language/other-statements/copy-dataset/)。
+- 不建表直接用表函数读这些文件见[直接查询文件完整指南](/sql-language/guides/query-files-directly/)；导入导出流程见[导入与导出完整指南](/sql-language/guides/import-and-export/)。
+- 错误码全表见[错误码](/appendixes/errors/)；`COPY` 的命令标签与结果集见[语句输出参考](/sql-language/statement-output-reference/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，用 `public.events` 一张表串起各节；示例先删掉同名旧库再重建，整页可以重跑。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例先执行 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。写出的文件放在 `/tmp/hyleon-example/export/`，换实例时替换路径。
+
+## 准备示例数据
+
+本页共用 `public.events` 表：`id`、`kind`、`amount`、`tags` 四列，三行数据覆盖两种事件类型、一个空 `amount` 与一个空 `tags` 数组。先删掉同名旧库再重建并写入：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE, tags VARCHAR[]);
+INSERT INTO public.events VALUES
+  (1, 'login', 0, ['a','b']),
+  (2, 'pay', 120, NULL),
+  (3, 'pay', 80.5, ['c']);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `CREATE DATABASE` 与 `DROP DATABASE` 返回 `ok` 结果集；`CREATE OR REPLACE TABLE` 返回 `CREATE TABLE`；`INSERT` 先返回 `Count` 结果表，再返回 `INSERT 0 3`。
+- 整页示例的导出目录是 `/tmp/hyleon-example/export/`；`COPY ... TO` 写服务端文件，路径必须在服务端可见且父目录已存在。
+
+## 1. 格式对照
+
+四个格式名都只用于**文件方向**的 `COPY ... TO '<path>'` 与 `COPY ... FROM '<path>'`：把结果写成文件、从文件读进表。`STDOUT` 与 `STDIN` 方向不接受这四个格式名（报 `22023`，见“错误分支”）。
+
+| 格式名 | 写出产物 | `COPY FROM` 读回 | `read_*` 读回 | 默认压缩 | 适用场景 |
+| --- | --- | --- | --- | --- | --- |
+| `json` | 每行一个 JSON 对象；`ARRAY true` 时写成一个 JSON 数组 | 可读 | `read_json` | 无 | 跨工具交换，保留列名与 NULL |
+| `ndjson` | 每行一个 JSON 对象，与默认的 `json` 相同 | 可读 | `read_json`、`read_json_objects` | 无 | 流式逐行消费 |
+| `jsonl` | `ndjson` 的别名，写出内容相同 | 可读 | 同上 | 无 | 与工具命名约定对齐 |
+| `parquet` | 带模式的二进制列存文件 | 可读 | `read_parquet`、`parquet_metadata` | SNAPPY | 列裁剪、大结果、给 `read_parquet` 读 |
+
+- 四个格式都只接受 `COPY ... TO '<path>'` 与 `COPY ... FROM '<path>'`；写出的文件由服务端文件系统保存。
+- `COPY` 成功时返回一行 `Count` 结果集，值是写出的行数；`COPY FROM` 同样返回 `Count`。
+- `FORMAT json` 默认逐行写；`ARRAY true` 写成带换行缩进的 JSON 数组，读回时用 `format = 'array'`。
+- `FORMAT parquet` 的列类型由文件模式决定；要核对模式与行组统计用 `parquet_file_metadata` 与 `parquet_metadata`。
+- 需要固定列顺序或跨工具最通用时用 `csv`；需要保留嵌套结构（列表、结构体）时用 `json` 或 `parquet`。
+
+## 2. 导出 JSON
+
+默认的 `FORMAT json` 每行写一个 JSON 对象，列名作键、NULL 写成 `null`；行与行之间换行，文件末尾不留逗号。写出的文件用 `read_json` 读回，列与行都与原表一致：
+
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events.json' (FORMAT json);
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+```
+
+
+写出的 `/tmp/hyleon-example/export/events.json` 内容是逐行 JSON 对象：
+
+```json
+{"id":1,"kind":"login","amount":0.0,"tags":["a","b"]}
+{"id":2,"kind":"pay","amount":120.0,"tags":null}
+{"id":3,"kind":"pay","amount":80.5,"tags":["c"]}
+```
+
+`read_json` 读回时自动推断列类型，列表列还原成 `{a,b}` 形式：
+
+
+```sql
+USE analytics;
+SELECT * FROM read_json('/tmp/hyleon-example/export/events.json') ORDER BY id;
+```
+
+```text
+SET
+ id | kind  | amount | tags
+----+-------+--------+-------
+  1 | login |      0 | {a,b}
+  2 | pay   |    120 |
+  3 | pay   |   80.5 | {c}
+(3 rows)
+```
+
+
+- 每行一个对象，键顺序与查询列顺序一致；列表列写 JSON 数组，NULL 写 `null`。
+- 数值写成 JSON 数字（`0.0`、`120.0`、`80.5`）；`VARCHAR` 写字符串。
+- 读回时 `read_json` 按内容推断列类型；要固定列类型就显式给 `columns`，见“读回核对”。
+
+#### 数组形式（ARRAY true）
+
+`ARRAY true` 把所有行写成一个 JSON 数组，元素之间用逗号和换行分隔，整份文件是一个合法 JSON 文档，适合交给只接受单个 JSON 文档的工具：
+
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events-array.json' (FORMAT json, ARRAY true);
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+```
+
+
+写出的 `/tmp/hyleon-example/export/events-array.json` 是带缩进的数组：
+
+```json
+[
+	{"id":1,"kind":"login","amount":0.0,"tags":["a","b"]},
+	{"id":2,"kind":"pay","amount":120.0,"tags":null},
+	{"id":3,"kind":"pay","amount":80.5,"tags":["c"]}
+]
+```
+
+读回数组形式时用 `format = 'array'`；不写 `format` 时 `read_json` 按逐行对象读，数组形式在读回时也给出三行：
+
+
+```sql
+USE analytics;
+SELECT count(*) AS rows_in_array FROM read_json('/tmp/hyleon-example/export/events-array.json', format = 'array');
+```
+
+```text
+SET
+ rows_in_array
+---------------
+             3
+(1 row)
+```
+
+
+- `ARRAY true` 写出单个 JSON 数组；`ARRAY false` 与省略等价，都写逐行对象。
+- 读回用 `read_json(..., format = 'array')`；不写 `format` 时对数组形式同样按行对象读取。
+- 空结果时 `ARRAY true` 写出空数组，`ARRAY false` 写出空文件，见“空表与空结果”。
+
+#### 压缩
+
+`FORMAT json` 接受 `COMPRESSION`；取值里 `gzip` 写出 gzip 压缩的 JSON 文件，`zstd` 写出 zstd 压缩文件。压缩文件读回时要显式写 `compression`，`read_json` 不会自动识别：
+
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events-gz.json' (FORMAT json, COMPRESSION 'gzip');
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+```
+
+
+直接用 `read_json` 读 gzip 文件报 `22P02`，加上 `compression = 'gzip'` 后读回三行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT count(*) FROM read_json('/tmp/hyleon-example/export/events-gz.json');
+SELECT count(*) FROM read_json('/tmp/hyleon-example/export/events-gz.json', compression = 'gzip');
+```
+
+```text
+SET
+ERROR:  22P02
+ count_star()
+--------------
+            3
+(1 row)
+```
+
+- 压缩只在写出时指定；读回时 `read_json` 的 `compression` 取同一值。
+- `FORMAT json` 的 `COMPRESSION` 接受 `gzip`、`zstd`、`uncompressed`（`none`、`auto` 等同不压缩）；`snappy`、`lz4`、`brotli` 写 JSON 报 `0A000`。取值大小写不敏感。
+- `FORMAT json` 也接受 `PER_THREAD_OUTPUT`（写成目录，内含 `data_0.json`）以及 `FILE_EXTENSION`、`FILENAME_PATTERN`、`IGNORE_ERRORS`（解析通过，单文件输出仍按字面路径写）；`OVERWRITE_OR_IGNORE` 写 JSON 报 `42804`。
+- 写出压缩的 JSON 后，用 `read_text` 之类的文本读法会读不到（字节不是文本）；要核对内容先解压读回。
+
+## 3. 导出 NDJSON 与 JSONL
+
+`FORMAT ndjson` 与 `FORMAT jsonl` 是同一个逐行对象写法的两个名字，写出内容与默认的 `FORMAT json` 相同；`jsonl` 只是别名：
+
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events.ndjson' (FORMAT ndjson);
+COPY public.events TO '/tmp/hyleon-example/export/events.jsonl' (FORMAT jsonl);
+SELECT count(*) AS json_objects FROM read_json_objects('/tmp/hyleon-example/export/events.ndjson');
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ Count
+-------
+     3
+(1 row)
+
+ json_objects
+--------------
+            3
+(1 row)
+```
+
+
+- `ndjson` 与 `jsonl` 不改变文件形状：每行一个 JSON 对象，与默认 `json` 相同。
+- 读回用 `read_json`（按行对象）或 `read_json_objects`（每个对象一行，保留 `json` 与 `filename` 列）。
+- 写 `FORMAT jsonl` 在文件方向不报错；同一个名字在 `STDOUT` 方向报 `22023`（见“错误分支”）。
+
+## 4. 导出 Parquet
+
+`FORMAT parquet` 写出带模式的二进制列存文件，默认用 SNAPPY 压缩；写出的文件可以直接用 `read_parquet` 读回，列与行与原表一致，列表列保持 `{a,b}` 形式：
+
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events.parquet' (FORMAT parquet);
+SELECT * FROM read_parquet('/tmp/hyleon-example/export/events.parquet') ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ id | kind  | amount | tags
+----+-------+--------+-------
+  1 | login |      0 | {a,b}
+  2 | pay   |    120 |
+  3 | pay   |   80.5 | {c}
+(3 rows)
+```
+
+
+`parquet_file_metadata` 给出文件级信息，`parquet_metadata` 给出行组与列级统计；`file_size_bytes` 随数据与压缩方式变化，示例值是刚写出的文件：
+
+
+```sql
+USE analytics;
+SELECT file_name, num_rows, num_row_groups, format_version, file_size_bytes FROM parquet_file_metadata('/tmp/hyleon-example/export/events.parquet');
+SELECT path_in_schema, type, compression, stats_min, stats_max FROM parquet_metadata('/tmp/hyleon-example/export/events.parquet') ORDER BY path_in_schema;
+```
+
+```text
+SET
+                file_name                 | num_rows | num_row_groups | format_version | file_size_bytes
+------------------------------------------+----------+----------------+----------------+-----------------
+ /tmp/hyleon-example/export/events.parquet |        3 |              1 |              1 |             690
+(1 row)
+
+   path_in_schema    |    type    | compression | stats_min | stats_max
+---------------------+------------+-------------+-----------+-----------
+ amount              | DOUBLE     | SNAPPY      | 0.0       | 120.0
+ id                  | INT64      | SNAPPY      | 1         | 3
+ kind                | BYTE_ARRAY | SNAPPY      | login     | pay
+ tags, list, element | BYTE_ARRAY | SNAPPY      | a         | c
+(4 rows)
+```
+
+
+- `num_rows`、`num_row_groups` 与 `format_version` 来自文件页脚；`file_size_bytes` 随内容与压缩变化。
+- `path_in_schema` 是列在文件模式里的路径：`STRUCT` 字段写成 `meta, a`，列表元素写成 `tags, list, element`。
+- `stats_min`/`stats_max` 是行组内列统计；`compression` 是按列记录的压缩方式。
+- `parquet_file_metadata` 的 `file_name` 是写出时的实际路径；换实例后路径不同，只比较结构不比较绝对值。
+
+#### 压缩与行组大小
+
+`COMPRESSION` 指定列压缩方式，`ROW_GROUP_SIZE` 指定单行组行数；下面的示例用 `zstd` 压缩、每 2 行一个行组：
+
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events-zstd.parquet' (FORMAT parquet, COMPRESSION 'zstd', ROW_GROUP_SIZE 2);
+SELECT path_in_schema, compression FROM parquet_metadata('/tmp/hyleon-example/export/events-zstd.parquet') ORDER BY path_in_schema;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+   path_in_schema    | compression
+---------------------+-------------
+ amount              | ZSTD
+ id                  | ZSTD
+ kind                | ZSTD
+ tags, list, element | ZSTD
+(4 rows)
+```
+
+
+- `COMPRESSION` 接受 `snappy`（默认）、`gzip`、`zstd`、`lz4`、`brotli`、`uncompressed`；不支持的取值报 `0A000`。
+- `ROW_GROUP_SIZE` 用整数文本或整数字面量；非数字文本报 `22P02`，负数在语法阶段报 `42601`，`0` 可接受。
+- `ROW_GROUP_SIZE 2` 让三行数据分成两个行组，`parquet_file_metadata.num_row_groups` 随之增加；要核对时用元数据表函数重读。
+- `FORMAT parquet` 不接受 CSV 类选项（`HEADER`、`DELIMITER` 等），写了报 `0A000`；`ARRAY` 同理。
+
+## 5. 列类型映射
+
+JSON 与 Parquet 对同一列写出不同的表示。先建一张覆盖常见类型的小表，再分别导出为两种格式：
+
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.types_t;
+PURGE TABLE IF EXISTS public.types_t;
+CREATE TABLE public.types_t (id BIGINT, flag BOOLEAN, price DECIMAL(10, 2), born DATE, ts TIMESTAMP, tz TIMESTAMPTZ, raw BLOB, meta STRUCT(a INT, b VARCHAR), nums INT[]);
+INSERT INTO public.types_t VALUES
+  (1, true, 12.50, DATE '2026-01-02', TIMESTAMP '2026-01-02 03:04:05', TIMESTAMPTZ '2026-01-02 03:04:05+08', 'hi'::BLOB, {'a': 1, 'b': 'x'}, [1, 2]),
+  (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+COPY public.types_t TO '/tmp/hyleon-example/export/types.json' (FORMAT json);
+COPY public.types_t TO '/tmp/hyleon-example/export/types.parquet' (FORMAT parquet);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+```
+
+
+写出的 `/tmp/hyleon-example/export/types.json` 两行：
+
+```json
+{"id":1,"flag":true,"price":12.5,"born":"2026-01-02","ts":"2026-01-02 03:04:05","tz":"2026-01-01 19:04:05+00","raw":"hi","meta":{"a":1,"b":"x"},"nums":[1,2]}
+{"id":2,"flag":null,"price":null,"born":null,"ts":null,"tz":null,"raw":null,"meta":null,"nums":null}
+```
+
+Parquet 的模式按物理类型记录，用 `parquet_metadata` 核对：
+
+
+```sql
+USE analytics;
+SELECT path_in_schema, type FROM parquet_metadata('/tmp/hyleon-example/export/types.parquet') ORDER BY path_in_schema;
+```
+
+```text
+SET
+   path_in_schema    |    type
+---------------------+------------
+ born                | INT32
+ flag                | BOOLEAN
+ id                  | INT64
+ meta, a             | INT32
+ meta, b             | BYTE_ARRAY
+ nums, list, element | INT32
+ price               | INT64
+ raw                 | BYTE_ARRAY
+ ts                  | INT64
+ tz                  | INT64
+(10 rows)
+```
+
+
+| 列类型 | `FORMAT json` 的写法 | `FORMAT parquet` 的物理类型 |
+| --- | --- | --- |
+| `BIGINT`、`INTEGER` | 数字，如 `1` | `INT64`、`INT32` |
+| `DOUBLE`、`DECIMAL` | 数字，如 `12.5` | `DOUBLE`、`INT64` |
+| `BOOLEAN` | `true` / `false` | `BOOLEAN` |
+| `DATE` | 字符串 `2026-01-02` | `INT32`（日期天数） |
+| `TIMESTAMP` | 字符串 `2026-01-02 03:04:05` | `INT64`（微秒） |
+| `TIMESTAMPTZ` | 按会话时区的字符串，如 `2026-01-01 19:04:05+00` | `INT64` |
+| `BLOB` | 字符串 `"hi"` | `BYTE_ARRAY` |
+| `STRUCT` | 嵌套对象 `{"a":1,"b":"x"}` | 子字段路径 `meta, a`、`meta, b` |
+| 列表 `INT[]` | JSON 数组 `[1,2]` | 元素路径 `nums, list, element` |
+| NULL | `null` | 按列类型写 NULL |
+
+- `TIMESTAMPTZ` 的 JSON 文本按会话时区输出；示例会话是 UTC，所以 `+08` 的输入写成 `+00` 的字符串。`SET timezone` 后同一值会按新时区写。
+- `STRUCT` 与列表在 PARQUET 里展开成子路径：`STRUCT` 每个字段一行，列表有 `list`、`element` 两级路径。
+- `DECIMAL(10, 2)` 在 JSON 里写成 `12.5`（去掉末尾 0），在 Parquet 里是 64 位整数按精度解码。
+- 读写两侧的类型要一致：JSON 的日期与时间戳是字符串，读回时按 `columns` 声明的类型解析。
+
+## 6. 读回核对
+
+#### read_json 与 columns
+
+`read_json` 推断的列类型有时与业务要求不同（例如整数被推断成 `BIGINT`、金额被推断成 `DOUBLE`）；用 `columns` 显式声明列与类型，读回结果就与写出前的表一致：
+
+
+```sql
+USE analytics;
+SELECT id, kind, amount FROM read_json('/tmp/hyleon-example/export/events.json', columns = {'id': 'BIGINT', 'kind': 'VARCHAR', 'amount': 'DOUBLE', 'tags': 'VARCHAR[]'}) ORDER BY id;
+```
+
+```text
+SET
+ id | kind  | amount
+----+-------+--------
+  1 | login |      0
+  2 | pay   |    120
+  3 | pay   |   80.5
+(3 rows)
+```
+
+
+- `columns` 写一个结构：键是列名，值是目标类型；声明了哪些列就读哪些列。
+- `read_json` 的 `format = 'array'` 读数组形式，`compression` 读压缩文件；两者都在同一行写法里给出。
+- 读回前先 `DESCRIBE SELECT * FROM read_json(...)` 看推断列类型；整数与金额常需要显式声明。
+
+#### read_parquet
+
+`read_parquet` 按文件模式返回列，不做类型推断；写完立刻读回可以核对列、行与列表值：
+
+```sql
+USE analytics;
+SELECT id, kind, amount, tags FROM read_parquet('/tmp/hyleon-example/export/events.parquet') ORDER BY id;
+SELECT count(*) AS rows FROM read_parquet('/tmp/hyleon-example/export/events.parquet');
+```
+
+```text
+SET
+ id | kind  | amount | tags
+----+-------+--------+-------
+  1 | login |      0 | {a,b}
+  2 | pay   |    120 |
+  3 | pay   |   80.5 | {c}
+(3 rows)
+
+ rows
+------
+    3
+(1 row)
+```
+
+
+- `read_parquet` 与 `parquet_scan` 等价；按列读取时只读用到的列。
+- 列表列按文件模式返回 `{a,b}` 形式，NULL 是空列；要与 JSON 读回对照时，两边都写 `ORDER BY id`。
+- 目录或通配模式下的多个 Parquet 文件可以一次读入，分区与列裁剪见[直接查询文件完整指南](/sql-language/guides/query-files-directly/)。
+
+#### COPY FROM 装载
+
+`COPY <表> FROM '<path>' (FORMAT json | parquet)` 把写出的文件直接装进一张同形状的表；JSON 与 Parquet 两种格式都能装：
+
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.events_copy;
+PURGE TABLE IF EXISTS public.events_copy;
+CREATE TABLE public.events_copy (id BIGINT, kind VARCHAR, amount DOUBLE, tags VARCHAR[]);
+COPY public.events_copy FROM '/tmp/hyleon-example/export/events.json' (FORMAT json);
+COPY public.events_copy FROM '/tmp/hyleon-example/export/events.parquet' (FORMAT parquet);
+SELECT count(*) FROM public.events_copy;
+DROP TABLE IF EXISTS public.events_copy;
+PURGE TABLE IF EXISTS public.events_copy;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+ Count
+-------
+     3
+(1 row)
+
+ count_star()
+--------------
+            6
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+
+- 目标表的列名与类型要与文件对得上；JSON 按列名匹配，Parquet 按文件模式匹配。
+- 同一条 `COPY FROM` 装 JSON 与 Parquet 各得三行，合计六行；行数与 `count(*)` 核对。
+- 列类型对不上（例如 JSON 的 `amount` 是数字、目标列是 `VARCHAR`）时按类型解析失败的规则报 `22P02`。
+- 装载到只读 catalog 或只读会话返回 `25006`；只读边界见 [COPY](/sql-language/other-statements/copy/) 第 12 节。
+
+## 7. 重跑与覆盖
+
+同一个路径再写一次会覆盖原文件，不追加；写两行覆盖先写的一行，读回只剩两行：
+
+
+```sql
+USE analytics;
+COPY (SELECT id FROM public.events WHERE id = 1) TO '/tmp/hyleon-example/export/over.json' (FORMAT json);
+COPY (SELECT id, kind FROM public.events WHERE id <= 2) TO '/tmp/hyleon-example/export/over.json' (FORMAT json);
+SELECT count(*) AS rows_after FROM read_json('/tmp/hyleon-example/export/over.json');
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+ rows_after
+------------
+          2
+(1 row)
+```
+
+
+- `COPY ... TO` 写服务端文件是覆盖写：同名文件被替换成这次查询的结果，不做追加。
+- 需要追加多条结果时，把结果合成一条查询再写，或改写成数据集格式并用 `mode 'append'`（见 [COPY 数据集](/sql-language/other-statements/copy-dataset/)）。
+- 写出的旧文件不会被自动清理；重跑相同路径会覆盖，换路径会留旧文件，交付前核对目录。
+
+## 8. 空表与空结果
+
+空结果用 `FORMAT json` 写出 0 字节文件，用 `FORMAT parquet` 写出只有模式的小文件；读回都返回 0 行：
+
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.empty_events (id BIGINT, kind VARCHAR);
+DELETE FROM public.empty_events;
+COPY public.empty_events TO '/tmp/hyleon-example/export/empty.json' (FORMAT json);
+COPY public.empty_events TO '/tmp/hyleon-example/export/empty.parquet' (FORMAT parquet);
+SELECT count(*) FROM read_parquet('/tmp/hyleon-example/export/empty.parquet');
+DROP TABLE IF EXISTS public.empty_events;
+PURGE TABLE IF EXISTS public.empty_events;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     0
+(1 row)
+
+DELETE 0
+ Count
+-------
+     0
+(1 row)
+
+ Count
+-------
+     0
+(1 row)
+
+ count_star()
+--------------
+            0
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+
+- 空结果 `FORMAT json` 写出的文件是 0 字节，`read_json` 读回 0 行。
+- 空结果 `FORMAT parquet` 仍写出带模式的文件，`read_parquet` 读回 0 行且列还在。
+- `COPY ... TO` 成功返回 `Count 0`；写出的文件存在，不要用文件是否为空判断查询有没有数据。
+
+## 9. 错误分支
+
+`STDOUT` 方向不接受这四个格式名，写 `FORMAT json` 或 `FORMAT parquet` 都报 `22023`（文件方向正常）：
+
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22023
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO STDOUT (FORMAT json);
+-- ERROR: 22023
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO STDOUT (FORMAT parquet);
+```
+
+```text
+SET
+ERROR:  22023
+ERROR:  22023
+```
+
+
+`FORMAT json` 写 CSV 类选项与 `OVERWRITE_OR_IGNORE` 报 `42804`，写目录式输出选项 `PARTITION_BY` 报 `42601`，不支持的压缩名报 `0A000`：
+
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+COPY public.events TO '/tmp/hyleon-example/export/x.json' (FORMAT json, HEADER true);
+-- ERROR: 42804
+COPY public.events TO '/tmp/hyleon-example/export/x.json' (FORMAT json, DELIMITER ',');
+-- ERROR: 42601
+COPY public.events TO '/tmp/hyleon-example/export/x.json' (FORMAT json, PARTITION_BY (kind));
+-- ERROR: 0A000
+COPY public.events TO '/tmp/hyleon-example/export/x.json' (FORMAT json, COMPRESSION 'bogus');
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42804
+ERROR:  42601
+ERROR:  0A000
+```
+
+
+`FORMAT parquet` 写 CSV 类选项报 `0A000`，不支持的压缩名报 `42804`，`ROW_GROUP_SIZE` 非数字文本报 `22P02`，写 `PARTITION_BY` 报 `42601`：
+
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+COPY public.events TO '/tmp/hyleon-example/export/x.parquet' (FORMAT parquet, HEADER true);
+-- ERROR: 42804
+COPY public.events TO '/tmp/hyleon-example/export/x.parquet' (FORMAT parquet, COMPRESSION 'bogus');
+-- ERROR: 22P02
+COPY public.events TO '/tmp/hyleon-example/export/x.parquet' (FORMAT parquet, ROW_GROUP_SIZE 'big');
+-- ERROR: 42601
+COPY public.events TO '/tmp/hyleon-example/export/x.parquet' (FORMAT parquet, PARTITION_BY (kind));
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  42804
+ERROR:  22P02
+ERROR:  42601
+```
+
+
+目标父目录不存在报 `58P01`，源文件不存在报 `58030`，目标表不存在报 `42P01`：
+
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+COPY (SELECT id FROM public.events) TO '/tmp/hyleon-example/export/missing/x.json' (FORMAT json);
+-- ERROR: 42P01
+COPY public.no_such_events FROM '/tmp/hyleon-example/export/events.json' (FORMAT json);
+```
+
+```text
+SET
+ERROR:  58P01
+ERROR:  42P01
+```
+
+
+读回时列类型对不上也报 `22P02`（JSON 的 `amount` 是数字、目标列声明为 `VARCHAR`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.badtypes;
+CREATE TABLE public.badtypes (id INTEGER, kind INTEGER, amount VARCHAR, tags VARCHAR);
+-- ERROR: 22P02
+COPY public.badtypes FROM '/tmp/hyleon-example/export/events.json' (FORMAT json);
+SELECT count(*) FROM public.badtypes;
+DROP TABLE IF EXISTS public.badtypes;
+PURGE TABLE IF EXISTS public.badtypes;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ERROR:  22P02
+ count_star()
+--------------
+            0
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `22023`：`STDOUT`/`STDIN` 方向写 `json`、`parquet`、`ndjson`、`jsonl`。
+- `42804`：`FORMAT json` 写 `HEADER`、`DELIMITER`、`NULL`、`ENCODING`、`ROW_GROUP_SIZE`、`OVERWRITE_OR_IGNORE` 等不适合该格式的选项，或 `FORMAT parquet` 写不支持的 `COMPRESSION`。
+- `42601`：`FORMAT json` 与 `FORMAT parquet` 写 `PARTITION_BY` 这类目录式输出选项；负数 `ROW_GROUP_SIZE`。
+- `0A000`：`FORMAT json` 写不支持的 `COMPRESSION`；`FORMAT parquet` 写 `HEADER`、`DELIMITER` 等 CSV 选项。
+- `22P02`：`ROW_GROUP_SIZE` 非数字文本；读回时列类型解析失败。
+- `58P01`：写出目录不存在；`58030`：读入源文件不存在；`42P01`：目标表不存在。
+- 错误按分组拆成独立 SQL 块捕获，每块先 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 10. 限制与错误速查
+
+| 现象 | SQLSTATE | 处理 |
+| --- | --- | --- |
+| `STDOUT`/`STDIN` 方向写 `json`、`parquet`、`ndjson`、`jsonl` | `22023` | 写出改为文件方向 `TO '<path>'`，或用 `csv` 走 STDOUT |
+| `FORMAT json` 写 `HEADER`、`DELIMITER`、`NULL`、`OVERWRITE_OR_IGNORE` | `42804` | 去掉 CSV 选项；json 接受 `ARRAY`、`COMPRESSION` 与路径类选项 |
+| `FORMAT json` 写 `PARTITION_BY` | `42601` | 目录式输出只能用于 CSV 与 Parquet |
+| `FORMAT json` 写不支持的 `COMPRESSION` | `0A000` | 用 `gzip`、`zstd` 等支持的压缩器 |
+| `FORMAT parquet` 写 `HEADER`、`DELIMITER`、`ARRAY` | `0A000` | parquet 只接受 `COMPRESSION`、`ROW_GROUP_SIZE` |
+| `FORMAT parquet` 写不支持的 `COMPRESSION` | `42804` | 用支持列表内的压缩器名 |
+| `ROW_GROUP_SIZE` 写非数字文本 | `22P02` | 写整数 |
+| 写出目录不存在 | `58P01` | 先建目录或改到已存在的目录 |
+| 读入文件不存在 | `58030` | 核对路径在服务端存在、会话可读 |
+| 读回列类型对不上 | `22P02` | 用 `columns` 声明类型，或建同形状的表 |
+| gzip 的 JSON 直接用 `read_json` 读 | `22P02` | 写 `compression = 'gzip'` |
+| 空结果写出 0 字节 JSON 文件 | 无 | `read_json` 读回 0 行，不是错误 |
+
+- 四个格式都只写文件方向；要写到客户端连接用 `STDOUT` 搭配 `csv`，见 [COPY](/sql-language/other-statements/copy/)。
+- Parquet 文件模式里列表与结构展开成子路径；按列名引用时用顶层列名，读回同上。
+- Parquet 文件可被同版本的服务端与标准 Parquet 工具读取；跨版本读入前先核对模式。
+
+## 11. 核对清单
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 格式名与方向 | 文件方向用 `json`、`ndjson`、`jsonl`、`parquet`；`STDOUT` 用 `csv` |
+| 结构需求 | 嵌套列用 `json` 或 `parquet`；只要扁平列可继续用 `csv` |
+| JSON 形状 | 逐行对象默认；整份文档用 `ARRAY true`，读回 `format = 'array'` |
+| 读回类型 | `columns` 声明的类型与写出前一致；时间与日期是字符串 |
+| 压缩 | 写出写 `COMPRESSION`；读回写同一个 `compression` |
+| 冲突覆盖 | 同一路径覆盖写；需要保留旧文件则换路径 |
+| 空结果 | 0 字节或空模式文件按 0 行处理 |
+| 错误分支 | 按 SQLSTATE 分支，不匹配消息文本 |
+
+## 12. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| `FORMAT json` 和 `FORMAT ndjson` 有什么区别 | 写出内容相同，都是逐行一个 JSON 对象；`ndjson` 只是格式名，`ARRAY true` 才改变形状 |
+| 能把这些格式写到 `STDOUT` 吗 | 不能，写 `STDOUT` 报 `22023`；`STDOUT` 用 `csv` 或 `text` |
+| `read_json` 读 gzip 文件报错怎么办 | 加 `compression = 'gzip'`；默认不自动识别压缩 |
+| `ARRAY true` 写出的数组能用 `read_json` 读吗 | 能；不写 `format` 也按行对象读，显式写 `format = 'array'` 语义更清楚 |
+| 读回的整数为什么变成 `BIGINT` | `read_json` 按内容推断类型；用 `columns` 固定类型 |
+| 空查询写出的 JSON 文件是空的吗 | 是 0 字节；`read_json` 读回 0 行，不是错误 |
+| `COPY ... TO` 会追加到已有文件吗 | 不会，同名文件被覆盖；追加用数据集格式的 `mode 'append'` |
+
+## 相关
+
+- [COPY](/sql-language/other-statements/copy/)：语法、通用选项、CSV 与 `STDOUT` 示例。
+- [搬运格式与半结构化数据完整指南](/sql-language/guides/copy-formats-and-semi-structured-data/)：CSV、二进制、数据集与半结构化数据的取舍。
+- [直接查询文件完整指南](/sql-language/guides/query-files-directly/)：`read_json`、`read_parquet` 与元数据表函数的完整用法。
+- [机器人与数组导出格式指南](/sql-language/guides/robotics-export-formats/)：`FORMAT zarr` 与 `FORMAT lerobot`。
+- [COPY 数据集](/sql-language/other-statements/copy-dataset/)：`FORMAT lance` 与追加、覆盖选项。
+- [导入与导出完整指南](/sql-language/guides/import-and-export/)：导入导出流程与整库搬运。
+- [语句输出参考](/sql-language/statement-output-reference/)：`Count` 结果集与命令标签。

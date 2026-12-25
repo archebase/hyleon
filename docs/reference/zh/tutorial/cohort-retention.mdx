@@ -1,0 +1,740 @@
+---
+title: 同期群与留存分析
+description: 快速开始：在实测事件表上完成同期群定义、按天与按周留存矩阵、渠道同期群、滚动 7 日活跃、新老用户与连续活跃天数，并核对 psql 输出与错误码。
+sidebar:
+  order: 67
+---
+
+## 本章范围
+
+完成[聚合与分组](/tutorial/aggregation/)、[窗口函数](/tutorial/window/)、[报表查询](/tutorial/reporting/)与[漏斗与归因分析](/tutorial/funnel-analysis/)后，用本页在一张用户事件表上走一遍同期群与留存分析：先定义事件表与口径，再算首个事件日、按周分桶、按天与按周的留存矩阵、渠道同期群、滚动 7 日活跃、新用户与回访用户和连续活跃天数，最后用校验 SQL 核对并清理。聚合与窗口的语法细节见[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)，时间分桶见[时间序列分析](/sql-language/guides/time-series/)，算术与整数除法见[运算符完整指南](/sql-language/guides/operators/)。本页示例在 `analytics` 库的 `public` schema 下实际执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 1. 准备数据库与事件表
+
+重建 `analytics` 库并切换进去：`DROP DATABASE IF EXISTS` 与 `PURGE DATABASE IF EXISTS` 让准备块可以整块重跑，`PURGE` 会物理删除旧数据集目录，只在示例库上执行。`public.retention_events` 记录八个用户在 2026 年 1 月里的 18 条活跃事件，每行一个用户在某个日期的一次活跃，`channel` 标出该次活跃的渠道：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.retention_events (
+  event_id   BIGINT,
+  user_id    VARCHAR,
+  event_date DATE,
+  channel    VARCHAR
+);
+INSERT INTO public.retention_events VALUES
+  ( 1, 'u1', DATE '2026-01-01', 'web'),
+  ( 2, 'u1', DATE '2026-01-02', 'web'),
+  ( 3, 'u1', DATE '2026-01-08', 'web'),
+  ( 4, 'u2', DATE '2026-01-01', 'app'),
+  ( 5, 'u2', DATE '2026-01-04', 'app'),
+  ( 6, 'u2', DATE '2026-01-09', 'web'),
+  ( 7, 'u3', DATE '2026-01-02', 'web'),
+  ( 8, 'u3', DATE '2026-01-10', 'web'),
+  ( 9, 'u4', DATE '2026-01-05', 'app'),
+  (10, 'u4', DATE '2026-01-12', 'app'),
+  (11, 'u4', DATE '2026-01-19', 'app'),
+  (12, 'u5', DATE '2026-01-05', 'web'),
+  (13, 'u6', DATE '2026-01-06', 'app'),
+  (14, 'u6', DATE '2026-01-13', 'app'),
+  (15, 'u7', DATE '2026-01-12', 'web'),
+  (16, 'u7', DATE '2026-01-13', 'web'),
+  (17, 'u8', DATE '2026-01-12', 'web'),
+  (18, 'u8', DATE '2026-01-26', 'web');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+    18
+(1 row)
+
+INSERT 0 18
+```
+
+- 八个用户、十二个活跃日期、十八条事件；用户 `u1` 到 `u8` 的首个事件日从 `2026-01-01` 散布到 `2026-01-12`。
+- `event_date` 用 `DATE` 而不是时间戳，日粒度足够回答“哪天活跃过”；`event_id` 只做起止与排序的稳定标识，不参与留存计算。
+- `channel` 记的是每次活跃的渠道，分析“首次渠道”时取首日的渠道，见第 7 节。
+
+## 2. 口径
+
+留存分析先写死口径，再看数字。本页固定如下：
+
+| 项 | 本页口径 | 注意 |
+| --- | --- | --- |
+| 实体 | 用户，一个用户一行 | 先确认“一个人”还是“一次访问” |
+| 同期群 | 按用户首个事件日所在自然周分组 | 周从周一开始，`DATE_TRUNC('week', ...)` |
+| 留存 | 首个事件日之后第 N 天仍然有活跃 | 偏移 0 就是首日；只看 `DATE` 差 |
+| 日偏移 | `event_date - first_day`，单位天 | `DATE - DATE` 的结果类型是 `BIGINT` |
+| 周偏移 | 日偏移除以 7 向下取整 | `/` 是浮点除法，整数除用 `//` |
+| 活跃 | 当天至少一条事件 | 同一用户同一天多条事件只算一次 |
+| 比例 | 分母取同期群规模，写进 SQL | 不要心算，也不要拿留存人数互除 |
+
+先算出每个用户的首个事件日、最后事件日与事件数，确认数据分布，再进入留存计算：
+
+```sql
+USE analytics;
+SELECT user_id, min(event_date) AS first_day, max(event_date) AS last_day, count(*) AS events
+FROM public.retention_events
+GROUP BY user_id
+ORDER BY first_day, user_id;
+```
+
+```text
+SET
+ user_id | first_day  |  last_day  | events
+---------+------------+------------+--------
+ u1      | 2026-01-01 | 2026-01-08 |      3
+ u2      | 2026-01-01 | 2026-01-09 |      3
+ u3      | 2026-01-02 | 2026-01-10 |      2
+ u4      | 2026-01-05 | 2026-01-19 |      3
+ u5      | 2026-01-05 | 2026-01-05 |      1
+ u6      | 2026-01-06 | 2026-01-13 |      2
+ u7      | 2026-01-12 | 2026-01-13 |      2
+ u8      | 2026-01-12 | 2026-01-26 |      2
+(8 rows)
+```
+
+- 八个用户的 `first_day` 最晚是 `2026-01-12`（`u7`、`u8`），最早是 `2026-01-01`（`u1`、`u2`）；用户 `u5` 只在首日出现一次。
+- `events` 与 `last_day - first_day` 说明了每个用户的活跃跨度：`u4` 从 `01-05` 到 `01-19`，`u8` 从 `01-12` 到 `01-26`。
+- 首个事件日就是用户的同期群归属；后面所有“第 N 天 / 第 N 周”都相对它计算。
+
+## 3. 按周分桶的活跃用户与事件数
+
+不按用户、只看总体时，按自然周分组统计活跃用户与事件数，给出一个“大盘”视角：
+
+```sql
+USE analytics;
+SELECT DATE_TRUNC('week', event_date)::DATE AS week_start, count(DISTINCT user_id) AS active_users, count(*) AS events
+FROM public.retention_events
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+SET
+ week_start | active_users | events
+------------+--------------+--------
+ 2025-12-29 |            3 |      5
+ 2026-01-05 |            6 |      6
+ 2026-01-12 |            4 |      5
+ 2026-01-19 |            1 |      1
+ 2026-01-26 |            1 |      1
+(5 rows)
+```
+
+- 2025-12-29 那一周跨 2025 年与 2026 年，含 `2026-01-01`、`01-02`、`01-04` 三天的事件，共 3 个用户、5 条事件。
+- 2026-01-05 那周最活跃，6 个用户、6 条事件；`2026-01-19` 与 `2026-01-26` 两周各只有 1 个用户、1 条事件。
+- `DATE_TRUNC('week', ...)` 返回 `TIMESTAMP`，用 `::DATE` 截到日期，输出更短、比对更稳。
+
+## 4. 同期群与周偏移
+
+同期群把用户按首个事件日所在周分组，周偏移用整数除法向下取整。先看每个用户的同期群归属与最大日偏移：
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+)
+SELECT f.user_id,
+       f.first_day,
+       DATE_TRUNC('week', f.first_day)::DATE AS cohort_week,
+       count(*) AS active_days,
+       max(e.event_date - f.first_day) AS max_day_offset
+FROM first_seen f
+JOIN public.retention_events e USING (user_id)
+GROUP BY f.user_id, f.first_day
+ORDER BY f.first_day, f.user_id;
+```
+
+```text
+SET
+ user_id | first_day  | cohort_week | active_days | max_day_offset
+---------+------------+-------------+-------------+----------------
+ u1      | 2026-01-01 | 2025-12-29  |           3 |              7
+ u2      | 2026-01-01 | 2025-12-29  |           3 |              8
+ u3      | 2026-01-02 | 2025-12-29  |           2 |              8
+ u4      | 2026-01-05 | 2026-01-05  |           3 |             14
+ u5      | 2026-01-05 | 2026-01-05  |           1 |              0
+ u6      | 2026-01-06 | 2026-01-05  |           2 |              7
+ u7      | 2026-01-12 | 2026-01-12  |           2 |              1
+ u8      | 2026-01-12 | 2026-01-12  |           2 |             14
+(8 rows)
+```
+
+- `cohort_week` 是三列：`2025-12-29` 有 `u1`、`u2`、`u3`，`2026-01-05` 有 `u4`、`u5`、`u6`，`2026-01-12` 有 `u7`、`u8`。
+- `max_day_offset` 是相对首个事件日的最大天数差：`u4` 与 `u8` 都到 14 天，`u5` 为 0。
+- `active_days` 是用户出现过的不同日期数；它和事件数不必相等，本表的用户每天最多一条事件。
+
+## 5. 按天偏移的留存（D0、D1、D7、D14）
+
+把每个用户的活跃日换算成相对首个事件日的日偏移，去重后按偏移计数。先看四个关键偏移的留存人数：
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+),
+day_offsets AS (
+  SELECT DISTINCT e.user_id, e.event_date - f.first_day AS day_offset
+  FROM public.retention_events e
+  JOIN first_seen f USING (user_id)
+)
+SELECT count(DISTINCT f.user_id) AS cohort_users,
+       count(DISTINCT CASE WHEN d.day_offset = 0 THEN f.user_id END) AS d0,
+       count(DISTINCT CASE WHEN d.day_offset = 1 THEN f.user_id END) AS d1,
+       count(DISTINCT CASE WHEN d.day_offset = 7 THEN f.user_id END) AS d7,
+       count(DISTINCT CASE WHEN d.day_offset = 14 THEN f.user_id END) AS d14
+FROM first_seen f
+JOIN day_offsets d USING (user_id);
+```
+
+```text
+SET
+ cohort_users | d0 | d1 | d7 | d14
+--------------+----+----+----+-----
+            8 |  8 |  2 |  3 |   2
+(1 row)
+```
+
+- `cohort_users` 是 8，全部用户的 `d0` 都是 8：首个事件日每人必然活跃一次。
+- `d1` 是 2（`u1` 与 `u7` 次日仍活跃），`d7` 是 3（`u1`、`u4`、`u6`），`d14` 是 2（`u4` 与 `u8`）。
+- 日偏移先用 `SELECT DISTINCT e.user_id, e.event_date - f.first_day` 去重，再 `count(DISTINCT CASE WHEN ...)`；同一偏移重复出现不会重复计数。
+
+把每个出现过的日偏移都列出来，并算出占同期群规模的比例：
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+),
+day_offsets AS (
+  SELECT DISTINCT e.user_id, e.event_date - f.first_day AS day_offset
+  FROM public.retention_events e
+  JOIN first_seen f USING (user_id)
+)
+SELECT d.day_offset,
+       count(DISTINCT d.user_id) AS retained_users,
+       round(100.0 * count(DISTINCT d.user_id) / (SELECT count(*) FROM first_seen), 1) AS retention_pct
+FROM day_offsets d
+GROUP BY d.day_offset
+ORDER BY d.day_offset;
+```
+
+```text
+SET
+ day_offset | retained_users | retention_pct
+------------+----------------+---------------
+          0 |              8 |           100
+          1 |              2 |            25
+          3 |              1 |          12.5
+          7 |              3 |          37.5
+          8 |              2 |            25
+         14 |              2 |            25
+(6 rows)
+```
+
+- 出现过的日偏移只有 `0`、`1`、`3`、`7`、`8`、`14` 六个：`u2` 的 `01-04` 是偏移 3，`u2` 与 `u3` 的 `01-09`、`01-10` 是偏移 8。
+- `round(100.0 * ..., 1)` 用浮点数相除再四舍五入到一位小数；分母取全量同期群 `8`，不取当天活跃数。
+- 偏移 7 的留存率 37.5% 高于偏移 3 的 12.5%，说明“首周内某天回归”与“第 7 天回归”不是单调递减，按天偏移列表比只看 D1/D7/D14 更完整。
+
+## 6. 按周同期群的留存矩阵
+
+按用户首个事件日所在周分组，把每个用户的活跃日换算成周偏移（`(event_date - first_day) // 7`），再统计每周仍有活跃的用户数：
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+),
+weekly AS (
+  SELECT f.user_id,
+         DATE_TRUNC('week', f.first_day)::DATE AS cohort_week,
+         (e.event_date - f.first_day) // 7 AS week_offset
+  FROM public.retention_events e
+  JOIN first_seen f USING (user_id)
+)
+SELECT cohort_week,
+       count(DISTINCT user_id) AS cohort_size,
+       count(DISTINCT CASE WHEN week_offset = 0 THEN user_id END) AS w0,
+       count(DISTINCT CASE WHEN week_offset = 1 THEN user_id END) AS w1,
+       count(DISTINCT CASE WHEN week_offset = 2 THEN user_id END) AS w2
+FROM weekly
+GROUP BY cohort_week
+ORDER BY cohort_week;
+```
+
+```text
+SET
+ cohort_week | cohort_size | w0 | w1 | w2
+-------------+-------------+----+----+----
+ 2025-12-29  |           3 |  3 |  3 |  0
+ 2026-01-05  |           3 |  3 |  2 |  1
+ 2026-01-12  |           2 |  2 |  0 |  1
+(3 rows)
+```
+
+- 三个同期群规模分别是 3、3、2；`w0` 都是群规模本身（第 0 周含首日）。
+- 2025-12-29 同期群第 1 周仍有 3 人活跃（`u1` 偏移 7、`u2` 偏移 8、`u3` 偏移 8），2026-01-05 是 2 人（`u4` 偏移 7、`u6` 偏移 7），2026-01-12 是 0 人。
+- `(event_date - first_day) // 7` 是向下取整的整数除法：偏移 8 天落在第 1 周，用 `/` 会得到 1.14 这样的小数，等值判断就会漏。
+
+把人数换算成占同期群规模的比例，得到常见的留存矩阵：
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+),
+weekly AS (
+  SELECT f.user_id,
+         DATE_TRUNC('week', f.first_day)::DATE AS cohort_week,
+         (e.event_date - f.first_day) // 7 AS week_offset
+  FROM public.retention_events e
+  JOIN first_seen f USING (user_id)
+),
+sizes AS (
+  SELECT cohort_week, count(DISTINCT user_id) AS cohort_size
+  FROM weekly GROUP BY cohort_week
+)
+SELECT w.cohort_week,
+       s.cohort_size,
+       round(100.0 * count(DISTINCT CASE WHEN w.week_offset = 0 THEN w.user_id END) / s.cohort_size, 1) AS w0_pct,
+       round(100.0 * count(DISTINCT CASE WHEN w.week_offset = 1 THEN w.user_id END) / s.cohort_size, 1) AS w1_pct,
+       round(100.0 * count(DISTINCT CASE WHEN w.week_offset = 2 THEN w.user_id END) / s.cohort_size, 1) AS w2_pct
+FROM weekly w
+JOIN sizes s USING (cohort_week)
+GROUP BY w.cohort_week, s.cohort_size
+ORDER BY w.cohort_week;
+```
+
+```text
+SET
+ cohort_week | cohort_size | w0_pct | w1_pct | w2_pct
+-------------+-------------+--------+--------+--------
+ 2025-12-29  |           3 |    100 |    100 |      0
+ 2026-01-05  |           3 |    100 |   66.7 |   33.3
+ 2026-01-12  |           2 |    100 |      0 |     50
+(3 rows)
+```
+
+- 2025-12-29 同期群 `w0`、`w1` 都是 100%，`w2` 是 0；2026-01-05 同期群 `w1` 66.7%、`w2` 33.3%；2026-01-12 同期群 `w1` 0%、`w2` 50%。
+- 100% 是分母取当期群规模、分子取 `count(DISTINCT user_id)` 的结果；`u7` 在 `01-13`（偏移 1 天，属于第 0 周）活跃，没有让第 1 周多出一人。
+- 同期群越小百分比越跳，本期群只有 2 到 3 人，读数时把 `cohort_size` 一起看。
+
+## 7. 按渠道的同期群留存
+
+把“首次渠道”当作分组维度：每个用户取首个事件日的渠道，再看各渠道第 1 周的留存：
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day, min(channel) AS first_channel
+  FROM public.retention_events
+  GROUP BY user_id
+),
+weekly AS (
+  SELECT f.user_id,
+         f.first_channel,
+         (e.event_date - f.first_day) // 7 AS week_offset
+  FROM public.retention_events e
+  JOIN first_seen f USING (user_id)
+)
+SELECT first_channel,
+       count(DISTINCT user_id) AS cohort_users,
+       count(DISTINCT CASE WHEN week_offset = 1 THEN user_id END) AS w1_users,
+       round(100.0 * count(DISTINCT CASE WHEN week_offset = 1 THEN user_id END) / count(DISTINCT user_id), 1) AS w1_pct
+FROM weekly
+GROUP BY first_channel
+ORDER BY first_channel;
+```
+
+```text
+SET
+ first_channel | cohort_users | w1_users | w1_pct
+---------------+--------------+----------+--------
+ app           |            3 |        3 |    100
+ web           |            5 |        2 |     40
+(2 rows)
+```
+
+- `app` 渠道 3 个用户（`u2`、`u4`、`u6`）第 1 周全部留存；`web` 渠道 5 个用户中第 1 周留存 2 人（`u1` 与 `u3`）。
+- `first_channel` 用 `min(channel)` 取每个用户最早一次的渠道；本表每个用户首日只有一条事件，`min` 是确定性的。
+- 渠道分组与同期群可以叠加：在 `SELECT` 里同时写 `cohort_week` 与 `first_channel`，再按两者分组即可。
+
+## 8. 滚动 7 日活跃用户
+
+留存看的是“同期群里第 N 天还在不在”，滚动 7 日活跃看的是“任意一天往前推 7 天里有多少不同用户活跃过”。用相关子查询按每个出现的日期计算：
+
+```sql
+USE analytics;
+WITH days AS (
+  SELECT DISTINCT event_date FROM public.retention_events
+),
+rolling AS (
+  SELECT d.event_date,
+         (SELECT count(DISTINCT e.user_id)
+          FROM public.retention_events e
+          WHERE e.event_date BETWEEN d.event_date - 6 AND d.event_date) AS rolling_7d_users
+  FROM days d
+)
+SELECT event_date, rolling_7d_users
+FROM rolling
+ORDER BY event_date;
+```
+
+```text
+SET
+ event_date | rolling_7d_users
+------------+------------------
+ 2026-01-01 |                2
+ 2026-01-02 |                3
+ 2026-01-04 |                3
+ 2026-01-05 |                5
+ 2026-01-06 |                6
+ 2026-01-08 |                6
+ 2026-01-09 |                5
+ 2026-01-10 |                6
+ 2026-01-12 |                7
+ 2026-01-13 |                7
+ 2026-01-19 |                3
+ 2026-01-26 |                1
+(12 rows)
+```
+
+- `rolling_7d_users` 只统计 `event_date` 介于当天与 6 天前之间的去重用户；`2026-01-05` 往前覆盖 `12-30` 到 `01-05`，得到 5 人。
+- 不是把每天的活跃人数直接相加：`2026-01-08` 当天活跃 1 人，但滚动 7 日里含 `01-02` 到 `01-08` 之间的 6 个不同用户。
+- 只按事件里出现过的日期出行；`01-03` 这类空档日期不在结果里，需要连续日历就用 `generate_series` 补齐，见[时间序列分析](/sql-language/guides/time-series/)。
+
+## 9. 新用户与回访用户
+
+把每天的活跃用户拆成“当天首次出现”的新用户与“此前出现过”的回访用户，是留存表的另一面：
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day
+  FROM public.retention_events
+  GROUP BY user_id
+)
+SELECT e.event_date,
+       count(DISTINCT CASE WHEN e.event_date = f.first_day THEN e.user_id END) AS new_users,
+       count(DISTINCT CASE WHEN e.event_date > f.first_day THEN e.user_id END) AS returning_users
+FROM public.retention_events e
+JOIN first_seen f USING (user_id)
+GROUP BY e.event_date
+ORDER BY e.event_date;
+```
+
+```text
+SET
+ event_date | new_users | returning_users
+------------+-----------+-----------------
+ 2026-01-01 |         2 |               0
+ 2026-01-02 |         1 |               1
+ 2026-01-04 |         0 |               1
+ 2026-01-05 |         2 |               0
+ 2026-01-06 |         1 |               0
+ 2026-01-08 |         0 |               1
+ 2026-01-09 |         0 |               1
+ 2026-01-10 |         0 |               1
+ 2026-01-12 |         2 |               1
+ 2026-01-13 |         0 |               2
+ 2026-01-19 |         0 |               1
+ 2026-01-26 |         0 |               1
+(12 rows)
+```
+
+- `2026-01-01` 新用户 2 人（`u1`、`u2`）、回访 0；`2026-01-05` 新用户 2 人（`u4`、`u5`）；`2026-01-13` 回访 2 人（`u6`、`u7`）。
+- 新用户人数按天汇总后相加就是同期群规模；同一天同一用户只计一次，`count(DISTINCT ...)` 保证这一点。
+- 当天的活跃总数等于 `new_users + returning_users`；本表没有同日多次事件，逐日核对一致。
+
+## 10. 连续活跃天数
+
+用“日期减去行号”分组的经典写法找连续活跃段：同一个用户按日期排序后，连续日期的 `event_date - row_number()` 结果相同，按它分组再计数即得每段长度：
+
+```sql
+USE analytics;
+WITH user_days AS (
+  SELECT DISTINCT user_id, event_date FROM public.retention_events
+),
+grouped AS (
+  SELECT user_id, event_date,
+         event_date - CAST(row_number() OVER (PARTITION BY user_id ORDER BY event_date) AS INTEGER) AS streak_key
+  FROM user_days
+),
+streaks AS (
+  SELECT user_id, streak_key, count(*) AS streak_len, min(event_date) AS streak_start
+  FROM grouped
+  GROUP BY user_id, streak_key
+)
+SELECT user_id, max(streak_len) AS longest_streak
+FROM streaks
+GROUP BY user_id
+ORDER BY longest_streak DESC, user_id;
+```
+
+```text
+SET
+ user_id | longest_streak
+---------+----------------
+ u1      |              2
+ u7      |              2
+ u2      |              1
+ u3      |              1
+ u4      |              1
+ u5      |              1
+ u6      |              1
+ u8      |              1
+(8 rows)
+```
+
+- `u1` 与 `u7` 的最长连续活跃都是 2 天（`u1` 的 `01-01`、`01-02`，`u7` 的 `01-12`、`01-13`），其余用户都是 1 天。
+- `event_date - CAST(row_number() AS INTEGER)` 用到 `DATE - INTEGER` 返回 `DATE`；写成 `DATE - BIGINT` 会报 `42883`，见第 12 节。
+- `SELECT DISTINCT user_id, event_date` 先去重，否则同一天多条事件会让行号错位，把不连续的日期算成一段。
+
+## 11. 校验 SQL 与清理
+
+结束前用校验查询确认前面的数字对得上：总量、偏移范围与重复日期：
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day FROM public.retention_events GROUP BY user_id
+)
+SELECT count(*) AS users,
+       (SELECT count(DISTINCT event_date) FROM public.retention_events) AS active_days,
+       (SELECT count(*) FROM public.retention_events) AS events,
+       sum(CASE WHEN first_day IS NULL THEN 1 ELSE 0 END) AS missing_first_day
+FROM first_seen;
+```
+
+```text
+SET
+ users | active_days | events | missing_first_day
+-------+-------------+--------+-------------------
+     8 |          12 |     18 |                 0
+(1 row)
+```
+
+- `users` 是 8、`active_days` 是 12、`events` 是 18，与准备块末尾的计数一致；`missing_first_day` 为 0，说明每个用户都有首个事件日。
+- 第 5 节的分母 `cohort_users` 就是这个 `users`。
+
+接着核对日偏移与重复日期：偏移不应为负，同一用户同一天不应有多条事件：
+
+```sql
+USE analytics;
+WITH first_seen AS (
+  SELECT user_id, min(event_date) AS first_day FROM public.retention_events GROUP BY user_id
+),
+day_offsets AS (
+  SELECT DISTINCT e.user_id, e.event_date - f.first_day AS day_offset
+  FROM public.retention_events e JOIN first_seen f USING (user_id)
+)
+SELECT count(*) AS offset_rows,
+       count(DISTINCT user_id) AS users_with_events,
+       min(day_offset) AS min_offset,
+       max(day_offset) AS max_offset,
+       count(*) FILTER (WHERE day_offset < 0) AS negative_offsets
+FROM day_offsets;
+```
+
+```text
+SET
+ offset_rows | users_with_events | min_offset | max_offset | negative_offsets
+-------------+-------------------+------------+------------+------------------
+          18 |                 8 |          0 |         14 |                0
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT user_id,
+       count(*) AS events,
+       count(DISTINCT event_date) AS active_days,
+       count(*) - count(DISTINCT event_date) AS duplicate_days
+FROM public.retention_events
+GROUP BY user_id
+HAVING count(*) <> count(DISTINCT event_date)
+ORDER BY user_id;
+```
+
+```text
+SET
+ user_id | events | active_days | duplicate_days
+---------+--------+-------------+----------------
+(0 rows)
+```
+
+- `offset_rows` 是 18、`min_offset` 是 0、`max_offset` 是 14、`negative_offsets` 是 0，说明首个事件日取对了、日期差方向没写反。
+- 重复日期校验返回 0 行，表示每个用户每天最多一条事件，`active_days` 与事件数可以直接对照。
+- 校验通过后清理示例：删除表，再切回 `hyleon` 删除并物理清理 `analytics` 库：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.retention_events;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+DROP TABLE
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 清理后 `analytics` 库不再存在；要重新演练从第 1 节开始。
+
+## 12. 错误分支
+
+留存 SQL 最常见的错误集中在日期与除法：`DATE_TRUNC` 的单位写错、日期与字符串直接相减、日期减 `BIGINT`、非法日期与整数除法除以零。逐条实测如下。
+
+错误一：`DATE_TRUNC` 的第二个参数必须是合法单位，写成 `fortnight` 返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT DATE_TRUNC('fortnight', event_date) FROM public.retention_events LIMIT 1;
+-- ERROR: 22P02
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+错误二：`DATE` 与字符串字面量直接相减不会隐式转换，返回 `42804`；先把字符串写成 `DATE '...'`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_date - '2026-01-01' FROM public.retention_events LIMIT 1;
+-- ERROR: 42804
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+错误三：`DATE - BIGINT` 没有匹配的函数，返回 `42883`；`DATE - INTEGER` 才有定义，用 `CAST(... AS INTEGER)` 把行号转成 `INTEGER`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_date - CAST(row_number() OVER (ORDER BY event_date) AS BIGINT) AS d FROM public.retention_events LIMIT 1;
+-- ERROR: 42883
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+错误四：非法日期字面量 `2026-02-30` 返回 `22008`；日期字面量在解析阶段校验：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT DATE '2026-02-30' AS d;
+-- ERROR: 22008
+```
+
+```text
+SET
+ERROR:  22008
+```
+
+错误五：整数除法 `//` 的除数为 0 返回 `22012`；`/` 与 `//` 遇到 0 分别得到 `Infinity` 与报错，比例计算前先确认分母不为 0：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT (event_date - event_date) // 0 FROM public.retention_events LIMIT 1;
+-- ERROR: 22012
+```
+
+```text
+SET
+ERROR:  22012
+```
+
+- 五个错误都只标在真正报错的那句上方，同块里 `USE analytics` 照常成功；输出块里的 `SET` 来自 `USE analytics`，`\set` 是 psql 元命令，本身不产生结果。
+- 日期与字符串相加、`INTERVAL` 参与比较时都先转成同一种类型，不要依赖隐式转换。
+
+## 13. 检查清单
+
+- 口径先定：实体、同期群、留存、日偏移、周偏移与分母都写进正文与 SQL。
+- 首个事件日用 `min(event_date)`，日偏移是 `event_date - first_day`；同一天多条事件先去重。
+- 周偏移用 `// 7` 向下取整，不要用 `/` 得到小数。
+- 分母取同期群规模并写进 SQL；`round(..., 1)` 控制小数位。
+- 滚动窗口用相关子查询按日期与范围过滤，再用 `count(DISTINCT user_id)`。
+- 连续活跃段先 `SELECT DISTINCT user_id, event_date`，再 `DATE - INTEGER` 分组。
+- 交付前跑总量、偏移范围与重复日期三条校验。
+- 清理示例对象，确认没有遗留的库、表与后台进程。
+
+## 14. 限制与常见问题
+
+| 限制或问题 | 实测行为 | 处理 |
+| --- | --- | --- |
+| `DATE_TRUNC` 单位写错 | 返回 `22P02` | 用 `day`、`week`、`month`、`quarter`、`year` 等合法单位 |
+| `DATE - '2026-01-01'` | 返回 `42804` | 写成 `DATE '2026-01-01'` |
+| `DATE - BIGINT` | 返回 `42883` | 把整数 `CAST(... AS INTEGER)` 再减 |
+| 非法日期 `2026-02-30` | 返回 `22008` | 日期字面量在解析阶段校验 |
+| 整数除法 `// 0` | 返回 `22012`；`/ 0` 得到 `Infinity` | 计算比例前确认分母不为 0 |
+| 同日多条事件 | 不去重会把留存人数与行号算错 | `SELECT DISTINCT` 或 `count(DISTINCT ...)` |
+| 周偏移用 `/` | 得到 `1.14` 等小数，等值判断漏行 | 用 `// 7` 取整 |
+| 滚动窗口按天求和 | 得到的是“人次”不是“去重用户” | 按日期范围去重计数 |
+| 同期群规模很小 | 百分比跳动大 | 把 `cohort_size` 与百分比一起看 |
+| 空档日期 | 结果只含出现过事件的日期 | 需要连续日历用 `generate_series` 补齐 |
+
+- 留存与漏斗的分工：留存看“第 N 天/第 N 周还在不在”，漏斗看“是否按步骤走完”，两者可以共用同一张事件表。
+- 长表转宽表的其他写法见[时间序列分析](/sql-language/guides/time-series/)，分桶与占比的报表写法见[报表查询](/tutorial/reporting/)。
+
+## 15. 相关
+
+- [聚合与分组](/tutorial/aggregation/)
+- [窗口函数](/tutorial/window/)
+- [报表查询](/tutorial/reporting/)
+- [漏斗与归因分析](/tutorial/funnel-analysis/)
+- [查询写法](/tutorial/query-patterns/)
+- [会话划分与序列分析](/tutorial/session-patterns/)：用窗口函数给乱序事件划分会话、统计时长与路径。
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)
+- [时间序列分析](/sql-language/guides/time-series/)
+- [运算符完整指南](/sql-language/guides/operators/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

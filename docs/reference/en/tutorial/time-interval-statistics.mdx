@@ -1,0 +1,676 @@
+---
+title: Time-interval statistics, measured
+description: "Quick start: day, week and month buckets, half-open range filters, gap-filled date spines, running totals, business-day counts and time-zone boundaries, all with measured output."
+sidebar:
+  order: 75
+---
+
+## Scope
+
+[Date and time](/en/tutorial/datetime/) covers the date-time types and functions, and [Date-time functions and bucketing](/en/tutorial/datetime-functions/) covers individual functions. This page joins the two for **time-interval statistics**: turning an event table into deterministic per-day, per-week and per-month results, handling empty buckets, running totals, business days and holidays, time-zone boundaries, and using `EXPLAIN` to see how the time predicate is written.
+
+The page builds one event table `public.event_log` (12 rows, 2024-03-01 through 2024-03-05) and one holiday table `public.holidays` (6 rows). Date ranges are fixed literals from `2024-03-01` to `2024-03-31`; `now()` and `current_date` are never used, so the output does not change with execution time. Values with time zone display in the session time zone, `UTC`, and the time-zone section sets `SET TIME ZONE` explicitly.
+
+Every output block below was captured with `psql -X -P pager=off` on the verification instance with trailing spaces removed. Error output uses `\set VERBOSITY sqlstate` so only `ERROR:  <SQLSTATE>` remains, and the SQL blocks mark expected failures with an inline SQLSTATE error comment. Full signatures live in the [date and time functions reference](/en/sql-language/functions-and-operators/datetime/); task-oriented combinations are in the [string, regex and date-time function guide](/en/sql-language/function-guides/strings-regex-datetime/); reporting conventions are in [Report queries](/en/tutorial/reporting/); snapshot reads are in [Time travel and snapshot reads](/en/tutorial/time-travel/).
+
+## 1. Prepare the database and tables
+
+Drop the previous database and rebuild `analytics` at the example path; `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` each return a single-row `ok` result set, `USE` returns `SET`, and schema and table creation return command tags:
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+SET TIME ZONE 'UTC';
+CREATE OR REPLACE TABLE public.event_log (
+  event_id BIGINT,
+  event_time TIMESTAMPTZ,
+  event_day DATE,
+  category VARCHAR,
+  amount DOUBLE
+);
+INSERT INTO public.event_log VALUES
+  (1,  TIMESTAMPTZ '2024-03-01 00:00:00+00', DATE '2024-03-01', 'click', 10.0),
+  (2,  TIMESTAMPTZ '2024-03-01 00:00:00+00', DATE '2024-03-01', 'view',  0.0),
+  (3,  TIMESTAMPTZ '2024-03-01 06:00:00+00', DATE '2024-03-01', 'click', 5.0),
+  (4,  TIMESTAMPTZ '2024-03-01 23:59:59+00', DATE '2024-03-01', 'click', 7.5),
+  (5,  TIMESTAMPTZ '2024-03-02 00:00:00+00', DATE '2024-03-02', 'view',  0.0),
+  (6,  TIMESTAMPTZ '2024-03-02 08:00:00+00', DATE '2024-03-02', 'click', 20.0),
+  (7,  TIMESTAMPTZ '2024-03-02 09:30:00+00', DATE '2024-03-02', 'click', 20.0),
+  (8,  TIMESTAMPTZ '2024-03-03 10:00:00+00', DATE '2024-03-03', 'click', 3.0),
+  (9,  TIMESTAMPTZ '2024-03-03 23:00:00+00', DATE '2024-03-03', 'view',  0.0),
+  (10, TIMESTAMPTZ '2024-03-04 12:00:00+00', DATE '2024-03-04', 'click', 1.0),
+  (11, TIMESTAMPTZ '2024-03-04 12:00:00+00', DATE '2024-03-04', 'click', 2.0),
+  (12, TIMESTAMPTZ '2024-03-05 00:00:00+00', DATE '2024-03-05', 'click', 30.0);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+SET
+CREATE TABLE
+ Count
+-------
+    12
+(1 row)
+
+INSERT 0 12
+```
+
+- The table stores both `event_time TIMESTAMPTZ` (an instant) and `event_day DATE` (the day the event belongs to). They agree under `UTC`; the difference shows up only in the time-zone section (section 9).
+- `CREATE OR REPLACE TABLE` makes re-running the setup block safe; the `Count` result set and the `INSERT 0 12` tag appear in execution order inside one output block.
+- The 12 rows cover five days: four on 03-01, three on 03-02, two on 03-03, two on 03-04 and one on 03-05. The two 03-04 rows share a time and category but have different amounts, so aggregation must count rows, not seconds.
+
+## 2. Per-day aggregation: agree on the bucketing first
+
+There are three common ways to bucket by day: truncate `event_time`, group by the `event_day` column, or `CAST` `event_time` to `DATE`. All three agree on this data, so compare them side by side first:
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT
+  event_time,
+  TIME_BUCKET(INTERVAL '1 day', event_time) AS day_bucket,
+  DATE_TRUNC('day', event_time) AS day_trunc,
+  CAST(event_time AS DATE) AS day_cast
+FROM public.event_log
+WHERE event_day = DATE '2024-03-02'
+ORDER BY event_time, event_id;
+```
+
+```text
+SET
+       event_time       |       day_bucket       |       day_trunc        |  day_cast
+------------------------+------------------------+------------------------+------------
+ 2024-03-02 00:00:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02
+ 2024-03-02 08:00:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02
+ 2024-03-02 09:30:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02
+(3 rows)
+```
+
+- `TIME_BUCKET(INTERVAL '1 day', event_time)` and `DATE_TRUNC('day', event_time)` both return `TIMESTAMPTZ` displayed as `2024-03-02 00:00:00+00`, ready to use as an `ORDER BY` key or comparison value.
+- `CAST(event_time AS DATE)` returns `DATE` and displays only the date part. Use it when the bucket key must be the short `2024-03-02` form; wrapping the column in `CAST` inside `WHERE` changes the predicate shape, as section 10 shows.
+- The three agree here because the data crosses midnight under `UTC`; switch the session time zone and the `TIMESTAMPTZ` buckets shift, as section 9 shows.
+
+## 3. Per-day counts on several dimensions
+
+Group by `event_day` and report both the event count and the amount total. When a `DOUBLE` column holds a whole number it is not padded with `.0`, so `40` and `22.5` in one column is expected; values with a fraction display as they are:
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT event_day, category, COUNT(*) AS events, SUM(amount) AS total
+FROM public.event_log
+GROUP BY event_day, category
+ORDER BY event_day, category;
+```
+
+```text
+ event_day  | category | events | total
+------------+----------+--------+-------
+ 2024-03-01 | click    |      3 |  22.5
+ 2024-03-01 | view     |      1 |     0
+ 2024-03-02 | click    |      2 |    40
+ 2024-03-02 | view     |      1 |     0
+ 2024-03-03 | click    |      1 |     3
+ 2024-03-03 | view     |      1 |     0
+ 2024-03-04 | click    |      2 |     3
+ 2024-03-05 | click    |      1 |    30
+(8 rows)
+```
+
+- The 03-02 `click` group has two rows (`08:00` and `09:30`, 20.0 each); `COUNT(*)` and `SUM` count rows, not distinct seconds.
+- The 03-04 rows total 3 (1.0 + 2.0), the same total as the 03-03 `click` group; equal totals do not mean a row was lost, so check the count column together with the date.
+- `ORDER BY event_day, category` pins the row order; grouped output without `ORDER BY` is unordered.
+
+## 4. Weekly and monthly buckets
+
+`DATE_TRUNC('week', ...)` starts weeks on Monday, and `DATE_TRUNC('month', ...)` starts months on the first. Group the March 2024 events by week to check the week keys and the per-week counts:
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT
+  DATE_TRUNC('week', event_day) AS week_start,
+  COUNT(*) AS events,
+  SUM(amount) AS total
+FROM public.event_log
+GROUP BY DATE_TRUNC('week', event_day)
+ORDER BY week_start;
+```
+
+```text
+     week_start     | events | total
+--------------------+--------+-------
+ 2024-02-26 00:00:00 |      4 |  22.5
+ 2024-03-04 00:00:00 |      8 |  76
+(2 rows)
+```
+
+- 2024-03-01 is a Friday, and `DATE_TRUNC('week', DATE '2024-03-01')` returns `2024-02-26` (Monday), so the first four rows land in the week across February and March; the second week starts on `2024-03-04` and covers 03-04 and 03-05, 8 rows.
+- The week key comes back as `TIMESTAMP`, not `DATE`, and displays as `2024-02-26 00:00:00`. Wrap the result in `CAST(... AS DATE)` if you need a plain date; do not do the same to a column inside `WHERE`.
+- Monthly bucketing works the same way: `DATE_TRUNC('month', DATE '2024-03-15')` returns `2024-03-01 00:00:00`, and every row in this data lands in March.
+
+## 5. Empty buckets: a date spine left-joined
+
+Grouping by day returns only days that have data. To get one row for every day from 03-01 through 03-05, build a date spine with `range(DATE ..., DATE ..., INTERVAL '1 day')` and left-join the daily totals:
+
+```sql
+SET TIME ZONE 'UTC';
+WITH days AS (
+  SELECT CAST(d AS DATE) AS day
+  FROM range(DATE '2024-03-01', DATE '2024-03-06', INTERVAL '1 day') AS t(d)
+),
+daily AS (
+  SELECT event_day AS day, SUM(amount) AS total
+  FROM public.event_log
+  WHERE event_day >= DATE '2024-03-01' AND event_day < DATE '2024-03-06'
+  GROUP BY event_day
+)
+SELECT days.day, COALESCE(daily.total, 0) AS total
+FROM days
+LEFT JOIN daily ON daily.day = days.day
+ORDER BY days.day;
+```
+
+```text
+    day     | total
+------------+-------
+ 2024-03-01 |  22.5
+ 2024-03-02 |    40
+ 2024-03-03 |     3
+ 2024-03-04 |     3
+ 2024-03-05 |    30
+(5 rows)
+```
+
+- `range(DATE '2024-03-01', DATE '2024-03-06', INTERVAL '1 day')` is half-open, so `03-06` is not included and the spine has five rows.
+- `COALESCE(daily.total, 0)` fills days with no data with 0. Without it the column is blank (NULL), which behaves differently from 0 in later `AVG` and `SUM` calculations.
+- The spine must cover the whole reporting interval; generating it from `MIN(event_day)` to `MAX(event_day)` of the data misses empty days at the ends.
+
+## 6. Running totals and previous values
+
+Add `LAG` for the previous row and a windowed sum for the running total on top of the daily totals. Ordering the window by `day` keeps the result identical on every run:
+
+```sql
+SET TIME ZONE 'UTC';
+WITH daily AS (
+  SELECT event_day AS day, SUM(amount) AS total
+  FROM public.event_log
+  GROUP BY event_day
+)
+SELECT
+  day,
+  total,
+  LAG(total) OVER (ORDER BY day) AS prev_total,
+  SUM(total) OVER (ORDER BY day ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total
+FROM daily
+ORDER BY day;
+```
+
+```text
+    day     | total | prev_total | running_total
+------------+-------+------------+---------------
+ 2024-03-01 |  22.5 |            |          22.5
+ 2024-03-02 |    40 |       22.5 |          62.5
+ 2024-03-03 |     3 |         40 |          65.5
+ 2024-03-04 |     3 |          3 |          68.5
+ 2024-03-05 |    30 |          3 |          98.5
+(5 rows)
+```
+
+- The first row's `prev_total` is blank (no previous row), which is not `0`; handle NULL before computing a change, for example `COALESCE(prev_total, total)` or only computing for rows where `prev_total IS NOT NULL`.
+- `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` states the framing explicitly. With unique dates the result matches the default frame, but the explicit form is clearer.
+- To partition by `category`, add `PARTITION BY category` to `OVER` and output with `ORDER BY category, day` so the row order is deterministic.
+
+## 7. Gap days and continuous ranges
+
+Use `LAG` to get the previous event date and subtract dates to get the gap in days, which exposes streaks and gaps. The query below partitions by `category` and lists the dates with data and the gap since the previous event of that category:
+
+```sql
+SET TIME ZONE 'UTC';
+WITH distinct_days AS (
+  SELECT DISTINCT event_day, category FROM public.event_log
+)
+SELECT
+  category,
+  event_day,
+  LAG(event_day) OVER (PARTITION BY category ORDER BY event_day) AS prev_day,
+  event_day - LAG(event_day) OVER (PARTITION BY category ORDER BY event_day) AS gap_days
+FROM distinct_days
+ORDER BY category, event_day;
+```
+
+```text
+ category | event_day  |  prev_day  | gap_days
+----------+------------+------------+----------
+ click    | 2024-03-01 |            |
+ click    | 2024-03-02 | 2024-03-01 |        1
+ click    | 2024-03-03 | 2024-03-02 |        1
+ click    | 2024-03-04 | 2024-03-03 |        1
+ click    | 2024-03-05 | 2024-03-04 |        1
+ view     | 2024-03-01 |            |
+ view     | 2024-03-02 | 2024-03-01 |        1
+ view     | 2024-03-03 | 2024-03-02 |        1
+(8 rows)
+```
+
+- Deduplicate with `SELECT DISTINCT event_day, category` before the window; without it the two `click` rows on the same day would show a gap of 0 days.
+- `DATE - DATE` returns an integer day count; use `gap_days > 1` to find gaps, and a blank `prev_day` marks the first day of a partition.
+- `view` only has 03-01 through 03-03; nothing appears after 03-04. Days where a category is absent need the date spine from section 5, not just the `DISTINCT` result.
+
+## 8. Business days and holidays
+
+Count business days by excluding weekends with `EXTRACT(ISODOW FROM day) < 6`, then left-join the holiday table to mark holiday dates. First build the `analytics_holidays` database and `public.holidays` (6 rows):
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_holidays;
+PURGE DATABASE IF EXISTS analytics_holidays;
+CREATE DATABASE analytics_holidays LOCATION '/tmp/hyleon-example/analytics_holidays';
+USE analytics_holidays;
+CREATE SCHEMA IF NOT EXISTS public;
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+SET
+```
+
+```sql
+CREATE OR REPLACE TABLE public.holidays (
+  holiday_date DATE,
+  name VARCHAR,
+  is_business_day BOOLEAN
+);
+INSERT INTO public.holidays VALUES
+  (DATE '2024-01-01', 'New Year', false),
+  (DATE '2024-03-15', 'Company day', false),
+  (DATE '2024-05-01', 'Labour day', false),
+  (DATE '2024-06-10', 'Bridge day', false),
+  (DATE '2024-07-04', 'Extra day', false),
+  (DATE '2024-10-01', 'National day', false);
+SELECT holiday_date, name FROM public.holidays ORDER BY holiday_date;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+ holiday_date |     name
+--------------+--------------
+ 2024-01-01   | New Year
+ 2024-03-15   | Company day
+ 2024-05-01   | Labour day
+ 2024-06-10   | Bridge day
+ 2024-07-04   | Extra day
+ 2024-10-01   | National day
+(6 rows)
+```
+
+From `analytics_holidays`, label the event dates of the `analytics` database (cross-database tables are read as `analytics.public.event_log`):
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT
+  event_day,
+  CASE WHEN EXTRACT(ISODOW FROM event_day) >= 6 THEN 'weekend'
+       WHEN h.holiday_date IS NOT NULL THEN 'holiday'
+       ELSE 'business' END AS day_class
+FROM (SELECT DISTINCT event_day FROM analytics.public.event_log) AS d
+LEFT JOIN public.holidays AS h ON h.holiday_date = d.event_day
+ORDER BY event_day;
+```
+
+```text
+ event_day  | day_class
+------------+-----------
+ 2024-03-01 | business
+ 2024-03-02 | weekend
+ 2024-03-03 | weekend
+ 2024-03-04 | business
+ 2024-03-05 | business
+(5 rows)
+```
+
+- Test the weekend before the holiday: a weekend that is also a holiday stays `weekend`, so the branch order in `CASE` decides the label.
+- The left join keeps dates with no holiday; `h.holiday_date IS NOT NULL` is the only case that becomes `holiday`.
+- The `is_business_day` column is not used here; it records the holiday table's own convention, not the final classification of a date.
+
+Count the business days of March 2024: build the 31 days with `range`, keep the 21 weekdays, and subtract the holiday on `03-15` for 20 net business days:
+
+```sql
+SET TIME ZONE 'UTC';
+WITH span AS (
+  SELECT DATE '2024-03-01' AS first_day, DATE '2024-03-31' AS last_day
+),
+days AS (
+  SELECT first_day + CAST(n AS INTEGER) AS day
+  FROM span, range(0, CAST(last_day - first_day AS INTEGER) + 1) AS t(n)
+),
+weekdays AS (
+  SELECT day
+  FROM days
+  WHERE EXTRACT(ISODOW FROM day) < 6
+)
+SELECT
+  COUNT(*) AS weekdays,
+  (SELECT COUNT(*) FROM weekdays w JOIN public.holidays h ON h.holiday_date = w.day) AS holidays,
+  COUNT(*) - (SELECT COUNT(*) FROM weekdays w JOIN public.holidays h ON h.holiday_date = w.day) AS business_days
+FROM weekdays;
+```
+
+```text
+SET
+ weekdays | holidays | business_days
+----------+----------+---------------
+       21 |        1 |            20
+(1 row)
+```
+
+- `range(0, CAST(last_day - first_day AS INTEGER) + 1)` yields `0..30`, 31 integers. `DATE + INTEGER` returns `DATE`, while `DATE + BIGINT` is not a valid overload, so cast `n` to `INTEGER`.
+- Filter weekends first, then subtract holidays, so a holiday that falls on a weekend is never subtracted twice. The `JOIN` count above relies on the holiday table having no weekend dates; if it may, left-join `weekdays` and count only `day_class = 'holiday'`.
+- Both scalar subqueries read `weekdays`; the repetition is harmless for determinism, and materialising `weekdays` into a temporary table avoids scanning it twice.
+
+## 9. Time-zone boundaries
+
+`DATE_TRUNC` and `TIME_BUCKET` cut days on a `TIMESTAMPTZ` by the **session time zone**. Switch the session to `Asia/Shanghai` and the same instant buckets differently from its `DATE` column:
+
+```sql
+SET TIME ZONE 'Asia/Shanghai';
+SELECT
+  TIMESTAMPTZ '2024-03-01 23:30:00+00' AS instant,
+  DATE_TRUNC('day', TIMESTAMPTZ '2024-03-01 23:30:00+00') AS day_start,
+  CAST(TIMESTAMPTZ '2024-03-01 23:30:00+00' AS DATE) AS local_date;
+```
+
+```text
+SET
+        instant         |       day_start        | local_date
+------------------------+------------------------+------------
+ 2024-03-02 07:30:00+08 | 2024-03-02 00:00:00+08 | 2024-03-02
+(1 row)
+```
+
+```sql
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+```
+
+The same predicate on `event_time` matches a different number of rows under `UTC` and `Asia/Shanghai`: `2024-03-01 23:59:59+00` belongs to 03-01 under `UTC`, but to 03-02 in Shanghai time:
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT COUNT(*) AS utc_rows
+FROM analytics.public.event_log
+WHERE DATE_TRUNC('day', event_time) = DATE '2024-03-02';
+```
+
+```text
+SET
+ utc_rows
+----------
+        3
+(1 row)
+```
+
+```sql
+SET TIME ZONE 'Asia/Shanghai';
+SELECT COUNT(*) AS shanghai_rows
+FROM analytics.public.event_log
+WHERE DATE_TRUNC('day', event_time) = DATE '2024-03-02';
+```
+
+```text
+SET
+ shanghai_rows
+---------------
+             4
+(1 row)
+```
+
+```sql
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+```
+
+- Under `UTC`, `DATE_TRUNC('day', event_time) = DATE '2024-03-02'` matches three rows (`00:00`, `08:00`, `09:30`). Under `Asia/Shanghai` the truncation cuts days at `+08`, which pulls `2024-03-01 23:59:59+00` (Shanghai `03-02 07:59:59`) into 03-02 and turns it into four rows.
+- `CAST(TIMESTAMPTZ AS DATE)` also takes the date in the session time zone; above, `03-01 23:30+00` displays as `2024-03-02` in Shanghai.
+- Fix the reporting convention: either `SET TIME ZONE 'UTC'` before querying or convert with `AT TIME ZONE 'Asia/Shanghai'` explicitly and bucket on the wall-clock value. `SET TIME ZONE` only affects the current session, not other connections.
+
+## 10. EXPLAIN: writing the time predicate
+
+The earlier sections switched the session time zone with `SET TIME ZONE`; this section first switches the session back to `UTC` and back to the `analytics` database so every plan below uses the same convention. For the same "all events on 03-02" query, the half-open range becomes a filter on the scan node. Read `Filters=` in the `physical_plan` value; the operator details are not needed:
+
+```sql
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+```
+
+```sql
+EXPLAIN
+SELECT event_id
+FROM public.event_log
+WHERE event_time >= TIMESTAMPTZ '2024-03-02 00:00:00+00'
+  AND event_time <  TIMESTAMPTZ '2024-03-03 00:00:00+00'
+ORDER BY event_id;
+```
+
+```text
+  explain_key  |                                                                                      explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=event_id ASC, rows=2                                                                                                                                               +
+               | └── LanceTableScan_1, path=event_log.lance, Filters=((event_time >= '2024-03-02 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (event_time < '2024-03-03 00:00:00+00'::TIMESTAM..., rows=2+
+               |
+(1 row)
+```
+
+### Written with DATE_TRUNC
+
+Written with `DATE_TRUNC`, the filter becomes constant lower and upper bounds on `TIMESTAMPTZ`; change the session time zone and those constants change with it, along with the result set:
+
+```sql
+SET TIME ZONE 'Asia/Shanghai';
+EXPLAIN
+SELECT event_id
+FROM public.event_log
+WHERE DATE_TRUNC('day', event_time) = DATE '2024-03-02'
+ORDER BY event_id;
+```
+
+```text
+  explain_key  |                                                                                      explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=event_id ASC, rows=2                                                                                                                                               +
+               | └── LanceTableScan_1, path=event_log.lance, Filters=((event_time >= '2024-03-01 16:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (event_time < '2024-03-02 16:00:00+00'::TIMESTAM..., rows=2+
+               |
+(1 row)
+```
+
+```sql
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+```
+
+If the table already has an `event_day DATE` column, filter on it directly; the filter is the shortest and does not drift with the session time zone:
+
+```sql
+EXPLAIN
+SELECT event_id
+FROM public.event_log
+WHERE event_day = DATE '2024-03-02'
+ORDER BY event_id;
+```
+
+```text
+  explain_key  |                                        explain_value
+---------------+----------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=event_id ASC, rows=2                                                    +
+               | └── LanceTableScan_1, path=event_log.lance, Filters=(event_day = '2024-03-02'::DATE), rows=2+
+               |
+(1 row)
+```
+
+- Plain `EXPLAIN` returns two columns, `explain_key` and `explain_value`; the trailing `+` on multi-line values is psql's line marker, not part of the plan.
+- Operator names, paths and order in the plan text change across versions; read plans for whether the filter appears on the `LanceTableScan_*` node (pushdown) and for the `rows=` estimate.
+- Do not wrap a time column in `CAST(event_time AS VARCHAR)` or `DATE_TRUNC` before comparing it to a string: it changes the time-zone convention and blocks direct comparison. The half-open `>= start AND < end` form is stable under `UTC`; section 9 shows how it differs from `DATE_TRUNC`.
+
+## 11. Error branches
+
+Invalid date literals, out-of-range date-time values and invalid time-zone names return only a SQLSTATE under `\set VERBOSITY sqlstate`. Set the session time zone to `UTC` first; each error block below holds a single statement expected to fail:
+
+```sql
+\set VERBOSITY sqlstate
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+```
+
+A date field overflow is `22008`; a calendar date that does not exist (`2024-02-30`) and an out-of-range time (`25:00:00`) both land here:
+
+```sql
+-- ERROR: 22008
+SELECT DATE '2024-02-30' AS d;
+```
+
+```text
+ERROR:  22008
+```
+
+```sql
+-- ERROR: 22008
+SELECT TIMESTAMP '2024-03-15 25:00:00' AS ts;
+```
+
+```text
+ERROR:  22008
+```
+
+### Text parse errors
+
+Text that cannot be parsed as a date and an unrecognised truncation unit both land on `22P02` (invalid text representation):
+
+```sql
+-- ERROR: 22P02
+SELECT DATE 'not-a-date' AS d;
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+-- ERROR: 22P02
+SELECT DATE_TRUNC('bogus', DATE '2024-03-15') AS x;
+```
+
+```text
+ERROR:  22P02
+```
+
+### Invalid time zone
+
+An invalid time-zone name is `22023`:
+
+```sql
+SET TIME ZONE 'Not/AZone';
+-- ERROR: 22023
+```
+
+```text
+ERROR:  22023
+```
+
+| Scenario | Measured SQLSTATE | Handling |
+| --- | --- | --- |
+| A date that does not exist (`2024-02-30`) | `22008` | Check the date; use `TRY_CAST` to get NULL when cleaning data |
+| Out-of-range time field (`25:00:00`) | `22008` | Validate the time fields |
+| Text that cannot be parsed as a date | `22P02` | Validate the format first or use `TRY_CAST` |
+| Unrecognised truncation unit | `22P02` | Use a unit from the function reference |
+| Invalid time-zone name | `22023` | Use an IANA name or a UTC offset, such as `Asia/Shanghai` |
+
+- These SQLSTATEs were re-checked on the verification instance; message text may change across versions, so scripts branch on SQLSTATE.
+- `TRY_CAST('not-a-date' AS DATE)` returns NULL instead of failing, which suits cleaning bad data; `STRPTIME` raises an error, so probe columns with `TRY_STRPTIME`.
+- When `SET TIME ZONE` fails the session keeps its previous time zone and later statements run under it; after changing the zone in a script, read it back with `SHOW timezone`.
+
+## 12. Pitfalls and checklist
+
+- `now()` or `current_date` in examples makes output differ on every run; use fixed date literals.
+- `DATE_TRUNC` and `CAST(TIMESTAMPTZ AS DATE)` depend on the session time zone; fix `SET TIME ZONE` in reports and use `AT TIME ZONE` explicitly across zones.
+- Wrapping a time column in a function or `CAST` before comparing makes results harder to check and pushdown harder to see; use a half-open range or a precomputed `DATE` column.
+- Grouping by day drops empty days; build a date spine with `range` and left-join when you need continuous dates.
+- Weeks start on Monday, so `DATE_TRUNC('week', ...)` can cross a month boundary; do not assume every week lies inside the month.
+- `DATE + BIGINT` needs a cast to `INTEGER`; the `n` from `range(0, n)` is `BIGINT`.
+- In business-day counts, filter weekends before subtracting holidays; when the holiday table can contain weekend dates, deduplicate by day class.
+- The first `LAG` row is NULL; handle it before computing a change, and write out the full `ROWS BETWEEN ...` frame.
+- Grouped output without `ORDER BY` is unordered, and window results need their sort key in `ORDER BY` too.
+- Create your own example objects and clean them up; stop the local instance and remove temporary directories when done.
+
+Checklist:
+
+- The reporting interval has fixed start and end dates; output does not depend on the execution time.
+- Every aggregate has an `ORDER BY`, and `COUNT(*)` is checked together with the total.
+- The session time zone is fixed before querying; cross-zone reports state the conversion.
+- The negative cases (empty buckets, gaps, weekends, holidays) are covered.
+- Error branches are marked with an inline SQLSTATE comment and reproduced by execution.
+- `EXPLAIN` confirms the filter lands on the scan node.
+
+## 13. Related
+
+- [Date and time functions reference](/en/sql-language/functions-and-operators/datetime/)
+- [Date and time](/en/tutorial/datetime/)
+- [Date-time functions and bucketing](/en/tutorial/datetime-functions/)
+- [Report queries](/en/tutorial/reporting/)
+- [Cohort and retention analysis](/en/tutorial/cohort-retention/)
+- [Time travel and snapshot reads](/en/tutorial/time-travel/)
+- [Reading performance with EXPLAIN](/en/tutorial/explain-and-performance/)
+- [Aggregation and grouping](/en/tutorial/aggregation/)
+- [Window functions](/en/tutorial/window/)
+- [Query patterns](/en/tutorial/query-patterns/)
+- [Sessionization and sequence analysis](/en/tutorial/session-patterns/): derive sessions from out-of-order events with window functions and summarize duration and paths.
+- [Error codes](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

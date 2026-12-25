@@ -1,0 +1,407 @@
+---
+title: 数据维护完整指南
+description: 测量空间与索引覆盖、用 OPTIMIZE 压实、用 VACUUM 回收、用 ANALYZE TABLE 刷新统计摘要并验证结果，全部附实测 psql 输出与错误分支。
+sidebar:
+  order: 24
+---
+
+## 本页范围
+
+本页把数据维护当作一套可重复的操作：先记录空间、片段与索引覆盖的基线，再用 `OPTIMIZE` 压实片段、物化删除并顺带维护索引，用 `VACUUM` 回收旧版本，用 `ANALYZE TABLE` 刷新统计摘要，最后用同一组查询证明结果。每节都说明语句执行前后各看什么。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；字节数、`MetricsJSON`、dataset 版本和 fragment id 随数据、实例与执行历史变化，核对时在同一实例上做前后对照，不要跨环境比较绝对值。
+
+- 语句语法与参数：[OPTIMIZE](/sql-language/other-statements/optimize/)、[VACUUM](/sql-language/other-statements/vacuum/)、[ANALYZE TABLE](/sql-language/other-statements/analyze-table/)、[CREATE INDEX](/sql-language/ddl/create-index/) 与 [SHOW INDEXES](/sql-language/other-statements/show-indexes/)。
+- 索引选项、覆盖机制与替换重建：[索引完整指南](/sql-language/guides/indexes/)。
+- 运维视角与维护窗口顺序：[空间与回收运维](/tutorial/admin-space-and-maintenance/)、[监控](/administration/monitoring/) 与 [存储与生命周期](/administration/storage-and-lifecycle/)。
+
+## 维护语句覆盖范围
+
+| 语句 | 改变什么 | 返回什么 | 不做什么 |
+| --- | --- | --- | --- |
+| `OPTIMIZE` | 合并小片段、物化缓冲写入与删除、重写数据文件、顺带维护索引 | `Operation` / `Target` / `MetricsJSON`，含 `fragment_compaction` 阶段 | 不回收旧版本文件 |
+| `VACUUM` | 删除保留集合之外的旧版本与无引用文件 | `Operation` / `Target` / `MetricsJSON`，含 `bytes_removed` 与 `old_versions` | 不合并片段，也不重写数据 |
+| `ANALYZE TABLE` | 写一行统计摘要（`row_count`、`fragment_count`、`disk_bytes`、`snapshot_id`） | 七列摘要行 | 不收集列统计（`pg_stats` 保持空） |
+| `CREATE INDEX` 的 `mode = 'append'`、`'merge'`、`'retrain'` | 索引段与覆盖 | `Mode` / `Target` / `MetricsJSON` | 不压实表数据 |
+
+前三条（`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`）是生命周期维护语句：需要在自动提交下执行，显式事务里返回 `0A000`；`CREATE INDEX` 的维护模式在事务里可以执行但立即生效、不随事务回滚。只读 catalog 返回 `25006`。没有后台自动维护；片段与文件只在执行这些语句时变化。
+
+## 基线：空间、片段与覆盖
+
+建一张带定长向量列的小表，分两次写入数据，加一个 `IVF_FLAT` 索引，再删掉一行。先记录空间函数、片段列表与索引覆盖在任何维护执行前说了什么：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, embedding FLOAT[4]);
+INSERT INTO public.events VALUES (1, 'alpha', [1, 0, 0, 0]), (2, 'beta', [0, 1, 0, 0]);
+INSERT INTO public.events VALUES (3, 'gamma', [0.9, 0.1, 0, 0]);
+CREATE INDEX events_idx ON public.events USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+DELETE FROM public.events WHERE id = 2;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+同一次读取里看三个空间函数、片段列表与索引覆盖：
+
+```sql
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       2308 |       80420 |              2331
+(1 row)
+
+                  fragments_json
+---------------------------------------------------
+ [{"fragment_id":0,"num_rows":2,"disk_bytes":956}]
+(1 row)
+
+ index_name | dataset_version | covered_fragments | uncovered_fragments | rows_indexed
+------------+-----------------+-------------------+---------------------+--------------
+ events_idx |               5 | {0}               | {}                  |            2
+(1 row)
+```
+
+- `pg_relation_size` 数当前版本引用的字节，`pg_total_relation_size` 再加上旧版本、索引文件与删除文件，`pg_reclaimable_bytes` 是下一次 `VACUUM` 能删掉的量。`total_bytes` 与 `live_bytes` 的差额就是只有 `VACUUM` 能清掉的旧版本占用。
+- 删除把这一行原地去掉：片段列表仍显示一个片段、`num_rows` 为 2，索引覆盖 `{0}`、`rows_indexed` 为 2。
+- 最近几次写入在 `OPTIMIZE` 刷出前留在缓冲写入日志里，所以一次写入本身不会在 `fragments_json` 里多出一个片段；是 `OPTIMIZE` 把缓冲写入变成片段。
+- 基线怎么断言：`reclaimable_bytes > 0` 说明存在旧版本；`uncovered_fragments` 非空说明索引落后于数据。
+
+## 用 OPTIMIZE 压实
+
+`OPTIMIZE TABLE` 刷出缓冲写入、合并片段、物化删除，并默认在同一次执行里顺带维护已有索引。它返回 `MetricsJSON` 的 `fragment_compaction` 阶段，旧文件留给 `VACUUM`：
+
+```sql
+USE analytics;
+OPTIMIZE TABLE analytics.public.events;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+                  fragments_json
+---------------------------------------------------
+ [{"fragment_id":1,"num_rows":2,"disk_bytes":956}]
+(1 row)
+```
+
+- `fragments_removed` 数被重写的片段，`fragments_added` 是新的输出片段，`files_removed` 与 `files_added` 是它们背后的数据文件。计数为 0 表示这次执行没有可合并的片段。
+- 被重写的片段拿到新的 id（0 变成 1）；没选中的片段保留原 id、文件与元数据。每次 `OPTIMIZE` 都会推进 dataset 版本，即使没有合并任何片段。
+- `OPTIMIZE` 不回收 `bytes_removed`；旧文件要等 `VACUUM` 才清掉，所以压实之后 `reclaimable_bytes` 仍然非零。
+- 同一次执行也维护了索引：内联阶段体现在 dataset 版本与覆盖里，不会单独出一行输出。用 `pg_catalog.hyleon_index` 核对。
+
+## 压实后的索引覆盖
+
+再读一次覆盖，并用向量检索确认返回的是压实后的行：
+
+```sql
+USE analytics;
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ index_name | dataset_version | covered_fragments | uncovered_fragments | rows_indexed
+------------+-----------------+-------------------+---------------------+--------------
+ events_idx |               8 | {1}               | {}                  |            2
+(1 row)
+
+ id | label |  _distance
+----+-------+-------------
+  1 | alpha |           0
+  3 | gamma | 0.020000005
+(2 rows)
+```
+
+- 压实后索引覆盖重写后的片段 `{1}`，没有未覆盖片段，`rows_indexed` 等于活跃行数（2）。
+- `dataset_version` 从 5 走到 8：版本标识索引当前覆盖的状态，中间步骤会推进版本，所以号码不保证连续。
+- 检索结果靠 `ORDER BY _distance, id` 保证确定；没有排序子句时行序不保证。
+
+## 索引维护选项
+
+`index_maintenance = false` 跳过这次执行的索引阶段。适合大批量压实不想同时重写索引的场景，之后再把未覆盖的片段补上。写入一行新数据，关掉索引阶段压实，然后读片段列表与覆盖：
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (4, 'delta', [0.1, 0, 0, 0.9]);
+OPTIMIZE TABLE analytics.public.events WITH (index_maintenance = false);
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+                                          fragments_json
+---------------------------------------------------------------------------------------------------
+ [{"fragment_id":1,"num_rows":2,"disk_bytes":956},{"fragment_id":2,"num_rows":1,"disk_bytes":733}]
+(1 row)
+
+ index_name | dataset_version | covered_fragments | uncovered_fragments | rows_indexed
+------------+-----------------+-------------------+---------------------+--------------
+ events_idx |               9 | {1}               | {2}                 |            2
+(1 row)
+```
+
+- 缓冲写入在这次执行刷出时变成片段 2。索引阶段关掉后索引只覆盖 `{1}`，片段 2 落进 `uncovered_fragments`，`rows_indexed` 保持 2。
+- 不要让索引长期处于部分覆盖：未覆盖片段会与已覆盖片段一起被扫描，检索结果仍然正确，但这些行失去纯索引路径。
+- 补覆盖的办法是再跑一次默认（省略 `index_maintenance`）的执行，或显式执行 `CREATE INDEX ... WITH (mode = 'append')` 覆盖未覆盖片段；详见[索引完整指南](/sql-language/guides/indexes/)。
+
+再跑默认执行，把未覆盖片段补上：
+
+```sql
+USE analytics;
+OPTIMIZE TABLE analytics.public.events;
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ index_name | dataset_version | covered_fragments | uncovered_fragments | rows_indexed
+------------+-----------------+-------------------+---------------------+--------------
+ events_idx |              10 | {1,2}             | {}                  |            3
+(1 row)
+```
+
+- 片段阶段全是 0（没有可合并的片段），内联索引阶段覆盖片段 2：覆盖变成 `{1,2}`，`rows_indexed` 回到 3。两个阶段相互独立。
+- `index_mode` 选择内联维护模式（`append`、`merge`、`retrain`）；`index_mode = 'merge'` 合并索引段，`num_indices_to_merge` 限制合并多少段，和其它模式搭配返回 `58030`；合并示例见索引指南的[合并段](/sql-language/guides/indexes/#合并段) 一节。
+- `fragment_compaction = false` 只跳过数据阶段，索引阶段不变；只想跑一个阶段时两个开关一起给。
+
+## 用 VACUUM 回收空间
+
+`VACUUM` 删除保留集合之外的旧版本与无引用文件。它返回 `bytes_removed`、`old_versions` 与三个 `mem_wal_*` 计数：
+
+```sql
+USE analytics;
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                                               MetricsJSON
+-----------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":12631,"old_versions":9,"mem_wal_generations_removed":3,"mem_wal_bytes_removed":108518,"mem_wal_wal_entries_removed":2}
+(1 row)
+```
+
+- `bytes_removed` 与 `old_versions` 只数这次删除的量；保留集合之外没有东西时两者都是 0。
+- 三个 `mem_wal_*` 计数总是在，因为表默认开启缓冲写入；没有可清理的缓冲日志时为 0。
+- 保留选项：`older_than_seconds` 跳过比该时长新的版本，`retain_n_versions` 至少保留这么多版本，`error_if_tagged_old_versions` 决定带 tag 的旧版本是报错还是跳过，`delete_unverified` 连校验不通过的文件也删，只在没有并发读者时用。
+
+确认可回收量归零、`total_bytes` 缩小：
+
+```sql
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       3041 |        8466 |                 0
+(1 row)
+```
+
+- `VACUUM` 之后 `reclaimable_bytes` 为 0：下一次没有可回收的东西。`total_bytes` 缩到当前版本加索引。
+- `VACUUM` 从不合并片段：片段数仍然多就先跑 `OPTIMIZE`，再跑 `VACUUM`。
+- 再执行一次 `VACUUM TABLE` 会返回全 0 计数；重复执行安全，但回收不到东西。
+
+## 用 ANALYZE TABLE 刷新统计
+
+`ANALYZE TABLE` 为当前版本写一行统计摘要。刷新之前 `reltuples` 是空的，因为 `OPTIMIZE` 与 `VACUUM` 推进了版本（只追加数据的 `INSERT` 不会让摘要失效）；刷新之后摘要与数据一致：
+
+```sql
+USE analytics;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT count(*) AS pg_stats_rows FROM pg_catalog.pg_stats;
+```
+
+```text
+SET
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+           |         2 |       3041
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              2 |       8466 | lance-version:000000000010
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         3 |         2 |       3041
+(1 row)
+
+ pg_stats_rows
+---------------
+             0
+(1 row)
+```
+
+- 七列摘要报告 `row_count`、`fragment_count`、`disk_bytes` 与它描述的 `snapshot_id`；`DELETE`、`OPTIMIZE` 这类写出新版本的语句让摘要失效，只追加数据的 `INSERT` 不会；失效前 `reltuples` 与 `row_count` 一致。
+- 摘要里的 `disk_bytes` 数当前版本的数据文件，等于 `pg_relation_size`；`pg_total_relation_size` 再加上旧版本、索引与删除文件。
+- `ANALYZE TABLE` 不收集列统计：`pg_stats` 保持 0 行，`reltuples` 是唯一被刷新的优化输入。
+- 在压实与回收之后、而不是之前跑 `ANALYZE TABLE`，让摘要描述最终版本。
+
+## 错误分支
+
+维护语句在碰数据之前先校验选项与事务边界。非法选项名或取值返回 `58030`，语句形态错误返回 `42601`，在显式事务里执行返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (bogus_key = 1);
+-- ERROR: 58030
+VACUUM TABLE analytics.public.events WITH (older_than_seconds = -1);
+-- ERROR: 42601
+VACUUM FULL analytics.public.events;
+-- ERROR: 42601
+OPTIMIZE INDEX events_idx ON analytics.public.events;
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (index_mode = 'bogus');
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  58030
+ERROR:  42601
+ERROR:  42601
+ERROR:  58030
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- `VACUUM FULL` 已移除，提示改用 `OPTIMIZE <target>`；`OPTIMIZE INDEX` 已移除，提示改用 `CREATE INDEX ... WITH (mode = ...)`。
+- `index_mode = 'bogus'` 与 `bogus_key` 都返回 `58030`；缺目标、裸 `VACUUM` 带 `WITH`、`FRAGMENTS` 列表格式不对返回 `42601`。
+- 事务失败在碰目标之前就检查：`0A000` 下什么都不变。
+- 只读 catalog 上每条维护语句返回 `25006`；换到可写 catalog 执行。
+- `FRAGMENTS [id, ...]` 需要的 id 先读 `fragments_json`；不存在的 id 返回 `58030`。
+
+## 维护窗口顺序
+
+本页使用的实测顺序就是维护窗口里的顺序：
+
+| 步骤 | 语句 | 用什么验证 |
+| --- | --- | --- |
+| 1. 基线 | 只读的空间、片段与覆盖查询 | `reclaimable_bytes`、`fragments_json`、`uncovered_fragments`、`reltuples` |
+| 2. 压实 | `OPTIMIZE TABLE` | `MetricsJSON` 里的 `fragment_compaction` 计数 |
+| 3. 补索引覆盖 | 默认执行，或 `CREATE INDEX ... WITH (mode = 'append')` | `pg_catalog.hyleon_index` 的覆盖 |
+| 4. 回收 | `VACUUM TABLE` | `bytes_removed` 与 `reclaimable_bytes = 0` |
+| 5. 刷新摘要 | `ANALYZE TABLE` | `reltuples = row_count`，`pg_stats` 仍为 0 行 |
+
+- 按这个顺序做：压实重写文件并产生旧版本，索引覆盖要跟上新片段，回收清掉那些旧版本，统计摘要应该描述最终版本。
+- 表里每条语句都在自动提交下执行，可被客户端取消（`57014`），不产生部分结果。
+- 每个步骤记录前后数字与 dataset 版本；字节计数每次执行都会变，记录是唯一可比的证据。
+- 片段级控制用 `OPTIMIZE` 的 `FRAGMENTS [id, ...]` 或 `FRAGMENTS WHERE <expression>`；详见 [OPTIMIZE](/sql-language/other-statements/optimize/)。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `OPTIMIZE` 之后可回收字节仍非零 | 压实产生旧版本，从不回收 | `OPTIMIZE` 之后跑 `VACUUM` |
+| `VACUUM` 之后片段仍很多 | `VACUUM` 只清版本，从不合并 | 先跑 `OPTIMIZE` |
+| 索引覆盖出现未覆盖片段 | 写入或 `index_maintenance = false` 留下没有索引条目的片段 | 跑默认 `OPTIMIZE`，或 `CREATE INDEX ... WITH (mode = 'append')` |
+| `reltuples` 为空 | `DELETE`、`OPTIMIZE` 等写出新版本，让摘要失效 | 最后一条写版本语句之后跑 `ANALYZE TABLE` |
+| `pg_stats` 是 0 行 | `ANALYZE TABLE` 不收集列统计 | 预期行为；计划只用 `reltuples` |
+| `0A000` | 在显式事务里执行 | 先提交，再在自动提交下执行 |
+| `25006` | 只读 catalog | 换可写 catalog |
+| `42601` | `VACUUM FULL`、`OPTIMIZE INDEX`、裸语句带 `WITH`，或 `FRAGMENTS` 列表格式不对 | 用当前写法，并在 `WITH` 之前给出目标 |
+| `58030` | 选项键或取值未知或非法，或片段 id 不存在 | 只用文档列出的键与 `fragments_json` 里的 id |
+
+## 相关
+
+- [缓冲写入（MemWAL）实测](/sql-language/guides/buffered-writes-and-memwal/)
+- [OPTIMIZE](/sql-language/other-statements/optimize/)
+- [VACUUM](/sql-language/other-statements/vacuum/)
+- [ANALYZE TABLE](/sql-language/other-statements/analyze-table/)
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [索引完整指南](/sql-language/guides/indexes/)
+- [空间与回收运维](/tutorial/admin-space-and-maintenance/)
+- [监控](/administration/monitoring/)
+- [存储与生命周期](/administration/storage-and-lifecycle/)

@@ -1,0 +1,758 @@
+---
+title: 查询分析与查询日志完整指南
+description: 查询分析与查询日志的实测指南：enable_profiling 与 profiling_output 的输出格式、profiling_coverage 的覆盖范围、渲染设置与会话作用域，log_query_path 查询日志的形态与边界，以及日志级别、日志类型、错误分支与限制。
+sidebar:
+  order: 36
+---
+
+## 本页范围
+
+`EXPLAIN` 读的是计划，回答“这条语句打算怎么执行”；**查询分析**（profiling）读的是实际执行过程，回答“每个算子实际处理了多少行、花了多少时间”；**查询日志**（`log_query_path`）把到达服务端的语句原文记进文件，回答“这段时间执行了哪些语句”。三者各有分工：本页讲后两者的打开方式、输出写到哪里、长什么样、什么时候生效与不生效，以及写错参数时返回什么 SQLSTATE。示例在 `analytics` 库执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；耗时、字节数与行数随机器负载、数据量与执行次数变化，正文在出现这类数字处说明口径。
+
+- 计划、运行统计与检索下推算子见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)；查询改写与调优顺序见[查询调优](/sql-language/query-tuning/)。
+- 设置的作用域、字面量与事务回滚规则见 [SQL 设置完整指南](/sql-language/guides/sql-settings/)；会话设置与语句执行见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+- 临时目录与内存、线程等运行期资源设置见[临时目录与内存上限完整指南](/sql-language/guides/temp-directory-and-memory/)；配置文件键见[服务端配置与启动校验指南](/sql-language/guides/server-configuration/)与[配置参考](/administration/configuration/)。
+- 读回分析文件与日志文件用到 `read_text` 与 `glob` 表函数，见[直接查询文件完整指南](/sql-language/guides/query-files-directly/)与[表函数](/sql-language/functions-and-operators/table-functions/)；错误码含义见[错误码](/appendixes/errors/)。
+- 本页的 9 个设置都在[配置索引](/appendixes/config-index/)里，是运行期 SQL 设置，不对应配置文件键。
+
+## 1. 设置一览
+
+与查询分析和查询日志有关的设置一共 9 个：4 个控制查询分析，5 个控制日志。先用 `pg_settings` 一次读出它们的当前值：
+
+```sql
+SELECT name, setting
+FROM pg_catalog.pg_settings
+WHERE name IN (
+  'enable_profiling', 'profiling_output', 'profiling_coverage', 'profiling_renderer_settings',
+  'log_query_path', 'logging_level', 'logging_mode', 'enabled_log_types', 'disabled_log_types'
+)
+ORDER BY name;
+```
+
+```text
+            name             |  setting
+-----------------------------+------------
+ disabled_log_types          |
+ enable_profiling            |
+ enabled_log_types           |
+ log_query_path              |
+ logging_level               | INFO
+ logging_mode                | LEVEL_ONLY
+ profiling_coverage          | SELECT
+ profiling_output            |
+ profiling_renderer_settings | {}
+(9 rows)
+```
+
+| 设置 | 作用 | 作用域 | 默认值 | 取值 |
+| --- | --- | --- | --- | --- |
+| `enable_profiling` | 打开查询分析并选择输出格式 | 会话 | 空（关闭） | `query_tree`、`json`、`query_tree_optimizer`；大小写不敏感 |
+| `profiling_output` | 分析结果写入的文件路径；别名 `profile_output` | 会话 | 空（写到服务端日志） | 绝对路径；扩展名必须与格式匹配 |
+| `profiling_coverage` | 哪些语句产生分析结果 | 会话 | `SELECT` | `SELECT`、`ALL` |
+| `profiling_renderer_settings` | 渲染器参数，`MAP(VARCHAR, VARCHAR)` | 会话 | `{}` | 例如 `{'max_extra_lines': 100}` |
+| `log_query_path` | 查询日志文件路径 | 全局 | 空（不记录） | 绝对路径 |
+| `logging_level` | 服务端日志级别 | 全局 | `INFO` | `DEBUG`、`INFO`、`WARNING`、`ERROR` |
+| `logging_mode` | 服务端日志模式 | 全局 | `LEVEL_ONLY` | 本版本只接受 `LEVEL_ONLY` |
+| `enabled_log_types` | 服务端按类型过滤日志 | 全局 | 空 | 逗号分隔的类型名，不校验取值 |
+| `disabled_log_types` | 服务端按类型过滤日志 | 全局 | 空 | 逗号分隔的类型名，不校验取值 |
+
+- 前 4 个是会话级设置：改完只影响当前连接，`SET GLOBAL` 会被拒绝（`42P01`）；后 5 个是全局级设置，改完对新连接生效，规则与 [SQL 设置完整指南](/sql-language/guides/sql-settings/)里全局设置一节一致。
+- `enable_profiling` 的值是**格式名**，不是布尔值：`SET enable_profiling = 'true'` 返回 `22P02`；关闭分析用 `RESET enable_profiling`。
+- `profiling_coverage` 与 `profiling_renderer_settings` 控制分析产出的范围与渲染；`profiling_output` 只决定产出写到哪。
+
+## 2. 准备示例库与表
+
+后面的示例共用 `analytics` 库的 `public.events`。先重建 `analytics`、建表并写入 3 行，再读回核对：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount BIGINT);
+INSERT INTO public.events VALUES
+  (1, 'login', 10),
+  (2, 'logout', 20),
+  (3, 'login', 30);
+SELECT id, kind, amount FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |     10
+  2 | logout |     20
+  3 | login  |     30
+(3 rows)
+```
+
+- `DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 返回 `ok` 结果集；`USE` 在 psql 里显示为 `SET`。
+- 整页可以反复执行：开头的 `USE hyleon`、`DROP` 与 `PURGE` 把上一次的残留清掉，再按固定顺序重建。
+- 分析文件与日志文件都写到服务端 `/tmp/hyleon-example/profiling/` 下；路径按服务端文件系统解析，客户端所在机器上看不到这些文件。
+
+## 3. 打开与关闭查询分析
+
+`enable_profiling` 既是开关又选格式：读它看到空字符串表示关闭；依次设成三种格式，每次 `SHOW` 确认生效；最后 `RESET` 关掉：
+
+```sql
+SHOW enable_profiling;
+SET enable_profiling = 'query_tree';
+SHOW enable_profiling;
+SET enable_profiling = 'json';
+SHOW enable_profiling;
+SET enable_profiling = 'query_tree_optimizer';
+SHOW enable_profiling;
+RESET enable_profiling;
+SHOW enable_profiling;
+```
+
+```text
+ enable_profiling
+------------------
+
+(1 row)
+
+SET
+ enable_profiling
+------------------
+ query_tree
+(1 row)
+
+SET
+ enable_profiling
+------------------
+ json
+(1 row)
+
+SET
+   enable_profiling
+----------------------
+ query_tree_optimizer
+(1 row)
+
+RESET
+ enable_profiling
+------------------
+
+(1 row)
+```
+
+- `SHOW enable_profiling` 在关闭时返回空串而不是 `off` 或 `false`。
+- 三种格式的区别在第 5、6 节：`query_tree` 与 `query_tree_optimizer` 输出文本树，`json` 输出 JSON 文档。
+- 只设 `enable_profiling` 不设 `profiling_output` 时，分析结果写到**服务端日志**而不是发回客户端；要看结果就同时设 `profiling_output`。
+
+## 4. 把分析结果写入文件并读回
+
+把 `profiling_output` 设成 `.txt` 文件，再执行一条聚合查询：查询本身的结果照常返回，分析结果写进文件。接着用 `read_text` 把文件读回来：
+
+```sql
+SET enable_profiling = 'query_tree';
+SET profiling_output = '/tmp/hyleon-example/profiling/profile.txt';
+SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+SET
+SET
+  kind  | total
+--------+-------
+ login  |    40
+ logout |    20
+(2 rows)
+```
+
+```sql
+SELECT content FROM read_text('/tmp/hyleon-example/profiling/profile.txt');
+```
+
+```text
+                                                                                  content
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ OrderBy_4, Order By=kind ASC, rows=1, actual_rows=2, act_bytes=64 bytes, time=55.01us                                                                                     +
+ └── HashGroupBy_3, Groups=#0, Aggregates=sum(#1), rows=1, actual_rows=2, act_bytes=64 bytes, time=784.91us                                                                +
+     └── Projection_2, rows=3, actual_rows=3, act_bytes=72 bytes, time=0us                                                                                                 +
+         └── TableScan_1, path=events.lance, scan_wall=2.11ms, scan_parallelism=1, rows_scanned=3, bytes_decoded=72, rows=3, actual_rows=3, act_bytes=72 bytes, time=1.31ms+
+
+(1 row)
+```
+
+- 分析文件是文本树：每行一个算子，缩进表示父子关系；`actual_rows` 是实际输出行数，`act_bytes` 是输出字节，`time` 是该算子耗时。
+- 扫描行上还有 `scan_wall`、`scan_parallelism`、`rows_scanned` 与 `bytes_decoded`：这条查询读了 3 行、解码 72 字节。
+- `time`、`scan_wall`、`scan_parallelism` 随机器、负载与执行次数变化；同一实例前后对比有意义，不要当固定基线或跨环境比较。
+- 文件里只保留**最近一次被分析的语句**的结果：下一次执行会覆盖它。要留档时在每条查询后把文件读走或复制到别处。
+- `read_text` 返回的 `content` 是多行文本，psql 用 `+` 标记续行；列宽由内容决定，不同实例看到的列宽可能不同。
+
+## 5. JSON 输出
+
+把格式设成 `json`、输出路径换成 `.json`：分析结果变成 JSON 文档，用 `json_extract_string` 与 `json_array_length` 取字段。先设 `enable_profiling = 'json'` 再改 `profiling_output`，然后执行同一条聚合查询并抽查根节点：
+
+```sql
+SET enable_profiling = 'json';
+SET profiling_output = '/tmp/hyleon-example/profiling/profile.json';
+SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind ORDER BY kind;
+SELECT json_extract_string(content, '$.operator[0].type') AS root_type,
+       json_array_length(json_extract(content, '$.operator[0].children')) AS child_nodes
+FROM read_text('/tmp/hyleon-example/profiling/profile.json');
+```
+
+```text
+SET
+SET
+  kind  | total
+--------+-------
+ login  |    40
+ logout |    20
+(2 rows)
+
+    root_type     | child_nodes
+------------------+-------------
+ RESULT_COLLECTOR |           1
+(1 row)
+```
+
+- JSON 文档的顶层有 `io`、`operator` 与 `optimizer` 三块：`operator` 是算子树，每个节点带 `type`、`timing`、`intermediate_rows`、`intermediate_size_bytes`、`extra_info` 与 `children`。
+- `operator[0].type` 是 `RESULT_COLLECTOR`，根节点只有 1 个子节点；要看实际算子往下钻 `$.operator[0].children[0]`。
+- `io.total_bytes_read` 与 `io.total_bytes_written` 是本次执行的总读写字节；`optimizer` 里是各优化遍的耗时。
+- 从文本格式切到 `json` 时，`profiling_output` 若仍是 `.txt` 也能写（JSON 文本写进 `.txt`）；反过来从 `json` 切回文本格式、路径仍是 `.json` 会被拒绝，见第 11 节的 `42601`。
+
+## 6. 优化器视图与渲染设置
+
+`query_tree_optimizer` 输出带优化器信息的文本视图：每个算子框里多出扫描路径、下推过滤与缓存命中等诊断行，开头还有总耗时汇总。切到它之前先 `RESET profiling_output`，避免上一个 `json` 模式的 `.json` 路径与新格式冲突：
+
+```sql
+RESET profiling_output;
+SET enable_profiling = 'query_tree_optimizer';
+SET profiling_output = '/tmp/hyleon-example/profiling/profile-opt.txt';
+SET profiling_renderer_settings = {'max_extra_lines': 100};
+SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind ORDER BY kind;
+SELECT content LIKE '%Summary%' AS has_summary, content LIKE '%Table Scan%' AS has_table_scan
+FROM read_text('/tmp/hyleon-example/profiling/profile-opt.txt');
+```
+
+```text
+RESET
+SET
+SET
+SET
+  kind  | total
+--------+-------
+ login  |    40
+ logout |    20
+(2 rows)
+
+ has_summary | has_table_scan
+-------------+----------------
+ t           | t
+(1 row)
+```
+
+- 输出里有 `Summary` 汇总与 `Table Scan` 框：每个框列出该算子的参数与耗时。
+- 该视图包含随实例变化的路径与数量（缓存项数、字节数等），正文不逐行照录，只抽查关键字。
+- `profiling_renderer_settings` 接受 `MAP` 字面量，`SHOW` 会回显；本实例里 `max_extra_lines` 键被接受但不改变上面这份输出，渲染器不认识的键会被忽略。
+
+## 7. 覆盖范围：SELECT 与 ALL
+
+`profiling_coverage` 决定哪些语句产生分析结果。默认值是 `SELECT`：只有真正走执行计划的查询类语句（`SELECT`、`INSERT`、`UPDATE`、`DELETE`）会产出；`SHOW`、`EXPLAIN`、`SET`、`DESCRIBE` 与 `VALUES` 这类工具语句不产出。先把输出设成新文件，用 `count(*)` 这条只走元数据快速路径的查询验证第一种情况：
+
+```sql
+RESET profiling_renderer_settings;
+SET enable_profiling = 'query_tree';
+SET profiling_coverage = 'SELECT';
+SET profiling_output = '/tmp/hyleon-example/profiling/cov-select.txt';
+SELECT count(*) AS n FROM public.events;
+RESET enable_profiling;
+SELECT count(*) AS files FROM glob('/tmp/hyleon-example/profiling/cov-select.txt');
+```
+
+```text
+RESET
+SET
+SET
+SET
+ n
+---
+ 3
+(1 row)
+
+RESET
+ files
+-------
+     0
+(1 row)
+```
+
+`count(*)` 在 `SELECT` 覆盖下没有产出文件（`files` 为 0）：它没有经过常规执行路径。改成 `ALL` 后，连 `SHOW enable_profiling` 这种工具语句也会写文件：
+
+```sql
+SET enable_profiling = 'query_tree';
+SET profiling_coverage = 'ALL';
+SET profiling_output = '/tmp/hyleon-example/profiling/cov-all.txt';
+SHOW enable_profiling;
+RESET enable_profiling;
+SELECT count(*) AS files FROM glob('/tmp/hyleon-example/profiling/cov-all.txt');
+```
+
+```text
+SET
+SET
+SET
+ enable_profiling
+------------------
+ query_tree
+(1 row)
+
+RESET
+ files
+-------
+     1
+(1 row)
+```
+
+`INSERT` 这类写入语句在默认的 `SELECT` 覆盖下同样产出文件——覆盖范围只区分是否执行计划，不区分读写：
+
+```sql
+SET enable_profiling = 'query_tree';
+SET profiling_coverage = 'SELECT';
+SET profiling_output = '/tmp/hyleon-example/profiling/cov-dml.txt';
+INSERT INTO public.events VALUES (4, 'gamma', 40);
+RESET enable_profiling;
+SELECT count(*) AS files FROM glob('/tmp/hyleon-example/profiling/cov-dml.txt');
+DELETE FROM public.events WHERE id = 4;
+```
+
+```text
+SET
+SET
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+RESET
+ files
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+- 三种覆盖行为汇总：`SELECT` 覆盖下 `SELECT`、`INSERT`、`UPDATE`、`DELETE` 产出；`SHOW`、`EXPLAIN`、`SET`、`DESCRIBE`、`VALUES` 不产出；`count(*)` 这种走元数据路径的查询也不产出。
+- `ALL` 覆盖下所有语句都产出，包括工具语句；排查“某条命令到底做了什么”时用 `ALL`，只关心查询用默认的 `SELECT`。
+- 上面用 `glob` 查文件是否存在：`files = 0` 表示没有生成文件。`RESET enable_profiling` 本身在 `SELECT` 覆盖下不产出文件（它是工具语句），所以在 `ALL` 覆盖下它也会写文件；两种覆盖下 `files` 的差别就来自这些工具语句。
+
+## 8. 会话作用域与回滚
+
+查询分析设置都是会话级：只有当前连接有效，换一个连接就回到默认值。会话级设置在事务里的行为与普通的会话设置**不同**——`ROLLBACK` 不回滚。先看 `SET LOCAL` 在事务外只给警告、不生效：
+
+```sql
+USE analytics;
+RESET enable_profiling;
+SET LOCAL enable_profiling = 'query_tree';
+SHOW enable_profiling;
+```
+
+```text
+SET
+RESET
+WARNING:  01000
+SET
+ enable_profiling
+------------------
+
+(1 row)
+```
+
+再看事务里的 `SET` 与 `ROLLBACK`：`enable_profiling` 的值在回滚后仍是 `query_tree`：
+
+```sql
+BEGIN;
+SET enable_profiling = 'query_tree';
+SHOW enable_profiling;
+ROLLBACK;
+SHOW enable_profiling;
+```
+
+```text
+BEGIN
+SET
+ enable_profiling
+------------------
+ query_tree
+(1 row)
+
+ROLLBACK
+ enable_profiling
+------------------
+ query_tree
+(1 row)
+```
+
+- 事务外的 `SET LOCAL` 返回 `WARNING:  01000`，值不变；这与 `SET LOCAL` 的通用规则一致，见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+- 对比普通会话设置（例如 `timezone`）在事务里 `SET` 后 `ROLLBACK` 会回到旧值；`enable_profiling` 不会，回滚后要手动 `RESET enable_profiling`。
+- `SET GLOBAL enable_profiling = ...` 返回 `42P01`：这 4 个设置没有全局级。
+
+## 9. 查询日志 log_query_path
+
+`log_query_path` 把到达服务端的语句原文写进文件。设置一个 `.log` 文件后执行三条语句：一条成功查询、一条故意写错的查询、一条成功查询（出错的那条用 `-- ERROR:` 标注 SQLSTATE）：
+
+```sql
+RESET enable_profiling;
+SET log_query_path = '/tmp/hyleon-example/profiling/query.log';
+SELECT 1 AS ok_query;
+SELECT * FROM public.no_such_table; -- ERROR: 42P01
+SELECT 2 AS after_error;
+```
+
+```text
+RESET
+SET
+ ok_query
+----------
+        1
+(1 row)
+
+ERROR:  42P01
+ after_error
+-------------
+           2
+(1 row)
+```
+
+把路径设成空串停止记录：
+
+```sql
+SET log_query_path = '';
+```
+
+```text
+SET
+```
+
+再读日志文件：每条成功语句记录了**两遍**，出错的那条只记录一次，注释被去掉，多行语句按原样保留，最后那行 `SET log_query_path = ''` 也在内：
+
+```sql
+SELECT content FROM read_text('/tmp/hyleon-example/profiling/query.log');
+```
+
+```text
+              content
+------------------------------------
+ SELECT 1 AS ok_query              +
+ SELECT 1 AS ok_query              +
+ SELECT * FROM public.no_such_table+
+ SELECT 2 AS after_error           +
+ SELECT 2 AS after_error           +
+ SET log_query_path = ''           +
+ SET log_query_path = ''           +
+
+(1 row)
+```
+
+日志已经停止：再执行一条查询，它不会进入文件；最后一行确认新语句没有出现在日志里：
+
+```sql
+SELECT 3 AS not_logged;
+SELECT content NOT LIKE '%not_logged%' AS absent FROM read_text('/tmp/hyleon-example/profiling/query.log');
+```
+
+```text
+ not_logged
+------------
+          3
+(1 row)
+
+ absent
+--------
+ t
+(1 row)
+```
+
+- 日志按语句原文记录，不含 psql 的 `\set` 等客户端元命令；`--` 注释被剥掉。
+- 同一语句记录两遍、失败语句只记一遍：按内容核对执行历史时要去重，按行数统计会把成功语句算两次。
+- 日志只记录**设置它的那个连接**里执行的语句。用 `SET GLOBAL log_query_path` 后，新连接里 `SHOW log_query_path` 能看到该值，但新连接执行的语句不会写进这个文件；这一点与普通的全局设置不同。
+- 路径写相对路径时按服务端进程的当前目录解析；目录不存在返回 `58P01`（设置时立刻报），路径指向的目录必须事先存在且服务端可写。
+- 停止记录用 `SET log_query_path = ''` 或 `RESET log_query_path`；这两条语句本身在生效前仍会被记录一次。
+
+## 10. 日志级别与日志类型
+
+剩下 4 个设置控制服务端日志的输出级别与类型过滤，都是全局级。读默认值，再把 `logging_level` 调到 `DEBUG` 看它变化，然后改回 `INFO`：
+
+```sql
+RESET log_query_path;
+SHOW logging_level;
+SET GLOBAL logging_level = 'DEBUG';
+SHOW logging_level;
+SET GLOBAL logging_level = 'INFO';
+SHOW logging_level;
+SHOW logging_mode;
+SHOW enabled_log_types;
+SHOW disabled_log_types;
+```
+
+```text
+RESET
+ logging_level
+---------------
+ INFO
+(1 row)
+
+SET
+ logging_level
+---------------
+ DEBUG
+(1 row)
+
+SET
+ logging_level
+---------------
+ INFO
+(1 row)
+
+ logging_mode
+--------------
+ LEVEL_ONLY
+(1 row)
+
+ enabled_log_types
+-------------------
+
+(1 row)
+
+ disabled_log_types
+--------------------
+
+(1 row)
+```
+
+- `logging_level` 接受 `DEBUG`、`INFO`、`WARNING`、`ERROR`，大小写不敏感；其他值返回 `0A000`。
+- `logging_mode` 在本版本只接受 `LEVEL_ONLY`，其他值返回 `0A000`。
+- `enabled_log_types` 与 `disabled_log_types` 接受逗号分隔的字符串，不校验类型名；它们影响服务端日志文件的内容，不会从客户端查询结果里直接看到。
+- 这 4 个设置的输出落到服务端日志，与 `profiling_output` 留空时的分析输出去处相同；客户端侧只看得到它们的当前值。
+
+## 11. 错误分支与 SQLSTATE
+
+每种写错的设置返回的 SQLSTATE 不同，按错误码分支比按错误文本稳：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET enable_profiling = 'bogus';
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+SET profiling_coverage = 'bogus';
+```
+
+```text
+ERROR:  0A000
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SET GLOBAL enable_profiling = 'json';
+```
+
+```text
+ERROR:  42P01
+```
+
+`enable_profiling` 选文本格式而 `profiling_output` 还是上一个格式的 `.json` 路径时，`SET profiling_output` 报 `42601`；先 `RESET profiling_output` 再设路径：
+
+```sql
+\set VERBOSITY sqlstate
+SET enable_profiling = 'query_tree';
+SET profiling_output = '/tmp/hyleon-example/profiling/err.json'; -- ERROR: 42601
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+`profiling_output` 指向不存在的目录时，`SET` 本身不报错，下一条被分析的查询会报 `58P01` 且不返回结果行；目录要先建好：
+
+```sql
+\set VERBOSITY sqlstate
+SET profiling_output = '/tmp/hyleon-example/profiling/no-such-dir/profile.txt';
+SELECT 1 AS one; -- ERROR: 58P01
+```
+
+```text
+SET
+ERROR:  58P01
+```
+
+`log_query_path` 指向不存在的目录则在 `SET` 时就报 `58P01`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58P01
+SET log_query_path = '/tmp/hyleon-example/profiling/no-such-dir/query.log';
+```
+
+```text
+ERROR:  58P01
+```
+
+`profiling_renderer_settings` 必须写 `MAP` 字面量，写字符串返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET profiling_renderer_settings = 'not-a-map';
+```
+
+```text
+ERROR:  22P02
+```
+
+| 写法 | SQLSTATE | 触发条件 |
+| --- | --- | --- |
+| `SET enable_profiling = 'bogus'` | `22P02` | 格式名不是三种取值之一；`'true'`、`'off'`、空串同样拒绝 |
+| `SET profiling_coverage = 'bogus'` | `0A000` | 覆盖值不是 `SELECT` 或 `ALL` |
+| `SET GLOBAL enable_profiling = ...` | `42P01` | 给会话级设置加 `GLOBAL` |
+| 文本格式 + `.json` 输出路径 | `42601` | 扩展名与格式不匹配 |
+| `profiling_output` 目录不存在 | `58P01` | `SET` 成功，下一条查询写入时失败 |
+| `log_query_path` 目录不存在 | `58P01` | `SET` 时就失败 |
+| `profiling_renderer_settings = 'not-a-map'` | `22P02` | 不是 `MAP` 字面量 |
+
+## 12. 核对与清理
+
+复位所有分析设置，删掉示例表与示例库：
+
+```sql
+\set VERBOSITY sqlstate
+RESET enable_profiling;
+RESET profiling_output;
+RESET profiling_coverage;
+RESET profiling_renderer_settings;
+RESET log_query_path;
+USE hyleon;
+DROP TABLE IF EXISTS analytics.public.events;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+RESET
+RESET
+RESET
+RESET
+RESET
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `RESET profiling_coverage` 把覆盖恢复成默认 `SELECT`，`RESET profiling_output` 清空路径；`RESET enable_profiling` 关闭分析。
+- 清理后 `analytics` 回到未创建的状态；`/tmp/hyleon-example/profiling/` 下的文件可用 `rm -rf` 清掉，示例文件都在这一个目录里。
+- 若改了全局设置（`logging_level` 等），用 `SET GLOBAL ...` 改回原值；本页示例把 `logging_level` 改回 `INFO`、`log_query_path` 清空。
+
+## 13. 选择：EXPLAIN、查询分析与查询日志
+
+| 问题 | 用哪个 | 看什么 |
+| --- | --- | --- |
+| 这条查询打算怎么执行、谓词是否下推 | `EXPLAIN` | 计划节点与过滤、`LanceExec` 压缩、JSON 明细 |
+| 这条查询实际读了多少行、每个算子耗时 | `enable_profiling` | `actual_rows`、`act_bytes`、`time`、`rows_scanned` |
+| 这段时间执行了哪些语句 | `log_query_path` | 语句原文、执行顺序 |
+| 优化器做了哪些改写 | `enable_profiling = 'query_tree_optimizer'` | 算子框里的诊断行与汇总 |
+| 计划对比与实际对比 | `EXPLAIN ANALYZE` 与 `query_tree` 对照 | 估算行数与实际行数 |
+
+- `EXPLAIN ANALYZE` 把运行统计写在结果集里，随查询返回；`enable_profiling` 把统计写进文件或服务端日志，不影响结果集。
+- 两者都会真正执行语句；`EXPLAIN` 不带 `ANALYZE` 不执行。
+- 查询日志不评估执行，只记语句原文；排查并发或连接问题时与[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)里的 `pg_settings` 一起用。
+
+## 14. 限制
+
+- 分析结果只保留最近一条被分析的语句，下一次查询覆盖文件；没有内置的历史查询分析视图。
+- `profiling_output` 留空时分析输出写到服务端日志，客户端无法取回；要看内容就显式设文件路径。
+- `profiling_coverage = 'SELECT'` 下走元数据快速路径的 `count(*)` 不产出分析结果；需要它的统计就用 `ALL`。
+- `profiling_renderer_settings` 的 `max_extra_lines` 键在本实例不改变输出；不认识的键静默忽略。
+- `logging_mode` 只有 `LEVEL_ONLY`；`enabled_log_types` 与 `disabled_log_types` 的类型名不校验。
+- 会话级分析设置在事务里不回滚；调整后要手动 `RESET`。
+- 查询日志只覆盖设置它的连接；全局设置不会让其他连接写到这个文件。
+
+## 15. 检查清单
+
+- 只用临时排查时，先设 `profiling_output` 到一个可写目录，再设 `enable_profiling`。
+- 从 `json` 切回文本格式前先 `RESET profiling_output`，避免 `42601`。
+- 只要查询的分析结果时用默认 `SELECT` 覆盖；排查工具语句用 `ALL`。
+- 分析文件用完删掉；日志文件不要长期留在共享目录。
+- 事务里改了 `enable_profiling` 要手动 `RESET`。
+- 全局设置（`logging_level` 等）改完改回原值。
+- 错误处理按 SQLSTATE 分支，不按消息文本。
+
+## 16. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 开了查询分析为什么没有输出 | 没设 `profiling_output` 时写到服务端日志；也确认 `profiling_coverage` 与语句类型 |
+| 为什么分析文件只有最后一条查询 | 文件被下一条被分析的语句覆盖；要保留就每次读走 |
+| 为什么 `SHOW`、`EXPLAIN` 没有分析结果 | 默认 `SELECT` 覆盖率不分析工具语句；用 `ALL` |
+| 为什么 `SELECT count(*)` 没有文件 | 它走元数据快速路径，不经过常规计划；加过滤或改用 `ALL` |
+| `SET enable_profiling = 'true'` 为什么报错 | 它只接受三种格式名，不接受布尔值 |
+| 能不能把分析结果发到客户端 | 不能直接发；写到文件后用 `read_text` 读回 |
+| 查询日志为什么每条记录两次 | 实测每条成功语句记录两遍，失败语句一遍；按内容去重 |
+| 为什么其他连接的语句没进日志 | 日志只记录设置它的那个连接 |
+| `log_query_path` 目录不存在怎么办 | 先建目录；否则 `58P01` |
+| `profiling_output` 目录不存在为什么 `SET` 没报错 | 报错发生在下一条被分析的查询，返回 `58P01` |
+
+## 相关
+
+- [用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)
+- [查询调优](/sql-language/query-tuning/)
+- [SQL 设置完整指南](/sql-language/guides/sql-settings/)
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)
+- [临时目录与内存上限完整指南](/sql-language/guides/temp-directory-and-memory/)
+- [服务端配置与启动校验指南](/sql-language/guides/server-configuration/)
+- [直接查询文件完整指南](/sql-language/guides/query-files-directly/)
+- [表函数](/sql-language/functions-and-operators/table-functions/)
+- [配置索引](/appendixes/config-index/)
+- [错误码](/appendixes/errors/)
+- [SQL 语言指南](/sql-language/guides/)

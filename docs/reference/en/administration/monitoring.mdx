@@ -1,0 +1,687 @@
+---
+title: Monitoring
+description: Measured entry points for health checks, object state, space, statistics, query plans and fragment cache metrics, plus alerts, dashboards and capacity planning.
+sidebar:
+  order: 5
+---
+
+## Scope
+
+This page lists observable runtime signals: how to tell whether the service is available, where to inspect objects and space, how to read statistics, query plans and fragment cache metrics, and how alerts, dashboards and capacity planning fit in. It starts with a quick-reference table of collection entry points, then gives executable measured examples and outputs per topic, and closes with limits, SQLSTATEs and related pages. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; outputs with environment-dependent values such as `disk_bytes`, `size_bytes`, `snapshot_id` or `bytes_removed` are annotated in the text.
+
+- Statement-level output and error codes: [error codes](/en/appendixes/errors/).
+- Troubleshooting steps: [troubleshooting runbook](/en/administration/troubleshooting-runbook/).
+- Space accounting and maintenance actions: [maintenance](/en/administration/maintenance/).
+- Full system catalog fields: [system catalogs](/en/internals/system-catalogs/).
+
+## Runtime signals
+
+- The lightest availability check is opening a PostgreSQL connection and running `SELECT 1`; success means the process listens and auth and catalog work.
+- Managed deployments use container probes calling hyleon-probe ready checks, with startup and readiness probes; failures remove the instance from service endpoints.
+- On connection refusal check probes and container logs first, then credentials and network policies.
+- Logs go to container standard output and are collected by the deployment; when troubleshooting take only relevant fragments and never paste credentials, full connection strings or production data into issues.
+- Treat error messages and SQLSTATEs separately: SQLSTATE is the stable contract while message text may change between versions; aggregate error rates by SQLSTATE.
+
+## Collection entry points
+
+| What to inspect | How | Note |
+| --- | --- | --- |
+| Connection and auth | `SELECT 1`, `SELECT current_database(), current_schema()` | Single row and column; the fastest way to spot connection or auth problems |
+| Catalog list | `SHOW DATABASES`, `pg_catalog.pg_database` | `SHOW` adds a `location` column; `pg_database` filters and sorts by name |
+| Schemas and tables | `SHOW SCHEMAS FROM`, `SHOW TABLES FROM` | Lists `live` objects only by default |
+| Object state | `state` in `pg_catalog.pg_relations` | `pg_class` lists only the current catalog's `live` objects; `SHOW` lists only `live` |
+| Indexes | `SHOW INDEXES FROM`, `pg_catalog.pg_indexes`, `pg_catalog.hyleon_index` | `hyleon_index` gives covered and uncovered fragments |
+| Table fragment snapshot | `pg_catalog.hyleon_table`, `pg_catalog.pg_class.fragments_json` | Covers the current version's base manifest only |
+| Create-table statement | `SHOW CREATE TABLE <name>` | Original definition, no data |
+| Space accounting | `pg_relation_size`, `pg_total_relation_size`, `pg_reclaimable_bytes`, `pg_database_size` | Computed at query time; changes with writes and reclamation |
+| Statistics summary | `ANALYZE TABLE`, then `reltuples`, `fragments`, `disk_bytes` in `pg_class` | No column statistics; `pg_stats` stays empty |
+| Fragment cache metrics | `pg_catalog.hyleon_fragment_cache_metrics()` | In-process metrics; reset on instance restart |
+| Query plan | `EXPLAIN`, `EXPLAIN (FORMAT JSON)` | Plain `EXPLAIN` does not execute the statement |
+| Maintenance result | `Operation`, `Target`, `MetricsJSON` from maintenance statements | See [maintenance](/en/administration/maintenance/) |
+
+`SHOW` lists `live` objects by default; the `state` column of `pg_relations` also lists `dropped` objects, while `pg_class` does not list dropped rows; for post-drop behavior of `SHOW INDEXES` with and without `INCLUDE DROPPED` see [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/). `pg_catalog.hyleon_index` exposes `dataset_version`, `covered_fragments` and `uncovered_fragments`; `rows_indexed` and `size_bytes` come from the metadata snapshot synchronized with the current version, and under partial coverage `rows_indexed` counts only active rows of covered fragments.
+
+## Health check measured
+
+Availability checks do the lightest possible connection and query; `SELECT 1` verifies the server executes queries, `current_database()` and `current_schema()` confirm the session is in the expected database and schema, and `SHOW DATABASES` and `pg_database` list the mounted catalogs and their state. Run in order:
+
+```sql
+SELECT 1 AS connected;
+SELECT current_database(), current_schema();
+SHOW DATABASES;
+SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+ connected
+-----------
+         1
+(1 row)
+
+ current_database() | current_schema()
+--------------------+------------------
+ hyleon              | public
+(1 row)
+
+   name   | state |          location
+----------+-------+----------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system   | live  |
+(3 rows)
+
+ datname  | state
+----------+-------
+ hyleon    | live
+ hyleon_ro | live
+ system   | live
+(3 rows)
+```
+
+- `connected` of 1 means connection, auth and query execution are all fine; the `current_database()` and `current_schema()` column names are the function names with parentheses, not aliases. Application pools often connect to the wrong catalog or schema; check these two columns first.
+- `SHOW DATABASES` adds a `location` column, useful for seeing which catalogs and locations the deployment mounts; `pg_database` has only `datname` and `state`, useful for filtering and sorting by name. The output order above is deployment order and not a fixed contract; use `WHERE` or `ORDER BY` when checking by name.
+- `system` has an empty `location`: it is the system catalog and does not point at a data directory. Read-only catalogs such as `hyleon_ro` also report `live`; write access depends on the connection target or `ownership` in `[catalog]`.
+- Probes should run only `SELECT 1` and session queries, never heavy queries; collect object and space statistics on demand.
+
+## Prepare example objects
+
+The measured examples below share the `analytics` database, the `analytics.public.events` table and the `events_idx` index. Run this block first when the example objects do not exist; re-running it produces the same data:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+ANALYZE TABLE public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      40412 | lance-version:000000000004
+(1 row)
+```
+
+- `CREATE DATABASE` returns an `ok` result set (a real result, not a placeholder); `USE` prints `SET`.
+- The `MetricsJSON` of `CREATE INDEX` details this index build: `dataset_version_before/after`, `segments_before/after`, `rows_indexed` and `size_bytes` change with the run and the data; `Target` is the dataset's actual location.
+- `ANALYZE TABLE` writes a single summary row and collects no column statistics; `snapshot_id` and `disk_bytes` follow the current version. For full syntax and options see [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/) and [CREATE INDEX](/en/sql-language/ddl/create-index/).
+
+## Object state measured
+
+Count the objects in `analytics` by state and type, and list the table and its index; the objects come from the preparation section above:
+
+```sql
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+SELECT object_type, count(*) AS objects FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' GROUP BY object_type ORDER BY object_type;
+SHOW TABLES FROM analytics.public;
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+ state | objects
+-------+---------
+ live  |       3
+(1 row)
+
+ object_type | objects
+-------------+---------
+ database    |       1
+ schema      |       1
+ table       |       1
+(3 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            2 |       1335 | {}
+(1 row)
+```
+
+- The 3 `live` objects are one row each for `database`, `schema` and `table`; `index` is not a `pg_relations` row and is read from `SHOW INDEXES` or `pg_indexes`. Any `dropped` state means a tombstone awaits `RESTORE` or `PURGE`, and `PURGE` removes the row; `SHOW TABLES` lists only `live` tables, and `pg_class` lists only the current catalog's `live` objects; `dropped` rows live in `pg_relations` only.
+- Counting by type confirms each catalog has only the expected objects; views in `system` and `pg_catalog` are recorded separately, and `SHOW TABLES FROM system.pg_catalog` lists only system views.
+- `SHOW TABLES` shows the table's actual storage location in `location` (the example directory here); writes and state transitions on a read-only catalog return `25006`.
+
+## Space statistics measured
+
+Four functions cover space in one query: `pg_relation_size` is the bytes referenced by the current version, `pg_total_relation_size` includes old versions, indexes and deletion files, `pg_reclaimable_bytes` is what the next `VACUUM` can reclaim, and `pg_database_size` totals all tables in the database. Pass table names as qualified-name text:
+
+```sql
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes,
+       pg_database_size('analytics') AS db_bytes;
+```
+
+```text
+ live_bytes | total_bytes | reclaimable_bytes | db_bytes
+------------+-------------+-------------------+----------
+       1670 |       40412 |               769 |    40412
+(1 row)
+```
+
+- Byte counts in the output change with writes, deletes and reclamation; the example only shows the columns and order of magnitude, so do not compare absolute values across environments.
+- Space functions are computed at query time; when a statement is cancelled by the client it returns `57014` and no partial result; the server has no statement-timeout runtime parameter.
+- Pass table names to space functions as qualified-name text (such as `'analytics.public.events'`); a three-part name with `::regclass` returns NULL.
+- For complete space accounting and before/after maintenance comparisons see [maintenance](/en/administration/maintenance/) and [storage and lifecycle](/en/administration/storage-and-lifecycle/).
+
+## Statistics summary measured
+
+`ANALYZE TABLE` writes one summary row for the current data version; `reltuples`, `fragments` and `disk_bytes` in `pg_class` come from that summary and the current version. `pg_stats` is a compatibility view and currently collects no column statistics:
+
+```sql
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT count(*) FROM pg_catalog.pg_stats;
+```
+
+```text
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         2 |         1 |       1670
+(1 row)
+
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- `reltuples` comes from the most recent `ANALYZE TABLE` summary; `fragments` and `disk_bytes` are computed from the current version and do not depend on the summary.
+- `INSERT` lands in memory segments and writes no new version, so the summary stays valid; once the dataset moves to a new version (`DELETE`, or `OPTIMIZE` compacting, flushing and advancing the version, or `CREATE INDEX`), the old summary no longer matches the current data and `reltuples` becomes NULL until `ANALYZE TABLE` runs again.
+- `fragments_json` caches only the current version's base manifest fragments and does not include unflushed memory segments; confirm whether memory segments need flushing before checking the fragment list.
+- Servers accessing the same dataset share the WAL in the dataset's object storage; each server's memory segment is local until flushed; account for that difference when comparing row counts, space or fragments across servers.
+
+## Stale statistics measured
+
+`DELETE` moves the dataset to a new version, so the old summary no longer matches: `reltuples` becomes NULL while `fragments` and `disk_bytes` are still computed from the current version; running `ANALYZE TABLE` again restores the summary. The example continues from the previous section and deletes the row with `id = 2`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+DELETE FROM public.events WHERE id = 2;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+ANALYZE TABLE public.events;
+SELECT reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         2 |         1 |       1670
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+           |         1 |       1670
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         1 |              1 |      41978 | lance-version:000000000005
+(1 row)
+
+ reltuples | fragments | disk_bytes
+-----------+-----------+------------
+         1 |         1 |       1670
+(1 row)
+```
+
+- The first query reads the summary written by the previous section's `ANALYZE TABLE` (`reltuples` is 2); the `Count` row of `DELETE 1` is the count result set for the rows deleted.
+- After `DELETE`, `reltuples` is empty: the summary is stale. `fragments` and `disk_bytes` come from the current version and do not go empty with the summary.
+- A repeated `ANALYZE TABLE` writes a new summary: `row_count` becomes 1 and `snapshot_id` advances to the new version; `pg_class.reltuples` is back to 1. The `disk_bytes` and `snapshot_id` in the summary vary with instance, data and run count; check them against the current instance.
+- Append-only `INSERT` writes no new version and the summary stays valid; `OPTIMIZE` compaction and `CREATE INDEX` also write new versions and require re-analysis.
+- After the summary goes stale, row estimates made from it drift from reality; monitoring sees estimated rows disagree with actual results. Re-run `ANALYZE TABLE` after maintenance or large writes.
+
+## Index coverage measured
+
+Index coverage comes from `pg_catalog.hyleon_index`: `dataset_version` is the version the index belongs to, `covered_fragments` are the fragment ids the index covers, and `uncovered_fragments` are the fragments in the current table snapshot that are not covered; `rows_indexed` and `size_bytes` come from the metadata snapshot synced with the current version. The example continues from the previous section; the index still exists:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT index_name, index_type, dataset_version, covered_fragments, uncovered_fragments, rows_indexed, size_bytes
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+```
+
+```text
+SET
+ index_name | index_type | dataset_version | covered_fragments | uncovered_fragments | rows_indexed | size_bytes
+------------+------------+-----------------+-------------------+---------------------+--------------+------------
+ events_idx | BTREE      |               5 | {0}               | {}                  |            1 |       1335
+(1 row)
+```
+
+- `covered_fragments` of `{0}` means the single current fragment is covered; an empty `uncovered_fragments` means nothing is missing.
+- `dataset_version` of 5 is the latest dataset version after the previous section's `DELETE` and `ANALYZE TABLE`; `rows_indexed` of 1 matches the row count after the delete.
+- Under partial coverage `rows_indexed` counts only active rows of covered fragments and is not the whole table row count; growing `uncovered_fragments` means writes produced new fragments, and you need `CREATE INDEX events_idx WITH (mode = 'append')` to append coverage or rebuild the index.
+- `size_bytes` is the order of magnitude of the index segment files and changes with version and data; alert on trends rather than converting it from row counts.
+
+## Boundary values of space functions
+
+Space functions take table names as qualified-name text and also accept `::regclass`; a three-part name with `::regclass` cannot be resolved and returns NULL, while `pg_database_size` returns 0 for a misspelled database name instead of raising an error. The example runs on the previous section's data:
+
+```sql
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS by_text,
+       pg_relation_size('analytics.public.events'::regclass) AS by_regclass,
+       pg_database_size('analytics') AS db_bytes,
+       pg_database_size('nope') AS missing_db;
+```
+
+```text
+SET
+ by_text | by_regclass | db_bytes | missing_db
+---------+-------------+----------+------------
+    1670 |             |    41978 |          0
+(1 row)
+```
+
+- `by_text` has a value while `by_regclass` is empty: a three-part qualified name with `::regclass` is not resolved across catalogs; pass the table name as text or use the two-part `'public.events'::regclass`.
+- `missing_db` is 0: `pg_database_size` returns 0 for an unknown database name without an error; judging only by 0 can mistake a wrong database name for an empty database, so check the name first.
+- For a missing table, `pg_relation_size` and `pg_total_relation_size` also return NULL and `pg_reclaimable_bytes` returns 0; treating NULL as a real value in monitoring queries causes false alerts.
+- Space functions run both in autocommit and in explicit transactions; a statement cancelled by the client returns `57014` with no partial result.
+
+## EXPLAIN JSON measured
+
+With `EXPLAIN (FORMAT JSON)`, `explain_value` is JSON text that psql expands across lines, with `+` as the continuation marker; `explain_key` is still `physical_plan`. For an equality filter on `id`, the JSON plan node carries the path, filter and estimated cardinality:
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT JSON) SELECT id FROM public.events WHERE id = 1;
+```
+
+```text
+SET
+  explain_key  |                             explain_value
+---------------+------------------------------------------------------------------------
+ physical_plan | [                                                                     +
+               |     {                                                                 +
+               |         "name": "__LANCE_TABLE_SCAN",                                 +
+               |         "children": [],                                               +
+               |         "extra_info": {                                               +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |             "Lance Explain Verbose": "false",                         +
+               |             "Lance Pushed Filter Parts": "1",                         +
+               |             "Lance Pushdown Verdicts": "comparison:pushable",         +
+               |             "Lance Dataset Cache Hit": "false",                       +
+               |             "Lance Sampling Pushdown": "false",                       +
+               |             "Lance Limit Offset Pushdown": "false",                   +
+               |             "Lance Limit": "none",                                    +
+               |             "Lance Offset": "0",                                      +
+               |             "Lance Filter IR Bytes (Bind)": "35",                     +
+               |             "Lance MemWAL": "true",                                   +
+               |             "Projections": "id",                                      +
+               |             "Filters": "(id = 1)",                                    +
+               |             "Estimated Cardinality": "1"                              +
+               |         }                                                             +
+               |     }                                                                 +
+               | ]
+(1 row)
+```
+
+- The JSON `extra_info` carries the dataset path, `Filters`, `Projections` and `Estimated Cardinality`; the fields vary with the plan node type, so read a plan by shape, filter placement and estimated rows.
+- `FORMAT` accepts only `TEXT`, `JSON` and `YAML`: `XML` returns `22P02`, an unknown `EXPLAIN` option returns `0A000`, and a bare `EXPLAIN` returns `42601`.
+- `EXPLAIN (ANALYZE, FORMAT JSON)` actually executes the statement and changes `explain_key` to `analyzed_plan`; never add `ANALYZE` to write statements.
+- Plans change with statistics and data volume; see [reading EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/) for how to read plans and what operators mean.
+
+## Error branches for monitoring queries
+
+The table below collects the error conditions this page can hit; every `-- ERROR:` comment is a SQLSTATE measured on this instance, and `\set VERBOSITY sqlstate` makes the output show only the SQLSTATE. The example continues from the previous section's data:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+ANALYZE TABLE public.events;
+ROLLBACK;
+-- ERROR: 42601
+EXPLAIN;
+-- ERROR: 0A000
+EXPLAIN (BADOPT) SELECT 1;
+-- ERROR: 22P02
+EXPLAIN (FORMAT XML) SELECT 1;
+-- ERROR: 42804
+SELECT pg_relation_size('public.events', 'main') AS with_fork;
+-- ERROR: 42883
+SELECT * FROM pg_catalog.hyleon_fragment_cache_metrics(1);
+-- ERROR: 42P01
+ANALYZE TABLE analytics.public.nope;
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.t1 (id BIGINT);
+USE analytics;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+ERROR:  42601
+ERROR:  0A000
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42883
+ERROR:  42P01
+SET
+ERROR:  25006
+SET
+```
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `0A000` | `ANALYZE TABLE` inside an explicit transaction; `EXPLAIN` with an unknown option | Run maintenance statements under autocommit; table and schema DDL can follow the transaction; use only options the `FORMAT` list supports |
+| `42601` | `EXPLAIN` with no statement | Write a complete `EXPLAIN <SQL>` |
+| `22P02` | Unsupported `EXPLAIN (FORMAT XML)` and similar formats | Use `TEXT`, `JSON` or `YAML` |
+| `42804` | A second argument (such as a fork name) passed to a space function | Pass only the table name; the two-argument form is not supported |
+| `42883` | `hyleon_fragment_cache_metrics` called with an argument | It is a zero-argument function; call it directly |
+| `42P01` | `ANALYZE TABLE` targets a non-existent table | Check the qualified name and `search_path`; `SHOW TABLES` lists `live` tables only |
+| `25006` | Writing objects in a read-only catalog | Switch to a writable catalog; retrying is pointless |
+
+- Error message text changes between versions; the page fixes SQLSTATEs and triggers only. For the complete classification see [error codes](/en/appendixes/errors/).
+- Read-only lookups such as `pg_relation_size` return NULL for a missing table and `pg_database_size` returns 0 for a missing database without raising a SQLSTATE; see [boundary values of space functions](#boundary-values-of-space-functions).
+- `57014` only comes from a client cancel (Ctrl-C in psql or a driver cancel request); the server has no statement-timeout runtime parameter.
+
+## Object lifecycle state measured
+
+After `DROP`, an object is in the `dropped` state that `pg_relations` reports by `state`, while `SHOW TABLES` lists only `live` objects; `PURGE` removes the `dropped` row, leaving only `live`. The example uses a scratch table `public.events_scratch` so it does not disturb `analytics.public.events` and `events_idx` from the previous section:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+CREATE TABLE public.events_scratch (id BIGINT, label VARCHAR);
+DROP TABLE public.events_scratch;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+SHOW TABLES FROM public;
+SHOW TABLES FROM public INCLUDE DROPPED;
+PURGE TABLE public.events_scratch;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+```
+
+```text
+SET
+ state | objects
+-------+---------
+ live  |       3
+(1 row)
+
+CREATE TABLE
+DROP TABLE
+  state  | objects
+---------+---------
+ dropped |       1
+ live    |       3
+(2 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+      name      |  state  |                     location
+----------------+---------+---------------------------------------------------
+ events         | live    | /tmp/hyleon-example/analytics/events.lance
+ events_scratch | dropped | /tmp/hyleon-example/analytics/events_scratch.lance
+(2 rows)
+
+ ok
+----
+(0 rows)
+
+ state | objects
+-------+---------
+ live  |       3
+(1 row)
+```
+
+- Before the drop `live` is 3: one row each for `database`, `schema` and `table`.
+- `CREATE TABLE` and `DROP TABLE` return only command tags; in `pg_relations` `events_scratch` becomes `dropped` and `live` stays 3 (`dropped` is counted separately). `SHOW TABLES` lists only `live` objects, so it returns just the `events` row here; `INCLUDE DROPPED` adds `events_scratch` with a `state` column marking it `dropped` and its original location.
+- `PURGE TABLE` returns the server-defined `ok` result set (`ok`, `----`, `(0 rows)`); the `dropped` row disappears and `live` is back to 3 (`database`, `schema` and `events`).
+- A `dropped` row waits for `RESTORE` or `PURGE`; a `dropped` row in monitoring means an object needs attention, and the row disappears after `PURGE`. For the full lifecycle see [storage and lifecycle](/en/administration/storage-and-lifecycle/) and [schema lifecycle and object ownership](/en/sql-language/guides/schema-lifecycle/).
+
+## Query plan measured
+
+Plain `EXPLAIN` does not execute the statement and returns two columns, `explain_key` and `explain_value`: `explain_key` is `physical_plan` and `explain_value` is the plan text. For an equality filter on `id`, the filter appears on the scan node, meaning it was pushed down to the read stage:
+
+```sql
+EXPLAIN SELECT id, label FROM public.events WHERE id = 1;
+```
+
+```text
+  explain_key  |                         explain_value
+---------------+---------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(id = 1), rows=1+
+               |
+(1 row)
+```
+
+- `EXPLAIN` returns the physical plan only, with no separate logical-plan row; the plan text ends with a newline and psql's `+` is a continuation marker.
+- `EXPLAIN ANALYZE` actually executes the statement and changes `explain_key` to `analyzed_plan`, adding actual rows, decoded bytes and timings per node; those timings vary between runs, so never write them into fixed assertions.
+- A filter on the scan node means it was pushed down; on an upper node it was not. Plans change with statistics and data volume; see [reading EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/) for how to read plans.
+
+## Fragment cache metrics measured
+
+`pg_catalog.hyleon_fragment_cache_metrics()` returns six in-process fragment cache metrics for the current instance. `metric` and `kind` are fixed while `value` and `details` change at runtime; list just the metric names and kinds first:
+
+```sql
+SELECT metric, kind FROM pg_catalog.hyleon_fragment_cache_metrics() ORDER BY metric;
+```
+
+```text
+             metric              |   kind
+---------------------------------+-----------
+ fragments_cache_hit             | counter
+ fragments_cache_refresh         | counter
+ fragments_cache_refresh_seconds | histogram
+ fragments_json_bytes            | gauge
+ fragments_version_mismatch      | counter
+ optimize_fragments_selected     | counter
+(6 rows)
+```
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `metric` | VARCHAR | Metric name |
+| `kind` | VARCHAR | `counter`, `histogram` or `gauge` |
+| `value` | DOUBLE | For counter the cumulative count; for histogram cumulative seconds; for gauge the most recent byte count |
+| `details` | VARCHAR | JSON text; `{}` for counter; `{"count":N,"max":M}` for histogram; `{"last":L,"max":M}` for gauge |
+
+| Metric | Kind | Meaning |
+| --- | --- | --- |
+| `fragments_cache_hit` | counter | `fragments_json` reads served from the cache |
+| `fragments_cache_refresh` | counter | Rebuilds of the cache from the manifest |
+| `fragments_cache_refresh_seconds` | histogram | Rebuild time; `value` is cumulative seconds and `details` records `count` and `max` |
+| `fragments_json_bytes` | gauge | Bytes of the most recently generated `fragments_json`; `value` is `last` and `details` records both `last` and `max` |
+| `fragments_version_mismatch` | counter | Times the cached version disagreed with the current manifest version |
+| `optimize_fragments_selected` | counter | Total fragments selected by an `OPTIMIZE` `FRAGMENTS` clause |
+
+- Metrics are not persisted: they reset on instance restart and are not aggregated across instances; confirm you are sampling the same instance and time window before comparing.
+- Read the hit ratio from `fragments_cache_hit` over `fragments_cache_refresh`; rising `fragments_version_mismatch` means version writes are invalidating the cache, so judge it against write and maintenance windows.
+- Reading `fragments_json` triggers a cache rebuild: afterwards `fragments_cache_refresh` and `fragments_version_mismatch` each increase by 1, `fragments_json_bytes` becomes the JSON byte count, and the histogram `count` in `fragments_cache_refresh_seconds` increases by 1.
+- Logs record cache behavior by level: DEBUG for cache hits, INFO for version mismatches and completed rebuilds, WARNING for concurrent write-back conflicts or a table that vanished during write-back. Logs carry only troubleshooting data such as table id, version, fragment count, JSON bytes and rebuild time.
+
+## Maintenance metrics
+
+Maintenance statements return three columns, `Operation`, `Target` and `MetricsJSON`; the `CREATE INDEX` modes return `Mode`, `Target` and `MetricsJSON`. `MetricsJSON` holds the counts for this operation:
+
+| Operation | Counts |
+| --- | --- |
+| `OPTIMIZE` | `fragments_removed`, `fragments_added`, `files_removed`, `files_added` under `fragment_compaction` |
+| `VACUUM` | `bytes_removed`, `old_versions` and `mem_wal_*` cleanup counts |
+| `CREATE INDEX` | `index_name`, `mode`, `created`, `dataset_version_before/after`, `segments_before/after`, `rows_indexed`, `size_bytes`; per-mode extra fields in [CREATE INDEX](/en/sql-language/ddl/create-index/) |
+
+Byte counts differ slightly each run; alert on trends and on whether they are zero, never on fixed values. For measured output and the maintenance order see [maintenance](/en/administration/maintenance/).
+
+## Alert design
+
+| Dimension | Suggestion |
+| --- | --- |
+| Metric | Error rate, latency percentiles, connection count, queue, space and reclaimed bytes |
+| Threshold | Based on historical percentiles, not guessed fixed values |
+| Severity | Page-level, team-level and notice-level, by impact |
+| Inhibition | One alert per root cause to avoid alert storms |
+| Recovery | Explicit recovery conditions, with a notification too |
+| Context | Alerts carry SQLSTATE, object and instance identity |
+
+An alert must answer "who, where, what, next step", otherwise it is just noise.
+
+| Severity | Trigger | Response |
+| --- | --- | --- |
+| Page-level | Instance unavailable, broad write failures | Respond immediately; roll back if needed |
+| Team-level | Error rate or latency clearly elevated | Handle during working hours |
+| Notice-level | Capacity near limit, one maintenance failure | Schedule and track |
+
+| Alert | Metric | First step |
+| --- | --- | --- |
+| Connection exhaustion | Connection count near limit, 53300 count | Check pool configuration and waits |
+| Rising write error rate | Write SQLSTATE distribution | Check constraints, permissions and space |
+| Rising query latency | P95/P99 latency | Check plans and statistics |
+| Maintenance failure | Maintenance statement error code | Check transaction context and cancellation (57014) |
+| Abnormal space growth | Capacity and reclaimed bytes | Check write volume, retention and temp directory |
+| Metadata backend anomaly | Metadata connection and latency | Check database backend and network |
+| Probe failure | Readiness/startup probe | Check container logs and configuration |
+
+| Symptom | Likely cause | Next step |
+| --- | --- | --- |
+| Auth failure 28P01 / 28000 | Wrong password or account | Check `[auth]` and the client |
+| Table does not exist 42P01 | Wrong name or state | Check `pg_relations` and `search_path` |
+| Read-only rejection 25006 | Connected to a read-only catalog | Switch to a writable catalog or remove the read-only registration |
+| Statement cancelled 57014 | Long scan or large statistics cancelled or timed out by the client | Narrow the scope, add an index; check client cancel or timeout settings |
+| Concurrency conflict 40001 | Row versions changed by concurrent DDL | Retry the transaction |
+| Storage IO failure 58030 | Object storage unreachable or insufficient permissions | Check network, endpoint, credentials |
+
+Handling steps:
+
+1. Record time, SQLSTATE, triggering statement and target object first.
+2. Separate transient from state errors: 40001 and 57014 (once idempotence is confirmed) are retryable, while 25006, 42P01 and 58030 require fixing state or configuration first.
+3. Retry transient errors with backoff and a cap; confirm the statement is idempotent before retrying.
+4. When space or maintenance metrics look wrong, check recent maintenance records and re-run `OPTIMIZE` and `VACUUM` in order.
+5. Update dashboards and records when done; track recurring alerts as issues rather than handling them ad hoc each time.
+
+A usable alert contains at least: title, instance and time, metric value and threshold, SQLSTATE or object name, impact and handling link, and an on-call escalation path. Alert example values are format references only; calibrate thresholds to the actual environment and do not copy numbers.
+
+False positives and rule upkeep:
+
+- Review alerts periodically: thresholds that never fire should be tightened or removed; frequently false rules should have their conditions fixed, not silenced.
+- Thresholds change with data volume, version and deployment shape; re-evaluate after an upgrade and review alert rules alongside capacity planning.
+
+## Dashboards
+
+| Layer | Metric | Purpose |
+| --- | --- | --- |
+| Availability | Probes, connection success rate | Is the instance usable |
+| Performance | Latency percentiles, cancel count (57014) and client timeouts | Is experience degrading |
+| Capacity | Connections, memory, temp space, storage | Is it near limits |
+| Data health | Space growth, reclaimed bytes, maintenance results | Is the data plane healthy |
+| Errors | Error rate aggregated by SQLSTATE | Which class of problem it is |
+
+- Metrics answer "is there a problem", logs answer "which request has a problem"; log entries are structured by SQLSTATE and statement class, metrics aggregate along the same dimensions, so the two can drill into each other.
+- When a metric spikes, look at logs for the matching time window first, never the full log; log retention must cover one complete incident review.
+- The dashboard's first screen shows availability and error rate, the second latency and capacity, the third data health; every chart labels its data source, definition and time range.
+- Put handling links next to each chart: runbook, maintenance page, upgrade page; dashboards follow the deployment shape, and read-only replicas and shared metadata stores have different focus points.
+
+## Capacity drills
+
+- Drill quarterly: inject latency, errors and connection exhaustion and confirm alerts fire, locate the cause and recover.
+- Verify alert content includes instance, time, SQLSTATE and handling link; verify the on-call person finds the troubleshooting entry within five minutes.
+- Update thresholds and the runbook after each drill and record the outcome; do not drill during production peaks or with production credentials.
+- Capacity alert thresholds follow planning: after scaling up or down, adjust connection, memory and space thresholds together; check the alert list during planning reviews.
+
+## Monitoring principles
+
+- Metrics answer whether there is a problem and logs answer where; the two must drill into each other.
+- Alerts must be actionable: an alert without a handling link is noise.
+- Calibrate thresholds from historical percentiles and update them with capacity and version; alerting without rule upkeep accumulates noise.
+- Drills verify the alert path, not just that the metrics exist; a monitoring panel is a troubleshooting entry, not decoration.
+
+## Limits
+
+- The server has no statement-level timeout runtime parameter; interrupt a long statement from the client (Ctrl-C in psql or a driver cancel request), which returns `57014` and keeps the connection usable.
+- `pg_stats` is a compatibility view that collects no column statistics and is always empty; row estimates come only from the `ANALYZE TABLE` summary.
+- `fragments_json` does not include unflushed memory segments; confirm whether memory segments need flushing before checking the fragment list.
+- Fragment cache metrics are in-process counters that reset on instance restart and are not aggregated across instances.
+- Space functions and byte counts in `pg_class` are computed at query time and change with writes, deletes and `VACUUM`; absolute values are not comparable across environments.
+- `pg_relations` lists only database, schema and table objects; read indexes from `SHOW INDEXES`, `pg_indexes` or `hyleon_index`.
+- `25006` comes only from writes and state transitions on a read-only catalog; maintenance statements and database-level DDL in an explicit transaction return `0A000`.
+
+## Page relationships
+
+- Runtime troubleshooting order: [troubleshooting runbook](/en/administration/troubleshooting-runbook/).
+- Error classes and handling: [error handling](/en/clients/error-handling/).
+- Post-upgrade checks: [upgrades](/en/administration/upgrades/).
+- Object state and system catalog queries: [system catalogs](/en/internals/system-catalogs/).
+- Maintenance actions and results: [maintenance](/en/administration/maintenance/).
+- Tutorial path: [monitoring and capacity](/en/tutorial/monitoring/).
+
+## Monitoring commands
+
+| Purpose | Command or method | Focus |
+| --- | --- | --- |
+| Connection availability | `SELECT 1 AS connected;` | Single row and column, auth and default catalog |
+| Catalog state | `SHOW DATABASES;`, `SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;` | Live and read-only replicas, location |
+| Object state | `SELECT state, count(*) AS objects FROM pg_catalog.pg_relations GROUP BY state ORDER BY state;` | Whether any `dropped` objects exist |
+| Space accounting | `pg_relation_size`, `pg_total_relation_size`, `pg_reclaimable_bytes`, `pg_database_size` | Current version, old versions, reclaimable bytes |
+| Statistics summary | `ANALYZE TABLE`, then `reltuples`/`fragments`/`disk_bytes` from `pg_class` | Whether it matches the current version |
+| Fragment details | Query `pg_class.fragments_json` | Whether it matches the current version; excludes unflushed memory segments |
+| Fragment cache metrics | `SELECT metric, kind, value, details FROM pg_catalog.hyleon_fragment_cache_metrics() ORDER BY metric;` | Hits, rebuild time, JSON size, version mismatches, selected fragments |
+| Index state | `SHOW INDEXES FROM <table>;`, `SELECT index_name, dataset_version, uncovered_fragments FROM pg_catalog.hyleon_index WHERE ...;` | Index type, covered and uncovered fragments, rows and size |
+| Query plan | `EXPLAIN`, `EXPLAIN (FORMAT JSON)` | Whether an index and pushdown are used |
+| Maintenance result | `Operation`/`Target`/`MetricsJSON` from maintenance statements | Reclaimed bytes and failure SQLSTATE |
+| Session state | `SELECT current_database(), current_schema();`, `SHOW timezone;` | Consistent with application expectations |
+| Error distribution | Aggregate logs by SQLSTATE | Whether errors cluster in auth, read-only, storage or transactions |
+
+Record changes to metric definitions (space calculation, log fields or alert thresholds) in a change ticket and update dashboard notes and drill cases together; mark periods with missing metrics explicitly as data gaps instead of hiding them with zeros.
+
+## Monitoring implementation conventions
+
+- Probes and connection checks verify availability only; sample business data separately so probes never run heavy queries.
+- Alerts and dashboards share one metric definition; propagate threshold changes to alert rules and drill records.
+- Align the clocks of log and metric collection so cross-system troubleshooting correlates on the same time window.
+- Alert separately when the collection component itself fails, so monitoring silence is not mistaken for a healthy system.
+- Metric retention covers capacity planning and one complete incident review; historical data must not be missing for long stretches.
+- Never emit debugging metrics that expose sensitive data in production; credentials and connection strings never enter logs.
+
+## Related
+
+- [Troubleshooting runbook](/en/administration/troubleshooting-runbook/)
+- [Maintenance](/en/administration/maintenance/)
+- [Backup and restore](/en/administration/backup-and-restore/)
+- [Error codes](/en/appendixes/errors/)
+- [Troubleshooting common errors](/en/administration/troubleshooting-errors/)
+- [Monitoring and capacity](/en/tutorial/monitoring/)

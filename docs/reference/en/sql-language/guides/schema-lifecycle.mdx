@@ -1,0 +1,1122 @@
+---
+title: Schema lifecycle and object ownership guide
+description: "Creating a schema, resolving names with qualified names and search_path, which objects belong to a schema, what deleting the whole subtree leaves behind, restoring and purging it, moving objects between schemas, and object-type boundaries, all with measured output and error branches."
+sidebar:
+  order: 37
+---
+
+## Scope
+
+This guide walks through the full lifecycle of a schema: creating it, which tables, views, sequences and indexes belong to it, how names resolve, what state the whole subtree is left in after `DROP SCHEMA`, what `RESTORE` and `PURGE` each do, how objects move between schemas, and the measured error branches for all of these.
+
+Concepts, qualified-name rules and dependencies are in the [Schemas and object organisation guide](/en/sql-language/guides/schemas-and-objects/); creating and restoring databases is in the [Database guide](/en/sql-language/guides/databases/); the general semantics of `DROP`/`RESTORE`/`PURGE` and space reclamation are in [Storage and lifecycle](/en/administration/storage-and-lifecycle/); statement syntax is on [CREATE SCHEMA](/en/sql-language/ddl/create-schema/), [DROP SCHEMA](/en/sql-language/ddl/drop-schema/) and [ALTER SCHEMA](/en/sql-language/ddl/alter-schema/).
+
+Examples run in the `analytics` database. Every block starts by dropping and recreating `analytics` and then creates the objects it needs, so any block can be re-run on its own. Output is captured with `psql -X -P pager=off` and trailing spaces are stripped; error SQLSTATEs are captured with `\set VERBOSITY sqlstate`. Example objects use the names `app`, `app2` and `public`.
+
+## 1. Prepare the example database
+
+The whole page shares the `analytics` database. Drop and recreate it, switch into it, and look at the schema it ships with:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SELECT nspname, state, nscatalog
+FROM pg_catalog.pg_namespace
+WHERE nscatalog = 'analytics'
+ORDER BY nspname;
+```
+
+```text
+SET
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ nspname | state | nscatalog
+---------+-------+-----------
+ public  | live  | analytics
+(1 row)
+```
+
+- A new database ships with one `public` schema whose state is `live`; `nscatalog` says which database it belongs to.
+- `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` all return the server-defined `ok` result set, recorded as measured.
+- `USE analytics` switches the session default catalog to `analytics`, shown as `SET` in psql.
+
+## 2. Creating a schema and resolving names
+
+`CREATE SCHEMA <name>` creates a schema and returns a command tag. The new schema appears in `pg_namespace` immediately and `public` is unaffected:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+SELECT nspname, state
+FROM pg_catalog.pg_namespace
+WHERE nscatalog = 'analytics'
+ORDER BY nspname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+ nspname | state
+---------+-------
+ app     | live
+ public  | live
+(2 rows)
+```
+
+- A successful `CREATE SCHEMA` returns only the `CREATE SCHEMA` command tag; confirm the schema through the rows in `pg_namespace`.
+- A schema name is unique inside its catalog; `app` and `public` sit side by side, with no nesting or parent-child relation.
+
+Unqualified object names resolve through the session `search_path`. It defaults to `public` of the current database, so objects under `app` need a qualified name, or the session has to switch `search_path` over:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+SELECT * FROM app.items ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- A qualified name such as `app.items` is independent of `search_path`; `analytics.app.items` and `app.items` name the same table.
+- Without a qualifier, objects land in the schema the current `search_path` points at, which is `analytics.public` by default.
+
+After switching `search_path` to `app`, the same unqualified name points at objects in `app`; reset it before moving on:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+SET search_path = 'analytics.app';
+SHOW search_path;
+SELECT id, label FROM items ORDER BY id;
+SELECT current_schema() AS active_schema;
+RESET search_path;
+SHOW search_path;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+SET
+  search_path
+---------------
+ analytics.app
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ active_schema
+---------------
+ app
+(1 row)
+
+RESET
+ search_path
+-------------
+
+(1 row)
+```
+
+- `search_path` has the form `<catalog>.<schema>`; `current_schema()` returns the schema it points at.
+- After `RESET search_path`, `SHOW search_path` shows an empty value and unqualified names fall back to `public` of the current database; check it against the current database rather than assuming a value.
+- An explicit `SET search_path` affects only the current session and ends with the connection; write qualified names to pin the target across sessions.
+
+## 3. Objects inside a schema and their ownership
+
+A schema can hold tables, views, indexes and sequences, but they enter the catalog differently: tables and schemas each have their own `pg_relations` rows, views and sequences are recorded in other views, and indexes are derived from tables.
+
+Create a table, a sequence and a view, then look at which system view each one appears in:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+CREATE SEQUENCE app.seq START 100;
+CREATE OR REPLACE VIEW app.item_ids AS SELECT id FROM app.items;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'app'
+ORDER BY object_type, object_name;
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE schemaname = 'app';
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'app';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE SEQUENCE
+CREATE VIEW
+ object_type | object_name | state
+-------------+-------------+-------
+ schema      | app         | live
+ table       | items       | live
+(2 rows)
+
+ sequencename | last_value
+--------------+------------
+ seq          |
+(1 row)
+
+ viewname
+----------
+ item_ids
+(1 row)
+```
+
+- `pg_relations` lists only the three object kinds (catalog, schema and table); views live in `pg_views`, sequences in `pg_sequences`, and tables also appear in `pg_tables` and `hyleon_table`.
+- `pg_sequences.last_value` is empty (not numeric 0) until the sequence has drawn a value; draw one with `nextval` before using it in arithmetic.
+- A view stores no data; querying `app.item_ids` runs the query inside it, and that query fails once `items` is dropped.
+
+Indexes are derived from tables. To see how an index is created inside a schema and which layer its name belongs to, look at `SHOW INDEXES` and `hyleon_index`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+CREATE INDEX items_idx ON app.items USING BTREE (label);
+SHOW INDEXES FROM app.items;
+SELECT schema_name, table_name, index_name, index_type, columns
+FROM pg_catalog.hyleon_index
+WHERE catalog_name = 'analytics'
+ORDER BY index_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                    Target                    |                                                                                                               MetricsJSON
+--------+----------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/app/items.lance | {"mode":"create","index_name":"items_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ items_idx  | BTREE      | label   |            2 |       1462 | {}
+(1 row)
+
+ schema_name | table_name | index_name | index_type | columns
+-------------+------------+------------+------------+---------
+ app         | items      | items_idx  | BTREE      | label
+(1 row)
+```
+
+- `CREATE INDEX` returns one `create` row; the version numbers, byte counts and fragment counts in `MetricsJSON` vary by instance, data and execution count, so the text only refers to field meanings.
+- `SHOW INDEXES FROM app.items` lists only the indexes on that table; `hyleon_index` filtered by `schema_name` and `table_name` also shows the schema the index belongs to.
+- An index name is unique across the whole catalog, not per schema: creating an index with a name already used in another schema returns `42P07`, so pick a different name.
+
+## 4. Deleting a schema: the whole subtree becomes dropped
+
+`DROP SCHEMA app` is a logical delete: the schema and the tables below it are marked `dropped` together, and data is retained. Compare the object states before and after with `pg_relations`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'app'
+ORDER BY object_type, object_name;
+DROP SCHEMA app;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'app'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ object_type | object_name | state
+-------------+-------------+-------
+ schema      | app         | live
+ table       | items       | live
+(2 rows)
+
+DROP SCHEMA
+ object_type | object_name |  state
+-------------+-------------+---------
+ schema      | app         | dropped
+ table       | items       | dropped
+(2 rows)
+```
+
+- `DROP SCHEMA` does not require deleting objects one by one: the schema and its whole subtree become `dropped`; writing `CASCADE` instead returns `0A000` (see section 8).
+- After the delete both rows are still in `pg_relations`, only their `state` is `dropped`; the data is still there and can be brought back with `RESTORE`.
+
+Accessing deleted objects by name then fails, with a different error class for each object:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+DROP SCHEMA app;
+-- ERROR: 42P01
+SELECT * FROM app.items;
+-- ERROR: 3F000
+CREATE TABLE app.new_one (id BIGINT);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP SCHEMA
+ERROR:  42P01
+ERROR:  3F000
+```
+
+- Querying a deleted table returns `42P01` (object does not exist); creating a new table in a deleted schema returns `3F000` (schema does not exist).
+- Creating a same-named table in a deleted schema also returns `3F000`: the schema is no longer `live`; `RESTORE SCHEMA` or `PURGE` it before creating.
+
+`SHOW TABLES FROM <schema>` lists only live tables; add `INCLUDE DROPPED` to see dropped objects:
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+DROP SCHEMA app;
+SHOW TABLES FROM app;
+SHOW TABLES FROM app INCLUDE DROPPED;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP SCHEMA
+ name | state | location
+------+-------+----------
+(0 rows)
+
+ name  |  state  |                   location
+-------+---------+----------------------------------------------
+ items | dropped | /tmp/hyleon-example/analytics/app/items.lance
+(1 row)
+```
+
+- `SHOW TABLES` returns live tables only; `INCLUDE DROPPED` also lists tables whose tombstone remains, with their `location`.
+- `state` is the object lifecycle state: `live` is readable and writable, `dropped` needs `RESTORE` before it can be accessed again.
+
+When the schema still has a live view, `DROP SCHEMA` succeeds: the schema and its tables become `dropped`, the view goes away with the subtree, and `pg_views` no longer lists it; there is no need to drop the view first:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+CREATE OR REPLACE VIEW app.item_ids AS SELECT id FROM app.items;
+DROP SCHEMA app;
+SELECT nspname, state FROM pg_catalog.pg_namespace WHERE nscatalog = 'analytics' ORDER BY nspname;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'app' ORDER BY viewname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE VIEW
+DROP SCHEMA
+ nspname | state
+---------+-------
+ public  | live
+(1 row)
+
+ viewname
+----------
+(0 rows)
+```
+
+- With a live view under the schema, `DROP SCHEMA` succeeds directly: the schema and table become `dropped` and the view row disappears from `pg_views`; `RESTORE SCHEMA` does not bring the view back — recreate it with `CREATE VIEW`.
+- Running `DROP VIEW` on that view name after `DROP SCHEMA` treats it as a missing object and reports `42P01`.
+- Tables do not need to be deleted one by one; `DROP SCHEMA` takes the whole subtree, including sequences and views.
+
+## 5. Restoring a schema and renaming on restore
+
+`RESTORE SCHEMA app` brings the whole schema subtree back from `dropped` to `live`, with the table data readable as before:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+INSERT INTO app.items VALUES (1, 'alpha'), (2, 'beta');
+DROP SCHEMA app;
+RESTORE SCHEMA app;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'app'
+ORDER BY object_type, object_name;
+SELECT count(*) AS items_after_restore FROM app.items;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ schema      | app         | live
+ table       | items       | live
+(2 rows)
+
+ items_after_restore
+---------------------
+                   2
+(1 row)
+```
+
+- `RESTORE SCHEMA` returns the `ok` result set; after the restore the schema and table are `live` again and no data was lost.
+- A restore brings back the schema subtree only; data that was already `PURGE`d does not come back.
+
+Calling `RESTORE` on a schema that is already `live` is rejected; `AS` restores a dropped schema under another name:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT, label VARCHAR);
+-- ERROR: 42P06
+RESTORE SCHEMA app;
+DROP SCHEMA app;
+RESTORE SCHEMA app AS app2;
+SELECT nspname, state
+FROM pg_catalog.pg_namespace
+WHERE nscatalog = 'analytics'
+ORDER BY nspname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ERROR:  42P06
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ nspname | state
+---------+-------
+ app2    | live
+ public  | live
+(2 rows)
+```
+
+- `RESTORE SCHEMA` is valid only for a `dropped` schema; calling it on a live schema returns `42P06`.
+- `RESTORE SCHEMA app AS app2` restores the whole subtree under the new name `app2`; the old name `app` is released and can be created again.
+
+## 6. Purging a schema
+
+`PURGE SCHEMA` is the only physical cleanup: after it runs, neither records nor data remain and the old name can be reused immediately. It applies only to a schema that is already `dropped`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app2;
+CREATE TABLE app2.items (id BIGINT, label VARCHAR);
+INSERT INTO app2.items VALUES (1, 'alpha');
+DROP SCHEMA app2;
+PURGE SCHEMA app2;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'app2'
+ORDER BY object_type, object_name;
+-- ERROR: 42P01
+SELECT * FROM app2.items;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+(0 rows)
+
+ERROR:  42P01
+```
+
+- A schema must be dropped before it can be purged; once purged, `pg_relations` has no rows for it and access by name returns `42P01`.
+- A purge removes records and data with no inverse operation; when data must be kept, use `DROP` without `PURGE`.
+
+Purging a schema that is still live is rejected; confirm the order:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app3;
+-- ERROR: 42P01
+PURGE SCHEMA app3;
+DROP SCHEMA app3;
+PURGE SCHEMA app3;
+SELECT nspname FROM pg_catalog.pg_namespace WHERE nscatalog = 'analytics' ORDER BY nspname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+ERROR:  42P01
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ nspname
+---------
+ public
+(1 row)
+```
+
+- Purging a live schema directly returns `42P01`; follow `DROP SCHEMA` then `PURGE SCHEMA` and it succeeds.
+- `PURGE SCHEMA` removes the schema row from both `pg_namespace` and `pg_relations`; afterwards `DROP SCHEMA IF EXISTS` returns a command tag and `PURGE SCHEMA IF EXISTS` returns the `ok` result set.
+
+## 7. Moving objects to another schema
+
+Objects can move between schemas. `ALTER TABLE ... SET SCHEMA` changes the ownership recorded in the metadata store without copying data; the original `location` stays the same:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA archive;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'created'), (2, 'processed');
+ALTER TABLE public.events SET SCHEMA archive;
+SELECT schema_name, table_name, location
+FROM pg_catalog.hyleon_table
+WHERE catalog_name = 'analytics'
+ORDER BY schema_name, table_name;
+SELECT * FROM archive.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ ok
+----
+(0 rows)
+
+ schema_name | table_name |                 location
+-------------+------------+-------------------------------------------
+ archive     | events     | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ id |   label
+----+-----------
+  1 | created
+  2 | processed
+(2 rows)
+```
+
+- After `ALTER TABLE ... SET SCHEMA archive`, `hyleon_table.schema_name` becomes `archive` while `location` is the path from creation time; no data moved.
+- Querying `public.events` in the old schema then returns `42P01`; access it through the new qualified name `archive.events`.
+- When the target schema does not exist, or already has a table of the same name, `ALTER TABLE ... SET SCHEMA` returns `42P01`.
+
+A view cannot move with a table; `ALTER VIEW` supports renaming but not cross-schema moves, so recreate it:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA archive;
+CREATE TABLE archive.events (id BIGINT, label VARCHAR);
+INSERT INTO archive.events VALUES (1, 'created'), (2, 'processed');
+CREATE OR REPLACE VIEW archive.event_ids AS SELECT id FROM archive.events;
+ALTER VIEW archive.event_ids RENAME TO event_ids_new;
+SELECT viewname FROM pg_views WHERE schemaname = 'archive' ORDER BY viewname;
+DROP VIEW archive.event_ids_new;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE VIEW
+ALTER VIEW
+   viewname
+---------------
+ event_ids_new
+(1 row)
+
+DROP VIEW
+```
+
+- `ALTER VIEW ... RENAME TO` changes the view name, and `pg_views.viewname` follows; the view stays in its original schema.
+- To change schema ownership, recreate the view in the target schema and drop the old one; `DROP SCHEMA` takes the view with the subtree, so there is no need to drop it first.
+
+## 8. Limits and error branches
+
+The boundaries and errors for schema statements are collected here, each with the SQLSTATE measured:
+
+| Scenario | Statement | SQLSTATE | Meaning and handling |
+| --- | --- | --- | --- |
+| Creating a same-named live schema | `CREATE SCHEMA app;` twice | `42P06` | Already exists; use `IF NOT EXISTS` or `DROP`/`PURGE` first |
+| Same-named schema after a delete | `DROP SCHEMA app;` then `CREATE SCHEMA app;` | `42P07` | A tombstone holds the name; `PURGE SCHEMA` first to release it |
+| Dropping a nonexistent schema | `DROP SCHEMA nosuch;` | `3F000` | Use `IF EXISTS` or check `pg_namespace` first |
+| Dropping an already `dropped` schema again | `DROP SCHEMA app;` (`dropped` state) | `3F000` | Treated as missing; `RESTORE SCHEMA` or `PURGE SCHEMA` first |
+| Creating a table in a missing or deleted schema | `CREATE TABLE app.new_one (...);` | `3F000` | Create the schema or `RESTORE SCHEMA` first |
+| `DROP SCHEMA` with `CASCADE` | `DROP SCHEMA app CASCADE;` | `0A000` | Not supported; `DROP SCHEMA` takes the whole subtree anyway |
+| Renaming a schema | `ALTER SCHEMA app RENAME TO app2;` | `0A000` | Not implemented; create a new schema, move objects, drop the old one |
+| Dropping several schemas at once | `DROP SCHEMA a, b;` | `0A000` | One schema at a time; run them in batches |
+| Purging a live schema directly | `PURGE SCHEMA app;` | `42P01` | `DROP SCHEMA` then `PURGE SCHEMA` |
+| Dropping a schema with a live view | `DROP SCHEMA app;` (with a view) | success | The view goes with the subtree and leaves `pg_views`; `RESTORE SCHEMA` does not bring views back |
+| Restoring an already live schema | `RESTORE SCHEMA app;` | `42P06` | Only valid for a `dropped` schema |
+| Querying a table in a deleted schema | `SELECT * FROM app.items;` | `42P01` | `RESTORE SCHEMA` first, then query |
+| Dropping a view under a deleted schema | `DROP VIEW app.item_ids;` | `42P01` | The view already went with `DROP SCHEMA`; no need to drop it |
+
+- `DROP SCHEMA` accepts neither an object name list nor `CASCADE`; to delete a subtree write `DROP SCHEMA <schema>`.
+- While a tombstone exists, creating a same-named object is blocked; clean up with `PURGE SCHEMA`, which only acts on `dropped` objects.
+- Schema rename is not implemented and returns `0A000`; create a new schema, move objects and drop the old one.
+- A same-named live schema reports `42P06` while a same-named tombstone reports `42P07`; `DROP SCHEMA` on an already dropped schema reports `3F000`.
+
+Four branches get their own measured run: creating a duplicate live schema, restoring a live schema, a tombstone holding the name, and dropping an already dropped schema (several statements captured in one `\set VERBOSITY sqlstate` run, in execution order):
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+-- ERROR: 42P06
+CREATE SCHEMA app;
+-- ERROR: 42P06
+RESTORE SCHEMA app;
+DROP SCHEMA app;
+-- ERROR: 42P07
+CREATE SCHEMA app;
+-- ERROR: 3F000
+DROP SCHEMA app;
+PURGE SCHEMA app;
+CREATE SCHEMA app;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+ERROR:  42P06
+ERROR:  42P06
+DROP SCHEMA
+ERROR:  42P07
+ERROR:  3F000
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+```
+
+- `CREATE SCHEMA app` against a live `app` returns `42P06`, hitting the duplicate-schema branch of the message `Schema with name ... already exists`; `RESTORE SCHEMA` against a live schema returns the same `42P06`.
+- After `DROP SCHEMA app` the name still sits in a tombstone and a same-named `CREATE SCHEMA` returns `42P07`; once `PURGE SCHEMA app` releases the name, a same-named `CREATE SCHEMA` is back to the command tag `CREATE SCHEMA`.
+- `DROP SCHEMA` on an already `dropped` schema returns `3F000` (treated as missing), not `42P01` or `42P07`.
+
+The syntax and unimplemented branches are captured in one more run: `CASCADE`, rename and dropping several schemas at once return `0A000`; `DROP` and `PURGE` on a missing schema return `3F000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+DROP SCHEMA app CASCADE;
+-- ERROR: 0A000
+ALTER SCHEMA app RENAME TO app_new;
+-- ERROR: 3F000
+DROP SCHEMA app_nosuch;
+-- ERROR: 3F000
+PURGE SCHEMA app_nosuch;
+-- ERROR: 0A000
+DROP SCHEMA a, b;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  3F000
+ERROR:  3F000
+ERROR:  0A000
+```
+
+- `ALTER SCHEMA ... RENAME TO` returns `0A000`: schema rename is not implemented in this version.
+- Deleting and purging a nonexistent schema both return `3F000` (schema does not exist); `PURGE` on a missing name does not return `42P01`.
+- `DROP SCHEMA a, b` returns `0A000` for dropping several schemas at once; drop them one by one.
+- `DROP SCHEMA IF EXISTS` and `PURGE SCHEMA IF EXISTS` on a missing name return a command tag and the `ok` result set respectively, with no error.
+
+Dropping a schema that still holds a live view and sequence (both disappear with the subtree and must be recreated after a restore):
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA app;
+CREATE TABLE app.items (id BIGINT);
+CREATE VIEW app.items_v AS SELECT id FROM app.items;
+CREATE SEQUENCE app.items_seq;
+DROP SCHEMA app;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'app' ORDER BY viewname;
+SELECT sequencename FROM pg_catalog.pg_sequences WHERE schemaname = 'app' ORDER BY sequencename;
+RESTORE SCHEMA app;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'app' ORDER BY viewname;
+SELECT sequencename FROM pg_catalog.pg_sequences WHERE schemaname = 'app' ORDER BY sequencename;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE VIEW
+CREATE SEQUENCE
+DROP SCHEMA
+ viewname
+----------
+(0 rows)
+
+ sequencename
+--------------
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ viewname
+----------
+(0 rows)
+
+ sequencename
+--------------
+(0 rows)
+```
+
+- `DROP SCHEMA app` against a schema with a live view and sequence succeeds directly: schema and table become `dropped`, `pg_views` and `pg_sequences` no longer list them, and `DROP VIEW` first is not required.
+- `RESTORE SCHEMA app` brings the schema and table back to `live`, but the view and sequence do not return; recreate them with `CREATE VIEW` and `CREATE SEQUENCE`.
+- Running `DROP VIEW` on that view name after `DROP SCHEMA` treats it as missing and reports `42P01`.
+
+## 9. Checklist
+
+| Check | Passing criterion |
+| --- | --- |
+| Qualified names | Statements name `schema.object` explicitly, or set `search_path` on purpose |
+| Idempotent schema creation | Scripts use `CREATE SCHEMA IF NOT EXISTS`, or `DROP`/`PURGE` the leftover first |
+| Delete order | `DROP SCHEMA` takes the subtree (including views and sequences); recreate views and sequences after a restore |
+| Restore boundary | Use `DROP` without `PURGE` when data must survive; back up before `PURGE` |
+| Purge order | `DROP SCHEMA` then `PURGE SCHEMA`; the name is reusable after a purge |
+| Move verification | After `ALTER TABLE ... SET SCHEMA`, access by the new name; `location` is unchanged |
+| Error handling | Classify by SQLSTATE: missing, duplicate, unimplemented or conflict |
+
+## Related
+
+- [Object dependencies and drop ordering guide](/en/sql-language/guides/object-dependencies/): view-to-table references, view behavior after a base table drop, and cleanup order.
+
+- [Schemas and object organisation guide](/en/sql-language/guides/schemas-and-objects/): schema concepts, qualified-name resolution and dependencies.
+- [Database guide](/en/sql-language/guides/databases/): creating databases, locations, read-only registration and database lifecycle.
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/): `DROP`, `RESTORE`, `PURGE` and space reclamation.
+- [Temporary objects and session-only working data guide](/en/sql-language/guides/temporary-objects/): temporary tables and views that live only in the current connection.
+- [System catalogs](/en/internals/system-catalogs/): columns and meanings of `pg_namespace`, `pg_relations` and `pg_views`.
+- [Error codes](/en/appendixes/errors/): SQLSTATE classes and client handling.

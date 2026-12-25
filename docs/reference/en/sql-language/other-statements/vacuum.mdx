@@ -1,0 +1,500 @@
+---
+title: VACUUM
+description: Reclaim old version files outside a dataset's retention set.
+sidebar:
+  order: 20
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`VACUUM` removes old versions and unreferenced files outside the retention set, reclaiming dataset disk space. It only cleans versions and never merges data fragments; this is a data-maintenance statement with different semantics from a regular database `VACUUM`. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; examples run in the `analytics` database under the `public` schema.
+
+<Diagram
+src="/diagrams/vacuum.svg"
+darkSrc="/diagrams/vacuum-dark.svg"
+alt="VACUUM syntax diagram"
+/>
+
+## Syntax
+
+```text
+vacuum = "VACUUM" , [ "TABLE" ] , [ target , [ with_assignments ] ] ;
+```
+
+- `VACUUM`: cleans old versions of every `live` table in the current default database.
+- `VACUUM [TABLE] <target>`: cleans one table or dataset path; `TABLE` is optional.
+- Any form plus `WITH (key = value, ...)`: only valid after a form with a target.
+
+## Parameters
+
+| Parameter | Value | Notes | Error condition |
+| --- | --- | --- | --- |
+| `<target>` | 1–3 part table name or single-quoted dataset path | Table names resolve through `search_path`; paths point at a dataset. | Invalid target returns `42601`; missing table returns `58030`. |
+| `TABLE` | Keyword | Optional; when written, a target must follow. | `VACUUM TABLE` without a target returns `42601`. |
+| `WITH (...)` | `key = value` list | Values become JSON and go to the server; keys are not validated here. | `WITH` without a target returns `42601`; unknown keys or invalid values return `58030`. |
+| `older_than_seconds` | Integer seconds, default 0 | Only clean versions older than this. | Negative values return `58030`. |
+| `retain_n_versions` | Positive integer | Minimum number of versions to keep. | Conflicts with the retention set return `58030`. |
+| `delete_unverified` | BOOLEAN, default `false` | Also delete old files that cannot be verified. | Invalid values return `58030`. |
+| `error_if_tagged_old_versions` | BOOLEAN, default `true` | Error or skip on old tagged versions. | Invalid values return `58030`. |
+
+## Description
+
+- `VACUUM` only considers the retention set: the current version and old versions covered by the retention policy stay; other old versions and unreferenced files are removed.
+- It never merges fragments or rewrites data files. Run [OPTIMIZE](/en/sql-language/other-statements/optimize/) first when fragments need merging.
+- It returns three columns: `Operation`, `Target`, `MetricsJSON`; cleanup metrics vary by data and instance and have this structure:
+
+| `MetricsJSON` field | Meaning |
+| --- | --- |
+| `bytes_removed` | Bytes of old versions and unreferenced files removed by this run; 0 when nothing is reclaimable |
+| `old_versions` | Number of old versions removed |
+| `mem_wal_generations_removed` | Buffered-write (MemWAL) generations cleaned up with the old versions |
+| `mem_wal_bytes_removed` | MemWAL bytes cleaned up |
+| `mem_wal_wal_entries_removed` | MemWAL WAL entries cleaned up |
+
+- Tables enable buffered writes (MemWAL) by default, so `MetricsJSON` carries the three `mem_wal_*` counts; they are 0 when no WAL needs cleaning and are not omitted.
+- Plain `INSERT` writes first land in MemWAL and do not create a new data version; in that state `VACUUM` cleans WAL entries (`mem_wal_bytes_removed` and `mem_wal_wal_entries_removed` are non-zero while `bytes_removed` and `old_versions` are 0). Old versions come from statements that commit a new version, such as `UPDATE`, `DELETE` and `OPTIMIZE`.
+- Bare `VACUUM` cleans every `live` table in the current default database, one row per table, in metadata store order; with many tables the order is not guaranteed, so run `VACUUM TABLE <table>` per table when the order matters.
+- Every statement starting with `VACUUM` follows this statement; `VACUUM FULL` returns `42601` and points to `OPTIMIZE <target>`.
+- It must run under autocommit; inside an explicit transaction it returns `0A000`.
+- On a read-only catalog `VACUUM` does not raise an error: it returns an empty result set (only the `Operation`/`Target`/`MetricsJSON` header). Writes still return `25006`.
+- There is no background cleanup: without this statement old version files stay in storage.
+
+## Common scenarios
+
+Every scenario carries its own setup: it drops any same-named table, recreates and fills it, so it does not depend on objects left by earlier sections. `Target` is the dataset's real location; `bytes_removed`, `old_versions` and the `mem_wal_*` counts vary with instance, data and run count. Example values are recorded from the current output; do not compare absolute values across environments.
+
+### 1. Clean up after writing a table
+
+After creating a table and inserting two rows, the table carries one seeded data version; the first `VACUUM` reclaims its files. `Target` is the dataset path behind the table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'created'), (2, 'processed');
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Operation |                  Target                   |                                                           MetricsJSON
+-----------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":385,"old_versions":1,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+- Non-zero `bytes_removed` and `old_versions` show this run reclaimed the version seeded at table creation.
+- `PURGE TABLE IF EXISTS` follows `DROP TABLE` because drop is logical: clear the same-named remnant first to recreate the table at its original location.
+
+### 2. Run again when nothing is left to clean
+
+After the table is created, filled and vacuumed once, insert one more row and run `VACUUM` twice: `INSERT` only writes MemWAL, so the first run cleans one WAL entry (`mem_wal_wal_entries_removed` is 1) and the second has nothing left, with all metrics 0:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'created'), (2, 'processed');
+VACUUM TABLE analytics.public.events;
+INSERT INTO public.events VALUES (3, 'archived');
+VACUUM TABLE analytics.public.events;
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Operation |                  Target                   |                                                           MetricsJSON
+-----------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":386,"old_versions":1,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                  Target                   |                                                            MetricsJSON
+-----------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":0,"old_versions":0,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":1032,"mem_wal_wal_entries_removed":1}
+(1 row)
+
+ Operation |                  Target                   |                                                          MetricsJSON
+-----------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":0,"old_versions":0,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+`mem_wal_bytes_removed` depends on the size of that write and on the instance's WAL state; `bytes_removed` and `old_versions` are 0 because no old version was reclaimable.
+
+### 3. Reclaim after updates and deletes
+
+`UPDATE` and `DELETE` commit a new version; the old version stays until `VACUUM` reclaims it. `OPTIMIZE` merges fragments first, then `VACUUM` removes the replaced versions and WAL generations:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b'), (3, 'c');
+DELETE FROM public.events WHERE id = 2;
+OPTIMIZE TABLE analytics.public.events;
+VACUUM TABLE analytics.public.events;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":4349,"old_versions":5,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":34302,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ id | label
+----+-------
+  1 | a
+  3 | c
+(2 rows)
+```
+
+`DELETE` only writes a deletion marker, `OPTIMIZE` materialises it, and `VACUUM` reclaims the old version files; none of the three changes the rows `1` and `3` that remain. Fragment counts and byte totals in `MetricsJSON` vary with the data; check against the current output.
+
+### 4. Retention window
+
+`retain_n_versions` keeps at least the given number of versions and reclaims the rest. The table below is updated twice, leaving three old versions: `retain_n_versions = 2` keeps the newest two and reclaims the earlier ones, tightening to 1 reclaims one more, and the final run has nothing left:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a');
+UPDATE public.events SET label = 'b' WHERE id = 1;
+UPDATE public.events SET label = 'c' WHERE id = 1;
+VACUUM TABLE analytics.public.events WITH (retain_n_versions = 2);
+VACUUM TABLE analytics.public.events WITH (retain_n_versions = 1);
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":2217,"old_versions":3,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":34080,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ Operation |                  Target                   |                                                            MetricsJSON
+-----------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":1100,"old_versions":1,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ Operation |                  Target                   |                                                          MetricsJSON
+-----------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":0,"old_versions":0,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+`older_than_seconds` only removes versions older than that duration; `delete_unverified = true` also deletes old files that fail verification, so enable it only when no concurrent readers exist; `error_if_tagged_old_versions = false` skips old tagged versions instead of failing.
+
+### 5. Clean the whole database
+
+Without a target, `VACUUM` cleans every `live` table in the current default database, one row per table. The database below has two tables: `events` with a single write and `labels` updated once, each getting its own metrics row:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a');
+CREATE TABLE public.labels (id BIGINT, name VARCHAR);
+INSERT INTO public.labels VALUES (1, 'x');
+UPDATE public.labels SET name = 'y' WHERE id = 1;
+VACUUM;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":386,"old_versions":1,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+ vacuum    | /tmp/hyleon-example/analytics/labels.lance | {"bytes_removed":2211,"old_versions":3,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":34076,"mem_wal_wal_entries_removed":0}
+(2 rows)
+```
+
+- Results come back row by row, one per table, with `Target` being each table's dataset path; you can create just the tables without any index.
+- Add the two `bytes_removed` values to get the full database reclaim for this run; a table with nothing to clean still gets a row of all zeros.
+
+### 6. Dataset path target
+
+`<target>` may also be a single-quoted dataset path; it uses the same retention set as the table name, and the path is written as deployed:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+VACUUM TABLE '/tmp/hyleon-example/analytics/events.lance';
+```
+
+```text
+SET
+ Operation |                  Target                   |                                                          MetricsJSON
+-----------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":0,"old_versions":0,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":0,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+A path target is not resolved through `search_path`; when the table name and the path point at the same table the output shape is identical.
+
+### 7. Error scenarios (measured)
+
+Create the target table first, then run a set of statements that are expected to fail. `VACUUM FULL` is removed and returns `42601`; bare `VACUUM` with `WITH` returns `42601`; `VACUUM TABLE` without a target returns `42601`; negative seconds, invalid booleans, unknown keys and a missing table return `58030`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+```
+
+`psql` does not abort on an error by default, so the errors print in execution order:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+VACUUM FULL analytics.public.events;
+-- ERROR: 42601
+VACUUM WITH (older_than_seconds = 0);
+-- ERROR: 42601
+VACUUM TABLE;
+-- ERROR: 58030
+VACUUM TABLE analytics.public.events WITH (older_than_seconds = -1);
+-- ERROR: 58030
+VACUUM TABLE analytics.public.events WITH (delete_unverified = 'maybe');
+-- ERROR: 58030
+VACUUM TABLE analytics.public.events WITH (unknown_key = 1);
+-- ERROR: 58030
+VACUUM TABLE analytics.public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+```
+
+### 8. Transaction and read-only boundaries
+
+Create the target table first, then look at the transaction and read-only catalog boundaries separately. Inside an explicit transaction `VACUUM` returns `0A000`; only after `ROLLBACK` can it run under autocommit:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+VACUUM TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+On a read-only catalog writes return `25006`, while `VACUUM` does not fail and returns 0 rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_vacuum (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+VACUUM;
+USE analytics;
+```
+
+```text
+SET
+ Operation | Target | MetricsJSON
+-----------+--------+-------------
+(0 rows)
+
+SET
+```
+
+- On a read-only catalog `VACUUM` returns an empty result set: with no writable catalog there are no versions to clean.
+- After `0A000` the transaction is marked failed, so roll back first; statements after `ROLLBACK` can then run under autocommit.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| 42601 | Removed `VACUUM FULL`, bare `VACUUM` with `WITH`, or `VACUUM TABLE` without a target. | Use [OPTIMIZE](/en/sql-language/other-statements/optimize/); give a target first; supply a target or use bare `VACUUM`. |
+| 58030 | Unknown key, negative value, invalid boolean, or missing table/path. | Use only keys and values listed here; check table name or path. |
+| 0A000 | Executed inside an explicit transaction. | Run under autocommit. |
+| 25006 | Writes on a read-only catalog; `VACUUM` itself returns 0 rows there without an error. | Use a writable catalog. |
+| Old versions remain | Only `OPTIMIZE` ran. | Run `VACUUM` as well. |
+| Many data fragments remain | Only `VACUUM` ran. | Run `OPTIMIZE` as well. |
+| First `VACUUM` on a new table returns all zeros | No versions outside the retention set yet. | Expected; write or `UPDATE` first, then clean. |
+| `bytes_removed` is 0 when only `INSERT` ran | Writes stay in MemWAL and create no old data version. | Look at the `mem_wal_*` counts; run `UPDATE`, `DELETE` or `OPTIMIZE` first to create old versions. |
+
+## Related
+
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/)
+- [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/)
+- [PURGE](/en/sql-language/ddl/purge/)
+- [Space and reclamation operations](/en/tutorial/admin-space-and-maintenance/)

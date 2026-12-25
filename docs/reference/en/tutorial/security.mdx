@@ -1,0 +1,517 @@
+---
+title: Security and read-only access
+description: "Quick start: understand authentication, access boundaries, read-only sharing and isolation, and verify credentials and launch baselines."
+sidebar:
+  order: 35
+---
+
+## Scope
+
+After [Configuration and settings](/en/tutorial/configuration/), practise security and read-only access: threat model, authentication, transport and network, access boundaries, isolation options, read-only sharing, function library boundaries, credential management and security drills. See [Security](/en/administration/security/) for full details, read-only measurements and commands and [Configuration reference](/en/administration/configuration/) for deployment keys. Outputs on this page are captured with `psql -X -P pager=off` and stripped of trailing whitespace; examples use the `analytics` database under `/tmp/hyleon-example`, while authentication, transport and network are checked against the actual deployment.
+
+## 1. Threat model
+
+| Boundary | Side A | Side B | Main risk |
+| --- | --- | --- | --- |
+| Client to server | Applications and users | Ingress and authentication | Weak auth, cleartext transport, credential leaks |
+| Server to metadata store records | Metadata backend | Metadata database | Leaked database credentials or excessive privileges |
+| Server to data storage | Data reads | Locations and filesystem | Unauthorised paths, cross-tenant access |
+| Server to external services | AI and multimodal calls | External endpoints | Data egress, credential leaks |
+| Function libraries | SQL calls | Loaded libraries | Untrusted sources, missing signatures |
+| Read-only replicas | Reporting accounts | Read-only catalogs | Mistaken for writable, wrong connection strings |
+
+Confirm each boundary in configuration and deployment: who enters, with what credentials, what they see and what records remain on failures.
+
+## 2. Authentication
+
+Authentication is configured in `[auth]`; the server uses one deployment-configured account:
+
+| Method | Notes | Recommendation |
+| --- | --- | --- |
+| `trust` | No password verification | Isolated local regression only |
+| `password` | Cleartext password verification | Trusted networks with ingress encryption only |
+| `md5` | MD5 password verification | Compatible with older clients |
+| `scram-sha-256` | Salted challenge response | Recommended |
+
+- Authentication failures: wrong password returns `28P01` and missing account returns `28000`.
+- Access boundaries follow catalog read-only versus writable; per-user SQL authorisation is not provided.
+- `trust` and unencrypted connections belong only on loopback or isolated networks.
+- Production auth methods, accounts and passwords come from managed deployment configuration, never documentation or logs.
+
+### Confirm session and account
+
+After connecting to an instance, first confirm the session identity and key settings: the current catalog, login account, server version and basic settings. Outputs are captured with `psql -X -P pager=off`:
+
+```sql
+SELECT current_database() AS db, current_user AS usr;
+SHOW server_version;
+SHOW TimeZone;
+SHOW client_encoding;
+SHOW standard_conforming_strings;
+```
+
+```text
+  db   |  usr
+-------+-------
+ hyleon | hyleon
+(1 row)
+
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ TimeZone
+----------
+ UTC
+(1 row)
+
+ client_encoding
+-----------------
+ UTF8
+(1 row)
+
+ standard_conforming_strings
+-----------------------------
+ on
+(1 row)
+```
+
+- `current_user` is the single deployment-configured account; it does not distinguish users, and a session has only one login identity.
+- `server_version`, `TimeZone`, `client_encoding` and `standard_conforming_strings` are the basic settings to check when troubleshooting compatibility and client behaviour; compare with the deployment baseline.
+- This only confirms the session itself; authentication method, password and transport encryption are decided by deployment configuration and are not checked through SQL.
+
+## 3. Network boundary
+
+- Server configuration has no transport encryption option; encryption terminates at deployment ingress with deployment policy.
+- Shared deployments restrict source addresses with network policies and expose only client networks.
+- Copying local regression templates into shared environments is a misconfiguration exposing credentials and unauthenticated entry.
+- External service calls use controlled endpoints and dedicated credentials to avoid data egress to unauthorised addresses.
+- Recheck reachability and authentication after network policy or ingress changes.
+
+## 4. Access boundaries
+
+Hyleon uses one deployment-configured account and separates access by catalog read-only versus writable; per-user SQL authorisation is not provided:
+
+| Desired effect | Approach | Avoid |
+| --- | --- | --- |
+| Reports only read | Read-only registered catalogs with separate reporting connection strings | Writing-capable catalogs plus "discipline" |
+| Apps write only their databases | Separate instances or writable catalogs | Sharing one writable account across apps |
+| Certain data not exposed | Network policies restricting sources and ingress | SQL-only filtering |
+| External call isolation | Separate secret directory and controlled endpoints | Keys in SQL or configuration files |
+
+Write requests to read-only catalogs return `25006`; authentication failures return `28P01` (wrong password) or `28000` (missing account).
+
+### Read-only registration and its read/write boundary
+
+First create two catalogs sharing one data location: `analytics_east` is writable and receives the data, while `analytics_ro` is registered with `READ_ONLY = true` and reads the same data. Read-only registration requires the location to exist, so create the writable catalog and write data first, then register the read-only copy:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP DATABASE IF EXISTS analytics_east;
+PURGE DATABASE IF EXISTS analytics_east;
+DROP DATABASE IF EXISTS analytics_ro;
+PURGE DATABASE IF EXISTS analytics_ro;
+CREATE DATABASE analytics_east LOCATION '/tmp/hyleon-example/analytics-east';
+USE analytics_east;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout'), (3, 'login');
+USE hyleon;
+CREATE DATABASE analytics_ro LOCATION '/tmp/hyleon-example/analytics-east' WITH (READ_ONLY = true);
+SELECT datname, ownership, state FROM pg_catalog.pg_database WHERE datname IN ('analytics_east', 'analytics_ro') ORDER BY datname;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+SET
+ ok
+----
+(0 rows)
+
+    datname     | ownership | state
+----------------+-----------+-------
+ analytics_east | managed   | live
+ analytics_ro   | read-only | live
+(2 rows)
+```
+
+- `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` return a one-row `ok` result set; `USE` returns the `SET` tag; `DROP TABLE` and `CREATE TABLE` return command tags; `INSERT ... VALUES` returns a `Count` result set plus the `INSERT 0 3` tag.
+- In `pg_database`, `ownership` is `managed` for writable catalogs and `read-only` for read-only ones; `state` is `live` once registered. Read-only registration copies no data: `analytics_ro` shares the `location` of `analytics_east`.
+- Read-only registration requires the location to exist: populate it first, then register. Registering against a missing location returns `25006` from `CREATE DATABASE ... WITH (READ_ONLY = true)`.
+
+Reading through the read-only catalog works normally; write requests return `25006`:
+
+```sql
+USE analytics_ro;
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+  3 | login
+(3 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (4, 'delta');
+-- ERROR: 25006
+UPDATE public.events SET kind = 'delta' WHERE id = 1;
+-- ERROR: 25006
+DELETE FROM public.events WHERE id = 1;
+-- ERROR: 25006
+CREATE TABLE public.notes (id BIGINT);
+-- ERROR: 25006
+DROP TABLE public.events;
+-- ERROR: 25006
+OPTIMIZE TABLE public.events;
+-- ERROR: 25006
+VACUUM TABLE public.events;
+-- ERROR: 25006
+CREATE INDEX events_idx ON public.events (id);
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+```
+
+- Reads on a read-only catalog match a writable catalog; `USE` to switch to a read-only catalog is allowed.
+- `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and maintenance statements `OPTIMIZE` and `VACUUM` all return `25006`; each statement reports its own error and one failure does not stop the following statements.
+- Forgetting to switch back from `USE analytics_ro` makes every following write fail; scripts should `USE` the writable catalog explicitly or qualify objects with the writable catalog.
+
+## 5. Isolation options
+
+| Option | Isolates | Cost |
+| --- | --- | --- |
+| Read-only registration | Write capability | Read-only accounts still need separate connection strings |
+| Separate catalog | Data scope | Metadata store records and storage managed separately |
+| Separate instance | Process and credentials | Resource and operations cost |
+| Network policy | Source addresses | Requires ingress and network cooperation |
+| Separate external credentials | External call privileges | Credential rotation and quota management |
+| Separate backups | Restore blast radius | Backup count and restore process |
+
+Choose isolation by data sensitivity and impact; never rely on a single control.
+
+## 6. Read-only sharing
+
+Use read-only registration or read-only mounts when an account must not write:
+
+- Read-only registration: specify read-only ownership when registering a catalog; writes return `25006`.
+- Read-only mounts: mount datasets read-only; reads are visible while writes are rejected.
+- Reports use dedicated read-only connection strings, never shared writable accounts with applications.
+- Maintenance statements on read-only catalogs also return `25006`; run maintenance on writable instances.
+- Read-only sharing does not replace network policies or credential management; still restrict sources and rotate credentials.
+
+### Read-only dataset mount
+
+Besides registering a read-only catalog, you can mount a single dataset read-only: write a dataset, then mount it as `lake_ro` with `LANCE_READ_ONLY true`:
+
+```sql
+USE analytics;
+DETACH IF EXISTS lake_ro;
+COPY (SELECT 1::BIGINT AS id, 'first'::VARCHAR AS label) TO '/tmp/hyleon-example/ro-data/events.lance'
+    (FORMAT lance, mode 'overwrite');
+ATTACH '/tmp/hyleon-example/ro-data' AS lake_ro (TYPE LANCE, LANCE_READ_ONLY true);
+SELECT id, label FROM lake_ro.events ORDER BY id;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | first
+(1 row)
+```
+
+Reading the mounted dataset works normally; writes return `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 25006
+INSERT INTO lake_ro.events VALUES (2, 'second');
+-- ERROR: 25006
+CREATE TABLE lake_ro.derived (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+```
+
+- `COPY ... TO ... (FORMAT lance)` returns only a `Count` result set, with no extra command tag; `ATTACH` and `DETACH` return a `Success` result set.
+- `LANCE_READ_ONLY true` makes the mounted catalog read-only: reads work and `INSERT`, `CREATE TABLE` and other writes return `25006`; drop the option to make it writable.
+- In `pg_catalog.pg_database`, registered catalogs carry an `ownership` (`managed` or `read-only`) while the mounted `lake_ro` has an empty `ownership`; check both when separating read-only sources.
+- A read-only mount covers only the mounted dataset and is not an authorisation system; for per-catalog read/write isolation use read-only registration, see [Read-only sharing measurements](/en/administration/security/).
+- When finished, run `DETACH lake_ro;` so later examples do not accidentally use the old mount.
+
+Attaching again under an alias that is already mounted returns `42804`; run `DETACH IF EXISTS` first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+ATTACH '/tmp/hyleon-example/ro-data' AS lake_ro (TYPE LANCE, LANCE_READ_ONLY true);
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- Re-mounting an alias that is already attached is an error and does not replace the existing mount; the mount block above uses `DETACH IF EXISTS lake_ro;` so it can be repeated.
+- See [Attach and detach](/en/sql-language/other-statements/attach-dataset/) for all `ATTACH` options and errors.
+
+## 7. Function library boundaries
+
+- User function libraries must be placed in the deployment library directory and declared via SQL.
+- Libraries must come from trusted sources; keep signature verification per deployment configuration and never disable it in production.
+- Function names carry no schema and symbols must match function names.
+- Out-of-bounds library paths return `42501`; missing or failed libraries return `58030`.
+- Function declarations are instance-level objects recorded in the metadata store; they are restored automatically on restart and need not be redeclared in startup scripts.
+- Never load untrusted libraries or extensions from uncontrolled channels into production.
+
+### Library search directory and missing libraries
+
+`SHOW hyleon_dynamic_library_path;` shows the deployment-configured library search directory; it varies by deployment, so no fixed path is pasted here. Library files must sit in that directory; declaring a library that is not in the search directory fails:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+CREATE FUNCTION udf_missing(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf_missing' LANGUAGE C;
+```
+
+```text
+ERROR:  58030
+```
+
+- When the library is missing from the search directory or the file is absent, the declaration returns `58030`; see [CREATE FUNCTION](/en/sql-language/functions-and-operators/udf/create-function/) for the symbol name and `LANGUAGE C` syntax.
+- Library names containing `..` or `/` are rejected during parsing with `22P02`; a library file outside the search directory declared by path returns `42501`, so do not place libraries outside the search directory.
+- After a successful declaration, check state with `SELECT name, state FROM hyleon_functions() ORDER BY name;`.
+
+## 8. Credential management
+
+- Credentials come from managed deployment configuration; never write them into SQL, docs, logs or issues.
+- External service credentials live in dedicated secret directories scoped to call needs.
+- Data directories, metadata connection strings and external endpoint credentials are managed separately.
+- Rotate credentials on a fixed schedule with rollback and verification steps prepared.
+- Logs and alerts record time, object and version, never credentials or full connection strings.
+- Container boundaries and deployment policy jointly restrict runtime users and mounted directories.
+
+## 9. Security drills
+
+1. Record drill scope, version and participants.
+2. Verify unauthenticated connections are rejected with expected SQLSTATE.
+3. Verify read-only connections get `25006` on write requests.
+4. Verify network policies restrict unexpected source addresses.
+5. Verify function library paths and signature configuration meet requirements.
+6. Verify credential rotation flow and rollback steps.
+7. Verify logs contain no credentials or sensitive data.
+8. Record drill results, issues and remediation actions.
+
+## 10. Launch checks
+
+- Authentication is not `trust` and passwords come from managed configuration.
+- Transport is encrypted at deployment ingress and sources are restricted by network policies.
+- Reporting and application connection strings match catalog ownership.
+- Read-only and writable objects are separated; writes return `25006`.
+- Function libraries are trusted and signature verification remains enabled.
+- External service credentials are managed separately and absent from SQL or configuration files.
+- Logs contain no credentials, full connection strings or production data.
+- Backup and restore flows include security boundary checks.
+
+## 11. Incident response
+
+- On anomalies, isolate ingress or connections first and preserve logs and evidence.
+- Locate impact scope by SQLSTATE, time, account and source address.
+- Rotate potentially leaked credentials and re-verify ingress.
+- Check data access records and whether read-only/writable boundaries were bypassed.
+- Rerun security checks and key queries after remediation.
+- Record timeline, impact, actions and review conclusions.
+
+## 12. Common pitfalls
+
+- Copying local regression templates into shared environments, exposing `trust` and unauthenticated entry.
+- Giving reports writable catalogs and relying on application discipline.
+- Sharing one writable account across applications, losing write attribution.
+- Relying only on SQL filtering for sensitive data without network and catalog isolation.
+- Writing secrets into SQL or configuration files.
+- Disabling library signature verification or loading untrusted libraries.
+- Pasting connection strings, passwords or production data into logs and issues.
+
+## 13. Performance
+
+- Read-only connections still consume connection quota; align reporting pools with server connection limits.
+- Batch tasks use dedicated read-only connections to avoid occupying write connections.
+- Network policies and ingress checks do not change query plans but affect connection setup and timeouts.
+- Run security drills in isolated environments or at low peak to avoid production impact.
+- Schedule credential rotation windows and retain rollback.
+
+## 14. Client practices
+
+- Clients read connection parameters from managed configuration and never hard-code credentials.
+- Connection strings and credentials never appear in logs, error messages or monitoring labels.
+- Reporting and writing applications use different connections and catalogs.
+- Clients catch `28P01`, `28000` and `25006` and distinguish messages.
+- Restart or refresh connection pools after rotating credentials and verify.
+
+## 15. Checklist
+
+- Authentication method and passwords meet deployment requirements.
+- Transport encryption and network policies are configured and verified.
+- Read-only and writable boundaries are separated by application.
+- Function library paths and signature configuration meet requirements.
+- External service credentials are dedicated and absent from SQL.
+- Logs and alerts contain no credentials or sensitive data.
+- Security drills have run and issues are recorded.
+- Stop local instances and clean temporary directories after examples.
+
+## 16. Record template
+
+| Field | Content |
+| --- | --- |
+| Time and version | Check time, server version and manual footer |
+| Boundaries | Client, metadata, storage, external services and function libraries |
+| Authentication | Auth method, account and failure SQLSTATE |
+| Access | Read-only and writable catalog lists and connection string purposes |
+| Credentials | Credential sources, rotation times and rollback |
+| Exceptions | Issues found, impact scope and actions |
+
+## 17. Parameter checks
+
+| Input | Check | Common issue |
+| --- | --- | --- |
+| `[auth]` | Auth method, account and password | Missing password when not trust or password leaks |
+| Network ingress | Source restrictions and encryption | Shared environments expose unauthenticated entry |
+| Catalog ownership | Read-only and writable separation | Reports using writable catalogs |
+| Function libraries | Path, source and signatures | Loading untrusted libraries or disabling signatures |
+| Secret directory | Separate management and rotation | Credentials written into SQL or config files |
+| Logging | Redaction and minimal fragments | Connection strings and production data logged |
+
+## 18. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Is per-user authorisation supported | No; access separates by deployment account and catalog read-only/writable |
+| Which SQLSTATE for authentication failures | 28P01 for wrong password, 28000 for missing account |
+| What error do writes on read-only connections return | 25006 |
+| Where is transport encryption configured | Server has no encryption option; deployment ingress terminates it |
+| Can library signature verification be disabled | Only in controlled test environments, never production |
+| Where do credentials belong | Managed deployment configuration and dedicated secret directories, never SQL or logs |
+| How do I verify read-only boundaries | Issue a write request on a read-only connection and confirm 25006 |
+
+## 19. Limits
+
+| Limit | Impact | Workaround |
+| --- | --- | --- |
+| No per-user SQL authorisation | Cannot separate users inside the database | Separate catalogs, connection strings and network isolation |
+| No server transport encryption option | Encryption must come from deployment ingress | Terminate encryption at ingress and restrict sources |
+| Single authentication account | Per-user auditing is unavailable | Use separate instances or connection boundaries per app/report |
+| Credentials and privileges depend on deployment | SQL alone cannot isolate | Deploy network and access policies together |
+| Function libraries require controlled sources | Untrusted libraries enter the process | Keep signature verification and controlled channels |
+
+## 20. Troubleshooting steps
+
+1. Record time, account, source address, target catalog and SQLSTATE.
+2. On authentication failures, check method, account and password configuration.
+3. On `25006` writes, check catalog ownership and connection strings.
+4. Check network policies and ingress encryption configuration.
+5. Check function library paths, sources and signature state.
+6. Check secret sources and rotation records.
+7. Check logs for sensitive information.
+8. Retest authentication, read-only boundaries and network access after fixes.
+
+## 21. Credential rotation checklist
+
+1. List credential purposes, owners and rotation schedules.
+2. Generate new credentials and update managed configuration and secret directories.
+3. Verify new credentials for connections and calls in an isolated environment.
+4. Roll instances and connection pools and watch error rates.
+5. Confirm old credentials are disabled and record the time.
+6. Verify rollback steps remain usable.
+7. Record rotation results and exceptions.
+
+| Credential | Location | Rotation notes |
+| --- | --- | --- |
+| Auth password | [auth] config | Never log; verify connections after rotation |
+| Metadata connection string | Deployment config | Mask when displayed; confirm least privilege |
+| External service keys | Secret directory | Dedicated quotas and controlled endpoints |
+| Backup and storage credentials | Deployment systems | Verify with restore drills |
+| Function library signatures | Deployment config | Do not affect declared functions |
+
+## 22. Related
+
+- [Configuration and settings](/en/tutorial/configuration/)
+- [Security](/en/administration/security/)
+- [Configuration reference](/en/administration/configuration/)
+- [User-defined functions](/en/tutorial/user-functions/)
+- [Error codes](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

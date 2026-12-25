@@ -1,0 +1,564 @@
+---
+title: 恢复演练：备份校验与整库回灌
+description: 快速开始：在隔离实例上做一次可复核的恢复演练，导出目录逐项校验、整库回灌到空库、核对行数与索引、对象状态演练与错误分支，全部给出 psql 实测输出。
+sidebar:
+  order: 59
+---
+
+## 本章范围
+
+完成[备份与恢复](/tutorial/backup-restore/)与[空间与回收操作](/tutorial/admin-space-and-maintenance/)后，用本页把“备份能不能恢复”变成一次可以照着做、每一步都有输出的演练：准备一套最小对象、记录基线、做逻辑导出、核对导出目录、把目录回灌到空库、逐项对账，再走一遍 `DROP`／`RESTORE` 的对象状态演练，最后覆盖错误分支与清理。备份范围与恢复语义见[备份与恢复完整指南](/administration/backup-and-restore/)，恢复语句的参数见 [RESTORE](/sql-language/ddl/restore/)，逻辑搬运的格式与选项见[导入导出完整指南](/sql-language/guides/import-and-export/)。
+
+演练只动本页自建的 `analytics` 与 `analytics_reload` 两个 catalog 与 `/tmp/hyleon-example/` 下的示例文件，每一步都能在同一实例上从上到下重跑：第 1 节的准备块先清掉同名 catalog，后面的 SQL 块按执行顺序衔接，每块的输出就是紧接着的 `text` 块。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误块以 `\set VERBOSITY sqlstate` 开头，SQL 里用 `-- ERROR: <SQLSTATE>` 标注预期错误，输出只保留 SQLSTATE。`MetricsJSON`、`size_bytes` 与 `dataset_version_*` 随实例、数据与执行次数变化，正文只说明字段口径，对照时比同一次演练内的前后变化，不跨环境比较绝对值。
+
+## 1. 准备数据库与示例对象
+
+先切回默认 catalog `hyleon`，清掉上次遗留的 `analytics_reload` 与 `analytics`，再建 `analytics`、建表 `public.events`、写入四行、建索引 `events_idx` 并查出数据。这一块可以反复执行，后面的每一节都从这份状态出发：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_reload;
+PURGE DATABASE IF EXISTS analytics_reload;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES
+  (1, 'login',  10.50),
+  (2, 'logout', 20.25),
+  (3, 'login',  35.00),
+  (4, 'logout', 12.75);
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+SELECT id, kind, amount FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |  20.25
+  3 | login  |  35.00
+  4 | logout |  12.75
+(4 rows)
+```
+
+- `DROP DATABASE` 只打 tombstone，`PURGE DATABASE` 才移除元数据存储行与目录；先 `DROP` 再 `PURGE`，`IF EXISTS` 让准备块可以安全重跑。`CREATE DATABASE`、`DROP DATABASE`、`PURGE DATABASE` 返回服务端真实的结果集（` ok` 列、`----` 分隔线与 `(0 rows)`），按实测照录。
+- `CREATE TABLE`、`INSERT 0 4`、`CREATE INDEX` 是命令标签或结果表；`CREATE INDEX` 返回 `Mode`、`Target` 与 `MetricsJSON` 三列，`rows_indexed` 为 4；`MetricsJSON` 里的版本号、字节数与段数随实例与执行变化。
+- 示例对象统一放在 `/tmp/hyleon-example/analytics`；`events` 四行、`amount` 合计 78.50，是后面每一节对账的基线数字。
+
+## 2. 记录基线
+
+演练开始前先记三组基线：行数与合计、对象状态、索引。恢复之后逐项与这三组数字对照，而不是只看“查询没报错”：
+
+```sql
+USE analytics;
+SELECT count(*) AS row_count,
+       count(*) FILTER (WHERE kind = 'login') AS login_rows,
+       sum(amount) AS amount_total
+FROM public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ row_count | login_rows | amount_total
+-----------+------------+--------------
+         4 |          2 |        78.50
+(1 row)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+```
+
+- `row_count` 为 4、`login_rows` 为 2、`amount_total` 为 78.50，三组数字是这一版数据的指纹；`amount` 是 `DECIMAL(10,2)`，合计按两位小数显示。
+- `pg_relations` 里 `database`、`schema`、`table` 三行都是 `live`；可见的 `state` 只有 `live` 与 `dropped` 两种，对象被 `PURGE` 后整行消失，不再可见。
+- 基线记录写清 catalog 名、对象名、行数与合计；恢复或回灌之后用同样的查询复核，逐个对得上才算演练通过。
+
+## 3. 逻辑导出
+
+用 `EXPORT DATABASE` 把 `analytics` 的结构与数据写到服务端目录 `/tmp/hyleon-example/backup`。命令只写服务端路径，客户端不传输数据；导出返回单行 `Success` 结果集。导出后再查一次行数，这个数字就是回灌后要对上的目标：
+
+```sql
+USE analytics;
+EXPORT DATABASE '/tmp/hyleon-example/backup';
+SELECT count(*) AS exported_rows FROM public.events;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ exported_rows
+---------------
+             4
+(1 row)
+```
+
+- `EXPORT DATABASE` 的输出是单行结果集 `Success`（`Success` 列、分隔线与 `(0 rows)`）；它和 `CREATE DATABASE` 的 `ok` 结果集一样由服务端返回，按实测照录。
+- `exported_rows` 为 4，与第 2 节的 `row_count` 一致；导出目录必须在服务端存在且可写，路径由服务端解析，客户端看不到这个目录。
+- 导出目录里的 `schema.sql` 只有 `CREATE SCHEMA IF NOT EXISTS public;` 与 `CREATE TABLE public.events(...)`；索引定义不在导出里，`IMPORT DATABASE` 只按 `schema.sql` 建对象、不重建索引，回灌后要在回灌库上单独重建（第 5 节）。
+
+## 4. 核对导出目录
+
+回灌之前先看导出目录：文件清单、`schema.sql` 与 `load.sql` 的内容、CSV 的行数与列顺序。这三步都在服务端主机上执行，与 SQL 一起构成“备份可读”的证据：
+
+```bash
+ls /tmp/hyleon-example/backup
+```
+
+```text
+load.sql
+public_events.csv
+schema.sql
+```
+
+```bash
+cat /tmp/hyleon-example/backup/schema.sql
+```
+
+```text
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE TABLE public.events(id BIGINT, kind VARCHAR, amount DECIMAL(10,2));
+```
+
+```bash
+cat /tmp/hyleon-example/backup/load.sql
+```
+
+```text
+COPY public.events FROM '/tmp/hyleon-example/backup/public_events.csv' (FORMAT 'csv', allow_quoted_nulls false, quote '"', delimiter ',', header 1);
+```
+
+```bash
+wc -l /tmp/hyleon-example/backup/public_events.csv
+```
+
+```text
+5 /tmp/hyleon-example/backup/public_events.csv
+```
+
+- 导出目录里固定是三个文件：`schema.sql` 是对象定义、`load.sql` 是读 CSV 的 `COPY` 语句、`public_events.csv` 是表数据。文件名按 `<schema>_<table>.csv` 生成。
+- `schema.sql` 的列顺序与类型与建表一致：`id BIGINT`、`kind VARCHAR`、`amount DECIMAL(10,2)`；`CREATE SCHEMA IF NOT EXISTS public` 在目标库已有 `public` 时不会报 `42P06`。
+- `wc -l` 为 5，即 1 行表头加 4 行数据，与 `exported_rows` 对得上；`load.sql` 里写的是服务端路径，回灌时目录位置要一致，移动目录后要同步改 `load.sql` 或用 `COPY ... FROM` 手工指定。
+
+导出目录里的 CSV 也可以直接看一眼，确认列顺序与分隔符：
+
+```bash
+cat /tmp/hyleon-example/backup/public_events.csv
+```
+
+```text
+id,kind,amount
+1,login,10.50
+2,logout,20.25
+3,login,35.00
+4,logout,12.75
+```
+
+- 表头是 `id,kind,amount`，列顺序与 `schema.sql` 一致；`DECIMAL(10,2)` 写成 `10.50` 两位小数，回灌后按列类型还原，不会丢精度。
+- CSV 没有引号，因为四个值里不含逗号、引号或换行；含特殊字符时导出会自动加引号，按 `load.sql` 里的 `quote '"'` 读回。
+- 用 `EXPORT DATABASE` 导出的目录是整库粒度的；只需要一部分表时用 `COPY (SELECT ...) TO` 导出查询结果，见[导出查询结果](/tutorial/copy-export/)。
+
+## 5. 回灌到空库并核对
+
+回灌的目标是一个空 catalog。先清掉旧 `analytics_reload` 再重建，然后 `IMPORT DATABASE` 读导出目录：它按 `schema.sql` 建对象、按 `load.sql` 读数据，返回单行 `Success` 结果集。随后查表清单、数据行与索引：索引分别用不限定 catalog 的名字与显式限定到 `analytics_reload` 的三段名各查一次：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_reload;
+PURGE DATABASE IF EXISTS analytics_reload;
+CREATE DATABASE analytics_reload LOCATION '/tmp/hyleon-example/analytics-reload';
+USE analytics_reload;
+IMPORT DATABASE '/tmp/hyleon-example/backup';
+SHOW TABLES;
+SELECT id, kind, amount FROM public.events ORDER BY id;
+SHOW INDEXES FROM public.events;
+SHOW INDEXES FROM analytics_reload.public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Success
+---------
+(0 rows)
+
+  name  | state |                     location
+--------+-------+--------------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics-reload/events.lance
+(1 row)
+
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |  20.25
+  3 | login  |  35.00
+  4 | logout |  12.75
+(4 rows)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            4 |       1335 | {}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+```
+
+- 回灌后的行与源表逐行一致：`id`、`kind`、`amount` 四行相同；`location` 指向新库 `/tmp/hyleon-example/analytics-reload/events.lance`，与源库目录互不影响。
+- `SHOW INDEXES FROM public.events` 返回的 `events_idx` 不是回灌库的索引：`SHOW INDEXES` 用 1 段或 2 段表名时按表名与 schema 名跨 catalog 匹配，两段名 `public.events` 在 `analytics` 与 `analytics_reload` 各有一张同名的表，列出来的是源库 `analytics` 的索引（`rows_indexed` 为 4、`size_bytes` 为 1335）。
+- 显式写三段名 `SHOW INDEXES FROM analytics_reload.public.events` 才限定到回灌库：返回 0 行，**`IMPORT DATABASE` 不重建索引**。索引要按导出的定义单独重建，见下一节。
+- `SHOW TABLES` 只列出 `events` 一行，说明导入按 `schema.sql` 建对象；`public` schema 已由 `CREATE SCHEMA IF NOT EXISTS public` 补上。
+
+#### 5.1 回灌后重建索引
+
+导出的 `schema.sql` 与 CSV 里都没有索引定义；回灌后要恢复索引，按建索引时的定义重建。索引名在实例内唯一，源库 `analytics` 上的 `events_idx` 还占着名字，在 `analytics_reload` 上建同名索引报 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_reload;
+-- ERROR: 42P07
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+换一个索引名可以建；建完用三段名核对回灌库的索引，`rows_indexed` 为 4，覆盖回灌后的四行：
+
+```sql
+USE analytics_reload;
+CREATE INDEX events_import_idx ON public.events USING BTREE (id);
+SHOW INDEXES FROM analytics_reload.public.events;
+```
+
+```text
+SET
+  Mode  |                      Target                      |                                                                                                                   MetricsJSON
+--------+--------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics-reload/events.lance | {"mode":"create","index_name":"events_import_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+    index_name     | index_type | columns | rows_indexed | size_bytes | details
+-------------------+------------+---------+--------------+------------+---------
+ events_import_idx | BTREE      | id      |            4 |       1335 | {}
+(1 row)
+```
+
+- 索引名冲突时的两条路：先删掉源库的索引再在回灌库上建同名索引，或换一个索引名（这里用 `events_import_idx`）；`pg_catalog.hyleon_index` 的 `index_name` 与 `catalog_name` 可以核对索引归属。
+- 重建索引后照常按需执行 `OPTIMIZE` 或 `CREATE INDEX ... WITH (mode = 'append')` 同步覆盖，并用 `pg_catalog.hyleon_index` 的 `covered_fragments` 与 `uncovered_fragments` 核对。
+- 导出目录的结构、格式选项与更多错误分支见[整库逻辑导出与回灌（EXPORT / IMPORT DATABASE）实测](/sql-language/guides/export-import-database/)。
+
+再与第 2 节的基线逐项对账：行数、分组计数、合计与对象状态：
+
+```sql
+USE analytics_reload;
+SELECT count(*) AS row_count,
+       count(*) FILTER (WHERE kind = 'login') AS login_rows,
+       sum(amount) AS amount_total
+FROM public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics_reload'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ row_count | login_rows | amount_total
+-----------+------------+--------------
+         4 |          2 |        78.50
+(1 row)
+
+ object_type |   object_name    | state
+-------------+------------------+-------
+ database    | analytics_reload | live
+ schema      | public           | live
+ table       | events           | live
+(3 rows)
+```
+
+- `row_count` 4、`login_rows` 2、`amount_total` 78.50，三项与第 2 节的源库基线完全相同；`pg_relations` 里 `analytics_reload` 的 `database`、`schema`、`table` 三行都是 `live`。
+- 对账顺序：先看对象状态是否 `live`，再看行数与合计，最后看索引与空间；任何一项对不上就先停下查原因，不要继续在目标库补数据。
+- 回灌后的 `analytics_reload` 是独立 catalog，位置是 `/tmp/hyleon-example/analytics-reload`；演练验证完按第 8 节清理，别让它留在实例上。
+
+## 6. 对象状态演练：DROP、RESTORE
+
+备份校验之外，再把“对象没了怎么办”走一遍：逻辑删除（`DROP`）后对象状态变 `dropped`、数据还在，但按名查询报 `42P01`；`RESTORE` 把它恢复成 `live`，数据和索引原样回来。这一步在源库 `analytics` 上做：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+DROP TABLE
+ object_type | object_name |  state
+-------------+-------------+---------
+ table       | events      | dropped
+(1 row)
+```
+
+`events` 处于 `dropped` 时按名查询它返回 `42P01`，和对象不存在的表现一样——要先查 `pg_relations` 的 `state` 才能区分“被删了”与“本来就没有”：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM public.events;
+```
+
+```text
+ERROR:  42P01
+```
+
+恢复它，再核对状态与行数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+RESTORE TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT count(*) FROM public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ table       | events      | live
+(1 row)
+
+ count_star()
+--------------
+            4
+(1 row)
+```
+
+- `DROP TABLE` 是逻辑删除：对象状态 `dropped`、数据与索引都保留；`RESTORE TABLE` 返回单行 `ok` 结果集，状态回到 `live`，`count(*)` 仍是 4。
+- `RESTORE` 只恢复被 `DROP` 的对象记录，不等于备份恢复：数据被误删或被覆盖时靠的是备份；`PURGE` 之后记录与数据都删除，没有逆操作。
+- 演练记录里把“删除前状态、删除后状态、恢复后状态”三行都记下来；状态切换语句必须在自动提交模式下执行，显式事务里返回 `0A000`。
+
+## 7. 错误分支
+
+恢复演练里最常见的四类错误：对已存在对象执行恢复、对象不存在、对 live 对象执行 `PURGE`、导入目录不存在。用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 42P07
+RESTORE TABLE analytics.public.events;
+-- ERROR: 42P01
+RESTORE TABLE analytics.public.no_such_table;
+-- ERROR: 42P01
+PURGE TABLE analytics.public.no_such_table;
+-- ERROR: 42P01
+PURGE TABLE analytics.public.events;
+-- ERROR: 58P01
+IMPORT DATABASE '/tmp/hyleon-example/no-such-dir';
+```
+
+```text
+ERROR:  42P07
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  58P01
+```
+
+- `RESTORE TABLE analytics.public.events` 返回 `42P07`：`events` 此时是 `live`，`RESTORE` 不顶替任何 live 对象，要恢复的对象必须处于 `dropped`。
+- `RESTORE` 与 `PURGE` 对不存在的表都返回 `42P01`；对 `live` 表执行 `PURGE` 也返回 `42P01`——`PURGE` 只删 `DROP` 留下的记录，先 `DROP` 再 `PURGE`。
+- `IMPORT DATABASE` 指向不存在的目录返回 `58P01`：目录必须由 `EXPORT DATABASE` 生成、服务端可读且存在。
+- 需要消息文本时在验证实例上看原样报错，页面只固定 SQLSTATE 与触发条件；SQLSTATE 的完整含义见[错误码](/appendixes/errors/)。
+
+回到目标库再看两种导入相关错误：空库导入成功，已有同名表再导入报 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_reload;
+-- ERROR: 42P07
+IMPORT DATABASE '/tmp/hyleon-example/backup';
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+- `analytics_reload` 已经导入过 `events`，再次 `IMPORT DATABASE` 在 `CREATE TABLE` 处因同名表冲突返回 `42P07`，原有表与数据保持不变。
+- 要重新导入时先换一个空库，或按 `schema.sql` 建对象后只用 `COPY ... FROM` 读 CSV；不要删掉目标表再原地重导，中间失败会留下半套对象。
+- 新建数据库与已有 catalog 共用同一个存储位置也会被拒（`42P01`），`location` 必须互不重叠，示例里的两个库分别指向各自目录。
+
+## 8. 清理示例对象
+
+演练结束后把本页创建的两个 catalog 全部删掉并确认没有残留：先 `DROP` 再 `PURGE`，`SHOW DATABASES` 里只剩部署自带的三个 catalog：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE analytics_reload;
+PURGE DATABASE analytics_reload;
+DROP TABLE analytics.public.events;
+PURGE TABLE analytics.public.events;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY 1;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+SHOW DATABASES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ object_name | state
+-------------+-------
+ analytics   | live
+ public      | live
+(2 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name   | state |          location
+----------+-------+----------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system   | live  |
+(3 rows)
+```
+
+- 先清 `analytics_reload`，再清 `analytics`：`DROP` 只打 tombstone，`PURGE` 才真正移除记录与目录；表与库都清理后再看 `SHOW DATABASES`，只剩部署自带的 `hyleon`、`hyleon_ro` 与 `system`。
+- 清理完再核对一次 `pg_relations`：`analytics` 只剩 `database` 与 `schema` 两行，说明表已经清理干净。
+- 只删本页创建的 catalog 与对象；部署自带的 `hyleon`、`hyleon_ro` 与 `system` 不动。导出目录 `/tmp/hyleon-example/backup` 与 `/tmp/hyleon-example/analytics*` 是服务端示例文件，演练后按部署约定保留或清理，不影响 catalog 状态。
+
+## 9. 检查清单
+
+- 基线已记录：源库的 catalog 名、对象名、状态、行数、分组计数与合计。
+- 导出目录存在且可读：`schema.sql`、`load.sql`、`<schema>_<table>.csv` 三个文件齐全，CSV 行数 = 表头 + 数据行。
+- 导出文件里的列顺序与列类型与建表一致；`DECIMAL` 的精度在 CSV 里按两位小数写出。
+- 回灌目标为空库，位置与源库不重叠；`IMPORT DATABASE` 返回单行 `Success`。
+- 回灌后逐项对账：对象状态全为 `live`、行数与合计同基线、`SHOW INDEXES` 与源库一致。
+- 对象状态演练覆盖 `DROP` → 状态 `dropped` → 查询报 `42P01` → `RESTORE` → 状态 `live` → 行数不变。
+- 错误分支覆盖 `42P07`（重复对象）、`42P01`（对象不存在、对 live 表 `PURGE`）、`58P01`（目录不存在）。
+- 演练完成即清理，`SHOW DATABASES` 与 `pg_relations` 没有残留；记录演练日期、参与人与结果。
+
+## 10. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么回灌后行数对不满 | 目标库没有清干净，或 `load.sql` 的 CSV 列顺序与 `schema.sql` 不一致 |
+| 为什么 `IMPORT DATABASE` 报 `42P07` | 目标库已有同名 schema 或表；换空库，或按 `schema.sql` 建对象后只用 `COPY ... FROM` |
+| 为什么 `RESTORE` 报 `42P07` | 目标对象是 `live`，不需要恢复；恢复只针对 `dropped` 对象 |
+| 为什么 `PURGE TABLE` 报 `42P01` | 表还是 `live`；先 `DROP TABLE` 再 `PURGE TABLE` |
+| 为什么导出没有索引 | 逻辑导出只含 `schema.sql` 与 CSV；`IMPORT DATABASE` 不重建索引，回灌后要按定义手工 `CREATE INDEX`（第 5.1 节），并用三段名 `SHOW INDEXES` 核对 |
+| 回灌后 `SHOW INDEXES FROM public.events` 显示 `events_idx`，是说索引恢复了？ | 不是；1 段或 2 段表名跨 catalog 匹配，看到的是源库 `analytics` 的索引。用三段名 `SHOW INDEXES FROM analytics_reload.public.events` 核对回灌库 |
+| 为什么回灌库的位置不能复用 | 同一个 `location` 只能属于一个 catalog，复用会报 `42P01` |
+| 为什么对 `dropped` 表查询报 `42P01` | 逻辑删除后按名解析不到；先查 `pg_relations.state`，用 `RESTORE` 恢复 |
+| 演练要不要在线上做 | 不要；在隔离实例或验证环境演练，记录对象、状态变化、耗时与执行人 |
+
+## 11. 限制
+
+- `EXPORT DATABASE` / `IMPORT DATABASE` 是整库粒度，只按 `schema.sql` 与 `load.sql` 还原；需要按表或按查询筛选时改用 `COPY ... TO`，见[导出查询结果](/tutorial/copy-export/)与[导入与导出](/tutorial/import-and-export/)。
+- 逻辑导出只覆盖表定义与数据：`schema.sql` 与 CSV 里没有索引定义，`IMPORT DATABASE` 也不重建索引（第 5 节实测回灌库 0 行索引），回灌后要按定义单独 `CREATE INDEX`（第 5.1 节），手工按 CSV 回灌时同样要单独重建索引；部署配置、扩展仓库定义、`CREATE FUNCTION` 声明与 secret 这些也要单独记录与恢复。
+- `RESTORE` 只能恢复 `DROP` 留下的对象；`PURGE` 之后只能从备份重建元数据存储记录与数据集前缀。
+- 回灌不校验数据值本身，只按列类型读 CSV；列类型变了或 CSV 被手工改过时，`COPY` 报错或按新类型读入，回灌后必须重跑对账查询。
+- 演练用的 `MetricsJSON`、`size_bytes` 与 `dataset_version_*` 每次执行都变，只能比同一次演练内的前后变化。
+
+## 12. 相关
+
+- [备份与恢复](/tutorial/backup-restore/)
+- [备份与恢复完整指南](/administration/backup-and-restore/)
+- [导入与导出](/tutorial/import-and-export/)
+- [导出查询结果](/tutorial/copy-export/)
+- [存储与生命周期](/tutorial/lifecycle/)
+- [RESTORE](/sql-language/ddl/restore/)、[PURGE](/sql-language/ddl/purge/)
+- [EXPORT](/sql-language/other-statements/export/)、[IMPORT](/sql-language/other-statements/import/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

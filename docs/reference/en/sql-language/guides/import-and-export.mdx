@@ -1,0 +1,813 @@
+---
+title: Import and export complete guide
+description: Complete operations guide for moving data with COPY, psql \copy and whole-database export/import.
+sidebar:
+  order: 7
+---
+> This is the complete operations guide; finish the quick start [Import and export](/en/tutorial/import-and-export/) first, then consult format options, batch retries, whole-database export and checklists as needed.
+
+## Scope
+
+This page imports file data into tables and exports tables or query results to files. It covers three paths: server-side file IO, client streaming and whole-database export/import. Examples run in the `analytics` database under `public`; every block starts with `USE analytics;` and does not depend on the previous block's current database. Errors display as SQLSTATE only:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+```
+
+```text
+ ok
+----
+(0 rows)
+```
+
+`CREATE DATABASE` returns a single-row `ok` result set, while `USE` and `\set` only print command tags. Run the page in order on a fresh instance; before re-running, clean up the example files and objects under `/tmp/hyleon-example/` to avoid old-object errors such as `42P07`.
+
+## Transfer methods
+
+| Method | Data path | Fit |
+| --- | --- | --- |
+| `COPY ... FROM '<path>'` | Server file or object storage | File on server, large data, no client landing needed |
+| `COPY ... FROM STDIN` | Client connection | Data on client machine, psql script import |
+| `COPY ... TO '<path>'` | Server file or object storage | Export for downstream jobs |
+| `COPY ... TO STDOUT` | Client connection | Export to local file or pipeline |
+| `EXPORT DATABASE` / `IMPORT DATABASE` | Server directory | Whole-database backup and migration |
+
+Server paths resolve on the server filesystem, independent of the client machine. For client-local files use psql `\copy`, which keeps file IO on the client and streams over the connection.
+
+## Importing CSV (measured)
+
+Create the target table under `analytics.public`; its structure must match the file columns. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; every block carries `USE analytics;`, so the output opens with a `SET` tag.
+
+First create the dedicated example table `import_events`; then prepare two rows and write them to the server file `/tmp/hyleon-example/import-events.csv` (header plus two rows) with `COPY (SELECT ...) TO`; later imports read from that path:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE analytics.public.import_events (id BIGINT, kind VARCHAR, event_date DATE);
+```
+
+```text
+SET
+CREATE TABLE
+```
+
+```sql
+USE analytics;
+INSERT INTO public.import_events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```sql
+USE analytics;
+COPY (SELECT id, kind, event_date FROM public.import_events ORDER BY id) TO '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+```
+
+File contents:
+
+```csv
+id,kind,event_date
+1,login,2026-01-01
+2,logout,2026-01-02
+```
+
+The server path must be an absolute path the server can write; the parent directory must already exist, because `COPY ... TO` does not create it (a missing directory reports `58P01`). This page keeps its example files under `/tmp/hyleon-example/`.
+
+When the file is on the server, read it directly. `HEADER true` skips the header; a file-path import returns a `Count` result table:
+
+```sql
+USE analytics;
+COPY public.import_events (id, kind, event_date)
+FROM '/tmp/hyleon-example/import-events.csv'
+WITH (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+```
+
+When the file is on the client, use `STDIN`. With psql, data rows follow the statement and end with a line containing only `\.`; `STDIN` input returns a `COPY N` command tag rather than a `Count` table. In measured runs `HEADER true` treats the first `STDIN` line as the header and skips it, so put a header line before the data rows:
+
+```sql
+USE analytics;
+COPY public.import_events (id, kind, event_date)
+FROM STDIN
+WITH (FORMAT csv, HEADER true);
+id,kind,event_date
+3,query,2026-01-03
+4,error,2026-01-04
+\.
+```
+
+```text
+SET
+COPY 2
+```
+
+Verify row counts after import to confirm delimiter and header parsing:
+
+```sql
+USE analytics;
+SELECT count(*) FROM public.import_events;
+```
+
+```text
+SET
+ count_star()
+--------------
+            6
+(1 row)
+```
+
+- Server file paths are independent of clients; client files use `STDIN` or psql `\copy`.
+- Preparation writes 2 rows, the file import 2 rows and the `STDIN` import 2 rows, so the count query returns 6; mismatched column count or type needs an intermediate table and conversion.
+- When `STDIN` input has no header line, use `HEADER false`, otherwise the first data row is dropped as the header.
+
+## Column list and column order (measured)
+
+`COPY table (col, ...) FROM` maps the listed columns, in order, onto the file fields; the file field count must equal the list length. When the file has two columns and the target has three, listing only two columns raises `22P02`; list the extra column in column order:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.import_full (id BIGINT, kind VARCHAR, event_date DATE);
+COPY public.import_full (id, kind, event_date) FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+SELECT id, kind, event_date FROM public.import_full ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+ id |  kind  | event_date
+----+--------+------------
+  1 | login  | 2026-01-01
+  2 | logout | 2026-01-02
+(2 rows)
+```
+
+A column list shorter than the file fields reports `22P02`; extra fields are not silently ignored:
+
+```sql
+USE analytics;
+COPY public.import_full (id, kind) FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+-- ERROR: 22P02
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+A column name that does not exist reports `42804`, not `42703`:
+
+```sql
+USE analytics;
+COPY public.import_full (id, nosuchcol) FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+-- ERROR: 42804
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- A column list applies only to `COPY table ... FROM <file | STDIN>`; `COPY (SELECT ...)` takes its columns from the query, and listing columns there reports `42601`.
+- Fewer file fields than listed columns report `22P02`, and more file fields than listed columns do the same.
+
+## Bulk writes
+
+- `COPY ... FROM` may print a `Count` result table or a `COPY N` tag depending on input mode; record the actual output.
+
+## Exporting query results (measured)
+
+To export only needed columns, put the query inside `COPY` and avoid an intermediate table:
+
+```sql
+USE analytics;
+COPY (
+  SELECT id, kind, event_date
+  FROM analytics.public.import_events
+  ORDER BY id
+)
+TO '/tmp/hyleon-example/export-events.csv'
+(FORMAT csv, HEADER true);
+```
+
+```text
+SET
+ Count
+-------
+     6
+(1 row)
+```
+
+Contents of `/tmp/hyleon-example/export-events.csv`:
+
+```csv
+id,kind,event_date
+1,login,2026-01-01
+1,login,2026-01-01
+2,logout,2026-01-02
+2,logout,2026-01-02
+3,query,2026-01-03
+4,error,2026-01-04
+```
+
+To export to a client use `STDOUT` then psql `\copy` to write a local file. For a server file, make sure the parent directory exists first; otherwise `COPY ... TO` reports a missing directory or file. For object storage, use an object storage prefix such as `s3://lakehouse/exports/events.csv`; credentials live in server configuration, not SQL.
+
+Demo table `copy_demo` preparation and two `STDOUT` formats:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE analytics.public.copy_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.copy_demo VALUES (1, 'alpha'), (2, 'beta');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+**Export as CSV with header**
+
+```sql
+USE analytics;
+COPY (SELECT id, label FROM analytics.public.copy_demo ORDER BY id) TO STDOUT (FORMAT csv, HEADER);
+```
+
+```text
+SET
+id,label
+1,alpha
+2,beta
+```
+
+**Export with pipe delimiter**
+
+```sql
+USE analytics;
+COPY (SELECT id, label FROM analytics.public.copy_demo ORDER BY id) TO STDOUT (FORMAT csv, HEADER false, DELIMITER '|');
+```
+
+```text
+SET
+1|alpha
+2|beta
+```
+
+## Export shapes (measured)
+
+`COPY ... TO STDOUT` writes to the client connection and returns no `Count` table; content is emitted directly per the options. The next block shows CSV and `text` formats, and both the default and explicit NULL representation:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.nullable_t;
+CREATE TABLE public.nullable_t (id BIGINT, note VARCHAR);
+INSERT INTO public.nullable_t VALUES (1, 'a'), (2, NULL);
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```sql
+USE analytics;
+COPY public.nullable_t TO STDOUT (FORMAT csv, HEADER true);
+COPY public.nullable_t TO STDOUT (FORMAT csv, HEADER true, NULL 'NULL');
+```
+
+```text
+SET
+id,note
+1,a
+2,
+id,note
+1,a
+2,NULL
+```
+
+`FORMAT text` output is described rather than shown, because its rows are tab-separated: each row separates columns with a tab, NULL defaults to `\N`, and there is no header. For the data above, the first line is `1` and `a`, and the second line is `2` and `\N`, separated by tabs.
+
+- CSV defaults to an empty string for NULL; with `NULL 'NULL'` the configured text is written. `text` defaults to tab separation and writes `\N` for NULL.
+- On CSV output, fields containing the delimiter or a quote are quoted and inner quotes are doubled per `ESCAPE`; if either `QUOTE` or `ESCAPE` changes, check the other does not collide with the data.
+
+## Headered files and NULL conventions (measured)
+
+With `COPY ... FROM STDIN`, `HEADER true` skips the first line; when no header line precedes the data, the first data row is skipped. The NULL text representation must match the `NULL` option or the default:
+
+```sql
+USE analytics;
+COPY public.nullable_t FROM STDIN (FORMAT csv, HEADER true);
+id,note
+3,gamma
+4,
+\.
+SELECT count(*) FROM public.nullable_t;
+```
+
+```text
+SET
+COPY 2
+ count_star()
+--------------
+            4
+(1 row)
+```
+
+- The empty `note` field above is stored as a NULL value under the CSV default; with `NULL 'NULL'`, writing `NULL` yields a NULL value.
+- For a headered file, `HEADER true` skips the first row; for a headerless file, use `HEADER false` so the first row is read as data.
+
+## COPY inside transactions (measured)
+
+`COPY ... TO STDOUT` runs inside a transaction block, and output order follows statement order:
+
+```sql
+USE analytics;
+BEGIN;
+COPY (SELECT id, label FROM public.copy_demo ORDER BY id) TO STDOUT (FORMAT csv, HEADER true);
+COMMIT;
+```
+
+```text
+SET
+BEGIN
+id,label
+1,alpha
+2,beta
+COMMIT
+```
+
+`COPY ... TO STDOUT` cannot take a `WHERE` clause directly; put the filter inside `(SELECT ...)`:
+
+```sql
+USE analytics;
+COPY (SELECT id, label FROM public.copy_demo ORDER BY id) TO STDOUT (FORMAT csv, HEADER true) WHERE id = 1;
+-- ERROR: 42601
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+- `COPY ... TO STDOUT` is still readable on a read-only catalog; `COPY ... FROM` into a read-only catalog reports `25006`.
+- In a read-only session or read-only transaction the direction decides: `COPY ... TO STDOUT` is readable; `COPY ... FROM` and the file direction `COPY ... TO '<path>'` both return `25006` and the target file is neither created nor overwritten. A read-only catalog only refuses `COPY ... FROM` that writes table data; file-direction `COPY ... TO '<path>'` is not limited by it.
+- A failed `COPY ... FROM` inside a transaction rolls back that COPY statement and follows normal transaction error handling.
+
+## Format options
+
+`CSV`, `text` and `binary` are all supported in both directions; options go in parentheses with no equals sign between name and value:
+
+| Option | Notes |
+| --- | --- |
+| `FORMAT csv` | CSV for cross-tool exchange; default format |
+| `FORMAT text` | Tab-separated text; tab delimiter and `\N` for NULL by default |
+| `FORMAT binary` | For migration between same-version servers; requires matching column order and types |
+| `HEADER` | Header read/write for CSV and `text`; bare `HEADER` means `HEADER true`; any non-Boolean value reports `22023` |
+| `DELIMITER` | Column delimiter, a single one-byte character; comma for CSV, tab for text; must not be a newline or carriage return (`22023`) |
+| `QUOTE` / `ESCAPE` | Quote and escape characters for CSV only; must not be a newline or carriage return (`22023`) and must differ from `DELIMITER` (`22023`); rejected with `text` (`0A000`) |
+| `NULL` | NULL text representation; empty string for CSV, `\N` for text; must not contain the delimiter, the quote, a newline or a carriage return (`22023`) |
+| `ENCODING` | Only `UTF8` / `UTF-8`; other values report `0A000`; `STDOUT` validates it too (measured: `latin1` reports `0A000`) |
+
+Option and format names are case-insensitive (`FORMAT CSV` equals `FORMAT csv`); values may be bare words or single-quoted literals, and escaped characters use extended strings (e.g. `DELIMITER E'\t'`).
+
+`binary` rejects `DELIMITER` and `NULL` (`42601`) and `HEADER`, `QUOTE`, `ESCAPE` (`0A000`). `text` rejects `QUOTE` and `ESCAPE` (`0A000`) and cannot write a server file (the file direction reports `42883`). `FORCE_NULL`, `FORCE_NOT_NULL`, `FREEZE` and `OIDS` are unsupported and report `0A000` or `42601`. Use `csv` for cross-version or cross-tool migration.
+
+| Spelling | Result |
+| --- | --- |
+| `(FORMAT csv, HEADER)` | Header on, same as `HEADER true` |
+| `(FORMAT csv, HEADER maybe)` | `22023` |
+| `(FORMAT csv, DELIMITER E'\n')`, `(FORMAT csv, QUOTE E'\n')`, `(FORMAT csv, ESCAPE E'\r')` | Delimiter, quote and escape must not be a newline or carriage return, `22023` |
+| `(FORMAT csv, DELIMITER ',', QUOTE ',')` | Delimiter equals quote, `22023` |
+| `(FORMAT csv, NULL ',')`, `(FORMAT csv, NULL '"')`, `(FORMAT csv, NULL E'\n')` | NULL string contains the delimiter, the quote or a newline, `22023` |
+| `(FORMAT csv, DELIMITER '..')`, `(FORMAT csv, QUOTE 'ab')`, `(FORMAT csv, ESCAPE 'ab')` | Not a single character, `0A000` |
+| `(FORMAT binary, HEADER true)`, `(FORMAT binary, QUOTE '"')` | `0A000` |
+| `(FORMAT binary, DELIMITER ',')`, `(FORMAT binary, NULL '')` | `42601` |
+| `(FORMAT text, QUOTE 'x')`, `(FORMAT text, ESCAPE 'x')` | `0A000` |
+| `(FORMAT csv, ENCODING 'latin1')` | `0A000`, UTF8 only |
+| `(FORMAT jsonl)` | `22023`, unsupported format name |
+| `(FORMAT csv, FOO true)`, `(FORMAT csv, FORMAT csv)` | Unknown or repeated option, `42601` |
+| `(FORMAT csv, FREEZE true)` | Explicitly unsupported option, `0A000` |
+
+- The SQLSTATEs above are measured for the `STDOUT` / `STDIN` directions: option values are validated before any data moves. CSV and the default text format written to a server file take another path where the same option values do not report the same codes (an invalid `DELIMITER` is written out anyway, an unknown format name writes JSON lines, a multi-character `QUOTE`/`ESCAPE` reports `22P02`, conflicting combinations report `42804`); settle the options with these rules first and spot-check the server file. See section 8 of [COPY](/en/sql-language/other-statements/copy/) for the full difference table.
+
+- `COPY ... FROM` shares the write path with `INSERT` and follows the same constraint and strict-mode behavior; under strict unique mode, writes without `ON CONFLICT` are rejected — decide the conflict policy before importing.
+
+## Error branches
+
+The common failures below are listed by measured SQLSTATE; errors are captured with `\set VERBOSITY sqlstate` as `ERROR:  <SQLSTATE>` only:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY public.import_events FROM '/tmp/hyleon-example/no-such-file.csv' (FORMAT csv);
+-- ERROR: 58030
+COPY public.no_such_table FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+-- ERROR: 42P01
+COPY public.import_events (id, nosuchcol) FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true);
+-- ERROR: 42804
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  42P01
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY public.import_events FROM '/tmp/hyleon-example/import-events.csv' (FORMAT csv, HEADER true, DELIMITER '||');
+-- ERROR: 22P02
+COPY (SELECT id, kind FROM public.import_events) TO '/tmp/hyleon-example/export.bin' (FORMAT binary, HEADER true);
+-- ERROR: 0A000
+COPY (SELECT id, kind FROM public.import_events) TO '/tmp/hyleon-example/export.txt' (FORMAT text, QUOTE '"');
+-- ERROR: 42883
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  0A000
+ERROR:  42883
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY public.import_events FROM STDIN (FORMAT text, FORCE_NULL (id));
+-- ERROR: 42601
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT id, kind FROM public.import_events) TO STDOUT (FORMAT csv, ENCODING 'latin1');
+-- ERROR: 0A000
+COPY (SELECT id, kind FROM public.import_events) TO PROGRAM 'cat';
+-- ERROR: 0A000
+COPY (SELECT id, kind FROM public.import_events) TO '/tmp/hyleon-example/missing-dir/export.csv' (FORMAT csv);
+-- ERROR: 58P01
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  58P01
+```
+
+- `58030` is a server-side IO failure (missing file or unwritable directory); `58P01` is a missing target directory. Both are measured; verify the path before retrying.
+- Reading a non-matching CSV file with `FORMAT binary` reports `22P04`; binary files are reliable only across same-version servers with matching column order.
+
+## Whole-database transfer (measured)
+
+`EXPORT DATABASE` exports a database to a server directory and `IMPORT DATABASE` imports from it. The directory must be server-readable and writable, and the import directory must come from `EXPORT DATABASE`.
+
+```sql
+EXPORT DATABASE analytics TO '/tmp/hyleon-example/analytics-export';
+```
+
+```text
+ Success
+---------
+(0 rows)
+```
+
+The export directory contains `schema.sql`, `load.sql` and one CSV per table; after this page's examples the directory holds (the `events` demo table wrote `public_events.csv` earlier):
+
+```text
+load.sql
+public_copy_demo.csv
+public_events.csv
+public_import_events.csv
+schema.sql
+```
+
+The beginning of `public_import_events.csv`:
+
+```csv
+id,kind,event_date
+1,login,2026-01-01
+2,logout,2026-01-02
+```
+
+### Importing the export directory into a new database
+
+`IMPORT DATABASE` reads `schema.sql` and `load.sql` from the export directory, recreates the schemas and tables under their original names in the target database and loads the data; the connection stays usable. The example clears a same-name target database, imports the directory just exported into the empty database and checks the row count:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_import;
+PURGE DATABASE IF EXISTS analytics_import;
+CREATE DATABASE analytics_import LOCATION '/tmp/hyleon-example/analytics-import';
+USE analytics_import;
+IMPORT DATABASE '/tmp/hyleon-example/analytics-export';
+SELECT count(*) AS rows FROM public.import_events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Success
+---------
+(0 rows)
+
+ rows
+------
+    2
+(1 row)
+```
+
+- `IMPORT DATABASE` returns a one-row `Success` result set, not a command tag; after the import the tables are visible in the current database.
+- The target database's `public` schema comes from the export directory's `schema.sql`; the export directory must be server-readable, and a missing directory or missing `schema.sql` reports `58P01`.
+- Confirm the target database is empty before importing: the import creates objects under their original names, so existing same-name objects trip the `42P07` in the next example.
+
+### When the target database already has same-name objects
+
+An existing same-name schema or table is not overwritten and reports `42P07`; here the same directory is imported again after the first import into `analytics_import`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_import;
+-- ERROR: 42P07
+IMPORT DATABASE '/tmp/hyleon-example/analytics-export';
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+- To import again, use a fresh empty database (run `DROP DATABASE` and `PURGE DATABASE` first), or create objects from `schema.sql` in the export directory and reload the matching CSV files with `COPY ... FROM`.
+- A failed import does not drop the connection; later queries and rollback work as usual.
+
+Whole-database export suits backup and cross-instance migration. To move one table or query results, use `COPY` instead of exporting the whole database.
+
+## Retries
+
+- Commit large imports in batches and retry only the failed batch. Concurrent imports consume connections and write resources — watch `max_connections` and batch size.
+
+## Common failures
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| `42P01` | Target table missing | Create table or check `search_path` |
+| Path unreadable or not writable | Server cannot access path | Use server-writable path or configure server storage |
+| Object-storage path error | Deployment lacks credentials for prefix | Add server storage config |
+| Column count/type mismatch on read | Table definition differs from file | Create matching table or load into staging table then convert |
+| Binary read fails | `binary` stable only between same-version servers | Use `csv` for migration |
+| Row count mismatch after import | Header not skipped, wrong delimiter or blank lines | Check `HEADER`, `DELIMITER` and file contents |
+| `STDIN` ends early | Missing standalone `\.` line | Add terminator and retry |
+| Import into read-only catalog | Read-only instance rejects writes | Use writable instance/catalog |
+| Server ignores path | Client path used instead of server path | Use `\copy` or `STDIN` |
+| Regular writes do not dedupe | UNIQUE-only or unconstrained tables do not dedupe on plain writes | Enable strict mode or declare `ON CONFLICT` |
+
+## Error codes
+
+| SQLSTATE or symptom | Likely cause | Handling |
+| --- | --- | --- |
+| `42P01` / `42703` | Target table/schema missing / column missing | Create table and check schema / check column list and header |
+| `42601` | `COPY` syntax or option errors | Compare statement page and option table |
+| `22P02` / `22023` | Text-to-column cast failure / invalid parameter; column-count mismatch or bad encoding also surface as `22P02` | Clean or load to text staging table / check delimiter, quotes, encoding and NULL representation |
+| `0A000` | Options conflict with `binary` | Remove incompatible options or use `csv` |
+| `58030` | File read or result write IO failure | Check paths, permissions and storage |
+| `57014` / `53300` | Import/export cancelled by client / connection limit | Batch or check cancellation / limit concurrent imports |
+| `25006` | Read-only catalog write, or copy-in and file-direction export in a read-only session or read-only transaction, refused | Use a writable instance; export with `COPY ... TO STDOUT` inside the read-only boundary |
+| Dependent objects | Dropping a table referenced by a view makes view queries fail with `42P01`; the drop itself reports no dependency error | Drop the view before the table, or rebuild the dropped object |
+| `IMPORT DATABASE` reports `42P07` | Target database already has a same-name schema or table | Import into an empty database, or create objects from `schema.sql` and reload with `COPY` |
+| File path error | Server path missing or not writable | Use server-writable path |
+
+## File path checklist
+
+| Check | Pass criterion |
+| --- | --- |
+| Path ownership | Server vs client paths clearly distinguished |
+| Directory permissions | Server readable; export directory writable |
+| File exists | Confirm file and size before import |
+| Character encoding | Matches data content |
+| Delimiter | Matches `DELIMITER` |
+| Header | `HEADER true` matches first line |
+| Quotes/escapes | Fields containing delimiters quoted correctly |
+| NULL | Matches `NULL` option |
+| Column count/types | Match target table definition |
+| Empty files/blank lines | Explicit handling policy |
+| Object-storage credentials | Deployment configured for prefix |
+| Export directory writable | Server has write permission |
+| Whole-database export files | `schema.sql` and CSV present |
+| Temp file cleanup | Example directories cleanable |
+
+## COPY task combinations
+
+| Task | Command combination | Notes |
+| --- | --- | --- |
+| Import CSV from server | CREATE TABLE + COPY FROM 'path' | Server path and HEADER |
+| Import from client stream | COPY FROM STDIN + data + `\.` | psql terminator |
+| Import from local file | psql `\copy FROM` | Client path |
+| Export query result to server | COPY (SELECT) TO 'path' | Export only needed columns |
+| Export to client | COPY TO STDOUT or `\copy TO` | Pipes and local files |
+| Export as CSV | FORMAT csv + HEADER | Cross-tool exchange |
+| Export pipe-delimited | DELIMITER '|' | Header optional |
+| Import binary | FORMAT binary | Same version and column order |
+| Whole-database backup | EXPORT DATABASE | Server directory |
+| Whole-database restore | `IMPORT DATABASE` into an empty database | Same-name objects report `42P07`; use a fresh database or reload with schema.sql + COPY |
+| Post-import verification | SELECT count(*) | Row counts and sampling |
+| Bulk writes | Batched COPY or INSERT | Conflict handling and commit granularity |
+| Import into read-only object | Only on writable catalog | Handle 25006 |
+| Export directory check | ls export dir | schema.sql/load.sql/CSV |
+
+## Import/export checklist
+
+Checklist: distinguish server vs client files and choose path or `\copy`; create target tables and verify column order/types; confirm readable server files; set `HEADER true` when CSV has a header; set `DELIMITER` for non-comma formats; include standalone `\.` after `STDIN` data; verify row counts, values and samples; add `ORDER BY` to exported queries for deterministic output; use server-writable export directories; keep object-storage credentials in deployment config, never SQL; use `binary` only for same-version matching columns; check whole-database export files are complete; confirm the target database is empty before `IMPORT DATABASE` (same-name objects report `42P07`, then fall back to `schema.sql` + `COPY`); clean temp files and example tables afterwards.
+
+## Import/export drills
+
+| Step | Action | Pass criterion |
+| --- | --- | --- |
+| 1 Confirm data location | Identify server vs client file | Path ownership clear |
+| 2 Confirm permissions | Server readable; export dir writable | Permission check passes |
+| 3 Prepare target table | Column order/types match file | DESCRIBE check passes |
+| 4 Prepare export query | Query has ORDER BY | Output order deterministic |
+| 5 Choose format | csv cross-tool; binary for same version | Format matches options |
+| 6 Set header | HEADER true when header present | First line not imported as data |
+| 7 Set delimiter | DELIMITER for non-comma | Columns parse correctly |
+| 8 Set NULL | Matches server convention | Nulls round-trip |
+| 9 Client file | Use psql backslash copy | File IO on client |
+| 10 Server file | Use COPY FROM path | Server resolves path |
+| 11 Stdin stream | COPY FROM STDIN with terminator | Input complete |
+| 12 Stdout stream | COPY TO STDOUT redirected | Output readable |
+| 13 Object-storage path | Deployment-configured prefix | Credentials not in SQL |
+| 14 Object-storage export | Confirm server writable | Result file exists |
+| 15 Small sample import | Import a few rows | Columns and types correct |
+| 16 Row count check | count(*) matches expectation | Counts match |
+| 17 Sampling check | ORDER BY sample | Values match |
+| 18 Null check | IS NULL matches NULL option | Null counts match |
+| 19 Export verification | Re-read or inspect file | Contents match query |
+| 20 Whole-DB export | EXPORT DATABASE to server dir | schema.sql, load.sql and CSV present |
+| 21 Whole-DB reload prep | Confirm an empty target database or prepare schema.sql + COPY fallback | `42P07` on same-name objects is handled |
+| 22 Whole-DB reload | `IMPORT DATABASE` into an empty database | Objects and data restored |
+| 23 Batch commits | Import in batches | Retry only failed batch |
+| 24 Failure sample | Isolate failing batch | Replayable alone |
+| 25 Conflict check | Confirm ON CONFLICT or strict mode | Conflict policy explicit |
+| 26 Concurrency check | Check connections and batch size | No connection limit hit |
+| 27 Read-only check | Confirm catalog writable | No import into read-only |
+| 28 Error branching | Branch on SQLSTATE | No message-text matching |
+| 29 Record template | Record paths, options, rows and SQLSTATE | Fields complete |
+| 30 Cleanup temp files | Remove example temp files | No residue |
+
+## Failure scenarios
+
+| Failure scenario | Check first | Handling |
+| --- | --- | --- |
+| Server cannot find file | Whether path is client-local | Use backslash copy or STDIN |
+| Zero rows imported | Header, path and file contents | Fix HEADER or replace file |
+| Column count mismatch | Table definition and file columns | Add columns or rewrite file |
+| Cast failure | Column types and data format | Clean data or load text staging table |
+| Character encoding error | File and database encoding | Convert file encoding |
+| Quote/escape errors | QUOTE/ESCAPE vs content | Unify quoting and escaping |
+| Null anomalies | NULL option vs file representation | Agree NULL text and verify |
+| STDIN ends early | Missing terminator | Add standalone terminator line |
+| Import cancelled | Client cancel or long duration | Batch and check cancel settings |
+| Connection limit hit | Concurrent import connections | Limit concurrency and reuse connections |
+| Read-only catalog rejects | Catalog ownership | Use writable instance/catalog |
+| Binary read failure | Version and column order | Use csv and verify sample batches |
+| Binary with incompatible options | Options conflict with format | Remove HEADER/QUOTE/ESCAPE |
+| Stale stats after import | Whether statistics refreshed | Run ANALYZE TABLE |
+| Export path unwritable | Server directory permissions | Use writable directory or configure storage |
+| Object-storage path error | Deployment prefix and credentials | Add storage config |
+| Export order changes | Query lacks ORDER BY | Add ordering and retry |
+| Whole-DB import fails | Server error and disconnect | Reload with schema.sql and COPY |
+| Whole-DB export files incomplete | Export directory check | Confirm success and re-export |
+| Constraint conflict | Strict mode and conflict policy | Declare ON CONFLICT or adjust data |
+| Row count mismatch | Batches and dedupe | Check batches and uniqueness |
+| Export truncated | Pipe or output buffering | Increase buffer or split export |
+| Temp directory usage | Export dir and temp files | Clean and re-export |
+| Client path ignored | Path ownership | Use server path or psql backslash copy |
+
+## Parameter checks
+
+| Parameter or scenario | Advice | Verification |
+| --- | --- | --- |
+| CSV exchange | Use CSV across tools | Small-sample readback |
+| Binary migration | Same version and column order only | Same-version readback |
+| HEADER | Turn on explicitly when present | First line not imported |
+| DELIMITER | Match file | Column count check |
+| QUOTE/ESCAPE | Quote fields containing delimiters | Sample inspection |
+| NULL | Agree on text representation | Null count check |
+| Encoding | Match data | Readback check |
+| Large files | Commit in batches | Retry only failed batch |
+| Concurrent imports | Limit concurrency | Watch connections and error rate |
+| Object storage | Credentials in deployment config | Prefix check |
+| Export format | Downstream-readable format | Downstream consumption test |
+| Batch size | Tune by memory and timeouts | Throughput and failure rate |
+| Export columns | Select only needed columns | Result size check |
+| Temp space | Reserve export directory space | Directory capacity check |
+
+- Save config and target table inventory before drills; record path, options, row count and SQLSTATE per step.
+- Strictly distinguish server and client paths; exports use ORDER BY and are verified by readback.
+- Use binary only for same-version matching column order; CSV for cross-version migration.
+- After whole-DB export verify schema.sql, load.sql and per-table CSV; reload with schema.sql and COPY scripts.
+- Batch imports with limited concurrency; retry only failed batches, never replay everything.
+- Refresh statistics and sample-verify after import; branch on SQLSTATE.
+- Confirm read-only catalogs, object-storage credentials and server permissions before drills.
+- Clean temp files and test objects after drills.
+
+## Batch retry checklist
+
+| Check | Pass criterion |
+| --- | --- |
+| Batch size | Determined by memory, timeouts and throughput |
+| Batch identity | Each batch locatable and replayable |
+| Failure isolation | Retry only failed batches |
+| Idempotence | Repeated runs do not duplicate unexpectedly |
+| Conflict policy | ON CONFLICT or strict mode explicit |
+| Connection concurrency | Below max_connections |
+| Commit granularity | Commit per batch and record rows |
+| File integrity | Confirm size and encoding before import |
+| Header handling | HEADER matches first line |
+| Delimiter | DELIMITER matches file |
+| Null representation | NULL option consistent |
+| Type conversion | Load via text staging table or clean first |
+| Row count check | count(*) comparable before/after |
+| Sampling check | ORDER BY sampling consistent |
+| Statistics refresh | ANALYZE TABLE after import |
+| Space check | Check space and old versions after import |
+| Export verification | Exported file readback matches |
+| Permission check | Server directories readable/writable |
+| Credential location | Object-storage credentials in deployment config |
+| Cleanup | Temp files and staging tables cleaned |
+
+## Common questions
+
+| Question | Answer |
+| --- | --- |
+| Why can't the server find the file / why zero rows imported | File is on client — use `\copy` or `STDIN` / header not skipped, empty path or no data |
+| Why column count mismatch / why COPY FROM returns a Count table | Table definition vs file columns/order / input method and server paths affect output shape |
+| How to import from client / export to local machine | COPY FROM STDIN or psql `\copy` / COPY TO STDOUT redirection or `\copy TO` |
+| Export subset of columns / object-storage path syntax | COPY (SELECT ...) avoids staging / deployment-supported object-storage prefix with server-side credentials |
+| Can binary cross versions / can IMPORT DATABASE restore | Not recommended — use csv for migration / yes, into an empty database; same-name objects report 42P07, so fall back to schema.sql + COPY |
+| What does whole-database export contain / how to verify import | schema.sql, load.sql and per-table CSV / count(*) and sample queries |
+| Constraint conflicts / where exported files are | Check strict mode and ON CONFLICT / server directory or client STDOUT |
+
+## Related
+
+- [COPY](/en/sql-language/other-statements/copy/)
+- [COPY and bulk loading](/en/clients/copy-bulk-load/)
+- [Using object storage](/en/tutorial/object-storage/)
+- [psql](/en/clients/psql/)
+- [Error codes](/en/appendixes/errors/)

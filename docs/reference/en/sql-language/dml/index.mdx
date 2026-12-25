@@ -1,0 +1,200 @@
+---
+title: DML
+description: Query and data modification statement scope, ordering, known behaviour differences and verification entry points.
+sidebar:
+  label: Overview
+  order: 1
+---
+
+DML covers statements that query and modify data. Ordering is read before write: SELECT first, then writes ordered insert → update → delete → merge (MERGE INTO) → clear (TRUNCATE). Import/export (COPY, COPY TO) belongs to the other-statements import/export group. This page gives statement scope and ordering and notes behaviour differing from PostgreSQL expectations.
+
+## Ordering
+
+| Group | Statement | Purpose |
+| --- | --- | --- |
+| Query | [SELECT](/en/sql-language/dml/select/) | Queries: WITH, set operations, SELECT clauses and result modifiers. |
+| Write | [INSERT](/en/sql-language/dml/insert/) | Insert rows with OR REPLACE/IGNORE, column lists, VALUES/SELECT and conflict handling. |
+| Write | [UPDATE](/en/sql-language/dml/update/) | Update table rows with SET, FROM and WHERE. |
+| Write | [DELETE](/en/sql-language/dml/delete/) | Delete table rows with USING and WHERE. |
+| Write | [MERGE INTO](/en/sql-language/dml/merge-into/) | Merge data with WHEN MATCHED/NOT MATCHED branches. |
+| Write | [TRUNCATE](/en/sql-language/dml/truncate/) | Clear table data with optional RESTART IDENTITY. |
+
+- Read before write: SELECT is the only query statement and comes before writes; follow this order when inspecting data before changing it.
+- Writes follow row lifecycle: INSERT adds rows, UPDATE modifies, DELETE removes, MERGE INTO merges conditionally, TRUNCATE clears the whole table.
+- Do not subdivide single-statement groups; insert new write statements by lifecycle position. COPY FROM and COPY TO live in the [import/export](/en/sql-language/other-statements/) group, not DML; server paths resolve file paths.
+
+## Task chains
+
+| Task | Statement order | Notes |
+| --- | --- | --- |
+| Read then modify | SELECT → INSERT / UPDATE / DELETE | Confirm existing data and keys before writing |
+| Insert, update on conflict | INSERT ... ON CONFLICT → SELECT check | Use ON CONFLICT when uniqueness needed; a plain INSERT on a primary-key table overwrites by key, UNIQUE tables append |
+| Conditional merge | SELECT → MERGE INTO → SELECT check | Insert or update per WHEN MATCHED / NOT MATCHED |
+| Clear table | TRUNCATE → INSERT reload | TRUNCATE writes delete markers; RESTORE TABLE does not restore deleted rows |
+| Write error | ROLLBACK → inspect SQLSTATE → start new transaction | Continuing in failed transaction returns `25P02` |
+| Space after writes | UPDATE / DELETE → maintenance statements | Old versions reclaimed by `VACUUM`, see [Maintenance](/en/administration/maintenance/) |
+
+| Topic | Current behaviour | Handling |
+| --- | --- | --- |
+| `DELETE ... RETURNING` | Unsupported; returns `0A000`. | Query then delete, or `MERGE ... RETURNING`. |
+| Primary/unique constraints | A plain `INSERT` on a primary-key table overwrites by key; UNIQUE-only or unconstrained tables append duplicates. | Use `ON CONFLICT` or strict unique mode when a uniqueness error is needed. |
+| Transactions | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE` run and roll back inside transactions; several write statements on one table or across tables commit or roll back together. | Put multiple writes in one transaction when atomicity is needed, see [Transactions and write semantics](/en/sql-language/guides/transactions/). |
+| Row deletes | `DELETE` and `TRUNCATE` write delete markers and commit a new data version. | `RESTORE TABLE` does not restore deleted rows. |
+| Commit granularity | Writes stage per transaction and land on commit; tables written in one transaction commit or roll back as a whole. | Rerun the whole transaction on failure instead of committing half the writes. |
+
+COPY FROM is not in DML; see [import/export](/en/sql-language/other-statements/). Its file paths resolve on the server, independent of the client machine. Write order and transaction boundaries follow [Transactions and write semantics](/en/sql-language/guides/transactions/); ordering rules follow [Statement processing](/en/internals/grammar/).
+
+## Where to verify
+
+Regression tests `dml_delete`, `json_typed_dml`, `known_differences`, and `copy_file_binary`.
+
+### Complete example
+
+The example below runs end to end in an empty environment: it prepares data, executes the statement, and then shows the server's actual output. Column names, row counts, and SQLSTATE values come from a real run.
+
+Prepare the data first:
+
+```sql
+CREATE TABLE analytics.public.dml_demo (id BIGINT, label VARCHAR);
+INSERT INTO analytics.public.dml_demo VALUES (1,'alpha'),(2,'beta');
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+Execute the statement:
+
+```sql
+UPDATE analytics.public.dml_demo SET label = 'ALPHA' WHERE id = 1;
+DELETE FROM analytics.public.dml_demo WHERE id = 2;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+Check the result:
+
+```sql
+SELECT id, label FROM analytics.public.dml_demo ORDER BY id;
+```
+
+```text
+ id | label
+----+-------
+  1 | ALPHA
+(1 row)
+```
+
+## Examples
+
+The examples run on a dedicated demo table, and running the setup block resets it; the output matches a real psql run.
+
+```sql
+CREATE OR REPLACE TABLE analytics.public.dml_demo (id BIGINT, label VARCHAR, amount DECIMAL(10, 2));
+```
+
+```text
+CREATE TABLE
+```
+
+**Idempotent write**
+
+```sql
+INSERT INTO analytics.public.dml_demo VALUES (1, 'a', 10.00), (2, 'b', 20.00);
+INSERT INTO analytics.public.dml_demo VALUES (1, 'a', 15.00) ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount;
+SELECT id, label, amount FROM analytics.public.dml_demo ORDER BY id;
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | label | amount
+----+-------+--------
+  1 | a     |  15.00
+  2 | b     |  20.00
+(2 rows)
+```
+
+**Update and delete**
+
+```sql
+UPDATE analytics.public.dml_demo SET label = 'checked' WHERE id = 2;
+DELETE FROM analytics.public.dml_demo WHERE id = 1;
+SELECT id, label FROM analytics.public.dml_demo ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id |  label
+----+---------
+  2 | checked
+(1 row)
+```
+
+
+## Write visibility
+
+- Tables are unordered sets of rows: without `ORDER BY` order is unspecified; physical row positions are not semantics.
+- A query describes a result set: filtering picks rows, projection picks columns, aggregation folds by group, joins combine sides by condition; steps may reorder by cost but results must stay identical.
+- `NULL` is not a value but "unknown": comparisons yield `NULL`, so `WHERE` must use `IS NULL` explicitly; aggregates ignore `NULL`.
+- Writes apply per statement: all rows succeed or the statement errors; cross-statement atomicity comes from transactions. Deletes are logical markers reclaimed by maintenance; updates write new versions and reads use the current version. Joins do not change data, only row combinations; indexes and statistics change access paths, not results.
+
+Write visibility:
+
+- Committed statements are readable immediately; other sessions see committed versions. Uncommitted writes inside a transaction are invisible to other sessions until `COMMIT`, while the writing session reads its own changes inside the same transaction (see [Transactions and write semantics](/en/sql-language/guides/transactions/)); other uncommitted transactions remain invisible too.
+- Updates and deletes locate rows against the snapshot at statement start; concurrent executions of the same statement may see different row sets. Deletes are markers filtered on reads; use `RESTORE` to recover, `VACUUM` to reclaim.
+
+## Page relationships
+
+- Statement-by-statement measured walks and limits: [Data modification guide](/en/sql-language/guides/data-modification/).
+- Statement order and grouping: [Statement processing](/en/internals/grammar/).
+- Write semantics and transaction boundaries: [Transactions and write semantics](/en/sql-language/guides/transactions/).
+- Error classes and retries: [Error handling](/en/clients/error-handling/).
+- Space and maintenance after writes: [Maintenance](/en/administration/maintenance/).
+- Example patterns: [Query patterns](/en/sql-language/query-patterns/).
+
+## Related
+
+- [DDL](/en/sql-language/ddl/)
+- [Other statements](/en/sql-language/other-statements/)
+- [Vector search](/en/sql-language/vector-search/)

@@ -1,0 +1,521 @@
+---
+title: "Date and time special values and nanosecond precision, measured"
+description: "Date/time type ranges and precision, how infinity and -infinity are written, displayed, compared, ordered, aggregated and used in arithmetic, how nanosecond-precision types display and round to microseconds, how the session time zone affects TIMESTAMPTZ_NS display, the infinity sentinels and microsecond offsets in the binary result format, and the error branches for out-of-range values, casts and function calls."
+sidebar:
+  order: 86
+---
+
+## Scope
+
+The everyday use of date and time types — parse, extract fields, bucket, time zone — is covered in [Date and time](/en/tutorial/datetime/) and the [Composite types and date-time guide](/en/sql-language/guides/compound-types-and-datetime/). This page covers only two boundaries that are easy to overlook and that bite when values are stored in tables or moved between languages:
+
+- **Infinite values**: `DATE`, `TIMESTAMP` and `TIMESTAMPTZ`, plus their `_S`, `_MS` and `_NS` precision variants, can represent positive `infinity` and negative `-infinity`, for "until now", "earlier than everything" or "no upper bound".
+- **Nanosecond-precision types**: `TIMESTAMP_NS`, `TIMESTAMPTZ_NS` and `TIME_NS` store nanoseconds, but when converted to microsecond precision (`TIMESTAMP`, `TIMESTAMPTZ`, `TIME`) or sent in the binary wire format they are read at microsecond precision; this page gives reproducible rounding boundaries.
+- **Binary encoding**: with `Bind` result format code `1`, infinite values are sent as the PostgreSQL sentinel integers, `TIMESTAMPTZ_NS` is sent as a microsecond offset, and infinite elements inside arrays carry the same value as the scalar sentinel.
+
+- Function signatures and the complete list: [Date-time functions](/en/sql-language/functions-and-operators/datetime/); function combinations: [Strings, regex and date-time functions](/en/sql-language/function-guides/strings-regex-datetime/).
+- Type display and mapping: [Data types](/en/sql-language/data-types/) and [Casts](/en/tutorial/casts/).
+- The full per-value wire layout is in [Binary result format](/en/sql-language/guides/binary-result-format/); this page records only the date/time sentinels and nanosecond offsets and does not repeat the other types.
+- Moving a whole table in binary (`COPY ... FORMAT binary`) is a different format; see [COPY binary format, measured](/en/sql-language/guides/binary-copy/).
+
+Output is captured with `psql -X -P pager=off` and trailing spaces stripped; error examples run `\set VERBOSITY sqlstate` first and keep only the SQLSTATE. The binary bytes come from a probe that sends raw protocol messages only (`Parse` → `Bind` with result format code `1` → `Describe(P)` → `Execute` → `Sync`), copied straight from the `RowDescription` and `DataRow` messages and unrelated to `psql` text output. Literals, timestamps and column names below are fixed values whose output does not depend on the instance or the clock; the session time zone is `UTC`, and time-zone values display in `UTC` except in section 6 where the session is switched to `Asia/Shanghai` for comparison.
+
+## 1. Precision types and value ranges
+
+Examples run in the `analytics` database, `public` schema, and the whole page can be re-run; the database is dropped and re-created first, and every later SQL block starts with `USE analytics;`:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+```
+
+- `DROP DATABASE` and `PURGE DATABASE` each return a single-row `ok` result set; `CREATE DATABASE` returns `ok`; `USE` returns `SET`; `CREATE SCHEMA IF NOT EXISTS` reports the `CREATE SCHEMA` tag.
+- The database location is fixed at `/tmp/hyleon-example/analytics`; on another instance it follows the deployment location. Nothing on this page depends on stored data, only on literals.
+
+Eight date/time types side by side, with `typeof` reading back the type of each literal:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT '2026-01-01'::DATE AS d, '12:34:56'::TIME AS t, '2026-01-01 12:00:00'::TIMESTAMP AS ts, '2026-01-01 12:00:00+00'::TIMESTAMPTZ AS tz;
+SELECT '2026-01-01 12:00:00'::TIMESTAMP_S AS ts_s, '2026-01-01 12:00:00.123'::TIMESTAMP_MS AS ts_ms,
+       '2026-01-01 12:00:00.123456789'::TIMESTAMP_NS AS ts_ns, '2026-01-01 12:00:00.123456789+00'::TIMESTAMPTZ_NS AS tz_ns,
+       '12:34:56.123456789'::TIME_NS AS t_ns;
+SELECT typeof('2026-01-01'::DATE) AS a, typeof('12:34:56'::TIME) AS b, typeof('2026-01-01 12:00:00'::TIMESTAMP) AS c,
+       typeof('2026-01-01 12:00:00+00'::TIMESTAMPTZ) AS d, typeof('2026-01-01 12:00:00'::TIMESTAMP_S) AS e,
+       typeof('2026-01-01 12:00:00.123'::TIMESTAMP_MS) AS f, typeof('2026-01-01 12:00:00.123456789'::TIMESTAMP_NS) AS g,
+       typeof('2026-01-01 12:00:00.123456789+00'::TIMESTAMPTZ_NS) AS h, typeof('12:34:56.123456789'::TIME_NS) AS i;
+```
+
+```text
+SET
+     d      |    t     |         ts          |           tz
+------------+----------+---------------------+------------------------
+ 2026-01-01 | 12:34:56 | 2026-01-01 12:00:00 | 2026-01-01 12:00:00+00
+(1 row)
+
+        ts_s         |          ts_ms          |             ts_ns             |              tz_ns               |        t_ns
+---------------------+-------------------------+-------------------------------+----------------------------------+--------------------
+ 2026-01-01 12:00:00 | 2026-01-01 12:00:00.123 | 2026-01-01 12:00:00.123456789 | 2026-01-01 12:00:00.123456789+00 | 12:34:56.123456789
+(1 row)
+
+  a   |  b   |     c     |            d             |      e      |      f       |      g       |       h        |    i
+------+------+-----------+--------------------------+-------------+--------------+--------------+----------------+---------
+ DATE | TIME | TIMESTAMP | TIMESTAMP WITH TIME ZONE | TIMESTAMP_S | TIMESTAMP_MS | TIMESTAMP_NS | TIMESTAMPTZ_NS | TIME_NS
+(1 row)
+```
+
+- `typeof` spells `TIMESTAMPTZ` as `TIMESTAMP WITH TIME ZONE`; `TIMESTAMPTZ_NS` and `TIME_NS` come back under their own names.
+- `TIMESTAMP_S`, `TIMESTAMP_MS` and `TIMESTAMP_NS` hold a full point in time at different precision; `TIMESTAMPTZ_NS` is zone-aware and displays in the session time zone.
+- All literals use the same shape: `TIMESTAMP_NS '...'`, `TIMESTAMPTZ_NS '...'`, `TIME_NS '...'` (type name then quoted literal), or `CAST('...' AS type)`.
+
+Each type has its own valid range; going beyond it fails during conversion. The table lists the measured upper bound and the error:
+
+| Type | Measured upper bound | Error beyond it | Notes |
+| --- | --- | --- | --- |
+| `DATE` | `5881580-07-10`; later dates are out of range | `22008` | stored as int32 days; the range is so wide it is never reached in practice |
+| `TIMESTAMP`, `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMPTZ` | `294247-01-10 04:00:54.775806`; later values are out of range | `22008` | stored as int64 microseconds |
+| `TIMESTAMP_NS` | `2262-04-11 23:47:16.854775806` | `22P02` | lower bound `1677-09-21 00:12:43.145224192`; out of range at either end reports `22P02` |
+| `TIMESTAMPTZ_NS` | `2262-04-11 23:47:16.854775806+00` | `22008` | lower bound `1677-09-21 00:12:43.145224192+00`; out of range at either end reports `22008` |
+| `TIME`, `TIME_NS` | `24:00:00` | `22008` | lower bound `00:00:00`; negative times report `22008` |
+
+- Nanosecond types have a narrower range than `TIMESTAMP`: `'0839-01-01 00:00:00'::TIMESTAMP` works while `::TIMESTAMP_NS` reports `22P02`.
+- `DATE` and `TIMESTAMP` ranges are very wide (int32 days and int64 microseconds); the measured upper values are given above, and `5881580-07-11` and `294247-01-10 04:00:54.775807` report `22008`.
+- `TIMESTAMPTZ_NS` bounds take the zone offset into account at conversion time: the same wall-clock time with a positive offset can cross the upper bound and report `22008` (see section 8).
+- `TIME` accepts the endpoint `24:00:00` (it is not an overflow form of `23:59:59.999999`); `25:00:00` and negative times report `22008`.
+
+## 2. Writing `infinity` and `-infinity`
+
+`DATE`, `TIMESTAMP` and `TIMESTAMPTZ`, and their precision variants, all accept `infinity` and `-infinity`; parsing is case-insensitive and the short forms `inf` and `-inf` also work:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT 'infinity'::DATE AS d_inf, '-infinity'::DATE AS d_ninf;
+SELECT 'inf'::DATE AS d_inf_short, 'Infinity'::DATE AS d_inf_case, '-inf'::TIMESTAMP AS ts_ninf_short;
+SELECT 'infinity'::TIMESTAMP AS ts_inf, 'infinity'::TIMESTAMPTZ AS tz_inf, '-infinity'::TIMESTAMPTZ AS tz_ninf;
+SELECT 'infinity'::TIMESTAMP_NS AS ns_inf, '-infinity'::TIMESTAMP_MS AS ms_ninf, '-infinity'::TIMESTAMP_S AS s_ninf, 'infinity'::TIMESTAMPTZ_NS AS tzns_inf;
+```
+
+```text
+SET
+  d_inf   |  d_ninf
+----------+-----------
+ infinity | -infinity
+(1 row)
+
+ d_inf_short | d_inf_case | ts_ninf_short
+-------------+------------+---------------
+ infinity    | infinity   | -infinity
+(1 row)
+
+  ts_inf  |  tz_inf  |  tz_ninf
+----------+----------+-----------
+ infinity | infinity | -infinity
+(1 row)
+
+  ns_inf  |  ms_ninf  |  s_ninf   | tzns_inf
+----------+-----------+-----------+----------
+ infinity | -infinity | -infinity | infinity
+(1 row)
+```
+
+- Text output is always the lowercase `infinity` / `-infinity`, with no offset or zone; a `TIMESTAMPTZ` infinite value has no `+00` either.
+- Precision variants share the same sentinels: `TIMESTAMP_NS 'infinity'` and `TIMESTAMP_S '-infinity'` both work and display as `infinity` / `-infinity`.
+- `infinity` and `-infinity` are date/time special values, not strings: `'infinity'::DATE = 'infinity'::DATE` is true, and `isfinite` tells them apart from finite dates.
+
+A date/time literal that cannot be parsed reports `22P02`; for example `'now'` does not cast to `DATE`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT 'now'::DATE AS d;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+- No relative-time keywords are parsed: `'now'` and `'today'` report `22P02` for `::DATE` or `::TIMESTAMP` as well; use `now()` or `CURRENT_TIMESTAMP` for the current time.
+- The SQLSTATE shows in psql's `ERROR:  22P02` line; in script files it may carry a `psql:<file>:<line>:` prefix that you remove before copying into a page.
+
+## 3. Finiteness and comparison
+
+`isfinite(<date/time value>)` tests whether a value is finite: it returns `t` for finite values and `f` for both `infinity` and `-infinity`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT isfinite(DATE 'infinity') AS d_inf, isfinite(DATE '-infinity') AS d_ninf, isfinite(DATE '2026-01-01') AS d_ok;
+SELECT isfinite(TIMESTAMP 'infinity') AS ts_inf, isfinite(TIMESTAMPTZ '-infinity') AS tz_ninf, isfinite(TIMESTAMP '2026-01-01 00:00:00') AS ts_ok;
+```
+
+```text
+SET
+ d_inf | d_ninf | d_ok
+-------+--------+------
+ f     | f      | t
+(1 row)
+
+ ts_inf | tz_ninf | ts_ok
+--------+---------+-------
+ f      | f       | t
+(1 row)
+```
+
+- `isfinite` accepts `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_S`, `TIMESTAMP_MS` and `TIMESTAMP_NS`; there is no overload for `TIMESTAMPTZ_NS` or `TIME`, which report `42883` (section 8).
+- Filter finite rows with `isfinite(d)` rather than `d <> 'infinity'`: `infinity` and `-infinity` are distinct values and must both be checked.
+
+Comparisons and ordering put `-infinity` before all finite values and `infinity` after them; within one type they compare directly with finite values:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT DATE '-infinity' < DATE '2026-01-01' AS lt_ok, TIMESTAMP 'infinity' > TIMESTAMP '2026-01-01 00:00:00' AS gt_ok, DATE 'infinity' = DATE 'infinity' AS eq_inf;
+```
+
+```text
+SET
+ lt_ok | gt_ok | eq_inf
+-------+-------+--------
+ t     | t     | t
+(1 row)
+```
+
+- Within one type `-infinity < finite < infinity`; `= 'infinity'` works, but excluding both infinite values still needs `isfinite`.
+- Cross-type comparisons (for example `DATE 'infinity' < TIMESTAMP 'infinity'`) compare values of the common type; rely on the measured output, not on an assumed implicit cast direction.
+
+## 4. Arithmetic on infinity
+
+Adding or subtracting an `INTERVAL` from an infinite value does not make it finite; it stays infinite in the same direction:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT DATE 'infinity' + INTERVAL '1 day' AS d_plus, DATE '-infinity' - INTERVAL '1 day' AS d_minus;
+SELECT TIMESTAMP 'infinity' + INTERVAL '1 hour' AS ts_plus, TIMESTAMPTZ '-infinity' + INTERVAL '1 hour' AS tz_plus;
+SELECT DATE '2026-01-01' + INTERVAL '1 day' AS d_ok;
+```
+
+```text
+SET
+  d_plus  |  d_minus
+----------+-----------
+ infinity | -infinity
+(1 row)
+
+ ts_plus  |  tz_plus
+----------+-----------
+ infinity | -infinity
+(1 row)
+
+        d_ok
+---------------------
+ 2026-01-02 00:00:00
+(1 row)
+```
+
+- An infinite value plus or minus an `INTERVAL` stays `infinity` / `-infinity`; `DATE + INTERVAL` yields a `TIMESTAMP`, which is why `d_ok` displays as `2026-01-02 00:00:00`.
+- Subtracting two timestamps is not about infinite values: `infinity - finite` reports `22P02` (section 8), so do not use subtraction to measure "how far away".
+- To compute the distance between a finite value and an infinite one, decide the direction first and pick the endpoint, or subtract only rows where `isfinite(t)` holds.
+
+## 5. Storing infinity in a table
+
+`infinity` is a storable column value; ordering, `min`/`max` and `BETWEEN` all follow the order from section 3:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.temporal_bounds;
+PURGE TABLE IF EXISTS public.temporal_bounds;
+CREATE TABLE public.temporal_bounds (id INTEGER, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ);
+INSERT INTO public.temporal_bounds VALUES
+  (1, DATE '2026-01-01', TIMESTAMP '2026-01-01 00:00:00', TIMESTAMPTZ '2026-01-01 00:00:00+00'),
+  (2, DATE 'infinity', TIMESTAMP 'infinity', TIMESTAMPTZ 'infinity'),
+  (3, DATE '-infinity', TIMESTAMP '-infinity', TIMESTAMPTZ '-infinity');
+SELECT id, d, ts, tz FROM public.temporal_bounds ORDER BY d, id;
+SELECT min(d) AS min_d, max(d) AS max_d, count(*) FILTER (WHERE isfinite(d)) AS finite_rows FROM public.temporal_bounds;
+SELECT id FROM public.temporal_bounds WHERE d BETWEEN DATE '2026-01-01' AND DATE 'infinity' ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |     d      |         ts          |           tz
+----+------------+---------------------+------------------------
+  3 | -infinity  | -infinity           | -infinity
+  1 | 2026-01-01 | 2026-01-01 00:00:00 | 2026-01-01 00:00:00+00
+  2 | infinity   | infinity            | infinity
+(3 rows)
+
+   min_d   |  max_d   | finite_rows
+-----------+----------+-------------
+ -infinity | infinity |           1
+(1 row)
+
+ id
+----
+  1
+  2
+(2 rows)
+```
+
+- `ORDER BY d` puts `-infinity` first and `infinity` last; `min` and `max` return the endpoints themselves.
+- `count(*) FILTER (WHERE isfinite(d))` counts finite rows only; `BETWEEN '2026-01-01' AND 'infinity'` includes the `infinity` row and excludes `-infinity`.
+- `public.temporal_bounds` can be dropped with `DROP TABLE public.temporal_bounds;` afterwards; dropping/purging an old same-name table first is what makes the example re-runnable.
+
+## 6. Display and conversion of nanosecond-precision types
+
+`TIMESTAMP_NS` keeps nine fractional digits when displayed; converting to `TIMESTAMP` (microseconds) rounds digits seven to nine into six decimals:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT '2026-01-01 12:00:00.123456789'::TIMESTAMP_NS AS ns, '2026-01-01 12:00:00.123456789'::TIMESTAMP_NS::TIMESTAMP AS ts;
+SELECT '2026-01-01 12:00:00.1234564'::TIMESTAMP_NS::TIMESTAMP AS down, '2026-01-01 12:00:00.1234565'::TIMESTAMP_NS::TIMESTAMP AS half_up;
+SELECT '12:34:56.123456789'::TIME_NS AS t_ns, '12:34:56.123456789'::TIME_NS::TIME AS t;
+```
+
+```text
+SET
+              ns               |             ts
+-------------------------------+----------------------------
+ 2026-01-01 12:00:00.123456789 | 2026-01-01 12:00:00.123457
+(1 row)
+
+            down            |          half_up
+----------------------------+----------------------------
+ 2026-01-01 12:00:00.123456 | 2026-01-01 12:00:00.123457
+(1 row)
+
+        t_ns        |        t
+--------------------+-----------------
+ 12:34:56.123456789 | 12:34:56.123457
+(1 row)
+```
+
+- `…123456789` becomes `…123457` in microseconds; `…1234564` rounds down and `…1234565` rounds up — ties round half away from zero, not banker's rounding.
+- `TIME_NS` and `TIME` behave like `TIMESTAMP_NS` and `TIMESTAMP`: nine digits on display, rounded to six on cast.
+- Keep nanosecond precision in the `_NS` type: once converted to a microsecond type, or sent in the binary wire format, the nanosecond digits are rounded to microseconds.
+
+`TIMESTAMPTZ_NS` displays in the session time zone; binary encoding and comparison do not depend on the session zone (section 7):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT '2025-01-02 12:34:56.123456789+01'::TIMESTAMPTZ_NS AS tz_ns;
+SET timezone = 'Asia/Shanghai';
+SELECT '2025-01-02 12:34:56.123456789+01'::TIMESTAMPTZ_NS AS tz_ns_shanghai;
+RESET timezone;
+```
+
+```text
+SET
+              tz_ns
+----------------------------------
+ 2025-01-02 11:34:56.123456789+00
+(1 row)
+
+SET
+          tz_ns_shanghai
+----------------------------------
+ 2025-01-02 19:34:56.123456789+08
+(1 row)
+
+RESET
+```
+
+- The `+01` in the literal is the input zone; display uses the session zone: `11:34:56…+00` under `UTC`, `19:34:56…+08` under `Asia/Shanghai`.
+- `SET timezone` / `RESET timezone` are session-level settings; `RESET` restores the default and reports the `RESET` tag.
+- Display always carries nine fractional digits (when present) and a two-digit offset such as `+00` or `+08`.
+
+Which precision conversions work and which do not, as measured:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT CAST(TIMESTAMPTZ_NS '2025-01-02 12:34:56.123456789+01' AS TIMESTAMPTZ) AS to_tz;
+SELECT CAST(TIMESTAMPTZ_NS '2025-01-02 12:34:56.123456789+01' AS TIMESTAMP_NS) AS to_ts_ns;
+SELECT CAST(TIMESTAMP_NS '2025-01-02 12:34:56.123456789' AS TIMESTAMP_MS) AS to_ms, CAST(TIMESTAMP_NS '2025-01-02 12:34:56.123456789' AS TIMESTAMP) AS to_ts;
+SELECT CAST(TIMESTAMPTZ '2025-01-02 12:34:56.123456+00' AS TIMESTAMPTZ_NS) AS tz_to_ns;
+```
+
+```text
+SET
+             to_tz
+-------------------------------
+ 2025-01-02 11:34:56.123457+00
+(1 row)
+
+           to_ts_ns
+-------------------------------
+ 2025-01-02 11:34:56.123456789
+(1 row)
+
+          to_ms          |           to_ts
+-------------------------+----------------------------
+ 2025-01-02 12:34:56.123 | 2025-01-02 12:34:56.123457
+(1 row)
+
+           tz_to_ns
+-------------------------------
+ 2025-01-02 12:34:56.123456+00
+(1 row)
+```
+
+- Working directions: `TIMESTAMPTZ_NS` → `TIMESTAMPTZ` (converted to UTC and rounded to microseconds), `TIMESTAMPTZ_NS` → `TIMESTAMP_NS` (offset dropped, nanoseconds kept), `TIMESTAMP_NS` → `TIMESTAMP_MS` / `TIMESTAMP` / `TIMESTAMP_NS`, and `TIMESTAMPTZ` → `TIMESTAMPTZ_NS` (zero nanoseconds filled in).
+- Failing directions: `TIMESTAMPTZ_NS` → `TIMESTAMP` and `TIMESTAMP_NS` → `TIMESTAMP_S`, both `22P02` (section 8).
+- Converting a microsecond type into a nanosecond type loses nothing and adds zeros: `TIMESTAMPTZ → TIMESTAMPTZ_NS` turns `…123456` into `…123456000`.
+
+## 7. Binary encoding on the wire
+
+With `Bind` result format code `1`, date/time values are sent as PostgreSQL fixed-width integers: `DATE` is days from 2000-01-01 (4 bytes), `TIMESTAMP` and `TIMESTAMPTZ` are microseconds from 2000-01-01 (8 bytes). Infinite values use the integer minimum/maximum as sentinels instead of an offset:
+
+```text
+RowDescription d:date(fmt=1) dn:date(fmt=1)
+DataRow d=7fffffff dn=80000000
+RowDescription ts:timestamp(fmt=1) tsn:timestamp(fmt=1)
+DataRow ts=7fffffffffffffff tsn=8000000000000000
+RowDescription tz:timestamptz(fmt=1) tzn:timestamptz(fmt=1)
+DataRow tz=7fffffffffffffff tzn=8000000000000000
+```
+
+- `DATE 'infinity'` is `7fffffff` (`INT32_MAX`) and `DATE '-infinity'` is `80000000` (`INT32_MIN`).
+- For `TIMESTAMP` and `TIMESTAMPTZ`, `infinity` is `7fffffffffffffff` (`INT64_MAX`) and `-infinity` is `8000000000000000` (`INT64_MIN`).
+- Sentinels do not depend on range arithmetic and never collide with a finite date: the largest finite `DATE` offset is `7fffd531`, still below `7fffffff`.
+
+`TIMESTAMP_S`, `TIMESTAMP_MS` and `TIMESTAMP_NS` send infinite values with the same `timestamp` 8-byte sentinel; their OID is `timestamp` regardless of precision:
+
+```text
+RowDescription ts_s:timestamp(fmt=1) ts_ms:timestamp(fmt=1) ts_ns:timestamp(fmt=1) tz_ns:timestamptz(fmt=1)
+DataRow ts_s=8000000000000000 ts_ms=7fffffffffffffff ts_ns=7fffffffffffffff tz_ns=8000000000000000
+```
+
+- `TIMESTAMP_S '-infinity'` and `TIMESTAMP_MS 'infinity'` send `8000000000000000` and `7fffffffffffffff`.
+- `TIMESTAMP_NS 'infinity'` sends `7fffffffffffffff`; `TIMESTAMPTZ_NS '-infinity'` has OID `timestamptz` and sends `8000000000000000`.
+- Clients decode by OID (`date` 1082, `timestamp` 1114, `timestamptz` 1184); they do not need to distinguish `_S`/`_MS`/`_NS`.
+
+A finite `TIMESTAMPTZ_NS` is sent as a microsecond offset: nanoseconds are rounded to microseconds, then the 2000-01-01 microsecond offset is subtracted:
+
+```text
+RowDescription tz_ns:timestamptz(fmt=1) tz:timestamptz(fmt=1)
+DataRow tz_ns=0002cdb651f43a41 tz=0002cdb72887de40
+```
+
+- `'2025-01-02 12:34:56.123456789+01'::TIMESTAMPTZ_NS` is first converted to UTC `11:34:56.123456789`, then rounded to `11:34:56.123457`, giving `0002cdb651f43a41` (789132896123457 microseconds) — the same bytes as `'2025-01-02 11:34:56.123457+00'::TIMESTAMPTZ`.
+- The matching microsecond-precision `TIMESTAMPTZ` is `0002cdb72887de40` (789132896123456 microseconds); the two differ by exactly the 1 microsecond that rounding carried.
+- The session time zone does not change the bytes: after `SET timezone = 'Asia/Shanghai'`, the same probe on the same row still returns `tz_ns=0002cdb651f43a41`.
+
+The same microsecond rounding appears for `TIMESTAMP_NS`: `…123456789` gives `ts_ns=0002cdb72887de41`, one microsecond above the `0002cdb72887de40` of the equal `TIMESTAMP`.
+
+Infinite elements inside arrays use the same sentinel as scalars, with the element length matching the element type:
+
+```text
+RowDescription d_arr:date[](fmt=1)
+DataRow d_arr=00000001000000000000043a0000000200000001000000047fffffff0000000480000000
+RowDescription ts_arr:timestamp[](fmt=1)
+DataRow ts_arr=00000001000000000000045a0000000200000001000000087fffffffffffffff000000088000000000000000
+RowDescription tz_arr:timestamptz[](fmt=1)
+DataRow tz_arr=0000000100000000000004a00000000100000001000000087fffffffffffffff
+```
+
+- `['infinity'::DATE, '-infinity'::DATE]` has two 4-byte elements after the array header: `7fffffff` and `80000000`; the array OID is `date[]` (1182).
+- `['infinity'::TIMESTAMP, '-infinity'::TIMESTAMP]` has two 8-byte elements: `7fffffffffffffff` and `8000000000000000`; the array OID is `timestamp[]` (1115).
+- `['infinity'::TIMESTAMPTZ]` has array OID `timestamptz[]` (1185) and an 8-byte sentinel; `TIMESTAMPTZ_NS` elements are carried under the same `timestamptz[]` OID with microsecond offsets, so `['2025-01-02 12:34:56.123456789+01'::TIMESTAMPTZ_NS]` has element `0002cdb651f43a41`.
+- In text format (format code `0`) the same column displays as `{infinity,-infinity}`; there are no braces in binary, only dimension and element sections, laid out as described in section 8 of [Binary result format](/en/sql-language/guides/binary-result-format/).
+
+## 8. Error branches
+
+- **Subtracting infinite values**: subtracting two timestamps reports `22P02` when either side is infinite; it does not return an infinite difference.
+- **Unparsable literals**: non-date text such as `'now'::DATE` reports `22P02`.
+- **Out of range**: one day beyond the `TIMESTAMP_NS` lower bound still reports `22P02`; past the `TIMESTAMPTZ_NS` upper bound reports `22008`.
+- **Missing overloads**: `isfinite` has no overload for `TIMESTAMPTZ_NS` or `TIME`; calling it reports `42883`.
+- **Unsupported casts**: `TIMESTAMPTZ_NS → TIMESTAMP` and `TIMESTAMP_NS → TIMESTAMP_S` report `22P02`.
+
+Subtracting infinite values, captured as its own block with `-- ERROR:` above the failing statement:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT TIMESTAMP 'infinity' - TIMESTAMP '2026-01-01 00:00:00' AS ts_diff;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+The `-infinity` side reports `22P02` as well:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT TIMESTAMPTZ '-infinity' - TIMESTAMPTZ '2026-01-01 00:00:00+00' AS tz_diff;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+## 9. Limits and checklist
+
+- `infinity` and `-infinity` only exist for `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` and their `_S`/`_MS`/`_NS` precision types; `TIME` and `TIME_NS` have no infinite value and `isfinite` rejects them (`42883`).
+- `isfinite` does not accept `TIMESTAMPTZ_NS`; cast to `TIMESTAMPTZ` first to test it (that rounds to microseconds but does not change finiteness).
+- Nanosecond precision lives only in `TIMESTAMP_NS`, `TIMESTAMPTZ_NS` and `TIME_NS`; casting to microsecond types or using the binary result format rounds, and a carry from digit seven changes the microsecond value.
+- The valid `TIMESTAMP_NS` interval is `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775806`; confirm historical dates fit before choosing the `_NS` type.
+- `TIMESTAMPTZ_NS` does not cast directly to `TIMESTAMP`; use `TIMESTAMPTZ` for a microsecond timestamp target, or go through `TIMESTAMP_NS` first.
+- `SET timezone` only changes text display, not binary bytes or comparison; across time zones rely on the UTC offset and the OID.
+
+Checklist:
+
+1. Store "so far / no upper bound" as `DATE`/`TIMESTAMP` `infinity`, not a magic value like `9999-12-31`; filter finite rows with `isfinite(d)`.
+2. Declare nanosecond time columns as `TIMESTAMP_NS` or `TIMESTAMPTZ_NS`, and make sure stored values fall between `1677-09-21` and `2262-04-11`.
+3. When decoding binary results, handle per OID: `date` `7fffffff`/`80000000` and `timestamp`/`timestamptz` `7fffffffffffffff`/`8000000000000000` are infinite sentinels.
+4. Do not subtract timestamps that may be infinite to get a difference; check `isfinite` first, then use `date_diff` or a bounded interval.
+5. Check the conversion direction before casting: `TIMESTAMPTZ_NS → TIMESTAMP` and `TIMESTAMP_NS → TIMESTAMP_S` report `22P02`.
+
+## 10. Related
+
+- [Date and time](/en/tutorial/datetime/): a first walk through date/time types, truncation and bucketing, and time zones.
+- [Composite types and date-time guide](/en/sql-language/guides/compound-types-and-datetime/): parsing, formatting, bucketing and filter patterns for date/time.
+- [Binary result format](/en/sql-language/guides/binary-result-format/): per-column layout of the `Bind` binary result format, OID mapping and array dimension sections.
+- [Casts](/en/tutorial/casts/): rounding, precision and implicit boundaries of `CAST` and `::`.
+- [Date-time functions](/en/sql-language/functions-and-operators/datetime/): signatures and examples for `isfinite`, `date_part`, `date_diff`, `epoch`, `strftime`.
+- [Error codes](/en/appendixes/errors/): conditions and scenarios for `22P02`, `22008` and `42883`.

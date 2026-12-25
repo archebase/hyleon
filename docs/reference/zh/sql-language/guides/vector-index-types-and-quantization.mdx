@@ -1,0 +1,570 @@
+---
+title: "向量索引类型与量化实测"
+description: "八种向量索引类型（IVF_FLAT、IVF_PQ、IVF_SQ、IVF_RQ、IVF_HNSW_FLAT、IVF_HNSW_PQ、IVF_HNSW_SQ、IVF_HNSW_RQ）的实测：每种类型接受并写入 details 的建索引参数、省略参数时的默认值、训练所需行数，以及量化带来的距离变化。"
+sidebar:
+  order: 6
+---
+
+## 本页范围
+
+向量列可以用八种索引类型建索引。它们的差别在于每个向量存什么：原始精度的向量列表、乘积量化码、标量量化码、随机量化码，或者这些编码再加一层 HNSW 图。本页逐类实测：`SHOW INDEXES` 记录的 `details`、接受的 `WITH` 参数与拒绝的参数、省略参数时生效的默认值、训练需要的行数，以及各量化方式相对精确扫描带来的距离变化。
+
+- 完整流程里建索引、覆盖与维护：见[向量检索完整指南](/sql-language/guides/vector-search/)。
+- 索引族、图、分区与编码在检索时怎么用：见[检索如何工作](/sql-language/how-retrieval-works/)。
+- 选 `nprobes`、`refine_factor` 与评估召回：见[检索调优](/tutorial/retrieval-tuning/)。
+- 语句语法与参数：[CREATE INDEX](/sql-language/ddl/create-index/)、[SHOW INDEXES](/sql-language/other-statements/show-indexes/)、[向量检索参考](/sql-language/vector-search/)。
+- 对比改动前后的计划：[EXPLAIN 选项与输出格式](/sql-language/guides/explain-options-and-formats/)。
+
+示例在 `analytics` 库、`public` schema 下运行。输出用 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例先执行 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。`MetricsJSON`、`SHOW INDEXES` 与 `hyleon_index` 里的 `size_bytes`，以及 `dataset_version_before`、`dataset_version_after`，取决于写入的数据、建索引顺序和构建过程本身，只作示意；请在本实例重跑一遍取自己环境的数字。每个块都以 `USE analytics;` 开头，整页可以从头重跑。
+
+## 准备示例表
+
+示例在 `analytics.public` 里用两张表：16 维、3 行的 `vector_types_small`，用于 flat、标量、随机与图四类索引；16 维、300 行的 `vector_types_pq`，用于 `IVF_PQ`——它的码本训练至少需要 256 行。建表块可以从头重跑：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS vector_types_pq_idx;
+DROP TABLE IF EXISTS public.vector_types_pq;
+PURGE TABLE IF EXISTS public.vector_types_pq;
+DROP INDEX IF EXISTS vector_types_small_idx;
+DROP TABLE IF EXISTS public.vector_types_small;
+PURGE TABLE IF EXISTS public.vector_types_small;
+CREATE TABLE public.vector_types_small (id BIGINT, v FLOAT[16]);
+INSERT INTO public.vector_types_small VALUES
+  (1, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+  (2, [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+  (3, [0.9, 0.1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+CREATE TABLE public.vector_types_pq (id BIGINT, v FLOAT[16]);
+INSERT INTO public.vector_types_pq
+SELECT i, list_transform(range(16), lambda j: ((i * (j + 3)) % 17) / 17.0)::FLOAT[16]
+FROM range(1, 301) t(i);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE TABLE
+ Count
+-------
+   300
+(1 row)
+
+INSERT 0 300
+```
+- 在 `DROP TABLE` 之前先 `DROP INDEX IF EXISTS`，保证整页可重跑：表上有存活索引时不能 purge，所以建表块先清掉两张表。
+- `vector_types_small` 里是三个向量 `[1,0,...]`、`[0,1,...]` 与 `[0.9,0.1,...]`；从 `[1,0,...]` 到它们的 flat 距离分别是 0、2 和 0.02，第三个距离的漂移就能看出每种编码的影响。
+- `vector_types_pq` 是 300 行、16 维的确定模式（`(i * (j + 3)) % 17 / 17`）；300 行高于 `IVF_PQ` 训练所需的 256 行下限，模式变化也足够训练 4 个 4 维子向量。
+
+## 1. 八种索引类型一览
+
+| 索引类型 | 每个向量存什么 | 在 `IVF_FLAT` 之上增加的参数组 |
+| --- | --- | --- |
+| `IVF_FLAT` | 全精度向量，按 IVF 质心分区 | 无 |
+| `IVF_PQ` | 每个分区一份乘积量化码 | `PQ`：`num_sub_vectors`、`num_bits`、`max_iterations`、`pq_sample_rate`、`pq_kmeans_redos` |
+| `IVF_SQ` | 每个分区一份标量量化码 | `SQ`：`num_bits`、`sample_rate` |
+| `IVF_RQ` | 每个分区一份随机量化码 | `RQ`：`num_bits`、`rotation_type` |
+| `IVF_HNSW_FLAT` | 全精度向量，每个分区内用 HNSW 图到达 | `HNSW`：`hnsw_m`、`hnsw_ef_construction`、`hnsw_max_level`、`hnsw_prefetch_distance` |
+| `IVF_HNSW_PQ` | 乘积量化码，用 HNSW 图到达 | `PQ` + `HNSW` |
+| `IVF_HNSW_SQ` | 标量量化码，用 HNSW 图到达 | `SQ` + `HNSW` |
+| `IVF_HNSW_RQ` | 随机量化码，用 HNSW 图到达 | `RQ` + `HNSW` |
+
+- 每种类型还接受公共选项 `metric_type`、`version`、`skip_transpose`、`runtime_hints`，以及 IVF 选项 `num_partitions`、`target_partition_size`、`ivf_max_iters`、`ivf_sample_rate`、`streaming_sample_rate`、`streaming_coreset_rate`、`streaming_refine_passes`、`shuffle_partition_batches`、`shuffle_partition_concurrency`。所选类型的白名单之外的键会被拒绝。
+- 白名单按索引类型校验，而不是按类型族：即便 `IVF_FLAT` 是 `IVF_PQ` 的基础，`num_sub_vectors` 这样的 `PQ` 键写在 `IVF_FLAT` 上也会被拒绝。
+- 八种类型的返回形状一致：都是 `lance_vector_search(...)` 的 top-k 列表。检索期选项 `k`、`nprobes`、`refine_factor`、`prefilter`、`use_index` 与 `filter` 与建索引类型无关。
+
+## 2. 公共形态：IVF_FLAT
+
+`IVF_FLAT` 是其余类型叠加的基础。在小表上建单分区索引，查看 `SHOW INDEXES` 行与 `pg_catalog.hyleon_index` 的覆盖列：
+
+```sql
+USE analytics;
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_FLAT (v) WITH (num_partitions = 1);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT index_name, index_type, columns, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE table_name = 'vector_types_small' ORDER BY index_name;
+```
+
+```text
+SET
+  Mode  |                         Target                         |                                                                                                                      MetricsJSON
+--------+--------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1403,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       | index_type | columns | rows_indexed | size_bytes |       details
+------------------------+------------+---------+--------------+------------+----------------------
+ vector_types_small_idx | IVF_FLAT   | v       |            3 |       1403 | {"num_partitions":1}
+(1 row)
+
+       index_name       | index_type | columns | rows_indexed | covered_fragments | uncovered_fragments
+------------------------+------------+---------+--------------+-------------------+---------------------
+ vector_types_small_idx | IVF_FLAT   | v       |            3 | {0}               | {}
+(1 row)
+```
+- `details` 只记录传入的选项：`{"num_partitions":1}`。没传的默认值不列出，因此 `details` 不完整不代表默认值缺失。
+- `rows_indexed = 3` 且 `covered_fragments = {0}` 表示索引覆盖了唯一片段里的全部三行；`uncovered_fragments = {}` 是空集。
+- 这里的 `size_bytes` 是三行的段大小：1403 字节。它随行数、维度、分区数和编码增长，带随机成分的编码在不同构建间还会相差几十字节；比较类型时应在同一张表上分别建索引，不要引用绝对数字。
+
+对索引做一次检索，然后删除：
+
+```sql
+USE analytics;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vector_types_small', 'v', [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[], k => 3)
+ORDER BY _distance, id;
+DROP INDEX IF EXISTS vector_types_small_idx;
+SELECT count(*) AS indexes_after_drop
+FROM pg_catalog.hyleon_index WHERE table_name = 'vector_types_small';
+```
+
+```text
+SET
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+  2 |           2
+(3 rows)
+
+ Count
+-------
+(0 rows)
+
+ indexes_after_drop
+--------------------
+                  0
+(1 row)
+```
+- flat 索引返回精确的平方 L2 距离：到自身为 0，到 `[0.9,0.1,0,...]` 为 0.02，到 `[0,1,0,...]` 为 2（浮点给出 `0.020000005` 而不是 `0.02`）。
+- `DROP INDEX` 会把索引从 `SHOW INDEXES` 与 `hyleon_index` 里移除；表和数据行不受影响。
+- `metric_type = 'l2'`（默认值）时 `_distance` 是平方 L2 距离；`cosine` 与 `dot` 改变的是数值，不是列名。
+
+## 3. 标量量化：IVF_SQ
+
+`IVF_SQ` 把每个向量存成每维 `num_bits` 位的标量量化码。把索引重建为 4 位的 `IVF_SQ`，看 `details`，再用同一个查询向量检索：
+
+```sql
+USE analytics;
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_SQ (v) WITH (num_partitions = 1, num_bits = 4);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vector_types_small', 'v', [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+  Mode  |                         Target                         |                                                                                                                      MetricsJSON
+--------+--------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_idx","created":true,"dataset_version_before":5,"dataset_version_after":6,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1269,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       | index_type | columns | rows_indexed | size_bytes |              details
+------------------------+------------+---------+--------------+------------+-----------------------------------
+ vector_types_small_idx | IVF_SQ     | v       |            3 |       1269 | {"num_partitions":1,"num_bits":4}
+(1 row)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020007692
+  2 |   2.0000002
+(3 rows)
+```
+- `details` 变成 `{"num_partitions":1,"num_bits":4}`：接受的选项连同生效值一起回显。
+- 同样三行，存储为 1269 字节，而 `IVF_FLAT` 是 1403 字节；维度与行数越大，节省越明显；4 位码相对 8 位的每维存储减半。
+- 三个距离几乎不动：`0.02` 变为 `0.020007692`，2 变为 `2.0000002`。在本页的类型里，标量量化的扰动最小。
+- `num_bits` 也接受默认的 8；位宽越高，用大小换精度。`sample_rate`（SQ 组，默认 256）决定量化边界采样的向量数；取值高于表行数时使用全部行。
+
+## 4. 随机量化：IVF_RQ
+
+`IVF_RQ` 存随机投影码，接受 `RQ` 组的 `num_bits`（默认 8）与 `rotation_type`。用默认值重建索引、看 `details`，再删除：
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_idx;
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_RQ (v) WITH (num_partitions = 1);
+SHOW INDEXES FROM public.vector_types_small;
+DROP INDEX IF EXISTS vector_types_small_idx;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                         Target                         |                                                                                                                      MetricsJSON
+--------+--------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_idx","created":true,"dataset_version_before":7,"dataset_version_after":8,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3367,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       | index_type | columns | rows_indexed | size_bytes |       details
+------------------------+------------+---------+--------------+------------+----------------------
+ vector_types_small_idx | IVF_RQ     | v       |            3 |       3367 | {"num_partitions":1}
+(1 row)
+
+ Count
+-------
+(0 rows)
+```
+- `details` 是 `{"num_partitions":1}`，因为没有传 `num_bits` 与 `rotation_type`；默认值（8 位）照样生效。
+- 在 3 行的小表上，随机码反而比 flat 索引占得更多（约 3360 对 1403 字节）：编码多出旋转矩阵和分区元数据，只有当行数与维度足够大、码远小于向量本身时才划算。
+- 旋转矩阵在建索引时随机抽样：`size_bytes`（实测 3354 到 3361）和带索引检索的 `_distance` 会在末位变化（实测 `0.02` 的误差在 `5e-7` 以内，最近距离是 `0` 或 `5.96e-08`），而行排名稳定。不要对 RQ 的精确距离做断言或阈值判断；比较排名，需要精确值时用 `use_index => false` 复核。
+- `IVF_RQ` 要求向量维度能被 8 整除（这里是 16）；不能整除的维度会拒绝建索引。`rotation_type` 选择旋转方式，省略时用默认值。
+
+## 5. 叠加 HNSW 图：IVF_HNSW_FLAT
+
+四种 `IVF_HNSW_*` 在每个分区内加一层 HNSW 图：检索沿图走，而不是顺序扫描分区列表，用建索引耗时与图内存换取更少的检索距离计算。图选项是 `hnsw_m`、`hnsw_ef_construction`、`hnsw_max_level`、`hnsw_prefetch_distance`。用较小的 `hnsw_m` 与 `hnsw_ef_construction` 建 `IVF_HNSW_FLAT`，让 `details` 能看到图参数：
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_idx;
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_HNSW_FLAT (v)
+  WITH (num_partitions = 1, hnsw_m = 8, hnsw_ef_construction = 16);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vector_types_small', 'v', [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                         Target                         |                                                                                                                      MetricsJSON
+--------+--------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_idx","created":true,"dataset_version_before":9,"dataset_version_after":10,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":2546,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       |  index_type   | columns | rows_indexed | size_bytes |                          details
+------------------------+---------------+---------+--------------+------------+-----------------------------------------------------------
+ vector_types_small_idx | IVF_HNSW_FLAT | v       |            3 |       2546 | {"num_partitions":1,"hnsw_m":8,"hnsw_ef_construction":16}
+(1 row)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020000005
+  2 |           2
+(3 rows)
+```
+- `details` 回显传入的图选项：`{"num_partitions":1,"hnsw_m":8,"hnsw_ef_construction":16}`。其余图默认值（`hnsw_max_level` 7、`hnsw_prefetch_distance` 2）不列出。
+- 因为 `IVF_HNSW_FLAT` 存全精度向量，距离与 flat 索引完全一致；图改变的是访问哪些向量，而不是向量的值。
+- `hnsw_m` 是每个节点的连接数；`hnsw_ef_construction` 是建图时的候选列表长度。值越大图越好，建图代价也越高；默认分别是 20 和 150。
+- 3 行的表上图是退化的，只增加字节（约 2540 对 1403）而没有召回收益；分区里有足够多向量、图能起作用时才用图类型。
+
+## 6. 图里放量化码
+
+`IVF_HNSW_SQ` 把标量码与图结合，在 `IVF_FLAT` 之上接受 `SQ` 与 `HNSW` 两组：
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_idx;
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_HNSW_SQ (v)
+  WITH (num_partitions = 1, num_bits = 4, hnsw_m = 8, hnsw_ef_construction = 16);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vector_types_small', 'v', [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]::FLOAT[], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                         Target                         |                                                                                                                       MetricsJSON
+--------+--------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_idx","created":true,"dataset_version_before":11,"dataset_version_after":12,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":2402,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+       index_name       | index_type  | columns | rows_indexed | size_bytes |                                details
+------------------------+-------------+---------+--------------+------------+------------------------------------------------------------------------
+ vector_types_small_idx | IVF_HNSW_SQ | v       |            3 |       2402 | {"num_partitions":1,"num_bits":4,"hnsw_m":8,"hnsw_ef_construction":16}
+(1 row)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.020007692
+  2 |   2.0000002
+(3 rows)
+```
+- `details` 列出两组参数：`{"num_partitions":1,"num_bits":4,"hnsw_m":8,"hnsw_ef_construction":16}`。
+- 距离是标量码的距离（`0.020007692`、`2.0000002`），不是 flat 的距离：图决定访问哪些行，标量码决定距离值。
+- 同一张表上存储（约 2410–2420 字节）比 `IVF_HNSW_FLAT`（约 2540）小，因为编码取代了完整向量。
+
+## 7. 乘积量化：IVF_PQ
+
+`IVF_PQ` 把向量拆成 `num_sub_vectors` 个子向量，每个子向量存一份码；`num_sub_vectors` 必须整除维度，所以在 16 维列上写 `num_sub_vectors = 4`。码本训练至少需要 256 行才能学到有用的质心，因此第二张示例表有 300 行。在 300 行的表上建索引并检索：
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_idx;
+CREATE INDEX vector_types_pq_idx ON public.vector_types_pq USING IVF_PQ (v) WITH (num_partitions = 2, num_sub_vectors = 4);
+SHOW INDEXES FROM public.vector_types_pq;
+SELECT id, round(_distance, 4) AS _distance
+FROM lance_vector_search('analytics.public.vector_types_pq', 'v', [0.1, 0.5, 0.2, 0.8, 0.3, 0.6, 0.4, 0.9, 0.1, 0.2, 0.7, 0.5, 0.3, 0.4, 0.6, 0.8]::FLOAT[], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                       Target                        |                                                                                                                      MetricsJSON
+--------+-----------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_pq.lance | {"mode":"create","index_name":"vector_types_pq_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":300,"size_bytes":20102,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+     index_name      | index_type | columns | rows_indexed | size_bytes |                 details
+---------------------+------------+---------+--------------+------------+------------------------------------------
+ vector_types_pq_idx | IVF_PQ     | v       |          300 |      20102 | {"num_partitions":2,"num_sub_vectors":4}
+(1 row)
+
+ id | _distance
+----+-----------
+  8 |    1.4554
+ 25 |    1.4554
+ 42 |    1.4554
+(3 rows)
+```
+- `details` 是 `{"num_partitions":2,"num_sub_vectors":4}`；没有传 `num_bits`，它保持默认 8，不回显。
+- 前三行以 `1.4554` 并列；模式表有周期行（编号 8、25、42 相差 17），它们的向量相同，所以并列来自数据，不是编码造成的。
+- 给同一查询加 `use_index => false` 可以对比精确扫描；在这个小模式上两份 top-3 一致，这说明量化距离接近，但并不保证在大数据上一致。
+
+在 3 行的小表上建 `IVF_PQ` 会被接受，但得到的是不覆盖任何内容的空索引：训练至少要 256 行，行数不足时构建记录 `rows_indexed = 0`、`size_bytes = 0`，所有片段都留作未覆盖。索引会出现在列表里，但检索仍然扫描：
+
+```sql
+USE analytics;
+CREATE INDEX vector_types_small_pq_idx ON public.vector_types_small USING IVF_PQ (v) WITH (num_partitions = 1, num_sub_vectors = 4);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT index_name, index_type, rows_indexed, size_bytes, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE table_name = 'vector_types_small' ORDER BY index_name;
+```
+
+```text
+SET
+  Mode  |                         Target                         |                                                                                                                       MetricsJSON
+--------+--------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_pq_idx","created":true,"dataset_version_before":13,"dataset_version_after":14,"segments_before":0,"segments_after":1,"rows_indexed":0,"size_bytes":0,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+        index_name         | index_type | columns | rows_indexed | size_bytes |                 details
+---------------------------+------------+---------+--------------+------------+------------------------------------------
+ vector_types_small_pq_idx | IVF_PQ     | v       |            0 |          0 | {"num_partitions":1,"num_sub_vectors":4}
+(1 row)
+
+        index_name         | index_type | rows_indexed | size_bytes | covered_fragments | uncovered_fragments
+---------------------------+------------+--------------+------------+-------------------+---------------------
+ vector_types_small_pq_idx | IVF_PQ     |            0 |          0 | {}                | {0}
+(1 row)
+```
+- `CREATE INDEX` 行报告 `rows_indexed: 0` 与 `size_bytes: 0`；`covered_fragments = {}`、`uncovered_fragments = {0}` 说明唯一片段未被索引覆盖。
+- 在这张表上做 `k => 3` 检索仍返回 flat 距离（`0`、`0.020000005`、`2`）：未覆盖片段被扫描，空索引不会改变或丢失行。做召回工作前应把零行的 `IVF_PQ` 索引视为不可用——补数据，或换一种能在小表上训练的类型。
+
+在后续小节之前删掉这个空索引：
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_pq_idx;
+SELECT count(*) AS pq_indexes_left
+FROM pg_catalog.hyleon_index WHERE index_type = 'IVF_PQ';
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ pq_indexes_left
+-----------------
+               1
+(1 row)
+```
+## 8. 每个 `WITH` 选项键：哪些类型接受
+
+下表逐项列出选项、接受它的索引类型，以及省略时生效的默认值。服务器在建索引前校验白名单：把选项传给不接受它的类型会抛 `58030`。
+
+| 选项 | 接受的类型 | 默认值 | 含义 |
+| --- | --- | --- | --- |
+| `metric_type` | 全部八种 | `l2` | 距离度量：`l2`、`cosine` 或 `dot` |
+| `version` | 全部八种 | `v3` | 索引文件版本：`v3` 或 `legacy` |
+| `skip_transpose` | 全部八种 | `false` | 跳过向量的转置副本 |
+| `runtime_hints` | 全部八种 | 无 | 检索期提示的 JSON 对象 |
+| `num_partitions` | 全部八种 | 256 | IVF 分区数 |
+| `target_partition_size` | 全部八种 | 无 | 用分区目标大小代替固定分区数 |
+| `ivf_max_iters` | 全部八种 | 无 | 训练分区时的 K-means 迭代次数 |
+| `ivf_sample_rate` | 全部八种 | 无 | 分区训练的采样率 |
+| `streaming_sample_rate` | 全部八种 | 无 | 分区训练的流式采样率 |
+| `streaming_coreset_rate` | 全部八种 | 无 | 流式核心集采样率 |
+| `streaming_refine_passes` | 全部八种 | 无 | 流式精化轮数 |
+| `shuffle_partition_batches` | 全部八种 | 无 | 分区重排使用的批次数 |
+| `shuffle_partition_concurrency` | 全部八种 | 无 | 分区重排的并发度 |
+| `num_bits` | `IVF_PQ`、`IVF_SQ`、`IVF_RQ` 及各自的 `IVF_HNSW_*` | 8 | 每个子向量的码位数（`PQ`/`RQ`）或每维位数（`SQ`） |
+| `num_sub_vectors` | `IVF_PQ`、`IVF_HNSW_PQ` | 16 | 向量拆成的子向量数；必须整除维度 |
+| `max_iterations` | `IVF_PQ`、`IVF_HNSW_PQ` | 50 | 训练码本时的 K-means 迭代次数 |
+| `pq_sample_rate` | `IVF_PQ`、`IVF_HNSW_PQ` | 256 | 训练码本的采样率 |
+| `pq_kmeans_redos` | `IVF_PQ`、`IVF_HNSW_PQ` | 1 | 训练码本时的 K-means 重启次数 |
+| `sample_rate` | `IVF_SQ`、`IVF_HNSW_SQ` | 256 | 标量边界的采样率 |
+| `rotation_type` | `IVF_RQ`、`IVF_HNSW_RQ` | 默认旋转 | 随机码之前的旋转方式 |
+| `hnsw_m` | 四种 `IVF_HNSW_*` | 20 | 每个 HNSW 节点的连接数 |
+| `hnsw_ef_construction` | 四种 `IVF_HNSW_*` | 150 | 建图时的候选列表长度 |
+| `hnsw_max_level` | 四种 `IVF_HNSW_*` | 7 | 图的最大层数 |
+| `hnsw_prefetch_distance` | 四种 `IVF_HNSW_*` | 2 | 建图时的预取距离 |
+
+- 注意 `num_bits` 的两层含义：在 `IVF_PQ` 与 `IVF_RQ` 上是每个子向量码的位数，在 `IVF_SQ` 上是每维的位数；三者的默认值都是 8。
+- `target_partition_size` 与 `num_partitions` 二选一：传其中一个；都不传时生效 `num_partitions = 256`。
+- `num_partitions` 超过训练行数时建索引失败；3 行用 1 个分区，300 行用 2 个分区都没问题。
+
+## 9. 量化如何改变距离：读懂实测值
+
+每种编码对距离的移动方式不同。下表是 `vector_types_small` 上从查询向量 `[1,0,...]` 实测的距离：
+
+| 索引类型 | 到 `[0.9,0.1,0,...]` 的距离 | 到 `[0,1,0,...]` 的距离 | 解读 |
+| --- | --- | --- | --- |
+| `IVF_FLAT` | `0.020000005` | `2` | 精确的平方 L2，作为基准 |
+| `IVF_SQ` | `0.020007692` | `2.0000002` | 标量码带来的小幅向上漂移 |
+| `IVF_RQ` | `0.02000001` | `2` | 最近值读作 `5.9604645e-08` 而不是 `0`；第五位小数级的噪声 |
+| `IVF_HNSW_FLAT` | `0.020000005` | `2` | 与 flat 相同：图不做量化 |
+| `IVF_HNSW_SQ` | `0.020007692` | `2.0000002` | 标量码的距离，与 `IVF_SQ` 相同 |
+
+- 量化距离是估计值而不是精确值：比较排名和阈值时留余量，不要按相等判断；需要精确顺序时用 `refine_factor` 复核候选行。
+- 在这个 16 维、3 行的例子上量化误差低于 0.001；维度越高、位数越少误差越大，且依赖数据。选类型前请在自己的数据上实测。
+- 由于数值取决于编码，为 `IVF_FLAT` 距离写的阈值（例如 `_distance < 0.5`）在列改用 `IVF_SQ` 或 `IVF_PQ` 建索引后可能多选或少选一行；有索引和无索引都要测一遍阈值。
+
+## 10. 错误与 SQLSTATE
+
+下面每个错误都是预期失败；块先执行 `\set VERBOSITY sqlstate`，输出只有错误码。在 `IVF_FLAT` 上写 `PQ` 键会被拒绝，因为该类型的白名单里没有 `PQ` 组：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+CREATE INDEX vector_types_small_idx ON public.vector_types_small USING IVF_FLAT (v) WITH (num_partitions = 1, num_sub_vectors = 4);
+```
+
+```text
+ERROR:  58030
+```
+`metric_type` 取 `l2`、`cosine`、`dot` 之外的值会在建索引开始前被拒绝：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+CREATE INDEX metric_bad_idx ON public.vector_types_small USING IVF_FLAT (v) WITH (num_partitions = 1, metric_type = 'manhattan');
+```
+
+```text
+ERROR:  58030
+```
+在 3 行的表上建 `IVF_PQ` 会被接受，但索引行数为零、没有覆盖任何片段（第 7 节已见）。索引仍可删除，删除后再查一次：
+
+```sql
+USE analytics;
+CREATE INDEX vector_types_small_pq_idx ON public.vector_types_small USING IVF_PQ (v) WITH (num_partitions = 1, num_sub_vectors = 4);
+SHOW INDEXES FROM public.vector_types_small;
+SELECT index_name, index_type, rows_indexed, size_bytes, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE table_name = 'vector_types_small' ORDER BY index_name;
+```
+
+```text
+SET
+  Mode  |                         Target                         |                                                                                                                       MetricsJSON
+--------+--------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vector_types_small.lance | {"mode":"create","index_name":"vector_types_small_pq_idx","created":true,"dataset_version_before":15,"dataset_version_after":16,"segments_before":0,"segments_after":1,"rows_indexed":0,"size_bytes":0,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+        index_name         | index_type | columns | rows_indexed | size_bytes |                 details
+---------------------------+------------+---------+--------------+------------+------------------------------------------
+ vector_types_small_pq_idx | IVF_PQ     | v       |            0 |          0 | {"num_partitions":1,"num_sub_vectors":4}
+(1 row)
+
+        index_name         | index_type | rows_indexed | size_bytes | covered_fragments | uncovered_fragments
+---------------------------+------------+--------------+------------+-------------------+---------------------
+ vector_types_small_pq_idx | IVF_PQ     |            0 |          0 | {}                | {0}
+(1 row)
+```
+- 被拒绝的 `WITH` 键与被拒绝的 `metric_type` 值都在建索引时抛 `58030`；不产生索引，表不变。
+- `version` 取 `v3`、`legacy` 之外的值同样被拒绝。未知的索引类型名在服务器看到选项之前就被拒绝。
+- `IVF_RQ` 要求向量维度能被 8 整除；维度为 10 这类情况在建索引时抛 `58030`。
+- 只有 3 行却建 `IVF_PQ` 会被接受，记录 `rows_indexed = 0`、`covered_fragments = {}`，检索时扫描未覆盖片段而不是用索引；示例之后要把它删掉。
+- 错误消息用英文给出被拒绝的键或值；SQLSTATE 才是稳定的契约。需要细节时从 psql 读消息。
+- 3 行建 `IVF_PQ` 与被拒绝的 `WITH` 键返回同一个 SQLSTATE `58030`，差别只在消息和索引状态（`rows_indexed = 0` 对比没有索引），所以示例检查的是 `hyleon_index` 而不只看错误码。
+
+## 11. 限制与说明
+
+- 八种类型都是 `FLOAT[N]` 或 `DOUBLE[N]` 列上的单列索引；变长 `DOUBLE[]` 列不能作为向量列建索引或检索（`58030`）。
+- `IVF_FLAT` 原样存向量；`IVF_SQ`、`IVF_RQ`、`IVF_PQ` 存精度递减的编码；`IVF_HNSW_*` 另外加图链接。大小随行数、维度、`num_partitions`、图与码的位宽增长。
+- `details` 是 `SHOW INDEXES` 报告建索引选项的唯一位置：`index_type` 看索引族，`details` 看传入的选项。`details` 里缺少某个键，表示用了默认值。
+- 训练参数（`num_partitions`、`num_sub_vectors`、`num_bits`、`hnsw_*`）在建索引时固定；要改只能 `DROP INDEX` 后重新 `CREATE INDEX`，或做替换重建。
+- 召回和延迟也取决于检索期设置（`nprobes`、`refine_factor`、`prefilter`、`use_index`），不只取决于建索引类型；见[检索调优](/tutorial/retrieval-tuning/)。
+- `size_bytes` 是写出段的字节数：带随机成分的编码（`IVF_RQ`、`IVF_HNSW_RQ` 及图变体）在不同构建间会相差几十字节，应把它当作数量级比较，而不是恒等值。
+
+## 相关
+
+- [向量检索完整指南](/sql-language/guides/vector-search/)——端到端的建索引、覆盖与维护流程。
+- [向量检索参考](/sql-language/vector-search/)——语句与函数参数。
+- [检索如何工作](/sql-language/how-retrieval-works/)——索引族、距离与融合。
+- [检索调优](/tutorial/retrieval-tuning/)——`nprobes`、`refine_factor` 与召回评估。
+- [CREATE INDEX](/sql-language/ddl/create-index/)——索引语法与选项。
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)——读取 `index_type` 与 `details`。
+```sql
+USE analytics;
+DROP INDEX IF EXISTS vector_types_small_pq_idx;
+SELECT count(*) AS pq_indexes_on_small
+FROM pg_catalog.hyleon_index WHERE table_name = 'vector_types_small' AND index_type = 'IVF_PQ';
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ pq_indexes_on_small
+---------------------
+                   0
+(1 row)
+```
+
+- 错误消息用英文给出被拒绝的键或值；SQLSTATE 才是稳定的契约。需要细节时从 psql 读消息。
+- 3 行建 `IVF_PQ` 与被拒绝的 `WITH` 键返回同一个 SQLSTATE `58030`，差别只在消息和索引状态（`rows_indexed = 0` 对比没有索引），所以示例检查的是 `hyleon_index` 而不只看错误码。

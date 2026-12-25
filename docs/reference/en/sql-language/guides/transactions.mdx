@@ -1,0 +1,1784 @@
+---
+title: Transactions and write semantics
+description: Explicit transaction scope, when writes become visible, commit granularity and concurrency conflict handling.
+sidebar:
+  order: 12
+---
+
+## Scope
+
+This page explains when a write takes effect, what transactions can contain and how to recover from failures, plus what others see after commit, what rollback leaves behind and how versions advance. Examples run in the `analytics` database under `public`; output is captured with `psql -X -P pager=off` and trailing spaces stripped. Create and switch first:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS analytics.public.events;
+PURGE TABLE IF EXISTS analytics.public.events;
+CREATE TABLE analytics.public.events (id BIGINT, kind VARCHAR);
+INSERT INTO analytics.public.events VALUES (1, 'login'), (2, 'logout');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+## Transaction scope
+
+Statements commit automatically by default; wrap explicit transactions to control when writes take effect:
+
+```sql
+BEGIN;
+INSERT INTO analytics.public.events (id, kind) VALUES (3, 'archived');
+COMMIT;
+```
+
+- `BEGIN` equals `START TRANSACTION`, `COMMIT` equals `END`, and `ROLLBACK` equals `ABORT`; declare access mode with `READ ONLY` or `READ WRITE`.
+- DML can repeat inside a transaction; before commit other sessions cannot see those writes, while the writing session reads its own uncommitted changes inside that transaction, and the writes become visible to every session after commit. `COMMIT` or `ROLLBACK` with no active transaction returns `25P01` warning and prints the command tag without starting a transaction.
+
+| Operation | Behaviour in transaction |
+| --- | --- |
+| `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE` | Allowed; commit or roll back with transaction, across tables in the same transaction; queries inside the transaction read its own changes |
+| Table, schema, index, column and comment DDL (`CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP SCHEMA`, `CREATE`/`DROP INDEX`, standard `ALTER TABLE`, `COMMENT ON`) | Commits or rolls back with the transaction; Hyleon-specific `ALTER TABLE` branches (`SWAP WITH`, `SET SCHEMA`, `ADD PARTITION`, `ENABLE MEM_WAL`) return `0A000` |
+| `CREATE`/`DROP DATABASE`, `RESTORE`, `PURGE`, `OPTIMIZE`, `VACUUM`, `ANALYZE TABLE` | Rejected with `0A000`; run these under autocommit |
+| `CREATE`/`DROP SEQUENCE` | Commits or rolls back with the transaction; drawn values (`nextval`/`setval`) do not roll back, see the [Sequences complete guide](/en/sql-language/guides/sequences/) |
+| `SAVEPOINT`, `ROLLBACK TO SAVEPOINT` | Syntax error `42601`; unsupported |
+| `COPY ... FROM` | Same write path as `INSERT`; rolls back with transaction |
+| `SET`, `SET LOCAL`, `RESET` on session-level settings | Commit or roll back with the transaction; `SET LOCAL` lasts only for the current transaction; global settings and `USE` do not revert, see the [Session settings and statements complete guide](/en/sql-language/guides/session-settings-and-statements/) |
+
+Table, schema, index, column and comment DDL is part of the transaction and rolls back with it; catalog-level DDL (`CREATE`/`DROP DATABASE`), lifecycle DDL (`RESTORE`, `PURGE`) and maintenance statements (`OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`) must run under autocommit and return `0A000` inside a transaction, which puts the transaction into the failed state. Sequences are the exception: the definition rolls back with the transaction, but numbers already drawn are not returned by a rollback.
+
+Standard `ALTER TABLE` forms (`ADD/DROP/ALTER COLUMN`, `RENAME COLUMN`, `RENAME TO`) commit or roll back with the transaction; Hyleon-specific `ALTER TABLE` branches (`SWAP WITH`, `SET SCHEMA`, `ADD PARTITION`, `ENABLE MEM_WAL`) and `SET LOCATION` return `0A000` inside a transaction, see [ALTER TABLE](/en/sql-language/ddl/alter-table/).
+
+## Failure handling
+
+After the first failing statement in a transaction, later statements return `25P02` until rollback:
+
+```sql
+ROLLBACK;
+```
+
+Drivers should mark transactions failed and roll back immediately rather than retrying in a failed transaction. Savepoints are currently unsupported (syntax error `42601`); use whole-transaction rollback, idempotent writes or application compensation.
+
+Write visibility:
+
+- Writes commit together: `INSERT`, `UPDATE`, `DELETE` and `MERGE` produce new data versions, and a transaction that touches several tables commits them as one unit — a failure in any statement rolls every table back. Until commit, other sessions see none of the transaction's writes.
+- After commit, queries by name see the new version; deletes and updates locate rows via delete markers and row identity, and old versions remain readable until cleaned up. When querying after commit, confirm the session uses the intended catalog and schema.
+
+Concurrency and conflicts:
+
+- DDL reads object records and writes back with version conditions; concurrent changes to the same record return `40001`, retryable.
+- Read-only catalogs reject writes with `25006`; this is not transient and retrying is pointless.
+- Unique constraint conflicts return `23505`; plain writes with a duplicate primary key overwrite by key, and UNIQUE-only tables append duplicates; strict unique mode requires `ON CONFLICT` and returns `0A000` without a conflict policy.
+- `DELETE ... RETURNING` is unsupported (`0A000`); to return deleted rows use `MERGE ... RETURNING` or query then delete.
+
+## Examples (measured)
+
+Examples run on `analytics.public.txn_demo`; output is captured with `psql -X -P pager=off` and trailing spaces stripped, with `\set VERBOSITY sqlstate` for errors.
+
+Prepare the demo table:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE OR REPLACE TABLE analytics.public.txn_demo (id BIGINT, label VARCHAR);
+```
+
+```text
+CREATE TABLE
+```
+
+**Visible after commit**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+INSERT INTO analytics.public.txn_demo VALUES (1, 'a'), (2, 'b');
+COMMIT;
+SELECT id, label FROM analytics.public.txn_demo ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+COMMIT
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+**Rollback undoes writes**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+INSERT INTO analytics.public.txn_demo VALUES (3, 'c');
+ROLLBACK;
+SELECT count(*) AS rows FROM analytics.public.txn_demo;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ rows
+------
+    2
+(1 row)
+```
+
+**A failing statement marks the transaction failed**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM analytics.public.missing_table;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+```
+
+- After the first error the transaction is failed; later statements do not run and return `25P02`. Rollback ends the transaction and later queries work again.
+- On `25P02` drivers must not retry inside the same transaction; `ROLLBACK` first and reorganise statements.
+
+**Read-only transaction rejects writes**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN READ ONLY;
+-- ERROR: 25006
+INSERT INTO analytics.public.txn_demo VALUES (3, 'c');
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  25006
+ROLLBACK
+```
+
+**Counting rows in a read-only transaction**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN READ ONLY;
+SELECT count(*) AS rows FROM analytics.public.txn_demo;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ rows
+------
+    2
+(1 row)
+
+ROLLBACK
+```
+
+Writes in a read-only transaction return `25006`; reads and rollback work. Read-only transactions suit reports and reconciliation; remove `READ ONLY` or write `READ WRITE` when writes are needed.
+
+**COMMIT / ROLLBACK outside transactions**
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT;
+ROLLBACK;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+```
+
+Without an active transaction `COMMIT` or `ROLLBACK` outputs `WARNING: 25P01` and prints the command tag without starting a transaction; scripts may continue by exit code, but never treat this as a successful commit.
+
+**Table DDL inside a transaction**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+CREATE TABLE analytics.public.tx_ddl (id BIGINT);
+INSERT INTO analytics.public.tx_ddl (id) VALUES (1);
+ROLLBACK;
+SELECT count(*) AS tx_ddl_tables FROM information_schema.tables WHERE table_catalog = 'analytics' AND table_name = 'tx_ddl';
+```
+
+```text
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ tx_ddl_tables
+---------------
+             0
+(1 row)
+```
+
+Table, schema, index, column and comment DDL is part of the transaction: `CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX` and `COMMENT ON` roll back with the transaction that ran them. Catalog-level DDL (`CREATE`/`DROP DATABASE`), lifecycle DDL (`RESTORE`, `PURGE`) and maintenance statements (`OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`) still run only under autocommit:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE IF NOT EXISTS analytics_ddl_probe;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+The `0A000` refusal puts the transaction into the failed state: later statements return `25P02` until `ROLLBACK`. Run catalog-level, lifecycle and maintenance statements under autocommit and compensate with `RESTORE`/`PURGE` or follow-up statements on failure.
+
+**SAVEPOINT inside a transaction**
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+SAVEPOINT s1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42601
+ROLLBACK
+```
+
+Savepoints are unsupported and raise syntax error `42601`; use whole-transaction rollback, idempotent writes or application compensation instead.
+
+## Visibility and versions (measured)
+
+The previous section showed whether a write commits or rolls back; this section looks block by block at what is visible after commit, what remains after a failure and whether the dataset version advanced. All blocks run in order on one connection; first create a demo table and write one baseline row:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_visibility (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_visibility VALUES (1, 'base');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+**The transaction reads its own uncommitted rows; other sessions do not**
+
+Insert row 2 inside an explicit transaction, query once inside the transaction and once after commit:
+
+```sql
+BEGIN;
+INSERT INTO public.tx_visibility VALUES (2, 'pending');
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+COMMIT;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+
+COMMIT
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+```
+
+- The writing session sees its own row inside the transaction: the in-transaction query returns the baseline row plus row 2 just written, and after `COMMIT` the same session still sees both rows.
+- To check isolation, use two connections: connection A opens a transaction and writes without committing, connection B on the same `analytics` still gets `count_star()` = 1; after A commits B sees 2; if A rolls back B keeps seeing 1.
+- Both connections must use the same catalog and the same metadata; separate instances have separate metadata and cannot see each other's writes.
+- A transaction reads the committed version in its own snapshot plus its own uncommitted changes: the snapshot is taken when the transaction's first statement runs, so writes committed by other sessions while the transaction is open are invisible to it and only show up to a new query after the transaction ends; see [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/) for the full measurement.
+
+**Rollback drops the write and restores the pre-commit version**
+
+Delete row 2 inside a transaction, query, then roll back; the row is still there after rollback, and `dataset_version` is back to its pre-transaction value:
+
+```sql
+BEGIN;
+DELETE FROM public.tx_visibility WHERE id = 2;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+ROLLBACK;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+SELECT object_name, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'tx_visibility';
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id | label
+----+-------
+  1 | base
+(1 row)
+
+ROLLBACK
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+
+  object_name  |      dataset_version
+---------------+----------------------------
+ tx_visibility | lance-version:000000000002
+(1 row)
+```
+
+- `DELETE` and `UPDATE` inside a transaction read that transaction's own view; after `ROLLBACK`, querying by name still returns the committed rows.
+- A rolled-back write leaves no data, and `dataset_version` goes back to its pre-transaction value: the new number read inside the transaction is that transaction's pending version, and `ROLLBACK` neither keeps nor consumes it, so the next commit takes the same number; never use the version number to decide whether a rollback happened.
+- The `dataset_version` value changes with the instance, write count and execution history; the page only explains whether it advances and that a rollback restores the pre-transaction value, so re-measure before asserting it.
+- For a clean baseline, recreate the table with `CREATE OR REPLACE TABLE` or `PURGE` it first instead of expecting the version to reset.
+- For measured blocks on version movement inside transactions, cross-table commits and rollback restoration, see the transaction write path section of [Data writes and fragment caching](/en/internals/writes-and-fragments/).
+
+**Failed transaction: every later statement returns `25P02`, roll back first**
+
+Make the second `INSERT` fail inside a transaction, observe the later statements and `COMMIT`, then roll back and check the data:
+
+```sql
+BEGIN;
+INSERT INTO public.tx_visibility VALUES (3, 'after');
+-- ERROR: 42P01
+INSERT INTO public.missing_table VALUES (1);
+-- ERROR: 25P02
+INSERT INTO public.tx_visibility VALUES (4, 'never');
+COMMIT;
+ROLLBACK;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+WARNING:  25P01
+ROLLBACK
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+```
+
+- The first error marks the transaction failed; every later statement, including `COMMIT`, returns `25P02` and the transaction rolls back; with no active transaction, `ROLLBACK` only gives a `25P01` warning and prints the command tag.
+- A failed transaction accepts no new statements: `COMMIT` returns `25P02` and does not commit the earlier `INSERT`; the only recovery is `ROLLBACK` and a fresh start.
+- Drivers should roll back as soon as they receive `25P02` and must not retry the original statement inside the same transaction.
+
+**A statement that fails at parse time invalidates the whole transaction**
+
+A statement that fails while parsing (here the unsupported `SAVEPOINT`) marks the transaction failed just like a runtime failure:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+BEGIN;
+INSERT INTO public.tx_visibility VALUES (5, 'lost');
+SAVEPOINT sp1;
+COMMIT;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42601
+ROLLBACK
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+```
+
+- `SAVEPOINT` returns syntax error `42601` and marks the transaction failed; the `ROLLBACK` printed here is the command tag the server emits when it ends the transaction.
+- Once the transaction has failed, a later `COMMIT` in the script returns `25P02`; scripts that pair `BEGIN` with `COMMIT` should check the SQLSTATE of the previous statement first.
+
+**A nested BEGIN only warns**
+
+Running `BEGIN` again inside an active transaction does not open a second transaction and does not error; it raises a `25001` warning and the transaction stays open:
+
+```sql
+BEGIN;
+BEGIN;
+SELECT count_star() AS rows FROM public.tx_visibility;
+ROLLBACK;
+```
+
+```text
+BEGIN
+WARNING:  25001
+BEGIN
+ rows
+------
+    2
+(1 row)
+
+ROLLBACK
+```
+
+- `25001` is a warning: the transaction is already active, the inner `BEGIN` is ignored, and the single trailing `ROLLBACK` ends the whole transaction.
+- Do not treat a nested `BEGIN` as a savepoint; savepoints are unsupported (`42601`), use whole-transaction rollback or application compensation.
+
+**Redundant control accepts bare forms only**
+
+Outside a transaction `COMMIT`, `END`, `ROLLBACK` and `ABORT` only emit a `25P01` warning and print the command tag; the ending may be `WORK` or `TRANSACTION` with the same effect. The four ending forms outside a transaction warn as well:
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT WORK;
+END TRANSACTION;
+ROLLBACK WORK;
+ABORT TRANSACTION;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+WARNING:  25P01
+ROLLBACK
+```
+
+Adding other words after `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `BEGIN` or `START TRANSACTION` is a syntax error rather than redundant control: outside a transaction it returns `42601`, emits no warning and leaves the transaction state unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+COMMIT garbage;
+-- ERROR: 42601
+END WORK garbage;
+-- ERROR: 42601
+ROLLBACK garbage;
+-- ERROR: 42601
+ABORT TRANSACTION garbage;
+-- ERROR: 42601
+START TRANSACTION garbage;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+A `BEGIN` with trailing words inside a transaction returns `42601` and puts the transaction into the failed state; the next statement returns `25P02`, and `ROLLBACK` restores the session:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+BEGIN garbage;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42601
+ERROR:  25P02
+ROLLBACK
+```
+
+- Only bare forms, optionally with `WORK` / `TRANSACTION`, are redundant control and raise the `25P01` / `25001` warnings; other spellings are syntax errors (`42601`).
+- A syntax error outside a transaction leaves state unchanged; inside a transaction it puts the transaction into the failed state until `ROLLBACK`; `BEGIN garbage` is not a savepoint.
+- The extended query protocol behaves the same: bare `COMMIT` and friends return the warning and command tag, trailing-word spellings return `42601`.
+
+**Aliases and read-write transactions**
+
+`START TRANSACTION` equals `BEGIN`, `END` equals `COMMIT`, and `ABORT` equals `ROLLBACK`; `BEGIN READ WRITE` explicitly declares a read-write transaction:
+
+```sql
+START TRANSACTION;
+INSERT INTO public.tx_visibility VALUES (7, 'via-start');
+END;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+BEGIN READ WRITE;
+INSERT INTO public.tx_visibility VALUES (8, 'read-write');
+ABORT;
+SELECT id, label FROM public.tx_visibility ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id |   label
+----+-----------
+  1 | base
+  2 | pending
+  7 | via-start
+(3 rows)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ id |   label
+----+-----------
+  1 | base
+  2 | pending
+  7 | via-start
+(3 rows)
+```
+
+- `START TRANSACTION` still prints the `BEGIN` command tag, `END` prints `COMMIT`, and `ABORT` prints `ROLLBACK`; scripts and logs that key on command tags should not rely on the keywords alone.
+- `BEGIN READ WRITE` behaves like `BEGIN`: the write commits, and `ABORT` undoes the write; spell out `READ WRITE` when the intent should be explicit.
+- The aliases only change how you write commit and rollback, not the version semantics: after `ABORT` the rows return to their pre-transaction state and `dataset_version` goes back to its pre-transaction value.
+
+**Checking isolation from two connections**
+
+Visibility across sessions can only be checked from a second connection. The sequence below lists the measured steps “A writes inside a transaction without committing → B queries → A commits → B queries again” (both connections use `analytics`):
+
+| Step | Connection A | Query on connection B | Measured result |
+| --- | --- | --- | --- |
+| 1 | `BEGIN` + `INSERT` row 9, uncommitted | `SELECT count_star() FROM analytics.public.tx_visibility` | `3` (row 9 is invisible) |
+| 2 | `COMMIT` | Run the same query again | `4` (row 9 is visible) |
+| 3 | `ROLLBACK` instead of commit | Run the same query again | Stays `3` |
+
+- Connection B must use the same catalog on the same instance; a different instance keeps its own metadata store records and cannot see the other's writes.
+- Check with an aggregate or a deterministic `ORDER BY` query instead of an unsorted `SELECT *` row order.
+- These counts were measured on this page's `tx_visibility` table (1 baseline row, 2 after the commit block, 3 after the alias block commits); convert for your own row count instead of copying the numbers.
+
+**Read-only transaction and read-only catalog boundaries**
+
+`BEGIN READ ONLY` opens a read-only transaction where reads work and writes return `25006`; on a read-only catalog even `CREATE TABLE` returns `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+BEGIN READ ONLY;
+SELECT count_star() AS rows FROM public.tx_visibility;
+INSERT INTO public.tx_visibility VALUES (6, 'rejected');
+ROLLBACK;
+```
+
+```text
+BEGIN
+ rows
+------
+    3
+(1 row)
+
+ERROR:  25006
+ROLLBACK
+```
+
+```sql
+-- ERROR: 25006
+USE hyleon_ro;
+BEGIN;
+CREATE TABLE public.tx_ro (id BIGINT);
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25006
+ROLLBACK
+```
+
+- Reads in a read-only transaction return normally; the first write returns `25006` and marks the transaction failed, later statements return `25P02`, and `ROLLBACK` closes it.
+- `CREATE TABLE` on a read-only catalog returns `25006`, not `0A000`; this is the catalog ownership limit, not an explicit-transaction limit, and autocommit returns `25006` too.
+- The read-only boundary is not transient, so do not retry; switch to a writable catalog or drop `READ ONLY`.
+
+**Statements that expand into several are refused in a read-only transaction too**
+
+Statements that expand into several statements on the server — `IMPORT DATABASE`, `COPY FROM DATABASE`, `PRAGMA import_database(...)` and `PRAGMA copy_database(...)` — are rejected with `25006` in a read-only transaction (and in a session with `SET default_transaction_read_only = on`), leaving no partial objects or data behind:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN READ ONLY;
+-- ERROR: 25006
+PRAGMA import_database('/tmp/hyleon-example/analytics-export');
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  25006
+ROLLBACK
+```
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN READ ONLY;
+-- ERROR: 25006
+COPY FROM DATABASE analytics TO hyleon_ro;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  25006
+ROLLBACK
+```
+
+- Both are refused before execution and mark the transaction failed; after `ROLLBACK` the connection can keep querying.
+- A read-only session (`SET default_transaction_read_only = on`) returns `25006` too, without an explicit transaction.
+- To move data out of a read-only transaction, switch to a writable session or export table by table with `COPY ... TO STDOUT` from the read session.
+- The file direction `COPY ... TO '<path>'` also returns `25006` in a read-only transaction, and the target file is neither created nor overwritten; the transaction becomes failed, later statements return `25P02`, and `ROLLBACK` recovers. Export with `COPY ... TO STDOUT`, or switch to a writable session first.
+
+## Transaction control syntax and error branches (measured)
+
+Earlier sections assume the transaction control statement was written correctly. This section turns the control statements themselves into the subject: which words may follow `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK` and `ABORT`, which forms are rejected, what state the transaction is in after a rejection, and the boundaries of read-only transactions and read-only sessions. Output was captured with `psql -X -P pager=off` and trailing spaces stripped; error lines use `\set VERBOSITY sqlstate`, so only the SQLSTATE is kept. Each sub-section opens with its own setup block that rebuilds the `analytics` database and the two-row `public.tx_demo`, so sub-sections do not depend on each other.
+
+### Aliases, ending words and options
+
+The six transaction control keywords form three equivalent pairs: `BEGIN` equals `START TRANSACTION`, `END` equals `COMMIT` and `ABORT` equals `ROLLBACK`; the ending may carry `WORK` or `TRANSACTION` with the same effect. `START TRANSACTION` prints the `BEGIN` command tag, `END` prints `COMMIT` and `ABORT` prints `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.tx_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_demo VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+START TRANSACTION;
+INSERT INTO public.tx_demo VALUES (3, 'via-start');
+END;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id |   label
+----+-----------
+  1 | alpha
+  2 | beta
+  3 | via-start
+(3 rows)
+```
+
+Ending words behave like the bare forms; `BEGIN TRANSACTION READ ONLY` declares a read-only transaction, while `BEGIN WORK`, `COMMIT WORK` and `ROLLBACK TRANSACTION` are just other spellings of the same statements:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN TRANSACTION READ ONLY;
+SELECT count(*) AS n FROM public.tx_demo;
+ROLLBACK TRANSACTION;
+BEGIN WORK;
+INSERT INTO public.tx_demo VALUES (4, 'via-begin-work');
+COMMIT WORK;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ n
+---
+ 3
+(1 row)
+
+ROLLBACK
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id |     label
+----+----------------
+  1 | alpha
+  2 | beta
+  3 | via-start
+  4 | via-begin-work
+(4 rows)
+```
+
+`BEGIN` accepts only the words `READ ONLY`, `READ WRITE`, `WORK` and `TRANSACTION` after it. Isolation levels, `DEFERRABLE`, two access modes at once, or `READ ONLY` placed before `TRANSACTION` all return `42601`. Those statements never start a transaction, so the next statement runs normally and the session still reads the rows the earlier block committed:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+-- ERROR: 42601
+BEGIN DEFERRABLE;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+-- ERROR: 42601
+BEGIN READ ONLY READ WRITE;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+-- ERROR: 42601
+BEGIN READ ONLY TRANSACTION;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+ERROR:  42601
+ id |     label
+----+----------------
+  1 | alpha
+  2 | beta
+  3 | via-start
+  4 | via-begin-work
+(4 rows)
+
+ERROR:  42601
+ id |     label
+----+----------------
+  1 | alpha
+  2 | beta
+  3 | via-start
+  4 | via-begin-work
+(4 rows)
+
+ERROR:  42601
+ id |     label
+----+----------------
+  1 | alpha
+  2 | beta
+  3 | via-start
+  4 | via-begin-work
+(4 rows)
+
+ERROR:  42601
+ id |     label
+----+----------------
+  1 | alpha
+  2 | beta
+  3 | via-start
+  4 | via-begin-work
+(4 rows)
+```
+
+- The four `BEGIN` variants write nothing: the rejected statements never opened a transaction, and the `SELECT` blocks still see the four rows the earlier block committed.
+- `READ ONLY` and `READ WRITE` are mutually exclusive; `BEGIN READ ONLY READ WRITE` is a parse error, not "the last one wins" as in PostgreSQL.
+- A failed `BEGIN` outside a transaction leaves the transaction state alone and does not put the next statement into `25P02`; branch on the SQLSTATE. A failed `BEGIN` inside a transaction does mark it failed (see "Failed state and nested BEGIN" below).
+- Options such as `ISOLATION LEVEL` from the standard syntax are not implemented yet; when isolation semantics matter, write queries against committed data.
+
+### Read-only transactions and read-only sessions
+
+Under `BEGIN READ ONLY` queries return normally and writes return `25006`, which marks the transaction failed just like any other statement failure: after the first write returns `25006`, the next `SELECT` in the same transaction returns `25P02` until `ROLLBACK`, and the row count is unchanged after the rollback:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.tx_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_demo VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+-- ERROR: 25006
+INSERT INTO public.tx_demo VALUES (5, 'rejected');
+-- ERROR: 25P02
+SELECT count(*) AS n FROM public.tx_demo;
+ROLLBACK;
+SELECT count(*) AS n FROM public.tx_demo;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25006
+ERROR:  25P02
+ROLLBACK
+ n
+---
+ 2
+(1 row)
+```
+
+After the rollback, opening another read-only transaction and running a read only query ends normally:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+SELECT count(*) AS n FROM public.tx_demo;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ n
+---
+ 2
+(1 row)
+
+ROLLBACK
+```
+
+`SET SESSION default_transaction_read_only TO on` changes the session default access mode to read-only: writes under autocommit also return `25006`, and a transaction opened afterwards inherits `on`; setting it back to `off` restores writes:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_transaction_read_only TO on;
+SELECT current_setting('default_transaction_read_only') AS ro;
+-- ERROR: 25006
+INSERT INTO public.tx_demo VALUES (5, 'ro-session');
+BEGIN;
+SELECT current_setting('default_transaction_read_only') AS ro;
+ROLLBACK;
+SET SESSION default_transaction_read_only TO off;
+INSERT INTO public.tx_demo VALUES (5, 'rw-session');
+SELECT count(*) AS n FROM public.tx_demo;
+```
+
+```text
+SET
+SET
+ ro
+----
+ on
+(1 row)
+
+ERROR:  25006
+BEGIN
+ ro
+----
+ on
+(1 row)
+
+ROLLBACK
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ n
+---
+ 3
+(1 row)
+```
+
+- `current_setting('default_transaction_read_only')` reads the session default, not the access mode of the current transaction: after `BEGIN READ ONLY` it still returns `off`; whether the current transaction is read-only shows up as `25006` on a write.
+- A write rejected with `25006` under autocommit does not open a transaction and the next statement runs normally; `25006` inside an explicit read-only transaction marks it failed, so `ROLLBACK` first.
+- The runtime setting names `transaction_read_only` and `transaction_isolation` do not exist here; reading or writing them returns `42704`. Use `BEGIN READ ONLY` or `default_transaction_read_only` for read-only behaviour.
+- The `25006` from a read-only transaction, a read-only session and a read-only catalog is a permission boundary, not a transient error; do not retry it.
+
+### Failed state and nested BEGIN
+
+Running bare `BEGIN` again inside an active transaction only raises `WARNING:  25001`: the transaction is not nested and stays open, and the final `COMMIT` ends the whole transaction. A second `COMMIT` outside a transaction only raises a `25P01` warning and prints the command tag:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.tx_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_demo VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+BEGIN;
+BEGIN;
+SELECT count(*) AS n FROM public.tx_demo;
+COMMIT;
+COMMIT;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+WARNING:  25001
+BEGIN
+WARNING:  25001
+BEGIN
+ n
+---
+ 2
+(1 row)
+
+COMMIT
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+```
+
+A nested `BEGIN` is therefore not a savepoint: `SAVEPOINT`, `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` all return `42601` inside or outside a transaction. Split work into transactions or compensate by business key when partial rollback is needed.
+
+A parse error behaves differently inside a transaction: like a runtime error, the failed statement marks the transaction failed, and later statements (including `COMMIT` and writes) all return `25P02` until `ROLLBACK`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.tx_demo VALUES (6, 'before-error');
+-- ERROR: 42601
+SAVEPOINT s1;
+-- ERROR: 25P02
+INSERT INTO public.tx_demo VALUES (7, 'after-error');
+COMMIT;
+ROLLBACK;
+SELECT count(*) AS n FROM public.tx_demo;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42601
+ERROR:  25P02
+ROLLBACK
+WARNING:  25P01
+ROLLBACK
+ n
+---
+ 2
+(1 row)
+```
+
+- The first `INSERT` rolls back with the transaction and the final count returns to 2; `COMMIT` is discarded with `25P02`. The `ROLLBACK` psql prints next is the command tag the server emits when it ends the failed transaction; the `ROLLBACK` the script sends afterwards raises `25P01` and prints the command tag.
+- Every statement after the first error in a failed transaction returns `25P02`. A driver that receives `25P02` should roll back at once instead of retrying the original statement in the same transaction.
+- Three cases look like "the transaction did not open": `WARNING:  25001` means a transaction is already open and the inner `BEGIN` was ignored; `WARNING:  25P01` means there is no active transaction and the command tag is only a receipt; `ERROR:  42601` means the control statement itself is malformed — outside a transaction it changes no state, inside one it marks the transaction failed.
+
+### Branch quick reference
+
+| Form or scenario | Result | Transaction state | Notes |
+| --- | --- | --- | --- |
+| `START TRANSACTION` / `BEGIN` | `BEGIN` tag | In transaction | Equivalent; the tag is always `BEGIN` |
+| `END` / `COMMIT` | `COMMIT` tag | Idle | Equivalent; the tag is always `COMMIT` |
+| `ABORT` / `ROLLBACK` | `ROLLBACK` tag | Idle | Equivalent; the tag is always `ROLLBACK` |
+| Ending with `WORK` or `TRANSACTION` | Same as the bare form | Same as the bare form | `BEGIN WORK`, `COMMIT WORK`, `ROLLBACK WORK` and `ABORT WORK` all run |
+| `BEGIN READ ONLY` | `BEGIN` | Read-only transaction | Writes return `25006` and fail the transaction |
+| `BEGIN READ WRITE` | `BEGIN` | Read-write transaction | Equivalent to bare `BEGIN` |
+| `BEGIN ISOLATION LEVEL ...`, `BEGIN DEFERRABLE` | `42601` | No transaction opened | Leaves state unchanged outside a transaction |
+| `BEGIN READ ONLY READ WRITE`, `BEGIN READ ONLY TRANSACTION` | `42601` | No transaction opened | Access modes are exclusive; options come after `TRANSACTION` |
+| `BEGIN` inside a transaction | `WARNING:  25001` + `BEGIN` | In transaction | Inner statement ignored; not a savepoint |
+| `COMMIT` / `ROLLBACK` outside a transaction | `WARNING:  25P01` + command tag | Idle | No transaction opened; not proof of a commit |
+| `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT` | `42601` | Unchanged outside, failed inside | Savepoints unsupported |
+| Parse error in a transaction | `42601`, then `25P02` | Failed | Until `ROLLBACK` |
+| Runtime error in a transaction | Matching SQLSTATE, then `25P02` | Failed | Until `ROLLBACK` |
+| `SET SESSION default_transaction_read_only TO on` | `SET` | Idle | Later autocommit writes also return `25006` |
+
+- Judge results by the command tag rather than the keyword: `START TRANSACTION` prints `BEGIN`, `END` prints `COMMIT`, `ABORT` prints `ROLLBACK`.
+- Judge state by SQLSTATE rather than message text: `25001` and `25P01` are warnings, `42601` is a syntax error, `25006` is the read-only boundary, `25P02` is a failed transaction.
+- When the control statement itself fails, do not treat the following `COMMIT` as proof of success; check the previous statement's SQLSTATE and warnings first.
+- Savepoints are unsupported: split work that can fail into separate transactions or rewrite by business key when partial rollback is needed; for a read-only boundary either change the access mode or switch to a writable catalog.
+
+## Multiple write statements in one transaction (measured)
+
+Earlier sections put one write statement in each transaction. A transaction can also hold several write statements on one table or across several tables: they commit together and roll back together. The shapes come first, then the rollback and failure cases. Outputs were captured with `psql -X -P pager=off` and trailing spaces removed; each block creates its own table and does not depend on another block.
+
+### Shapes that commit
+
+First rebuild `analytics` and the two-row `public.tx_demo` table, so the section is reproducible on its own:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.tx_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_demo VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+One `UPDATE` on one table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_one_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_one_demo VALUES (1, 'a'), (2, 'b'), (3, 'c');
+BEGIN;
+UPDATE public.tx_one_demo SET label = 'X' WHERE id = 1;
+COMMIT;
+SELECT id, label FROM public.tx_one_demo ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+ id | label
+----+-------
+  1 | X
+  2 | b
+  3 | c
+(3 rows)
+```
+
+Two `INSERT` statements on one table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_batch_demo (id BIGINT, label VARCHAR);
+BEGIN;
+INSERT INTO public.tx_batch_demo VALUES (1, 'a');
+INSERT INTO public.tx_batch_demo VALUES (2, 'b');
+COMMIT;
+SELECT id, label FROM public.tx_batch_demo ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+One write on each of two tables:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_multi_t1 (id BIGINT, label VARCHAR);
+CREATE OR REPLACE TABLE public.tx_multi_t2 (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_multi_t1 VALUES (1, 'a');
+INSERT INTO public.tx_multi_t2 VALUES (1, 'x');
+BEGIN;
+INSERT INTO public.tx_multi_t1 VALUES (2, 'b');
+INSERT INTO public.tx_multi_t2 VALUES (2, 'y');
+COMMIT;
+SELECT 't1' AS tbl, count(*) AS rows FROM public.tx_multi_t1
+UNION ALL SELECT 't2', count(*) FROM public.tx_multi_t2
+ORDER BY tbl;
+```
+
+```text
+SET
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ tbl | rows
+-----+------
+ t1  |    2
+ t2  |    2
+(2 rows)
+```
+
+- `INSERT` mixed with `UPDATE`/`DELETE` on one table, and multiple `INSERT` statements, also commit.
+- Multiple tables written in one transaction commit as one unit: a failure in any statement rolls every table back (see below).
+
+### Two `UPDATE` statements on one table commit together
+
+Create a table with three rows, then run two `UPDATE` statements and `COMMIT` in one transaction; both updates commit:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_commit_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_commit_demo VALUES (1, 'a'), (2, 'b'), (3, 'c');
+BEGIN;
+UPDATE public.tx_commit_demo SET label = 'X' WHERE id = 1;
+UPDATE public.tx_commit_demo SET label = 'Y' WHERE id = 2;
+COMMIT;
+SELECT id, label FROM public.tx_commit_demo ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+ id | label
+----+-------
+  1 | X
+  2 | Y
+  3 | c
+(3 rows)
+```
+
+Both `UPDATE` statements print `UPDATE 1` and `COMMIT` succeeds: row 1 is `X` and row 2 is `Y`.
+
+- A transaction may contain any number of `INSERT`, `UPDATE` and `DELETE` statements on one table or several tables; they commit together and roll back together.
+- A failure in any statement, or an explicit `ROLLBACK`, undoes every write in the transaction: no table keeps a partial result.
+
+### Cross-table writes roll back together
+
+Two tables are written in one transaction and then rolled back; neither table keeps the write:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_atomic_a (id BIGINT, label VARCHAR);
+CREATE OR REPLACE TABLE public.tx_atomic_b (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_atomic_a VALUES (1, 'a');
+INSERT INTO public.tx_atomic_b VALUES (1, 'x');
+BEGIN;
+INSERT INTO public.tx_atomic_a VALUES (2, 'b');
+INSERT INTO public.tx_atomic_b VALUES (2, 'y');
+ROLLBACK;
+SELECT 'a' AS tbl, count(*) AS rows FROM public.tx_atomic_a
+UNION ALL SELECT 'b', count(*) FROM public.tx_atomic_b
+ORDER BY tbl;
+```
+
+```text
+SET
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ tbl | rows
+-----+------
+ a   |    1
+ b   |    1
+(2 rows)
+```
+
+- Both tables keep only the pre-transaction row: the rolled-back writes are gone from both.
+- A failing statement inside the transaction produces the same result — every table written since `BEGIN` rolls back.
+
+| Writes in one transaction | Commit result | Handling |
+| --- | --- | --- |
+| One or more `UPDATE`/`DELETE` on one table | Succeeds | Normal commit |
+| Multiple `INSERT` on one table | Succeeds | Normal commit |
+| `INSERT` plus `UPDATE`/`DELETE` on one table | Succeeds | Normal commit |
+| Writes on several tables | Succeeds | Commits as one unit; any failure rolls all tables back |
+| Any statement fails | `ROLLBACK` required | Every table written since `BEGIN` is rolled back |
+
+## Reading your own writes inside a transaction (measured)
+
+The writing session reads its own uncommitted changes inside the transaction: after `UPDATE` it sees the new value, after `INSERT` it sees the new row, and after `DELETE` or `TRUNCATE` the removed rows are already gone; `ROLLBACK` returns everything to the pre-transaction state. Other sessions see none of these changes before `COMMIT`; see [Multiple sessions and write visibility](/en/tutorial/concurrency-and-sessions/) for the two-connection check.
+
+Rebuild `analytics` and a two-row demo table first:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_ryw (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_ryw VALUES (1, 'base'), (2, 'keep');
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+Run `UPDATE`, `INSERT` and `DELETE` in one transaction, querying after each step, then `ROLLBACK`:
+
+```sql
+BEGIN;
+UPDATE public.tx_ryw SET label = 'changed' WHERE id = 1;
+INSERT INTO public.tx_ryw VALUES (3, 'added');
+SELECT id, label FROM public.tx_ryw ORDER BY id;
+DELETE FROM public.tx_ryw WHERE id = 2;
+SELECT id, label FROM public.tx_ryw ORDER BY id;
+ROLLBACK;
+SELECT id, label FROM public.tx_ryw ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  label
+----+---------
+  1 | changed
+  2 | keep
+  3 | added
+(3 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id |  label
+----+---------
+  1 | changed
+  3 | added
+(2 rows)
+
+ROLLBACK
+ id | label
+----+-------
+  1 | base
+  2 | keep
+(2 rows)
+```
+
+- The first query sees `changed` and the just-inserted `added`: queries inside the transaction read its own uncommitted changes without waiting for `COMMIT`.
+- After `DELETE` only `1` and `3` remain: the deleted row 2 is invisible to this transaction too, just like `INSERT` and `UPDATE`.
+- `ROLLBACK` returns the two original rows; `COMMIT` if the changes should stick.
+
+`TRUNCATE` participates in the transaction as well: after clearing the table inside a transaction the query returns 0 rows, and `ROLLBACK` restores the count to 2:
+
+```sql
+BEGIN;
+TRUNCATE TABLE public.tx_ryw;
+SELECT count(*) AS rows_after_truncate FROM public.tx_ryw;
+ROLLBACK;
+SELECT count(*) AS rows_after_rollback FROM public.tx_ryw;
+```
+
+```text
+BEGIN
+TRUNCATE TABLE
+ rows_after_truncate
+---------------------
+                   0
+(1 row)
+
+ROLLBACK
+ rows_after_rollback
+---------------------
+                   2
+(1 row)
+```
+
+- `TRUNCATE` is an ordinary transactional write: the in-transaction query returns 0 rows after the clear, and `ROLLBACK` undoes the clear and restores both rows.
+- To make the clear stick, `COMMIT` inside the transaction or run `TRUNCATE` under autocommit.
+
+| Statement in transaction | What the in-transaction query sees | After `ROLLBACK` |
+| --- | --- | --- |
+| `INSERT` | The new row is in the result | The new row disappears |
+| `UPDATE` | The new value | The old value returns |
+| `DELETE` | The deleted row is gone from the result | The row reappears |
+| `TRUNCATE` | 0 rows | The pre-clear row count |
+
+## SQLSTATE lookup
+
+| SQLSTATE or state | Scenario | Handling |
+| --- | --- | --- |
+| `0A000` | Catalog-level DDL, lifecycle DDL and maintenance statements in a transaction (`CREATE`/`DROP DATABASE`, `RESTORE`, `PURGE`, `OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`), `DELETE ... RETURNING`, unimplemented statements | Move to autocommit; use `MERGE ... RETURNING`; check statement limits |
+| `25P02` | Statements after failed transaction | `ROLLBACK` first, then retry business logic |
+| `25P01` (warning) | `COMMIT`/`ROLLBACK` with no transaction | `BEGIN` first; never use warning to judge success |
+| `25006` | Write in read-only transaction or catalog | Drop `READ ONLY` or use writable catalog |
+| `42601` | `SAVEPOINT` in transaction | Savepoints unsupported; split statements or compensate in app |
+| `40001` | Metadata store record modified concurrently | Retry whole transaction |
+| `23505` | Unique conflict in strict unique mode | Check business key; retry with `ON CONFLICT` |
+| `55000` | Object state disallows (e.g. `upgradeable`) | `RESTORE` first or handle state per statement page |
+| `57014` | Statement cancelled | Check transaction state, then continue or roll back |
+| Failed state | psql prompt `!` | `ROLLBACK` first |
+
+## Error handling
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| Repeated `25P02` | Statements after failed transaction | `ROLLBACK` then retry |
+| `25P01` warning | `COMMIT`/`ROLLBACK` with no active transaction | Verify `BEGIN` succeeded |
+| `0A000` | Catalog-level DDL, lifecycle DDL or maintenance statement inside a transaction | Move it under autocommit; table/schema/index/column/comment DDL runs inside the transaction |
+| `25006` | Read-only mode or read-only catalog write | Drop `READ ONLY` or use writable catalog |
+| `42601` | `SAVEPOINT` or syntax error | Rewrite to whole-transaction rollback |
+| `40001` | Concurrent metadata store record change | Retry whole transaction |
+| `23505` | Strict unique conflict | Check business key or use `ON CONFLICT` |
+| `57014` | Long statement cancelled | Check transaction state before continuing or rolling back |
+| Data missing after commit | Session in another catalog/schema or commit did not happen | Verify `USE` and `COMMIT` |
+| Data remains after rollback | Write outside transaction or already committed | Confirm statements were after `BEGIN` |
+| Partial cross-table visibility | A failure rolled the transaction back | Re-run every statement in the transaction; all tables roll back together |
+| Odd state after reconnect | Old transaction state not carried over or prepared statements expired | Start fresh transaction; do not reuse old state |
+
+| Operation or mode | Check | Notes |
+| --- | --- | --- |
+| Single write | Default autocommit | No `BEGIN` needed |
+| Multi-statement write | `BEGIN` then DML, any number of statements across tables; all commit or roll back together (see [Multiple write statements in one transaction](#multiple-write-statements-in-one-transaction-measured)) | Uncommitted writes are invisible to every session, including this one, before commit |
+| Failure recovery | `ROLLBACK` immediately | Do not continue under `25P02` |
+| Read-only check | `BEGIN READ ONLY` | Writes return `25006` |
+| Table/schema/index/column/comment DDL | Runs inside the transaction | Rolls back with it; catalog-level, lifecycle and maintenance statements are rejected with `0A000` |
+| Savepoint | Unsupported | `42601`; use app compensation |
+| Uniqueness | Strict mode + `ON CONFLICT` | Plain writes to UNIQUE tables append duplicates |
+| Returning deleted rows | `MERGE ... RETURNING` | `DELETE RETURNING` returns `0A000` |
+| Concurrency conflict | `40001` retry whole transaction | `25006`/`23505` not retried blindly |
+| Long statement cancel | Check state after `57014` | Transaction may still be active |
+| Pooling | Each connection is an independent session | Reset state after reconnect |
+| Client prompt | `=`, `*`, `!` | Roll back on `!` |
+
+Concurrency and retry strategy:
+
+- `40001` means a metadata store record changed concurrently; retry the whole transaction, not a single statement.
+- `23505` and `25006` are data or permission state errors; fix data, switch catalog or handle conflicts first.
+- After `57014` cancellation the connection stays usable, but the transaction may be active or failed — check before continuing or rolling back.
+- Never continue in a failed transaction after write failure; `ROLLBACK` and reorganize statements.
+- A transaction that writes several tables commits or rolls back as one unit; on a failure or `ROLLBACK`, re-run every statement of the transaction.
+- Use `ON CONFLICT` in strict unique mode instead of blind retries; writes in read-only transactions or catalogs are rejected directly without retry.
+- Record SQLSTATE, transaction state and business key before retrying.
+
+## Client checks
+
+- psql prompts: `=` idle, `*` in transaction, `!` failed; roll back on `!`.
+- Drivers branch retries on SQLSTATE: `40001` retries whole transaction, `25P02` rolls back first, `23505` and `25006` are not transient.
+- Cancelled statements return `57014`; check transaction state before continuing or rolling back. Each pooled connection is an independent session; transaction state never crosses connections; after reconnect do not reuse old prepared statements. See [Connections and psql](/en/clients/connecting-and-psql/) and [Drivers](/en/clients/drivers/).
+
+Checklist:
+
+- Start `BEGIN` only when atomicity is needed; single writes use autocommit; transactions may contain DML and table/schema/index/column/comment DDL — keep catalog-level, lifecycle and maintenance statements and `SAVEPOINT` outside.
+- Roll back first after failure; never continue retrying under `25P02`; use `BEGIN READ ONLY` for read-only checks and confirm not in read-only transaction/catalog before writing.
+- Retry whole transaction on `40001`; fix data or switch catalog on `23505`/`25006` instead of blind retries.
+- Use `MERGE ... RETURNING` when deleted rows must be returned; do not try `DELETE ... RETURNING`.
+- Check transaction state after `57014` cancellation; clients branch on SQLSTATE; psql `!` means failed transaction — roll back first.
+- Read-only and failure outputs come from verification instances; after business writes confirm recovery paths per [Backup and restore](/en/administration/backup-and-restore/).
+
+| Question | Answer |
+| --- | --- |
+| Can autocommit be rolled back | No. Statements commit on completion; rollback requires `BEGIN` first |
+| Can transaction continue after DDL error | No; later statements return `25P02`; `ROLLBACK` and reorganize |
+| Are multi-table writes atomic | Yes; all tables written in the transaction commit or roll back together |
+| Can one transaction hold two `UPDATE`/`DELETE` statements on one table | Yes; they commit together or roll back together with the rest of the transaction |
+| Retry statement or whole transaction after conflict | `40001` retries whole transaction; `23505`/`25006` require fixing data/catalog |
+| Can read-only session start transactions | Yes, but writes are rejected ( `25006` ); read-only comes from catalog registration or session access mode |
+| Does transaction affect DDL visibility | Table, schema, index, column and comment DDL commits or rolls back with the transaction; catalog-level, lifecycle and maintenance statements cannot run in transactions |
+| What does COMMIT outside transaction do | Returns `25P01` warning and prints command tag without starting transaction |
+| Is SAVEPOINT supported | No; syntax error `42601` |
+| Can read-only transactions query | Yes; queries return normally and roll back at end |
+| How to recover a failed transaction | `ROLLBACK` then start a new transaction |
+| Is connection usable after cancel | Yes, returns `57014`; check transaction state first |
+| How to tell transaction state | psql prompt `=`/`*`/`!` or query transaction state |
+
+## Write checks
+
+| Scenario | Behaviour | How to check |
+| --- | --- | --- |
+| Uncommitted write | Invisible to other sessions | Query same object from a second connection |
+| Committed write | New version visible by name | Query row counts and key columns after commit |
+| Rolled-back write | New version not retained | Query again after rollback |
+| Data version advances | Only a successful commit creates a new version; a transaction reads its pending version and a rollback restores the pre-commit value without consuming a number | Check `pg_relations.dataset_version`, see [Visibility and versions](#visibility-and-versions-measured) |
+| Delete and update | Write delete markers/row identity without rewriting all data | Check reclaimable bytes after `VACUUM` |
+| Cross-table write | All tables written in the transaction commit together | Query each table after commit; a failure rolls every table back |
+| Write in read-only transaction | Rejected with `25006` | Drop `READ ONLY` or switch session |
+| Write to read-only catalog | Rejected with `25006` | Use writable catalog or instance |
+| Table, schema, index, column and comment DDL in transaction | Commits or rolls back with the transaction | Catalog-level, lifecycle and maintenance statements are rejected with `0A000` |
+| Statement cancelled | Returns `57014`; transaction state unchanged | Check current transaction state |
+| Disconnect | Uncommitted explicit transaction rolls back | Reconnect and start a new transaction |
+
+- Concurrency check: two sessions modify the same catalog object concurrently; expect one to return `40001`; retry the whole transaction and confirm consistency.
+- Isolation check: session A opens a transaction and writes without committing — session B must not see it; after A commits B sees it on re-query; if A rolls back B still does not see it. The measured two-connection walkthrough is under [Visibility and versions](#visibility-and-versions-measured).
+- Record check: record current catalog, schema, transaction state, executed statements and results; never record credentials.
+
+## Failure drills
+
+| Drill | Action | Expected |
+| --- | --- | --- |
+| Continue after failure | Send query after failed statement in transaction | Returns `25P02`; rollback recovers |
+| Commit outside transaction | Run `COMMIT` with no transaction | Only `25P01` warning and command tag |
+| Create table in transaction | `CREATE TABLE` after `BEGIN` | Commits or rolls back with the transaction |
+| Savepoint attempt | `SAVEPOINT` inside transaction | Returns `42601` |
+| Write in read-only transaction | Write after `BEGIN READ ONLY` | Returns `25006` |
+| Concurrent DDL | Two sessions modify same object | One gets `40001`; retry whole transaction |
+| Long statement cancel | Run long query and cancel | Returns `57014`; check transaction state |
+| Reconnect recovery | Disconnect during transaction | Uncommitted work rolled back; reconnect works |
+| Cross-table rollback | Write two tables in transaction then roll back | Neither table has this write |
+| Strict unique conflict | Duplicate write in strict mode | Missing conflict policy `0A000` or conflict `23505` |
+
+| Record field | Content |
+| --- | --- |
+| Time and instance | Time, instance address, server version |
+| Session and connection | Connection id, catalog, schema, transaction state |
+| Statements | Redacted statement sequence |
+| Expected vs actual | Command tags or SQLSTATE |
+| Transaction outcome | State after commit, rollback or disconnect |
+| Visibility check | Whether other sessions see the write |
+| Conclusion/follow-up | Compensation, retry or doc updates needed |
+
+| Check | Pass criterion |
+| --- | --- |
+| Transaction boundaries | Only multi-statement atomic work inside `BEGIN` |
+| DDL placement | Table/schema/index/column/comment DDL runs inside the transaction; catalog-level, lifecycle and maintenance statements run under autocommit |
+| Failure handling | Roll back failed transactions first; never continue under `25P02` |
+| Read-only boundary | Read-only transaction/catalog writes rejected with `25006` |
+| Concurrency handling | `40001` retries whole transaction; never blind-retry `25006`/`23505` |
+| Cancellation handling | Check transaction state after `57014` before continuing or rolling back |
+| Cross-table consistency | Multi-table writes commit or roll back as one unit; on failure re-run the whole transaction |
+| Pooling | Roll back and reset session state before returning connections |
+
+## Transaction state quick reference
+
+| Current state | Allowed operations | Forbidden operations |
+| --- | --- | --- |
+| Idle | Any statement; BEGIN starts transaction | None |
+| In transaction | DML, queries, SET, table/schema/index/column/comment DDL, COMMIT/ROLLBACK | Catalog-level/lifecycle/maintenance statements, SAVEPOINT |
+| Failed transaction | ROLLBACK then restart | Continued business statements |
+| Read-only transaction | Queries, SET, ROLLBACK | INSERT/UPDATE/DELETE/DDL |
+| Read-only catalog | Queries, SET | Any write, maintenance, DDL |
+| Autocommit | Single statement takes effect automatically | Rolling back a committed statement |
+| Explicit transaction | Multi-statement and multi-table atomic commit/rollback | Catalog-level, lifecycle and maintenance statements |
+| After cancel | Check state then continue or roll back | Assuming transaction failed |
+| After disconnect | Reconnect and start new transaction | Reusing old prepared statements |
+| Pool return | Roll back and reset session | Carrying open transaction |
+| After catalog-level DDL | Continue under autocommit | Putting catalog-level, lifecycle or maintenance statements in transactions |
+| After conflict | Retry whole transaction | Retrying a single write |
+
+- The table gives state and action direction only; SQLSTATE and handling are above. Verify state via psql prompt or session query; when unsure ROLLBACK and restart.
+
+## Related
+
+- [TRANSACTION](/en/sql-language/other-statements/transaction/)
+- [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/)
+- [DML overview](/en/sql-language/dml/)
+- [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/)
+- [Common error troubleshooting](/en/administration/troubleshooting-errors/)
+- [Error codes](/en/appendixes/errors/)

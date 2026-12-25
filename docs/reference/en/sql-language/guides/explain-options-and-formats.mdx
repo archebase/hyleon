@@ -1,0 +1,653 @@
+---
+title: "EXPLAIN options and output formats, measured"
+description: "A measured walkthrough of EXPLAIN's parenthesised options: the four FORMAT values (text, json, yaml, html), how ANALYZE and TIMING values are interpreted and what they do to the output, option case, quoting and repetition, the rejected options (VERBOSE, COSTS, BUFFERS, PARAMETERS, SETTINGS) and the SQLSTATE a bad FORMAT value returns, and the plans EXPLAIN prints for INSERT and DDL."
+sidebar:
+  order: 74
+---
+
+## Scope
+
+`EXPLAIN` has two spellings: `EXPLAIN [ANALYZE] <statement>` carries only the `ANALYZE` keyword, while `EXPLAIN ( option [, ...] ) <statement>` uses parenthesised options to control the output shape and runtime statistics. This page measures each option: what the four `FORMAT` values output, how the `ANALYZE` and `TIMING` values are interpreted, how option case and quoting work, what happens when one option is repeated, and which options are rejected with which SQLSTATE.
+
+- How to read a plan, pushdown and index access paths, and estimated versus actual rows: see [Reading EXPLAIN for performance](/en/sql-language/guides/explain-and-performance/); rewrites are in [Query tuning](/en/sql-language/query-tuning/); the statement syntax and option list are in [EXPLAIN](/en/sql-language/other-statements/explain/).
+- Plan fields and query logs: see [Query profiling and logging](/en/sql-language/guides/query-profiling-and-logging/); the statistics summary comes from `ANALYZE TABLE`, see [Data maintenance](/en/sql-language/guides/data-maintenance/).
+- Error classes and the full SQLSTATE table: see [Errors](/en/appendixes/errors/) and [Troubleshooting errors](/en/administration/troubleshooting-errors/).
+- Examples run in the `analytics` database, `public` schema; output was captured with `psql -X -P pager=off` and trailing spaces removed. Error examples use `\set VERBOSITY sqlstate` so only `ERROR:  <SQLSTATE>` remains. Every block starts with `USE analytics;` and can be re-run in order. Dataset paths in the examples are always written as `/tmp/hyleon-example/...`; on another instance or storage location the dataset path in a plan shows that deployment's path.
+
+## Set up the example (measured)
+
+Create the `analytics` database and rebuild `public.explain_demo` with three rows. The first lines clear any old object of the same name so the whole page can be re-run from the top:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.explain_demo;
+PURGE TABLE IF EXISTS public.explain_demo;
+CREATE TABLE public.explain_demo (
+  id INTEGER,
+  label VARCHAR,
+  region VARCHAR
+);
+INSERT INTO public.explain_demo VALUES
+  (1, 'alpha', 'east'),
+  (2, 'beta', 'west'),
+  (3, 'gamma', 'east');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `CREATE DATABASE IF NOT EXISTS` returns the `ok` result set even when the database exists; `DROP TABLE` and `PURGE TABLE` each return the `ok` result set — `ok` is a single-row result set, so psql prints the header and `(0 rows)`.
+- `id` is the filter column, `label` a text column and `region` a grouping column; the sections below use them to show a filtered scan, a projection and an aggregate plan.
+
+## 1. Options at a glance
+
+The table lists the parenthesised options measured on this page, the values they accept and what they do. Values are case-insensitive and can be written as unquoted keywords or as single-quoted strings:
+
+| Option | Accepted value | Measured effect | Measured result |
+| --- | --- | --- | --- |
+| `ANALYZE` / `ANALYSE` | no value, or any expression | really runs the statement and adds actual rows and timing; `explain_key` becomes `analyzed_plan` | present means run, regardless of the value being true or false (section 6) |
+| `FORMAT` | `TEXT`, `JSON`, `YAML`, `HTML` | chooses the shape of `explain_value`; default is `TEXT` | all four work; any other value returns `22P02` (section 8) |
+| `TIMING` | `true`, `false`, `0` or omitted | `false` drops `act_bytes` and `time` and pins the output to the default text plan | section 7 |
+
+Options outside this page: `VERBOSE`, `COSTS`, `BUFFERS`, `PARAMETERS` and `SETTINGS` are all rejected in the current version with `0A000` (section 8); any other unrecognised option name also returns `0A000`.
+
+- The options of `EXPLAIN ( option )` sit before the statement inside parentheses, separated by commas; `ANALYZE` can go inside the parentheses or be written as the `EXPLAIN ANALYZE <statement>` shorthand.
+- Options only change the output shape and whether the statement runs; they do not change the statement's result. `EXPLAIN` without `ANALYZE` does not run the statement.
+
+## 2. Default output and FORMAT TEXT
+
+Without `FORMAT`, or with `FORMAT TEXT`, the output is a compact text plan: one line per operator, `explain_key` is always `physical_plan`, and `explain_value` is an operator tree connected by `└──`. Start with the default spelling of an `id > 1` filter:
+
+```sql
+USE analytics;
+EXPLAIN SELECT id, label FROM public.explain_demo WHERE id > 1;
+```
+
+```text
+SET
+  explain_key  |                             explain_value
+---------------+-----------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=explain_demo.lance, Filters=(id > 1), rows=200+
+               |
+(1 row)
+```
+
+- The number after the operator name (`LanceTableScan_1`) is an operator id; it only separates nodes and is not stable across versions or statements.
+- `path=explain_demo.lance` is the dataset location relative to the catalog root, `Filters=(id > 1)` is the filter pushed down to the scan and `rows=200` is the optimiser's estimate, not the actual row count.
+- The `+` at the end of each line of a multi-line value is psql's line marker, not part of the plan text.
+
+The same query with `FORMAT TEXT` switches to a boxed form: one box per operator, the node name as the box title on the first row, the node attributes listed line by line — the scan node carries far more attributes than the default text:
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT TEXT) SELECT id, label FROM public.explain_demo WHERE id > 1;
+```
+
+```text
+SET
+  explain_key  |                    explain_value
+---------------+------------------------------------------------------
+ physical_plan | ╭─   Lance Table Scan ─────────────────────────────╮+
+               | │ Lance Path:                                      │+
+               | │ /tmp/hyleon-example/analytics/explain_demo.lance │+
+               | │ Lance Explain Verbose: false                     │+
+               | │ Lance Pushed Filter Parts: 1                     │+
+               | │ Lance Pushdown Verdicts:                         │+
+               | │ comparison:pushable                              │+
+               | │ Lance Dataset Cache Hit: false                   │+
+               | │ Lance Sampling Pushdown: false                   │+
+               | │ Lance Limit Offset Pushdown: false               │+
+               | │ Lance Limit: none                                │+
+               | │ Lance Offset: 0                                  │+
+               | │ Lance Filter IR Bytes (Bind): 35                 │+
+               | │ Lance MemWAL: true                               │+
+               | │ Projections: id, label                           │+
+               | │ Filters: id > 1                                  │+
+               | │ ~200 rows                                        │+
+               | ╰──────────────────────────────────────────────────╯+
+               |
+(1 row)
+```
+
+- The boxed form lists every scan detail: dataset path, pushdown verdict, cache hit, limit and offset, the filter IR byte count, the projection columns, the filter and the estimated rows.
+- `~200 rows` uses `~` for an estimate; a pushdown verdict of `comparison:pushable` means the comparison `id > 1` can be pushed down.
+- The two text spellings are two views of the same plan: the default text gives the operator shape, the pushed filter and the estimated rows, while `FORMAT TEXT` gives every attribute of each node. Attribute details follow the actual response and may gain or lose fields in a new version.
+
+For the constant expression `SELECT 1` both spellings are easy to compare. The default first gives two node lines:
+
+```sql
+USE analytics;
+EXPLAIN SELECT 1;
+```
+
+```text
+SET
+  explain_key  |    explain_value
+---------------+----------------------
+ physical_plan | Projection_2, rows=1+
+               | └── DummyScan_1     +
+               |
+(1 row)
+```
+
+`FORMAT TEXT` draws the two nodes as boxes; `Projection` carries the projection count and the estimated rows and `Dummy Scan` has no extra attributes:
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT TEXT) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |   explain_value
+---------------+--------------------
+ physical_plan | ╭─ Projection ───╮+
+               | │ Projections: 1 │+
+               | │ ~1 row         │+
+               | ╰────────┬───────╯+
+               | ╭─ Dummy Scan ───╮+
+               | ╰────────────────╯+
+               |
+(1 row)
+```
+
+- `DummyScan_1` has no `rows=` because it is the scan node that evaluates the `SELECT` list directly and reads no data.
+- `rows=1` on `Projection_2` in the default text is the optimiser estimate; `FORMAT TEXT` expresses the same estimate as `~1 row`.
+
+## 3. FORMAT JSON
+
+`FORMAT JSON` prints the plan as a JSON array; the root node has the three fields `name`, `children` and `extra_info`, and child nodes have the same shape, with an empty `children` array for a leaf:
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT JSON) SELECT id, label FROM public.explain_demo WHERE id > 1;
+```
+
+```text
+SET
+  explain_key  |                                 explain_value
+---------------+-------------------------------------------------------------------------------
+ physical_plan | [                                                                            +
+               |     {                                                                        +
+               |         "name": "__LANCE_TABLE_SCAN",                                        +
+               |         "children": [],                                                      +
+               |         "extra_info": {                                                      +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/explain_demo.lance",+
+               |             "Lance Explain Verbose": "false",                                +
+               |             "Lance Pushed Filter Parts": "1",                                +
+               |             "Lance Pushdown Verdicts": "comparison:pushable",                +
+               |             "Lance Dataset Cache Hit": "false",                              +
+               |             "Lance Sampling Pushdown": "false",                              +
+               |             "Lance Limit Offset Pushdown": "false",                          +
+               |             "Lance Limit": "none",                                           +
+               |             "Lance Offset": "0",                                             +
+               |             "Lance Filter IR Bytes (Bind)": "35",                            +
+               |             "Lance MemWAL": "true",                                          +
+               |             "Projections": [                                                 +
+               |                 "id",                                                        +
+               |                 "label"                                                      +
+               |             ],                                                               +
+               |             "Filters": "(id > 1)",                                           +
+               |             "Estimated Cardinality": "200"                                   +
+               |         }                                                                    +
+               |     }                                                                        +
+               | ]
+(1 row)
+```
+
+- Node names are uppercase type names such as `__LANCE_TABLE_SCAN`, unlike the numbered operator names in the default text (`LanceTableScan_1`): JSON uses the type name, text uses the numbered operator name. Match the same operator by position, not by literal name.
+- Every value in `extra_info` is a string: `"Projections": ["id", "label"]` is an array, `"Filters": "(id > 1)"` is the parenthesised filter text and `"Estimated Cardinality": "200"` is the estimated row count.
+- The scan node's `extra_info` carries the pushdown verdict, the cache-hit flag and the buffered-write marker.
+- The `extra_info` keys are implementation detail and change between versions; read the keys you need and do not branch on the presence of all of them.
+
+The JSON for the constant expression `SELECT 1` is shorter — two nodes:
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT JSON) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |              explain_value
+---------------+------------------------------------------
+ physical_plan | [                                       +
+               |     {                                   +
+               |         "name": "PROJECTION",           +
+               |         "children": [                   +
+               |             {                           +
+               |                 "name": "DUMMY_SCAN",   +
+               |                 "children": [],         +
+               |                 "extra_info": {}        +
+               |             }                           +
+               |         ],                              +
+               |         "extra_info": {                 +
+               |             "Projections": "1",         +
+               |             "Estimated Cardinality": "1"+
+               |         }                               +
+               |     }                                   +
+               | ]
+(1 row)
+```
+
+- In JSON, `"Projections": "1"` is a string rather than an array because there is only one projected column; with several columns it is an array, as shown in the JSON block above in this section.
+- The `"name"` values `PROJECTION` and `DUMMY_SCAN` correspond to the text plan's `Projection_2` and `DummyScan_1` for the same node.
+
+## 4. FORMAT YAML
+
+`FORMAT YAML` prints the same node tree as a YAML list: one `- name:` entry per node, attributes flat under `name`, and `children:` a nested list:
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT YAML) SELECT id, label FROM public.explain_demo WHERE id > 1;
+```
+
+```text
+SET
+  explain_key  |                           explain_value
+---------------+--------------------------------------------------------------------
+ physical_plan | - name: "__LANCE_TABLE_SCAN"                                      +
+               |   "Lance Path": "/tmp/hyleon-example/analytics/explain_demo.lance"+
+               |   "Lance Explain Verbose": "false"                                +
+               |   "Lance Pushed Filter Parts": "1"                                +
+               |   "Lance Pushdown Verdicts": "comparison:pushable"                +
+               |   "Lance Dataset Cache Hit": "false"                              +
+               |   "Lance Sampling Pushdown": "false"                              +
+               |   "Lance Limit Offset Pushdown": "false"                          +
+               |   "Lance Limit": "none"                                           +
+               |   "Lance Offset": "0"                                             +
+               |   "Lance Filter IR Bytes (Bind)": "35"                            +
+               |   "Lance MemWAL": "true"                                          +
+               |   "Projections":                                                  +
+               |     - "id"                                                        +
+               |     - "label"                                                     +
+               |   "Filters": "(id > 1)"                                           +
+               |   "Estimated Cardinality": "200"                                  +
+               |
+(1 row)
+```
+
+- Node names match JSON and are uppercase type names (`__LANCE_TABLE_SCAN`); attribute values are quoted too, and `Projections` becomes a YAML list `- "id"`, `- "label"` with several columns.
+- YAML null, boolean and number values are also printed as strings (`"false"`, `"0"`, `"200"`); read them as strings.
+- A node without `children:` is a leaf; an entry with child nodes is followed by the indented `children:` list.
+
+## 5. FORMAT HTML
+
+`FORMAT HTML` prints a complete HTML page: the first line of `explain_value` is empty, then the whole-page markup from `<!DOCTYPE html>` on, with inline styles and node cards:
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT HTML) SELECT 1;
+```
+
+- The whole page is tens of KB, with a full `<head>`, inline `<style>` and node DOM; it suits opening in a browser or saving to a file, not pasting into script logs.
+- `explain_key` is still `physical_plan`; HTML is just an output shape. Use `FORMAT JSON` for structured fields and the default text or `FORMAT TEXT` for reading in a terminal.
+- The title and styles in the page are implementation detail of that output shape and change between versions; do not depend on any fixed text in it.
+
+## 6. ANALYZE: run the statement and add runtime statistics
+
+`EXPLAIN ANALYZE` and `EXPLAIN (ANALYZE) <statement>` are equivalent: they really run the statement and add `actual_rows`, `act_bytes` and `time` to each node, and `explain_key` becomes `analyzed_plan`:
+
+```sql
+USE analytics;
+EXPLAIN ANALYZE SELECT 1;
+```
+
+```text
+SET
+  explain_key  |                          explain_value
+---------------+------------------------------------------------------------------
+ analyzed_plan | Projection_2, rows=1, actual_rows=1, act_bytes=4 bytes, time=0us+
+               | └── DummyScan_1, actual_rows=1, act_bytes=4 bytes, time=0us     +
+               |
+(1 row)
+```
+
+- `actual_rows` is the actual row count, `act_bytes` the actual byte count and `time` the time spent in that node; timings change with machine and load, so the `0us` above is only the value captured for this run — do not compare it across environments.
+- `ANALYZE` really runs the statement: `EXPLAIN ANALYZE` on a write statement writes rows, so confirm the statement can be re-run before executing it (section 10).
+- A plain plan does not run the statement; without `ANALYZE` the columns `actual_rows`, `act_bytes` and `time` are absent.
+
+`ANALYZE` is a switch and does not read its value as true or false: `ANALYZE false` still runs the statement and prints the same output as `ANALYZE`:
+
+```sql
+USE analytics;
+EXPLAIN (ANALYZE false) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |                          explain_value
+---------------+------------------------------------------------------------------
+ analyzed_plan | Projection_2, rows=1, actual_rows=1, act_bytes=4 bytes, time=0us+
+               | └── DummyScan_1, actual_rows=1, act_bytes=4 bytes, time=0us     +
+               |
+(1 row)
+```
+
+- The value after `ANALYZE` is ignored; `false`, `0` and `'no'` all run. Leave `ANALYZE` out to avoid running the statement.
+- `ANALYSE` is an equivalent spelling of `ANALYZE` and also prints `actual_rows`.
+- On DDL such as `CREATE TABLE`, `EXPLAIN ANALYZE` runs it and `explain_value` is empty (section 10).
+
+## 7. TIMING: drop the timing columns and pin the output to text
+
+With `ANALYZE`, `TIMING false` drops `act_bytes` and `time` from the text plan and keeps only `actual_rows`:
+
+```sql
+USE analytics;
+EXPLAIN (ANALYZE, TIMING false) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |            explain_value
+---------------+-------------------------------------
+ analyzed_plan | Projection_2, rows=1, actual_rows=1+
+               | └── DummyScan_1, actual_rows=1     +
+               |
+(1 row)
+```
+
+- `TIMING false` also ignores `FORMAT`: `EXPLAIN (ANALYZE, TIMING false, FORMAT JSON) SELECT 1` prints the default text plan without bytes or timing, not JSON:
+
+```sql
+USE analytics;
+EXPLAIN (ANALYZE, TIMING false, FORMAT JSON) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |            explain_value
+---------------+-------------------------------------
+ analyzed_plan | Projection_2, rows=1, actual_rows=1+
+               | └── DummyScan_1, actual_rows=1     +
+               |
+(1 row)
+```
+
+- Without `ANALYZE`, `TIMING false` returns the output to the default text plan even when `FORMAT JSON` is also present:
+
+```sql
+USE analytics;
+EXPLAIN (TIMING false) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |    explain_value
+---------------+----------------------
+ physical_plan | Projection_2, rows=1+
+               | └── DummyScan_1     +
+               |
+(1 row)
+```
+
+- `TIMING` only treats the boolean literals `false` and `0` as off; `true`, an omitted value or the string `'no'` all count as on.
+
+## 8. Error branches and SQLSTATE
+
+The rejected options (`VERBOSE`, `COSTS`, `BUFFERS`, `PARAMETERS`, `SETTINGS`) and unrecognised option names all return `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+EXPLAIN (VERBOSE) SELECT 1;
+-- ERROR: 0A000
+EXPLAIN (COSTS) SELECT 1;
+-- ERROR: 0A000
+EXPLAIN (BUFFERS) SELECT 1;
+-- ERROR: 0A000
+EXPLAIN (PARAMETERS) SELECT 1;
+-- ERROR: 0A000
+EXPLAIN (SETTINGS) SELECT 1;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+```
+
+An invalid `FORMAT` value, a missing value or a repeated `FORMAT` returns `22P02`; `XML` is not in the supported list:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+EXPLAIN (FORMAT XML) SELECT 1;
+-- ERROR: 22P02
+EXPLAIN (FORMAT 123) SELECT 1;
+-- ERROR: 22P02
+EXPLAIN (FORMAT) SELECT 1;
+-- ERROR: 22P02
+EXPLAIN (FORMAT JSON, FORMAT YAML) SELECT 1;
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+An unrecognised option name likewise returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+EXPLAIN (BOGUS_OPTION) SELECT 1;
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+Unquoted `FORMAT binary` is first lexed as a keyword and returns `42601`; with quotes, `FORMAT 'binary'` is a value error and returns `22P02`. Writing the option without parentheses, `EXPLAIN FORMAT JSON SELECT 1`, returns `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+EXPLAIN (FORMAT binary) SELECT 1;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+EXPLAIN FORMAT JSON SELECT 1;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+- Writing `FORMAT='JSON'` (with an equals sign) also returns `42601`: options are not assignments; separate names and values with commas.
+- Option names and values are case-insensitive: `FORMAT json` and `FORMAT 'json'` both produce JSON, and extra spaces inside `( FORMAT JSON )` are accepted.
+- Plan-resolution errors and option errors are separate: `EXPLAIN (FORMAT JSON) SELECT * FROM public.no_such_table` fails at binding with `42P01`, unrelated to the options.
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+EXPLAIN (FORMAT JSON) SELECT * FROM public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+| Spelling | SQLSTATE | Meaning |
+| --- | --- | --- |
+| `EXPLAIN (VERBOSE)`, `(COSTS)`, `(BUFFERS)`, `(PARAMETERS)`, `(SETTINGS)` | `0A000` | PostgreSQL-compatible spellings not implemented in the current version |
+| `EXPLAIN (BOGUS_OPTION)` | `0A000` | unrecognised option name |
+| `EXPLAIN (FORMAT XML)`, `(FORMAT 123)`, `(FORMAT)` | `22P02` | invalid value, non-string value or missing value |
+| `EXPLAIN (FORMAT JSON, FORMAT YAML)` | `22P02` | the same option written twice |
+| `EXPLAIN (FORMAT binary)` | `42601` | unquoted `binary` is a keyword, a syntax error |
+| `EXPLAIN FORMAT JSON SELECT 1` | `42601` | options must be inside parentheses |
+| `EXPLAIN (FORMAT='JSON')` | `42601` | options cannot be written as `option=value` |
+
+## 9. Combining ANALYZE with FORMAT
+
+`ANALYZE` and `FORMAT` can be written together. For `SELECT 1`, `(ANALYZE, FORMAT YAML)` prints a YAML tree with runtime statistics: the root is `RESULT_COLLECTOR`, followed by `EXECUTE`, `EXPLAIN_ANALYZE`, `PROJECTION` and `DUMMY_SCAN`, each with `Cardinality` and `Timing`:
+
+```sql
+USE analytics;
+EXPLAIN (ANALYZE, FORMAT YAML) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |               explain_value
+---------------+--------------------------------------------
+ analyzed_plan | - name: "RESULT_COLLECTOR"                +
+               |   "Cardinality": "0"                      +
+               |   "Timing": "0.00s"                       +
+               |   children:                               +
+               |     - name: "EXECUTE"                     +
+               |       "Cardinality": "0"                  +
+               |       "Timing": "0.00s"                   +
+               |       children:                           +
+               |         - name: "EXPLAIN_ANALYZE"         +
+               |           "Cardinality": "0"              +
+               |           "Timing": "0.00s"               +
+               |           children:                       +
+               |             - name: "PROJECTION"          +
+               |               "Projections": "1"          +
+               |               "Estimated Cardinality": "1"+
+               |               "Cardinality": "1"          +
+               |               "Timing": "0.00s"           +
+               |               children:                   +
+               |                 - name: "DUMMY_SCAN"      +
+               |                   "Cardinality": "1"      +
+               |                   "Timing": "0.00s"       +
+               |
+(1 row)
+```
+
+- With `ANALYZE`, YAML node names are the execution-time node types (`RESULT_COLLECTOR`, `EXECUTE`, `EXPLAIN_ANALYZE`), not the uppercase type names of the non-analysed plan.
+- `Timing` shows `0.00s`, the timing captured for this run; actual values change with machine and load.
+- Analysed JSON is a larger document: the top level has seven groups — `io`, `operator`, `optimizer`, `physical_planner`, `planner`, `query` and `system`. `optimizer` lists per-rule timings and `query` carries the original `sql` and scan counters. Because timing fields differ on every run, only the structure is listed here rather than the whole output.
+- Analysed `FORMAT TEXT` is also boxed: a `Summary` line with `Total Time` sits on top and nodes add rows and timing, which again change per run.
+- When a fixed shape is wanted without the `TIMING` interference, read structure with `(ANALYZE, FORMAT JSON)` and plain row counts with `(ANALYZE, TIMING false)`.
+
+## 10. EXPLAIN on writes and DDL
+
+`EXPLAIN` also shows plans for writes and DDL. Without `ANALYZE` it only prints the plan and does not run the statement; an `INSERT` plan is a write node plus one input scan:
+
+```sql
+USE analytics;
+EXPLAIN INSERT INTO public.explain_demo (id, label, region) VALUES (4, 'delta', 'east');
+```
+
+```text
+SET
+  explain_key  |        explain_value
+---------------+------------------------------
+ physical_plan | Lanceinsert_2               +
+               | └── ColumnDataScan_1, rows=1+
+               |
+(1 row)
+```
+
+The same statement with `FORMAT JSON` has a write node as root and a `COLUMN_DATA_SCAN` child:
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT JSON) INSERT INTO public.explain_demo (id, label, region) VALUES (4, 'delta', 'east');
+```
+
+```text
+SET
+  explain_key  |                  explain_value
+---------------+--------------------------------------------------
+ physical_plan | [                                               +
+               |     {                                           +
+               |         "name": "LanceInsert",                  +
+               |         "children": [                           +
+               |             {                                   +
+               |                 "name": "COLUMN_DATA_SCAN",     +
+               |                 "children": [],                 +
+               |                 "extra_info": {                 +
+               |                     "Estimated Cardinality": "1"+
+               |                 }                               +
+               |             }                                   +
+               |         ],                                      +
+               |         "extra_info": {}                        +
+               |     }                                           +
+               | ]
+(1 row)
+```
+
+A `CREATE TABLE` plan has a single `CreateTable_1` node:
+
+```sql
+USE analytics;
+EXPLAIN CREATE TABLE public.explain_x (id INTEGER);
+```
+
+```text
+SET
+  explain_key  | explain_value
+---------------+---------------
+ physical_plan | CreateTable_1+
+               |
+(1 row)
+```
+
+- `EXPLAIN` does not run the statement: the `INSERT` above writes nothing and `SELECT count(*)` is still 3 rows afterwards.
+- `EXPLAIN ANALYZE` does run it: `EXPLAIN ANALYZE` on an `INSERT` writes a row, and on `CREATE TABLE` it creates the table with an empty `explain_value`. Before `ANALYZE` on a write statement, confirm it can be repeated or wrap it in a transaction and roll back.
+- The text write node name (`Lanceinsert_2`) and the JSON name (`LanceInsert`) differ only in case; match them by position.
+
+## 11. Limits and notes
+
+- `FORMAT` has only the four values `TEXT`, `JSON`, `YAML` and `HTML`; `XML` returns `22P02`.
+- Options must be inside parentheses and separated by commas and cannot be written as `option=value`; `EXPLAIN FORMAT JSON ...` without parentheses is a syntax error.
+- Whatever value follows `ANALYZE` is ignored; leave `ANALYZE` out if the statement must not run.
+- `TIMING false` overrides `FORMAT` and removes the timing and byte columns; do not combine it with a JSON request.
+- `FORMAT HTML` prints a whole page of tens of KB with inline styles and node DOM; it is not suited to terminal logs.
+- Node names, `extra_info` fields and attributes change between versions; read fields by name rather than matching node names literally.
+- Timings, bytes and counters from `ANALYZE` change with machine, data size and execution count; the `0us` and `0.00s` in the examples are captured values only and must not be compared across environments.
+
+## Related
+
+- Reading plans, pushdown and index paths: [Reading EXPLAIN for performance](/en/sql-language/guides/explain-and-performance/)
+- Shortest introductory path: [Reading EXPLAIN for performance](/en/tutorial/explain-and-performance/)
+- Rewrites and tuning: [Query tuning](/en/sql-language/query-tuning/)
+- Plan fields and query logs: [Query profiling and logging](/en/sql-language/guides/query-profiling-and-logging/)
+- [EXPLAIN](/en/sql-language/other-statements/explain/)
+- [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/)
+- [PRAGMA statements, measured](/en/sql-language/guides/pragma-statements/)
+- [Errors](/en/appendixes/errors/)
+- [Troubleshooting errors](/en/administration/troubleshooting-errors/)

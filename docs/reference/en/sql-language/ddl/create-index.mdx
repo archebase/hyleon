@@ -1,0 +1,1096 @@
+---
+title: CREATE INDEX
+description: Create, append, merge, retrain or consolidate a single-column index, and inspect coverage.
+sidebar:
+  order: 130
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`CREATE INDEX` creates or maintains a named index. An index is a derived object registered on a table inside a catalog: `CREATE` writes a metadata store row visible through `pg_index`, `pg_indexes`, `SHOW INDEXES` and `pg_catalog.hyleon_index`. Every mode returns the same three columns `Mode`, `Target` and `MetricsJSON`; output is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+<Diagram
+src="/diagrams/create-index.svg"
+darkSrc="/diagrams/create-index-dark.svg"
+alt="CREATE INDEX syntax diagram"
+/>
+
+## Syntax
+
+```text
+create_index = "CREATE" , "INDEX" , [ "IF" , "NOT" , "EXISTS" ]
+             , dotted_identifier
+             , [ create_index_on ]
+             , [ create_index_with ]
+             , [ create_index_from ] ;
+
+create_index_on = "ON" , target , [ "USING" , dotted_identifier ]
+                , "(" , index_column , ")" ;
+
+index_column = ? column name or field path ? ;
+
+create_index_with = "WITH" , "(" , index_option , { "," , index_option } , ")" ;
+
+index_option = ? option name = literal or array literal ? ;
+
+create_index_from = "FROM" , "(" , fragment_query , ")" ;
+
+fragment_query = ? query returning one integer column ? ;
+```
+
+- `CREATE INDEX [IF NOT EXISTS] <index> [ON <table> [USING <type>] (<column>)] [WITH (...)] [FROM (...)]`: default index type is `BTREE` and default mode is `create`.
+- `ON` is required for `mode = 'create'`. For `mode = 'append'` it is required when the index does not exist and optional when it does. `merge`, `retrain` and `consolidate` require an existing index and accept an optional `ON`.
+- `WITH` option names are case-insensitive; values accept booleans, integers, floats, strings, identifiers and array literals.
+- `FROM (<fragment-query>)` is allowed only with `mode = 'append'`; the subquery must return one integer column of fragment ids.
+- The default mode is `create`; `IF NOT EXISTS` and `replace` apply only to `create`.
+
+## Parameters
+
+| Parameter | Value | Notes | Error condition |
+| --- | --- | --- | --- |
+| `IF NOT EXISTS` | None | Only for `mode = 'create'`; returns a no-op when the index name exists. | Using it with another mode errors; an existing name without it returns `42P07`. |
+| `<index>` | dotted identifier | Index name, globally unique in the catalog. | Duplicate name returns `42P07`. |
+| `ON <table>` | 1–3 name parts | Index target; omitted catalog uses the current database and omitted schema uses `public`. | A quoted path parses but returns `0A000`; missing table returns `42P01`; a definition inconsistent with the existing index is refused. |
+| `USING <type>` | Index type name | Default `BTREE`; names are uppercased, `-` and spaces become `_`, `ART` maps to `BTREE`. | Type support is decided downstream; maintenance modes must match the existing index. |
+| `(<column>)` | Column name or field path | Only single-column indexes are supported. | Multiple columns return `0A000`; maintenance modes must match the existing index. |
+| `WITH (...)` | `option = value` list | Common options, maintenance options and type parameters below. | Invalid combinations, unknown keys or invalid values are refused. |
+| `FROM (<query>)` | Query returning one integer column | Only with `append`; selects the fragments to process. | Other modes error; NULL, non-integer, out-of-range or unknown fragment ids error. |
+
+### Modes
+
+| `mode` | Meaning | Index state | `FROM` | Typical options |
+| --- | --- | --- | --- | --- |
+| `create` | Create a full index, or rebuild with `replace = true` | Missing, or present with `replace = true` | Not allowed | `replace`, `train`, `index_uuid`, type parameters, row splitting |
+| `append` | Create a partial index or append segments from fragment lists | May be missing or present | Optional | `train`, type parameters (new index only), row splitting |
+| `merge` | Merge existing index segments | Must exist | Not allowed | `num_indices_to_merge`, `enable_partition_rebalancing`, row splitting |
+| `retrain` | Retrain a vector index and replace segments | Must exist, vector indexes only | Not allowed | `max_rows_per_task`, `max_rows_per_segment` |
+| `consolidate` | Consolidate vector segments by row budget or segment list | Must exist, vector indexes only | Not allowed | `max_rows_to_consolidate`, `segments_to_consolidate`, `max_rows_per_task` |
+
+Without `FROM`, an existing index processes all uncovered fragments and a new index processes all current fragments; already covered fragments are deduplicated and skipped; an empty result is a no-op for an existing index or an error for a new one. A new index needs at least one fragment.
+
+### Common and maintenance options
+
+| Option | Type | Modes | Notes |
+| --- | --- | --- | --- |
+| `mode` | String | All | `create`, `append`, `merge`, `retrain`, `consolidate`; default `create`. |
+| `replace` | Boolean | `create` | Replace the same-name index and rebuild it. |
+| `train` | Boolean | `create`, `append` | Training switch; `false` creates a definition segment covering no rows. |
+| `index_uuid` | UUID string | `create`, `append` | Explicit index UUID; errors when the downstream type limits reject it. |
+| `params` | JSON string object | `create`, `append` | Complete index parameter JSON; mutually exclusive with individual type parameter keys. |
+| `transaction_properties` | JSON string object | All | Transaction properties written on commit. |
+| `max_rows_per_task` | Positive integer | All | Maximum rows per build task; fragments cannot be split, so an oversized fragment becomes its own task. |
+| `max_rows_per_segment` | Positive integer | `create`, `append`, `merge`, `retrain` | Maximum rows per committed segment; fragments are grouped into segments by rows. |
+| `num_indices_to_merge` | Positive integer | `merge` | Number of index segments to merge. |
+| `enable_partition_rebalancing` | Boolean | `merge`, `retrain` | Rebalance vector partitions. |
+| `max_rows_to_consolidate` | Positive integer | `consolidate` | Select segments to consolidate by row budget. |
+| `segments_to_consolidate` | UUID array | `consolidate` | Explicit segment list to consolidate. |
+
+Option combination constraints:
+
+- `replace` and `IF NOT EXISTS` apply only to `create`.
+- `FROM` applies only to `append`.
+- `merge`, `retrain` and `consolidate` do not accept type parameters, `train` or `index_uuid`.
+- In `consolidate`, `max_rows_to_consolidate` and `segments_to_consolidate` are alternatives; `max_rows_to_consolidate` cannot be combined with `num_indices_to_merge`, `enable_partition_rebalancing` or `max_rows_per_segment`.
+- `params` cannot be combined with any individual type parameter key.
+
+### Type parameters
+
+Keys other than the common and maintenance options enter the index parameters; the SQL layer keeps no allowlist and downstream validation owns parameter checks. Supported parameter keys:
+
+| Index type | Parameter keys |
+| --- | --- |
+| `BTREE` | `zone_size`; `range_id` (deprecated, ignored) |
+| `BITMAP` | `shard_id` (sharded build only) |
+| `ZONEMAP` | `rows_per_zone`, `use_seeds`, `store_null_bitmap` |
+| `BLOOMFILTER` | `number_of_items`, `probability` |
+| `NGRAM`, `LABELLIST` | None currently |
+| `INVERTED` | `analyzer`, `document_granularity`, `lance_tokenizer`, `base_tokenizer`, `language`, `with_position`, `max_token_length`, `lower_case`, `stem`, `remove_stop_words`, `custom_stop_words`, `ascii_folding`, `min_ngram_length`, `max_ngram_length`, `prefix_only`, `block_size`, `split_identifiers`, `split_on_numerics`, `preserve_original`, `index_operators`, `memory_limit`, `num_workers`, `format_version` |
+| Vector common | `metric_type`, `version`, `skip_transpose`, `runtime_hints` |
+| IVF stage | `num_partitions`, `target_partition_size`, `ivf_max_iters`, `ivf_sample_rate`, `streaming_sample_rate`, `streaming_coreset_rate`, `streaming_refine_passes`, `shuffle_partition_batches`, `shuffle_partition_concurrency` |
+| PQ stage | `num_bits`, `num_sub_vectors`, `max_iterations`, `pq_sample_rate`, `pq_kmeans_redos` |
+| SQ stage | `num_bits`, `sample_rate` |
+| HNSW stage | `hnsw_m`, `hnsw_ef_construction`, `hnsw_max_level`, `hnsw_prefetch_distance` |
+| RQ stage | `num_bits`, `rotation_type` |
+
+`params = '<json>'` accepts a complete JSON object for arrays, nested objects and advanced fields not listed above; scalar parameters pass through as JSON and vector parameters use the downstream structure conversion. New parameter keys do not require SQL syntax changes.
+
+### Result columns
+
+| Column | Type | Content |
+| --- | --- | --- |
+| `Mode` | VARCHAR | `create`, `append`, `merge`, `retrain`, `consolidate` |
+| `Target` | VARCHAR | Dataset display URI |
+| `MetricsJSON` | VARCHAR | Execution metrics JSON |
+
+Common `MetricsJSON` fields: `mode`, `index_name`, `created`, `dataset_version_before`, `dataset_version_after`, `segments_before`, `segments_after`, `rows_indexed`, `size_bytes`, `tasks`, `new_segments`, `removed_segments`. Each mode adds its own fields on top: `append` includes fragment-id arrays `requested_fragments`, `added_fragments`, `skipped_fragments`; `merge` includes `num_indices_to_merge`; `retrain` and `consolidate` use `new_segments`, `removed_segments` and `tasks` to describe segment replacement or consolidation. A no-op (for example `IF NOT EXISTS` on an existing index, or `consolidate` with no segment to consolidate) still returns the same metric shape as its mode: `created` is `false`, `tasks`, `new_segments` and `removed_segments` are 0, versions and segment counts are unchanged, and `rows_indexed` and `size_bytes` reflect existing coverage. Metrics vary with data, environment and runs; compare with current output.
+
+Each field's meaning and the modes it appears in:
+
+| Field | Type | Modes | Meaning |
+| --- | --- | --- | --- |
+| `mode` | string | all | The mode of this run, matching the `Mode` column: `create`, `append`, `merge`, `retrain`, `consolidate`. |
+| `index_name` | string | all | Index name, the same value as `index_name` in `SHOW INDEXES`. |
+| `created` | bool | all | Whether this run created the index; `false` when an existing index was hit or the run was a no-op. |
+| `dataset_version_before` | int | all | Dataset version before this run. |
+| `dataset_version_after` | int | all | Dataset version after this run; equal to `before` on a no-op. |
+| `segments_before` | int | all | Index segment count before this run. |
+| `segments_after` | int | all | Index segment count after this run. |
+| `rows_indexed` | int | all | Active rows covered by the index; with partial coverage only rows of covered fragments count. |
+| `size_bytes` | int | all | Byte size of the current index segment file list. |
+| `tasks` | int | all | Number of tasks in this run; 0 on a no-op. |
+| `new_segments` | int | all | Number of index segments added by this run. |
+| `removed_segments` | int | all | Number of old segments replaced or consolidated by this run; 0 for `create` and `append`. |
+| `requested_fragments` | int array | `append` | Fragment ids requested for processing; without `FROM` these are all uncovered fragments. |
+| `added_fragments` | int array | `append` | Fragment ids actually included in the index. |
+| `skipped_fragments` | int array | `append` | Fragment ids already covered or not needing work. |
+| `num_indices_to_merge` | int | `merge` | Number of segments taking part in this merge. |
+
+## Description
+
+An index is a derived object registered on a table inside a catalog:
+
+- Indexes can only be created on tables registered in the metadata store. Without a metadata store row for the table there is nowhere to attach an index; `CREATE INDEX` returns `42P01` for a missing table.
+- Index names are globally unique in the catalog, even across tables.
+- After success the index is visible in `pg_index`, `pg_indexes`, `SHOW INDEXES` and `pg_catalog.hyleon_index`; `pg_catalog.hyleon_table` lists the table fragment snapshot.
+- `rows_indexed` and `size_bytes` in `hyleon_index` come from the segment coverage and file list synchronized with the current dataset version manifest; under partial coverage `rows_indexed` counts only active rows of covered fragments, not the whole table.
+- Metadata rows are version snapshots keyed by `dataset_version`; every mode refreshes covered and uncovered fragments after commit, exposed through the `pg_catalog` views.
+- Persistent indexes cover manifest fragments only and do not cover unflushed MemWAL rows; unflushed writes do not appear in `covered_fragments`, `uncovered_fragments` or `rows_indexed`. Read paths merge MemWAL committed rows with index results and scan uncovered fragments of partial indexes, so query results remain complete; run `CREATE INDEX ... mode = 'append'` or `OPTIMIZE` inline index maintenance to extend index segments over newly flushed fragments.
+- Without `ON`, write only the index name with `WITH`/`FROM`; `USING` and a column list cannot appear alone. To validate the definition, write the full `ON <table> USING <type> (<column>)`; its column, type and parameters must match the existing index.
+- `DROP INDEX` removes only metadata; `VACUUM` reclaims index files.
+
+Legal types are decided by the server; the statement itself does not validate type semantics. Scalar index types include `BTREE`, `BITMAP`, `ZONEMAP`, `BLOOMFILTER`, `INVERTED`, `NGRAM` and `LABELLIST`; vector index types include `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ` and `IVF_HNSW_*`.
+
+Index type support matrix:
+
+| Index type | Create and incremental append | Merge | Retrain | Vector segment consolidation | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `BTREE`, `BITMAP`, `ZONEMAP`, `BLOOMFILTER`, `NGRAM`, `LABELLIST` | Supported | Supported | Unsupported | Unsupported | Append reuses reference segment parameters |
+| `INVERTED` | Supported | Supported | Unsupported | Unsupported | Current format supports append; old format requiring a full column rewrite is refused with a rebuild hint |
+| `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_*` | Supported | Supported | Supported | Supported | Append reuses the reference segment vector model; retrain rebuilds the model |
+| Old-format segments, missing coverage bitmap, mixed row-id and row-address domains | Refused | Refused | Refused | Unsupported | Errors and asks for an index rebuild |
+
+Fragment ids must fit in an unsigned 32-bit integer; NULL, non-integer, out-of-range or unknown fragment ids error. Concurrent submissions for the same fragment use optimistic concurrency: the first commit wins, later ones skip covered fragments or return `40001`.
+
+`CREATE INDEX` follows the transaction: an index created inside a transaction is gone after rollback and stays after commit; a read-only catalog returns `25006`. Maintenance modes (`append`, `merge` and so on) can run inside a transaction but change the index immediately and are not rolled back, see the [Indexes guide](/en/sql-language/guides/indexes/).
+
+## Common scenarios
+
+### 1. Create a default index
+
+Without `USING` the index type is `BTREE`, and without `mode` it is `create`. Prepare the table and data, index `events.id`, then inspect the index list and `pg_indexes`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+CREATE INDEX events_idx ON analytics.public.events (id);
+SHOW INDEXES FROM analytics.public.events;
+SELECT indexname FROM pg_catalog.pg_indexes WHERE tablename = 'events' ORDER BY indexname;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+
+ indexname
+------------
+ events_idx
+(1 row)
+```
+
+`MetricsJSON` numbers vary with data, environment and runs; `SHOW INDEXES` `size_bytes` varies the same way, so compare with current instance output.
+
+### 2. Idempotent creation with IF NOT EXISTS
+
+After rebuilding the table and data and creating the index, repeating the same name with `IF NOT EXISTS` neither rebuilds nor errors; it returns the `create` no-op metrics: `created` is `false`, `tasks`, `new_segments` and `removed_segments` are 0, and versions and segment counts stay unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+CREATE INDEX events_idx ON analytics.public.events (id);
+CREATE INDEX IF NOT EXISTS events_idx ON analytics.public.events USING BTREE (id);
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":false,"dataset_version_before":4,"dataset_version_after":4,"segments_before":1,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":0,"new_segments":0,"removed_segments":0}
+(1 row)
+```
+
+Creating the same name without `IF NOT EXISTS` returns `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (id);
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+### 3. Build a vector index with WITH parameters
+
+Vector columns need vector indexes. Create a table with a fixed vector column, insert 300 rows (IVF_PQ training needs at least 256 rows), then build the index with key-value options:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.embeddings;
+PURGE TABLE IF EXISTS public.embeddings;
+CREATE TABLE public.embeddings (id BIGINT, embedding FLOAT[8]);
+INSERT INTO public.embeddings
+SELECT i::BIGINT,
+       [ (i % 7)::FLOAT, (i % 11)::FLOAT, (i % 13)::FLOAT, (i % 17)::FLOAT,
+         (i % 19)::FLOAT, (i % 23)::FLOAT, (i % 29)::FLOAT, (i % 31)::FLOAT ]::FLOAT[8]
+FROM range(1, 301) t(i);
+CREATE INDEX events_embedding_idx ON analytics.public.embeddings
+  USING IVF_PQ (embedding)
+  WITH (num_partitions = 4, num_sub_vectors = 2, version = 'v3');
+SHOW INDEXES FROM analytics.public.embeddings;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+   300
+(1 row)
+
+INSERT 0 300
+  Mode  |                    Target                     |                                                                                                                      MetricsJSON
+--------+-----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/embeddings.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":300,"size_bytes":11265,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes |                         details
+----------------------+------------+-----------+--------------+------------+---------------------------------------------------------
+ events_embedding_idx | IVF_PQ     | embedding |          300 |      11265 | {"num_partitions":4,"num_sub_vectors":2,"version":"v3"}
+(1 row)
+```
+
+Ordinary `WITH` keys are assembled into params JSON; `params = '{"num_partitions":4,"num_sub_vectors":2,"version":"v3"}'` passes the JSON directly and is equivalent, and can be combined with common options outside the parameter keys, but `params` cannot be combined with individual type parameter keys. Index names are globally unique in the instance; partition count cannot exceed training data, so use `IVF_FLAT` or more rows when data is small. The `details` column of `SHOW INDEXES` shows the assembled parameter JSON.
+
+### 4. Create a partial index and append incrementally
+
+Use `mode = 'append'` with `FROM` to process selected fragments. A new index reads current fragments from `hyleon_table`: create the table, insert three rows, and cover only the fragments returned by `fragments`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_part;
+PURGE TABLE IF EXISTS public.events_part;
+CREATE TABLE public.events_part (id BIGINT, label VARCHAR);
+INSERT INTO public.events_part VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+CREATE INDEX events_part_idx ON analytics.public.events_part USING BTREE (id)
+  WITH (mode = 'append', max_rows_per_segment = 4194304)
+  FROM (
+    SELECT unnest(fragments) AS fragment_id
+    FROM pg_catalog.hyleon_table
+    WHERE schema_name = 'public' AND table_name = 'events_part'
+    ORDER BY fragment_id
+  );
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events_part'
+ORDER BY index_name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                     Target                     |                                                                                                                                                      MetricsJSON
+--------+------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events_part.lance | {"mode":"append","index_name":"events_part_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"requested_fragments":[0],"added_fragments":[0],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | dataset_version | covered_fragments | uncovered_fragments
+-----------------+-----------------+-------------------+---------------------
+ events_part_idx |               4 | {0}               | {}
+(1 row)
+```
+
+Insert two more rows. New rows first land in the unflushed write buffer; `CREATE INDEX` compacts them into a new fragment before planning, so the `FROM` below sees uncovered fragment 1 and appends it. After the append the covered set is `{0,1}`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events_part VALUES (4, 'delta'), (5, 'epsilon');
+CREATE INDEX events_part_idx
+  WITH (mode = 'append', max_rows_per_task = 1048576, max_rows_per_segment = 4194304)
+  FROM (
+    SELECT unnest(uncovered_fragments) AS fragment_id
+    FROM pg_catalog.hyleon_index
+    WHERE schema_name = 'public' AND table_name = 'events_part'
+      AND index_name = 'events_part_idx'
+    ORDER BY fragment_id
+  );
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events_part'
+ORDER BY index_name;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                     Target                     |                                                                                                                                                      MetricsJSON
+--------+------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events_part.lance | {"mode":"append","index_name":"events_part_idx","created":false,"dataset_version_before":5,"dataset_version_after":6,"segments_before":1,"segments_after":2,"rows_indexed":5,"size_bytes":2670,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | dataset_version | covered_fragments | uncovered_fragments
+-----------------+-----------------+-------------------+---------------------
+ events_part_idx |               6 | {0,1}             | {}
+(1 row)
+```
+
+Both statements return `Mode`, `Target` and `MetricsJSON`, with `Mode` equal to `append`; `MetricsJSON` records `requested_fragments`, `added_fragments`, `skipped_fragments`, `tasks`, `new_segments` and `removed_segments`. Without `FROM`, a new index processes all current fragments and an existing index processes all uncovered fragments; section 5 below shows append without `FROM`. `ON` may be omitted when the index exists; when written, the column, type and parameters must match the existing index. With `FROM` on an existing index, already covered fragments are deduplicated and skipped.
+
+### 5. Merge, retrain and consolidate vector segments
+
+Maintaining an existing index names only the index; `ON` is optional. First merge two index segments: create a table, insert three rows and a partial index, insert two more rows and append without `FROM` so the index has two segments, then merge them:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_part;
+PURGE TABLE IF EXISTS public.events_part;
+CREATE TABLE public.events_part (id BIGINT, label VARCHAR);
+INSERT INTO public.events_part VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+CREATE INDEX events_part_idx ON analytics.public.events_part USING BTREE (id)
+  WITH (mode = 'append', max_rows_per_segment = 4194304)
+  FROM (SELECT unnest(fragments) AS fragment_id FROM pg_catalog.hyleon_table
+        WHERE schema_name = 'public' AND table_name = 'events_part' ORDER BY fragment_id);
+INSERT INTO public.events_part VALUES (4, 'delta'), (5, 'epsilon');
+CREATE INDEX events_part_idx WITH (mode = 'append');
+CREATE INDEX events_part_idx WITH (mode = 'merge', num_indices_to_merge = 2);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                     Target                     |                                                                                                                                                      MetricsJSON
+--------+------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events_part.lance | {"mode":"append","index_name":"events_part_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"requested_fragments":[0],"added_fragments":[0],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                     Target                     |                                                                                                                                                      MetricsJSON
+--------+------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events_part.lance | {"mode":"append","index_name":"events_part_idx","created":false,"dataset_version_before":5,"dataset_version_after":6,"segments_before":1,"segments_after":2,"rows_indexed":5,"size_bytes":2670,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ Mode  |                     Target                     |                                                                                                                               MetricsJSON
+-------+------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/events_part.lance | {"mode":"merge","index_name":"events_part_idx","created":false,"dataset_version_before":6,"dataset_version_after":7,"segments_before":2,"segments_after":1,"rows_indexed":5,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":2,"num_indices_to_merge":2}
+(1 row)
+```
+
+Retraining and consolidating a vector index requires a vector index first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.embeddings;
+PURGE TABLE IF EXISTS public.embeddings;
+CREATE TABLE public.embeddings (id BIGINT, embedding FLOAT[8]);
+INSERT INTO public.embeddings
+SELECT i::BIGINT,
+       [ (i % 7)::FLOAT, (i % 11)::FLOAT, (i % 13)::FLOAT, (i % 17)::FLOAT,
+         (i % 19)::FLOAT, (i % 23)::FLOAT, (i % 29)::FLOAT, (i % 31)::FLOAT ]::FLOAT[8]
+FROM range(1, 301) t(i);
+CREATE INDEX events_embedding_idx ON analytics.public.embeddings
+  USING IVF_PQ (embedding)
+  WITH (num_partitions = 4, num_sub_vectors = 2, version = 'v3');
+CREATE INDEX events_embedding_idx WITH (mode = 'retrain');
+CREATE INDEX events_embedding_idx WITH (mode = 'consolidate', max_rows_to_consolidate = 1048576);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+   300
+(1 row)
+
+INSERT 0 300
+  Mode  |                    Target                     |                                                                                                                      MetricsJSON
+--------+-----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/embeddings.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":300,"size_bytes":11265,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode   |                    Target                     |                                                                                                                       MetricsJSON
+---------+-----------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ retrain | /tmp/hyleon-example/analytics/embeddings.lance | {"mode":"retrain","index_name":"events_embedding_idx","created":false,"dataset_version_before":4,"dataset_version_after":5,"segments_before":1,"segments_after":1,"rows_indexed":300,"size_bytes":11265,"tasks":1,"new_segments":1,"removed_segments":1}
+(1 row)
+
+    Mode     |                    Target                     |                                                                                                                         MetricsJSON
+-------------+-----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ consolidate | /tmp/hyleon-example/analytics/embeddings.lance | {"mode":"consolidate","index_name":"events_embedding_idx","created":false,"dataset_version_before":5,"dataset_version_after":5,"segments_before":1,"segments_after":1,"rows_indexed":300,"size_bytes":11265,"tasks":0,"new_segments":0,"removed_segments":0}
+(1 row)
+```
+
+- `merge` applies to scalar and vector indexes; `MetricsJSON` adds `num_indices_to_merge` and `removed_segments`.
+- `retrain` and `consolidate` apply only to vector indexes; `retrain` rebuilds the model and replaces segments, while `consolidate` groups segments by row budget or `segments_to_consolidate`; both report `removed_segments` and `new_segments`. When no segment needs consolidation, `consolidate` returns all-zero no-op metrics with unchanged versions and segment counts.
+- Running `retrain` or `consolidate` on a scalar index errors; old-format segments, missing coverage bitmaps or mixed row-id and row-address domains are refused with a rebuild hint.
+
+### 6. Query covered and uncovered fragments
+
+`pg_catalog.hyleon_index` exposes covered and uncovered fragments (`BIGINT[]`), and `pg_catalog.hyleon_table` exposes the table fragment snapshot. Create a table, insert two rows and a partial index covering fragment 0, then insert one row and update one row so the table has fragments `{0,1,2}` while the index covers only fragment 0:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_part;
+PURGE TABLE IF EXISTS public.events_part;
+CREATE TABLE public.events_part (id BIGINT, label VARCHAR);
+INSERT INTO public.events_part VALUES (1, 'alpha'), (2, 'beta');
+CREATE INDEX events_part_idx ON analytics.public.events_part USING BTREE (id)
+  WITH (mode = 'append', max_rows_per_segment = 4194304)
+  FROM (SELECT unnest(fragments) AS fragment_id FROM pg_catalog.hyleon_table
+        WHERE schema_name = 'public' AND table_name = 'events_part' ORDER BY fragment_id);
+INSERT INTO public.events_part VALUES (3, 'gamma');
+UPDATE public.events_part SET label = 'beta2' WHERE id = 2;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                     Target                     |                                                                                                                                                      MetricsJSON
+--------+------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events_part.lance | {"mode":"append","index_name":"events_part_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"requested_fragments":[0],"added_fragments":[0],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+```
+
+Then query both views:
+
+```sql
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events_part'
+ORDER BY index_name;
+SELECT unnest(uncovered_fragments) AS fragment_id
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events_part'
+  AND index_name = 'events_part_idx'
+ORDER BY fragment_id;
+SELECT unnest(fragments) AS fragment_id
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name = 'events_part'
+ORDER BY fragment_id;
+```
+
+```text
+   index_name    | dataset_version | covered_fragments | uncovered_fragments
+-----------------+-----------------+-------------------+---------------------
+ events_part_idx |               6 | {0}               | {1,2}
+(1 row)
+
+ fragment_id
+-------------
+           1
+           2
+(2 rows)
+
+ fragment_id
+-------------
+           0
+           1
+           2
+(3 rows)
+```
+
+`hyleon_index` view columns include `catalog_name`, `schema_name`, `table_name`, `table_id`, `index_id`, `index_name`, `index_type`, `columns`, `params`, `rows_indexed`, `size_bytes`, `details`, `definition`, `dataset_version`, `metadata`, `covered_fragments` and `uncovered_fragments`; `hyleon_table` view columns include `catalog_name`, `schema_name`, `table_name`, `table_id`, `location`, `dataset_version` and `fragments`. `covered_fragments` is the union of segments' coverage and `uncovered_fragments` is the difference between the table fragment snapshot and that union; `dataset_version` identifies the snapshot version. See section 4 for appending uncovered fragments.
+
+### 7. Rebuild a same-name index with replace
+
+When index options must change, rebuild the same name with `replace = true`. Prepare the table and index first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+CREATE INDEX events_idx ON analytics.public.events (id);
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+Then rebuild the same name with `replace = true`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_idx ON analytics.public.events
+  USING BTREE (id)
+  WITH (replace = true);
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":false,"dataset_version_before":4,"dataset_version_after":5,"segments_before":1,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":1}
+(1 row)
+```
+
+`replace` applies only to `mode = 'create'`; `replace = false` without `IF NOT EXISTS` returns `42P07` for an existing name. `true`, `1`, `'on'`, `'yes'`, `'t'` and `'TRUE'` count as true booleans.
+
+### 8. Error scenarios
+
+Prepare the table and index first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+CREATE INDEX events_idx ON analytics.public.events (id);
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`UNIQUE`, multiple columns and path targets parse but return `0A000` in planning:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+CREATE UNIQUE INDEX events_unique_idx ON analytics.public.events (id);
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+CREATE INDEX events_multi_idx ON analytics.public.events USING BTREE (id, label);
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+CREATE INDEX events_path_idx ON '/tmp/hyleon-example/analytics/public/events.lance' USING BTREE (id);
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+Index DDL follows the transaction: an index created inside a transaction is gone after rollback and stays after commit:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+CREATE INDEX events_tx_idx ON analytics.public.events (id);
+ROLLBACK;
+SELECT count(*) AS idx_after_rb FROM pg_indexes WHERE indexname = 'events_tx_idx';
+```
+
+```text
+SET
+BEGIN
+  Mode  |                  Target                   |                                                                                                                 MetricsJSON
+--------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_tx_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ROLLBACK
+ idx_after_rb
+--------------
+            0
+(1 row)
+```
+
+- Inside a transaction `CREATE INDEX` still returns the `Mode`, `Target`, `MetricsJSON` columns; after `ROLLBACK` `pg_indexes` does not list the index, and it stays after `COMMIT`.
+- The index build `MetricsJSON` and `dataset_version` vary by instance and commit count; check against current instance output.
+
+A missing target table returns `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+CREATE INDEX missing_idx ON analytics.public.missing (id);
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+An invalid boolean option value returns `42804`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_bool_idx ON analytics.public.events USING BTREE (id) WITH (replace = 'maybe');
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+A maintenance mode naming a missing index returns `42704`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'merge');
+```
+
+```text
+SET
+ERROR:  42704
+```
+
+The following option combinations are refused by the SQL layer, all with `42804`: `FROM` with `create`, maintenance modes with type parameters or `train`, conflicting `consolidate` options, `params` combined with an individual type parameter key, an unknown `mode`, `retrain` on a scalar index, and `replace` combined with `merge`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx ON analytics.public.events (id) WITH (mode = 'create') FROM (SELECT 0);
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'merge', params = '{}');
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'retrain', train = false);
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'consolidate', max_rows_to_consolidate = 1024, segments_to_consolidate = ['00000000-0000-0000-0000-000000000000']);
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx ON analytics.public.events (id) WITH (params = '{}', zone_size = 1024);
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx ON analytics.public.events (id) WITH (mode = 'invalid');
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx ON analytics.public.events (id) WITH (mode = 'retrain');
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx ON analytics.public.events (id) WITH (replace = true, mode = 'merge');
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- `UNIQUE`, multiple columns and path targets parse but return `0A000` in planning; for combined filters build multiple single-column indexes and drop `UNIQUE`.
+- Index DDL follows the transaction: creating it inside a transaction and rolling back leaves no index; committing keeps it.
+- Missing target table returns `42P01`; a maintenance mode naming a missing index returns `42704`; an invalid boolean option value returns `42804`.
+- `FROM` applies only to `append`; `merge`, `retrain` and `consolidate` reject type parameters, `train` and `index_uuid`; `params` is mutually exclusive with individual type parameter keys; in `consolidate`, `max_rows_to_consolidate` and `segments_to_consolidate` are alternatives, and the former cannot be combined with `num_indices_to_merge`, `enable_partition_rebalancing` or `max_rows_per_segment`.
+- Running `retrain` / `consolidate` on scalar indexes is refused; old-format segments, missing coverage bitmaps or mixed row-id domains are refused with a rebuild hint.
+- Concurrent commit conflicts return `40001`; reselect fragments and retry.
+
+### 9. Validate an existing index definition
+
+When a maintenance mode spells out `ON <table> USING <type> (<column>)`, the column, type and parameters must match the existing index. A matching definition performs a no-op and returns the same metric shape with `created` set to `false`. The examples below create the table and index, run a `merge` with the matching full definition, then write a wrong column and a wrong type in turn:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (id);
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+A matching definition returns the `merge` metric with `tasks` and `new_segments` at 0 while version and segment count stay unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (id) WITH (mode = 'merge');
+```
+
+```text
+SET
+ Mode  |                  Target                   |                                                                                                                            MetricsJSON
+-------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/events.lance | {"mode":"merge","index_name":"events_idx","created":false,"dataset_version_before":4,"dataset_version_after":4,"segments_before":1,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":0,"new_segments":0,"removed_segments":0,"num_indices_to_merge":1}
+(1 row)
+```
+
+A column or type that does not match the existing index is refused:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx ON analytics.public.events (label) WITH (mode = 'merge');
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx ON analytics.public.events USING ZONEMAP (id) WITH (mode = 'merge');
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+A refused check leaves the index untouched; querying `pg_catalog.hyleon_index` confirms the existing definition is unchanged:
+
+```sql
+USE analytics;
+SELECT index_name, index_type, columns, rows_indexed FROM pg_catalog.hyleon_index WHERE table_name = 'events';
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed
+------------+------------+---------+--------------
+ events_idx | BTREE      | id      |            3
+(1 row)
+```
+
+- The check is read-only and creates no new segment; a mismatching definition returns `42804` and the index stays as it was, so rewrite the statement with the registered column and type when maintenance is still needed.
+- Omitting `ON` checks existence by index name only and does not compare column, type or parameters; spell out the full triple when you want the definition validated.
+
+## Index types
+
+An index is a derived structure: it does not change query results, only access paths and cost. Choose by predicate shape:
+
+| Type | Suitable predicates | Notes |
+| --- | --- | --- |
+| `BTREE` | Equality, ranges, ordering | Default and most general |
+| `INVERTED` | Text contains, full-text search | Inverted terms |
+| `NGRAM` | Substring matching | N-gram splitting |
+| `BITMAP`, `LABELLIST` | Low-cardinality values | More compact for few distinct values |
+| `ZONEMAP`, `BLOOMFILTER` | Range pruning, existence checks | Help scans skip data |
+| `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_*` | Vector nearest neighbours | Need training and parameters; too few rows undertrain |
+
+## How indexes get used
+
+1. Predicates first check pushdown: predicates depending only on scan columns enter the scan operator; predicates depending on joins or aggregates filter higher up.
+2. Given pushed predicates, the scan operator chooses an access path from available indexes; without a suitable index it falls back to a full scan.
+3. An index is not automatically used: type and predicate must match, parameters must be reasonable, and data distribution affects choices.
+4. Indexed columns need stable types and values; only single-column indexes exist, so split multi-column needs across indexes and deduplicate in the application.
+
+## Index maintenance
+
+- Writes create new fragments on a table; fragments not covered by an index fall back to scanning. Inspect `uncovered_fragments` in `pg_catalog.hyleon_index`, then append with `mode = 'append'`.
+- Compaction may rewrite old fragments; with `defer_index_remap = true` old segment coverage survives through fragment reuse mappings, while with `defer_index_remap = false` old segments lose coverage of rewritten fragments and fall back to scans. After synchronization, `covered_fragments` and `uncovered_fragments` describe the current version.
+- Drop unused indexes with `DROP INDEX`; `VACUUM` reclaims index files.
+- Vector index training needs enough rows; rebuild after large data changes (`replace = true`) or drop and recreate.
+- Under partial coverage `rows_indexed` counts only active rows of covered fragments; `size_bytes` comes from the current version's segment file list.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| 42P01 | Target table does not exist. | Confirm table name and schema, or create the table first. |
+| 42P07 | Index name already exists in the catalog without `IF NOT EXISTS` / `replace = true`. | Rename, or use `IF NOT EXISTS` / `replace = true`. |
+| 42704 | A maintenance mode names a missing index. | Create it with `mode = 'create'` first, or check the index name. |
+| 0A000 | `UNIQUE`, multiple columns or a path target. | Use one column, drop `UNIQUE`, name a table; an index built in a transaction commits or rolls back with it. |
+| 42804 | Option value has the wrong type, an option combination is invalid, `retrain` / `consolidate` targets a scalar index, or the full definition in a maintenance mode does not match the existing index. | Use valid booleans, numbers or strings; fix per option combination constraints; retrain or consolidate vector indexes only; align the full `ON` definition with the registered index. |
+| Option combination error | `FROM` used with the wrong mode, `params` combined with type parameter keys, conflicting `consolidate` options, or type parameters on maintenance modes. | Fix according to the option combination constraints. |
+| Invalid fragment id | `FROM` returns NULL, non-integer, out-of-range or unknown fragment ids. | Reselect fragments of the current version from `hyleon_index` / `hyleon_table`. |
+| 40001 | Concurrent write, compaction or delete conflicts with this commit. | Re-read coverage and retry. |
+| `size_bytes` varies by environment | Bytes depend on instance, data and segment file list. | Compare with current instance output, not absolute values across environments. |
+
+## Related
+
+- [DROP INDEX](/en/sql-language/ddl/drop-index/)
+- [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/)
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/)
+- [VACUUM](/en/sql-language/other-statements/vacuum/)
+- [system catalogs](/en/internals/system-catalogs/)

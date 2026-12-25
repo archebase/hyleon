@@ -1,0 +1,645 @@
+---
+title: Catalog, schema and object views, measured
+description: "A measured pass over the pg_catalog views and functions that register schemas, tables, views, indexes, sequences and functions: the roles of pg_class, pg_tables, pg_views and pg_sequences, the columns of pg_indexes, pg_index, hyleon_table and hyleon_index, column-type checks with pg_attribute and format_type, discovering function signatures in pg_proc, reading definition text with pg_get_indexdef, pg_get_viewdef and pg_get_userbyid, session state in pg_settings, pg_database, pg_roles and pg_prepared_statements, and the 42704, 42883 and 42804 error branches."
+sidebar:
+  order: 80
+---
+
+## Scope
+
+Once tables exist, the usual question is how an object is registered in the system catalogs: which view lists a table, a view, an index or a sequence, how `pg_class.relkind` tells them apart, where index coverage and fragments are read from, why one function name takes several rows in `pg_proc`, and where definition text comes from. This guide walks through that surface with measured `psql -X -P pager=off` output for every claim.
+
+- Complete view and column lists, readable scope and visibility: see [system catalogs](/en/internals/system-catalogs/) and the [system view index](/en/appendixes/system-view-index/).
+- Function-by-function examples of session identity, sizes, ownership, visibility and privilege checks: see the [system information functions guide](/en/sql-language/guides/system-information-functions/); name-to-OID resolution: see [type OIDs and registration types](/en/sql-language/guides/registration-types-and-oid-resolution/).
+- Schema lifecycle, object ownership and moving objects across schemas: see the [schema lifecycle guide](/en/sql-language/guides/schema-lifecycle/) and the [schemas and objects guide](/en/sql-language/guides/schemas-and-objects/).
+- Signatures and values: rows of `pg_proc` come from the function snapshot; the columns of `pg_class`, `pg_tables`, `pg_views` and `pg_settings` are the ones returned by `DESCRIBE pg_catalog.<view>`.
+- Function lists, macros and user-defined functions: see the [built-in extensions and functions guide](/en/sql-language/guides/built-in-extensions-and-functions/), the [macros guide](/en/sql-language/guides/macros/) and the [function library and UDF guide](/en/sql-language/guides/function-library-and-udf/).
+- Error code reference: see [errors](/en/appendixes/errors/).
+
+Examples run in the `analytics` database, `public` schema. Output is captured with `psql -X -P pager=off` and has trailing spaces removed; error examples first run `\set VERBOSITY sqlstate` so only the SQLSTATE is kept. Object OIDs (the numbers assigned to tables, indexes, views and sequences) are allocated in registration order within an instance and differ between instances, so outputs that show a number only illustrate the shape; the text explains how to compare by equality instead. Function counts, view counts and extension versions change with the build; re-run them after an upgrade instead of asserting a literal number.
+
+## Prepare the example objects
+
+Drop the example objects, create `analytics`, then build `public.events_catalog_demo` with its index `events_catalog_idx`, view `public.events_catalog_view` and sequence `public.events_catalog_seq`. Every statement starts with `USE analytics;` so the section can be re-run in order:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP VIEW IF EXISTS public.events_catalog_view;
+DROP SEQUENCE IF EXISTS public.events_catalog_seq;
+DROP INDEX IF EXISTS events_catalog_idx;
+DROP TABLE IF EXISTS public.events_catalog_demo;
+PURGE TABLE IF EXISTS public.events_catalog_demo;
+CREATE TABLE public.events_catalog_demo (
+  id BIGINT,
+  label VARCHAR,
+  region VARCHAR
+);
+INSERT INTO public.events_catalog_demo VALUES
+  (1, 'login', 'east'),
+  (2, 'purchase', 'west'),
+  (3, 'logout', 'east');
+CREATE INDEX events_catalog_idx ON public.events_catalog_demo USING BTREE (id);
+CREATE VIEW public.events_catalog_view AS SELECT id, label FROM public.events_catalog_demo WHERE region = 'east';
+CREATE SEQUENCE public.events_catalog_seq;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP VIEW
+DROP SEQUENCE
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                         Target                          |                                                                                                                    MetricsJSON
+--------+---------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events_catalog_demo.lance | {"mode":"create","index_name":"events_catalog_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+CREATE VIEW
+CREATE SEQUENCE
+```
+
+- Statements in one block print in execution order: `ok` for `CREATE DATABASE` (an empty result), `SET`, a command tag per `DROP`, `CREATE TABLE`, `INSERT 0 3`, the index registration result, `CREATE VIEW` and `CREATE SEQUENCE`.
+- The index registration result has `Mode`, `Target` and `MetricsJSON` columns; the path and metrics depend on the deployment location. Later examples read `pg_indexes`, `pg_index` and `hyleon_index` and never compare that JSON literally.
+- `PURGE TABLE` is physical cleanup and comes after `DROP TABLE`, so the same table name can be recreated repeatedly. The `DROP` order follows dependencies: the view and index go before the table.
+
+## 1. Which object view lists what
+
+The same object appears once in `pg_class`, `pg_tables`, `pg_views` and `pg_sequences`, with different columns and purposes. Look at each object in turn:
+
+```sql
+USE analytics;
+SELECT relname, relkind FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname;
+SELECT schemaname, tablename, hasindexes FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename;
+SELECT schemaname, viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT sequencename, increment_by, start_value FROM pg_catalog.pg_sequences WHERE schemaname = 'public' ORDER BY sequencename;
+```
+
+```text
+SET
+       relname       | relkind
+---------------------+---------
+ events_catalog_demo | r
+ events_catalog_idx  | i
+ events_catalog_seq  | S
+ events_catalog_view | v
+(4 rows)
+
+ schemaname |      tablename      | hasindexes
+------------+---------------------+------------
+ public     | events_catalog_demo | f
+(1 row)
+
+ schemaname |      viewname       |                                                      definition
+------------+---------------------+-----------------------------------------------------------------------------------------------------------------------
+ public     | events_catalog_view | CREATE VIEW public.events_catalog_view AS SELECT id, "label" FROM public.events_catalog_demo WHERE (region = 'east');
+(1 row)
+
+    sequencename    | increment_by | start_value
+--------------------+--------------+-------------
+ events_catalog_seq |            1 |           1
+(1 row)
+```
+
+- `pg_class` is the summary table over the four object kinds: `relkind` is `r` for a table, `i` for an index, `S` for a sequence and `v` for a view. It only reads the current catalog; `relnamespace = 'public'::regnamespace` scopes it to `public`.
+- `pg_tables` lists only `r` rows and its `hasindexes` shows whether the table has an index; `pg_views` lists only `v` rows with the view definition; `pg_sequences` lists only `S` rows with `increment_by` and `start_value`. Indexes are in none of these three; read them from `pg_indexes` or `pg_index`.
+- `pg_tables` and `pg_views` also carry owner columns (`tableowner`, `viewowner`): on an ordinary instance they hold a default role name of the system and do not follow the login user, which is why the queries here do not select them. `pg_views.definition` returns the same definition text as `pg_get_viewdef`. Role registration is shown in "5. Metadata, roles and setting views" below.
+
+`pg_views` also lists views in every schema. Aggregating by `schemaname` counts each group, and the `pg_catalog` rows are the readable system catalog views:
+
+```sql
+SELECT schemaname, count(*) AS views FROM pg_catalog.pg_views GROUP BY schemaname ORDER BY schemaname;
+SELECT count(*) AS pg_catalog_views FROM pg_catalog.pg_views WHERE schemaname = 'pg_catalog';
+```
+
+```text
+     schemaname     | views
+--------------------+-------
+ information_schema |    11
+ main               |    14
+ pg_catalog         |    54
+ public             |     1
+(4 rows)
+
+ pg_catalog_views
+------------------
+               54
+(1 row)
+```
+
+- The 11 `information_schema` rows are the standard views, the 14 `main` rows are compatibility views, and the 54 `pg_catalog` rows are the system catalog views. `public` has only the one user view created on this page, hence 1 row.
+- View counts change between versions: `54` is the value for this build, re-run after an upgrade. `pg_catalog` has no tables, so `pg_tables` filtered on `pg_catalog` returns 0 rows.
+
+## 2. Tables and indexes: columns, definitions and the storage views
+
+To see how a table is registered, start with columns: `pg_attribute` has one row per live column, `attnum` starts at 1, and `format_type(atttypid, atttypmod)` displays the type number as a name. `pg_indexes` gives the index's rebuild text; `pg_index` gives its type, columns and row count:
+
+```sql
+USE analytics;
+SELECT attnum, attname, format_type(atttypid, atttypmod) AS typ, attnotnull
+FROM pg_catalog.pg_attribute
+WHERE attrelid = 'public.events_catalog_demo'::regclass AND attnum > 0 AND NOT attisdropped
+ORDER BY attnum;
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events_catalog_demo' ORDER BY indexname;
+SELECT index_type, columns, rows_indexed FROM pg_catalog.pg_index WHERE indrelid = 'public.events_catalog_demo'::regclass ORDER BY indexrelid;
+```
+
+```text
+SET
+ attnum | attname |   typ   | attnotnull
+--------+---------+---------+------------
+      1 | id      | int8    | f
+      2 | label   | varchar | f
+      3 | region  | varchar | f
+(3 rows)
+
+     indexname      |                                       indexdef
+--------------------+--------------------------------------------------------------------------------------
+ events_catalog_idx | CREATE INDEX "events_catalog_idx" ON "public"."events_catalog_demo" USING BTREE (id)
+(1 row)
+
+ index_type | columns | rows_indexed
+------------+---------+--------------
+ BTREE      | id      |            3
+(1 row)
+```
+
+- `int8` and `varchar` are the display names from `format_type`; the raw type numbers live in `atttypid`, where `23` is `int4` and `1043` is `varchar`; see [type OIDs and registration types](/en/sql-language/guides/registration-types-and-oid-resolution/).
+- `indexdef` is the same rebuild text that `pg_get_indexdef` returns (next section). `pg_index.indexrelid` is the index object's OID, allocated per instance; do not compare it across instances.
+- `attnotnull` is `f` for a nullable column; a column declared `PRIMARY KEY` or `NOT NULL` shows `t`. The constraint itself lives in `information_schema.table_constraints`, see the [constraints guide](/en/sql-language/guides/constraints/).
+
+`pg_class` does not record where a table's data sits or how many fragments it has; Hyleon keeps its own views for that: `pg_catalog.hyleon_table` has one row per table with location, data version and fragment list, and `pg_catalog.hyleon_index` has one row per index with covered and uncovered fragments:
+
+```sql
+USE analytics;
+SELECT schema_name, table_name, location, dataset_version, fragments FROM pg_catalog.hyleon_table WHERE catalog_name = 'analytics' ORDER BY table_name;
+SELECT table_name, index_name, index_type, columns, rows_indexed, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics' ORDER BY index_name;
+```
+
+```text
+SET
+ schema_name |     table_name      |                        location                         | dataset_version | fragments
+-------------+---------------------+---------------------------------------------------------+-----------------+-----------
+ public      | events_catalog_demo | /tmp/hyleon-example/analytics/events_catalog_demo.lance |               4 | {0}
+(1 row)
+
+     table_name      |     index_name     | index_type | columns | rows_indexed | covered_fragments | uncovered_fragments
+---------------------+--------------------+------------+---------+--------------+-------------------+---------------------
+ events_catalog_demo | events_catalog_idx | BTREE      | id      |            3 | {0}               | {}
+(1 row)
+```
+
+- `location` is the dataset directory, prefixed by the storage location from the deployment configuration; `/tmp/hyleon-example/analytics/...` here is the example value, other instances show their own.
+- `dataset_version` and `fragments` advance with writes; see the [write path walkthrough](/en/sql-language/guides/write-path-walkthrough/) for checking whether a write moved the version. `covered_fragments` and `uncovered_fragments` are the fragments an index covers and those not yet covered; `{}` is the empty set.
+- These views carry the `hyleon_` prefix and are not in the `pg_` list of `pg_catalog.pg_views`, but they are queried exactly like `pg_catalog` views.
+
+## 3. Function registration: pg_proc
+
+`pg_catalog.pg_proc` has one row per function signature: every overload of a name gets its own row. `pronargs` is the argument count; `proargnames`, `proargtypes` and `prorettype` describe the signature; `prokind` separates ordinary functions (`f`) from aggregates (`a`); `proretset` is `t` for table functions and set-returning forms. Total overloads and distinct names in this instance:
+
+```sql
+USE analytics;
+SELECT count(*) AS overloads, count(DISTINCT proname) AS names FROM pg_catalog.pg_proc;
+```
+
+```text
+SET
+ overloads | names
+-----------+-------
+      3417 |  1310
+(1 row)
+```
+
+Grouping by function name shows how many overloads are aggregates and how many are ordinary functions:
+
+```sql
+SELECT prokind, count(*) AS overloads FROM pg_catalog.pg_proc WHERE proname IN ('sum', 'count', 'rank', 'generate_series', 'now') GROUP BY prokind ORDER BY prokind;
+```
+
+```text
+ prokind | overloads
+---------+-----------
+ a       |        10
+ f       |        13
+(2 rows)
+```
+
+When one name serves several call shapes, `pg_proc` registers them separately by argument count and result shape. `generate_series` has both single-row forms and `proretset = t` multi-row forms; reading only the name makes the rows look duplicated:
+
+```sql
+SELECT proname, prokind, proretset, pronargs FROM pg_catalog.pg_proc WHERE proname = 'generate_series' ORDER BY proretset, pronargs;
+```
+
+```text
+     proname     | prokind | proretset | pronargs
+-----------------+---------+-----------+----------
+ generate_series | f       | f         |        1
+ generate_series | f       | f         |        2
+ generate_series | f       | f         |        2
+ generate_series | f       | f         |        3
+ generate_series | f       | f         |        3
+ generate_series | f       | f         |        3
+ generate_series | f       | t         |        1
+ generate_series | f       | t         |        2
+ generate_series | f       | t         |        3
+ generate_series | f       | t         |        3
+ generate_series | f       | t         |        3
+(11 rows)
+```
+
+- The `prokind` and `proretset` combination decides whether a name can be used as an aggregate or a table function. `rank` is an ordinary function (`prokind = f`) in `pg_proc` and is handled by the grammar when used as a window function; `sum` and `count` are `a`.
+- Overloads differ by argument count and type: a query by name alone returns several rows, so narrow it with `pronargs` or `proargtypes`.
+- User-defined macros also have rows in `pg_proc`; read their text with `pg_get_functiondef(oid)`, see the [macros guide](/en/sql-language/guides/macros/).
+
+Parameter names and types for a specific signature: `proargnames` is the array of argument names and `proargtypes` lists argument types. Macro-backed functions show empty `proargtypes`, and an empty `prorettype` means the result type is inferred at call time:
+
+```sql
+SELECT proname, proargnames, proargtypes, prorettype FROM pg_catalog.pg_proc WHERE proname IN ('format_type', 'pg_get_indexdef', 'pg_typeof') AND pronargs > 0 ORDER BY proname, pronargs;
+```
+
+```text
+     proname     |         proargnames          |   proargtypes    | prorettype
+-----------------+------------------------------+------------------+------------
+ format_type     | {type_oid,typemod}           | {NULL,NULL}      |
+ pg_get_indexdef | {index_oid,column_no,pretty} | {NULL,NULL,NULL} |
+ pg_typeof       | {expression}                 | {NULL}           |
+(3 rows)
+```
+
+- Argument names come from `proargnames`, matching the signature `pg_get_function_arguments(oid)` assembles as text; see the [system information functions guide](/en/sql-language/guides/system-information-functions/).
+- Built-in functions compiled into the instance (`now`, `version`) have a `prorettype`; macro-backed functions leave it empty and only the call reveals the type.
+
+## 4. Definition text, type and session functions
+
+`pg_get_indexdef` and `pg_get_viewdef` return rebuild text for an object, and `pg_get_userbyid` renders an object owner number as a name. The boolean pretty flag of `pg_get_viewdef` currently returns the same text either way:
+
+```sql
+USE analytics;
+SELECT pg_get_indexdef('public.events_catalog_idx'::regclass) AS indexdef;
+SELECT pg_get_viewdef('public.events_catalog_view'::regclass, true) AS viewdef;
+SELECT pg_get_viewdef('public.events_catalog_view'::regclass, false) AS viewdef_no_pretty;
+SELECT pg_get_userbyid(0) AS owner;
+```
+
+```text
+SET
+                                       indexdef
+--------------------------------------------------------------------------------------
+ CREATE INDEX "events_catalog_idx" ON "public"."events_catalog_demo" USING BTREE (id)
+(1 row)
+
+                                                        viewdef
+-----------------------------------------------------------------------------------------------------------------------
+ CREATE VIEW public.events_catalog_view AS SELECT id, "label" FROM public.events_catalog_demo WHERE (region = 'east');
+(1 row)
+
+                                                   viewdef_no_pretty
+-----------------------------------------------------------------------------------------------------------------------
+ CREATE VIEW public.events_catalog_view AS SELECT id, "label" FROM public.events_catalog_demo WHERE (region = 'east');
+(1 row)
+
+ owner
+--------
+ hyleon
+(1 row)
+```
+
+- The definition from `pg_get_indexdef` equals `pg_indexes.indexdef` and carries `USING BTREE`. In a view definition the system adds quotes around column names and parentheses around the filter; do not compare against hand-written text.
+- `pg_get_userbyid` returns the same user name for any OID and does not indicate the object's owner; owner columns do not change with the logged-in user and are not an authorization signal.
+- `pg_get_indexdef` and `pg_get_viewdef` return NULL rather than an error when handed a string that does not resolve to an object; see the error section below.
+
+`pg_typeof` returns the type name of an expression and `format_type` renders a type OID as a name. For literals, `pg_typeof` reports the inferred type: an integer literal is `integer`, a string is `varchar`, and a decimal carries its precision:
+
+```sql
+SELECT pg_typeof(1) AS int_literal, pg_typeof('x') AS text_literal, pg_typeof(1.5) AS numeric_literal, pg_typeof(CAST(1 AS BIGINT)) AS cast_bigint, pg_typeof(current_date) AS date_kw, pg_typeof(now()) AS now_kw;
+SELECT format_type(16, -1) AS b, format_type(23, -1) AS i4, format_type(20, -1) AS i8, format_type(1043, -1) AS vc, format_type(1700, -1) AS num, format_type(1007, -1) AS arr;
+```
+
+```text
+ int_literal | text_literal | numeric_literal | cast_bigint | date_kw |          now_kw
+-------------+--------------+-----------------+-------------+---------+--------------------------
+ integer     | varchar      | decimal(2,1)    | bigint      | date    | timestamp with time zone
+(1 row)
+
+  b   |  i4  |  i8  |   vc    |   num   |  arr
+------+------+------+---------+---------+--------
+ bool | int4 | int8 | varchar | numeric | int4[]
+(1 row)
+```
+
+- The literal `1.5` has the numeric type `decimal(2,1)`; its precision follows the number of digits. Only a `CAST` fixes the type.
+- Common `format_type` mappings: `16 → bool`, `23 → int4`, `20 → int8`, `1043 → varchar`, `1700 → numeric`, `1007 → int4[]`; an unknown OID returns NULL. `format_type(25, -1)` (`text`) also returns NULL here; use `1043` for `varchar`.
+- `pg_typeof` (`typeof`) and `format_type` print different families of names: `pg_typeof` gives SQL names such as `integer` and `decimal(2,1)`, `format_type` gives internal names such as `int4` and `numeric`.
+- To list the types declared in one schema, filter `pg_type.typnamespace` to the OID of `public`; without a filter `pg_type` lists every type in the instance (41 rows on the example instance: 1 enum and 40 base types). `pg_enum` lists enum labels and their order by `enumtypid`; see [type OIDs and registration types](/en/sql-language/guides/registration-types-and-oid-resolution/).
+
+Session and settings: `current_database()`, `current_schema()` and `current_schemas(false)` give the current catalog and search path; `current_setting('name')` reads a session setting from the same source as `SHOW`:
+
+```sql
+USE analytics;
+SELECT current_setting('search_path') AS search_path, current_setting('TimeZone') AS timezone, current_setting('default_transaction_read_only') AS read_only;
+SELECT current_database() AS db, current_schema() AS current_schema, current_schemas(false) AS schemas;
+```
+
+```text
+SET
+   search_path    | timezone | read_only
+------------------+----------+-----------
+ analytics.public | UTC      | off
+(1 row)
+
+    db     | current_schema | schemas
+-----------+----------------+----------
+ analytics | public         | {public}
+(1 row)
+```
+
+- After `USE analytics;`, `search_path` is `analytics.public` and `current_schemas(false)` is only `{public}`; `current_schemas(true)` also includes the implicit `main` and `pg_catalog` schemas, whose order and repetition should not be relied on. See the [session context guide](/en/sql-language/guides/session-context/).
+- `current_setting('no_such_setting')` returns `42704`, while `SHOW` on the same unknown name returns `42P01` (it resolves the name as an object); do not mix the two codes. `set_config` is a compatibility entry point for setting functions and returns the value for the setting names it supports; see [system and utility functions](/en/sql-language/function-guides/system-and-utility/).
+
+## 5. Metadata, roles and setting views
+
+How catalogs and schemas are registered: `pg_database` has one row per catalog, `pg_namespace` one row per schema, and `pg_relations` summarizes lifecycle state for database, schema and table objects:
+
+```sql
+USE analytics;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname IN ('analytics', 'hyleon') ORDER BY datname;
+SELECT nspname, nscatalog, state FROM pg_catalog.pg_namespace WHERE nspname = 'public' ORDER BY nscatalog;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+  datname  | state
+-----------+-------
+ analytics | live
+ hyleon    | live
+(2 rows)
+
+ nspname | nscatalog | state
+---------+-----------+-------
+ public  | analytics | live
+(1 row)
+
+ object_type |     object_name     | state
+-------------+---------------------+-------
+ database    | analytics           | live
+ schema      | public              | live
+ table       | events_catalog_demo | live
+(3 rows)
+```
+
+- Rows in `pg_database` and `pg_relations` follow the registered catalogs, so the example filters on `analytics`; check the column names of `pg_namespace` with `DESCRIBE pg_catalog.pg_namespace` before using them if the version changed.
+- Catalog-level and schema-level statements, drops and restores are covered in the [databases guide](/en/sql-language/guides/databases/) and the [operational recovery guide](/en/sql-language/guides/operational-recovery/).
+
+Roles and settings: `pg_roles` has one row per role, where `rolconnlimit = -1` means no connection limit; `pg_settings` has one row per setting, where `source = default` means the current value is the default. `pg_am` registers access methods:
+
+```sql
+USE analytics;
+SELECT rolname, rolcanlogin, rolconnlimit FROM pg_catalog.pg_roles ORDER BY rolname;
+SELECT name, setting, vartype, source FROM pg_catalog.pg_settings WHERE name = 'search_path';
+SELECT amname, amtype FROM pg_catalog.pg_am ORDER BY amname;
+```
+
+```text
+SET
+ rolname | rolcanlogin | rolconnlimit
+---------+-------------+--------------
+ hyleon  | t           |           -1
+(1 row)
+
+    name     |     setting      | vartype | source
+-------------+------------------+---------+---------
+ search_path | analytics.public | VARCHAR | default
+(1 row)
+
+ amname | amtype
+--------+--------
+ art    | i
+ lance  | t
+(2 rows)
+```
+
+- Role and privilege functions are in the [system information functions guide](/en/sql-language/guides/system-information-functions/); setting scope and rollback in the [SQL settings guide](/en/sql-language/guides/sql-settings/).
+
+## 6. Session state and prepared statements
+
+`pg_prepared_statements` only covers the current session: each `PREPARE` adds a row, `statement` is the normalized statement text, `parameter_types` lists argument types and shows `UNKNOWN` when the type was not given; `DEALLOCATE` removes the row after `EXECUTE`:
+
+```sql
+USE analytics;
+PREPARE stmt_catalog AS SELECT id FROM public.events_catalog_demo WHERE id = $1;
+SELECT name, statement, parameter_types, from_sql FROM pg_catalog.pg_prepared_statements WHERE name = 'stmt_catalog';
+EXECUTE stmt_catalog(2);
+DEALLOCATE stmt_catalog;
+SELECT count(*) AS remaining FROM pg_catalog.pg_prepared_statements WHERE name = 'stmt_catalog';
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+     name     |                         statement                         | parameter_types | from_sql
+--------------+-----------------------------------------------------------+-----------------+----------
+ stmt_catalog | SELECT id FROM public.events_catalog_demo WHERE (id = $1) | {UNKNOWN}       |
+(1 row)
+
+ id
+----
+  2
+(1 row)
+
+DROP STMT_CATALOG
+ remaining
+-----------
+         0
+(1 row)
+```
+
+- `PREPARE` returns a `Success` result set; `DEALLOCATE` reports the command tag `DROP STMT_CATALOG` with the name upper-cased; `EXECUTE` returns its result set as usual.
+- `statement` keeps `$1`, and the parentheses in `WHERE (id = $1)` are added by the normalizer; when asserting on statement text, match a prefix instead of the whole string.
+- Prepared statement scope and error branches are in the [session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/); a `PREPARE` in one session is invisible in another.
+
+Privilege functions take an object name or OID and return a boolean. The example instance has a single role, `hyleon`, so they return `t` for any existing object; do not use them to check whether a privilege was revoked:
+
+```sql
+USE analytics;
+SELECT has_table_privilege('public.events_catalog_demo', 'SELECT') AS table_select,
+       has_schema_privilege('public', 'USAGE') AS schema_usage,
+       has_database_privilege('analytics', 'CONNECT') AS database_connect;
+SELECT pg_has_role('hyleon', 'USAGE') AS is_member;
+```
+
+```text
+SET
+ table_select | schema_usage | database_connect
+--------------+--------------+------------------
+ t            | t            | t
+(1 row)
+
+ is_member
+-----------
+ t
+(1 row)
+```
+
+Visibility functions: `pg_table_is_visible`, `pg_type_is_visible` and `pg_function_is_visible` return `t` for objects on the current search path:
+
+```sql
+USE analytics;
+SELECT pg_table_is_visible('public.events_catalog_demo'::regclass) AS demo_visible,
+       pg_type_is_visible(23) AS int4_visible,
+       pg_function_is_visible('now'::regproc) AS now_visible;
+```
+
+```text
+SET
+ demo_visible | int4_visible | now_visible
+--------------+--------------+-------------
+ t            | t            | t
+(1 row)
+```
+
+## 7. Error branches and limits
+
+`'public.no_such_table'::regclass` resolves a string that names no object to NULL instead of failing, and the functions that receive the NULL return NULL. Confirm the object through `pg_class` or `pg_relations` first:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS found FROM pg_catalog.pg_class WHERE relname = 'no_such_table';
+SELECT pg_get_viewdef('public.no_such_table'::regclass, true) AS def;
+```
+
+```text
+SET
+ found
+-------
+     0
+(1 row)
+
+ def
+-----
+
+(1 row)
+```
+
+- `pg_get_indexdef`, `pg_get_viewdef` and `pg_relation_size` all return NULL or 0 for a missing object name instead of erroring; never read NULL as "the definition is empty". `'public.no_such_table'::regclass` itself does not error; it resolves to `NULL`, which is why the check belongs in `pg_class` before the call.
+- Unknown settings: `current_setting('no_such_setting')` returns `42704`; an unknown function name or a mismatched argument count returns `42883`; `has_table_privilege` and the other `has_*_privilege` functions accept two or three arguments only, and another count returns `42804`:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT current_setting('no_such_setting');
+-- ERROR: 42704
+```
+
+```text
+ERROR:  42704
+```
+
+```sql
+\set VERBOSITY sqlstate
+SELECT pg_no_such_function();
+-- ERROR: 42883
+```
+
+```text
+ERROR:  42883
+```
+
+```sql
+\set VERBOSITY sqlstate
+SELECT has_table_privilege('public.events_catalog_demo');
+-- ERROR: 42804
+```
+
+```text
+ERROR:  42804
+```
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `42704` | `current_setting('unknown')`, `set_config('unknown', ...)` | Look the setting up in the [configuration index](/en/appendixes/config-index/) |
+| `42883` | Unknown function name, or argument count or type does not match a signature | Check `proname`, `pronargs` and `proargtypes` in `pg_proc` |
+| `42804` | Argument count to a `has_*_privilege` function is not one of the supported forms | Pass the two-argument or three-argument form |
+| NULL without error | Missing object name to `pg_get_indexdef`, `pg_get_viewdef`, `pg_relation_size` | Confirm the object exists in `pg_class` or `pg_relations` first |
+| `t` without error | `has_*_privilege`, `pg_has_role` on an existing object | The instance has one role; do not use this as an authorization check |
+
+## 8. Clean up the example
+
+Delete the objects created here in dependency order: view, sequence and index before the table; `PURGE TABLE` physically cleans up and the table name disappears afterward:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_catalog_view;
+DROP SEQUENCE IF EXISTS public.events_catalog_seq;
+DROP INDEX IF EXISTS events_catalog_idx;
+DROP TABLE IF EXISTS public.events_catalog_demo;
+PURGE TABLE IF EXISTS public.events_catalog_demo;
+SELECT relname FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname;
+```
+
+```text
+SET
+DROP VIEW
+DROP SEQUENCE
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ relname
+---------
+(0 rows)
+```
+
+- `DROP DATABASE analytics;` must run after switching back to the default catalog; this page keeps the database so later queries can reuse it.
+- Re-running the "Prepare the example objects" section restores the same set of objects; the `DROP TABLE IF EXISTS` after `PURGE TABLE` is a no-op and its output is shown above.
+
+## 9. Checklist
+
+| Check | Statement | Expected |
+| --- | --- | --- |
+| Objects are registered | `SELECT relname, relkind FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname;` | One row each for table, index, sequence and view with `r`, `i`, `S`, `v` |
+| Index definition | `SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events_catalog_demo';` | One row containing `USING BTREE` |
+| Index row count | `SELECT rows_indexed FROM pg_catalog.pg_index WHERE indrelid = 'public.events_catalog_demo'::regclass;` | Equal to the table's 3 rows |
+| Data location and version | `SELECT table_name, location, dataset_version, fragments FROM pg_catalog.hyleon_table WHERE catalog_name = 'analytics';` | One row; `location` matches the deployment storage location |
+| Function signature | `SELECT proname, pronargs, proargtypes FROM pg_catalog.pg_proc WHERE proname = 'format_type' ORDER BY pronargs;` | One row per overload |
+| View count | `SELECT count(*) FROM pg_catalog.pg_views WHERE schemaname = 'pg_catalog';` | Matches the current version's view count (54 here) |
+| Current search path | `SELECT current_setting('search_path');` | `analytics.public` after `USE analytics` |
+
+## Related
+
+- [system catalogs](/en/internals/system-catalogs/)
+- [system view index](/en/appendixes/system-view-index/)
+- [System information functions complete guide](/en/sql-language/guides/system-information-functions/)
+- [Reading metadata store records with SQL, measured](/en/sql-language/guides/browsing-the-metadata-store/)
+- [Type OIDs and registration types, measured](/en/sql-language/guides/registration-types-and-oid-resolution/)
+- [Database operations guide](/en/sql-language/guides/databases/)
+- [Constraints complete guide](/en/sql-language/guides/constraints/)
+- [SQL language guides](/en/sql-language/guides/)

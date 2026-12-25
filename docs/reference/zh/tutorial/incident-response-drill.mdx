@@ -1,0 +1,500 @@
+---
+title: 故障响应演练：从报错到回归
+description: 快速开始：用一套可重跑的对象把一次线上报错走成完整闭环——收集证据、按 SQLSTATE 分类、核对对象状态、最小复现、修复、复测与回归，全部给出 psql 实测输出。
+sidebar:
+  order: 61
+---
+
+## 本章范围
+
+前面几页分别讲了怎么用、怎么查、怎么维护；本页把一次真实报错走成完整闭环：先收集第一手证据，再按 SQLSTATE 分类，核对对象状态与事务状态，写出最小复现，修复后再复测并留一条回归用例。演练只在自建的 `analytics` 库与 `public.events` 表上做，每一步都给出 `psql -X -P pager=off` 的实测输出，整页可以从上到下重跑。
+
+- 按 SQLSTATE 分类错误：[常见错误排查](/tutorial/errors/)、[错误码](/appendixes/errors/)。
+- 排障动作全表：[排障手册](/administration/troubleshooting-runbook/)。
+- 配置改动与故障处置：[配置变更与故障处置](/tutorial/admin-config-and-errors/)。
+- 对象状态与生命周期：[存储与生命周期](/tutorial/lifecycle/)。
+- 事务语义：[事务与回滚](/tutorial/transactions/)。
+
+输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误块以 `\set VERBOSITY sqlstate` 开头，SQL 里用 `-- ERROR: <SQLSTATE>` 标注预期错误，输出只保留 SQLSTATE。`MetricsJSON`、`size_bytes`、`disk_bytes` 与版本号随实例、数据与执行次数变化，正文只说明字段口径，对照时比同一次演练内的前后变化。
+
+## 1. 准备：一套可重跑的对象
+
+故障响应需要一个干净的起点：切回默认 catalog `hyleon`，清掉上次遗留的 `analytics`，重建库、表与索引，写入四行做基线数据。这一块可以反复执行，后面的每一节都从这份状态出发：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DECIMAL(10,2));
+INSERT INTO public.events VALUES
+  (1, 'login',  10.50),
+  (2, 'logout', 20.25),
+  (3, 'login',  35.00),
+  (4, 'logout', 12.75);
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- `DROP DATABASE` 只打 tombstone，`PURGE DATABASE` 才移除记录与数据目录；先 `DROP` 再 `PURGE`，`IF EXISTS` 让准备块可以安全重跑。`CREATE DATABASE`、`DROP DATABASE`、`PURGE DATABASE` 返回服务端真实的结果集（` ok` 列、`----` 分隔线与 `(0 rows)`），按实测照录。
+- `CREATE TABLE`、`INSERT 0 4`、`CREATE INDEX` 是命令标签或结果表；`CREATE INDEX` 返回 `Mode`、`Target` 与 `MetricsJSON` 三列，`rows_indexed` 为 4；`MetricsJSON` 里的版本号、字节数与段数随实例与执行变化。
+- 示例对象统一放在 `/tmp/hyleon-example/analytics`；`events` 四行、`amount` 合计 78.50，是后面每一节对账的基线数字。
+
+## 2. 收集第一手证据
+
+收到报错后先别改任何东西：记下时间点、完整语句、SQLSTATE 与客户端版本。下面把一次“表不见了”的现场原样复现出来——查询写错了表名 `public.evnts`，同一时刻把会话环境、对象状态与数据库归属一起读出来。先确认会话落在哪个 catalog、默认 schema 是什么，再触发报错并立刻取证：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT current_database() AS catalog, current_user, current_schema() AS schema;
+SHOW search_path;
+SHOW timezone;
+-- ERROR: 42P01
+SELECT count(*) FROM public.evnts;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+```
+
+```text
+SET
+  catalog  | current_user | schema
+-----------+--------------+--------
+ analytics | hyleon        | public
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+ERROR:  42P01
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+ events      | table       | live
+(3 rows)
+```
+
+- 前三条先回答“连的是哪个库、谁在连、名字按什么顺序解析”；`search_path` 随 `USE` 变成 `<当前 catalog>.public`。
+- `42P01` 只说明“这个名字解析不到”，不等于对象被删了；`pg_relations` 显示 `events` 表还在、状态是 `live`，说明是查询写错了名字而不是数据丢了。必须再用 `pg_relations` 确认对象是否存在、状态是 `live` 还是 `dropped`。
+- 对象被 `PURGE` 后整行消失，不再可见；对象状态是 `dropped` 时查询同样报 `42P01`，但下一步是 `RESTORE` 而不是改名——这就是“先取证再动作”。
+- 排障记录里先写死这些值，后续任何复现都在同一会话环境里做；换会话就可能换了一个问题。
+
+把数据库归属与生命周期状态也读出来，确认没有连错 catalog、也没有误连只读共享。`pg_database.ownership` 是 catalog 的部署声明，`state` 是生命周期状态：
+
+```sql
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+```
+
+- `managed` 表示部署拥有该 catalog，`read-only` 表示只读共享，`system` 没有归属值；写入被拒时先看这里与连接目标。
+- 取证阶段只读，不改任何东西；每条查询都带 `ORDER BY`，保证结果可复制进记录。
+
+## 3. 按 SQLSTATE 分类
+
+证据到手后按 SQLSTATE 归入类别，决定下一步往哪查。一条 `42P01` 可能是写错名字、可能是对象已被 `PURGE`、也可能是会话连错了 catalog——三类原因要靠第 2 节的证据区分，而不是靠消息文本。下面把本次演练会用到的几类错误各触发一次，`-- ERROR:` 注释标出预期 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM public.evnts;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 42601
+SAVEPOINT s1;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42601
+```
+
+| 类别 | SQLSTATE | 本次演练里的触发条件 | 先查什么 |
+| --- | --- | --- | --- |
+| 对象与状态 | `42P01` | 表名拼错，或对象是 `dropped` | 对象名、`search_path`、`pg_relations.state` |
+| 对象与状态 | `42P07` | 同名对象仍处于 `live` 或 `dropped` | `RESTORE` 或换名，不要新建 |
+| 语法与能力 | `42601` | 不支持的保存点 | 对照语句页与语法约定 |
+| 权限与只读 | `25006` | 在只读 catalog 上写入或建表 | `pg_database.ownership` 与连接目标 |
+| 事务与并发 | `0A000` | 在显式事务里执行维护语句 | 回滚后改自动提交重跑 |
+| 事务与并发 | `25P02` | 事务报错后继续发语句 | 先 `ROLLBACK`，别重试原语句 |
+
+- SQLSTATE 是客户端分类的稳定契约；消息文本可能随版本调整，脚本按 SQLSTATE 分支，不按消息文本匹配。
+- 一次只处理一个类别：把最小复现整理成一条语句，记录修复前的 SQLSTATE，再动下一步。
+- 不在表里的 SQLSTATE 查[错误码](/appendixes/errors/)；表函数与协议的细节分别见对应语句页与[连接协议排查](/tutorial/protocol-troubleshooting/)。
+
+## 4. 失败事务的复现与恢复
+
+最常见的二次伤害是在失败事务里继续发语句：原始错误被 `25P02` 盖住，后面每一条都报同一个错，看起来像“库坏了”。下面在一次显式事务里先写入一行，再触发 `42P01`，最后看后续语句与回滚后的状态。整个事务放进一个块，回滚后行数回到 4：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (99, 'probe', 1.00);
+-- ERROR: 42P01
+SELECT count(*) FROM public.evnts;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+SELECT count(*) AS rows_after_rollback FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ rows_after_rollback
+---------------------
+                   4
+(1 row)
+```
+
+- 事务里第一条报错后事务进入失败状态，后续语句一律返回 `25P02`，直到 `ROLLBACK`；不要在失败事务里反复重试原语句，那只会掩盖原始 SQLSTATE。
+- 先 `ROLLBACK`，再确认没有留下半截写入：事务里先做的 `INSERT` 也随回滚撤销，行数回到 4。
+- 恢复顺序固定为 `ROLLBACK` → 重新取证 → 修复 → 复测；只有表、schema、索引与列 DDL 随事务提交或回滚，catalog 级 DDL、生命周期 DDL 与维护语句必须在自动提交下执行。
+
+## 5. 维护语句被事务卡住
+
+维护语句不能在显式事务里执行：在事务中跑 `OPTIMIZE` 会得到 `0A000`，事务同样进入失败状态；回滚后再在自动提交下重跑同一条语句，对照两次结果：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- `0A000` 表示能力不支持，这里指维护语句不在显式事务里支持；报错后必须 `ROLLBACK`，不要在失败事务里改语句重试。
+- 修复动作是把维护语句移出事务，在自动提交下单独执行；同一实例上重跑 `OPTIMIZE` 与 `VACUUM`：
+
+```sql
+OPTIMIZE TABLE analytics.public.events;
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                  Target                   |                                                             MetricsJSON
+-----------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":2027,"old_versions":3,"mem_wal_generations_removed":0,"mem_wal_bytes_removed":1224,"mem_wal_wal_entries_removed":1}
+(1 row)
+```
+
+- `OPTIMIZE` 与 `VACUUM` 返回 `Operation`、`Target`、`MetricsJSON` 三列表；`fragment_compaction` 与 `bytes_removed` 的数值随数据与执行历史变化，只比同一次演练内的前后变化。
+- 维护窗口顺序是 `OPTIMIZE` → `VACUUM` → 索引维护 → `ANALYZE TABLE`，全部在自动提交下执行；顺序与指标口径见[空间与回收操作](/tutorial/admin-space-and-maintenance/)。
+
+## 6. 只读 catalog 的拒绝路径
+
+`25006` 是只读 catalog 的声明拒绝，不是故障：写入、DDL 与维护语句都会被拒。先切到只读 catalog 才能看到这条错误，`USE` 本身返回 `SET`；确认 `current_database()` 落在只读共享上，再看 `ownership`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+SELECT current_database() AS catalog, current_user;
+```
+
+```text
+SET
+ catalog  | current_user
+----------+--------------
+ hyleon_ro | hyleon
+(1 row)
+```
+
+在只读 catalog 上建表被拒，错误块只保留 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_probe (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- 报告 `25006` 时先确认连接目标是不是只读 catalog：切回可写 catalog 再重试，或走主实例；同一条语句换到可写 catalog 就成功。
+- 只读状态来自部署配置的 `[[catalog]]` `ownership = "read-only"`，体现在 `pg_database.ownership` 与 `state`；只读共享的边界见[安全与只读访问](/tutorial/security/)。
+
+## 7. 对象状态的修复：DROP 与 RESTORE
+
+另一类 `42P01` 是对象确实被删了：先 `DROP` 表，再看 `pg_relations` 的状态变成 `dropped`；此时查询报 `42P01`，修复是 `RESTORE` 而不是重建。先删表并确认状态：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+DROP TABLE
+ object_name |  state
+-------------+---------
+ analytics   | live
+ public      | live
+ events      | dropped
+(3 rows)
+```
+
+- `DROP TABLE` 返回命令标签 `DROP TABLE`，对象行不消失，状态从 `live` 变成 `dropped`。
+- 排障时不要把 `pg_relations` 过滤成只剩 `live`，否则会把“已删除可恢复”误判成“从来没建过”。
+
+`dropped` 状态下查询报 `42P01`；用 `RESTORE TABLE` 恢复，再核对行数与索引覆盖：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM public.events;
+RESTORE TABLE public.events;
+SELECT count(*) AS rows_restored FROM public.events;
+SELECT index_name, rows_indexed FROM pg_catalog.hyleon_index;
+```
+
+```text
+SET
+ERROR:  42P01
+ ok
+----
+(0 rows)
+
+ rows_restored
+---------------
+             4
+(1 row)
+
+ index_name | rows_indexed
+------------+--------------
+ events_idx |            4
+(1 row)
+```
+
+- `RESTORE TABLE` 返回 `ok` 结果集；恢复后行数仍是 4，`hyleon_index` 里 `events_idx` 的 `rows_indexed` 仍是 4，说明数据与索引都随对象一起恢复。
+- 已经在 `live` 的表再 `RESTORE` 报 `42P07`；`PURGE` 之后只能重建，`DROP` 与 `PURGE` 的区别见[存储与生命周期](/tutorial/lifecycle/)。
+
+## 8. 修复后复测与回归
+
+修复之后按“同一实例、同一语句、同一对象”复测，并把最小复现留成一条回归用例。复测三件事：语句不再报原 SQLSTATE、对象状态回到 `live`、数据与索引仍在：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS row_count,
+       sum(amount) AS amount_total
+FROM public.events;
+SELECT object_name, object_type, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+SHOW TABLES;
+SHOW INDEXES FROM public.events;
+```
+
+```text
+SET
+ row_count | amount_total
+-----------+--------------
+         4 |        78.50
+(1 row)
+
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+ events      | table       | live
+(3 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            4 |       1335 | {}
+(1 row)
+```
+
+- 复测通过判据：行数 4、`amount` 合计 78.50 回到基线；对象状态是 `live`；`SHOW TABLES` 与 `SHOW INDEXES` 看到 `events` 与 `events_idx`。
+- 回归用例写成“最小语句 + 预期 SQLSTATE + 修复后预期结果”三行，放在演练集里；脚本按 SQLSTATE 断言，不匹配消息文本。
+- 修复前后 SQLSTATE 都要记下来：修复前是 `42P01`，修复后语句成功且返回预期行数，才算闭环。
+
+## 9. 错误分支速查
+
+把本次演练触发过的错误按 SQLSTATE 汇总，供写回归断言与排障记录时对照：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM public.evnts;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 42601
+SAVEPOINT s1;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42601
+```
+
+| 现象 | SQLSTATE | 复现语句 | 修复动作 |
+| --- | --- | --- | --- |
+| 表名写错或对象是 `dropped` | `42P01` | `SELECT count(*) FROM public.evnts;` | 写全名；或 `RESTORE` 恢复 |
+| 同名对象仍在 | `42P07` | `CREATE TABLE public.events (id BIGINT);` | 先查状态，`RESTORE` 或换名 |
+| 不支持的保存点 | `42601` | `SAVEPOINT s1;` | 去掉保存点，用整事务回滚 |
+| 事务里执行维护语句 | `0A000` | `BEGIN; OPTIMIZE TABLE public.events;` | `ROLLBACK` 后自动提交下重跑 |
+| 失败事务里继续发语句 | `25P02` | 事务报错后再发 `SELECT 1;` | 先 `ROLLBACK`，别重试 |
+| 只读 catalog 上建表 | `25006` | `USE hyleon_ro; CREATE TABLE ...;` | 换可写 catalog 或主实例 |
+
+- 这张表只放本次演练触发过的 SQLSTATE；完整分类见[错误码](/appendixes/errors/)与[常见错误排查](/tutorial/errors/)。
+- 事务内与只读的错误语句换到自动提交或可写 catalog 就成功，这说明是边界而不是实现缺陷；不要用绕过检查的方式“修好”。
+
+## 10. 清理示例对象
+
+演练完成即清理，只动本页自建的 `analytics` 与 `/tmp/hyleon-example/analytics`；先 `DROP` 再 `PURGE`，最后确认没有残留：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+SHOW DATABASES;
+SELECT object_name, object_type FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name   | state |          location
+----------+-------+----------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system   | live  |
+(3 rows)
+
+ object_name | object_type
+-------------+-------------
+(0 rows)
+```
+
+- `DROP DATABASE` 与 `PURGE DATABASE` 都返回 `ok` 结果集；`PURGE` 不可逆，执行前确认对象与路径。
+- 清理后 `SHOW DATABASES` 里不再有 `analytics`，`pg_relations` 过滤该 catalog 返回带表头的 `(0 rows)`；这是清干净的结果，不是报错。
+- 部署路径以实际环境为准，`SHOW DATABASES` 的 `location` 随部署配置变化。
+
+## 11. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 报 `42P01`，表是不是被删了 | 先看 `pg_relations.state`；`live` 是名字写错，`dropped` 才需要 `RESTORE` |
+| 为什么修复后还有 `25P02` | 上一个失败事务还没 `ROLLBACK`；先回滚再复测 |
+| 为什么 `OPTIMIZE` 报 `0A000` | 在显式事务里执行了；回滚后改自动提交重跑 |
+| 为什么只读 catalog 写入报 `25006` | 只读是 catalog 声明，不是故障；换可写 catalog |
+| `RESTORE` 后索引还在吗 | 在；`hyleon_index` 的 `rows_indexed` 与恢复前行数一致 |
+| 回归用例怎么写 | 最小语句 + 预期 SQLSTATE + 修复后预期结果三行，断言 SQLSTATE |
+| 需要贴错误消息原文吗 | 默认只记录 SQLSTATE 与触发条件；需要原文时同时记录版本 |
+| 演练要不要在线上做 | 不要；在隔离实例或验证环境演练并记录对象、状态变化与执行人 |
+
+## 12. 限制
+
+- 本页只覆盖对象状态、失败事务、维护事务边界与只读四类最常见故障；并发冲突 `40001` 与连接协议问题见[排障手册](/administration/troubleshooting-runbook/)与[连接协议排查](/tutorial/protocol-troubleshooting/)。
+- `RESTORE` 只能恢复 `DROP` 留下的对象；`PURGE` 之后只能从备份重建，备份与恢复见[备份与恢复](/tutorial/backup-restore/)。
+- 演练用的 `MetricsJSON`、`size_bytes` 与版本号每次执行都变，只比同一次演练内的前后变化，不跨环境比较绝对值。
+- 错误消息文本可能随版本调整；用于回归的只有 SQLSTATE 与预期结果。
+
+## 13. 相关
+
+- [常见错误排查](/tutorial/errors/)
+- [配置变更与故障处置](/tutorial/admin-config-and-errors/)
+- [空间与回收操作](/tutorial/admin-space-and-maintenance/)
+- [存储与生命周期](/tutorial/lifecycle/)
+- [事务与回滚](/tutorial/transactions/)
+- [连接协议排查](/tutorial/protocol-troubleshooting/)
+- [排障手册](/administration/troubleshooting-runbook/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

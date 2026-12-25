@@ -1,0 +1,1067 @@
+---
+title: psql meta-command reference
+description: "How psql backslash commands behave: parsing rules, session and file switching, variable substitution, conditionals and dynamic execution, output control, and measured limits."
+sidebar:
+  order: 3
+---
+
+## Scope
+
+[psql client guide](/en/clients/psql/) covers connections, common options and script templates; [psql output shapes and capture](/en/sql-language/psql-output-patterns/) covers how to write output blocks. This page covers the meta-commands themselves: how backslash commands are parsed, which layer of state each command changes, how to combine them in scripts, and the boundaries measured on Hyleon. Output is captured with `psql -X -P pager=off` and trailing spaces removed; ports, timings and directory paths vary by instance. Meta-commands bypass the SQL parser and either read system catalogs or change client state; when you need stable parseable results, query `pg_catalog` with SQL.
+
+## Preparing the example objects
+
+Every example on this page uses the `analytics` catalog and its `public.events` table (three columns, three rows). Create the catalog and table, insert the rows and switch to `analytics`; later examples run on that connection:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+\c analytics
+CREATE OR REPLACE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  amount DOUBLE
+);
+INSERT INTO public.events VALUES (1, 'login', 1.5), (2, 'logout', 2.5), (3, 'login', 3.5);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+You are now connected to database "analytics" as user "hyleon".
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `\c analytics` switches to the example catalog; the rest of the input, meta-commands and SQL alike, runs on that connection.
+- `public.events` has `id` (`BIGINT`), `kind` (`VARCHAR`) and `amount` (`DOUBLE`); the three rows feed the `\gdesc`, `\gx`, `\dt` and `\d` examples.
+- Replace the `LOCATION` directory on another instance or path; ports and user names in the output follow the instance configuration.
+
+## How meta-commands are parsed
+
+- A backslash at the start of a line (or after a SQL line break) starts a meta-command; the client does not send it to the server.
+- A meta-command fits on one line and takes no semicolon; SQL statements end with a semicolon. When both appear in one input, they run in order.
+- Command names are case-sensitive: `\dt` works, `\DT` is not a meta-command.
+- Arguments are separated by whitespace; quote an argument that contains spaces with single quotes. Meta-commands do not change transaction state and do not print transaction tags.
+- An unknown command prints `invalid command \name` to standard error and continues with later lines; scripts and standard input keep exit code 0, while `-c` exits 1 when its single command fails.
+- A meta-command failure is a client error without a SQLSTATE; only SQL errors carry the SQLSTATE that scripts branch on.
+- `\?` lists every meta-command of the client and `\h <statement>` shows statement help. The help text ships with the client; when Hyleon does not support a statement, the statement page in this manual prevails.
+
+Measured boundary between SQL and a backslash on the same line: `\watch` can follow a query on the same line; other meta-commands placed after SQL either run the query first or fail to parse.
+
+```sql
+SELECT 1 AS a \watch 0.1 c=2
+```
+
+```text
+Fri Dec 18 12:31:26 2026 (every 0.1s)
+
+ a
+---
+ 1
+(1 row)
+
+Fri Dec 18 12:31:26 2026 (every 0.1s)
+
+ a
+---
+ 1
+(1 row)
+```
+
+- Timestamps and intervals vary per run; the shape is fixed: a timestamp line, a blank line, then the result table.
+- Putting `\echo` or `\set` after SQL instead of on its own line makes the text before the backslash part of the SQL; write each meta-command on a separate line when combining them.
+
+Meta-command errors and continued execution (the file `/tmp/hyleon-example/meta-err.sql` contains `\echo before`, `\nosuchcmd arg`, `\echo after`, `SELECT 1 AS a;`). In the default mode the error goes to standard error, later lines still run, and the exit code is 0:
+
+```bash
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d analytics \
+  -f /tmp/hyleon-example/meta-err.sql
+```
+
+```text
+before
+after
+ a
+---
+ 1
+(1 row)
+```
+
+- Standard error carries one line, `psql:/tmp/hyleon-example/meta-err.sql:2: error: invalid command \nosuchcmd` (standard input has no file prefix, just `invalid command \nosuchcmd`); standard output carries `before`, `after` and the result, and the script exit code is 0.
+- A meta-command error is a client error: scripts and standard input do not stop by default and exit 0. With `-v ON_ERROR_STOP=1` it stops immediately like a SQL error, with exit code 3; standard output then holds only `before`, and neither `after` nor the query runs.
+- `-c` runs a single command and exits 1 when the meta-command fails (for example `-c '\nosuchcmd'`); `-c '\d no_such'` also returns 1, while `\d no_such` in a script or standard input prints its notice and keeps exit code 0.
+- Meta-command errors have no SQLSTATE; this manual does not file `invalid command` under [error codes](/en/appendixes/errors/). Use `ON_ERROR_STOP=1` as the safety net in scripts and check the exit code.
+
+## Connections and sessions
+
+| Command | Changes | Notes |
+| --- | --- | --- |
+| `\c [dbname]` | Current connection | Switching databases reopens the connection and resets session state |
+| `\conninfo` | Nothing | Prints database, user, host and port of the current connection |
+| `\encoding [enc]` | Client encoding | Measured `UTF8` |
+| `\set`, `\unset` | Client variables | Never reach the server |
+| `\x`, `\pset`, `\timing` | Client output state | Never reach the server, do not affect transactions |
+| `\q` | Client exit | No later input runs |
+
+`\conninfo`:
+
+```sql
+\conninfo
+```
+
+```text
+You are connected to database "analytics" as user "hyleon" on host "127.0.0.1" at port "44981".
+```
+
+`\c` switching databases successfully (from `analytics` to `hyleon`, then checking the current database):
+
+```sql
+\c hyleon
+SELECT current_database() AS db;
+```
+
+```text
+You are now connected to database "hyleon" as user "hyleon".
+  db
+-------
+ hyleon
+(1 row)
+```
+
+`\c` to a missing database fails; the error goes to standard error and the session ends, so later input does not run (script exit code 2):
+
+```bash
+psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d analytics -c '\c no_such_db'
+```
+
+```text
+\connect: connection to server at "127.0.0.1", port 44981 failed: FATAL:  database "no_such_db" does not exist; available databases: hyleon, hyleon_ro, analytics, psi_test, system, temp
+```
+
+- After a successful `\c` the connection is new and session settings (time zone, `search_path`, and so on) are back to defaults; reapply them after switching databases.
+- A failed switch has no "fall back to the old connection": the client prints `\connect: ... failed` and ends the session (standard input and `-f` exit 2, a single `-c` exits 1). Check the database name first in scripts, or gate the switch in an `\if` block.
+- The available databases list shows the mounted catalogs: `system` is the system catalog itself, and `temp` appears only when temporary objects exist. A read-only catalog accepts reads only; writes return `25006`.
+- The port in `\conninfo` is the port the instance actually listens on; it changes with the instance.
+- `\q` ends the client immediately and drops later lines; uncommitted transactions are handled by the server as a closed connection, so confirm transaction boundaries before calling `\q` early in a script.
+
+Switch back to the example catalog so the later meta-command examples run on `analytics`:
+
+```sql
+\c analytics
+```
+
+```text
+You are now connected to database "analytics" as user "hyleon".
+```
+
+## Variables and substitution
+
+psql variables live on the client: `\set` assigns, `\unset` removes, and SQL references `:name`. Substitution happens before the statement is sent; the server sees the substituted text.
+
+```sql
+\set n 5
+SELECT :n AS n;
+```
+
+```text
+ n
+---
+ 5
+(1 row)
+```
+
+`\echo` prints the current values of the special variables:
+
+```sql
+\echo :AUTOCOMMIT :ON_ERROR_STOP :VERBOSITY :QUIET :ECHO :SHOW_CONTEXT
+```
+
+```text
+on off default off none errors
+```
+
+| Form | Effect | Measured |
+| --- | --- | --- |
+| `:name` | Substitutes the variable text literally | `\set n 5` then `SELECT :n` gives `5` |
+| `:'name'` | Substitutes a single-quoted string literal | `\set v hello` then `SELECT :'v'` gives `hello` |
+| `:"name"` | Substitutes a double-quoted identifier | Useful for table and column names |
+| `:name` undefined | Substitutes an empty string and leaves broken SQL | Reports `syntax error at or near ":"` |
+| `-v name=value` with standard input | Sets the variable at startup; `:name` in input works | Works when `psql -v n=5` reads a script |
+| `-v name=value` with `-c` | `-c` text is not variable-substituted | Reports `syntax error at or near ":"` |
+
+- `-c` and `-f` differ: `-c` executes directly without substitution; `-f` and standard input go through script parsing, where substitution applies. Put parameters in variables and run with `-f`, or pair `-v` with standard input.
+- An undefined variable becomes an empty string, leaving a broken statement such as `SELECT :n` for the server to reject; `\set` or `\unset` a variable before using it in a script.
+- `\set` without arguments lists all variables; quote values containing spaces with single quotes.
+
+## Error and status variables
+
+After each statement the client writes its outcome into special variables: `:ERROR` (`true`/`false`), `:SQLSTATE` (the five-character code, `00000` on success) and `:ROW_COUNT` (rows affected or returned by the last statement). Scripts can print them with `\echo` right after SQL and branch on state without parsing error text.
+
+```sql
+\set VERBOSITY sqlstate
+SELECT 1 AS a;
+\echo ERROR=:ERROR SQLSTATE=:SQLSTATE ROW_COUNT=:ROW_COUNT
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+\echo ERROR=:ERROR SQLSTATE=:SQLSTATE ROW_COUNT=:ROW_COUNT
+```
+
+```text
+ a
+---
+ 1
+(1 row)
+
+ERROR=false SQLSTATE=00000 ROW_COUNT=1
+ERROR:  42P01
+ERROR=true SQLSTATE=42P01 ROW_COUNT=0
+```
+
+- The example was captured with 2>&1: `ERROR:  42P01` goes to standard error while the `\echo` lines go to standard output; capturing standard output alone hides the `ERROR:` line, but `:SQLSTATE` and `:ERROR` still hold the updated values.
+- A successful statement sets `:ERROR` to `false` and `:SQLSTATE` to `00000`; a failed statement sets `true` and its SQLSTATE, and `:ROW_COUNT` is 0. The example sets `\set VERBOSITY sqlstate` first so the error line keeps only the SQLSTATE and no message text is copied.
+- After `INSERT`, `SELECT` and similar statements, `:ROW_COUNT` is the affected or returned row count; DDL and meta-commands may leave it unchanged, so read it immediately after the statement when needed.
+- The client writes these three variables after each response; they are not server parameters, and `-c` statements update them in execution order too.
+- Use `\errverbose` or `\set VERBOSITY verbose` when the original message text is needed; scripts branch only on `:SQLSTATE` and `:ERROR`.
+
+## Query buffer and results
+
+| Command | Effect | Notes |
+| --- | --- | --- |
+| `\p` | Shows the query buffer | Does not execute or clear |
+| `\r` | Clears the query buffer | Does not execute typed input |
+| `\g` | Executes the query in the buffer | Accepts options and a file name |
+| `\gx` | Executes and forces expanded display | `\g` plus `\x` |
+| `\gdesc` | Shows result column names and types only | Does not execute the query |
+| `\gset [PREFIX]` | Writes a single-row result to psql variables | Empty or multi-row results leave variables alone and print a notice |
+| `\gexec` | Executes the first column of the result as SQL | An empty result runs nothing |
+| `\watch [[i=]SEC] [c=N]` | Repeats the last query | `c` caps the number of runs |
+| `\bind [PARAM]...` | Binds values to `$1` and friends | Pair with `\g` |
+| `\g <file>` | Writes the result to a file | Later results still go to the normal destination |
+| `\w <file>` | Writes the buffer to a file | Does not execute |
+
+`\gdesc` returns only column definitions:
+
+```sql
+SELECT id, kind FROM public.events ORDER BY id \gdesc
+```
+
+```text
+ Column |  Type
+--------+---------
+ id     | int8
+ kind   | varchar
+(2 rows)
+```
+
+- `\gdesc` uses only the Describe phase and does not execute the statement: an ordinary query returns column names and types. A statement whose result columns are known only at execution (such as `SELECT $1 AS n, $2 AS s` with no column context to infer parameter types) fails Describe with `0A000`; a command with no result (such as `SET`) prints "The command has no result, or the result has no columns." See [the Describe phase](/en/clients/wire-protocol/#the-describe-phase-of-an-extended-query).
+
+`\bind` sets a parameter, `\g` executes:
+
+```sql
+SELECT $1::INT AS a \bind 5 \g
+```
+
+```text
+ a
+---
+ 5
+(1 row)
+```
+
+`\gx` expands the result:
+
+```sql
+SELECT id, kind FROM public.events ORDER BY id \gx
+```
+
+```text
+-[ RECORD 1 ]
+id   | 1
+kind | login
+-[ RECORD 2 ]
+id   | 2
+kind | logout
+-[ RECORD 3 ]
+id   | 3
+kind | login
+```
+
+`\gset` turns the column names of one row into variable names; `\gexec` runs the first column row by row:
+
+```sql
+SELECT 'SELECT 1 AS a' AS cmd \gexec
+SELECT 1 AS step, 'ok' AS msg \gset
+\echo step=:step
+```
+
+```text
+ a
+---
+ 1
+(1 row)
+
+step=1
+```
+
+| Result shape | `\gset` behaviour (measured) | `\gexec` behaviour |
+| --- | --- | --- |
+| Exactly one row | Writes each column into a variable | Runs the first column value |
+| Empty result | Prints `no rows returned for \gset`, changes no variable | Runs nothing |
+| Multiple rows | Prints `more than one row returned for \gset`, changes no variable | Runs each row in order |
+
+On an empty or multi-row result `\gset` only prints the notice and leaves the variables at their previous values; the queries below use the three `events` rows to take one row, an empty result and multiple rows in turn:
+
+```sql
+SELECT id, kind FROM public.events WHERE id = 1 \gset
+\echo id=:id kind=:kind
+SELECT id, kind FROM public.events WHERE id = 999 \gset
+\echo id=:id
+SELECT id, kind FROM public.events ORDER BY id \gset
+\echo id=:id
+```
+
+```text
+id=1 kind=login
+id=1
+id=1
+```
+
+- The three standard-output lines are the `\echo` results; the `no rows returned for \gset` and `more than one row returned for \gset` notices go to standard error and the variable stays `id=1`.
+- Before using `\gset`, collapse the result to exactly one row with an aggregate or `LIMIT 1`, or test whether the variable is set in an `\if` block.
+
+- `\gset` uses result column names as variable names; reference names with capitals or special characters as `\echo :"Name"`. NULL columns set no variable.
+- `\gset` and `\gexec` produce no result set themselves; the output block holds only what they execute or print.
+- The `cmd` column of `\gexec` is just a column name; the first column value is the SQL that runs. Rows with an empty value are skipped.
+- `\watch` without a query buffer prints `\watch cannot be used with an empty query`; `c=N` stops after N runs.
+- `\p` and `\r` only touch the buffer and send nothing to the server; `\w` saves the buffer to disk for reuse.
+
+## Conditionals
+
+`\if <expr>` through `\endif` is a conditional block with optional `\elif` and `\else` branches. A `true` or non-zero numeric condition runs the first branch and skips the rest.
+
+```sql
+\if 1
+SELECT 'yes' AS branch;
+\else
+SELECT 'no' AS branch;
+\endif
+```
+
+```text
+ branch
+--------
+ yes
+(1 row)
+```
+
+- The expression supports psql variables and comparisons; `\if` and `\endif` must pair up, and an unclosed block prints `reached EOF without finding closing \endif(s)` when input ends.
+- SQL in unselected branches never reaches the server; meta-commands in unselected branches are skipped too.
+- Conditionals nest; wrap optional verification steps in a block driven by a variable to decide whether they run.
+
+## Output control
+
+| Command | Effect | Measured notice |
+| --- | --- | --- |
+| `\pset null 'NULL'` | NULL display text | `Null display is "NULL".` |
+| `\pset format csv` | Switch to CSV output | `Output format is csv.` |
+| `\pset format aligned` | Back to aligned tables | `Output format is aligned.` |
+| `\pset border 2` | Four-sided border | `Border style is 2.` |
+| `\pset tuples_only on` | Data rows only | Pair with `-A -t` |
+| `\x on` / `\x off` | Toggle expanded display | `Expanded display is on.` |
+| `\x auto` | Expand automatically on narrow terminals | `Expanded display is used automatically.` |
+| `\timing on` / `off` | Print timing after each statement | `Time: 1.387 ms` |
+
+`\pset null` makes NULL visible:
+
+```sql
+\pset null 'NULL'
+SELECT NULL::BIGINT AS missing;
+```
+
+```text
+Null display is "NULL".
+ missing
+---------
+    NULL
+(1 row)
+```
+
+`\pset format csv` and back to aligned:
+
+```sql
+\pset format csv
+SELECT 1 AS a, 2 AS b;
+\pset format aligned
+SELECT 1 AS a, 2 AS b;
+```
+
+```text
+Output format is csv.
+a,b
+1,2
+Output format is aligned.
+ a | b
+---+---
+ 1 | 2
+(1 row)
+```
+
+`\x` expanded display; without `\pset null`, a NULL column shows as empty text:
+
+```sql
+\x
+SELECT 1 AS id, 'login' AS kind, NULL::TEXT AS note;
+```
+
+```text
+Expanded display is on.
+-[ RECORD 1 ]
+id   | 1
+kind | login
+note |
+```
+
+`\pset border 2`:
+
+```sql
+\pset border 2
+SELECT 1 AS a;
+```
+
+```text
+Border style is 2.
++---+
+| a |
++---+
+| 1 |
++---+
+(1 row)
+```
+
+- The first `\pset` argument is the option, the second is the value; omit the value to show the current setting. `\pset` only affects client layout, not what the server returns.
+- `\x` shows NULL as empty text by default; set `\pset null` first when NULL must be distinguishable. `\gx` expands just that one result instead of the whole session.
+- `\pset format` accepts `aligned`, `unaligned`, `csv` and `html`; manual examples use aligned output, and scripts consume with `-A -t` or `--csv`.
+- `\timing` values depend on instance and load; do not record concrete milliseconds as a contract, write `Time: <ms> ms` when describing the shape.
+- Output formatting rules and capture methods are in [output format](/en/appendixes/output-format/) and [psql output shapes and capture](/en/sql-language/psql-output-patterns/).
+
+## Files and scripts
+
+| Command | Effect | Notes |
+| --- | --- | --- |
+| `\i <file>` | Runs SQL and meta-commands from a file | Path relative to the working directory |
+| `\ir <file>` | Same, relative to the current script | For nested scripts |
+| `\o <file>` / `\o` | Redirects query results to a file / turns it off | No argument turns it off |
+| `\qecho <text>` | Writes to the `\o` stream | Unlike `\echo` |
+| `\warn <text>` | Writes to standard error | Does not pollute the result stream |
+| `\echo <text>` | Writes to standard output | `-n` omits the newline |
+| `\q` | Exits the client | Later input is dropped |
+
+`\echo` and `\warn` write to different streams; `\echo -n` omits the newline:
+
+```sql
+\echo hello world
+\echo -n no-newline
+\echo done
+```
+
+```text
+hello world
+no-newlinedone
+```
+
+`\o` writes query results to a file, and `\o` without arguments stops redirection:
+
+```sql
+\o /tmp/hyleon-example/out.txt
+SELECT 1 AS a;
+\o
+SELECT 2 AS b;
+```
+
+```text
+ b
+---
+ 2
+(1 row)
+```
+
+- `\o` redirects query results only, not `\echo`; use `\qecho` to write into the same file.
+- Files run by `\i` can themselves contain `\i`; `\ir` resolves relative to the current script directory, which suits scripts shipped with a repository.
+- A missing file in `\i` prints `<path>: No such file or directory`, keeps exit code 0, and continues with later lines.
+- Output after `\echo -n` continues on the same line; `\warn` is for progress notices that must not pollute the result stream.
+
+## Object inspection commands
+
+The `\d` family reads `pg_catalog` and lays out aligned tables. `\dt` and `\dn` carry an `(N rows)` footer; `\d <table>` does not.
+
+```sql
+\dt
+\d public.events
+```
+
+```text
+        List of relations
+ Schema |  Name  | Type  | Owner
+--------+--------+-------+-------
+ public | events | table | hyleon
+(1 row)
+
+               Table "public.events"
+ Column |  Type   | Collation | Nullable | Default
+--------+---------+-----------+----------+---------
+ id     | int8    |           |          |
+ kind   | varchar |           |          |
+ amount | float8  |           |          |
+```
+
+```sql
+\dn
+```
+
+```text
+List of schemas
+  Name  | Owner
+--------+-------
+ public | hyleon
+(1 row)
+```
+
+| Command | Lists | Measured notes |
+| --- | --- | --- |
+| `\dt [PATTERN]` | Tables in the current schema | `(N rows)` footer; `schema.*` matches that schema |
+| `\d <NAME>` | Columns and definition of a table, view, index or sequence | No footer |
+| `\dt+` | Tables plus persistence, access method and size | Extra columns include `Size`, `Access method` |
+| `\dn` | Schemas | Lists the current catalog's schemas only; `pg_namespace` filters by `current_database()` |
+| `\di` | Indexes | Prints `Did not find any relations.` when none exist |
+| `\df [NAME]` | Functions and aggregates | Filtered by name, one row per overload |
+| `\du`, `\dg` | Roles | Only `hyleon` exists |
+| `\l`, `\l+` | Catalog list | `+` adds size and tablespace |
+| `\db` | Tablespaces | Returns the built-in `pg_default` |
+| `\dconfig` | Non-default configuration parameters | Works without arguments; a name or pattern filter fails in the current build, see limits below |
+| `\dv [PATTERN]` | Views | Lists views of the current schema; `schema.*` matches that schema |
+| `\ds`, `\dm` | Sequences, materialized views | Prints `Did not find any relations.` when none exist |
+| `\dx` | Loaded extensions and versions | Columns: name, version, schema, description |
+| `\dA` | Access methods | Built-in `art` (index) and `lance` (table) |
+| `\dT`, `\dF`, `\dD`, `\dL` | Data types, text search configurations, domains, procedural languages | The current build prints only the header and `(0 rows)` |
+| `\dp [PATTERN]`, `\z [PATTERN]` | Access privileges of tables, views and sequences | `\z` is an alias of `\dp`; no grant rows exist yet |
+| `\da [PATTERN]` | Aggregate functions | Type conversion fails in the current build, see limits below |
+| `\df <NAME>` | Functions and aggregates filtered by name | One row per overload, with unstable order and content; do not quote as fixed output |
+| `\dconfig [PATTERN]` | Non-default configuration parameters | Returns 0 rows without arguments; name or pattern filters fail in the current build |
+| `\sf <NAME>` | Function definition | The current build prints no definition and outputs nothing |
+| `\sv <VIEW>` | View definition | Prints `CREATE OR REPLACE VIEW ... AS` followed by the definition text |
+
+- `\d public.events` shows column name, type, Collation, Nullable and Default; types are internal type names (`int8`, `varchar`, `float8`) and may differ from the SQL type names that `DESCRIBE` prints.
+- `\dn` goes through `pg_namespace` and lists only the current catalog's schemas (here the single `public` row of `analytics`); `\di` with no indexes prints a notice rather than an error and keeps exit code 0.
+- Meta-command output suits interactive viewing; for scripts, read column lists from `information_schema.columns` or `pg_catalog.pg_attribute` and indexes from `SHOW INDEXES`.
+- `\dt` lists tables of the current schema only; to see tables of a given schema write `\dt <schema>.*` (a missing schema prints `Did not find any relation named ...`). Name resolution and cross-schema usage are covered in [Connections and psql](/en/clients/connecting-and-psql/) and [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/).
+
+## Remaining object listing commands
+
+The `\d` family goes beyond `\dt`, `\dn` and `\d <table>`: views, extensions, access methods, types, domains, languages, privileges and sequences each have their own listing command. All of them read `pg_catalog` directly and print an aligned table with a header row and an `(N rows)` footer.
+
+Create a view first; the `\dv` and `\sv` examples below use it:
+
+```sql
+CREATE OR REPLACE VIEW public.login_events AS
+SELECT id, kind FROM public.events WHERE kind = 'login';
+```
+
+```text
+CREATE VIEW
+```
+
+`\dv` lists the views of the current schema; adding the `public.*` pattern narrows it to the example view `login_events`:
+
+```sql
+\dv public.*
+```
+
+```text
+          List of relations
+ Schema |     Name     | Type | Owner
+--------+--------------+------+-------
+ public | login_events | view | hyleon
+(1 row)
+```
+
+Without a pattern `\dv` also lists the 14 compatibility views under `main`; their names and row count change between versions, so they stay out of fixed output. Run `\dv` on your own `analytics` database to check the full list.
+
+`\dA` lists access methods and `\dx` lists loaded extensions with their versions:
+
+```sql
+\dA
+```
+
+```text
+List of access methods
+ Name  | Type
+-------+-------
+ art   | Index
+ lance | Table
+(2 rows)
+```
+
+```sql
+\dx
+```
+
+```text
+               List of installed extensions
+      Name      |      Version      | Schema | Description
+----------------+-------------------+--------+-------------
+ core_functions | v0.1.0-8593407a3b |
+ httpfs         | 77392a7207        |
+ icu            | v0.1.0-8593407a3b |
+ json           | v0.1.0-8593407a3b |
+ parquet        | v0.1.0-8593407a3b |
+ physical_ai    | 8593407a3b        |
+(6 rows)
+```
+
+- The `Version` column of `\dx` carries extension version strings that change with the instance build (`v0.1.0-<commit>` for built-in extensions, their own strings for `httpfs` and `physical_ai`); recapture on your instance rather than editing a version by hand.
+- When the `Schema` and `Description` columns of `\dx` are empty, keep them as measured; do not drop columns.
+
+`\dT`, `\dF`, `\dD` and `\dL` list data types, text search configurations, domains and procedural languages; on this build each prints only the header and `(0 rows)`:
+
+```sql
+\dT
+```
+
+```text
+     List of data types
+ Schema | Name | Description
+--------+------+-------------
+(0 rows)
+```
+
+```sql
+\dF
+```
+
+```text
+List of text search configurations
+ Schema | Name | Description
+--------+------+-------------
+(0 rows)
+```
+
+```sql
+\dD
+```
+
+```text
+                        List of domains
+ Schema | Name | Type | Collation | Nullable | Default | Check
+--------+------+------+-----------+----------+---------+-------
+(0 rows)
+```
+
+```sql
+\dL
+```
+
+```text
+          List of languages
+ Name | Owner | Trusted | Description
+------+-------+---------+-------------
+(0 rows)
+```
+
+- An empty list is not an error: all four exit with code 0 and the output only states that no entries of that kind are registered in the current catalog.
+- Types and functions have fuller entry points: [Data types](/en/sql-language/data-types/) and the [function index](/en/appendixes/function-index/); `\dT` and `\dF` cover only entries registered in system catalogs.
+
+`\ds` and `\dm` list sequences and materialized views; the example database has neither, so both commands print a notice:
+
+```sql
+\ds
+\dm
+```
+
+```text
+Did not find any relations.
+Did not find any relations.
+```
+
+Create a sequence and `\ds` lists it; drop it when done:
+
+```sql
+CREATE SEQUENCE public.event_seq;
+\ds
+DROP SEQUENCE public.event_seq;
+```
+
+```text
+CREATE SEQUENCE
+           List of relations
+ Schema |   Name    |   Type   | Owner
+--------+-----------+----------+-------
+ public | event_seq | sequence | hyleon
+(1 row)
+
+DROP SEQUENCE
+```
+
+- The notice goes to standard error while the script exit code stays 0; with no sequences or materialized views both commands print only the notice.
+- Columns and the current value of a sequence come from `pg_catalog.pg_sequences`; `\ds` lists names, type and owner only.
+
+`\dp` lists access privileges and `\z` is the same command under an alias; filtering by a table pattern keeps a single row:
+
+```sql
+\dp public.events
+```
+
+```text
+                             Access privileges
+ Schema |  Name  | Type  | Access privileges | Column privileges | Policies
+--------+--------+-------+-------------------+-------------------+----------
+ public | events | table |                   |                   |
+(1 row)
+```
+
+```sql
+\z public.events
+```
+
+```text
+                             Access privileges
+ Schema |  Name  | Type  | Access privileges | Column privileges | Policies
+--------+--------+-------+-------------------+-------------------+----------
+ public | events | table |                   |                   |
+(1 row)
+```
+
+- No grant rows exist on this build, so the `Access privileges`, `Column privileges` and `Policies` columns are empty; without a pattern `\dp` lists every compatibility view under `main` plus the objects in `public`.
+- See [Security](/en/administration/security/) for the permission model; `\dp` only displays the privilege columns recorded in the metadata store and never grants anything.
+
+`\dn+` adds the `Access privileges` and `Description` columns to `\dn`:
+
+```sql
+\dn+
+```
+
+```text
+                 List of schemas
+  Name  | Owner | Access privileges | Description
+--------+-------+-------------------+-------------
+ public | hyleon |                   |
+(1 row)
+```
+
+- Both `\dn` and `\dn+` go through `pg_namespace` and list only the current catalog's schemas, here the single `public` row of `analytics`; after switching catalogs they list that catalog's schemas.
+- Read schemas from `pg_catalog.pg_namespace` ordered by `nspname` for a stable result (it filters by `current_database()`; for a schema list across catalogs use `information_schema.schemata`).
+
+Without arguments `\dconfig` returns non-default configuration parameters; every session setting on the example instance has its default value, so it returns 0 rows:
+
+```sql
+\dconfig
+```
+
+```text
+List of non-default configuration parameters
+ Parameter | Value
+-----------+-------
+(0 rows)
+```
+
+- A name or pattern filter (such as `\dconfig timezone`) fails on the current build, see the limits section below; read one setting with `SHOW <name>` or query `pg_catalog.pg_settings`.
+
+## Definition inspection and query reshaping
+
+`\sv` prints a view definition and `\sf` prints a function definition. Use `\sv public.login_events` with the view created above:
+
+```sql
+\sv public.login_events
+```
+
+```text
+CREATE OR REPLACE VIEW public.login_events AS
+CREATE VIEW public.login_events AS SELECT id, kind FROM public.events WHERE (kind = 'login')
+```
+
+- The output has two lines: `CREATE OR REPLACE VIEW <name> AS` and `CREATE VIEW <name> AS <definition text>`; the definition is the server-normalised form with parentheses and aliases preserved.
+- `\sv` returns the same result for the same view on repeated runs; a missing view prints `ERROR:  (not available)` because the client's `pg_catalog.pg_views` lookup finds no definition row.
+- On the example instance `\sf` prints no definition for built-in functions (such as `\sf abs`) or custom functions; this build exposes no function definition text, so consult the [function index](/en/appendixes/function-index/) or [CREATE FUNCTION](/en/sql-language/functions-and-operators/udf/create-function/); for built-in functions `pg_catalog.pg_proc.prosrc` is an empty string too.
+
+`\crosstabview` pivots a query result using its first three columns as row label, column label and cell. It follows the query instead of forming its own statement:
+
+```sql
+SELECT kind, id, amount FROM public.events ORDER BY kind, id \crosstabview
+```
+
+```text
+  kind  |  1  |  3  |  2
+--------+-----+-----+-----
+ login  | 1.5 | 3.5 |
+ logout |     |     | 2.5
+(2 rows)
+```
+
+- The first column is the row label, the second the column label and the third the cell value; the `amount` values 1.5 and 3.5 land under columns `1` and `3` of row `login`, and 2.5 under column `2` of row `logout`.
+- Column headers follow the order column labels appear in the result (here the `id` values 1, 3, 2), not numeric or alphabetic order; to pin the column order sort the query first, or pivot in SQL with `CASE` after `\gset`.
+- Results with fewer than three columns print `\crosstabview: query must return at least three columns` and keep exit code 0.
+- `\crosstabview` only changes client layout and does not change the columns the server returns; for scripts pivot in SQL, see row-to-column queries in [Query patterns](/en/tutorial/query-patterns/).
+
+## Environment variables and interactive input
+
+`\setenv` writes a value into the current process environment and `\getenv` reads an environment variable back into a psql variable; neither passes through the server:
+
+```sql
+\setenv DEMO_MODE strict
+\getenv demo DEMO_MODE
+\echo demo=:demo
+```
+
+```text
+demo=strict
+```
+
+- `\getenv <varname> <envvar>` reads the environment variable into a psql variable; with a single argument the current client prints `\getenv: missing required argument`.
+- `\setenv` affects only the client process and its children (such as commands started by `\!`); it never enters the server session.
+- To pass run parameters from the environment, `\getenv` first and branch in `\if`; a missing environment variable yields an empty string.
+
+`\prompt` asks on the terminal and reads one line; when a script runs through `-f` or standard input it reads one line from standard input instead of the terminal. The script file `/tmp/hyleon-example/prompt-test.sql` holds two lines, `\prompt 'name? ' who` and `\echo got :who`; the pipe feeds `hello` to the script:
+
+```bash
+printf 'hello\n' | psql -X -P pager=off -h 127.0.0.1 -p <port> -U hyleon -d analytics \
+  -f /tmp/hyleon-example/prompt-test.sql
+```
+
+```text
+name? got hello
+```
+
+- The prompt text `name? ` goes to standard output without a newline; the value read lands in the variable named by `\prompt`, `who` here.
+- An interactive session reads from the terminal; pipes and scripts read one line from standard input, so later SQL must come from the remaining input or another file.
+- Non-interactive scripts are better off with `\getenv` or `-v name=value`, whose behaviour does not depend on leftover standard input.
+
+`\ef` and `\ev` launch an external editor on function and view definitions, and `\e` edits the query buffer; all three need an editor, and were measured with a no-op editor such as `EDITOR=true`:
+
+```sql
+\ev public.login_events
+```
+
+```text
+No changes
+```
+
+- When the configured editor returns no change the client prints `No changes`; the same holds for `\e` and `\ef`.
+- Automated scripts without a terminal should not call these three; change definitions directly with `CREATE OR REPLACE` statements.
+
+## Output format switches
+
+`\a`, `\H`, `\T`, `\C` and `\f` only change client layout; they do not alter what the server returns and do not touch transaction state.
+
+`\a` toggles between aligned and unaligned output; unaligned mode joins data rows with the field separator only:
+
+```sql
+\a
+SELECT kind, amount FROM public.events ORDER BY id;
+\a
+```
+
+```text
+Output format is unaligned.
+kind|amount
+login|1.5
+logout|2.5
+login|3.5
+(3 rows)
+Output format is aligned.
+```
+
+`\f` changes the field separator, which only unaligned mode uses; reset it after the example:
+
+```sql
+\a
+\f ';'
+SELECT 1 AS a, 2 AS b;
+\f ';'
+\a
+```
+
+```text
+Output format is unaligned.
+Field separator is ";".
+a;b
+1;2
+(1 row)
+Field separator is ";".
+Output format is aligned.
+```
+
+- Both commands print a notice line first (`Output format is unaligned.`, `Field separator is ";".`) ahead of the result; the notice belongs to the output block.
+- In aligned mode the client computes column widths from the content; do not hand-edit them, and the separator only matters for unaligned and `-A` output.
+- `\f '|'` equals the default separator after `\a`; scripts are steadier with `-A -F <sep>` on the command line.
+
+`\C` adds a title to the next table, `\T` adds table attributes to aligned output and `\H` switches to HTML output; all are client layout, so turn them off right after use:
+
+```sql
+\C 'Event rows'
+SELECT 1 AS a;
+\C
+\H
+SELECT 1 AS a;
+\H
+```
+
+```text
+Title is "Event rows".
+Event rows
+ a
+---
+ 1
+(1 row)
+
+Title is unset.
+Output format is html.
+<table border="1">
+  <tr>
+    <th align="center">a</th>
+  </tr>
+  <tr valign="top">
+    <td align="right">1</td>
+  </tr>
+</table>
+<p>(1 row)<br />
+</p>
+Output format is aligned.
+```
+
+- `\C` sets a title for the following table only; `\C` without arguments prints `Title is unset.` and clears the title.
+- `\H` switches to HTML output, turning each result into a `<table ...>` fragment with `<p>(N rows)<br /></p>` as the row footer; run `\H` again to switch back to aligned mode.
+- `\T 'Event rows'` sets table attributes (printing `Table attributes are "Event rows".`) which appear in HTML output as `<table border="1" Event rows>`; `\T` without arguments clears them.
+
+## Restricted mode and large objects
+
+`\restrict <key>` enters restricted mode: from then on only `\unrestrict <key>` is allowed and all other meta-commands and `\!` are refused; a wrong key makes `\unrestrict` fail and stays in restricted mode:
+
+```sql
+\restrict mykey
+\! echo shell-command
+\unrestrict mykey
+SELECT 1 AS a;
+```
+
+```text
+backslash commands are restricted; only \unrestrict is allowed
+ a
+---
+ 1
+(1 row)
+```
+
+- `\restrict` restricts meta-commands and `\!` only; SQL statements keep running, and the `SELECT 1 AS a` above runs after `\unrestrict`.
+- With a wrong key `\unrestrict` prints `\unrestrict: wrong key` and stays restricted; in restricted mode only `\unrestrict` is available, not even `\q`.
+- Restricted mode is client state, independent of transactions and session settings; scripts should use a consistent key or let the client lift the restriction when input ends.
+
+The large-object commands (`\lo_list`, `\lo_import`, `\lo_export`, `\lo_unlink`) do not open on this build: they read `pg_catalog.pg_largeobject_metadata`, a table Hyleon does not have. `\lo_list` measured:
+
+```text
+ERROR:  Catalog Error: Table with name pg_largeobject_metadata does not exist!
+```
+
+- That error comes from the system catalog query the client sends; `psql` exits 1 under `-c` and 0 for scripts; it carries no SQLSTATE and the manual does not list it in [Error codes](/en/appendixes/errors/).
+- Keep large files and dataset payloads out of the database internals: use files, object storage or datasets, as described in [COPY and bulk load](/en/clients/copy-bulk-load/) and [Object storage](/en/sql-language/guides/object-storage/).
+
+## Meta-commands inside transactions
+
+Transactions belong to the SQL statements `BEGIN`, `COMMIT` and `ROLLBACK`; meta-commands stay outside them and print no transaction tags. Running `\dt` inside a transaction reads system catalogs and leaves transaction state alone:
+
+```sql
+BEGIN;
+\dt
+ROLLBACK;
+```
+
+```text
+BEGIN
+        List of relations
+ Schema |  Name  | Type  | Owner
+--------+--------+-------+-------
+ public | events | table | hyleon
+(1 row)
+
+ROLLBACK
+```
+
+- A failing meta-command does not put the transaction into the failed state; only SQL errors do.
+- Inside a failed transaction `\dt` and friends still read catalogs; run `ROLLBACK` first to continue (see [transactions](/en/sql-language/guides/transactions/)).
+- `\c` switches connections and ends transaction state; commit or roll back before switching databases inside a transaction.
+
+## Limits and measured boundaries
+
+| Behaviour | Measured result | Workaround |
+| --- | --- | --- |
+| `\d <table>` on a table with an index | Prints the column list and then an `Indexes:` section with each index name, access method and column (for example `"events_idx" BTREE (id)`) | Read index details from `SHOW INDEXES` or `pg_indexes` |
+| `\d <missing object>` | Prints `Did not find any relation named "<name>".`; script exit code 0, `-c` exit code 1 | Check object state in `pg_catalog.pg_relations` |
+| `\di` with no indexes | Prints `Did not find any relations.`, exit code 0 | An empty result is not an error |
+| Unknown command | Prints `invalid command \name`; script exit code 0, `-c` exit code 1 | Check `\?` |
+| `\csv` | Prints `invalid command \csv`; `--csv` is a command-line option | Use `\pset format csv` or `psql --csv` |
+| `\watch` with an empty buffer | Prints `\watch cannot be used with an empty query` | Type a query before `\watch` |
+| `\dconfig <NAME>` name or pattern filter | The current build reports `Binder Error: Referenced column "pg_catalog" not found in FROM clause!` | Use `SHOW ALL` or query `pg_catalog.pg_settings` |
+| `\da [PATTERN]` listing aggregate functions | The current build reports `Conversion Error: Could not convert string 'BIGINT' to INT32 when casting from source column prorettype` | Query `pg_catalog.pg_proc` filtered by `prokind = 'a'`, or use the function index |
+| `\lo_list`, `\lo_import`, `\lo_export`, `\lo_unlink` | Reports `Catalog Error: Table with name pg_largeobject_metadata does not exist!` | This build has no large objects; keep files and datasets in COPY, object storage or datasets |
+| `\df <NAME>` filtered by name | The same function returns repeated overload rows whose order and content vary between runs | Use `pg_catalog.pg_proc` or the function index; never quote `\df <NAME>` as fixed output |
+| `\sf <NAME>` | Prints no definition and no output, exit code 0 | Built-in `pg_catalog.pg_proc.prosrc` is empty too; use the [function index](/en/appendixes/function-index/) or function pages |
+| `\sv <VIEW>` on a missing view | Prints `ERROR:  (not available)`; `-c` exits 1, scripts and standard input exit 0 | Check the view exists in `pg_catalog.pg_views` first |
+| `:name` inside `-c` | Not substituted; the server reports a syntax error | Use `-f` or standard input |
+| A non-`\watch` meta-command after SQL on the same line | Text before the backslash is parsed as SQL and may fail to parse | Put the meta-command on its own line |
+
+On a table with an index, `\d public.events` appends an `Indexes:` section after the column list, showing each index name, access method and column; it prints normally under `-c`, scripts and standard input, with exit code 0:
+
+```sql
+\dt
+\d public.events
+```
+
+```text
+        List of relations
+ Schema |  Name  | Type  | Owner
+--------+--------+-------+-------
+ public | events | table | hyleon
+(1 row)
+
+               Table "public.events"
+ Column |  Type   | Collation | Nullable | Default
+--------+---------+-----------+----------+---------
+ id     | int8    |           |          |
+ kind   | varchar |           |          |
+ amount | float8  |           |          |
+Indexes:
+    "events_idx" BTREE (id)
+```
+
+- The `Indexes:` section lists only the index name, access method (here `BTREE`) and indexed column; read index type, row count, size and coverage with `SHOW INDEXES` or `pg_indexes`. The `\d` output follows the object shape, so do not parse it by row number.
+- Commands new in recent client versions, such as `\restrict` and `\unrestrict`, follow the local `psql --version` and `\?`; this manual does not promise behaviour for commands that were not measured.
+- Binary `COPY` and `\copy` local-path semantics are in [COPY and bulk load](/en/clients/copy-bulk-load/); output mode switching is in [psql output shapes and capture](/en/sql-language/psql-output-patterns/).
+
+## Troubleshooting
+
+| Problem | Action |
+| --- | --- |
+| A meta-command reports a SQL syntax error | It sits on the same line or request as SQL; put it on its own line and end SQL with a semicolon |
+| `invalid command` | The command is misspelled or absent from this client; check `\?` |
+| `\d` shows no `Indexes:` section for a table with an index | Confirm the index is on a table in the current catalog and the connection uses that catalog; read index details from `SHOW INDEXES` or `pg_indexes` |
+| `\dt` does not show a table | Confirm the current catalog and schema; use `\dt <schema>.*` for a specific schema; check dropped objects in `pg_relations` |
+| `\c` to a missing database | Read the available databases list in the error and check the name |
+| A variable is not substituted | `-c` does not substitute; use `-f` or standard input, or `\set` then reference it in input |
+| NULL is invisible in expanded mode | Run `\pset null 'NULL'` first |
+| `\echo` does not appear in the output file | `\o` redirects query results only; use `\qecho` for the same stream |
+| `\gset` assigns nothing | Empty or multi-row results print a notice; aggregate or `LIMIT 1` to one row first |
+
+## Related
+
+- [psql client guide](/en/clients/psql/)
+- [Connections and psql](/en/clients/connecting-and-psql/)
+- [psql output shapes and capture](/en/sql-language/psql-output-patterns/)
+- [Output format](/en/appendixes/output-format/)
+- [COPY and bulk load](/en/clients/copy-bulk-load/)
+- [System catalogs](/en/internals/system-catalogs/)
+- [Error codes](/en/appendixes/errors/)

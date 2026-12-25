@@ -1,0 +1,628 @@
+---
+title: 排序、空值位置与分页完整指南
+description: "ORDER BY 的排序键、方向与空值位置，按类型排序的规则，结果稳定性与兜底排序键，LIMIT/OFFSET/FETCH FIRST 截断，键值分页，每组取前 N 行（QUALIFY、DISTINCT ON），排序的计划形态以及错误分支与 SQLSTATE 的实测行为。"
+sidebar:
+  order: 56
+---
+
+## 本页范围
+
+本页把“结果怎么排序、怎么截断、怎么分页”讲全：`ORDER BY` 的排序键写法与方向、空值在排序里的位置、按类型排序时的规则、并列值的稳定性与兜底排序键、`LIMIT`/`OFFSET`/`FETCH FIRST` 三种截断写法、基于上一页键值的分页、每组取前 N 行的两种手法，以及这些写法在 `EXPLAIN` 里对应的计划形态。每节先给可执行的 SQL，再给 `psql -X -P pager=off` 捕获并去掉行尾空格的实测输出，最后是要点、错误分支与限制。
+
+- 执行顺序与逻辑阶段：[SQL 是怎么执行的](/sql-language/how-sql-executes/)。
+- 谓词下推、索引选择与排序代价：[查询调优](/sql-language/query-tuning/)。
+- 空值的三值逻辑与排序里的 NULL：[空值完整指南](/sql-language/guides/null-semantics/)。
+- 聚合、窗口与帧语义：[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)。
+- 透视、递归与星号列修饰等进阶构造：[进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)。
+- `SELECT` 的完整语法与参数：[SELECT](/sql-language/dml/select/)。
+- 错误码全表：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，用 `public.events` 一张表串起多数小节；示例先删掉同名旧库再重建，整页可以重跑。输出由 `psql -X -P pager=off` 捕获，错误示例先执行 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。
+
+## 准备示例数据
+
+整页共用 `public.events` 表：`id`、`label`、`score`、`created` 四列，五行数据里 `label` 有一个空值、`score` 有两个空值，`label` 有重复（三行 `login`）。先删掉同名旧对象再重建并写入，然后切到 `analytics`：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, score DOUBLE, created DATE);
+INSERT INTO public.events VALUES
+  (1, 'login',  0.9,  DATE '2026-01-03'),
+  (2, 'logout', NULL, DATE '2026-01-02'),
+  (3, 'login',  0.7,  DATE '2026-01-05'),
+  (4, NULL,     0.5,  DATE '2026-01-01'),
+  (5, 'login',  NULL, DATE '2026-01-04');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `CREATE DATABASE` 与 `PURGE DATABASE` 返回单行 `ok` 结果集（不是占位符，照录）；`USE` 打印 `SET`；`CREATE TABLE` 与 `INSERT 0 5` 是命令标签，`Count` 表是 `INSERT ... VALUES` 的写入行数摘要。
+- 后面的块都在同一个会话里执行，已经切进 `analytics`；单独复制某一块时会话若停在默认库，先加一句 `USE analytics;`。
+
+## 排序键的写法
+
+`ORDER BY` 接受列名、表达式、输出列别名与输出列序号，多个键用逗号分隔，按从左到右的优先级依次比较。下面按标签、分数从高到低、`id` 三个键排序，`label` 升序、`score` 降序，空值在 `label` 上放最前、在 `score` 上放最后：
+
+```sql
+SELECT id, label, score FROM public.events
+ORDER BY label NULLS FIRST, score DESC NULLS LAST, id;
+```
+
+```text
+ id | label  | score
+----+--------+-------
+  4 |        |   0.5
+  1 | login  |   0.9
+  3 | login  |   0.7
+  5 | login  |
+  2 | logout |
+(5 rows)
+```
+
+按表达式、序号与别名排序都可用。`ORDER BY round(score, 1)` 按取整后的值排序；`ORDER BY 2 DESC NULLS LAST, 1` 按“第 2 个输出列（`score`）降序、第 1 个输出列（`id`）升序”排序；`ORDER BY neg` 引用的是输出列别名 `-score`：
+
+```sql
+SELECT id, score FROM public.events ORDER BY round(score, 1) NULLS LAST, id;
+SELECT id, score FROM public.events ORDER BY 2 DESC NULLS LAST, 1;
+SELECT id, -score AS neg FROM public.events ORDER BY neg NULLS LAST, id;
+```
+
+```text
+ id | score
+----+-------
+  4 |   0.5
+  3 |   0.7
+  1 |   0.9
+  2 |
+  5 |
+(5 rows)
+
+ id | score
+----+-------
+  1 |   0.9
+  3 |   0.7
+  4 |   0.5
+  2 |
+  5 |
+(5 rows)
+
+ id | neg
+----+------
+  1 | -0.9
+  3 | -0.7
+  4 | -0.5
+  2 |
+  5 |
+(5 rows)
+```
+
+- 序号按**输出列**从 1 开始计数，只认 `SELECT` 列表里有的列；序号越界或小于 1 返回 `42804`（见“错误分支”）。
+- 表达式按输出列别名引用时，同名的真实列优先；有疑问就 `ORDER BY` 表达式本体，不靠别名猜。
+- `ORDER BY ALL` 按输出列从左到右把所有列都作为排序键，写出来等价于把 `SELECT` 列表的每一列依次列出：
+
+```sql
+SELECT label, score FROM public.events ORDER BY ALL;
+```
+
+```text
+ label  | score
+--------+-------
+ login  |   0.7
+ login  |   0.9
+ login  |
+ logout |
+        |   0.5
+(5 rows)
+```
+
+- `ORDER BY ALL` 之后不能再追加其他排序项；它只是省事的写法，排序键仍然是输出列本身。
+
+## 方向与空值的位置
+
+每个排序键后可写 `ASC` 或 `DESC`（省略是 `ASC`），再可写 `NULLS FIRST` 或 `NULLS LAST` 决定空值排在开头还是结尾。实测默认的 `default_null_order` 是 `NULLS_LAST`，而且**对 ASC 与 DESC 都生效**：省略 `NULLS` 时两个方向都把 NULL 排到最后：
+
+```sql
+SHOW default_null_order;
+SELECT id, label FROM public.events ORDER BY label DESC, id;
+```
+
+```text
+ default_null_order
+--------------------
+ NULLS_LAST
+(1 row)
+
+ id | label
+----+--------
+  2 | logout
+  1 | login
+  3 | login
+  5 | login
+  4 |
+(5 rows)
+```
+
+显式写 `NULLS FIRST` / `NULLS LAST` 就能覆盖默认位置，与方向无关：升序 `NULLS FIRST` 把空值放最前：
+
+```sql
+SELECT id, label FROM public.events ORDER BY label NULLS FIRST, id;
+```
+
+```text
+ id | label
+----+--------
+  4 |
+  1 | login
+  3 | login
+  5 | login
+  2 | logout
+(5 rows)
+```
+
+`default_null_order` 是会话/全局设置，`SET` 后新排序立即按新默认值走，`RESET` 回到默认；下面对 `DESC` 排序验证这一点：
+
+```sql
+SET default_null_order = 'NULLS_FIRST';
+SELECT id, label FROM public.events ORDER BY label DESC, id;
+RESET default_null_order;
+SELECT id, label FROM public.events ORDER BY label DESC, id;
+```
+
+```text
+SET
+ id | label
+----+--------
+  4 |
+  2 | logout
+  1 | login
+  3 | login
+  5 | login
+(5 rows)
+
+RESET
+ id | label
+----+--------
+  2 | logout
+  1 | login
+  3 | login
+  5 | login
+  4 |
+(5 rows)
+```
+
+- 默认行为与 PostgreSQL 不同（PostgreSQL 的 `DESC` 默认 `NULLS FIRST`）：在 Hyleon 上不要套用别的系统的默认，分页或取前 N 行时尤其要把 `NULLS` 写全，或显式用兜底键把空值锁死。
+- `SET default_null_order` 只改变省略 `NULLS` 时的位置；对已经显式写了 `NULLS FIRST` / `NULLS LAST` 的排序项没有影响。
+- 全局设置随会话保持，`RESET default_null_order` 恢复默认；核对设置作用域见 [SQL 设置完整指南](/sql-language/guides/sql-settings/)。
+
+## 按类型排序的规则
+
+不同类型有各自的排序规则，写排序键前先想清楚列属于哪类：
+
+| 类型 | 升序规则 | 说明 |
+| --- | --- | --- |
+| 整数、小数、浮点 | 数值大小；NULL 按 `NULLS` 位置 | 浮点有舍入误差，比较结果以实际值为准 |
+| 文本 | 字节序：大写在小写前，`A` < `B` < `a` < `b` | 列上的 `COLLATE` 被接受但忽略，仍是字节序；需要不区分大小写用 `ORDER BY lower(col)` |
+| 日期时间 | 时间先后 | `DATE`、`TIMESTAMP` 都按时间点比较 |
+| 布尔 | `false` < `true`，NULL 按 `NULLS` 位置 | 排序输出见下面实测 |
+| 枚举 | 按 `ENUM` 声明时的取值顺序，不是字母序 | `CREATE TYPE ... AS ENUM ('sad', 'ok', 'happy')` 下 `sad` < `ok` < `happy` |
+| 定长向量 | 逐分量字典序 | 一般不用来比较“大小”，近邻检索用 `ORDER BY _distance` |
+| 列表 | 逐元素、先比短 | 例如 `[0.5, 0.1]` < `[1, 1]` < `[1, 2]` |
+
+枚举按声明顺序排成 `sad`、`ok`、`happy`，不是字母序：
+
+```sql
+CREATE TYPE public.mood AS ENUM ('sad', 'ok', 'happy');
+SELECT unnest(['happy'::public.mood, 'sad'::public.mood, 'ok'::public.mood]) AS m ORDER BY m;
+```
+
+```text
+CREATE TYPE
+   m
+-------
+ sad
+ ok
+ happy
+(3 rows)
+```
+
+布尔列升序把 `false` 排在前、`true` 在后、NULL 在最后；向量与列表是逐分量的字典序：
+
+```sql
+SELECT unnest([true, false, NULL]) AS b ORDER BY b;
+SELECT v FROM (VALUES ([1.0, 2.0]::FLOAT[2]), ([0.5, 0.1]::FLOAT[2]), ([1.0, 1.0]::FLOAT[2])) AS t(v) ORDER BY v;
+```
+
+```text
+ b
+---
+ f
+ t
+
+(3 rows)
+
+     v
+-----------
+ {0.5,0.1}
+ {1,1}
+ {1,2}
+(3 rows)
+```
+
+`DATE` 按时间先后，降序加上 `id` 兜底就得到确定的截止顺序：
+
+```sql
+SELECT id, created FROM public.events ORDER BY created DESC, id;
+```
+
+```text
+ id |  created
+----+------------
+  3 | 2026-01-05
+  5 | 2026-01-04
+  1 | 2026-01-03
+  2 | 2026-01-02
+  4 | 2026-01-01
+(5 rows)
+```
+
+- 文本排序是字节序、区分大小写；列上写 `COLLATE` 会被接受但被忽略，排序仍是字节序（实测见[列定义完整指南](/sql-language/guides/column-definitions/)）。
+- 枚举列的顺序取决于 `CREATE TYPE` 时的声明顺序，改枚举值或调整声明顺序都会改变排序结果，核对见[用户自定义类型完整指南](/sql-language/guides/user-defined-types/)。
+
+## 结果稳定性与兜底排序键
+
+SQL 的排序只保证“按写出的排序键有序”，**并列的行之间没有先后保证**；同一查询多次执行、不同执行计划下并列行的顺序都可能不同。下面对 `label` 排序时三行 `login` 只靠主排序键分不出先后，必须再加一个唯一的兜底键（这里是 `id`）才能得到确定顺序：
+
+```sql
+SELECT id, label FROM public.events ORDER BY label, id;
+```
+
+```text
+ id | label
+----+--------
+  1 | login
+  3 | login
+  5 | login
+  2 | logout
+  4 |
+(5 rows)
+```
+
+- 只要结果需要跨次执行稳定（分页、快照比对、测试断言），排序键的最后一项就应是唯一键（主键或 `id`），或至少是一组能区分所有并列行的列。
+- `ORDER BY` 不带唯一兜底键时，本次恰好得到的顺序不能当作契约；同一份数据上两次结果相同只是巧合，不要把并列行的顺序写成期望值。
+- 没有 `ORDER BY` 的 `LIMIT` 结果更不稳定：不排序时哪几行被截到取决于扫描与执行顺序，写分页与取前 N 行必须带确定的 `ORDER BY`。
+
+## 截断：LIMIT、OFFSET 与 FETCH
+
+截断有 `LIMIT n [OFFSET m]` 与 `FETCH FIRST n ROWS ONLY [OFFSET m ROWS]` 两种写法；`FETCH FIRST n ROWS ONLY` 等价于 `LIMIT n`。`LIMIT 2 OFFSET 0/2/4` 把五行按 `id` 分三页取全：
+
+```sql
+SELECT id, label FROM public.events ORDER BY id LIMIT 2 OFFSET 0;
+SELECT id, label FROM public.events ORDER BY id LIMIT 2 OFFSET 2;
+SELECT id, label FROM public.events ORDER BY id LIMIT 2 OFFSET 4;
+```
+
+```text
+ id | label
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+ id | label
+----+-------
+  3 | login
+  4 |
+(2 rows)
+
+ id | label
+----+-------
+  5 | login
+(1 row)
+```
+
+`FETCH FIRST 2 ROWS ONLY` 与 `LIMIT 2` 等价；`OFFSET 2 ROWS FETCH NEXT 2 ROWS ONLY` 从第 3 行起取 2 行：
+
+```sql
+SELECT id, label FROM public.events ORDER BY id FETCH FIRST 2 ROWS ONLY;
+SELECT id FROM public.events ORDER BY id OFFSET 2 ROWS FETCH NEXT 2 ROWS ONLY;
+```
+
+```text
+ id | label
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+ id
+----
+  3
+  4
+(2 rows)
+```
+
+- `OFFSET` 不带 `LIMIT` 时是“跳过前 m 行、其余全要”；单独写 `OFFSET` 合法。
+- `LIMIT` 与 `OFFSET` 写在**整条查询的最后**；子查询里也可以各自截断，外层再排序：
+
+```sql
+SELECT * FROM (SELECT id, label FROM public.events ORDER BY id DESC LIMIT 2) t ORDER BY id;
+```
+
+```text
+ id | label
+----+-------
+  4 |
+  5 | login
+(2 rows)
+```
+
+- 截断在 `ORDER BY` 之后、`DISTINCT` 与聚合之后生效；`LIMIT` 与 `OFFSET` 必须是非负整数，写负数或非整数值返回 `42804` 与 `22P02`（见“错误分支”）。
+- `OFFSET` 越大扫描并丢弃的行越多，代价随偏移线性增长，大数据量翻页改用下一节的键值分页。
+
+## 键值分页
+
+键值分页用上一页最后一行的排序键做条件，不靠 `OFFSET` 跳过：`WHERE id > <上一页最后一行 id>` 加上 `ORDER BY id LIMIT n`。用上例的第一页（`id = 2` 结尾）接着取下一页：
+
+```sql
+SELECT id, label FROM public.events WHERE id > 2 ORDER BY id LIMIT 2;
+SELECT id, label FROM public.events WHERE id > 4 ORDER BY id LIMIT 2;
+```
+
+```text
+ id | label
+----+-------
+  3 | login
+  4 |
+(2 rows)
+
+ id | label
+----+-------
+  5 | login
+(1 row)
+```
+
+- 键值分页要求排序键唯一（或补上兜底键组成唯一键）；有并列值时用 `(排序键, 兜底键)` 的元组比较，否则会漏行或重复。
+- 每页只扫描满足条件的行，代价不随页码增长；`OFFSET` 分页每页都要扫描并丢弃前面所有行。
+- 给排序键建索引后，键值分页与 `ORDER BY ... LIMIT` 可以走索引顺序读取，见[查询调优](/sql-language/query-tuning/)里的索引选择与分页实测。
+
+## 每组取前 N 行
+
+每组取前 N 行有两个常用手法：窗口函数 `row_number()` 配合 `QUALIFY`（或子查询），以及 `DISTINCT ON` 取每组的第一行。下面按 `label` 分组、组内按 `score` 降序取前 2 行，空值放最后：
+
+```sql
+SELECT label, id, score FROM public.events
+QUALIFY row_number() OVER (PARTITION BY label ORDER BY score DESC NULLS LAST, id) <= 2
+ORDER BY label NULLS FIRST, score DESC NULLS LAST, id;
+```
+
+```text
+ label  | id | score
+--------+----+-------
+        |  4 |   0.5
+ login  |  1 |   0.9
+ login  |  3 |   0.7
+ logout |  2 |
+(4 rows)
+```
+
+只想取每组的第一行时，`DISTINCT ON (label)` 配合与 `ORDER BY` 一致的排序键更简洁；`DISTINCT ON` 按 `ORDER BY` 的顺序每组只保留第一行：
+
+```sql
+SELECT DISTINCT ON (label) label, id, score FROM public.events
+ORDER BY label NULLS FIRST, score DESC NULLS LAST, id;
+```
+
+```text
+ label  | id | score
+--------+----+-------
+        |  4 |   0.5
+ login  |  1 |   0.9
+ logout |  2 |
+(3 rows)
+```
+
+- `DISTINCT ON (分组键)` 的 `ORDER BY` 必须以分组键开头，否则“每组第一行”取决于不确定的顺序。
+- 组内汇聚的顺序也能显式指定：`list(列 ORDER BY ...)` 与 `first(列 ORDER BY ...)` 在聚合内部各自排序，与外层 `ORDER BY` 互不影响：
+
+```sql
+SELECT label, list(id ORDER BY id DESC) AS ids FROM public.events GROUP BY label ORDER BY label NULLS FIRST;
+```
+
+```text
+ label  |   ids
+--------+---------
+        | {4}
+ login  | {5,3,1}
+ logout | {2}
+(3 rows)
+```
+
+- 聚合后按聚合结果排序时，排序键写聚合别名或聚合表达式都可以：`SELECT label, count(*) AS n ... GROUP BY label ORDER BY n DESC, label NULLS FIRST`：
+
+```sql
+SELECT label, count(*) AS n FROM public.events GROUP BY label ORDER BY n DESC, label NULLS FIRST;
+```
+
+```text
+ label  | n
+--------+---
+ login  | 3
+        | 1
+ logout | 1
+(3 rows)
+```
+
+## 排序的计划形态
+
+排序在计划里表现为 `OrderBy` 节点；`ORDER BY` 带 `LIMIT` 时合成 `TopN` 节点，只保留前 N 行。`ORDER BY` 与 `GROUP BY` 一致时，排序可以下推到扫描节点，计划里不再出现单独的排序节点：
+
+```sql
+EXPLAIN SELECT id FROM public.events ORDER BY score NULLS LAST;
+EXPLAIN SELECT id FROM public.events ORDER BY score DESC NULLS LAST LIMIT 2;
+```
+
+```text
+  explain_key  |                  explain_value
+---------------+-------------------------------------------------
+ physical_plan | OrderBy_2, Order By=#1 ASC, rows=5             +
+               | └── LanceTableScan_1, path=events.lance, rows=5+
+               |
+(1 row)
+
+  explain_key  |                                         explain_value
+---------------+-----------------------------------------------------------------------------------------------
+ physical_plan | Projection_3, rows=2                                                                         +
+               | └── TopN_2, Top=2, Order By=#1 DESC, rows=2                                                  +
+               |     └── LanceTableScan_1, path=events.lance, Filters=optional: Dynamic Filter (score), rows=5+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN SELECT label, count(*) FROM public.events GROUP BY label ORDER BY label NULLS FIRST;
+```
+
+```text
+  explain_key  |             explain_value
+---------------+----------------------------------------
+ physical_plan | LanceExec_1, path=events.lance, rows=3+
+               |
+(1 row)
+```
+
+- `OrderBy_2` 表示全量排序后输出；`TopN_2, Top=2, Order By=#1 DESC` 表示只保留前 2 行的堆排序，`Filters` 里可以看到动态过滤利用了排序键。
+- `LanceExec_1` 没有独立排序节点，说明 `GROUP BY label ORDER BY label` 的排序与分组一起下推到扫描。
+- 计划里的 `Order By=#1` 指第 1 个排序键，方向与 `NULLS` 的写法和 SQL 一致；读计划的完整方法见[执行与下推](/internals/execution-and-pushdown/)。
+
+## 排序与内存
+
+- 排序需要把参与排序的行放进内存；排序键越多、参与行越多，占用越大。内存上限由 `max_memory`（别名 `memory_limit`）设置，超大排序可能溢出到临时目录并变慢，调优见[临时目录与内存上限完整指南](/sql-language/guides/temp-directory-and-memory/)。
+- `ORDER BY ... LIMIT n` 走 `TopN`，只维护 n 行的堆，比全量排序省内存；大表取前几行优先这种写法。
+- 先过滤再排序：把 `WHERE` 过滤写在前，减少参与排序的行数；下推细节见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)。
+
+## 错误分支
+
+排序与分页的常见错误按其 SQLSTATE 区分：未知排序列返回 `42703`，越界序号、负数 `LIMIT`、无窗口的 `QUALIFY` 返回 `42804`，`LIMIT` 写非整数返回 `22P02`，`ORDER BY` 写在集合运算中间或 `FETCH ... WITH TIES` 返回 `42601`。
+
+未知的排序键列：
+
+```sql
+-- ERROR: 42703
+SELECT id FROM public.events ORDER BY missing;
+```
+
+```text
+ERROR:  42703
+```
+
+越界序号、负数 `LIMIT` 与非整数 `LIMIT`：
+
+```sql
+-- ERROR: 42804
+SELECT id FROM public.events ORDER BY 99;
+-- ERROR: 42804
+SELECT id FROM public.events LIMIT -1;
+-- ERROR: 22P02
+SELECT id FROM public.events LIMIT 'abc';
+```
+
+```text
+ERROR:  42804
+ERROR:  42804
+ERROR:  22P02
+```
+
+`ORDER BY` 写在集合运算一侧、`QUALIFY` 没有窗口函数、`FETCH ... WITH TIES` 的写法：
+
+```sql
+-- ERROR: 42601
+SELECT id FROM public.events ORDER BY id UNION SELECT id FROM public.events;
+-- ERROR: 42804
+SELECT id FROM public.events QUALIFY true;
+-- ERROR: 42601
+SELECT id FROM public.events ORDER BY score FETCH FIRST 1 ROWS WITH TIES;
+```
+
+```text
+ERROR:  42601
+ERROR:  42804
+ERROR:  42601
+```
+
+| 场景 | 实测 SQLSTATE | 处理 |
+| --- | --- | --- |
+| `ORDER BY` 未知列名 | `42703` | 核对列名与别名，区分输出列别名与真实列 |
+| `ORDER BY` 序号越界或小于 1 | `42804` | 序号只能在 `1..输出列数` 之间 |
+| `LIMIT` 为负数 | `42804` | 只写非负整数 |
+| `LIMIT` 写字符串或非整数 | `22P02` | 用整数字面量或可转整数的表达式 |
+| `QUALIFY` 里没有窗口函数 | `42804` | `QUALIFY` 只接受窗口表达式条件 |
+| `ORDER BY` 写在集合运算一侧 | `42601` | `ORDER BY` 只写在集合运算的最后一条查询上 |
+| `FETCH FIRST ... WITH TIES` | `42601` | 使用 `LIMIT` / `FETCH FIRST n ROWS ONLY`，并列值自查 |
+
+- 错误示例只保留 SQLSTATE；消息文本可能随版本变化，脚本按 SQLSTATE 分支。
+- `ORDER BY` 写在集合运算前面（`... ORDER BY id UNION ...`）是语法错误 `42601`；`ORDER BY` 只属于整条集合运算的结果。
+
+## 排序核对清单
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 排序列存在 | 列名、别名、序号都指向输出列；越界序号不会悄悄变成别的列 |
+| 方向与空值 | `ASC`/`DESC` 与 `NULLS FIRST`/`NULLS LAST` 都写全，或确认依赖 `default_null_order` 的默认 |
+| 兜底排序键 | 有并列值时补唯一键（如 `id`），让结果跨次执行稳定 |
+| 截断写法 | `LIMIT`/`OFFSET`/`FETCH FIRST` 写在最后，或子查询内单独截断 |
+| 分页键 | 键值分页的键唯一；并列键用元组比较 |
+| 每组取前 N | `DISTINCT ON` 的 `ORDER BY` 以分组键开头；`row_number()` 有确定的顺序与并列处理 |
+| 计划核对 | 预期全量排序或 `TopN`；`ORDER BY` 与 `GROUP BY` 一致时确认是否下推 |
+| 内存与代价 | 大表取前几行用 `ORDER BY ... LIMIT`；先过滤再排序 |
+| 错误分支 | 未知列、越界序号、负数或非整数 `LIMIT` 按 SQLSTATE 分支 |
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| `ORDER BY label` 为什么有时结果顺序变了 | 并列行没有先后保证；加唯一兜底键（如 `id`）写出确定顺序 |
+| 省略 `NULLS` 时 NULL 在哪 | 实测 `default_null_order` 是 `NULLS_LAST`，`ASC` 与 `DESC` 都把 NULL 放最后 |
+| 可以像别的系统那样靠 `DESC` 把 NULL 放最前吗 | 不能；显式写 `NULLS FIRST` 或调整 `default_null_order` |
+| 文本排序不区分大小写怎么写 | `ORDER BY lower(col), col`；列上的 `COLLATE` 被忽略，仍是字节序 |
+| 枚举列排序按字母吗 | 不；按 `CREATE TYPE ... AS ENUM` 的声明顺序 |
+| 大表翻页用 `OFFSET` 还是键值 | 小偏移可用 `OFFSET`；大偏移或逐页翻用键值分页，代价不随页码增长 |
+| 每组取第一行用 `DISTINCT ON` 还是窗口 | 取一行用 `DISTINCT ON (分组键)` 并让 `ORDER BY` 以它开头；取前 N 行用 `row_number()` 配合 `QUALIFY` |
+| `LIMIT` 与 `ORDER BY` 谁先执行 | 逻辑上先生成并排序全部候选行，再截断；物理上 `TopN` 只维护前 N 行 |
+| `ORDER BY 1` 与 `ORDER BY id` 的区别 | `ORDER BY 1` 按第 1 个输出列（可能不是 `id`）排序；序号按输出列表计数 |
+
+## 相关
+
+- [SQL 是怎么执行的](/sql-language/how-sql-executes/)：逻辑顺序、排序与分页、窗口。
+- [查询调优](/sql-language/query-tuning/)：索引选择、排序代价与分页改写。
+- [空值完整指南](/sql-language/guides/null-semantics/)：三值逻辑、NULL 在排序与窗口里的位置。
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)：聚合、窗口与帧语义。
+- [进阶查询构造完整指南](/sql-language/guides/advanced-query-constructs/)：分组集、透视、递归、`WITH ORDINALITY`。
+- [临时目录与内存上限完整指南](/sql-language/guides/temp-directory-and-memory/)：`memory_limit` 与临时目录。
+- [执行与下推](/internals/execution-and-pushdown/)：`OrderBy` 与 `TopN` 计划节点。
+- [SELECT](/sql-language/dml/select/)：`SELECT` 的完整语法与参数。
+- [错误码](/appendixes/errors/)：SQLSTATE 分类与处理。

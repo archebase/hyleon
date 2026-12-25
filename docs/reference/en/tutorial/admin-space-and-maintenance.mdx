@@ -1,0 +1,365 @@
+---
+title: Space and reclamation operations
+description: Measured steps for observing space, compacting, reclaiming, refreshing statistics and maintaining indexes, with a repeatable preparation block, window order, error branches and limits.
+sidebar:
+  order: 56
+---
+
+## Scope
+
+This page treats capacity work as a repeatable operation: take a space baseline, write and delete to watch the reclaimable count change, run "compact → reclaim → analyze" in order, check index coverage, and verify results. Every step runs top to bottom on one isolated instance and carries its measured output. Syntax and full examples live on [OPTIMIZE](/en/sql-language/other-statements/optimize/), [VACUUM](/en/sql-language/other-statements/vacuum/) and [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/); background is in [Storage and lifecycle](/en/administration/storage-and-lifecycle/).
+
+Output is captured with `psql -X -P pager=off` and trailing spaces stripped; byte counts, `MetricsJSON`, dataset versions and snapshot ids vary with the instance, the data and the execution count, and the examples show column names and magnitude only.
+
+## 1. Preparation: a re-runnable set of objects
+
+The page continues from the `analytics.public.events` table (2 rows) and the `events_idx` index in the `analytics` database; on a fresh instance run [Observability and health checks](/en/tutorial/admin-observability/) first, or start from this block. The block returns to the default catalog, drops and purges whatever the previous run left behind, then creates the database, the table, its two rows, the index and the statistics summary. The `reclaimable_bytes` value before and after this block is the baseline the later sections compare against.
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (label);
+ANALYZE TABLE analytics.public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      40539 | lance-version:000000000004
+(1 row)
+```
+
+- `DROP DATABASE` only tombstone-marks the database; `PURGE DATABASE` removes the rows and files, so the next `CREATE DATABASE IF NOT EXISTS` starts from an empty location.
+- `DROP TABLE` and `PURGE TABLE` clear the old table and its files before the new definition; `IF EXISTS` keeps the block safe to re-run.
+- `MetricsJSON` and the seven-column `ANALYZE TABLE` row vary per run; copy the column names, not the concrete numbers.
+
+## 2. Observation baseline
+
+After writing, take a baseline: how many bytes the current version references and how many the next `VACUUM` will remove. Delete one row first so the reclaimable count moves off its starting value, then read the two metrics:
+
+```sql
+USE analytics;
+DELETE FROM public.events WHERE id = 2;
+SELECT count(*) AS rows_left FROM public.events;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ rows_left
+-----------
+         1
+(1 row)
+
+ live_bytes | reclaimable_bytes
+------------+-------------------
+       1670 |              1769
+(1 row)
+```
+
+- `pg_reclaimable_bytes` is what the next `VACUUM` removes; after deleting a row it rises, showing old version files waiting for reclamation.
+- `live_bytes` counts files referenced by the current version and is computed from dataset metadata at query time, never persisted.
+- Pass the table name as a qualified text argument; a three-part name cast with `::regclass` returns an empty value.
+- The delete returns a `Count` result row before the `DELETE 1` tag; record both in instruction order, as psql prints them.
+
+## 3. Compaction (OPTIMIZE)
+
+Compaction merges fragments and materialises delete markers without reclaiming disk; output has three columns `Operation`/`Target`/`MetricsJSON`:
+
+```sql
+USE analytics;
+OPTIMIZE TABLE analytics.public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+```
+
+- `fragments_removed` and `fragments_added` in `MetricsJSON` show how many fragments this compaction merged; values vary with data and write count.
+- `pg_reclaimable_bytes` does not drop after compaction; reclamation is the next step with `VACUUM`.
+- `OPTIMIZE` maintains existing indexes inline by default; to maintain only indexes use the maintenance mode of `CREATE INDEX`, see section 7 below, [Index maintenance](#7-index-maintenance).
+
+## 4. Reclamation (VACUUM)
+
+`VACUUM` deletes old versions and unreferenced files outside the retention set; afterwards `pg_reclaimable_bytes` returns to 0:
+
+```sql
+USE analytics;
+VACUUM TABLE analytics.public.events;
+SELECT pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+SELECT count(*) AS rows_left FROM public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":8456,"old_versions":7,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":34302,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ reclaimable_bytes
+-------------------
+                 0
+(1 row)
+
+ rows_left
+-----------
+         1
+(1 row)
+```
+
+- `bytes_removed`, `old_versions` and `mem_wal_*` describe this pass and vary with execution count; judge effectiveness by whether `reclaimable_bytes` reaches zero, not by a single number.
+- Reclamation does not change data: `rows_left` matches the count before reclamation.
+- Only after old versions are removed is `pg_reclaimable_bytes` 0; `OPTIMIZE` does not substitute for `VACUUM`.
+- `VACUUM TABLE` returns the same three columns `Operation`/`Target`/`MetricsJSON` as `OPTIMIZE`, with `Operation = vacuum`.
+
+## 5. Statistics refresh (ANALYZE TABLE)
+
+Refresh the statistics summary after writes, deletes or compaction; row estimates during planning come from it. The summary is a one-row, seven-column result:
+
+```sql
+USE analytics;
+ANALYZE TABLE analytics.public.events;
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         1 |              1 |       3694 | lance-version:000000000008
+(1 row)
+```
+
+- `row_count`, `fragment_count` and `disk_bytes` are snapshots at analysis time; `snapshot_id` binds the summary to a dataset version.
+- Statistics never run in the background: without `ANALYZE TABLE` after writes, estimates use the old distribution.
+- Copy the column names as measured; column widths can differ by version, so recapture when transcribing.
+- After a delete and reclamation the summary's `row_count` drops to the live row count and `disk_bytes` shrinks to the new live size; a summary that still shows the pre-delete row count is stale.
+
+## 6. Order inside a maintenance window
+
+Routine maintenance order is fixed: `OPTIMIZE` → `VACUUM` → index maintenance (`CREATE INDEX` mode) → `ANALYZE TABLE`. Maintenance statements must run under autocommit; an explicit transaction returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+VACUUM TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+| Order | Statement | Effect | Does not |
+| --- | --- | --- | --- |
+| 1 | `OPTIMIZE` | Merges fragments, materialises deletes | Reclaim disk |
+| 2 | `VACUUM` | Removes old versions and unreferenced files | Change data |
+| 3 | `CREATE INDEX ... (mode = ...)` | Maintains existing indexes | Compact data |
+| 4 | `ANALYZE TABLE` | Writes a statistics summary | Maintain indexes |
+
+- Maintenance, backup and upgrade are mutually exclusive: schedule one window at a time.
+- Record the baseline (three space metrics and row count) before maintenance and compare afterwards; record SQLSTATE, minimal statement and object state for failures.
+- Maintenance on a read-only catalog returns `25006`; run it on a writable catalog.
+
+## 7. Index maintenance
+
+Indexes grow with writes and leave coverage gaps; the maintenance mode of `CREATE INDEX` declares the same index name and refreshes coverage. Check index coverage through `pg_catalog.hyleon_index`:
+
+```sql
+USE analytics;
+SELECT index_name, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+SET
+ index_name | covered_fragments | uncovered_fragments
+------------+-------------------+---------------------
+ events_idx | {1}               | {}
+(1 row)
+```
+
+- `covered_fragments` and `uncovered_fragments` are fragment-id lists; when uncovered fragments exist, affected queries still scan them.
+- The fragment id changes with every write and maintenance pass: compare `uncovered_fragments` being empty, not the id value.
+- Maintenance mode syntax, parameters and return values are in the maintenance section of [CREATE INDEX](/en/sql-language/ddl/create-index/); full measurements are in [Maintenance](/en/administration/maintenance/).
+- Read-only instances do not allow maintenance; write-heavy tables should carry fewer indexes to reduce maintenance surface.
+
+## 8. Maintenance failure branches
+
+Reclamation code paths fail with specific SQLSTATEs; capture the class before acting:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.no_such_table;
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+ANALYZE TABLE analytics.public.no_such_table;
+-- ERROR: 42804
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (label) WITH (mode = 'bogus');
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE OR REPLACE TABLE public.events_ro (id BIGINT, label VARCHAR);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `OPTIMIZE TABLE` on a missing table reports `58030`; `VACUUM TABLE` and `ANALYZE TABLE` on a missing table report `42P01`.
+- An unknown maintenance mode value in `CREATE INDEX ... WITH (mode = ...)` reports `42804`; check the accepted mode list on the statement page.
+- Any write, including maintenance, against a read-only catalog reports `25006`; run maintenance on a writable catalog.
+- Maintenance statements must run under autocommit; inside an explicit transaction they return `0A000` with no partial effect after `ROLLBACK`.
+
+## 9. Limits and failure modes
+
+| Scenario | Behaviour | Action |
+| --- | --- | --- |
+| Maintenance inside an explicit transaction | `0A000`; roll back and rerun under autocommit | Send maintenance statements on their own |
+| Maintenance on a read-only catalog | `25006` | Run on a writable catalog |
+| Wrong maintenance parameter | `58030` or `42601`; check the statement page | Fix per the limits section of that page |
+| Space does not shrink after `VACUUM` | Confirm the object is live and path/retention are right | Run `ANALYZE` to inspect summary and row count |
+| Statistics summary does not update | `ANALYZE TABLE` not run | Run it manually after writes |
+| `OPTIMIZE TABLE` on a missing table | `58030` | Check the qualified table name and catalog |
+
+- There is no background maintenance: without issuing a statement nothing is compacted or reclaimed; an external scheduler runs maintenance statements.
+- Maintenance statements return three columns, and `CREATE INDEX` returns `Mode`/`Target`/`MetricsJSON`; copy column names as measured.
+- For high-impact operations (`PURGE`, `VACUUM`) state the impact and confirm backups are readable first.
+
+## 10. Cleaning up the example objects
+
+When the maintenance window ends, clean the objects created here so the next round starts from the preparation block:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+- `DROP DATABASE` then `PURGE DATABASE` removes the metadata store rows and the files at the location; `IF EXISTS` keeps the block safe to re-run.
+- After `PURGE`, the `analytics` row disappears from `pg_database` and a follow-up filter returns `(0 rows)`.
+- Never `PURGE` a catalog whose location another catalog still reads; check with `SHOW DATABASES` first.
+
+## 11. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Why did `OPTIMIZE` not free space | `OPTIMIZE` compacts only; follow with `VACUUM` to reclaim |
+| Why is `pg_reclaimable_bytes` not 0 | Old version files have not been reclaimed; it reaches 0 after `VACUUM` |
+| Can maintenance sit inside one transaction | No; explicit transactions return `0A000` |
+| Did the row count change after maintenance | No; `VACUUM` does not change data |
+| Should `ANALYZE TABLE` run periodically | Run it after writes or changes; estimates and summaries never refresh automatically |
+| How does index maintenance relate to `OPTIMIZE` | `OPTIMIZE` maintains existing indexes inline; independent maintenance uses `CREATE INDEX` mode |
+| Why does the covered fragment id change after each pass | Fragments are rewritten by compaction and reclamation; compare `uncovered_fragments` being empty, not the id |
+
+## Related
+
+- [Operations overview](/en/tutorial/admin-operations-overview/)
+- [Observability and health checks](/en/tutorial/admin-observability/)
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/)
+- [VACUUM](/en/sql-language/other-statements/vacuum/)
+- [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [Maintenance](/en/administration/maintenance/)

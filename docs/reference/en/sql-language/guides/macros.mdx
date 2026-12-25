@@ -1,0 +1,783 @@
+---
+title: Macros guide
+description: "Measured behaviour of CREATE MACRO and DROP MACRO: scalar and table macros, parameters and defaults, nesting and creation-time validation, replacement and duplicate names, system catalog form, catalog and schema scope, built-in name shadowing and the DROP FUNCTION relationship, view dependencies, error branches and cleanup."
+sidebar:
+  order: 44
+---
+
+## Scope
+
+This page covers Hyleon macros end to end: defining scalar and table macros with `CREATE MACRO`, parameters and defaults, nesting and creation-time validation, replacement and duplicate names, how a macro appears in `pg_proc`, the scope a macro is visible in, what happens when a macro shadows a built-in function name, the difference between `DROP FUNCTION` and `DROP MACRO`, what deleting a macro referenced by a view reports, and the complete error branches and cleanup order.
+
+For syntax, parameter tables and per-statement examples see [CREATE MACRO](/en/sql-language/ddl/create-macro/) and [DROP MACRO](/en/sql-language/ddl/drop-macro/); for user-declared C functions and function libraries see the [Extensions and user-defined functions guide](/en/sql-language/guides/extensions-and-udf/); for general dependency rules see the [Object dependencies and drop order guide](/en/sql-language/guides/object-dependencies/); for temporary and session-level definitions see the [Temporary objects and session-level working data guide](/en/sql-language/guides/temporary-objects/); for per-function signatures see [Functions and operators](/en/sql-language/functions-and-operators/).
+
+Examples run in the `analytics` database, in the `public` schema; output is captured with `psql -X -P pager=off` and stripped of trailing spaces, and error examples use `\set VERBOSITY sqlstate` to keep only the SQLSTATE. Examples run in sequence: first create the example database and table, then walk through the sections, and finally clean up; the SQL blocks build on each other in page order.
+
+## 1. Prepare the example table
+
+Recreate the `analytics` database and `public.events` with three rows: two `login`, one `logout`, with different amounts. Every later section builds on this data:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 10.5), (2, 'logout', 4.0), (3, 'login', 7.25);
+SELECT id, kind, amount FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |   10.5
+  2 | logout |      4
+  3 | login  |   7.25
+(3 rows)
+```
+
+- `DROP DATABASE IF EXISTS` and `PURGE DATABASE IF EXISTS` return an `ok` result set, `USE` returns `SET`, and create table returns `CREATE TABLE`.
+- `INSERT INTO ... VALUES` returns a `Count` result set followed by the `INSERT 0 3` tag.
+- The table has only three rows and every query writes `ORDER BY`, so results are deterministic.
+
+## 2. Scalar macros
+
+`CREATE MACRO <name>(<params>) AS <expression>` defines a scalar macro: on call the arguments are substituted into the expression, same as a scalar function. Define it, call it with a constant, then call it with a table column:
+
+```sql
+CREATE OR REPLACE MACRO double_it(x) AS x * 2;
+SELECT double_it(21) AS doubled;
+SELECT double_it(amount) AS doubled_amount FROM public.events ORDER BY id;
+```
+
+```text
+CREATE MACRO
+ doubled
+---------
+      42
+(1 row)
+
+ doubled_amount
+----------------
+             21
+              8
+           14.5
+(3 rows)
+```
+
+- The macro body is not evaluated at creation; it is computed per call with the passed values. `double_it(21)` gives 42 and over the `amount` column gives 21, 8, 14.5.
+- `CREATE MACRO` returns only a command tag, no result set; `CREATE OR REPLACE` replaces an existing definition of the same name.
+- A macro can appear wherever an expression is allowed: `SELECT` list, `WHERE`, `ORDER BY` and so on, exactly like a scalar function.
+
+A scalar macro can take several parameters and give them defaults (`:=`). When an argument is omitted the default applies:
+
+```sql
+CREATE OR REPLACE MACRO add(a, b) AS a + b;
+SELECT add(1, 2) AS total;
+
+CREATE OR REPLACE MACRO with_def(x, y := 10) AS x + y;
+SELECT with_def(1) AS d1, with_def(1, 5) AS d2;
+```
+
+```text
+CREATE MACRO
+ total
+-------
+     3
+(1 row)
+
+CREATE MACRO
+ d1 | d2
+----+----
+ 11 |  6
+(1 row)
+```
+
+- `add` adds its two arguments; a wrong number of arguments returns `42804` (see the error section), not `42883`.
+- The default goes after the parameter name with `:=`; `with_def(1)` uses the default `y = 10` and gives 11, `with_def(1, 5)` overrides it and gives 6.
+- Parameter names are only used for substitution inside the macro; call sites pass arguments positionally.
+
+## 3. Nested macros and creation-time validation
+
+A macro body can call other macros, but the called macro must already exist when the caller is created. Below `inc2` nests `inc` twice; define `inc` first and `inc2` second:
+
+```sql
+CREATE OR REPLACE MACRO inc(x) AS x + 1;
+CREATE OR REPLACE MACRO inc2(x) AS inc(inc(x));
+SELECT inc2(5) AS nested;
+```
+
+```text
+CREATE MACRO
+CREATE MACRO
+ nested
+--------
+      7
+(1 row)
+```
+
+- Nested macros evaluate layer by layer at call time; `inc2(5)` is `inc(inc(5))` and gives 7.
+- The body is parsed and validated at `CREATE MACRO`: referenced functions, tables and columns must exist, and referencing an undefined macro or the macro itself returns `42883`. Define the called macro first, then the caller.
+
+Measured creation-time validation: an undefined function, column or table fails at creation:
+
+```sql
+-- ERROR: 42883
+CREATE OR REPLACE MACRO undef(x) AS no_such_fn(x) + 1;
+-- ERROR: 42703
+CREATE OR REPLACE MACRO bad_col(x) AS x + nosuchcol;
+-- ERROR: 42P01
+CREATE OR REPLACE MACRO bad_tbl() AS TABLE SELECT * FROM public.no_such_table;
+-- ERROR: 42883
+CREATE OR REPLACE MACRO selfref(n) AS CASE WHEN n <= 1 THEN 1 ELSE n * selfref(n - 1) END;
+```
+
+```text
+ERROR:  42883
+ERROR:  42703
+ERROR:  42P01
+ERROR:  42883
+```
+
+- An undefined function or macro (including a self-reference) returns `42883`; an undefined column returns `42703`; a table macro referencing a missing table returns `42P01`.
+- These errors happen at `CREATE MACRO`, so no half-made definition is left behind; `pg_proc` has no row for those names.
+- Recursive macros are not supported: a self-referencing body fails at creation and cannot be used as a recursive function.
+- If a table referenced by a macro changes afterwards (for example a column is dropped), later calls resolve against the new table structure: a table macro reading the dropped column returns `42703`.
+
+## 4. Table macros
+
+`CREATE MACRO <name>() AS TABLE <SELECT>` defines a table macro: each call runs the query again and returns a table, used in `FROM` like a table function. The macro below returns only `login` rows:
+
+```sql
+CREATE OR REPLACE MACRO login_rows() AS TABLE SELECT id, kind FROM public.events WHERE kind = 'login';
+SELECT * FROM login_rows() ORDER BY id;
+```
+
+```text
+CREATE MACRO
+ id | kind
+----+-------
+  1 | login
+  3 | login
+(2 rows)
+```
+
+- A table macro re-runs its `SELECT` on each call; `login_rows()` returns two `login` rows.
+- The call result still accepts `WHERE`, `ORDER BY` and aliases, same as a plain table.
+- A table macro cannot be used as a scalar function: putting it in a `SELECT` list returns `42804` (see the error section).
+
+A table macro can take parameters and keep filtering, sorting and limiting inside the body:
+
+```sql
+CREATE OR REPLACE MACRO min_amount(lo DOUBLE) AS TABLE SELECT id, amount FROM public.events WHERE amount >= lo;
+SELECT * FROM min_amount(7.0) ORDER BY id;
+
+CREATE OR REPLACE MACRO top_amounts(n INTEGER) AS TABLE SELECT id, amount FROM public.events ORDER BY amount DESC LIMIT n;
+SELECT * FROM top_amounts(2);
+```
+
+```text
+CREATE MACRO
+ id | amount
+----+--------
+  1 |   10.5
+  3 |   7.25
+(2 rows)
+
+CREATE MACRO
+ id | amount
+----+--------
+  1 |   10.5
+  3 |   7.25
+(2 rows)
+```
+
+- `min_amount(7.0)` filters to two rows; table macro parameters are passed positionally like scalar ones.
+- `top_amounts(2)` writes `ORDER BY amount DESC LIMIT n` inside the body and returns them in that order: 10.5 first, then 7.25.
+- An `ORDER BY` inside the body only decides the order of that call; write `ORDER BY` explicitly in the outer query whenever order must be deterministic.
+
+A table macro can act as a subquery in a join, and call sites can alias its columns:
+
+```sql
+SELECT e.id, m.amount FROM public.events AS e JOIN min_amount(7.0) AS m ON e.id = m.id ORDER BY e.id;
+SELECT m.id, m.amount FROM min_amount(7.0) AS m WHERE m.amount > 8 ORDER BY m.id;
+```
+
+```text
+ id | amount
+----+--------
+  1 |   10.5
+  3 |   7.25
+(2 rows)
+
+ id | amount
+----+--------
+  1 |   10.5
+(1 row)
+```
+
+- A table macro in `FROM` accepts an alias, and its columns are referenced like those of a plain table.
+
+## 5. Replacement and duplicate names
+
+`CREATE OR REPLACE MACRO` replaces an existing macro; the new definition may take a different number of parameters, and the new signature applies after replacement. One name has only one definition at a time; there is no overloading by arity:
+
+```sql
+CREATE OR REPLACE MACRO add(a, b) AS a + b;
+SELECT add(1, 2) AS two_args;
+
+CREATE OR REPLACE MACRO add(a, b, c) AS a + b + c;
+SELECT add(1, 2, 3) AS three_args;
+-- ERROR: 42804
+SELECT add(1, 2) AS two_args;
+```
+
+```text
+CREATE MACRO
+ two_args
+----------
+        3
+(1 row)
+
+CREATE MACRO
+ three_args
+------------
+          6
+(1 row)
+
+ERROR:  42804
+```
+
+- Replacement takes effect with the new signature: after `add` goes from two to three parameters, the old two-argument call returns `42804`.
+- Writing the two-parameter definition back with `CREATE OR REPLACE MACRO` makes `add(1, 2)` work again.
+- Replacement keeps only the last definition; old overloads are not retained.
+
+`CREATE MACRO` without `OR REPLACE` on an existing name returns `42P07`; `IF NOT EXISTS` silently keeps the old definition:
+
+```sql
+-- ERROR: 42P07
+CREATE MACRO inc(x) AS x + 100;
+CREATE MACRO IF NOT EXISTS inc(x) AS x + 100;
+SELECT inc(5) AS still_original;
+```
+
+```text
+ERROR:  42P07
+CREATE MACRO
+ still_original
+----------------
+              6
+(1 row)
+```
+
+- `CREATE MACRO` without `OR REPLACE` on an existing name returns `42P07`.
+- `CREATE MACRO IF NOT EXISTS` succeeds when the name exists, without comparing definitions or replacing the macro; `inc(5)` still returns 6 from the original definition.
+
+## 6. How a macro appears in the system catalogs
+
+A macro is not a table: it does not show up in `SHOW TABLES` or `pg_class`. It is registered as a function in `pg_proc` with `prokind` = `f`. The query below looks at the system catalog form of a macro:
+
+```sql
+CREATE OR REPLACE MACRO mcol(x) AS x + 1;
+SELECT proname, prokind, pronargs, prosqlbody IS NOT NULL AS has_body FROM pg_catalog.pg_proc WHERE proname = 'mcol';
+SELECT count(*) AS rel_count FROM pg_catalog.pg_class WHERE relname = 'mcol';
+SELECT pg_catalog.pg_get_functiondef(oid) AS def FROM pg_catalog.pg_proc WHERE proname = 'mcol';
+DROP MACRO mcol;
+```
+
+```text
+CREATE MACRO
+ proname | prokind | pronargs | has_body
+---------+---------+----------+----------
+ mcol    | f       |        1 | t
+(1 row)
+
+ rel_count
+-----------
+         0
+(1 row)
+
+   def
+---------
+ (x + 1)
+(1 row)
+
+DROP MACRO
+```
+
+- A macro is registered as a function: `proname` is the macro name, `prokind` is `f`, `pronargs` is the parameter count and `prosqlbody` is non-null.
+- `pg_get_functiondef` returns the macro body expression without a `CREATE` prefix; there is no same-name relation in `pg_class`.
+- `pg_proc` also holds built-in functions, so filter on an exact `proname`; a built-in function name matches multiple rows (see the next section).
+
+## 7. Scope: catalog and schema
+
+A macro is defined in the current catalog and resolved by the current catalog and `search_path`: a macro created in `analytics` is not found after switching to `hyleon` (returns `42883`) and is available again after switching back. The block below measures this scope:
+
+```sql
+CREATE OR REPLACE MACRO scoped(x) AS x + 7;
+SELECT scoped(1) AS in_analytics;
+USE hyleon;
+-- ERROR: 42883
+SELECT scoped(1) AS in_hyleon;
+USE analytics;
+SELECT scoped(1) AS back_in_analytics;
+DROP MACRO scoped;
+```
+
+```text
+CREATE MACRO
+ in_analytics
+--------------
+            8
+(1 row)
+
+SET
+ERROR:  42883
+SET
+ back_in_analytics
+-------------------
+                 8
+(1 row)
+
+DROP MACRO
+```
+
+- A macro is scoped to the catalog it was created in: after switching catalogs the name is not found and reports `42883`; switching back makes it work again.
+- Switching catalogs does not drop macros; after `USE analytics` the `search_path` follows as `analytics.public`.
+- To call across catalogs, switch back to the defining catalog first, or create the macro in the target catalog.
+
+A macro is created in the first schema of the current `search_path` (by default `analytics.public`). `RESET search_path` clears the search path and lookups fail afterwards; setting `search_path` back to `analytics.public` makes the macro resolvable again:
+
+```sql
+CREATE OR REPLACE MACRO sp_scope(x) AS x + 2;
+-- ERROR: 42P01
+SET search_path = 'analytics.extra';
+RESET search_path;
+SHOW search_path;
+-- ERROR: 42883
+SELECT sp_scope(1);
+SET search_path = 'analytics.public';
+SELECT sp_scope(1) AS resolved;
+DROP MACRO sp_scope;
+```
+
+```text
+CREATE MACRO
+ERROR:  42P01
+RESET
+ search_path
+-------------
+
+(1 row)
+
+ERROR:  42883
+SET
+ resolved
+----------
+        3
+(1 row)
+
+DROP MACRO
+```
+
+- `RESET search_path` leaves `search_path` an empty string, so macros and unqualified object names cannot be resolved and calls report `42883`.
+- Setting `search_path` back to `analytics.public` restores the macro; `USE <catalog>` automatically sets `search_path` to `<catalog>.public`.
+- After connection-pool reset or `RESET ALL` in a script, confirm `search_path` is non-empty; otherwise statements that rely on unqualified macro names fail.
+
+A read-only catalog accepts `CREATE MACRO` and `DROP MACRO`; a macro created in a read-only catalog is not visible from a writable catalog:
+
+```sql
+USE hyleon_ro;
+CREATE OR REPLACE MACRO ro_only(x) AS x + 1;
+SELECT ro_only(1) AS in_ro;
+DROP MACRO ro_only;
+USE hyleon;
+```
+
+```text
+SET
+CREATE MACRO
+ in_ro
+-------
+     2
+(1 row)
+
+DROP MACRO
+SET
+```
+
+- Creating a macro in a read-only catalog succeeds (returns `CREATE MACRO`) and the call works; creating a table is still rejected (`25006`).
+- A macro created in a read-only catalog is visible only there; after switching back to a writable catalog it resolves by the current context.
+
+## 8. Shadowing built-in function names
+
+A macro can take a built-in function's name, replacing it while the macro exists; dropping the macro restores the built-in function. Switch back to `analytics` and define the shadowing macro:
+
+```sql
+USE analytics;
+CREATE OR REPLACE MACRO lower(x) AS 'custom-' || x;
+SELECT lower('A') AS overridden;
+DROP MACRO lower;
+SELECT lower('A') AS restored;
+```
+
+```text
+SET
+CREATE MACRO
+ overridden
+------------
+ custom-A
+(1 row)
+
+DROP MACRO
+ restored
+----------
+ a
+(1 row)
+```
+
+- A same-name macro replaces the built-in function: `lower('A')` gives `custom-A`; after `DROP MACRO` it gives `a` again.
+- Shadowing only affects the session's current catalog and `search_path`; when a function behaves unexpectedly, check `pg_proc` for same-name rows first.
+- `DROP MACRO IF EXISTS` on a macro whose name matches a built-in function reports `42P01` (the built-in name is still resolved), so drop a shadowing macro with `DROP MACRO lower` without `IF EXISTS`.
+
+## 9. `DROP FUNCTION` and `DROP MACRO`
+
+Delete macros with `DROP MACRO`. In the `analytics` database, `DROP FUNCTION` against a macro only prints the `DROP FUNCTION` tag and does not delete the macro: the definition stays, the call still works, and the `pg_proc` row stays too:
+
+```sql
+CREATE OR REPLACE MACRO df_macro(x) AS x * 3;
+SELECT df_macro(2) AS before_drop;
+DROP FUNCTION df_macro;
+SELECT df_macro(2) AS after_drop_function;
+SELECT count(*) AS proc_rows FROM pg_catalog.pg_proc WHERE proname = 'df_macro';
+DROP MACRO df_macro;
+SELECT count(*) AS proc_rows_after_drop_macro FROM pg_catalog.pg_proc WHERE proname = 'df_macro';
+```
+
+```text
+CREATE MACRO
+ before_drop
+-------------
+           6
+(1 row)
+
+DROP FUNCTION
+ after_drop_function
+---------------------
+                   6
+(1 row)
+
+ proc_rows
+-----------
+         1
+(1 row)
+
+DROP MACRO
+ proc_rows_after_drop_macro
+----------------------------
+                          0
+(1 row)
+```
+
+- `DROP FUNCTION <macro name>` returns the `DROP FUNCTION` tag but does not delete the macro: the call still returns 6 and the `pg_proc` row remains.
+- `DROP MACRO <macro name>` really deletes it: `pg_proc` no longer has the name.
+- To declare a function from a C library use `CREATE FUNCTION ... RETURNS ... LANGUAGE C`; that one is managed by `DROP FUNCTION`, see the [Extensions and user-defined functions guide](/en/sql-language/guides/extensions-and-udf/).
+
+`CREATE FUNCTION <name>(<params>) AS <expression>` (without `RETURNS`) also defines a macro; delete it with `DROP MACRO` too:
+
+```sql
+CREATE OR REPLACE FUNCTION cf(x) AS x + 1;
+SELECT cf(1) AS cf_value;
+DROP FUNCTION cf;
+SELECT cf(1) AS after_drop_function;
+SELECT count(*) AS proc_rows FROM pg_catalog.pg_proc WHERE proname = 'cf';
+DROP MACRO cf;
+SELECT count(*) AS proc_rows_after_drop_macro FROM pg_catalog.pg_proc WHERE proname = 'cf';
+```
+
+```text
+CREATE FUNCTION
+ cf_value
+----------
+        2
+(1 row)
+
+DROP FUNCTION
+ after_drop_function
+---------------------
+                   2
+(1 row)
+
+ proc_rows
+-----------
+         1
+(1 row)
+
+DROP MACRO
+ proc_rows_after_drop_macro
+----------------------------
+                          0
+(1 row)
+```
+
+- `CREATE FUNCTION cf(x) AS x + 1` creates a macro-form function and returns the `CREATE FUNCTION` tag; calling it gives 2.
+- After `DROP FUNCTION` the call still gives 2 and the `pg_proc` row remains; only `DROP MACRO` deletes it.
+
+The measured blocks above run in the `analytics` database: there `DROP FUNCTION` does not delete a macro defined in a created catalog. The default catalog `hyleon` behaves differently — `DROP FUNCTION` really deletes the macro:
+
+```sql
+USE hyleon;
+CREATE OR REPLACE MACRO hyleon_macro(x) AS x + 1;
+SELECT hyleon_macro(1) AS before_drop;
+DROP FUNCTION hyleon_macro;
+SELECT count(*) AS proc_rows FROM pg_catalog.pg_proc WHERE proname = 'hyleon_macro';
+-- ERROR: 42883
+SELECT hyleon_macro(1) AS after_drop;
+USE analytics;
+```
+
+```text
+SET
+CREATE MACRO
+ before_drop
+-------------
+           2
+(1 row)
+
+DROP FUNCTION
+ proc_rows
+-----------
+         0
+(1 row)
+
+ERROR:  42883
+SET
+```
+
+- In the default catalog `hyleon`, `DROP FUNCTION <macro name>` really deletes the macro: the call returns `42883` and `pg_proc` has no row.
+- In a created catalog (such as `analytics`), `DROP FUNCTION` does not delete the macro and only prints the tag; use `DROP MACRO` to delete it.
+- Scripts do not rely on this difference: always use `DROP MACRO`, and use `DROP FUNCTION` only for C functions declared with `LANGUAGE C`.
+
+The basic `DROP MACRO` forms: deleting directly returns `DROP MACRO`; deleting twice or deleting a missing macro returns `42883`; `IF EXISTS` succeeds silently. The grammar accepts several names at once, but this version accepts only one and multiple names return `0A000`:
+
+```sql
+USE analytics;
+DROP MACRO inc;
+-- ERROR: 42883
+DROP MACRO inc;
+DROP MACRO IF EXISTS inc;
+
+CREATE OR REPLACE MACRO m1(x) AS x + 1;
+CREATE OR REPLACE MACRO m2(x) AS x + 2;
+-- ERROR: 0A000
+DROP MACRO m1, m2;
+DROP MACRO m1;
+DROP MACRO m2;
+```
+
+```text
+SET
+DROP MACRO
+ERROR:  42883
+DROP MACRO
+CREATE MACRO
+CREATE MACRO
+ERROR:  0A000
+DROP MACRO
+DROP MACRO
+```
+
+- Deleting an already-dropped macro with `DROP MACRO` returns `42883`; with `IF EXISTS` it succeeds silently.
+- `DROP MACRO m1, m2` deleting several names at once returns `0A000` (one object per statement).
+- Run two separate `DROP MACRO` statements to delete both macros.
+
+## 10. Views referencing macros
+
+A view definition can call a macro; after the macro is dropped the view definition stays and querying it returns `42883`:
+
+```sql
+CREATE OR REPLACE MACRO inc(x) AS x + 1;
+CREATE OR REPLACE VIEW public.events_v AS SELECT id, inc(id) AS nid FROM public.events;
+SELECT * FROM public.events_v ORDER BY id;
+DROP MACRO inc;
+-- ERROR: 42883
+SELECT * FROM public.events_v;
+DROP VIEW public.events_v;
+```
+
+```text
+CREATE MACRO
+CREATE VIEW
+ id | nid
+----+-----
+  1 |   2
+  2 |   3
+  3 |   4
+(3 rows)
+
+DROP MACRO
+ERROR:  42883
+DROP VIEW
+```
+
+- A view calling a macro queries normally, with `inc(id)` adding one per row.
+- Dropping the macro does not drop or invalidate the view definition; querying the view reports `42883` (the macro cannot be resolved).
+- Before dropping a macro, find the views that reference it: `SELECT viewname FROM pg_catalog.pg_views WHERE definition LIKE '%inc(%'`.
+- Cleanup order: drop the view before the macro; if the view must be kept, keep the macro or move the logic into the view definition.
+
+## 11. Error branches
+
+Failure cases measured together. Create `inc` and `login_rows` first, then trigger the errors:
+
+```sql
+CREATE OR REPLACE MACRO inc(x) AS x + 1;
+CREATE OR REPLACE MACRO login_rows() AS TABLE SELECT id FROM public.events WHERE kind = 'login';
+-- ERROR: 42804
+SELECT inc(1, 2);
+-- ERROR: 42883
+SELECT no_such_macro(1);
+-- ERROR: 42804
+SELECT login_rows();
+-- ERROR: 3F000
+CREATE OR REPLACE MACRO nosuch.qual_m(x) AS x + 1;
+-- ERROR: 0A000
+DROP MACRO login_rows, inc;
+-- ERROR: 42601
+ALTER MACRO inc RENAME TO incx;
+DROP MACRO inc;
+DROP MACRO login_rows;
+```
+
+```text
+CREATE MACRO
+CREATE MACRO
+ERROR:  42804
+ERROR:  42883
+ERROR:  42804
+ERROR:  3F000
+ERROR:  0A000
+ERROR:  42601
+DROP MACRO
+DROP MACRO
+```
+
+- A wrong argument count and putting a table macro in a scalar position both return `42804`; calling an undefined macro returns `42883`.
+- A macro created under a missing schema returns `3F000` (schema does not exist), not `42P01`.
+- `DROP MACRO` with several names returns `0A000`; `ALTER MACRO ... RENAME` returns `42601` (macro renaming is not supported).
+- Errors appear in statement order; statements after an error in the same block still run.
+
+## 12. Limits
+
+- One macro per `DROP MACRO`: `DROP MACRO a, b` returns `0A000`.
+- No `ALTER MACRO`: to rename, `CREATE OR REPLACE MACRO` the new name and `DROP MACRO` the old one.
+- No recursive macros: a self-referencing body returns `42883` at creation.
+- No overloading by arity: one name has one definition at a time; `CREATE OR REPLACE` replaces the old one.
+- A macro is not a table: `SHOW TABLES` does not list it and `pg_class` has no row; it is registered as a function in `pg_proc`.
+- `DROP FUNCTION` does not delete a macro in a created catalog: use `DROP MACRO`.
+- Macros resolve by catalog and `search_path` at definition time; after switching catalogs or clearing `search_path` calls return `42883`.
+- A view referencing a macro fails with `42883` after the macro is dropped; check referencing views before dropping.
+- The body is validated at creation: an undefined function returns `42883`, an undefined column `42703`, and an undefined table `42P01`.
+
+## 13. Cleanup
+
+Delete the objects this page created: views first, then macros, then the example database:
+
+```sql
+DROP VIEW IF EXISTS public.events_v;
+DROP MACRO IF EXISTS double_it;
+DROP MACRO IF EXISTS add;
+DROP MACRO IF EXISTS with_def;
+DROP MACRO IF EXISTS inc;
+DROP MACRO IF EXISTS inc2;
+DROP MACRO IF EXISTS login_rows;
+DROP MACRO IF EXISTS min_amount;
+DROP MACRO IF EXISTS top_amounts;
+DROP MACRO IF EXISTS sp_scope;
+DROP MACRO IF EXISTS scoped;
+DROP MACRO IF EXISTS ro_only;
+DROP MACRO IF EXISTS df_macro;
+DROP MACRO IF EXISTS cf;
+DROP MACRO IF EXISTS m1;
+DROP MACRO IF EXISTS m2;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+DROP VIEW
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+DROP MACRO
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- Drop views referencing macros first, then macros, then the database; every step uses `IF EXISTS` so cleanup can be re-run.
+- `USE hyleon` switches back to the default catalog before dropping the `analytics` database; `DROP DATABASE` and `PURGE DATABASE` both return an `ok` result set.
+- After cleanup the `analytics` database is gone and same-name macros in other catalogs are unaffected.
+
+## 14. Checklist
+
+| Check | Passing criterion |
+| --- | --- |
+| Macro definition | `CREATE MACRO` returns `CREATE MACRO` and the call runs |
+| Parameters and defaults | Omitted arguments use defaults; wrong counts return `42804` |
+| Table macro usage | Used in `FROM`; used as a scalar returns `42804` |
+| Nesting and validation | Called macros are defined first; undefined references fail at creation |
+| Replacement and duplicates | `CREATE OR REPLACE` replaces; duplicate without `OR REPLACE` returns `42P07` |
+| System catalog form | `prokind = 'f'` in `pg_proc`; `pg_get_functiondef` returns the body |
+| Scope | Resolved by catalog and `search_path`; invisible after catalog switch, returns `42883` |
+| Deletion | Use `DROP MACRO`; `DROP FUNCTION` does not delete a macro in a created catalog |
+| Dependencies | Check referencing views before dropping; view queries fail with `42883` |
+| Cleanup | Views, then macros, then the database; `IF EXISTS` makes it re-runnable |
+
+## 15. Related
+
+- [CREATE MACRO](/en/sql-language/ddl/create-macro/)
+- [DROP MACRO](/en/sql-language/ddl/drop-macro/)
+- [Extensions and user-defined functions guide](/en/sql-language/guides/extensions-and-udf/)
+- [Object dependencies and drop order guide](/en/sql-language/guides/object-dependencies/)
+- [Temporary objects and session-level working data guide](/en/sql-language/guides/temporary-objects/)
+- [SQL language guides](/en/sql-language/guides/)

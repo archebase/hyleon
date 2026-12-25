@@ -1,0 +1,651 @@
+---
+title: Data storage
+description: How table data is organized, read and written, and how indexes and maintenance work.
+sidebar:
+  order: 4
+---
+
+Table data lives in the Hyleon dataset format: columnar data files plus metadata that describes the current version. Every version-writing statement (`UPDATE`, `DELETE`, `MERGE` and maintenance) commits a new data version, and older versions stay readable until cleaned up; a plain appending `INSERT` stays in the current version. This page covers the dataset model, locations, read and write paths, indexes, maintenance, versions and space measures. Output is captured with `psql -X -P pager=off` and trailing spaces are stripped; version numbers, fragment ids and byte counts vary with the instance and execution history, so the prose states the rules rather than fixed values.
+
+## Dataset model
+
+| Part | Role |
+| --- | --- |
+| Data files | Columnar, split into row groups; immutable after write |
+| Version metadata | Records which files and indexes the current version references |
+| Delete markers | Record deleted rows without rewriting data files |
+| Fragments | The unit that data files are organized in; fragment ids are unique within a table and an index covers some fragments while others stay uncovered |
+| Index files | Vector and scalar indexes stored separately |
+| Row identity | Lets updates and deletes locate specific rows |
+
+Schema changes happen inside the dataset: adding, changing and nesting columns all commit a new version, and earlier versions remain readable.
+
+| Prefix part | Content |
+| --- | --- |
+| Data files | Immutable files written per batch |
+| Delete markers | Marker files for deleted rows; data files are not rewritten |
+| Index directory | Index files and parameters; indexes created by table name also register in the metadata store |
+| Version manifest | The current version and its file list |
+| Temp directory | Deployment-configured temp space; a full disk affects writes |
+
+## Preparing the example catalog
+
+Every example on this page runs in the `analytics` database's `public` schema. Switch back to the default catalog and recreate `analytics` first so the later blocks start from an empty database:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+```
+
+- `DROP DATABASE IF EXISTS` and `PURGE DATABASE IF EXISTS` return an `ok` result set even when the database does not exist; so does `CREATE DATABASE ... LOCATION`. `USE` shows up as `SET` in psql.
+- Return to the default catalog before dropping `analytics`: dropping it while it is the current default catalog is rejected (`42804`).
+- The example path is fixed at `/tmp/hyleon-example/analytics`; replace `LOCATION` when using another instance or directory.
+
+## Dataset snapshot
+
+After a table is created and written, the metadata store row and the fragment snapshot together describe the dataset: `state`, `location` and `dataset_version` in `pg_catalog.pg_relations`, and `dataset_version` plus `fragments` in `pg_catalog.hyleon_table`. Create a table, insert three rows, then read both snapshots:
+
+```sql
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+SELECT object_name, state, location, dataset_version
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT table_name, dataset_version, fragments
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name = 'events';
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ object_name | state |                 location                  |      dataset_version
+-------------+-------+-------------------------------------------+----------------------------
+ events      | live  | /tmp/hyleon-example/analytics/events.lance | lance-version:000000000002
+(1 row)
+
+ table_name | dataset_version | fragments
+------------+-----------------+-----------
+ events     |               2 | {}
+(1 row)
+```
+
+- `pg_relations.dataset_version` is a prefixed string (`lance-version:000000000002`); `hyleon_table.dataset_version` is the `BIGINT` 2. Both columns point at the same version.
+- `location` is the dataset prefix. The path here is the example directory `/tmp/hyleon-example/...`; your deployment's root will differ.
+- `fragments` is still empty (`{}`): the batch sits in buffered writes (MemWAL) and has not been merged into a data fragment yet. Fragment ids appear after `OPTIMIZE` or after later writes merge the buffer.
+
+## Writes and versions
+
+- `UPDATE`, `DELETE` and `MERGE` commit new data versions; a plain appending `INSERT` (including `COPY FROM`) stays in the current version and does not advance the version number.
+- An append only adds data files; a delete writes delete markers; an update removes old rows by row identity and writes the new values.
+- Every commit of a new version advances `dataset_version` in both `pg_relations` and `hyleon_table`, and the fragment list changes with the version.
+- A failed write removes the dataset directory it just created; a failed statement writing into an existing dataset leaves the data unchanged and creates no new version. Retries can leave unreferenced files for maintenance to reclaim.
+- When one transaction writes several tables, their new versions commit together or roll back together; other sessions see none of the transaction's writes before commit. A conflicting concurrent modification of one object returns `40001`; retry the whole transaction. Readers do not block writers: readers read the current version while writers commit a new one.
+- After an `UPDATE` inside an explicit transaction, `dataset_version` first shows the transaction's pending version; commit keeps it, rollback returns to the pre-commit value without consuming a version number (the next commit takes the same number). See the transaction write path in [Data writes and fragment caching](/en/internals/writes-and-fragments/) for measured blocks.
+
+Continuing from the snapshot step, `UPDATE` one row and then `DELETE` one row, reading both snapshots after each:
+
+```sql
+USE analytics;
+UPDATE public.events SET label = 'beta2' WHERE id = 2;
+SELECT object_name, dataset_version
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT table_name, dataset_version, fragments
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name = 'events';
+DELETE FROM public.events WHERE id = 3;
+SELECT object_name, dataset_version
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT table_name, dataset_version, fragments
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name = 'events';
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ object_name |      dataset_version
+-------------+----------------------------
+ events      | lance-version:000000000004
+(1 row)
+
+ table_name | dataset_version | fragments
+------------+-----------------+-----------
+ events     |               4 | {0,1}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ object_name |      dataset_version
+-------------+----------------------------
+ events      | lance-version:000000000007
+(1 row)
+
+ table_name | dataset_version | fragments
+------------+-----------------+-----------
+ events     |               7 | {2}
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta2
+(2 rows)
+```
+
+- The `UPDATE` moves the version from 2 to 4 and makes `fragments` `{0,1}`: an update deletes the old row's fragment by row identity and writes a new fragment.
+- The `DELETE` moves the version from 4 to 7 and makes `fragments` `{2}`: another fragment with delete markers is written.
+- Version numbers and fragment ids depend on how many commits this run performs; check them against your own instance. Business queries should rely on row counts, `ORDER BY` and results instead.
+
+## Delete markers and compaction
+
+`DELETE` does not rewrite data files; it writes delete markers and commits a new version. Queries filter deleted rows out during reads, so row counts change immediately while the fragment's `disk_bytes` stays the same. `OPTIMIZE` materializes the deletes into data and rewrites the fragment.
+
+First create a table, write three rows and `OPTIMIZE` it into a single fragment; then delete one row and watch `fragments_json` and `hyleon_table` before and after:
+
+```sql
+USE analytics;
+CREATE TABLE public.delete_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.delete_demo VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+OPTIMIZE TABLE public.delete_demo;
+SELECT id, label FROM public.delete_demo ORDER BY id;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'delete_demo';
+DELETE FROM public.delete_demo WHERE id = 2;
+SELECT id, label FROM public.delete_demo ORDER BY id;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'delete_demo';
+SELECT table_name, dataset_version, fragments
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name = 'delete_demo';
+OPTIMIZE TABLE public.delete_demo;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'delete_demo';
+SELECT table_name, dataset_version, fragments
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name = 'delete_demo';
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Operation |                     Target                     |                                              MetricsJSON
+-----------+------------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/delete_demo.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+
+                  fragments_json
+---------------------------------------------------
+ [{"fragment_id":0,"num_rows":3,"disk_bytes":638}]
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id | label
+----+-------
+  1 | alpha
+  3 | gamma
+(2 rows)
+
+                  fragments_json
+---------------------------------------------------
+ [{"fragment_id":0,"num_rows":2,"disk_bytes":638}]
+(1 row)
+
+ table_name  | dataset_version | fragments
+-------------+-----------------+-----------
+ delete_demo |               4 | {0}
+(1 row)
+
+ Operation |                     Target                     |                                              MetricsJSON
+-----------+------------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/delete_demo.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+                  fragments_json
+---------------------------------------------------
+ [{"fragment_id":1,"num_rows":2,"disk_bytes":638}]
+(1 row)
+
+ table_name  | dataset_version | fragments
+-------------+-----------------+-----------
+ delete_demo |               6 | {1}
+(1 row)
+```
+
+- After the delete, `fragments_json` still shows fragment 0 and `disk_bytes` 638; only `num_rows` drops from 3 to 2. A delete writes markers, does not rewrite data files, and reads filter them.
+- The `OPTIMIZE` `MetricsJSON` reports `fragments_removed` and `fragments_added` of 1 each, `files_removed` 2 and `files_added` 1: the delete is materialized into fragment 1 and the version advances.
+- `fragments_json` gives each fragment's `fragment_id`, `num_rows` and `disk_bytes`; `hyleon_table.fragments` is the id list of the same manifest.
+
+## Data locations and shapes
+
+- Datasets may live in local directories, object storage or remote namespaces; a path may be relative to the catalog's storage root and resolves to an absolute path at read time.
+- Object-storage credentials and endpoints come from catalog configuration or session parameters; never put keys in SQL. A mounted catalog only records the location and moves no data.
+
+| Aspect | Local directory | Object storage |
+| --- | --- | --- |
+| Path | Absolute path or relative to the storage root | URI |
+| Credentials | None | Provided by the deployment or a secret |
+| Performance | Disk-limited | Network and request-count limited |
+| Read | Sequential file reads | Range object reads |
+
+Read and write semantics are the same at both locations; latency, concurrency and credential handling differ.
+
+| Shape | Storage and reads |
+| --- | --- |
+| Fixed-length vector column | Written in fixed layout; usable for vector indexes and nearest-neighbour retrieval |
+| Variable-length array | An ordinary list; readable and writable, but not usable as a vector column |
+| List, struct, map, JSON | Binary layouts interpreted by type on read |
+| Type conversion | Rewrites column data; drop indexes first |
+
+## Read and write paths
+
+Read order: open the dataset at the database location and take the current version; read row groups in parallel using only the columns the query needs; filter deleted rows by delete markers during reads; push filters and projections into reads where possible instead of passing whole columns upward; use a vector index for retrieval when one is available, otherwise fall back to a scan that computes distances row by row. Wide columns are read only after a filter matches, so a few hits do not decode a whole column.
+
+- Reads see the current version by default; a version being written is invisible until it commits.
+- Retrieval without an index computes row by row and can differ from indexed results (approximate vs exact).
+- Pushed predicates show up on scan nodes; see [Query execution](/en/internals/execution-and-pushdown/) for the details.
+- How writes advance versions and how the fragment list changes is covered in [Writes and fragment cache](/en/internals/writes-and-fragments/).
+
+## Indexes
+
+An index is a derived object under a catalog referenced by name; the metadata store row determines its target and path targets are not supported. Vector indexes serve nearest-neighbour retrieval, scalar indexes serve equality, range and pattern matching. An index covers a single column; multi-column and non-unique constraints are not supported.
+
+`CREATE INDEX` registers index coverage in `pg_catalog.hyleon_index`: `covered_fragments` is the union of fragments covered by the index segments, `uncovered_fragments` is the difference between the table fragment snapshot and that union, and `rows_indexed` and `size_bytes` are computed from the synchronized segment coverage and file list. Create an index on the `events` table from earlier and read the snapshot:
+
+```sql
+USE analytics;
+CREATE INDEX events_idx ON public.events (id);
+SELECT index_name, index_type, columns, rows_indexed, size_bytes, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events';
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":7,"dataset_version_after":8,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | dataset_version | covered_fragments | uncovered_fragments
+------------+------------+---------+--------------+------------+-----------------+-------------------+---------------------
+ events_idx | BTREE      | id      |            2 |       1335 |               8 | {2}               | {}
+(1 row)
+```
+
+- `CREATE INDEX` returns `Mode`, `Target` and `MetricsJSON`; `MetricsJSON` records `dataset_version_before/after` for the index build.
+- The `hyleon_index` row gives index name, type, column, row count, size, version and coverage; here `covered_fragments` is the only fragment and `uncovered_fragments` is empty.
+- `DROP INDEX` removes only the index record, and the index files are reclaimed by `VACUUM`. The `append`, `merge`, `retrain` and `consolidate` modes of `CREATE INDEX` reorganize index segments without touching data files.
+
+## Index coverage
+
+New fragments from writes do not reach the index automatically: the index covers the fragment set as of its creation or last maintenance. Insert two rows and compact data only (`index_maintenance = false` skips inline index maintenance) to see uncovered fragments appear, then add the new fragment with `CREATE INDEX ... WITH (mode = 'append')`:
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (4, 'delta'), (5, 'epsilon');
+OPTIMIZE TABLE public.events WITH (index_maintenance = false);
+SELECT table_name, dataset_version, fragments
+FROM pg_catalog.hyleon_table
+WHERE table_name = 'events';
+SELECT index_name, rows_indexed, size_bytes, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events';
+CREATE INDEX events_idx WITH (mode = 'append');
+SELECT index_name, rows_indexed, size_bytes, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events';
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ table_name | dataset_version | fragments
+------------+-----------------+-----------
+ events     |              11 | {3,4}
+(1 row)
+
+ index_name | rows_indexed | size_bytes | dataset_version | covered_fragments | uncovered_fragments
+------------+--------------+------------+-----------------+-------------------+---------------------
+ events_idx |            2 |       1335 |              11 | {4}               | {3}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                                                     MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":11,"dataset_version_after":12,"segments_before":1,"segments_after":2,"rows_indexed":4,"size_bytes":2670,"requested_fragments":[3],"added_fragments":[3],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | rows_indexed | size_bytes | dataset_version | covered_fragments | uncovered_fragments
+------------+--------------+------------+-----------------+-------------------+---------------------
+ events_idx |            4 |       2670 |              12 | {3,4}             | {}
+(1 row)
+```
+
+- `OPTIMIZE ... WITH (index_maintenance = false)` compacts data only: `hyleon_table.fragments` becomes `{3,4}` while the index still covers `{4}`, `uncovered_fragments` is `{3}` and `rows_indexed` stays 2. Under partial coverage only active rows of covered fragments are counted.
+- `CREATE INDEX events_idx WITH (mode = 'append')` reports `requested_fragments` and `added_fragments` (`[3]` each) in `MetricsJSON`; afterwards `covered_fragments` is `{3,4}`, `uncovered_fragments` is empty and `rows_indexed` is 4.
+- By default `OPTIMIZE` maintains existing indexes inline in the same pass (`index_mode` defaults to `append`), so coverage does not lag when `index_maintenance = false` is omitted.
+- Confirm both sides read the same `dataset_version` before comparing coverage; growing uncovered fragments mean the index needs an append, merge or rebuild.
+
+## Maintenance
+
+- `OPTIMIZE` merges small files, materializes deletes and rewrites data, producing a new version without reclaiming disk. By default it maintains existing indexes inline in the same pass, controlled by `index_maintenance`, `index_mode` and related options.
+- `VACUUM` deletes old versions beyond retention and unreferenced files without reorganizing data. `ANALYZE TABLE` separately updates statistics summaries and does not collect column statistics.
+- There is no automatic background maintenance: nothing is organized until a statement runs. Maintenance statements change files and the manifest under the dataset prefix and synchronize the `hyleon_table` / `hyleon_index` coverage snapshots without changing object definition rows.
+- Maintenance statements run under autocommit; inside an explicit transaction they return `0A000`, and on a read-only catalog `25006`.
+
+| Operation | Role | Reclaims disk | Changes version |
+| --- | --- | --- | --- |
+| `OPTIMIZE` | Merges fragments, materializes deletes | No | Yes |
+| `VACUUM` | Deletes old versions and unreferenced files | Yes | No |
+| `CREATE INDEX` maintenance modes | Reorganizes or retrains indexes | No | Index snapshot updates |
+| `ANALYZE TABLE` | Writes statistics summaries | No | No |
+| `CHECKPOINT` | Reports `0A000` in this version and flushes nothing; the function form inside a subquery, CTE, view, `COPY` query or macro is refused the same way | No | No |
+
+## Space measures
+
+- Every version-writing statement commits a new data version; queries read the current version and old versions remain readable until cleaned up.
+- A delete writes delete markers and commits a new version without rewriting data files; `OPTIMIZE` materializes deletes into data and `VACUUM` reclaims unreferenced versions.
+- Space has three measures: current version references (`pg_relation_size`), all files under the dataset prefix (`pg_total_relation_size`), and the next reclaim amount (`pg_reclaimable_bytes`).
+- Space functions compute at query time; a cancelled statement returns `57014` and no partial result.
+
+| Function | Measure | Changes with maintenance |
+| --- | --- | --- |
+| `pg_relation_size` | Bytes referenced by the current version, plus whatever unmerged buffered writes (MemWAL) still hold | Changes after a write commits, compaction and reclamation |
+| `pg_total_relation_size` | All bytes under the dataset prefix | Decreases after old versions are reclaimed |
+| `pg_reclaimable_bytes` | Bytes the next `VACUUM` removes | Zero after `VACUUM` |
+
+The three numbers differing is normal: they answer different questions. Tables enable buffered writes (MemWAL) by default, so fresh writes sit in the buffer first and `pg_relation_size` counts that buffer too; right after a write it can be far larger than the data files themselves, and it drops once a delete, compaction or reclamation merges or clears the buffer. When investigating “space did not drop”, first confirm which measure you are reading.
+
+Write, delete, compact and reclaim on a demo table in order, querying the three measures after each step (byte counts vary with data and environment; the path is an example directory):
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.space_demo;
+PURGE TABLE IF EXISTS public.space_demo;
+CREATE TABLE public.space_demo (id BIGINT, label VARCHAR) LOCATION '/tmp/hyleon-example/analytics-space';
+INSERT INTO public.space_demo VALUES (1, 'a'), (2, 'b');
+SELECT pg_relation_size('analytics.public.space_demo') AS live_bytes, pg_total_relation_size('analytics.public.space_demo') AS total_bytes, pg_reclaimable_bytes('analytics.public.space_demo') AS reclaimable_bytes;
+DELETE FROM public.space_demo WHERE id = 1;
+SELECT pg_relation_size('analytics.public.space_demo') AS live_bytes, pg_total_relation_size('analytics.public.space_demo') AS total_bytes, pg_reclaimable_bytes('analytics.public.space_demo') AS reclaimable_bytes;
+OPTIMIZE TABLE public.space_demo;
+SELECT pg_relation_size('analytics.public.space_demo') AS live_bytes, pg_total_relation_size('analytics.public.space_demo') AS total_bytes, pg_reclaimable_bytes('analytics.public.space_demo') AS reclaimable_bytes;
+VACUUM TABLE public.space_demo;
+SELECT pg_relation_size('analytics.public.space_demo') AS live_bytes, pg_total_relation_size('analytics.public.space_demo') AS total_bytes, pg_reclaimable_bytes('analytics.public.space_demo') AS reclaimable_bytes;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+      35333 |       36578 |                 0
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |       39451 |               766
+(1 row)
+
+ Operation |               Target               |                                              MetricsJSON
+-----------+------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics-space | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1448 |       41278 |              2908
+(1 row)
+
+ Operation |               Target               |                                                              MetricsJSON
+-----------+------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics-space | {"bytes_removed":4350,"old_versions":5,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":34301,"mem_wal_wal_entries_removed":0}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1448 |        2627 |                 0
+(1 row)
+```
+
+- After inserting two rows, `live_bytes` is 35333: buffered writes (MemWAL) are on by default and this roughly 34 KB batch has not been merged into a data version yet, so `pg_relation_size` counts it; `reclaimable_bytes` is 0.
+- After the delete, `live_bytes` drops to 1670 (the current version's data file), `total_bytes` rises from 36578 to 39451 and `reclaimable_bytes` from 0 to 766: delete markers and version files were added.
+- `OPTIMIZE` materializes the delete into a new version: `live_bytes` becomes 1448 and `reclaimable_bytes` rises to 2908. After `VACUUM`, `total_bytes` drops from 41278 to 2627 and `reclaimable_bytes` reaches zero, and the `mem_wal_*` counters in `MetricsJSON` show the buffer was cleaned in the same round.
+- The `OPTIMIZE` `MetricsJSON` nests fragment compaction under `fragment_compaction` (`fragments_removed`, `files_removed`, and so on), while `VACUUM` reports `bytes_removed`, `old_versions` and `mem_wal_*`; `Target` is the deployment's actual storage path.
+- Byte counts vary with data, execution history and deployment; the example values only show order of magnitude and direction.
+
+## Object lifecycle and data
+
+`DROP` only changes the object state to `dropped` and the data stays; `RESTORE` brings back the same data; only `PURGE` deletes data irreversibly. Check each step against `pg_relations.state` and row counts:
+
+```sql
+USE analytics;
+CREATE TABLE public.life_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.life_demo VALUES (1, 'a'), (2, 'b');
+DROP TABLE public.life_demo;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE object_name = 'life_demo';
+RESTORE TABLE public.life_demo;
+SELECT object_name, state, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'life_demo';
+SELECT count_star() FROM public.life_demo;
+DROP TABLE public.life_demo;
+PURGE TABLE public.life_demo;
+SELECT count(*) AS rows_in_relations FROM pg_catalog.pg_relations WHERE object_name = 'life_demo';
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+DROP TABLE
+ object_name |  state
+-------------+---------
+ life_demo   | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ object_name | state |      dataset_version
+-------------+-------+----------------------------
+ life_demo   | live  | lance-version:000000000002
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ rows_in_relations
+-------------------
+                 0
+(1 row)
+```
+
+- After `DROP` the row remains in `pg_relations` with `state` `dropped` and the object is invisible by name; `RESTORE` sets it back to `live` with the same `dataset_version` and location, and `count_star()` is still 2.
+- After a second `DROP`, `PURGE` returns an `ok` result set and removes the record and data; the same row is gone from `pg_relations`.
+- `PURGE` only accepts dropped objects; purging a `live` table returns `42P01`. Database-level DDL and maintenance statements inside an explicit transaction return `0A000`; table and schema DDL commits or rolls back with the transaction.
+
+## Error boundaries
+
+Maintenance statements are rejected with `0A000` inside an explicit transaction and put the transaction into the failed state (later statements return `25P02`); `ROLLBACK` ends the transaction. Run maintenance under autocommit instead:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE public.events;
+-- ERROR: 25P02
+SELECT 1 AS after_maint;
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+VACUUM TABLE public.events;
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+ANALYZE TABLE public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- `OPTIMIZE`, `VACUUM` and `ANALYZE TABLE` must run under autocommit; after `0A000` the transaction is in the failed state, so run `ROLLBACK` first.
+- A read-only catalog rejects every write to its objects and table-object state transition with `25006` while reads keep working:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_probe (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- `25006` means the target is a read-only catalog or session; switch to a writable catalog or the primary instance. It is not a permission error (`42501`).
+- A missing object returns `42P01` (table), `3D000` (catalog) or `3F000` (schema); cancellation returns `57014` and concurrency conflicts return `40001`.
+
+## Data troubleshooting
+
+| Symptom | Look at | First step |
+| --- | --- | --- |
+| Wrong row count | Query predicate, delete markers, version | Check the query and current version; confirm whether a transaction rolled back |
+| Space did not drop | Retention, whether `VACUUM` ran, the three measures | Read the three space functions and confirm maintenance ran |
+| Retrieval differs | Index vs scan, `uncovered_fragments` | Check index presence, parameters and coverage |
+| Write errors | Whether the statement rolled back, columns and constraints | Read the SQLSTATE, confirm table structure and types |
+| Object not found | Catalog state and location | Query `pg_relations` state and location |
+| Maintenance has no effect | Whether it ran inside an explicit transaction | Returns `0A000` there; use autocommit |
+| Write on read-only replica fails | Whether the catalog is read-only | Returns `25006`; connect to a writable catalog |
+| Space function cancelled | Whether the statement was cancelled | Returns `57014`; narrow the query and retry |
+
+| Check | Query or method | Expected |
+| --- | --- | --- |
+| Dataset snapshot | `SELECT table_name, dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';` | Version advances with writes; fragment ids are non-empty after `OPTIMIZE` |
+| Current version space | `SELECT pg_relation_size('analytics.public.events') AS live_bytes;` | Greater than 0 and changes after maintenance |
+| Prefix total | `SELECT pg_total_relation_size('analytics.public.events') AS total_bytes;` | Greater than or equal to the current version reference |
+| Reclaimable bytes | `SELECT pg_reclaimable_bytes('analytics.public.events') AS reclaimable;` | 0 after `VACUUM` |
+| Index coverage | `SELECT covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE table_name = 'events';` | Uncovered set empty or explainable |
+| Index definition | `SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events';` | Definition text can rebuild the index |
+| Dropped objects | `SELECT object_name, state FROM pg_catalog.pg_relations WHERE state = 'dropped';` | Restorable with `RESTORE` when needed |
+
+- Record data version, the three space measures, row counts and the SQLSTATE after each write or maintenance; across environments compare field structure and order of magnitude, not absolute bytes.
+- Start triage with object state (`live` / `dropped` / `purged`), location and current version, then rows and space; do not mistake delete markers for data loss.
+- Re-check query plans and `SHOW INDEXES` after dropping or retraining an index; confirm the version advanced and space changed after maintenance.
+- For path or permission problems, check deployment configuration and `pg_relations.location`; for remote storage failures inspect the endpoint and credentials and never put keys in SQL.
+
+## Related
+
+- [Metadata and catalog](/en/internals/metadata/)
+- [Writes and fragment cache](/en/internals/writes-and-fragments/)
+- [Query execution](/en/internals/execution-and-pushdown/)
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/)
+- [VACUUM](/en/sql-language/other-statements/vacuum/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [Maintenance](/en/administration/maintenance/)

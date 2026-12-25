@@ -1,0 +1,652 @@
+---
+title: 索引生命周期
+description: 快速开始：按实测输出走一遍索引的创建、幂等声明、追加、合并、部分覆盖、替换重建、向量重训与删除。
+sidebar:
+  order: 42
+---
+
+## 本章范围
+
+完成[索引](/tutorial/indexes/)与[查询调优](/tutorial/query-tuning/)后，用本页练习索引的整个生命周期：建表后创建默认索引、幂等声明、写入后追加片段、合并段、按 fragment 建部分索引并追加、查询覆盖与未覆盖 fragment、向量索引的重训与整理、替换重建，以及删除索引与错误分支。完整语法、参数、类型与限制见 [CREATE INDEX](/sql-language/ddl/create-index/)，索引选择见[索引](/tutorial/indexes/)，分模式的完整实测见[索引完整指南](/sql-language/guides/indexes/)。
+
+本页在 `analytics` 库里用 `public.events`、`public.events_part`、`public.events_gap` 与 `public.embeddings` 走一遍完整流程，下面的输出全部来自同一次连续执行：`psql -X -P pager=off` 捕获并去掉行尾空格，错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE 并在 SQL 里用 `-- ERROR: <SQLSTATE>` 标注。输出里的 `MetricsJSON`、`size_bytes`、`dataset_version` 与片段号随数据、环境与执行次数变化，按当前实例核对；`/tmp/hyleon-example/analytics` 是示例目录。
+
+## 1. 索引模式与返回列
+
+`CREATE INDEX` 有五种模式，同一语句按模式返回同样的三列 `Mode`、`Target` 与 `MetricsJSON`：
+
+| 模式 | 作用 | 索引必须先存在 | `FROM` |
+| --- | --- | --- | --- |
+| `create` | 创建完整索引；带 `replace = true` 时替换同名索引 | 否 | 不允许 |
+| `append` | 按 fragment 列表创建部分索引，或为已有索引追加段 | 否 | 可选 |
+| `merge` | 合并已有索引的段 | 是 | 不允许 |
+| `retrain` | 重训向量索引并替换段 | 是，仅向量索引 | 不允许 |
+| `consolidate` | 按行数预算或段列表整理向量段 | 是，仅向量索引 | 不允许 |
+
+- 不写 `USING` 时索引类型是 `BTREE`，不写 `mode` 时是 `create`；`create` 必须写 `ON`，维护模式可以省略。
+- `IF NOT EXISTS` 与 `replace` 只用于 `create` 模式，用在其他模式返回 `42804`（第 11 节）。
+- `FROM (<子查询>)` 只能与 `append` 一起用，子查询返回一列整数 fragment id。
+- `MetricsJSON` 记录模式相关的指标：`mode`、`index_name`、`created`、版本前后、段数前后、`rows_indexed`、`size_bytes`、`tasks`、`new_segments`、`removed_segments`；`append` 额外给出 `requested_fragments`、`added_fragments`、`skipped_fragments`，`merge` 额外给出 `num_indices_to_merge`。
+
+## 2. 准备数据库与默认索引
+
+创建 `analytics` 库并切进去，建表写入三行，然后为 `events.id` 建索引。不写 `USING` 与 `mode` 时得到 `BTREE` 类型的完整索引：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+CREATE INDEX events_idx ON analytics.public.events (id);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- `CREATE DATABASE` 与 `PURGE` 返回服务端真实的 `ok` 结果集；`CREATE TABLE` 打印命令标签；`INSERT 0 3` 里的 `3` 是插入行数。
+- `CREATE INDEX` 返回一行结果集：`Mode` 是 `create`，`Target` 是表的存储路径，`MetricsJSON` 记录 `created:true`、`dataset_version` 从 3 到 4、`segments_after:1` 与 `rows_indexed:3`。
+- `DROP INDEX` 与 `DROP INDEX IF EXISTS` 都返回 `Count` 空表（`(0 rows)`），索引不存在且没写 `IF EXISTS` 时返回 `42704`（第 12 节）。
+
+## 3. 核对建好的索引
+
+`SHOW INDEXES FROM` 直接列出索引行；`pg_catalog.pg_indexes` 按表名过滤查询：
+
+```sql
+SHOW INDEXES FROM analytics.public.events;
+SELECT indexname FROM pg_catalog.pg_indexes WHERE tablename = 'events' ORDER BY indexname;
+```
+
+```text
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+
+ indexname
+------------
+ events_idx
+(1 row)
+```
+
+- `SHOW INDEXES` 给出 `index_name`、`index_type`、`columns`、`rows_indexed`、`size_bytes` 与 `details`；`details` 是索引参数 JSON，`BTREE` 索引是 `{}`。
+- 索引是 catalog 对象：`CREATE` 写元数据存储行，`SHOW INDEXES`、`pg_indexes`、`pg_index` 与 `pg_catalog.hyleon_index` 都能读到；`pg_catalog.hyleon_index` 还给出覆盖的 fragment。
+
+## 4. 幂等声明
+
+同名索引已经存在时，不带 `IF NOT EXISTS` 的 `CREATE INDEX` 返回 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (id);
+```
+
+```text
+SET
+ERROR:  42P07
+```
+
+带 `IF NOT EXISTS` 时不重复建、不报错，返回 `created:false` 且 `tasks:0` 的无操作指标：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX IF NOT EXISTS events_idx ON analytics.public.events USING BTREE (id);
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":false,"dataset_version_before":4,"dataset_version_after":4,"segments_before":1,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":0,"new_segments":0,"removed_segments":0}
+(1 row)
+```
+
+- `IF NOT EXISTS` 返回 `created:false`、`dataset_version` 前后不变、`tasks:0`。
+- 幂等脚本用 `IF NOT EXISTS`；需要换定义时用 `replace = true`（第 7 节），不要依赖重复 `CREATE`。
+
+## 5. 写入后追加新片段
+
+写入两行后，新行先落在未 flush 的写入缓冲里；`CREATE INDEX ... WITH (mode = 'append')` 会在规划前把缓冲压实成新的 fragment 并追加到索引。省略 `FROM` 时，已有索引处理全部未覆盖 fragment：
+
+```sql
+INSERT INTO public.events VALUES (4, 'delta'), (5, 'epsilon');
+CREATE INDEX events_idx WITH (mode = 'append');
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE schema_name = 'public' AND table_name = 'events' ORDER BY index_name;
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                                                    MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":5,"dataset_version_after":6,"segments_before":1,"segments_after":2,"rows_indexed":5,"size_bytes":2670,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | dataset_version | covered_fragments | uncovered_fragments
+------------+-----------------+-------------------+---------------------
+ events_idx |               6 | {0,1}             | {}
+(1 row)
+```
+
+- `append` 返回 `Mode` 为 `append`，`MetricsJSON` 里 `requested_fragments:[1]`、`added_fragments:[1]`、`segments_after:2`、`rows_indexed:5`。
+- `pg_catalog.hyleon_index` 显示 `covered_fragments` 从 `{0}` 变成 `{0,1}`，`uncovered_fragments` 为空：追加后索引覆盖了当前全部 fragment。
+- 维护已有索引时 `ON` 可以省略；写了 `ON` 的话列、类型与参数必须与现有索引一致。
+
+## 6. 合并索引段
+
+`append` 让索引有两段，用 `merge` 把它们合并成一段，`num_indices_to_merge` 指定参与合并的段数：
+
+```sql
+CREATE INDEX events_idx WITH (mode = 'merge', num_indices_to_merge = 2);
+```
+
+```text
+ Mode  |                  Target                   |                                                                                                                            MetricsJSON
+-------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/events.lance | {"mode":"merge","index_name":"events_idx","created":false,"dataset_version_before":6,"dataset_version_after":7,"segments_before":2,"segments_after":1,"rows_indexed":5,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":2,"num_indices_to_merge":2}
+(1 row)
+```
+
+- `merge` 适用于标量与向量索引，`MetricsJSON` 给出 `segments_before:2`、`segments_after:1`、`removed_segments:2` 与 `num_indices_to_merge:2`。
+- 合并只整理索引段，不动数据文件；`merge` 必须对已存在的索引执行，隐含不存在返回 `42704`（第 11 节）。
+
+## 7. 替换重建
+
+索引参数或定义需要调整时，用 `create` 模式加 `replace = true` 重建同名索引；`created:false`、`removed_segments:1` 说明旧段被新段替换：
+
+```sql
+CREATE INDEX events_idx ON analytics.public.events (id) WITH (replace = true);
+SELECT index_name, rows_indexed, size_bytes FROM pg_catalog.hyleon_index WHERE schema_name = 'public' AND table_name = 'events' ORDER BY index_name;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":false,"dataset_version_before":7,"dataset_version_after":8,"segments_before":1,"segments_after":1,"rows_indexed":5,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":1}
+(1 row)
+
+ index_name | rows_indexed | size_bytes
+------------+--------------+------------
+ events_idx |            5 |       1335
+(1 row)
+```
+
+- `replace = true` 先清理旧索引定义与段，再按新的定义重建；新旧定义不同时按新定义建。
+- 替换按维护窗口执行：重建期间旧索引不可用；替换前确认旧索引可以丢弃或需要重建的原因。
+- `replace` 只用于 `create` 模式（第 11 节）；其他模式带 `replace` 返回 `42804`。
+
+## 8. 部分索引：按 fragment 创建与追加
+
+`mode = 'append'` 与 `FROM` 让索引只覆盖选中的 fragment。新索引从 `pg_catalog.hyleon_table` 读取当前 fragment 列表，取 `fragments` 的全部值：
+
+```sql
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.events_part;
+PURGE TABLE IF EXISTS public.events_part;
+CREATE TABLE public.events_part (id BIGINT, label VARCHAR);
+INSERT INTO public.events_part VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+CREATE INDEX events_part_idx ON analytics.public.events_part USING BTREE (id)
+  WITH (mode = 'append', max_rows_per_segment = 4194304)
+  FROM (
+    SELECT unnest(fragments) AS fragment_id
+    FROM pg_catalog.hyleon_table
+    WHERE schema_name = 'public' AND table_name = 'events_part'
+    ORDER BY fragment_id
+  );
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events_part'
+ORDER BY index_name;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                     Target                     |                                                                                                                                                      MetricsJSON
+--------+------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events_part.lance | {"mode":"append","index_name":"events_part_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"requested_fragments":[0],"added_fragments":[0],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | dataset_version | covered_fragments | uncovered_fragments
+-----------------+-----------------+-------------------+---------------------
+ events_part_idx |               4 | {0}               | {}
+(1 row)
+```
+
+- 首次创建部分索引必须写 `ON` 与列定义；`FROM` 从 `hyleon_table` 的 `fragments` 取到 fragment 0，`requested_fragments:[0]`、`added_fragments:[0]`，覆盖集合是 `{0}`。
+- 写入两个新行后，再用 `append` 追加：这次从 `hyleon_index` 的 `uncovered_fragments` 取到 fragment 1。
+
+```sql
+INSERT INTO public.events_part VALUES (4, 'delta'), (5, 'epsilon');
+CREATE INDEX events_part_idx
+  WITH (mode = 'append', max_rows_per_task = 1048576, max_rows_per_segment = 4194304)
+  FROM (
+    SELECT unnest(uncovered_fragments) AS fragment_id
+    FROM pg_catalog.hyleon_index
+    WHERE schema_name = 'public' AND table_name = 'events_part'
+      AND index_name = 'events_part_idx'
+    ORDER BY fragment_id
+  );
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events_part'
+ORDER BY index_name;
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                     Target                     |                                                                                                                                                      MetricsJSON
+--------+------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events_part.lance | {"mode":"append","index_name":"events_part_idx","created":false,"dataset_version_before":5,"dataset_version_after":6,"segments_before":1,"segments_after":2,"rows_indexed":5,"size_bytes":2670,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | dataset_version | covered_fragments | uncovered_fragments
+-----------------+-----------------+-------------------+---------------------
+ events_part_idx |               6 | {0,1}             | {}
+(1 row)
+```
+
+- 追加已有索引时可省略 `ON`；`FROM` 里已经覆盖的 fragment 会被去重跳过，`skipped_fragments` 记录跳过的编号。
+- 省略 `FROM` 时，新索引处理当前全部 fragment，已有索引处理全部未覆盖 fragment（第 5 节）；空 fragment 集合下，新索引会报错（第 11 节）。
+- 选中的 fragment 由索引覆盖位图记录；部分覆盖时 `rows_indexed` 只计被覆盖 fragment 的活跃行数。
+
+## 9. 查询覆盖与未覆盖 fragment
+
+`pg_catalog.hyleon_index` 暴露 `covered_fragments` 与 `uncovered_fragments`（`BIGINT[]`），`hyleon_table` 暴露表的 fragment 快照。下面的表先建部分索引覆盖 fragment 0，再写入一行、更新一行，使表有 `{0,1,2}` 三个 fragment，而索引只覆盖 `{0}`：
+
+```sql
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.events_gap;
+PURGE TABLE IF EXISTS public.events_gap;
+CREATE TABLE public.events_gap (id BIGINT, label VARCHAR);
+INSERT INTO public.events_gap VALUES (1, 'alpha'), (2, 'beta');
+CREATE INDEX events_gap_idx ON analytics.public.events_gap USING BTREE (id)
+  WITH (mode = 'append', max_rows_per_segment = 4194304)
+  FROM (SELECT unnest(fragments) AS fragment_id FROM pg_catalog.hyleon_table
+        WHERE schema_name = 'public' AND table_name = 'events_gap' ORDER BY fragment_id);
+INSERT INTO public.events_gap VALUES (3, 'gamma');
+UPDATE public.events_gap SET label = 'beta2' WHERE id = 2;
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events_gap'
+ORDER BY index_name;
+SELECT unnest(uncovered_fragments) AS fragment_id
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events_gap'
+  AND index_name = 'events_gap_idx'
+ORDER BY fragment_id;
+SELECT unnest(fragments) AS fragment_id
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name = 'events_gap'
+ORDER BY fragment_id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                    Target                     |                                                                                                                                                     MetricsJSON
+--------+-----------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events_gap.lance | {"mode":"append","index_name":"events_gap_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"requested_fragments":[0],"added_fragments":[0],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+   index_name   | dataset_version | covered_fragments | uncovered_fragments
+----------------+-----------------+-------------------+---------------------
+ events_gap_idx |               6 | {0}               | {1,2}
+(1 row)
+
+ fragment_id
+-------------
+           1
+           2
+(2 rows)
+
+ fragment_id
+-------------
+           0
+           1
+           2
+(3 rows)
+```
+
+- 索引快照停在 `dataset_version:6`，覆盖 `{0}`，未覆盖 `{1,2}`；表快照列出三个 fragment `{0,1,2}`。
+- `covered_fragments` 是当前索引各段覆盖的并集，`uncovered_fragments` 是表 fragment 快照与该并集的差集；`dataset_version` 标明快照对应的版本。
+- 对未覆盖的 fragment 再用 `append` 追加即可补齐；`hyleon_index` 的列包括 `catalog_name`、`schema_name`、`table_name`、`index_name`、`index_type`、`columns`、`params`、`rows_indexed`、`size_bytes`、`definition`、`dataset_version` 与两个覆盖列。
+
+## 10. 向量索引的重训与整理
+
+`retrain` 与 `consolidate` 只适用于向量索引。建一张 300 行的向量表并建 `IVF_PQ` 索引，依次重训与整理：
+
+```sql
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.embeddings;
+PURGE TABLE IF EXISTS public.embeddings;
+CREATE TABLE public.embeddings (id BIGINT, embedding FLOAT[8]);
+INSERT INTO public.embeddings
+SELECT i::BIGINT,
+       [ (i % 7)::FLOAT, (i % 11)::FLOAT, (i % 13)::FLOAT, (i % 17)::FLOAT,
+         (i % 19)::FLOAT, (i % 23)::FLOAT, (i % 29)::FLOAT, (i % 31)::FLOAT ]::FLOAT[8]
+FROM range(1, 301) t(i);
+CREATE INDEX embeddings_idx ON analytics.public.embeddings
+  USING IVF_PQ (embedding)
+  WITH (num_partitions = 4, num_sub_vectors = 2, version = 'v3');
+CREATE INDEX embeddings_idx WITH (mode = 'retrain');
+CREATE INDEX embeddings_idx WITH (mode = 'consolidate', max_rows_to_consolidate = 1048576);
+SHOW INDEXES FROM analytics.public.embeddings;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+   300
+(1 row)
+
+INSERT 0 300
+  Mode  |                    Target                     |                                                                                                                   MetricsJSON
+--------+-----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/embeddings.lance | {"mode":"create","index_name":"embeddings_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":300,"size_bytes":11265,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode   |                    Target                     |                                                                                                                    MetricsJSON
+---------+-----------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ retrain | /tmp/hyleon-example/analytics/embeddings.lance | {"mode":"retrain","index_name":"embeddings_idx","created":false,"dataset_version_before":4,"dataset_version_after":5,"segments_before":1,"segments_after":1,"rows_indexed":300,"size_bytes":11265,"tasks":1,"new_segments":1,"removed_segments":1}
+(1 row)
+
+    Mode     |                    Target                     |                                                                                                                      MetricsJSON
+-------------+-----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ consolidate | /tmp/hyleon-example/analytics/embeddings.lance | {"mode":"consolidate","index_name":"embeddings_idx","created":false,"dataset_version_before":5,"dataset_version_after":5,"segments_before":1,"segments_after":1,"rows_indexed":300,"size_bytes":11265,"tasks":0,"new_segments":0,"removed_segments":0}
+(1 row)
+
+   index_name   | index_type |  columns  | rows_indexed | size_bytes |                         details
+----------------+------------+-----------+--------------+------------+---------------------------------------------------------
+ embeddings_idx | IVF_PQ     | embedding |          300 |      11265 | {"num_partitions":4,"num_sub_vectors":2,"version":"v3"}
+(1 row)
+```
+
+- `retrain` 重建模型并替换段：`removed_segments:1`、`new_segments:1`，`dataset_version` 从 4 到 5。
+- 这里只有一段可整理，`consolidate` 返回全 0 的无操作指标：`tasks:0`、`new_segments:0`、`removed_segments:0`，版本与段数不变。
+- `SHOW INDEXES` 的 `details` 记录索引参数 `num_partitions`、`num_sub_vectors` 与 `version`；`details` 与 `MetricsJSON` 的数值随数据与环境变化。
+- 对 `BTREE` 等标量索引执行 `retrain` 或 `consolidate` 返回 `42804`（第 11 节）；`merge` 对标量与向量索引都适用。
+
+## 11. 错误分支速查
+
+下面每条都在同一实例上实测，错误只保留 SQLSTATE。多列索引返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+CREATE INDEX events_multi_idx ON analytics.public.events (id, label);
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+维护模式要求索引已存在，隐含不存在返回 `42704`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'append');
+```
+
+```text
+SET
+ERROR:  42704
+```
+
+`retrain` 与 `consolidate` 只适用于向量索引，对 `BTREE` 索引返回 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'retrain');
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+`IF NOT EXISTS`、`replace` 与 `FROM` 只用于 `create` 或 `append`，用在 `merge` 等模式返回 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'merge', replace = true);
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'merge') FROM (SELECT 0 AS fragment_id);
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX IF NOT EXISTS events_idx WITH (mode = 'merge');
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+模式名必须是五种之一，未知模式返回 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'bogus');
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+目标表不存在返回 `42P01`；只读 catalog 上创建或维护返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+CREATE INDEX nope_idx ON analytics.public.no_such_table (id);
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_test (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+同名索引已存在且未写 `IF NOT EXISTS` 返回 `42P07`（第 4 节）；`DROP INDEX` 不带 `IF EXISTS` 删除不存在的索引返回 `42704`（第 12 节）。
+
+| 现象或 SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `0A000` | 多列、路径目标或不支持的模式选项 | 改为单列、表名或受支持的选项 |
+| `42704` | 维护模式目标索引不存在，或 `DROP INDEX` 删除不存在的索引 | 先核对索引名；脚本里用 `IF EXISTS` / 先创建 |
+| `42804` | `retrain`/`consolidate` 用于标量索引，`IF NOT EXISTS`/`replace`/`FROM` 用错模式，未知模式 | 按模式表改正模式与选项 |
+| `42P01` | 目标表不存在 | 核对 catalog、schema 与表名 |
+| `42P07` | 同名索引已存在且未写 `IF NOT EXISTS` | 加 `IF NOT EXISTS` 或用 `replace = true` 重建 |
+| `25006` | 只读 catalog 上创建或维护 | 在可写实例执行 |
+
+## 12. 删除索引与清理
+
+`DROP INDEX` 删除索引记录；索引文件在 `VACUUM` 时回收。先删 `events_idx` 并确认元数据存储里不再有它：
+
+```sql
+USE analytics;
+DROP INDEX events_idx;
+SELECT indexname FROM pg_catalog.pg_indexes WHERE tablename = 'events' ORDER BY indexname;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ indexname
+-----------
+(0 rows)
+```
+
+- `DROP INDEX` 返回 `Count` 空表；删除后 `pg_indexes` 不再有该索引行。
+- `DROP INDEX` 只删索引记录，不回收数据文件；索引文件由 `VACUUM` 回收。
+- 清理示例对象用 `DROP TABLE` / `PURGE TABLE`；确认不再需要数据后再物理清理。
+
+不写 `IF EXISTS` 时删除不存在的索引返回 `42704`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42704
+DROP INDEX missing_idx;
+```
+
+```text
+SET
+ERROR:  42704
+```
+
+带 `IF EXISTS` 时返回空 `Count` 表且不报错：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS missing_idx;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+```
+
+## 13. 检查清单
+
+- 索引名、目标表、列与模式已确认；单列才是索引的定义单位。
+- 幂等脚本用 `IF NOT EXISTS`；换定义用 `replace = true`，并安排维护窗口。
+- `FROM` 只与 `append` 一起用，子查询返回一列整数 fragment id。
+- 维护模式（`merge`、`retrain`、`consolidate`）只对已存在的索引执行，且与索引类型匹配。
+- 部分索引用 `hyleon_index` 的 `covered_fragments` 与 `uncovered_fragments` 核对，补齐时从 `uncovered_fragments` 取 fragment。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 14. 相关
+
+- [索引](/tutorial/indexes/)
+- [索引操作与维护](/tutorial/index-operations/)
+- [查询调优](/tutorial/query-tuning/)
+- [CREATE INDEX](/sql-language/ddl/create-index/)
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [DROP INDEX](/sql-language/ddl/drop-index/)
+- [维护与升级](/tutorial/maintenance/)

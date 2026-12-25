@@ -1,0 +1,462 @@
+---
+title: Compound types and date/time guide
+description: Constructing and storing STRUCT, list, MAP and ENUM values, plus parsing, formatting, bucketing, time zones and index-friendly filtering for date and time.
+sidebar:
+  order: 12
+---
+
+## Scope
+
+This page covers two kinds of value that hit real table boundaries: compound types (structs `STRUCT`, lists `T[]`, maps `MAP`, enumerations `ENUM`) and date/time values (`DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`). It starts with how to choose, construct and read each kind, then which ones can be table columns and which stay expressions; the date/time part covers parsing, formatting, truncation, bucketing, time zones and index-friendly filters. Every block has a measured `psql -X -P pager=off` output block.
+
+- Type display and casts: [Data types](/en/sql-language/data-types/), [Type casting](/en/tutorial/casts/).
+- Signatures and the full function list: [JSON function reference](/en/sql-language/functions-and-operators/json/), [Date and time function reference](/en/sql-language/functions-and-operators/datetime/).
+- Combinations and limits: [JSON, list and struct functions](/en/sql-language/function-guides/json-and-lists/).
+- Tutorial entries: [Composite types and four semi-structured values](/en/tutorial/structs-and-lists/), [Date and time functions and bucketing](/en/tutorial/datetime-functions/).
+
+Examples run on the `analytics` database; the default session time zone on this instance is `UTC`, and zoned values display in it. All example objects live in the `public` schema of `analytics` with a `cd_` prefix and can be dropped table by table afterwards; output on this page comes from a real execution, recorded with trailing spaces removed.
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+```
+
+## 1. Choosing among the four compound kinds
+
+The four kinds solve different problems. Start from whether fields are fixed for the value's lifetime and whether the value must be stored in a table:
+
+| Kind | When to use | Can be a table column | Typical use |
+| --- | --- | --- | --- |
+| `STRUCT` | Fixed named fields read and written together | Yes | Sensor readings, nested events, packed results |
+| List `T[]` | One field holds several same-type values | Yes | Tags, score sequences, multi-valued attributes |
+| `MAP` | Keys vary per row and change at runtime | Yes | Dynamic properties, ad-hoc key-value data |
+| `ENUM` | Fixed labels with a closed set of values | Yes (degrades to `VARCHAR` when stored) | Status, grade, category |
+
+- Choose `STRUCT` for named fields read as a unit, and a list for several same-type values.
+- Both `MAP` and `ENUM` values can be written into table columns: a `MAP` column reads and writes and supports key lookups; an `ENUM` column degrades to `VARCHAR` once stored and stops validating values, so put value checks in the application.
+- If fields of a struct are queried on their own often, flat columns beat a struct column.
+
+## 2. Structs and lists
+
+Construct a struct with `{'a': 1}` or `struct_pack(a := 1)` and read fields with `s.a` or `s['a']`; construct a list with `[1, 2, 3]` and index from 1. The block below builds one demo table for each and reads them back:
+
+```sql
+CREATE OR REPLACE TABLE public.cd_struct (id BIGINT, sensor STRUCT(name VARCHAR, reading DOUBLE));
+INSERT INTO public.cd_struct VALUES (1, {'name': 'temp', 'reading': 21.5}), (2, {'name': 'humidity', 'reading': 48.0});
+SELECT id, sensor.name AS sensor_name, sensor.reading AS reading FROM public.cd_struct ORDER BY id;
+CREATE OR REPLACE TABLE public.cd_tags (id BIGINT, tags VARCHAR[]);
+INSERT INTO public.cd_tags VALUES (1, ['a', 'b', 'a']), (2, ['b']), (3, []);
+SELECT id, tags, len(tags) AS n FROM public.cd_tags ORDER BY id;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | sensor_name | reading
+----+-------------+---------
+  1 | temp        |    21.5
+  2 | humidity    |      48
+(2 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  tags   | n
+----+---------+---
+  1 | {a,b,a} | 3
+  2 | {b}     | 1
+  3 | {}      | 0
+(3 rows)
+```
+
+- `typeof` of a struct is `STRUCT(...)` and of a list is `T[]`; check the type name when unsure.
+- Whole-struct comparison compares field by field; filtering on a field uses the dot path.
+- `len` of an empty list is 0 and differs from NULL; an out-of-range index returns NULL.
+
+Common transforms, one line each:
+
+| Task | Syntax | Notes |
+| --- | --- | --- |
+| Deduplicate | `list_distinct(l)` | Does not preserve input order |
+| Sort | `list_sort(l)` / `list_sort(l, 'DESC')` | Keeps duplicates |
+| Containment | `list_contains(l, 'b')`, `list_has_all(l, ['a'])` | Element test, all-elements test |
+| Transform and filter | `list_transform(l, lambda x: x * 2)`, `list_filter(l, lambda x: x >= 20)` | Write `lambda x: ...`; the arrow form can return `42804` |
+| Aggregate over the list | `list_sum(l)`, `list_aggregate(l, 'avg')` | Averaging integers returns DOUBLE |
+| Expand to rows | `unnest(l)` | An empty list yields zero rows |
+| Merge struct fields | `struct_insert(s, c := 2)` | Returns a new value |
+
+## 3. Maps and enumerations
+
+Construct a map with `map {'a': 1}` or `map(['a'], [1])`; read with `map_extract_value` and list keys with `map_keys`. Declare an enumeration with `CREATE TYPE ... AS ENUM`; values are numbered in declaration order:
+
+```sql
+SELECT map_extract_value(map {'a': 1, 'b': 2}, 'a') AS a,
+       map_extract(map {'a': 1, 'b': 2}, 'z') AS missing,
+       map_keys(map {'a': 1, 'b': 2}) AS keys;
+CREATE OR REPLACE TYPE cd_mood AS ENUM ('sad', 'ok', 'happy');
+SELECT enum_range(NULL::cd_mood) AS range, enum_first(NULL::cd_mood) AS first, enum_last(NULL::cd_mood) AS last;
+```
+
+```text
+ a | missing | keys
+---+---------+-------
+ 1 | {}      | {a,b}
+(1 row)
+
+CREATE TYPE
+     range      | first | last
+----------------+-------+-------
+ {sad,ok,happy} | sad   | happy
+(1 row)
+```
+
+- `map_extract` returns a list: one element when the key exists and an empty list `{}` when it does not; use `map_extract_value` for a scalar.
+- Enum literals compare in declaration order, not spelling order; an enum column stored in a table is `VARCHAR` and sorts in spelling order (see [User-defined types complete guide](/en/sql-language/guides/user-defined-types/)). `enum_range(NULL::type)` lists all values and `enum_first`/`enum_last` give the ends.
+- Write an enum value as `'happy'::cd_mood`; a value outside the declaration reports `22P02`.
+
+## 4. Table limits
+
+Measured behaviour when writing each kind into a table column: create the map and enum tables, write one row into each and read them back, then check the point spelling:
+
+```sql
+CREATE OR REPLACE TABLE public.cd_map_probe (id BIGINT, attrs MAP(VARCHAR, INTEGER));
+CREATE OR REPLACE TABLE public.cd_enum_probe (id BIGINT, state ENUM('new', 'done'));
+```
+
+```text
+CREATE TABLE
+CREATE TABLE
+```
+
+```sql
+USE analytics;
+\set VERBOSITY sqlstate
+DROP TABLE IF EXISTS public.cd_map_probe;
+DROP TABLE IF EXISTS public.cd_enum_probe;
+CREATE OR REPLACE TABLE public.cd_map_probe (id BIGINT, attrs MAP(VARCHAR, INTEGER));
+CREATE OR REPLACE TABLE public.cd_enum_probe (id BIGINT, state ENUM('new', 'done'));
+INSERT INTO public.cd_map_probe VALUES (1, map {'k': 1});
+INSERT INTO public.cd_enum_probe VALUES (1, 'new');
+SELECT id, attrs FROM public.cd_map_probe ORDER BY id;
+SELECT id, state FROM public.cd_enum_probe ORDER BY id;
+-- ERROR: 42P01
+CREATE OR REPLACE TABLE public.cd_point_probe (id BIGINT, p POINT);
+-- ERROR: 42P01
+SELECT '(3,4)'::POINT AS p;
+```
+
+```text
+SET
+DROP TABLE
+DROP TABLE
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | attrs
+----+-------
+  1 | {k=1}
+(1 row)
+
+ id | state
+----+-------
+  1 | new
+(1 row)
+
+ERROR:  42P01
+ERROR:  42P01
+```
+
+| Case | Measured | Storage plan |
+| --- | --- | --- |
+| Writing a map into a `MAP` column | Table creation, write and read back all succeed; `DESCRIBE` keeps `MAP(...)`, the system catalog shows `character varying` | Store directly; extract frequently filtered keys into columns |
+| Writing an enum into an `ENUM` column | Table creation, write and read back all succeed; stores as `VARCHAR` and stops validating values | Treat the column as text and validate values in the application |
+| `POINT` as a column type | `CREATE OR REPLACE TABLE` reports `42P01`, and so does `'(3,4)'::POINT` | Use two numeric columns `x` and `y`, or a `STRUCT(x DOUBLE, y DOUBLE)` column |
+| `STRUCT` column | Creates and writes | Use directly |
+| `T[]` column | Creates and writes | Use directly |
+
+- Structs, lists, maps and enums all store in table columns; point values stay in expressions.
+- An enum column degrades to `VARCHAR` when stored and does not reject invalid values; validate in the application.
+- A missing key in a map column returns NULL, unlike `map_extract`'s empty list; check the shape before branching on it.
+
+## 5. Choosing date/time types
+
+| Type | Meaning | When to use | Display |
+| --- | --- | --- | --- |
+| `DATE` | Calendar date | Birthdays, accounting periods, schedule dates | `2026-03-15` |
+| `TIME` | Time of day | Opening hours, shift times | `23:59:59` |
+| `TIMESTAMP` | Local time, no zone | A fixed wall-clock moment in a business rule | `2026-03-15 08:05:00` |
+| `TIMESTAMPTZ` | Instant with zone | Event and log times | `2026-03-15 08:05:00+00` (in the session zone) |
+
+- Always store event times as `TIMESTAMPTZ`; use `TIMESTAMP` for wall-clock rules only.
+- Do not treat `TIMESTAMP` as an instant: it does not convert with the session zone, and mixing it with `TIMESTAMPTZ` is the most common mistake.
+- A failed string-to-time conversion reports `22P02` (wrong format) or `22008` (impossible date, such as `2026-02-30`); clean input with `try_strptime` and `try_cast`.
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT '15/03/2026'::DATE AS wrong_format;
+-- ERROR: 22008
+SELECT '2026-02-30'::DATE AS impossible_date;
+SELECT strptime('15/03/2026', '%d/%m/%Y') AS parsed,
+       try_cast('2026-02-30' AS DATE) AS tolerated;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22008
+       parsed        | tolerated
+---------------------+-----------
+ 2026-03-15 00:00:00 |
+(1 row)
+```
+
+## 6. Parsing and formatting
+
+`strptime` parses text into a `TIMESTAMP` with a format string and `strftime` formats a time value into text; both use the same codes. Use the same format string when parsing and formatting are inverses:
+
+```sql
+SELECT strptime('2026-03-15 08:05', '%Y-%m-%d %H:%M') AS parsed,
+       strftime(TIMESTAMP '2026-03-15 08:05:00', '%Y-%m-%dT%H:%M:%SZ') AS iso,
+       strftime(DATE '2026-03-15', '%A %d %B %Y') AS human;
+```
+
+```text
+       parsed        |         iso          |        human
+---------------------+----------------------+----------------------
+ 2026-03-15 08:05:00 | 2026-03-15T08:05:00Z | Sunday 15 March 2026
+(1 row)
+```
+
+| Code | Meaning | Code | Meaning |
+| --- | --- | --- | --- |
+| `%Y` | Four-digit year | `%H` | 24-hour hour |
+| `%m` | Two-digit month | `%M` | Minute |
+| `%d` | Two-digit day | `%S` | Second |
+| `%A` | Weekday name | `%B` | Month name |
+
+- Use an ISO 8601 shape for machine-readable output and a separate expression for people, not one mixed format.
+- `to_char` does not support `TIMESTAMP` in this instance (it reports `22P02`); format with `strftime`.
+- Do not use `%s` for Unix seconds; use `epoch(ts)` or `date_part('epoch', ts)`.
+
+## 7. Truncation and bucketing
+
+`date_trunc` suits natural boundaries (whole hour, day, week, month, quarter, year) and `time_bucket` suits arbitrary interval lengths (15 minutes, 90 minutes, 7 days):
+
+```sql
+SELECT date_trunc('month', TIMESTAMPTZ '2026-03-15 08:05:00+00') AS month_start,
+       date_trunc('week', DATE '2026-03-18') AS week_start,
+       time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2026-03-15 23:59:59+00') AS day_bucket,
+       time_bucket(INTERVAL '7 days', TIMESTAMPTZ '2026-03-15 08:05:00+00') AS week_bucket;
+```
+
+```text
+      month_start       |     week_start      |       day_bucket       |      week_bucket
+------------------------+---------------------+------------------------+------------------------
+ 2026-03-01 00:00:00+00 | 2026-03-16 00:00:00 | 2026-03-15 00:00:00+00 | 2026-03-09 00:00:00+00
+(1 row)
+```
+
+- Bucket starts floor along the time axis and do not start from the first row; 15-minute buckets start at `:00`, `:15`, `:30`, `:45`.
+- `date_trunc('week', ...)` truncates to Monday; confirm whether the business counts weeks from Monday or Sunday.
+- `GROUP BY 1 ORDER BY 1` after bucketing gives a deterministic bucket order; state the session zone when output is unzoned.
+
+Count events per day with a fixed order:
+
+```sql
+CREATE OR REPLACE TABLE public.cd_events (id BIGINT, ts TIMESTAMPTZ);
+INSERT INTO public.cd_events VALUES
+  (1, TIMESTAMPTZ '2026-03-15 08:05:00+00'),
+  (2, TIMESTAMPTZ '2026-03-15 08:55:00+00'),
+  (3, TIMESTAMPTZ '2026-03-16 09:10:00+00');
+SELECT time_bucket(INTERVAL '1 day', ts) AS day, count(*) AS n
+FROM public.cd_events GROUP BY 1 ORDER BY 1;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+          day           | n
+------------------------+---
+ 2026-03-15 00:00:00+00 | 2
+ 2026-03-16 00:00:00+00 | 1
+(2 rows)
+```
+
+## 8. Arithmetic and differences
+
+Adding an integer to a date moves by days, adding an `INTERVAL` to a timestamp moves by the interval, subtracting two time points gives an `INTERVAL`, and `date_diff` gives an integer difference:
+
+```sql
+SELECT DATE '2026-03-15' + 7 AS plus_7_days,
+       DATE '2026-01-31' + INTERVAL '1 month' AS plus_1_month,
+       TIMESTAMP '2026-03-15 08:05:00' - TIMESTAMP '2026-03-14 06:00:00' AS elapsed,
+       date_diff('day', DATE '2026-03-15', DATE '2026-04-01') AS day_diff,
+       date_diff('day', TIMESTAMP '2026-01-31 23:00:00', TIMESTAMP '2026-02-01 01:00:00') AS boundary_diff;
+```
+
+```text
+ plus_7_days |    plus_1_month     |    elapsed     | day_diff | boundary_diff
+-------------+---------------------+----------------+----------+---------------
+ 2026-03-22  | 2026-02-28 00:00:00 | 1 day 02:05:00 |       17 |             1
+(1 row)
+```
+
+- `date_diff` counts crossed unit boundaries and never returns a fraction; `23:00` to `01:00` the next day crosses one day boundary and returns 1.
+- `'2026-01-31' + INTERVAL '1 month'` lands on `2026-02-28`: month arithmetic clamps to the last day of the target month.
+- `date_sub` and `timestampdiff` do not exist in this instance (`42883`); subtract days with `date - n` and measure duration by subtracting timestamps.
+
+## 9. Time zone conversion
+
+`AT TIME ZONE 'region'` converts an instant to local time in that region (the result is unzoned); the session time zone controls how `TIMESTAMPTZ` displays and how session-zone functions interpret it:
+
+```sql
+SELECT TIMESTAMPTZ '2026-03-15 08:05:00+00' AT TIME ZONE 'Asia/Shanghai' AS shanghai,
+       TIMESTAMPTZ '2026-03-15 08:05:00+00' AT TIME ZONE 'America/New_York' AS new_york,
+       epoch(TIMESTAMPTZ '2026-03-15 08:05:00+00') AS epoch;
+SET TimeZone = 'Asia/Shanghai';
+SELECT TIMESTAMPTZ '2026-03-15 08:05:00+00' AS local_in_shanghai;
+RESET TimeZone;
+```
+
+```text
+      shanghai       |      new_york       |   epoch
+---------------------+---------------------+------------
+ 2026-03-15 16:05:00 | 2026-03-15 04:05:00 | 1773561900
+(1 row)
+
+SET
+   local_in_shanghai
+------------------------
+ 2026-03-15 16:05:00+08
+(1 row)
+
+RESET
+```
+
+- The same instant shows `08:05:00+00` in a UTC session and `16:05:00+08` in a Shanghai session; `epoch` stays `1773561900`.
+- To aggregate days in a business zone, convert with `AT TIME ZONE 'Asia/Shanghai'` first and then `date_trunc('day', ...)`, or set the session zone to the business zone.
+- `SET TimeZone` affects the current session only; each connection sets its own, and `RESET TimeZone` restores the instance default.
+
+## 10. Filters and indexes
+
+Filter time columns with a half-open range, comparing the bare column rather than wrapping it in a function:
+
+```sql
+CREATE OR REPLACE TABLE public.cd_ordered (
+  id BIGINT,
+  created_at TIMESTAMPTZ,
+  status VARCHAR
+);
+INSERT INTO public.cd_ordered VALUES
+  (1, TIMESTAMPTZ '2026-03-14 23:59:59+00', 'done'),
+  (2, TIMESTAMPTZ '2026-03-15 00:00:00+00', 'done'),
+  (3, TIMESTAMPTZ '2026-03-15 12:00:00+00', 'open'),
+  (4, TIMESTAMPTZ '2026-03-16 00:00:00+00', 'done');
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+```
+
+```sql
+DROP INDEX IF EXISTS cd_ordered_created_idx;
+CREATE INDEX cd_ordered_created_idx ON public.cd_ordered USING BTREE (created_at);
+SELECT id, created_at FROM public.cd_ordered
+WHERE created_at >= TIMESTAMPTZ '2026-03-15 00:00:00+00'
+  AND created_at <  TIMESTAMPTZ '2026-03-16 00:00:00+00'
+ORDER BY created_at;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+  Mode  |                         Target                         |                                                                                                                      MetricsJSON
+--------+--------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/defaults/analytics/cd_ordered.lance | {"mode":"create","index_name":"cd_ordered_created_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":1368,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |       created_at
+----+------------------------
+  2 | 2026-03-15 00:00:00+00
+  3 | 2026-03-15 12:00:00+00
+(2 rows)
+```
+
+- The target path, `dataset_version_*` and `size_bytes` in `MetricsJSON` vary by instance, data and execution count; the table above is recorded as measured, and prose relies only on the field names and `SHOW INDEXES`. The example environment uses `/tmp/hyleon-example/defaults` as its default storage root; with `LOCATION` omitted the `analytics` database is created there and its tables land at `<table>.lance` below that directory.
+
+| Form | Recommended | Why |
+| --- | --- | --- |
+| `col >= a AND col < b` | Yes | Explicit bounds; predicate can be pushed down |
+| `col BETWEEN a AND b` | Acceptable | Both ends included; subtract one unit from the upper end |
+| `strftime(col, '%Y-%m-%d') = '2026-03-15'` | No | Wraps the column so indexes are unusable and formats every row |
+| `col::DATE = DATE '2026-03-15'` | No | Same, and it depends on the session zone |
+| `date_trunc('day', col) = ...` | No | Truncates every row; no index access |
+
+- Write bounds as literals with an offset (`+00`) rather than bare text that the server interprets in the session zone.
+- Compute bounds first, then compare: `WHERE col >= TIMESTAMPTZ '...' AND col < TIMESTAMPTZ '...'`.
+- For wide ranges combine with other filters or `LIMIT`; check scan and filter placement with `EXPLAIN` as shown in [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/).
+
+## 11. Error quick reference
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `22P02` | Wrong text format: `'15/03/2026'::DATE`, `to_char` on `TIMESTAMP`, an enum value outside its declaration | Parse explicitly with `strptime`; format with `strftime`; check values |
+| `22008` | Impossible or out-of-range date: `'2026-02-30'::DATE`, `strptime('2026-02-30', ...)` | Clean with `try_cast` and `try_strptime` |
+| `42883` | Function does not exist: `date_sub`, `timestampdiff`, `list_append`, `list_prepend` | Use `date - n`, `date_diff`, `list_concat` |
+| `42804` | Arrow lambda in a list transform or filter | Rewrite as `lambda x: ...` |
+| `42P01` | Object does not exist: `list_position`, `POINT` columns | Expand to compute positions, or use numeric columns |
+| `58030` | Write length differs from the fixed vector declaration; searching or indexing a variable array column | Write values of the declared length; use `FLOAT[N]` for vector columns |
+
+## 12. Related
+
+- [Composite types and four semi-structured values](/en/tutorial/structs-and-lists/)
+- [Date and time functions and bucketing](/en/tutorial/datetime-functions/)
+- [Date and time](/en/tutorial/datetime/)
+- [Date/time special values and nanosecond precision, measured](/en/sql-language/guides/datetime-special-values-and-precision/)
+- [JSON and lists](/en/tutorial/json/)
+- [JSON, list and struct functions](/en/sql-language/function-guides/json-and-lists/)
+- [Data types](/en/sql-language/data-types/)
+- [Data modeling](/en/tutorial/data-modeling/)
+- [Query patterns](/en/tutorial/query-patterns/)
+- [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/)

@@ -1,0 +1,430 @@
+---
+title: Indexes
+description: "Quick start: create indexes, inspect state, read index-aware query output, handle index errors, maintain coverage and drop indexes."
+sidebar:
+  order: 24
+---
+
+## Scope
+
+After [Filtering data](/en/tutorial/filtering/) and [Reading performance with EXPLAIN](/en/tutorial/explain-and-performance/), practise the full index lifecycle: create an index, inspect it, compare query output, handle error branches, maintain coverage, drop and clean up. Full syntax is in [CREATE INDEX](/en/sql-language/ddl/create-index/), [DROP INDEX](/en/sql-language/ddl/drop-index/) and [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/); for how indexes are used see [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/), for a deeper lifecycle see [Index lifecycle](/en/tutorial/index-lifecycle/), and for measured coverage, maintenance and error branches see the [Indexes complete guide](/en/sql-language/guides/indexes/). Output here is captured on the `analytics` database with `psql -X -P pager=off` and trailing spaces stripped; version numbers, `size_bytes`, fragment ids and snapshot ids in `MetricsJSON` vary with instance, data and execution history, so compare against the current output.
+
+## 1. Prepare the example table
+
+Recreate `telemetry` in the `public` schema of the `analytics` database and insert five rows; every index below targets this table:
+
+```sql
+DROP INDEX IF EXISTS telemetry_device_idx;
+DROP TABLE IF EXISTS public.telemetry;
+CREATE OR REPLACE TABLE public.telemetry (id BIGINT, device_id VARCHAR, ts BIGINT, speed DOUBLE);
+INSERT INTO public.telemetry VALUES (1, 'car-01', 1, 12.5), (2, 'car-02', 2, 8.0), (3, 'car-01', 3, 20.0), (4, 'car-02', 4, 10.0), (5, 'car-03', 5, 15.0);
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `DROP INDEX IF EXISTS` and `DROP INDEX` both return a `Count` result set (`(0 rows)`); `IF EXISTS` makes a missing object a no-op instead of an error.
+- `CREATE TABLE` and `INSERT` return a `Count` result table followed by the command tags `CREATE TABLE` and `INSERT 0 5`; that is the default psql shape, so record it as is.
+
+## 2. Create a single-column index
+
+Create a default `BTREE` single-column index on `device_id`. `CREATE INDEX` returns three columns: `Mode`, `Target` and `MetricsJSON`:
+
+```sql
+CREATE INDEX telemetry_device_idx ON public.telemetry USING BTREE (device_id);
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                     MetricsJSON
+--------+----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"create","index_name":"telemetry_device_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":5,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- `Mode` is the build mode, `create` by default; `Target` is the table's dataset path on the server; `MetricsJSON` reports metrics for this build.
+- `rows_indexed` is the number of active rows the index covers; check it against the table row count. `size_bytes`, version numbers and `tasks` vary with environment and data.
+- `USING BTREE` suits equality and range filters; `INVERTED` handles text retrieval and `IVF_FLAT` and its siblings handle vector nearest neighbours.
+- Indexes are single-column today; split multi-column filters into several single-column indexes.
+
+## 3. Inspect index state
+
+Use `SHOW INDEXES FROM <table>` for index name, type, column, indexed rows, size and details; `pg_catalog.pg_indexes` gives the full definition:
+
+```sql
+SHOW INDEXES FROM public.telemetry;
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'telemetry' ORDER BY indexname;
+```
+
+```text
+      index_name      | index_type |  columns  | rows_indexed | size_bytes | details
+----------------------+------------+-----------+--------------+------------+---------
+ telemetry_device_idx | BTREE      | device_id |            5 |       1462 | {}
+(1 row)
+
+      indexname       |                                      indexdef
+----------------------+-------------------------------------------------------------------------------------
+ telemetry_device_idx | CREATE INDEX "telemetry_device_idx" ON "public"."telemetry" USING BTREE (device_id)
+(1 row)
+```
+
+- `SHOW INDEXES FROM` always has the columns `index_name`, `index_type`, `columns`, `rows_indexed`, `size_bytes` and `details`.
+- `SHOW INDEXES` lists live indexes by default; the `INCLUDE DROPPED` syntax is accepted, but in this version it returns no dropped index rows either, so both default and `INCLUDE DROPPED` return 0 rows after `DROP`.
+- `pg_indexes` filters by table name; `indexdef` gives the statement that recreates the index.
+- `details` summarises index parameters; it is an empty object `{}` when there are none.
+
+## 4. Look at index-aware query output
+
+After indexing, query the rows with `device_id = 'car-02'` and compare the plan shape. A filter that only depends on scanned columns is pushed into the scan node:
+
+```sql
+SELECT id, device_id, ts FROM public.telemetry WHERE device_id = 'car-02' ORDER BY id;
+```
+
+```text
+ id | device_id | ts
+----+-----------+----
+  2 | car-02    |  2
+  4 | car-02    |  4
+(2 rows)
+```
+
+```sql
+EXPLAIN SELECT id, device_id, ts
+FROM public.telemetry
+WHERE device_id = 'car-02'
+ORDER BY id;
+```
+
+```text
+  explain_key  |                                     explain_value
+---------------+----------------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                                    +
+               | └── Projection_2, rows=1                                                              +
+               |     └── LanceTableScan_1, path=telemetry.lance, Filters=(device_id = 'car-02'), rows=1+
+               |
+(1 row)
+```
+
+- Query results do not depend on whether an index exists; an index changes the access path and cost, not the rows.
+- In `explain_value`, the scan node carries `Filters=(device_id = 'car-02')`, meaning the predicate is pushed into the scan.
+- There is no separate "index node" in the plan; whether an index applies is visible from the access path, from `EXPLAIN (FORMAT JSON)` details, or by comparing scanned rows before and after indexing, as described in [Reading performance with EXPLAIN](/en/tutorial/explain-and-performance/).
+- Queries with `ORDER BY`, aggregation or a single row return deterministic output that is easy to check.
+
+## 5. Create a second index
+
+A table can carry several single-column indexes. Add one on `ts`; `SHOW INDEXES` lists both by name:
+
+```sql
+CREATE INDEX telemetry_ts_idx ON public.telemetry USING BTREE (ts);
+SHOW INDEXES FROM public.telemetry;
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                   MetricsJSON
+--------+----------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"create","index_name":"telemetry_ts_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":5,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes | details
+----------------------+------------+-----------+--------------+------------+---------
+ telemetry_device_idx | BTREE      | device_id |            5 |       1462 | {}
+ telemetry_ts_idx     | BTREE      | ts        |            5 |       1335 | {}
+(2 rows)
+```
+
+- Index names are unique within a catalog; give each index a distinctive `index_name` so you can inspect, drop and replace it later.
+- Each index has its own `size_bytes` and `rows_indexed`; two indexes are not merged.
+- More indexes add write-time maintenance cost; create what queries need rather than covering every column.
+
+## 6. Common error branches
+
+The error examples below use `\set VERBOSITY sqlstate` to keep only the SQLSTATE, and mark the expected code in an `-- ERROR:` comment:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P07
+CREATE INDEX telemetry_device_idx ON public.telemetry USING BTREE (device_id);
+-- ERROR: 0A000
+CREATE UNIQUE INDEX telemetry_id_uidx ON public.telemetry (id);
+-- ERROR: 0A000
+CREATE INDEX telemetry_multi_idx ON public.telemetry USING BTREE (device_id, ts);
+```
+
+```text
+ERROR:  42P07
+ERROR:  0A000
+ERROR:  0A000
+```
+
+- Creating an existing index name without `IF NOT EXISTS` returns `42P07`; pick another name or use `IF NOT EXISTS` / `replace = true`.
+- Unique indexes are unsupported today and `CREATE UNIQUE INDEX` returns `0A000`; handle uniqueness with strict unique mode plus `ON CONFLICT` or in the application.
+- Multi-column indexes are unsupported today; a column list with more than one column returns `0A000`. Split it into single-column indexes.
+
+Index DDL commits or rolls back with the transaction: an index created inside a transaction is gone after rollback and stays after commit:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+CREATE INDEX telemetry_tx_idx ON public.telemetry USING BTREE (ts);
+ROLLBACK;
+SELECT count(*) AS idx_after_rb FROM pg_indexes WHERE indexname = 'telemetry_tx_idx';
+```
+
+```text
+SET
+BEGIN
+  Mode  |                    Target                    |                                                                                                                   MetricsJSON
+--------+----------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"create","index_name":"telemetry_tx_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":5,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ROLLBACK
+ idx_after_rb
+--------------
+            0
+(1 row)
+```
+
+- Inside a transaction the index build returns the three columns; after `ROLLBACK` `pg_indexes` does not list the index, and it stays after `COMMIT`.
+
+An unsupported index option returns `58030`; check the index type and option names:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+CREATE INDEX telemetry_bad_idx ON public.telemetry USING BTREE (ts) WITH (bogus_option = 1);
+```
+
+```text
+ERROR:  58030
+```
+
+## 7. Drop an index
+
+Drop an index that is no longer needed with `DROP INDEX`; add `IF EXISTS` for idempotent scripts:
+
+```sql
+DROP INDEX telemetry_ts_idx;
+SHOW INDEXES FROM public.telemetry;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes | details
+----------------------+------------+-----------+--------------+------------+---------
+ telemetry_device_idx | BTREE      | device_id |            5 |       1462 | {}
+(1 row)
+```
+
+- `DROP INDEX` returns an empty `Count` result set without an error; `SHOW INDEXES` lists only the remaining index.
+- Dropping a missing index returns `42704`; use `IF EXISTS` for idempotence, which returns the same `Count` result set instead of failing:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+DROP INDEX telemetry_missing_idx;
+```
+
+```text
+ERROR:  42704
+```
+
+- Dropping and rebuilding leaves a window; run at low peak and confirm query plans.
+- Dropping does not immediately reclaim space; run `VACUUM` in maintenance windows.
+
+## 8. Inspect coverage
+
+`pg_catalog.hyleon_index` exposes covered and uncovered fragments: covered is the union of all index segments and uncovered is the table's fragment snapshot minus covered. New writes become fragments after a later write or maintenance refresh, and fragments not yet covered by index segments appear in `uncovered_fragments`:
+
+```sql
+SELECT index_name, index_type, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'telemetry'
+ORDER BY index_name;
+```
+
+```text
+      index_name      | index_type | rows_indexed | covered_fragments | uncovered_fragments
+----------------------+------------+--------------+-------------------+---------------------
+ telemetry_device_idx | BTREE      |            5 | {0}               | {}
+(1 row)
+```
+
+- `covered_fragments` is the union of all index segments, `uncovered_fragments` is the difference; both are `BIGINT[]` of fragment ids for the current version.
+- Both columns vary with instance and execution history; check whether they are empty and how many elements they hold rather than comparing literal ids.
+- `index_type` matches `SHOW INDEXES`; table-level details live in `pg_catalog.hyleon_table`.
+
+## 9. Append coverage and merge segments
+
+After inserting a new row, the index does not cover the new fragment automatically; uncovered fragments appear in `uncovered_fragments` (a single write shows up in the view only after a later write refreshes the snapshot). Use `mode = 'append'` to extend coverage and `mode = 'merge'` to merge segments:
+
+```sql
+INSERT INTO public.telemetry VALUES (6, 'car-03', 6, 22.0);
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```sql
+CREATE INDEX telemetry_device_idx WITH (mode = 'append');
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                                                         MetricsJSON
+--------+----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"append","index_name":"telemetry_device_idx","created":false,"dataset_version_before":7,"dataset_version_after":8,"segments_before":1,"segments_after":2,"rows_indexed":6,"size_bytes":2702,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+```sql
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'telemetry'
+ORDER BY index_name;
+```
+
+```text
+      index_name      | rows_indexed | covered_fragments | uncovered_fragments
+----------------------+--------------+-------------------+---------------------
+ telemetry_device_idx |            6 | {0,1}             | {}
+(1 row)
+```
+
+```sql
+CREATE INDEX telemetry_device_idx WITH (mode = 'merge', num_indices_to_merge = 2);
+```
+
+```text
+ Mode  |                    Target                    |                                                                                                                                 MetricsJSON
+-------+----------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"merge","index_name":"telemetry_device_idx","created":false,"dataset_version_before":8,"dataset_version_after":9,"segments_before":2,"segments_after":1,"rows_indexed":6,"size_bytes":1526,"tasks":1,"new_segments":1,"removed_segments":2,"num_indices_to_merge":2}
+(1 row)
+```
+
+- Maintenance modes take just the index name; `ON` and the column list may be omitted. The `append` `MetricsJSON` reports `requested_fragments`, `added_fragments` and `skipped_fragments`.
+- After the append, `covered_fragments` grows from `{0}` to `{0,1}` and `rows_indexed` from 5 to 6; `requested_fragments` and `added_fragments` in the `append` output name the covered fragment.
+- `merge` folds segments: `segments_before` is 2, `segments_after` is 1, and `removed_segments` is the number of removed segments.
+- `retrain` and `consolidate` apply to vector indexes only; running them on a scalar index returns `42804`.
+- Maintenance statements must run under autocommit; inside an explicit transaction they return `0A000`.
+
+## 10. Rebuild with replace
+
+When the definition or coverage no longer fits, rebuild the same index name with `replace = true`; the index remains present but is rebuilt from the current columns and data:
+
+```sql
+CREATE INDEX telemetry_device_idx ON public.telemetry USING BTREE (device_id) WITH (replace = true);
+SHOW INDEXES FROM public.telemetry;
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                      MetricsJSON
+--------+----------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"create","index_name":"telemetry_device_idx","created":false,"dataset_version_before":9,"dataset_version_after":10,"segments_before":1,"segments_after":1,"rows_indexed":6,"size_bytes":1526,"tasks":1,"new_segments":1,"removed_segments":1}
+(1 row)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes | details
+----------------------+------------+-----------+--------------+------------+---------
+ telemetry_device_idx | BTREE      | device_id |            6 |       1526 | {}
+(1 row)
+```
+
+- A replace build returns `Mode` `create`, `created` `false` and a non-zero `removed_segments`: it is a replacement, not a new index.
+- Confirm the old index is no longer needed and the query impact of the rebuild window before replacing.
+- Replacing is the same `CREATE INDEX` call as the first build, not a separate statement.
+
+## 11. Clean up
+
+Remove the index and the demo table so the instance is left without stray objects:
+
+```sql
+DROP INDEX IF EXISTS telemetry_device_idx;
+DROP TABLE IF EXISTS public.telemetry;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+```
+
+- `DROP TABLE` is a logical delete: data is kept and can be brought back with `RESTORE TABLE`; use `PURGE TABLE` once you are sure it is no longer needed.
+- Use `SHOW INDEXES FROM public.telemetry` to confirm no index remains before dropping the table.
+- After a local instance shuts down, stop the process and remove the temporary directory as described in [Wrap up and next steps](/en/tutorial/next-steps/).
+
+## 12. Index types and limits
+
+| Index type | Suitable queries | Notes |
+| --- | --- | --- |
+| `BTREE` | Equality and range filters | Default type; single column |
+| `INVERTED` | Text retrieval | Inverted index over terms |
+| `NGRAM` | Substring matching | Splits into n-grams |
+| `IVF_FLAT` and others | Vector nearest neighbour | Needs partitions and a distance metric |
+| No index | Scan | Exact results but slower as data grows |
+
+| Limit | Symptom | Action |
+| --- | --- | --- |
+| Single column only | Multiple columns return `0A000` | Split into single-column indexes |
+| Unique indexes unsupported | `CREATE UNIQUE INDEX` returns `0A000` | Strict unique mode with `ON CONFLICT`, or application dedup |
+| Duplicate index name | `42P07` | Pick another name or use `IF NOT EXISTS` |
+| Dropping a missing index | `42704` | Use `IF EXISTS` |
+| Index DDL in explicit transaction | Commits or rolls back with the transaction | Commit to keep, roll back to discard |
+| Unsupported index option | `58030` | Check option names and values |
+| Write to read-only catalog | `25006` | Use a writable catalog; do not retry |
+
+## 13. Checklist
+
+- Index columns match the query filter shape: equality and ranges use `BTREE`, text uses `INVERTED`, vectors use vector indexes.
+- After creating an index, check `rows_indexed` against the table row count with `SHOW INDEXES FROM` and inspect filter placement with `EXPLAIN`.
+- Create few indexes on write-heavy tables; keep only those queries actually use.
+- Give indexes descriptive, catalog-unique names to avoid `42P07` on re-creation.
+- After data changes, inspect `uncovered_fragments` in `pg_catalog.hyleon_index` and run `append`, `merge` or `replace` as needed.
+- Run maintenance and drops under autocommit, outside business peaks.
+- Clean up example objects: drop indexes, drop tables and stop local instances.
+
+## 14. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Are multi-column indexes supported | Only single-column indexes today; split multi-column conditions |
+| Can I create unique indexes | Unsupported today; returns `0A000` |
+| How do I list indexes on a table | Use `SHOW INDEXES FROM <table>`; definitions are in `pg_catalog.pg_indexes` |
+| Why did my query not use an index | Query shape mismatch, functions or casts on columns, or stale statistics |
+| Does dropping an index reclaim space immediately | No; run `VACUUM` in maintenance windows |
+| Can index maintenance run in a transaction | It runs but takes effect immediately and is not rolled back; `DROP INDEX` and `CREATE INDEX` commit or roll back with the transaction |
+| Does an index update automatically on new writes | No; it does not cover new fragments automatically. Use `mode = 'append'` or `OPTIMIZE` inline maintenance |
+| What does `IF NOT EXISTS` do | When the index exists it returns a no-op metric with `created: false` instead of an error |
+
+## 15. Related
+
+- [Filtering data](/en/tutorial/filtering/)
+- [Reading performance with EXPLAIN](/en/tutorial/explain-and-performance/)
+- [Index lifecycle](/en/tutorial/index-lifecycle/)
+- [CREATE INDEX](/en/sql-language/ddl/create-index/)
+- [DROP INDEX](/en/sql-language/ddl/drop-index/)
+- [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/)
+- [Maintenance](/en/administration/maintenance/)
+- [Quick start](/en/tutorial/)

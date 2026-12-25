@@ -1,0 +1,729 @@
+---
+title: 修改与重命名对象：ALTER 语句实测
+description: "快速开始：把 ALTER TABLE 的标准分支与改 schema、改视图名、改序列名、改库名等 ALTER 形态逐条跑一遍，对照每条语句的真实结果、事务边界与 SQLSTATE。"
+sidebar:
+  order: 62
+---
+
+## 本章范围
+
+建好对象之后，下一步几乎总是改它：表改名、加列、删列、换 schema，视图换名，序列换名，库换名。这些动作用 `ALTER` 语句完成，但不同对象的 `ALTER` 支持程度差别很大：有的真正改对象，有的只保留语法、执行阶段返回 `0A000`，有的直接是 `42601`。本页把常见 `ALTER` 逐条跑一遍，每条都给出 `psql -X -P pager=off` 的实测输出，写清返回的命令标签或结果集、事务边界与错误分支。
+
+- 语句页：[ALTER TABLE](/sql-language/ddl/alter-table/)、[ALTER DATABASE](/sql-language/ddl/alter-database/)、[ALTER SCHEMA](/sql-language/ddl/alter-schema/)、[ALTER VIEW](/sql-language/ddl/alter-view/)、[ALTER SEQUENCE](/sql-language/ddl/alter-sequence/)。
+- 表的加列、删列、改列名与改类型：[表结构演进与列变更完整指南](/sql-language/guides/schema-evolution/)。
+- 视图的创建、替换与重命名：[视图完整指南](/sql-language/guides/views-and-view-definitions/)。
+- 库别名的完整实测：[数据库操作指南](/sql-language/guides/databases/)。
+- 对象依赖与删除顺序、删除后的恢复：[对象依赖与删除顺序完整指南](/sql-language/guides/object-dependencies/)、[存储与生命周期](/tutorial/lifecycle/)。
+- 错误码含义与排障动作：[错误码](/appendixes/errors/)、[故障响应演练：从报错到回归](/tutorial/incident-response-drill/)。
+
+示例都在 `analytics` 库下执行，从一块可重跑的准备开始，按顺序执行即可复现。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误分支以 `\set VERBOSITY sqlstate` 开头，只保留 SQLSTATE。部署路径按示例统一写 `/tmp/hyleon-example/...`，实际以部署配置为准。
+
+## 1. 准备：一套可重跑的对象
+
+先切回默认 catalog `hyleon`，清掉上次遗留的 `analytics`，重建库、`public.events` 表并写入两行。这一块可以反复执行，后面的每一节都从这份状态出发：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `CREATE DATABASE`、`DROP DATABASE`、`PURGE DATABASE` 返回服务端真实的结果集（` ok` 列、`----` 分隔线与 `(0 rows)`），按实测照录；`CREATE TABLE` 与 `INSERT 0 2` 是命令标签，`INSERT ... VALUES` 先打印 `Count` 结果集。
+- 先 `DROP` 再 `PURGE`：`DROP` 只置 tombstone，`PURGE` 才移除记录与数据目录；`IF EXISTS` 让准备块可以安全重跑。
+- `events` 两行数据（`id` 1、2）是后面核对改名的基线。
+
+## 2. 总览：哪些 ALTER 真的改对象
+
+先给结论，再用实测逐条验证。下表按“语句 → 形态 → 实测行为”列出本页覆盖的写法，`0A000` 表示执行阶段明确拒绝、`42601` 表示解析阶段就拒绝：
+
+| 语句 | 形态 | 实测行为 | 返回 |
+| --- | --- | --- | --- |
+| `ALTER TABLE` | `RENAME TO` | 改表名 | `ALTER TABLE` |
+| `ALTER TABLE` | `RENAME COLUMN` | 改列名 | `ALTER TABLE` |
+| `ALTER TABLE` | `ADD COLUMN [IF NOT EXISTS]` | 加列 | `ALTER TABLE` |
+| `ALTER TABLE` | `DROP COLUMN [IF EXISTS]` | 删列，列数据一起删除 | `ALTER TABLE` |
+| `ALTER TABLE` | `ALTER COLUMN ... TYPE` | 改列类型 | `ALTER TABLE` |
+| `ALTER TABLE` | `ALTER COLUMN ... SET/DROP NOT NULL` | 改列非空 | `ALTER TABLE` |
+| `ALTER TABLE` | `SET SCHEMA` | 把表行移到另一个 schema | `ok` 结果集 |
+| `ALTER TABLE` | `SWAP WITH` | 交换两个名字指向的对象 | `ok` 结果集 |
+| `ALTER DATABASE` | `SET ALIAS TO` | 登记别名 | `ALTER DATABASE` |
+| `ALTER VIEW` | `RENAME TO` | 改视图名 | `ALTER VIEW` |
+| `ALTER SCHEMA` | `RENAME TO` / `SET` | 一律 `0A000` / `42601` | 错误 |
+| `ALTER SEQUENCE` | `RENAME TO` / 序列选项 | 一律 `0A000` | 错误 |
+| `ALTER TYPE`、`ALTER MACRO` | 任何形态 | `42601` | 错误 |
+| `ALTER INDEX`、`ALTER TRIGGER` | 任何形态 | `42601` | 错误 |
+
+- “真的改对象”的几类都只改元数据存储里的记录或名字指向，不复制数据；表数据集的 `location` 不随改名、换 schema 或交换而移动。
+- 只保留语法、执行阶段拒绝的（`ALTER SCHEMA`、`ALTER SEQUENCE`）要在语句页里看替代做法；解析阶段就拒绝的（`ALTER TYPE`、`ALTER MACRO`、`ALTER INDEX`、`ALTER TRIGGER`）根本不要写进迁移脚本。
+- 语句页给出各自的语法图与参数；本页只做横向对照，讲清哪些形态能组合、事务边界在哪、错误分支怎么读。
+
+## 3. ALTER TABLE：改表名与改列名
+
+改表名只改表行的名字，`location` 与对象 id 不变，已有数据照常可读。把 `events` 改名为 `events_old`，再把它的 `label` 列改名为 `name`，最后用 `information_schema.columns` 核对列定义：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events RENAME TO events_old;
+ALTER TABLE public.events_old RENAME COLUMN label TO name;
+SELECT table_name, column_name, data_type, is_nullable
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events_old'
+ORDER BY ordinal_position;
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;
+```
+
+```text
+SET
+ALTER TABLE
+ALTER TABLE
+ table_name | column_name |     data_type     | is_nullable
+------------+-------------+-------------------+-------------
+ events_old | id          | bigint            | YES
+ events_old | name        | character varying | YES
+(2 rows)
+
+ table_name
+------------
+ events_old
+(1 row)
+```
+
+- `ALTER TABLE <表> RENAME TO <新名>` 返回命令标签 `ALTER TABLE`；改名后旧名字立刻失效，`information_schema.tables` 里只剩新名字。
+- `RENAME COLUMN` 同样返回 `ALTER TABLE`；列顺序不变，`is_nullable` 保持 `YES`。
+- 表改名不影响数据：列定义查询仍能看到两列，下一节的查询也照常返回两行。
+
+### 改回名字并加列
+
+改回 `events`，再加一列 `status`。`ADD COLUMN IF NOT EXISTS` 在列已存在时直接成功，不报错、不改定义：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events_old RENAME TO events;
+ALTER TABLE public.events ADD COLUMN IF NOT EXISTS status VARCHAR;
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+ALTER TABLE
+ALTER TABLE
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ name        | character varying
+ status      | character varying
+(3 rows)
+```
+
+- 新列追加在列清单末尾，已有列的定义不变；新列的旧行取 NULL。
+- 不带 `IF NOT EXISTS` 的 `ADD COLUMN` 遇到已存在的列返回 `58030`，不要靠它判断列是否已存在。
+- 改完列名后旧列名立刻失效，`SELECT old_name` 报 `42703`；查 `information_schema.columns` 确认新列名。
+
+### 删列与改非空
+
+`DROP COLUMN` 删除列定义，列里的数据一并丢弃；`ALTER COLUMN ... SET/DROP NOT NULL` 只改列的 `is_nullable` 属性：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events DROP COLUMN IF EXISTS status;
+ALTER TABLE public.events ALTER COLUMN name SET NOT NULL;
+ALTER TABLE public.events ALTER COLUMN name DROP NOT NULL;
+SELECT column_name, is_nullable
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ column_name | is_nullable
+-------------+-------------
+ id          | YES
+ name        | YES
+(2 rows)
+```
+
+- `DROP COLUMN IF EXISTS` 对存在的列返回 `ALTER TABLE`；列被删除后不再出现在 `information_schema.columns` 里，列里的数据也一起丢弃。
+- `SET NOT NULL` 与 `DROP NOT NULL` 都返回 `ALTER TABLE`；示例最后停在 `DROP NOT NULL`，两列都允许 NULL。
+- 删列不可恢复：要保留的数据先 `COPY` 出去或备份，`DROP COLUMN` 之后没有 `RESTORE` 列的操作。
+
+### 改列类型
+
+`ALTER COLUMN <列> TYPE <类型>` 改列的声明类型，返回 `ALTER TABLE`；下面的 `VARCHAR` 与 `VARCHAR(100)` 在当前版本落成普通字符类型，`data_type` 仍是 `character varying`，已有行保留：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events ALTER COLUMN name TYPE VARCHAR;
+ALTER TABLE public.events ALTER COLUMN name TYPE VARCHAR(100);
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'events'
+ORDER BY ordinal_position;
+SELECT id, name FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ALTER TABLE
+ALTER TABLE
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ name        | character varying
+(2 rows)
+
+ id | name
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+- 改类型返回 `ALTER TABLE`，已有行保留；`VARCHAR(100)` 没有长度截断，`data_type` 仍显示 `character varying`。
+- 表上有索引时 `ALTER COLUMN ... TYPE` 返回 `0A000`（见[ALTER TABLE](/sql-language/ddl/alter-table/) 的限制），先 `DROP INDEX` 再改。
+- 改类型是有风险的动作：不兼容的值会在转换时报错，先备份或用事务包起来验证。
+
+## 4. ALTER TABLE：换 schema 与交换名字
+
+这两类不属于标准 `ALTER TABLE`，是 Hyleon 的自有分支，返回 `ok` 结果集而不是命令标签；并且都必须在自动提交下执行。
+
+### 把表移到另一个 schema
+
+先建 `app` schema，再用 `ALTER TABLE public.events SET SCHEMA app` 把表行移过去。只改表行的 `schema_name`，数据集位置不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS app;
+ALTER TABLE public.events SET SCHEMA app;
+SELECT table_schema, table_name
+FROM information_schema.tables
+WHERE table_schema = 'app' AND table_name = 'events';
+SELECT schema_name, object_name, location
+FROM pg_catalog.pg_relations
+WHERE object_type = 'table' AND object_name = 'events';
+```
+
+```text
+SET
+CREATE SCHEMA
+ ok
+----
+(0 rows)
+
+ table_schema | table_name
+--------------+------------
+ app          | events
+(1 row)
+
+ schema_name | object_name |                 location
+-------------+-------------+-------------------------------------------
+ app         | events      | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `SET SCHEMA` 返回 `ok` 结果集（` ok`、`----`、`(0 rows)`），不要按命令标签判断成功。
+- 移动后表出现在 `app` schema；`location` 仍是建表时记录的绝对路径，数据集没搬家。
+- 目标 schema 不存在返回 `42P01`；代码里写全限定名，移动后按新名访问。
+
+### 交换两个名字指向的对象
+
+`SWAP WITH` 不复制数据，只交换两个表名各自指向的对象。同一 schema 下建 `s_a`（一行）与 `s_b`（两行）做对照，交换后两表的名字对调、数据跟着指向走：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.s_a;
+PURGE TABLE IF EXISTS public.s_a;
+DROP TABLE IF EXISTS public.s_b;
+PURGE TABLE IF EXISTS public.s_b;
+CREATE TABLE public.s_a (id BIGINT, label VARCHAR);
+INSERT INTO public.s_a VALUES (1, 'one');
+CREATE TABLE public.s_b (id BIGINT, label VARCHAR);
+INSERT INTO public.s_b VALUES (2, 'two'), (3, 'three');
+ALTER TABLE public.s_a SWAP WITH public.s_b;
+SELECT 's_a' AS tbl, count(*) AS rows FROM public.s_a
+UNION ALL SELECT 's_b', count(*) FROM public.s_b
+ORDER BY tbl;
+SELECT object_name, location
+FROM pg_catalog.pg_relations
+WHERE object_type = 'table' AND object_name IN ('s_a', 's_b')
+ORDER BY object_name;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ ok
+----
+(0 rows)
+
+ tbl | rows
+-----+------
+ s_a |    2
+ s_b |    1
+(2 rows)
+
+ object_name |                location
+-------------+----------------------------------------
+ s_a         | /tmp/hyleon-example/analytics/s_b.lance
+ s_b         | /tmp/hyleon-example/analytics/s_a.lance
+(2 rows)
+```
+
+- `SWAP WITH` 返回 `ok` 结果集；交换前 `s_a` 一行、`s_b` 两行，交换后互换成两行与一行。
+- 两行的 `location` 跟着名字走：`s_a` 指向原 `s_b` 的数据集，`s_b` 指向原 `s_a` 的数据集；交换的是名字指向哪个数据集，数据集文件没动。
+- `SWAP WITH` 跨 schema 也能用：两行的 `schema_name` 一起对调（`app.events` 与另一个 schema 的表交换后，行所属的 schema 与对象名都变了）；想让表留在原 schema，就在同一个 schema 里交换。
+- 两个表必须在同一个 catalog，跨 catalog 交换返回 `0A000`；目标不存在返回 `42P01`；自己和自己交换返回 `40001`。
+
+### 事务里拒绝自有分支
+
+`SET SCHEMA` 与 `SWAP WITH` 在显式事务里返回 `0A000`，只能自动提交执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+ALTER TABLE app.events SET SCHEMA public;
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+ALTER TABLE public.s_a SWAP WITH public.s_b;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- 事务里执行自有分支返回 `0A000`，失败事务要先 `ROLLBACK` 才能继续。
+- 标准分支（`RENAME TO`、`ADD COLUMN`、`RENAME COLUMN` 等）在事务里可执行并随事务提交或回滚，见第 8 节。
+
+## 5. ALTER VIEW：改视图名
+
+视图改名只改名字，不改定义，也不复制数据。建视图 `events_v`（读 `app.events`，即上一节移动后的表），改名为 `events_view`，再用 `pg_views` 核对，旧名字立刻不可用：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE VIEW public.events_v AS SELECT id, name FROM app.events;
+ALTER VIEW public.events_v RENAME TO events_view;
+SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT count(*) AS rows FROM public.events_view;
+```
+
+```text
+SET
+CREATE VIEW
+ALTER VIEW
+  viewname
+-------------
+ events_view
+(1 row)
+
+ rows
+------
+    2
+(1 row)
+```
+
+- `ALTER VIEW` 返回命令标签 `ALTER VIEW`；视图名在 catalog 内唯一，旧名字立刻失效。
+- 目标名已被占用返回 `42P07`；视图不存在返回 `42P01`，带 `IF EXISTS` 则直接成功。
+- `ALTER VIEW ... AS <查询>` 是 `42601`；要换定义先 `DROP VIEW` 再 `CREATE VIEW`，或用 `CREATE OR REPLACE VIEW`。
+
+视图名撞上已有的表或视图都返回 `42P07`，旧名字不存在返回 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+ALTER VIEW public.events_view RENAME TO s_a;
+-- ERROR: 42P01
+ALTER VIEW public.events_v RENAME TO events_again;
+```
+
+```text
+SET
+ERROR:  42P07
+ERROR:  42P01
+```
+
+- 第一条把视图改名成已有表的同名 `s_a`，被 `42P07` 拒绝；第二条用已经失效的旧名 `events_v` 做源，报 `42P01`。
+- 视图名与表名共用同一命名空间，改名后新名字不能和已有对象重名。
+
+## 6. ALTER SCHEMA 与 ALTER SEQUENCE：只保留语法
+
+这两条语句解析器接受，但执行阶段一律拒绝。`ALTER SCHEMA ... RENAME TO` 与 `ALTER SEQUENCE` 的改参数、改名都返回 `0A000`，`SET`/`RESET` 选项返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS archive;
+-- ERROR: 0A000
+ALTER SCHEMA archive RENAME TO archive_v2;
+-- ERROR: 42601
+ALTER SCHEMA archive SET search_path = public;
+```
+
+```text
+SET
+CREATE SCHEMA
+ERROR:  0A000
+ERROR:  42601
+```
+
+- `ALTER SCHEMA ... RENAME TO` 无论 schema 存在与否、带不带 `IF EXISTS` 都返回 `0A000`；`SET`/`RESET` 选项一律 `42601`。
+- 要改 schema 名：建新 schema、重建或迁移对象、删旧 schema；语句页给出完整替代路径。
+
+`ALTER SEQUENCE` 的序列选项与改名同样只保留语法，`RESTART` 与 `SET` 写法是 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SEQUENCE public.events_seq;
+-- ERROR: 0A000
+ALTER SEQUENCE public.events_seq INCREMENT BY 5;
+-- ERROR: 0A000
+ALTER SEQUENCE IF EXISTS no_such_seq INCREMENT BY 2;
+-- ERROR: 42601
+ALTER SEQUENCE public.events_seq RESTART WITH 50;
+```
+
+```text
+SET
+CREATE SEQUENCE
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  42601
+```
+
+- `ALTER SEQUENCE` 无论目标序列存在与否、带不带 `IF EXISTS`，改参数或 `RENAME TO` 都返回 `0A000`；`RESTART [WITH n]` 与 `SET` 不在语法里，返回 `42601`。
+- 要改序列参数：用新参数建序列并切换默认值，再删旧序列；语句页给出完整替代路径。
+
+## 7. 事务边界：哪些 ALTER 随事务回滚
+
+标准 `ALTER TABLE` 分支（`RENAME TO`、`ADD COLUMN`、`RENAME COLUMN` 等）在显式事务里执行，并随事务提交或回滚；回滚后对象名与列定义恢复原样。Hyleon 自有分支（`SET SCHEMA`、`SWAP WITH`）在事务内返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+ALTER TABLE app.events ADD COLUMN IF NOT EXISTS note VARCHAR;
+ALTER TABLE app.events RENAME COLUMN name TO title;
+ALTER TABLE app.events RENAME TO events_tx;
+SELECT table_name, column_name
+FROM information_schema.columns
+WHERE table_name LIKE 'events%'
+ORDER BY table_name, column_name;
+ROLLBACK;
+SELECT table_name, column_name
+FROM information_schema.columns
+WHERE table_name LIKE 'events%'
+ORDER BY table_name, column_name;
+```
+
+```text
+SET
+BEGIN
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ table_name  | column_name
+-------------+-------------
+ events      | id
+ events      | name
+ events_view | id
+ events_view | name
+(4 rows)
+
+ROLLBACK
+ table_name  | column_name
+-------------+-------------
+ events      | id
+ events      | name
+ events_view | id
+ events_view | name
+(4 rows)
+```
+
+- 事务里三条 `ALTER TABLE` 都返回命令标签 `ALTER TABLE`；回滚后表名、列名与列定义都恢复原样，`note` 列不存在，没有半成品。
+- `RENAME TO` 这类标准分支失败时不会留下中间状态；需要原子地改多个对象时把它们放进同一个事务，一起提交或一起回滚。
+- 显式事务里执行 `SET SCHEMA`/`SWAP WITH` 的拒绝见第 4 节；`ALTER DATABASE`、`ALTER VIEW` 等语句不参与事务，直接落盘。
+
+## 8. 错误分支：SQLSTATE 速查
+
+下面的块把常见错误集中在一次执行里：改到同一 schema 里已被占用的名字、源对象不存在、列不存在、语句不支持。给每条语句上方标了预期 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE app.events_dup (id BIGINT);
+-- ERROR: 42P07
+ALTER TABLE app.events RENAME TO events_dup;
+-- ERROR: 42P01
+ALTER TABLE public.no_such_table RENAME TO nope;
+-- ERROR: 58030
+ALTER TABLE app.events RENAME COLUMN no_such_col TO c2;
+-- ERROR: 42601
+ALTER TYPE mood RENAME TO mood2;
+-- ERROR: 42601
+ALTER INDEX events_idx RENAME TO events_idx2;
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  42P07
+ERROR:  42P01
+ERROR:  58030
+ERROR:  42601
+ERROR:  42601
+```
+
+- `42P07`：目标名已被占用；换一个不冲突的新名字再试。
+- `42P01`：源对象不存在或已经改名；先查 `pg_relations` 的 `state` 再决定是否 `RESTORE`。
+- `58030`：列不存在（`RENAME COLUMN`、`DROP COLUMN`、`ALTER COLUMN` 用的是同一个错误码，不是标准 `42703`）；核对 `information_schema.columns`。
+- `42601`：没有 `ALTER TYPE`、`ALTER MACRO`、`ALTER INDEX`、`ALTER TRIGGER` 语句；删除后重建，或用语句页给出的替代路径。
+- 只读 catalog 上的任何 `ALTER` 写入返回 `25006`，读、`SHOW` 与 `EXPLAIN` 照常。
+
+### 事务里的错误
+
+事务里执行被拒绝的 `ALTER` 不改变对象，但失败状态要保持到 `ROLLBACK`；在失败事务里继续发语句一律 `25P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 42601
+ALTER TYPE mood RENAME TO mood2;
+ROLLBACK;
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'app' AND table_name = 'events' ORDER BY table_name;
+```
+
+```text
+SET
+BEGIN
+ERROR:  42601
+ROLLBACK
+ table_name
+------------
+ events
+(1 row)
+```
+
+- 失败的 `ALTER` 返回错误行后事务进入失败状态；`ROLLBACK` 让会话回到正常，对象没有任何改动。
+- 自动化脚本按 SQLSTATE 分支：`0A000`/`42601` 是不支持，换路径；`42P07`/`42P01` 先核对对象状态；`25006` 换可写 catalog。
+
+## 9. ALTER DATABASE：给库登记别名
+
+`ALTER DATABASE <库> SET ALIAS TO <别名>` 给库登记一个别名。设置后 `pg_database` 里同时出现原名与别名两行：别名行的 `location` 为空，原名行保留原 `location`；之后用别名 `USE`，`current_database()` 返回别名：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+ALTER DATABASE analytics SET ALIAS TO analytics_alias;
+SELECT datname, state, location, ownership
+FROM pg_catalog.pg_database
+WHERE datname LIKE 'analytics%'
+ORDER BY datname;
+USE analytics_alias;
+SELECT current_database();
+```
+
+```text
+SET
+ALTER DATABASE
+     datname     | state |           location           | ownership
+-----------------+-------+------------------------------+-----------
+ analytics       | live  | /tmp/hyleon-example/analytics | managed
+ analytics_alias | live  |                              |
+(2 rows)
+
+SET
+ current_database()
+--------------------
+ analytics_alias
+(1 row)
+```
+
+- `SET ALIAS TO` 返回命令标签 `ALTER DATABASE`，不是 `ok` 结果集；别名行 `state` 为 `live`，`location` 与 `ownership` 为空。
+- 用别名 `USE` 后 `current_database()` 返回别名；原名行仍在，`location` 与 `ownership` 保持原值。
+- **设置别名后旧名字不再能 `USE`**（`USE analytics` 报找不到 catalog），表和视图要用别名访问；这是当前版本的行为，搬脚本时把库名换成别名。
+- 已经设过别名的库再设一次、或目标名已被占用，返回 `42804`；库不存在且不带 `IF EXISTS` 也返回 `42804`。
+- 当前版本没有 `ALTER DATABASE ... SET LOCATION` 与改 `ENDPOINT` 的写法；位置与端点在 `CREATE DATABASE` 时定下，要改只能删库重建。
+- 别名行不能用 `DROP DATABASE`/`PURGE DATABASE` 清理（库名不存在返回 `42P01`）；把别名再设回原名（`ALTER DATABASE analytics_alias SET ALIAS TO analytics`）可以让 `analytics` 恢复可用。
+
+`SET ALIAS TO` 重复设置会返回 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 42804
+ALTER DATABASE analytics SET ALIAS TO analytics_alias;
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+把别名再设回原名，`analytics` 恢复可用；之后的清理按原名做：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+ALTER DATABASE analytics_alias SET ALIAS TO analytics;
+USE analytics;
+SELECT current_database();
+```
+
+```text
+SET
+ALTER DATABASE
+SET
+ current_database()
+--------------------
+ analytics
+(1 row)
+```
+
+- `ALTER DATABASE analytics_alias SET ALIAS TO analytics` 返回命令标签 `ALTER DATABASE`；之后 `USE analytics` 与 `current_database()` 都回到原名。
+- 这是当前版本收回别名的唯一办法：没有 `DROP ALIAS` 语句，别名行也不能被 `DROP DATABASE`/`PURGE DATABASE` 清掉。
+
+## 10. 清理与回归
+
+演练完成即清理：先 `DROP` 再 `PURGE`，确认没有残留：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname LIKE 'analytics%' ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+- `DROP DATABASE` 与 `PURGE DATABASE` 都返回 `ok` 结果集；`PURGE` 不可逆，执行前确认对象与路径。
+- 清理后 `pg_database` 的过滤查询返回带表头的 `(0 rows)`；这是清干净的结果，不是报错。
+- 每类改名的回归用例写成三行：改名前对象名 → 执行 `ALTER` → 改名后查到新名、旧名返回 `42P01`。
+
+### 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| `RENAME TO` 后旧名字查不到 | 正常；改名后旧名字立刻失效，用新名字限定或 `USE` 新库名 |
+| `SET SCHEMA` 返回 `ok` 而不是标签 | Hyleon 自有分支返回 `ok` 结果集；按结果集判断成功 |
+| 为什么 `ALTER SEQUENCE` 报 `0A000` | 当前版本未实现改参数与改名；用新建序列切换替代 |
+| 为什么 `ALTER TYPE` 报 `42601` | 没有这条语句；删除后重建，或用枚举类型页的替代路径 |
+| 改列名后 `SELECT` 报 `42703` | 旧列名已失效；查 `information_schema.columns` 确认新列名 |
+| `ALTER TABLE ... TYPE` 报 `0A000` | 表上有索引；先 `DROP INDEX`，改完再重建 |
+| 事务里 `SET SCHEMA` 报 `0A000` | 自有分支必须在自动提交下执行；`ROLLBACK` 后重跑 |
+| `USE` 原库名报找不到 catalog | 库已设别名；用别名 `USE`，或把别名设回原名 |
+| 改名会不会搬数据 | 不会；`location` 不变，只改名字指向 |
+| 改坏了想恢复 | `RENAME TO` 改回去；列定义删除后无法 `RESTORE`，只能重建 |
+
+## 11. 限制
+
+- 本页覆盖的是对象名字与结构定义类 `ALTER`；会话参数用 `SET`/`RESET`，见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+- 只读 catalog 上的 `ALTER` 写入返回 `25006`，读与 `SHOW` 照常；只读边界见[只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)。
+- 索引的替换重建与向量重训不在 `ALTER INDEX` 里，用 `CREATE INDEX` 的维护模式；见[索引完整指南](/sql-language/guides/indexes/)。
+- `MetricsJSON`、`size_bytes` 与版本号随每次执行变化；页面只说明字段含义，不把数值当契约。
+- 错误消息原文可能随版本调整；用于回归的只有 SQLSTATE 与预期结果。
+
+## 12. 相关
+
+- [ALTER TABLE](/sql-language/ddl/alter-table/)
+- [ALTER DATABASE](/sql-language/ddl/alter-database/)
+- [ALTER SCHEMA](/sql-language/ddl/alter-schema/)
+- [ALTER VIEW](/sql-language/ddl/alter-view/)
+- [ALTER SEQUENCE](/sql-language/ddl/alter-sequence/)
+- [表结构演进与列变更完整指南](/sql-language/guides/schema-evolution/)
+- [视图完整指南](/sql-language/guides/views-and-view-definitions/)
+- [数据库操作指南](/sql-language/guides/databases/)
+- [对象依赖与删除顺序完整指南](/sql-language/guides/object-dependencies/)
+- [存储与生命周期](/tutorial/lifecycle/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

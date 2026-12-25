@@ -1,0 +1,676 @@
+---
+title: 元数据存储与 catalog
+description: 元数据存储如何记录对象身份、生命周期状态、并发修改与统计信息。
+sidebar:
+  order: 3
+---
+
+元数据存储记录是对象的控制面：每个 database、schema、table 与 index 都有一条记录，说明它是什么、在哪里、处于什么状态。表数据不在元数据里，元数据只回答对象是否存在、位置在哪、能否写入。本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+catalog 与元数据存储是两回事：catalog 是 SQL 里用 `USE analytics`、`catalog_name` 与 `catalog.schema.table` 引用的数据库容器；对象的记录存在元数据存储里，`pg_relations`、`pg_database` 这些 system catalog 视图只是读它的入口。
+
+本页里的三个词各自只指一件事：catalog 是数据库容器，system catalog 是只读系统视图，元数据存储是记录存放处。页面里说“元数据存储记录”“元数据存储行”时指本页描述的对象记录；说“catalog 的存储根”时指相对位置解析的基准；说“system catalog 显示”时指视图里看到的值。固定写法见[书写约定](/preface/conventions/)与[术语表](/appendixes/glossary/)。
+
+## 记录内容
+
+| 对象 | 记录内容 |
+| --- | --- |
+| database、schema、table | 名字、父对象、存储位置、生命周期状态、清理时间 |
+| index | 名字、类型、列、参数、行数、大小与同步快照 |
+| statistics | 当前数据版本的行数摘要与收集时间 |
+| 函数 | 名字、参数与返回类型、所用函数库、是否停用 |
+
+对象按 database → schema → table → index/statistics 组织。表记录存储位置与统计信息；索引和统计信息跟随表，没有独立生命周期。
+
+索引与表的同步快照：`hyleon_table` 保存 `dataset_version`、`location` 与 `fragments`（当前 fragment 清单），`hyleon_index` 保存 `dataset_version`、`metadata`（索引段 metadata）、`covered_fragments` 与 `uncovered_fragments`。这些字段由当前数据集版本清单（manifest）同步得到，不独立定义语义；SQL 通过 `pg_catalog.hyleon_index` 与 `pg_catalog.hyleon_table` 查询覆盖与未覆盖 fragment。`rows_indexed` 与 `size_bytes` 从同步后的段覆盖与文件列表计算：部分覆盖时 `rows_indexed` 只计被覆盖 fragment 的活跃行数，`size_bytes` 来自当前段文件列表。
+
+| 部分 | 内容 |
+| --- | --- |
+| 对象身份 | object id、限定名（catalog、schema、name）与类型 |
+| 位置 | 对象位置；相对路径按 catalog 的存储根解析 |
+| 状态 | `live`、`dropped`、`purged`，以及状态转换时间 |
+| 数据版本 | 表当前数据集版本；database 与 schema 行为空 |
+| 统计摘要 | 最近一次 `ANALYZE TABLE` 写的行数与空间摘要 |
+| fragment 缓存 | 表当前版本的 fragment 明细（`fragments_json`）与缓存版本；读取时与当前 manifest 版本比较，不一致就重建 |
+| 扩展列 | 状态、位置、版本与摘要由元数据存储行投影成 system catalog 的扩展列 |
+
+- 存储位置是 database 的身份：同一位置只允许一个读写注册，可以再登记只读副本；位置的写法会先规范化，结尾分隔符、重复分隔符与 file URI 指向同一目录。
+- schema 与 table 的位置可以相对 catalog 的存储根，读写时解析成绝对路径；实例管理的 catalog 有独立位置，只读副本 catalog 指向其他实例或外部存储。
+- 名字与位置分开维护：名字用于解析，位置决定数据在哪；位置规范化后相同即视为同一位置。元数据存储里的对象记录只读，对象变更一律通过 SQL 语句完成；状态转换与位置变更在同一条 DDL 里完成。
+
+## 记录列实测
+
+`pg_catalog.pg_relations` 直接暴露生命周期行的字段；用 `DESCRIBE` 看列名与类型（输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉）：
+
+```sql
+\set VERBOSITY sqlstate
+DESCRIBE pg_catalog.pg_relations;
+```
+
+```text
+   column_name   | column_type | null | key | default | extra
+-----------------+-------------+------+-----+---------+-------
+ object_type     | VARCHAR     | YES  |     |         |
+ catalog_name    | VARCHAR     | YES  |     |         |
+ schema_name     | VARCHAR     | YES  |     |         |
+ object_name     | VARCHAR     | YES  |     |         |
+ object_id       | BIGINT      | YES  |     |         |
+ state           | VARCHAR     | YES  |     |         |
+ location        | VARCHAR     | YES  |     |         |
+ dataset_version | VARCHAR     | YES  |     |         |
+(8 rows)
+```
+
+- `object_type`、`catalog_name`、`schema_name` 与 `object_name` 标识一行；`object_id` 是内部 id；`state` 是生命周期状态；`location` 与 `dataset_version` 是存储字段。
+- 该视图里的 `dataset_version` 是 `VARCHAR`（`hyleon_table`/`hyleon_index` 的 `dataset_version` 列是 `BIGINT`）；database 与 schema 行的这一列为空。
+
+## 生命周期状态
+
+| 状态 | 含义 | 能否按名访问 |
+| --- | --- | --- |
+| `live` | 正常对象 | 可以 |
+| `dropped` | 已删除但记录与数据保留 | 不能 |
+| `purged` | 已物理清理，记录与数据都删除 | 不能 |
+
+- `DROP` 是逻辑删除：对象不可见，但记录与数据保留，可用 `RESTORE` 取回；`RESTORE` 恢复为 `live`，身份与位置不变。
+- `PURGE` 是唯一不可逆操作：只接受已删除对象，删除记录与数据，并拒绝仍有其他对象引用的数据集。
+- 只读 catalog（`ownership = "read-only"`）拒绝对其对象的写入与表对象状态转换，报 `25006`；这是 catalog 的声明，不是元数据存储的形态（见下文“只读声明与元数据存储”）。名字解析只匹配 `live` 对象；`dropped` 对象要按状态查询或带 include 选项列出；`CREATE` 不复活 tombstone，同名对象处于 `dropped` 时创建报 `42P07`。
+
+| 阶段 | 元数据存储记录 | 数据 | 可见性 |
+| --- | --- | --- | --- |
+| 创建 | 新增 live 行 | 数据集前缀可新建 | 立即可见 |
+| 写入 | 更新数据版本字段 | 提交新版本 | 提交后可见 |
+| DROP | 状态改为 dropped | 保留 | 按名不可见，system catalog 可查 |
+| RESTORE | 状态改回 live | 保留 | 恢复可见 |
+| PURGE | 删除行 | 删除数据 | 不可恢复 |
+
+并发修改与一致性：DDL 读取对象记录后带着版本条件写回；期间若有其他语句先改了同一条记录，本次写入报 `40001`，客户端可重试或先重新读取对象状态；重名报 `42P07`，对象不存在按操作报 `42P01`、`3D000` 或 `3F000`。
+
+- 同一对象的 DDL 串行执行；并发 DDL 中后到者看到先到者提交后的状态。自动提交下单条语句是原子更新，按语句边界提交。
+- 显式事务里的修改按事务整体提交：事务写过的表与对象在同一个提交序号上一起可见，失败或回滚时版本与数据一起回到提交前；事务记录见下文“事务记录”。提交时写一个新提交序号，再把事务内各张表的新版本登记为可见。
+- 写入数据时先提交数据集新版本，再更新记录里的版本字段；提交失败时回滚已经写下的数据版本，记录与数据保持提交前的一致，客户端可整体重试。
+- 客户端读到的是记录快照，不保证读到正在提交中的版本；system catalog 查询不加锁，长查询看到的是开始时的视图。
+
+## 统计信息
+
+- `ANALYZE TABLE` 为当前数据版本写一行摘要，记录行数与收集时间；`DELETE`、`OPTIMIZE` 这类写出新版本的语句让旧摘要不再代表当前数据，`pg_class.reltuples` 返回 NULL，直到再次执行；只追加数据的 `INSERT` 不会让摘要失效。
+- 每张表保留最近若干条摘要，保留数量可以按表配置；列级统计不收集，`pg_stats` 是空视图；统计摘要与数据版本绑定。
+- 写入与 DDL 通过各自的提交路径更新数据版本与元数据存储记录；元数据只存位置和版本，不存表数据。对外的 system catalog 扩展列与 `SHOW` 查询读到的就是这些记录，写入后以最新提交为准。
+
+## 统计摘要实测
+
+建演示表并写入两行，先查 `reltuples`（新版本没有摘要，返回空），再执行 `ANALYZE TABLE public.stats_demo;` 并复查：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.stats_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.stats_demo VALUES (1, 'a'), (2, 'b');
+SELECT reltuples::BIGINT AS reltuples_before FROM pg_catalog.pg_class WHERE relname = 'stats_demo';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ reltuples_before
+------------------
+
+(1 row)
+```
+
+执行 `ANALYZE TABLE public.stats_demo;` 后，摘要行写入当前数据版本；再查同一列：
+
+```sql
+USE analytics;
+SELECT reltuples::BIGINT AS reltuples_after FROM pg_catalog.pg_class WHERE relname = 'stats_demo';
+```
+
+```text
+SET
+ reltuples_after
+-----------------
+               2
+(1 row)
+```
+
+- `ANALYZE TABLE` 本身会返回一行分析摘要（catalog、schema、table、行数、片段数、`disk_bytes` 与当前快照标识）；这里只截取 `pg_class.reltuples` 的前后对照。
+- 之后若 `DELETE` 或 `OPTIMIZE` 写出新版本，`reltuples` 会再次变为空，直到重新执行统计；只追加的 `INSERT` 不会。
+
+## 写入路径
+
+1. DDL 在元数据存储里插入或更新记录，状态转换与位置变更同时写。
+2. 写入数据时先提交数据集新版本，再更新记录的版本字段。
+3. 删除是状态转换加数据标记，不立即移除文件。
+4. 维护语句根据记录找到数据集，更新摘要与空间统计。
+5. fragment 明细缓存按需重建：查询 `pg_class.fragments_json` 时比较缓存版本与当前 manifest 版本，不一致时读取 manifest 并写回缓存。
+6. 显式事务里的写入先登记事务与参与者记录，提交时一起登记可见性并更新各表的版本字段；回滚时删除事务记录，版本字段回到提交前的值，见下一节。
+
+## 事务记录
+
+显式事务的状态单独记在元数据存储里：事务本身、事务修改过的每张表、每个提交的可见性，以及待回收的 GC 任务各有一组记录。这些记录不在 system catalog 视图里暴露，客户端能观察到的只有行为结果：提交前事务内读到的版本号、提交后的版本、回滚后回到的值，以及事务标识 `current_transaction_id()`。
+
+| 记录 | 内容 | 可观察到的效果 |
+| --- | --- | --- |
+| 事务 | 事务标识、状态（进行中 / 已提交 / 已中止）、快照序号与提交序号、创建与更新时间 | `current_transaction_id()` 在事务内保持不变；`COMMIT` 或 `ROLLBACK` 之后换新值 |
+| 参与者 | 事务修改的每张表、事务前版本、事务内新版本、数据集位置、写入形态 | 提交后各表的 `dataset_version` 一起变为事务内看到的版本号；回滚后一起回到事务前 |
+| 可见性 | 每个表在每个提交序号上的数据集版本与位置 | 哪些版本对外可见；`pg_relations.dataset_version` 与 `hyleon_table.dataset_version` 读到同一版本 |
+| 提交 | 最近一次提交的提交序号与提交时间 | 提交序号随每次提交递增；事务内的版本号只在提交后对其他会话可见 |
+| GC 任务 | 待回收的版本、数据集路径与认领租约 | 由 `hyleon_transaction_gc()` 认领并执行，见[维护](/administration/maintenance/) |
+
+- 事务内的 `UPDATE` 之后 `pg_relations.dataset_version` 就显示事务内版本号；`ROLLBACK` 后回到事务前的值，并且不消耗版本号，下一个提交拿到同一个编号。逐块实测见[数据写入与片段缓存](/internals/writes-and-fragments/)的事务写入路径。
+- 事务记录只随显式事务写入；自动提交的语句不留下事务行。事务的清理与陈旧事务的回收由 `hyleon_transaction_gc()` 完成，保留窗口由 `[transaction]` 配置键决定。
+- 只读 catalog 上的写入在进入执行前就被拒绝（`25006`），不写事务记录；数据库级 DDL、生命周期与维护语句不能进显式事务（`0A000`）。
+
+## 对外展示
+
+对象与状态通过 system catalog 展示：`pg_class`、`pg_database`、`pg_namespace` 带状态与位置列，`pg_relations` 汇总生命周期对象，`SHOW` 提供快捷列表。具体列与用法见[system catalog](/internals/system-catalogs/)。
+
+| 问题 | 看哪里 |
+| --- | --- |
+| 记录里有哪些字段 | system catalog 与本文的扩展列 |
+| 记录什么时候写入、如何并发 | 本文的写入路径与并发 |
+| 对象能不能恢复 | system catalog 的 state 与生命周期页 |
+
+## 只读声明与元数据存储
+
+只读不是元数据存储的另一种形态，而是某个 catalog 的声明：`ownership = "read-only"` 写在部署配置的 `[[catalog]]` 条目上，读出来是 `pg_database.ownership` 与 `pg_database.state`。元数据存储是实例共享的，同一实例里可写与只读 catalog 并排存在；`hyleon`、`hyleon_ro` 与 `analytics` 三者的 ownership 在同一张 `pg_database` 表里可以直接对照：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+```
+
+- `ownership` 一列把可写与只读放在同一实例的同一条记录面上：`analytics` 与 `hyleon` 是 `managed`，`hyleon_ro` 是只读声明；元数据存储里没有第二个“只读”开关。
+- 切到只读 catalog 后，对自身对象的写入与建表仍返回 `25006`；对象先解析，解析不到时报 `42P01`，两者顺序与普通会话一致：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 25006
+CREATE SCHEMA staging;
+-- ERROR: 42P01
+INSERT INTO public.events VALUES (1, 'alpha');
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  42P01
+```
+
+- 同一个会话、同一个元数据存储，切回可写 catalog 后写入照常成功；只读声明拦的是目标 catalog，不是元数据存储，也不是会话：
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (3, 'gamma');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+```
+
+- 只读 catalog 的会话里也能对别的 catalog 做全限定写入：`USE hyleon_ro;` 之后执行 `INSERT INTO analytics.public.events ...` 成功；`25006` 只在目标 catalog 是只读声明时出现。
+- 只读 catalog 拒绝的是写表数据与表对象 DDL；`CREATE DATABASE`、`DROP DATABASE` 与 `PURGE DATABASE` 这类 catalog 级语句按目标数据库归属判断，不属于元数据存储的只读开关，见[只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)。
+- 排查时先看 `pg_database.ownership`：`read-only` 换可写 catalog 或改部署声明；`managed` 上仍报 `25006` 时再查会话是否只读事务或只读会话。
+
+## 状态转换实测
+
+在演示表上走一遍建立、删除、恢复、再删除与清理，并在每步查 `pg_relations` 的 state；输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.meta_demo (id BIGINT);
+DROP TABLE public.meta_demo;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'meta_demo';
+RESTORE TABLE public.meta_demo;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'meta_demo';
+DROP TABLE public.meta_demo;
+PURGE TABLE public.meta_demo;
+SELECT count(*) AS rows FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'meta_demo';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+DROP TABLE
+ object_type | object_name |  state
+-------------+-------------+---------
+ table       | meta_demo   | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ table       | meta_demo   | live
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ rows
+------
+    0
+(1 row)
+```
+
+- `DROP` 后记录仍在 `pg_relations`，state 为 `dropped`，按名访问不可见；`RESTORE` 把同一行恢复为 `live`，身份与位置不变。
+- `PURGE` 只接受已删除对象：对 `live` 表直接 `PURGE` 会被拒绝（报错）；清理后 `pg_relations` 不再有该行。
+- 这些语句在自动提交下执行；显式事务里数据库级 DDL 报 `0A000`，见[事务与写入语义](/sql-language/guides/transactions/)。
+- 对象状态的可见性以 `pg_relations` 与 `pg_database` 为准；`SHOW` 快捷语句只返回 live 对象。
+
+## 记录查询实测
+
+用 system catalog 查看 catalog 与对象记录（输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉）：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+SELECT datname, state, location FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+  datname  | state |           location
+-----------+-------+------------------------------
+ analytics | live  | /tmp/hyleon-example/analytics
+(1 row)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+```
+
+- `pg_database` 给出 catalog 的身份、状态与位置，但只列 `state = 'live'` 的库；`pg_relations` 汇总 database、schema、table 的生命周期行与 state，`dropped` 的库只在 `pg_relations` 里出现。两者读的都是元数据存储记录。
+- 需要更多列（归属、统计摘要、空间）时查 `pg_class`、`pg_database` 或 `SHOW` 快捷语句；只读 catalog 的记录同样可读。
+
+| 记录组成 | 在哪里查 |
+| --- | --- |
+| 对象身份 | `pg_relations` 的 object_type、catalog_name、schema_name、object_name；catalog 用 `pg_database.datname` |
+| 位置 | `pg_database.location`；表位置按 system catalog 的位置列 |
+| 状态 | `pg_database.state`（只列 live）、`pg_relations.state`（含 dropped） |
+| 统计与片段 | `pg_class.reltuples`、`fragments`、`disk_bytes`、`fragments_json` |
+| 归属 | `pg_database.ownership` |
+| 索引记录 | `pg_indexes` 的 indexname、indexdef；覆盖快照查 `pg_catalog.hyleon_index` 与 `pg_catalog.hyleon_table` |
+
+## 位置归一化实测
+
+归一化后指向同一目录的写法属于同一个数据库位置；对同一归一化位置再执行 `CREATE DATABASE IF NOT EXISTS` 会成功并保留已有注册。先带尾斜杠建库，再用 `file://` URI 重复建库并查看记录（输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉）：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS norm_demo;
+PURGE DATABASE IF EXISTS norm_demo;
+CREATE DATABASE IF NOT EXISTS norm_demo LOCATION '/tmp/hyleon-example/norm-demo/';
+CREATE DATABASE IF NOT EXISTS norm_demo LOCATION 'file:///tmp/hyleon-example/norm-demo';
+SELECT datname, location, state FROM pg_catalog.pg_database WHERE datname = 'norm_demo';
+DROP DATABASE IF EXISTS norm_demo;
+PURGE DATABASE IF EXISTS norm_demo;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+  datname  |           location           | state
+-----------+------------------------------+-------
+ norm_demo | /tmp/hyleon-example/norm-demo | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 两次建库都返回一行 `ok` 结果集；尾斜杠与 `file://` URI 都归一化成同一个记录位置 `/tmp/hyleon-example/norm-demo`，第二次 `IF NOT EXISTS` 不改动已有注册。
+- `DROP DATABASE` 保留一条 dropped 记录；`PURGE DATABASE` 删掉该行及其目录，所以这段可以重复执行。
+
+## 数据版本实测
+
+`pg_relations` 为每个 live 对象记录 catalog 的 `location` 与当前的 `dataset_version`；`UPDATE`、`DELETE` 与维护语句推进版本标识，只追加的 `INSERT` 停在当前版本。先建一张只有一行的新表并查看记录（输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉）：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.ver_demo;
+PURGE TABLE IF EXISTS public.ver_demo;
+CREATE OR REPLACE TABLE public.ver_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.ver_demo VALUES (1, 'first');
+SELECT object_type, object_name, state, location, dataset_version
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND object_name IN ('public', 'ver_demo')
+ORDER BY object_type, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ object_type | object_name | state |                  location                   |      dataset_version
+-------------+-------------+-------+---------------------------------------------+----------------------------
+ schema      | public      | live  | /tmp/hyleon-example/analytics/public         |
+ table       | ver_demo    | live  | /tmp/hyleon-example/analytics/ver_demo.lance | lance-version:000000000002
+(2 rows)
+```
+
+- schema 行的 `dataset_version` 是空：它不是数据集；table 行记录数据集目录 `.../ver_demo.lance` 与一个版本标识。
+- `CREATE DATABASE` 与 `PURGE TABLE` 返回服务端的一行 `ok` 结果集；`DROP TABLE` 即使 `IF EXISTS` 什么都没跳过也打印命令标签；`CREATE OR REPLACE TABLE` 重建表并重置其数据版本。
+
+再写一行、更新它、删除它，每一步之后读取 `dataset_version`：
+
+```sql
+USE analytics;
+INSERT INTO public.ver_demo VALUES (2, 'second');
+SELECT object_name, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'ver_demo';
+UPDATE public.ver_demo SET label = 'updated' WHERE id = 1;
+SELECT object_name, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'ver_demo';
+DELETE FROM public.ver_demo WHERE id = 2;
+SELECT object_name, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'ver_demo';
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ object_name |      dataset_version
+-------------+----------------------------
+ ver_demo    | lance-version:000000000002
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ object_name |      dataset_version
+-------------+----------------------------
+ ver_demo    | lance-version:000000000004
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ object_name |      dataset_version
+-------------+----------------------------
+ ver_demo    | lance-version:000000000007
+(1 row)
+```
+
+- `INSERT ... VALUES` 会返回一个 `Count` 结果集和 `INSERT 0 N` 命令标签；`UPDATE` 与 `DELETE` 只打印各自的命令标签。`UPDATE`、`DELETE` 同样推进版本，即使没有写出新文件：删除会以 delete marker 的形式记在新版本上。
+- 记录里的版本是维护语句和读者共同对比的单一值；写入之后旧的统计摘要仍绑定在之前的版本上（见[统计摘要实测](#统计摘要实测)）。
+- 版本标识的取值取决于内部提交次数，请把它当计数器而不是固定字面量。
+
+`ANALYZE TABLE` 读取当前版本并为它写一行摘要；再查记录确认版本没有变化：
+
+```sql
+USE analytics;
+ANALYZE TABLE public.ver_demo;
+SELECT object_name, state, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'ver_demo';
+```
+
+```text
+SET
+  catalog  | schema |  table   | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+----------+-----------+----------------+------------+----------------------------
+ analytics | public | ver_demo |         1 |              1 |      79123 | lance-version:000000000007
+(1 row)
+
+ object_name | state |      dataset_version
+-------------+-------+----------------------------
+ ver_demo    | live  | lance-version:000000000007
+(1 row)
+```
+
+- `ANALYZE TABLE` 返回它写入的摘要行，`snapshot_id` 与记录的 `dataset_version` 一致；统计不写数据，所以版本不变。
+- `disk_bytes` 与版本标识的取值随实例和数据变化；输出结构才是约定。
+
+## 索引与片段记录实测
+
+索引与片段的同步快照可以从只读视图 `pg_catalog.hyleon_table` 与 `pg_catalog.hyleon_index` 读取；同样的值也以 `fragments` 与 `fragments_json` 显示在 `pg_class` 上。建表、加一个 BTREE 索引并查这三个对象（输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉）：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b');
+CREATE INDEX events_kind_idx ON public.events USING BTREE (kind);
+SELECT table_name, dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';
+SELECT index_name, index_type, dataset_version, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE table_name = 'events';
+SELECT relname, reltuples, fragments, disk_bytes, fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_kind_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ table_name | dataset_version | fragments
+------------+-----------------+-----------
+ events     |               4 | {0}
+(1 row)
+
+   index_name    | index_type | dataset_version | covered_fragments | uncovered_fragments
+-----------------+------------+-----------------+-------------------+---------------------
+ events_kind_idx | BTREE      |               4 | {0}               | {}
+(1 row)
+
+ relname | reltuples | fragments | disk_bytes |                  fragments_json
+---------+-----------+-----------+------------+---------------------------------------------------
+ events  |           |         1 |       1669 | [{"fragment_id":0,"num_rows":2,"disk_bytes":637}]
+(1 row)
+```
+
+- `hyleon_table` 以 fragment id 列表显示表的 `fragments`（这里是 `{0}`）；`hyleon_index` 显示索引行，`covered_fragments` 为 `{0}`、`uncovered_fragments` 为空，表示索引覆盖了唯一的 fragment。
+- `pg_class.fragments`（整数计数）与 `pg_class.fragments_json`（带 `num_rows` 与 `disk_bytes` 的 fragment 条目）暴露同一快照；`reltuples` 在当前版本上执行 `ANALYZE TABLE` 之前为空。
+- 索引视图里的 `rows_indexed` 与 `size_bytes` 只计被覆盖 fragment 的活跃行；索引建立之后写入的新 fragment 会出现在 `uncovered_fragments`，直到索引维护模式覆盖它。
+
+## 元数据分工
+
+| 问题 | 看元数据 | 看数据 |
+| --- | --- | --- |
+| 对象在不在 | 是 | 否 |
+| 数据在哪 | 是（位置） | 否 |
+| 有多少行 | 摘要估算 | 是（实际扫描） |
+| 空间占用 | 位置与摘要 | 是（空间函数） |
+| 能不能删 | 状态与引用 | 否 |
+
+排障时先查元数据确认对象与状态，再查数据确认内容与空间。记录里的位置与版本是排障的第一手证据；对象记录只读，需要改状态时按语句页走 DDL 或维护语句。
+
+## 排查对象状态
+
+| 现象 | 检查 | 处理 |
+| --- | --- | --- |
+| 对象找不到 | `pg_relations` 里是否有该对象，状态是否为 `live` | 查 state；dropped 需 `RESTORE` |
+| CREATE 报 `42P07` | 同名对象处于 dropped | 换名，或先 `RESTORE`/`PURGE` |
+| 对象不可见 | 状态不是 live | 查 `pg_relations` 的 state |
+| 位置不对 | 对象的 `location` 与 catalog 的存储根 | 核对位置与规范化后的路径 |
+| 版本不前进 | 写入是否提交成功，记录版本字段是否更新 | 重查 `pg_relations` 确认提交 |
+| 空间数字不动 | 是否执行过维护语句，空间函数按当前版本计算 | 确认口径与维护 |
+| 查询结果旧 | 读的是旧版本或摘要过期 | 确认版本，必要时 `ANALYZE` |
+| 改名后旧名仍能查到 | 客户端缓存或改名未提交 | 重查 `pg_relations`，确认提交 |
+| 只读报 `25006` | catalog ownership 为只读 | 换可写 catalog |
+
+## 状态核对
+
+| 目的 | 查询或方式 | 关注点 |
+| --- | --- | --- |
+| 看 catalog 与状态 | `SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;` | live、只读副本与位置 |
+| 看对象与状态 | `SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;` | dropped 对象与 tombstone |
+| 看表位置与版本 | `SELECT object_name, location, dataset_version FROM pg_catalog.pg_relations WHERE object_name = 'events';` | 位置与当前数据版本 |
+| 看统计摘要 | `SELECT relname, reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';` | `reltuples` 为空说明当前版本未统计 |
+| 看对象列定义 | `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'events' ORDER BY ordinal_position;` | 类型与列顺序 |
+| 查对象是否存在 | `SELECT count(*) FROM pg_catalog.pg_relations WHERE object_name = 'events' AND state = 'live';` | 结果 1 表示可按名解析 |
+| 查已删除对象 | `SELECT object_name, state FROM pg_catalog.pg_relations WHERE state = 'dropped' ORDER BY object_name;` | 是否可 `RESTORE` |
+
+| 核对项 | 期望 |
+| --- | --- |
+| 创建 after DROP 同名对象 | 返回 `42P07`，直到 `RESTORE` 或 `PURGE` |
+| 对 live 对象 `PURGE` | 拒绝（`55000`） |
+| 对只读副本做状态转换 | 返回 `25006` |
+| 并发 DDL 撞旧版本 | 返回 `40001`，可重试 |
+| 删除后按名查询 | 返回 `42P01` |
+| 新版本写入后查 `reltuples` | 为空，直到再次 `ANALYZE TABLE` |
+| 恢复后对象状态 | 回到 `live`，位置与身份不变 |
+
+- 每次状态转换、改名、移动或恢复后核对 `pg_relations` 的 `state`、`location` 与 `dataset_version`，确认记录与预期一致。
+- `location` 规范化后相同的两个注册视为同一位置，读写注册与只读注册不要指向同一位置。
+- 排障记录包含对象限定名、状态、位置、数据版本与关键 SQLSTATE，不记录凭据。
+
+## 相关
+
+- [架构总览](/internals/architecture/)
+- [数据存储](/internals/data-plane/)
+- [system catalog](/internals/system-catalogs/)
+- [DROP DATABASE](/sql-language/ddl/drop-database/)
+- [事务与写入语义](/sql-language/guides/transactions/)
+- [维护](/administration/maintenance/)

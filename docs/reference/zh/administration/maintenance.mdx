@@ -1,0 +1,572 @@
+---
+title: 维护
+description: OPTIMIZE、VACUUM、ANALYZE TABLE 与索引维护模式的实测流程：输出字段、空间变化、版本语义、错误分支与维护窗口编排。
+sidebar:
+  order: 6
+---
+
+## 本章范围
+
+Hyleon 没有后台自动维护：不主动执行语句，旧文件与索引碎片就会一直留着。本页按“执行一次维护窗口”的顺序组织：先给三条维护语句与索引维护模式的共同规则、准备示例与逐条实测，再讲维护如何改变空间与版本、索引维护怎么补齐覆盖、维护窗口怎么排、失败怎么判定，最后收在限制、SQLSTATE 与相关页面。单条语句的完整语法、选项与全部错误见各自页面：
+
+- [OPTIMIZE](/sql-language/other-statements/optimize/)
+- [VACUUM](/sql-language/other-statements/vacuum/)
+- [CREATE INDEX](/sql-language/ddl/create-index/)（索引维护模式）
+- [ANALYZE TABLE](/sql-language/other-statements/analyze-table/)
+
+事务 GC 通过表函数显式执行，供 Kubernetes Job 或维护客户端调用：
+
+```sql
+SELECT * FROM hyleon_transaction_gc();
+```
+
+它中止超过 `transaction_timeout_seconds` 的非终态事务，按保留窗口裁剪可见版本历史，并认领执行 `version`、`dataset_path`、`memwal_tx`、`memwal_compact`、`memwal_sstable` 等 GC task；成功返回 `status=ok`。GC task 一次只认领一个，认领租约长度由 `gc_task_claim_seconds` 决定（默认 3600 秒），没有心跳续租；失败任务增加 attempts 并留给下一次 Job。普通 hyleon-server 只处理读写与显式维护请求，不启动后台作业；索引构建、fragment compaction、版本回收分别通过 `CREATE INDEX`、`OPTIMIZE`、`VACUUM` 的维护 Job 执行。PostgreSQL metadata service 支持并发 Job（按 `claimed_by` 认领；Kubernetes Job 可能重试或重叠，仍需要认领与过期回收），本地文件后端的元数据存储数据由单个进程独占，只能由单进程或停机窗口执行。完整的表函数形态、三个设置的实测值与调度建议见本页的[事务 GC 实测](#事务-gc-实测)。
+
+## 共同规则
+
+```text
+OPTIMIZE [TABLE] <表名或数据集路径> [FRAGMENTS <fragment 列表或 WHERE 条件>] [WITH (...)];
+VACUUM [TABLE] <表名或数据集路径> [WITH (...)];
+CREATE INDEX <索引名> [WITH (mode = 'append' | 'merge' | 'retrain' | 'consolidate', ...)];
+ANALYZE TABLE <表名>;
+```
+
+- 目标写表名（按 `search_path` 解析）或数据集路径；`TABLE` 关键字可选。不带目标的 `OPTIMIZE` 与 `VACUUM` 作用于当前数据库的全部 `live` 表；写成 `OPTIMIZE TABLE` / `VACUUM TABLE` 后必须给目标。
+- `OPTIMIZE` 后可加 `FRAGMENTS` 子句，按 fragment 编号列表或 `WHERE` 表达式选择片段；可同时写 `WITH (...)`，语法与选项见 [OPTIMIZE](/sql-language/other-statements/optimize/)。
+- 索引维护用 `CREATE INDEX` 的模式，只写索引名（索引是 catalog 下的派生对象），`ON` 可省略；旧的 `OPTIMIZE INDEX` 独立语句已删除。`ANALYZE TABLE` 只写表名。
+- 三条维护语句都返回 `Operation`、`Target`、`MetricsJSON` 三列（`ANALYZE TABLE` 返回 7 列摘要）；`CREATE INDEX` 各模式返回 `Mode`、`Target`、`MetricsJSON` 三列。
+- `OPTIMIZE`、`VACUUM`、`ANALYZE TABLE` 在自动提交下执行，显式事务内返回 `0A000`；索引维护模式（`CREATE INDEX ... WITH (mode = 'append' | 'merge')`）在事务内可以执行，但改动立即生效、不随事务回滚，放在自动提交下更稳妥。只读副本/catalog 上写入或维护返回 `25006`；语句被客户端取消返回 `57014`。
+- 维护语句只写新版本，不物理删除旧文件；空间回收由 `VACUUM` 负责。不带 `VACUUM` 的 `OPTIMIZE` 不会让磁盘占用下降。
+
+## 准备示例（实测）
+
+以下所有示例共用同一份准备数据：建 `analytics` 库与 `public.events`，写入三行再加一行，删掉一行制造待物化的删除，最后建 `events_idx`。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；`\set VERBOSITY sqlstate` 让错误只显示 SQLSTATE。`DROP INDEX IF EXISTS`、`DROP TABLE IF EXISTS` 与 `PURGE TABLE IF EXISTS` 让准备块可以反复执行：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+INSERT INTO public.events VALUES (4, 'delta');
+DELETE FROM public.events WHERE id = 2;
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- 输出把后面用到的几种形态一次展示全：`CREATE DATABASE`、`PURGE TABLE` 返回单行 `ok` 结果集（不是占位符，照录）；`USE`、`DROP TABLE`、`CREATE TABLE`、`DELETE` 返回命令标签；`INSERT ... VALUES` 返回 `Count` 结果集后再跟 `INSERT 0 N` 标签。
+- `CREATE INDEX events_idx ... (id)` 在创建时就返回 `Mode` 表，`created` 为 `true`、`dataset_version_before/after` 说明这次建索引把数据集版本推进了一步；`rows_indexed` 是索引覆盖的活跃行数（这里是 3，不含已删除的那一行）。
+- 此时表里剩 3 行（`id` 为 1、3、4），但数据文件里带着一条尚未物化的删除：这是后续 `OPTIMIZE` 要处理的对象。`size_bytes`、`dataset_version_*`、`segments_*` 与 `Target` 随数据与执行次数变化，正文只解释字段含义。
+
+## 空间口径实测
+
+先读一次维护前的三项空间口径，这是对比所有改动动作的基线：
+
+```sql
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_total_relation_size('analytics.public.events') AS total_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |       77380 |              1509
+(1 row)
+```
+
+| 函数 | 返回什么 | 什么时候变 |
+| --- | --- | --- |
+| `pg_relation_size` | 当前版本 live 数据占用的字节 | 写版本、压实后变化 |
+| `pg_total_relation_size` | 表在存储上的总占用（含旧版本文件） | 写版本后上升，`VACUUM` 后下降 |
+| `pg_reclaimable_bytes` | `VACUUM` 能回收的字节 | 写版本后上升，`VACUUM` 后归零 |
+
+- 三个函数都按表名或数据集路径调用，返回 `BIGINT`；列名用 `AS` 别名后按别名输出。
+- 只写不回收的表 `reclaimable_bytes` 会持续上升；健康的维护窗口结束时它应回落到 0。
+- 字节数随实例、数据布局与执行次数变化；这里给的是本次实测的值，判断时看趋势与是否归零，不跨实例比较绝对值。
+
+## OPTIMIZE 实测
+
+对准备块留下的表执行带目标的 `OPTIMIZE`，紧接着读空间口径：
+
+```sql
+OPTIMIZE TABLE analytics.public.events;
+```
+
+```text
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+```
+
+```sql
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_total_relation_size('analytics.public.events') AS total_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |       82043 |              5155
+(1 row)
+```
+
+- `OPTIMIZE` 做数据压实：合并小片段、物化删除、重写文件，产生新的数据集版本。`MetricsJSON` 把各阶段结果压成一层对象：`fragment_compaction` 下是 `fragments_removed`、`fragments_added`、`files_removed`、`files_added`；跳过的阶段写 `null`。
+- 对照维护前的读数：`live_bytes` 不变，`total_bytes` 与 `reclaimable_bytes` 都上升。这不是回归——`OPTIMIZE` 只产生新版本，旧的文件仍然占着空间，要等 `VACUUM` 回收。
+- `fragments_removed` 表示参与本次压实的源片段数，`fragments_added` 是压实后的目标片段数；`files_removed`、`files_added` 是文件计数。本次压实把带删除的片段重写成一个目标片段：移除 1 个源片段、新增 1 个目标片段，文件从 2 个变成 1 个。
+- `OPTIMIZE ... FRAGMENTS ...` 只让选中的 fragment 参与片段压实；列表、`WHERE` 条件与其他阶段的行为见 [OPTIMIZE](/sql-language/other-statements/optimize/)。
+- `OPTIMIZE` 必须在自动提交下执行；显式事务内返回 `0A000`。
+
+## VACUUM 实测
+
+压实之后紧接着回收：删除保留集合之外的旧版本与无引用文件：
+
+```sql
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":8156,"old_versions":7,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":69413,"mem_wal_wal_entries_removed":1}
+(1 row)
+```
+
+```sql
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_total_relation_size('analytics.public.events') AS total_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |        4474 |                 0
+(1 row)
+```
+
+- `VACUUM` 删除保留集合之外的旧版本与无引用文件，不合并数据片段；回收后 `reclaimable_bytes` 归零，`total_bytes` 回落到接近 `live_bytes`。
+- `MetricsJSON` 的 `bytes_removed` 与 `old_versions` 是旧版本回收计数；表默认开启缓冲写入（MemWAL），同一行还带 `mem_wal_generations_removed`、`mem_wal_bytes_removed` 与 `mem_wal_wal_entries_removed`，没有可清理的 WAL 时为 0。
+- `VACUUM` 的选项（`retain_n_versions`、`older_than_seconds`、`delete_unverified` 等）见 [VACUUM](/sql-language/other-statements/vacuum/)；裸 `VACUUM` 作用于当前库全部 `live` 表，`VACUUM TABLE` 必须带目标。
+- 只跑 `OPTIMIZE` 会留下旧文件；只跑 `VACUUM` 不会整理片段：两者都必须做，顺序是先压实后回收。
+
+## ANALYZE TABLE 实测
+
+回收完成后写一行统计摘要，让后面的计划与空间核对有依据：
+
+```sql
+ANALYZE TABLE analytics.public.events;
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |       4474 | lance-version:000000000008
+(1 row)
+```
+
+- 返回 7 列摘要：`catalog`、`schema`、`table`、`row_count`、`fragment_count`、`disk_bytes` 与 `snapshot_id`；`row_count` 是活跃行数（已删除的行不计入），`disk_bytes` 与 `snapshot_id` 对应这次写下的版本。
+- `ANALYZE TABLE` 为当前版本写一行摘要；`DELETE`、`OPTIMIZE` 这类写出新版本的语句让旧摘要不再服务，`pg_class.reltuples` 变为 NULL，直到再次分析；只追加数据的 `INSERT` 不会让摘要失效。
+- `ANALYZE TABLE` 不收集列统计，`pg_stats` 始终为空；不带 `TABLE` 的 `ANALYZE` 走通用处理，不写这份摘要。
+- `snapshot_id` 与 `disk_bytes` 随当前版本变化；不要把某一次的数值当作固定契约，用列名与含义做判断。
+
+## 事务 GC 实测
+
+`hyleon_transaction_gc()` 是普通表函数，返回单行单列 `status`，值为 `ok`；它清理的是事务层面的遗留，不改变任何数据表的内容。它做四件事：
+
+1. 中止超过 `transaction_timeout_seconds` 的非终态事务（已开始但既没提交也没回滚的陈旧事务）。
+2. 按 `snapshot_retention_seconds` 保留窗口裁剪可见版本历史与清理点之前的旧数据集版本，需要时生成 `version` 回收任务。
+3. 对长时间未压实的缓冲写入（WAL）提交生成 `memwal_compact` 任务；对压实点之前的缓冲写入段生成 `memwal_sstable` 清理任务。
+4. 认领并执行 `version`、`dataset_path`、`memwal_tx`（`memwal_tx:<事务号>`）、`memwal_compact`、`memwal_sstable` 等 GC task；每次调用一次认领一个，直到没有待处理任务或达到单次调用处理上限。
+
+它必须自动提交执行，显式事务里返回 `0A000`；不在 `[metadata]` 配置元数据存储时（例如只挂内存库的实例）是空操作，仍返回 `status=ok`。在验证实例的 `analytics` 库上执行一次：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM hyleon_transaction_gc();
+```
+
+```text
+ status
+--------
+ ok
+(1 row)
+```
+
+- 返回列只有 `status` 一列，取值固定为 `ok`；成功与“没有可清理的内容”都返回 `ok`，没有单独的“空跑”标志。
+- 显式事务里调用返回 `0A000`，拿到结果后要 `ROLLBACK` 结束事务：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+SELECT * FROM hyleon_transaction_gc();
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+三个配置键在启动时写成同名全局 SQL 设置，当前生效值可以用 `SHOW` 读出来；验证实例的 `config.example.toml` 写的是 300 秒、2592000 秒（30 天）与 300 秒：
+
+```sql
+SHOW hyleon_transaction_timeout_seconds;
+SHOW hyleon_transaction_snapshot_retention_seconds;
+SHOW hyleon_transaction_gc_task_claim_seconds;
+```
+
+```text
+ hyleon_transaction_timeout_seconds
+-----------------------------------
+                               300
+(1 row)
+
+ hyleon_transaction_snapshot_retention_seconds
+----------------------------------------------
+                                      2592000
+(1 row)
+
+ hyleon_transaction_gc_task_claim_seconds
+-----------------------------------------
+                                     300
+(1 row)
+```
+
+- `hyleon_transaction_timeout_seconds` 对应 `[transaction] transaction_timeout_seconds`，默认 86400；必须大于 0，上限 `3153600000`（100 年）。
+- `hyleon_transaction_snapshot_retention_seconds` 对应 `snapshot_retention_seconds`，默认 2592000；0 表示关闭按时间保留，上限 `3153600000`（100 年）。它决定可见版本历史留多久：窗口内的提交仍可作为可见快照点，更早的提交不再保留，对应版本的旧数据集版本交给 `version` GC task 回收。
+- `hyleon_transaction_gc_task_claim_seconds` 对应 `gc_task_claim_seconds`，默认 3600；它是 GC task 的认领租约长度，认领后没有心跳续租，租约过期后任务可被别的调用再次认领，上限 `3153600000`（100 年）。
+- 三个设置与 `hyleon_transaction_gc()` 和快照读取共用上限 `3153600000`：超出的值 `SET` 本身接受，但读取时 `hyleon_transaction_gc()` 与时间旅行快照读取报 `Invalid Input Error: <设置名> must be between <下限> and 3153600000, <值> given`；这是为了让 `now ± seconds` 的 64 位秒数运算不溢出。
+- 上面三个值是 `config.example.toml` 里的写法；不写 `[transaction]` 节时按默认值 86400、2592000、3600 启动。核对时以 `SHOW` 与 `pg_settings` 的实际值为准，不要把示例数值当默认值。
+
+会话级调整：三个设置都可以在会话里 `SET` 做临时覆盖，只影响当前连接调用 `hyleon_transaction_gc()` 时读到的值。下面把认领租约临时缩短到 10 秒：
+
+```sql
+\set VERBOSITY sqlstate
+SET hyleon_transaction_gc_task_claim_seconds = 10;
+SHOW hyleon_transaction_gc_task_claim_seconds;
+RESET hyleon_transaction_gc_task_claim_seconds;
+```
+
+```text
+SET
+ hyleon_transaction_gc_task_claim_seconds
+-----------------------------------------
+                                      10
+(1 row)
+
+RESET
+```
+
+- 三个设置的取值单位都是秒，类型是整数；`SET` 写非整数返回 `22P02`。
+- `RESET` 把 `hyleon_transaction_timeout_seconds` 与 `hyleon_transaction_gc_task_claim_seconds` 回到内置默认值 86400 与 3600，而不是部署配置文件里写的值：验证实例的 `config.example.toml` 写了 300，`SET` 后再 `RESET` 会看到 86400 与 3600。持久值以配置文件为准，不要在业务路径依赖 `RESET` 恢复配置值；要恢复部署值就重连会话。这是当前版本 `RESET` 的实测行为，升级后请用 `SHOW` 复核对。
+- `hyleon_transaction_*` 是 `[transaction]` 配置键写入的全局设置，不是只读设置：会话里能 `SET`，重启后回到配置文件；`hyleon_metadata_pool_size` 则是部署级只读，`SET` 与 `RESET` 都返回 `55P02`。
+
+GC task 的可观察性：待认领与已认领的任务行在元数据存储的 GC task 记录表里，不在可查询的 system catalog 视图里暴露；`hyleon_transaction_gc()` 的返回值也只有 `status`，看不到本次认领、清理了多少任务。核对 GC 是否生效，看的是它间接影响的对象状态与空间（见[数据维护完整指南](/sql-language/guides/data-maintenance/)与[存储与生命周期](/administration/storage-and-lifecycle/)），以及 GC task 认领失败时的日志，而不是查询表函数返回值。
+
+调度建议：`hyleon_transaction_gc()` 同样没有后台自动执行，由 Kubernetes Job 或维护客户端按窗口显式调用：
+
+| 场景 | 建议 |
+| --- | --- |
+| 事务长时间不结束 | 按最长的业务事务留足 `transaction_timeout_seconds`，让 GC 中止并清理陈旧事务 |
+| 快照保留 | `snapshot_retention_seconds` 覆盖最长的只读快照或迁移窗口；设 0 关闭按时间保留 |
+| 多 Job 并发 | 认领按 `gc_task_claim_seconds` 过期，`claim_expires_at` 到期后任务可再次认领；不要靠并发抢占同一任务来加速 |
+| 本地文件后端 | 元数据存储文件由单个进程独占，GC 只能在该进程内或停机窗口执行；PostgreSQL 后端支持多个 Job 并发认领 |
+| 与备份的关系 | GC 会回收旧版本文件与清理点之前的版本历史；备份窗口内不要同时运行 GC，或把 `snapshot_retention_seconds` 留到覆盖备份保留期 |
+
+## 索引维护实测
+
+写入新的一行后，索引出现覆盖缺口：`append` 模式把新片段补进索引，`merge` 模式整理已有段，两者都返回 `Mode` 表。先看一次追加覆盖：
+
+```sql
+INSERT INTO public.events VALUES (5, 'epsilon');
+CREATE INDEX events_idx WITH (mode = 'append');
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  Mode  |                  Target                   |                                                                                                                                                    MetricsJSON
+--------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":9,"dataset_version_after":10,"segments_before":1,"segments_after":2,"rows_indexed":4,"size_bytes":2392,"requested_fragments":[2],"added_fragments":[2],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+再执行一次段合并，并直接读索引覆盖：
+
+```sql
+CREATE INDEX events_idx WITH (mode = 'merge');
+```
+
+```text
+ Mode  |                  Target                   |                                                                                                                             MetricsJSON
+-------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/events.lance | {"mode":"merge","index_name":"events_idx","created":false,"dataset_version_before":10,"dataset_version_after":10,"segments_before":2,"segments_after":2,"rows_indexed":4,"size_bytes":2392,"tasks":0,"new_segments":0,"removed_segments":0,"num_indices_to_merge":1}
+(1 row)
+```
+
+```sql
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index WHERE index_name = 'events_idx';
+```
+
+```text
+ index_name | dataset_version | covered_fragments | uncovered_fragments | rows_indexed
+------------+-----------------+-------------------+---------------------+--------------
+ events_idx |              10 | {1,2}             | {}                  |            4
+(1 row)
+```
+
+- `Mode` 列的值就是本次模式：`append` 追加新分片或处理未覆盖 fragment；`merge` 合并已有索引段；`retrain` 重训向量索引；`consolidate` 整理向量段。`retrain` 与 `consolidate` 只对向量索引有效，对非向量索引报错。
+- `MetricsJSON` 记录本次维护的字段：`mode`、`index_name`、`created`、`dataset_version_before/after`、`segments_before/after`、`rows_indexed`、`size_bytes`、`tasks`、`new_segments`、`removed_segments`。`append` 额外给出 `requested_fragments`、`added_fragments`、`skipped_fragments`；`merge` 额外给出 `num_indices_to_merge`。
+- `rows_indexed` 是索引当前覆盖的活跃行数，`size_bytes` 是索引大小；`segments_*` 与 `tasks` 告诉你这次有没有产生新段。本次 `merge` 后段数不变、`tasks` 为 0，说明没有需要合并的段。
+- 索引覆盖查 `pg_catalog.hyleon_index`：`dataset_version`、`covered_fragments`、`uncovered_fragments` 与 `rows_indexed`；`uncovered_fragments` 非空说明有片段还没被索引覆盖，用 `append` 补齐。
+- 维护结果用 `Mode`、`Target`、`MetricsJSON` 返回；索引维护模式在事务内可执行但改动立即生效、不随事务回滚；维护语句（`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`）在事务内返回 `0A000`；索引不存在时 `merge`、`retrain`、`consolidate` 返回 `42704`。
+
+## 清理示例对象
+
+示例结束前把本轮建的对象删干净：`DROP INDEX`、`DROP TABLE`、`PURGE TABLE`：
+
+```sql
+DROP INDEX events_idx;
+DROP TABLE public.events;
+PURGE TABLE public.events;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `DROP INDEX` 先返回 `Count` 结果集（即使没有行也返回），再执行删除；`DROP TABLE` 是逻辑删除，返回命令标签；`PURGE TABLE` 物理清理已删除的表，返回 `ok` 结果集。
+- 对象被 `DROP` 后数据还在，可被 `RESTORE` 恢复；`PURGE` 之后才不可恢复。示例先 `DROP INDEX` 再 `DROP TABLE`，顺序与依赖一致。
+
+## 维护如何改变版本与空间
+
+| 动作 | 做什么 | 对版本的影响 | 对空间的影响 |
+| --- | --- | --- | --- |
+| 写入（INSERT/UPDATE/DELETE） | 产生新版本、新文件 | 版本号前进 | `total_bytes` 上升 |
+| `OPTIMIZE` | 合并片段、物化删除、重写文件 | 产生新版本 | `total_bytes` 上升，旧文件仍在 |
+| `VACUUM` | 删除保留集合外的旧版本与无引用文件 | 不产生新版本 | `total_bytes` 下降，`reclaimable_bytes` 归零 |
+| `ANALYZE TABLE` | 写一行摘要 | 记录当前版本 | 不回收空间 |
+| `CREATE INDEX ... (mode = ...)` | 补齐索引覆盖或整理索引段 | 追加覆盖时产生新版本 | 索引目录增加文件 |
+| `CREATE INDEX <新索引>` | 建立索引 | 产生新版本 | 新增索引文件 |
+
+- 维护与写入按版本工作：写入产生新版本，维护整理旧版本；窗口内写入会产生新的旧版本，窗口结束后可能还需要再跑一次回收。
+- `OPTIMIZE` 是压实不是回收：执行后 `reclaimable_bytes` 反而变大，因为旧版本还在保留集合里等你 `VACUUM`。
+- `ANALYZE TABLE` 不回收空间、不整理片段，只把当前版本的行数、片段数、字节数与快照标识记成一行摘要。
+- 只有 `VACUUM` 会让 `reclaimable_bytes` 归零；空间不下降时先确认是不是只跑了 `OPTIMIZE`。
+- 维护后的计划是否变好，要看 `ANALYZE TABLE` 写入的摘要与 `pg_class.reltuples`；摘要写到当前版本，计划估算才跟上。
+
+## 维护编排
+
+顺序固定：压实 → 回收 → 索引 → 统计。只做 `OPTIMIZE` 会留下旧文件；只做 `VACUUM` 不会整理片段。
+
+| 步骤 | 做什么 | 注意 |
+| --- | --- | --- |
+| 1 确认目标 | 列表、统计与索引数量 | 大表优先，避免窗口内做不完 |
+| 2 通知 | 告知窗口与影响 | 写入密集业务提前降载 |
+| 3 压实 | `OPTIMIZE` 合并文件、物化删除 | 写放大明显，避开高峰 |
+| 4 回收 | `VACUUM` 删除旧版本 | 只在压实后跑，回收量才明显 |
+| 5 索引 | `CREATE INDEX ... WITH (mode = ...)` 维护索引段 | 索引多时按查询重要性排序 |
+| 6 统计 | `ANALYZE TABLE` 刷新摘要 | 维护后必须跑，计划才准 |
+| 7 验证 | 抽样查询与空间检查 | 记录维护前后的数字 |
+| 8 事务 GC | `SELECT * FROM hyleon_transaction_gc()` | 清理陈旧事务与过期版本；必须自动提交下执行，不与备份同时跑 |
+
+- 备份与维护不要同时进行，避免备份读到中间状态；维护后跑统计，计划与备份校验都依赖最新摘要。
+- 在写入低谷执行；维护语句占用计算与网络资源，大库分批处理；同一时间只对一个目标执行维护。预算：压实需要接近目标表数据量的临时空间；窗口内同时维护多张表时按总量估算。
+- 维护失败先看 SQLSTATE：`0A000` 表示在事务里，`57014` 表示语句被取消，`58030` 表示存储或选项问题；失败后先确认目标状态与已产出的版本，不要立刻重跑整批。
+
+## 维护窗口
+
+| 配合动作 | 顺序 | 说明 |
+| --- | --- | --- |
+| 备份前 | 跑统计，确认空间口径 | 备份读的是当前状态 |
+| 维护后 | 备份或校验 | 避免备份与维护并发 |
+| 升级前 | 跑维护 | 减少升级后计划抖动 |
+| 升级后 | 复测计划与空间 | 确认行为未变 |
+
+## 维护记录
+
+| 字段 | 记录什么 |
+| --- | --- |
+| 目标 | 表名或数据集路径、索引名 |
+| 语句 | `OPTIMIZE`、`VACUUM`、`ANALYZE TABLE` 及选项；索引维护的 `CREATE INDEX ... WITH (mode = ...)` |
+| 返回计数 | `fragments_removed`、`files_removed`、`bytes_removed`、`old_versions`；`CREATE INDEX` 的 `Mode` 与 `MetricsJSON` 字段 |
+| 时间 | 开始与结束时间、窗口是否顺延 |
+| 结果 | 是否成功、失败时的 SQLSTATE |
+
+## 错误处理
+
+先在显式事务里执行三条语句，都会返回 `0A000`：维护语句必须在自动提交下跑，因此这里每条都配一个 `ROLLBACK`：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+VACUUM TABLE analytics.public.events;
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+ANALYZE TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+缺目标与索引不存在的错误：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+OPTIMIZE TABLE;
+-- ERROR: 42601
+VACUUM TABLE;
+-- ERROR: 42601
+ANALYZE TABLE;
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'merge');
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'retrain');
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42704
+ERROR:  42704
+```
+
+选项、列与目标错误：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (no_such_option = 1);
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'no_such_mode');
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.missing_table;
+-- ERROR: 42P01
+ANALYZE TABLE analytics.public.missing_table;
+-- ERROR: 42703
+OPTIMIZE TABLE analytics.public.events FRAGMENTS WHERE bogus_column > 1;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events FRAGMENTS WHERE fragment_id IN (SELECT 1);
+```
+
+```text
+ERROR:  58030
+ERROR:  42804
+ERROR:  58030
+ERROR:  42P01
+ERROR:  42703
+ERROR:  0A000
+```
+
+| 场景 | 行为或 SQLSTATE |
+| --- | --- |
+| 显式事务里执行维护语句 | `0A000` |
+| `OPTIMIZE TABLE` / `VACUUM TABLE` / `ANALYZE TABLE` 不带目标 | `42601` |
+| `CREATE INDEX <索引> WITH (mode = 'merge' \| 'retrain' \| 'consolidate')` 索引不存在 | `42704` |
+| 选项属于另一条语句或取值非法 | 维护语句常见 `58030`；`CREATE INDEX` 选项组合或取值非法返回 `42804` |
+| `OPTIMIZE` 的未知选项 | `58030` |
+| `OPTIMIZE`/`VACUUM`/`ANALYZE TABLE` 指向不存在的表 | `OPTIMIZE`、`VACUUM` 返回 `58030`；`ANALYZE TABLE` 返回 `42P01` |
+| `FRAGMENTS WHERE` 引用未知列或表别名 | `42703` |
+| `FRAGMENTS WHERE` 使用子查询 | `0A000` |
+| 只读 catalog 上写入或维护 | `25006` |
+| 对象存储 IO 失败 | `58030` |
+| 语句被取消（客户端取消或连接超时） | `57014`；服务端无语句超时参数 |
+| 显式事务里调用 `hyleon_transaction_gc()` | `0A000` |
+| `SET hyleon_transaction_*` 写非整数 | `22P02` |
+| `SET` 或 `RESET` `hyleon_metadata_pool_size` | `55P02`（部署级只读） |
+
+维护报错后先看 SQLSTATE，不要根据消息文本猜；确定类别后再决定是否重试。错误消息文本随版本调整，页面只固定 SQLSTATE 与触发条件。
+
+## 限制与注意事项
+
+- 维护语句不能放进显式事务：需要回滚或重试时按步骤重跑，不要用 `BEGIN`/`COMMIT` 包裹。
+- `OPTIMIZE` 不回收空间、`VACUUM` 不合并片段、`ANALYZE TABLE` 不收集列统计（`pg_stats` 始终为空）——三者不能互相替代。
+- 索引维护的 `merge`、`retrain`、`consolidate` 要求索引已存在；索引不存在返回 `42704`，缺 `IF NOT EXISTS` 的重建返回 `42P07`。
+- 只读副本与只读 catalog 不能执行维护；只读 catalog 上建表、写入都会返回 `25006`，维护也应放在可写实例上执行。
+- 维护与备份、升级互斥：同一时间只排一个窗口，避免读到中间状态。
+- 指标里的字节数、文件数、快照编号与版本号随执行次数与数据变化，示例只表示字段结构，不逐次对齐。
+- 服务端没有语句超时参数；客户端取消会让语句返回 `57014`，取消后确认目标状态与已产出的版本。
+
+## 相关
+
+- [备份与恢复](/administration/backup-and-restore/)
+- [监控](/administration/monitoring/)
+- [存储与生命周期](/administration/storage-and-lifecycle/)
+- [排障手册](/administration/troubleshooting-runbook/)
+- [OPTIMIZE](/sql-language/other-statements/optimize/)
+- [VACUUM](/sql-language/other-statements/vacuum/)
+- [ANALYZE TABLE](/sql-language/other-statements/analyze-table/)
+- [CREATE INDEX](/sql-language/ddl/create-index/)
+- [升级](/administration/upgrades/)
+- [维护与升级](/tutorial/maintenance/)

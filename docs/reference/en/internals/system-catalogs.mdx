@@ -1,0 +1,989 @@
+---
+title: system catalog
+description: Inspect objects, state, indexes, space and functions through pg_catalog and information_schema, and how SHOW statements relate to system catalog queries.
+sidebar:
+  order: 7
+---
+
+`pg_catalog` is the single entry point for objects and state: clients read databases, schemas, tables, columns, indexes and statistics from it; `SHOW` statements are rewritten during planning into system catalog queries over metadata store records and maintain no second semantics.
+
+## Readable system catalogs
+
+| Term | Means | Does not mean |
+| --- | --- | --- |
+| catalog | Database-level object container with schema and table forming three levels | Filesystem directory, or the metadata store that holds object records |
+| system catalog | Read-only views in `pg_catalog` and `information_schema` | A specific database or schema |
+| directory | Filesystem path, temp directory, library directory | System tables |
+
+Keep these distinct in docs; inspect object state with system catalogs and switch databases with `USE <catalog>`.
+
+| catalog | Content |
+| --- | --- |
+| `pg_class` | Tables, indexes and other relation objects; extension columns expose state and location |
+| `pg_database` | Catalog list; extension columns expose storage type, ownership and endpoint |
+| `pg_namespace` | Schemas; extension columns expose location and state |
+| `pg_attribute` | Column definitions and types |
+| `pg_index`, `pg_indexes` | Index rows and index definition text |
+| `pg_catalog.hyleon_index` | Index version snapshot, segment metadata, covered and uncovered fragments |
+| `pg_catalog.hyleon_table` | Table fragment list snapshot |
+| `pg_constraint` | Constraint row shape; returns 0 rows in this version, read declarations from `information_schema.table_constraints` |
+| `pg_relations` | Lifecycle summary for database, schema and table objects |
+| `information_schema` | Standard views for tables, columns and constraints used by SQL-standard tools |
+| `pg_stats` | Reserved empty view; no column statistics collected |
+
+System catalogs are read-only; change objects through SQL statements.
+
+## Readable view inventory
+
+Everything readable under `pg_catalog` is a view: `pg_catalog.pg_views` lists 54 `pg_catalog` views on the instance, plus 11 standard views in `information_schema` and 14 compatibility views in `main`. Views are read-only; querying them never changes objects. `pg_tables` lists tables only, not views or sequences; `pg_views` is where views appear. `pg_class.relkind` distinguishes object kinds: `r` table, `v` view, `i` index, `S` sequence. For the complete list with column counts, key columns and purpose of every view, see the [system view index](/en/appendixes/system-view-index/); the table below covers only the common entry points.
+
+| View | Key columns | Purpose |
+| --- | --- | --- |
+| `pg_tables` | `schemaname`, `tablename`, `tableowner`, `hasindexes` | List tables by schema |
+| `pg_views` | `schemaname`, `viewname`, `viewowner`, `definition` | List views and definition text |
+| `pg_sequences` | `schemaname`, `sequencename`, `start_value`, `min_value`, `max_value`, `increment_by`, `cycle`, `last_value` | List sequences and current value |
+| `pg_sequence` | `seqrelid`, `seqtypid`, `seqstart`, `seqincrement`, `seqmax`, `seqmin`, `seqcache`, `seqcycle` | Internal sequence row shape |
+| `pg_class` | `relname`, `relkind`, `relnatts`, `reltuples`, `relhasindex` and extension columns | Master listing of tables, views, indexes and sequences |
+| `pg_attribute` | `attrelid`, `attnum`, `attname`, `atttypid`, `attnotnull`, `attisdropped` | Column definitions and types |
+| `pg_proc` | `proname`, `prokind`, `proretset`, `pronargs`, `prosrc` | Function list; `prokind` `a` is an aggregate, `f` a plain function |
+| `pg_type` | `typname`, `typtype`, `typcategory` | Type inventory |
+| `pg_constraint` | `conname`, `contype`, `conrelid` | Constraint row shape; returns 0 rows in this version |
+| `pg_index`, `pg_indexes` | Extension columns and `indexdef` | Index rows and rebuildable definitions |
+| `pg_database` | `datname`, `datcollate`, `datctype` and extension columns | Catalog list and state |
+| `pg_namespace` | `nspname`, `nscatalog`, `state` | Schemas and their catalog |
+| `pg_roles` | `rolname`, `rolsuper`, `rolcanlogin`, `rolconnlimit` | Roles and login attributes |
+| `pg_settings` | `name`, `setting`, `vartype`, `boot_val`, `reset_val`, `source` | All settings and current values |
+| `pg_am` | `amname`, `amtype` | Access methods registered (`t` table, `i` index) |
+| `pg_extension` | `extname`, `extversion` | Loaded extensions and versions |
+| `pg_tablespace` | `spcname`, `spcowner` | Tablespaces |
+| `pg_prepared_statements` | `name`, `statement`, `parameter_types`, `from_sql` | Prepared statements in the session |
+| `pg_relations` | `object_type`, `catalog_name`, `schema_name`, `object_name`, `state`, `location` | Lifecycle state summary |
+
+Below are measured queries in three groups: objects, metadata, and identity/settings. Start with a minimal object set: one table, one view, one sequence and one index. Multi-statement blocks print in execution order:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP VIEW IF EXISTS public.events_v;
+DROP SEQUENCE IF EXISTS public.events_seq;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, ts TIMESTAMPTZ);
+INSERT INTO public.events VALUES (1, 'login', '2026-01-01 00:00:00+00'), (2, 'logout', '2026-01-02 00:00:00+00');
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+CREATE VIEW public.events_v AS SELECT id, label FROM public.events;
+CREATE SEQUENCE public.events_seq;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP VIEW
+DROP SEQUENCE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+CREATE VIEW
+CREATE SEQUENCE
+```
+
+### Object inventory
+
+`pg_tables`, `pg_views` and `pg_sequences` list the three object kinds separately; `pg_class.relkind` puts all four in one table:
+
+```sql
+USE analytics;
+SELECT schemaname, tablename, tablespace, hasindexes, hasrules, hastriggers
+FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename;
+SELECT schemaname, viewname, definition
+FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT schemaname, sequencename, data_type, start_value, min_value, max_value, increment_by, cycle, last_value
+FROM pg_catalog.pg_sequences WHERE schemaname = 'public' ORDER BY sequencename;
+SELECT relname, relkind, relnatts, reltuples, relhasindex
+FROM pg_catalog.pg_class
+WHERE relname IN ('events', 'events_v', 'events_seq', 'events_idx')
+ORDER BY relname;
+```
+
+```text
+SET
+ schemaname | tablename | tablespace | hasindexes | hasrules | hastriggers
+------------+-----------+------------+------------+----------+-------------
+ public     | events    |            | f          | f        | f
+(1 row)
+
+ schemaname | viewname |                              definition
+------------+----------+-----------------------------------------------------------------------
+ public     | events_v | CREATE VIEW public.events_v AS SELECT id, "label" FROM public.events;
+(1 row)
+
+ schemaname | sequencename | data_type | start_value | min_value |      max_value      | increment_by | cycle | last_value
+------------+--------------+-----------+-------------+-----------+---------------------+--------------+-------+------------
+ public     | events_seq   |         0 |           1 |         1 | 9223372036854775807 |            1 | f     |
+(1 row)
+
+  relname   | relkind | relnatts | reltuples | relhasindex
+------------+---------+----------+-----------+-------------
+ events     | r       |        3 |           | t
+ events_idx | i       |        1 |           | f
+ events_seq | S       |        0 |         0 | f
+ events_v   | v       |        2 |         0 | f
+(4 rows)
+```
+
+- `pg_tables` returns tables only; the view `events_v` and sequence `events_seq` appear only in `pg_views` and `pg_sequences`; `pg_class.relkind` tells `r`, `v`, `i` and `S` apart.
+- `pg_tables.hasindexes` shows `f` for `events`: indexes are registered in `pg_index` and `pg_class`, not summarised in `pg_tables`.
+- `pg_views.definition` keeps object names and column quoting; `pg_sequences.last_value` is empty before the first call and `data_type` is `0`.
+- `pg_class.reltuples` is empty after the summary is invalidated: statements that write a new version (`DELETE`, `OPTIMIZE`) invalidate it, a plain appending `INSERT` does not; running `ANALYZE TABLE` writes a fresh summary and restores it. View and sequence rows report `0`.
+- `pg_sequences` and `pg_sequence` name the same object differently: `sequencename` versus `seqrelid`. Look up by name with `pg_sequences` and join by object id with `pg_sequence`.
+
+### Metadata inventory
+
+Read columns, functions, types and constraints from `pg_attribute`, `pg_proc`, `pg_type` and `information_schema.table_constraints`:
+
+```sql
+USE analytics;
+SELECT attnum, attname, format_type(atttypid, atttypmod) AS typ, attnotnull
+FROM pg_catalog.pg_attribute
+WHERE attrelid = 'public.events'::regclass AND attnum > 0 AND NOT attisdropped
+ORDER BY attnum;
+SELECT proname, proretset, pronargs
+FROM pg_catalog.pg_proc WHERE proname = 'lance_vector_search' ORDER BY proname;
+SELECT count(*) AS types FROM pg_catalog.pg_type;
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_name = 'events' ORDER BY constraint_name;
+```
+
+```text
+SET
+ attnum | attname |     typ     | attnotnull
+--------+---------+-------------+------------
+      1 | id      | int8        | f
+      2 | label   | varchar     | f
+      3 | ts      | timestamptz | f
+(3 rows)
+
+       proname       | proretset | pronargs
+---------------------+-----------+----------
+ lance_vector_search | t         |       10
+ lance_vector_search | t         |       10
+(2 rows)
+
+ types
+-------
+    41
+(1 row)
+
+ constraint_name | constraint_type
+-----------------+-----------------
+(0 rows)
+```
+
+- `pg_attribute.attnum` starts at 1; dropped columns carry `attisdropped` and are excluded from the query; `format_type` maps a type id to its display name, where `FLOAT[4]` shows as `float4[]`.
+- The built-in table function `lance_vector_search` has two rows in `pg_proc` with `pronargs` 10: each overload signature occupies a row; `prokind` `a` marks an aggregate.
+- A table with no declared constraints has no rows in `information_schema.table_constraints`; once a primary key or NOT NULL is declared, `constraint_type` shows `PRIMARY KEY` and `CHECK` (NOT NULL appears as a `CHECK` row). In this version `pg_catalog.pg_constraint` returns no constraint rows; read constraints from `information_schema.table_constraints`, with test methods in [Constraints guide](/en/sql-language/guides/constraints/).
+- Views fall into two scopes: `pg_class`, `pg_attribute`, `pg_namespace`, `pg_index`, `pg_indexes`, `pg_tables` and `information_schema.columns` return only objects of the current catalog (`current_database()`); `pg_views`, `pg_sequences`, `pg_proc`, `pg_type`, `pg_relations`, `pg_database` and the other `information_schema` standard views list objects across catalogs, carry a `table_catalog` (or `catalog_name`) column, and filtering on it picks one catalog. See "View scope" below.
+
+### Identity and runtime settings
+
+`pg_database`, `pg_namespace`, `pg_roles`, `pg_am`, `pg_extension` and `pg_settings` show deployment and instance state:
+
+```sql
+USE analytics;
+SELECT datname, datcollate, datctype, state FROM pg_catalog.pg_database ORDER BY datname;
+SELECT nspname, nscatalog, state FROM pg_catalog.pg_namespace ORDER BY nscatalog, nspname;
+SELECT rolsuper, rolinherit, rolcanlogin, rolconnlimit FROM pg_catalog.pg_roles;
+SELECT amname, amtype FROM pg_catalog.pg_am ORDER BY amname;
+SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname;
+SELECT name, setting, vartype, boot_val, reset_val, source
+FROM pg_catalog.pg_settings WHERE name = 'lance_batch_readahead';
+```
+
+```text
+SET
+  datname  | datcollate | datctype | state
+-----------+------------+----------+-------
+ hyleon     | C          | C        | live
+ hyleon_ro  | C          | C        | live
+ analytics | C          | C        | live
+ system    | C          | C        | live
+(4 rows)
+
+ nspname | nscatalog | state
+---------+-----------+-------
+ public  | analytics | live
+(1 row)
+
+ rolsuper | rolinherit | rolcanlogin | rolconnlimit
+----------+------------+-------------+--------------
+ f        | t          | t           |           -1
+(1 row)
+
+ amname | amtype
+--------+--------
+ art    | i
+ lance  | t
+(2 rows)
+
+    extname     |    extversion
+----------------+-------------------
+ core_functions | v0.1.0-8593407a3b
+ httpfs         | 77392a7207
+ icu            | v0.1.0-8593407a3b
+ json           | v0.1.0-8593407a3b
+ parquet        | v0.1.0-8593407a3b
+ physical_ai    | 8593407a3b
+(6 rows)
+
+         name          | setting | vartype | boot_val | reset_val | source
+-----------------------+---------+---------+----------+-----------+---------
+ lance_batch_readahead | 8       | BIGINT  | 8        | 8         | default
+(1 row)
+```
+
+- `pg_database.datcollate` and `datctype` are `C` on the measured instance; `state` matches the metadata store row in `pg_relations`, but `pg_database` lists only `state = 'live'` databases, so a dropped database appears only in its `pg_relations` `database` row.
+- `pg_namespace` filters by the current catalog (`current_database()`), and `nscatalog` tells which catalog owns each schema; here it returns the single `public` row of `analytics`. `pg_catalog`, `information_schema` and `main` belong to `system`, and after switching to `hyleon` only `hyleon`'s `public` is returned. For a schema list across catalogs query `information_schema.schemata` or the schema rows of `pg_relations`.
+- `pg_roles` lists only the account configured by the deployment; `rolconnlimit` `-1` means no per-role limit and the connection ceiling still comes from deployment configuration.
+- `pg_am.amtype` distinguishes table access methods (`t`) from index access methods (`i`); `pg_extension.extversion` records extension versions and shifts with the build, so do not compare it literally in prose.
+- `pg_settings.source` stays `default` in the current implementation, even after a session `SET`; `boot_val` and `reset_val` are the configured default and the post-reset value, and equality means no deployment-level override.
+
+### View count check
+
+Count readable views and their distribution across schemas with `pg_views`; this table can be re-run on any instance:
+
+```sql
+SELECT schemaname, count(*) AS views
+FROM pg_catalog.pg_views GROUP BY schemaname ORDER BY schemaname;
+SELECT count(*) AS pg_catalog_views FROM pg_catalog.pg_views WHERE schemaname = 'pg_catalog';
+```
+
+```text
+     schemaname     | views
+--------------------+-------
+ information_schema |    11
+ main               |    14
+ pg_catalog         |    54
+ public             |     1
+(4 rows)
+
+ pg_catalog_views
+------------------
+               54
+(1 row)
+```
+
+- The 54 `pg_catalog` views are all readable system catalogs; the 11 `information_schema` views are the standard set; the 14 `main` views are compatibility views (including `sqlite_master`); `public` holds user views of this catalog.
+- View counts change between versions; re-run this statement after an upgrade instead of asserting the number.
+- `pg_tables` returns no rows for `pg_catalog`: everything there is a view, not a table. `pg_class` and `pg_namespace` now cover only the current catalog, so system views in the `system` catalog no longer appear there; list system views with `pg_views` or `SHOW TABLES FROM system.pg_catalog`, and list current-catalog objects with `pg_class.relkind`.
+
+### View scope
+
+Views come in two scopes: one looks only at the current catalog (`current_database()`), the other lists objects of the whole instance across catalogs. Re-query both after switching catalogs (`USE`).
+
+| View | Scope | Notes |
+| --- | --- | --- |
+| `pg_class`, `pg_attribute`, `pg_namespace` | Current catalog | Only the current catalog's tables, views, indexes, sequences, columns and schemas |
+| `pg_index`, `pg_indexes`, `pg_tables` | Current catalog | Only the current catalog's indexes and tables |
+| `information_schema.columns` | Current catalog | Only the current catalog's columns |
+| `pg_views`, `pg_sequences`, `pg_sequence`, `pg_proc`, `pg_type` | Across catalogs | Lists the whole instance's views, sequences, functions and types |
+| `information_schema.tables`, `views`, `schemata`, `table_constraints` | Across catalogs | Rows carry a `table_catalog` (or `catalog_name`) column |
+| `pg_relations`, `pg_database` | Across catalogs | Object state and catalog list; `pg_relations` includes `dropped` objects, while `pg_database` lists only `live` databases |
+
+First create the three-column table `public.events` and the index `events_idx` in `analytics`, then compare the same counts in `analytics` and in `hyleon`:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+SELECT (SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public') AS tables_in_current,
+       (SELECT count(*) FROM pg_catalog.pg_indexes WHERE schemaname = 'public') AS indexes_in_current,
+       (SELECT count(*) FROM information_schema.columns WHERE table_name = 'events') AS columns_in_current,
+       (SELECT count(*) FROM pg_catalog.pg_views WHERE schemaname = 'public') AS views_across_catalogs;
+USE hyleon;
+SELECT (SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public') AS tables_in_current,
+       (SELECT count(*) FROM pg_catalog.pg_indexes WHERE schemaname = 'public') AS indexes_in_current,
+       (SELECT count(*) FROM information_schema.columns WHERE table_name = 'events') AS columns_in_current,
+       (SELECT count(*) FROM pg_catalog.pg_views WHERE schemaname = 'public') AS views_across_catalogs;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":2,"dataset_version_after":3,"segments_before":0,"segments_after":1,"rows_indexed":0,"size_bytes":713,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ tables_in_current | indexes_in_current | columns_in_current | views_across_catalogs
+-------------------+--------------------+--------------------+-----------------------
+                 1 |                  1 |                  3 |                     1
+(1 row)
+
+SET
+ tables_in_current | indexes_in_current | columns_in_current | views_across_catalogs
+-------------------+--------------------+--------------------+-----------------------
+                 0 |                  0 |                  0 |                     1
+(1 row)
+```
+
+- The current-catalog views return 1, 1 and 3 rows in `analytics` and all drop to 0 in `hyleon`: `pg_tables`, `pg_indexes` and `information_schema.columns` reflect only the current catalog.
+- `pg_views` crosses catalogs, so `hyleon` still sees the `public` view of `analytics`; to restrict to one catalog filter on `schemaname` and the object name, or use `pg_relations`.
+- `pg_class` and `pg_namespace` likewise reflect only the current catalog; system views in `system` are not in them, so query them through `pg_views` or `SHOW TABLES FROM system.pg_catalog`.
+
+## Object view
+
+| catalog | Extension columns |
+| --- | --- |
+| `pg_class` | `state`, `location`, `dataset_version`, `reltuples`, `fragments`, `disk_bytes`, `purge_started_at`, `fragments_json` |
+| `pg_database` | `location`, `storage`, `ownership`, `endpoint`, `state` |
+| `pg_namespace` | `location`, `state` |
+
+- `state` is `live`, `dropped` or `purged`; `pg_class` lists only the current catalog's objects and its `state` is always `live`, so a dropped table appears only in `pg_relations` with `dropped`; `location` is the object path, with relative paths resolved against the database storage root.
+- `reltuples` comes from the latest `ANALYZE TABLE` summary; `fragments` and `disk_bytes` are computed by space functions at query time; `dataset_version` exists only on table rows, empty for database and schema rows.
+- `fragments_json` is a JSON array and may be NULL; non-table rows or indexes return NULL, while a dataset read or manifest rebuild failure raises a query error. Reads compare the cached version with the current manifest version: a match returns the cache, a mismatch reads the manifest and rebuilds it; after a write, delete or maintenance produces a new version, the next read rebuilds the cache from that version. Array elements:
+
+| Field | Meaning |
+| --- | --- |
+| `fragment_id` | Fragment id |
+| `num_rows` | Fragment row count; null when unknown |
+| `disk_bytes` | Disk bytes of base and overlay data files recorded in the manifest, not decoded memory; null when unknown |
+
+- `fragments_json` caches only fragments in the base manifest and does not include unflushed MemWAL segments; MemWAL segments written to the shared WAL by another server are also absent. A MemWAL segment enters `fragments_json` only after it is flushed or `OPTIMIZE` writes it into the manifest and the next read refreshes the cache.
+- All servers accessing the same dataset share the MemWAL WAL on that dataset's object storage. `durable_write` is enabled by default: once a write is persisted to the shared WAL, another server can read the persisted record; each server's own in-memory segments are local only and invisible to other servers before flush.
+
+| State | system catalog | `SHOW` | Name resolution |
+| --- | --- | --- | --- |
+| `live` | Visible | Visible | Visible |
+| `dropped` | Visible only in `pg_relations`, not listed by `pg_class` | Hidden by default; `INCLUDE DROPPED` shows it | `42P01` |
+| `purged` | Invisible | Invisible | `42P01` |
+
+When asking whether a dropped object can be restored, inspect `pg_relations` `state`: `pg_class` lists only the current catalog's `live` objects and does not show `dropped` rows.
+
+| `pg_relations` column | Meaning |
+| --- | --- |
+| `object_type` | `database`, `schema` or `table` |
+| `catalog_name`, `schema_name`, `object_name` | Qualified name; schema empty for database rows |
+| `object_id` | Object id |
+| `state` | Lifecycle state |
+| `location` | Object path |
+| `dataset_version` | Table data version; empty for other types |
+
+`live` objects are listed by default; `INCLUDE DROPPED` also lists dropped objects.
+
+## Type mapping
+
+- `pg_index` and `pg_indexes` list registered indexes: name, type, columns, rows, size and parameters; an index is registered on a table inside a catalog and is a derived object; `pg_indexes.indexdef` provides rebuildable definition text.
+- `pg_catalog.hyleon_index` and `pg_catalog.hyleon_table` are read-only views exposing index coverage and the current table fragment list; see "Index and fragment views" below.
+
+| SHOW statement | Equivalent content |
+| --- | --- |
+| `SHOW DATABASES`, `SHOW CATALOGS` | List catalogs |
+| `SHOW SCHEMAS FROM <catalog>` | List schemas |
+| `SHOW TABLES FROM <catalog>.<schema>` | List tables |
+| `SHOW INDEXES FROM <table>` | List indexes on a table |
+| `SHOW CREATE TABLE <name>` | Returns `table_name` and `create_sql` |
+
+- Targets use `FROM`, never `ON`; `INCLUDE DROPPED` affects listing statements only; `SHOW CREATE TABLE` `create_sql` is deterministic: `CREATE TABLE` first, then indexes ordered by index name.
+- Type display has one definition: `FLOAT[4]` shows as `float4[]` in `pg_attribute` and `information_schema.columns`, with `format_type` sharing the mapping; `JSON` shows as `jsonb` and `BLOB` as `bytea`.
+
+## Index and fragment views
+
+`pg_catalog.hyleon_index` and `pg_catalog.hyleon_table` are read-only views over the metadata snapshot synchronized with the current dataset version; they report coverage and uncovered fragments without adding table functions.
+
+| View | Columns | Content |
+| --- | --- | --- |
+| `hyleon_index` | `catalog_name`, `schema_name`, `table_name`, `table_id`, `index_id`, `index_name`, `index_type`, `columns`, `params`, `rows_indexed`, `size_bytes`, `details`, `definition`, `dataset_version`, `metadata`, `covered_fragments`, `uncovered_fragments` | One row per live index; the last two are `BIGINT[]`. |
+| `hyleon_table` | Table identity, `location`, `dataset_version`, `fragments` | One row per table; `fragments` is the current fragment snapshot. |
+
+- `metadata` is JSON text of index segment metadata with a `segments` array; each segment carries `uuid`, `fields`, `covering_fields`, `fragment_ids`, `index_details`, `index_version`, `files`, `dataset_version`, `clustering_id` and `metadata`.
+- `covered_fragments` is the union of segments' coverage; `uncovered_fragments` is the difference between the `hyleon_table` fragment list and that union.
+- `fragments` elements carry `fragment_id`, `num_rows` and `bytes`; unknown row counts are empty. Fragment ids participate in the index coverage bitmap as unsigned 32-bit integers.
+- `dataset_version` marks the dataset version of the snapshot. Every commit that modifies a dataset (`CREATE INDEX` in all modes, `DROP INDEX`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `OPTIMIZE`, `VACUUM` and schema changes) refreshes `hyleon_table` and each live index's metadata, covered and uncovered lists after commit. When synchronization fails the statement returns a retryable error and the next operation resynchronizes; `dataset_version` lets callers judge snapshot version.
+- `rows_indexed` and `size_bytes` are computed from the synchronized segment coverage and file list: under partial coverage `rows_indexed` counts only active rows of covered fragments, and `size_bytes` comes from the current segment file list.
+- The views reflect only the manifest snapshot; unflushed MemWAL writes do not appear in `fragments`, `covered_fragments`, `uncovered_fragments` or `rows_indexed`. Query paths merge index results with committed MemWAL rows and scan uncovered fragments of partial indexes.
+- Compaction may rewrite old fragments: with `defer_index_remap = true` old segment coverage survives through fragment reuse mappings, while with `defer_index_remap = false` rewritten fragments lose coverage and fall back to scans; after synchronization the views always describe the current version.
+
+Query examples:
+
+```sql
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events'
+ORDER BY index_name;
+
+SELECT unnest(uncovered_fragments) AS fragment_id
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events'
+  AND index_name = 'events_idx'
+ORDER BY fragment_id;
+
+SELECT unnest(fragments) AS fragment_id
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name = 'events'
+ORDER BY fragment_id;
+```
+
+### `pg_index` columns and measured behaviour
+
+`pg_catalog.pg_index` has one row per live index and 24 columns: 19 follow the PostgreSQL shape and 5 are index extension columns. The view returns indexes of the current catalog only (`current_database()`), so query it again after switching catalogs. The column count is fixed for the current version and may grow on upgrade; check it with `DESCRIBE pg_catalog.pg_index`.
+
+Check the column names, types and order with `DESCRIBE pg_catalog.pg_index`, which returns 24 rows:
+
+```sql
+DESCRIBE pg_catalog.pg_index;
+```
+
+```text
+     column_name     | column_type | null | key | default | extra
+---------------------+-------------+------+-----+---------+-------
+ indexrelid          | BIGINT      | YES  |     |         |
+ indrelid            | BIGINT      | YES  |     |         |
+ indisunique         | BOOLEAN     | YES  |     |         |
+ indisprimary        | BOOLEAN     | YES  |     |         |
+ indkey              | INTEGER     | YES  |     |         |
+ indisclustered      | BOOLEAN     | YES  |     |         |
+ indisvalid          | BOOLEAN     | YES  |     |         |
+ indisreplident      | BOOLEAN     | YES  |     |         |
+ indisready          | BOOLEAN     | YES  |     |         |
+ indislive           | BOOLEAN     | YES  |     |         |
+ indisexclusion      | BOOLEAN     | YES  |     |         |
+ indimmediate        | BOOLEAN     | YES  |     |         |
+ indcheckxmin        | BOOLEAN     | YES  |     |         |
+ indnullsnotdistinct | BOOLEAN     | YES  |     |         |
+ indnatts            | SMALLINT    | YES  |     |         |
+ indnkeyatts         | SMALLINT    | YES  |     |         |
+ indexprs            | VARCHAR     | YES  |     |         |
+ indpred             | VARCHAR     | YES  |     |         |
+ indoption           | VARCHAR     | YES  |     |         |
+ index_type          | VARCHAR     | YES  |     |         |
+ columns             | VARCHAR     | YES  |     |         |
+ rows_indexed        | BIGINT      | YES  |     |         |
+ size_bytes          | BIGINT      | YES  |     |         |
+ details             | VARCHAR     | YES  |     |         |
+(24 rows)
+```
+
+Columns that follow the PostgreSQL shape:
+
+| Column | Type | Measured value and meaning |
+| --- | --- | --- |
+| `indexrelid` | BIGINT | Index object oid, equal to the `oid` of the `relkind = 'i'` row in `pg_class`. |
+| `indrelid` | BIGINT | Table object oid, equal to the table's `oid` in `pg_class`. |
+| `indisunique` | BOOLEAN | Always `f`: every index is a single-column, non-unique index. |
+| `indisprimary` | BOOLEAN | Always `f`: there is no primary-key index. |
+| `indkey` | INTEGER | Ordinal position of the indexed column in the table, starting at 1; a single-column index has one position. |
+| `indisclustered` | BOOLEAN | Always `f`. |
+| `indisvalid` | BOOLEAN | Always `t`. |
+| `indisreplident` | BOOLEAN | Always `f`. |
+| `indisready` | BOOLEAN | Always `t`. |
+| `indislive` | BOOLEAN | Always `t`. |
+| `indisexclusion` | BOOLEAN | Always `f`. |
+| `indimmediate` | BOOLEAN | Always `t`. |
+| `indcheckxmin` | BOOLEAN | Always `f`. |
+| `indnullsnotdistinct` | BOOLEAN | Always `f`. |
+| `indnatts` | SMALLINT | Always `1`: an index covers one column. |
+| `indnkeyatts` | SMALLINT | Always `1`. |
+| `indexprs` | VARCHAR | Always NULL. |
+| `indpred` | VARCHAR | Always NULL. |
+| `indoption` | VARCHAR | Always NULL. |
+
+Index extension columns:
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `index_type` | VARCHAR | Index type, for example `BTREE` or `IVF_PQ`. |
+| `columns` | VARCHAR | Name of the indexed column. |
+| `rows_indexed` | BIGINT | Active rows that entered the index; with partial coverage only active rows of covered fragments count, synced with the current dataset version. |
+| `size_bytes` | BIGINT | Bytes of the current index segment file list; varies by instance and data. |
+| `details` | VARCHAR | Index parameter JSON text; `{}` when the index has no parameters. |
+
+`indkey` is the column's position in the table definition: on a three-column table `(id, label, kind)`, an index on `kind` has `indkey = 3`. To get index and table names, join `indexrelid` and `indrelid` to `pg_class`: `relkind = 'i'` rows are index objects and `relkind = 'r'` rows are table objects. `pg_index` has no `index_name` or `table_name` column; read names from `pg_class` or `pg_indexes`.
+
+`pg_index` reflects only the snapshot synced with the current dataset version: `DROP INDEX` removes the index row, `DROP TABLE` takes its index rows away too, and `RESTORE TABLE` brings them back. Writes still in MemWAL and not yet flushed do not enter `rows_indexed`; align the view with `OPTIMIZE` or a coverage refresh.
+
+How the four entry points compare:
+
+| Entry point | One row per index | Name columns | Extension columns | Notes |
+| --- | --- | --- | --- | --- |
+| `pg_index` | Yes | None (join `pg_class`) | `index_type`, `columns`, `rows_indexed`, `size_bytes`, `details` | All PostgreSQL-shaped columns live here |
+| `pg_indexes` | Yes | `indexname`, `tablename`, `schemaname` | None | `indexdef` is the rebuildable definition text |
+| `SHOW INDEXES FROM <table>` | Yes | `index_name` | `index_type`, `columns`, `rows_indexed`, `size_bytes`, `details` | Lists indexes of the target table only, fixed at 6 columns |
+| `hyleon_index` | Yes | `index_name`, `table_name`, `catalog_name`, `schema_name` | The five above plus `params`, `definition`, `dataset_version`, `metadata`, `covered_fragments`, `uncovered_fragments` | Full view of covered and uncovered fragments |
+
+Prepare a three-column table, write three rows and create two BTREE indexes, then read the index snapshot. Output is captured with `psql -X -P pager=off` and stripped of trailing spaces; `indexrelid`, `indrelid` and `size_bytes` vary by instance and version, while `rows_indexed` and `columns` are the agreed measures:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha', 'a'), (2, 'beta', 'b'), (3, 'gamma', 'a');
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+CREATE INDEX events_kind_idx ON public.events USING BTREE (kind);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_kind_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+After creation `pg_index` has one row per index: `columns` carries the column name and `indkey` its position; `pg_index` itself carries no index name, so join `pg_class` for names:
+
+```sql
+USE analytics;
+SELECT columns, index_type, indkey, indnatts, indnkeyatts, rows_indexed, size_bytes, details
+FROM pg_catalog.pg_index
+ORDER BY columns;
+```
+
+```text
+SET
+ columns | index_type | indkey | indnatts | indnkeyatts | rows_indexed | size_bytes | details
+---------+------------+--------+----------+-------------+--------------+------------+---------
+ id      | BTREE      |      1 |        1 |           1 |            3 |       1335 | {}
+ kind    | BTREE      |      3 |        1 |           1 |            3 |       1462 | {}
+(2 rows)
+```
+
+```sql
+SELECT c.relname AS index_name, t.relname AS table_name, i.indkey, i.indnatts
+FROM pg_catalog.pg_index AS i
+JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid
+JOIN pg_catalog.pg_class AS t ON t.oid = i.indrelid
+WHERE t.relname = 'events'
+ORDER BY c.relname;
+```
+
+```text
+   index_name    | table_name | indkey | indnatts
+-----------------+------------+--------+----------
+ events_idx      | events     |      1 |        1
+ events_kind_idx | events     |      3 |        1
+(2 rows)
+```
+
+`DROP INDEX` removes the index row, `DROP TABLE` removes the index rows of the table, and `RESTORE TABLE` brings them back with the table; `pg_index` lists the current catalog only:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX events_kind_idx;
+SELECT columns FROM pg_catalog.pg_index ORDER BY columns;
+DROP TABLE public.events;
+SELECT count(*) AS after_drop_table FROM pg_catalog.pg_index;
+RESTORE TABLE public.events;
+SELECT columns FROM pg_catalog.pg_index ORDER BY columns;
+USE hyleon;
+SELECT count(*) AS rows_in_hyleon FROM pg_catalog.pg_index;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ columns
+---------
+ id
+(1 row)
+
+DROP TABLE
+ after_drop_table
+------------------
+                0
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ columns
+---------
+ id
+(1 row)
+
+SET
+ rows_in_hyleon
+---------------
+             0
+(1 row)
+```
+
+With partial coverage, `rows_indexed` and `size_bytes` track the current version: after an `INSERT` `pg_index` still shows the old values, and an append-mode `CREATE INDEX` on the existing index refreshes the coverage:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (4, 'delta', 'b');
+SELECT columns, rows_indexed, size_bytes FROM pg_catalog.pg_index ORDER BY columns;
+CREATE INDEX events_idx WITH (mode = 'append');
+SELECT columns, rows_indexed, size_bytes FROM pg_catalog.pg_index ORDER BY columns;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ columns | rows_indexed | size_bytes
+---------+--------------+------------
+ id      |            3 |       1335
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                                                    MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":7,"dataset_version_after":8,"segments_before":1,"segments_after":2,"rows_indexed":4,"size_bytes":2392,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ columns | rows_indexed | size_bytes
+---------+--------------+------------
+ id      |            4 |       2392
+(1 row)
+```
+
+The view accepts only its fixed 24 columns; an unknown column name returns `42703`, while filtering on a non-existent `index_type` returns 0 rows rather than an error:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42703
+SELECT nope FROM pg_catalog.pg_index;
+SELECT indexrelid FROM pg_catalog.pg_index WHERE index_type = 'NOPE';
+```
+
+```text
+ERROR:  42703
+ indexrelid
+------------
+(0 rows)
+```
+
+## Function list
+
+Space is computed from the current dataset version at query time, not stored:
+
+| Function | Returns |
+| --- | --- |
+| `pg_relation_size(name)` | Bytes referenced by the current version |
+| `pg_total_relation_size(name)` | All bytes under the dataset prefix |
+| `pg_reclaimable_bytes(name)` | Bytes the next `VACUUM` removes; 0 after `VACUUM` |
+| `pg_database_size(name)` | Sum of all tables in the database |
+
+- Passing a qualified name as text is most reliable, e.g. `pg_relation_size('analytics.public.events')`; `'schema.table'::regclass` works in the current catalog.
+- Measured: three-part names cast with `::regclass` (such as `'analytics.public.events'::regclass`) resolve to null and queries return null; do not use that form.
+- Functions run synchronously; cancelled statements return `57014`.
+
+Declared user functions are listed by `hyleon_functions()` with name, state, library and declaration time; function references and the function index cover built-in functions. Fragment cache runtime metrics are exposed by `pg_catalog.hyleon_fragment_cache_metrics()`; see [Monitoring](/en/administration/monitoring/) for columns and log levels.
+
+## Example: inspect object state
+
+Create a table, write rows and query `pg_relations`; output captured with `psql -X -P pager=off` and trailing spaces stripped:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+SELECT object_type, schema_name, object_name, state, location
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ object_type | schema_name | object_name | state |                 location
+-------------+-------------+-------------+-------+-------------------------------------------
+ table       | public      | events      | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+## Space examples
+
+After `ANALYZE TABLE public.events;`, the `pg_class` extension columns give summary and space; `reltuples` comes from the statistics summary while `fragments` and `disk_bytes` compute at query time:
+
+```sql
+USE analytics;
+SELECT state, reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+ state | reltuples | fragments | disk_bytes
+-------+-----------+-----------+------------
+ live  |         2 |         1 |        931
+(1 row)
+```
+
+- `ANALYZE TABLE` returns an analysis summary row itself (catalog, row count, fragments, `disk_bytes` and snapshot id); only the `pg_class` extension columns are queried here.
+- A `DELETE` or `OPTIMIZE` that writes a new version empties `reltuples` until statistics run again; a plain appending `INSERT` does not.
+
+## Common queries measured
+
+After creating an index, query `SHOW INDEXES`, `pg_indexes`, `information_schema.columns`, `pg_database` and the space functions in one session:
+
+```sql
+USE analytics;
+CREATE INDEX events_kind_idx ON public.events USING BTREE (kind);
+SHOW INDEXES FROM analytics.public.events;
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events';
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'events' ORDER BY ordinal_position;
+SELECT datname, state, location, ownership FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT pg_relation_size('analytics.public.events') AS bytes, pg_database_size('analytics') AS db_bytes;
+```
+
+```text
+SET
+ Mode  |                       Target                        |                                                                                                                                               MetricsJSON
+-------+-----------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"index_name":"events_kind_idx","mode":"create","created":true,"dataset_version_before":0,"dataset_version_after":1,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1904}
+(1 row)
+
+   index_name    | index_type | columns | rows_indexed | size_bytes | details
+-----------------+------------+---------+--------------+------------+---------
+ events_kind_idx | BTREE      | kind    |            2 |       1904 | {}
+(1 row)
+
+    indexname    |                                indexdef
+-----------------+------------------------------------------------------------------------
+ events_kind_idx | CREATE INDEX "events_kind_idx" ON "public"."events" USING BTREE (kind)
+(1 row)
+
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ kind        | character varying
+ event_date  | date
+(3 rows)
+
+  datname  | state |           location           | ownership
+-----------+-------+------------------------------+-----------
+ analytics | live  | /tmp/hyleon-example/analytics | managed
+(1 row)
+
+ bytes | db_bytes
+-------+----------
+   931 |     4774
+(1 row)
+```
+
+| Need | Query |
+| --- | --- |
+| List catalogs | `SELECT datname, location FROM pg_catalog.pg_database ORDER BY datname;` |
+| List objects and state | `SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_name;` |
+| Columns and types | `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'events' ORDER BY ordinal_position;` |
+| Indexes | `SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events';` |
+| Index coverage and uncovered fragments | `SELECT index_name, dataset_version, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;` |
+| Table fragment snapshot | `SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE schema_name = 'public' AND table_name = 'events';` |
+| Space | `SELECT pg_relation_size('analytics.public.events');` |
+
+- Use `pg_relations` for existence and state, space functions for bytes and `pg_indexes` for indexes.
+- `INCLUDE DROPPED` shortcuts show deleted objects; when querying `pg_relations` directly, filter by `state` yourself.
+- Results follow psql's default layout; add filters on large catalogs.
+- `SHOW INDEXES` `details` carries index parameters as JSON; `rows_indexed` and `size_bytes` come from the metadata snapshot synchronized with the current version, `rows_indexed` counts only active rows of covered fragments under partial coverage, and `size_bytes` changes with index construction and the segment file list.
+
+## Visibility examples
+
+List catalogs, schemas, tables and create text, then create a demo table, drop it and compare `SHOW TABLES ... INCLUDE DROPPED` with `pg_relations`, and finally restore and purge it (output captured with `psql -X -P pager=off` and stripped of trailing spaces):
+
+```sql
+SHOW DATABASES;
+USE analytics;
+SHOW SCHEMAS FROM analytics;
+SHOW TABLES FROM analytics.public;
+SHOW CREATE TABLE analytics.public.events;
+CREATE OR REPLACE TABLE public.drop_demo (id BIGINT);
+DROP TABLE public.drop_demo;
+SHOW TABLES FROM analytics.public;
+SHOW TABLES FROM analytics.public INCLUDE DROPPED;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'drop_demo';
+RESTORE TABLE public.drop_demo;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'drop_demo';
+DROP TABLE public.drop_demo;
+PURGE TABLE public.drop_demo;
+```
+
+```text
+   name    | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+
+SET
+  name  | state |              location
+--------+-------+-------------------------------------
+ public | live  | /tmp/hyleon-example/analytics/public
+(1 row)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ table_name |                                          create_sql
+------------+----------------------------------------------------------------------------------------------
+ events     | CREATE TABLE "analytics"."public"."events" ("id" BIGINT, "kind" VARCHAR, "event_date" DATE);+
+            | CREATE INDEX "events_kind_idx" ON "analytics"."public"."events" USING BTREE (kind);
+(1 row)
+
+CREATE TABLE
+DROP TABLE
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+   name    |  state  |                   location
+-----------+---------+----------------------------------------------
+ drop_demo | dropped | /tmp/hyleon-example/analytics/drop_demo.lance
+ events    | live    | /tmp/hyleon-example/analytics/events.lance
+(2 rows)
+
+ object_name |  state
+-------------+---------
+ drop_demo   | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ object_name | state
+-------------+-------
+ drop_demo   | live
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+| Observation | Result |
+| --- | --- |
+| `SHOW DATABASES` | Returns name, state and location columns; `system` has an empty location |
+| `SHOW SCHEMAS FROM analytics` | Schema location resolves as `/public` under the catalog location |
+| `SHOW TABLES FROM analytics.public` | Lists `live` tables only; dropped `drop_demo` does not appear |
+| `SHOW TABLES ... INCLUDE DROPPED` | Also lists `drop_demo` with state `dropped` |
+| `SHOW CREATE TABLE` | `create_sql` creates the table first, then lists indexes by name; newlines show as `+` continuations |
+| `RESTORE TABLE` | Returns `ok` (`(0 rows)`); `pg_relations` state returns to `live` |
+| `PURGE TABLE` | Also returns `ok`; `pg_relations` no longer has the row afterwards |
+
+`SHOW` and `pg_relations` agree on state: list-style `SHOW` filters to `live` by default, and only `INCLUDE DROPPED` or direct `pg_relations` queries reveal deleted objects; state changes go through statements such as `DROP`, `RESTORE` and `PURGE`.
+
+## Query quick reference
+
+`SHOW` statements are syntax sugar over system catalog queries: behavior matches direct `pg_catalog` queries, and filters, ordering and projections can be written in SQL; to inspect dropped objects query `pg_relations` directly rather than relying on listing defaults.
+
+| Need | Query |
+| --- | --- |
+| List mounted catalogs | `SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;` or `SHOW DATABASES;` |
+| List schemas | `SELECT nspname, state FROM pg_catalog.pg_namespace ORDER BY nspname;` or `SHOW SCHEMAS FROM analytics;` |
+| List objects and state | `SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;` |
+| List column definitions | `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'events' ORDER BY ordinal_position;` |
+| List index definitions | `SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events' ORDER BY indexname;` |
+| Inspect index coverage and uncovered fragments | `SELECT index_name, dataset_version, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;` |
+| Inspect table fragment snapshot | `SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';` |
+| List declared functions | `SELECT name, state FROM hyleon_functions() ORDER BY name;` |
+| Inspect statistics summary | `SELECT relname, reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';` |
+| Inspect fragment details | `SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';` |
+| Inspect space and reclaimable bytes | `SELECT pg_relation_size('analytics.public.events'), pg_total_relation_size('analytics.public.events'), pg_reclaimable_bytes('analytics.public.events');` |
+
+Limits:
+
+- `pg_stats` is a reserved empty view; `ANALYZE TABLE` updates summaries and space information only, without column statistics.
+- Change objects only through SQL; system catalogs are read-only and cannot be inserted, updated or deleted directly.
+- An index is a derived object under a catalog and path targets are unsupported; see [CREATE INDEX](/en/sql-language/ddl/create-index/) for modes.
+- After `DELETE` or `OPTIMIZE` writes a new version, `reltuples` may become empty until `ANALYZE TABLE` runs again.
+- Output examples and deterministic strings are measured for the current version; rerun queries after upgrades comparing names and order of magnitude, never absolute values across environments.
+- After switching catalog, name resolution uses the current catalog and `search_path`; use qualified names for cross-catalog queries.
+
+## Related
+
+- [Metadata store and catalogs](/en/internals/metadata/)
+- [Data storage](/en/internals/data-plane/)
+- [Maintenance](/en/administration/maintenance/)
+- [SHOW statements](/en/sql-language/other-statements/show-indexes/)
+- [Error codes](/en/appendixes/errors/)
+- [Configuration index](/en/appendixes/config-index/)
+- [System information functions complete guide](/en/sql-language/guides/system-information-functions/)
+- [Catalog, schema and object views, measured](/en/sql-language/guides/catalog-and-schema-views/)

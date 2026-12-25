@@ -1,0 +1,770 @@
+---
+title: 缓冲写入（MemWAL）实测
+description: 新表默认启用缓冲写入：写入先落进缓冲日志，读取直接可见，OPTIMIZE 压实、VACUUM 回收、主键表压实阶段、跳过压实、UPDATE 与 DELETE、ENABLE MEM_WAL、索引覆盖、跨会话可见性与错误分支的实测。
+sidebar:
+  order: 74
+---
+
+## 本页范围
+
+Hyleon 的普通表与主键表默认开启**缓冲写入**（MemWAL）：`INSERT` 不直接生成新的数据片段，而是先写进数据集上的日志式缓冲，读取时与已提交的片段一起合并返回；`OPTIMIZE` 把缓冲压实进片段，`VACUUM` 回收缓冲与旧版本。本页用一组实测把这条路径讲全：写入后的数据集版本与片段清单、计划里的缓冲标记、`OPTIMIZE` 的压实结果（含主键表的 `mem_wal_compaction` 阶段与跳过压实）、`UPDATE` 与 `DELETE` 的缓冲行为、`VACUUM` 的三个 `mem_wal_*` 计数、`ENABLE MEM_WAL` 分支、索引对未压实缓冲的覆盖，以及跨会话可见性与错误分支。
+
+- 维护语句的完整语法与选项：[OPTIMIZE](/sql-language/other-statements/optimize/)、[VACUUM](/sql-language/other-statements/vacuum/)、[ANALYZE TABLE](/sql-language/other-statements/analyze-table/)。
+- 写入到版本推进的全流程：[写入路径与元数据存储实测](/sql-language/guides/write-path-walkthrough/)；空间口径与维护编排：[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+- 主键表的并发与覆盖：[主键表写入与并发实测](/sql-language/guides/primary-key-tables-and-concurrency/)；索引覆盖：[索引完整指南](/sql-language/guides/indexes/)。
+- 缓冲写入在内部机制章的位置：[写入与片段](/internals/writes-and-fragments/)；术语定义：[术语表](/appendixes/glossary/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。字节数（`live_bytes`、`total_bytes`、`size_bytes`）、`MetricsJSON` 里的字节与版本计数、`dataset_version` 与片段编号随实例、数据与执行次数变化，正文说明口径；其余结构（列、计数、版本关系）是稳定的。
+
+## 1. 准备示例库与表
+
+先重建 `analytics` 库与 `public.events` 表（无主键），写入两行后再追加一行，然后读三样东西：表里的行、元数据存储里这张表的数据集版本与片段清单（`pg_catalog.hyleon_table`），以及三个空间口径函数：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+INSERT INTO public.events VALUES (3, 'gamma');
+SELECT id, label FROM public.events ORDER BY id;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+
+ dataset_version | fragments
+-----------------+-----------
+               0 | {}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+      69414 |       71789 |                 0
+(1 row)
+```
+
+- `DROP DATABASE`、`PURGE DATABASE`、`CREATE DATABASE`、`PURGE TABLE` 返回 `ok` 结果集，`USE` 返回 `SET`；`DROP TABLE`、`CREATE TABLE` 是命令标签；`INSERT` 先返回 `Count` 结果集再返回 `INSERT 0 N` 标签。命令标签与结果集都按实测照录。
+- 两次 `INSERT` 共三行之后 `dataset_version` 仍是 `0`、`fragments` 是空的 `{}`：行都在缓冲写入里，还没有生成任何数据片段。
+- 三个空间口径里 `live_bytes` 明显大于一张三条小表的大小——它把缓冲写入占用的字节也算进去了；`total_bytes` 还包含尚未回收的旧文件，`reclaimable_bytes` 为 `0`，说明 `VACUUM` 目前没有可回收的东西。
+
+## 2. 写入先落缓冲：版本与片段清单不变
+
+再插入一行并核对：`count_star()` 立即数到 4 行，但数据集版本与片段清单还是空的：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (4, 'delta');
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';
+SELECT count_star() AS rows_now FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ dataset_version | fragments
+-----------------+-----------
+               0 | {}
+(1 row)
+
+ rows_now
+----------
+        4
+(1 row)
+```
+
+- 缓冲写入对读取是透明的：同一个会话里刚 `INSERT` 的行马上能查到，不需要 `OPTIMIZE`。
+- 只要没有触发压实，`dataset_version` 与 `fragments` 都不变；所以靠数据集版本号或片段清单判断"有没有新数据"会漏掉缓冲里的行。
+- `rows_now` 的列名来自 `count_star()` 的别名；不加别名时列名是 `count_star()`。
+
+## 3. 计划里的缓冲标记
+
+对这张表做一次 `EXPLAIN (FORMAT JSON)`，扫描节点的 `extra_info` 里有一个值为 `"true"` 的缓冲写入标记（完整字段名与输出见下方输出块），表示这个数据集处于缓冲写入模式：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN (FORMAT JSON) SELECT id, label FROM public.events WHERE id = 1;
+```
+
+```text
+SET
+  explain_key  |                              explain_value
+---------------+-------------------------------------------------------------------------
+ physical_plan | [                                                                      +
+               |     {                                                                  +
+               |         "name": "__LANCE_TABLE_SCAN",                                  +
+               |         "children": [],                                                +
+               |         "extra_info": {                                                +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |             "Lance Explain Verbose": "false",                          +
+               |             "Lance Pushed Filter Parts": "1",                          +
+               |             "Lance Pushdown Verdicts": "comparison:pushable",          +
+               |             "Lance Dataset Cache Hit": "false",                        +
+               |             "Lance Sampling Pushdown": "false",                        +
+               |             "Lance Limit Offset Pushdown": "false",                    +
+               |             "Lance Limit": "none",                                     +
+               |             "Lance Offset": "0",                                       +
+               |             "Lance Filter IR Bytes (Bind)": "35",                      +
+               |             "Lance MemWAL": "true",                                    +
+               |             "Projections": [                                           +
+               |                 "id",                                                  +
+               |                 "label"                                                +
+               |             ],                                                         +
+               |             "Filters": "(id = 1)",                                     +
+               |             "Estimated Cardinality": "200"                             +
+               |         }                                                              +
+               |     }                                                                  +
+               | ]
+(1 row)
+```
+
+- `extra_info` 里缓冲写入标记的值是 `"true"`：说明该数据集启用了缓冲写入，与此刻缓冲里有没有行无关；压实之后再次 `EXPLAIN` 它仍然是 `"true"`。
+- 同一节点里还有数据集位置、下推判定、`Filters`、`Projections` 与 `Estimated Cardinality` 等字段（字段名以输出块为准），读法与[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)一致。
+- 缓冲写入不会在计划里变成单独算子：扫描节点一并读片段与缓冲，查询结果不受“此刻在不在缓冲里”影响。
+
+## 4. OPTIMIZE 把缓冲写入压实进片段
+
+对无主键的 `public.events` 执行 `OPTIMIZE`：缓冲写入被压实成一个数据片段，数据集版本推进，`fragments` 里出现片段编号，`live_bytes` 回落到只算片段的大小：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+OPTIMIZE TABLE public.events;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ Operation |                   Target                   |                                              MetricsJSON
+-----------+--------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               3 | {0}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |      108565 |                31
+(1 row)
+```
+
+- 无主键表的 `MetricsJSON` 只有 `fragment_compaction` 一段（这里的计数是 `0`，因为没有可合并的片段）；缓冲写入的压实不单列计数，效果看结果列：版本从 `0` 到 `3`、`fragments` 从 `{}` 到 `{0}`。
+- 压实后 `live_bytes` 从约 7 万字节回落到 1670 字节——缓冲之前的写入已经合并进片段；`total_bytes` 反而变大（从约 7.2 万到约 10.8 万字节），因为旧版本与缓冲留下的文件还在等 `VACUUM` 回收。
+- `reclaimable_bytes` 从 `0` 变成几十字节：这是 `VACUUM` 现在能回收的量，通常只有少量元数据文件，见下一节。
+- 版本号一次跳了 3（`0` → `3`），不要把它读成“插入了 3 次”；版本计数随数据集内部的提交步数增减，判断是否压实看 `fragments` 是否出现片段编号。
+
+## 5. VACUUM 回收缓冲与旧版本
+
+压实之后马上 `VACUUM`，三个 `mem_wal_*` 计数给出这次清掉的缓冲写入代数、字节数与 WAL 条目数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+VACUUM TABLE public.events;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ Operation |                   Target                   |                                                              MetricsJSON
+-----------+--------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":1063,"old_versions":2,"mem_wal_generations_removed":3,"mem_wal_bytes_removed":104526,"mem_wal_wal_entries_removed":2}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               3 | {0}
+(1 row)
+
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |        2976 |                 0
+(1 row)
+```
+
+- `bytes_removed`、`old_versions` 是旧数据版本的回收计数；`mem_wal_generations_removed`、`mem_wal_bytes_removed` 与 `mem_wal_wal_entries_removed` 是这次清掉的缓冲写入代数、字节数与日志条目数，三个计数总是在，没有可清理的内容时为 `0`。
+- `VACUUM` 不产生新版本：`dataset_version` 仍是 `3`，`fragments` 仍是 `{0}`；它回收的是保留集合之外的旧版本与已压实的缓冲内容。
+- 回收后 `total_bytes` 从约 10.8 万字节降到约 3 KB（这里是 2976），`reclaimable_bytes` 归零。字节数随实例与数据变化，判断时看方向与是否归零。
+- 只 `INSERT` 不 `OPTIMIZE` 的表，`VACUUM` 主要清的是缓冲日志（`mem_wal_bytes_removed` 大、`bytes_removed` 为 `0`）：写入还在缓冲里，没有旧数据版本可回收。
+
+## 6. 主键表的 MemWAL 压实阶段
+
+建一张带主键的 `public.pk_events` 并写入三行；`CREATE TABLE` 会打印一条 `NOTICE:  01000`（主键只记录、不强制），`\set VERBOSITY sqlstate` 下只显示码：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.pk_events;
+PURGE TABLE IF EXISTS public.pk_events;
+CREATE TABLE public.pk_events (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO public.pk_events VALUES (1, 'alpha'), (2, 'beta');
+INSERT INTO public.pk_events VALUES (3, 'gamma');
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'pk_events';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ dataset_version | fragments
+-----------------+-----------
+               0 | {}
+(1 row)
+```
+
+带主键的表 `OPTIMIZE` 时先把缓冲写入压实再合并片段，`MetricsJSON` 因此有两个阶段：`mem_wal_compaction` 与 `fragment_compaction`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+OPTIMIZE TABLE public.pk_events;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'pk_events';
+```
+
+```text
+SET
+ Operation |                    Target                     |                                                                                                                                     MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/pk_events.lance | {"mem_wal_compaction":{"bytes_written":1240,"num_attempts":2,"num_deleted_rows":0,"num_files_written":2,"num_inserted_rows":3,"num_skipped_duplicates":0,"num_updated_rows":0},"fragment_compaction":{"fragments_removed":2,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               8 | {2}
+(1 row)
+```
+
+- `mem_wal_compaction` 段报告这次缓冲压实写了多少：`bytes_written`、`num_files_written`、`num_inserted_rows`、`num_updated_rows`、`num_deleted_rows`、`num_skipped_duplicates` 与 `num_attempts`（主键表插入同键行时按主键覆盖，重复行在 `num_skipped_duplicates` 计数）。
+- `fragment_compaction` 段是随后的片段合并：`fragments_removed` 2、`fragments_added` 1，最终 `fragments` 是 `{2}`、`dataset_version` 是 `8`。
+- 两个阶段按“先缓冲压实、再片段合并”的顺序出现在同一个 `MetricsJSON` 里；只有带主键的表才有 `mem_wal_compaction` 段，普通表的 `MetricsJSON` 只有 `fragment_compaction`（见第 4 节）。
+
+## 7. 跳过 MemWAL 压实
+
+`OPTIMIZE ... WITH (mem_wal_compaction = false)` 只跑片段阶段，不动缓冲写入。先看无主键的普通表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.skip_demo;
+PURGE TABLE IF EXISTS public.skip_demo;
+CREATE TABLE public.skip_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.skip_demo VALUES (1, 'a'), (2, 'b');
+OPTIMIZE TABLE public.skip_demo WITH (mem_wal_compaction = false);
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'skip_demo';
+OPTIMIZE TABLE public.skip_demo;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'skip_demo';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/skip_demo.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               2 | {}
+(1 row)
+
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/skip_demo.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               3 | {0}
+(1 row)
+```
+
+再对主键表写入一行后按 `mem_wal_compaction = false` 跑一次 `OPTIMIZE`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.pk_events VALUES (4, 'delta');
+OPTIMIZE TABLE public.pk_events WITH (mem_wal_compaction = false);
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'pk_events';
+SELECT count_star() AS rows_now FROM public.pk_events;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/pk_events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               8 | {2}
+(1 row)
+
+ rows_now
+----------
+        4
+(1 row)
+```
+
+- 普通表加 `mem_wal_compaction = false` 后 `OPTIMIZE` 不把缓冲写进片段：版本从 `0` 走到 `2`，`fragments` 仍是 `{}`；再跑一次普通 `OPTIMIZE` 才压实（版本 `3`、`fragments {0}`）。
+- 主键表加 `mem_wal_compaction = false` 后 `dataset_version` 仍是 `8`、`fragments` 仍是 `{2}`，新插入的 `id = 5` 仍在缓冲里；`count_star()` 读到 4 行，缓冲写入对读取依然透明。
+- 跳过压实适合“先合并片段、晚点再处理缓冲”的场景；两段的完成判断要看 `fragments` 与 `dataset_version` 是否推进，而不是只看 `Operation` 列。
+
+## 8. UPDATE 与 DELETE 也先落缓冲
+
+带主键的表上做一次更新和一次删除：两条语句都返回 `Count` 结果集再跟命令标签（`UPDATE 1`、`DELETE 1`），查询看到新值，但数据集版本与片段清单不变——修改同样先写进缓冲：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE public.pk_events SET label = 'alpha-2' WHERE id = 1;
+DELETE FROM public.pk_events WHERE id = 2;
+SELECT id, label FROM public.pk_events ORDER BY id;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'pk_events';
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id |  label
+----+---------
+  1 | alpha-2
+  3 | gamma
+  4 | delta
+(3 rows)
+
+ dataset_version | fragments
+-----------------+-----------
+               8 | {2}
+(1 row)
+```
+
+再 `VACUUM` 一次，回收这些缓冲写入与旧版本：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+VACUUM TABLE public.pk_events;
+SELECT id, label FROM public.pk_events ORDER BY id;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'pk_events';
+```
+
+```text
+SET
+ Operation |                    Target                     |                                                               MetricsJSON
+-----------+-----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/pk_events.lance | {"bytes_removed":137065,"old_versions":7,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":74232,"mem_wal_wal_entries_removed":2}
+(1 row)
+
+ id |  label
+----+---------
+  1 | alpha-2
+  3 | gamma
+  4 | delta
+(3 rows)
+
+ dataset_version | fragments
+-----------------+-----------
+               8 | {2}
+(1 row)
+```
+
+- `UPDATE` 与 `DELETE` 写入缓冲时不产生新版本，`dataset_version` 停在上一次压实后的 `8`；行级结果按 `Count` 结果集与 `UPDATE 1`/`DELETE 1` 标签确认。
+- `VACUUM` 的 `mem_wal_generations_removed` 与 `mem_wal_wal_entries_removed` 统计这次清掉的缓冲内容；`bytes_removed` 与 `old_versions` 可能为 `0`，说明这次没有旧数据版本可回收。
+- 更新与删除后的数据在 `VACUUM` 后仍可读；`VACUUM` 不改查询结果，只回收空间。
+
+## 9. 启用缓冲写入：ALTER TABLE ... ENABLE MEM_WAL
+
+新表默认已经启用缓冲写入；`ALTER TABLE <table> ENABLE MEM_WAL` 对已经启用的表重复执行是幂等的，两次都返回 `ok` 结果集，不改变数据与版本：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.wal_demo;
+PURGE TABLE IF EXISTS public.wal_demo;
+CREATE TABLE public.wal_demo (id BIGINT, label VARCHAR);
+ALTER TABLE public.wal_demo ENABLE MEM_WAL;
+ALTER TABLE public.wal_demo ENABLE MEM_WAL;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'wal_demo';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ dataset_version | fragments
+-----------------+-----------
+               2 | {}
+(1 row)
+```
+
+- 两次 `ALTER TABLE ... ENABLE MEM_WAL` 都返回 `ok` 结果集（`ok`、`----` 与 `(0 rows)`），不是命令标签；创建后的空表 `dataset_version` 是 `2`、`fragments` 是 `{}`。
+- 表上第一次 `ENABLE MEM_WAL` 之前已有一行 `CREATE TABLE` 与 `PURGE TABLE` 的 `ok` 结果集输出，按执行顺序照录。
+- 这个分支用于把历史数据集（例如用 `COPY ... (FORMAT lance)` 写出后用 `CREATE TABLE ... LOCATION` 登记的表）接到缓冲写入；新表创建时就是缓冲写入模式，不必再执行。
+- 在显式事务里执行返回 `0A000`（见第 12 节）；表不存在返回 `42P01`。
+
+## 10. 索引与尚未压实的缓冲写入
+
+给主键表建一个 BTREE 索引：`CREATE INDEX` 返回 `Mode`、`Target` 与 `MetricsJSON` 三列，`rows_indexed` 覆盖当前版本片段的活跃行；之后往表里再插一行，这行在缓冲里，不进 `covered_fragments`、也不计进 `rows_indexed`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS pk_events_idx;
+CREATE INDEX pk_events_idx ON public.pk_events USING BTREE (id);
+SELECT index_name, rows_indexed, size_bytes, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE index_name = 'pk_events_idx';
+INSERT INTO public.pk_events VALUES (5, 'epsilon');
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE index_name = 'pk_events_idx';
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+  Mode  |                    Target                     |                                                                                                                  MetricsJSON
+--------+-----------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/pk_events.lance | {"mode":"create","index_name":"pk_events_idx","created":true,"dataset_version_before":11,"dataset_version_after":12,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  index_name   | rows_indexed | size_bytes | dataset_version | covered_fragments | uncovered_fragments
+---------------+--------------+------------+-----------------+-------------------+---------------------
+ pk_events_idx |            3 |       1335 |              12 | {2,3,4}           | {}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  index_name   | rows_indexed | covered_fragments | uncovered_fragments
+---------------+--------------+-------------------+---------------------
+ pk_events_idx |            3 | {2,3,4}           | {}
+(1 row)
+```
+
+- `CREATE INDEX` 建索引时，表里 3 行已在片段中，`rows_indexed` 是 `3`、`covered_fragments` 是 `{2,3,4}`；`MetricsJSON` 里 `dataset_version_before` 到 `dataset_version_after` 推进一步（这里是 `11` → `12`），建索引本身也产生新版本。
+- 之后 `INSERT` 的新行（`id = 5`）只写进缓冲写入，索引的 `rows_indexed` 仍是 `3`、`covered_fragments` 仍是 `{2,3,4}`、`uncovered_fragments` 仍是 `{}`：持久化索引不覆盖缓冲里尚未压实的行。
+- 要让索引覆盖这些行，跑一次 `OPTIMIZE`（主键表默认先压实缓冲，再合并片段，见第 6 节）后索引覆盖随片段清单同步。
+- 索引覆盖的完整口径见[索引完整指南](/sql-language/guides/indexes/)与 [CREATE INDEX](/sql-language/ddl/create-index/)。
+
+## 11. 跨会话可见性
+
+缓冲写入不影响事务隔离：另一个会话在同一条 `INSERT` 提交前看不到它，提交后可见。先建一张空的 `public.vis_demo` 并写入一行已提交的基线数据：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.vis_demo;
+PURGE TABLE IF EXISTS public.vis_demo;
+CREATE TABLE public.vis_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.vis_demo VALUES (1, 'base');
+SELECT id, label FROM public.vis_demo ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | base
+(1 row)
+```
+
+然后用两个会话演示：会话 A 开显式事务写入第 2 行、停在事务里 2 秒；会话 B 在 A 提交前查询只看到第 1 行，A 提交后再查是 2 行：
+
+```bash
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon > /tmp/hyleon-example/session-a.log 2>&1 <<'SQL' &
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO analytics.public.vis_demo VALUES (2, 'pending');
+\! sleep 2
+COMMIT;
+SQL
+A=$!
+sleep 1
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT id, label FROM analytics.public.vis_demo ORDER BY id;"
+wait $A
+cat /tmp/hyleon-example/session-a.log
+psql -X -P pager=off -h <host> -p 5432 -U hyleon -d hyleon -c "SELECT id, label FROM analytics.public.vis_demo ORDER BY id;"
+```
+
+```text
+ id | label
+----+-------
+  1 | base
+(1 row)
+
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id |  label
+----+---------
+  1 | base
+  2 | pending
+(2 rows)
+```
+
+- 事务提交前，B 只看到已提交的 1 行；A 提交后 B 的下一次查询立刻看到 2 行，不需要等 `OPTIMIZE`。
+- 缓冲写入的可见性跟普通写入一致：提交前别的会话读不到，提交后立即可见；同一个会话里读自己的未提交写入可以看到。
+- `\! sleep` 是 psql 客户端的 shell 转义，不产生 SQL 输出；实际使用时可以换成任意让 A 停在事务里的操作。
+- 跨会话的事务隔离细节见[事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)。
+
+## 12. 错误分支
+
+`mem_wal_compaction` 只接受布尔值，非布尔值返回 `58030`；`max_mem_wal_rows` 等上限只接受非负整数，负数返回 `58030`；表不存在时 `ENABLE MEM_WAL` 返回 `42P01`；在显式事务里执行 `ENABLE MEM_WAL` 返回 `0A000`，事务里该语句被拒绝但事务可以回滚，后面的 `ROLLBACK` 返回命令标签：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+OPTIMIZE TABLE public.events WITH (mem_wal_compaction = 'yes');
+-- ERROR: 58030
+OPTIMIZE TABLE public.events WITH (max_mem_wal_rows = -1);
+-- ERROR: 42P01
+ALTER TABLE public.missing_wal_table ENABLE MEM_WAL;
+BEGIN;
+-- ERROR: 0A000
+ALTER TABLE public.wal_demo ENABLE MEM_WAL;
+ROLLBACK;
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  58030
+ERROR:  42P01
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- `mem_wal_compaction` 与 `max_mem_wal_generations`、`max_mem_wal_rows`、`max_mem_wal_bytes` 是 `OPTIMIZE ... WITH (...)` 的选项；取值非法都返回 `58030`。
+- `ENABLE MEM_WAL` 是 `ALTER TABLE` 的自有分支，必须在自动提交下执行；显式事务内返回 `0A000`。
+- `ENABLE MEM_WAL` 只接受表名，表不存在返回 `42P01`；分区表与远端命名空间表等不支持分支返回 `0A000`，只读 catalog 返回 `25006`（见 [ALTER TABLE](/sql-language/ddl/alter-table/) 的限制段）。
+- 错误块里 `-- ERROR: <SQLSTATE>` 标在每条预期报错的语句上方，输出块里的 `ERROR:  <SQLSTATE>` 行与标记按执行顺序一一对应。
+
+## 13. 字段与口径速查
+
+| 看什么 | 从哪里看 | 口径 |
+| --- | --- | --- |
+| 有没有生成片段 | `pg_catalog.hyleon_table` 的 `fragments` | 缓冲里只有行时是 `{}`；`OPTIMIZE` 压实后出现片段编号 |
+| 数据集版本 | `pg_catalog.hyleon_table.dataset_version` | 缓冲写入不推进版本；`OPTIMIZE`（含跳过缓冲压实）会推进 |
+| 缓冲占用与片段占用 | `pg_relation_size` | 含尚未压实的缓冲写入字节，压实后回落 |
+| 可回收量 | `pg_reclaimable_bytes` | 只反映 `VACUUM` 能回收的旧版本与文件，压缩后短期上升、`VACUUM` 后归零 |
+| 总占用 | `pg_total_relation_size` | 含旧版本文件；`VACUUM` 后下降 |
+| 主键表压实细节 | `OPTIMIZE` 的 `MetricsJSON.mem_wal_compaction` | 只有带主键的表有这一段 |
+| 缓冲清理计数 | `VACUUM` 的 `MetricsJSON.mem_wal_*` | 三个计数总是在，无可清理时为 `0` |
+| 计划标记 | `EXPLAIN (FORMAT JSON)` 的 `extra_info` 缓冲写入标记（见第 3 节输出块） | 表示数据集启用了缓冲写入，与此刻缓冲里有没有行无关 |
+| 索引覆盖 | `pg_catalog.hyleon_index` 的 `rows_indexed`、`covered_fragments` | 只覆盖片段，不覆盖缓冲里尚未压实的行 |
+
+- 字节数、版本号、片段编号、`MetricsJSON` 的计数值随实例、数据与执行次数变化，正文只用于说明字段结构与方向。
+- 缓冲写入不需要在查询里显式打开或关闭；写路径的完整步骤见[写入路径与元数据存储实测](/sql-language/guides/write-path-walkthrough/)。
+
+## 14. 限制与注意
+
+- 只 `INSERT` 不 `OPTIMIZE` 会让缓冲持续增长，`live_bytes` 远大于片段大小；按维护窗口跑 `OPTIMIZE` 与 `VACUUM`，参考[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+- 缓冲里的行不进片段清单、不推进版本、不进索引覆盖；依赖这些信号的巡检脚本要改用 `count_star()` 或查询读取，或者先 `OPTIMIZE`。
+- `VACUUM` 可以回收缓冲，但不把缓冲合并进片段；想把缓冲变成片段要 `OPTIMIZE`。
+- 跳过 `mem_wal_compaction` 的 `OPTIMIZE` 不处理缓冲；跳过时应确认调用方会在之后补一次完整 `OPTIMIZE`。
+- 表默认启用缓冲写入，`ENABLE MEM_WAL` 是幂等分支；不要在显式事务里调用它。
+
+## 15. 清理与核对
+
+示例结束前删掉本轮建的表与索引，并清掉 tombstone：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS pk_events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.pk_events;
+PURGE TABLE IF EXISTS public.pk_events;
+DROP TABLE IF EXISTS public.skip_demo;
+PURGE TABLE IF EXISTS public.skip_demo;
+DROP TABLE IF EXISTS public.wal_demo;
+PURGE TABLE IF EXISTS public.wal_demo;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `DROP INDEX` 先返回 `Count` 结果集；`DROP TABLE` 是逻辑删除，返回命令标签；`PURGE TABLE` 物理清理返回 `ok` 结果集。
+- 核对顺序：先 `DROP` 再 `PURGE`，名字释放后才能用原名重建。
+
+## 相关
+
+- [数据维护完整指南](/sql-language/guides/data-maintenance/)
+- [写入路径与元数据存储实测](/sql-language/guides/write-path-walkthrough/)
+- [OPTIMIZE](/sql-language/other-statements/optimize/)
+- [VACUUM](/sql-language/other-statements/vacuum/)
+- [ALTER TABLE](/sql-language/ddl/alter-table/)
+- [写入与片段](/internals/writes-and-fragments/)
+- [空间与生命周期](/administration/storage-and-lifecycle/)
+- [维护](/administration/maintenance/)

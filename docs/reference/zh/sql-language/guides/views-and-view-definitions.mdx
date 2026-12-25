@@ -1,0 +1,902 @@
+---
+title: 视图完整指南
+description: 视图的创建、查询、列别名、替换、嵌套、安全视图、临时视图、重命名与删除，以及视图在 system catalog 中的形态、与事务和生命周期的关系、限制与错误分支。
+sidebar:
+  order: 31
+---
+
+## 本页范围
+
+本页把视图的完整用法讲清楚：视图是什么、建在哪里、怎么查询、定义怎么替换和重命名、依赖怎么变化、在 system catalog 里长什么样，以及它在事务与生命周期上的边界。每个小节给出在隔离验证实例上实际执行的 SQL 与 `psql -X -P pager=off` 捕获的输出，输出已去掉行尾空格；错误分支的 SQLSTATE 用 `\set VERBOSITY sqlstate` 捕获。
+
+视图的手把手入门见[视图](/tutorial/views/)；语句语法与参数见 [CREATE VIEW](/sql-language/ddl/create-view/) 与 [ALTER VIEW](/sql-language/ddl/alter-view/)；schema 与对象组织见 [Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)；对象生命周期见[存储与生命周期](/administration/storage-and-lifecycle/)；系统视图的列见[system catalog](/internals/system-catalogs/)；事务边界见[事务与写入语义](/sql-language/guides/transactions/)。
+
+## 视图是什么
+
+视图是一条保存下来的查询定义：它保存查询文本，不保存数据。查询视图时，服务端把定义展开成对基表的查询再执行；基表变了，视图结果跟着变。
+
+| 概念 | 含义 | 查看方式 |
+| --- | --- | --- |
+| 视图定义 | 一条 `SELECT`，与创建时的列清单一起保存 | `pg_catalog.pg_views.definition` |
+| 视图对象 | catalog 里的一个对象，参与名字解析，与表共用一个 schema 命名空间 | `pg_catalog.pg_class`（`relkind = 'v'`） |
+| 视图列 | 由定义推导出的输出列；列别名会改写列名 | `information_schema.columns` |
+| 不存数据 | 视图没有数据集、没有数据版本，也不占 `pg_relations` 的 `table` 记录 | `pg_catalog.pg_relations` |
+
+- 视图在 `information_schema.tables` 里是 `table_type = 'VIEW'`，与 `BASE TABLE` 区分。
+- 视图对象与表共用 schema 命名空间：同名视图与表不能共存，建视图时重名报 `42P07`。
+- 视图是只读对象：`INSERT`、`UPDATE`、`DELETE` 都按不支持处理，见[视图的写入边界](#视图的写入边界)。
+
+## 准备示例库
+
+本页全部示例共用 `analytics` 库的 `public` schema 与一张 `events` 表。先清掉同名残留再新建：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES
+  (1, 'login', 1.5),
+  (2, 'logout', 2.5),
+  (3, 'login', 3.5),
+  (4, 'buy', 4.5),
+  (5, 'refund', 0.5);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `DROP DATABASE IF EXISTS` 与 `PURGE DATABASE IF EXISTS` 对不存在的库也返回 `ok` 结果集；`CREATE DATABASE ... LOCATION` 同样返回 `ok`。
+- `events` 有五行：`kind` 取值 `login`（两行）、`logout`、`buy`、`refund`；`amount` 是金额列。后面的视图都建在这张表上。
+- 示例里的路径固定为 `/tmp/hyleon-example/analytics`；换实例或换目录时替换 `LOCATION`。
+
+## 创建视图并查询
+
+`CREATE VIEW ... AS <查询>` 只保存定义，不复制数据；创建后可以像表一样查询、过滤、聚合与连接：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'login';
+SELECT id, kind FROM public.events_login ORDER BY id;
+```
+
+```text
+SET
+CREATE VIEW
+ id | kind
+----+-------
+  1 | login
+  3 | login
+(2 rows)
+```
+
+- `CREATE VIEW` 成功只打印命令标签 `CREATE VIEW`；视图的可见性以 `pg_views` 为准。
+- 视图的查询结果与直接查 `public.events WHERE kind = 'login'` 相同；定义里的条件在每次查询时重新应用。
+- 往基表写入新行后，视图立刻能看到符合条件的新行；视图不缓存结果。
+
+在视图上继续过滤、聚合与连接，与在表上写法一致：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT id FROM public.events_login WHERE id >= 2 ORDER BY id;
+SELECT kind, count(*) AS rows FROM public.events_login GROUP BY kind ORDER BY kind;
+SELECT e.id, e.kind, v.kind AS from_view
+FROM public.events AS e
+JOIN public.events_login AS v ON v.id = e.id
+ORDER BY e.id;
+```
+
+```text
+SET
+ id
+----
+  3
+(1 row)
+
+ kind  | rows
+-------+------
+ login |    2
+(1 row)
+
+ id | kind  | from_view
+----+-------+-----------
+  1 | login | login
+  3 | login | login
+(2 rows)
+```
+
+- 视图按普通关系参与分组、连接与排序；计划里展开的是基表。
+- 聚合列名按实测记录：`count(*)` 的列名是 `rows`（来自别名）；不写别名时是 `count_star()`。
+- 视图不改变查询语义，也不提供独立的排序保证：结果顺序仍要用 `ORDER BY` 固定。
+
+## system catalog 里的视图
+
+视图不出现在 `pg_catalog.pg_relations`（生命周期对象清单）里，也不出现在 `SHOW TABLES` 的结果里；它通过 `pg_views`、`pg_class` 与 `information_schema` 查看：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT viewname, schemaname FROM pg_catalog.pg_views
+WHERE schemaname = 'public' ORDER BY viewname;
+SELECT table_name, table_type FROM information_schema.tables
+WHERE table_catalog = 'analytics' AND table_schema = 'public'
+ORDER BY table_name;
+SHOW TABLES FROM public;
+```
+
+```text
+SET
+   viewname   | schemaname
+--------------+------------
+ events_login | public
+(1 row)
+
+  table_name  | table_type
+--------------+------------
+ events       | BASE TABLE
+ events_login | VIEW
+(2 rows)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `pg_views` 的列是 `schemaname`、`viewname`、`viewowner`、`definition`；`definition` 保存的是规范化的 `CREATE VIEW` 文本。
+- `information_schema.tables` 同时列出基表与视图；视图的 `table_type` 是 `VIEW`，`is_insertable_into` 是 `NO`。
+- `SHOW TABLES FROM public` 只列基表，不列视图；不要把 `SHOW TABLES` 当成对象清单。
+
+`pg_class` 用 `relkind` 区分表与视图，`information_schema.columns` 列出视图的输出列；`pg_relations` 里只有 catalog、schema 与表三类生命周期对象：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT relname, relkind FROM pg_catalog.pg_class
+WHERE relname IN ('events', 'events_login') ORDER BY relname;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+SELECT column_name, data_type FROM information_schema.columns
+WHERE table_catalog = 'analytics' AND table_schema = 'public' AND table_name = 'events_login'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+   relname    | relkind
+--------------+---------
+ events       | r
+ events_login | v
+(2 rows)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ kind        | character varying
+(2 rows)
+```
+
+- `relkind`：`r` 是表，`v` 是视图。
+- `pg_relations` 没有 `view` 类型的记录：视图不参与 `DROP`/`RESTORE`/`PURGE` 生命周期，也没有 `dropped` 状态。
+- 视图列的类型由定义推导；`information_schema.columns` 的 `data_type` 用 SQL 标准名（`bigint`、`character varying`）。
+
+## 列别名与表达式列
+
+视图可以声明列别名清单，改写输出列名；也可以对表达式列用 `AS` 起别名。列的个数必须与定义结果一致：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_login;
+CREATE VIEW public.events_login (event_id, event_kind) AS
+  SELECT id, kind FROM public.events WHERE amount >= 2.0;
+SELECT event_id, event_kind FROM public.events_login ORDER BY event_id;
+SELECT viewname FROM pg_catalog.pg_views
+WHERE schemaname = 'public' AND viewname = 'events_login';
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+ event_id | event_kind
+----------+------------
+        2 | logout
+        3 | login
+        4 | buy
+(3 rows)
+
+   viewname
+--------------
+ events_login
+(1 row)
+```
+
+- 列别名清单写在视图名后面的括号里，按位置对应定义结果的列；别名改变了输出列名，不改变定义本身。
+- `events_login` 的定义在 `pg_views.definition` 里仍记录原始 `SELECT`；别名清单也写进定义文本。
+
+不写列名清单时，表达式列的名字来自表达式本身；重复的列名会被自动加后缀。下面看未命名表达式列与重复列的实测结果：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_login;
+CREATE VIEW public.events_login AS
+  SELECT id, id, id + 10 AS shifted FROM public.events WHERE amount >= 2.0;
+SELECT * FROM public.events_login ORDER BY 1;
+SELECT column_name FROM information_schema.columns
+WHERE table_catalog = 'analytics' AND table_schema = 'public' AND table_name = 'events_login'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+ id | id_1 | shifted
+----+------+---------
+  2 |    2 |      12
+  3 |    3 |      13
+  4 |    4 |      14
+(3 rows)
+
+ column_name
+-------------
+ id
+ id_1
+ shifted
+(3 rows)
+```
+
+- 两张同名的输出列第二列自动命名为 `id_1`；表达式列不写别名时，列名是表达式文本（例如 `(id + 10)`）。
+- 要可预测的列名，就在列表里写列别名清单，或给每个表达式写 `AS` 别名。
+
+列别名清单的个数与定义结果的列数不一致时在建视图阶段报 `42804`；重名的视图或视图名与表名相撞报 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+CREATE VIEW public.v_badcols (a, b) AS SELECT id FROM public.events;
+-- ERROR: 42P07
+CREATE VIEW public.events_login AS SELECT id FROM public.events;
+-- ERROR: 42P01
+CREATE VIEW public.v_missing_table AS SELECT * FROM public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42P07
+ERROR:  42P01
+```
+
+| 写法 | SQLSTATE | 原因 | 处理 |
+| --- | --- | --- | --- |
+| 列别名个数与结果列数不一致 | `42804` | 别名比结果列多或少 | 对齐括号里的别名个数 |
+| 同名视图已存在且没写 `OR REPLACE` | `42P07` | 视图名或表名已被占用 | 改新名字，或写 `CREATE OR REPLACE VIEW` |
+| 定义里引用了不存在的表 | `42P01` | 创建时就绑定定义里的表名 | 先建基表，或修正表名 |
+
+## 替换视图定义
+
+`CREATE OR REPLACE VIEW` 在已有同名视图时替换定义；`CREATE VIEW IF NOT EXISTS` 在同名视图已存在时直接成功，不改定义：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_login;
+CREATE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'login';
+CREATE OR REPLACE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'logout';
+SELECT id, kind FROM public.events_login ORDER BY id;
+CREATE VIEW IF NOT EXISTS public.events_login AS SELECT 1 AS id;
+SELECT id, kind FROM public.events_login ORDER BY id;
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+CREATE VIEW
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+CREATE VIEW
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+```
+
+- `CREATE OR REPLACE VIEW` 替换定义后，视图立刻按新定义返回结果；旧定义不再保留。
+- `CREATE VIEW IF NOT EXISTS` 在同名视图存在时返回命令标签 `CREATE VIEW` 且不报错，也不核对已有定义是否一致；它不改动已有定义。
+- 依赖这个视图的嵌套视图不保存副本：外层视图在查询时按最新的内层定义展开。
+
+嵌套视图引用内层视图；内层定义替换后，外层查询跟着改变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.v_nested;
+DROP VIEW IF EXISTS public.events_login;
+CREATE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'login';
+CREATE VIEW public.v_nested AS
+  SELECT id FROM public.events_login WHERE id > 1;
+SELECT id FROM public.v_nested ORDER BY id;
+CREATE OR REPLACE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'logout';
+SELECT id FROM public.v_nested ORDER BY id;
+SELECT id, kind FROM public.events_login ORDER BY id;
+```
+
+```text
+SET
+DROP VIEW
+DROP VIEW
+CREATE VIEW
+CREATE VIEW
+ id
+----
+  3
+(1 row)
+
+CREATE VIEW
+ id
+----
+  2
+(1 row)
+
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+```
+
+- 外层视图 `v_nested` 没有自己的数据或定义缓存：它每次按内层视图当前的定义展开，所以内层替换后结果随变化。
+- 视图定义在创建时就绑定表名；内层视图被删除后，查询外层视图报 `42P01`。
+
+## 安全视图
+
+`CREATE SECURE VIEW` 在语法上可用，创建成功并返回命令标签 `CREATE SECURE`；在 system catalog 里与普通视图同样记录：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.v_secure;
+CREATE SECURE VIEW public.v_secure AS
+  SELECT id, kind FROM public.events WHERE kind = 'buy';
+SELECT * FROM public.v_secure ORDER BY id;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+```
+
+```text
+SET
+DROP VIEW
+CREATE SECURE
+ id | kind
+----+------
+  4 | buy
+(1 row)
+
+   viewname
+--------------
+ events_login
+ v_nested
+ v_secure
+(3 rows)
+```
+
+- `SECURE` 是视图的标记；当前版本上它不影响查询结果，也不改变 system catalog 的可见列。
+- 视图始终按定义展开查询：只有能把定义里的过滤条件推到扫描阶段的写法才会少读数据，`SECURE` 不改变这一点。
+
+## 临时视图
+
+`CREATE TEMP VIEW` 建会话级视图；不带 schema 的名字落在会话临时 schema `main`，会话结束即消失，别的会话看不到。带 schema 限定（如 `public`）的临时视图建不出来：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS v_tmp;
+CREATE TEMP VIEW v_tmp AS SELECT 1 AS n;
+SELECT * FROM v_tmp;
+SELECT viewname, schemaname FROM pg_catalog.pg_views WHERE viewname = 'v_tmp';
+DROP VIEW v_tmp;
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+ n
+---
+ 1
+(1 row)
+
+ viewname | schemaname
+----------+------------
+ v_tmp    | main
+(1 row)
+
+DROP VIEW
+```
+
+- 临时视图建在会话临时 schema 里，`pg_views` 的 `schemaname` 是 `main`；它不在 `analytics` 库下。
+- 新开一条连接查 `v_tmp` 报 `42P01`：临时视图只在创建它的会话里可见。
+- 写 schema 限定的临时视图（`CREATE TEMP VIEW public.v_tmp ...`）报 `3F000`；临时视图只能用裸名。
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 3F000
+CREATE TEMP VIEW public.v_tmp AS SELECT 1 AS n;
+```
+
+```text
+SET
+ERROR:  3F000
+```
+
+## 重命名视图
+
+`ALTER VIEW ... RENAME TO ...` 只改视图名，不改定义、不搬数据；改名后旧名字立刻失效，用旧名字查询报 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_login_v2;
+ALTER VIEW public.events_login RENAME TO events_login_v2;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT id, kind FROM public.events_login_v2 ORDER BY id;
+-- ERROR: 42P01
+SELECT id, kind FROM public.events_login ORDER BY id;
+ALTER VIEW public.events_login_v2 RENAME TO events_login;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+```
+
+```text
+SET
+DROP VIEW
+ALTER VIEW
+    viewname
+-----------------
+ events_login_v2
+ v_nested
+ v_secure
+(3 rows)
+
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+ERROR:  42P01
+ALTER VIEW
+   viewname
+--------------
+ events_login
+ v_nested
+ v_secure
+(3 rows)
+```
+
+- `ALTER VIEW` 成功打印 `ALTER VIEW`；视图定义不变，只换名字。
+- 引用旧名字的嵌套视图或查询会报 `42P01`；改名后检查依赖该视图的对象。
+- `ALTER VIEW` 不支持替换定义：`ALTER VIEW ... AS <查询>` 是语法错误 `42601`；要换定义用 `CREATE OR REPLACE VIEW`。
+
+重命名的错误分支：视图不存在报 `42P01`，新名字已被占用报 `42P07`；`IF EXISTS` 只对视图名生效：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+ALTER VIEW public.v_missing RENAME TO x;
+ALTER VIEW IF EXISTS public.v_missing RENAME TO x;
+-- ERROR: 42601
+ALTER VIEW public.events_login AS SELECT id FROM public.events;
+-- ERROR: 42P07
+ALTER VIEW public.events_login RENAME TO v_secure;
+```
+
+```text
+SET
+ERROR:  42P01
+ALTER VIEW
+ERROR:  42601
+ERROR:  42P07
+```
+
+- 视图不存在时，不带 `IF EXISTS` 的 `ALTER VIEW` 报 `42P01`；带 `IF EXISTS` 直接成功，不检查 `RENAME TO` 的目标名。
+- 目标新名字已被其他视图占用报 `42P07`；先改掉或删掉占用方。
+
+## 视图的写入边界
+
+视图是只读对象：通过视图 `INSERT`、`UPDATE`、`DELETE` 都不支持。三条语句的错误码不同：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_login;
+CREATE VIEW public.events_login AS
+  SELECT id, kind FROM public.events WHERE kind = 'login';
+-- ERROR: 42804
+UPDATE public.events_login SET kind = 'x';
+-- ERROR: 42P01
+INSERT INTO public.events_login VALUES (9, 'x');
+-- ERROR: 42804
+DELETE FROM public.events_login;
+```
+
+```text
+SET
+DROP VIEW
+CREATE VIEW
+ERROR:  42804
+ERROR:  42P01
+ERROR:  42804
+```
+
+- `UPDATE view` 报 `42804`（`Binder Error: Can only update base table`），`DELETE FROM view` 报 `42804`（`Binder Error: Can only delete from base table`）；`INSERT INTO view` 报 `42P01`（`events_login is not an table`）。
+- 视图不支持可更新的定义：没有 `INSTEAD OF` 触发器，也不把简单视图映射回基表。
+- 要改数据，就改基表；要返回修改后的行，用带 `RETURNING` 的语句直接写基表。
+
+`DROP TABLE` 不能删视图，`DROP VIEW` 也不能删表；对象类型按 `relkind` 区分：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+DROP TABLE public.events_login;
+-- ERROR: 42P01
+DROP VIEW public.events;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- `DROP TABLE <视图名>` 报 `42P01`；`DROP VIEW <表名>` 也报 `42P01`（消息说明现有对象是 `Table`，不是 `View`）。按对象类型选对应的语句。
+- `DROP VIEW` 只删视图定义，不动基表与数据；`DROP TABLE` 走生命周期，基表变 `dropped` 后可以用 `RESTORE TABLE` 恢复。
+
+## 基表变更的影响
+
+视图按名字引用基表的列；基表加列不影响视图已有的输出列：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events ADD COLUMN source VARCHAR;
+SELECT id, kind FROM public.events_login ORDER BY id;
+DESCRIBE SELECT * FROM public.events_login;
+```
+
+```text
+SET
+ALTER TABLE
+ id | kind
+----+-------
+  1 | login
+  3 | login
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+(2 rows)
+```
+
+基表被 `DROP` 后查询视图报 `42P01`，但视图仍留在 `pg_views` 里；`RESTORE TABLE` 之后视图又能查：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+-- ERROR: 42P01
+SELECT id, kind FROM public.events_login ORDER BY id;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+RESTORE TABLE public.events;
+SELECT id, kind FROM public.events_login ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+ERROR:  42P01
+   viewname
+--------------
+ events_login
+ v_nested
+ v_secure
+(3 rows)
+
+ ok
+----
+(0 rows)
+
+ id | kind
+----+-------
+  1 | login
+  3 | login
+(2 rows)
+```
+
+- 给基表加列不改变视图的列清单；视图只返回定义里写到的列。
+- 基表被 `DROP` 后，视图仍留在 `pg_views` 里，但查询视图报 `42P01`（基表不存在）；`RESTORE TABLE` 之后视图照常工作，因为视图只保存定义。
+- 视图不跟随基表进入 `dropped` 状态：它本身没有生命周期状态，也不在 `pg_relations` 里。
+
+## 视图与生命周期
+
+视图不在 `pg_relations` 里，也不随 `DROP DATABASE` 保存；`DROP DATABASE` 之后 `RESTORE DATABASE` 能把表与数据带回，但视图定义不会回来：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+USE hyleon;
+DROP DATABASE analytics;
+RESTORE DATABASE analytics;
+USE analytics;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT count(*) AS views_after_restore FROM pg_catalog.pg_views WHERE schemaname = 'public';
+SELECT id, kind FROM public.events ORDER BY id LIMIT 2;
+```
+
+```text
+SET
+   viewname
+--------------
+ events_login
+ v_nested
+ v_secure
+(3 rows)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ viewname
+----------
+(0 rows)
+
+ views_after_restore
+---------------------
+                   0
+(1 row)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `DROP DATABASE` 之后 `RESTORE DATABASE` 恢复的是生命周期对象与数据集；视图的定义记录在元数据存储记录里，不随库一起还原。
+- 恢复后基表与它的数据都在（`events` 仍有两行以上的数据），但 `pg_views` 里 `public` schema 一个视图都没有；依赖视图的查询要重建。
+- 需要保留视图定义时，用 `pg_views.definition` 把定义文本存到外部脚本里，恢复后重新 `CREATE VIEW`。
+
+`DROP DATABASE` + `PURGE DATABASE` 之后重建同名库效果相同：新库只有默认的 `public` schema，没有旧视图：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE VIEW public.events_login AS SELECT id, kind FROM public.events WHERE kind = 'login';
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+USE hyleon;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+```
+
+```text
+SET
+CREATE VIEW
+   viewname
+--------------
+ events_login
+(1 row)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ viewname
+----------
+(0 rows)
+```
+
+- `DROP` 与 `PURGE` 都会丢掉视图定义；`PURGE` 后原目录整个释放，重建同名库与全新安装一致。
+- 视图不是可恢复对象：`RESTORE VIEW` 这类语句不存在，恢复视图只能用 `CREATE VIEW`。
+
+事务边界与其他 catalog 下的对象相同：视图的创建、替换、重命名与删除都在显式事务里执行，回滚后回到事务前的状态：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+CREATE VIEW public.v_tx AS SELECT 1 AS n;
+SELECT * FROM public.v_tx;
+ROLLBACK;
+SELECT viewname FROM pg_catalog.pg_views WHERE viewname = 'v_tx';
+```
+
+```text
+SET
+BEGIN
+CREATE VIEW
+ n
+---
+ 1
+(1 row)
+
+ROLLBACK
+ viewname
+----------
+(0 rows)
+```
+
+- 事务里建好的视图，事务内可见；`ROLLBACK` 之后视图消失。
+- 生命周期语句（`DROP DATABASE` 等）与维护语句只能在自动提交下执行，事务内报 `0A000`；把它们留在事务外。
+
+## 查看视图定义
+
+三种读法各有用途：`pg_views` 看定义文本，`information_schema.views` 看标准列，`pg_class` 看对象种类。前面的清理重建了空库，这里先重新准备表与视图：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES
+  (1, 'login', 1.5),
+  (2, 'logout', 2.5),
+  (3, 'login', 3.5),
+  (4, 'buy', 4.5),
+  (5, 'refund', 0.5);
+CREATE VIEW public.events_login AS SELECT id, kind FROM public.events WHERE kind = 'login';
+CREATE VIEW public.v_nested AS SELECT id FROM public.events_login WHERE id > 1;
+SELECT viewname, definition FROM pg_catalog.pg_views
+WHERE schemaname = 'public' ORDER BY viewname;
+SELECT table_name, view_definition FROM information_schema.views
+WHERE table_schema = 'public' ORDER BY table_name;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+CREATE VIEW
+CREATE VIEW
+   viewname   |                                          definition
+--------------+-----------------------------------------------------------------------------------------------
+ events_login | CREATE VIEW public.events_login AS SELECT id, kind FROM public.events WHERE (kind = 'login');
+ v_nested     | CREATE VIEW public.v_nested AS SELECT id FROM public.events_login WHERE (id > 1);
+(2 rows)
+
+  table_name  |                                        view_definition
+--------------+-----------------------------------------------------------------------------------------------
+ events_login | CREATE VIEW public.events_login AS SELECT id, kind FROM public.events WHERE (kind = 'login');
+ v_nested     | CREATE VIEW public.v_nested AS SELECT id FROM public.events_login WHERE (id > 1);
+(2 rows)
+```
+
+- `pg_views.definition` 与 `information_schema.views.view_definition` 都是规范化的 `CREATE VIEW` 文本（条件被括起来、表名补全 schema）。
+- `information_schema.views` 是标准兼容视图，还带 `check_option`、`is_updatable`、`is_insertable_into` 等列；`is_updatable` 恒为 `NO`。
+- 看视图的输出列用 `information_schema.columns`；与 `psql` 的 `\d` 等价的信息由 `pg_class`、`pg_attribute` 提供。
+
+## 限制
+
+| 不支持或受限制的能力 | 当前行为 | 替代做法 |
+| --- | --- | --- |
+| 通过视图写入 | `INSERT` 报 `42P01`、`UPDATE`/`DELETE` 报 `42804` | 写基表，或用 `RETURNING` 直接改基表 |
+| `ALTER VIEW ... AS <查询>` 替换定义 | 语法错误 `42601` | 用 `CREATE OR REPLACE VIEW` |
+| 递归 / 自引用视图 | 定义里引用自身时建视图报 `42P01`（名字尚不存在） | 用递归 CTE |
+| 视图的物化或结果缓存 | 不提供；每次查询按定义展开 | 需要物化时建表并用 `INSERT ... SELECT` 刷新 |
+| 视图的生命周期与恢复 | 视图不在 `pg_relations`；`DROP DATABASE` + `RESTORE` 后视图不回来 | 把 `pg_views.definition` 存外部脚本并重建 |
+| schema 限定的临时视图 | `CREATE TEMP VIEW public.x` 报 `3F000` | 用裸名建临时视图，落在 `main` |
+| 视图安全标记的效果 | `SECURE` 可建，不改查询结果与可见列 | 按普通视图处理 |
+| 删除多个视图 | 一条 `DROP VIEW` 只接受一个名字，多名字报 `0A000` | 逐个 `DROP VIEW` |
+
+## 错误速查
+
+| SQLSTATE | 触发场景 | 语句 |
+| --- | --- | --- |
+| `42P01` | 视图不存在；基表被删后查视图；视图定义引用不存在的表；`INSERT` 到视图；`DROP TABLE <视图名>` 与 `DROP VIEW <表名>` | `ALTER VIEW`、`SELECT`、`CREATE VIEW`、`INSERT`、`DROP TABLE`、`DROP VIEW` |
+| `42P07` | 同名视图已存在；`ALTER VIEW` 的新名字被占用 | `CREATE VIEW`、`ALTER VIEW` |
+| `42804` | 列别名个数与结果列数不一致；`UPDATE`/`DELETE` 视图 | `CREATE VIEW`、`UPDATE`、`DELETE` |
+| `42601` | `ALTER VIEW ... AS <查询>`；`ALTER VIEW` 不合法写法 | `ALTER VIEW` |
+| `3F000` | schema 限定的临时视图 | `CREATE TEMP VIEW` |
+| `0A000` | 一条 `DROP VIEW` 写多个名字 | `DROP VIEW` |
+
+## 排查步骤
+
+| 现象 | 先查 | 再看 |
+| --- | --- | --- |
+| 查询视图报 `42P01` | 视图是否还在（`pg_views`） | 基表是否被 `DROP` 且未 `RESTORE`；嵌套视图的内层是否被删 |
+| 改名后查询失败 | 新名字（`pg_views`） | 依赖旧名字的视图与查询 |
+| 视图结果与预期不同 | 视图当前定义（`pg_views.definition`） | 是否被 `CREATE OR REPLACE VIEW` 替换；基表数据是否变化 |
+| 列名对不上 | `information_schema.columns` | 是否写了列别名清单；表达式列是否缺 `AS` 别名 |
+| 恢复库后视图不见了 | `pg_views` 是否为空 | 是否执行过 `DROP DATABASE` + `RESTORE DATABASE`；从保存的定义文本重建 |
+| 写入视图失败 | SQLSTATE（`42804` 或 `42P01`） | 改基表或用带 `RETURNING` 的写入语句 |
+
+## 检查清单
+
+- 视图名、列别名与基表列名对齐；表达式列写 `AS` 别名。
+- 替换定义用 `CREATE OR REPLACE VIEW`；重命名用 `ALTER VIEW ... RENAME TO`。
+- 依赖视图的基表改名前，先查 `pg_views` 里引用它的定义。
+- 视图定义要能重建：把 `pg_views.definition` 存到外部脚本，覆盖 `DROP DATABASE` + `RESTORE` 的场景。
+- 临时视图用裸名，并知道它只在当前会话可见。
+- 写入改基表；不要试图通过视图更新数据。
+
+## 相关
+
+- [对象依赖与删除顺序完整指南](/sql-language/guides/object-dependencies/)：视图与基表、schema 子树的引用关系，删表与删 schema 前的核对与清理顺序。
+
+- [视图](/tutorial/views/)
+- [CREATE VIEW](/sql-language/ddl/create-view/)
+- [视图创建、替换、重命名与删除实测](/sql-language/guides/views-create-replace-rename-drop/)，含建视图、替换、改名与清理的逐条实测输出
+- [ALTER VIEW](/sql-language/ddl/alter-view/)
+- [Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)
+- [存储与生命周期](/administration/storage-and-lifecycle/)
+- [system catalog](/internals/system-catalogs/)
+- [事务与写入语义](/sql-language/guides/transactions/)
+- [错误码](/appendixes/errors/)

@@ -1,0 +1,595 @@
+---
+title: How SQL executes
+description: "From a statement to results: parsing, binding, planning and execution, plus general principles, measured examples and pitfalls for filtering, aggregation, joins, sorting, windows and subqueries."
+sidebar:
+  order: 2
+---
+
+## Why execution matters
+
+Most SQL problems — unstable result order, comparisons with NULL not working, aggregates and filters swapped, row explosion after joins — come from misunderstanding how statements execute. This page explains general principles along one statement's journey and verifies each one with measured output: filtering and three-valued logic, grouping and aggregation, joins, sorting and pagination, windows, subqueries, and plans and cost. Concrete syntax and parameters live on statement pages; executor and pushdown details are in [Execution and pushdown](/en/internals/execution-and-pushdown/).
+
+## Statement journey
+
+1. **Parse**: split text into tokens and build a syntax tree; syntax errors report `42601` here.
+2. **Bind**: resolve names to objects (database, schema, table, column, function) and determine expression types; bad names/types report `42P01`, `42703`, `42883` here.
+3. **Plan**: rewrite the syntax tree into relational algebra, choose access paths and join order, estimate cost.
+4. **Execute**: read data, compute and return rows per plan; runtime errors (overflow, constraint conflicts) report here.
+
+Parsing and binding see "what was written"; planning and execution decide "how it computes and how fast". Changing plans must not change results, though performance may differ greatly.
+
+In the relational model tables are unordered sets of rows and every statement describes a result set: `SELECT` projects columns, `WHERE` filters rows, joins pair rows from two tables by condition, aggregation folds a group of rows into one, and sorting with `LIMIT` only adds order and truncation without changing set content. "Unordered" means without `ORDER BY` return order is unspecified, even if this run looks insertion-ordered.
+
+SQL describes sets, not loops: when writing "do this for each row", first identify the set operation (filter, projection, join, aggregation); express it in one set statement instead of many round trips because network round trips usually cost more than extra computation; for per-row side effects (e.g. external services) assess row counts, timeouts and idempotence before choosing batch size; filter large results before returning — pulling everything to the client then filtering is the most common performance mistake.
+
+## Preparing the examples
+
+The examples on this page share one small schema: `events` holds event details, `users` holds users, and `orders` holds amounts keyed to events by `event_id` (the row with `event_id = 4` has no matching event and demonstrates padded rows and filters). Output is captured with `psql -X -P pager=off` and has trailing spaces removed.
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES
+  (1, 'login', DATE '2026-01-01'),
+  (2, 'logout', DATE '2026-01-02'),
+  (3, 'login', DATE '2026-01-03');
+CREATE OR REPLACE TABLE public.users (id BIGINT, name VARCHAR, active BOOLEAN);
+INSERT INTO public.users VALUES
+  (1, 'alice', true),
+  (2, 'bob', false);
+CREATE OR REPLACE TABLE public.orders (event_id BIGINT, amount DECIMAL(10,2));
+INSERT INTO public.orders VALUES
+  (1, 10.50),
+  (1, 20.00),
+  (3, 5.00),
+  (4, 7.25);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+```
+
+Every query below assumes the session has run `USE analytics`; each block still repeats `USE` so it can be run on its own.
+
+## Three-valued logic
+
+`WHERE` keeps only rows where the condition is true. Comparisons have three outcomes: true, false, unknown (null):
+
+| Expression | Result |
+| --- | --- |
+| `1 = 1` | True |
+| `1 = 2` | False |
+| `NULL = 1` | Unknown |
+| `NULL IS NULL` | True |
+| `NOT (NULL = 1)` | Unknown |
+| `NULL = NULL` | Unknown |
+
+Put all six expressions in one query and compare the results side by side:
+
+```sql
+SELECT
+  (1 = 1) AS eq_true,
+  (1 = 2) AS eq_false,
+  (NULL = 1) AS null_eq,
+  (NULL IS NULL) AS is_null,
+  (NOT (NULL = 1)) AS not_null_eq,
+  (NULL = NULL) AS null_eq_null;
+```
+
+```text
+ eq_true | eq_false | null_eq | is_null | not_null_eq | null_eq_null
+---------+----------+---------+---------+-------------+--------------
+ t       | f        |         | t       |             |
+(1 row)
+```
+
+Unknown rows are filtered out by `WHERE`. In the three rows below one value is null: `= 1` counts only true, and only `IS NULL` counts the null row:
+
+```sql
+SELECT count(*) AS total,
+       count(*) FILTER (WHERE NULL = 1) AS null_eq_rows,
+       count(*) FILTER (WHERE NULL IS NULL) AS is_null_rows
+FROM (VALUES (1), (NULL), (2)) AS v(x);
+```
+
+```text
+ total | null_eq_rows | is_null_rows
+-------+--------------+--------------
+     3 |            0 |            3
+(1 row)
+```
+
+Test for null with `IS NULL` or `IS NOT NULL`, not `= NULL`; arithmetic and concatenation with null usually yield null too. A boolean column is true only when it holds true:
+
+```sql
+USE analytics;
+SELECT id, name, active, active = true AS active_is_true, active IS TRUE AS is_true
+FROM public.users ORDER BY id;
+SELECT id, name FROM public.users WHERE active ORDER BY id;
+```
+
+```text
+SET
+ id | name  | active | active_is_true | is_true
+----+-------+--------+----------------+---------
+  1 | alice | t      | t              | t
+  2 | bob   | f      | f              | f
+(2 rows)
+
+ id | name
+----+-------
+  1 | alice
+(1 row)
+```
+
+## Grouping and aggregation
+
+Aggregation folds many rows into one and ignores nulls: `COUNT(*)` counts rows while `COUNT(column)` counts only non-null values; `SUM`, `AVG`, `MIN`, `MAX` ignore nulls, and `SUM` returns null when the whole group is null; each key combination in `GROUP BY` forms a group and without `GROUP BY` the whole table is one group; `WHERE` filters rows before grouping while `HAVING` filters groups after. Swapping these is a common mistake: filtering group results with `WHERE` or raw rows with `HAVING`.
+
+Count events per `kind`:
+
+```sql
+USE analytics;
+SELECT kind, count(*) AS event_count FROM public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+SET
+  kind  | event_count
+--------+-------------
+ login  |           2
+ logout |           1
+(2 rows)
+```
+
+`WHERE` filters raw rows before grouping: dropped rows never reach a group and do not leave empty groups:
+
+```sql
+SELECT kind, count(*) AS event_count FROM public.events WHERE kind <> 'logout' GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | event_count
+--------+-------------
+ login  |           2
+(1 row)
+```
+
+`HAVING` filters groups after grouping, keeping groups with more than one event:
+
+```sql
+SELECT kind, count(*) AS event_count FROM public.events GROUP BY kind HAVING count(*) > 1 ORDER BY kind;
+```
+
+```text
+  kind  | event_count
+--------+-------------
+ login  |           2
+(1 row)
+```
+
+Put both clauses in one query to see each side of the group boundary: `WHERE` first, then grouping, then `HAVING`:
+
+```sql
+SELECT kind, count(*) AS event_count FROM public.events WHERE kind <> 'logout' GROUP BY kind HAVING count(*) > 0 ORDER BY kind;
+```
+
+```text
+  kind  | event_count
+--------+-------------
+ login  |           2
+(1 row)
+```
+
+Function categories, computation and more measured examples are in [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/). Aggregate result columns sometimes appear as `count_star()` — record what psql prints.
+
+### Aggregation and window functions
+
+Window functions compute per row by partition and ordering without folding rows: `PARTITION BY` groups, `ORDER BY` orders, frames decide participating rows; ranking functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`) need deterministic ordering; cumulative values (`SUM() OVER (...)`) accumulate from partition start to current row by default; window results without `ORDER BY` are unspecified. Both approaches group, but output differently:
+
+| Approach | Output rows | Typical use |
+| --- | --- | --- |
+| `GROUP BY` | One row per group | Summary metrics, deduplicated counts |
+| Window functions | One row per input row | In-group ranking, cumulative values, shares |
+
+Use aggregation for "one row per group"; use windows for "keep details plus a computed column". Combine them: aggregate in a subquery then compute shares with a window. On the same rows, partition by `kind` for an in-group position and a running `id` sum:
+
+```sql
+SELECT id, kind,
+       row_number() OVER (PARTITION BY kind ORDER BY id) AS rn,
+       sum(id) OVER (PARTITION BY kind ORDER BY id) AS running_id
+FROM public.events
+ORDER BY kind, id;
+```
+
+```text
+ id |  kind  | rn | running_id
+----+--------+----+------------
+  1 | login  |  1 |          1
+  3 | login  |  2 |          4
+  2 | logout |  1 |          2
+(3 rows)
+```
+
+See [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/) for partitions, frames and ranking/first-last examples.
+
+## Joins
+
+Joins pair two tables by condition; join type determines retained rows:
+
+| Join | Retained rows |
+| --- | --- |
+| `INNER JOIN` | Only matched row pairs |
+| `LEFT JOIN` | All left rows; right columns null when unmatched |
+| `RIGHT JOIN` | All right rows; left columns null when unmatched |
+| `FULL JOIN` | All rows from both sides with nulls on missing side |
+| Cross join | All row pairs; count is product of both row counts |
+
+Left-join `events` to `orders` (the `event_id = 4` order has no event, so it does not appear):
+
+```sql
+USE analytics;
+SELECT e.id, e.kind, o.amount
+FROM public.events AS e
+LEFT JOIN public.orders AS o ON o.event_id = e.id
+ORDER BY e.id, o.amount;
+```
+
+```text
+SET
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |  10.50
+  1 | login  |  20.00
+  2 | logout |
+  3 | login  |   5.00
+(4 rows)
+```
+
+Put join conditions in `ON` and filters in `WHERE`. For `LEFT JOIN`, moving right-table filters into `WHERE` removes padded rows and behaves close to an inner join; to keep left rows put the condition in `ON`:
+
+```sql
+SELECT e.id, e.kind, o.amount
+FROM public.events AS e
+LEFT JOIN public.orders AS o ON o.event_id = e.id
+WHERE o.amount > 5
+ORDER BY e.id, o.amount;
+```
+
+```text
+ id | kind  | amount
+----+-------+--------
+  1 | login |  10.50
+  1 | login |  20.00
+(2 rows)
+```
+
+Move the same condition into `ON` and the padded rows stay:
+
+```sql
+SELECT e.id, e.kind, o.amount
+FROM public.events AS e
+LEFT JOIN public.orders AS o ON o.event_id = e.id AND o.amount > 5
+ORDER BY e.id, o.amount;
+```
+
+```text
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |  10.50
+  1 | login  |  20.00
+  2 | logout |
+  3 | login  |
+(4 rows)
+```
+
+When an event has several `orders` matches, joining multiplies rows by the number of matches; aggregate per `event_id` first and the row count no longer grows:
+
+```sql
+WITH per_event AS (
+  SELECT event_id, sum(amount) AS total FROM public.orders GROUP BY event_id
+)
+SELECT e.id, e.kind, p.total
+FROM public.events AS e
+LEFT JOIN per_event AS p ON p.event_id = e.id
+ORDER BY e.id;
+```
+
+```text
+ id |  kind  | total
+----+--------+-------
+  1 | login  | 30.50
+  2 | logout |
+  3 | login  |  5.00
+(3 rows)
+```
+
+## Sorting and pagination
+
+- `ORDER BY` determines order; without it order is unspecified. Multiple keys compare in written order; `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` place nulls.
+- `DISTINCT` deduplicates whole rows and may change row count; `DISTINCT ON` needs explicit ordering; `LIMIT`/`OFFSET` are deterministic only with `ORDER BY`, and large offsets get slow.
+
+| Form | Problem | Rewrite |
+| --- | --- | --- |
+| `LIMIT` without `ORDER BY` | Truncates an unordered result; different rows each run | Sort first, then limit |
+| Large `OFFSET` | Scans and discards the first N rows | Key-based pagination from the last sort key of the previous page |
+| Duplicate sort keys | Row order still unspecified | Add a unique column as the next sort key |
+
+## Subqueries
+
+- Scalar subqueries return one row and one column; multiple rows error. `IN` and `EXISTS` test existence, with `EXISTS` stopping at the first match; correlated subqueries reference outer columns and run once per outer row — consider rewriting as joins for large data.
+- `WITH` defines common table expressions for stepwise expression; it does not guarantee single execution or materialization.
+- Comparisons and arithmetic require convertible types; implicit casts happen only in safe directions, otherwise cast explicitly. String comparison depends on collation — declare explicitly when behaviour must be fixed. Integers and fixed point differ in precision: use fixed point for money and floating point for scientific computation. Zoned vs unzoned timestamps change comparison semantics; normalize before cross-timezone comparisons.
+
+Count orders per outer row; the scalar subquery returns exactly one row and one column:
+
+```sql
+USE analytics;
+SELECT e.id,
+       (SELECT count(*) FROM public.orders AS o WHERE o.event_id = e.id) AS order_count
+FROM public.events AS e
+ORDER BY e.id;
+```
+
+```text
+SET
+ id | order_count
+----+-------------
+  1 |           2
+  2 |           0
+  3 |           1
+(3 rows)
+```
+
+A scalar subquery returning several rows errors instead of picking one; when multiple rows are expected, use aggregation or a join:
+
+```sql
+SELECT e.id,
+       (SELECT o.amount FROM public.orders AS o WHERE o.event_id = e.id) AS amount
+FROM public.events AS e
+ORDER BY e.id;
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+```
+
+## Plan cost
+
+Plans decide how much data is read, whether indexes are used and join order: scans are full scans or index/condition scans; joins include nested loop, hash join and merge join with different scales; pushdown runs filters and projections during scanning; `EXPLAIN` shows plans, `EXPLAIN ANALYZE` adds actual rows and timing — see [EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/).
+
+Written order differs from logical execution order:
+
+| Written order | Logical step |
+| --- | --- |
+| `FROM` | Determine sources and joins |
+| `WHERE` | Filter raw rows |
+| `GROUP BY` | Group |
+| `HAVING` | Filter groups |
+| `SELECT` | Compute output columns and aliases |
+| `DISTINCT` | Deduplicate |
+| `ORDER BY` | Sort |
+| `LIMIT`/`OFFSET` | Truncate |
+
+Therefore `SELECT` aliases are unavailable in `WHERE` but usable in `ORDER BY`; aggregate functions cannot appear in `WHERE`, only `HAVING` or `SELECT`. The three statements below each step on one of those rules:
+
+```sql
+USE analytics;
+SELECT event_id, count(*) FROM public.orders GROUP BY event_id HAVING amount > 5;
+-- ERROR: 42804
+SELECT id, kind FROM public.events WHERE kind = 'login' AND event_count > 1;
+-- ERROR: 42703
+SELECT id FROM public.no_such_table;
+-- ERROR: 42P01
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42703
+ERROR:  42P01
+```
+
+The first compares the aggregated column `amount` inside `HAVING`, which binding rejects as a grouping error (`42804`); the second references a nonexistent column `event_count` in `WHERE` (`42703`); the third names a missing table (`42P01`). Bad names and aliases surface as binding errors — no data is read.
+
+## Plan pitfalls
+
+| Pitfall | Reality |
+| --- | --- |
+| Expect insertion order without `ORDER BY` | Unspecified; never relied on |
+| Testing null with `column = NULL` | Always unknown; use `IS NULL` |
+| Filtering aggregates in `WHERE` | Use `HAVING` |
+| Filtering right table in `WHERE` after `LEFT JOIN` | Padded rows removed, close to inner join |
+| `LIMIT` before sorting | Truncates an unordered result |
+| Thinking `DISTINCT` dedupes one column | Deduplicates whole rows |
+| Assuming subqueries execute once | Correlated subqueries run per outer row |
+
+Read plans inside-out: innermost scans first, then joins and aggregation, then output columns. Scan nodes show which table, conditions and index use; join nodes show method and keys — refresh statistics when estimates drift; aggregate/sort/limit nodes show in-memory execution and spills. `EXPLAIN` gives plans only; `EXPLAIN ANALYZE` executes and reports actual rows and timings. To judge pushdown: filters at scan nodes mean pushed down, upper nodes mean not; see [EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/).
+
+| Form | Possible issue | Rewrite |
+| --- | --- | --- |
+| `IN (SELECT ...)` | Slow when subquery result is large | Check whether `EXISTS` or join works |
+| `NOT IN` with nulls | Result may be empty | Use `NOT EXISTS` or exclude nulls first |
+| Self-join for ranking | High complexity | Use window functions |
+| Rescanning same subquery | Repeated computation | Express steps with `WITH` and verify in plan |
+| `SELECT DISTINCT` dedupe | Sort/hash overhead | Confirm dedupe granularity; consider `GROUP BY` |
+
+Read the plan before rewriting — never guess; when multiple forms share semantics, pick the one readers understand most easily.
+
+## Writes and bulk loading
+
+Row-by-row `INSERT` bottlenecks on network round trips and commit overhead; for larger data, use `COPY`: export the rows to a file, then load them back with one `COPY FROM`. The parent directory must exist on the server — `COPY ... TO '<path>'` does not create it:
+
+```sql
+USE analytics;
+COPY (SELECT id, kind, event_date FROM public.events ORDER BY id)
+  TO '/tmp/hyleon-example/events-append.csv' (FORMAT csv, HEADER true);
+CREATE OR REPLACE TABLE public.events_copy (id BIGINT, kind VARCHAR, event_date DATE);
+COPY public.events_copy FROM '/tmp/hyleon-example/events-append.csv' (FORMAT csv, HEADER true);
+SELECT count(*) AS copied FROM public.events_copy;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+ copied
+--------
+      3
+(1 row)
+```
+
+`COPY ... TO` returns the exported row count and `COPY ... FROM` the loaded row count, both as a `Count` table rather than a command tag; see [COPY](/en/sql-language/other-statements/copy/) for syntax, options and error branches.
+
+Creating an object whose name is taken fails: `DROP` it first, or use `CREATE OR REPLACE`:
+
+```sql
+USE analytics;
+CREATE TABLE public.notes (id BIGINT);
+CREATE TABLE public.notes (id BIGINT);
+-- ERROR: 42P07
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  42P07
+```
+
+Clean up in order; `PURGE` only handles objects already `dropped` and refuses objects still `live`:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.notes;
+PURGE TABLE IF EXISTS public.notes;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+```
+
+Finally, drop the scratch catalog used by the examples and remove its dataset data:
+
+```sql
+DROP DATABASE IF EXISTS analytics_scratch;
+CREATE DATABASE analytics_scratch LOCATION '/tmp/hyleon-example/analytics-scratch';
+DROP DATABASE IF EXISTS analytics_scratch;
+PURGE DATABASE IF EXISTS analytics_scratch;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+`DROP DATABASE` and `PURGE DATABASE` both return an `ok` result set — real server output, not a placeholder. Lifecycle statements must run in autocommit mode; see [DROP DATABASE](/en/sql-language/ddl/drop-database/) and [PURGE](/en/sql-language/ddl/purge/).
+
+## Exercises
+
+- Given one table, write "row count and latest time per group" and check that `WHERE` and `HAVING` are used correctly.
+- Write "all left rows plus matching right values" and confirm padded rows are not removed by `WHERE`.
+- Given a query without `ORDER BY`, explain why its row order cannot be relied on.
+- Given a `LIMIT` query, explain why truncation without ordering is not reproducible.
+
+The semantics on this page follow PostgreSQL style; when migrating from another database, align these points first:
+
+| Topic | Common difference | Handling |
+| --- | --- | --- |
+| Identifier case | Some databases fold to upper case, some are case-sensitive | Use lower case consistently and avoid relying on case |
+| Null semantics | Some databases treat empty strings as null | Use explicit null tests; do not mix them with empty strings |
+| String concatenation | Some use plus, some use functions | Use standard forms and explicit casts |
+| Pagination | Some have proprietary syntax | Use standard pagination with ordering |
+| Implicit casts | Some databases convert automatically | Write explicit casts to avoid relying on implicit rules |
+
+Migration steps and a difference list are in [Migration guide](/en/appendixes/migration-guide/); see statement pages for concrete syntax.
+
+## Checklists
+
+| Question | Answer |
+| --- | --- |
+| Why did adding `WHERE` remove many rows | A null comparison made those rows unknown; they are dropped |
+| Why is `COUNT(*)` larger than the row count | Rows multiplied after a join; check join conditions first |
+| Why is order still unstable after sorting | Duplicate sort keys; add a unique key or another column |
+| Why is a `SELECT` subquery slow | Correlated subqueries run per outer row; rewrite as join |
+| Why does `LIMIT` return different rows each time | No ordering; truncating an unordered result |
+| Why do aggregate results mismatch | Nulls and duplicates both matter; check dedupe granularity |
+
+- Syntax conventions explains "how to read syntax" (diagrams, EBNF, placeholders, example format); this page explains "how a statement computes" (sets, filtering, aggregation, joins, sorting, windows and plans); read both before writing queries — read syntax first, then reason about results.
+- For single statement syntax go to statement pages; for function usage go to function category pages; for result/performance issues check semantics here then `EXPLAIN`; for executor/pushdown details read [Execution and pushdown](/en/internals/execution-and-pushdown/); every example here was executed on a verification instance, and its output matches `psql -X -P pager=off`.
+- For slow queries follow [Query tuning](/en/sql-language/query-tuning/). Summary: think in result sets before syntax; order, nulls, grouping and joins are the four easiest places to err; once semantics are right check plans with `EXPLAIN` and `EXPLAIN ANALYZE`; syntax/parameters on statement pages, principles/pitfalls here, executor details in Internals.
+
+After writing a query, self-check:
+
+- Does result order matter? If so write `ORDER BY` with unique or sufficient sort keys.
+- Any nulls in conditions? Use `IS NULL` or exclude nulls first.
+- Are aggregation and filtering clauses right? Raw rows use `WHERE`, groups use `HAVING`.
+- Are post-join row counts reasonable? Did `WHERE` remove padded rows?
+- Must results reproduce? Fix ordering and values; add `LIMIT` when needed.
+- When unsure, validate with minimal queries then apply to complex ones; annotate complex queries by set-level steps.
+- Submit semantic optimization changes separately for plan/result comparison; simplify unreadable results to minimal reproducible queries and add conditions back gradually.
+
+## Related
+
+- [Syntax conventions](/en/sql-language/syntax-conventions/)
+- [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/)
+- [Query tuning](/en/sql-language/query-tuning/)
+- [EXPLAIN and performance](/en/sql-language/guides/explain-and-performance/)
+- [Execution and pushdown](/en/internals/execution-and-pushdown/)
+- [Data types](/en/sql-language/data-types/)
+- [COPY](/en/sql-language/other-statements/copy/)

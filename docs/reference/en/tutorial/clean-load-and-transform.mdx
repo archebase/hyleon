@@ -1,0 +1,826 @@
+---
+title: Data cleaning and loading from raw CSV to queryable tables
+description: "Quick start: probe column types and dirty data with read_csv, stack several CSVs into a raw staging table, normalize and route defective rows to a reject table, materialize the cleaned table, then reconcile grouped totals, deduplication and a Parquet round trip (measured output)."
+sidebar:
+  order: 80
+---
+
+## Scope
+
+[Import and export](/en/tutorial/import-and-export/) shows how to COPY a CSV into an existing table, and [Data quality checks and anomaly screening](/en/tutorial/data-quality/) checks a table that is already loaded. This page fills the gap between them: given a batch of uneven raw CSVs, first probe column types and value shapes with `read_csv`, apply explicit typing and cleaning, stack several files into a staging table, route defective rows into a reject table, materialize the result as a table you can query directly, and finally reconcile grouped totals, deduplication and a Parquet round trip.
+
+All example files live under `/tmp/hyleon-example/clean-load-tutorial/`; objects are created in the `raw` and `staging` schemas of `analytics`. File-reading options are documented in [Query server-side files directly](/en/sql-language/guides/query-files-directly/); import/export options in [COPY formats and semi-structured data](/en/sql-language/guides/copy-formats-and-semi-structured-data/); check-report patterns in [Data quality checks](/en/tutorial/data-quality/); layered modeling concepts in [Data modeling](/en/tutorial/data-modeling/).
+
+Every output block on this page was captured with `psql -X -P pager=off` on an isolated instance with trailing spaces stripped. Error examples use `\set VERBOSITY sqlstate` and keep only `ERROR:  <SQLSTATE>`; the SQL block above each such output carries `-- ERROR: <SQLSTATE>` above the failing statement. Paths, column widths and counts reflect the actual example files.
+
+## 1. Prepare the example database and files
+
+Create the example data directory and recreate `analytics` with the `raw` schema. The shell writes the files; SQL only creates the database, the schema and reads the files:
+
+```bash
+mkdir -p /tmp/hyleon-example/clean-load-tutorial
+cat > /tmp/hyleon-example/clean-load-tutorial/events_raw.csv <<'DATA'
+event_id,user_id,event_type,amount,occurred_at
+1,u11,view,,
+2,u12,add_to_cart,149.00,2026-03-01 09:15:00
+3,u13,purchase,1299.50,2026-03-01 09:20:00
+4,u11,view,,
+5,u14,add_to_cart,59.90,2026-03-02 10:05:00
+6,u15,purchase,89.00,2026-03-02 10:30:00
+7,u13,refund,-1299.50,2026-03-03 11:00:00
+8,u12,view,,
+9,U16,PURCHASE,249.00,2026-03-03 11:45:00
+10,u14,purchase,59.90,2026-03-04 12:10:00
+DATA
+cat > /tmp/hyleon-example/clean-load-tutorial/events_day2.csv <<'DATA'
+event_id,user_id,event_type,amount,occurred_at
+11,u11,purchase,35.00,2026-03-05 08:00:00
+12,u17,view,,
+13,u15,purchase,89.00,2026-03-05 09:30:00
+DATA
+cat > /tmp/hyleon-example/clean-load-tutorial/events_bad.csv <<'DATA'
+event_id,user_id,event_type,amount,occurred_at
+14,u18,view,,
+15,u19,purchase,oops,2026-03-06 10:00:00
+16,u20,add_to_cart,45.00,2026-03-06 10:05:00
+DATA
+cat > /tmp/hyleon-example/clean-load-tutorial/events_short.csv <<'DATA'
+event_id,user_id,event_type,amount,occurred_at
+19,u22,purchase
+20,u23,view,,2026-03-08 15:00:00
+DATA
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS raw;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+```
+
+- Without a `PURGE`, the tombstone of a dropped `analytics` still owns the name and recreating it fails with `42P07`; the three statements together let the script rerun on the same instance.
+- The files deliberately contain four kinds of problems: `view` events have empty `amount` and `occurred_at`, `event_type` mixes cases, `amount` holds a negative value and unparseable text, and short rows miss columns. The sections below handle them as typing, normalization and rejection.
+- `CREATE DATABASE ... LOCATION` places the database under the example directory; `SHOW DATABASES` reports that path in the `location` column.
+
+## 2. Look at the file first: inferred types and actual values
+
+Before reading rows, ask `DESCRIBE` what `read_csv` inferred: the header names the columns and the shape of the first rows decides the types:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE SELECT * FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_raw.csv');
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ event_id    | BIGINT      | YES  |     |         |
+ user_id     | VARCHAR     | YES  |     |         |
+ event_type  | VARCHAR     | YES  |     |         |
+ amount      | DOUBLE      | YES  |     |         |
+ occurred_at | TIMESTAMP   | YES  |     |         |
+(5 rows)
+```
+
+Integer columns are inferred as `BIGINT`, decimal values as `DOUBLE`, date-time-looking text as `TIMESTAMP`, and the rest as `VARCHAR`. Inference is only the read-time default; decide the final types against your data contract before writing a table. Now look at the raw values to locate the dirty data:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_id, user_id, event_type, amount, occurred_at
+FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_raw.csv')
+ORDER BY event_id;
+```
+
+```text
+SET
+ event_id | user_id | event_type  | amount  |     occurred_at
+----------+---------+-------------+---------+---------------------
+        1 | u11     | view        |         |
+        2 | u12     | add_to_cart |     149 | 2026-03-01 09:15:00
+        3 | u13     | purchase    |  1299.5 | 2026-03-01 09:20:00
+        4 | u11     | view        |         |
+        5 | u14     | add_to_cart |    59.9 | 2026-03-02 10:05:00
+        6 | u15     | purchase    |      89 | 2026-03-02 10:30:00
+        7 | u13     | refund      | -1299.5 | 2026-03-03 11:00:00
+        8 | u12     | view        |         |
+        9 | U16     | PURCHASE    |     249 | 2026-03-03 11:45:00
+       10 | u14     | purchase    |    59.9 | 2026-03-04 12:10:00
+(10 rows)
+```
+
+- Empty CSV fields were read as `NULL`; `psql` shows `NULL` as blank by default.
+- `amount` is `DOUBLE`, so integers print as `149` and `89` rather than `149.00`; to fix two decimal places, pass `DECIMAL(10,2)` through `columns` when reading, or cast after loading.
+- Row 9 (`U16`, `PURCHASE`) mixes case and row 7 (`refund`) is negative; neither is a read error, both are data that the cleaning stage must handle by rule.
+- Results are ordered by `event_id` so the output is deterministic.
+
+## 3. Explicit column types and read options
+
+When inferred types do not match the contract, list every column name and type in `columns`. Declaring `amount` as `DECIMAL(10,2)` prints two decimal places and `occurred_at` as `TIMESTAMP` pins the timestamp type:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE SELECT * FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_raw.csv',
+  columns={'event_id':'BIGINT','user_id':'VARCHAR','event_type':'VARCHAR','amount':'DECIMAL(10,2)','occurred_at':'TIMESTAMP'});
+```
+
+```text
+SET
+ column_name |  column_type  | null | key | default | extra
+-------------+---------------+------+-----+---------+-------
+ event_id    | BIGINT        | YES  |     |         |
+ user_id     | VARCHAR       | YES  |     |         |
+ event_type  | VARCHAR       | YES  |     |         |
+ amount      | DECIMAL(10,2) | YES  |     |         |
+ occurred_at | TIMESTAMP     | YES  |     |         |
+(5 rows)
+```
+
+Also read a single typed row to confirm the display of `DOUBLE` and `TIMESTAMP` values:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_id, amount, occurred_at
+FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_raw.csv',
+              columns={'event_id':'BIGINT','user_id':'VARCHAR','event_type':'VARCHAR','amount':'DOUBLE','occurred_at':'TIMESTAMP'})
+ORDER BY event_id
+LIMIT 3;
+```
+
+```text
+SET
+ event_id | amount |     occurred_at
+----------+--------+---------------------
+        1 |        |
+        2 |    149 | 2026-03-01 09:15:00
+        3 | 1299.5 | 2026-03-01 09:20:00
+(3 rows)
+```
+
+- With a complete `columns` mapping, inference is no longer used: names and order follow the mapping, extra file columns are ignored, and missing columns read as `NULL`.
+- Short rows (fewer columns than the header) fail with `22P02` by default; `null_padding=true` fills the missing columns with `NULL`. Pair it with `header=true, auto_detect=false` so dialect sniffing does not fail:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT * FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_short.csv',
+                        header=true, auto_detect=false,
+                        columns={'event_id':'BIGINT','user_id':'VARCHAR','event_type':'VARCHAR','amount':'DOUBLE','occurred_at':'TIMESTAMP'},
+                        null_padding=true)
+ORDER BY event_id;
+```
+
+```text
+SET
+ event_id | user_id | event_type | amount |     occurred_at
+----------+---------+------------+--------+---------------------
+       19 | u22     | purchase   |        |
+       20 | u23     | view       |        | 2026-03-08 15:00:00
+(2 rows)
+```
+
+- Without `null_padding=true`, the short row fails with `22P02` (section 11). With it, both rows load and row 19 carries `NULL` for the padded `amount` and `occurred_at`.
+- To read several files with the same shape at once, pass a list of paths and add `filename=true` to keep the source file per row; `union_by_name=true` merges files whose columns differ, filling missing columns with `NULL`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_id, event_type,
+       replace(filename, '/tmp/hyleon-example/clean-load-tutorial/', '') AS source_file
+FROM read_csv(['/tmp/hyleon-example/clean-load-tutorial/events_raw.csv',
+               '/tmp/hyleon-example/clean-load-tutorial/events_day2.csv'], filename=true)
+ORDER BY event_id DESC
+LIMIT 4;
+```
+
+```text
+SET
+ event_id | event_type |   source_file
+----------+------------+-----------------
+       13 | purchase   | events_day2.csv
+       12 | view       | events_day2.csv
+       11 | purchase   | events_day2.csv
+       10 | purchase   | events_raw.csv
+(4 rows)
+```
+
+- `filename` is an extra column holding each row's absolute path; `replace` strips the shared directory so the long path does not widen the output column.
+- With identical shapes, `UNION ALL` over the two files aggregates to the same result; `union_by_name=true` is easier when there are many files or columns come and go.
+
+## 4. Raw layer: stack files into a staging table
+
+Once the file is understood, stack raw rows into `raw.events_raw` as-is. Create the table with `CREATE OR REPLACE TABLE` so reruns need no separate `DROP`, then append the two files with `COPY ... FROM`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE raw.events_raw (
+  event_id BIGINT,
+  user_id VARCHAR,
+  event_type VARCHAR,
+  amount DOUBLE,
+  occurred_at TIMESTAMP
+);
+COPY raw.events_raw FROM '/tmp/hyleon-example/clean-load-tutorial/events_raw.csv' (FORMAT csv, HEADER true);
+COPY raw.events_raw FROM '/tmp/hyleon-example/clean-load-tutorial/events_day2.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+    10
+(1 row)
+
+ Count
+-------
+     3
+(1 row)
+```
+
+- `COPY ... FROM` returns a `Count` result table whose `(1 row)` holds the number of rows written; some formats return a `COPY N` tag instead, so record what you actually measure.
+- `HEADER true` skips the first header line. When file columns match table order you do not need a column list; otherwise write `COPY raw.events_raw (event_id, user_id, ...) FROM ...`.
+- `COPY` only appends: reading the same file twice doubles the rows, so `CREATE OR REPLACE TABLE` clears the table before each full rerun.
+
+After both files are appended, check the row count and content. The first two questions are how many rows there are and which values are missing:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS loaded_rows,
+       count(*) FILTER (WHERE occurred_at IS NULL) AS missing_ts,
+       count(*) FILTER (WHERE amount IS NULL) AS missing_amount
+FROM raw.events_raw;
+```
+
+```text
+SET
+ loaded_rows | missing_ts | missing_amount
+-------------+------------+----------------
+          13 |          4 |              4
+(1 row)
+```
+
+- Of 13 rows, 4 have no `occurred_at` and 4 have no `amount`; those are exactly the 4 `view` events. `view` has no amount or timestamp by collection convention, so this is not missing data.
+- See [Conditional expressions](/en/tutorial/case/) and [Aggregation and grouping](/en/tutorial/aggregation/) for `CASE`, `COALESCE` and conditional aggregates.
+
+## 5. Normalize: case, amounts and timestamps
+
+`event_type` appears both as `PURCHASE` and `purchase`, and `user_id` contains `U16`. Normalize to lower case and summarize the event-type distribution with `GROUP BY ALL`: it groups by every expression in the result list, so `lower(event_type)` need not be repeated:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT lower(event_type) AS event_type, count(*) AS n
+FROM raw.events_raw
+GROUP BY ALL
+ORDER BY event_type;
+```
+
+```text
+SET
+ event_type  | n
+-------------+---
+ add_to_cart | 2
+ purchase    | 6
+ refund      | 1
+ view        | 4
+(4 rows)
+```
+
+- Before normalization there were 5 event types (`PURCHASE` on its own row); after `lower` there are 4. `GROUP BY ALL` also works when the result has no aggregate.
+- Grouping keys follow result column order; when a key is an expression, the output column name is its alias.
+
+Rows with negative amounts, unknown event types or missing fields fall into two classes: data errors that should be rejected with a recorded reason, and values that can be corrected by rule. Write the corrected detail into a staging table: `user_id` and `event_type` lower-cased, empty `amount` counted as 0, and an empty `occurred_at` on `view` left for downstream time filters to skip:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE OR REPLACE TABLE staging.events_clean AS
+SELECT event_id,
+       lower(user_id) AS user_id,
+       lower(event_type) AS event_type,
+       COALESCE(amount, 0) AS amount,
+       occurred_at
+FROM raw.events_raw
+WHERE event_id IS NOT NULL;
+```
+
+```text
+SET
+CREATE SCHEMA
+SELECT 13
+```
+
+- `CREATE TABLE ... AS SELECT` returns a `SELECT N` tag where `N` is the row count written; all 13 rows pass the basic filter here.
+- It replaces any existing table first, and column types follow the query: `amount` stays `DOUBLE`; use explicit `CAST` in the next section when fixed precision is required.
+- Cleaning does not filter out `refund` and unknown types here: first define "accepted" in one place, then keep rejected rows in a separate table for reconciliation.
+
+Look at three rows of the cleaned result to confirm the rules: empty `amount` became 0 and `event_type` is lower case:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_id, user_id, event_type, amount
+FROM staging.events_clean
+ORDER BY event_id
+LIMIT 3;
+```
+
+```text
+SET
+ event_id | user_id | event_type  | amount
+----------+---------+-------------+--------
+        1 | u11     | view        |      0
+        2 | u12     | add_to_cart |    149
+        3 | u13     | purchase    | 1299.5
+(3 rows)
+```
+
+- `COALESCE(amount, 0)` records empty amounts as 0, so `view` events add nothing to totals without turning `sum` into `NULL`.
+- `lower(user_id)` folds `U16` into `u16`; if user IDs are case-sensitive in your domain, drop that step and check user-ordered reports in the next section.
+
+## 6. Explicit typing: write cleaning results with fixed types
+
+The `CREATE TABLE ... AS SELECT` in section 5 takes column types from the query. When reports and downstream exports need fixed precision, build a typed table after cleaning with explicit `CAST`: `amount` as `DECIMAL(10,2)` and the timestamp column declared as `TIMESTAMP`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE OR REPLACE TABLE staging.events_typed AS
+SELECT CAST(event_id AS BIGINT) AS event_id,
+       lower(user_id) AS user_id,
+       lower(event_type) AS event_type,
+       CAST(COALESCE(amount, 0) AS DECIMAL(10,2)) AS amount,
+       CAST(occurred_at AS TIMESTAMP) AS occurred_at
+FROM raw.events_raw;
+```
+
+```text
+SET
+CREATE SCHEMA
+SELECT 13
+```
+
+`DESCRIBE` the table again to confirm each column landed with the intended type:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE staging.events_typed;
+```
+
+```text
+SET
+ column_name |  column_type  | null | key | default | extra
+-------------+---------------+------+-----+---------+-------
+ event_id    | BIGINT        | YES  |     |         |
+ user_id     | VARCHAR       | YES  |     |         |
+ event_type  | VARCHAR       | YES  |     |         |
+ amount      | DECIMAL(10,2) | YES  |     |         |
+ occurred_at | TIMESTAMP     | YES  |     |         |
+(5 rows)
+```
+
+- Explicit `CAST` keeps column types from drifting with source-table inference: `amount` moves from `DOUBLE` to `DECIMAL(10,2)`, prints exactly two decimals, and sums and comparisons avoid floating-point tails.
+- `COALESCE` before `CAST(... AS DECIMAL(10,2))` turns empty amounts into zero; casting `NULL` directly yields `NULL`, which `sum` ignores but which changes the row count an average divides by.
+- `DESCRIBE` names and types come from the system catalogs, mapped differently from `information_schema.columns.data_type`; see [Catalogs, schemas and object views](/en/sql-language/guides/catalog-and-schema-views/).
+
+## 7. Reject table: record why a row was defective
+
+Route rows that violate the contract into `staging.events_rejected`, each carrying a `reason`. The CASE order is fixed: the first matching rule wins:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE staging.events_rejected AS
+SELECT event_id, user_id, event_type, amount, occurred_at,
+       CASE
+         WHEN user_id IS NULL THEN 'missing_user'
+         WHEN amount < 0 THEN 'negative_amount'
+         WHEN event_type NOT IN ('view', 'add_to_cart', 'purchase', 'refund') THEN 'unknown_event_type'
+       END AS reason
+FROM raw.events_raw
+WHERE user_id IS NULL
+   OR amount < 0
+   OR event_type NOT IN ('view', 'add_to_cart', 'purchase', 'refund');
+```
+
+```text
+SET
+SELECT 2
+```
+
+Count rejections by reason and look at the two rows themselves:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT reason, count(*) AS n FROM staging.events_rejected GROUP BY reason ORDER BY reason;
+SELECT event_id, amount, event_type, occurred_at FROM staging.events_rejected ORDER BY event_id;
+```
+
+```text
+SET
+       reason       | n
+--------------------+---
+ negative_amount    | 1
+ unknown_event_type | 1
+(2 rows)
+
+ event_id | amount  | event_type |     occurred_at
+----------+---------+------------+---------------------
+        7 | -1299.5 | refund     | 2026-03-03 11:00:00
+        9 |     249 | PURCHASE   | 2026-03-03 11:45:00
+(2 rows)
+```
+
+- The check uses the raw `event_type`, so row 9 (`PURCHASE`) is rejected as `unknown_event_type`; to judge by normalized values, write `lower(event_type)` in both the `CASE` and the `WHERE`.
+- The reject table and the clean table both derive from `raw.events_raw`; their row counts should add up to the raw count, reconciled in section 8.
+- `CASE` order is priority: when a row hits several rules, only the first reason is recorded, so a defective row never appears under two reasons.
+
+## 8. Reconcile: accepted plus rejected equals raw rows
+
+The clean table and the reject table both derive from `raw.events_raw`, but their predicates differ: the clean table kept all 13 rows, the reject table picked out 2 defective rows. Remove rejected rows from the clean table to get the accepted set `staging.events_accepted`, then reconcile with one query:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE staging.events_accepted AS
+SELECT CAST(c.event_id AS BIGINT) AS event_id,
+       c.user_id,
+       c.event_type,
+       CAST(c.amount AS DECIMAL(10,2)) AS amount,
+       c.occurred_at
+FROM staging.events_clean c
+LEFT JOIN staging.events_rejected r ON r.event_id = c.event_id
+WHERE r.event_id IS NULL;
+```
+
+```text
+SET
+SELECT 11
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT (SELECT count(*) FROM raw.events_raw) AS raw_rows,
+       (SELECT count(*) FROM staging.events_accepted) AS accepted_rows,
+       (SELECT count(*) FROM staging.events_rejected) AS rejected_rows;
+```
+
+```text
+SET
+ raw_rows | accepted_rows | rejected_rows
+----------+---------------+---------------
+       13 |            11 |             2
+(1 row)
+```
+
+- `LEFT JOIN ... WHERE r.event_id IS NULL` is the anti-join form that drops every `event_id` registered in the reject table from the clean table; `NOT EXISTS` and `NOT IN` express the same idea, see [Joins](/en/tutorial/joins/).
+- The accepted set casts `amount` again: copied from `events_clean` it is `DOUBLE`, and `COALESCE` plus `lower` in the query do not automatically restore `DECIMAL(10,2)`.
+- The reconciliation identity: `accepted_rows + rejected_rows = raw_rows` (11 + 2 = 13). If it does not hold, the reject predicate and the clean filter overlap or miss rows; count both tables before changing predicates.
+- Raw and clean row counts match before and after normalization (13 both); the cleaning stage only transforms values and never drops rows, dropping happens when building the accepted set.
+
+## 9. Grouped totals on the accepted set
+
+Aggregate the accepted set by event type: event count, total amount and average amount. `purchase` has 5 events totalling 1572.40; the negative `refund` row went to the reject table, so no negative amount remains:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_type,
+       sum(amount) AS total_amount,
+       round(avg(amount), 2) AS avg_amount,
+       count(*) AS n
+FROM staging.events_accepted
+GROUP BY event_type
+ORDER BY event_type;
+```
+
+```text
+SET
+ event_type  | total_amount | avg_amount | n
+-------------+--------------+------------+---
+ add_to_cart |       208.90 |     104.45 | 2
+ purchase    |      1572.40 |     314.48 | 5
+ view        |         0.00 |          0 | 4
+(3 rows)
+```
+
+- Aggregate column names follow the expression: `sum(amount)` without an alias is named `sum(amount)`; unaliased `count(*)` is named `count_star()`, and `count(*) AS n` prints as the alias.
+- `view` shows `avg_amount` as `0`, not `0.00`: `round(avg(amount), 2)` yields a `DOUBLE` column, and a whole number prints as `0`; cast again in the query to `DECIMAL(10,2)` when two fixed decimals are needed.
+- The amount rule is "sum of event amounts within the accepted set", with `refund` excluded. If refunds should offset revenue, put `refund` back into the accepted set and keep the negative sign in the `total_amount` summary.
+
+Per-user activity in the accepted set: how many events each user has and how much they contribute:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT user_id, count(*) AS events, sum(amount) AS total_amount
+FROM staging.events_accepted
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+```text
+SET
+ user_id | events | total_amount
+---------+--------+--------------
+ u11     |      3 |        35.00
+ u12     |      2 |       149.00
+ u13     |      1 |      1299.50
+ u14     |      2 |       119.80
+ u15     |      2 |       178.00
+ u17     |      1 |         0.00
+(6 rows)
+```
+
+- `u16` is missing from the accepted set: its only event is in the reject table (`PURCHASE` was never normalized). The other IDs outside `u11`–`u17`, such as `u18` and `u20`, appear only when reading `events_bad.csv`, which never entered the staging table.
+- `u17` has a single `view` event, so its `total_amount` is 0; both the user count and event count must trace back to the raw rows.
+- For a user-by-event cross table, list both columns in `GROUP BY` and order; see [Ad hoc queries and exploratory analysis](/en/tutorial/ad-hoc-analysis/) for `GROUP BY ALL` and `ROLLUP` patterns.
+
+## 10. Write Parquet and read it back
+
+Once the accepted set is stable, write it to a Parquet file for downstream readers: `COPY (SELECT ...) TO '<path>' (FORMAT parquet)` writes the query result straight to a file without an intermediate table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT event_id, user_id, event_type, amount, occurred_at
+      FROM staging.events_accepted
+      ORDER BY event_id)
+TO '/tmp/hyleon-example/clean-load-tutorial/events_parquet.parquet' (FORMAT parquet);
+```
+
+```text
+SET
+ Count
+-------
+    11
+(1 row)
+```
+
+- `COPY ... TO` returns a `Count` result table whose number is the rows written; `FORMAT parquet` writes columnar data and preserves column types from the query result.
+- An existing file is overwritten: rerunning the same path is not an error and the last run wins. The target directory must already exist; writing into a missing directory fails with `58P01` (section 11).
+- The `ORDER BY` inside the write only stabilizes row order within the file; it does not guarantee read-back order, so keep sorting when you read.
+
+Before reading, check the file schema: `DESCRIBE SELECT * FROM read_parquet(...)` should return the same types as the accepted set at write time:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE SELECT * FROM read_parquet('/tmp/hyleon-example/clean-load-tutorial/events_parquet.parquet');
+```
+
+```text
+SET
+ column_name |  column_type  | null | key | default | extra
+-------------+---------------+------+-----+---------+-------
+ event_id    | BIGINT        | YES  |     |         |
+ user_id     | VARCHAR       | YES  |     |         |
+ event_type  | VARCHAR       | YES  |     |         |
+ amount      | DECIMAL(10,2) | YES  |     |         |
+ occurred_at | TIMESTAMP     | YES  |     |         |
+(5 rows)
+```
+
+Read back and compare row count and amount total; they should match the accepted-set summary in section 9:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS rows_in_parquet,
+       sum(amount) AS total_amount
+FROM read_parquet('/tmp/hyleon-example/clean-load-tutorial/events_parquet.parquet');
+```
+
+```text
+SET
+ rows_in_parquet | total_amount
+-----------------+--------------
+              11 |      1781.30
+(1 row)
+```
+
+- Compared with section 9: accepted-set totals 208.90 + 1572.40 + 0.00 = 1781.30 match the Parquet read-back total, and the row count 11 matches too.
+- Parquet preserves `DECIMAL(10,2)` and `TIMESTAMP` instead of re-inferring like CSV; no `columns` option is needed when reading back.
+- For date-filtered downstream reads, use `read_parquet` with `hive_partitioning` or directory partitions; see [Local data warehouse playbook](/en/tutorial/local-warehouse-playbook/) and [Query server-side files directly](/en/tutorial/query-files/).
+
+## 11. Error branches and recovery
+
+The common failures in the cleaning and loading flow are a column name that does not match, a file that cannot be read, and a value that cannot be converted. Each SQL block keeps a single failing statement, marked with `-- ERROR: <SQLSTATE>` above it, and shows only the `ERROR:  <SQLSTATE>` line:
+
+A column name absent from the file fails with `42703`. `events_raw.csv` has no `channel` column; `read_csv` columns come from the header:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42703
+SELECT event_id, channel
+FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_raw.csv')
+ORDER BY event_id;
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+`COPY ... FROM` fails the whole statement and writes no rows when it meets an unconvertible value. `events_bad.csv` has `oops` in `amount` while the table column is `DOUBLE`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE raw.events_bad_load (event_id BIGINT, user_id VARCHAR, event_type VARCHAR, amount DOUBLE, occurred_at TIMESTAMP);
+-- ERROR: 22P02
+COPY raw.events_bad_load FROM '/tmp/hyleon-example/clean-load-tutorial/events_bad.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  22P02
+```
+
+File-reading statements fail with `58030` when a path does not exist or a glob matches nothing: `read_csv` on a missing file and `read_parquet` matching a missing directory are the same error class:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/missing/nope.csv');
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+Reading the same file with `read_csv` fails at `amount`'s `oops` with `22P02`; an explicit `columns` mapping gives the same error:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT * FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_bad.csv',
+                        columns={'event_id':'BIGINT','user_id':'VARCHAR','event_type':'VARCHAR','amount':'DOUBLE','occurred_at':'TIMESTAMP'});
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+Short rows (fewer columns than the header) also fail with `22P02` under an explicit `columns` mapping; to load them, add `null_padding=true` with `header=true, auto_detect=false` (section 3):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT * FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_short.csv',
+                        columns={'event_id':'BIGINT','user_id':'VARCHAR','event_type':'VARCHAR','amount':'DOUBLE','occurred_at':'TIMESTAMP'});
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+`COPY ... TO` into a missing directory fails with `58P01`, not `58030`; create the directory on the server first or write only into existing directories:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58P01
+COPY (SELECT event_id FROM staging.events_accepted ORDER BY event_id) TO '/tmp/hyleon-example/clean-load-tutorial/out/events.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+ERROR:  58P01
+```
+
+- `42703`: the column is not in the read result. `read_csv` columns come from the header (or the `columns` mapping or `names` list); `union_by_name=true` only merges columns that appear in some file.
+- `22P02`: a value cannot convert to the target column type, or a short row lacks columns; both `COPY ... FROM` and `read_csv` fail while reading, and rows already written by other statements are unaffected.
+- `58030`: the path does not exist, a glob matches no file, or a file-reading function cannot open the target on the server; list the directory with `glob` before changing the path.
+- `58P01`: the parent directory of `COPY ... TO` does not exist, or the server lacks write permission on the target path; `COPY` never creates directories.
+- Error lines keep only `ERROR:  <SQLSTATE>`, never the full message text; see [Error codes](/en/appendixes/errors/) and [Common error troubleshooting](/en/tutorial/errors/) for meanings and actions.
+
+An error does not abort the session or invalidate subsequent statements. The block below runs a failing table read first and still runs the aggregation after it:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM staging.events_missing;
+SELECT count(*) AS still_works FROM staging.events_clean;
+```
+
+```text
+SET
+ERROR:  42P01
+ still_works
+-------------
+          13
+(1 row)
+```
+
+- Statements after a failed one still run, and output follows statement order: the `ERROR:  <SQLSTATE>` line is followed directly by the successful result table; the failing statement has neither a result table nor a command tag.
+- To stop at the first error, add `\set ON_ERROR_STOP on` at the top of the script and put each statement in its own block; interactive troubleshooting keeps the default continue-on-error.
+
+## 12. Cleanup and checklist
+
+After the examples finish, clean up in this order. Drop and purge databases and tables: without a `PURGE` the tombstone still owns the name and recreating it fails with `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SHOW DATABASES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name    | state |              location
+-----------+-------+--------------------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system    | live  |
+(3 rows)
+```
+
+```bash
+rm -rf /tmp/hyleon-example/clean-load-tutorial
+```
+
+- Both `DROP DATABASE` and `PURGE DATABASE` return an `ok` result set; `analytics` no longer appears in `SHOW DATABASES`, so its objects and metadata store rows are gone.
+- After `DROP` alone, `SHOW DATABASES` and `pg_database` also hide `analytics` (they list only `state = 'live'` databases), but `pg_relations` keeps a `database` row with `state = 'dropped'`; query `pg_relations` to confirm a thorough cleanup.
+- The example directory contains only files written by this page; check the path before deleting, and leave other example databases and datasets under `/tmp/hyleon-example/` alone.
+- Confirm no background writer process remains before starting the next load.
+
+Final checklist before going live:
+
+| Check | Pass criterion | Section |
+| --- | --- | --- |
+| Column types match the contract | `DESCRIBE` shows the agreed types | 3, 6 |
+| Raw layer is rerunnable | Rerunning create and the two `COPY` statements still gives 13 rows | 4 |
+| Row count before and after normalization | Clean table count equals raw count | 8 |
+| Reject table has reasons and counts | Each rejected row has a `reason`, counts by reason add up | 7 |
+| Accepted and rejected reconcile | `accepted_rows + rejected_rows = raw_rows` | 8 |
+| Aggregate rules and cardinality | Totals and per-user event counts trace back to raw data | 9 |
+| Export round trip matches | Parquet read-back row count and total equal the accepted set | 10 |
+| Failure paths are locatable | Each failure class has a SQLSTATE and a recovery action | 11 |
+| Cleanup is verifiable | `SHOW DATABASES` has no example database and the example directory is removed | 12 |
+
+- Verify each item against measured output; when the contract changes (for example putting `refund` back into the accepted set), rerun sections 7 to 10 instead of editing only the final summary.
+- When copying blocks into a script, `\set VERBOSITY sqlstate` only changes how error lines display and not statement behavior; `DROP`/`PURGE` are irreversible, so confirm on an isolated instance first.
+
+## Related
+
+- [Import and export](/en/tutorial/import-and-export/)
+- [Data quality checks and anomaly screening](/en/tutorial/data-quality/)
+- [Data modeling](/en/tutorial/data-modeling/)
+- [Local data warehouse playbook](/en/tutorial/local-warehouse-playbook/)
+- [Query server-side files directly](/en/tutorial/query-files/)
+- [COPY formats and semi-structured data guide](/en/sql-language/guides/copy-formats-and-semi-structured-data/)
+- [Query files directly](/en/sql-language/guides/query-files-directly/)
+- [Error codes](/en/appendixes/errors/)

@@ -1,0 +1,294 @@
+#include "command_tag.hpp"
+#include "pgwire/session.hpp"
+#include "statement_text.hpp"
+
+#include <cstddef>
+#include <duckdb/common/enums/statement_type.hpp>
+#include <duckdb/common/typedefs.hpp>
+#include <duckdb/main/connection.hpp>
+#include <fstream>
+#include <ios>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "pgwire/copy.hpp"
+#include "pgwire/errors.hpp"
+#include "pgwire/protocol.hpp"
+#include "pgwire/types.hpp"
+
+namespace hyleon::pgwire {
+
+namespace {
+
+std::string CopyErrorSqlState(const CopyError& error) {
+  return error.sqlstate.empty() ? std::string(sqlstate::IO_ERROR) : error.sqlstate;
+}
+
+std::unique_ptr<CopyInWriter> StartCopyInWriter(duckdb::Connection& connection,
+                                                const CopyRequest& statement,
+                                                const std::vector<CopyTargetColumn>& columns,
+                                                FailureReport& failure) {
+  CopyError error;
+  CopyTempFiles files;
+  if (!internal::CurrentTempDirectory(connection, files.directory, error)) {
+    failure = {.message = std::move(error.message), .sqlstate = std::move(error.sqlstate)};
+    return nullptr;
+  }
+  auto writer = std::make_unique<CopyInWriter>(statement, columns, std::move(files));
+  if (!writer->Valid()) {
+    failure = {.message = writer->CreationError(), .sqlstate = std::string(sqlstate::IO_ERROR)};
+    return nullptr;
+  }
+  if (!writer->SupportsFormat(error)) {
+    failure = {.message = std::move(error.message), .sqlstate = std::move(error.sqlstate)};
+    return nullptr;
+  }
+  return writer;
+}
+
+}
+
+Session::CopyOutcome Session::TryStartCopyIn(std::string_view sql, bool extended,
+                                             MessageSink& sink) {
+  CopyRequest statement;
+  CopyError error;
+  const CopyParseOutcome outcome = ParseCopyStatement(sql, statement, error);
+  if (outcome == CopyParseOutcome::NotCopy) {
+    return CopyOutcome::kNotCopy;
+  }
+  if (outcome == CopyParseOutcome::Rejected) {
+    ReportError(error.sqlstate, error.message, sink);
+    return CopyOutcome::kFailed;
+  }
+  return StartCopyIn(statement, extended, sink);
+}
+
+Session::CopyOutcome Session::TryStartCopy(const CopyRequest& parsed, std::string_view /*sql*/,
+                                           bool extended, MessageSink& sink) {
+  if (parsed.direction == CopyDirection::FromStdin || parsed.direction == CopyDirection::FromFile) {
+    return StartCopyIn(parsed, extended, sink);
+  }
+  if (parsed.direction == CopyDirection::ToStdout || parsed.direction == CopyDirection::ToFile) {
+    return StartCopyOut(parsed, sink);
+  }
+  return CopyOutcome::kNotCopy;
+}
+
+Session::CopyOutcome Session::StartCopyIn(const CopyRequest& parsed, bool extended,
+                                          MessageSink& sink) {
+  CopyRequest statement = parsed;
+  if (statement.direction != CopyDirection::FromStdin &&
+      statement.direction != CopyDirection::FromFile) {
+    return CopyOutcome::kNotCopy;
+  }
+  if (RefuseWriteInReadOnlyTransaction(duckdb::StatementType::COPY_STATEMENT, true, {}, sink)) {
+    return CopyOutcome::kFailed;
+  }
+  std::vector<CopyTargetColumn> columns;
+  if (!ResolveCopyColumns(statement, columns, sink)) {
+    return CopyOutcome::kFailed;
+  }
+  if (statement.direction == CopyDirection::FromFile) {
+    return CopyInFromFile(statement, columns, sink);
+  }
+  auto copy = std::make_unique<CopyIn>();
+  copy->statement = std::move(statement);
+  copy->columns = std::move(columns);
+  FailureReport failure;
+  copy->writer = StartCopyInWriter(connection_, copy->statement, copy->columns, failure);
+  if (copy->writer == nullptr) {
+    ReportError(failure, sink);
+    return CopyOutcome::kFailed;
+  }
+  const CopyWireFormat wire_format = copy->statement.options.format == CopyOptions::Format::Binary
+                                         ? CopyWireFormat::Binary
+                                         : CopyWireFormat::Text;
+  AppendCopyInResponse(out_, wire_format, copy->columns.size());
+  internal::SendReply(out_, sink);
+  copy->extended = extended;
+  copy_in_ = std::move(copy);
+  return CopyOutcome::kHandled;
+}
+
+Session::CopyOutcome Session::CopyInFromFile(const CopyRequest& statement,
+                                             const std::vector<CopyTargetColumn>& columns,
+                                             MessageSink& sink) {
+  std::ifstream file(statement.path, std::ios::binary);
+  if (!file) {
+    ReportError(sqlstate::UNDEFINED_FILE,
+                "could not open file \"" + statement.path + "\" for reading", sink);
+    return CopyOutcome::kFailed;
+  }
+  FailureReport failure;
+  auto writer = StartCopyInWriter(connection_, statement, columns, failure);
+  if (writer == nullptr) {
+    ReportError(failure, sink);
+    return CopyOutcome::kFailed;
+  }
+  CopyError error;
+  std::string chunk(static_cast<size_t>(64) * 1024, '\0');
+  CopyError message;
+  for (;;) {
+    file.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    const std::streamsize read = file.gcount();
+    if (read > 0 &&
+        !writer->Write(std::string_view(chunk.data(), static_cast<size_t>(read)), message)) {
+      ReportError(CopyErrorSqlState(message), message.message, sink);
+      return CopyOutcome::kFailed;
+    }
+    if (file.bad() || (file.fail() && !file.eof())) {
+      ReportError(sqlstate::IO_ERROR,
+                  "could not read the COPY data from \"" + statement.path + "\"", sink);
+      return CopyOutcome::kFailed;
+    }
+    if (file.eof()) {
+      break;
+    }
+  }
+  if (!writer->Load(connection_, error)) {
+    NoteStatement(duckdb::StatementType::COPY_STATEMENT, StatementText(statement.source), false);
+    ReportError(error.sqlstate, error.message, sink);
+    return CopyOutcome::kFailed;
+  }
+  AppendCommandComplete(out_, RowCountTag("COPY", writer->Rows()));
+  NoteStatement(duckdb::StatementType::COPY_STATEMENT, StatementText(statement.source), true);
+  return CopyOutcome::kHandled;
+}
+
+bool Session::ResolveCopyColumns(const CopyRequest& statement,
+                                 std::vector<CopyTargetColumn>& columns, MessageSink& sink) {
+  std::string sql = "SELECT ";
+  if (statement.columns.empty()) {
+    sql += "*";
+  } else {
+    for (size_t i = 0; i < statement.columns.size(); i++) {
+      if (i > 0) {
+        sql += ", ";
+      }
+      sql += statement.columns[i];
+    }
+  }
+  sql += " FROM " + statement.source + " LIMIT 0";
+  auto handle = connection_.Prepare(sql);
+  if (Failed(handle.get())) {
+    const FailureReport report = DescribeFailure(handle.get());
+    ReportError(report.sqlstate, report.message, sink);
+    return false;
+  }
+  const duckdb::idx_t count = handle->ColumnCount();
+  for (duckdb::idx_t i = 0; i < count; i++) {
+    CopyTargetColumn column;
+    column.name = handle->GetNames()[i].GetIdentifierName();
+    column.type = handle->GetTypes()[i];
+    column.type_oid = MapLogicalType(column.type).oid;
+    columns.push_back(std::move(column));
+  }
+  return true;
+}
+
+bool Session::AppendCopyData(std::string_view chunk) {
+  if (copy_in_ == nullptr) {
+    return true;
+  }
+  if (copy_in_->failed) {
+    return false;
+  }
+  CopyError error;
+  if (!copy_in_->writer->Write(chunk, error)) {
+    copy_in_->failed = true;
+    copy_in_->error = std::move(error);
+    return false;
+  }
+  return true;
+}
+
+void Session::ReportCopyInFailure(MessageSink& sink) {
+  if (copy_in_ == nullptr || !copy_in_->failed || copy_in_->error_reported) {
+    return;
+  }
+  copy_in_->error_reported = true;
+  ReportError(CopyErrorSqlState(copy_in_->error), copy_in_->error.message, sink);
+}
+
+void Session::EndCopy(MessageSink& sink, bool extended, bool succeeded) {
+  if (extended) {
+    if (!succeeded) {
+      extended_failed_ = true;
+    }
+    Flush(sink);
+    return;
+  }
+  EndCopyInBatch(sink, succeeded);
+}
+
+void Session::FinishCopyIn(MessageSink& sink) {
+  const std::unique_ptr<CopyIn> copy = std::move(copy_in_);
+  copy_in_ = nullptr;
+  if (copy == nullptr) {
+    return;
+  }
+  bool failed = copy->failed;
+  std::string error_state;
+  std::string error_message;
+  if (failed) {
+    error_state = CopyErrorSqlState(copy->error);
+    error_message = copy->error.message;
+  } else {
+    CopyError error;
+    if (!copy->writer->Load(connection_, error)) {
+      failed = true;
+      error_state = CopyErrorSqlState(error);
+      error_message = std::move(error.message);
+    }
+  }
+  if (failed) {
+    NoteStatement(duckdb::StatementType::COPY_STATEMENT, StatementText(copy->statement.source),
+                  false);
+    if (!copy->error_reported) {
+      ReportError(error_state, error_message, sink);
+    }
+  } else {
+    NoteStatement(duckdb::StatementType::COPY_STATEMENT, StatementText(copy->statement.source),
+                  true);
+    AppendCommandComplete(out_, RowCountTag("COPY", copy->writer->Rows()));
+  }
+  EndCopy(sink, copy->extended, !failed);
+}
+
+void Session::FailCopyIn(std::string_view message, MessageSink& sink) {
+  const std::unique_ptr<CopyIn> copy = std::move(copy_in_);
+  copy_in_ = nullptr;
+  if (copy == nullptr) {
+    return;
+  }
+  NoteStatement(duckdb::StatementType::COPY_STATEMENT, StatementText(copy->statement.source),
+                false);
+  if (!copy->error_reported) {
+    ReportError(sqlstate::QUERY_CANCELED, "COPY from stdin failed: " + std::string(message), sink);
+  }
+  EndCopy(sink, copy->extended, false);
+}
+
+void Session::EndCopyInBatch(MessageSink& sink, bool succeeded) {
+  if (!succeeded) {
+    pending_statements_.clear();
+  }
+  while (!pending_statements_.empty()) {
+    std::string const sql = std::move(pending_statements_.front());
+    pending_statements_.pop_front();
+    if (!ExecuteStatementSql(sql, sink)) {
+      pending_statements_.clear();
+      break;
+    }
+    if (copy_in_ != nullptr) {
+      return;
+    }
+  }
+  AppendReadyForQuery(out_, StatusByte());
+  Flush(sink);
+}
+
+}

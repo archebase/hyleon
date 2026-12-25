@@ -1,0 +1,811 @@
+---
+title: Full-text search
+description: lance_fts syntax, arguments, query rules, inverted index writing and limits, with measured output for each block.
+sidebar:
+  order: 6
+---
+
+## Scope
+
+`lance_fts` is a table function: it runs full-text search on a text column, returns the matching rows and appends a `_score` column. With an inverted index on the text column it uses the index; without one it scans the data. This page gives the syntax, arguments, query rules and how to write the index. For index options and tuning see the [full-text and hybrid search guide](/en/sql-language/guides/full-text-and-hybrid-search/). Related statements: [CREATE INDEX](/en/sql-language/ddl/create-index/), [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/) and [Hybrid search](/en/sql-language/hybrid-search/).
+
+Examples run in the `analytics` database, `public` schema; the setup block at the start can be re-run as a whole. Output is captured with `psql -X -P pager=off` and trailing spaces removed; error blocks set `\set VERBOSITY sqlstate` first and keep only the SQLSTATE. `MetricsJSON`, `size_bytes`, dataset versions and the instance directory in index paths vary by instance, data and execution history; the prose only explains what the fields mean.
+
+## Syntax
+
+```text
+lance_fts(<path>, <text_column>, <query>
+          [, k => 10, prefilter => false, filter => '<predicate>'])
+```
+
+| Form | Writing |
+| --- | --- |
+| Positional arguments | The first three are required: dataset, text column and query text. |
+| Named arguments | `name => value`, in any order and omittable; every one has a default. |
+| Table function call | Appears in the `FROM` clause and can take `WHERE` and `ORDER BY`. |
+
+## Arguments
+
+Positional arguments:
+
+| Argument | Type | Notes | Error conditions |
+| --- | --- | --- | --- |
+| `<path>` | VARCHAR | A table name or a dataset path. Table names resolve through `search_path`; tables mounted as a catalog use the table name too. | A missing table or column returns `58030`. |
+| `<text_column>` | VARCHAR | The text column to search; its type is `VARCHAR`, `JSON` or another text type. | A non-text column (such as an integer) returns `58030`. |
+| `<query>` | VARCHAR | The query text. | Too few positional arguments return `42883`. |
+
+Named arguments:
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `k` | BIGINT | 10 | Rows to return; must be greater than 0. |
+| `prefilter` | BOOLEAN | `false` | When true, filter before the search. |
+| `filter` | VARCHAR | none | A filter predicate string; only available on tables mounted as a catalog. |
+
+- `k => 0` returns `22P02`; a `k` larger than the number of matching rows returns every match.
+- `filter` on a plain table returns `22P02`.
+- `prefilter => false` (the default) takes `k` rows first and then applies the outer `WHERE`, so fewer than `k` rows may come back; `prefilter => true` applies the outer `WHERE` first and then searches.
+
+## Description
+
+- Positional arguments select the dataset and text column; named arguments control the return count, when filtering happens and filtering on a mounted table.
+- The result carries every column of the dataset plus `_score` (FLOAT). A higher score means more relevant; row order is not guaranteed, so write `ORDER BY _score DESC` for a fixed order and add a second sort key such as `id` on ties.
+- Without an index the match is exact on the raw text and case-sensitive; with an inverted index the match is normalized by the tokenizer and case-insensitive by default.
+- By default the query is not a phrase and does not parse boolean operators; see [Query rules](#query-rules).
+
+## Example table
+
+Create the `analytics` database, switch into it, create the text table and insert three rows; every following section uses this table:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id    BIGINT,
+  label VARCHAR,
+  text  VARCHAR
+);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `DROP TABLE` plus `PURGE TABLE` makes the setup re-runnable; recreating a table without purging returns `42P07`.
+- Declare the text column as `VARCHAR`; `JSON` columns can be searched too, while non-text columns (such as integers) return `58030`.
+
+## Search without an index
+
+Without an index each row is matched exactly on the raw text and case-sensitively. Querying `puppy` matches rows `1` and `3` with the same score:
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  1 | 0.47000363
+  3 | 0.47000363
+(2 rows)
+```
+
+- Rows `1` and `3` both contain `puppy`; the matched term and score are the same, so use `id` as a second sort key for a fixed order.
+- Without an index, a query like `PUPPY` with different case does not match; once the index exists the match is normalized.
+- Row order is not guaranteed; write `ORDER BY _score DESC, id` for a fixed order.
+
+## Inverted index
+
+Create an `INVERTED` index on the text column. `CREATE INDEX` returns the three columns `Mode`, `Target` and `MetricsJSON`; `SHOW INDEXES` reports the index parameters in `details`. With the index, matching is normalized and `PUPPY` matches too; multi-word queries are scored by number of matched terms and frequency:
+
+```sql
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SHOW INDEXES FROM analytics.public.events;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy dog', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'PUPPY', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | index_type | columns | rows_indexed | size_bytes | details
+-----------------+------------+---------+--------------+------------+---------
+ events_text_idx | INVERTED   | text    |            3 |       3900 | {}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  2 | 0.93311316
+  3 | 0.52354836
+  1 | 0.44713858
+(3 rows)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+- The default index parameters are `base_tokenizer = simple`, `language = 'English'` and `stem = false`; `details` being `{}` means all defaults.
+- With the index, matching is normalized: `PUPPY` matches the same way as `puppy`; the multi-word query `puppy dog` scores by matched terms and frequency, all three rows match and row `2` scores highest.
+- `rows_indexed` and `size_bytes` come from the metadata snapshot of the current version; coverage and uncovered fragments are in `pg_catalog.hyleon_index`.
+- Index names are unique per instance; to change index parameters, drop the old index and recreate it.
+
+## Query rules
+
+- Multiple words are an OR: any matching term hits, and more matched terms score higher.
+- The query string does not parse boolean operators: `AND`, `OR`, `NOT` match as ordinary words and an index lookup finds nothing for them.
+- Quotes do not mean a phrase: `'"document one"'` matches as two words, with the same result as without quotes.
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'document one', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', '"document one"', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'AND', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  1 |  1.3802518
+  2 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  1 |  1.3802518
+  2 | 0.44713858
+(2 rows)
+
+ id | _score
+----+--------
+(0 rows)
+```
+
+- `document one` and `"document one"` return the same result; row `1` contains both `document` and `one` and scores higher than row `2`, which contains only `document`.
+- `AND` is not an operator and matches as an ordinary word; no row contains `AND`, so the result is empty.
+
+## Result semantics and boundaries
+
+This section collects the details needed to read results and write correct queries: which columns come back, how scores compare, whether `k` or the outer `WHERE` applies first, how the query string is tokenized, and which queries always return nothing. Examples run in the `analytics` database; every subsection carries its own setup block, so it can be re-run on its own or after the previous one. Output is captured with `psql -X -P pager=off`.
+
+### Returned rows and score
+
+`lance_fts` returns every column of the dataset plus one FLOAT column `_score`. When nothing matches it returns zero rows with the same header. The score only orders rows of the same table in the same query: comparing it across tables is meaningless, and it is not guaranteed to fall between 0 and 1; `k` caps the number of rows, it is not a score threshold.
+
+This subsection uses a five-row table to show how the score follows term frequency and text length: row `5` is the shortest and contains `puppy` twice, row `4` contains one `puppy`, row `2` contains none. Create the table, create the index and search for `puppy`:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy'),
+  (4, 'four',  'puppy'),
+  (5, 'five',  'puppy puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":5,"size_bytes":3892,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  5 | 0.40594214
+  4 |  0.3703142
+  3 | 0.29879433
+  1 | 0.25042832
+(4 rows)
+```
+
+- Row `5` (`puppy puppy`) has the highest term frequency and comes first; row `4` is the shortest text, so a single `puppy` ranks it ahead of row `3`.
+- Scores change with text length and with the number of documents in the set; the absolute values here differ from the three-row table above, so compare only within one data set.
+- To read a single row, add `WHERE id = 5`; for when the filter applies, see [k and filtering order](#k-and-filtering-order).
+
+### Term set: duplicates and order
+
+The query string is split into a set of terms at punctuation; writing a term twice gives the same rows and the same score as writing it once, and `dog puppy` equals `puppy dog`. The setup block rebuilds the three-row example table, then runs those queries:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy puppy', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'dog puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  2 | 0.93311316
+  3 | 0.52354836
+  1 | 0.44713858
+(3 rows)
+```
+
+- A duplicated term adds no score; term frequency is a property of the document: a word that appears twice in one row scores twice.
+- Word order does not matter; query terms have no precedence, and two queries with the same term set are the same query.
+- `dog puppy` splits into `dog` and `puppy` and matches all three rows; a query mixing `dog` with `puppy` and `document` returns nothing, see [Query rules](#query-rules).
+
+### Empty queries and punctuation-only input
+
+An empty string, a whitespace-only query, and a query whose terms all disappear at punctuation return zero rows without an error. The setup block rebuilds the three-row table and creates the index, then passes the three empty queries:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', '', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', '   ', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', '!!!', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id | _score
+----+--------
+(0 rows)
+
+ id | _score
+----+--------
+(0 rows)
+
+ id | _score
+----+--------
+(0 rows)
+```
+
+- All three queries return an empty result set; none raises `22P02` or any other argument error.
+- A punctuation-only query is not an error; if the interface should say "no matches", handle the empty result on the caller side.
+
+### Punctuation, hyphens and case
+
+Query terms and document terms follow the same tokenization: punctuation splits words instead of being dropped. `puppy!` equals `puppy`; both `puppy-dog` and `puppy_dog` split into `puppy` and `dog`, and a row containing either term is returned. With an inverted index, case is normalized, so `PUPPY` and `puppy` are equivalent; matching is on whole terms, so `doc` does not find `document`. The setup block rebuilds the three-row table and creates the index:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy!', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy-dog', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'PUPPY', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'doc', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  2 | 0.93311316
+  3 | 0.52354836
+  1 | 0.44713858
+(3 rows)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id | _score
+----+--------
+(0 rows)
+```
+
+- The `!` in `puppy!` does not participate in matching; the score equals the one for `puppy`.
+- The two terms split at the hyphen match independently: `puppy-dog` matches all three rows, just like `puppy dog`.
+- There is no prefix or fuzzy matching; for inflections, enable stemming (see [Index parameters](#index-parameters)).
+- Case-insensitivity comes from token normalization and only applies with an inverted index; without an index, `PUPPY` returns zero rows.
+
+### k and filtering order
+
+With `prefilter => false` (the default) the engine takes the top `k` rows by score first and the outer `WHERE` filters them afterwards, so fewer than `k` rows can come back. With `prefilter => true` the outer filter runs before searching, and any row that passes can make the top `k`. The difference is clearest when the filter matches only a lower-scoring row. The setup block rebuilds the three-row table and creates the index:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 1)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 1)
+WHERE id = 1
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 1, prefilter => true)
+WHERE id = 1
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+(1 row)
+
+ id | _score
+----+--------
+(0 rows)
+
+ id |   _score
+----+------------
+  1 | 0.44713858
+(1 row)
+```
+
+- The first query takes the single highest-scoring row overall, row `3`; the second takes row `3` and then filters on `id = 1`, which is empty; the third filters to row `1` first and then takes one row, returning row `1`.
+- Filtering does not recompute the score: `0.44713858` in the third query equals the score of row `1` without `k`.
+- Write the filter as an outer `WHERE`; plain tables have no `filter` argument and `filter => '...'` returns `22P02` (see [Errors](#errors)).
+
+### Scores without an index
+
+The same queries also run on a table without an index. Matching is a per-row, case-sensitive literal match; scores differ from the indexed case, but a multi-term query still accumulates per matched term. The setup block creates the table without an index and queries it directly:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'document one', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'PUPPY', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  1 | 1.4508328
+  2 | 0.47000363
+(2 rows)
+
+ id |   _score
+----+------------
+  1 | 0.47000363
+  3 | 0.47000363
+(2 rows)
+
+ id | _score
+----+--------
+(0 rows)
+```
+
+- The indexed output for the same queries is in [Inverted index](#inverted-index) and [Query rules](#query-rules): the same rows match, only the scores differ.
+- Without an index, matching is case-sensitive and `PUPPY` returns zero rows (see [Search without an index](#search-without-an-index)).
+
+### Truncation and determinism
+
+Result order is not guaranteed; only `ORDER BY _score DESC, id` gives a deterministic output. `LIMIT N` and `k => N` are not the same thing either: `LIMIT` truncates the result set already produced, and which rows it keeps still depends on the unordered result. For a deterministic top `k`, sort and then limit. The setup block rebuilds the three-row table and creates the index:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id
+LIMIT 2;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+- Sorting before `LIMIT` is what makes the top rows deterministic; `LIMIT 1` without an `ORDER BY` may not return the highest-scoring row.
+- `k` applies during retrieval and `LIMIT` applies to the result set; use `k` to cut retrieval work and `LIMIT` to trim an already ordered result.
+
+## Index parameters
+
+`WITH` accepts `base_tokenizer`, `language` and `stem`; any other key or an invalid value returns `58030`. With stemming on, `puppies` matches `puppy`:
+
+```sql
+\set VERBOSITY sqlstate
+DROP INDEX events_text_idx;
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text) WITH (stem = true);
+SHOW INDEXES FROM analytics.public.events;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppies', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":5,"dataset_version_after":6,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3899,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | index_type | columns | rows_indexed | size_bytes |    details
+-----------------+------------+---------+--------------+------------+---------------
+ events_text_idx | INVERTED   | text    |            3 |       3899 | {"stem":true}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+- `details` echoes the accepted `WITH` options; `{"stem":true}` means stemming is on.
+- An invalid `base_tokenizer` or `language` value, or an unknown key, returns `58030` (see [Errors](#errors)).
+
+## Mounted tables and filter
+
+Write the data out and mount it as a catalog; `lance_fts` works with the table name too, and `filter` is available on a mounted (namespace-backed) table:
+
+```sql
+\set VERBOSITY sqlstate
+DROP INDEX events_text_idx;
+COPY (SELECT * FROM analytics.public.events) TO '/tmp/hyleon-example/fts-ns/events.lance' (FORMAT lance, mode 'overwrite');
+DETACH IF EXISTS analytics_ns;
+ATTACH '/tmp/hyleon-example/fts-ns' AS analytics_ns (TYPE LANCE);
+SELECT id, _score
+FROM lance_fts('analytics_ns.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics_ns.public.events', 'text', 'puppy', k => 10, filter => 'id = 1')
+ORDER BY _score DESC, id;
+DETACH IF EXISTS analytics_ns;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+ Count
+-------
+     3
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ id |   _score
+----+------------
+  1 | 0.47000363
+  3 | 0.47000363
+(2 rows)
+
+ id |   _score
+----+------------
+  1 | 0.47000363
+(1 row)
+
+ Success
+---------
+(0 rows)
+```
+
+- Without an inverted index on the mounted table the match is exact on the raw text, with the same scores as a plain table without an index.
+- `filter` is a predicate string accepted only on mounted tables; `filter` on a plain table returns `22P02`.
+- `DETACH` can be repeated; the example detaches explicitly to avoid leaving a mounted catalog behind.
+
+## Plan
+
+Use `EXPLAIN (FORMAT JSON)` and read `extra_info` in `physical_plan`: search mode, `k`, whether prefilter is on, and which inverted index and text column are used are all there; without an index the index field shows `(flat scan)`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_text_idx ON public.events USING INVERTED (text);
+EXPLAIN (FORMAT JSON) SELECT id FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10);
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":7,"dataset_version_after":8,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  explain_key  |                             explain_value
+---------------+------------------------------------------------------------------------
+ physical_plan | [                                                                     +
+               |     {                                                                 +
+               |         "name": "LANCE_FTS",                                          +
+               |         "children": [],                                               +
+               |         "extra_info": {                                               +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |             "Lance Search Backend": "dataset_scan",                   +
+               |             "Lance Search Mode": "fts",                               +
+               |             "Lance K": "10",                                          +
+               |             "Lance Prefilter": "false",                               +
+               |             "Lance Dataset Cache Hit": "false",                       +
+               |             "Lance FTS Index": "events_text_idx",                     +
+               |             "Lance Text Column": "text",                              +
+               |             "Lance Query": "puppy",                                   +
+               |             "Projections": "id",                                      +
+               |             "Estimated Cardinality": "1"                              +
+               |         }                                                             +
+               |     }                                                                 +
+               | ]
+(1 row)
+```
+
+- The path and the dataset cache field in the plan vary by instance and execution history.
+- Without an inverted index the index field of the bind plan is `"(flat scan)"`; the search falls back to a scan and still returns correct results.
+- To see which indexes a table has, run `SHOW INDEXES FROM <table>` or read `pg_index` and `pg_indexes`.
+
+## Errors
+
+Each error below was measured on this instance; the value after `-- ERROR:` is the SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 0);
+-- ERROR: 22P02
+SELECT * FROM lance_fts('analytics.public.events', 'text', 'puppy', filter => 'id = 1');
+-- ERROR: 58030
+CREATE INDEX bad_tok_idx ON analytics.public.events USING INVERTED (text) WITH (base_tokenizer = 'nope');
+-- ERROR: 58030
+CREATE INDEX bad_lang_idx ON analytics.public.events USING INVERTED (text) WITH (language = 'Klingon');
+-- ERROR: 42883
+SELECT * FROM lance_fts('analytics.public.events', 'text');
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  58030
+ERROR:  58030
+ERROR:  42883
+```
+
+Searching an integer column returns `58030`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_num;
+PURGE TABLE IF EXISTS public.events_num;
+CREATE TABLE public.events_num (id BIGINT, n INTEGER, text VARCHAR);
+INSERT INTO public.events_num VALUES (1, 42, 'puppy');
+-- ERROR: 58030
+SELECT id FROM lance_fts('analytics.public.events_num', 'n', 'puppy');
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  58030
+```
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `22P02` | `k` is zero or negative; `filter` on a plain table. | Pass a positive `k`; replace `filter` with an outer `WHERE`, or use a mounted table. |
+| `58030` | The searched column is not a text type; table or column missing; an invalid or unknown `base_tokenizer`, `language` or other `WITH` key. | Use a text column; check the table name and `search_path`; check the accepted `base_tokenizer`, `language` and `stem` values. |
+| `42883` | Too few positional arguments; no matching function signature. | Pass all three positional arguments. |
+
+- Error messages are English; the SQLSTATE is the stable classification; this page fixes only the SQLSTATE and the trigger.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| Scores differ from the no-index run | With an index, matching is normalized by the tokenizer | Check against the current output; fix the order with `ORDER BY _score DESC, id`. |
+| Queries in different case do not match | Without an index matching is case-sensitive and exact | Create the inverted index, or query with the original case. |
+| Row order not fixed | Table functions do not guarantee order | Write `ORDER BY _score DESC, id`. |
+| Equal `_score` | Similar term frequency and document length | Add a stable second sort key such as `id`. |
+| Fewer than `k` rows returned | An outer `WHERE` filters after retrieval | Raise `k`, or use `prefilter => true`. |
+| Index parameter rejected | Unknown key or invalid value | Returns `58030`; check `base_tokenizer`, `language` and `stem`. |
+| New rows not covered | An index does not cover new fragments automatically | Rebuild the index or run index maintenance. |
+| Empty or punctuation-only queries return zero rows, not an error | An empty term set yields an empty result | Report "no matches" on the caller side; see [Empty queries and punctuation-only input](#empty-queries-and-punctuation-only-input). |
+| `k => 0` or a negative `k` | Argument validation | Returns `22P02`; pass a `k` greater than 0. |
+
+## Related
+
+- [Full-text and hybrid search guide](/en/sql-language/guides/full-text-and-hybrid-search/)
+- [How retrieval works](/en/sql-language/how-retrieval-works/)
+- [Vector search](/en/sql-language/vector-search/)
+- [Hybrid search](/en/sql-language/hybrid-search/)
+- [CREATE INDEX](/en/sql-language/ddl/create-index/)
+- [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/)
+- [ATTACH](/en/sql-language/other-statements/attach/)

@@ -1,0 +1,200 @@
+---
+title: DML
+description: Query and data modification statements, ordering, known behaviour differences and verification entry points.
+sidebar:
+  label: 概览
+  order: 1
+---
+
+DML 一节覆盖查询与修改数据的语句。排列顺序是先读后写：查询（SELECT）在前，写入随后按 增（INSERT）→ 改（UPDATE）→ 删（DELETE）→ 合并（MERGE INTO）→ 清空（TRUNCATE）排列。导入导出（COPY、COPY TO）属于其他语句的导入导出分组。本页给出语句范围与排列顺序，并写明与 PostgreSQL 预期不同的行为。
+
+## 排列顺序
+
+| 分组 | 语句 | 作用 |
+| --- | --- | --- |
+| 查询 | [SELECT](/sql-language/dml/select/) | 查询：WITH、集合运算、SELECT 子句与结果修饰。 |
+| 写入 | [INSERT](/sql-language/dml/insert/) | 插入行，支持 OR REPLACE/IGNORE、列清单、VALUES/SELECT 与冲突处理。 |
+| 写入 | [UPDATE](/sql-language/dml/update/) | 更新表行，支持 SET 子句、FROM 与 WHERE。 |
+| 写入 | [DELETE](/sql-language/dml/delete/) | 删除表行，支持 USING 与 WHERE。 |
+| 写入 | [MERGE INTO](/sql-language/dml/merge-into/) | 按 WHEN MATCHED/NOT MATCHED 分支合并数据。 |
+| 写入 | [TRUNCATE](/sql-language/dml/truncate/) | 清空表数据，可选 RESTART IDENTITY。 |
+
+- 先读后写：SELECT 是唯一的查询语句，排在写入语句之前；需要先看懂数据、再改数据时按这个顺序读。
+- 写入按生命周期：INSERT 增加行，UPDATE 修改行，DELETE 删除行，MERGE INTO 按条件合并（插入或更新），TRUNCATE 清空整表。
+- 同类只有一条语句时不再细分；新增写入语句时按生命周期插入到对应位置。COPY FROM 与 COPY TO 在[导入导出](/sql-language/other-statements/)分组，不属于 DML；文件路径由服务端解析。
+
+## 任务链路
+
+| 任务 | 语句顺序 | 说明 |
+| --- | --- | --- |
+| 读数据再改 | SELECT → INSERT / UPDATE / DELETE | 先确认现有数据与键，再写入 |
+| 先插入、冲突时更新 | INSERT ... ON CONFLICT → SELECT 核对 | 需要唯一性时用 ON CONFLICT；主键表普通 INSERT 按主键覆盖，UNIQUE 表追加 |
+| 条件合并 | SELECT → MERGE INTO → SELECT 核对 | 按 WHEN MATCHED / NOT MATCHED 分支插入或更新 |
+| 清空整表 | TRUNCATE → INSERT 重新装载 | TRUNCATE 写删除标记；RESTORE TABLE 不恢复被删的行 |
+| 写入出错 | ROLLBACK → 检查 SQLSTATE → 重开事务 | 失败事务里继续发语句会报 `25P02` |
+| 写入后看空间 | UPDATE / DELETE → 维护语句 | 旧版本由 `VACUUM` 回收，见[维护](/administration/maintenance/) |
+
+| 主题 | 当前行为 | 处理 |
+| --- | --- | --- |
+| `DELETE ... RETURNING` | 不支持，报 `0A000`。 | 先查询再删，或用 `MERGE ... RETURNING`。 |
+| 主键与唯一约束 | 主键表普通 `INSERT` 按主键覆盖，只声明 UNIQUE 或无约束的表重复行追加。 | 需要唯一性报错时用 `ON CONFLICT`，或开启严格唯一模式。 |
+| 事务 | `INSERT`、`UPDATE`、`DELETE`、`MERGE`、`TRUNCATE` 可以在事务里执行并回滚；同一张表或跨多张表的多条写语句一起提交或回滚。 | 需要原子性时把多条写入放进一个事务，见[事务与写入语义](/sql-language/guides/transactions/)。 |
+| 行级删除 | `DELETE` 与 `TRUNCATE` 写删除标记，提交新的数据版本。 | `RESTORE TABLE` 不恢复被删的行。 |
+| 提交粒度 | 写入按事务暂存，提交时落库；一个事务写过的多张表作为一个整体提交或回滚。 | 失败后重跑整个事务，不在事务里只写一半。 |
+
+COPY FROM 不在 DML 分组里，见[导入导出](/sql-language/other-statements/)；它的文件路径在服务端解析，与客户端所在机器无关。写入顺序与事务边界见[事务与写入语义](/sql-language/guides/transactions/)；语句顺序的来源见[语句处理](/internals/grammar/)。
+
+## 验证入口
+
+回归用例 `dml_delete`、`json_typed_dml`、`known_differences`、`copy_file_binary`。
+
+### 完整示例
+
+下面的示例在一个空环境里完整跑一遍：先准备数据，再执行语句，最后给出服务端的实际输出。输出里的列名、行数与 SQLSTATE 都来自一次真实执行。
+
+先准备数据：
+
+```sql
+CREATE TABLE analytics.public.dml_demo (id BIGINT, label VARCHAR);
+INSERT INTO analytics.public.dml_demo VALUES (1,'alpha'),(2,'beta');
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+执行语句：
+
+```sql
+UPDATE analytics.public.dml_demo SET label = 'ALPHA' WHERE id = 1;
+DELETE FROM analytics.public.dml_demo WHERE id = 2;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+核对结果：
+
+```sql
+SELECT id, label FROM analytics.public.dml_demo ORDER BY id;
+```
+
+```text
+ id | label
+----+-------
+  1 | ALPHA
+(1 row)
+```
+
+## 示例
+
+示例在独立的演示表上执行，先跑准备块可以重置演示表；输出与 psql 实际执行一致。
+
+```sql
+CREATE OR REPLACE TABLE analytics.public.dml_demo (id BIGINT, label VARCHAR, amount DECIMAL(10, 2));
+```
+
+```text
+CREATE TABLE
+```
+
+**幂等写入**
+
+```sql
+INSERT INTO analytics.public.dml_demo VALUES (1, 'a', 10.00), (2, 'b', 20.00);
+INSERT INTO analytics.public.dml_demo VALUES (1, 'a', 15.00) ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount;
+SELECT id, label, amount FROM analytics.public.dml_demo ORDER BY id;
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT
+ id | label | amount
+----+-------+--------
+  1 | a     |  15.00
+  2 | b     |  20.00
+(2 rows)
+```
+
+**更新与删除**
+
+```sql
+UPDATE analytics.public.dml_demo SET label = 'checked' WHERE id = 2;
+DELETE FROM analytics.public.dml_demo WHERE id = 1;
+SELECT id, label FROM analytics.public.dml_demo ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id |  label
+----+---------
+  2 | checked
+(1 row)
+```
+
+
+## 写入可见性
+
+- 表是无序行的集合：没有 `ORDER BY` 就不保证顺序；行的物理位置不是语义的一部分。
+- 一条查询描述结果集：过滤挑行、投影挑列、聚合按组折行、连接按条件组合两侧；这些步骤可以按代价重排，但结果必须一致。
+- `NULL` 不是值而是“未知”：与它比较得到 `NULL`，因此 `WHERE` 里要显式写 `IS NULL`；聚合函数忽略 `NULL`。
+- 写入以语句为单位：一条语句的行要么全部生效，要么报错；跨语句的原子性由事务提供。删除是逻辑标记，空间由维护回收；更新写新版本，读按当前版本。连接不改变数据，只决定行的组合方式；索引与统计影响访问路径，不改变结果。
+
+写入的可见性：
+
+- 语句提交后立即可读；其他会话看到的是提交后的版本。事务里的未提交写入在提交前对其他会话不可见，写它的会话在同一事务里读得到自己的修改（见[事务与写入语义](/sql-language/guides/transactions/)），提交后才对其他会话可见；也看不到其它未提交事务的写入。
+- 更新与删除按语句开始时的快照定位行；并发的同一条语句可能看到不同的行集合。删除是标记，读默认过滤掉；恢复用 `RESTORE`，回收用 `VACUUM`。
+
+## 页面关系
+
+- 五条语句的逐条实测与限制：[数据修改完整指南](/sql-language/guides/data-modification/)。
+- 语句顺序与分组规则：[语句处理](/internals/grammar/)。
+- 写入语义与事务边界：[事务与写入语义](/sql-language/guides/transactions/)。
+- 报错分类与重试：[错误处理](/clients/error-handling/)。
+- 写入后的空间与维护：[维护](/administration/maintenance/)。
+- 示例写法：[查询写法速查](/sql-language/query-patterns/)。
+
+## 相关
+
+- [DDL](/sql-language/ddl/)
+- [其他语句](/sql-language/other-statements/)
+- [向量检索](/sql-language/vector-search/)

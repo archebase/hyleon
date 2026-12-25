@@ -1,0 +1,572 @@
+---
+title: Maintenance
+description: "A measured walkthrough of OPTIMIZE, VACUUM, ANALYZE TABLE and CREATE INDEX maintenance modes: output fields, space changes, version semantics, error branches and window planning."
+sidebar:
+  order: 6
+---
+
+## Scope
+
+Hyleon has no background maintenance: without running statements, old files and index fragmentation stay forever. This page follows the order of one maintenance window: shared rules, a preparation example and a measured run of each statement, then how maintenance changes space and versions, how index maintenance closes coverage gaps, how to plan the window, how failures surface, and finally limits, SQLSTATEs and related pages. Full syntax, options and every error live on the statement pages:
+
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/)
+- [VACUUM](/en/sql-language/other-statements/vacuum/)
+- [CREATE INDEX](/en/sql-language/ddl/create-index/) (index maintenance modes)
+- [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/)
+
+Transaction GC runs through an explicit table function so a Kubernetes Job or maintenance client can invoke it:
+
+```sql
+SELECT * FROM hyleon_transaction_gc();
+```
+
+It aborts non-terminal transactions older than `transaction_timeout_seconds`, prunes visible version history according to the retention window and claims/executes `version`, `dataset_path`, `memwal_tx`, `memwal_compact` and `memwal_sstable` GC tasks; it returns `status=ok`. GC claims one task at a time; the claim lease defaults to 3600 seconds (`gc_task_claim_seconds`) with no heartbeat renewal, and a failed task increments attempts and is left for the next Job. A normal hyleon-server handles reads, writes and explicit maintenance requests only and starts no background jobs; index builds, fragment compaction and version reclamation run through `CREATE INDEX`, `OPTIMIZE` and `VACUUM` maintenance Jobs. PostgreSQL metadata service supports concurrent Jobs claimed by `claimed_by`; Kubernetes Jobs can retry or overlap, so claims and expiry recovery remain necessary. With the local-file backend, metadata store data is owned by a single process, so maintenance must run in that process or in a downtime window. The function's shape, the three measured settings and scheduling guidance are in [Transaction GC measured](#transaction-gc-measured) on this page.
+
+## Shared rules
+
+```text
+OPTIMIZE [TABLE] <table name or dataset path> [FRAGMENTS <id list or WHERE condition>] [WITH (...)];
+VACUUM [TABLE] <table name or dataset path> [WITH (...)];
+CREATE INDEX <index name> [WITH (mode = 'append' | 'merge' | 'retrain' | 'consolidate', ...)];
+ANALYZE TABLE <table name>;
+```
+
+- Targets are table names (resolved via `search_path`) or dataset paths; the `TABLE` keyword is optional. Target-less `OPTIMIZE` and `VACUUM` apply to all `live` tables in the current database; once written as `OPTIMIZE TABLE` / `VACUUM TABLE` a target is required.
+- `OPTIMIZE` accepts a `FRAGMENTS` clause selecting fragments by id list or `WHERE` expression; combine it with `WITH (...)` as needed; see [OPTIMIZE](/en/sql-language/other-statements/optimize/) for syntax and options.
+- Index maintenance uses `CREATE INDEX` modes and names only the index (an index is a derived object under a catalog); `ON` is optional. The standalone `OPTIMIZE INDEX` statement is removed; `ANALYZE TABLE` takes only a table name.
+- The three maintenance statements return `Operation`, `Target` and `MetricsJSON` (`ANALYZE TABLE` returns a 7-column summary); `CREATE INDEX` modes return `Mode`, `Target` and `MetricsJSON`.
+- `OPTIMIZE`, `VACUUM` and `ANALYZE TABLE` run under autocommit and return `0A000` inside an explicit transaction; index maintenance modes (`CREATE INDEX ... WITH (mode = 'append' | 'merge')`) can run inside a transaction but take effect immediately and are not rolled back, so running them under autocommit is safer. Writing or running maintenance on read-only replicas/catalogs returns `25006`; client cancellation returns `57014`.
+- Maintenance statements only write a new version; they never physically delete old files. Space reclamation belongs to `VACUUM`: an `OPTIMIZE` without a later `VACUUM` does not lower disk usage.
+
+## Preparation example (measured)
+
+Every example below shares one preparation state: the `analytics` database and `public.events`, three rows plus one more, one deleted row to leave a deletion pending materialisation, and the `events_idx` index. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; `\set VERBOSITY sqlstate` makes errors print only the SQLSTATE. `DROP INDEX IF EXISTS`, `DROP TABLE IF EXISTS` and `PURGE TABLE IF EXISTS` let the block be rerun safely:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+INSERT INTO public.events VALUES (4, 'delta');
+DELETE FROM public.events WHERE id = 2;
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- The output shows all the shapes the rest of the page uses: `CREATE DATABASE` and `PURGE TABLE` return the single-row `ok` result set (a real result, not a placeholder — record it as is); `USE`, `DROP TABLE`, `CREATE TABLE` and `DELETE` return command tags; `INSERT ... VALUES` returns a `Count` result set followed by the `INSERT 0 N` tag.
+- `CREATE INDEX events_idx ... (id)` already returns a `Mode` table: `created` is `true`, `dataset_version_before/after` show the version advancing once for the index build, and `rows_indexed` is the number of live rows the index covers (3 here, without the deleted row).
+- Three rows remain (`id` 1, 3, 4) and the data files still carry a deletion pending materialisation: that is what the following `OPTIMIZE` has to handle. `size_bytes`, `dataset_version_*`, `segments_*` and `Target` vary with data and runs; the text only explains what the fields mean.
+
+## Measured space measures
+
+Read the three space measures before any maintenance; they are the baseline every later action is compared against:
+
+```sql
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_total_relation_size('analytics.public.events') AS total_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |       77380 |              1509
+(1 row)
+```
+
+| Function | What it returns | When it changes |
+| --- | --- | --- |
+| `pg_relation_size` | Bytes of the live data in the current version | Changes on writes and compaction |
+| `pg_total_relation_size` | Total storage footprint of the table (including old version files) | Rises on writes, drops after `VACUUM` |
+| `pg_reclaimable_bytes` | Bytes `VACUUM` can reclaim | Rises on writes, returns to zero after `VACUUM` |
+
+- All three take a table name or dataset path and return `BIGINT`; the column name is whatever you alias it with `AS`.
+- A table that is written but never reclaimed keeps growing `reclaimable_bytes`; a healthy maintenance window should leave it at 0.
+- Byte counts vary with the instance, data layout and run count; these are the measured values for this example — judge by trend and whether the value returns to zero, not by comparing absolute numbers across instances.
+
+## OPTIMIZE measured
+
+Run a targeted `OPTIMIZE` on the table left by the preparation block, then read the space measures again:
+
+```sql
+OPTIMIZE TABLE analytics.public.events;
+```
+
+```text
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+```
+
+```sql
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_total_relation_size('analytics.public.events') AS total_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |       82043 |              5155
+(1 row)
+```
+
+- `OPTIMIZE` compacts data: it merges small fragments, materialises deletions and rewrites files, producing a new dataset version. `MetricsJSON` flattens stage results into one object: `fragment_compaction` holds `fragments_removed`, `fragments_added`, `files_removed` and `files_added`; a skipped stage is `null`.
+- Compare with the baseline: `live_bytes` is unchanged while `total_bytes` and `reclaimable_bytes` rise. That is not a regression — `OPTIMIZE` only produces a new version, the old files still occupy space until `VACUUM` reclaims them.
+- `fragments_removed` is the number of source fragments that entered compaction and `fragments_added` the number of target fragments produced; `files_removed` and `files_added` are file counts. Here compaction rewrote the fragment carrying the deletion into one target fragment: 1 source fragment removed, 1 target fragment added, files going from 2 to 1.
+- `OPTIMIZE ... FRAGMENTS ...` restricts fragment compaction to selected fragments; see [OPTIMIZE](/en/sql-language/other-statements/optimize/) for the list and `WHERE` forms and how other phases behave.
+- `OPTIMIZE` must run under autocommit; inside an explicit transaction it returns `0A000`.
+
+## VACUUM measured
+
+Reclamation follows compaction directly: delete old versions outside the retention set and any unreferenced files:
+
+```sql
+VACUUM TABLE analytics.public.events;
+```
+
+```text
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":8156,"old_versions":7,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":69413,"mem_wal_wal_entries_removed":1}
+(1 row)
+```
+
+```sql
+SELECT pg_relation_size('analytics.public.events') AS live_bytes, pg_total_relation_size('analytics.public.events') AS total_bytes, pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |        4474 |                 0
+(1 row)
+```
+
+- `VACUUM` removes old versions and unreferenced files outside the retention set without merging fragments; after reclamation `reclaimable_bytes` is zero and `total_bytes` falls back close to `live_bytes`.
+- `MetricsJSON` reports old-version counters: `bytes_removed` and `old_versions`; when the dataset has buffered writes (MemWAL) the same row also carries `mem_wal_generations_removed`, `mem_wal_bytes_removed` and `mem_wal_wal_entries_removed`, all 0 when there is no WAL to clean.
+- `VACUUM` options (`retain_n_versions`, `older_than_seconds`, `delete_unverified` and so on) are on the [VACUUM](/en/sql-language/other-statements/vacuum/) page; bare `VACUUM` applies to all `live` tables in the current database while `VACUUM TABLE` requires a target.
+- Running only `OPTIMIZE` leaves old files; running only `VACUUM` does not reorganise fragments: both are needed, compaction first and reclamation second.
+
+## ANALYZE TABLE measured
+
+Once reclamation is done, write one summary row so later plan and space checks have a reference:
+
+```sql
+ANALYZE TABLE analytics.public.events;
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |       4474 | lance-version:000000000008
+(1 row)
+```
+
+- It returns a 7-column summary: `catalog`, `schema`, `table`, `row_count`, `fragment_count`, `disk_bytes` and `snapshot_id`; `row_count` counts live rows (deleted rows excluded), while `disk_bytes` and `snapshot_id` describe the version written here.
+- `ANALYZE TABLE` writes one summary row for the current version; statements that write a new version (`DELETE`, `OPTIMIZE`) make the old summary stop serving and `pg_class.reltuples` becomes NULL until analysed again; a plain appending `INSERT` does not invalidate the summary.
+- `ANALYZE TABLE` does not collect column statistics; `pg_stats` stays empty. `ANALYZE` without `TABLE` takes the generic path and does not write this summary.
+- `snapshot_id` and `disk_bytes` vary with the current version; do not treat one run's numbers as a fixed contract — use the column names and meanings to judge.
+
+## Transaction GC measured
+
+`hyleon_transaction_gc()` is a plain table function that returns one row with one `status` column set to `ok`; it cleans transaction-level leftovers and never changes table contents. It does four things:
+
+1. Aborts non-terminal transactions older than `transaction_timeout_seconds` (transactions that started but neither committed nor rolled back).
+2. Prunes visible version history and old dataset versions before the cleanup point according to the `snapshot_retention_seconds` window, recording `version` GC tasks where needed.
+3. Records a `memwal_compact` task for buffered writes (WAL) that have not been compacted for a while, and `memwal_sstable` cleanup tasks for buffered-write segments before the compaction point.
+4. Claims and runs GC tasks of kind `version`, `dataset_path`, `memwal_tx` (`memwal_tx:<transaction id>`), `memwal_compact` and `memwal_sstable`; each call claims one task at a time until no pending task remains or the per-call cap is reached.
+
+It must run under autocommit and returns `0A000` inside an explicit transaction; without a metadata store configured under `[metadata]` (for example an instance with only in-memory databases) it is a no-op that still returns `status=ok`. Run it once on the verification instance's `analytics` database:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM hyleon_transaction_gc();
+```
+
+```text
+ status
+--------
+ ok
+(1 row)
+```
+
+- The only returned column is `status`, always `ok`; both “cleaned something” and “nothing to clean” return `ok`, with no separate no-op flag.
+- Calling it inside an explicit transaction returns `0A000`; roll back to finish the transaction after seeing the error:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+SELECT * FROM hyleon_transaction_gc();
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+The three configuration keys seed global SQL settings of the same names at startup, and the active values are readable with `SHOW`; the verification instance's `config.example.toml` sets 300 seconds, 2592000 seconds (30 days) and 300 seconds:
+
+```sql
+SHOW hyleon_transaction_timeout_seconds;
+SHOW hyleon_transaction_snapshot_retention_seconds;
+SHOW hyleon_transaction_gc_task_claim_seconds;
+```
+
+```text
+ hyleon_transaction_timeout_seconds
+-----------------------------------
+                               300
+(1 row)
+
+ hyleon_transaction_snapshot_retention_seconds
+----------------------------------------------
+                                      2592000
+(1 row)
+
+ hyleon_transaction_gc_task_claim_seconds
+-----------------------------------------
+                                     300
+(1 row)
+```
+
+- `hyleon_transaction_timeout_seconds` maps to `[transaction] transaction_timeout_seconds`, default 86400; it must be positive, with an upper bound of `3153600000` (100 years).
+- `hyleon_transaction_snapshot_retention_seconds` maps to `snapshot_retention_seconds`, default 2592000; 0 disables time-based retention, with an upper bound of `3153600000` (100 years). It sets how long visible version history is kept: commits inside the window remain usable visible snapshot points, older commits are no longer kept, and their old dataset versions become `version` GC tasks.
+- `hyleon_transaction_gc_task_claim_seconds` maps to `gc_task_claim_seconds`, default 3600; it is the claim lease for a GC task. A claim has no heartbeat renewal and becomes claimable by another call after the lease expires, with an upper bound of `3153600000` (100 years).
+- All three settings share the `3153600000` upper bound read by `hyleon_transaction_gc()` and time-travel snapshot reads: `SET` itself accepts a larger value, while those reads fail with `Invalid Input Error: <setting> must be between <minimum> and 3153600000, <value> given`; the bound keeps the 64-bit `now ± seconds` arithmetic from overflowing.
+- The values above are the spellings in `config.example.toml`; without a `[transaction]` section the server starts with the defaults 86400, 2592000 and 3600. Check `SHOW` and `pg_settings` for the active values rather than treating example numbers as defaults.
+
+Session adjustment: all three settings accept a session `SET` as a temporary override, affecting only what the current connection reads when calling `hyleon_transaction_gc()`. The block shortens the claim lease to 10 seconds:
+
+```sql
+\set VERBOSITY sqlstate
+SET hyleon_transaction_gc_task_claim_seconds = 10;
+SHOW hyleon_transaction_gc_task_claim_seconds;
+RESET hyleon_transaction_gc_task_claim_seconds;
+```
+
+```text
+SET
+ hyleon_transaction_gc_task_claim_seconds
+-----------------------------------------
+                                      10
+(1 row)
+
+RESET
+```
+
+- All three settings are integer seconds; `SET` with a non-integer value returns `22P02`.
+- `RESET` returns `hyleon_transaction_timeout_seconds` and `hyleon_transaction_gc_task_claim_seconds` to the built-in defaults 86400 and 3600, not the value written in the deployment configuration file: the verification instance's `config.example.toml` sets 300, yet `SET` followed by `RESET` shows 86400 and 3600. The file remains the persistent source; do not rely on `RESET` to restore a deployment value in an application path — reconnect to get it back. This is the measured behaviour of `RESET` in the current version; re-check with `SHOW` after an upgrade.
+- The `hyleon_transaction_*` settings are seeded by the `[transaction]` keys and are not read-only: a session can `SET` them and a restart restores the file value; `hyleon_metadata_pool_size` is deployment-owned and read-only, returning `55P02` for both `SET` and `RESET`.
+
+Observing GC tasks: pending and claimed task rows live in the metadata store's GC task records and are not exposed in a queryable system catalog view; the `hyleon_transaction_gc()` return value is only `status`, so it does not show how many tasks were claimed or cleaned. Verify GC indirectly through the object state and space it affects (see the [data maintenance guide](/en/sql-language/guides/data-maintenance/) and [Storage and lifecycle](/en/administration/storage-and-lifecycle/)) and through logs when a GC task claim fails, not through the function's return value.
+
+Scheduling: `hyleon_transaction_gc()` likewise has no background execution and is invoked explicitly by a Kubernetes Job or maintenance client in a window:
+
+| Case | Guidance |
+| --- | --- |
+| Long-running transactions | Size `transaction_timeout_seconds` to the longest business transaction so GC aborts and cleans stale transactions |
+| Snapshot retention | Have `snapshot_retention_seconds` cover the longest read-only snapshot or migration window; setting 0 disables time-based retention |
+| Concurrent Jobs | Claims expire after `gc_task_claim_seconds`, so a task becomes claimable again when its lease ends; do not rely on concurrent preemption to speed things up |
+| Local-file backend | The metadata store file has a single writer, so GC runs in that process or in a downtime window; the PostgreSQL backend supports concurrent Job claims |
+| Backup relationship | GC reclaims old version files and version history before the cleanup point; do not run GC inside a backup window, or size `snapshot_retention_seconds` to cover the backup retention period |
+
+## Index maintenance measured
+
+After a new row is written the index has a coverage gap: `append` mode adds the new fragment to the index and `merge` mode reorganises existing segments; both return a `Mode` table. First an append to close coverage:
+
+```sql
+INSERT INTO public.events VALUES (5, 'epsilon');
+CREATE INDEX events_idx WITH (mode = 'append');
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+  Mode  |                  Target                   |                                                                                                                                                    MetricsJSON
+--------+-------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":9,"dataset_version_after":10,"segments_before":1,"segments_after":2,"rows_indexed":4,"size_bytes":2392,"requested_fragments":[2],"added_fragments":[2],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+Then a segment merge, followed by reading the index coverage directly:
+
+```sql
+CREATE INDEX events_idx WITH (mode = 'merge');
+```
+
+```text
+ Mode  |                  Target                   |                                                                                                                             MetricsJSON
+-------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/events.lance | {"mode":"merge","index_name":"events_idx","created":false,"dataset_version_before":10,"dataset_version_after":10,"segments_before":2,"segments_after":2,"rows_indexed":4,"size_bytes":2392,"tasks":0,"new_segments":0,"removed_segments":0,"num_indices_to_merge":1}
+(1 row)
+```
+
+```sql
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments, rows_indexed
+FROM pg_catalog.hyleon_index WHERE index_name = 'events_idx';
+```
+
+```text
+ index_name | dataset_version | covered_fragments | uncovered_fragments | rows_indexed
+------------+-----------------+-------------------+---------------------+--------------
+ events_idx |              10 | {1,2}             | {}                  |            4
+(1 row)
+```
+
+- The `Mode` column holds the mode just run: `append` adds new segments or processes uncovered fragments; `merge` merges existing index segments; `retrain` retrains a vector index; `consolidate` consolidates vector segments. `retrain` and `consolidate` apply to vector indexes only and error on non-vector indexes.
+- `MetricsJSON` records the run: `mode`, `index_name`, `created`, `dataset_version_before/after`, `segments_before/after`, `rows_indexed`, `size_bytes`, `tasks`, `new_segments` and `removed_segments`. `append` adds `requested_fragments`, `added_fragments` and `skipped_fragments`; `merge` adds `num_indices_to_merge`.
+- `rows_indexed` is the number of live rows the index covers right now and `size_bytes` the index size; `segments_*` and `tasks` tell whether the run produced new segments. Here the `merge` left the segment count unchanged and reported `tasks` 0 — there was nothing to merge.
+- Index coverage lives in `pg_catalog.hyleon_index`: `dataset_version`, `covered_fragments`, `uncovered_fragments` and `rows_indexed`. A non-empty `uncovered_fragments` means some fragments are not covered yet; close the gap with `append`.
+- Maintenance results come back as `Mode`, `Target` and `MetricsJSON`; index maintenance modes can run inside a transaction but take effect immediately and are not rolled back; maintenance statements (`OPTIMIZE`, `VACUUM`, `ANALYZE TABLE`) return `0A000` inside a transaction; `merge`, `retrain` and `consolidate` return `42704` when the index does not exist.
+
+## Cleaning up the example objects
+
+Before the example ends, remove what it created — `DROP INDEX`, `DROP TABLE`, `PURGE TABLE`:
+
+```sql
+DROP INDEX events_idx;
+DROP TABLE public.events;
+PURGE TABLE public.events;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `DROP INDEX` returns a `Count` result set (even with no rows) and then performs the drop; `DROP TABLE` is a logical delete returning a command tag; `PURGE TABLE` physically cleans the dropped table and returns the `ok` result set.
+- A `DROP`ped object keeps its data and can be brought back with `RESTORE`; only `PURGE` makes it irreversible. The example drops the index before the table, following dependencies.
+
+## How maintenance changes versions and space
+
+| Action | What it does | Version effect | Space effect |
+| --- | --- | --- | --- |
+| Writes (INSERT/UPDATE/DELETE) | Produce new versions and new files | Version advances | `total_bytes` rises |
+| `OPTIMIZE` | Merges fragments, materialises deletions, rewrites files | Produces a new version | `total_bytes` rises; old files remain |
+| `VACUUM` | Deletes old versions and unreferenced files outside the retention set | Produces no new version | `total_bytes` drops, `reclaimable_bytes` returns to zero |
+| `ANALYZE TABLE` | Writes one summary row | Records the current version | Reclaims no space |
+| `CREATE INDEX ... (mode = ...)` | Closes index coverage or reorganises segments | Append produces a new version | Adds files to the index directory |
+| `CREATE INDEX <new index>` | Builds an index | Produces a new version | Adds index files |
+
+- Maintenance and writes operate by version: writes produce new versions while maintenance reorganises old ones; writes during the window create new old versions, so another reclamation may be needed after the window.
+- `OPTIMIZE` is compaction, not reclamation: afterwards `reclaimable_bytes` is larger because the old versions sit in the retention set waiting for `VACUUM`.
+- `ANALYZE TABLE` reclaims no space and reorganises no fragments; it only records the current version's rows, fragments, bytes and snapshot identifier in one summary row.
+- Only `VACUUM` brings `reclaimable_bytes` back to zero; when space does not drop, first check whether only `OPTIMIZE` ran.
+- Whether plans improve after maintenance depends on the summary written by `ANALYZE TABLE` and `pg_class.reltuples`: the summary is bound to the current version, and only then do plan estimates follow.
+
+## Ordering
+
+Order is fixed: compaction → reclamation → indexes → statistics. Running only `OPTIMIZE` leaves old files; running only `VACUUM` does not merge fragments.
+
+| Step | What to do | Notes |
+| --- | --- | --- |
+| 1 Identify targets | Lists, statistics and index counts | Start with large tables to fit the window |
+| 2 Notify | Announce window and impact | Reduce write load beforehand |
+| 3 Compact | `OPTIMIZE` merges files, materializes deletes | Write amplification; avoid peaks |
+| 4 Reclaim | `VACUUM` deletes old versions | Run after compaction for meaningful reclaim |
+| 5 Indexes | `CREATE INDEX ... WITH (mode = ...)` maintains index segments | Order by query importance when many indexes |
+| 6 Statistics | `ANALYZE TABLE` refreshes summaries | Required after maintenance for accurate plans |
+| 7 Verify | Sample queries and space checks | Record before/after numbers |
+| 8 Transaction GC | `SELECT * FROM hyleon_transaction_gc()` | Cleans stale transactions and expired versions; autocommit only, never alongside a backup |
+
+- Do not run backups and maintenance concurrently to avoid reading intermediate states; run statistics after maintenance since plans and backup verification rely on fresh summaries.
+- Run during write valleys; maintenance consumes compute and network — batch large databases and run one target at a time. Budget temporary space close to target table size; sum across multiple tables in the window.
+- On maintenance failure read SQLSTATE first: `0A000` means inside a transaction, `57014` cancellation, `58030` storage or option issue; confirm target state and already-produced versions before rerunning — never rerun the whole batch immediately.
+
+## Maintenance windows
+
+| Paired action | Order | Notes |
+| --- | --- | --- |
+| Before backup | Run statistics, confirm space measures | Backup reads current state |
+| After maintenance | Backup or verify | Avoid concurrent backup and maintenance |
+| Before upgrade | Run maintenance and statistics | Reduce post-upgrade plan jitter |
+| After upgrade | Retest plans and space | Confirm unchanged behaviour |
+
+## Records
+
+| Field | Record |
+| --- | --- |
+| Target | Table name or dataset path, index name |
+| Statement | `OPTIMIZE`, `VACUUM`, `ANALYZE TABLE` and options; `CREATE INDEX ... WITH (mode = ...)` for index maintenance |
+| Returned metrics | `fragments_removed`, `files_removed`, `bytes_removed`, `old_versions`; `Mode` and `MetricsJSON` fields for `CREATE INDEX` |
+| Time | Start/end time, whether window extended |
+| Result | Success or SQLSTATE on failure |
+
+## Error handling
+
+First run the three statements inside an explicit transaction; all return `0A000`. Maintenance statements must run under autocommit, so each one is paired with a `ROLLBACK` here:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+VACUUM TABLE analytics.public.events;
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+ANALYZE TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  0A000
+ROLLBACK
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+Missing-target and missing-index errors:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+OPTIMIZE TABLE;
+-- ERROR: 42601
+VACUUM TABLE;
+-- ERROR: 42601
+ANALYZE TABLE;
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'merge');
+-- ERROR: 42704
+CREATE INDEX missing_idx WITH (mode = 'retrain');
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42704
+ERROR:  42704
+```
+
+Option, column and target errors:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (no_such_option = 1);
+-- ERROR: 42804
+CREATE INDEX events_idx WITH (mode = 'no_such_mode');
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.missing_table;
+-- ERROR: 42P01
+ANALYZE TABLE analytics.public.missing_table;
+-- ERROR: 42703
+OPTIMIZE TABLE analytics.public.events FRAGMENTS WHERE bogus_column > 1;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events FRAGMENTS WHERE fragment_id IN (SELECT 1);
+```
+
+```text
+ERROR:  58030
+ERROR:  42804
+ERROR:  58030
+ERROR:  42P01
+ERROR:  42703
+ERROR:  0A000
+```
+
+| Scenario | Behaviour or SQLSTATE |
+| --- | --- |
+| Maintenance inside explicit transaction | `0A000` |
+| `OPTIMIZE TABLE` / `VACUUM TABLE` / `ANALYZE TABLE` without target | `42601` |
+| `CREATE INDEX <index> WITH (mode = 'merge' \| 'retrain' \| 'consolidate')` on missing index | `42704` |
+| Option from another statement or invalid value | Maintenance statements commonly `58030`; `CREATE INDEX` option combinations or values return `42804` |
+| Unknown `OPTIMIZE` option | `58030` |
+| `OPTIMIZE`/`VACUUM`/`ANALYZE TABLE` pointing at a missing table | `OPTIMIZE`, `VACUUM` return `58030`; `ANALYZE TABLE` returns `42P01` |
+| `FRAGMENTS WHERE` references an unknown column or table alias | `42703` |
+| `FRAGMENTS WHERE` uses a subquery | `0A000` |
+| Writing or running maintenance on a read-only catalog | `25006` |
+| Object-storage IO failure | `58030` |
+| Statement cancelled (client cancel or connection timeout) | `57014`; server has no statement timeout parameter |
+| Calling `hyleon_transaction_gc()` inside an explicit transaction | `0A000` |
+| `SET hyleon_transaction_*` with a non-integer value | `22P02` |
+| `SET` or `RESET` `hyleon_metadata_pool_size` | `55P02` (deployment-owned read-only) |
+
+After maintenance errors read SQLSTATE first — never guess from message text; classify first, then decide whether to retry. Message text changes between versions; the page fixes only the SQLSTATE and the trigger condition.
+
+## Limits and caveats
+
+- Maintenance statements cannot be wrapped in an explicit transaction: to roll back or retry, rerun the steps, never surround them with `BEGIN`/`COMMIT`.
+- `OPTIMIZE` does not reclaim space, `VACUUM` does not merge fragments, and `ANALYZE TABLE` does not collect column statistics (`pg_stats` stays empty) — none of the three replaces the others.
+- Index maintenance modes `merge`, `retrain` and `consolidate` require an existing index; a missing index returns `42704`, and recreating an index without `IF NOT EXISTS` returns `42P07`.
+- Read-only replicas and read-only catalogs cannot run maintenance; creating tables or writing on a read-only catalog returns `25006`, so run maintenance on a writable instance.
+- Maintenance, backups and upgrades are mutually exclusive: schedule one window at a time so no intermediate state is read.
+- Byte counts, file counts, snapshot ids and version numbers in metrics vary with the number of runs and the data; the example shows field structure only, not exact alignment.
+- The server has no statement timeout parameter; client cancellation makes the statement return `57014`, and after cancellation you must check the target state and any versions already produced.
+
+## Related
+
+- [Backup and restore](/en/administration/backup-and-restore/)
+- [Monitoring](/en/administration/monitoring/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [Troubleshooting runbook](/en/administration/troubleshooting-runbook/)
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/)
+- [VACUUM](/en/sql-language/other-statements/vacuum/)
+- [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/)
+- [CREATE INDEX](/en/sql-language/ddl/create-index/)
+- [Upgrades](/en/administration/upgrades/)
+- [Maintenance and upgrades tutorial](/en/tutorial/maintenance/)

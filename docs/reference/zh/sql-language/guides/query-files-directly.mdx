@@ -1,0 +1,652 @@
+---
+title: 直接查询文件完整指南
+description: 不经建表，用表函数直接读取服务端 CSV、JSON、Parquet 与文本文件：函数选择、读取前准备、CSV 选项与类型控制、JSON 与 Parquet 读取、文件元数据、文件列表、错误分支、类型与路径限制，附逐块实测输出。
+sidebar:
+  order: 34
+---
+
+## 本页范围
+
+文件已经在服务端文件系统上、形状稳定时，不必先修表结构再导入：在 `FROM` 里调用读取表函数就能按列查询、过滤、连接和聚合。本页按任务讲清楚这件事：先给函数选择与调用形态，再走“造文件、看列类型、读 CSV、读 JSON、读 Parquet、核对元数据、列文件”的完整实测流程，最后收在错误分支、类型限制、路径规则与检查清单。
+
+- 逐函数签名见[表函数](/sql-language/functions-and-operators/table-functions/)；表函数总览与 `glob`、`read_csv`、`read_json` 的基础示例见[表函数基础](/sql-language/function-guides/table-functions/)。
+- 文件经 `COPY` 写回服务端、或整表导入导出用 [COPY](/sql-language/other-statements/copy/) 与[导入与导出完整指南](/sql-language/guides/import-and-export/)；客户端本机文件用 `\copy`，见[批量导入与 COPY](/clients/copy-bulk-load/)。
+- 对象存储上的地址用[对象存储完整指南](/sql-language/guides/object-storage/)；Parquet 日期表函数的内置扩展来源见[内置扩展与函数完整指南](/sql-language/guides/built-in-extensions-and-functions/)。
+- 本页示例在 `analytics` 库执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例先 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。文件路径按服务端文件系统解析，与客户端所在机器无关；示例文件都放在 `/tmp/hyleon-example/query-files/` 下，执行前先按页面给的文本建好。
+
+## 1. 函数选择
+
+| 需求 | 表函数 | 返回列 | 关键点 |
+| --- | --- | --- | --- |
+| 读 CSV | `read_csv`、`read_csv_auto` | 按表头或 `columns` 定义的列 | 选项显式写；`read_csv_auto` 自动推断 |
+| 读 JSON 记录 | `read_json`、`read_json_auto` | 推断出的列 | 每行一个对象或一个 JSON 数组 |
+| 按行读 JSON | `read_ndjson` | 推断出的列 | 只接受每行一个对象 |
+| 保留 JSON 原文 | `read_json_objects`、`read_json_objects_auto` | `json` 与 `filename` 两列 | 交给 `json_each`/`json_tree` 继续展开 |
+| 读 Parquet | `read_parquet`、`parquet_scan` | 文件模式决定的列，可带分区列 | 两者等价；目录布局可带 `day=` 分区列 |
+| 看 Parquet 元数据 | `parquet_file_metadata`、`parquet_metadata`、`parquet_kv_metadata`、`parquet_schema` | 文件、行组、列、页脚等 | 不读数据，只看文件结构 |
+| 读文本或字节 | `read_text`、`read_blob` | `filename`、`content`、`size`、`last_modified` | `content` 分别是 VARCHAR 行内容或 BLOB 原始字节 |
+| 列文件 | `glob` | `file` 一列，一行一个路径 | 只支持 `*` 与 `?` 通配符 |
+| 导出文件 | `COPY (...) TO '<path>'` | 命令标签 `Count` | 写 Parquet 用 `FORMAT parquet`，写 CSV 用 `FORMAT csv, HEADER true` |
+
+- CSV、JSON、Parquet 三组读取函数都接受单个路径或路径列表；读目录本身不是读取函数的行为，要先 `glob` 再传结果或写通配符模式。
+- 写入文件用 [COPY](/sql-language/other-statements/copy/)，读取文件才有表函数；先把查询结果 `COPY ... TO` 成 Parquet，再用 `read_parquet` 读回是常见往返。
+- `read_csv` 与 `read_csv_auto` 都被接受；显式选项与自动推断的区别记在第 4 节。JSON 组同理：`read_json` 与 `read_json_auto` 返回同样形状的结果。
+
+## 2. 准备示例文件
+
+后面的示例共用 `/tmp/hyleon-example/query-files/` 下的文件。先建目录和演示文件；文件内容再用 `read_csv`、`read_text` 与 `glob` 读回来核对：
+
+```bash
+mkdir -p /tmp/hyleon-example/query-files
+cat > /tmp/hyleon-example/query-files/events.csv <<'CSV'
+id,kind,amount
+1,login,10.5
+2,logout,3
+3,login,7
+CSV
+cat > /tmp/hyleon-example/query-files/events-semi.csv <<'CSV'
+id;kind;amount
+1;login;10.5
+2;logout;3
+CSV
+cat > /tmp/hyleon-example/query-files/events-nohdr.csv <<'CSV'
+1,login
+2,logout
+CSV
+cat > /tmp/hyleon-example/query-files/events-extra.csv <<'CSV'
+id,kind,amount
+4,login,1.5
+CSV
+cat > /tmp/hyleon-example/query-files/ragged.csv <<'CSV'
+id,kind
+1,login
+2,logout,EXTRA
+CSV
+cat > /tmp/hyleon-example/query-files/events.ndjson <<'JSON'
+{"id":1,"kind":"login","amount":10.5}
+{"id":2,"kind":"logout","amount":3}
+JSON
+cat > /tmp/hyleon-example/query-files/array.json <<'JSON'
+[{"id":1,"kind":"login"},{"id":2,"kind":"logout"}]
+JSON
+mkdir -p /tmp/hyleon-example/query-files/day=2026-01-01 /tmp/hyleon-example/query-files/day=2026-01-02
+```
+
+文件建好后，再准备写入侧的对象：后面的 `COPY ... TO` 要从表里取数写出 Parquet。先建库、建表、写入三行，再 `COPY` 写出两个按日期分区的 Parquet 文件：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 10.5), (2, 'logout', 3), (3, 'login', 7);
+COPY (SELECT 1::BIGINT AS id, 'login'::VARCHAR AS kind) TO '/tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet' (FORMAT parquet);
+COPY (SELECT 2::BIGINT AS id, 'logout'::VARCHAR AS kind) TO '/tmp/hyleon-example/query-files/day=2026-01-02/part-b.parquet' (FORMAT parquet);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+```
+
+- 两个 Parquet 文件是 `COPY` 写出的真实文件，`day=` 目录名会被 Parquet 读取认成分区列，第 6 节展开。
+- `CREATE DATABASE IF NOT EXISTS` 在库已存在时仍返回 `ok` 结果集；`DROP TABLE` 后 `PURGE TABLE` 才会物理清掉旧数据集，示例因此可以重复执行。
+- 文件写在服务端存储目录下：路径属主与服务端进程一致，权限由部署控制；客户端机器上看不到这些文件。
+
+## 3. 列文件与通配路径
+
+`glob` 把模式展开为文件路径，每行一个。模式只支持 `*` 与 `?`，不支持 `{...}` 花括号展开；匹配放在服务端文件系统上做：
+
+```sql
+SELECT file FROM glob('/tmp/hyleon-example/query-files/*.csv') ORDER BY file;
+SELECT file FROM glob('/tmp/hyleon-example/query-files/day=*/part-*.parquet') ORDER BY file;
+```
+
+```text
+                      file
+-------------------------------------------------
+ /tmp/hyleon-example/query-files/events-extra.csv
+ /tmp/hyleon-example/query-files/events-nohdr.csv
+ /tmp/hyleon-example/query-files/events-semi.csv
+ /tmp/hyleon-example/query-files/events.csv
+ /tmp/hyleon-example/query-files/ragged.csv
+(5 rows)
+
+                             file
+--------------------------------------------------------------
+ /tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet
+ /tmp/hyleon-example/query-files/day=2026-01-02/part-b.parquet
+(2 rows)
+```
+
+`*` 可以跨目录段匹配；没有匹配时返回 0 行而不是报错，花括号不展开所以整条模式匹配不到任何文件：
+
+```sql
+SELECT file FROM glob('/tmp/hyleon-example/query-files/missing/*.csv') ORDER BY file;
+SELECT count(*) FROM glob('/tmp/hyleon-example/query-files/*.{csv,json}');
+```
+
+```text
+ file
+------
+(0 rows)
+
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- 路径是服务端路径；换一台客户端机器，只要连到同一实例，读到的就是同一批文件。
+- 需要多条模式时传路径列表，或把多次 `glob` 用 `UNION ALL` 合并；不要指望花括号。
+- `glob` 只列路径，不读内容、不校验格式；后续读取函数再按各自格式解析。
+
+## 4. 读取 CSV
+
+`read_csv` 读取带表头的逗号 CSV：表头决定列名，值决定列类型，`DESCRIBE` 能直接看推断结果：
+
+```sql
+SELECT id, kind, amount FROM read_csv('/tmp/hyleon-example/query-files/events.csv') ORDER BY id;
+```
+
+```text
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |   10.5
+  2 | logout |      3
+  3 | login  |      7
+(3 rows)
+```
+
+```sql
+DESCRIBE SELECT * FROM read_csv('/tmp/hyleon-example/query-files/events.csv');
+```
+
+```text
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+ amount      | DOUBLE      | YES  |     |         |
+(3 rows)
+```
+
+- 类型按列内容推断：整数列推断成 `BIGINT`，带小数的推断成 `DOUBLE`，文本是 `VARCHAR`。
+- 读之前先 `DESCRIBE`，把推断列类型与业务要求对一遍；需要固定类型就用下一节的 `columns`。
+- 只要部分列时，读取函数只处理查询用到的列；列多的大文件不要 `SELECT *`。
+
+### 分隔符与无表头文件
+
+分隔符不是逗号时显式写 `delim`；没有表头的文件写 `header = false`，列名变成 `column0`、`column1`，或用 `names` 直接命名：
+
+```sql
+SELECT id, kind, amount FROM read_csv('/tmp/hyleon-example/query-files/events-semi.csv', delim=';') ORDER BY id;
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/events-nohdr.csv', header=false) ORDER BY column0;
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/events-nohdr.csv', header=false, names=['id', 'kind']) ORDER BY id;
+```
+
+```text
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |   10.5
+  2 | logout |      3
+(2 rows)
+
+ column0 | column1
+---------+---------
+       1 | login
+       2 | logout
+(2 rows)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `delim` 只写一个字符；写错时整行会变成一列，不会报错，见第 12 节的错误分支。
+- `header = false` 时不跳过第一行，示例里只有两行数据；给了 `names` 就按位置命名，列数必须与数据对得上。
+- `header = true` 是默认行为，显式写出与省略等价。
+
+### 类型控制与空值
+
+类型不符合要求时用 `columns` 显式声明列与类型；全部当文本读时用 `all_varchar`。空串或指定文本可当作 NULL：
+
+```sql
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/events.csv', columns={'id': 'BIGINT', 'kind': 'VARCHAR', 'amount': 'DECIMAL(10,2)'}) ORDER BY id;
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/events.csv', all_varchar=true) ORDER BY id;
+SELECT id, kind, amount FROM read_csv('/tmp/hyleon-example/query-files/events.csv', nullstr='login') ORDER BY id;
+```
+
+```text
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |  10.50
+  2 | logout |   3.00
+  3 | login  |   7.00
+(3 rows)
+
+ id |  kind  | amount
+----+--------+--------
+ 1  | login  | 10.5
+ 2  | logout | 3
+ 3  | login  | 7
+(3 rows)
+
+ id |  kind  | amount
+----+--------+--------
+  1 |        |   10.5
+  2 | logout |      3
+  3 |        |      7
+(3 rows)
+```
+
+- `columns` 必须与文件里的列一一对应：漏写列或列数对不上时读取失败并返回 `22P02`；只列部分列不会跳过其余列。
+- `all_varchar = true` 时不推断类型，所有列变文本并在 psql 里左对齐；需要后续转换再 `CAST`。
+- `nullstr` 把指定文本当作 NULL；不设时空串就是空串本身，不会自动变 NULL。
+
+### 对齐、忽略与空补齐
+
+列数不一致的文件默认按最宽行推断列、短行补列名；用 `null_padding = true` 补齐成 NULL，用 `ignore_errors = true` 跳过坏行：
+
+```sql
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/ragged.csv', null_padding=true) ORDER BY id;
+```
+
+```text
+ id |  kind  | column2
+----+--------+---------
+  1 | login  |
+  2 | logout | EXTRA
+(2 rows)
+```
+
+```sql
+SELECT * FROM read_csv('/tmp/hyleon-example/query-files/ragged.csv', ignore_errors=true) ORDER BY id;
+```
+
+```text
+ id | kind
+----+-------
+  1 | login
+(1 row)
+```
+
+- `ragged.csv` 第一行列名两列、第三行有三列；默认读取把整份文件重新推断成三列 `column0`、`column1`、`column2`，表头被当数据，见第 12 节。
+- `null_padding = true` 保留表头并把缺的列补 NULL；`ignore_errors = true` 直接丢掉坏行，只留能解析的行。
+- 真实数据里两种选项都要慎用：前者会把错位数据当正常行，后者会静默丢数据；先查清文件再决定。
+
+## 5. 读取 JSON
+
+JSON 记录用 `read_json` 读取，字段推断成列；每行一个对象的 NDJSON 也可以用 `read_ndjson`；一个 JSON 数组的文件同样被 `read_json` 接受：
+
+```sql
+SELECT * FROM read_json('/tmp/hyleon-example/query-files/events.ndjson') ORDER BY id;
+SELECT * FROM read_ndjson('/tmp/hyleon-example/query-files/events.ndjson') ORDER BY id;
+SELECT * FROM read_json('/tmp/hyleon-example/query-files/array.json') ORDER BY id;
+```
+
+```text
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |   10.5
+  2 | logout |      3
+(2 rows)
+
+ id |  kind  | amount
+----+--------+--------
+  1 | login  |   10.5
+  2 | logout |      3
+(2 rows)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `read_json` 与 `read_json_auto` 在本版本返回相同结果；需要复现推断行为时用 `read_json_auto` 显式标明。
+- `read_ndjson` 只接受每行一个对象；把整个 JSON 数组文件交给它只读出一条记录、字段也变形，数组格式的文件用 `read_json`。
+- 字段不一致的文件以推断出的列为准；需要固定结构时先看 `DESCRIBE` 的结果，再决定是否显式给列。
+
+### 保留 JSON 原文
+
+不想拆字段时用 `read_json_objects`：每行给一个 `json` 列和来源路径的 `filename` 列，把对象原样交给 `json_each` 或 `json_tree` 再展开：
+
+```sql
+SELECT json FROM read_json_objects('/tmp/hyleon-example/query-files/events.ndjson') ORDER BY json;
+```
+
+```text
+                 json
+---------------------------------------
+ {"id":1,"kind":"login","amount":10.5}
+ {"id":2,"kind":"logout","amount":3}
+(2 rows)
+```
+
+- `read_json_objects` 给 `json` 与 `filename` 两列，`filename` 是每行对象的来源路径，适合多文件读取时按来源分组。
+- 原始 JSON 再展开用[类型与 JSON](/sql-language/data-types/)或函数指南里的 `json_each`/`json_tree` 示例。
+
+## 6. 读取 Parquet
+
+Parquet 的列由文件模式决定，不靠推断。用 `read_parquet` 读单个文件或通配模式；`parquet_scan` 与它等价。按 `day=` 目录分区的文件在模式里带出分区列，`hive_partitioning = false` 时不带：
+
+```sql
+SELECT * FROM read_parquet('/tmp/hyleon-example/query-files/day=*/part-*.parquet') ORDER BY id;
+SELECT * FROM read_parquet('/tmp/hyleon-example/query-files/day=*/part-*.parquet', hive_partitioning=false) ORDER BY id;
+SELECT * FROM parquet_scan('/tmp/hyleon-example/query-files/day=*/part-*.parquet') ORDER BY id;
+```
+
+```text
+ id |  kind  |    day
+----+--------+------------
+  1 | login  | 2026-01-01
+  2 | logout | 2026-01-02
+(2 rows)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+ id |  kind  |    day
+----+--------+------------
+  1 | login  | 2026-01-01
+  2 | logout | 2026-01-02
+(2 rows)
+```
+
+- `day=` 目录名被读成名为 `day` 的分区列，类型按值推断；不需要分区列时显式关掉。
+- 写 Parquet 用 `COPY (...) TO '<path>' (FORMAT parquet)`，输出是 `Count` 表格；写出的文件随即能用 `read_parquet` 读回。这一段自带建表与写入，单独执行也能复现：
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 10.5), (2, 'logout', 3), (3, 'login', 7);
+COPY (SELECT id, kind FROM analytics.public.events WHERE id <= 2) TO '/tmp/hyleon-example/query-files/out.parquet' (FORMAT parquet);
+SELECT * FROM read_parquet('/tmp/hyleon-example/query-files/out.parquet') ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     2
+(1 row)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- 这里的 `out.parquet` 是示例写出的临时文件，清理时删掉即可；`COPY` 路径必须是服务端可写的绝对路径。
+- 读 Parquet 不做类型推断，列表类型、嵌套结构按文件里的模式返回；需要看模式时先读元数据。
+
+### 文件与列元数据
+
+不读数据、只看文件结构时用 Parquet 元数据表函数：`parquet_file_metadata` 给文件级信息，`parquet_metadata` 给行组与列级统计，`parquet_kv_metadata` 给键值元数据：
+
+```sql
+SELECT file_name, num_rows, num_row_groups, format_version, file_size_bytes FROM parquet_file_metadata('/tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet');
+SELECT path_in_schema, type, stats_min, stats_max FROM parquet_metadata('/tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet') ORDER BY path_in_schema;
+```
+
+```text
+                          file_name                           | num_rows | num_row_groups | format_version | file_size_bytes
+--------------------------------------------------------------+----------+----------------+----------------+-----------------
+ /tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet |        1 |              1 |              1 |             342
+(1 row)
+
+ path_in_schema |    type    | stats_min | stats_max
+----------------+------------+-----------+-----------
+ id             | INT64      | 1         | 1
+ kind           | BYTE_ARRAY | login     | login
+(2 rows)
+```
+
+```sql
+SELECT * FROM parquet_kv_metadata('/tmp/hyleon-example/query-files/day=2026-01-01/part-a.parquet');
+SELECT path_in_schema, compression FROM parquet_metadata('/tmp/hyleon-example/query-files/day=2026-01-02/part-b.parquet') ORDER BY path_in_schema;
+```
+
+```text
+ file_name | key | value
+-----------+-----+-------
+(0 rows)
+
+ path_in_schema | compression
+----------------+-------------
+ id             | SNAPPY
+ kind           | SNAPPY
+(2 rows)
+```
+
+- `file_size_bytes`、`file_name` 随文件与路径变化；示例值是刚写出的文件，不跨环境比较绝对值。
+- `stats_min`/`stats_max` 是行组内列的统计，压缩方式按列显示；`parquet_kv_metadata` 没有键值时返回 0 行。
+- 元数据表函数只读页脚，不把数据行读进内存，适合先核对文件是否有数据、列类型是否一致。
+
+## 7. 读取文本与字节
+
+`read_text` 按行读文本，返回 `filename`、`content`、`size`、`last_modified` 四列；`read_blob` 读原始字节，`content` 是 BLOB：
+
+```sql
+SELECT filename, content, size FROM read_text('/tmp/hyleon-example/query-files/events.csv');
+SELECT filename, size, octet_length(content) AS bytes FROM read_blob('/tmp/hyleon-example/query-files/events.csv');
+```
+
+```text
+                 filename                  |    content     | size
+-------------------------------------------+----------------+------
+ /tmp/hyleon-example/query-files/events.csv | id,kind,amount+|   49
+                                           | 1,login,10.5  +|
+                                           | 2,logout,3    +|
+                                           | 3,login,7     +|
+                                           |                |
+(1 row)
+
+                 filename                  | size | bytes
+-------------------------------------------+------+-------
+ /tmp/hyleon-example/query-files/events.csv |   49 |    49
+(1 row)
+```
+
+- `read_text` 把整个文件拼成一个 VARCHAR 值，行分隔符保留在内容里；只取 `filename`、`size` 或 `octet_length(content)` 这类小结果，不要直接打印大文件内容。
+- `size` 是文件字节数；`last_modified` 是文件修改时间，随文件变化。这里只选前两列，避免把环境相关的值写进输出。
+- 读二进制内容做函数输入时用 `read_blob` 的 `content`（BLOB），例如图像、视频与模型函数；路径与权限规则与读取 CSV 相同。
+
+## 8. 多文件读取
+
+多个文件可以写成路径数组，也可以写通配模式；结果按文件路径与读取顺序拼接。查 `filename` 列可知道每一行来自哪个文件：
+
+```sql
+SELECT filename, id, kind FROM read_csv(['/tmp/hyleon-example/query-files/events.csv', '/tmp/hyleon-example/query-files/events-extra.csv']) ORDER BY filename, id;
+```
+
+```text
+                    filename                     | id |  kind
+-------------------------------------------------+----+--------
+ /tmp/hyleon-example/query-files/events-extra.csv |  4 | login
+ /tmp/hyleon-example/query-files/events.csv       |  1 | login
+ /tmp/hyleon-example/query-files/events.csv       |  2 | logout
+ /tmp/hyleon-example/query-files/events.csv       |  3 | login
+(4 rows)
+```
+
+- `filename` 列不需要额外开选项，读取 CSV、JSON、Parquet 与文本函数时都可以选；想按来源过滤或分组时先读它。`read_json_objects` 默认就带 `filename`，读取函数在读多个文件时也把它作为附加列。
+- 路径数组里任一文件不存在时整条查询失败（`58030`），不会部分返回；通配模式没有匹配同样报错，见下一节。
+- 多个文件列名不一致时以第一个文件或推断结果为准；先把各文件 `DESCRIBE` 一遍再合起来读。
+
+## 9. 错误分支
+
+以下错误在 `\set VERBOSITY sqlstate` 下只显示 SQLSTATE；同一块的语句按执行顺序排列：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT id FROM read_csv('/tmp/hyleon-example/query-files/does-not-exist.csv');
+-- ERROR: 22P02
+SELECT id FROM read_csv('/tmp/hyleon-example/query-files');
+-- ERROR: 22P02
+SELECT id FROM read_parquet('/tmp/hyleon-example/query-files/events.csv');
+-- ERROR: 42804
+SELECT id FROM read_csv('/tmp/hyleon-example/query-files/events.csv', auto_detect=false);
+-- ERROR: 22P02
+SELECT id FROM read_json('/tmp/hyleon-example/query-files/events.csv');
+-- ERROR: 58030
+SELECT count(*) FROM read_csv('http://example.com/events.csv');
+```
+
+```text
+ERROR:  58030
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42804
+ERROR:  22P02
+ERROR:  58030
+```
+
+| 现象 | SQLSTATE | 触发条件与处理 |
+| --- | --- | --- |
+| 文件不存在 | `58030` | 路径写错、文件没建或通配模式没有匹配；核对服务端路径与 `glob` 结果。 |
+| 路径不是文件 | `22P02` | 把目录或无法按该格式解析的路径传给了 `read_csv`；传具体文件或通配模式。 |
+| 格式不匹配 | `22P02` | 用 `read_parquet` 读 CSV、用 `read_json` 读 CSV 等；按扩展名选对函数。 |
+| `auto_detect = false` 缺列定义 | `42804` | 关掉自动推断但没给 `columns`；显式写列定义，或保持默认推断。 |
+| 远程地址 | `58030` | 给了 `http://`、`s3://` 等地址但实例未配置对应访问；读写本机服务端路径，对象存储走[对象存储指南](/sql-language/guides/object-storage/)。 |
+| `42501` | `42501` | 路径越出部署允许的目录；用允许前缀内的路径，见第 11 节。 |
+
+- 错误按 SQLSTATE 分支，不匹配消息文本；`22P02` 既覆盖目录路径也覆盖格式不匹配，按上下文区分。
+- `read_text`、`read_blob` 与 `glob` 对不存在的路径不报错，返回 0 行；它们的调用方要自己检查结果行数。
+- 自动提交下读取失败只影响当前语句，连接可继续使用；显式事务里失败后事务进入失败状态，后续语句返回 `25P02`，必须先 `ROLLBACK`。
+
+## 10. 限制与类型
+
+- 文件读取是只读的：表函数不能作为 `UPDATE`、`DELETE` 的目标（返回 `42601`）；要改文件先 `COPY ... TO` 写新文件。
+- 路径按服务端文件系统解析，客户端本机文件用 `\copy` 或 `COPY ... FROM STDIN`，见[批量导入与 COPY](/clients/copy-bulk-load/)。
+- `read_csv`、`read_json` 的列类型来自推断或 `columns`；推断失败时加 `columns` 或 `all_varchar`，不要猜列类型。
+- 大文件先只选需要的列并加 `WHERE`/`LIMIT`；读取函数不保证行的顺序，固定输出顺序要写 `ORDER BY`。
+- `glob` 不展开花括号；多条模式用数组或 `UNION ALL`。
+- 读取结果与表一样可以参与连接、聚合与窗口；需要反复查询同一批文件时，建表或 `CREATE TABLE AS` 把它们物化，避免每次重新解析。
+- Parquet 元数据里的 `file_size_bytes`、`stats_min`、`stats_max` 与统计字段随文件与写入内容变化，只用于核对，不作为跨环境常量。
+
+## 11. 路径与权限
+
+- 文件路径由服务端解析，目录前缀与可写区域由部署配置决定；路径越出允许范围或没有读权限时报 `42501`。
+- 示例统一使用 `/tmp/hyleon-example/query-files/`；换成部署允许的目录时，保持绝对路径，不要写相对路径。
+- 写出的文件（`COPY ... TO`）属主是服务端进程，客户端机器上看不到；需要交给客户端时用 `COPY ... TO STDOUT` 或 `\copy`。
+- 权限按部署与操作系统控制，不提供逐文件授权；敏感文件不要放到允许目录下。
+- 示例结束后删除 `/tmp/hyleon-example/query-files/` 下自己创建的文件与目录；不要动他人或部署的文件。
+
+## 12. 常见错误写法
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42703
+SELECT id FROM read_csv('/tmp/hyleon-example/query-files/events.csv', header=false);
+-- ERROR: 42703
+SELECT id FROM read_csv('/tmp/hyleon-example/query-files/events.csv', delim=';');
+```
+
+```text
+ERROR:  42703
+ERROR:  42703
+```
+
+| 写法 | 实际行为 |
+| --- | --- |
+| `header = false` 后仍按表头列名选 `id` | 列名变成 `column0`、`column1`、`column2`，按 `id` 选列返回 `42703`。 |
+| `delim = ';'` 读逗号文件 | 整行读成一列，没有 `id` 列，返回 `42703`；先核对文件分隔符。 |
+| 表头两列、数据三行的文件直接读 | 按三列重新推断，列名变成 `column0`、`column1`、`column2`，表头被当成一行数据。 |
+| 用 `read_parquet` 读 CSV | 返回 `22P02`；按文件格式选函数。 |
+| 写相对路径读文件 | 路径按服务端当前目录解析，通常找不到文件，返回 `58030`；用绝对路径。 |
+| 把读取函数当表改 | `UPDATE`/`DELETE` 直接以读取函数为目标返回 `42601`；先把结果写回表再改。 |
+
+- `42703` 是列不存在；在读取函数里它通常说明推断出的列名与查询里的列名对不上，先 `DESCRIBE` 再改写。
+- 列名大小写按文件原样保留；带引号或特殊字符的列名用双引号引用。
+
+## 13. 清理
+
+删除示例建的临时文件与表，恢复干净环境：
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+```
+
+```bash
+rm -rf /tmp/hyleon-example/query-files
+```
+
+- 先删表再删文件；`DROP TABLE` 逻辑删除，`PURGE TABLE` 物理清掉数据集，两者都做才不留空间。
+- 目录里的 CSV、JSON、Parquet 是静态文件，删除目录即可；不再需要示例文件时整目录删掉。
+
+## 14. 检查清单
+
+- 文件在服务端存储路径下，路径是绝对路径且在部署允许的前缀内。
+- 先 `glob` 确认文件存在，再用 `DESCRIBE` 核对推断列名与列类型。
+- 分隔符、表头、`columns`、`nullstr` 写清楚；不要依赖推断处理边界数据。
+- 读大文件只选需要的列，加 `WHERE` 与 `LIMIT`，结果固定顺序写 `ORDER BY`。
+- 读 Parquet 先看 `parquet_file_metadata`/`parquet_metadata`；带 `day=` 目录时确认要不要分区列。
+- 错误只按 SQLSTATE 分支；`22P02` 与 `58030` 的触发条件按本页对照。
+- 清理自己创建的文件、目录与表，不删部署文件。
+
+## 15. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 能直接用 SQL 查客户端本机文件吗 | 不能；路径在服务端解析。本机文件用 `\copy` 或 `COPY ... FROM STDIN`。 |
+| 读 CSV 会推断类型吗 | 会；`read_csv` 与 `read_csv_auto` 都能推断，需要固定类型时用 `columns`。 |
+| `read_csv` 和 `read_csv_auto` 有什么区别 | 本版本两者都按自动推断工作；写 `columns` 或 `all_varchar` 可显式控制。 |
+| 读目录会怎样 | 传目录路径给 `read_csv` 返回 `22P02`；先用 `glob` 列出文件。 |
+| 文件不存在返回什么 | `read_csv` 与 `read_parquet` 返回 `58030`；`read_text`、`read_blob` 与 `glob` 返回 0 行。 |
+| 能写文件吗 | 用 `COPY (...) TO '<path>'`；读取函数只读。 |
+| 多个文件列名不同怎么办 | 以推断结果为准；先 `DESCRIBE` 每个文件，必要时改文件或显式写 `columns`。 |
+| 读出来的行顺序固定吗 | 不保证；需要顺序写 `ORDER BY`。 |
+
+## 16. 相关
+
+- [表函数](/sql-language/functions-and-operators/table-functions/)
+- [表函数基础](/sql-language/function-guides/table-functions/)
+- [导入与导出完整指南](/sql-language/guides/import-and-export/)
+- [COPY](/sql-language/other-statements/copy/)
+- [批量导入与 COPY](/clients/copy-bulk-load/)
+- [对象存储完整指南](/sql-language/guides/object-storage/)
+- [内置扩展与函数完整指南](/sql-language/guides/built-in-extensions-and-functions/)

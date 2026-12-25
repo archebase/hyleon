@@ -1,0 +1,989 @@
+---
+title: system catalog
+description: 通过 pg_catalog 与 information_schema 查看对象、状态、索引、空间与函数，以及 SHOW 语句与 system catalog 查询的关系。
+sidebar:
+  order: 7
+---
+
+`pg_catalog` 是查看对象与状态的唯一入口：客户端从这里读数据库、schema、表、列、索引与统计信息；`SHOW` 语句在计划阶段被改写为对元数据存储记录的 system catalog 查询，不维护第二套语义。
+
+## 可读的 system catalog
+
+| 词 | 指什么 | 不指什么 |
+| --- | --- | --- |
+| catalog | 数据库层的对象容器，与 schema、表构成三层 | 文件系统目录，以及保存对象记录的元数据存储 |
+| system catalog | `pg_catalog`、`information_schema` 的只读视图 | 某个具体的库或 schema |
+| 目录 | 文件系统路径、临时目录、函数库目录 | 系统表 |
+
+写文档时按这三行区分；查对象状态用 system catalog，切库用 `USE <catalog>`。
+
+| catalog | 内容 |
+| --- | --- |
+| `pg_class` | 表、索引等关系对象；扩展列给出状态与位置 |
+| `pg_database` | catalog 列表；扩展列给出存储类别、所有权与端点 |
+| `pg_namespace` | schema；扩展列给出位置与状态 |
+| `pg_attribute` | 列定义与类型 |
+| `pg_index`、`pg_indexes` | 索引行与索引定义文本 |
+| `pg_catalog.hyleon_index` | 索引的版本快照、段 metadata、覆盖与未覆盖 fragment |
+| `pg_catalog.hyleon_table` | 表的 fragment 清单快照 |
+| `pg_constraint` | 约束表形态；当前版本返回 0 行，约束声明从 `information_schema.table_constraints` 读 |
+| `pg_relations` | database、schema 与 table 三类对象的状态汇总 |
+| `information_schema` | 标准视图：表、列与约束，供按 SQL 标准写的工具读取 |
+| `pg_stats` | 保留为空视图；不收集列统计 |
+
+system catalog 只读；对象变更通过 SQL 语句完成。
+
+## 可读视图全表
+
+`pg_catalog` 下的可读对象全部是视图：`pg_catalog.pg_views` 在实例上列出 54 个 `pg_catalog` 视图，另有 `information_schema` 的 11 个标准视图与 `main` 的 14 个兼容视图。视图只读，查询它们不会改对象；`pg_tables` 只列表、不列视图与序列，`pg_views` 才列视图。`pg_class` 的 `relkind` 区分对象种类：`r` 表、`v` 视图、`i` 索引、`S` 序列。每个视图的列数、关键列与用途的完整清单见[系统视图索引](/appendixes/system-view-index/)；下面这张表只列常用入口。
+
+| 视图 | 关键列 | 用途 |
+| --- | --- | --- |
+| `pg_tables` | `schemaname`、`tablename`、`tableowner`、`hasindexes` | 按 schema 列表 |
+| `pg_views` | `schemaname`、`viewname`、`viewowner`、`definition` | 列视图与定义文本 |
+| `pg_sequences` | `schemaname`、`sequencename`、`start_value`、`min_value`、`max_value`、`increment_by`、`cycle`、`last_value` | 列序列与当前值 |
+| `pg_sequence` | `seqrelid`、`seqtypid`、`seqstart`、`seqincrement`、`seqmax`、`seqmin`、`seqcache`、`seqcycle` | 序列的内部行形态 |
+| `pg_class` | `relname`、`relkind`、`relnatts`、`reltuples`、`relhasindex` 与扩展列 | 表、视图、索引、序列的总表 |
+| `pg_attribute` | `attrelid`、`attnum`、`attname`、`atttypid`、`attnotnull`、`attisdropped` | 列定义与类型 |
+| `pg_proc` | `proname`、`prokind`、`proretset`、`pronargs`、`prosrc` | 函数清单；`prokind` 为 `a` 是聚合函数、`f` 是普通函数 |
+| `pg_type` | `typname`、`typtype`、`typcategory` | 类型清单 |
+| `pg_constraint` | `conname`、`contype`、`conrelid` | 约束表形态；当前版本返回 0 行 |
+| `pg_index`、`pg_indexes` | 索引扩展列与 `indexdef` | 索引行与可重建定义 |
+| `pg_database` | `datname`、`datcollate`、`datctype` 与扩展列 | catalog 列表与状态 |
+| `pg_namespace` | `nspname`、`nscatalog`、`state` | schema 与所属 catalog |
+| `pg_roles` | `rolname`、`rolsuper`、`rolcanlogin`、`rolconnlimit` | 角色与登录属性 |
+| `pg_settings` | `name`、`setting`、`vartype`、`boot_val`、`reset_val`、`source` | 全部设置与当前值 |
+| `pg_am` | `amname`、`amtype` | 访问方法登记（`t` 表、`i` 索引） |
+| `pg_extension` | `extname`、`extversion` | 已装载扩展与版本 |
+| `pg_tablespace` | `spcname`、`spcowner` | 表空间 |
+| `pg_prepared_statements` | `name`、`statement`、`parameter_types`、`from_sql` | 会话内预处理语句 |
+| `pg_relations` | `object_type`、`catalog_name`、`schema_name`、`object_name`、`state`、`location` | 生命周期状态汇总 |
+
+下面按对象、元数据与会话三类各给一组实测查询。先建一套最小的对象：一张表、一个视图、一个序列与一个索引。`CREATE DATABASE`、`CREATE TABLE`、`CREATE INDEX` 等语句块里多条语句按执行顺序输出：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP VIEW IF EXISTS public.events_v;
+DROP SEQUENCE IF EXISTS public.events_seq;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, ts TIMESTAMPTZ);
+INSERT INTO public.events VALUES (1, 'login', '2026-01-01 00:00:00+00'), (2, 'logout', '2026-01-02 00:00:00+00');
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+CREATE VIEW public.events_v AS SELECT id, label FROM public.events;
+CREATE SEQUENCE public.events_seq;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP VIEW
+DROP SEQUENCE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+CREATE VIEW
+CREATE SEQUENCE
+```
+
+### 对象清单
+
+`pg_tables`、`pg_views`、`pg_sequences` 分别列三类对象；`pg_class` 的 `relkind` 把四类对象放在同一张表里：
+
+```sql
+USE analytics;
+SELECT schemaname, tablename, tablespace, hasindexes, hasrules, hastriggers
+FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename;
+SELECT schemaname, viewname, definition
+FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT schemaname, sequencename, data_type, start_value, min_value, max_value, increment_by, cycle, last_value
+FROM pg_catalog.pg_sequences WHERE schemaname = 'public' ORDER BY sequencename;
+SELECT relname, relkind, relnatts, reltuples, relhasindex
+FROM pg_catalog.pg_class
+WHERE relname IN ('events', 'events_v', 'events_seq', 'events_idx')
+ORDER BY relname;
+```
+
+```text
+SET
+ schemaname | tablename | tablespace | hasindexes | hasrules | hastriggers
+------------+-----------+------------+------------+----------+-------------
+ public     | events    |            | f          | f        | f
+(1 row)
+
+ schemaname | viewname |                              definition
+------------+----------+-----------------------------------------------------------------------
+ public     | events_v | CREATE VIEW public.events_v AS SELECT id, "label" FROM public.events;
+(1 row)
+
+ schemaname | sequencename | data_type | start_value | min_value |      max_value      | increment_by | cycle | last_value
+------------+--------------+-----------+-------------+-----------+---------------------+--------------+-------+------------
+ public     | events_seq   |         0 |           1 |         1 | 9223372036854775807 |            1 | f     |
+(1 row)
+
+  relname   | relkind | relnatts | reltuples | relhasindex
+------------+---------+----------+-----------+-------------
+ events     | r       |        3 |           | t
+ events_idx | i       |        1 |           | f
+ events_seq | S       |        0 |         0 | f
+ events_v   | v       |        2 |         0 | f
+(4 rows)
+```
+
+- `pg_tables` 只返回表，视图 `events_v` 与序列 `events_seq` 只出现在 `pg_views` 与 `pg_sequences` 里；`pg_class.relkind` 用 `r`、`v`、`i`、`S` 区分四类。
+- `pg_tables.hasindexes` 对 `events` 显示 `f`：索引登记在 `pg_index` 与 `pg_class`，不在 `pg_tables` 里汇总。
+- `pg_views.definition` 保留对象名与列引号；`pg_sequences` 的 `last_value` 在未取号时为空，`data_type` 为 `0`。
+- `pg_class.reltuples` 在摘要失效后为空：`DELETE`、`OPTIMIZE` 这类写出新版本的语句让它失效，只追加数据的 `INSERT` 不会；执行 `ANALYZE TABLE` 重新写摘要后恢复。视图与序列行的 `reltuples` 为 `0`。
+- `pg_sequences` 与 `pg_sequence` 用不同列名描述同一对象：`sequencename` 对 `seqrelid`。按名字查用 `pg_sequences`，按对象 id 关联用 `pg_sequence`。
+
+### 元数据清单
+
+列、函数、类型与约束分别从 `pg_attribute`、`pg_proc`、`pg_type` 与 `information_schema.table_constraints` 读：
+
+```sql
+USE analytics;
+SELECT attnum, attname, format_type(atttypid, atttypmod) AS typ, attnotnull
+FROM pg_catalog.pg_attribute
+WHERE attrelid = 'public.events'::regclass AND attnum > 0 AND NOT attisdropped
+ORDER BY attnum;
+SELECT proname, proretset, pronargs
+FROM pg_catalog.pg_proc WHERE proname = 'lance_vector_search' ORDER BY proname;
+SELECT count(*) AS types FROM pg_catalog.pg_type;
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_name = 'events' ORDER BY constraint_name;
+```
+
+```text
+SET
+ attnum | attname |     typ     | attnotnull
+--------+---------+-------------+------------
+      1 | id      | int8        | f
+      2 | label   | varchar     | f
+      3 | ts      | timestamptz | f
+(3 rows)
+
+       proname       | proretset | pronargs
+---------------------+-----------+----------
+ lance_vector_search | t         |       10
+ lance_vector_search | t         |       10
+(2 rows)
+
+ types
+-------
+    41
+(1 row)
+
+ constraint_name | constraint_type
+-----------------+-----------------
+(0 rows)
+```
+
+- `pg_attribute` 里 `attnum` 从 1 开始，已删除的列带 `attisdropped`，查询时排除；`format_type` 把类型 id 映射成显示名，`FLOAT[4]` 显示为 `float4[]`。
+- `pg_proc` 的自有表函数（`lance_vector_search`）有两行、`pronargs` 为 10：按不同参数组合签名的重载各占一行；`prokind` 为 `a` 的是聚合函数。
+- 无约束声明的表在 `information_schema.table_constraints` 里没有行；声明了主键或非空后，`constraint_type` 出现 `PRIMARY KEY` 与 `CHECK`（非空按 `CHECK` 行出现）。本版本 `pg_catalog.pg_constraint` 不返回约束行，读约束用 `information_schema.table_constraints`，测试方式见[约束完整指南](/sql-language/guides/constraints/)。
+- 视图按作用域分两类：`pg_class`、`pg_attribute`、`pg_namespace`、`pg_index`、`pg_indexes`、`pg_tables` 与 `information_schema.columns` 只返回当前 catalog（`current_database()`）的对象；`pg_views`、`pg_sequences`、`pg_proc`、`pg_type`、`pg_relations`、`pg_database` 与 `information_schema` 的其他标准视图跨 catalog，结果带 `table_catalog`（或 `catalog_name`）列，按它过滤即可限定到某个 catalog。详见“视图作用域”。
+
+### 身份与运行期设置
+
+`pg_database`、`pg_namespace`、`pg_roles`、`pg_am`、`pg_extension` 与 `pg_settings` 给出部署与实例状态：
+
+```sql
+USE analytics;
+SELECT datname, datcollate, datctype, state FROM pg_catalog.pg_database ORDER BY datname;
+SELECT nspname, nscatalog, state FROM pg_catalog.pg_namespace ORDER BY nscatalog, nspname;
+SELECT rolsuper, rolinherit, rolcanlogin, rolconnlimit FROM pg_catalog.pg_roles;
+SELECT amname, amtype FROM pg_catalog.pg_am ORDER BY amname;
+SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname;
+SELECT name, setting, vartype, boot_val, reset_val, source
+FROM pg_catalog.pg_settings WHERE name = 'lance_batch_readahead';
+```
+
+```text
+SET
+  datname  | datcollate | datctype | state
+-----------+------------+----------+-------
+ hyleon     | C          | C        | live
+ hyleon_ro  | C          | C        | live
+ analytics | C          | C        | live
+ system    | C          | C        | live
+(4 rows)
+
+ nspname | nscatalog | state
+---------+-----------+-------
+ public  | analytics | live
+(1 row)
+
+ rolsuper | rolinherit | rolcanlogin | rolconnlimit
+----------+------------+-------------+--------------
+ f        | t          | t           |           -1
+(1 row)
+
+ amname | amtype
+--------+--------
+ art    | i
+ lance  | t
+(2 rows)
+
+    extname     |    extversion
+----------------+-------------------
+ core_functions | v0.1.0-8593407a3b
+ httpfs         | 77392a7207
+ icu            | v0.1.0-8593407a3b
+ json           | v0.1.0-8593407a3b
+ parquet        | v0.1.0-8593407a3b
+ physical_ai    | 8593407a3b
+(6 rows)
+
+         name          | setting | vartype | boot_val | reset_val | source
+-----------------------+---------+---------+----------+-----------+---------
+ lance_batch_readahead | 8       | BIGINT  | 8        | 8         | default
+(1 row)
+```
+
+- `pg_database` 的 `datcollate`、`datctype` 在实测实例上都是 `C`；`state` 与 `pg_relations` 的元数据存储行一致，但 `pg_database` 只列 `state = 'live'` 的库，`DROP` 后的库只在 `pg_relations` 的 `database` 行里看到。
+- `pg_namespace` 按当前 catalog（`current_database()`）过滤，`nscatalog` 标出每个 schema 属于哪个 catalog；这里在 `analytics` 下只返回 `public` 一行。`pg_catalog`、`information_schema` 与 `main` 属于 `system`，切到 `hyleon` 后只返回 `hyleon` 的 `public`；需要跨 catalog 的 schema 清单时查 `information_schema.schemata` 或 `pg_relations` 的 schema 行。
+- `pg_roles` 只列部署配置的账号；`rolconnlimit` 为 `-1` 表示不单独限制，连接上限仍由部署配置决定。
+- `pg_am` 的 `amtype` 区分表访问方法（`t`）与索引访问方法（`i`）；`pg_extension` 的 `extversion` 记录扩展版本，随构建变化，正文不逐字比对。
+- `pg_settings` 的 `source` 在当前实现里始终是 `default`，会话 `SET` 也不改它；`boot_val` 与 `reset_val` 是配置默认值与复位后的值，二者相等说明没有部署级覆盖。
+
+### 视图清单核对
+
+用 `pg_views` 数一遍可读视图与它们在 schema 间的分布；这张表可以在任何实例上重跑：
+
+```sql
+SELECT schemaname, count(*) AS views
+FROM pg_catalog.pg_views GROUP BY schemaname ORDER BY schemaname;
+SELECT count(*) AS pg_catalog_views FROM pg_catalog.pg_views WHERE schemaname = 'pg_catalog';
+```
+
+```text
+     schemaname     | views
+--------------------+-------
+ information_schema |    11
+ main               |    14
+ pg_catalog         |    54
+ public             |     1
+(4 rows)
+
+ pg_catalog_views
+------------------
+               54
+(1 row)
+```
+
+- `pg_catalog` 的 54 个视图是全部可读 system catalog；`information_schema` 的 11 个是标准视图；`main` 的 14 个是兼容视图（含 `sqlite_master` 等）；`public` 下的视图是本库的用户视图。
+- 视图数随版本变化；升级后重跑这一句核对，不要按数字写断言。
+- `pg_tables` 在 `pg_catalog` 下没有行：`pg_catalog` 里的对象都是视图，没有表。`pg_class` 与 `pg_namespace` 现在只反映当前 catalog，`system` 库里的系统视图不再出现在它们里面；列系统视图用 `pg_views` 或 `SHOW TABLES FROM system.pg_catalog`，列当前库对象再用 `pg_class` 的 `relkind`。
+
+### 视图作用域
+
+视图按作用域分两类：一类只看当前 catalog（`current_database()`），另一类跨 catalog 列出整个实例的对象。切换 catalog（`USE`）后两类都要重新查询。
+
+| 视图 | 作用域 | 说明 |
+| --- | --- | --- |
+| `pg_class`、`pg_attribute`、`pg_namespace` | 当前 catalog | 只列当前 catalog 的表、视图、索引、序列、列与 schema |
+| `pg_index`、`pg_indexes`、`pg_tables` | 当前 catalog | 只列当前 catalog 的索引与表 |
+| `information_schema.columns` | 当前 catalog | 只列当前 catalog 的列 |
+| `pg_views`、`pg_sequences`、`pg_sequence`、`pg_proc`、`pg_type` | 跨 catalog | 列出实例内全部视图、序列、函数与类型 |
+| `information_schema.tables`、`views`、`schemata`、`table_constraints` | 跨 catalog | 结果带 `table_catalog`（或 `catalog_name`）列 |
+| `pg_relations`、`pg_database` | 跨 catalog | 对象状态与 catalog 列表；`pg_relations` 含 `dropped` 对象，`pg_database` 只列 `live` 的库 |
+
+先在 `analytics` 下建三列表 `public.events` 与索引 `events_idx`，再对比同一组查询在 `analytics` 与 `hyleon` 里的行数：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+SELECT (SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public') AS tables_in_current,
+       (SELECT count(*) FROM pg_catalog.pg_indexes WHERE schemaname = 'public') AS indexes_in_current,
+       (SELECT count(*) FROM information_schema.columns WHERE table_name = 'events') AS columns_in_current,
+       (SELECT count(*) FROM pg_catalog.pg_views WHERE schemaname = 'public') AS views_across_catalogs;
+USE hyleon;
+SELECT (SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public') AS tables_in_current,
+       (SELECT count(*) FROM pg_catalog.pg_indexes WHERE schemaname = 'public') AS indexes_in_current,
+       (SELECT count(*) FROM information_schema.columns WHERE table_name = 'events') AS columns_in_current,
+       (SELECT count(*) FROM pg_catalog.pg_views WHERE schemaname = 'public') AS views_across_catalogs;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":2,"dataset_version_after":3,"segments_before":0,"segments_after":1,"rows_indexed":0,"size_bytes":713,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ tables_in_current | indexes_in_current | columns_in_current | views_across_catalogs
+-------------------+--------------------+--------------------+-----------------------
+                 1 |                  1 |                  3 |                     1
+(1 row)
+
+SET
+ tables_in_current | indexes_in_current | columns_in_current | views_across_catalogs
+-------------------+--------------------+--------------------+-----------------------
+                 0 |                  0 |                  0 |                     1
+(1 row)
+```
+
+- 当前 catalog 的视图在 `analytics` 里各返回 1、1、3 行；切到 `hyleon` 后都变成 0：`pg_tables`、`pg_indexes` 与 `information_schema.columns` 只反映当前 catalog。
+- `pg_views` 跨 catalog，在 `hyleon` 里仍能看到 `analytics` 的 `public` 视图；需要限定 catalog 时按 `schemaname` 加对象名，或改用 `pg_relations`。
+- `pg_class`、`pg_namespace` 同样只反映当前 catalog；`system` 库里的系统视图不在其中，查它们用 `pg_views` 或 `SHOW TABLES FROM system.pg_catalog`。
+
+## 对象视图
+
+| catalog | 扩展列 |
+| --- | --- |
+| `pg_class` | `state`、`location`、`dataset_version`、`reltuples`、`fragments`、`disk_bytes`、`purge_started_at`、`fragments_json` |
+| `pg_database` | `location`、`storage`、`ownership`、`endpoint`、`state` |
+| `pg_namespace` | `location`、`state` |
+
+- `state` 取值是 `live`、`dropped` 或 `purged`；`pg_class` 只列当前 catalog 的对象且 `state` 始终是 `live`，`DROP` 后的表只在 `pg_relations` 里以 `dropped` 出现；`location` 是对象位置，相对路径按数据库的存储根解析。
+- `reltuples` 来自最近一次 `ANALYZE TABLE` 的摘要；`fragments` 与 `disk_bytes` 由空间函数在查询时计算；`dataset_version` 只在 table 行上有值，database 与 schema 行为空。
+- `fragments_json` 是 JSON 数组，可为 NULL；非表行或索引为 NULL，数据集读取或 manifest 重建失败时查询报错。查询时比较缓存版本与当前 manifest 版本，一致返回缓存，不一致读取 manifest 重建；写入、删除或维护产生新版本后，下一次读取按新版本重建缓存。数组元素字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `fragment_id` | fragment 编号 |
+| `num_rows` | fragment 行数；未知为 null |
+| `disk_bytes` | manifest 记录的 base 与 overlay 数据文件磁盘字节，不是解码内存；未知为 null |
+
+- `fragments_json` 只缓存 base manifest 中的 fragment，不包含未 flush 的 MemWAL 段；其他服务器写入共享 WAL 的 MemWAL 段同样不会出现在这里。MemWAL 段需要 flush 或执行 `OPTIMIZE` 进入 manifest 后，下一次读取 `fragments_json` 才会包含它。
+- 所有访问同一数据集的服务器共享该数据集对象存储上的 MemWAL WAL。`durable_write` 默认开启，写入落盘到共享 WAL 后另一台服务器即可读到已落盘的记录；每台服务器自己的内存段在 flush 前只对本机可见，其他服务器看不到。
+
+| 状态 | system catalog | `SHOW` | 按名解析 |
+| --- | --- | --- | --- |
+| `live` | 可见 | 可见 | 可见 |
+| `dropped` | 只在 `pg_relations` 里可见，`pg_class` 不列 | 默认不显示，`INCLUDE DROPPED` 显示 | `42P01` |
+| `purged` | 不可见 | 不可见 | `42P01` |
+
+排查“对象被删了还能不能恢复”时查 `pg_relations` 的 `state`：`pg_class` 只列当前 catalog 的 `live` 对象，不显示 `dropped` 行。
+
+| `pg_relations` 列 | 含义 |
+| --- | --- |
+| `object_type` | `database`、`schema` 或 `table` |
+| `catalog_name`、`schema_name`、`object_name` | 对象限定名；database 行的 schema 为空 |
+| `object_id` | 对象 id |
+| `state` | 生命周期状态 |
+| `location` | 对象位置 |
+| `dataset_version` | 表的数据版本；其它类型为空 |
+
+默认只列出 `live` 对象；加 `INCLUDE DROPPED` 后同时列出已删除对象。
+
+## 类型映射
+
+- `pg_index` 与 `pg_indexes` 列出已注册索引：名字、类型、列、行数、大小与参数；索引登记在 catalog 下的表上，属于派生对象；`pg_indexes.indexdef` 给出可重建的索引定义文本。
+- `pg_catalog.hyleon_index` 与 `pg_catalog.hyleon_table` 是只读视图，暴露索引覆盖与当前表 fragment 清单；查询方式见下文“索引与 fragment 视图”。
+
+| SHOW 语句 | 等价内容 |
+| --- | --- |
+| `SHOW DATABASES`、`SHOW CATALOGS` | 列出 catalog |
+| `SHOW SCHEMAS FROM <catalog>` | 列出 schema |
+| `SHOW TABLES FROM <catalog>.<schema>` | 列出表 |
+| `SHOW INDEXES FROM <table>` | 列出表上的索引 |
+| `SHOW CREATE TABLE <name>` | 返回 `table_name` 与 `create_sql` |
+
+- 目标用 `FROM` 给，不接受 `ON`；`INCLUDE DROPPED` 只影响列表类语句；`SHOW CREATE TABLE` 的 `create_sql` 是确定性文本：先 `CREATE TABLE`，再按索引名排序列出索引。
+- 类型显示只有一处定义：`FLOAT[4]` 在 `pg_attribute` 与 `information_schema.columns` 显示为 `float4[]`，`format_type` 使用同一映射；`JSON` 显示为 `jsonb`，`BLOB` 显示为 `bytea`。
+
+## 索引与 fragment 视图
+
+`pg_catalog.hyleon_index` 与 `pg_catalog.hyleon_table` 是只读视图，读取随当前数据集版本同步的元数据快照，用于查询覆盖情况与未覆盖 fragment；不新增表函数。
+
+| 视图 | 列 | 内容 |
+| --- | --- | --- |
+| `hyleon_index` | `catalog_name`、`schema_name`、`table_name`、`table_id`、`index_id`、`index_name`、`index_type`、`columns`、`params`、`rows_indexed`、`size_bytes`、`details`、`definition`、`dataset_version`、`metadata`、`covered_fragments`、`uncovered_fragments` | 每个 live 索引一行；后两者是 `BIGINT[]`。 |
+| `hyleon_table` | 表标识、`location`、`dataset_version`、`fragments` | 每个表一行；`fragments` 是当前 fragment 快照。 |
+
+- `metadata` 是索引段 metadata 的 JSON 文本，包含 `segments` 数组；每个段有 `uuid`、`fields`、`covering_fields`、`fragment_ids`、`index_details`、`index_version`、`files`、`dataset_version`、`clustering_id` 与 `metadata`。
+- `covered_fragments` 是各段覆盖 fragment 的并集；`uncovered_fragments` 是 `hyleon_table` 的 fragment 清单与覆盖集合的差集。
+- `fragments` 的元素包含 `fragment_id`、`num_rows` 与 `bytes`；未知行数为空值。fragment id 以无符号 32 位整数参与索引覆盖位图。
+- `dataset_version` 标明快照对应的数据集版本；任何修改数据集的提交（`CREATE INDEX` 全部模式、`DROP INDEX`、`INSERT`、`UPDATE`、`DELETE`、`MERGE`、`OPTIMIZE`、`VACUUM` 与 schema 变更）在提交后刷新 `hyleon_table` 与每个 live 索引的 metadata、覆盖与未覆盖列表。同步失败时语句返回可重试错误，下一次操作重新同步；`dataset_version` 让调用方判断快照版本。
+- `rows_indexed` 与 `size_bytes` 从同步后的段覆盖与文件列表计算：部分覆盖时 `rows_indexed` 只计被覆盖 fragment 的活跃行数，`size_bytes` 来自当前段文件列表。
+- 视图只反映 manifest 快照；MemWAL 中尚未 flush 的写入不进入 `fragments`、`covered_fragments`、`uncovered_fragments` 或 `rows_indexed`。查询路径会把索引结果与 MemWAL 已提交行合并，并对 partial 索引未覆盖的 fragment 做补充扫描。
+- 压实后旧 fragment 可能被重写：`defer_index_remap = true` 时按片段复用映射保留旧段覆盖，`defer_index_remap = false` 时被重写 fragment 失去覆盖并回退扫描；同步后的视图始终给出当前版本的覆盖与未覆盖列表。
+
+查询示例：
+
+```sql
+SELECT index_name, dataset_version, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events'
+ORDER BY index_name;
+
+SELECT unnest(uncovered_fragments) AS fragment_id
+FROM pg_catalog.hyleon_index
+WHERE schema_name = 'public' AND table_name = 'events'
+  AND index_name = 'events_idx'
+ORDER BY fragment_id;
+
+SELECT unnest(fragments) AS fragment_id
+FROM pg_catalog.hyleon_table
+WHERE schema_name = 'public' AND table_name = 'events'
+ORDER BY fragment_id;
+```
+
+### `pg_index` 列与实测
+
+`pg_catalog.pg_index` 每个 live 索引一行，共 24 列：19 列沿用 PostgreSQL 的形状，5 列是索引扩展列。视图只返回当前 catalog（`current_database()`）的索引，切换 catalog 后要重新查询；列数按当前版本固定，升级时可能增加，用 `DESCRIBE pg_catalog.pg_index` 核对。
+
+列名、类型与顺序用 `DESCRIBE pg_catalog.pg_index` 核对，返回 24 行：
+
+```sql
+DESCRIBE pg_catalog.pg_index;
+```
+
+```text
+     column_name     | column_type | null | key | default | extra
+---------------------+-------------+------+-----+---------+-------
+ indexrelid          | BIGINT      | YES  |     |         |
+ indrelid            | BIGINT      | YES  |     |         |
+ indisunique         | BOOLEAN     | YES  |     |         |
+ indisprimary        | BOOLEAN     | YES  |     |         |
+ indkey              | INTEGER     | YES  |     |         |
+ indisclustered      | BOOLEAN     | YES  |     |         |
+ indisvalid          | BOOLEAN     | YES  |     |         |
+ indisreplident      | BOOLEAN     | YES  |     |         |
+ indisready          | BOOLEAN     | YES  |     |         |
+ indislive           | BOOLEAN     | YES  |     |         |
+ indisexclusion      | BOOLEAN     | YES  |     |         |
+ indimmediate        | BOOLEAN     | YES  |     |         |
+ indcheckxmin        | BOOLEAN     | YES  |     |         |
+ indnullsnotdistinct | BOOLEAN     | YES  |     |         |
+ indnatts            | SMALLINT    | YES  |     |         |
+ indnkeyatts         | SMALLINT    | YES  |     |         |
+ indexprs            | VARCHAR     | YES  |     |         |
+ indpred             | VARCHAR     | YES  |     |         |
+ indoption           | VARCHAR     | YES  |     |         |
+ index_type          | VARCHAR     | YES  |     |         |
+ columns             | VARCHAR     | YES  |     |         |
+ rows_indexed        | BIGINT      | YES  |     |         |
+ size_bytes          | BIGINT      | YES  |     |         |
+ details             | VARCHAR     | YES  |     |         |
+(24 rows)
+```
+
+PostgreSQL 形状的列：
+
+| 列 | 类型 | 实测取值与含义 |
+| --- | --- | --- |
+| `indexrelid` | BIGINT | 索引对象 oid，等于 `pg_class` 中 `relkind = 'i'` 行的 `oid`。 |
+| `indrelid` | BIGINT | 表对象 oid，等于 `pg_class` 中表的 `oid`。 |
+| `indisunique` | BOOLEAN | 恒为 `f`：索引都是单列非唯一索引。 |
+| `indisprimary` | BOOLEAN | 恒为 `f`：没有主键索引。 |
+| `indkey` | INTEGER | 被索引列在表中的序号（从 1 起）；单列索引只有一个序号。 |
+| `indisclustered` | BOOLEAN | 恒为 `f`。 |
+| `indisvalid` | BOOLEAN | 恒为 `t`。 |
+| `indisreplident` | BOOLEAN | 恒为 `f`。 |
+| `indisready` | BOOLEAN | 恒为 `t`。 |
+| `indislive` | BOOLEAN | 恒为 `t`。 |
+| `indisexclusion` | BOOLEAN | 恒为 `f`。 |
+| `indimmediate` | BOOLEAN | 恒为 `t`。 |
+| `indcheckxmin` | BOOLEAN | 恒为 `f`。 |
+| `indnullsnotdistinct` | BOOLEAN | 恒为 `f`。 |
+| `indnatts` | SMALLINT | 恒为 `1`：一个索引只建一列。 |
+| `indnkeyatts` | SMALLINT | 恒为 `1`。 |
+| `indexprs` | VARCHAR | 恒为 NULL。 |
+| `indpred` | VARCHAR | 恒为 NULL。 |
+| `indoption` | VARCHAR | 恒为 NULL。 |
+
+索引扩展列：
+
+| 列 | 类型 | 含义 |
+| --- | --- | --- |
+| `index_type` | VARCHAR | 索引类型，例如 `BTREE`、`IVF_PQ`。 |
+| `columns` | VARCHAR | 被索引的列名。 |
+| `rows_indexed` | BIGINT | 已进入索引的覆盖行数；部分覆盖时只计被覆盖 fragment 的活跃行数，按当前数据集版本同步。 |
+| `size_bytes` | BIGINT | 当前索引段文件列表的字节数，随实例与数据变化。 |
+| `details` | VARCHAR | 索引参数 JSON 文本；没有参数时是 `{}`。 |
+
+`indkey` 取的是列在表定义里的序位：三列表 `(id, label, kind)` 上对 `kind` 建索引，`indkey` 是 3。查询索引名字与表名时把 `indexrelid`、`indrelid` 关联到 `pg_class`：`relkind = 'i'` 的行是索引对象，`relkind = 'r'` 的行是表对象。`pg_index` 没有 `index_name`、`table_name` 列，名字要在 `pg_class` 或 `pg_indexes` 里取。
+
+`pg_index` 只反映当前数据集版本同步后的快照：`DROP INDEX` 删掉索引行，`DROP TABLE` 让行消失，`RESTORE TABLE` 后恢复；MemWAL 中尚未 flush 的写入不进入 `rows_indexed`，执行 `OPTIMIZE` 或刷新覆盖后重新对齐。
+
+和另外三个入口的字段对照：
+
+| 入口 | 每个索引一行 | 名字列 | 扩展列 | 备注 |
+| --- | --- | --- | --- | --- |
+| `pg_index` | 是 | 无（关联 `pg_class`） | `index_type`、`columns`、`rows_indexed`、`size_bytes`、`details` | PostgreSQL 形状的列都在这里 |
+| `pg_indexes` | 是 | `indexname`、`tablename`、`schemaname` | 无 | `indexdef` 是可重建定义文本 |
+| `SHOW INDEXES FROM <表>` | 是 | `index_name` | `index_type`、`columns`、`rows_indexed`、`size_bytes`、`details` | 只列目标表的索引，固定 6 列 |
+| `hyleon_index` | 是 | `index_name`、`table_name`、`catalog_name`、`schema_name` | 上面五列加 `params`、`definition`、`dataset_version`、`metadata`、`covered_fragments`、`uncovered_fragments` | 覆盖与未覆盖 fragment 的完整视图 |
+
+准备一张三列表、写入三行并建两个 BTREE 索引，先看两份索引快照。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；`indexrelid`、`indrelid`、`size_bytes` 随实例与版本变化，`rows_indexed` 与 `columns` 才是约定的口径：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha', 'a'), (2, 'beta', 'b'), (3, 'gamma', 'a');
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+CREATE INDEX events_kind_idx ON public.events USING BTREE (kind);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_kind_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+建好后 `pg_index` 每个索引一行，`columns` 是列名，`indkey` 是列序位；`pg_index` 本身不带索引名，查索引名用 `pg_class` 关联：
+
+```sql
+USE analytics;
+SELECT columns, index_type, indkey, indnatts, indnkeyatts, rows_indexed, size_bytes, details
+FROM pg_catalog.pg_index
+ORDER BY columns;
+```
+
+```text
+SET
+ columns | index_type | indkey | indnatts | indnkeyatts | rows_indexed | size_bytes | details
+---------+------------+--------+----------+-------------+--------------+------------+---------
+ id      | BTREE      |      1 |        1 |           1 |            3 |       1335 | {}
+ kind    | BTREE      |      3 |        1 |           1 |            3 |       1462 | {}
+(2 rows)
+```
+
+```sql
+SELECT c.relname AS index_name, t.relname AS table_name, i.indkey, i.indnatts
+FROM pg_catalog.pg_index AS i
+JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid
+JOIN pg_catalog.pg_class AS t ON t.oid = i.indrelid
+WHERE t.relname = 'events'
+ORDER BY c.relname;
+```
+
+```text
+   index_name    | table_name | indkey | indnatts
+-----------------+------------+--------+----------
+ events_idx      | events     |      1 |        1
+ events_kind_idx | events     |      3 |        1
+(2 rows)
+```
+
+`DROP INDEX` 删掉索引行，`DROP TABLE` 让该表的索引行一起消失，`RESTORE TABLE` 取回表后索引行也回来；`pg_index` 只列当前 catalog 的对象：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX events_kind_idx;
+SELECT columns FROM pg_catalog.pg_index ORDER BY columns;
+DROP TABLE public.events;
+SELECT count(*) AS after_drop_table FROM pg_catalog.pg_index;
+RESTORE TABLE public.events;
+SELECT columns FROM pg_catalog.pg_index ORDER BY columns;
+USE hyleon;
+SELECT count(*) AS rows_in_hyleon FROM pg_catalog.pg_index;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ columns
+---------
+ id
+(1 row)
+
+DROP TABLE
+ after_drop_table
+------------------
+                0
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ columns
+---------
+ id
+(1 row)
+
+SET
+ rows_in_hyleon
+---------------
+             0
+(1 row)
+```
+
+部分覆盖时 `rows_indexed` 与 `size_bytes` 按当前版本同步：写入一行后 `pg_index` 仍是旧值，对已有索引执行追加模式的 `CREATE INDEX` 后变成新覆盖：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (4, 'delta', 'b');
+SELECT columns, rows_indexed, size_bytes FROM pg_catalog.pg_index ORDER BY columns;
+CREATE INDEX events_idx WITH (mode = 'append');
+SELECT columns, rows_indexed, size_bytes FROM pg_catalog.pg_index ORDER BY columns;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ columns | rows_indexed | size_bytes
+---------+--------------+------------
+ id      |            3 |       1335
+(1 row)
+
+  Mode  |                  Target                   |                                                                                                                                                    MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_idx","created":false,"dataset_version_before":7,"dataset_version_after":8,"segments_before":1,"segments_after":2,"rows_indexed":4,"size_bytes":2392,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ columns | rows_indexed | size_bytes
+---------+--------------+------------
+ id      |            4 |       2392
+(1 row)
+```
+
+视图只接受固定的 24 列，写错列名返回 `42703`；按不存在的 `index_type` 过滤是 0 行而不是错误：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42703
+SELECT nope FROM pg_catalog.pg_index;
+SELECT indexrelid FROM pg_catalog.pg_index WHERE index_type = 'NOPE';
+```
+
+```text
+ERROR:  42703
+ indexrelid
+------------
+(0 rows)
+```
+
+## 函数清单
+
+空间按数据集当前版本计算，不落库：
+
+| 函数 | 返回 |
+| --- | --- |
+| `pg_relation_size(name)` | 当前版本引用的文件字节 |
+| `pg_total_relation_size(name)` | 数据集前缀下全部文件字节 |
+| `pg_reclaimable_bytes(name)` | 下一次 `VACUUM` 会移除的字节；`VACUUM` 后为 0 |
+| `pg_database_size(name)` | 库内全部表的空间之和 |
+
+- 表名传限定名文本最稳妥，如 `pg_relation_size('analytics.public.events')`；当前 catalog 下的 `'schema.table'::regclass` 也可用。
+- 实测三部分名字加 `::regclass`（如 `'analytics.public.events'::regclass`）解析为空，查询返回空值；不要这样写。
+- 函数同步执行；语句被取消时返回 `57014`。
+
+已声明的用户函数用 `hyleon_functions()` 查看，返回名字、状态、库与声明时间；函数参考与函数索引给出内置函数。fragment 缓存的运行期指标通过 `pg_catalog.hyleon_fragment_cache_metrics()` 查询，字段与日志级别见[监控](/administration/monitoring/)。
+
+## 示例：查看对象状态
+
+建表、写入并查 `pg_relations`；输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, event_date DATE);
+INSERT INTO public.events VALUES (1, 'login', DATE '2026-01-01'), (2, 'logout', DATE '2026-01-02');
+SELECT object_type, schema_name, object_name, state, location
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ object_type | schema_name | object_name | state |                 location
+-------------+-------------+-------------+-------+-------------------------------------------
+ table       | public      | events      | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+## 空间实测
+
+执行 `ANALYZE TABLE public.events;` 后，`pg_class` 的扩展列给出摘要与空间；`reltuples` 来自统计摘要，`fragments` 与 `disk_bytes` 在查询时计算：
+
+```sql
+USE analytics;
+SELECT state, reltuples, fragments, disk_bytes
+FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+ state | reltuples | fragments | disk_bytes
+-------+-----------+-----------+------------
+ live  |         2 |         1 |        931
+(1 row)
+```
+
+- `ANALYZE TABLE` 自身返回分析摘要行（含 catalog、行数、片段、`disk_bytes` 与快照标识）；这里只查 `pg_class` 的扩展列。
+- `DELETE` 或 `OPTIMIZE` 写出新版本后 `reltuples` 会变空，直到再次统计；只追加的 `INSERT` 不会让它变空。
+
+## 常用查询实测
+
+建索引后在同一会话里依次查询 `SHOW INDEXES`、`pg_indexes`、`information_schema.columns`、`pg_database` 与空间函数：
+
+```sql
+USE analytics;
+CREATE INDEX events_kind_idx ON public.events USING BTREE (kind);
+SHOW INDEXES FROM analytics.public.events;
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events';
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'events' ORDER BY ordinal_position;
+SELECT datname, state, location, ownership FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT pg_relation_size('analytics.public.events') AS bytes, pg_database_size('analytics') AS db_bytes;
+```
+
+```text
+SET
+ Mode  |                       Target                        |                                                                                                                                               MetricsJSON
+-------+-----------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"index_name":"events_kind_idx","mode":"create","created":true,"dataset_version_before":0,"dataset_version_after":1,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1904}
+(1 row)
+
+   index_name    | index_type | columns | rows_indexed | size_bytes | details
+-----------------+------------+---------+--------------+------------+---------
+ events_kind_idx | BTREE      | kind    |            2 |       1904 | {}
+(1 row)
+
+    indexname    |                                indexdef
+-----------------+------------------------------------------------------------------------
+ events_kind_idx | CREATE INDEX "events_kind_idx" ON "public"."events" USING BTREE (kind)
+(1 row)
+
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ kind        | character varying
+ event_date  | date
+(3 rows)
+
+  datname  | state |           location           | ownership
+-----------+-------+------------------------------+-----------
+ analytics | live  | /tmp/hyleon-example/analytics | managed
+(1 row)
+
+ bytes | db_bytes
+-------+----------
+   931 |     4774
+(1 row)
+```
+
+| 需求 | 查询 |
+| --- | --- |
+| 列出 catalog | `SELECT datname, location FROM pg_catalog.pg_database ORDER BY datname;` |
+| 列出对象与状态 | `SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_name;` |
+| 查看列与类型 | `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'events' ORDER BY ordinal_position;` |
+| 查索引 | `SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events';` |
+| 查索引覆盖与未覆盖 fragment | `SELECT index_name, dataset_version, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;` |
+| 查表的 fragment 快照 | `SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE schema_name = 'public' AND table_name = 'events';` |
+| 查空间 | `SELECT pg_relation_size('analytics.public.events');` |
+
+- 查对象是否存在与状态用 `pg_relations`，查空间用空间函数，查索引用 `pg_indexes`。
+- 加 `INCLUDE DROPPED` 的快捷语句能看到已删除对象，查 `pg_relations` 时同样需要自己按 `state` 过滤。
+- 查询结果按 psql 默认格式展示；大 catalog 上先加过滤条件。
+- `SHOW INDEXES` 的 `details` 列给出索引参数 JSON；`rows_indexed` 与 `size_bytes` 来自当前版本同步的元数据快照，部分覆盖时 `rows_indexed` 只计被覆盖 fragment 的活跃行数，`size_bytes` 随索引构建与段文件列表变化。
+
+## 状态可见性实测
+
+依次查看 catalog、schema、表与建表文本，再建一张演示表、删除并用 `SHOW TABLES ... INCLUDE DROPPED` 与 `pg_relations` 对照，最后恢复并清理（输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉）：
+
+```sql
+SHOW DATABASES;
+USE analytics;
+SHOW SCHEMAS FROM analytics;
+SHOW TABLES FROM analytics.public;
+SHOW CREATE TABLE analytics.public.events;
+CREATE OR REPLACE TABLE public.drop_demo (id BIGINT);
+DROP TABLE public.drop_demo;
+SHOW TABLES FROM analytics.public;
+SHOW TABLES FROM analytics.public INCLUDE DROPPED;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'drop_demo';
+RESTORE TABLE public.drop_demo;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'drop_demo';
+DROP TABLE public.drop_demo;
+PURGE TABLE public.drop_demo;
+```
+
+```text
+   name    | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+
+SET
+  name  | state |              location
+--------+-------+-------------------------------------
+ public | live  | /tmp/hyleon-example/analytics/public
+(1 row)
+
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+ table_name |                                          create_sql
+------------+----------------------------------------------------------------------------------------------
+ events     | CREATE TABLE "analytics"."public"."events" ("id" BIGINT, "kind" VARCHAR, "event_date" DATE);+
+            | CREATE INDEX "events_kind_idx" ON "analytics"."public"."events" USING BTREE (kind);
+(1 row)
+
+CREATE TABLE
+DROP TABLE
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+
+   name    |  state  |                   location
+-----------+---------+----------------------------------------------
+ drop_demo | dropped | /tmp/hyleon-example/analytics/drop_demo.lance
+ events    | live    | /tmp/hyleon-example/analytics/events.lance
+(2 rows)
+
+ object_name |  state
+-------------+---------
+ drop_demo   | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ object_name | state
+-------------+-------
+ drop_demo   | live
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+| 观察 | 结果 |
+| --- | --- |
+| `SHOW DATABASES` | 返回 name、state、location 三列；`system` 的 location 为空 |
+| `SHOW SCHEMAS FROM analytics` | schema 的 location 在数据库位置下按 `/public` 解析 |
+| `SHOW TABLES FROM analytics.public` | 默认只列 `live` 表，删除后的 `drop_demo` 不出现 |
+| `SHOW TABLES ... INCLUDE DROPPED` | 额外列出 `drop_demo`，state 为 `dropped` |
+| `SHOW CREATE TABLE` | `create_sql` 先建表、再按名字列索引，换行以 `+` 续行显示 |
+| `RESTORE TABLE` | 返回 `ok`（`(0 rows)`）；`pg_relations` 的 state 变回 `live` |
+| `PURGE TABLE` | 同样返回 `ok`；之后 `pg_relations` 不再有该行 |
+
+`SHOW` 与 `pg_relations` 看到的状态一致：列表类 `SHOW` 默认过滤 `live`，加上 `INCLUDE DROPPED` 或直接查 `pg_relations` 才能看到已删除对象；状态变更只能通过 `DROP`、`RESTORE`、`PURGE` 这类语句完成。
+
+## 查询速查
+
+`SHOW` 语句是 system catalog 查询的语法糖：行为与直接查询 `pg_catalog` 一致，过滤、排序与投影可用 SQL 直接写；需要查看 dropped 对象时优先直接查 `pg_relations`，不要依赖列表语句的默认可见性。
+
+| 需求 | 查询方式 |
+| --- | --- |
+| 列已挂载 catalog | `SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;` 或 `SHOW DATABASES;` |
+| 列 schema | `SELECT nspname, state FROM pg_catalog.pg_namespace ORDER BY nspname;` 或 `SHOW SCHEMAS FROM analytics;` |
+| 列对象与状态 | `SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;` |
+| 列列定义 | `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'events' ORDER BY ordinal_position;` |
+| 列索引定义 | `SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events' ORDER BY indexname;` |
+| 查看索引覆盖与未覆盖 fragment | `SELECT index_name, dataset_version, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;` |
+| 查看表 fragment 快照 | `SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE table_name = 'events';` |
+| 查看已声明函数 | `SELECT name, state FROM hyleon_functions() ORDER BY name;` |
+| 查看表统计摘要 | `SELECT relname, reltuples, fragments, disk_bytes FROM pg_catalog.pg_class WHERE relname = 'events';` |
+| 查看 fragment 明细 | `SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';` |
+| 查看空间与可回收量 | `SELECT pg_relation_size('analytics.public.events'), pg_total_relation_size('analytics.public.events'), pg_reclaimable_bytes('analytics.public.events');` |
+
+限制：
+
+- `pg_stats` 保留为空视图；`ANALYZE TABLE` 只更新摘要与空间信息，不收集列统计。
+- 对象变更必须通过 SQL 语句；system catalog 只读，不能直接插入、更新或删除。
+- 索引是 catalog 下的派生对象，不支持路径目标；`CREATE INDEX` 的模式见 [CREATE INDEX](/sql-language/ddl/create-index/)。
+- `DELETE` 或 `OPTIMIZE` 写出新版本后 `reltuples` 可能变空，直到再次执行 `ANALYZE TABLE`。
+- 输出示例与冻结字符串按当前版本实测；升级后重跑查询核对列名与量级，不跨环境比较绝对值。
+- 关闭连接或切换 catalog 后，按名解析使用当前会话的 catalog 与 `search_path`；跨 catalog 查询写全限定名。
+
+## 相关
+
+- [元数据存储与 catalog](/internals/metadata/)
+- [数据存储](/internals/data-plane/)
+- [维护](/administration/maintenance/)
+- [SHOW 语句](/sql-language/other-statements/show-indexes/)
+- [错误码](/appendixes/errors/)
+- [配置索引](/appendixes/config-index/)
+- [系统信息函数完整指南](/sql-language/guides/system-information-functions/)
+- [catalog、schema 与对象视图实测](/sql-language/guides/catalog-and-schema-views/)

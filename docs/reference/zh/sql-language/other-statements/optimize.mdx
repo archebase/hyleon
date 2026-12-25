@@ -1,0 +1,635 @@
+---
+title: OPTIMIZE
+description: 压实数据集（可按 fragment 选择），并在同一流程中内联维护已有索引。
+sidebar:
+  order: 10
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`OPTIMIZE` 触发一次数据整理：把小的数据片段合并成较大的文件、物化删除并重写数据文件，并在默认配置下对已有索引做内联维护。`FRAGMENTS` 子句只让选中的 fragment 参与片段压实。语句成功返回 `Operation`、`Target`、`MetricsJSON` 三列结果，并在数据集上产生一个新版本；它不会回收磁盘。独立的 `OPTIMIZE INDEX` 语句已删除，索引维护改用 [CREATE INDEX](/sql-language/ddl/create-index/) 的各 `mode`。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+<Diagram
+src="/diagrams/optimize.svg"
+darkSrc="/diagrams/optimize-dark.svg"
+alt="OPTIMIZE syntax diagram"
+/>
+
+## 语法
+
+```text
+optimize = "OPTIMIZE" , [ "TABLE" ] , [ target , [ fragments_clause ] , [ with_assignments ] ] ;
+fragments_clause = "FRAGMENTS" , ( "[" , [ integer , { "," , integer } ] , "]"
+                                 | "WHERE" , expression ) ;
+```
+
+- `OPTIMIZE`：压实当前默认库中全部 `live` 表。
+- `OPTIMIZE [TABLE] <target>`：压实一个表或一个数据集路径；`TABLE` 可省略，目标可为表名或单引号数据集路径。
+- `<target>` 后可写 `FRAGMENTS` 子句：`FRAGMENTS [12, 15, 27]` 按编号列表选择 fragment，`FRAGMENTS WHERE disk_bytes < 67108864` 按条件选择 fragment；列表可为空 `FRAGMENTS []`。
+- `FRAGMENTS WHERE <expression>` 后是完整标量 SQL 表达式，可用返回 BOOLEAN 的条件；暴露 `fragment_id`、`num_rows`、`disk_bytes` 三个 BIGINT 列，支持任意标量表达式（`NOT`、`IN`、`BETWEEN`、`IS NULL`、算术、`CASE`、`CAST`、函数等）与 `AND`、`OR`、括号；列可用目标表名限定（如 `events.fragment_id`）。
+- 以上形式加 `WITH (key = value, ...)`：只能跟在有目标的形态后；与 `FRAGMENTS` 同写时，`WITH` 写在 `FRAGMENTS` 子句之后。
+- `FRAGMENTS` 只能用于带目标的 `OPTIMIZE`，不能用于裸 `OPTIMIZE` 或 `VACUUM`。
+- 语句已不接受 `INDEX` 分支；旧写法 `OPTIMIZE INDEX ...` 按语法错误（`42601`）处理。
+
+## 参数
+
+| 参数 | 取值 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `<target>` | 1-3 段表名，或单引号数据集路径 | 表名按 `search_path` 补全 catalog 与 schema；路径直接指向数据集。 | 目标缺失或不合法时返回 `42601`。 |
+| `TABLE` | 关键字 | 可以省略；显式写时后面必须跟目标。 | `OPTIMIZE TABLE` 后没有目标返回 `42601`。 |
+| `WITH (...)` | `key = value` 列表 | 选项值转成 JSON，再由服务端校验；不同目标支持不同键集合。 | 无目标时写 `WITH` 返回 `42601`；未知键返回 `58030`。 |
+| `fragment_compaction` | 布尔，默认 `true` | 是否执行片段压实阶段。写 `false` 时跳过片段压实，`MetricsJSON` 里该阶段为 `null`，其余阶段照常执行。 | 非布尔值返回 `58030`。 |
+| `mem_wal_compaction` | 布尔，默认 `true` | 是否执行 MemWAL 压实阶段。写 `false` 时跳过该阶段。 | 非布尔值返回 `58030`。 |
+| `max_mem_wal_generations`、`max_mem_wal_rows`、`max_mem_wal_bytes` | 非负整数 | 限制单次 MemWAL 压实纳入的代数、行数与字节数。 | 负数返回 `58030`。 |
+| `index_maintenance` | 布尔，默认 `true` | 是否在同一流程内联维护已有索引，默认 `true`。 | 非布尔值报错。 |
+| `index_mode` | `append`、`merge`、`retrain` | 内联索引维护方式，默认 `append`。 | 其它值返回 `58030`。 |
+| `num_indices_to_merge` | 正整数 | 只用于 `index_mode = 'merge'`，表示合并的索引段数。 | 与其它模式一起使用返回 `58030`。 |
+| `FRAGMENTS [id, ...]` | 整数字面量的逗号分隔列表，可为空 | 只把列出的 fragment 编号作为片段压实的输入；空列表不选中任何 fragment。 | 列表项不是整数字面量或缺少 `]` 返回 `42601`；编号不存在返回 `58030`。 |
+| `FRAGMENTS WHERE <expression>` | 返回 BOOLEAN 的标量 SQL 表达式 | 支持任意标量表达式（`NOT`、`IN`、`BETWEEN`、`IS NULL`、算术、`CASE`、`CAST`、函数等）与 `AND`、`OR`、括号；NULL 条件不匹配，可用 `IS NULL` 显式选择；列可用目标表名限定（如 `events.fragment_id`）。 | 语法错误返回 `42601`；子查询返回 `0A000`；表达式不是 BOOLEAN 或聚合、窗口等按 WHERE 规则拒绝。 |
+| `fragment_id`、`num_rows`、`disk_bytes` | BIGINT 列 | `WHERE` 表达式可用的 fragment 明细列：`fragment_id` 为编号，`num_rows` 为行数，`disk_bytes` 为 manifest 记录的 base 与 overlay 数据文件磁盘字节（不是解码内存）；`num_rows` 或 `disk_bytes` 未知时为 SQL NULL。 | 引用未知列或未知表别名返回 `42703`。 |
+
+压实目标的可用键：`target_rows_per_fragment`、`max_rows_per_group`、`max_bytes_per_file`、`materialize_deletions`、`materialize_deletions_threshold`、`num_threads`、`batch_size`、`defer_index_remap`、`max_source_fragments`、`max_source_rows`、`max_source_bytes`、`max_overlays_per_fragment`。不写时使用默认值。`max_source_fragments`、`max_source_rows`、`max_source_bytes` 分别限制单次压实纳入的源 fragment 数、存活行数与源文件字节数；不写或写 0 表示不设上限，Hyleon 不设固定的 fragment 上限。`max_overlays_per_fragment` 限制 fragment 的 overlay 文件数，不写时使用默认值 10。压缩与 MemWAL 相关选项同样通过 `WITH` 传入；内联索引维护只接受上表三个键，完整索引选项见 [CREATE INDEX](/sql-language/ddl/create-index/)。
+
+## 描述
+
+- `OPTIMIZE` 做数据压实：合并小片段、物化删除、重写文件，产生新的数据集版本；不回收旧文件。
+- 默认在同一流程中内联维护已有索引：`index_mode` 为 `append`、`merge` 或 `retrain`；写 `index_maintenance = false` 可跳过索引阶段。只维护数据不触碰索引时用 `index_maintenance = false`。
+- 需要按 fragment 精确控制或执行向量段整理时，用 `CREATE INDEX ... WITH (mode = ...)`；旧 `OPTIMIZE INDEX` 语句及其独立入口已删除。
+- `FRAGMENTS` 只替换片段压实的输入：`FRAGMENTS [id, ...]` 按编号选取，`FRAGMENTS WHERE` 按当前版本的 fragment 明细计算标量 SQL 表达式筛选；其余 `OPTIMIZE` 选项与阶段沿用现有行为，仍走现有 `OPTIMIZE` 执行路径并返回三列结果。被重写的 fragment 由新编号的输出 fragment 替换；未选中的 fragment 保持编号、文件与元数据不变。
+- `FRAGMENTS WHERE` 的 `disk_bytes` 是 manifest 记录的 base 与 overlay 数据文件磁盘字节，不是解码内存；`num_rows` 或 `disk_bytes` 未知时为 SQL NULL，NULL 条件不匹配，可用 `IS NULL` 显式选择。
+- `WHERE` 表达式按 WHERE 规则绑定与求值；可用目标表名限定列（如 `events.fragment_id`），未知列返回 `42703`；子查询不支持，返回 `0A000`；聚合、窗口等按 WHERE 规则拒绝。
+- 压实与内联索引维护都返回 `Operation`、`Target`、`MetricsJSON` 三列。`MetricsJSON` 按阶段分组：`fragment_compaction` 下有 `fragments_removed`、`fragments_added`、`files_removed`、`files_added`；有可压实的缓冲写入（MemWAL）时还有 `mem_wal_compaction`，记 `bytes_written`、`num_attempts`、`num_files_written`、`num_inserted_rows`、`num_updated_rows`、`num_deleted_rows`、`num_skipped_duplicates`；显式写 `fragment_compaction = false` 时 `fragment_compaction` 为 `null`，没有可压实的缓冲时结果里没有 `mem_wal_compaction` 字段。内联索引阶段的结果体现在数据集版本与索引覆盖里，不单列输出；指标随数据与实例变化，按当前输出核对。
+- 裸 `OPTIMIZE` 逐个处理当前默认库全部 `live` 表。
+- 必须在自动提交下执行；显式事务内返回 `0A000`；只读副本返回 `25006`。
+- 没有后台自动维护：不执行这条语句就不会合并片段，旧文件要另跑 [VACUUM](/sql-language/other-statements/vacuum/)。
+
+## 常见场景
+
+### 1. 准备演示表
+
+本节建出后续示例共用的 `analytics.public.events`：写入三行再删掉一行，留下待物化的删除标记。其他场景各自重建这张表，方便单独执行：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.events VALUES (3, 'c');
+DELETE FROM public.events WHERE id = 2;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+- `CREATE DATABASE ... LOCATION` 返回 `ok` 结果集；`USE`、`DROP TABLE`、`CREATE TABLE` 返回命令标签；`INSERT` 返回 `Count` 结果集与 `INSERT 0 N` 标签；`DELETE` 返回 `DELETE N` 标签。
+- 删除后旧片段与删除标记留在数据集里，这正是本页 `OPTIMIZE` 要处理的对象；需要幂等重跑时保留 `IF NOT EXISTS` 与 `PURGE`。
+
+### 2. 压实表
+
+先重建带删除标记的表，再指定表名压实；输出是压实的三列结果：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.events VALUES (3, 'c');
+DELETE FROM public.events WHERE id = 2;
+OPTIMIZE TABLE analytics.public.events;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+```
+
+- 压实目标指向数据集的存储位置；`MetricsJSON` 的 `fragment_compaction` 记录 `fragments_removed`、`fragments_added`、`files_removed`、`files_added` 等计数。
+- 计数随数据与实例变化；`fragments_removed` 为 0 表示这次没有片段被合并。
+- 压实产生新版本，旧文件要等 [VACUUM](/sql-language/other-statements/vacuum/) 才回收。
+
+### 3. 数值选项与内联索引维护
+
+裸 `OPTIMIZE` 处理当前默认库全部 `live` 表；带目标时可以写 `WITH` 选项。`num_threads` 与 `batch_size` 控制资源占用；`index_mode = 'merge'` 时 `num_indices_to_merge` 生效；`index_maintenance = false` 跳过内联索引维护：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.events VALUES (3, 'c');
+DELETE FROM public.events WHERE id = 2;
+OPTIMIZE;
+OPTIMIZE TABLE analytics.public.events WITH (num_threads = 2, batch_size = 256);
+OPTIMIZE TABLE analytics.public.events WITH (index_mode = 'merge', num_indices_to_merge = 2);
+OPTIMIZE TABLE analytics.public.events WITH (index_maintenance = false);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+```
+
+- 裸 `OPTIMIZE` 这一步完成了合并，后三条 `WITH` 选项语句的 `fragments_removed` 与 `files_removed` 都是 0；选项本身是否生效看有没有报错和返回的三列结构。
+- `index_mode = 'merge'` 时 `num_indices_to_merge` 才生效；与其它模式同用返回 `58030`。
+- 需要显式维护单个索引时使用 `CREATE INDEX <index> WITH (mode = 'merge', num_indices_to_merge = 2);` 等语句，见 [CREATE INDEX](/sql-language/ddl/create-index/)。
+
+### 4. 跳过片段压实
+
+`fragment_compaction = false` 跳过片段压实阶段，只保留其他阶段；`MetricsJSON` 里该阶段为 `null`。用它把"只 flush / 只维护索引"与"压实片段"拆开：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.lit_events;
+PURGE TABLE IF EXISTS public.lit_events;
+CREATE TABLE public.lit_events (id BIGINT, label VARCHAR);
+INSERT INTO public.lit_events VALUES (1, 'a');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (2, 'b');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (3, 'c');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'lit_events';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+                                                                  fragments_json
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ [{"fragment_id":0,"num_rows":1,"disk_bytes":416},{"fragment_id":1,"num_rows":1,"disk_bytes":416},{"fragment_id":2,"num_rows":1,"disk_bytes":416}]
+(1 row)
+```
+
+- 三次写入各留下一个 1 行 fragment（编号 0、1、2），`fragments_json` 逐个列出；`disk_bytes` 是片段数据文件字节，随数据与实例变化。
+- 每一步的 `MetricsJSON` 只有 `{"fragment_compaction":null}`：片段压实被跳过，MemWAL 阶段已没有待 flush 的行；`index_maintenance = false` 则跳过索引维护。
+- 之后再写新行也会先落到待 flush 的数据里；只有带压实阶段的 `OPTIMIZE` 才会把多个片段合成一个。
+
+### 5. 按编号列表选择 fragment
+
+先建一张有三个 fragment 的表，再用 `FRAGMENTS [0, 1]` 只让编号 0 和 1 参与片段压实：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.lit_events;
+PURGE TABLE IF EXISTS public.lit_events;
+CREATE TABLE public.lit_events (id BIGINT, label VARCHAR);
+INSERT INTO public.lit_events VALUES (1, 'a');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (2, 'b');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (3, 'c');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+OPTIMIZE TABLE public.lit_events FRAGMENTS [0, 1] WITH (mem_wal_compaction = false, index_maintenance = false);
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'lit_events';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":{"fragments_removed":2,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+                                          fragments_json
+---------------------------------------------------------------------------------------------------
+ [{"fragment_id":2,"num_rows":1,"disk_bytes":416},{"fragment_id":3,"num_rows":2,"disk_bytes":638}]
+(1 row)
+```
+
+- 三次写入各留下一个 1 行 fragment（编号 0、1、2）；`FRAGMENTS [0, 1]` 只把 0 与 1 合成一个新 fragment（编号 3，2 行），未选中的 fragment 2 保持编号、文件与元数据不变。
+- `fragments_removed` 与 `files_removed` 只统计被重写的片段；`fragments_added` 是新输出片段数。
+- 编号必须存在于当前版本的清单里；不存在的编号返回 `58030`。
+
+### 6. 空选择与 WHERE 条件
+
+`FRAGMENTS []` 是合法写法，不选中任何 fragment，返回零计数且片段清单不变；`FRAGMENTS WHERE` 用当前版本的 fragment 明细回填 `fragment_id`、`num_rows`、`disk_bytes` 三列，条件为 NULL 的行不匹配：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.lit_events;
+PURGE TABLE IF EXISTS public.lit_events;
+CREATE TABLE public.lit_events (id BIGINT, label VARCHAR);
+INSERT INTO public.lit_events VALUES (1, 'a');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (2, 'b');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+INSERT INTO public.lit_events VALUES (3, 'c');
+OPTIMIZE TABLE public.lit_events WITH (fragment_compaction = false, index_maintenance = false);
+OPTIMIZE TABLE public.lit_events FRAGMENTS [] WITH (mem_wal_compaction = false, index_maintenance = false);
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'lit_events';
+OPTIMIZE TABLE public.lit_events FRAGMENTS WHERE disk_bytes >= 0 WITH (mem_wal_compaction = false, index_maintenance = false);
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'lit_events';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                    Target                     |         MetricsJSON
+-----------+-----------------------------------------------+------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":null}
+(1 row)
+
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+                                                                  fragments_json
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ [{"fragment_id":0,"num_rows":1,"disk_bytes":416},{"fragment_id":1,"num_rows":1,"disk_bytes":416},{"fragment_id":2,"num_rows":1,"disk_bytes":416}]
+(1 row)
+
+ Operation |                    Target                     |                                              MetricsJSON
+-----------+-----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/lit_events.lance | {"fragment_compaction":{"fragments_removed":3,"fragments_added":1,"files_removed":3,"files_added":1}}
+(1 row)
+
+                  fragments_json
+---------------------------------------------------
+ [{"fragment_id":3,"num_rows":3,"disk_bytes":638}]
+(1 row)
+```
+
+- `FRAGMENTS []` 与 `WHERE` 没有匹配到任何 fragment 一样，返回全 0 的 `fragment_compaction` 计数，片段清单不变。
+- `WHERE disk_bytes >= 0` 匹配全部三个 fragment，把它们合成一个 3 行的新片段（编号 3）；`disk_bytes` 是 manifest 记录的字节数，不是解码内存。
+- `WHERE` 表达式支持 `NOT`、`IN`、`BETWEEN`、`IS NULL`、算术、`CASE`、`CAST` 与函数，也支持表名限定列；子查询返回 `0A000`，未知列返回 `42703`。
+
+### 7. 组合表达式
+
+下面这条示例覆盖函数、`NOT`、`IN`、`BETWEEN` 与表名限定列的组合写法；语句仍返回 `Operation`、`Target`、`MetricsJSON` 三列：
+
+```sql
+USE analytics;
+OPTIMIZE TABLE analytics.public.events
+  FRAGMENTS WHERE events.fragment_id IN (0, 1)
+    AND NOT (abs(num_rows) < 0)
+    AND fragment_id BETWEEN 0 AND 1
+    AND disk_bytes IS NOT NULL;
+```
+
+### 8. 错误场景（实测）
+
+裸 `OPTIMIZE` 后不能写 `WITH`；缺目标返回 `42601`；旧 `OPTIMIZE INDEX` 写法返回 `42601`；`FRAGMENTS` 列表项或 `WHERE` 语法错误返回 `42601`；未知列返回 `42703`；子查询返回 `0A000`；未知选项或非法选项值返回 `58030`；显式事务内返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+OPTIMIZE INDEX events_idx ON analytics.public.events;
+-- ERROR: 42601
+OPTIMIZE WITH (num_threads = 2);
+-- ERROR: 42601
+OPTIMIZE TABLE;
+-- ERROR: 42601
+OPTIMIZE INDEX;
+-- ERROR: 42601
+OPTIMIZE TABLE analytics.public.events FRAGMENTS [1.5];
+-- ERROR: 42601
+OPTIMIZE TABLE analytics.public.events FRAGMENTS WHERE;
+-- ERROR: 42703
+OPTIMIZE TABLE analytics.public.events FRAGMENTS WHERE unknown_field = 1;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events FRAGMENTS WHERE fragment_id IN (SELECT 1);
+-- ERROR: 42601
+OPTIMIZE FRAGMENTS [12];
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (bogus_key = 1);
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (fragment_compaction = 'no');
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (index_mode = 'bogus');
+-- ERROR: 58030
+OPTIMIZE TABLE analytics.public.events WITH (num_indices_to_merge = 2);
+BEGIN;
+-- ERROR: 0A000
+OPTIMIZE TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42703
+ERROR:  0A000
+ERROR:  42601
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+- `fragment_compaction = 'no'` 与 `index_mode = 'bogus'` 这类非法值、`num_indices_to_merge` 未配 `index_mode = 'merge'` 都返回 `58030`。
+- 编号不存在的 `FRAGMENTS [999999]` 也返回 `58030`；先查 `fragments_json` 核对编号。
+
+### 9. MemWAL 压实阶段（主键表，实测）
+
+带主键的表把插入先写进缓冲（MemWAL），`OPTIMIZE` 默认先做一次 MemWAL 压实，再压实片段，`MetricsJSON` 里按阶段分两段列出。下面的主键表演示多次插入后一次 `OPTIMIZE` 的两段指标，以及跳过 MemWAL 阶段时的输出；建主键表会打印一条 `NOTICE:  01000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_mw;
+PURGE TABLE IF EXISTS public.events_mw;
+CREATE TABLE public.events_mw (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO public.events_mw VALUES (1, 'a'), (2, 'b');
+INSERT INTO public.events_mw VALUES (2, 'b2'), (3, 'c');
+SELECT id, label FROM public.events_mw ORDER BY id;
+OPTIMIZE TABLE public.events_mw WITH (index_maintenance = false);
+OPTIMIZE TABLE public.events_mw WITH (mem_wal_compaction = false, index_maintenance = false);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | a
+  2 | b2
+  3 | c
+(3 rows)
+
+ Operation |                    Target                    |                                                                                                                                     MetricsJSON
+-----------+----------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events_mw.lance | {"mem_wal_compaction":{"bytes_written":1240,"num_attempts":2,"num_deleted_rows":0,"num_files_written":2,"num_inserted_rows":3,"num_skipped_duplicates":0,"num_updated_rows":0},"fragment_compaction":{"fragments_removed":2,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+ Operation |                    Target                    |                                              MetricsJSON
+-----------+----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events_mw.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+```
+
+- 第一次 `OPTIMIZE` 的 `MetricsJSON` 有两个阶段：`mem_wal_compaction` 记 `bytes_written`、`num_attempts`、`num_files_written`、`num_inserted_rows`、`num_updated_rows`、`num_deleted_rows`、`num_skipped_duplicates`；`fragment_compaction` 记片段与文件计数。
+- 第二次 `OPTIMIZE` 写了 `mem_wal_compaction = false`：没有可压实的缓冲，`MetricsJSON` 里只有 `fragment_compaction`，没有 `mem_wal_compaction` 字段。
+- `bytes_written` 与 `num_attempts` 随插入次数与数据变化；字段是否存在由本次是否执行了该阶段决定。
+- `mem_wal_compaction` 段只在本次有可压实的缓冲写入时出现；没有可压实的缓冲（例如第二次已经跳过，或无主键表写入后直接执行 `OPTIMIZE`）时 `MetricsJSON` 只含 `fragment_compaction`。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 42601 | `OPTIMIZE TABLE` 无目标，或裸 `OPTIMIZE` 后写 `WITH`，或使用已删除的 `OPTIMIZE INDEX` 语法。 | 补目标；先给目标再写选项；索引维护改用 [CREATE INDEX](/sql-language/ddl/create-index/) 的模式。 |
+| 42601 | `FRAGMENTS` 用于裸 `OPTIMIZE` 或缺少目标。 | 先写目标表或数据集路径，再写 `FRAGMENTS` 子句。 |
+| 42601 | `FRAGMENTS` 列表项不是整数字面量，或 `WHERE` 后的表达式有语法错误。 | 列表项写整数；`WHERE` 后写完整的标量 SQL 表达式。 |
+| 42703 | `WHERE` 引用了未知列或未知表别名。 | 只使用 `fragment_id`、`num_rows`、`disk_bytes`，或用目标表名限定（如 `events.fragment_id`）。 |
+| 0A000 | `WHERE` 使用子查询。 | 子查询不支持；改用常量列表或标量表达式。 |
+| 表达式不是 BOOLEAN 或被拒绝 | `WHERE` 按 WHERE 规则要求 BOOLEAN 标量表达式，不允许聚合、窗口等。 | 只写返回 BOOLEAN 的标量条件。 |
+| 58030 | 键名未知、`index_mode` 非法、`fragment_compaction` 非布尔，或 `num_indices_to_merge` 与其它模式同用。 | 只使用本页列出的键与值。 |
+| 58030 | `FRAGMENTS` 列表里的 fragment 编号不存在。 | 先查 `pg_class.fragments_json` 核对编号。 |
+| 0A000 | 在显式事务里执行。 | 提交事务后单独执行。 |
+| 25006 | catalog 只读或只读副本。 | 换可写 catalog。 |
+| 指标与上次不同 | 指标取决于当前数据与实例。 | 按当前输出核对，不跨环境比较绝对值。 |
+| 片段压实没有改动 | `FRAGMENTS []` 或 `WHERE` 没有匹配到 fragment。 | 先查 `pg_class.fragments_json` 核对 fragment 编号与统计，再调整列表或条件。 |
+| `fragment_compaction` 为 `null` | 本次 `OPTIMIZE` 显式跳过了片段压实。 | 去掉 `fragment_compaction = false` 后重跑。 |
+
+## 相关
+
+- [VACUUM](/sql-language/other-statements/vacuum/)
+- [ANALYZE TABLE](/sql-language/other-statements/analyze-table/)
+- [CREATE INDEX](/sql-language/ddl/create-index/)
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [system catalog](/internals/system-catalogs/)

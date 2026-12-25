@@ -1,0 +1,1039 @@
+---
+title: 会话上下文与会话身份实测
+description: "一条连接上的会话身份、编号与搜索路径：current_user 与 current_role、current_connection_id/current_query_id/current_transaction_id、current_schema 与 search_path、临时 schema、current_setting 与 pg_settings、pg_roles 与活动视图，全部实测 psql 输出与错误分支。"
+sidebar:
+  order: 62
+---
+
+## 本页范围
+
+本页讲一条连接上能读到的会话上下文：我是谁（`current_user`、`session_user`、`current_role`）、连接、语句与事务各自的编号、当前 catalog 与默认 schema、`search_path` 如何跟着 `USE` 与 `SET` 变、临时对象放在哪、怎么从 `current_setting` 与 `pg_settings` 读当前设置，以及哪些会话信息在本版本不存在。设置的作用域与回滚见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)，系统信息函数的签名与稳定性见[系统信息函数完整指南](/sql-language/guides/system-information-functions/)，schema 与 `search_path` 的解析规则见[Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)。
+
+示例在本机隔离实例上执行，挂载可写的 `hyleon` 与只读的 `hyleon_ro` 两个 catalog，默认 catalog 是 `hyleon`。全页所有块共用一条 `psql` 会话，按书写顺序执行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，错误段先 `\set VERBOSITY sqlstate`，只保留 `ERROR:  <SQLSTATE>`。`current_connection_id()`、`current_query_id()`、`current_transaction_id()`、`txid_current()` 与 `current_query()` 里的编号随会话、执行历史与实例变化，正文里的数字只说明它们相等或递增的关系；`SHOW SCHEMAS` 里的路径按示例路径记录，换实例后路径会变。
+
+## 1. 准备示例库
+
+后面的块都从 `analytics` 库的 `public.events` 出发：两列两行，表名与列名在示例里固定。准备块先清掉同名旧对象再建，可以反复执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR);
+INSERT INTO public.events VALUES (1, 'login'), (2, 'logout');
+SELECT id, kind FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- `CREATE DATABASE`、`DROP DATABASE`、`PURGE DATABASE` 与 `PURGE TABLE` 返回 `ok` 结果集；`USE`、`DROP TABLE`、`CREATE TABLE` 返回命令标签；`INSERT ... VALUES` 返回 `Count` 结果表再跟 `INSERT 0 2`。
+- 最后一条 `SELECT` 按 `id` 排序返回两行，`(2 rows)` 是输出结尾。
+- 准备块与后续块共用一条会话；执行完这一块，当前 catalog 是 `analytics`，`search_path` 是 `analytics.public`。
+
+## 2. 会话身份：我是谁
+
+身份相关的值有三组：登录账号 `current_user` 与 `session_user`，角色 `current_role`（以及别名 `user`），以及当前 catalog 与默认 schema。`current_catalog` 与 `current_role` 不带括号也能当关键字用：
+
+```sql
+SELECT current_user AS usr, session_user AS suser, current_role AS role, user AS usr_alias;
+SELECT current_catalog() AS catalog, current_database() AS db, current_schema() AS schema;
+SELECT current_catalog AS catalog_kw, current_role AS role_kw;
+```
+
+```text
+  usr  | suser | role  | usr_alias
+-------+-------+-------+-----------
+ hyleon | hyleon | hyleon | hyleon
+(1 row)
+
+  catalog  |    db     | schema
+-----------+-----------+--------
+ analytics | analytics | public
+(1 row)
+
+ catalog_kw | role_kw
+------------+---------
+ analytics  | hyleon
+(1 row)
+```
+
+- 本实例只有一个认证账号 `hyleon`，`current_user`、`session_user`、`current_role` 与 `user` 都返回 `hyleon`；
+- `current_catalog()` 与 `current_database()` 都返回会话当前 catalog `analytics`（准备块里 `USE analytics` 的结果）；`current_schema()` 返回 `search_path` 解析到的默认 schema `public`；
+- 不带括号的 `current_catalog` 与带括号的 `current_catalog()` 返回同一个值 `analytics`；`current_role` 返回 `hyleon`。
+
+三组值互相比较都是真，说明本实例的登录账号、会话账号与当前角色没有区分：
+
+```sql
+SELECT current_user = session_user AS same_usr, current_role = current_user AS same_role, current_catalog() = current_database() AS same_cat;
+```
+
+```text
+ same_usr | same_role | same_cat
+----------+-----------+----------
+ t        | t         | t
+(1 row)
+```
+
+- `current_user = session_user`、`current_role = current_user`、`current_catalog() = current_database()` 都返回 `t`。
+- 比较时要写带括号的 `current_catalog()` 与 `current_database()`；不带括号的 `current_database` 会被当成列名解析，报“找不到列”。
+
+本版本不支持 `SET ROLE` 与 `SET SESSION AUTHORIZATION`，两条语句在解析阶段就失败并返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+SET ROLE hyleon;
+-- ERROR: 42601
+SET SESSION AUTHORIZATION hyleon;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+```
+
+- `SET ROLE hyleon` 返回 `42601`（语法错误）：解析器不接受这个子句；`SET SESSION AUTHORIZATION hyleon` 同样返回 `42601`。
+- 账号不能切换，权限边界只能靠部署配置里的认证账号与 catalog 的只读声明，没有角色或授权层。
+
+## 3. 连接、语句与事务的编号
+
+`current_connection_id()` 在一条连接内保持不变；`current_query_id()` 每执行一条语句推进；`current_transaction_id()` 在显式事务里取同一个值，事务外每条语句各拿一个值。先看一条连接里三条语句的输出：
+
+```sql
+SELECT current_connection_id() AS conn_id;
+SELECT current_query_id() AS qid, current_transaction_id() AS txid;
+SELECT current_connection_id() AS conn_again;
+```
+
+```text
+ conn_id
+---------
+       3
+(1 row)
+
+ qid | txid
+-----+------
+  61 |   60
+(1 row)
+
+ conn_again
+------------
+          3
+(1 row)
+```
+
+- `current_connection_id()` 两次读到的值相同（示例里是 `3`），之后的块里这条连接的编号不变。
+- `current_query_id()` 与 `current_transaction_id()` 每条语句都推进：中间那条 `SELECT` 拿到 `qid = 61`、`txid = 60`。
+- 同一语句里多次调用同一个编号函数取到同一个值：
+
+```sql
+SELECT current_connection_id() AS c1, current_connection_id() AS c2;
+SELECT current_query_id() AS q1, current_query_id() AS q2;
+```
+
+```text
+ c1 | c2
+----+----
+  3 |  3
+(1 row)
+
+ q1 | q2
+----+----
+ 67 | 67
+(1 row)
+```
+
+- `current_connection_id()` 在同一行里调用两次返回同一个数；`current_query_id()` 也是同一个数（示例里都是 `67`）。
+- 编号只保证关系（相等、递增），具体数值随实例与执行历史变化，核对时不要写死数字。
+
+编号只保证大于 0，这是唯一稳定可断言的性质：
+
+```sql
+SELECT current_connection_id() > 0 AS has_connection, current_query_id() > 0 AS has_query, current_transaction_id() > 0 AS has_transaction;
+```
+
+```text
+ has_connection | has_query | has_transaction
+----------------+-----------+-----------------
+ t              | t         | t
+(1 row)
+```
+
+- 三个编号函数在实例上总是返回大于 0 的整数；页面里出现具体数字的地方都只用来展示相等或递增。
+
+`BEGIN` 之后 `current_transaction_id()` 在提交前保持不变，`COMMIT` 之后换新值；`current_query_id()` 在事务内的两条语句之间仍会推进：
+
+```sql
+SELECT current_transaction_id() AS tx_before;
+BEGIN;
+SELECT current_transaction_id() AS tx_in_1;
+SELECT current_transaction_id() AS tx_in_2, current_query_id() AS q_in;
+COMMIT;
+SELECT current_transaction_id() AS tx_after;
+```
+
+```text
+ tx_before
+-----------
+        70
+(1 row)
+
+BEGIN
+ tx_in_1
+---------
+      73
+(1 row)
+
+ tx_in_2 | q_in
+---------+------
+      73 |   77
+(1 row)
+
+COMMIT
+ tx_after
+----------
+       74
+(1 row)
+```
+
+- 事务外读到的 `tx_before`（`70`）在 `BEGIN` 之后换成了 `tx_in_1`（`73`）；事务内的两条语句读到同一个 `73`，但 `q_in`（`77`）已经比前一条语句的编号大。
+- `COMMIT` 之后再读 `current_transaction_id()` 得到新的 `tx_after`（`74`），与事务内的值不同。
+
+`txid_current()` 与 `current_transaction_id()` 在事务内外取同一组值：事务外相同，事务内两条语句都相同，提交后一起变：
+
+```sql
+SELECT txid_current() AS txid;
+BEGIN;
+SELECT txid_current() AS txid_in_1, current_transaction_id() AS tx_in_1;
+SELECT txid_current() AS txid_in_2, current_transaction_id() AS tx_in_2;
+COMMIT;
+SELECT txid_current() AS txid_after;
+```
+
+```text
+ txid
+------
+   77
+(1 row)
+
+BEGIN
+ txid_in_1 | tx_in_1
+-----------+---------
+        79 |      79
+(1 row)
+
+ txid_in_2 | tx_in_2
+-----------+---------
+        79 |      79
+(1 row)
+
+COMMIT
+ txid_after
+------------
+         81
+(1 row)
+```
+
+- `txid_current()` 是 `current_transaction_id()` 的别名函数，两列在四行里两两相等（`77`、`79`、`79`、`81`）。
+- 需要在一个事务里贯穿多条语句的记录关联键时，用 `current_transaction_id()`；需要按语句去重时，用 `current_query_id()`。
+
+编号可以和其它表达式一起用，但结果会随调用改变：
+
+```sql
+SELECT (current_transaction_id() + 0) AS one_tx, (current_query_id() + 0) AS one_query;
+SELECT current_query() AS current_sql;
+```
+
+```text
+ one_tx | one_query
+--------+-----------
+     82 |        95
+(1 row)
+
+              current_sql
+---------------------------------------
+ SELECT current_query() AS current_sql
+(1 row)
+```
+
+- 示例里的 `one_tx` 与 `one_query` 数值不同，说明同一行里两个编号来自不同的计数器。
+- `current_query()` 返回当前语句的 SQL 文本；它也是随语句变化的函数。
+
+编号函数不接受参数，多传一个参数按签名不匹配返回 `42883`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42883
+SELECT current_connection_id(1);
+```
+
+```text
+ERROR:  42883
+```
+
+- `current_connection_id(1)` 返回 `42883`（函数签名不匹配），候选签名只有 `current_connection_id() -> UBIGINT`。
+- `current_query_id()`、`current_transaction_id()` 与 `txid_current()` 同样不接受参数。
+
+`current_query_id()` 在每条语句执行时推进，中间穿插别的语句也一样：
+
+```sql
+SELECT current_query_id() AS q1;
+SELECT 1 AS step;
+SELECT current_query_id() AS q2;
+```
+
+```text
+ q1
+-----
+ 100
+(1 row)
+
+ step
+------
+    1
+(1 row)
+
+ q2
+-----
+ 104
+(1 row)
+```
+
+- 三条语句依次输出 `q1`、`step` 与 `q2`，`q2` 比 `q1` 大，中间的 `SELECT 1` 也占了一个编号。
+- 同一语句里两次调用取同一个编号，所以计数是“每次执行一条语句推进一次”，不是“每次调用推进一次”。
+
+## 4. 当前 catalog、默认 schema 与搜索路径
+
+`current_schema()` 是 `search_path` 解析出来的默认 schema，`current_schemas(false)` 列出显式写进路径的 schema，`current_schemas(true)` 把隐式 schema 也列出来；`in_search_path(catalog, schema)` 判断某一对名字是否在路径里：
+
+```sql
+SELECT current_schemas(false) AS explicit_schemas, current_schemas(true) AS with_implicit;
+SHOW search_path;
+SELECT in_search_path('analytics', 'public') AS in_analytics, in_search_path('hyleon', 'public') AS in_hyleon;
+```
+
+```text
+ explicit_schemas |           with_implicit
+------------------+------------------------------------
+ {public}         | {main,public,main,main,pg_catalog}
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ in_analytics | in_hyleon
+--------------+----------
+ t            | f
+(1 row)
+```
+
+- 上一节结束时当前 catalog 是 `analytics`，所以默认 `search_path` 是 `analytics.public`，`current_schemas(false)` 是 `{public}`；带隐式 schema 的列表里有若干 `main` 与 `pg_catalog`。
+- `in_search_path('analytics', 'public')` 是 `t`，`in_search_path('hyleon', 'public')` 是 `f`：路径里只有当前 catalog `analytics` 的 `public`。
+
+`USE` 切换当前 catalog 时，`search_path` 与 `current_schema()` 一起变；`in_search_path` 的结果也跟着变：
+
+```sql
+USE hyleon;
+SELECT current_catalog() AS catalog, current_schema() AS schema, in_search_path('analytics', 'public') AS in_analytics;
+USE analytics;
+SELECT current_catalog() AS catalog, current_schema() AS schema, in_search_path('analytics', 'public') AS in_analytics;
+```
+
+```text
+SET
+ catalog | schema | in_analytics
+---------+--------+--------------
+ hyleon   | public | f
+(1 row)
+
+SET
+  catalog  | schema | in_analytics
+-----------+--------+--------------
+ analytics | public | t
+(1 row)
+```
+
+- `USE hyleon` 与 `USE analytics` 都只返回 `SET` 标签；切到 `hyleon` 后 `in_search_path('analytics', 'public')` 是 `f`，切回 `analytics` 后是 `t`。
+- 切换 catalog 不改 schema 名：两个 catalog 里 `current_schema()` 都是 `public`，因为 `search_path` 总是 `<catalog>.public` 这样的形式。
+
+先在 `analytics` 里建两个 schema 备用，`SHOW SCHEMAS` 列出 `public` 与新建的两个：
+
+```sql
+CREATE SCHEMA staging;
+CREATE SCHEMA archive;
+SHOW SCHEMAS;
+```
+
+```text
+CREATE SCHEMA
+CREATE SCHEMA
+  name   | state |               location
+---------+-------+--------------------------------------
+ archive | live  | /tmp/hyleon-example/analytics/archive
+ public  | live  | /tmp/hyleon-example/analytics/public
+ staging | live  | /tmp/hyleon-example/analytics/staging
+(3 rows)
+```
+
+- `CREATE SCHEMA staging` 与 `CREATE SCHEMA archive` 各返回 `CREATE SCHEMA` 标签；`SHOW SCHEMAS` 按名字排序列出 schema，`state` 是 `live`，`location` 是 schema 自己的目录。
+- schema 的 `location` 在 `analytics` 的存储目录 `/tmp/hyleon-example/analytics` 下，按 `<catalog 目录>/<schema 名>` 组织；路径随部署配置变化。
+
+`SET search_path` 接不带 catalog 前缀的 schema 名，`SHOW search_path` 显示补全后的 `<catalog>.<schema>`：
+
+```sql
+SET search_path = staging;
+SHOW search_path;
+SELECT current_schema() AS schema, current_schemas(false) AS explicit_schemas, in_search_path('analytics', 'staging') AS in_staging;
+```
+
+```text
+SET
+    search_path
+-------------------
+ analytics.staging
+(1 row)
+
+ schema  | explicit_schemas | in_staging
+---------+------------------+------------
+ staging | {staging}        | t
+(1 row)
+```
+
+- `SET search_path = staging` 写的是不带 catalog 的 schema 名，`SHOW search_path` 显示补全后的 `analytics.staging`。
+- `current_schema()` 立即变成 `staging`，`current_schemas(false)` 变成 `{staging}`。
+- `in_search_path('analytics', 'staging')` 是 `t`：当前 catalog 是 `analytics`，路径里的 `staging` 就属于它。
+
+`search_path` 可以写多个 schema，按先后顺序解析；排在前面的是 `current_schema()`：
+
+```sql
+SET search_path = staging, archive;
+SHOW search_path;
+SELECT current_schema() AS schema;
+SET search_path = archive, staging;
+SHOW search_path;
+SELECT current_schema() AS schema;
+```
+
+```text
+SET
+             search_path
+-------------------------------------
+ analytics.staging,analytics.archive
+(1 row)
+
+ schema
+---------
+ staging
+(1 row)
+
+SET
+             search_path
+-------------------------------------
+ analytics.archive,analytics.staging
+(1 row)
+
+ schema
+---------
+ archive
+(1 row)
+```
+
+- `SET search_path = staging, archive` 之后 `SHOW search_path` 显示 `analytics.staging,analytics.archive`，`current_schema()` 是 `staging`；把顺序反过来，`current_schema()` 跟着变成 `archive`。
+- 多项之间用逗号分隔，`SHOW search_path` 把每一项补全成 `<catalog>.<schema>` 后用逗号连接，不带空格。
+
+在 `staging` 里建表。上一块的 `search_path` 停在 `archive` 打头的位置，所以这里建表用显式 `staging.` 前缀：
+
+```sql
+CREATE OR REPLACE TABLE staging.items (id BIGINT, name VARCHAR);
+INSERT INTO staging.items VALUES (1, 'alpha'), (2, 'beta');
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+- `CREATE OR REPLACE TABLE staging.items` 与 `INSERT` 成功（`Count` 2 行），`INSERT 0 2` 标签随后输出。
+- 建表与写入显式写了 `staging.` 前缀，不受当前 `search_path` 影响。
+
+把 `search_path` 显式设成 `public` 之后，`current_schema()` 是 `public`；不带限定的 `items` 在 `public` 里找不到，返回 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+SET search_path = public;
+SHOW search_path;
+SELECT current_schema() AS schema;
+-- ERROR: 42P01
+SELECT id, name FROM items ORDER BY id;
+```
+
+```text
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ schema
+--------
+ public
+(1 row)
+
+ERROR:  42P01
+```
+
+- `SET search_path = public` 写成不带 catalog 的名字，`SHOW search_path` 显示 `analytics.public`，`current_schema()` 是 `public`。
+- 此时 `items` 在 `staging` 里、不在 `public` 里，`SELECT id, name FROM items` 返回 `42P01`。
+- 名字解析只按 `search_path` 里的顺序找；不在路径里的 schema 即使有同名表也解析不到，要写 `staging.items` 或把 `staging` 放回路径。
+
+`SET search_path` 写一个不存在的 schema 会在执行时被拒绝，路径保持原值：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SET search_path = missing;
+SHOW search_path;
+SELECT current_schema() AS schema;
+```
+
+```text
+ERROR:  42P01
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ schema
+--------
+ public
+(1 row)
+```
+
+- `SET search_path = missing` 返回 `42P01`（catalog 错误：找不到这个名字的 catalog 与 schema 组合），`search_path` 仍是 `analytics.public`，`current_schema()` 仍是 `public`。
+- 写不存在的 schema 时整条 `SET` 失败，不会把路径改成半截；要换路径先在 `CREATE SCHEMA` 里建出来。
+
+`RESET search_path` 把值清空，`current_schema()` 变成 `main`，`current_schemas(false)` 是空列表；再次 `USE analytics` 才恢复成 `<catalog>.public`：
+
+```sql
+RESET search_path;
+SHOW search_path;
+SELECT current_schema() AS schema, current_schemas(false) AS explicit_schemas;
+USE analytics;
+SHOW search_path;
+SELECT current_schema() AS schema;
+```
+
+```text
+RESET
+ search_path
+-------------
+
+(1 row)
+
+ schema | explicit_schemas
+--------+------------------
+ main   | {}
+(1 row)
+
+SET
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+ schema
+--------
+ public
+(1 row)
+```
+
+- `RESET search_path` 返回 `RESET` 标签，`SHOW search_path` 是空串；此时 `current_schema()` 是 `main`，`current_schemas(false)` 是 `{}`。
+- `USE analytics` 重新派生 `analytics.public`，`current_schema()` 回到 `public`。
+- `RESET` 清空的是会话值，不是回到默认的 `<catalog>.public`；`search_path` 要恢复默认就重新 `USE`。
+
+`RESET ALL` 复位协议层的会话设置（时区、`application_name` 等），但不复位 `search_path`：
+
+```sql
+SET search_path = staging;
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET ALL;
+SHOW timezone;
+SHOW search_path;
+SELECT current_schema() AS schema;
+```
+
+```text
+SET
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+
+    search_path
+-------------------
+ analytics.staging
+(1 row)
+
+ schema
+---------
+ staging
+(1 row)
+```
+
+- `SET timezone = 'Asia/Shanghai'` 之后 `SHOW timezone` 是 `Asia/Shanghai`；`RESET ALL` 之后时区回到 `UTC`。
+- `search_path` 仍是 `analytics.staging`，`current_schema()` 仍是 `staging`：`RESET ALL` 只复位协议层设置，`search_path` 要逐个 `RESET search_path` 或重新 `USE`。
+- 设置的作用域与复位规则见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+
+## 5. 临时对象与临时 schema
+
+临时对象不落在 `search_path` 的 schema 里；本版本的临时表统一放在 `temp` catalog 的 `main` schema 下，`pg_my_temp_schema()` 返回 `0`，`pg_is_other_temp_schema(0)` 返回 `f`：
+
+```sql
+SELECT pg_my_temp_schema() AS temp_schema, pg_is_other_temp_schema(pg_my_temp_schema()) AS other;
+CREATE TEMP TABLE tmp_items (id BIGINT, name VARCHAR);
+INSERT INTO tmp_items VALUES (1, 'tmp');
+CREATE SCHEMA app;
+SELECT table_catalog, table_schema, table_name, table_type
+FROM information_schema.tables
+WHERE table_schema = 'app' OR table_type = 'LOCAL TEMPORARY'
+ORDER BY table_catalog, table_schema, table_name;
+```
+
+```text
+ temp_schema | other
+-------------+-------
+           0 | f
+(1 row)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+CREATE SCHEMA
+ table_catalog | table_schema | table_name |   table_type
+---------------+--------------+------------+-----------------
+ temp          | main         | tmp_items  | LOCAL TEMPORARY
+(1 row)
+```
+
+- `CREATE TEMP TABLE` 返回 `CREATE TABLE` 标签，`INSERT` 返回 `Count` 结果表与 `INSERT 0 1`；`pg_my_temp_schema()` 与 `pg_is_other_temp_schema(pg_my_temp_schema())` 的输出不因建临时表而变。
+- `information_schema.tables` 里临时表的 `table_catalog` 是 `temp`、`table_schema` 是 `main`、`table_type` 是 `LOCAL TEMPORARY`；`CREATE SCHEMA app` 只建了 schema，没有表，所以只列出临时表这一行。
+- 临时表名不带限定名也能查：`SELECT id, name FROM tmp_items` 解析到 `temp.main.tmp_items`，不依赖 `search_path`。
+
+`current_schemas(true)` 里列出的隐式 schema 包括 `main` 与 `pg_catalog`；`information_schema.schemata` 的输出里能看到系统 schema 与示例 schema：
+
+```sql
+SELECT current_schemas(false) AS explicit_schemas, current_schemas(true) AS with_implicit;
+SET search_path = staging;
+SELECT schema_name FROM information_schema.schemata ORDER BY schema_name LIMIT 5;
+```
+
+```text
+ explicit_schemas |            with_implicit
+------------------+-------------------------------------
+ {staging}        | {main,staging,main,main,pg_catalog}
+(1 row)
+
+SET
+    schema_name
+--------------------
+ app
+ archive
+ information_schema
+ main
+ main
+(5 rows)
+```
+
+- `current_schemas(true)` 把隐式 schema 一起列出来：`main` 多次出现，末尾是 `pg_catalog`；`current_schemas(false)` 只有显式的 `{staging}`。
+- `information_schema.schemata` 列出 `information_schema`、`main`、`pg_catalog` 与示例 schema；同一系统 schema 会按不同归属重复出现，行数多于“唯一 schema 数”。
+
+`in_search_path` 也可以用来核对路径里某个 schema 属于哪个 catalog：
+
+```sql
+SET search_path = staging;
+SELECT in_search_path('analytics', 'staging') AS in_staging, in_search_path('hyleon', 'staging') AS in_hyleon_staging;
+```
+
+```text
+SET
+ in_staging | in_hyleon_staging
+------------+------------------
+ t          | f
+(1 row)
+```
+
+- `current_schema()` 所在是 `staging`，`in_search_path('analytics', 'staging')` 是 `t`，`in_search_path('hyleon', 'staging')` 是 `f`：`staging` 属于当前 catalog `analytics`。
+- 路径里的两个分量是“catalog + schema”，只写 schema 名不够。
+
+## 6. 读当前设置：current_setting 与 pg_settings
+
+`current_setting('名')` 与 `pg_settings` 都能读设置；`pg_settings` 多给 `short_desc` 与 `source` 等列：
+
+```sql
+SELECT current_setting('search_path') AS search_path, current_setting('TimeZone') AS tz, current_setting('application_name') AS app;
+SELECT name, setting, short_desc, source FROM pg_catalog.pg_settings WHERE name IN ('search_path', 'TimeZone', 'application_name') ORDER BY name;
+```
+
+```text
+    search_path    | tz  | app
+-------------------+-----+------
+ analytics.staging | UTC | psql
+(1 row)
+
+    name     |      setting      |                                short_desc                                 | source
+-------------+-------------------+---------------------------------------------------------------------------+---------
+ TimeZone    | UTC               | The current time zone                                                     | default
+ search_path | analytics.staging | Sets the default catalog search path as a comma-separated list of values. | default
+(2 rows)
+```
+
+- `current_setting('search_path')` 返回当前值 `analytics.staging`，`current_setting('TimeZone')` 返回 `UTC`，`current_setting('application_name')` 返回 `psql`。
+- `pg_settings` 里 `search_path` 与 `TimeZone` 两行的 `setting` 与 `current_setting` 一致，`source` 都是 `default`，`short_desc` 是设置说明。
+
+读不存在的设置、给 `current_setting` 传两个参数、调用 `set_config` 都失败：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 42883
+SELECT current_setting('no_such_setting', true);
+-- ERROR: 42704
+SELECT set_config('application_name', 'x', false);
+```
+
+```text
+ERROR:  42704
+ERROR:  42883
+ERROR:  42704
+```
+
+- `current_setting('no_such_setting')` 返回 `42704`（未识别的配置参数）。
+- `current_setting('no_such_setting', true)` 返回 `42883`：本版本 `current_setting` 只有单参数签名，没有“找不到就返回 NULL”的第二个参数。
+- `set_config('application_name', 'x', false)` 返回 `42704`：本版本没有 `set_config` 函数，改设置用 `SET` 语句，读设置用 `SHOW` 或 `current_setting`。
+
+`SET application_name` 改当前连接的值，`SHOW`、`current_setting` 都能读回，`RESET` 恢复默认：
+
+```sql
+SET application_name = 'session-context-demo';
+SHOW application_name;
+SELECT current_setting('application_name') AS app;
+RESET application_name;
+SELECT current_setting('application_name') AS app;
+```
+
+```text
+SET
+   application_name
+----------------------
+ session-context-demo
+(1 row)
+
+         app
+----------------------
+ session-context-demo
+(1 row)
+
+RESET
+ app
+------
+ psql
+(1 row)
+```
+
+- `SET application_name = 'session-context-demo'` 返回 `SET`；随后 `SHOW application_name` 与 `current_setting('application_name')` 都返回 `session-context-demo`。
+- `RESET application_name` 返回 `RESET`，再读是 `psql`（客户端名），这是会话默认值。
+- `application_name` 是会话级设置：只改当前连接，别的连接仍读默认值。
+
+会话变量用 `SET VARIABLE` 定义、`getvariable()` 读取；它不在 `pg_settings` 里，`current_setting()` 读不到：
+
+```sql
+SET VARIABLE demo_var = 'hello';
+SELECT getvariable('demo_var') AS demo_var;
+SELECT getvariable('no_such_var') AS missing;
+```
+
+```text
+SET
+ demo_var
+----------
+ hello
+(1 row)
+
+ missing
+---------
+
+(1 row)
+```
+
+- `SET VARIABLE demo_var = 'hello'` 之后 `getvariable('demo_var')` 返回 `hello`；未定义的名字返回空串，不报错。
+- `getvariable` 与 `current_setting` 是两套名字空间：会话变量与 SQL 设置互不混。
+
+用 `current_setting` 读会话变量名返回 `42704`，因为设置里没有这个名字：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+SELECT current_setting('demo_var');
+```
+
+```text
+ERROR:  42704
+```
+
+- `current_setting('demo_var')` 返回 `42704`；`demo_var` 是会话变量，不在设置表里，要用 `getvariable()` 读。
+
+## 7. 账号与活动视图
+
+`pg_roles` 列出实例上的账号属性：`rolname`、`rolcanlogin` 与 `rolconnlimit`；本实例只有一个可登录账号，连接数不限：
+
+```sql
+SELECT rolname, rolcanlogin, rolconnlimit FROM pg_catalog.pg_roles ORDER BY rolname;
+SELECT count_star() AS roles FROM pg_catalog.pg_roles;
+```
+
+```text
+ rolname | rolcanlogin | rolconnlimit
+---------+-------------+--------------
+ hyleon   | t           |           -1
+(1 row)
+
+ roles
+-------
+     1
+(1 row)
+```
+
+- `pg_roles` 只有 `hyleon` 一行：`rolcanlogin` 是 `t`，`rolconnlimit` 是 `-1`（不限制）；`count_star()` 返回 `1`。
+- 账号不能靠 `SET ROLE` 切换；`pg_roles` 的 `rolsuper`、`rolcreatedb` 等属性在当前实现里都是 `f`。
+
+活动视图 `pg_stat_activity` 与锁视图 `pg_locks` 在本版本不存在，查询返回 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT pid, usename, state, query FROM pg_catalog.pg_stat_activity;
+-- ERROR: 42P01
+SELECT * FROM pg_catalog.pg_locks;
+```
+
+```text
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- 查 `pg_stat_activity` 与 `pg_locks` 都返回 `42P01`（表不存在）；本版本不能从 system catalog 读其它会话的语句或锁。
+- 排障时不要用这两个视图定位连接；连接级信息用 `current_connection_id()` 与 `current_transaction_id()` 在应用侧记录。
+
+`SHOW` 只覆盖一小组参数，其余设置名按对象名解析报 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SHOW "transaction_isolation";
+-- ERROR: 42P01
+SHOW "max_connections";
+-- ERROR: 42P01
+SHOW "pid";
+```
+
+```text
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- 写 `SHOW "transaction_isolation"`、`SHOW "max_connections"` 与 `SHOW "pid"` 都返回 `42P01`：这些不是本版本支持的 `SHOW` 参数，也不是表名；加双引号只是让名字按写法原样匹配。
+- `SHOW` 支持的参数见[配置索引](/appendixes/config-index/)；要读任意设置用 `current_setting()` 或 `pg_settings`。
+
+函数参数写错时返回 `42883` 或 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42883
+SELECT in_search_path('analytics');
+-- ERROR: 42804
+SELECT current_schemas('public');
+```
+
+```text
+ERROR:  42883
+ERROR:  42804
+```
+
+- `in_search_path('analytics')` 只传一个参数，返回 `42883`；签名要求 `(catalog, schema)` 两个参数。
+- `current_schemas('public')` 传了字符串，返回 `42804`；它只接受布尔参数。“参数”能解析但取值不对归 `42804`，与 `42883`（签名不匹配）不同。
+
+## 8. 实例时间与编码
+
+实例启动时间与配置加载时间都是时间戳，本实例里两者相同；`pg_postmaster_start_time()` 与 `pg_conf_load_time()` 返回的值随启动时刻变化：
+
+```sql
+SELECT pg_postmaster_start_time() IS NOT NULL AS has_start, pg_conf_load_time() IS NOT NULL AS has_load;
+SELECT pg_postmaster_start_time() = pg_conf_load_time() AS same_time;
+```
+
+```text
+ has_start | has_load
+-----------+----------
+ t         | t
+(1 row)
+
+ same_time
+-----------
+ t
+(1 row)
+```
+
+- `pg_postmaster_start_time()` 与 `pg_conf_load_time()` 都非空，且本实例里两者相等：配置在启动时加载一次。
+- 这两个时间戳随实例启动时刻变化，页面不固定具体值；需要“实例运行了多久”用 `now()` 与它们的差。
+
+数据库编码与编码名互查：`getdatabaseencoding()` 返回 `UTF8`，`pg_char_to_encoding('UTF8')` 返回 `6`，`pg_encoding_to_char(6)` 返回 `UTF8`：
+
+```sql
+SELECT getdatabaseencoding() AS database_encoding, pg_encoding_to_char(6) AS char_6, pg_char_to_encoding('UTF8') AS oid_utf8;
+```
+
+```text
+ database_encoding | char_6 | oid_utf8
+-------------------+--------+----------
+ UTF8              | UTF8   |        6
+(1 row)
+```
+
+- `getdatabaseencoding()` 返回当前数据库编码 `UTF8`；`pg_encoding_to_char(6)` 与 `pg_char_to_encoding('UTF8')` 互查得到 `UTF8` 与 `6`。
+- 服务端固定使用 UTF-8 编码，客户端传入的文本按 UTF-8 解释。
+
+`inet_server_addr()`、`inet_server_port()` 与 `inet_client_addr()` 返回空值：本版本不解析连接的网络端点：
+
+```sql
+SELECT inet_server_addr() AS server_addr, inet_server_port() AS server_port, inet_client_addr() AS client_addr;
+```
+
+```text
+ server_addr | server_port | client_addr
+-------------+-------------+-------------
+             |             |
+(1 row)
+```
+
+- 三个函数都返回空值，不报错；本版本不解析连接的网络端点。
+- 要确认连到哪个实例，读部署配置里的 `host` 与 `port`，或用 `current_connection_id()` 在自己的连接上核对编号。
+
+## 9. 常见错误与 SQLSTATE
+
+| 操作 | SQLSTATE | 原因 |
+| --- | --- | --- |
+| `SET ROLE` 或 `SET SESSION AUTHORIZATION` | `42601` | 本版本没有角色切换语法 |
+| `current_connection_id(1)` 等带参调用 | `42883` | 编号函数没有参数重载 |
+| `current_setting('不存在')` | `42704` | 未识别的配置参数 |
+| `current_setting('不存在', true)` | `42883` | 本版本只有单参数签名 |
+| `set_config(...)` 函数调用 | `42704` | 本版本没有 `set_config` 函数 |
+| 查 `pg_stat_activity`、`pg_locks` | `42P01` | 视图不存在 |
+| `SHOW transaction_isolation` 等 | `42P01` | 不是支持的 `SHOW` 参数 |
+| `in_search_path('analytics')` | `42883` | 需要两个参数 |
+| `current_schemas('public')` | `42804` | 只接受布尔参数 |
+| `SET search_path = 不存在的名字` | `42P01` | 找不到 catalog 与 schema 组合 |
+| 按失效路径读表 | `42P01` | 表不在当前 `search_path` 里 |
+
+## 10. 限制与注意
+
+- 本实例只有一个认证账号，`current_user`、`session_user` 与 `current_role` 都返回它；不能切换角色，权限边界靠部署配置与 catalog 只读声明。
+- `current_*_id()` 与 `txid_current()` 的具体值随会话与执行历史变化，页面里的数字只用来展示相等或递增关系，不要写成断言。
+- `current_schemas(true)` 里的隐式 schema（`main`、`pg_catalog`）按实现细节列出，不要依赖其中次序或重复次数。
+- 临时表在 `temp.main` 下，不在 `search_path` 里；`pg_my_temp_schema()` 返回 `0`，不要拿它判断是否有临时表。
+- `SET search_path` 写不存在的 schema 会返回 `42P01`；`SET search_path = staging` 这种不带 catalog 的写法会被补全成 `<catalog>.staging`。
+- `RESET search_path` 把值清空成空串、`current_schema()` 变成 `main`；`RESET ALL` 不动 `search_path`；恢复默认要重新 `USE`。
+- `pg_stat_activity` 与 `pg_locks` 不存在；`pg_backend_pid()` 也不存在（见[多会话并发与写入可见性](/tutorial/concurrency-and-sessions/)）。
+- `inet_server_addr()`、`inet_server_port()` 与 `inet_client_addr()` 返回空值；端点信息从部署配置读。
+
+## 11. 清理
+
+本页创建了 `analytics` 库与其中的 `public.events`、`staging.items`，还有 `staging`、`archive` 与 `app` schema；`tmp_items` 是临时表，随连接结束消失。要清干净按下面执行，`PURGE` 不可逆：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+RESET search_path;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+RESET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 12. 相关
+
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)
+- [系统信息函数完整指南](/sql-language/guides/system-information-functions/)
+- [Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)
+- [临时对象与会话级工作数据完整指南](/sql-language/guides/temporary-objects/)
+- [多会话并发与写入可见性](/tutorial/concurrency-and-sessions/)
+- [连接与会话生命周期](/tutorial/session-lifecycle/)
+- [函数索引](/appendixes/function-index/)
+- [错误码](/appendixes/errors/)

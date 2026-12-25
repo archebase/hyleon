@@ -1,0 +1,645 @@
+---
+title: catalog、schema 与对象视图实测
+description: "用 pg_catalog 的视图与函数逐个实测 schema、表、视图、索引、序列与函数的登记方式：pg_class、pg_tables、pg_views、pg_sequences 的分工，pg_indexes、pg_index、hyleon_table 与 hyleon_index 的字段，pg_attribute 与 format_type 的列类型核对，pg_proc 查函数签名、pg_get_indexdef / pg_get_viewdef 读定义文本，pg_settings、pg_database、pg_roles 与 pg_prepared_statements 的会话状态，以及 42704、42883 与 42804 错误分支与重跑核对。"
+sidebar:
+  order: 80
+---
+
+## 本页范围
+
+表建好之后，常要回答“这个对象在 system catalog 里登记成什么样”：表、视图、索引与序列各自出现在哪个视图，`pg_class` 的 `relkind` 怎么区分它们，索引的覆盖与片段从哪张视图读，`pg_proc` 里一个函数为什么会有多行，定义文本从哪里取。本页把 system catalog 的面逐个实测，每个结论都给出 `psql -X -P pager=off` 的真实输出。
+
+- 视图与列的全表、可读范围与作用域：见 [system catalog](/internals/system-catalogs/) 与[系统视图索引](/appendixes/system-view-index/)。
+- 系统信息函数（会话身份、大小、归属、可见性与权限判断）的逐函数示例：见[系统信息函数完整指南](/sql-language/guides/system-information-functions/)；类型名与 OID 的解析：见[类型 OID 与登记类型实测](/sql-language/guides/registration-types-and-oid-resolution/)。
+- schema 的生命周期、对象归属与跨 schema 搬家：见 [schema 生命周期与对象归属完整指南](/sql-language/guides/schema-lifecycle/) 与 [Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)。
+- 各函数的签名与取值：`pg_proc` 行来自函数快照，`pg_class`、`pg_tables`、`pg_views` 与 `pg_settings` 的列以 `DESCRIBE pg_catalog.<视图>` 为准。
+- 函数清单、宏与自建函数：见[内置扩展与函数完整指南](/sql-language/guides/built-in-extensions-and-functions/)、[宏完整指南](/sql-language/guides/macros/) 与[函数库与自建函数完整指南](/sql-language/guides/function-library-and-udf/)。
+- 错误码全表：见[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，错误示例先执行 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。对象 OID（表、索引、视图、序列的编号）按实例内对象注册顺序分配、随实例变化，涉及编号的输出只演示形态，正文说明用等值比较代替比对具体数字。函数总数、视图数、扩展版本随版本与构建变化，升级后重跑核对，不要按数字写断言。
+
+## 准备示例对象
+
+先清掉同名对象再建 `analytics`，重建一张表 `public.events_catalog_demo`、它的索引 `events_catalog_idx`、视图 `public.events_catalog_view` 与序列 `public.events_catalog_seq`。这一段每行以 `USE analytics;` 开头，可以按顺序重跑：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP VIEW IF EXISTS public.events_catalog_view;
+DROP SEQUENCE IF EXISTS public.events_catalog_seq;
+DROP INDEX IF EXISTS events_catalog_idx;
+DROP TABLE IF EXISTS public.events_catalog_demo;
+PURGE TABLE IF EXISTS public.events_catalog_demo;
+CREATE TABLE public.events_catalog_demo (
+  id BIGINT,
+  label VARCHAR,
+  region VARCHAR
+);
+INSERT INTO public.events_catalog_demo VALUES
+  (1, 'login', 'east'),
+  (2, 'purchase', 'west'),
+  (3, 'logout', 'east');
+CREATE INDEX events_catalog_idx ON public.events_catalog_demo USING BTREE (id);
+CREATE VIEW public.events_catalog_view AS SELECT id, label FROM public.events_catalog_demo WHERE region = 'east';
+CREATE SEQUENCE public.events_catalog_seq;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP VIEW
+DROP SEQUENCE
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                         Target                          |                                                                                                                    MetricsJSON
+--------+---------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events_catalog_demo.lance | {"mode":"create","index_name":"events_catalog_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+CREATE VIEW
+CREATE SEQUENCE
+```
+
+- 一次块内多条语句按执行顺序输出：`CREATE DATABASE` 的 `ok`（0 行结果）、`SET`、各条 `DROP` 的命令标签、`CREATE TABLE`、`INSERT 0 3`、索引登记结果集、`CREATE VIEW` 与 `CREATE SEQUENCE`。
+- 索引登记结果集的列是 `Mode`、`Target` 与 `MetricsJSON`，路径与指标随部署位置变化；后续示例只读 `pg_indexes`、`pg_index` 与 `hyleon_index`，不比对这段 JSON 的字面值。
+- `PURGE TABLE` 是物理清理，放在 `DROP TABLE` 之后，保证同一个表名能反复重建；`DROP` 的先后按依赖顺序，视图与索引先于表。
+
+## 1. 对象视图的分工
+
+同一个对象在 `pg_class`、`pg_tables`、`pg_views`、`pg_sequences` 里各有一行，列不同、用途不同。下面按对象看一遍：
+
+```sql
+USE analytics;
+SELECT relname, relkind FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname;
+SELECT schemaname, tablename, hasindexes FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename;
+SELECT schemaname, viewname, definition FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname;
+SELECT sequencename, increment_by, start_value FROM pg_catalog.pg_sequences WHERE schemaname = 'public' ORDER BY sequencename;
+```
+
+```text
+SET
+       relname       | relkind
+---------------------+---------
+ events_catalog_demo | r
+ events_catalog_idx  | i
+ events_catalog_seq  | S
+ events_catalog_view | v
+(4 rows)
+
+ schemaname |      tablename      | hasindexes
+------------+---------------------+------------
+ public     | events_catalog_demo | f
+(1 row)
+
+ schemaname |      viewname       |                                                      definition
+------------+---------------------+-----------------------------------------------------------------------------------------------------------------------
+ public     | events_catalog_view | CREATE VIEW public.events_catalog_view AS SELECT id, "label" FROM public.events_catalog_demo WHERE (region = 'east');
+(1 row)
+
+    sequencename    | increment_by | start_value
+--------------------+--------------+-------------
+ events_catalog_seq |            1 |           1
+(1 row)
+```
+
+- `pg_class` 是四类对象的汇总表：`relkind` 的 `r` 是表、`i` 是索引、`S` 是序列、`v` 是视图；它只看当前 catalog，`relnamespace = 'public'::regnamespace` 把范围限定到 `public`。
+- `pg_tables` 只列 `r` 行，`hasindexes` 看该表上有没有索引；`pg_views` 只列 `v` 行；`pg_sequences` 只列 `S` 行并带 `increment_by` 与 `start_value`。索引不进这三张视图，要查索引用 `pg_indexes` 或 `pg_index`。
+- `pg_tables` 与 `pg_views` 都带所有者列（`tableowner`、`viewowner`）：普通实例里它们是系统默认的角色名，不随登录用户变化，本页查询不选这两列。`pg_views.definition` 与 `pg_get_viewdef` 返回同一份定义文本。角色登记见下文“5. 元数据、角色与设置视图”。
+
+`pg_views` 还列出所有 schema 的视图。按 `schemaname` 聚合可以核对各类视图的数量，`pg_catalog` 下的就是可读的 system catalog 视图：
+
+```sql
+SELECT schemaname, count(*) AS views FROM pg_catalog.pg_views GROUP BY schemaname ORDER BY schemaname;
+SELECT count(*) AS pg_catalog_views FROM pg_catalog.pg_views WHERE schemaname = 'pg_catalog';
+```
+
+```text
+     schemaname     | views
+--------------------+-------
+ information_schema |    11
+ main               |    14
+ pg_catalog         |    54
+ public             |     1
+(4 rows)
+
+ pg_catalog_views
+------------------
+               54
+(1 row)
+```
+
+- `information_schema` 的 11 个是标准视图，`main` 的 14 个是兼容视图，`pg_catalog` 的 54 个是 system catalog 视图；`public` 下只有本页创建的 `events_catalog_view` 一个用户视图，加 1 行。
+- 视图数随版本变化：`54` 是本次构建的取值，升级后重跑核对。`pg_catalog` 里没有表，`pg_tables` 对 `pg_catalog` 返回 0 行。
+
+## 2. 表与索引：列、定义与存储视图
+
+看表的登记形态，先看列：`pg_attribute` 每条有效列一行，`attnum` 从 1 开始，`format_type(atttypid, atttypmod)` 把类型编号显示成名字；`pg_indexes` 给索引的重建文本，`pg_index` 给索引的类型、列与行数：
+
+```sql
+USE analytics;
+SELECT attnum, attname, format_type(atttypid, atttypmod) AS typ, attnotnull
+FROM pg_catalog.pg_attribute
+WHERE attrelid = 'public.events_catalog_demo'::regclass AND attnum > 0 AND NOT attisdropped
+ORDER BY attnum;
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events_catalog_demo' ORDER BY indexname;
+SELECT index_type, columns, rows_indexed FROM pg_catalog.pg_index WHERE indrelid = 'public.events_catalog_demo'::regclass ORDER BY indexrelid;
+```
+
+```text
+SET
+ attnum | attname |   typ   | attnotnull
+--------+---------+---------+------------
+      1 | id      | int8    | f
+      2 | label   | varchar | f
+      3 | region  | varchar | f
+(3 rows)
+
+     indexname      |                                       indexdef
+--------------------+--------------------------------------------------------------------------------------
+ events_catalog_idx | CREATE INDEX "events_catalog_idx" ON "public"."events_catalog_demo" USING BTREE (id)
+(1 row)
+
+ index_type | columns | rows_indexed
+------------+---------+--------------
+ BTREE      | id      |            3
+(1 row)
+```
+
+- `int8`、`varchar` 是 `format_type` 的显示名；列的原始类型编号在 `atttypid` 里，`23` 是 `int4`、`1043` 是 `varchar`，对照见[类型 OID 与登记类型实测](/sql-language/guides/registration-types-and-oid-resolution/)。
+- `indexdef` 与 `pg_get_indexdef` 返回同一份重建文本（见下一节）；`pg_index.indexrelid` 是索引对象的 OID，按实例分配，不要跨实例比对。
+- `attnotnull` 为 `f` 表示列允许空值；主键与 `NOT NULL` 声明的列显示为 `t`，约束本身在 `information_schema.table_constraints`，见[约束完整指南](/sql-language/guides/constraints/)。
+
+`pg_class` 不记表的数据放在哪、有多少片段；这些是 Hyleon 自己维护的视图：`pg_catalog.hyleon_table` 每张表一行，给位置、数据版本与片段清单，`pg_catalog.hyleon_index` 每个索引一行，给覆盖与未覆盖的片段：
+
+```sql
+USE analytics;
+SELECT schema_name, table_name, location, dataset_version, fragments FROM pg_catalog.hyleon_table WHERE catalog_name = 'analytics' ORDER BY table_name;
+SELECT table_name, index_name, index_type, columns, rows_indexed, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics' ORDER BY index_name;
+```
+
+```text
+SET
+ schema_name |     table_name      |                        location                         | dataset_version | fragments
+-------------+---------------------+---------------------------------------------------------+-----------------+-----------
+ public      | events_catalog_demo | /tmp/hyleon-example/analytics/events_catalog_demo.lance |               4 | {0}
+(1 row)
+
+     table_name      |     index_name     | index_type | columns | rows_indexed | covered_fragments | uncovered_fragments
+---------------------+--------------------+------------+---------+--------------+-------------------+---------------------
+ events_catalog_demo | events_catalog_idx | BTREE      | id      |            3 | {0}               | {}
+(1 row)
+```
+
+- `location` 是数据集目录，前缀是部署配置的存储位置；本页的 `/tmp/hyleon-example/analytics/...` 是示例值，换成别的实例按实际位置显示。
+- `dataset_version` 与 `fragments` 随写入推进，写入后要看版本是否变化，见[写入路径与元数据存储实测](/sql-language/guides/write-path-walkthrough/)；`covered_fragments` 与 `uncovered_fragments` 分别是索引覆盖到的片段与还没覆盖的片段，`{}` 表示空集。
+- 这两张视图的名字带 `hyleon_` 前缀，不在 `pg_catalog.pg_views` 的 `pg_` 清单里，但查询方式与 `pg_catalog` 视图相同。
+
+## 3. 函数的登记：pg_proc
+
+`pg_catalog.pg_proc` 每个函数签名一行：同名函数的每个重载各占一行，`pronargs` 是参数个数，`proargnames`、`proargtypes` 与 `prorettype` 描述签名，`prokind` 区分普通函数（`f`）与聚合函数（`a`），`proretset` 为 `t` 的是返回多行的表函数或聚合。整个实例的函数总数与去重后的名字数：
+
+```sql
+USE analytics;
+SELECT count(*) AS overloads, count(DISTINCT proname) AS names FROM pg_catalog.pg_proc;
+```
+
+```text
+SET
+ overloads | names
+-----------+-------
+      3417 |  1310
+(1 row)
+```
+
+按函数名聚合看聚合函数与普通函数的重载各有多少：
+
+```sql
+SELECT prokind, count(*) AS overloads FROM pg_catalog.pg_proc WHERE proname IN ('sum', 'count', 'rank', 'generate_series', 'now') GROUP BY prokind ORDER BY prokind;
+```
+
+```text
+ prokind | overloads
+---------+-----------
+ a       |        10
+ f       |        13
+(2 rows)
+```
+
+一个名字对应多种调用方式时，`pg_proc` 按参数个数与返回形态分别登记。`generate_series` 既有返回单行的形态，也有 `proretset = t` 的多行形态，只看名字会误以为是重复行：
+
+```sql
+SELECT proname, prokind, proretset, pronargs FROM pg_catalog.pg_proc WHERE proname = 'generate_series' ORDER BY proretset, pronargs;
+```
+
+```text
+     proname     | prokind | proretset | pronargs
+-----------------+---------+-----------+----------
+ generate_series | f       | f         |        1
+ generate_series | f       | f         |        2
+ generate_series | f       | f         |        2
+ generate_series | f       | f         |        3
+ generate_series | f       | f         |        3
+ generate_series | f       | f         |        3
+ generate_series | f       | t         |        1
+ generate_series | f       | t         |        2
+ generate_series | f       | t         |        3
+ generate_series | f       | t         |        3
+ generate_series | f       | t         |        3
+(11 rows)
+```
+
+- 同一 `proname` 的 `prokind` 与 `proretset` 组合决定它能不能当聚合或表函数用：`rank` 在 `pg_proc` 里是 `prokind = f` 的普通函数，按窗口函数调用时由语法层处理；`sum`、`count` 是 `a`。
+- 函数重载按参数个数与类型区分：只按名字查会拿到多行，再按 `pronargs` 或 `proargtypes` 收窄。
+- 自建宏在 `pg_proc` 里同样有记录，返回文本用 `pg_get_functiondef(oid)` 读，见[宏完整指南](/sql-language/guides/macros/)。
+
+看一个具体签名的参数名与参数类型。`proargnames` 是参数名数组，`proargtypes` 是各参数的类型；宏形态函数的参数类型列为空，`prorettype` 为空表示返回类型由表达式推断：
+
+```sql
+SELECT proname, proargnames, proargtypes, prorettype FROM pg_catalog.pg_proc WHERE proname IN ('format_type', 'pg_get_indexdef', 'pg_typeof') AND pronargs > 0 ORDER BY proname, pronargs;
+```
+
+```text
+     proname     |         proargnames          |   proargtypes    | prorettype
+-----------------+------------------------------+------------------+------------
+ format_type     | {type_oid,typemod}           | {NULL,NULL}      |
+ pg_get_indexdef | {index_oid,column_no,pretty} | {NULL,NULL,NULL} |
+ pg_typeof       | {expression}                 | {NULL}           |
+(3 rows)
+```
+
+- 参数名来自 `proargnames`，与 `pg_get_function_arguments(oid)` 拼出的签名一致（后者把名字与类型拼成一段文本，见[系统信息函数完整指南](/sql-language/guides/system-information-functions/)）。
+- 编译进实例的内置函数（`now`、`version`）的 `prorettype` 有值；宏形态函数的返回类型留空，调用时才知道类型。
+
+## 4. 定义文本与类型、会话函数
+
+`pg_get_indexdef` 与 `pg_get_viewdef` 返回对象的重建文本，`pg_get_userbyid` 把对象所有者编号显示成名字。`pg_get_viewdef` 的第二个布尔参数是否美化在当前实现里返回同一份文本：
+
+```sql
+USE analytics;
+SELECT pg_get_indexdef('public.events_catalog_idx'::regclass) AS indexdef;
+SELECT pg_get_viewdef('public.events_catalog_view'::regclass, true) AS viewdef;
+SELECT pg_get_viewdef('public.events_catalog_view'::regclass, false) AS viewdef_no_pretty;
+SELECT pg_get_userbyid(0) AS owner;
+```
+
+```text
+SET
+                                       indexdef
+--------------------------------------------------------------------------------------
+ CREATE INDEX "events_catalog_idx" ON "public"."events_catalog_demo" USING BTREE (id)
+(1 row)
+
+                                                        viewdef
+-----------------------------------------------------------------------------------------------------------------------
+ CREATE VIEW public.events_catalog_view AS SELECT id, "label" FROM public.events_catalog_demo WHERE (region = 'east');
+(1 row)
+
+                                                   viewdef_no_pretty
+-----------------------------------------------------------------------------------------------------------------------
+ CREATE VIEW public.events_catalog_view AS SELECT id, "label" FROM public.events_catalog_demo WHERE (region = 'east');
+(1 row)
+
+ owner
+--------
+ hyleon
+(1 row)
+```
+
+- `pg_get_indexdef` 的定义与 `pg_indexes.indexdef` 相同，带 `USING BTREE`；视图定义里的列名与过滤条件由系统补上引号与括号，不要按手写文本比对。
+- `pg_get_userbyid` 对任意 OID 返回同一个用户名，不表示对象的所有者；对象所有者列的取值不随当前登录用户变化，不要把它当作鉴权依据。
+- `pg_get_indexdef` 与 `pg_get_viewdef` 收到无法解析成对象的字符串时返回空值而不是报错，排查见“7. 错误分支”。
+
+`pg_typeof` 返回表达式的类型名，`format_type` 把类型 OID 显示成名字。`pg_typeof` 对字面量按推断类型返回：整数是 `integer`、字符串是 `varchar`、小数是带精度的 `decimal`：
+
+```sql
+SELECT pg_typeof(1) AS int_literal, pg_typeof('x') AS text_literal, pg_typeof(1.5) AS numeric_literal, pg_typeof(CAST(1 AS BIGINT)) AS cast_bigint, pg_typeof(current_date) AS date_kw, pg_typeof(now()) AS now_kw;
+SELECT format_type(16, -1) AS b, format_type(23, -1) AS i4, format_type(20, -1) AS i8, format_type(1043, -1) AS vc, format_type(1700, -1) AS num, format_type(1007, -1) AS arr;
+```
+
+```text
+ int_literal | text_literal | numeric_literal | cast_bigint | date_kw |          now_kw
+-------------+--------------+-----------------+-------------+---------+--------------------------
+ integer     | varchar      | decimal(2,1)    | bigint      | date    | timestamp with time zone
+(1 row)
+
+  b   |  i4  |  i8  |   vc    |   num   |  arr
+------+------+------+---------+---------+--------
+ bool | int4 | int8 | varchar | numeric | int4[]
+(1 row)
+```
+
+- 字面量 `1.5` 的数字类型是 `decimal(2,1)`，精度随字面量位数变化；`CAST` 后才是固定类型。
+- `format_type` 常见映射：`16 → bool`、`23 → int4`、`20 → int8`、`1043 → varchar`、`1700 → numeric`、`1007 → int4[]`；未知 OID 返回空值。`format_type(25, -1)`（`text`）同样返回空值，`varchar` 用 `1043`。
+- `pg_typeof`（`typeof`）与 `format_type` 的回显风格不同：`pg_typeof` 给 `integer`、`decimal(2,1)` 这类 SQL 名，`format_type` 给 `int4`、`numeric` 这类内部名。
+- 查某张表上声明过的类型时，`pg_type` 的 `typnamespace` 指向 `public` schema 的 OID 才只列本 schema 的类型；不加过滤时 `pg_type` 列出实例全部类型（本页实例 `count(*)` 为 41 行，其中 1 行是枚举、40 行是基类型）。`pg_enum` 按 `enumtypid` 列枚举的取值与顺序，见[类型 OID 与登记类型实测](/sql-language/guides/registration-types-and-oid-resolution/)。
+
+会话与设置：`current_database()`、`current_schema()` 与 `current_schemas(false)` 给当前 catalog 与搜索路径，`current_setting('名')` 读会话设置，与 `SHOW` 同源：
+
+```sql
+USE analytics;
+SELECT current_setting('search_path') AS search_path, current_setting('TimeZone') AS timezone, current_setting('default_transaction_read_only') AS read_only;
+SELECT current_database() AS db, current_schema() AS current_schema, current_schemas(false) AS schemas;
+```
+
+```text
+SET
+   search_path    | timezone | read_only
+------------------+----------+-----------
+ analytics.public | UTC      | off
+(1 row)
+
+    db     | current_schema | schemas
+-----------+----------------+----------
+ analytics | public         | {public}
+(1 row)
+```
+
+- 执行 `USE analytics;` 后 `search_path` 是 `analytics.public`，`current_schemas(false)` 只有 `{public}`；`current_schemas(true)` 还带隐式的 `main` 与 `pg_catalog`，次序与重复次数不要依赖，见[会话上下文与会话身份实测](/sql-language/guides/session-context/)。
+- `current_setting('no_such_setting')` 返回 `42704`，用 `SHOW` 读同一个未知名返回 `42P01`（`SHOW` 按对象名解析），两个错误码不要混用；`set_config` 是设置函数的兼容入口，对支持的设置名同样返回值，见[系统、序列与辅助函数](/sql-language/function-guides/system-and-utility/)。
+
+## 5. 元数据、角色与设置视图
+
+catalog 与 schema 的登记形态：`pg_database` 每个 catalog 一行，`pg_namespace` 每个 schema 一行，`pg_relations` 汇总 database、schema、table 三类对象的生命周期状态：
+
+```sql
+USE analytics;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname IN ('analytics', 'hyleon') ORDER BY datname;
+SELECT nspname, nscatalog, state FROM pg_catalog.pg_namespace WHERE nspname = 'public' ORDER BY nscatalog;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+  datname  | state
+-----------+-------
+ analytics | live
+ hyleon    | live
+(2 rows)
+
+ nspname | nscatalog | state
+---------+-----------+-------
+ public  | analytics | live
+(1 row)
+
+ object_type |     object_name     | state
+-------------+---------------------+-------
+ database    | analytics           | live
+ schema      | public              | live
+ table       | events_catalog_demo | live
+(3 rows)
+```
+
+- `pg_database` 与 `pg_relations` 的行随已注册的 catalog 变化，示例只用 `analytics` 过滤；`pg_namespace` 的列名随版本变化，先 `DESCRIBE pg_catalog.pg_namespace` 核对再用。
+- catalog 级与 schema 级语句、删除与恢复的状态变化见[数据库操作指南](/sql-language/guides/databases/)与[运维定位与修复完整指南](/sql-language/guides/operational-recovery/)。
+
+角色与设置：`pg_roles` 每行一个角色，`rolconnlimit` 为 `-1` 表示不限连接数；`pg_settings` 每个设置一行，`source` 为 `default` 表示当前值是默认值。`pg_am` 登记访问方法：
+
+```sql
+USE analytics;
+SELECT rolname, rolcanlogin, rolconnlimit FROM pg_catalog.pg_roles ORDER BY rolname;
+SELECT name, setting, vartype, source FROM pg_catalog.pg_settings WHERE name = 'search_path';
+SELECT amname, amtype FROM pg_catalog.pg_am ORDER BY amname;
+```
+
+```text
+SET
+ rolname | rolcanlogin | rolconnlimit
+---------+-------------+--------------
+ hyleon  | t           |           -1
+(1 row)
+
+    name     |     setting      | vartype | source
+-------------+------------------+---------+---------
+ search_path | analytics.public | VARCHAR | default
+(1 row)
+
+ amname | amtype
+--------+--------
+ art    | i
+ lance  | t
+(2 rows)
+```
+
+- 角色、权限相关函数见[系统信息函数完整指南](/sql-language/guides/system-information-functions/)；设置的作用域与回滚见 [SQL 设置完整指南](/sql-language/guides/sql-settings/)。
+
+## 6. 会话状态与准备语句
+
+`pg_prepared_statements` 只看当前会话：每一条 `PREPARE` 在这里有一行，`statement` 是规范化后的语句文本，`parameter_types` 是参数类型，未指定类型时显示 `UNKNOWN`；`EXECUTE` 之后 `DEALLOCATE` 删除该行：
+
+```sql
+USE analytics;
+PREPARE stmt_catalog AS SELECT id FROM public.events_catalog_demo WHERE id = $1;
+SELECT name, statement, parameter_types, from_sql FROM pg_catalog.pg_prepared_statements WHERE name = 'stmt_catalog';
+EXECUTE stmt_catalog(2);
+DEALLOCATE stmt_catalog;
+SELECT count(*) AS remaining FROM pg_catalog.pg_prepared_statements WHERE name = 'stmt_catalog';
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+     name     |                         statement                         | parameter_types | from_sql
+--------------+-----------------------------------------------------------+-----------------+----------
+ stmt_catalog | SELECT id FROM public.events_catalog_demo WHERE (id = $1) | {UNKNOWN}       |
+(1 row)
+
+ id
+----
+  2
+(1 row)
+
+DROP STMT_CATALOG
+ remaining
+-----------
+         0
+(1 row)
+```
+
+- `PREPARE` 返回 `Success` 结果集，`DEALLOCATE` 的命令标签是 `DROP STMT_CATALOG`（名字大写）；`EXECUTE` 照常返回结果集。
+- `statement` 里的 `$1` 被保留，`WHERE (id = $1)` 的括号是系统规范化加的；断言语句文本时只匹配前缀，不要逐字比对。
+- 预处理语句的作用域与错误分支见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)；一个会话里的 `PREPARE` 在另一个会话看不到。
+
+权限判断函数都是“传入对象名或 OID、返回布尔值”的形式；当前实例只有一个角色 `hyleon`，对存在的对象一律返回 `t`，不能拿它们判断权限是否被收回：
+
+```sql
+USE analytics;
+SELECT has_table_privilege('public.events_catalog_demo', 'SELECT') AS table_select,
+       has_schema_privilege('public', 'USAGE') AS schema_usage,
+       has_database_privilege('analytics', 'CONNECT') AS database_connect;
+SELECT pg_has_role('hyleon', 'USAGE') AS is_member;
+```
+
+```text
+SET
+ table_select | schema_usage | database_connect
+--------------+--------------+------------------
+ t            | t            | t
+(1 row)
+
+ is_member
+-----------
+ t
+(1 row)
+```
+
+可见性函数：`pg_table_is_visible`、`pg_type_is_visible` 与 `pg_function_is_visible` 对当前搜索路径下的对象返回 `t`：
+
+```sql
+USE analytics;
+SELECT pg_table_is_visible('public.events_catalog_demo'::regclass) AS demo_visible,
+       pg_type_is_visible(23) AS int4_visible,
+       pg_function_is_visible('now'::regproc) AS now_visible;
+```
+
+```text
+SET
+ demo_visible | int4_visible | now_visible
+--------------+--------------+-------------
+ t            | t            | t
+(1 row)
+```
+
+## 7. 错误分支与限制
+
+`'public.no_such_table'::regclass` 把无法解析成对象的字符串解析成 `NULL` 而不是报错，后续函数拿到 `NULL` 时返回空值；要区分对象不存在，先用 `pg_class` 或 `pg_relations` 确认：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS found FROM pg_catalog.pg_class WHERE relname = 'no_such_table';
+SELECT pg_get_viewdef('public.no_such_table'::regclass, true) AS def;
+```
+
+```text
+SET
+ found
+-------
+     0
+(1 row)
+
+ def
+-----
+
+(1 row)
+```
+
+- `pg_get_indexdef`、`pg_get_viewdef` 与 `pg_relation_size` 收到不存在的对象名都返回空值或 0，不报错；不要把空值当成“定义为空”。`'public.no_such_table'::regclass` 本身不报错，解析结果是 `NULL`，所以要先查 `pg_class` 再调用。
+- 未知设置名：`current_setting('no_such_setting')` 返回 `42704`；未知函数名或参数个数对不上返回 `42883`；`has_table_privilege` 之类的 `has_*_privilege` 只支持两种参数个数，传错个数返回 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT current_setting('no_such_setting');
+-- ERROR: 42704
+```
+
+```text
+ERROR:  42704
+```
+
+```sql
+\set VERBOSITY sqlstate
+SELECT pg_no_such_function();
+-- ERROR: 42883
+```
+
+```text
+ERROR:  42883
+```
+
+```sql
+\set VERBOSITY sqlstate
+SELECT has_table_privilege('public.events_catalog_demo');
+-- ERROR: 42804
+```
+
+```text
+ERROR:  42804
+```
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `42704` | `current_setting('未知名')`、`set_config('未知名', ...)` | 查[配置索引](/appendixes/config-index/)确认设置名 |
+| `42883` | 函数名不存在、参数个数或类型与签名对不上 | 查 `pg_proc` 的 `proname`、`pronargs` 与 `proargtypes` 确认签名 |
+| `42804` | `has_table_privilege` 等 `has_*_privilege` 的参数个数不在支持范围内 | 按两参数或三参数形态传参 |
+| 不报错返回空值 | `pg_get_indexdef`、`pg_get_viewdef`、`pg_relation_size` 收到不存在的对象名 | 先用 `pg_class` 或 `pg_relations` 确认对象存在 |
+| 不报错返回 `t` | `has_*_privilege`、`pg_has_role` 对存在的对象 | 权限当前只有一个角色，不要把它当授权依据 |
+
+## 8. 清理示例
+
+删除本页的对象按依赖顺序：视图、序列、索引先于表，`PURGE TABLE` 物理清理后表名不再出现：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP VIEW IF EXISTS public.events_catalog_view;
+DROP SEQUENCE IF EXISTS public.events_catalog_seq;
+DROP INDEX IF EXISTS events_catalog_idx;
+DROP TABLE IF EXISTS public.events_catalog_demo;
+PURGE TABLE IF EXISTS public.events_catalog_demo;
+SELECT relname FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname;
+```
+
+```text
+SET
+DROP VIEW
+DROP SEQUENCE
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ relname
+---------
+(0 rows)
+```
+
+- `DROP DATABASE analytics;` 要在切回默认 catalog 之后执行；本页保留数据库，方便继续做其他查询。
+- 清理后重跑“准备示例对象”一段即可恢复同一套对象；`PURGE TABLE` 之后的 `DROP TABLE IF EXISTS` 是空操作，输出见本段。
+
+## 9. 核对清单
+
+| 核对项 | 语句 | 期望 |
+| --- | --- | --- |
+| 对象是否登记 | `SELECT relname, relkind FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname;` | 表、索引、序列、视图各一行，`relkind` 对应 `r`、`i`、`S`、`v` |
+| 索引定义 | `SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events_catalog_demo';` | 一行，含 `USING BTREE` |
+| 索引与表行数一致 | `SELECT rows_indexed FROM pg_catalog.pg_index WHERE indrelid = 'public.events_catalog_demo'::regclass;` | 等于表行数 `3` |
+| 表的数据位置与版本 | `SELECT table_name, location, dataset_version, fragments FROM pg_catalog.hyleon_table WHERE catalog_name = 'analytics';` | 一行，`location` 与部署存储位置一致 |
+| 函数签名 | `SELECT proname, pronargs, proargtypes FROM pg_catalog.pg_proc WHERE proname = 'format_type' ORDER BY pronargs;` | 每个重载一行 |
+| 视图数量 | `SELECT count(*) FROM pg_catalog.pg_views WHERE schemaname = 'pg_catalog';` | 与当前版本的视图数一致（本页为 54） |
+| 当前搜索路径 | `SELECT current_setting('search_path');` | `USE analytics` 之后是 `analytics.public` |
+
+## 相关
+
+- [system catalog](/internals/system-catalogs/)
+- [系统视图索引](/appendixes/system-view-index/)
+- [系统信息函数完整指南](/sql-language/guides/system-information-functions/)
+- [用 SQL 查看元数据存储中的对象记录实测](/sql-language/guides/browsing-the-metadata-store/)
+- [类型 OID 与登记类型实测](/sql-language/guides/registration-types-and-oid-resolution/)
+- [数据库操作指南](/sql-language/guides/databases/)
+- [约束完整指南](/sql-language/guides/constraints/)
+- [SQL 语言指南](/sql-language/guides/)

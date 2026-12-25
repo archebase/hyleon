@@ -1,0 +1,528 @@
+---
+title: 向量检索
+description: lance_vector_search 的语法、参数、返回列、向量索引类型与限制，附逐块实测输出。
+sidebar:
+  order: 7
+---
+
+## 本页范围
+
+`lance_vector_search` 是表函数：按查询向量做 KNN（k-nearest neighbours，近邻）检索，返回命中的行，并追加一列 `_distance`。本页给它的语法、参数、返回列与向量索引的写法；带索引时是近似检索，没有索引时扫描数据。索引类型、度量取舍、覆盖维护与调参顺序见[向量检索完整指南](/sql-language/guides/vector-search/)，检索原理见[检索是怎么工作的](/sql-language/how-retrieval-works/)，相关语句见 [CREATE INDEX](/sql-language/ddl/create-index/)、[SHOW INDEXES](/sql-language/other-statements/show-indexes/) 与[全文检索](/sql-language/full-text-search/)。
+
+本页示例在 `analytics` 库的 `public` schema 下执行，前面几节的准备块可以整块重跑。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误块先 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。`MetricsJSON`、`size_bytes`、数据版本与索引路径中的实例目录随实例、数据与执行历史变化，正文只说明字段含义。
+
+## 语法
+
+```text
+lance_vector_search(<path>, <vector_column>, <query_vector>
+                    [, k => 10, nprobes => N, refine_factor => N,
+                       use_index => true, prefilter => false,
+                       filter => '<predicate>', explain_verbose => false])
+```
+
+| 形式 | 写法 |
+| --- | --- |
+| 位置参数 | 前三个必需，依次为数据集、向量列与查询向量。 |
+| 命名参数 | `name => value` 形式，可任意顺序、按需省略；全部有默认值。 |
+| 表函数调用 | 出现在 `FROM` 子句里，可配 `WHERE`、`ORDER BY` 与 `LIMIT`。 |
+
+## 参数
+
+位置参数：
+
+| 参数 | 类型 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `<path>` | VARCHAR | 表名或数据集路径。表名按 `search_path` 解析，可写 `catalog.schema.table`。 | 表或列不存在返回 `58030`。 |
+| `<vector_column>` | VARCHAR | 向量列名，必须是定长数组 `FLOAT[N]` 或 `DOUBLE[N]`。 | 列是普通列或变长列表返回 `58030`。 |
+| `<query_vector>` | `FLOAT[]` 或 `DOUBLE[]` | 查询向量，维度必须与列一致，不能为空。 | 维度不符返回 `58030`；空数组返回 `22P02`。 |
+
+命名参数：
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `k` | BIGINT | 10 | 返回行数上限，必须大于 0。 |
+| `nprobes` | BIGINT | 未指定 | 查询时探测的分区数；越大召回越高、延迟越大。 |
+| `refine_factor` | BIGINT | 未指定 | 对候选行重排的倍数；越大召回越高。 |
+| `use_index` | BOOLEAN | `true` | 为 `true` 时走向量索引；没有索引时回退扫描，不报错。 |
+| `prefilter` | BOOLEAN | `false` | 为 `true` 时先过滤再检索，配合外层 `WHERE` 使用。 |
+| `filter` | VARCHAR | 无 | 过滤谓词字符串，只在挂载为 catalog 的表（namespace-backed）上可用。 |
+| `explain_verbose` | BOOLEAN | `false` | 在 `EXPLAIN` 的绑定计划里输出更详细的检索明细。 |
+
+- `k => 0` 返回 `22P02`；`k` 大于行数时返回全部行。
+- `filter` 用在普通表上返回 `22P02`；挂载表上开了 `prefilter` 却没给 `filter` 也返回 `22P02`。
+- `nprobes` 与 `refine_factor` 只影响近似检索的召回与代价，不改变结果形状。
+
+## 描述
+
+- 位置参数选择数据集与向量列；命名参数控制候选数量、是否用索引与过滤时机。
+- 返回数据集自身的全部列，再加一列 `_distance`（FLOAT）。结果顺序不保证，取最近的几行要写 `ORDER BY _distance`。
+- 默认度量是 `l2`，`_distance` 是欧氏距离的平方；索引的 `metric_type` 决定实际度量：`cosine` 返回 `1 - 余弦相似度`，`dot` 返回 `1 - 点积`。换度量要删掉并重建索引。
+- 没有索引时逐行计算距离，结果是精确的；有索引时是近似检索。
+- `use_index => false` 强制扫描，适合作精确基线；生产大表不要这样跑。
+
+## 向量列
+
+向量列声明成定长数组，元素类型写 `FLOAT` 或 `DOUBLE`。变长 `DOUBLE[]` 能读写，但不能当向量列检索或建索引，返回 `58030`。
+
+先建 `analytics` 库、切进去，建带 `FLOAT[4]` 列的表并写入三行；下面各节都基于这张表：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id        BIGINT,
+  label     VARCHAR,
+  embedding FLOAT[4]
+);
+INSERT INTO public.events VALUES
+  (1, 'one',   [0.1, 0.2, 0.3, 0.4]::FLOAT[4]),
+  (2, 'two',   [0.9, 0.1, 0.1, 0.5]::FLOAT[4]),
+  (3, 'three', [0.4, 0.3, 0.2, 0.1]::FLOAT[4]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `DROP TABLE` 与 `PURGE TABLE` 让准备块可重跑；不 `PURGE` 就重建同名表返回 `42P07`。
+- 向量列必须声明成 `FLOAT[N]` 或 `DOUBLE[N]`；写入向量的长度要与声明维度一致，服务端不补齐也不截断。
+- 定长数组读回仍是定长数组；类型映射见[数据类型](/sql-language/data-types/)。
+
+## 不带索引的近邻检索
+
+没有索引时按全表扫描做精确检索。查询向量与第 `1` 行相同，第 `3` 行最近，第 `2` 行最远：
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search(
+  'analytics.public.events', 'embedding',
+  [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  k => 5)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+------------
+  1 |          0
+  3 | 0.20000002
+  2 |  0.6999999
+(3 rows)
+```
+
+- `_distance` 是平方距离：第 `1` 行与查询向量相同为 `0`，第 `3` 行四个维度各差 `0.3`、`0.1`、`0.1`、`0.3`，平方和 `0.2`（显示值带浮点舍入），第 `2` 行平方和 `0.7`。阈值也按平方设。
+- 返回顺序不保证；固定顺序写 `ORDER BY _distance, id`。
+- 不要用 `ORDER BY list_distance(...) LIMIT k` 检索：那是全表扫描加排序，用不上索引。pgvector 的 `l2_distance`、`inner_product`、`cosine_similarity` 与 `<->` 都不存在。
+- 空查询向量报 `22P02`，向量长度与列不一致报 `58030`（见[错误分支](#错误分支)）。
+
+## 建索引
+
+在 `embedding` 上建单列 `IVF_FLAT` 索引，一个分区。`CREATE INDEX` 返回 `Mode`、`Target`、`MetricsJSON` 三列；`SHOW INDEXES` 的 `details` 显示被接受的构建参数：
+
+```sql
+CREATE INDEX events_idx ON analytics.public.events
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type |  columns  | rows_indexed | size_bytes |                 details
+------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_idx | IVF_FLAT   | embedding |            3 |       1144 | {"num_partitions":1,"metric_type":"L2"}
+(1 row)
+```
+
+- `Target` 是表在服务端的路径，随部署变化；`MetricsJSON` 是本次构建的版本前后、`rows_indexed` 与 `size_bytes`，随实例与执行历史变化。
+- `details` 回显被接受的 `WITH` 选项；`rows_indexed` 是索引覆盖的活跃行数，拿它和表行数核对。
+- 不带 `WITH` 时用默认参数：`metric_type = 'l2'`、`num_partitions = 256`；行数少时把 `num_partitions` 设小。
+- `WITH` 选项或 `metric_type` 不在放行表里返回 `58030`（见[错误分支](#错误分支)）。
+
+## 带索引检索
+
+同样的查询走索引时结果一致；`use_index => false` 强制扫描作为精确基线；`nprobes` 与 `refine_factor` 只影响召回与代价：
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search(
+  'analytics.public.events', 'embedding',
+  [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  k => 3)
+ORDER BY _distance, id;
+SELECT id, _distance
+FROM lance_vector_search(
+  'analytics.public.events', 'embedding',
+  [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  k => 3, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+------------
+  1 |          0
+  3 | 0.20000002
+  2 |  0.6999999
+(3 rows)
+
+ id | _distance
+----+------------
+  1 |          0
+  3 | 0.20000002
+  2 |  0.6999999
+(3 rows)
+```
+
+- 建索引后，带索引与扫描两条路径的结果要核对一致；小表上常常相同。
+- 索引名在实例内唯一；换成别的度量要删掉旧索引再重建。
+- 索引覆盖新写入的 fragment 需要维护（`CREATE INDEX` 的 `mode` 选项），见[索引完整指南](/sql-language/guides/indexes/)。
+
+## 过滤
+
+`prefilter => true` 把外层 `WHERE` 当作前置过滤：先按条件缩小范围再检索。`filter` 参数只在挂载为 catalog 的表上可用，普通表用外层 `WHERE`：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT id, _distance
+FROM lance_vector_search(
+  'analytics.public.events', 'embedding',
+  [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  k => 3, prefilter => true)
+WHERE id = 3
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+------------
+  3 | 0.20000002
+(1 row)
+```
+
+普通表上用 `filter` 返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], k => 3, filter => 'id = 1');
+```
+
+```text
+ERROR:  22P02
+```
+
+- `prefilter => false`（默认）先取 `k` 行再按 `WHERE` 过滤，返回行数可能少于 `k`；`prefilter => true` 先过滤再检索。
+- 挂载表上用 `filter` 时，`prefilter => true` 必须同时给 `filter`，否则返回 `22P02`。
+
+## 距离度量
+
+`_distance` 的含义由索引的 `metric_type` 决定：`l2` 返回平方欧氏距离，`cosine` 返回 `1 - 余弦相似度`，`dot` 返回 `1 - 点积`。度量随索引固定，换度量要重建索引：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS metric_demo_idx;
+DROP TABLE IF EXISTS public.metric_demo;
+PURGE TABLE IF EXISTS public.metric_demo;
+CREATE TABLE public.metric_demo (id BIGINT, embedding FLOAT[2]);
+INSERT INTO public.metric_demo VALUES
+  (1, [1.0, 0.0]),
+  (2, [0.0, 1.0]),
+  (3, [0.9, 0.1]);
+CREATE INDEX metric_demo_idx ON public.metric_demo
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'cosine');
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.metric_demo', 'embedding', [1.0, 0.0]::FLOAT[2], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                     Target                     |                                                                                                                  MetricsJSON
+--------+------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/metric_demo.lance | {"mode":"create","index_name":"metric_demo_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1152,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.006116271
+  2 |           1
+(3 rows)
+```
+
+- 用 `cosine` 时，与查询向量同向的第 `1` 行距离为 `0`，正交的第 `2` 行为 `1`，第 `3` 行与查询夹一个小角，距离很小。
+- 用 `dot` 时 `_distance = 1 - 点积`；`[2, 0]·[1, 0] = 2`，距离是 `-1`。
+- 三种度量的实测对比与取舍见[向量检索完整指南](/sql-language/guides/vector-search/)。
+
+## 判断走没走索引
+
+用 `EXPLAIN (FORMAT JSON)` 读 `physical_plan` 里的 `extra_info`：本次的 `k`、`nprobes`、`refine_factor`、查询维度、是否用索引、是否 prefilter 与下推的过滤条件都在这里，绑定计划的节点名也在其中。普通 `EXPLAIN` 只显示算子名：
+
+```sql
+EXPLAIN SELECT id FROM lance_vector_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3, 0.4]::DOUBLE[4], k => 3);
+```
+
+```text
+  explain_key  |                 explain_value
+---------------+------------------------------------------------
+ physical_plan | LanceVectorSearch_1, path=events.lance, rows=1+
+               |
+(1 row)
+```
+
+带索引且 `use_index => true` 时，绑定计划里出现 `ANNSubIndex`（带 `name`、`k` 与 `metric`）与 `ANNIvfPartition`：
+
+```sql
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_vector_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3, 0.4]::DOUBLE[4], k => 3);
+```
+
+```text
+  explain_key  |                                                                explain_value
+---------------+---------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | [                                                                                                                                          +
+               |     {                                                                                                                                      +
+               |         "name": "LANCE_VECTOR_SEARCH",                                                                                                     +
+               |         "children": [],                                                                                                                    +
+               |         "extra_info": {                                                                                                                    +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",                                                                     +
+               |             "Lance Search Backend": "dataset_scan",                                                                                        +
+               |             "Lance Vector Column": "embedding",                                                                                            +
+               |             "Lance K": "3",                                                                                                                +
+               |             "Lance Nprobes": "0",                                                                                                          +
+               |             "Lance Refine Factor": "0",                                                                                                    +
+               |             "Lance Query Dim": "4",                                                                                                        +
+               |             "Lance Prefilter": "false",                                                                                                    +
+               |             "Lance Use Index": "true",                                                                                                     +
+               |             "Lance Explain Verbose": "false",                                                                                              +
+               |             "Lance Dataset Cache Hit": "false",                                                                                            +
+               |             "Lance Pushed Filter Parts": "0",                                                                                              +
+               |             "Lance Filter IR Bytes (Bind)": "0",                                                                                           +
+               |             "Lance Plan (Bind)": [                                                                                                         +
+               |                 "ProjectionExec: expr=[id@2 as id, label@3 as label, embedding@4 as embedding, _distance@0 as _distance]",                 +
+               |                 "  LanceRead: uri=tmp/hyleon-example/analytics/events.lance/data, projection=[id, label, embedding], source=stream(_rowid)",+
+               |                 "    SortExec: TopK(fetch=3), expr=[_distance@0 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]",  +
+               |                 "      ANNSubIndex: name=events_idx, k=3, deltas=1, metric=L2",                                                            +
+               |                 "        ANNIvfPartition: uuid=966ec612-74a1-4917-a9ec-d0bf3460ca65, minimum_nprobes=1, maximum_nprobes=None, deltas=1"    +
+               |             ],                                                                                                                             +
+               |             "Projections": "id",                                                                                                           +
+               |             "Estimated Cardinality": "1"                                                                                                   +
+               |         }                                                                                                                                  +
+               |     }                                                                                                                                      +
+               | ]
+(1 row)
+```
+
+- 计划里的路径、`uuid` 与 `deltas` 随实例与数据变化；判断走没走索引看节点名即可。
+- 没有索引或 `use_index => false` 时，绑定计划里出现的是 `KNNVectorDistance: metric=l2` 扫描节点（外层还多一个 `FilterExec: _distance IS NOT NULL`），其余字段相同。
+- 小表上带索引与扫描的结果可能相同；`use_index => false` 作精确基线，再调 `nprobes` 与 `refine_factor`。
+- 表上有哪些索引，用 `SHOW INDEXES FROM <表名>` 查，或读 `pg_index`、`pg_indexes`；覆盖情况看 `pg_catalog.hyleon_index`。
+
+## 向量索引类型
+
+| 索引类型 | 可用参数 |
+| --- | --- |
+| `IVF_FLAT` | `metric_type`、`num_partitions`、`version`。 |
+| `IVF_PQ` | 在 `IVF_FLAT` 之外加 `num_bits`、`num_sub_vectors`、`max_iterations`。 |
+| `IVF_RQ` | 在 `IVF_FLAT` 之外加 `num_bits`。 |
+| `IVF_SQ` | 在 `IVF_FLAT` 之外加 `num_bits`、`sample_rate`。 |
+| `IVF_HNSW_FLAT` | 在 `IVF_FLAT` 之外加 `hnsw_m`、`hnsw_ef_construction`、`hnsw_max_level`、`hnsw_prefetch_distance`。 |
+| `IVF_HNSW_PQ` | 在 `IVF_PQ` 与 `IVF_HNSW_FLAT` 的参数之外，再加四个 `hnsw_*` 参数。 |
+| `IVF_HNSW_SQ` | 在 `IVF_SQ` 与 `IVF_HNSW_FLAT` 的参数之外，再加四个 `hnsw_*` 参数。 |
+
+默认值：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `metric_type` | `l2` | 距离度量，也接受 `cosine`、`dot`。 |
+| `num_partitions` | 256 | IVF 分区数。 |
+| `num_bits` | 8 | 量化位数。 |
+| `num_sub_vectors` | 16 | 乘积量化的子向量数。 |
+| `max_iterations` | 50 | 训练迭代次数。 |
+| `sample_rate` | 256 | 标量量化的采样率。 |
+| `hnsw_m` | 20 | HNSW 每个节点的连接数。 |
+| `hnsw_ef_construction` | 150 | HNSW 建图时的候选列表长度。 |
+| `hnsw_max_level` | 7 | HNSW 图的最大层数。 |
+| `hnsw_prefetch_distance` | 2 | HNSW 建图时的预取距离。 |
+| `version` | `v3` | 索引文件版本，另接受 `legacy`。 |
+
+- `IVF_PQ` 的 `num_sub_vectors` 必须整除向量维度；维度是 4 时默认 16 会失败，要显式写 `num_sub_vectors = 2`。训练要求至少 256 行。
+- `IVF_RQ` 要求向量维度能被 8 整除。
+- IVF 训练的分区数要小于行数，行数少时调小 `num_partitions`。
+
+## 改列类型
+
+改向量列类型会重写列数据，必须先删掉该列上的索引；带索引直接改返回 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+ALTER TABLE analytics.public.events ALTER COLUMN embedding TYPE DOUBLE[4];
+```
+
+```text
+ERROR:  58030
+```
+
+先 `DROP INDEX` 删掉索引，再改类型，成功返回 `ALTER TABLE`：
+
+```sql
+DROP INDEX events_idx;
+ALTER TABLE analytics.public.events ALTER COLUMN embedding TYPE DOUBLE[4];
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+ALTER TABLE
+```
+
+改完按新类型重建索引，检索改用同维度的 `DOUBLE[4]` 查询向量：
+
+```sql
+CREATE INDEX events_idx ON analytics.public.events
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1);
+SHOW INDEXES FROM analytics.public.events;
+SELECT id, _distance
+FROM lance_vector_search(
+  'analytics.public.events', 'embedding',
+  [0.1, 0.2, 0.3, 0.4]::DOUBLE[4],
+  k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":8,"dataset_version_after":9,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1209,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type |  columns  | rows_indexed | size_bytes |       details
+------------+------------+-----------+--------------+------------+----------------------
+ events_idx | IVF_FLAT   | embedding |            3 |       1209 | {"num_partitions":1}
+(1 row)
+
+ id | _distance
+----+-----------
+  1 |         0
+  3 |       0.2
+  2 |       0.7
+(3 rows)
+```
+
+- `FLOAT[4]` 改成 `DOUBLE[4]` 后，`_distance` 用双精度计算：`0.2` 与 `0.7` 不再带浮点舍入尾巴。
+- 改类型前确认现有值都能转换；维度不一致或无法转换时 ALTER 失败。
+
+## 错误分支
+
+下面每条错误都来自本实例实测，`-- ERROR:` 后是 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3]::FLOAT[3], k => 3);
+-- ERROR: 22P02
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], k => 0);
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.events', 'label', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], k => 3);
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.events', 'missing', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], k => 3);
+-- ERROR: 42883
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding');
+```
+
+```text
+ERROR:  58030
+ERROR:  22P02
+ERROR:  58030
+ERROR:  58030
+ERROR:  42883
+```
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `22P02` | `k` 为 0 或负数；查询向量是空数组；普通表上用 `filter`；挂载表上开了 `prefilter` 没给 `filter`。 | 传正的 `k`；传非空向量；把 `filter` 换成外层 `WHERE`；挂载表上同时给 `filter`。 |
+| `58030` | 查询维度与列不一致；向量列是普通列或变长列表；表或列不存在；`WITH` 选项或 `metric_type` 被拒；带索引直接改列类型。 | 对齐维度；声明 `FLOAT[N]` 或 `DOUBLE[N]`；核对表名与 `search_path`；核对放行表；先删索引再改类型。 |
+| `42883` | 位置参数不足，函数签名不匹配。 | 补齐三个位置参数。 |
+
+- 错误消息是英文，SQLSTATE 是稳定的分类依据；本页只固定 SQLSTATE 与触发条件。
+- 建索引时 `WITH` 里写了该类型不放行的键，或 `metric_type` 取值非法，同样返回 `58030`。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 变长列表上当向量列检索或建索引 | 列是普通 list，不是定长数组 | 声明 `FLOAT[N]` 或 `DOUBLE[N]`，或用 `ALTER COLUMN TYPE` 转换 |
+| 无索引且 `use_index => true` | 回退全表扫描，不报错 | 建索引，或用扫描作基线 |
+| 结果行数少于 `k` | 外层 `WHERE` 先检索后过滤 | 调大 `k`，或用 `prefilter => true` |
+| 结果顺序不固定 | 表函数不保证顺序 | 写 `ORDER BY _distance, id` |
+| 距离值与预期不同 | 默认度量 `l2` 返回平方值，或索引度量不同 | 读 `SHOW INDEXES` 的 `details` |
+| 新写入的行未被索引覆盖 | 索引不自动覆盖新 fragment | 用 `CREATE INDEX` 的维护模式或重建索引 |
+| `IVF_PQ` 训练失败 | 行数不足 256 或 `num_sub_vectors` 不整除维度 | 改 `IVF_FLAT`、补行数或调 `num_sub_vectors` |
+| `filter` 在普通表上失败 | 只在挂载为 catalog 的表上可用 | 用外层 `WHERE` |
+
+## 相关
+
+- [向量检索完整指南](/sql-language/guides/vector-search/)
+- [检索是怎么工作的](/sql-language/how-retrieval-works/)
+- [全文检索](/sql-language/full-text-search/)
+- [混合检索](/sql-language/hybrid-search/)
+- [CREATE INDEX](/sql-language/ddl/create-index/)
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [数据类型](/sql-language/data-types/)
+- [DDL](/sql-language/ddl/)

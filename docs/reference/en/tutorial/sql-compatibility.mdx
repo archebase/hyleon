@@ -1,0 +1,609 @@
+---
+title: SQL compatibility
+description: "Quick start: check transaction, type, query and migration differences, branch on SQLSTATE and run upgrade regressions."
+sidebar:
+  order: 47
+---
+
+## Scope
+
+After [Common error troubleshooting](/en/tutorial/errors/), practise SQL compatibility checks: transaction boundaries, type mapping, INTERVAL columns, query boundaries, extension functions, session settings, migration rewrites and upgrade regression. See [SQL compatibility and differences](/en/appendixes/sql-compatibility/) for the full list, [Migration guide](/en/appendixes/migration-guide/) for steps and [Capability matrix](/en/appendixes/capability-matrix/) for support levels. Output here reuses measured type-mapping and INTERVAL examples captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+## 1. Transaction boundaries
+
+| Topic | Current behaviour | Handling |
+| --- | --- | --- |
+| Table, schema, index and column DDL inside explicit transactions | Commits or rolls back with the transaction | Keep such DDL in the transaction; database-level DDL and maintenance run under autocommit |
+| `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` | Syntax error `42601` | Nested logic or application compensation |
+| Cross-table atomic commits | Tables written in one transaction commit or roll back together | Rerun the whole transaction on failure instead of committing half the writes |
+| Failed transactions | Further statements return `25P02` | Roll back first, then retry |
+| Concurrency conflicts | Return `40001` | Retry whole transactions |
+| COMMIT/ROLLBACK outside transactions | Warning `25P01` plus command tag | Confirm whether inside explicit transactions |
+| `DELETE ... RETURNING` | Returns `0A000` | Query then delete, or use `MERGE ... RETURNING` |
+| `MERGE ... RETURNING` | Supported | Prefer it when rows must be returned |
+| Primary key and unique constraints | Primary-key tables overwrite by key on plain writes (later value wins); UNIQUE-only or unconstrained tables append duplicates; strict mode without a conflict strategy returns `0A000` | Use `ON CONFLICT` or strict uniqueness; strict mode without conflict strategy returns `0A000` and unique conflicts return `23505` |
+| `TRUNCATE` | Writes delete markers and commits a new version; participates in transactions, and rollback undoes the clear | Use `PURGE` and maintenance to reclaim data fully |
+| `RESTORE TABLE` | Does not restore deleted rows | Reimport row-level deletes |
+
+### 1.1 Transaction boundaries measured
+
+First check the state after a table is created and rolled back inside an explicit transaction, then test `SAVEPOINT` and `DELETE ... RETURNING`. `psql` does not stop on error by default, so `ROLLBACK` and the later statements still run:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.compat_tx;
+PURGE TABLE IF EXISTS public.compat_tx;
+BEGIN;
+CREATE TABLE public.compat_tx (id BIGINT);
+ROLLBACK;
+-- ERROR: 42601
+SAVEPOINT sp1;
+CREATE TABLE public.compat_tx (id BIGINT, label VARCHAR);
+INSERT INTO public.compat_tx VALUES (1, 'a');
+-- ERROR: 0A000
+DELETE FROM public.compat_tx WHERE id = 1 RETURNING id;
+DROP TABLE public.compat_tx;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+BEGIN
+CREATE TABLE
+ROLLBACK
+ERROR:  42601
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  0A000
+DROP TABLE
+```
+
+- `CREATE TABLE` inside an explicit transaction returns the `CREATE TABLE` command tag and leaves no object after `ROLLBACK`; `SAVEPOINT` returns `42601`; `DELETE ... RETURNING` returns `0A000`.
+- The later table creation runs under autocommit; `DROP TABLE` is independent of the transaction and runs normally.
+- The example assumes the `analytics` catalog already exists; see [Create a database](/en/tutorial/databases/) for how to create it.
+
+## 2. Type mapping
+
+Create a type probe table under `analytics.public`, insert one row and read it back; then query `information_schema.columns` and `DESCRIBE`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.t_migrate (
+  id BIGINT, c CHAR(3), t TEXT, ts TIMESTAMPTZ, v FLOAT[4], arr INTEGER[], u UINTEGER, d DECIMAL(10,2), j JSON
+);
+INSERT INTO public.t_migrate VALUES (1, 'abc', 'text', TIMESTAMPTZ '2026-07-01 10:00:00+00', [1,0,0,0]::FLOAT[4], [1,2]::INTEGER[], 3::UINTEGER, 9.99, '{"k":1}');
+SELECT id, c, t, ts, v, arr, u, d, j FROM public.t_migrate ORDER BY id;
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 't_migrate' ORDER BY ordinal_position;
+DESCRIBE public.t_migrate;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  c  |  t   |           ts           |     v     |  arr  | u |  d   |    j
+----+-----+------+------------------------+-----------+-------+---+------+---------
+  1 | abc | text | 2026-07-01 10:00:00+00 | {1,0,0,0} | {1,2} | 3 | 9.99 | {"k":1}
+(1 row)
+
+ column_name |        data_type
+-------------+--------------------------
+ id          | bigint
+ c           | character varying
+ t           | character varying
+ ts          | timestamp with time zone
+ v           | float4[]
+ arr         | int4[]
+ u           | bigint
+ d           | numeric
+ j           | jsonb
+(9 rows)
+
+ column_name |       column_type        | null | key | default | extra
+-------------+--------------------------+------+-----+---------+-------
+ id          | BIGINT                   | YES  |     |         |
+ c           | VARCHAR                  | YES  |     |         |
+ t           | VARCHAR                  | YES  |     |         |
+ ts          | TIMESTAMP WITH TIME ZONE | YES  |     |         |
+ v           | FLOAT[4]                 | YES  |     |         |
+ arr         | INTEGER[]                | YES  |     |         |
+ u           | UINTEGER                 | YES  |     |         |
+ d           | DECIMAL(10,2)            | YES  |     |         |
+ j           | JSON                     | YES  |     |         |
+(9 rows)
+```
+
+- `CHAR(3)` and `TEXT` show as `character varying` in system catalogs; length and fixed attributes are not preserved.
+- `TIMESTAMPTZ` shows as `timestamp with time zone`; names differ while semantics agree.
+- `FLOAT[4]` maps to `float4[]` and `INTEGER[]` to `int4[]`; fixed vectors stay fixed-length.
+- `UINTEGER` shows as `bigint` in system catalogs; clients read by bit width or cast explicitly.
+- `DECIMAL(10,2)` shows as `numeric` and `JSON` as `jsonb`.
+- `DESCRIBE` preserves declared type names, unlike catalogs; compare read-back text and declared precision across systems.
+- Implicit conversions happen only in safe directions; write explicit `CAST` or `TRY_CAST` when needed.
+
+## 3. INTERVAL columns
+
+`CREATE TABLE` with an `INTERVAL` column succeeds and reads back literal text with system catalog type `character varying`; but `CREATE OR REPLACE TABLE` with an `INTERVAL` column returns `58030` in measurements:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE TABLE public.t_interval (id BIGINT, iv INTERVAL);
+INSERT INTO public.t_interval VALUES (1, INTERVAL '1 day 02:03:04');
+SELECT id, iv FROM public.t_interval ORDER BY id;
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 't_interval' ORDER BY ordinal_position;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |       iv
+----+----------------
+  1 | 1 day 02:03:04
+(1 row)
+
+ column_name |     data_type
+-------------+-------------------
+ id          | bigint
+ iv          | character varying
+(2 rows)
+```
+
+Creating a same-name table with `CREATE OR REPLACE TABLE` returns `58030` in measurements:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+CREATE OR REPLACE TABLE public.t_interval_bad (id BIGINT, iv INTERVAL);
+```
+
+```text
+ERROR:  58030
+```
+
+- Prefer keeping interval semantics in query expressions or applications.
+- Rewrite and retest operations, constraints and `CREATE OR REPLACE` table creation that depend on `INTERVAL` columns.
+- To replace a same-name table, clean it up through lifecycle rules first and create it again.
+- Record column types, read-back values and error SQLSTATE during migrations.
+
+## 4. Query boundaries
+
+| Topic | Current behaviour | Handling |
+| --- | --- | --- |
+| `EXPLAIN` | Physical plans only | Do not rely on logical plan text |
+| Plan operator names | Implementation details that may change across versions | Judge pushdown by predicate position and scanned rows, not names |
+| Row estimates | From statistics summaries | Run `ANALYZE TABLE` after data changes |
+| Indexes | Single-column indexes; split multi-column needs | Create separate single-column indexes for query predicates |
+| `pgvector` operators and functions | Missing (for example `<->`, `l2_distance`) | Use table functions such as `lance_vector_search` |
+| Sorting by distance functions | Full scans without ANN | Use retrieval table functions |
+| Full-text case handling | Case-sensitive without indexes | Create inverted indexes or normalise case |
+| Vector index parameters | Types and parameters on statement pages | Choose types by constraints and tune |
+| Returned columns | Retrieval functions add distance or score columns | Read by column name, not position |
+| Ordering and scores | Order not guaranteed; distances are squared and higher scores mean more relevant | Add `ORDER BY`; set thresholds by column semantics |
+| Filtering | Namespace tables use `filter`, dataset tables use `WHERE` | Choose by table type |
+| COPY file paths | Resolve on the server | Use `\copy` for client-local files |
+| Binary format and options | Column order and types must match; `HEADER`/`QUOTE`/`ESCAPE` rejected (`0A000`) | Validate small samples before cross-version migration; drop incompatible options |
+| COPY and following statements | Later statements in the same request run in order after the copy completes | Client reads the copy data segment first; send `COPY` alone for simplicity |
+| Command tags | Match PostgreSQL forms | Record tags; lifecycle statements return server-defined results and maintenance statements return `Operation`/`Target`/`MetricsJSON` |
+| Error fields | Severity, SQLSTATE and message only | Branch on SQLSTATE and do not parse other fields |
+| Cancellation requests | Sent using backend key data on a separate connection | Returns `57014`; connection remains usable |
+| Session parameters | Report-type settings may report again mid-session | Follow parameter status messages; do not hard-code |
+| Connection limit | Exhaustion returns `53300` | Shrink pools or scale up |
+
+## 5. Extension functions
+
+| Topic | Current behaviour | Handling |
+| --- | --- | --- |
+| User functions | Instance-level objects without catalogs or schemas | Declare with `CREATE FUNCTION` |
+| Library paths | Constrained by deployment configuration | Place libraries under `dynamic_library_path` |
+| Extension loading | Installation and loading are separate | `INSTALL` then `LOAD` |
+| Extension toggles | Affect statement recognition, not semantics | Check deployment configuration |
+| Operator coverage | Arithmetic, comparison, pattern-matching and JSON operators are collected as functions | Check function category pages for signatures |
+
+## 6. Measured compatibility boundaries
+
+The table summarises the compatibility boundaries that differ from PostgreSQL with their measured SQLSTATE; the topics below give runnable statements and measured output for each:
+
+| Operation | PostgreSQL behaviour | Current measurement | Workaround |
+| --- | --- | --- | --- |
+| Creating tables in explicit transactions | Allowed | Commits or rolls back with the transaction, same behaviour | Same as PostgreSQL; `CREATE`/`DROP DATABASE` returns `0A000` and runs under autocommit |
+| `SAVEPOINT` | Supported | `42601` syntax error | Split statements or compensate in applications |
+| `DELETE ... RETURNING` | Supported | `0A000` | `MERGE ... RETURNING` or query then delete |
+| `ALTER SCHEMA ... RENAME` | Supported | `0A000` unimplemented | Create a new schema, migrate objects and drop the old one |
+| `ALTER SEQUENCE` rename or parameter change | Supported | `0A000` unimplemented | Create a new sequence and switch defaults |
+| `CREATE COLLATION` / `DROP COLLATION` | Supported | `42601` / `0A000` | Collations are not managed currently |
+| Row-level BEFORE triggers | Supported | `0A000` unimplemented | Implement auditing in applications |
+| `DROP TRIGGER` | Supported | `0A000` (current table types unsupported) | Do not create triggers |
+| `DROP TABLE` on a view | Type mismatch error | `42P01` (View vs Table) | Use `DROP VIEW` |
+| `ALTER TABLE ... SET LOCATION` | Unsupported | `0A000` | Drop the table under lifecycle rules and recreate it at the new location |
+| `IMPORT DATABASE` | Imports from directories | Works on an empty database (returns a `Success` result set); same-name objects report `42P07` | Use an empty database, or rebuild objects from `schema.sql` and reload with `COPY` |
+
+### 6.1 Schema and collations
+
+Create a schema and try to rename it, then test `CREATE COLLATION` / `DROP COLLATION`. `ALTER SCHEMA ... RENAME` is not implemented in the current version, and collations keep syntax only:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SCHEMA IF EXISTS compat_s;
+PURGE SCHEMA IF EXISTS compat_s;
+CREATE SCHEMA compat_s;
+-- ERROR: 0A000
+ALTER SCHEMA compat_s RENAME TO compat_s2;
+-- ERROR: 42601
+CREATE COLLATION compat_c (locale = 'en_US');
+-- ERROR: 0A000
+DROP COLLATION compat_c;
+DROP SCHEMA compat_s;
+```
+
+```text
+SET
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+ERROR:  0A000
+ERROR:  42601
+ERROR:  0A000
+DROP SCHEMA
+```
+
+- `ALTER SCHEMA compat_s RENAME TO compat_s2` returns `0A000`; to rename, create a new schema, move objects across and drop the old one.
+- `CREATE COLLATION` returns `42601` (syntax error) and `DROP COLLATION` returns `0A000`; collations are not managed currently, so treat them as an application concern when migrating.
+
+### 6.2 Sequence rename
+
+Create a sequence and try `ALTER SEQUENCE ... RENAME`; it is not implemented in the current version and returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.compat_seq;
+CREATE SEQUENCE public.compat_seq;
+-- ERROR: 0A000
+ALTER SEQUENCE public.compat_seq RENAME TO compat_seq2;
+DROP SEQUENCE public.compat_seq;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ERROR:  0A000
+DROP SEQUENCE
+```
+
+Create a new sequence and switch the default to it, or drop and recreate the old one.
+
+### 6.3 Triggers
+
+Create a table, try to create a row-level `BEFORE` trigger and drop it again; triggers have syntax only with no execution path in the current version, so both return `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.compat_trg;
+PURGE TABLE IF EXISTS public.compat_trg;
+CREATE TABLE public.compat_trg (id BIGINT, label VARCHAR);
+-- ERROR: 0A000
+CREATE TRIGGER compat_trg_bi BEFORE INSERT ON public.compat_trg FOR EACH ROW INSERT INTO public.compat_audit (id) VALUES (NEW.id);
+-- ERROR: 0A000
+DROP TRIGGER compat_trg_bi ON public.compat_trg;
+DROP TABLE public.compat_trg;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  0A000
+ERROR:  0A000
+DROP TABLE
+```
+
+- `CREATE TRIGGER ... FOR EACH ROW <statement>` parses but returns `0A000` at execution; `DROP TRIGGER` on an existing table also returns `0A000`.
+- Put auditing in the application, or write it into the same batch of statements; do not rely on triggers firing automatically.
+
+### 6.4 Views and tables
+
+Drop views with `DROP VIEW`; running `DROP TABLE` on a view returns `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE VIEW public.compat_view AS SELECT 1 AS id;
+-- ERROR: 42P01
+DROP TABLE public.compat_view;
+DROP VIEW public.compat_view;
+```
+
+```text
+SET
+CREATE VIEW
+ERROR:  42P01
+DROP VIEW
+```
+
+### 6.5 Table location
+
+`ALTER TABLE ... SET LOCATION` returns `0A000`; to change the location, drop the table under lifecycle rules, recreate it at the new `LOCATION` and reload the data:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.compat_loc;
+PURGE TABLE IF EXISTS public.compat_loc;
+CREATE TABLE public.compat_loc (id BIGINT);
+-- ERROR: 0A000
+ALTER TABLE public.compat_loc SET LOCATION '/tmp/hyleon-example/other.lance';
+DROP TABLE public.compat_loc;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  0A000
+DROP TABLE
+```
+
+### 6.6 COPY binary format options
+
+`COPY ... (FORMAT binary, ...)` accepts only options that belong to the binary format: `HEADER`, `QUOTE` and `ESCAPE` return `0A000`, and `DELIMITER` returns `42601`; CSV options such as `HEADER` work as usual:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.compat_copy (id BIGINT, label VARCHAR);
+INSERT INTO public.compat_copy VALUES (1, 'a');
+-- ERROR: 0A000
+COPY public.compat_copy TO '/tmp/hyleon-example/compat.bin' (FORMAT binary, HEADER true);
+-- ERROR: 0A000
+COPY public.compat_copy TO '/tmp/hyleon-example/compat.bin' (FORMAT binary, QUOTE '"');
+-- ERROR: 0A000
+COPY public.compat_copy TO '/tmp/hyleon-example/compat.bin' (FORMAT binary, ESCAPE '\');
+-- ERROR: 42601
+COPY public.compat_copy TO '/tmp/hyleon-example/compat.bin' (FORMAT binary, DELIMITER ',');
+COPY public.compat_copy TO '/tmp/hyleon-example/compat.csv' (FORMAT csv, HEADER true);
+DROP TABLE public.compat_copy;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  42601
+ Count
+-------
+     1
+(1 row)
+
+DROP TABLE
+```
+
+- The binary format requires matching column order and types at both ends; validate round trips on a small sample before migrating and drop incompatible options.
+- Output paths resolve on the server; use psql `\copy` for client-local files.
+
+### 6.7 Duplicate writes
+
+Duplicate writes on an unconstrained table do not fail and the duplicate rows are appended; PostgreSQL would reject them with a primary-key or unique-constraint error. To merge conflicts or reject duplicates, use a table with a primary key or unique constraint together with `ON CONFLICT`, or enable strict uniqueness (see the [constraints guide](/en/sql-language/guides/constraints/)):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.compat_dup;
+PURGE TABLE IF EXISTS public.compat_dup;
+CREATE TABLE public.compat_dup (id BIGINT, label VARCHAR);
+INSERT INTO public.compat_dup VALUES (1, 'a');
+INSERT INTO public.compat_dup VALUES (1, 'a');
+SELECT id, label FROM public.compat_dup ORDER BY label;
+DROP TABLE public.compat_dup;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | a
+  1 | a
+(2 rows)
+
+DROP TABLE
+```
+
+- Unconstrained tables perform no uniqueness check and append duplicates; to deduplicate, move to a constrained table with `ON CONFLICT` or enable strict uniqueness.
+- `hyleon_strict_unique` applies only to tables with a primary key or unique constraint: once enabled, plain `INSERT` on those tables returns `0A000` and must carry `ON CONFLICT`.
+
+## 7. Session settings
+
+| Difference | Common SQLSTATE |
+| --- | --- |
+| Database-level DDL (`CREATE`/`DROP DATABASE`) in transactions / unsupported features or syntax / maintenance in transactions | `0A000` |
+| Unique constraints without strict mode | `23505` appears only when enabled |
+| Missing objects or wrong states | `42P01`, `55000` |
+| Protocol message order errors | `08P01` |
+| Cancelled statements (client cancellation or connection timeout) | `57014` |
+| Retrieval function parameter out of range | `22023` |
+| Read-only catalogs | `25006` |
+
+Session parameters differ by SQLSTATE: `SET` on an unknown runtime parameter returns `42704`, `SHOW` returns `42P01` (resolved as an object name), and deployment-level read-only settings return `55P02`. The server has no `statement_timeout` runtime parameter:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+SET "statement_timeout" = 1000;
+-- ERROR: 42P01
+SHOW "statement_timeout";
+-- ERROR: 42704
+SELECT current_setting('statement_timeout');
+-- ERROR: 55P02
+SET active_grammar_extensions = '[]';
+```
+
+```text
+ERROR:  42704
+ERROR:  42P01
+ERROR:  42704
+ERROR:  55P02
+```
+
+- Unknown runtime parameter: `SET` and `current_setting()` return `42704`, while `SHOW` resolves the name as an object and returns `42P01`.
+- Deployment-level read-only settings such as `active_grammar_extensions` return `55P02` to `SET`; edit configuration and restart, and `RESET` or reconnect before reusing pooled connections.
+- Client cancellation returns `57014` and keeps the connection usable; connection timeouts are controlled by clients or deployment configuration, not by a statement-timeout parameter.
+- Measured uniqueness and strict-mode behaviour is in the [constraints guide](/en/sql-language/guides/constraints/).
+
+## 8. Migration rewrite reference
+
+| Source form | Target form | Notes |
+| --- | --- | --- |
+| `CHAR(n)` / `TEXT` | `VARCHAR` | Fixed and length attributes are not preserved |
+| `TIMESTAMPTZ` | `TIMESTAMPTZ` | Reads back as `TIMESTAMP WITH TIME ZONE` |
+| `FLOAT[N]` / `DOUBLE[N]` | Fixed arrays | Dimensions become part of the type |
+| `INTEGER[]` | LIST / array | Catalogs show `int4[]` |
+| Unsigned integers | Signed or wider types | Catalogs show `bigint` |
+| `DECIMAL(p,s)` | Explicit precision | Catalogs show `numeric` |
+| `JSON` / `JSONB` | `JSON` | Catalogs show `jsonb` |
+| `INTERVAL` columns | Query expressions or application computation | Columns store as `VARCHAR`; `CREATE OR REPLACE` returns `58030` |
+| `MAP` columns | `MAP` columns can be created and written | Catalogs show `character varying`; `DESCRIBE` keeps `MAP(...)` |
+| `ENUM` | `VARCHAR` with application validation | Columns create and write; stores as `VARCHAR` and stops validating values |
+| `UNION` | STRUCT or split tables | Table creation fails |
+| `VECTOR(n)` | `FLOAT[N]`/`DOUBLE[N]` | Type does not exist |
+| Multi-column indexes | Single-column indexes | Indexes are single-column currently |
+| `UNIQUE` indexes | `ON CONFLICT` or strict mode | Unique indexes return `0A000` |
+| `DELETE RETURNING` | `MERGE RETURNING` or query-then-delete | `DELETE RETURNING` returns `0A000` |
+| `SAVEPOINT` | Application compensation | Syntax error `42601` |
+| Database-level DDL in transactions | Run under autocommit | `0A000`; table, schema, index and column DDL follows the transaction |
+| Triggers and collations | Applications or omit for now | Unimplemented items return `0A000`/`42601` |
+
+## 9. Migration flow
+
+1. During assessment use the difference tables to mark rewrites and compare object inventories with the capability matrix.
+2. Split flows that require database-level DDL and DML in one transaction; table DDL can share a transaction with data; split multi-column indexes into single-column indexes.
+3. Convert pgvector queries to retrieval table functions; check uniqueness dependencies and add `ON CONFLICT` or strict uniqueness.
+4. During export and loading watch type mapping and COPY limits; validate each rewrite with minimal statements and record SQLSTATE and results.
+5. Create indexes after loading and run `ANALYZE TABLE`; archive the difference tables before cutover for rollback reference.
+
+| Scenario | Order |
+| --- | --- |
+| Migrating a single table from PostgreSQL | Create table → COPY load → create indexes → ANALYZE |
+| Migrating multiple tables with foreign keys | Drop foreign-key dependencies; validate after loading |
+| Migrating vector retrieval | Convert pgvector queries to retrieval table functions and rebuild vector indexes |
+| Migrating unique constraints | Add `ON CONFLICT` or enable strict uniqueness before import |
+| Migrating transaction scripts | Move database-level DDL out of transactions; keep table DDL and DML inside |
+
+## 10. Upgrade regression
+
+- Run minimal statements on target instances and record results or SQLSTATE; branch on SQLSTATE rather than message text.
+- When behaviour differs from documentation, trust actual results and report issues; review difference tables and release notes after upgrades.
+- After upgrades run `hyleon-server --version` and `SELECT version();` to confirm binaries match footers and release manifests.
+- Walk the measured compatibility boundaries table and confirm behaviour matches pre-upgrade or is fixed.
+- Spot-check `EXPORT DATABASE` directories and `COPY ... FROM` reloads to confirm backup restoration paths.
+- Verify unknown runtime parameters before and after upgrades (expected `42704` in the current version).
+- Record statement behaviour changes after upgrades and update release notes and capability matrices from measurements.
+
+## 11. Compatibility regression checklist
+
+- Read-back values match declared precision; system catalog types match the mapping table.
+- `DESCRIBE` preserves declared type names.
+- INTERVAL columns work with `CREATE TABLE` and store VARCHAR; `CREATE OR REPLACE` with INTERVAL expects `58030` and uses a creatable path.
+- Vector columns `FLOAT[N]` accept matching lengths; variable-array retrieval fails at bind time and is rewritten.
+- Uniqueness uses `ON CONFLICT` or strict mode; multi-column indexes are split.
+- `DELETE RETURNING` is rewritten to `MERGE` or query-then-delete.
+- At transaction boundaries database-level DDL runs under autocommit while table DDL follows the transaction; failed transactions roll back first; maintenance runs under autocommit.
+- COPY formats drop binary-incompatible options.
+- Cancellation returns `57014` and connections remain usable; deployment-level settings change in configuration files.
+- Migration row counts match samples; failed transaction rollbacks recover state.
+- Error branches use SQLSTATE rather than messages; pre/post-upgrade difference tables reviewed.
+
+## 12. Record template
+
+| Field | Content |
+| --- | --- |
+| Time and version | Server version and footer commit |
+| Source and target types | Declared and system catalog displays |
+| Measured statements | Create table, writes, read-back and `DESCRIBE` |
+| Result | Output or SQLSTATE |
+| Transaction state | Autocommit or explicit transaction |
+| Workaround | Rewrite or query expression |
+| Verification | Staging regression results |
+| Rollback | Mappings and retained old objects |
+| Follow-up | Documentation or migration script updates |
+
+## 13. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Why do unique constraints not error | Primary-key tables overwrite by key; tables with only UNIQUE or no constraint do not deduplicate on plain writes; use strict uniqueness or ON CONFLICT when an error is needed |
+| Why can't DDL run in transactions | Database-level DDL and maintenance statements support autocommit only; table DDL can run in a transaction |
+| Why do pgvector spellings fail | Retrieval uses table functions with no distance operators |
+| Why is there no logical plan | EXPLAIN provides physical plans only |
+| Why are indexes single-column only | Current index implementation supports a single column |
+| Why did system catalog types change | Type displays map to system catalog types; see the mapping table |
+| Why do INTERVAL columns fail | Columns store as VARCHAR and CREATE OR REPLACE returns 58030 |
+| Why not use distance operators for vector search | Use retrieval table functions and corresponding indexes |
+| Why can't table locations change | ALTER TABLE SET LOCATION always returns 0A000 |
+| Can error messages drive branching | No; branch on SQLSTATE |
+
+## 14. Related
+
+- [SQL compatibility and differences](/en/appendixes/sql-compatibility/)
+- [Migration guide](/en/appendixes/migration-guide/)
+- [Capability matrix](/en/appendixes/capability-matrix/)
+- [Error codes](/en/appendixes/errors/)
+- [Common error troubleshooting](/en/tutorial/errors/)
+- [Quick start](/en/tutorial/)

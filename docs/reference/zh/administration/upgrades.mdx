@@ -1,0 +1,936 @@
+---
+title: 升级
+description: 发布制品、部署提升、回退与升级后的验证。
+sidebar:
+  order: 7
+---
+
+本页讲 Hyleon 怎么升级：发布制品、部署提升、失败回退与升级后验证。版本策略回答“发布什么、是否可变、怎么升级”；本页回答“具体怎么升级、怎么验证、怎么回退”。
+
+## 发布制品
+
+不同发布渠道中的制品摘要必须一致；发布 tag 使用语义版本且发布后不可变。一个 release 发布 server、library 与 source 三个压缩包，并提供 manifest 与校验和清单；受管部署使用运行镜像与 Helm chart，镜像按不可变 digest 固定，配置与密钥单独挂载。
+
+| 制品 | 用途 |
+| --- | --- |
+| `hyleon-server-<version>-linux-x86_64.tar.gz` | 服务端二进制与运行清单 |
+| `hyleon-library-<version>-linux-x86_64.tar.gz` | 头文件与运行库，供嵌入方链接 |
+| `hyleon-source-<version>.tar.gz` | 对应 tag 的源码 |
+| `hyleon-release-<version>-linux-x86_64.json` | 发布清单：版本、commit 与制品摘要 |
+| `SHA256SUMS` | 上述文件的校验和 |
+
+部署输入用不可变 digest 固定。tag 只用于识别版本，不用于部署时解析地址：tag 会移动，digest 不会。
+
+| 策略 | 做法 | 适用 |
+| --- | --- | --- |
+| 直接替换 | 停旧实例，起新实例 | 单实例、可接受停机 |
+| 蓝绿 | 新版本并行起一套，切流量 | 需要快速回退 |
+| 滚动 | 逐实例替换，保持可用 | 多副本、受管部署 |
+
+提升时固定镜像 digest，不引用移动 tag；配置与密钥单独挂载，随版本一起变更时记入变更单。
+
+## 升级流程
+
+1. 在 staging 部署候选版本，跑健康检查与抽样查询。
+2. 核对 manifest、镜像 digest 与 chart 校验和。
+3. 提升到 production；提升前确认回退目标可用。
+4. 提升后重跑健康检查与关键查询，观察错误率与延迟。
+5. 记录本次部署的源 commit、制品 digest 与验证人。
+
+发布或 rollout 结果未知时先停下：核对已有回执、manifest 与部署状态，再决定重试还是回退；没有回执不要重复发布。升级前检查不通过就不升级，先把缺的补上再安排窗口。
+
+| 检查项 | 目的 |
+| --- | --- |
+| 发布说明 | 确认破坏性变更与需要改写的语句或配置 |
+| 目标版本与当前版本 | 确认升级路径与发布说明里的已知变化 |
+| 当前版本记录 | 记录源 commit、镜像 digest 与配置版本 |
+| staging 演练 | 在候选版本跑安装、加载、查询与维护，记录版本与 commit |
+| 备份 | 元数据存储数据与数据集各有一份可读备份 |
+| 回退目标 | 上一个已验证的不可变 digest 仍可用 |
+| 扩展与函数库 | 记录已安装扩展、库版本与签名状态，升级后重新加载 |
+| 容量 | 磁盘与内存满足新版本要求 |
+| 客户端 | 驱动与 SDK 版本与新服务端兼容 |
+| 监控与告警 | 看板可用，升级窗口内有人值守 |
+| 变更影响面 | SQL 行为变化、配置键新增或改名、客户端兼容范围 |
+
+## 版本升级路径（v0.2.1 → v0.2.3）
+
+`v0.2.1` 之后的正式版本有 `v0.2.2` 与 `v0.2.3`。升级按发布顺序经过中间正式版本，不跳版本；`v0.2.3` 只在 `v0.2.2` 之上补 psql 18 的 system catalog 查询兼容，从 `v0.2.2` 可以直接升到 `v0.2.3`。版本清单与发布日期见[版本与发布](/preface/versioning/)，逐版本的变化摘要见[版本与发布说明](/appendixes/release-notes/)。
+
+| 当前版本 | 目标版本 | 路径 | 需要核对 |
+| --- | --- | --- | --- |
+| `v0.2.1` | `v0.2.2` | 直接升级 | 事务内表级 DDL、跨表提交与回滚、标准时区写法 |
+| `v0.2.1` | `v0.2.3` | 先升 `v0.2.2` 再升 `v0.2.3` | 同上，再加 psql 18 的 system catalog 查询 |
+| `v0.2.2` | `v0.2.3` | 直接升级 | psql 18 的 system catalog 查询 |
+
+- `v0.2.1` 到 `v0.2.2` 之间有一批 SQL 兼容性修复，升级后按本节各小节复测事务、时区与 system catalog 查询；失败时按回退判据切回上一份已验证的不可变 digest。
+- 升级前的检查与备份、升级后的固定验证顺序见本节其余小节；这里只列 `v0.2.2`、`v0.2.3` 新增或改变的行为怎么核对。
+
+### v0.2.2：跨表提交与回滚（实测）
+
+`v0.2.2` 起同一事务可以写多张表并整体提交或回滚，表、schema、索引与列 DDL 随事务提交或回滚。先在示例库 `analytics` 建两张表，在一个事务里各写一行后回滚，确认两张表都回到空表。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.orders (id BIGINT);
+CREATE TABLE public.items (id BIGINT);
+BEGIN;
+INSERT INTO public.orders VALUES (1);
+INSERT INTO public.items VALUES (10);
+SELECT count(*) AS orders_in_tx FROM public.orders;
+ROLLBACK;
+SELECT count(*) AS orders_after_rollback FROM public.orders;
+SELECT count(*) AS items_after_rollback FROM public.items;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+CREATE TABLE
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ orders_in_tx
+--------------
+            1
+(1 row)
+
+ROLLBACK
+ orders_after_rollback
+-----------------------
+                     0
+(1 row)
+
+ items_after_rollback
+----------------------
+                    0
+(1 row)
+```
+
+- 事务里 `orders` 与 `items` 都读到写入的行（各 1 行）；`ROLLBACK` 后两张表都回到 0 行。升级前这类“跨表写后回滚”需要逐表重试；`v0.2.2` 起是一次事务的整体结果。
+- 输出里的 `ok` 结果集是 `CREATE DATABASE`、`PURGE DATABASE` 的真实返回，不是占位符；`USE` 打印 `SET`，`INSERT` 打印 `Count` 结果集后跟 `INSERT 0 1` 标签。
+
+事务里的 `CREATE TABLE` 也随 `ROLLBACK` 撤销，回滚后访问该表报对象不存在：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+CREATE TABLE public.tx_probe (id BIGINT);
+INSERT INTO public.tx_probe VALUES (1);
+SELECT count(*) AS rows_in_tx FROM public.tx_probe;
+ROLLBACK;
+```
+
+```text
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ rows_in_tx
+------------
+          1
+(1 row)
+
+ROLLBACK
+```
+
+回滚后表已不存在：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+SELECT count(*) AS rows_after_rollback FROM public.tx_probe;
+```
+
+```text
+ERROR:  42P01
+```
+
+- `v0.2.2` 起表、schema、索引与列的 DDL 随事务提交或回滚；数据库级 DDL（`CREATE`/`DROP DATABASE`）、`RESTORE`、`PURGE` 与维护语句仍在显式事务里返回 `0A000`，边界见[DDL](/sql-language/ddl/)。
+- 升级后按本小节复测：事务内建表、写一行、`ROLLBACK`，再访问该表应得到 `42P01`。事务语义的完整说明见[事务与写入语义](/sql-language/guides/transactions/)。
+
+### v0.2.2：标准时区写法（实测）
+
+`SHOW TIME ZONE` 与 `RESET TIME ZONE` 是标准 SQL 写法，分别等价于 `SHOW TimeZone` 与 `RESET TimeZone`；结果集的列名仍是 `TimeZone`，`RESET TIME ZONE` 打印的命令标签是 `RESET`：
+
+```sql
+SHOW TIME ZONE;
+RESET TIME ZONE;
+```
+
+```text
+ TimeZone
+----------
+ UTC
+(1 row)
+
+RESET
+```
+
+- `TimeZone` 的值来自部署 `[session]` 配置（默认 `UTC`），随部署变化；升级后核对它与会话默认值一致。
+- 标准写法与 `SHOW TimeZone`、`RESET TimeZone` 得到相同结果；完整说明见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)。
+
+### v0.2.2：已删除对象在 system catalog 视图里的可见性（实测）
+
+`v0.2.2` 起标准 system catalog 视图隐藏已删除对象：`DROP TABLE` 后 `pg_class` 不再列出该表，只有 `pg_relations` 仍以 `state = dropped` 显示它：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.orders (id BIGINT);
+DROP TABLE public.orders;
+SELECT relname FROM pg_catalog.pg_class WHERE relname = 'orders';
+SELECT state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'orders';
+```
+
+```text
+SET
+CREATE TABLE
+DROP TABLE
+ relname
+---------
+(0 rows)
+
+  state
+---------
+ dropped
+(1 row)
+```
+
+- 标准 system catalog 视图只列 `live` 对象；`pg_relations` 是生命周期状态汇总，`dropped` 对象要查它，或按名访问时得到 `42P01`。
+- 升级后按本小节复测：删除一张表后 `pg_class` 查不到它、`pg_relations` 显示 `dropped`；对象状态与恢复流程见[存储与生命周期](/administration/storage-and-lifecycle/)。
+
+### v0.2.3：psql 18 的 system catalog 查询
+
+`v0.2.3` 为 psql 18 的 system catalog 查询补齐两个函数：`pg_catalog.array_length` 的带 schema 限定写法与 `pg_partition_ancestors`。在 `v0.2.3` 实例上，psql 18 的 `\l`、`\d` 可以正常执行；`v0.2.2` 及更早版本缺少这两个函数，这两条命令会失败。
+
+在要核对的实例上用 psql 18 连接，执行 `\l` 与 `\d public.events`：两条命令都应列出结果，不报函数不存在的错误。只需要确认服务端版本时，执行 `SELECT version();`，串里的版本号应为 `v0.2.3`。
+
+- 用更早的 psql 连接时，`\l`、`\d` 走的是旧版 system catalog 查询，不缺这两个函数；验证 `v0.2.3` 的这项兼容要用 psql 18。
+- 失败时先核对客户端版本与服务端 `SELECT version();`，再按回退判据决定是否切回上一份不可变 digest。
+
+## 升级后验证（实测）
+
+升级后按固定顺序验证：版本与会话 → 会话默认值 → 对象状态与索引 → 统计 → 计划 → 写入与事务 → 维护语句 → 扩展函数；每一步都给出可复跑的最小语句与实测输出。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；空间字节、`MetricsJSON`、`snapshot_id` 与运行版本串里的构建标识随实例、数据与制品变化，正文只说明字段含义。
+
+### 版本与会话
+
+先确认连接、运行版本与会话落在预期的库与 schema；`SELECT 1 AS connected` 返回单行单列，`version()` 给出服务端版本串：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT 1 AS connected;
+SELECT version();
+SHOW server_version;
+SELECT current_database(), current_schema();
+SHOW TimeZone;
+```
+
+```text
+ connected
+-----------
+         1
+(1 row)
+
+                "version"()
+-------------------------------------------
+ PostgreSQL 16.0 (Hyleon v0.1.0-8593407a3b)
+(1 row)
+
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ current_database() | current_schema()
+--------------------+------------------
+ hyleon              | public
+(1 row)
+
+ TimeZone
+----------
+ UTC
+(1 row)
+```
+
+- `version()` 的列名是带括号的函数名；串里 `PostgreSQL 16.0` 是兼容版本、括号内是 Hyleon 版本与制品的构建标识，构建标识随制品变化，示例按当前实例照录。
+- `SHOW server_version` 返回部署 `[session]` 配置报告给客户端的版本（默认 `16.0`）；它与会话时区 `TimeZone` 一起用于确认部署级配置未被意外覆盖。
+- `current_database()` 与 `current_schema()` 确认会话落在默认 catalog `hyleon` 的 `public` schema；应用连接池常连错库或 schema。
+
+再确认会话默认值与搜索路径：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT current_setting('hyleon_default_catalog') AS default_catalog,
+       current_setting('search_path') AS search_path,
+       current_setting('server_version') AS server_version;
+```
+
+```text
+ default_catalog | search_path  | server_version
+-----------------+--------------+----------------
+ hyleon           | hyleon.public | 16.0
+(1 row)
+```
+
+`hyleon_default_catalog` 来自 `server.default_catalog`，`search_path` 的默认值是 `<default_catalog>.public`；升级后这两个值应保持不变，与升级前记录的值对比。
+
+### 内置扩展版本
+
+随实例装载的内置扩展也带版本：`pg_extension` 列出每个扩展的 `extname` 与 `extversion`，其中大部分随构建走，与 `version()` 里的构建标识一致；`physical_ai` 与 `httpfs` 的版本是各自的构建标识。升级后核对每个扩展都存在且版本与目标制品一致：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname;
+```
+
+```text
+    extname     |    extversion
+----------------+-------------------
+ core_functions | v0.1.0-8f44f7e948
+ httpfs         | 77392a7207
+ icu            | v0.1.0-8f44f7e948
+ json           | v0.1.0-8f44f7e948
+ parquet        | v0.1.0-8f44f7e948
+ physical_ai    | 8f44f7e948
+(6 rows)
+```
+
+- 各行的 `extversion` 是构建标识：`core_functions`、`icu`、`json`、`parquet` 带 `v0.1.0-` 前缀，`physical_ai` 与 `httpfs` 只写构建 hash；值随制品变化，示例按当前实例照录。
+- 升级后比对升级前记录的扩展清单：少一个扩展或版本仍停在旧制品，先核对镜像 digest 是否切到目标制品，再按[内置扩展与函数](/sql-language/guides/built-in-extensions-and-functions/)确认该扩展是否由本版本提供。
+
+### 准备演示对象
+
+后续示例共用 `analytics.public.events`：建库、建表、写两行并给 `id` 建索引；输出由 `psql -X -P pager=off` 捕获：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE INDEX events_idx ON public.events (id);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`CREATE INDEX` 返回 `Mode`、`Target`、`MetricsJSON` 三列，`size_bytes` 与 `dataset_version_*` 随数据与执行次数变化。
+
+### 升级前基线（实测）
+
+升级后逐层核对要有一份升级前留下的基线可比。基线是只读查询：记下 catalog 与对象状态、对象计数、设置值与扩展版本，升级后在同一实例上再跑一遍，逐项比对。基线值随对象与部署变化，示例按当前实例照录；比对的是同一份对象上的前后一致，不是绝对数值。
+
+先记 catalog 与对象状态的总账：每个 catalog 的 `state`，以及 `live` 对象总数与 `table` 类型对象的数量：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;
+SELECT count(*) AS live_objects FROM pg_catalog.pg_relations WHERE state = 'live';
+SELECT count(*) AS live_tables FROM pg_catalog.pg_relations WHERE object_type = 'table' AND state = 'live';
+```
+
+```text
+  datname  | state
+-----------+-------
+ hyleon     | live
+ hyleon_ro  | live
+ analytics | live
+ system    | live
+(4 rows)
+
+ live_objects
+--------------
+            6
+(1 row)
+
+ live_tables
+-------------
+           1
+(1 row)
+```
+
+- `pg_database` 只列 `live` 的 catalog：升级前把每行记成基线，升级后应仍是同一组行；升级前先用 `pg_relations` 的 `database` 行确认没有被 `DROP` 待处理的库，有就先 `RESTORE` 或 `PURGE`，不要带进升级。
+- `live_objects` 统计所有 catalog 里的 `live` 对象（catalog、schema、表各算一个）：`analytics` 的 `database`、`public` schema 与 `events` 表，加上默认的 `hyleon`、`hyleon_ro` 与 `system`。`live_tables` 只数 `table` 类型，这里是 `analytics.public.events` 一张。
+
+再记设置值与扩展版本：`server_version`、`hyleon_default_catalog` 与 `search_path` 是升级后应保持不变的值；`pg_extension` 的版本应与目标制品一致：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW server_version;
+SELECT current_setting('hyleon_default_catalog') AS default_catalog,
+       current_setting('search_path') AS search_path;
+SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname;
+```
+
+```text
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ default_catalog | search_path
+-----------------+--------------
+ hyleon           | hyleon.public
+(1 row)
+
+    extname     |    extversion
+----------------+-------------------
+ core_functions | v0.1.0-8f44f7e948
+ httpfs         | 77392a7207
+ icu            | v0.1.0-8f44f7e948
+ json           | v0.1.0-8f44f7e948
+ parquet        | v0.1.0-8f44f7e948
+ physical_ai    | 8f44f7e948
+(6 rows)
+```
+
+- 基线里记下的是升级**前**的版本号与扩展版本；升级后 `server_version` 应随部署配置不变，`pg_extension` 的各行应换成目标制品的构建标识（对照发布清单与升级后的镜像 digest）。
+- 窗口小、不想执行额外语句时，至少保留 `pg_database` 的 `state` 列表与 `live_objects`、`live_tables` 两个计数；升级后第一件事就是重跑这两条，任何一行对不上都先停下排查。
+
+### 对象与索引状态
+
+逐项核对 catalog、对象状态、索引与行数；与升级前的基线记录比对：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT datname, state, location FROM pg_catalog.pg_database WHERE datname = 'analytics';
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics'
+ORDER BY object_type, object_name;
+SELECT count(*) AS live_objects FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND state = 'live';
+SHOW INDEXES FROM analytics.public.events;
+SELECT count(*) AS rows FROM analytics.public.events;
+```
+
+```text
+  datname  | state |           location
+-----------+-------+------------------------------
+ analytics | live  | /tmp/hyleon-example/analytics
+(1 row)
+
+ object_type | object_name | state
+-------------+-------------+-------
+ database    | analytics   | live
+ schema      | public      | live
+ table       | events      | live
+(3 rows)
+
+ live_objects
+--------------
+            3
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            2 |       1335 | {}
+(1 row)
+
+ rows
+------
+    2
+(1 row)
+```
+
+- `pg_relations` 的 `database`、`schema`、`table` 三行都是 `live`，所以 `live_objects` 为 3；出现 `dropped` 说明有对象在升级前被逻辑删除，按[生命周期](/sql-language/ddl/restore/)处理，不要当成升级故障。
+- `SHOW INDEXES` 列出索引名、类型、列、覆盖行数与占用字节；升级后索引仍在且 `rows_indexed` 与行数一致。
+- `count(*)` 与升级前记录的行数一致；行数不一致先停下查写入来源，不要继续上层验证。
+
+### 统计刷新
+
+升级后先用 `ANALYZE TABLE` 刷新统计摘要，再查 `pg_class.reltuples`；摘要里的 `disk_bytes` 与 `snapshot_id` 随数据与执行次数变化：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ANALYZE TABLE public.events;
+SELECT relname, reltuples::BIGINT AS reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      40409 | lance-version:000000000004
+(1 row)
+
+ relname | reltuples
+---------+-----------
+ events  |         2
+(1 row)
+```
+
+- `ANALYZE TABLE` 返回 7 列摘要：`catalog`、`schema`、`table`、`row_count`、`fragment_count`、`disk_bytes` 与 `snapshot_id`；`row_count` 与表实际行数一致。
+- `pg_class.reltuples` 只统计当前 `live` 的表行，摘要写入后与 `row_count` 一致；`DELETE`、`OPTIMIZE` 或 `CREATE INDEX` 产生新的数据集版本后、重新 `ANALYZE TABLE` 之前，`reltuples` 返回空值；只追加的 `INSERT` 不让摘要失效。
+- 统计摘要绑定数据版本；`DELETE`、`OPTIMIZE` 产生新版本后要重新执行 `ANALYZE TABLE`。
+
+### 查询计划
+
+关键查询重跑一次 `EXPLAIN`，与升级前记录的计划对比：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id, label FROM public.events WHERE id = 1;
+```
+
+```text
+SET
+  explain_key  |                         explain_value
+---------------+---------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(id = 1), rows=1+
+               |
+(1 row)
+```
+
+`EXPLAIN` 返回 `explain_key` 与 `explain_value` 两列，`explain_value` 里是带缩进符的计划行，`rows=` 为估计行数；计划节点与过滤条件下推随版本可能变化，计划形状变化本身不是故障，结合耗时与结果对比判断。
+
+### 写入与事务
+
+用一组可清理的写入确认写入路径与事务回滚正常：事务内插入后 `ROLLBACK` 不改变行数，再插入并 `DELETE` 恢复原状：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (3, 'third');
+ROLLBACK;
+SELECT count(*) AS rows FROM public.events;
+INSERT INTO public.events VALUES (3, 'third');
+DELETE FROM public.events WHERE id = 3;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ rows
+------
+    2
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ rows
+------
+    2
+(1 row)
+```
+
+- `INSERT INTO ... VALUES` 返回 `Count` 结果集加 `INSERT 0 N` 标签；`DELETE` 返回 `DELETE N` 标签。
+- 事务内 `INSERT` 后 `ROLLBACK`，行数仍为 2；提交后的插入与删除也让行数回到 2。升级后写入与事务都正常。
+- 写入示例用 `id = 3` 的新行，避免与已有行冲突；示例结束已删掉这行。
+
+### 维护语句
+
+用 `VACUUM` 确认维护语句可执行并返回三列结果（`Operation`、`Target`、`MetricsJSON`）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+VACUUM TABLE public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":4222,"old_versions":5,"mem_wal_generations_removed":2,"mem_wal_bytes_removed":70354,"mem_wal_wal_entries_removed":1}
+(1 row)
+```
+
+`MetricsJSON` 的 `bytes_removed`、`old_versions` 与 `mem_wal_*` 字段随写入次数与数据变化，按趋势看；确认 `Operation` 为 `vacuum`、`Target` 是数据集位置即可。升级后还应在 staging 跑一遍 `OPTIMIZE` 与 `ANALYZE TABLE`，三者都返回三列或七列结果且不报错。
+
+### 扩展函数核对
+
+已声明的扩展函数列在 `hyleon_functions()` 里；升级后重新加载扩展，再核对每个声明的状态：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT name, state FROM hyleon_functions() ORDER BY name;
+```
+
+```text
+ name | state
+------+-------
+(0 rows)
+```
+
+示例实例没有声明 C 函数，所以返回空结果集；有 `CREATE FUNCTION` 声明的实例会列出每个函数的 `name` 与 `state`，`state` 不是 `ok` 时按[扩展与函数库](/administration/extensions/)核对函数库路径、签名与版本。
+
+### 部署级设置保护
+
+部署级只读设置不能在会话里修改；`SET server_version` 返回 `55P02`，`SHOW` 的值保持不变，说明部署配置仍是升级后生效的版本：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 55P02
+SET server_version = '17.0';
+SHOW server_version;
+```
+
+```text
+ERROR:  55P02
+ server_version
+----------------
+ 16.0
+(1 row)
+```
+
+- 修改 `server_version`、`hyleon_metadata_*`、`active_grammar_extensions` 这类部署级设置都返回 `55P02`；改部署配置并重启，不在会话 `SET`。
+- `SHOW server_version` 仍是 `16.0`，说明失败的 `SET` 没有改变会话值。
+
+### 部署级设置的 SET 与 RESET 边界
+
+`server_version` 与元数据设置这类部署级设置，`SET` 与 `RESET` 都在会话层被拒绝并返回 `55P02`；失败后 `SHOW` 仍给出部署配置生效的值，没有残留的半修改状态：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 55P02
+SET server_version = '17.0';
+-- ERROR: 55P02
+SET hyleon_metadata_backend = 'postgres';
+-- ERROR: 55P02
+RESET server_version;
+-- ERROR: 55P02
+RESET hyleon_metadata_backend;
+SHOW server_version;
+SHOW hyleon_default_catalog;
+```
+
+```text
+ERROR:  55P02
+ERROR:  55P02
+ERROR:  55P02
+ERROR:  55P02
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ hyleon_default_catalog
+-----------------------
+ hyleon
+(1 row)
+```
+
+- `hyleon_metadata_backend` 的取值随部署配置（本地文件后端或 PostgreSQL 后端）变化；核对口径是“失败的 `SET`/`RESET` 之后 `SHOW` 仍与升级前记录一致”，而不是某个固定值。
+- `RESET server_version`、`RESET hyleon_metadata_backend` 与 `SET` 同样返回 `55P02`：部署级设置不属于会话可重置的范围，`RESET ALL` 也不会把它们改回默认值。
+- `SHOW server_version` 仍是 `16.0`、`SHOW hyleon_default_catalog` 仍是 `hyleon`，说明失败的设置没有留下半修改状态。
+
+### 会话级设置的重置
+
+会话级设置由 `SET` 改动、`RESET ALL` 还原；重置只把会话级设置还原成启动时的值，部署级设置不受影响：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW TimeZone;
+SET TimeZone = 'Asia/Shanghai';
+SHOW TimeZone;
+RESET ALL;
+SHOW TimeZone;
+```
+
+```text
+ TimeZone
+----------
+ UTC
+(1 row)
+
+SET
+   TimeZone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ TimeZone
+----------
+ UTC
+(1 row)
+```
+
+- 升级后逐层核对时，先用 `SHOW` 确认 `TimeZone` 是部署配置的默认值，再验证 `SET` 与 `RESET ALL` 能把它改走并还原；两者都正常说明会话设置层与升级前一致。
+- `RESET ALL` 只还原会话级设置，不会改动 `server_version`、`hyleon_metadata_backend` 这类部署级设置；后者要用配置文件或重启来改。
+
+### 只读 catalog 的写入边界
+
+部署里的只读 catalog（本实例的 `hyleon_ro`）拒绝 DDL：向只读 catalog 建表返回 `25006`，而且不会留下对象；升级后确认只读挂载的边界仍然有效：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.public.events (id BIGINT);
+```
+
+```text
+ERROR:  25006
+```
+
+- `25006` 表示只读边界，重试没有意义；换可写 catalog，或按[安全](/administration/security/)的只读共享章节调整部署。
+- 只读 catalog 上的写入失败不会改变元数据存储内容；不要把它当成升级失败，也不要因为报错去改部署的只读配置。
+
+### 事务状态边界
+
+事务状态在会话里维护：事务中再次 `BEGIN` 只返回 `WARNING: 25001` 而不改变事务；没有活动事务时 `COMMIT` 返回 `WARNING: 25P01`，也不结束任何事务：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+BEGIN;
+COMMIT;
+COMMIT;
+```
+
+```text
+BEGIN
+WARNING:  25001
+BEGIN
+COMMIT
+WARNING:  25P01
+COMMIT
+```
+
+- 两个 `WARNING` 都带 SQLSTATE：`25001` 表示事务已经开启，`25P01` 表示当前没有事务；升级后写入路径的快速验证若出现这两条，按事务边界核对调用方代码，不要当成连接问题。
+- 警告不打断后续语句：两次 `COMMIT` 之后会话回到自动提交，下一条语句正常执行。
+
+### 对象状态与恢复边界
+
+逻辑删除的对象在 `pg_relations` 里是 `dropped`，`RESTORE` 后回到 `live`；按状态汇总一眼能看出升级前后对象是否齐全：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+DROP TABLE public.events;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+RESTORE TABLE analytics.public.events;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+```
+
+```text
+SET
+ state | objects
+-------+---------
+ live  |       3
+(1 row)
+
+DROP TABLE
+  state  | objects
+---------+---------
+ dropped |       1
+ live    |       2
+(2 rows)
+
+ ok
+----
+(0 rows)
+
+ state | objects
+-------+---------
+ live  |       3
+(1 row)
+```
+
+- `live` 计数在 `DROP TABLE` 后从 `3` 变 `2`，`dropped` 出现 `1`；`RESTORE TABLE` 返回 `ok` 结果集并让对象回到 `live`，计数恢复 `3`。
+- `RESTORE` 只恢复 tombstone；`PURGE` 之后对象不可恢复，升级前出现 `dropped` 按[生命周期](/sql-language/ddl/restore/)处理，不要当成升级故障。
+
+名字仍被 tombstone 占用时不能直接用 `CREATE TABLE` 重新建同名表，返回 `42P07`；先 `RESTORE` 再建，或用 `CREATE OR REPLACE TABLE`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+RESTORE TABLE analytics.public.events;
+SELECT state, count(*) AS objects FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' GROUP BY state ORDER BY state;
+```
+
+```text
+SET
+DROP TABLE
+ERROR:  42P07
+ ok
+----
+(0 rows)
+
+ state | objects
+-------+---------
+ live  |       3
+(1 row)
+```
+
+- `DROP TABLE` 后名字仍在 `dropped` 状态，`CREATE TABLE` 同名建表返回 `42P07`；`RESTORE TABLE` 把对象取回 `live`，按状态汇总回到 `live 3`。
+- 恢复后表上的数据与索引与 `DROP` 前一致；要重建同名表，先 `RESTORE`（取回旧数据）或 `PURGE`（彻底移除后新建），不要对 tombstone 直接 `CREATE TABLE`。
+
+### 验证清单
+
+| 层面 | 验证内容 |
+| --- | --- |
+| 进程 | 探针通过，日志无启动错误 |
+| 连接 | `SELECT 1 AS connected` 返回一行；认证方式不变 |
+| catalog | `pg_relations` 全部 `live`，`SHOW INDEXES` 索引齐全 |
+| 数据 | 抽样表的行数与关键列与升级前一致 |
+| 查询 | `EXPLAIN` 的计划与耗时在预期范围 |
+| 写入 | 小批量写入成功，事务提交与回滚正常 |
+| 维护 | `OPTIMIZE`、`VACUUM`、`ANALYZE TABLE` 可执行并返回结果 |
+| 扩展 | `hyleon_functions()` 里的声明状态正常 |
+| 配置 | `SHOW server_version`、`hyleon_default_catalog` 与 `search_path` 与升级前一致 |
+
+升级后核对的顺序：
+
+1. 先确认连接：`SELECT 1 AS connected` 返回一行。
+2. 再确认版本与会话：`version()`、`server_version`、默认 catalog 与 `search_path`。
+3. 再看对象状态：`pg_relations` 应全部为 `live`，索引与行数与基线一致。
+4. 再做统计、计划、写入与维护的抽样。
+5. 最后核对扩展函数与部署级设置。顺序固定，避免把连接问题误判成数据问题。
+
+## 回退判据
+
+- 回退到上一个已验证的不可变镜像 digest；不从移动的 tag 重建，不现场编译旧版本。
+- 回退后重跑健康检查、抽样查询与空间检查；回退只改变服务版本，不改变历史数据。
+- 数据格式与元数据存储数据的兼容范围以对应版本的发布说明为准；新版本写入的数据格式要能被旧版本读取，必要时先备份。
+- 回退流程要在 staging 演练过：切回旧 digest、恢复配置、验证连接与查询；回退后记录原因与影响范围，并把问题反馈到发布说明的修正项。
+
+出现以下任一情况就回退，不要在现场继续尝试修复：健康检查失败或关键查询持续报错；错误率或延迟超过升级前基线；元数据存储数据无法打开或对象按名解析失败；升级后发现配置键不兼容且没有等价替换。
+
+每次升级前在 staging 做一次完整演练：启动、连接、查询、写入、维护、备份、恢复与回退；记录源 commit、镜像 digest、chart 校验和与验证人；升级失败按事故记录，写清失败阶段、回执与最终版本。
+
+## 兼容性记录
+
+- 客户端行为见[客户端](/clients/)；SQL 行为变化记录在各语句页的限制与错误里；跨大版本升级前在 staging 用生产数据副本验证读写、备份与恢复。
+- 发布说明里标注的破坏性变更逐条对照：受影响的语句、配置键、客户端行为；行为变化不一定报错，升级前用关键查询做结果比对。
+- 扩展与自建函数依赖函数库路径与签名；升级后重新加载并核对 `hyleon_functions()` 状态；跨多个版本升级按顺序经过中间版本。
+- 客户端版本按驱动页的兼容说明核对，特别关注类型映射与错误分类；客户端不需要与服务端同一时刻升级。
+
+| 字段 | 内容 |
+| --- | --- |
+| 升级日期 | 实际完成时间 |
+| 源版本与目标版本 | 语义版本号 |
+| 制品 digest | 服务端镜像 digest 与 chart 校验和 |
+| 变更清单 | 发布说明里受影响的语句、配置与行为 |
+| 验证结果 | 各层面检查的通过情况 |
+| 回退情况 | 是否回退、原因与影响范围 |
+| 后续动作 | 需要补的测试、文档或监控 |
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| 启动失败 | 配置键在新版本被移除或改名 | 对照发布说明改配置 |
+| 连接被拒 | 认证方式或凭据变化 | 核对部署配置与客户端 |
+| 查询报错 | 行为变更或语法不再支持 | 按 SQLSTATE 与发布说明改写 |
+| 写入失败 | 存储权限或空间不足 | 检查路径权限与容量 |
+| 计划变慢 | 统计过期或访问路径变化 | 跑 `ANALYZE TABLE` 后重看计划 |
+| 扩展加载失败 | 函数库路径或签名不匹配 | 调整路径与签名后重新声明 |
+
+## 升级清单
+
+- 选择低峰窗口，提前通知使用方停机范围与回退预案；升级期间暂停写入类定时任务，避免与版本切换交叉。
+- 记录开始与结束时间、制品 digest、验证人与验证结果；升级后观察错误率与延迟，再恢复正常调度。
+- 删除旧镜像与临时配置，避免回退时误用；更新部署清单里的版本与 digest；归档验证结果作为下次基线。
+- 客户端按驱动页兼容说明逐个升级，期间保留至少一个可回退的服务端版本；升级前把客户端版本、连接方式与认证方式记录到变更单。
+- 客户端出现 08 类错误时先确认服务端与网络状态；升级与回退都要留可核对的回执；升级前确认监控看板与告警阈值已随新版本更新。
+- 如果只做客户端升级，先确认服务端版本在兼容范围内；回退目标与新版本配置差异记录在同一变更单里。
+
+| 阶段 | 检查项 |
+| --- | --- |
+| 准备 | 读发布说明，列出破坏性变更；记录当前版本、commit 与镜像 digest |
+| 准备 | catalog 与数据集备份可读；回退目标可用；客户端版本兼容 |
+| 执行 | 固定镜像 digest，不用移动 tag；配置与密钥随版本一起更新 |
+| 验证 | 探针与日志正常；连接、catalog、抽样数据正常 |
+| 验证 | 关键查询计划与耗时正常；写入、维护、扩展可用 |
+| 收尾 | 记录 digest、验证人与结果；清理旧镜像与临时配置 |
+
+| 问题 | 处理 |
+| --- | --- |
+| 升级后查询报新错误 | 按 SQLSTATE 与发布说明对照，确认是行为变更还是配置问题 |
+| 升级后计划变慢 | 先更新统计，再比较计划；必要时调索引或回退 |
+| 回退后数据读不出来 | 确认新版本写入的数据格式是否被旧版本支持 |
+| 客户端连不上 | 核对认证方式、凭据与网络策略 |
+| 扩展加载失败 | 检查函数库路径、签名与版本兼容 |
+
+## 相关
+
+- [备份与恢复](/administration/backup-and-restore/)
+- [配置参考](/administration/configuration/)
+- [安全](/administration/security/)
+- [排障手册](/administration/troubleshooting-runbook/)
+- [版本与发布说明](/appendixes/release-notes/)

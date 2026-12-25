@@ -1,0 +1,782 @@
+---
+title: "Query result export formats: JSON and Parquet guide"
+description: "Export query results with COPY ... TO as JSON lines, a JSON array, NDJSON/JSONL or Parquet: format comparison, options and error branches, column type mapping, read_json and read_parquet readback, COPY FROM loading, rerun overwrite and empty-table behaviour, with measured output for every block."
+sidebar:
+  order: 33
+---
+
+## Scope
+
+Besides CSV and the dataset format, `COPY ... TO '<path>'` can write a query result as `FORMAT json`, `FORMAT ndjson` (alias `jsonl`) or `FORMAT parquet`. This page covers the **options, column type mapping, readback checks, rerun and overwrite behaviour, and error branches** of those formats: a format comparison first, then options and measured output per format, then readback, an error quick reference and a checklist.
+
+- Choosing between formats, CSV, binary and datasets: [Copy formats and semi-structured data guide](/en/sql-language/guides/copy-formats-and-semi-structured-data/); syntax and shared options: [COPY](/en/sql-language/other-statements/copy/).
+- Writing results as a dataset or array directory: [Robotics and array export formats guide](/en/sql-language/guides/robotics-export-formats/) and [COPY ... TO (dataset format)](/en/sql-language/other-statements/copy-dataset/).
+- Reading these files with table functions without creating a table: [Querying files directly guide](/en/sql-language/guides/query-files-directly/); import and export workflow: [Import and export guide](/en/sql-language/guides/import-and-export/).
+- All error codes: [Error codes](/en/appendixes/errors/); `COPY` command tags and result sets: [Statement output reference](/en/sql-language/statement-output-reference/).
+
+Examples run in the `analytics` database under the `public` schema and use one table, `public.events`, to tie the sections together; the opening block drops and recreates the database so the page reruns end to end. Output was captured with `psql -X -P pager=off` and stripped of trailing spaces; error examples start with `\set VERBOSITY sqlstate` and keep only the SQLSTATE. Written files go under `/tmp/hyleon-example/export/`; substitute the path on another instance.
+
+## Example data
+
+The page uses one table, `public.events`, with `id`, `kind`, `amount` and `tags`: three rows covering two event kinds, an empty `amount` and an empty `tags` array. Drop the old database, recreate it and insert:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, kind VARCHAR, amount DOUBLE, tags VARCHAR[]);
+INSERT INTO public.events VALUES
+  (1, 'login', 0, ['a','b']),
+  (2, 'pay', 120, NULL),
+  (3, 'pay', 80.5, ['c']);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `CREATE DATABASE` and `DROP DATABASE` return an `ok` result set; `CREATE OR REPLACE TABLE` returns `CREATE TABLE`; `INSERT` returns a `Count` result table followed by the `INSERT 0 3` tag.
+- The export directory on this page is `/tmp/hyleon-example/export/`; `COPY ... TO` writes a server file, so the path must be visible on the server and the parent directory must exist.
+
+## 1. Format comparison
+
+All four format names apply to the **file direction** only: `COPY ... TO '<path>'` and `COPY ... FROM '<path>'`. The `STDOUT` and `STDIN` directions do not accept them (they report `22023`; see "Error branches").
+
+| Format | Output | `COPY FROM` readback | `read_*` readback | Default compression | Good for |
+| --- | --- | --- | --- | --- | --- |
+| `json` | One JSON object per line; with `ARRAY true`, one JSON array | Yes | `read_json` | none | Cross-tool exchange that keeps column names and NULLs |
+| `ndjson` | One JSON object per line, same as the default `json` | Yes | `read_json`, `read_json_objects` | none | Line-by-line streaming consumers |
+| `jsonl` | Alias of `ndjson`; identical output | Yes | same | none | Tools that expect the `.jsonl` name |
+| `parquet` | Binary columnar file with a schema | Yes | `read_parquet`, `parquet_metadata` | SNAPPY | Column pruning, large results, `read_parquet` readers |
+
+- All four accept only `COPY ... TO '<path>'` and `COPY ... FROM '<path>'`; written files live on the server filesystem.
+- A successful `COPY` returns a one-row `Count` result set with the number of rows written; `COPY FROM` returns `Count` too.
+- `FORMAT json` writes one object per line by default; `ARRAY true` writes an indented JSON array, read back with `format = 'array'`.
+- `FORMAT parquet` column types come from the file schema; check the schema and row-group statistics with `parquet_file_metadata` and `parquet_metadata`.
+- Use `csv` when column order must be fixed or when the consumer is the most generic; use `json` or `parquet` to keep nested values (lists, structs).
+
+## 2. Exporting JSON
+
+The default `FORMAT json` writes one JSON object per line, column names as keys and NULL as `null`; rows are separated by newlines with no trailing comma. `read_json` reads the file back with the same columns and rows:
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events.json' (FORMAT json);
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+```
+
+The written `/tmp/hyleon-example/export/events.json` holds one JSON object per line:
+
+```json
+{"id":1,"kind":"login","amount":0.0,"tags":["a","b"]}
+{"id":2,"kind":"pay","amount":120.0,"tags":null}
+{"id":3,"kind":"pay","amount":80.5,"tags":["c"]}
+```
+
+`read_json` infers column types and restores list columns in `{a,b}` form:
+
+```sql
+USE analytics;
+SELECT * FROM read_json('/tmp/hyleon-example/export/events.json') ORDER BY id;
+```
+
+```text
+SET
+ id | kind  | amount | tags
+----+-------+--------+-------
+  1 | login |      0 | {a,b}
+  2 | pay   |    120 |
+  3 | pay   |   80.5 | {c}
+(3 rows)
+```
+
+- One object per line, keys in query column order; list columns become JSON arrays and NULL becomes `null`.
+- Numbers are written as JSON numbers (`0.0`, `120.0`, `80.5`); `VARCHAR` is written as a string.
+- On readback `read_json` infers column types from the content; to pin the types, pass `columns` explicitly (see "Readback checks").
+
+#### Array form (ARRAY true)
+
+`ARRAY true` writes all rows as one JSON array with comma-separated, indented elements; the whole file is a single valid JSON document, for tools that only accept one document:
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events-array.json' (FORMAT json, ARRAY true);
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+```
+
+The written `/tmp/hyleon-example/export/events-array.json` is an indented array:
+
+```json
+[
+	{"id":1,"kind":"login","amount":0.0,"tags":["a","b"]},
+	{"id":2,"kind":"pay","amount":120.0,"tags":null},
+	{"id":3,"kind":"pay","amount":80.5,"tags":["c"]}
+]
+```
+
+Read the array form with `format = 'array'`; without `format`, `read_json` reads line-delimited objects and still returns three rows for the array form:
+
+```sql
+USE analytics;
+SELECT count(*) AS rows_in_array FROM read_json('/tmp/hyleon-example/export/events-array.json', format = 'array');
+```
+
+```text
+SET
+ rows_in_array
+---------------
+             3
+(1 row)
+```
+
+- `ARRAY true` writes one JSON array; `ARRAY false` and the default both write line-delimited objects.
+- Read a written array with `read_json(..., format = 'array')`; without `format` the array form still reads as line objects.
+- On an empty result `ARRAY true` writes an empty array and `ARRAY false` writes an empty file, see "Empty tables and empty results".
+
+#### Compression
+
+`FORMAT json` accepts `COMPRESSION`; `gzip` writes a gzip-compressed JSON file and `zstd` writes a zstd-compressed one. On readback pass the same `compression`; `read_json` does not detect compression automatically:
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events-gz.json' (FORMAT json, COMPRESSION 'gzip');
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+```
+
+Reading the gzip file directly with `read_json` reports `22P02`; adding `compression = 'gzip'` reads the three rows back:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT count(*) FROM read_json('/tmp/hyleon-example/export/events-gz.json');
+SELECT count(*) FROM read_json('/tmp/hyleon-example/export/events-gz.json', compression = 'gzip');
+```
+
+```text
+SET
+ERROR:  22P02
+ count_star()
+--------------
+            3
+(1 row)
+```
+
+- Compression is given on write only; on readback pass the same `compression` to `read_json`.
+- `FORMAT json` `COMPRESSION` accepts `gzip`, `zstd` and `uncompressed` (`none` and `auto` mean no compression); `snappy`, `lz4` and `brotli` report `0A000` for JSON. Values are case-insensitive.
+- `FORMAT json` also accepts `PER_THREAD_OUTPUT` (writes a directory holding `data_0.json`), `FILE_EXTENSION`, `FILENAME_PATTERN` and `IGNORE_ERRORS` (accepted, but single-file output still uses the literal path); `OVERWRITE_OR_IGNORE` reports `42804` for JSON.
+- After writing compressed JSON, text readers such as `read_text` cannot read the bytes; decompress on readback instead.
+
+## 3. Exporting NDJSON and JSONL
+
+`FORMAT ndjson` and `FORMAT jsonl` are two names for the same line-delimited object writer; their output is identical to the default `FORMAT json`, and `jsonl` is only an alias:
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events.ndjson' (FORMAT ndjson);
+COPY public.events TO '/tmp/hyleon-example/export/events.jsonl' (FORMAT jsonl);
+SELECT count(*) AS json_objects FROM read_json_objects('/tmp/hyleon-example/export/events.ndjson');
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ Count
+-------
+     3
+(1 row)
+
+ json_objects
+--------------
+            3
+(1 row)
+```
+
+- `ndjson` and `jsonl` do not change the file shape: one JSON object per line, same as the default `json`.
+- Read back with `read_json` (line objects) or `read_json_objects` (one row per object with `json` and `filename` columns).
+- Writing `FORMAT jsonl` in the file direction does not error; the same name in the `STDOUT` direction reports `22023` (see "Error branches").
+
+## 4. Exporting Parquet
+
+`FORMAT parquet` writes a binary columnar file with a schema, SNAPPY-compressed by default; the file reads back with `read_parquet` with the same columns and rows, and list columns keep their `{a,b}` form:
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events.parquet' (FORMAT parquet);
+SELECT * FROM read_parquet('/tmp/hyleon-example/export/events.parquet') ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ id | kind  | amount | tags
+----+-------+--------+-------
+  1 | login |      0 | {a,b}
+  2 | pay   |    120 |
+  3 | pay   |   80.5 | {c}
+(3 rows)
+```
+
+`parquet_file_metadata` gives file-level information and `parquet_metadata` gives row-group and column statistics; `file_size_bytes` changes with data and compression, so treat the values as measurements of the file just written:
+
+```sql
+USE analytics;
+SELECT file_name, num_rows, num_row_groups, format_version, file_size_bytes FROM parquet_file_metadata('/tmp/hyleon-example/export/events.parquet');
+SELECT path_in_schema, type, compression, stats_min, stats_max FROM parquet_metadata('/tmp/hyleon-example/export/events.parquet') ORDER BY path_in_schema;
+```
+
+```text
+SET
+                file_name                 | num_rows | num_row_groups | format_version | file_size_bytes
+------------------------------------------+----------+----------------+----------------+-----------------
+ /tmp/hyleon-example/export/events.parquet |        3 |              1 |              1 |             690
+(1 row)
+
+   path_in_schema    |    type    | compression | stats_min | stats_max
+---------------------+------------+-------------+-----------+-----------
+ amount              | DOUBLE     | SNAPPY      | 0.0       | 120.0
+ id                  | INT64      | SNAPPY      | 1         | 3
+ kind                | BYTE_ARRAY | SNAPPY      | login     | pay
+ tags, list, element | BYTE_ARRAY | SNAPPY      | a         | c
+(4 rows)
+```
+
+- `num_rows`, `num_row_groups` and `format_version` come from the file footer; `file_size_bytes` changes with content and compression.
+- `path_in_schema` is the column path in the file schema: a `STRUCT` field appears as `meta, a`, a list element as `tags, list, element`.
+- `stats_min`/`stats_max` are row-group statistics; `compression` is recorded per column.
+- `file_name` in `parquet_file_metadata` is the actual path written; on another instance the path differs, so compare structure, not absolute values.
+
+#### Compression and row-group size
+
+`COMPRESSION` picks the column compression and `ROW_GROUP_SIZE` the number of rows per row group; the example uses `zstd` compression with two rows per group:
+
+```sql
+USE analytics;
+COPY public.events TO '/tmp/hyleon-example/export/events-zstd.parquet' (FORMAT parquet, COMPRESSION 'zstd', ROW_GROUP_SIZE 2);
+SELECT path_in_schema, compression FROM parquet_metadata('/tmp/hyleon-example/export/events-zstd.parquet') ORDER BY path_in_schema;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+   path_in_schema    | compression
+---------------------+-------------
+ amount              | ZSTD
+ id                  | ZSTD
+ kind                | ZSTD
+ tags, list, element | ZSTD
+(4 rows)
+```
+
+- `COMPRESSION` accepts `snappy` (default), `gzip`, `zstd`, `lz4`, `brotli`, `uncompressed`; unsupported names report `0A000`.
+- `ROW_GROUP_SIZE` takes integer text or an integer literal; non-numeric text reports `22P02`, a negative number reports `42601` in the grammar, and `0` is accepted.
+- `ROW_GROUP_SIZE 2` splits three rows into two row groups and increases `parquet_file_metadata.num_row_groups`; re-read the metadata to check.
+- `FORMAT parquet` rejects CSV options (`HEADER`, `DELIMITER`, and so on) with `0A000`; `ARRAY` is rejected the same way.
+
+## 5. Column type mapping
+
+JSON and Parquet represent the same column differently. Create a small table covering common types, then export it in both formats:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.types_t;
+PURGE TABLE IF EXISTS public.types_t;
+CREATE TABLE public.types_t (id BIGINT, flag BOOLEAN, price DECIMAL(10, 2), born DATE, ts TIMESTAMP, tz TIMESTAMPTZ, raw BLOB, meta STRUCT(a INT, b VARCHAR), nums INT[]);
+INSERT INTO public.types_t VALUES
+  (1, true, 12.50, DATE '2026-01-02', TIMESTAMP '2026-01-02 03:04:05', TIMESTAMPTZ '2026-01-02 03:04:05+08', 'hi'::BLOB, {'a': 1, 'b': 'x'}, [1, 2]),
+  (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+COPY public.types_t TO '/tmp/hyleon-example/export/types.json' (FORMAT json);
+COPY public.types_t TO '/tmp/hyleon-example/export/types.parquet' (FORMAT parquet);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+```
+
+The written `/tmp/hyleon-example/export/types.json` has two lines:
+
+```json
+{"id":1,"flag":true,"price":12.5,"born":"2026-01-02","ts":"2026-01-02 03:04:05","tz":"2026-01-01 19:04:05+00","raw":"hi","meta":{"a":1,"b":"x"},"nums":[1,2]}
+{"id":2,"flag":null,"price":null,"born":null,"ts":null,"tz":null,"raw":null,"meta":null,"nums":null}
+```
+
+Parquet records the physical type in its schema; check it with `parquet_metadata`:
+
+```sql
+USE analytics;
+SELECT path_in_schema, type FROM parquet_metadata('/tmp/hyleon-example/export/types.parquet') ORDER BY path_in_schema;
+```
+
+```text
+SET
+   path_in_schema    |    type
+---------------------+------------
+ born                | INT32
+ flag                | BOOLEAN
+ id                  | INT64
+ meta, a             | INT32
+ meta, b             | BYTE_ARRAY
+ nums, list, element | INT32
+ price               | INT64
+ raw                 | BYTE_ARRAY
+ ts                  | INT64
+ tz                  | INT64
+(10 rows)
+```
+
+| Column type | `FORMAT json` | `FORMAT parquet` physical type |
+| --- | --- | --- |
+| `BIGINT`, `INTEGER` | number, e.g. `1` | `INT64`, `INT32` |
+| `DOUBLE`, `DECIMAL` | number, e.g. `12.5` | `DOUBLE`, `INT64` |
+| `BOOLEAN` | `true` / `false` | `BOOLEAN` |
+| `DATE` | string `2026-01-02` | `INT32` (days) |
+| `TIMESTAMP` | string `2026-01-02 03:04:05` | `INT64` (microseconds) |
+| `TIMESTAMPTZ` | string in the session time zone, e.g. `2026-01-01 19:04:05+00` | `INT64` |
+| `BLOB` | string `"hi"` | `BYTE_ARRAY` |
+| `STRUCT` | nested object `{"a":1,"b":"x"}` | sub-field paths `meta, a`, `meta, b` |
+| list `INT[]` | JSON array `[1,2]` | element path `nums, list, element` |
+| NULL | `null` | NULL of the column type |
+
+- `TIMESTAMPTZ` JSON text follows the session time zone; the example session is UTC, so the `+08` input is written as a `+00` string. After `SET timezone` the same value is written in the new zone.
+- In Parquet, `STRUCT` and lists expand into sub-paths: one path per struct field, and `list` plus `element` levels for lists.
+- `DECIMAL(10, 2)` is written as `12.5` in JSON (trailing zeros dropped) and as a 64-bit integer in Parquet.
+- Keep types aligned on both sides: JSON dates and timestamps are strings, parsed on readback by the types declared in `columns`.
+
+## 6. Readback checks
+
+#### read_json and columns
+
+When `read_json` infers types that differ from the business requirement (for example integers as `BIGINT`, amounts as `DOUBLE`), declare the columns and types explicitly with `columns`; the readback then matches the original table:
+
+```sql
+USE analytics;
+SELECT id, kind, amount FROM read_json('/tmp/hyleon-example/export/events.json', columns = {'id': 'BIGINT', 'kind': 'VARCHAR', 'amount': 'DOUBLE', 'tags': 'VARCHAR[]'}) ORDER BY id;
+```
+
+```text
+SET
+ id | kind  | amount
+----+-------+--------
+  1 | login |      0
+  2 | pay   |    120
+  3 | pay   |   80.5
+(3 rows)
+```
+
+- `columns` is a struct: keys are column names, values are target types; only declared columns are read.
+- `format = 'array'` reads the array form and `compression` reads compressed files; both go in the same call.
+- Before reading back, run `DESCRIBE SELECT * FROM read_json(...)` to see the inferred types; declare integers and amounts explicitly.
+
+#### read_parquet
+
+`read_parquet` returns columns from the file schema without type inference; read back right after writing to check columns, rows and list values:
+
+```sql
+USE analytics;
+SELECT id, kind, amount, tags FROM read_parquet('/tmp/hyleon-example/export/events.parquet') ORDER BY id;
+SELECT count(*) AS rows FROM read_parquet('/tmp/hyleon-example/export/events.parquet');
+```
+
+```text
+SET
+ id | kind  | amount | tags
+----+-------+--------+-------
+  1 | login |      0 | {a,b}
+  2 | pay   |    120 |
+  3 | pay   |   80.5 | {c}
+(3 rows)
+
+ rows
+------
+    3
+(1 row)
+```
+
+- `read_parquet` and `parquet_scan` are equivalent; reading only the needed columns reads only those columns.
+- List columns come back in `{a,b}` form and NULL is an empty field; when comparing with the JSON readback, add `ORDER BY id` on both sides.
+- Directories and glob patterns of Parquet files can be read in one call; partitions and column pruning are covered in the [Querying files directly guide](/en/sql-language/guides/query-files-directly/).
+
+#### Loading with COPY FROM
+
+`COPY <table> FROM '<path>' (FORMAT json | parquet)` loads a written file into a table of the same shape; both JSON and Parquet load:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.events_copy;
+PURGE TABLE IF EXISTS public.events_copy;
+CREATE TABLE public.events_copy (id BIGINT, kind VARCHAR, amount DOUBLE, tags VARCHAR[]);
+COPY public.events_copy FROM '/tmp/hyleon-example/export/events.json' (FORMAT json);
+COPY public.events_copy FROM '/tmp/hyleon-example/export/events.parquet' (FORMAT parquet);
+SELECT count(*) FROM public.events_copy;
+DROP TABLE IF EXISTS public.events_copy;
+PURGE TABLE IF EXISTS public.events_copy;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+ Count
+-------
+     3
+(1 row)
+
+ count_star()
+--------------
+            6
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- The target table's column names and types must match the file; JSON matches by column name and Parquet by file schema.
+- Loading JSON and Parquet with two `COPY FROM` statements yields three rows each, six in total; verify the count with `count(*)`.
+- A type mismatch (for example JSON `amount` is a number but the target column is `VARCHAR`) reports `22P02` per the type-parsing rules.
+- Loading into a read-only catalog or a read-only session reports `25006`; see section 12 of [COPY](/en/sql-language/other-statements/copy/) for the read-only boundary.
+
+## 7. Rerun and overwrite
+
+Writing the same path again overwrites the file rather than appending; writing two rows over a one-row file leaves two rows on readback:
+
+```sql
+USE analytics;
+COPY (SELECT id FROM public.events WHERE id = 1) TO '/tmp/hyleon-example/export/over.json' (FORMAT json);
+COPY (SELECT id, kind FROM public.events WHERE id <= 2) TO '/tmp/hyleon-example/export/over.json' (FORMAT json);
+SELECT count(*) AS rows_after FROM read_json('/tmp/hyleon-example/export/over.json');
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+ rows_after
+------------
+          2
+(1 row)
+```
+
+- `COPY ... TO` writes the server file with overwrite semantics: a file of the same name is replaced by this query's result, never appended.
+- To append multiple results, combine them into one query or switch to the dataset format with `mode 'append'` (see [COPY ... TO (dataset format)](/en/sql-language/other-statements/copy-dataset/)).
+- Old files are not cleaned up automatically; rerunning the same path overwrites, but a new path leaves the old file behind, so check the directory before delivery.
+
+## 8. Empty tables and empty results
+
+An empty result writes a 0-byte file with `FORMAT json` and a schema-only small file with `FORMAT parquet`; both read back 0 rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.empty_events (id BIGINT, kind VARCHAR);
+DELETE FROM public.empty_events;
+COPY public.empty_events TO '/tmp/hyleon-example/export/empty.json' (FORMAT json);
+COPY public.empty_events TO '/tmp/hyleon-example/export/empty.parquet' (FORMAT parquet);
+SELECT count(*) FROM read_parquet('/tmp/hyleon-example/export/empty.parquet');
+DROP TABLE IF EXISTS public.empty_events;
+PURGE TABLE IF EXISTS public.empty_events;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     0
+(1 row)
+
+DELETE 0
+ Count
+-------
+     0
+(1 row)
+
+ Count
+-------
+     0
+(1 row)
+
+ count_star()
+--------------
+            0
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- An empty result writes a 0-byte file with `FORMAT json`; `read_json` reads 0 rows.
+- An empty result still writes a file with a schema with `FORMAT parquet`; `read_parquet` reads 0 rows and keeps the columns.
+- `COPY ... TO` returns `Count 0` on success; the file exists, so do not use an empty file as a signal that the query had no data.
+
+## 9. Error branches
+
+The `STDOUT` direction rejects all four format names; `FORMAT json` and `FORMAT parquet` both report `22023` (the file direction works):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22023
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO STDOUT (FORMAT json);
+-- ERROR: 22023
+COPY (SELECT id, kind FROM public.events ORDER BY id) TO STDOUT (FORMAT parquet);
+```
+
+```text
+SET
+ERROR:  22023
+ERROR:  22023
+```
+
+`FORMAT json` reports `42804` for CSV options and `OVERWRITE_OR_IGNORE`, `42601` for the directory option `PARTITION_BY`, and `0A000` for unsupported compression names:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+COPY public.events TO '/tmp/hyleon-example/export/x.json' (FORMAT json, HEADER true);
+-- ERROR: 42804
+COPY public.events TO '/tmp/hyleon-example/export/x.json' (FORMAT json, DELIMITER ',');
+-- ERROR: 42601
+COPY public.events TO '/tmp/hyleon-example/export/x.json' (FORMAT json, PARTITION_BY (kind));
+-- ERROR: 0A000
+COPY public.events TO '/tmp/hyleon-example/export/x.json' (FORMAT json, COMPRESSION 'bogus');
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42804
+ERROR:  42601
+ERROR:  0A000
+```
+
+`FORMAT parquet` rejects CSV options with `0A000`, unsupported compression names with `42804`, non-numeric `ROW_GROUP_SIZE` text with `22P02`, and `PARTITION_BY` with `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+COPY public.events TO '/tmp/hyleon-example/export/x.parquet' (FORMAT parquet, HEADER true);
+-- ERROR: 42804
+COPY public.events TO '/tmp/hyleon-example/export/x.parquet' (FORMAT parquet, COMPRESSION 'bogus');
+-- ERROR: 22P02
+COPY public.events TO '/tmp/hyleon-example/export/x.parquet' (FORMAT parquet, ROW_GROUP_SIZE 'big');
+-- ERROR: 42601
+COPY public.events TO '/tmp/hyleon-example/export/x.parquet' (FORMAT parquet, PARTITION_BY (kind));
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  42804
+ERROR:  22P02
+ERROR:  42601
+```
+
+A missing destination parent directory reports `58P01`, a missing source file reports `58030`, and a missing target table reports `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+COPY (SELECT id FROM public.events) TO '/tmp/hyleon-example/export/missing/x.json' (FORMAT json);
+-- ERROR: 42P01
+COPY public.no_such_events FROM '/tmp/hyleon-example/export/events.json' (FORMAT json);
+```
+
+```text
+SET
+ERROR:  58P01
+ERROR:  42P01
+```
+
+A readback column type mismatch also reports `22P02` (JSON `amount` is a number while the target column is `VARCHAR`):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.badtypes;
+CREATE TABLE public.badtypes (id INTEGER, kind INTEGER, amount VARCHAR, tags VARCHAR);
+-- ERROR: 22P02
+COPY public.badtypes FROM '/tmp/hyleon-example/export/events.json' (FORMAT json);
+SELECT count(*) FROM public.badtypes;
+DROP TABLE IF EXISTS public.badtypes;
+PURGE TABLE IF EXISTS public.badtypes;
+```
+
+```text
+SET
+DROP TABLE
+CREATE TABLE
+ERROR:  22P02
+ count_star()
+--------------
+            0
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `22023`: `STDOUT`/`STDIN` direction with `json`, `parquet`, `ndjson` or `jsonl`.
+- `42804`: `FORMAT json` with `HEADER`, `DELIMITER`, `NULL`, `ENCODING`, `ROW_GROUP_SIZE`, `OVERWRITE_OR_IGNORE` or other options unsuitable for the format; `FORMAT parquet` with an unsupported `COMPRESSION`.
+- `42601`: `FORMAT json` and `FORMAT parquet` with directory options such as `PARTITION_BY`; negative `ROW_GROUP_SIZE`.
+- `0A000`: `FORMAT json` with an unsupported `COMPRESSION`; `FORMAT parquet` with CSV options such as `HEADER`, `DELIMITER`.
+- `22P02`: non-numeric `ROW_GROUP_SIZE` text; readback column type parsing failure.
+- `58P01`: missing output directory; `58030`: missing input file; `42P01`: missing target table.
+- Errors are captured in separate SQL blocks per group, each starting with `\set VERBOSITY sqlstate` so only the SQLSTATE is kept.
+
+## 10. Limits and error quick reference
+
+| Symptom | SQLSTATE | Handling |
+| --- | --- | --- |
+| `STDOUT`/`STDIN` with `json`, `parquet`, `ndjson`, `jsonl` | `22023` | Write to a file with `TO '<path>'`, or use `csv` over STDOUT |
+| `FORMAT json` with `HEADER`, `DELIMITER`, `NULL`, `OVERWRITE_OR_IGNORE` | `42804` | Drop CSV options; json accepts `ARRAY`, `COMPRESSION` and path options |
+| `FORMAT json` with `PARTITION_BY` | `42601` | Directory output is for CSV and Parquet only |
+| `FORMAT json` with an unsupported `COMPRESSION` | `0A000` | Use a supported compressor such as `gzip` or `zstd` |
+| `FORMAT parquet` with `HEADER`, `DELIMITER`, `ARRAY` | `0A000` | parquet accepts only `COMPRESSION` and `ROW_GROUP_SIZE` |
+| `FORMAT parquet` with an unsupported `COMPRESSION` | `42804` | Use a compressor from the supported list |
+| Non-numeric `ROW_GROUP_SIZE` text | `22P02` | Write an integer |
+| Missing output directory | `58P01` | Create the directory or use an existing one |
+| Missing input file | `58030` | Check the path exists on the server and is readable |
+| Readback column type mismatch | `22P02` | Declare types with `columns`, or create a matching table |
+| Reading a gzip JSON file directly | `22P02` | Pass `compression = 'gzip'` |
+| An empty result writes a 0-byte JSON file | none | `read_json` reads 0 rows; it is not an error |
+
+- All four formats are file-direction only; to write to the client connection use `STDOUT` with `csv`, see [COPY](/en/sql-language/other-statements/copy/).
+- In the Parquet schema, lists and structs expand into sub-paths; reference the top-level column name and the readback matches.
+- Parquet files are readable by servers of the same version and by standard Parquet tools; check the schema before reading across versions.
+
+## 11. Checklist
+
+| Check | Pass criterion |
+| --- | --- |
+| Format and direction | `json`, `ndjson`, `jsonl`, `parquet` in the file direction; `csv` for `STDOUT` |
+| Structure needs | Nested columns use `json` or `parquet`; flat columns can stay on `csv` |
+| JSON shape | Line-delimited objects by default; `ARRAY true` for a single document, read back with `format = 'array'` |
+| Readback types | Types declared in `columns` match the original table; dates and timestamps are strings |
+| Compression | Write with `COMPRESSION`; read back with the same `compression` |
+| Overwrite | The same path overwrites; switch paths to keep the old file |
+| Empty results | 0-byte or schema-only files read as 0 rows |
+| Error branches | Branch on SQLSTATE, not on message text |
+
+## 12. Common questions
+
+| Question | Answer |
+| --- | --- |
+| What is the difference between `FORMAT json` and `FORMAT ndjson` | The output is the same, one JSON object per line; `ndjson` is just a format name, and only `ARRAY true` changes the shape |
+| Can these formats write to `STDOUT` | No; `STDOUT` reports `22023`. Use `csv` or `text` for `STDOUT` |
+| `read_json` fails on a gzip file; what do I do | Pass `compression = 'gzip'`; compression is not detected automatically |
+| Can `read_json` read the array written by `ARRAY true` | Yes; without `format` it still reads as line objects, and `format = 'array'` is clearer |
+| Why does an integer column read back as `BIGINT` | `read_json` infers types from content; pin types with `columns` |
+| Is the JSON file empty for an empty query | Yes, 0 bytes; `read_json` reads 0 rows and it is not an error |
+| Does `COPY ... TO` append to an existing file | No, a file of the same name is overwritten; use the dataset format with `mode 'append'` to append |
+
+## Related
+
+- [COPY](/en/sql-language/other-statements/copy/): syntax, shared options, CSV and `STDOUT` examples.
+- [Copy formats and semi-structured data guide](/en/sql-language/guides/copy-formats-and-semi-structured-data/): choosing between CSV, binary, datasets and semi-structured data.
+- [Querying files directly guide](/en/sql-language/guides/query-files-directly/): full usage of `read_json`, `read_parquet` and metadata table functions.
+- [Robotics and array export formats guide](/en/sql-language/guides/robotics-export-formats/): `FORMAT zarr` and `FORMAT lerobot`.
+- [COPY ... TO (dataset format)](/en/sql-language/other-statements/copy-dataset/): `FORMAT lance`, append and overwrite options.
+- [Import and export guide](/en/sql-language/guides/import-and-export/): import/export workflow and whole-database transfer.
+- [Statement output reference](/en/sql-language/statement-output-reference/): `Count` result sets and command tags.

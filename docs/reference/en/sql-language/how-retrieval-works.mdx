@@ -1,0 +1,719 @@
+---
+title: How retrieval works
+description: "From query to results: vector distance and approximate search, IVF partitions and quantisation, full-text inverted indexes and scoring, hybrid fusion, filter timing, tuning and recall evaluation."
+sidebar:
+  order: 9
+---
+
+## Scope
+
+This page explains how the three retrieval types work: vector nearest-neighbour, full-text and hybrid search. The goal is to help you judge which index to build, which parameter to tune and why results look the way they do. Syntax and parameters live on [Vector search](/en/sql-language/vector-search/), [Full-text search](/en/sql-language/full-text-search/) and [Hybrid search](/en/sql-language/hybrid-search/); set and plan basics are in [How SQL executes](/en/sql-language/how-sql-executes/); task-oriented walkthroughs are in the [vector search guide](/en/sql-language/guides/vector-search/) and the [full-text and hybrid search guide](/en/sql-language/guides/full-text-and-hybrid-search/).
+
+All three retrieval types follow the same outline:
+
+1. Turn the query into retrieval inputs: a query vector or terms from the tokenizer.
+2. Find candidates: use an index or scan the data and compute per row.
+3. Score: distance for vectors, relevance for text.
+4. Merge and truncate: sort by score, take the top k rows, optionally filter.
+
+Whether an index is used decides where candidates come from: index candidates are approximate; scans are exact but expensive. Whether the result is "correct" depends on whether the candidates cover the rows that should be returned. Retrieval is part of the query plan: index availability, filter pushdown and candidate truncation all show up in plans; after writing a retrieval statement, check `EXPLAIN` to confirm the expected path, then check the result.
+
+Every example on this page runs in the `analytics` database's `public` schema against one table, `analytics.public.events`. Output is captured with `psql -X -P pager=off` and trailing spaces removed; `MetricsJSON`, `size_bytes`, version numbers, segment counts and storage paths vary with the instance, the data and the execution history, so the prose only explains what the fields mean. The SQL blocks can continue in one session in order; in a new session run `USE analytics;` first.
+
+## Prepare the example table
+
+The example table has three rows, each with a four-dimensional vector `embedding` and a short text `body`. Create the database and table, then insert the rows:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE analytics.public.events (
+  id BIGINT,
+  label VARCHAR,
+  body VARCHAR,
+  embedding FLOAT[4]
+);
+INSERT INTO analytics.public.events VALUES
+  (1, 'doc-one',   'document one puppy', [0.9, 0.1, 0.0, 0.0]),
+  (2, 'doc-two',   'document two dog',   [0.0, 1.0, 0.0, 0.0]),
+  (3, 'doc-three', 'other text puppy',   [0.7, 0.3, 0.0, 0.0]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+`embedding` is a fixed-size `FLOAT[4]` vector column and `body` is a text column. Later sections first look at behaviour without an index, then build indexes and compare; when a table has several indexes, retrieval picks one of them.
+
+## Vector search
+
+Vector columns are fixed-size arrays with the dimension fixed at declaration; query vectors must match. The distance metric comes from the index's `metric_type`, and all three metrics sort ascending, smaller is closer: `l2` returns squared Euclidean distance; with an index, `cosine` returns `1 − cosine similarity` and `dot` returns `1 − inner product`; without an index the scan always returns squared Euclidean distance. Query vectors cannot be empty; under `l2`, a zero vector's distance to any vector equals that vector's squared magnitude.
+
+Write the query vector as one record in the query and compare it with the table's `embedding` column to see how distance is computed:
+
+| Row | `embedding` | `_distance` (`l2` squared distance) |
+| --- | --- | --- |
+| 1 | `[0.9, 0.1, 0, 0]` | `0.02` |
+| 3 | `[0.7, 0.3, 0, 0]` | `0.18` |
+| 2 | `[0, 1, 0, 0]` | `2` |
+
+The absolute value depends on the vectors and the metric: `l2` looks at squared distance, `cosine` only at direction, `dot` at inner product. The returned `_distance` is always a distance: smaller is closer for all three metrics, so set thresholds in the same direction and never assume a larger value is a better match. Set `l2` thresholds as squared values rather than square-rooting; for normalized vectors `cosine` and `dot` order identically; image features commonly use `l2`, embedding models usually produce normalized vectors where `cosine` and `dot` are both reasonable.
+
+Changing the metric requires rebuilding the index; you cannot just change the query. When a column already has an index, retrieval reads that index's metric; building another index with a different metric does not change `_distance` for existing queries; to switch metrics, drop the old index and build the new one.
+
+## Vector retrieval without an index
+
+With no vector index, `lance_vector_search` still returns results: it scans the whole table, computes the distance for every row and sorts, so the result is exact. First return the top 3 rows by distance as the baseline for every indexed result that follows:
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+ id |   label   |  _distance
+----+-----------+-------------
+  1 | doc-one   | 0.020000005
+  3 | doc-three |        0.18
+  2 | doc-two   |           2
+(3 rows)
+```
+
+Result order is not guaranteed; add `ORDER BY` to fix the order and the comparison basis, and add a second sort key for ties. `k` is the row limit, not the candidate limit.
+
+Now look at the `EXPLAIN` shape: the node is a retrieval node, but the details mark the scan path used for this query:
+
+```sql
+EXPLAIN SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 2)
+ORDER BY _distance, id;
+```
+
+```text
+  explain_key  |                    explain_value
+---------------+-----------------------------------------------------
+ physical_plan | OrderBy_2, Order By="_distance ASC, id ASC", rows=1+
+               | └── LanceVectorSearch_1, path=events.lance, rows=1 +
+               |
+(1 row)
+```
+
+Plain `EXPLAIN` shows only the shape; `EXPLAIN (FORMAT JSON)` lists `k`, `nprobes`, `refine_factor`, query dimension and pushed-down filter conditions under `extra_info`. Without an index the retrieval falls back to a full scan — the plan shows the scan path — and the result is correct, with cost growing linearly with data. To tell whether an index is used, build one and inspect the details of the same query.
+
+## Vector retrieval with an index
+
+Now build an `IVF_FLAT` vector index on the `embedding` column with one partition and the `l2` metric. Three rows only support one partition; the partition count must be smaller than the row count, and `IVF_PQ` training needs at least 256 rows.
+
+```sql
+CREATE INDEX events_embedding_idx ON analytics.public.events
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`MetricsJSON` describes what this index build changed: `created`, `dataset_version_before/after`, `segments_before/after`, `rows_indexed` and `size_bytes`; `new_segments` and `removed_segments` are the index segments created and removed by this run. Values vary with the data and the execution history.
+
+Run the same query again, this time with `nprobes => 1` — probe a single partition, which here is the whole data set:
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+                         k => 3, nprobes => 1)
+ORDER BY _distance, id;
+```
+
+```text
+ id |   label   |  _distance
+----+-----------+-------------
+  1 | doc-one   | 0.020000005
+  3 | doc-three |        0.18
+  2 | doc-two   |           2
+(3 rows)
+```
+
+All three rows return, with the same distances as without an index. To verify whether the index is used, take the `use_index => false` scan as the baseline: run the same query with the index on and off; the top k rows should match, and any difference is recall loss from the approximate index that `nprobes` or `refine_factor` must recover.
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+                         k => 3, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id |  _distance
+----+-------------
+  1 | 0.020000005
+  3 |        0.18
+  2 |           2
+(3 rows)
+```
+
+`use_index => false` forces a scan: good for verifying recall and comparing results, not for large production tables. Stale statistics distorts plans and estimates; after heavy writes run `ANALYZE TABLE`.
+
+### Metrics and sort direction
+
+`metric_type` decides what `_distance` means. All three metrics sort ascending, smaller is closer: `l2` is squared Euclidean distance; with an index, `cosine` returns `1 − cosine similarity` and `dot` returns `1 − inner product`. Without an index the scan returns squared Euclidean distance regardless of the index metric on the table.
+
+| Metric | `_distance` with an index | Sort direction | Use |
+| --- | --- | --- | --- |
+| `l2` | squared Euclidean distance | ascending, smaller is closer | image features, unnormalised vectors |
+| `cosine` | `1 − cosine similarity` | ascending, smaller is closer | embeddings where only direction matters |
+| `dot` | `1 − inner product` | ascending, smaller is closer | normalised embeddings |
+
+Compare the two conventions on a set of 2-dimensional vectors: the same query and the same vectors return different `_distance` with the scan (no index) and with a `cosine` index. Create the table and insert three rows:
+
+```sql
+CREATE TABLE analytics.public.vectors (id BIGINT, embedding FLOAT[2]);
+INSERT INTO analytics.public.vectors VALUES
+  (1, [1.0, 0.0]),
+  (2, [0.6, 0.8]),
+  (3, [0.0, 1.0]);
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+Without an index, a forced scan returns squared Euclidean distance:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vectors', 'embedding', [1, 0]::FLOAT[2],
+                         k => 3, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+-----------
+  1 |         0
+  2 |       0.8
+  3 |         2
+(3 rows)
+```
+
+Build a `cosine` index on `embedding` and run the same query through the index; `_distance` becomes `1 − cosine similarity`:
+
+```sql
+CREATE INDEX vectors_cos_idx ON analytics.public.vectors
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'cosine');
+```
+
+```text
+  Mode  |                   Target                   |                                                                                                                  MetricsJSON
+--------+--------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vectors.lance | {"mode":"create","index_name":"vectors_cos_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1152,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vectors', 'embedding', [1, 0]::FLOAT[2], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+------------
+  1 |          0
+  2 | 0.39999998
+  3 |          1
+(3 rows)
+```
+
+Run `use_index => false` again and `_distance` returns to squared Euclidean distance — the scan ignores the index metric:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vectors', 'embedding', [1, 0]::FLOAT[2],
+                         k => 3, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+-----------
+  1 |         0
+  2 |       0.8
+  3 |         2
+(3 rows)
+```
+
+The comparison shows the difference: under `cosine` row 2 is as close to row 1 in direction (`0.39999998`), while the scan ranks it in the middle by squared distance (`0.8`). To switch metrics, drop the old index and build the new one; when the column already has an index, building another index with a different metric does not change `_distance` for existing queries.
+
+### IVF partitions, quantisation and HNSW
+
+With a vector index, retrieval is approximate nearest neighbour (ANN); the idea is "compute less without losing too much":
+
+| Mechanism | What it does | Tune with |
+| --- | --- | --- |
+| IVF partitions | Cluster the vectors; a query probes only the nearest clusters | `num_partitions` at build time, `nprobes` at query time |
+| Quantisation | Store vectors in shorter codes, less memory and compute | `num_bits`, `num_sub_vectors` or sampling rate |
+| HNSW graph | Build a graph inside a partition and hop through it | `hnsw_m`, `hnsw_ef_construction` and other build parameters |
+| Refinement | Recompute distances for candidates with the original vectors | `refine_factor` enlarges the candidate set |
+
+- Larger `nprobes` probes more partitions, raising recall and latency; more partitions make each partition smaller and cheaper to probe. More aggressive quantisation saves memory and loses accuracy; when recall matters, use flat storage (`IVF_FLAT`) or enlarge refinement.
+
+| Index | Character | Use |
+| --- | --- | --- |
+| `IVF_FLAT` | No vector quantisation, only clustering | Plenty of memory, high recall required |
+| `IVF_PQ` | Product quantisation, small memory footprint | Large data sets, approximate results acceptable |
+| `IVF_SQ` | Scalar quantisation | Moderate precision and memory |
+| `IVF_RQ` | Random quantisation | Dimension divisible by 8 |
+| `IVF_HNSW_*` | Graph search inside partitions | High recall, build time acceptable |
+
+Choose by constraints first: memory, build time, recall requirement, update frequency. You can retrieve without an index (full scan), but the cost grows linearly with data. Hard constraints for building an index: `IVF_PQ`'s `num_sub_vectors` must divide the dimension and the training row count must be sufficient; the partition count must be smaller than the row count; when the dimension does not fit, fall back to another type.
+
+## Full-text search
+
+Full-text search splits text into terms and builds an inverted index mapping terms to rows:
+
+1. On write and index build, the tokenizer normalises text (lowercase, strip punctuation, optionally stem).
+2. The query string is tokenised the same way; multiple terms are combined with "or": a row is a candidate if it matches any term, and matching more terms scores higher.
+3. Without an index, matching is exact against the original text and case-sensitive; with an index, matching follows tokenizer normalisation and is case-insensitive by default.
+
+First look at a search without a full-text index. Of the three rows, `puppy` appears only in rows 1 and 3, both with the same score (0.47000363); order is not guaranteed, so add a second sort key for a fixed order:
+
+```sql
+SELECT id, label, _score
+FROM lance_fts('analytics.public.events', 'body', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   label   |   _score
+----+-----------+------------
+  1 | doc-one   | 0.47000363
+  3 | doc-three | 0.47000363
+(2 rows)
+```
+
+Build an inverted index with default parameters on the `body` column and run the same query: text is normalised by the tokenizer and scores change with term frequency and tokenisation:
+
+```sql
+CREATE INDEX events_body_idx ON analytics.public.events USING INVERTED (body);
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_body_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'body', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+After the index is built the scores change: where rows differ in term frequency, scoring no longer depends only on whether the term matched. The uppercase query `PUPPY` returns the same rows as the lowercase one, showing that indexed matching is normalised by the tokenizer:
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'body', 'PUPPY', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+Multiple terms are combined with "or": querying `puppy dog` brings row 2 (which matches `dog`) into the candidates, and matching two terms scores higher.
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'body', 'puppy dog', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  2 | 0.93311316
+  3 | 0.52354836
+  1 | 0.44713858
+(3 rows)
+```
+
+| Parameter | Effect |
+| --- | --- |
+| `base_tokenizer` | How text is split into terms |
+| `language` | Language assumed for stemming and stop words |
+| `stem` | Whether to stem; with stemming, `puppy` and `puppies` are more likely to match the same term |
+
+The query string does not parse boolean operators and quotes are not phrases; `AND`, `OR` and `NOT` match as ordinary terms. For combined conditions use SQL filters or hybrid search. Scores depend on matched terms and tokenisation; the same data and the same query should return the same result across runs, but rows with equal scores are tied and order is not guaranteed; add `ORDER BY _score DESC, id` when you need a fixed order. Changing the tokenizer or `stem` changes the hit set, so rerun the baseline query after changing the index; without an index matching is case- and punctuation-sensitive, with an index it is normalised — the difference is index semantics, not a bug. A misspelled tokenizer name returns `58030`.
+
+## Hybrid search
+
+Hybrid search runs two paths and merges them:
+
+1. The vector path takes `k × oversample_factor` candidates and produces distances.
+2. The text path takes the same number of candidates and produces scores.
+3. Rows are merged: when a row appears in both paths, the smaller distance and the larger score win.
+4. Each path is normalised within this batch of candidates and weighted: `alpha` × vector similarity + (1 − alpha) × text score.
+5. Rows are returned in descending fused score, top k.
+
+Run a hybrid search on the same table with the default `alpha` of 0.5. A row matched by only one path has a null value in the other path's column:
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], 'body', 'puppy', k => 3)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id |  _distance  |   _score   | _hybrid_score
+----+-------------+------------+---------------
+  3 |        0.18 | 0.52354836 |     0.9595959
+  1 | 0.020000005 | 0.44713858 |           0.5
+  2 |           2 |            |             0
+(3 rows)
+```
+
+Row 2 is matched only by the vector path (the text path has no `puppy`), so its `_score` is null; row 3 is matched by both paths and has the highest fused score. Set `alpha` to 0.2 to see the direction change: the fused score leans towards text, and the gap between rows 3 and 1 widens.
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], 'body', 'puppy', k => 3, alpha => 0.2)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id |  _distance  |   _score   | _hybrid_score
+----+-------------+------------+---------------
+  3 |        0.18 | 0.52354836 |     0.9838384
+  1 | 0.020000005 | 0.44713858 |           0.2
+  2 |           2 |            |             0
+(3 rows)
+```
+
+Set `oversample_factor` to 4: on this small table the candidate pool is only four rows, so the result matches the default; on a larger table more candidates make fusion steadier. A row matched by only one path has a null value in the other path's column.
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], 'body', 'puppy', k => 3, oversample_factor => 4)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id |  _distance  |   _score   | _hybrid_score
+----+-------------+------------+---------------
+  3 |        0.18 | 0.52354836 |     0.9595959
+  1 | 0.020000005 | 0.44713858 |           0.5
+  2 |           2 |            |             0
+(3 rows)
+```
+
+So larger `alpha` leans towards vectors, larger `oversample_factor` gives more candidates and steadier fusion at higher cost. When tuning, fix `k` and `oversample_factor` first, then tune the `alpha` direction, and tune vector recall parameters last so you change one variable at a time.
+
+| Parameter | When increased | Cost |
+| --- | --- | --- |
+| `k` | Returns more rows | Fusion and sorting cost rise |
+| `oversample_factor` | More candidates, steadier fusion | Both paths compute more |
+| `alpha` towards vectors | Results closer to vector neighbours | Text relevance drops |
+| `nprobes`/`refine_factor` | Higher vector recall | Higher latency |
+
+## Filter timing
+
+Whether you filter before or after retrieval decides how many rows come back. The default is "retrieve then filter": take k rows, then apply the condition, so fewer than k rows may return.
+
+This example has both a vector index and a full-text index. With the `WHERE` filter outside and `k => 2`, the query takes 2 rows and then filters out row 1, leaving only row 3:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+                         k => 2, nprobes => 1)
+WHERE label <> 'doc-one'
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+-----------
+  3 |      0.18
+(1 row)
+```
+
+With `prefilter => true`, retrieval runs on the remaining rows and returns 2 matching rows:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+                         k => 2, nprobes => 1, prefilter => true)
+WHERE label <> 'doc-one'
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+-----------
+  3 |      0.18
+  2 |         2
+(2 rows)
+```
+
+| Timing | Behaviour | Result |
+| --- | --- | --- |
+| `prefilter => true` | Filter first, then retrieve among the remaining rows | May return fewer than k rows, all matching |
+| `prefilter => false` (default) | Retrieve k rows first, then filter | May return fewer than k rows |
+
+Namespace-backed tables accept a filter string through `filter`; dataset tables use an outer `WHERE`. Using `filter` on an ordinary table returns `22P02`. When the condition is highly selective, filtering first avoids computing distances on irrelevant rows; when it is weakly selective, retrieving first is cheaper.
+
+## Stemming and index parameters
+
+With `stem` enabled, `puppy` and `puppies` normalise to the same term, so the hit set changes. First append a row containing `puppies` and look at scores under the default index:
+
+```sql
+INSERT INTO analytics.public.events VALUES
+  (4, 'doc-four', 'a happy puppy plays with puppies', [0.0, 0.0, 1.0, 0.0]);
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'body', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+  4 | 0.28768212
+(3 rows)
+```
+
+In row 4, `puppies` is just an ordinary term under `stem = false`; querying `puppies` matches only row 4. Drop the default index and build one with `stem = true`, then compare the `puppy` result:
+
+```sql
+DROP INDEX events_body_idx;
+CREATE INDEX events_body_stem_idx ON analytics.public.events
+  USING INVERTED (body)
+  WITH (stem = true);
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_body_stem_idx","created":true,"dataset_version_before":7,"dataset_version_after":8,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":4104,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`DROP INDEX` takes an unqualified index name; `DROP INDEX analytics.public.events_body_idx` returns `42704`.
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'body', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  4 |  0.4483914
+  3 | 0.41299206
+  1 | 0.35667497
+(3 rows)
+```
+
+Under `stem = true`, `puppy` and `puppies` collapse to the same term, so the row containing `puppies` rises to the top; scores change with term frequency and normalisation. Rerun the baseline query after changing index parameters.
+
+## Telling the retrieval path with EXPLAIN
+
+- With an index and index use allowed, `EXPLAIN (FORMAT JSON)` details show ANN nodes (`ANNSubIndex`, `ANNIvfPartition`); without an index or with `use_index => false` they show a `KNNVectorDistance` scan node.
+- The details list this query's `k`, `nprobes`, `refine_factor`, query dimension and pushed-down filter conditions; retrieval path, row count and index information all appear in `extra_info`.
+- `use_index => false` forces a scan: good for verifying recall and comparing results, not for large production tables. Stale statistics distorts plans and estimates; after heavy writes run `ANALYZE TABLE`.
+
+With an index, the `EXPLAIN (FORMAT JSON)` details name the index used and the retrieval parameters, in the form `ANNSubIndex: name=<index>, k=<k>, metric=<metric>`, followed by `ANNIvfPartition` probing information; without an index or with `use_index => false`, the details show a `KNNVectorDistance: metric=l2` scan node. `k`, `deltas` and partition information vary with the query and data version; run the query to see the full plan.
+
+## Tuning order
+
+1. Confirm semantics first: the distance metric is right, the tokenizer for the text column is right, the `alpha` direction is right.
+2. Then the index: pick a type by memory and recall requirement, build it with a sensible partition count.
+3. Then the query: raise `nprobes` or `refine_factor` for recall and watch latency.
+4. Then filtering: use prefilter for highly selective conditions, an outer filter for weakly selective ones.
+5. Change one parameter at a time and compare recall and latency on a fixed query set.
+
+## Recall evaluation
+
+Before tuning, keep a fixed query set: a set of query vectors with the rows that "should match", or a set of text queries with known answers; run a full scan with `use_index => false` as the baseline and record the top k rows; run the same queries with the index and compare the overlap of the top k rows with the baseline — that overlap is recall; record latency at the same time, because recall and latency must be read together. The evaluation set should cover the real query distribution: long-tail queries, boundary values and filters all need samples.
+
+- Indexes grow new segments as data is written; uncovered fragments or many segments make queries slower, so tidy up with the `CREATE INDEX` maintenance modes. `append` adds new segments for uncovered fragments, `merge` merges segments, `retrain` retrains clustering and quantisation, `consolidate` tidies vector segments; use `pg_catalog.hyleon_index` to inspect covered and uncovered fragments.
+- When the data distribution changes or recall drops, rebuild or retrain the index; to change a vector column's type or dimension, drop the index first — the conversion rewrites the column data; after heavy writes rerun `ANALYZE TABLE` so plan estimates catch up with the data.
+- `k` is the row limit, not the candidate limit; candidates come from index probing and refinement together. Without `ORDER BY` the row order is not guaranteed; sort by distance or score for a fixed order and add a second sort key for ties.
+- With the filter outside, taking k rows before filtering may return fewer than k rows; either raise k or switch to prefilter. To make results reproducible, fix the query, the data version and the parameters before comparing results across runs.
+
+Indexes follow data versions; after a write produces a new version, an index on an older version no longer represents the current data. When comparing recall across versions, make sure both retrievals read the same version or both have gone through maintenance.
+
+### Coverage and maintenance after writes
+
+After appending row 4, the index coverage record shows an uncovered fragment. Inspect both indexes' coverage with `pg_catalog.hyleon_index`:
+
+```sql
+SELECT index_name, index_type, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+      index_name      | index_type | rows_indexed | covered_fragments | uncovered_fragments
+----------------------+------------+--------------+-------------------+---------------------
+ events_body_stem_idx | INVERTED   |            4 | {0,1}             | {}
+ events_embedding_idx | IVF_FLAT   |            3 | {0}               | {1}
+(2 rows)
+```
+
+The vector index covers only fragment 0 (the first 3 rows), fragment 1 (row 4) is uncovered. Add the uncovered fragment to the index with `mode = 'append'`:
+
+```sql
+CREATE INDEX events_embedding_idx WITH (mode = 'append');
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                                                         MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_embedding_idx","created":false,"dataset_version_before":8,"dataset_version_after":9,"segments_before":1,"segments_after":2,"rows_indexed":4,"size_bytes":2148,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+Beyond the common fields, `append` adds `requested_fragments`, `added_fragments` and `skipped_fragments`: this run requested fragment 1, added it and created a new segment. Once coverage is complete, retrieval sees row 4:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 4)
+ORDER BY _distance, id;
+```
+
+```text
+ id |  _distance
+----+-------------
+  1 | 0.020000005
+  3 |        0.18
+  2 |           2
+  4 |           2
+(4 rows)
+```
+
+Rows 2 and 4 have the same distance; the second sort key `id` decides the order. All maintenance modes and parameters are in the [index guide](/en/sql-language/guides/indexes/).
+
+### Statistics summary and index list
+
+After heavy writes or maintenance, refresh statistics and then inspect the index list and `details` (values vary with the data and execution history):
+
+```sql
+ANALYZE TABLE analytics.public.events;
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         4 |              2 |     105398 | lance-version:000000000009
+(1 row)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes |                 details
+----------------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_body_stem_idx | INVERTED   | body      |            4 |       4104 | {"stem":true}
+ events_embedding_idx | IVF_FLAT   | embedding |            4 |       2148 | {"num_partitions":1,"metric_type":"L2"}
+(2 rows)
+```
+
+`details` records index parameters: `stem` is `true`, the vector index's `metric_type` is `L2`. `disk_bytes`, `rows_indexed`, `size_bytes` and `snapshot_id` vary with the data version and execution history; use them to check whether the index keeps up with the current data, not to compare absolute values across environments.
+
+## FAQ
+
+| Symptom | Likely cause | What to do |
+| --- | --- | --- |
+| A row that should match is missing | Low recall or an index not covering a new fragment | Raise `nprobes`/`refine_factor`, or switch to a flat index; check `hyleon_index` and add coverage |
+| Fewer than k rows | Retrieve-then-filter | Raise k or switch to prefilter |
+| Text search is case-sensitive | No index, case-sensitive matching | Build an index or normalise case |
+| Distances look large | `l2` returns squared distance | Read it as a square; do not square-root before setting thresholds |
+| Hybrid results lean to one side | `alpha` or candidate count | Tune `alpha` and `oversample_factor` |
+| Index build reports a training error | Row count or dimension violates a constraint | Adjust partitions or use another index type |
+| `_distance` unchanged after changing metric | The existing index metric did not change | Drop the old index, then build the new one |
+| Scores differ from before the index | Tokenizer normalisation and index scoring | Rerun the baseline query to confirm it is index semantics |
+
+| Term | Meaning |
+| --- | --- |
+| Recall | Share of rows that should match that actually come back |
+| Candidate | Rows before scoring and truncation |
+| IVF | Cluster vectors into partitions; a query probes only the nearest partitions |
+| nprobes | Number of partitions probed per query |
+| Quantisation | Store vectors in shorter codes: memory saved, accuracy lost |
+| Refinement | Recompute distances for candidates with the original vectors |
+| Inverted index | Term-to-row mapping, the basis of full-text search |
+| Fused score | Weighted result of the normalised vector and text paths |
+| Index segment | Smallest unit of index writes; writes append segments, merges reduce them |
+
+## Related
+
+- [Vector search](/en/sql-language/vector-search/): syntax, parameters, index types and measured output.
+- [Full-text search](/en/sql-language/full-text-search/): query rules and tokenised indexes.
+- [Hybrid search](/en/sql-language/hybrid-search/): fusion parameters and result columns.
+- [Vector search guide](/en/sql-language/guides/vector-search/): build the table, index, coverage and migration by task.
+- [Full-text and hybrid search guide](/en/sql-language/guides/full-text-and-hybrid-search/): hybrid parameters, tokenisation rules and checklists.
+- [Index guide](/en/sql-language/guides/indexes/): create, append, merge, rebuild and error branches.
+- [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/): plan fields and measured output.
+- [Retrieval tuning](/en/tutorial/retrieval-tuning/): practise in order.
+- [CREATE INDEX](/en/sql-language/ddl/create-index/): maintenance statements and index parameters.
+
+## Exercises
+
+- Grow this page's retrieval table to 100,000 rows and 128 dimensions, pick an index type and justify it; then compare recall with `use_index => false`.
+- Run the same query with prefilter and with default timing, compare the row counts and explain the difference.
+- Set `alpha` to 0.2 and 0.8 in a hybrid query, watch the ranking change and explain which path drives it.
+- Use `EXPLAIN (FORMAT JSON)` to find this query's `k`, `nprobes` and filter conditions.
+- Append a row, check `uncovered_fragments` in `pg_catalog.hyleon_index`, add coverage with `mode = 'append'` and compare retrieval results.

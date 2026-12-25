@@ -1,0 +1,983 @@
+---
+title: MERGE INTO 分支与源侧匹配实测
+description: "按分支与匹配路径实测 MERGE INTO：WHEN MATCHED 与 WHEN NOT MATCHED 各自接受的动作、WHEN NOT MATCHED BY TARGET 与 BY SOURCE 的差别、BY SOURCE 的 AND 条件与多分支顺序、整表同步写法、RETURNING、重复源行与多对多匹配、NULL 连接键、空源、事务回滚与错误分支（SQLSTATE 42601 / 42703 / 42804 / 42P01）。"
+sidebar:
+  order: 71
+---
+
+## 本页范围
+
+`MERGE INTO` 用一个源集合与目标表按匹配条件比较，按分支执行 `UPDATE`、`DELETE`、`INSERT` 或 `DO NOTHING`。本页把分支规则与源侧匹配讲全：两条匹配路径 `WHEN MATCHED` 与 `WHEN NOT MATCHED`、`BY TARGET` 与 `BY SOURCE` 两个限定各匹配哪一侧的行、每条分支接受哪些动作、`AND` 条件与分支顺序、一条语句完成整表同步的写法、`RETURNING` 返回什么、源里的重复行与多对多匹配、空源与 `NULL` 连接键、事务回滚与错误分支。
+
+- 语句语法与参数：[MERGE INTO](/sql-language/dml/merge-into/)；最短路径练习：[幂等写入与合并](/tutorial/upsert-and-merge/)。
+- 写入语句一览与事务边界：[数据修改完整指南](/sql-language/guides/data-modification/)；约束与严格唯一模式：[约束完整指南](/sql-language/guides/constraints/)；主键表的并发行为：[主键表写入与并发实测](/sql-language/guides/primary-key-tables-and-concurrency/)。
+- 输出形态与采集方式：[psql 输出形态与采集](/sql-language/psql-output-patterns/)；相邻语句：[INSERT](/sql-language/dml/insert/)、[DELETE](/sql-language/dml/delete/)、[UPDATE](/sql-language/dml/update/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例先在块首写 `\set VERBOSITY sqlstate`，块里只留 SQLSTATE。各段从上一段留下的表状态出发，整页按顺序执行（删库、建表与建 `nullkeys` 的块自带准备，可以反复执行；第 12 节从显式重置块开始）。
+
+## 1. 准备示例表
+
+先清掉同名库再建 `analytics`，建两张都声明了主键 `id` 的表：目标表 `public.events` 是当前版本，暂存表 `public.stage` 是待合并的增量。`CREATE TABLE` 各打印一条 `NOTICE:  01000`：主键在本版本只记录、不强制唯一，写唯一性靠冲突处理或严格唯一模式：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.stage;
+PURGE TABLE IF EXISTS public.stage;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+CREATE TABLE public.stage (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+INSERT INTO public.events VALUES
+  (1, 'alpha', 10),
+  (2, 'beta', 20),
+  (3, 'gamma', 30),
+  (4, 'delta', 40);
+INSERT INTO public.stage VALUES
+  (1, 'alpha-updated', 12),
+  (2, 'beta-updated', 22),
+  (5, 'epsilon', 50);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+SELECT id, label, quantity FROM public.stage ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label | quantity
+----+-------+----------
+  1 | alpha |       10
+  2 | beta  |       20
+  3 | gamma |       30
+  4 | delta |       40
+(4 rows)
+
+ id |     label     | quantity
+----+---------------+----------
+  1 | alpha-updated |       12
+  2 | beta-updated  |       22
+  5 | epsilon       |       50
+(3 rows)
+```
+
+- `CREATE DATABASE`、`PURGE DATABASE`、`DROP TABLE`、`PURGE TABLE` 返回单行 `ok` 结果集，按实测照录；`CREATE TABLE`、`DROP TABLE` 返回命令标签；`INSERT ... VALUES` 返回 `Count` 结果集后再跟 `INSERT 0 N` 标签。
+- `events` 有 4 行（`id` 1 到 4），`stage` 有 3 行：`id` 1、2 与目标表重名，`id` 5 只在源里。后面的合并都从这两份数据出发。
+
+## 2. 两条匹配路径：WHEN MATCHED 与 WHEN NOT MATCHED
+
+`MERGE INTO` 的每条分支只有两种形状：`WHEN MATCHED` 处理在目标表里找到匹配行的源行，`WHEN NOT MATCHED` 处理在目标表里找不到匹配行的源行。下面的语句把 `stage` 合并进 `events`：`id` 1 与 2 命中并更新，`id` 5 未命中并插入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING public.stage AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT (id, label, quantity) VALUES (s.id, s.label, s.quantity);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ id |     label     | quantity
+----+---------------+----------
+  1 | alpha-updated |       12
+  2 | beta-updated  |       22
+  3 | gamma         |       30
+  4 | delta         |       40
+  5 | epsilon       |       50
+(5 rows)
+```
+
+- `MERGE` 只返回 `Count` 结果表（受影响行数 3：2 行更新 + 1 行插入），**不打印命令标签**；这一点与 `INSERT`、`UPDATE`、`DELETE` 不同，后三者都先给 `Count` 再给标签。
+- `USING public.stage AS s` 直接把表当源；源也可以是 `(VALUES ...) AS s(列, ...)` 的子查询、`WITH` 定义的 CTE 或别的查询结果，见第 3 节。
+- 没有 `WHEN MATCHED` 分支的 `MERGE` 只做插入；没有 `WHEN NOT MATCHED` 分支的只做匹配侧的动作。
+
+## 3. 匹配条件与源的写法：ON、USING (列) 与 CTE
+
+匹配条件写在 `ON` 后，或用 `USING (列, ...)` 简写，后者按同名同值的列连接。下面用 `USING (id)` 简写，把 `id` 1 更新、`id` 6 插入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (1, 'used-using'), (6, 'new-using')) AS s(id, label)
+USING (id)
+WHEN MATCHED THEN UPDATE SET label = s.label
+WHEN NOT MATCHED THEN INSERT (id, label) VALUES (s.id, s.label);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+ id |    label     | quantity
+----+--------------+----------
+  1 | used-using   |       12
+  2 | beta-updated |       22
+  3 | gamma        |       30
+  4 | delta        |       40
+  5 | epsilon      |       50
+  6 | new-using    |
+(6 rows)
+```
+
+- `USING (id)` 等价于 `ON t.id = s.id`；源与目标必须有同名列，列名写错报 `42703`。
+- 匹配条件之外不接受 `WHERE` 子句；把条件写进 `ON` 或分支的 `AND`。`ON t.k = s.k` 里 `NULL = NULL` 不成立，连接键为 `NULL` 的行两边都不匹配，见第 11 节。
+- 别名可以省 `AS`：`MERGE INTO public.events t USING ... s ON ...` 与带 `AS` 等价。
+- `USING (列)` 里不能写表达式：`USING (id + 1)` 报 `42601`，需要表达式时写进 `ON`。
+
+源也可以是一个 `WITH` 定义的 CTE，或在 `USING (SELECT ...)` 子查询里读 CTE。下面用 CTE 同时给出一个命中的行（`id` 4）与一个未命中的行（`id` 7）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH src AS (
+  SELECT 4 AS id, 'delta-cte' AS label, 44 AS quantity
+  UNION ALL
+  SELECT 7, 'zeta-cte', 70
+)
+MERGE INTO public.events AS t
+USING src AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT (id, label, quantity) VALUES (s.id, s.label, s.quantity);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+ id |    label     | quantity
+----+--------------+----------
+  1 | used-using   |       12
+  2 | beta-updated |       22
+  3 | gamma        |       30
+  4 | delta-cte    |       44
+  5 | epsilon      |       50
+  6 | new-using    |
+  7 | zeta-cte     |       70
+(7 rows)
+```
+
+- `WITH src AS (...)` 写在 `MERGE` 前，`USING src AS s` 直接引用；`Count` 为 2（1 更新 + 1 插入）。
+- CTE 只在这一条语句里可见；要跨语句复用的中间结果用临时表，见[临时对象与会话级工作数据完整指南](/sql-language/guides/temporary-objects/)。
+
+## 4. 每条分支接受的动作
+
+两条路径接受的动作不同。`WHEN MATCHED` 后面四个动作都接受：`UPDATE`、`DELETE`、`INSERT`、`DO NOTHING`。先看删除与跳过：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t USING (VALUES (6)) AS s(id) ON t.id = s.id
+WHEN MATCHED THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+MERGE INTO public.events AS t USING (VALUES (4, 'ignored')) AS s(id, label) ON t.id = s.id
+WHEN MATCHED THEN DO NOTHING;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ id |    label     | quantity
+----+--------------+----------
+  1 | used-using   |       12
+  2 | beta-updated |       22
+  3 | gamma        |       30
+  4 | delta-cte    |       44
+  5 | epsilon      |       50
+  7 | zeta-cte     |       70
+(6 rows)
+
+ Count
+-------
+     0
+(1 row)
+
+ id |    label     | quantity
+----+--------------+----------
+  1 | used-using   |       12
+  2 | beta-updated |       22
+  3 | gamma        |       30
+  4 | delta-cte    |       44
+  5 | epsilon      |       50
+  7 | zeta-cte     |       70
+(6 rows)
+```
+
+- `WHEN MATCHED THEN DELETE` 删除命中的 `id` 6 行，返回 `Count` 1；`WHEN MATCHED THEN DO NOTHING` 命中 `id` 4 但什么都不做，返回 `Count` 0，表内容不变。
+- `WHEN MATCHED THEN INSERT` 也合法：命中的 `id` 3 不走更新，而是在 `THEN INSERT` 里再插一行（这里写入 `id + 100` 的新行）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (3, 'gamma-copy', 33)) AS s(id, label, quantity)
+ON t.id = s.id
+WHEN MATCHED THEN INSERT (id, label, quantity) VALUES (s.id + 100, s.label, s.quantity);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ id  |    label     | quantity
+-----+--------------+----------
+   1 | used-using   |       12
+   2 | beta-updated |       22
+   3 | gamma        |       30
+   4 | delta-cte    |       44
+   5 | epsilon      |       50
+   7 | zeta-cte     |       70
+ 103 | gamma-copy   |       33
+(7 rows)
+```
+
+- `WHEN MATCHED (AND ...) THEN INSERT (列, ...) VALUES (...)` 插的是新行，不是更新命中行；用 `s.列` 引用源、用 `t.列` 引用命中行，效果与 `WHEN NOT MATCHED THEN INSERT` 一样，只是触发条件是「命中」。
+- 四个动作里 `UPDATE`、`DELETE`、`INSERT` 都改变目标表并计入 `Count`，`DO NOTHING` 不改变表也不计数。
+
+`WHEN NOT MATCHED` 只接受 `INSERT` 与 `DO NOTHING`。写 `UPDATE` 或 `DELETE` 是语法错误 `42601`，整条语句不执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (7)) AS s(id) ON t.id = s.id
+WHEN NOT MATCHED THEN UPDATE SET label = 'not-matched-update';
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (7)) AS s(id) ON t.id = s.id
+WHEN NOT MATCHED THEN DELETE;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+```
+
+- 两条语句都没执行，`events` 保持上一步的状态；报错的是分支动作与路径不匹配，不是匹配条件。
+- 未命中且要跳过时写 `WHEN NOT MATCHED THEN DO NOTHING`，返回 `Count` 0，表不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t USING (VALUES (7, 'skip')) AS s(id, label) ON t.id = s.id
+WHEN NOT MATCHED THEN DO NOTHING;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     0
+(1 row)
+
+ id  |    label     | quantity
+-----+--------------+----------
+   1 | used-using   |       12
+   2 | beta-updated |       22
+   3 | gamma        |       30
+   4 | delta-cte    |       44
+   5 | epsilon      |       50
+   7 | zeta-cte     |       70
+ 103 | gamma-copy   |       33
+(7 rows)
+```
+
+动作矩阵：
+
+| 分支路径 | `UPDATE` | `DELETE` | `INSERT` | `DO NOTHING` |
+| --- | --- | --- | --- | --- |
+| `WHEN MATCHED` | 更新命中行 | 删除命中行 | 插入新行 | 命中也不改 |
+| `WHEN NOT MATCHED` / `WHEN NOT MATCHED BY TARGET` | `42601` | `42601` | 插入未命中行 | 未命中也不插 |
+| `WHEN NOT MATCHED BY SOURCE` | 更新源侧不存在的目标行 | 删除源侧不存在的目标行 | `42804` | 不删也不改 |
+
+## 5. WHEN NOT MATCHED BY TARGET
+
+`BY TARGET` 是 `WHEN NOT MATCHED` 的显式写法：未匹配的是「目标表里找不到对应源行的那些源行」，与不写 `BY TARGET` 完全等价。下面对 `id` 1 更新、`id` 8 插入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (1, 'alpha-v2', 11), (8, 'eta', 80)) AS s(id, label, quantity)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, quantity = s.quantity
+WHEN NOT MATCHED BY TARGET THEN INSERT (id, label, quantity) VALUES (s.id, s.label, s.quantity);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+ id  |    label     | quantity
+-----+--------------+----------
+   1 | alpha-v2     |       11
+   2 | beta-updated |       22
+   3 | gamma        |       30
+   4 | delta-cte    |       44
+   5 | epsilon      |       50
+   7 | zeta-cte     |       70
+   8 | eta          |       80
+ 103 | gamma-copy   |       33
+(8 rows)
+```
+
+- `BY TARGET` 只限定未匹配分支的判断方向，不影响 `WHEN MATCHED` 分支；把 `WHEN NOT MATCHED THEN INSERT` 改写成 `WHEN NOT MATCHED BY TARGET THEN INSERT`，结果一样。
+- 目标表不存在时返回 `42P01`，与分支写法无关。
+
+## 6. WHEN NOT MATCHED BY SOURCE
+
+`BY SOURCE` 把判断方向翻过来：匹配的是「**源里找不到对应行的目标行**」。命中这些目标行后可以 `DELETE`、`UPDATE` 或 `DO NOTHING`；这条路径是整表同步里「删掉源里已经没有的行」的实现方式。下面 `USING (VALUES (1), (3), (8))` 给出要保留的键，删除目标表里不在源里的行（`id` 2、4、5、7、103）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (1), (3), (8)) AS s(id)
+ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     5
+(1 row)
+
+ id |  label   | quantity
+----+----------+----------
+  1 | alpha-v2 |       11
+  3 | gamma    |       30
+  8 | eta      |       80
+(3 rows)
+```
+
+- `Count` 为 5：被删除的是目标侧的行，不是源侧的行；源只有 3 行，删掉的却有 5 行，说明这个计数按目标行算。
+- `BY SOURCE` 只看匹配条件：只要目标行在源里找不到匹配行就进入 `BY SOURCE` 分支，与源行是否命中 `WHEN MATCHED` 无关。
+- `BY SOURCE` 与 `BY TARGET` 不能同写在一条分支里；只写 `WHEN NOT MATCHED` 时按 `BY TARGET` 处理。
+
+## 7. BY SOURCE 的 AND 条件与多分支顺序
+
+`BY SOURCE` 分支可以带 `AND` 条件，只处理条件成立的目标行。下面只删除 `quantity >= 40` 的目标行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (9, 'theta', 90), (10, 'iota', 20);
+MERGE INTO public.events AS t
+USING (VALUES (1)) AS s(id)
+ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE AND t.quantity >= 40 THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ id |  label   | quantity
+----+----------+----------
+  1 | alpha-v2 |       11
+  3 | gamma    |       30
+ 10 | iota     |       20
+(3 rows)
+```
+
+- 目标表原有 `id` 1、3、8，再写入 `id` 9（90）与 `id` 10（20）；源只有一个键 1。`BY SOURCE` 的候选是 `id` 3、8、9、10，其中只有 `quantity >= 40` 的 8 与 9 被删，`Count` 为 2。
+- 条件里可以引用目标表 `t.列`（`t.quantity`），也可以引用源 `s.列`。
+
+多条 `BY SOURCE` 分支按书写顺序判断，先命中的执行，后面的不再看。先看「满足条件就改写、其余删除」的两条分支：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (11, 'kappa', 11), (12, 'lambda', 50);
+MERGE INTO public.events AS t
+USING (VALUES (1)) AS s(id)
+ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE AND t.quantity = 11 THEN UPDATE SET label = 'flagged'
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     4
+(1 row)
+
+ id |  label   | quantity
+----+----------+----------
+  1 | alpha-v2 |       11
+ 11 | flagged  |       11
+(2 rows)
+```
+
+- 目标表原有 `id` 1、3、10，再写入 `id` 11（11）与 `id` 12（50）；源只有键 1。候选 3（30）、10（20）、11（11）、12（50）里，先命中的 `quantity = 11` 把 `id` 11 改成 `flagged`，其余 3、10、12 落到第二条分支被删除，`Count` 为 4（1 更新 + 3 删除）。
+- 分支顺序与 `CASE` 一样：把更窄的条件写在前面。同一条路径写多个分支时，前面更窄的分支必须带 `AND`，否则报 `42601`（见第 13 节）。
+
+## 8. 整表同步：更新、插入与删除一起
+
+把三条分支放在同一条 `MERGE` 里，就是一张表的整表同步：命中的更新、未命中目标的插入、目标里多出来的删除。下面目标表原有 `id` 1、11、13，源只有 `id` 1 与 14：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (13, 'mu', 130);
+MERGE INTO public.events AS t
+USING (VALUES (1, 'alpha-sync', 11), (14, 'nu', 140)) AS s(id, label, quantity)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT (id, label, quantity) VALUES (s.id, s.label, s.quantity)
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     4
+(1 row)
+
+ id |   label    | quantity
+----+------------+----------
+  1 | alpha-sync |       11
+ 14 | nu         |      140
+(2 rows)
+```
+
+- `id` 1 命中更新为 `alpha-sync`；`id` 14 未命中插入；`id` 11、13 在源里没有对应行，被 `BY SOURCE` 删除。`Count` 为 4（1 更新 + 1 插入 + 2 删除）。
+- 用同一条 `MERGE` 完成整表同步比「先删后插」安全：所有判断在同一个快照里完成，不会出现删了一半的状态；整表同步放在事务里回滚与否见第 12 节。
+
+## 9. RETURNING 返回受影响的行
+
+`MERGE ... RETURNING` 把 `Count` 表换成受影响行：命中的更新行、插入的行、`BY SOURCE` 删除的行都会出现在结果里。下面只命中一行（`id` 14），`RETURNING` 返回更新后的 `id` 与 `label`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (14, 'nu-renamed')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label
+RETURNING id, label;
+```
+
+```text
+SET
+ id |   label
+----+------------
+ 14 | nu-renamed
+(1 row)
+```
+
+- `RETURNING` 的结果表取代 `Count` 表，不再打印 `Count`；返回的列可以取目标列、源列或表达式。
+- `RETURNING` 的行序不保证：多条受影响行时不要按顺序断言，要确定性结果时用后面的 `SELECT ... ORDER BY` 核对。
+- `INSERT ... RETURNING`、`UPDATE ... RETURNING`、`DELETE ... RETURNING` 当前都返回 `0A000`（未实现）；需要「返回受影响行」时用 `MERGE ... RETURNING` 或先写后用 `SELECT` 核对。
+
+## 10. 源里的重复行与多对多匹配
+
+源集合里同一个键出现两行时，两条源行各自匹配目标表的同一行：`WHEN MATCHED UPDATE` 会依次更新，后写的值最终生效；`WHEN MATCHED DELETE` 对同一目标行删两次，第二次落空，但 `Count` 按两条源行各记一次（2）。下面先写入 `id` 2、3 两行，再对 `id` 1 各执行一次带重复源行的合并：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (2, 'beta', 20), (3, 'gamma', 30);
+MERGE INTO public.events AS t
+USING (VALUES (1, 'first'), (1, 'second')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+MERGE INTO public.events AS t
+USING (VALUES (1, 'x'), (1, 'y')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ id |   label    | quantity
+----+------------+----------
+  1 | second     |       11
+  2 | beta       |       20
+  3 | gamma      |       30
+ 14 | nu-renamed |      140
+(4 rows)
+
+ Count
+-------
+     2
+(1 row)
+
+ id |   label    | quantity
+----+------------+----------
+  2 | beta       |       20
+  3 | gamma      |       30
+ 14 | nu-renamed |      140
+(3 rows)
+```
+
+- 第一条 `MERGE` 的 `Count` 为 2：两条源行都给 `id` 1 赋值，后一条 `second` 生效。
+- 第二条 `MERGE` 的 `Count` 也是 2，但只删掉了 `id` 1 这一行目标行；`Count` 数的是被处理的源行，不是被删的目标行。目标唯一性由主键或 `ON CONFLICT` 负责，本版本主键只记录不强制（第 1 节）。
+
+反过来，一条源行匹配目标表的多行时，每一行目标行都被改：下面 `dup_keys` 里有两行 `k = 1`，`USING (VALUES (1, 'merged'))` 把它们都改成 `merged`，`Count` 为 2：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.dup_keys;
+PURGE TABLE IF EXISTS public.dup_keys;
+CREATE TABLE public.dup_keys (k BIGINT, label VARCHAR);
+INSERT INTO public.dup_keys VALUES (1, 'one'), (1, 'one-b'), (2, 'two');
+MERGE INTO public.dup_keys AS t
+USING (VALUES (1, 'merged')) AS s(k, label)
+ON t.k = s.k
+WHEN MATCHED THEN UPDATE SET label = s.label;
+SELECT k, label FROM public.dup_keys ORDER BY k, label;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     2
+(1 row)
+
+ k | label
+---+--------
+ 1 | merged
+ 1 | merged
+ 2 | two
+(3 rows)
+```
+
+- 多对多匹配不做基数检查：一行源匹配几行目标就改几行；需要「一行源只改一行」时在 `ON` 里写进全部唯一列。
+- 同一语句里的判断都基于同一快照，不会看到自己刚插入的行：目标表为空时，源里的两行 `id` 1 都走 `WHEN NOT MATCHED` 各自插入，得到两行 `id` 1：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.merge_ins;
+PURGE TABLE IF EXISTS public.merge_ins;
+CREATE TABLE public.merge_ins (id BIGINT, label VARCHAR);
+MERGE INTO public.merge_ins AS t
+USING (VALUES (1, 'first'), (1, 'second')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label
+WHEN NOT MATCHED THEN INSERT (id, label) VALUES (s.id, s.label);
+SELECT id, label FROM public.merge_ins ORDER BY id, label;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+ id | label
+----+--------
+  1 | first
+  1 | second
+(2 rows)
+```
+
+- 若期望第二条源行看到第一条插入的行，本版本不支持；两行都插入是快照语义的结果。需要去重时先对源聚合，或保证源里的键唯一。
+
+## 11. 空源与 NULL 连接键
+
+空源时没有命中的行，也没有未命中的源行，只有目标侧的行全部落进 `BY SOURCE` 分支。下面 `USING (SELECT 1 AS id WHERE false)` 是一个 0 行的源，`WHEN NOT MATCHED BY SOURCE THEN DELETE` 把目标表删空：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (SELECT 1 AS id WHERE false) AS s
+ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT count(*) AS rows_left FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ rows_left
+-----------
+         0
+(1 row)
+```
+
+- `Count` 为 3：表里原有的 3 行都被删；`rows_left` 为 0。空源加 `BY SOURCE DELETE` 等于 `TRUNCATE`，用之前确认源不是空查询的结果。
+- 源为空且分支只有 `WHEN MATCHED` 时 `Count` 为 0，目标表不变。
+
+连接键为 `NULL` 时，`t.k = s.k` 对 `NULL` 恒不成立：目标里的 `NULL` 行既不会匹配源里的 `NULL`，也不会被源里的 `NULL` 命中，在 `BY SOURCE` 下作为「源里找不到的行」被删除。下面 `nullkeys` 有 `k = 1`、`2`、`NULL` 三行，源里有 `1` 与 `NULL`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.nullkeys;
+PURGE TABLE IF EXISTS public.nullkeys;
+CREATE TABLE public.nullkeys (k BIGINT, label VARCHAR);
+INSERT INTO public.nullkeys VALUES (1, 'one'), (2, 'two'), (NULL, 'nul');
+MERGE INTO public.nullkeys AS t
+USING (VALUES (1), (NULL)) AS s(k)
+ON t.k = s.k
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT k, label FROM public.nullkeys ORDER BY k NULLS LAST;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     2
+(1 row)
+
+ k | label
+---+-------
+ 1 | one
+(1 row)
+```
+
+- `k = 2` 的目标行在源里没有对应行，被删；`k = NULL` 的目标行因为 `NULL = NULL` 不成立，同样算「源里没有」被删。只剩 `k = 1`，`Count` 为 2。
+- 要做 `NULL` 友好的匹配，在 `ON` 里写 `t.k IS NOT DISTINCT FROM s.k` 或改用可比较的非空键；`BY SOURCE` 的候选集合完全由 `ON` 决定。
+
+## 12. 事务与回滚
+
+`MERGE INTO` 是可放在显式事务里的写语句，更新、插入与 `BY SOURCE` 删除都随 `ROLLBACK` 一起撤销。先把 `events` 重置为 3 行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DELETE FROM public.events;
+INSERT INTO public.events VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     0
+(1 row)
+
+DELETE 0
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label | quantity
+----+-------+----------
+  1 | alpha |       10
+  2 | beta  |       20
+  3 | gamma |       30
+(3 rows)
+```
+
+再在事务里执行带 `BY SOURCE` 删除的合并：事务内只剩 1 行，回滚后仍是 3 行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+MERGE INTO public.events AS t
+USING (VALUES (1, 'alpha-tx')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT count(*) AS rows_in_tx FROM public.events;
+ROLLBACK;
+SELECT count(*) AS rows_after_rollback FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     3
+(1 row)
+
+ rows_in_tx
+------------
+          1
+(1 row)
+
+ROLLBACK
+ rows_after_rollback
+---------------------
+                   3
+(1 row)
+```
+
+- 事务内的 `SELECT count(*)` 看到的是本事务的视图（只剩 `id` 1 一行）；`ROLLBACK` 之后 `UPDATE` 与 `BY SOURCE DELETE` 都撤销，表回到 3 行。
+- `MERGE` 放在事务里失败后，事务进入失败状态（后续语句返回 `25P02`），先 `ROLLBACK` 再重试；失败事务的处理见[事务与写入语义](/sql-language/guides/transactions/)。
+- 与其它会话的并发写入冲突、`40001` 的触发条件见[事务快照与并发写入冲突实测](/sql-language/guides/transaction-snapshots-and-conflicts/)；带主键表的并发改写见[主键表写入与并发实测](/sql-language/guides/primary-key-tables-and-concurrency/)。
+
+## 13. 错误分支与 SQLSTATE
+
+下面一次走完分支形状的常见错误：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id
+WHEN MATCHED THEN DELETE
+WHEN MATCHED THEN UPDATE SET label = 'x';
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE THEN UPDATE SET label = 'u'
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+-- ERROR: 42P01
+MERGE INTO public.no_such_table AS t USING (VALUES (1)) AS s(id) ON t.id = s.id
+WHEN MATCHED THEN DELETE;
+-- ERROR: 42804
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET wrong_col = s.id;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42P01
+ERROR:  42804
+```
+
+`BY SOURCE` 接受的动作与不接受的动作各一条：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+MERGE INTO public.events AS t USING (VALUES (9)) AS s(id) ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE THEN INSERT (id, label) VALUES (s.id, 'x');
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (9)) AS s(id) ON t.id = s.id
+WHEN NOT MATCHED BY TARGET THEN DELETE;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42601
+```
+
+| 写法 | SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- | --- |
+| 只有 `MERGE INTO ... ON ...`，没有任何 `WHEN` 分支 | `42601` | `MERGE` 至少要有一个 `WHEN` 分支 | 至少补一条 `WHEN MATCHED` 或 `WHEN NOT MATCHED` |
+| 同一路径写两条 `WHEN MATCHED` 分支 | `42601` | 同一条路径的重复分支 | 合成一条，或给前一条加 `AND` 条件 |
+| 两条不带条件的 `WHEN NOT MATCHED BY SOURCE` 分支 | `42601` | 同一条路径的重复分支 | 给更窄的一条加 `AND` 条件 |
+| 目标表不存在 | `42P01` | `MERGE INTO` 的表名不存在 | 核对表名与 schema |
+| `THEN UPDATE SET` 写了不存在的目标列 | `42804` | 更新列不在目标表里 | 按 `DESCRIBE` 的列名改 |
+| `USING (列)` 的列名写错 | `42703` | 列名不在表里 | 核对两边的列名 |
+| `USING (列)` 里写表达式（如 `USING (id + 1)`） | `42601` | `USING (列)` 只接受列名 | 把表达式写进 `ON` |
+| `WHEN NOT MATCHED THEN UPDATE` / `DELETE` | `42601` | `WHEN NOT MATCHED` 只接受 `INSERT` 或 `DO NOTHING` | 未命中要更新或删除时改用别的写法 |
+| `WHEN NOT MATCHED BY SOURCE THEN INSERT` | `42804` | `BY SOURCE` 的分支不接受 `INSERT` | `BY SOURCE` 只用 `DELETE`、`UPDATE` 或 `DO NOTHING` |
+| `WHEN NOT MATCHED BY TARGET THEN DELETE` | `42601` | `BY TARGET` 的分支不接受 `DELETE` | 删目标侧多余行用 `BY SOURCE` |
+| 用 `WHERE` 代替 `ON` | `42601` | 匹配条件只能是 `ON` 或 `USING (列)` | 把条件写进 `ON` 或分支的 `AND` |
+
+- `42601` 是语法错误：写错分支路径、动作缺失或重复分支都会报它，整条语句不执行；`42804`、`42703` 与 `42P01` 在解析或绑定阶段报出，同样不执行。
+
+## 14. 限制与注意
+
+| 限制 | 说明 | 处理 |
+| --- | --- | --- |
+| 没有 `SAVEPOINT` | 事务里失败只能整体 `ROLLBACK` | 把 `MERGE` 放在独立事务里重试 |
+| `BY SOURCE` 的 `Count` 按目标行算，`WHEN MATCHED` 的 `Count` 按源行算 | 同一语句里两种计数口径不同 | 用后面的 `SELECT count(*)` 核对结果，不靠 `Count` 推算 |
+| 多对多匹配不做基数检查 | 一行源匹配多行目标就改多行 | 在 `ON` 里写进全部唯一列 |
+| 源里的重复键 | 多条源行各自匹配同一目标行，`Count` 按源行记 | 先对源去重；`WHEN MATCHED DELETE` 的 `Count` 可能大于实际删除行数 |
+| 同一快照不读自己的写入 | 未命中插入的行不会被同语句后面的源行匹配 | 去重后合并，或分两条语句 |
+| `NULL` 连接键不匹配 | `NULL = NULL` 不成立，`NULL` 行按不匹配处理 | 用 `IS NOT DISTINCT FROM` 或非空键 |
+| `RETURNING` 行序不保证 | 多条受影响行时顺序不稳定 | 用 `SELECT ... ORDER BY` 核对 |
+| `INSERT`/`UPDATE`/`DELETE` 的 `RETURNING` 返回 `0A000` | 只有 `MERGE` 支持 `RETURNING` | 用 `MERGE ... RETURNING` 或先写后查 |
+
+## 15. 核对清单与清理
+
+上线或写同步脚本前按这个顺序核对：
+
+1. 源与目标的键对得上：`ON` 里写的是全部唯一列，`USING (列)` 的列名两边都有。
+2. 分支动作与路径匹配：`WHEN MATCHED` 可写四种动作，`WHEN NOT MATCHED` 只能 `INSERT` 或 `DO NOTHING`，`BY SOURCE` 不能 `INSERT`。
+3. 写了 `BY SOURCE DELETE` 时先确认源不是空查询的结果：`Count` 按目标行算，空源会删光整表。
+4. 源去重后再合并；需要「一行源只改一行」时在 `ON` 里写足唯一列。
+5. 连接键不含 `NULL`；含 `NULL` 时改用 `IS NOT DISTINCT FROM` 或先过滤。
+6. 需要原子性时放在显式事务里，失败后 `ROLLBACK` 再重试；`RETURNING` 的结果不按行序断言。
+7. 写完用 `SELECT ... ORDER BY` 核对结果，再用下面的清理块删掉示例库：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `DROP DATABASE` 只打删除标记，`PURGE DATABASE` 才移除元数据存储记录与数据集目录；先 `DROP` 再 `PURGE`，`IF EXISTS` 让清理可以重跑。
+
+## 相关
+
+- [MERGE INTO](/sql-language/dml/merge-into/)
+- [幂等写入与合并：ON CONFLICT 与 MERGE INTO](/tutorial/upsert-and-merge/)
+- [数据修改完整指南](/sql-language/guides/data-modification/)
+- [约束完整指南](/sql-language/guides/constraints/)
+- [事务与写入语义](/sql-language/guides/transactions/)
+- [SQL 语言指南](/sql-language/guides/)

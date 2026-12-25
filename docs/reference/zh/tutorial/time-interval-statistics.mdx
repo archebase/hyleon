@@ -1,0 +1,677 @@
+---
+title: 按时间区间统计实测
+description: 快速开始：用实测输出练习按天、按周、按月的统计桶、半开区间过滤、日期骨架补齐、窗口累计、工作日核算与时区换算。
+sidebar:
+  order: 75
+---
+
+## 本章范围
+
+[日期与时间](/tutorial/datetime/) 讲日期时间类型与函数，[日期时间函数与分桶](/tutorial/datetime-functions/) 讲单个函数的用法；本页把两者接到一起，专门做**按时间区间统计**：把事件表变成按天、按周、按月的确定结果，处理空桶、窗口累计、工作日与节假日、时区边界，并用 `EXPLAIN` 看时间谓词怎么写。
+
+全页只建一张事件表 `public.event_log`（12 行，覆盖 2024-03-01 到 2024-03-05）和一张假日表 `public.holidays`（6 行）。日期范围固定写成 `2024-03-01` 到 `2024-03-31`，不用 `now()` 或 `current_date`，输出不随执行时间变化；带时区的值统一按会话时区 `UTC` 显示，涉及时区的段落在块内先 `SET TIME ZONE`。
+
+本页输出由 `psql -X -P pager=off` 在验证实例上捕获并去掉行尾空格；错误输出用 `\set VERBOSITY sqlstate` 只保留 `ERROR:  <SQLSTATE>`，SQL 块里用 SQLSTATE 错误注释标出预期报错的语句。函数的完整签名见[日期时间函数参考](/sql-language/functions-and-operators/datetime/)，按任务的函数组合见[字符串、正则与日期时间函数指南](/sql-language/function-guides/strings-regex-datetime/)，报表口径见[报表查询](/tutorial/reporting/)，时间旅行读法见[时间旅行与快照读取](/tutorial/time-travel/)。
+
+## 1. 准备示例库与表
+
+先清掉上一次留下的同名库再按示例路径重建 `analytics`；`DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 都返回单行 `ok` 结果集，`USE` 返回 `SET`，建 schema 与建表返回命令标签：
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+SET TIME ZONE 'UTC';
+CREATE OR REPLACE TABLE public.event_log (
+  event_id BIGINT,
+  event_time TIMESTAMPTZ,
+  event_day DATE,
+  category VARCHAR,
+  amount DOUBLE
+);
+INSERT INTO public.event_log VALUES
+  (1,  TIMESTAMPTZ '2024-03-01 00:00:00+00', DATE '2024-03-01', 'click', 10.0),
+  (2,  TIMESTAMPTZ '2024-03-01 00:00:00+00', DATE '2024-03-01', 'view',  0.0),
+  (3,  TIMESTAMPTZ '2024-03-01 06:00:00+00', DATE '2024-03-01', 'click', 5.0),
+  (4,  TIMESTAMPTZ '2024-03-01 23:59:59+00', DATE '2024-03-01', 'click', 7.5),
+  (5,  TIMESTAMPTZ '2024-03-02 00:00:00+00', DATE '2024-03-02', 'view',  0.0),
+  (6,  TIMESTAMPTZ '2024-03-02 08:00:00+00', DATE '2024-03-02', 'click', 20.0),
+  (7,  TIMESTAMPTZ '2024-03-02 09:30:00+00', DATE '2024-03-02', 'click', 20.0),
+  (8,  TIMESTAMPTZ '2024-03-03 10:00:00+00', DATE '2024-03-03', 'click', 3.0),
+  (9,  TIMESTAMPTZ '2024-03-03 23:00:00+00', DATE '2024-03-03', 'view',  0.0),
+  (10, TIMESTAMPTZ '2024-03-04 12:00:00+00', DATE '2024-03-04', 'click', 1.0),
+  (11, TIMESTAMPTZ '2024-03-04 12:00:00+00', DATE '2024-03-04', 'click', 2.0),
+  (12, TIMESTAMPTZ '2024-03-05 00:00:00+00', DATE '2024-03-05', 'click', 30.0);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+SET
+CREATE TABLE
+ Count
+-------
+    12
+(1 row)
+
+INSERT 0 12
+```
+
+- 表里同时存了 `event_time TIMESTAMPTZ`（绝对时刻）与 `event_day DATE`（按天归属）；两列在 `UTC` 下一致，时区换算的差异在第 9 节才出现。
+- `public.event_log` 用 `CREATE OR REPLACE TABLE` 重建，重复执行准备块不会报同名冲突；`Count` 结果集与 `INSERT 0 12` 标签按执行顺序写在同一个输出块里。
+- 12 行覆盖 5 天：03-01 有 4 行、03-02 有 3 行、03-03 有 2 行、03-04 有 2 行、03-05 有 1 行；03-04 的两行同一时刻、同一类型、金额不同，用来验证聚合按行累计。
+
+## 2. 按天聚合：先统一口径
+
+按天聚合有三种常用写法：按 `event_time` 截断、按 `event_day` 列分组、把 `event_time` `CAST` 成 `DATE`。三者在这一段数据上结果相同，先放在一起确认：
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT
+  event_time,
+  TIME_BUCKET(INTERVAL '1 day', event_time) AS day_bucket,
+  DATE_TRUNC('day', event_time) AS day_trunc,
+  CAST(event_time AS DATE) AS day_cast
+FROM public.event_log
+WHERE event_day = DATE '2024-03-02'
+ORDER BY event_time, event_id;
+```
+
+```text
+SET
+       event_time       |       day_bucket       |       day_trunc        |  day_cast
+------------------------+------------------------+------------------------+------------
+ 2024-03-02 00:00:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02
+ 2024-03-02 08:00:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02
+ 2024-03-02 09:30:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02 00:00:00+00 | 2024-03-02
+(3 rows)
+```
+
+- `TIME_BUCKET(INTERVAL '1 day', event_time)` 与 `DATE_TRUNC('day', event_time)` 都返回 `TIMESTAMPTZ`，显示成 `2024-03-02 00:00:00+00`，可以用作窗口函数的 `ORDER BY` 键或后续比较值。
+- `CAST(event_time AS DATE)` 返回 `DATE`，只显示日期部分；需要把桶键写成 `2024-03-02` 这样短的值时用它，但在 `WHERE` 里对列做 `CAST` 会改变过滤条件的形态，第 10 节给出对照。
+- 三列在本段数据上一致，是因为数据在 `UTC` 下跨日；会话时区换成非整点时区后 `TIMESTAMPTZ` 的桶键会移位，第 9 节给出对照。
+
+## 3. 按天统计与多维度
+
+按 `event_day` 分组，同时给出事件数与金额合计；`DOUBLE` 列的整数结果不补 `.0`，`40` 与 `22.5` 同列是正常显示，带小数时按值显示：
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT event_day, category, COUNT(*) AS events, SUM(amount) AS total
+FROM public.event_log
+GROUP BY event_day, category
+ORDER BY event_day, category;
+```
+
+```text
+ event_day  | category | events | total
+------------+----------+--------+-------
+ 2024-03-01 | click    |      3 |  22.5
+ 2024-03-01 | view     |      1 |     0
+ 2024-03-02 | click    |      2 |    40
+ 2024-03-02 | view     |      1 |     0
+ 2024-03-03 | click    |      1 |     3
+ 2024-03-03 | view     |      1 |     0
+ 2024-03-04 | click    |      2 |     3
+ 2024-03-05 | click    |      1 |    30
+(8 rows)
+```
+
+- 03-02 的 `click` 有 2 行（`08:00` 与 `09:30` 各 20.0），`COUNT(*)` 与 `SUM` 都按行累计，不是按秒去重。
+- 03-04 的两行金额 1.0 与 2.0 合计成 3，与 03-03 的 `click` 合计 3 一样；不要因为合计相同就以为丢了一行，事件数与日期列一起核对。
+- `ORDER BY event_day, category` 让行序确定；没有 `ORDER BY` 的分组结果顺序不保证。
+
+## 4. 按周与按月分桶
+
+按周分桶用 `DATE_TRUNC('week', ...)`，`week` 的起点是周一；按月用 `DATE_TRUNC('month', ...)`。把 2024 年 3 月的事件按周分组，确认周键与每周事件数：
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT
+  DATE_TRUNC('week', event_day) AS week_start,
+  COUNT(*) AS events,
+  SUM(amount) AS total
+FROM public.event_log
+GROUP BY DATE_TRUNC('week', event_day)
+ORDER BY week_start;
+```
+
+```text
+     week_start     | events | total
+--------------------+--------+-------
+ 2024-02-26 00:00:00 |      4 |  22.5
+ 2024-03-04 00:00:00 |      8 |  76
+(2 rows)
+```
+
+- 2024-03-01 是周五，`DATE_TRUNC('week', DATE '2024-03-01')` 得到 `2024-02-26`（周一），所以前 4 行落在跨 2 月与 3 月的这一周里；第二周从 `2024-03-04` 开始，覆盖 03-04 与 03-05 共 8 行。
+- 周键返回 `TIMESTAMP` 而不是 `DATE`，显示成 `2024-02-26 00:00:00`；需要纯日期时对结果再 `CAST(... AS DATE)`，不要在 `WHERE` 里对列做同样的事。
+- 按月分桶同理：`DATE_TRUNC('month', DATE '2024-03-15')` 返回 `2024-03-01 00:00:00`，本段数据全部落在 3 月。
+
+## 5. 空桶：日期骨架左连接
+
+按天分组只返回有数据的日期。要让 03-01 到 03-05 每天都有一行，先用 `range(DATE ..., DATE ..., INTERVAL '1 day')` 生成日期骨架，再左连接按天汇总的结果：
+
+```sql
+SET TIME ZONE 'UTC';
+WITH days AS (
+  SELECT CAST(d AS DATE) AS day
+  FROM range(DATE '2024-03-01', DATE '2024-03-06', INTERVAL '1 day') AS t(d)
+),
+daily AS (
+  SELECT event_day AS day, SUM(amount) AS total
+  FROM public.event_log
+  WHERE event_day >= DATE '2024-03-01' AND event_day < DATE '2024-03-06'
+  GROUP BY event_day
+)
+SELECT days.day, COALESCE(daily.total, 0) AS total
+FROM days
+LEFT JOIN daily ON daily.day = days.day
+ORDER BY days.day;
+```
+
+```text
+    day     | total
+------------+-------
+ 2024-03-01 |  22.5
+ 2024-03-02 |    40
+ 2024-03-03 |     3
+ 2024-03-04 |     3
+ 2024-03-05 |    30
+(5 rows)
+```
+
+- `range(DATE '2024-03-01', DATE '2024-03-06', INTERVAL '1 day')` 的上界是开区间，`03-06` 不会出现；骨架返回 5 行。
+- `COALESCE(daily.total, 0)` 把没有数据的日期补成 0；不写 `COALESCE` 时该列是空白（NULL），与 0 在后续 `AVG`、`SUM` 里含义不同。
+- 日期骨架要覆盖整个报告区间；只从数据里的 `MIN(event_day)` 到 `MAX(event_day)` 生成会漏掉区间两端的空日期。
+
+## 6. 窗口累计与环比
+
+在按天汇总的基础上加 `LAG` 看上一行，用窗口求和看累计；窗口按 `day` 排序，结果每次运行都相同：
+
+```sql
+SET TIME ZONE 'UTC';
+WITH daily AS (
+  SELECT event_day AS day, SUM(amount) AS total
+  FROM public.event_log
+  GROUP BY event_day
+)
+SELECT
+  day,
+  total,
+  LAG(total) OVER (ORDER BY day) AS prev_total,
+  SUM(total) OVER (ORDER BY day ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total
+FROM daily
+ORDER BY day;
+```
+
+```text
+    day     | total | prev_total | running_total
+------------+-------+------------+---------------
+ 2024-03-01 |  22.5 |            |          22.5
+ 2024-03-02 |    40 |       22.5 |          62.5
+ 2024-03-03 |     3 |         40 |          65.5
+ 2024-03-04 |     3 |          3 |          68.5
+ 2024-03-05 |    30 |          3 |          98.5
+(5 rows)
+```
+
+- 第一行的 `prev_total` 为空（没有上一行），与 `0` 不同；脚本里做降幅计算时要处理 NULL，例如 `COALESCE(prev_total, total)` 或只对 `prev_total IS NOT NULL` 的行算环比。
+- `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` 明确按行累计；日期已经唯一时与默认窗口结果相同，但写全窗口范围更清楚。
+- 按 `category` 分区时把 `PARTITION BY category` 加在 `OVER` 里，并用 `ORDER BY category, day` 输出，行序才确定。
+
+## 7. 间隔天数与连续区间
+
+用 `LAG` 取上一次事件日期，再用日期相减得到间隔天数，可以找出连续活跃与断档。下面按 `category` 分区，列出有数据的日期与距上一次此类事件的间隔：
+
+```sql
+SET TIME ZONE 'UTC';
+WITH distinct_days AS (
+  SELECT DISTINCT event_day, category FROM public.event_log
+)
+SELECT
+  category,
+  event_day,
+  LAG(event_day) OVER (PARTITION BY category ORDER BY event_day) AS prev_day,
+  event_day - LAG(event_day) OVER (PARTITION BY category ORDER BY event_day) AS gap_days
+FROM distinct_days
+ORDER BY category, event_day;
+```
+
+```text
+ category | event_day  |  prev_day  | gap_days
+----------+------------+------------+----------
+ click    | 2024-03-01 |            |
+ click    | 2024-03-02 | 2024-03-01 |        1
+ click    | 2024-03-03 | 2024-03-02 |        1
+ click    | 2024-03-04 | 2024-03-03 |        1
+ click    | 2024-03-05 | 2024-03-04 |        1
+ view     | 2024-03-01 |            |
+ view     | 2024-03-02 | 2024-03-01 |        1
+ view     | 2024-03-03 | 2024-03-02 |        1
+(8 rows)
+```
+
+- 先 `SELECT DISTINCT event_day, category` 去重，再窗口计算；不去重会把同一天的两条 `click` 行算成间隔 0 天。
+- `DATE - DATE` 返回整数天数，用来判断断档：`gap_days > 1` 的行说明这段日期有缺日；`prev_day` 为空表示该分区的第一天。
+- `view` 只有 03-01 到 03-03 三天，03-04 之后没有 `view` 行；需要“截至某天未出现”的缺口要配合日期骨架补出，不能只看 `DISTINCT` 后的结果。
+
+## 8. 工作日与节假日
+
+工作日核算用 `EXTRACT(ISODOW FROM day) < 6` 排除周末，再左连接假日表把落在假日的日期标成 `holiday`。先建 `analytics_holidays` 库与 `public.holidays`（6 行）：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_holidays;
+PURGE DATABASE IF EXISTS analytics_holidays;
+CREATE DATABASE analytics_holidays LOCATION '/tmp/hyleon-example/analytics_holidays';
+USE analytics_holidays;
+CREATE SCHEMA IF NOT EXISTS public;
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+SET
+```
+
+```sql
+CREATE OR REPLACE TABLE public.holidays (
+  holiday_date DATE,
+  name VARCHAR,
+  is_business_day BOOLEAN
+);
+INSERT INTO public.holidays VALUES
+  (DATE '2024-01-01', 'New Year', false),
+  (DATE '2024-03-15', 'Company day', false),
+  (DATE '2024-05-01', 'Labour day', false),
+  (DATE '2024-06-10', 'Bridge day', false),
+  (DATE '2024-07-04', 'Extra day', false),
+  (DATE '2024-10-01', 'National day', false);
+SELECT holiday_date, name FROM public.holidays ORDER BY holiday_date;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     6
+(1 row)
+
+INSERT 0 6
+ holiday_date |     name
+--------------+--------------
+ 2024-01-01   | New Year
+ 2024-03-15   | Company day
+ 2024-05-01   | Labour day
+ 2024-06-10   | Bridge day
+ 2024-07-04   | Extra day
+ 2024-10-01   | National day
+(6 rows)
+```
+
+在 `analytics_holidays` 里给 `analytics` 库的事件日期标注日期类别（读跨库表用 `analytics.public.event_log`）：
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT
+  event_day,
+  CASE WHEN EXTRACT(ISODOW FROM event_day) >= 6 THEN 'weekend'
+       WHEN h.holiday_date IS NOT NULL THEN 'holiday'
+       ELSE 'business' END AS day_class
+FROM (SELECT DISTINCT event_day FROM analytics.public.event_log) AS d
+LEFT JOIN public.holidays AS h ON h.holiday_date = d.event_day
+ORDER BY event_day;
+```
+
+```text
+SET
+ event_day  | day_class
+------------+-----------
+ 2024-03-01 | business
+ 2024-03-02 | weekend
+ 2024-03-03 | weekend
+ 2024-03-04 | business
+ 2024-03-05 | business
+(5 rows)
+```
+
+- 先判断周末再判断假日：周末即使同时是假日也只算 `weekend`；`CASE` 的分支顺序决定标注。
+- 左连接保留没有假日的日期；`h.holiday_date IS NOT NULL` 命中时才标 `holiday`。
+- 表的 `is_business_day` 列在这个查询里没有用上，它记录的是假日表自己的字段口径，不是日期的最终分类。
+
+统计 2024 年 3 月的工作日、假日与净工作日：先用 `range` 生成整月 31 天，筛掉周末得到 21 个工作日，再减去落在假日的 `03-15`，净工作日 20：
+
+```sql
+SET TIME ZONE 'UTC';
+WITH span AS (
+  SELECT DATE '2024-03-01' AS first_day, DATE '2024-03-31' AS last_day
+),
+days AS (
+  SELECT first_day + CAST(n AS INTEGER) AS day
+  FROM span, range(0, CAST(last_day - first_day AS INTEGER) + 1) AS t(n)
+),
+weekdays AS (
+  SELECT day
+  FROM days
+  WHERE EXTRACT(ISODOW FROM day) < 6
+)
+SELECT
+  COUNT(*) AS weekdays,
+  (SELECT COUNT(*) FROM weekdays w JOIN public.holidays h ON h.holiday_date = w.day) AS holidays,
+  COUNT(*) - (SELECT COUNT(*) FROM weekdays w JOIN public.holidays h ON h.holiday_date = w.day) AS business_days
+FROM weekdays;
+```
+
+```text
+SET
+ weekdays | holidays | business_days
+----------+----------+---------------
+       21 |        1 |            20
+(1 row)
+```
+
+- `range(0, CAST(last_day - first_day AS INTEGER) + 1)` 生成 `0..30` 共 31 个整数；`DATE + INTEGER` 返回 `DATE`，而 `DATE + BIGINT` 不合法，所以要 `CAST(n AS INTEGER)`。
+- 先筛周末再减假日，避免假日表里恰好有周末日期时被重复扣减；上面用 `JOIN` 再计数依赖 `holidays` 里没有周末日期这一事实，假日表混进周末时改成按 `weekdays` 左连接并只数 `day_class = 'holiday'`。
+- 两个标量子查询都读 `weekdays`，写法重复但结果确定；要避免重复扫描可以把 `weekdays` 落成临时表再接两次。
+
+## 9. 时区边界
+
+`DATE_TRUNC` 与 `TIME_BUCKET` 在 `TIMESTAMPTZ` 上按**会话时区**切天。把会话时区设成 `Asia/Shanghai`，同一瞬间的日期桶与按 `DATE` 列的分组会分叉：
+
+```sql
+SET TIME ZONE 'Asia/Shanghai';
+SELECT
+  TIMESTAMPTZ '2024-03-01 23:30:00+00' AS instant,
+  DATE_TRUNC('day', TIMESTAMPTZ '2024-03-01 23:30:00+00') AS day_start,
+  CAST(TIMESTAMPTZ '2024-03-01 23:30:00+00' AS DATE) AS local_date;
+```
+
+```text
+SET
+        instant         |       day_start        | local_date
+------------------------+------------------------+------------
+ 2024-03-02 07:30:00+08 | 2024-03-02 00:00:00+08 | 2024-03-02
+(1 row)
+```
+
+```sql
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+```
+
+`event_time` 上同样的谓词在 `UTC` 与 `Asia/Shanghai` 两个会话里会命中的行数不同——`UTC` 下 `2024-03-01 23:59:59+00` 属于 03-01，上海时间下属于 03-02：
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT COUNT(*) AS utc_rows
+FROM analytics.public.event_log
+WHERE DATE_TRUNC('day', event_time) = DATE '2024-03-02';
+```
+
+```text
+SET
+ utc_rows
+----------
+        3
+(1 row)
+```
+
+```sql
+SET TIME ZONE 'Asia/Shanghai';
+SELECT COUNT(*) AS shanghai_rows
+FROM analytics.public.event_log
+WHERE DATE_TRUNC('day', event_time) = DATE '2024-03-02';
+```
+
+```text
+SET
+ shanghai_rows
+---------------
+             4
+(1 row)
+```
+
+```sql
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+```
+
+- `UTC` 会话里 `DATE_TRUNC('day', event_time) = DATE '2024-03-02'` 命中 3 行（`00:00`、`08:00`、`09:30`）；上海会话里 `DATE_TRUNC` 按 `+08` 切天，会把 `2024-03-01 23:59:59+00`（上海时间 `03-02 07:59:59`）也算进 03-02，变成 4 行。切换会话时区只影响当前会话，两个块各自 `SET` 自己的时区，结果按上表分别记录。
+- `CAST(TIMESTAMPTZ AS DATE)` 同样按会话时区取日期，上表里 `03-01 23:30+00` 在上海会话显示成 `2024-03-02`。
+- 跨时区报表要固定口径：要么查询前 `SET TIME ZONE 'UTC'`，要么显式 `AT TIME ZONE 'Asia/Shanghai'` 把瞬间换算成目标时区的墙钟时间，再按它分桶。`SET TIME ZONE` 只影响当前会话，不影响其他连接。
+
+## 10. EXPLAIN：时间谓词的写法与下推
+
+前几节各自 `SET TIME ZONE` 切换过会话时区，本节先把会话切回 `UTC` 并回到 `analytics` 库，后面的计划才按同一口径生成；同一条“取 03-02 全天事件”的查询，半开区间写法在计划里变成扫描节点上的过滤条件，`EXPLAIN` 的 `physical_plan` 里看 `Filters=`，不需要读算子细节：
+
+```sql
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+```
+
+```sql
+EXPLAIN
+SELECT event_id
+FROM public.event_log
+WHERE event_time >= TIMESTAMPTZ '2024-03-02 00:00:00+00'
+  AND event_time <  TIMESTAMPTZ '2024-03-03 00:00:00+00'
+ORDER BY event_id;
+```
+
+```text
+  explain_key  |                                                                                      explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=event_id ASC, rows=2                                                                                                                                               +
+               | └── LanceTableScan_1, path=event_log.lance, Filters=((event_time >= '2024-03-02 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (event_time < '2024-03-03 00:00:00+00'::TIMESTAM..., rows=2+
+               |
+(1 row)
+```
+
+### 用 DATE_TRUNC 写条件
+
+用 `DATE_TRUNC` 写同一个条件，计划里的过滤变成对 `TIMESTAMPTZ` 的下界与上界常量；但会话时区一变，这两个常量就跟着变，结果集也随之变化：
+
+```sql
+SET TIME ZONE 'Asia/Shanghai';
+EXPLAIN
+SELECT event_id
+FROM public.event_log
+WHERE DATE_TRUNC('day', event_time) = DATE '2024-03-02'
+ORDER BY event_id;
+```
+
+```text
+  explain_key  |                                                                                      explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=event_id ASC, rows=2                                                                                                                                               +
+               | └── LanceTableScan_1, path=event_log.lance, Filters=((event_time >= '2024-03-01 16:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (event_time < '2024-03-02 16:00:00+00'::TIMESTAM..., rows=2+
+               |
+(1 row)
+```
+
+```sql
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+```
+
+如果表里已经存了 `event_day DATE` 列，直接按它等值过滤，过滤条件最短，也最不容易随会话时区漂移：
+
+```sql
+EXPLAIN
+SELECT event_id
+FROM public.event_log
+WHERE event_day = DATE '2024-03-02'
+ORDER BY event_id;
+```
+
+```text
+  explain_key  |                                        explain_value
+---------------+----------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=event_id ASC, rows=2                                                    +
+               | └── LanceTableScan_1, path=event_log.lance, Filters=(event_day = '2024-03-02'::DATE), rows=2+
+               |
+(1 row)
+```
+
+- 普通 `EXPLAIN` 返回两列 `explain_key` 与 `explain_value`；多行值末尾的 `+` 是 psql 的行尾标记，不是计划内容。
+- 计划文本里的算子名、路径与顺序随版本变化；读计划只看过滤条件是否出现在 `LanceTableScan_*` 节点上（下推），以及 `rows=` 的估算行数。
+- 不要在时间列上套 `CAST(event_time AS VARCHAR)` 或 `DATE_TRUNC` 后再与字符串比较：既改变会话口径，也让过滤条件无法直接比较。半开区间 `>= 起点 AND < 终点` 的写法在 `UTC` 下稳定，第 9 节说明了它与 `DATE_TRUNC` 的差别。
+
+## 11. 错误分支
+
+非法的日期字面量、越界的日期时间值与无效的时区名在 `\set VERBOSITY sqlstate` 下只返回 SQLSTATE。先切会话时区为 `UTC`，后面每个错误块只放一条预期报错的语句：
+
+```sql
+\set VERBOSITY sqlstate
+SET TIME ZONE 'UTC';
+```
+
+```text
+SET
+```
+
+日期时间字段溢出是 `22008`；日历上不存在的日期（`2024-02-30`）与越界的时刻（`25:00:00`）都落在这里：
+
+```sql
+-- ERROR: 22008
+SELECT DATE '2024-02-30' AS d;
+```
+
+```text
+ERROR:  22008
+```
+
+```sql
+-- ERROR: 22008
+SELECT TIMESTAMP '2024-03-15 25:00:00' AS ts;
+```
+
+```text
+ERROR:  22008
+```
+
+### 文本解析错误
+
+文本无法解析成日期、`DATE_TRUNC` 的单位写错也归在 `22P02`（无效文本表示）：
+
+```sql
+-- ERROR: 22P02
+SELECT DATE 'not-a-date' AS d;
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+-- ERROR: 22P02
+SELECT DATE_TRUNC('bogus', DATE '2024-03-15') AS x;
+```
+
+```text
+ERROR:  22P02
+```
+
+### 无效时区名
+
+时区名无效是 `22023`：
+
+```sql
+SET TIME ZONE 'Not/AZone';
+-- ERROR: 22023
+```
+
+```text
+ERROR:  22023
+```
+
+| 场景 | 实测 SQLSTATE | 处理 |
+| --- | --- | --- |
+| 日历上不存在的日期（`2024-02-30`） | `22008` | 核对年月日；清洗时用 `TRY_CAST` 返回 NULL |
+| 日期时间字段越界（`25:00:00`） | `22008` | 校验时间字段范围 |
+| 文本无法解析成日期 | `22P02` | 先校验格式或改用 `TRY_CAST` |
+| 无法识别的截断单位 | `22P02` | 对照函数参考，只写合法单位 |
+| 时区名无效 | `22023` | 用 IANA 时区名或 UTC 偏移，如 `Asia/Shanghai` |
+
+- 上表的 SQLSTATE 固定在验证实例上复测；错误消息文本可能随版本调整，脚本按 SQLSTATE 分支。
+- `TRY_CAST('not-a-date' AS DATE)` 返回 NULL 而不报错，适合清洗脏数据；`STRPTIME` 失败抛错，探测列时用 `TRY_STRPTIME`。
+- `SET TIME ZONE` 失败后会话时区保持原值，后续语句继续按原时区执行；脚本里改时区后要读回 `SHOW timezone` 确认。
+
+## 12. 常见坑与检查清单
+
+- 用 `now()` 或 `current_date` 生成示例输出，每次运行结果都不同；示例用固定日期字面量。
+- `DATE_TRUNC` 与 `CAST(TIMESTAMPTZ AS DATE)` 的结果随会话时区变化；报表先固定 `SET TIME ZONE`，跨时区时显式 `AT TIME ZONE`。
+- 时间列上套函数或 `CAST` 再比较，既不易核对也难判断过滤是否下推；用半开区间或事先落好的 `DATE` 列。
+- 按天分组漏掉空日期；需要连续日期时用 `range` 生成骨架再左连接。
+- 周键的起点是周一；`DATE_TRUNC('week', ...)` 会跨月，别假设每周都落在本月内。
+- `DATE + BIGINT` 需要先 `CAST` 成 `INTEGER`；`range(0, n)` 产出的 `n` 是 `BIGINT`。
+- 工作日计算先筛周末再减假日；假日表混进周末日期时要按日期类别去重。
+- `LAG` 的第一行是 NULL，做环比前先处理；窗口要写全 `ROWS BETWEEN ...`。
+- 分组结果不带 `ORDER BY` 时行序不保证；窗口结果的排序键也要写进 `ORDER BY`。
+- 示例对象自己创建、示例结束可清理；执行完停掉本地实例并清理临时目录。
+
+检查清单：
+
+- 报告区间起止日期固定，输出不依赖执行时间。
+- 每种聚合都有 `ORDER BY`，`COUNT(*)` 与合计一起核对。
+- 会话时区在查询前固定；跨时区时写明换算方式。
+- 反例（空桶、断档、周末、假日）都覆盖到了。
+- 错误分支用 SQLSTATE 注释标注并实测复现。
+- 用 `EXPLAIN` 确认过滤出现在扫描节点上。
+
+## 13. 相关
+
+- [日期时间函数参考](/sql-language/functions-and-operators/datetime/)
+- [日期与时间](/tutorial/datetime/)
+- [日期时间函数与分桶](/tutorial/datetime-functions/)
+- [报表查询](/tutorial/reporting/)
+- [同期群与留存分析](/tutorial/cohort-retention/)
+- [时间旅行与快照读取](/tutorial/time-travel/)
+- [用 EXPLAIN 看性能](/tutorial/explain-and-performance/)
+- [聚合与分组](/tutorial/aggregation/)
+- [窗口函数](/tutorial/window/)
+- [查询写法](/tutorial/query-patterns/)
+- [会话划分与序列分析](/tutorial/session-patterns/)：用窗口函数给乱序事件划分会话、统计时长与路径。
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

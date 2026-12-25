@@ -1,0 +1,709 @@
+---
+title: Query execution
+description: How queries execute, when filters and projections push into data reads, and how to judge paths with EXPLAIN.
+sidebar:
+  order: 5
+---
+
+Queries execute in streaming fashion: operators push data blocks downstream and independent execution units run in parallel. Filters and projections push into data reads where possible to reduce moved data. Pushdown is an optimization, not semantics: results must match with or without pushdown; judge by where a predicate appears in the plan and by scanned rows, not version-specific plan text. This page uses runnable examples to show what plans look like, how to judge pushdown, how indexes and joins appear in plans, and what plans look like for partitioned tables, retrieval functions, write statements and `EXPLAIN` error branches; outputs are captured from `psql -X -P pager=off` with trailing spaces removed.
+
+## Execution model
+
+- Operators stream without materializing whole intermediate results; read, filter, project and aggregate process blocks in order. Independent execution units run in parallel and merge when ordering or aggregation requires it.
+- Parallelism depends on data size, thread count and query shape; small tables use parallelism 1, so never depend on parallelism. `EXPLAIN` shows only the physical plan, no separate logical plan.
+
+| Operator class | Examples | Materializes |
+| --- | --- | --- |
+| Read operators | Scan, table functions | No; streams data blocks |
+| Transform operators | Filter, projection | No; streams |
+| Merging operators | Sort, aggregate, join, window | Sort and aggregate usually materialize; joins pick hash/nested loop by implementation |
+| Merging operators (top-N) | Top-N sort with `LIMIT` | Keeps only the first N rows without materializing a full sort |
+
+Cost comes from row/byte estimates and whether intermediate results materialize. Plans vary with statistics and data distribution, so the same statement taking different plans at different data volumes is normal; join results do not depend on physical implementation.
+
+The service decides whether a filter runs during reads: pushable conditions apply while reading and return only matching rows; projection reads only needed columns; non-pushable conditions stay in upper plan nodes, preserving correctness at the cost of reading more data.
+
+- Pushdown has two targets: **scan filters** place predicates depending only on scan columns in the scan node to skip non-matching data; **execution messages** push predicates or projections that combine after reading into execution-layer messages to reduce intermediate rows. Inspect whether predicates appear at the scan node or a filter node.
+- `LIMIT` pushdown stops scans early and reduces reads; never use it to replace filters.
+- Failed pushdown affects cost only, not correctness; the same statement may push down at one data volume and not another.
+- Vector retrieval: with a usable vector index, retrieval uses the index and processes candidates; without an index or when unsuitable it falls back to full scan computing distances row by row; plan text states index or scan, and `EXPLAIN ANALYZE` adds actual rows, bytes and applied filters.
+
+## Example setup
+
+The examples below share two demo tables, `analytics.public.events` and `analytics.public.labels`. First create the database and tables, insert three event rows and one index, then refresh statistics. The index and statistics output reflects the current data: `Target` is the actual dataset location, while `MetricsJSON`, `snapshot_id`, `disk_bytes` and similar fields vary with deployment paths and data — never compare absolute values across environments.
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+CREATE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  event_date DATE,
+  payload VARCHAR
+);
+INSERT INTO public.events VALUES
+  (1, 'login', DATE '2026-01-01', 'a'),
+  (2, 'logout', DATE '2026-01-02', 'b'),
+  (3, 'login', DATE '2026-01-03', 'c');
+CREATE TABLE public.labels (kind VARCHAR, label VARCHAR);
+INSERT INTO public.labels VALUES ('login', 'signed in'), ('logout', 'signed out');
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+ANALYZE TABLE public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      42852 | lance-version:000000000004
+(1 row)
+```
+
+- `CREATE DATABASE`, `DROP TABLE` and `PURGE TABLE` return an `ok` result set; `CREATE TABLE`, `CREATE INDEX` and `ANALYZE TABLE` each return their own result table, and `INSERT` returns a `Count` table followed by the command tag.
+- The `Target` column of the index output is the dataset path in the deployment; `size_bytes` comes from index segment files, while `disk_bytes` and `snapshot_id` belong to the current instance and version and change after an upgrade or rebuild.
+- A production database needs only `events`; `labels` serves the join example on this page.
+
+## Reading plans
+
+`EXPLAIN` returns two columns, `explain_key` and `explain_value`. For plain `EXPLAIN` the key is `physical_plan`, which shows shape and estimates without executing the statement. The equality filter below depends only on the scan column `kind`, so the predicate appears directly on the scan node:
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE kind = 'login';
+```
+
+```text
+  explain_key  |                             explain_value
+---------------+-----------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(kind = 'login'), rows=1+
+               |
+(1 row)
+```
+
+- The plan has one node: `LanceTableScan_1` is the scan node, `path` names the dataset within the table directory, `Filters=` is the filter pushed to the scan, and `rows=1` is the estimated row count.
+- Node and field names in plan text are internal naming and may change across versions; judge pushdown by where the predicate appears, not by asserting names as strings.
+- The trailing `+` is psql's continuation marker for a multiline cell; `explain_value` itself ends with a newline, hence the empty continuation line below.
+
+`EXPLAIN ANALYZE` actually executes the statement, replaces `explain_key` with `analyzed_plan` and adds actual rows, read bytes and timing to nodes:
+
+```sql
+EXPLAIN ANALYZE SELECT id FROM public.events WHERE kind = 'login';
+```
+
+```text
+  explain_key  |                                                                                          explain_value
+---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TableScan_1, path=events.lance, Filters=(kind = 'login'), scan_wall=0.95ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, ..., rows=1, actual_rows=2, act_bytes=16 bytes, time=931.76us+
+               |
+(1 row)
+```
+
+- `rows_scanned=2` is the number of rows read and filtered by the scan (two of the three are `login`); `actual_rows=2` is the node's actual output; `rows=1` is the estimate, which may differ from actual.
+- `scan_wall` and `time` are durations from this run and vary with machine, load and repetition; `bytes_decoded` and `act_bytes` vary with the data read. Compare these fields between two runs on the same instance; never treat them as a fixed baseline.
+- `EXPLAIN ANALYZE` executes the statement, so confirm a write statement is safe to repeat; use plain `EXPLAIN` when only the shape matters.
+- Time fields in plans are cross-thread accumulations, not wall clock; derive per-node time by parent minus child, or read the scan node's `scan_wall`, or compare repeated runs on the same instance.
+
+| Field | Meaning |
+| --- | --- |
+| Plain EXPLAIN | Operator tree: root first, children indented; does not execute |
+| `EXPLAIN ANALYZE` | Executes and replaces `explain_key` with `analyzed_plan` |
+| `physical_plan` | Plan text of plain EXPLAIN |
+| `analyzed_plan` | Plan text with runtime statistics |
+| `rows` | Estimated rows from statistics summary |
+| `actual_rows`, `act_bytes`, `time` | Actual rows, output bytes and operator self time |
+| `rows_scanned`, `bytes_decoded` | Rows read and filtered plus decoded bytes in the scan operator |
+| `scan_wall`, `scan_parallelism` | Scan wall-clock duration and parallelism |
+
+## Pushdown rules
+
+Pushed predicates appear in the scan node's `Filters=`; non-pushable predicates stay in nodes above the scan. All plans below come from the same demo table. First, an equality condition and a range condition push down together:
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE kind = 'login' AND event_date >= DATE '2026-01-02';
+```
+
+```text
+  explain_key  |                                                explain_value
+---------------+-------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters="(kind = 'login'), (event_date >= '2026-01-02'::DATE)", rows=1+
+               |
+(1 row)
+```
+
+Both conditions depending only on scan columns stay on the scan node, separated by commas; the `DATE` literal appears as a typed constant in the plan. A prefix match `LIKE 'lo%'` is rewritten to an equivalent range condition and pushed down:
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE kind LIKE 'lo%';
+```
+
+```text
+  explain_key  |                                      explain_value
+---------------+-----------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=((kind >= 'lo') AND (kind < 'lp')), rows=1+
+               |
+(1 row)
+```
+
+For a function over a column, pushdown depends on whether the predicate can be evaluated per row during reads; here `lower(kind)` still appears in the scan node's `Filters`:
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE lower(kind) = 'login';
+```
+
+```text
+  explain_key  |                                explain_value
+---------------+------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(lower(kind) = 'login'), rows=1+
+               |
+(1 row)
+```
+
+A non-deterministic function may differ per row, so it cannot push down: the predicate sits in a `Filter_2` node above the scan, and the scan node has no `Filters=`:
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE random() < 0.5;
+```
+
+```text
+  explain_key  |                  explain_value
+---------------+-------------------------------------------------
+ physical_plan | Filter_2, rows=1                               +
+               | └── LanceTableScan_1, path=events.lance, rows=3+
+               |
+(1 row)
+```
+
+A subquery result is known only at execution time: the query is rewritten to a hash join with the subquery result, the predicate no longer sits on the scan node, and filtering happens in the join:
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE id = (SELECT max(id) FROM public.events);
+```
+
+```text
+  explain_key  |                       explain_value
+---------------+------------------------------------------------------------
+ physical_plan | Projection_4, rows=3                                      +
+               | └── HashJoin_3, INNER JOIN, id = SUBQUERY, rows=3         +
+               |     ├── LanceExec_1(build), path=events.lance, rows=1     +
+               |     └── LanceTableScan_2(probe), path=events.lance, rows=3+
+               |
+(1 row)
+```
+
+| Condition | Pushable | Notes |
+| --- | --- | --- |
+| Comparisons on scan columns only | Yes | Equality, ranges, `IN` and `BETWEEN` usually reach the scan node; `BETWEEN` and `IN` expand to range comparisons |
+| Arithmetic between column and constant | Yes | Evaluated per row when the constant folds, then placed on the scan node |
+| Functions over columns | Depends | Here `lower(kind)` still reaches the scan node; judge by predicate position in the plan, not by function name |
+| Type casts on both sides | Depends | Non-equivalent casts cannot push down; check whether the predicate appears on the scan node |
+| Non-deterministic functions | No | Per-row results differ; the predicate stays in an upper `Filter` node |
+| Subquery results | Depends | Rewritable to a join or semi-join, it is evaluated in the join, not on the scan node |
+| Pattern matching | Depends | Prefix matches rewrite to range conditions and push; unsupported complex regex does not |
+| Runtime parameters | Depends | Bound values may still appear in scan filters; judge by the actual plan |
+
+To judge pushdown, look at one thing only: whether the predicate appears on the scan node or a higher node. The table gives direction; the actual plan position decides.
+
+| Scenario | Index role | Pushdown role |
+| --- | --- | --- |
+| Equality filter | Locates candidates directly | Filters remaining conditions during scan |
+| Range filter | Trims candidate intervals | Applies range conditions in scan |
+| Combined conditions | Covers most selective column | Other conditions push to scan |
+| Retrieval plus filter | Vector or inverted index yields candidates | Filters run via prefilter or outer layer |
+| No index | None | Still pushes down, reducing rows sent upward |
+
+Indexes reduce candidates read; pushdown reduces rows passed upward. Both together give the best gain; with pushdown but no index, read volume remains bounded by scan range. Pushdown also reduces data crossing parallel exchange; when pushdown fails parallelism may stay high while each unit reads more, raising cost — increasing parallelism cannot compensate.
+
+Decide index vs predicate rewrite: check scanned rows (much larger than returned rows means filtering is ineffective); check predicate position (not on the scan node — rewrite the predicate first); predicate on the scan node but reads still high — consider index candidate trimming; index exists but scanned rows unchanged — check whether index columns match the predicates; change one thing at a time and remeasure scanned rows, bytes and duration.
+
+## Join and sort plans
+
+Joins appear in plans as a join node with left and right subtrees, with `build` and `probe` marking the two inputs. The join below pairs `events` with `labels` on `kind`, and the range predicate on `events` stays pushed to the scan node:
+
+```sql
+EXPLAIN SELECT e.id, l.label FROM public.events e JOIN public.labels l ON e.kind = l.kind WHERE e.id > 0;
+```
+
+```text
+  explain_key  |                                explain_value
+---------------+------------------------------------------------------------------------------
+ physical_plan | Projection_4, rows=2                                                        +
+               | └── HashJoin_3, INNER JOIN, kind = kind, rows=2                             +
+               |     ├── LanceTableScan_1(build), path=events.lance, Filters=(id > 0), rows=1+
+               |     └── LanceTableScan_2(probe), path=labels.lance, rows=2                  +
+               |
+(1 row)
+```
+
+- The top is a projection node, followed by the hash join and the two scan nodes; the `└──` and `├──` indentation shows levels.
+- Conditions depending only on scan columns (`id > 0`) stay on their scan nodes; the join condition sits on the join node, not on the scan nodes.
+
+A query with `ORDER BY ... LIMIT` becomes a Top-N node that keeps only the first rows and pushes an optional dynamic filter to the scan node to stop reading early:
+
+```sql
+EXPLAIN SELECT id FROM public.events ORDER BY id LIMIT 2;
+```
+
+```text
+  explain_key  |                                     explain_value
+---------------+----------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By=id ASC, rows=2                                                +
+               | └── LanceTableScan_1, path=events.lance, Filters=optional: Dynamic Filter (id), rows=3+
+               |
+(1 row)
+```
+
+`Filters=optional: Dynamic Filter (id)` is the optional dynamic filter a Top-N sends to the scan node to stop reading early; it is not the query predicate being pushed down.
+
+## Plans for partitioned tables
+
+A partitioned table's scan node carries four partition fields beyond the ordinary ones: `Partition Column` is the partition key column, `Partition Pruning` is the pruning mode, and `Partition Selected` and `Partition Pruned` are the numbers of candidate partition leaves selected and pruned. After declaring an integer partition key, adding two partition leaves and refreshing statistics, the filter still pushes down to the scan node:
+
+```sql
+DROP TABLE IF EXISTS public.events_part;
+PURGE TABLE IF EXISTS public.events_part;
+CREATE TABLE public.events_part (event_id BIGINT, payload VARCHAR) PARTITIONED BY (event_id);
+ALTER TABLE public.events_part ADD PARTITION p_0_100 VALUES FROM (0) TO (100);
+ALTER TABLE public.events_part ADD PARTITION p_100_200 VALUES FROM (100) TO (200);
+ANALYZE TABLE public.events_part;
+EXPLAIN SELECT event_id FROM public.events_part WHERE event_id = 150;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+  catalog  | schema |    table    | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+-------------+-----------+----------------+------------+----------------------------
+ analytics | public | events_part |         0 |              0 |       1269 | lance-version:000000000001
+(1 row)
+
+  explain_key  |                                                                           explain_value
+---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=p_0_100, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=2, Partition Pruned=0, Filters=(event_id = 150), rows=0+
+               |
+(1 row)
+```
+
+- `Partition Selected=2` means both partition leaves enter the candidate set; in the current version `Partition Pruning` is still `full-scan`, so filters do not prune candidate leaves and `Partition Pruned=0`.
+- The partition key is a single integer column; the `rows` estimate comes from the table-level statistics summary and is 0 while the leaves are empty.
+- To see how much was actually read, check `Partition Selected` and `rows_scanned` under `EXPLAIN ANALYZE`, not the estimate alone.
+
+```sql
+EXPLAIN ANALYZE SELECT payload FROM public.events_part WHERE event_id = 150;
+```
+
+```text
+  explain_key  |                                                                                                    explain_value
+---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TableScan_1, path=p_0_100, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=2, Partition Pruned=0, Filters=(event_id = 150), ..., rows=0, actual_rows=0, act_bytes=0 bytes, time=271.38us+
+               |
+(1 row)
+```
+
+- The `EXPLAIN ANALYZE` node carries the same four partition fields; `...,` marks omitted fields, and `rows_scanned=0` agrees with empty partition leaves.
+- The partition key accepts only an integer column and only one of them; parameters and error branches of `ALTER TABLE ... ADD PARTITION` are in the [partitioned tables guide](/en/sql-language/guides/partitioned-tables/) and the [partitioned tables tutorial](/en/tutorial/partitioned-tables/).
+
+## Index state
+
+Plan text has no separate index node; whether an index covers a query combines catalog state with before/after scanned rows. `SHOW INDEXES` lists index name, type, columns, row count, size and options:
+
+```sql
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+```
+
+More detailed coverage lives in `pg_catalog.hyleon_index`: `covered_fragments` and `uncovered_fragments` record which fragments the index covers:
+
+```sql
+SELECT index_name, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE table_name = 'events';
+```
+
+```text
+ index_name | covered_fragments | uncovered_fragments
+------------+-------------------+---------------------
+ events_idx | {0}               | {}
+(1 row)
+```
+
+- An index is a catalog object: `rows_indexed` and `size_bytes` in `SHOW INDEXES` come from the index's current record and change with data and rebuilds.
+- Plan text has no separate index node: whether an index is used requires comparing scanned rows and duration and reading the scan node's access information; the three-row table on this page is too small and the plan remains a scan node.
+- After adding an index, run `ANALYZE TABLE` to refresh statistics and compare scanned rows with `EXPLAIN`; change only the index or only the predicate, and remeasure one at a time.
+
+## Plans for retrieval functions
+
+Vector, full-text and hybrid retrieval each have a retrieval node in the plan: the node name, `path` and estimated rows appear in plain `EXPLAIN`; retrieval parameters, the backend and the internal retrieval plan appear only in `extra_info` of `EXPLAIN (FORMAT JSON)`. First create inverted and vector indexes on a three-row demo table, then look at the plan of each retrieval:
+
+```sql
+DROP TABLE IF EXISTS public.documents;
+PURGE TABLE IF EXISTS public.documents;
+CREATE TABLE public.documents (id BIGINT, body VARCHAR, embedding FLOAT[4]);
+INSERT INTO public.documents VALUES
+  (1, 'puppy dog', [1, 0, 0, 0]),
+  (2, 'dog cat',   [0, 1, 0, 0]),
+  (3, 'puppy cat', [0.9, 0.1, 0, 0]);
+CREATE INDEX documents_body_idx ON public.documents USING INVERTED (body) WITH (stem = true);
+CREATE INDEX documents_embedding_idx ON public.documents USING IVF_FLAT (embedding) WITH (num_partitions = 1);
+ANALYZE TABLE public.documents;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                    Target                    |                                                                                                                    MetricsJSON
+--------+----------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/documents.lance | {"mode":"create","index_name":"documents_body_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3372,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                    Target                    |                                                                                                                      MetricsJSON
+--------+----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/documents.lance | {"mode":"create","index_name":"documents_embedding_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  catalog  | schema |   table   | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+-----------+-----------+----------------+------------+----------------------------
+ analytics | public | documents |         3 |              1 |      47313 | lance-version:000000000005
+(1 row)
+```
+
+- `CREATE INDEX` returns a three-column result table with `Mode`, `Target` and `MetricsJSON`; `Target` is the dataset path, and `size_bytes` and version numbers vary with data and build.
+- Text columns use `INVERTED` for an inverted index and vector columns use `IVF_FLAT`; see [CREATE INDEX](/en/sql-language/ddl/create-index/) for index parameters and maintenance.
+
+On the three-row demo table the vector, full-text and hybrid nodes are `LanceVectorSearch_1`, `LanceFts_1` and `LanceHybridSearch_1`, each under the `ORDER BY` sort node:
+
+```sql
+EXPLAIN SELECT id FROM lance_vector_search('public.documents', 'embedding', [1, 0, 0, 0], k => 2) ORDER BY id;
+```
+
+```text
+  explain_key  |                     explain_value
+---------------+-------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1                   +
+               | └── LanceVectorSearch_1, path=documents.lance, rows=1+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN SELECT id FROM lance_fts('public.documents', 'body', 'puppy', k => 10) ORDER BY id;
+```
+
+```text
+  explain_key  |                explain_value
+---------------+----------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1          +
+               | └── LanceFts_1, path=documents.lance, rows=1+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN SELECT id FROM lance_hybrid_search('public.documents', 'embedding', [1, 0, 0, 0], 'body', 'puppy', k => 2) ORDER BY id;
+```
+
+```text
+  explain_key  |                     explain_value
+---------------+-------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1                   +
+               | └── LanceHybridSearch_1, path=documents.lance, rows=1+
+               |
+(1 row)
+```
+
+- Plain plans give only the retrieval node's shape and estimated rows; retrieval parameters beyond node name, `path` and `rows` are not expanded there.
+- With very few rows the estimate is 1; whether the index is used and how many rows matched require the JSON detail below and `EXPLAIN ANALYZE`.
+
+The retrieval node's `extra_info` in `EXPLAIN (FORMAT JSON)` lists retrieval parameters and the backend: search backend, vector column, `K`, `Nprobes`, `Refine Factor`, query dimension, the prefilter flag, whether the index is used and the bound internal plan. Below is the JSON detail for vector retrieval:
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id FROM lance_vector_search('public.documents', 'embedding', [1, 0, 0, 0], k => 2);
+```
+
+```text
+  explain_key  |                                                                 explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | [                                                                                                                                            +
+               |     {                                                                                                                                        +
+               |         "name": "LANCE_VECTOR_SEARCH",                                                                                                       +
+               |         "children": [],                                                                                                                      +
+               |         "extra_info": {                                                                                                                      +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/documents.lance",                                                                    +
+               |             "Lance Search Backend": "dataset_scan",                                                                                          +
+               |             "Lance Vector Column": "embedding",                                                                                              +
+               |             "Lance K": "2",                                                                                                                  +
+               |             "Lance Nprobes": "0",                                                                                                            +
+               |             "Lance Refine Factor": "0",                                                                                                      +
+               |             "Lance Query Dim": "4",                                                                                                          +
+               |             "Lance Prefilter": "false",                                                                                                      +
+               |             "Lance Use Index": "true",                                                                                                       +
+               |             "Lance Explain Verbose": "false",                                                                                                +
+               |             "Lance Dataset Cache Hit": "false",                                                                                              +
+               |             "Lance Pushed Filter Parts": "0",                                                                                                +
+               |             "Lance Filter IR Bytes (Bind)": "0",                                                                                             +
+               |             "Lance Plan (Bind)": [                                                                                                           +
+               |                 "ProjectionExec: expr=[id@2 as id, body@3 as body, embedding@4 as embedding, _distance@0 as _distance]",                     +
+               |                 "  LanceRead: uri=tmp/hyleon-example/analytics/documents.lance/data, projection=[id, body, embedding], source=stream(_rowid)",+
+               |                 "    SortExec: TopK(fetch=2), expr=[_distance@0 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]",    +
+               |                 "      ANNSubIndex: name=documents_embedding_idx, k=2, deltas=1, metric=L2",                                                 +
+               |                 "        ANNIvfPartition: uuid=6d16fb6e-2d1a-4d97-b7ed-490c97d1cc1b, minimum_nprobes=1, maximum_nprobes=None, deltas=1"      +
+               |             ],                                                                                                                               +
+               |             "Projections": "id",                                                                                                             +
+               |             "Estimated Cardinality": "1"                                                                                                     +
+               |         }                                                                                                                                    +
+               |     }                                                                                                                                        +
+               | ]
+(1 row)
+```
+
+- `Use Index` being `true` only says the index is allowed; whether it is really used shows in `Plan (Bind)`: `ANNSubIndex` and `ANNIvfPartition` lines mean the vector index was used, while a lone `KNNVectorDistance` line computes distances row by row. `Plan (Bind)` is the retrieval operator's internal plan text, where the `uuid` on the `ANNIvfPartition` line differs on every generation, so never assert on a fixed value.
+- `Search Backend`, `K`, `Nprobes` and `Refine Factor` reflect the backend and parameters used for this retrieval; `Projections` and `Estimated Cardinality` mean the same as on a scan node.
+- Hybrid retrieval's `extra_info` also has the fusion weight `Alpha`, `Oversample Factor` and the text query `Text Query`; full-text retrieval has the inverted index name `FTS Index` and `Query`. Field names change across versions; read the key fields only.
+- Parameter trade-offs and recall evaluation are in [retrieval tuning](/en/tutorial/retrieval-tuning/) and [how retrieval works](/en/sql-language/how-retrieval-works/); retrieval syntax is in [vector search](/en/sql-language/vector-search/), [full-text search](/en/sql-language/full-text-search/) and [hybrid search](/en/sql-language/hybrid-search/).
+
+## Plans for write statements
+
+`EXPLAIN` also accepts write statements: INSERT, UPDATE, DELETE and table-level DDL each have a node, and plain `EXPLAIN` does not execute the statement. `ANALYZE` executes and writes, so use plain `EXPLAIN` for write statements:
+
+```sql
+EXPLAIN INSERT INTO public.events VALUES (4, 'login', DATE '2026-01-04', 'd');
+```
+
+```text
+  explain_key  |        explain_value
+---------------+------------------------------
+ physical_plan | Lanceinsert_2               +
+               | └── ColumnDataScan_1, rows=1+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN UPDATE public.events SET kind = 'login' WHERE id = 2;
+```
+
+```text
+  explain_key  |     explain_value
+---------------+------------------------
+ physical_plan | Lanceupdateoverwrite_1+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN DELETE FROM public.events WHERE id = 3;
+```
+
+```text
+  explain_key  | explain_value
+---------------+---------------
+ physical_plan | Lancedelete_1+
+               |
+(1 row)
+```
+
+- The `INSERT` plan places the source rows under `ColumnDataScan_1`; `UPDATE` and `DELETE` each show a single node. The three-row demo table is too small for the plan to expand filter or conflict details.
+- `EXPLAIN` does not execute, so the object does not exist after `EXPLAIN CREATE TABLE`; targets of `ALTER` and `DROP` must really exist or they return `42P01`.
+
+Creating, renaming and dropping a table each show a single node; create a scratch table first, then run `EXPLAIN ALTER TABLE` and `EXPLAIN DROP TABLE` against it and clean up:
+
+```sql
+DROP TABLE IF EXISTS public.scratch_tbl;
+PURGE TABLE IF EXISTS public.scratch_tbl;
+CREATE TABLE public.scratch_tbl (id BIGINT);
+EXPLAIN ALTER TABLE public.scratch_tbl RENAME TO scratch_renamed;
+EXPLAIN DROP TABLE public.scratch_tbl;
+DROP TABLE IF EXISTS public.scratch_tbl;
+PURGE TABLE IF EXISTS public.scratch_tbl;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+  explain_key  | explain_value
+---------------+---------------
+ physical_plan | Alter_1      +
+               |
+(1 row)
+
+  explain_key  | explain_value
+---------------+---------------
+ physical_plan | Drop_1       +
+               |
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `EXPLAIN CREATE TABLE` only shows a `CreateTable_1` node without creating the object; only after the table exists do `EXPLAIN ALTER TABLE` and `EXPLAIN DROP TABLE` show `Alter_1` and `Drop_1`.
+- Maintenance statements are not among the statements `EXPLAIN` supports: `EXPLAIN OPTIMIZE TABLE` and `EXPLAIN VACUUM TABLE` fail parsing with `42601`, and `EXPLAIN CREATE INDEX` returns `42804`.
+- `EXPLAIN ANALYZE` really executes the statement and replaces `explain_key` with `analyzed_plan`; running it on a write statement really writes. `EXPLAIN ANALYZE TABLE public.events` returns a scan plan of `events`, not the plan of the `ANALYZE TABLE` statement.
+
+## EXPLAIN error branches
+
+Parse and bind errors of `EXPLAIN` match ordinary queries and return SQLSTATEs:
+
+```sql
+-- ERROR: 42P01
+EXPLAIN SELECT id FROM public.no_such_table;
+-- ERROR: 42703
+EXPLAIN SELECT no_such_column FROM public.events;
+```
+
+```text
+ERROR:  42P01
+ERROR:  42703
+```
+
+- `42P01` means the table does not exist and `42703` means a referenced column does not exist.
+- Mark expected failures in SQL blocks with `-- ERROR: <SQLSTATE>` and keep only the SQLSTATE in the error line; see [errors](/en/appendixes/errors/) for the full SQLSTATE classification.
+
+`EXPLAIN` returns `42601` for unsupported statements and `42P01` when the target object does not exist:
+
+```sql
+-- ERROR: 42601
+EXPLAIN OPTIMIZE TABLE public.events;
+-- ERROR: 42601
+EXPLAIN VACUUM TABLE public.events;
+-- ERROR: 42P01
+EXPLAIN DROP TABLE public.no_such_table;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42P01
+```
+
+- `OPTIMIZE TABLE` and `VACUUM TABLE` are not among the statements `EXPLAIN` supports and fail with `42601` at parse time.
+- A `DROP TABLE` whose target does not exist fails binding with `42P01`; `EXPLAIN` only binds and does not change objects.
+
+## Observability
+
+| Question | Answer |
+| --- | --- |
+| Does a predicate at scan node mean pushdown | Yes; scan-node predicates apply during reads |
+| Can indexes help when pushdown fails | Index picks candidates, filtering still runs; both together pay off |
+| Why did the plan not change after rewrite | Data types or functions still not pushable; simplify predicates progressively |
+| Does pushdown change results | No; only execution location changes, semantics stay |
+| Why are parameterized queries slow | Runtime values may block pushdown or mismatch plans |
+| Pushdown and LIMIT | Limit can stop scans early and reduce reads |
+
+| Symptom | Cause | Handling/rewrite |
+| --- | --- | --- |
+| Plan has no index | Predicates match no index columns, or index not registered | Check predicates and `pg_indexes` |
+| Scanned rows far above returned rows | Pushdown missing | Rewrite predicates to depend on scan columns only |
+| Parallelism always 1 | Small data or query shape limits | Validate on larger data; do not depend on parallelism |
+| Estimates far from actual | Stale statistics summary | Rerun `ANALYZE TABLE` |
+| Case-insensitive comparison | Lowercase function over column | Normalize case on write; compare columns directly |
+| String-to-number filter | Casts on both sides | Cast constant side or change column to numeric |
+| Time truncated before filter | Function over column | Express with range predicates |
+| JSON field filter | Runtime lookup | Extract frequent fields into columns |
+| Parameterized query | Runtime values | Execute prepared or allow replanning by parameters |
+| Complex regex | Scan does not support match | Narrow with supported prefix, then filter in app |
+
+| Stage | Action | Plan observability |
+| --- | --- | --- |
+| Open data version | Read current version by database location; uncommitted versions invisible | Read node and dataset location |
+| Row-group scan | Parallel row-group reads of only used columns | Scan node, row groups and columns |
+| Apply scan filters | Apply pushed predicates while reading and skip deleted rows | Scan node `Filters` |
+| Projection | Output only columns needed above | Projection node and output columns |
+| Expressions/functions | Compute projections, filters and scalars | Node containing expression |
+| Join | Physical implementation chosen by side sizes and memory | Join node and left/right subtrees |
+| Aggregate/window | Materialize or buffer for grouping/order | Aggregate/window node and estimates |
+| Sort/limit | Sort materializes; limit stops scans early | Top-N node and `LIMIT` |
+| Return | Stream result blocks to access layer | Root node and command tag |
+
+## Plan interpretation
+
+- Plans tell: predicate at scan or upper node, scanned rows, decoded bytes, pushed predicates, scan wall time and parallelism.
+- Plans do not tell: whether operator names/order match across versions, whether result semantics are correct, whether the same plan is chosen at other data volumes.
+- Align data version, volume and parameters before comparing durations; fix semantics first when results differ.
+- Plans cover one statement; batch scripts must inspect each relevant query rather than one. Compare predicate positions and scanned rows before durations.
+- On large estimate/actual gaps refresh statistics before judging plans; scanned rows close to returned rows only proves filtering works, while read bytes can still be high (wide columns or big row groups) — check both.
+- Delete markers apply during reads; deleted rows never enter upper statistics, which can appear in both scanned and returned row counts.
+- Projection pushdown reduces read columns; filter pushdown reduces decoded bytes and rows passed upward — verify separately.
+- With indexes, the index yields candidates then remaining filters apply during reads; without indexes reads are bounded by scan range and pushdown still reduces upward rows.
+- Parallelism follows data volume and thread config; increasing parallelism when pushdown fails only amplifies reads and does not improve total cost.
+- Check scan actual rows, decoded bytes and wall time first, then combine with upper estimates; column pruning and row groups set the read-byte baseline, and upper filters only reduce upward rows.
+- Joins use hash, nested loop and other physical implementations chosen by side sizes and memory; results are implementation-independent. Vector retrieval without index computes distances row by row; with index it gets candidates then applies remaining filters.
+- Compare plans with fixed data version, volume and parameters; change one predicate or index at a time.
+
+## Related
+
+- Tuning workflow and rewrites: [Query tuning](/en/sql-language/query-tuning/)
+- Index trade-offs: [How retrieval works](/en/sql-language/how-retrieval-works/)
+- [Data storage](/en/internals/data-plane/)
+- [Architecture overview](/en/internals/architecture/)
+- [SQL statement processing](/en/internals/grammar/)
+- [Vector search](/en/sql-language/vector-search/), [Full-text search](/en/sql-language/full-text-search/), [Hybrid search](/en/sql-language/hybrid-search/)
+- [Partitioned tables guide](/en/sql-language/guides/partitioned-tables/)
+- Capacity and deployment checks: [Architecture overview](/en/internals/architecture/); runtime symptoms: [Troubleshooting runbook](/en/administration/troubleshooting-runbook/).

@@ -1,0 +1,572 @@
+---
+title: User-defined types complete guide
+description: "Define enumerations and alias types with CREATE TYPE: literal-list and query value sources, system catalog shape, degradation to VARCHAR in table columns, enum value and column ordering differences, schema qualification and search_path, read-only boundaries, DROP TYPE dependencies and error branches."
+sidebar:
+  order: 51
+---
+
+## Scope
+
+Hyleon lets you name a fixed set of values or an existing type with `CREATE TYPE`, so column definitions, expressions and `CAST` can refer to that name. There are two forms: `AS ENUM (...)` defines an enumeration with a closed value set, and `AS <type>` defines an alias for an existing type. This page covers how both are declared, what they look like in the system catalog, what happens when they land in a table column, why enum values and enum columns sort differently, how schema qualification and `search_path` resolve type names, the boundary on read-only catalogs, and the dependencies and error branches of `DROP TYPE`.
+
+- Statement syntax and parameters: [CREATE TYPE](/en/sql-language/ddl/create-type/), [DROP TYPE](/en/sql-language/ddl/drop-type/).
+- Composite value choices and table-storage boundaries: [Compound types and datetime complete guide](/en/sql-language/guides/compound-types-and-datetime/).
+- Type overview and display mappings: [Data types](/en/sql-language/data-types/).
+- `search_path` and `USE` switching: [SQL settings complete guide](/en/sql-language/guides/sql-settings/).
+- Read-only boundaries and `25006`: [Read-only mode, read-only sessions and read-only boundaries guide](/en/sql-language/guides/read-only-operations/).
+- System view columns related to types: [system catalog](/en/internals/system-catalogs/).
+
+The examples run in the `analytics` database, `public` schema, and start from a rebuilt `analytics` database, so any section can be re-run on its own. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; error examples start with `\set VERBOSITY sqlstate` and keep only the SQLSTATE.
+
+## 1. Two definition forms
+
+`CREATE TYPE <name> AS ENUM (...)` defines an enumeration, and `CREATE TYPE <name> AS <existing type>` defines an alias. An enumeration's values are a set of text literals whose order is fixed at creation; an alias introduces no new value set, it just gives an existing type another name.
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE TYPE public.event_state AS ENUM ('created', 'processed', 'archived');
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TYPE
+```
+
+- An enumeration accepts a literal list `AS ENUM ('a', 'b')` or a query `AS ENUM (SELECT ...)`; each query row becomes one value.
+- An alias is written `AS public.event_state` or `AS BIGINT`, and the resulting name can be used directly in column definitions and `CAST`.
+- A type name can be one, two or three segments; when the schema is omitted the name resolves through the current search path (see section 5).
+
+Once an enumeration exists, `enum_range`, `enum_first` and `enum_last` show its value set and its two ends:
+
+```sql
+SELECT enum_range(NULL::public.event_state) AS range;
+SELECT enum_first(NULL::public.event_state) AS first, enum_last(NULL::public.event_state) AS last;
+```
+
+```text
+            range
+------------------------------
+ {created,processed,archived}
+(1 row)
+
+  first  |   last
+---------+----------
+ created | archived
+(1 row)
+```
+
+- `enum_range` returns the values in declaration order as a text list; `enum_first` and `enum_last` give the first and last declared value.
+- An enum literal must be written explicitly, as `'created'::public.event_state` or `CAST('created' AS public.event_state)`; a bare `'created'` is `VARCHAR` and is not converted to the enum automatically.
+
+## 2. Enumeration shape in the system catalog
+
+After creation an enumeration occupies a row in `pg_catalog.pg_type` with type category `e` and `typcategory` `X`; its values and declaration order are recorded in `pg_catalog.pg_enum`, where `enumsortorder` numbers them from 1:
+
+```sql
+SELECT typname, typtype, typcategory
+FROM pg_catalog.pg_type
+WHERE typname = 'event_state';
+```
+
+```text
+   typname   | typtype | typcategory
+-------------+---------+-------------
+ event_state | e       | X
+(1 row)
+```
+
+```sql
+SELECT enumlabel, enumsortorder
+FROM pg_catalog.pg_enum
+WHERE enumtypid = (SELECT oid FROM pg_catalog.pg_type WHERE typname = 'event_state')
+ORDER BY enumsortorder;
+```
+
+```text
+ enumlabel | enumsortorder
+-----------+---------------
+ created   |             1
+ processed |             2
+ archived  |             3
+(3 rows)
+```
+
+- `pg_enum` joins to `pg_type.oid` through `enumtypid`; `enumsortorder` is the declaration order, not the lexical order.
+- Neither enumerations nor alias types appear in `pg_relations`: a type is not a table, view or index, so object-listing queries omit them.
+- Use `pg_type` and `pg_enum` to inspect type definitions; each `pg_type` row corresponds to a type in the current catalog visible to the session.
+
+## 3. A query as the enumeration value source
+
+`AS ENUM (query)` defines the values from a query result: each row becomes one enum value, in row order. A query that does not return exactly one column reports `42804`:
+
+```sql
+CREATE TYPE public.label_list AS ENUM (SELECT label FROM (VALUES ('alpha'), ('beta')) AS t(label));
+SELECT enum_range(NULL::public.label_list) AS range;
+```
+
+```text
+CREATE TYPE
+    range
+--------------
+ {alpha,beta}
+(1 row)
+```
+
+```sql
+-- ERROR: 42804
+CREATE TYPE public.multi_col AS ENUM (SELECT 'a' AS a, 'b' AS b);
+```
+
+```text
+ERROR:  42804
+```
+
+- The literal-list and query forms are equivalent; the query form suits defining values from an existing table or a literal set.
+- A duplicate value in the declaration reports `22P02`; de-duplicate first and then create the type:
+
+```sql
+-- ERROR: 22P02
+CREATE TYPE public.dup_labels AS ENUM ('alpha', 'alpha');
+```
+
+```text
+ERROR:  22P02
+```
+
+## 4. Measured alias type behaviour
+
+`CREATE TYPE <name> AS <existing type>` gives an existing type another name. An alias and its target type can be cast to each other, and `enum_range` returns the same value set for an alias:
+
+```sql
+CREATE TYPE public.event_state_alias AS public.event_state;
+SELECT typname, typtype, typcategory
+FROM pg_catalog.pg_type
+WHERE typname LIKE 'event_state%'
+ORDER BY typname;
+```
+
+```text
+CREATE TYPE
+      typname      | typtype | typcategory
+-------------------+---------+-------------
+ event_state       | e       | X
+ event_state_alias | e       | X
+(2 rows)
+```
+
+```sql
+SELECT 'created'::public.event_state_alias AS alias_value;
+SELECT enum_range(NULL::public.event_state_alias) AS alias_range;
+```
+
+```text
+ alias_value
+-------------
+ created
+(1 row)
+
+         alias_range
+------------------------------
+ {created,processed,archived}
+(1 row)
+```
+
+- In `pg_type` the alias has the same `e`/`X` shape as its target; values of the alias and the target compare directly, so `'processed'::event_state = 'processed'::event_state_alias` is true.
+- An alias pointing at a scalar type leaves no type row in `pg_type`, but `typeof` resolves according to the target type:
+
+```sql
+CREATE TYPE public.int_alias AS BIGINT;
+SELECT typname FROM pg_catalog.pg_type WHERE typname = 'int_alias';
+SELECT typeof(42::public.int_alias) AS underlying;
+```
+
+```text
+CREATE TYPE
+ typname
+---------
+(0 rows)
+
+ underlying
+------------
+ BIGINT
+(1 row)
+```
+
+- An alias pointing at a missing type reports `42P01`:
+
+```sql
+-- ERROR: 42P01
+CREATE TYPE public.missing_alias AS public.no_such_type;
+```
+
+```text
+ERROR:  42P01
+```
+
+## 5. Schema qualification and search_path
+
+A type name resolves like any other object name: a three- or two-segment name locates it directly, and a one-segment name resolves through the session's `search_path` to the current schema. `SET search_path` moves where unqualified names resolve:
+
+```sql
+CREATE SCHEMA IF NOT EXISTS app;
+CREATE TYPE app.label AS ENUM ('x', 'y');
+SELECT 'x'::app.label AS qualified_value;
+```
+
+```text
+CREATE SCHEMA
+CREATE TYPE
+ qualified_value
+-----------------
+ x
+(1 row)
+```
+
+```sql
+SET search_path = 'analytics.app';
+SHOW search_path;
+SELECT 'x'::label AS scoped_value;
+```
+
+```text
+SET
+  search_path
+---------------
+ analytics.app
+(1 row)
+
+ scoped_value
+--------------
+ x
+(1 row)
+```
+
+- An unqualified `label` is found only in the schema `search_path` points at; without setting the path, `'x'::label` reports `42P01`.
+- After `USE <catalog>`, `search_path` follows to `<catalog>.public`; to switch only the schema, use `SET search_path = '<catalog>.<schema>'`.
+- After changing `search_path`, `DROP TYPE <two-part name>` still locates the type; `RESET search_path` clears the value (it does not restore the default path), so unqualified names then fail to resolve until you run `USE` again or set `search_path` explicitly.
+
+## 6. How enum values and enum columns sort differently
+
+Enum literals compare in **declaration order**; once written into a table column the column type degrades to `VARCHAR`, so ordering and comparison follow **lexical order**. The same value set gives different results on the two paths:
+
+```sql
+SELECT 'archived'::public.event_state < 'created'::public.event_state AS literal_order;
+```
+
+```text
+ literal_order
+---------------
+ f
+(1 row)
+```
+
+```sql
+CREATE OR REPLACE TABLE public.events (id BIGINT, state public.event_state);
+INSERT INTO public.events VALUES (1, 'processed'), (2, 'archived'), (3, 'created');
+SELECT id, state FROM public.events ORDER BY state;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |   state
+----+-----------
+  2 | archived
+  3 | created
+  1 | processed
+(3 rows)
+```
+
+- The literal `'archived' < 'created'` is false: in declaration order `archived` comes after `created`.
+- Ordering the enum column by `state` gives the lexical `archived`, `created`, `processed`, not the declaration order `created`, `processed`, `archived`.
+- To sort in declaration order, spell out the ordering key (for example `ORDER BY CASE state WHEN 'created' THEN 1 WHEN 'processed' THEN 2 ELSE 3 END`) instead of relying on the enum column itself.
+
+## 7. Enum columns degrade to VARCHAR in tables
+
+An enum type can be used in a column definition, and the table can be created and written, but the column shows as `character varying` in the system catalog and writes are no longer validated. `information_schema.columns` and `typeof` both confirm this:
+
+```sql
+SELECT column_name, data_type, udt_name
+FROM information_schema.columns
+WHERE table_name = 'events'
+ORDER BY ordinal_position;
+```
+
+```text
+ column_name |     data_type     | udt_name
+-------------+-------------------+----------
+ id          | bigint            |
+ state       | character varying |
+(2 rows)
+```
+
+```sql
+SELECT typeof(state) AS stored_type FROM public.events LIMIT 1;
+```
+
+```text
+ stored_type
+-------------
+ VARCHAR
+(1 row)
+```
+
+- Once in a table the column is stored and compared as `VARCHAR`; the value validation an enum provides only applies in expressions and is not a column constraint.
+- A value outside the declaration writes into the enum column without error and reads back unchanged; validate in the application, or cast explicitly with `::public.event_state` in expressions:
+
+```sql
+INSERT INTO public.events VALUES (4, 'bogus');
+SELECT id, state FROM public.events ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |   state
+----+-----------
+  1 | processed
+  2 | archived
+  3 | created
+  4 | bogus
+(4 rows)
+```
+
+- Casting an invalid value to the enum type in an expression reports `22P02`:
+
+```sql
+-- ERROR: 22P02
+SELECT 'bogus'::public.event_state;
+```
+
+```text
+ERROR:  22P02
+```
+
+## 8. Duplicates, IF NOT EXISTS and OR REPLACE
+
+When a type of the same name exists, `CREATE TYPE` without `IF NOT EXISTS` reports `42P07`; with `IF NOT EXISTS` it succeeds without checking the original definition:
+
+```sql
+-- ERROR: 42P07
+CREATE TYPE public.event_state AS ENUM ('created');
+```
+
+```text
+ERROR:  42P07
+```
+
+```sql
+CREATE TYPE IF NOT EXISTS public.event_state AS ENUM ('only');
+SELECT enum_range(NULL::public.event_state) AS range;
+```
+
+```text
+CREATE TYPE
+            range
+------------------------------
+ {created,processed,archived}
+(1 row)
+```
+
+- `IF NOT EXISTS` only skips an existing type of the same name; the original value set stays unchanged.
+- With a dependent alias, `CREATE OR REPLACE TYPE` reports `0A000` and leaves the definition unchanged; drop the alias or use a new type name, then follow the dependency rules in the next section:
+
+```sql
+-- ERROR: 0A000
+CREATE OR REPLACE TYPE public.event_state AS ENUM ('only');
+```
+
+```text
+ERROR:  0A000
+```
+
+## 9. DROP TYPE and dependencies
+
+`DROP TYPE ... RESTRICT` is blocked only by a dependent **alias type**, not by a column reference: enum columns store `VARCHAR`, so a column creates no dependency and the column and its data stay readable after `DROP TYPE`. The alias `event_state_alias` created earlier depends on `event_state`, so drop the alias first or use `CASCADE`:
+
+```sql
+-- ERROR: 0A000
+DROP TYPE public.event_state RESTRICT;
+```
+
+```text
+ERROR:  0A000
+```
+
+```sql
+DROP TYPE public.event_state CASCADE;
+SELECT typname FROM pg_catalog.pg_type WHERE typname LIKE 'event_state%' ORDER BY typname;
+SELECT id, state FROM public.events ORDER BY id;
+```
+
+```text
+DROP TYPE
+ typname
+---------
+(0 rows)
+
+ id |   state
+----+-----------
+  1 | processed
+  2 | archived
+  3 | created
+  4 | bogus
+(4 rows)
+```
+
+- `CASCADE` drops dependent aliases along with the type; with no alias, a column's `RESTRICT` and `CASCADE` give the same result:
+
+```sql
+CREATE TYPE public.lone AS ENUM ('a', 'b');
+CREATE TABLE public.lone_t (id BIGINT, v public.lone);
+INSERT INTO public.lone_t VALUES (1, 'a');
+DROP TYPE public.lone RESTRICT;
+SELECT id, v, typeof(v) AS t FROM public.lone_t ORDER BY id;
+```
+
+```text
+CREATE TYPE
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+DROP TYPE
+ id | v |    t
+----+---+---------
+  1 | a | VARCHAR
+(1 row)
+```
+
+- Dropping a type that does not exist without `IF EXISTS` reports `42P01`; with `IF EXISTS` it succeeds:
+
+```sql
+-- ERROR: 42P01
+DROP TYPE public.lone;
+```
+
+```text
+ERROR:  42P01
+```
+
+```sql
+DROP TYPE IF EXISTS public.lone;
+```
+
+```text
+DROP TYPE
+```
+
+- Only one type can be dropped at a time; a name list `DROP TYPE t1, t2` reports `0A000`, so drop them one by one:
+
+```sql
+CREATE TYPE public.t1 AS ENUM ('a');
+CREATE TYPE public.t2 AS ENUM ('b');
+```
+
+```text
+CREATE TYPE
+CREATE TYPE
+```
+
+```sql
+-- ERROR: 0A000
+DROP TYPE public.t1, public.t2;
+```
+
+```text
+ERROR:  0A000
+```
+
+```sql
+DROP TYPE public.t1;
+DROP TYPE public.t2;
+```
+
+```text
+DROP TYPE
+DROP TYPE
+```
+
+## 10. Types on a read-only catalog
+
+A read-only catalog refuses table-data writes (`25006`), but `CREATE TYPE` and `DROP TYPE` run normally there. Check that the session is connected to a writable catalog before changing types:
+
+```sql
+USE hyleon_ro;
+CREATE TYPE public.ro_kind AS ENUM ('a', 'b');
+DROP TYPE public.ro_kind;
+USE hyleon;
+```
+
+```text
+SET
+CREATE TYPE
+DROP TYPE
+SET
+```
+
+- The write boundary of a read-only catalog is set by `ownership = "read-only"` and blocks table data and table DDL; type DDL is outside that boundary.
+- To limit type changes, treat them as deployment changes: run them on a writable catalog and keep a backup.
+- The boundaries of read-only sessions and read-only transactions are independent of catalog ownership; see [Read-only mode, read-only sessions and read-only boundaries guide](/en/sql-language/guides/read-only-operations/).
+
+## 11. Error quick reference
+
+| Scenario | SQLSTATE | Fix |
+| --- | --- | --- |
+| Creating an existing type without `IF NOT EXISTS` | `42P07` | Add `IF NOT EXISTS`, or `DROP TYPE` first |
+| Duplicate value in an enum declaration | `22P02` | De-duplicate before creating the type |
+| `AS ENUM (query)` returning more than one column | `42804` | Return a single column; row order is declaration order |
+| Casting a value outside the declaration to the enum type | `22P02` | Check the value set first, or validate in the application |
+| Alias pointing at a missing type | `42P01` | Create the target type first |
+| Unqualified type name with `search_path` elsewhere | `42P01` | Use a two-part name, or set `search_path` |
+| `DROP TYPE ... RESTRICT` with a dependent alias | `0A000` | Drop the alias first, or use `CASCADE` |
+| `DROP TYPE` with a name list | `0A000` | Drop one type at a time |
+| Dropping a missing type without `IF EXISTS` | `42P01` | Add `IF EXISTS` |
+| Writing table data on a read-only catalog | `25006` | Switch to a writable catalog, or follow the read-only boundary |
+
+## 12. Limits and related pages
+
+- An enumeration's value set cannot be changed after creation; to change values, switch the column to a new type and then drop the old one.
+- Enum columns degrade to `VARCHAR` in tables: they do not validate values and do not sort in declaration order, so constraints and ordering keys belong in the application.
+- An alias introduces no new value set, it is only another name for an existing type; an alias of a missing type reports `42P01`.
+- `DROP TYPE ... CASCADE` drops only the type; it leaves dependent columns and the data already written in them.
+- Type DDL is not constrained by the read-only catalog write boundary and does not show up in object listings from `pg_relations`.
+
+Related statements and pages:
+
+- [CREATE TYPE](/en/sql-language/ddl/create-type/), [DROP TYPE](/en/sql-language/ddl/drop-type/)
+- [Compound types and datetime complete guide](/en/sql-language/guides/compound-types-and-datetime/)
+- [Data types](/en/sql-language/data-types/), [system catalog](/en/internals/system-catalogs/)
+- [SQL settings complete guide](/en/sql-language/guides/sql-settings/)

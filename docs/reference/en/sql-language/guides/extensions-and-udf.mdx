@@ -1,0 +1,539 @@
+---
+title: "Extensions and user-defined functions: complete guide"
+description: "Measured behavior of extension repositories, INSTALL/LOAD/UPDATE EXTENSIONS, extension toggles and policy, function libraries with CREATE FUNCTION/DROP FUNCTION, hyleon_functions() state, error branches and go-live checklist."
+sidebar:
+  order: 20
+---
+
+## Scope
+
+This page covers server-side extension loading and user-defined functions end to end: first the extension toggles and a statement map, then the complete measured walk through "define a repository → install → load → update → declare a C function → call and check state → revoke", and finally the policy boundary, error branches, limits and go-live checklist.
+
+- Statement syntax and parameters: [INSTALL](/en/sql-language/other-statements/install/), [LOAD](/en/sql-language/other-statements/load/), [UPDATE EXTENSIONS](/en/sql-language/other-statements/update-extensions/), [EXTENSION REPOSITORY](/en/sql-language/other-statements/extension-repository/), [CREATE FUNCTION](/en/sql-language/functions-and-operators/udf/create-function/), [DROP FUNCTION](/en/sql-language/functions-and-operators/udf/drop-function/).
+- Deployment view of extensions and function libraries, plus built-in domain function categories: [Extensions and function libraries](/en/administration/extensions/).
+- Shortest tutorial path: [Extension loading and user-defined functions](/en/tutorial/extensions/).
+- Deployment config keys and their SQL settings: [Configuration reference](/en/administration/configuration/), [Configuration index](/en/appendixes/config-index/).
+- SQLSTATE meanings: [Error codes](/en/appendixes/errors/).
+
+The examples run in the `analytics` database; output is captured with `psql -X -P pager=off` and trailing spaces are stripped. Repository key fingerprints, library directories and install paths vary with the instance and deployment; the prose states what each value means. The first block sets `\set VERBOSITY sqlstate`, so error examples show SQLSTATE only. The page moves the instance-level setting `allow_extension_repositories` from the `undecided` default to `allowed` and registers `analytics_repo`; neither can be reverted at runtime, so run the whole page in order on a fresh instance and restart the instance before re-running.
+
+## 1. Extension toggles
+
+Start with the `SHOW` results for the extension switches and paths: the repository policy defaults to `undecided`, community extensions are off by default, grammar extensions follow the list given by the deployment, and the bare-name library search directory is set by deployment config:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+SHOW allow_extension_repositories;
+SHOW allow_community_extensions;
+SHOW active_grammar_extensions;
+SHOW hyleon_dynamic_library_path;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ allow_extension_repositories
+------------------------------
+ undecided
+(1 row)
+
+ allow_community_extensions
+----------------------------
+ f
+(1 row)
+
+ active_grammar_extensions
+---------------------------
+ {physical_ai}
+(1 row)
+
+ hyleon_dynamic_library_path
+----------------------------
+ /tmp/hyleon-example/library
+(1 row)
+```
+
+- `allow_extension_repositories` takes `undecided`, `allowed` or `forbidden` and defaults to `undecided`: it refuses newly registered repositories (`42501`) while keeping trust in repositories that already exist.
+- `allow_community_extensions` defaults to `false` and cannot be changed at runtime: both `SET` and `RESET` return `22P02`.
+- `active_grammar_extensions` is a deployment-level setting; clients changing it get `55P02`, and the effective list is whatever `SHOW` reports.
+- `hyleon_dynamic_library_path` corresponds to the config key `engine.dynamic_library_path`; it is the bare-name search directory for function libraries and must be an absolute path.
+
+## 2. Statements and functions at a glance
+
+| Statement or function | Purpose | Key points |
+| --- | --- | --- |
+| `CREATE EXTENSION REPOSITORY` | Registers a repository name, file prefix and signing public key | Needs `allow_extension_repositories = 'allowed'`, otherwise `42501` |
+| `DROP EXTENSION REPOSITORY` | Removes a repository definition | Does not delete installed extensions or files; unknown name returns `42P01` |
+| `INSTALL` | Fetches extension files to the server | Fetches without loading; `FORCE`, `VERSION`, `AND LOAD` |
+| `LOAD` | Loads an installed extension into the current instance | Executes extension code; `AS` names an alias |
+| `UPDATE EXTENSIONS` | Updates all or listed installed extensions | Installed versions stay unchanged on failure; an uninstalled name returns `22P02` |
+| `CREATE FUNCTION ... LANGUAGE C` | Registers a library symbol as a SQL function | Instance-level object; the symbol name must match the function name |
+| `DROP FUNCTION` | Drops a declared function or a macro of the same name | Leaves library files in place; repeating a drop of a dropped C function returns `42P01` |
+| `hyleon_functions()` | Lists declared functions and their state | `state` is `active` or `disabled`; also has `restore_error` |
+
+- Installing and loading are two steps: `INSTALL` does not execute code, `LOAD` does; `INSTALL ... AND LOAD` does both at once.
+- A repository records only sources and public keys; it downloads nothing. Files are accessed during `INSTALL`, `UPDATE EXTENSIONS` and `LOAD`.
+- Functions are instance-level objects without a catalog or schema; declarations are recorded in the metadata store and restored automatically on restart.
+
+## 3. Prepare an example repository
+
+**Registering a repository under the default policy is refused.** While `allow_extension_repositories` is `undecided`, defining a repository with a public key fails with a permission error:
+
+```sql
+CREATE EXTENSION REPOSITORY IF NOT EXISTS analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY '<public-key>';
+-- ERROR: 42501
+```
+
+```text
+ERROR:  42501
+```
+
+- A repository definition maps "extension name → file prefix" and records signing public keys; `PREFIX` is a prefix the server can access and the key is the publisher's 2048-bit RSA public key, whose fingerprint changes with the key.
+- A prefix that does not exist or is not accessible returns `42501`; a key that is not valid base64 or not a 2048-bit RSA public key returns `22P02`.
+- The policy can only tighten: `undecided` → `allowed` or `forbidden`, and `allowed` → `forbidden`; moving back to `undecided` returns `22P02`.
+
+## 4. Toggle the policy
+
+`SET allow_extension_repositories` must move the policy from the `undecided` default to `allowed` before a repository can be registered; `allowed` is the only value that permits registration at runtime:
+
+```sql
+SET allow_extension_repositories = 'allowed';
+SHOW allow_extension_repositories;
+```
+
+```text
+SET
+ allow_extension_repositories
+------------------------------
+ allowed
+(1 row)
+```
+
+An invalid value and moving back to `undecided` both return `22P02`:
+
+```sql
+SET allow_extension_repositories = 'bogus';
+-- ERROR: 22P02
+SET allow_extension_repositories = 'undecided';
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `allow_extension_repositories` is a global setting: every session on the instance sees the same value. Treat it as deployment policy in production rather than flipping it per session.
+- At runtime it may only move from `undecided` to `allowed` or `forbidden`, or from `allowed` to `forbidden`; both reverting to `undecided` and invalid values return `22P02`.
+- `forbidden` refuses all new repository definitions and cannot be reverted; this page does not demonstrate `forbidden`, it only explains it in [Policy and read-only boundaries](#12-policy-and-read-only-boundaries).
+
+## 5. Register and maintain repositories
+
+**Register a repository.** With the policy at `allowed`, register `analytics_repo`; the statement returns the repository name, prefix and public-key fingerprint:
+
+```sql
+CREATE EXTENSION REPOSITORY IF NOT EXISTS analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+```
+
+```text
+ repository_name |            prefix             |                             key_fingerprints
+-----------------+-------------------------------+---------------------------------------------------------------------------
+ analytics_repo  | /tmp/hyleon-example/extensions | {sha256:44cf47daec1139fb57583c6a6f61fe7a6ce46a5db5b0f83d61dbab027923686b}
+(1 row)
+```
+
+- `CREATE EXTENSION REPOSITORY` outputs three columns: `repository_name`, `prefix` and `key_fingerprints`. The fingerprint is the SHA-256 of the public key and changes when the key changes.
+- Writing a repository again without `IF NOT EXISTS` returns `42P07`; `CREATE OR REPLACE` replaces the definition with a new prefix and key.
+- Dropping an unregistered name without `IF EXISTS` returns `42P01`; `DROP EXTENSION REPOSITORY IF EXISTS` succeeds even for a missing name and returns a `Success` result set.
+
+**Replace, duplicate and drop.** Registering again without `IF NOT EXISTS` returns `42P07`; `CREATE OR REPLACE` swaps in a new prefix and returns the same three columns; a successful `DROP EXTENSION REPOSITORY` outputs a `Success` result set, and repeating the drop returns `42P01`:
+
+```sql
+-- ERROR: 42P07
+CREATE EXTENSION REPOSITORY analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+CREATE OR REPLACE EXTENSION REPOSITORY analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extversions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+DROP EXTENSION REPOSITORY analytics_repo;
+-- ERROR: 42P01
+DROP EXTENSION REPOSITORY analytics_repo;
+DROP EXTENSION REPOSITORY IF EXISTS analytics_repo;
+CREATE EXTENSION REPOSITORY analytics_repo
+  WITH PREFIX '/tmp/hyleon-example/extensions'
+  USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsDrw+u5wOl8Ek+3sztrTGN2huCF6IN5ZfsLrKEZ0IekZnF9n1juvybEQ4mNaWD7xJZxcIp8FjsFe0gdi7D9qlmYeRr23Dswzd99SkP2xfXlbO01sY0ia7S3K7G4UCsJWgU7C844+hFb6m/2+wplSSblTH9paGUpmDBF8Pv4IG69l26vgmqNmY2rHBN2Notvm0WLXLhT6cdZfP76PtVnyxKMgFU+9QI54xTokbKIa59dkJCYrT7hZveyCJ5QrgvewLFzXG+byYhGsrKfepTWzZyfmGOtKlVOyYOzaTL7HsbBiwfcvwYzV0rW/kP1glec+E3eCL7z8QXV4AWNcmBIYdwIDAQAB';
+```
+
+```text
+ERROR:  42P07
+ repository_name |             prefix             |                             key_fingerprints
+-----------------+--------------------------------+---------------------------------------------------------------------------
+ analytics_repo  | /tmp/hyleon-example/extversions | {sha256:44cf47daec1139fb57583c6a6f61fe7a6ce46a5db5b0f83d61dbab027923686b}
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ERROR:  42P01
+ Success
+---------
+(0 rows)
+
+ repository_name |            prefix             |                             key_fingerprints
+-----------------+-------------------------------+---------------------------------------------------------------------------
+ analytics_repo  | /tmp/hyleon-example/extensions | {sha256:44cf47daec1139fb57583c6a6f61fe7a6ce46a5db5b0f83d61dbab027923686b}
+(1 row)
+```
+
+## 6. Install an extension
+
+**Known branches of INSTALL.** Installing fetches files to the server without executing code; a missing extension file under the repository prefix returns `58030`, and `FROM` naming an unregistered repository returns `42804` (suggesting a repository path in single quotes):
+
+```sql
+INSTALL analytics_ext FROM analytics_repo;
+-- ERROR: 58030
+INSTALL analytics_ext FROM unknown_repo;
+-- ERROR: 42804
+INSTALL analytics_ext FROM '/tmp/hyleon-example/extensions';
+-- ERROR: 58030
+FORCE INSTALL analytics_ext FROM analytics_repo VERSION '0.1.0';
+-- ERROR: 58030
+```
+
+```text
+ERROR:  58030
+ERROR:  42804
+ERROR:  58030
+ERROR:  58030
+```
+
+- `FORCE` goes before `INSTALL` and `VERSION` after `FROM`; anywhere else is a `42601` syntax error.
+- A single-quoted string resolves as a repository path; when no extension file exists there (or for that version) the statement returns `58030`.
+- A missing extension file under the repository prefix, or a disallowing policy, returns `58030` / `42501`.
+
+## 7. Load an extension
+
+Loading requires the extension files to be on the server already; loading an uninstalled extension returns `58030`, and omitting the extension name is a `42601` syntax error:
+
+```sql
+LOAD analytics_ext;
+-- ERROR: 58030
+LOAD;
+-- ERROR: 42601
+LOAD analytics_ext AS analytics_alias;
+-- ERROR: 58030
+```
+
+```text
+ERROR:  58030
+ERROR:  42601
+ERROR:  58030
+```
+
+- `LOAD` executes extension code, so load only trusted sources; loading is an instance-level action, independent of any catalog.
+- `AS` names an alias for this load; the extension name may be a bare name or a single-quoted string.
+
+## 8. Update extensions
+
+With no updatable extensions, `UPDATE EXTENSIONS;` returns a zero-row, five-column result set and the `UPDATE` tag; listing an uninstalled extension returns `22P02`:
+
+```sql
+UPDATE EXTENSIONS;
+```
+
+```text
+ extension_name | repository | update_result | previous_version | current_version
+----------------+------------+---------------+------------------+-----------------
+(0 rows)
+
+UPDATE
+```
+
+Listing an extension that is not installed returns `22P02`:
+
+```sql
+UPDATE EXTENSIONS (analytics_ext);
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  22P02
+```
+
+- `UPDATE EXTENSIONS [(<names>)]` updates all or listed extensions; omitting the list updates all.
+- Installed versions stay unchanged on failure; reload with `LOAD` after updating for the change to take effect and check function signatures.
+
+## 9. Declare user-defined functions
+
+Confirm the function library is in the deployment's `hyleon_dynamic_library_path` directory first. The examples use the sample library `hyleon_test_udf`: declare a scalar and table functions, call them right away, then check state with `hyleon_functions()`:
+
+```sql
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+SELECT udf_add(41) AS result;
+CREATE FUNCTION udf_range(n BIGINT) RETURNS TABLE(range BIGINT) AS 'hyleon_test_udf', 'udf_range' LANGUAGE C;
+SELECT range FROM udf_range(3) ORDER BY range;
+CREATE FUNCTION udf_columns(spec VARCHAR) RETURNS TABLE(value BIGINT) AS 'hyleon_test_udf', 'udf_columns' LANGUAGE C;
+SELECT * FROM udf_columns('first,second,third');
+```
+
+```text
+CREATE FUNCTION
+ result
+--------
+   1041
+(1 row)
+
+CREATE FUNCTION
+ range
+-------
+     0
+     1
+     2
+(3 rows)
+
+CREATE FUNCTION
+ first | second | third
+-------+--------+-------
+     0 |      1 |     2
+(1 row)
+```
+
+**Inspect declared functions.** `hyleon_functions()` returns each declared function's signature, library, digest and state; functions in `active` state are ready to call:
+
+```sql
+SELECT name, arguments, returns, library, state
+FROM hyleon_functions()
+WHERE name IN ('udf_add', 'udf_range', 'udf_columns')
+ORDER BY name;
+```
+
+```text
+    name     | arguments |    returns    |    library     | state
+-------------+-----------+---------------+----------------+--------
+ udf_add     | INTEGER   | INTEGER       | hyleon_test_udf | active
+ udf_columns | VARCHAR   | TABLE(BIGINT) | hyleon_test_udf | active
+ udf_range   | BIGINT    | TABLE(BIGINT) | hyleon_test_udf | active
+(3 rows)
+```
+
+- `arguments` and `returns` are the declared type lists; parameter names and `RETURNS TABLE` column names are not kept.
+- `state` is `active` when the declaration is in effect; `disabled` means the declaration was `DROP`ped (the registration remains, see [Revoke a declaration](#11-revoke-a-declaration)); `restore_error` records why startup recovery failed (for example a missing library file).
+- A user-defined function name is an instance-level object; it does not accept a catalog or schema prefix.
+
+**Idempotent declarations.** `IF NOT EXISTS` skips the declaration when a function of the same name already exists; `CREATE OR REPLACE` overwrites it. Replay with `IF NOT EXISTS`, then call the function to confirm the original declaration is untouched:
+
+```sql
+CREATE FUNCTION IF NOT EXISTS udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+SELECT udf_add(41) AS result;
+```
+
+```text
+CREATE FUNCTION
+ result
+--------
+   1041
+(1 row)
+```
+
+- A symbol cannot be overwritten by a different library: a cross-library `CREATE OR REPLACE` returns `42804`.
+- Declaring an existing name again (neither `OR REPLACE` nor `IF NOT EXISTS`) returns `42P07`.
+- Check callers before overwriting a declaration; after an overwrite the function name and symbol must still match.
+
+**Call error branches.** A wrong argument count returns `42883` and a mismatched argument type returns `22P02`:
+
+```sql
+SELECT udf_add(1, 2);
+-- ERROR: 42883
+SELECT udf_add('abc');
+-- ERROR: 22P02
+```
+
+```text
+ERROR:  42883
+ERROR:  22P02
+```
+
+- Decide by SQLSTATE per type and argument rather than matching error text; see [Error codes](/en/appendixes/errors/).
+- Calling a `DROP`ped C function returns `22P02`; see [Revoke a declaration](#11-revoke-a-declaration).
+
+## 10. Declaration error branches
+
+A language other than `C` returns `42601`; a qualified function name returns `42804`; a symbol/signature mismatch returns `42804`; a duplicate declaration returns `42P07`; a missing library returns `58030`; an invalid public key returns `22P02`:
+
+```sql
+CREATE FUNCTION wrong_language(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf' LANGUAGE sql;
+-- ERROR: 42601
+CREATE FUNCTION analytics.public.event_score(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_double(x BIGINT) RETURNS BIGINT AS 'hyleon_test_udf', 'udf_double' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_add' LANGUAGE C;
+-- ERROR: 42P07
+CREATE FUNCTION no_such_library(x INTEGER) RETURNS INTEGER AS 'not_a_library' LANGUAGE C;
+-- ERROR: 58030
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf_twin', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+```
+
+```text
+ERROR:  42601
+ERROR:  42804
+ERROR:  42804
+ERROR:  42P07
+ERROR:  58030
+ERROR:  42804
+```
+
+- Only `LANGUAGE C` is supported; any other language returns `42601`.
+- Write the function name bare; a catalog or schema prefix returns `42804`.
+- The library must live under `hyleon_dynamic_library_path`: a missing library returns `58030`, and an out-of-bounds path returns `42501`.
+- A public key that is not a valid 2048-bit RSA public key makes a repository definition return `22P02`.
+
+## 11. Revoke a declaration
+
+`DROP FUNCTION` drops the C function declaration; the name remains registered and turns `disabled`. Calling it after the drop returns `22P02`, a second drop returns `42P01`, and `DROP FUNCTION IF EXISTS` is idempotent:
+
+```sql
+DROP FUNCTION udf_columns;
+-- ERROR: 22P02
+SELECT * FROM udf_columns('a');
+-- ERROR: 42P01
+DROP FUNCTION udf_columns;
+DROP FUNCTION IF EXISTS udf_columns;
+SELECT name, state FROM hyleon_functions() WHERE name = 'udf_columns';
+```
+
+```text
+DROP FUNCTION
+ERROR:  22P02
+ERROR:  42P01
+DROP FUNCTION
+    name     |  state
+-------------+----------
+ udf_columns | disabled
+(1 row)
+```
+
+- Dropping only ends the declaration and call relationship; it does not delete library files from disk. A `disabled` function returns `22P02` when called in the current instance, while its declaration row remains and keeps the function name taken.
+- Recreate under the same name with `CREATE OR REPLACE FUNCTION`; a dropped C function cannot be recreated with plain `CREATE FUNCTION` (returns `42P07`).
+- In the default catalog a macro of the same name can also be dropped by `DROP FUNCTION` (in a created catalog it is not removed; use `DROP MACRO`, see the [Macros guide](/en/sql-language/guides/macros/)); calling it afterwards resolves as a missing function and returns `42883`.
+
+## 12. Policy and read-only boundaries
+
+`allow_community_extensions` cannot be modified at runtime and `allow_extension_repositories`, once moved to `allowed`, cannot go back to `undecided` or move to another value; a read-only catalog does not allow install or load:
+
+```sql
+SET allow_community_extensions = true;
+-- ERROR: 22P02
+RESET allow_community_extensions;
+-- ERROR: 22P02
+USE hyleon_ro;
+CREATE TABLE public.t1 (id INT);
+-- ERROR: 25006
+USE hyleon;
+SET allow_extension_repositories = 'undecided';
+-- ERROR: 22P02
+SHOW allow_extension_repositories;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+SET
+ERROR:  25006
+SET
+ERROR:  22P02
+ allow_extension_repositories
+------------------------------
+ allowed
+(1 row)
+```
+
+- `allow_community_extensions` is fixed at the deployment default `false`; to allow community sources, follow the deployment process.
+- Writes and lifecycle statements on a read-only catalog return `25006`; `INSTALL`, `LOAD` and `CREATE FUNCTION` are instance-level and still work from a read-only catalog, so prepare extensions at deployment time.
+- Repository prefixes and public keys are deployment configuration; change them through deployment review and keep the previous working configuration.
+- `forbidden` also only moves forward and refuses all new repository definitions; this page never moves to `forbidden`, leaves the policy at `allowed` and keeps `analytics_repo`, so restart the instance before a full corpus re-run.
+
+## 13. Limits and SQLSTATE quick reference
+
+| Symptom | SQLSTATE | Cause and handling |
+| --- | --- | --- |
+| Repository registration refused | `42501` | `allow_extension_repositories` is not `allowed`, or the prefix is inaccessible |
+| Invalid public key | `22P02` | Key is not valid base64 or not a 2048-bit RSA public key |
+| Policy moved back to `undecided` | `22P02` | The policy can only tighten; change deployment config and restart |
+| Duplicate repository registration | `42P07` | A repository of that name exists; add `IF NOT EXISTS` or use `OR REPLACE` |
+| Dropping a nonexistent repository | `42P01` | Add `IF EXISTS` |
+| INSTALL cannot find the extension | `58030` | No matching extension file under the repository prefix; check prefix and version |
+| `FROM` names an unregistered repository | `42804` | An unquoted name is validated against registered repositories; quote a path string |
+| Loading an uninstalled extension | `58030` | Run `INSTALL` first, or have deployment place the file |
+| Listing an uninstalled extension | `22P02` | List only installed extensions |
+| Declaration language is not `C` | `42601` | Change to `LANGUAGE C` |
+| Qualified function name | `42804` | Write the bare function name |
+| Symbol or signature mismatch | `42804` | Make symbol name match function name; declare the library's real signature |
+| Duplicate declaration | `42P07` | Use `OR REPLACE`, `IF NOT EXISTS`, or `DROP FUNCTION` first |
+| Cross-library symbol overwrite | `42804` | One symbol cannot be overwritten by another library |
+| Missing library | `58030` | Library not under `hyleon_dynamic_library_path`, or wrong name |
+| Library path out of bounds | `42501` | Move the library into a deployment-allowed directory |
+| Wrong argument count on call | `42883` | Pass arguments per the signature |
+| Mismatched argument type on call | `22P02` | Pass types from the `arguments` column |
+| Dropping an already dropped C function | `42P01` | Add `IF EXISTS` |
+| Write on a read-only catalog | `25006` | Use a read-write instance or a writable catalog |
+| Deployment-level setting changed | `55P02` | Change deployment config and restart |
+
+## 14. Go-live checklist
+
+1. Deployment places the function library in the `engine.dynamic_library_path` directory (absolute path); for repositories, set `allow_extension_repositories` to `allowed` and fix it in deployment config.
+2. When registering a repository, confirm the prefix and public key come from a trusted channel and that the `CREATE EXTENSION REPOSITORY` output matches expectations.
+3. Validate install and load separately: check the files under the repository prefix after `INSTALL`, and the functions after `LOAD`.
+4. Check `state` and signatures of declared functions via `hyleon_functions()`; when `disabled` or `restore_error` is non-empty, inspect the library files first.
+5. After an upgrade, run `UPDATE EXTENSIONS`, then `LOAD`, then replay key calls; installed versions stay unchanged on failure.
+6. Keep the previous configuration, repository definitions and library files, and record the version, key fingerprint and verification results for rollback.
+
+## 15. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Extension vs. function library | An extension is a code package the server loads; a function library is a library file providing C symbols registered as SQL functions with `CREATE FUNCTION` |
+| Does a repository download files | No; it records sources and public keys only. `INSTALL`, `UPDATE EXTENSIONS` and `LOAD` access files |
+| Can the repository policy move back to `undecided` | No; at runtime it can only tighten and returns `22P02`. Change deployment config and restart |
+| Can I `SET` the community extension switch | No; both `SET` and `RESET` return `22P02` |
+| Can a function name carry a schema | No; function names are instance-level objects, and a prefix returns `42804` |
+| Declaration fails with `58030`, what to check first | Library path, library name and signature; verify `hyleon_dynamic_library_path` and the library file |
+| Why can't I recreate after `DROP FUNCTION` | The name is still occupied (state `disabled`); restore it with `CREATE OR REPLACE FUNCTION` |
+| How do I confirm a function is declared | Query `state` and `restore_error` with `hyleon_functions()` |
+| Can a read-only catalog use extensions | Yes; the extension statements are instance-level and only table writes return `25006` |
+| Must extensions be reloaded after an upgrade | Yes; after updating, run `LOAD` again and check function signatures and state |
+
+## 16. Related
+
+- [Extensions and function libraries](/en/administration/extensions/)
+- [Extension loading and user-defined functions](/en/tutorial/extensions/)
+- [CREATE FUNCTION](/en/sql-language/functions-and-operators/udf/create-function/)
+- [DROP FUNCTION](/en/sql-language/functions-and-operators/udf/drop-function/)
+- [INSTALL](/en/sql-language/other-statements/install/)
+- [LOAD](/en/sql-language/other-statements/load/)
+- [UPDATE EXTENSIONS](/en/sql-language/other-statements/update-extensions/)
+- [EXTENSION REPOSITORY](/en/sql-language/other-statements/extension-repository/)
+- [Configuration reference](/en/administration/configuration/)

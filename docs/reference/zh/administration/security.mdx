@@ -1,0 +1,951 @@
+---
+title: 安全
+description: 认证方式、传输与网络、只读共享、函数库边界与凭据管理。
+sidebar:
+  order: 2
+---
+
+本页讲部署与运行时的安全边界：威胁模型、认证、传输与网络、只读共享、函数库边界、凭据管理与安全报告。
+
+## 威胁模型
+
+| 边界 | 一侧 | 另一侧 | 主要风险 |
+| --- | --- | --- | --- |
+| 客户端到服务端 | 应用与用户 | 接入与认证 | 弱认证、明文传输、凭据泄漏 |
+| 服务端到元数据存储记录 | 元数据后端 | 元数据数据库 | 数据库凭据泄漏或权限过大 |
+| 服务端到数据存储 | 数据读取 | 位置与文件系统 | 越权读写路径、跨租户访问 |
+| 服务端到外部服务 | AI 与多模态调用 | 外部端点 | 数据外发、凭据外泄 |
+| 函数库 | SQL 调用 | 加载的库 | 不可信来源、签名缺失 |
+| 只读副本 | 报表账号 | 只读 catalog | 误当可写使用、连接串写错 |
+
+配置与部署逐个边界确认：谁能进、用什么凭据、能看到什么、出错时留下什么记录。
+
+## 认证方式
+
+认证在 `[auth]` 配置：
+
+```toml
+[auth]
+method = "scram-sha-256"
+user = "<账号>"
+password = "<密码>"
+```
+
+| 方式 | 说明 | 使用建议 |
+| --- | --- | --- |
+| `trust` | 不校验密码 | 只用于本机隔离回归 |
+| `password` | 明文密码校验 | 仅在可信网络内使用，并配合入口加密 |
+| `md5` | MD5 口令校验 | 兼容老客户端 |
+| `scram-sha-256` | 加盐挑战应答 | 推荐 |
+
+认证失败的 SQLSTATE：密码错误为 `28P01`，账号不存在为 `28000`。服务端按部署配置一个认证账号；权限按 catalog 的只读与可写区分，不提供按用户授权。
+
+## 传输网络
+
+- 服务端配置里没有传输加密选项，加密由部署入口终止；入口策略由部署决定。
+- 共享部署用网络策略限制来源地址，只暴露到客户端所在的网段。
+- `trust` 与未加密连接只允许出现在 loopback 或隔离网络中；把本地回归模板复制到共享环境是配置错误，凭据与免认证入口会一起暴露。
+
+### 连接边界探针实测
+
+上面关于认证与传输的结论来自对运行中实例的探针：失败的连接在 stderr 打印 `psql: error:` 行并以退出码 2 结束，成功的连接打印结果并以 0 退出。输出中的服务端地址写作 `127.0.0.1:<port>`，端口随实例不同。
+
+| 探针 | 命令 | 实测输出 | 退出码 |
+| --- | --- | --- | --- |
+| 账号不存在 | `psql ... -U ghost -d hyleon -c 'SELECT 1'` | `FATAL:  role "ghost" does not exist` | 2 |
+| 强制加密 | `psql "host=... port=... user=hyleon dbname=hyleon sslmode=require" -c 'SELECT 1'` | `server does not support SSL, but SSL was required` | 2 |
+| 数据库不存在 | `psql ... -U hyleon -d nosuchdb -c 'SELECT 1'` | `FATAL:  database "nosuchdb" does not exist; available databases: hyleon, hyleon_ro, analytics, system, temp` | 2 |
+| trust 下带任意密码 | `PGPASSWORD=x psql ... -U hyleon -d hyleon -c 'SELECT current_user;'` | `hyleon` | 0 |
+
+- 账号不存在在密码交换之前就被拒绝：`trust` 与三种密码方式对不存在的账号都返回 `28000`，文本相同。
+- `sslmode=require` 是客户端侧的要求；实例没有 TLS 监听，因此回答 `server does not support SSL, but SSL was required`。可以用它确认加密确实停在部署入口，而不是实例内部。
+- 数据库不存在时报错会列出实例当前的数据库名；任何已认证客户端都能看到这份 catalog 列表，所以要靠网络策略限制能连到端口的人，而不是指望报错不带信息。
+- `trust` 下任意密码（或不带密码）都能连上；连接成功后 `current_user` 是部署配置的唯一账号，而不是客户端提供的用户名。
+
+## 访问边界
+
+Hyleon 按部署配置一个认证账号，访问边界按 catalog 的只读与可写区分，不提供按用户的 SQL 授权：
+
+| 想要的效果 | 做法 | 不要这样做 |
+| --- | --- | --- |
+| 报表只能读 | 只读注册的 catalog，给报表单独连接串 | 给报表可写 catalog 再“自觉不写” |
+| 应用只能写自己的库 | 独立实例或独立可写 catalog | 多应用共用一个可写账号 |
+| 某类数据不对外 | 网络策略限制来源与入口 | 只靠 SQL 层过滤 |
+| 外部调用隔离 | 单独的 secret 目录与受控外部端点 | 把密钥写进 SQL 或配置文件 |
+
+写请求打到只读 catalog 报 `25006`；认证失败为 `28P01`（密码错误）或 `28000`（账号不存在）。
+
+## 隔离选项
+
+| 选项 | 隔离什么 | 代价 |
+| --- | --- | --- |
+| 只读注册 | 写能力 | 只读账号仍需独立连接串 |
+| 独立 catalog | 数据范围 | 元数据存储记录与存储按份管理 |
+| 独立实例 | 进程与凭据 | 资源成本、运维复杂度 |
+| 网络策略 | 来源地址 | 需要入口与网络配合 |
+| 外部服务独立凭据 | 外部调用权限 | 凭据轮换与配额管理 |
+| 备份分开 | 恢复影响面 | 备份数量与恢复流程 |
+
+隔离按数据敏感度与影响面选择，不要只靠一种手段。
+
+## 只读共享实测
+
+不想让某个账号写数据时，用只读注册或只读挂载。
+
+### 只读注册
+
+准备两个共用示例位置的 catalog（一个可写、一个只读注册）；输出由 `psql -X -P pager=off` 捕获，行尾空格已去掉：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP DATABASE IF EXISTS analytics_east;
+PURGE DATABASE IF EXISTS analytics_east;
+DROP DATABASE IF EXISTS analytics_ro;
+PURGE DATABASE IF EXISTS analytics_ro;
+CREATE DATABASE analytics_east LOCATION '/tmp/hyleon-example/analytics-east';
+CREATE DATABASE analytics_ro
+    LOCATION '/tmp/hyleon-example/analytics-east'
+    WITH (READ_ONLY = true);
+SELECT datname, ownership, state
+FROM pg_catalog.pg_database
+WHERE datname IN ('analytics_east', 'analytics_ro')
+ORDER BY datname;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+    datname     | ownership | state
+----------------+-----------+-------
+ analytics_east | managed   | live
+ analytics_ro   | read-only | live
+(2 rows)
+```
+
+### 只读挂载数据集
+
+把查询结果写成一个只读数据集并挂载为 `lake_ro`：
+
+```sql
+DETACH IF EXISTS lake_ro;
+COPY (SELECT 1::BIGINT AS id, 'first'::VARCHAR AS label)
+TO '/tmp/hyleon-example/ro-data/events.lance'
+(FORMAT lance, mode 'overwrite');
+ATTACH '/tmp/hyleon-example/ro-data' AS lake_ro (TYPE LANCE, lance_read_only true);
+SELECT count(*) FROM lake_ro.events;
+```
+
+```text
+ Success
+---------
+(0 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ count_star()
+--------------
+            1
+(1 row)
+```
+
+卸载：
+
+```sql
+DETACH lake_ro;
+```
+
+```text
+ Success
+---------
+(0 rows)
+```
+
+- 两种方式都拒绝写数据、元数据存储记录与索引，SQLSTATE 为 25006；读不受影响。只读注册不复制数据，适合报表与外部分析账号。
+- 只读注册返回的 `Success` 结果集与 `ok` 标签是服务端的实际返回；`datname` 行里的 `ownership`（managed 或 read-only）与 `state` 决定写能力。
+- 上面的只读挂载示例用于验证读取路径与只读开关；数据集写入与格式细节见[数据存储](/internals/data-plane/)与[COPY ... TO](/sql-language/other-statements/copy-dataset/)。
+
+## 函数库边界
+
+`CREATE FUNCTION ... LANGUAGE C` 加载的函数库在服务端进程内执行代码，必须守住三条：只加载受信来源构建的库；保持 `[engine]` 的 `require_library_signature` 为 `true`；用 `dynamic_library_path` 限定裸库名的搜索目录，库路径不能离开这个边界。
+
+| 检查项 | 要求 |
+| --- | --- |
+| 来源 | 只加载受信来源构建的库，不从可写目录或客户端上传路径加载 |
+| 签名 | `require_library_signature` 保持 `true`；关闭只在隔离测试环境 |
+| 目录 | 库位于 `dynamic_library_path` 下，路径不能越界（越界返回 `42501`） |
+| 声明 | 符号名与函数名一致；用 `hyleon_functions()` 核对已声明函数 |
+| 版本 | 库与实例版本匹配；升级后重新加载并复核签名 |
+
+撤销声明用 `DROP FUNCTION`；不再使用的库从函数库目录移除后，再撤销对应声明。库的构建、声明与撤销流程见[函数与运算符](/sql-language/functions-and-operators/)。缺失库返回 `58030`。
+
+## 扩展加载审计
+
+- 记录谁在什么时间安装了哪个扩展、用了哪个仓库与版本；扩展代码在服务端进程内执行，事后追溯比事前审批更难。
+- 加载与卸载都写运行记录：来源、版本、加载结果与失败原因。
+- 函数库目录只允许部署流程写入；运行账号不应对该目录有写权限。
+- 签名校验失败按安全事件处理，不要临时关闭校验绕过。
+
+## 凭据管理
+
+- 数据库账号密码放在部署的受管配置里，不进 SQL、不进镜像、不进日志。
+- AI 模型凭据放在 `[engine]` 的 `secret_directory` 指向的目录，用 `ai_secret` 选择；调用方不直接传密钥。
+- 对象存储凭据由部署注入，SQL 里不写长期凭据。
+- secret 的类型、选项、作用域、持久化与脱敏规则见[凭据与 secret 完整指南](/sql-language/guides/secrets-and-credentials/)。
+- 排障时不要复制凭据与完整连接串；日志里出现凭据按泄露处理。
+
+## 凭据边界实测
+
+secret 对象用 `CREATE SECRET` 和 `DROP SECRET` 创建与删除。创建或删除失败都返回固定 SQLSTATE，脚本和演练可以按代码分支；下面的块在隔离实例上走一遍各分支，不打印任何 secret 值：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE SECRET probe_cred (TYPE s3, KEY_ID 'AKIDEXAMPLE', SECRET 'secret-example', REGION 'us-east-1');
+-- ERROR: 22P02
+CREATE SECRET probe_cred (TYPE s3, KEY_ID 'AKIDEXAMPLE', SECRET 'secret-example', REGION 'us-east-1');
+DROP SECRET probe_cred;
+-- ERROR: 22P02
+DROP SECRET nosuch;
+```
+
+```text
+CREATE SECRET
+ERROR:  22P02
+DROP SECRET
+ERROR:  22P02
+```
+
+| 操作 | 结果 | 实测报错文本（原样） |
+| --- | --- | --- |
+| 对全新名字 `CREATE SECRET` | `CREATE SECRET` | — |
+| 对已存在的名字 `CREATE SECRET` | `22P02` | `Invalid Input Error: Temporary secret with name "probe_cred" already exists!` |
+| 对已存在的名字 `DROP SECRET` | `DROP SECRET` | — |
+| 对不存在的名字 `DROP SECRET` | `22P02` | `Invalid Input Error: Failed to remove non-existent secret with name "nosuch"` |
+| 对不存在的名字 `DROP SECRET IF EXISTS` | `DROP SECRET` | 幂等 |
+
+- 重复创建返回 `22P02`，提示该 secret 已存在；重跑脚本时先用 `CREATE OR REPLACE SECRET` 或 `DROP SECRET`。
+- `DROP SECRET IF EXISTS` 是幂等形式；对不存在的名字直接 `DROP SECRET` 报 `22P02`，不是空操作。
+- secret 默认是临时的（`persistent = f`、`storage = memory`），不跨重启保留。`allow_persistent_secrets` 在启动时为 `true`，`secret_directory` 存放持久 secret 与 AI provider 配置。
+- `SHOW secret_directory` 返回其绝对路径；会话级 `SET secret_directory` 被拒绝并报 `22P02`，因为该目录在启动时固定。
+- 不要把真实凭据贴进报告、工单或 SQL 示例；本页示例用占位值（`AKIDEXAMPLE`、`secret-example`），用完后删除。
+
+## 凭据轮换
+
+1. 列出需要轮换的凭据：认证账号、元数据后端、AI 与外部服务、对象存储。
+2. 确认新旧凭据的切换方式，必要时安排停机窗口。
+3. 更新部署的受管配置并重启或重载。
+4. 用新凭据验证：连接、查询与外部调用；只读与可写 catalog 各验一次。
+5. 吊销旧凭据，确认不再可用。
+6. 记录轮换时间与影响范围，保留回退路径。
+
+不要在高峰期同时轮换多处凭据；轮换后检查日志里是否还有旧凭据的失败记录。
+
+## 容器边界
+
+受管部署以非 root 用户运行，根文件系统只读，丢弃全部 Linux capabilities，并启用默认 seccomp 配置；服务账号 token 不自动挂载，对象存储使用投射的短期凭据。具体清单以部署清单为准。
+
+## 安全报告
+
+发现认证绕过、越权读写、远程代码执行或凭据泄露时，按 `SECURITY.md` 的私密渠道报告，不要先在 issue、合并请求或群聊公开细节。报告给出受影响版本与 commit、部署方式、复现步骤与影响范围，不附密码、token 与完整连接串。
+
+## 安全演练
+
+| 演练 | 验证什么 |
+| --- | --- |
+| 弱凭据或 trust 入口 | 认证配置与失败记录 |
+| 向只读 catalog 写入 | 25006 与连接目标 |
+| 连接串指向错误实例 | 隔离选项是否生效 |
+| 缺失或不可信的库 | 签名校验拒绝（58030/42501）与失败记录 |
+| 凭据轮换 | 新凭据可用、旧凭据失效 |
+| 外部端点不可达 | 降级与错误记录 |
+
+演练在 staging 做，不用生产凭据；记录结果并更新检查清单。
+
+## 上线检查
+
+1. 认证方式与部署配置一致，`trust` 只出现在 loopback 或隔离网络。
+2. 入口与网络策略限制来源，传输加密由部署入口终止。
+3. 报表只连只读 catalog，连接串与账号独立。
+4. 元数据后端、数据存储、外部服务凭据各自托管并定期轮换。
+5. 函数库来源可信、目录受控、签名校验保持开启。
+6. AI 与外部服务有超时、配额与凭据保护。
+7. 运行记录覆盖认证失败、扩展加载与配置变更。
+8. 备份与恢复演练覆盖凭据与配置。
+9. 使用者知道安全报告的私密渠道。
+
+## 事件响应
+
+1. 发现异常：认证失败激增、25006 拒绝、未知扩展加载或凭据出现在日志。
+2. 控制影响：限制来源网络或暂停相关入口，避免继续扩大。
+3. 保留现场：保存时间线、SQLSTATE、对象与配置变更记录；不要复制凭据或完整连接串。
+4. 轮换相关凭据：认证账号、元数据后端、外部服务与对象存储分别处理，必要时安排窗口。
+5. 吊销旧凭据并确认失效；检查旧凭据的失败或成功记录。
+6. 修复根因：配置错误改部署、不可信库移除并重签、越权路径收紧。
+7. 验证：重跑只读/可写检查、连接与外部调用测试；确认告警恢复。
+8. 按 `SECURITY.md` 私密渠道报告需要披露的安全问题，不公开细节。
+9. 复盘：更新检查清单、告警规则与演练用例；记录演练结果与后续动作。
+
+## 反模式
+
+| 反模式 | 问题 | 正确做法 |
+| --- | --- | --- |
+| 给报表可写 catalog | 误写风险高，只能靠约定 | 只读注册与独立连接串 |
+| 共享可写账号 | 无法区分应用写权限 | 独立实例或独立可写 catalog |
+| 把本地 trust 模板带到共享环境 | 免认证入口与凭据暴露 | 共享环境用受控认证与入口加密 |
+| 关闭签名校验 | 加载不可信代码 | 保持签名校验，按事件处理失败 |
+| 把密钥写进 SQL 或页面 | 日志、源码与备份泄露 | 受管配置或 secret 目录 |
+| 把凭据贴进问题报告 | 二次泄露 | 只给复现步骤与 SQLSTATE |
+| 只靠 SQL 过滤敏感数据 | 访问入口仍暴露 | 网络策略限制来源与入口 |
+| 长期不轮换凭据 | 泄露窗口无限延长 | 定期轮换并确认旧凭据失效 |
+| 不记录扩展加载 | 出事后无法追溯 | 记录来源、版本、结果与失败原因 |
+| 演练只在文档里 | 配置与实际不一致 | 在 staging 定期演练并更新清单 |
+
+## 运行记录
+
+- 认证结果、只读拒绝（25006）与扩展加载与卸载应有运行记录。
+- 配置与凭据变更记录时间、操作人与影响范围。
+- 安全事件按[错误处理](/clients/error-handling/)的分类思路区分认证、越权与外部调用问题。
+- 日志保留覆盖一次完整复盘的时间跨度，且不写凭据与敏感数据。
+
+## SQLSTATE 实测
+
+以下 SQLSTATE 来自已验证行为，排障与审计按错误码分类：
+
+| SQLSTATE | 触发条件 | 安全检查 |
+| --- | --- | --- |
+| `58030` | 函数库缺失或文件不可读 | 核对 `dynamic_library_path`、部署制品与权限 |
+| `42501` | 函数库路径越界 | 库必须位于允许目录，运行账号不可写该目录 |
+| `42804` | UDF 限定名、符号/签名不匹配，或跨库替换已注册符号 | 只用裸函数名；签名与库一致；替换使用同一库 |
+| `42601` | UDF 语言不是 `C` 或类型括号错误 | 固定使用 `LANGUAGE C` 并校验声明脚本 |
+| `25006` | 对只读副本/catalog 写入、建表、维护或移动表 | 换读写实例；确认连接串指向正确 catalog |
+| `28P01` / `28000` | 密码错误 / 账号不存在 | 核对 `[auth]` 与客户端凭据，按认证失败审计 |
+| `55P02` | 客户端修改部署级设置（如语法扩展开关） | 改配置文件并重启，不开放会话修改 |
+| `0A000` | 在显式事务里执行数据库级 DDL/维护 | 自动提交执行，避免脚本把安全相关操作包进事务 |
+
+只读拒绝的实测来自上面的只读注册与只读挂载示例：写操作返回 `25006`，读路径正常。
+
+## 安全配置核对命令
+
+| 目的 | 命令或方式 | 期望 |
+| --- | --- | --- |
+| 确认函数库搜索目录 | `SHOW hyleon_dynamic_library_path;` | 指向受控绝对路径 |
+| 查看已声明函数 | `SELECT * FROM hyleon_functions() ORDER BY name;` | 只包含预期函数；状态与库一致 |
+| 查数据库所有权与状态 | `SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;` | 报表账号只连 `read-only` 库 |
+| 查对象位置 | `SELECT object_name, state, location FROM pg_catalog.pg_relations ORDER BY object_name;` | 无越界或意外位置 |
+| 查会话时区与版本 | `SHOW timezone;`、`SHOW server_version;` | 与部署基线一致 |
+| 查设置作用域 | 查[配置索引](/appendixes/config-index/)与当前设置 | 部署级设置未被会话修改 |
+| 认证方式 | 核对 `[auth]` 配置与部署清单 | 共享环境不是 `trust` |
+| 入口网络 | 核对网络策略与端口暴露面 | 只放行客户端网段 |
+| 容器配置 | 以部署清单为准：非 root、只读根文件系统、capabilities 清空、seccomp | 与清单一致 |
+| 凭据存放 | 检查配置文件与部署 secret 注入 | 无明文长期凭据、无凭据进日志 |
+| 扩展来源与签名 | 查扩展仓库定义、公钥与已安装记录 | 来源可信、签名校验开启 |
+| 只读演练 | 在只读副本执行一次写入 | 返回 `25006` 并留有记录 |
+| 备份与轮换 | 核对最近一次备份、恢复与轮换记录 | 有结果、有回退路径 |
+
+### 核对查询实测
+
+对上表中的数据库所有权、对象位置、版本与时区四项查询，在隔离实例上执行并捕获输出；`analytics` 是按[只读边界实测](#只读边界实测)准备好的示例 catalog。`ownership` 列区分 `managed` 与 `read-only`，`system` 的 `ownership` 为空：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+SELECT object_name, object_type, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+SHOW server_version;
+SHOW timezone;
+```
+
+```text
+SET
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+ events      | table       | live
+(3 rows)
+
+ server_version
+----------------
+ 16.0
+(1 row)
+
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- `pg_database` 的 `ownership` 与 `state` 是只读边界的核对入口：`read-only` 的 catalog 写请求返回 `25006`；`hyleon_ro` 来自部署配置里的 `ownership = "read-only"`，`analytics` 是本地示例 catalog。
+- `pg_relations` 按 `catalog_name` 过滤后每个对象一行，`object_type` 取 `database`、`schema`、`table`；示例输出里只有 `analytics` 一个 catalog 的 3 行对象。
+- `server_version` 与 `timezone` 由部署配置决定，示例实例是 `16.0` 与 `UTC`；共享环境按自己的部署基线核对。
+- `current_setting('server_version')`、`current_setting('timezone')` 在表达式里读同一组值；`current_setting` 读未知名返回 `42704`，`SHOW` 未取名按对象解析返回 `42P01`。
+- 输出里的 catalog 列表与版本随部署挂载与版本变化，不要把示例值当跨环境契约；核对时按本实例的实际值记录。
+
+## 变更记录模板
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 变更时间与操作人 | 时间、审批人、执行人 |
+| 变更对象 | 配置键、认证方式、catalog、函数库、扩展、凭据 |
+| 变更前状态 | `--print-config` 输出摘要或配置 diff（脱敏） |
+| 验证 | 连接、`SELECT 1`、只读 `25006`、抽样查询 |
+| 凭据处理 | 是否轮换、旧凭据是否吊销、secret 位置（不写值） |
+| 失败与回退 | SQLSTATE、现象、回退版本与恢复结果 |
+| 安全报告 | 是否走 `SECURITY.md` 私密渠道、留存编号 |
+
+记录中不写密码、token、完整连接串或生产敏感数据；日志只保留与复盘相关的片段。
+
+## 上线前安全问答
+
+| 问题 | 核对方式 | 不通过时 |
+| --- | --- | --- |
+| 是否只有一个认证账号 | 查 `[auth]` 配置与部署清单 | 按部署清单补齐账号与认证 |
+| 共享入口是否免认证 | 查启动配置与网络策略 | 移除 `trust`，启用加密入口 |
+| 报表是否只能读 | 连接只读副本执行写入应返回 `25006` | 改连只读库并更新连接串 |
+| 函数库目录是否受控 | 核对目录权限与 `dynamic_library_path` | 收紧权限，移出可写目录 |
+| 签名校验是否开启 | 查 `require_library_signature` 与部署配置 | 恢复校验，按事件排查 |
+| 扩展来源是否可追溯 | 查仓库定义、公钥与加载记录 | 补记录，移除不可信来源 |
+| 凭据是否在日志或 SQL 中 | 检查日志、配置文件与脚本 | 轮换凭据，清理明文 |
+| 外部调用是否有边界 | 查 endpoint、超时、配额与凭据 | 收紧端点与凭据范围 |
+| 只读拒绝是否有记录 | 查拒绝日志与响应 SQLSTATE | 补日志字段与保留期 |
+| 备份与轮换是否演练 | 查备份、恢复与轮换记录 | 安排演练并记录结果 |
+| 安全报告渠道是否明确 | 核对值班手册与报告流程 | 更新手册与联系人 |
+
+确认以上各项后，再按变更记录模板保存差异与验证结果；不要用临时关闭校验、放宽权限或把凭据写入脚本来绕过失败项。
+
+## 安全原则
+
+- 边界来自部署：认证账号与 catalog 只读/可写是主要手段，不要假设按用户授权。
+- 最小暴露：能只读就不给写，能隔离实例就不共用凭据。
+- 凭据受管、可轮换、不进日志与页面。
+- 可信代码才加载：库来源、目录与签名三件事都要守。
+- 演练验证配置，而不是相信配置文本。
+
+## 最小安全基线
+
+- 共享环境只用受控认证（`scram-sha-256` 或受控方式），移除免认证入口与明文传输。
+- 报表与外部分析只连只读副本，写入由 `25006` 验证；应用使用独立可写 catalog 或独立实例。
+- 函数库只来自受信构建，目录只读且位于 `dynamic_library_path`；签名校验保持开启。
+- 凭据由部署注入、可轮换、不进 SQL、镜像与日志；发现泄露立即轮换并保留现场。
+- 运行记录覆盖认证失败、只读拒绝、扩展加载与配置变更，保留期覆盖一次完整复盘。
+- 每个变更先核对配置、验证连接与只读行为，再按回退步骤准备恢复；在 staging 演练关键安全场景。
+- 定期复查认证、只读边界与库目录权限，发现偏离基线立即记录并修复。
+
+## 只读边界实测
+
+[只读共享实测](#只读共享实测) 验证了读路径与 `ownership` 字段；这一节把写请求逐个打到只读 catalog 与只读挂载数据集上，确认命令标签、错误 SQLSTATE 与事务内行为的实际返回。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，SQL 块开头的 `\set VERBOSITY sqlstate` 让错误只显示 SQLSTATE；`analytics_ro` 与 `analytics` 指向同一位置，前者声明 `READ_ONLY = true`。
+
+### 只读 catalog 拒绝写
+
+先用可写 catalog 建好 `analytics.public.events`，再用同一个位置建一个只读 catalog `analytics_ro`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP DATABASE IF EXISTS analytics_ro;
+PURGE DATABASE IF EXISTS analytics_ro;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE DATABASE analytics_ro LOCATION '/tmp/hyleon-example/analytics' WITH (READ_ONLY = true);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ ok
+----
+(0 rows)
+```
+
+切到 `analytics_ro` 后读路径正常：`SELECT` 与聚合都返回结果，`ownership` 显示 `read-only`。写请求则被拒绝；先确认读路径与元数据存储记录：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+SELECT datname, ownership, state FROM pg_catalog.pg_database WHERE datname = 'analytics_ro';
+SELECT count(*) FROM public.events;
+```
+
+```text
+SET
+   datname    | ownership | state
+--------------+-----------+-------
+ analytics_ro | read-only | live
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+```
+
+建表返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+-- ERROR: 25006
+CREATE TABLE public.events_copy (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+插入、更新、删除、`DROP TABLE`、`OPTIMIZE` 与 `VACUUM` 同样返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (3, 'third');
+-- ERROR: 25006
+UPDATE public.events SET label = 'changed' WHERE id = 1;
+-- ERROR: 25006
+DELETE FROM public.events WHERE id = 2;
+-- ERROR: 25006
+DROP TABLE public.events;
+-- ERROR: 25006
+OPTIMIZE TABLE public.events;
+-- ERROR: 25006
+VACUUM TABLE public.events;
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+```
+
+- 只读判断按 catalog 的 `ownership` 生效，与连接用哪个账号无关；拒绝发生在权限检查阶段，返回的是 SQLSTATE `25006`，不是语法错误。
+- `SELECT` 与聚合读不受影响；`count(*)` 的列名按实测是 `count_star()`。
+- `ANALYZE TABLE` 在只读 catalog 上不返回 `25006`：它先在当前 catalog 解析 schema，解析失败返回 `42P01`，因为只读 catalog 不注册可写 schema。需要刷新统计时在可写 catalog 上执行。
+
+### 只读挂载拒绝写
+
+上面的[只读挂载数据集](#只读挂载数据集)验证了读路径；再把写请求打到 `lake_ro.events` 上，四种写操作同样返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ATTACH IF NOT EXISTS '/tmp/hyleon-example/ro-data' AS lake_ro (TYPE LANCE, lance_read_only true);
+-- ERROR: 25006
+CREATE TABLE lake_ro.events_copy (id BIGINT);
+-- ERROR: 25006
+INSERT INTO lake_ro.events VALUES (2, 'second');
+-- ERROR: 25006
+DELETE FROM lake_ro.events WHERE id = 1;
+-- ERROR: 25006
+DROP TABLE lake_ro.events;
+```
+
+```text
+SET
+ATTACH
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+```
+
+- 只读挂载用 `lance_read_only true` 声明，拒绝的是写请求本身；`COPY ... TO` 写另一个目标不受影响。
+- 挂载与卸载用 `ATTACH`、`DETACH`；挂载名 `lake_ro` 只在本连接会话有效，会话结束后重新挂载。
+
+### 迁移 catalog 的只读限制
+
+把只读 catalog 当普通 catalog 用时，未写 `READ_ONLY = true` 的同位置 catalog 会以 `managed` 出现并允许写入。迁移或报表账号的核对方法：用 `pg_catalog.pg_database` 的 `ownership` 与 `state` 两列确认目标，再执行一次写探测确认拒绝。
+
+## 认证失败实测
+
+`[auth]` 的四种方式在验证实例上分别用错误密码与错误账号探测，结果如下（`psql` 先输出 `FATAL` 再退出；SQLSTATE 由服务端写入 FATAL 消息）：
+
+| 方式 | 错误密码 | 不存在的账号 |
+| --- | --- | --- |
+| `trust` | 不校验密码，直接连接成功 | `FATAL: role "<账号>" does not exist`（`28000`） |
+| `password` | `FATAL: password authentication failed for user "<账号>"`（`28P01`） | `FATAL: role "<账号>" does not exist`（`28000`） |
+| `md5` | `FATAL: password authentication failed for user "<账号>"`（`28P01`） | `FATAL: role "<账号>" does not exist`（`28000`） |
+| `scram-sha-256` | `FATAL: password authentication failed for user "<账号>"`（`28P01`） | `FATAL: role "<账号>" does not exist`（`28000`） |
+
+- 三种带密码的方式对错误密码返回同一个 `28P01`，错误文案相同；客户端按 SQLSTATE 分支，不按文案匹配。
+- 账号名不匹配在密码校验之前判断，任何方式都返回 `28000`，不泄露密码是否正确。
+- `password` 与 `md5` 是明文或弱挑战，只在兼容老客户端时使用；共享环境用 `scram-sha-256`。`trust` 不校验密码，只用于本机隔离回归。
+- 传输加密不在服务端配置里，由部署入口终止；`sslmode=require` 连到未配置入口加密的实例会失败并提示服务端不支持 SSL。
+
+## 函数库边界实测
+
+`CREATE FUNCTION ... LANGUAGE C` 的三类越界声明各自返回固定 SQLSTATE，可在审批与演练时逐条核对（`hyleon_dynamic_library_path` 与 `allow_unsigned_extensions` 来自部署配置，值随实例变化）：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW hyleon_dynamic_library_path;
+SHOW allow_unsigned_extensions;
+-- ERROR: 42804
+CREATE FUNCTION analytics.public.udf_probe(x INTEGER) RETURNS INTEGER AS 'lib.so' LANGUAGE C;
+-- ERROR: 58030
+CREATE FUNCTION udf_probe3(x INTEGER) RETURNS INTEGER AS 'not_a_library' LANGUAGE C;
+-- ERROR: 42601
+CREATE FUNCTION udf_probe4(x INTEGER) RETURNS INTEGER AS 'lib.so' LANGUAGE SQL;
+```
+
+```text
+ hyleon_dynamic_library_path
+----------------------------
+ /tmp/hyleon-example/library
+(1 row)
+
+ allow_unsigned_extensions
+---------------------------
+ t
+(1 row)
+
+ERROR:  42804
+ERROR:  58030
+ERROR:  42601
+```
+
+- `analytics.public.udf_probe`：函数名带 catalog/schema 前缀，返回 `42804`；函数名只接受裸名。
+- 裸库名在 `dynamic_library_path` 下找不到对应文件返回 `58030`；绝对路径落在该目录之外返回 `42501`；库文件必须使用服务端认可的库后缀，后缀不对的路径在目录检查前就被 `22P02` 拒绝。
+- `LANGUAGE SQL` 等非 `C` 语言返回 `42601`。
+- `allow_unsigned_extensions` 与配置键 `engine.require_library_signature` 取反：示例实例把 `require_library_signature` 设为 `false`，所以这里显示 `t`；共享环境保持 `require_library_signature = true`，该设置应为 `f`。
+- `SHOW hyleon_dynamic_library_path` 返回部署配置的库目录；目录必须是绝对路径，运行账号不应对该目录有写权限。
+
+### 声明边界矩阵实测
+
+上面三条越界声明都在触碰库文件之前失败；其余声明边界分别落在库路径检查、符号检查或签名检查里。下面先声明一个合法符号，再逐条触发各边界，输出来自 `psql -X -P pager=off` 并去掉行尾空白：
+
+```sql
+\set VERBOSITY sqlstate
+DROP FUNCTION IF EXISTS udf_add;
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf' LANGUAGE C;
+SELECT udf_add(41) AS result;
+```
+
+```text
+DROP FUNCTION
+  name
+---------
+ udf_add
+(1 row)
+
+ result
+--------
+   1041
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+CREATE FUNCTION udf_add(x BIGINT) RETURNS BIGINT AS 'hyleon_test_udf' LANGUAGE C;
+-- ERROR: 42804
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf_twin', 'udf_add' LANGUAGE C;
+-- ERROR: 42804
+CREATE FUNCTION udf_wrong_symbol(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf', 'udf_nope' LANGUAGE C;
+-- ERROR: 22P02
+CREATE FUNCTION udf_suffix(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf.so' LANGUAGE C;
+```
+
+```text
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ERROR:  22P02
+```
+
+| 声明 | SQLSTATE | 原因 |
+| --- | --- | --- |
+| `udf_add(x INTEGER) AS 'hyleon_test_udf'` | — | 声明并解析库里的 `udf_add(INTEGER)` 符号 |
+| `udf_add(x BIGINT) AS 'hyleon_test_udf'` | `42804` | 同名声明已存在，签名的参数或返回类型不同，注册前就被拒绝 |
+| `udf_add AS 'hyleon_test_udf_twin'` | `42804` | 该符号已由第一个库注册，另一个库不能接管 |
+| `udf_wrong_symbol AS 'hyleon_test_udf', 'udf_nope'` | `42804` | 符号名必须等于函数名；库里没有 `udf_nope` |
+| `AS 'hyleon_test_udf.so'` | `22P02` | 带路径的库名必须使用服务端库后缀 |
+| `AS '<目录之外、结尾为库后缀的绝对路径>'` | `42501` | 绝对路径落在 `dynamic_library_path` 之外；后缀检查先通过，所以只有带库后缀时才会走到这一步 |
+
+- `42804` 覆盖三种不同的声明错误：签名不匹配、跨库替换符号、符号名与函数名不一致；要区分它们得看报错文本，SQLSTATE 只保证这一层分类稳定。
+- `42501` 与 `22P02` 是路径形态错误：后缀检查先于目录检查，因此后缀不对的路径即使同时落在目录之外也报 `22P02`。
+- 失败的声明不会改动已有的 `udf_add` 声明，它仍为 `active`，之后调用照样返回 `1041`。
+
+### 库错误分支实测
+
+库声明的每个失败分支都落在一条 SQLSTATE 上；下表是各分支在 `psql -X -P pager=off` 加 `\set VERBOSITY sqlstate` 下的实测结果：
+
+| 症状 | SQLSTATE | 实测报错文本（原样） |
+| --- | --- | --- |
+| 裸库名找不到 | `58030` | `IO Error: cannot find the function library not_a_library in <库目录>` |
+| 目录内路径找不到文件 | `58030` | `IO Error: cannot find the function library inside/nothere`（路径已缩写） |
+| 绝对路径在目录之外 | `42501` | `Permission Error: the function library ... is outside dynamic_library_path; this server only loads libraries that live in <库目录>` |
+| 路径后缀不是库后缀 | `22P02` | `Invalid Input Error: the engine loads a function library only out of a file ending with <库后缀>, so <路径> is not one` |
+| 库名为空 | `22P02` | `Invalid Input Error: AS needs a shared library name` |
+| 函数名带 catalog/schema 前缀 | `42804` | `Binder Error: a function is declared for the whole instance, so it has no catalog or schema: name it as udf_probe` |
+| 符号名与函数名不一致 | `42804` | `Binder Error: the function has to be named the way the library registers it: hyleon_test_udf registers udf_nope, so declare udf_nope` |
+| 声明的签名不在库中 | `42804` | `Binder Error: the shared library registers no function udf_double(BIGINT); it registers udf_double(INTEGER). A library exposes one signature per name, so a second one under the same name is not registered at all` |
+| 符号已被另一个库注册 | `42804` | `Binder Error: the shared library does not register udf_add: another shared library registered that symbol` |
+| 重复声明已存在的名字 | `42P07` | `Catalog Error: function udf_add already exists; CREATE OR REPLACE FUNCTION brings it back, DROP FUNCTION leaves the row that keeps the name taken` |
+| 语言不是 `C` | `42601` | `Parser Error: only LANGUAGE C is supported, found 'SQL'` |
+| 参数类型名不存在 | `42601` | `Parser Error: 'NO_SUCH_TYPE' is not a type name in udf_t` |
+| 调用时参数个数不对 | `42883` | SQL 函数解析报 `Binder Error`（无匹配签名） |
+| 调用时参数类型转换失败 | `22P02` | 转换参数时报 `Invalid Input Error` |
+
+- `58030` 是库解析失败的统一出口：裸库名缺失，或者目录内路径找不到文件。参数类型名写错根本到不了库检查，类型列表先解析，报 `42601`。
+- 目录检查先看路径形态：相对或绝对路径后缀不对报 `22P02`，后缀正确但绝对路径在目录之外报 `42501`。
+- `42P07` 只出现在名字仍处于已声明状态时；`CREATE OR REPLACE FUNCTION` 覆盖，`DROP FUNCTION` 把声明行留在 `disabled` 状态，名字照样被占用。
+- `42804` 的报错文本会写出不匹配的库名和已注册签名；脚本里要看当前状态请查 `hyleon_functions()`，不要解析报错文本。
+
+### 声明状态生命周期实测
+
+声明在 `active` 与 `disabled` 之间切换：`CREATE OR REPLACE` 把它恢复为可用，`DROP FUNCTION` 只把状态置为 `disabled` 而不释放名字，在默认 catalog 里调用 `disabled` 声明会失败。下面的块让同一个名字走完整个生命周期；`USE hyleon` 把会话切到默认 catalog，已删除名字的拦截宏就放在那里：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE OR REPLACE FUNCTION udf_add(x INTEGER) RETURNS INTEGER AS 'hyleon_test_udf' LANGUAGE C;
+SELECT name, state FROM hyleon_functions() WHERE name = 'udf_add';
+SELECT udf_add(41) AS result;
+DROP FUNCTION udf_add;
+SELECT name, state FROM hyleon_functions() WHERE name = 'udf_add';
+-- ERROR: 22P02
+SELECT udf_add(41);
+```
+
+```text
+SET
+  name
+---------
+ udf_add
+(1 row)
+
+  name   | state
+---------+--------
+ udf_add | active
+(1 row)
+
+ result
+--------
+   1041
+(1 row)
+
+DROP FUNCTION
+  name   |  state
+---------+----------
+ udf_add | disabled
+(1 row)
+
+ERROR:  22P02
+```
+
+- 对全新名字执行 `CREATE OR REPLACE` 返回单行的 `name` 表，而不是命令标签；对已存在的名字返回 `CREATE FUNCTION`。两种都会把声明置为 `active`。
+- `DROP FUNCTION` 之后，声明行仍留在 `hyleon_functions()` 里，状态是 `disabled`；名字依旧被占用，所以再执行不带 `OR REPLACE` 的 `CREATE FUNCTION` 会返回 `42P07`。
+- 已删除名字的拦截是一个位于默认 catalog 的 shadow macro：在默认 catalog 里调用被删除的名字返回 `22P02`（`Invalid Input Error: function udf_add has been dropped`），而在其他 catalog（例如 `analytics`）里的会话仍能直接解析到库函数并返回结果。恢复请用 `CREATE OR REPLACE FUNCTION`，不要靠切 catalog。
+- 状态按实例保存，并随声明写入元数据存储、跨重启保留：关机前为 `active` 的声明，只要库文件仍在 `dynamic_library_path` 下，重启后仍是 `active`；文件缺失时变为 `unavailable` 并带 `restore_error`。
+
+### 重启恢复实测
+
+声明保存在元数据存储里，每次启动时恢复；下一次启动后的状态取决于库文件是否还在搜索目录中。文件在时声明恢复为 `active`；把文件移走再启动，启动摘要报告 `functions=0 functions_skipped=1`，声明行变为 `unavailable` 并带 `restore_error`；把文件放回再启动，它又回到 `active`：
+
+```sql
+SELECT name, state, restore_error IS NOT NULL AS has_restore_error
+FROM hyleon_functions() ORDER BY name;
+```
+
+```text
+  name   |    state    | has_restore_error
+---------+-------------+-------------------
+ udf_add | unavailable | t
+(1 row)
+```
+
+- `restore_error` 文本里带配置的库目录（随实例变化的绝对路径），报错内容与裸名声明失败时相同。
+- 启动摘要里的 `functions_skipped` 统计恢复失败的声明数；演练时每次重启都要看这个值。
+- 恢复为 `active` 的声明可以直接调用，不需要再执行 `CREATE FUNCTION`；不要在启动步骤和脚本里重复创建，否则会撞上 `42P07`。
+
+### 签名开关实测
+
+`allow_unsigned_extensions` 与配置键 `engine.require_library_signature` 取反。示例实例把 `require_library_signature` 设为 `false`，所以显示 `t`，未签名的 `hyleon_test_udf` 库可以装载；保留签名校验的实例（`require_library_signature = true`）显示 `f`，同一个未签名库在装载时被拒绝。两次测量都用 `psql -X -P pager=off`，第二次加 `\set VERBOSITY sqlstate`：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW allow_unsigned_extensions;
+SHOW allow_community_extensions;
+SHOW allow_parser_override_extension;
+```
+
+```text
+ allow_unsigned_extensions
+---------------------------
+ t
+(1 row)
+
+ allow_community_extensions
+----------------------------
+ f
+(1 row)
+
+ allow_parser_override_extension
+---------------------------------
+ DEFAULT
+(1 row)
+```
+
+| 策略实例 | `allow_unsigned_extensions` | 声明未签名库 |
+| --- | --- | --- |
+| `require_library_signature = false`（示例部署） | `t` | `CREATE FUNCTION` 成功 |
+| `require_library_signature = true`（共享部署） | `f` | `22P02` —— `Invalid Input Error: cannot load the shared library <路径>: IO Error: Extension "<路径>" could not be loaded because its signature is either missing or invalid and unsigned extensions are disabled by configuration (allow_unsigned_extensions)` |
+
+- 在启用签名校验的实例上，拒绝发生在装载阶段：库根本没注册，因此没有符号检查，也不留下声明行；SQLSTATE 是 `22P02`（`Invalid Input Error`），不是权限错误。
+- `allow_community_extensions` 在启动时被固定为 `false`，运行期 `SET ... = 'true'` 被拒绝（`22P02`）；`allow_parser_override_extension` 启动为 `DEFAULT`，运行期可改（`FALLBACK`/`STRICT`），不能借此放宽扩展加载。
+- 不要拿本地验证实例上的 `allow_unsigned_extensions = t` 当部署设置：它来自示例配置里的 `require_library_signature = false`，不能带到共享环境。
+
+### 部署策略开关实测
+
+约束扩展装载与凭据可见性的策略开关都是部署级设置：启动值来自配置文件或部署默认值，只有收紧方向的会话级 `SET` 会被接受，客户端不能自己放宽。示例实例上的启动值实测如下：
+
+```sql
+SELECT name, setting, context
+FROM pg_settings
+WHERE name IN ('allow_community_extensions','allow_parser_override_extension',
+               'allow_extension_repositories','allow_unsigned_extensions',
+               'allow_persistent_secrets','allow_unredacted_secrets')
+ORDER BY name;
+```
+
+```text
+              name               |  setting  | context
+---------------------------------+-----------+---------
+ allow_community_extensions      | false     | default
+ allow_extension_repositories    | undecided | default
+ allow_parser_override_extension | DEFAULT   | default
+ allow_persistent_secrets        | true      | default
+ allow_unredacted_secrets        | false     | default
+ allow_unsigned_extensions       | true      | default
+(6 rows)
+```
+
+| 设置 | 会话 `SET` 结果 | 含义 |
+| --- | --- | --- |
+| `allow_community_extensions` | `SET ... = 'true'` 报 `22P02` | `false` 表示社区扩展保持关闭，运行期不能改为 `true` |
+| `allow_parser_override_extension` | `SET ... = 'fallback'` 返回 `SET` | 可改为 `FALLBACK` 或 `STRICT`（不区分大小写）；其它取值报 `0A000`；改它不能放宽扩展加载 |
+| `allow_extension_repositories` | `SET ... = 'allowed'` 返回 `SET` | 只能从 `undecided` 单向改为 `allowed` 或 `forbidden`；改为 `undecided` 报 `22P02`；`undecided` 时仓库定义返回 `42501` |
+| `allow_unsigned_extensions` | `SET ... = 'false'` 返回 `SET` | 与 `require_library_signature` 取反；运行期只能从 `true` 收紧为 `false`，改回 `true` 报 `22P02` |
+| `allow_persistent_secrets` | `SET ... = 'false'` 报 `22P02` | `true` 允许 secret 持久化到 `secret_directory`，运行期不能改 |
+| `allow_unredacted_secrets` | `SET ... = 'true'` 报 `22P02` | `false` 让 `secret_string` 保持脱敏，运行期不能改为 `true` |
+
+- 这些开关对会话级 `SET` 的结果实测如下表，SQLSTATE 并不相同（值类型拒绝是 `22P02`，枚举值不存在是 `0A000`），所以脚本要按“该设置由部署控制”这一事实分支，而不是押在某个具体代码上。
+- 需要改这些策略时改配置文件并重启，不在会话里临时放宽；收紧方向（`allow_unsigned_extensions` 的 `true` → `false`、`allow_extension_repositories` 的 `undecided` → `allowed`/`forbidden`）是运行期唯一允许的操作，同样不可回退。
+- `allow_extension_repositories = undecided` 与 `allow_community_extensions = false` 是安全默认值：仓库定义返回 `42501`，社区扩展保持不可用，直到部署改配置。
+- 这些值在示例验证部署与共享部署之间不同（例如 `allow_unsigned_extensions`）；变更记录里要写本实例自己的值，不要照抄示例。
+
+## 事务与设置边界实测
+
+显式事务里执行数据库级 DDL 与维护语句返回 `0A000`；从会话层修改部署级设置按设置类别返回 `22P02`、`42704` 等，不能靠 `SET` 绕过配置：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE events_tx_db LOCATION '/tmp/hyleon-example/events_tx_db';
+ROLLBACK;
+-- ERROR: 22P02
+SET allow_community_extensions = true;
+SHOW allow_community_extensions;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+ERROR:  22P02
+ allow_community_extensions
+----------------------------
+ f
+(1 row)
+```
+
+- `CREATE DATABASE` 在显式事务里返回 `0A000`，事务回滚后不留下对象；数据库级 DDL 与维护语句都要在自动提交下执行。表、schema、索引与列 DDL 可以放在事务里，随事务提交或回滚。
+- `SET allow_community_extensions = true` 返回 `22P02`，值仍为 `f`；部署级设置由配置文件决定，会话里的 `SET` 改不了。
+- `SET secret_directory` 返回 `22P02`（secret 目录在启动后不可改）；`SET statement_timeout` 返回 `42704`（无此设置）。客户端试图改部署级设置会被拒绝，排障时不要把这些 `SET` 当可用开关。
+- 报告型只读设置（如 `server_version`、`server_encoding`）的 `SET` 同样被拒绝；设置的作用域见[配置索引](/appendixes/config-index/)。
+
+## 相关
+
+- 认证方式与错误码：[连接与协议](/clients/wire-protocol/)、[错误码](/appendixes/errors/)。
+- 连接串与凭据使用：[连接池](/clients/connection-pooling/)、[错误处理](/clients/error-handling/)。
+- 备份与凭据：[备份与恢复](/administration/backup-and-restore/)。
+- 扩展与函数库：[扩展](/administration/extensions/)、[函数与运算符](/sql-language/functions-and-operators/)。
+- 外部访问与配置锁定开关：[访问控制与配置锁定实测](/sql-language/guides/access-control-and-config-lock/)。
+- 入口配置与凭据变更保留审批与验证记录，便于事后审计。

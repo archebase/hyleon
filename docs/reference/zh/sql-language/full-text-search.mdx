@@ -1,0 +1,811 @@
+---
+title: 全文检索
+description: lance_fts 的语法、参数、查询规则、倒排索引写法与限制，附逐块实测输出。
+sidebar:
+  order: 6
+---
+
+## 本页范围
+
+`lance_fts` 是表函数：对一列文本做全文检索，返回命中的行，并追加一列 `_score`。文本列上建了倒排索引时走索引，没有索引时扫描数据。本页给它的语法、参数、查询规则与索引写法；索引参数取舍与调优见[全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)，相关语句见 [CREATE INDEX](/sql-language/ddl/create-index/)、[SHOW INDEXES](/sql-language/other-statements/show-indexes/) 与[混合检索](/sql-language/hybrid-search/)。
+
+本页示例在 `analytics` 库的 `public` schema 下执行，准备块可以整块重跑。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误块先 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。`MetricsJSON`、`size_bytes`、数据版本与索引路径中的实例目录随实例、数据与执行历史变化，正文只说明字段含义。
+
+## 语法
+
+```text
+lance_fts(<path>, <text_column>, <query>
+          [, k => 10, prefilter => false, filter => '<predicate>'])
+```
+
+| 形式 | 写法 |
+| --- | --- |
+| 位置参数 | 前三个必需，依次为数据集、文本列与查询文本。 |
+| 命名参数 | `name => value` 形式，可任意顺序、按需省略；全部有默认值。 |
+| 表函数调用 | 出现在 `FROM` 子句里，可配 `WHERE` 与 `ORDER BY`。 |
+
+## 参数
+
+位置参数：
+
+| 参数 | 类型 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `<path>` | VARCHAR | 表名或数据集路径。表名按 `search_path` 解析；挂载为 catalog 的表也用表名。 | 表或列不存在返回 `58030`。 |
+| `<text_column>` | VARCHAR | 参与检索的文本列，类型是 `VARCHAR`、`JSON` 等文本类型。 | 列不是文本类型（如整数列）返回 `58030`。 |
+| `<query>` | VARCHAR | 查询文本。 | 位置参数不足返回 `42883`。 |
+
+命名参数：
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `k` | BIGINT | 10 | 返回行数上限，必须大于 0。 |
+| `prefilter` | BOOLEAN | `false` | 为 `true` 时先过滤再检索。 |
+| `filter` | VARCHAR | 无 | 过滤谓词字符串，只在挂载为 catalog 的表上可用。 |
+
+- `k => 0` 返回 `22P02`；`k` 大于命中行数时返回全部命中行。
+- `filter` 用在普通表上返回 `22P02`。
+- `prefilter => false`（默认）先取 `k` 行再按外层 `WHERE` 过滤，返回行数可能少于 `k`；`prefilter => true` 先按外层 `WHERE` 过滤再检索。
+
+## 描述
+
+- 位置参数选择数据集与文本列；命名参数控制返回行数、过滤时机与挂载表过滤。
+- 返回数据集自身的全部列，再加一列 `_score`（FLOAT）。分数越高越相关；结果顺序不保证，要固定顺序写 `ORDER BY _score DESC`，并列时补第二排序键（如 `id`）。
+- 没有索引时按原文精确匹配、区分大小写；建了倒排索引后按分词器归一化匹配，默认不区分大小写。
+- 默认不返回短语、不解析布尔运算符，见[查询规则](#查询规则)。
+
+## 示例表
+
+先建 `analytics` 库、切进去，建文本表并写入三行；下面各节都基于这张表：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id    BIGINT,
+  label VARCHAR,
+  text  VARCHAR
+);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `DROP TABLE` 与 `PURGE TABLE` 让准备块可重跑；不 `PURGE` 就重建同名表返回 `42P07`。
+- 文本列声明成 `VARCHAR`；`JSON` 列也能检索，非文本列（如整数列）检索返回 `58030`。
+
+## 不带索引的检索
+
+没有索引时逐行按原文匹配、区分大小写。查询 `puppy` 命中第 `1`、`3` 行，分数相同：
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  1 | 0.47000363
+  3 | 0.47000363
+(2 rows)
+```
+
+- 第 `1` 行与第 `3` 行都含 `puppy`，匹配词相同、分数相同，用 `id` 作第二排序键固定顺序。
+- 没有索引时，`PUPPY` 这样的不同大小写查询不命中；建索引后按分词归一化匹配。
+- 结果顺序不保证，固定顺序写 `ORDER BY _score DESC, id`。
+
+## 倒排索引
+
+在文本列上建 `INVERTED` 索引。`CREATE INDEX` 返回 `Mode`、`Target`、`MetricsJSON` 三列；`SHOW INDEXES` 的 `details` 显示索引参数。建索引后按分词归一化匹配，`PUPPY` 也能命中，多词按命中词数与词频打分：
+
+```sql
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SHOW INDEXES FROM analytics.public.events;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy dog', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'PUPPY', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | index_type | columns | rows_indexed | size_bytes | details
+-----------------+------------+---------+--------------+------------+---------
+ events_text_idx | INVERTED   | text    |            3 |       3900 | {}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  2 | 0.93311316
+  3 | 0.52354836
+  1 | 0.44713858
+(3 rows)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+- 默认索引参数是 `base_tokenizer = simple`、`language = 'English'`、`stem = false`；`details` 为 `{}` 表示全是默认值。
+- 建索引后按分词归一化匹配：`PUPPY` 与 `puppy` 同样命中；多词查询 `puppy dog` 按命中词数与词频综合打分，三行都命中，第 `2` 行分数最高。
+- `rows_indexed` 与 `size_bytes` 来自当前版本的元数据快照；覆盖与未覆盖片段看 `pg_catalog.hyleon_index`。
+- 索引名在实例内唯一；换索引参数要删掉旧索引再重建。
+
+## 查询规则
+
+- 多个词之间是「或」关系：命中任意一个词即命中，命中词越多分数越高。
+- 查询串不解析布尔运算符：`AND`、`OR`、`NOT` 当作普通词参与匹配，查不到就叫空结果。
+- 引号不表示短语：`'"document one"'` 按两个词匹配，与不带引号的结果相同。
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'document one', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', '"document one"', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'AND', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  1 |  1.3802518
+  2 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  1 |  1.3802518
+  2 | 0.44713858
+(2 rows)
+
+ id | _score
+----+--------
+(0 rows)
+```
+
+- `document one` 与 `"document one"` 结果相同；第 `1` 行同时含 `document` 与 `one`，分数高于只含 `document` 的第 `2` 行。
+- `AND` 不是运算符，按普通词匹配，没有任何行的文本含 `AND`，返回空结果。
+
+## 结果语义与边界
+
+本节把读懂结果、写对查询需要的细节集中列出：返回哪些列、分数怎么比、`k` 与过滤谁先谁后、查询串怎么切词、哪些查询一定为空。示例在 `analytics` 库上执行；每节自带准备块，可以单独整块重跑，也可以接着上一节执行。输出由 `psql -X -P pager=off` 捕获。
+
+### 返回行与分数
+
+`lance_fts` 返回数据集自身的全部列，再追加一列 `_score`（FLOAT）。没有匹配时返回零行，表头仍是这些列。分数只用来在同一个表、同一次查询里排序：跨表比较没有意义，也不保证落在 0 到 1 之间；`k` 是结果行数的上限，不是分数阈值。
+
+本节用一张五行的小表观察分数与词频、词长的关系：第 `5` 行文本最短且 `puppy` 出现两次，第 `4` 行只含一个 `puppy`，第 `2` 行不含 `puppy`。先建表、建索引，再按 `puppy` 检索：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy'),
+  (4, 'four',  'puppy'),
+  (5, 'five',  'puppy puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":5,"size_bytes":3892,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  5 | 0.40594214
+  4 |  0.3703142
+  3 | 0.29879433
+  1 | 0.25042832
+(4 rows)
+```
+
+- 第 `5` 行 `puppy puppy` 词频最高，排在最前；第 `4` 行文本最短，只用一次 `puppy` 就排到第 `3` 行之前。
+- 分数随行文本长度与集合里的文档数变化；本表的绝对值和前面的三行表不同，比较时只在同一份数据内做。
+- 只看一行用 `WHERE id = 5` 过滤（过滤时机见 [k 与过滤的先后](#k-与过滤的先后)）。
+
+### 词项集合：重复与顺序
+
+查询串按标点切成词项集合，同一个词写两遍与写一遍结果相同、分数也相同；`dog puppy` 与 `puppy dog` 等价。准备块重建后面的三行示例表，然后分别用三个查询验证：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy puppy', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'dog puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  2 | 0.93311316
+  3 | 0.52354836
+  1 | 0.44713858
+(3 rows)
+```
+
+- 重复词不额外加分；词频体现在文档侧，同一行里出现两次的词才加两次分。
+- 词序不影响结果；查询词之间没有先后关系，词项集合相同就是同一条查询。
+- `dog puppy` 把 `dog` 与 `puppy` 拆成两个词，三行都命中；`dog` 与 `puppy`、`document` 一起出现时整条查询零命中，见[查询规则](#查询规则)。
+
+### 空查询与纯标点
+
+空字符串、只有空白的查询，以及去掉标点后没有剩下任何词项的查询，都返回零行且不报错。准备块重建三行表并建索引，然后传入三个空查询：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', '', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', '   ', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', '!!!', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id | _score
+----+--------
+(0 rows)
+
+ id | _score
+----+--------
+(0 rows)
+
+ id | _score
+----+--------
+(0 rows)
+```
+
+- 三条查询都返回空结果集，没有 `22P02` 之类的参数错误。
+- 只有标点的查询不是错误；要在界面上提示「没找到」，由调用方按空结果处理。
+
+### 标点、连字符与大小写
+
+查询词与文档词都按同一套切词规则处理，标点把词切开而不是丢掉：`puppy!` 与 `puppy` 等价，`puppy-dog` 与 `puppy_dog` 都拆成 `puppy` 与 `dog` 两个词，命中任一个词的行都会返回。带倒排索引时大小写归一化，`PUPPY` 与 `puppy` 完全等价；匹配按完整词项，`doc` 查不到 `document`。准备块重建三行表并建索引：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy!', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy-dog', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'PUPPY', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'doc', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id |   _score
+----+------------
+  2 | 0.93311316
+  3 | 0.52354836
+  1 | 0.44713858
+(3 rows)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id | _score
+----+--------
+(0 rows)
+```
+
+- `puppy!` 的 `!` 不参与匹配，分数与 `puppy` 相同。
+- 连字符切开的两个词各自参与匹配，`puppy-dog` 三行都命中，与 `puppy dog` 相同。
+- 不做前缀或模糊匹配；要匹配变形，打开词干提取（见[索引参数](#索引参数)）。
+- 大小写不敏感来自分词归一化，只在带倒排索引时生效；不带索引时 `PUPPY` 返回零行。
+
+### k 与过滤的先后
+
+`prefilter => false`（默认）先取分数最高的 `k` 行，再由外层 `WHERE` 过滤，所以返回行数可能少于 `k`；`prefilter => true` 先按外层条件过滤再检索，过滤后的行都可能进入前 `k`。条件只命中分数较低的行时，两种写法的区别最明显。准备块重建三行表并建索引：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 1)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 1)
+WHERE id = 1
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 1, prefilter => true)
+WHERE id = 1
+ORDER BY _score DESC, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+(1 row)
+
+ id | _score
+----+--------
+(0 rows)
+
+ id |   _score
+----+------------
+  1 | 0.44713858
+(1 row)
+```
+
+- 第一条取全表分数最高的 1 行，是第 `3` 行；第二条先取第 `3` 行再按 `id = 1` 过滤，结果为空；第三条先过滤到第 `1` 行再取 1 行，返回第 `1` 行。
+- 分数不因过滤而重算：第三条返回的 `0.44713858` 与不写 `k` 时第 `1` 行的分数相同。
+- 过滤条件用外层 `WHERE` 写；普通表没有 `filter` 参数，用 `filter => '...'` 返回 `22P02`（见[错误分支](#错误分支)）。
+
+### 不带索引时的分数
+
+同一组查询在没有索引的表上也能执行，命中规则是逐行、区分大小写的原文匹配；分数与带索引时不同，但多词查询仍按命中词数累加。准备块建表但不建索引，直接检索：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'document one', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'PUPPY', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  1 | 1.4508328
+  2 | 0.47000363
+(2 rows)
+
+ id |   _score
+----+------------
+  1 | 0.47000363
+  3 | 0.47000363
+(2 rows)
+
+ id | _score
+----+--------
+(0 rows)
+```
+
+- 同一查询带索引时的输出见[倒排索引](#倒排索引)与[查询规则](#查询规则)，命中行相同，只有分数不同。
+- 不带索引时区分大小写，`PUPPY` 返回零行（见[不带索引的检索](#不带索引的检索)）。
+
+### 截断与确定性
+
+结果顺序不保证，`ORDER BY _score DESC, id` 才算确定输出；`LIMIT N` 与 `k => N` 在语义上也不是一回事：前者在已经取出的结果集上截断，取到哪些行仍取决于未排序的顺序。要做确定的前 `k` 行。准备块重建三行表并建索引：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, text VARCHAR);
+INSERT INTO public.events VALUES
+  (1, 'one',   'document one puppy'),
+  (2, 'two',   'document two dog'),
+  (3, 'three', 'other text puppy');
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text);
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id
+LIMIT 2;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                               MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+- 先排序再 `LIMIT` 才得到确定的前几行；直接写 `LIMIT 1` 而不排序，拿到的不一定是分数最高的行。
+- `k` 在检索阶段生效，`LIMIT` 在结果集上生效；要减少检索工作量用 `k`，要裁剪已排序结果用 `LIMIT`。
+
+## 索引参数
+
+`WITH` 里可写 `base_tokenizer`、`language` 与 `stem`；其余键或取值非法返回 `58030`。打开词干提取后，`puppies` 能命中 `puppy`：
+
+```sql
+\set VERBOSITY sqlstate
+DROP INDEX events_text_idx;
+CREATE INDEX events_text_idx ON analytics.public.events USING INVERTED (text) WITH (stem = true);
+SHOW INDEXES FROM analytics.public.events;
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'text', 'puppies', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":5,"dataset_version_after":6,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3899,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   index_name    | index_type | columns | rows_indexed | size_bytes |    details
+-----------------+------------+---------+--------------+------------+---------------
+ events_text_idx | INVERTED   | text    |            3 |       3899 | {"stem":true}
+(1 row)
+
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+- `details` 回显被接受的 `WITH` 选项；`{"stem":true}` 表示开启了词干提取。
+- `base_tokenizer`、`language` 写错取值或写未知键都返回 `58030`（见[错误分支](#错误分支)）。
+
+## 挂载表与 filter
+
+把数据集写出后挂载成 catalog，`lance_fts` 也用表名检索；挂载表（namespace-backed）上可用 `filter` 传过滤条件：
+
+```sql
+\set VERBOSITY sqlstate
+DROP INDEX events_text_idx;
+COPY (SELECT * FROM analytics.public.events) TO '/tmp/hyleon-example/fts-ns/events.lance' (FORMAT lance, mode 'overwrite');
+DETACH IF EXISTS analytics_ns;
+ATTACH '/tmp/hyleon-example/fts-ns' AS analytics_ns (TYPE LANCE);
+SELECT id, _score
+FROM lance_fts('analytics_ns.public.events', 'text', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+SELECT id, _score
+FROM lance_fts('analytics_ns.public.events', 'text', 'puppy', k => 10, filter => 'id = 1')
+ORDER BY _score DESC, id;
+DETACH IF EXISTS analytics_ns;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+ Count
+-------
+     3
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ id |   _score
+----+------------
+  1 | 0.47000363
+  3 | 0.47000363
+(2 rows)
+
+ id |   _score
+----+------------
+  1 | 0.47000363
+(1 row)
+
+ Success
+---------
+(0 rows)
+```
+
+- 挂载表上没有倒排索引时按原文精确匹配，分数与不带索引的普通表相同。
+- `filter` 是谓词字符串，只接受挂载表；普通表上用 `filter` 返回 `22P02`。
+- `DETACH` 可重复执行；示例结束显式清理，避免留下挂载的 catalog。
+
+## 计划
+
+用 `EXPLAIN (FORMAT JSON)` 读 `physical_plan` 的 `extra_info`：检索模式、`k`、是否 prefilter、命中哪个倒排索引与文本列都在这里；没有索引时索引字段显示 `(flat scan)`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_text_idx ON public.events USING INVERTED (text);
+EXPLAIN (FORMAT JSON) SELECT id FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 10);
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_text_idx","created":true,"dataset_version_before":7,"dataset_version_after":8,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  explain_key  |                             explain_value
+---------------+------------------------------------------------------------------------
+ physical_plan | [                                                                     +
+               |     {                                                                 +
+               |         "name": "LANCE_FTS",                                          +
+               |         "children": [],                                               +
+               |         "extra_info": {                                               +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |             "Lance Search Backend": "dataset_scan",                   +
+               |             "Lance Search Mode": "fts",                               +
+               |             "Lance K": "10",                                          +
+               |             "Lance Prefilter": "false",                               +
+               |             "Lance Dataset Cache Hit": "false",                       +
+               |             "Lance FTS Index": "events_text_idx",                     +
+               |             "Lance Text Column": "text",                              +
+               |             "Lance Query": "puppy",                                   +
+               |             "Projections": "id",                                      +
+               |             "Estimated Cardinality": "1"                              +
+               |         }                                                             +
+               |     }                                                                 +
+               | ]
+(1 row)
+```
+
+- 计划里的路径与数据集缓存命中随实例与执行历史变化。
+- 没有倒排索引时，绑定计划里的索引字段是 `"(flat scan)"`，检索按扫描完成、结果仍然正确。
+- 表上有哪些索引，用 `SHOW INDEXES FROM <表名>` 查，或读 `pg_index`、`pg_indexes`。
+
+## 错误分支
+
+下面每条错误都来自本实例实测，`-- ERROR:` 后是 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM lance_fts('analytics.public.events', 'text', 'puppy', k => 0);
+-- ERROR: 22P02
+SELECT * FROM lance_fts('analytics.public.events', 'text', 'puppy', filter => 'id = 1');
+-- ERROR: 58030
+CREATE INDEX bad_tok_idx ON analytics.public.events USING INVERTED (text) WITH (base_tokenizer = 'nope');
+-- ERROR: 58030
+CREATE INDEX bad_lang_idx ON analytics.public.events USING INVERTED (text) WITH (language = 'Klingon');
+-- ERROR: 42883
+SELECT * FROM lance_fts('analytics.public.events', 'text');
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  58030
+ERROR:  58030
+ERROR:  42883
+```
+
+检索整数列返回 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_num;
+PURGE TABLE IF EXISTS public.events_num;
+CREATE TABLE public.events_num (id BIGINT, n INTEGER, text VARCHAR);
+INSERT INTO public.events_num VALUES (1, 42, 'puppy');
+-- ERROR: 58030
+SELECT id FROM lance_fts('analytics.public.events_num', 'n', 'puppy');
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ERROR:  58030
+```
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `22P02` | `k` 为 0 或负数；普通表上用 `filter`。 | 传正的 `k`；把 `filter` 换成外层 `WHERE`，或改用挂载表。 |
+| `58030` | 检索的列不是文本类型；表或列不存在；`WITH` 里的 `base_tokenizer`、`language` 等取值非法或未知键。 | 换文本列；核对表名与 `search_path`；核对 `base_tokenizer`、`language`、`stem` 的合法取值。 |
+| `42883` | 位置参数不足，函数签名不匹配。 | 补齐三个位置参数。 |
+
+- 错误消息是英文，SQLSTATE 是稳定的分类依据；本页只固定 SQLSTATE 与触发条件。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 结果分数与未建索引时不同 | 建索引后按分词归一化匹配 | 按当前输出核对；固定顺序用 `ORDER BY _score DESC, id` |
+| 查询不命中不同大小写 | 未建索引时区分大小写、按原文精确匹配 | 建倒排索引，或按原文大小写查询 |
+| 行序不固定 | 表函数不保证返回顺序 | 写 `ORDER BY _score DESC, id` |
+| `_score` 相同 | 文档词频与长度相近 | 用 `id` 等稳定键补第二排序 |
+| 返回行数少于 `k` | 外层 `WHERE` 先检索后过滤 | 调大 `k` 或用 `prefilter => true` |
+| 索引参数写错 | 未知键或非法取值 | 返回 `58030`；核对 `base_tokenizer`、`language`、`stem` |
+| 新写入的行未覆盖 | 索引不自动覆盖新 fragment | 重建索引或做索引维护 |
+| 空查询、纯标点查询返回零行而不是报错 | 空词项集合按空结果处理 | 由调用方按空结果提示，见[空查询与纯标点](#空查询与纯标点) |
+| `k => 0` 或负的 `k` | 参数校验 | 返回 `22P02`；传大于 0 的 `k` |
+
+## 相关
+
+- [全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)
+- [检索是怎么工作的](/sql-language/how-retrieval-works/)
+- [向量检索](/sql-language/vector-search/)
+- [混合检索](/sql-language/hybrid-search/)
+- [CREATE INDEX](/sql-language/ddl/create-index/)
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [ATTACH](/sql-language/other-statements/attach/)

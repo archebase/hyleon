@@ -1,0 +1,1051 @@
+---
+title: Read-only mode, read-only sessions and read-only boundaries guide
+description: "Measured boundaries of read-only transactions (BEGIN READ ONLY), read-only sessions (default_transaction_read_only), read-only catalogs and read-only services: which statements are refused, which still run, error codes, transaction state, transaction rollback of the session default, COPY and export, prepared statements, checklists and error branches."
+sidebar:
+  order: 47
+---
+
+## Scope
+
+Read-only is not one switch but four independent boundaries: a read-only transaction (`BEGIN READ ONLY` / `START TRANSACTION READ ONLY`), a read-only session (`SET default_transaction_read_only = on` or the startup option `default_transaction_read_only=on`), a read-only catalog (a database declared with `ownership = "read-only"` in the deployment configuration) and a read-only service (an instance that mounts only read-only catalogs). Hitting any of the four makes a write return `25006`, but the moment of refusal, the effect on the transaction and the statements that pass differ. The read-only session's session default `default_transaction_read_only` also rolls back a `SET`/`RESET` made inside an explicit transaction with `ROLLBACK`, which has its own measured section. This page lays those differences out with measured output.
+
+- Transaction-control statements themselves (`BEGIN`, `COMMIT`, `ROLLBACK` aliases and options) are in [Transactions and write semantics](/en/sql-language/guides/transactions/).
+- Deployment declarations, registration and check queries for read-only catalogs are in [Storage and lifecycle](/en/administration/storage-and-lifecycle/) and [Security](/en/administration/security/).
+- Read-only and writable pools for connection pools are in [Connection pooling](/en/clients/connection-pooling/).
+- The full error-code table is in [Error codes](/en/appendixes/errors/); capabilities are in [Capability matrix](/en/appendixes/capability-matrix/).
+
+Examples run in the `analytics` database, in the `public` schema, rebuilding one `public.events` table so the whole page can be re-run. Output is captured with `psql -X -P pager=off` and trailing spaces are stripped; error blocks start with `\set VERBOSITY sqlstate` so only `ERROR:  <SQLSTATE>` remains. The example instance mounts a read-only `hyleon_ro` catalog; in another deployment check the read-only catalog names and count in `pg_catalog.pg_database`.
+
+First prepare the example database, table and three rows; later sections continue from this baseline:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+```
+
+## 1. The four read-only boundaries
+
+| Boundary | How to enter it | Scope | Typical use |
+| --- | --- | --- | --- |
+| Read-only transaction | `BEGIN READ ONLY` or `START TRANSACTION READ ONLY` | the current transaction | guard against accidental writes while reconciling or reporting |
+| Read-only session | `SET default_transaction_read_only = on` or startup option `default_transaction_read_only=on` | the current connection until `RESET` / `DISCARD ALL` / back to `off` | read-only accounts, reporting connections, read-only replica entry |
+| Read-only catalog | `ownership = "read-only"` in a deployment `[[catalog]]` entry | every connection to that database | read-only sharing, migration checks |
+| Read-only service | an instance that mounts only read-only catalogs | the whole instance | read-only replica, disaster-recovery read entry |
+
+- Refusal code is `25006` (`read_only_sql_transaction`) for all four boundaries; `25006` is a permission boundary, not a transient error — do not retry it.
+- A read-only session is a session default: every statement in the session is checked for read-only. A read-only transaction covers only the current transaction. Inside a read-only transaction `SET default_transaction_read_only = off` is accepted, but the transaction's read-only state does not change (section 4).
+- The read-only catalog boundary is independent of session and transaction: even with a writable session and a writable transaction, a write to a read-only catalog returns `25006`.
+- A read-only service is equivalent to every database being a read-only catalog: reads, query plans and `COPY ... TO STDOUT` work; writes, DDL and maintenance all return `25006`. It is not a read-only session, so `COPY ... TO '<path>'` writing a server file still runs on such an instance.
+
+## 2. Identify the current read-only state
+
+Before starting a transaction check three things: the ownership and state of the current database, the session default, and whether the instance has read-only mounts.
+
+```sql
+\set VERBOSITY sqlstate
+SELECT datname, ownership, state
+FROM pg_catalog.pg_database
+ORDER BY datname;
+SHOW default_transaction_read_only;
+```
+
+```text
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+- A database with `ownership = read-only` is a read-only catalog; `managed` is writable. Objects with `state = dropped` are invisible by name and return to `live` after `RESTORE`.
+- `SHOW default_transaction_read_only` reads the session default, `off` by default; do not assume the session is writable before switching it to `on`.
+- `BEGIN READ ONLY` does not change the displayed `default_transaction_read_only` value: it returns `off`. Whether the transaction is read-only is judged by whether writes are refused with `25006` (measured in section 4).
+- The runtime setting names `transaction_read_only` and `transaction_isolation` do not exist in this version; reading or writing them returns `42704`.
+
+## 3. Read-only transactions
+
+### 3.1 A write in a read-only transaction: refused and the transaction fails
+
+After `BEGIN READ ONLY`, a write returns `25006` and marks the transaction failed like any other statement failure; later statements in the same transaction return `25P02` until `ROLLBACK`. The row count is unchanged after rollback:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (4, 'delta');
+-- ERROR: 25P02
+SELECT count(*) AS n FROM public.events;
+ROLLBACK;
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25006
+ERROR:  25P02
+ROLLBACK
+ n
+---
+ 3
+(1 row)
+```
+
+### 3.2 Reads and a normal commit in a read-only transaction
+
+Queries return normally in a read-only transaction, and `SELECT` followed by `COMMIT` ends it cleanly:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+SELECT id, label FROM public.events ORDER BY id;
+COMMIT;
+```
+
+```text
+SET
+BEGIN
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+
+COMMIT
+```
+
+- Read-only transactions suit reconciliation, report generation and pre-export checks: the first write is refused while queries and `COMMIT` work.
+- Reads in a read-only transaction see data committed when the transaction started; visibility and version progression match ordinary transactions, as described in [Transactions and write semantics](/en/sql-language/guides/transactions/).
+- After a refused write in a read-only transaction do not retry inside the same transaction; have the driver `ROLLBACK` first, then decide whether to rewrite the statement or switch sessions.
+
+## 4. Read-only sessions
+
+### 4.1 Switching on and off
+
+`SET SESSION default_transaction_read_only TO on` turns the connection read-only: writes under autocommit return `25006` too, transactions started afterwards inherit `on`; `RESET default_transaction_read_only` or `SET ... TO off` makes the session writable again and writes resume:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_transaction_read_only TO on;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (4, 'delta');
+-- ERROR: 25006
+DROP TABLE public.events;
+SELECT count(*) AS n FROM public.events;
+RESET default_transaction_read_only;
+INSERT INTO public.events VALUES (4, 'delta');
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+SET
+ERROR:  25006
+ERROR:  25006
+ n
+---
+ 3
+(1 row)
+
+RESET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ n
+---
+ 4
+(1 row)
+```
+
+- A `25006` under autocommit neither starts a transaction nor leaves the session failed; the next statement runs normally.
+- `SET default_transaction_read_only = on`, `SET SESSION default_transaction_read_only TO on` and `SET default_transaction_read_only TO true` are equivalent; `on`, `true`, `1` and `yes` are accepted and `SHOW` always displays `on` or `off`.
+- The connection startup option `default_transaction_read_only=on` takes effect when the session is established: the very first write returns `25006` without any SQL, and `SHOW default_transaction_read_only` returns `on`.
+- `RESET ALL` resets `default_transaction_read_only` to `off`; `DISCARD ALL` clears the read-only default as well, so a connection pool should reset before returning a connection.
+
+### 4.2 Transactions in a read-only session
+
+A transaction started in a read-only session inherits read-only: after a bare `BEGIN` without `READ ONLY`, a write returns `25006` and fails the transaction; the row count is unchanged after rollback:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_transaction_read_only TO on;
+BEGIN;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (5, 'epsilon');
+ROLLBACK;
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+SET
+BEGIN
+ERROR:  25006
+ROLLBACK
+ n
+---
+ 4
+(1 row)
+```
+
+Changing the session default back to `off` inside a read-only-session transaction still leaves a write in the current transaction refused with `25006`; `ROLLBACK` restores the session default to the `on` it had before the transaction, so after rolling back you must set it back to `off` under autocommit before writing again:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_transaction_read_only TO on;
+BEGIN;
+SET SESSION default_transaction_read_only TO off;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (5, 'epsilon');
+ROLLBACK;
+SELECT current_setting('default_transaction_read_only') AS ro;
+SET SESSION default_transaction_read_only TO off;
+INSERT INTO public.events VALUES (5, 'epsilon');
+SELECT count(*) AS n FROM public.events;
+RESET default_transaction_read_only;
+```
+
+```text
+SET
+SET
+BEGIN
+SET
+ERROR:  25006
+ROLLBACK
+ ro
+----
+ on
+(1 row)
+
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ n
+---
+ 5
+(1 row)
+
+RESET
+```
+
+- A transaction started in a read-only session inherits read-only at `BEGIN`; `SET default_transaction_read_only TO off` inside the transaction does not change the current transaction's access mode, only the session default after the transaction ends.
+- The session default is itself a session-level setting, so a `SET` inside the transaction rolls back with `ROLLBACK`: after rollback `current_setting('default_transaction_read_only')` returns the `on` it had when the transaction began (section 4.4). To write again, run `SET ... TO off` or `RESET` under autocommit.
+- Conversely, in a writable session a transaction that runs `SET SESSION default_transaction_read_only TO on` stays writable itself; read-only applies from the next transaction. The read-only state is snapshotted at transaction boundaries and the runtime setting `transaction_read_only` does not exist, so it cannot be used to query the current transaction's access mode.
+
+### 4.3 Statements refused in a read-only session
+
+A read-only session refuses every write-class statement with `25006`. The block below runs one of each common category and confirms the data is unchanged (the table has 5 rows at this point); the categories are DML, table and index DDL, schema and sequence:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET default_transaction_read_only = on;
+-- ERROR: 25006
+UPDATE public.events SET label = 'changed' WHERE id = 1;
+-- ERROR: 25006
+DELETE FROM public.events WHERE id = 2;
+-- ERROR: 25006
+TRUNCATE public.events;
+-- ERROR: 25006
+CREATE TABLE public.ro_tmp (id BIGINT);
+-- ERROR: 25006
+CREATE VIEW public.ro_view AS SELECT id, label FROM public.events;
+-- ERROR: 25006
+CREATE INDEX events_idx ON public.events (id);
+-- ERROR: 25006
+CREATE SCHEMA ro_schema;
+-- ERROR: 25006
+CREATE SEQUENCE ro_seq;
+RESET default_transaction_read_only;
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+RESET
+ n
+---
+ 5
+(1 row)
+```
+
+Grouped by category, the table below shows what is refused; each category returns `25006` without creating partial objects or partial data:
+
+| Category | Statements |
+| --- | --- |
+| DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE INTO`, `TRUNCATE` |
+| Table, view and index DDL | `CREATE TABLE`, `CREATE VIEW`, `CREATE INDEX`, `ALTER TABLE`, `DROP TABLE` |
+| Schema and sequence | `CREATE SCHEMA`, `CREATE SEQUENCE`, `DROP SEQUENCE` |
+| Maintenance | `ANALYZE TABLE`, `OPTIMIZE`, `VACUUM` |
+| Lifecycle and catalog-level DDL | `DROP DATABASE`, `PURGE`, `RESTORE` |
+
+Check the maintenance statements one by one too: `ANALYZE TABLE`, `OPTIMIZE TABLE` and `VACUUM TABLE` return `25006` in a read-only session and produce no summary or version:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET default_transaction_read_only = on;
+-- ERROR: 25006
+ANALYZE TABLE public.events;
+-- ERROR: 25006
+OPTIMIZE TABLE public.events;
+-- ERROR: 25006
+VACUUM TABLE public.events;
+RESET default_transaction_read_only;
+```
+
+```text
+SET
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+RESET
+```
+
+- A read-only session refuses write-class statements, but object resolution can run before the read-only check: `INSERT` or `DROP TABLE` on a missing table reports `42P01` first, while a write to an existing table reports `25006`. Read the SQLSTATE first to decide whether to fix the object name or switch sessions.
+- Judge refusal by SQLSTATE: `25006` is the read-only boundary, `42501` is insufficient privilege; do not mix the two.
+- `EXPLAIN` on a query runs in a read-only session; `EXPLAIN INSERT ...` and `EXPLAIN ANALYZE INSERT ...`, which would execute a write, return `25006` as well.
+- The session default reverts when a transaction is rolled back; the next section shows the details.
+
+### 4.4 How the session default access mode rolls back in transactions
+
+`default_transaction_read_only` is a session-level setting and, like other session-level settings, rolls back with an explicit transaction's `ROLLBACK` and is kept after `COMMIT`. It decides the access mode of the next transaction, so the rollback semantics matter to scripts: after a `SET ... TO on` inside a transaction fails or rolls back, the session default returns to the value it had before the transaction instead of leaving the connection permanently read-only.
+
+A writable session sets the session default to read-only inside a transaction and rolls back: `SHOW` reads `on` inside the transaction and returns to the pre-transaction `off` after `ROLLBACK`; writes work again afterwards:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_transaction_read_only = on;
+SHOW default_transaction_read_only;
+ROLLBACK;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+BEGIN
+SET
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+ROLLBACK
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+Changing the same transaction to `COMMIT` keeps the new value: the session default is `on` afterwards, and switching back to writable takes an explicit `RESET` or `SET ... TO off`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_transaction_read_only = on;
+COMMIT;
+SHOW default_transaction_read_only;
+RESET default_transaction_read_only;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+BEGIN
+SET
+COMMIT
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+RESET
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+`SET LOCAL` only applies to the current transaction: a `SET SESSION` in the same transaction sets the session default, which is what the session reads after commit; the `SET LOCAL` value does not leak out:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET SESSION default_transaction_read_only TO on;
+SET LOCAL default_transaction_read_only TO off;
+SHOW default_transaction_read_only;
+COMMIT;
+SHOW default_transaction_read_only;
+RESET default_transaction_read_only;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+BEGIN
+SET
+SET
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+
+COMMIT
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+RESET
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+`RESET` inside a transaction also rolls back: the session default is first set to `on`, the in-transaction `RESET` reads `off`, and after rollback it is `on` again; a `RESET` under autocommit then returns it to `off` for good:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET default_transaction_read_only = on;
+BEGIN;
+RESET default_transaction_read_only;
+SHOW default_transaction_read_only;
+ROLLBACK;
+SHOW default_transaction_read_only;
+RESET default_transaction_read_only;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+SET
+BEGIN
+RESET
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+
+ROLLBACK
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+RESET
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+When a later statement fails and puts the transaction into the failed state, a `SET` made inside the transaction still rolls back with `ROLLBACK`; reading the setting in the failed state returns `25P02`, so roll back first and then read:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_transaction_read_only = on;
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+-- ERROR: 25P02
+SHOW default_transaction_read_only;
+ROLLBACK;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+BEGIN
+SET
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+| Form | `SHOW` inside the transaction | After `COMMIT` | After `ROLLBACK` |
+| --- | --- | --- | --- |
+| `SET SESSION default_transaction_read_only TO on` | `on` | `on` | the pre-transaction value |
+| `SET LOCAL default_transaction_read_only TO off` | `off` | the pre-transaction session value | the pre-transaction session value |
+| `SET ... on`, then the transaction fails and `ROLLBACK` | reading returns `25P02` in the failed state | not applicable | the pre-transaction value |
+| `RESET default_transaction_read_only` inside the transaction | `off` (the default) | `off` | the pre-transaction value |
+
+- Rollback restores the session default the transaction started with, not the default `off`: when the pre-transaction value was `on`, it is still `on` after rollback.
+- A `SET` inside a transaction changes the default access mode of the *next* transaction; whether the current transaction is read-only was fixed at `BEGIN`, and the two do not affect each other (section 4.2).
+- Reset this state before returning a connection to a pool: `RESET default_transaction_read_only`, `RESET ALL` or `DISCARD ALL` all restore it to `off`.
+
+## 5. COPY and whole-database transfer in a read-only session
+
+### 5.1 The read and write directions of COPY
+
+The direction decides whether COPY crosses the read-only boundary: `COPY ... FROM` is the write direction and returns `25006` in both read-only sessions and read-only transactions; `COPY ... TO STDOUT` is the read direction and sends data to the client as usual. The server-file direction `COPY ... TO '<path>'` is a write direction as well: it writes a server file, and in this version read-only sessions and read-only transactions refuse it the same way as `COPY ... FROM` (see section 9):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-ro.csv' (FORMAT csv);
+SET default_transaction_read_only = on;
+-- ERROR: 25006
+COPY public.events FROM '/tmp/hyleon-example/events-ro.csv' (FORMAT csv);
+-- ERROR: 25006
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-ro-2.csv' (FORMAT csv);
+COPY (SELECT id, label FROM public.events ORDER BY id) TO STDOUT (FORMAT csv);
+-- ERROR: 25006
+EXPORT DATABASE '/tmp/hyleon-example/ro-export' (FORMAT csv);
+-- ERROR: 25006
+COPY FROM DATABASE analytics TO hyleon_ro;
+RESET default_transaction_read_only;
+```
+
+```text
+SET
+ Count
+-------
+     5
+(1 row)
+
+SET
+ERROR:  25006
+ERROR:  25006
+1,alpha
+2,beta
+3,gamma
+4,delta
+6,zeta
+ERROR:  25006
+ERROR:  25006
+RESET
+```
+
+- The only direction a read-only session allows is `COPY ... TO STDOUT`: the data goes to the client over the copy protocol and nothing lands on the server.
+- `COPY ... TO '<path>'` returns `25006` in a read-only session; the target file is neither created nor overwritten. The first statement writes one file in a writable session; the second one (`events-ro-2.csv`) is refused in the read-only session and never appears on disk.
+- `EXPORT DATABASE` and `COPY FROM DATABASE` expand into several statements on the server and are refused as a whole with `25006` in a read-only session (and read-only transaction), leaving no partial objects or partial export directory.
+- To move data out of a read-only session, export table by table with `COPY ... TO STDOUT`, or switch to a writable session and run `EXPORT DATABASE`.
+- `COPY ... FROM STDIN` is the write direction too; it returns `25006` and the client receives no copy-in response `G`.
+- A read-only catalog and a read-only session are different boundaries: a catalog managed read-only only refuses statements that write table data, so `COPY ... TO '<path>'` writing a server file is unaffected, and `COPY ... TO STDOUT` is readable as well. A file-direction COPY in a read-only session is stopped by the session access mode, independent of catalog ownership.
+- When the file direction is refused, the filesystem keeps its state: a missing target stays missing, and an existing file of the same name is not truncated. Do not read "no file change" as a successful COPY.
+- Extended queries return `25006` at the `Execute` stage as well: `Parse` and `Bind` complete normally, so do not take a successful bind as a successful export.
+
+### 5.2 File-direction COPY in a read-only transaction
+
+A transaction opened with `BEGIN READ ONLY` refuses `COPY ... TO '<path>'` too. The refusal happens at execution; the first refused statement fails the transaction, later statements in the same transaction return `25P02` until `ROLLBACK`, and after rollback the read and file directions behave as before:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+-- ERROR: 25006
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-ro-tx.csv' (FORMAT csv);
+-- ERROR: 25P02
+SELECT count(*) AS n FROM public.events;
+ROLLBACK;
+COPY (SELECT id, label FROM public.events ORDER BY id) TO STDOUT (FORMAT csv);
+```
+
+```text
+SET
+BEGIN
+ERROR:  25006
+ERROR:  25P02
+ROLLBACK
+1,alpha
+2,beta
+3,gamma
+4,delta
+6,zeta
+```
+
+- A read-only transaction that refuses `COPY ... TO '<path>'` becomes failed; do not retry or keep querying in that transaction — `ROLLBACK` first.
+- After `ROLLBACK`, `COPY ... TO STDOUT` returns data normally; `COPY ... TO STDOUT` is allowed inside a read-only transaction in the first place (see the read-only transaction example in section 4).
+- In an autocommit read-only session (section 5.1) the `25006` of `COPY ... TO '<path>'` does not fail the session: the next statement runs as usual.
+- Writing a server file is not a table-data write, but this version classifies it as the write direction; do not rely on `COPY ... TO '<path>'` to export data across a read-only boundary.
+
+### 5.3 Prepared statements
+
+`PREPARE` of a read-only query executes in a read-only session; `PREPARE` of a write statement succeeds during preparation and returns `25006` when executed. `DEALLOCATE` returns `25006` as well:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET default_transaction_read_only = on;
+PREPARE ro_sel AS SELECT count(*) AS n FROM public.events;
+EXECUTE ro_sel;
+PREPARE ro_ins AS INSERT INTO public.events VALUES ($1, $2);
+-- ERROR: 25006
+EXECUTE ro_ins(9, 'delta');
+-- ERROR: 25006
+DEALLOCATE ro_sel;
+-- ERROR: 25006
+DEALLOCATE ro_ins;
+RESET default_transaction_read_only;
+```
+
+```text
+SET
+SET
+ Success
+---------
+(0 rows)
+
+ n
+---
+ 5
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+RESET
+```
+
+- Preparation does not execute the statement, so `PREPARE` itself succeeds; the read-only refusal happens when the portal executes.
+- `DEALLOCATE` returns `25006` as well; the three error lines in the output block above come from `EXECUTE`, `DEALLOCATE ro_sel` and `DEALLOCATE ro_ins` in that order.
+- Drivers over the extended query protocol likewise receive `25006` at `Execute`; `Parse` and `Bind` succeed, so do not treat a successful `Parse` as a sign that the write will succeed.
+
+## 6. Read-only catalogs and read-only services
+
+### 6.1 Read-only catalogs
+
+A catalog declared with `ownership = "read-only"` in the deployment configuration returns `25006` for write requests, regardless of whether the session is writable. `ownership` and `state` in `pg_catalog.pg_database` are the check points:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.events (id BIGINT);
+SELECT datname, ownership, state FROM pg_catalog.pg_database WHERE datname = 'hyleon_ro';
+```
+
+```text
+SET
+ERROR:  25006
+ datname  | ownership | state
+----------+-----------+-------
+ hyleon_ro | read-only | live
+(1 row)
+```
+
+- Write requests (DDL, DML, maintenance) on a read-only catalog return `25006` once object resolution passes; reads are unaffected. Know your connection target before writing.
+- `CREATE TABLE` on a read-only catalog returns `25006`, not `0A000`; this is the catalog ownership limit, not an explicit-transaction limit, and autocommit returns `25006` too.
+- Writing to a table that does not exist reports `42P01` first during object resolution (for example `INSERT INTO public.no_such_table VALUES (1)` on a read-only catalog); only an existing table reports `25006`. Confirm the database and table exist before reading the error code.
+- A read-only catalog only blocks statements that write table data; `COPY ... TO '<path>'` writing a server file is not a catalog write and still runs in a read-only catalog session, and `COPY ... TO STDOUT` stays readable:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+COPY (SELECT 1 AS id, 'x' AS label) TO '/tmp/hyleon-example/ro-catalog-copy.csv' (FORMAT csv);
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+```
+
+The read direction passes as well:
+
+```sql
+COPY (SELECT 1 AS id, 'x' AS label) TO STDOUT (FORMAT csv);
+```
+
+```text
+1,x
+```
+
+- These two statements succeeding does not mean a read-only catalog can be written: catalog ownership only covers table data and object state, and file writes are bounded by the server directory permissions.
+- Deployment steps and directory/dataset boundaries for read-only sharing and replicas are in [Storage and lifecycle](/en/administration/storage-and-lifecycle/).
+
+### 6.1.1 Read-only is judged by the target catalog
+
+Read-only is a declaration on `pg_database.ownership`, not a session property and not a form of the metadata store. In one instance and one session, `analytics` (`managed`) is writable while `hyleon_ro` (`read-only`) refuses writes; first build the demo database and two rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+```
+
+- The same `pg_database` query shows both `managed` and `read-only` catalogs: writable and read-only are declarations of each catalog, not an instance-level switch.
+- After switching to `hyleon_ro`, writes to the read-only catalog's own objects and table creation return `25006`; a missing object is resolved first and reports `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 25006
+CREATE SCHEMA staging;
+-- ERROR: 42P01
+INSERT INTO public.events VALUES (1, 'alpha');
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  42P01
+```
+
+- In the same session, switching back to `analytics` lets the write through; the read-only declaration gates the target catalog, not the session and not the metadata store:
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (3, 'gamma');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+```
+
+- A session on the read-only catalog can still write to another catalog by qualifying the name; the block below does `USE hyleon_ro;` first and then writes the `analytics` table:
+
+```sql
+USE hyleon_ro;
+INSERT INTO analytics.public.events VALUES (4, 'delta');
+SELECT id, label FROM analytics.public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+  4 | delta
+(4 rows)
+```
+
+- `25006` appears only when the target catalog carries the read-only declaration: the same statement written as `INSERT INTO public.events ...` resolves to `hyleon_ro` itself first (a missing object reports `42P01`, an existing one `25006`).
+- Catalog-level statements (`CREATE DATABASE`, `DROP DATABASE`, `PURGE DATABASE`) also follow the ownership of the target database; from a read-only catalog session, creating, dropping and purging a database owned by the writable deployment all return `ok`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+CREATE DATABASE analytics_ro_demo LOCATION '/tmp/hyleon-example/analytics_ro_demo';
+DROP DATABASE analytics_ro_demo;
+PURGE DATABASE analytics_ro_demo;
+SELECT datname, ownership, state FROM pg_catalog.pg_database WHERE datname = 'analytics_ro_demo';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | ownership | state
+---------+-----------+-------
+(0 rows)
+```
+
+- A read-only catalog refuses writes to its own objects and table-object DDL — not the session and not the metadata store; read `pg_database.ownership` when checking the boundary instead of inferring it from the current catalog name.
+
+### 6.2 Read-only services
+
+When an instance mounts only read-only catalogs, the connection endpoint offers only the read path: queries, `EXPLAIN`, `COPY ... TO STDOUT` and system-view queries work, while any write, DDL or maintenance returns `25006`. Such an instance is not a read-only session — the session default stays writable — and `COPY ... TO '<path>'` writing a server file is not a catalog write, so it still runs on these instances (see section 5.1). Capacity of such instances is sized for reads and backups are owned by the source; see [Architecture overview](/en/internals/architecture/) and [Backup and restore](/en/administration/backup-and-restore/).
+
+## 7. What read-only does not block
+
+A read-only boundary blocks write-class statements. The following still work in a read-only session:
+
+| Operation | Result in a read-only session |
+| --- | --- |
+| `SELECT`, aggregates, `EXPLAIN` | returns normally |
+| `SHOW`, `current_setting(...)`, system-view queries | returns normally |
+| `SET default_transaction_read_only = off`, `RESET default_transaction_read_only`, `RESET ALL`, `DISCARD ALL` | runs; changes the session default |
+| `BEGIN` / `COMMIT` / `ROLLBACK` | runs (after a write is refused with `25006`, an explicit transaction fails) |
+| `COPY ... TO STDOUT` | returns data normally |
+| `COPY ... TO '<path>'` | still returns `25006`; the target file is neither created nor overwritten |
+| `PREPARE` and read-only `EXECUTE` | runs; write statements return `25006` at execution |
+| `USE` to switch catalog | runs normally |
+
+- Switching back to writable is allowed in a read-only session: `RESET default_transaction_read_only` or `SET ... TO off` is not a write statement.
+- `SET` on other session or global settings is not a read-only boundary; read-only blocks data and object changes.
+- `CREATE TEMP TABLE` and `CREATE TEMPORARY VIEW` return `25006` in a read-only session as well; temporary objects are not a bypass.
+- `COMMIT` of a read-only transaction without writes returns `COMMIT` cleanly; a read-only transaction with a refused write needs `ROLLBACK` first.
+- Only one COPY direction passes a read-only session: `COPY ... TO STDOUT`. The file direction `COPY ... TO '<path>'` and copy-in `COPY ... FROM` both return `25006`.
+
+## 8. Read-only and CHECKPOINT
+
+`CHECKPOINT` returns `0A000` in this version regardless of read-only state: the result is the same in a read-only session, a read-only catalog and an ordinary session, and no checkpoint runs:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+CHECKPOINT;
+-- ERROR: 0A000
+SELECT * FROM checkpoint() LIMIT 1;
+```
+
+```text
+ERROR:  0A000
+ERROR:  0A000
+```
+
+- A read-only session does not change the `0A000` refusal of `CHECKPOINT`; do not use read-only to work around it.
+- Committed writes are already durable and need no manual checkpoint; maintain with `OPTIMIZE`, `VACUUM` and `ANALYZE TABLE`, which return `25006` in a read-only session.
+
+### 8.1 CHECKPOINT hidden inside queries and views
+
+`CHECKPOINT` is not only refused as a top-level statement: any statement whose execution path reaches a checkpoint is refused during prepare with `0A000` as well. That covers the function form inside subqueries, CTEs, `JOIN`s, `LIMIT` conditions, `WHERE IN` subqueries, `INSERT ... SELECT`, `COPY (...)` queries, `PREPARE` and `CREATE VIEW` definitions, plus calling a table macro that contains a checkpoint:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+SELECT id FROM public.events, checkpoint();
+-- ERROR: 0A000
+SELECT (SELECT count(*) FROM checkpoint());
+-- ERROR: 0A000
+SELECT * FROM public.events WHERE id IN (SELECT count(*) FROM checkpoint());
+-- ERROR: 0A000
+COPY (SELECT * FROM checkpoint()) TO STDOUT (FORMAT csv);
+-- ERROR: 0A000
+CREATE VIEW public.cp_view AS SELECT * FROM checkpoint();
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ n
+---
+ 5
+(1 row)
+```
+
+- A refused statement does not execute; row counts and objects stay as they were, and a view whose definition hides a checkpoint is not created.
+- `CREATE MACRO` does not scan for checkpoints when the macro is defined; calling a table macro that contains one returns `0A000`.
+- Read-only state does not change these refusals: the same statements return `0A000` in an ordinary session. The read-only boundary and the checkpoint boundary just use different codes: read-only refuses with `25006`, checkpoint with `0A000`.
+- To judge a statement, treat any plan that mentions `checkpoint()`, `force_checkpoint()` or `PRAGMA force_checkpoint` as refused; do not wrap it in a subquery or a view as a workaround.
+
+## 9. Limits and error branches
+
+| Limit | Description |
+| --- | --- |
+| Read-only refusal changes no data | Every write in a read-only session returns `25006`; row counts, objects and data versions stay unchanged |
+| A failed read-only transaction needs rollback | The first `25006` in an explicit read-only transaction fails the transaction; later statements return `25P02` until `ROLLBACK` |
+| The session default can be changed | A read-only session can `SET`/`RESET` back to writable; enforce read-only with a read-only catalog or an endpoint restriction |
+| The session default rolls back with the transaction | `SET`/`RESET default_transaction_read_only` inside a transaction returns to the pre-transaction value on `ROLLBACK` and is kept on `COMMIT` (section 4.4) |
+| Read-only blocks writes only | Reads, plans, system views and `COPY ... TO STDOUT` pass |
+| `COPY ... TO '<path>'` is refused too | Writing a server file is classified as the write direction in this version: read-only sessions and read-only transactions return `25006`, and the file is neither created nor overwritten; export with `COPY ... TO STDOUT` |
+| A read-only catalog cannot be written | A read-only catalog refuses `CREATE`/`DROP`/`ALTER` and maintenance on its own objects (`25006`); `COPY ... TO '<path>'` writing a server file is not a catalog write, so it still runs in a read-only catalog session; catalog-level statements (`CREATE DATABASE`, `DROP DATABASE`, `PURGE DATABASE`) follow the ownership of the target database |
+| CHECKPOINT and nested forms | `CHECKPOINT` and the function form hidden in subqueries, CTEs, views or macros all return `0A000` and run no checkpoint |
+
+| Symptom | Cause | Action |
+| --- | --- | --- |
+| A write returns `25006` | read-only transaction, read-only session or read-only catalog | Check `SHOW default_transaction_read_only` and `pg_catalog.pg_database.ownership` to identify the boundary |
+| Every statement after the first error returns `25P02` | a write was refused with `25006` inside an explicit transaction, which now failed | `ROLLBACK` first, then rewrite the statement or switch sessions |
+| `current_setting('default_transaction_read_only')` still returns `off` in a read-only transaction | it reads the session default, not the transaction access mode | judge the transaction by whether writes return `25006` |
+| `EXPLAIN INSERT ...` returns `25006` in a read-only session | planning a write is checked against the access mode too | plan read queries only; switch back to writable before executing writes |
+| `PREPARE` of a write succeeds, `EXECUTE` returns `25006` | the read-only check happens at execution | treat `25006` as the execution refusal, not a preparation error |
+| Writing to a read-only catalog returns `25006`, or `42P01` first during object resolution | the read-only catalog resolves objects differently from a writable database | confirm connection target and object existence first |
+| `COPY ... FROM` returns `25006` in a read-only session | copy-in is the write direction | switch to a writable session, or export with `COPY ... TO STDOUT` |
+| `COPY ... TO '<path>'` returns `25006` in a read-only session | the file direction is the write direction just like copy-in; read-only sessions and read-only transactions refuse it | send the data to the client with `COPY ... TO STDOUT`, or switch back to a writable session before writing a file |
+| `EXPORT DATABASE` returns `25006` in a read-only session | whole-database export expands into several statements and is refused as a write-class statement | export table by table with `COPY ... TO STDOUT`, or switch back to writable |
+| `COMMIT` reports `25P02` in a read-only session | an earlier write was refused with `25006` and failed the transaction | `ROLLBACK` before ending |
+| `SET default_transaction_read_only TO off` succeeds in a transaction but writes still fail after `ROLLBACK` | the session default rolls back to the pre-transaction `on` | after rollback, run `SET ... TO off` or `RESET` under autocommit (section 4.4) |
+| `COPY ... TO '<path>'` succeeds on a read-only catalog while `CREATE TABLE` returns `25006` | the file write is not a catalog write; the `25006` comes from catalog ownership | do not treat a read-only catalog as a read-only session; restrict file writes with directory permissions and server configuration |
+| `CHECKPOINT` wrapped in a subquery or view still returns `0A000` | prepare scans nested forms and refuses them | do not try to bypass it by nesting; maintain with `OPTIMIZE`, `VACUUM` and `ANALYZE TABLE` |
+| `COPY ... TO '<path>'` returns `25006` in a read-only session but the file is still there | the refusal happens before execution and never deletes an existing file of the same name | treat the target as unwritten; switch to a writable session or use `TO STDOUT` before retrying |
+
+## 10. Troubleshooting path
+
+1. Identify the connection's boundary: `SHOW default_transaction_read_only` reads the session default; `SELECT datname, ownership, state FROM pg_catalog.pg_database` reads catalog ownership; `SELECT current_database()` confirms the current database.
+2. If inside an explicit transaction, check whether it has failed: after a write is refused with `25006`, later statements return `25P02`; `ROLLBACK` before judging again.
+3. If only some statements are refused, compare with the category table in section 4.3 to see whether it is DML, DDL, maintenance or whole-database transfer; `COPY ... FROM`, `COPY ... TO '<path>'` and `EXPORT DATABASE` belong to the write direction.
+4. If the target is a read-only catalog, switch to a writable catalog or instance; a write to a read-only catalog never succeeds on retry.
+5. If an export looks "partially successful", check whether it used `COPY ... TO STDOUT` or `COPY ... TO '<path>'`; in a read-only session the file direction is refused and no file appears — that is a refusal, not a failure.
+
+## 11. Pre-launch checks
+
+| Check | Command | Expectation |
+| --- | --- | --- |
+| Session default | `SHOW default_transaction_read_only` | `on` for read-only accounts, `off` for writable accounts |
+| Database ownership | `SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname` | the read-only endpoint connects only to `read-only` databases |
+| Read-only transaction probe | `BEGIN READ ONLY`, run a write, then `ROLLBACK` | the write returns `25006`; data is unchanged after rollback |
+| Read-only session probe | `SET default_transaction_read_only = on`, then run a write | returns `25006`; writable after `RESET` |
+| Read-only catalog probe | run a `CREATE TABLE` against the target database | returns `25006` and leaves no object |
+| Pool reset | run `RESET ALL` or `DISCARD ALL` before returning a connection | the read-only default does not leak into the next request |
+| Transaction rollback reset | `SET default_transaction_read_only = on` inside a transaction, then `ROLLBACK` and `SHOW` | returns to the pre-transaction value; the session is not left read-only |
+
+- Validate read-only accounts by SQLSTATE, not by matching error text; `25006` is the read-only boundary, the connection stays usable and needs no reconnect.
+- Configure read-only and writable endpoints with separate connection strings; hand write failures on the read-only endpoint back to the caller as business errors instead of retrying automatically.
+- Changing a read-only catalog's `ownership` is a deployment change; check [Configuration reference](/en/administration/configuration/) and restart to apply.
+
+## Related
+
+- [Transactions and write semantics](/en/sql-language/guides/transactions/)
+- [Multi-tenant isolation design guide](/en/sql-language/guides/multi-tenant-isolation/): read-only catalogs and read-only attaches in tenant isolation.
+- [Session settings and statement execution guide](/en/sql-language/guides/session-settings-and-statements/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [Security](/en/administration/security/)
+- [Connection pooling](/en/clients/connection-pooling/)
+- [Error codes](/en/appendixes/errors/)
+- [Capability matrix](/en/appendixes/capability-matrix/)

@@ -1,0 +1,818 @@
+---
+title: Result set construction and CTE complete guide
+description: "Constructing reusable result sets with VALUES, WITH CTEs and FROM subqueries: column names and types, visibility and shadowing, materialisation, composition with set operations and windows, driving INSERT and CTAS, plan shapes and error branches, all measured."
+sidebar:
+  order: 59
+---
+
+## Scope
+
+The [joins, set operations and subqueries complete guide](/en/sql-language/guides/joins-set-operations-and-subqueries/) covers the deduplication and precedence of `UNION`, `INTERSECT` and `EXCEPT`; the [advanced query constructs complete guide](/en/sql-language/guides/advanced-query-constructs/) covers walking a hierarchy with a recursive CTE. This page covers **how to build a result set first and then compose, reference and write from it**: `VALUES` as an inline row set, `WITH` common table expressions (CTEs), subqueries in `FROM`, and how they combine with set operations, windows, `INSERT` and table creation. Each section shows runnable SQL, then output captured with `psql -X -P pager=off` and stripped of trailing spaces; error blocks start with `\set VERBOSITY sqlstate` and keep only the SQLSTATE.
+
+- Deduplication, precedence and type alignment of set operations: [joins, set operations and subqueries complete guide](/en/sql-language/guides/joins-set-operations-and-subqueries/).
+- Walking a hierarchy with a recursive CTE: [advanced query constructs complete guide](/en/sql-language/guides/advanced-query-constructs/).
+- Window ranking and top N rows per group: [aggregates and window functions](/en/sql-language/guides/aggregation-and-window/).
+- Turning a query result into table data: [create and write from query results](/en/tutorial/query-result-tables/).
+- Full clause order for `SELECT`: [SELECT clause forms and relation-first syntax guide](/en/sql-language/guides/select-clause-forms/).
+- Statement syntax and parameters: [SELECT](/en/sql-language/dml/select/), [INSERT](/en/sql-language/dml/insert/).
+- All SQLSTATEs: [Error codes](/en/appendixes/errors/).
+
+Examples run in the `analytics` database under the `public` schema; section 1 drops and recreates the same-named objects so the page reruns end to end. Output is captured with `psql -X -P pager=off`. Node and field names in plan text are internal names that may change between versions; prose only explains what the fields mean.
+
+## 1. Example database and events table
+
+Drop the same-named database and table, recreate `analytics`, and create a `public.events` table with five event rows: `kind` has duplicates, `event_date` is a date and `amount` is a money amount. The whole block reruns safely, and every later query reads this table with `ORDER BY` for a deterministic order:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.audit;
+PURGE TABLE IF EXISTS public.audit;
+DROP TABLE IF EXISTS public.kind_totals;
+PURGE TABLE IF EXISTS public.kind_totals;
+CREATE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  event_date DATE,
+  amount DECIMAL(10,2)
+);
+INSERT INTO public.events VALUES
+  (1, 'login',    DATE '2026-01-01', 12.50),
+  (2, 'logout',   DATE '2026-01-02', 3.25),
+  (3, 'login',    DATE '2026-01-03', 20.00),
+  (4, 'purchase', DATE '2026-01-04', 1240.00),
+  (5, 'login',    DATE '2026-01-05', 8.75);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `DROP DATABASE`, `PURGE DATABASE`, `CREATE DATABASE`, `DROP TABLE` and `PURGE TABLE` return a one-row `ok` result set (`ok`, `----`, `(0 rows)`), not a command tag; `CREATE TABLE` and `INSERT INTO ... VALUES` return the measured `Count` result table followed by the command tag.
+- Each block starts with `USE analytics` to switch to the example database; `\set VERBOSITY sqlstate` only changes error formatting, not execution.
+- The five rows are three `login` events, one `logout` and one `purchase`, used for the set-operation and grouping examples.
+
+List the table to confirm all five rows are present in a fixed order:
+
+```sql
+USE analytics;
+SELECT id, kind, event_date, amount FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ id |   kind   | event_date | amount
+----+----------+------------+---------
+  1 | login    | 2026-01-01 |   12.50
+  2 | logout   | 2026-01-02 |    3.25
+  3 | login    | 2026-01-03 |   20.00
+  4 | purchase | 2026-01-04 | 1240.00
+  5 | login    | 2026-01-05 |    8.75
+(5 rows)
+```
+
+## 2. VALUES as a row set
+
+`VALUES` followed by a list of parenthesised rows is an inline result set on its own. Without a column list, columns are named `col0`, `col1`, ... by position:
+
+```sql
+USE analytics;
+VALUES (1, 'login'), (2, 'logout');
+```
+
+```text
+SET
+ col0 |  col1
+------+--------
+    1 | login
+    2 | logout
+(2 rows)
+```
+
+- The output columns are named `col0` and `col1`, not the `column1` spelling common in standard SQL; reference them as `col0`.
+- `VALUES` can stand alone in a query position, or sit inside `FROM`, a subquery or a CTE.
+
+Inside `FROM`, `AS v(col, ...)` gives both the table alias and the column names, matched in order:
+
+```sql
+USE analytics;
+SELECT * FROM (VALUES (1, 'login'), (2, 'logout')) AS v(id, kind) ORDER BY id;
+```
+
+```text
+SET
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+```
+
+- A `FROM` subquery needs a column list to be referenced by business names; with only a table alias `AS v` the columns stay `col0`, `col1`:
+
+```sql
+USE analytics;
+SELECT * FROM (VALUES (1, 'login'), (2, 'logout')) AS v ORDER BY 1;
+```
+
+```text
+SET
+ col0 |  col1
+------+--------
+    1 | login
+    2 | logout
+(2 rows)
+```
+
+- `ORDER BY 1` sorts by position and gives the same order as sorting by column name.
+- Type inference decides whether the values can take part in arithmetic or comparisons; `DESCRIBE` shows integers inferred as `INTEGER` and text as `VARCHAR`:
+
+```sql
+USE analytics;
+DESCRIBE (SELECT * FROM (VALUES (1, 'login'), (2, 'logout')) AS v(id, kind));
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | INTEGER     | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+(2 rows)
+```
+
+- Integers are inferred as `INTEGER`, not `BIGINT`; cast explicitly (`1::BIGINT`) before comparing with or writing into a `BIGINT` column.
+- Expressions in the `VALUES` list are evaluated per row and the column takes the alias:
+
+```sql
+USE analytics;
+SELECT v.id + 1 AS next_id FROM (VALUES (1), (2)) AS v(id) ORDER BY next_id;
+```
+
+```text
+SET
+ next_id
+---------
+       2
+       3
+(2 rows)
+```
+
+The most common use of `VALUES` is as a small dimension table for a join: no table to create, just write the constant lookup right in the `JOIN`:
+
+```sql
+USE analytics;
+SELECT e.id, e.kind, d.label
+FROM public.events AS e
+JOIN (VALUES ('login', 'signed in'), ('logout', 'signed out'), ('purchase', 'paid')) AS d(kind, label)
+  ON e.kind = d.kind
+ORDER BY e.id;
+```
+
+```text
+SET
+ id |   kind   |   label
+----+----------+------------
+  1 | login    | signed in
+  2 | logout   | signed out
+  3 | login    | signed in
+  4 | purchase | paid
+  5 | login    | signed in
+(5 rows)
+```
+
+- The constant `kind` values join against `events.kind` and every row gets a label; the two sides do not need the same number of columns, only `kind` is joined on.
+- A `VALUES` row set is not stored and leaves no records in the metadata store; write it into a CTE or temporary table when it needs reuse.
+
+## 3. Defining CTEs with WITH
+
+`WITH name AS (query)` defines a named result set that the main query and later CTEs reference by name. The simplest form filters down before picking columns:
+
+```sql
+USE analytics;
+WITH login_events AS (
+  SELECT id, kind, amount FROM public.events WHERE kind = 'login'
+)
+SELECT id, amount FROM login_events ORDER BY id;
+```
+
+```text
+SET
+ id | amount
+----+--------
+  1 |  12.50
+  3 |  20.00
+  5 |   8.75
+(3 rows)
+```
+
+- A CTE is equivalent to a subquery in `FROM`; the difference is that later CTEs and the main query can reference it by name instead of repeating the subquery.
+- One `WITH` may define several CTEs separated by commas:
+
+```sql
+USE analytics;
+WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y)
+SELECT a.x, b.y FROM a CROSS JOIN b;
+```
+
+```text
+SET
+ x | y
+---+---
+ 1 | 2
+(1 row)
+```
+
+- Each CTE name is unique at its level; writing the same CTE name twice returns `42601`, see section 7.
+
+A later CTE may reference an earlier one, chaining in definition order:
+
+```sql
+USE analytics;
+WITH first AS (SELECT id, kind FROM public.events WHERE kind = 'login'),
+     second AS (SELECT id FROM first WHERE id > 1)
+SELECT id FROM second ORDER BY id;
+```
+
+```text
+SET
+ id
+----
+  3
+  5
+(2 rows)
+```
+
+- References are one-way: `second` sees `first`, while referencing a CTE defined later from `first` returns `42P01`, see section 7.
+- Resolution follows written order, not a dependency sort.
+
+One CTE may be referenced several times in the main query, and every reference sees the same definition:
+
+```sql
+USE analytics;
+WITH per_kind AS (
+  SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind
+)
+SELECT kind, total, total * 100.0 / (SELECT sum(total) FROM per_kind) AS share_pct
+FROM per_kind ORDER BY total DESC, kind;
+```
+
+```text
+SET
+   kind   |  total  |     share_pct
+----------+---------+-------------------
+ purchase | 1240.00 | 96.53561697158428
+ login    |   41.25 | 3.211366290385364
+ logout   |    3.25 | 0.253016738030362
+(3 rows)
+```
+
+- Two references: `per_kind` is both the main query's source and the source of the scalar subquery `(SELECT sum(total) FROM per_kind)`.
+- The share column is computed as `total * 100.0 / sum`, producing many decimal places; `DECIMAL` has two fraction digits, the multiplication promotes to floating point and the `psql` default output is recorded as measured.
+
+A CTE takes its column names from its defining query; to rename columns in the outer query, write a column list in `WITH name(col, ...) AS (...)`:
+
+```sql
+USE analytics;
+WITH x(a, b) AS (SELECT id, kind FROM public.events WHERE id = 1)
+SELECT a, b FROM x;
+```
+
+```text
+SET
+ a |   b
+---+-------
+ 1 | login
+(1 row)
+```
+
+- Column list names match the defining query's columns by position and rename them one to one; without a column list the names come from the defining query.
+- The output `a` and `b` are the defined `id` and `kind`.
+
+### Names and shadowing
+
+A CTE name shares the namespace with tables and shadows a same-named table once defined; qualify the table name to reach the shadowed table:
+
+```sql
+USE analytics;
+WITH events AS (SELECT 99 AS id)
+SELECT c.id AS cte_id, e.id AS table_id
+FROM events AS c JOIN public.events AS e ON e.id = 1;
+```
+
+```text
+SET
+ cte_id | table_id
+--------+----------
+     99 |        1
+(1 row)
+```
+
+- The CTE named `events` shadows `public.events` in the same query; the qualified `public.events` still resolves to the table itself, so one query can use both the CTE and the table.
+- Shadowing lasts only for that statement and does not persist afterwards.
+
+### Duplicate columns in a CTE
+
+When the defining query has duplicate output column names, the second one gets a `_1` suffix instead of failing:
+
+```sql
+USE analytics;
+WITH x AS (SELECT 1 AS a, 2 AS a) SELECT * FROM x;
+```
+
+```text
+SET
+ a | a_1
+---+-----
+ 1 |   2
+(1 row)
+```
+
+- A defining query with `a, a` renames the second column to `a_1`; the outer query references `a_1`.
+- Column names of different CTEs do not share a namespace; duplicates are checked per definition.
+
+### Materialisation hint
+
+By default a CTE may be expanded where it is referenced; `MATERIALIZED` asks for the CTE result to be computed first and reused:
+
+```sql
+USE analytics;
+WITH x AS MATERIALIZED (SELECT id FROM public.events WHERE kind = 'login')
+SELECT count(*) FROM x;
+```
+
+```text
+SET
+ count_star()
+--------------
+            3
+(1 row)
+```
+
+- Here `count(*)` returns 3: the CTE materialises the three `login` ids first and then aggregates.
+- `MATERIALIZED` is a syntax hint that may change between versions; do not rely on whether a query is actually materialised, check the result.
+
+### CTEs and windows
+
+`WHERE` cannot reference a window function directly, so compute the window ranking in a CTE first and filter on the ranking in the outer query:
+
+```sql
+USE analytics;
+WITH ranked AS (
+  SELECT id, kind, event_date,
+         row_number() OVER (PARTITION BY kind ORDER BY event_date DESC, id DESC) AS rn
+  FROM public.events
+)
+SELECT id, kind, event_date FROM ranked WHERE rn = 1 ORDER BY kind;
+```
+
+```text
+SET
+ id |   kind   | event_date
+----+----------+------------
+  5 | login    | 2026-01-05
+  2 | logout   | 2026-01-02
+  4 | purchase | 2026-01-04
+(3 rows)
+```
+
+- `row_number() OVER (PARTITION BY kind ORDER BY event_date DESC, id DESC)` ranks rows within each `kind` by date descending, with `id` as a tie-breaker to avoid ties; the outer `WHERE rn = 1` takes the first row per group.
+- Results are ordered by `kind`: `login` takes the `id` 5 on `2026-01-05`, `logout` is `id` 2, `purchase` is `id` 4.
+- The equivalent is `QUALIFY` filtering the window result directly; see the [advanced query constructs complete guide](/en/sql-language/guides/advanced-query-constructs/) for its boundaries.
+
+### CTEs and set operations
+
+Two CTEs each provide one side and are then combined, ordered by the first side's column name:
+
+```sql
+USE analytics;
+WITH a AS (SELECT 1 AS n), b AS (SELECT 2 AS n)
+SELECT n FROM a
+UNION ALL
+SELECT n FROM b
+ORDER BY n;
+```
+
+```text
+SET
+ n
+---
+ 1
+ 2
+(2 rows)
+```
+
+- The deduplication, precedence and `ALL` variants of set operations are covered in the [joins, set operations and subqueries complete guide](/en/sql-language/guides/joins-set-operations-and-subqueries/).
+- For a filtered `UNION ALL` directly on tables, the sort goes after the last branch and applies to the combined result:
+
+```sql
+USE analytics;
+SELECT id, kind FROM public.events WHERE kind = 'login'
+UNION ALL
+SELECT id, kind FROM public.events WHERE kind = 'logout'
+ORDER BY id;
+```
+
+```text
+SET
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+  3 | login
+  5 | login
+(4 rows)
+```
+
+- The three `login` rows and the one `logout` row combine into four rows sorted by `id`; `UNION ALL` keeps duplicates, so all three `login` rows remain.
+
+`UNION ALL BY NAME` combines the two sides by column name instead of position, filling missing columns with NULL:
+
+```sql
+USE analytics;
+SELECT 1 AS a, 2 AS b
+UNION ALL BY NAME
+SELECT 3 AS b, 4 AS c
+ORDER BY a;
+```
+
+```text
+SET
+ a | b | c
+---+---+---
+ 1 | 2 |
+   | 3 | 4
+(2 rows)
+```
+
+- The left side has `a, b` and the right `b, c`: the combined result takes the union of columns `a, b, c`, with `a` only on the left and `c` only on the right, and missing values filled with NULL.
+- Positional `UNION` requires the same column count on both sides and returns `42804` when they differ (see section 7); `BY NAME` does not.
+
+## 4. Recursive CTEs
+
+A `WITH RECURSIVE` CTE has a starting query and a recursive query that references itself; the recursive part repeats until it produces no new rows. A numeric sequence:
+
+```sql
+USE analytics;
+WITH RECURSIVE series(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT n + 1 FROM series WHERE n < 5
+)
+SELECT n FROM series ORDER BY n;
+```
+
+```text
+SET
+ n
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+(5 rows)
+```
+
+- The starting query `SELECT 1` produces the first row; the recursive part `SELECT n + 1 FROM series WHERE n < 5` appends level by level until `WHERE` matches nothing.
+- Recursion requires the `RECURSIVE` keyword; omitting it and referencing itself returns `42804`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT * FROM t;
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- A recursive query must have a termination condition; an outer `LIMIT` only truncates output and does not stop the recursion. A date sequence writes the condition in the recursive part's `WHERE`:
+
+```sql
+USE analytics;
+WITH RECURSIVE days(d) AS (
+  SELECT DATE '2026-01-01'
+  UNION ALL
+  SELECT d + INTERVAL 1 DAY FROM days WHERE d < DATE '2026-01-04'
+)
+SELECT d FROM days ORDER BY d;
+```
+
+```text
+SET
+     d
+------------
+ 2026-01-01
+ 2026-01-02
+ 2026-01-03
+ 2026-01-04
+(4 rows)
+```
+
+- `d < DATE '2026-01-04'` makes the last row `2026-01-04`; adding `INTERVAL 1 DAY` to a date keeps the `DATE` type.
+- The output column type comes from the starting query; hierarchy traversal and cycles are covered in the [advanced query constructs complete guide](/en/sql-language/guides/advanced-query-constructs/).
+
+## 5. Driving writes and table creation with a CTE
+
+`WITH` may precede `INSERT` to compute the rows to write before inserting:
+
+```sql
+USE analytics;
+CREATE TABLE public.audit (kind VARCHAR, total DECIMAL(10,2));
+WITH totals AS (SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind)
+INSERT INTO public.audit
+SELECT kind, total FROM totals WHERE total > 10
+ORDER BY kind;
+SELECT kind, total FROM public.audit ORDER BY kind;
+```
+
+```text
+SET
+CREATE TABLE
+INSERT 0 2
+   kind   |  total
+----------+---------
+ login    |   41.25
+ purchase | 1240.00
+(2 rows)
+```
+
+- `INSERT` and `CREATE TABLE` each return their command tag and a `Count` result table; `WITH totals AS (...)` is visible only inside that `INSERT` statement.
+- The filter `total > 10` sits in the outer query after the CTE and writes two rows: `login` 41.25 and `purchase` 1240.00; `logout` 3.25 is skipped.
+
+`CREATE TABLE ... AS` likewise accepts a leading `WITH`; CTAS creates the table from the query result, then returns a `SELECT n` result set and a `Count` table:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.kind_totals AS
+WITH totals AS (SELECT kind, sum(amount) AS total FROM public.events GROUP BY kind)
+SELECT kind, total FROM totals;
+SELECT kind, total FROM public.kind_totals ORDER BY kind;
+```
+
+```text
+SET
+SELECT 3
+   kind   |  total
+----------+---------
+ login    |   41.25
+ logout   |    3.25
+ purchase | 1240.00
+(3 rows)
+```
+
+- `CREATE OR REPLACE TABLE ... AS` creates the target in one step, returning a `SELECT 3` result set (the selected row count) followed by a `Count` table; record the measured order rather than rewriting it as `CREATE TABLE`.
+- The `public.audit` written by the earlier `INSERT` still exists and is cleaned up in section 8.
+
+## 6. Plan shapes
+
+`EXPLAIN` returns two columns, `explain_key` and `explain_value`, and gives only the physical plan without executing the statement. A set operation is a combining node with one scan per branch:
+
+```sql
+USE analytics;
+EXPLAIN SELECT id FROM public.events WHERE kind = 'login'
+UNION ALL
+SELECT id FROM public.events WHERE kind = 'logout';
+```
+
+```text
+SET
+  explain_key  |                               explain_value
+---------------+----------------------------------------------------------------------------
+ physical_plan | Union_3                                                                   +
+               | ├── LanceTableScan_1, path=events.lance, Filters=(kind = 'login'), rows=1 +
+               | └── LanceTableScan_2, path=events.lance, Filters=(kind = 'logout'), rows=1+
+               |
+(1 row)
+```
+
+- `Union_3` is the combining node; the two children `LanceTableScan_1` and `LanceTableScan_2` each carry their own pushed-down `Filters=`; `rows=1` is the estimated row count.
+- Node and field names in plan text are internal names that may change between versions; read the node hierarchy and where `Filters=` appears, and do not assert string names.
+
+A CTE's plan expands at its references: it filters the `login` group first, then aggregates and filters in the outer query:
+
+```sql
+USE analytics;
+EXPLAIN WITH x AS (SELECT kind, count(*) AS n FROM public.events GROUP BY kind)
+SELECT kind, n FROM x WHERE n > 1;
+```
+
+```text
+SET
+  explain_key  |               explain_value
+---------------+--------------------------------------------
+ physical_plan | Filter_2, rows=0                          +
+               | └── LanceExec_1, path=events.lance, rows=3+
+               |
+(1 row)
+```
+
+- `Filter_2` filters `n > 1` on top, over `LanceExec_1` with a scan carrying `Filters=`; `rows=0` is the estimated row count, which follows statistics.
+- The CTE name does not appear in the plan: the plan shows the expanded operator tree, which shows a CTE is an organisational tool, not an execution unit.
+
+## 7. Error branches
+
+Every `-- ERROR:` comment below is a measured SQLSTATE. `psql` does not stop a script by default and statements after an error still run, so error lines share one `text` block; prerequisites are the same as earlier sections (`analytics.public.events` exists).
+
+Two same-named CTEs at the same level:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH x AS (SELECT 1 AS a), x AS (SELECT 2 AS a) SELECT * FROM x;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+- A duplicate CTE name in one `WITH` fails at parse time with `42601`.
+
+A CTE referencing one defined later (forward reference):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- `a` references `b` inside its definition while `b` comes later; resolution follows written order and returns `42P01` (object not found).
+- The fix is to reorder so the referenced CTE comes first.
+
+Set operation sides with different column counts:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT 1 AS a UNION ALL SELECT 1, 2;
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- Sides with different column counts (one column against two) return `42804`; `BY NAME` is not subject to this, see section 3.
+
+Referencing a CTE that does not exist:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT * FROM missing_cte;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- A misspelled CTE name or a forgotten definition returns `42P01`; different letter case counts as a different name.
+
+A CTE inside the `IN` subquery of an `UPDATE` is rejected:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+UPDATE public.events SET amount = amount + 1 WHERE id IN (WITH c AS (SELECT 2 AS id) SELECT id FROM c);
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+- The current implementation does not support write predicates with subqueries in `UPDATE` and returns `0A000`; stage the rows in a temporary table first or list the keys directly.
+- Related write restrictions are in the [data modification complete guide](/en/sql-language/guides/data-modification/).
+
+Different types on the two sides that can still align are not an error but a coercion to the common type:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT 1 AS a UNION ALL SELECT 'x';
+```
+
+```text
+SET
+ a
+---
+ 1
+ x
+(2 rows)
+```
+
+- Merging `1` with `'x'` aligns to the common type `VARCHAR`, and the integer is coerced to a string for merging and sorting; write numbers on both sides to keep a numeric type.
+- Only types that cannot align raise an error; the type rules for set operations are in the [joins, set operations and subqueries complete guide](/en/sql-language/guides/joins-set-operations-and-subqueries/).
+
+## 8. Cleaning up example objects
+
+Drop the objects created in this section when done; `DROP` leaves a tombstone and a following `PURGE` removes it physically, otherwise recreating the same name returns `42P07`:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.audit;
+PURGE TABLE IF EXISTS public.audit;
+DROP TABLE IF EXISTS public.kind_totals;
+PURGE TABLE IF EXISTS public.kind_totals;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+| Object | Created in | Cleanup |
+| --- | --- | --- |
+| `public.audit` | section 5, `WITH ... INSERT` | `DROP TABLE` then `PURGE TABLE` |
+| `public.kind_totals` | section 5, `CREATE OR REPLACE TABLE ... AS` | same |
+| `analytics` database | section 1 | at the end `USE hyleon`, then `DROP DATABASE` and `PURGE DATABASE` |
+
+## 9. Limits and common questions
+
+- Default `VALUES` column names are `col0`, `col1`, ..., not `column1`; reference default names as `col0`.
+- `VALUES` infers integers as `INTEGER`; cast explicitly before comparing with or writing into a `BIGINT` column.
+- A CTE with the same name as a table shadows the table; qualify the table to reach it, and the shadowing lasts only for the current statement.
+- A CTE may reference only CTEs defined before it; a forward reference returns `42P01`.
+- Duplicate CTE names at one level return `42601`; duplicate CTE column names get a `_1` suffix instead of an error.
+- `MATERIALIZED` is a hint and should not be relied on across versions; check the result.
+- A recursive CTE without `RECURSIVE` returns `42804`; without a termination condition it keeps producing rows until cancelled by the client, and an outer `LIMIT` does not stop it.
+- `WITH` inside the write predicate subquery of an `UPDATE` returns `0A000`.
+- Set-operation sides with different column counts return `42804`; alignable types are coerced to the common type without an error.
+
+| Question | Answer |
+| --- | --- |
+| VALUES or a temporary table | Use `VALUES` for constant lookups and small dimension joins; use a CTE or temporary table when reuse across statements or writes is needed (see [temporary objects and session work data complete guide](/en/sql-language/guides/temporary-objects/)) |
+| CTE or FROM subquery | Use a CTE when referenced several times or when it needs a name; use `FROM (query) AS alias` for a single use in one statement |
+| How to rename CTE columns | Write `WITH name(col, ...) AS (...)` |
+| How to filter a window result inside a CTE | Compute `row_number()` in the CTE and filter on the ranking column outside, or use `QUALIFY` directly |
+| How to merge two results by column name | `UNION ALL BY NAME`, with missing columns filled by NULL |
+| How to generate a number or date series | `WITH RECURSIVE` with a termination condition, or a table function when it can be computed in closed form |
+| Why does recursion never stop | The recursive part's `WHERE` has no termination condition, or the data contains a cycle |
+
+## Related
+
+- [Joins, set operations and subqueries complete guide](/en/sql-language/guides/joins-set-operations-and-subqueries/): deduplication and precedence of `UNION`/`INTERSECT`/`EXCEPT`, subquery forms.
+- [Advanced query constructs complete guide](/en/sql-language/guides/advanced-query-constructs/): hierarchy traversal with a recursive CTE, `WITH ORDINALITY`, `QUALIFY`.
+- [Aggregates and window functions](/en/sql-language/guides/aggregation-and-window/): window frames and ranking functions.
+- [Create and write from query results](/en/tutorial/query-result-tables/): `CREATE TABLE ... AS`, `LIKE`, `INSERT ... SELECT`.
+- [Data modification complete guide](/en/sql-language/guides/data-modification/): measured `INSERT`, `UPDATE`, `DELETE` and limits.
+- [Temporary objects and session work data complete guide](/en/sql-language/guides/temporary-objects/): temporary tables and views.
+- [SELECT clause forms and relation-first syntax guide](/en/sql-language/guides/select-clause-forms/): full `SELECT` clause order and the `TABLE` shorthand.

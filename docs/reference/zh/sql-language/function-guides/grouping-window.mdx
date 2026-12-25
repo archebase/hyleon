@@ -1,0 +1,861 @@
+---
+title: 分组窗口函数
+description: 聚合函数与窗口函数的一览、调用形态、实测输出、空值处理、排名、偏移、累计与分布计算。
+sidebar:
+  order: 8
+---
+
+## 本页范围
+
+本页按任务讲解分组与窗口计算：聚合函数的调用形态与分组语义、聚合的常见写法与边界、窗口函数的排名、偏移、分布与帧语义，以及空值、并列与帧边界问题。聚合与窗口函数的原理与查询写法见[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)；逐函数签名见[聚合函数](/sql-language/functions-and-operators/aggregation/)与[窗口函数](/sql-language/functions-and-operators/window/)。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误输出用 `VERBOSITY=sqlstate` 只保留 SQLSTATE。
+
+## 示例数据
+
+本页在 `analytics.public.events` 上演示聚合与窗口：四行事件，`logout` 的 `score` 为 NULL，用来对照 NULL 的聚合与排序行为。先在 `analytics` 里重建表并写入四行：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES
+  (1, 'login1', 'login', 0.9),
+  (2, 'logout', 'logout', NULL),
+  (3, 'login2', 'login', 0.7),
+  (4, 'signup', 'signup', 0.85);
+
+SELECT id, label, kind, score FROM analytics.public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ id | label  |  kind  | score
+----+--------+--------+-------
+  1 | login1 | login  |   0.9
+  2 | logout | logout |
+  3 | login2 | login  |   0.7
+  4 | signup | signup |  0.85
+(4 rows)
+```
+
+- `id` 唯一，用来固定排序；`kind` 是分组键；`score` 有一行 NULL，用来对照聚合忽略 NULL 与 `FILTER` 计数。
+- 准备块先 `DROP TABLE` 再 `PURGE TABLE`，保证重复执行时不会撞上已删除对象留下的占位；不需要保留数据时才这样做。
+- 输出里的 `ok` 结果集与命令标签都是服务端真实返回，例如 `CREATE DATABASE` 返回 `ok` 结果集，`CREATE TABLE` 返回命令标签，这里按实测照录。
+- 后续示例都在这张表上进行；示例结束时删除临时表 `weekly`。
+
+## 聚合函数形态
+
+- 聚合函数把多行输入汇总成一个值；没有 `GROUP BY` 时整表为一组。
+- `GROUP BY` 按列分组，每组输出一行；SELECT 列表里的非聚合列必须出现在分组键里。
+- `FILTER` 在聚合前过滤输入行，不改变分组行数。
+- 聚合函数默认忽略 NULL；COUNT(*) 计数所有行，COUNT(列) 忽略 NULL。
+- 需要把 NULL 当 0 时用 `COALESCE` 包住聚合结果。
+- 聚合结果需要固定顺序时加 `ORDER BY`。
+
+## 整表汇总
+
+`count(*)` 统计全部行，`sum`、`avg`、`min`、`max` 忽略 `score` 的 NULL：
+
+```sql
+SELECT count(*) AS n, sum(score) AS total, avg(score) AS mean, min(score) AS lo, max(score) AS hi FROM analytics.public.events;
+```
+
+```text
+ n | total |        mean        | lo  | hi
+---+-------+--------------------+-----+-----
+ 4 |  2.45 | 0.8166666666666668 | 0.7 | 0.9
+(1 row)
+```
+
+- `count(*)` 是 4 行，而 `avg(score)` 只用 3 个非 NULL 值计算，结果是 `0.8166666666666668`。
+- `min` 与 `max` 跳过 NULL：`lo` 是 0.7，`hi` 是 0.9。
+- 浮点结果显示位数由类型和计算过程决定，不要手工四舍五入成固定位数；需要固定小数位时用 `round`。
+
+## 行数与非 NULL 值计数
+
+`count(*)` 与 `count(score)` 的差就是该列的 NULL 行数：
+
+```sql
+SELECT count(*) AS rows, count(score) AS scored, count(*) - count(score) AS missing FROM analytics.public.events;
+```
+
+```text
+ rows | scored | missing
+------+--------+---------
+    4 |      3 |       1
+(1 row)
+```
+
+- `rows` 为 4，`scored` 为 3，差为 1，正好是 `logout` 那行的 NULL。
+- 不需要单独扫描就能拿到 NULL 比例；`avg(score) IS NULL` 只说明整组为空，不说明是否有部分 NULL。
+
+## 分组聚合
+
+按 `kind` 分组并计算每组行数与平均分：
+
+```sql
+SELECT kind, count(*) AS n, round(avg(score), 3) AS avg_score FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | n | avg_score
+--------+---+-----------
+ login  | 2 |       0.8
+ logout | 1 |
+ signup | 1 |      0.85
+(3 rows)
+```
+
+- `logout` 只有一个 NULL，`avg(score)` 得到 NULL；需要把 NULL 当 0 时在聚合前包一层 `COALESCE`。
+- 不在分组键里的列必须被聚合包住，否则绑定阶段报 `42804`，见“常见错误”。
+- 分组结果必须写 `ORDER BY` 才能确定输出顺序。
+
+## 条件聚合与 FILTER
+
+`FILTER` 只过滤进入聚合的行，不影响分组本身：
+
+```sql
+SELECT kind, count(*) FILTER (WHERE score >= 0.8) AS high, count(*) FILTER (WHERE score IS NULL) AS missing, count(*) AS n FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | high | missing | n
+--------+------+---------+---
+ login  |    1 |       0 | 2
+ logout |    0 |       1 | 1
+ signup |    1 |       0 | 1
+(3 rows)
+```
+
+- `logout` 分组仍在结果里：`high` 与 `missing` 都是 0，只是在统计满足条件的行。
+- `count(*) FILTER (WHERE score IS NULL)` 是统计 NULL 的另一种写法，与“行数减非 NULL 数”一致。
+- 多个条件指标可以放在同一个分组查询里，避免对同一张表扫描多次。
+
+## NULL 在分组里的处理
+
+同一个分组查询里对比 `sum`、`avg` 与 `avg(COALESCE(...))`：
+
+```sql
+SELECT kind, sum(score) AS total, avg(score) AS mean, avg(COALESCE(score, 0)) AS mean0 FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | total | mean | mean0
+--------+-------+------+-------
+ login  |   1.6 |  0.8 |   0.8
+ logout |       |      |     0
+ signup |  0.85 | 0.85 |  0.85
+(3 rows)
+```
+
+- `logout` 的 `sum` 与 `avg` 都是 NULL，`avg(COALESCE(score, 0))` 才是 0。
+- `COALESCE` 只改变这个聚合的输入，不改变表里的 NULL；要统计原始 NULL 数仍用 `count(*) - count(score)`。
+- 空分组（没有匹配行）与含 NULL 的分组不同：空查询返回一行 0 与 NULL。
+
+## 空结果与 HAVING
+
+没有匹配行时聚合返回一行：`count(*)` 为 0，其余聚合为 NULL：
+
+```sql
+SELECT count(*) AS n, sum(score) AS total, avg(score) AS mean FROM analytics.public.events WHERE kind = 'nope';
+```
+
+```text
+ n | total | mean
+---+-------+------
+ 0 |       |
+(1 row)
+```
+
+- 聚合查询在没有任何输入行时仍返回一行，`count(*)` 是 0；`GROUP BY` 查询在分组为空时返回零行，二者不同。
+- `HAVING` 在分组之后过滤，只留下满足条件的组：
+
+```sql
+SELECT kind, count(*) AS n FROM analytics.public.events GROUP BY kind HAVING count(*) > 1 ORDER BY kind;
+```
+
+```text
+ kind  | n
+-------+---
+ login | 2
+(1 row)
+```
+
+- `HAVING count(*) > 1` 只保留 `login`，因为只有它的行数是 2。
+- `HAVING` 的过滤条件作用于组，`WHERE` 的过滤条件作用于行；两者可以同时出现在一个查询里。
+
+## 有序聚合与 arg 系列
+
+`array_agg`、`string_agg` 按 `ORDER BY` 收集组内值；`arg_max`、`arg_min` 取另一列最大或最小那行的值：
+
+```sql
+SELECT kind, array_agg(label ORDER BY id) AS labels, string_agg(label, ',' ORDER BY id) AS csv FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  |     labels      |      csv
+--------+-----------------+---------------
+ login  | {login1,login2} | login1,login2
+ logout | {logout}        | logout
+ signup | {signup}        | signup
+(3 rows)
+```
+
+- `array_agg` 的 `ORDER BY id` 写在聚合参数里，结果顺序才确定。
+- `string_agg` 的分隔符写在列值与 `ORDER BY` 之间，这里是逗号。
+- `arg_max(label, score)` 返回 `score` 最大那行的 `label`；`logout` 的 `score` 是 NULL，两个 arg 聚合都是 NULL。
+
+```sql
+SELECT kind, arg_max(label, score) AS top_label, arg_min(label, score) AS low_label FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | top_label | low_label
+--------+-----------+-----------
+ login  | login1    | login2
+ logout |           |
+ signup | signup    | signup
+(3 rows)
+```
+
+- `login` 的最高分对应 `login1`，最低分对应 `login2`；`score` 为 NULL 的分组不会参与。
+- `arg_min` 与 `arg_max` 的缺失值处理以函数页为准；需要“包含 NULL”的变体时换用 `arg_max_null` 一类函数。
+
+## 布尔聚合
+
+`bool_and`、`bool_or`、`count_if` 把条件压成一个布尔值或计数：
+
+```sql
+SELECT kind, bool_and(score >= 0.5) AS all_high, bool_or(score > 0.8) AS any_high, count_if(score >= 0.8) AS n_high FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | all_high | any_high | n_high
+--------+----------+----------+--------
+ login  | t        | t        |      1
+ logout |          |          |
+ signup | t        | t        |      1
+(3 rows)
+```
+
+- `logout` 的 `score` 是 NULL，条件 `score >= 0.5` 的结果也是 NULL，所以 `all_high` 与 `any_high` 都是 NULL，不是 `false`。
+- `count_if(score >= 0.8)` 只统计条件为真的行，NULL 不计入。
+- 需要把 NULL 当 `false` 时用 `COALESCE(score >= 0.5, false)`。
+
+## 去重计数
+
+对比精确去重与近似去重：
+
+```sql
+SELECT approx_count_distinct(kind) AS approx_kinds, count(DISTINCT kind) AS kinds FROM analytics.public.events;
+```
+
+```text
+ approx_kinds | kinds
+--------------+-------
+            3 |     3
+(1 row)
+```
+
+- 样本只有 3 个不同的 `kind`，近似计数与精确计数都是 3；数据量大时近似计数可能 `count(DISTINCT ...)` 有误差，但更省内存。
+- `count(DISTINCT kind)` 忽略 NULL；需要把 NULL 算作一个分组时先 `COALESCE(kind, 'unknown')`。
+- 近似聚合的误差范围与适用规模见函数页。
+
+## 分组集与 ROLLUP
+
+`GROUP BY ROLLUP(kind)` 在明细分组之外补一行全表小计：
+
+```sql
+SELECT kind, sum(score) AS total FROM analytics.public.events GROUP BY ROLLUP(kind) ORDER BY kind NULLS LAST;
+```
+
+```text
+  kind  | total
+--------+-------
+ login  |   1.6
+ logout |
+ signup |  0.85
+        |  2.45
+(4 rows)
+```
+
+- 小计行的 `kind` 是 NULL；真实数据里也可能有 `kind` 为 NULL 的组，两者在结果里靠位置与查询语义区分。
+- 小计行的 `total` 是 2.45，与整表 `sum(score)` 一致。
+- `ORDER BY kind NULLS LAST` 把小计行排在最后；需要固定顺序时显式写。
+
+## 分位数与高频值
+
+`approx_quantile` 与 `approx_top_k` 给出近似分位数与高频值：
+
+```sql
+SELECT approx_quantile(score, 0.5) AS median, approx_top_k(kind, 2) AS top FROM analytics.public.events;
+```
+
+```text
+ median |      top
+--------+----------------
+   0.85 | {login,logout}
+(1 row)
+```
+
+- `approx_quantile(score, 0.5)` 是 0.85；近似算法可能返回相邻的实际值，结果不保证是样本中位数本身。
+- `approx_top_k(kind, 2)` 返回出现次数最多的两个取值；并列时顺序不保证，比较前先排序或只断言集合。
+- 需要精确分位数时用 `quantile_cont` / `median` 一类精确函数，按函数页核对代价。
+
+## 众数与首尾值
+
+`mode` 取出现次数最多的值，`first` / `last` 取按序的首尾值：
+
+```sql
+SELECT mode(kind) AS most_common, first(id ORDER BY id) AS first_id, last(id ORDER BY id) AS last_id FROM analytics.public.events;
+```
+
+```text
+ most_common | first_id | last_id
+-------------+----------+---------
+ login       |        1 |       4
+(1 row)
+```
+
+- `mode(kind)` 是 `login`，因为它出现了两次；并列时取哪个值不保证。
+- `first(id ORDER BY id)` 与 `last(id ORDER BY id)` 都带排序参数，顺序才确定。
+- `first` 与 `last` 不忽略 NULL；理解它们的 NULL 行为见函数页。
+
+## 聚合函数一览
+
+聚合函数按用途分为计数与布尔、统计与分位数、arg 系列、有序收集与近似聚合。全量函数与签名见[聚合函数](/sql-language/functions-and-operators/aggregation/)。
+
+| 用途 | 代表函数 | 说明 |
+| --- | --- | --- |
+| 计数与布尔 | `count`、`count_if`、`bool_and`、`bool_or` | 行数、条件计数与分组布尔判断 |
+| 求和与平均 | `sum`、`avg`、`favg`、`fsum` | 数值汇总；浮点与十进制的返回类型不同 |
+| 极值与 arg | `min`、`max`、`arg_max`、`arg_min` | 极值，以及极值所在行的另一列取值 |
+| 统计与分布 | `stddev_samp`、`variance`、`corr`、`covar_pop` | 标准差、方差、相关系数与协方差 |
+| 分位数与排名 | `approx_quantile`、`quantile_cont`、`mode` | 分位数、中位数与众数 |
+| 收集与拼接 | `array_agg`、`string_agg`、`list` | 把组内值收集成列表或字符串 |
+| 近似聚合 | `approx_count_distinct`、`approx_top_k` | 去重计数与高频值的近似 |
+
+- 完整列表与签名见[聚合函数](/sql-language/functions-and-operators/aggregation/)。
+- 近似聚合（近似去重、近似分位数、top-k）在精度与代价之间取舍。
+- `arg_max`、`arg_min` 与带 `_null` 的变体对 NULL 与并列的处理不同，按函数页核对。
+- 有序集合聚合（分位数、中位数、模式等）的参数顺序以函数页为准。
+
+## 窗口函数形态
+
+- 窗口函数用 `OVER` 子句定义窗口；不折叠行，每行保留并得到计算结果。
+- 窗口由 `PARTITION BY` 分区、`ORDER BY` 排序与帧子句组成；省略分区时整表一个窗口。
+- 没有 `ORDER BY` 时窗口内顺序不确定；需要确定结果时在窗口与外层都写 `ORDER BY`。
+- 排名函数对并列的处理不同：rank 跳号、dense_rank 不跳号、row_number 每行唯一。
+- `lag` / `lead` 取偏移行；首行或末行超出窗口时返回替换值或 NULL。
+- `first_value` / `last_value` / `nth_value` 取值受窗口帧影响，默认帧下 last_value 可能不是分区最后一行。
+
+## 排名实测
+
+`rank`、`dense_rank`、`row_number` 对并列 20 的处理不同：
+
+```sql
+SELECT v, rank() OVER (ORDER BY v) AS rk, dense_rank() OVER (ORDER BY v) AS dr, row_number() OVER (ORDER BY v) AS rn FROM (VALUES (10), (20), (20), (30)) AS t(v) ORDER BY v;
+```
+
+```text
+ v  | rk | dr | rn
+----+----+----+----
+ 10 |  1 |  1 |  1
+ 20 |  2 |  2 |  2
+ 20 |  2 |  2 |  3
+ 30 |  4 |  3 |  4
+(4 rows)
+```
+
+- 相同的 20 在 rank 中并列第 2，下一行跳到 4；dense_rank 并列第 2，下一行是 3。
+- row_number 在并列时按行序号区分，结合业务键排序才能稳定。
+- 外层 `ORDER BY v` 固定输出顺序；相同值的行顺序仍由输入决定，必要时加唯一列排序。
+
+## 分布实测
+
+`cume_dist`、`percent_rank`、`ntile` 描述行在窗口里的相对位置：
+
+```sql
+SELECT v, cume_dist() OVER (ORDER BY v) AS cd, percent_rank() OVER (ORDER BY v) AS pr, ntile(2) OVER (ORDER BY v) AS bucket FROM (VALUES (10), (20), (20), (30)) AS t(v) ORDER BY v;
+```
+
+```text
+ v  |  cd  |         pr         | bucket
+----+------+--------------------+--------
+ 10 | 0.25 |                  0 |      1
+ 20 | 0.75 | 0.3333333333333333 |      1
+ 20 | 0.75 | 0.3333333333333333 |      2
+ 30 |    1 |                  1 |      2
+(4 rows)
+```
+
+- `cume_dist` 在并列的 20 上都是 0.75，表示“小于等于当前值的行”占 3/4。
+- `percent_rank` 在并列值上相同，是 `(rank - 1) / (行数 - 1)`；并列值不重复占用排名。
+- `ntile(2)` 把 4 行平均分到 2 个桶，并列值按窗口顺序分到不同桶；分桶前先确定排序。
+- 输出小数位由 psql 显示与数值类型决定，不要手工截断。
+
+## 偏移取值实测
+
+`lag`、`lead` 取前后偏移行；`lag` 的第三个参数是越界时的替换值：
+
+```sql
+SELECT v, lag(v) OVER (ORDER BY v) AS prev, lead(v) OVER (ORDER BY v) AS nxt, lag(v, 2, 0) OVER (ORDER BY v) AS prev2 FROM (VALUES (10), (20), (30)) AS t(v) ORDER BY v;
+```
+
+```text
+ v  | prev | nxt | prev2
+----+------+-----+-------
+ 10 |      |  20 |     0
+ 20 |   10 |  30 |     0
+ 30 |   20 |     |    10
+(3 rows)
+```
+
+- `lag` 与 `lead` 无偏移参数时默认取前一行与后一行，越界返回 NULL。
+- `lag(v, 2, 0)` 取前两行，越界时用 0 代替 NULL；偏移量可以是任意非负整数表达式。
+- 偏移函数也可以带 `PARTITION BY`，在分区内取前后行；分区边界同样是越界。
+
+## 分区与排序
+
+`PARTITION BY` 把窗口切成互不相交的分区，分区内独立排序与编号：
+
+```sql
+SELECT kind, label, row_number() OVER (PARTITION BY kind ORDER BY score DESC NULLS LAST, label) AS rn FROM analytics.public.events ORDER BY kind, rn;
+```
+
+```text
+  kind  | label  | rn
+--------+--------+----
+ login  | login1 |  1
+ login  | login2 |  2
+ logout | logout |  1
+ signup | signup |  1
+(4 rows)
+```
+
+- 每个 `kind` 分区里 `row_number` 从 1 重新编号；`login` 的两行按 `score DESC NULLS LAST` 排成 `login1`、`login2`。
+- `logout` 的 `score` 是 NULL，用 `NULLS LAST` 把它排在分区最后；不写时 NULL 的位置按实现与数据而定。
+- 分区键与排序键不同：`kind` 决定窗口范围，`score` 决定窗口内的顺序；并列时补唯一列（这里是 `label`）。
+
+## 累计与占比
+
+没有显式帧时，带 `ORDER BY` 的窗口默认是 `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`，也就是“累计到当前排序值”：
+
+```sql
+SELECT id, kind, score, sum(score) OVER (ORDER BY id) AS running FROM analytics.public.events ORDER BY id;
+```
+
+```text
+ id |  kind  | score | running
+----+--------+-------+---------
+  1 | login  |   0.9 |     0.9
+  2 | logout |       |     0.9
+  3 | login  |   0.7 |     1.6
+  4 | signup |  0.85 |    2.45
+(4 rows)
+```
+
+- 按 `id` 排序后 `sum(score) OVER (ORDER BY id)` 逐行累加；NULL 行不贡献数值，累计值保持不变。
+- 同一行上 `count(*) OVER (PARTITION BY kind)` 给出分区行数。
+- 需要每行的占比时，用当前值与分区总和的比值：
+
+```sql
+SELECT id, kind, score, count(*) OVER (PARTITION BY kind) AS kind_rows, round(score / sum(score) OVER (PARTITION BY kind), 4) AS share FROM analytics.public.events ORDER BY id;
+```
+
+```text
+ id |  kind  | score | kind_rows | share
+----+--------+-------+-----------+--------
+  1 | login  |   0.9 |         2 | 0.5625
+  2 | logout |       |         1 |
+  3 | login  |   0.7 |         2 | 0.4375
+  4 | signup |  0.85 |         1 |      1
+(4 rows)
+```
+
+- `round(..., 4)` 把比值固定到 4 位小数，避免浮点尾数随版本或计算路径变化。
+- `logout` 的 `score` 是 NULL，占比也是 NULL；比较前先决定 NULL 的分母处理方式。
+- 分区累计与整表累计的差别只在窗口范围：
+
+```sql
+SELECT id, kind, score, sum(score) OVER (PARTITION BY kind ORDER BY id) AS running FROM analytics.public.events ORDER BY kind, id;
+```
+
+```text
+ id |  kind  | score | running
+----+--------+-------+---------
+  1 | login  |   0.9 |     0.9
+  3 | login  |   0.7 |     1.6
+  2 | logout |       |
+  4 | signup |  0.85 |    0.85
+(4 rows)
+```
+
+- `PARTITION BY kind` 让每个分区从自己的第一行开始累计，`login` 的两行累计到 1.6。
+- 整表累计按 `id` 逐行累加，得到 0.9、0.9、1.6、2.45。
+- 两条窗口函数的 `ORDER BY` 不同，结果区别来自分区与排序，不来自函数本身。
+
+## 窗口帧
+
+帧子句决定每行的窗口范围；`ROWS` 按物理行偏移，`RANGE` 按排序值偏移：
+
+```sql
+SELECT v, sum(v) OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rows_sum, sum(v) OVER (ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS range_sum FROM (VALUES (1), (2), (2), (3)) AS t(v) ORDER BY v;
+```
+
+```text
+ v | rows_sum | range_sum
+---+----------+-----------
+ 1 |        1 |         1
+ 2 |        3 |         5
+ 2 |        5 |         5
+ 3 |        8 |         8
+(4 rows)
+```
+
+- 排序值 2 出现两次：`ROWS` 累计到当前物理行，第二行是 5；`RANGE` 把并列值纳入同一帧，两行都是 5。
+- 默认帧就是 `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`；需要逐行累计时显式写 `ROWS`。
+- 帧只在分区内生效，且只影响带帧的窗口函数。
+
+## 偏移函数与帧
+
+带 `ORDER BY` 时 `lag` / `lead` 的默认帧与累计类似，也受排序影响：
+
+```sql
+SELECT id, kind, lag(score) OVER (PARTITION BY kind ORDER BY id) AS prev_score, coalesce(lag(score) OVER (PARTITION BY kind ORDER BY id), 0) AS prev_or_zero, score - lag(score) OVER (PARTITION BY kind ORDER BY id) AS delta FROM analytics.public.events ORDER BY kind, id;
+```
+
+```text
+ id |  kind  | prev_score | prev_or_zero |        delta
+----+--------+------------+--------------+----------------------
+  1 | login  |            |            0 |
+  3 | login  |        0.9 |          0.9 | -0.20000000000000007
+  2 | logout |            |            0 |
+  4 | signup |            |            0 |
+(4 rows)
+```
+
+- `coalesce(lag(...), 0)` 把每分区的第一行补成 0；`delta` 在首行仍是 NULL。
+- `login` 分区两行的 `delta` 是 -0.20000000000000007，浮点减法会带出尾数；不要与精确小数直接比相等。
+- 分区边界上的偏移值是 NULL，不会跨分区取值。
+
+## 首尾值
+
+`first_value` 与 `last_value` 受帧影响：默认帧下 `last_value` 随当前行扩展：
+
+```sql
+SELECT id, kind, first_value(label) OVER (PARTITION BY kind ORDER BY id) AS first_label, last_value(label) OVER (PARTITION BY kind ORDER BY id) AS last_default, last_value(label) OVER (PARTITION BY kind ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_unbounded FROM analytics.public.events ORDER BY kind, id;
+```
+
+```text
+ id |  kind  | first_label | last_default | last_unbounded
+----+--------+-------------+--------------+----------------
+  1 | login  | login1      | login1       | login2
+  3 | login  | login1      | login2       | login2
+  2 | logout | logout      | logout       | logout
+  4 | signup | signup      | signup       | signup
+(4 rows)
+```
+
+- `last_default` 在 `login` 的两行上分别是 `login1`、`login2`：默认帧到当前行为止。
+- 写成 `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` 后，`last_unbounded` 两行都是 `login2`。
+- `nth_value` 同样受帧约束；取整个分区的第 n 行同样要写无界帧。
+
+## 移动窗口
+
+用 `ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING` 计算滑动平均：
+
+```sql
+SELECT id, score, avg(score) OVER () AS avg_all, avg(score) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS avg3 FROM analytics.public.events ORDER BY id;
+```
+
+```text
+ id | score |      avg_all       |        avg3
+----+-------+--------------------+--------------------
+  1 |   0.9 | 0.8166666666666668 |                0.9
+  2 |       | 0.8166666666666668 |                0.8
+  3 |   0.7 | 0.8166666666666668 | 0.7749999999999999
+  4 |  0.85 | 0.8166666666666668 | 0.7749999999999999
+(4 rows)
+```
+
+- `avg_all` 是整列平均，`avg3` 是上一行、当前行、下一行三行的平均；NULL 行不参与分母。
+- 边界行只有一侧邻居，窗口自动截短：第一行的 `avg3` 只看当前与下一行。
+- 滑动窗口的行数固定，结果顺序由外层 `ORDER BY` 固定。
+
+## 分桶
+
+`ntile(n)` 把分区尽量平均地分成 n 个桶：
+
+```sql
+SELECT id, kind, ntile(2) OVER (ORDER BY id) AS bucket FROM analytics.public.events ORDER BY id;
+```
+
+```text
+ id |  kind  | bucket
+----+--------+--------
+  1 | login  |      1
+  2 | logout |      1
+  3 | login  |      2
+  4 | signup |      2
+(4 rows)
+```
+
+- 4 行分成 2 桶，前两行是桶 1，后两行是桶 2；行数不能被桶数整除时前面的桶多一行。
+- 省略 `PARTITION BY` 时整表一个窗口；分桶前先确定排序，否则桶的归属随输入顺序变化。
+
+## NULL 的排序位置
+
+排序键含 NULL 时显式写 `NULLS LAST` 或 `NULLS FIRST`：
+
+```sql
+SELECT label, score, row_number() OVER (ORDER BY score DESC NULLS LAST, label) AS rn FROM analytics.public.events ORDER BY rn;
+```
+
+```text
+ label  | score | rn
+--------+-------+----
+ login1 |   0.9 |  1
+ signup |  0.85 |  2
+ login2 |   0.7 |  3
+ logout |       |  4
+(4 rows)
+```
+
+- `score DESC NULLS LAST` 把 `logout` 的 NULL 排在最后，其余三行按分数从高到低。
+- 排序键并列时用 `label` 兜底，`row_number` 的结果才唯一。
+- 没有 `NULLS` 子句时 NULL 位置由排序方向决定；需要跨版本稳定时显式写。
+
+## 分组与窗口组合
+
+聚合与窗口可以在同一条查询里组合：先 `GROUP BY` 得到每组行数，再对分组结果做窗口累计：
+
+```sql
+SELECT kind, count(*) AS n, sum(count(*)) OVER (ORDER BY kind) AS running FROM analytics.public.events GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | n | running
+--------+---+---------
+ login  | 2 |       2
+ logout | 1 |       3
+ signup | 1 |       4
+(3 rows)
+```
+
+- 窗口函数的输入是 `GROUP BY` 的输出，所以 `count(*)` 是每组的行数，`sum(count(*))` 是按 `kind` 累计的组行数。
+- 窗口函数的 `ORDER BY` 决定累计顺序；`GROUP BY` 的 `ORDER BY` 只决定结果行顺序。
+- 不能在同一个 `SELECT` 里对窗口函数再套聚合；需要两级时用子查询或 CTE。
+
+## 每组取第一行
+
+“每组取分数最高的那一行”用子查询加 `row_number`：
+
+```sql
+SELECT kind, label, score FROM (SELECT kind, label, score, row_number() OVER (PARTITION BY kind ORDER BY score DESC NULLS LAST, label) AS rn FROM analytics.public.events) AS ranked WHERE rn = 1 ORDER BY kind;
+```
+
+```text
+  kind  | label  | score
+--------+--------+-------
+ login  | login1 |   0.9
+ logout | logout |
+ signup | signup |  0.85
+(3 rows)
+```
+
+- 内层按 `kind` 分区、按 `score DESC NULLS LAST` 编号；外层只要 `rn = 1`。
+- `logout` 只有一行 NULL，也被选中；如果要求每组必须有分才保留，在外层加 `WHERE score IS NOT NULL`。
+- 这种写法与 `arg_max` 分组取值的区别：子查询保留整行，`arg_max` 只返回一列的值。
+
+## 累计与占比场景
+
+用一张小表 `weekly` 演示按周累计和各组占比：
+
+```sql
+DROP TABLE IF EXISTS analytics.public.weekly;
+CREATE TABLE analytics.public.weekly (week VARCHAR, kind VARCHAR, n BIGINT);
+INSERT INTO analytics.public.weekly VALUES ('w1', 'login', 2), ('w1', 'logout', 1), ('w2', 'login', 3), ('w2', 'logout', 1), ('w3', 'login', 1);
+```
+
+```text
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `weekly` 有 `week`、`kind`、`n` 三列，5 行；`n` 是每周该 `kind` 的次数。
+- 聚合与窗口都在这张表上执行；块尾在示例结束时删除它。
+
+按 `kind` 分区累计，再按 `week` 做跨组的累计：
+
+```sql
+SELECT week, kind, n, sum(n) OVER (PARTITION BY kind ORDER BY week) AS kind_running, sum(n) OVER (ORDER BY week RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS total_running FROM analytics.public.weekly ORDER BY week, kind;
+```
+
+```text
+ week |  kind  | n | kind_running | total_running
+------+--------+---+--------------+---------------
+ w1   | login  | 2 |            2 |             3
+ w1   | logout | 1 |            1 |             3
+ w2   | login  | 3 |            5 |             7
+ w2   | logout | 1 |            2 |             7
+ w3   | login  | 1 |            6 |             8
+(5 rows)
+```
+
+- `kind_running` 只在同一 `kind` 内累计；`total_running` 按 `week` 的 `RANGE` 帧累计，同周的 `login` 与 `logout` 共享累计值 3 与 7。
+- 同一行的两条窗口函数各自有不同的分区与帧，互不影响。
+- 外层 `ORDER BY week, kind` 固定输出顺序。
+
+计算占比时把整表总数与同组总数各写一条窗口：
+
+```sql
+SELECT week, kind, n, round(n * 100.0 / sum(n) OVER (), 1) AS pct, round(n * 100.0 / sum(n) OVER (PARTITION BY kind), 1) AS kind_pct FROM analytics.public.weekly ORDER BY week, kind;
+```
+
+```text
+ week |  kind  | n | pct  | kind_pct
+------+--------+---+------+----------
+ w1   | login  | 2 |   25 |     33.3
+ w1   | logout | 1 | 12.5 |       50
+ w2   | login  | 3 | 37.5 |       50
+ w2   | logout | 1 | 12.5 |       50
+ w3   | login  | 1 | 12.5 |     16.7
+(5 rows)
+```
+
+- `pct` 是本周这一行占全部 8 次的比例，`kind_pct` 是该 `kind` 内的比例。
+- 整数乘 `100.0` 转成小数再 `round(..., 1)`，避免整数除法截断。
+- 按占比排序时先算占比再 `ORDER BY`，不要依赖窗口输出顺序。
+
+清理临时表：
+
+```sql
+DROP TABLE analytics.public.weekly;
+```
+
+```text
+DROP TABLE
+```
+
+- `DROP TABLE` 返回命令标签 `DROP TABLE`；示例表在块尾删除，重跑时由建表块的 `DROP TABLE IF EXISTS` 兜底。
+
+## 空值与并列
+
+- 聚合忽略 NULL；需要统计 NULL 比例时用 `count(*) - count(列)` 或条件聚合。
+- 窗口函数里的 NULL 参与排序时按函数规则处理；需要统一顺序时显式写 `NULLS FIRST` 或 `NULLS LAST`（若语句支持）。
+- 并列排名与 row_number 混用时，为 row_number 增加唯一排序键。
+- 分组键包含 NULL 时 NULL 自成一组，不并入其他组。
+- `FILTER` 只过滤聚合输入，不删除分组。
+
+## 常见错误
+
+错误示例用 `-- ERROR:` 加 SQLSTATE，输出块只保留 SQLSTATE：
+
+## 非分组列不在聚合里
+
+SELECT 列表包含不在 `GROUP BY` 里的列，绑定阶段报 `42804`：
+
+```sql
+-- ERROR: 42804
+SELECT kind, label, count(*) FROM analytics.public.events GROUP BY kind;
+```
+
+```text
+ERROR:  42804
+```
+
+- 处理方式：把 `label` 加进 `GROUP BY`，或改成 `any_value(label)`、`arg_max(label, score)` 一类聚合。
+- `any_value` 返回分组里任意一个值，结果不保证确定；写进固定断言前先决定用哪个聚合。
+
+## 聚合参数类型不匹配
+
+`sum` 不接受字符串：`sum(label)` 报 `42883`，提示里列出候选重载：
+
+```sql
+-- ERROR: 42883
+SELECT sum(label) FROM analytics.public.events;
+```
+
+```text
+ERROR:  42883
+```
+
+- 处理方式：先转换 `sum(CAST(label AS BIGINT))`，或确认要汇总的到底是哪一列。
+- 报错消息里的候选函数列表是定位重载问题的入口；类型不符时先核对参数类型。
+
+## 函数名不存在
+
+拼错函数名或用了别名库里的名字时，报 `42883`：
+
+```sql
+-- ERROR: 42883
+SELECT nvl(score, 0) FROM analytics.public.events;
+```
+
+```text
+ERROR:  42883
+```
+
+- `nvl` 不是这个函数库里的名字；对应的函数是 `COALESCE` 或 `coalesce`。
+- 报错信息会给出最接近的函数名（这里是 `ntile`），先核对[函数索引](/sql-language/functions-and-operators/function-index/)。
+
+## 窗口函数参数不匹配
+
+`rank` 不接受参数，`rank(1) OVER ()` 报 `42883`：
+
+```sql
+-- ERROR: 42883
+SELECT rank(1) OVER () FROM analytics.public.events;
+```
+
+```text
+ERROR:  42883
+```
+
+- `rank`、`dense_rank`、`row_number` 都无参数；带参数的排名函数是 `ntile(n)`。
+- 窗口函数名与普通函数重名时，按参数个数与类型重载；错误消息里的候选签名是依据。
+
+## 检查清单
+
+- 已确认聚合函数的分组键、过滤条件与 NULL 处理。
+- 聚合函数未遗漏非分组列。
+- 窗口函数已定义分区、排序与所需的帧子句。
+- 外层查询有确定排序。
+- 排名并列与 row_number 的排序键已核对。
+- 结果为随机或依赖输入顺序时未写入固定断言。
+- 函数参数类型与返回类型已确认。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 相关
+
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)
+- [聚合函数](/sql-language/functions-and-operators/aggregation/)
+- [窗口函数](/sql-language/functions-and-operators/window/)
+- [函数使用](/tutorial/using-functions/)
+- [函数指南](/sql-language/function-guides/)

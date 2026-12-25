@@ -1,0 +1,754 @@
+---
+title: COPY ... TO（数据集格式）
+description: 用 COPY TO 把查询结果写成 Hyleon 数据集格式。
+sidebar:
+  order: 60
+---
+
+`COPY ... TO` 把查询结果写成 Hyleon 数据集格式，`FORMAT lance` 指定写出格式。成功时返回一行 `Count`，表示写入的行数。本页只讲 `COPY ... TO ... (FORMAT lance)` 的语法、选项、场景与错误分支；CSV、二进制等通用写法与 `COPY FROM` 见 [COPY](/sql-language/other-statements/copy/)。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；`size_bytes`、`dataset_version_*` 等环境相关数值随实例、数据与执行次数变化，正文只比较数量与字段值。
+
+## 本章范围
+
+- `COPY ( <query> ) TO '<dataset-path>' (FORMAT lance, ...)`：把任意查询结果写成数据集。
+- `COPY <table> TO '<dataset-path>' (FORMAT lance, ...)`：把一张已存在的表写成数据集。
+- 选项：`mode`、`data_storage_version`、`max_rows_per_file`、`max_rows_per_group`、`max_bytes_per_file`、`normalize_vectors`。
+- 写入失败后的清理、追加时的列对齐、向量列归一化，以及错误分支对应的 SQLSTATE。
+
+写出后的数据集可以直接作为查询目标读取，也可以 [ATTACH](/sql-language/other-statements/attach-dataset/) 成 catalog；数据集的文件布局与生命周期见[数据集文件与生命周期](/sql-language/guides/dataset-files-and-lifecycle/)。
+
+## 语法
+
+| 形式 | 说明 |
+| --- | --- |
+| `COPY ( <query> ) TO '<dataset-path>' (FORMAT lance, ...)` | 数据来自查询。 |
+| `COPY <table> TO '<dataset-path>' (FORMAT lance, ...)` | 数据来自一张表。 |
+
+```text
+COPY ( <query> ) TO '<dataset-path>' ( FORMAT lance [, <option> <value>]... );
+COPY <table> TO '<dataset-path>' ( FORMAT lance [, <option> <value>]... );
+```
+
+- 选项写成「名字 + 值」，不写 `=`。例如 `(FORMAT lance, mode 'overwrite')`，不是 `mode = 'overwrite'`；写 `=` 返回 `42601`。
+- `FORMAT` 与选项名大小写不敏感：`FORMAT lance` 与 `FORMAT LANCE` 等价。
+- `mode` 的取值做大小写折叠后再校验，`'OVERWRITE'` 与 `'overwrite'` 等价；不在 `create`、`append`、`overwrite` 之内的取值、带首尾空格的取值都返回 `42804`。
+- 未知选项名返回 `0A000`，同名选项写两次返回 `42601`。
+- 选项按声明顺序逐一校验，先报第一处不合法。
+
+## 参数
+
+| 选项 | 取值 | 默认 | 说明 | 错误条件 |
+| --- | --- | --- | --- | --- |
+| `FORMAT` | 关键字 | 无 | 必须写 `lance`，否则不会走数据集写出。 | 其它格式按各自的写出格式处理。 |
+| `mode` | `VARCHAR` | `create` | `create`、`append`、`overwrite` 三选一，大小写不敏感。 | 其它值、空串或 `NULL` 返回 `42804`。 |
+| `data_storage_version` | `VARCHAR` | 空 | 数据集存储格式版本。`v2_0`、`v2.0`、`2_0` 归一化成 `2.0`，`v2_1`/`v2.1`/`2_1` 归一化成 `2.1`，`v2_2`/`v2.2`/`2_2` 归一化成 `2.2`，其余值转小写。 | 显式给空串返回 `42804`；不支持的版本号在写出阶段返回 `58030`。 |
+| `max_rows_per_file` | `UBIGINT` | 1048576 | 单文件最大行数，`0` 在写出阶段返回 `58030`。 | 非整数文本返回 `22P02`；负号返回 `42601`。 |
+| `max_rows_per_group` | `UBIGINT` | 1024 | 单 row group 最大行数，`0` 可接受。 | 非整数文本返回 `22P02`。 |
+| `max_bytes_per_file` | `UBIGINT` | 512 MiB | 单文件最大字节数，`0` 可接受。 | 非整数文本返回 `22P02`。 |
+| `normalize_vectors` | `BOOLEAN` | `true` | 把 float 列表按首批数据推断成定长数组；`false` 保留变长列表。 | 非布尔值返回 `22P02`。 |
+
+`max_rows_per_file`、`max_rows_per_group`、`max_bytes_per_file` 写成整数字面量或整数文本都可以，例如 `max_rows_per_file 10` 与 `max_rows_per_file '10'` 等价；写非数字文本按 `UBIGINT` 转换返回 `22P02`，写负数在语法阶段返回 `42601`。
+
+## 描述
+
+- `FORMAT lance` 走数据集写出路径；语句其余部分是标准 `COPY` 语义，排队、事务与错误处理按 `COPY` 的行为走。
+- `mode` 决定数据集状态：`create` 要求目标不存在，`append` 追加到已有数据集且不改写 schema，`overwrite` 覆盖已有数据集。
+- `create` 写进已存在的数据集返回 `58030`，原数据集保持不变；`append` 的列或类型与现有 schema 不一致时同样返回 `58030`，原数据集保持不动。`append` 按列名对齐：列顺序可以不同，只给出部分列时缺的列按 `NULL` 补上；多出列或列类型不同算不一致，返回 `58030`。
+- `overwrite` 可以改变 schema：新的查询列集与类型会成为数据集的新 schema，旧版本文件在写出完成后回收。
+- 写入失败时，本次 `create` 产生的数据集目录会被收回，读取该路径返回 `58030`；写进已有数据集的失败语句不会改动原数据集。
+- `normalize_vectors` 默认 `true`：把 `FLOAT[]`、`DOUBLE[]` 这类 float 列表列按首批数据里第一个非空值的长度推断成 `FLOAT[N]`、`DOUBLE[N]` 定长数组。前四条批次内看不到非空值、看到空列表（长度 0），或列表长度不一致时返回 `58030`。`append` 模式不做归一化，查询的列类型要与数据集现有 schema 一致（对 `FLOAT[2]` 的数据集追加 `FLOAT[]` 返回 `58030`）；`normalize_vectors false` 保留 `FLOAT[]`、`DOUBLE[]` 变长列表。非 float 列表（如 `BIGINT[]`、`VARCHAR[]`）不参与归一化。
+- 路径是服务端路径，与客户端所在机器无关；相对路径按服务端进程的工作目录解析，示例一律写绝对路径。目标路径以 `.lance` 结尾时就是数据集目录。
+- 会话选项 `SET lance_max_rows_per_file` 与 `SET lance_max_bytes_per_file` 在未显式指定选项时提供默认上限；显式选项优先于会话设置。写出的片段切分实测见[数据集写入与扫描调优设置指南](/sql-language/guides/dataset-tuning-settings/)。
+- 读取数据集不需要 `COPY`：数据可以直接作为查询目标，或先 [ATTACH](/sql-language/other-statements/attach-dataset/) 成 catalog。
+
+## 常见场景
+
+### 1. 写入模式
+
+先准备 `analytics.public.events`，再覆盖写出、追加一行、核对行数，并覆盖重建：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-copy.lance' (FORMAT lance, mode 'overwrite');
+COPY (SELECT 3::BIGINT AS id, 'gamma' AS label) TO '/tmp/hyleon-example/events-copy.lance' (FORMAT lance, mode 'append');
+SELECT count(*) AS rows FROM '/tmp/hyleon-example/events-copy.lance';
+COPY (SELECT id, label FROM public.events ORDER BY id DESC) TO '/tmp/hyleon-example/events-copy.lance' (FORMAT lance, mode 'overwrite');
+SELECT id, label FROM '/tmp/hyleon-example/events-copy.lance' ORDER BY id;
+```
+
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ rows
+------
+    3
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+第一次写出 2 行，追加后共 3 行；覆盖重建后回到 2 行，读回按 `ORDER BY id` 确定顺序。
+
+### 2. 文件大小
+
+结果较大时限制单文件与 row group 大小；需要保留变长列表时关掉向量归一化。`mode 'create'` 要求目标路径下还没有数据集；示例先用 psql 的 `\!` 删掉上次运行留下的这两个目录，再写出：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+\! rm -rf /tmp/hyleon-example/events-opts.lance /tmp/hyleon-example/embeddings.lance
+COPY (SELECT i::BIGINT AS id, 'x' AS label FROM range(1, 4) t(i))
+TO '/tmp/hyleon-example/events-opts.lance'
+  (FORMAT lance, mode 'create', max_rows_per_file 1048576, max_rows_per_group 1024, max_bytes_per_file 1073741824);
+COPY (SELECT [1.0, 2.0]::DOUBLE[] AS embedding)
+TO '/tmp/hyleon-example/embeddings.lance'
+  (FORMAT lance, mode 'overwrite', normalize_vectors false);
+SELECT count(*) AS rows FROM '/tmp/hyleon-example/embeddings.lance';
+```
+
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ rows
+------
+    1
+(1 row)
+```
+
+`max_rows_per_file`、`max_rows_per_group`、`max_bytes_per_file` 控制写出文件切分；`normalize_vectors false` 保留变长列表。
+
+### 3. 写出选项对文件切分的影响（实测）
+
+`max_rows_per_file` 控制单文件行数上限：显式写 `1` 时三行写成三个数据文件；不写时取会话设置 `lance_max_rows_per_file`，同样为 `1` 时也是三个文件；会话保持默认时三行写进一个文件。示例用 `\! ls` 数数据文件个数（文件数随数据与实现变化，这里只比较三种写法的相对结果）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+\! rm -rf /tmp/hyleon-example/split-opt.lance /tmp/hyleon-example/split-session.lance /tmp/hyleon-example/split-default.lance
+COPY (SELECT i::BIGINT AS id, 'x' AS label FROM range(1, 4) t(i))
+TO '/tmp/hyleon-example/split-opt.lance' (FORMAT lance, mode 'overwrite', max_rows_per_file 1);
+SET lance_max_rows_per_file = 1;
+COPY (SELECT i::BIGINT AS id, 'x' AS label FROM range(1, 4) t(i))
+TO '/tmp/hyleon-example/split-session.lance' (FORMAT lance, mode 'overwrite');
+RESET lance_max_rows_per_file;
+COPY (SELECT i::BIGINT AS id, 'x' AS label FROM range(1, 4) t(i))
+TO '/tmp/hyleon-example/split-default.lance' (FORMAT lance, mode 'overwrite');
+\! ls /tmp/hyleon-example/split-opt.lance/data | wc -l
+\! ls /tmp/hyleon-example/split-session.lance/data | wc -l
+\! ls /tmp/hyleon-example/split-default.lance/data | wc -l
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+SET
+ Count
+-------
+     3
+(1 row)
+
+RESET
+ Count
+-------
+     3
+(1 row)
+
+3
+3
+1
+```
+
+显式 `max_rows_per_file 1` 与会话 `lance_max_rows_per_file = 1` 都把三行拆成三个文件；默认会话下三行只写一个文件。显式选项优先于会话设置：会话设为 `1` 时，语句里写 `max_rows_per_file 100000` 仍然只产生一个文件。
+
+### 4. 失败清理（实测）
+
+`mode` 非法返回 `42804`；`data_storage_version` 为空串返回 `42804`；写出中途抛错返回 `22P02`，失败后读取目标路径返回 `58030`（不留下可读数据集）：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+COPY (SELECT * FROM analytics.public.events) TO '/tmp/hyleon-example/events-bad.lance' (FORMAT lance, mode 'upsert');
+```
+
+
+```text
+ERROR:  42804
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+COPY (
+  SELECT i, CASE WHEN i = 100000 THEN error('boom') ELSE i END AS v
+  FROM range(0, 200000) t(i)
+) TO '/tmp/hyleon-example/failed.lance' (FORMAT lance, mode 'create');
+-- ERROR: 58030
+SELECT count(*) AS rows FROM '/tmp/hyleon-example/failed.lance';
+```
+
+
+```text
+ERROR:  22P02
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42804
+COPY (SELECT * FROM analytics.public.events) TO '/tmp/hyleon-example/events-empty.lance' (FORMAT lance, mode 'overwrite', data_storage_version '');
+```
+
+
+```text
+ERROR:  42804
+```
+
+已有的数据集上失败不会改动原数据：`overwrite` 写出中途抛错返回 `22P02`，读回的仍是失败之前的内容：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-keep.lance' (FORMAT lance, mode 'overwrite');
+-- ERROR: 22P02
+COPY (
+  SELECT i, CASE WHEN i = 100000 THEN error('boom') ELSE i END AS v
+  FROM range(0, 200000) t(i)
+) TO '/tmp/hyleon-example/events-keep.lance' (FORMAT lance, mode 'overwrite');
+SELECT id, label FROM '/tmp/hyleon-example/events-keep.lance' ORDER BY id;
+```
+
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ERROR:  22P02
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+```
+
+失败的 `overwrite` 返回 `22P02`；读回的数据集仍是失败前写入的两行。
+
+### 5. 选项校验与 mode 取值（实测）
+
+未知选项名返回 `0A000`；选项写 `=`、同名选项写两次、`max_rows_per_file` 写负数返回 `42601`；`max_rows_per_file` 写非数字文本、`normalize_vectors` 写非布尔文本返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+COPY (SELECT 1::BIGINT AS id) TO '/tmp/hyleon-example/opt-unknown.lance' (FORMAT lance, badopt 1);
+-- ERROR: 42601
+COPY (SELECT 1::BIGINT AS id) TO '/tmp/hyleon-example/opt-eq.lance' (FORMAT lance, mode = 'overwrite');
+-- ERROR: 42601
+COPY (SELECT 1::BIGINT AS id) TO '/tmp/hyleon-example/opt-dup.lance' (FORMAT lance, mode 'overwrite', mode 'append');
+-- ERROR: 42601
+COPY (SELECT 1::BIGINT AS id) TO '/tmp/hyleon-example/opt-neg.lance' (FORMAT lance, max_rows_per_file -1);
+-- ERROR: 22P02
+COPY (SELECT 1::BIGINT AS id) TO '/tmp/hyleon-example/opt-text.lance' (FORMAT lance, max_rows_per_file 'abc');
+-- ERROR: 22P02
+COPY (SELECT 1::BIGINT AS id) TO '/tmp/hyleon-example/opt-bool.lance' (FORMAT lance, normalize_vectors 'maybe');
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  22P02
+ERROR:  22P02
+```
+
+`mode` 取值大小写不敏感：`CREATE`、`Overwrite`、`OVERWRITE` 都按对应的小写取值处理；对已存在的数据集写 `create` 返回 `58030`，其它取值、空串、带首尾空格的取值返回 `42804`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+\! rm -rf /tmp/hyleon-example/events-mode.lance
+COPY (SELECT 1::BIGINT AS id, 'a' AS label) TO '/tmp/hyleon-example/events-mode.lance' (FORMAT lance, mode 'CREATE');
+COPY (SELECT 2::BIGINT AS id, 'b' AS label) TO '/tmp/hyleon-example/events-mode.lance' (FORMAT lance, mode 'Overwrite');
+COPY (SELECT 3::BIGINT AS id, 'c' AS label) TO '/tmp/hyleon-example/events-mode.lance' (FORMAT lance, mode 'OVERWRITE');
+SELECT id, label FROM '/tmp/hyleon-example/events-mode.lance' ORDER BY id;
+-- ERROR: 58030
+COPY (SELECT 2::BIGINT AS id) TO '/tmp/hyleon-example/events-mode.lance' (FORMAT lance, mode 'create');
+-- ERROR: 42804
+COPY (SELECT 3::BIGINT AS id) TO '/tmp/hyleon-example/events-mode.lance' (FORMAT lance, mode 'upsert');
+-- ERROR: 42804
+COPY (SELECT 4::BIGINT AS id) TO '/tmp/hyleon-example/events-mode.lance' (FORMAT lance, mode ' append ');
+-- ERROR: 42804
+COPY (SELECT 5::BIGINT AS id) TO '/tmp/hyleon-example/events-mode.lance' (FORMAT lance, mode '');
+SELECT count(*) AS rows FROM '/tmp/hyleon-example/events-mode.lance';
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ id | label
+----+-------
+  3 | c
+(1 row)
+
+ERROR:  58030
+ERROR:  42804
+ERROR:  42804
+ERROR:  42804
+ rows
+------
+    1
+(1 row)
+```
+
+大小写不同的 `mode` 都按合法取值处理：最后一次 `OVERWRITE` 之后数据集只剩第 3 行；对已有数据集写 `create` 返回 `58030`；带首尾空格、空串与非三个取值返回 `42804`，这几次失败都没有改动数据集。
+
+### 6. 追加与 create 冲突（实测）
+
+已存在的数据集上用 `mode 'create'` 写出返回 `58030`；`append` 的列与数据集 schema 不一致也返回 `58030`，且原数据集保持不变。先写一个两列数据集，追加一行，再分别触发这两种错误并核对行数：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-copy.lance' (FORMAT lance, mode 'overwrite');
+COPY (SELECT 3::BIGINT AS id, 'gamma' AS label) TO '/tmp/hyleon-example/events-copy.lance' (FORMAT lance, mode 'append');
+SELECT count(*) AS rows FROM '/tmp/hyleon-example/events-copy.lance';
+-- ERROR: 58030
+COPY (SELECT 4::BIGINT AS id, 'delta' AS label, 1::INT AS extra) TO '/tmp/hyleon-example/events-copy.lance' (FORMAT lance, mode 'append');
+SELECT count(*) AS rows FROM '/tmp/hyleon-example/events-copy.lance';
+-- ERROR: 58030
+COPY (SELECT 1::BIGINT AS id, 'zeta' AS label) TO '/tmp/hyleon-example/events-copy.lance' (FORMAT lance, mode 'create');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ rows
+------
+    3
+(1 row)
+
+ERROR:  58030
+ rows
+------
+    3
+(1 row)
+
+ERROR:  58030
+```
+
+追加后共 3 行；列不一致的 `append` 与重复的 `create` 都返回 `58030`，读回的 `count(*)` 仍是 3，说明失败的语句没有改动已有数据集。
+
+### 7. 追加按列名对齐（实测）
+
+`append` 按列名对齐而不是按位置：列顺序不同、列名与类型相同可以追加成功；只给出部分列时，数据集里缺的列按 `NULL` 补上；多出列或列类型不同返回 `58030`，并保持原数据集不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+\! rm -rf /tmp/hyleon-example/append-align.lance
+COPY (SELECT 1::BIGINT AS id, 'x' AS label) TO '/tmp/hyleon-example/append-align.lance' (FORMAT lance, mode 'overwrite');
+-- 列顺序不同、列名与类型相同：按列名对齐后追加成功
+COPY (SELECT 'y' AS label, 2::BIGINT AS id) TO '/tmp/hyleon-example/append-align.lance' (FORMAT lance, mode 'append');
+-- 只给出一部分列：缺的列按 NULL 补上
+COPY (SELECT 3::BIGINT AS id) TO '/tmp/hyleon-example/append-align.lance' (FORMAT lance, mode 'append');
+SELECT id, label FROM '/tmp/hyleon-example/append-align.lance' ORDER BY id;
+-- ERROR: 58030
+COPY (SELECT 4::BIGINT AS id, 'z' AS label, 1::INT AS extra) TO '/tmp/hyleon-example/append-align.lance' (FORMAT lance, mode 'append');
+-- ERROR: 58030
+COPY (SELECT 5::BIGINT AS id, 1::INT AS label) TO '/tmp/hyleon-example/append-align.lance' (FORMAT lance, mode 'append');
+SELECT count(*) AS rows FROM '/tmp/hyleon-example/append-align.lance';
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ id | label
+----+-------
+  1 | x
+  2 | y
+  3 |
+(3 rows)
+
+ERROR:  58030
+ERROR:  58030
+ rows
+------
+    3
+(1 row)
+```
+
+打乱顺序的 `(label, id)` 仍按列名对齐，追加成功；只写 `id` 一行时 `label` 补 `NULL`；多出 `extra` 列，或把 `label` 写成 `INT`，都返回 `58030`，数据集仍是 3 行。
+
+### 8. 表数据源（实测）
+
+`COPY <table> TO` 用同一组数据集选项把一张表直接写出；`append` 再追加一份，`create` 写到已有数据集返回 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+\! rm -rf /tmp/hyleon-example/events-table.lance
+COPY public.events TO '/tmp/hyleon-example/events-table.lance' (FORMAT lance, mode 'overwrite');
+SELECT id, label FROM '/tmp/hyleon-example/events-table.lance' ORDER BY id;
+COPY public.events TO '/tmp/hyleon-example/events-table.lance' (FORMAT lance, mode 'append');
+SELECT count(*) AS rows FROM '/tmp/hyleon-example/events-table.lance';
+-- ERROR: 58030
+COPY public.events TO '/tmp/hyleon-example/events-table.lance' (FORMAT lance, mode 'create');
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ Count
+-------
+     2
+(1 row)
+
+ rows
+------
+    4
+(1 row)
+
+ERROR:  58030
+```
+
+表里 2 行先写成数据集；`append` 再写一份后共 4 行；`create` 写到已有数据集返回 `58030`。
+
+### 9. 空结果与 overwrite 改 schema（实测）
+
+查询返回 0 行时仍写出数据集：返回 `Count 0`，数据集保留列定义；`overwrite` 可以改列集与类型：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+\! rm -rf /tmp/hyleon-example/events-zero.lance /tmp/hyleon-example/events-schema.lance
+COPY (SELECT id, label FROM public.events WHERE false)
+TO '/tmp/hyleon-example/events-zero.lance' (FORMAT lance, mode 'overwrite');
+SELECT count(*) AS rows FROM '/tmp/hyleon-example/events-zero.lance';
+DESCRIBE SELECT * FROM '/tmp/hyleon-example/events-zero.lance';
+COPY (SELECT 1::BIGINT AS id, 'a' AS label) TO '/tmp/hyleon-example/events-schema.lance' (FORMAT lance, mode 'overwrite');
+COPY (SELECT 1::BIGINT AS id, 'a' AS label, 9.5::DOUBLE AS score) TO '/tmp/hyleon-example/events-schema.lance' (FORMAT lance, mode 'overwrite');
+DESCRIBE SELECT * FROM '/tmp/hyleon-example/events-schema.lance';
+```
+
+```text
+SET
+ Count
+-------
+     0
+(1 row)
+
+ rows
+------
+    0
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ label       | VARCHAR     | YES  |     |         |
+(2 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ label       | VARCHAR     | YES  |     |         |
+ score       | DOUBLE      | YES  |     |         |
+(3 rows)
+```
+
+0 行查询写出空数据集，列定义（`id BIGINT`、`label VARCHAR`）保留；随后的 `overwrite` 把数据集改成三列，新增 `score DOUBLE`。
+
+### 10. 向量列归一化（实测）
+
+`normalize_vectors` 默认 `true`：`FLOAT[]`、`DOUBLE[]` 这类 float 列表列会被推断成定长数组，`DESCRIBE` 里的列类型从 `FLOAT[]` 变成 `FLOAT[2]`；写 `normalize_vectors false` 时保留 `DOUBLE[]` 变长列表。非 float 列表不参与归一化：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+\! rm -rf /tmp/hyleon-example/vec-autonorm.lance /tmp/hyleon-example/vec-rawnorm.lance
+COPY (SELECT 1::BIGINT AS id, [1.0, 2.0]::FLOAT[] AS embedding)
+TO '/tmp/hyleon-example/vec-autonorm.lance' (FORMAT lance, mode 'overwrite');
+COPY (SELECT 1::BIGINT AS id, [1.0, 2.0]::DOUBLE[] AS embedding)
+TO '/tmp/hyleon-example/vec-rawnorm.lance' (FORMAT lance, mode 'overwrite', normalize_vectors false);
+DESCRIBE SELECT * FROM '/tmp/hyleon-example/vec-autonorm.lance';
+DESCRIBE SELECT * FROM '/tmp/hyleon-example/vec-rawnorm.lance';
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ embedding   | FLOAT[2]    | YES  |     |         |
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ embedding   | DOUBLE[]    | YES  |     |         |
+(2 rows)
+```
+
+默认归一化把 `FLOAT[]` 变成 `FLOAT[2]`；`normalize_vectors false` 保留 `DOUBLE[]`。
+
+归一化推断只依据前四条批次内第一个非空值：整列全为 `NULL`、出现空列表（长度 0），或列表长度前后不一致，都返回 `58030`；把 `normalize_vectors` 设为 `false` 可以保留变长列表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+\! rm -rf /tmp/hyleon-example/vec-null.lance /tmp/hyleon-example/vec-ragged.lance /tmp/hyleon-example/vec-zero.lance
+-- ERROR: 58030
+COPY (SELECT 1::BIGINT AS id, NULL::DOUBLE[] AS embedding)
+TO '/tmp/hyleon-example/vec-null.lance' (FORMAT lance, mode 'overwrite');
+-- ERROR: 58030
+COPY (SELECT i::BIGINT AS id, CASE WHEN i = 1 THEN [1.0, 2.0]::DOUBLE[] ELSE [3.0]::DOUBLE[] END AS embedding
+  FROM range(1, 3) t(i))
+TO '/tmp/hyleon-example/vec-ragged.lance' (FORMAT lance, mode 'overwrite');
+-- ERROR: 58030
+COPY (SELECT 1::BIGINT AS id, []::DOUBLE[] AS embedding)
+TO '/tmp/hyleon-example/vec-zero.lance' (FORMAT lance, mode 'overwrite');
+-- normalize_vectors false 保留变长列表
+COPY (SELECT 1::BIGINT AS id, NULL::DOUBLE[] AS embedding)
+TO '/tmp/hyleon-example/vec-null.lance' (FORMAT lance, mode 'overwrite', normalize_vectors false);
+SELECT count(*) AS rows FROM '/tmp/hyleon-example/vec-null.lance';
+```
+
+```text
+SET
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ Count
+-------
+     1
+(1 row)
+
+ rows
+------
+    1
+(1 row)
+```
+
+全 `NULL` 列、长度不一致的列表和空列表在默认归一化下都返回 `58030`；同一条全 `NULL` 写出加上 `normalize_vectors false` 后成功。`append` 模式不做归一化：对已有定长 `DOUBLE[2]` 的数据集追加列表时按已有 schema 校验。
+
+### 11. 错误码速查（实测）
+
+各错误分支的触发条件与 SQLSTATE：
+
+| 触发条件 | SQLSTATE | 处理 |
+| --- | --- | --- |
+| `mode` 取值不在三个合法值内、空串或 `NULL` | `42804` | 只写 `create`、`append`、`overwrite` |
+| `data_storage_version` 给空串 | `42804` | 省略该选项或写合法版本 |
+| `mode` 写 `create` 但目标已有数据集 | `58030` | 改用 `overwrite` 或 `append` |
+| `append` 多出列或列类型与数据集不一致 | `58030` | 对齐列名与类型，或改用 `overwrite` |
+| `max_rows_per_file` 写 `0` | `58030` | 写正整数或用默认值 |
+| `data_storage_version` 写不支持的版本号 | `58030` | 省略或写 `2.0`、`2.1`、`2.2` |
+| 写出中途查询报错（如 `error()`） | `22P02` | 修正查询或数据 |
+| 默认归一化下整列为 `NULL`、长度不一致或空列表 | `58030` | 写 `normalize_vectors false` 或补齐向量长度 |
+| 选项名未知 | `0A000` | 对照本页参数表 |
+| 选项写 `=`、同名选项写两次、数字选项写负数 | `42601` | 用「名字 值」写法、每个选项写一次、写非负整数 |
+| 数字选项写非数字文本、布尔选项写非布尔文本 | `22P02` | 写整数或 `true`/`false` |
+| 写出失败后读取目标路径 | `58030` | 路径不可读；重新执行写出或修正源数据 |
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 42804 | `mode` 写了其它值或空串，或 `data_storage_version` 给了空串。 | 只用三个合法 `mode`；省略版本选项或写合法版本。 |
+| 22P02 | 写出中途查询/转换报错，或选项文本无法按类型转换。 | 修正查询、数据或选项取值。 |
+| 42601 | 选项写 `=`、同名选项写两次，或数字选项写负数。 | 用「名字 值」写法，每个选项只写一次。 |
+| 0A000 | 选项名未知。 | 对照本页参数表。 |
+| 58030 | `create` 写已有数据集、`append` schema 不匹配、`max_rows_per_file` 为 `0`、版本号不支持，或读取失败后留下的路径。 | 改用 `overwrite`／对齐列；修正选项；失败后重新写出。 |
+| 路径不存在或无权限 | 服务端路径不可写。 | 确认服务器上的目录与权限。 |
+| `append` 报 schema 不匹配 | 查询多出列或列类型与数据集 schema 不一致。 | 按列名对齐列集与类型，或改用 `overwrite`。 |
+| 写失败后数据集消失 | `create` 失败会收回本次创建的目录。 | 重新执行；这是预期行为。 |
+| 失败后原数据集仍在 | `append` / `overwrite` 失败不改动已有数据。 | 检查错误后重试。 |
+| 变长列表变成定长数组 | 默认 `normalize_vectors = true`。 | 写 `normalize_vectors false`。 |
+| 相对路径写到意外位置 | 相对路径按服务端进程的工作目录解析。 | 写绝对路径。 |
+
+## 相关
+
+- [ATTACH ...（数据集存储）](/sql-language/other-statements/attach-dataset/)
+- [CREATE TABLE ... LOCATION](/sql-language/ddl/create-table-location/)
+- [数据集写入与扫描调优设置指南](/sql-language/guides/dataset-tuning-settings/)
+- [数据集文件与生命周期](/sql-language/guides/dataset-files-and-lifecycle/)
+- [COPY](/sql-language/other-statements/copy/)

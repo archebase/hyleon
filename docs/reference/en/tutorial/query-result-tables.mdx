@@ -1,0 +1,909 @@
+---
+title: Building tables and writing from query results
+description: "Quick start: create a new table from a query with CREATE TABLE ... AS, copy only a table structure with LIKE, append query results with INSERT ... SELECT, and check column types, duplicate objects and error branches."
+sidebar:
+  order: 26.6
+---
+
+## Scope
+
+After [Tables, writes and queries](/en/tutorial/tables-and-queries/), [Modifying data](/en/tutorial/updates/) and [Filtering data](/en/tutorial/filtering/), practise the three ways to turn a query result into table data: `CREATE TABLE ... AS SELECT` creates a table and fills it with the result, `CREATE TABLE ... (LIKE ...)` copies only the structure, and `INSERT INTO ... SELECT` appends a query result to an existing table. Section 2 prepares the source table shared by the other sections; the remaining sections give SQL with measured `psql -X -P pager=off` output, ending with cleanup, limits and related pages.
+
+This page does not repeat the full rules: table creation and constraints are in the [Tables, writes and queries complete guide](/en/sql-language/guides/tables-and-queries/), `INSERT` and conflict handling in the [Data modification complete guide](/en/sql-language/guides/data-modification/), the state semantics of `DROP`/`RESTORE`/`PURGE` in [Storage and lifecycle](/en/tutorial/lifecycle/), and statement parameters in [CREATE TABLE](/en/sql-language/ddl/create-table/) and [INSERT](/en/sql-language/dml/insert/). Examples run in the `public` schema of the `analytics` database; output is captured with `psql -X -P pager=off` and trailing spaces stripped, and error examples use `\set VERBOSITY sqlstate` so only the SQLSTATE is kept.
+
+## 1. The three forms
+
+| Form | Target table | What it copies | Typical use |
+| --- | --- | --- | --- |
+| `CREATE TABLE t AS SELECT ...` | New | Column structure and rows of the query result | Freezing a query result into a table, a snapshot or an intermediate table |
+| `CREATE TABLE t (LIKE src)` | New | Only the column definitions; no data, indexes or defaults | Building an empty table with the same structure, then loading in batches |
+| `INSERT INTO t SELECT ...` | Existing | Only writes the rows of the query result | Appending a batch of data or a summary of source rows to an existing table |
+
+All three act as one statement: when a type conversion or a column-count mismatch fails, the target table keeps no partial data.
+
+## 2. Prepare the example database and source table
+
+Drop the same-named example tables first, then create `analytics`. `events_payload` is the source table shared by every section: three events carrying a `STRUCT`, a list and a fixed-length vector column so you can see whether types are kept verbatim. `IF EXISTS` makes this part rerunnable:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events_payload;
+PURGE TABLE IF EXISTS public.events_payload;
+CREATE OR REPLACE TABLE public.events_payload (
+    id        BIGINT,
+    kind      VARCHAR,
+    payload   STRUCT(name VARCHAR, score INTEGER),
+    tags      VARCHAR[],
+    embedding FLOAT[2]
+);
+INSERT INTO public.events_payload VALUES
+    (1, 'login',  {'name': 'alice', 'score': 10}, ['web', 'eu'], [1.0, 0.0]),
+    (2, 'login',  {'name': 'bob',   'score': 20}, ['web'],       [0.9, 0.1]),
+    (3, 'logout', {'name': 'carol', 'score': 30}, ['api'],       [0.0, 1.0]);
+SELECT id, kind, payload, tags, embedding FROM public.events_payload ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  kind  |           payload            |   tags   | embedding
+----+--------+------------------------------+----------+-----------
+  1 | login  | {'name': alice, 'score': 10} | {web,eu} | {1,0}
+  2 | login  | {'name': bob, 'score': 20}   | {web}    | {0.9,0.1}
+  3 | logout | {'name': carol, 'score': 30} | {api}    | {0,1}
+(3 rows)
+```
+
+- `CREATE OR REPLACE TABLE` creates the target in one step; `INSERT` returns `INSERT 0 3` followed by a `Count` result table, both recorded as measured.
+- The source table lives in the `public` schema; every CTAS target below lives in `public` too.
+
+## 3. Creating from a query result: the minimal form
+
+`CREATE TABLE ... AS SELECT` builds a new table with the column structure and rows of the query result; here it takes only the two `login` rows and selects two columns:
+
+```sql
+DROP TABLE IF EXISTS public.login_events;
+PURGE TABLE IF EXISTS public.login_events;
+CREATE TABLE public.login_events AS
+SELECT id, kind FROM public.events_payload WHERE kind = 'login';
+SELECT id, kind FROM public.login_events ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+SELECT 2
+ id | kind
+----+-------
+  1 | login
+  2 | login
+(2 rows)
+```
+
+- CTAS output starts with a `SELECT` result set (the number of rows selected), then a `Count` result table. It is a result set the server really returns; record it in measured order instead of rewriting it as `CREATE TABLE`.
+- Column types of the target come from the query result: `id` stays `BIGINT`, `kind` stays `VARCHAR`.
+
+## 4. Creating from a query result: expression columns
+
+An expression column is named after the expression; an explicit alias is clearer:
+
+```sql
+DROP TABLE IF EXISTS public.exprs;
+PURGE TABLE IF EXISTS public.exprs;
+CREATE TABLE public.exprs AS
+SELECT id + 1 AS next_id, upper(kind) AS kind_upper FROM public.events_payload;
+SELECT next_id, kind_upper FROM public.exprs ORDER BY next_id;
+DESCRIBE public.exprs;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+SELECT 3
+ next_id | kind_upper
+---------+------------
+       2 | LOGIN
+       3 | LOGIN
+       4 | LOGOUT
+(3 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ next_id     | BIGINT      | YES  |     |         |
+ kind_upper  | VARCHAR     | YES  |     |         |
+(2 rows)
+```
+
+- Without an alias the column name is the expression text (such as `(id + 1)`); write an explicit `AS` alias when you need a stable reference.
+- The expression decides the type: `id + 1` is `BIGINT`, `upper(kind)` is `VARCHAR`.
+
+## 5. Creating from a query result: an aggregate
+
+Aggregate results can become tables too, a common way to freeze a statistic:
+
+```sql
+DROP TABLE IF EXISTS public.login_summary;
+PURGE TABLE IF EXISTS public.login_summary;
+CREATE TABLE public.login_summary AS
+SELECT kind, count_star() AS event_count FROM public.events_payload GROUP BY kind ORDER BY kind;
+SELECT kind, event_count FROM public.login_summary ORDER BY kind;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+SELECT 2
+  kind  | event_count
+--------+-------------
+ login  |           2
+ logout |           1
+(2 rows)
+```
+
+## 6. Creating from a query result: complex column types stay verbatim
+
+`SELECT *` copies `STRUCT`, list and fixed-length vector columns together; the target column types match the source:
+
+```sql
+DROP TABLE IF EXISTS public.events_clone;
+PURGE TABLE IF EXISTS public.events_clone;
+CREATE TABLE public.events_clone AS SELECT * FROM public.events_payload ORDER BY id;
+SELECT id, kind, payload, tags, embedding FROM public.events_clone ORDER BY id;
+DESCRIBE public.events_clone;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+SELECT 3
+ id |  kind  |           payload            |   tags   | embedding
+----+--------+------------------------------+----------+-----------
+  1 | login  | {'name': alice, 'score': 10} | {web,eu} | {1,0}
+  2 | login  | {'name': bob, 'score': 20}   | {web}    | {0.9,0.1}
+  3 | logout | {'name': carol, 'score': 30} | {api}    | {0,1}
+(3 rows)
+
+ column_name |              column_type              | null | key | default | extra
+-------------+---------------------------------------+------+-----+---------+-------
+ id          | BIGINT                                | YES  |     |         |
+ kind        | VARCHAR                               | YES  |     |         |
+ payload     | STRUCT("name" VARCHAR, score INTEGER) | YES  |     |         |
+ tags        | VARCHAR[]                             | YES  |     |         |
+ embedding   | FLOAT[2]                              | YES  |     |         |
+(5 rows)
+```
+
+- `payload` is still `STRUCT("name" VARCHAR, score INTEGER)`, `tags` is still `VARCHAR[]`, and `embedding` is still `FLOAT[2]`.
+- Duplicate column names get a suffix automatically: `SELECT id, id` yields `id` and `id_1`.
+
+## 7. Creating from a query result: an empty result
+
+A query that matches no row still creates the table; it just has 0 rows and the column structure is built as usual:
+
+```sql
+DROP TABLE IF EXISTS public.empty_archive;
+PURGE TABLE IF EXISTS public.empty_archive;
+CREATE TABLE public.empty_archive AS
+SELECT id, kind FROM public.events_payload WHERE kind = 'never';
+SELECT count_star() AS rows_in_archive FROM public.empty_archive;
+DESCRIBE public.empty_archive;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+SELECT 0
+ rows_in_archive
+-----------------
+               0
+(1 row)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ kind        | VARCHAR     | YES  |     |         |
+(2 rows)
+```
+
+## 8. Creating from a query result: columns cannot carry constraints
+
+`CREATE TABLE ... AS` takes the target columns from the query, so column constraints cannot follow the table name; that form is a syntax error:
+
+```sql
+-- ERROR: 42601
+CREATE TABLE public.ctas_constraint (id BIGINT PRIMARY KEY) AS SELECT id FROM public.events_payload;
+```
+
+```text
+ERROR:  42601
+```
+
+When you need constraints, create the structure with `CREATE TABLE` first and then load rows with `INSERT INTO ... SELECT` (section 10).
+
+## 9. Copying only the table structure with LIKE
+
+`CREATE TABLE t (LIKE src)` copies the column definitions of the source table but no rows, indexes or default expressions; it suits building an empty table and loading it in batches:
+
+```sql
+DROP TABLE IF EXISTS public.events_like;
+PURGE TABLE IF EXISTS public.events_like;
+CREATE TABLE public.events_like (LIKE public.events_payload);
+SELECT count_star() AS rows_in_like FROM public.events_like;
+DESCRIBE public.events_like;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ rows_in_like
+--------------
+            0
+(1 row)
+
+ column_name |              column_type              | null | key | default | extra
+-------------+---------------------------------------+------+-----+---------+-------
+ id          | BIGINT                                | YES  |     |         |
+ kind        | VARCHAR                               | YES  |     |         |
+ payload     | STRUCT("name" VARCHAR, score INTEGER) | YES  |     |         |
+ tags        | VARCHAR[]                             | YES  |     |         |
+ embedding   | FLOAT[2]                              | YES  |     |         |
+(5 rows)
+```
+
+- The new `events_like` has 0 rows; its column types match the source: `STRUCT`, list and fixed-length vector are kept.
+- Indexes are not copied: indexes on the source table do not appear on the `LIKE` table; create one with `CREATE INDEX` if needed (check with `pg_indexes` by table name).
+- Default expressions are not copied either: the `default` column of `DESCRIBE` is empty, and columns you omit when inserting into the `LIKE` table become NULL.
+- `LIKE` must be the whole column definition; mixing it with other column definitions fails: `CREATE TABLE t (id BIGINT, LIKE src)` and `LIKE src INCLUDING ALL` both return `42601`.
+
+A missing source table returns `42P01`:
+
+```sql
+-- ERROR: 42P01
+CREATE TABLE public.like_missing (LIKE public.no_such_table);
+```
+
+```text
+ERROR:  42P01
+```
+
+## 10. Writing with INSERT ... SELECT: appending to an existing table
+
+Create an empty table with explicit column definitions, then write the query result into it; the `SELECT` columns line up with the target columns by position:
+
+```sql
+DROP TABLE IF EXISTS public.event_archive;
+PURGE TABLE IF EXISTS public.event_archive;
+CREATE TABLE public.event_archive (id BIGINT, kind VARCHAR);
+INSERT INTO public.event_archive
+SELECT id, kind FROM public.events_payload WHERE kind = 'login' ORDER BY id;
+SELECT id, kind FROM public.event_archive ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | kind
+----+-------
+  1 | login
+  2 | login
+(2 rows)
+```
+
+- The target column names need not match the query column names; they line up by position.
+- `ORDER BY` in the `SELECT` only orders the query result, not the physical order of the table; keep writing `ORDER BY` when reading back.
+
+## 11. Writing with INSERT ... SELECT: appending from a CTAS table
+
+`INSERT ... SELECT` chains with CTAS: use the `login_events` built in section 3 as the source and append another batch:
+
+```sql
+INSERT INTO public.event_archive
+SELECT id, kind FROM public.login_events ORDER BY id;
+SELECT id, kind FROM public.event_archive ORDER BY id;
+```
+
+```text
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | kind
+----+-------
+  1 | login
+  1 | login
+  2 | login
+  2 | login
+(4 rows)
+```
+
+## 12. Writing with INSERT ... SELECT: from an aggregate and a CTE
+
+The source of `INSERT ... SELECT` can be an aggregate or a CTE defined with `WITH`; below the CTE counts events per kind first, then writes the batch:
+
+```sql
+DROP TABLE IF EXISTS public.kind_counts;
+PURGE TABLE IF EXISTS public.kind_counts;
+CREATE TABLE public.kind_counts (kind VARCHAR, event_count BIGINT);
+WITH per_kind AS (
+    SELECT kind, count_star() AS n FROM public.events_payload GROUP BY kind
+)
+INSERT INTO public.kind_counts
+SELECT kind, n FROM per_kind ORDER BY kind;
+SELECT kind, event_count FROM public.kind_counts ORDER BY kind;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+INSERT 0 2
+  kind  | event_count
+--------+-------------
+ login  |           2
+ logout |           1
+(2 rows)
+```
+
+## 13. Writing with INSERT ... SELECT: rows expanded by UNNEST and VALUES
+
+The source need not be a table: `unnest` expands a list into rows and `(VALUES ...)` gives rows directly; both work as sources:
+
+```sql
+DROP TABLE IF EXISTS public.generated_rows;
+PURGE TABLE IF EXISTS public.generated_rows;
+CREATE TABLE public.generated_rows (id BIGINT, source VARCHAR);
+INSERT INTO public.generated_rows
+SELECT 10 + i, 'unnest' FROM unnest([1, 2, 3]) AS t(i) ORDER BY i;
+INSERT INTO public.generated_rows
+SELECT * FROM (VALUES (20, 'vals'), (21, 'vals')) AS v(id, source) ORDER BY id;
+SELECT id, source FROM public.generated_rows ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | source
+----+--------
+ 11 | unnest
+ 12 | unnest
+ 13 | unnest
+ 20 | vals
+ 21 | vals
+(5 rows)
+```
+
+## 14. Writing with INSERT ... SELECT: matching columns by name
+
+`INSERT ... SELECT` supports `BY NAME`, matching target columns by the query result column names instead of positions; a different order still writes correctly:
+
+```sql
+DROP TABLE IF EXISTS public.by_name;
+PURGE TABLE IF EXISTS public.by_name;
+CREATE TABLE public.by_name (id BIGINT, kind VARCHAR);
+INSERT INTO public.by_name BY NAME
+SELECT kind, id FROM public.events_payload WHERE kind = 'logout';
+SELECT id, kind FROM public.by_name ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |  kind
+----+--------
+  3 | logout
+(1 row)
+```
+
+- Without `BY NAME` columns match by position: writing `SELECT kind, id` into `(id BIGINT, kind VARCHAR)` puts a string into a `BIGINT` column and returns `22P02`; `BY NAME` matches by column name, so order does not matter.
+- With `BY NAME` every query column name must exist on the target table; an extra or misspelled column name returns `42804`.
+
+## 15. Duplicate objects: recreating a table right after DROP returns `42P07`
+
+`DROP TABLE` only marks the table `dropped`; the record stays in the metadata store. Creating a same-named table without clearing that record returns `42P07`:
+
+```sql
+DROP TABLE public.event_archive;
+-- ERROR: 42P07
+CREATE TABLE public.event_archive AS SELECT id, kind FROM public.events_payload;
+```
+
+```text
+DROP TABLE
+ERROR:  42P07
+```
+
+To remove the record and recreate, use `PURGE TABLE`:
+
+```sql
+PURGE TABLE public.event_archive;
+CREATE TABLE public.event_archive AS
+SELECT id, kind FROM public.events_payload WHERE kind = 'login';
+SELECT count_star() AS rows_in_archive FROM public.event_archive;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SELECT 2
+ rows_in_archive
+-----------------
+               2
+(1 row)
+```
+
+## 16. Duplicate objects: overwriting a same-named table with CREATE OR REPLACE
+
+When a same-named table exists, `CREATE OR REPLACE TABLE ... AS` replaces column structure and data with the new query result in one step; old columns do not survive:
+
+```sql
+CREATE OR REPLACE TABLE public.event_archive AS
+SELECT id, kind, payload FROM public.events_payload WHERE kind = 'logout';
+SELECT id, kind, payload FROM public.event_archive ORDER BY id;
+DESCRIBE public.event_archive;
+```
+
+```text
+SELECT 1
+ id |  kind  |           payload
+----+--------+------------------------------
+  3 | logout | {'name': carol, 'score': 30}
+(1 row)
+
+ column_name |              column_type              | null | key | default | extra
+-------------+---------------------------------------+------+-----+---------+-------
+ id          | BIGINT                                | YES  |     |         |
+ kind        | VARCHAR                               | YES  |     |         |
+ payload     | STRUCT("name" VARCHAR, score INTEGER) | YES  |     |         |
+(3 rows)
+```
+
+- After the replace, `event_archive` has only the `logout` row, and its columns become `id`, `kind`, `payload`.
+- If you do not want to rely on replace semantics, `DROP` then `PURGE` then create; the result is easier to reason about.
+
+## 17. Duplicate objects: missing source table
+
+When the query source does not exist, `CREATE TABLE ... AS` returns `42P01` and does not create an empty table:
+
+```sql
+-- ERROR: 42P01
+CREATE TABLE public.bad_source AS SELECT * FROM public.no_such_table;
+```
+
+```text
+ERROR:  42P01
+```
+
+## 18. Error branches
+
+Each block keeps only the SQLSTATE; blocks run independently and a failing statement leaves no side effect.
+
+## 19. Error branches: column count mismatch
+
+When the query column count differs from the target column count, `INSERT ... SELECT` returns `42804`:
+
+```sql
+DROP TABLE IF EXISTS public.counts_mismatch;
+PURGE TABLE IF EXISTS public.counts_mismatch;
+CREATE TABLE public.counts_mismatch AS
+SELECT id, kind FROM public.events_payload WHERE kind = 'login';
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+SELECT 2
+```
+
+```sql
+-- ERROR: 42804
+INSERT INTO public.counts_mismatch SELECT id FROM public.events_payload;
+```
+
+```text
+ERROR:  42804
+```
+
+## 20. Error branches: type mismatch
+
+When the counts match but a column type cannot be converted, it is a conversion error and the whole statement writes nothing:
+
+```sql
+-- ERROR: 22P02
+INSERT INTO public.counts_mismatch SELECT kind, id FROM public.events_payload WHERE kind = 'logout';
+```
+
+```text
+ERROR:  22P02
+```
+
+- `SELECT kind, id` puts a string into a `BIGINT` column; the conversion fails with `22P02` and the statement writes no row.
+- Check the types of the query result columns against the target columns before writing.
+
+## 21. Error branches: missing target table
+
+When the `INSERT INTO ... SELECT` target does not exist, it returns `42P01`:
+
+```sql
+-- ERROR: 42P01
+INSERT INTO public.no_such_target SELECT id, kind FROM public.events_payload;
+```
+
+```text
+ERROR:  42P01
+```
+
+## 22. Error branches: CTAS target already exists
+
+When the target exists and `OR REPLACE` is not written, CTAS returns `42P07`:
+
+```sql
+-- ERROR: 42P07
+CREATE TABLE public.event_archive AS SELECT id, kind FROM public.events_payload;
+```
+
+```text
+ERROR:  42P07
+```
+
+## 23. Error branches: column constraints
+
+See section 8: `CREATE TABLE ... AS` cannot carry column constraints after the table name and returns `42601`.
+
+## 24. Transaction boundaries
+
+CTAS and `INSERT ... SELECT` both commit or roll back with the transaction; after a rollback neither structure nor data remains, while writes inside the transaction are visible within it:
+
+```sql
+DROP TABLE IF EXISTS public.tx_ctas;
+PURGE TABLE IF EXISTS public.tx_ctas;
+BEGIN TRANSACTION;
+CREATE TABLE public.tx_ctas AS SELECT id, kind FROM public.events_payload WHERE kind = 'login';
+ROLLBACK;
+SELECT table_name FROM information_schema.tables WHERE table_name = 'tx_ctas';
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+BEGIN
+SELECT 2
+ROLLBACK
+ table_name
+------------
+(0 rows)
+```
+
+- After `ROLLBACK`, `tx_ctas` does not exist and the query returns 0 rows; the table creation of `CREATE TABLE ... AS` rolls back with the transaction.
+- A table created inside a transaction is visible to that transaction; other sessions see it only after commit.
+
+An append inside a transaction also disappears after rollback: the block below appends a `logout` row inside a transaction and rolls back; the count returns to 2:
+
+```sql
+DROP TABLE IF EXISTS public.tx_visible;
+PURGE TABLE IF EXISTS public.tx_visible;
+BEGIN TRANSACTION;
+CREATE TABLE public.tx_visible AS SELECT id, kind FROM public.events_payload WHERE kind = 'login';
+SELECT count_star() AS inside_tx FROM public.tx_visible;
+COMMIT;
+SELECT count_star() AS after_commit FROM public.tx_visible;
+BEGIN TRANSACTION;
+INSERT INTO public.tx_visible SELECT id, kind FROM public.events_payload WHERE kind = 'logout';
+SELECT count_star() AS inside_tx FROM public.tx_visible;
+ROLLBACK;
+SELECT count_star() AS after_rollback FROM public.tx_visible;
+DROP TABLE public.tx_visible;
+PURGE TABLE public.tx_visible;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+BEGIN
+SELECT 2
+ inside_tx
+-----------
+         2
+(1 row)
+
+COMMIT
+ after_commit
+--------------
+            2
+(1 row)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ inside_tx
+-----------
+         3
+(1 row)
+
+ROLLBACK
+ after_rollback
+----------------
+              2
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+## 25. Checking with an index and a plan
+
+A table created by CTAS behaves like a normal table: you can index it, write to it and explain queries on it. Below, create a `BTREE` index on `idx_target`, check it with `pg_indexes`, then read `EXPLAIN` to see whether the filter lands in the scan:
+
+```sql
+DROP TABLE IF EXISTS public.idx_target;
+PURGE TABLE IF EXISTS public.idx_target;
+CREATE TABLE public.idx_target AS SELECT id, kind FROM public.events_payload WHERE kind = 'login' ORDER BY id;
+CREATE INDEX idx_target_id ON public.idx_target USING BTREE (id);
+SELECT indexname, tablename FROM pg_indexes WHERE tablename = 'idx_target' ORDER BY indexname;
+EXPLAIN SELECT id, kind FROM public.idx_target WHERE id = 2;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+SELECT 2
+  Mode  |                    Target                     |                                                                                                                 MetricsJSON
+--------+-----------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/idx_target.lance | {"mode":"create","index_name":"idx_target_id","created":true,"dataset_version_before":2,"dataset_version_after":3,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+   indexname   | tablename
+---------------+------------
+ idx_target_id | idx_target
+(1 row)
+
+  explain_key  |                           explain_value
+---------------+-------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=idx_target.lance, Filters=(id = 2), rows=1+
+               |
+(1 row)
+```
+
+```sql
+DROP TABLE public.idx_target;
+PURGE TABLE public.idx_target;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `CREATE INDEX` returns a result table carrying `MetricsJSON`: `size_bytes`, `dataset_version_before/after` and `segments_after` vary with instance, data and execution history; record them as measured and never compare absolute values across environments.
+- Indexes are not copied by CTAS: indexes on the source table do not appear on the CTAS target; create one on the new table when needed.
+- `EXPLAIN` operator names, paths, filters and row counts vary with version, machine and load; use the output only for shape and filter placement and never assert on operator names. `EXPLAIN` returns one row of `explain_key` / `explain_value`.
+
+## 26. Cleanup and checks
+
+To finish, drop every table this page created and `PURGE` the records, then confirm nothing remains; `tx_visible` and `idx_target` were already cleaned in their own sections:
+
+```sql
+DROP TABLE IF EXISTS public.events_payload;
+PURGE TABLE IF EXISTS public.events_payload;
+DROP TABLE IF EXISTS public.events_clone;
+PURGE TABLE IF EXISTS public.events_clone;
+DROP TABLE IF EXISTS public.events_like;
+PURGE TABLE IF EXISTS public.events_like;
+DROP TABLE IF EXISTS public.event_archive;
+PURGE TABLE IF EXISTS public.event_archive;
+DROP TABLE IF EXISTS public.login_summary;
+PURGE TABLE IF EXISTS public.login_summary;
+DROP TABLE IF EXISTS public.exprs;
+PURGE TABLE IF EXISTS public.exprs;
+DROP TABLE IF EXISTS public.empty_archive;
+PURGE TABLE IF EXISTS public.empty_archive;
+DROP TABLE IF EXISTS public.login_events;
+PURGE TABLE IF EXISTS public.login_events;
+DROP TABLE IF EXISTS public.kind_counts;
+PURGE TABLE IF EXISTS public.kind_counts;
+DROP TABLE IF EXISTS public.generated_rows;
+PURGE TABLE IF EXISTS public.generated_rows;
+DROP TABLE IF EXISTS public.by_name;
+PURGE TABLE IF EXISTS public.by_name;
+DROP TABLE IF EXISTS public.counts_mismatch;
+PURGE TABLE IF EXISTS public.counts_mismatch;
+DROP TABLE IF EXISTS public.tx_ctas;
+PURGE TABLE IF EXISTS public.tx_ctas;
+SELECT table_name FROM information_schema.tables
+WHERE table_schema = 'public'
+  AND table_name IN ('events_payload', 'events_clone', 'events_like', 'event_archive',
+                     'login_summary', 'exprs', 'empty_archive', 'login_events',
+                     'kind_counts', 'generated_rows', 'by_name', 'counts_mismatch', 'tx_ctas')
+ORDER BY table_name;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ table_name
+------------
+(0 rows)
+```
+
+| Check | How |
+| --- | --- |
+| Example tables are gone | The `information_schema.tables` query above returns 0 rows |
+| Records are cleared | Each `DROP` is followed directly by `PURGE TABLE`; no state remains |
+| Database selection | Confirm the session is in the `analytics` database's `public` schema before dropping |
+
+## 27. Limits
+
+- The target columns of `CREATE TABLE ... AS` cannot carry constraints (`42601`); use `CREATE TABLE` then `INSERT ... SELECT` when you need them.
+- `LIKE` copies only column definitions, not data, indexes or default expressions; variants such as `INCLUDING ALL` return `42601`.
+- After `DROP TABLE` the same-named table is still a `dropped` record; recreating it returns `42P07`; use `CREATE OR REPLACE` or `PURGE` first.
+- Duplicate result column names get a `_1` suffix; later SQL must reference the suffixed names.
+- The `SELECT` of `INSERT ... SELECT` cannot carry `RETURNING`; `UPDATE ... FROM`, `DELETE ... USING` and write predicates with subqueries currently return `0A000`, see the [Data modification complete guide](/en/sql-language/guides/data-modification/).
+- The output shapes of CTAS and `INSERT ... SELECT` (`SELECT n` result set, `Count` result table, `INSERT 0 n` tag) follow measured output and may change between versions.
+
+## 28. Related
+
+- Statement syntax and parameters: [CREATE TABLE](/en/sql-language/ddl/create-table/), [INSERT](/en/sql-language/dml/insert/), [DROP TABLE](/en/sql-language/ddl/drop-table/), [PURGE](/en/sql-language/ddl/purge/).
+- Full writes and constraints: [Tables, writes and queries complete guide](/en/sql-language/guides/tables-and-queries/), [Data modification complete guide](/en/sql-language/guides/data-modification/), [Constraints complete guide](/en/sql-language/guides/constraints/).
+- Lifecycle and recovery: [Storage and lifecycle](/en/tutorial/lifecycle/), [Storage and lifecycle](/en/administration/storage-and-lifecycle/).
+- Output shapes and capture: [Statement output reference](/en/sql-language/statement-output-reference/), [psql output patterns and capture](/en/sql-language/psql-output-patterns/).

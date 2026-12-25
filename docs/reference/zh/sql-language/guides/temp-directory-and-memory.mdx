@@ -1,0 +1,705 @@
+---
+title: 临时目录与内存上限完整指南
+description: 临时目录、空间上限、内存上限、线程与写出缓冲的实测指南：设置一览、读取与修改、作用域与回滚、内存字面量、缓冲自动派生、外部文件缓存、读取文件与临时文件的边界、错误分支与限制。
+sidebar:
+  order: 35
+---
+
+## 本页范围
+
+本页把与落盘和内存有关的运行期设置讲全：临时目录在哪、能占多少空间，内存上限怎么设、线程数与写出缓冲怎么联动，哪些设置只在会话内有效、哪些全局生效，以及写错值时返回什么 SQLSTATE。示例在隔离实例上执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；路径、字节、内存与线程数的具体数值随部署目录、机器规格与配置文件变化，正文只说明字段与量级。
+
+- 设置语法、作用域规则与字面量见 [SQL 设置完整指南](/sql-language/guides/sql-settings/)；配置文件键见[服务端配置与启动校验指南](/sql-language/guides/server-configuration/)与[配置参考](/administration/configuration/)。
+- 写入切分与扫描预取设置见[数据集写入与扫描调优设置指南](/sql-language/guides/dataset-tuning-settings/)；数据压实与回收见[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+- 内存不足、查询被取消与资源上限的错误码见[错误码](/appendixes/errors/)；排障顺序见[常见错误排查](/administration/troubleshooting-errors/)。
+- 外部文件的读取函数见[表函数](/sql-language/functions-and-operators/table-functions/)与[直接查询文件完整指南](/sql-language/guides/query-files-directly/)；凭据与持久文件目录见[凭据与 secret 完整指南](/sql-language/guides/secrets-and-credentials/)。
+- 配置文件里的 `engine.memory_limit`、`engine.temp_directory`、`engine.max_temp_directory_size`、`engine.max_streaming_buffer_size`、`engine.threads` 在启动时写入同名 SQL 设置；启动后 `SET` 只影响运行期，不回写文件。
+
+## 1. 设置一览
+
+先用 `pg_settings` 一次读出与临时目录、内存和线程有关的设置：`setting` 是当前值，`context` 是作用域上下文，`unit` 与其他字段按需再查。
+
+```sql
+SELECT name, setting, context
+FROM pg_catalog.pg_settings
+WHERE name IN (
+  'temp_directory', 'temp_file_encryption', 'max_temp_directory_size',
+  'max_memory', 'threads', 'async_threads',
+  'max_streaming_buffer_size', 'write_buffer_row_group_memory_limit',
+  'write_buffer_row_group_count', 'operator_memory_limit'
+)
+ORDER BY name;
+```
+
+```text
+                name                 |           setting            | context
+-------------------------------------+------------------------------+---------
+ async_threads                       | 96                           | default
+ max_memory                          | 38.3 GiB                     | default
+ max_streaming_buffer_size           | 10.0 MiB                     | default
+ max_temp_directory_size             | 90% of available disk space  | default
+ operator_memory_limit               |                              | default
+ temp_directory                      | /tmp/hyleon-example/hyleon-tmp | default
+ temp_file_encryption                | false                        | default
+ threads                             | 24                           | default
+ write_buffer_row_group_count        | 5                            | default
+ write_buffer_row_group_memory_limit | 314.5 MiB                    | default
+(10 rows)
+```
+
+| 设置 | 作用 | 作用域 | 实测默认值 | 配置文件键 |
+| --- | --- | --- | --- | --- |
+| `temp_directory` | 溢出与临时文件目录，必须是绝对路径 | global | 由 `metadata.path` 所在目录下的 `hyleon-tmp` 推导 | `engine.temp_directory` |
+| `max_temp_directory_size` | 临时目录可占用的空间上限 | global | `90% of available disk space` | `engine.max_temp_directory_size` |
+| `temp_file_encryption` | 临时文件是否加密 | global | `false` | 无 |
+| `max_memory` | 引擎可用的内存上限；别名 `memory_limit` | global | 按机器规格推导 | `engine.memory_limit` |
+| `threads` | 执行线程数；别名 `worker_threads` | global | 按机器规格推导 | `engine.threads` |
+| `async_threads` | 异步线程数，设置时必须同时设 `threads` | global | 按机器规格推导 | `engine.async_threads` |
+| `max_streaming_buffer_size` | 单条流式查询结果的缓冲上限；别名 `streaming_buffer_size` | session | `10.0 MiB` | `engine.max_streaming_buffer_size` |
+| `write_buffer_row_group_memory_limit` | 写出时行组缓冲的字节上限，按 `max_memory` 与 `threads` 派生 | session | `max_memory` 的 20% 除以 `threads` | 无 |
+| `write_buffer_row_group_count` | 写出时行组缓冲的行组数上限 | session | `5` | 无 |
+| `operator_memory_limit` | 单连接排序与哈希表的内存上限，空表示不单独限制 | session | 空 | 无 |
+
+- `temp_directory`、`max_temp_directory_size`、`max_memory`、`threads`、`async_threads` 是 global 作用域：`SET` 之后对之后建立的所有新连接生效；`max_streaming_buffer_size`、`operator_memory_limit` 与 `write_buffer_row_group_*` 只在当前会话生效。
+- 本页示例实例上 `threads` 是 `24`、`max_memory` 是 `38.3 GiB`，`temp_directory` 是 `/tmp/hyleon-example/hyleon-tmp`（元数据文件所在目录下的 `hyleon-tmp`）；部署在别的机器上时这几个值按机器规格与部署目录不同。
+- `temp_directory` 的默认值由部署推导：`metadata.path` 指向元数据存储记录文件，临时目录是它所在目录下的 `hyleon-tmp`。
+- 设置名与布尔、整数、内存字面量的写法规则见 [SQL 设置完整指南](/sql-language/guides/sql-settings/) 第 4 节；本页只给与临时目录和内存相关的取值。
+
+## 2. 读取与修改
+
+先复位本页会用到的设置，确认它们回到默认值：global 设置的 `RESET` 只把本连接看到的值恢复成设置层记录的复位值，不改配置文件，也不撤销别的会话已做的修改。
+
+```sql
+\set VERBOSITY sqlstate
+RESET temp_directory;
+RESET max_temp_directory_size;
+RESET temp_file_encryption;
+RESET max_memory;
+RESET threads;
+RESET async_threads;
+RESET max_streaming_buffer_size;
+SHOW temp_directory;
+SHOW max_memory;
+SHOW threads;
+```
+
+```text
+RESET
+RESET
+RESET
+RESET
+RESET
+RESET
+RESET
+ temp_directory
+----------------
+ .tmp
+(1 row)
+
+ max_memory
+------------
+ 38.3 GiB
+(1 row)
+
+ threads
+---------
+      24
+(1 row)
+```
+
+- 连续执行 `RESET` 后，`SHOW temp_directory` 读到 `.tmp`：这是设置层记录的复位值，不是配置文件推导出的目录；`max_memory`、`threads` 等设置 `RESET` 后回到启动时写入的值。
+- 改会话级设置用 `SET`，读用 `SHOW` 或 `current_setting()`；读多个设置用上面的 `pg_settings` 查询，能一次看到全部。
+- `SHOW` 与 `current_setting` 对未知名称的错误码不同（`42P01` 与 `42704`），按 SQLSTATE 分支的脚本两个都要覆盖，见第 9 节。
+
+`temp_directory` 改成另一个绝对路径后，当前会话立刻看到新值；`RESET` 后读到设置层的复位值 `.tmp`，与启动时推导出的目录不同：
+
+```sql
+\set VERBOSITY sqlstate
+SET temp_directory = '/tmp/hyleon-example/tmpdir';
+SHOW temp_directory;
+SELECT name, setting, source FROM pg_catalog.pg_settings WHERE name = 'temp_directory';
+RESET temp_directory;
+SHOW temp_directory;
+```
+
+```text
+SET
+      temp_directory
+---------------------------
+ /tmp/hyleon-example/tmpdir
+(1 row)
+
+      name      |          setting          | source
+----------------+---------------------------+---------
+ temp_directory | /tmp/hyleon-example/tmpdir | default
+(1 row)
+
+RESET
+ temp_directory
+----------------
+ .tmp
+(1 row)
+```
+
+- `SET temp_directory` 只做字符串赋值：不检查目录是否存在、是否可写，也不创建目录；写一个不存在的路径同样返回 `SET`。
+- `pg_settings.source` 仍是 `default`：`SET` 属于运行期覆盖，不是配置文件来源；来源列区分的是“配置文件写入”与“运行期改写”，不是“本地默认”。
+- `RESET` 后读到的 `.tmp` 是设置层的复位值，不是可用目录；生产脚本里显式 `SET temp_directory` 或配置文件里写 `engine.temp_directory`，不要依赖 `RESET` 之后的值。
+- `temp_directory` 必须是绝对路径；配置文件里写相对路径会在启动校验报错（`engine.temp_directory` 必须绝对），运行期 `SET` 则不做这项检查。
+
+## 3. 临时空间上限
+
+`max_temp_directory_size` 限制临时目录可占用的空间。默认值 `90% of available disk space` 不是固定字节数，而是按所在文件系统的可用空间计算；显式设置后按内存字面量解析并显示为实际单位：
+
+```sql
+\set VERBOSITY sqlstate
+SET max_temp_directory_size = '1GB';
+SHOW max_temp_directory_size;
+SET max_temp_directory_size = '5TB';
+SHOW max_temp_directory_size;
+RESET max_temp_directory_size;
+SHOW max_temp_directory_size;
+```
+
+```text
+SET
+ max_temp_directory_size
+-------------------------
+ 953.6 MiB
+(1 row)
+
+SET
+ max_temp_directory_size
+-------------------------
+ 4.5 TiB
+(1 row)
+
+RESET
+   max_temp_directory_size
+-----------------------------
+ 90% of available disk space
+(1 row)
+```
+
+- `1GB` 显示为 `953.6 MiB`：`G` 按 1000³ 解析、显示按 1024 换算，选值时按二进制单位估算；`5TB` 同理显示为 `4.5 TiB`。
+- `0` 或不是合法内存字面量的值返回 `42601`；设置失败时原值保持不变。
+- 上限只是设置值：达到上限后写临时文件会失败，具体落在哪条语句由查询的写入路径决定；容量规划按上限与磁盘余量一起核对。
+- 目录空间不足时先调大上限或清理目录；不要在共享机器上把上限设成整块盘，临时文件占满磁盘会影响所有 catalog。
+
+## 4. 临时文件加密
+
+`temp_file_encryption` 控制写到临时目录的文件是否加密；默认 `false`。它是运行时开关，不要求重启，也不改变已有文件：
+
+```sql
+\set VERBOSITY sqlstate
+SET temp_file_encryption = true;
+SHOW temp_file_encryption;
+SET temp_file_encryption = false;
+SHOW temp_file_encryption;
+```
+
+```text
+SET
+ temp_file_encryption
+----------------------
+ t
+(1 row)
+
+SET
+ temp_file_encryption
+----------------------
+ f
+(1 row)
+```
+
+- 加密只作用于之后写出的临时文件；之前已经落盘的文件不重写。
+- 临时文件在查询结束与实例退出时清理，但崩溃时可能残留；担心残留内容被读到，就在共享主机上打开加密。
+- 该设置不影响持久数据，也不替代存储层权限与只读挂载的隔离。
+
+## 5. 内存上限与线程
+
+`max_memory` 是引擎可用的内存上限，`memory_limit` 是它的别名，两者读写同一个设置。改小上限后，`write_buffer_row_group_memory_limit` 与 `SHOW max_memory` 一起变化；改回 `RESET` 恢复按机器规格推导的值：
+
+```sql
+\set VERBOSITY sqlstate
+SET threads = 8;
+SHOW threads;
+SET max_memory = '4GB';
+SHOW max_memory;
+SHOW write_buffer_row_group_memory_limit;
+RESET max_memory;
+RESET threads;
+SHOW max_memory;
+SHOW threads;
+```
+
+```text
+SET
+ threads
+---------
+       8
+(1 row)
+
+SET
+ max_memory
+------------
+ 3.7 GiB
+(1 row)
+
+ write_buffer_row_group_memory_limit
+-------------------------------------
+ 84.7 MiB
+(1 row)
+
+RESET
+RESET
+ max_memory
+------------
+ 38.3 GiB
+(1 row)
+
+ threads
+---------
+      24
+(1 row)
+```
+
+- `max_memory` 与 `memory_limit` 是同一设置的两个名字：`SET max_memory` 之后 `SHOW memory_limit` 返回相同值。
+- `write_buffer_row_group_memory_limit` 按 `20% × max_memory ÷ threads` 派生：`4GB` 与 24 线程时是 `30.5 MiB`，把线程降到 8 后变成 `84.7 MiB`；改任一项都会立刻重算。
+- `SET threads` 接受正整数；非整数形式返回 `42601`，非数字字符串返回 `22P02`（见第 9 节）；实例实测接受超过 4096 的值，按物理线程数选值。
+- 设上限后先看 `write_buffer_row_group_memory_limit` 与 `operator_memory_limit`，再安排大聚合、大排序与写出任务；上限太小会在执行期报内存错误，而不是在 `SET` 时。
+
+`max_memory` 与别名一起读时，两列返回同一个值：
+
+```sql
+\set VERBOSITY sqlstate
+SET max_memory = '128MB';
+SHOW max_memory;
+SHOW memory_limit;
+RESET max_memory;
+SET max_memory = '1TB';
+SHOW max_memory;
+RESET max_memory;
+```
+
+```text
+SET
+ max_memory
+------------
+ 122.0 MiB
+(1 row)
+
+ memory_limit
+--------------
+ 122.0 MiB
+(1 row)
+
+RESET
+SET
+ max_memory
+------------
+ 931.3 GiB
+(1 row)
+
+RESET
+```
+
+- `128MB` 显示 `122.0 MiB`、`1TB` 显示 `931.3 GiB`，都是 1000 进制解析、1024 进制显示的结果。
+- 值报不合法时的错误码：不是内存字面量报 `42601`，能解析但小到无法生效报 `53200`（见第 9 节）。
+- 上限设得比实际可用内存还大不会提前报错；物理内存不足由操作系统与引擎在运行期处理，监控里仍要单独看主机内存。
+
+## 6. 写出缓冲与行组
+
+写出数据时，服务端把行缓存在内存里凑成行组再落盘：`write_buffer_row_group_memory_limit` 是字节上限，`write_buffer_row_group_count` 是行组数上限，两者先到者触发落盘。它们随 `max_memory` 与 `threads` 派生，不是独立配置项：
+
+```sql
+\set VERBOSITY sqlstate
+SET max_memory = '4GB';
+SHOW write_buffer_row_group_memory_limit;
+SHOW write_buffer_row_group_count;
+SET threads = 8;
+SHOW write_buffer_row_group_memory_limit;
+RESET threads;
+RESET max_memory;
+SHOW write_buffer_row_group_memory_limit;
+```
+
+```text
+SET
+ write_buffer_row_group_memory_limit
+-------------------------------------
+ 30.5 MiB
+(1 row)
+
+ write_buffer_row_group_count
+------------------------------
+                            5
+(1 row)
+
+SET
+ write_buffer_row_group_memory_limit
+-------------------------------------
+ 84.7 MiB
+(1 row)
+
+RESET
+RESET
+ write_buffer_row_group_memory_limit
+-------------------------------------
+ 314.5 MiB
+(1 row)
+```
+
+- 行组缓冲只出现在写出路径（导入、重建表、追加分区），读查询不会修改这两个值；读侧的内存边界见 `max_streaming_buffer_size` 与 `operator_memory_limit`。
+- 调大 `threads` 会让每个线程分到的行组缓冲变小；大批量写入要同时看行组数与单行组上限，避免行组太碎。
+- `write_buffer_row_group_memory_limit` 与 `write_buffer_row_group_count` 都是会话级设置，`SET` 只影响当前连接；跨连接不共享。
+
+## 7. 作用域与回滚
+
+global 设置在显式事务里 `SET` 之后 `ROLLBACK` 不回退，这是本实例实测的行为；session 设置在 `SET` 后同样不回退：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET temp_file_encryption = true;
+SHOW temp_file_encryption;
+ROLLBACK;
+SHOW temp_file_encryption;
+SET temp_file_encryption = false;
+```
+
+```text
+BEGIN
+SET
+ temp_file_encryption
+----------------------
+ t
+(1 row)
+
+ROLLBACK
+ temp_file_encryption
+----------------------
+ t
+(1 row)
+
+SET
+```
+
+- 事务回滚不撤销 `SET`；需要还原就在 `ROLLBACK` 之后手动 `SET` 回原值或 `RESET`。
+- 全局设置的 `SET` 对之后建立的新连接生效；只影响运行期，不会写回配置文件；重启实例后回到配置文件推导的值。
+
+`max_streaming_buffer_size` 是会话级设置：在事务里改、回滚，值保持新值；别名 `streaming_buffer_size` 与它同义；`RESET` 恢复默认：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+SET max_streaming_buffer_size = '1MiB';
+SHOW max_streaming_buffer_size;
+ROLLBACK;
+SHOW max_streaming_buffer_size;
+SET streaming_buffer_size = '2MiB';
+SHOW max_streaming_buffer_size;
+RESET streaming_buffer_size;
+SHOW max_streaming_buffer_size;
+```
+
+```text
+BEGIN
+SET
+ max_streaming_buffer_size
+---------------------------
+ 1.0 MiB
+(1 row)
+
+ROLLBACK
+ max_streaming_buffer_size
+---------------------------
+ 1.0 MiB
+(1 row)
+
+SET
+ max_streaming_buffer_size
+---------------------------
+ 2.0 MiB
+(1 row)
+
+RESET
+ max_streaming_buffer_size
+---------------------------
+ 10.0 MiB
+(1 row)
+```
+
+- `streaming_buffer_size` 是 `max_streaming_buffer_size` 的别名；两个名字写同一个值。
+- 流式结果缓冲控制单条查询结果在服务端积压的字节数；超过后服务端等待客户端拉取，而不是把结果全留在内存里。
+- `operator_memory_limit` 为空表示不单独限制；需要限制单连接的排序与哈希内存时显式 `SET operator_memory_limit = '256MB'`，以当前实例接受的值为准。
+
+## 8. 外部文件缓存与临时目录
+
+读取远程文件时，服务端会把读到的块缓存在内存里；`enable_external_file_cache` 控制是否缓存，`external_file_cache_spill` 控制被淘汰的块是否写到临时目录。默认开启缓存、不溢出；关掉缓存后同样的查询结果不变：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW enable_external_file_cache;
+SHOW external_file_cache_spill;
+SHOW external_file_cache_local_max_block_size;
+SELECT id, kind FROM read_csv('/tmp/hyleon-example/tmpdir/events.csv') ORDER BY id;
+SET enable_external_file_cache = false;
+SELECT id, kind FROM read_csv('/tmp/hyleon-example/tmpdir/events.csv') ORDER BY id;
+RESET enable_external_file_cache;
+```
+
+```text
+ enable_external_file_cache
+----------------------------
+ t
+(1 row)
+
+ external_file_cache_spill
+---------------------------
+ f
+(1 row)
+
+ external_file_cache_local_max_block_size
+------------------------------------------
+                                    16384
+(1 row)
+
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+SET
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+RESET
+```
+
+- 上面读的是本地文件；`cache_local_files` 默认 `false`，本地文件默认不进缓存，所以 `enable_external_file_cache` 的开关对这条查询没有可见差别，两段输出相同。
+- 远程文件（对象存储、HTTP）始终走缓存；`external_file_cache_spill = true` 时，被淘汰的块写到 `temp_directory` 而不是直接丢掉，下次读优先从临时目录取。
+- `temp_directory` 不可写或空间上限已满时，溢出写临时目录会失败；打开 `external_file_cache_spill` 前先确认目录与 `max_temp_directory_size`。
+- 块大小与缓存校验模式的设置见[配置索引](/appendixes/config-index/)的 `external_file_cache_*` 行；本地与远程的块上限默认不同。
+
+## 9. 错误分支与 SQLSTATE
+
+| 场景 | 实测 SQLSTATE | 说明 |
+| --- | --- | --- |
+| `max_memory` 不是内存字面量（如 `abc`） | `42601` | 解析失败；原值不变 |
+| `max_memory` 能解析但小到无法生效（如 `10B`） | `53200` | 内存上限无法应用；原值不变 |
+| `max_temp_directory_size` 不是合法内存字面量或为 `0` | `42601` | 解析失败；原值不变 |
+| `threads` 为 `0` 或不是整数 | `42601` | 解析失败；原值不变 |
+| `threads` 是非数字字符串（如 `four`） | `22P02` | 类型转换失败；原值不变 |
+| `SET` 未知设置名 | `42704` | 与 `current_setting()` 相同 |
+| `SHOW` 未知设置名 | `42P01` | 按对象名解析 |
+| 超出 `max_execution_time` 的执行 | `57014` | 查询被取消；`max_execution_time` 单位毫秒，`0` 不限 |
+| 内存不足以完成当前操作 | `53200` | 缩小批量、降低并发或调大 `max_memory` |
+
+非法字面量、无法生效的上限、非法线程数都返回错误且不修改原值：`max_memory` 不是内存字面量返回 `42601`，能解析但小到无法应用的值返回 `53200`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+SET max_memory = 'abc';
+```
+
+```text
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 53200
+SET max_memory = '10B';
+```
+
+```text
+ERROR:  53200
+```
+
+```sql
+\set VERBOSITY sqlstate
+SHOW max_memory;
+```
+
+```text
+ max_memory
+------------
+ 38.3 GiB
+(1 row)
+```
+
+`threads` 为 `0` 返回 `42601`，写非数字字符串返回 `22P02`；`max_temp_directory_size` 为 `0` 返回 `42601`。三者都不改动原值：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+SET threads = 0;
+```
+
+```text
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SET threads = 'four';
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+SET max_temp_directory_size = '0';
+```
+
+```text
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+SHOW threads;
+SHOW max_temp_directory_size;
+```
+
+```text
+ threads
+---------
+      24
+(1 row)
+
+   max_temp_directory_size
+-----------------------------
+ 90% of available disk space
+(1 row)
+```
+- 同一类非法输入的错误码不同：`abc` 是解析层面的 `42601`，`four` 是类型转换层面的 `22P02`；脚本按 SQLSTATE 分支时两者都要覆盖。
+- 每条失败语句之后的原值都没有变化；不要靠“设置失败后值可能被改”设计重试逻辑。
+- `max_execution_time` 是会话级设置，`1000` 表示 1 秒，`0` 表示不限；超时以 `57014` 结束查询，见[错误码](/appendixes/errors/)。
+
+`max_execution_time` 生效时，长查询会被取消并返回 `57014`；默认 `0` 不限制：
+
+```sql
+\set VERBOSITY sqlstate
+SHOW max_execution_time;
+SET max_execution_time = 1000;
+SHOW max_execution_time;
+SET max_execution_time = 0;
+SHOW max_execution_time;
+```
+
+```text
+ max_execution_time
+--------------------
+                  0
+(1 row)
+
+SET
+ max_execution_time
+--------------------
+               1000
+(1 row)
+
+SET
+ max_execution_time
+--------------------
+                  0
+(1 row)
+```
+
+- `max_execution_time` 只作用于查询执行时间，不包含排队与等待客户端的时间；需要超时的业务查询在会话级设置，不改全局。
+- 超时返回 `57014`，与客户端取消同一个 SQLSTATE；重试前确认查询幂等。
+
+## 10. 限制
+
+| 限制 | 实测行为 | 替代做法 |
+| --- | --- | --- |
+| `temp_directory` 不做存在性与可写性检查 | `SET` 任意字符串都返回 `SET`；写临时文件时才失败 | 选已存在且可写的绝对路径，并用配置文件固定 |
+| `RESET temp_directory` 后读到的是 `.tmp` | 不是可用目录 | 显式 `SET` 或写配置文件，不依赖 `RESET` |
+| 事务回滚不撤销 `SET` | 全局与会话设置都保持新值 | 回滚后手动 `SET` 回原值 |
+| `max_memory` 上限不提前校验 | 设得过头在运行期才报错 | 按主机内存与并发连接数估算 |
+| 内存单位按 1000 进制解析、1024 进制显示 | `1GB` 显示 `953.6 MiB` | 按二进制单位写值，避免误解 |
+| `operator_memory_limit` 默认为空 | 不单独限制单连接中间结果 | 需要时显式设置 |
+| 外部文件缓存块大小本地与远程不同 | 本地默认 16384 字节，远程默认 2097152 字节 | 按部署的网络与文件大小调整 |
+| `external_file_cache_spill` 依赖临时目录 | 目录不可写时溢出失败 | 先确认 `temp_directory` 与空间上限 |
+| 线程数超过 4096 的 `SET` | 实例实测返回 `SET` 并接受该值 | 按物理核数选值，不要超过实际线程数 |
+| 引擎内存上限不是硬隔离 | 不阻止其他进程占用主机内存 | 主机层面设置 cgroup 与监控 |
+
+- 内存与临时目录设置只影响运行期行为，不改变持久数据；改配置前先记录当前值，便于变更后核对。
+- `max_memory` 是引擎可用内存上限，不是每个连接的上限；并发连接多时，单连接能用的内存取决于同时执行的查询数与工作负载。
+- 临时目录与数据目录分开更安全：临时目录放在本地盘，数据目录放在共享存储；空间上限按本地盘余量设置。
+- 临时文件在查询结束与实例退出时清理；实例崩溃时残留文件由下次启动清理，不要手动删除正在运行的实例的临时目录。
+
+## 11. 核对与清理
+
+核对设置是否回到默认，并清理本页示例文件与示例库：
+
+```sql
+\set VERBOSITY sqlstate
+RESET temp_directory;
+SHOW temp_directory;
+SHOW max_memory;
+SHOW threads;
+SHOW max_streaming_buffer_size;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+RESET
+ temp_directory
+----------------
+ .tmp
+(1 row)
+
+ max_memory
+------------
+ 38.3 GiB
+(1 row)
+
+ threads
+---------
+      24
+(1 row)
+
+ max_streaming_buffer_size
+---------------------------
+ 10.0 MiB
+(1 row)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- 示例目录 `/tmp/hyleon-example/tmpdir` 与 `/tmp/hyleon-example/analytics` 在服务端文件系统上；实例退出后可以删除。
+- `SHOW DATABASES` 只剩 `hyleon`、`hyleon_ro` 与 `system` 三个 catalog 时，说明示例库已清理；不要删默认 catalog。
+- 核对后把会话级设置 `RESET`，把 global 设置设回部署值；需要长期生效的值写进配置文件并重启。
+
+## 相关
+
+- [SQL 设置完整指南](/sql-language/guides/sql-settings/)
+- [服务端配置与启动校验指南](/sql-language/guides/server-configuration/)
+- [数据集写入与扫描调优设置指南](/sql-language/guides/dataset-tuning-settings/)
+- [直接查询文件完整指南](/sql-language/guides/query-files-directly/)
+- [数据维护完整指南](/sql-language/guides/data-maintenance/)
+- [配置参考](/administration/configuration/)
+- [配置索引](/appendixes/config-index/)
+- [错误码](/appendixes/errors/)
+- [表函数](/sql-language/functions-and-operators/table-functions/)
+- [SQL 语言指南](/sql-language/guides/)

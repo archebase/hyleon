@@ -1,0 +1,410 @@
+---
+title: 观测与健康检查
+description: 用可重跑的准备块、连接与版本检查、catalog 与对象状态、空间三项口径、索引覆盖、统计摘要、错误分支与告警判据做日常巡检。
+sidebar:
+  order: 55
+---
+
+## 本章范围
+
+本页讲运维每天要看什么：怎么确认服务可用、怎么核对 catalog 与对象、怎么读空间三项口径、怎么看索引覆盖与统计摘要、怎么把这些观察变成告警。每一步都能在同一个隔离实例上从上到下重跑，并附实测输出。语句语法见 [SHOW 语句](/sql-language/other-statements/show-shortcuts/) 与 [ANALYZE TABLE](/sql-language/other-statements/analyze-table/)，完整的管理页说明见[监控](/administration/monitoring/)。
+
+输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。版本字符串里的 build id、`SHOW DATABASES` 里的部署路径、字节数、fragment 编号、数据集版本与快照编号随实例、数据与执行次数变化；正文只解释字段口径，示例里的具体数值不是契约。比较基线时取同一实例、同一数据窗口。
+
+## 1. 准备：可重跑的一组对象
+
+后面的步骤都围绕 `analytics` 库里的 `public.events` 表（2 列 2 行）和 `events_idx` 索引。这个准备块让整页可重跑：切回默认 catalog `hyleon`，清掉上一轮留下的库和对象，再一次性建库、建表、写入两行、建索引并写统计摘要：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second');
+CREATE INDEX events_idx ON analytics.public.events USING BTREE (label);
+ANALYZE TABLE analytics.public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      40539 | lance-version:000000000004
+(1 row)
+```
+
+- `DROP DATABASE` 只打 tombstone，`PURGE DATABASE` 才移除行与文件，所以后面的 `CREATE DATABASE IF NOT EXISTS` 总是从空位置开始。
+- `DROP TABLE` 与 `PURGE TABLE` 在建表前清掉旧表和文件；只 `DROP TABLE` 会留下 `dropped` 对象，第 3 节的计数就不干净。
+- `CREATE INDEX` 行里的 `MetricsJSON` 与 `ANALYZE TABLE` 的七列摘要是实测值：数据集版本、`size_bytes`、`disk_bytes` 与 `snapshot_id` 每次写入或维护都会变。
+
+## 2. 最小健康检查
+
+可用性检查只做最轻的连接与查询：连接成功说明进程在监听、认证与 catalog 都正常；`SELECT 1` 验证服务端能执行查询。把版本一起取回来，便于把结果绑定到具体版本：
+
+```sql
+SELECT version();
+SELECT 1 AS connected;
+SELECT current_database(), current_schema();
+```
+
+```text
+                "version"()
+-------------------------------------------
+ PostgreSQL 16.0 (Hyleon v0.1.0-8f44f7e948)
+(1 row)
+
+ connected
+-----------
+         1
+(1 row)
+
+ current_database() | current_schema()
+--------------------+------------------
+ hyleon              | public
+(1 row)
+```
+
+- `version()` 的文本随版本调整，示例是验证实例上的输出；判断兼容性看 `server_version` 参数，不解析这段文本。
+- `current_database()` 与 `current_schema()` 用来确认会话落在预期的 catalog 与 schema；应用连接池常连错库或 schema。
+- 探针只跑这一组查询；catalog、对象、空间与统计按需执行，不要把重查询带进健康检查。
+- `SELECT 1 AS connected` 只返回一行整数、不碰任何表，默认 catalog 为空时也能用。
+
+## 3. catalog 与对象清单
+
+清单从 catalog 本身看起：`pg_database` 列出每个注册的 catalog 及其归属与状态，按 `datname` 排序结果稳定。`SHOW DATABASES` 多一列挂载的 `location`，取值随部署而定：
+
+```sql
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+```
+
+- `ownership` 是部署声明，不是权限表：`managed` 表示部署拥有，`read-only` 表示只读共享；`system` 没有归属值。
+- `state` 为 `live` 表示可用；`pg_database` 只列 `live` 的库，`DROP DATABASE` 之后按名查不到该行，`dropped` 的库记录在 `pg_relations` 的 `database` 行里看到，等待 `RESTORE` 或 `PURGE`。
+- `SHOW DATABASES` 的 `location` 列显示部署挂载的位置，其输出顺序是部署顺序，不固定。
+
+`pg_relations` 列出当前实例元数据存储里的全部对象与状态，按类型计数能确认“对象数量与类型符合预期”：
+
+```sql
+SELECT object_name, object_type, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, object_name;
+SELECT object_type, count(*) AS objects FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' GROUP BY object_type ORDER BY object_type;
+```
+
+```text
+ object_name | object_type | state
+-------------+-------------+-------
+ analytics   | database    | live
+ public      | schema      | live
+ events      | table       | live
+(3 rows)
+
+ object_type | objects
+-------------+---------
+ database    |       1
+ schema      |       1
+ table       |       1
+(3 rows)
+```
+
+- `object_type` 计数里出现 `table` 行说明表已建；有 `dropped` 状态就说明有 tombstone 等待 `RESTORE` 或 `PURGE`，`PURGE` 后行会消失。
+- `SHOW TABLES` 只列 `live` 的表并给出位置；看 `dropped` 对象用 `pg_relations` 或 `SHOW TABLES ... INCLUDE DROPPED`：
+
+```sql
+USE analytics;
+SHOW TABLES FROM analytics.public;
+```
+
+```text
+SET
+  name  | state |                 location
+--------+-------+-------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- 如果预期有 N 张表而计数不是 N，先看 `state` 是否 `live`，再看 `location` 是否指向部署挂载的位置。
+- `pg_relations` 把对象层级（`database`、`schema`、`table`）并列列出；少一行就是少了对象，不是筛选条件的问题。
+
+## 4. 空间三项口径
+
+空间在查询时从数据集元信息计算，不落库。三个口径分别回答“当前版本引用多少”“数据集前缀占多少”“下一次回收能收回多少”：
+
+```sql
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       1670 |       40539 |               769
+(1 row)
+```
+
+- `pg_relation_size` 是当前版本引用的文件字节；`pg_total_relation_size` 是数据集前缀下全部文件，含旧版本与删除文件；`pg_reclaimable_bytes` 是下一次 `VACUUM` 会移除的字节，`VACUUM` 后为 0。
+- 表名按限定名文本传入；三部分名加 `::regclass` 会返回空值。
+- 三个值都随数据量与执行次数变化，示例只表示列名与量级；对比基线取同一实例同一数据窗口。
+- 本实例上准备块刚跑完时 `reclaimable_bytes` 非 0，因为 `ANALYZE TABLE` 与建索引留下了旧版本；执行 [空间与回收操作](/tutorial/admin-space-and-maintenance/) 里的 `VACUUM` 后归 0。
+
+## 5. 索引覆盖
+
+索引是派生结构，观测要看“索引在不在”“覆盖了哪些 fragment”“有没有未覆盖的部分”。先看 `SHOW INDEXES`，再查 `pg_catalog.hyleon_index`：
+
+```sql
+USE analytics;
+SHOW INDEXES FROM analytics.public.events;
+SELECT index_name, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | label   |            2 |       1462 | {}
+(1 row)
+
+ index_name | covered_fragments | uncovered_fragments
+------------+-------------------+---------------------
+ events_idx | {0}               | {}
+(1 row)
+```
+
+- `SHOW INDEXES` 的列是 `index_name`、`index_type`、`columns`、`rows_indexed`、`size_bytes` 与 `details`；`rows_indexed` 与 `size_bytes` 来自与当前版本同步的元信息。
+- `covered_fragments` 与 `uncovered_fragments` 是 fragment 编号列表；存在未覆盖时 `rows_indexed` 只统计已覆盖 fragment 里的活跃行，未覆盖的仍要扫描。
+- 索引不存在时 `SHOW INDEXES` 只有空表头与 `(0 rows)`，建好后出现一行；删掉索引后两项列表又都为空：
+
+```sql
+USE analytics;
+DROP INDEX events_idx;
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+```
+
+- `MetricsJSON` 里的 `dataset_version_*`、`size_bytes`、`tasks` 随实例、数据与执行次数变化；只看含义，不看具体数值。
+- 索引和它的表共用 fragment 编号：维护后覆盖的 fragment 编号会变，索引是最新的时 `uncovered_fragments` 仍为空。
+
+## 6. 统计摘要
+
+`ANALYZE TABLE` 为当前版本写一行统计摘要，规划时的行数估算来自它。写完或改完数据后跑一次，并把摘要放进巡检记录：
+
+```sql
+USE analytics;
+ANALYZE TABLE analytics.public.events;
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         2 |              1 |      40539 | lance-version:000000000004
+(1 row)
+```
+
+- `row_count`、`fragment_count` 与 `disk_bytes` 是分析时的快照；`snapshot_id` 每个版本都变，用来把摘要绑定到一个快照。
+- 统计不会自动刷新：写完数据没跑 `ANALYZE TABLE`，估算仍用旧分布。
+- 文本输出里的列宽随版本变化，照抄前重新采集。摘要固定七列：`catalog`、`schema`、`table`、`row_count`、`fragment_count`、`disk_bytes`、`snapshot_id`。
+- 每个 `(catalog, schema, table)` 只有一行；重跑覆盖旧行，不会追加。
+
+## 7. 观测查询的错误分支
+
+大部分巡检查询在对象缺失时返回空结果而不是报错，少数语句会直接失败；告警前要分清是哪一种：
+
+```sql
+SELECT object_name FROM pg_catalog.pg_relations
+WHERE catalog_name = 'no_such_catalog' ORDER BY object_name;
+SHOW TABLES FROM no_such_catalog.public;
+```
+
+```text
+ object_name
+-------------
+(0 rows)
+
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT pg_relation_size('analytics.public.no_such_table') AS live_bytes;
+```
+
+```text
+SET
+ live_bytes
+------------
+
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+ANALYZE TABLE analytics.public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+USE analytics;
+SHOW INDEXES FROM analytics.public.no_such_table;
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+```
+
+- catalog 不存在时 `pg_relations` 与 `SHOW TABLES` 返回带表头与 `(0 rows)` 的空结果集，不是报错；告警应按计数归零，不是按查询失败。
+- `pg_relation_size` 对不存在的表返回一行 `NULL`，不抛错；需要区分“对象缺失”与“对象为空”时判断 `live_bytes IS NULL`。
+- `ANALYZE TABLE` 对不存在的表报 `42P01`；`SHOW INDEXES` 对不存在的表返回空的六列表头。
+- `USE analytics` 之后 `pg_relation_size('events')` 也能按会话当前 schema 解析；不带库名的名字走当前 schema，所以裸名之前先 `USE` 固定 catalog。
+
+## 8. 从观测到告警的判据
+
+| 观察项 | 健康 | 告警信号 | 下一步 |
+| --- | --- | --- | --- |
+| `SELECT 1` 探针 | 持续成功 | 超时、连接被拒 | 查进程状态、认证与网络策略 |
+| `pg_database.state` | 全是 `live` | 库行消失、`SHOW DATABASES` 变短 | 对同名库查 `pg_relations`，确认是谁删的，决定 `RESTORE` 还是 `PURGE` |
+| `pg_relations.state` | 全是 `live` | 意外出现 `dropped` | 确认是谁删的，决定 `RESTORE` 还是 `PURGE` |
+| `pg_reclaimable_bytes` | 低且稳定 | 只升不降 | 查 `VACUUM` 排期与窗口执行 |
+| `hyleon_index.uncovered_fragments` | 为空 | 非空 | 建索引或重跑索引维护模式 |
+| `ANALYZE TABLE` 摘要 | 行数与实际一致且新鲜 | 陈旧或不一致 | 写入后安排统计刷新 |
+| `SHOW TABLES` | 数量与类型符合预期 | 多表或少表 | 对照对象清单与近期变更 |
+
+- 告警必须可行动：每条带入口、级别、runbook 链接与恢复条件。
+- 抑制与恢复规则要写清楚；上线前在预发环境演练阈值。
+- 值班人与升级路径固定；记录事故时间线。
+- 空结果本身不是告警：计数归零才是告警，从未有过对象的 system catalog 查询返回空是预期。
+
+## 9. 巡检命令速查
+
+| 用途 | 命令 | 输出说明 |
+| --- | --- | --- |
+| 连接与版本 | `SELECT 1 AS connected;`、`SELECT version();` | 单行；版本文本随发布变化 |
+| catalog 列表 | `SHOW DATABASES`、`SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname` | catalog 与状态；`pg_database` 只列 live，dropped 的库查 `pg_relations` |
+| 对象与状态 | `SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_name` | live / dropped |
+| 表位置 | `SHOW TABLES FROM analytics.public` | 名称、状态与位置 |
+| 空间 | `pg_relation_size`、`pg_total_relation_size`、`pg_reclaimable_bytes` | 三项口径 |
+| 索引 | `SHOW INDEXES FROM ...`、`pg_catalog.hyleon_index` | 已覆盖与未覆盖 fragment |
+| 统计 | `ANALYZE TABLE ...` | 七列摘要 |
+
+## 10. 清理示例对象
+
+本页会创建 `analytics` 与 `public.events`；巡检结束就清理掉，下一轮从准备块重新开始：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+```
+
+- 先 `DROP DATABASE` 再 `PURGE DATABASE` 会移除元数据存储行与位置上的文件；`IF EXISTS` 让这段可以安全重跑。
+- `PURGE` 之后 `analytics` 行从 `pg_database` 消失，随后的清单查询返回空。
+- 如果 `analytics` 来自部署配置而不是 `CREATE DATABASE` 建的，删除会被拒绝或失败；名字本来不存在时 `IF EXISTS` 仍返回 `ok`。
+
+## 11. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 巡检会改数据吗 | 检查查询只读元信息与当前版本统计；`ANALYZE TABLE` 会写一行摘要 |
+| 为什么空间数字每次都不同 | 字节随写入、压实与回收变化；只在同一窗口内比较 |
+| 统计摘要不更新怎么办 | 写入或变更后手工跑 `ANALYZE TABLE`；后台不会自动刷新 |
+| `SHOW INDEXES` 为空是什么意思 | 表还没有索引；建好后出现一行，部分覆盖仍要核对 |
+| 为什么 `object_name` 和 `catalog_name` 都是 `analytics` | `pg_relations` 按库、schema、表三层列对象 |
+| 为什么对象缺失返回空表而不是报错 | 清单查询按名字过滤返回 `(0 rows)`；只有 `ANALYZE TABLE` 这类语句报 `42P01` |
+
+## 相关
+
+- [运维操作总览](/tutorial/admin-operations-overview/)
+- [空间与回收操作](/tutorial/admin-space-and-maintenance/)
+- [监控](/administration/monitoring/)
+- [SHOW 语句](/sql-language/other-statements/show-shortcuts/)
+- [ANALYZE TABLE](/sql-language/other-statements/analyze-table/)
+- [system catalog 与元数据](/tutorial/system-catalogs/)

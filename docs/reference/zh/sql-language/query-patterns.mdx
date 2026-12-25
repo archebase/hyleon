@@ -1,0 +1,1139 @@
+---
+title: 查询写法速查
+description: 常见查询写法：去重计数、分组取前几、行转列、时间分桶、窗口、缺失值、JSON、数组、正则、分页、占比与错误分支，每条给出语句与实测输出。
+sidebar:
+  order: 7
+---
+
+## 本页范围
+
+本页按“想做什么”列常见写法：每条给一条示例 SQL、在示例数据上实测的输出与要点。示例基于 `analytics.public.events`，表与数据见下节，输出用 `psql -X -P pager=off` 捕获并去掉行尾空格；换一份数据输出会不同。函数可用性以[函数索引](/appendixes/function-index/)为准。调优方法与索引配合见[查询调优](/sql-language/query-tuning/)，表结构见[数据建模](/sql-language/data-modeling/)，逐函数示例见[函数指南](/sql-language/function-guides/)。
+
+## 示例数据
+
+```sql
+CREATE OR REPLACE TABLE public.events (
+  id BIGINT,
+  device_id BIGINT,
+  kind VARCHAR,
+  occurred_at TIMESTAMP WITH TIME ZONE,
+  payload JSON,
+  tags VARCHAR[]
+);
+INSERT INTO public.events VALUES
+ (1, 1, 'alarm',  '2026-07-01 08:00:00+00', '{"user":"alice","tags":["a","b"]}', ['a','b']),
+ (2, 1, 'normal', '2026-07-01 09:00:00+00', '{"user":"bob","tags":["b"]}', ['b']),
+ (3, 2, 'alarm',  '2026-07-01 10:00:00+00', '{"user":"carol","tags":[]}', []),
+ (4, 2, 'normal', '2026-07-02 08:30:00+00', '{"user":"dave"}', ['c']),
+ (5, 1, 'alarm',  '2026-07-02 11:00:00+00', '{"user":"erin","tags":["a"]}', ['a']),
+ (6, 2, 'normal', '2026-07-02 12:00:00+00', '{"user":"frank","tags":["a","b"]}', ['a','b']),
+ (7, 1, NULL,     '2026-07-03 07:00:00+00', NULL, []),
+ (8, 2, 'alarm',  '2026-07-03 09:00:00+00', '{"user":"grace","tags":["c"]}', ['c']);
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     8
+(1 row)
+
+INSERT 0 8
+```
+
+- 表在 `analytics` 库的 `public` schema 下；未建库时先完成[创建第一个数据库](/tutorial/databases/)。`CREATE OR REPLACE TABLE` 让准备块可以重复执行。
+- 数据有 2 台设备、3 种负载（含 1 行 NULL 的 `kind`）、3 天时间范围；`payload` 里有一行是 NULL（`id = 7`），`tags` 有空的列表。
+- 同一设备的 `occurred_at` 各不相同，便于演示 `LAG` 与翻页。
+- 你的表结构与数据不同时，输出会不同；把输出块换成实测结果再提交。
+
+整体形态如下，后面的写法只取需要的列：
+
+```sql
+SELECT id, device_id, kind, occurred_at, payload, tags
+FROM public.events
+ORDER BY id;
+```
+
+```text
+ id | device_id |  kind  |      occurred_at       |              payload              | tags
+----+-----------+--------+------------------------+-----------------------------------+-------
+  1 |         1 | alarm  | 2026-07-01 08:00:00+00 | {"tags":["a","b"],"user":"alice"} | {a,b}
+  2 |         1 | normal | 2026-07-01 09:00:00+00 | {"tags":["b"],"user":"bob"}       | {b}
+  3 |         2 | alarm  | 2026-07-01 10:00:00+00 | {"tags":[],"user":"carol"}        | {}
+  4 |         2 | normal | 2026-07-02 08:30:00+00 | {"user":"dave"}                   | {c}
+  5 |         1 | alarm  | 2026-07-02 11:00:00+00 | {"tags":["a"],"user":"erin"}      | {a}
+  6 |         2 | normal | 2026-07-02 12:00:00+00 | {"tags":["a","b"],"user":"frank"} | {a,b}
+  7 |         1 |        | 2026-07-03 07:00:00+00 |                                   | {}
+  8 |         2 | alarm  | 2026-07-03 09:00:00+00 | {"tags":["c"],"user":"grace"}     | {c}
+(8 rows)
+```
+
+- JSON 列按实测照录：键的顺序与写入顺序不同（服务端重新序列化），内容对比时按 JSON 语义而不是字符串顺序。
+- NULL 的 `kind` 与 NULL 的 `payload` 在表格里都显示为空白；要区分空串与 NULL 见“缺失值处理”。
+
+## 去重计数
+
+```sql
+SELECT COUNT(DISTINCT device_id) AS devices, COUNT(DISTINCT kind) AS kinds
+FROM analytics.public.events;
+```
+
+```text
+ devices | kinds
+---------+-------
+       2 |     2
+(1 row)
+```
+
+- `COUNT(DISTINCT ...)` 对 NULL 不计数：`kind` 有 3 种取值但含 1 行 NULL，所以是 2。
+- 去重计数多列时，先拼键再计数，或先分组再计数。
+- 大表上多列去重计数的代价高，确认是否真的需要精确值。
+
+## 行数与非空计数
+
+```sql
+SELECT COUNT(*) AS rows, COUNT(kind) AS with_kind,
+       COUNT(*) FILTER (WHERE kind = 'alarm') AS alarms
+FROM analytics.public.events;
+```
+
+```text
+ rows | with_kind | alarms
+------+-----------+--------
+    8 |         7 |      4
+(1 row)
+```
+
+- `COUNT(*)` 计所有行，`COUNT(kind)` 计非 NULL 行，两者之差就是 NULL 行数。
+- `FILTER (WHERE ...)` 只统计满足条件的行，未命中时返回 0。
+- 不带别名的 `COUNT(*)` 列名是 `count_star()`，写输出块前照实测抄写。
+
+## 分组取前几
+
+```sql
+SELECT device_id, kind, COUNT(*) AS n
+FROM analytics.public.events
+GROUP BY device_id, kind
+QUALIFY ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY COUNT(*) DESC, kind) <= 3
+ORDER BY device_id, n DESC, kind;
+```
+
+```text
+ device_id |  kind  | n
+-----------+--------+---
+         1 | alarm  | 2
+         1 | normal | 1
+         1 |        | 1
+         2 | alarm  | 2
+         2 | normal | 2
+(5 rows)
+```
+
+- `QUALIFY` 直接过滤窗口结果，省掉一层子查询。
+- 窗口的 `ORDER BY` 要有确定的排序键，并列时用业务键打破平局；示例里设备 1 的 `normal` 与 NULL 并列，按 `kind` 排序把 `normal` 排在 NULL 前。
+- 等价写法：子查询里算 `ROW_NUMBER` 再在外层过滤。
+
+取每组最新的一行，可以用窗口子查询或 `DISTINCT ON`：
+
+```sql
+SELECT id, device_id, kind, occurred_at
+FROM (
+  SELECT id, device_id, kind, occurred_at,
+         ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY occurred_at DESC, id DESC) AS rn
+  FROM analytics.public.events
+) t
+WHERE rn = 1
+ORDER BY device_id;
+```
+
+```text
+ id | device_id | kind  |      occurred_at
+----+-----------+-------+------------------------
+  7 |         1 |       | 2026-07-03 07:00:00+00
+  8 |         2 | alarm | 2026-07-03 09:00:00+00
+(2 rows)
+```
+
+```sql
+SELECT DISTINCT ON (device_id) device_id, id, occurred_at
+FROM analytics.public.events
+ORDER BY device_id, occurred_at DESC;
+```
+
+```text
+ device_id | id |      occurred_at
+-----------+----+------------------------
+         1 |  7 | 2026-07-03 07:00:00+00
+         2 |  8 | 2026-07-03 09:00:00+00
+(2 rows)
+```
+
+- 两种写法都要在排序里加唯一列（这里是 `id`）打破并列，否则同时间戳时结果不确定。
+- `DISTINCT ON` 的 `ORDER BY` 必须以 `DISTINCT ON` 的表达式开头。
+
+## 行转列
+
+```sql
+SELECT device_id,
+       COUNT(*) FILTER (WHERE kind = 'alarm') AS alarms,
+       COUNT(*) FILTER (WHERE kind = 'normal') AS normals
+FROM analytics.public.events
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+ device_id | alarms | normals
+-----------+--------+---------
+         1 |      2 |       1
+         2 |      2 |       2
+(2 rows)
+```
+
+- `FILTER (WHERE ...)` 只统计满足条件的行，未命中时计数为 0。
+- 也可以用 `SUM(CASE WHEN ... THEN 1 ELSE 0 END)`。
+- 条件种类多时行转列会让列数膨胀，考虑保留长表再用应用层透视。
+
+## 分组过滤
+
+```sql
+SELECT kind, COUNT(*) AS n
+FROM analytics.public.events
+GROUP BY kind
+HAVING COUNT(*) >= 2
+ORDER BY n DESC, kind;
+```
+
+```text
+  kind  | n
+--------+---
+ alarm  | 4
+ normal | 3
+(2 rows)
+```
+
+- `WHERE` 在分组前过滤行，`HAVING` 在分组后过滤组；这里用 `HAVING`。
+- 分组键里的 NULL 自成一组；不需要 NULL 组时在 `WHERE` 里先排除。
+
+## 分组小计
+
+```sql
+SELECT kind, COUNT(*) AS n, GROUPING(kind) AS is_total
+FROM analytics.public.events
+GROUP BY ROLLUP (kind)
+ORDER BY is_total, kind NULLS LAST, n DESC;
+```
+
+```text
+  kind  | n | is_total
+--------+---+----------
+ alarm  | 4 |        0
+ normal | 3 |        0
+        | 1 |        0
+        | 8 |        1
+(4 rows)
+```
+
+- `ROLLUP (kind)` 额外给出总计行：`is_total = 1` 的那行是总计（`n = 8`），`n = 1` 的是 `kind` 为 NULL 的分组。
+- 不选 `GROUPING(kind)` 时两行 `kind` 都显示为空白，顺序也不确定；用 `GROUPING` 区分汇总行与 NULL 组，再按它排序就能得到固定输出。
+- 不需要总计行时直接用普通 `GROUP BY`；需要按多个维度小计用 `GROUP BY ROLLUP (a, b)`，每个层级都会有空白行，同样用 `GROUPING` 区分。
+
+## 每组的首末时间
+
+```sql
+SELECT device_id, min(occurred_at) AS first_seen, max(occurred_at) AS last_seen
+FROM analytics.public.events
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+ device_id |       first_seen       |       last_seen
+-----------+------------------------+------------------------
+         1 | 2026-07-01 08:00:00+00 | 2026-07-03 07:00:00+00
+         2 | 2026-07-01 10:00:00+00 | 2026-07-03 09:00:00+00
+(2 rows)
+```
+
+- `min`/`max` 对时间类型直接可用，忽略 NULL。
+- 要同时取首末时间对应的整行，用窗口函数或 `arg_min`/`arg_max`。
+
+## 时间分桶
+
+```sql
+SELECT date_trunc('day', occurred_at) AS day, COUNT(*) AS n
+FROM analytics.public.events
+GROUP BY 1
+ORDER BY day;
+```
+
+```text
+          day           | n
+------------------------+---
+ 2026-07-01 00:00:00+00 | 3
+ 2026-07-02 00:00:00+00 | 3
+ 2026-07-03 00:00:00+00 | 2
+(3 rows)
+```
+
+- `date_trunc` 的字段名大小写不敏感；`GROUP BY 1` 按第一列分组。
+- 需要固定时区时，先显式转换到会话时区或目标时区再截断。
+- 按周截断要确认 ISO 周还是日历周。
+
+按周分桶，8 行都落在 2026-06-29 这一周（周一是起点）：
+
+```sql
+SELECT date_trunc('week', occurred_at) AS week, COUNT(*) AS n
+FROM analytics.public.events
+GROUP BY 1
+ORDER BY week;
+```
+
+```text
+          week          | n
+------------------------+---
+ 2026-06-29 00:00:00+00 | 8
+(1 row)
+```
+
+时间范围过滤用半开区间，避免边界重复或遗漏：
+
+```sql
+SELECT id, occurred_at
+FROM analytics.public.events
+WHERE occurred_at >= TIMESTAMP WITH TIME ZONE '2026-07-02 00:00:00+00'
+  AND occurred_at < TIMESTAMP WITH TIME ZONE '2026-07-03 00:00:00+00'
+ORDER BY occurred_at, id;
+```
+
+```text
+ id |      occurred_at
+----+------------------------
+  4 | 2026-07-02 08:30:00+00
+  5 | 2026-07-02 11:00:00+00
+  6 | 2026-07-02 12:00:00+00
+(3 rows)
+```
+
+- 带时区的字面量要写出偏移 `+00`；省略偏移时按会话时区解释。
+- 比较两侧类型要一致，不要把日期字符串直接和时间戳列比较。
+
+## 补齐空洞的日期序列
+
+```sql
+SELECT d.day, coalesce(c.n, 0) AS n
+FROM (SELECT CAST(g AS DATE) AS day FROM generate_series(DATE '2026-07-01', DATE '2026-07-03', INTERVAL 1 DAY) AS t(g)) d
+LEFT JOIN (SELECT CAST(date_trunc('day', occurred_at) AS DATE) AS day, count(*) AS n
+           FROM analytics.public.events GROUP BY 1) c
+  ON c.day = d.day
+ORDER BY d.day;
+```
+
+```text
+    day     | n
+------------+---
+ 2026-07-01 | 3
+ 2026-07-02 | 3
+ 2026-07-03 | 2
+(3 rows)
+```
+
+- 用 `generate_series` 生成日期骨架，再 `LEFT JOIN` 聚合结果，漏掉的日期补 0。
+- 连接键两侧都用 `DATE`，避免时间戳与日期比较时的隐式转换。
+- 日期骨架按起止日期与步长生成，不要按行数生成。
+
+## 换算时区
+
+```sql
+SELECT id, occurred_at, occurred_at AT TIME ZONE 'Asia/Shanghai' AS shanghai
+FROM analytics.public.events
+ORDER BY id
+LIMIT 2;
+```
+
+```text
+ id |      occurred_at       |      shanghai
+----+------------------------+---------------------
+  1 | 2026-07-01 08:00:00+00 | 2026-07-01 16:00:00
+  2 | 2026-07-01 09:00:00+00 | 2026-07-01 17:00:00
+(2 rows)
+```
+
+- `AT TIME ZONE` 把带时区的时间戳换算成目标时区的本地时间（不带时区），结果直接显示为墙钟时间。
+- 会话时区（本实例默认 `UTC`）决定 `+00` 后缀的变化；跨时区报表先在查询里显式换算再分桶。
+
+## 相对基准的偏移
+
+```sql
+SELECT id, occurred_at, occurred_at - min(occurred_at) OVER () AS since_first
+FROM analytics.public.events
+ORDER BY id
+LIMIT 3;
+```
+
+```text
+ id |      occurred_at       | since_first
+----+------------------------+-------------
+  1 | 2026-07-01 08:00:00+00 | 00:00:00
+  2 | 2026-07-01 09:00:00+00 | 01:00:00
+  3 | 2026-07-01 10:00:00+00 | 02:00:00
+(3 rows)
+```
+
+- `min(occurred_at) OVER ()` 是空分区窗口，取整表的基准时间；减去它得到相对偏移。
+- 偏移的结果类型是 `INTERVAL`，不是整数。
+
+## 移动计算
+
+```sql
+SELECT occurred_at,
+       COUNT(*) AS n,
+       SUM(COUNT(*)) OVER (ORDER BY date_trunc('day', occurred_at)) AS running
+FROM analytics.public.events
+GROUP BY occurred_at
+ORDER BY occurred_at;
+```
+
+```text
+      occurred_at       | n | running
+------------------------+---+---------
+ 2026-07-01 08:00:00+00 | 1 |       3
+ 2026-07-01 09:00:00+00 | 1 |       3
+ 2026-07-01 10:00:00+00 | 1 |       3
+ 2026-07-02 08:30:00+00 | 1 |       6
+ 2026-07-02 11:00:00+00 | 1 |       6
+ 2026-07-02 12:00:00+00 | 1 |       6
+ 2026-07-03 07:00:00+00 | 1 |       8
+ 2026-07-03 09:00:00+00 | 1 |       8
+(8 rows)
+```
+
+- 先聚合再开窗：窗口作用在聚合结果上。
+- 同一排序键（同一天）的行互为 peers，得到相同的累计值；要逐行累计需用唯一的排序键。
+- 窗口的 `ORDER BY` 决定累计顺序，不写则顺序不确定。
+
+按设备分区、按时间排序、限定帧的逐行累计：
+
+```sql
+SELECT id, device_id, occurred_at,
+       sum(id) OVER (PARTITION BY device_id ORDER BY occurred_at
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_id
+FROM analytics.public.events
+ORDER BY device_id, occurred_at;
+```
+
+```text
+ id | device_id |      occurred_at       | running_id
+----+-----------+------------------------+------------
+  1 |         1 | 2026-07-01 08:00:00+00 |          1
+  2 |         1 | 2026-07-01 09:00:00+00 |          3
+  5 |         1 | 2026-07-02 11:00:00+00 |          8
+  7 |         1 | 2026-07-03 07:00:00+00 |         15
+  3 |         2 | 2026-07-01 10:00:00+00 |          3
+  4 |         2 | 2026-07-02 08:30:00+00 |          7
+  6 |         2 | 2026-07-02 12:00:00+00 |         13
+  8 |         2 | 2026-07-03 09:00:00+00 |         21
+(8 rows)
+```
+
+- 不写帧时默认是 `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`，并列行会得到同一个累计值；写 `ROWS` 帧则逐行累加。
+- 分区键与排序键要和业务口径一致；示例里每台设备的 `occurred_at` 唯一，所以排序键天然确定。
+
+## 前后行比较
+
+```sql
+SELECT device_id, occurred_at,
+       LAG(occurred_at) OVER (PARTITION BY device_id ORDER BY occurred_at) AS prev,
+       date_diff('second', LAG(occurred_at) OVER (PARTITION BY device_id ORDER BY occurred_at), occurred_at) AS gap_s
+FROM analytics.public.events
+ORDER BY device_id, occurred_at;
+```
+
+```text
+ device_id |      occurred_at       |          prev          | gap_s
+-----------+------------------------+------------------------+-------
+         1 | 2026-07-01 08:00:00+00 |                        |
+         1 | 2026-07-01 09:00:00+00 | 2026-07-01 08:00:00+00 |  3600
+         1 | 2026-07-02 11:00:00+00 | 2026-07-01 09:00:00+00 | 93600
+         1 | 2026-07-03 07:00:00+00 | 2026-07-02 11:00:00+00 | 72000
+         2 | 2026-07-01 10:00:00+00 |                        |
+         2 | 2026-07-02 08:30:00+00 | 2026-07-01 10:00:00+00 | 81000
+         2 | 2026-07-02 12:00:00+00 | 2026-07-02 08:30:00+00 | 12600
+         2 | 2026-07-03 09:00:00+00 | 2026-07-02 12:00:00+00 | 75600
+(8 rows)
+```
+
+- `LAG`/`LEAD` 按分区与排序取前后行；第一行没有前一行时为 NULL。
+- 算时间差前确认两列都是时间类型，且时区一致；`date_diff('second', a, b)` 返回 `b - a` 的秒数。
+- 第一行也可给默认值：`lag(occurred_at, 1, occurred_at)` 让首行差值为 0。
+
+## 缺失值处理
+
+```sql
+SELECT device_id, COALESCE(kind, 'unknown') AS kind, NULLIF(kind, '') IS NULL AS no_kind
+FROM analytics.public.events
+ORDER BY device_id, kind;
+```
+
+```text
+ device_id |  kind   | no_kind
+-----------+---------+---------
+         1 | alarm   | f
+         1 | alarm   | f
+         1 | normal  | f
+         1 | unknown | t
+         2 | alarm   | f
+         2 | alarm   | f
+         2 | normal  | f
+         2 | normal  | f
+(8 rows)
+```
+
+- `COALESCE` 取第一个非 NULL 值；`NULLIF(a, b)` 在相等时返回 NULL。
+- `NULLIF(kind, '')` 把空串转成 NULL，便于统一按 NULL 统计。
+- 用 `NULLIF` 做除零保护：`x / NULLIF(y, 0)` 在分母为 0 时得到 NULL。
+- 不要把空串与 NULL 混为一谈：统计前先明确口径。
+
+把 NULL 归到单独的组：
+
+```sql
+SELECT CASE WHEN kind IS NULL THEN 'unknown' ELSE kind END AS kind, count(*) AS n
+FROM analytics.public.events
+GROUP BY 1
+ORDER BY n DESC, kind;
+```
+
+```text
+  kind   | n
+---------+---
+ alarm   | 4
+ normal  | 3
+ unknown | 1
+(3 rows)
+```
+
+- 直接在 `GROUP BY kind` 上会得到一行空白的 NULL 组；用 `CASE` 合并成显式取值，输出与排序都更明确。
+- 合并前确认业务上 NULL 与某个取值等价，否则分开统计。
+
+## JSON 取值
+
+```sql
+SELECT id, json_extract_string(payload, '$.user') AS user_name,
+       json_array_length(json_extract(payload, '$.tags')) AS tag_count
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | user_name | tag_count
+----+-----------+-----------
+  1 | alice     |         2
+  2 | bob       |         1
+  3 | carol     |         0
+  4 | dave      |
+  5 | erin      |         1
+  6 | frank     |         2
+  7 |           |
+  8 | grace     |         1
+(8 rows)
+```
+
+- 路径不存在时返回 NULL，数组长度也得到 NULL；需要 0 时再按业务口径处理（`COALESCE(..., 0)`）。
+- 频繁过滤的 JSON 字段应抽成独立列，不要每次查询时提取。
+- 需要标量值时可用 `json_value(payload, '$.key')` 或 `json_extract(payload, '$.key')`；缺失键同样返回 NULL。
+
+先看 JSON 的类型，区分 NULL 值与 OBJECT：
+
+```sql
+SELECT id, json_type(payload) AS payload_type
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | payload_type
+----+--------------
+  1 | OBJECT
+  2 | OBJECT
+  3 | OBJECT
+  4 | OBJECT
+  5 | OBJECT
+  6 | OBJECT
+  7 |
+  8 | OBJECT
+(8 rows)
+```
+
+- `json_type(NULL)` 返回 NULL（显示为空白），不是字符串 `NULL` 也不是 `OBJECT`。
+- 按 JSON 字段过滤时，先确认字段存在再比较；抽出成列后可以直接建索引。
+
+```sql
+SELECT id, json_extract_string(payload, '$.user') AS user_name
+FROM analytics.public.events
+WHERE json_extract_string(payload, '$.tags') LIKE '%a%'
+ORDER BY id;
+```
+
+```text
+ id | user_name
+----+-----------
+  1 | alice
+  5 | erin
+  6 | frank
+(3 rows)
+```
+
+- JSON 里的数组比较要先转成文本（`json_extract_string`）再匹配；这不能下推，只适合小表或先按其他条件缩小范围。
+- 需要判断数组是否包含某元素时用 `list_contains`（列表）或 `json_contains`（JSON 值），不要拼字符串 LIKE。
+
+## 数组汇总
+
+```sql
+SELECT id, unnest(tags) AS tag
+FROM analytics.public.events
+ORDER BY id, tag;
+```
+
+```text
+ id | tag
+----+-----
+  1 | a
+  1 | b
+  2 | b
+  4 | c
+  5 | a
+  6 | a
+  6 | b
+  8 | c
+(8 rows)
+```
+
+- `unnest` 把列表展开成多行；空列表不产生行。
+- 展开后可以分组计数或连接维度表。
+- 列表元素类型要一致，混合类型会被提升为更宽类型。
+
+统计每个标签出现的次数：
+
+```sql
+SELECT tag, COUNT(*) AS n
+FROM (SELECT unnest(tags) AS tag FROM analytics.public.events) t
+GROUP BY tag
+ORDER BY tag;
+```
+
+```text
+ tag | n
+-----+---
+ a   | 3
+ b   | 3
+ c   | 2
+(3 rows)
+```
+
+- 先展开成一张临时关系再分组，避免在 SELECT 里同时写聚合与 `unnest`。
+- 空列表的行不会贡献任何标签；要统计“没有标签的行”需另用 `array_length(tags) = 0` 或 `list_contains`。
+
+判断数组是否包含某元素、并对元素做变换：
+
+```sql
+SELECT id, list_contains(tags, 'a') AS has_a
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | has_a
+----+-------
+  1 | t
+  2 | f
+  3 | f
+  4 | f
+  5 | t
+  6 | t
+  7 | f
+  8 | f
+(8 rows)
+```
+
+```sql
+SELECT id, list_transform(tags, lambda x: x || '!') AS tagged
+FROM analytics.public.events
+ORDER BY id
+LIMIT 3;
+```
+
+```text
+ id | tagged
+----+---------
+  1 | {a!,b!}
+  2 | {b!}
+  3 | {}
+(3 rows)
+```
+
+- lambda 语法用 `lambda x: 表达式`；旧式 `->` 箭头写法会返回 `42804` 并提示改用 `lambda`。
+- `list_contains` 返回布尔；`list_transform` 返回新列表，不修改原列。
+
+## 正则筛选
+
+```sql
+SELECT id, kind
+FROM analytics.public.events
+WHERE regexp_full_match(CAST(device_id AS VARCHAR), '1')
+ORDER BY id;
+```
+
+```text
+ id |  kind
+----+--------
+  1 | alarm
+  2 | normal
+  5 | alarm
+  7 |
+(4 rows)
+```
+
+- 整串匹配用 `regexp_full_match`，部分匹配用 `regexp_matches`（返回匹配列表）。
+- 对数值列做正则前先 `CAST` 成 VARCHAR；示例用 `'1'` 匹配设备编号。
+- 正则过滤通常不能利用前缀裁剪；能改成等值或前缀匹配就先改（例如 `kind LIKE 'al%'`）。
+
+```sql
+SELECT id, kind
+FROM analytics.public.events
+WHERE kind LIKE 'al%'
+ORDER BY id;
+```
+
+```text
+ id | kind
+----+-------
+  1 | alarm
+  3 | alarm
+  5 | alarm
+  8 | alarm
+(4 rows)
+```
+
+- 前缀匹配 `LIKE 'al%'` 能利用前缀裁剪；`%al` 这种前导通配符不能。
+- 替换用 `regexp_replace`，不要在过滤里顺手改数据。
+
+## 生成序列
+
+```sql
+SELECT g AS n
+FROM generate_series(1, 5) AS t(g)
+ORDER BY g;
+```
+
+```text
+ n
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+(5 rows)
+```
+
+```sql
+SELECT n FROM range(3) AS t(n);
+```
+
+```text
+ n
+---
+ 0
+ 1
+ 2
+(3 rows)
+```
+
+- `generate_series` 在表函数位置使用，可作为补全日期的骨架；`range` 生成从 0 开始的整数序列。
+- 双参数是起止闭区间；需要步长时用带步长的重载。
+- 与时间序列一起用时注意返回类型：整数与时间戳是不同重载。
+
+## 分组连接
+
+```sql
+SELECT device_id, string_agg(kind, ',' ORDER BY kind) AS kinds
+FROM analytics.public.events
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+ device_id |           kinds
+-----------+---------------------------
+         1 | alarm,alarm,normal
+         2 | alarm,alarm,normal,normal
+(2 rows)
+```
+
+- `string_agg` 忽略 NULL；需要包含空串时先 `COALESCE`。
+- 连接顺序由 `ORDER BY` 决定，不写则结果不确定。
+- 结果长度受单值上限约束，超长列表改成展开成行更安全。
+
+只要每个分组的不重复取值：
+
+```sql
+SELECT string_agg(DISTINCT kind, ',' ORDER BY kind) AS kinds
+FROM analytics.public.events;
+```
+
+```text
+    kinds
+--------------
+ alarm,normal
+(1 row)
+```
+
+- `DISTINCT` 去重后再连接，NULL 同样被忽略。
+
+## 多条件分类
+
+```sql
+SELECT id,
+       CASE WHEN kind = 'alarm' THEN 'high'
+            WHEN kind = 'normal' THEN 'low'
+            ELSE 'other' END AS severity
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | severity
+----+----------
+  1 | high
+  2 | low
+  3 | high
+  4 | low
+  5 | high
+  6 | low
+  7 | other
+  8 | high
+(8 rows)
+```
+
+- `CASE` 按顺序求值，先命中先生效；把最严格的条件放前面。
+- 没有 `ELSE` 时未命中返回 NULL。
+- 分类规则多时先建映射表再连接，便于维护。
+
+## 键值翻页
+
+```sql
+SELECT id, occurred_at
+FROM analytics.public.events
+WHERE device_id = 1
+ORDER BY occurred_at, id
+LIMIT 20;
+```
+
+```text
+ id |      occurred_at
+----+------------------------
+  1 | 2026-07-01 08:00:00+00
+  2 | 2026-07-01 09:00:00+00
+  5 | 2026-07-02 11:00:00+00
+  7 | 2026-07-03 07:00:00+00
+(4 rows)
+```
+
+小数据量用 `LIMIT`/`OFFSET` 也能翻页，但大偏移要扫描并丢弃前面的行：
+
+```sql
+SELECT id, device_id
+FROM analytics.public.events
+ORDER BY id
+LIMIT 2 OFFSET 2;
+```
+
+```text
+ id | device_id
+----+-----------
+  3 |         2
+  4 |         2
+(2 rows)
+```
+
+键值翻页记住上一页最后的 `(occurred_at, id)`，下一页用大于该键的条件过滤：
+
+```sql
+SELECT id, occurred_at
+FROM analytics.public.events
+WHERE (occurred_at, id) > (TIMESTAMP WITH TIME ZONE '2026-07-02 08:30:00+00', 4)
+ORDER BY occurred_at, id;
+```
+
+```text
+ id |      occurred_at
+----+------------------------
+  5 | 2026-07-02 11:00:00+00
+  6 | 2026-07-02 12:00:00+00
+  7 | 2026-07-03 07:00:00+00
+  8 | 2026-07-03 09:00:00+00
+(4 rows)
+```
+
+- 排序键要有唯一性兜底，否则翻页会重复或漏行；`(occurred_at, id)` 行值比较一次比完。
+- 行值比较的列顺序必须与 `ORDER BY` 一致，否则页边界会错。
+- 第一页之后不能跳页，只能顺序翻；需要跳页时用 `OFFSET` 或先聚合。
+
+## 占比排名
+
+```sql
+SELECT kind, COUNT(*) AS n,
+       ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 1) AS pct
+FROM analytics.public.events
+GROUP BY kind
+ORDER BY n DESC, kind;
+```
+
+```text
+  kind  | n | pct
+--------+---+------
+ alarm  | 4 |   50
+ normal | 3 | 37.5
+        | 1 | 12.5
+(3 rows)
+```
+
+- 分母用窗口求和得到总计；用 `NULLIF` 防零。
+- 排名用 `RANK`/`DENSE_RANK`/`ROW_NUMBER`，三者在并列时的行为不同。
+- 百分比保留位数在展示层处理，不要提前取整再汇总。
+
+按设备算占比，用标量子查询或常量取总计：
+
+```sql
+SELECT device_id, COUNT(*) AS n, COUNT(*)::DOUBLE / 8 AS share
+FROM analytics.public.events
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+ device_id | n | share
+-----------+---+-------
+         1 | 4 |   0.5
+         2 | 4 |   0.5
+(2 rows)
+```
+
+- 分母写成常量 8 只适用于示例数据；实际查询用 `SUM(COUNT(*)) OVER ()` 或标量子查询，避免写死。
+- 占比列的类型取决于除法写法：`100.0 * ...` 得到 DOUBLE，`count(*)::DOUBLE / ...` 也是 DOUBLE。
+
+每行占全表的比例用空分区窗口：
+
+```sql
+SELECT id, device_id, kind,
+       COUNT(*) OVER () AS total_rows,
+       ROUND(100.0 * id / COUNT(*) OVER (), 1) AS id_pct
+FROM analytics.public.events
+ORDER BY id
+LIMIT 3;
+```
+
+```text
+ id | device_id |  kind  | total_rows | id_pct
+----+-----------+--------+------------+--------
+  1 |         1 | alarm  |          8 |   12.5
+  2 |         1 | normal |          8 |     25
+  3 |         2 | alarm  |          8 |   37.5
+(3 rows)
+```
+
+- `OVER ()` 不分区不排序，对整表计数；和 `GROUP BY` 一起用时它作用在分组结果上。
+
+## 半连接与反连接
+
+```sql
+SELECT e.id
+FROM analytics.public.events AS e
+WHERE e.kind = 'normal' AND EXISTS (
+  SELECT 1 FROM analytics.public.events AS x WHERE x.device_id = e.device_id AND x.kind = 'alarm'
+)
+ORDER BY e.id;
+```
+
+```text
+ id
+----
+  2
+  4
+  6
+(3 rows)
+```
+
+- 存在性判断用 `EXISTS`，不要用连接后去重凑结果；示例取有告警设备的 normal 行，返回 3 行。
+- 反连接用 `NOT EXISTS`；注意 NULL 比较语义。
+
+```sql
+SELECT e.id
+FROM analytics.public.events AS e
+WHERE NOT EXISTS (
+  SELECT 1 FROM analytics.public.events AS x WHERE x.device_id = e.device_id AND x.kind = 'alarm'
+)
+ORDER BY e.id;
+```
+
+```text
+ id
+----
+(0 rows)
+```
+
+- 示例数据里两台设备都有告警行，所以反连接返回零行；这不是写错了，换一份数据才有行。
+- 子查询里的关联列不要选错表别名；`x.kind` 与 `e.device_id` 来自不同的行。
+
+## 集合运算
+
+```sql
+SELECT kind FROM analytics.public.events
+UNION
+SELECT 'unknown'
+ORDER BY kind;
+```
+
+```text
+  kind
+---------
+ alarm
+ normal
+ unknown
+
+(4 rows)
+```
+
+- `UNION` 去重，`UNION ALL` 保留重复；能不去重就别去重。
+- `INTERSECT` 与 `EXCEPT` 也去重；需要保留重复用 `ALL` 变体。
+- 集合两侧的列数与类型要兼容。
+
+## 常见错误分支
+
+SQLSTATE 是错误分类的稳定契约，消息文本会随版本变化。下面几条最常见的写法错误都在 `\set VERBOSITY sqlstate` 下捕获；输出按执行顺序排：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42703
+SELECT nope FROM analytics.public.events;
+-- ERROR: 42601
+SELECT FROM analytics.public.events;
+-- ERROR: 22P02
+SELECT id FROM analytics.public.events WHERE device_id = 'abc';
+-- ERROR: 42883
+SELECT nope_fn(1);
+-- ERROR: 42804
+SELECT id, sum(id) FROM analytics.public.events;
+```
+
+```text
+ERROR:  42703
+ERROR:  42601
+ERROR:  22P02
+ERROR:  42883
+ERROR:  42804
+```
+
+- 列名写错返回 `42703`；表结构或列名以 `DESCRIBE` 与 system catalog 为准。
+- 语法错误（多写/少写关键字、缺少列）返回 `42601`。
+- 类型转换失败返回 `22P02`；比较两侧类型不一致时先在常量侧显式转换。
+- 函数不存在或参数不匹配返回 `42883`。
+- 在 SELECT 里混写聚合与非聚合列而不分组，返回 `42804`；把非聚合列放进 `GROUP BY` 或包进聚合函数。
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| `42703` 列不存在 | 列名拼错、表别名写错 | 核对表结构与别名 |
+| `42601` 语法错误 | 关键字缺失或多余、语句不完整 | 对照语句页的语法图 |
+| `22P02` 转换失败 | 字符串转数值/时间失败、类型不兼容 | 先清洗输入或显式 `CAST` |
+| `42883` 函数不存在 | 函数名拼错或参数个数/类型不符 | 查函数索引与签名 |
+| `42804` 聚合与列混用 | 非聚合列不在 `GROUP BY` | 加 `GROUP BY` 或包进聚合 |
+| `22012` 除零 | 分母为 0 | 用 `NULLIF` 保护或先过滤 |
+| `57014` 语句被取消 | 客户端取消或超时 | 缩小范围、加过滤或分批 |
+
+## 写法检查清单
+
+1. 结果确定：排序、聚合或单行，不依赖隐含顺序。
+2. 先过滤再连接：参与连接的行越少越好。
+3. 高频过滤字段不在 JSON 里。
+4. 窗口的排序键唯一且稳定。
+5. 空串、NULL 与默认值口径明确。
+6. 分母、除零与空数组都有保护。
+7. 分组键里的 NULL 组要不要保留，先定口径。
+
+## 按任务选写法
+
+| 想做什么 | 写法 | 注意 |
+| --- | --- | --- |
+| 去重计数 | `COUNT(DISTINCT col)` | NULL 不计数 |
+| 分组取前几 | `QUALIFY` 或子查询 `ROW_NUMBER` | 排序键唯一；并列时的处理明确 |
+| 每组最新一行 | `DISTINCT ON` 或窗口子查询 | 排序加唯一列兜底 |
+| 行转列 | `COUNT(*) FILTER (WHERE ...)` | 条件种类多时列膨胀 |
+| 分组过滤 | `HAVING` | 先 `WHERE` 后 `HAVING` |
+| 分组小计 | `ROLLUP` + `GROUPING(kind)` | 总计行与 NULL 组都显示空白，用 `GROUPING` 区分 |
+| 时间分桶 | `date_trunc` | 时区与周定义先确定 |
+| 补洞日期 | `generate_series` + `LEFT JOIN` | 连接键统一成 DATE |
+| 时区换算 | `AT TIME ZONE` | 结果是本地时间（无时区） |
+| 逐行累计 | 窗口聚合 + `ROWS` 帧 | 不写帧时并列行同值 |
+| 前后行差 | `LAG`/`LEAD` + `date_diff` | 首行 NULL，可用默认值 |
+| 缺失值 | `COALESCE`/`NULLIF` | 空串与 NULL 分开 |
+| JSON 取值 | `json_extract_string` | 缺失键返回 NULL |
+| 数组展开 | `unnest` | 空数组不产生行 |
+| 数组判断 | `list_contains` | 返回布尔，可下推较难 |
+| 数组变换 | `list_transform(..., lambda x: ...)` | 用 `lambda` 语法；`->` 箭头报 `42804` |
+| 正则匹配 | `regexp_full_match` / `regexp_matches` | 前导通配符不能裁剪 |
+| 前缀匹配 | `LIKE 'abc%'` | 能利用前缀裁剪 |
+| 生成序列 | `generate_series` / `range` | 闭区间、类型匹配 |
+| 分组连接 | `string_agg(... ORDER BY ...)` | 不写 ORDER BY 顺序不定 |
+| 分类 | `CASE` | 先命中先生效 |
+| 键值翻页 | `(sort_key, id) > (...)` | 列顺序与 ORDER BY 一致 |
+| 占比 | 窗口求和 / 标量子查询 | 分母不要写死 |
+| 存在性 | `EXISTS` / `NOT EXISTS` | 不用连接后去重 |
+| 集合运算 | `UNION` / `INTERSECT` / `EXCEPT` | 默认去重；需要重复用 `ALL` |
+
+## 性能提示
+
+- 过滤条件尽量写成只依赖扫描列的简单比较：两条条件都会出现在扫描节点的 `Filters=` 里，但 `WHERE kind = 'alarm'` 能对齐 `kind` 上的索引，`lower(kind) = 'alarm'` 不能；改写前先确认语义相同。
+- 高频过滤的 JSON 字段、数组元素抽成独立列再建单列索引；索引只服务等值、范围与前缀匹配。
+- 窗口与聚合代价随行数增长：先过滤、再分组、最后开窗，只选需要的列。
+- 分页优先键值翻页；`OFFSET` 大时会把前面的行全部扫一遍再丢掉。
+- 排序键尽量与过滤后的少量行一致，并加唯一列兜底。
+- 用 `EXPLAIN ANALYZE` 看扫描行数与算子实际输出，不要凭感觉调；计划文本与算子名属实现细节，读的是谓词位置与行数。
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么 `COUNT(DISTINCT kind)` 是 2 而不是 3 | 聚合忽略 NULL |
+| `QUALIFY` 能直接过滤窗口结果吗 | 能；等价写法是子查询算 `ROW_NUMBER` 再外层过滤 |
+| `OVER ()` 和 `GROUP BY` 一起用时算的是什么 | 作用在分组结果上的总计 |
+| 按周截断是哪一周的周一 | `date_trunc('week', ...)` 按 ISO 周从周一开始 |
+| 为什么第一行的 `LAG` 是 NULL | 前面没有行；用默认值参数或 `COALESCE` 兜底 |
+| JSON 缺失键返回什么 | NULL；需要默认值时 `COALESCE` |
+| `unnest` 后行数为什么变多 | 一个列表元素一行，空列表不产生行 |
+| `regexp_matches` 和 `regexp_full_match` 区别 | 部分匹配返回匹配列表 / 整串匹配返回布尔 |
+| 翻页为什么重复或漏行 | 排序键不唯一或列顺序与 ORDER BY 不一致 |
+| 为什么 `NOT EXISTS` 返回空 | 示例数据里每台设备都有匹配行；换数据才有结果 |
+
+## 限制与错误
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 正则过滤与 JSON 字段过滤通常不下推 | 大表扫描多 | 抽成列并建索引，或先按可下推条件缩小范围 |
+| 窗口函数不能直接出现在 `WHERE` | 需外层过滤 | `QUALIFY` 或子查询 |
+| 不写 `ORDER BY` 的窗口帧按 peers 计算 | 并列行得到同一个累计值 | 显式写 `ROWS` 帧与唯一排序键 |
+| 多列去重代价高 | 大表计算慢 | 先拼键或先分组 |
+| 大偏移分页要扫描并丢弃前面的行 | 越翻越慢 | 键值翻页 |
+| `ROLLUP` 的总计行与 NULL 组都显示空白且顺序不定 | 结果歧义 | 用 `GROUPING(kind)` 区分并排序 |
+| 无语句级超时参数 | 长查询只能客户端取消（`57014`） | 过滤、分页与取消 |
+
+- 错误状态码按 SQLSTATE 分支处理，不按消息文本匹配；完整列表见[错误码](/appendixes/errors/)。
+- 查询写法只是起点：确认结果正确后再改索引与下推，见[查询调优](/sql-language/query-tuning/)。
+
+## 相关
+
+- [函数索引](/appendixes/function-index/)
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)
+- [函数指南](/sql-language/function-guides/)
+- [查询调优](/sql-language/query-tuning/)
+- [数据建模](/sql-language/data-modeling/)
+- [教程：查询写法](/tutorial/query-patterns/)

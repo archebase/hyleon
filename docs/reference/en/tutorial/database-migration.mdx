@@ -1,0 +1,539 @@
+---
+title: Whole-database copy and cross-catalog migration
+description: "Quick start: move a whole database between catalogs with COPY FROM DATABASE, covering the default copy, the (SCHEMA) and (DATA) qualifiers, post-migration checks, transaction rollback, error branches and cleanup."
+sidebar:
+  order: 65
+---
+
+## Scope
+
+After [Storage and lifecycle](/en/tutorial/lifecycle/) and [Backup and restore](/en/tutorial/backup-restore/), this page practices moving an entire database of objects into another catalog: build a source database with a table, an index, a view and a sequence, copy it once in each of the three forms of `COPY FROM DATABASE`, verify the target item by item, then look at rollback inside a transaction and the SQLSTATEs when a copy fails. The page takes the shortest path and explains the differences and result sets of the default copy, `(SCHEMA)` and `(DATA)`; full rules for the statement form and the object scope are in the [Whole-database copy guide](/en/sql-language/guides/database-copy/), database creation, locations and read-only registration are in the [Database operations guide](/en/sql-language/guides/databases/), and read-only boundaries are in the [Read-only mode guide](/en/sql-language/guides/read-only-operations/). Every example runs on a verification instance with `analytics` as the source and `analytics_copy` as the target; output is captured with `psql -X -P pager=off` and trailing spaces are stripped, and error examples use `\set VERBOSITY sqlstate` to keep only the SQLSTATE.
+
+## 1. Prepare the source and target databases
+
+Drop and recreate `analytics` at the fixed location `/tmp/hyleon-example/analytics`, create a table `public.events` and insert three rows, then add a BTREE index `events_idx`, a view `events_v` and a sequence `events_seq` to the table. Finally create an empty target database `analytics_copy` that every later copy starts from:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+DROP DATABASE IF EXISTS analytics_copy;
+PURGE DATABASE IF EXISTS analytics_copy;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, ts TIMESTAMPTZ);
+INSERT INTO public.events VALUES (1, 'login', '2026-01-01 00:00:00+00'), (2, 'logout', '2026-01-02 00:00:00+00'), (3, 'signup', '2026-01-03 00:00:00+00');
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+CREATE VIEW public.events_v AS SELECT id, label FROM public.events;
+CREATE SEQUENCE public.events_seq;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+CREATE VIEW
+CREATE SEQUENCE
+ id | label
+----+--------
+  1 | login
+  2 | logout
+  3 | signup
+(3 rows)
+```
+
+- `DROP DATABASE` and `PURGE DATABASE` both return the server's real `ok` result set (`ok`, a separator and `(0 rows)`), recorded as measured; `PURGE` only cleans up objects already in `dropped` state, so every reset is `DROP` first and `PURGE` second.
+- `CREATE INDEX` returns three columns: `Mode`, `Target` and `MetricsJSON`; `rows_indexed`, `size_bytes` and `dataset_version_*` vary with data and execution count, and the prose only explains what the fields mean.
+- The target is named `analytics_copy` and the source is `analytics`; both are written in full, and the copy statement takes no schema or table name.
+
+## 2. Default copy: move a whole database into another catalog
+
+Build the target catalog first and keep it empty, then copy `analytics` into `analytics_copy` in the default form:
+
+```sql
+USE hyleon;
+CREATE DATABASE analytics_copy LOCATION '/tmp/hyleon-example/analytics_copy';
+COPY FROM DATABASE analytics TO analytics_copy;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+- The default copy returns a single-row `Success` result set (header `Success`, separator `---------`, footer `(0 rows)`), the same shape as `ATTACH` and `PREPARE`; it does not print command tags such as `CREATE TABLE`.
+- The copy is expanded server-side into multiple statements, but the whole statement commits or rolls back as one unit; a failure halfway leaves no half-built schema or table.
+
+Switch into the target and verify object by object: schema, table, rows and view are all there, and `location` points at the target's own directory:
+
+```sql
+USE analytics_copy;
+SHOW SCHEMAS;
+SHOW TABLES;
+SELECT id, label FROM public.events ORDER BY id;
+SELECT table_name FROM information_schema.views WHERE table_catalog = current_database() ORDER BY table_name;
+```
+
+```text
+SET
+  name  | state |                 location
+--------+-------+------------------------------------------
+ public | live  | /tmp/hyleon-example/analytics_copy/public
+(1 row)
+
+  name  | state |                    location
+--------+-------+------------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics_copy/events.lance
+(1 row)
+
+ id | label
+----+--------
+  1 | login
+  2 | logout
+  3 | signup
+(3 rows)
+
+ table_name
+------------
+ events_v
+(1 row)
+```
+
+- `SHOW TABLES` in the target only lists `events`, but the default copy also brought over the index `events_idx`, the view `events_v` and the sequence `events_seq`; indexes, views and sequences are not tables and do not produce a row in `SHOW TABLES`.
+- `information_schema.views` filters by the current catalog (`current_database()`); without the filter it lists same-named views across catalogs.
+- The target's `location` is the target's own path, not an alias of the source path: the copy is an independent copy, and later writes on either side do not affect the other.
+
+Use `pg_class`'s `relkind` to see all three object kinds at once: `r` table, `v` view, `S` sequence:
+
+```sql
+USE analytics_copy;
+SELECT relname, relkind FROM pg_catalog.pg_class WHERE relkind IN ('S', 'v', 'r') ORDER BY relkind, relname;
+```
+
+```text
+SET
+  relname   | relkind
+------------+---------
+ events_seq | S
+ events     | r
+ events_v   | v
+(3 rows)
+```
+
+- The objects in `pg_class` have the same name and type as in the source; index and view definitions are built by the copy and do not need to be rebuilt by hand.
+
+## 3. Structure only: `(SCHEMA)`
+
+`(SCHEMA)` builds object definitions but copies no rows. When the target is empty, the schema, table, index, view and sequence are all built and the table has 0 rows:
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_copy;
+PURGE DATABASE IF EXISTS analytics_copy;
+CREATE DATABASE analytics_copy LOCATION '/tmp/hyleon-example/analytics_copy';
+COPY FROM DATABASE analytics TO analytics_copy (SCHEMA);
+USE analytics_copy;
+SHOW TABLES;
+SELECT count(*) AS events_rows FROM public.events;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+SET
+  name  | state |                    location
+--------+-------+------------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics_copy/events.lance
+(1 row)
+
+ events_rows
+-------------
+           0
+(1 row)
+```
+
+- `(SCHEMA)` also returns a single-row `Success` result set; it builds empty tables, and rows are added separately with `(DATA)` or `INSERT`.
+- `(SCHEMA)` is not idempotent: running it again against a target with same-named objects reports `42P07` and does not overwrite them.
+
+## 4. Data only: `(DATA)`
+
+`(DATA)` appends the source table's rows into an existing same-named target table and builds no objects. The previous section already built the table structure, so now add the three rows and verify:
+
+```sql
+USE hyleon;
+COPY FROM DATABASE analytics TO analytics_copy (DATA);
+USE analytics_copy;
+SELECT count(*) AS events_rows FROM public.events;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+SET
+ events_rows
+-------------
+           3
+(1 row)
+
+ id | label
+----+--------
+  1 | login
+  2 | logout
+  3 | signup
+(3 rows)
+```
+
+- `(DATA)` returns a `Count` result set: one row per source table copied, holding the number of rows appended; the order follows table name, not the source creation order.
+- `(DATA)` does not deduplicate and does not map columns: it fits the case where the structure exists and the data is empty; if the target already has rows with the same keys, running it again appends the same rows once more.
+
+Run `(DATA)` once more to see the append semantics:
+
+```sql
+USE hyleon;
+COPY FROM DATABASE analytics TO analytics_copy (DATA);
+USE analytics_copy;
+SELECT count(*) AS events_rows FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+SET
+ events_rows
+-------------
+           6
+(1 row)
+```
+
+- The row count goes from 3 to 6: `(DATA)` only appends row by row, does not roll back, does not merge and does not check primary keys; that also means it is not an idempotent replay tool.
+- When you need idempotency, clear the target first and then run `(DATA)`, or use write statements such as `INSERT ... ON CONFLICT`; see [Idempotent writes and merges](/en/tutorial/upsert-and-merge/).
+
+## 5. Conflicts when the target already has objects
+
+Running the default copy or `(SCHEMA)` against a non-empty target with objects reports `42P07` for the duplicate object names:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 42P07
+COPY FROM DATABASE analytics TO analytics_copy;
+-- ERROR: 42P07
+COPY FROM DATABASE analytics TO analytics_copy (SCHEMA);
+```
+
+```text
+SET
+ERROR:  42P07
+ERROR:  42P07
+```
+
+- The error happens at the start of the statement and leaves no partial objects; a non-empty target makes the whole copy fail rather than overwrite existing objects.
+- The conflict is only about "same-named objects in the target"; `(DATA)` builds no objects, so it appends into an empty table and keeps accumulating rows on repeated runs.
+- To move the whole database again, recreate an empty target with `DROP DATABASE` + `PURGE DATABASE` and then follow the order in section 2.
+
+## 6. Copying inside a transaction
+
+The default copy and `(SCHEMA)` can run inside an explicit transaction, and rollback restores the target:
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_tx;
+PURGE DATABASE IF EXISTS analytics_tx;
+CREATE DATABASE analytics_tx LOCATION '/tmp/hyleon-example/analytics_tx';
+BEGIN;
+COPY FROM DATABASE analytics TO analytics_tx;
+ROLLBACK;
+USE analytics_tx;
+SHOW TABLES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+BEGIN
+ Success
+---------
+(0 rows)
+
+ROLLBACK
+SET
+ name | state | location
+------+-------+----------
+(0 rows)
+```
+
+After commit the objects and data are present, just as with autocommit:
+
+```sql
+USE hyleon;
+BEGIN;
+COPY FROM DATABASE analytics TO analytics_tx;
+COMMIT;
+USE analytics_tx;
+SHOW TABLES;
+SELECT count(*) AS events_rows FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Success
+---------
+(0 rows)
+
+COMMIT
+SET
+  name  | state |                   location
+--------+-------+----------------------------------------------
+ events | live  | /tmp/hyleon-example/analytics_tx/events.lance
+(1 row)
+
+ events_rows
+-------------
+           3
+(1 row)
+```
+
+- The copy is expanded server-side into multiple statements but commits or rolls back as one unit: `ROLLBACK` leaves no half-built schema or table.
+- A copy inside a transaction still requires a writable target catalog; the rejection of a read-only target happens at the start of the statement, see the next section.
+- The copy does not change the session state of the source catalog and does not require `USE` on the source database.
+
+## 7. Error branches
+
+| Scenario | SQLSTATE | Trigger |
+| --- | --- | --- |
+| Target already has same-named objects | `42P07` | Default copy or `(SCHEMA)` on a non-empty target |
+| Source catalog does not exist | `3D000` | `COPY FROM DATABASE no_such_db TO analytics_copy` |
+| Target catalog does not exist | `3D000` | `COPY FROM DATABASE analytics TO no_such_target` |
+| Target is a read-only catalog | `25006` | Target is a `read-only` catalog (default copy and `(SCHEMA)`) |
+| Target lacks the table or schema | `42P01` | `(DATA)` against a database without a same-named table |
+| Source and target are the same catalog | `42804` | `COPY FROM DATABASE analytics TO analytics` |
+| Column structures differ | `42804` | `(DATA)` into a target table with different column types or count |
+| Syntax error | `42601` | Missing `TO`, `COPY DATABASE ... TO ...`, or the wrong number of segments |
+
+A missing source or target catalog reports `3D000` at bind time:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 3D000
+COPY FROM DATABASE no_such_db TO analytics_copy;
+-- ERROR: 3D000
+COPY FROM DATABASE analytics TO no_such_target;
+```
+
+```text
+SET
+ERROR:  3D000
+ERROR:  3D000
+```
+
+A read-only target is rejected at the start of the statement, reporting `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 25006
+COPY FROM DATABASE analytics TO hyleon_ro;
+-- ERROR: 25006
+COPY FROM DATABASE analytics TO hyleon_ro (SCHEMA);
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+```
+
+Source and target being the same catalog reports `42804` (self-copy is rejected at bind time); omitting the `TO` target is a syntax error reporting `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 42804
+COPY FROM DATABASE analytics TO analytics;
+-- ERROR: 42601
+COPY FROM DATABASE analytics;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42601
+```
+
+- A missing source or target catalog (`3D000`) returns at bind time, before the read-only check (`25006`) and the object conflict (`42P07`).
+- The read-only rejection happens before expansion and leaves no partial objects; `(DATA)` writes no rows when the table is missing either.
+- `(DATA)` against a database without a same-named table reports `42P01`: build the structure with `(SCHEMA)` first, then add data.
+
+## 8. Clean up the example objects
+
+Clean up the three databases in target-then-source order:
+
+```sql
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_copy;
+PURGE DATABASE IF EXISTS analytics_copy;
+DROP DATABASE IF EXISTS analytics_tx;
+PURGE DATABASE IF EXISTS analytics_tx;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SHOW DATABASES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name   | state |              location
+----------+-------+-------------------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system   | live  |
+(3 rows)
+```
+
+- Deleting uses `DROP DATABASE` + `PURGE DATABASE` in two steps: `DROP` marks the database `dropped`, and `PURGE` removes the underlying dataset directory.
+- After cleanup `SHOW DATABASES` lists only the deployment's own `hyleon`, `hyleon_ro` and `system`; the example database `analytics` and the target databases are gone.
+- The locations of `hyleon` and `hyleon_ro` come from the deployment configuration and vary by instance; the example uses the `/tmp/hyleon-example/...` convention, and you should check against the actual deployment.
+
+## 9. Checklist
+
+- Keep the copy target empty before running the default copy or `(SCHEMA)`: `SHOW TABLES` in the target returns 0 rows.
+- The default copy and `(SCHEMA)` return a single-row `Success` result set; `(DATA)` returns a `Count` result set with the row count per table.
+- Verify the target item by item: `SHOW SCHEMAS`, `SHOW TABLES`, `pg_class` `relkind` and `information_schema.views`.
+- The target catalog must be writable; a read-only catalog reports `25006`.
+- `(DATA)` does not deduplicate or map columns: repeated runs accumulate rows; clear the target first or use `ON CONFLICT` when you need idempotency.
+- `(SCHEMA)` is not idempotent: a rerun against same-named objects reports `42P07`; clean the target before retrying.
+- Put a whole-database copy in an explicit transaction when you need rollback; continuing after a failed transaction reports `25P02`, so `ROLLBACK` first.
+- Branch on SQLSTATE, not on the message text: `3D000`, `25006`, `42P07`, `42P01`, `42804`, `42601`.
+- Clean up in target-then-source order with `DROP` + `PURGE`, and confirm with `SHOW DATABASES`.
+
+## 10. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Can `COPY FROM DATABASE` copy just one table? | No, it is catalog to catalog only; move individual objects with `CREATE TABLE ... AS SELECT` or `COPY`. |
+| Why does the default copy not print `CREATE TABLE`? | It returns a single-row `Success` result set, not per-statement command tags; verify objects and rows in the target. |
+| Can `(SCHEMA)` and `(DATA)` be written together? | The grammar has no `(SCHEMA, DATA)`; run `(SCHEMA)` to build the structure, then `(DATA)` to add data. |
+| What happens if the target is not empty? | The default copy or `(SCHEMA)` reports `42P07` for same-named objects and does not overwrite them. |
+| Does the source change after the copy? | No; the source objects and rows stay as they were; the copy reads the source and writes the target. |
+| Can it move a whole database across instances? | The statement moves catalogs within one instance; across instances use `EXPORT DATABASE` / `IMPORT DATABASE` or object storage, see [Import and export](/en/tutorial/import-and-export/). |
+| Does the copy need `USE` on the source? | No; source and target are resolved from the names written in the statement. |
+| Can the target database live on object storage? | Yes; the target catalog's location decides where files go, set by `CREATE DATABASE ... LOCATION`, see the [Database operations guide](/en/sql-language/guides/databases/). |
+
+## 11. Limits
+
+- Catalog to catalog only: you cannot pick individual tables or schemas; same-named source and target, a read-only target, or a missing table reports `42804`, `25006` or `42P01`.
+- `(SCHEMA)` is not idempotent and reports `42P07` against same-named objects; `(DATA)` does not deduplicate or map columns and repeated runs accumulate rows.
+- There is no `COPY TO DATABASE` direction; move a whole database out with `EXPORT DATABASE`, and bring it in with this statement or `IMPORT DATABASE`.
+- The copy does not modify the source and does not check constraints on the target beyond read-only versus writable catalogs.
+- The copy is per catalog and grants no per-object authorization; use read-only catalogs or session privileges when you need object-level control.
+- The copy moves objects within one instance; cross-instance or cross-deployment whole-database migration uses an exported directory upload and import.
+
+## 12. Related
+
+- [Whole-database copy (COPY FROM DATABASE) guide](/en/sql-language/guides/database-copy/)
+- [Database operations guide](/en/sql-language/guides/databases/)
+- [Storage and lifecycle](/en/tutorial/lifecycle/)
+- [Backup and restore](/en/tutorial/backup-restore/)
+- [Restore drill: backup verification and whole-database reload](/en/tutorial/backup-restore-drill/)
+- [Import and export](/en/tutorial/import-and-export/)
+- [Read-only mode guide](/en/sql-language/guides/read-only-operations/)
+- [Idempotent writes and merges](/en/tutorial/upsert-and-merge/)
+- [Error codes](/en/appendixes/errors/)
+- [SQL language guides](/en/sql-language/guides/)

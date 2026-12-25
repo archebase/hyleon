@@ -1,0 +1,837 @@
+---
+title: JSON, list and struct functions
+description: "JSON read/write and extraction, list construction and lambdas, map and struct access, and how they combine with SQL, with measured output, error branches and boundaries."
+sidebar:
+  order: 16
+---
+
+## Scope
+
+This page walks through semi-structured data by task: extracting from a `JSON` column, building, modifying and aggregating JSON, reading, transforming, filtering and reducing lists (`LIST`), and reading structs (`STRUCT`) and maps (`MAP`). For per-function signatures and examples see [JSON functions](/en/sql-language/functions-and-operators/json/) and [collection functions](/en/sql-language/functions-and-operators/collection/); for the category index see [Functions and operators](/en/sql-language/functions-and-operators/). Table functions that expand JSON in `FROM`, such as `json_each`, are covered in [Table function basics](/en/sql-language/function-guides/table-functions/).
+
+Output on this page was captured with `psql -X -P pager=off` and stripped of trailing spaces. Error output uses `\set VERBOSITY sqlstate` to keep only the SQLSTATE.
+
+## Example data
+
+The page works on `analytics.public.events`: three event rows, `payload` is `JSON` and `tags` is `VARCHAR[]`. Rebuild the table and insert three rows first:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  payload JSON,
+  tags VARCHAR[]
+);
+INSERT INTO public.events VALUES
+  (1, 'login', '{"user":"alice","score":10}', ['a','b']),
+  (2, 'login', '{"user":"bob","score":20}', ['b']),
+  (3, 'logout', '{"user":"alice","score":5}', ['a','c']);
+
+SELECT id, kind, payload, tags FROM public.events ORDER BY id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id |  kind  |           payload           | tags
+----+--------+-----------------------------+-------
+  1 | login  | {"score":10,"user":"alice"} | {a,b}
+  2 | login  | {"score":20,"user":"bob"}   | {b}
+  3 | logout | {"score":5,"user":"alice"}  | {a,c}
+(3 rows)
+```
+
+- `id` is unique and fixes row order; `kind` is the grouping key; `payload` is an object with `user` and `score`; `tags` is a string list.
+- A `JSON` column prints as text in tables; key order follows the normalised form (`score` before `user` here), so do not rely on the written order.
+- The setup block drops then purges `public.events` so reruns do not hit a tombstone; do this only when the data need not be kept.
+- The `ok` result set and command tags are exactly what the server returns; they are recorded as measured.
+- Read object fields with an explicit `WHERE` or `ORDER BY` on `id`; multi-row outputs such as `json_each` and `unnest` need explicit sorting to be deterministic.
+
+## Data shapes
+
+| Shape | Notes | Access |
+| --- | --- | --- |
+| `JSON` | A JSON object, array or scalar stored as text | `->`, `->>` operators, or `json_extract`, `json_extract_string`, `json_value` |
+| Lists | Ordered, repeatable same-type elements, 1-based | `list_extract`, `list_count`, `list_contains`; out-of-range returns NULL |
+| Structs | Ordered named fields (`STRUCT`), accessed by name | `struct_extract`, `struct_keys`, `struct_pack` |
+| Maps | Key-value sets (`MAP`), unique keys, looked up by key | `map_extract` returns a list; `map_keys`, `map_values` |
+| Aggregates | A group of rows folded into one JSON value or list | `json_group_array`, `json_group_object`, `list_aggregate` |
+
+- Check the actual column type before reading: use `json_*` functions or `->`/`->>` on a `JSON` column; `CAST` `VARCHAR` text to `JSON` first.
+- List elements should share a type; mixed literals promote to a wider type. `STRUCT` and `MAP` field names are case-sensitive.
+- Use the function for the matching shape: `struct_extract` takes field names, `map_extract` takes keys; they do not interchange.
+
+## Inspect JSON and read fields
+
+`json_type` and `json_valid` report the kind and validity of a value, and `json_array_length` counts array elements; query them together to confirm the shape:
+
+```sql
+SELECT json_type(payload) AS payload_type, json_valid(payload) AS json_ok, json_array_length(tags) AS tag_count
+FROM public.events WHERE id = 1;
+```
+
+```text
+ payload_type | json_ok | tag_count
+--------------+---------+-----------
+ OBJECT       | t       |         2
+(1 row)
+```
+
+- `json_type` returns `OBJECT`, `ARRAY`, `VARCHAR`, `UBIGINT` and similar; `json_valid` checks that the text is valid JSON.
+- `json_array_length` returns the element count for an array and `0` for an object (not an error); check `json_type` first when a value may be an array or object.
+- `json_array_length` also accepts the `VARCHAR[]` column `tags` and returns `2` here, matching `list_count`.
+
+Use `json_extract_string` for text and `json_extract` for a structured value; `->` and `->>` are the operator forms:
+
+```sql
+SELECT id, json_extract_string(payload, '$.user') AS username, json_extract(payload, '$.score') AS score_json
+FROM public.events ORDER BY id;
+```
+
+```text
+ id | username | score_json
+----+----------+------------
+  1 | alice    | 10
+  2 | bob      | 20
+  3 | alice    | 5
+(3 rows)
+```
+
+```sql
+SELECT id, payload ->> 'user' AS user_text, payload -> 'score' AS score_json
+FROM public.events ORDER BY id;
+```
+
+```text
+ id | user_text | score_json
+----+-----------+------------
+  1 | alice     | 10
+  2 | bob       | 20
+  3 | alice     | 5
+(3 rows)
+```
+
+- `json_extract_string` returns unquoted text; `json_extract` and `->` keep the JSON shape, so string values are double-quoted while numbers and booleans pass through.
+- `->>` matches `json_extract_string` and `->` matches `json_extract`; paths start at `$` and use `.` for object fields.
+- A missing field returns NULL on both, not an error; to tell an empty value from a missing field, use `json_exists` or compare `->` with NULL.
+- Write nested paths level by level, for example `$.a.b`, rather than one long expression.
+
+`json_value` turns a scalar into `VARCHAR` text and returns NULL for a missing field; a JSON string value keeps its double quotes, unlike the unquoted text from `json_extract_string`:
+
+```sql
+SELECT json_value(payload, '$.user') AS value_user, json_value(payload, '$.missing') AS value_missing
+FROM public.events WHERE id = 1;
+```
+
+```text
+ value_user | value_missing
+------------+---------------
+ "alice"    |
+(1 row)
+```
+
+- `json_value` returns `VARCHAR`, but JSON string values keep their quotes (`"alice"` in the example); use `json_extract_string` for unquoted text, and check quoting before comparing with plain text.
+- `json_extract` returns `JSON` and behaves differently from `json_value` in comparison and concatenation; pick the function by whether the text should keep quotes.
+- A missing field returns NULL; numeric comparisons against NULL yield NULL and never match a filter.
+- Cast before numeric comparison, for example `(payload ->> 'score')::INTEGER`:
+
+```sql
+SELECT (payload ->> 'score')::INTEGER AS score FROM public.events ORDER BY id;
+```
+
+```text
+ score
+-------
+    10
+    20
+     5
+(3 rows)
+```
+
+- A failed text-to-number cast (for example `'abc'` to `INTEGER`) returns `22P02`; confirm the field value before writing or comparing.
+- Result column names come from the alias or the expression text; the examples always write an alias so clients can read by name.
+- For deep structures, extract one level at a time; a multi-level `json_extract` path such as `$.a.b` returns NULL when the target is not an object.
+
+## Keys, structure and containment
+
+`json_keys` lists top-level field names, `json_structure` reports fields and types, and `json_contains` tests whether a substructure is present:
+
+```sql
+SELECT id, json_keys(payload) AS keys FROM public.events ORDER BY id;
+```
+
+```text
+ id |     keys
+----+--------------
+  1 | {score,user}
+  2 | {score,user}
+  3 | {score,user}
+(3 rows)
+```
+
+```sql
+SELECT json_structure(payload) AS structure FROM public.events WHERE id = 2;
+```
+
+```text
+              structure
+--------------------------------------
+ {"score":"UBIGINT","user":"VARCHAR"}
+(1 row)
+```
+
+```sql
+SELECT json_contains(payload, '{"user":"alice"}'::JSON) AS has_alice FROM public.events WHERE id = 1;
+```
+
+```text
+ has_alice
+-----------
+ t
+(1 row)
+```
+
+```sql
+SELECT json_contains(payload, '{"user":"bob"}'::JSON) AS has_bob FROM public.events WHERE id = 1;
+```
+
+```text
+ has_bob
+---------
+ f
+(1 row)
+```
+
+- `json_keys` returns a list in normalised order; do not rely on insertion order. Sort with `list_sort` before comparing when output must be stable.
+- `json_structure` returns a `JSON` text carrying field names and types; use it to confirm the stored field types.
+- `json_contains` tests containment, not equality: `{"user":"alice"}` is contained and matches, `{"user":"bob"}` is not and returns `f`.
+- Use `json_array_length` for array length; it returns `0` for an object, so do not use it to count object keys.
+
+## Build and modify JSON
+
+`json_object` and `json_array` build JSON values; `json_merge_patch` merges by patch semantics:
+
+```sql
+SELECT json_object('user', 'alice', 'score', 10) AS obj, json_array(1, 2, 3) AS arr;
+```
+
+```text
+             obj             |   arr
+-----------------------------+---------
+ {"user":"alice","score":10} | [1,2,3]
+(1 row)
+```
+
+```sql
+SELECT json_merge_patch('{"a":1,"b":2}'::JSON, '{"b":null,"c":3}'::JSON) AS merged;
+```
+
+```text
+    merged
+---------------
+ {"a":1,"c":3}
+(1 row)
+```
+
+```sql
+SELECT json_merge_patch(payload, '{"score":0}'::JSON) AS patched FROM public.events WHERE id = 1;
+```
+
+```text
+          patched
+----------------------------
+ {"user":"alice","score":0}
+(1 row)
+```
+
+- `json_object` takes key, value, key, value pairs; the argument count must be even or it errors.
+- `json_merge_patch` follows the JSON merge patch rules: a `null` value deletes the key, other values overwrite or add. In the example `"b":null` removes `b` and `c` is added.
+- `json_pretty` formats JSON text with indentation; the output is multi-line and shows as a cell with `+` continuations in a psql table:
+
+```sql
+SELECT json_pretty('{"user":"alice","score":10}'::JSON) AS pretty;
+```
+
+```text
+        pretty
+----------------------
+ {                   +
+     "user": "alice",+
+     "score": 10     +
+ }
+(1 row)
+```
+
+- `json_pretty` only formats text; it does not change values. Use it for display and troubleshooting, not for comparing results.
+- `json_set`, `json_insert`, `json_replace` and `json_remove` modify JSON: `set` overwrites or adds, `insert` only writes a missing key, `replace` only replaces an existing key, `remove` deletes a path:
+
+```sql
+SELECT json_set('{"a":1}'::JSON, '$.b', '2'::JSON) AS set_result, json_insert('{"a":1}'::JSON, '$.a', '2'::JSON) AS insert_result;
+```
+
+```text
+  set_result   | insert_result
+---------------+---------------
+ {"a":1,"b":2} | {"a":1}
+(1 row)
+```
+
+```sql
+SELECT json_replace('{"a":1}'::JSON, '$.a', '2'::JSON) AS replace_result, json_remove('{"a":1,"b":2}'::JSON, '$.b') AS remove_result;
+```
+
+```text
+ replace_result | remove_result
+----------------+---------------
+ {"a":2}        | {"a":1}
+(1 row)
+```
+
+- The value argument of the modify functions requires the `JSON` type; writing a bare number or string fails with a binding error, so write `'2'::JSON`.
+- `json_insert` does nothing when the key exists; here `$.a` exists and the result stays `{"a":1}`. Use `json_set` or `json_replace` to overwrite.
+- Modify functions return a new JSON value without touching the column; persist with `UPDATE ... SET payload = json_set(...)`.
+- A deep path such as `$.b.c` extracts that level (or NULL when missing):
+
+```sql
+SELECT json_extract('{"a":1,"b":{"c":2}}'::JSON, '$.b.c') AS nested, json_extract('{"a":1}'::JSON, '$.x') AS missing;
+```
+
+```text
+ nested | missing
+--------+---------
+ 2      |
+(1 row)
+```
+
+## Reading lists
+
+List indexes are 1-based; `list_count` counts elements and `list_extract` reads by index:
+
+```sql
+SELECT id, list_count(tags) AS tag_count, list_extract(tags, 1) AS first_tag FROM public.events ORDER BY id;
+```
+
+```text
+ id | tag_count | first_tag
+----+-----------+-----------
+  1 |         2 | a
+  2 |         1 | b
+  3 |         2 | a
+(3 rows)
+```
+
+- Indexes are 1-based; `list_extract(tags, -1)` reads the last element, with negative indexes counting from the end.
+- An out-of-range index returns NULL rather than erroring: `list_extract([1, 2], 5)` is NULL and `list_count([])` is `0`.
+- List columns print as `{a,b}`; `json_array_length` also returns the element count for a list column.
+
+`list_contains` tests membership and `list_position` returns the first occurrence:
+
+```sql
+SELECT id, list_contains(tags, 'a') AS has_a FROM public.events ORDER BY id;
+```
+
+```text
+ id | has_a
+----+-------
+  1 | t
+  2 | f
+  3 | t
+(3 rows)
+```
+
+```sql
+SELECT list_position(['a', 'b'], 'b') AS pos, list_cosine_distance([1.0, 0.0], [0.0, 1.0]) AS cosine;
+```
+
+```text
+ pos | cosine
+-----+--------
+   2 |      1
+(1 row)
+```
+
+- `list_contains` compares by value equality; cast first when types differ. `list_position` returns NULL when not found.
+- Handle the out-of-range NULL and empty-list zero boundaries explicitly before aggregating or comparing:
+
+```sql
+SELECT list_extract([1, 2], 5) AS oob, list_extract([1, 2], -1) AS negative, list_count([]) AS empty_count;
+```
+
+```text
+ oob | negative | empty_count
+-----+----------+-------------
+     |        2 |           0
+(1 row)
+```
+
+- `list_cosine_distance` requires equal-length lists; unequal lengths return `22P02`. The result is floating point.
+- Reducing an empty list with `list_reduce` is not allowed and returns `0A000`; check for empty first.
+
+## Append, prepend and concatenate lists
+
+`list_append` appends at the end, `list_prepend` inserts at the start and `list_concat` joins two lists:
+
+```sql
+SELECT id, list_append(tags, 'z') AS appended, list_prepend('z', tags) AS prepended FROM public.events ORDER BY id;
+```
+
+```text
+ id | appended | prepended
+----+----------+-----------
+  1 | {a,b,z}  | {z,a,b}
+  2 | {b,z}    | {z,b}
+  3 | {a,c,z}  | {z,a,c}
+(3 rows)
+```
+
+```sql
+SELECT list_concat([1, 2], NULL) AS null_concat, list_concat([1], [2, 3]) AS concat_two;
+```
+
+```text
+ null_concat | concat_two
+-------------+------------
+ {1,2}       | {1,2,3}
+(1 row)
+```
+
+- Append and prepend return a new list and leave the original untouched; the example computes per row on `tags`.
+- `list_concat` skips a NULL argument, so a NULL side leaves the result unchanged; two lists concatenate in order.
+- Sort with `list_sort` before comparing after concatenation; `list_distinct` deduplicates without preserving order:
+
+```sql
+SELECT list_sort([3, 1, 2]) AS sorted, list_sort(list_distinct([1, 2, 2, 3])) AS uniq;
+```
+
+```text
+ sorted  |  uniq
+---------+---------
+ {1,2,3} | {1,2,3}
+(1 row)
+```
+
+- `list_distinct` also removes NULL; sort after deduplicating to get a deterministic list:
+
+```sql
+SELECT list_sort(list_distinct([3, 1, 3, NULL, 2])) AS cleaned;
+```
+
+```text
+ cleaned
+---------
+ {1,2,3}
+(1 row)
+```
+
+## Transform and reduce lists
+
+`list_transform` applies a lambda to each element, `list_filter` keeps elements whose condition is true, and `list_reduce` folds pairs into a single value:
+
+```sql
+SELECT list_filter([1, 2, 3, 4], lambda x: x % 2 = 0) AS evens, list_transform([1, 2, 3], lambda x: x * 2) AS doubled;
+```
+
+```text
+ evens | doubled
+-------+---------
+ {2,4} | {2,4,6}
+(1 row)
+```
+
+```sql
+SELECT id, list_transform(tags, lambda t: upper(t)) AS upper_tags FROM public.events ORDER BY id;
+```
+
+```text
+ id | upper_tags
+----+------------
+  1 | {A,B}
+  2 | {B}
+  3 | {A,C}
+(3 rows)
+```
+
+```sql
+SELECT list_reduce([1, 2, 3], lambda x, y: x + y) AS reduced;
+```
+
+```text
+ reduced
+---------
+       6
+(1 row)
+```
+
+- Lambda parameters are visible only inside the function; do not shadow outer column names. The result type must be compatible with the element type or the call returns `42804`.
+- The `list_filter` condition must return a boolean; rows whose condition is NULL are dropped.
+- `list_reduce` folds from the first element with no initial-value argument; an empty list returns `0A000`.
+- Transform and filter return new lists; split nested lambdas into two queries so intermediate results can be checked.
+
+Use `list_aggregate` with an aggregate name (`sum`, `mean`, `max`, ...); the dedicated `list_max`, `list_avg` and `list_median` functions are also available:
+
+```sql
+SELECT list_aggregate([1, 2, 3], 'sum') AS total, list_aggregate([1, 2, 3], 'mean') AS mean, list_aggregate([1, 2, 3], 'max') AS max_val;
+```
+
+```text
+ total | mean | max_val
+-------+------+---------
+     6 |    2 |       3
+(1 row)
+```
+
+```sql
+SELECT list_max([1, 2, 3]) AS max_val, list_avg([1, 2, 3]) AS avg_val, list_median([1, 2, 3]) AS median_val;
+```
+
+```text
+ max_val | avg_val | median_val
+---------+---------+------------
+       3 |       2 |          2
+(1 row)
+```
+
+- The second argument to `list_aggregate` is an aggregate name string; a wrong name returns `42883`. Check the function reference or use the named functions such as `list_max`.
+- `list_max`, `list_avg` and `list_median` take lists directly; an empty list returns NULL, not an error.
+
+## Structs and maps
+
+`struct_pack` builds a struct from named arguments, `struct_extract` reads by field name and `struct_keys` lists field names:
+
+```sql
+SELECT struct_pack(user := 'alice', score := 10) AS packed, struct_extract(struct_pack(user := 'alice', score := 10), 'user') AS user_name;
+```
+
+```text
+            packed            | user_name
+------------------------------+-----------
+ {'user': alice, 'score': 10} | alice
+(1 row)
+```
+
+```sql
+SELECT struct_keys({'a': 1, 'b': 2}) AS struct_keys;
+```
+
+```text
+ struct_keys
+-------------
+ {a,b}
+(1 row)
+```
+
+- Structs print as `{'field': value}`; field names are case-sensitive, and extracting a missing field returns `42804`.
+- A missing field errors rather than returning NULL; check field names with `struct_keys` before extracting.
+- `STRUCT` fields are accessed by name and `MAP` entries by key; they do not interchange.
+
+`map` builds from key and value lists; `map_keys` and `map_values` list both sides, and `map_extract` looks up a key and returns a list:
+
+```sql
+SELECT map(['a', 'b'], [1, 2]) AS m, map_keys(map(['a', 'b'], [1, 2])) AS mk, map_values(map(['a', 'b'], [1, 2])) AS mv;
+```
+
+```text
+     m      |  mk   |  mv
+------------+-------+-------
+ {a=1, b=2} | {a,b} | {1,2}
+(1 row)
+```
+
+```sql
+SELECT map_extract(map(['a', 'b'], [1, 2]), 'b') AS b, map_extract(map(['a', 'b'], [1, 2]), 'z') AS z;
+```
+
+```text
+  b  | z
+-----+----
+ {2} | {}
+(1 row)
+```
+
+- `map_extract` returns a list, not a scalar; index it when a scalar is needed, for example `map_extract(...)[1]`:
+
+```sql
+SELECT map_extract(map(['a', 'b'], [1, 2]), 'a')[1] AS first_value;
+```
+
+```text
+ first_value
+-------------
+           1
+(1 row)
+```
+
+- A missing key returns an empty list `{}`, not NULL. `map` keys must be unique; duplicate keys return `22P02`.
+- Key and value lists must match in length and type; `map_keys` and `map_values` return lists that can go straight into `list_sort` and friends.
+
+## Aggregate into JSON
+
+`json_group_array` aggregates values in a group into a JSON array and `json_group_object` into a JSON object. Both are macro functions: they accept no `ORDER BY` or `DISTINCT`, and outer `ORDER BY` fixes the row order:
+
+```sql
+SELECT json_extract_string(payload, '$.user') AS user_name, json_group_array(kind) AS kinds
+FROM public.events
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+ user_name |       kinds
+-----------+--------------------
+ alice     | ["login","logout"]
+ bob       | ["login"]
+(2 rows)
+```
+
+```sql
+SELECT id, json_group_object(kind, id) AS obj FROM public.events GROUP BY id ORDER BY id;
+```
+
+```text
+ id |     obj
+----+--------------
+  1 | {"login":1}
+  2 | {"login":2}
+  3 | {"logout":3}
+(3 rows)
+```
+
+- `json_group_array` returns JSON array text; group with `GROUP BY` and order with outer `ORDER BY`, and array elements follow input row order.
+- The second argument to `json_group_object` is the value and the first is the key; keys must be unique within the group, since a duplicate key is not deduplicated but written into the same object text as-is:
+
+```sql
+SELECT json_group_object(kind, id) AS obj FROM public.events;
+```
+
+```text
+               obj
+----------------------------------
+ {"login":1,"login":2,"logout":3}
+(1 row)
+```
+
+- In that example `kind` repeats across rows, so `login` appears twice in the result; group by the key with `GROUP BY` so keys are unique per group, or deduplicate first with `SELECT DISTINCT`.
+- Without grouping the whole table folds into one row:
+
+```sql
+SELECT json_group_array(kind) AS kinds FROM public.events WHERE kind = 'login';
+```
+
+```text
+       kinds
+-------------------
+ ["login","login"]
+(1 row)
+```
+
+- `json_group_array` is a macro function and accepts no `ORDER BY` or `DISTINCT` inside the aggregate; doing so returns `22P02` as measured in the error branches below.
+- When grouping per row, select the grouping key and fix output order with outer `ORDER BY`:
+
+```sql
+SELECT id, json_group_array(kind) AS kinds FROM public.events GROUP BY id ORDER BY id;
+```
+
+```text
+ id |   kinds
+----+------------
+  1 | ["login"]
+  2 | ["login"]
+  3 | ["logout"]
+(3 rows)
+```
+
+- Add `ORDER BY` to grouped aggregates or the row order is not guaranteed; do not nest aggregates at the same level.
+- For an array of objects use `json_group_array(json_object(...))`; for key-value pairs use `json_group_object` directly.
+
+## Expanding to rows
+
+`unnest` expands a list into rows and `json_each` expands a JSON object into a key-value table:
+
+```sql
+SELECT unnest(tags) AS tag FROM public.events WHERE id = 1 ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ a
+ b
+(2 rows)
+```
+
+```sql
+SELECT key, value, type FROM json_each('{"user":"alice","score":10}'::JSON) ORDER BY key;
+```
+
+```text
+  key  |  value  |  type
+-------+---------+---------
+ score | 10      | UBIGINT
+ user  | "alice" | VARCHAR
+(2 rows)
+```
+
+- `unnest` output order is not guaranteed; always add `ORDER BY`. An empty list yields no rows.
+- `json_each` is a table function and only belongs in `FROM`; calling it as a scalar function such as `SELECT json_each(...)` errors.
+- `json_each` returns `key`, `value`, `type` and other columns; `value` keeps the JSON shape (strings are double-quoted), so convert it to text to get a plain string.
+- When combining `json_each` with other columns, put the JSON column in a subquery so rows do not pick up the wrong value.
+
+## Error branches (measured)
+
+JSON, list and struct errors fall into a few SQLSTATEs. Error blocks record only the SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT '{"a":}'::JSON;
+-- ERROR: 22P02
+SELECT 'abc'::INTEGER;
+-- ERROR: 22P02
+SELECT [1, 'a'];
+-- ERROR: 42804
+SELECT list_transform([1, 2], lambda x: x + 'a');
+-- ERROR: 42804
+SELECT struct_extract({'a': 1}::STRUCT(a INTEGER), 'b');
+-- ERROR: 22P02
+SELECT map(['a', 'a'], [1, 2]);
+-- ERROR: 42883
+SELECT list_aggregate([1, 2], 'nope');
+-- ERROR: 22P02
+SELECT list_cosine_distance([1, 2], [1, 2, 3]);
+-- ERROR: 0A000
+SELECT list_reduce([], lambda x, y: x + y);
+-- ERROR: 22P02
+SELECT json_group_array(kind ORDER BY kind) FROM public.events;
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42804
+ERROR:  42804
+ERROR:  22P02
+ERROR:  42883
+ERROR:  22P02
+ERROR:  0A000
+ERROR:  22P02
+```
+
+| Symptom (from measured messages) | SQLSTATE | Cause and handling |
+| --- | --- | --- |
+| `Malformed JSON at byte N of input` | `22P02` | Invalid JSON text; validate before writing and fix the input |
+| `Could not convert string ... to INT32` | `22P02` | Text-to-number cast failed; check the content or use `try_cast` |
+| Mixed list `[1, 'a']` fails to cast | `22P02` | List elements differ in type; unify element types |
+| Lambda argument type mismatch (`x + 'a'`) | `42804` | Conflicting lambda expression types; add an explicit `CAST` or change the expression |
+| `Could not find key "b" in struct` | `42804` | `struct_extract` used a missing field; check names with `struct_keys` |
+| `Map keys must be unique` | `22P02` | Duplicate keys in `map`; deduplicate before building |
+| `Aggregate Function with name nope does not exist` | `42883` | Misspelled aggregate name in `list_aggregate`; check the function reference |
+| `list dimensions must be equal` | `22P02` | Unequal-length lists passed to cosine distance; align lengths |
+| `Cannot perform list_reduce on an empty input list` | `0A000` | Empty list cannot be reduced; check for empty first |
+| `json_group_array` with `ORDER BY`/`DISTINCT` | `22P02` | Macro functions do not accept ordering or distinct inside the aggregate; move it to outer `ORDER BY` |
+
+- These errors fail the whole statement; in a multi-row batch, one bad row fails the statement rather than nulling that row.
+- Error messages are English originals; documentation and monitoring should branch on SQLSTATE and success only, and use the wording above to find the cause.
+- Inside scripts, use `\set VERBOSITY sqlstate` so output is only `ERROR:  <SQLSTATE>` and does not depend on English message text.
+- JSON parse failures are never silently fixed; a wrong path returns NULL rather than erroring, so handle “missing field” and “parse failure” separately.
+
+## Transformation examples
+
+| Goal | Combination | Output shape |
+| --- | --- | --- |
+| Field to text / keep structure | `json_extract_string` / `json_extract` | Text / JSON value |
+| Scalar text of a field | `json_value` | Text; NULL when missing |
+| Array length / object keys | `json_array_length` / `json_keys` | Integer / list |
+| Build array / build object | `json_array` / `json_object` | JSON array / JSON object |
+| Merge patch / pretty-print | `json_merge_patch` / `json_pretty` | JSON value / multi-line JSON text |
+| List transform / list filter | `list_transform` with lambda / `list_filter` with lambda | List / list |
+| List reduce | `list_reduce` with lambda | Scalar (errors on empty list) |
+| Dedupe then sort | `list_distinct` then `list_sort` | Deterministic list |
+| Struct field / map lookup | `struct_extract` / `map_extract` | Field value / list |
+| Aggregate to JSON array / object | `json_group_array` / `json_group_object` | JSON value per row or group |
+| Expand list / expand JSON | `unnest` / `json_each` | Multiple rows |
+| Numeric comparison | `(payload ->> 'score')::INTEGER` | Integer |
+
+## Common errors
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| `22P02` cast failure | Invalid JSON text or failed cast | Validate JSON before writing; test paths on a small sample |
+| `22P02` path or type mismatch | Wrong `json_extract` path or type | Verify paths level by level with `json_extract` |
+| `42804` expression type conflict | Lambda or struct field type mismatch | Add an explicit `CAST` or change the expression |
+| `42883` function or aggregate missing | Wrong function name, argument count or aggregate name | Check the function index and reference |
+| `42703` column missing | Misspelled or differently-cased column | Check table and column names |
+| `22P02` list dimensions mismatch | Unequal-length lists passed to equal-length functions | Check input lengths first |
+| `22P02` map keys duplicated | Duplicate keys in the `map` key list | Deduplicate before building |
+| `0A000` empty-list reduce | `list_reduce` on an empty list | Check for empty or use another aggregate |
+| `22P02` `ORDER BY` inside a macro aggregate | Macro functions such as `json_group_array` take no inner ordering | Move it to outer `ORDER BY` |
+| `57014` cancelled / `53200` out of memory | Large JSON or list input, client cancel, or oversized aggregation | Split or limit input; filter before aggregating |
+| `25006` read-only catalog | Writing a demo table to a read-only catalog | Use a writable catalog |
+
+## Limits and boundaries
+
+- This page covers one-dimensional lists; nested lists, fixed-length arrays and struct columns follow the signatures in [collection functions](/en/sql-language/functions-and-operators/collection/).
+- `list_distinct` does not preserve order and removes NULL; sort with `list_sort` for stable output.
+- `map_extract` returns a list and a missing key yields an empty list `{}`, not NULL; `struct_extract` on a missing field errors with `42804`.
+- `json_group_array` and `json_group_object` are macro functions and accept no `ORDER BY`, `DISTINCT` or `FILTER`; filter in a subquery.
+- `json_merge_patch` patch semantics are “a `null` value deletes the key”, not “set the value to NULL”; use another form to write NULL.
+- Extract fields and batch before aggregating very large JSON or lists; output length goes straight into the result set.
+- `json_each` and `unnest` output order is not guaranteed; queries must write `ORDER BY`.
+- The value argument of modify functions must be marked `::JSON`; a bare scalar fails with a binding error.
+
+## Checklist
+
+- Validate JSON text before writing; test complex paths on a small sample before batch runs; unify list element types to avoid implicit promotion.
+- Sort after `list_distinct` for deterministic output; avoid shadowing outer columns with lambda params; read struct fields with the declared case.
+- Treat `map_extract` results as lists; use `GROUP BY` and `ORDER BY` before JSON aggregation; extract needed fields before splitting large JSON.
+- Out-of-range lengths/indexes follow NULL semantics; do not write demo tables to read-only catalogs; verify function signatures and return types after upgrades.
+- JSON expressions in prompts, filters or aggregates should have a deterministic output shape; capture published output with `psql` from a real run.
+- Rebuild the table from the setup block after examples; clean up temporary objects; error examples carry a SQLSTATE.
+
+## Common questions
+
+| Question | Answer |
+| --- | --- |
+| How to extract JSON fields | `json_extract_string` or `->>` for strings, `json_extract` or `->` for structured values |
+| List index origin | 1-based; negative indexes count from the end, out-of-range returns NULL |
+| Is `list_distinct` ordered | Not guaranteed; use `list_sort` afterwards for stable output |
+| Can a lambda reference outer columns | Parameters are function-local; avoid shadowing outer columns |
+| What does `map_extract` return | Map lookup by key returning a list; a missing key returns an empty list |
+| Are struct fields case-sensitive | Yes, read by the declared field name |
+| How to aggregate JSON arrays or objects | `json_group_array` with `GROUP BY` and `ORDER BY`; `json_group_object` with unique keys |
+| How to handle large JSON | Extract fields then split rather than reading whole values |
+| Can list elements mix types | They promote to a wider type; unify them |
+| Why is a list result NULL | Out-of-range index or empty list |
+| Why does JSON parsing fail | Invalid text or path type mismatch |
+
+## Related
+
+- [JSON functions](/en/sql-language/functions-and-operators/json/)
+- [Collection functions](/en/sql-language/functions-and-operators/collection/)
+- [JSON, lists, structs and maps complete guide](/en/sql-language/guides/json-lists-and-structs/): the same functions strung into a rerunnable measured walkthrough with error branches.
+- [Table function basics](/en/sql-language/function-guides/table-functions/)
+- [String, regex and date-time functions](/en/sql-language/function-guides/strings-regex-datetime/)
+- [Functions and operators](/en/sql-language/functions-and-operators/)
+- [Function index](/en/appendixes/function-index/)
+- [Error codes](/en/appendixes/errors/)

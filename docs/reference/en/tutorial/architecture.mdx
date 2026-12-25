@@ -1,0 +1,440 @@
+---
+title: Architecture overview
+description: "Quick start: follow one request from connect through object resolution and reads to commit, observing the measured output each layer leaves behind."
+sidebar:
+  order: 45
+---
+
+## Scope
+
+After [System catalogs and metadata](/en/tutorial/system-catalogs/) and [Backup and restore](/en/tutorial/backup-restore/), this page walks one request from connection to commit so you can see what each layer leaves observable. The page is a guide only: the component responsibilities, the full request-path reference tables and the deployment and capacity templates live in [Architecture overview](/en/internals/architecture/); data reads and writes in [Data storage](/en/internals/data-plane/); object records in [Metadata store and catalogs](/en/internals/metadata/). Examples run on a verification instance; output is captured with `psql -X -P pager=off` and trailing spaces are stripped, and error blocks start with `\set VERBOSITY sqlstate` to keep only the SQLSTATE.
+
+The whole page follows one request in order: connect and session → table creation and object resolution → plan and read → write and commit → failure domains. The SQL blocks chain in order, so running them top to bottom reproduces every output here; the version numbers and `size_bytes` inside `MetricsJSON`, the space bytes and `location` vary with the instance, data and run, so the prose explains fields rather than values.
+
+## 1. Connect and session
+
+The request starts with the connection: the session carries the deployment defaults (`timezone`, `search_path`, `server_version`) and the current catalog. First leave the example catalog, drop the old `analytics` and recreate it, then switch into the new catalog and confirm the session state. `USE` switches the session default catalog, and a session cannot drop the catalog it is in, so `USE hyleon` comes first:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SHOW DATABASES;
+SHOW timezone;
+SHOW search_path;
+SELECT current_database() AS db, current_schema() AS schema;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+   name    | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+
+ timezone
+----------
+ UTC
+(1 row)
+
+   search_path
+------------------
+ analytics.public
+(1 row)
+
+    db     | schema
+-----------+--------
+ analytics | public
+(1 row)
+```
+
+- `CREATE DATABASE`, `DROP DATABASE` and `PURGE DATABASE` return a real `ok` result set (`(0 rows)`) — copy it verbatim, do not drop it; `USE` returns the command tag `SET`, and `SHOW` returns only a result table.
+- `location` comes from the `[[catalog]]` configuration; `hyleon_ro` has `ownership = read-only`, which rejects writes in section 5.
+- Session settings affect only the current connection. `SET` changes the value and `RESET` returns to the startup value; new connections always start from the startup value:
+
+```sql
+\set VERBOSITY sqlstate
+SHOW timezone;
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+ timezone
+----------
+ UTC
+(1 row)
+
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+## 2. Table creation and object resolution
+
+The next request creates a table and writes rows. Parsing resolves names and types, and binding reads object state from the metadata store. After creating the table, look at three things: the query result (data lives in the dataset), the `DESCRIBE` column definitions, and the object state and location in `pg_relations` (records kept in the metadata store):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events (
+  id BIGINT,
+  label VARCHAR,
+  payload JSON
+);
+INSERT INTO public.events VALUES
+  (1, 'alpha', '{"source":"web"}'),
+  (2, 'beta', '{"source":"app"}');
+SELECT id, label FROM public.events ORDER BY id;
+DESCRIBE public.events;
+SELECT object_type, schema_name, object_name, state, location
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ label       | VARCHAR     | YES  |     |         |
+ payload     | JSON        | YES  |     |         |
+(3 rows)
+
+ object_type | schema_name | object_name | state |                 location
+-------------+-------------+-------------+-------+-------------------------------------------
+ table       | public      | events      | live  | /tmp/hyleon-example/analytics/events.lance
+(1 row)
+```
+
+- `CREATE TABLE` returns only a command tag; `INSERT` returns a `Count` result table first and then `INSERT 0 2`. The object state in `pg_relations` is `live` and `location` points at the dataset path — table data lives in the dataset, while the metadata store only records where the table is.
+- A mistyped query points straight at the stage through its SQLSTATE: `42601` is a syntax error (before object resolution), while `42P01`, `42703` and `42883` mean the table, column and function do not exist (binding):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT * FORM public.events;
+-- ERROR: 42P01
+SELECT * FROM public.missing_events;
+-- ERROR: 42703
+SELECT missing_col FROM public.events;
+-- ERROR: 42883
+SELECT missing_fn(1);
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42P01
+ERROR:  42703
+ERROR:  42883
+```
+
+## 3. Plan and read
+
+A query enters the plan stage, where a physical plan is produced; the execution layer chooses the access path and pushes filters and projections down into the read. Create a single-column index `events_idx` on `label`, look at the filter and scan nodes in `EXPLAIN`, then run the same query:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX IF NOT EXISTS events_idx ON public.events USING BTREE (label);
+SHOW INDEXES FROM analytics.public.events;
+EXPLAIN SELECT id, label FROM public.events WHERE label = 'alpha' ORDER BY id;
+SELECT id, label FROM public.events WHERE label = 'alpha' ORDER BY id;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | label   |            2 |       1462 | {}
+(1 row)
+
+  explain_key  |                                 explain_value
+---------------+--------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                            +
+               | └── Projection_2, rows=1                                                      +
+               |     └── LanceTableScan_1, path=events.lance, Filters=(label = 'alpha'), rows=1+
+               |
+(1 row)
+
+ id | label
+----+-------
+  1 | alpha
+(1 row)
+```
+
+- `CREATE INDEX` returns three columns — `Mode`, `Target` and `MetricsJSON` — and the version numbers, `segments_*` and `size_bytes` vary with the instance and run; `SHOW INDEXES` confirms the index now sits on `events`.
+- The plan shows three layers: `OrderBy` → `Projection` → the table scan; `Filters=(label = 'alpha')` and the projected columns sit on the scan node, which means the filter and projection were pushed down into the read. Scan node names and column widths vary by version — read the structure, not the literal text.
+
+## 4. Write and commit
+
+A write commits a new version: inside an explicit transaction the changes are visible only to the current session until `COMMIT`, and a `ROLLBACK` leaves no rows behind. After commit the version advances while the object state stays put:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+INSERT INTO public.events VALUES (3, 'gamma', '{"source":"web"}');
+SELECT count(*) AS in_tx FROM public.events;
+COMMIT;
+SELECT count(*) AS committed FROM public.events;
+BEGIN;
+INSERT INTO public.events VALUES (4, 'delta', '{"source":"app"}');
+ROLLBACK;
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ in_tx
+-------
+     3
+(1 row)
+
+COMMIT
+ committed
+-----------
+         3
+(1 row)
+
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+```
+
+- Before `COMMIT` the session reads 3 rows, and `committed` is 3 after it. The second `INSERT` rolls back, so the table is left with `alpha`, `beta` and `gamma` only — `delta` is not in the list.
+- Space numbers are not persisted; they are computed at query time from the dataset metadata. The object location is in `pg_relations` and the index definition in `pg_indexes`. The `size_bytes` value below varies with the instance, data and run:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT indexname AS index_name, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'events' ORDER BY indexname;
+SELECT pg_relation_size('analytics.public.events') AS size_bytes;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname IN ('analytics', 'hyleon') ORDER BY datname;
+```
+
+```text
+SET
+ index_name |                              indexdef
+------------+--------------------------------------------------------------------
+ events_idx | CREATE INDEX "events_idx" ON "public"."events" USING BTREE (label)
+(1 row)
+
+ size_bytes
+------------
+      38206
+(1 row)
+
+  datname  | state
+-----------+-------
+ hyleon     | live
+ analytics | live
+(2 rows)
+```
+
+## 5. Failure domains
+
+When something breaks, first decide which layer you are in. `DROP TABLE` only moves the object state to `dropped` and `RESTORE TABLE` moves it back to `live`; both touch metadata store rows only and copy no data:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE public.events;
+SELECT object_type, object_name, state
+FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'events';
+RESTORE TABLE public.events;
+SELECT count(*) AS rows FROM public.events;
+```
+
+```text
+SET
+DROP TABLE
+ object_type | object_name |  state
+-------------+-------------+---------
+ table       | events      | dropped
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ rows
+------
+    3
+(1 row)
+```
+
+Two typical boundaries follow: a write on a read-only catalog is rejected at ingress (`25006`), and a catalog-level DDL inside an explicit transaction fails with `0A000` before commit; once the transaction is failed, other statements also report `25P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 25006
+CREATE TABLE hyleon_ro.public.events (id BIGINT);
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+DROP DATABASE analytics;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+SELECT count(*) AS rows FROM analytics.public.events;
+```
+
+```text
+SET
+ERROR:  25006
+SET
+BEGIN
+ERROR:  0A000
+ERROR:  25P02
+ROLLBACK
+ rows
+------
+    3
+(1 row)
+```
+
+- `25006` means the target catalog is read-only: reads still work, and writes must go to a writable catalog.
+- `0A000` means the statement is not supported inside an explicit transaction; `25P02` is a consequence of the failed transaction, not its own error. After `ROLLBACK` the session is usable again and the committed row count is unchanged.
+
+| Failure domain | Check first | Common SQLSTATE |
+| --- | --- | --- |
+| Connect and session | Auth, connection parameters, connection limit | `28P01`, `28000`, `53300` |
+| Statements and plans | Object names, types, syntax and statistics | `42P01`, `42601`, `42804` |
+| Data reads | Dataset location, files and space | `58030`, `25006` |
+| Commit and concurrency | Transaction state, data version and conflicts | `40001`, `0A000` |
+| Maintenance and space | Retention set, reclamation and maintenance records | `25006`, `57014` |
+| Extensions and functions | Extension state, library path and signature | `58030`, `42501` |
+| Configuration | Startup log, config keys and exit codes | exit code 1/2 |
+| Process | Probes, logs and resource limits | connection timeout or process exit |
+
+## 6. Common pitfalls
+
+- Treating metadata store records as table data; back up and maintain them separately.
+- Looking for object issues in data storage or the session; object identity and state live in the metadata store.
+- Looking for data issues only in metadata store rows; the actual data version and files are in the dataset prefix.
+- Assuming `DROP` deletes data; a logical delete keeps the data and only `PURGE` reclaims it.
+- Assuming background maintenance exists; maintenance statements are run by an external scheduler.
+- Treating session settings as global configuration; `SET` affects the current session only.
+- Guessing across layers; map the request stage to its owning component first.
+
+## 7. Troubleshooting approach
+
+1. Decide the stage: connect, parse and bind, plan, read, commit or return.
+2. For connection issues, check ingress and session parameters.
+3. For object issues, check the system catalogs and `pg_relations`.
+4. For read issues, check the dataset prefix, files and scanned rows.
+5. For commit and concurrency issues, check transaction state, data version and conflict SQLSTATE.
+6. For space and reclamation, check the space functions and maintenance records.
+7. For extension and function issues, check load state and function declarations.
+8. Record the stage, component, SQLSTATE and action taken.
+
+## 8. Checklist
+
+- You can state each component's responsibility and boundary.
+- You can map a request stage to its owning component.
+- You know where object state, data versions and session state live.
+- You understand the capacity concerns of each deployment shape.
+- Operational actions match their mechanisms.
+- After the examples you stop the local instance and clean the temporary directory.
+- You can name the entry point and SQLSTATE for each failure domain.
+
+## 9. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Is hyleon-server single-process? | Yes; connections, sessions and mounted catalogs all live in the process |
+| Where does table data live? | Dataset storage; the metadata store records only location and metadata |
+| Does moving a table copy data? | No; it only changes metadata store records |
+| Are space numbers persisted? | No; they are computed from dataset metadata at query time |
+| Is there background maintenance? | No; maintenance statements are run by an external scheduler |
+| How do I find which component a problem is in? | Map the request stage and observation point to the owning component |
+| Can a read-only share be written to? | No; writes return `25006` |
+
+## 10. Limits
+
+| Limit | Impact | Alternative |
+| --- | --- | --- |
+| Single-process service | Process exit affects all connections | Plan redundancy and rollback per deployment shape |
+| No background maintenance | Old versions and space accumulate | Run maintenance from a scheduled task |
+| Catalog and data live in separate storage | Must be backed up and restored together | Use one point in time across the backup flow |
+| Read-only catalogs reject writes | Returns `25006` | Write to a writable instance |
+| The metadata backend affects backup | A shared backend must be backed up separately | Manage metadata per the deployment plan |
+
+## 11. Related
+
+- [Architecture overview](/en/internals/architecture/): component responsibilities, request-path reference tables, deployment shapes and capacity templates
+- [Data storage](/en/internals/data-plane/): how table data is organised and read/written
+- [Metadata store and catalogs](/en/internals/metadata/): where object records live
+- [System catalogs and metadata](/en/tutorial/system-catalogs/)
+- [Backup and restore](/en/tutorial/backup-restore/)
+- [Quick start](/en/tutorial/)

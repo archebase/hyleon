@@ -1,0 +1,227 @@
+---
+title: Configuration changes and incident handling
+description: Verify effective settings, classify failures by SQLSTATE, check transaction and object state, and follow up with retest and regression.
+sidebar:
+  order: 58
+---
+
+## Scope
+
+This page treats configuration changes and production incidents as repeatable procedures: take a baseline before changing configuration and check effective values afterwards; classify errors by SQLSTATE first, then check transaction and object state, then reproduce, fix and retest. Configuration keys and defaults live in [Configuration reference](/en/administration/configuration/) and [Configuration index](/en/appendixes/config-index/), error meanings in [Error codes](/en/appendixes/errors/), and the troubleshooting table in [Common error troubleshooting](/en/administration/troubleshooting-errors/). Output is captured with `psql -X -P pager=off` and trailing spaces stripped; error examples show SQLSTATE only, no message text.
+
+## 1. Checking effective configuration
+
+Settings written at startup are readable directly in the session: `SHOW` reads one value, `current_setting()` reads inside an expression. Record these values as a baseline before changing configuration:
+
+```sql
+SHOW hyleon_default_catalog;
+SHOW TimeZone;
+SELECT current_setting('hyleon_default_catalog') AS catalog,
+       current_setting('search_path') AS search_path;
+```
+
+```text
+ hyleon_default_catalog
+-----------------------
+ hyleon
+(1 row)
+
+ TimeZone
+----------
+ UTC
+(1 row)
+
+ catalog | search_path
+---------+--------------
+ hyleon   | hyleon.public
+(1 row)
+```
+
+- `hyleon_default_catalog` comes from `server.default_catalog` and `TimeZone` from `session.timezone`; the default `search_path` `<catalog>.public` follows the default catalog.
+- Configuration file keys take effect at startup; after startup `SET` changes only the current session and never writes back to the file.
+- Deployment-level read-only settings (`hyleon_metadata_*`, `server_version`, `active_grammar_extensions`) return `55P02` when changed in a session.
+
+## 2. Temporary session settings
+
+When a temporary change is needed (for example switching time zone), use `SET` and `RESET` back to the startup value after verifying; `SET` affects only this connection, not other sessions:
+
+```sql
+SET timezone = 'Asia/Shanghai';
+SHOW timezone;
+RESET timezone;
+SHOW timezone;
+```
+
+```text
+SET
+   timezone
+---------------
+ Asia/Shanghai
+(1 row)
+
+RESET
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+- `RESET` restores the startup value (here `UTC`), it does not delete the setting; `RESET` on an unknown setting returns `42704`.
+- Persistent changes go back to the configuration file and a restart, verified with the baseline query from the previous section.
+- Before changing, record the key, target value and rollback value; afterwards check `--print-config` and the startup exit code.
+
+## 3. SQLSTATE for configuration errors
+
+Configuration and setting errors classify by SQLSTATE; running four failing statements in sequence makes psql print SQLSTATEs in order:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 55P02
+SET hyleon_metadata_path = '/tmp/hyleon-example/other-metadata.db';
+-- ERROR: 42704
+SELECT current_setting('no_such_setting');
+-- ERROR: 22P02
+SET threads = 'not-a-number';
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE txn_ddl_db LOCATION '/tmp/hyleon-example/txn_ddl_db';
+ROLLBACK;
+-- ERROR: 42601
+SAVEPOINT sp1;
+```
+
+```text
+ERROR:  55P02
+ERROR:  42704
+ERROR:  22P02
+BEGIN
+ERROR:  0A000
+ROLLBACK
+ERROR:  42601
+```
+
+| Trigger | Measured SQLSTATE | Action |
+| --- | --- | --- |
+| Change a deployment-level read-only setting | `55P02` | Edit the configuration file and restart |
+| Unknown setting name | `42704` | Look it up in [Configuration index](/en/appendixes/config-index/) |
+| Value type or range invalid | `22P02` | Fix the value per the setting type |
+| Database-level DDL or maintenance inside an explicit transaction | `0A000` | Roll back and run under autocommit; table, schema, index and column DDL follows the transaction |
+| `SAVEPOINT` syntax | `42601` | Split statements or compensate in the application |
+
+## 4. Error classification and first-hand evidence
+
+On any error, collect first-hand evidence before classifying; branch on SQLSTATE, never on message text. The examples continue from the earlier state: `analytics` exists and so does `analytics.public.events`, with a writable `public` schema.
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 42601
+CREATE INDEX events_idx ON public.events USING BTREE (id) WHERE;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P07
+ERROR:  42601
+```
+
+| Class | SQLSTATE | Check first |
+| --- | --- | --- |
+| Parse and syntax | `42601`, `42704` | Statement page, keyword list and configuration index |
+| Object and state | `42P01`, `42P07`, `42P04`, `3D000` | Object name, catalog and object state |
+| Type and parameter | `42804`, `42883`, `22P02`, `22003`, `22023` | Parameters, types and input range |
+| Permission and read-only | `42501`, `25006`, `55P02` | Deploy directory, read-only instance and configuration source |
+| Transaction and concurrency | `25P02`, `0A000`, `40001` | Rollback, autocommit or replay the transaction |
+| Storage and dependency | `58030`, `58P01` | Paths, databases, options and storage configuration |
+| Cancel and resources | `57014`, `53300`, `53200` | Narrow scope, pools or concurrency |
+| Connection protocol | `08006`, `08P01` | Drop the connection and restart the session |
+
+## 5. Read-only catalog error path
+
+Writes on a read-only catalog fail with `25006`; the session must switch into the read-only catalog to see it (`USE` itself returns `SET`):
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_table (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- On `25006` first confirm the connection targets a read-only catalog; switch to a writable catalog or the primary instance.
+- Maintenance and lifecycle transitions on a read-only instance are rejected with `25006` as well.
+
+## 6. Failed transactions and object state
+
+After a statement fails inside a transaction the transaction is in a failed state; subsequent statements return `25P02` until rollback. Check it together with object state:
+
+| State | How to observe | Next step |
+| --- | --- | --- |
+| Idle | Queries continue | Run normally |
+| In transaction | `BEGIN` issued and not ended | Commit or roll back |
+| Failed transaction | Subsequent statements return `25P02` | `ROLLBACK` first |
+| Missing object | `42P01` | Check name, catalog and `pg_relations.state` |
+| Tombstone object | `42P01` with `state = dropped` | `RESTORE` or `PURGE` |
+| Read-only catalog | `25006` | Switch to a writable catalog |
+
+- Check object state with `SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' ORDER BY object_name;`.
+- Sending statements inside a failed transaction only yields `25P02` and hides the original error; roll back first, then reproduce.
+- On concurrency conflict (`40001`) roll back and replay the transaction with shorter lock holds; never retry a single statement.
+
+## 7. Retest and regression after the fix
+
+Retest on the same instance, same statement and same object, and record SQLSTATE and output before and after:
+
+1. Record time, SQLSTATE, full statement, target object and client version.
+2. After classifying, change one variable at a time and retest; record SQLSTATE before and after.
+3. Verify transaction state and object state; roll back or `RESTORE` first if needed.
+4. Add the minimal reproduction to the regression suite, asserting actions rather than message text.
+5. Update the error classification table, alert rules and the matching troubleshooting entry.
+
+| Retest item | Pass criterion |
+| --- | --- |
+| Statement succeeds | Original SQLSTATE gone, expected result returned |
+| Object state | `pg_relations.state` is `live` |
+| Transaction boundary | Can continue after rolling back the failed transaction |
+| Read-only boundary | Read-only catalog still rejects writes with `25006` |
+| Regression case | Minimal reproduction kept in the drill suite |
+
+## 8. Incident record template
+
+| Field | Content |
+| --- | --- |
+| Time and version | Operation time, `SELECT version()` output, footer commit |
+| Symptom | SQLSTATE, full statement, target object |
+| Class | Syntax, object, permission, transaction, storage or resource |
+| State | Transaction state, object state, read-only or not |
+| Actions | Fix applied, retest result, rollback status |
+| Follow-up | Regression case, alert or documentation update |
+
+## 9. Common questions
+
+| Question | Answer |
+| --- | --- |
+| Why did changing a key in the configuration file not take effect | Configuration keys apply at startup and need a restart |
+| Why did another connection not see my `SET` | `SET` affects only the current session |
+| What is `25P02` | A statement sent inside a failed transaction; roll back first |
+| How to tell whether an object is a tombstone | Check whether `pg_relations.state` is `dropped` |
+| How to distinguish `55P02` from `42704` | The former is a deployment-level read-only setting, the latter an unknown setting name |
+| Can message text be used for branching | No; SQLSTATE is the stable contract |
+
+## Related
+
+- [Operations overview](/en/tutorial/admin-operations-overview/)
+- [Configuration reference](/en/administration/configuration/)
+- [Configuration index](/en/appendixes/config-index/)
+- [Common error troubleshooting](/en/administration/troubleshooting-errors/)
+- [Error codes](/en/appendixes/errors/)
+- [Error handling](/en/clients/error-handling/)

@@ -1,0 +1,1051 @@
+---
+title: 只读模式、只读会话与只读边界完整指南
+description: "只读事务（BEGIN READ ONLY）、只读会话（default_transaction_read_only）、只读 catalog 与只读服务的实测边界：哪些语句被拒、哪些仍可执行、错误码、事务状态、会话默认值的事务回滚、COPY 与导出、预处理语句、核对清单与错误分支。"
+sidebar:
+  order: 47
+---
+
+## 本页范围
+
+只读不是单一开关，而是四条相互独立的边界：只读事务（`BEGIN READ ONLY` / `START TRANSACTION READ ONLY`）、只读会话（`SET default_transaction_read_only = on` 或连接启动参数 `default_transaction_read_only=on`）、只读 catalog（部署配置里 `ownership = "read-only"` 的库），以及只读服务（只挂载只读 catalog 的实例）。四条边界命中任何一条都会让写入返回 `25006`，但触发时机、事务后果与放行的语句各不相同。只读会话的会话默认值 `default_transaction_read_only` 在显式事务里的 `SET`/`RESET` 随 `ROLLBACK` 回退，也单独一节实测。本页把这些差异按实测讲清。
+
+- 事务控制语句本身（`BEGIN`、`COMMIT`、`ROLLBACK` 的别名与选项）见[事务与写入语义](/sql-language/guides/transactions/)。
+- 只读 catalog 的部署声明、注册与核对查询见[存储与生命周期](/administration/storage-and-lifecycle/)与[安全](/administration/security/)。
+- 连接池场景下的只读池与可写池分离见[连接池](/clients/connection-pooling/)。
+- 错误码全表见[错误码](/appendixes/errors/)；能力矩阵见[能力矩阵](/appendixes/capability-matrix/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，用 `public.events` 一张表反复重建，可整页重跑。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误段先执行 `\set VERBOSITY sqlstate`，只保留 `ERROR:  <SQLSTATE>`。示例实例挂载了只读的 `hyleon_ro` catalog；换部署后只读 catalog 的名字与数量按 `pg_catalog.pg_database` 核对。
+
+先准备示例库、表与三行数据，后面的小节从这份基线继续：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+```
+
+## 1. 四条只读边界
+
+| 边界 | 怎么进入 | 作用范围 | 典型场景 |
+| --- | --- | --- | --- |
+| 只读事务 | `BEGIN READ ONLY` 或 `START TRANSACTION READ ONLY` | 当前事务 | 核对、报表事务里防误写 |
+| 只读会话 | `SET default_transaction_read_only = on`，或连接启动参数 `default_transaction_read_only=on` | 当前连接，直到 `RESET` / `DISCARD ALL` / 改回 `off` | 只读账号、报表连接、只读副本入口 |
+| 只读 catalog | 部署配置 `[[catalog]]` 的 `ownership = "read-only"` | 该库上的所有连接 | 只读共享、迁移核对 |
+| 只读服务 | 实例只挂载只读 catalog | 整个实例 | 只读副本、灾备只读入口 |
+
+- 四条边界的拒绝码都是 `25006`（`read_only_sql_transaction`）；`25006` 是权限边界，不是瞬时错误，不要重试。
+- 只读会话是“会话默认访问模式”：会话里的一切语句按只读检查；只读事务只覆盖当前事务。只读事务里可以 `SET default_transaction_read_only = off`，但当前事务的只读状态不变（见第 4 节）。
+- 只读 catalog 的边界独立于会话与事务：即使会话可写、事务可写，对只读 catalog 的写入仍返回 `25006`。
+- 只读服务等价于所有库都是只读 catalog：读、查询计划与 `COPY ... TO STDOUT` 正常，写入、DDL 与维护全部返回 `25006`；它不是只读会话，`COPY ... TO '<path>'` 写服务端文件在这类实例上仍会执行。
+
+## 2. 识别当前只读状态
+
+进事务前先确认三件事：当前库的所有权与状态、会话默认访问模式、以及实例上是否有只读挂载。
+
+```sql
+\set VERBOSITY sqlstate
+SELECT datname, ownership, state
+FROM pg_catalog.pg_database
+ORDER BY datname;
+SHOW default_transaction_read_only;
+```
+
+```text
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+- `ownership` 为 `read-only` 的库是只读 catalog；`managed` 可写。`state` 为 `dropped` 的对象按名不可见，`RESTORE` 后可回到 `live`。
+- `SHOW default_transaction_read_only` 读的是会话默认值，默认 `off`；改成 `on` 之前无需假设会话可写。
+- `BEGIN READ ONLY` 不改变 `default_transaction_read_only` 的显示值：它返回 `off`，当前是否只读以写入有没有被 `25006` 拒绝为准（第 4 节实测）。
+- 运行期设置名 `transaction_read_only`、`transaction_isolation` 当前不存在，读写它们返回 `42704`。
+
+## 3. 只读事务
+
+### 3.1 只读事务里写入：拒绝并让事务失败
+
+`BEGIN READ ONLY` 之后的写入返回 `25006`，与其它语句失败一样把事务置为失败状态；同一事务里后续语句返回 `25P02`，直到 `ROLLBACK`。回滚后行数不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (4, 'delta');
+-- ERROR: 25P02
+SELECT count(*) AS n FROM public.events;
+ROLLBACK;
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ERROR:  25006
+ERROR:  25P02
+ROLLBACK
+ n
+---
+ 3
+(1 row)
+```
+
+### 3.2 只读事务里的读与正常提交
+
+只读事务里查询照常返回，`SELECT` 后直接 `COMMIT` 正常结束：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+SELECT id, label FROM public.events ORDER BY id;
+COMMIT;
+```
+
+```text
+SET
+BEGIN
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+
+COMMIT
+```
+
+- 只读事务适合核对数据、生成报表、导出前检查：写入会在第一条语句被拒绝，而查询与 `COMMIT` 正常。
+- 只读事务里的读看到的是事务开始时的已提交数据；可见性与版本推进与普通事务一致，见[事务与写入语义](/sql-language/guides/transactions/)。
+- 只读事务里的写入被拒后不要继续在同一事务里重试；驱动先 `ROLLBACK`，再决定改写语句还是换会话。
+
+## 4. 只读会话
+
+### 4.1 打开与关闭
+
+`SET SESSION default_transaction_read_only TO on` 把连接切成只读：自动提交下的写入同样返回 `25006`，之后开启的事务继承 `on`；`RESET default_transaction_read_only` 或 `SET ... TO off` 把会话切回可写，写入恢复：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_transaction_read_only TO on;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (4, 'delta');
+-- ERROR: 25006
+DROP TABLE public.events;
+SELECT count(*) AS n FROM public.events;
+RESET default_transaction_read_only;
+INSERT INTO public.events VALUES (4, 'delta');
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+SET
+ERROR:  25006
+ERROR:  25006
+ n
+---
+ 3
+(1 row)
+
+RESET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ n
+---
+ 4
+(1 row)
+```
+
+- 自动提交下的 `25006` 不会开启事务，也不会让会话进入失败状态；下一条语句照常执行。
+- `SET default_transaction_read_only = on`、`SET SESSION default_transaction_read_only TO on` 与 `SET default_transaction_read_only TO true` 等价；`on`、`true`、`1`、`yes` 都接受，`SHOW` 统一显示 `on` 或 `off`。
+- 连接启动参数 `default_transaction_read_only=on` 在建会话时生效：不改 SQL 的第一个写入就返回 `25006`，`SHOW default_transaction_read_only` 返回 `on`。
+- `RESET ALL` 会把 `default_transaction_read_only` 复位成 `off`；`DISCARD ALL` 同样清掉只读默认值，连接池归还连接前应复位。
+
+### 4.2 只读会话里的事务
+
+只读会话里开启的事务继承只读：不加 `READ ONLY` 的裸 `BEGIN` 之后，写入同样返回 `25006` 并让事务进入失败状态，回滚后数据不变：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_transaction_read_only TO on;
+BEGIN;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (5, 'epsilon');
+ROLLBACK;
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+SET
+BEGIN
+ERROR:  25006
+ROLLBACK
+ n
+---
+ 4
+(1 row)
+```
+
+在只读会话的事务里把会话默认值改回 `off`，当前事务的写入仍返回 `25006`；`ROLLBACK` 把会话默认值退回事务前的 `on`，所以回滚后要重新在自动提交下把默认值改回 `off` 才能写入：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET SESSION default_transaction_read_only TO on;
+BEGIN;
+SET SESSION default_transaction_read_only TO off;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (5, 'epsilon');
+ROLLBACK;
+SELECT current_setting('default_transaction_read_only') AS ro;
+SET SESSION default_transaction_read_only TO off;
+INSERT INTO public.events VALUES (5, 'epsilon');
+SELECT count(*) AS n FROM public.events;
+RESET default_transaction_read_only;
+```
+
+```text
+SET
+SET
+BEGIN
+SET
+ERROR:  25006
+ROLLBACK
+ ro
+----
+ on
+(1 row)
+
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ n
+---
+ 5
+(1 row)
+
+RESET
+```
+
+- 只读会话里开启的事务在 `BEGIN` 时继承只读；事务里 `SET default_transaction_read_only TO off` 不改变当前事务的访问模式，只改变事务结束后的会话默认值。
+- 会话默认值本身是会话级设置，事务里的 `SET` 随 `ROLLBACK` 回退：回滚后 `current_setting('default_transaction_read_only')` 回到事务开始前的 `on`（见第 4.4 节），需要写入时要再在自动提交下 `SET ... TO off` 或 `RESET`。
+- 反过来，可写会话里的事务执行 `SET SESSION default_transaction_read_only TO on` 后，当前事务仍可写，只读从下一个事务开始生效。只读状态在事务边界上取快照，运行期设置 `transaction_read_only` 并不存在，不能用它查询当前事务的访问模式。
+
+### 4.3 只读会话里被拒绝的语句
+
+只读会话对写入类语句统一返回 `25006`。下面把常见类别逐个执行一遍，确认数据不变（此时表里有 5 行）；这些语句包括 DML、表与索引 DDL、schema 与序列：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET default_transaction_read_only = on;
+-- ERROR: 25006
+UPDATE public.events SET label = 'changed' WHERE id = 1;
+-- ERROR: 25006
+DELETE FROM public.events WHERE id = 2;
+-- ERROR: 25006
+TRUNCATE public.events;
+-- ERROR: 25006
+CREATE TABLE public.ro_tmp (id BIGINT);
+-- ERROR: 25006
+CREATE VIEW public.ro_view AS SELECT id, label FROM public.events;
+-- ERROR: 25006
+CREATE INDEX events_idx ON public.events (id);
+-- ERROR: 25006
+CREATE SCHEMA ro_schema;
+-- ERROR: 25006
+CREATE SEQUENCE ro_seq;
+RESET default_transaction_read_only;
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+RESET
+ n
+---
+ 5
+(1 row)
+```
+
+下表按类别归并；每类都返回 `25006`，不产生部分对象或部分数据：
+
+| 类别 | 语句 |
+| --- | --- |
+| DML | `INSERT`、`UPDATE`、`DELETE`、`MERGE INTO`、`TRUNCATE` |
+| 表、视图与索引 DDL | `CREATE TABLE`、`CREATE VIEW`、`CREATE INDEX`、`ALTER TABLE`、`DROP TABLE` |
+| schema 与序列 | `CREATE SCHEMA`、`CREATE SEQUENCE`、`DROP SEQUENCE` |
+| 维护语句 | `ANALYZE TABLE`、`OPTIMIZE`、`VACUUM` |
+| 生命周期与 catalog 级 DDL | `DROP DATABASE`、`PURGE`、`RESTORE` |
+
+维护语句也逐个核对：`ANALYZE TABLE`、`OPTIMIZE TABLE` 与 `VACUUM TABLE` 在只读会话里返回 `25006`，不产生摘要或版本：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET default_transaction_read_only = on;
+-- ERROR: 25006
+ANALYZE TABLE public.events;
+-- ERROR: 25006
+OPTIMIZE TABLE public.events;
+-- ERROR: 25006
+VACUUM TABLE public.events;
+RESET default_transaction_read_only;
+```
+
+```text
+SET
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+RESET
+```
+
+- 只读会话拒绝的是“写入类语句”，但对象解析可能先于只读检查：对不存在的表做 `INSERT` 或 `DROP TABLE` 先报 `42P01`，对已存在表的写入报 `25006`；判断时先看 SQLSTATE 再决定是修对象名还是换会话。
+- 检查语句是否被拒绝看 SQLSTATE：`25006` 是只读边界，`42501` 才是权限不足，两者不要混用。
+- 只读会话里的 `EXPLAIN` 可以运行查询计划；`EXPLAIN INSERT ...` 与 `EXPLAIN ANALYZE INSERT ...` 这类执行写入的计划同样返回 `25006`。
+- 会话默认值在事务里改、回滚会退回去，具体见下一节。
+
+### 4.4 会话默认访问模式在事务里的回滚
+
+`default_transaction_read_only` 是会话级设置，和其它会话级设置一样随显式事务的 `ROLLBACK` 回退，`COMMIT` 后保留。它决定之后新事务的访问模式，所以回滚语义对脚本很关键：事务里 `SET ... TO on` 失败或回滚后，会话默认值回到事务前的值，不会把连接永久切成只读。
+
+可写会话里在事务内把会话默认值设为只读再回滚：事务内 `SHOW` 读到 `on`，`ROLLBACK` 后回到事务前的 `off`，之后的写入照常执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_transaction_read_only = on;
+SHOW default_transaction_read_only;
+ROLLBACK;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+BEGIN
+SET
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+ROLLBACK
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+同样的事务改成 `COMMIT`，`SET` 的新值保留下来，之后的会话默认值就是 `on`；要切回可写要显式 `RESET` 或 `SET ... TO off`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_transaction_read_only = on;
+COMMIT;
+SHOW default_transaction_read_only;
+RESET default_transaction_read_only;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+BEGIN
+SET
+COMMIT
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+RESET
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+`SET LOCAL` 只作用于当前事务：同一事务里再用 `SET SESSION` 写会话默认值，提交后会话读到的仍是会话级那个值；`SET LOCAL` 的临时值不往外带：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET SESSION default_transaction_read_only TO on;
+SET LOCAL default_transaction_read_only TO off;
+SHOW default_transaction_read_only;
+COMMIT;
+SHOW default_transaction_read_only;
+RESET default_transaction_read_only;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+BEGIN
+SET
+SET
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+
+COMMIT
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+RESET
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+`RESET` 在事务里同样随 `ROLLBACK` 回退：会话默认值先设为 `on`，事务内 `RESET` 读到 `off`，回滚后又回到 `on`；在自动提交下再 `RESET` 才真正回到 `off`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET default_transaction_read_only = on;
+BEGIN;
+RESET default_transaction_read_only;
+SHOW default_transaction_read_only;
+ROLLBACK;
+SHOW default_transaction_read_only;
+RESET default_transaction_read_only;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+SET
+BEGIN
+RESET
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+
+ROLLBACK
+ default_transaction_read_only
+-------------------------------
+ on
+(1 row)
+
+RESET
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+事务里后续语句报错让事务进入失败状态时，事务内的 `SET` 一样随 `ROLLBACK` 回退；失败状态下读设置返回 `25P02`，先 `ROLLBACK` 再看：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+SET default_transaction_read_only = on;
+-- ERROR: 42P01
+SELECT * FROM public.no_such_table;
+-- ERROR: 25P02
+SHOW default_transaction_read_only;
+ROLLBACK;
+SHOW default_transaction_read_only;
+```
+
+```text
+SET
+BEGIN
+SET
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+ default_transaction_read_only
+-------------------------------
+ off
+(1 row)
+```
+
+| 写法 | 事务内 `SHOW` | `COMMIT` 后 | `ROLLBACK` 后 |
+| --- | --- | --- | --- |
+| `SET SESSION default_transaction_read_only TO on` | `on` | `on` | 事务前的值 |
+| `SET LOCAL default_transaction_read_only TO off` | `off` | 事务前的会话值 | 事务前的会话值 |
+| `SET ... on` 后事务失败、`ROLLBACK` | 失败后读返回 `25P02` | 不适用 | 事务前的值 |
+| 事务内 `RESET default_transaction_read_only` | `off`（默认值） | `off` | 事务前的值 |
+
+- 回滚恢复的是事务开始前的会话默认值，不是默认值 `off`：事务前为 `on` 时，回滚后仍是 `on`。
+- 事务内改的是“下一个事务的默认访问模式”，当前事务是否只读在 `BEGIN` 时已经定下，两者互不影响（见第 4.2 节）。
+- 连接池归还连接前要复位这个状态：`RESET default_transaction_read_only`、`RESET ALL` 或 `DISCARD ALL` 都会把它恢复成 `off`。
+
+## 5. 只读会话里的 COPY 与整库搬运
+
+### 5.1 COPY 的读方向与写方向
+
+`COPY` 的方向决定它走不走只读边界：`COPY ... FROM` 是写入方向，在只读会话与只读事务里都返回 `25006`；`COPY ... TO STDOUT` 是读方向，照常把数据发给客户端。服务端文件方向的 `COPY ... TO '<path>'` 也属于写入方向：它写出服务端文件，在当前版本里与 `COPY ... FROM` 一样被只读会话与只读事务拒绝（详见第 9 节）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-ro.csv' (FORMAT csv);
+SET default_transaction_read_only = on;
+-- ERROR: 25006
+COPY public.events FROM '/tmp/hyleon-example/events-ro.csv' (FORMAT csv);
+-- ERROR: 25006
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-ro-2.csv' (FORMAT csv);
+COPY (SELECT id, label FROM public.events ORDER BY id) TO STDOUT (FORMAT csv);
+-- ERROR: 25006
+EXPORT DATABASE '/tmp/hyleon-example/ro-export' (FORMAT csv);
+-- ERROR: 25006
+COPY FROM DATABASE analytics TO hyleon_ro;
+RESET default_transaction_read_only;
+```
+
+```text
+SET
+ Count
+-------
+     5
+(1 row)
+
+SET
+ERROR:  25006
+ERROR:  25006
+1,alpha
+2,beta
+3,gamma
+4,delta
+6,zeta
+ERROR:  25006
+ERROR:  25006
+RESET
+```
+
+- 只读允许的方向只有 `COPY ... TO STDOUT`：数据按复制协议发给客户端，服务端不落盘。
+- `COPY ... TO '<path>'` 在只读会话里返回 `25006`，目标文件不会被创建或改写；首条语句在可写会话里先写出一份文件，只读会话里的第二份（`events-ro-2.csv`）被拒绝，文件系统里不会出现。
+- `EXPORT DATABASE` 与 `COPY FROM DATABASE` 在服务端会展开成多条语句，在只读会话（以及只读事务）里整条返回 `25006`，不会产生部分对象或部分导出目录。
+- 需要在只读会话里搬运数据时，用 `COPY ... TO STDOUT` 逐表导出，或改为可写会话后执行 `EXPORT DATABASE`。
+- `COPY ... FROM STDIN` 也是写入方向，返回 `25006`，客户端不会收到复制入响应 `G`。
+- 只读 catalog 与只读会话不是同一条边界：以只读方式管理的 catalog 只拒绝写表数据的语句，`COPY ... TO '<path>'` 写服务端文件不受影响；`COPY ... TO STDOUT` 同样可读。只读会话里的文件方向 COPY 由会话访问模式拦下，与 catalog 的 ownership 无关。
+- 服务端文件方向被拒时，文件系统保持原样：目标路径本来不存在就仍不存在；本来有同名文件也不会被截断。不要把“没看到文件变化”当成 COPY 成功。
+- 扩展查询里同样在 `Execute` 阶段返回 `25006`：`Parse` 与 `Bind` 正常完成，客户端不要把绑定成功当成导出会成功。
+
+### 5.2 只读事务里的文件方向 COPY
+
+`BEGIN READ ONLY` 打开的事务里同样拒绝 `COPY ... TO '<path>'`。拒绝发生在执行阶段，第一条被拒的语句让事务进入失败状态，同一事务里的后续语句返回 `25P02`，直到 `ROLLBACK`；回滚后只读方向与文件方向的 COPY 恢复各自的结果：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN READ ONLY;
+-- ERROR: 25006
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/events-ro-tx.csv' (FORMAT csv);
+-- ERROR: 25P02
+SELECT count(*) AS n FROM public.events;
+ROLLBACK;
+COPY (SELECT id, label FROM public.events ORDER BY id) TO STDOUT (FORMAT csv);
+```
+
+```text
+SET
+BEGIN
+ERROR:  25006
+ERROR:  25P02
+ROLLBACK
+1,alpha
+2,beta
+3,gamma
+4,delta
+6,zeta
+```
+
+- 只读事务拒绝 `COPY ... TO '<path>'` 后，事务进入失败状态；不要在原事务里重试或继续查询，先 `ROLLBACK`。
+- `ROLLBACK` 后 `COPY ... TO STDOUT` 正常返回数据；只读事务里 `COPY ... TO STDOUT` 本身也是放行的（第 4 节的只读事务例子）。
+- 自动提交的只读会话（第 5.1 节）里 `COPY ... TO '<path>'` 的 `25006` 不会让会话进入失败状态：下一条语句照常执行。
+- 写服务端文件不是表数据写入，但当前版本把它算作写入方向；不要依靠 `COPY ... TO '<path>'` 在只读边界里导出数据。
+
+### 5.3 预处理语句
+
+只读会话里 `PREPARE` 一条只读查询可以执行；`PREPARE` 一条写入语句在准备阶段成功，执行时返回 `25006`。`DEALLOCATE` 也返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SET default_transaction_read_only = on;
+PREPARE ro_sel AS SELECT count(*) AS n FROM public.events;
+EXECUTE ro_sel;
+PREPARE ro_ins AS INSERT INTO public.events VALUES ($1, $2);
+-- ERROR: 25006
+EXECUTE ro_ins(9, 'delta');
+-- ERROR: 25006
+DEALLOCATE ro_sel;
+-- ERROR: 25006
+DEALLOCATE ro_ins;
+RESET default_transaction_read_only;
+```
+
+```text
+SET
+SET
+ Success
+---------
+(0 rows)
+
+ n
+---
+ 5
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+RESET
+```
+
+- 准备阶段不执行语句，所以 `PREPARE` 本身成功；只读拒绝发生在执行门户时。
+- `DEALLOCATE` 也返回 `25006`；上面的输出块里三行错误依次来自 `EXECUTE`、`DEALLOCATE ro_sel` 与 `DEALLOCATE ro_ins`。
+- 驱动在扩展查询里同样在 `Execute` 阶段收到 `25006`；`Parse` 与 `Bind` 正常完成，不要把 `Parse` 成功当成写入会成功。
+
+## 6. 只读 catalog 与只读服务
+
+### 6.1 只读 catalog
+
+部署配置里声明 `ownership = "read-only"` 的 catalog 对写请求返回 `25006`；这与会话是否可写无关。`pg_catalog.pg_database` 的 `ownership` 与 `state` 是核对入口：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.events (id BIGINT);
+SELECT datname, ownership, state FROM pg_catalog.pg_database WHERE datname = 'hyleon_ro';
+```
+
+```text
+SET
+ERROR:  25006
+ datname  | ownership | state
+----------+-----------+-------
+ hyleon_ro | read-only | live
+(1 row)
+```
+
+- 只读 catalog 上的写请求（DDL、DML、维护）在对象解析通过后返回 `25006`，读不受影响；写入前认准连接目标。
+- 只读 catalog 上建表报 `25006`，不是 `0A000`；这是 catalog 的 ownership 限制，与显式事务无关，自动提交下同样报 `25006`。
+- 对不存在的表写入时，对象解析先报 `42P01`（例如只读 catalog 上的 `INSERT INTO public.no_such_table VALUES (1)`）；对象存在时才是 `25006`。先确认库与表是否存在，再判断错误码。
+- 只读 catalog 只拦写表数据的语句；`COPY ... TO '<path>'` 写服务端文件不算 catalog 写入，在只读 catalog 的会话里照常执行，`COPY ... TO STDOUT` 同样可读：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+COPY (SELECT 1 AS id, 'x' AS label) TO '/tmp/hyleon-example/ro-catalog-copy.csv' (FORMAT csv);
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+```
+
+读方向同样放行：
+
+```sql
+COPY (SELECT 1 AS id, 'x' AS label) TO STDOUT (FORMAT csv);
+```
+
+```text
+1,x
+```
+
+- 上面两条能执行不代表可以写只读 catalog：catalog 的 ownership 只作用于表数据与对象状态；文件落盘由服务端目录权限约束。
+- 只读共享与只读副本的部署步骤、目录与数据集边界见[存储与生命周期](/administration/storage-and-lifecycle/)。
+
+### 6.1.1 只读声明按目标 catalog 判定
+
+只读是 `pg_database.ownership` 上的一个声明，不是会话属性，也不是元数据存储的形态。同一个实例、同一个会话里，`analytics`（`managed`）可写而 `hyleon_ro`（`read-only`）拒写；先建好演示库与两行数据：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  datname  | ownership | state
+-----------+-----------+-------
+ hyleon     | managed   | live
+ hyleon_ro  | read-only | live
+ analytics | managed   | live
+ system    |           | live
+(4 rows)
+```
+
+- 同一张 `pg_database` 里同时有 `managed` 与 `read-only` 的 catalog：可写与只读是每个 catalog 各自的声明，不是实例级开关。
+- 切到 `hyleon_ro` 后，对只读 catalog 自身对象的写入与建表返回 `25006`；对象不存在时先解析报 `42P01`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+-- ERROR: 25006
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 25006
+CREATE SCHEMA staging;
+-- ERROR: 42P01
+INSERT INTO public.events VALUES (1, 'alpha');
+```
+
+```text
+SET
+ERROR:  25006
+ERROR:  25006
+ERROR:  42P01
+```
+
+- 同一会话切回 `analytics` 后写入照常成功；只读声明拦的是目标 catalog，不是会话，也不是元数据存储：
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (3, 'gamma');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+(3 rows)
+```
+
+- 会话停在只读 catalog 时，对别的 catalog 的全限定写入也照常成功；下面先 `USE hyleon_ro;`，再写入 `analytics` 的表：
+
+```sql
+USE hyleon_ro;
+INSERT INTO analytics.public.events VALUES (4, 'delta');
+SELECT id, label FROM analytics.public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+  3 | gamma
+  4 | delta
+(4 rows)
+```
+
+- `25006` 只在目标 catalog 带只读声明时出现：同一语句写成 `INSERT INTO public.events ...` 会先解析到 `hyleon_ro` 自己（对象不存在时 `42P01`，存在时 `25006`）。
+- catalog 级语句（`CREATE DATABASE`、`DROP DATABASE`、`PURGE DATABASE`）同样按目标数据库的归属判断；从只读 catalog 的会话里建、删、清理一个属于可写部署的数据库都返回 `ok`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon_ro;
+CREATE DATABASE analytics_ro_demo LOCATION '/tmp/hyleon-example/analytics_ro_demo';
+DROP DATABASE analytics_ro_demo;
+PURGE DATABASE analytics_ro_demo;
+SELECT datname, ownership, state FROM pg_catalog.pg_database WHERE datname = 'analytics_ro_demo';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname | ownership | state
+---------+-----------+-------
+(0 rows)
+```
+
+- 只读 catalog 拒的是“对它的对象写入与表对象 DDL”，不是整个会话、也不是元数据存储；核对当前边界时读 `pg_database.ownership`，不要用当前库名推断。
+
+### 6.2 只读服务
+
+实例只挂载只读 catalog 时，连接入口只提供读路径：查询、`EXPLAIN`、`COPY ... TO STDOUT` 与系统视图查询正常，任何写入、DDL 与维护都返回 `25006`。这类实例不是只读会话，会话默认访问模式仍是可写；写服务端文件的 `COPY ... TO '<path>'` 不属于 catalog 写入，在这些实例上仍可执行（见 5.1 节）。这类实例的容量按读请求估算，备份由源端负责，见[架构总览](/internals/architecture/)与[备份与恢复](/administration/backup-and-restore/)。
+
+## 7. 只读不拦截什么
+
+只读边界拦的是“写入类语句”。下面这些在只读会话里照常工作：
+
+| 操作 | 只读会话里的结果 |
+| --- | --- |
+| `SELECT`、聚合、`EXPLAIN` | 正常返回 |
+| `SHOW`、`current_setting(...)`、系统视图查询 | 正常返回 |
+| `SET default_transaction_read_only = off`、`RESET default_transaction_read_only`、`RESET ALL`、`DISCARD ALL` | 正常执行，改的是会话默认值 |
+| `BEGIN` / `COMMIT` / `ROLLBACK` | 正常执行（写入被 `25006` 拒绝后，显式事务进入失败状态） |
+| `COPY ... TO STDOUT` | 正常返回数据 |
+| `COPY ... TO '<path>'` | 仍返回 `25006`，目标文件不创建、不改写 |
+| `PREPARE` 与只读的 `EXECUTE` | 正常执行；写入语句在执行时返回 `25006` |
+| `USE` 切换 catalog | 正常执行 |
+
+- 只读会话里允许改回可写：`RESET default_transaction_read_only` 或 `SET ... TO off` 不是写入语句。
+- `SET` 修改其它会话或全局设置不属于只读边界；只读拦截的是数据与对象变更。
+- 只读会话里 `CREATE TEMP TABLE` 与 `CREATE TEMPORARY VIEW` 也返回 `25006`；临时对象不是绕过只读的通道。
+- `COMMIT` 一个没有写入的只读事务正常返回 `COMMIT`；有写入被拒的只读事务要先 `ROLLBACK`。
+- 只读会话里只有一个 COPY 方向放行：`COPY ... TO STDOUT`。文件方向的 `COPY ... TO '<path>'` 与复制入 `COPY ... FROM` 都返回 `25006`。
+
+## 8. 只读与 CHECKPOINT
+
+`CHECKPOINT` 在当前版本固定返回 `0A000`，与只读状态无关：只读会话、只读 catalog 与普通会话里的结果一样，不执行检查点：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 0A000
+CHECKPOINT;
+-- ERROR: 0A000
+SELECT * FROM checkpoint() LIMIT 1;
+```
+
+```text
+ERROR:  0A000
+ERROR:  0A000
+```
+
+- 只读会话不会改变 `CHECKPOINT` 的 `0A000`；不要用只读会话规避检查点拒绝。
+- 提交后的写入已经持久化，不需要手动检查点；维护用 `OPTIMIZE`、`VACUUM` 与 `ANALYZE TABLE`，它们在只读会话里返回 `25006`。
+
+### 8.1 藏在查询与视图里的 CHECKPOINT
+
+`CHECKPOINT` 不只是顶层语句被拒：任何执行路径上会碰到检查点的语句同样在准备阶段返回 `0A000`，包括写在子查询、CTE、`JOIN`、`LIMIT` 条件、`WHERE IN` 子查询、`INSERT ... SELECT`、`COPY (...)` 查询、`PREPARE` 与 `CREATE VIEW` 定义里的函数形态，以及调用含检查点的表宏：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+SELECT id FROM public.events, checkpoint();
+-- ERROR: 0A000
+SELECT (SELECT count(*) FROM checkpoint());
+-- ERROR: 0A000
+SELECT * FROM public.events WHERE id IN (SELECT count(*) FROM checkpoint());
+-- ERROR: 0A000
+COPY (SELECT * FROM checkpoint()) TO STDOUT (FORMAT csv);
+-- ERROR: 0A000
+CREATE VIEW public.cp_view AS SELECT * FROM checkpoint();
+SELECT count(*) AS n FROM public.events;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ n
+---
+ 5
+(1 row)
+```
+
+- 被拒的语句不执行，数据行数与对象保持原样；`CREATE VIEW` 定义里藏检查点时视图也不会建出来。
+- `CREATE MACRO` 定义不会在创建时扫描检查点，调用含检查点的表宏时才返回 `0A000`。
+- 只读状态不影响这些拒绝：同样的语句在普通会话里也是 `0A000`。只是只读边界与检查点边界的错误码不同：只读拒绝是 `25006`，检查点是 `0A000`。
+- 判断方法：计划里出现 `checkpoint()`、`force_checkpoint()` 或 `PRAGMA force_checkpoint` 这类调用就当它会被拒；不要把它包进子查询或视图当绕过办法。
+
+## 9. 限制与错误分支
+
+| 限制 | 说明 |
+| --- | --- |
+| 只读拒绝不改数据 | 只读会话里的写入全部返回 `25006`，行数、对象与数据版本不变 |
+| 只读事务失败后需回滚 | 显式只读事务里的第一条 `25006` 让事务进入失败状态，后续语句返回 `25P02`，直到 `ROLLBACK` |
+| 会话默认值可改 | 只读会话里可以 `SET`/`RESET` 把会话切回可写；需要强制只读时要靠只读 catalog 或连接入口限制 |
+| 会话默认值随事务回滚 | 事务里的 `SET`/`RESET default_transaction_read_only` 随 `ROLLBACK` 回到事务前的值，`COMMIT` 后保留（第 4.4 节） |
+| 只读只拦写入 | 读、计划、系统视图与 `COPY ... TO STDOUT` 都放行 |
+| `COPY ... TO '<path>'` 也被拒 | 写成服务端文件在当前版本按写入方向拒绝，只读会话与只读事务返回 `25006`，文件不创建也不改写；要导出用 `COPY ... TO STDOUT` |
+| 只读 catalog 不能写 | 只读 catalog 拒绝对其对象的 `CREATE`/`DROP`/`ALTER` 与维护语句（`25006`）；`COPY ... TO '<path>'` 写服务端文件不算 catalog 写入，仍可在只读 catalog 会话里执行；`CREATE DATABASE`、`DROP DATABASE` 与 `PURGE DATABASE` 这类 catalog 级语句看目标数据库的 ownership，不算只读 catalog 的写入 |
+| CHECKPOINT 及其嵌套形态 | `CHECKPOINT` 与藏在子查询、CTE、视图、宏里的函数形态都返回 `0A000`，不执行检查点 |
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 写入返回 `25006` | 只读事务、只读会话或只读 catalog | 看 `SHOW default_transaction_read_only` 与 `pg_catalog.pg_database.ownership`，确认是哪条边界 |
+| 第一条错误后后续语句全是 `25P02` | 显式事务里写入被 `25006` 拒绝，事务进入失败状态 | 先 `ROLLBACK`，再改语句或换会话 |
+| 只读事务里 `current_setting('default_transaction_read_only')` 还是 `off` | 它读的是会话默认值，不是事务访问模式 | 以写入有没有被 `25006` 拒绝判断当前事务是否只读 |
+| 只读会话里 `EXPLAIN INSERT ...` 返回 `25006` | 建立执行计划也要看访问模式 | 只对只读查询做计划；要执行写入先切回可写 |
+| `PREPARE` 写入语句成功、`EXECUTE` 返回 `25006` | 只读检查发生在执行阶段 | 把 `25006` 当作执行的拒绝，不是准备错误 |
+| 写只读 catalog 返回 `25006`，对象解析也可能先报 `42P01` | 只读 catalog 的解析路径与可写库不同 | 先确认连接目标与对象存在性 |
+| 只读会话里 `COPY ... FROM` 返回 `25006` | 复制入是写入方向 | 改为可写会话，或用 `COPY ... TO STDOUT` 导出 |
+| 只读会话里 `COPY ... TO '<path>'` 返回 `25006` | 文件方向与复制入同属写入方向，只读会话与只读事务都拒绝 | 用 `COPY ... TO STDOUT` 把数据发给客户端，或切回可写会话再写文件 |
+| `EXPORT DATABASE` 在只读会话返回 `25006` | 整库导出会展开成多条语句，按写入类语句拒绝 | 用 `COPY ... TO STDOUT` 逐表导出，或切回可写会话 |
+| 只读会话里 `COMMIT` 报 `25P02` | 之前有写入被 `25006` 拒绝，事务已失败 | 先 `ROLLBACK` 再结束 |
+| 事务里 `SET default_transaction_read_only TO off` 成功、`ROLLBACK` 后仍写不进 | 会话默认值随事务回滚，回到事务前的 `on` | 回滚后在自动提交下再 `SET ... TO off` 或 `RESET`（第 4.4 节） |
+| 只读 catalog 上 `COPY ... TO '<path>'` 成功、`CREATE TABLE` 却 `25006` | 文件写出不是 catalog 写入；`25006` 来自 catalog ownership | 不要把只读 catalog 当成只读会话；文件落盘由目录权限与服务端配置约束 |
+| 把 `CHECKPOINT` 包进子查询或视图仍报 `0A000` | 准备阶段会扫描嵌套形态并拒绝 | 不要用嵌套绕过；维护用 `OPTIMIZE`、`VACUUM` 与 `ANALYZE TABLE` |
+| 只读会话里 `COPY ... TO '<path>'` 返回 `25006` 后文件还在 | 拒绝发生在执行前，不会删除已有同名文件 | 把目标文件当成未写；重试先切回可写会话或改用 `TO STDOUT` |
+
+## 10. 排障路径
+
+1. 确认当前连接的边界：`SHOW default_transaction_read_only` 读会话默认值；`SELECT datname, ownership, state FROM pg_catalog.pg_database` 读 catalog 所有权；`SELECT current_database()` 确认当前库。
+2. 如果当前在显式事务里，先看事务是否失败：写入被 `25006` 拒绝后后续语句返回 `25P02`，`ROLLBACK` 后再判断。
+3. 如果只有部分语句被拒：对照第 4.3 节的类别表，确认是 DML、DDL、维护还是整库搬运；`COPY ... FROM`、`COPY ... TO '<path>'` 与 `EXPORT DATABASE` 属于写入方向。
+4. 如果是只读 catalog：换可写 catalog 或可写实例；只读 catalog 的写入不会因为重试而成功。
+5. 如果导出看起来“部分成功”：核对用的是 `COPY ... TO STDOUT` 还是 `COPY ... TO '<path>'`；只读会话里文件方向被拒、文件没有生成，是拒绝而不是失败。
+
+## 11. 上线核对
+
+| 检查 | 命令 | 期望 |
+| --- | --- | --- |
+| 会话默认值 | `SHOW default_transaction_read_only` | 只读账号为 `on`，可写账号为 `off` |
+| 库所有权 | `SELECT datname, ownership, state FROM pg_catalog.pg_database ORDER BY datname` | 只读入口只连 `read-only` 库 |
+| 只读事务探测 | `BEGIN READ ONLY` 后执行一条写入与 `ROLLBACK` | 写入返回 `25006`，回滚后数据不变 |
+| 只读会话探测 | `SET default_transaction_read_only = on` 后执行一条写入 | 返回 `25006`；`RESET` 后恢复可写 |
+| 只读 catalog 探测 | 对目标库执行一条 `CREATE TABLE` | 返回 `25006`，不留下对象 |
+| 连接池复位 | 归还连接前执行 `RESET ALL` 或 `DISCARD ALL` | 只读默认值不会泄漏到下一个请求 |
+| 事务回滚复位 | 事务里 `SET default_transaction_read_only = on` 后 `ROLLBACK`，再 `SHOW` | 回到事务前的值，不会把会话留成只读 |
+
+- 只读账号的验证以 SQLSTATE 为准，不匹配错误文本；`25006` 表示只读边界，连接仍然可用，不需要重连。
+- 只读入口与可写入口分开配置连接串；把只读入口的写入失败当成业务错误交回调用方，不要自动重试。
+- 变更只读 catalog 的 `ownership` 属于部署变更，按[配置参考](/administration/configuration/)核对后重启生效。
+
+## 相关
+
+- [事务与写入语义](/sql-language/guides/transactions/)
+- [多租户隔离设计指南](/sql-language/guides/multi-tenant-isolation/)：只读 catalog 与只读挂载在租户隔离里的用法。
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)
+- [存储与生命周期](/administration/storage-and-lifecycle/)
+- [安全](/administration/security/)
+- [连接池](/clients/connection-pooling/)
+- [错误码](/appendixes/errors/)
+- [能力矩阵](/appendixes/capability-matrix/)

@@ -1,0 +1,691 @@
+---
+title: ATTACH
+description: 把服务端已有的数据集存储挂载成 catalog，或按只读方式与命名空间挂载。
+sidebar:
+  order: 210
+---
+
+`ATTACH` 把服务端已有的数据集存储挂成 catalog，不复制数据。挂载成功后按 `<alias>.<schema>.<table>` 查询；卸载用 `DETACH`。完整选项、REST 与只读组合见 [ATTACH ...（数据集存储）](/sql-language/other-statements/attach-dataset/)；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+## 支持范围
+
+| 来源 | 写法 | 说明 |
+| --- | --- | --- |
+| 本地目录 | `ATTACH '<dir>' AS <alias> (TYPE LANCE)` | 根下的数据集就是表，文件名是 `<表名>.lance`。 |
+| 对象存储 | `ATTACH 's3://<bucket>/<prefix>' AS <alias> (TYPE LANCE)` | 存储前缀按部署的对象存储配置解析。 |
+| REST 命名空间 | `ATTACH '<namespace-id>' AS <alias> (TYPE LANCE, ENDPOINT '<url>')` | 表由命名空间服务提供。 |
+| 已有元数据存储行 | 加 `HYLEON_CATALOG_ID` | 把挂载绑定到元数据存储里已注册的那一行。 |
+
+CSV 这类单个文件不通过 `ATTACH` 挂载，用 [COPY](/sql-language/other-statements/copy/) 读取。
+
+## 语法
+
+```text
+ATTACH '<uri>' AS <alias> ( TYPE LANCE [, <option> <value>]... );
+
+ATTACH '<namespace-id>' AS <alias>
+  ( TYPE LANCE, ENDPOINT '<url>' [, <option> <value>]... );
+
+DETACH [ IF EXISTS ] <alias>;
+```
+
+`TYPE LANCE` 必填。选项写成「名字 + 值」，不写等号。`DETACH IF EXISTS` 对没有挂载的 alias 不报错。
+
+## 参数
+
+| 选项 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `TYPE` | 关键字 | 无 | 必须写 `LANCE`；其它值按扩展名解析。 |
+| `ENDPOINT` | VARCHAR | 空 | REST 命名空间地址；给出后路径变成 namespace id，路径不能为空（空路径返回 `22P02`）。 |
+| `DELIMITER` | VARCHAR | `$` | REST 命名空间的表 id 分隔符。 |
+| `HEADER` | VARCHAR | 空 | 附加请求头，`key=value;key2=value2` 形式，分号分隔，没有 `=` 的段被忽略。 |
+| `BEARER_TOKEN` | VARCHAR | 空 | 覆盖服务端命名空间凭证里的 token。 |
+| `API_KEY` | VARCHAR | 空 | 覆盖服务端命名空间凭证里的 api_key。 |
+| `LANCE_READ_ONLY` | BOOLEAN | false | 以只读方式挂载；传 `NULL` 等同于 false。 |
+| `HYLEON_CATALOG_ID` | BIGINT | 无 | 绑定元数据存储里已有的一行，取值是 `pg_database.oid`；行不存在、位置不一致或值不是整数时返回 `22P02`。 |
+
+选项名不区分大小写；同名选项在一个 `ATTACH` 里出现两次返回 `42601`；选项名不认识（如 `BOGUS true`）实测返回 `42804`。选项必须写成「名字 值」两段，写成 `LANCE_READ_ONLY=true` 返回 `42601`。
+
+## 描述
+
+- 挂载不移动数据，只在本实例建立可查询的入口；底层数据仍归原有位置，`DETACH` 只删注册行。
+- 目录挂载把存储根映射成 catalog：根下的数据集构成表，文件名是 `<表名>.lance`。
+- REST 命名空间把远程的表映射成 catalog；认证优先用服务端配置的命名空间凭证，`BEARER_TOKEN`、`API_KEY` 可以临时覆盖，但凭证写进 SQL 会留在语句日志里，生产环境优先用服务端配置。
+- `LANCE_READ_ONLY true` 或服务端整体只读时，挂载的 catalog 只读：查询与 `SHOW TABLES` 正常；`CREATE TABLE`、`INSERT`、`UPDATE`、`DELETE`、`ALTER TABLE`、`TRUNCATE`、`DROP TABLE`、`CREATE INDEX`、`OPTIMIZE` 与 `VACUUM` 都返回 `25006`（实测，见场景 10）。
+- 挂载的 catalog 里不支持临时表，建临时表返回 `42601`（实测）。
+- REST 命名空间暂时不可达时，挂载仍会成功并降级为只读，日志记录一条告警；此时写入返回 `25006`。
+- 挂载会往 `pg_database` 写一条注册行：datname 是 alias，`state = live`，`storage`、`ownership`、`endpoint` 与 `location` 都为空；`DETACH` 或 `DETACH IF EXISTS` 删掉这条注册行，不删数据；`ATTACH` 与 `DETACH` 都返回 `Success` 结果集。同名 alias 已挂载时再次挂载返回 `42804`。
+- 只读选项只有 `LANCE_READ_ONLY`；把名字写成 `READ_ONLY` 时实测返回 `25006`，挂载不会注册成功（见场景 11）。
+- `HYLEON_CATALOG_ID` 绑定的是元数据存储里已有的一行，挂载路径必须与那一行的 `location` 一致；绑定只影响本实例的会话入口（见场景 9）。
+
+## 常见场景
+
+以下示例先写出数据集，再挂载目录查询、只读挂载、挂载 REST 命名空间、逐类触发错误分支、核对注册行与只读边界，最后清理挂载。准备块创建 `analytics.public.events`，并把同样的数据写到 `/tmp/hyleon-example/attach/events.lance` 与 `/tmp/hyleon-example/attach-ro/events.lance`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/attach/events.lance' (FORMAT lance, mode 'overwrite');
+COPY (SELECT id, label FROM public.events ORDER BY id) TO '/tmp/hyleon-example/attach-ro/events.lance' (FORMAT lance, mode 'overwrite');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+```
+
+- `CREATE DATABASE ... LOCATION` 返回 `ok` 结果集；`DROP TABLE` 返回命令标签；`INSERT` 返回 `Count` 表与 `INSERT 0 2` 标签。
+- `COPY ... TO (FORMAT lance)` 落到目标目录的 `<表名>.lance` 下，目标目录必须先存在；每次运行覆盖上一次写出的数据集。
+- 准备块把 `analytics.public.events` 写成两个独立数据集目录：`/tmp/hyleon-example/attach` 与 `/tmp/hyleon-example/attach-ro`。后面的挂载示例都从这两个目录读出两行数据。
+
+### 1. 挂载本地目录
+
+目录命名空间把存储根映射成 catalog；切到 `hyleon` 后挂载目录并查询，再卸载：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_dir;
+ATTACH '/tmp/hyleon-example/attach' AS analytics_dir (TYPE LANCE);
+SELECT id, label FROM analytics_dir.public.events ORDER BY id;
+DETACH IF EXISTS analytics_dir;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+- `ATTACH` 与 `DETACH` 都返回 `Success` 结果集（`Success`、`---------`、`(0 rows)`），不是命令标签。
+- `DETACH IF EXISTS` 在 alias 不存在时也返回 `Success`，所以示例可以先卸载再挂载，重复执行不报错。
+- 挂载后按 `<alias>.<schema>.<table>` 查询；`analytics_dir` 与 `analytics` 两个 catalog 指向同一份数据，挂载不复制文件。
+
+### 2. 只读挂载
+
+只读挂载下读取正常；写入返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_ro;
+ATTACH '/tmp/hyleon-example/attach-ro' AS analytics_ro (TYPE LANCE, LANCE_READ_ONLY true);
+SELECT id, label FROM analytics_ro.public.events ORDER BY id;
+-- ERROR: 25006
+CREATE TABLE analytics_ro.public.events_copy AS SELECT * FROM analytics_ro.public.events;
+DETACH IF EXISTS analytics_ro;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ERROR:  25006
+ Success
+---------
+(0 rows)
+```
+
+- `LANCE_READ_ONLY true` 的挂载下 `SELECT` 正常返回，`CREATE TABLE ... AS` 返回 `25006`（只读 catalog）。
+- 只读挂载不改变数据目录本身；去掉 `LANCE_READ_ONLY true` 重新挂载即可写。
+
+### 3. 挂载 REST 命名空间
+
+`ENDPOINT` 指向服务地址，路径位置写 namespace id；服务不可达时仍挂载成功并降级只读，写入返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_rest;
+ATTACH 'analytics_ns' AS analytics_rest (TYPE LANCE, ENDPOINT 'http://127.0.0.1:9');
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+CREATE TABLE analytics_rest.public.events (id BIGINT);
+```
+
+```text
+ERROR:  25006
+```
+
+- `ENDPOINT` 给出后，路径位置是 namespace id（这里是 `analytics_ns`），不再是目录路径。
+- 探活失败不阻止挂载：catalog 以只读方式挂上，日志记一条告警；写入返回 `25006`。
+- 需要附加请求头或临时凭证时加 `HEADER`、`BEARER_TOKEN`、`API_KEY`；用完用 `DETACH IF EXISTS analytics_rest` 卸载。SQL 里的明文凭证会留在语句日志里，生产环境优先用服务端配置的命名空间凭证。
+
+### 4. 挂载对象存储上的数据集存储
+
+路径写对象存储前缀（例如 `s3://lakehouse/analytics`），凭据由服务端存储配置提供。挂载成功后的查询写法与本地目录一致；对象存储需要部署配置了对应的存储凭据，示例不连接真实对象存储。
+
+### 5. 写出数据集再挂载（实测）
+
+示例自包含：先用 `COPY ... (FORMAT lance)` 把查询结果写到 `/tmp/hyleon-example/attach/events.lance`，再挂载目录、查询、重复挂载同名 alias 触发 `42804`，最后 `DETACH` 卸载：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.attach_demo;
+PURGE TABLE IF EXISTS public.attach_demo;
+CREATE TABLE public.attach_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.attach_demo VALUES (1, 'alpha'), (2, 'beta');
+COPY (SELECT id, label FROM public.attach_demo ORDER BY id) TO '/tmp/hyleon-example/attach/events.lance' (FORMAT lance, mode 'overwrite');
+USE hyleon;
+DETACH IF EXISTS analytics_dir;
+ATTACH '/tmp/hyleon-example/attach' AS analytics_dir (TYPE LANCE);
+SELECT id, label FROM analytics_dir.public.events ORDER BY id;
+-- ERROR: 42804
+ATTACH '/tmp/hyleon-example/attach' AS analytics_dir (TYPE LANCE);
+DETACH analytics_dir;
+DETACH IF EXISTS analytics_dir;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ERROR:  42804
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+挂载后按 `<alias>.<schema>.<table>` 查询读的是写出的数据集；同名 alias 已挂载时再次 `ATTACH` 返回 `42804`，先 `DETACH` 或 `DETACH IF EXISTS` 卸载后才能重新挂载。
+
+### 6. 错误场景：绑定与临时表（实测）
+
+`HYLEON_CATALOG_ID` 指向不存在的行返回 `22P02`；`ENDPOINT` 给了但路径为空返回 `22P02`；挂载 catalog 里建临时表返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 22P02
+ATTACH '/tmp/hyleon-example/attach' AS analytics_catalog (TYPE LANCE, HYLEON_CATALOG_ID 42);
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+-- ERROR: 22P02
+ATTACH '' AS analytics_empty (TYPE LANCE, ENDPOINT 'http://127.0.0.1:9000');
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_tmp;
+ATTACH '/tmp/hyleon-example/attach' AS analytics_tmp (TYPE LANCE);
+-- ERROR: 42601
+CREATE TEMP TABLE analytics_tmp.public.tmp_events (id BIGINT);
+DETACH IF EXISTS analytics_tmp;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ERROR:  42601
+ Success
+---------
+(0 rows)
+```
+
+- 失败的那一步不写注册行：`HYLEON_CATALOG_ID 42` 与空路径的 `ATTACH` 之后，`pg_database` 里都没有留下 alias。
+- `HYLEON_CATALOG_ID` 取的是 `pg_database.oid`，不是 alias 或表名；缺行与位置不一致都返回 `22P02`（缺行实测）。
+- 临时表在挂载的 catalog 里不受支持，`CREATE TEMP TABLE <alias>.<schema>.<name>` 返回 `42601`；普通的非临时表可以建在可写挂载上（见场景 10 的边界说明）。
+
+### 7. 选项校验（实测）
+
+选项必须写成「名字 值」两段，名字不认识或重复写都以错误结束。下面依次试带等号的写法、未知选项与重复的 `LANCE_READ_ONLY`；`\set VERBOSITY sqlstate` 下每行只留 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_eq;
+-- ERROR: 42601
+ATTACH '/tmp/hyleon-example/attach' AS analytics_eq (TYPE LANCE, LANCE_READ_ONLY=true);
+DETACH IF EXISTS analytics_unknown;
+-- ERROR: 42804
+ATTACH '/tmp/hyleon-example/attach' AS analytics_unknown (TYPE LANCE, BOGUS true);
+DETACH IF EXISTS analytics_ro_repeat;
+-- ERROR: 42601
+ATTACH '/tmp/hyleon-example/attach' AS analytics_ro_repeat (TYPE LANCE, LANCE_READ_ONLY true, LANCE_READ_ONLY false);
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ERROR:  42601
+ Success
+---------
+(0 rows)
+
+ERROR:  42804
+ Success
+---------
+(0 rows)
+
+ERROR:  42601
+```
+
+- `LANCE_READ_ONLY=true`（带等号）返回 `42601`：选项只能写成 `LANCE_READ_ONLY true`。
+- 未知选项 `BOGUS true` 实测返回 `42804`；选项名校验发生在挂载执行到存储这一层。
+- 同名选项写两次返回 `42601`（"Unexpected duplicate option"），不是「最后一次生效」。
+- 三个失败块都没有成功挂载，`DETACH IF EXISTS` 随后的 `Success` 说明 alias 没有留下。
+
+### 8. 注册行与对象状态核对（实测）
+
+挂载只在 `pg_database` 里写一行注册行：`storage`、`ownership`、`endpoint` 与 `location` 都为空。下面挂载目录后把注册行与 `CREATE DATABASE` 注册的 `analytics` 并排看，再 `DETACH` 看注册行消失：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_dir;
+ATTACH '/tmp/hyleon-example/attach' AS analytics_dir (TYPE LANCE);
+SELECT datname, storage, ownership, endpoint, location, state FROM pg_catalog.pg_database WHERE datname IN ('analytics_dir', 'analytics') ORDER BY datname;
+DETACH analytics_dir;
+SELECT datname, storage, ownership, endpoint, location, state FROM pg_catalog.pg_database WHERE datname IN ('analytics_dir', 'analytics') ORDER BY datname;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+    datname    | storage | ownership | endpoint |           location           | state
+---------------+---------+-----------+----------+------------------------------+-------
+ analytics     | local   | managed   |          | /tmp/hyleon-example/analytics | live
+ analytics_dir |         |           |          |                              | live
+(2 rows)
+
+ Success
+---------
+(0 rows)
+
+  datname  | storage | ownership | endpoint |           location           | state
+-----------+---------+-----------+----------+------------------------------+-------
+ analytics | local   | managed   |          | /tmp/hyleon-example/analytics | live
+(1 row)
+```
+
+- 目录挂载的注册行 `storage`、`ownership`、`endpoint` 与 `location` 都为空；`CREATE DATABASE` 注册的 `analytics` 有 `storage = local`、`ownership = managed` 与 `location`，两者写法不同，挂载不是数据库注册。
+- `DETACH` 后注册行消失、数据仍在原目录；重新 `ATTACH` 同一目录又能查回来。
+- 挂载的目录里有什么数据集，`SHOW TABLES FROM <alias>.public` 就列什么；没有数据集时返回零行，不报错。
+- `DETACH` 一个没有挂载过的 alias 返回 `42804`；需要幂等清理时用 `DETACH IF EXISTS`，它返回 `Success` 结果集。
+
+### 9. 绑定已有元数据存储行（实测）
+
+`HYLEON_CATALOG_ID` 把挂载绑定到元数据存储里已有的一行：它的值是该行的 oid（来自 `pg_database.oid`），挂载路径必须与那一行记录的 `location` 一致。下面从 `pg_database` 读出 `analytics` 的 oid，并用同一位置、以新 alias 绑到那一行：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SELECT oid, datname, location FROM pg_catalog.pg_database WHERE datname = 'analytics';
+ATTACH '/tmp/hyleon-example/analytics' AS analytics_bound (TYPE LANCE, HYLEON_CATALOG_ID 3);
+SELECT id, label FROM analytics_bound.public.events ORDER BY id;
+DETACH IF EXISTS analytics_bound;
+```
+
+```text
+SET
+ oid |  datname  |           location
+-----+-----------+------------------------------
+   3 | analytics | /tmp/hyleon-example/analytics
+(1 row)
+
+ Success
+---------
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ Success
+---------
+(0 rows)
+```
+
+- `HYLEON_CATALOG_ID` 的取值是 `pg_database.oid`（示例里 `analytics` 的 oid 是 3，来自本页前一块的输出）；挂载路径必须与那一行的 `location` 相同，否则返回 `22P02`。
+- 绑定后的 alias 只是本实例的会话入口：`pg_database` 里 `analytics_bound` 的 `storage`、`ownership` 与 `location` 仍为空，`DETACH` 不影响 `analytics` 自己的注册行，也不删数据。
+- 绑定已有行前先 `DETACH IF EXISTS <alias>` 清掉同名 alias，否则返回 `42804`。
+
+### 10. 只读挂载的写入边界（实测）
+
+只读挂载下，读与 `SHOW` 照常返回，写入口统一返回 `25006`。下面在一个只读挂载的 catalog 上依次试 `INSERT`、`UPDATE`、`DELETE`、`ALTER TABLE`、`TRUNCATE`、`CREATE TABLE AS`、`DROP TABLE`、`CREATE INDEX`、`OPTIMIZE` 与 `VACUUM`，再核对行数没有变化：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_rochain;
+ATTACH '/tmp/hyleon-example/attach-ro' AS analytics_rochain (TYPE LANCE, LANCE_READ_ONLY true);
+SELECT count(*) AS rows_before FROM analytics_rochain.public.events;
+-- ERROR: 25006
+INSERT INTO analytics_rochain.public.events VALUES (3, 'gamma');
+-- ERROR: 25006
+UPDATE analytics_rochain.public.events SET label = 'x' WHERE id = 1;
+-- ERROR: 25006
+DELETE FROM analytics_rochain.public.events WHERE id = 1;
+-- ERROR: 25006
+ALTER TABLE analytics_rochain.public.events ADD COLUMN note VARCHAR;
+-- ERROR: 25006
+TRUNCATE TABLE analytics_rochain.public.events;
+-- ERROR: 25006
+CREATE TABLE analytics_rochain.public.events_copy AS SELECT * FROM analytics_rochain.public.events;
+-- ERROR: 25006
+DROP TABLE analytics_rochain.public.events;
+-- ERROR: 25006
+CREATE INDEX events_idx ON analytics_rochain.public.events USING BTREE (id);
+-- ERROR: 25006
+OPTIMIZE TABLE analytics_rochain.public.events;
+-- ERROR: 25006
+VACUUM TABLE analytics_rochain.public.events;
+SELECT count(*) AS rows_after FROM analytics_rochain.public.events;
+DETACH IF EXISTS analytics_rochain;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ rows_before
+-------------
+           2
+(1 row)
+
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+ rows_after
+------------
+          2
+(1 row)
+
+ Success
+---------
+(0 rows)
+```
+
+- 十个写入口全部返回 `25006`，前后行数都是 2，只读挂载的数据没有被改写。
+- 索引维护语句在只读 catalog 上同样被拒，但错误可能来自语句层：`CREATE INDEX ... WITH (mode = 'append')` 与 `DROP INDEX` 返回 `42704`（索引未创建）而不是 `25006`。
+- 读入口不受影响：`SELECT` 与 `SHOW TABLES FROM` 正常；写失败后 `DETACH` 仍返回 `Success`。
+- 服务端整体只读时（部署以只读模式启动）写入口同样返回 `25006`，与挂载参数无关。
+
+### 11. `LANCE_READ_ONLY` 与 `READ_ONLY` 的区别（实测）
+
+`ATTACH` 的只读选项是 `LANCE_READ_ONLY`。把名字写成通用的 `READ_ONLY` 时，实测返回 `25006`，且挂载不会成功注册：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_readonly;
+-- ERROR: 25006
+ATTACH '/tmp/hyleon-example/attach' AS analytics_readonly (TYPE LANCE, READ_ONLY true);
+DETACH IF EXISTS analytics_readonly;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ERROR:  25006
+ Success
+---------
+(0 rows)
+```
+
+- `READ_ONLY true` 返回 `25006`，随后的 `DETACH IF EXISTS` 返回 `Success`，说明这次挂载没有留下可用的 alias。
+- `READ_ONLY` 不是 `ATTACH` 支持的选项名；需要只读挂载时固定写 `LANCE_READ_ONLY true`。
+- `LANCE_READ_ONLY` 的变化只影响挂载出来的 catalog，不改变目录里文件的内容。
+
+### 12. REST 命名空间降级（实测）
+
+`ENDPOINT` 指向不可达的命名空间地址时，`ATTACH` 仍返回 `Success`，catalog 以只读方式挂上；`pg_database` 里的注册行没有 `storage`、`ownership`、`endpoint` 或 `location`，写入返回 `25006`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_rest;
+ATTACH 'analytics_ns' AS analytics_rest (TYPE LANCE, ENDPOINT 'http://127.0.0.1:9');
+SELECT datname, storage, ownership, endpoint, location FROM pg_catalog.pg_database WHERE datname = 'analytics_rest';
+-- ERROR: 25006
+CREATE TABLE analytics_rest.public.events (id BIGINT);
+DETACH IF EXISTS analytics_rest;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+    datname     | storage | ownership | endpoint | location
+----------------+---------+-----------+----------+----------
+ analytics_rest |         |           |          |
+(1 row)
+
+ERROR:  25006
+ Success
+---------
+(0 rows)
+```
+
+- 探活失败会降级为只读并记一条日志告警；`ATTACH` 本身成功，降级期间写入返回 `25006`。
+- 降级后的写入拒绝与 `LANCE_READ_ONLY true` 相同，都是 `25006`；恢复命名空间服务后重新 `ATTACH` 即可恢复可写。
+- `pg_database` 的注册行对 REST 挂载与目录挂载写法一致，都是空 `storage`、`ownership`、`endpoint` 与 `location`；REST 端点不写进注册行。
+
+### 13. 清理挂载
+
+示例结束后用 `DETACH IF EXISTS` 清掉所有挂载，`pg_database` 里只剩部署自带的 catalog：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DETACH IF EXISTS analytics_rest;
+DETACH IF EXISTS analytics_dir;
+DETACH IF EXISTS analytics_ro;
+DETACH IF EXISTS analytics_tmp;
+SELECT datname, state, location FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+SET
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+ Success
+---------
+(0 rows)
+
+  datname  | state |           location
+-----------+-------+------------------------------
+ hyleon     | live  | /tmp/hyleon-example/lake
+ hyleon_ro  | live  | /tmp/hyleon-example/lake-ro
+ analytics | live  | /tmp/hyleon-example/analytics
+ system    | live  |
+(4 rows)
+```
+
+`location` 列的值由部署的存储配置决定；示例环境的路径按实际部署替换。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `22P02` | `ENDPOINT` 路径为空，或 `HYLEON_CATALOG_ID` 指向不存在的行、取值不是整数。 | 补上 namespace id；核对注册的位置或去掉该选项；`HYLEON_CATALOG_ID` 写 `pg_database.oid`。 |
+| `25006` | catalog 只读、`READ_ONLY true`，或 REST 不可达降级只读。 | 去掉 `LANCE_READ_ONLY true` 用读写方式挂载；不要写 `READ_ONLY`。 |
+| `42601` | 挂载的 catalog 里建临时表；选项写成 `名字=值`；重复写同一个选项。 | 改用普通表；选项写成「名字 值」；每个选项只写一次。 |
+| `42804` | 同名 alias 已挂载；未知选项名；`DETACH` 一个未挂载的 alias。 | 先 `DETACH IF EXISTS <alias>`；核对选项名；用 `DETACH IF EXISTS` 做幂等清理。 |
+| `42601` / `42704` | 只读 catalog 上的索引维护语句（`CREATE INDEX ... WITH (mode = ...)`、`DROP INDEX`）。 | 在可写挂载上维护索引。 |
+| 查询时报命名空间不可达 | 挂载时降级为只读。 | 恢复命名空间服务后重新挂载。 |
+| 挂载后 `pg_database.location` 为空 | 挂载只写注册行，不记录位置。 | 以 alias 查询时用 `<alias>.<schema>.<table>`；要按位置绑定用 `HYLEON_CATALOG_ID`。 |
+
+## 相关
+
+- [ATTACH ...（数据集存储）](/sql-language/other-statements/attach-dataset/)
+- [COPY](/sql-language/other-statements/copy/)
+- [CREATE DATABASE](/sql-language/ddl/create-database/)
+- [SHOW 语句](/sql-language/other-statements/show-shortcuts/)
+- [错误码](/appendixes/errors/)
+- [其他语句](/sql-language/other-statements/)
+- [外部资源、连接与 DISCONNECT 实测](/sql-language/guides/external-resources-and-connections/)：外部资源、`CONNECT` 与 `DISCONNECT` 的逐条实测与 SQLSTATE。

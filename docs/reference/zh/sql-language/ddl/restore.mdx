@@ -1,0 +1,507 @@
+---
+title: RESTORE
+description: 恢复被 DROP 的数据库、schema 或表，保留 id、位置与附属对象。
+sidebar:
+  order: 110
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`RESTORE` 是 `DROP` 的逆操作：把 tombstone 取回来，对象的 id、位置、整棵子树以及 statistics、index 等附属对象都按 `DROP` 时的状态恢复。语句返回 `ok` 结果集，不返回数据行；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+<Diagram
+src="/diagrams/restore.svg"
+darkSrc="/diagrams/restore-dark.svg"
+alt="RESTORE syntax diagram"
+/>
+
+<Diagram
+src="/diagrams/restore--restore_target.svg"
+darkSrc="/diagrams/restore--restore_target-dark.svg"
+alt="RESTORE target syntax diagram"
+caption="DATABASE takes one name, SCHEMA takes 1–2 parts, TABLE takes 1–3 parts."
+/>
+
+## 语法
+
+```text
+restore = "RESTORE" , restore_target , [ "AS" , identifier ] ;
+
+restore_target = ( "DATABASE" , [ "IF" , "EXISTS" ] , identifier )
+               | ( "SCHEMA" , [ "IF" , "EXISTS" ] , qualified_name_1_2 )
+               | ( "TABLE" , [ "IF" , "EXISTS" ] , qualified_name_1_3 ) ;
+```
+
+- `RESTORE DATABASE [IF EXISTS] <name> [AS <new_name>]`：恢复数据库及其整棵子树。
+- `RESTORE SCHEMA [IF EXISTS] <schema 或 catalog.schema> [AS <new_name>]`：恢复 schema 及其表。
+- `RESTORE TABLE [IF EXISTS] <table 或 schema.table 或 catalog.schema.table> [AS <new_name>]`：恢复单张表。
+
+## 参数
+
+| 参数 | 取值 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `IF EXISTS` | 无 | tombstone 不存在时返回命令标签，不报错。 | — |
+| `<name>` | identifier；`DATABASE` 1 段，`SCHEMA` 1–2 段，`TABLE` 1–3 段 | 要恢复的对象。 | 对象缺失时数据库/表报 `42P01`，schema 报 `3F000`；名字段数超出报 `42601`。 |
+| `AS <new_name>` | 单个裸 identifier | 只改对象自身的名字，catalog 与 schema 不变。 | 写成 `schema.name` 报 `42601`；新名字被 live 对象占用报 `42P07`。 |
+
+## 描述
+
+`RESTORE` 带回的是 `DROP` 时的对象，不需要重新写数据：
+
+- 数据库、schema、表的元数据存储行恢复成 `live`，id 与 location 不变。
+- 子树按原样恢复，schema 和表回到原来的 catalog/schema。
+- statistics、index、comment 等附属对象随对象一起回来。
+- `AS` 只改对象自身的名字，旧名字释放；`RESTORE DATABASE ... AS` 还会把位置 owner 记录改成新数据库。
+
+前置条件是对象处于 `dropped` tombstone 状态：
+
+- 目标名字被 `live` 对象占用时报 `42P07`，`RESTORE` 不顶替任何 live 对象。
+- tombstone 不存在时：数据库/表报 `42P01`，schema 报 `3F000`；写了 `IF EXISTS` 则返回 `ok`。
+- 对象被部分 `PURGE` 后不能再 `RESTORE`（`55000`）。
+
+`RESTORE` 是生命周期 DDL，必须在自动提交模式下执行，显式事务里执行报 `0A000`。
+
+## 常见场景
+
+每个场景自带需要的创建、`DROP` 或准备语句，可以单独执行；同一会话里按顺序执行也成立。所有场景对应的对象名称与位置都来自本页，执行完可按场景里的 `DROP`/`PURGE` 语句清理。
+
+### 1. 恢复被删除的数据库
+
+`DROP DATABASE` 只是 tombstone，数据还在；恢复后状态回到 `live`：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_restore;
+PURGE DATABASE IF EXISTS analytics_restore;
+CREATE DATABASE analytics_restore LOCATION '/tmp/hyleon-example/db-restore';
+DROP DATABASE analytics_restore;
+RESTORE DATABASE analytics_restore;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics_restore';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+      datname      | state
+-------------------+-------
+ analytics_restore | live
+(1 row)
+```
+
+### 2. 恢复对象
+
+旧名字可能还要留给别的对象；`AS` 把数据库恢复成新名字，旧名字释放，位置 owner 同步更新：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_renamed;
+PURGE DATABASE IF EXISTS analytics_renamed;
+DROP DATABASE IF EXISTS analytics_rename_src;
+PURGE DATABASE IF EXISTS analytics_rename_src;
+CREATE DATABASE analytics_rename_src LOCATION '/tmp/hyleon-example/db-rename';
+DROP DATABASE analytics_rename_src;
+RESTORE DATABASE analytics_rename_src AS analytics_renamed;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname IN ('analytics_rename_src','analytics_renamed') ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+      datname      | state
+-------------------+-------
+ analytics_renamed | live
+(1 row)
+```
+
+核对 `pg_database` 只出现新名字；`SHOW DATABASES` 也显示同一个数据库。
+
+### 3. 恢复 schema
+
+schema 是一个子树；恢复 schema 会把里面的表一起带回来，`AS` 改 schema 名但 catalog 和表不变：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+DROP SCHEMA IF EXISTS analytics.staging;
+PURGE SCHEMA IF EXISTS analytics.staging;
+DROP SCHEMA IF EXISTS analytics.staging_archive;
+PURGE SCHEMA IF EXISTS analytics.staging_archive;
+CREATE SCHEMA analytics.staging;
+CREATE TABLE analytics.staging.events (id BIGINT);
+INSERT INTO analytics.staging.events VALUES (1);
+DROP SCHEMA analytics.staging;
+RESTORE SCHEMA analytics.staging;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, schema_name, object_name;
+DROP SCHEMA analytics.staging;
+RESTORE SCHEMA analytics.staging AS staging_archive;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ database    |             | analytics   | live
+ schema      | public      | public      | live
+ schema      | staging     | staging     | live
+ table       | staging     | events      | live
+(4 rows)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type |   schema_name   |   object_name   | state
+-------------+-----------------+-----------------+-------
+ database    |                 | analytics       | live
+ schema      | public          | public          | live
+ schema      | staging_archive | staging_archive | live
+ table       | staging_archive | events          | live
+(4 rows)
+```
+
+第一次恢复后 `staging` 与表 `events` 都是 `live`；用 `AS staging_archive` 改名后 schema 与表都移到新名字下。
+
+### 4. 恢复单张表
+
+表被 `DROP` 后，元数据存储行、数据与索引都还在；恢复后数据与索引一起回来：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta');
+CREATE INDEX events_idx ON public.events (id);
+DROP TABLE public.events;
+RESTORE TABLE analytics.public.events;
+SELECT id, label FROM public.events ORDER BY id;
+SHOW INDEXES FROM public.events;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":2,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            2 |       1335 | {}
+(1 row)
+```
+
+### 5. 目标名字被 live 对象占用
+
+`RESTORE` 只恢复 tombstone，不顶替 live 对象。`AS` 指定的新名字被 live 对象占用时返回 `42P07`；先准备一张 tombstone 表，再建一张占用目标名字的 live 表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.src_tbl;
+PURGE TABLE IF EXISTS public.src_tbl;
+DROP TABLE IF EXISTS public.taken_tbl;
+PURGE TABLE IF EXISTS public.taken_tbl;
+CREATE TABLE public.src_tbl (id BIGINT);
+DROP TABLE public.src_tbl;
+CREATE TABLE public.taken_tbl (id BIGINT);
+-- ERROR: 42P07
+RESTORE TABLE analytics.public.src_tbl AS taken_tbl;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+CREATE TABLE
+ERROR:  42P07
+```
+
+换个空闲名字就能恢复，两张表都保留：
+
+```sql
+RESTORE TABLE analytics.public.src_tbl AS src_tbl_old;
+SELECT table_name, table_type FROM information_schema.tables
+WHERE table_schema = 'public' AND table_name IN ('src_tbl_old', 'taken_tbl') ORDER BY table_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ table_name  | table_type
+-------------+------------
+ src_tbl_old | BASE TABLE
+ taken_tbl   | BASE TABLE
+(2 rows)
+```
+
+### 6. tombstone 不存在
+
+没有可恢复的 tombstone 时按对象类型返回错误；写 `IF EXISTS` 则返回 `ok`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+RESTORE DATABASE analytics_retired;
+-- ERROR: 42P01
+RESTORE TABLE analytics.public.missing_table;
+-- ERROR: 3F000
+RESTORE SCHEMA analytics.missing_schema;
+```
+
+```text
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  3F000
+```
+
+```sql
+\set VERBOSITY sqlstate
+RESTORE DATABASE IF EXISTS analytics_retired;
+```
+
+```text
+ ok
+----
+(0 rows)
+```
+
+数据库与表缺失返回 `42P01`，schema 缺失返回 `3F000`；脚本里可加 `IF EXISTS` 幂等处理。
+
+### 7. AS 只能接裸名字
+
+`AS` 只接一个 identifier，不接点号限定名。先准备一张 tombstone 表作为恢复源：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.as_src;
+PURGE TABLE IF EXISTS public.as_src;
+DROP TABLE IF EXISTS public.as_dst;
+PURGE TABLE IF EXISTS public.as_dst;
+CREATE TABLE public.as_src (id BIGINT);
+DROP TABLE public.as_src;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+```
+
+下面这条 `AS` 带点号，返回 `42601`，tombstone 保留：
+
+```sql
+-- ERROR: 42601
+RESTORE TABLE analytics.public.as_src AS analytics.public.as_dst;
+```
+
+```text
+ERROR:  42601
+```
+
+正确写法只写新名字；catalog 和 schema 不变：
+
+```sql
+RESTORE TABLE analytics.public.as_src AS as_dst;
+SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'as_dst';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ table_name | table_type
+------------+------------
+ as_dst     | BASE TABLE
+(1 row)
+```
+
+### 8. 显式事务里不能恢复
+
+`RESTORE` 是生命周期 DDL；在显式事务里执行返回 `0A000`，回滚后对象仍保持 dropped：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_tx_restore;
+PURGE DATABASE IF EXISTS analytics_tx_restore;
+CREATE DATABASE analytics_tx_restore LOCATION '/tmp/hyleon-example/db-tx-restore';
+DROP DATABASE analytics_tx_restore;
+BEGIN;
+-- ERROR: 0A000
+RESTORE DATABASE analytics_tx_restore;
+ROLLBACK;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+### 9. 恢复顺序
+
+1. 确认 tombstone 仍存在：`pg_database` 只列 `live` 的库，查库的 `state` 用 `pg_relations` 的 `database` 行。
+2. 核对目标名字没有被 `live` 对象占用；需要换名时用 `AS`。
+3. 在自动提交下执行 `RESTORE`。
+4. 查对象状态、数据与 `SHOW INDEXES` 确认子树恢复完整。
+5. 已 `PURGE` 的对象无法恢复；需要回退时先准备备份。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 42P01 | 数据库或表的 tombstone 不存在。 | 确认对象名；脚本里加 `IF EXISTS`。 |
+| 3F000 | schema 的 tombstone 不存在。 | 确认 schema 名与 catalog；脚本里加 `IF EXISTS`。 |
+| 42P07 | 目标名字被 `live` 对象占用。 | 用 `AS` 换名，或先处理 live 对象。 |
+| 42601 | `AS` 后写了带点号的限定名，或对象名段数超出。 | 只写裸 identifier；按对象类型写对段数。 |
+| 55000 | 对象被部分 `PURGE`，只剩不完整的数据。 | 不能恢复；按 `PURGE` 的结果处理。 |
+| 0A000 | 在显式事务里执行生命周期 DDL。 | 放到事务外执行。 |
+| 恢复后索引消失 | 未在 `DROP` 前建索引，或对象被部分清理。 | 核对 `SHOW INDEXES`；部分清理的对象按 55000 处理。 |
+
+## 相关
+
+- [DROP DATABASE](/sql-language/ddl/drop-database/)
+- [PURGE](/sql-language/ddl/purge/)
+- [CREATE DATABASE](/sql-language/ddl/create-database/)

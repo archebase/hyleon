@@ -1,0 +1,719 @@
+---
+title: 空值完整指南
+description: NULL 的三值逻辑、比较与判断、IN 与 NOT IN、逻辑组合、聚合与 GROUP BY、排序、JOIN、COALESCE/NULLIF 与约束边界的实测行为、SQLSTATE 与常见误区。
+sidebar:
+  order: 55
+---
+
+## 本章范围
+
+NULL 不是“空字符串”也不是 `0`，而是“未知”：与它比较的结果是未知（`NULL`），不是真也不是假；`WHERE`、`HAVING` 与 `JOIN ... ON` 只保留为真的行，所以未知行会被悄悄筛掉。本页按“比较与判断 → 逻辑组合 → 聚合与分组 → 排序与窗口 → JOIN → 取值与兜底 → 约束与错误”的顺序，把 NULL 在查询与写入里的实测行为讲全，并给出每个容易踩坑的场景与写法选择。
+
+- 执行顺序与三值逻辑的基础：[SQL 执行过程](/sql-language/how-sql-executes/)。
+- 运算符与空值语义的完整参考：[运算符完整指南](/sql-language/guides/operators/)。
+- 约束（非空、唯一、检查）的声明与写入行为：[约束完整指南](/sql-language/guides/constraints/)。
+- 列定义里的 `DEFAULT`、`NOT NULL` 与 `GENERATED`：[列定义完整指南](/sql-language/guides/column-definitions/)。
+- 聚合与窗口函数的分类与选型：[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)。
+- 错误码全表：[错误码](/appendixes/errors/)。
+
+示例在 `analytics` 库的 `public` schema 下执行，用 `public.null_demo` 一张表串起多数小节；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格，错误示例先执行 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。整页可重跑：开头块会先删掉同名旧对象再建表。
+
+## 准备示例数据
+
+整页共用 `public.null_demo` 表：`id`、`kind` 与 `score` 三列，五行数据里 `kind` 有一个空值、`score` 有两个空值。先删掉旧对象再重建并写入：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.null_demo (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.null_demo VALUES
+  (1, 'login', 0.9),
+  (2, 'logout', NULL),
+  (3, 'login', 0.7),
+  (4, NULL, 0.5),
+  (5, 'login', NULL);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `DROP DATABASE IF EXISTS analytics` 与 `PURGE DATABASE IF EXISTS analytics` 让页面能整页重跑；`CREATE DATABASE ... LOCATION` 把库放在示例路径。
+- `PURGE TABLE IF EXISTS public.null_demo` 清掉之前 `DROP TABLE` 留下的同名 tombstone，否则重建同名表返回 `42P07`。
+- 五行里 `kind` 空一行、`score` 空两行；后面的对比都基于这组数据。
+
+确认写入结果——按 `id` 排序，空值的 `kind` 与 `score` 列显示为空白：
+
+```sql
+SELECT id, kind, score FROM public.null_demo ORDER BY id;
+```
+
+```text
+ id |  kind  | score
+----+--------+-------
+  1 | login  |   0.9
+  2 | logout |
+  3 | login  |   0.7
+  4 |        |   0.5
+  5 | login  |
+(5 rows)
+```
+
+- 第 2 行 `score` 为空、第 4 行 `kind` 为空、第 5 行 `score` 为空；空值在 `psql` 里显示为空白，不是空字符串。
+- `ORDER BY id` 让输出确定；后续查询都基于这五行。
+
+## NULL 是什么
+
+| 值 | 显示 | `IS NULL` | 相等比较 `=` | 说明 |
+| --- | --- | --- | --- | --- |
+| `1` | `1` | `f` | 与 `1` 为 `t` | 普通值 |
+| `'login'` | `login` | `f` | 与 `'login'` 为 `t` | 普通文本 |
+| `NULL` | 空白 | `t` | 与任何值都为未知 | 未知值，不是空字符串，也不是 `0` |
+| `NULL`（文本列） | 空白 | `t` | 与任何值都为未知 | 与数值列的空值行为相同 |
+
+- `NULL` 表示“未知”，不是“空”或“零”：`NULL` 参与算术与拼接，结果通常也是 `NULL`。
+- `NULL` 与任何值（包括另一个 `NULL`）做 `=`、`<>`、`<`、`>` 比较，结果都是未知，不是真。
+- 显示上 `NULL` 在 `psql` 里是空白，要和空字符串区分：空字符串显示为空白但 `IS NULL` 为假。
+- 判断空值只用 `IS NULL` 与 `IS NOT NULL`；比较是否“不同”用 `IS DISTINCT FROM`。
+
+## 比较与空值判断
+
+**与 NULL 的比较返回未知。** 第一条语句的三列全部是空（未知），只有 `IS NULL` 给真：
+
+```sql
+SELECT NULL = NULL AS eq_null, NULL <> 1 AS neq_one, NULL = 1 AS eq_one;
+SELECT NULL IS NULL AS is_null, NULL IS NOT NULL AS is_not_null;
+SELECT 1 IS DISTINCT FROM 2 AS is_dist, NULL IS DISTINCT FROM NULL AS null_dist, NULL IS NOT DISTINCT FROM NULL AS null_not_dist;
+```
+
+```text
+ eq_null | neq_one | eq_one
+---------+---------+--------
+         |         |
+(1 row)
+
+ is_null | is_not_null
+---------+-------------
+ t       | f
+(1 row)
+
+ is_dist | null_dist | null_not_dist
+---------+-----------+---------------
+ t       | f         | t
+(1 row)
+```
+
+- `NULL = NULL` 与 `NULL <> 1` 都返回 NULL（`psql` 里显示空白），`WHERE` 与 `HAVING` 只保留为真的行，所以它们筛不出任何行。
+- `NULL IS NULL` 返回 `t`，`NULL IS NOT NULL` 返回 `f`；`IS NULL` 是给 `NULL` 一个确定的真值结果。
+- `IS DISTINCT FROM` 与 `IS NOT DISTINCT FROM` 把 `NULL` 当普通值：`NULL` 与 `NULL` 不 distinct（`f`），`1` 与 `2` distinct（`t`）。
+
+**筛选时，`=` 会漏掉空值行。** 同一个条件写成 `=` 与 `IS DISTINCT FROM`，结果的差距就是空值行：
+
+```sql
+SELECT id, kind FROM public.null_demo WHERE kind = 'login' ORDER BY id;
+SELECT id, kind FROM public.null_demo WHERE kind IS DISTINCT FROM 'login' ORDER BY id;
+```
+
+```text
+ id | kind
+----+-------
+  1 | login
+  3 | login
+  5 | login
+(3 rows)
+
+ id |  kind
+----+--------
+  2 | logout
+  4 |
+(2 rows)
+```
+
+- `WHERE kind = 'login'` 只返回三行；`kind` 为 NULL 的第 4 行与 `kind = 'login'` 是未知，被过滤掉。
+- `WHERE kind IS DISTINCT FROM 'login'` 返回两行，把 `kind` 为 NULL 的第 4 行也算了进去，同时保留真值行。
+- 需要“不等于某值，且包含空值”时用 `IS DISTINCT FROM`，或者显式写 `OR kind IS NULL`。
+
+## IN 与 NOT IN 的空值陷阱
+
+`NOT IN` 的列表里只要出现一个 `NULL`，结果永远不为真：`x NOT IN (a, NULL)` 等价于 `x <> a AND x <> NULL`，后半句是未知，整句永远不为真。用 `NOT EXISTS` 或 `IS DISTINCT FROM` 代替：
+
+```sql
+SELECT id, kind FROM public.null_demo WHERE kind NOT IN ('login') ORDER BY id;
+SELECT id FROM public.null_demo WHERE kind NOT IN ('login', NULL) ORDER BY id;
+SELECT id FROM public.null_demo WHERE NOT EXISTS (
+  SELECT 1 FROM public.null_demo x WHERE x.kind = 'login' AND x.id = public.null_demo.id
+) ORDER BY id;
+```
+
+```text
+ id |  kind
+----+--------
+  2 | logout
+(1 row)
+
+ id
+----
+(0 rows)
+
+ id
+----
+  2
+  4
+(2 rows)
+```
+
+- `WHERE kind NOT IN ('login')` 返回第 2 行 `logout`；`kind` 为 NULL 的第 4 行因比较未知被筛掉。
+- `WHERE kind NOT IN ('login', NULL)` 一行都不返回：列表里的 `NULL` 让所有行都变成未知。
+- `WHERE NOT EXISTS (SELECT 1 FROM public.null_demo x WHERE x.kind = 'login' AND x.id = public.null_demo.id)` 返回第 2 行与第 4 行，空值行被正确保留。
+- `NOT IN` 列表来自子查询时更容易中招：只要子查询可能返回 `NULL`，就改用 `NOT EXISTS`。
+
+## 逻辑组合里的空值
+
+三值逻辑里 `NULL` 与布尔值组合时，结果可能是未知，也可能被确定值“短路”决定：
+
+```sql
+SELECT NULL AND TRUE AS and_true, NULL AND FALSE AS and_false, NULL OR TRUE AS or_true, NULL OR FALSE AS or_false, NOT NULL AS not_null;
+```
+
+```text
+ and_true | and_false | or_true | or_false | not_null
+----------+-----------+---------+----------+----------
+          | f         | t       |          |
+(1 row)
+```
+
+- `NULL AND FALSE` 得 `f`、`NULL OR TRUE` 得 `t`：一侧为确定值时结果由它决定，不再未知。
+- `NULL AND TRUE`、`NULL OR FALSE`、`NOT NULL` 都得 NULL（显示空白），这类未知行在 `WHERE` 里被过滤。
+- 写条件时先用 `IS NULL` 把空值归类，再与布尔条件组合，避免整条表达式意外落到未知。
+
+## IN、ANY 与 ALL 的空值行为
+
+`IN`、`= ANY` 与 `= ALL` 在列表含空值时的行为，与 `NOT IN` 同源：比较遇空值得到未知：
+
+```sql
+SELECT 1 IN (1, NULL) AS in_one_null, 2 IN (1, NULL) AS in_two_null;
+SELECT 1 NOT IN (1, NULL) AS notin_one_null, 2 NOT IN (1, NULL) AS notin_two_null;
+SELECT 1 = ANY([1, NULL]) AS any_one_null, 2 = ANY([1, NULL]) AS any_two_null;
+SELECT 1 = ALL([1, NULL]) AS all_one_null, 1 = ALL([1]) AS all_one;
+```
+
+```text
+ in_one_null | in_two_null
+-------------+-------------
+ t           |
+(1 row)
+
+ notin_one_null | notin_two_null
+----------------+----------------
+ f              |
+(1 row)
+
+ any_one_null | any_two_null
+--------------+--------------
+ t            |
+(1 row)
+
+ all_one_null | all_one
+--------------+---------
+              | t
+(1 row)
+```
+
+- `1 IN (1, NULL)` 为 `t`（命中 `1`），`2 IN (1, NULL)` 为未知：列表里的空值不会让命中的值变假，但会让未命中的值变未知。
+- `1 = ANY([1, NULL])` 为 `t`，`2 = ANY([1, NULL])` 为未知；`1 = ALL([1, NULL])` 为未知，`1 = ALL([1])` 为 `t`。
+- `NOT IN` 与 `<> ALL` 在列表含空值时的语义相同：只要有一个空值，结果就永远不为真。
+
+## CASE 里的空值
+
+`CASE` 用 `WHEN` 判断条件：简单 `CASE` 的 `CASE NULL WHEN NULL` 是相等比较，得未知，走 `ELSE`；搜索式 `CASE WHEN NULL` 也是未知，同样走 `ELSE`：
+
+```sql
+SELECT CASE WHEN NULL THEN 'yes' ELSE 'no' END AS case_null, CASE NULL WHEN NULL THEN 'yes' ELSE 'no' END AS simple_null;
+```
+
+```text
+ case_null | simple_null
+-----------+-------------
+ no        | no
+(1 row)
+```
+
+- `CASE WHEN NULL THEN 'yes' ELSE 'no' END` 得 `no`：未知条件不等于真，`CASE` 走 `ELSE` 分支。
+- `CASE NULL WHEN NULL THEN 'yes' ELSE 'no' END` 也是 `no`：简单 `CASE` 内部是 `=` 比较，`NULL = NULL` 是未知。
+- 想把空值单独归类用搜索式 `CASE WHEN kind IS NULL THEN ...`，不要依赖 `CASE NULL WHEN NULL`。
+
+## 聚合函数与 NULL
+
+多数聚合函数忽略 NULL 输入：`count(*)` 数所有行，`count(列)` 只数非空值；`sum`、`avg`、`min`、`max` 跳过 NULL。全列都是 NULL 时 `sum` 与 `avg` 返回 NULL：
+
+```sql
+SELECT count(*) AS rows_total, count(score) AS scored, count(*) - count(score) AS missing FROM public.null_demo;
+```
+
+```text
+ rows_total | scored | missing
+------------+--------+---------
+          5 |      3 |       2
+(1 row)
+```
+
+```sql
+SELECT sum(score) AS total, avg(score) AS mean, min(score) AS low, max(score) AS high FROM public.null_demo;
+```
+
+```text
+ total |        mean        | low | high
+-------+--------------------+-----+------
+   2.1 | 0.7000000000000001 | 0.5 |  0.9
+(1 row)
+```
+
+- `count(*)` 是 5，`count(score)` 是 3，差值 2 就是 `score` 的空值行数。
+- `sum`、`avg`、`min`、`max` 忽略 NULL：`avg(score)` 是 3 个非空值的平均 `0.7000000000000001`，不是把空值当 0。
+- 浮点聚合的显示位数由浮点表示决定，不要把 `0.7000000000000001` 当精确值；对账用 `ROUND` 或转 `DECIMAL`。
+- 需要把空值按 0 计入平均时，先 `COALESCE` 再聚合，详见后面的取值与兜底。
+
+## GROUP BY 与 DISTINCT 里的 NULL
+
+`GROUP BY` 把 NULL 归成一个分组：所有空值行归入同一组，分组结果里那一行的分组键是 NULL。`HAVING` 里同样要用 `IS NULL` 判断：
+
+```sql
+SELECT kind, count(*) AS n, sum(score) AS total FROM public.null_demo GROUP BY kind ORDER BY kind;
+```
+
+```text
+  kind  | n | total
+--------+---+-------
+ login  | 3 |   1.6
+ logout | 1 |
+        | 1 |   0.5
+(3 rows)
+```
+
+`HAVING` 里用 `IS NULL` 选空值组；`= NULL` 永远筛不出行：
+
+```sql
+SELECT kind, count(*) AS n FROM public.null_demo GROUP BY kind HAVING count(*) > 1 ORDER BY kind;
+SELECT kind FROM public.null_demo GROUP BY kind HAVING kind IS NULL;
+```
+
+```text
+ kind  | n
+-------+---
+ login | 3
+(1 row)
+
+ kind
+------
+
+(1 row)
+```
+
+- `GROUP BY kind` 输出三组：`login`、`logout` 与一个 `kind` 为空白的组（值是 NULL）。
+- 空值组的 `sum(score)` 是 0.5：它包含第 4 行；而 `kind` 为空的第 4 行 `score` 不空，所以计入求和。
+- `HAVING count(*) > 1` 只留下 `login`；`HAVING kind IS NULL` 能选出空值组，写 `HAVING kind = NULL` 永远筛不出行。
+
+`SELECT DISTINCT` 同样把多个 NULL 视为同一个值：
+
+```sql
+SELECT DISTINCT kind FROM public.null_demo ORDER BY kind;
+```
+
+```text
+  kind
+--------
+ login
+ logout
+
+(3 rows)
+```
+
+- `DISTINCT kind` 输出三行：`login`、`logout` 与一个空行；多个 NULL 值合并成一个分组。
+- 这与 `GROUP BY kind` 的分组数一致；需要排除空值再加 `WHERE kind IS NOT NULL`。
+
+## 聚合函数对 NULL 的保留与跳过
+
+不是所有聚合都跳过 NULL：`array_agg` 保留 NULL 元素，`string_agg` 跳过 NULL 但保留分隔符位置。对比实测：
+
+```sql
+SELECT array_agg(kind) AS agg, string_agg(kind, ',' ORDER BY id) AS joined FROM public.null_demo;
+```
+
+```text
+               agg               |          joined
+---------------------------------+--------------------------
+ {login,logout,login,NULL,login} | login,logout,login,login
+(1 row)
+```
+
+- `array_agg(kind)` 结果里有 `NULL` 元素：`{login,logout,login,NULL,login}`，列表长度仍是 5。
+- `string_agg(kind, ',' ORDER BY id)` 跳过 NULL，只拼接 4 个值：`login,logout,login,login`。
+- 需要保留空值位置时用 `array_agg`；需要生成可读文本时用 `string_agg`，并注意它默认忽略空值。
+
+## 取值与兜底
+
+`COALESCE` 返回第一个非空参数；`NULLIF(a, b)` 在 `a = b` 时返回 NULL，常用来把特定值转成 NULL。`GREATEST`、`LEAST` 在 Hyleon 里实测会跳过 NULL：
+
+```sql
+SELECT coalesce(kind, 'unknown') AS kind, coalesce(score, -1) AS score FROM public.null_demo ORDER BY id;
+SELECT nullif(score, 0.7) AS no_seven FROM public.null_demo WHERE id = 3;
+```
+
+```text
+  kind   | score
+---------+-------
+ login   |   0.9
+ logout  |    -1
+ login   |   0.7
+ unknown |   0.5
+ login   |    -1
+(5 rows)
+
+ no_seven
+----------
+
+(1 row)
+```
+
+```sql
+SELECT avg(score) AS avg_scores, avg(coalesce(score, 0)) AS avg_filled FROM public.null_demo;
+SELECT greatest(1, NULL) AS g, least(1, NULL) AS l;
+```
+
+```text
+     avg_scores     |     avg_filled
+--------------------+---------------------
+ 0.7000000000000001 | 0.42000000000000004
+(1 row)
+
+ g | l
+---+---
+ 1 | 1
+(1 row)
+```
+
+- `coalesce(kind, 'unknown')` 把空 `kind` 换成 `unknown`，`coalesce(score, -1)` 把空 `score` 换成 `-1`；`NULLIF(score, 0.7)` 把等于 `0.7` 的值转成 NULL（第 3 行输出空白）。
+- `avg(coalesce(score, 0))` 把空值按 0 计入，得到 `0.42000000000000004`，与不替换时的 `0.7000000000000001` 不同；是否替换取决于口径。
+- `greatest(1, NULL)` 与 `least(1, NULL)` 都返回 `1`：Hyleon 实测忽略 NULL 参数，与“有 NULL 就返回 NULL”的常见预期不同，写口径时按实测核对。
+- `coalesce` 只取第一个非空值，参数全部为 NULL 时返回 NULL；`nullif` 的两个参数相等时才返回 NULL。
+
+## 排序与窗口里的 NULL
+
+`ORDER BY` 的空值位置由 `NULLS FIRST` / `NULLS LAST` 决定；省略时实测 `ASC` 把 NULL 排在最后、`DESC` 也把 NULL 排在最后。要稳定控制位置就显式写：
+
+```sql
+SELECT id, kind, score FROM public.null_demo ORDER BY score ASC, id;
+SELECT id, kind, score FROM public.null_demo ORDER BY score DESC, id;
+```
+
+```text
+ id |  kind  | score
+----+--------+-------
+  4 |        |   0.5
+  3 | login  |   0.7
+  1 | login  |   0.9
+  2 | logout |
+  5 | login  |
+(5 rows)
+
+ id |  kind  | score
+----+--------+-------
+  1 | login  |   0.9
+  3 | login  |   0.7
+  4 |        |   0.5
+  2 | logout |
+  5 | login  |
+(5 rows)
+```
+
+```sql
+SELECT id, kind, score FROM public.null_demo ORDER BY score DESC NULLS LAST, id;
+SELECT id, kind, score FROM public.null_demo ORDER BY score ASC NULLS FIRST, id;
+```
+
+```text
+ id |  kind  | score
+----+--------+-------
+  1 | login  |   0.9
+  3 | login  |   0.7
+  4 |        |   0.5
+  2 | logout |
+  5 | login  |
+(5 rows)
+
+ id |  kind  | score
+----+--------+-------
+  2 | logout |
+  5 | login  |
+  4 |        |   0.5
+  3 | login  |   0.7
+  1 | login  |   0.9
+(5 rows)
+```
+
+- `ORDER BY score ASC, id` 输出 `4(0.5), 3(0.7), 1(0.9), 2(NULL), 5(NULL)`；`ORDER BY score DESC, id` 输出 `1(0.9), 3(0.7), 4(0.5), 2(NULL), 5(NULL)`；两个方向都把空 `score` 排在最后：不写 `NULLS` 时按这组实测默认值核对，不要套用其他系统的默认。
+- `ORDER BY score DESC NULLS LAST, id` 与 `ORDER BY score ASC NULLS FIRST, id` 显式指定位置：DESC NULLS LAST 把空值放最后，ASC NULLS FIRST 把空值放最前。
+- 拼 `ORDER BY ... LIMIT` 或分页时，NULL 的位置决定哪一行被取到；不写 `NULLS` 时按实测默认值核对。
+
+窗口函数里的聚合同样跳过 NULL；`row_number()` 按分区内的行计数，空值分区键自成一组：
+
+```sql
+SELECT id, score, sum(score) OVER () AS total_window, count(score) OVER () AS counted FROM public.null_demo ORDER BY id;
+```
+
+```text
+ id | score | total_window | counted
+----+-------+--------------+---------
+  1 |   0.9 |          2.1 |       3
+  2 |       |          2.1 |       3
+  3 |   0.7 |          2.1 |       3
+  4 |   0.5 |          2.1 |       3
+  5 |       |          2.1 |       3
+(5 rows)
+```
+
+```sql
+SELECT kind, row_number() OVER (PARTITION BY kind ORDER BY id) AS rn FROM public.null_demo ORDER BY id;
+```
+
+```text
+  kind  | rn
+--------+----
+ login  |  1
+ logout |  1
+ login  |  2
+        |  1
+ login  |  3
+(5 rows)
+```
+
+- `sum(score) OVER ()` 与 `count(score) OVER ()` 给出同一个窗口汇总：`2.1` 与 `3`，与整体聚合一致，空值行也拿到相同的窗口值。
+- `row_number() OVER (PARTITION BY kind ORDER BY id)` 把空 `kind` 单独分成一组（第 4 行 `rn = 1`），它的序号在空值组内从 1 开始。
+- 需要跨空值组一起排序时先用 `COALESCE` 归组，再开窗。
+
+## JOIN 里的 NULL
+
+`JOIN ... ON a = b` 用相等比较，空值与任何值（包括空值）比较都是未知，所以空值行不参与匹配；`LEFT JOIN` 保留左表所有行，未匹配的列补 NULL。先建一张对照表 `public.labels` (`kind`, `label`)：
+
+```sql
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+CREATE TABLE public.labels (kind VARCHAR, label VARCHAR);
+INSERT INTO public.labels VALUES ('login', 'sign in'), ('logout', 'sign out');
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+`LEFT JOIN` 看未匹配的行：
+
+```sql
+SELECT e.id, e.kind, l.label FROM public.null_demo e LEFT JOIN public.labels l ON e.kind = l.kind ORDER BY e.id;
+```
+
+```text
+ id |  kind  |  label
+----+--------+----------
+  1 | login  | sign in
+  2 | logout | sign out
+  3 | login  | sign in
+  4 |        |
+  5 | login  | sign in
+(5 rows)
+```
+
+```sql
+SELECT count(*) AS matched FROM public.null_demo e JOIN public.labels l ON e.kind = l.kind;
+SELECT count(*) AS left_rows FROM public.null_demo e LEFT JOIN public.labels l ON e.kind = l.kind;
+SELECT count(*) AS unmatched FROM public.null_demo e LEFT JOIN public.labels l ON e.kind = l.kind WHERE l.label IS NULL;
+```
+
+```text
+ matched
+---------
+       4
+(1 row)
+
+ left_rows
+-----------
+         5
+(1 row)
+
+ unmatched
+-----------
+         1
+(1 row)
+```
+
+- `LEFT JOIN` 输出五行：`kind` 为 NULL 的第 4 行没有匹配，`label` 列为 NULL；其余四行匹配到 `labels`。
+- 内连接 `JOIN` 只返回匹配的 4 行：`kind` 为 NULL 的第 4 行不参与匹配，被排除在结果之外，所以 `matched = 4`。
+- `LEFT JOIN` 的行数保持不变（5 行）；`WHERE l.label IS NULL` 能找出未匹配的行（1 行），这也是用 `LEFT JOIN ... IS NULL` 找“没有匹配”时的依据。
+- 想用 `=` 连接空值行（例如连接两个都可能是 NULL 的键），先 `COALESCE` 成同一默认值，或改用 `IS NOT DISTINCT FROM`。
+
+## 约束与写入中的 NULL
+
+**向 NOT NULL 列写 NULL 被拒。** 先建带 `NOT NULL` 列的表，再演示写入 NULL：
+
+```sql
+DROP TABLE IF EXISTS public.notnull_demo;
+PURGE TABLE IF EXISTS public.notnull_demo;
+CREATE TABLE public.notnull_demo (id BIGINT, kind VARCHAR NOT NULL, score DOUBLE);
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+```
+
+```sql
+INSERT INTO public.notnull_demo VALUES (1, NULL, 0.5);
+-- ERROR: 58030
+```
+
+```text
+ERROR:  58030
+```
+
+其余列允许 NULL 时写入照常成功——写一行 `kind = 'login'`、`score = NULL` 并读回：
+
+```sql
+INSERT INTO public.notnull_demo VALUES (1, 'login', NULL);
+SELECT id, kind, score FROM public.notnull_demo ORDER BY id;
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | kind  | score
+----+-------+-------
+  1 | login |
+(1 row)
+```
+
+- 向 `NOT NULL` 列写入 `NULL` 返回 `58030`，被拒的行不写入；`SELECT` 结果只有另一条成功写入的行。
+- 非空违反的实际 SQLSTATE 是 `58030`（不是标准码 `23502`）；按 `58030` 分支处理。
+- 其余列（`score`）没有非空约束时写 `NULL` 照常成功。
+
+**唯一约束不拦空值。** 唯一约束可以声明，当前写入路径不拦截重复值，NULL 同样原样写入。建 `public.uniq_demo` 并写入两行 `kind` 为 NULL 的记录：
+
+```sql
+DROP TABLE IF EXISTS public.uniq_demo;
+PURGE TABLE IF EXISTS public.uniq_demo;
+CREATE TABLE public.uniq_demo (id BIGINT, kind VARCHAR UNIQUE);
+INSERT INTO public.uniq_demo VALUES (1, NULL);
+INSERT INTO public.uniq_demo VALUES (2, NULL);
+SELECT id, kind FROM public.uniq_demo ORDER BY id;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | kind
+----+------
+  1 |
+  2 |
+(2 rows)
+```
+
+- `kind VARCHAR UNIQUE` 的列写两次 NULL 都成功，表中出现两行 `kind` 为空的记录。
+- 当前写入路径不评估唯一性（`UNIQUE` 只记录声明），`NULL` 与重复值都不报错；严格唯一模式与 `ON CONFLICT` 见[约束完整指南](/sql-language/guides/constraints/)。
+- 检查约束同样只记录不评估：需要按业务规则拒绝空值时在写入前校验，或声明 `NOT NULL`（它会被拦截）。
+
+## 常见误区速查
+
+| 写法 | 结果 | 正确做法 |
+| --- | --- | --- |
+| `WHERE col = NULL` | 永远未知，筛不出空值行 | 用 `WHERE col IS NULL` |
+| `WHERE col <> 'x'` | 漏掉空值行 | 用 `WHERE col IS DISTINCT FROM 'x'` 或加 `OR col IS NULL` |
+| `WHERE col NOT IN (a, NULL)` | 永远不为真，一行都不返回 | 用 `NOT EXISTS` 或去掉列表里的 NULL |
+| `count(列)` 当总行数 | 只数非空值 | 行数用 `count(*)`，空值数用 `count(*) - count(列)` |
+| `avg(列)` 当“空值按 0 算” | 空值被忽略，平均偏大 | 需要按 0 计就用 `avg(coalesce(列, 0))` |
+| `ORDER BY col` 期望 NULL 位置按别的系统默认 | 这里 ASC 与 DESC 都把 NULL 放最后 | 显式写 `NULLS FIRST` / `NULLS LAST` |
+| `JOIN ... ON a.k = b.k` 期望空值匹配 | 空值不参与相等匹配 | 用 `IS NOT DISTINCT FROM` 或先 `COALESCE` |
+| `CASE NULL WHEN NULL THEN ...` | 走 `ELSE`，不命中 | 用 `CASE WHEN col IS NULL THEN ...` |
+| `GREATEST(a, NULL)` 以为返回 NULL | 实测返回非空参数 | 按实测核对，需要空值传播时显式判断 |
+| `NOT NULL` 违反期望 `23502` | 实际返回 `58030` | 按 `58030` 捕获 |
+| `UNIQUE` 列期望拒绝重复或 NULL | 当前不拦截 | 用严格唯一模式或写入前校验 |
+
+## 限制与错误速查
+
+| 场景 | 实测行为 | 处理 |
+| --- | --- | --- |
+| 向 `NOT NULL` 列写 `NULL` | `58030`，行不写入 | 补值或加默认值；按 `58030` 分支 |
+| `IN` / `NOT IN` 列表含 NULL | 未命中变未知；`NOT IN` 永不为真 | 用 `IS DISTINCT FROM` 或 `NOT EXISTS` |
+| `=` / `<>` 比较含 NULL | 返回未知，`WHERE` 过滤掉 | 用 `IS NULL` / `IS DISTINCT FROM` |
+| `GROUP BY` 的 NULL 键 | 所有 NULL 归一组 | 需要单独处理时 `WHERE ... IS NOT NULL` 或 `COALESCE` |
+| `ORDER BY` 默认 NULL 位置 | ASC 与 DESC 都把 NULL 排在最后 | 显式写 `NULLS FIRST` / `NULLS LAST` |
+| `UNIQUE` 与 `CHECK` 约束 | 只记录声明，不拦截 | 严格唯一模式、`ON CONFLICT` 或写入前校验 |
+| `GREATEST` / `LEAST` 含 NULL | 实测跳过 NULL | 需要空值传播时显式判断 |
+
+- 错误示例只保留 SQLSTATE；消息文本可能随版本变化，脚本按 SQLSTATE 分支。
+- 三值逻辑是 SQL 标准语义，本页只列出在 Hyleon 上实测到的行为与边界；未覆盖的场景以实际执行为准。
+
+## 相关
+
+- [SQL 执行过程](/sql-language/how-sql-executes/)：逻辑顺序、过滤与聚合里空值的位置。
+- [运算符完整指南](/sql-language/guides/operators/)：比较、逻辑、`IN`/`ANY`/`ALL` 与空值语义。
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)：聚合函数对 NULL 的处理与窗口帧。
+- [约束完整指南](/sql-language/guides/constraints/)：非空、唯一、检查约束与严格唯一模式。
+- [表结构与类型选择](/sql-language/guides/schema-and-types/)：建表、类型选择与限制。
+- [数据类型](/sql-language/data-types/)：类型与显示映射。
+- [错误码](/appendixes/errors/)：SQLSTATE 分类与处理。

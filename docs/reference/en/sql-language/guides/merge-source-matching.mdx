@@ -1,0 +1,983 @@
+---
+title: "MERGE INTO branches and source-side matching, measured"
+description: "MERGE INTO measured branch by branch: the actions WHEN MATCHED and WHEN NOT MATCHED each accept, how WHEN NOT MATCHED BY TARGET differs from BY SOURCE, AND conditions and branch order on BY SOURCE, full-table sync in one statement, RETURNING, duplicate source rows and many-to-many matching, NULL join keys, an empty source, transaction rollback, and error branches (SQLSTATE 42601 / 42703 / 42804 / 42P01)."
+sidebar:
+  order: 71
+---
+
+## Scope of This Page
+
+`MERGE INTO` compares a source set with a target table on a match condition and runs `UPDATE`, `DELETE`, `INSERT` or `DO NOTHING` per branch. This page covers the branch rules and source-side matching end to end: the two match paths `WHEN MATCHED` and `WHEN NOT MATCHED`, which side of the comparison `BY TARGET` and `BY SOURCE` match, the actions each branch accepts, `AND` conditions and branch order, how to write a full-table sync in one statement, what `RETURNING` returns, duplicate source rows and many-to-many matching, an empty source and `NULL` join keys, transaction rollback, and error branches.
+
+- Syntax and parameters: [MERGE INTO](/en/sql-language/dml/merge-into/); the shortest walkthrough: [Idempotent writes and merges: ON CONFLICT and MERGE INTO](/en/tutorial/upsert-and-merge/).
+- The write-statement overview and transaction boundaries: [Data modification complete guide](/en/sql-language/guides/data-modification/); constraints and strict uniqueness mode: [Constraints complete guide](/en/sql-language/guides/constraints/); concurrency on primary-key tables: [Primary-key tables and concurrency, measured](/en/sql-language/guides/primary-key-tables-and-concurrency/).
+- Output shapes and capture: [psql output patterns and capture](/en/sql-language/psql-output-patterns/); neighbouring statements: [INSERT](/en/sql-language/dml/insert/), [DELETE](/en/sql-language/dml/delete/), [UPDATE](/en/sql-language/dml/update/).
+
+Examples run in the `public` schema of the `analytics` database, and output is captured with `psql -X -P pager=off` and stripped of trailing whitespace; error examples start the block with `\set VERBOSITY sqlstate` so only the SQLSTATE stays. Each section continues from the table state left by the previous one, so run the page in order (the blocks that drop the database, create the tables and create `nullkeys` prepare their own state and can be rerun; section 12 starts from an explicit reset block).
+
+## 1. Preparing the Example Tables
+
+Drop and recreate the `analytics` database, then create two tables that both declare `id` as primary key: the target `public.events` holds the current state and the staging table `public.stage` holds the incoming batch. Each `CREATE TABLE` prints a `NOTICE:  01000`: in this version the primary key is recorded but not enforced, and write uniqueness comes from conflict handling or strict uniqueness mode:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.stage;
+PURGE TABLE IF EXISTS public.stage;
+CREATE TABLE public.events (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+CREATE TABLE public.stage (id BIGINT PRIMARY KEY, label VARCHAR, quantity INTEGER);
+INSERT INTO public.events VALUES
+  (1, 'alpha', 10),
+  (2, 'beta', 20),
+  (3, 'gamma', 30),
+  (4, 'delta', 40);
+INSERT INTO public.stage VALUES
+  (1, 'alpha-updated', 12),
+  (2, 'beta-updated', 22),
+  (5, 'epsilon', 50);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+SELECT id, label, quantity FROM public.stage ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+NOTICE:  01000
+CREATE TABLE
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label | quantity
+----+-------+----------
+  1 | alpha |       10
+  2 | beta  |       20
+  3 | gamma |       30
+  4 | delta |       40
+(4 rows)
+
+ id |     label     | quantity
+----+---------------+----------
+  1 | alpha-updated |       12
+  2 | beta-updated  |       22
+  5 | epsilon       |       50
+(3 rows)
+```
+
+- `CREATE DATABASE`, `PURGE DATABASE`, `DROP TABLE` and `PURGE TABLE` return a single-row `ok` result set and are copied as measured; `CREATE TABLE` and `DROP TABLE` return command tags; `INSERT ... VALUES` returns a `Count` result set followed by the `INSERT 0 N` tag.
+- `events` has 4 rows (`id` 1 to 4) and `stage` has 3: `id` 1 and 2 also exist in the target, and `id` 5 exists only in the source. Every merge below starts from these two tables.
+
+## 2. Two Match Paths: WHEN MATCHED and WHEN NOT MATCHED
+
+Each `MERGE INTO` branch has one of two shapes: `WHEN MATCHED` handles source rows that find a match in the target table, and `WHEN NOT MATCHED` handles source rows that find no match in the target table. The statement below merges `stage` into `events`: `id` 1 and 2 match and are updated, `id` 5 does not match and is inserted:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING public.stage AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT (id, label, quantity) VALUES (s.id, s.label, s.quantity);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ id |     label     | quantity
+----+---------------+----------
+  1 | alpha-updated |       12
+  2 | beta-updated  |       22
+  3 | gamma         |       30
+  4 | delta         |       40
+  5 | epsilon       |       50
+(5 rows)
+```
+
+- `MERGE` returns only the `Count` result table (3 affected rows here: 2 updates + 1 insert) and **prints no command tag**; that differs from `INSERT`, `UPDATE` and `DELETE`, which print `Count` first and a tag after.
+- `USING public.stage AS s` uses a table directly as the source; the source can also be a `(VALUES ...) AS s(column, ...)` subquery, a CTE defined with `WITH`, or another query result, as shown in section 3.
+- A `MERGE` without a `WHEN MATCHED` branch only inserts; one without a `WHEN NOT MATCHED` branch only runs the matched-side actions.
+
+## 3. Match Condition and Source Shapes: ON, USING (columns) and CTEs
+
+The match condition follows `ON`, or the `USING (column, ...)` shorthand joins on same-named, equal columns. The statement below uses `USING (id)`, updates `id` 1 and inserts `id` 6:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (1, 'used-using'), (6, 'new-using')) AS s(id, label)
+USING (id)
+WHEN MATCHED THEN UPDATE SET label = s.label
+WHEN NOT MATCHED THEN INSERT (id, label) VALUES (s.id, s.label);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+ id |    label     | quantity
+----+--------------+----------
+  1 | used-using   |       12
+  2 | beta-updated |       22
+  3 | gamma        |       30
+  4 | delta        |       40
+  5 | epsilon      |       50
+  6 | new-using    |
+(6 rows)
+```
+
+- `USING (id)` is equivalent to `ON t.id = s.id`; both tables must have the column, and a wrong column name reports `42703`.
+- No `WHERE` clause is accepted next to the match condition; put the condition into `ON` or into a branch `AND`. In `ON t.k = s.k`, `NULL = NULL` is not true, so rows with a `NULL` key match on neither side; see section 11.
+- The aliases may omit `AS`: `MERGE INTO public.events t USING ... s ON ...` behaves like the `AS` form.
+- `USING (column)` takes no expression: `USING (id + 1)` reports `42601`; put expressions into `ON`.
+
+The source can also be a CTE defined with `WITH`, or `USING (SELECT ...)` reading a CTE. The statement below uses a CTE that yields one matching row (`id` 4) and one non-matching row (`id` 7):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH src AS (
+  SELECT 4 AS id, 'delta-cte' AS label, 44 AS quantity
+  UNION ALL
+  SELECT 7, 'zeta-cte', 70
+)
+MERGE INTO public.events AS t
+USING src AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT (id, label, quantity) VALUES (s.id, s.label, s.quantity);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+ id |    label     | quantity
+----+--------------+----------
+  1 | used-using   |       12
+  2 | beta-updated |       22
+  3 | gamma        |       30
+  4 | delta-cte    |       44
+  5 | epsilon      |       50
+  6 | new-using    |
+  7 | zeta-cte     |       70
+(7 rows)
+```
+
+- `WITH src AS (...)` comes before `MERGE` and `USING src AS s` references it; `Count` is 2 (1 update + 1 insert).
+- A CTE is visible inside that one statement only; for intermediate results shared across statements use a temporary table, see [Temporary objects and session-scoped working data complete guide](/en/sql-language/guides/temporary-objects/).
+
+## 4. Actions Each Branch Accepts
+
+The two paths accept different actions. `WHEN MATCHED` accepts all four: `UPDATE`, `DELETE`, `INSERT` and `DO NOTHING`. Start with delete and skip:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t USING (VALUES (6)) AS s(id) ON t.id = s.id
+WHEN MATCHED THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+MERGE INTO public.events AS t USING (VALUES (4, 'ignored')) AS s(id, label) ON t.id = s.id
+WHEN MATCHED THEN DO NOTHING;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ id |    label     | quantity
+----+--------------+----------
+  1 | used-using   |       12
+  2 | beta-updated |       22
+  3 | gamma        |       30
+  4 | delta-cte    |       44
+  5 | epsilon      |       50
+  7 | zeta-cte     |       70
+(6 rows)
+
+ Count
+-------
+     0
+(1 row)
+
+ id |    label     | quantity
+----+--------------+----------
+  1 | used-using   |       12
+  2 | beta-updated |       22
+  3 | gamma        |       30
+  4 | delta-cte    |       44
+  5 | epsilon      |       50
+  7 | zeta-cte     |       70
+(6 rows)
+```
+
+- `WHEN MATCHED THEN DELETE` removes the matched `id` 6 row and returns `Count` 1; `WHEN MATCHED THEN DO NOTHING` matches `id` 4 but changes nothing, returns `Count` 0 and leaves the table as it was.
+- `WHEN MATCHED THEN INSERT` is also legal: the matched `id` 3 row is not updated; the `THEN INSERT` clause inserts a new row instead (here a row with `id + 100`):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (3, 'gamma-copy', 33)) AS s(id, label, quantity)
+ON t.id = s.id
+WHEN MATCHED THEN INSERT (id, label, quantity) VALUES (s.id + 100, s.label, s.quantity);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ id  |    label     | quantity
+-----+--------------+----------
+   1 | used-using   |       12
+   2 | beta-updated |       22
+   3 | gamma        |       30
+   4 | delta-cte    |       44
+   5 | epsilon      |       50
+   7 | zeta-cte     |       70
+ 103 | gamma-copy   |       33
+(7 rows)
+```
+
+- `WHEN MATCHED (AND ...) THEN INSERT (column, ...) VALUES (...)` inserts a new row rather than updating the matched row; `s.column` reads the source and `t.column` the matched row, so the effect matches `WHEN NOT MATCHED THEN INSERT`, only triggered by a match.
+- Of the four actions, `UPDATE`, `DELETE` and `INSERT` change the target table and count toward `Count`; `DO NOTHING` changes neither.
+
+`WHEN NOT MATCHED` accepts only `INSERT` and `DO NOTHING`. Writing `UPDATE` or `DELETE` is syntax error `42601`, and the whole statement does not run:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (7)) AS s(id) ON t.id = s.id
+WHEN NOT MATCHED THEN UPDATE SET label = 'not-matched-update';
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (7)) AS s(id) ON t.id = s.id
+WHEN NOT MATCHED THEN DELETE;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+```
+
+- Neither statement runs; `events` keeps the state from the previous step. The error is the action not matching the path, not the match condition.
+- To skip non-matching rows, write `WHEN NOT MATCHED THEN DO NOTHING`; it returns `Count` 0 and leaves the table unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t USING (VALUES (7, 'skip')) AS s(id, label) ON t.id = s.id
+WHEN NOT MATCHED THEN DO NOTHING;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     0
+(1 row)
+
+ id  |    label     | quantity
+-----+--------------+----------
+   1 | used-using   |       12
+   2 | beta-updated |       22
+   3 | gamma        |       30
+   4 | delta-cte    |       44
+   5 | epsilon      |       50
+   7 | zeta-cte     |       70
+ 103 | gamma-copy   |       33
+(7 rows)
+```
+
+Action matrix:
+
+| Branch path | `UPDATE` | `DELETE` | `INSERT` | `DO NOTHING` |
+| --- | --- | --- | --- | --- |
+| `WHEN MATCHED` | Updates the matched row | Deletes the matched row | Inserts a new row | Does nothing on a match |
+| `WHEN NOT MATCHED` / `WHEN NOT MATCHED BY TARGET` | `42601` | `42601` | Inserts the unmatched row | Inserts nothing |
+| `WHEN NOT MATCHED BY SOURCE` | Updates target rows missing from the source | Deletes target rows missing from the source | `42804` | Neither deletes nor updates |
+
+## 5. WHEN NOT MATCHED BY TARGET
+
+`BY TARGET` is the explicit spelling of `WHEN NOT MATCHED`: what is unmatched is "a source row that finds no counterpart in the target table", exactly the same as omitting `BY TARGET`. The statement below updates `id` 1 and inserts `id` 8:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (1, 'alpha-v2', 11), (8, 'eta', 80)) AS s(id, label, quantity)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, quantity = s.quantity
+WHEN NOT MATCHED BY TARGET THEN INSERT (id, label, quantity) VALUES (s.id, s.label, s.quantity);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+ id  |    label     | quantity
+-----+--------------+----------
+   1 | alpha-v2     |       11
+   2 | beta-updated |       22
+   3 | gamma        |       30
+   4 | delta-cte    |       44
+   5 | epsilon      |       50
+   7 | zeta-cte     |       70
+   8 | eta          |       80
+ 103 | gamma-copy   |       33
+(8 rows)
+```
+
+- `BY TARGET` only fixes the direction of the unmatched branch; it does not affect the `WHEN MATCHED` branch, and rewriting `WHEN NOT MATCHED THEN INSERT` as `WHEN NOT MATCHED BY TARGET THEN INSERT` gives the same result.
+- A missing target table reports `42P01` regardless of the branch spelling.
+
+## 6. WHEN NOT MATCHED BY SOURCE
+
+`BY SOURCE` flips the direction: it matches "**target rows that find no counterpart in the source**". Those target rows accept `DELETE`, `UPDATE` or `DO NOTHING`. This path is how a full-table sync deletes rows the source no longer has. Below, `USING (VALUES (1), (3), (8))` supplies the keys to keep and the statement deletes target rows not in the source (`id` 2, 4, 5, 7 and 103):
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (1), (3), (8)) AS s(id)
+ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     5
+(1 row)
+
+ id |  label   | quantity
+----+----------+----------
+  1 | alpha-v2 |       11
+  3 | gamma    |       30
+  8 | eta      |       80
+(3 rows)
+```
+
+- `Count` is 5: the deleted rows are target rows, not source rows; the source has 3 rows and 5 rows were deleted, so the count is on the target side.
+- `BY SOURCE` looks at the match condition only: any target row with no matching source row enters the `BY SOURCE` branch, regardless of whether a source row matched in `WHEN MATCHED`.
+- `BY SOURCE` and `BY TARGET` cannot appear in the same branch; a plain `WHEN NOT MATCHED` is treated as `BY TARGET`.
+
+## 7. AND Conditions and Branch Order on BY SOURCE
+
+A `BY SOURCE` branch may carry an `AND` condition and then handles only the target rows that satisfy it. Below, only rows with `quantity >= 40` are deleted:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (9, 'theta', 90), (10, 'iota', 20);
+MERGE INTO public.events AS t
+USING (VALUES (1)) AS s(id)
+ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE AND t.quantity >= 40 THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ id |  label   | quantity
+----+----------+----------
+  1 | alpha-v2 |       11
+  3 | gamma    |       30
+ 10 | iota     |       20
+(3 rows)
+```
+
+- The target table held `id` 1, 3 and 8; `id` 9 (90) and `id` 10 (20) were inserted first, and the source holds key 1 only. The `BY SOURCE` candidates are `id` 3, 8, 9 and 10, and only 8 and 9 with `quantity >= 40` are deleted; `Count` is 2.
+- The condition may reference the target (`t.quantity`) or the source (`s.column`).
+
+Multiple `BY SOURCE` branches are evaluated in written order, the first match runs and the rest are skipped. First, two branches where one rewrites and the other deletes:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (11, 'kappa', 11), (12, 'lambda', 50);
+MERGE INTO public.events AS t
+USING (VALUES (1)) AS s(id)
+ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE AND t.quantity = 11 THEN UPDATE SET label = 'flagged'
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     4
+(1 row)
+
+ id |  label   | quantity
+----+----------+----------
+  1 | alpha-v2 |       11
+ 11 | flagged  |       11
+(2 rows)
+```
+
+- The target table held `id` 1, 3 and 10; `id` 11 (11) and `id` 12 (50) were inserted first, and the source holds key 1 only. Among the candidates 3 (30), 10 (20), 11 (11) and 12 (50), the first branch `quantity = 11` changes `id` 11 to `flagged` and the remaining 3, 10 and 12 fall to the second branch and are deleted; `Count` is 4 (1 update + 3 deletes).
+- Branch order works like `CASE`: write the narrower condition first. When one path has several branches, the earlier narrower branch must carry an `AND`, otherwise the statement reports `42601` (section 13).
+
+## 8. Full-Table Sync: Update, Insert and Delete Together
+
+Putting all three branches in one `MERGE` gives a full-table sync: matched rows are updated, rows missing from the target are inserted, rows missing from the source are deleted. Below the target table held `id` 1, 11 and 13 and the source holds `id` 1 and 14 only:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (13, 'mu', 130);
+MERGE INTO public.events AS t
+USING (VALUES (1, 'alpha-sync', 11), (14, 'nu', 140)) AS s(id, label, quantity)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label, quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT (id, label, quantity) VALUES (s.id, s.label, s.quantity)
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Count
+-------
+     4
+(1 row)
+
+ id |   label    | quantity
+----+------------+----------
+  1 | alpha-sync |       11
+ 14 | nu         |      140
+(2 rows)
+```
+
+- `id` 1 matches and is updated to `alpha-sync`; `id` 14 is inserted; `id` 11 and 13 have no source counterpart and are deleted by `BY SOURCE`. `Count` is 4 (1 update + 1 insert + 2 deletes).
+- A single `MERGE` sync is safer than "delete then insert": every decision sees one snapshot, so no half-deleted state is visible; see section 12 for rolling the sync back inside a transaction.
+
+## 9. RETURNING the Affected Rows
+
+`MERGE ... RETURNING` replaces the `Count` table with the affected rows: updated matched rows, inserted rows and rows deleted by `BY SOURCE` all appear in the result. Below only one row matches (`id` 14), and `RETURNING` returns the updated `id` and `label`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (VALUES (14, 'nu-renamed')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label
+RETURNING id, label;
+```
+
+```text
+SET
+ id |   label
+----+------------
+ 14 | nu-renamed
+(1 row)
+```
+
+- The `RETURNING` result table replaces `Count`, and no `Count` is printed; the returned columns may read target columns, source columns or expressions.
+- The row order of `RETURNING` is not guaranteed: do not assert it when several rows are affected, and verify with a following `SELECT ... ORDER BY`.
+- `INSERT ... RETURNING`, `UPDATE ... RETURNING` and `DELETE ... RETURNING` all report `0A000` (not implemented) in this version; to get affected rows back, use `MERGE ... RETURNING` or write and check with a `SELECT`.
+
+## 10. Duplicate Source Rows and Many-to-Many Matching
+
+When the source set holds the same key on two rows, each source row matches the same target row: `WHEN MATCHED UPDATE` applies both in order and the last write wins, while `WHEN MATCHED DELETE` deletes the same target row twice, the second delete does nothing, and `Count` counts both source rows (2). Below two rows `id` 2 and 3 are inserted first, then two merges run on `id` 1 with duplicate source rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events VALUES (2, 'beta', 20), (3, 'gamma', 30);
+MERGE INTO public.events AS t
+USING (VALUES (1, 'first'), (1, 'second')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+MERGE INTO public.events AS t
+USING (VALUES (1, 'x'), (1, 'y')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN DELETE;
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     2
+(1 row)
+
+ id |   label    | quantity
+----+------------+----------
+  1 | second     |       11
+  2 | beta       |       20
+  3 | gamma      |       30
+ 14 | nu-renamed |      140
+(4 rows)
+
+ Count
+-------
+     2
+(1 row)
+
+ id |   label    | quantity
+----+------------+----------
+  2 | beta       |       20
+  3 | gamma      |       30
+ 14 | nu-renamed |      140
+(3 rows)
+```
+
+- The first `MERGE` returns `Count` 2: both source rows assign `id` 1 and the later value `second` wins.
+- The second `MERGE` also returns `Count` 2 but only one target row (the `id` 1 row) is deleted; `Count` counts the source rows processed, not the target rows removed. Target uniqueness is the job of the primary key or `ON CONFLICT`; in this version the primary key is recorded but not enforced (section 1).
+
+The other way round, when one source row matches several target rows, every matched target row is updated: below `dup_keys` has two rows with `k = 1` and `USING (VALUES (1, 'merged'))` changes both to `merged`; `Count` is 2:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.dup_keys;
+PURGE TABLE IF EXISTS public.dup_keys;
+CREATE TABLE public.dup_keys (k BIGINT, label VARCHAR);
+INSERT INTO public.dup_keys VALUES (1, 'one'), (1, 'one-b'), (2, 'two');
+MERGE INTO public.dup_keys AS t
+USING (VALUES (1, 'merged')) AS s(k, label)
+ON t.k = s.k
+WHEN MATCHED THEN UPDATE SET label = s.label;
+SELECT k, label FROM public.dup_keys ORDER BY k, label;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     2
+(1 row)
+
+ k | label
+---+--------
+ 1 | merged
+ 1 | merged
+ 2 | two
+(3 rows)
+```
+
+- Many-to-many matching is not cardinality-checked: one source row updates as many target rows as it matches; to make one source row touch one target row, put every unique column into `ON`.
+- Decisions inside one statement share a snapshot and never see rows the statement just inserted: with an empty target, both `id` 1 source rows take `WHEN NOT MATCHED` and insert, leaving two `id` 1 rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.merge_ins;
+PURGE TABLE IF EXISTS public.merge_ins;
+CREATE TABLE public.merge_ins (id BIGINT, label VARCHAR);
+MERGE INTO public.merge_ins AS t
+USING (VALUES (1, 'first'), (1, 'second')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label
+WHEN NOT MATCHED THEN INSERT (id, label) VALUES (s.id, s.label);
+SELECT id, label FROM public.merge_ins ORDER BY id, label;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+ id | label
+----+--------
+  1 | first
+  1 | second
+(2 rows)
+```
+
+- The second source row seeing the first insert is not supported in this version; both rows inserting is the snapshot semantics at work. Deduplicate the source first, or keep its keys unique.
+
+## 11. Empty Source and NULL Join Keys
+
+With an empty source nothing matches and no source row is unmatched, so every target row falls into the `BY SOURCE` branch. Below `USING (SELECT 1 AS id WHERE false)` is a zero-row source and `WHEN NOT MATCHED BY SOURCE THEN DELETE` empties the target table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+MERGE INTO public.events AS t
+USING (SELECT 1 AS id WHERE false) AS s
+ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT count(*) AS rows_left FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+
+ rows_left
+-----------
+         0
+(1 row)
+```
+
+- `Count` is 3: all three remaining rows are deleted and `rows_left` is 0. An empty source with `BY SOURCE DELETE` equals `TRUNCATE`, so confirm the source is not an empty query before running it.
+- With an empty source and only `WHEN MATCHED` branches, `Count` is 0 and the target table is unchanged.
+
+When a join key is `NULL`, `t.k = s.k` is never true for `NULL`: a `NULL` target row matches neither a `NULL` nor any other source row, and under `BY SOURCE` it counts as "missing from the source" and is deleted. Below `nullkeys` has `k = 1`, `2` and `NULL`, and the source holds `1` and `NULL`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.nullkeys;
+PURGE TABLE IF EXISTS public.nullkeys;
+CREATE TABLE public.nullkeys (k BIGINT, label VARCHAR);
+INSERT INTO public.nullkeys VALUES (1, 'one'), (2, 'two'), (NULL, 'nul');
+MERGE INTO public.nullkeys AS t
+USING (VALUES (1), (NULL)) AS s(k)
+ON t.k = s.k
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT k, label FROM public.nullkeys ORDER BY k NULLS LAST;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     2
+(1 row)
+
+ k | label
+---+-------
+ 1 | one
+(1 row)
+```
+
+- The `k = 2` target row has no source counterpart and is deleted; the `k = NULL` target row is deleted too, because `NULL = NULL` is not true, so it counts as "missing from the source". Only `k = 1` remains and `Count` is 2.
+- For `NULL`-friendly matching, write `t.k IS NOT DISTINCT FROM s.k` in `ON` or use a non-null comparable key; the `BY SOURCE` candidate set is decided by `ON` alone.
+
+## 12. Transactions and Rollback
+
+`MERGE INTO` is a write statement that runs inside an explicit transaction; updates, inserts and `BY SOURCE` deletes all roll back together. First reset `events` to three rows:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DELETE FROM public.events;
+INSERT INTO public.events VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);
+SELECT id, label, quantity FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     0
+(1 row)
+
+DELETE 0
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label | quantity
+----+-------+----------
+  1 | alpha |       10
+  2 | beta  |       20
+  3 | gamma |       30
+(3 rows)
+```
+
+Then run a merge with a `BY SOURCE` delete inside a transaction: one row is left inside the transaction and three remain after rollback:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+MERGE INTO public.events AS t
+USING (VALUES (1, 'alpha-tx')) AS s(id, label)
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT count(*) AS rows_in_tx FROM public.events;
+ROLLBACK;
+SELECT count(*) AS rows_after_rollback FROM public.events;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     3
+(1 row)
+
+ rows_in_tx
+------------
+          1
+(1 row)
+
+ROLLBACK
+ rows_after_rollback
+---------------------
+                   3
+(1 row)
+```
+
+- The in-transaction `SELECT count(*)` sees the transaction's own view (one row, `id` 1); after `ROLLBACK` both the `UPDATE` and the `BY SOURCE DELETE` are undone and the table is back to three rows.
+- If a `MERGE` fails inside a transaction, the transaction enters the failed state and later statements report `25P02`; `ROLLBACK` first and then retry. See [Transactions and write semantics](/en/sql-language/guides/transactions/) for handling failed transactions.
+- For concurrent-write conflicts and the conditions for `40001`, see [Transaction snapshots and concurrent write conflicts, measured](/en/sql-language/guides/transaction-snapshots-and-conflicts/); for concurrent rewrites on primary-key tables see [Primary-key tables and concurrency, measured](/en/sql-language/guides/primary-key-tables-and-concurrency/).
+
+## 13. Error Branches and SQLSTATE
+
+The block below walks through the common branch-shape errors in one pass:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id;
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id
+WHEN MATCHED THEN DELETE
+WHEN MATCHED THEN UPDATE SET label = 'x';
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE THEN UPDATE SET label = 'u'
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+-- ERROR: 42P01
+MERGE INTO public.no_such_table AS t USING (VALUES (1)) AS s(id) ON t.id = s.id
+WHEN MATCHED THEN DELETE;
+-- ERROR: 42804
+MERGE INTO public.events AS t USING (VALUES (1)) AS s(id) ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET wrong_col = s.id;
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42P01
+ERROR:  42804
+```
+
+One `BY SOURCE` action it accepts and one it does not:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+MERGE INTO public.events AS t USING (VALUES (9)) AS s(id) ON t.id = s.id
+WHEN NOT MATCHED BY SOURCE THEN INSERT (id, label) VALUES (s.id, 'x');
+-- ERROR: 42601
+MERGE INTO public.events AS t USING (VALUES (9)) AS s(id) ON t.id = s.id
+WHEN NOT MATCHED BY TARGET THEN DELETE;
+```
+
+```text
+SET
+ERROR:  42804
+ERROR:  42601
+```
+
+| Spelling | SQLSTATE | Condition | Handling |
+| --- | --- | --- | --- |
+| `MERGE INTO ... ON ...` with no `WHEN` branch at all | `42601` | A `MERGE` needs at least one `WHEN` branch | Add at least a `WHEN MATCHED` or `WHEN NOT MATCHED` branch |
+| Two `WHEN MATCHED` branches on the same path | `42601` | Duplicate branches on one path | Merge them into one, or add an `AND` condition to the earlier one |
+| Two unconditional `WHEN NOT MATCHED BY SOURCE` branches | `42601` | Duplicate branches on one path | Add an `AND` condition to the narrower one |
+| Missing target table | `42P01` | The table in `MERGE INTO` does not exist | Check the table name and schema |
+| `THEN UPDATE SET` names a missing target column | `42804` | The updated column is not in the target table | Use the column names from `DESCRIBE` |
+| A wrong column name in `USING (column)` | `42703` | The column is not in the tables | Check the column names on both sides |
+| An expression in `USING (column)` (such as `USING (id + 1)`) | `42601` | `USING (column)` accepts column names only | Write the expression into `ON` |
+| `WHEN NOT MATCHED THEN UPDATE` / `DELETE` | `42601` | `WHEN NOT MATCHED` accepts only `INSERT` or `DO NOTHING` | Use another form when unmatched rows must be updated or deleted |
+| `WHEN NOT MATCHED BY SOURCE THEN INSERT` | `42804` | The `BY SOURCE` branch does not accept `INSERT` | Use only `DELETE`, `UPDATE` or `DO NOTHING` on `BY SOURCE` |
+| `WHEN NOT MATCHED BY TARGET THEN DELETE` | `42601` | The `BY TARGET` branch does not accept `DELETE` | Use `BY SOURCE` to delete extra target rows |
+| `WHERE` instead of `ON` | `42601` | The match condition is `ON` or `USING (column)` only | Put the condition into `ON` or a branch `AND` |
+
+- `42601` is a syntax error: a wrong branch path, a missing action or a duplicate branch raises it and the statement does not run; `42804`, `42703` and `42P01` are raised during parsing or binding and the statement does not run either.
+
+## 14. Limits and Notes
+
+| Limit | Description | Handling |
+| --- | --- | --- |
+| No `SAVEPOINT` | A failure in a transaction can only roll back as a whole | Run the `MERGE` in its own transaction and retry |
+| `BY SOURCE` counts target rows while `WHEN MATCHED` counts source rows | The two counts in one statement use different bases | Verify with a following `SELECT count(*)`; do not derive row changes from `Count` |
+| No cardinality check for many-to-many matches | One source row updates as many target rows as it matches | Put every unique column into `ON` |
+| Duplicate keys in the source | Several source rows match the same target row and `Count` counts source rows | Deduplicate the source first; the `Count` of `WHEN MATCHED DELETE` may exceed the rows actually deleted |
+| One snapshot does not read its own writes | Rows inserted by `WHEN NOT MATCHED` are not matched by later source rows in the same statement | Deduplicate the source first, or split into two statements |
+| `NULL` join keys do not match | `NULL = NULL` is not true, so `NULL` rows count as unmatched | Use `IS NOT DISTINCT FROM` or non-null keys |
+| `RETURNING` row order is not guaranteed | The order is unstable when several rows are affected | Verify with `SELECT ... ORDER BY` |
+| `RETURNING` on `INSERT`/`UPDATE`/`DELETE` reports `0A000` | Only `MERGE` supports `RETURNING` | Use `MERGE ... RETURNING` or write and then query |
+
+## 15. Checklist and Cleanup
+
+Before shipping a sync script, check in this order:
+
+1. Source and target keys line up: `ON` lists every unique column, and every column in `USING (column)` exists on both sides.
+2. Branch actions match the path: `WHEN MATCHED` accepts all four actions, `WHEN NOT MATCHED` accepts only `INSERT` or `DO NOTHING`, and `BY SOURCE` does not accept `INSERT`.
+3. When writing `BY SOURCE DELETE`, confirm the source is not an empty query: `Count` is on the target side and an empty source empties the table.
+4. Deduplicate the source before merging; to make one source row touch one target row, put every unique column into `ON`.
+5. Keep `NULL` out of join keys; when `NULL` is possible, use `IS NOT DISTINCT FROM` or filter first.
+6. Put the `MERGE` in an explicit transaction when atomicity matters, `ROLLBACK` and retry on failure, and do not assert the `RETURNING` row order.
+7. Verify the result with `SELECT ... ORDER BY`, then drop the example database with the cleanup block below:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `DROP DATABASE` only marks the database dropped; `PURGE DATABASE` removes the metadata store records and the dataset directory. Run `DROP` then `PURGE`; `IF EXISTS` makes the cleanup rerunnable.
+
+## Related
+
+- [MERGE INTO](/en/sql-language/dml/merge-into/)
+- [Idempotent writes and merges: ON CONFLICT and MERGE INTO](/en/tutorial/upsert-and-merge/)
+- [Data modification complete guide](/en/sql-language/guides/data-modification/)
+- [Constraints complete guide](/en/sql-language/guides/constraints/)
+- [Transactions and write semantics](/en/sql-language/guides/transactions/)
+- [SQL language guides](/en/sql-language/guides/)

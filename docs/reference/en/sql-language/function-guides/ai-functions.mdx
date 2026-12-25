@@ -1,0 +1,432 @@
+---
+title: AI evaluation functions
+description: Text evaluation, structured JSON evaluation, boolean predicates and image input with a configured model, including model-service credentials, prompt templates, measured output, error branches and limits.
+sidebar:
+  order: 18
+---
+
+## Scope
+
+This page covers AI evaluation functions end to end: how to prepare the model service and its credentials, what each of the seven `ai_*` functions does, how prompt templates and image input are organised, what happens on batch calls, which SQLSTATE each error returns, and the timeout, concurrency and retry settings. Signatures and per-function examples are on the [AI functions](/en/sql-language/functions-and-operators/ai/) page, the category index is in the [function index](/en/sql-language/functions-and-operators/function-index/), and deployment keys are in the [configuration reference](/en/administration/configuration/). Examples on this page were captured with `psql -X -P pager=off` against an instance with a local model service and have trailing spaces removed; the text a model returns is up to the model, so `demo-model` and the text in the output are only the recorded values.
+
+## 1. Choosing a function
+
+| Task | Function | Returns | Notes |
+| --- | --- | --- | --- |
+| Evaluate a prompt as text | `ai_eval` | `VARCHAR` | `{0}`, `{1}` in the template are replaced by the following arguments |
+| Evaluate a prompt into structured JSON | `ai_eval_json` | `JSON` | First argument is the JSON Schema, second is the prompt template |
+| Decide whether a condition holds | `ai_pred` | `BOOLEAN` | Turns a natural-language criterion into a boolean column |
+| Evaluate a prompt with images | `ai_eval_with_img` | `VARCHAR` | Images are JPEG, PNG or WebP `BLOB`s, or a `BLOB[]` |
+| Structured result with images | `ai_eval_json_with_img` | `JSON` | Append the image argument after the `ai_eval_json` arguments |
+| Boolean predicate with images | `ai_pred_with_img` | `BOOLEAN` | Append the image argument after the `ai_pred` arguments |
+| Reload model and credential configuration | `ai_refresh_config` | `BOOLEAN` | Always returns `true`; call it after a config change and test again |
+
+- Use `ai_eval` for free text and `ai_eval_json` when the result needs a stable field structure; use `ai_pred` so the result works directly in `WHERE` or an aggregate.
+- Image variants take the same arguments as the text function plus one image argument at the end; the image is one `BLOB` or a `BLOB[]` for several images at once.
+- Model output is an external result: the server only checks the shape (JSON parses, a boolean can be read) and does not judge whether the content is right; business rules remain the caller's job.
+
+## 2. Model and credential configuration
+
+AI functions call the model service configured for the deployment. Configuration has three layers, resolved in this order:
+
+| Layer | How to set it | Notes |
+| --- | --- | --- |
+| Deployment `[engine]` config | Keys `ai_secret` and `ai_model` | Written into SQL settings `ai_secret` and `ai_model` at startup; change the config and refresh |
+| Session settings | `SET ai_secret`, `SET ai_model`, `SET ai_request_options` and friends | Apply to the current connection until the session ends or `RESET` |
+| Model-service secret | `CREATE SECRET ... (TYPE ai_provider, ...)` | Holds the service address, key, default model and request path; `ai_secret` names it |
+
+Model and address resolution works as follows:
+
+1. The model name comes from `ai_model`; when empty, the secret's `default_model` is used; when both are empty the call fails.
+2. The service address is the secret's `base_url`, which must use `http://` or `https://`; the request path depends on `api_type`.
+3. The `Authorization: Bearer <api_key>` header uses the secret's `api_key`; without `api_key` the header is omitted.
+4. `ai_request_options` or the secret's `request_options` is a JSON object merged into the request body; when both are set the SQL setting wins.
+
+Options of an `ai_provider` secret:
+
+| Option | Required | Notes |
+| --- | --- | --- |
+| `api_type` | yes | `openai` selects the Responses interface, requests go to `<base_url>/responses`; `chat`, `openai_chat` and `chat_completions` select the chat/completions interface, requests go to `<base_url>/chat/completions` |
+| `base_url` | yes | Model-service address, only `http://` or `https://`; trailing slashes are dropped |
+| `api_key` | no | Sent as `Authorization: Bearer` |
+| `default_model` | no | Model name used when `ai_model` is empty |
+| `chat_path` | no | Only for the chat/completions interface; starts with `/` and replaces the request path (relative to the host and port of `base_url`); default is `<base_url>/chat/completions` |
+| `request_options` | no | JSON object merged into the request body; overridden by a non-empty `ai_request_options` |
+
+Create and select a chat/completions secret; every later example uses it. The example creates the secret and sets it in one session, so the output below carries the command tags followed by the first evaluation:
+
+```sql
+CREATE OR REPLACE SECRET demo_ai (
+  TYPE ai_provider,
+  API_TYPE 'chat',
+  BASE_URL 'http://127.0.0.1:18080/v1',
+  DEFAULT_MODEL 'demo-model',
+  API_KEY 'demo-key'
+);
+SET ai_secret = 'demo_ai';
+SELECT ai_eval('hello');
+```
+
+```text
+CREATE SECRET
+SET
+  ai_eval('hello')
+--------------------
+ [demo-model] hello
+(1 row)
+```
+
+- The `http://127.0.0.1:18080/v1` address is the model service of the example environment; a real deployment's address and key belong on the server side, never in SQL text, documentation or logs.
+- `CREATE SECRET` fails with "already exists" for a duplicate name; when rerunning an example use `CREATE OR REPLACE SECRET` or `DROP SECRET` first.
+- For the `openai` Responses variant see section 7; an `api_type` other than the values above returns `0A000` at call time.
+- Secret options are validated at call time only: a `base_url` that is not an HTTP address or a `chat_path` without a leading `/` returns `22P02` on the first call, while creating the secret itself succeeds.
+
+## 3. Prompt templates and arguments
+
+The first argument of `ai_eval` is the prompt template; the following positional arguments replace `{0}`, `{1}`, `{2}` ... in the template. Placeholders are numbered by position starting at `0`:
+
+```sql
+SET ai_secret = 'demo_ai';
+SELECT ai_eval('Translate {0} into {1}: {2}', '小鸭', 'English', '你好');
+```
+
+```text
+ ai_eval('Translate {0} into {1}: {2}', '小鸭', 'English', '你好')
+-------------------------------------------------------------------
+ [demo-model] Translate 小鸭 into English: 你好
+(1 row)
+```
+
+- The argument count must equal the number of placeholders the template references; one too many or too few returns `22P02` and the prompt is never sent.
+- `{}` or `{name}` placeholders return `22P02`; only positional `{0}`, `{1}` ... are recognised.
+- A NULL argument makes that row's result NULL without calling the model; the literal text `NULL` inside the template is unaffected.
+- Following arguments accept any type (`ANY`); non-string values are substituted as text, so cast dates and decimals to text yourself first.
+- For multi-row input use one prompt template with a row-level argument that reads a column, such as `ai_eval('Review: {0}', label)`; do not join a whole column into one template.
+- The template performs plain string substitution without escaping; the model sees the substituted text as-is. Filter input or use a fixed prompt when prompt injection is a concern.
+
+## 4. Structured JSON evaluation
+
+The first argument of `ai_eval_json` is a JSON Schema (text or JSON), the second is the prompt template, and the rest are template arguments. The result is normalised JSON: whitespace and escaping are rewritten by the server, but the value is still a `JSON` value:
+
+```sql
+SET ai_secret = 'demo_ai';
+SELECT id,
+       ai_eval_json('{"sentiment": "VARCHAR"}', 'Classify the sentiment of: {0}', label) AS sentiment
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id |        sentiment
+----+--------------------------
+  1 | {"sentiment":"positive"}
+  2 | {"sentiment":"positive"}
+  3 | {"sentiment":"positive"}
+(3 rows)
+```
+
+- The schema must match the fields you expect; when the model does not return valid JSON the call returns `22P02` and the prompt is not retried.
+- A `JSON` column is displayed as text in the table, string values included; extract fields with `->>` and compare with `::JSON` in assertions.
+- An empty schema adds no structural format requirement, which amounts to asking the model for arbitrary JSON; a malformed schema does not fail up front, the model's result decides what happens.
+- The server does not reject missing or extra fields against the schema; it only parses and normalises JSON, so validate fields with `->>` or a `CAST` assertion in the caller.
+
+## 5. Boolean predicates
+
+`ai_pred` hands the condition described by the prompt to the model and returns `BOOLEAN`; use it to turn review text into a boolean column:
+
+```sql
+SET ai_secret = 'demo_ai';
+SELECT id,
+       ai_pred('The review is positive: {0}', label) AS positive
+FROM analytics.public.events
+ORDER BY id;
+```
+
+```text
+ id | positive
+----+----------
+  1 | t
+  2 | f
+  3 | t
+(3 rows)
+```
+
+- The answer may be a JSON boolean, `yes`/`no` text, or a JSON object with boolean field `answer`; when none of these can be read the call returns `22P02`.
+- Rows of one batch (for example a table projection that calls `ai_pred`) are merged into a single model call: the server packs every row's rendered prompt into one batch request and expects an array back; when the result count differs from the input row count the whole statement returns `22P02`.
+- The result is an ordinary boolean column for `WHERE`, `COUNT(*) FILTER (WHERE positive)` and similar aggregates; the server does not cache, so evaluating the same row again calls the model again.
+- For stable results write the criterion as something decidable (numeric thresholds, keyword sets); a fuzzy natural-language criterion returns different results for the same input.
+
+## 6. Image input
+
+Image variants append one image argument after the arguments of the matching text function; it accepts one `BLOB` or a `BLOB[]`. The image type is detected from the leading bytes; only JPEG, PNG and WebP are supported:
+
+```sql
+SET ai_secret = 'demo_ai';
+SELECT ai_eval_with_img('describe the image',
+  from_base64('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==')) AS description;
+```
+
+```text
+          description
+-------------------------------
+ [demo-model] 1 image received
+(1 row)
+```
+
+- A `BLOB` that is not JPEG, PNG or WebP (judged by magic bytes) returns `22P02`; an empty `BLOB[]` or one containing NULL fails the same way.
+- An image can come from a table column, such as `ai_eval_with_img('what is shown', frame)`; pass several images at once as a list, for example `[img1, img2]`.
+- The per-call image limit is `ai_max_images_per_call`, default 64, range 1 to 1024; exceeding it returns `22P02`.
+- Argument order for `ai_eval_json_with_img` and `ai_pred_with_img` is: schema (JSON variant only), prompt template, template arguments, image argument, optional options struct.
+- Image bytes travel in the request body, so the model service must accept base64-encoded images; scale large images per business needs instead of sending the original bytes on every call.
+
+## 7. Model interface and request routing
+
+`api_type` decides which path the request goes to and where the answer is read from:
+
+| `api_type` | Request path | Where the text is read | Result shape |
+| --- | --- | --- | --- |
+| `openai` (default) | `<base_url>/responses` | `text` of the `response.output_text.done` event in the Responses stream | text |
+| `chat` / `openai_chat` / `chat_completions` | `<base_url>/chat/completions`, or the secret's `chat_path` | `choices[0].message.content` | text |
+| anything else | no request is sent | — | the call returns `0A000`: `ai_provider api_type '<value>' is not implemented` |
+
+- A `chat_path` starting with `/` replaces the default path; it replaces the whole request path rather than appending to the path of `base_url`: with `base_url` `http://host/v1` and `chat_path` `/chat/completions` the request goes to `/chat/completions`. When `base_url` already ends with `/chat/completions` nothing is appended, so `chat_path` is usually unnecessary.
+- With the `openai` Responses interface the request body is `{"model": ..., "stream": true, "input": [...]}` and the server parses a streaming response; upstream returning a non-event stream makes the call return `22P02` (the message contains `OpenAI Responses stream does not contain completed output text`).
+- Timeouts, retries and concurrency are covered in section 10; `ai_request_options` is merged into top-level request-body fields to override what the request builder wrote (for example `temperature`, `max_tokens`).
+
+### Model request sequence (measured)
+
+An `ai_eval` call reads the secret pointed at by `ai_secret` from the session, builds a request according to `api_type`, sends it to the model service, and hands the returned text or JSON back into the result set. The diagram below shows the call sequence for a `chat` secret: session settings pick the secret and model, the secret supplies address, key and request path, and the model service only sees the prompt and images in the request body:
+
+```text
+  psql session                     hyleon-server                        model service
+     │                              │                                  │
+     │ SELECT ai_eval('hello')      │                                  │
+     │──────────────────────────────▶│                                  │
+     │                              │ read ai_secret = 'demo_ai'       │
+     │                              │ resolve base_url and api_type    │
+     │                              │ pick ai_model or default_model   │
+     │                              │ POST /v1/chat/completions        │
+     │                              │ Authorization: Bearer <api_key>  │
+     │                              │──────────────────────────────────▶│
+     │                              │                                  │ inference
+     │                              │ choices[0].message.content       │
+     │                              │◀──────────────────────────────────│
+     │ [demo-model] hello           │                                  │
+     │◀──────────────────────────────│                                  │
+     │                              │                                  │
+```
+
+- The first call in a session resolves and caches the configuration; changing `ai_secret`, `ai_model`, `ai_request_options` or the secret contents invalidates the cache and the next call resolves again.
+- Configuration is resolved before any HTTP request; an invalid `base_url`, `chat_path` or `api_type` never sends a request and returns `22P02` or `0A000` directly.
+- A missing secret named by `ai_secret` behaves like no secret: `api_type` defaults to `openai`, the model name can only come from `ai_model`, and an empty one returns `AI functions require a model`.
+- A batch call sends a single request to the model service, but the body carries the prompts of every row in the batch; the returned array maps back to rows by `index`.
+
+### Batch request body
+
+When `ai_pred` or `ai_eval` sees several rows of one data block in a projection, the server packs the prompts into one JSON payload for the model:
+
+```text
+{"items":[
+  {"index":0,"prompt":"Evaluate the following predicate. Return only a JSON object with exactly one boolean field named \"answer\", ...\n\nPredicate:\nThe review is positive: great product"},
+  {"index":1,"prompt":"... The review is positive: terrible product"}
+]}
+```
+
+- The model is expected to answer with a structure such as `{"results":[{"index":0,"result":{"answer":true}},{"index":1,"result":{"answer":false}}]}`; the length of `results` must equal the input row count.
+- A wrong count, a non-array `results`, or a `result` that is not valid JSON or a boolean fails the whole statement with `22P02` (for example `LLM batch response returned 0 results for 1 inputs`).
+- Rows whose row-level argument is NULL do not enter `items` and come back NULL; rows with a different system prompt (options struct) each send their own request.
+
+## 8. Error branches (measured)
+
+Configuration and argument errors of AI functions map to two SQLSTATEs: `22P02` for most and `0A000` only for an unsupported `api_type`. Error blocks record SQLSTATE only:
+
+```sql
+\set VERBOSITY sqlstate
+-- no model service configured
+-- ERROR: 22P02
+SELECT ai_eval('hello');
+-- an options field other than system
+-- ERROR: 22P02
+SELECT ai_eval('hello', {'temp': 0.2}::STRUCT(temp DOUBLE));
+-- the template uses an unsupported placeholder syntax
+-- ERROR: 22P02
+SELECT ai_eval('Translate {} to English', 'hello');
+-- more arguments than placeholders
+-- ERROR: 22P02
+SELECT ai_eval('Translate {0} to English', 'hello', 'extra');
+-- fewer arguments than placeholders
+-- ERROR: 22P02
+SELECT ai_eval('Translate {0} and {1}', 'hello');
+```
+
+```text
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+| Symptom (measured message) | SQLSTATE | Cause and handling |
+| --- | --- | --- |
+| `AI functions require a model; set ai_model or create an ai_provider secret with default_model` | `22P02` | Both `ai_model` and the secret's `default_model` are empty; set a model name |
+| `ai_provider secret requires api_type` / `requires base_url` | `22P02` | The secret lacks `api_type` or `base_url`; recreate it with both |
+| `ai_provider base_url must be an http:// or https:// URL` | `22P02` | `base_url` is not an HTTP address; use `http://` or `https://` |
+| `ai_provider secret chat_path '...' must start with '/'` | `22P02` | `chat_path` is relative; make it start with `/` |
+| `ai_provider api_type '...' is not implemented` | `0A000` | `api_type` is neither `openai` nor a chat variant; use a supported value |
+| `prompt template has an unsupported placeholder at offset N` | `22P02` | The template has `{}` or `{name}`; use `{0}`, `{1}` ... |
+| `prompt template has a placeholder at offset N whose argument index is too large` | `22P02` | The placeholder index overflows; a template names at most 18446744073709551615 arguments, so use the index of a real argument |
+| `prompt template references argument {N}, got M arguments` / `prompt template names N argument(s)...` | `22P02` | Placeholder and argument counts differ; align them |
+| `unknown AI option 'x'; the options struct takes only 'system'` | `22P02` | The options struct accepts only the `system` field |
+| `image argument must be a JPEG, PNG, or WebP BLOB; got unknown binary` | `22P02` | The image bytes are not a supported format; replace or decode first |
+| `image argument contains N images, but at most M are allowed` | `22P02` | More images than `ai_max_images_per_call`; send fewer or raise the setting |
+| `ai_request_options is not valid JSON` / `must be a JSON object` | `22P02` | The setting is not a JSON object; fix the text or clear it |
+| `LLM response for ai_eval_json must be valid JSON` | `22P02` | The model did not return valid JSON; check the prompt or the model |
+| `LLM response for ai_pred must be a boolean...` | `22P02` | The model did not answer in boolean form; check the prompt |
+| `LLM batch response returned N results for M inputs` | `22P02` | Batch result count differs from the input; retry or shrink the batch |
+| `AI provider request to ... exceeded ai_total_timeout_s=...` | `58030` | Out of time after all attempts; check network, model service and timeout settings |
+
+- These errors fail the whole statement and roll back that request; in a multi-row batch one invalid answer fails the whole statement instead of nulling just that row.
+- Messages are the English originals; documentation and monitoring should only rely on the SQLSTATE and success, and use the wording above to locate the cause.
+- Timeout and retry errors are `58030` (IO class); `ai_total_timeout_s` counts from the first attempt, and no retry happens once the budget is spent.
+- Use `\set VERBOSITY sqlstate` for error examples in scripts so the output is only `ERROR:  <SQLSTATE>` and does not depend on message text.
+
+## 9. Options struct and system prompt
+
+The options variant accepts a `STRUCT(system VARCHAR)` at the end: the `system` field is sent to the model as system prompt, and any other field returns `22P02`. The options struct applies to `ai_eval`, `ai_eval_json`, `ai_pred` and the image variants:
+
+```sql
+SET ai_secret = 'demo_ai';
+SELECT ai_eval('Translate {0} to English', '你好',
+               {'system': 'You are a translator'}::STRUCT(system VARCHAR)) AS reply;
+```
+
+```text
+                 reply
+----------------------------------------
+ [demo-model] Translate 你好 to English
+(1 row)
+```
+
+- The options struct can be built from a column, for example `{'system': CASE WHEN id = 1 THEN 'You are a reviewer' ELSE 'You are an editor' END}::STRUCT(system VARCHAR)`; across a batch, rows whose system prompt differs are evaluated one row at a time instead of one batch.
+- A NULL options struct is the same as passing none and uses the default system prompt; a NULL `system` field is also treated as unset.
+- Without the options struct there is no system prompt at all; bake the model role and tone into the SQL when it must be fixed.
+- For `ai_pred` the options struct goes after the template arguments; for image functions it goes after the image argument.
+
+## 10. Timeouts, retries and concurrency
+
+Every `ai_*` call is controlled by the settings below. All are `global` scope, so a `SET` in a session is seen by new sessions too:
+
+| Setting | Default | Range | Notes |
+| --- | --- | --- | --- |
+| `ai_secret` | `openai` | any secret name | Name of the `ai_provider` secret to use |
+| `ai_model` | empty | any model name | Overrides the secret's `default_model` |
+| `ai_connect_timeout_s` | 30 | 1–86400 | HTTP connect timeout per attempt (seconds) |
+| `ai_http_timeout_s` | 600 | 1–86400 | HTTP read/write timeout per attempt (seconds) |
+| `ai_total_timeout_s` | 900 | 1–86400 | Wall-clock ceiling for one call including retries and backoff (seconds) |
+| `ai_max_concurrency` | 0 | 0–1024 | In-flight calls per service address; 0 means unlimited |
+| `ai_max_images_per_call` | 64 | 1–1024 | Image limit per call |
+| `ai_retries` | 0 | 0–10 | Retries after a retryable failure |
+| `ai_retry_backoff_ms` | 250 | 0–30000 | Backoff before the first retry in milliseconds; doubles each time, capped at 30000 |
+| `ai_request_options` | empty | JSON object text | Extra fields merged into the request body |
+
+Overview of the AI settings on the current session (`pg_settings` query, measured):
+
+```sql
+SELECT name, setting, context, source
+FROM pg_settings
+WHERE name LIKE 'ai_%'
+ORDER BY name;
+```
+
+```text
+          name          | setting | context | source
+------------------------+---------+---------+---------
+ ai_connect_timeout_s   | 30      | default | default
+ ai_http_timeout_s      | 600     | default | default
+ ai_max_concurrency     | 0       | default | default
+ ai_max_images_per_call | 64      | default | default
+ ai_model               |         | default | default
+ ai_request_options     |         | default | default
+ ai_retries             | 0       | default | default
+ ai_retry_backoff_ms    | 250     | default | default
+ ai_secret              | openai  | default | default
+ ai_total_timeout_s     | 900     | default | default
+(10 rows)
+```
+
+- Retryable statuses are HTTP `408`, `425`, `429`, `500`, `502`, `503`, `504` and transport failures (refused connection, timeout); other 4xx/5xx and malformed responses are not retried and fail with `22P02`.
+- Backoff starts at `ai_retry_backoff_ms` and doubles: 250 → 500 → 1000 ... up to 30000; when the next attempt would exceed `ai_total_timeout_s` no retry happens and the timeout error is raised.
+- `ai_max_concurrency` is shared instance-wide per service address: calls to the same `base_url` queue once the limit is reached, counting across sessions and connections; each model service counts separately.
+- After changing the model service, credential name or model name call `ai_refresh_config` to re-resolve the configuration; it always returns `true` and does not fail even when no model is configured:
+
+```sql
+SELECT ai_refresh_config();
+```
+
+```text
+ ai_refresh_config()
+---------------------
+ t
+(1 row)
+```
+
+- Changing `ai_secret`, `ai_model`, `ai_request_options` and similar settings invalidates the resolved configuration of the current session, so the next call resolves again; after changing deployment config, refresh once and test.
+- Range checks happen on `SET`: out-of-range values such as `ai_max_images_per_call = 0`, `ai_retries = 11` or `ai_total_timeout_s = 0` fail directly instead of being clamped.
+- A batch call sends one model request that renders many prompts; prompt size scales with the row count, so estimate the request size before sending a big batch.
+
+## 11. Batch calls and table-driven evaluation
+
+When an AI function sits in a query's projection list, the server processes rows of one data block together: rows with the same prompt template and the same system prompt are merged into one request and the model returns an array aligned by `index`. The query below evaluates three review rows where the second row's text is NULL:
+
+```sql
+SET ai_secret = 'demo_ai';
+WITH reviews(id, txt) AS (
+  VALUES (1, 'great product'), (2, NULL), (3, 'terrible product')
+)
+SELECT id, ai_eval('Review: {0}', txt) AS reply
+FROM reviews
+ORDER BY id;
+```
+
+```text
+ id |                 reply
+----+---------------------------------------
+  1 | [demo-model] Review: great product
+  2 |
+  3 | [demo-model] Review: terrible product
+(3 rows)
+```
+
+- Rows whose argument is NULL are not sent in the batch request and come back NULL; row 2 above returns an empty value.
+- Template arguments and results are matched by the `index` the model fills in; a missing or mismatched row makes the whole statement return `22P02`, so shrink the row count before retrying.
+- Rows with a different system prompt (options struct) are not merged; keep the options struct constant or omit it to stay batched.
+- With many rows the request can get large: `LIMIT` a sample to check the prompt and results first, then run the full set; model output is slow, so estimate statement time as row count times per-call latency.
+
+## 12. Limits and notes
+
+- Model output is not constrained by the server: `ai_eval` returns whatever text the model produced, and result length is not checked, so long text goes straight into the result set.
+- Beyond retries the server does no fault tolerance: invalid JSON or a schema miss fails the statement; to tolerate that, wrap logic in SQL or land results in a temp table and validate before use.
+- Calls are volatile: the same row and prompt can be evaluated more than once in one statement (for example when used in both `SELECT` and `ORDER BY`), so rewrite the query to avoid duplicate evaluation.
+- Prompts and images are sent to the model service in full; never put keys or personal data that must not leave the deployment into prompts.
+- Ordering and concurrency: batch results align with input rows independently of the model's return order; add `ORDER BY` when row order matters.
+- Cost and latency depend on the model; give every statement a reasonable `ai_total_timeout_s` and `ai_retries`, and have batch jobs record row counts and failing SQLSTATEs.
+- `ai_refresh_config` only invalidates this instance's configuration cache; call it once after changing a model name, credential or deployment config and test again; do not use it as a health check.
+
+## 13. Checklist
+
+- Deployment `[engine].ai_secret`, `ai_model` and the secret's `api_type`, `base_url`, `default_model` are checked.
+- `{0}`, `{1}` in prompts match the argument count and order; no `{}` or `{name}` placeholders remain.
+- `ai_refresh_config` is called after changing the model name or service address, before testing again.
+- Structured output uses `ai_eval_json` with field checks; predicates use `ai_pred` with boolean semantics checked.
+- Image input is JPEG, PNG or WebP bytes and stays within `ai_max_images_per_call`.
+- Row-by-row calls have batch size and expected time estimated; `ai_total_timeout_s`, `ai_retries` and `ai_max_concurrency` are tuned to the workload.
+- Error handling relies only on SQLSTATE, not on English message text; non-retryable `22P02` means changing the input or the model.
+
+## Related
+
+- [AI functions](/en/sql-language/functions-and-operators/ai/)
+- [Depth, stereo and perception geometry functions](/en/sql-language/function-guides/domain-functions-geometry/)
+- [Configuration reference](/en/administration/configuration/)
+- [Configuration index](/en/appendixes/config-index/)
+- [Function guides](/en/sql-language/function-guides/)

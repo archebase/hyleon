@@ -1,0 +1,709 @@
+---
+title: 查询执行
+description: 查询如何执行、过滤与投影何时下推到数据读取，以及如何用 EXPLAIN 判断路径。
+sidebar:
+  order: 5
+---
+
+查询按流式方式执行：算子把数据块推给下游，多个执行单元并行工作。过滤与投影会尽量下推到数据读取阶段，减少搬运的数据量。下推是优化而不是语义：无论是否下推，结果必须一致；判断依据是谓词在计划里的位置与扫描行数，不是计划文本的版本差异。本页用可执行的示例说明计划长什么样、下推怎么判断、索引与连接在计划里怎么表示，以及分区表、检索函数、写入语句与 `EXPLAIN` 错误分支的计划形态；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+## 执行方式
+
+- 算子是流式的，不物化整张中间结果；读取、过滤、投影与聚合按顺序处理数据块。相互独立的执行单元并行运行，需要有序或聚合时再汇合。
+- 并行度由数据规模、线程数与查询形状共同决定；小表并行度是 1，不要强依赖并行。`EXPLAIN` 只展示物理计划，没有单独的逻辑计划。
+
+| 算子类别 | 例子 | 是否物化 |
+| --- | --- | --- |
+| 读算子 | 扫描、表函数 | 否，流式输出数据块 |
+| 变换算子 | 过滤、投影 | 否，流式处理 |
+| 汇合类 | 排序、聚合、连接、窗口 | 排序与聚合通常物化；连接按实现选择哈希、嵌套循环等 |
+| 汇合类（取前几） | Top-N 排序与 `LIMIT` | 只保留前 N 行，不物化整份排序结果 |
+
+代价来自行数与字节的估算，也来自是否需要物化中间结果。计划会随统计与数据分布变化，同一语句在不同数据量下走不同计划是正常的；连接结果与物理实现无关。
+
+一个过滤条件能否在读取阶段执行，由服务统一判断：可以下推时条件在读取数据时应用，只返回命中的行；投影同理只读取查询用到的列；不能下推时条件留在上层计划里执行，结果仍然正确，只是读取的数据更多。
+
+- 下推有两种去向：**扫描过滤**把只依赖扫描列的谓词放进扫描节点，跳过不匹配的数据；**执行消息**把需要在读取之后组合的谓词或投影作为执行层消息下推，减少中间行数。看计划里谓词出现在扫描节点还是 filter 节点即可判断。
+- `LIMIT` 下推让扫描提前停止，减少读取量；不要用它替代过滤条件。
+- 下推失败只影响代价，不影响正确性；不同数据量下同一语句一个下推一个不下推是正常的。
+- 向量检索：有可用向量索引时走索引只处理候选行；没有索引或索引不适用时退回全量扫描逐行计算距离；计划文本说明用索引还是扫描，`EXPLAIN ANALYZE` 还给出实际行数、读取字节与执行的过滤条件。
+
+## 准备示例
+
+后续示例共用 `analytics.public.events` 与 `analytics.public.labels` 两张演示表；先建库建表、写入三行事件并建一个索引，再刷新统计。索引与统计摘要的输出反映当前数据：`Target` 是数据集的实际位置，`MetricsJSON` 与 `snapshot_id`、`disk_bytes` 等字段随部署路径与数据变化，不要跨环境比较绝对值。
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.labels;
+PURGE TABLE IF EXISTS public.labels;
+CREATE TABLE public.events (
+  id BIGINT,
+  kind VARCHAR,
+  event_date DATE,
+  payload VARCHAR
+);
+INSERT INTO public.events VALUES
+  (1, 'login', DATE '2026-01-01', 'a'),
+  (2, 'logout', DATE '2026-01-02', 'b'),
+  (3, 'login', DATE '2026-01-03', 'c');
+CREATE TABLE public.labels (kind VARCHAR, label VARCHAR);
+INSERT INTO public.labels VALUES ('login', 'signed in'), ('logout', 'signed out');
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+ANALYZE TABLE public.events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      42852 | lance-version:000000000004
+(1 row)
+```
+
+- `CREATE DATABASE`、`DROP TABLE` 与 `PURGE TABLE` 返回 `ok` 结果集；`CREATE TABLE`、`CREATE INDEX`、`ANALYZE TABLE` 各自返回自己的结果表，`INSERT` 先返回 `Count` 计数表再返回命令标签。
+- 索引创建输出的 `Target` 列是部署里的数据集路径，`size_bytes` 来自索引段文件；`disk_bytes` 与 `snapshot_id` 属于当前实例与当前版本，升级或重建后会变。
+- 实际的库可以只建 `events` 一张表；`labels` 只用于本页的连接示例。
+
+## 读计划
+
+`EXPLAIN` 返回两列：`explain_key` 与 `explain_value`。普通 `EXPLAIN` 的 `explain_key` 是 `physical_plan`，只看形状与估算，不执行语句。下面的等值过滤只依赖扫描列 `kind`，谓词直接出现在扫描节点上：
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE kind = 'login';
+```
+
+```text
+  explain_key  |                             explain_value
+---------------+-----------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(kind = 'login'), rows=1+
+               |
+(1 row)
+```
+
+- 计划只有一行节点：`LanceTableScan_1` 是扫描节点，`path` 是表目录里的数据集名，`Filters=` 是下推到扫描的过滤条件，`rows=1` 是估算行数。
+- 计划文本里的节点名与字段名属于内部命名，跨版本可能变化；判断下推看谓词出现在哪个节点，不要按名字做字符串断言。
+- 结尾的 `+` 是 psql 对多行单元格的续行标记；`explain_value` 的值本身以换行结尾，所以下面还有一行空的续行。
+
+`EXPLAIN ANALYZE` 会真实执行语句，`explain_key` 变成 `analyzed_plan`，节点上补充实际行数、读取字节与耗时：
+
+```sql
+EXPLAIN ANALYZE SELECT id FROM public.events WHERE kind = 'login';
+```
+
+```text
+  explain_key  |                                                                                          explain_value
+---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TableScan_1, path=events.lance, Filters=(kind = 'login'), scan_wall=0.95ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, ..., rows=1, actual_rows=2, act_bytes=16 bytes, time=931.76us+
+               |
+(1 row)
+```
+
+- `rows_scanned=2` 是扫描读到并应用过滤后的行数（三行里两行 `login`），`actual_rows=2` 是该节点实际输出行数；`rows=1` 是估算，可能与实际不同。
+- `scan_wall`、`time` 是本次执行的耗时，随机器、负载与执行次数变化；`bytes_decoded`、`act_bytes` 随读取的数据变化。这些字段适合同一实例上对比两次执行，不能当固定基线。
+- `EXPLAIN ANALYZE` 会执行语句，写入类语句先确认可重复执行；只想看形状时用普通 `EXPLAIN`。
+- 计划里的时间字段是跨线程累加值，不是墙钟；单节点耗时用父子节点相减，看真实耗时用扫描节点的 `scan_wall`，或与同一实例上的两次执行对比。
+
+| 字段 | 含义 |
+| --- | --- |
+| 普通 EXPLAIN | 输出算子树：首行是根节点，子节点缩进；不执行语句 |
+| `EXPLAIN ANALYZE` | 执行语句，并把 `explain_key` 换成 `analyzed_plan` |
+| `physical_plan` | 普通 EXPLAIN 的计划文本 |
+| `analyzed_plan` | 带运行统计的计划文本 |
+| `rows` | 估算行数，来自统计摘要 |
+| `actual_rows`、`act_bytes`、`time` | 实际行数、实际输出字节与该算子自身耗时 |
+| `rows_scanned`、`bytes_decoded` | 扫描算子读取并过滤后的行数与解码字节数 |
+| `scan_wall`、`scan_parallelism` | 扫描的墙钟耗时与并行度 |
+
+## 下推判定
+
+下推后的谓词出现在扫描节点的 `Filters=` 里；不能下推的谓词留在扫描节点之上的节点里。下面的计划都来自同一个演示表，先看一个等值条件与一个范围条件一起下推：
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE kind = 'login' AND event_date >= DATE '2026-01-02';
+```
+
+```text
+  explain_key  |                                                explain_value
+---------------+-------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters="(kind = 'login'), (event_date >= '2026-01-02'::DATE)", rows=1+
+               |
+(1 row)
+```
+
+两个只依赖扫描列的条件都在扫描节点上，逗号分隔；`DATE` 字面量在计划里显示为带类型标注的常量。前缀匹配 `LIKE 'lo%'` 被改写成等价的区间条件后下推：
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE kind LIKE 'lo%';
+```
+
+```text
+  explain_key  |                                      explain_value
+---------------+-----------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=((kind >= 'lo') AND (kind < 'lp')), rows=1+
+               |
+(1 row)
+```
+
+对列包函数时，能不能下推取决于谓词能否在读取时按行求值；本例的 `lower(kind)` 仍出现在扫描节点的 `Filters` 里：
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE lower(kind) = 'login';
+```
+
+```text
+  explain_key  |                                explain_value
+---------------+------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events.lance, Filters=(lower(kind) = 'login'), rows=1+
+               |
+(1 row)
+```
+
+不确定函数每行结果不同，不能下推：谓词在扫描节点之上的 `Filter_2` 节点里，扫描节点没有 `Filters=`：
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE random() < 0.5;
+```
+
+```text
+  explain_key  |                  explain_value
+---------------+-------------------------------------------------
+ physical_plan | Filter_2, rows=1                               +
+               | └── LanceTableScan_1, path=events.lance, rows=3+
+               |
+(1 row)
+```
+
+子查询的结果在执行时才确定：查询被改写成与子查询结果的哈希连接，扫描节点上不再有该谓词，过滤在连接里完成：
+
+```sql
+EXPLAIN SELECT id FROM public.events WHERE id = (SELECT max(id) FROM public.events);
+```
+
+```text
+  explain_key  |                       explain_value
+---------------+------------------------------------------------------------
+ physical_plan | Projection_4, rows=3                                      +
+               | └── HashJoin_3, INNER JOIN, id = SUBQUERY, rows=3         +
+               |     ├── LanceExec_1(build), path=events.lance, rows=1     +
+               |     └── LanceTableScan_2(probe), path=events.lance, rows=3+
+               |
+(1 row)
+```
+
+| 条件 | 能下推吗 | 说明 |
+| --- | --- | --- |
+| 只依赖扫描列的比较 | 能 | 等值、范围、`IN` 与 `BETWEEN` 通常都进扫描节点；`BETWEEN` 与 `IN` 会展开成范围比较 |
+| 列与常量的算术 | 能 | 常量侧可折叠时按行求值后进扫描节点 |
+| 对列包函数 | 视情况 | 本例 `lower(kind)` 仍进扫描节点；以计划里谓词出现的位置为准，不按函数名一概而论 |
+| 两侧都做类型转换 | 视情况 | 转换不等价时无法下推；以计划里是否出现在扫描节点为准 |
+| 不确定函数 | 不能 | 每行结果不同，留在上层 `Filter` 节点 |
+| 子查询结果 | 视情况 | 能改写成连接或半连接时在连接里求值，谓词不在扫描节点 |
+| 模式匹配 | 视情况 | 前缀匹配改写成区间条件后下推；复杂正则不支持时不下推 |
+| 运行期参数 | 视情况 | 绑定实际值后仍可能出现在扫描过滤里；以实际计划为准 |
+
+判断下推是否生效只看一件事：谓词出现在扫描节点还是更上层的节点。清单只给判断方向，实际以计划里谓词出现的位置为准。
+
+| 场景 | 索引作用 | 下推作用 |
+| --- | --- | --- |
+| 等值过滤 | 直接定位候选 | 在扫描时再过滤剩余条件 |
+| 范围过滤 | 裁剪候选区间 | 扫描内应用范围条件 |
+| 组合条件 | 覆盖最选择性的一列 | 其余条件下推到扫描 |
+| 检索加过滤 | 向量或倒排索引给候选 | 过滤条件按 prefilter 或外层执行 |
+| 无索引 | 无 | 仍可下推，减少向上传递的行 |
+
+结论：索引减少“读多少候选”，下推减少“向上传多少行”。两者都生效时收益最大；只有下推没有索引时读取量仍受扫描范围限制。下推减少进入上层的数据量，也减少并行交换的数据量；下推失效时并行度可能仍然很高，但每个并行单元读的数据更多，总代价上升，不能靠调大并行度弥补。
+
+判断该加索引还是改谓词：看扫描行数（远大于返回行数说明过滤没生效）；看谓词位置（不在扫描节点，先改谓词）；谓词已在扫描节点但读取量仍大，考虑索引裁剪候选；索引已存在但扫描行数没降，检查索引列与谓词是否匹配；每次只改一处，复测扫描行数、字节与耗时。
+
+## 连接与排序的计划
+
+连接在计划里体现为连接节点与左右两个子树，`build` 与 `probe` 标出两侧的输入。下面的连接把 `events` 与 `labels` 按 `kind` 配对，`events` 上的范围谓词仍然下推到扫描节点：
+
+```sql
+EXPLAIN SELECT e.id, l.label FROM public.events e JOIN public.labels l ON e.kind = l.kind WHERE e.id > 0;
+```
+
+```text
+  explain_key  |                                explain_value
+---------------+------------------------------------------------------------------------------
+ physical_plan | Projection_4, rows=2                                                        +
+               | └── HashJoin_3, INNER JOIN, kind = kind, rows=2                             +
+               |     ├── LanceTableScan_1(build), path=events.lance, Filters=(id > 0), rows=1+
+               |     └── LanceTableScan_2(probe), path=labels.lance, rows=2                  +
+               |
+(1 row)
+```
+
+- 顶层是投影节点，下面依次是哈希连接与两侧的扫描节点；`└──` 与 `├──` 的缩进表示层级。
+- 只依赖扫描列的条件（`id > 0`）留在各自的扫描节点里；连接条件写在连接节点上，不在扫描节点里。
+
+带 `ORDER BY ... LIMIT` 的查询在计划里是 Top-N 节点，只保留前几行，并把动态过滤条件下推给扫描节点提前停止读取：
+
+```sql
+EXPLAIN SELECT id FROM public.events ORDER BY id LIMIT 2;
+```
+
+```text
+  explain_key  |                                     explain_value
+---------------+----------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By=id ASC, rows=2                                                +
+               | └── LanceTableScan_1, path=events.lance, Filters=optional: Dynamic Filter (id), rows=3+
+               |
+(1 row)
+```
+
+`Filters=optional: Dynamic Filter (id)` 是 Top-N 给扫描节点的可选动态过滤，只用于提前停止读；它不是查询谓词的下推。
+
+## 分区表的计划
+
+分区表扫描节点在普通字段之外多出四个分区字段：`Partition Column` 是分区键列，`Partition Pruning` 是裁剪模式，`Partition Selected` 与 `Partition Pruned` 分别是进入候选与被裁掉的候选分区叶数。按整数列声明分区键、添加两个分区叶并刷新统计后，过滤条件照常下推到扫描节点：
+
+```sql
+DROP TABLE IF EXISTS public.events_part;
+PURGE TABLE IF EXISTS public.events_part;
+CREATE TABLE public.events_part (event_id BIGINT, payload VARCHAR) PARTITIONED BY (event_id);
+ALTER TABLE public.events_part ADD PARTITION p_0_100 VALUES FROM (0) TO (100);
+ALTER TABLE public.events_part ADD PARTITION p_100_200 VALUES FROM (100) TO (200);
+ANALYZE TABLE public.events_part;
+EXPLAIN SELECT event_id FROM public.events_part WHERE event_id = 150;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+  catalog  | schema |    table    | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+-------------+-----------+----------------+------------+----------------------------
+ analytics | public | events_part |         0 |              0 |       1269 | lance-version:000000000001
+(1 row)
+
+  explain_key  |                                                                           explain_value
+---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=p_0_100, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=2, Partition Pruned=0, Filters=(event_id = 150), rows=0+
+               |
+(1 row)
+```
+
+- `Partition Selected=2` 表示两个分区叶都进入候选；当前版本 `Partition Pruning` 仍是 `full-scan`，过滤条件不会裁掉候选叶，`Partition Pruned=0`。
+- 分区键只支持单个整数列；`rows` 估算来自表级统计摘要，分区叶为空时是 0。
+- 要判断实际读了多少，看 `EXPLAIN ANALYZE` 的 `Partition Selected` 与 `rows_scanned`，不要只看估算。
+
+```sql
+EXPLAIN ANALYZE SELECT payload FROM public.events_part WHERE event_id = 150;
+```
+
+```text
+  explain_key  |                                                                                                    explain_value
+---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TableScan_1, path=p_0_100, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=2, Partition Pruned=0, Filters=(event_id = 150), ..., rows=0, actual_rows=0, act_bytes=0 bytes, time=271.38us+
+               |
+(1 row)
+```
+
+- `EXPLAIN ANALYZE` 的节点同样带四个分区字段；`...,` 表示中间省略了字段，`rows_scanned=0` 与空分区叶一致。
+- 分区键只接受整数列且只能写一个，`ALTER TABLE ... ADD PARTITION` 的参数与错误分支见[分区表与分区叶完整指南](/sql-language/guides/partitioned-tables/)与[分区表](/tutorial/partitioned-tables/)。
+
+## 索引状态
+
+计划文本里没有单独的索引节点；索引是否覆盖查询要结合 catalog 与前后对比扫描行数判断。`SHOW INDEXES` 给出索引名、类型、列、行数、大小与选项：
+
+```sql
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+ events_idx | BTREE      | id      |            3 |       1335 | {}
+(1 row)
+```
+
+更细的覆盖信息查 `pg_catalog.hyleon_index`：`covered_fragments` 与 `uncovered_fragments` 记录索引覆盖了哪些 fragment：
+
+```sql
+SELECT index_name, covered_fragments, uncovered_fragments FROM pg_catalog.hyleon_index WHERE table_name = 'events';
+```
+
+```text
+ index_name | covered_fragments | uncovered_fragments
+------------+-------------------+---------------------
+ events_idx | {0}               | {}
+(1 row)
+```
+
+- 索引是 catalog 下的派生对象：`SHOW INDEXES` 的 `rows_indexed` 与 `size_bytes` 来自索引的当前记录，随数据与重建变化。
+- 计划文本里没有单独的索引节点：索引是否被用上要对比扫描行数与耗时，并结合扫描节点的访问信息判断；本页的三行小表体量太小，计划仍是扫描节点。
+- 加索引后先 `ANALYZE TABLE` 刷新统计，再用 `EXPLAIN` 对比扫描行数；只改索引或只改谓词中的一项，逐项复测。
+
+## 检索函数的计划
+
+向量、全文与混合检索在计划里各有一个检索节点，节点名、`path` 与估算行数出现在普通 `EXPLAIN` 里；检索参数、后端与内部检索计划只在 `EXPLAIN (FORMAT JSON)` 的 `extra_info` 里。先在一张三行演示表上建倒排索引与向量索引，再分别看三种检索的计划：
+
+```sql
+DROP TABLE IF EXISTS public.documents;
+PURGE TABLE IF EXISTS public.documents;
+CREATE TABLE public.documents (id BIGINT, body VARCHAR, embedding FLOAT[4]);
+INSERT INTO public.documents VALUES
+  (1, 'puppy dog', [1, 0, 0, 0]),
+  (2, 'dog cat',   [0, 1, 0, 0]),
+  (3, 'puppy cat', [0.9, 0.1, 0, 0]);
+CREATE INDEX documents_body_idx ON public.documents USING INVERTED (body) WITH (stem = true);
+CREATE INDEX documents_embedding_idx ON public.documents USING IVF_FLAT (embedding) WITH (num_partitions = 1);
+ANALYZE TABLE public.documents;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                    Target                    |                                                                                                                    MetricsJSON
+--------+----------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/documents.lance | {"mode":"create","index_name":"documents_body_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3372,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  Mode  |                    Target                    |                                                                                                                      MetricsJSON
+--------+----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/documents.lance | {"mode":"create","index_name":"documents_embedding_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+  catalog  | schema |   table   | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+-----------+-----------+----------------+------------+----------------------------
+ analytics | public | documents |         3 |              1 |      47313 | lance-version:000000000005
+(1 row)
+```
+
+- `CREATE INDEX` 返回 `Mode`、`Target` 与 `MetricsJSON` 三列结果表；`Target` 是数据集路径，`size_bytes` 与版本号随数据与构建变化。
+- 文本列的倒排索引用 `INVERTED`，向量索引用 `IVF_FLAT`；索引参数与维护见 [CREATE INDEX](/sql-language/ddl/create-index/)。
+
+三行演示表上分别看向量、全文与混合检索：节点分别是 `LanceVectorSearch_1`、`LanceFts_1` 与 `LanceHybridSearch_1`，都挂在 `ORDER BY` 的排序节点下：
+
+```sql
+EXPLAIN SELECT id FROM lance_vector_search('public.documents', 'embedding', [1, 0, 0, 0], k => 2) ORDER BY id;
+```
+
+```text
+  explain_key  |                     explain_value
+---------------+-------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1                   +
+               | └── LanceVectorSearch_1, path=documents.lance, rows=1+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN SELECT id FROM lance_fts('public.documents', 'body', 'puppy', k => 10) ORDER BY id;
+```
+
+```text
+  explain_key  |                explain_value
+---------------+----------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1          +
+               | └── LanceFts_1, path=documents.lance, rows=1+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN SELECT id FROM lance_hybrid_search('public.documents', 'embedding', [1, 0, 0, 0], 'body', 'puppy', k => 2) ORDER BY id;
+```
+
+```text
+  explain_key  |                     explain_value
+---------------+-------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1                   +
+               | └── LanceHybridSearch_1, path=documents.lance, rows=1+
+               |
+(1 row)
+```
+
+- 普通计划只给检索节点的形状与估算行数；节点名、`path` 与 `rows` 之外的检索参数不在普通计划里展开。
+- 表的行数很少时估算行数是 1；检索是否走了索引、命中多少行，要看下面的 JSON 明细与 `EXPLAIN ANALYZE`。
+
+`EXPLAIN (FORMAT JSON)` 的检索节点 `extra_info` 列出检索参数与后端：检索后端、向量列、`K`、`Nprobes`、`Refine Factor`、查询维度、预过滤开关、是否用索引与绑定后的内部计划。下面是向量检索的 JSON 明细：
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT id FROM lance_vector_search('public.documents', 'embedding', [1, 0, 0, 0], k => 2);
+```
+
+```text
+  explain_key  |                                                                 explain_value
+---------------+-----------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | [                                                                                                                                            +
+               |     {                                                                                                                                        +
+               |         "name": "LANCE_VECTOR_SEARCH",                                                                                                       +
+               |         "children": [],                                                                                                                      +
+               |         "extra_info": {                                                                                                                      +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/documents.lance",                                                                    +
+               |             "Lance Search Backend": "dataset_scan",                                                                                          +
+               |             "Lance Vector Column": "embedding",                                                                                              +
+               |             "Lance K": "2",                                                                                                                  +
+               |             "Lance Nprobes": "0",                                                                                                            +
+               |             "Lance Refine Factor": "0",                                                                                                      +
+               |             "Lance Query Dim": "4",                                                                                                          +
+               |             "Lance Prefilter": "false",                                                                                                      +
+               |             "Lance Use Index": "true",                                                                                                       +
+               |             "Lance Explain Verbose": "false",                                                                                                +
+               |             "Lance Dataset Cache Hit": "false",                                                                                              +
+               |             "Lance Pushed Filter Parts": "0",                                                                                                +
+               |             "Lance Filter IR Bytes (Bind)": "0",                                                                                             +
+               |             "Lance Plan (Bind)": [                                                                                                           +
+               |                 "ProjectionExec: expr=[id@2 as id, body@3 as body, embedding@4 as embedding, _distance@0 as _distance]",                     +
+               |                 "  LanceRead: uri=tmp/hyleon-example/analytics/documents.lance/data, projection=[id, body, embedding], source=stream(_rowid)",+
+               |                 "    SortExec: TopK(fetch=2), expr=[_distance@0 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]",    +
+               |                 "      ANNSubIndex: name=documents_embedding_idx, k=2, deltas=1, metric=L2",                                                 +
+               |                 "        ANNIvfPartition: uuid=6d16fb6e-2d1a-4d97-b7ed-490c97d1cc1b, minimum_nprobes=1, maximum_nprobes=None, deltas=1"      +
+               |             ],                                                                                                                               +
+               |             "Projections": "id",                                                                                                             +
+               |             "Estimated Cardinality": "1"                                                                                                     +
+               |         }                                                                                                                                    +
+               |     }                                                                                                                                        +
+               | ]
+(1 row)
+```
+
+- `Use Index` 为 `true` 只说明允许使用索引；是否真的走了索引看 `Plan (Bind)`：带 `ANNSubIndex` 与 `ANNIvfPartition` 两行说明用了向量索引，只有 `KNNVectorDistance` 一行则逐行计算距离。`Plan (Bind)` 是检索算子的内部计划文本，其中 `ANNIvfPartition` 一行的 `uuid` 每次生成都不同，不要复制固定值做断言。
+- `Search Backend`、`K`、`Nprobes` 与 `Refine Factor` 反映本次检索使用的后端与参数；`Projections` 与 `Estimated Cardinality` 与扫描节点同义。
+- 混合检索的 `extra_info` 还有融合权重 `Alpha`、`Oversample Factor` 与文本查询 `Text Query`；全文检索有倒排索引名 `FTS Index` 与 `Query`。字段名随版本调整，读时抽关键字段即可。
+- 检索参数取舍与召回评估见[检索调优](/tutorial/retrieval-tuning/)与[检索是怎么工作的](/sql-language/how-retrieval-works/)；检索函数的语法见[向量检索](/sql-language/vector-search/)、[全文检索](/sql-language/full-text-search/)与[混合检索](/sql-language/hybrid-search/)。
+
+## 写入语句的计划
+
+`EXPLAIN` 也接受写入语句：INSERT、UPDATE、DELETE 与表级 DDL 都有对应节点，只看计划不执行语句。`ANALYZE` 会真实执行并写入，所以写入语句只用普通 `EXPLAIN`：
+
+```sql
+EXPLAIN INSERT INTO public.events VALUES (4, 'login', DATE '2026-01-04', 'd');
+```
+
+```text
+  explain_key  |        explain_value
+---------------+------------------------------
+ physical_plan | Lanceinsert_2               +
+               | └── ColumnDataScan_1, rows=1+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN UPDATE public.events SET kind = 'login' WHERE id = 2;
+```
+
+```text
+  explain_key  |     explain_value
+---------------+------------------------
+ physical_plan | Lanceupdateoverwrite_1+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN DELETE FROM public.events WHERE id = 3;
+```
+
+```text
+  explain_key  | explain_value
+---------------+---------------
+ physical_plan | Lancedelete_1+
+               |
+(1 row)
+```
+
+- `INSERT` 的计划把来源行放在 `ColumnDataScan_1` 下；`UPDATE` 与 `DELETE` 各显示一个节点。三行演示表体量太小，计划不展开过滤或冲突处理细节。
+- `EXPLAIN` 不执行语句，所以 `EXPLAIN CREATE TABLE` 之后对象并不存在；`ALTER` 与 `DROP` 的目标对象必须真实存在，否则返回 `42P01`。
+
+建表、改名与删表各显示一个节点；先建一张临时表再对它执行 `EXPLAIN ALTER TABLE` 与 `EXPLAIN DROP TABLE`，最后清理：
+
+```sql
+DROP TABLE IF EXISTS public.scratch_tbl;
+PURGE TABLE IF EXISTS public.scratch_tbl;
+CREATE TABLE public.scratch_tbl (id BIGINT);
+EXPLAIN ALTER TABLE public.scratch_tbl RENAME TO scratch_renamed;
+EXPLAIN DROP TABLE public.scratch_tbl;
+DROP TABLE IF EXISTS public.scratch_tbl;
+PURGE TABLE IF EXISTS public.scratch_tbl;
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+  explain_key  | explain_value
+---------------+---------------
+ physical_plan | Alter_1      +
+               |
+(1 row)
+
+  explain_key  | explain_value
+---------------+---------------
+ physical_plan | Drop_1       +
+               |
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `EXPLAIN CREATE TABLE` 只给出 `CreateTable_1` 节点，不创建对象；建好表之后再 `EXPLAIN ALTER TABLE` 与 `EXPLAIN DROP TABLE` 才能看到 `Alter_1` 与 `Drop_1`。
+- 维护语句不在 `EXPLAIN` 支持的语句内：`EXPLAIN OPTIMIZE TABLE` 与 `EXPLAIN VACUUM TABLE` 在解析阶段返回 `42601`；`EXPLAIN CREATE INDEX` 返回 `42804`。
+- `EXPLAIN ANALYZE` 会真实执行语句并把 `explain_key` 换成 `analyzed_plan`；对写入语句执行它会真正写入。`EXPLAIN ANALYZE TABLE public.events` 返回的是对 `events` 的扫描计划，不是 `ANALYZE TABLE` 语句的计划。
+
+## EXPLAIN 的错误分支
+
+`EXPLAIN` 的解析与绑定错误和普通查询一致，返回 SQLSTATE：
+
+```sql
+-- ERROR: 42P01
+EXPLAIN SELECT id FROM public.no_such_table;
+-- ERROR: 42703
+EXPLAIN SELECT no_such_column FROM public.events;
+```
+
+```text
+ERROR:  42P01
+ERROR:  42703
+```
+
+- `42P01` 是表不存在，`42703` 是被引用的列不存在。
+- 错误的 SQL 块里用 `-- ERROR: <SQLSTATE>` 标注预期失败，错误行只保留 SQLSTATE；完整 SQLSTATE 分类见[错误码](/appendixes/errors/)。
+
+`EXPLAIN` 对不支持的语句返回 `42601`，目标对象不存在时返回 `42P01`：
+
+```sql
+-- ERROR: 42601
+EXPLAIN OPTIMIZE TABLE public.events;
+-- ERROR: 42601
+EXPLAIN VACUUM TABLE public.events;
+-- ERROR: 42P01
+EXPLAIN DROP TABLE public.no_such_table;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42P01
+```
+
+- `OPTIMIZE TABLE` 与 `VACUUM TABLE` 不在 `EXPLAIN` 支持的语句内，解析阶段就返回 `42601`。
+- `DROP TABLE` 的目标表不存在时绑定失败返回 `42P01`；`EXPLAIN` 只做绑定，不改变对象。
+
+## 观察点
+
+| 问题 | 回答 |
+| --- | --- |
+| 谓词在扫描节点就一定是下推了吗 | 是，扫描节点上的谓词在读取时应用 |
+| 下推没生效还能靠索引吗 | 索引决定候选，过滤仍要执行；两者配合才有收益 |
+| 为什么改写后计划没变 | 数据类型或函数仍不可下推；逐步简化条件验证 |
+| 下推会让结果变化吗 | 不会，只改变执行位置，不改变语义 |
+| 参数化查询为什么慢 | 运行期值可能阻止下推或导致计划不适配 |
+| 下推与 LIMIT 的关系 | 限制可提前停止扫描，减少读取量 |
+
+| 现象 | 原因 | 处理/改写 |
+| --- | --- | --- |
+| 计划里没有索引 | 谓词没有匹配索引列，或索引未注册到 catalog | 核对谓词与 `pg_indexes` |
+| 扫描行数远大于返回行数 | 谓词没有下推 | 改写谓词让过滤只依赖扫描列 |
+| 并行度始终为 1 | 数据量小或语句形状限制 | 用更大的数据验证，不要强依赖并行 |
+| 估算行数与实际差很多 | 统计摘要过期 | 重跑 `ANALYZE TABLE` |
+| 大小写不敏感比较 | 对列调用小写函数 | 写入时统一大小写，查询直接比较列 |
+| 字符串转数字过滤 | 两侧转换 | 常量侧转换，或把列改成数值类型 |
+| 时间截断后过滤 | 对列做时间函数 | 用范围条件表达同一语义 |
+| JSON 字段过滤 | 取值在运行时 | 把高频字段抽成列 |
+| 参数化查询 | 运行期值 | 预处理后执行，或允许计划按参数重算 |
+| 复杂正则 | 扫描不支持该匹配 | 先用支持的前缀缩小范围，再在应用层过滤 |
+
+| 阶段 | 做什么 | 计划里看什么 |
+| --- | --- | --- |
+| 打开数据版本 | 按数据库位置取当前版本，提交前的版本不可见 | 读节点与数据集位置 |
+| 行组扫描 | 按行组并行读取，只取查询用到的列 | 扫描节点、行组与列 |
+| 应用扫描过滤 | 在读取时应用已下推的谓词并跳过删除行 | 扫描节点的 `Filters` |
+| 投影 | 只输出上层需要的列 | 投影节点与输出列 |
+| 表达式与函数 | 计算投影、过滤与标量表达式 | 表达式所在节点 |
+| 连接 | 按两侧行数与内存选物理实现 | 连接节点及左右子树 |
+| 聚合与窗口 | 需要分组或有序时物化或缓冲 | 聚合/窗口节点与估算行 |
+| 排序与限制 | 排序物化中间结果；限制可让扫描提前停止 | Top-N 节点与 `LIMIT` |
+| 返回 | 流式把结果块交给接入层 | 根节点与命令标签 |
+
+## 计划说明
+
+- 能说明：谓词在扫描节点还是上层、扫描行数、解码字节、下推谓词、扫描墙钟耗时与并行度。
+- 不能说明：跨版本的算子名与顺序是否相同、结果语义是否正确、其他数据量下是否仍选同一计划。
+- 比较耗时前先对齐数据版本、数据量与参数；结果不同先修语义。
+- 计划只描述单条语句；批量脚本要逐条检查关心的查询，不要只看其中一条。比较两次计划的差异时先看谓词位置与扫描行，再看耗时。
+- 估计行数与实际行数差距大时，先更新统计摘要再看计划，不要先猜索引；扫描行数接近返回行数只说明过滤有效，读取字节仍可能很高（宽列或大行组），两者要一起看。
+- 删除标记在读取时应用，已删除的行不会进入上层统计；扫描行数与返回行数都可能体现这一点。
+- 投影下推减少读取列数；过滤下推减少解码字节与向上传递的行，两者效果要分别验证。
+- 有索引时先由索引给出候选，再在读取时应用剩余过滤；没有索引时读取量受扫描范围限制，下推仍能减少上行行数。
+- 并行度由数据规模与线程配置决定；下推失效时提高并行度只会放大读取量，不会改善总代价。
+- 观察读取成本优先看扫描节点的实际行数、解码字节与墙钟耗时，再结合上层节点的估算行数判断计划是否合理；扫描节点的列裁剪与行组决定读取字节的基数，上层过滤只减少上行行数。
+- 连接有哈希、嵌套循环等物理实现，选择取决于两侧行数与可用内存，结果与实现无关；向量检索没有索引时逐行计算距离，有索引时先由索引给候选，再应用剩余过滤条件。
+- 计划比较要固定数据版本、数据量与参数，一次只改谓词或索引中的一项。
+
+## 相关
+
+- 调优流程与改写对照：[查询调优](/sql-language/query-tuning/)
+- 与索引配合的取舍：[检索是怎么工作的](/sql-language/how-retrieval-works/)
+- [数据存储](/internals/data-plane/)
+- [架构总览](/internals/architecture/)
+- [SQL 语句处理](/internals/grammar/)
+- [向量检索](/sql-language/vector-search/)、[全文检索](/sql-language/full-text-search/)、[混合检索](/sql-language/hybrid-search/)
+- [分区表与分区叶完整指南](/sql-language/guides/partitioned-tables/)
+- 容量与部署检查见[架构总览](/internals/architecture/)；运行期现象到动作见[排障手册](/administration/troubleshooting-runbook/)。

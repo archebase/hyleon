@@ -1,0 +1,368 @@
+---
+title: 事务与回滚
+description: 快速开始：用 BEGIN、COMMIT 与 ROLLBACK 控制写入生效时机，并处理失败事务。
+sidebar:
+  order: 12
+---
+
+## 本章范围
+
+完成[建表、写入与查询](/tutorial/tables-and-queries/)与[常见错误排查](/tutorial/errors/)后，用本页练习事务边界：什么时候写入生效、回滚会撤销什么、失败事务如何恢复。完整语义、并发与写入可见性见[事务与写入语义](/sql-language/guides/transactions/)，错误码全表见[错误码](/appendixes/errors/)。本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+## 1. 准备示例表
+
+在本页使用独立的 `public.tx_demo`，避免影响前面的 `telemetry`：
+
+```sql
+CREATE OR REPLACE TABLE public.tx_demo (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_demo VALUES (1, 'committed');
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+## 2. 事务内回滚
+
+先开启显式事务，写入一行，再在事务内查询，最后执行 `ROLLBACK`：
+
+```sql
+BEGIN;
+INSERT INTO public.tx_demo VALUES (2, 'rolled-back');
+SELECT id, label FROM public.tx_demo ORDER BY id;
+ROLLBACK;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id |   label
+----+-----------
+  1 | committed
+(1 row)
+
+ROLLBACK
+ id |   label
+----+-----------
+  1 | committed
+(1 row)
+```
+
+回滚后再次查询仍只有第 1 行，说明第 2 行没有生效；在事务内继续执行查询时，未提交的写入不会替换已提交结果，以实际返回为准。
+
+## 3. 提交写入
+
+把同样的写入放进显式事务，并用 `COMMIT` 结束：
+
+```sql
+BEGIN;
+INSERT INTO public.tx_demo VALUES (3, 'committed-2');
+COMMIT;
+SELECT id, label FROM public.tx_demo ORDER BY id;
+```
+
+```text
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+COMMIT
+ id |    label
+----+-------------
+  1 | committed
+  3 | committed-2
+(2 rows)
+```
+
+提交后第 3 行可见；同一个事务里写过的表一起提交，多表事务提交后作为一个整体可见。
+
+## 4. 失败事务恢复
+
+事务内第一条语句失败后，后续语句会返回 `25P02`，直到回滚。用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42P01
+SELECT * FROM public.missing_table;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42P01
+ERROR:  25P02
+ROLLBACK
+```
+
+1. 捕获失败后先识别事务状态（就绪消息为 `E`，表示失败状态），并结合 SQLSTATE 判断原因。
+2. 失败后不要继续发送业务语句；驱动的常见做法是立即回滚并把事务标记为失败。
+3. 回滚后重新执行原查询，确认数据回到事务前状态，再决定是否重试整个事务。
+4. 只有幂等写入才自动重试；不幂等的写入先确认是否已部分生效。
+
+## 5. 自动提交规则
+
+默认每条语句自动提交；显式事务用来跨语句控制生效时机：
+
+| 语句 | 说明 |
+| --- | --- |
+| `BEGIN`、`START TRANSACTION` | 开启显式事务 |
+| `COMMIT`、`END` | 提交事务 |
+| `ROLLBACK`、`ABORT` | 回滚事务 |
+| `BEGIN READ ONLY` | 以只读事务打开 |
+| `BEGIN READ WRITE` | 以读写事务打开 |
+| `COMMIT` 无事务 | 返回 `25P01` 警告并打印命令标签，不开启事务 |
+| `ROLLBACK` 无事务 | 返回 `25P01` 警告并打印命令标签，不开启事务 |
+
+## 6. 冗余事务控制与多余词
+
+事务控制语句的结尾可以带 `WORK` 或 `TRANSACTION`，也可以省略；事务外执行 `COMMIT`、`END`、`ROLLBACK` 或 `ABORT` 时只给 `25P01` 警告并打印命令标签，不开启事务。这四种带结尾写法的裸形式同样只给警告：
+
+```sql
+\set VERBOSITY sqlstate
+COMMIT WORK;
+END TRANSACTION;
+ROLLBACK WORK;
+ABORT TRANSACTION;
+```
+
+```text
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+COMMIT
+WARNING:  25P01
+ROLLBACK
+WARNING:  25P01
+ROLLBACK
+```
+
+在 `COMMIT`、`END`、`ROLLBACK`、`ABORT`、`BEGIN` 或 `START TRANSACTION` 后面加其他词就不是冗余控制，而是语法错误：事务外执行返回 `42601`，没有警告，也不改变事务状态：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+COMMIT garbage;
+-- ERROR: 42601
+END WORK garbage;
+-- ERROR: 42601
+ROLLBACK garbage;
+-- ERROR: 42601
+ABORT TRANSACTION garbage;
+-- ERROR: 42601
+START TRANSACTION garbage;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+事务里写带多余词的 `BEGIN` 同样返回 `42601`，但这次语法错误会让事务进入失败状态：下一条语句报 `25P02`，执行 `ROLLBACK` 后才能继续用这个会话。相比之下，裸 `BEGIN` 在事务里只是 `25001` 警告，事务保持可用：
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 42601
+BEGIN garbage;
+-- ERROR: 25P02
+SELECT 1;
+ROLLBACK;
+```
+
+```text
+BEGIN
+ERROR:  42601
+ERROR:  25P02
+ROLLBACK
+```
+
+- 只有裸结尾（可带 `WORK` / `TRANSACTION`）才是冗余控制并给 `25P01` / `25001` 警告；其他写法一律按语法错误 `42601` 处理。
+- 事务外的语法错误不改事务状态；事务里的语法错误会让事务进入失败状态（后续 `25P02`），要 `ROLLBACK` 才能恢复。
+- 扩展查询（如 psql 的 `\bind`）下事务控制的处理相同：裸 `COMMIT` 等回警告与命令标签，带多余词的写法回 `42601`。
+
+## 7. 事务内语句限制
+
+| 操作 | 事务内行为 |
+| --- | --- |
+| `INSERT`、`UPDATE`、`DELETE`、`MERGE` | 可执行，随提交或回滚，同一事务可跨多张表 |
+| 表、schema、索引、列与注释 DDL（`CREATE`/`ALTER`/`DROP TABLE`、`CREATE`/`DROP SCHEMA`、`CREATE`/`DROP INDEX`、`COMMENT ON`） | 随事务提交或回滚 |
+| catalog 级 DDL（`CREATE DATABASE`、`DROP DATABASE`）、生命周期 DDL（`RESTORE`、`PURGE`）与维护语句（`OPTIMIZE`、`VACUUM`、`ANALYZE TABLE`） | 被拒绝，返回 `0A000`；放在自动提交下执行 |
+| `COPY ... FROM` | 与 `INSERT` 走同一写入路径，随事务回滚 |
+| `SAVEPOINT`、`ROLLBACK TO SAVEPOINT` | 语法错误 `42601`，不支持 |
+| `DELETE ... RETURNING` | 不支持，返回 `0A000`；改用 `MERGE ... RETURNING` 或先查后删 |
+
+catalog 级 DDL、生命周期 DDL 与维护语句必须在自动提交下执行；放进显式事务会被拒绝并返回 `0A000`，还会让事务进入失败状态。保存点当前不支持，用整事务回滚、幂等写入或应用层补偿替代。
+
+一个事务里可以放多条写语句，无论在同一张表还是多张表；它们一起提交、一起回滚。下面两条 `UPDATE` 在同一个事务里都生效：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.tx_two_updates (id BIGINT, label VARCHAR);
+INSERT INTO public.tx_two_updates VALUES (1, 'a'), (2, 'b'), (3, 'c');
+BEGIN;
+UPDATE public.tx_two_updates SET label = 'X' WHERE id = 1;
+UPDATE public.tx_two_updates SET label = 'Y' WHERE id = 2;
+COMMIT;
+SELECT id, label FROM public.tx_two_updates ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+COMMIT
+ id | label
+----+-------
+  1 | X
+  2 | Y
+  3 | c
+(3 rows)
+```
+
+两行都改了，`COMMIT` 成功。跨表回滚与完整组合见[事务与写入语义](/sql-language/guides/transactions/)。
+
+## 8. SQLSTATE 对照
+
+| SQLSTATE | 场景 | 处理 |
+| --- | --- | --- |
+| `25P02` | 失败事务中继续执行语句 | 先 `ROLLBACK`，再开新事务 |
+| `25P01` | 没有活动事务时提交或回滚 | 检查事务状态，不要依赖该语句开启事务 |
+| `0A000` | 事务内执行 catalog 级 DDL、生命周期 DDL 或维护 | 提交或回滚后在自动提交下执行 |
+| `42601` | 保存点等不支持的语法 | 去掉保存点，整事务回滚或应用补偿 |
+| `40001` | 并发修改同一对象导致版本冲突 | 回滚后整体重试事务 |
+| `25006` | 写入只读 catalog | 换可写实例或可写 catalog，不要重试 |
+| `23505` | 严格唯一模式下唯一冲突 | 按冲突策略处理，或不依赖唯一约束 |
+| `57014` | 长语句被客户端取消 | 检查事务状态，确认幂等后再继续 |
+| `42P01` | 查询的表或对象不存在 | 修正限定名或在事务外先建对象 |
+| `0A000`（DELETE RETURNING） | 不支持的返回形式 | 改用 `MERGE ... RETURNING` 或先查后删 |
+
+## 9. 写入可见性
+
+- 写入在各自数据集上提交；数据变化产生新版本，已提交结果在后续查询中可见。
+- 提交前其他会话看不到这些写入，写它的会话在同一事务里读到自己未提交的修改；回滚撤销本次事务内的写入。
+- 更新与删除通过行标识与删除标记定位，旧版本在清理前仍可读；需要释放空间时按维护窗口执行 `OPTIMIZE` 与 `VACUUM`。
+- 计划在提交后查询时，先确认会话在正确的 catalog 与 schema 下；用全限定名避免歧义。
+- 一个事务写多张表时作为一个整体提交或回滚；任一语句失败，所有表一起回滚。
+
+## 10. 并发冲突
+
+- DDL 更新对象记录时带版本条件写回；并发修改同一条记录会返回 `40001`，可整体重试。
+- 只读 catalog 写入返回 `25006`，属于权限问题，重试没有意义。
+- 普通写入主键重复按主键覆盖，只声明 UNIQUE 的表重复行追加；严格唯一模式下必须声明 `ON CONFLICT` 按冲突策略处理，缺少策略返回 `0A000`。
+- 缩短事务时间、按固定顺序访问对象，减少冲突窗口；重试前确认事务已回滚。
+
+## 11. 客户端实践
+
+- 驱动把 `BEGIN` 后的失败标记为事务失败，捕获 SQLSTATE 后立即执行 `ROLLBACK`。
+- 不要在失败事务里继续重试语句；先回滚，再按 SQLSTATE 决定是否整体重试。
+- 长事务占用资源；批量写入分批提交，单批失败只重试该批。
+- 需要中断长语句时在客户端取消，返回 `57014`；连接仍然可用，但先检查事务状态。
+- 连接池归还前回滚未提交事务并复位会话设置，避免下一位使用者继承状态。
+
+## 12. 检查清单
+
+- 显式事务成对出现：每个 `BEGIN` 都有 `COMMIT` 或 `ROLLBACK`。
+- catalog 级 DDL、生命周期 DDL 与维护语句放在自动提交下执行；表/schema/索引/列/注释 DDL 可以在事务里执行。
+- 失败事务先回滚，再执行新的业务语句。
+- 多表写入设计应用层补偿，记录每张表的提交结果。
+- 并发冲突按 `40001` 整体重试，只读写入按 `25006` 修正目标。
+- 写入后核对返回结果与重新查询结果一致。
+- 演示表用完清理，本地实例结束后停止并清理临时目录。
+- 在脚本注释里标明事务边界与提交点，避免维护语句混入。
+- 批量导入分批提交，每批记录行数与结果。
+- 回滚后核对行数，确认数据回到事务前状态。
+- 重试记录尝试次数与退避策略，避免无限重试。
+- 在预发环境演练失败事务与并发冲突分支。
+
+## 13. 记录模板
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 时间与版本 | 执行时间、服务端版本与手册页脚 |
+| 事务语句 | `BEGIN`、写入、`COMMIT` 或 `ROLLBACK` |
+| SQLSTATE | 失败码与失败位置 |
+| 处理动作 | 回滚、重试或补偿策略 |
+| 结果 | 事务前后行数与查询结果 |
+| 并发情况 | 是否与其他会话冲突 |
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 默认需要手动提交吗 | 不需要；默认每条语句自动提交，显式事务才需要提交或回滚 |
+| 事务内可以建表吗 | 可以；表 DDL 随事务提交或回滚，catalog 级与生命周期 DDL 返回 `0A000`，在事务外执行 |
+| 支持保存点吗 | 不支持；`SAVEPOINT` 与 `ROLLBACK TO SAVEPOINT` 报 `42601` |
+| 失败后为什么所有语句都报错 | 事务已进入失败状态，先 `ROLLBACK`；后续语句返回 `25P02` |
+| 提交后为什么查询不到全部表 | 失败让整个事务回滚；重新执行事务的全部语句 |
+| 写入被取消后还会生效吗 | 先检查事务状态与幂等性，确认是否已部分生效再重试 |
+
+## 事务排查步骤
+
+1. 先看提示符或驱动状态：事务中、失败状态还是空闲。
+2. 记录 SQLSTATE 与失败语句，确认是否在显式事务里。
+3. 失败事务立即执行 `ROLLBACK`，再复跑原查询确认数据。
+4. 检查语句类型：catalog 级 DDL、生命周期 DDL 与维护语句移到自动提交下。
+5. 检查读写入目标：只读 catalog 写入按 `25006` 处理，不重试。
+6. 并发冲突按 `40001` 回滚后整体重试，缩短事务与批量大小。
+7. 需要中断时客户端取消，确认 `57014` 后检查事务状态。
+8. 把事务语句、SQLSTATE 与处理结果写进排查记录。
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| 事务内语句全部报错 | 事务已失败 | 先 `ROLLBACK` 再重试 |
+| 建表或维护报 `0A000` | 显式事务里执行了 DDL 或维护 | 移出事务在自动提交下执行 |
+| 提交后其他表不可见 | 事务已回滚或没有提交 | 重新执行事务的全部语句，逐表核对行数 |
+| 事务一直不结束 | 客户端未提交或未回滚 | 检查连接状态并回滚释放资源 |
+| 保存点报 `42601` | 当前不支持保存点 | 整事务回滚或应用层补偿 |
+| 回滚后数据仍存在 | 回滚前已提交，或事务未开启 | 检查是否真的在显式事务内 |
+
+## 相关
+
+- [事务与写入语义](/sql-language/guides/transactions/)
+- [多会话并发与写入可见性](/tutorial/concurrency-and-sessions/)
+- [连接与会话生命周期](/tutorial/session-lifecycle/)
+- [常见错误排查](/tutorial/errors/)
+- [错误码](/appendixes/errors/)
+- [错误处理](/clients/error-handling/)
+- [建表、写入与查询](/tutorial/tables-and-queries/)
+- [快速开始](/tutorial/)

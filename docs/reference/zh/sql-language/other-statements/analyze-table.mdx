@@ -1,0 +1,285 @@
+---
+title: ANALYZE TABLE
+description: 为表的当前数据集版本写一行统计摘要。
+sidebar:
+  order: 30
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`ANALYZE TABLE` 读取数据集的当前版本，为表写一行统计摘要。摘要用于 `pg_class.reltuples` 等元信息，并返回 7 列结果；它不收集也不存储列统计。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+<Diagram
+src="/diagrams/analyze-table.svg"
+darkSrc="/diagrams/analyze-table-dark.svg"
+alt="ANALYZE TABLE syntax diagram"
+/>
+
+## 语法
+
+```text
+analyze_table = "ANALYZE" , "TABLE" , dotted_identifier ;
+```
+
+- `ANALYZE TABLE <table>`：为指定表写统计摘要。表名段数在解析阶段不设上限。
+
+## 参数
+
+| 参数 | 取值 | 说明 | 错误条件 |
+| --- | --- | --- | --- |
+| `TABLE` | 关键字，必写 | 决定这条语句走统计路径；不写 `TABLE` 时不按这条语句处理。 | 不写 `TABLE` 不报这条语句的错误，按通用 `ANALYZE` 语义处理。 |
+| `<table>` | 1 到多段标识符，可带引号 | 按 `search_path` 解析；2 段名先当 schema，找不到时再按 catalog 加默认 schema 解析。 | 表不存在时报 `42P01`。 |
+| 尾部内容 | 不允许 | 例如 `(id)`、`WITH (...)`。 | 返回 `42601`。 |
+
+## 描述
+
+- 结果有 7 列：`catalog`、`schema`、`table`、`row_count`、`fragment_count`、`disk_bytes`、`snapshot_id`。
+- 每张表只保留当前数据集版本的一行摘要；重复执行同一版本会更新那一行，不会新增行。
+- `INSERT` 只追加数据、不改变旧版本引用，摘要继续生效；`DELETE` 或 `OPTIMIZE` 会写出新版本，旧摘要不再被服务：`pg_class.reltuples` 返回 NULL，直到再次 `ANALYZE TABLE`。
+- `pg_stats` 保持为空：这条语句不收集列级统计。
+- 目标必须是表；语句在自动提交下执行，显式事务内返回 `0A000`。
+- 不带 `TABLE` 的 `ANALYZE` 不按这条语句处理，不写统计摘要。
+
+## 常见场景
+
+### 1. 为表收集当前版本的摘要
+
+创建表、写入三行并执行 `ANALYZE TABLE`，再查 `pg_class.reltuples`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      36581 | lance-version:000000000002
+(1 row)
+
+ reltuples
+-----------
+         3
+(1 row)
+```
+
+返回 7 列摘要（行数 3、1 个 fragment、磁盘字节数与当前 `snapshot_id`）；`reltuples` 为 3。
+
+### 2. 写入后重新对齐摘要
+
+`INSERT` 只追加数据，摘要仍被服务；需要摘要反映新行数时再跑一次 `ANALYZE TABLE`：
+
+```sql
+\set VERBOSITY sqlstate
+ANALYZE TABLE analytics.public.events;
+INSERT INTO public.events VALUES (4, 'delta');
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT count(*) AS pg_stats_rows FROM pg_catalog.pg_stats;
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      36581 | lance-version:000000000002
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ reltuples
+-----------
+         3
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         4 |              2 |      72133 | lance-version:000000000002
+(1 row)
+
+ reltuples
+-----------
+         4
+(1 row)
+
+ pg_stats_rows
+---------------
+             0
+(1 row)
+```
+
+插入后 `reltuples` 仍为旧值 3（`INSERT` 不使摘要失效）；重新 `ANALYZE TABLE` 后变为 4，`pg_stats` 仍为 0 行，说明不收集列统计。
+
+### 3. 删除后重新对齐摘要
+
+`DELETE` 同样会推出版本；删除一行后 `reltuples` 为空，再执行 `ANALYZE TABLE` 对齐：
+
+```sql
+\set VERBOSITY sqlstate
+ANALYZE TABLE analytics.public.events;
+DELETE FROM public.events WHERE id = 4;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+ANALYZE TABLE analytics.public.events;
+SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         4 |              2 |      72133 | lance-version:000000000002
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ reltuples
+-----------
+
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      75030 | lance-version:000000000004
+(1 row)
+
+ reltuples
+-----------
+         3
+(1 row)
+```
+
+`DELETE` 写出新版本后 `reltuples` 返回 NULL；重新 `ANALYZE TABLE` 后摘要行数回到 3。
+
+### 4. 名称解析
+
+`public.events` 先按 schema 解析；一段名按当前 `search_path` 解析，两种写法都作用于同一张表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ANALYZE TABLE public.events;
+ANALYZE TABLE events;
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      75030 | lance-version:000000000004
+(1 row)
+
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      75030 | lance-version:000000000004
+(1 row)
+```
+
+### 5. 边界（实测）
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+ANALYZE TABLE analytics.public.events (id);
+-- ERROR: 42P01
+ANALYZE TABLE analytics.public.missing;
+-- ERROR: 0A000
+ANALYZE analytics.public.events;
+-- ERROR: 42601
+ANALYZE TABLE;
+BEGIN;
+-- ERROR: 0A000
+ANALYZE TABLE analytics.public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ROLLBACK
+ERROR:  42601
+ERROR:  42P01
+ERROR:  0A000
+ERROR:  42601
+ERROR:  0A000
+```
+
+- 表名后多出列列表或其它 token：返回 `42601`，只写表名。
+- 表不存在：返回 `42P01`，先核对表名与 schema。
+- 不带 `TABLE` 的 `ANALYZE`：返回 `0A000`，不写统计摘要。
+- 缺少表名：返回 `42601`。
+- 显式事务内执行：返回 `0A000`，回滚后不变。
+
+## 限制
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 42601 | 表名后还有列列表或其它 token，或缺少表名 | 只写 `ANALYZE TABLE <table>`。 |
+| 42P01 | 元数据存储里没有这张表 | 先确认表名与 schema。 |
+| 0A000 | 在显式事务里执行，或写成不带 `TABLE` 的 `ANALYZE` | 提交事务后单独执行；写完整的 `ANALYZE TABLE`。 |
+| `pg_stats` 仍为空 | 这条语句不收集列统计 | 需要列统计时另找入口。 |
+| `reltuples` 为 NULL | 数据集已经换到新版本（`DELETE`、`OPTIMIZE` 等） | 对新版本再跑一次 `ANALYZE TABLE`。 |
+| 重复执行同一版本 | 只更新当前摘要行，不新增行 | 正常现象，不需要清理。 |
+| 目标不是表 | 语句只面向表 | 对表执行，其它对象按各自语句处理。 |
+
+## 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么 `reltuples` 为空 | 数据集已换到新版本（`DELETE`、`OPTIMIZE` 等）；再执行 `ANALYZE TABLE` |
+| 会收集列统计吗 | 不会；`pg_stats` 保持为空 |
+| 能写 `ANALYZE analytics.public.events` 吗 | 不能；返回 `0A000`，必须带 `TABLE` |
+| 能放进显式事务吗 | 不能；返回 `0A000` |
+| 表名能写一段吗 | 能；按 `search_path` 解析 |
+| 表名后能写列清单吗 | 不能；返回 `42601` |
+| 表不存在报什么 | `42P01` |
+| 摘要会存多行吗 | 每个当前版本一行，重复执行更新该行 |
+| `snapshot_id` 为什么变化 | 每次写入/删除可能产生新版本 |
+| `disk_bytes` 会变吗 | 会；取决于当前版本与实例 |
+
+## 检查表
+
+- `DELETE`、`OPTIMIZE` 等写出新版本后重跑 `ANALYZE TABLE`，让 `reltuples` 对齐当前版本；只追加的 `INSERT` 不会让摘要失效。
+- 只写表名，不写列清单或 `WITH`。
+- 在自动提交下执行，不放进显式事务。
+- 确认表名、schema 与 `search_path`；跨 schema 写全限定名。
+- 需要列统计时另找入口；本语句只写表级摘要。
+- `OPTIMIZE` 或 `VACUUM` 后按需重新执行。
+- 保留 7 列输出用于核对行数、fragment 与磁盘字节。
+
+## 相关
+
+- [OPTIMIZE](/sql-language/other-statements/optimize/)
+- [VACUUM](/sql-language/other-statements/vacuum/)
+- [CREATE TABLE ... LOCATION](/sql-language/ddl/create-table-location/)

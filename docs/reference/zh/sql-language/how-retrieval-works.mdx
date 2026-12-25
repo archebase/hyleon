@@ -1,0 +1,720 @@
+---
+title: 检索是怎么工作的
+description: "从查询到结果：向量距离与近似检索、IVF 分区与量化、全文倒排索引与打分、混合融合，以及过滤时机、调参与召回评估。"
+sidebar:
+  order: 9
+---
+
+## 本页范围
+
+本页讲三类检索的运行原理：向量近邻、全文检索与混合检索。目标是让你能判断“该建什么索引、参数该调哪个、结果为什么是这样”。语法与参数见[向量检索](/sql-language/vector-search/)、[全文检索](/sql-language/full-text-search/)与[混合检索](/sql-language/hybrid-search/)；集合与计划的基础见[SQL 是怎么执行的](/sql-language/how-sql-executes/)；按任务走一遍的示例见[向量检索完整指南](/sql-language/guides/vector-search/)与[全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)。
+
+三类检索都遵循同一轮廓：
+
+1. 把查询转成检索对象：查询向量，或按分词器切开的查询词。
+2. 找候选：走索引产生候选行，或扫描数据逐行计算。
+3. 打分：向量算距离，文本算相关度。
+4. 合并与截断：按分数排序，取前 k 行，可再按过滤条件筛选。
+
+“走不走索引”决定了候选怎么来：走索引是近似候选，扫描是精确但代价高。结果是否“正确”，取决于候选是否覆盖了应该返回的行。检索也是查询计划的一部分：索引是否可用、过滤是否下推、候选是否被截断都会体现在计划里；写完检索语句后先看 `EXPLAIN` 确认走了预期路径，再看结果是否符合预期。
+
+本页所有示例都在 `analytics` 库的 `public` schema 下执行，用同一个表 `analytics.public.events`。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；`MetricsJSON`、`size_bytes`、版本号、段数与磁盘路径随实例、数据与执行历史变化，正文只说明字段含义。每节的 SQL 块可以按顺序在同一会话里继续执行；换会话时先执行 `USE analytics;`。
+
+## 准备示例表
+
+示例表有三行，每行带一个四维向量 `embedding` 与一段文本 `body`。建库、建表并写入数据：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE analytics.public.events (
+  id BIGINT,
+  label VARCHAR,
+  body VARCHAR,
+  embedding FLOAT[4]
+);
+INSERT INTO analytics.public.events VALUES
+  (1, 'doc-one',   'document one puppy', [0.9, 0.1, 0.0, 0.0]),
+  (2, 'doc-two',   'document two dog',   [0.0, 1.0, 0.0, 0.0]),
+  (3, 'doc-three', 'other text puppy',   [0.7, 0.3, 0.0, 0.0]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+`embedding` 是 `FLOAT[4]` 定长向量列，`body` 是文本列。后面先看没有索引时的行为，再建索引对照；同一张表有多个索引时，检索会选其中一个。
+
+## 向量检索
+
+向量列是定长数组，维度在声明时固定；查询向量维度必须一致。距离度量由索引的 `metric_type` 决定，三种度量都按升序排、越小越近：`l2` 返回欧氏距离的平方；有索引时 `cosine` 返回 `1 − 余弦相似度`，`dot` 返回 `1 − 内积`；没有索引时扫描全表，始终返回欧氏距离的平方。查询向量不能为空；零向量在 `l2` 下与任何向量距离等于对方模长的平方。
+
+先把查询向量写成查询里的一条记录，用它和表的 `embedding` 列比较，确认距离怎么算：
+
+| 行 | `embedding` | `_distance`（`l2` 平方距离） |
+| --- | --- | --- |
+| 1 | `[0.9, 0.1, 0, 0]` | `0.02` |
+| 3 | `[0.7, 0.3, 0, 0]` | `0.18` |
+| 2 | `[0, 1, 0, 0]` | `2` |
+
+距离的绝对值取决于向量与度量：`l2` 看平方，`cosine` 只看方向，`dot` 看内积。返回的 `_distance` 始终是距离：三种度量都是越小越近，阈值按同一方向设，不要以为数值越大越匹配。`l2` 阈值按平方设，别先开方再比较；向量已归一化时 `cosine` 与 `dot` 排序等价；图像特征常用 `l2`，嵌入模型通常给归一化向量，此时 `cosine` 与 `dot` 都合理。
+
+换度量要重建索引，不能只改查询。同一列已有索引时，检索读取的是该索引的度量；新建另一个度量的索引不会改变已有查询的 `_distance`；要切换度量，先删旧索引再建新索引。
+
+## 没有索引时的向量检索
+
+没有向量索引时，`lance_vector_search` 仍然返回结果：它扫描整张表，对每一行算距离再排序，结果是精确的。先把前 3 行按距离排出来，作为后面所有索引结果的基线：
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+ id |   label   |  _distance
+----+-----------+-------------
+  1 | doc-one   | 0.020000005
+  3 | doc-three |        0.18
+  2 | doc-two   |           2
+(3 rows)
+```
+
+结果顺序不保证；要固定顺序与比较口径就写 `ORDER BY`，并列值补第二排序键。`k` 是返回行数上限，不是候选数量上限。
+
+再看 `EXPLAIN` 的形状：节点是检索节点，但明细里标出本次走的是扫描路径：
+
+```sql
+EXPLAIN SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 2)
+ORDER BY _distance, id;
+```
+
+```text
+  explain_key  |                    explain_value
+---------------+-----------------------------------------------------
+ physical_plan | OrderBy_2, Order By="_distance ASC, id ASC", rows=1+
+               | └── LanceVectorSearch_1, path=events.lance, rows=1 +
+               |
+(1 row)
+```
+
+普通 `EXPLAIN` 只给形状；`EXPLAIN (FORMAT JSON)` 的 `extra_info` 里能看到本次检索的 `k`、`nprobes`、`refine_factor`、查询维度与下推的过滤条件。没有索引时检索退回全表扫描，计划里对应的路径是扫描；结果是对的，代价随数据量线性增长。要判断走没走索引，先建索引，再看同一个查询的明细。
+
+## 建索引后的向量检索
+
+现在在 `embedding` 列上建一个 `IVF_FLAT` 向量索引，分区数为 1，度量保持 `l2`。三行数据只够一个分区；分区数要小于行数，`IVF_PQ` 训练还要求至少 256 行。
+
+```sql
+CREATE INDEX events_embedding_idx ON analytics.public.events
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_embedding_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`MetricsJSON` 里的 `created`、`dataset_version_before/after`、`segments_before/after`、`rows_indexed` 与 `size_bytes` 描述这次建索引改变了什么；`new_segments` 与 `removed_segments` 是本次新建与移除的索引段数。数值随数据与执行历史变化。
+
+用同一个查询再检索一次，并显式指定 `nprobes => 1`（只探查一个分区，也就是全部分区）：
+
+```sql
+SELECT id, label, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+                         k => 3, nprobes => 1)
+ORDER BY _distance, id;
+```
+
+```text
+ id |   label   |  _distance
+----+-----------+-------------
+  1 | doc-one   | 0.020000005
+  3 | doc-three |        0.18
+  2 | doc-two   |           2
+(3 rows)
+```
+
+三行都返回，距离与没有索引时一致。要验证“走没走索引”，把 `use_index => false` 的扫描结果当作基线：同一查询分别开、关索引各跑一次，前 k 行应一致；不一致就是近似索引的召回损失，要加 `nprobes` 或 `refine_factor` 补回来。
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+                         k => 3, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id |  _distance
+----+-------------
+  1 | 0.020000005
+  3 |        0.18
+  2 |           2
+(3 rows)
+```
+
+`use_index => false` 强制扫描：适合验证召回、对比结果，不适合生产大表。统计过期会让计划与代价估算失真；大量写入后跑 `ANALYZE TABLE`。
+
+### 度量与排序方向
+
+`metric_type` 决定 `_distance` 的含义。三种度量都按升序排、越小越近：`l2` 是欧氏距离的平方；有索引时 `cosine` 返回 `1 − 余弦相似度`，`dot` 返回 `1 − 内积`。没有索引时检索扫描全表，无论表上的索引用什么度量，返回的都是欧氏距离的平方。
+
+| 度量 | 有索引时 `_distance` 是什么 | 排序方向 | 适用 |
+| --- | --- | --- | --- |
+| `l2` | 欧氏距离的平方 | 升序，越小越近 | 图像特征、未归一化向量 |
+| `cosine` | `1 − 余弦相似度` | 升序，越小越近 | 只看方向、长度不重要的嵌入 |
+| `dot` | `1 − 内积` | 升序，越小越近 | 已归一化的嵌入 |
+
+用一组两维向量对照两种口径：同一查询、同一个向量集，扫描（无索引）与带 `cosine` 索引返回的 `_distance` 不同。先建表并写入三行：
+
+```sql
+CREATE TABLE analytics.public.vectors (id BIGINT, embedding FLOAT[2]);
+INSERT INTO analytics.public.vectors VALUES
+  (1, [1.0, 0.0]),
+  (2, [0.6, 0.8]),
+  (3, [0.0, 1.0]);
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+没有索引、强制扫描时返回的是欧氏距离的平方：
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vectors', 'embedding', [1, 0]::FLOAT[2],
+                         k => 3, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+-----------
+  1 |         0
+  2 |       0.8
+  3 |         2
+(3 rows)
+```
+
+在 `embedding` 上建 `cosine` 度量的索引，同一个查询改走索引，`_distance` 变成 `1 − 余弦相似度`：
+
+```sql
+CREATE INDEX vectors_cos_idx ON analytics.public.vectors
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'cosine');
+```
+
+```text
+  Mode  |                   Target                   |                                                                                                                  MetricsJSON
+--------+--------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/vectors.lance | {"mode":"create","index_name":"vectors_cos_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1152,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vectors', 'embedding', [1, 0]::FLOAT[2], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+------------
+  1 |          0
+  2 | 0.39999998
+  3 |          1
+(3 rows)
+```
+
+再执行一次 `use_index => false`，`_distance` 又回到欧氏距离的平方——扫描不看索引度量：
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.vectors', 'embedding', [1, 0]::FLOAT[2],
+                         k => 3, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+-----------
+  1 |         0
+  2 |       0.8
+  3 |         2
+(3 rows)
+```
+
+对照可以看出：`cosine` 下第 2 行与第 1 行方向一样近（`0.39999998`），而扫描按平方距离把它排到中间（`0.8`）。换度量要删旧索引再建新索引；同一列已有索引时，再建另一个度量的索引不会改变已有查询的 `_distance`。
+
+### IVF 分区、量化与 HNSW
+
+建了向量索引后，检索走近似最近邻（ANN），核心是“少算一些但尽量不漏”：
+
+| 机制 | 做什么 | 调什么 |
+| --- | --- | --- |
+| IVF 分区 | 把向量聚成若干簇，查询只探查最近的若干簇 | `num_partitions` 建索引时定，`nprobes` 查询时定 |
+| 量化 | 用更短的编码存向量，减少内存与计算 | `num_bits`、`num_sub_vectors` 或采样率 |
+| HNSW 图 | 在分区内再建图，跳着搜索 | `hnsw_m`、`hnsw_ef_construction` 等建图参数 |
+| 重排 | 对候选行用原始向量重算距离 | `refine_factor` 放大候选 |
+
+- `nprobes` 越大，探查的分区越多，召回越高、延迟越大；分区数越多，单个分区越小，探查成本越低。量化越激进，内存越省、精度越低；要求高召回时选平坦存储（`IVF_FLAT`）或加大重排。
+
+| 索引 | 特点 | 适用 |
+| --- | --- | --- |
+| `IVF_FLAT` | 不做向量量化，只分簇 | 内存充足、要求高召回 |
+| `IVF_PQ` | 乘积量化，内存占用小 | 大数据量、可接受近似 |
+| `IVF_SQ` | 标量量化 | 中等精度与内存 |
+| `IVF_RQ` | 随机量化 | 维度可被 8 整除时 |
+| `IVF_HNSW_*` | 分区内再用图搜索 | 高召回、可接受建索引时间 |
+
+选择时先看约束：内存、建索引时间、召回要求、更新频率。没有索引也能检索（全表扫描），只是代价随数据量线性增长。建索引的硬约束：`IVF_PQ` 的 `num_sub_vectors` 要整除维度、训练行数要足够；分区数要小于行数；维度不满足时先降级到其它类型。
+
+## 全文检索
+
+全文检索把文本切成词，建立“词 → 行”的倒排索引：
+
+1. 写入与建索引时，按分词器把文本归一化（小写、去标点、可选词干）。
+2. 查询串同样切词，多个词之间是“或”关系：命中任意词即候选，命中词越多分数越高。
+3. 没有索引时按原文精确匹配并区分大小写；有索引时按分词器归一化，默认不区分大小写。
+
+先看没有全文索引时的一次检索。三行里 `puppy` 只出现在第 1、3 行的文本里，两行分数相同（0.47000363），顺序不保证；固定顺序要补第二排序键：
+
+```sql
+SELECT id, label, _score
+FROM lance_fts('analytics.public.events', 'body', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   label   |   _score
+----+-----------+------------
+  1 | doc-one   | 0.47000363
+  3 | doc-three | 0.47000363
+(2 rows)
+```
+
+在 `body` 列上建一个默认参数的倒排索引，再执行同样的查询：文本被分词器归一化，分数也随词频与分词结果变化：
+
+```sql
+CREATE INDEX events_body_idx ON analytics.public.events USING INVERTED (body);
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                  MetricsJSON
+--------+-------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_body_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3900,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'body', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+建索引后分数变了：同一行有词频差异时，分数不再只看是否命中。大写查询 `PUPPY` 与小写结果一致，说明建索引后按分词归一化匹配：
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'body', 'PUPPY', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+多个词之间是“或”关系：查询 `puppy dog` 时，命中 `dog` 的第 2 行也进入候选，命中两个词的分数更高。
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'body', 'puppy dog', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  2 | 0.93311316
+  3 | 0.52354836
+  1 | 0.44713858
+(3 rows)
+```
+
+| 参数 | 影响 |
+| --- | --- |
+| `base_tokenizer` | 切词方式 |
+| `language` | 词干与停用词的语言假设 |
+| `stem` | 是否保留词干，开启后 `puppy` 与 `puppies` 更可能命中同一词 |
+
+查询串不解析布尔运算符，也不把引号当短语；`AND`、`OR`、`NOT` 会当作普通词参与匹配，需要组合条件时用 SQL 过滤或混合检索。分数由命中词与分词结果决定；同一份数据、同一个查询多次执行结果应一致，但分数相同的行为并列、顺序不保证；需要稳定顺序时补 `ORDER BY _score DESC, id`。改分词器或 `stem` 会改变命中集合，改过索引后要重跑基线查询；没有索引时大小写与标点敏感，建索引后归一化，行为不同不是 bug，是索引语义。分词器名字写错返回 `58030`。
+
+## 混合检索
+
+混合检索同时跑两路，再合并排序：
+
+1. 向量一路取 `k × oversample_factor` 个候选，得到距离。
+2. 文本一路取同样数量的候选，得到分数。
+3. 按行合并：同一行出现两次时，距离取最小、分数取最大。
+4. 两路各自在本批候选内归一化，再加权：`alpha` × 向量相似度 + (1 − alpha) × 文本分数。
+5. 按融合分降序取前 k 行。
+
+下面在同一张表上执行一次混合检索，`alpha` 用默认的 0.5。只被一路命中的行，另一路的列是空值：
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], 'body', 'puppy', k => 3)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id |  _distance  |   _score   | _hybrid_score
+----+-------------+------------+---------------
+  3 |        0.18 | 0.52354836 |     0.9595959
+  1 | 0.020000005 | 0.44713858 |           0.5
+  2 |           2 |            |             0
+(3 rows)
+```
+
+第 2 行只被向量一路命中（文本一路没有 `puppy`），`_score` 为空；第 3 行两路都命中，融合分最高。把 `alpha` 调到 0.2 看方向变化：融合分更偏向文本，第 3 行与第 1 行的差距变大。
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], 'body', 'puppy', k => 3, alpha => 0.2)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id |  _distance  |   _score   | _hybrid_score
+----+-------------+------------+---------------
+  3 |        0.18 | 0.52354836 |     0.9838384
+  1 | 0.020000005 | 0.44713858 |           0.2
+  2 |           2 |            |             0
+(3 rows)
+```
+
+把 `oversample_factor` 调到 4：小表里候选总数只有 4 行，因此结果与默认一致；大表上候选更多、融合更稳。只被一路命中的行，另一路的列是空值。
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], 'body', 'puppy', k => 3, oversample_factor => 4)
+ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+ id |  _distance  |   _score   | _hybrid_score
+----+-------------+------------+---------------
+  3 |        0.18 | 0.52354836 |     0.9595959
+  1 | 0.020000005 | 0.44713858 |           0.5
+  2 |           2 |            |             0
+(3 rows)
+```
+
+因此 `alpha` 越大越偏向向量，`oversample_factor` 越大候选越多、融合越稳，代价也越高。调参时先固定 `k` 与 `oversample_factor`，再调 `alpha` 方向；最后再调向量召回参数，避免一次改多个变量。
+
+| 参数 | 调大后 | 代价 |
+| --- | --- | --- |
+| `k` | 返回更多行 | 融合与排序成本上升 |
+| `oversample_factor` | 候选更多、融合更稳 | 两路计算量上升 |
+| `alpha` 偏向向量 | 结果更接近向量近邻 | 文本相关性下降 |
+| `nprobes`/`refine_factor` | 向量召回更高 | 延迟上升 |
+
+## 过滤时机
+
+先检索再过滤还是先过滤再检索，决定返回的行数。默认是“先检索再过滤”：先取 k 行，再按条件筛选，返回行数可能少于 k。
+
+本例同时建了向量索引与全文索引；`WHERE` 过滤放外层、`k => 2` 时，先取 2 行再过滤掉第 1 行，只剩第 3 行：
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+                         k => 2, nprobes => 1)
+WHERE label <> 'doc-one'
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+-----------
+  3 |      0.18
+(1 row)
+```
+
+打开 `prefilter => true`，先在剩余行里检索，返回满足条件的 2 行：
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4],
+                         k => 2, nprobes => 1, prefilter => true)
+WHERE label <> 'doc-one'
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+-----------
+  3 |      0.18
+  2 |         2
+(2 rows)
+```
+
+| 时机 | 行为 | 结果 |
+| --- | --- | --- |
+| `prefilter => true` | 先按条件过滤，再在剩下的行里检索 | 返回行数可能不足 k，但都满足条件 |
+| `prefilter => false`（默认） | 先检索出 k 行，再按条件过滤 | 返回行数可能少于 k |
+
+namespace-backed 表用 `filter` 字符串传条件；数据集表用外层 `WHERE`。`filter` 字符串用在普通表上返回 `22P02`。条件选择性高时，先过滤能避免在无关行上算距离；条件选择性低时，先检索更省。
+
+## 词干与索引参数
+
+打开 `stem` 后，`puppy` 与 `puppies` 归一成同一词干，命中集合随之变化。先追加一行含 `puppies` 的记录，再看默认索引下的分数：
+
+```sql
+INSERT INTO analytics.public.events VALUES
+  (4, 'doc-four', 'a happy puppy plays with puppies', [0.0, 0.0, 1.0, 0.0]);
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'body', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+  4 | 0.28768212
+(3 rows)
+```
+
+`puppies` 这一行在 `stem = false` 下只是普通词；查询 `puppies` 只命中第 4 行。删除默认索引后建一个 `stem = true` 的索引，再对照 `puppy` 的结果：
+
+```sql
+DROP INDEX events_body_idx;
+CREATE INDEX events_body_stem_idx ON analytics.public.events
+  USING INVERTED (body)
+  WITH (stem = true);
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+  Mode  |                  Target                   |                                                                                                                     MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_body_stem_idx","created":true,"dataset_version_before":7,"dataset_version_after":8,"segments_before":0,"segments_after":1,"rows_indexed":4,"size_bytes":4104,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`DROP INDEX` 接受不带 schema 的索引名；`DROP INDEX analytics.public.events_body_idx` 会返回 `42704`。
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.events', 'body', 'puppy', k => 10)
+ORDER BY _score DESC, id;
+```
+
+```text
+ id |   _score
+----+------------
+  4 |  0.4483914
+  3 | 0.41299206
+  1 | 0.35667497
+(3 rows)
+```
+
+`puppy` 与 `puppies` 的上位列在 `stem = true` 下统一落到同一词干，分数随词频与归一化结果变化；改索引参数后要重跑基线查询。
+
+
+## 用 EXPLAIN 判断检索路径
+
+- 有索引且允许用索引时，`EXPLAIN (FORMAT JSON)` 的明细出现 ANN 相关节点（`ANNSubIndex`、`ANNIvfPartition`）；没有索引或 `use_index => false` 时出现 `KNNVectorDistance` 扫描节点。
+- 明细里能看到本次的 `k`、`nprobes`、`refine_factor`、查询维度与下推的过滤条件；检索路径、返回行数与索引信息都在 `extra_info` 中。
+- `use_index => false` 会强制扫描：适合验证召回、对比结果，不适合生产大表。统计过期会让计划与代价估算失真；大量写入后跑 `ANALYZE TABLE`。
+
+有索引时，`EXPLAIN (FORMAT JSON)` 的明细会列出本次使用的索引名与检索参数，形如 `ANNSubIndex: name=<索引名>, k=<k>, metric=<度量>`，随后是 `ANNIvfPartition` 的探查信息；没有索引或 `use_index => false` 时，明细里是 `KNNVectorDistance: metric=l2` 的扫描节点。`k`、`deltas` 与分区信息随查询与数据版本变化，完整计划按实际执行查看。
+
+## 调参顺序
+
+1. 先确认语义：距离度量选对、文本列分词器选对、`alpha` 方向对。
+2. 再定索引：按内存与召回要求选类型，用合理分区数建索引。
+3. 再调查询：加大 `nprobes` 或 `refine_factor` 提升召回，观察延迟。
+4. 最后看过滤：选择性高的条件用 prefilter，低选择性放外层。
+5. 每次只改一个参数，用固定查询集对比召回与延迟。
+
+## 召回评估
+
+调参前先有一组固定查询：准备一组查询向量与对应“应该命中”的行，或一组已知答案的文本查询；用 `use_index => false` 跑一次全表扫描作为基线并记录前 k 行；再用索引跑同样查询，比较前 k 行与基线的重合比例，这就是召回；同时记录延迟，召回与延迟要一起看。评估集要覆盖真实查询分布：长尾查询、边界值、过滤条件都要有样本。
+
+- 索引随写入增长出新的段；未覆盖 fragment 或段多时查询会变慢，用 `CREATE INDEX` 的维护模式整理。`append` 追加未覆盖 fragment 的新段，`merge` 合并多段，`retrain` 重新训练聚类与量化，`consolidate` 整理向量段；用 `pg_catalog.hyleon_index` 查看覆盖与未覆盖 fragment。
+- 数据分布变化大、召回下降时重建或重训索引；改向量列类型或维度要先删索引，转换会重写列数据；大量写入后重跑 `ANALYZE TABLE`，让计划估算跟上数据。
+- `k` 是返回行数上限，不是候选数量上限；候选由索引探查与重排共同决定。不写 `ORDER BY` 时行序不保证；要固定顺序就按距离或分数排序，并在并列值上补第二排序键。
+- 过滤放在外层时，先取 k 行再过滤可能不足 k 行；要么提高 k，要么改 prefilter。结果要可复现：固定查询、固定数据版本、固定参数，再比较前后差异。
+
+索引跟随数据版本更新；写入产生新版本后，旧版本上的索引不再代表当前数据。跨版本比较召回时，确认两次检索读的是同一版本，或都经过维护整理。
+
+### 写入后的覆盖与维护
+
+追加第 4 行后，索引覆盖记录里出现未覆盖 fragment。用 `pg_catalog.hyleon_index` 查看两个索引的覆盖：
+
+```sql
+SELECT index_name, index_type, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'events'
+ORDER BY index_name;
+```
+
+```text
+      index_name      | index_type | rows_indexed | covered_fragments | uncovered_fragments
+----------------------+------------+--------------+-------------------+---------------------
+ events_body_stem_idx | INVERTED   |            4 | {0,1}             | {}
+ events_embedding_idx | IVF_FLAT   |            3 | {0}               | {1}
+(2 rows)
+```
+
+向量索引只覆盖了 fragment 0（前 3 行），fragment 1（第 4 行）未覆盖；用 `mode = 'append'` 把未覆盖的 fragment 补进索引：
+
+```sql
+CREATE INDEX events_embedding_idx WITH (mode = 'append');
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                                                         MetricsJSON
+--------+-------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/events.lance | {"mode":"append","index_name":"events_embedding_idx","created":false,"dataset_version_before":8,"dataset_version_after":9,"segments_before":1,"segments_after":2,"rows_indexed":4,"size_bytes":2148,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`append` 在公共字段之外多了 `requested_fragments`、`added_fragments` 与 `skipped_fragments`：本次请求补 fragment 1，实际补上并建了新段。覆盖补全后，检索能看到第 4 行：
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.events', 'embedding', [1, 0, 0, 0]::FLOAT[4], k => 4)
+ORDER BY _distance, id;
+```
+
+```text
+ id |  _distance
+----+-------------
+  1 | 0.020000005
+  3 |        0.18
+  2 |           2
+  4 |           2
+(4 rows)
+```
+
+第 2 行与第 4 行距离相同，顺位由第二排序键 `id` 决定。全部维护模式与参数见[索引完整指南](/sql-language/guides/indexes/)。
+
+### 统计摘要与索引清单
+
+大量写入或维护后刷新统计，再查看索引清单与 `details`（随数据与执行历史变化）：
+
+```sql
+ANALYZE TABLE analytics.public.events;
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         4 |              2 |     105398 | lance-version:000000000009
+(1 row)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes |                 details
+----------------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_body_stem_idx | INVERTED   | body      |            4 |       4104 | {"stem":true}
+ events_embedding_idx | IVF_FLAT   | embedding |            4 |       2148 | {"num_partitions":1,"metric_type":"L2"}
+(2 rows)
+```
+
+`details` 记录索引参数：`stem` 为 `true`、向量索引的 `metric_type` 是 `L2`。`disk_bytes`、`rows_indexed`、`size_bytes` 与 `snapshot_id` 随数据版本与执行历史变化，用来核对索引是否跟上当前数据，不要跨环境比较绝对值。
+
+## 常见问题
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| 结果里没有明显该命中的行 | 召回不足或索引未覆盖新 fragment | 加大 `nprobes`/`refine_factor`，或换平坦索引；查 `hyleon_index` 补覆盖 |
+| 返回行数少于 k | 先检索后过滤 | 提高 k 或改 prefilter |
+| 文本检索大小写不一致 | 无索引时区分大小写 | 建索引或统一大小写 |
+| 距离数值看起来很大 | l2 返回的是平方值 | 按平方理解，别直接开方比较阈值 |
+| 混合结果偏向一方 | `alpha` 或候选数量设置 | 调 `alpha` 与 `oversample_factor` |
+| 建索引报训练错误 | 行数或维度不满足约束 | 调分区数或换索引类型 |
+| 换度量后 `_distance` 没变 | 已有索引的度量没变 | 先删旧索引再建新索引 |
+| 分数与建索引前不同 | 分词归一化与索引打分 | 重跑基线查询，确认是索引语义 |
+
+| 术语 | 含义 |
+| --- | --- |
+| 召回 | 应该命中的行里实际返回的比例 |
+| 候选 | 进入打分与截断之前的行 |
+| IVF | 用聚类把向量分区，查询只探最近的分区 |
+| nprobes | 查询时探查的分区数 |
+| 量化 | 用更短的编码存向量，牺牲精度换内存 |
+| 重排 | 对候选行用原始向量重算距离 |
+| 倒排索引 | 词到行的映射，全文检索的基础 |
+| 融合分 | 向量与文本两路归一化后的加权结果 |
+| 索引段 | 索引写入的最小单位；写入会追加新段，合并会减少段数 |
+
+## 相关
+
+- [向量检索](/sql-language/vector-search/)：语法、参数、索引类型与实测输出。
+- [全文检索](/sql-language/full-text-search/)：查询规则与分词索引。
+- [混合检索](/sql-language/hybrid-search/)：融合参数与结果列。
+- [向量检索完整指南](/sql-language/guides/vector-search/)：按任务建表、索引、覆盖与迁移。
+- [全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)：混合参数、分词规则与检查表。
+- [索引完整指南](/sql-language/guides/indexes/)：创建、追加、合并、重建与错误分支。
+- [用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)：计划字段与实测输出。
+- [检索调优](/tutorial/retrieval-tuning/)：按顺序练一遍。
+- [CREATE INDEX](/sql-language/ddl/create-index/)：维护语句与索引参数。
+
+## 练习
+
+- 把这页的检索表扩到 10 万行、128 维，选一种索引并说明理由；再用 `use_index => false` 对比召回。
+- 把同一个查询分别用 prefilter 和默认时机执行，比较返回行数并解释差异。
+- 混合查询里分别把 `alpha` 设为 0.2 与 0.8，观察排序变化并说明哪一路在起作用。
+- 用 `EXPLAIN (FORMAT JSON)` 找出本次检索的 `k`、`nprobes` 与过滤条件。
+- 追加一行后查 `pg_catalog.hyleon_index` 的 `uncovered_fragments`，再用 `mode = 'append'` 补覆盖并对比检索结果。

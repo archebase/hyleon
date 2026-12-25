@@ -1,0 +1,808 @@
+---
+title: "Data quality checks and anomaly screening, measured"
+description: "Quick start: run a full quality audit on a deliberately flawed orders table - duplicate keys, nulls, casts and formats, value domains, orphan foreign keys, quantile and IQR/Z-score outliers - then roll the rules into one report, fix the rows and re-test, all with measured psql output."
+sidebar:
+  order: 77
+---
+
+## Scope
+
+[Aggregation and grouping](/en/tutorial/aggregation/) covers summarising, and [Query patterns](/en/tutorial/query-patterns/) and [Ad-hoc analysis](/en/tutorial/ad-hoc-analysis/) cover analysis framing; this page turns data quality from a quick glance into a repeatable flow: define the rules, measure the violating rows for each, roll the results into a single check report, fix the rows, and re-run the same report to prove they are gone.
+
+The page builds only two tables: `analytics.public.customers` (7 customers) and `analytics.public.customer_orders` (11 orders). The orders table is seeded with seven kinds of defect: a duplicate key, a missing customer id, an empty amount, a negative amount, a status in the wrong case, a date outside the window, and a customer id pointing at a customer that does not exist. The customers table also holds one malformed email, and the orders table holds one outlier amount. Each defect is measured on its own earlier section, then collected into the report and driven to zero after the fix.
+
+The examples run in the `public` schema of the `analytics` database; every output block was captured with `psql -X -P pager=off` and trailing spaces removed, and error examples use `\set VERBOSITY sqlstate` so only the SQLSTATE remains. Grouping and window details live in [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/), casts in [Casts](/en/tutorial/casts/), and JSON and list access in [JSON and lists](/en/tutorial/json/).
+
+## 1. Prepare the example database and tables
+
+Drop any leftover database of the same name first, then recreate `analytics` at the example path, create the customer and order tables, and load the sample rows. `DROP DATABASE`, `PURGE DATABASE` and `CREATE DATABASE` each return a single-row `ok` result set, `USE` returns `SET`, and schema, table and insert commands return command tags or a `Count` table:
+
+```sql
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS public;
+CREATE OR REPLACE TABLE public.customers (
+  customer_id BIGINT,
+  name VARCHAR,
+  email VARCHAR,
+  region VARCHAR
+);
+INSERT INTO public.customers VALUES
+  (101, 'Ada', 'ada@example.com', 'north'),
+  (102, 'Bo', 'bo@example.com', 'north'),
+  (103, 'Cy', 'cy@example.com', 'south'),
+  (104, 'Di', 'di-at-example.com', 'south'),
+  (105, 'Ed', 'ed@example.com', 'east'),
+  (106, 'Fi', 'fi@example.com', 'east'),
+  (107, 'Gu', 'gu@example.com', 'west');
+CREATE OR REPLACE TABLE public.customer_orders (
+  order_id BIGINT,
+  customer_id BIGINT,
+  amount DOUBLE,
+  status VARCHAR,
+  order_date DATE
+);
+INSERT INTO public.customer_orders VALUES
+  (1, 101, 120.00, 'paid', DATE '2024-03-01'),
+  (2, 102, 80.50, 'paid', DATE '2024-03-02'),
+  (3, 103, 55.00, 'paid', DATE '2024-03-02'),
+  (4, 104, 9999.00, 'paid', DATE '2024-03-03'),
+  (5, 101, NULL, 'pending', DATE '2024-03-03'),
+  (5, 101, NULL, 'pending', DATE '2024-03-03'),
+  (6, 105, -20.00, 'paid', DATE '2024-03-04'),
+  (7, 106, 40.00, 'PAID', DATE '2024-03-04'),
+  (8, 107, 60.00, 'cancelled', DATE '2025-12-31'),
+  (9, 999, 45.00, 'paid', DATE '2024-03-05'),
+  (10, NULL, 30.00, 'paid', DATE '2024-03-05');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     7
+(1 row)
+
+INSERT 0 7
+CREATE TABLE
+ Count
+-------
+    11
+(1 row)
+
+INSERT 0 11
+```
+
+- The orders table has 11 rows and the customers table has 7. Order `5` appears twice with all five columns identical (duplicate key); order `10` has a NULL `customer_id`; order `5` has a NULL `amount` (both copies); order `6` has amount `-20`; order `7` spells its status `PAID`; order `8` has date `2025-12-31`; order `9` has `customer_id` `999`, which does not exist in the customers table.
+- Customer `104` has the malformed email `di-at-example.com` (missing `@`), and order `4` carries the amount `9999`, an outlier against the other orders.
+- Both tables use `CREATE OR REPLACE TABLE`, so re-running the page from the top is never blocked by same-named objects.
+
+## 2. Duplicate rows: find them by key
+
+A duplicate key is the first defect to check: when one `order_id` appears more than once, any later sum or join counts the order twice. Group by `order_id`, keep only groups with `count(*) > 1`, and order by the key so the result is deterministic:
+
+```sql
+USE analytics;
+SELECT order_id, count(*) AS copies
+FROM public.customer_orders
+GROUP BY order_id
+HAVING count(*) > 1
+ORDER BY order_id;
+```
+
+```text
+SET
+ order_id | copies
+----------+--------
+        5 |      2
+(1 row)
+```
+
+`order_id = 5` has two copies. A count of key groups does not yet say whether the copies are identical, so group by all five columns and use the `copies` column to show how many copies each duplicate has:
+
+```sql
+USE analytics;
+SELECT order_id, customer_id, amount, status, order_date, count(*) AS copies
+FROM public.customer_orders
+GROUP BY order_id, customer_id, amount, status, order_date
+HAVING count(*) > 1
+ORDER BY order_id;
+```
+
+```text
+SET
+ order_id | customer_id | amount | status  | order_date | copies
+----------+-------------+--------+---------+------------+--------
+        5 |         101 |        | pending | 2024-03-03 |      2
+(1 row)
+```
+
+- Duplicates are found by grouping and `HAVING count(*) > 1`, and the result is ordered by the grouping key; do not start with `DISTINCT` on the whole table, which only tells you a duplicate exists and not which rows they are.
+- Grouping over all five columns includes the rows with a NULL `amount` (`GROUP BY` treats NULLs as one group), so the two identical empty-amount rows land in the same group.
+
+## 3. Required keys and nulls
+
+Count nulls in the required columns in one pass with conditional aggregation: `count(*) FILTER (WHERE ... IS NULL)` counts each key column separately, and `total_rows` checks the row count:
+
+```sql
+USE analytics;
+SELECT
+  count(*) AS total_rows,
+  count(*) FILTER (WHERE order_id IS NULL) AS null_order_id,
+  count(*) FILTER (WHERE customer_id IS NULL) AS null_customer_id,
+  count(*) FILTER (WHERE amount IS NULL) AS null_amount,
+  count(*) FILTER (WHERE status IS NULL) AS null_status,
+  count(*) FILTER (WHERE order_date IS NULL) AS null_order_date
+FROM public.customer_orders;
+```
+
+```text
+SET
+ total_rows | null_order_id | null_customer_id | null_amount | null_status | null_order_date
+------------+---------------+------------------+-------------+-------------+-----------------
+         11 |             0 |                1 |           2 |           0 |               0
+(1 row)
+```
+
+- Of the 11 rows, `customer_id` is null once (order `10`) and `amount` is null twice (both duplicate copies of order `5`); `order_id`, `status` and `order_date` are never null.
+- `FILTER (WHERE ...)` is equivalent to `SUM(CASE WHEN ... THEN 1 ELSE 0 END)` and reads more directly; the measured column name for `count(*) FILTER` is `count_star() FILTER (WHERE (...))`, so alias the expressions (`null_customer_id` and so on) to keep result headers short and easy to reference.
+
+## 4. Types and formats: safe casts and regular expressions
+
+Raw data often arrives as text, and a single bad value makes a plain `CAST` abort the whole script. Use `try_cast` first to turn unparseable values into NULL, then count the NULLs to list exactly which rows did not convert:
+
+```sql
+USE analytics;
+SELECT raw, try_cast(raw AS DOUBLE) AS parsed
+FROM (VALUES ('12.5'), ('abc'), ('-3')) AS t(raw)
+ORDER BY raw;
+SELECT count(*) AS unparsable
+FROM (VALUES ('12.5'), ('abc'), ('-3')) AS t(raw)
+WHERE try_cast(raw AS DOUBLE) IS NULL;
+```
+
+```text
+SET
+ raw  | parsed
+------+--------
+ -3   |     -3
+ 12.5 |   12.5
+ abc  |
+(3 rows)
+
+ unparsable
+------------
+          1
+(1 row)
+```
+
+- `try_cast('abc' AS DOUBLE)` returns NULL, the other two values cast normally and take part in the ordering, and `unparsable` counts 1 row.
+- Use `CAST` when you want an error rather than a silent NULL; its failure branch is `22P02` in section 11.
+
+Fixed-format fields such as email are checked with a regular expression: `regexp_matches` returns `t` on a match and `f` otherwise, so `WHERE NOT regexp_matches(...)` keeps the malformed rows:
+
+```sql
+USE analytics;
+SELECT customer_id, email
+FROM public.customers
+WHERE NOT regexp_matches(email, '^[^@\s]+@[^@\s]+\.[^@\s]+$')
+ORDER BY customer_id;
+```
+
+```text
+SET
+ customer_id |       email
+-------------+-------------------
+         104 | di-at-example.com
+(1 row)
+```
+
+- The regex `'^[^@\s]+@[^@\s]+\.[^@\s]+$'` requires exactly one `@`, non-empty sides without whitespace, and a domain with at least one dot; `customer_id = 104` with `di-at-example.com` has no `@` and is kept.
+- A broken regex (for example an unclosed character class) fails at parse time with `22P02`, as shown in section 11.
+
+## 5. Value domains: ranges, enums and date windows
+
+The domain check puts three out-of-range conditions into one `WHERE`: the amount must be positive, the status must be one of the lowercase enum values, and the date must not pass the window end. Matching rows come back with their raw values so you can see which column is out of bounds:
+
+```sql
+USE analytics;
+SELECT order_id, amount, status, order_date
+FROM public.customer_orders
+WHERE amount <= 0
+   OR status NOT IN ('paid', 'pending', 'cancelled')
+   OR order_date > DATE '2024-12-31'
+ORDER BY order_id;
+```
+
+```text
+SET
+ order_id | amount |  status   | order_date
+----------+--------+-----------+------------
+        6 |    -20 | paid      | 2024-03-04
+        7 |     40 | PAID      | 2024-03-04
+        8 |     60 | cancelled | 2025-12-31
+(3 rows)
+```
+
+- Order `6` has amount `-20` below the lower bound, order `7` has status `PAID` outside the enum set, and order `8` has date `2025-12-31` after `2024-12-31`; three rows match.
+- `NOT IN` is case-sensitive: `PAID` and `paid` are different strings, so `status NOT IN ('paid', 'pending', 'cancelled')` catches the case mismatch.
+- Violating rows alone are not enough; the status distribution shows which values in the enum were misspelled. Group by `status` to list how many times each value occurs:
+
+```sql
+USE analytics;
+SELECT status, count(*) AS rows
+FROM public.customer_orders
+GROUP BY status
+ORDER BY status;
+```
+
+```text
+SET
+  status   | rows
+-----------+------
+ PAID      |    1
+ cancelled |    1
+ paid      |    7
+ pending   |    2
+(4 rows)
+```
+
+Besides the valid values `paid` and `cancelled`, there is a separate `PAID` group (1 row) and a `pending` group (2 rows). `pending` is not among the illegal values in the `NOT IN` list, but whether the status set includes `pending` is a business decision; the distribution table is what you check that decision against.
+
+## 6. Cross-table referential integrity: orphan rows
+
+`customer_orders.customer_id` references `customers.customer_id`. Find rows that reference a missing customer with `LEFT JOIN` and a `c.customer_id IS NULL` filter; exclude `o.customer_id IS NULL` first so a missing id and an id pointing at a missing customer are counted separately:
+
+```sql
+USE analytics;
+SELECT o.order_id, o.customer_id
+FROM public.customer_orders AS o
+LEFT JOIN public.customers AS c ON o.customer_id = c.customer_id
+WHERE o.customer_id IS NOT NULL
+  AND c.customer_id IS NULL
+ORDER BY o.order_id;
+```
+
+```text
+SET
+ order_id | customer_id
+----------+-------------
+        9 |         999
+(1 row)
+```
+
+- Order `9` has `customer_id = 999`, which is not in the customers table and is therefore an orphan; order `10` has a NULL `customer_id`, which is a required-field defect from section 3 and is not counted here.
+- The equivalent form is `NOT EXISTS (SELECT 1 FROM public.customers AS c WHERE c.customer_id = o.customer_id)`; `LEFT JOIN ... IS NULL` reads more directly.
+
+## 7. Outlier screening: quantiles, IQR and Z-scores
+
+Start with the amount distribution, counting only rows where `amount IS NOT NULL AND amount > 0` (nulls and non-positive amounts are already counted separately and are not mixed in again). `round` keeps two decimals on the mean and standard deviation, and `quantile_cont` gives the quartiles and the median:
+
+```sql
+USE analytics;
+SELECT
+  count(*) AS priced_rows,
+  round(avg(amount), 2) AS mean,
+  round(stddev_samp(amount), 2) AS sd,
+  quantile_cont(amount, 0.25) AS q1,
+  quantile_cont(amount, 0.5) AS median,
+  quantile_cont(amount, 0.75) AS q3
+FROM public.customer_orders
+WHERE amount IS NOT NULL AND amount > 0;
+```
+
+```text
+SET
+ priced_rows |  mean   |   sd    |  q1   | median |   q3
+-------------+---------+---------+-------+--------+--------
+           8 | 1303.69 | 3513.55 | 43.75 |   57.5 | 90.375
+(1 row)
+```
+
+The mean is pulled up to `1303.69` and the standard deviation to `3513.55` by the `9999`, while the median is only `57.5`. The interquartile range (IQR) gives a criterion that does not depend on the mean: upper fence = `q3 + 1.5 × IQR`, lower fence = `q1 - 1.5 × IQR`, and rows outside the fences are listed as outliers:
+
+```sql
+USE analytics;
+WITH q AS (
+  SELECT
+    quantile_cont(amount, 0.25) AS q1,
+    quantile_cont(amount, 0.75) AS q3
+  FROM public.customer_orders
+  WHERE amount IS NOT NULL AND amount > 0
+)
+SELECT o.order_id, o.amount,
+  round(q.q1 - 1.5 * (q.q3 - q.q1), 2) AS lower_fence,
+  round(q.q3 + 1.5 * (q.q3 - q.q1), 2) AS upper_fence
+FROM public.customer_orders AS o CROSS JOIN q
+WHERE o.amount IS NOT NULL
+  AND (o.amount < q.q1 - 1.5 * (q.q3 - q.q1) OR o.amount > q.q3 + 1.5 * (q.q3 - q.q1))
+ORDER BY o.order_id;
+```
+
+```text
+SET
+ order_id | amount | lower_fence | upper_fence
+----------+--------+-------------+-------------
+        4 |   9999 |      -26.19 |      160.31
+(1 row)
+```
+
+Cross-check the same rows with a Z-score (`(x - mean) / standard deviation`) at a threshold of `|z| > 1.5`:
+
+```sql
+USE analytics;
+WITH stats AS (
+  SELECT avg(amount) AS mean, stddev_samp(amount) AS sd
+  FROM public.customer_orders
+  WHERE amount IS NOT NULL AND amount > 0
+)
+SELECT o.order_id, o.amount, round((o.amount - s.mean) / s.sd, 2) AS z
+FROM public.customer_orders AS o CROSS JOIN stats AS s
+WHERE o.amount IS NOT NULL AND o.amount > 0
+  AND abs((o.amount - s.mean) / s.sd) > 1.5
+ORDER BY o.order_id;
+```
+
+```text
+SET
+ order_id | amount |  z
+----------+--------+------
+        4 |   9999 | 2.47
+(1 row)
+```
+
+- Both criteria flag only order `4` (`9999`): the IQR fences are `[-26.19, 160.31]` and the Z-score is `2.47`.
+- Recompute the mean, standard deviation and median with order `4` excluded to see how mean-type statistics react to outliers while the median does not:
+
+```sql
+USE analytics;
+SELECT
+  'all priced rows' AS scope,
+  round(avg(amount), 2) AS mean,
+  round(stddev_samp(amount), 2) AS sd,
+  quantile_cont(amount, 0.5) AS median
+FROM public.customer_orders
+WHERE amount IS NOT NULL AND amount > 0
+UNION ALL
+SELECT
+  'without order 4',
+  round(avg(amount), 2),
+  round(stddev_samp(amount), 2),
+  quantile_cont(amount, 0.5)
+FROM public.customer_orders
+WHERE amount IS NOT NULL AND amount > 0 AND order_id <> 4
+ORDER BY scope;
+```
+
+```text
+SET
+      scope      |  mean   |   sd    | median
+-----------------+---------+---------+--------
+ all priced rows | 1303.69 | 3513.55 |   57.5
+ without order 4 |    61.5 |   30.43 |     55
+(2 rows)
+```
+
+- Excluding order `4` drops the mean from `1303.69` to `61.5` and the standard deviation from `3513.55` to `30.43`, while the median only moves from `57.5` to `55`. Report amounts with the median or with the outlier-excluded mean, and state the definition.
+- `1.5 × IQR` and `|z| > 1.5` are common starting points; pick thresholds for the business and write down which criterion the script uses.
+
+## 8. Grouped summaries on a clean subset
+
+When the data has defects, grouped summaries must spell out the filters so bad rows do not leak into the result. Summarise by `region` for orders that are `paid`, positive, and inside the date window:
+
+```sql
+USE analytics;
+SELECT
+  c.region,
+  count(*) AS orders,
+  round(sum(o.amount), 2) AS total,
+  round(avg(o.amount), 2) AS average
+FROM public.customer_orders AS o
+JOIN public.customers AS c ON o.customer_id = c.customer_id
+WHERE o.amount > 0
+  AND o.status = 'paid'
+  AND o.order_date <= DATE '2024-12-31'
+GROUP BY c.region
+ORDER BY c.region;
+```
+
+```text
+SET
+ region | orders | total | average
+--------+--------+-------+---------
+ north  |      2 | 200.5 |  100.25
+ south  |      2 | 10054 |    5027
+(2 rows)
+```
+
+- The `south` total of `10054` includes order `4`'s `9999`, which lifts its average to `5027`; that is exactly why the outliers are flagged first in section 7. The summary changes after the fix (section 10).
+- The filters `o.amount > 0`, `o.status = 'paid'` and `o.order_date <= DATE '2024-12-31'` mirror the domain rules in section 5 one for one.
+- `pending` rows and groups with a NULL `status` are not in this summary; write a separate definition if they should be included.
+
+## 9. Roll the rules into one check report
+
+The earlier sections check rules one at a time. In production, combine them into a single table: one `violations` count per rule, plus `violations > 0` to flag failing rules, ordered by failure first and rule name. `UNION ALL` stitches the eight rule results together:
+
+```sql
+USE analytics;
+WITH checks AS (
+  SELECT 'duplicate_order_id' AS rule, count(*) AS violations
+  FROM (SELECT order_id FROM public.customer_orders GROUP BY order_id HAVING count(*) > 1) AS d
+  UNION ALL
+  SELECT 'missing_customer_id', count(*)
+  FROM public.customer_orders WHERE customer_id IS NULL
+  UNION ALL
+  SELECT 'non_positive_amount', count(*)
+  FROM public.customer_orders WHERE amount <= 0
+  UNION ALL
+  SELECT 'status_out_of_set', count(*)
+  FROM public.customer_orders WHERE status NOT IN ('paid', 'pending', 'cancelled')
+  UNION ALL
+  SELECT 'order_date_out_of_window', count(*)
+  FROM public.customer_orders WHERE order_date > DATE '2024-12-31'
+  UNION ALL
+  SELECT 'orphan_customer', count(*)
+  FROM public.customer_orders AS o
+  WHERE o.customer_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM public.customers AS c WHERE c.customer_id = o.customer_id)
+  UNION ALL
+  SELECT 'bad_email_format', count(*)
+  FROM public.customers
+  WHERE NOT regexp_matches(email, '^[^@\s]+@[^@\s]+\.[^@\s]+$')
+  UNION ALL
+  SELECT 'amount_outlier_iqr', count(*)
+  FROM public.customer_orders AS o
+  CROSS JOIN (
+    SELECT quantile_cont(amount, 0.25) AS q1, quantile_cont(amount, 0.75) AS q3
+    FROM public.customer_orders WHERE amount IS NOT NULL AND amount > 0
+  ) AS q
+  WHERE o.amount IS NOT NULL AND o.amount > 0
+    AND (o.amount < q.q1 - 1.5 * (q.q3 - q.q1) OR o.amount > q.q3 + 1.5 * (q.q3 - q.q1))
+)
+SELECT rule, violations, violations > 0 AS fail
+FROM checks
+ORDER BY fail DESC, rule;
+```
+
+```text
+SET
+           rule           | violations | fail
+--------------------------+------------+------
+ amount_outlier_iqr       |          1 | t
+ bad_email_format         |          1 | t
+ duplicate_order_id       |          1 | t
+ missing_customer_id      |          1 | t
+ non_positive_amount      |          1 | t
+ order_date_out_of_window |          1 | t
+ orphan_customer          |          1 | t
+ status_out_of_set        |          1 | t
+(8 rows)
+```
+
+- All eight rules hit 1 row each and `fail` is `t` everywhere: duplicate key, missing customer id, non-positive amount, status out of set, date out of window, orphan customer, malformed email and IQR outlier.
+- Rule names are lowercase English with underscores so scripts can branch on the name; `ORDER BY fail DESC, rule` puts failing rules first and fixes the row order.
+- `amount_outlier_iqr` recomputes the quartiles in a subquery and depends on no earlier output; the single statement runs on its own.
+
+## 10. Fix the rows and re-test
+
+Fixes go rule by rule: deduplicate with `CREATE OR REPLACE TABLE ... AS SELECT DISTINCT` (the CTAS tag is `SELECT N`); normalise the status to lowercase; point the orphan and the missing id at existing customers; correct the non-positive and outlier amounts; move the date back into the window; and fix the email:
+
+```sql
+USE analytics;
+CREATE OR REPLACE TABLE public.customer_orders AS
+SELECT DISTINCT order_id, customer_id, amount, status, order_date
+FROM public.customer_orders;
+UPDATE public.customer_orders SET status = lower(status) WHERE status <> lower(status);
+UPDATE public.customer_orders SET customer_id = 101 WHERE order_id = 9;
+UPDATE public.customer_orders SET customer_id = 102 WHERE customer_id IS NULL;
+UPDATE public.customer_orders SET amount = 25.00 WHERE order_id = 6;
+UPDATE public.customer_orders SET amount = 99.00 WHERE order_id = 4;
+UPDATE public.customer_orders SET order_date = DATE '2024-03-06' WHERE order_id = 8;
+UPDATE public.customers SET email = 'di@example.com' WHERE customer_id = 104;
+```
+
+```text
+SET
+SELECT 10
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+```
+
+- `CREATE OR REPLACE TABLE ... AS SELECT DISTINCT` returns `SELECT 10`, showing 10 rows after deduplication (order `5` goes from 2 copies to 1); the seven `UPDATE` statements each return `UPDATE 1`.
+- Each `UPDATE` targets one row by primary key or an explicit predicate, rather than updating everything and relying on a re-check.
+- The current version does not support `UPDATE` / `DELETE ... RETURNING` (it returns `0A000`, see section 11); to see which rows changed, query before and after the `UPDATE`.
+
+Re-run the same report after the fix:
+
+```sql
+USE analytics;
+WITH checks AS (
+  SELECT 'duplicate_order_id' AS rule, count(*) AS violations
+  FROM (SELECT order_id FROM public.customer_orders GROUP BY order_id HAVING count(*) > 1) AS d
+  UNION ALL
+  SELECT 'missing_customer_id', count(*)
+  FROM public.customer_orders WHERE customer_id IS NULL
+  UNION ALL
+  SELECT 'non_positive_amount', count(*)
+  FROM public.customer_orders WHERE amount <= 0
+  UNION ALL
+  SELECT 'status_out_of_set', count(*)
+  FROM public.customer_orders WHERE status NOT IN ('paid', 'pending', 'cancelled')
+  UNION ALL
+  SELECT 'order_date_out_of_window', count(*)
+  FROM public.customer_orders WHERE order_date > DATE '2024-12-31'
+  UNION ALL
+  SELECT 'orphan_customer', count(*)
+  FROM public.customer_orders AS o
+  WHERE o.customer_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM public.customers AS c WHERE c.customer_id = o.customer_id)
+  UNION ALL
+  SELECT 'bad_email_format', count(*)
+  FROM public.customers
+  WHERE NOT regexp_matches(email, '^[^@\s]+@[^@\s]+\.[^@\s]+$')
+  UNION ALL
+  SELECT 'amount_outlier_iqr', count(*)
+  FROM public.customer_orders AS o
+  CROSS JOIN (
+    SELECT quantile_cont(amount, 0.25) AS q1, quantile_cont(amount, 0.75) AS q3
+    FROM public.customer_orders WHERE amount IS NOT NULL AND amount > 0
+  ) AS q
+  WHERE o.amount IS NOT NULL AND o.amount > 0
+    AND (o.amount < q.q1 - 1.5 * (q.q3 - q.q1) OR o.amount > q.q3 + 1.5 * (q.q3 - q.q1))
+)
+SELECT rule, violations, violations > 0 AS fail
+FROM checks
+ORDER BY fail DESC, rule;
+```
+
+```text
+SET
+           rule           | violations | fail
+--------------------------+------------+------
+ amount_outlier_iqr       |          0 | f
+ bad_email_format         |          0 | f
+ duplicate_order_id       |          0 | f
+ missing_customer_id      |          0 | f
+ non_positive_amount      |          0 | f
+ order_date_out_of_window |          0 | f
+ orphan_customer          |          0 | f
+ status_out_of_set        |          0 | f
+(8 rows)
+```
+
+All eight rules show `violations` `0` and `fail` `f`. Now look at the grouped summary after the fix: `south` is back to `154` with an average of `77`, `north` gains two orders (orders `9` and `10` now have real customer ids) and counts 4, and `east` appears with 2:
+
+```sql
+USE analytics;
+SELECT
+  c.region,
+  count(*) AS orders,
+  round(sum(o.amount), 2) AS total,
+  round(avg(o.amount), 2) AS average
+FROM public.customer_orders AS o
+JOIN public.customers AS c ON o.customer_id = c.customer_id
+WHERE o.amount > 0
+  AND o.status = 'paid'
+  AND o.order_date <= DATE '2024-12-31'
+GROUP BY c.region
+ORDER BY c.region;
+```
+
+```text
+SET
+ region | orders | total | average
+--------+--------+-------+---------
+ east   |      2 |    65 |    32.5
+ north  |      4 | 275.5 |   68.88
+ south  |      2 |   154 |      77
+(3 rows)
+```
+
+- The numbers line up: `south` drops from `10054` to `154` (the `9999` outlier is gone, and reassigned orders land in it), and the per-`region` totals go from two rows (`north` `200.5`, `south` `10054`) to three rows (`east` `65`, `north` `275.5`, `south` `154`).
+- Passing the rules only proves the rules pass; if a downstream cache holds the old summary, rerun the summary after the fix.
+
+## 11. Error branches
+
+The most common mistake in a quality script is treating bad data as something that must raise: `CAST` aborts the script on a bad value, while `try_cast` turns it into NULL. The five errors below are the ones this page runs into most often, each measured.
+
+Error 1: `UPDATE` with `RETURNING` is unsupported in the current version and returns `0A000`; query before and after the `UPDATE` instead:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+UPDATE public.customer_orders SET status = 'paid' WHERE order_id = 1 RETURNING order_id;
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+Error 2: `CAST('abc' AS INTEGER)` cannot convert and returns `22P02`; `try_cast` turns the bad value into NULL without aborting:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT CAST('abc' AS INTEGER);
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+Error 3: `quantile_cont` accepts only numeric columns, so passing the `VARCHAR` column `status` returns `42883`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT quantile_cont(status, 0.5) FROM public.customer_orders;
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+Error 4: querying a misspelled or already-dropped table returns `42P01`, and a malformed regular expression (an unclosed character class) fails at parse time with `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT regexp_matches('x', '[unclosed');
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+- Each error marks only the failing statement with one `-- ERROR: <SQLSTATE>` line above it; `USE analytics` in the same block still succeeds, and the `SET` line in the output comes from it.
+- Branch on the SQLSTATE, not on message text; the full list is on the [Error codes](/en/appendixes/errors/) page.
+
+## 12. Clean up the example objects
+
+Once the numbers check out, remove the objects this page created:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.customer_orders;
+DROP TABLE IF EXISTS public.customers;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+DROP TABLE
+DROP TABLE
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- Cleanup order: drop the tables, `USE hyleon` to leave `analytics`, then `DROP DATABASE` and `PURGE DATABASE`; dropping tables returns `DROP TABLE`, and dropping or purging the database returns an `ok` result set.
+- After cleanup the `analytics` database no longer exists; rerun from section 1 to repeat the drill.
+
+## 13. Checklist
+
+- Write the rules down first: each rule needs a name, a predicate and a threshold (such as `1.5 × IQR` or the date window end), all in the report SQL.
+- Find duplicates by grouping and `HAVING count(*) > 1`, ordered by the grouping key; a total row count alone does not tell you which rows are duplicates.
+- Count nulls column by column with `count(*) FILTER (WHERE ... IS NULL)` and include `total_rows` for a sanity check.
+- Probe raw text with `try_cast`; use `CAST` when an error is wanted; check fixed formats with `regexp_matches` and filter with `WHERE NOT`.
+- Put the three domain violations (range, enum, date window) in one `WHERE`; check enum case mismatches separately with a distribution table.
+- Find orphans with `LEFT JOIN ... c.customer_id IS NULL` after excluding rows whose foreign key is NULL.
+- Screen outliers with both IQR and Z-score, and compute mean and median side by side.
+- Re-run the same report after the fix, then rerun the grouped summary to confirm how the numbers change.
+- Clean up the example objects and confirm no databases, tables or background processes are left.
+
+## 14. Limits and common problems
+
+| Limit or problem | Measured behaviour | Handling |
+| --- | --- | --- |
+| `UPDATE` / `DELETE ... RETURNING` | Returns `0A000`; unsupported in this version | Query before and after |
+| `CAST` on a bad value | Returns `22P02`; the script aborts | Probe with `try_cast` first |
+| `quantile_cont` on `VARCHAR` | Returns `42883` | Pass numeric columns only |
+| Malformed regex | Parse-time `22P02` | Check character classes and escapes |
+| Misspelled or dropped table | Returns `42P01` | Confirm the object exists, or rerun section 1 |
+| Negative or zero amount | Range rule fires | Correct or drop by definition |
+| `NOT IN` case sensitivity | `PAID` and `paid` are different values | Normalise case before checking the enum |
+| Duplicate keys | Summaries and joins double-count | Deduplicate on the key before summarising |
+| NULL foreign key | A `LEFT JOIN` flags it too, polluting the orphan count | Exclude `customer_id IS NULL` first |
+| Mean pulled by an outlier | Summary is distorted | Use the median or the outlier-excluded mean |
+| `DISTINCT` directly | Only shows a row-count change, not which rows duplicated | Group and count first, then locate |
+
+- Data quality checks and [Transactions and rollback](/en/tutorial/transactions/) divide the work: this page reads, checks and makes targeted fixes, while transaction boundaries and failed-transaction rollback belong to the transactions page.
+- General error handling patterns (retries, SQLSTATE branching) live in [Client error handling](/en/clients/error-handling/).
+
+## 15. Related
+
+- [Aggregation and grouping](/en/tutorial/aggregation/)
+- [Query patterns](/en/tutorial/query-patterns/)
+- [Ad-hoc analysis](/en/tutorial/ad-hoc-analysis/)
+- [Report queries](/en/tutorial/reporting/)
+- [Casts](/en/tutorial/casts/)
+- [Regular expressions](/en/tutorial/regex/)
+- [JSON and lists](/en/tutorial/json/)
+- [Aggregation and window functions](/en/sql-language/guides/aggregation-and-window/)
+- [Data modification guide](/en/sql-language/guides/data-modification/)
+- [Error codes](/en/appendixes/errors/)
+- [Quick start](/en/tutorial/)

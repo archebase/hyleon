@@ -1,0 +1,391 @@
+---
+title: PURGE
+description: Physically purge dropped objects, removing metadata store rows and dataset data.
+sidebar:
+  order: 120
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`PURGE` is the only statement that physically cleans up and has no undo. It only accepts `dropped` objects, removing metadata store rows, subtree rows and dataset data at the location. The statement returns an `ok` result set, not data rows; output is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+<Diagram
+src="/diagrams/purge.svg"
+darkSrc="/diagrams/purge-dark.svg"
+alt="PURGE syntax diagram"
+/>
+
+## Syntax
+
+```text
+purge = "PURGE" , ( "DATABASE" , [ "IF" , "EXISTS" ] , identifier
+                  | "SCHEMA" , [ "IF" , "EXISTS" ] , qualified_name_1_2
+                  | "TABLE" , [ "IF" , "EXISTS" ] , qualified_name_1_3 ) ;
+```
+
+- `PURGE DATABASE [IF EXISTS] <name>`: purge the database and its subtree.
+- `PURGE SCHEMA [IF EXISTS] <schema or catalog.schema>`: purge a schema and its tables.
+- `PURGE TABLE [IF EXISTS] <table or schema.table or catalog.schema.table>`: purge a single table.
+
+## Parameters
+
+| Parameter | Value | Notes | Error condition |
+| --- | --- | --- | --- |
+| `IF EXISTS` | None | Returns a command tag without error when the object does not exist. | — |
+| `<name>` | identifier; `DATABASE` 1 part, `SCHEMA` 1–2 parts, `TABLE` 1–3 parts | Object to purge; must be `dropped`. | Live or missing object returns `42P01`; too many name parts returns `42601`. |
+
+## Description
+
+`PURGE` is the second step after `DROP`; after it the object is gone and cannot be `RESTORE`d:
+
+- Only `dropped` objects are accepted. `DROP` first, then `PURGE`; a still-live object is rejected with `42P01`.
+- It removes metadata store rows, subtree rows and dataset data at the location.
+- It is restartable: `purge_started_at` is written first, a failed purge leaves the object `dropped`, and repeated runs continue from where they stopped.
+- Partially purged objects cannot be `RESTORE`d (`55000`).
+- If other metadata store rows ( `live` or `dropped`, in any catalog) still point to datasets at the location, `PURGE` refuses to delete data other objects still read.
+- Read-only registrations do not own the location; `PURGE` only ends their registration row and leaves data it does not own.
+
+`PURGE LOCATION` is an old spelling: a location is not an object, so the statement returns `42601` and points to `DROP DATABASE` and `PURGE DATABASE`. `PURGE` is lifecycle DDL and must run under autocommit; inside an explicit transaction it returns `0A000`.
+
+## Common scenarios
+
+### 1. Purge a dropped database
+
+Data remains after `DROP`; drop first, purge physically, and confirm the `pg_database` row is gone:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_purged;
+PURGE DATABASE IF EXISTS analytics_purged;
+CREATE DATABASE analytics_purged LOCATION '/tmp/hyleon-example/db-purged';
+DROP DATABASE analytics_purged;
+PURGE DATABASE analytics_purged;
+SELECT count(*) AS remaining FROM pg_catalog.pg_database WHERE datname = 'analytics_purged';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+```
+
+### 2. Purge a schema
+
+Purging a schema covers the schema and its tables; create `staging` and a table, drop and purge, then confirm only the database and public schema remain in `pg_relations`:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+DROP SCHEMA IF EXISTS analytics.staging;
+PURGE SCHEMA IF EXISTS analytics.staging;
+CREATE SCHEMA analytics.staging;
+CREATE TABLE analytics.staging.events (id BIGINT);
+DROP SCHEMA analytics.staging;
+PURGE SCHEMA analytics.staging;
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics' ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+DROP SCHEMA
+ ok
+----
+(0 rows)
+
+ object_type | schema_name | object_name | state
+-------------+-------------+-------------+-------
+ database    |             | analytics   | live
+ schema      | public      | public      | live
+(2 rows)
+```
+
+### 3. Purge a single table
+
+Table-level purge removes only that table and its dataset:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT);
+DROP TABLE public.events;
+PURGE TABLE public.events;
+SELECT count(*) AS remaining FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+```
+
+### 4. Idempotent purge with IF EXISTS
+
+`IF EXISTS` returns `ok` for a missing name; without it the result is `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+PURGE DATABASE IF EXISTS analytics_retired;
+```
+
+```text
+ ok
+----
+(0 rows)
+```
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+PURGE DATABASE analytics_retired;
+```
+
+```text
+ERROR:  42P01
+```
+
+### 5. Live objects are rejected
+
+A still-`live` object returns `42P01`; `DROP` it first:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+PURGE DATABASE analytics;
+```
+
+```text
+ERROR:  42P01
+```
+
+The correct order is tombstone first, then physical purge:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+### 6. Purge the original database after moving a table
+
+A table can move between databases while its dataset stays at the original location. Purging the original database removes datasets at that location, including data still referenced by rows in another database, so handle moved tables first:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+DROP DATABASE IF EXISTS analytics_archive;
+PURGE DATABASE IF EXISTS analytics_archive;
+CREATE DATABASE analytics_archive LOCATION '/tmp/hyleon-example/db-archive';
+CREATE TABLE analytics_archive.public.events_archive (id BIGINT);
+INSERT INTO analytics_archive.public.events_archive VALUES (1);
+ALTER TABLE analytics_archive.public.events_archive SET SCHEMA analytics.public;
+DROP TABLE analytics.public.events_archive;
+PURGE TABLE analytics.public.events_archive;
+DROP DATABASE analytics_archive;
+PURGE DATABASE analytics_archive;
+SELECT count(*) AS remaining FROM pg_catalog.pg_database WHERE datname = 'analytics_archive';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ ok
+----
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+```
+
+### 7. PURGE LOCATION is an old spelling
+
+A location is not an object; `PURGE LOCATION` returns `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+PURGE LOCATION '/tmp/hyleon-example/db-loc';
+```
+
+```text
+ERROR:  42601
+```
+
+Use database-level tombstone and purge instead.
+
+### 8. Cannot purge inside an explicit transaction
+
+`PURGE` is lifecycle DDL; inside an explicit transaction it returns `0A000` and rollback leaves the object dropped:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_tx;
+PURGE DATABASE IF EXISTS analytics_tx;
+CREATE DATABASE analytics_tx LOCATION '/tmp/hyleon-example/db-tx';
+DROP DATABASE analytics_tx;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+Running PURGE inside an explicit transaction:
+
+```sql
+\set VERBOSITY sqlstate
+BEGIN;
+-- ERROR: 0A000
+PURGE DATABASE analytics_tx;
+```
+
+```text
+BEGIN
+ERROR:  0A000
+```
+
+```sql
+ROLLBACK;
+```
+
+```text
+ROLLBACK
+```
+
+
+### 9. Complete purge order
+
+1. Confirm data is no longer needed and back up or export it.
+2. `DROP DATABASE` / `DROP SCHEMA` / `DROP TABLE` first so objects become `dropped`.
+3. Check `state` in `pg_relations` (`pg_database` lists only `live` databases).
+4. Run `PURGE`; add `IF EXISTS` when scripts must be idempotent.
+5. Verify `pg_relations` afterwards, and check `pg_database` again for a database.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| 42P01 | Object is still `live`, or name missing without `IF EXISTS`. | `DROP` then `PURGE`; add `IF EXISTS` in scripts. |
+| 42601 | `PURGE LOCATION` old spelling, or too many name parts. | Use `DROP DATABASE` + `PURGE DATABASE`. |
+| 0A000 | Lifecycle DDL inside an explicit transaction. | Run outside transactions. |
+| 55000 (on later `RESTORE`) | Object was partially purged. | Cannot restore; treat as purged. |
+| Tables in other databases break after purge | Their dataset lived under the original database location and was removed with it. | `DROP` / `PURGE` those tables before purging the original database. |
+| `PURGE ... IF EXISTS` on a missing name | Idempotent suppression. | Returns `ok` without error. |
+| `pg_database` still lists other databases after purge | Normal. | Use a filtered query to verify the target disappeared. |
+
+## Related
+
+- [DROP DATABASE](/en/sql-language/ddl/drop-database/)
+- [RESTORE](/en/sql-language/ddl/restore/)
+- [CREATE DATABASE](/en/sql-language/ddl/create-database/)

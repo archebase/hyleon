@@ -1,0 +1,878 @@
+---
+title: 漏斗与归因分析
+description: 快速开始：在实测事件表上完成用户名与会话级漏斗、严格顺序与时间窗约束、首末次触点归因、转化耗时与按天分组，并核对 psql 输出与错误码。
+sidebar:
+  order: 66
+---
+
+## 本章范围
+
+完成[聚合与分组](/tutorial/aggregation/)、[窗口函数](/tutorial/window/)与[报表查询](/tutorial/reporting/)后，用本页在一张事件表上走一遍漏斗与归因分析：先定义事件表与口径，再做原始计数、用户名与会话级漏斗、严格顺序与时间窗约束、首末次触点归因、转化耗时与按天分组，最后用校验 SQL 核对结果并清理。聚合与窗口的语法细节见[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)，时间分桶见[时间序列分析](/sql-language/guides/time-series/)。本页示例在 `analytics` 库的 `public` schema 下实际执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 1. 准备数据库与事件表
+
+创建 `analytics` 库并切换进去；`public.funnel_events` 记录八个用户在三天的 28 条漏斗事件，四个步骤 `view` → `cart` → `checkout` → `pay` 各有一个 `step_rank`（1 到 4），`session_id` 标出事件所属会话，`platform` 是用户第一次出现时使用的端：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.funnel_events (
+  event_id BIGINT,
+  user_id VARCHAR,
+  session_id VARCHAR,
+  step VARCHAR,
+  step_rank INTEGER,
+  event_time TIMESTAMP,
+  platform VARCHAR
+);
+INSERT INTO public.funnel_events VALUES
+  (1,  'u1', 's1', 'view',     1, TIMESTAMP '2026-03-01 09:00:00', 'web'),
+  (2,  'u1', 's1', 'cart',     2, TIMESTAMP '2026-03-01 09:02:10', 'web'),
+  (3,  'u1', 's1', 'checkout', 3, TIMESTAMP '2026-03-01 09:03:00', 'web'),
+  (4,  'u1', 's1', 'pay',      4, TIMESTAMP '2026-03-01 09:04:30', 'web'),
+  (5,  'u2', 's2', 'view',     1, TIMESTAMP '2026-03-01 10:00:00', 'app'),
+  (6,  'u2', 's2', 'cart',     2, TIMESTAMP '2026-03-01 10:01:00', 'app'),
+  (7,  'u2', 's3', 'checkout', 3, TIMESTAMP '2026-03-01 10:05:00', 'app'),
+  (8,  'u3', 's4', 'view',     1, TIMESTAMP '2026-03-01 11:00:00', 'web'),
+  (9,  'u3', 's4', 'cart',     2, TIMESTAMP '2026-03-01 11:01:00', 'web'),
+  (10, 'u3', 's4', 'checkout', 3, TIMESTAMP '2026-03-01 11:02:00', 'web'),
+  (11, 'u4', 's5', 'view',     1, TIMESTAMP '2026-03-02 08:00:00', 'app'),
+  (12, 'u4', 's5', 'cart',     2, TIMESTAMP '2026-03-02 08:01:00', 'app'),
+  (13, 'u4', 's5', 'checkout', 3, TIMESTAMP '2026-03-02 08:02:00', 'app'),
+  (14, 'u4', 's5', 'pay',      4, TIMESTAMP '2026-03-02 08:03:00', 'app'),
+  (15, 'u5', 's6', 'view',     1, TIMESTAMP '2026-03-02 09:00:00', 'web'),
+  (16, 'u5', 's6', 'checkout', 3, TIMESTAMP '2026-03-02 09:05:00', 'web'),
+  (17, 'u6', 's7', 'cart',     2, TIMESTAMP '2026-03-02 10:00:00', 'app'),
+  (18, 'u7', 's8', 'view',     1, TIMESTAMP '2026-03-02 11:00:00', 'web'),
+  (19, 'u7', 's8', 'checkout', 3, TIMESTAMP '2026-03-02 11:02:00', 'web'),
+  (20, 'u7', 's8', 'pay',      4, TIMESTAMP '2026-03-02 11:03:00', 'web'),
+  (21, 'u8', 's9', 'view',     1, TIMESTAMP '2026-03-03 09:00:00', 'app'),
+  (22, 'u8', 's9', 'cart',     2, TIMESTAMP '2026-03-03 09:01:30', 'app'),
+  (23, 'u8', 's9', 'checkout', 3, TIMESTAMP '2026-03-03 09:02:00', 'app'),
+  (24, 'u8', 's9', 'pay',      4, TIMESTAMP '2026-03-03 09:04:00', 'app'),
+  (25, 'u2', 's2', 'view',     1, TIMESTAMP '2026-03-03 10:00:00', 'app'),
+  (26, 'u2', 's2', 'cart',     2, TIMESTAMP '2026-03-03 10:01:00', 'app'),
+  (27, 'u3', 's4', 'checkout', 3, TIMESTAMP '2026-03-03 11:00:00', 'web'),
+  (28, 'u3', 's4', 'pay',      4, TIMESTAMP '2026-03-03 11:01:00', 'web');
+SELECT user_id, session_id, step, event_time, platform
+FROM public.funnel_events ORDER BY event_id LIMIT 5;
+SELECT count(*) AS events, count(DISTINCT user_id) AS users, count(DISTINCT session_id) AS sessions
+FROM public.funnel_events;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+    28
+(1 row)
+
+INSERT 0 28
+ user_id | session_id |   step   |     event_time      | platform
+---------+------------+----------+---------------------+----------
+ u1      | s1         | view     | 2026-03-01 09:00:00 | web
+ u1      | s1         | cart     | 2026-03-01 09:02:10 | web
+ u1      | s1         | checkout | 2026-03-01 09:03:00 | web
+ u1      | s1         | pay      | 2026-03-01 09:04:30 | web
+ u2      | s2         | view     | 2026-03-01 10:00:00 | app
+(5 rows)
+
+ events | users | sessions
+--------+-------+----------
+     28 |     8 |        9
+(1 row)
+```
+
+- 28 条事件来自 8 个用户、9 个会话；`u2` 有 `s2` 与 `s3` 两个会话，`u3` 在同一个会话 `s4` 里跨天回来。
+- `CREATE DATABASE` 返回 `ok` 结果集，`USE` 返回 `SET`，建表返回 `CREATE TABLE` 与 `Count` 结果集，`INSERT` 返回 `INSERT 0 28`。
+- `CREATE OR REPLACE TABLE` 让示例块可重复执行，也能替换同名的已删除表（墓碑）。
+- 数据里有三种故意留下的边界：重复步骤（`u2` 在 `s2` 里出现两次 `view`/`cart`、`u3` 在 `s4` 里两次 `checkout`）、跳步（`u5`、`u7` 没经过 `cart`）、跨天回访（`u3` 的 `pay` 在两天后）。
+
+## 2. 口径
+
+写漏斗 SQL 之前先把口径定清楚；同一张表在三种口径下会算出不同的数：
+
+| 项 | 本页口径 | 注意 |
+| --- | --- | --- |
+| 实体 | 用户或会话，一个实体一行 | 先确认“一个人”还是“一次访问” |
+| 步骤 | 按 `step_rank` 从 1 到 4 | 用 `step_rank` 排序，不要按字母序排 `step` |
+| 达标 | 只要出现过该步骤就算到达 | 不要求顺序，顺序另做一节 |
+| 重复 | `count(DISTINCT step_rank)` 去重 | 同一用户重复触发同一步骤只算一次 |
+| 时间窗 | 最后一步落在首步之后 1 小时内 | 用 `INTERVAL 1 HOUR` 比较，不靠排序碰运气 |
+| 归因 | 首末次触点按 `event_time` 取 | 并列事件用 `event_id` 兜底 |
+| 转化 | 到达 `pay` 的用户占到达 `view` 的用户比例 | 分母写进 SQL，别心算 |
+
+原始事件计数（不含口径），先看每一步有多少事件、多少用户：
+
+```sql
+USE analytics;
+SELECT step,
+       count(*) AS events,
+       count(DISTINCT user_id) AS users,
+       count(*) / count(DISTINCT user_id) AS events_per_user
+FROM public.funnel_events
+GROUP BY step
+ORDER BY min(step_rank);
+```
+
+```text
+SET
+   step   | events | users |  events_per_user
+----------+--------+-------+--------------------
+ view     |      8 |     7 | 1.1428571428571428
+ cart     |      7 |     6 | 1.1666666666666667
+ checkout |      8 |     7 | 1.1428571428571428
+ pay      |      5 |     5 |                  1
+(4 rows)
+```
+
+- `step` 的分组顺序用 `ORDER BY min(step_rank)`，按漏斗顺序列出而不是按字母序。
+- 有 8 条 `view` 但只有 7 个用户看过，因为 `u2` 看了两次；`checkout` 同理是 8 条事件、7 个用户（`u3` 在 `s4` 里两次 `checkout`）。
+- 这个计数按步骤汇总全部事件、不区分用户，只回答“一共触发了多少次”，不是漏斗。
+
+## 3. 用户名级漏斗
+
+漏斗按“到达某步的用户数”统计：一个用户只要出现过某一步骤就算到达，重复出现不重复计。先算出每个用户做过几步，再按步骤逐个计数：
+
+```sql
+USE analytics;
+WITH per_user AS (
+  SELECT user_id, count(DISTINCT step_rank) AS steps_done
+  FROM public.funnel_events
+  GROUP BY user_id
+)
+SELECT 1 AS stage_order, 'view' AS stage, count(*) FILTER (WHERE steps_done >= 1) AS users FROM per_user
+UNION ALL SELECT 2, 'cart',     count(*) FILTER (WHERE steps_done >= 2) FROM per_user
+UNION ALL SELECT 3, 'checkout', count(*) FILTER (WHERE steps_done >= 3) FROM per_user
+UNION ALL SELECT 4, 'pay',      count(*) FILTER (WHERE steps_done >= 4) FROM per_user
+ORDER BY stage_order;
+```
+
+```text
+SET
+ stage_order |  stage   | users
+-------------+----------+-------
+           1 | view     |     8
+           2 | cart     |     7
+           3 | checkout |     6
+           4 | pay      |     4
+(4 rows)
+```
+
+- 口径是“做过至少 N 个不同步骤的人”：8 个用户里 7 个做过至少 2 步、6 个做过至少 3 步、4 个做满 4 步。
+- `steps_done >= 2` 包含做过 2 步及以上的人；如果写成 `= 2`，这一行只剩恰好做过 2 步的 1 个用户（`u5`），数字会小。
+- `count(DISTINCT step_rank)` 让同一用户重复的 `view`、同一会话两次 `checkout` 都只算一次；本页没有用户在多个会话里完成同一步骤。
+
+同一批用户看每一步的留存与流失：占比的分母固定为看过 `view` 的用户数，`lead` 取出下一步的人数，差值就是这一步流失的人：
+
+```sql
+USE analytics;
+WITH per_user AS (
+  SELECT user_id, count(DISTINCT step_rank) AS steps_done
+  FROM public.funnel_events
+  GROUP BY user_id
+)
+SELECT stage_order, stage, users,
+       round(100.0 * users / (SELECT count(*) FROM per_user), 1) AS pct_of_view,
+       users - coalesce(lead(users) OVER (ORDER BY stage_order), 0) AS dropped
+FROM (
+  SELECT 1 AS stage_order, 'view' AS stage, count(*) FILTER (WHERE steps_done >= 1) AS users FROM per_user
+  UNION ALL SELECT 2, 'cart',     count(*) FILTER (WHERE steps_done >= 2) FROM per_user
+  UNION ALL SELECT 3, 'checkout', count(*) FILTER (WHERE steps_done >= 3) FROM per_user
+  UNION ALL SELECT 4, 'pay',      count(*) FILTER (WHERE steps_done >= 4) FROM per_user
+) AS stage_counts
+ORDER BY stage_order;
+```
+
+```text
+SET
+ stage_order |  stage   | users | pct_of_view | dropped
+-------------+----------+-------+-------------+---------
+           1 | view     |     8 |         100 |       1
+           2 | cart     |     7 |        87.5 |       1
+           3 | checkout |     6 |          75 |       2
+           4 | pay      |     4 |          50 |       4
+(4 rows)
+```
+
+- `pct_of_view` 是 `DECIMAL` 除法后用 `round(..., 1)` 取一位小数：`view` 8 人 100%，`cart` 7 人 87.5%，`checkout` 6 人 75%，`pay` 4 人 50%。
+- `dropped` 是 `本步人数 - 下一步人数`，最后一步减 0，所以 `pay` 的 `dropped` 是 4 而不是 0；它表示“从 `view` 开始一共有 4 个人停在了 `pay` 之前没转化”，不是“从 `pay` 又走了 4 个人”。
+- `lead(...) OVER (ORDER BY stage_order)` 依赖窗口排序；`ORDER BY` 与最外层一致，输出顺序固定。
+
+把每步的去重事件数与每步的用户一次算清，先看一个用户一行的明细：
+
+```sql
+USE analytics;
+SELECT user_id,
+       count(DISTINCT step_rank) AS steps_done,
+       min(event_time) AS first_seen,
+       max(event_time) AS last_seen
+FROM public.funnel_events
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+```text
+SET
+ user_id | steps_done |     first_seen      |      last_seen
+---------+------------+---------------------+---------------------
+ u1      |          4 | 2026-03-01 09:00:00 | 2026-03-01 09:04:30
+ u2      |          3 | 2026-03-01 10:00:00 | 2026-03-03 10:01:00
+ u3      |          4 | 2026-03-01 11:00:00 | 2026-03-03 11:01:00
+ u4      |          4 | 2026-03-02 08:00:00 | 2026-03-02 08:03:00
+ u5      |          2 | 2026-03-02 09:00:00 | 2026-03-02 09:05:00
+ u6      |          1 | 2026-03-02 10:00:00 | 2026-03-02 10:00:00
+ u7      |          3 | 2026-03-02 11:00:00 | 2026-03-02 11:03:00
+ u8      |          4 | 2026-03-03 09:00:00 | 2026-03-03 09:04:00
+(8 rows)
+```
+
+- `u2` 有 3 步（`view`、`cart`、`checkout`）但没 `pay`；`u5` 只有 2 步（`view`、`checkout`）；`u6` 只有 1 步（`cart`）。
+- `u3` 的 `last_seen` 落在 03-03，因为它在两天后又付了款；按用户统计时跨天回访也算同一个用户。
+- 这张明细是上一节 `steps_done >= N` 的根据：`steps_done` 为 4 的用户有 4 个。
+
+## 4. 会话级漏斗
+
+同一张表换实体就是另一个问题：按会话统计时，`u2` 的 `s2` 与 `s3` 分开算，`u3` 在 `s4` 里跨天也只算一个会话：
+
+```sql
+USE analytics;
+WITH session_steps AS (
+  SELECT session_id, user_id, count(DISTINCT step_rank) AS steps_done
+  FROM public.funnel_events
+  GROUP BY session_id, user_id
+)
+SELECT count(*) AS sessions,
+       count(*) FILTER (WHERE steps_done >= 1) AS view,
+       count(*) FILTER (WHERE steps_done >= 2) AS cart,
+       count(*) FILTER (WHERE steps_done >= 3) AS checkout,
+       count(*) FILTER (WHERE steps_done >= 4) AS pay
+FROM session_steps;
+```
+
+```text
+SET
+ sessions | view | cart | checkout | pay
+----------+------+------+----------+-----
+        9 |    9 |    7 |        5 |   4
+(1 row)
+```
+
+- 9 个会话每个都至少出现过 1 步，所以 `view` 是 9，和用户名级的 8 不同。
+- 会话级的 `cart` 是 7 而不是 9：`s6` 直接跳到 `checkout`、`s8` 也跳过 `cart`，这两个会话只做过 1 步，不满足 `steps_done >= 2`；用户名级的 `cart` 也是 7，因为 `u5`、`u7` 也只做过 1 个不同的步骤。
+- 实体不同数字就不同，报告里要写清按用户还是按会话统计；两种口径的数字不能混在一张表里比较。
+
+## 5. 严格顺序漏斗
+
+上面几节只看“做过哪几步”，不要求顺序。要检查“按 `view` → `cart` → `checkout` → `pay` 依次发生”，用每步的最早时间互相比较，并保留每一步的首个时间：
+
+```sql
+USE analytics;
+WITH t AS (
+  SELECT user_id,
+         min(event_time) FILTER (WHERE step_rank = 1) AS t1,
+         min(event_time) FILTER (WHERE step_rank = 2) AS t2,
+         min(event_time) FILTER (WHERE step_rank = 3) AS t3,
+         min(event_time) FILTER (WHERE step_rank = 4) AS t4
+  FROM public.funnel_events
+  GROUP BY user_id
+)
+SELECT user_id,
+       CASE WHEN t1 IS NOT NULL THEN 1 ELSE 0 END
+       + CASE WHEN t1 IS NOT NULL AND t2 >= t1 THEN 1 ELSE 0 END
+       + CASE WHEN t2 IS NOT NULL AND t3 >= t2 THEN 1 ELSE 0 END
+       + CASE WHEN t3 IS NOT NULL AND t4 >= t3 THEN 1 ELSE 0 END
+       AS ordered_steps,
+       t1, t2, t3, t4
+FROM t
+ORDER BY user_id;
+```
+
+```text
+SET
+ user_id | ordered_steps |         t1          |         t2          |         t3          |         t4
+---------+---------------+---------------------+---------------------+---------------------+---------------------
+ u1      |             4 | 2026-03-01 09:00:00 | 2026-03-01 09:02:10 | 2026-03-01 09:03:00 | 2026-03-01 09:04:30
+ u2      |             3 | 2026-03-01 10:00:00 | 2026-03-01 10:01:00 | 2026-03-01 10:05:00 |
+ u3      |             4 | 2026-03-01 11:00:00 | 2026-03-01 11:01:00 | 2026-03-01 11:02:00 | 2026-03-03 11:01:00
+ u4      |             4 | 2026-03-02 08:00:00 | 2026-03-02 08:01:00 | 2026-03-02 08:02:00 | 2026-03-02 08:03:00
+ u5      |             1 | 2026-03-02 09:00:00 |                     | 2026-03-02 09:05:00 |
+ u6      |             0 |                     | 2026-03-02 10:00:00 |                     |
+ u7      |             2 | 2026-03-02 11:00:00 |                     | 2026-03-02 11:02:00 | 2026-03-02 11:03:00
+ u8      |             4 | 2026-03-03 09:00:00 | 2026-03-03 09:01:30 | 2026-03-03 09:02:00 | 2026-03-03 09:04:00
+(8 rows)
+```
+
+- `ordered_steps` 逐段累加：`u2` 的 `t1`、`t2`、`t3` 都有且依次发生，但 `t4` 为空，得 3；`u5` 的 `t2` 为空，第 2 段不成立，得 1；`u6` 没有 `t1`，得 0。
+- `u5` 的 `t3` 有值但 `t2` 为空，仍然在第 3 段之前就断了；每一段都要求前一段成立。
+- 空时间戳在 psql 里显示为空列，`t4` 为空的行表示该用户从没到过 `pay`。
+- 比较用 `>=`，同一秒内先后完成两步算达标；如果业务要求严格晚于，把这一段改成 `>`，并同步在口径里写明。
+
+把上面的明细汇总成一行计数，用于对比“出现过”和“按顺序到达”的差别：
+
+```sql
+USE analytics;
+WITH t AS (
+  SELECT user_id,
+         min(event_time) FILTER (WHERE step_rank = 1) AS t1,
+         min(event_time) FILTER (WHERE step_rank = 2) AS t2,
+         min(event_time) FILTER (WHERE step_rank = 3) AS t3,
+         min(event_time) FILTER (WHERE step_rank = 4) AS t4
+  FROM public.funnel_events
+  GROUP BY user_id
+)
+SELECT count(*) AS users,
+       count(*) FILTER (WHERE t1 IS NOT NULL) AS view,
+       count(*) FILTER (WHERE t1 IS NOT NULL AND t2 >= t1) AS cart,
+       count(*) FILTER (WHERE t2 IS NOT NULL AND t3 >= t2) AS checkout,
+       count(*) FILTER (WHERE t3 IS NOT NULL AND t4 >= t3) AS pay
+FROM t;
+```
+
+```text
+SET
+ users | view | cart | checkout | pay
+-------+------+------+----------+-----
+     8 |    7 |    5 |        5 |   5
+(1 row)
+```
+
+- 严格顺序下 `cart` 从 7 降到 5：`u5` 与 `u7` 都没做过 `cart`，所以 `t1 IS NOT NULL AND t2 >= t1` 对它们不成立。
+- 严格顺序的 `checkout` 也是 5：`u5` 的 `t2` 为空，所以这一段不成立；`u2` 的 `checkout` 发生在 `cart` 之后，算达标。
+- 严格顺序的 `pay` 是 5 而不是用户名级的 4：`t4 >= t3` 对 `u7` 成立（`u7` 跳过 `cart`，但 `pay` 晚于 `checkout`），而 `u7` 的 `steps_done` 只有 3，不满足“做过 4 步”；两个数字口径不同，不能互相替代。
+
+## 6. 时间窗约束
+
+“按顺序”还不够：用户可能隔了两天才付款。加时间窗要把每一步限制在首步之后的一段时间里；用 `LATERAL` 子查询为每个会话的 `view` 找窗口内的下一事件：
+
+```sql
+USE analytics;
+SELECT p.user_id, p.session_id, p.t0, c.t2, k.t3, y.t4
+FROM (
+  SELECT session_id, user_id, min(event_time) AS t0
+  FROM public.funnel_events
+  WHERE step_rank = 1
+  GROUP BY session_id, user_id
+) AS p
+LEFT JOIN LATERAL (
+  SELECT min(e.event_time) AS t2
+  FROM public.funnel_events AS e
+  WHERE e.session_id = p.session_id AND e.step_rank = 2
+    AND e.event_time >= p.t0 AND e.event_time < p.t0 + INTERVAL 1 HOUR
+) AS c ON true
+LEFT JOIN LATERAL (
+  SELECT min(e.event_time) AS t3
+  FROM public.funnel_events AS e
+  WHERE e.session_id = p.session_id AND e.step_rank = 3
+    AND e.event_time >= p.t0 AND e.event_time < p.t0 + INTERVAL 1 HOUR
+) AS k ON true
+LEFT JOIN LATERAL (
+  SELECT min(e.event_time) AS t4
+  FROM public.funnel_events AS e
+  WHERE e.session_id = p.session_id AND e.step_rank = 4
+    AND e.event_time >= p.t0 AND e.event_time < p.t0 + INTERVAL 1 HOUR
+) AS y ON true
+ORDER BY p.user_id, p.session_id;
+```
+
+```text
+SET
+ user_id | session_id |         t0          |         t2          |         t3          |         t4
+---------+------------+---------------------+---------------------+---------------------+---------------------
+ u1      | s1         | 2026-03-01 09:00:00 | 2026-03-01 09:02:10 | 2026-03-01 09:03:00 | 2026-03-01 09:04:30
+ u2      | s2         | 2026-03-01 10:00:00 | 2026-03-01 10:01:00 |                     |
+ u3      | s4         | 2026-03-01 11:00:00 | 2026-03-01 11:01:00 | 2026-03-01 11:02:00 |
+ u4      | s5         | 2026-03-02 08:00:00 | 2026-03-02 08:01:00 | 2026-03-02 08:02:00 | 2026-03-02 08:03:00
+ u5      | s6         | 2026-03-02 09:00:00 |                     | 2026-03-02 09:05:00 |
+ u7      | s8         | 2026-03-02 11:00:00 |                     | 2026-03-02 11:02:00 | 2026-03-02 11:03:00
+ u8      | s9         | 2026-03-03 09:00:00 | 2026-03-03 09:01:30 | 2026-03-03 09:02:00 | 2026-03-03 09:04:00
+(7 rows)
+```
+
+- 只从 `view` 出发（`WHERE step_rank = 1`），所以没有 `view` 的 `s7` 不出现；`u2` 只有 `s2` 一个会话出现过 `view`，`s3` 也不出现。
+- `u3` 的 `t4` 为空：它的 `pay` 在两天后，落在了 `t0 + INTERVAL 1 HOUR` 之外；`u2` 的 `s2` 在 `u2` 回访后仍没有 `pay`。
+- `u5`、`u7` 的 `t2` 为空但 `t3` 有值：两个会话跳过 `cart`，但 `checkout` 仍落在 `view` 之后 1 小时内。本节的窗口只限定“距首步多久”，不要求步骤连续；要严格连续，把每个 `LATERAL` 的下界从 `p.t0` 换成上一步的时间。
+- `LEFT JOIN LATERAL ... ON true` 让没有匹配的会话也保留一行并填 NULL；换成 `INNER JOIN` 就只留走完全程的会话。
+
+按窗口收窄到 1 分钟，可以看到时间窗对漏斗的影响：
+
+```sql
+USE analytics;
+SELECT p.user_id, p.session_id, p.t0, c.t2, k.t3
+FROM (
+  SELECT session_id, user_id, min(event_time) AS t0
+  FROM public.funnel_events
+  WHERE step_rank = 1
+  GROUP BY session_id, user_id
+) AS p
+LEFT JOIN LATERAL (
+  SELECT min(e.event_time) AS t2
+  FROM public.funnel_events AS e
+  WHERE e.session_id = p.session_id AND e.step_rank = 2
+    AND e.event_time >= p.t0 AND e.event_time < p.t0 + INTERVAL 1 MINUTE
+) AS c ON true
+LEFT JOIN LATERAL (
+  SELECT min(e.event_time) AS t3
+  FROM public.funnel_events AS e
+  WHERE e.session_id = p.session_id AND e.step_rank = 3
+    AND e.event_time >= p.t0 AND e.event_time < p.t0 + INTERVAL 1 MINUTE
+) AS k ON true
+ORDER BY p.user_id, p.session_id;
+```
+
+```text
+SET
+ user_id | session_id |         t0          | t2 | t3
+---------+------------+---------------------+----+----
+ u1      | s1         | 2026-03-01 09:00:00 |    |
+ u2      | s2         | 2026-03-01 10:00:00 |    |
+ u3      | s4         | 2026-03-01 11:00:00 |    |
+ u4      | s5         | 2026-03-02 08:00:00 |    |
+ u5      | s6         | 2026-03-02 09:00:00 |    |
+ u7      | s8         | 2026-03-02 11:00:00 |    |
+ u8      | s9         | 2026-03-03 09:00:00 |    |
+(7 rows)
+```
+
+- 所有会话的 `cart` 与 `checkout` 都在 `view` 后 1 分钟以上（`u1` 的 `cart` 在 2 分 10 秒，`u2` 与 `u3` 的 `cart` 正好 1 分 00 秒），所以 1 分钟窗口下 `t2`、`t3` 全部为空。
+- 窗口是左闭右开 `>= t0 AND < t0 + INTERVAL`，正好等于 1 分钟的事件不算在内；要包含边界把 `<` 改成 `<=`。
+- 用不同的 `INTERVAL` 就能得到同一批数据的多种时间窗结果，口径里要写明窗口长度。
+
+## 7. 首末次触点归因
+
+归因回答“转化该记到哪个渠道头上”。`arg_min` 取最早事件对应的值、`arg_max` 取最晚事件对应的值，两者都能直接当聚合函数用：
+
+```sql
+USE analytics;
+SELECT user_id,
+       arg_min(platform, event_time) AS first_platform,
+       arg_max(platform, event_time) AS last_platform,
+       arg_min(step, event_time) AS first_step,
+       arg_max(step, event_time) AS last_step
+FROM public.funnel_events
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+```text
+SET
+ user_id | first_platform | last_platform | first_step | last_step
+---------+----------------+---------------+------------+-----------
+ u1      | web            | web           | view       | pay
+ u2      | app            | app           | view       | cart
+ u3      | web            | web           | view       | pay
+ u4      | app            | app           | view       | pay
+ u5      | web            | web           | view       | checkout
+ u6      | app            | app           | cart       | cart
+ u7      | web            | web           | view       | pay
+ u8      | app            | app           | view       | pay
+(8 rows)
+```
+
+- 本页数据里每个用户只在一个端出现过，`first_platform` 与 `last_platform` 相同；跨端用户两者才会不同。
+- `arg_min(step, event_time)` 是“首次触点的步骤”，`arg_max` 是“最后一步”；`u2` 停在 `cart`，`u5` 停在 `checkout`，`u6` 只有 `cart`。
+- 两个事件 `event_time` 相同时 `arg_min`/`arg_max` 取哪个是不确定的；真实数据里用 `event_time, event_id` 之类附上唯一的次序字段。
+
+把“首末次触点”与“是否转化”连起来：先算每个用户的首末次触点和步数，再用 `arg_min`/`arg_max` 的判断标出是否到达 `pay`，最后按平台汇总：
+
+```sql
+USE analytics;
+WITH first_touch AS (
+  SELECT user_id, arg_min(platform, event_time) AS first_platform
+  FROM public.funnel_events
+  GROUP BY user_id
+), converted AS (
+  SELECT DISTINCT user_id
+  FROM public.funnel_events
+  WHERE step = 'pay'
+)
+SELECT f.first_platform,
+       count(*) AS users,
+       count(*) FILTER (WHERE c.user_id IS NOT NULL) AS converted,
+       round(100.0 * count(*) FILTER (WHERE c.user_id IS NOT NULL) / count(*), 1) AS conversion_pct
+FROM first_touch AS f
+LEFT JOIN converted AS c ON c.user_id = f.user_id
+GROUP BY f.first_platform
+ORDER BY f.first_platform;
+```
+
+```text
+SET
+ first_platform | users | converted | conversion_pct
+----------------+-------+-----------+----------------
+ app            |     4 |         2 |             50
+ web            |     4 |         3 |             75
+(2 rows)
+```
+
+- 按首触点归因：`web` 带来 4 个用户、3 个转化、转化率 75%；`app` 4 个用户、2 个转化、50%。
+- `converted` 用 `SELECT DISTINCT user_id ... WHERE step = 'pay'` 去重，再用 `LEFT JOIN` 挂回去；不能直接把 `count(*)` 当转化数，否则重复的 `pay` 会多算。
+- 转化标记用 `c.user_id IS NOT NULL` 判断，`count(*) FILTER (...)` 只数满足条件的行；写成 `count(c.user_id)` 结果相同，它同样忽略 NULL。
+
+同一批数据换“最后一步”做归因，与首触点对照：
+
+```sql
+USE analytics;
+WITH last_touch AS (
+  SELECT user_id,
+         arg_max(platform, event_time) AS last_platform,
+         count(DISTINCT step_rank) AS steps_done
+  FROM public.funnel_events
+  GROUP BY user_id
+)
+SELECT last_platform,
+       count(*) AS users,
+       count(*) FILTER (WHERE steps_done >= 4) AS pay_users,
+       round(100.0 * count(*) FILTER (WHERE steps_done >= 4) / count(*), 1) AS pay_pct
+FROM last_touch
+GROUP BY last_platform
+ORDER BY last_platform;
+```
+
+```text
+SET
+ last_platform | users | pay_users | pay_pct
+---------------+-------+-----------+---------
+ app           |     4 |         2 |      50
+ web           |     4 |         2 |      50
+(2 rows)
+```
+
+- 本页每个用户只有一个端，`last_platform` 与 `first_platform` 相同，但两次汇总的 `web` 转化数不同（3 与 2）：末触点表用 `steps_done >= 4` 判转化，首触点是“出现过 `pay`”，定义不同结果就不同；报告里要固定口径。
+- `steps_done >= 4` 复用第 3 节的口径（出现过四步），和严格顺序的 `pay` 不是同一个数；`u7` 只做过 3 步但付过款，所以在严格顺序的 `pay` 里算、在这里不算。
+- 归因与漏斗共用一张事实表时，先在第 2 节的口径里写清“记首触点还是末触点”。
+
+## 8. 转化耗时
+
+从首步到转化隔了多久，用 `date_diff` 算秒数、用 `filter` 子句取首末时间：
+
+```sql
+USE analytics;
+SELECT session_id, user_id,
+       min(event_time) FILTER (WHERE step_rank = 1) AS t_view,
+       min(event_time) FILTER (WHERE step_rank = 3) AS t_checkout,
+       max(event_time) FILTER (WHERE step_rank = 4) AS t_pay,
+       date_diff('second', min(event_time) FILTER (WHERE step_rank = 1), max(event_time) FILTER (WHERE step_rank = 4)) AS seconds_to_pay
+FROM public.funnel_events
+GROUP BY session_id, user_id
+HAVING max(event_time) FILTER (WHERE step_rank = 4) IS NOT NULL
+ORDER BY session_id;
+```
+
+```text
+SET
+ session_id | user_id |       t_view        |     t_checkout      |        t_pay        | seconds_to_pay
+------------+---------+---------------------+---------------------+---------------------+----------------
+ s1         | u1      | 2026-03-01 09:00:00 | 2026-03-01 09:03:00 | 2026-03-01 09:04:30 |            270
+ s4         | u3      | 2026-03-01 11:00:00 | 2026-03-01 11:02:00 | 2026-03-03 11:01:00 |         172860
+ s5         | u4      | 2026-03-02 08:00:00 | 2026-03-02 08:02:00 | 2026-03-02 08:03:00 |            180
+ s8         | u7      | 2026-03-02 11:00:00 | 2026-03-02 11:02:00 | 2026-03-02 11:03:00 |            180
+ s9         | u8      | 2026-03-03 09:00:00 | 2026-03-03 09:02:00 | 2026-03-03 09:04:00 |            240
+(5 rows)
+```
+
+- `HAVING max(...) IS NOT NULL` 只留付过款的会话；`s2`、`s3`、`s6`、`s7` 没有 `pay`，不在结果里。
+- `s4` 的 `pay` 跨了两天，所以 `seconds_to_pay` 是 172860（两天零 60 秒）；同一个会话跨天回访时耗时会被拉大，看中位数比看平均数稳。
+- `min(...) FILTER (...)` 在没有对应步骤时是 NULL；如果某会话只有 `pay` 没有 `view`，`seconds_to_pay` 会是 NULL，需要用 `HAVING` 或 `coalesce` 处理。
+
+把耗时按平台汇总，用 `median` 看中位数、用 `min`/`max` 看两端：
+
+```sql
+USE analytics;
+SELECT platform,
+       count(*) AS users,
+       median(seconds_to_pay) AS median_seconds_to_pay
+FROM (
+  SELECT user_id,
+         arg_min(platform, event_time) AS platform,
+         date_diff('second', min(event_time) FILTER (WHERE step = 'view'),
+                             max(event_time) FILTER (WHERE step = 'pay')) AS seconds_to_pay
+  FROM public.funnel_events
+  GROUP BY user_id
+  HAVING max(event_time) FILTER (WHERE step = 'pay') IS NOT NULL
+) AS t
+GROUP BY platform
+ORDER BY platform;
+```
+
+```text
+SET
+ platform | users | median_seconds_to_pay
+----------+-------+-----------------------
+ app      |     2 |                   210
+ web      |     3 |                   270
+(2 rows)
+```
+
+- 按首触点平台分组后，`app` 的 2 个转化用户耗时中位数 210 秒，`web` 的 3 个是 270 秒。
+- 内层 `HAVING` 先过滤掉没转化的用户，外层 `median` 只对转化用户求中位数；顺序反过来会把 0 或 NULL 混进统计。
+- `date_diff('second', 起点, 终点)` 的单位是秒，结果为 BIGINT；要小时或分钟就换单位字符串。
+
+也可以按会话直接看时长分布（以 `INTERVAL` 显示）：
+
+```sql
+USE analytics;
+WITH session_span AS (
+  SELECT session_id,
+         max(event_time) FILTER (WHERE step_rank = 4)
+           - min(event_time) FILTER (WHERE step_rank = 1) AS pay_span
+  FROM public.funnel_events
+  GROUP BY session_id
+  HAVING max(event_time) FILTER (WHERE step_rank = 4) IS NOT NULL
+)
+SELECT count(*) AS paying_sessions,
+       median(pay_span) AS median_pay_span,
+       min(pay_span) AS fastest_pay,
+       max(pay_span) AS slowest_pay
+FROM session_span;
+```
+
+```text
+SET
+ paying_sessions | median_pay_span | fastest_pay |   slowest_pay
+-----------------+-----------------+-------------+-----------------
+               5 | 00:04:00        | 00:03:00    | 2 days 00:01:00
+(1 row)
+```
+
+- `TIMESTAMP` 相减得到 `INTERVAL`，`median` 可以直接算 `INTERVAL` 中位数；显示形态随时间跨度变化（分钟用 `00:04:00`，跨天用 `2 days 00:01:00`）。
+- `fastest_pay` 与 `slowest_pay` 是 5 个付费会话的两端，`s4` 的跨天耗时把最大值拉到 2 天。
+- 时间戳相减不带时区；跨时区数据要先换算到同一时区再统计。
+
+## 9. 按天分组
+
+按天看首步与转化，先算每个用户的首次出现日期，再关联其首次付款时间，按“是否当天付费”分组：
+
+```sql
+USE analytics;
+WITH first_day AS (
+  SELECT user_id, min(event_time)::DATE AS cohort_day
+  FROM public.funnel_events
+  GROUP BY user_id
+), paid AS (
+  SELECT user_id, min(event_time) AS paid_at
+  FROM public.funnel_events
+  WHERE step = 'pay'
+  GROUP BY user_id
+)
+SELECT f.cohort_day,
+       count(*) AS users,
+       count(*) FILTER (WHERE p.user_id IS NOT NULL) AS paid_users,
+       count(*) FILTER (WHERE p.paid_at < (f.cohort_day + 1)::TIMESTAMP) AS paid_same_day
+FROM first_day AS f
+LEFT JOIN paid AS p ON p.user_id = f.user_id
+GROUP BY f.cohort_day
+ORDER BY f.cohort_day;
+```
+
+```text
+SET
+ cohort_day | users | paid_users | paid_same_day
+------------+-------+------------+---------------
+ 2026-03-01 |     3 |          2 |             1
+ 2026-03-02 |     4 |          2 |             2
+ 2026-03-03 |     1 |          1 |             1
+(3 rows)
+```
+
+- 03-01 有 3 个用户、2 个付费、只有 1 个当天付费：`u3` 在 03-01 首次出现，两天后才付款。
+- 03-02 的 4 个用户里 2 个付费且都在当天；03-03 只有 `u8`，当天付费。
+- `::DATE` 把时间戳截到日期，`(cohort_day + 1)::TIMESTAMP` 是次日零点的边界，用来判断“是否当天”。
+- 按天分组的时间桶用日期列；带时区的时间戳要先 `AT TIME ZONE` 换算再截断，方法见[时间序列分析](/sql-language/guides/time-series/)。
+
+按天看每天的步骤流水，用 `strftime` 把事件时间截到天：
+
+```sql
+USE analytics;
+SELECT strftime(event_time, '%Y-%m-%d') AS day,
+       count(*) AS events,
+       count(DISTINCT user_id) AS users,
+       count(DISTINCT session_id) AS sessions
+FROM public.funnel_events
+GROUP BY day
+ORDER BY day;
+```
+
+```text
+SET
+    day     | events | users | sessions
+------------+--------+-------+----------
+ 2026-03-01 |     10 |     3 |        4
+ 2026-03-02 |     10 |     4 |        4
+ 2026-03-03 |      8 |     3 |        3
+(3 rows)
+```
+
+- 03-01 的 10 条事件来自 3 个用户、4 个会话；03-03 的 8 条事件来自 3 个用户、3 个会话（`u2` 的 `s2` 与 `u3` 的 `s4` 回访，两个会话各多一条）。
+- `strftime` 返回文本，按它分组前确认格式是零填充的日期；直接用 `event_time::DATE` 分组得到的是日期类型，显示相同但排序更稳。
+
+## 10. 校验 SQL 与常见错误
+
+交付前用几条核对查询确认上一节的数字对得上：事件总数、覆盖的会话数，以及每个用户是否在多个会话中触达同一步骤：
+
+```sql
+USE analytics;
+SELECT count(*) AS events,
+       count(DISTINCT session_id) AS sessions,
+       count(*) FILTER (WHERE step = 'pay') AS pay_events
+FROM public.funnel_events;
+
+SELECT user_id,
+       count(DISTINCT session_id) AS sessions,
+       count(DISTINCT CASE WHEN step_rank = 1 THEN session_id END) AS sessions_with_view
+FROM public.funnel_events
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+```text
+SET
+ events | sessions | pay_events
+--------+----------+------------
+     28 |        9 |          5
+(1 row)
+
+ user_id | sessions | sessions_with_view
+---------+----------+--------------------
+ u1      |        1 |                  1
+ u2      |        2 |                  1
+ u3      |        1 |                  1
+ u4      |        1 |                  1
+ u5      |        1 |                  1
+ u6      |        1 |                  0
+ u7      |        1 |                  1
+ u8      |        1 |                  1
+(8 rows)
+```
+
+- 28 条事件、9 个会话与第 1 节准备块末尾的计数一致；`pay_events` 为 5，和原始事件计数里的 `pay` 一致。
+- `u2` 有 2 个会话，其中只有 `s2` 有 `view`；`u6` 的 1 个会话没有 `view`。这些就是按会话统计与按用户统计会分叉的实体。
+- 校验用的聚合再跑一遍，确认 `count(DISTINCT ...)` 的去重列与分组口径都写对了。
+
+常见错误一：查询里引用了不存在的列（把 `event_time` 写成 `event_at`），在绑定阶段报 `42703`，报错信息里带出具体列名：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT user_id, arg_min(platform, event_at) AS first_platform
+FROM public.funnel_events
+GROUP BY user_id;
+-- ERROR: 42703
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+常见错误二：`arg_min` 只接受两个参数，写成 `arg_min(platform, event_time, 'asc')` 多了第三个参数，返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT user_id, arg_min(platform, event_time, 'asc') AS first_platform
+FROM public.funnel_events
+GROUP BY user_id;
+-- ERROR: 22P02
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+常见错误三：`SELECT` 里出现非聚合列又没有写进 `GROUP BY`，返回 `42804`，而不是把结果悄悄截到一行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT user_id, count(*) AS events
+FROM public.funnel_events;
+-- ERROR: 42804
+```
+
+```text
+SET
+ERROR:  42804
+```
+
+- `42703` 是列名写错（`event_at` 不存在），先对照表定义的列名。
+- `22P02` 是参数个数非法，`arg_min` 只接受 `(值, 排序键)` 两个参数。
+- `42804` 是非聚合列既不在 `GROUP BY` 也不在聚合里，补 `GROUP BY` 或改聚合。
+- 三个错误都只标在真正报错的那句上方，同块里 `USE analytics` 与 `\set` 照常成功；输出块里的 `SET` 来自 `USE analytics`，`\set` 是 psql 元命令，本身不产生结果。
+
+## 11. 核对与清理
+
+统计示例结束时核对行数，然后删掉示例表；保留一份事件数据在别的库时不要连带 `PURGE`：
+
+```sql
+USE analytics;
+SELECT count(*) AS events,
+       count(DISTINCT user_id) AS users
+FROM public.funnel_events;
+
+DROP TABLE IF EXISTS public.funnel_events;
+```
+
+```text
+SET
+ events | users
+--------+-------
+     28 |     8
+(1 row)
+
+DROP TABLE
+```
+
+- 清理前确认 `events` 与 `users` 仍是 28 与 8，说明前面的示例没有意外删写数据。
+- `DROP TABLE` 只把对象标为 dropped，数据与目录清理用 `PURGE`；示例表在 `analytics` 库里，结束后可重新建。
+
+## 12. 检查清单
+
+- 口径写在 SQL 前面：实体是用户还是会话、达标是先做过还是按顺序、时间窗长度、归因记首触点还是末触点。
+- 每个查询都有 `ORDER BY` 或单行聚合，结果确定。
+- 重复事件用 `count(DISTINCT step_rank)` 去重；`arg_min`/`arg_max` 在时间并列时有确定的次序字段兜底。
+- 严格顺序用每步最早时间逐段比较；时间窗用半开区间 `>= ... AND < ...`。
+- 转化率的分母写进 SQL，不心算；分子分母口径在正文写明。
+- 时间列用 `date_diff`/`::DATE` 显式换算，跨天与跨时区的行为写进口径。
+- 示例执行完清理演示表；输出全部来自 psql 实测并去掉行尾空格。
+
+## 13. 限制与常见问题
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 无原生漏斗函数 | 漏斗只能用聚合与窗口拼 | 按本页的第 3 到第 6 节写 CTE，把口径写进注释 |
+| 同一用户重复步骤不计重复 | `count(DISTINCT ...)` 会合并重复 | 要看重复次数就不用去重，单独统计 |
+| `arg_min`/`arg_max` 并列不确定 | 同一时间的事件取值不稳定 | 加 `event_id` 等唯一的次序键作排序依据 |
+| 时间窗按 `INTERVAL` 比较 | 边界恰好等于窗口长度时是否算入由 `>=`/`<` 决定 | 口径里写明边界，比较用半开区间 |
+| `TIMESTAMP` 不带时区 | 跨时区数据的分桶与耗时可能偏 | 先 `AT TIME ZONE` 换算到同一时区再统计 |
+| 事件表无主键 | 重复灌入同一条事件会被统计两次 | 用 `event_id` 去重，或写入前做幂等 |
+| 空结果集 | 没有事件时按用户分组返回 0 行，`UNION ALL` 的步骤行不会自动补齐 | 用常量步骤表 `LEFT JOIN` 事件表补零行 |
+
+| 问题 | 回答 |
+| --- | --- |
+| 为什么用户名级漏斗的 `view` 是 8 而不是 7 | 8 个用户至少做过 1 步，7 个用户做过 `view`；按 `steps_done >= 1` 计数得到 8，按出现过 `view` 是 7 |
+| 为什么严格顺序和 `steps_done >= N` 数字不同 | `steps_done` 只看做过几步，严格顺序还要每步的时间依次递增 |
+| `LATERAL` 和普通 `JOIN` 有什么区别 | `LATERAL` 子查询里可以引用左侧当前行的列，用来做按会话的时间窗匹配 |
+| 漏斗里怎么定义“转化” | 到达最后一步且满足口径（顺序、时间窗）的实体数除以进入漏斗的实体数 |
+| 需要按周或按分桶看怎么办 | 用 `date_trunc('week', ...)`、`time_bucket(...)` 或 `strftime` 分桶，方法见[时间序列分析](/sql-language/guides/time-series/) |
+| 能不能一次查出所有步骤的转化率 | 能用 `CROSS JOIN` 常量步骤表加 `FILTER` 子句拼成一行多列 |
+
+## 14. 相关
+
+- [聚合与分组](/tutorial/aggregation/)
+- [窗口函数](/tutorial/window/)
+- [报表查询](/tutorial/reporting/)
+- [查询写法](/tutorial/query-patterns/)
+- [会话划分与序列分析](/tutorial/session-patterns/)：用窗口函数给乱序事件划分会话、统计时长与路径。
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)
+- [时间序列分析](/sql-language/guides/time-series/)
+- [空值完整指南](/sql-language/guides/null-semantics/)
+- [错误码](/appendixes/errors/)
+- [快速开始](/tutorial/)

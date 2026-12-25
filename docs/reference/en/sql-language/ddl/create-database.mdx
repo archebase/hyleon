@@ -1,0 +1,378 @@
+---
+title: CREATE DATABASE
+description: Create a database, registering storage location, read-only ownership and remote endpoint.
+sidebar:
+  order: 10
+---
+
+import Diagram from '@components/Diagram.astro';
+
+`CREATE DATABASE` registers a database in the metadata store. Once registered it appears in `pg_database` and can hold schemas and tables directly. The statement returns an `ok` result set, not data rows; output is captured with `psql -X -P pager=off` and trailing spaces stripped.
+
+<Diagram
+src="/diagrams/create-database.svg"
+darkSrc="/diagrams/create-database-dark.svg"
+alt="CREATE DATABASE syntax diagram"
+/>
+
+## Syntax
+
+```text
+create_database = "CREATE" , "DATABASE" , [ "IF" , "NOT" , "EXISTS" ] , identifier
+                , [ "LOCATION" , string ]
+                , [ "WITH" , "(" , database_option , { "," , database_option } , ")" ] ;
+
+database_option = "READ_ONLY" , "=" , boolean
+                | "ENDPOINT" , "=" , string ;
+```
+
+- `CREATE DATABASE <name>`: omits `LOCATION`; the location is derived from the deployment default storage location.
+- `CREATE DATABASE <name> LOCATION '<uri>'`: explicitly sets a local directory or remote namespace.
+- `CREATE DATABASE IF NOT EXISTS <name> ...`: idempotent for the same name and location; a different location still errors.
+- `CREATE DATABASE ... WITH (READ_ONLY = <bool>)`: registers a read-only copy.
+- `CREATE DATABASE ... WITH (ENDPOINT = '<endpoint>')`: registers a remote database and records its endpoint.
+
+## Parameters
+
+| Parameter | Notes |
+| --- | --- |
+| `IF NOT EXISTS` | Returns `ok` when the same name and location already exist; a different location or an existing live object with the name returns `42P07`. |
+| `<name>` | Single identifier, optionally double-quoted. |
+| `LOCATION '<uri>'` | Single-quoted string: local directory, object-storage namespace or remote URI; omitted means derived from the default location. |
+| `READ_ONLY = <bool>` | Boolean text accepting `true/false`, `on/off`, `yes/no`, `t/f`, `1/0` case-insensitively; a plain string returns `42601`. |
+| `ENDPOINT = '<endpoint>'` | Single-quoted string. Registers a remote database and stores the value in `pg_database.endpoint`. |
+
+## Description
+
+A database's storage location is its identity. The catalog enforces uniqueness on normalised locations: one read-write registration per location, plus an optional `READ_ONLY = true` copy. A read-only copy does not own the location and does not write data; writes return `25006`.
+
+Locations are normalised first: trailing separators, `.` components, repeated separators and file URIs all resolve to the same directory. Thus `/tmp/hyleon-example/analytics`, `/tmp/hyleon-example/analytics/` and `file:///tmp/hyleon-example/analytics` are the same database location.
+
+Lifecycle and catalog state are linked:
+
+- `DROP DATABASE` keeps the metadata store row and marks the object `dropped` (tombstone).
+- Recreating the same name in tombstone state is rejected with `42P07`; `RESTORE` or `PURGE` first.
+- `RESTORE` returns the object to live; `PURGE` physically removes data and deletes the metadata store row.
+
+Creating a database is lifecycle DDL and must run under autocommit; inside an explicit transaction it returns `0A000`. `WITH` accepts only `READ_ONLY` and `ENDPOINT`; other keys return `42601`.
+
+## Common scenarios
+
+### 1. Create a local database
+
+Create `analytics_demo`, add a `raw` schema and table, insert one row, then inspect the database state:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_demo;
+PURGE DATABASE IF EXISTS analytics_demo;
+CREATE DATABASE analytics_demo LOCATION '/tmp/hyleon-example/db-demo';
+CREATE SCHEMA analytics_demo.raw;
+CREATE TABLE analytics_demo.raw.events (id BIGINT, kind VARCHAR);
+INSERT INTO analytics_demo.raw.events VALUES (1, 'login');
+SELECT id, kind FROM analytics_demo.raw.events ORDER BY id;
+SELECT datname, state, storage, ownership, endpoint FROM pg_catalog.pg_database WHERE datname = 'analytics_demo';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+    datname     | state | storage | ownership | endpoint
+----------------+-------+---------+-----------+----------
+ analytics_demo | live  | local   | managed   |
+(1 row)
+```
+
+`pg_database` reports `storage = local`, `ownership = managed` and state `live`; paths resolve on the server, not the client machine.
+
+### 2. Omit LOCATION to use the default location
+
+Without `LOCATION` the server derives the location from the deployment default storage location plus the database name:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_default_demo;
+PURGE DATABASE IF EXISTS analytics_default_demo;
+CREATE DATABASE analytics_default_demo;
+SELECT datname, state, location FROM pg_catalog.pg_database WHERE datname = 'analytics_default_demo';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+        datname         | state |                       location
+------------------------+-------+-------------------------------------------------------
+ analytics_default_demo | live  | /tmp/hyleon-example/defaults/analytics_default_demo
+(1 row)
+```
+
+The `location` comes from the deployment default (the example environment uses `/tmp/hyleon-example/defaults`); compare with actual deployment configuration in production.
+
+### 3. Idempotent initialisation in deployment scripts
+
+`IF NOT EXISTS` is idempotent only for the same name and location:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics_demo LOCATION '/tmp/hyleon-example/db-demo';
+```
+
+```text
+ ok
+----
+(0 rows)
+```
+
+The same name with a different location still returns `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P07
+CREATE DATABASE IF NOT EXISTS analytics_demo LOCATION '/tmp/hyleon-example/db-demo-other';
+```
+
+```text
+ERROR:  42P07
+```
+
+Creating the same name without `IF NOT EXISTS` also returns `42P07`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P07
+CREATE DATABASE analytics_demo LOCATION '/tmp/hyleon-example/db-demo';
+```
+
+```text
+ERROR:  42P07
+```
+
+### 4. Register a remote database on object storage
+
+For data on object storage, set `LOCATION` to the object-storage namespace and `ENDPOINT` to the access endpoint:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS remote_lake;
+PURGE DATABASE IF EXISTS remote_lake;
+CREATE DATABASE remote_lake LOCATION 's3://lakehouse/analytics' WITH (ENDPOINT = 'http://127.0.0.1:9000', READ_ONLY = false);
+SELECT datname, storage, ownership, endpoint, state FROM pg_catalog.pg_database WHERE datname = 'remote_lake';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname   | storage | ownership  |       endpoint        | state
+-------------+---------+------------+-----------------------+-------
+ remote_lake | remote  | read-write | http://127.0.0.1:9000 | live
+(1 row)
+```
+
+`storage` is `remote`, `ownership` is `read-write`, `endpoint` stores the registered value and state is `live`.
+
+### 5. Register a read-only copy
+
+When the location already has a read-write registration, add a read-only copy on the same location:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics_ro;
+PURGE DATABASE IF EXISTS analytics_ro;
+DROP DATABASE IF EXISTS analytics_src;
+PURGE DATABASE IF EXISTS analytics_src;
+CREATE DATABASE analytics_src LOCATION '/tmp/hyleon-example/db-src';
+CREATE DATABASE analytics_ro LOCATION '/tmp/hyleon-example/db-src' WITH (READ_ONLY = true);
+SELECT datname, state, storage, ownership, endpoint FROM pg_catalog.pg_database WHERE datname IN ('analytics_src','analytics_ro') ORDER BY datname;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+    datname    | state | storage | ownership | endpoint
+---------------+-------+---------+-----------+----------
+ analytics_ro  | live  | local   | read-only |
+ analytics_src | live  | local   | managed   |
+(2 rows)
+```
+
+The read-only copy has `ownership = read-only`; writes inside it return `25006`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_test (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+### 6. Tombstone lifecycle
+
+After `DROP DATABASE` the metadata store row is `dropped`; recreating the same name returns `42P07`. To keep data, `RESTORE`; when data is no longer needed, `DROP` + `PURGE`:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_demo;
+PURGE DATABASE IF EXISTS analytics_demo;
+CREATE DATABASE analytics_demo LOCATION '/tmp/hyleon-example/db-demo';
+DROP DATABASE analytics_demo;
+-- ERROR: 42P07
+CREATE DATABASE analytics_demo LOCATION '/tmp/hyleon-example/db-demo';
+RESTORE DATABASE analytics_demo;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'analytics_demo';
+DROP DATABASE analytics_demo;
+PURGE DATABASE analytics_demo;
+SELECT count(*) AS remaining FROM pg_catalog.pg_database WHERE datname = 'analytics_demo';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P07
+ ok
+----
+(0 rows)
+
+    datname     | state
+----------------+-------
+ analytics_demo | live
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+```
+
+### 7. Option errors
+
+`WITH` accepts only `READ_ONLY` and `ENDPOINT`; unknown options or invalid booleans return `42601`, and running inside an explicit transaction returns `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+CREATE DATABASE bad_option LOCATION '/tmp/hyleon-example/bad' WITH (MODE = 'rw');
+-- ERROR: 42601
+CREATE DATABASE bad_bool LOCATION '/tmp/hyleon-example/bad' WITH (READ_ONLY = 'readonly');
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE txn_db LOCATION '/tmp/hyleon-example/txn';
+ROLLBACK;
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+Unknown option names and plain-string `READ_ONLY` values both return `42601`; failed values register no database.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| 42P07 | Same database name already exists (same location without `IF NOT EXISTS`, different location, or tombstone). | Use `IF NOT EXISTS` (same location only), `RESTORE`, `PURGE`, or choose another name/location. |
+| 42601 | Unknown `WITH` option, invalid `READ_ONLY` boolean, or old spelling `PATH` / positional `READ ONLY` / positional `ENDPOINT`. | Use `LOCATION` and `WITH (... )` with legal boolean text. |
+| 25006 | Writing inside a read-only copy. | Connect to the read-write database; use read-only copies for queries. |
+| 0A000 | `CREATE DATABASE` inside an explicit transaction. | Run outside transactions. |
+| Default location missing | `LOCATION` omitted while deployment has no default storage location. | Set `LOCATION` explicitly or configure the default. |
+| `location` differs from expectation | Location normalisation or deployment default location. | Check `pg_database.location` for the final location. |
+
+## Related
+
+- [DROP DATABASE](/en/sql-language/ddl/drop-database/)
+- [RESTORE](/en/sql-language/ddl/restore/)
+- [PURGE](/en/sql-language/ddl/purge/)
+- [ALTER TABLE](/en/sql-language/ddl/alter-table/)
+- [Remote catalogs and object-storage databases guide](/en/sql-language/guides/remote-catalogs/)

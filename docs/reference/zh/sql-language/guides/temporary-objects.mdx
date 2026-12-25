@@ -1,0 +1,853 @@
+---
+title: 临时对象与会话级工作数据完整指南
+description: 临时表与临时视图的实测行为：创建、写入、同名遮蔽、catalog 可见性、会话作用域与生命周期、ETL 中转、维护与索引限制以及错误分支。
+sidebar:
+  order: 25
+---
+
+## 本章范围
+
+本页讲只在当前连接里存在的临时对象：`CREATE TEMP TABLE` 与 `CREATE TEMP VIEW` 怎么建、写、查，和持久表同名时谁生效，在 system catalog 里能看到什么，连接断开、`USE` 切换与事务回滚时怎么变化，以及借助临时表做 ETL 中转时能用与不能用的操作。每条语句的完整语法见对应语句页：
+
+- [CREATE TABLE](/sql-language/ddl/create-table-location/) 与 [DROP TABLE](/sql-language/ddl/drop-table/)
+- [CREATE VIEW](/sql-language/ddl/create-view/) 与 [ALTER VIEW](/sql-language/ddl/alter-view/)
+- [ALTER TABLE](/sql-language/ddl/alter-table/)
+- [COPY](/sql-language/other-statements/copy/) 与 [INSERT](/sql-language/dml/insert/)
+
+会话设置与事务边界见[会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)，对象生命周期与空间见[存储与生命周期](/administration/storage-and-lifecycle/)，数据类型见[数据类型](/sql-language/data-types/)。
+
+示例在 `analytics` 库执行，每块都能整页重跑；输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。与部署相关的值（当前 catalog、`search_path`）以本示例实例为准。
+
+先建库并准备一张持久表，后面的临时对象都围绕它：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (10, 'persist10'), (11, 'persist11');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |   label
+----+-----------
+ 10 | persist10
+ 11 | persist11
+(2 rows)
+
+```
+
+- `DROP DATABASE`、`PURGE DATABASE` 与 `CREATE DATABASE` 返回 `ok` 结果集；`USE` 在 psql 里显示为 `SET`。
+- 持久表 `public.events` 只有两行，后面的同名遮蔽演示用它做对照。
+- 整页可以反复执行：开头的 `DROP` / `PURGE` 把上一次的残留清掉。
+
+## 1. 临时对象模型
+
+| 对象 | 写法 | 存放位置 | 可见范围 |
+| --- | --- | --- | --- |
+| 临时表 | `CREATE TEMP TABLE t (...)` | 当前连接的内存区 | 仅当前连接 |
+| 临时视图 | `CREATE TEMP VIEW v AS ...` | 当前连接的内存区 | 仅当前连接 |
+| 持久表 | `CREATE TABLE public.t (...)` | 数据集目录 +元数据存储记录 | 所有连接、重启后仍在 |
+
+- 临时对象不落盘、不写元数据存储记录，因此不会出现在 `hyleon_table`、`pg_relations` 与 `SHOW TABLES` 里。
+- 临时对象在 system catalog 里的形状是固定的：`information_schema.tables` 的 `table_catalog` 为 `temp`、`table_schema` 为 `main`，`pg_class.relpersistence` 为 `t`。
+- `CREATE TEMP` 与 `CREATE TEMPORARY` 等价；`CREATE TEMP VIEW` 与 `CREATE TEMPORARY VIEW` 等价。
+- 临时对象不写元数据存储，因此不受只读 catalog 的限制：在只读 catalog 里也能建、能写、能删。
+- 数据库级 DDL（`CREATE DATABASE`、`DROP DATABASE`）、`RESTORE`、`PURGE` 与维护语句不能在显式事务里执行（`0A000`）；表、schema、索引与列 DDL 可以，临时表的 `CREATE` 也随事务回滚一起撤销，见第 6 节。
+
+## 2. 创建临时表
+
+用 `CREATE TEMP TABLE` 建表，`IF NOT EXISTS` 让重复执行不报错，`TEMPORARY` 是 `TEMP` 的完整写法：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_stage (id BIGINT, label VARCHAR);
+INSERT INTO t_stage VALUES (1, 'alpha'), (2, 'beta');
+SELECT id, label FROM t_stage ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | alpha
+  2 | beta
+(2 rows)
+
+```
+
+- 返回命令标签 `CREATE TABLE`；`INSERT` 先返回 `Count` 表，再返回 `INSERT 0 2` 标签。
+- 临时表与持久表用同一套 `CREATE TABLE` 语法：列类型、约束、`CREATE OR REPLACE` 都能用。
+- `CREATE TEMP TABLE IF NOT EXISTS t_stage (...)` 在 `t_stage` 已存在时返回 `CREATE TABLE` 且不改动表结构。
+- 临时表与持久表同名时以临时表为准，见第 5 节。
+
+`CREATE TEMP TABLE ... AS SELECT` 直接把查询结果物化成临时表；列类型按查询结果推断：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_ctas AS SELECT 1 AS id, 'x' AS label;
+SELECT * FROM t_ctas;
+```
+
+```text
+SET
+SELECT 1
+ id | label
+----+-------
+  1 | x
+(1 row)
+
+```
+
+- 命令标签是 `SELECT 1`（按查询输出行数），不是 `CREATE TABLE`。
+- 推断出来的列类型是 `INTEGER` 与 `VARCHAR`；需要固定类型时写成 `CREATE TEMP TABLE ... AS SELECT CAST(1 AS BIGINT) AS id`。
+
+## 3. 写入与读取临时表
+
+临时表支持与持久表相同的写入语句：`INSERT`、`UPDATE`、`DELETE`、`COPY` 以及主键与唯一约束：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_dml (id BIGINT PRIMARY KEY, label VARCHAR);
+INSERT INTO t_dml VALUES (1, 'a'), (2, 'b');
+UPDATE t_dml SET label = 'B' WHERE id = 2;
+DELETE FROM t_dml WHERE id = 1;
+SELECT id, label FROM t_dml ORDER BY id;
+```
+
+```text
+SET
+NOTICE:  01000
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id | label
+----+-------
+  2 | B
+(1 row)
+
+```
+
+- 声明 `PRIMARY KEY` 时会发出一条 `NOTICE: 01000`，用 `\set VERBOSITY sqlstate` 时只显示 SQLSTATE。
+- 主键表重复写入同一主键报 `23505`；`UPDATE` 与 `DELETE` 返回 `Count` 表加 `UPDATE N` / `DELETE N` 标签。
+- 临时表的写入不产生数据版本，也不写删除标记，过期数据随连接结束一起消失。
+
+写入之后继续做同表写入与冲突写入，观察约束与行状态：
+
+```sql
+USE analytics;
+INSERT INTO t_dml VALUES (2, 'dup');  -- ERROR: 23505
+SELECT id, label FROM t_dml ORDER BY id;
+```
+
+```text
+SET
+ERROR:  23505
+ id | label
+----+-------
+  2 | B
+(1 row)
+
+```
+
+- `t_dml` 里只剩 `id = 2`、`label = 'B'` 一行；失败的 `INSERT` 不改动已有行。
+- 严格唯一模式（`hyleon_strict_unique`）不作用于临时表：开启后临时表上的普通写入仍按主键语义执行，持久表则要求写 `ON CONFLICT` 并报 `0A000`，见[约束完整指南](/sql-language/guides/constraints/)。
+
+`COPY` 与 `\copy` 可以直接读写临时表，适合把文件先落到临时表再加工：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_copy (id BIGINT, label VARCHAR);
+\copy t_copy FROM '/tmp/hyleon-example/tmp-copy.csv' WITH (FORMAT csv, HEADER true)
+COPY t_copy TO '/tmp/hyleon-example/tmp-copy-out.csv' WITH (FORMAT csv, HEADER true);
+SELECT count(*) FROM t_copy;
+```
+
+```text
+SET
+CREATE TABLE
+COPY 2
+ Count
+-------
+     2
+(1 row)
+
+ count_star()
+--------------
+            2
+(1 row)
+
+```
+
+- `\copy` 返回 `COPY 2` 标签，`COPY ... TO` 返回 `Count` 表。
+- 客户端路径与服务端路径的区分见[导入与导出完整指南](/sql-language/guides/import-and-export/)；示例里的 `/tmp/hyleon-example/...` 都在服务端。
+
+## 4. 临时表在 system catalog 里的形态
+
+临时对象能按名字解析、能被 `DESCRIBE` 与 `\d` 看到，但不在元数据存储的对象记录里。用四条查询对照它在不同视图里的可见性：
+
+```sql
+USE analytics;
+SELECT table_catalog, table_schema, table_name, table_type
+FROM information_schema.tables
+WHERE table_name = 't_stage';
+SELECT relname, relkind, relpersistence
+FROM pg_catalog.pg_class WHERE relname = 't_stage';
+SELECT count(*) AS in_hyleon_table FROM pg_catalog.hyleon_table WHERE table_name = 't_stage';
+SELECT count(*) AS in_pg_relations FROM pg_catalog.pg_relations WHERE object_name = 't_stage';
+```
+
+```text
+SET
+ table_catalog | table_schema | table_name |   table_type
+---------------+--------------+------------+-----------------
+ temp          | main         | t_stage    | LOCAL TEMPORARY
+(1 row)
+
+ relname | relkind | relpersistence
+---------+---------+----------------
+ t_stage | r       | t
+(1 row)
+
+ in_hyleon_table
+----------------
+              0
+(1 row)
+
+ in_pg_relations
+-----------------
+               0
+(1 row)
+
+```
+
+- `information_schema.tables` 的 `table_catalog` 是 `temp`、`table_schema` 是 `main`、`table_type` 是 `LOCAL TEMPORARY`。
+- `pg_class.relpersistence` 为 `t`；`relkind` 对临时表是 `r`、对临时视图是 `v`。
+- `hyleon_table` 与 `pg_relations` 里查不到临时对象，它们只登记持久对象；这是排障查“表去哪了”时最容易踩的坑。
+- `pg_catalog.pg_tables` 同样不列临时表，`SHOW TABLES` 也只列持久表。
+
+`\d` 列出一个临时表的列，`\dt` 按 schema 列出临时表与持久表；临时表在 schema `main` 下：
+
+```sql
+USE analytics;
+\dt
+\d t_stage
+```
+
+```text
+SET
+        List of relations
+ Schema |  Name   | Type  | Owner
+--------+---------+-------+-------
+ main   | t_copy  | table | hyleon
+ main   | t_ctas  | table | hyleon
+ main   | t_dml   | table | hyleon
+ main   | t_stage | table | hyleon
+ public | events  | table | hyleon
+(5 rows)
+
+               Table "main.t_stage"
+ Column |  Type   | Collation | Nullable | Default
+--------+---------+-----------+----------+---------
+ id     | int8    |           |          |
+ label  | varchar |           |          |
+
+```
+
+- `\d` 的表头写 `Table "main.t_stage"`，与 `information_schema` 的 `table_schema` 一致。
+- `\dt` 的输出里临时表排在 `main` schema 下、持久表排在 `public` schema 下。
+
+## 5. 同名遮蔽与限定名
+
+当前连接里建一张与持久表同名的临时表，未限定的表名会先解析到临时表；要访问持久表必须写 schema 限定名：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE events (id BIGINT, label VARCHAR);
+INSERT INTO events VALUES (1, 'temp1');
+SELECT * FROM events ORDER BY id;
+SELECT * FROM public.events ORDER BY id;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ id | label
+----+-------
+  1 | temp1
+(1 row)
+
+ id |   label
+----+-----------
+ 10 | persist10
+ 11 | persist11
+(2 rows)
+
+```
+
+- 未限定的 `events` 命中临时表，只有一行 `temp1`；`public.events` 仍是持久表的两行。
+- 临时表所在的 schema 是 `main`，所以 `main.events` 指向临时表，`public.events` 指向持久表。
+- 这种遮蔽只影响当前连接；其它连接看到的 `events` 仍然是持久表。
+
+继续用限定名确认两者的分工，并演示 `DROP` 后回落到持久表：
+
+```sql
+USE analytics;
+SELECT count(*) AS main_events FROM main.events;
+SELECT count(*) AS public_events FROM public.events;
+DROP TABLE events;
+SELECT * FROM events ORDER BY id;
+```
+
+```text
+SET
+ main_events
+-------------
+           1
+(1 row)
+
+ public_events
+---------------
+             2
+(1 row)
+
+DROP TABLE
+ id |   label
+----+-----------
+ 10 | persist10
+ 11 | persist11
+(2 rows)
+
+```
+
+- `DROP TABLE events` 只删掉临时表；同名持久表不受影响，随后未限定的 `events` 自动回落到 `public.events`。
+- 需要明确删临时表时写 `DROP TABLE main.events`；两种写法都只作用于临时对象。
+
+删除临时对象后再次访问、以及跨类型删除（用 `DROP VIEW` 删临时表、用 `DROP TABLE` 删临时视图）都按对象不存在报 `42P01`：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_kind (id BIGINT);
+DROP VIEW t_kind;  -- ERROR: 42P01
+DROP TABLE t_kind;
+CREATE TEMP VIEW v_kind AS SELECT 1 AS x;
+DROP TABLE v_kind;  -- ERROR: 42P01
+DROP VIEW v_kind;
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  42P01
+DROP TABLE
+CREATE VIEW
+ERROR:  42P01
+DROP VIEW
+```
+
+- 对临时对象不做“先按名字找、再报类型不符”的检查：删错对象类型与对象不存在一样报 `42P01`。
+- 持久表的跨类型删除也按同样规则处理，见[DROP TABLE](/sql-language/ddl/drop-table/)。
+
+## 6. 会话作用域与生命周期
+
+临时对象属于当前连接：新开一条连接查不到、`USE` 切换 catalog 后仍能看到同一个临时对象、显式事务回滚会撤销事务内建的对象与写入。
+
+先在当前连接里确认 `USE` 切换不影响临时表：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_scope (id BIGINT);
+INSERT INTO t_scope VALUES (1);
+USE hyleon;
+SELECT count(*) AS in_hyleon FROM t_scope;
+USE analytics;
+SELECT count(*) AS in_analytics FROM t_scope;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ in_hyleon
+----------
+        1
+(1 row)
+
+SET
+ in_analytics
+--------------
+            1
+(1 row)
+
+```
+
+- 临时对象不按当前 catalog 归属：切到别的 catalog 后未限定的 `t_scope` 依然能查到。
+- `information_schema.tables` 里它的 `table_catalog` 始终是 `temp`。
+- 连接断开后临时对象自动消失；在另一条连接里查询同名表报 `42P01`。
+
+把建表与写入放进显式事务并回滚，临时对象与数据一起撤销：
+
+```sql
+USE analytics;
+BEGIN;
+CREATE TEMP TABLE t_rb (id BIGINT);
+INSERT INTO t_rb VALUES (1);
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ROLLBACK
+```
+
+随后查询这张表确认它已经消失：
+
+```sql
+USE analytics;
+SELECT count(*) FROM t_rb;  -- ERROR: 42P01
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+- 事务内建的临时表随 `ROLLBACK` 消失，后续查询报 `42P01`。
+- 事务外建的临时表不受其它事务回滚影响；事务内对它的写入回滚只丢数据，表仍在。
+- 数据库级 DDL 与维护语句在显式事务里报 `0A000`；临时对象的 `CREATE` 与表 DDL 随事务提交或回滚，见[事务与写入语义](/sql-language/guides/transactions/)。
+
+`DISCARD ALL` 复位会话设置，但不会清除临时表：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_disc (id BIGINT);
+INSERT INTO t_disc VALUES (1);
+DISCARD ALL;
+SELECT count(*) AS after_discard FROM t_disc;
+DROP TABLE t_disc;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+DISCARD ALL
+ after_discard
+---------------
+             1
+(1 row)
+
+DROP TABLE
+```
+
+- `DISCARD ALL` 之后 `t_disc` 仍可读，行数不变；需要手动 `DROP` 才能释放。
+- 连接被复用时会保留临时对象，所以连接池的复位步骤应显式 `DROP`，见[连接池](/clients/connection-pooling/)。
+
+## 7. 临时视图
+
+`CREATE TEMP VIEW` 建一个只属于当前连接的视图定义，可引用持久表与临时表；`CREATE OR REPLACE TEMP VIEW` 替换定义：
+
+```sql
+USE analytics;
+CREATE TEMP VIEW v_active AS SELECT id, label FROM public.events WHERE id >= 10;
+SELECT * FROM v_active ORDER BY id;
+CREATE OR REPLACE TEMP VIEW v_active AS SELECT id, label FROM public.events WHERE id = 11;
+SELECT * FROM v_active ORDER BY id;
+```
+
+```text
+SET
+CREATE VIEW
+ id |   label
+----+-----------
+ 10 | persist10
+ 11 | persist11
+(2 rows)
+
+CREATE VIEW
+ id |   label
+----+-----------
+ 11 | persist11
+(1 row)
+
+```
+
+- 命令标签是 `CREATE VIEW`；替换定义保留同名视图。
+- 视图定义在查询时展开，所以持久表 `public.events` 的后续改动会反映到临时视图的结果里。
+- 临时视图在 `information_schema.tables` 里 `table_type` 为 `VIEW`，和临时表一样落在 `temp.main`。
+
+删除临时视图并确认未限定名不再命中：
+
+```sql
+USE analytics;
+DROP VIEW v_active;
+SELECT * FROM v_active;  -- ERROR: 42P01
+```
+
+```text
+SET
+DROP VIEW
+ERROR:  42P01
+```
+
+- `DROP VIEW` 返回命令标签；`DROP VIEW IF EXISTS` 对不存在的视图不报错。
+- 临时视图不能跨连接共享；需要跨连接共享的定义写成持久视图。
+
+## 8. 用临时表做 ETL 中转
+
+临时表适合做“先暂存、再加工、最后写回持久表”的中转：把查询结果落到临时表，用 `CTAS` 写回持久表，再删掉中转表。下面把两行数据从持久表复制到快照表：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_extract AS
+SELECT id, label FROM public.events WHERE id >= 10;
+SELECT count(*) AS extracted FROM t_extract;
+CREATE OR REPLACE TABLE public.snap_events AS SELECT id, label FROM t_extract;
+SELECT * FROM public.snap_events ORDER BY id;
+```
+
+```text
+SET
+SELECT 2
+ extracted
+-----------
+         2
+(1 row)
+
+SELECT 2
+ id |   label
+----+-----------
+ 10 | persist10
+ 11 | persist11
+(2 rows)
+
+```
+
+- `t_extract` 是会话内的中转表，`public.snap_events` 落成持久表；`SELECT` 与建表返回结果集与命令标签。
+- 中转表可以多步修改：`INSERT`、`UPDATE`、`DELETE` 都行，每一步不产生数据版本。
+- 中转结束用 `DROP TABLE t_extract` 释放；快照表按[存储与生命周期](/administration/storage-and-lifecycle/)清理。
+
+临时表也可以接在 `COPY` 之后加工再导出，例如把 CSV 先进临时表、过滤后再写到持久表；`COPY` 的格式与错误分支见[搬运格式与半结构化数据完整指南](/sql-language/guides/copy-formats-and-semi-structured-data/)：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_pipeline (id BIGINT, label VARCHAR);
+INSERT INTO t_pipeline VALUES (1, 'alpha'), (2, 'beta'), (3, 'alpha');
+DELETE FROM t_pipeline WHERE id = 2;
+CREATE OR REPLACE TABLE public.pipeline_load AS
+SELECT id, label FROM t_pipeline ORDER BY id;
+SELECT count(*) AS loaded FROM public.pipeline_load;
+DROP TABLE t_pipeline;
+DROP TABLE public.pipeline_load;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+SELECT 2
+ loaded
+--------
+      2
+(1 row)
+
+DROP TABLE
+DROP TABLE
+```
+
+- 中转与落表都在自动提交下逐步完成；任何一步失败都会停在当前语句，不会留下半个事务。
+- 需要多条语句整体成功或整体失败时写显式事务，但落表与 `DROP` 的顺序要在事务外确认。
+
+## 9. 维护、索引与统计
+
+临时表不支持索引与维护语句：`CREATE INDEX`、`ANALYZE TABLE` 与 `OPTIMIZE TABLE` 都以对象不存在报错。原因见第 1 节：元数据存储里没有临时对象的记录，这些按 catalog 对象解析的语句找不到它。
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_maint (id BIGINT, label VARCHAR);
+INSERT INTO t_maint VALUES (1, 'a'), (2, 'b');
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+在这张临时表上执行维护与索引语句，两条都因元数据存储里没有该对象报 `42P01`：
+
+```sql
+USE analytics;
+CREATE INDEX t_maint_idx ON t_maint (id);  -- ERROR: 42P01
+ANALYZE TABLE t_maint;  -- ERROR: 42P01
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- `CREATE INDEX` 与 `ANALYZE TABLE` 的报错是 `42P01`；把表名写成 `main.t_maint` 同样报 `42P01`（schema 不存在）。
+- 需要索引或统计时把数据落到持久表再做，见[索引完整指南](/sql-language/guides/indexes/)与[数据维护完整指南](/sql-language/guides/data-maintenance/)。
+
+`OPTIMIZE TABLE` 对临时表报 `58030`，不是 `42P01`；行数统计通过 `pg_class.reltuples` 能读到实时行数：
+
+```sql
+USE analytics;
+CREATE TEMP TABLE t_stats (id BIGINT);
+SELECT relname, reltuples FROM pg_catalog.pg_class WHERE relname = 't_stats';
+INSERT INTO t_stats VALUES (1), (2);
+SELECT relname, reltuples FROM pg_catalog.pg_class WHERE relname = 't_stats';
+```
+
+```text
+SET
+CREATE TABLE
+ relname | reltuples
+---------+-----------
+ t_stats |         0
+(1 row)
+
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ relname | reltuples
+---------+-----------
+ t_stats |         2
+(1 row)
+
+```
+
+再对同一张临时表执行 `OPTIMIZE TABLE`，它按数据集路径找对象，报的是 `58030` 而不是 `42P01`：
+
+```sql
+USE analytics;
+OPTIMIZE TABLE t_stats;  -- ERROR: 58030
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+- `reltuples` 在插入前是 `0`、插入两行后是 `2`；这是运行期统计，不是 `ANALYZE TABLE` 写的摘要。
+- `OPTIMIZE` 只作用于持久数据集，临时表没有数据集可整理，所以报 `58030`。
+- 查询临时表时优化器按估算行数选计划，规模和实际数据不一致时改写查询而不是依赖统计。
+
+## 10. 只读 catalog 与临时对象
+
+只读 catalog 拒绝对其对象的写入与表对象的 DDL，但临时对象建在连接内存里，不涉及元数据存储数据，因此在只读 catalog 里也能建表、写入与删除：
+
+```sql
+USE hyleon_ro;
+CREATE TEMP TABLE t_ro (id BIGINT);
+INSERT INTO t_ro VALUES (1);
+SELECT count(*) FROM t_ro;
+DROP TABLE t_ro;
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ count_star()
+--------------
+            1
+(1 row)
+
+DROP TABLE
+```
+
+- 在只读 catalog 里建持久表 `CREATE TABLE public.x` 报 `25006`；`CREATE TEMP TABLE` 不受限，因为临时对象不写元数据存储数据。
+- `CREATE TEMP TABLE ... LOCATION '...'` 在解析阶段就报 `42601`：临时表没有数据集位置，不能指定 `LOCATION`。
+- 只读共享与访问边界的完整说明见[只读共享实测](/administration/security/)。
+
+## 11. 错误分支汇总
+
+| 场景 | 写法 | 结果 |
+| --- | --- | --- |
+| 临时表重名 | 再次 `CREATE TEMP TABLE t (...)` | `42P07` |
+| 临时对象与持久表同名 | `CREATE TEMP TABLE events (...)` | 成功，遮蔽持久表 |
+| 临时视图与临时表同名 | 同名建 `CREATE TEMP VIEW` | `42P07` |
+| 删除不存在的临时对象 | `DROP TABLE t` / `DROP VIEW v` | `42P01` |
+| `DROP TABLE IF EXISTS` / `IF NOT EXISTS` | 不存在时 | 不报错 |
+| 用 `DROP VIEW` 删临时表 | 对象类型不符 | `42P01` |
+| 在临时表上建索引 | `CREATE INDEX ... ON t_maint (id)` | `42P01` |
+| 对临时表做 `ANALYZE` | `ANALYZE TABLE t_maint` | `42P01` |
+| 对临时表做 `OPTIMIZE` | `OPTIMIZE TABLE t_maint` | `58030` |
+| 临时表上主键冲突 | `INSERT` 重复主键 | `23505` |
+| `SELECT ... INTO TEMP` | 不支持 | `42601` |
+| `SHOW TABLES IN main` | 不支持 `IN` 子句 | `42601` |
+| 临时表写 `LOCATION` | `CREATE TEMP TABLE t (...) LOCATION '...'` | `42601` |
+
+`SELECT ... INTO` 与 `SHOW TABLES IN` 都不是临时对象的入口，而是解析阶段就拒绝了：
+
+```sql
+USE analytics;
+SELECT 1 AS id INTO TEMP t_into;  -- ERROR: 42601
+SHOW TABLES IN main;  -- ERROR: 42601
+```
+
+```text
+SET
+ERROR:  42601
+ERROR:  42601
+```
+
+- `SELECT ... INTO` 改用 `CREATE TEMP TABLE ... AS SELECT`。
+- 列临时表用 `information_schema.tables`、`pg_class` 或 `\dt`，不要依赖 `SHOW TABLES`。
+
+## 12. 与持久对象的边界对照
+
+| 维度 | 临时对象 | 持久对象 |
+| --- | --- | --- |
+| 存储位置 | 连接内存，无位置 | 数据集目录，登记 `location` |
+| catalog 可见性 | `information_schema` / `pg_class`，`table_catalog=temp` | 全部 system catalog 视图 |
+| `SHOW TABLES` | 不列出 | 列出 |
+| `hyleon_table` / `pg_relations` | 不登记 | 登记 |
+| 跨连接可见 | 否 | 是 |
+| 连接断开 | 自动消失 | 保留 |
+| 索引 / 统计 / 维护 | 不支持 | 支持 |
+| 显式事务内创建 | 可以，随回滚撤销 | 数据库级 DDL 与维护语句报 `0A000` |
+| 只读 catalog | 允许 | 拒绝，报 `25006` |
+
+- `table_catalog=temp` 是临时对象在 catalog 视图里的固定身份；按 catalog 过滤的查询要把它和业务 catalog 分开统计。
+- 需要跨连接、跨重启的数据一律用持久表；临时表只承载一次会话内的中间结果。
+
+## 13. 限制与常见误区
+
+- 临时表不进入元数据存储：`hyleon_table`、`pg_relations` 与 `SHOW TABLES` 都查不到它；排障时用 `information_schema.tables` 或 `pg_class`。
+- 临时表与持久表同名会遮蔽持久表；跨连接访问时两种连接看到的对象不同，写脚本时用 schema 限定名消除歧义。
+- 临时表的行只在当前连接：把查询拆到多个连接不会共享临时表，需要共享时改用持久表。
+- 临时表没有索引、统计摘要与维护语句；需要这些能力时把数据落到持久表。
+- 临时表随事务回滚一起撤销；不要在事务里建表后又在提交后依赖它。
+- 连接池复用连接时临时表不会自动清理，复位步骤要显式 `DROP`。
+- 临时对象不占用存储，也不出现在空间函数里；用量统计与容量规划只看持久对象。
+
+## 14. 检查清单
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 作用域 | 只在当前连接使用；跨连接需求已改用持久表 |
+| 同名对象 | 与持久表同名时用 `public.` 限定，或改用不同名字 |
+| 清理 | 会话结束前 `DROP TABLE` / `DROP VIEW`，连接池场景在复位步骤清理 |
+| 查 system catalog | 用 `information_schema.tables` 或 `pg_class`，不依赖 `SHOW TABLES` |
+| 写入路径 | 不在临时表上建索引、做 `ANALYZE` 或 `OPTIMIZE` |
+| 事务 | 事务内建的临时表不跨提交依赖 |
+| 只读 catalog | 临时表可用，但不推断持久写入也会成功 |
+
+## 15. 相关
+
+- [会话设置与语句执行完整指南](/sql-language/guides/session-settings-and-statements/)：设置作用域、显式事务与 `DISCARD ALL`。
+- [事务与写入语义](/sql-language/guides/transactions/)：提交粒度、失败收场与并发冲突。
+- [建表、写入与查询完整指南](/sql-language/guides/tables-and-queries/)：持久表的建表、写入与查询。
+- [约束完整指南](/sql-language/guides/constraints/)：主键、唯一、非空与检查约束的写入行为。
+- [导入与导出完整指南](/sql-language/guides/import-and-export/)：`COPY` 与 `\copy` 的格式与路径。
+- [存储与生命周期](/administration/storage-and-lifecycle/)：持久对象的生命周期与空间回收。
+- [连接池](/clients/connection-pooling/)：连接复用与状态复位。
+- [错误码](/appendixes/errors/)：SQLSTATE 分类与客户端处理。

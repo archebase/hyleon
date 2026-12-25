@@ -1,0 +1,528 @@
+---
+title: Vector search
+description: lance_vector_search syntax, arguments, returned columns, vector index types and limits, with measured output for each block.
+sidebar:
+  order: 7
+---
+
+## Scope
+
+`lance_vector_search` is a table function: it runs a KNN (k-nearest neighbours) search for a query vector, returns the matching rows and appends a `_distance` column. This page gives the syntax, arguments, returned columns and how to write a vector index; with an index the search is approximate, without one it scans the data. For index types, metric trade-offs, coverage maintenance and tuning order see the [vector search guide](/en/sql-language/guides/vector-search/); for how retrieval works see [How retrieval works](/en/sql-language/how-retrieval-works/). Related statements: [CREATE INDEX](/en/sql-language/ddl/create-index/), [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/) and [Full-text search](/en/sql-language/full-text-search/).
+
+Examples run in the `analytics` database, `public` schema; the setup block at the start can be re-run as a whole. Output is captured with `psql -X -P pager=off` and trailing spaces removed; error blocks set `\set VERBOSITY sqlstate` first and keep only the SQLSTATE. `MetricsJSON`, `size_bytes`, dataset versions and the instance directory in index paths vary by instance, data and execution history; the prose only explains what the fields mean.
+
+## Syntax
+
+```text
+lance_vector_search(<path>, <vector_column>, <query_vector>
+                    [, k => 10, nprobes => N, refine_factor => N,
+                       use_index => true, prefilter => false,
+                       filter => '<predicate>', explain_verbose => false])
+```
+
+| Form | Writing |
+| --- | --- |
+| Positional arguments | The first three are required: dataset, vector column and query vector. |
+| Named arguments | `name => value`, in any order and omittable; every one has a default. |
+| Table function call | Appears in the `FROM` clause and can take `WHERE`, `ORDER BY` and `LIMIT`. |
+
+## Arguments
+
+Positional arguments:
+
+| Argument | Type | Notes | Error conditions |
+| --- | --- | --- | --- |
+| `<path>` | VARCHAR | A table name or a dataset path. Table names resolve through `search_path`; write `catalog.schema.table` to qualify. | A missing table or column returns `58030`. |
+| `<vector_column>` | VARCHAR | The vector column; must be a fixed-size array `FLOAT[N]` or `DOUBLE[N]`. | A plain column or a variable-length list returns `58030`. |
+| `<query_vector>` | `FLOAT[]` or `DOUBLE[]` | The query vector; the dimension must match the column and the array must not be empty. | A dimension mismatch returns `58030`; an empty array returns `22P02`. |
+
+Named arguments:
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `k` | BIGINT | 10 | Rows to return; must be greater than 0. |
+| `nprobes` | BIGINT | unset | Partitions probed by the search; a larger value raises recall and latency. |
+| `refine_factor` | BIGINT | unset | Re-ranking multiplier for the candidates; a larger value raises recall. |
+| `use_index` | BOOLEAN | `true` | When true, use the vector index; without an index it falls back to a scan without an error. |
+| `prefilter` | BOOLEAN | `false` | When true, filter before the search; pair it with an outer `WHERE`. |
+| `filter` | VARCHAR | none | A filter predicate string; only available on tables mounted as a catalog (namespace-backed). |
+| `explain_verbose` | BOOLEAN | `false` | Prints more detailed search fields in the bind plan of `EXPLAIN`. |
+
+- `k => 0` returns `22P02`; a `k` larger than the row count returns every row.
+- `filter` on a plain table returns `22P02`; `prefilter` on a mounted table without `filter` also returns `22P02`.
+- `nprobes` and `refine_factor` only affect recall and cost of the approximate search; they do not change the result shape.
+
+## Description
+
+- Positional arguments select the dataset and vector column; named arguments control the candidate count, whether the index is used and when filtering happens.
+- The result carries every column of the dataset plus `_distance` (FLOAT). Row order is not guaranteed; write `ORDER BY _distance` to take the closest rows.
+- The default metric is `l2`, where `_distance` is the squared Euclidean distance; the index `metric_type` decides the actual metric: `cosine` returns `1 - cosine similarity` and `dot` returns `1 - dot product`. Changing the metric means dropping and recreating the index.
+- Without an index the distance is computed row by row and the result is exact; with an index the search is approximate.
+- `use_index => false` forces a scan, which makes a good exact baseline; do not run production-sized tables that way.
+
+## Vector columns
+
+A vector column is declared as a fixed-size array with `FLOAT` or `DOUBLE` elements. A variable-length `DOUBLE[]` reads and writes, but cannot be searched or indexed as a vector column and returns `58030`.
+
+Create the `analytics` database, switch into it, create a table with a `FLOAT[4]` column and insert three rows; every following section uses this table:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (
+  id        BIGINT,
+  label     VARCHAR,
+  embedding FLOAT[4]
+);
+INSERT INTO public.events VALUES
+  (1, 'one',   [0.1, 0.2, 0.3, 0.4]::FLOAT[4]),
+  (2, 'two',   [0.9, 0.1, 0.1, 0.5]::FLOAT[4]),
+  (3, 'three', [0.4, 0.3, 0.2, 0.1]::FLOAT[4]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `DROP TABLE` plus `PURGE TABLE` makes the setup re-runnable; recreating a table without purging returns `42P07`.
+- The vector column must be declared `FLOAT[N]` or `DOUBLE[N]`; an inserted vector must match the declared dimension — the server neither pads nor truncates.
+- A fixed-size array reads back as a fixed-size array; the type mapping is in [Data types](/en/sql-language/data-types/).
+
+## Search without an index
+
+Without an index the search scans the whole table and is exact. The query vector equals row `1`, row `3` is closest, row `2` is farthest:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search(
+  'analytics.public.events', 'embedding',
+  [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  k => 5)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+------------
+  1 |          0
+  3 | 0.20000002
+  2 |  0.6999999
+(3 rows)
+```
+
+- `_distance` is a squared distance: row `1` equals the query vector so it is `0`; row `3` differs by `0.3`, `0.1`, `0.1`, `0.3` on the four dimensions, squared sum `0.2` (displayed with floating-point rounding); row `2` squares to `0.7`. Set thresholds on the squared value too.
+- Row order is not guaranteed; write `ORDER BY _distance, id` for a fixed order.
+- Do not use `ORDER BY list_distance(...) LIMIT k` for retrieval: that scans and sorts and cannot use an index. The pgvector names `l2_distance`, `inner_product`, `cosine_similarity` and `<->` do not exist.
+- An empty query vector returns `22P02`; a vector length that differs from the column returns `58030` (see [Errors](#errors)).
+
+## Creating an index
+
+Create a single-column `IVF_FLAT` index on `embedding` with one partition. `CREATE INDEX` returns the three columns `Mode`, `Target` and `MetricsJSON`; `SHOW INDEXES` reports the accepted build parameters in `details`:
+
+```sql
+CREATE INDEX events_idx ON analytics.public.events
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+SHOW INDEXES FROM analytics.public.events;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type |  columns  | rows_indexed | size_bytes |                 details
+------------+------------+-----------+--------------+------------+-----------------------------------------
+ events_idx | IVF_FLAT   | embedding |            3 |       1144 | {"num_partitions":1,"metric_type":"L2"}
+(1 row)
+```
+
+- `Target` is the table path on the server and varies by deployment; `MetricsJSON` reports the version before and after, `rows_indexed` and `size_bytes`, which vary by instance and history.
+- `details` echoes the accepted `WITH` options; `rows_indexed` is the number of active rows the index covers — check it against the table row count.
+- Without `WITH` the defaults apply: `metric_type = 'l2'` and `num_partitions = 256`; lower `num_partitions` for tiny tables.
+- A `WITH` option or `metric_type` outside the accepted set returns `58030` (see [Errors](#errors)).
+
+## Search with the index
+
+The same query through the index returns the same result; `use_index => false` forces a scan as an exact baseline; `nprobes` and `refine_factor` only affect recall and cost:
+
+```sql
+SELECT id, _distance
+FROM lance_vector_search(
+  'analytics.public.events', 'embedding',
+  [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  k => 3)
+ORDER BY _distance, id;
+SELECT id, _distance
+FROM lance_vector_search(
+  'analytics.public.events', 'embedding',
+  [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  k => 3, use_index => false)
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+------------
+  1 |          0
+  3 | 0.20000002
+  2 |  0.6999999
+(3 rows)
+
+ id | _distance
+----+------------
+  1 |          0
+  3 | 0.20000002
+  2 |  0.6999999
+(3 rows)
+```
+
+- After creating an index, check that the indexed and scanned paths return the same result; on small tables they usually do.
+- Index names are unique per instance; switching the metric means dropping the old index and recreating it.
+- Covering newly written fragments requires index maintenance (the `mode` option of `CREATE INDEX`), see the [index guide](/en/sql-language/guides/indexes/).
+
+## Filtering
+
+`prefilter => true` makes the outer `WHERE` a pre-filter: narrow the rows first, then search. The `filter` argument is only available on tables mounted as a catalog; plain tables use an outer `WHERE`:
+
+```sql
+\set VERBOSITY sqlstate
+SELECT id, _distance
+FROM lance_vector_search(
+  'analytics.public.events', 'embedding',
+  [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  k => 3, prefilter => true)
+WHERE id = 3
+ORDER BY _distance, id;
+```
+
+```text
+ id | _distance
+----+------------
+  3 | 0.20000002
+(1 row)
+```
+
+Using `filter` on a plain table returns `22P02`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 22P02
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], k => 3, filter => 'id = 1');
+```
+
+```text
+ERROR:  22P02
+```
+
+- `prefilter => false` (the default) takes `k` rows first and then applies `WHERE`, so fewer than `k` rows may come back; `prefilter => true` filters first and then searches.
+- On a mounted table, using `filter` with `prefilter => true` requires `filter`, otherwise `22P02`.
+
+## Distance metrics
+
+The meaning of `_distance` is decided by the index `metric_type`: `l2` returns the squared Euclidean distance, `cosine` returns `1 - cosine similarity`, `dot` returns `1 - dot product`. The metric is fixed with the index; changing it means recreating the index:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP INDEX IF EXISTS metric_demo_idx;
+DROP TABLE IF EXISTS public.metric_demo;
+PURGE TABLE IF EXISTS public.metric_demo;
+CREATE TABLE public.metric_demo (id BIGINT, embedding FLOAT[2]);
+INSERT INTO public.metric_demo VALUES
+  (1, [1.0, 0.0]),
+  (2, [0.0, 1.0]),
+  (3, [0.9, 0.1]);
+CREATE INDEX metric_demo_idx ON public.metric_demo
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'cosine');
+SELECT id, _distance
+FROM lance_vector_search('analytics.public.metric_demo', 'embedding', [1.0, 0.0]::FLOAT[2], k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                     Target                     |                                                                                                                  MetricsJSON
+--------+------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/metric_demo.lance | {"mode":"create","index_name":"metric_demo_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1152,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ id |  _distance
+----+-------------
+  1 |           0
+  3 | 0.006116271
+  2 |           1
+(3 rows)
+```
+
+- With `cosine`, row `1` points the same way as the query so the distance is `0`; row `2` is orthogonal with distance `1`; row `3` is a small angle from the query and has a tiny distance.
+- With `dot`, `_distance = 1 - dot product`: `[2, 0]·[1, 0] = 2` gives a distance of `-1`.
+- Measured comparisons and trade-offs for the three metrics are in the [vector search guide](/en/sql-language/guides/vector-search/).
+
+## Checking whether the index was used
+
+Use `EXPLAIN (FORMAT JSON)` and read `extra_info` in `physical_plan`: it holds this query's `k`, `nprobes`, `refine_factor`, query dimension, whether the index is used, whether prefilter is on, pushed filters, and the node names of the bind plan. A plain `EXPLAIN` shows only the operator name:
+
+```sql
+EXPLAIN SELECT id FROM lance_vector_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3, 0.4]::DOUBLE[4], k => 3);
+```
+
+```text
+  explain_key  |                 explain_value
+---------------+------------------------------------------------
+ physical_plan | LanceVectorSearch_1, path=events.lance, rows=1+
+               |
+(1 row)
+```
+
+With an index and `use_index => true`, the bind plan shows `ANNSubIndex` (with `name`, `k` and `metric`) and `ANNIvfPartition`:
+
+```sql
+EXPLAIN (FORMAT JSON)
+SELECT id FROM lance_vector_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3, 0.4]::DOUBLE[4], k => 3);
+```
+
+```text
+  explain_key  |                                                                explain_value
+---------------+---------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | [                                                                                                                                          +
+               |     {                                                                                                                                      +
+               |         "name": "LANCE_VECTOR_SEARCH",                                                                                                     +
+               |         "children": [],                                                                                                                    +
+               |         "extra_info": {                                                                                                                    +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",                                                                     +
+               |             "Lance Search Backend": "dataset_scan",                                                                                        +
+               |             "Lance Vector Column": "embedding",                                                                                            +
+               |             "Lance K": "3",                                                                                                                +
+               |             "Lance Nprobes": "0",                                                                                                          +
+               |             "Lance Refine Factor": "0",                                                                                                    +
+               |             "Lance Query Dim": "4",                                                                                                        +
+               |             "Lance Prefilter": "false",                                                                                                    +
+               |             "Lance Use Index": "true",                                                                                                     +
+               |             "Lance Explain Verbose": "false",                                                                                              +
+               |             "Lance Dataset Cache Hit": "false",                                                                                            +
+               |             "Lance Pushed Filter Parts": "0",                                                                                              +
+               |             "Lance Filter IR Bytes (Bind)": "0",                                                                                           +
+               |             "Lance Plan (Bind)": [                                                                                                         +
+               |                 "ProjectionExec: expr=[id@2 as id, label@3 as label, embedding@4 as embedding, _distance@0 as _distance]",                 +
+               |                 "  LanceRead: uri=tmp/hyleon-example/analytics/events.lance/data, projection=[id, label, embedding], source=stream(_rowid)",+
+               |                 "    SortExec: TopK(fetch=3), expr=[_distance@0 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]",  +
+               |                 "      ANNSubIndex: name=events_idx, k=3, deltas=1, metric=L2",                                                            +
+               |                 "        ANNIvfPartition: uuid=966ec612-74a1-4917-a9ec-d0bf3460ca65, minimum_nprobes=1, maximum_nprobes=None, deltas=1"    +
+               |             ],                                                                                                                             +
+               |             "Projections": "id",                                                                                                           +
+               |             "Estimated Cardinality": "1"                                                                                                   +
+               |         }                                                                                                                                  +
+               |     }                                                                                                                                      +
+               | ]
+(1 row)
+```
+
+- Paths, `uuid` and `deltas` in the plan vary by instance and data; read the node name to tell whether the index was used.
+- Without an index, or with `use_index => false`, the bind plan shows a `KNNVectorDistance: metric=l2` scan node instead (plus a `FilterExec: _distance IS NOT NULL`), with the other fields unchanged.
+- On small tables the indexed and scanned results may be identical; use `use_index => false` as an exact baseline, then tune `nprobes` and `refine_factor`.
+- To see which indexes a table has, run `SHOW INDEXES FROM <table>` or read `pg_index` and `pg_indexes`; coverage is in `pg_catalog.hyleon_index`.
+
+## Vector index types
+
+| Index type | Accepted parameters |
+| --- | --- |
+| `IVF_FLAT` | `metric_type`, `num_partitions`, `version`. |
+| `IVF_PQ` | Adds `num_bits`, `num_sub_vectors`, `max_iterations` to `IVF_FLAT`. |
+| `IVF_RQ` | Adds `num_bits` to `IVF_FLAT`. |
+| `IVF_SQ` | Adds `num_bits`, `sample_rate` to `IVF_FLAT`. |
+| `IVF_HNSW_FLAT` | Adds `hnsw_m`, `hnsw_ef_construction`, `hnsw_max_level`, `hnsw_prefetch_distance` to `IVF_FLAT`. |
+| `IVF_HNSW_PQ` | Adds the four `hnsw_*` parameters to `IVF_PQ` and `IVF_HNSW_FLAT`. |
+| `IVF_HNSW_SQ` | Adds the four `hnsw_*` parameters to `IVF_SQ` and `IVF_HNSW_FLAT`. |
+
+Defaults:
+
+| Parameter | Default | Notes |
+| --- | --- | --- |
+| `metric_type` | `l2` | Distance metric; `cosine` and `dot` are also accepted. |
+| `num_partitions` | 256 | Number of IVF partitions. |
+| `num_bits` | 8 | Quantization bits. |
+| `num_sub_vectors` | 16 | Product-quantization sub-vectors. |
+| `max_iterations` | 50 | Training iterations. |
+| `sample_rate` | 256 | Scalar-quantization sample rate. |
+| `hnsw_m` | 20 | Connections per HNSW node. |
+| `hnsw_ef_construction` | 150 | Candidate list length while building the HNSW graph. |
+| `hnsw_max_level` | 7 | Maximum level of the HNSW graph. |
+| `hnsw_prefetch_distance` | 2 | Prefetch distance while building the HNSW graph. |
+| `version` | `v3` | Index file version; `legacy` is also accepted. |
+
+- For `IVF_PQ`, `num_sub_vectors` must divide the vector dimension; with dimension 4 the default 16 fails, so write `num_sub_vectors = 2` explicitly. Training needs at least 256 rows.
+- `IVF_RQ` requires a vector dimension divisible by 8.
+- IVF training needs more rows than centroids; lower `num_partitions` for tiny tables.
+
+## Changing the column type
+
+Changing the vector column type rewrites the column data, so the index on that column must be dropped first; altering with the index in place returns `58030`:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+ALTER TABLE analytics.public.events ALTER COLUMN embedding TYPE DOUBLE[4];
+```
+
+```text
+ERROR:  58030
+```
+
+Run `DROP INDEX` first, then alter; success returns `ALTER TABLE`:
+
+```sql
+DROP INDEX events_idx;
+ALTER TABLE analytics.public.events ALTER COLUMN embedding TYPE DOUBLE[4];
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+ALTER TABLE
+```
+
+Then recreate the index for the new type and search with a matching `DOUBLE[4]` query vector:
+
+```sql
+CREATE INDEX events_idx ON analytics.public.events
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1);
+SHOW INDEXES FROM analytics.public.events;
+SELECT id, _distance
+FROM lance_vector_search(
+  'analytics.public.events', 'embedding',
+  [0.1, 0.2, 0.3, 0.4]::DOUBLE[4],
+  k => 3)
+ORDER BY _distance, id;
+```
+
+```text
+  Mode  |                  Target                   |                                                                                                                 MetricsJSON
+--------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":10,"dataset_version_after":11,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1209,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ index_name | index_type |  columns  | rows_indexed | size_bytes |       details
+------------+------------+-----------+--------------+------------+----------------------
+ events_idx | IVF_FLAT   | embedding |            3 |       1209 | {"num_partitions":1}
+(1 row)
+
+ id | _distance
+----+-----------
+  1 |         0
+  3 |       0.2
+  2 |       0.7
+(3 rows)
+```
+
+- After changing `FLOAT[4]` to `DOUBLE[4]`, `_distance` is computed in double precision: `0.2` and `0.7` no longer carry floating-point rounding tails.
+- Make sure every existing value can convert before altering; an incompatible dimension or value makes ALTER fail.
+
+## Errors
+
+Each error below was measured on this instance; the value after `-- ERROR:` is the SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3]::FLOAT[3], k => 3);
+-- ERROR: 22P02
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], k => 0);
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.events', 'label', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], k => 3);
+-- ERROR: 58030
+SELECT * FROM lance_vector_search('analytics.public.events', 'missing', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], k => 3);
+-- ERROR: 42883
+SELECT * FROM lance_vector_search('analytics.public.events', 'embedding');
+```
+
+```text
+ERROR:  58030
+ERROR:  22P02
+ERROR:  58030
+ERROR:  58030
+ERROR:  42883
+```
+
+| SQLSTATE | Trigger | Handling |
+| --- | --- | --- |
+| `22P02` | `k` is zero or negative; the query vector is empty; `filter` on a plain table; `prefilter` on a mounted table without `filter`. | Pass a positive `k`; pass a non-empty vector; replace `filter` with an outer `WHERE`; pass `filter` on a mounted table. |
+| `58030` | Query dimension differs from the column; the vector column is a plain column or a variable-length list; table or column missing; a `WITH` option or `metric_type` is rejected; altering the column type with the index in place. | Match the dimension; declare `FLOAT[N]` or `DOUBLE[N]`; check the table name and `search_path`; check the accepted options; drop the index before altering. |
+| `42883` | Too few positional arguments; no matching function signature. | Pass all three positional arguments. |
+
+- Error messages are English; the SQLSTATE is the stable classification; this page fixes only the SQLSTATE and the trigger.
+- Creating an index with an option that the type does not accept, or an invalid `metric_type`, also returns `58030`.
+
+## Limits
+
+| Symptom | Cause | Handling |
+| --- | --- | --- |
+| Searching or indexing a variable-length list as a vector column | The column is a plain list, not a fixed-size array | Declare `FLOAT[N]` or `DOUBLE[N]`, or convert with `ALTER COLUMN TYPE`. |
+| No index and `use_index => true` | Falls back to a scan without an error | Create an index, or use the scan as a baseline. |
+| Fewer than `k` rows returned | An outer `WHERE` filters after retrieval | Raise `k`, or use `prefilter => true`. |
+| Row order not fixed | Table functions do not guarantee order | Write `ORDER BY _distance, id`. |
+| Distance differs from expectation | The default `l2` metric returns a squared value, or the index metric differs | Read `details` in `SHOW INDEXES`. |
+| New rows not covered by the index | An index does not cover new fragments automatically | Use a maintenance mode of `CREATE INDEX`, or rebuild the index. |
+| `IVF_PQ` training fails | Fewer than 256 rows, or `num_sub_vectors` does not divide the dimension | Use `IVF_FLAT`, add rows, or adjust `num_sub_vectors`. |
+| `filter` fails on a plain table | Only available on tables mounted as a catalog | Use an outer `WHERE`. |
+
+## Related
+
+- [Vector search guide](/en/sql-language/guides/vector-search/)
+- [How retrieval works](/en/sql-language/how-retrieval-works/)
+- [Full-text search](/en/sql-language/full-text-search/)
+- [Hybrid search](/en/sql-language/hybrid-search/)
+- [CREATE INDEX](/en/sql-language/ddl/create-index/)
+- [SHOW INDEXES](/en/sql-language/other-statements/show-indexes/)
+- [Data types](/en/sql-language/data-types/)
+- [DDL](/en/sql-language/ddl/)

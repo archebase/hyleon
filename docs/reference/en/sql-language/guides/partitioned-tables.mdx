@@ -1,0 +1,504 @@
+---
+title: Partitioned tables and partition leaves guide
+description: Declare a partition key with PARTITIONED BY, register partition leaves with ALTER TABLE ... ADD PARTITION, read the partition fields in the plan, and understand the measured read and write boundaries while partition leaves exist, plus the current behaviour of CREATE TABLE WITH options and SORTED BY.
+sidebar:
+  order: 27
+---
+
+## Scope
+
+This page covers Hyleon's partitioned tables: `CREATE TABLE ... PARTITIONED BY (<integer column>)` declares a partition key, `ALTER TABLE ... ADD PARTITION ... VALUES FROM (...) TO (...)` registers an integer range as one partition leaf, and the partition fields appear in query plans. `PARTITIONED BY` applies to Hyleon dataset format only; partitioning is a layout option and does not change query semantics. Each section shows measured output and the boundary of the current version: the read and write paths for partition leaves are only partly built in this version, and the page records what actually runs rather than filling in semantics that do not exist yet. Output is captured with `psql -X -P pager=off` and trailing spaces are stripped; `MetricsJSON`, dataset versions and file byte counts vary with data, instance and execution history.
+
+- Table syntax and parameters: [CREATE TABLE](/en/sql-language/ddl/create-table/).
+- The `ALTER TABLE` branches Hyleon adds: [ALTER TABLE](/en/sql-language/ddl/alter-table/).
+- Partitioning and layout from a modelling perspective: [Data modeling](/en/sql-language/data-modeling/).
+- Metadata and fragment records: [Metadata and catalog](/en/internals/metadata/), [Writes and fragment cache](/en/internals/writes-and-fragments/).
+
+## Concepts
+
+| Term | What it is | Where it is recorded |
+| --- | --- | --- |
+| Partition key | The integer column declared with `PARTITIONED BY (<column>)` at table creation; a table has one partition column | Table definition; `SHOW CREATE TABLE` does not print the partition clause |
+| Partition | An integer range `[lower, upper)` registered by `ADD PARTITION`, with a range name and a hidden partition leaf dataset | Metadata store metadata; SQL does not expose a system view for it |
+| Partition leaf | A separate dataset under `<table dataset>/__partitions/<range name>` with the same columns as the table | Server-side directory; the plan shows it as `path=<range name>` |
+
+- The partition key must be a column reference, an integer column, and a single column. Violating any of these is rejected at table creation, as the next section shows.
+- Partition leaves are created by `ADD PARTITION` and start empty; ranges do not overlap and `lower < upper`.
+- In a query plan, a scan on a partitioned table carries `Partition Column`; when partition leaves exist it also carries `Partition Selected`, `Partition Pruned` and `Partition Pruning`.
+
+## Prepare the example database
+
+Every example on this page shares the `analytics` database. Drop any existing database of that name, create it again, and create the objects below inside it:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+```
+
+- `DROP DATABASE IF EXISTS` and `PURGE DATABASE IF EXISTS` return an `ok` result set even when the database does not exist.
+- `CREATE DATABASE ... LOCATION` returns an `ok` result set; `USE analytics` switches the session default catalog to `analytics` and prints `SET`.
+- Before cleaning up, confirm that no other session depends on objects of the same name.
+
+## Partition key constraints
+
+The partition key is validated at binding time and each of the four violations has a fixed SQLSTATE; the message text is shown for reference only:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+CREATE TABLE public.bad_type (id BIGINT, label VARCHAR) PARTITIONED BY (label);
+-- ERROR: 0A000
+CREATE TABLE public.bad_two (id BIGINT, d1 BIGINT, d2 BIGINT) PARTITIONED BY (d1, d2);
+-- ERROR: 22P02
+CREATE TABLE public.bad_expr (id BIGINT) PARTITIONED BY (id + 1);
+-- ERROR: 42804
+CREATE TABLE public.bad_missing (id BIGINT) PARTITIONED BY (nope);
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  22P02
+ERROR:  42804
+```
+
+| Statement | SQLSTATE | Reason | What to do |
+| --- | --- | --- | --- |
+| `PARTITIONED BY (name)` where the column is `VARCHAR` | `0A000` | Integer columns only: `only integral columns are supported as RANGE partition keys` | Pick an integer column as the partition key |
+| `PARTITIONED BY (d1, d2)` | `0A000` | A single partition column only: `only one partition column is supported for RANGE partitioned tables` | Choose one column; use the other as a plain filter column |
+| `PARTITIONED BY (id + 1)` | `22P02` | The key must be a column reference: `partition key must be a column reference` | Write the column name directly |
+| `PARTITIONED BY (nope)` | `42804` | The partition column does not exist: `partition key column does not exist` | Check the column name |
+| `PARTITIONED BY (id)` on a `BIGINT` (or other integer) column | — | Valid | Continue with the table |
+
+## Create a partitioned table
+
+Create a table partitioned by the integer column `event_id` and insert two rows. No partition leaf exists yet, so reads and writes behave exactly like a plain table; the plan shows `Partition Column` with the key, `Partition Selected` is 0 and `Partition Pruning` is `full-scan`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE TABLE public.events_part (event_id BIGINT, payload VARCHAR) PARTITIONED BY (event_id);
+INSERT INTO public.events_part VALUES (50, 'a'), (150, 'b');
+SELECT event_id, payload FROM public.events_part ORDER BY event_id;
+EXPLAIN SELECT event_id FROM public.events_part WHERE event_id = 150;
+SELECT object_name, location FROM pg_catalog.pg_relations WHERE object_name = 'events_part';
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ event_id | payload
+----------+---------
+       50 | a
+      150 | b
+(2 rows)
+
+  explain_key  |                                                                                explain_value
+---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=events_part.lance, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=0, Partition Pruned=0, Filters=(event_id = 150), rows=1+
+               |
+(1 row)
+
+ object_name |                    location
+-------------+------------------------------------------------
+ events_part | /tmp/hyleon-example/analytics/events_part.lance
+(1 row)
+```
+
+- Without partition leaves `Partition Selected=0`: the scan reads the table dataset itself and `Filters=(event_id = 150)` is applied on the scan node, so the result matches a plain table.
+- `location` in `pg_relations` is the table dataset directory; partition leaves created later live under `__partitions/` in that directory.
+- `SHOW CREATE TABLE` returns only column definitions and indexes, not `PARTITIONED BY`; read partition information from the plan.
+
+## Add a partition leaf
+
+`ALTER TABLE ... ADD PARTITION` registers an integer range as a partition leaf and creates its dataset. The range name is an identifier, the range is written as `VALUES FROM (<integer>) TO (<integer>)`, and the statement returns a one-row `ok` result set:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ALTER TABLE public.events_part ADD PARTITION p_0_100 VALUES FROM (0) TO (100);
+ALTER TABLE public.events_part ADD PARTITION p_100_200 VALUES FROM (100) TO (200);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- The syntax is `ALTER TABLE <table> ADD PARTITION <name> VALUES FROM (<lower>) TO (<upper>)`; `lower` and `upper` must be integer constants that fit a BIGINT.
+- Each partition leaf is an empty dataset at `<table dataset>/__partitions/<range name>`; a name cannot contain `/` or `\` and cannot be `.` or `..`.
+- Ranges are half-open `[lower, upper)` and must not overlap; `DROP PARTITION` is not a valid statement.
+- Once leaves exist, the query plan shows the candidate leaf set (`Partition Selected`); `Partition Pruning` is still `full-scan` in this version, so filters do not prune candidates. Partition leaf metadata is not exposed as a queryable system view.
+
+## Range and name errors
+
+On a separate empty partitioned table, trigger each `ADD PARTITION` error branch: a reversed range, a duplicate range name, an overlapping range, and an unsupported `DROP PARTITION`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.ev_range;
+PURGE TABLE IF EXISTS public.ev_range;
+CREATE TABLE public.ev_range (event_id BIGINT, payload VARCHAR) PARTITIONED BY (event_id);
+-- ERROR: XX000
+ALTER TABLE public.ev_range ADD PARTITION p_bad VALUES FROM (500) TO (400);
+ALTER TABLE public.ev_range ADD PARTITION p_x VALUES FROM (0) TO (100);
+-- ERROR: 58030
+ALTER TABLE public.ev_range ADD PARTITION p_x VALUES FROM (0) TO (100);
+-- ERROR: XX000
+ALTER TABLE public.ev_range ADD PARTITION p_y VALUES FROM (50) TO (150);
+-- ERROR: 42601
+ALTER TABLE public.ev_range DROP PARTITION p_x;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  XX000
+ ok
+----
+(0 rows)
+
+ERROR:  58030
+ERROR:  XX000
+ERROR:  42601
+```
+
+| Statement | SQLSTATE | Server message summary | What to do |
+| --- | --- | --- | --- |
+| `FROM (500) TO (400)` | `XX000` | `partition lower bound must be less than upper bound` | Keep the lower bound below the upper bound |
+| Adding the same range name again | `58030` | `failed to create hidden partition dataset`, `Dataset already exists` | Use another range name or skip the duplicate |
+| A range overlapping an existing one | `XX000` | `partition bounds overlap an ACTIVE partition` | Adjust the ranges so they do not overlap |
+| `DROP PARTITION` | `42601` | Parse error | This version has no statement to drop a partition leaf |
+
+- The two `XX000` rows are generic internal error codes returned by the server; the message text comes from the server. Do not match on the message text; branch on SQLSTATE.
+- A duplicate range name collides at the dataset directory level (the directory already exists) and returns `58030`; the first partition stays in place.
+- Partition names containing `/`, `\`, `.` or `..` are refused; in scripts use short names of letters, digits and underscores.
+
+## Reading while partition leaves exist
+
+Once partition leaves exist, scans on the table read the partition leaves instead of the table dataset. In the plan `path` is the name of the first candidate leaf, `Partition Selected` is the number of selected leaves, and `Partition Pruned` is the number pruned; an unfiltered query counts both:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) FROM public.events_part;
+EXPLAIN SELECT event_id FROM public.events_part WHERE event_id = 150;
+EXPLAIN SELECT event_id FROM public.events_part;
+```
+
+```text
+SET
+ count_star()
+--------------
+            0
+(1 row)
+
+  explain_key  |                                                                           explain_value
+---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=p_0_100, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=2, Partition Pruned=0, Filters=(event_id = 150), rows=0+
+               |
+(1 row)
+
+  explain_key  |                                                              explain_value
+---------------+------------------------------------------------------------------------------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=p_0_100, Partition Column=event_id, Partition Pruning=full-scan, Partition Selected=2, Partition Pruned=0, rows=0+
+               |
+(1 row)
+```
+
+- The two rows written before partition leaves existed can no longer be seen through the table (`count_star()` is 0): the scan now reads the partition leaves, and the leaves are empty. The table dataset is still there and the data is not lost.
+- `Partition Selected=2` means both leaves entered the candidate set, and `Partition Pruned=0` means none were pruned; `Partition Pruning=full-scan` means this run scanned the full candidate set.
+- Even when the filter only touches the partition column (`event_id = 150`), this version still reports `full-scan`: do not treat predicate pruning as a guarantee in this version; judge how much was read by actual rows and `Partition Selected`.
+- `Partition Selected` and `Partition Pruned` are diagnostic fields in the plan, not result columns; a query returns only the columns defined by the table.
+
+## Write boundary while partition leaves exist
+
+When partition leaves exist, writes still land in the table dataset while reads read the partition leaves. A write reports success and advances the table dataset version, but the leaves have no rows, so the written rows are invisible through the table; `UPDATE` and `DELETE` act on the table dataset in the same way:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+INSERT INTO public.events_part VALUES (60, 'c');
+SELECT count(*) FROM public.events_part;
+SELECT fragments, disk_bytes, dataset_version FROM pg_catalog.pg_class WHERE relname = 'events_part';
+SELECT count(*) FROM public.events_part WHERE event_id = 60;
+UPDATE public.events_part SET payload = 'z' WHERE event_id = 60;
+DELETE FROM public.events_part WHERE event_id = 60;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ count_star()
+--------------
+            0
+(1 row)
+
+ fragments | disk_bytes |      dataset_version
+-----------+------------+----------------------------
+         2 |       1070 | lance-version:000000000003
+(1 row)
+
+ count_star()
+--------------
+            0
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+```
+
+- `INSERT` returns `Count` and `INSERT 0 1`; `pg_class` shows the fragments and dataset version of the table dataset moving forward, but `SELECT` on the table reads only the partition leaves, so `count_star()` is 0.
+- `UPDATE` and `DELETE` affect rows in the table dataset and return `UPDATE 1` and `DELETE 1`; they are equally invisible through the table.
+- Write routing to partition leaves is not connected in this version: do not use `PARTITIONED BY` plus `ADD PARTITION` as a production write path; until routing is available a partitioned table is only useful for demonstrating the partition plan fields and metadata behaviour.
+- There is no supported path to write rows into a partition leaf from SQL in this version.
+
+## Maintenance and cleanup of a partitioned table
+
+`OPTIMIZE`, `VACUUM` and `ANALYZE TABLE` act on the table dataset of a partitioned table and their `Target` points at the table dataset directory; partition leaves are outside their scope. Cleanup takes two steps: `DROP TABLE` marks the table `dropped` and `RESTORE TABLE` brings it back; run `PURGE TABLE` to remove it for good. The walkthrough below uses a separate partitioned table `events_maint`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.events_maint;
+PURGE TABLE IF EXISTS public.events_maint;
+CREATE TABLE public.events_maint (event_id BIGINT, payload VARCHAR) PARTITIONED BY (event_id);
+ALTER TABLE public.events_maint ADD PARTITION p_0_100 VALUES FROM (0) TO (100);
+INSERT INTO public.events_maint VALUES (60, 'c');
+OPTIMIZE TABLE public.events_maint;
+VACUUM TABLE public.events_maint;
+ANALYZE TABLE public.events_maint;
+DROP TABLE public.events_maint;
+RESTORE TABLE public.events_maint;
+SELECT count(*) FROM public.events_maint;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ ok
+----
+(0 rows)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ Operation |                     Target                      |                                              MetricsJSON
+-----------+-------------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events_maint.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                     Target                      |              MetricsJSON
+-----------+-------------------------------------------------+----------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events_maint.lance | {"bytes_removed":410,"old_versions":1}
+(1 row)
+
+  catalog  | schema |    table     | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------------+-----------+----------------+------------+----------------------------
+ analytics | public | events_maint |         1 |              1 |       1373 | lance-version:000000000002
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- The `Target` of `OPTIMIZE` and `VACUUM` is the table dataset directory; `MetricsJSON` fields depend on write history and the values shown only illustrate the shape.
+- The `row_count` from `ANALYZE TABLE` counts rows active in the table dataset (1 here, the row written to the table dataset); reads through the table go to the partition leaves, and the mismatch is a consequence of the write boundary of this version.
+- `DROP TABLE` only marks the table `dropped` and `RESTORE TABLE` brings back the table and partition records; after restoring, `count_star()` is still 0 because the partition leaves are still empty datasets.
+- Check `state` in `pg_catalog.pg_relations` when you need object status; partition leaves live under the table dataset directory and disappear with it after `PURGE TABLE`.
+
+## CREATE TABLE WITH options
+
+For Hyleon dataset format, `CREATE TABLE ... WITH (...)` accepts only two options: `location` sets the dataset directory and `data_storage_version` sets the dataset version. Other keys are refused:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.ev_loc;
+PURGE TABLE IF EXISTS public.ev_loc;
+CREATE TABLE public.ev_loc (id BIGINT, label VARCHAR) WITH (location = '/tmp/hyleon-example/analytics/ev_loc_custom');
+SELECT object_name, location FROM pg_catalog.pg_relations WHERE object_name = 'ev_loc';
+DROP TABLE IF EXISTS public.ev_ver;
+PURGE TABLE IF EXISTS public.ev_ver;
+CREATE TABLE public.ev_ver (id BIGINT) WITH (data_storage_version = 'v2_0');
+-- ERROR: 58030
+CREATE TABLE public.ev_ver_bad (id BIGINT) WITH (data_storage_version = 'v9');
+-- ERROR: 42P01
+CREATE TABLE public.ev_badopt (id BIGINT) WITH (unknown = 1);
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ object_name |                  location
+-------------+--------------------------------------------
+ ev_loc      | /tmp/hyleon-example/analytics/ev_loc_custom
+(1 row)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ERROR:  58030
+ERROR:  42P01
+```
+
+| Statement | SQLSTATE | Server message summary | What to do |
+| --- | --- | --- | --- |
+| `WITH (location = '<absolute or relative path>')` | — | The path is resolved against the database location and recorded in `pg_relations.location` | Relative paths resolve against the database location |
+| `WITH (data_storage_version = 'v2_0')` | — | Accepts `v2_0`, `v2.0`, `2_0` and similar spellings | Omit it to use the default version |
+| `WITH (data_storage_version = 'v9')` | `58030` | Unknown dataset version | Use a supported version or omit it |
+| `WITH (unknown = 1)` | `42P01` | `Only data_storage_version and location are supported in WITH clause` | Use only these two keys |
+| `WITH (location = ...) PARTITIONED BY (...)` | — | Both options can be written together; `PARTITIONED BY` comes before `WITH` | Follow the `CREATE TABLE` syntax order |
+
+- `WITH (location = ...)` has the same registration semantics as `CREATE TABLE ... LOCATION '<uri>'`; see [CREATE TABLE ... LOCATION](/en/sql-language/ddl/create-table-location/) for the full comparison.
+- Option names are case-insensitive (`LOCATION` equals `location`) and unknown keys fail outright; do not rely on unknown options being ignored.
+- A relative `location` resolves against the database location; prefer absolute paths in examples and scripts.
+
+## Current behaviour of SORTED BY
+
+The `CREATE TABLE` grammar accepts `SORTED BY (<column>)`, but this version refuses it for catalog tables: table creation returns `42P01`, and `SORTED BY` at the end of `CREATE TABLE AS` is a syntax error `42601`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+CREATE TABLE public.ev_sort (id BIGINT, ts BIGINT) SORTED BY (ts);
+-- ERROR: 42601
+CREATE TABLE public.ev_sort2 AS SELECT 1 AS id SORTED BY (id);
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42601
+```
+
+- `CREATE TABLE ... SORTED BY (...)` returns SQLSTATE `42P01` with a message saying catalog tables do not support `SORTED BY`; branch on SQLSTATE, not on the message text.
+- `CREATE TABLE ... AS SELECT ... SORTED BY (...)` fails while parsing with `42601`; `SORTED BY` goes only after the column definitions.
+- This version has no usable sort key declaration; to lay out rows in a column order, write them in that order and use `ORDER BY` when reading.
+
+## Limits
+
+| Topic | Behaviour in the current version |
+| --- | --- |
+| Number of partition columns | One only; more than one returns `0A000` |
+| Partition column type | Integer columns only; other types return `0A000` |
+| Partition key expression | Must be a column reference; an expression returns `22P02` |
+| Writes to partition leaves | Writes land in the table dataset while reads go to partition leaves, so written rows are invisible; no supported write path into leaves |
+| Predicate pruning | Plans always show `Partition Pruning=full-scan`; selecting leaves by filter is not active in this version |
+| Dropping a partition leaf | No `DROP PARTITION` statement; writing it returns `42601` |
+| Partition metadata visibility | No system views for partitions or leaves; `Partition Selected` and `Partition Pruned` in the plan are the only clues |
+| `SHOW CREATE TABLE` | Does not print `PARTITIONED BY`; returns columns and indexes only |
+| Maintenance statements | `OPTIMIZE`, `VACUUM` and `ANALYZE TABLE` act on the table dataset and do not touch partition leaves |
+| `SORTED BY` | Not supported in this version: `CREATE TABLE` returns `42P01`, `CREATE TABLE AS` returns `42601` |
+| `WITH` options | Only `location` and `data_storage_version` are accepted; other keys return `42P01` |
+
+- Partitioning and partition leaves are layout and metadata features, not query semantics: without partition leaves a partitioned table reads and writes like a plain table.
+- Write routing and predicate pruning are not finished in this version; re-measure before adopting a partitioned table as a production write path.
+- Error message text comes from the server and SQLSTATE is the stable contract; branch scripts on SQLSTATE.
+
+## Troubleshooting steps
+
+1. Check the table definition: the partition key is an integer column, there is one column, and it is written as a column name.
+2. When adding a partition, make sure `lower < upper` and that no existing partition overlaps; rename or skip a duplicate.
+3. If a table stops returning data after leaves exist, check `fragments` and `dataset_version` in `pg_class`: rows in the table dataset with `count_star()` at 0 mean reads are going to empty leaves.
+4. Use `EXPLAIN` to read `Partition Column`, `Partition Pruning`, `Partition Selected` and `Partition Pruned` and confirm how many leaves this run reads.
+5. When `SORTED BY` fails, drop the sort key; when `WITH` fails, check the key names and values.
+6. Clean up a partitioned table exactly like a plain table: `DROP TABLE` then `RESTORE TABLE` if needed; `DROP TABLE` then `PURGE TABLE` to delete it for good.
+
+## Checklist
+
+- The partition key is a single integer column and the write statement uses the column name, not an expression.
+- The range's lower bound is below the upper bound, ranges do not overlap, and the name uses letters, digits and underscores only.
+- You know that scans on the table read partition leaves once they exist; invisible rows are not data loss.
+- When the plan still reports `Partition Pruning` as `full-scan`, do not treat filters as pruning; read `Partition Selected` and actual rows instead.
+- Do not depend on partition leaf routing in production writes until re-measuring confirms routing and pruning are active.
+- `SORTED BY` and unknown `WITH` keys both fail: branch on SQLSTATE, not on message text.
+- Cleanup goes through `DROP TABLE`, `RESTORE TABLE` and `PURGE TABLE`; check `pg_relations.state` first.
+
+## Related
+
+- [CREATE TABLE](/en/sql-language/ddl/create-table/)
+- [ALTER TABLE](/en/sql-language/ddl/alter-table/)
+- [CREATE TABLE ... LOCATION](/en/sql-language/ddl/create-table-location/)
+- [Data modeling](/en/sql-language/data-modeling/)
+- [Metadata and catalog](/en/internals/metadata/)
+- [Writes and fragment cache](/en/internals/writes-and-fragments/)
+- [SQL language guides](/en/sql-language/guides/)

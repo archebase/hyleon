@@ -1,0 +1,991 @@
+---
+title: 数据库建库、位置、只读注册与生命周期实测
+description: "围绕 CREATE DATABASE、USE、DROP DATABASE、RESTORE 与 PURGE 的实测操作手册：默认位置与显式 LOCATION、位置规范化、IF NOT EXISTS 的幂等边界、只读注册的许可与限制、同名不同位置冲突、删除后的 tombstone、恢复与物理清理、库别名、默认库保护与逐条错误分支。"
+sidebar:
+  order: 80
+---
+
+## 本页范围
+
+数据库是 Hyleon 里最外层的对象：它有一个名字、一个存储位置和一个状态。`CREATE DATABASE` 建立注册，`USE` 切换当前数据库，`DROP DATABASE` 把注册与整棵子树标成 tombstone，`RESTORE` 取回 tombstone，`PURGE` 物理清理元数据存储行与数据。本页把这些语句放在一个会话里按顺序实测：每一步给出可执行 SQL 与 `psql -X -P pager=off` 捕获的真实输出，错误分支只保留 SQLSTATE。
+
+- 语句页：[CREATE DATABASE](/sql-language/ddl/create-database/)、[DROP DATABASE](/sql-language/ddl/drop-database/)、[RESTORE](/sql-language/ddl/restore/)、[PURGE](/sql-language/ddl/purge/)、[USE](/sql-language/other-statements/use/)。
+- 建库与切换的最短路径：[创建第一个数据库](/tutorial/databases/)；库与 schema 的组织方式见 [Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)。
+- 只读事务、只读会话与只读服务的区别见[只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)；多租户布局见[多租户隔离设计指南](/sql-language/guides/multi-tenant-isolation/)。
+- `pg_database`、`pg_relations` 的字段与语义见 [system catalog](/internals/system-catalogs/)；错误码全表见[错误码](/appendixes/errors/)。
+
+本页示例统一使用 `db_demo`、`db_plain`、`db_copy_src` 等独立库名与 `/tmp/hyleon-example/` 下的示例路径；输出中的 `location` 随部署变化，正文只核对列名、状态与所有权。位置归一化与 `IF NOT EXISTS` 的细节见语句页与[远端 catalog 与对象存储数据库完整指南](/sql-language/guides/remote-catalogs/)。
+
+## 1. 建库并在库里建表
+
+`CREATE DATABASE ... LOCATION` 登记一个本地数据库并切进去；之后建 schema、建表、写入的数据都落在该数据库的位置下。`USE` 返回命令标签 `SET`，用 `current_database()` 确认切到的目标：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS db_demo;
+PURGE DATABASE IF EXISTS db_demo;
+CREATE DATABASE db_demo LOCATION '/tmp/hyleon-example/db-demo';
+CREATE SCHEMA db_demo.raw;
+CREATE TABLE db_demo.raw.events (id BIGINT, kind VARCHAR);
+INSERT INTO db_demo.raw.events VALUES (1, 'login'), (2, 'logout');
+SELECT id, kind FROM db_demo.raw.events ORDER BY id;
+USE db_demo;
+SELECT current_database() AS db;
+SHOW SCHEMAS FROM db_demo;
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'db_demo' ORDER BY table_schema, table_name;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |  kind
+----+--------
+  1 | login
+  2 | logout
+(2 rows)
+
+SET
+   db
+---------
+ db_demo
+(1 row)
+
+  name  | state |              location
+--------+-------+------------------------------------
+ public | live  | /tmp/hyleon-example/db-demo/public
+ raw    | live  | /tmp/hyleon-example/db-demo/raw
+(2 rows)
+
+ table_schema | table_name
+--------------+------------
+ raw          | events
+(1 row)
+```
+
+- `DROP DATABASE IF EXISTS` 与 `PURGE DATABASE IF EXISTS` 在对象不存在时也返回 `ok` 结果集，所以脚本开头可以无条件清理再建库。
+- `CREATE DATABASE`、`DROP DATABASE`、`PURGE DATABASE` 返回服务端定义的 `ok` 结果集（`ok`、`----`、`(0 rows)`），不是命令标签；`CREATE SCHEMA`、`CREATE TABLE` 返回命令标签；`INSERT ... VALUES` 先返回 `Count` 结果集再返回 `INSERT 0 2`。
+- `SHOW SCHEMAS FROM <db>` 的 `location` 是各 schema 在数据库位置下的子目录；`information_schema.tables` 按 `table_catalog` 过滤只列出该库的表。
+
+## 2. 省略 LOCATION 与显式 LOCATION
+
+省略 `LOCATION` 时，服务端用部署配置的默认存储根加数据库名推导位置；显式 `LOCATION` 则原样登记（规范化后的）目录。下面先建不带位置的库，再建带位置的库，比较 `pg_database` 的三列：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS db_plain;
+PURGE DATABASE IF EXISTS db_plain;
+CREATE DATABASE db_plain;
+CREATE DATABASE db_sized LOCATION '/tmp/hyleon-example/db-sized';
+SELECT datname, state, storage, ownership, location FROM pg_catalog.pg_database WHERE datname IN ('db_plain', 'db_sized') ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname  | state | storage | ownership |                 location
+----------+-------+---------+-----------+------------------------------------------
+ db_plain | live  | local   | managed   | /tmp/hyleon-pg-regress/defaults/db_plain
+ db_sized | live  | local   | managed   | /tmp/hyleon-example/db-sized
+(2 rows)
+```
+
+- 省略 `LOCATION` 的库，`location` 是部署默认根加库名（示例环境的默认根是 `/tmp/hyleon-pg-regress/defaults`，换实例后按实际部署核对）。
+- 本地 `CREATE DATABASE` 的 `storage = local`、`ownership = managed`；两种写法都只登记一行元数据存储记录，不复制数据。
+- 目录由服务端解析，与客户端所在机器无关；路径必须用服务端可见的绝对路径或对象存储命名空间。
+
+## 3. 位置规范化与同名不同位置
+
+位置会先规范化：结尾分隔符、`.` 组件、重复分隔符和 `file://` URI 都指向同一目录。用带尾斜杠的路径建库后，`location` 记录去掉尾斜杠的形式：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS db_path_norm;
+PURGE DATABASE IF EXISTS db_path_norm;
+CREATE DATABASE db_path_norm LOCATION '/tmp/hyleon-example/db-path-norm/';
+SELECT datname, location FROM pg_catalog.pg_database WHERE datname = 'db_path_norm';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   datname    |             location
+--------------+----------------------------------
+ db_path_norm | /tmp/hyleon-example/db-path-norm
+(1 row)
+```
+
+归一化后指向同一目录的写法属于同一个数据库位置，再次用别的写法登记同名库只会保留第一条：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS db_path_norm LOCATION 'file:///tmp/hyleon-example/db-path-norm';
+SELECT count(*) AS copies FROM pg_catalog.pg_database WHERE datname = 'db_path_norm';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ copies
+--------
+      1
+(1 row)
+```
+
+同名但位置不同不会迁移数据，第二次创建报 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS db_other;
+PURGE DATABASE IF EXISTS db_other;
+CREATE DATABASE db_other LOCATION '/tmp/hyleon-example/db-other';
+-- ERROR: 42P07
+CREATE DATABASE db_other LOCATION '/tmp/hyleon-example/db-other-2';
+-- ERROR: 42P07
+CREATE DATABASE IF NOT EXISTS db_other LOCATION '/tmp/hyleon-example/db-other-2';
+SELECT datname, location FROM pg_catalog.pg_database WHERE datname = 'db_other';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ datname  |           location
+----------+------------------------------
+ db_other | /tmp/hyleon-example/db-other
+(1 row)
+
+ERROR:  42P07
+ERROR:  42P07
+```
+
+- 不带 `IF NOT EXISTS` 的同名重复创建返回 `42P07`，带 `IF NOT EXISTS` 但位置不同同样返回 `42P07`：`IF NOT EXISTS` 只对“同名且同位置”幂等，不会覆盖或移动已有注册。
+- 同名且同位置不带 `IF NOT EXISTS` 也返回 `42P07`，因为注册已经存在；部署脚本里用 `IF NOT EXISTS` 才能重复执行。
+- 已占用的位置不能再登记第二个读写库，位置就是数据库的身份。
+
+## 4. 只读注册
+
+同一个位置已有读写注册时，可以再登记一个只读库：`WITH (READ_ONLY = true)` 让 `ownership` 为 `read-only`。先给读写库建表写入，再登记只读副本并核对 `pg_database`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS db_copy_src;
+PURGE DATABASE IF EXISTS db_copy_src;
+DROP DATABASE IF EXISTS db_copy_ro;
+PURGE DATABASE IF EXISTS db_copy_ro;
+CREATE DATABASE db_copy_src LOCATION '/tmp/hyleon-example/db-copy';
+USE db_copy_src;
+CREATE SCHEMA public;
+CREATE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'created'), (2, 'processed');
+SELECT id, label FROM public.events ORDER BY id;
+USE hyleon;
+CREATE DATABASE db_copy_ro LOCATION '/tmp/hyleon-example/db-copy' WITH (READ_ONLY = true);
+SELECT datname, state, storage, ownership, endpoint FROM pg_catalog.pg_database WHERE datname IN ('db_copy_src', 'db_copy_ro') ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id |   label
+----+-----------
+  1 | created
+  2 | processed
+(2 rows)
+
+SET
+ ok
+----
+(0 rows)
+
+   datname   | state | storage | ownership | endpoint
+-------------+-------+---------+-----------+----------
+ db_copy_ro  | live  | local   | read-only |
+ db_copy_src | live  | local   | managed   |
+(2 rows)
+
+ERROR:  42P06
+```
+
+只读注册要求位置已经存在：`READ_ONLY = true` 指向一个不存在的目录时返回 `25006`；只读注册也不会创建目录或写入数据：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 25006
+CREATE DATABASE db_ro_missing LOCATION '/tmp/hyleon-example/db-never-created' WITH (READ_ONLY = true);
+-- ERROR: 25006
+CREATE DATABASE db_ro_no_loc WITH (READ_ONLY = true);
+```
+
+```text
+ERROR:  25006
+ERROR:  25006
+```
+
+```sql
+\set VERBOSITY sqlstate
+SELECT count(*) AS registered FROM pg_catalog.pg_database WHERE datname IN ('db_ro_missing', 'db_ro_no_loc');
+```
+
+```text
+ registered
+------------
+          0
+(1 row)
+```
+
+`WITH (...)` 只接受 `READ_ONLY` 与 `ENDPOINT` 两个键；布尔值必须是合法布尔字面量，未知选项、普通字符串和数字都返回 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42601
+CREATE DATABASE db_bad_opt LOCATION '/tmp/hyleon-example/db-bad' WITH (MODE = 'rw');
+-- ERROR: 42601
+CREATE DATABASE db_bad_bool LOCATION '/tmp/hyleon-example/db-bad' WITH (READ_ONLY = 'readonly');
+-- ERROR: 42601
+CREATE DATABASE db_bad_bool2 LOCATION '/tmp/hyleon-example/db-bad' WITH (READ_ONLY = 2);
+```
+
+```text
+ERROR:  42601
+ERROR:  42601
+ERROR:  42601
+```
+
+核对该只读注册的读写边界：连上只读库后可以读，写入类语句返回 `25006`，读请求里的对象名用 `public.events` 解析；写失败不改变数据：
+
+```sql
+\set VERBOSITY sqlstate
+USE db_copy_ro;
+SELECT current_database() AS db, current_schema() AS sch;
+SELECT count(*) AS events FROM public.events;
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'db_copy_ro' ORDER BY table_schema, table_name;
+-- ERROR: 25006
+INSERT INTO public.events VALUES (3, 'third');
+-- ERROR: 25006
+DROP TABLE public.events;
+-- ERROR: 25006
+CREATE TABLE public.notes (id BIGINT);
+SELECT count(*) AS events_after_attempts FROM db_copy_src.public.events;
+```
+
+```text
+SET
+     db     |  sch
+------------+--------
+ db_copy_ro | public
+(1 row)
+
+ events
+--------
+      2
+(1 row)
+
+ table_schema | table_name
+--------------+------------
+ public       | events
+(1 row)
+
+ events_after_attempts
+-----------------------
+                     2
+(1 row)
+
+ERROR:  25006
+ERROR:  25006
+ERROR:  25006
+```
+
+- 只读库的读路径与可写库一致；`USE` 切到只读库本身是允许的。
+- 只读统计的是目标库的 `ownership`：对 `db_copy_ro` 的写入返回 `25006`；同一会话用 `db_copy_src.public.events` 限定名写回可写库仍然可以。
+- 只读注册不复制数据，`db_copy_ro` 的 `location` 与 `db_copy_src` 相同；结束时对源库执行 `DROP`/`PURGE` 即可清理两者。
+
+## 5. 同名冲突与只读注册的幂等边界
+
+同一个位置只允许一个读写注册和一个只读注册。重复登记同名只读库（同名、同位置、同为只读）是幂等的；同名、同位置但去掉 `READ_ONLY` 试图升级成读写注册会被拒绝：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE DATABASE IF NOT EXISTS db_copy_ro LOCATION '/tmp/hyleon-example/db-copy' WITH (READ_ONLY = true);
+-- ERROR: 25006
+CREATE DATABASE IF NOT EXISTS db_copy_ro LOCATION '/tmp/hyleon-example/db-copy';
+CREATE DATABASE IF NOT EXISTS db_copy_ro LOCATION '/tmp/hyleon-example/db-copy' WITH (READ_ONLY = true);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  25006
+```
+
+另一个读写库想用同一个位置会被拒绝；再数这个位置上的 live 注册：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P07
+CREATE DATABASE db_copy_other LOCATION '/tmp/hyleon-example/db-copy';
+```
+
+```text
+ERROR:  42P01
+```
+
+```sql
+\set VERBOSITY sqlstate
+SELECT count(*) AS same_location FROM pg_catalog.pg_database WHERE location = '/tmp/hyleon-example/db-copy' AND state = 'live';
+```
+
+```text
+ same_location
+---------------
+             2
+(1 row)
+```
+
+- `IF NOT EXISTS` 保留已有注册，不比对 `READ_ONLY` 以外的属性；同名同位置的已有注册不匹配新请求时返回错误。
+- 同一位置有两条 live 注册（一个读写、一个只读）；读写库写入后，只读注册读的是同一份数据。
+
+## 6. DROP 与 tombstone
+
+`DROP DATABASE` 是逻辑删除：元数据存储行与整棵子树（schema、表）都变成 `dropped`，`pg_database` 只列 `live` 库所以按名字查返回 0 行；位置下的数据保留。先建一个带表的库再删除并核对 `pg_database` 与 `pg_relations`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS db_life;
+PURGE DATABASE IF EXISTS db_life;
+CREATE DATABASE db_life LOCATION '/tmp/hyleon-example/db-life';
+CREATE SCHEMA db_life.raw;
+CREATE TABLE db_life.raw.events (id BIGINT, kind VARCHAR);
+INSERT INTO db_life.raw.events VALUES (1, 'login');
+USE hyleon;
+DROP DATABASE db_life;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'db_life';
+SELECT object_type, schema_name, object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'db_life' ORDER BY object_type, schema_name, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE SCHEMA
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+(0 rows)
+
+ object_type | schema_name | object_name |  state
+-------------+-------------+-------------+---------
+ database    |             | db_life     | dropped
+ schema      | public      | public      | dropped
+ schema      | raw         | raw         | dropped
+ table       | raw         | events      | dropped
+(4 rows)
+```
+
+- 删除后 `pg_database` 里查不到这一行，`pg_relations` 的 `database`、`schema`、`table` 行仍是 `dropped`。
+- `DROP DATABASE` 没有 `CASCADE`，也没有一步 `PURGE` 的子句；它是生命周期 DDL，必须在自动提交模式下执行。
+- 名字继续被占用：tombstone 存在时创建同名库返回 `42P07`（见下一节）；`IF EXISTS` 只抑制“对象不存在”的错误，不改变 tombstone。
+
+重复删除同一个库（已不在 `live` 状态）返回 `42P01`；带 `IF EXISTS` 则返回 `ok`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+DROP DATABASE db_life;
+DROP DATABASE IF EXISTS db_life;
+SELECT count(*) AS live_rows FROM pg_catalog.pg_database WHERE datname = 'db_life';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ live_rows
+-----------
+         0
+(1 row)
+
+ERROR:  42P01
+```
+
+## 7. RESTORE、PURGE 与重新创建
+
+tombstone 有两条出路：`RESTORE` 把整棵子树恢复成 `live`；`PURGE` 物理清理元数据存储行与数据集，没有逆操作。先验证 tombstone 存在时同名重建被拒、`RESTORE` 后数据还在：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P07
+CREATE DATABASE db_life LOCATION '/tmp/hyleon-example/db-life';
+RESTORE DATABASE db_life;
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'db_life';
+USE db_life;
+SELECT id, kind FROM raw.events ORDER BY id;
+USE hyleon;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+ db_life | live
+(1 row)
+
+SET
+ id | kind
+----+-------
+  1 | login
+(1 row)
+
+SET
+ERROR:  42P07
+```
+
+`RESTORE` 只接受 tombstone：对 live 库执行返回 `42P01`；tombstone 不存在时 `RESTORE` 与 `PURGE` 都返回 `42P01`，带 `IF EXISTS` 返回 `ok`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+RESTORE DATABASE db_life;
+DROP DATABASE db_life;
+PURGE DATABASE db_life;
+SELECT count(*) AS remaining FROM pg_catalog.pg_database WHERE datname = 'db_life';
+SELECT count(*) AS relation_rows FROM pg_catalog.pg_relations WHERE catalog_name = 'db_life';
+-- ERROR: 42P01
+RESTORE DATABASE db_life;
+-- ERROR: 42P01
+PURGE DATABASE db_life;
+RESTORE DATABASE IF EXISTS db_life;
+PURGE DATABASE IF EXISTS db_life;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+
+ relation_rows
+---------------
+             0
+(1 row)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P04
+ERROR:  42P01
+ERROR:  42P01
+```
+
+`PURGE` 之后名字与位置都释放，可以立刻重新创建同名库；新建的库是全新状态，旧表不在里面：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE db_life LOCATION '/tmp/hyleon-example/db-life';
+SELECT datname, state FROM pg_catalog.pg_database WHERE datname = 'db_life';
+SELECT count(*) AS relations FROM pg_catalog.pg_relations WHERE catalog_name = 'db_life';
+USE hyleon;
+DROP DATABASE db_life;
+PURGE DATABASE db_life;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ datname | state
+---------+-------
+ db_life | live
+(1 row)
+
+ relations
+-----------
+         2
+(1 row)
+
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `RESTORE` 按 `DROP` 时的状态整棵子树恢复，对象 id、位置、表数据与附属对象一并回来。
+- `PURGE` 之后 `pg_relations` 里不再有该库的任何行（只剩新建库的 `database` 行本身），不能再 `RESTORE`。
+- 生产清理顺序：先确认不需要数据，再 `DROP`，最后 `PURGE`；两步加 `IF EXISTS` 让脚本可重复执行。
+
+## 8. 库别名
+
+`ALTER DATABASE ... SET ALIAS TO` 给数据库注册一个别名；别名出现在 `pg_database`，可 `USE` 别名，数据仍然只有一份。改名后原名的限定名不可用，要改回原名再用一次 `SET ALIAS TO`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS db_alias_src;
+PURGE DATABASE IF EXISTS db_alias_src;
+CREATE DATABASE db_alias_src LOCATION '/tmp/hyleon-example/db-alias';
+CREATE SCHEMA db_alias_src.public;
+CREATE TABLE db_alias_src.public.events (id BIGINT, label VARCHAR);
+INSERT INTO db_alias_src.public.events VALUES (1, 'created');
+USE db_alias_src;
+ALTER DATABASE db_alias_src SET ALIAS TO db_alias;
+USE db_alias;
+SELECT current_database() AS db;
+SELECT count(*) AS events FROM public.events;
+SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE 'db_alias%' ORDER BY datname;
+USE hyleon;
+ALTER DATABASE db_alias SET ALIAS TO db_alias_src;
+SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE 'db_alias%' ORDER BY datname;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+SET
+ALTER DATABASE
+SET
+    db
+----------
+ db_alias
+(1 row)
+
+ events
+--------
+      1
+(1 row)
+
+   datname
+--------------
+ db_alias
+ db_alias_src
+(2 rows)
+
+SET
+ALTER DATABASE
+   datname
+--------------
+ db_alias_src
+(1 row)
+
+ERROR:  42P06
+```
+
+- 第一次 `SET ALIAS` 返回命令标签 `ALTER DATABASE`；别名是库的一个新名字，`current_database()` 返回别名。
+- 重复设置别名或目标名已被占用返回 `42P07`/`42804`，按语句页的规则处理；设置完成后清理源库即可：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE db_alias_src;
+PURGE DATABASE db_alias_src;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+## 9. 事务边界与默认库保护
+
+数据库生命周期 DDL 必须在自动提交模式下执行：显式事务里的 `CREATE DATABASE` 与 `DROP DATABASE` 都返回 `0A000`；`USE` 在显式事务里只打印 `SET`，不回滚切换：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+BEGIN;
+-- ERROR: 0A000
+CREATE DATABASE db_txn LOCATION '/tmp/hyleon-example/db-txn';
+ROLLBACK;
+BEGIN;
+-- ERROR: 0A000
+DROP DATABASE db_plain;
+ROLLBACK;
+BEGIN;
+USE db_plain;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ROLLBACK
+BEGIN
+ROLLBACK
+BEGIN
+SET
+ROLLBACK
+ERROR:  0A000
+ERROR:  0A000
+```
+
+当前会话的默认库不能删除：`USE` 当前库之后直接 `DROP` 返回 `42804`；先 `USE` 到别的库再删除即可：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+CREATE DATABASE db_default_guard LOCATION '/tmp/hyleon-example/db-default-guard';
+USE db_default_guard;
+-- ERROR: 42804
+DROP DATABASE db_default_guard;
+USE hyleon;
+DROP DATABASE db_default_guard;
+PURGE DATABASE db_default_guard;
+SELECT count(*) AS remaining FROM pg_catalog.pg_database WHERE datname = 'db_default_guard';
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+SET
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ remaining
+-----------
+         0
+(1 row)
+
+ERROR:  42804
+```
+
+## 10. 找不到目标与 USE 错误分支
+
+`USE` 找不到目标返回 `42P01`；对不存在的对象执行 `DROP`、`RESTORE`、`PURGE` 也返回 `42P01`，带 `IF EXISTS` 则返回 `ok`：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P01
+USE db_missing;
+-- ERROR: 42P01
+DROP DATABASE db_missing;
+DROP DATABASE IF EXISTS db_missing;
+-- ERROR: 42P01
+RESTORE DATABASE db_missing;
+RESTORE DATABASE IF EXISTS db_missing;
+-- ERROR: 42P01
+PURGE DATABASE db_missing;
+PURGE DATABASE IF EXISTS db_missing;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P01
+```
+
+- `USE` 只切会话的默认数据库，不校验数据库是否可写；写入是否被拒在语句执行时按目标库的 `ownership` 判定。
+- 错误逐条返回，前一条失败不影响后续语句继续执行；脚本按 SQLSTATE 分支处理。
+
+## 11. 查询数据库清单与清理
+
+`SHOW DATABASES` 给出 `name`、`state`、`location` 三列；`pg_catalog.pg_database` 给出更多列（`storage`、`ownership`、`endpoint` 等）。下面只查本页创建的库并全部清理，便于整页重跑：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+SHOW DATABASES;
+SELECT datname, state, storage, ownership, location FROM pg_catalog.pg_database WHERE datname LIKE 'db_%' ORDER BY datname;
+DROP DATABASE IF EXISTS db_demo;
+PURGE DATABASE IF EXISTS db_demo;
+DROP DATABASE IF EXISTS db_plain;
+PURGE DATABASE IF EXISTS db_plain;
+DROP DATABASE IF EXISTS db_sized;
+PURGE DATABASE IF EXISTS db_sized;
+DROP DATABASE IF EXISTS db_path_norm;
+PURGE DATABASE IF EXISTS db_path_norm;
+DROP DATABASE IF EXISTS db_other;
+PURGE DATABASE IF EXISTS db_other;
+DROP DATABASE IF EXISTS db_copy_ro;
+PURGE DATABASE IF EXISTS db_copy_ro;
+DROP DATABASE IF EXISTS db_copy_src;
+PURGE DATABASE IF EXISTS db_copy_src;
+```
+
+```text
+SET
+     name     | state |                 location
+--------------+-------+-------------------------------------------
+ analytics    | live  | /tmp/hyleon-pg-regress/defaults/analytics
+ db_copy_ro   | live  | /tmp/hyleon-example/db-copy
+ db_copy_src  | live  | /tmp/hyleon-example/db-copy
+ db_demo      | live  | /tmp/hyleon-example/db-demo
+ db_other     | live  | /tmp/hyleon-example/db-other
+ db_path_norm | live  | /tmp/hyleon-example/db-path-norm
+ db_plain     | live  | /tmp/hyleon-pg-regress/defaults/db_plain
+ db_sized     | live  | /tmp/hyleon-example/db-sized
+ hyleon       | live  | /tmp/hyleon-example/lake
+ hyleon_ro    | live  | /tmp/hyleon-example/lake-ro
+ system       | live  |
+(11 rows)
+
+   datname    | state | storage | ownership |                 location
+--------------+-------+---------+-----------+------------------------------------------
+ db_copy_ro   | live  | local   | read-only | /tmp/hyleon-example/db-copy
+ db_copy_src  | live  | local   | managed   | /tmp/hyleon-example/db-copy
+ db_demo      | live  | local   | managed   | /tmp/hyleon-example/db-demo
+ db_other     | live  | local   | managed   | /tmp/hyleon-example/db-other
+ db_path_norm | live  | local   | managed   | /tmp/hyleon-example/db-path-norm
+ db_plain     | live  | local   | managed   | /tmp/hyleon-pg-regress/defaults/db_plain
+ db_sized     | live  | local   | managed   | /tmp/hyleon-example/db-sized
+(7 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+清理完成后本页创建的库不再出现在两张表里，只剩实例自带的 `analytics`、`hyleon`、`hyleon_ro` 与 `system`。
+
+## 限制与错误
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `42P07` | 同名库已存在（不带 `IF NOT EXISTS`、位置不同、同名 tombstone、或位置被别的读写库占用）。 | 用 `IF NOT EXISTS`（仅同名同位置）、`RESTORE`、`PURGE`，或换名字/位置。 |
+| `42P01` | `USE`、`DROP`、`RESTORE`、`PURGE` 的目标库不存在，或 `RESTORE` 的目标已是 live 库。 | 确认名字与状态；脚本里加 `IF EXISTS` 或先查 `pg_database`/`pg_relations`。 |
+| `42601` | `WITH` 里有未知选项，或 `READ_ONLY` 不是合法布尔字面量。 | 只用 `READ_ONLY`、`ENDPOINT`，布尔值写 `true`/`false` 等合法字面量。 |
+| `25006` | 只读注册的位置不存在，或忽略了已有只读注册的只读属性；在只读库上写入也返回它。 | 先建好位置与数据再注册；只读库只做读；需要写入时连读写库并显式 `USE`。 |
+| `0A000` | 在显式事务里执行 `CREATE DATABASE` 或 `DROP DATABASE`。 | 放到事务外执行。 |
+| `42804` | 删除当前会话的默认库，或重复设置别名。 | 先 `USE` 到别的库再删；别名按语句页规则处理。 |
+| `location` 与预想不同 | 位置经过规范化，或省略了 `LOCATION` 用了默认根。 | 查 `pg_database.location` 确认最终位置。 |
+
+## 相关
+
+- [CREATE DATABASE](/sql-language/ddl/create-database/)
+- [DROP DATABASE](/sql-language/ddl/drop-database/)
+- [RESTORE](/sql-language/ddl/restore/)
+- [PURGE](/sql-language/ddl/purge/)
+- [USE](/sql-language/other-statements/use/)
+- [数据库操作指南](/sql-language/guides/databases/)
+- [远端 catalog 与对象存储数据库完整指南](/sql-language/guides/remote-catalogs/)
+- [只读模式、只读会话与只读边界完整指南](/sql-language/guides/read-only-operations/)
+- [Schema 与对象组织完整指南](/sql-language/guides/schemas-and-objects/)
+- [错误码](/appendixes/errors/)

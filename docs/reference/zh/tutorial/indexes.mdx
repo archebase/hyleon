@@ -1,0 +1,430 @@
+---
+title: 索引
+description: 快速开始：创建索引、查看状态、看索引相关的查询输出、处理索引错误、维护覆盖并删除索引。
+sidebar:
+  order: 24
+---
+
+## 本章范围
+
+完成[数据过滤](/tutorial/filtering/)与[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)后，用本页练习索引的完整生命周期：建索引、看状态、对照查询输出、处理错误分支、按覆盖情况维护、删除与清理。完整语句见[CREATE INDEX](/sql-language/ddl/create-index/)、[DROP INDEX](/sql-language/ddl/drop-index/) 与 [SHOW INDEXES](/sql-language/other-statements/show-indexes/)，索引如何被用上见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)，更深入的生命周期见[索引生命周期](/tutorial/index-lifecycle/)，完整的覆盖、维护与错误分支实测见[索引完整指南](/sql-language/guides/indexes/)。本页输出由 `psql -X -P pager=off` 在 `analytics` 库上捕获并去掉行尾空格；`MetricsJSON` 里的版本号、`size_bytes`、fragment id 与快照号随实例、数据与执行次数变化，按当前输出核对。
+
+## 1. 准备示例表
+
+在 `analytics` 库的 `public` schema 下重建 `telemetry` 并写入五行数据；后面的索引都建在这张表上：
+
+```sql
+DROP INDEX IF EXISTS telemetry_device_idx;
+DROP TABLE IF EXISTS public.telemetry;
+CREATE OR REPLACE TABLE public.telemetry (id BIGINT, device_id VARCHAR, ts BIGINT, speed DOUBLE);
+INSERT INTO public.telemetry VALUES (1, 'car-01', 1, 12.5), (2, 'car-02', 2, 8.0), (3, 'car-01', 3, 20.0), (4, 'car-02', 4, 10.0), (5, 'car-03', 5, 15.0);
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `DROP INDEX IF EXISTS` 与 `DROP INDEX` 返回同样的 `Count` 结果集（`(0 rows)`）；对象不存在时加 `IF EXISTS` 不报错。
+- `CREATE TABLE` 与 `INSERT` 先返回 `Count` 结果表格，再返回命令标签 `CREATE TABLE`、`INSERT 0 5`；这是 psql 的默认形态，照录即可。
+
+## 2. 创建单列索引
+
+为 `device_id` 建一个默认的 `BTREE` 单列索引。`CREATE INDEX` 返回三列：`Mode`、`Target` 与 `MetricsJSON`：
+
+```sql
+CREATE INDEX telemetry_device_idx ON public.telemetry USING BTREE (device_id);
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                     MetricsJSON
+--------+----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"create","index_name":"telemetry_device_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":5,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- `Mode` 是创建模式，默认 `create`；`Target` 是该表在服务端的数据集路径；`MetricsJSON` 给出本次构建的指标。
+- `rows_indexed` 是索引覆盖的活跃行数，与表行数核对；`size_bytes`、版本号与 `tasks` 随环境与数据变化。
+- `USING BTREE` 适合等值、范围过滤；文本检索用 `INVERTED`，向量近邻用 `IVF_FLAT` 等类型。
+- 当前索引只支持单列；多列过滤拆成多个单列索引。
+
+## 3. 查看索引状态
+
+用 `SHOW INDEXES FROM <表>` 查看索引名称、类型、列、已索引行数、大小与详情；`pg_catalog.pg_indexes` 给出完整定义：
+
+```sql
+SHOW INDEXES FROM public.telemetry;
+SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'telemetry' ORDER BY indexname;
+```
+
+```text
+      index_name      | index_type |  columns  | rows_indexed | size_bytes | details
+----------------------+------------+-----------+--------------+------------+---------
+ telemetry_device_idx | BTREE      | device_id |            5 |       1462 | {}
+(1 row)
+
+      indexname       |                                      indexdef
+----------------------+-------------------------------------------------------------------------------------
+ telemetry_device_idx | CREATE INDEX "telemetry_device_idx" ON "public"."telemetry" USING BTREE (device_id)
+(1 row)
+```
+
+- `SHOW INDEXES FROM` 的列固定为 `index_name`、`index_type`、`columns`、`rows_indexed`、`size_bytes`、`details`。
+- `SHOW INDEXES` 默认只列 live 索引；`INCLUDE DROPPED` 语法可接受，但当前版本实测不返回已删除索引行，`DROP` 后默认与 `INCLUDE DROPPED` 都返回 0 行。
+- `pg_indexes` 按表名过滤，`indexdef` 给出重建该索引所需的完整语句。
+- `details` 是索引参数摘要；没有参数时是空对象 `{}`。
+
+## 4. 看一眼查询输出
+
+建好索引后查询 `device_id = 'car-02'` 的行，再对比建索引前后的计划形状。过滤条件只依赖扫描列，会下推到扫描节点：
+
+```sql
+SELECT id, device_id, ts FROM public.telemetry WHERE device_id = 'car-02' ORDER BY id;
+```
+
+```text
+ id | device_id | ts
+----+-----------+----
+  2 | car-02    |  2
+  4 | car-02    |  4
+(2 rows)
+```
+
+```sql
+EXPLAIN SELECT id, device_id, ts
+FROM public.telemetry
+WHERE device_id = 'car-02'
+ORDER BY id;
+```
+
+```text
+  explain_key  |                                     explain_value
+---------------+----------------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                                    +
+               | └── Projection_2, rows=1                                                              +
+               |     └── LanceTableScan_1, path=telemetry.lance, Filters=(device_id = 'car-02'), rows=1+
+               |
+(1 row)
+```
+
+- 查询结果与是否建索引无关；索引只改变访问路径与代价，不改变结果行。
+- `EXPLAIN` 的 `explain_value` 里扫描节点带 `Filters=(device_id = 'car-02')`，表示谓词已下推到扫描。
+- 计划里没有单独的“索引节点”；索引是否生效看访问路径、`EXPLAIN (FORMAT JSON)` 明细或建索引前后的扫描行数对比，见[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)。
+- 查询带 `ORDER BY`、聚合或只返回一行时结果确定，便于核对。
+
+## 5. 建第二个索引
+
+同一张表可以建多个单列索引。给 `ts` 再建一个，`SHOW INDEXES` 按名称列出两个索引：
+
+```sql
+CREATE INDEX telemetry_ts_idx ON public.telemetry USING BTREE (ts);
+SHOW INDEXES FROM public.telemetry;
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                   MetricsJSON
+--------+----------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"create","index_name":"telemetry_ts_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":5,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes | details
+----------------------+------------+-----------+--------------+------------+---------
+ telemetry_device_idx | BTREE      | device_id |            5 |       1462 | {}
+ telemetry_ts_idx     | BTREE      | ts        |            5 |       1335 | {}
+(2 rows)
+```
+
+- 索引名在 catalog 内唯一；给每个索引起有区分度的 `index_name`，便于之后核对、删除与替换。
+- 每个索引各自计 `size_bytes` 与 `rows_indexed`；两个索引不合并。
+- 建多个索引会增加写入时的维护成本，按查询需要建，不按列数全建。
+
+## 6. 常见错误分支
+
+下面的错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE，`-- ERROR:` 注释标出预期码：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P07
+CREATE INDEX telemetry_device_idx ON public.telemetry USING BTREE (device_id);
+-- ERROR: 0A000
+CREATE UNIQUE INDEX telemetry_id_uidx ON public.telemetry (id);
+-- ERROR: 0A000
+CREATE INDEX telemetry_multi_idx ON public.telemetry USING BTREE (device_id, ts);
+```
+
+```text
+ERROR:  42P07
+ERROR:  0A000
+ERROR:  0A000
+```
+
+- 同名索引已存在且没写 `IF NOT EXISTS` 返回 `42P07`；换名字，或用 `IF NOT EXISTS` / `replace = true`。
+- 当前不支持唯一索引，`CREATE UNIQUE INDEX` 返回 `0A000`；唯一性用严格唯一模式配合 `ON CONFLICT` 或应用层处理。
+- 当前不支持多列索引，列清单多于一个返回 `0A000`；拆成多个单列索引。
+
+索引 DDL 随事务提交或回滚：在事务里建索引后回滚，索引不存在；提交后保留：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+CREATE INDEX telemetry_tx_idx ON public.telemetry USING BTREE (ts);
+ROLLBACK;
+SELECT count(*) AS idx_after_rb FROM pg_indexes WHERE indexname = 'telemetry_tx_idx';
+```
+
+```text
+SET
+BEGIN
+  Mode  |                    Target                    |                                                                                                                   MetricsJSON
+--------+----------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"create","index_name":"telemetry_tx_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":5,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+ROLLBACK
+ idx_after_rb
+--------------
+            0
+(1 row)
+```
+
+- 事务内建索引返回三列结果；`ROLLBACK` 后 `pg_indexes` 查不到该索引，`COMMIT` 后才保留。
+
+不支持的索引选项返回 `58030`；核对索引类型与选项名：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 58030
+CREATE INDEX telemetry_bad_idx ON public.telemetry USING BTREE (ts) WITH (bogus_option = 1);
+```
+
+```text
+ERROR:  58030
+```
+
+## 7. 删除索引
+
+索引不再使用时用 `DROP INDEX` 删除，幂等脚本加 `IF EXISTS`：
+
+```sql
+DROP INDEX telemetry_ts_idx;
+SHOW INDEXES FROM public.telemetry;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes | details
+----------------------+------------+-----------+--------------+------------+---------
+ telemetry_device_idx | BTREE      | device_id |            5 |       1462 | {}
+(1 row)
+```
+
+- `DROP INDEX` 返回一个空 `Count` 结果集，不报错；`SHOW INDEXES` 里只剩未删除的索引。
+- 删除不存在的索引返回 `42704`；需要幂等时用 `IF EXISTS`，它不报错、返回同样的 `Count` 结果集：
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42704
+DROP INDEX telemetry_missing_idx;
+```
+
+```text
+ERROR:  42704
+```
+
+- 删除与重建之间有窗口期，生产环境在低峰执行并确认查询计划。
+- 删除索引不会立即回收空间；按维护窗口执行 `VACUUM`。
+
+## 8. 查看覆盖情况
+
+`pg_catalog.hyleon_index` 暴露覆盖与未覆盖 fragment；覆盖列是当前索引各段的并集，未覆盖列是表 fragment 快照减去覆盖列。新写入经后续写入或维护刷新后成为新 fragment，尚未被索引段覆盖时列在 `uncovered_fragments`：
+
+```sql
+SELECT index_name, index_type, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'telemetry'
+ORDER BY index_name;
+```
+
+```text
+      index_name      | index_type | rows_indexed | covered_fragments | uncovered_fragments
+----------------------+------------+--------------+-------------------+---------------------
+ telemetry_device_idx | BTREE      |            5 | {0}               | {}
+(1 row)
+```
+
+- `covered_fragments` 是索引各段覆盖的并集，`uncovered_fragments` 是差集；两者都是 `BIGINT[]`，元素是当前版本的 fragment id。
+- 两个列都随实例与执行历史变化；核对时看是否为空与数量，不比较具体数字。
+- 这里的 `index_type` 与 `SHOW INDEXES` 同值；表级信息在 `pg_catalog.hyleon_table`。
+
+## 9. 追加覆盖与合并
+
+写入一行新数据后，索引不会自动覆盖新 fragment；未覆盖的 fragment 会出现在 `uncovered_fragments`（一次写入要经后续写入刷新后才反映在视图里）。用 `mode = 'append'` 让索引追加覆盖，再用 `mode = 'merge'` 合并段：
+
+```sql
+INSERT INTO public.telemetry VALUES (6, 'car-03', 6, 22.0);
+```
+
+```text
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+```
+
+```sql
+CREATE INDEX telemetry_device_idx WITH (mode = 'append');
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                                                         MetricsJSON
+--------+----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ append | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"append","index_name":"telemetry_device_idx","created":false,"dataset_version_before":7,"dataset_version_after":8,"segments_before":1,"segments_after":2,"rows_indexed":6,"size_bytes":2702,"requested_fragments":[1],"added_fragments":[1],"skipped_fragments":[],"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+```sql
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index
+WHERE table_name = 'telemetry'
+ORDER BY index_name;
+```
+
+```text
+      index_name      | rows_indexed | covered_fragments | uncovered_fragments
+----------------------+--------------+-------------------+---------------------
+ telemetry_device_idx |            6 | {0,1}             | {}
+(1 row)
+```
+
+```sql
+CREATE INDEX telemetry_device_idx WITH (mode = 'merge', num_indices_to_merge = 2);
+```
+
+```text
+ Mode  |                    Target                    |                                                                                                                                 MetricsJSON
+-------+----------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ merge | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"merge","index_name":"telemetry_device_idx","created":false,"dataset_version_before":8,"dataset_version_after":9,"segments_before":2,"segments_after":1,"rows_indexed":6,"size_bytes":1526,"tasks":1,"new_segments":1,"removed_segments":2,"num_indices_to_merge":2}
+(1 row)
+```
+
+- 维护模式只写索引名，`ON` 与列定义可省略；`append` 的 `MetricsJSON` 给出 `requested_fragments`、`added_fragments` 与 `skipped_fragments`。
+- 追加后 `covered_fragments` 从 `{0}` 增长到 `{0,1}`，`rows_indexed` 从 5 增长到 6；`append` 的 `requested_fragments` 与 `added_fragments` 指明覆盖的 fragment。
+- `merge` 合并段后 `segments_before` 为 2、`segments_after` 为 1，`removed_segments` 为被合并掉的段数。
+- `retrain` 与 `consolidate` 只适用于向量索引，对标量索引执行返回 `42804`。
+- 维护语句必须在自动提交下执行，放进显式事务返回 `0A000`。
+
+## 10. 替换重建
+
+列定义或覆盖已经不合适时用 `replace = true` 重建同名索引；索引仍存在，但会按当前的列与数据重新构建：
+
+```sql
+CREATE INDEX telemetry_device_idx ON public.telemetry USING BTREE (device_id) WITH (replace = true);
+SHOW INDEXES FROM public.telemetry;
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                      MetricsJSON
+--------+----------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"create","index_name":"telemetry_device_idx","created":false,"dataset_version_before":9,"dataset_version_after":10,"segments_before":1,"segments_after":1,"rows_indexed":6,"size_bytes":1526,"tasks":1,"new_segments":1,"removed_segments":1}
+(1 row)
+
+      index_name      | index_type |  columns  | rows_indexed | size_bytes | details
+----------------------+------------+-----------+--------------+------------+---------
+ telemetry_device_idx | BTREE      | device_id |            6 |       1526 | {}
+(1 row)
+```
+
+- 替换重建返回 `Mode` 为 `create`、`created` 为 `false`、`removed_segments` 非 0 的指标：不是新建，而是替换。
+- 替换前先确认旧索引不再需要，以及重建窗口内的查询影响。
+- 替换与第一次建索引一样调用 `CREATE INDEX`，不是单独的语句。
+
+## 11. 清理示例
+
+示例用完删除索引与演示表，避免在实例里留下对象：
+
+```sql
+DROP INDEX IF EXISTS telemetry_device_idx;
+DROP TABLE IF EXISTS public.telemetry;
+```
+
+```text
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+```
+
+- `DROP TABLE` 是逻辑删除：数据仍保留，可用 `RESTORE TABLE` 恢复；确认不再需要时用 `PURGE TABLE`。
+- 清理前用 `SHOW INDEXES FROM public.telemetry` 确认已无索引，再删表。
+- 本地实例结束后按[收尾与进阶路径](/tutorial/next-steps/)停止进程并清理临时目录。
+
+## 12. 索引类型与限制
+
+| 索引类型 | 适用查询 | 说明 |
+| --- | --- | --- |
+| `BTREE` | 等值、范围过滤 | 默认类型，单列索引 |
+| `INVERTED` | 文本检索 | 倒排索引，按词项查找 |
+| `NGRAM` | 子串匹配 | 按 n 元组切分 |
+| `IVF_FLAT` 等 | 向量近邻 | 需要分区与距离度量 |
+| 不使用索引 | 扫描 | 结果精确但随数据量变慢 |
+
+| 限制 | 表现 | 处理 |
+| --- | --- | --- |
+| 只支持单列 | 多列返回 `0A000` | 拆成多个单列索引 |
+| 不支持唯一索引 | `CREATE UNIQUE INDEX` 返回 `0A000` | 严格唯一模式配合 `ON CONFLICT`，或应用层去重 |
+| 重名索引 | `42P07` | 换名字，或用 `IF NOT EXISTS` |
+| 删除不存在的索引 | `42704` | 用 `IF EXISTS` |
+| 显式事务内建索引 | 随事务提交或回滚 | 提交生效，回滚撤销 |
+| 不支持的索引选项 | `58030` | 核对选项名与取值 |
+| 只读 catalog 写入 | `25006` | 换可写 catalog，不要重试 |
+
+## 13. 检查清单
+
+- 索引列与查询过滤形态匹配：等值、范围用 `BTREE`，文本用 `INVERTED`，向量用向量索引。
+- 建索引后 `SHOW INDEXES FROM` 核对 `rows_indexed` 与表行数，必要时用 `EXPLAIN` 看过滤位置。
+- 写多的表少建索引；只保留查询实际用到的索引。
+- 索引带描述性名称且 catalog 内唯一，避免重复创建报 `42P07`。
+- 数据变化后用 `pg_catalog.hyleon_index` 看 `uncovered_fragments`，按需 `append`、`merge` 或 `replace`。
+- 维护语句与删除放在自动提交下执行，避开业务高峰。
+- 示例对象用完清理：删索引、删表、停止本地实例。
+
+## 14. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 索引支持多列吗 | 当前只支持单列索引；多列条件拆成多个单列索引 |
+| 可以建唯一索引吗 | 当前不支持，返回 `0A000` |
+| 怎么查看表上的索引 | 用 `SHOW INDEXES FROM <表>`，定义看 `pg_catalog.pg_indexes` |
+| 为什么查询没走索引 | 查询形态不匹配、对列套函数转换，或统计过期 |
+| 删除索引后空间会立即释放吗 | 不会；按维护窗口执行 `VACUUM` |
+| 索引维护语句能在事务里执行吗 | 能执行但立即生效、不随事务回滚；`DROP INDEX` 与 `CREATE INDEX` 随事务提交或回滚 |
+| 写入新数据后索引自动更新吗 | 不会自动覆盖新 fragment；用 `mode = 'append'` 追加或 `OPTIMIZE` 内联维护 |
+| `IF NOT EXISTS` 会怎样 | 同名索引已存在时返回 `created: false` 的无操作指标，不报错 |
+
+## 15. 相关
+
+- [数据过滤](/tutorial/filtering/)
+- [用 EXPLAIN 看性能](/tutorial/explain-and-performance/)
+- [索引生命周期](/tutorial/index-lifecycle/)
+- [CREATE INDEX](/sql-language/ddl/create-index/)
+- [DROP INDEX](/sql-language/ddl/drop-index/)
+- [SHOW INDEXES](/sql-language/other-statements/show-indexes/)
+- [维护](/administration/maintenance/)
+- [快速开始](/tutorial/)

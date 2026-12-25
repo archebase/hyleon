@@ -1,0 +1,653 @@
+---
+title: EXPLAIN 选项与输出格式实测
+description: "EXPLAIN 的括号选项逐项实测：FORMAT 的 text、json、yaml、html 四种输出形态，ANALYZE 与 TIMING 的取值规则与对输出的影响，选项大小写、引号与重复，被拒绝的选项（VERBOSE、COSTS、BUFFERS、PARAMETERS、SETTINGS）与 FORMAT 取值错误的 SQLSTATE，以及 EXPLAIN 对 INSERT 与 DDL 的计划输出。"
+sidebar:
+  order: 74
+---
+
+## 本页范围
+
+`EXPLAIN` 有两种写法：`EXPLAIN [ANALYZE] <语句>` 只带 `ANALYZE` 关键字，`EXPLAIN ( option [, ...] ) <语句>` 用括号选项控制输出形态与运行统计。本页把括号选项逐项实测：`FORMAT` 的四种取值各自输出什么、`ANALYZE` 与 `TIMING` 的取值怎么算、选项的大小写与引号怎么写、重复写一个选项会怎样，以及哪些选项会被拒绝并返回哪个 SQLSTATE。
+
+- 计划怎么读、下推与索引访问路径、统计估算与实际行数：见[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)；改写方法见[查询调优](/sql-language/query-tuning/)；语句语法与选项说明见 [EXPLAIN](/sql-language/other-statements/explain/)。
+- 计划字段与查询日志：见[查询分析与查询日志完整指南](/sql-language/guides/query-profiling-and-logging/)；统计摘要来自 `ANALYZE TABLE`，见[维护完整指南](/sql-language/guides/data-maintenance/)。
+- 错误码分类与 SQLSTATE 全表见[错误码](/appendixes/errors/)与[常见错误排查](/administration/troubleshooting-errors/)。
+- 示例在 `analytics` 库的 `public` schema 下执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 `ERROR:  <SQLSTATE>`。每段示例都以 `USE analytics;` 开头，可以按顺序重跑。示例里的数据集路径固定写成 `/tmp/hyleon-example/...`；换实例或换存储位置后，计划里的数据集路径按实际部署的位置显示。
+
+## 准备示例（实测）
+
+建 `analytics` 库并重建 `public.explain_demo`，写入三行。前三行清掉同名旧对象，保证整页可以从头重跑：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.explain_demo;
+PURGE TABLE IF EXISTS public.explain_demo;
+CREATE TABLE public.explain_demo (
+  id INTEGER,
+  label VARCHAR,
+  region VARCHAR
+);
+INSERT INTO public.explain_demo VALUES
+  (1, 'alpha', 'east'),
+  (2, 'beta', 'west'),
+  (3, 'gamma', 'east');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `CREATE DATABASE IF NOT EXISTS` 已存在时也返回 `ok` 结果集；`DROP TABLE` 与 `PURGE TABLE` 各自返回 `ok` 结果集，`ok` 是单行结果集，psql 打印表头与 `(0 rows)`。
+- `public.explain_demo` 的 `id` 是过滤列、`label` 是文本列、`region` 是分组列，后面的小节用它们演示带过滤的扫描、投影与聚合的计划。
+
+## 1. 选项一览
+
+下表是本页实测的括号选项、可写的取值与实际效果。取值不区分大小写，可以写成不带引号的关键字，也可以写成单引号字符串：
+
+| 选项 | 可写取值 | 实测效果 | 实测结果 |
+| --- | --- | --- | --- |
+| `ANALYZE` / `ANALYSE` | 不带值，或跟一个表达式 | 真正执行语句并给出实际行数与计时，`explain_key` 变成 `analyzed_plan` | 带了就执行，值与真假无关（见第 6 节） |
+| `FORMAT` | `TEXT`、`JSON`、`YAML`、`HTML` | 控制 `explain_value` 的输出形态；默认是 `TEXT` | 四种取值都可用；其他取值报 `22P02`（见第 8 节） |
+| `TIMING` | `true`、`false`、`0` 或省略 | `false` 时去掉 `act_bytes` 与 `time`，并把输出固定成默认文本计划 | 见第 7 节 |
+
+不属于本页的选项：`VERBOSE`、`COSTS`、`BUFFERS`、`PARAMETERS`、`SETTINGS` 在当前版本一律被拒绝，返回 `0A000`（第 8 节）；其他不认识的选项名同样返回 `0A000`。
+
+- `EXPLAIN ( option )` 的选项写在语句之前、圆括号之内，多个选项用逗号分隔，`ANALYZE` 可以写在括号里，也可以写成 `EXPLAIN ANALYZE <语句>` 的简写。
+- 选项只影响输出形态与是否执行，不改变语句本身的结果；`EXPLAIN` 不带 `ANALYZE` 时不执行语句。
+
+## 2. 默认输出与 FORMAT TEXT
+
+不带 `FORMAT` 或写 `FORMAT TEXT` 都输出紧凑的文本计划：每个算子一行，`explain_key` 固定是 `physical_plan`，`explain_value` 是带连接符 `└──` 的算子树。对 `id > 1` 的过滤先看默认写法：
+
+```sql
+USE analytics;
+EXPLAIN SELECT id, label FROM public.explain_demo WHERE id > 1;
+```
+
+```text
+SET
+  explain_key  |                             explain_value
+---------------+-----------------------------------------------------------------------
+ physical_plan | LanceTableScan_1, path=explain_demo.lance, Filters=(id > 1), rows=200+
+               |
+(1 row)
+```
+
+- 算子名后的数字（`LanceTableScan_1`）是算子编号，只用于区分节点，不保证跨版本、跨语句一致。
+- `path=explain_demo.lance` 是数据集的相对位置，`Filters=(id > 1)` 是下推到扫描节点的过滤，`rows=200` 是优化器估算的行数而不是实际行数。
+- 多行值每行行尾的 `+` 是 psql 的行尾标记，不是计划文本的一部分。
+
+同一查询写成 `FORMAT TEXT`，输出换成带边框的卡片形态：每个算子一个方框，首行是节点名的方框标题，节点属性逐行列出，扫描节点的属性比默认文本多得多：
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT TEXT) SELECT id, label FROM public.explain_demo WHERE id > 1;
+```
+
+```text
+SET
+  explain_key  |                    explain_value
+---------------+------------------------------------------------------
+ physical_plan | ╭─   Lance Table Scan ─────────────────────────────╮+
+               | │ Lance Path:                                      │+
+               | │ /tmp/hyleon-example/analytics/explain_demo.lance │+
+               | │ Lance Explain Verbose: false                     │+
+               | │ Lance Pushed Filter Parts: 1                     │+
+               | │ Lance Pushdown Verdicts:                         │+
+               | │ comparison:pushable                              │+
+               | │ Lance Dataset Cache Hit: false                   │+
+               | │ Lance Sampling Pushdown: false                   │+
+               | │ Lance Limit Offset Pushdown: false               │+
+               | │ Lance Limit: none                                │+
+               | │ Lance Offset: 0                                  │+
+               | │ Lance Filter IR Bytes (Bind): 35                 │+
+               | │ Lance MemWAL: true                               │+
+               | │ Projections: id, label                           │+
+               | │ Filters: id > 1                                  │+
+               | │ ~200 rows                                        │+
+               | ╰──────────────────────────────────────────────────╯+
+               |
+(1 row)
+```
+
+- 卡片形态把扫描节点的所有明细都列出来：数据集路径、下推判定、缓存命中、限流与偏移、过滤 IR 的字节数、投影列、过滤与估算行数。
+- `~200 rows` 的 `~` 表示估算；下推判定 `comparison:pushable` 说明 `id > 1` 这个比较谓词可以下推。
+- 两种文本写法是同一个计划的两个视图：默认文本只给算子形状、下推过滤与估算行数，`FORMAT TEXT` 给每个节点的全部属性；字段明细按实际返回为准，新版本可能增减属性。
+
+对常量表达式 `SELECT 1` 的计划两边都能一眼对完。默认写法先给两行节点：
+
+```sql
+USE analytics;
+EXPLAIN SELECT 1;
+```
+
+```text
+SET
+  explain_key  |    explain_value
+---------------+----------------------
+ physical_plan | Projection_2, rows=1+
+               | └── DummyScan_1     +
+               |
+(1 row)
+```
+
+`FORMAT TEXT` 把两个节点画成方框，`Projection` 带投影数与估算行数，`Dummy Scan` 没有额外属性：
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT TEXT) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |   explain_value
+---------------+--------------------
+ physical_plan | ╭─ Projection ───╮+
+               | │ Projections: 1 │+
+               | │ ~1 row         │+
+               | ╰────────┬───────╯+
+               | ╭─ Dummy Scan ───╮+
+               | ╰────────────────╯+
+               |
+(1 row)
+```
+
+- `DummyScan_1` 没有 `rows=` 时是 `SELECT` 列表直接求值的扫描节点，没有数据读取。
+- 默认文本里 `Projection_2` 的 `rows=1` 来自优化器的估算；`FORMAT TEXT` 用 `~1 row` 表达同一个估算。
+
+## 3. FORMAT JSON
+
+`FORMAT JSON` 把计划输出成一个 JSON 数组，根节点有 `name`、`children` 与 `extra_info` 三个字段；子节点结构一样，`children` 为空数组表示叶子：
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT JSON) SELECT id, label FROM public.explain_demo WHERE id > 1;
+```
+
+```text
+SET
+  explain_key  |                                 explain_value
+---------------+-------------------------------------------------------------------------------
+ physical_plan | [                                                                            +
+               |     {                                                                        +
+               |         "name": "__LANCE_TABLE_SCAN",                                        +
+               |         "children": [],                                                      +
+               |         "extra_info": {                                                      +
+               |             "Lance Path": "/tmp/hyleon-example/analytics/explain_demo.lance",+
+               |             "Lance Explain Verbose": "false",                                +
+               |             "Lance Pushed Filter Parts": "1",                                +
+               |             "Lance Pushdown Verdicts": "comparison:pushable",                +
+               |             "Lance Dataset Cache Hit": "false",                              +
+               |             "Lance Sampling Pushdown": "false",                              +
+               |             "Lance Limit Offset Pushdown": "false",                          +
+               |             "Lance Limit": "none",                                           +
+               |             "Lance Offset": "0",                                             +
+               |             "Lance Filter IR Bytes (Bind)": "35",                            +
+               |             "Lance MemWAL": "true",                                          +
+               |             "Projections": [                                                 +
+               |                 "id",                                                        +
+               |                 "label"                                                      +
+               |             ],                                                               +
+               |             "Filters": "(id > 1)",                                           +
+               |             "Estimated Cardinality": "200"                                   +
+               |         }                                                                    +
+               |     }                                                                        +
+               | ]
+(1 row)
+```
+
+- 节点名是大写类型名 `__LANCE_TABLE_SCAN`，与默认文本里的 `LanceTableScan_1` 写法不同：JSON 用类型名，文本用带编号的算子名。对同一算子做对照时按位置对应，不要按名字逐字匹配。
+- `extra_info` 里所有值都是字符串：`"Projections": ["id", "label"]` 是数组，`"Filters": "(id > 1)"` 是带括号的过滤文本，`"Estimated Cardinality": "200"` 是估算行数。
+- 扫描节点的 `extra_info` 里有下推判定、缓存命中与缓冲写入标记，各键名按实际返回为准。
+- `extra_info` 的字段是实现细节，随版本变化；程序里只读取需要的键，不要按全部键存在与否做判断。
+
+常量表达式 `SELECT 1` 的 JSON 更短，两个节点：
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT JSON) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |              explain_value
+---------------+------------------------------------------
+ physical_plan | [                                       +
+               |     {                                   +
+               |         "name": "PROJECTION",           +
+               |         "children": [                   +
+               |             {                           +
+               |                 "name": "DUMMY_SCAN",   +
+               |                 "children": [],         +
+               |                 "extra_info": {}        +
+               |             }                           +
+               |         ],                              +
+               |         "extra_info": {                 +
+               |             "Projections": "1",         +
+               |             "Estimated Cardinality": "1"+
+               |         }                               +
+               |     }                                   +
+               | ]
+(1 row)
+```
+
+- JSON 形态里 `"Projections": "1"` 是字符串而不是数组，因为只有一个投影列；多列时是数组，见本节上面的 `Projections`。
+- `"name"` 的取值 `PROJECTION`、`DUMMY_SCAN` 与文本计划的 `Projection_2`、`DummyScan_1` 对应同一个节点。
+
+## 4. FORMAT YAML
+
+`FORMAT YAML` 把同样的节点树输出成 YAML 列表：每个节点一个 `- name:` 条目，属性平铺在 `name` 之下，`children:` 是缩进的子列表：
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT YAML) SELECT id, label FROM public.explain_demo WHERE id > 1;
+```
+
+```text
+SET
+  explain_key  |                           explain_value
+---------------+--------------------------------------------------------------------
+ physical_plan | - name: "__LANCE_TABLE_SCAN"                                      +
+               |   "Lance Path": "/tmp/hyleon-example/analytics/explain_demo.lance"+
+               |   "Lance Explain Verbose": "false"                                +
+               |   "Lance Pushed Filter Parts": "1"                                +
+               |   "Lance Pushdown Verdicts": "comparison:pushable"                +
+               |   "Lance Dataset Cache Hit": "false"                              +
+               |   "Lance Sampling Pushdown": "false"                              +
+               |   "Lance Limit Offset Pushdown": "false"                          +
+               |   "Lance Limit": "none"                                           +
+               |   "Lance Offset": "0"                                             +
+               |   "Lance Filter IR Bytes (Bind)": "35"                            +
+               |   "Lance MemWAL": "true"                                          +
+               |   "Projections":                                                  +
+               |     - "id"                                                        +
+               |     - "label"                                                     +
+               |   "Filters": "(id > 1)"                                           +
+               |   "Estimated Cardinality": "200"                                  +
+               |
+(1 row)
+```
+
+- 节点名与 JSON 一致，是大写类型名 `__LANCE_TABLE_SCAN`；属性值同样带双引号，`Projections` 是多列时编成 YAML 列表 `- "id"`、`- "label"`。
+- YAML 的空值、布尔值与数字也按字符串输出（`"false"`、`"0"`、`"200"`），读取时按字符串处理。
+- 计划里没有 `children:` 的节点是叶子；有子节点的条目紧跟缩进的 `children:` 列表。
+
+## 5. FORMAT HTML
+
+`FORMAT HTML` 输出一份完整的 HTML 页面，`explain_value` 的第一行是空行，随后是 `<!DOCTYPE html>` 起的整页标记，包含内联样式与节点卡片：
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT HTML) SELECT 1;
+```
+
+- 整页输出有几十 KB，包含完整的 `<head>`、内联 `<style>` 与节点 DOM，适合在浏览器里打开或存成文件，不适合直接贴进脚本日志。
+- `explain_key` 仍是 `physical_plan`，HTML 只是一个输出形态；要看结构字段用 `FORMAT JSON`，要在终端里读用默认文本或 `FORMAT TEXT`。
+- 页面里的标题与样式属于该输出形态的实现细节，随版本变化，不要依赖其中的固定文字。
+
+## 6. ANALYZE：执行语句并给运行统计
+
+`EXPLAIN ANALYZE` 与 `EXPLAIN (ANALYZE) <语句>` 等价：真正执行语句并在每个节点上补 `actual_rows`、`act_bytes` 与 `time`，`explain_key` 变成 `analyzed_plan`：
+
+```sql
+USE analytics;
+EXPLAIN ANALYZE SELECT 1;
+```
+
+```text
+SET
+  explain_key  |                          explain_value
+---------------+------------------------------------------------------------------
+ analyzed_plan | Projection_2, rows=1, actual_rows=1, act_bytes=4 bytes, time=0us+
+               | └── DummyScan_1, actual_rows=1, act_bytes=4 bytes, time=0us     +
+               |
+(1 row)
+```
+
+- 每个节点的 `actual_rows` 是实际行数，`act_bytes` 是实际字节数，`time` 是这个节点花的时间；耗时随机器与负载变化，上面的 `0us` 只是这次捕获的值，不要跨环境比较。
+- `ANALYZE` 会真正执行语句：对写入语句做 `EXPLAIN ANALYZE` 会落库，重复执行前先确认可重跑（第 10 节）。
+- 普通 `EXPLAIN` 不执行语句，不带 `ANALYZE` 时 `actual_rows`、`act_bytes`、`time` 都不出现。
+
+`ANALYZE` 是开关，不按值取真假：写 `ANALYZE false` 仍然执行语句，输出与 `ANALYZE` 一样：
+
+```sql
+USE analytics;
+EXPLAIN (ANALYZE false) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |                          explain_value
+---------------+------------------------------------------------------------------
+ analyzed_plan | Projection_2, rows=1, actual_rows=1, act_bytes=4 bytes, time=0us+
+               | └── DummyScan_1, actual_rows=1, act_bytes=4 bytes, time=0us     +
+               |
+(1 row)
+```
+
+- `ANALYZE` 后面的值被忽略，写 `false`、`0`、`'no'` 都执行；不想执行就不要写 `ANALYZE`。
+- `ANALYSE` 是 `ANALYZE` 的等价拼写，输出同样带 `actual_rows`。
+- 对 `CREATE TABLE` 这类 DDL 做 `EXPLAIN ANALYZE` 会执行它，`explain_value` 为空（第 10 节）。
+
+## 7. TIMING：去掉计时与把输出固定成文本
+
+带 `ANALYZE` 时，`TIMING false` 在文本计划里去掉 `act_bytes` 与 `time`，只保留 `actual_rows`：
+
+```sql
+USE analytics;
+EXPLAIN (ANALYZE, TIMING false) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |            explain_value
+---------------+-------------------------------------
+ analyzed_plan | Projection_2, rows=1, actual_rows=1+
+               | └── DummyScan_1, actual_rows=1     +
+               |
+(1 row)
+```
+
+- `TIMING false` 同时会忽略 `FORMAT`：`EXPLAIN (ANALYZE, TIMING false, FORMAT JSON) SELECT 1` 输出的是不带字节与耗时的默认文本计划，不是 JSON：
+
+```sql
+USE analytics;
+EXPLAIN (ANALYZE, TIMING false, FORMAT JSON) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |            explain_value
+---------------+-------------------------------------
+ analyzed_plan | Projection_2, rows=1, actual_rows=1+
+               | └── DummyScan_1, actual_rows=1     +
+               |
+(1 row)
+```
+
+- 不带 `ANALYZE` 时 `TIMING false` 让输出回到默认文本计划，即使同时写了 `FORMAT JSON`：
+
+```sql
+USE analytics;
+EXPLAIN (TIMING false) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |    explain_value
+---------------+----------------------
+ physical_plan | Projection_2, rows=1+
+               | └── DummyScan_1     +
+               |
+(1 row)
+```
+
+- `TIMING` 只认布尔字面量 `false` 与 `0` 为关闭；写 `true`、省略值或写字符串 `'no'` 都按打开处理。
+
+## 8. 错误分支与 SQLSTATE
+
+被拒绝的选项（`VERBOSE`、`COSTS`、`BUFFERS`、`PARAMETERS`、`SETTINGS`）与不认识的选项名一律返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+EXPLAIN (VERBOSE) SELECT 1;
+-- ERROR: 0A000
+EXPLAIN (COSTS) SELECT 1;
+-- ERROR: 0A000
+EXPLAIN (BUFFERS) SELECT 1;
+-- ERROR: 0A000
+EXPLAIN (PARAMETERS) SELECT 1;
+-- ERROR: 0A000
+EXPLAIN (SETTINGS) SELECT 1;
+```
+
+```text
+SET
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+ERROR:  0A000
+```
+
+`FORMAT` 的取值不合法、缺值或重复写 `FORMAT` 返回 `22P02`；`XML` 不在支持列表里：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+EXPLAIN (FORMAT XML) SELECT 1;
+-- ERROR: 22P02
+EXPLAIN (FORMAT 123) SELECT 1;
+-- ERROR: 22P02
+EXPLAIN (FORMAT) SELECT 1;
+-- ERROR: 22P02
+EXPLAIN (FORMAT JSON, FORMAT YAML) SELECT 1;
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+```
+
+不认识的选项名同样返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 0A000
+EXPLAIN (BOGUS_OPTION) SELECT 1;
+```
+
+```text
+SET
+ERROR:  0A000
+```
+
+`FORMAT binary` 不带引号时会先被词法当成关键字，报 `42601`；写成带引号的 `FORMAT 'binary'` 是取值错误，报 `22P02`。选项不带圆括号直接写 `EXPLAIN FORMAT JSON SELECT 1` 报 `42601`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+EXPLAIN (FORMAT binary) SELECT 1;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+EXPLAIN FORMAT JSON SELECT 1;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+- 选项写成 `FORMAT='JSON'` 的形式（带等号）也是 `42601`：选项不是赋值，写属性对时用逗号分隔。
+- 选项名与取值不区分大小写：`FORMAT json`、`FORMAT 'json'` 都按 JSON 输出；`( FORMAT JSON )` 两侧多写空格也接受。
+- 计划解析错误与选项错误分开：`EXPLAIN (FORMAT JSON) SELECT * FROM public.no_such_table` 在绑定阶段报 `42P01`，与选项无关。
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+EXPLAIN (FORMAT JSON) SELECT * FROM public.no_such_table;
+```
+
+```text
+SET
+ERROR:  42P01
+```
+
+| 写法 | SQLSTATE | 说明 |
+| --- | --- | --- |
+| `EXPLAIN (VERBOSE)`、`(COSTS)`、`(BUFFERS)`、`(PARAMETERS)`、`(SETTINGS)` | `0A000` | PostgreSQL 兼容写法，当前版本未实现 |
+| `EXPLAIN (BOGUS_OPTION)` | `0A000` | 选项名不认识 |
+| `EXPLAIN (FORMAT XML)`、`(FORMAT 123)`、`(FORMAT)` | `22P02` | 取值不合法、不是字符串或缺值 |
+| `EXPLAIN (FORMAT JSON, FORMAT YAML)` | `22P02` | 同一个选项写两次 |
+| `EXPLAIN (FORMAT binary)` | `42601` | 不带引号的 `binary` 是关键字，语法错误 |
+| `EXPLAIN FORMAT JSON SELECT 1` | `42601` | 选项必须写在圆括号里 |
+| `EXPLAIN (FORMAT='JSON')` | `42601` | 选项不能写成 `选项=值` |
+
+## 9. ANALYZE 与 FORMAT 的组合
+
+`ANALYZE` 与 `FORMAT` 可以一起写。对 `SELECT 1` 取 `(ANALYZE, FORMAT YAML)`，输出是带运行统计的 YAML 树：根是 `RESULT_COLLECTOR`，往下是 `EXECUTE`、`EXPLAIN_ANALYZE`、`PROJECTION` 与 `DUMMY_SCAN`，每个节点带 `Cardinality` 与 `Timing`：
+
+```sql
+USE analytics;
+EXPLAIN (ANALYZE, FORMAT YAML) SELECT 1;
+```
+
+```text
+SET
+  explain_key  |               explain_value
+---------------+--------------------------------------------
+ analyzed_plan | - name: "RESULT_COLLECTOR"                +
+               |   "Cardinality": "0"                      +
+               |   "Timing": "0.00s"                       +
+               |   children:                               +
+               |     - name: "EXECUTE"                     +
+               |       "Cardinality": "0"                  +
+               |       "Timing": "0.00s"                   +
+               |       children:                           +
+               |         - name: "EXPLAIN_ANALYZE"         +
+               |           "Cardinality": "0"              +
+               |           "Timing": "0.00s"               +
+               |           children:                       +
+               |             - name: "PROJECTION"          +
+               |               "Projections": "1"          +
+               |               "Estimated Cardinality": "1"+
+               |               "Cardinality": "1"          +
+               |               "Timing": "0.00s"           +
+               |               children:                   +
+               |                 - name: "DUMMY_SCAN"      +
+               |                   "Cardinality": "1"      +
+               |                   "Timing": "0.00s"       +
+               |
+(1 row)
+```
+
+- 带 `ANALYZE` 的 YAML 节点名是执行期的节点类型（`RESULT_COLLECTOR`、`EXECUTE`、`EXPLAIN_ANALYZE`），与不带 `ANALYZE` 时的大写类型名不同。
+- `Timing` 写 `0.00s`，是这次捕获的耗时；实际值随机器与负载变化。
+- 带 `ANALYZE` 的 JSON 是一份更大的文档：顶层有 `io`、`operator`、`optimizer`、`physical_planner`、`planner`、`query` 与 `system` 七组键，`optimizer` 列出各优化规则的耗时，`query` 带 `sql` 原句与扫描计数。因耗时字段每次不同，这里只列结构，不贴整段输出。
+- 带 `ANALYZE` 的 `FORMAT TEXT` 也是卡片形态，顶部多一行 `Summary` 与 `Total Time`，节点里多出 `rows` 与耗时，同样随执行变化。
+- 想固定输出形态又不想受 `TIMING` 干扰时，用 `(ANALYZE, FORMAT JSON)` 读结构，用 `(ANALYZE, TIMING false)` 读纯行数。
+
+## 10. 对写入与 DDL 的 EXPLAIN
+
+`EXPLAIN` 也能看写入与 DDL 的计划。不带 `ANALYZE` 时只输出计划、不执行；`INSERT` 的计划是 `Lanceinsert_2` 加一个输入扫描：
+
+```sql
+USE analytics;
+EXPLAIN INSERT INTO public.explain_demo (id, label, region) VALUES (4, 'delta', 'east');
+```
+
+```text
+SET
+  explain_key  |        explain_value
+---------------+------------------------------
+ physical_plan | Lanceinsert_2               +
+               | └── ColumnDataScan_1, rows=1+
+               |
+(1 row)
+```
+
+同一语句写成 `FORMAT JSON`，根节点是 `LanceInsert`，子节点是 `COLUMN_DATA_SCAN`：
+
+```sql
+USE analytics;
+EXPLAIN (FORMAT JSON) INSERT INTO public.explain_demo (id, label, region) VALUES (4, 'delta', 'east');
+```
+
+```text
+SET
+  explain_key  |                  explain_value
+---------------+--------------------------------------------------
+ physical_plan | [                                               +
+               |     {                                           +
+               |         "name": "LanceInsert",                  +
+               |         "children": [                           +
+               |             {                                   +
+               |                 "name": "COLUMN_DATA_SCAN",     +
+               |                 "children": [],                 +
+               |                 "extra_info": {                 +
+               |                     "Estimated Cardinality": "1"+
+               |                 }                               +
+               |             }                                   +
+               |         ],                                      +
+               |         "extra_info": {}                        +
+               |     }                                           +
+               | ]
+(1 row)
+```
+
+`CREATE TABLE` 的计划只有一个 `CreateTable_1` 节点：
+
+```sql
+USE analytics;
+EXPLAIN CREATE TABLE public.explain_x (id INTEGER);
+```
+
+```text
+SET
+  explain_key  | explain_value
+---------------+---------------
+ physical_plan | CreateTable_1+
+               |
+(1 row)
+```
+
+- `EXPLAIN` 不执行语句：上面的 `INSERT` 没有写入，执行完 `SELECT count(*)` 仍是 3 行。
+- `EXPLAIN ANALYZE` 会执行：对 `INSERT` 做 `EXPLAIN ANALYZE` 会写入一行；对 `CREATE TABLE` 做 `EXPLAIN ANALYZE` 会建表，`explain_value` 为空。写入类语句做 `ANALYZE` 前先确认可重复执行或包在事务里回滚。
+- 写入计划的文本节点名 `Lanceinsert_2` 与 JSON 的 `LanceInsert` 只是大小写差异，按位置对应。
+
+## 11. 限制与注意事项
+
+- `FORMAT` 只有 `TEXT`、`JSON`、`YAML`、`HTML` 四种取值；`XML` 返回 `22P02`。
+- 选项必须写在圆括号里，用逗号分隔，不能写成 `选项=值`；`EXPLAIN FORMAT JSON ...` 不带括号是语法错误。
+- `ANALYZE` 后面写什么值都会被忽略；不想执行语句就不要写 `ANALYZE`。
+- `TIMING false` 会覆盖 `FORMAT` 并去掉计时与字节列；需要 JSON 结构就不要同时写 `TIMING false`。
+- `FORMAT HTML` 输出几十 KB 的整页 HTML，含内联样式与节点 DOM，不适合贴进终端日志。
+- 计划里的节点名、`extra_info` 字段与属性随版本变化；程序里按字段读取，不要依赖名字逐字匹配。
+- 带 `ANALYZE` 的耗时、字节与计数随机器、数据量与执行次数变化；本文示例的 `0us`、`0.00s` 只是捕获值，不要跨环境比较。
+
+## 相关
+
+- 计划怎么读、下推与索引路径：[用 EXPLAIN 看性能](/sql-language/guides/explain-and-performance/)
+- 最短入门路径：[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)
+- 改写与调优：[查询调优](/sql-language/query-tuning/)
+- 计划字段与查询日志：[查询分析与查询日志完整指南](/sql-language/guides/query-profiling-and-logging/)
+- [EXPLAIN](/sql-language/other-statements/explain/)
+- [ANALYZE TABLE](/sql-language/other-statements/analyze-table/)
+- [PRAGMA 语句实测](/sql-language/guides/pragma-statements/)
+- [错误码](/appendixes/errors/)
+- [常见错误排查](/administration/troubleshooting-errors/)

@@ -1,0 +1,21 @@
+option(HYLEON_ENABLE_COVERAGE "Instrument Hyleon's own targets for gcov line coverage" OFF)
+
+function(hyleon_instrument target)
+  if(NOT HYLEON_ENABLE_COVERAGE)
+    return()
+  endif()
+  target_compile_options(${target} PRIVATE --coverage)
+  target_link_options(${target} PRIVATE --coverage)
+  set_property(GLOBAL APPEND PROPERTY HYLEON_COVERAGE_OBJECT_DIRS
+               "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${target}.dir")
+endfunction()
+
+function(hyleon_write_coverage_manifest)
+  get_property(dirs GLOBAL PROPERTY HYLEON_COVERAGE_OBJECT_DIRS)
+  if(NOT dirs)
+    return()
+  endif()
+  list(REMOVE_DUPLICATES dirs)
+  string(REPLACE ";" "\n" listing "${dirs}")
+  file(WRITE "${CMAKE_BINARY_DIR}/coverage-object-dirs.txt" "${listing}\n")
+endfunction()

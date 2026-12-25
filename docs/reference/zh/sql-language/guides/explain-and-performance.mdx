@@ -1,0 +1,698 @@
+---
+title: 用 EXPLAIN 看性能
+description: 读物理计划与运行统计、确认谓词下推与索引访问路径、对比 JSON 明细，并用取消、维护与空间指标收住慢查询。
+sidebar:
+  order: 11
+---
+
+## 本章范围
+
+本页是 `EXPLAIN` 与性能排查的完整参考：怎么读普通计划、带运行统计的计划和 JSON 明细，怎么确认谓词下推与索引访问路径，怎么对照统计估算与实际行数，以及如何用取消、维护语句与空间函数收住慢查询。最短入门路径见[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)，改写方法见[查询调优](/sql-language/query-tuning/)，语句语法与选项见 [EXPLAIN](/sql-language/other-statements/explain/)。
+
+示例在 `analytics` 库的 `public` schema 下执行；第一节建库建表，各节在同一个会话里按顺序往下跑。输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；计划里的算子名、参数名、耗时与字节数随版本、机器、负载与执行次数变化，页面贴出的输出只用来看形状、过滤位置与行数，不要按算子名或耗时写断言。
+
+## 示例表
+
+建 `analytics` 库，重建 `public.events` 并写入三行，同时清掉旧索引，保证整页可以从头重跑：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_label_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, label VARCHAR, body VARCHAR, embedding FLOAT[4]);
+INSERT INTO public.events VALUES
+    (1, 'created', 'alpha', [1.0, 0.0, 0.0, 0.0]),
+    (2, 'processed', 'beta', [0.0, 1.0, 0.0, 0.0]),
+    (3, 'created', 'gamma', [0.0, 0.0, 1.0, 0.0]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+- `DROP TABLE` 删掉同名对象，`PURGE TABLE` 把已删除对象的残留清掉；两者都返回 `ok` 结果集。
+- `CREATE OR REPLACE TABLE` 会先删后建，旧数据不可恢复；需要保留数据用 `ALTER TABLE`。
+- `public.events` 的 `label` 是过滤列、`body` 是文本列、`embedding` 是四维定长向量，后面的小节分别用它们演示等值过滤、范围改写与向量检索的计划。
+
+## 读物理计划
+
+普通 `EXPLAIN` 不执行语句，返回两列：`explain_key` 固定是 `physical_plan`，`explain_value` 是树形计划文本。对 `label` 等值过滤并 `ORDER BY id`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id, label FROM public.events WHERE label = 'created' ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                  explain_value
+---------------+----------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                              +
+               | └── Projection_2, rows=1                                                        +
+               |     └── LanceTableScan_1, path=events.lance, Filters=(label = 'created'), rows=1+
+               |
+(1 row)
+```
+
+- 计划自底向上读：最内层是扫描节点 `LanceTableScan_1`，它带数据集路径 `path=events.lance` 和下推的过滤 `Filters=(label = 'created')`；往上是投影节点 `Projection_2`，根节点是排序 `OrderBy_3`。
+- 每个算子末尾的 `rows=N` 是优化器估算的行数，不是实际行数。
+- 算子名后的编号（`OrderBy_3`）是算子编号，只用于区分节点，不保证跨版本、跨语句一致。
+- 计划文本是多行值，psql 每行行尾的 `+` 是行尾标记，不是计划内容。
+- 语句先被解析成关系表达式（FROM 里的表、连接、过滤、分组与投影各是一个逻辑步骤），优化器把它变成物理算子树，并在这里决定访问路径与下推；下推不改变结果，只减少读取与中间行。
+
+`label = 'created'` 与 `id > 1` 两个过滤条件都只依赖扫描列，会一起下推到扫描节点：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id, label FROM public.events WHERE label = 'created' AND id > 1 ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                        explain_value
+---------------+----------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                                          +
+               | └── Projection_2, rows=1                                                                    +
+               |     └── LanceTableScan_1, path=events.lance, Filters="(label = 'created'), (id > 1)", rows=1+
+               |
+(1 row)
+```
+
+- 两个条件都进入 `Filters`，用逗号分隔；下推的片段数就是过滤被拆成几个下推部分。
+- 过滤条件依赖连接结果、聚合结果或窗口计算时，无法下推到扫描节点，只能在上层节点执行；看 `Filters` 是不是留在扫描节点上，就能判断下推是否生效。
+
+`LIKE` 前缀匹配会被改写成范围条件再下推：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id FROM public.events WHERE body LIKE 'a%' ORDER BY id;
+SELECT id FROM public.events WHERE body LIKE 'a%' ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                       explain_value
+---------------+-------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1                                                       +
+               | └── LanceTableScan_1, path=events.lance, Filters=((body >= 'a') AND (body < 'b')), rows=1+
+               |
+(1 row)
+
+ id
+----
+  1
+(1 row)
+```
+
+- 改写只针对前缀匹配：`body LIKE 'a%'` 变成 `body >= 'a' AND body < 'b'`，谓词因此可以下推；`%a` 这种中间通配无法改写。
+- 改写不改变结果：下面查询返回的 `id = 1` 是唯一满足条件的行。
+
+## 带运行统计的计划
+
+`EXPLAIN ANALYZE` 会真正执行语句，把 `explain_key` 换成 `analyzed_plan`，并在每个算子上补上实际行数、输出字节与耗时。对同一查询加 `ANALYZE`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN ANALYZE SELECT id, label FROM public.events WHERE label = 'created' ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                                                                              explain_value
+---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | OrderBy_3, Order By=id ASC, rows=1, actual_rows=2, act_bytes=48 bytes, time=138.38us                                                                                                                    +
+               | └── Projection_2, rows=1, actual_rows=2, act_bytes=48 bytes, time=1.06us                                                                                                                                +
+               |     └── TableScan_1, path=events.lance, Filters=(label = 'created'), scan_wall=2.40ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, ..., rows=1, actual_rows=2, act_bytes=48 bytes, time=2.25ms+
+               |
+(1 row)
+```
+
+- 扫描节点上多了 `scan_wall`、`scan_parallelism`、`rows_scanned` 与 `bytes_decoded`：它读了两行、解码 48 字节。
+- 每个节点都有 `actual_rows`、`act_bytes` 与 `time`；估算 `rows=1` 与实际 `actual_rows=2` 的差距来自统计摘要。
+- `time`、`scan_wall` 与 `scan_parallelism` 随机器与负载变化，适合同一实例前后对比，不要当固定基线或跨机器比较。
+- `EXPLAIN ANALYZE` 会执行语句；写入类语句先确认可重复执行再用。
+
+聚合查询在计划里会压缩成一个节点，不展开过滤与聚合细节：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT label, count(*) AS n FROM public.events GROUP BY label ORDER BY label;
+SELECT label, count(*) AS n FROM public.events GROUP BY label ORDER BY label;
+```
+
+```text
+SET
+  explain_key  |             explain_value
+---------------+----------------------------------------
+ physical_plan | LanceExec_1, path=events.lance, rows=1+
+               |
+(1 row)
+
+   label   | n
+-----------+---
+ created   | 2
+ processed | 1
+(2 rows)
+```
+
+- 带聚合或 `count(*)` 的计划常压缩成单个 `LanceExec` 节点，过滤与聚合细节不在普通计划里展开；要看实际行数加 `ANALYZE`，要看检索与下推细节用 JSON 明细。
+- 对 `count(*)` 加过滤再看带统计的计划，扫描节点上能看到 `rows_scanned` 与实际输出：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN ANALYZE SELECT count(*) FROM public.events WHERE label = 'created';
+```
+
+```text
+SET
+  explain_key  |                                                     explain_value
+---------------+------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | TableScan_1, path=events.lance, rows_scanned=1, bytes_decoded=8, rows=1, actual_rows=1, act_bytes=8 bytes, time=2.55ms+
+               |
+(1 row)
+```
+
+## JSON 明细
+
+`EXPLAIN (FORMAT JSON)` 把计划输出成 JSON，根节点有 `name`、`children` 与 `extra_info`。扫描节点的 `extra_info` 带下推判定、下推后的过滤、投影列与估算基数；下推判定取值为 `comparison:pushable` 说明比较谓词可下推：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN (FORMAT JSON) SELECT id, label FROM public.events WHERE label = 'created' ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                     explain_value
+---------------+----------------------------------------------------------------------------------------
+ physical_plan | [                                                                                     +
+               |     {                                                                                 +
+               |         "name": "ORDER_BY",                                                           +
+               |         "children": [                                                                 +
+               |             {                                                                         +
+               |                 "name": "PROJECTION",                                                 +
+               |                 "children": [                                                         +
+               |                     {                                                                 +
+               |                         "name": "__LANCE_TABLE_SCAN",                                 +
+               |                         "children": [],                                               +
+               |                         "extra_info": {                                               +
+               |                             "Lance Path": "/tmp/hyleon-example/analytics/events.lance",+
+               |                             "Lance Explain Verbose": "false",                         +
+               |                             "Lance Pushed Filter Parts": "1",                         +
+               |                             "Lance Pushdown Verdicts": "comparison:pushable",         +
+               |                             "Lance Dataset Cache Hit": "false",                       +
+               |                             "Lance Sampling Pushdown": "false",                       +
+               |                             "Lance Limit Offset Pushdown": "false",                   +
+               |                             "Lance Limit": "none",                                    +
+               |                             "Lance Offset": "0",                                      +
+               |                             "Lance Filter IR Bytes (Bind)": "41",                     +
+               |                             "Lance MemWAL": "true",                                   +
+               |                             "Projections": [                                          +
+               |                                 "label",                                              +
+               |                                 "id"                                                  +
+               |                             ],                                                        +
+               |                             "Filters": "(label = 'created')",                         +
+               |                             "Estimated Cardinality": "1"                              +
+               |                         }                                                             +
+               |                     }                                                                 +
+               |                 ],                                                                    +
+               |                 "extra_info": {                                                       +
+               |                     "Projections": [                                                  +
+               |                         "id",                                                         +
+               |                         "label"                                                       +
+               |                     ],                                                                +
+               |                     "Estimated Cardinality": "1"                                      +
+               |                 }                                                                     +
+               |             }                                                                         +
+               |         ],                                                                            +
+               |         "extra_info": {                                                               +
+               |             "Order By": "id ASC",                                                     +
+               |             "Estimated Cardinality": "1"                                              +
+               |         }                                                                             +
+               |     }                                                                                 +
+               | ]
+(1 row)
+```
+
+- 下推判定字段为 `comparison:pushable` 表示比较谓词可下推；下推片段数字段为 1 表示整条过滤作为一个片段下推到扫描；`Filters` 是下推后的过滤文本。
+- 扫描节点的 `Projections` 只列出查询用到的列；只选需要的列能减少扫描解码的列数。
+- 根节点与投影节点的 `extra_info` 带 `Order By` 与 `Estimated Cardinality`；字段名属于内部细节，随版本调整。
+- 读 JSON 时只抽取下推判定、过滤、投影与估算基数四类字段；不要把整段 JSON 写进常规排障记录。
+
+## 索引与访问路径
+
+`CREATE INDEX` 在单列上建索引，返回 `Mode`、`Target` 与 `MetricsJSON`；`SHOW INDEXES` 读元数据存储记录。在 `label` 上建 `BTREE` 索引：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE INDEX events_label_idx ON public.events USING BTREE (label);
+SHOW INDEXES FROM public.events;
+SELECT index_name, index_type, columns, rows_indexed, size_bytes
+FROM pg_catalog.hyleon_index WHERE table_name = 'events' ORDER BY index_name;
+```
+
+```text
+SET
+  Mode  |                  Target                   |                                                                                                                   MetricsJSON
+--------+-------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_label_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+
+    index_name    | index_type | columns | rows_indexed | size_bytes | details
+------------------+------------+---------+--------------+------------+---------
+ events_label_idx | BTREE      | label   |            3 |       1462 | {}
+(1 row)
+
+    index_name    | index_type | columns | rows_indexed | size_bytes
+------------------+------------+---------+--------------+------------
+ events_label_idx | BTREE      | label   |            3 |       1462
+(1 row)
+```
+
+- `Mode` 是本次运行的模式；`MetricsJSON` 报告 `rows_indexed`、`size_bytes`、前后 dataset 版本与段数；版本号与字节数随实例与执行次数变化。
+- `SHOW INDEXES` 给出 `index_name`、`index_type`、`columns`、`rows_indexed`、`size_bytes` 与 `details`；`pg_catalog.hyleon_index` 额外给出定义与覆盖列。
+- `rows_indexed` 数的是已覆盖 fragment 的活动行数，不是表总行数。
+
+建索引后再看计划，并确认索引记录与覆盖情况：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id, label FROM public.events WHERE label = 'created' ORDER BY id;
+EXPLAIN ANALYZE SELECT id, label FROM public.events WHERE label = 'created' ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                                  explain_value
+---------------+----------------------------------------------------------------------------------
+ physical_plan | OrderBy_3, Order By=id ASC, rows=1                                              +
+               | └── Projection_2, rows=1                                                        +
+               |     └── LanceTableScan_1, path=events.lance, Filters=(label = 'created'), rows=1+
+               |
+(1 row)
+
+  explain_key  |                                                                                              explain_value
+---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | OrderBy_3, Order By=id ASC, rows=1, actual_rows=2, act_bytes=48 bytes, time=140.84us                                                                                                                    +
+               | └── Projection_2, rows=1, actual_rows=2, act_bytes=48 bytes, time=0us                                                                                                                                   +
+               |     └── TableScan_1, path=events.lance, Filters=(label = 'created'), scan_wall=2.70ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, ..., rows=1, actual_rows=2, act_bytes=48 bytes, time=2.55ms+
+               |
+(1 row)
+```
+
+- 计划里没有单独的“索引节点”：索引是否生效看扫描行的访问信息、`EXPLAIN (FORMAT JSON)` 的明细，或建索引前后对比扫描行数与耗时。
+- 小表上建索引前后 `rows_scanned` 可能相同，`rows` 估算也可能不变；不要只看计划文本判定索引是否被用上。
+- 建索引后要核对 `pg_catalog.hyleon_index` 的 `covered_fragments` 与 `uncovered_fragments`，新写入的 fragment 需要维护后才进入覆盖。
+
+## 排序与截断
+
+`ORDER BY ... LIMIT` 会被识别成 TopN，把排序与截断合成一个算子，并给扫描加可选的动态过滤：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id, label FROM public.events ORDER BY id LIMIT 2;
+```
+
+```text
+SET
+  explain_key  |                                     explain_value
+---------------+----------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By=id ASC, rows=2                                                +
+               | └── LanceTableScan_1, path=events.lance, Filters=optional: Dynamic Filter (id), rows=3+
+               |
+(1 row)
+```
+
+- `Top=2` 是截断行数，`Order By=id ASC` 是排序键；扫描上的 `optional: Dynamic Filter (id)` 是 TopN 回传的动态过滤，属于可选下推，不是用户写的谓词。
+- 没有 `LIMIT` 时是完整排序节点 `OrderBy`；分页没有专用算子的计划差异，要用 `EXPLAIN` 对照改写前后。
+
+## 连接计划
+
+两张表做内连接时，计划里出现 `HashJoin` 节点，两侧分别是 build 与 probe 的扫描节点：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.event_tags;
+PURGE TABLE IF EXISTS public.event_tags;
+CREATE TABLE public.event_tags (event_id BIGINT, tag VARCHAR);
+INSERT INTO public.event_tags VALUES (1, 'urgent'), (3, 'normal');
+EXPLAIN SELECT e.id, t.tag FROM public.events e JOIN public.event_tags t ON e.id = t.event_id WHERE e.label = 'created' ORDER BY e.id;
+```
+
+```text
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+  explain_key  |                                        explain_value
+---------------+---------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_5, Order By=id ASC, rows=2                                                         +
+               | └── Projection_4, rows=2                                                                   +
+               |     └── HashJoin_3, INNER JOIN, event_id = id, rows=2                                      +
+               |         ├── LanceTableScan_1(build), path=events.lance, Filters=(label = 'created'), rows=1+
+               |         └── LanceTableScan_2(probe), path=event_tags.lance, rows=2                         +
+               |
+(1 row)
+```
+
+- `HashJoin_3` 的 `INNER JOIN` 与连接键 `event_id = id` 直接写在节点上；`(build)` 一侧是建哈希表的小表，`(probe)` 一侧是探测的扫描。
+- 过滤 `label = 'created'` 下推到 `build` 一侧的扫描节点，另一侧扫描没有过滤。
+- 分支用 `├──` 与 `└──` 表示；连接两侧的估算行数（`rows=1`、`rows=2`）可以用来判断连接顺序是否合理。
+
+对同一连接加 `ANALYZE` 看两侧扫描与连接节点的实际行数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN ANALYZE SELECT e.id, t.tag FROM public.events e JOIN public.event_tags t ON e.id = t.event_id WHERE e.label = 'created' ORDER BY e.id;
+```
+
+```text
+SET
+  explain_key  |                                                                                                    explain_value
+---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | OrderBy_5, Order By=id ASC, rows=2, actual_rows=2, act_bytes=48 bytes, time=101.55us                                                                                                                               +
+               | └── Projection_4, rows=2, actual_rows=2, act_bytes=56 bytes, time=0us                                                                                                                                              +
+               |     └── HashJoin_3, INNER JOIN, event_id = id, rows=2, actual_rows=2, act_bytes=56 bytes, time=118.35us                                                                                                            +
+               |         ├── TableScan_1(build), path=events.lance, Filters=(label = 'created'), scan_wall=1.73ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, ..., rows=1, actual_rows=2, act_bytes=16 bytes, time=1.61ms+
+               |         └── TableScan_2(probe), path=event_tags.lance, scan_wall=1.39ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, rows=2, actual_rows=2, act_bytes=48 bytes, time=1.30ms                              +
+               |
+(1 row)
+```
+
+- 两侧扫描各带 `rows_scanned` 与 `bytes_decoded`；`build` 侧读出两行、输出 16 字节的 `id`，`probe` 侧读出两行、输出 48 字节的 `event_id` 与 `tag`。
+- 连接节点给出 `actual_rows=2`，与 `build` 侧的过滤结果一致。
+
+## 检索函数的计划
+
+向量检索函数在普通计划里显示成检索算子：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT id FROM lance_vector_search('public.events', 'embedding', [1.0, 0.0, 0.0, 0.0], k => 2) ORDER BY id;
+```
+
+```text
+SET
+  explain_key  |                   explain_value
+---------------+----------------------------------------------------
+ physical_plan | OrderBy_2, Order By=id ASC, rows=1                +
+               | └── LanceVectorSearch_1, path=events.lance, rows=1+
+               |
+(1 row)
+```
+
+- 普通计划只给检索节点的形状与估算行数；`EXPLAIN (FORMAT JSON)` 的 `extra_info` 里才有检索后端、`k`、`nprobes`、`refine_factor`、查询维度与是否用索引等字段。
+- 检索是否走了索引、命中多少行，看 JSON 明细里检索节点的字段；参数与调优顺序见[检索调优](/tutorial/retrieval-tuning/)。
+
+## 统计与估算
+
+`ANALYZE TABLE` 为表写当前版本的行数摘要并返回七列；摘要过期时估算行数会偏离实际，重跑后再看计划：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ANALYZE TABLE public.events;
+SELECT relname, reltuples FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      43251 | lance-version:000000000004
+(1 row)
+
+ relname | reltuples
+---------+-----------
+ events  |         3
+(1 row)
+```
+
+- `row_count` 与 `fragment_count` 是摘要里的行数与片段数；`disk_bytes` 与 `snapshot_id` 随数据与执行次数变化。
+- `pg_class.reltuples` 读到的就是这份摘要的行数。
+- `pg_stats` 兼容视图当前为空，不收集列统计：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) FROM pg_catalog.pg_stats;
+```
+
+```text
+SET
+ count_star()
+--------------
+            0
+(1 row)
+```
+
+- `DELETE`、`OPTIMIZE` 后摘要不会自动刷新，要重跑 `ANALYZE TABLE`；没有列统计，估算可能偏差，用 `EXPLAIN ANALYZE` 的实际行数对照。
+- 维护语句必须在自动提交下执行；放进显式事务会返回 `0A000`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+ANALYZE TABLE public.events;
+ROLLBACK;
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+```
+
+## 维护与空间
+
+`OPTIMIZE` 压实数据并在默认流程内联维护已有索引，`VACUUM` 回收旧文件；两条语句都返回 `Operation`、`Target` 与 `MetricsJSON`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+OPTIMIZE TABLE public.events;
+VACUUM TABLE public.events;
+```
+
+```text
+SET
+ Operation |                  Target                   |                                              MetricsJSON
+-----------+-------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                  Target                   |                                                              MetricsJSON
+-----------+-------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":2253,"old_versions":3,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":35191,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+- `OPTIMIZE` 不回收磁盘，只合并碎片并物化删除；`VACUUM` 回收旧版本后 `pg_reclaimable_bytes` 归零。
+- 空间用 `pg_relation_size`、`pg_total_relation_size` 与 `pg_reclaimable_bytes` 核对（表名按限定名文本传入）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT pg_relation_size('analytics.public.events') AS live_bytes,
+       pg_total_relation_size('analytics.public.events') AS total_bytes,
+       pg_reclaimable_bytes('analytics.public.events') AS reclaimable_bytes;
+```
+
+```text
+SET
+ live_bytes | total_bytes | reclaimable_bytes
+------------+-------------+-------------------
+       2923 |        5807 |                 0
+(1 row)
+```
+
+- 三个空间函数输出的是字节数，随数据与执行历史变化；维护前后各查一次做对比。
+- 维护语句有窗口成本，没有后台任务代劳；维护窗口与顺序见[维护](/administration/maintenance/)。
+
+## 错误与边界
+
+`EXPLAIN` 对不存在的表或列返回语义错误，SQLSTATE 与普通查询一致：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+EXPLAIN SELECT id FROM public.no_such_table;
+-- ERROR: 42703
+EXPLAIN SELECT no_such_column FROM public.events;
+```
+
+```text
+SET
+ERROR:  42P01
+ERROR:  42703
+```
+
+- `42P01` 是表不存在（对象未注册或已删除），`42703` 是被引用的列不存在。
+- 错误的 SQL 块里用 `-- ERROR: <SQLSTATE>` 标注预期失败，不把错误写进 `sql` 块；SQLSTATE 含义见[错误码](/appendixes/errors/)。
+
+## 运行控制
+
+服务端没有单条语句超时的运行期参数；需要中断长语句时由客户端发取消请求（psql 里按 Ctrl-C，或调用驱动的 cancel 接口），被取消的语句返回 `57014`，连接仍可用：
+
+- 取消只影响当前语句，之后的查询可以继续；客户端可按可重试错误处理，但只在语句幂等时重试；监控类函数与空间函数在查询时计算，语句被取消时整个查询返回 `57014`，不返回部分结果。
+- 并发升高时先看部署配置的运行连接上限 `server.max_connections`，连接打满返回 `53300`；批量导入按批次提交，单批失败只重试该批。
+
+部署侧只有连接与写响应的超时配置，没有查询执行超时：
+
+| 配置键 | 作用 | 默认 |
+| --- | --- | --- |
+| `server.connect_timeout_ms` | 建立连接阶段的毫秒上限 | 10000 |
+| `server.idle_timeout_ms` | 空闲连接的毫秒上限；0 表示不限制 | 0 |
+| `server.write_timeout_ms` | 一次响应写出的毫秒上限；0 表示不限制 | 30000 |
+| `server.shutdown_timeout_ms` | 停止服务时等待连接收尾的毫秒数 | 5000 |
+
+要控制长查询，用过滤、`LIMIT`、索引与分批处理收住范围；配置项见[配置参考](/administration/configuration/)。
+
+## 慢查询排查顺序
+
+1. 用 `EXPLAIN` 看计划形状与估算行数，先确认语句写法与返回范围是否合理。
+2. 看过滤条件是否下推到扫描节点，必要时改写谓词让它只依赖扫描列。
+3. 看访问路径是否使用了预期索引；没有索引时先建匹配的单列索引，再核对 `pg_catalog.hyleon_index` 的覆盖。
+4. 需要实际数据时再加 `ANALYZE`，对比 `rows` 与 `actual_rows`。
+5. 检查是否只取了需要的列、是否用 `LIMIT` 收住返回行数。
+6. 检查维护状态：旧版本与碎片是否堆积，是否需要 `OPTIMIZE`、`VACUUM` 或 `CREATE INDEX` 的维护模式；用空间函数核对。
+7. 仍然慢时检查取消、连接数是否接近部署上限；连接打满返回 `53300`。
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| 扫描节点行数远大于返回行数 | 谓词未下推或过滤在更上层 | 改写谓词使其只依赖扫描列 |
+| 估算行数与实际差异大 | 统计过期或未分析 | 跑 `ANALYZE TABLE` 后重看计划 |
+| 扫描行数接近全表 | 没有可用索引或查询形态不匹配 | 建匹配索引并确认访问路径 |
+| 向量检索慢 | 无向量索引或 `nprobes` 过大 | 建向量索引并调参 |
+| 全文检索慢 | 无倒排索引 | 建 `INVERTED` 索引 |
+| 聚合耗时高 | 中间结果大或落盘 | 减少输入行、先过滤再聚合 |
+| 排序耗时高 | 数据量大或内存不足 | 缩小结果集或调整内存配置 |
+| 返回列过多 | 投影未裁剪 | 只选需要的列 |
+| 连接返回行膨胀 | 连接条件或过滤位置不佳 | 先过滤小表再连接 |
+| 写入慢 | 单批过大或索引过多 | 分批提交，评估索引收益 |
+
+| 目的 | 做法 |
+| --- | --- |
+| 看计划不执行 | `EXPLAIN`，不要加 `ANALYZE` |
+| 看实际执行 | `EXPLAIN ANALYZE`，确认语句可重复执行 |
+| 看 JSON 明细 | `EXPLAIN (FORMAT JSON)` 查检索与下推信息 |
+| 确认索引 | 建单列索引后用 `EXPLAIN` 对比扫描行数，并查 `pg_catalog.hyleon_index` 覆盖 |
+| 更新统计 | 数据变化后运行 `ANALYZE TABLE` |
+| 压实与回收 | 维护窗口运行 `OPTIMIZE`、`VACUUM` |
+| 索引整理 | 碎片多时运行 `CREATE INDEX ... WITH (mode = ...)`；先查 `pg_catalog.hyleon_index` 的覆盖 |
+| 取消长语句 | 客户端取消，返回 `57014`；连接仍可用 |
+| 验证空间 | 维护前后各查一次三个空间函数 |
+| 回归对比 | 升级前后各跑一次关键查询的 `EXPLAIN ANALYZE` |
+
+## 索引对照
+
+| 查询形态 | 索引类型 | 说明 |
+| --- | --- | --- |
+| 等值/范围过滤 | `BTREE` | 单列索引 |
+| 文本检索 | `INVERTED` | 全文检索基础 |
+| 向量近邻 | `IVF_FLAT` 等 | 调 `num_partitions` 与 `metric_type` |
+| 混合检索 | 向量索引加倒排索引 | 两路候选再融合 |
+| 无索引检索 | 扫描 | 结果精确但慢，向量为逐行计算 |
+| 多列过滤 | 多个单列索引 | 当前不支持多列索引 |
+| 唯一性约束 | `ON CONFLICT` 或严格模式 | 不依赖唯一索引强制 |
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 无语句超时参数 | 长查询只能由客户端取消 | 缩小范围、加索引与分批 |
+| 无后台维护 | 旧文件与碎片堆积 | 外部调度维护语句 |
+| 计划文本随版本变化 | 不能按算子名断言 | 看形状、谓词与访问信息 |
+| `EXPLAIN ANALYZE` 会执行 | 写入可能重复 | 只用 `EXPLAIN` 看计划 |
+| 索引仅单列 | 多列条件需拆开 | 建多个单列索引 |
+| 列统计不收集 | 估算可能偏差 | 更新摘要并用实际执行对照 |
+
+| 动作 | 对计划的影响 | 验证方法 |
+| --- | --- | --- |
+| `ANALYZE TABLE` | 更新当前版本的行数摘要 | 重跑 `EXPLAIN` 看估算是否接近实际 |
+| `DELETE`、`OPTIMIZE` | 版本推进，旧摘要失效 | 重新分析后对照估算 |
+| `OPTIMIZE` | 合并文件、物化删除 | 对比扫描行数与耗时 |
+| `VACUUM` | 回收旧版本，不整理 fragment | 看空间指标而非计划 |
+| `CREATE INDEX` 维护模式 | 整理索引段、覆盖新 fragment | 观察检索延迟、召回与 `uncovered_fragments` |
+| 建单列索引 | 可能改变访问路径 | `EXPLAIN` 对比扫描行数 |
+| 删索引 | 访问路径回退扫描 | `VACUUM` 后核对空间 |
+| 事务内执行维护 | 报 `0A000` | 改为自动提交执行 |
+| 批量导入 | 新数据版本与碎片增加 | 完成后维护并更新统计 |
+| 升级版本 | 计划形态可能变化 | 关键查询重跑 `EXPLAIN ANALYZE` |
+
+## 计划对比
+
+- 记录对比时间、服务端版本与手册页脚 commit；保存同一条查询在修改前后的 `EXPLAIN` 与 `EXPLAIN ANALYZE` 结果。
+- 对比 `rows` 与 `actual_rows`，记录统计是否更新；对比扫描行数、解码字节与算子耗时；记录索引变更与维护动作，避免把多种改动混在一起。
+- 在写入语句上只用 `EXPLAIN`，避免重复写入；把结论、SQLSTATE 与后续动作写进变更单；升级前后各跑一次关键查询的对照记录。
+- 发现计划文本差异只在形状与谓词位置层面解读；记录回退方案与触发条件，便于异常时恢复。
+
+| 记录字段 | 记录内容 |
+| --- | --- |
+| 时间与版本 | 服务端版本、手册页脚 commit |
+| 查询语句 | 脱敏后的 SQL |
+| 计划类别 | `physical_plan` 或 `analyzed_plan` |
+| 估算与实际 | `rows` 与 `actual_rows` 对比 |
+| 下推情况 | `Filters` 所在节点 |
+| 索引使用 | 访问路径与索引名 |
+| 耗时 | 算子耗时与扫描墙钟 |
+| 数据规模 | 表行数、结果行数 |
+| 处理动作 | 改写、索引、统计或维护 |
+| 结果 | 前后对比与残留限制 |
+
+## 相关
+
+- 最短入门路径：[用 EXPLAIN 看性能](/tutorial/explain-and-performance/)
+- 调优方法与改写对照：[查询调优](/sql-language/query-tuning/)
+- 每个算子的实际行数与耗时、查询日志：[查询分析与查询日志完整指南](/sql-language/guides/query-profiling-and-logging/)
+- [EXPLAIN](/sql-language/other-statements/explain/)
+- [维护](/administration/maintenance/)
+- [监控](/administration/monitoring/)
+- [CREATE INDEX](/sql-language/ddl/create-index/)
+- [常见错误排查](/administration/troubleshooting-errors/)

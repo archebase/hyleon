@@ -1,0 +1,589 @@
+---
+title: 全文检索与混合检索
+description: 快速开始：建文本表、做全文检索、建倒排索引与混合检索。
+sidebar:
+  order: 9
+---
+
+## 本章范围
+
+完成[向量检索](/tutorial/vector-search/)后，用本页练习文本表、全文检索、倒排索引、混合检索与补齐向量索引。混合检索参数、分词规则与更多检查表见[全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)，原理见[检索是怎么工作的](/sql-language/how-retrieval-works/)。本页输出由 `psql -X -P pager=off` 捕获并去掉行尾空格。
+
+## 1. 建示例表
+
+在 `analytics` 库的 `public` schema 下执行：
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE analytics.public.documents (
+  id BIGINT,
+  label INTEGER,
+  body VARCHAR,
+  embedding FLOAT[4]
+);
+INSERT INTO analytics.public.documents VALUES
+  (1, 1, 'document one puppy', [0.1, 0.2, 0.3, 0.4]::FLOAT[4]),
+  (2, 2, 'document two dog', [0.9, 0.1, 0.1, 0.5]::FLOAT[4]),
+  (3, 3, 'other text puppy', [0.4, 0.3, 0.2, 0.1]::FLOAT[4]);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+## 2. 全文检索
+
+`lance_fts` 是表函数：对一列文本做全文检索，返回命中的行加一列 `_score`。分数越高越相关，要固定顺序就写 `ORDER BY _score DESC`：
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 10)
+ORDER BY _score DESC;
+```
+
+```text
+ id |   _score
+----+------------
+  3 | 0.47000363
+  1 | 0.47000363
+(2 rows)
+```
+
+- 位置参数依次是表名或数据集路径、文本列、查询串；`k` 是返回行数上限，默认 10，必须大于 0。
+- 多个词之间是“或”关系，命中任意一个词就命中，命中词越多分数越高。
+- 查询串不解析 `AND`、`OR`、`NOT`，它们当普通词参与匹配。
+- 引号不表示短语，按分词后逐词匹配。
+- 没有索引时按原文精确匹配并区分大小写；建了倒排索引后按分词归一化匹配，默认不区分大小写。
+
+## 3. 建倒排索引
+
+文本索引用 `INVERTED`。默认分词参数是 `base_tokenizer = simple`、`language = English`、`stem = false`；要保留词干就在 `WITH` 里打开：
+
+```sql
+CREATE INDEX documents_body_idx
+  ON analytics.public.documents
+  USING INVERTED (body)
+  WITH (stem = true);
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                    MetricsJSON
+--------+----------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/documents.lance | {"mode":"create","index_name":"documents_body_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":3899,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+`MetricsJSON` 的 `dataset_version_*` 与 `size_bytes` 随实例、数据与执行次数变化；`SHOW INDEXES` 的 `size_bytes` 同样随环境变化，正文只说明字段含义，不把具体数值当契约。
+
+建索引后再次执行同一条全文检索：
+
+```sql
+SELECT id, _score
+FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 10)
+ORDER BY _score DESC;
+```
+
+```text
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+```
+
+查看索引与 `details`：
+
+```sql
+SHOW INDEXES FROM analytics.public.documents;
+```
+
+```text
+     index_name     | index_type | columns | rows_indexed | size_bytes |    details
+--------------------+------------+---------+--------------+------------+---------------
+ documents_body_idx | INVERTED   | body    |            3 |       3899 | {"stem":true}
+(1 row)
+```
+
+- 建索引后按分词归一化匹配；分数与未建索引时不同，按实际输出记录。
+- 索引参数会出现在 `SHOW INDEXES` 的 `details` 列；分词器名字写错时语句报错。
+- 改分词器或 `stem` 会改变命中集合；改过索引后重跑基线查询。
+- 没有索引时大小写与标点敏感；建索引后归一化，行为不同是索引语义。
+
+## 4. 混合检索
+
+`lance_hybrid_search` 同时做向量近邻检索与全文检索，按融合分排序。五个位置参数都必需：表名或路径、向量列、查询向量、文本列、查询文本：
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.documents',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'body', 'puppy',
+  k => 5, alpha => 0.5, oversample_factor => 4)
+ORDER BY _hybrid_score DESC;
+```
+
+```text
+ id | _distance  |   _score   | _hybrid_score
+----+------------+------------+---------------
+  3 | 0.20000002 | 0.52354836 |     0.8571428
+  1 |          0 | 0.44713858 |           0.5
+  2 |  0.6999999 |            |             0
+(3 rows)
+```
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `k` | 10 | 返回行数，必须大于 0 |
+| `alpha` | 0.5 | 融合权重，0 到 1；越大越偏向向量 |
+| `oversample_factor` | 4 | 两路各取 `k × oversample_factor` 行参与融合 |
+| `nprobes` | 未指定 | 向量检索探测的分区数 |
+| `refine_factor` | 未指定 | 向量检索的重排倍数 |
+| `use_index` | true | 向量检索是否走近邻索引 |
+| `prefilter` | false | 是否先过滤再检索 |
+
+- 返回数据集自身的列，加三列浮点：`_distance`、`_score`、`_hybrid_score`，结果按 `_hybrid_score` 降序。
+- 只被一路命中的行，另一路的列是 NULL。
+- `alpha` 越大越偏向向量，`oversample_factor` 越大候选越多、融合越稳，代价也越高。
+- 混合检索接受 `filter` 但忽略它，过滤写在外层 `WHERE`，要前置过滤再加 `prefilter => true`；`filter` 只在 `lance_fts` 与 `lance_vector_search` 的挂载目录表上生效，普通表上传了返回 `22P02`。
+
+## 5. 补齐向量索引
+
+文本索引已在前面建好；补齐向量索引后再观察混合检索：
+
+```sql
+CREATE INDEX documents_embedding_idx
+  ON analytics.public.documents
+  USING IVF_FLAT (embedding)
+  WITH (num_partitions = 1, metric_type = 'l2');
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                      MetricsJSON
+--------+----------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/documents.lance | {"mode":"create","index_name":"documents_embedding_idx","created":true,"dataset_version_before":4,"dataset_version_after":5,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1144,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+查看两路索引：
+
+```sql
+SHOW INDEXES FROM analytics.public.documents;
+```
+
+```text
+       index_name        | index_type |  columns  | rows_indexed | size_bytes |                 details
+-------------------------+------------+-----------+--------------+------------+-----------------------------------------
+ documents_body_idx      | INVERTED   | body      |            3 |       3899 | {"stem":true}
+ documents_embedding_idx | IVF_FLAT   | embedding |            3 |       1144 | {"num_partitions":1,"metric_type":"L2"}
+(2 rows)
+```
+
+再执行同一条混合检索：
+
+```sql
+SELECT id, _distance, _score, _hybrid_score
+FROM lance_hybrid_search(
+  'analytics.public.documents',
+  'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4],
+  'body', 'puppy',
+  k => 5, alpha => 0.5, oversample_factor => 4)
+ORDER BY _hybrid_score DESC;
+```
+
+```text
+ id | _distance  |   _score   | _hybrid_score
+----+------------+------------+---------------
+  3 | 0.20000002 | 0.52354836 |     0.8571428
+  1 |          0 | 0.44713858 |           0.5
+  2 |  0.6999999 |            |             0
+(3 rows)
+```
+
+- 向量列必须是定长数组；变长列表只能读写，不能做近邻检索。
+- 分区数不能超过训练数据量，小数据先用 `IVF_FLAT`。
+- 先只建文本索引，再补向量索引，并用 `SHOW INDEXES` 确认。
+
+## 6. 参数边界（实测）
+
+前面的示例都取正常取值；这一节把最容易踩的边界逐条跑一遍，给出实例上的实测结果。前提是前面的 `analytics.public.documents` 与两路索引都已建好。
+
+`k` 大于命中行数时返回全部命中行，不报错；查询串为空串返回 0 行，不报错：
+
+```sql
+USE analytics;
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 100) ORDER BY _score DESC;
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', '', k => 10) ORDER BY id;
+```
+
+```text
+SET
+ id |   _score
+----+------------
+  3 | 0.52354836
+  1 | 0.44713858
+(2 rows)
+
+ id | _score
+----+--------
+(0 rows)
+```
+
+- `k` 是返回行数上限，不是必须凑满的条数；表里只有 2 行命中时 `k => 100` 也只返回 2 行。
+- 空查询串不报错、返回 `(0 rows)`；`NULL` 查询串返回 `22P02`，见下面的错误分支。
+- 不写 `ORDER BY` 时结果行顺序不保证；示例按 `_score DESC` 或 `id` 排序后抄录。
+
+`alpha` 的取值落在两个端点上：`0` 只看文本一路，`1` 只看向量一路；中间值按权重融合。`alpha` 越大越偏向向量，与前面 `alpha => 0.5` 的融合结果对照看：
+
+```sql
+USE analytics;
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', k => 5, alpha => 0, oversample_factor => 4) ORDER BY _hybrid_score DESC, id;
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', k => 5, alpha => 1, oversample_factor => 4) ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+SET
+ id | _hybrid_score
+----+---------------
+  3 |             1
+  1 |             0
+  2 |             0
+(3 rows)
+
+ id | _hybrid_score
+----+---------------
+  1 |             1
+  3 |     0.7142857
+  2 |             0
+(3 rows)
+```
+
+- 融合分是两路分数各自归一化后按 `alpha` 加权：向量一路把距离在候选行的最小到最大之间归一化后取反，文本一路把分数在命中行的最小到最大之间归一化；一行只被一路命中时，另一路记 0。
+- `alpha => 0` 只剩文本一路：文本分数最高的 id 3 得 1，分数最低的 id 1 得 0，没有文本命中的 id 2 也得 0；`alpha => 1` 只剩向量一路：距离 0 的 id 1 得 1，id 3 按距离归一化得 0.7142857，距离最大的 id 2 得 0。
+- 两个端点是权重退化的结果，分数是归一化后的参考值；上线时用业务阈值固定 `alpha` 与 `k`，并用固定数据记录基线。
+
+`lance_hybrid_search` 接受 `filter` 关键字但忽略它：`filter => 'label = 999'` 一行都不该匹配，结果仍返回全部 3 行。过滤写在函数外层 `WHERE`：
+
+```sql
+USE analytics;
+SELECT id, label FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', filter => 'label = 999', prefilter => true) ORDER BY id;
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', k => 5, alpha => 0.5, oversample_factor => 4) WHERE label = 1 ORDER BY _hybrid_score DESC, id;
+```
+
+```text
+SET
+ id | label
+----+-------
+  1 |     1
+  2 |     2
+  3 |     3
+(3 rows)
+
+ id | _hybrid_score
+----+---------------
+  1 |           0.5
+(1 row)
+```
+
+- 第一条查询的 `filter` 与 `prefilter => true` 都没有改变结果，说明混合检索不以 `filter` 过滤；要过滤就在外层写 `WHERE`，需要先过滤再取候选再加 `prefilter => true`。
+- 第二条查询写外层 `WHERE label = 1` 后只剩 id 1，融合分仍按两路分数计算。
+- `lance_fts` 与 `lance_vector_search` 的 `filter` 只在挂载目录表上可用；普通表上传了返回 `22P02`，见下一节的错误分支。
+
+## 7. 错误分支（实测）
+
+前面各节是正常路径；下面把文本检索、混合检索与文本索引创建常见的错误集中列出来，每条 `-- ERROR:` 后的 SQLSTATE 都在本实例实测。块开头的 `SET` 是 `USE analytics;` 返回的命令标签；`psql` 默认不中止脚本，错误行连在同一个 `text` 块里。
+
+**全文检索（`lance_fts`）**
+
+`k` 必须是正整数；文本列不存在、不是文本类型，或表不存在，都返回 `58030`；`filter` 用在普通表上返回 `22P02`；查询串为 `NULL` 返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => 0) ORDER BY _score DESC;
+-- ERROR: 22P02
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', 'puppy', k => -1) ORDER BY _score DESC;
+-- ERROR: 58030
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'no_such_col', 'puppy', k => 10);
+-- ERROR: 58030
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'embedding', 'puppy', k => 10);
+-- ERROR: 58030
+SELECT id FROM lance_fts('analytics.public.no_such_table', 'body', 'puppy', k => 10);
+-- ERROR: 22P02
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', 'puppy', filter => 'label = 1');
+-- ERROR: 22P02
+SELECT id, _score FROM lance_fts('analytics.public.documents', 'body', NULL, k => 10);
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  22P02
+ERROR:  22P02
+```
+
+- `k` 为 0、负数或非整数都返回 `22P02`；`k` 大于命中行数不报错，见上一节。
+- 文本列不存在、列不是文本类型（例如 `embedding` 是定长向量）、表不存在，统一返回 `58030`。
+- `filter` 关键字只接受挂载目录表，普通表上传了返回 `22P02`；要过滤用外层 `WHERE` 或改用挂载表，见[全文检索](/sql-language/full-text-search/#挂载表与-filter)。
+
+**混合检索（`lance_hybrid_search`）**
+
+五个位置参数都必需；`k` 不大于 0、`alpha` 不在 `[0, 1]`、`oversample_factor` 小于 1，都返回 `22P02`；文本列、向量列写错、维度不一致或表不存在返回 `58030`；位置参数少于 5 个返回 `42883`；查询串为 `NULL` 返回 `22P02`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', k => 0);
+-- ERROR: 22P02
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', alpha => -0.1);
+-- ERROR: 22P02
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', oversample_factor => 0);
+-- ERROR: 22P02
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy', alpha => 1.5);
+-- ERROR: 58030
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'no_such_col', 'puppy');
+-- ERROR: 58030
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'embedding', 'puppy');
+-- ERROR: 58030
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3], 'body', 'puppy');
+-- ERROR: 58030
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.no_such_table', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', 'puppy');
+-- ERROR: 42883
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body');
+-- ERROR: 22P02
+SELECT id, _hybrid_score FROM lance_hybrid_search('analytics.public.documents', 'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[4], 'body', NULL);
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  42883
+ERROR:  22P02
+```
+
+- 位置参数依次是表名或路径、向量列、查询向量、文本列、查询文本；少给一个参数会落到“没有匹配的函数签名”，返回 `42883`。
+- 文本列不存在或不是文本类型、查询向量维度与列不一致、表不存在，都返回 `58030`。
+- 混合检索的 `alpha`、`k`、`oversample_factor` 传非法值时不静默修正，直接返回 `22P02`。
+
+**文本索引创建**
+
+文本索引 `INVERTED` 只接受文本列；索引名在实例内唯一，两路索引都已建好时重复创建同名索引返回 `42P07`；分词器、语言与词干参数写错返回 `58030`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE INDEX documents_body_idx ON analytics.public.documents USING INVERTED (body);
+-- ERROR: 58030
+CREATE INDEX documents_bad_tok ON analytics.public.documents USING INVERTED (body) WITH (base_tokenizer = 'nonexistent_tok');
+-- ERROR: 58030
+CREATE INDEX documents_bad_lang ON analytics.public.documents USING INVERTED (body) WITH (language = 'Klingon');
+-- ERROR: 58030
+CREATE INDEX documents_bad_stem ON analytics.public.documents USING INVERTED (body) WITH (stem = 'maybe');
+-- ERROR: 58030
+CREATE INDEX documents_emb_inv ON analytics.public.documents USING INVERTED (embedding);
+```
+
+```text
+SET
+ERROR:  42P07
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+ERROR:  58030
+```
+
+- 报错不会改动已有索引；`documents_body_idx` 与 `documents_embedding_idx` 仍可正常检索。
+- 同名索引先 `DROP INDEX` 或换一个没用过的名字；分词器、语言与词干参数对照后面的索引参数表，写未知键同样返回 `58030`。
+- `INVERTED` 只建在文本列上；在定长向量列上建返回 `58030`，向量索引换成 `IVF_FLAT`。
+
+| SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- |
+| `22P02` | `k` 不大于 0；`alpha` 越界；`oversample_factor` 小于 1；查询串或查询向量为 `NULL`；普通表上用 `filter` | 传合法取值；过滤改外层 `WHERE` 或改用挂载表 |
+| `58030` | 文本列、向量列不存在或类型不对；维度不一致；表不存在；分词器、语言、词干参数非法；`INVERTED` 建在非文本列上 | 核对列类型、维度与表名；对照索引参数取值 |
+| `42P07` | 索引名已存在 | 换名或先 `DROP INDEX` |
+| `42883` | `lance_hybrid_search` 的位置参数少于 5 个 | 补齐五个位置参数 |
+
+## 8. 清理（实测）
+
+示例结束后删掉两路索引与示例表；先删索引并确认列表为空，再删表并核对对象状态：
+
+```sql
+USE analytics;
+DROP INDEX IF EXISTS documents_body_idx;
+DROP INDEX IF EXISTS documents_embedding_idx;
+SHOW INDEXES FROM analytics.public.documents;
+```
+
+```text
+SET
+ Count
+-------
+(0 rows)
+
+ Count
+-------
+(0 rows)
+
+ index_name | index_type | columns | rows_indexed | size_bytes | details
+------------+------------+---------+--------------+------------+---------
+(0 rows)
+```
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.documents;
+SELECT object_name, state FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND schema_name = 'public' AND object_name = 'documents' ORDER BY object_name;
+```
+
+```text
+SET
+DROP TABLE
+ object_name |  state
+-------------+---------
+ documents   | dropped
+(1 row)
+```
+
+- 两路索引都已建好时，`DROP INDEX IF EXISTS` 返回 `Count` 空结果集；`SHOW INDEXES` 随后返回 0 行。
+- `DROP TABLE` 是逻辑删除：表不再出现在 `SHOW TABLES` 与查询里，`pg_relations` 里状态变成 `dropped`；彻底回收数据用 `PURGE TABLE`，见[存储与生命周期](/tutorial/lifecycle/)。
+- 删除顺序是先索引后表；要保留示例数据时跳过这一节，重跑第 1 节会重建表与索引。
+
+## 9. 分数对照
+
+| 场景 | 文本结果（puppy） | 混合排序（query 向量） | 说明 |
+| --- | --- | --- | --- |
+| 未建索引 | id 3 与 1 同分 0.47000363 | 1（0.75）→ 3（0.6071428）→ 2（0） | 未建文本索引按原文精确匹配 |
+| 只建文本索引（stem=true） | 3（0.52354836）→ 1（0.44713858） | — | 分词与词干归一化后分数不同 |
+| 两路索引齐全 | 同上 | 3（0.8571428）→ 1（0.5）→ 2（0） | 向量与文本分数同时影响融合 |
+| 只被向量命中 | id 2 | _score 为 NULL、_hybrid_score 为 0 | 两路结果取并集 |
+| 结果顺序 | 需 ORDER BY | 需 ORDER BY | 不写排序时顺序不保证 |
+
+分数会随数据、分词参数与索引配置变化；上线前用固定数据记录基线并对比。
+
+## 10. 查询规则
+
+| 项目 | 规则 | 检查 |
+| --- | --- | --- |
+| 多词查询 | 按“或”匹配 | 命中词更多时分数更高 |
+| 布尔运算符或短语 | AND/OR/NOT 按普通词处理，不做短语解析 | 需要布尔逻辑或精确短语先在应用层处理 |
+| 未建索引大小写 | 区分大小写 | 首字母大写的查询词可能不命中 |
+| 建索引后大小写 | 默认不区分大小写 | 归一化由分词器决定 |
+| base_tokenizer / language / stem | 默认 simple / English / false | 修改后重建索引并复测；与语种不匹配会影响分词 |
+| k | 默认 10，需大于 0 | 返回条数上限 |
+| 向量列 | 必须定长数组 | 维度与查询向量一致 |
+| filter | 混合检索忽略该关键字；全文检索与向量检索仅挂载目录表可用 | 混合检索用外层 WHERE；全文检索与向量检索用外层 WHERE 或挂载表 |
+| 分数含义 | 越高越相关；融合分越大越靠前 | 阈值按业务验证 |
+
+## 11. 索引参数
+
+| 参数 | 作用 | 常见约束 |
+| --- | --- | --- |
+| INVERTED | 文本倒排索引 | 单列文本 |
+| stem / base_tokenizer / language | 词干归一化 / 分词器 / 分词语言 | 与语料匹配；名称错误直接报错 |
+| IVF_FLAT | 向量近邻索引 | 小数据先用 |
+| num_partitions | 向量索引分区数 | 不超过训练行数 |
+| metric_type | 距离度量 | 与检索分数阈值一致 |
+| nprobes / refine_factor | 检索探测分区数 / 重排倍数 | 召回与延迟权衡；补召回但增加延迟 |
+| use_index | 是否用向量索引 | 无索引时回退扫描 |
+| oversample_factor | 两路候选倍数 | 候选不足时调大 |
+| alpha | 融合权重 | 0 到 1，越大越偏向向量 |
+
+## 12. 常见错误
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| `42P01` 对象不存在 / `42703` 列不存在 | 表名或 schema 错误 / 列名错误 | 查 system catalog 与 `search_path` / 核对表结构与查询 |
+| `42601` 语法错误 | 函数参数或 SQL 写法错误 | 对照函数参考 |
+| `22023` 参数值非法 | `k`、`alpha` 或分区参数越界 | 核对默认值与范围 |
+| `58030` | 向量列非定长或索引训练失败 | 改为 `FLOAT[N]`/`DOUBLE[N]` 并补足数据 |
+| `42P07` 索引或表已存在 | 重复建索引或表未清理 | 先删旧索引或重建表，或换名 |
+| 返回结果为空 | 大小写敏感、过滤过严或 `k` 过大 | 核对索引状态与查询词 |
+| 只返回部分行 | `k` 过小或候选不足 | 调大 `k` 或 `oversample_factor` |
+| 结果顺序不稳 | 缺少 `ORDER BY` | 显式排序 |
+| `filter` 报不可用 | 只有 `lance_fts` 与 `lance_vector_search` 会返回 `22P02`；`lance_hybrid_search` 接受但忽略 `filter` | 混合检索改用外层 `WHERE`；全文检索与向量检索用外层 `WHERE` 或挂载表 |
+| 查看不到索引 | 索引不在当前表 | 用 `SHOW INDEXES FROM` 表名 |
+
+## 13. 限制
+
+- `lance_hybrid_search` 的向量列必须是定长数组，维度要与查询向量一致。
+- `filter` 只在挂载目录得到的表上可用（要同时给 `prefilter => true`），且只对 `lance_fts` 与 `lance_vector_search` 生效；`lance_hybrid_search` 接受 `filter` 但忽略它，过滤用外层 `WHERE`。
+- 不建索引也能查，但大数据量下会扫描更多数据。
+- 文本查询不解析布尔运算符与短语，需要精确短语时在应用层处理。
+- 索引不能重复创建；同名索引冲突，先清理或换名。
+- 结果顺序只有写 `ORDER BY` 才确定。
+
+## 14. 检查清单
+
+- 文本列与向量列类型正确，向量维度与查询向量一致。
+- 查询串非空，`k` 大于 0。
+- `alpha` 在 0 到 1，`oversample_factor` 为正整数。
+- 分词参数与语料匹配，改后重建索引并复测。
+- 结果加 `ORDER BY _score DESC` 或 `_hybrid_score DESC`。
+- 混合检索确认三列分数与行对应正确。
+- 混合检索用外层 `WHERE`（可配 `prefilter => true`）；`filter` 只在 `lance_fts` 与 `lance_vector_search` 的挂载表上生效。
+- 先记录未建索引基线，再对比建索引后分数。
+- 示例执行完后停止本地实例并清理临时目录。
+
+## 15. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 不建索引能检索吗 | 能；未建索引按原文精确匹配且区分大小写 |
+| 建索引后为什么分数变了 | 分词、词干与归一化改变匹配与打分 |
+| 多词是 AND 还是 OR | “或”关系，命中词越多分数越高 |
+| 支持短语或布尔查询吗 | 不解析，按普通词处理 |
+| 为什么只返回部分行 | k 上限或候选不足 |
+| 混合检索只命中一路会怎样 | 另一路分数为 NULL，_hybrid_score 仍计算 |
+| alpha 越大代表什么 | 越偏向向量检索 |
+| oversample_factor 干什么 | 扩大两路参与融合的候选行数 |
+| 怎么确认用了哪个索引 | 查 `EXPLAIN (FORMAT JSON)` 的 extra_info |
+| 索引能重复创建吗 | 不能，同名索引冲突，先清理或换名 |
+
+## 16. 检索记录
+
+| 字段 | 记录内容 |
+| --- | --- |
+| 时间与版本 | 检索时间与服务端版本 |
+| 数据 | 表名、行数与数据版本 |
+| 文本索引 | 分词器、语言与 stem |
+| 向量索引 | 类型、分区数与度量 |
+| 查询 | 查询串、查询向量、k 与 alpha |
+| 结果 | 行数、分数与排序 |
+| 异常 | SQLSTATE 与动作 |
+
+- 比较前后结果时固定数据、索引与参数。
+- 记录索引重建与统计刷新时间。
+
+## 17. 相关
+
+- [全文检索与混合检索完整指南](/sql-language/guides/full-text-and-hybrid-search/)
+- [向量检索](/tutorial/vector-search/)
+- [检索是怎么工作的](/sql-language/how-retrieval-works/)
+- [检索调优](/tutorial/retrieval-tuning/)
+- [快速开始](/tutorial/)

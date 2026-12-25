@@ -1,0 +1,613 @@
+---
+title: Write path and metadata store walkthrough
+description: Follow a write statement from execution to the records it leaves in the metadata store — version number, fragment list, index coverage and fragment cache counters — across insert, update, delete and maintenance.
+sidebar:
+  order: 49
+---
+
+## Scope
+
+This page traces a write statement from execution to the records it leaves behind: what command tags `INSERT`, `UPDATE` and `DELETE` return, when each advances the data version, which records appear in `pg_relations`, `hyleon_table`, `hyleon_index` and `pg_class.fragments_json`, how index coverage follows fragment changes, and what maintenance statements do to those records. Each section gives the SQL, the actual `psql -X -P pager=off` output, and one or two sentences on what the output proves.
+
+- For the full semantics of versions and the transaction write path see [Writes and fragment cache](/en/internals/writes-and-fragments/); for object records versus system catalog views see [Metadata store and catalogs](/en/internals/metadata/) and [system catalog](/en/internals/system-catalogs/).
+- For the statements themselves see [INSERT](/en/sql-language/dml/insert/), [UPDATE](/en/sql-language/dml/update/) and [DELETE](/en/sql-language/dml/delete/); for maintenance see [OPTIMIZE](/en/sql-language/other-statements/optimize/), [VACUUM](/en/sql-language/other-statements/vacuum/) and [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/).
+- For index coverage semantics see the [indexes guide](/en/sql-language/guides/indexes/); for space measures see the [data maintenance guide](/en/sql-language/guides/data-maintenance/).
+
+Output on this page was captured on an isolated instance with `psql -X -P pager=off`, trailing spaces stripped; error output uses `\set VERBOSITY sqlstate` so only the SQLSTATE remains. Version numbers, fragment ids, `disk_bytes`, counts in `MetricsJSON` and cache counters vary with the instance, data and number of runs. Prose compares direction and relation — advanced or not, covered or not — not absolute values.
+
+## Prepare the example database
+
+Examples run in the `analytics` database under the `public` schema. The preparation block switches back to the default catalog, recreates `analytics`, creates a table, inserts three rows and builds one single-column scalar index; every later section starts from this state or a continuation of it:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP INDEX IF EXISTS events_idx;
+DROP TABLE IF EXISTS public.events;
+PURGE TABLE IF EXISTS public.events;
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, score DOUBLE);
+INSERT INTO public.events VALUES (1, 'login', 0.9), (2, 'logout', 0.4), (3, 'login', 0.7);
+CREATE INDEX events_idx ON public.events USING BTREE (id);
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+ Count
+-------
+(0 rows)
+
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+  Mode  |                         Target                          |                                                                                                                MetricsJSON
+--------+---------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/events.lance | {"mode":"create","index_name":"events_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1335,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+- The output shapes are visible at a glance: `CREATE DATABASE`, `DROP TABLE IF EXISTS` and `PURGE TABLE IF EXISTS` return an `ok` result set; `DROP TABLE` and `CREATE TABLE` return command tags; `INSERT INTO ... VALUES` returns a `Count` result set followed by the `INSERT 0 3` tag.
+- `CREATE INDEX` returns three columns, `Mode`, `Target` and `MetricsJSON`; `dataset_version_before` is 3 and `dataset_version_after` is 4, so building an index itself advances the data version one step — it is not merely a metadata store record change.
+- `DROP INDEX IF EXISTS` also returns a `Count` result set before its command tag (an empty table here); the statement is only there to make the block repeatable.
+
+## What a write returns
+
+First check what each write statement returns and how it affects row counts. Like `INSERT`, both `UPDATE` and `DELETE` return a `Count` result set before their command tag:
+
+```sql
+USE analytics;
+INSERT INTO public.events VALUES (4, 'buy', 0.3);
+SELECT count(*) AS total_rows FROM public.events;
+UPDATE public.events SET score = 0.5 WHERE id = 2;
+DELETE FROM public.events WHERE id = 4;
+SELECT id, kind, score FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+ total_rows
+------------
+          4
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+ id |  kind  | score
+----+--------+-------
+  1 | login  |   0.9
+  2 | logout |   0.5
+  3 | login  |   0.7
+(3 rows)
+```
+
+- `INSERT`, `UPDATE` and `DELETE` each return a `Count` result set before their tag; `(1 row)` means the statement affected one row. The second number in `INSERT 0 1` is the number of rows written; `UPDATE 1` and `DELETE 1` are the affected row counts.
+- Result rows are deterministic: `ORDER BY id` returns the three rows in primary-key order. `score` is `DOUBLE`, so its column width follows the values; do not hand-adjust it.
+- The new `INSERT` row (`id = 4`) and the `UPDATE`d row (`id = 2`) appear in the final result; after `DELETE`, `id = 4` is gone. Write statements hit rows by their own predicates rather than rewriting the whole table.
+
+## How writes advance the version
+
+The version number lives in the metadata store record, not in data files. After each write, read `pg_relations.dataset_version` and compare it with `hyleon_table.dataset_version` and `fragments`:
+
+```sql
+USE analytics;
+SELECT dataset_version AS v_after_create FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE catalog_name = 'analytics' AND table_name = 'events';
+INSERT INTO public.events VALUES (5, 'buy', 0.1);
+SELECT dataset_version AS v_after_insert FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE catalog_name = 'analytics' AND table_name = 'events';
+```
+
+```text
+SET
+       v_after_create
+----------------------------
+ lance-version:000000000009
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               9 | {3,4}
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+INSERT 0 1
+       v_after_insert
+----------------------------
+ lance-version:000000000009
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+               9 | {3,4}
+(1 row)
+```
+
+- `pg_relations.dataset_version` is prefixed text (`lance-version:` plus a 12-digit number) and `hyleon_table.dataset_version` is the integer form of the same version; the two always point at the same commit.
+- An append-only `INSERT` does not advance the version: both before and after it is `lance-version:000000000009`, and `hyleon_table.fragments` still lists the same fragment `{3,4}`.
+- `fragments` lists fragment ids; new rows from `INSERT` enter the buffered write first and do not change the current version's fragment list, so after an append-only insert `fragments` stays at `{3,4}` until a later `UPDATE`, `DELETE` or `OPTIMIZE` creates new fragments.
+
+Now look at `UPDATE` and `DELETE`: both advance the version:
+
+```sql
+USE analytics;
+UPDATE public.events SET score = 0.6 WHERE id = 3;
+SELECT dataset_version AS v_after_update FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+DELETE FROM public.events WHERE id = 5;
+SELECT dataset_version AS v_after_delete FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT count(*) AS rows_left FROM public.events;
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+       v_after_update
+----------------------------
+ lance-version:000000000013
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+
+DELETE 1
+       v_after_delete
+----------------------------
+ lance-version:000000000016
+(1 row)
+
+ rows_left
+-----------
+         3
+(1 row)
+```
+
+- `UPDATE` pushes the version from 9 to 13 and `DELETE` from 13 to 16; the size of each step depends on the files and manifests the commit writes. Do not compare absolute values across environments — just the direction: `UPDATE` and `DELETE` advance, `INSERT` does not.
+- Each `UPDATE` or `DELETE` writes a new version: `UPDATE` rewrites the affected rows into a new fragment by row identity, `DELETE` writes delete markers, and both add new fragments to the fragment list.
+- `rows_left` is 3: one row was inserted on top of the three and then deleted, so the net count returns to 3. Row count and version progression are separate concerns — the version counts commits, not rows.
+
+## Fragment list snapshot
+
+`pg_class.fragments_json` expands the current version's fragment list into JSON; unrolling it into rows sorted by `fragment_id` gives each fragment's `num_rows` and `disk_bytes`, which you can compare with the id array in `hyleon_table.fragments`:
+
+```sql
+USE analytics;
+SELECT count(*) AS fragment_count,
+       sum((f->>'num_rows')::BIGINT) AS total_rows,
+       sum((f->>'disk_bytes')::BIGINT) AS disk_bytes
+FROM (SELECT unnest(cast(fragments_json AS JSON[])) AS f
+      FROM pg_catalog.pg_class WHERE relname = 'events') AS q;
+SELECT dataset_version, fragments FROM pg_catalog.hyleon_table
+WHERE catalog_name = 'analytics' AND table_name = 'events';
+```
+
+```text
+SET
+ fragment_count | total_rows | disk_bytes
+----------------+------------+------------
+              2 |          3 |       1494
+(1 row)
+
+ dataset_version | fragments
+-----------------+-----------
+              16 | {8,9}
+(1 row)
+```
+
+- Both views read the same fragment snapshot: `hyleon_table.fragments` is an array of ids, while each element of `fragments_json` carries `fragment_id`, `num_rows` and `disk_bytes`. Which id maps to which row count (and the element order inside `fragments_json`) can swap between runs, so the query above aggregates totals instead of comparing ids one by one; column widths and exact byte counts vary with instance and data.
+- Fragment ids are unique and increasing within a table, so new fragments from `UPDATE` and `DELETE` get larger numbers; ids being non-consecutive (8 and 9 here) is normal — a commit may consume several numbers.
+- `fragments_json` reflects the current version only; old-version fragments still occupy space until `VACUUM` reclaims them, but they never appear in this JSON.
+
+## Index coverage as fragments change
+
+Index coverage is a difference against the fragment list: `covered_fragments` are the fragments the index segments cover, and `uncovered_fragments` is the table's fragment snapshot minus those. `UPDATE` and `DELETE` advance the version and create new fragments; an existing index only covers the old fragments, so new fragments land on the uncovered side. Comparing counts is steadier than comparing ids one by one:
+
+```sql
+USE analytics;
+SELECT index_name, index_type, columns, rows_indexed,
+       list_count(covered_fragments) AS covered_count,
+       list_count(uncovered_fragments) AS uncovered_count
+FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics' ORDER BY index_name;
+```
+
+```text
+SET
+ index_name | index_type | columns | rows_indexed | covered_count | uncovered_count
+------------+------------+---------+--------------+---------------+-----------------
+ events_idx | BTREE      | id      |            1 |             1 |               1
+(1 row)
+```
+
+- `rows_indexed` counts active rows in covered fragments only (1 row here), not the total row count of the table; rows in uncovered fragments are scanned as whole fragments.
+- Which fragment lands in `covered_fragments` and which in `uncovered_fragments` follows from how fragment ids map to index segments and can swap between runs; check whether `uncovered_count` is above zero and that the two counts sum to the fragment total, never assert on fixed ids.
+- As soon as there are uncovered fragments, queries still return correct results; the uncovered part just does not use the index. To restore full coverage, rebuild or merge with the index maintenance mode, as described under the merge and append scenarios in [CREATE INDEX](/en/sql-language/ddl/create-index/).
+- The index record also has a `dataset_version` column carrying the same version number as `pg_relations.dataset_version`; comparing the two tells you whether the index snapshot keeps up with the table's latest commit.
+
+## Version changes inside a transaction
+
+Writes inside a transaction are staged per table and land on the dataset and metadata store records as a whole at commit; on rollback they are withdrawn as a whole. Inside a transaction `dataset_version` first shows a pending version, and after rollback it returns to the pre-transaction value without consuming a version number:
+
+```sql
+USE analytics;
+BEGIN;
+UPDATE public.events SET score = 0.8 WHERE id = 1;
+SELECT dataset_version AS in_tx FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+ROLLBACK;
+SELECT dataset_version AS after_rollback FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT id, score FROM public.events ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+           in_tx
+----------------------------
+ lance-version:000000000019
+(1 row)
+
+ROLLBACK
+       after_rollback
+----------------------------
+ lance-version:000000000016
+(1 row)
+
+ id | score
+----+-------
+  1 |   0.9
+  2 |   0.5
+  3 |   0.6
+(3 rows)
+```
+
+- After the in-transaction update you read `lance-version:000000000019`, the pending version; `ROLLBACK` returns to the pre-transaction `lance-version:000000000016`, and the row returns to `score = 0.9`.
+- The rollback did not consume `000000000012`: the next commit takes the same number. The commit below reproduces that:
+
+```sql
+USE analytics;
+BEGIN;
+UPDATE public.events SET score = 0.8 WHERE id = 1;
+SELECT dataset_version AS in_tx2 FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+COMMIT;
+SELECT dataset_version AS after_commit FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT id, score FROM public.events ORDER BY id;
+```
+
+```text
+SET
+BEGIN
+ Count
+-------
+     1
+(1 row)
+
+UPDATE 1
+           in_tx2
+----------------------------
+ lance-version:000000000019
+(1 row)
+
+COMMIT
+        after_commit
+----------------------------
+ lance-version:000000000019
+(1 row)
+
+ id | score
+----+-------
+  1 |   0.8
+  2 |   0.5
+  3 |   0.6
+(3 rows)
+```
+
+- The pending version inside the transaction and the version after commit are both `lance-version:000000000019`: the rollback released the number, so the next commit takes the same number rather than jumping to 20.
+- Version numbers follow commit order, not row count or statement count; the same statements on another instance produce different numbers, so compare before-and-after within one run.
+
+## How maintenance statements change the records
+
+Maintenance statements advance versions differently from writes: `OPTIMIZE` compacts fragments and advances the version, `VACUUM` reclaims old-version files without advancing the version, and `ANALYZE TABLE` only writes a summary without changing the data version:
+
+```sql
+USE analytics;
+OPTIMIZE TABLE public.events;
+SELECT dataset_version AS v_optimize FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT index_name, rows_indexed, covered_fragments, uncovered_fragments
+FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics';
+```
+
+```text
+SET
+ Operation |                         Target                          |                                              MetricsJSON
+-----------+---------------------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/events.lance | {"fragment_compaction":{"fragments_removed":2,"fragments_added":1,"files_removed":2,"files_added":1}}
+(1 row)
+
+         v_optimize
+----------------------------
+ lance-version:000000000022
+(1 row)
+
+                   fragments_json
+----------------------------------------------------
+ [{"fragment_id":12,"num_rows":3,"disk_bytes":928}]
+(1 row)
+
+ index_name | rows_indexed | covered_fragments | uncovered_fragments
+------------+--------------+-------------------+---------------------
+ events_idx |            3 | {12}              | {}
+(1 row)
+```
+
+- `OPTIMIZE` pushes the version to 22 and compacts the scattered fragments into one new fragment (12); `fragments_removed` and `fragments_added` in `MetricsJSON` show old fragments replaced and new fragments written back.
+- After compaction, index coverage becomes `{12}` with nothing uncovered: maintenance not only merges fragments but also refreshes index coverage records so the index catches up with the new fragments.
+- `Target` is the server-resolved dataset path; `disk_bytes` and `MetricsJSON` vary with data and runs — compare magnitude and structure only.
+
+Now `VACUUM`: it reclaims old versions and unreferenced files but does not advance the data version, because it does not change the current version's contents:
+
+```sql
+USE analytics;
+VACUUM TABLE public.events;
+SELECT dataset_version AS v_vacuum FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+ Operation |                         Target                          |                                                               MetricsJSON
+-----------+---------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/events.lance | {"bytes_removed":36453,"old_versions":21,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":37274,"mem_wal_wal_entries_removed":2}
+(1 row)
+
+          v_vacuum
+----------------------------
+ lance-version:000000000022
+(1 row)
+```
+
+- After `VACUUM` the version is still 22: what is reclaimed is old versions and historical content in the buffered write (`old_versions`, `mem_wal_*`); the current version itself is unchanged.
+- Reclaimed amounts and bytes depend on how many writes and maintenance runs happened; do not treat them as constants — check that `bytes_removed` is above zero and the version number is unchanged.
+- Version progression and space reclamation are separate: `OPTIMIZE` advances the version and rearranges fragments, `VACUUM` reclaims old-version files, and `ANALYZE TABLE` only writes a statistics summary.
+
+Finally `ANALYZE TABLE`:
+
+```sql
+USE analytics;
+ANALYZE TABLE public.events;
+SELECT dataset_version AS v_analyze FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+  catalog  | schema | table  | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+--------+-----------+----------------+------------+----------------------------
+ analytics | public | events |         3 |              1 |      79162 | lance-version:000000000022
+(1 row)
+
+         v_analyze
+----------------------------
+ lance-version:000000000022
+(1 row)
+```
+
+- `ANALYZE TABLE` returns a seven-column summary whose `snapshot_id` is the current data version; it writes a statistics summary and does not advance the version — `dataset_version` is 22 before and after.
+- `row_count`, `fragment_count` and `disk_bytes` are measures of the current version; `disk_bytes` varies with the instance and data.
+
+## How the fragment cache counters change
+
+When reading `fragments_json`, the server compares the cached record's version with the dataset's current version: equal means a cache hit, different means it reads the manifest, rebuilds and writes the cache back. `pg_catalog.hyleon_fragment_cache_metrics()` exposes these counters. Reading the same table twice in a row hits on both reads when the version matches:
+
+```sql
+USE analytics;
+SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
+WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch') ORDER BY metric;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
+WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch') ORDER BY metric;
+SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events';
+```
+
+```text
+SET
+           metric           | value
+----------------------------+-------
+ fragments_cache_hit        |     0
+ fragments_cache_refresh    |     2
+ fragments_version_mismatch |     2
+(3 rows)
+
+                   fragments_json
+----------------------------------------------------
+ [{"fragment_id":12,"num_rows":3,"disk_bytes":928}]
+(1 row)
+
+           metric           | value
+----------------------------+-------
+ fragments_cache_hit        |     1
+ fragments_cache_refresh    |     2
+ fragments_version_mismatch |     2
+(3 rows)
+
+                   fragments_json
+----------------------------------------------------
+ [{"fragment_id":12,"num_rows":3,"disk_bytes":928}]
+(1 row)
+```
+
+- Between the two reads only `fragments_cache_hit` goes from 0 to 1 while `fragments_cache_refresh` and `fragments_version_mismatch` stay put: with a matching version the read hits the cache without rebuilding.
+- The refresh and mismatch counters both increase on the first read after a write or maintenance statement advances the version; the preceding values here come from the writes and maintenance in earlier sections, not from a fresh instance. Compare deltas before and after on one instance, not absolute values across instances.
+- When the fragment list does not change (`INSERT` and `ANALYZE TABLE` do not advance the version), the cached version still matches the current version and reading `fragments_json` hits the cache directly.
+
+## Error branches
+
+Errors on the write path change no version and produce no `Count` result set; only the failing statement is rejected and the connection outside a transaction stays usable:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42804
+INSERT INTO public.events VALUES (6, 'buy');
+SELECT 1;
+```
+
+```text
+SET
+ERROR:  42804
+ 1
+---
+ 1
+(1 row)
+```
+
+- A value-list length that does not match the column list raises `42804` (datatype mismatch) and the error line follows `SET` directly; the next `SELECT 1` runs and returns as usual, so the error did not leave the session in a failed state (under autocommit every statement is its own transaction).
+
+Maintenance statements are rejected inside an explicit transaction and the version stays unchanged:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+BEGIN;
+-- ERROR: 0A000
+VACUUM TABLE public.events;
+ROLLBACK;
+SELECT dataset_version FROM pg_catalog.pg_relations WHERE catalog_name = 'analytics' AND object_name = 'events';
+```
+
+```text
+SET
+BEGIN
+ERROR:  0A000
+ROLLBACK
+      dataset_version
+----------------------------
+ lance-version:000000000022
+(1 row)
+```
+
+- `VACUUM` inside an explicit transaction (like `OPTIMIZE` and `ANALYZE TABLE`) returns `0A000`; after the rejection you still have to `ROLLBACK` to close the transaction before later queries proceed.
+- After `ROLLBACK` the version is still 22: the rejected maintenance statement neither advanced the version nor wrote new fragments.
+
+Two of the most common object errors together — creating a duplicate table and dropping a missing one:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P07
+CREATE TABLE public.events (id BIGINT);
+-- ERROR: 42P01
+DROP TABLE public.nosuch;
+```
+
+```text
+SET
+ERROR:  42P07
+ERROR:  42P01
+```
+
+- An existing name raises `42P07`, and a missing target raises `42P01`; neither produces a command tag or changes the version.
+- Error examples document only `-- ERROR: <SQLSTATE>` plus the triggering statement; see [Writing conventions](/en/preface/conventions/) and the [error codes](/en/appendixes/errors/) for the full convention.
+
+| Statement and state | SQLSTATE | Trigger | Handling |
+| --- | --- | --- | --- |
+| `INSERT` whose value count differs from the column count | `42804` | Values do not match the column definition | Supply matching values or write the full column list |
+| `VACUUM`, `OPTIMIZE` or `ANALYZE TABLE` inside an explicit transaction | `0A000` | Maintenance statements only run under autocommit | `ROLLBACK` first, then run maintenance under autocommit |
+| `CREATE TABLE` on an existing table | `42P07` | Same-name object exists | Use `CREATE OR REPLACE TABLE`, or `DROP` it first |
+| `DROP TABLE` on a missing table | `42P01` | Table name does not resolve | Check `SHOW TABLES`, or write `IF EXISTS` |
+
+- The table lists only errors raised by write statements themselves; transaction closing statements such as `ROLLBACK` and the read-only catalog `25006` are in [Transactions and rollback](/en/tutorial/transactions/) and [Read-only operations](/en/sql-language/guides/read-only-operations/).
+
+## Verification checklist
+
+Observing a write statement in the following order takes you from the command tag all the way to the metadata store records:
+
+| Step | Observation | Query or statement |
+| --- | --- | --- |
+| 1. Statement result | Command tag, `Count` result set or error line | Run `INSERT`/`UPDATE`/`DELETE` and look at the return |
+| 2. Did the version advance | Compare `pg_relations.dataset_version` before and after | `SELECT dataset_version FROM pg_catalog.pg_relations WHERE ...` |
+| 3. Metadata record | `hyleon_table.dataset_version` and `fragments` | `SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE ...` |
+| 4. Fragment snapshot | Fragment ids and row counts in `fragments_json` | `SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'events'` |
+| 5. Index coverage | `covered_fragments` and `uncovered_fragments` | `SELECT ... FROM pg_catalog.hyleon_index WHERE catalog_name = 'analytics'` |
+| 6. Cache counters | Deltas of hit, refresh and version mismatch | `SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics() WHERE ...` |
+| 7. Maintenance result | Summary and version of `OPTIMIZE`/`VACUUM`/`ANALYZE TABLE` | Re-read `dataset_version` after the statement |
+| 8. Transaction boundary | Version and rows after commit or rollback | `BEGIN` → write → read → `ROLLBACK`/`COMMIT` |
+
+- Compare direction only for environment-dependent values (`disk_bytes`, `size_bytes`, counts in `MetricsJSON`, `fragments_cache_refresh_seconds`); compare version numbers, fragment ids and row counts from before-and-after on the same instance.
+- Writes on a read-only catalog return `25006` and change neither the metadata store records nor the fragment cache; see the [read-only modes, sessions and boundaries guide](/en/sql-language/guides/read-only-operations/).
+- The rule of thumb for version direction: `INSERT` does not advance, `UPDATE`/`DELETE` advance, `OPTIMIZE` and DDL advance, `VACUUM` and `ANALYZE TABLE` do not.
+
+## Limits
+
+- Version numbers, fragment ids and byte counts are functions of commit order and the runtime environment; this page fixes relations and directions, not values — absolute values are meaningless across instances.
+- `fragments_json` and `hyleon_table.fragments` reflect the current version only; old-version fragments disappear from storage only after `VACUUM`, and never appear in these two views.
+- Index coverage reflects the difference against the fragment list, not whether the index is "usable"; queries remain correct with uncovered fragments, only the uncovered part is scanned.
+- The version number inside a transaction is the pending version; rollback consumes no number and the next commit takes the same one. For version attribution across concurrent transactions see [Transactions and write semantics](/en/sql-language/guides/transactions/).
+- This page covers observation of a single-table write path; see the corresponding pages for cross-table transactions, read-only restrictions and concurrency conflicts.
+
+## Related
+
+- [Buffered writes (MemWAL), measured](/en/sql-language/guides/buffered-writes-and-memwal/)
+- [Writes and fragment cache](/en/internals/writes-and-fragments/)
+- [Metadata store and catalogs](/en/internals/metadata/)
+- [Data storage](/en/internals/data-plane/)
+- [system catalog](/en/internals/system-catalogs/)
+- [Transactions and write semantics](/en/sql-language/guides/transactions/)
+- [Indexes guide](/en/sql-language/guides/indexes/)
+- [Data maintenance guide](/en/sql-language/guides/data-maintenance/)
+- [Read-only modes, sessions and boundaries](/en/sql-language/guides/read-only-operations/)
+- [INSERT](/en/sql-language/dml/insert/), [UPDATE](/en/sql-language/dml/update/), [DELETE](/en/sql-language/dml/delete/)
+- [OPTIMIZE](/en/sql-language/other-statements/optimize/), [VACUUM](/en/sql-language/other-statements/vacuum/), [ANALYZE TABLE](/en/sql-language/other-statements/analyze-table/)

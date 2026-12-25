@@ -1,0 +1,686 @@
+---
+title: VARIANT 半结构化类型实测
+description: VARIANT 类型的取值、类型标签与存储实测：variant_typeof 与 variant_type 的标签、VARIANT 列在 DESCRIBE 与 system catalog 里的显示、variant_extract / variant_extract_string / variant_exists / variant_keys / variant_array_length 的取值、variant_normalize、variant_contains、比较排序与分组、与 VARCHAR / JSON / 标量的转换、variant_group_object / variant_group_array / variant_comparator 聚合，以及 Parquet 往返与错误分支（SQLSTATE 22P02 / 42883 / 58030）。
+sidebar:
+  order: 69
+---
+
+## 本页范围
+
+`VARIANT` 是 Hyleon 的半结构化值类型：一列里可以放数字、文本、布尔、数组与对象，读取时用 `variant_*` 函数按路径或类型取值，不需要预先固定结构。JSON 列的类型与转换见 [JSON、列表、结构与映射完整指南](/sql-language/guides/json-lists-and-structs/) 与[复合类型与日期时间完整指南](/sql-language/guides/compound-types-and-datetime/)；`VARIANT` 的逐函数签名与示例见[JSON 函数](/sql-language/functions-and-operators/json/)；类型总表见[数据类型](/sql-language/data-types/)。
+
+本页按“值从哪来 → 怎么存 → 怎么读 → 怎么比 → 怎么转 → 怎么聚合 → 怎么写出”的顺序实测 `VARIANT`：`variant_typeof` 与 `variant_type` 给出的类型标签、`VARIANT` 列在 `DESCRIBE` 与 system catalog 里的显示、`variant_extract` / `variant_extract_string` / `variant_exists` / `variant_keys` / `variant_array_length` 的取值、`variant_normalize`、`variant_contains` 与比较和排序、`VARIANT` 与 `VARCHAR`、`JSON` 及标量之间的转换、`variant_group_object` / `variant_group_array` / `variant_comparator` 聚合与排序键，以及与 Parquet 的往返和错误分支。
+
+示例在 `analytics` 库的 `public` schema 下执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 `ERROR:  <SQLSTATE>`。每段示例以 `USE analytics;` 开头，按顺序可重跑。`variant_comparator` 返回的十六进制串与 Parquet 变体编码里的字节是编码细节，正文只说明字段含义。
+
+## 1. 准备示例表
+
+先建 `analytics` 库，在 `public` 下建一张两列的表 `variants`：`id` 是 BIGINT，`doc` 是 `VARIANT`。五行分别覆盖对象（两种键集合）、数组、JSON `null` 与 SQL `NULL`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.variants;
+PURGE TABLE IF EXISTS public.variants;
+CREATE TABLE public.variants (id BIGINT, doc VARIANT);
+INSERT INTO public.variants VALUES
+  (1, '{"kind":"click","n":3}'::JSON::VARIANT),
+  (2, '{"kind":"view","n":1,"tags":["a","b"]}'::JSON::VARIANT),
+  (3, '[10,20]'::JSON::VARIANT),
+  (4, 'null'::JSON::VARIANT),
+  (5, NULL);
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- `CREATE DATABASE` 与 `PURGE TABLE` 返回单行 `ok` 结果集；`CREATE TABLE`、`DROP TABLE` 返回命令标签；`INSERT ... VALUES` 返回 `Count` 结果集后再跟 `INSERT 0 5`。这些都是服务端真实返回。
+- `doc` 列里的对象由 JSON 文本转换而来：`'{"kind":"click","n":3}'::JSON::VARIANT` 是对象类型，`'null'::JSON::VARIANT` 是变体空值（`VARIANT_NULL`），而 SQL `NULL` 是列的可空值，两者显示上都为空。
+
+## 2. 类型标签：variant_typeof 与 variant_type
+
+`variant_typeof` 给出值的完整类型标签：标量用类型名（`UINT64`、`BOOL_TRUE`、`VARCHAR`、`INT32`），复合值带上子类型（`ARRAY(2)`、`OBJECT(a)`）。先看 JSON 里三种标量转换后的标签：
+
+```sql
+USE analytics;
+SELECT variant_typeof('1'::JSON::VARIANT) AS t_num, variant_typeof('true'::JSON::VARIANT) AS t_bool, variant_typeof('"x"'::JSON::VARIANT) AS t_str;
+```
+
+```text
+SET
+ t_num  |  t_bool   |  t_str
+--------+-----------+---------
+ UINT64 | BOOL_TRUE | VARCHAR
+(1 row)
+```
+
+`null` 与 SQL `NULL` 都得到 `VARIANT_NULL`，但含义不同：前者是值里的 JSON null，后者是列上缺值：
+
+```sql
+USE analytics;
+SELECT variant_typeof('null'::JSON::VARIANT) AS t_null, variant_typeof(NULL::VARIANT) AS t_null_col;
+```
+
+```text
+SET
+    t_null    |  t_null_col
+--------------+--------------
+ VARIANT_NULL | VARIANT_NULL
+(1 row)
+```
+
+数组标签带元素个数、对象标签带键名序列：
+
+```sql
+USE analytics;
+SELECT variant_typeof('[1,2]'::JSON::VARIANT) AS t_arr, variant_typeof('{"a":1}'::JSON::VARIANT) AS t_obj;
+```
+
+```text
+SET
+  t_arr   |   t_obj
+----------+-----------
+ ARRAY(2) | OBJECT(a)
+(1 row)
+```
+
+同一个值怎么转换决定它的标签：文本字面量直接转 `VARIANT` 仍是 `VARCHAR`，整数转成 `INT32`，整数列表转成 `ARRAY(2)`：
+
+```sql
+USE analytics;
+SELECT variant_typeof('1'::VARIANT) AS t_text, variant_typeof(1::VARIANT) AS t_int, variant_typeof([1,2]::INT[]::VARIANT) AS t_list;
+```
+
+```text
+SET
+ t_text  | t_int |  t_list
+---------+-------+----------
+ VARCHAR | INT32 | ARRAY(2)
+(1 row)
+```
+
+`variant_type` 只给大类（`OBJECT`、`ARRAY`），`NULL` 返回空串；要看键名、元素个数这类细节用 `variant_typeof`：
+
+```sql
+USE analytics;
+SELECT variant_type('{"kind":"click","n":3}'::JSON::VARIANT) AS obj, variant_type('[1,2]'::JSON::VARIANT) AS arr, variant_type(NULL::VARIANT) AS empty;
+```
+
+```text
+SET
+  obj   |  arr  | empty
+--------+-------+-------
+ OBJECT | ARRAY |
+(1 row)
+```
+
+表里的五行按顺序读出类型标签：对象行给出键名，数组行给出元素个数，`VARIANT_NULL` 与 SQL `NULL` 都是 `VARIANT_NULL`：
+
+```sql
+USE analytics;
+SELECT id, doc, variant_typeof(doc) AS t FROM public.variants ORDER BY id;
+```
+
+```text
+SET
+ id |                  doc                   |           t
+----+----------------------------------------+-----------------------
+  1 | {'kind': click, 'n': 3}                | OBJECT(kind, n)
+  2 | {'kind': view, 'n': 1, 'tags': [a, b]} | OBJECT(kind, n, tags)
+  3 | [10, 20]                               | ARRAY(2)
+  4 |                                        | VARIANT_NULL
+  5 |                                        | VARIANT_NULL
+(5 rows)
+```
+
+- `VARIANT_NULL` 与 SQL `NULL` 在 `variant_typeof` 上不可区分；要区分“键不存在”与“键存在但值为 null”，用 `variant_exists` 加 `variant_extract` 判断。
+- 对象标签里的键名顺序与写入时的键顺序一致；键集合不同的对象标签不同（第 1 行与第 2 行）。
+
+## 3. 存储与目录显示
+
+`DESCRIBE` 把列类型显示为 `VARIANT`：
+
+```sql
+USE analytics;
+DESCRIBE public.variants;
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ doc         | VARIANT     | YES  |     |         |
+(2 rows)
+```
+
+`information_schema.columns` 与 `pg_attribute` 把 `VARIANT` 列显示为 `character varying`（`pg_attribute.atttypid` 为 `varchar` 的 oid），与 `DESCRIBE` 的 `VARIANT` 不同：
+
+```sql
+USE analytics;
+SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 'variants' ORDER BY ordinal_position;
+```
+
+```text
+SET
+ column_name |     data_type     | udt_name
+-------------+-------------------+----------
+ id          | bigint            |
+ doc         | character varying |
+(2 rows)
+```
+
+```sql
+USE analytics;
+SELECT attname, format_type(atttypid, atttypmod) AS typ FROM pg_attribute WHERE attrelid = 'variants'::regclass AND attnum > 0 ORDER BY attnum;
+```
+
+```text
+SET
+ attname |   typ
+---------+---------
+ id      | int8
+ doc     | varchar
+(2 rows)
+```
+
+- 查列类型以 `DESCRIBE` 为准；用 system catalog 过滤 `VARIANT` 列时按 `character varying` 匹配，不要按 `variant` 过滤。
+- 与 `INTERVAL`、`JSON` 等列一样，`VARIANT` 是 Hyleon 在目录里映射成标准类型的一类列。
+
+## 4. 取值：variant_extract 系列
+
+`variant_extract` 按对象键或数组下标取值，返回仍是 `VARIANT`；`variant_extract_string` 把取到的值转成文本：
+
+```sql
+USE analytics;
+SELECT variant_extract('{"a":1,"b":[10,20]}'::JSON::VARIANT, 'a') AS a, variant_extract_string('{"a":"x"}'::JSON::VARIANT, 'a') AS s;
+```
+
+```text
+SET
+ a | s
+---+---
+ 1 | x
+(1 row)
+```
+
+数组下标从 1 开始；下标越界与缺键都返回空值，不是报错：
+
+```sql
+USE analytics;
+SELECT variant_extract('[10,20]'::JSON::VARIANT, 1) AS first, variant_extract('[10,20]'::JSON::VARIANT, 2) AS second;
+```
+
+```text
+SET
+ first | second
+-------+--------
+ 10    | 20
+(1 row)
+```
+
+`variant_exists` 判断键是否存在，`variant_extract` 取不存在的键返回空值：
+
+```sql
+USE analytics;
+SELECT variant_extract('{"a":1}'::JSON::VARIANT, 'missing') AS missing, variant_exists('{"a":1}'::JSON::VARIANT, 'a') AS has_a, variant_exists('{"a":1}'::JSON::VARIANT, 'b') AS has_b;
+```
+
+```text
+SET
+ missing | has_a | has_b
+---------+-------+-------
+         | t     | f
+(1 row)
+```
+
+`variant_keys` 列出对象的键，`variant_array_length` 返回数组长度；对非数组返回 0：
+
+```sql
+USE analytics;
+SELECT variant_keys('{"a":1,"b":2}'::JSON::VARIANT) AS keys;
+```
+
+```text
+SET
+ keys
+-------
+ {a,b}
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT variant_array_length('[1,2,3]'::JSON::VARIANT) AS arr_len, variant_array_length('{"a":1}'::JSON::VARIANT) AS obj_len;
+```
+
+```text
+SET
+ arr_len | obj_len
+---------+---------
+       3 |       0
+(1 row)
+```
+
+对表里的行按 `kind` 取值：只有对象行有值，数组行与空值行都是空：
+
+```sql
+USE analytics;
+SELECT id, variant_extract_string(doc, 'kind') AS kind FROM public.variants ORDER BY id;
+```
+
+```text
+SET
+ id | kind
+----+-------
+  1 | click
+  2 | view
+  3 |
+  4 |
+  5 |
+(5 rows)
+```
+
+- `variant_extract` 的结果类型仍是 `VARIANT`，要当整数或文本用再加 `::BIGINT`、`::VARCHAR` 转换（见第 6 节）。
+- 对非对象值调用 `variant_keys` 返回空数组、对非数组调用 `variant_array_length` 返回 0：函数对类型不匹配采取“无结果”，不报错。
+- 键不存在、值为 JSON null、值为 SQL `NULL` 三种情况在 `variant_extract` 里都显示为空：需要区分时先 `variant_exists`。
+
+## 5. 归一化、比较与分组
+
+`variant_normalize` 把对象按归一化顺序排列（键按字典序），返回的新值类型标签里的键也随之排序：
+
+```sql
+USE analytics;
+SELECT variant_normalize('{"b":2,"a":1}'::JSON::VARIANT) AS normalized, variant_typeof(variant_normalize('{"b":2,"a":1}'::JSON::VARIANT)) AS t;
+```
+
+```text
+SET
+    normalized    |      t
+------------------+--------------
+ {'a': 1, 'b': 2} | OBJECT(a, b)
+(1 row)
+```
+
+`variant_contains` 判断右侧是否“包含于”左侧：对象要键值都对上，值的类型不同算不匹配：
+
+```sql
+USE analytics;
+SELECT variant_contains('{"a":1,"b":2}'::JSON::VARIANT, '{"a":1}'::JSON::VARIANT) AS subset, variant_contains('{"a":1}'::JSON::VARIANT, '{"a":1,"b":2}'::JSON::VARIANT) AS superset, variant_contains('{"a":1}'::JSON::VARIANT, '{"a":"1"}'::JSON::VARIANT) AS mismatch;
+```
+
+```text
+SET
+ subset | superset | mismatch
+--------+----------+----------
+ t      | f        | f
+(1 row)
+```
+
+相等比较按值判断，同值直接命中；`ORDER BY` 与 `GROUP BY` 对 `VARIANT` 可用，空值排最前、数组在对象之前：
+
+```sql
+USE analytics;
+SELECT id FROM public.variants WHERE doc = '{"kind":"click","n":3}'::JSON::VARIANT ORDER BY id;
+```
+
+```text
+SET
+ id
+----
+  1
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT id, doc FROM public.variants ORDER BY doc, id;
+```
+
+```text
+SET
+ id |                  doc
+----+----------------------------------------
+  4 |
+  5 |
+  3 | [10, 20]
+  1 | {'kind': click, 'n': 3}
+  2 | {'kind': view, 'n': 1, 'tags': [a, b]}
+(5 rows)
+```
+
+```sql
+USE analytics;
+SELECT doc, count(*) AS n FROM public.variants GROUP BY doc ORDER BY doc;
+```
+
+```text
+SET
+                  doc                   | n
+----------------------------------------+---
+                                        | 2
+ [10, 20]                               | 1
+ {'kind': click, 'n': 3}                | 1
+ {'kind': view, 'n': 1, 'tags': [a, b]} | 1
+(4 rows)
+```
+
+- `variant_normalize` 只重排对象键，不改变值本身；比较与分组不需要先归一化，`doc = '...'::VARIANT` 就能命中相等行。
+- 不同键序但不是同一对象的两行标签不同（`OBJECT(kind, n)` 与 `OBJECT(kind, n, tags)`），在 `GROUP BY doc` 里按值分组，不会被当成同一组。
+- `variant_contains` 对值的类型敏感：`1` 与 `"1"` 不算匹配。
+
+## 6. 转成文本、JSON 与标量
+
+`VARIANT` 可以转 `VARCHAR` 与 `JSON`：文本按对象字面量形式输出，JSON 输出紧凑的 JSON 文本：
+
+```sql
+USE analytics;
+SELECT id, doc::VARCHAR AS text, doc::JSON AS json FROM public.variants WHERE id IN (1, 3) ORDER BY id;
+```
+
+```text
+SET
+ id |          text           |          json
+----+-------------------------+------------------------
+  1 | {'kind': click, 'n': 3} | {"kind":"click","n":3}
+  3 | [10, 20]                | [10,20]
+(2 rows)
+```
+
+取出的 `VARIANT` 子值转标量类型，条件是标量可转换：
+
+```sql
+USE analytics;
+SELECT variant_extract(doc, 'n')::BIGINT AS n FROM public.variants WHERE id = 1;
+```
+
+```text
+SET
+ n
+---
+ 3
+(1 row)
+```
+
+标量 `VARIANT` 也能直接转整数与布尔：
+
+```sql
+USE analytics;
+SELECT ('1'::VARIANT)::INTEGER AS int_cast, ('true'::JSON::VARIANT)::BOOLEAN AS bool_cast;
+```
+
+```text
+SET
+ int_cast | bool_cast
+----------+-----------
+        1 | t
+(1 row)
+```
+
+- 转 `VARCHAR`/`JSON` 对复杂值与标量都可用；转标量类型只对可转换的标量值有效。
+- 对象或数组转标量返回 `22P02`（见第 9 节）。
+
+## 7. 聚合与排序键
+
+`variant_group_object` 把多行键值对合成一个对象，`variant_group_array` 把多行值合成一个数组：
+
+```sql
+USE analytics;
+SELECT variant_group_object(k, v) AS obj FROM (VALUES ('a', '1'::JSON::VARIANT), ('b', '2'::JSON::VARIANT)) t(k, v);
+```
+
+```text
+SET
+       obj
+------------------
+ {'a': 1, 'b': 2}
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT variant_group_array(doc) AS docs FROM public.variants WHERE id <= 2;
+```
+
+```text
+SET
+                               docs
+-------------------------------------------------------------------
+ [{'kind': click, 'n': 3}, {'kind': view, 'n': 1, 'tags': [a, b]}]
+(1 row)
+```
+
+`variant_comparator` 返回 `VARIANT` 值的二进制排序键，用于按编码比较大小；十六进制内容随值编码变化，不是稳定契约：
+
+```sql
+USE analytics;
+SELECT variant_comparator('{"a":1}'::JSON::VARIANT) AS cmp;
+```
+
+```text
+SET
+                cmp
+------------------------------------
+ \x0f620002028000000000000000020000
+(1 row)
+```
+
+- `variant_group_object` 需要两列：键与 `VARIANT` 值；`variant_group_array` 把所有输入行合成一个数组，NULL 行在数组里显示为 `NULL` 元素。
+- 需要按归一化后的编码比较两个对象时用 `variant_comparator` 的结果；比较两值是否相等直接写 `=`（第 5 节）。
+
+## 8. 与 Parquet 的往返
+
+`VARIANT` 列可以按 Parquet 写出再读回，读回后类型仍是 `VARIANT`，每个值的类型标签不变：
+
+```sql
+USE analytics;
+COPY (SELECT id, doc FROM public.variants ORDER BY id) TO '/tmp/hyleon-example/variant/variants.parquet' (FORMAT parquet);
+```
+
+```text
+SET
+ Count
+-------
+     5
+(1 row)
+```
+
+```sql
+USE analytics;
+SELECT id, variant_typeof(doc) AS t FROM read_parquet('/tmp/hyleon-example/variant/variants.parquet') ORDER BY id;
+```
+
+```text
+SET
+ id |           t
+----+-----------------------
+  1 | OBJECT(kind, n)
+  2 | OBJECT(kind, n, tags)
+  3 | ARRAY(2)
+  4 | VARIANT_NULL
+  5 | VARIANT_NULL
+(5 rows)
+```
+
+```sql
+USE analytics;
+DESCRIBE SELECT * FROM read_parquet('/tmp/hyleon-example/variant/variants.parquet');
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ id          | BIGINT      | YES  |     |         |
+ doc         | VARIANT     | YES  |     |         |
+(2 rows)
+```
+
+`variant_to_parquet_variant` 返回 Parquet 变体编码的结构（`metadata` 与 `value` 两段字节），`variant_bytes_to_variant` 把两段字节拼回 `VARIANT`：
+
+```sql
+USE analytics;
+SELECT variant_to_parquet_variant('{"a":1}'::JSON::VARIANT) AS pv;
+```
+
+```text
+SET
+                                                            pv
+--------------------------------------------------------------------------------------------------------------------------
+ {'metadata': '\\x01\\x01\\x00\\x01a', 'value': '\\x02\\x01\\x00\\x00\\x09\\x18\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}
+(1 row)
+```
+
+```sql
+USE analytics;
+WITH t AS (SELECT variant_to_parquet_variant('{"a":1}'::JSON::VARIANT)::STRUCT(metadata BLOB, value BLOB) AS pv)
+SELECT variant_typeof(variant_bytes_to_variant(pv.metadata || pv.value)) AS t, variant_bytes_to_variant(pv.metadata || pv.value) AS v FROM t;
+```
+
+```text
+SET
+     t     |    v
+-----------+----------
+ OBJECT(a) | {'a': 1}
+(1 row)
+```
+
+- Parquet 往返保留 `VARIANT` 类型与子类型标签：对象键集合、数组长度、空值都与写出前一致。
+- `variant_to_parquet_variant` 的返回类型是 `PARQUET_VARIANT` 结构，不是 `VARIANT`；要读回值先按 `STRUCT(metadata BLOB, value BLOB)` 字段取出两段字节，再调用 `variant_bytes_to_variant`。
+- 两段字节的十六进制内容随值编码变化，正文只说明字段含义，核对时看往返后的值与类型标签。
+
+## 9. 错误分支与 SQLSTATE
+
+对象或数组 `VARIANT` 转标量类型返回 `22P02`，不把对象“强转”成字符串再转：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT ('{"a":1}'::JSON::VARIANT)::INTEGER AS obj_int;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT doc::INTEGER AS int_cast FROM public.variants WHERE id = 3;
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+不存在的函数与参数类型错误都报 `42883`；`variant_compare` 不存在，用 `variant_comparator` 做编码比较；`variant_extract` 只接受 `VARCHAR` 键与 `UINTEGER` 下标：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT variant_compare('{"a":1}'::VARIANT, '{"a":2}'::VARIANT) AS cmp;
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42883
+SELECT variant_extract('{"a":1}'::JSON::VARIANT, 1.5) AS bad_arg;
+```
+
+```text
+SET
+ERROR:  42883
+```
+
+对 `VARIANT` 列建标量索引返回 `58030`（底层拒绝在嵌套字段上建索引），需要在 `VARIANT` 列上查时先取出标量再建索引，例如改写成计算列或按表达式查询：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+CREATE INDEX variants_idx ON public.variants (doc);
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+| 现象 | SQLSTATE | 原因 | 处理 |
+| --- | --- | --- | --- |
+| 对象或数组转标量 | `22P02` | 值不是可转换的标量 | 先 `variant_extract` 取子值再转换 |
+| 函数不存在或参数类型不匹配 | `42883` | 写了不存在的 `variant_compare`，或下标不是整数 | 用 `variant_comparator`；下标写整数 |
+| 对 `VARIANT` 列建索引 | `58030` | 底层拒绝在嵌套字段上建索引 | 先取值到标量列，再对标量列建索引 |
+
+- 转换错误在 `\set VERBOSITY sqlstate` 下只打印 `ERROR:  22P02`，消息里的值与类型名随版本变化，按 SQLSTATE 分支。
+- 错误不会让会话进入失败状态；脚本里报错后可以继续执行下一条。
+
+## 10. 限制
+
+| 限制 | 说明 | 处理 |
+| --- | --- | --- |
+| 目录里显示为 `character varying` | `information_schema.columns` 与 `pg_attribute` 不显示 `VARIANT` | 用 `DESCRIBE` 核对列类型 |
+| `VARIANT_NULL` 与 SQL `NULL` 同标签 | `variant_typeof` 不区分两者 | 先 `variant_exists`，再 `variant_extract` |
+| 非对象 / 非数组调用返回空 | `variant_keys` 返回空数组、`variant_array_length` 返回 0，不报错 | 先看 `variant_typeof` 再取 |
+| 不能建标量索引 | `CREATE INDEX ... (doc)` 返回 `58030` | 建标量列或表达式列再建索引 |
+| `variant_compare` 不存在 | 返回 `42883` | 用 `variant_comparator` 的编码 |
+| `variant_comparator` 输出是编码 | 十六进制串随值编码变化 | 只做排序与比较，不当稳定值 |
+
+## 11. 检查清单
+
+- 写入前确认值的类型标签：用 `variant_typeof` 核对对象、数组、标量与空值。
+- 读取用 `variant_extract`（键 `VARCHAR`、下标整型从 1 开始）与 `variant_extract_string`；区别“缺键”“JSON null”与“SQL NULL”。
+- 需要文本或 JSON 时转 `VARCHAR` / `JSON`；需要标量时取子值再转 `::<类型>`。
+- 比较与分组直接 `=`、`ORDER BY`、`GROUP BY`；需要可靠编码比较时用 `variant_comparator`。
+- 建表时用 `DESCRIBE` 核对列类型；用 system catalog 时按 `character varying` 过滤。
+- 不在 `VARIANT` 列上建标量索引；需要时先抽成标量列。
+
+## 12. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| `VARIANT` 列在 `information_schema` 里为什么显示 `character varying` | 目录把 `VARIANT` 映射成 `character varying`；`DESCRIBE` 显示 `VARIANT`，以 `DESCRIBE` 为准 |
+| `variant_typeof(doc)` 为什么是 `VARIANT_NULL` | 值为 `'null'::JSON::VARIANT` 或列是 SQL `NULL`；区分两者用 `IS NULL` 与 `variant_exists` |
+| 取不存在的键为什么不是报错 | `variant_extract` 缺键、下标越界都返回空值；先用 `variant_exists` 判断 |
+| 对象能直接转整数吗 | 不能，返回 `22P02`；先 `variant_extract` 取标量子值再转换 |
+| 怎么比较两个 `VARIANT` 对象的大小 | 用 `variant_comparator` 的编码；`=` 只判断是否相等 |
+| `VARIANT` 能建索引吗 | 不能，`CREATE INDEX` 返回 `58030`；先把要过滤的字段抽成标量列 |
+| Parquet 读回后还是 `VARIANT` 吗 | 是，类型与子类型标签都不变 |
+
+## 13. 相关
+
+- [JSON、列表、结构与映射完整指南](/sql-language/guides/json-lists-and-structs/)
+- [复合类型与日期时间完整指南](/sql-language/guides/compound-types-and-datetime/)
+- [数据类型](/sql-language/data-types/)
+- [JSON 函数](/sql-language/functions-and-operators/json/)
+- [查询结果导出格式：JSON 与 Parquet 指南](/sql-language/guides/query-result-export-formats/)
+- [对象查看完整指南](/sql-language/guides/object-inspection/)

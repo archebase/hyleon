@@ -1,0 +1,724 @@
+---
+title: 视图
+description: "快速开始：用实测示例创建、查询、替换、重命名与删除视图，核对列别名、嵌套视图、依赖、catalog 可见性与基表变更的影响。"
+sidebar:
+  order: 25
+---
+
+## 本章范围
+
+完成[数据过滤](/tutorial/filtering/)与[索引](/tutorial/indexes/)后，用本页练习视图：建基表、创建视图、查询与聚合、列别名、嵌套视图、替换定义、重命名、删除与依赖，最后核对 catalog 可见性与基表变更的影响。完整语句说明见 [CREATE VIEW](/sql-language/ddl/create-view/) 与 [ALTER VIEW](/sql-language/ddl/alter-view/)，查询优化见[查询调优](/sql-language/query-tuning/)，执行过程见 [SQL 执行过程](/sql-language/how-sql-executes/)。本页示例在 `analytics` 库的 `public` schema 下实际执行，输出由 `psql -X -P pager=off` 捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 SQLSTATE。
+
+## 1. 准备基表
+
+创建基表并写入五行数据，后面的视图都建立在这张表上：
+
+```sql
+CREATE OR REPLACE TABLE public.telemetry (id BIGINT, device_id VARCHAR, speed DOUBLE);
+INSERT INTO public.telemetry VALUES
+    (1, 'car-01', 12.5),
+    (2, 'car-02', 8.0),
+    (3, 'car-01', 20.0),
+    (4, 'car-02', 10.0),
+    (5, 'car-03', 15.0);
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+```
+
+- 基表 `public.telemetry` 有三列：`id` 是行号，`device_id` 是设备，`speed` 是速度值。
+- 五行里 `speed >= 15` 的有两行：3 号的 20 与 5 号的 15；后面用这个条件建视图。
+- 需要幂等重跑时改用 `CREATE TABLE IF NOT EXISTS`；重建同名表前先 `DROP` 并 `PURGE`，否则报 `42P07`。
+
+先用同条件直接查基表，作为视图结果的对照基线：
+
+```sql
+SELECT id, device_id, speed
+FROM public.telemetry
+WHERE speed >= 15
+ORDER BY id;
+```
+
+```text
+ id | device_id | speed
+----+-----------+-------
+  3 | car-01    |    20
+  5 | car-03    |    15
+(2 rows)
+```
+
+- 视图与这条直查应当返回相同的两行；后面建完视图后逐列对比。
+- 查询带 `ORDER BY id`，结果顺序确定，不依赖扫描顺序。
+
+## 2. 创建视图
+
+用 `CREATE OR REPLACE VIEW` 定义视图，把「速度不低于 15」这个过滤条件封进视图：
+
+```sql
+CREATE OR REPLACE VIEW public.fast_telemetry AS
+SELECT id, device_id, speed
+FROM public.telemetry
+WHERE speed >= 15;
+```
+
+```text
+CREATE VIEW
+```
+
+- 视图只保存查询定义，不复制基表数据；查询视图时展开定义并读取基表当前数据。
+- `CREATE OR REPLACE VIEW` 保留同名视图并替换定义；第一次创建和替换都用同一条语句。
+- 语句返回命令标签 `CREATE VIEW`，不返回结果集。
+
+## 3. 查询视图
+
+视图可以像表一样带过滤与排序；按 `id` 排序后得到与第 1 节直查相同的两行：
+
+```sql
+SELECT id, device_id, speed
+FROM public.fast_telemetry
+ORDER BY id;
+```
+
+```text
+ id | device_id | speed
+----+-----------+-------
+  3 | car-01    |    20
+  5 | car-03    |    15
+(2 rows)
+```
+
+- 视图结果随基表变化，读取的是基表当前数据，不是创建视图时的快照。
+- 外层过滤条件会与视图定义条件组合；需要确定顺序时显式写 `ORDER BY`。
+- 基表写入新行后重新查询视图即可看到新数据。
+
+## 4. 在视图上聚合
+
+视图可以参与聚合，与其他表一样使用聚合函数与 `GROUP BY`：
+
+```sql
+SELECT device_id, count(*) AS trips, round(avg(speed), 1) AS avg_speed
+FROM public.fast_telemetry
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+ device_id | trips | avg_speed
+-----------+-------+-----------
+ car-01    |     1 |        20
+ car-03    |     1 |        15
+(2 rows)
+```
+
+- 视图是逻辑查询，不单独存储数据；聚合基于基表当前满足条件的行。
+- 视图定义里已有过滤条件时，外层聚合不需要重复写同样条件。
+- 分组聚合后写 `ORDER BY` 保证分组输出顺序确定；聚合列名按实测记为 `trips` 与 `avg_speed`。
+
+## 5. 列别名
+
+在 `AS` 之前声明列名，视图对外暴露的列名与基表列名解耦：
+
+```sql
+CREATE VIEW public.car_telemetry (trip_id, car, speed_kmh) AS
+SELECT id, device_id, speed
+FROM public.telemetry
+WHERE device_id = 'car-01';
+SELECT trip_id, car, speed_kmh
+FROM public.car_telemetry
+ORDER BY trip_id;
+```
+
+```text
+CREATE VIEW
+ trip_id |  car   | speed_kmh
+---------+--------+-----------
+       1 | car-01 |      12.5
+       3 | car-01 |        20
+(2 rows)
+```
+
+- 列别名只影响视图对外暴露的列名，不改基表列名；下游按别名取值。
+- 省略列别名时，视图列名沿用查询里的列名或表达式名。
+- 别名与基表列名含义不一致时，在视图定义里写清对应关系。
+
+## 6. 嵌套视图
+
+视图可以基于另一个视图定义，查询时逐层展开：
+
+```sql
+CREATE VIEW public.slow_telemetry AS
+SELECT id, device_id, speed
+FROM public.fast_telemetry
+WHERE speed <= 18;
+SELECT count(*) AS rows FROM public.slow_telemetry;
+```
+
+```text
+CREATE VIEW
+ rows
+------
+    1
+(1 row)
+```
+
+- 嵌套视图在查询时把定义逐层展开，执行的是合并后的查询。
+- 内层视图的条件与外层条件组合后，只剩 5 号 `car-03` 的 15 那一行。
+- 层数过深时计划难读，保持定义简单并记录用途。
+
+## 7. 替换定义
+
+`CREATE OR REPLACE VIEW` 把过滤条件改成 `speed >= 18`，查询结果随之变化：
+
+```sql
+CREATE OR REPLACE VIEW public.fast_telemetry AS
+SELECT id, device_id, speed
+FROM public.telemetry
+WHERE speed >= 18;
+SELECT id, device_id, speed
+FROM public.fast_telemetry
+ORDER BY id;
+```
+
+```text
+CREATE VIEW
+ id | device_id | speed
+----+-----------+-------
+  3 | car-01    |    20
+(1 row)
+```
+
+- 替换定义后同名视图仍在，下游按列名读取不受影响；列减少或改名才需要通知下游。
+- 替换前确认下游按列名读取的字段仍存在且类型兼容。
+- 依赖被替换视图的嵌套视图下次查询时按新定义展开。
+
+## 8. 幂等创建
+
+同名视图已存在时，带 `IF NOT EXISTS` 的创建直接成功且不替换已有定义：
+
+```sql
+CREATE VIEW IF NOT EXISTS public.fast_telemetry AS
+SELECT 1 AS x;
+SELECT count(*) AS rows FROM public.fast_telemetry;
+```
+
+```text
+CREATE VIEW
+ rows
+------
+    1
+(1 row)
+```
+
+- `IF NOT EXISTS` 检查同名视图是否存在；已存在时既不报错也不替换定义，视图定义与结果保持不变。
+- 需要"存在则替换"时用 `CREATE OR REPLACE VIEW`；两者组合时按实际语义分别处理。
+- 上例中 `fast_telemetry` 仍保留第 7 节替换后的定义，行数统计为 1。
+
+## 9. 安全视图
+
+`SECURE` 视图把视图标记为安全视图，命令标签是两个词 `CREATE SECURE`；对聚合与查询行为无影响：
+
+```sql
+CREATE SECURE VIEW public.secure_fast AS
+SELECT id, device_id, speed
+FROM public.telemetry
+WHERE speed >= 15;
+SELECT count(*) AS rows FROM public.secure_fast;
+```
+
+```text
+CREATE SECURE
+ rows
+------
+    2
+(1 row)
+```
+
+- `CREATE SECURE VIEW` 返回的命令标签是 `CREATE SECURE`，不是 `CREATE VIEW`；核对脚本标签时按两词处理。
+- `SECURE` 只是标记，不改变查询结果与数据可见性；行数统计为 2，与第 3 节结果一致。
+- 不再需要时用 `DROP VIEW` 删除安全视图：
+
+```sql
+DROP VIEW public.secure_fast;
+```
+
+```text
+DROP VIEW
+```
+
+## 10. 重命名视图
+
+`ALTER VIEW ... RENAME TO` 只改视图名字，不改定义；改名后按新名字查询：
+
+```sql
+ALTER VIEW public.slow_telemetry RENAME TO slow_v;
+SELECT table_name
+FROM information_schema.views
+WHERE table_schema = 'public'
+ORDER BY table_name;
+```
+
+```text
+ALTER VIEW
+   table_name
+----------------
+ car_telemetry
+ fast_telemetry
+ slow_v
+(3 rows)
+```
+
+- 改名后旧名字立刻失效，用旧名字查询报 `42P01`。
+- 视图名在 catalog 内唯一；新名字已被占用时返回 `42P07`。
+- 用 `information_schema.views` 按 `table_name` 排序核对当前视图清单，确认只有新名字。
+
+改回原名，保持后面章节使用的视图名一致：
+
+```sql
+ALTER VIEW public.slow_v RENAME TO slow_telemetry;
+```
+
+```text
+ALTER VIEW
+```
+
+- `ALTER VIEW` 只重命名视图：不改定义，也不搬动数据。
+- 不支持用 `ALTER VIEW ... AS <查询>` 替换定义，那是语法错误，返回 `42601`；要换定义用 `CREATE OR REPLACE VIEW` 或先删后建。
+
+## 11. 删除视图与依赖
+
+不再使用时用 `DROP VIEW` 删除；`IF EXISTS` 让重复删除不报错：
+
+```sql
+DROP VIEW public.fast_telemetry;
+DROP VIEW IF EXISTS public.fast_telemetry;
+```
+
+```text
+DROP VIEW
+DROP VIEW
+```
+
+- 删除视图不会删除基表数据；只删除视图定义。
+- 不带 `IF EXISTS` 时删除不存在的视图报 `42P01`；带 `IF EXISTS` 时跳过。
+- 删除前确认没有报表或应用依赖该视图。
+
+被删除的 `fast_telemetry` 是嵌套视图 `slow_telemetry` 的依赖；依赖它的视图查询会失败：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM public.slow_telemetry;
+-- ERROR: 42P01
+```
+
+```text
+ERROR:  42P01
+```
+
+- `DROP VIEW` 不检查依赖，也不级联删除嵌套视图；被依赖视图删除后，查询依赖它的视图报 `42P01`。
+- 删除被依赖的视图前，先查清有哪些嵌套视图依赖它，并同步删除或改成新的定义。
+- 需要保留嵌套视图时先重建被依赖的视图，再查询嵌套视图。
+
+## 12. 查看视图定义
+
+`information_schema.views` 列出当前 schema 的视图与定义（此时已删除 `fast_telemetry`），核对定义是否与预期一致：
+
+```sql
+SELECT table_name, view_definition
+FROM information_schema.views
+WHERE table_schema = 'public'
+ORDER BY table_name;
+```
+
+```text
+   table_name   |                                                                view_definition
+----------------+-----------------------------------------------------------------------------------------------------------------------------------------------
+ car_telemetry  | CREATE VIEW public.car_telemetry (trip_id, car, speed_kmh) AS SELECT id, device_id, speed FROM public.telemetry WHERE (device_id = 'car-01');
+ slow_telemetry | CREATE VIEW public.slow_telemetry AS SELECT id, device_id, speed FROM public.fast_telemetry WHERE (speed <= 18);
+(2 rows)
+```
+
+- `view_definition` 是视图定义规范化后的文本，条件里补了括号。
+- 删除视图后这里不再列出它；`table_name` 按 `ORDER BY` 排序，结果顺序确定。
+- 每个视图名一行，替换定义后这里显示当前定义；核对视图数量时按 `table_name` 统计行数。
+
+用 `information_schema.tables` 区分基表与视图：
+
+```sql
+SELECT table_name, table_type
+FROM information_schema.tables
+WHERE table_schema = 'public'
+ORDER BY table_name;
+```
+
+```text
+   table_name   | table_type
+----------------+------------
+ car_telemetry  | VIEW
+ slow_telemetry | VIEW
+ telemetry      | BASE TABLE
+(3 rows)
+```
+
+- `table_type` 为 `VIEW` 的是视图，`BASE TABLE` 的是基表；据此统计视图数量。
+- 视图不出现在 `SHOW TABLES` 输出里，核对对象清单时以 `information_schema.tables` 为准。
+- 视图与基表共享同一命名空间，不能与同名基表并存。
+
+用 psql 的 `\d` 与 `information_schema.columns` 核对视图列名、类型与顺序：
+
+```sql
+\d public.car_telemetry
+SELECT column_name, data_type, ordinal_position
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'car_telemetry'
+ORDER BY ordinal_position;
+```
+
+```text
+             View "public.car_telemetry"
+  Column   |  Type   | Collation | Nullable | Default
+-----------+---------+-----------+----------+---------
+ trip_id   | int8    |           |          |
+ car       | varchar |           |          |
+ speed_kmh | float8  |           |          |
+
+ column_name |     data_type     | ordinal_position
+-------------+-------------------+------------------
+ trip_id     | bigint            |                1
+ car         | character varying |                2
+ speed_kmh   | double precision  |                3
+(3 rows)
+```
+
+- `\d` 显示视图列名、类型与可空性；列顺序与 `ordinal_position` 一致。
+- `data_type` 是标准 SQL 类型名（`bigint`、`character varying`），`\d` 的类型名是简写（`int8`、`varchar`）；两种写法对应同一类型。
+- 列别名在视图定义里声明后，system catalog 中显示的就是别名。
+
+## 13. 错误示例
+
+视图是只读对象，写入与重名创建都返回明确 SQLSTATE；先重建第 7 节替换后的 `fast_telemetry`：
+
+```sql
+CREATE OR REPLACE VIEW public.fast_telemetry AS
+SELECT id, device_id, speed
+FROM public.telemetry
+WHERE speed >= 15;
+```
+
+```text
+CREATE VIEW
+```
+
+向视图 `INSERT`：
+
+```sql
+\set VERBOSITY sqlstate
+INSERT INTO public.car_telemetry VALUES (9, 'car-09', 30.0);
+-- ERROR: 42P01
+```
+
+```text
+ERROR:  42P01
+```
+
+对视图 `UPDATE`：
+
+```sql
+\set VERBOSITY sqlstate
+UPDATE public.car_telemetry SET speed_kmh = 1 WHERE trip_id = 1;
+-- ERROR: 42804
+```
+
+```text
+ERROR:  42804
+```
+
+对视图 `DELETE`：
+
+```sql
+\set VERBOSITY sqlstate
+DELETE FROM public.car_telemetry WHERE trip_id = 1;
+-- ERROR: 42804
+```
+
+```text
+ERROR:  42804
+```
+
+同名创建不带 `OR REPLACE`：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE VIEW public.car_telemetry AS SELECT 1 AS x;
+-- ERROR: 42P07
+```
+
+```text
+ERROR:  42P07
+```
+
+删除不存在的视图：
+
+```sql
+\set VERBOSITY sqlstate
+DROP VIEW public.nosuch_view;
+-- ERROR: 42P01
+```
+
+```text
+ERROR:  42P01
+```
+
+基于不存在的表建视图：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE VIEW public.broken AS SELECT * FROM public.nosuch;
+-- ERROR: 42P01
+```
+
+```text
+ERROR:  42P01
+```
+
+尝试创建物化视图：
+
+```sql
+\set VERBOSITY sqlstate
+CREATE MATERIALIZED VIEW public.mv AS SELECT 1 AS x;
+-- ERROR: 42601
+```
+
+```text
+ERROR:  42601
+```
+
+用 `ALTER VIEW ... AS <查询>` 替换定义：
+
+```sql
+\set VERBOSITY sqlstate
+ALTER VIEW public.fast_telemetry AS SELECT 1;
+-- ERROR: 42601
+```
+
+```text
+ERROR:  42601
+```
+
+重命名到已被占用的视图名：
+
+```sql
+\set VERBOSITY sqlstate
+ALTER VIEW public.fast_telemetry RENAME TO car_telemetry;
+-- ERROR: 42P07
+```
+
+```text
+ERROR:  42P07
+```
+
+重命名不存在的视图：
+
+```sql
+\set VERBOSITY sqlstate
+ALTER VIEW public.nosuch_view RENAME TO x;
+-- ERROR: 42P01
+```
+
+```text
+ERROR:  42P01
+```
+
+- 向视图 `INSERT` 报 `42P01`；`UPDATE` 与 `DELETE` 报 `42804`（视图不是基表）；写入应针对基表。
+- 同名创建不带 `OR REPLACE` 报 `42P07`；改用 `CREATE OR REPLACE VIEW` 或先删除。
+- 删除不存在的视图报 `42P01`；用 `DROP VIEW IF EXISTS` 幂等处理。
+- 基于不存在的表建视图报 `42P01`：查询里的对象在创建时校验，缺表直接失败。
+- 当前不支持物化视图，`CREATE MATERIALIZED VIEW` 报 `42601`；需要物化结果时建表维护。
+- `ALTER VIEW ... AS <查询>` 报 `42601`；重命名到已存在的名字报 `42P07`；重命名不存在的视图报 `42P01`。
+
+带 `IF EXISTS` 的重命名在视图不存在时直接成功：
+
+```sql
+ALTER VIEW IF EXISTS public.nosuch_view RENAME TO x;
+```
+
+```text
+ALTER VIEW
+```
+
+- `IF EXISTS` 只对视图名字生效：视图不存在时直接成功，不检查 `RENAME TO` 的目标名。
+
+## 14. 替换定义改变列类型
+
+用 `CREATE OR REPLACE VIEW` 把 `speed` 从 `DOUBLE` 改成 `INTEGER`，并核对 system catalog 里的列类型：
+
+```sql
+CREATE OR REPLACE VIEW public.fast_telemetry AS
+SELECT id, device_id, CAST(speed AS INTEGER) AS speed
+FROM public.telemetry
+WHERE speed >= 15;
+\d public.fast_telemetry
+SELECT column_name, data_type, ordinal_position
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'fast_telemetry'
+ORDER BY ordinal_position;
+```
+
+```text
+CREATE VIEW
+             View "public.fast_telemetry"
+  Column   |  Type   | Collation | Nullable | Default
+-----------+---------+-----------+----------+---------
+ id        | int8    |           |          |
+ device_id | varchar |           |          |
+ speed     | int4    |           |          |
+
+ column_name |     data_type     | ordinal_position
+-------------+-------------------+------------------
+ id          | bigint            |                1
+ device_id   | character varying |                2
+ speed       | integer           |                3
+(3 rows)
+```
+
+- `CREATE OR REPLACE VIEW` 可以替换列类型；替换后 system catalog 里显示新类型 `integer`。
+- 列类型变化会影响下游对结果的类型假设；替换前确认下游读取的列类型兼容。
+- 用 `\d` 与 `information_schema.columns` 两侧核对替换结果。
+
+## 15. 基表变更的影响
+
+基表加列不影响已有视图：视图只读它定义里引用的列。
+
+```sql
+ALTER TABLE public.telemetry ADD COLUMN model VARCHAR;
+SELECT count(*) AS rows FROM public.car_telemetry;
+```
+
+```text
+ALTER TABLE
+ rows
+------
+    2
+(1 row)
+```
+
+- `ALTER TABLE ... ADD COLUMN` 执行成功，命令标签是 `ALTER TABLE`。
+- 视图定义不引用新列，查询结果与行数不变。
+
+基表改列名后，依赖该列的视图查询失败。把基表列 `device_id` 改名为 `device`：
+
+```sql
+ALTER TABLE public.telemetry RENAME COLUMN device_id TO device;
+```
+
+```text
+ALTER TABLE
+```
+
+改列名本身成功；接着查询引用旧列名的视图，报 `42703`：
+
+```sql
+\set VERBOSITY sqlstate
+SELECT * FROM public.car_telemetry;
+-- ERROR: 42703
+```
+
+```text
+ERROR:  42703
+```
+
+- `ALTER TABLE ... RENAME COLUMN` 执行成功，命令标签是 `ALTER TABLE`。
+- 视图定义里写的是旧列名 `device_id`，基表改名后查询报 `42703`（列不存在）。
+- 删除被视图引用的列同样成功，之后查询引用该列的视图报 `42703`；删除视图没引用的列不影响查询。
+- 改列前先查 `information_schema.views` 里依赖该列的视图，同步更新定义或先删除视图。
+
+## 16. 清理
+
+示例结束后删除视图与基表；需要彻底移除时再 `PURGE`：
+
+```sql
+DROP VIEW IF EXISTS public.slow_telemetry;
+DROP VIEW IF EXISTS public.car_telemetry;
+DROP VIEW IF EXISTS public.fast_telemetry;
+DROP TABLE IF EXISTS public.telemetry;
+PURGE TABLE IF EXISTS public.telemetry;
+```
+
+```text
+DROP VIEW
+DROP VIEW
+DROP VIEW
+DROP TABLE
+ ok
+----
+(0 rows)
+```
+
+- `DROP VIEW` 只删定义；`DROP TABLE` 保留数据集，`PURGE TABLE` 才彻底移除。
+- `PURGE TABLE` 返回 `ok` 结果集（`ok` 加 `(0 rows)`），照实测记录。
+- 重跑示例前先 `DROP` 与 `PURGE`，否则重建同名表报 `42P07`。
+
+## 17. 操作与错误速查
+
+| 操作 | 成功标签 | 失败 SQLSTATE | 说明 |
+| --- | --- | --- | --- |
+| `CREATE VIEW` | `CREATE VIEW` | `42P07` 同名已存在；`42P01` 基表不存在 | `OR REPLACE` 替换定义；`IF NOT EXISTS` 幂等 |
+| `CREATE SECURE VIEW` | `CREATE SECURE` | 同 `CREATE VIEW` | 标签是两个词 `CREATE SECURE` |
+| `ALTER VIEW ... RENAME TO` | `ALTER VIEW` | `42P07` 目标名已存在；`42P01` 视图不存在 | `IF EXISTS` 视图不存在时直接成功 |
+| `DROP VIEW` | `DROP VIEW` | `42P01` 视图不存在 | 不检查依赖；被依赖视图删除后嵌套视图查询报 `42P01` |
+| 向视图 `INSERT` / `UPDATE` / `DELETE` | — | `42P01` / `42804` / `42804` | 视图只读，写入基表 |
+| `CREATE MATERIALIZED VIEW` | — | `42601` | 不支持物化视图 |
+| `ALTER VIEW ... AS <查询>` | — | `42601` | 不支持该写法；用 `OR REPLACE` |
+
+## 18. 检查清单
+
+- 视图定义只引用需要的列；列别名在 `AS` 之前声明。
+- 替换定义前确认下游按列名读取的字段仍存在且类型兼容。
+- 删除被依赖的视图前，先查清嵌套视图并同步更新。
+- 需要确定结果时查询写 `ORDER BY`；聚合列名按实测记录。
+- 核对视图清单用 `information_schema.tables` 或 `information_schema.views`，不靠 `SHOW TABLES`。
+- 示例结束后删除视图与基表，需要彻底移除时再 `PURGE`。
+
+## 19. 常见问题
+
+| 问题 | 回答 |
+| --- | --- |
+| 视图存数据吗 | 不存；只保存定义，查询时展开读基表当前数据 |
+| 替换定义和重命名能互相代替吗 | 不能；替换用 `CREATE OR REPLACE VIEW`，重命名用 `ALTER VIEW ... RENAME TO` |
+| 删除被依赖的视图会级联删除嵌套视图吗 | 不会；依赖它的嵌套视图查询会报 `42P01` |
+| 视图出现在 `SHOW TABLES` 里吗 | 不出现；用 `information_schema.tables` 看 `table_type` 区分 |
+| 怎么删除不存在的视图不报错 | 用 `DROP VIEW IF EXISTS` |
+| 能创建物化视图吗 | 不能；`CREATE MATERIALIZED VIEW` 报 `42601`，需要物化结果时建表维护 |
+| 基表加列会影响视图吗 | 不会；视图只读它定义里引用的列 |
+| 基表列改名后视图为什么报错 | 视图定义里仍是旧列名，查询报 `42703` |
+
+## 20. 限制
+
+| 限制 | 影响 | 替代做法 |
+| --- | --- | --- |
+| 视图不存储数据 | 每次查询展开定义 | 需要物化结果时建表并维护 |
+| 视图只读 | 向视图写入报 `42P01` / `42804` | 写入基表并遵循事务规则 |
+| 依赖基表列定义 | 基表改名或删列后视图报 `42703` | 变更前检查依赖并同步更新 |
+| 删除视图不检查依赖 | 依赖它的嵌套视图查询报 `42P01` | 删除前查清嵌套视图并同步处理 |
+| 不支持物化视图 | `CREATE MATERIALIZED VIEW` 报 `42601` | 建表并维护物化结果 |
+| 不支持 `ALTER VIEW ... AS` | 报 `42601` | 用 `CREATE OR REPLACE VIEW` |
+| 无视图级排序保证 | 查询顺序不稳定 | 查询时显式 `ORDER BY` |
+| 嵌套视图展开 | 层数过深时计划难读 | 保持定义简单并记录用途 |
+
+## 21. 相关
+
+- [数据过滤](/tutorial/filtering/)
+- [索引](/tutorial/indexes/)
+- [视图完整指南](/sql-language/guides/views-and-view-definitions/)
+- [视图创建、替换、重命名与删除实测](/sql-language/guides/views-create-replace-rename-drop/)：建视图、替换定义、改名与清理的逐条实测输出。
+- [CREATE VIEW](/sql-language/ddl/create-view/)
+- [ALTER VIEW](/sql-language/ddl/alter-view/)
+- [查询调优](/sql-language/query-tuning/)
+- [SQL 执行过程](/sql-language/how-sql-executes/)
+- [快速开始](/tutorial/)

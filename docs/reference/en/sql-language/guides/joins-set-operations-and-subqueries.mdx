@@ -1,0 +1,1110 @@
+---
+title: Joins, set operations and subqueries complete guide
+description: "Measured behaviour for inner, outer, cross, natural, positional, semi/anti, ASOF and LATERAL joins; scalar, EXISTS, IN and FROM subqueries; UNION, INTERSECT and EXCEPT with ALL variants, precedence and type alignment; joins with aggregates, plan shapes and error branches with SQLSTATEs."
+sidebar:
+  order: 57
+---
+
+## Scope
+
+This page covers how to combine several tables, merge result sets and write subqueries: inner joins with `JOIN ... ON` and `USING`, `LEFT`/`RIGHT`/`FULL` outer joins, `CROSS JOIN` and comma joins, `NATURAL JOIN`, `POSITIONAL JOIN`, `SEMI JOIN`/`ANTI JOIN`, `ASOF JOIN` and `LATERAL` joins, plus the four subquery forms (scalar, `EXISTS`, `IN`, `FROM`); then `UNION`, `INTERSECT`, `EXCEPT` and their `ALL` variants — deduplication, precedence, `ORDER BY` placement and type alignment; finally joins with aggregate statistics, `EXPLAIN` plan shapes, error branches, a checklist and a FAQ. Each section gives runnable SQL, then output captured with `psql -X -P pager=off` and stripped of trailing spaces.
+
+- Logical order of evaluation (`FROM` → `WHERE` → `GROUP BY` → `HAVING` → `SELECT` → `ORDER BY`): [How SQL executes](/en/sql-language/how-sql-executes/).
+- Three-valued logic, the `NOT IN` trap and NULL in joins: [NULL complete guide](/en/sql-language/guides/null-semantics/).
+- Grouping, aggregates and windows: [Aggregates and window functions](/en/sql-language/guides/aggregation-and-window/).
+- Grouping sets, pivot, recursive CTEs, `LATERAL` and `QUALIFY`: [Advanced query constructs complete guide](/en/sql-language/guides/advanced-query-constructs/).
+- Sort keys, NULL placement and pagination: [Sorting, NULL placement and pagination complete guide](/en/sql-language/guides/sorting-and-pagination/).
+- Predicate pushdown, join order and plans: [Query tuning](/en/sql-language/query-tuning/) and [Reading plans with EXPLAIN](/en/sql-language/guides/explain-and-performance/).
+- The step-by-step tutorial version: [Joining tables](/en/tutorial/joins/). Full syntax of `SELECT`: [SELECT](/en/sql-language/dml/select/). All error codes: [Error codes](/en/appendixes/errors/).
+
+The examples run in the `analytics` database under the `public` schema; the page drops and recreates the database first, so it reruns end to end. Output is captured with `psql -X -P pager=off`; error examples start with `\set VERBOSITY sqlstate` and keep only the SQLSTATE.
+
+## 1. Prepare the example data
+
+Five tables are used throughout: `public.users` (user dimension, 4 rows), `public.events` (event fact, 5 rows; `user_id = 99` has no matching user, to demonstrate outer joins), `public.returns` (returned events, 2 rows), and `public.tags_a` / `public.tags_b` (tag sets with duplicates, to demonstrate set operations). Drop and recreate the database, then write the rows:
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE TABLE public.users (user_id BIGINT, name VARCHAR, region VARCHAR);
+CREATE TABLE public.events (id BIGINT, kind VARCHAR, user_id BIGINT, amount DOUBLE);
+CREATE TABLE public.returns (event_id BIGINT, reason VARCHAR);
+CREATE TABLE public.tags_a (tag VARCHAR);
+CREATE TABLE public.tags_b (tag VARCHAR);
+INSERT INTO public.users VALUES (10, 'alice', 'east'), (11, 'bob', 'west'), (12, 'carol', 'east'), (13, 'dave', 'west');
+INSERT INTO public.events VALUES (1, 'login', 10, 0), (2, 'pay', 10, 120), (3, 'pay', 11, 80), (4, 'login', 12, 0), (5, 'pay', 99, 50);
+INSERT INTO public.returns VALUES (2, 'duplicate'), (5, 'fraud');
+INSERT INTO public.tags_a VALUES ('x'), ('x'), ('y'), ('z');
+INSERT INTO public.tags_b VALUES ('x'), ('x'), ('y'), ('w');
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+```
+
+- `CREATE DATABASE` and `PURGE DATABASE` return a single-row `ok` result set (not a placeholder — record it as printed); `USE` prints `SET`; `CREATE TABLE` and `INSERT 0 N` are command tags, and the `Count` table is the summary of rows written by `INSERT ... VALUES`.
+- The remaining blocks run in the same session, which stays in `analytics`; if you copy a single block into a session still on the default catalog, add `USE analytics;` first.
+- Relationship between the tables: `events.user_id` points to `users.user_id` and `returns.event_id` points to `events.id`; `events.user_id = 99` has no row in `users`, and `users.user_id = 13` has no event, leaving one gap on each side for outer joins.
+
+## 2. Join forms at a glance
+
+The table lists each form with the keywords and how unmatched rows are handled; every form is measured in the sections below:
+
+| Form | Keywords | Unmatched rows | Output columns |
+| --- | --- | --- | --- |
+| Inner join | `JOIN`, `INNER JOIN`, comma join with `WHERE` | dropped | all columns of both sides |
+| Left outer join | `LEFT JOIN`, `LEFT OUTER JOIN` | left rows kept, right columns NULL | all columns of both sides |
+| Right outer join | `RIGHT JOIN`, `RIGHT OUTER JOIN` | right rows kept, left columns NULL | all columns of both sides |
+| Full outer join | `FULL JOIN`, `FULL OUTER JOIN` | both sides kept, missing side NULL | all columns of both sides |
+| Cross join | `CROSS JOIN`, comma-separated `FROM` | Cartesian product, no filter | all columns of both sides |
+| Natural join | `NATURAL JOIN`, `NATURAL LEFT/RIGHT/FULL JOIN` | equality on same-name, same-type columns | merged duplicate column kept once |
+| Positional join | `POSITIONAL JOIN` | left-aligned by row position; rows = larger side | all columns of both sides |
+| Semi join | `SEMI JOIN` | left rows with a match kept once; no right columns | left columns only |
+| Anti join | `ANTI JOIN` | left rows without a match kept once; no right columns | left columns only |
+| Approximate time join | `ASOF JOIN`, `ASOF LEFT/RIGHT/FULL JOIN` | nearest row by an inequality condition | all columns of both sides |
+| Lateral join | `LATERAL` (with `JOIN` / `CROSS JOIN` / `LEFT JOIN`) | subquery evaluated per outer row | all columns of both sides |
+
+- `LEFT SEMI JOIN` and `LEFT ANTI JOIN` are not supported; both are syntax errors (`42601`). Write `SEMI JOIN` and `ANTI JOIN` without a direction prefix.
+- Every join requires a condition — `ON` or `USING`; `CROSS JOIN` takes no condition, and adding `ON` is `42601`.
+
+## 3. Inner joins: ON and USING
+
+`JOIN ... ON <condition>` pairs rows from both sides and keeps only pairs that match. Use `ON` when the join columns have different names; here both sides call the column `user_id`:
+
+```sql
+SELECT e.id, e.kind, u.name
+FROM public.events e
+JOIN public.users u ON e.user_id = u.user_id
+ORDER BY e.id;
+```
+
+```text
+ id | kind  | name
+----+-------+-------
+  1 | login | alice
+  2 | pay   | alice
+  3 | pay   | bob
+  4 | login | carol
+(4 rows)
+```
+
+- Both tables have aliases (`e`, `u`); `ON e.user_id = u.user_id` qualifies the columns. Only `id = 5` (`user_id = 99`) has no matching user and is dropped by the inner join; `dave`, who has no events, does not appear either.
+- Five events produce four rows: the two events of `user_id = 10` match once each.
+
+When the column names are identical and you want them merged in the output, use `USING (column)`. It joins on equal column names, keeps the duplicate column once (first), and lets you reference the bare column name:
+
+```sql
+SELECT *
+FROM public.events JOIN public.users USING (user_id)
+ORDER BY id;
+```
+
+```text
+ id | kind  | user_id | amount | name  | region
+----+-------+---------+--------+-------+--------
+  1 | login |      10 |      0 | alice | east
+  2 | pay   |      10 |    120 | alice | east
+  3 | pay   |      11 |     80 | bob   | west
+  4 | login |      12 |      0 | carol | east
+(4 rows)
+```
+
+- `USING (user_id)` is equivalent to `ON events.user_id = users.user_id`, but `user_id` appears once in the output; the merged column comes before the remaining columns of the left and right sides.
+- The column named in `USING` must exist on **both** sides, otherwise you get `42703` (see the error section).
+- With `ON` instead of `USING`, `user_id` exists on both sides and a bare `SELECT user_id` is ambiguous (`42702`); qualify it with a table alias or table name.
+
+## 4. Outer joins: LEFT, RIGHT and FULL
+
+Outer joins keep rows that have no match on one side (or both), filling the missing side with NULL. `LEFT JOIN` keeps every event; the event with `user_id = 99` has no user, so `name` is NULL:
+
+```sql
+SELECT e.id, e.kind, u.name
+FROM public.events e
+LEFT JOIN public.users u ON e.user_id = u.user_id
+ORDER BY e.id;
+```
+
+```text
+ id | kind  | name
+----+-------+-------
+  1 | login | alice
+  2 | pay   | alice
+  3 | pay   | bob
+  4 | login | carol
+  5 | pay   |
+(5 rows)
+```
+
+- All five events are kept; only `id = 5` has a NULL `name`.
+- The mirror image is `RIGHT JOIN`, which keeps every user; `dave` has no events:
+
+```sql
+SELECT e.id, u.user_id, u.name
+FROM public.events e
+RIGHT JOIN public.users u ON e.user_id = u.user_id
+ORDER BY u.user_id, e.id;
+```
+
+```text
+ id | user_id | name
+----+---------+-------
+  1 |      10 | alice
+  2 |      10 | alice
+  3 |      11 | bob
+  4 |      12 | carol
+    |      13 | dave
+(5 rows)
+```
+
+- `dave` (`user_id = 13`) appears once with a NULL `e.id`; `alice`'s two events each appear once.
+- `FULL OUTER JOIN` keeps both sides, so the gap in `events` and the gap in `users` each get a row:
+
+```sql
+SELECT e.id, e.user_id, u.user_id, u.name
+FROM public.events e
+FULL OUTER JOIN public.users u ON e.user_id = u.user_id
+ORDER BY e.id NULLS LAST, u.user_id;
+```
+
+```text
+ id | user_id | user_id | name
+----+---------+---------+-------
+  1 |      10 |      10 | alice
+  2 |      10 |      10 | alice
+  3 |      11 |      11 | bob
+  4 |      12 |      12 | carol
+  5 |      99 |         |
+    |         |      13 | dave
+(6 rows)
+```
+
+- The output has two `user_id` columns (one per side, same name); the `id = 5` row is NULL on the right, the `dave` row NULL on the left.
+- With `USING (user_id)` the duplicate column is merged into one and takes the non-NULL side, also for `FULL` joins:
+
+```sql
+SELECT user_id, name, region
+FROM public.events FULL OUTER JOIN public.users USING (user_id)
+ORDER BY user_id NULLS LAST, name;
+```
+
+```text
+ user_id | name  | region
+---------+-------+--------
+      10 | alice | east
+      10 | alice | east
+      11 | bob   | west
+      12 | carol | east
+      13 | dave  | west
+      99 |       |
+(6 rows)
+```
+
+- The merged `user_id` is NULL only when both sides are missing it; here `99` and `13` are each preserved.
+- A column with no match is NULL; `WHERE ... IS NULL` finds the unmatched rows (the anti-join rewrite, see section 7). A filter written in `ON` only affects matching and never removes left rows; to filter the left side, write it in `WHERE`.
+
+## 5. Cross joins and comma joins
+
+`CROSS JOIN` returns the Cartesian product of both sides with no condition; a following `WHERE` filters it. Two `login` events times two `east` users gives four rows:
+
+```sql
+SELECT e.id, u.name
+FROM public.events e
+CROSS JOIN public.users u
+WHERE e.kind = 'login' AND u.region = 'east'
+ORDER BY e.id, u.name;
+```
+
+```text
+ id | name
+----+-------
+  1 | alice
+  1 | carol
+  4 | alice
+  4 | carol
+(4 rows)
+```
+
+- `CROSS JOIN` takes no `ON`; adding `ON` is `42601` (see the error section).
+- A comma-separated `FROM` is another way to write a cross join; the join condition goes in `WHERE`, with the same result:
+
+```sql
+SELECT e.id, u.name
+FROM public.events e, public.users u
+WHERE e.user_id = u.user_id AND e.kind = 'pay'
+ORDER BY e.id;
+```
+
+```text
+ id | name
+----+-------
+  2 | alice
+  3 | bob
+(2 rows)
+```
+
+- A comma join that forgets its `WHERE` condition collapses into a Cartesian product (5 × 4 = 20 rows); prefer the explicit `JOIN ... ON`, where filter placement is visible at a glance.
+
+## 6. Natural joins and positional joins
+
+`NATURAL JOIN` automatically finds same-name, same-type columns on both sides, joins on equality and outputs the duplicate column once. `tags_a` and `tags_b` each have only a `tag` column, so the natural inner join joins on it: `x` appears twice on each side and pairs into 4 rows, `y` pairs once, 5 rows in total:
+
+```sql
+SELECT *
+FROM public.tags_a NATURAL JOIN public.tags_b
+ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ x
+ x
+ x
+ x
+ y
+(5 rows)
+```
+
+- The output has a single `tag` column; `z` (only in `tags_a`) and `w` (only in `tags_b`) are dropped.
+- `NATURAL LEFT JOIN` keeps the unmatched `z` from the left side:
+
+```sql
+SELECT * FROM public.tags_a NATURAL LEFT JOIN public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ x
+ x
+ x
+ x
+ y
+ z
+(6 rows)
+```
+
+- When the two sides share no same-name, same-type column, the error is `42804` (it does not silently degrade to a Cartesian product), and the message suggests `CROSS JOIN`:
+
+```sql
+SELECT * FROM (VALUES (1)) t1(a) NATURAL JOIN (VALUES ('x')) t2(b);
+```
+
+```text
+ERROR:  42804
+```
+
+`POSITIONAL JOIN` ignores column names and attaches the right side left-aligned **by row position**; the row count is the larger side, with NULL on the short side. Two rows on the right, two on the left:
+
+```sql
+SELECT *
+FROM (VALUES (1, 'a'), (2, 'b')) AS t1(id, x)
+POSITIONAL JOIN (VALUES (9), (8)) AS t2(y);
+```
+
+```text
+ id | x | y
+----+---+---
+  1 | a | 9
+  2 | b | 8
+(2 rows)
+```
+
+- A positional join pairs rows purely by order and pads the shorter side with NULL when row counts differ; it compares no key, so the result depends on input row order. Do not use it to join on business keys.
+
+## 7. Semi joins and anti joins
+
+`SEMI JOIN` keeps one row for each left row that has a match and outputs no right columns; `ANTI JOIN` keeps left rows without a match. Write both directly in the join position, with **no** `LEFT`/`RIGHT` prefix:
+
+```sql
+SELECT *
+FROM public.events SEMI JOIN public.users ON events.user_id = users.user_id
+ORDER BY id;
+```
+
+```text
+ id | kind  | user_id | amount
+----+-------+---------+--------
+  1 | login |      10 |      0
+  2 | pay   |      10 |    120
+  3 | pay   |      11 |     80
+  4 | login |      12 |      0
+(4 rows)
+```
+
+- The four events that have a user are kept (`id = 1, 2, 3, 4`); `id = 5` has no user and is dropped; only the `events` columns appear.
+- `SEMI JOIN` also accepts `USING (user_id)`, with the same result:
+
+```sql
+SELECT * FROM public.events SEMI JOIN public.users USING (user_id) ORDER BY id;
+```
+
+```text
+ id | kind  | user_id | amount
+----+-------+---------+--------
+  1 | login |      10 |      0
+  2 | pay   |      10 |    120
+  3 | pay   |      11 |     80
+  4 | login |      12 |      0
+(4 rows)
+```
+
+- The anti join keeps the `users` row that has no event (`dave`):
+
+```sql
+SELECT *
+FROM public.users ANTI JOIN public.events ON events.user_id = users.user_id
+ORDER BY user_id;
+```
+
+```text
+ user_id | name | region
+---------+------+--------
+      13 | dave | west
+(1 row)
+```
+
+- `LEFT SEMI JOIN` and `LEFT ANTI JOIN` are not supported spellings; both are syntax errors (`42601`):
+
+```sql
+SELECT * FROM public.events LEFT SEMI JOIN public.users ON events.user_id = users.user_id;
+```
+
+```text
+ERROR:  42601
+```
+
+```sql
+SELECT * FROM public.events LEFT ANTI JOIN public.users ON events.user_id = users.user_id;
+```
+
+```text
+ERROR:  42601
+```
+
+- `SEMI JOIN` and `ANTI JOIN` require `ON` or `USING`; omitting the condition is `42601`.
+- Without the `SEMI`/`ANTI` keyword, `EXISTS`/`NOT EXISTS` subqueries express the same semantics (see section 10); either way, make sure the join key is unique or the de-duplication logic is right, or the `JOIN ... DISTINCT` form inflates row counts.
+
+## 8. ASOF joins
+
+`ASOF JOIN` finds the "nearest" row using an inequality condition; the typical case is finding each event's previous event for the same user. `ON e.id > f.id AND e.user_id = f.user_id` takes the same-user event with the largest `f.id` that is still smaller than `e.id`:
+
+```sql
+SELECT e.id, e.kind, e.amount, f.id AS prev_id, f.amount AS prev_amount
+FROM public.events e
+ASOF JOIN public.events f ON e.id > f.id AND e.user_id = f.user_id
+ORDER BY e.id;
+```
+
+```text
+ id | kind | amount | prev_id | prev_amount
+----+------+--------+---------+-------------
+  2 | pay  |    120 |       1 |           0
+(1 row)
+```
+
+- Only `id = 2` (`alice`) has a previous event for the same user, `id = 1`; the other events have no earlier same-user event, and `ASOF JOIN` does not keep unmatched rows, so there is one row.
+- Use `ASOF LEFT JOIN` to keep unmatched event rows:
+
+```sql
+SELECT e.id, e.user_id, f.id AS prev_id
+FROM public.events e
+ASOF LEFT JOIN public.events f ON e.id > f.id AND e.user_id = f.user_id
+ORDER BY e.id;
+```
+
+```text
+ id | user_id | prev_id
+----+---------+---------
+  1 |      10 |
+  2 |      10 |       1
+  3 |      11 |
+  4 |      12 |
+  5 |      99 |
+(5 rows)
+```
+
+- `ASOF LEFT JOIN` keeps all five rows and fills NULL where there is no previous event.
+- `ON` must contain exactly one inequality (`>`, `>=`, `<` or `<=`); an equality-only condition is `42804` (`Missing ASOF JOIN inequality`), and two inequalities are also `42804`:
+
+```sql
+SELECT * FROM public.events ASOF JOIN public.users ON events.user_id = users.user_id;
+```
+
+```text
+ERROR:  42804
+```
+
+- Writing `LEFT ASOF JOIN` (`LEFT` before `ASOF`) is a syntax error (`42601`); the order is `ASOF LEFT JOIN`.
+- Put equality conditions such as `e.user_id = f.user_id` in the same `ON` to align the nearest row per group.
+
+## 9. LATERAL joins
+
+`LATERAL` evaluates a subquery in `FROM` for each outer row, so the subquery can reference outer table columns. Below, each user gets their largest event amount via `LEFT JOIN LATERAL ... ON true`, keeping users without events:
+
+```sql
+SELECT u.name, x.kind, x.amount
+FROM public.users u
+LEFT JOIN LATERAL (
+  SELECT e.kind, e.amount
+  FROM public.events e
+  WHERE e.user_id = u.user_id
+  ORDER BY e.amount DESC, e.id DESC
+  LIMIT 1
+) x ON true
+ORDER BY u.user_id;
+```
+
+```text
+ name  | kind  | amount
+-------+-------+--------
+ alice | pay   |    120
+ bob   | pay   |     80
+ carol | login |      0
+ dave  |       |
+(4 rows)
+```
+
+- In the subquery, `e.user_id = u.user_id` references the outer `u`; `ORDER BY e.amount DESC, e.id DESC LIMIT 1` takes one row per group, with `e.id` as a tie-breaker for determinism.
+- `dave`, who has no events, is kept by `LEFT JOIN` with NULL `kind` and `amount`; `CROSS JOIN LATERAL` would drop users without a match.
+- `LATERAL` can be written explicitly after a `JOIN` (`CROSS JOIN LATERAL`, `LEFT JOIN LATERAL`) or after a comma in `FROM`; measured, a subquery referencing outer columns also runs when placed directly in a `JOIN` or comma `FROM` (implicit `LATERAL`). Writing `LATERAL` makes the intent clear.
+- For full usage and the `QUALIFY`/`row_number()` alternatives see [Advanced query constructs complete guide](/en/sql-language/guides/advanced-query-constructs/) and [Sorting, NULL placement and pagination complete guide](/en/sql-language/guides/sorting-and-pagination/).
+
+## 10. Subqueries: scalar, EXISTS, IN and FROM
+
+A scalar subquery sits in an expression and must return at most one row and one column; here it counts events per user:
+
+```sql
+SELECT u.name,
+       (SELECT count(*) FROM public.events e WHERE e.user_id = u.user_id) AS events
+FROM public.users u
+ORDER BY u.user_id;
+```
+
+```text
+ name  | events
+-------+--------
+ alice |      2
+ bob   |      1
+ carol |      1
+ dave  |      0
+(4 rows)
+```
+
+- The subquery references the outer `u.user_id`, so it is correlated and evaluated per row; `dave` gets 0 rather than NULL because `count(*)` returns 0 for an empty set.
+- A scalar subquery returning more than one row does not silently take the first; it raises `22P02`:
+
+```sql
+SELECT (SELECT name FROM public.users) AS x;
+```
+
+```text
+ERROR:  22P02
+```
+
+```sql
+SELECT (SELECT name FROM public.users WHERE user_id = -1) AS x;
+```
+
+```text
+ x
+---
+
+(1 row)
+```
+
+- With no rows, a scalar subquery returns a single NULL row.
+- `EXISTS` only tests whether the subquery returns rows, not what it returns; find users with a `pay` event:
+
+```sql
+SELECT u.name
+FROM public.users u
+WHERE EXISTS (
+  SELECT 1 FROM public.events e WHERE e.user_id = u.user_id AND e.kind = 'pay'
+)
+ORDER BY u.user_id;
+```
+
+```text
+ name
+-------
+ alice
+ bob
+(2 rows)
+```
+
+- Only `alice` and `bob` have a `pay` event; `carol` has only a `login` event and `dave` has none, so both are excluded.
+- `IN (SELECT ...)` is for using a small table as a list; find events that have a return:
+
+```sql
+SELECT id
+FROM public.events
+WHERE id IN (SELECT event_id FROM public.returns)
+ORDER BY id;
+```
+
+```text
+ id
+----
+  2
+  5
+(2 rows)
+```
+
+- `returns.event_id` values `2` and `5` each match one event.
+- `NOT IN` returns no rows when the subquery result contains NULL; use `NOT EXISTS` instead. First build `users2` with a NULL:
+
+```sql
+CREATE OR REPLACE TABLE public.users2 (user_id BIGINT, name VARCHAR);
+INSERT INTO public.users2 VALUES (10, 'alice'), (NULL, 'nobody');
+SELECT id
+FROM public.events
+WHERE user_id NOT IN (SELECT user_id FROM public.users2)
+ORDER BY id;
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id
+----
+(0 rows)
+```
+
+```sql
+SELECT id
+FROM public.events e
+WHERE NOT EXISTS (SELECT 1 FROM public.users2 u WHERE u.user_id = e.user_id)
+ORDER BY id;
+```
+
+```text
+ id
+----
+  3
+  4
+  5
+(3 rows)
+```
+
+- With a NULL in the `NOT IN` subquery result, the condition is "unknown" for every row and returns 0 rows; `NOT EXISTS` returns 3 rows (`3`, `4`, `5`). For more on three-valued logic see [NULL complete guide](/en/sql-language/guides/null-semantics/).
+- A subquery in `FROM` is a result set the outer query treats as a table, and it must be aliased. Below, amounts are aggregated per user and then sorted on the aggregate:
+
+```sql
+SELECT name, total
+FROM (
+  SELECT u.name AS name, sum(e.amount) AS total
+  FROM public.users u JOIN public.events e ON e.user_id = u.user_id
+  GROUP BY u.name
+) AS s
+ORDER BY name;
+```
+
+```text
+ name  | total
+-------+-------
+ alice |   120
+ bob   |    80
+ carol |     0
+(3 rows)
+```
+
+- `AS s` is the subquery alias; `dave` does not appear because the inner join dropped the unmatched user, not because of the subquery.
+- CTEs combine with set operations: compute `pay` events and returned events separately, then merge with `UNION ALL`:
+
+```sql
+WITH paid AS (SELECT user_id, amount FROM public.events WHERE kind = 'pay'),
+     returned AS (SELECT e.user_id, e.amount FROM public.events e JOIN public.returns r ON r.event_id = e.id)
+SELECT user_id, amount FROM paid UNION ALL SELECT user_id, amount FROM returned ORDER BY user_id, amount;
+```
+
+```text
+ user_id | amount
+---------+--------
+      10 |    120
+      10 |    120
+      11 |     80
+      99 |     50
+      99 |     50
+(5 rows)
+```
+
+- `120` for `user_id = 10` and `50` for `user_id = 99` each appear twice: once from `paid`, once from `returned`; `UNION ALL` does not deduplicate.
+
+## 11. Set operations: UNION, INTERSECT and EXCEPT
+
+Set operations merge two result sets vertically. Rules: both sides must have the same number of columns (otherwise `42804`); differing column types are aligned to a common type (see the cast below); only the first branch's column names are the output names; a single `ORDER BY` may follow and applies to the merged result. `tags_a` is `x, x, y, z`; `tags_b` is `x, x, y, w`.
+
+`UNION` deduplicates; `UNION ALL` does not:
+
+```sql
+SELECT tag FROM public.tags_a UNION SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ w
+ x
+ y
+ z
+(4 rows)
+```
+
+```sql
+SELECT tag FROM public.tags_a UNION ALL SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ w
+ x
+ x
+ x
+ x
+ y
+ y
+ z
+(8 rows)
+```
+
+`INTERSECT` returns the intersection without duplicates; `INTERSECT ALL` keeps the smaller multiplicity:
+
+```sql
+SELECT tag FROM public.tags_a INTERSECT SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ x
+ y
+(2 rows)
+```
+
+```sql
+SELECT tag FROM public.tags_a INTERSECT ALL SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ x
+ x
+ y
+(3 rows)
+```
+
+`EXCEPT` returns the difference (in the left side, not in the right) without duplicates; `EXCEPT ALL` subtracts multiplicities:
+
+```sql
+SELECT tag FROM public.tags_a EXCEPT SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ z
+(1 row)
+```
+
+```sql
+SELECT tag FROM public.tags_a EXCEPT ALL SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+ tag
+-----
+ z
+(1 row)
+```
+
+- `UNION` deduplicates 8 input rows to 4 (`w, x, y, z`); `UNION ALL` keeps 8.
+- `INTERSECT` returns `x` and `y`; `INTERSECT ALL` returns `x, x, y` (`x` appears twice on each side, so 2; `y` once on each side, so 1).
+- Both `EXCEPT` and `EXCEPT ALL` return only `z` (`x` appears twice on both sides and cancels out, `y` cancels too, `z` is only on the left); `w` is only on the right and is not in the difference.
+- Precedence: `INTERSECT` binds tighter than `UNION` and `EXCEPT`, which associate left to right. Two comparisons:
+
+```sql
+SELECT 1 AS n UNION SELECT 2 INTERSECT SELECT 2 UNION SELECT 3 ORDER BY n;
+```
+
+```text
+ n
+---
+ 1
+ 2
+ 3
+(3 rows)
+```
+
+```sql
+SELECT 1 AS n UNION SELECT 2 INTERSECT SELECT 2 ORDER BY n;
+```
+
+```text
+ n
+---
+ 1
+ 2
+(2 rows)
+```
+
+- The first: `INTERSECT` is evaluated first, `{2} INTERSECT {2} = {2}`, then `{1} UNION {2} UNION {3} = {1, 2, 3}`; left-to-right would give `{2, 3}`.
+- The second: `{1} UNION ({2} INTERSECT {2}) = {1, 2}`; left-to-right would be `({1} UNION {2}) INTERSECT {2} = {2}`. The measured result is `{1, 2}`, confirming `INTERSECT` binds tighter than `UNION`. `EXCEPT` has the same precedence as `UNION` and associates left to right.
+- Use parentheses (`(SELECT ...) UNION (SELECT ...)`) to group branches explicitly:
+
+```sql
+(SELECT 1 AS n) UNION (SELECT 2 AS n) ORDER BY n;
+```
+
+```text
+ n
+---
+ 1
+ 2
+(2 rows)
+```
+
+- Each parenthesised branch is independent; only one `ORDER BY` may appear outside the parentheses.
+- When column types differ, values are aligned to a common type and the result is the cast value:
+
+```sql
+SELECT tag FROM public.tags_a UNION SELECT 1 ORDER BY 1;
+```
+
+```text
+ tag
+-----
+ 1
+ x
+ y
+ z
+(4 rows)
+```
+
+- `tag` is `VARCHAR`, so `1` is converted to `'1'` for merging and sorting; `ORDER BY 1` sorts on the first output column.
+- `ORDER BY` may only appear after the whole set operation; after a branch it is a syntax error (`42601`):
+
+```sql
+SELECT 1 AS n UNION SELECT 2 ORDER BY n UNION SELECT 3;
+```
+
+```text
+ERROR:  42601
+```
+
+- Set operations on queries with different column counts raise `42804`:
+
+```sql
+SELECT 1 AS n UNION SELECT 1, 2;
+```
+
+```text
+ERROR:  42804
+```
+
+- Output column names come from the first branch only; after `UNION SELECT 1 AS m` you cannot sort by `m`, only by the first branch's names or column positions.
+
+## 12. Joins with aggregate statistics
+
+After an outer join, count events and amounts per user, keeping users with zero events; `coalesce` turns the missing NULL into readable text:
+
+```sql
+SELECT coalesce(u.name, '(unknown)') AS name, count(*) AS events, coalesce(sum(e.amount), 0) AS total
+FROM public.events e
+LEFT JOIN public.users u ON e.user_id = u.user_id
+GROUP BY 1
+ORDER BY 1;
+```
+
+```text
+   name    | events | total
+-----------+--------+-------
+ (unknown) |      1 |    50
+ alice     |      2 |   120
+ bob       |      1 |    80
+ carol     |      1 |     0
+(4 rows)
+```
+
+- The event with `user_id = 99` has no user and lands in the `(unknown)` row after `coalesce`; the grouping key is the output column ordinal `1`, referring to the alias.
+- `count(*)` counts joined rows including unmatched ones; `count(u.user_id)` counts only non-NULL values, i.e. matched rows:
+
+```sql
+SELECT count(*) AS rows, count(u.user_id) AS matched
+FROM public.events e
+LEFT JOIN public.users u ON e.user_id = u.user_id;
+```
+
+```text
+ rows | matched
+------+---------
+    5 |       4
+(1 row)
+```
+
+- `rows = 5`, `matched = 4`: the missing row is `id = 5`, which has no user. After an outer join, `count(column)` versus `count(*)` changes the statistic directly.
+
+## 13. Plan shapes
+
+Use `EXPLAIN` to see the plan nodes of joins and set operations; operator names and estimated rows vary by version and statistics, so read the shape and where filters land:
+
+```sql
+EXPLAIN SELECT e.id, u.name FROM public.events e JOIN public.users u ON e.user_id = u.user_id ORDER BY e.id;
+```
+
+```text
+  explain_key  |                         explain_value
+---------------+----------------------------------------------------------------
+ physical_plan | OrderBy_5, Order By=id ASC, rows=5                            +
+               | └── Projection_4, rows=5                                      +
+               |     └── HashJoin_3, INNER JOIN, user_id = user_id, rows=5     +
+               |         ├── LanceTableScan_1(build), path=events.lance, rows=5+
+               |         └── LanceTableScan_2(probe), path=users.lance, rows=4 +
+               |
+(1 row)
+```
+
+- An inner join is a `HashJoin` node in the plan, with one side marked `(build)` and the other `(probe)`; filters, when present, push down to the corresponding scan node.
+
+```sql
+EXPLAIN SELECT e.id, u.name FROM public.events e LEFT JOIN public.users u ON e.user_id = u.user_id ORDER BY e.id;
+```
+
+```text
+  explain_key  |                         explain_value
+---------------+----------------------------------------------------------------
+ physical_plan | OrderBy_5, Order By=id ASC, rows=5                            +
+               | └── Projection_4, rows=5                                      +
+               |     └── HashJoin_3, RIGHT JOIN, user_id = user_id, rows=5     +
+               |         ├── LanceTableScan_1(build), path=events.lance, rows=5+
+               |         └── LanceTableScan_2(probe), path=users.lance, rows=4 +
+               |
+(1 row)
+```
+
+- A left join node may read `RIGHT JOIN`: the executor can swap the two sides of an outer join and run it with right-join semantics, keeping order and results unchanged; do not assert on the direction text in the node, verify the result.
+- Semi and anti joins appear in the plan as `HashJoin` nodes labelled `SEMI JOIN` and `ANTI JOIN`:
+
+```sql
+EXPLAIN SELECT * FROM public.events SEMI JOIN public.users ON events.user_id = users.user_id;
+```
+
+```text
+  explain_key  |                       explain_value
+---------------+------------------------------------------------------------
+ physical_plan | Projection_4, rows=1                                      +
+               | └── HashJoin_3, SEMI JOIN, user_id = user_id, rows=1      +
+               |     ├── LanceTableScan_1(build), path=users.lance, rows=4 +
+               |     └── LanceTableScan_2(probe), path=events.lance, rows=5+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN SELECT * FROM public.users ANTI JOIN public.events ON events.user_id = users.user_id;
+```
+
+```text
+  explain_key  |                     explain_value
+---------------+--------------------------------------------------------
+ physical_plan | HashJoin_3, ANTI JOIN, user_id = user_id, rows=0      +
+               | ├── LanceTableScan_1(build), path=events.lance, rows=5+
+               | └── LanceTableScan_2(probe), path=users.lance, rows=4 +
+               |
+(1 row)
+```
+
+- A cross join appears as `CrossProduct`, with the `WHERE` filter pushed into the corresponding scan node.
+- Set operations appear as a `Union` node with a scan on each side; `UNION` deduplication adds a grouping node on top of `Union`:
+
+```sql
+EXPLAIN SELECT tag FROM public.tags_a UNION SELECT tag FROM public.tags_b ORDER BY tag;
+```
+
+```text
+  explain_key  |                        explain_value
+---------------+-------------------------------------------------------------
+ physical_plan | OrderBy_6, Order By=tag ASC, rows=8                        +
+               | └── HashGroupBy_5, Groups=#0, rows=8                       +
+               |     └── Projection_4, rows=8                               +
+               |         └── Union_3                                        +
+               |             ├── LanceTableScan_1, path=tags_a.lance, rows=4+
+               |             └── LanceTableScan_2, path=tags_b.lance, rows=4+
+               |
+(1 row)
+```
+
+- `rows=` in the plan is an estimate; `EXPLAIN ANALYZE` gives actual rows. Do not write node names or statistics into assertions; verify shapes, filter placement and results.
+
+## 14. Errors and limits
+
+All error branches below are captured with `\set VERBOSITY sqlstate`, keeping only the SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42702
+SELECT user_id FROM public.events JOIN public.users ON events.user_id = users.user_id;
+-- ERROR: 42804
+SELECT * FROM public.events JOIN public.users ON events.user_id = users.nonexistent;
+-- ERROR: 42703
+SELECT * FROM public.events JOIN public.users USING (nope);
+-- ERROR: 42601
+SELECT * FROM public.events CROSS JOIN public.users ON events.user_id = users.user_id;
+```
+
+```text
+SET
+ERROR:  42702
+ERROR:  42804
+ERROR:  42703
+ERROR:  42601
+```
+
+| Scenario | Measured SQLSTATE | Handling |
+| --- | --- | --- |
+| Unqualified column exists on both sides | `42702` | Qualify with table name/alias, or use `USING` to merge the column |
+| `ON` names a column that does not exist | `42804` | Check the column name and table alias |
+| `USING` names a column missing on one side | `42703` | Columns in `USING` must exist on both sides |
+| `CROSS JOIN` with `ON` | `42601` | `CROSS JOIN` takes no condition; filter in `WHERE` |
+| `LEFT SEMI JOIN` / `LEFT ANTI JOIN` | `42601` | Write `SEMI JOIN` / `ANTI JOIN` without a direction prefix |
+| `SEMI`/`ANTI` without a join condition | `42601` | Require `ON` or `USING` |
+| `ASOF JOIN` with no inequality or more than one | `42804` | Put exactly one `>`/`>=`/`<`/`<=` condition in `ON`, add equality separately |
+| `LEFT ASOF JOIN` | `42601` | Write `ASOF LEFT JOIN` |
+| `NATURAL JOIN` with no same-name, same-type column | `42804` | Use explicit `JOIN ... ON` or `CROSS JOIN` |
+| Scalar subquery returns more than one row | `22P02` | Aggregate, add `LIMIT 1`, or make it a table subquery |
+| Set operation branches have different column counts | `42804` | Pad with `NULL::type` or use a `JOIN` |
+| `UNION` columns read back by the original type | cast to the common type | `CAST` explicitly before merging |
+| `ORDER BY` after a branch of a set operation | `42601` | `ORDER BY` only after the whole set operation |
+| `NOT IN` subquery result contains NULL | 0 rows (no error) | Use `NOT EXISTS` or `IS DISTINCT FROM` |
+
+- Error examples keep only the SQLSTATE; message text may change between versions, so scripts branch on the SQLSTATE.
+- Limits: `LEFT SEMI`, `LEFT ANTI` and `LEFT ASOF` are not supported spellings; `NATURAL JOIN` relies on same-name, same-type columns, do not force it when names differ; `POSITIONAL JOIN` joins by row order, not by key, and is not suited to business queries.
+
+## 15. Checklist
+
+| Check | Pass criteria |
+| --- | --- |
+| Join type | Inner, outer or semi/anti chosen correctly; retaining unmatched rows is justified |
+| Join condition | Explicit `JOIN ... ON` or `USING`; no comma join with a missing condition |
+| Column qualification | Same-name columns on both sides are qualified, or merged with `USING` |
+| Filter placement | Left-side filters in `WHERE`, match conditions in `ON` |
+| Semi/anti joins | `SEMI JOIN`/`ANTI JOIN` or `EXISTS`/`NOT EXISTS`; no `JOIN` + `DISTINCT` inflation |
+| NULL handling | `coalesce` fills missing values after outer joins; `count(*)` vs `count(column)` checked |
+| Subqueries | Scalar subqueries return at most one row; `IN`/`NOT IN` subqueries confirmed NULL-free, else use `EXISTS` |
+| Set operations | Same column count and order; `UNION` vs `UNION ALL`, `INTERSECT`/`EXCEPT` vs `ALL` chosen as needed |
+| Ordering | `ORDER BY` at the end or in an outer subquery; tie-breaker key added |
+| Plan check | Joins are `HashJoin`/`CrossProduct`, set operations are `Union`; verify shape and pushdown only |
+| Error branches | Ambiguous columns, unknown columns and invalid `SEMI`/`ASOF` forms branched by SQLSTATE |
+
+## 16. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Is `JOIN` different from `INNER JOIN`? | No; `JOIN` defaults to an inner join |
+| Why does `SELECT user_id` report ambiguity? | Both tables have `user_id`; qualify the table or merge with `USING (user_id)` |
+| Why does a right-table condition in `WHERE` drop left rows after `LEFT JOIN`? | `WHERE` filters the joined result, and right-side NULL rows fail `right_column IS NULL`-style conditions; put the right-side condition in `ON` to keep left rows |
+| After a left join, should I count with `count(*)` or `count(column)`? | To keep users without events, `count(*)` counts the NULL-padded row too; `count(right_column)` counts matches only |
+| Is `SEMI JOIN` equivalent to `EXISTS`? | Same semantics — test for a match without inflating rows; `EXISTS` can carry correlated conditions, `SEMI JOIN` expresses it as one join |
+| Why does a `NOT IN` subquery return no rows? | The subquery result contains NULL; switch to `NOT EXISTS` |
+| `UNION` or `UNION ALL`? | `UNION` when deduplication is needed; `UNION ALL` otherwise to avoid the deduplication cost |
+| Which branch names the set operation columns? | The first branch; later branch aliases cannot be used as outer `ORDER BY` names |
+| Which binds tighter, `INTERSECT` or `UNION`? | `INTERSECT`; same-level operators associate left to right; add parentheses when unsure |
+| How is `ASOF JOIN` different from a plain join? | `ON` needs one inequality and takes the nearest row satisfying it plus equality conditions; `ASOF LEFT JOIN` keeps unmatched rows |
+| Can `POSITIONAL JOIN` align by primary key? | No; it pairs by row position and depends on input row order |
+| Is it normal for a join to return more rows than both tables? | Yes: one-to-many or duplicate join keys inflate rows; check cardinality with `GROUP BY` or a unique key first |
+
+## 17. Clean up the example objects
+
+After the walkthrough, drop the tables the page used; the database stays for other pages to reuse:
+
+```sql
+USE analytics;
+DROP TABLE IF EXISTS public.users2;
+DROP TABLE IF EXISTS public.returns;
+DROP TABLE IF EXISTS public.events;
+DROP TABLE IF EXISTS public.users;
+DROP TABLE IF EXISTS public.tags_a;
+DROP TABLE IF EXISTS public.tags_b;
+```
+
+```text
+SET
+DROP TABLE
+DROP TABLE
+DROP TABLE
+DROP TABLE
+DROP TABLE
+DROP TABLE
+```
+
+- To clean up completely, run `DROP DATABASE analytics;` and then `PURGE DATABASE analytics;` for physical cleanup; lifecycle operations are covered in [Storage and lifecycle](/en/administration/storage-and-lifecycle/).
+
+## Related
+
+- [How SQL executes](/en/sql-language/how-sql-executes/): logical stage order and the relationship between `FROM` and `WHERE`.
+- [NULL complete guide](/en/sql-language/guides/null-semantics/): the `NOT IN` trap, NULL in joins, three-valued logic.
+- [Aggregates and window functions](/en/sql-language/guides/aggregation-and-window/): `GROUP BY`, `HAVING` and windows.
+- [Advanced query constructs complete guide](/en/sql-language/guides/advanced-query-constructs/): grouping sets, pivot, recursion, `LATERAL` and `QUALIFY`.
+- [Sorting, NULL placement and pagination complete guide](/en/sql-language/guides/sorting-and-pagination/): sort keys, pagination and `TopN`.
+- [Query tuning](/en/sql-language/query-tuning/) and [Reading plans with EXPLAIN](/en/sql-language/guides/explain-and-performance/): join order, pushdown and plan reading.
+- [Joining tables](/en/tutorial/joins/): the tutorial's basic join examples.
+- [SELECT](/en/sql-language/dml/select/): full syntax and parameters of `SELECT`.
+- [Error codes](/en/appendixes/errors/): SQLSTATE classes and handling.

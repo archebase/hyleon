@@ -1,0 +1,686 @@
+---
+title: Sequences complete guide
+description: "Sequence creation options, number-drawing functions, wrap-around and overflow errors, transaction boundaries, system catalog shape, range allocation and migration, all with measured output."
+sidebar:
+  order: 16
+---
+
+## Scope
+
+This page covers sequences end to end: every `CREATE SEQUENCE` option, the `nextval`, `currval` and `setval` functions, wrap-around and overflow errors, the `is_called` behaviour of `setval`, how sequences behave inside transactions, the shape of `pg_catalog.pg_sequences`, batch range allocation and the dependency check before a drop. Every example shows output captured with `psql -X -P pager=off`.
+
+- Statement syntax and parameters: [CREATE SEQUENCE](/en/sql-language/ddl/create-sequence/), [ALTER SEQUENCE](/en/sql-language/ddl/alter-sequence/), [DROP SEQUENCE](/en/sql-language/ddl/drop-sequence/).
+- Function signatures and examples: [Sequence functions](/en/sql-language/functions-and-operators/sequence/).
+- Shortest hands-on path: [Sequences](/en/tutorial/sequences/).
+- Transaction boundaries and failure handling: [Transactions and write semantics](/en/sql-language/guides/transactions/).
+- SQLSTATE meanings and classes: [Error codes](/en/appendixes/errors/).
+
+Examples run in the `analytics` database under the `public` schema and only use sequences such as `sq_demo`, `sq_opts` and `sq_ovf`. Each section creates and clears its own objects, so it can be rerun on its own; output is captured with `psql -X -P pager=off` and trailing spaces stripped. Create the database and switch first:
+
+```sql
+\set VERBOSITY sqlstate
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+```
+
+## What a sequence is
+
+A sequence is a standalone named object that hands out integers in steps of its increment; it is not bound to any table, and a value is drawn explicitly with `nextval`. The definition records only the start, increment, bounds and whether it wraps; the current value advances separately.
+
+| Concept | Meaning | How to inspect |
+| --- | --- | --- |
+| Start `start_value` | Candidate value for the first draw; default `1` | `pg_sequences.start_value` |
+| Increment `increment_by` | Amount added per advance; may be negative; default `1` | `pg_sequences.increment_by` |
+| Lower bound `min_value` | Smallest value allowed; default `1` | `pg_sequences.min_value` |
+| Upper bound `max_value` | Largest value allowed; default `9223372036854775807` | `pg_sequences.max_value` |
+| Wrap `cycle` | Whether the value returns to the other end at a bound | `pg_sequences.cycle` |
+| Current value `last_value` | Most recently drawn value; empty before the first draw | `pg_sequences.last_value` |
+
+- A sequence lives in a schema inside the current catalog; its name resolves through `search_path`, and cross-catalog use requires `<catalog>.<schema>.<sequence>`.
+- A sequence does not enforce uniqueness: a duplicate primary key overwrites the row; uniqueness relies on table constraints, `ON CONFLICT` or strict unique mode.
+- Drawn values do not roll back with transactions; sequence definitions (`CREATE`/`DROP SEQUENCE`) do roll back inside explicit transactions, as described under transaction boundaries.
+
+## Creating a sequence
+
+The simplest sequence only needs a name; the rest takes defaults: start `1`, increment `1`, lower bound `1`, upper bound the signed 64-bit maximum, no wrap. Create one and immediately check its shape in `pg_catalog.pg_sequences`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_inspect;
+CREATE SEQUENCE public.sq_inspect START 10 INCREMENT 2 MAXVALUE 100;
+SELECT sequencename, start_value, min_value, max_value, increment_by, cycle, last_value
+FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_inspect';
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ sequencename | start_value | min_value | max_value | increment_by | cycle | last_value
+--------------+-------------+-----------+-----------+--------------+-------+------------
+ sq_inspect   |          10 |         1 |       100 |            2 | f     |
+(1 row)
+```
+
+- `last_value` is empty before the first draw: the sequence has not advanced yet, so there is no current value.
+- Without `MINVALUE` the lower bound defaults to `1`; set it together with a negative increment, otherwise stepping down from `1` is blocked by the lower bound.
+- Invalid option combinations fail during parsing with `42601`, for example `START 1 MINVALUE 10`, `INCREMENT 0` or `MINVALUE 1 MAXVALUE -1`.
+- Creating a second sequence with the same name reports `42P07`; `IF NOT EXISTS` skips an existing object without checking its parameters.
+
+## Drawing numbers
+
+All three functions take the qualified sequence name (`'<schema>.<sequence>'` or `'<catalog>.<schema>.<sequence>'`) and return `BIGINT`:
+
+| Function | Purpose | Advances |
+| --- | --- | --- |
+| `nextval('schema.seq')` | Returns the next value and advances the sequence | Yes |
+| `currval('schema.seq')` | Returns the value most recently drawn in this session | No |
+| `setval('schema.seq', value)` | Sets the current value to a given value | No |
+
+- Each `nextval` call advances once; several `nextval` calls in one query draw in the order written.
+- `currval` depends on the last draw for the sequence; before any draw it is empty or reports an error, so draw first.
+- `setval` returns the value passed in; it changes the most recent value but does not advance.
+- Arguments are string literals; a wrong argument count reports `42883`, and a missing sequence reports `42P01`.
+
+### nextval and currval
+
+For a sequence starting at `10` with increment `2`, two `nextval` calls return `10` and then `12`, and `currval` reads back the most recent value `12`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_demo;
+CREATE SEQUENCE public.sq_demo START 10 INCREMENT 2;
+SELECT nextval('public.sq_demo') AS first_value;
+SELECT nextval('public.sq_demo') AS second_value;
+SELECT currval('public.sq_demo') AS current_value;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ first_value
+-------------
+          10
+(1 row)
+
+ second_value
+--------------
+           12
+(1 row)
+
+ current_value
+---------------
+            12
+(1 row)
+```
+
+- `currval` does not advance: reading it twice returns the same value.
+- Drawing a number needs no column or table; `SELECT nextval(...)` alone is enough to test a sequence.
+- Putting `nextval` and `currval` side by side in one `SELECT` advances by evaluation order, so do not rely on the order of sibling columns.
+
+### setval and is_called
+
+`setval` has two overloads: `setval('schema.seq', value)` sets the most recent value and treats it as already drawn, so the next `nextval` returns value; a third argument of `false` marks the value as not yet drawn, so the next `nextval` still returns value. Create the sequence, jump to `100`, then rewind to `50` with `is_called = false`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_setval;
+CREATE SEQUENCE public.sq_setval START 10 INCREMENT 2;
+SELECT setval('public.sq_setval', 100) AS set_to;
+SELECT nextval('public.sq_setval') AS next_after_set;
+SELECT setval('public.sq_setval', 50, false) AS set_uncalled;
+SELECT nextval('public.sq_setval') AS next_after_uncalled;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ set_to
+--------
+    100
+(1 row)
+
+ next_after_set
+----------------
+            102
+(1 row)
+
+ set_uncalled
+--------------
+           50
+(1 row)
+
+ next_after_uncalled
+---------------------
+                  50
+(1 row)
+```
+
+- After `setval('seq', 100)`, the next `nextval` returns `100 + increment`, because `100` counts as drawn.
+- After `setval('seq', 50, false)`, the first `nextval` returns `50` itself and the second returns `50 + increment`.
+- The value passed to `setval` must stay within `[min_value, max_value]`, or it reports `22003`.
+- `setval` is not rolled back: changing the value inside a transaction and issuing `ROLLBACK` leaves the sequence where it was set.
+
+### Using sequence values in a table
+
+A column default can call `nextval`; one number is drawn per inserted row. Bind `id` to the sequence at table creation, insert two rows and read them back ordered by `id`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.sq_t;
+DROP SEQUENCE IF EXISTS public.sq_id;
+CREATE SEQUENCE public.sq_id START 1 INCREMENT 1;
+CREATE TABLE public.sq_t (id BIGINT DEFAULT nextval('public.sq_id'), label VARCHAR);
+INSERT INTO public.sq_t (label) VALUES ('a'), ('b');
+SELECT id, label FROM public.sq_t ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+DROP SEQUENCE
+CREATE SEQUENCE
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+ id | label
+----+-------
+  1 | a
+  2 | b
+(2 rows)
+```
+
+- `DEFAULT nextval(...)` evaluates on every insert; omitting `id` draws the next number automatically.
+- A multi-row insert draws once per row; row order does not map to range order, so use `ORDER BY` when order matters.
+- Supplying `id` explicitly does not advance the sequence; mixing both ways risks colliding ranges.
+- Create the sequence before the table; the name in `DEFAULT` must resolve at insert time.
+
+## Increment, bounds and wrap-around
+
+`INCREMENT` sets the step, `MINVALUE`/`MAXVALUE` set the allowed interval, and `CYCLE` decides whether the value returns to the other end at a bound. This sequence starts at `5`, increments by `3`, spans `[1, 20]` and wraps; after eight draws it reaches the upper bound `20` and wraps to `1`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_opts;
+CREATE SEQUENCE public.sq_opts START 5 INCREMENT 3 MINVALUE 1 MAXVALUE 20 CYCLE;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+SELECT nextval('public.sq_opts') AS v;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ v
+---
+ 5
+(1 row)
+
+ v
+---
+ 8
+(1 row)
+
+ v
+----
+ 11
+(1 row)
+
+ v
+----
+ 14
+(1 row)
+
+ v
+----
+ 17
+(1 row)
+
+ v
+----
+ 20
+(1 row)
+
+ v
+---
+ 1
+(1 row)
+
+ v
+---
+ 4
+(1 row)
+```
+
+- The first value after wrapping lands inside the interval: after the upper bound `20` it returns to `1` and continues by step `3`.
+- At the upper bound (positive increment) or lower bound (negative increment) without `CYCLE`, the next draw reports `2200H` and the sequence stays at the boundary.
+- A negative increment with `MINVALUE`/`MAXVALUE` counts down; for example `START 1 INCREMENT -1 MINVALUE -2 MAXVALUE 1 CYCLE` yields `1, 0, -1, -2, 1, ...`.
+- `NO CYCLE` is the default; writing `NO MINVALUE` / `NO MAXVALUE` returns to the default bounds.
+
+## Overflow and errors
+
+### Drawing past the bound
+
+Run the overflow case on a sequence with upper bound `2` and no wrap; `\set VERBOSITY sqlstate` keeps only SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_ovf;
+CREATE SEQUENCE public.sq_ovf START 1 INCREMENT 1 MAXVALUE 2;
+SELECT nextval('public.sq_ovf') AS v;
+SELECT nextval('public.sq_ovf') AS v;
+-- ERROR: 2200H
+SELECT nextval('public.sq_ovf') AS third;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ v
+---
+ 1
+(1 row)
+
+ v
+---
+ 2
+(1 row)
+
+ERROR:  2200H
+```
+
+- After the overflow, `last_value` stays at the upper bound `2`; enable `CYCLE` or rebuild within allowed bounds to continue drawing.
+- When pairing with `setval`, first confirm the current value has not reached the boundary.
+
+### setval out of range, missing object and duplicate name
+
+Put `setval` out of range, a missing sequence and a duplicate name into one block; the sequence `sq_ovf` is created in the block itself so it also runs on its own:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_ovf;
+CREATE SEQUENCE public.sq_ovf START 1 INCREMENT 1 MAXVALUE 2;
+-- ERROR: 22003
+SELECT setval('public.sq_ovf', 99);
+-- ERROR: 42P01
+SELECT nextval('public.no_such_seq');
+-- ERROR: 42P07
+CREATE SEQUENCE public.sq_ovf;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ERROR:  22003
+ERROR:  42P01
+ERROR:  42P07
+```
+
+| Symptom | SQLSTATE | Trigger | Handling |
+| --- | --- | --- | --- |
+| Drawing past a bound | `2200H` | Reached `MAXVALUE` (forward) or `MINVALUE` (backward) without `CYCLE` | Raise the bound or add `CYCLE`; or rebuild the sequence |
+| `setval` out of range | `22003` | Value below `MINVALUE` or above `MAXVALUE` | Move the value inside the interval |
+| Sequence missing | `42P01` | The name passed to `nextval`/`currval`/`setval` does not resolve | Check schema, catalog qualification and whether it was dropped |
+| Duplicate sequence | `42P07` | Repeating `CREATE SEQUENCE` | Rename, drop first, or use `IF NOT EXISTS` |
+| Wrong argument count | `42883` | `nextval()` or extra arguments | Pass one name string as the signature says |
+| Invalid option combination | `42601` | `START` below `MINVALUE`, increment `0`, `MINVALUE >= MAXVALUE` | Fix parameters per the parse-time rules |
+
+## Inspecting sequences
+
+`pg_catalog.pg_sequences` lists sequences by schema; with no schema qualifier it is not filtered by the current catalog, and `information_schema` has no sequence view.
+
+### Before and after a draw
+
+Create a sequence and read `last_value` before and after one draw; before any draw `last_value IS NULL` is true:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_see;
+CREATE SEQUENCE public.sq_see START 10 INCREMENT 2 MAXVALUE 100;
+SELECT sequencename, last_value IS NULL AS taken FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_see';
+SELECT nextval('public.sq_see') AS v;
+SELECT sequencename, last_value FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_see';
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ sequencename | taken
+--------------+-------
+ sq_see       | t
+(1 row)
+
+ v
+----
+ 10
+(1 row)
+
+ sequencename | last_value
+--------------+------------
+ sq_see       |         10
+(1 row)
+```
+
+- `pg_sequences` columns include `schemaname`, `sequencename`, `sequenceowner`, `data_type`, `start_value`, `min_value`, `max_value`, `increment_by`, `cycle`, `cache_size` and `last_value`.
+- Before any draw `last_value` is empty; test it with `IS NULL` rather than comparing or doing arithmetic on it.
+- After `setval(..., false)` the column does not change; the next `nextval` writes the new value.
+- Querying `information_schema` for sequences reports `42P01`; use `pg_catalog.pg_sequences` for sequence lookup.
+
+### Cross-catalog qualified names
+
+`pg_catalog.pg_sequences` is an instance-wide view and is not filtered by the current catalog, while the name resolution of a sequence still follows the session catalog's `search_path`. Create `sq_scope` in `analytics`, switch to `hyleon` and see `pg_sequences` still lists it, but only the fully qualified name can draw across catalogs:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_scope;
+CREATE SEQUENCE public.sq_scope START 42;
+SELECT nextval('analytics.public.sq_scope') AS qualified_value;
+USE hyleon;
+SELECT sequencename, start_value, last_value FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_scope';
+-- ERROR: 42P01
+SELECT nextval('public.sq_scope') AS unqualified_in_hyleon;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ qualified_value
+-----------------
+              42
+(1 row)
+
+SET
+ sequencename | start_value | last_value
+--------------+-------------+------------
+ sq_scope     |          42 |         42
+(1 row)
+
+ERROR:  42P01
+```
+
+- `pg_sequences` shows sequences from every catalog; `schemaname` distinguishes only schema, not catalog, so same-named sequences across catalogs need the session's catalog to disambiguate.
+- Cross-catalog drawing must use `<catalog>.<schema>.<sequence>`; writing only `<schema>.<sequence>` resolves in the catalog of the current `USE`, and reports `42P01` if that catalog has no such sequence.
+- A sequence can only be created in the current catalog; to create one elsewhere, `USE <catalog>` first.
+
+## Transaction boundaries
+
+A sequence has two kinds of state that behave oppositely inside transactions:
+
+| State | Behaviour in a transaction |
+| --- | --- |
+| Sequence definition (`CREATE`/`DROP SEQUENCE`) | Commits or rolls back with the transaction; after rollback the object is restored or gone |
+| Drawn values (`nextval`/`setval`) | Effective immediately; rollback does not return allocated values |
+
+### Drawn values do not roll back
+
+Draw `1` inside a transaction and `ROLLBACK`; the next `nextval` returns `2`, with the skipped number not restored:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_rollback;
+CREATE SEQUENCE public.sq_rollback START 1;
+BEGIN;
+SELECT nextval('public.sq_rollback') AS inside_value;
+ROLLBACK;
+SELECT nextval('public.sq_rollback') AS after_rollback;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+BEGIN
+ inside_value
+--------------
+            1
+(1 row)
+
+ROLLBACK
+ after_rollback
+----------------
+              2
+(1 row)
+```
+
+- Drawn values do not roll back: numbers drawn by a failed transaction are lost, which is a common source of gaps in numbering.
+- `setval` takes effect immediately like `nextval` and is not rolled back either.
+- When contiguous numbering matters, record ranges in the application; otherwise accept gaps and use business numbering rules.
+
+### Sequence definitions do roll back
+
+`CREATE SEQUENCE` inside a transaction is visible in that transaction and disappears after `ROLLBACK` (`count_star()` returns `0`); `DROP SEQUENCE` is invisible in the transaction and restored after `ROLLBACK`. This block demonstrates creation and rollback:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_tx_ddl;
+BEGIN;
+CREATE SEQUENCE public.sq_tx_ddl START 1;
+SELECT count(*) AS inside_tx FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_tx_ddl';
+ROLLBACK;
+SELECT count(*) AS after_tx FROM pg_catalog.pg_sequences WHERE sequencename = 'sq_tx_ddl';
+```
+
+```text
+SET
+DROP SEQUENCE
+BEGIN
+CREATE SEQUENCE
+ inside_tx
+-----------
+         1
+(1 row)
+
+ROLLBACK
+ after_tx
+----------
+        0
+(1 row)
+```
+
+- Sequence definitions roll back: creating and dropping a sequence inside one transaction returns to the pre-transaction state on rollback.
+- Other object DDL such as `CREATE/DROP TABLE` commits or rolls back with the transaction like sequence DDL; database-level DDL, `RESTORE`, `PURGE` and maintenance statements return `0A000` inside explicit transactions, see [Transactions and write semantics](/en/sql-language/guides/transactions/).
+- Renaming and parameter changes are not supported: `ALTER SEQUENCE` reports `0A000` directly, so rebuild the sequence with new parameters.
+
+## Range allocation
+
+For bulk writes, draw a batch of numbers up front and distribute them; this saves round trips and makes records and compensation possible:
+
+1. Confirm the sequence's current value and the business table state.
+2. Draw a start value (`nextval`) and compute the range from the increment.
+3. Record range bounds, batch and time in the application.
+4. Bind the range to bulk write parameters and commit.
+5. Re-read written row counts and range usage after commit.
+6. Keep unused numbers on record so the next allocation does not reuse them.
+
+### Batch ranges aligned to the increment
+
+Set the increment to the batch size so one `nextval` yields a whole range by offset. Create a sequence with increment `5` starting at `100`, draw once and write three rows by offset:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.sq_batch;
+DROP SEQUENCE IF EXISTS public.sq_batch_seq;
+CREATE SEQUENCE public.sq_batch_seq START 100 INCREMENT 5;
+SELECT nextval('public.sq_batch_seq') AS batch_start;
+CREATE TABLE public.sq_batch (id BIGINT, label VARCHAR);
+INSERT INTO public.sq_batch VALUES (100, 'x'), (105, 'y'), (110, 'z');
+SELECT id, label FROM public.sq_batch ORDER BY id;
+```
+
+```text
+SET
+DROP TABLE
+DROP SEQUENCE
+CREATE SEQUENCE
+ batch_start
+-------------
+         100
+(1 row)
+
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id  | label
+-----+-------
+ 100 | x
+ 105 | y
+ 110 | z
+(3 rows)
+```
+
+- Align range size with the increment: with the increment equal to the batch size, one `nextval` plus offsets gives the whole range without per-row draws.
+- A failed draw or rolled-back transaction leaves gaps; record ranges somewhere verifiable so retries continue from the record.
+- When several sessions share a sequence, their ranges interleave; uniqueness holds, contiguity does not.
+
+## Altering and dropping
+
+In the current version `ALTER SEQUENCE` reports `0A000` after parsing: neither renaming nor parameter changes are supported, so changing parameters means rebuilding.
+
+### Limits of ALTER SEQUENCE
+
+Create a sequence and try `ALTER SEQUENCE` twice; both forms report `0A000`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_alt;
+CREATE SEQUENCE public.sq_alt START 1;
+-- ERROR: 0A000
+ALTER SEQUENCE public.sq_alt INCREMENT BY 5;
+-- ERROR: 0A000
+ALTER SEQUENCE public.sq_alt RENAME TO sq_alt2;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ERROR:  0A000
+ERROR:  0A000
+```
+
+- Drop with `DROP SEQUENCE`; a missing name reports `42P01`, and `IF EXISTS` succeeds silently.
+- Only one sequence can be dropped per statement; a name list reports `0A000`. Both `CASCADE` and `RESTRICT` are accepted and nothing cascades today.
+- Dropping a sequence does not undo values already allocated; a `DEFAULT` or application write that depends on it reports `42P01` on the next draw.
+- Rebuilding after a drop restarts at `START` and may reuse old numbers; to continue numbering, `setval` the start beyond the largest used value first.
+
+### Drop and recreate
+
+Create a sequence, draw once, drop it and then `nextval` reports `42P01`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP SEQUENCE IF EXISTS public.sq_drop;
+CREATE SEQUENCE public.sq_drop START 1;
+SELECT nextval('public.sq_drop') AS v;
+DROP SEQUENCE public.sq_drop;
+-- ERROR: 42P01
+SELECT nextval('public.sq_drop') AS after_drop;
+```
+
+```text
+SET
+DROP SEQUENCE
+CREATE SEQUENCE
+ v
+---
+ 1
+(1 row)
+
+DROP SEQUENCE
+ERROR:  42P01
+```
+
+- Drawing after a drop reports `42P01` rather than silently returning `0`; values already written to business tables remain.
+- `DROP SEQUENCE` also rolls back inside an explicit transaction: drop it in a transaction and roll back, and both the sequence and its `last_value` are restored.
+
+## Cleanup
+
+Sequences and helper tables used by the examples need cleanup; the following statements can be rerun:
+
+```sql
+DROP SEQUENCE IF EXISTS public.sq_demo;
+DROP SEQUENCE IF EXISTS public.sq_setval;
+DROP SEQUENCE IF EXISTS public.sq_opts;
+DROP SEQUENCE IF EXISTS public.sq_ovf;
+DROP SEQUENCE IF EXISTS public.sq_inspect;
+DROP SEQUENCE IF EXISTS public.sq_id;
+DROP SEQUENCE IF EXISTS public.sq_rollback;
+DROP SEQUENCE IF EXISTS public.sq_tx_ddl;
+DROP SEQUENCE IF EXISTS public.sq_alt;
+DROP SEQUENCE IF EXISTS public.sq_see;
+DROP SEQUENCE IF EXISTS public.sq_scope;
+DROP SEQUENCE IF EXISTS public.sq_batch_seq;
+DROP SEQUENCE IF EXISTS public.sq_drop;
+DROP TABLE IF EXISTS public.sq_t;
+DROP TABLE IF EXISTS public.sq_batch;
+```
+
+```text
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP SEQUENCE
+DROP TABLE
+DROP TABLE
+```
+
+## Related
+
+- [CREATE SEQUENCE](/en/sql-language/ddl/create-sequence/)
+- [ALTER SEQUENCE](/en/sql-language/ddl/alter-sequence/)
+- [DROP SEQUENCE](/en/sql-language/ddl/drop-sequence/)
+- [Sequence functions](/en/sql-language/functions-and-operators/sequence/)
+- [Sequences (tutorial)](/en/tutorial/sequences/)
+- [Transactions and write semantics](/en/sql-language/guides/transactions/)
+- [Error codes](/en/appendixes/errors/)

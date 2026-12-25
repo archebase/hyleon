@@ -1,0 +1,572 @@
+---
+title: 传感器帧序列质量规则实测
+description: "按帧序列量出传感器录制的质量：帧率与时间轴单调性、采样率与时间覆盖、帧索引连续性、左右时差与三路时间离散、相邻重复、轨迹与手部关键点平滑度，最后把六条规则合成一张报告，附边界输入、错误分支与清理。"
+sidebar:
+  order: 83
+---
+
+## 本页范围
+
+一份机器人录制里，真正要回答的问题往往不是“数据在不在”，而是“这串帧能不能信”：帧率稳不稳、时间戳有没有倒退、帧索引有没有跳号、视频与深度是不是同一瞬间、姿态轨迹有没有跳变、相邻帧是不是重复。Hyleon 把这些检查做成一组**按帧聚合函数**：一行输入是一帧，聚合返回一个结构化指标，值怎么解释由调用方决定。
+
+本页用一张五帧的 `public.frames` 表串起这组函数，每一节先给可执行的 SQL，再给 `psql -X -P pager=off` 捕获并去掉行尾空格的实测输出：帧率与时间轴（`frame_rate_stats`、`timestamp_axis_stats`）、采样率与时间覆盖（`sample_rate_stats`、`timestamp_coverage`）、帧索引连续性（`index_continuity`）、时差与三路离散（`stamp_pair_delta`、`stamp_spread`）、相邻重复（`adjacent_duplicate_stats`），以及两个平滑度聚合（`trajectory_smoothness`、`hand_keypoints_smoothness`）；最后把六条规则合成一张质量报告，再给边界输入与错误分支。
+
+- 逐函数签名与示例：本页用到的聚合分属三组——[聚合函数](/sql-language/functions-and-operators/aggregation/)（时间轴、采样率、覆盖、帧索引、相邻重复与轨迹平滑度）、[图像视频函数](/sql-language/functions-and-operators/image-video/)（帧率统计）与[感知几何函数](/sql-language/functions-and-operators/perception-geometry/)（手部关键点平滑度、时差与三路离散）。
+- 媒体与几何业务域函数的组合用法：[图像、视频与 MCAP 函数](/sql-language/function-guides/domain-functions-media/)、[深度、立体与感知几何函数](/sql-language/function-guides/domain-functions-geometry/)。
+- 录制文件与容器元数据：[图像、视频与 MCAP 函数](/sql-language/function-guides/domain-functions-media/)；时间序列统计写法：[时间序列分析指南](/sql-language/guides/time-series/)。
+- 数据质量规则的一般做法（重复、空值、取值域与离群值）：[数据质量校验与异常筛查实测](/tutorial/data-quality/)。
+- 错误码含义：[错误码](/appendixes/errors/)；窗口与帧语义：[聚合与窗口函数](/sql-language/guides/aggregation-and-window/)。
+
+示例在 `analytics` 库的 `public` schema 下执行；先删掉同名旧库再重建，整页可以重跑。`frame_index`（从 0 起递增的帧号）、`source_frame_index`（源数据里的帧号）与各类时间戳都是示例数据里预先埋好的值，正文只解释指标怎么来，不依赖某个实例。输出由 `psql -X -P pager=off` 捕获，错误示例先执行 `\set VERBOSITY sqlstate`，只保留 SQLSTATE。
+
+## 1. 准备示例库与帧序列表
+
+整页共用一张 `public.frames` 表，五帧覆盖六类质量规则要看的字段：`frame_index` 在第 5 帧从 3 跳到 5（缺 4），`source_frame_index` 与之同步；`pose_ns` 在第 2 帧比视频晚 5 毫秒、在第 4 帧晚 4 毫秒；`joint_reference` 是一列 `DOUBLE[]`，用来演示相邻重复；`position` 与 `orientation` 是轨迹平滑度的输入。先清掉旧库、重建 `analytics` 并建表写入：
+
+```sql
+\set VERBOSITY sqlstate
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+DROP TABLE IF EXISTS public.frames;
+PURGE TABLE IF EXISTS public.frames;
+CREATE TABLE public.frames (
+  frame_id BIGINT,
+  frame_index BIGINT,
+  source_frame_index BIGINT,
+  ts_s DOUBLE,
+  ts_ns BIGINT,
+  video_ns BIGINT,
+  depth_ns BIGINT,
+  pose_ns BIGINT,
+  position DOUBLE[],
+  orientation DOUBLE[],
+  joint_reference DOUBLE[],
+  keypoints DOUBLE[],
+  keypoints_ok BOOLEAN
+);
+INSERT INTO public.frames VALUES
+  (1, 0, 0, 0.0,      1000000000, 1000000000, 1000000000, 1000000000, [0.0, 0.0, 0.0],  [0.0, 0.0, 0.0, 1.0],       [1.0, 1.0, 1.0], [1.0, 2.0, 3.0], true),
+  (2, 1, 1, 1.0/30,   1033333333, 1033333333, 1033333333, 1038333333, [0.01, 0.0, 0.0], [0.0, 0.0, 0.05, 0.999],  [1.0, 1.0, 1.0], [1.0, 2.0, 3.0], true),
+  (3, 2, 2, 2.0/30,   1066666666, 1066666666, 1066666666, 1066666666, [0.02, 0.0, 0.0], [0.0, 0.0, 0.1, 0.995],   [1.0, 2.0, 1.0], [1.0, 2.0, 4.0], true),
+  (4, 3, 3, 3.0/30,   1100000000, 1100000000, 1100000000, 1104000000, [0.03, 0.0, 0.0], [0.0, 0.0, 0.15, 0.989],  [1.0, 2.0, 1.0], [1.0, 2.0, 3.0], true),
+  (5, 5, 5, 5.0/30,   1166666666, 1166666666, 1166666666, 1166666666, [0.05, 0.0, 0.0], [0.0, 0.0, 0.25, 0.968],  [1.0, 2.0, 1.0], [1.0, 2.0, 3.0], true);
+SELECT frame_id, frame_index, source_frame_index FROM public.frames ORDER BY frame_id;
+```
+
+```text
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     5
+(1 row)
+
+INSERT 0 5
+ frame_id | frame_index | source_frame_index
+----------+-------------+--------------------
+        1 |           0 |                  0
+        2 |           1 |                  1
+        3 |           2 |                  2
+        4 |           3 |                  3
+        5 |           5 |                  5
+(5 rows)
+```
+
+- `CREATE DATABASE`、`DROP DATABASE`、`PURGE DATABASE` 返回单行 `ok` 结果集；`USE` 返回 `SET`；`DROP TABLE` 返回命令标签；`CREATE TABLE` 返回 `Count` 结果集加命令标签；`INSERT` 返回 `Count` 结果集加 `INSERT 0 5`。
+- 最后一列 `frame_index` 依次是 0、1、2、3、5：第 4 帧缺号，后面的连续性检查就是靠它看出跳号；`source_frame_index` 与之一致。
+- 时间戳列有三组：`ts_s`（秒的浮点，给帧率与时间轴）、`ts_ns`（纳秒整数，给采样率与覆盖）、`video_ns`/`depth_ns`/`pose_ns`（三路传感器各自的纳秒时间戳，给时差与三路离散）。
+- 示例里的数值是确定的；换一份录制时，这些列换成真实值，指标的含义不变。
+
+## 2. 帧率与时间轴：frame_rate_stats 与 timestamp_axis_stats
+
+`frame_rate_stats(时间戳秒, 离群容差比例)` 看相邻帧的间隔：返回 `rows`、`dt_median_s`（间隔中位数）、`fps_median`（由间隔中位数换出的帧率）、`fps_effective`（首末时间戳与帧数算出的有效帧率）与 `dt_outlier_ratio`（与中位数相差超过容差比例的间隔占比）。容差比例取 0.2 表示间隔偏离中位数 20% 以上算离群：
+
+```sql
+USE analytics;
+SELECT
+  r.rows,
+  round(r.dt_median_s, 6) AS dt_median_s,
+  round(r.fps_median, 3) AS fps_median,
+  round(r.fps_effective, 3) AS fps_effective,
+  round(r.dt_outlier_ratio, 3) AS dt_outlier_ratio
+FROM (SELECT frame_rate_stats(ts_s, 0.2) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ rows | dt_median_s | fps_median | fps_effective | dt_outlier_ratio
+------+-------------+------------+---------------+------------------
+    5 |    0.033333 |         30 |            24 |             0.25
+(1 row)
+```
+
+- 五帧里有四个相邻间隔，三个是 1/30 秒、一个是 2/30 秒（第 5 帧跳过 4/30）；中位间隔是 1/30 秒，所以 `fps_median` 是 30，而有效帧率按 (N-1)/首末跨度 算出是 24，`dt_outlier_ratio` 是四分之一（四个间隔里那一个 2/30 偏离中位数 100%，超过 20% 的容差）。
+- 中位数按间隔排序后取中间值；只有一行、两行，或时间戳全部相同时返回 `nan`，那是“算不出来”，不是错误（见第 10 节）。
+- 容差比例由调用方给：同一个流换一个容差，`dt_outlier_ratio` 就会变，正文不做固定断言。
+
+`timestamp_axis_stats(秒时间戳, 纳秒时间戳, 容差比例)` 同时看两条时间轴：秒轴是否单调、纳秒轴有没有回退、每个时间戳相对标称帧率偏离容差多少。容差比例 0.5 表示允许偏离一个帧间隔的一半：
+
+```sql
+USE analytics;
+SELECT
+  r.non_monotonic,
+  r.first_non_monotonic,
+  r.ns_regressions,
+  r.over_tolerance,
+  round(r.fps, 3) AS fps,
+  round(r.tolerance_ms, 3) AS tolerance_ms,
+  round(r.max_deviation_ms, 3) AS max_deviation_ms
+FROM (SELECT timestamp_axis_stats(ts_s, ts_ns, 0.5) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ non_monotonic | first_non_monotonic | ns_regressions | over_tolerance | fps | tolerance_ms | max_deviation_ms
+---------------+---------------------+----------------+----------------+-----+--------------+------------------
+             0 |                  -1 |              0 |              0 |  30 |       16.667 |                0
+(1 row)
+```
+
+- 这一份数据里两条时间轴都单调、纳秒轴没有回退（`ns_regressions` 为 0），所以 `non_monotonic` 与 `over_tolerance` 都是 0，`first_non_monotonic` 为 -1 表示“没有发现”。
+- 标称帧率由秒轴算出，`fps` 为 30；容差 16.667 毫秒是半个帧间隔（1000 / 30 / 2）。
+- 秒轴与纳秒轴要对应同一个流：`ts_s` 与 `ts_ns` 分别来自两份时间戳时，先统一到同一基准再算。
+
+## 3. 采样率与时间覆盖：sample_rate_stats 与 timestamp_coverage
+
+`sample_rate_stats(纳秒时间戳, 标称频率)` 从纳秒时间戳反推实际采样率：返回 `samples`（样本数）、`ranges`（连续区间数）、`usable_ranges`（足够长、能测出频率的区间数）、`measured_hz`、`range_hz_min`、`range_hz_max` 与 `missing_ratio`（缺失比例）。标称频率给 30：
+
+```sql
+USE analytics;
+SELECT
+  r.samples,
+  r.ranges,
+  r.usable_ranges,
+  round(r.measured_hz, 3) AS measured_hz,
+  round(r.missing_ratio, 3) AS missing_ratio
+FROM (SELECT sample_rate_stats(ts_ns, 30.0) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ samples | ranges | usable_ranges | measured_hz | missing_ratio
+---------+--------+---------------+-------------+---------------
+       5 |      1 |             1 |          24 |           0.2
+(1 row)
+```
+
+- `samples` 为 5，`ranges` 为 1：五个时间戳落在同一个连续区间里；`measured_hz` 是 24、`missing_ratio` 是 0.2，对应第 5 帧跳过的那个 1/30 秒。
+- 标称频率只用来判断“缺了多少”：按标称频率应在该时长内出现的间隔数减去实际间隔数，再除以应有间隔数。
+- 时间戳要递增；乱序的输入先排序，否则得到的是“不连续”而不是“频率”。
+
+`timestamp_coverage(纳秒时间戳, 窗口起点, 窗口终点)` 看样本在时间窗口里有没有对齐首尾：返回 `samples`、`ranges`、`head_gap_ms`（第一个样本离窗口起点的缺口）与 `tail_gap_ms`（最后一个样本离窗口终点的缺口）。这里窗口取第一个样本到最后一个样本：
+
+```sql
+USE analytics;
+SELECT
+  r.samples,
+  r.ranges,
+  round(r.head_gap_ms, 3) AS head_gap_ms,
+  round(r.tail_gap_ms, 3) AS tail_gap_ms
+FROM (SELECT timestamp_coverage(ts_ns, 1000000000, 1166666666) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ samples | ranges | head_gap_ms | tail_gap_ms
+---------+--------+-------------+-------------
+       5 |      1 |           0 |           0
+(1 row)
+```
+
+- 窗口起点与终点正好是首末样本的时间戳，所以两个缺口都是 0、`ranges` 为 1。
+- 把窗口换成一段比样本更长的区间，`head_gap_ms` 与 `tail_gap_ms` 就会变大——这正是“这卷录制的第一帧/最后一帧有没有落在时间窗内”的检查。
+
+## 4. 帧索引连续性：index_continuity
+
+`index_continuity(frame_index, source_frame_index)` 检查帧号是否连续：返回 `rows`、`frame_index_mismatches`（帧号与行序号错位的次数）、`source_frame_index_mismatches`（源帧号错位的次数）、`first_bad_frame`、`first_bad_source_frame` 与 `has_source`（有没有源帧号列）：
+
+```sql
+USE analytics;
+SELECT
+  r.rows,
+  r.frame_index_mismatches,
+  r.source_frame_index_mismatches,
+  r.first_bad_frame,
+  r.first_bad_source_frame,
+  r.has_source
+FROM (SELECT index_continuity(frame_index, source_frame_index) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ rows | frame_index_mismatches | source_frame_index_mismatches | first_bad_frame | first_bad_source_frame | has_source
+------+------------------------+-------------------------------+-----------------+------------------------+------------
+    5 |                      1 |                             1 |               4 |                      4 | t
+(1 row)
+```
+
+- `frame_index` 要求等于行的位置（从 0 起）；第 5 帧的行位置是 4 而它的 `frame_index` 是 5，所以 `frame_index_mismatches` 为 1，`first_bad_frame` 记下首个错位行的行位置（4）；`source_frame_index` 同样错位，记 1，`first_bad_source_frame` 也是 4。
+- `has_source` 为 `t`；源流没有源帧号列时传 `NULL`，源相关计数保持 0（见第 10 节）。
+- 它不是“校验和”：逐行比较帧号是否等于行位置（从 0 起），帧号跳号之后的行位置会逐行对不上，都计入错位次数。
+
+## 5. 时差与三路离散：stamp_pair_delta 与 stamp_spread
+
+`stamp_pair_delta(左时间戳, 右时间戳)` 逐行取两路时间戳的绝对差，返回 `rows`、`p50_ms`、`p95_ms`、`max_ms` 与超得最严重的 `worst_frame_index`。下面比较视频与姿态两路（第 2 帧差 5 毫秒、第 4 帧差 4 毫秒）：
+
+```sql
+USE analytics;
+SELECT
+  r.rows,
+  round(r.p50_ms, 3) AS p50_ms,
+  round(r.p95_ms, 3) AS p95_ms,
+  round(r.max_ms, 3) AS max_ms,
+  r.worst_frame_index
+FROM (SELECT stamp_pair_delta(video_ns, pose_ns) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ rows | p50_ms | p95_ms | max_ms | worst_frame_index
+------+--------+--------+--------+-------------------
+    5 |      0 |    4.8 |      5 |                 1
+(1 row)
+```
+
+- `max_ms` 为 5，`worst_frame_index` 为 1：第 2 帧（序号从 0 起）的偏差最大。
+- `p95_ms` 按分位数算，样本少时取到的值可能等于最大值；`rows` 是参与统计的行数，两路某一侧为 `NULL` 的行会被跳过。
+
+`stamp_spread(视频, 深度, 姿态, 阈值毫秒)` 把三路时间戳放在一起看最大离散度：返回 `rows`、`exceeded`（最大差超过阈值的行数）、`max_spread_ms` 与 `p95_spread_ms`。阈值取 4 毫秒：
+
+```sql
+USE analytics;
+SELECT
+  r.rows,
+  r.exceeded,
+  round(r.max_spread_ms, 3) AS max_spread_ms,
+  round(r.p95_spread_ms, 3) AS p95_spread_ms
+FROM (SELECT stamp_spread(video_ns, depth_ns, pose_ns, 4.0) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ rows | exceeded | max_spread_ms | p95_spread_ms
+------+----------+---------------+---------------
+    5 |        1 |             5 |           4.8
+(1 row)
+```
+
+- 第 2 帧与第 4 帧的三路最大差分别是 5 毫秒与 4 毫秒；阈值 4.0 下，恰好等于阈值的第 4 帧不算超限，所以 `exceeded` 为 1。
+- 三路里至少有两路有值才参与统计，只有一路或全 `NULL` 的行跳过；三路全 `NULL` 时 `rows` 为 0、`max_spread_ms` 为 `nan`。
+- 阈值是“算不算超限”的线，不是量纲：想量出每一帧差多少，看 `max_spread_ms` 与 `p95_spread_ms`。
+
+## 6. 相邻重复：adjacent_duplicate_stats
+
+`adjacent_duplicate_stats(DOUBLE[])` 看相邻两行的数组是否完全一样：返回 `rows`、`adjacent_pairs`（相邻对的数量）与 `duplicates`（重复的对数）。`joint_reference` 列里第 2、3、4、5 帧都重复了前一帧（第 3 帧改过一个元素，不算重复）：
+
+```sql
+USE analytics;
+SELECT
+  r.rows,
+  r.adjacent_pairs,
+  r.duplicates
+FROM (SELECT adjacent_duplicate_stats(joint_reference) AS r FROM public.frames) t;
+```
+
+```text
+SET
+ rows | adjacent_pairs | duplicates
+------+----------------+------------
+    5 |              4 |          3
+(1 row)
+```
+
+- 五帧有四个相邻对；第 2 帧等于第 1 帧、第 4 帧等于第 3 帧、第 5 帧等于第 4 帧，共三对重复，`duplicates` 为 3。
+- 元素逐个比较，近似相等（相对容差 `1e-5`、绝对容差 `1e-8`）才算重复；可以传任意 `DOUBLE[]` 列，比如某个传感器的一整行读数。
+- 相邻重复常意味着上游重发了同一帧，配合 `index_continuity` 一起看可以区分“重发”与“跳号”。
+
+## 7. 轨迹平滑度：trajectory_smoothness
+
+`trajectory_smoothness(时间戳, 位置, 姿态)` 是逐帧返回的聚合：输入一行是一帧，输出是一列 `STRUCT`，每个元素对应一帧，字段包含 `frame_index`、`speed`（速度）、`cv_jump`（速度相对前一帧的变化）、`cv_jump_accel`、`rot_deg`、`rot_rate_dps`、`se3_trans` 等。配合 `unnest` 把结果展开成行，取每帧的速度与旋转：
+
+```sql
+USE analytics;
+SELECT r.frame_index,
+       round(r.speed, 3) AS speed,
+       round(r.cv_jump, 3) AS cv_jump,
+       round(r.rot_deg, 3) AS rot_deg
+FROM (SELECT unnest(trajectory_smoothness(make_timestamp_ns(ts_ns), position, orientation)) AS r FROM public.frames) t
+ORDER BY r.frame_index;
+```
+
+```text
+SET
+ frame_index | speed | cv_jump | rot_deg
+-------------+-------+---------+---------
+           0 |   NaN |     NaN |     NaN
+           1 |   0.3 |     NaN |   5.731
+           2 |   0.3 |       0 |   5.748
+           3 |   0.3 |       0 |    5.77
+           4 |   0.3 |       0 |  11.714
+(5 rows)
+```
+
+- 第 1 帧（序号 0）是起始帧：没有前一帧可比较，`speed`、`cv_jump`、`rot_deg` 都是 `NaN`，这是“无参照”，不是错误。
+- 第 2 帧起位置匀速前进（每帧 0.01），`speed` 稳定在 0.3；第 5 帧位置步长变成 0.02，所以 `cv_jump` 仍是 0 而 `rot_deg` 升到 11.7——旋转角的变化能看出这一帧的异常。
+- `position` 必须带 3 个 `DOUBLE`、`orientation` 必须带 4 个；长度不对报 `22P02`（见第 11 节）。
+- 输出按帧顺序排列；`unnest` 后行的顺序不保证，需要确定顺序时加 `ORDER BY`。
+
+## 8. 手部关键点平滑度：hand_keypoints_smoothness
+
+`hand_keypoints_smoothness(时间戳, 关键点数组, 有效标志)` 每帧接收 21 个关键点 × 3 个坐标共 63 个 `DOUBLE`，返回逐帧的 `STRUCT` 列表，字段包含 `frame_index`、`max_residual`、`mean_residual`、`max_accel`、`max_step`、`max_speed`、`wrist_jump`、`shape_jump`、`bone_max_change`、`reversal_ratio`、`abnormal_015`、`abnormal_030`、`abnormal_060` 与 `recovery`。四帧按 30 帧/秒输入，第 3 帧整帧平移 0.05：
+
+```sql
+USE analytics;
+WITH frames(t_ns, keypoints, valid) AS (
+  VALUES
+    (make_timestamp_ns(0),        [0.0,0.0,0.0,0.003,0.005,0.004,0.006,0.0,0.004,0.009,0.005,0.0,0.012,0.0,0.004,0.015,0.005,0.0,0.018,0.0,0.004,0.021,0.005,0.0,0.024,0.0,0.004,0.027,0.005,0.004,0.03,0.0,0.0,0.033,0.005,0.004,0.036,0.0,0.0,0.039,0.005,0.004,0.042,0.0,0.0,0.045,0.005,0.004,0.048,0.0,0.0,0.051,0.005,0.004,0.054,0.0,0.0,0.057,0.005,0.004,0.06,0.0,0.0], true),
+    (make_timestamp_ns(32000000), [0.01,0.0,0.0,0.013,0.005,0.004,0.016,0.0,0.004,0.019,0.005,0.0,0.022,0.0,0.004,0.025,0.005,0.0,0.028,0.0,0.004,0.031,0.005,0.0,0.034,0.0,0.004,0.037,0.005,0.004,0.04,0.0,0.0,0.043,0.005,0.004,0.046,0.0,0.0,0.049,0.005,0.004,0.052,0.0,0.0,0.055,0.005,0.004,0.058,0.0,0.0,0.061,0.005,0.004,0.064,0.0,0.0,0.067,0.005,0.004,0.07,0.0,0.0], true),
+    (make_timestamp_ns(64000000), [0.02,0.05,0.0,0.023,0.055,0.004,0.026,0.05,0.004,0.029,0.055,0.0,0.032,0.05,0.004,0.035,0.055,0.0,0.038,0.05,0.004,0.041,0.055,0.0,0.044,0.05,0.004,0.047,0.055,0.004,0.05,0.05,0.0,0.053,0.055,0.004,0.056,0.05,0.0,0.059,0.055,0.004,0.062,0.05,0.0,0.065,0.055,0.004,0.068,0.05,0.0,0.071,0.055,0.004,0.074,0.05,0.0,0.077,0.055,0.004,0.08,0.05,0.0], true),
+    (make_timestamp_ns(96000000), [0.03,0.05,0.0,0.033,0.055,0.004,0.036,0.05,0.004,0.039,0.055,0.0,0.042,0.05,0.004,0.045,0.055,0.0,0.048,0.05,0.004,0.051,0.055,0.0,0.054,0.05,0.004,0.057,0.055,0.004,0.06,0.05,0.0,0.063,0.055,0.004,0.066,0.05,0.0,0.069,0.055,0.004,0.072,0.05,0.0,0.075,0.055,0.004,0.078,0.05,0.0,0.081,0.055,0.004,0.084,0.05,0.0,0.087,0.055,0.004,0.09,0.05,0.0], true)
+)
+SELECT r.frame_index,
+       round(r.max_residual, 3) AS max_residual,
+       round(r.mean_residual, 3) AS mean_residual
+FROM (SELECT unnest(hand_keypoints_smoothness(t_ns, keypoints, valid)) AS r FROM frames) t
+ORDER BY r.frame_index;
+```
+
+```text
+SET
+ frame_index | max_residual | mean_residual
+-------------+--------------+---------------
+           0 |          NaN |           NaN
+           1 |          NaN |           NaN
+           2 |        1.802 |         1.802
+           3 |        1.802 |         1.802
+(4 rows)
+```
+
+- 前两帧是连续匀速运动，残差为 `NaN`（没有可比较的上一帧）；第 3 帧整帧平移 0.05，`max_residual` 与 `mean_residual` 都跳到 1.802，第 4 帧延续同一平移，残差保持 1.802。
+- 每帧必须正好 63 个 `DOUBLE`（21 个关键点 × x、y、z），否则报 `22P02`；`valid` 为假或 `NULL` 的帧跳过。
+- 上面用 `WITH` 造输入；真实数据把这一列存进表即可，例如从 MCAP 录制里解出的关键点。
+
+## 9. 把规则合成一张质量报告
+
+把前面的聚合各跑一次，再把每个指标的阈值判断合成一张表：一行一条规则，`passed` 是布尔判断，`detail` 是关键数值。六条规则分别对应帧率、时间轴、采样率、帧索引连续性、时差与三路离散：
+
+```sql
+USE analytics;
+WITH rate AS (SELECT frame_rate_stats(ts_s, 0.2) AS r FROM public.frames),
+     axis AS (SELECT timestamp_axis_stats(ts_s, ts_ns, 0.5) AS r FROM public.frames),
+     srate AS (SELECT sample_rate_stats(ts_ns, 30.0) AS r FROM public.frames),
+     cont AS (SELECT index_continuity(frame_index, source_frame_index) AS r FROM public.frames),
+     delta AS (SELECT stamp_pair_delta(video_ns, pose_ns) AS r FROM public.frames),
+     spread AS (SELECT stamp_spread(video_ns, depth_ns, pose_ns, 4.0) AS r FROM public.frames)
+SELECT 'frame_rate' AS rule,
+       (rate.r.fps_median BETWEEN 29.0 AND 31.0) AS passed,
+       'fps_median=' || round(rate.r.fps_median, 1)::VARCHAR AS detail
+  FROM rate
+UNION ALL
+SELECT 'timestamp_axis', axis.r.non_monotonic = 0 AND axis.r.ns_regressions = 0,
+       'regressions=' || axis.r.ns_regressions::VARCHAR
+  FROM axis
+UNION ALL
+SELECT 'sample_rate', srate.r.missing_ratio < 0.05,
+       'missing_ratio=' || round(srate.r.missing_ratio, 2)::VARCHAR
+  FROM srate
+UNION ALL
+SELECT 'index_continuity', cont.r.frame_index_mismatches = 0,
+       'mismatches=' || cont.r.frame_index_mismatches::VARCHAR
+  FROM cont
+UNION ALL
+SELECT 'stamp_delta', delta.r.max_ms <= 5.0,
+       'max_ms=' || round(delta.r.max_ms, 1)::VARCHAR
+  FROM delta
+UNION ALL
+SELECT 'stamp_spread', spread.r.exceeded = 0,
+       'exceeded=' || spread.r.exceeded::VARCHAR
+  FROM spread
+ORDER BY rule;
+```
+
+```text
+SET
+       rule       | passed |      detail
+------------------+--------+-------------------
+ frame_rate       | t      | fps_median=30.0
+ index_continuity | f      | mismatches=1
+ sample_rate      | f      | missing_ratio=0.2
+ stamp_delta      | t      | max_ms=5.0
+ stamp_spread     | f      | exceeded=1
+ timestamp_axis   | t      | regressions=0
+(6 rows)
+```
+
+- 六行按规则名排序；`sample_rate`、`index_continuity`、`stamp_spread` 三条没过（`passed` 为 `f`），分别对应缺失比例 0.2、帧号错位 1 次、超限 1 行——正好是第 1 节埋进数据的三处异常。
+- 阈值（`fps_median` 的 29 到 31、`missing_ratio` 的 0.05、`max_ms` 的 5.0、`exceeded` 的 0）是示例自己定的口径，换一份录制按业务要求改。
+- 每个 CTE 都只算一次聚合，`FROM rate` 等各自取一行；整条查询在一个快照里读同一份 `public.frames`，不会出现前后不一致。
+
+## 10. 边界输入
+
+几个容易踩的输入：空表、单行、时间戳相同，以及阈值边界。聚合对空输入返回 `NULL`；单行、全 NULL 或时间戳全相同都返回 `nan`——这是“没法算”，不是报错：
+
+```sql
+USE analytics;
+SELECT frame_rate_stats(v, 0.2) AS empty_rate FROM (SELECT 0.0::DOUBLE AS v WHERE false) t;
+SELECT frame_rate_stats(v, 0.2) AS one_row FROM (VALUES (0.0::DOUBLE)) t(v);
+SELECT frame_rate_stats(v, 0.2) AS same_ts FROM (VALUES (0.0::DOUBLE), (0.0::DOUBLE)) t(v);
+SELECT stamp_spread(v, d, p, 10.0) AS no_spread FROM (VALUES (1000000000::BIGINT, NULL::BIGINT, NULL::BIGINT)) t(v, d, p);
+SELECT stamp_spread(v, d, p, 5.0) AS at_threshold FROM (VALUES (1000000000::BIGINT, 1005000000::BIGINT, 1000000000::BIGINT)) t(v, d, p);
+SELECT stamp_spread(v, d, p, 4.0) AS over_threshold FROM (VALUES (1000000000::BIGINT, 1005000000::BIGINT, 1000000000::BIGINT)) t(v, d, p);
+```
+
+```text
+SET
+ empty_rate
+------------
+
+(1 row)
+
+                                              one_row
+---------------------------------------------------------------------------------------------------
+ {'rows': 1, 'dt_median_s': nan, 'fps_median': nan, 'fps_effective': nan, 'dt_outlier_ratio': nan}
+(1 row)
+
+                                              same_ts
+---------------------------------------------------------------------------------------------------
+ {'rows': 2, 'dt_median_s': nan, 'fps_median': nan, 'fps_effective': nan, 'dt_outlier_ratio': nan}
+(1 row)
+
+                               no_spread
+------------------------------------------------------------------------
+ {'rows': 0, 'exceeded': 0, 'max_spread_ms': nan, 'p95_spread_ms': nan}
+(1 row)
+
+                              at_threshold
+------------------------------------------------------------------------
+ {'rows': 1, 'exceeded': 0, 'max_spread_ms': 5.0, 'p95_spread_ms': 5.0}
+(1 row)
+
+                             over_threshold
+------------------------------------------------------------------------
+ {'rows': 1, 'exceeded': 1, 'max_spread_ms': 5.0, 'p95_spread_ms': 5.0}
+(1 row)
+```
+
+- 空输入：`frame_rate_stats` 直接返回 `NULL`（结果行存在、值为空）。
+- 单行与时间戳相同：返回 `rows`、`dt_median_s` 等字段齐全但为 `nan` 的结构；调用方判断 `rows < 2` 或 `isnan(...)` 再决定要不要采用。
+- 三路全是 `NULL`：`stamp_spread` 返回 `rows: 0`，分位数也是 `nan`。
+- 恰好等于阈值不算超限（`at_threshold` 的 `exceeded` 为 0），超过才算（`over_threshold` 的 `exceeded` 为 1）。
+
+## 11. 错误分支
+
+数组长度不对、参数个数不对时的 SQLSTATE：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT hand_keypoints_smoothness(make_timestamp_ns(0), [1.0, 2.0, 3.0], true);
+-- ERROR: 22P02
+SELECT trajectory_smoothness(make_timestamp_ns(0), [1.0, 2.0], [0.0, 0.0, 0.0, 1.0]);
+-- ERROR: 42883
+SELECT index_continuity(1, 2, 3);
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42883
+```
+
+| 写法 | SQLSTATE | 触发条件 | 处理 |
+| --- | --- | --- | --- |
+| `hand_keypoints_smoothness` 关键点不是 63 个 | `22P02` | 每帧要 21 个关键点 × x、y、z，传入长度不对 | 按 63 个 `DOUBLE` 补齐或过滤坏帧 |
+| `trajectory_smoothness` 位置不是 3 个 | `22P02` | `position` 要 3 个、`orientation` 要 4 个 `DOUBLE` | 修正数组构造 |
+| 聚合参数个数不对 | `42883` | 没有匹配签名的函数 | 按函数签名传参数 |
+
+- 数组长度错误报 `22P02`，消息里写明缺多少；这属于输入数据问题，不是 SQL 语法问题。
+- 参数个数不对是绑定期的 `42883`，消息会列出候选签名；先用 `\df` 或函数索引确认签名。
+
+## 12. 限制与注意事项
+
+- 这些函数是**按行聚合**：输入一行是一帧，函数内按行序处理；行的先后决定结果，需要排序时在 `FROM` 或 `ORDER BY` 里先定好顺序。
+- `frame_rate_stats` 与 `timestamp_axis_stats` 的“帧率”由时间戳算，与 `index_continuity` 的帧号不是同一套口径：时间戳可能缺失帧，帧号可能跳号，两者要一起看。
+- `trajectory_smoothness`、`hand_keypoints_smoothness` 返回的是每帧一个 `STRUCT` 的列表，不在 `WHERE` 里直接过滤；先用 `unnest` 展开再比较字段。
+- 分位数与中位数在样本很少时口径可能等于最大值；真实数据量大时再按常规定义使用。
+- 空输入的中位数是 `NULL`，单行或全相等的时间戳是 `nan`，两者含义不同：前者没有输入，后者有输入但算不出。
+- 阈值、容差比例、标称频率都由调用方给；正文只给示例取值，不把它们当默认值。
+
+## 13. 清理
+
+删掉示例表与示例库：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DROP TABLE IF EXISTS public.frames;
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+```
+
+```text
+SET
+DROP TABLE
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+- `DROP DATABASE` 必须切到别的库之后再执行；`PURGE DATABASE` 只能对已 `DROP` 的库做。
+- `DROP TABLE` 返回命令标签；`DROP DATABASE` 与 `PURGE DATABASE` 返回单行 `ok` 结果集。
+
+## 14. 检查清单
+
+| 核对项 | 通过标准 |
+| --- | --- |
+| 输入形态 | 一行一帧；`frame_index` 从 0 起，时间戳递增 |
+| 数组长度 | `position` 3 个、`orientation` 4 个、关键点 63 个 `DOUBLE` |
+| 帧率 | 用 `frame_rate_stats` 看中位帧率与有效帧率，差异说明缺帧 |
+| 时间轴 | 用 `timestamp_axis_stats` 确认单调且无纳秒回退，再决定是否采用 |
+| 帧索引 | 用 `index_continuity` 看跳号次数与首个错位帧 |
+| 时差 | 用 `stamp_pair_delta` 与 `stamp_spread` 结合阈值看超限行数 |
+| 边界 | 空表、单行、全 NULL 与恰好等于阈值都单独验证 |
+| 错误分支 | `22P02` 与 `42883` 来自实际执行，用 `-- ERROR: <SQLSTATE>` 标注 |
+
+## 15. 相关
+
+- [聚合函数](/sql-language/functions-and-operators/aggregation/)：时间轴、采样率、覆盖、帧索引、相邻重复与轨迹平滑度的逐个签名、参数与示例。
+- [图像视频函数](/sql-language/functions-and-operators/image-video/)：`frame_rate_stats` 的签名、参数与示例。
+- [感知几何函数](/sql-language/functions-and-operators/perception-geometry/)：`hand_keypoints_smoothness`、`stamp_pair_delta` 与 `stamp_spread` 的签名、参数与示例。
+- [聚合与窗口函数](/sql-language/guides/aggregation-and-window/)：分组、帧与分位数的语义，以及本组聚合在函数选型表里的位置。
+- [图像、视频与 MCAP 函数](/sql-language/function-guides/domain-functions-media/)：容器信息 `video_probe`、帧率统计与录制读取。
+- [深度、立体与感知几何函数](/sql-language/function-guides/domain-functions-geometry/)：深度图、立体校正、时间对齐与轨迹平滑度的组合用法。
+- [时间序列分析指南](/sql-language/guides/time-series/)：分桶、缺口填充与滑动窗口的写法。
+- [数据质量校验与异常筛查实测](/tutorial/data-quality/)：重复、空值、取值域与离群值的通用质量流程。
+- [错误码](/appendixes/errors/)：`22P02`、`42883` 的触发条件与处理。

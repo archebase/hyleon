@@ -1,0 +1,873 @@
+---
+title: Local warehouse walkthrough (measured)
+description: "Quick start: from a two-layer raw model to a Parquet dataset, writing partitions with COPY, reading them back with glob and read_parquet, then reconciling totals, joining the dimension, recomputing rows and checking plans, with measured output and SQLSTATE errors."
+sidebar:
+  order: 79
+---
+
+## Scope
+
+After [Tables and queries](/en/tutorial/tables-and-queries/), [Import and export](/en/tutorial/import-and-export/) and [Report queries](/en/tutorial/reporting/), use this page to walk through a local warehouse build: land the raw detail in two tables in the `raw` schema, materialise a first-level daily summary, write the detail out as a date-partitioned Parquet dataset, read it back with `glob` and `read_parquet` and verify partition pruning, then write validation SQL, recompute rows, join the dimension and inspect the result. Field definitions come from the `raw` layer; export formats are covered in [Import and export](/en/tutorial/import-and-export/), query patterns in [Query patterns](/en/tutorial/query-patterns/), export options in [Export query results](/en/tutorial/copy-export/), and file function signatures in [Table functions](/en/sql-language/functions-and-operators/table-functions/).
+
+Every output block on this page was captured with `psql -X -P pager=off` on an isolated instance and has trailing spaces stripped. Error examples use `\set VERBOSITY sqlstate` to keep only `ERROR:  <SQLSTATE>`, and the failing statement is marked with `-- ERROR: <SQLSTATE>` above it. Example files live under `/tmp/hyleon-example/doc-warehouse-playbook/`; create the server-side directories first. Default storage locations that depend on deployment configuration should be checked against your deployment.
+
+## 1. Prepare the database and directories
+
+Create the data directories first, then drop and recreate `analytics`; the `orders` and `product` subdirectories hold the detail partitions and the dimension snapshot. `CREATE DATABASE` returns an `ok` result set, and creating directories is not a SQL step:
+
+```bash
+mkdir -p /tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-05 \
+         /tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-09 \
+         /tmp/hyleon-example/doc-warehouse-playbook/product
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS raw;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+```
+
+- Without `PURGE` after `DROP`, the tombstone still holds the name `analytics` and recreating it fails with `42P07`; chaining `DROP`, `PURGE` and `CREATE` lets the script be re-run on the same instance.
+- `USE analytics` switches the session's default catalog to `analytics`; the `USE analytics` at the start of later blocks lets each section be re-run on its own.
+- Directories must exist on the server: `COPY ... TO` writes files without creating parent directories, and returns `58030` when a directory is missing (see section 13).
+
+## 2. Raw layer: customers and orders
+
+The raw layer keeps order detail and the customer dimension without aggregating anything. The orders table has 10 rows across the `paid`, `cancelled` and `refunded` statuses and 9 dates; the customers table has 4 rows across 3 regions:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE raw.customers (
+  customer_id BIGINT,
+  customer_name VARCHAR,
+  region VARCHAR,
+  signup_date DATE
+);
+CREATE OR REPLACE TABLE raw.orders (
+  order_id BIGINT,
+  customer_id BIGINT,
+  order_date DATE,
+  status VARCHAR,
+  quantity BIGINT,
+  unit_price DOUBLE
+);
+INSERT INTO raw.customers VALUES
+  (1, 'Acme Supply', 'east', DATE '2026-01-05'),
+  (2, '北风仓储', 'north', DATE '2026-01-09'),
+  (3, 'Bay Instruments', 'west', DATE '2026-02-01'),
+  (4, 'Delta Comp', 'north', DATE '2026-02-14');
+INSERT INTO raw.orders VALUES
+  (1001, 1, DATE '2026-02-02', 'paid', 4, 25.0),
+  (1002, 1, DATE '2026-02-05', 'paid', 2, 60.0),
+  (1003, 2, DATE '2026-02-05', 'cancelled', 1, 40.0),
+  (1004, 2, DATE '2026-02-08', 'paid', 3, 15.5),
+  (1005, 3, DATE '2026-02-09', 'paid', 10, 9.9),
+  (1006, 1, DATE '2026-02-10', 'refunded', 1, 60.0),
+  (1007, 3, DATE '2026-02-12', 'paid', 2, 12.0),
+  (1008, 4, DATE '2026-02-15', 'paid', 5, 8.0),
+  (1009, 4, DATE '2026-02-16', 'cancelled', 2, 8.0),
+  (1010, 2, DATE '2026-02-19', 'paid', 6, 15.5);
+```
+
+```text
+SET
+CREATE TABLE
+CREATE TABLE
+ Count
+-------
+     4
+(1 row)
+
+INSERT 0 4
+ Count
+-------
+    10
+(1 row)
+
+INSERT 0 10
+```
+
+- `CREATE OR REPLACE TABLE` drops and recreates the table, so re-running does not need a prior `DROP TABLE`; a load returns a `Count` result set followed by an `INSERT 0 N` tag.
+- Price columns use `DOUBLE` for the mix of integer and fractional prices and round to two decimals when aggregating; switch to `DECIMAL(10,2)` when fixed precision matters.
+- `customer_name` contains a non-ASCII value that `psql` aligns by character width; write it to CSV as UTF-8 and read it back as `VARCHAR`. The Parquet write in section 4 leaves it out so column widths do not vary with encoding.
+- The raw layer is append-only: the daily summary and the export are both rebuilt from these two tables, and you re-run sections 3 and 4 when definitions change instead of issuing `UPDATE` on raw tables.
+
+## 3. First level: the daily summary table
+
+The daily summary only counts `paid` orders: one row per day, with `order_count` as the order count, `units` as the unit count and `revenue` as the sum of `quantity * unit_price`. `CREATE OR REPLACE TABLE ... AS SELECT` materialises the result, which is equivalent to create plus load, and returns a `SELECT N` tag:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE public.daily_sales AS
+SELECT order_date AS sale_date,
+       count(*) AS order_count,
+       sum(quantity) AS units,
+       round(sum(quantity * unit_price), 2) AS revenue
+FROM raw.orders
+WHERE status = 'paid'
+GROUP BY order_date;
+SELECT sale_date, order_count, units, revenue
+FROM public.daily_sales
+ORDER BY sale_date;
+```
+
+```text
+SET
+SELECT 7
+ sale_date  | order_count | units | revenue
+------------+-------------+-------+---------
+ 2026-02-02 |           1 |     4 |     100
+ 2026-02-05 |           1 |     2 |     120
+ 2026-02-08 |           1 |     3 |    46.5
+ 2026-02-09 |           1 |    10 |      99
+ 2026-02-12 |           1 |     2 |      24
+ 2026-02-15 |           1 |     5 |      40
+ 2026-02-19 |           1 |     6 |      93
+(7 rows)
+```
+
+- `SELECT 7` is the command tag of `CREATE TABLE ... AS SELECT` and its number is the rows written into the new table; the query that follows is the result table.
+- `units` is the result of `sum(BIGINT)` and appears as `numeric` in `information_schema` (see section 12); `revenue` is a `DOUBLE`, so whole values such as `100` and `120` print without trailing zeros while `46.5` keeps one decimal.
+- `GROUP BY order_date` folds multiple orders on the same day into one row; `count(*)` only counts `paid` rows, so dates that only hold `cancelled` or `refunded` orders never appear.
+- The summary shows 7 dates while the raw orders cover 9: the missing `2026-02-10` and `2026-02-16` are days with only non-`paid` orders, which section 7 confirms with a date skeleton.
+
+## 4. Write a date-partitioned detail dataset
+
+Split the `paid` detail by `order_date` into two partition files under `orders/day=.../`, each querying a single day. `COPY ... TO ... (FORMAT parquet)` returns a `Count` result set whose number is the rows written:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (
+  SELECT o.order_date, c.customer_name, c.region, o.quantity, o.unit_price,
+         round(o.quantity * o.unit_price, 2) AS amount
+  FROM raw.orders o
+  JOIN raw.customers c USING (customer_id)
+  WHERE o.status = 'paid' AND o.order_date = DATE '2026-02-05'
+  ORDER BY o.order_id
+) TO '/tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-05/part-0000.parquet' (FORMAT parquet);
+COPY (
+  SELECT o.order_date, c.customer_name, c.region, o.quantity, o.unit_price,
+         round(o.quantity * o.unit_price, 2) AS amount
+  FROM raw.orders o
+  JOIN raw.customers c USING (customer_id)
+  WHERE o.status = 'paid' AND o.order_date = DATE '2026-02-09'
+  ORDER BY o.order_id
+) TO '/tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-09/part-0000.parquet' (FORMAT parquet);
+```
+
+```text
+SET
+ Count
+-------
+     1
+(1 row)
+
+ Count
+-------
+     1
+(1 row)
+```
+
+- The directory name `day=2026-02-05` is a partitioning convention, not a data column: the file holds only the six selected columns, and the directory name becomes an extra `day` partition column when read back.
+- Each file holds one row because each of those two dates has exactly one `paid` order; the remaining dates are outside this example's export scope, and section 6 explains why only two days are exported.
+- Paths must be absolute and writable by the server account; writing to an existing file overwrites it, and writing into a missing directory returns `58030`.
+- `ORDER BY o.order_id` only fixes the row order inside the file; reads still sort in the query as shown in section 6.
+
+## 5. Write the dimension snapshot
+
+Export the distinct regions from `raw.customers` to `product/regions.parquet` for downstream joins; it does not depend on any date partition:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT DISTINCT region FROM raw.customers ORDER BY region)
+  TO '/tmp/hyleon-example/doc-warehouse-playbook/product/regions.parquet' (FORMAT parquet);
+```
+
+```text
+SET
+ Count
+-------
+     3
+(1 row)
+```
+
+- The snapshot has one column, `region`, and three rows; it lives in a separate directory from the detail dataset, so its read pattern never mixes with `orders/day=*`.
+- `SELECT DISTINCT ... ORDER BY` makes the written content deterministic; without the sort the written order follows the scan order, which does not change read results but makes file verification unstable.
+- A single-column Parquet file writes and reads normally; there is no need to split the dimension across files.
+
+## 6. Read back: list partitions, check columns, prune
+
+`glob` returns a `file` column of matching paths so you can check the partition file list; `read_parquet` reads the whole partition pattern and `day` comes from the directory name. Queries sort with `ORDER BY` so the result is deterministic:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT file FROM glob('/tmp/hyleon-example/doc-warehouse-playbook/orders/day=*/*.parquet') ORDER BY file;
+```
+
+```text
+SET
+                                        file
+------------------------------------------------------------------------------------
+ /tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-05/part-0000.parquet
+ /tmp/hyleon-example/doc-warehouse-playbook/orders/day=2026-02-09/part-0000.parquet
+(2 rows)
+```
+
+`read_parquet` reads both files at once, with `day` inferred as `DATE` from the directory names, and sorts by `order_date` then `customer_name`. The second query reads the dimension snapshot and returns three regions:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT order_date, customer_name, region, quantity, unit_price, amount, day
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/orders/day=*/*.parquet')
+ORDER BY order_date, customer_name;
+SELECT region FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/product/regions.parquet') ORDER BY region;
+```
+
+```text
+SET
+ order_date |  customer_name  | region | quantity | unit_price | amount |    day
+------------+-----------------+--------+----------+------------+--------+------------
+ 2026-02-05 | Acme Supply     | east   |        2 |         60 |    120 | 2026-02-05
+ 2026-02-09 | Bay Instruments | west   |       10 |        9.9 |     99 | 2026-02-09
+(2 rows)
+
+ region
+--------
+ east
+ north
+ west
+(3 rows)
+```
+
+- The directory name `day=2026-02-05` is read as the `day` partition column and its values are inferred as `DATE`; the file schema does not hold that column, and only `SELECT *` exposes it automatically.
+- `day` matching `order_date` here is a property of the data written in this example, not a guarantee of the read function; filter partitions with `day` and compute on `order_date`.
+- `read_parquet` does not guarantee row order, and both queries above sort with `ORDER BY`; an unsorted table-function result guarantees content but not order.
+
+Reading one day with an equality filter on the partition column turns the plan into a single-file read instead of scanning both partitions:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT order_date, customer_name, amount
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/orders/day=*/*.parquet')
+WHERE day = DATE '2026-02-05'
+ORDER BY customer_name;
+```
+
+```text
+SET
+ order_date | customer_name | amount
+------------+---------------+--------
+ 2026-02-05 | Acme Supply   |    120
+(1 row)
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN SELECT order_date, customer_name, amount
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/orders/day=*/*.parquet')
+WHERE day = DATE '2026-02-05';
+```
+
+```text
+SET
+  explain_key  |                explain_value
+---------------+----------------------------------------------
+ physical_plan | ReadParquet_1, Function=READ_PARQUET, rows=1+
+               |
+(1 row)
+```
+
+- The plan has one `ReadParquet_1` node reading one file (`rows=1`), so pruned partitions never enter execution; partition pruning on `read_parquet` depends on filtering the partition column.
+- Filtering on `order_date = DATE '2026-02-05'` prunes rows by in-file column statistics instead of reducing the number of files opened; prefer `day` for partition fields.
+- Omitting `day` from the result list does not affect pruning; add `day` to `SELECT` if you want the partition column to show up in the plan.
+
+## 7. Reconcile: match the summary table and fill a date skeleton
+
+First check that totals agree before and after export: aggregate the two detail rows read back by date and match them against the same two days in `public.daily_sales`. Then build a skeleton from every date that appears in the orders table and leave days without sales empty, so a missing day is not mistaken for "no orders that day":
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT day AS sale_date,
+       count(*) AS order_count,
+       sum(quantity) AS units,
+       sum(amount) AS revenue
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/orders/day=*/*.parquet')
+GROUP BY day
+ORDER BY day;
+SELECT d.sale_date, s.order_count, s.units, s.revenue
+FROM (SELECT sale_date FROM public.daily_sales
+      UNION
+      SELECT DISTINCT order_date FROM raw.orders) d
+LEFT JOIN public.daily_sales s USING (sale_date)
+ORDER BY d.sale_date;
+```
+
+```text
+SET
+ sale_date  | order_count | units | revenue
+------------+-------------+-------+---------
+ 2026-02-05 |           1 |     2 |     120
+ 2026-02-09 |           1 |    10 |      99
+(2 rows)
+
+ sale_date  | order_count | units | revenue
+------------+-------------+-------+---------
+ 2026-02-02 |           1 |     4 |     100
+ 2026-02-05 |           1 |     2 |     120
+ 2026-02-08 |           1 |     3 |    46.5
+ 2026-02-09 |           1 |    10 |      99
+ 2026-02-10 |             |       |
+ 2026-02-12 |           1 |     2 |      24
+ 2026-02-15 |           1 |     5 |      40
+ 2026-02-16 |             |       |
+ 2026-02-19 |           1 |     6 |      93
+(9 rows)
+```
+
+- The exported files match `public.daily_sales` exactly for `2026-02-05` and `2026-02-09`: one order, 2 and 10 units, 120 and 99 in revenue.
+- The skeleton comes from every date present in the orders table, so it only adds `2026-02-10` and `2026-02-16`; those days only have `refunded` and `cancelled` orders, and the `LEFT JOIN` fills `NULL` rather than 0.
+- A true calendar skeleton needs its own generated date series; filling only across dates that appear in orders is good for spotting missing days but not for "7 consecutive days" style definitions.
+
+## 8. Window functions: running total, share and streaks
+
+The running total uses the explicit `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` frame, and the share uses the whole-table sum as denominator. Both depend on a deterministic `ORDER BY`; using an explicit `ROWS` frame instead of the default `RANGE` avoids accumulating tied values when several rows share a date:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT sale_date,
+       revenue,
+       sum(revenue) OVER (ORDER BY sale_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_revenue,
+       round(100.0 * revenue / sum(revenue) OVER (), 1) AS pct_of_total
+FROM public.daily_sales
+ORDER BY sale_date;
+```
+
+```text
+SET
+ sale_date  | revenue | running_revenue | pct_of_total
+------------+---------+-----------------+--------------
+ 2026-02-02 |     100 |             100 |         19.1
+ 2026-02-05 |     120 |             220 |           23
+ 2026-02-08 |    46.5 |           266.5 |          8.9
+ 2026-02-09 |      99 |           365.5 |         18.9
+ 2026-02-12 |      24 |           389.5 |          4.6
+ 2026-02-15 |      40 |           429.5 |          7.7
+ 2026-02-19 |      93 |           522.5 |         17.8
+(7 rows)
+```
+
+- The last running total, `522.5`, equals the sum of the seven `revenue` values; the share column uses `sum(revenue) OVER ()` as denominator, so it is a percentage of the total 522.5.
+- `100.0` switches the division to floating point and `round(..., 1)` keeps one decimal; writing `revenue / sum(revenue) OVER ()` divides integers and yields 0.
+- To bucket by week or month, group by `date_trunc('month', sale_date)` as a separate bucket column; see [Date and time](/en/tutorial/datetime/) for the pattern.
+
+Period-over-period change uses `lag` to take the previous row's revenue, and `ORDER BY` decides which row that is; the first row has no previous row, so its change is `NULL`:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT sale_date, revenue,
+       round(revenue - lag(revenue) OVER (ORDER BY sale_date), 2) AS day_over_day,
+       round(100.0 * (revenue - lag(revenue) OVER (ORDER BY sale_date)) / lag(revenue) OVER (ORDER BY sale_date), 1) AS vs_prev_pct
+FROM public.daily_sales
+ORDER BY sale_date;
+```
+
+```text
+SET
+ sale_date  | revenue | day_over_day | vs_prev_pct
+------------+---------+--------------+-------------
+ 2026-02-02 |     100 |              |
+ 2026-02-05 |     120 |           20 |          20
+ 2026-02-08 |    46.5 |        -73.5 |       -61.3
+ 2026-02-09 |      99 |         52.5 |       112.9
+ 2026-02-12 |      24 |          -75 |       -75.8
+ 2026-02-15 |      40 |           16 |        66.7
+ 2026-02-19 |      93 |           53 |       132.5
+(7 rows)
+```
+
+- The "previous row" is the previous date with sales, not the previous calendar day: the row before `2026-02-05` is `2026-02-02`, with a two-day gap. For daily change, fill the date skeleton first and then use `lag`.
+- `vs_prev_pct` is the percentage change over the previous row's revenue; `2026-02-09` is up 112.9% from `2026-02-08`.
+- The first row has `NULL` change; do not use `coalesce(..., 0)`, which would conflate "no previous row" with "zero change".
+
+Streaks of consecutive sales days use the date-minus-row-number grouping trick: subtracting `row_number` from dates in the same run yields the same value, so grouping by it cuts out each run:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT min(sale_date) AS streak_start, max(sale_date) AS streak_end, count(*) AS days
+FROM (
+  SELECT sale_date, sale_date - (row_number() OVER (ORDER BY sale_date) - 1)::INT AS streak_group
+  FROM public.daily_sales
+) t
+GROUP BY streak_group
+ORDER BY streak_start;
+```
+
+```text
+SET
+ streak_start | streak_end | days
+--------------+------------+------
+ 2026-02-02   | 2026-02-02 |    1
+ 2026-02-05   | 2026-02-05 |    1
+ 2026-02-08   | 2026-02-09 |    2
+ 2026-02-12   | 2026-02-12 |    1
+ 2026-02-15   | 2026-02-15 |    1
+ 2026-02-19   | 2026-02-19 |    1
+(6 rows)
+```
+
+- `2026-02-08` and `2026-02-09` form the only two-day run; every other run is a single day.
+- The grouping key `streak_group` is just a shared value per run with no business meaning as a date; to number the runs, use `min(sale_date) OVER (PARTITION BY streak_group)`.
+- Cast the row number with `::INT` before subtracting from a date; keeping `BIGINT` still returns a date when subtracted from a date, but the explicit cast makes the intent clear.
+
+## 9. Subtotals and top-N per group
+
+`GROUPING SETS` computes the region subtotals, the status subtotal and the grand total in one pass, and `GROUPING(status)` tells total rows from detail rows; a `CASE` labels subtotal rows as `ALL` in the status column so readers can see the summaries at a glance:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT region,
+       CASE WHEN GROUPING(status) = 1 THEN 'ALL' ELSE status END AS status,
+       sum(quantity * unit_price) AS revenue
+FROM (SELECT c.region, o.status, o.quantity, o.unit_price
+      FROM raw.orders o JOIN raw.customers c USING (customer_id)
+      WHERE o.status = 'paid') x
+GROUP BY GROUPING SETS ((region), (status), ())
+ORDER BY region NULLS LAST, status;
+```
+
+```text
+SET
+ region | status | revenue
+--------+--------+---------
+ east   | ALL    |     220
+ north  | ALL    |   179.5
+ west   | ALL    |     123
+        | ALL    |   522.5
+        | paid   |   522.5
+(5 rows)
+```
+
+- The three region subtotals add up to `220 + 179.5 + 123 = 522.5`, equal to the total on the two total rows; when `status` has a single value, its subtotal equals the grand total.
+- `GROUPING(status) = 1` marks rows not grouped by status; `GROUPING(region) = 1` marks the total row grouped by status with an empty region, and the row with both set is the grand total.
+- `ORDER BY region NULLS LAST` puts the empty-region total at the end; without `NULLS LAST` the default puts `NULL` first, so readers see the total before the details.
+
+Top-N per group ranks inside a partition with `row_number()` and filters in an outer query; `rn` is the rank within the group. `row_number` gives tied values different ranks, while `rank` gives them the same rank:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH ranked AS (
+  SELECT c.region, o.order_id,
+         round(o.quantity * o.unit_price, 2) AS amount,
+         row_number() OVER (PARTITION BY c.region ORDER BY o.quantity * o.unit_price DESC, o.order_id) AS rn
+  FROM raw.orders o JOIN raw.customers c USING (customer_id)
+  WHERE o.status = 'paid'
+)
+SELECT region, order_id, amount, rn
+FROM ranked
+WHERE rn <= 2
+ORDER BY region, rn;
+```
+
+```text
+SET
+ region | order_id | amount | rn
+--------+----------+--------+----
+ east   |     1002 |    120 |  1
+ east   |     1001 |    100 |  2
+ north  |     1010 |     93 |  1
+ north  |     1004 |   46.5 |  2
+ west   |     1005 |     99 |  1
+ west   |     1007 |     24 |  2
+(6 rows)
+```
+
+- Adding `order_id` as the second sort key makes ranks deterministic when amounts tie; sorting only by amount leaves tied ranks undefined.
+- The outer `WHERE rn <= 2` cannot move into the inner `SELECT`; window functions are not allowed in `WHERE`, so compute first and filter after.
+- Groups with fewer than 2 rows contribute fewer rows; for per-group revenue totals, drop `WHERE rn <= 2` and `GROUP BY region` directly.
+
+## 10. Row-level recompute and window checks
+
+Recomputation first compares counts and totals: the detail row count and unit count must match the totals of the daily summary table. Then a `CROSS JOIN` brings the total active days into every region row to compute a derived metric such as revenue per active day:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS detail_rows,
+       sum(quantity) AS detail_units,
+       sum(round(quantity * unit_price, 2)) AS detail_revenue
+FROM raw.orders WHERE status = 'paid';
+SELECT count(*) AS summary_rows, sum(order_count) AS summary_orders, sum(units) AS summary_units, sum(revenue) AS summary_revenue
+FROM public.daily_sales;
+```
+
+```text
+SET
+ detail_rows | detail_units | detail_revenue
+-------------+--------------+----------------
+           7 |           32 |          522.5
+(1 row)
+
+ summary_rows | summary_orders | summary_units | summary_revenue
+--------------+----------------+---------------+-----------------
+            7 |              7 |            32 |           522.5
+(1 row)
+```
+
+- Detail and summary agree on every measure: 7 orders, 32 units and 522.5 in revenue; when they disagree, check that `status = 'paid'` is applied in both places first.
+- `sum(round(...))` and the summary table's `round(sum(...), 2)` agree for whole-unit prices; with two or more decimal places in `unit_price`, aggregate first and round once to avoid per-row rounding drift.
+- `summary_orders` equals 7, which equals `detail_rows`; counting them separately cross-checks each other.
+
+The `CROSS JOIN` repeats the single-row result across every `region` row, so `active_days` carries the same value on each:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+WITH totals AS (
+  SELECT region, sum(quantity * unit_price) AS revenue
+  FROM (SELECT c.region, o.quantity, o.unit_price
+        FROM raw.orders o JOIN raw.customers c USING (customer_id)
+        WHERE o.status = 'paid') x
+  GROUP BY region
+), days AS (
+  SELECT count(DISTINCT order_date) AS active_days FROM raw.orders WHERE status = 'paid'
+)
+SELECT t.region, t.revenue, d.active_days, round(t.revenue / d.active_days, 2) AS revenue_per_day
+FROM totals t CROSS JOIN days d
+ORDER BY t.region;
+```
+
+```text
+SET
+ region | revenue | active_days | revenue_per_day
+--------+---------+-------------+-----------------
+ east   |     220 |           7 |           31.43
+ north  |   179.5 |           7 |           25.64
+ west   |     123 |           7 |           17.57
+(3 rows)
+```
+
+- `active_days` is 7 because the 7 `paid` orders fall on 7 distinct dates; the measure is "dates with sales", not a calendar span.
+- `revenue / active_days` divides in floating point before `round(..., 2)`; every region divides the same total of 7, so the three revenue-per-day values add up to the overall average of `74.64`.
+- To spread a region that sells on only some days over calendar days, replace `days` with the calendar skeleton's `count(*)` and keep the same `CROSS JOIN`.
+
+## 11. Dimension join and half-open intervals
+
+Read the dimension and join orders by region. Always write time ranges as half-open `>= start AND < end`, where the end is the day after the window, so boundary days are neither dropped nor counted twice:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT r.region, count(o.order_id) AS orders, round(sum(o.quantity * o.unit_price), 2) AS revenue
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/product/regions.parquet') r
+LEFT JOIN (SELECT c.region, o.order_id, o.quantity, o.unit_price
+           FROM raw.orders o JOIN raw.customers c USING (customer_id)
+           WHERE o.status = 'paid') o
+  USING (region)
+GROUP BY r.region
+ORDER BY r.region;
+SELECT sum(quantity * unit_price) AS window_revenue
+FROM raw.orders
+WHERE status = 'paid'
+  AND order_date >= DATE '2026-02-02' AND order_date < DATE '2026-02-09';
+```
+
+```text
+SET
+ region | orders | revenue
+--------+--------+---------
+ east   |      2 |     220
+ north  |      3 |   179.5
+ west   |      2 |     123
+(3 rows)
+
+ window_revenue
+----------------
+          266.5
+(1 row)
+```
+
+- Using `read_parquet(...) r` as the left side keeps a row for regions with no orders (`orders` would be 0); an `INNER JOIN` would drop them.
+- The half-open range `[2026-02-02, 2026-02-09)` covers 2 February through 8 February, 7 days, for `100 + 120 + 46.5 = 266.5`; a `BETWEEN` would also count the 99 on `2026-02-09`.
+- `orders` is `count(o.order_id)`, which is 0 rather than `NULL` when nothing matches; `sum(...)` is rounded before display and is `NULL` when nothing matches.
+
+Grouping by date and status gives the base table for row-count reconciliation: the status rows per day should add up to the total orders count:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT order_date, status, count(*) AS orders
+FROM raw.orders
+GROUP BY order_date, status
+ORDER BY order_date, status;
+```
+
+```text
+SET
+ order_date |  status   | orders
+------------+-----------+--------
+ 2026-02-02 | paid      |      1
+ 2026-02-05 | cancelled |      1
+ 2026-02-05 | paid      |      1
+ 2026-02-08 | paid      |      1
+ 2026-02-09 | paid      |      1
+ 2026-02-10 | refunded  |      1
+ 2026-02-12 | paid      |      1
+ 2026-02-15 | paid      |      1
+ 2026-02-16 | cancelled |      1
+ 2026-02-19 | paid      |      1
+(10 rows)
+```
+
+- The 10 rows cover 9 dates: `2026-02-05` has both a `cancelled` and a `paid` row, and every other date has one row.
+- Only `paid` rows enter `public.daily_sales`; the `refunded` order on `2026-02-10` and the `cancelled` order on `2026-02-16` have no row in the summary, which is why the skeleton in section 7 leaves those days empty.
+- For a monthly summary by status, replace `order_date` with `date_trunc('month', order_date)` and `GROUP BY` it; keeping raw dates here makes day-by-day reconciliation easy.
+
+## 12. Plan checks and statistics refresh
+
+After changing data or queries, read the plan first: the scan condition on the daily summary falls on `sale_date` and `Filters` pushes the predicate into the table scan; `ANALYZE TABLE` refreshes the table's statistics for plans and space observation:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+EXPLAIN
+SELECT sale_date, revenue FROM public.daily_sales WHERE sale_date >= DATE '2026-02-08' ORDER BY sale_date;
+```
+
+```text
+SET
+  explain_key  |                                           explain_value
+---------------+---------------------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=sale_date ASC, rows=200                                                      +
+               | └── LanceTableScan_1, path=daily_sales.lance, Filters=(sale_date >= '2026-02-08'::DATE), rows=200+
+               |
+(1 row)
+```
+
+- The plan has two nodes: `OrderBy_2` over `LanceTableScan_1`, with `sale_date >= '2026-02-08'::DATE` in `Filters` pushed into the scan; without `Filters` the predicate is applied after the scan.
+- `rows=200` is the estimated row count, not the actual count; `EXPLAIN ANALYZE` reports actual rows, and plan fields are explained in [Reading plans with EXPLAIN](/en/tutorial/explain-and-performance/).
+- `LanceTableScan` shows the path as `<table>.lance`, the data object location the table is registered under in the metadata store; the data directory is what `pg_database.location` and `SHOW DATABASES` report.
+
+`ANALYZE TABLE` returns a single row of counts; `row_count` and `disk_bytes` vary with data volume and execution count, and `snapshot_id` changes with writes:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+ANALYZE TABLE public.daily_sales;
+```
+
+```text
+SET
+  catalog  | schema |    table    | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+-------------+-----------+----------------+------------+----------------------------
+ analytics | public | daily_sales |         7 |              1 |       3638 | lance-version:000000000002
+(1 row)
+```
+
+- `row_count = 7` matches the 7 rows written in section 3; `fragment_count = 1` means the table has a single commit; `disk_bytes` and `snapshot_id` are environment-dependent and change across instances, re-runs or appends.
+- `ANALYZE TABLE` only gathers statistics and does not change data; for other ways to observe tables see [Observability and health checks](/en/tutorial/admin-observability/) and [Monitoring and capacity](/en/tutorial/monitoring/).
+
+Use `information_schema` to check registration: the two raw tables and the daily summary all appear as `BASE TABLE`, and the summary's column types can be checked one by one:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT table_schema, table_name, table_type
+FROM information_schema.tables
+WHERE table_schema = 'public'
+ORDER BY table_schema, table_name;
+SELECT table_name, column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'daily_sales'
+ORDER BY ordinal_position;
+```
+
+```text
+SET
+ table_schema | table_name  | table_type
+--------------+-------------+------------
+ public       | daily_sales | BASE TABLE
+(1 row)
+
+ table_name  | column_name |    data_type
+-------------+-------------+------------------
+ daily_sales | sale_date   | date
+ daily_sales | order_count | bigint
+ daily_sales | units       | numeric
+ daily_sales | revenue     | double precision
+(4 rows)
+```
+
+- `units` reports `data_type` `numeric`: `sum(BIGINT)` falls into that bucket in the `information_schema` mapping; `revenue` is `double precision`.
+- Columns are ordered by `ordinal_position`, matching the create order; `information_schema` lists objects in the current catalog, so query `raw` tables with `table_schema = 'raw'`.
+- For object state, paths and index coverage, query `pg_catalog` and `SHOW`; see [System catalogs and metadata](/en/tutorial/system-catalogs/).
+
+## 13. Error branches
+
+A wrong path, a wrong column and a broken statement are the three most common failures in a warehouse build. Each SQL block holds one failing statement after `USE analytics` switches the session into the example database, and the failing statement is marked with `-- ERROR:` above it:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+SELECT * FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/orders/missing/day=2026-02-05/*.parquet');
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42703
+SELECT order_date, customer_name, amount, day
+FROM read_parquet('/tmp/hyleon-example/doc-warehouse-playbook/product/regions.parquet')
+ORDER BY region;
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42601
+SELECT region, count(*) AS customers
+FROM raw.customers
+WHERE region = 'east' OR
+GROUP BY region
+ORDER BY customers DESC, region;
+```
+
+```text
+SET
+ERROR:  42601
+```
+
+- `58030`: the glob pattern matched no files. List the path with `glob` before reading; a mistyped directory, a wrong partition date and a wrong extension all land here.
+- `42703`: a column name is not present in the read result. `regions.parquet` only has a `region` column, so `order_date`, `customer_name`, `amount` and `day` are not in its schema; partition columns only exist under `orders/`.
+- `42601`: a syntax error. In `WHERE region = 'east' OR` the right-hand operand is missing and `OR` cannot end a condition; supply the operand or remove the whole `OR` clause.
+- Error lines keep only `ERROR:  <SQLSTATE>` rather than the full message text; for SQLSTATE meanings and actions see [Error codes](/en/appendixes/errors/) and [Common errors](/en/tutorial/errors/).
+
+## 14. Cleanup and checklist
+
+Clean up in the order below after the walkthrough. The dataset files live under `/tmp/hyleon-example/doc-warehouse-playbook/`; confirm the directory only holds files written here before removing it. Drop and then purge the database: without `PURGE` the tombstone still occupies the name:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SHOW DATABASES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name    | state |             location
+-----------+-------+-----------------------------------
+ hyleon    | live  | /tmp/hyleon-example/local/lake
+ hyleon_ro | live  | /tmp/hyleon-example/local/lake-ro
+ system    | live  |
+(3 rows)
+```
+
+```bash
+rm -rf /tmp/hyleon-example/doc-warehouse-playbook
+```
+
+- Both `DROP DATABASE` and `PURGE DATABASE` return an `ok` result set; `SHOW DATABASES` no longer lists `analytics`, so both the object and its metadata store row are gone.
+- After `DROP` alone, `pg_database` also stops listing `analytics` (it only lists `state = 'live'` databases), while `pg_relations` still holds a `database` row with `state` `dropped`; query `pg_relations` when you need to confirm full cleanup.
+- Once the file directory is removed, `glob` on the same pattern returns zero files without an error; only `read_parquet` on an empty pattern reports `58030`.
+- After cleanup, confirm no background writer process is left before starting the next load.
+
+Checklist before going live:
+
+| Check | Pass criterion | Section |
+| --- | --- | --- |
+| Directories created on the server first | `COPY ... TO` does not fail with `58030` | 1, 4 |
+| Raw layer is append-only | Detail and daily summary are both rebuilt from `raw` | 2, 3 |
+| Written content is deterministic | `ORDER BY` before writing; file list is reproducible | 4, 5 |
+| Read columns and partitions are correct | `day` comes from the directory name; file and query columns match | 6 |
+| Totals reconcile | Detail and summary agree on rows, units and revenue | 10 |
+| Time windows are half-open | Boundary days use `>=` and `<`, not `BETWEEN` | 11 |
+| Pushdown is visible in the plan | `Filters` in `EXPLAIN` holds the predicate | 12 |
+| Failures carry a SQLSTATE | Every failing statement is marked | 13 |
+
+## 15. Frequently asked questions
+
+| Question | Answer |
+| --- | --- |
+| Why is the `day` partition column not in the file schema | `day` comes from the directory name `day=2026-02-05`, inferred by the read function using hive partitioning rules; the file has no such column |
+| Should I read one day with `WHERE day = ...` or `WHERE order_date = ...` | Use `WHERE day = DATE '2026-02-05'`: filtering the partition column prunes unrelated files, while filtering an in-file column only prunes rows |
+| Why `COPY ... TO ... (FORMAT parquet)` instead of exporting CSV | CSV carries no column types and reading it back relies on inference; Parquet keeps types and names, and partition directories can be pruned by `day` |
+| Why does each file hold one row | Only `2026-02-05` and `2026-02-09` are exported, and each has one `paid` order; to export all dates, write one file per date |
+| Can non-ASCII `VARCHAR` values still be compared after a write and read-back | Yes: the file is saved as UTF-8 and reads back as `VARCHAR`, so equality and `LIKE` work unchanged |
+| Does `information_schema` show a table right after creation | Yes: tables are visible once `CREATE TABLE` commits; `ANALYZE TABLE` only affects statistics and space observation, not visibility |
+| What happens to `read_parquet` after the data directory is removed | No files match and it returns `58030`; use `glob` first to see what is left in the directory |
+| Which steps must be re-run after changing a raw table | Re-run section 3 for the daily summary, sections 4 and 5 for the writes, and sections 7–12 for checks; exported files do not update themselves |
+
+## 16. Limitations
+
+- This page only demonstrates a Parquet dataset partitioned by date; Parquet does not support multi-column partitioning, so other partition keys (hour, region) must go into the directory name and be read back with the same `day=` convention.
+- `COPY ... TO` does not create parent directories and does not clean old files: re-running to the same path overwrites files of the same name, but old partition files that no longer match stay in the directory; remove the directory or change file names before checking.
+- File reads are read-only: `read_parquet` and `glob` cannot be targets of `UPDATE` or `DELETE`; to change files, write new files with `COPY ... TO` and read them back.
+- `rows=` in plans is an estimate that does not update with the data; after data changes, use `EXPLAIN ANALYZE` for actual rows and timings.
+- All outputs on this page were captured on an isolated instance with paths under `/tmp/hyleon-example/...`; replace paths per deployment configuration, and expect environment-dependent values such as `disk_bytes` and `snapshot_id` to differ.
+
+## 17. Related
+
+- [Report queries](/en/tutorial/reporting/): grouped summaries, conditional aggregates, time buckets and shares for full reports.
+- [Import and export](/en/tutorial/import-and-export/): COPY formats, options and CSV round trips.
+- [Export query results](/en/tutorial/copy-export/): exporting CSV or custom-delimited results with COPY.
+- [Query server files directly](/en/tutorial/query-files/): `glob`, `read_csv`, `read_json` and `read_parquet` options and type inference.
+- [Query patterns](/en/tutorial/query-patterns/): distinct counts, top-N per group, time buckets and running totals.
+- [Date and time functions and buckets](/en/tutorial/datetime-functions/): weekly and monthly buckets and time zone conversion.
+- [Reading plans with EXPLAIN](/en/tutorial/explain-and-performance/): reading plans, confirming pushdown and taming slow queries.
+- [Function reference](/en/sql-language/functions-and-operators/): window, aggregate and table function signatures.

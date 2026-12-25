@@ -1,0 +1,826 @@
+---
+title: 数据清洗与装载：从原始 CSV 到可查询表
+description: "快速开始：用 read_csv 探查列类型与脏数据，把多个 CSV 叠加进原始层暂存表，规范化与过滤缺陷行，写成清理后的明细表，再核对分组汇总、去重与 Parquet 往返（实测输出）。"
+sidebar:
+  order: 80
+---
+
+## 本章范围
+
+[导入与导出](/tutorial/import-and-export/)讲的是把 CSV 读进一张已有的表，[数据质量校验与异常筛查](/tutorial/data-quality/)讲的是对已经落成表的明细做体检。本页补上中间那一段：拿到一批格式不齐的原始 CSV 后，先用 `read_csv` 探查列类型与值的样子，做显式类型与清洗，再把多个文件叠加进暂存表、把缺陷行分到拒绝表、把结果物化成一张可以直接查询的明细表，最后核对分组汇总、去重与 Parquet 往返。
+
+页内的示例文件统一放在 `/tmp/hyleon-example/clean-load-tutorial/` 下，对象建在 `analytics` 的 `raw` 与 `staging` 两个 schema 里。文件读取函数的选项见[直接查询文件完整指南](/sql-language/guides/query-files-directly/)，导入导出选项见[导入导出与 COPY 格式指南](/sql-language/guides/copy-formats-and-semi-structured-data/)，校验报告的写法见[数据质量校验与异常筛查](/tutorial/data-quality/)，概念上的分层建模见[数据建模](/tutorial/data-modeling/)。
+
+本页输出全部由 `psql -X -P pager=off` 在隔离实例上捕获并去掉行尾空格；错误示例用 `\set VERBOSITY sqlstate` 只保留 `ERROR:  <SQLSTATE>`，SQL 块里在失败语句上方写 `-- ERROR: <SQLSTATE>`。路径、列宽与计数按示例文件实际内容给出。
+
+## 1. 准备示例库与文件
+
+先建好示例数据目录并清掉同名库，重新建 `analytics` 与 `raw` schema。文件由 shell 写入，SQL 只建库、schema 并读取：
+
+```bash
+mkdir -p /tmp/hyleon-example/clean-load-tutorial
+cat > /tmp/hyleon-example/clean-load-tutorial/events_raw.csv <<'DATA'
+event_id,user_id,event_type,amount,occurred_at
+1,u11,view,,
+2,u12,add_to_cart,149.00,2026-03-01 09:15:00
+3,u13,purchase,1299.50,2026-03-01 09:20:00
+4,u11,view,,
+5,u14,add_to_cart,59.90,2026-03-02 10:05:00
+6,u15,purchase,89.00,2026-03-02 10:30:00
+7,u13,refund,-1299.50,2026-03-03 11:00:00
+8,u12,view,,
+9,U16,PURCHASE,249.00,2026-03-03 11:45:00
+10,u14,purchase,59.90,2026-03-04 12:10:00
+DATA
+cat > /tmp/hyleon-example/clean-load-tutorial/events_day2.csv <<'DATA'
+event_id,user_id,event_type,amount,occurred_at
+11,u11,purchase,35.00,2026-03-05 08:00:00
+12,u17,view,,
+13,u15,purchase,89.00,2026-03-05 09:30:00
+DATA
+cat > /tmp/hyleon-example/clean-load-tutorial/events_bad.csv <<'DATA'
+event_id,user_id,event_type,amount,occurred_at
+14,u18,view,,
+15,u19,purchase,oops,2026-03-06 10:00:00
+16,u20,add_to_cart,45.00,2026-03-06 10:05:00
+DATA
+cat > /tmp/hyleon-example/clean-load-tutorial/events_short.csv <<'DATA'
+event_id,user_id,event_type,amount,occurred_at
+19,u22,purchase
+20,u23,view,,2026-03-08 15:00:00
+DATA
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS raw;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE SCHEMA
+```
+
+- `DROP` 之后不 `PURGE`，tombstone 仍占着 `analytics` 这个名字，同名重建报 `42P07`；三句连写让脚本可以在同一实例上反复运行。
+- 数据文件刻意埋了四类问题：`view` 事件的 `amount` 与 `occurred_at` 是空值、`event_type` 大小写混用、`amount` 出现负数与无法解析的文本、短行缺列。后面按类型、规范与拒绝三类分别处理。
+- `CREATE DATABASE ... LOCATION` 把库放在示例目录下，`SHOW DATABASES` 里该库的 `location` 就是这一路径。
+
+## 2. 先看文件：推断类型与实际取值
+
+读文件前先用 `DESCRIBE` 看 `read_csv` 推断出的列名与类型。表头决定列名，前几行值的形状决定类型：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE SELECT * FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_raw.csv');
+```
+
+```text
+SET
+ column_name | column_type | null | key | default | extra
+-------------+-------------+------+-----+---------+-------
+ event_id    | BIGINT      | YES  |     |         |
+ user_id     | VARCHAR     | YES  |     |         |
+ event_type  | VARCHAR     | YES  |     |         |
+ amount      | DOUBLE      | YES  |     |         |
+ occurred_at | TIMESTAMP   | YES  |     |         |
+(5 rows)
+```
+
+整数列推断成 `BIGINT`，带小数的列推断成 `DOUBLE`，看起来像日期时间的文本推断成 `TIMESTAMP`，其余是 `VARCHAR`。推断只是读取时的默认，落表前要按业务口径决定最终类型。先看原始值长什么样，确认脏数据的位置：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_id, user_id, event_type, amount, occurred_at
+FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_raw.csv')
+ORDER BY event_id;
+```
+
+```text
+SET
+ event_id | user_id | event_type  | amount  |     occurred_at
+----------+---------+-------------+---------+---------------------
+        1 | u11     | view        |         |
+        2 | u12     | add_to_cart |     149 | 2026-03-01 09:15:00
+        3 | u13     | purchase    |  1299.5 | 2026-03-01 09:20:00
+        4 | u11     | view        |         |
+        5 | u14     | add_to_cart |    59.9 | 2026-03-02 10:05:00
+        6 | u15     | purchase    |      89 | 2026-03-02 10:30:00
+        7 | u13     | refund      | -1299.5 | 2026-03-03 11:00:00
+        8 | u12     | view        |         |
+        9 | U16     | PURCHASE    |     249 | 2026-03-03 11:45:00
+       10 | u14     | purchase    |    59.9 | 2026-03-04 12:10:00
+(10 rows)
+```
+
+- 空值在 CSV 里是空串，读进来按 `NULL` 处理；`psql` 默认把 `NULL` 显示成空白。
+- `amount` 是 `DOUBLE`，整数写 `149`、`89` 而不是 `149.00`；要固定两位小数，在读取时用 `columns` 指定 `DECIMAL(10,2)`，或落表后再转。
+- 第 9 行的 `U16` 与 `PURCHASE` 是大小写混用，第 7 行 `refund` 金额为负；这两行不是读错，是需要在清洗阶段按规则处理的数据。
+- 查询结果按 `event_id` 排序，保证输出确定。
+
+## 3. 显式列类型与读取选项
+
+推断类型不符合口径时，用 `columns` 一次写全列名与类型。`amount` 指定为 `DECIMAL(10,2)` 后显示两位小数，`occurred_at` 明确声明为 `TIMESTAMP`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE SELECT * FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_raw.csv',
+  columns={'event_id':'BIGINT','user_id':'VARCHAR','event_type':'VARCHAR','amount':'DECIMAL(10,2)','occurred_at':'TIMESTAMP'});
+```
+
+```text
+SET
+ column_name |  column_type  | null | key | default | extra
+-------------+---------------+------+-----+---------+-------
+ event_id    | BIGINT        | YES  |     |         |
+ user_id     | VARCHAR       | YES  |     |         |
+ event_type  | VARCHAR       | YES  |     |         |
+ amount      | DECIMAL(10,2) | YES  |     |         |
+ occurred_at | TIMESTAMP     | YES  |     |         |
+(5 rows)
+```
+
+读取时再顺带看一行定型结果，确认 `DECIMAL(10,2)` 的显示与 `TIMESTAMP` 的格式：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_id, amount, occurred_at
+FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_raw.csv',
+              columns={'event_id':'BIGINT','user_id':'VARCHAR','event_type':'VARCHAR','amount':'DOUBLE','occurred_at':'TIMESTAMP'})
+ORDER BY event_id
+LIMIT 3;
+```
+
+```text
+SET
+ event_id | amount |     occurred_at
+----------+--------+---------------------
+        1 |        |
+        2 |    149 | 2026-03-01 09:15:00
+        3 | 1299.5 | 2026-03-01 09:20:00
+(3 rows)
+```
+
+- `columns` 写全时不再依赖推断：列名与顺序按映射给，多出来的文件列被忽略，缺的列读成 `NULL`。
+- 短行（列数少于表头）默认报 `22P02`，加 `null_padding=true` 把缺的列补成 `NULL`；这时还要写 `header=true, auto_detect=false`，避免方言探测失败：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT * FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_short.csv',
+                        header=true, auto_detect=false,
+                        columns={'event_id':'BIGINT','user_id':'VARCHAR','event_type':'VARCHAR','amount':'DOUBLE','occurred_at':'TIMESTAMP'},
+                        null_padding=true)
+ORDER BY event_id;
+```
+
+```text
+SET
+ event_id | user_id | event_type | amount |     occurred_at
+----------+---------+------------+--------+---------------------
+       19 | u22     | purchase   |        |
+       20 | u23     | view       |        | 2026-03-08 15:00:00
+(2 rows)
+```
+
+- 短行默认报错见第 12 节；`null_padding=true` 把缺少的列补成 `NULL` 后，两行都能读出来，第 19 行的 `amount` 与 `occurred_at` 是补出来的空值。
+- 读取多个同结构的文件时，把路径写成列表一次传入，再加 `filename=true` 就能知道每一行来自哪个文件；`union_by_name=true` 可以合并列不完全相同的文件，缺列的 `NULL`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_id, event_type,
+       replace(filename, '/tmp/hyleon-example/clean-load-tutorial/', '') AS source_file
+FROM read_csv(['/tmp/hyleon-example/clean-load-tutorial/events_raw.csv',
+               '/tmp/hyleon-example/clean-load-tutorial/events_day2.csv'], filename=true)
+ORDER BY event_id DESC
+LIMIT 4;
+```
+
+```text
+SET
+ event_id | event_type |   source_file
+----------+------------+-----------------
+       13 | purchase   | events_day2.csv
+       12 | view       | events_day2.csv
+       11 | purchase   | events_day2.csv
+       10 | purchase   | events_raw.csv
+(4 rows)
+```
+
+- `filename` 是追加列，值是该行的绝对路径；输出前用 `replace` 去掉公共目录，免得列宽被长路径撑开。
+- 两个文件列结构相同时，先 `UNION ALL` 再聚合也能得到同样结果；文件多、列有增减时用 `union_by_name=true` 更省事。
+
+## 4. 原始层：把文件叠加进暂存表
+
+探查清楚后，先把原始行按原样堆进 `raw.events_raw`。建表用 `CREATE OR REPLACE TABLE`，重跑时不用先 `DROP`；再用 `COPY ... FROM` 把两份文件依次追加进去：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE raw.events_raw (
+  event_id BIGINT,
+  user_id VARCHAR,
+  event_type VARCHAR,
+  amount DOUBLE,
+  occurred_at TIMESTAMP
+);
+COPY raw.events_raw FROM '/tmp/hyleon-example/clean-load-tutorial/events_raw.csv' (FORMAT csv, HEADER true);
+COPY raw.events_raw FROM '/tmp/hyleon-example/clean-load-tutorial/events_day2.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+CREATE TABLE
+ Count
+-------
+    10
+(1 row)
+
+ Count
+-------
+     3
+(1 row)
+```
+
+- `COPY ... FROM` 返回 `Count` 结果表，`(1 row)` 表示一张表写入了多少行；不同格式也可能返回 `COPY N` 命令标签，以实测为准。
+- `HEADER true` 跳过文件第一行表头；文件列顺序与表列顺序一致时不用写列名列表，不一致时写 `COPY raw.events_raw (event_id, user_id, ...) FROM ...`。
+- `COPY` 只追加不覆盖：同一文件读两次会得到两倍的行数，重跑整段前先 `CREATE OR REPLACE TABLE` 清空。
+
+两份文件追加完成后核对行数与内容。第 4 节先回答两个问题：一共几行、缺哪些值：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS loaded_rows,
+       count(*) FILTER (WHERE occurred_at IS NULL) AS missing_ts,
+       count(*) FILTER (WHERE amount IS NULL) AS missing_amount
+FROM raw.events_raw;
+```
+
+```text
+SET
+ loaded_rows | missing_ts | missing_amount
+-------------+------------+----------------
+          13 |          4 |              4
+(1 row)
+```
+
+- 13 行里 4 行没有 `occurred_at`、4 行没有 `amount`，正好是 4 条 `view` 事件；`view` 没有金额和发生时间（时间列缺）是采集端的约定，不是缺数据。
+- `CASE`、`COALESCE` 与条件聚合的写法见[条件表达式](/tutorial/case/)与[聚合与分组](/tutorial/aggregation/)。
+
+## 5. 规范化：大小写、金额与时间
+
+`event_type` 有 `PURCHASE`、`purchase` 两种写法，`user_id` 有 `U16` 与大写形式。按业务口径统一成小写再用 `GROUP BY ALL` 汇总事件类型分布：`GROUP BY ALL` 把结果列里的表达式全部当作分组键，不用把 `lower(event_type)` 再抄一遍：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT lower(event_type) AS event_type, count(*) AS n
+FROM raw.events_raw
+GROUP BY ALL
+ORDER BY event_type;
+```
+
+```text
+SET
+ event_type  | n
+-------------+---
+ add_to_cart | 2
+ purchase    | 6
+ refund      | 1
+ view        | 4
+(4 rows)
+```
+
+- 规范化前有 5 个事件类型（`PURCHASE` 单独一行），`lower` 后只剩 4 个；`GROUP BY ALL` 对没有聚合的列同样有效。
+- 多列时按别名顺序分组；分组键里含表达式时，输出里的列名就是别名。
+
+低于 0 的金额、未知事件类型与缺失字段分成两类：一类是数据错误，应当拒绝并记录原因；一类是可以按口径修正的。先建 `staging` schema，再把清洗后的明细写成一张表：`user_id`、`event_type` 取小写，`amount` 空值按 0 计，`view` 事件的空 `occurred_at` 留给下游按时间过滤时自动排除：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE OR REPLACE TABLE staging.events_clean AS
+SELECT event_id,
+       lower(user_id) AS user_id,
+       lower(event_type) AS event_type,
+       COALESCE(amount, 0) AS amount,
+       occurred_at
+FROM raw.events_raw
+WHERE event_id IS NOT NULL;
+```
+
+```text
+SET
+CREATE SCHEMA
+SELECT 13
+```
+
+- `CREATE TABLE ... AS SELECT` 返回 `SELECT N` 标签，`N` 是写入的行数；这里 13 行全部通过基础筛选。
+- `CREATE OR REPLACE TABLE ... AS` 会先删同名表再建，列类型由查询结果决定：`amount` 仍然是 `DOUBLE`，需要固定精度时在下一节用显式 `CAST` 补齐。
+- 清洗不在这里直接过滤 `refund` 与未知类型：先把“接受什么”写在一处，再把拒绝行单独留表，便于对账。
+
+清洗结果先看三行确认口径：`amount` 的空值变成 0、`event_type` 全部小写：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_id, user_id, event_type, amount
+FROM staging.events_clean
+ORDER BY event_id
+LIMIT 3;
+```
+
+```text
+SET
+ event_id | user_id | event_type  | amount
+----------+---------+-------------+--------
+        1 | u11     | view        |      0
+        2 | u12     | add_to_cart |    149
+        3 | u13     | purchase    | 1299.5
+(3 rows)
+```
+
+- `COALESCE(amount, 0)` 把空金额记成 0，`view` 事件因此对合计没有贡献，也不会因为空值让 `sum` 变空。
+- `lower(user_id)` 把 `U16` 归并到 `u16`；如果业务上 `user_id` 区分大小写，这一步要去掉，并在下一节按 `user_id` 排序的报表里核对。
+
+## 6. 显式定型：把清洗结果落到固定类型
+
+第 5 节的 `CREATE TABLE ... AS SELECT` 由查询结果决定列类型。报表和下游导出需要固定精度时，在清洗后用显式 `CAST` 建一张定型表：`amount` 固定成 `DECIMAL(10,2)`，时间列明确声明为 `TIMESTAMP`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE SCHEMA IF NOT EXISTS staging;
+CREATE OR REPLACE TABLE staging.events_typed AS
+SELECT CAST(event_id AS BIGINT) AS event_id,
+       lower(user_id) AS user_id,
+       lower(event_type) AS event_type,
+       CAST(COALESCE(amount, 0) AS DECIMAL(10,2)) AS amount,
+       CAST(occurred_at AS TIMESTAMP) AS occurred_at
+FROM raw.events_raw;
+```
+
+```text
+SET
+CREATE SCHEMA
+SELECT 13
+```
+
+定型后再 `DESCRIBE` 一次，确认每一列的类型都按预期落表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE staging.events_typed;
+```
+
+```text
+SET
+ column_name |  column_type  | null | key | default | extra
+-------------+---------------+------+-----+---------+-------
+ event_id    | BIGINT        | YES  |     |         |
+ user_id     | VARCHAR       | YES  |     |         |
+ event_type  | VARCHAR       | YES  |     |         |
+ amount      | DECIMAL(10,2) | YES  |     |         |
+ occurred_at | TIMESTAMP     | YES  |     |         |
+(5 rows)
+```
+
+- 显式 `CAST` 的好处是列类型不再随源表推断变化：`amount` 从 `DOUBLE` 变成 `DECIMAL(10,2)`，显示固定两位小数，求和与比较也不会出现浮点尾差。
+- `CAST(... AS DECIMAL(10,2))` 对空值先 `COALESCE` 再转；直接对空值 `CAST` 会得到 `NULL`，`sum` 会自动忽略，但分组均值里行数口径不同。
+- `DESCRIBE` 的列名与类型来自 system catalog，与 `information_schema.columns` 的 `data_type` 映射方式不同，详见 [catalog、schema 与对象视图指南](/sql-language/guides/catalog-and-schema-views/)。
+
+## 7. 拒绝表：记录缺陷行的原因
+
+把不符合口径的行单独落到 `staging.events_rejected`，每条带一个 `reason` 列。判定顺序固定，先命中哪条记哪条：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE staging.events_rejected AS
+SELECT event_id, user_id, event_type, amount, occurred_at,
+       CASE
+         WHEN user_id IS NULL THEN 'missing_user'
+         WHEN amount < 0 THEN 'negative_amount'
+         WHEN event_type NOT IN ('view', 'add_to_cart', 'purchase', 'refund') THEN 'unknown_event_type'
+       END AS reason
+FROM raw.events_raw
+WHERE user_id IS NULL
+   OR amount < 0
+   OR event_type NOT IN ('view', 'add_to_cart', 'purchase', 'refund');
+```
+
+```text
+SET
+SELECT 2
+```
+
+拒绝表按原因计数，并看具体是哪两行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT reason, count(*) AS n FROM staging.events_rejected GROUP BY reason ORDER BY reason;
+SELECT event_id, amount, event_type, occurred_at FROM staging.events_rejected ORDER BY event_id;
+```
+
+```text
+SET
+       reason       | n
+--------------------+---
+ negative_amount    | 1
+ unknown_event_type | 1
+(2 rows)
+
+ event_id | amount  | event_type |     occurred_at
+----------+---------+------------+---------------------
+        7 | -1299.5 | refund     | 2026-03-03 11:00:00
+        9 |     249 | PURCHASE   | 2026-03-03 11:45:00
+(2 rows)
+```
+
+- 这里用的是原始 `event_type`，所以第 9 行的 `PURCHASE` 被判成 `unknown_event_type`；若要用规范化后的值判定，在 `CASE` 与 `WHERE` 里都写 `lower(event_type)`。
+- 拒绝表与清洗表都从 `raw.events_raw` 派生，两边行数相加应等于原始行数；对账查询放在第 8 节。
+- `CASE` 的顺序就是优先级：同一行同时命中多条时记第一条原因，避免一个缺陷行在报表里被重复计成多个原因。
+
+## 8. 核对：接受集与拒绝集相加等于原始行数
+
+清洗表与拒绝表都从 `raw.events_raw` 派生，但两边判定条件不同：清洗表保留了全部 13 行，拒绝表只挑出 2 行缺陷行。把拒绝行从清洗表里去掉，得到真正交付的接受集 `staging.events_accepted`，再用一条查询对账：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE staging.events_accepted AS
+SELECT CAST(c.event_id AS BIGINT) AS event_id,
+       c.user_id,
+       c.event_type,
+       CAST(c.amount AS DECIMAL(10,2)) AS amount,
+       c.occurred_at
+FROM staging.events_clean c
+LEFT JOIN staging.events_rejected r ON r.event_id = c.event_id
+WHERE r.event_id IS NULL;
+```
+
+```text
+SET
+SELECT 11
+```
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT (SELECT count(*) FROM raw.events_raw) AS raw_rows,
+       (SELECT count(*) FROM staging.events_accepted) AS accepted_rows,
+       (SELECT count(*) FROM staging.events_rejected) AS rejected_rows;
+```
+
+```text
+SET
+ raw_rows | accepted_rows | rejected_rows
+----------+---------------+---------------
+       13 |            11 |             2
+(1 row)
+```
+
+- `LEFT JOIN ... WHERE r.event_id IS NULL` 是反连接的写法，作用是从清洗表里剔除拒绝表登记过的 `event_id`；`NOT EXISTS` 或 `NOT IN` 写法等价，结果见[多表连接](/tutorial/joins/)。
+- 接受集的 `amount` 再显式 `CAST` 一次：从 `events_clean` 复制过来时 `amount` 是 `DOUBLE`，查询里已经用过 `COALESCE` 与 `lower`，类型不会自动回到 `DECIMAL(10,2)`。
+- 对账口径：`accepted_rows + rejected_rows = raw_rows`（11 + 2 = 13）；如果不等，说明拒绝表的判定条件与清洗表的过滤条件有重叠或遗漏，先查两张表各有多少行再改条件。
+- 原始行数与清洗行数在规范化前后一致（都是 13），清洗阶段只做值变换、不减行；减行发生在接受集这一步。
+
+## 9. 接受集上的分组汇总
+
+按事件类型汇总接受集：每类的事件数、金额合计与平均金额。`purchase` 是 5 笔、合计 1572.40，`refund` 的负金额行已被拒绝表带走，所以结果里不再出现负数：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT event_type,
+       sum(amount) AS total_amount,
+       round(avg(amount), 2) AS avg_amount,
+       count(*) AS n
+FROM staging.events_accepted
+GROUP BY event_type
+ORDER BY event_type;
+```
+
+```text
+SET
+ event_type  | total_amount | avg_amount | n
+-------------+--------------+------------+---
+ add_to_cart |       208.90 |     104.45 | 2
+ purchase    |      1572.40 |     314.48 | 5
+ view        |         0.00 |          0 | 4
+(3 rows)
+```
+
+- 聚合列名由表达式决定：`sum(amount)` 没有别名，列名就是 `sum(amount)`；`count(*)` 没有别名时列名是 `count_star()`，给 `count(*)` 写 `AS n` 后按别名显示。
+- `view` 类的 `avg_amount` 是 `0` 而不是 `0.00`：`round(avg(amount), 2)` 的结果列类型是 `DOUBLE`，整数值显示成 `0`；要固定两位小数，在查询里再 `CAST(... AS DECIMAL(10,2))`。
+- 金额口径是“接受集内某事件的金额总和”，`refund` 已被剔除；如果业务上需要退款冲抵收入，就把 `refund` 放回接受集，并在 `total_amount` 的汇总里保留负号。
+
+按用户看接受集的活跃度：哪些用户贡献了哪些金额、各有多少条事件：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT user_id, count(*) AS events, sum(amount) AS total_amount
+FROM staging.events_accepted
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+```text
+SET
+ user_id | events | total_amount
+---------+--------+--------------
+ u11     |      3 |        35.00
+ u12     |      2 |       149.00
+ u13     |      1 |      1299.50
+ u14     |      2 |       119.80
+ u15     |      2 |       178.00
+ u17     |      1 |         0.00
+(6 rows)
+```
+
+- `u16` 不在接受集里：它的唯一一条事件在拒绝表里（`PURCHASE` 未规范化），`u11` 到 `u17` 六位用户之外的 `u18`、`u20` 只在读 `events_bad.csv` 时出现，那个文件没有进暂存表。
+- `u17` 只有一条 `view`，`total_amount` 为 0；对账时用户数、事件数都要能回到原始行数。
+- 想要“每个用户每类事件”的交叉表，给 `GROUP BY` 写两列再排序即可；`GROUP BY ALL` 与 `ROLLUP` 的写法见[临时查询与探索式分析](/tutorial/ad-hoc-analysis/)。
+
+## 10. 写出 Parquet 并读回核对
+
+接受集稳定后，把它写成 Parquet 文件供下游读取：`COPY (SELECT ...) TO '<路径>' (FORMAT parquet)` 把查询结果直接落成文件，不经过中间表：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+COPY (SELECT event_id, user_id, event_type, amount, occurred_at
+      FROM staging.events_accepted
+      ORDER BY event_id)
+TO '/tmp/hyleon-example/clean-load-tutorial/events_parquet.parquet' (FORMAT parquet);
+```
+
+```text
+SET
+ Count
+-------
+    11
+(1 row)
+```
+
+- `COPY ... TO` 返回 `Count` 结果表，数字是写出的行数；`FORMAT parquet` 按列存写，列类型从查询结果的列类型保留下来。
+- 目标文件被覆盖写：同一路径重复执行不报错，行数以最后一次为准；目标目录必须已存在，写进不存在的目录报 `58P01`（见第 11 节）。
+- 写出语句里带 `ORDER BY` 只是让文件内行的顺序稳定，不保证读回时的顺序，读回仍要自己排序。
+
+读回前先看文件模式：`DESCRIBE SELECT * FROM read_parquet(...)` 返回的列类型应与写出前的接受集一致：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+DESCRIBE SELECT * FROM read_parquet('/tmp/hyleon-example/clean-load-tutorial/events_parquet.parquet');
+```
+
+```text
+SET
+ column_name |  column_type  | null | key | default | extra
+-------------+---------------+------+-----+---------+-------
+ event_id    | BIGINT        | YES  |     |         |
+ user_id     | VARCHAR       | YES  |     |         |
+ event_type  | VARCHAR       | YES  |     |         |
+ amount      | DECIMAL(10,2) | YES  |     |         |
+ occurred_at | TIMESTAMP     | YES  |     |         |
+(5 rows)
+```
+
+读回后核对行数与金额合计，结果应与第 9 节接受集上的汇总一致：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+SELECT count(*) AS rows_in_parquet,
+       sum(amount) AS total_amount
+FROM read_parquet('/tmp/hyleon-example/clean-load-tutorial/events_parquet.parquet');
+```
+
+```text
+SET
+ rows_in_parquet | total_amount
+-----------------+--------------
+              11 |      1781.30
+(1 row)
+```
+
+- 与第 9 节对比：接受集上 `add_to_cart` 208.90 + `purchase` 1572.40 + `view` 0.00 = 1781.30，与 Parquet 读回的合计相同；行数 11 也对得上。
+- Parquet 保留了 `DECIMAL(10,2)` 与 `TIMESTAMP`，不会像 CSV 那样读回时重新推断；读回不需要 `columns` 选项。
+- 下游若要按日期过滤，可以用 `read_parquet` 的 `hive_partitioning` 或目录分区；分区文件的读法见[本地数据仓库落地实测](/tutorial/local-warehouse-playbook/)与[直接查询服务端文件](/tutorial/query-files/)。
+
+## 11. 错误分支与恢复
+
+清洗装载流程里最常见的失败是列名对不上、文件读不进来、类型转不过去。每个 SQL 块只保留一个失败语句，失败语句上方写 `-- ERROR: <SQLSTATE>`，块尾只看 `ERROR:  <SQLSTATE>` 一行：
+
+列名在文件里不存在时报 `42703`。`events_raw.csv` 没有 `channel` 列，`read_csv` 的列由表头决定：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42703
+SELECT event_id, channel
+FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_raw.csv')
+ORDER BY event_id;
+```
+
+```text
+SET
+ERROR:  42703
+```
+
+`COPY ... FROM` 读到无法转换的值时整条语句失败、一行都不写。`events_bad.csv` 的 `amount` 列有 `oops`，表里 `amount` 是 `DOUBLE`：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+CREATE OR REPLACE TABLE raw.events_bad_load (event_id BIGINT, user_id VARCHAR, event_type VARCHAR, amount DOUBLE, occurred_at TIMESTAMP);
+-- ERROR: 22P02
+COPY raw.events_bad_load FROM '/tmp/hyleon-example/clean-load-tutorial/events_bad.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+CREATE TABLE
+ERROR:  22P02
+```
+
+读文件类语句的路径不存在或一个文件都没匹配上时报 `58030`。用 `read_csv` 读不存在的文件、用 `read_parquet` 匹配不存在的目录是同一类错误：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58030
+SELECT count(*) FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/missing/nope.csv');
+```
+
+```text
+SET
+ERROR:  58030
+```
+
+用 `read_csv` 读同一份文件，也是 `amount` 的 `oops` 报 `22P02`；显式 `columns` 指定了类型也一样：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT * FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_bad.csv',
+                        columns={'event_id':'BIGINT','user_id':'VARCHAR','event_type':'VARCHAR','amount':'DOUBLE','occurred_at':'TIMESTAMP'});
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+短行（列数少于表头）在显式 `columns` 下也报 `22P02`；要读出这些行得加 `null_padding=true` 与 `header=true, auto_detect=false`（第 3 节）：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT * FROM read_csv('/tmp/hyleon-example/clean-load-tutorial/events_short.csv',
+                        columns={'event_id':'BIGINT','user_id':'VARCHAR','event_type':'VARCHAR','amount':'DOUBLE','occurred_at':'TIMESTAMP'});
+```
+
+```text
+SET
+ERROR:  22P02
+```
+
+`COPY ... TO` 写进不存在的目录报 `58P01`，不是 `58030`；先在服务端建好目录，或只写已存在的目录：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 58P01
+COPY (SELECT event_id FROM staging.events_accepted ORDER BY event_id) TO '/tmp/hyleon-example/clean-load-tutorial/out/events.csv' (FORMAT csv, HEADER true);
+```
+
+```text
+SET
+ERROR:  58P01
+```
+
+- `42703`：列名不在读取结果的列里。`read_csv` 的列来自表头（或 `columns` 映射、`names` 列表），`union_by_name=true` 只合并文件之间出现过的列。
+- `22P02`：值转不成目标列类型，或短行凑不齐列数；`COPY ... FROM` 与 `read_csv` 都在读入时失败，已写出的行不受影响。
+- `58030`：路径不存在、glob 没匹配到文件，或读文件函数在服务端打不开目标；先用 `glob` 列出目录内容再改路径。
+- `58P01`：`COPY ... TO` 的父目录不存在，或服务端对目标路径没有写权限；`COPY` 不替调用方创建目录。
+- 错误行只保留 `ERROR:  <SQLSTATE>`，不粘贴完整消息文本；SQLSTATE 的含义与处理动作见[错误码](/appendixes/errors/)与[常见错误排查](/tutorial/errors/)。
+
+错误不会中断会话，也不让之后的语句失效。下面这个块先执行一条会失败的表读取，后面的聚合照常执行：
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 42P01
+SELECT count(*) FROM staging.events_missing;
+SELECT count(*) AS still_works FROM staging.events_clean;
+```
+
+```text
+SET
+ERROR:  42P01
+ still_works
+-------------
+          13
+(1 row)
+```
+
+- 失败语句之后的语句照常执行，输出按语句顺序给出：`ERROR:  <SQLSTATE>` 行后面紧接成功语句的结果表；失败语句没有结果表也没有命令标签。
+- 要“第一个错误就停”，在脚本开头写 `\set ON_ERROR_STOP on`，并把每条语句单独放一个块；交互式排查保持默认的继续执行。
+
+## 12. 清理与检查清单
+
+示例执行完按下面的顺序清理。数据库与表先 `DROP` 再 `PURGE`，跳过 `PURGE` 时 tombstone 仍占着名字，同名重建会报 `42P07`：
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+SHOW DATABASES;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+   name    | state |              location
+-----------+-------+--------------------------------------
+ hyleon    | live  | /tmp/hyleon-example/lake
+ hyleon_ro | live  | /tmp/hyleon-example/lake-ro
+ system    | live  |
+(3 rows)
+```
+
+```bash
+rm -rf /tmp/hyleon-example/clean-load-tutorial
+```
+
+- `DROP DATABASE` 与 `PURGE DATABASE` 都返回 `ok` 结果集；`SHOW DATABASES` 里不再有 `analytics`，说明对象与元数据存储行都已清掉。
+- 只 `DROP` 不 `PURGE` 时，`SHOW DATABASES` 与 `pg_database` 也查不到 `analytics`（只列 `state = 'live'` 的库），但 `pg_relations` 里还有一条 `state` 为 `dropped` 的 `database` 行；需要确认彻底清理时查 `pg_relations`。
+- 示例文件目录只包含本页写出的文件，删除前确认路径；`/tmp/hyleon-example/` 下其它示例库与数据集不要一起删。
+- 清理后确认没有遗留的后台写入进程，再开始下一轮导入。
+
+落地前逐项检查：
+
+| 检查项 | 通过标准 | 对应章节 |
+| --- | --- | --- |
+| 列类型符合口径 | `DESCRIBE` 显示的列类型与业务约定一致 | 第 3、5 节 |
+| 原始层可复跑 | 重跑建表与两次 `COPY` 后行数仍为 13 | 第 4 节 |
+| 规范化前后行数一致 | 清洗表行数等于原始行数 | 第 8 节 |
+| 拒绝表有原因、可计数 | 每条被拒行一个 `reason`，按原因计数可加总 | 第 7 节 |
+| 接受集与拒绝集对账 | `accepted_rows + rejected_rows = raw_rows` | 第 8 节 |
+| 汇总口径与基数 | 合计金额与各用户事件数量能与原始数据核对 | 第 9 节 |
+| 导出往返一致 | Parquet 读回的行数与金额合计与接受集一致 | 第 10 节 |
+| 失败路径可定位 | 每类失败都有对应的 SQLSTATE 与恢复动作 | 第 11 节 |
+| 清理可复查 | `SHOW DATABASES` 里不再有示例库，示例目录已删除 | 第 12 节 |
+
+- 逐项检查时以实测输出为准；口径变化（比如把 `refund` 放回接受集）要重跑第 7 到 10 节，而不是只改最后一节的汇总。
+- 把本页代码块原样复制到脚本时，`\set VERBOSITY sqlstate` 只影响错误行的显示，不影响语句行为；`DROP`/`PURGE` 不可逆，先在隔离实例上确认。
+
+## 相关
+
+- [导入与导出](/tutorial/import-and-export/)
+- [数据质量校验与异常筛查](/tutorial/data-quality/)
+- [数据建模](/tutorial/data-modeling/)
+- [本地数据仓库落地实测](/tutorial/local-warehouse-playbook/)
+- [直接查询服务端文件](/tutorial/query-files/)
+- [导入导出与 COPY 格式指南](/sql-language/guides/copy-formats-and-semi-structured-data/)
+- [直接查询文件完整指南](/sql-language/guides/query-files-directly/)
+- [报错与 SQLSTATE](/appendixes/errors/)

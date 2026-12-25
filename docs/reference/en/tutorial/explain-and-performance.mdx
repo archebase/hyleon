@@ -1,0 +1,440 @@
+---
+title: Reading performance with EXPLAIN
+description: "Quick start: read plans with EXPLAIN, confirm index and pushdown behaviour, and contain slow queries."
+sidebar:
+  order: 11
+---
+
+## Scope
+
+After the earlier table and query tutorials, practise reading plans with `EXPLAIN`, checking whether filters are pushed down, confirming index access and containing slow queries. This page reuses `public.telemetry` created in [Create, write and query](/en/tutorial/tables-and-queries/); see [Reading performance with EXPLAIN](/en/sql-language/guides/explain-and-performance/) for the full field reference, index comparison and slow-query workflow, and [Query tuning](/en/sql-language/query-tuning/) for rewrites. Output is captured with `psql -X -P pager=off` and trailing spaces stripped; operator names, parameters and timings in plan text change between versions, machines and load, so the captured output on this page is only there to show shape, filter position and estimated/actual row counts. Never assert on operator names or timings.
+
+## 1. Prepare the example table
+
+Recreate `telemetry` in the `analytics` database's `public` schema and write three rows; if the earlier tutorial has already created it, running the same statements still gives consistent results. Every section below connects to the `analytics` database:
+
+```sql
+CREATE OR REPLACE TABLE public.telemetry (
+    id        BIGINT,
+    device_id VARCHAR,
+    ts        BIGINT,
+    speed     DOUBLE
+);
+INSERT INTO public.telemetry VALUES
+    (1, 'car-01', 1, 12.5),
+    (2, 'car-02', 2, 8.0),
+    (3, 'car-01', 3, 20.0);
+```
+
+```text
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+```
+
+## 2. Create a single-column index
+
+Equality filters on `device_id` can use a single-column `BTREE` index; index output uses the same count shape as table creation, and version numbers, `size_bytes` and the rest of `MetricsJSON` vary with instance and data:
+
+```sql
+CREATE INDEX telemetry_device_idx ON public.telemetry USING BTREE (device_id);
+```
+
+```text
+  Mode  |                    Target                    |                                                                                                                     MetricsJSON
+--------+----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ create | /tmp/hyleon-example/analytics/telemetry.lance | {"mode":"create","index_name":"telemetry_device_idx","created":true,"dataset_version_before":3,"dataset_version_after":4,"segments_before":0,"segments_after":1,"rows_indexed":3,"size_bytes":1462,"tasks":1,"new_segments":1,"removed_segments":0}
+(1 row)
+```
+
+Run `ANALYZE TABLE public.telemetry;` right after creating the index to refresh statistics so estimated rows reflect current data. It returns a seven-column summary; `disk_bytes` and `snapshot_id` vary with data and execution count:
+
+```sql
+ANALYZE TABLE public.telemetry;
+```
+
+```text
+  catalog  | schema |   table   | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+-----------+-----------+----------------+------------+----------------------------
+ analytics | public | telemetry |         3 |              1 |      42834 | lance-version:000000000004
+(1 row)
+```
+
+- Indexes are single-column today; split multi-column filters into multiple single-column indexes and never expect one multi-column index.
+- `ANALYZE TABLE` writes a row-count summary only and collects no column statistics; rerun it after data changes.
+- Run maintenance statements under autocommit; running them in an explicit transaction returns `0A000`.
+
+## 3. Read the first plan
+
+```sql
+EXPLAIN SELECT device_id, speed
+FROM public.telemetry
+WHERE device_id = 'car-01'
+ORDER BY speed DESC;
+```
+
+```text
+  explain_key  |                                   explain_value
+---------------+------------------------------------------------------------------------------------
+ physical_plan | OrderBy_2, Order By=speed DESC, rows=1                                            +
+               | └── LanceTableScan_1, path=telemetry.lance, Filters=(device_id = 'car-01'), rows=1+
+               |
+(1 row)
+```
+
+`EXPLAIN` returns two columns: `explain_key` and `explain_value`. Plain `EXPLAIN` reports `physical_plan` in `explain_key` and switches to `analyzed_plan` with `ANALYZE`. `explain_value` holds tree-shaped plan text: the root operator `OrderBy_2` comes first, child nodes are indented below with `└──`, the scan node `LanceTableScan_1` carries the access path `path=telemetry.lance` and the pushed-down filter `Filters=(device_id = 'car-01')`, and every operator ends with its estimated row count `rows=1`. The `+` marks are psql's end-of-line markers for multi-line values, not plan content. Operator names, parameter names and order are internal details and are not guaranteed across versions; read the shape, filter position and estimated row counts only.
+
+## 4. Plan fields
+
+| Field or concept | Meaning | Use |
+| --- | --- | --- |
+| `explain_key` | Plan kind: `physical_plan` or `analyzed_plan` | Focus on actuals after `ANALYZE` |
+| `explain_value` | Tree-shaped plan text | Read shape, filter position and estimates only |
+| `rows` | Operator estimated rows | Refresh statistics first when far from actuals |
+| `actual_rows` | Actual rows emitted by an operator | Compare with `rows` |
+| `act_bytes` | Actual output bytes | Check whether intermediate results are too large |
+| `time` | Operator own time | Compare on the same instance, not across machines |
+| `rows_scanned` | Rows read by scans | Check whether the scan is near a full scan |
+| `bytes_decoded` | Bytes decoded by scans | Combine with column pruning |
+| `scan_wall` | Scan wall-clock time | Check whether scans are the bottleneck |
+| `scan_parallelism` | Scan parallelism | Check whether parallelism is active |
+| `Filters` | Pushed-down filters on a scan node | Filters depending on joins or aggregates stay above |
+| Statistics summary | Summary updated by `ANALYZE TABLE` | Rerun after data changes |
+
+## 5. Confirm pushdown
+
+- Filters depending only on scanned columns are pushed into scan nodes when possible; look for `Filters=...` on that scan line. In the plan above `Filters=(device_id = 'car-01')` sits on `LanceTableScan_1`, so the predicate was pushed into the scan.
+- Filters depending on join results, aggregate results or window calculations run higher up; do not expect them on scan nodes.
+- Plans have no separate "index node"; check access information on scan lines, details in `EXPLAIN (FORMAT JSON)`, or compare scanned rows and time before and after creating an index.
+- Vector and full-text retrieval details live in `physical_plan` of `EXPLAIN (FORMAT JSON)`, where nodes carry `name`, `children` and `extra_info`; plain `EXPLAIN` omits these details.
+
+| Symptom | Try first |
+| --- | --- |
+| Scanned rows far exceed returned rows | Rewrite filters to depend only on scanned columns |
+| Pushed-down filter missing from plan | Check whether the filter references join or aggregate results |
+| Estimates far from actuals | Run `ANALYZE TABLE` and compare again |
+| Scanned rows near the full table | Create a matching single-column index and check access |
+| Too many returned columns | Select only needed columns to reduce decoding and bytes |
+| Too many returned rows | Add filters or `LIMIT` to bound results |
+| Aggregation is slow | Filter before aggregating to reduce input rows |
+| Sorting is slow | Shrink the result set or check memory configuration |
+
+## 6. Join plans
+
+Create a two-row device table, then join it to `telemetry`, filter `speed > 10` and sort; the output shows the join condition on the join node and the pushed-down filter on the scan node:
+
+```sql
+DROP TABLE IF EXISTS public.telemetry_devices;
+PURGE TABLE IF EXISTS public.telemetry_devices;
+CREATE TABLE public.telemetry_devices (device_id VARCHAR, model VARCHAR);
+INSERT INTO public.telemetry_devices VALUES ('car-01', 'sedan'), ('car-02', 'suv');
+```
+
+```text
+DROP TABLE
+ ok
+----
+(0 rows)
+
+CREATE TABLE
+ Count
+-------
+     2
+(1 row)
+
+INSERT 0 2
+```
+
+```sql
+EXPLAIN SELECT d.device_id, d.model, t.speed
+FROM public.telemetry_devices d
+JOIN public.telemetry t ON t.device_id = d.device_id
+WHERE t.speed > 10
+ORDER BY t.speed DESC;
+```
+
+```text
+  explain_key  |                                     explain_value
+---------------+---------------------------------------------------------------------------------------
+ physical_plan | OrderBy_4, Order By=speed DESC, rows=2                                               +
+               | └── HashJoin_3, INNER JOIN, device_id = device_id, rows=2                            +
+               |     ├── LanceTableScan_1(build), path=telemetry.lance, Filters=(speed > 10.0), rows=1+
+               |     └── LanceTableScan_2(probe), path=telemetry_devices.lance, rows=2                +
+               |
+(1 row)
+```
+
+- `Filters=(speed > 10.0)` depends only on `telemetry` columns and is pushed to the build-side scan; the join key `device_id = device_id` sits on `HashJoin_3`.
+- The join node carries two child scans, `build` and `probe`; the sort node `OrderBy_4` is on top.
+
+## 7. Aggregate and top-N plans
+
+Aggregations and `LIMIT` collapse the plan into one or a few nodes; read estimates and pushdown information first:
+
+```sql
+EXPLAIN SELECT device_id, count(*) AS n
+FROM public.telemetry
+GROUP BY device_id
+ORDER BY device_id;
+```
+
+```text
+  explain_key  |               explain_value
+---------------+-------------------------------------------
+ physical_plan | LanceExec_1, path=telemetry.lance, rows=1+
+               |
+(1 row)
+```
+
+```sql
+EXPLAIN SELECT device_id, speed
+FROM public.telemetry
+ORDER BY speed DESC
+LIMIT 2;
+```
+
+```text
+  explain_key  |                                        explain_value
+---------------+----------------------------------------------------------------------------------------------
+ physical_plan | TopN_2, Top=2, Order By=speed DESC, rows=2                                                  +
+               | └── LanceTableScan_1, path=telemetry.lance, Filters=optional: Dynamic Filter (speed), rows=3+
+               |
+(1 row)
+```
+
+- Aggregate/projection plans show a single `LanceExec_1` node and an estimated row count; grouping details are not expanded by plain `EXPLAIN`.
+- `ORDER BY ... LIMIT` plans as `TopN` with `Top=2` on the node; the scan node carries `optional: Dynamic Filter`, the dynamic filter generated for the top-N.
+
+## 8. Read actual execution
+
+`EXPLAIN ANALYZE` executes the statement for real, changes `explain_key` to `analyzed_plan` and adds actual output rows, bytes and time to each operator. Confirm the statement is repeatable first; use plain `EXPLAIN` on write statements to avoid duplicate writes.
+
+```sql
+EXPLAIN ANALYZE SELECT device_id, speed
+FROM public.telemetry
+WHERE device_id = 'car-01'
+ORDER BY speed DESC;
+```
+
+```text
+  explain_key  |                                                                                               explain_value
+---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ analyzed_plan | OrderBy_2, Order By=speed DESC, rows=1, actual_rows=2, act_bytes=48 bytes, time=87.51us                                                                                                                   +
+               | └── TableScan_1, path=telemetry.lance, Filters=(device_id = 'car-01'), scan_wall=2.02ms, scan_parallelism=1, rows_scanned=2, bytes_decoded=48, ..., rows=1, actual_rows=2, act_bytes=48 bytes, time=1.93ms+
+               |
+(1 row)
+```
+
+- The scan node gains `scan_wall`, `scan_parallelism`, `rows_scanned` and `bytes_decoded`; the root node carries `actual_rows`, `act_bytes` and `time`. Two runs of the same query never report the same timings, which is expected.
+- When estimated `rows` differs widely from `actual_rows`, run `ANALYZE TABLE` again before diagnosing plan problems.
+- `time` and `scan_wall` vary with machines and load; compare before and after on the same instance and never record them as fixed output or compare across machines.
+- Use `EXPLAIN (FORMAT JSON)` when finer fields are needed, but extract key nodes and fields for routine records instead of pasting the whole JSON.
+
+## 9. JSON details
+
+`EXPLAIN (FORMAT JSON)` outputs the same plan as JSON: each node has `name`, `children` and `extra_info`. A scan node's `extra_info` carries the pushdown verdict, the pushed filter, the projected columns and the estimated cardinality; a verdict of `comparison:pushable` means the comparison predicate can be pushed down. Below is the full JSON detail for the same query; field names are internal details that change between versions:
+
+```sql
+EXPLAIN (FORMAT JSON) SELECT device_id, speed
+FROM public.telemetry
+WHERE device_id = 'car-01'
+ORDER BY speed DESC;
+```
+
+```text
+  explain_key  |                                   explain_value
+---------------+-----------------------------------------------------------------------------------
+ physical_plan | [                                                                                +
+               |     {                                                                            +
+               |         "name": "ORDER_BY",                                                      +
+               |         "children": [                                                            +
+               |             {                                                                    +
+               |                 "name": "__LANCE_TABLE_SCAN",                                    +
+               |                 "children": [],                                                  +
+               |                 "extra_info": {                                                  +
+               |                     "Lance Path": "/tmp/hyleon-example/analytics/telemetry.lance",+
+               |                     "Lance Explain Verbose": "false",                            +
+               |                     "Lance Pushed Filter Parts": "1",                            +
+               |                     "Lance Pushdown Verdicts": "comparison:pushable",            +
+               |                     "Lance Dataset Cache Hit": "false",                          +
+               |                     "Lance Sampling Pushdown": "false",                         +
+               |                     "Lance Limit Offset Pushdown": "false",                     +
+               |                     "Lance Limit": "none",                                       +
+               |                     "Lance Offset": "0",                                         +
+               |                     "Lance Filter IR Bytes (Bind)": "44",                        +
+               |                     "Lance MemWAL": "true",                                      +
+               |                     "Projections": [                                             +
+               |                         "device_id",                                             +
+               |                         "speed"                                                  +
+               |                     ],                                                           +
+               |                     "Filters": "(device_id = 'car-01')",                         +
+               |                     "Estimated Cardinality": "1"                                 +
+               |                 }                                                                +
+               |             }                                                                    +
+               |         ],                                                                       +
+               |         "extra_info": {                                                          +
+               |             "Order By": "speed DESC",                                            +
+               |             "Estimated Cardinality": "1"                                         +
+               |         }                                                                        +
+               |     }                                                                            +
+               | ]
+(1 row)
+```
+
+- A verdict of `comparison:pushable` means the comparison predicate can be pushed down; a pushed filter part count of 1 means the whole filter went down to the scan as one part.
+- The projected columns list only the columns the query uses (here `device_id` and `speed`); selecting fewer columns reduces the columns decoded during the scan.
+- Detail field names change between versions; when reading the JSON, pull the verdict, filter and cardinality fields, and never paste the whole JSON into routine records.
+
+## 10. Diagnose slow queries in order
+
+1. Read the plan shape and estimated rows with `EXPLAIN`, and confirm the statement and result range are reasonable first.
+2. Check whether filters are pushed to scan nodes; rewrite predicates so they depend only on scanned columns when not.
+3. Check whether access paths use the expected index; create a matching single-column index and refresh statistics when not.
+4. Add `ANALYZE` only when actual values are needed, and compare `rows` with `actual_rows`.
+5. Check whether only needed columns are selected and whether `LIMIT` bounds the returned rows.
+6. Check maintenance state: whether old versions and fragments pile up and whether `OPTIMIZE`, `VACUUM` or `CREATE INDEX` maintenance mode is due.
+7. When still slow, check whether connections approach the deployment limit; a full connection pool returns `53300`.
+8. Write before/after plans, SQLSTATE, data scale and actions into the troubleshooting record.
+
+## 11. Cancel long statements
+
+The server has no statement-level timeout parameter; long statements are cancelled by the client. Press Ctrl-C in psql or call the driver's cancel API; the statement returns `57014` and the connection stays usable:
+
+- Cancellation affects only the current statement and does not roll back an open transaction automatically; check transaction state before continuing.
+- Retry only idempotent statements; after cancelling a write, confirm first whether it partly took effect.
+- Automation scripts should set a reasonable client timeout and record the cancellation reason instead of retrying blindly.
+
+| Config key | Effect | Default |
+| --- | --- | --- |
+| `server.connect_timeout_ms` | Deadline in milliseconds for establishing a connection | 10000 |
+| `server.idle_timeout_ms` | Idle connection deadline in milliseconds; 0 disables | 0 |
+| `server.write_timeout_ms` | Deadline in milliseconds for writing one response | 30000 |
+| `server.shutdown_timeout_ms` | Milliseconds to wait for connections while shutting down | 5000 |
+
+## 12. Maintenance
+
+Refresh statistics after data changes, then check whether the plan changes; maintenance statements have no background task and run on your schedule. Each statement returns one row: `ANALYZE TABLE` returns a seven-column summary, `OPTIMIZE` and `VACUUM` return `Operation`, `Target` and `MetricsJSON`:
+
+```sql
+ANALYZE TABLE public.telemetry;
+OPTIMIZE TABLE public.telemetry;
+VACUUM TABLE public.telemetry;
+```
+
+```text
+  catalog  | schema |   table   | row_count | fragment_count | disk_bytes |        snapshot_id
+-----------+--------+-----------+-----------+----------------+------------+----------------------------
+ analytics | public | telemetry |         3 |              1 |      42834 | lance-version:000000000004
+(1 row)
+
+ Operation |                    Target                    |                                              MetricsJSON
+-----------+----------------------------------------------+-------------------------------------------------------------------------------------------------------
+ optimize  | /tmp/hyleon-example/analytics/telemetry.lance | {"fragment_compaction":{"fragments_removed":0,"fragments_added":0,"files_removed":0,"files_added":0}}
+(1 row)
+
+ Operation |                    Target                    |                                                              MetricsJSON
+-----------+----------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------
+ vacuum    | /tmp/hyleon-example/analytics/telemetry.lance | {"bytes_removed":2153,"old_versions":3,"mem_wal_generations_removed":1,"mem_wal_bytes_removed":35100,"mem_wal_wal_entries_removed":0}
+(1 row)
+```
+
+- `ANALYZE TABLE` updates the row-count summary and improves estimated rows.
+- `OPTIMIZE` compacts data and files but reclaims no space; `VACUUM` reclaims old versions. The example data had nothing to compact, so every `OPTIMIZE` metric is 0, while `VACUUM` reclaimed 3 old versions.
+- Byte and version numbers in `MetricsJSON`, as well as `disk_bytes` and `snapshot_id`, vary with data, execution count and instance.
+- When indexes miss fragments or fragments pile up, use `CREATE INDEX ... WITH (mode = ...)`; check coverage with `pg_catalog.hyleon_index` first and verify reclaimed space with the space functions before and after.
+- Maintenance statements return `0A000` inside an explicit transaction and `25006` on a read-only catalog; run them under autocommit.
+
+## 13. Record template
+
+| Field | Record |
+| --- | --- |
+| Time and version | Execution time, server version and manual footer |
+| Query | Redacted SQL |
+| Plan kind | `physical_plan` or `analyzed_plan` |
+| Estimate vs actual | `rows` against `actual_rows` |
+| Pushdown | Node carrying `Filters` |
+| Index use | Access path and index name |
+| Timing | Operator time and scan wall time |
+| Data scale | Table rows and returned rows |
+| Action | Rewrite, index, statistics or maintenance |
+| Result | Before/after comparison and remaining limits |
+
+## Common questions
+
+| Question | Answer |
+| --- | --- |
+| Why is plan text not comparable across versions | Operator names and parameters are internal details; read shape, filter position and estimates |
+| Why is there no separate index node | Plans express index use through scan access information and details |
+| Does `EXPLAIN` execute without `ANALYZE` | No; `EXPLAIN` only reads the plan, `EXPLAIN ANALYZE` executes |
+| Can I add `ANALYZE` to write statements | Do not reuse write statements; only after confirming the statement will not duplicate writes |
+| Can the server set a statement timeout | No runtime parameter; cancel from the client, returning `57014` |
+| How do I confirm a vector search uses an index | Look at the retrieval path and index information in `EXPLAIN (FORMAT JSON)` details |
+| What is the `+` in plan output | psql's end-of-line marker for multi-line values, not plan text |
+
+## Limits
+
+| Limit | Impact | Workaround |
+| --- | --- | --- |
+| No statement timeout parameter | Long statements can only be cancelled by the client | Narrow the scope, add filters or indexes |
+| No background maintenance | Old versions and fragments pile up | Run maintenance statements on schedule |
+| Plan text changes across versions | Cannot assert on operator names | Read shape, filter position and estimates only |
+| `EXPLAIN ANALYZE` executes | Writes may repeat | Use plain `EXPLAIN` on write statements |
+| Single-column indexes only | Multi-column conditions must be split | Create several single-column indexes |
+| Column statistics not collected | Estimates may drift | Refresh the summary and compare against actual execution |
+
+## Index type reference
+
+| Query shape | Index type | Notes |
+| --- | --- | --- |
+| Equality filter | `BTREE` | Single-column index, suited to `device_id = ...` |
+| Range filter | `BTREE` | Single-column range conditions |
+| Full-text search | `INVERTED` | Full-text index |
+| Vector nearest neighbours | `IVF_FLAT` and others | Tune partitions and distance metric by data size |
+| Hybrid search | Vector index plus inverted index | Fuse candidates from both sides |
+| Search without an index | Scan | Exact results, slower as data grows |
+| Multi-column filters | Several single-column indexes | Multi-column indexes are not supported today |
+| Uniqueness | `ON CONFLICT` or strict mode | Do not rely on unique index enforcement |
+
+## Query rewrite reference
+
+| Query problem | Rewrite direction | How to verify |
+| --- | --- | --- |
+| Scanned rows far exceed returned rows | Let filters depend only on scanned columns | Recheck `Filters` position and scanned rows |
+| Filters reference aggregate results | Aggregate in a subquery or CTE first | Compare intermediate rows |
+| Too many returned columns | Select only needed columns | Compare `bytes_decoded` |
+| Too many returned rows | Add filters or `LIMIT` | Compare returned rows |
+| Repeatedly scanning a large table | Filter before joining or aggregating | Compare scanned rows and time |
+| Too much data before sorting | Filter and aggregate before sorting | Compare sorting time |
+| Stale statistics after writes | Run `ANALYZE TABLE` again | Compare estimates against actuals |
+| Old files pile up | Run `OPTIMIZE` and `VACUUM` in a maintenance window | Compare space metrics and scan time |
+
+## Launch regression checklist
+
+- Save one `EXPLAIN` and one `EXPLAIN ANALYZE` result per key query before and after each change.
+- Confirm filters are pushed down and scanned rows are not orders of magnitude larger than returned rows.
+- Confirm a new index is used by access paths and recheck maintenance cost after writes.
+- Run `ANALYZE TABLE` again after data changes and confirm estimates approach actuals.
+- Verify write statements with plain `EXPLAIN` to avoid duplicate writes.
+- After the client cancels a long statement, check that the connection is usable and the transaction state is known.
+- Run maintenance statements under autocommit to avoid `0A000`.
+- Write plan comparisons, SQLSTATE and actions into the change record.
+- Rerun key queries before and after upgrades to confirm results and timings do not regress.
+- Clean up demo tables and indexes, or keep them in an isolated environment for regression.
+- Compare timings on the same instance at the same data scale; never treat cross-machine timings as a baseline.
+- When a slow query is cancelled, record the cancellation count and SQLSTATE for the review.
+- When tuning vector and text retrieval together, change one parameter at a time and keep the plan comparison.
+- Do not run maintenance statements on read-only connections in shared environments; confirm the permission boundary first.
+
+## Related
+
+- [Reading performance with EXPLAIN (full guide)](/en/sql-language/guides/explain-and-performance/)
+- [EXPLAIN](/en/sql-language/other-statements/explain/)
+- [Query tuning](/en/sql-language/query-tuning/)
+- [Maintenance](/en/administration/maintenance/)
+- [Monitoring](/en/administration/monitoring/)
+- [Create, write and query](/en/tutorial/tables-and-queries/)
+- [Quick start](/en/tutorial/)

@@ -1,0 +1,683 @@
+---
+title: Geometry, depth and AI functions
+description: "Quick start: process perception data with depth codecs, stereo rectification, timestamp alignment, reprojection and geometry conversion functions, all with measured psql output."
+sidebar:
+  order: 29
+---
+
+## Scope
+
+After basic queries and media functions, use this page to practise perception-data processing: compressing, decompressing and checking 16-bit depth images, disparity-to-depth, stereo rectification, left/right timestamp alignment and three-way spread, hand keypoint smoothness, camera reprojection error, reprojection to 3-D points, geometry objects and coordinate reference, and the AI evaluation entry points. See the [function reference](/en/sql-language/functions-and-operators/) for full signatures, the [depth, stereo and perception geometry function guide](/en/sql-language/function-guides/domain-functions-geometry/) and the [AI evaluation function guide](/en/sql-language/function-guides/ai-functions/) for composition bounds, and [Image, video and MCAP functions](/en/tutorial/media-functions/) for media and recording functions.
+
+Every example on this page shares the `analytics` database and `public.events` created in section 1, and all SQL blocks run in order in one session; output is captured with `psql -X -P pager=off` and trailing spaces are removed. Depth byte counts, error values and statistics vary with image content, intrinsics and instance; the prose compares counts and field names only. After changing an input, rerun the same blocks on the same instance to check.
+
+## Data shapes
+
+| Shape | Notes |
+| --- | --- |
+| Depth image | 16-bit depth, disparity or compressed depth bytes; structure holds `width`, `height`, `step`, `encoding`, `is_bigendian`, `data` |
+| Stereo image pair | Left/right images with camera intrinsics and extrinsics for rectification and disparity |
+| Keypoints | Point lists with coordinates and confidence, smoothable over time |
+| Timestamp | Nanosecond integers for alignment and jitter statistics |
+| Geometry | `GEOMETRY`, built from a WKT literal, WKB or GeoJSON |
+| AI result | Text or structured result constrained by JSON Schema |
+
+## 1. Prepare the example database
+
+The examples on this page run in the `analytics` database under the `public` schema. Rebuild the database and `public.events` first, then confirm the catalog and schema the session is on:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics;
+PURGE DATABASE IF EXISTS analytics;
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+CREATE OR REPLACE TABLE public.events (id BIGINT, label VARCHAR);
+INSERT INTO public.events VALUES (1, 'first'), (2, 'second'), (3, 'third');
+SELECT id, label FROM public.events ORDER BY id;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+SET
+CREATE TABLE
+ Count
+-------
+     3
+(1 row)
+
+INSERT 0 3
+ id | label
+----+--------
+  1 | first
+  2 | second
+  3 | third
+(3 rows)
+```
+
+## 2. Depth image codecs
+
+A depth image is a structured value: `width`, `height`, `step` (bytes per row), `encoding`, `is_bigendian` and `data` (`BLOB`). `depth_compress_png`, `depth_compress_rvl` and `depth_compress_ffv1` compress a 16-bit `mono16` depth image to a byte string, and `depth_decompress_*` decode it back to the same structure. On the same 4×1 depth image the three encodings differ in byte length, and each round trip decodes to the original structure field for field:
+
+```sql
+WITH img AS (
+  SELECT {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x64\x00\xC8\x00\xF4\x01\x2C\x01'::BLOB} AS d
+)
+SELECT octet_length(depth_compress_png(d)) AS png_bytes,
+       octet_length(depth_compress_rvl(d)) AS rvl_bytes,
+       octet_length(depth_compress_ffv1(d)) AS ffv1_bytes
+FROM img;
+```
+
+```text
+ png_bytes | rvl_bytes | ffv1_bytes
+-----------+-----------+------------
+        95 |        16 |        250
+(1 row)
+```
+
+```sql
+WITH img AS (
+  SELECT {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x64\x00\xC8\x00\xF4\x01\x2C\x01'::BLOB} AS d
+)
+SELECT depth_decompress_png(depth_compress_png(d)) = d AS png_roundtrip,
+       depth_decompress_rvl(depth_compress_rvl(d)) = d AS rvl_roundtrip,
+       depth_decompress_ffv1(depth_compress_ffv1(d)) = d AS ffv1_roundtrip
+FROM img;
+```
+
+```text
+ png_roundtrip | rvl_roundtrip | ffv1_roundtrip
+---------------+---------------+----------------
+ t             | t             | t
+(1 row)
+```
+
+- Each encoder pairs with its own decoder: PNG bytes go only to `depth_decompress_png`, FFV1 to FFV1 and RVL to RVL; decoding across codecs returns `22P02`.
+- Write the round-trip check as `depth_decompress_*(depth_compress_*(img)) = img`; the structure comparison covers `width`, `height`, `step`, `encoding`, `is_bigendian` and `data` (the error branch for cross-decoding is in section 13).
+- Byte lengths vary with image content and encoder version. For another image, change `data` plus `width`/`height`/`step`; byte lengths and the round-trip verdict follow the same pattern.
+
+## 3. Disparity to depth
+
+`depth_from_disparity(image, focal, baseline)` converts a 16-bit disparity image to a millimetre depth image with `depth = focal × baseline / disparity`: focal is in pixels, baseline in metres, the result is `round(focal × baseline / disparity × 1000)`, and values above 65535 are clipped to 65535. The output keeps the same depth-image structure, dimensions and encoding. With the disparity image `\x64\x00\x00\x00\xC8\x00\x00\x00` (100 and 200 pixels), the depth bytes are:
+
+```sql
+WITH img AS (
+  SELECT {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x64\x00\xC8\x00\xF4\x01\x2C\x01'::BLOB} AS d
+)
+SELECT (depth_from_disparity(d, 500.0, 0.12)).width AS width,
+       (depth_from_disparity(d, 500.0, 0.12)).height AS height,
+       (depth_from_disparity(d, 500.0, 0.12)).encoding AS encoding
+FROM img;
+```
+
+```text
+ width | height | encoding
+-------+--------+----------
+     4 |      1 | mono16
+(1 row)
+```
+
+```sql
+WITH img AS (
+  SELECT {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x64\x00\x00\x00\xC8\x00\x00\x00'::BLOB} AS d
+)
+SELECT depth_from_disparity(d, 500.0, 0.12).data AS depth_data
+FROM img;
+```
+
+```text
+     depth_data
+--------------------
+ \x580200002c010000
+(1 row)
+```
+
+- Zero-disparity pixels stay 0 and take no part in the conversion; focal and baseline must both be positive, otherwise the call returns `22P02`.
+- Keep focal and baseline in consistent units, and check the disparity image's `encoding` first: only 16-bit planar encodings such as `mono16` are accepted (section 13 shows `gray8` returning `22P02`).
+- An all-zero disparity image yields all-zero depth, and `depth_valid_stats` reports `valid_ratio` 0; check the disparity distribution with it before the later steps.
+
+## 4. Depth image quality statistics
+
+`depth_valid_stats(image, min_mm, max_mm)` reports the ratio of pixels inside `[min_mm, max_mm]`, the zero-pixel ratio and the edge density (pixel pairs differing by more than 5% of the range, divided by valid pixels). On the same 4×1 depth image with two zero pixels and pixels at 100 and 200, the range `[0, 1000]` and the narrower `[0, 30]` differ:
+
+```sql
+SELECT depth_valid_stats(
+  {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x64\x00\x00\x00\xC8\x00\x00\x00'::BLOB},
+  0, 1000
+) AS stats;
+```
+
+```text
+                            stats
+--------------------------------------------------------------
+ {'valid_ratio': 0.5, 'zero_ratio': 0.5, 'edge_density': 1.0}
+(1 row)
+```
+
+```sql
+SELECT depth_valid_stats(
+  {'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x00\x00\x0A\x00\x14\x00\x1E\x00'::BLOB},
+  0, 30
+) AS stats;
+```
+
+```text
+                             stats
+----------------------------------------------------------------
+ {'valid_ratio': 0.75, 'zero_ratio': 0.25, 'edge_density': 1.0}
+(1 row)
+```
+
+- All three ratios are in `[0, 1]`: `valid_ratio` is the share of non-zero pixels inside the range, `zero_ratio` the share of zero pixels, `edge_density` the share of edges among valid pixels.
+- `min_mm` must satisfy `0 <= min_mm < max_mm`, otherwise the call returns `22P02` (see section 13).
+- The 5% edge threshold scales with `max_mm - min_mm`: a wider range gives a wider threshold and fewer edges.
+
+## 5. Stereo rectification
+
+`stereo_rectify(left_image, right_image, left_camera, right_camera, distortion_model)` uses the left and right camera calibrations to rectify a stereo pair into row-aligned images and returns `STRUCT(left_rect, right_rect)`. With two 2×2 `gray8` images and a pair of pinhole intrinsics, the rectified left and right images keep the input dimensions:
+
+```sql
+WITH pair AS (
+  SELECT
+    {'width': 2, 'height': 2, 'step': 2, 'encoding': 'gray8', 'is_bigendian': false,
+     'data': '\x00\x40\x80\xFF'::BLOB} AS img,
+    {'width': 2, 'height': 2, 'distortion_model': 'pinhole',
+     'k': [2.0, 0.0, 1.0, 0.0, 2.0, 1.0, 0.0, 0.0, 1.0],
+     'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+     'p': [2.0, 0.0, 1.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+     'd': [0.0, 0.0, 0.0, 0.0, 0.0]} AS cam_left,
+    {'width': 2, 'height': 2, 'distortion_model': 'pinhole',
+     'k': [2.0, 0.0, 1.0, 0.0, 2.0, 1.0, 0.0, 0.0, 1.0],
+     'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+     'p': [2.0, 0.0, 1.0, -0.5, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+     'd': [0.0, 0.0, 0.0, 0.0, 0.0]} AS cam_right
+)
+SELECT (stereo_rectify(img, img, cam_left, cam_right, 'pinhole')).left_rect.width AS left_width,
+       (stereo_rectify(img, img, cam_left, cam_right, 'pinhole')).right_rect.height AS right_height,
+       octet_length((stereo_rectify(img, img, cam_left, cam_right, 'pinhole')).left_rect.data) AS left_bytes
+FROM pair;
+```
+
+```text
+ left_width | right_height | left_bytes
+------------+--------------+------------
+          2 |            2 |          4
+(1 row)
+```
+
+- `left_rect` and `right_rect` share the input image structure with encoding `gray8`; the output dimensions equal the input and rows are aligned.
+- The baseline must be positive: the translation column of the right projection matrix `p` sets the relative baseline, otherwise the call returns `22P02`.
+- Only compact pixel planes such as `gray8` and `mono16` are accepted. JPEG/PNG images must be decoded to planes first, and `rgb8` cannot be reduced to a grey plane.
+- Distortion models must be one of `pinhole`, `radtan`, `fisheye`, `equidistant`; names such as `plumb_bob` return `22P02`.
+- Rectification maps are cached by image dimensions; batch images with the same size and calibration reuse the map, while a size change rebuilds it.
+
+## 6. Left/right timestamp delta
+
+`stamp_pair_delta(left_ns, right_ns)` is a per-row aggregate: it takes `|right_ns - left_ns|` for each row and returns `rows`, `p50_ms`, `p95_ms`, `max_ms` and `worst_frame_index`. When only the 4th frame (`i = 3`) is off by 5 ms and the rest by 1 ms, both the maximum delta and `worst_frame_index` fall on that frame:
+
+```sql
+SELECT stamp_pair_delta(l, r) AS delta
+FROM (
+  SELECT (i * 10000000)::BIGINT AS l,
+         (i * 10000000 + CASE WHEN i = 3 THEN 5000000 ELSE 1000000 END)::BIGINT AS r
+  FROM range(4) t(i)
+);
+```
+
+```text
+                                             delta
+------------------------------------------------------------------------------------------------
+ {'rows': 4, 'p50_ms': 1.0, 'p95_ms': 4.399999999999999, 'max_ms': 5.0, 'worst_frame_index': 3}
+(1 row)
+```
+
+- Inputs are `BIGINT` nanoseconds; output fields end in `_ms` and equal nanosecond differences divided by `10^6`. Quantiles are interpolated over sorted samples and are deterministic for the same input.
+- `worst_frame_index` is the zero-based row index with the largest delta; rows with NULL timestamps are skipped and an all-NULL input returns NULL for the whole aggregate.
+
+## 7. Three-way timestamp spread
+
+`stamp_spread(video_ns, depth_ns, pose_ns, threshold_ms)` takes the maximum difference of the three timestamps per row and returns `rows`, the number of rows above the threshold (`exceeded`), `max_spread_ms` and `p95_spread_ms`. With the 4th frame's pose 5 ms off the video and the rest 3 ms off, a threshold of 5.0 gives `exceeded` 0 (a value equal to the threshold does not count):
+
+```sql
+SELECT stamp_spread(v, d, p, 5.0) AS spread
+FROM (
+  SELECT (i * 10000000)::BIGINT AS v,
+         (i * 10000000 + 1000000)::BIGINT AS d,
+         (i * 10000000 + CASE WHEN i = 3 THEN 5000000 ELSE 3000000 END)::BIGINT AS p
+  FROM range(4) t(i)
+);
+```
+
+```text
+                                        spread
+--------------------------------------------------------------------------------------
+ {'rows': 4, 'exceeded': 0, 'max_spread_ms': 5.0, 'p95_spread_ms': 4.699999999999999}
+(1 row)
+```
+
+- `threshold_ms` is in milliseconds; lower it to 4.0 and the 4th frame (5 ms) counts in `exceeded`.
+- All three timestamp columns are required; a missing one fails signature resolution with `42883`. `max_spread_ms` and `p95_spread_ms` are milliseconds.
+
+## 8. Timestamp pairing
+
+`stamp_sync(left_ns_list, right_ns_list, tolerance)` pairs two ascending timestamp lists within a tolerance and returns `STRUCT(l_idx, r_idx)[]`. Left `[0, 10, 20, 30]` and right `[11, 12, 30]` at tolerance 5 pair into two pairs; `unnest` shows one pair per row:
+
+```sql
+SELECT stamp_sync([0, 10, 20, 30]::BIGINT[], [11, 12, 30]::BIGINT[], 5) AS pairs;
+```
+
+```text
+                          pairs
+---------------------------------------------------------
+ {"{'l_idx': 1, 'r_idx': 0}","{'l_idx': 3, 'r_idx': 2}"}
+(1 row)
+```
+
+```sql
+SELECT unnest(stamp_sync([0, 10, 20, 30]::BIGINT[], [11, 12, 30]::BIGINT[], 5)) AS pairs;
+```
+
+```text
+          pairs
+--------------------------
+ {'l_idx': 1, 'r_idx': 0}
+ {'l_idx': 3, 'r_idx': 2}
+(2 rows)
+```
+
+- Both lists must be ascending; pairing advances two pointers in order, and when the current pair is outside the tolerance the earlier timestamp is dropped and pairing continues.
+- Indices are zero-based and the result carries indices, not timestamps; read the original arrays with the indices when you need the values.
+- Omitting the tolerance means 0 (only exactly equal timestamps pair); a negative tolerance is rejected. Unpaired rows are skipped, and an empty result is `[]`.
+
+## 9. Hand keypoint smoothness
+
+`hand_keypoints_smoothness(timestamp_ns, keypoints, valid)` is a grouped aggregate: each frame carries 21 hand keypoints × 3 coordinates = 63 `DOUBLE` values, and frames with a false or NULL `valid` are skipped. Four frames shifting at 30 fps (about 33.3 ms apart) give `r[2]` as the metrics for frame 1 (zero-based):
+
+```sql
+SELECT r[1].frame_index AS first_frame,
+       len(r) AS frames,
+       r[2].max_speed AS frame1_max_speed,
+       r[2].max_step AS frame1_max_step
+FROM (
+  SELECT hand_keypoints_smoothness(t, k, v) AS r
+  FROM (
+    VALUES
+      (TIMESTAMP_NS '1970-01-01 00:00:00',           [i * 1.0 for i in range(63)], TRUE),
+      (TIMESTAMP_NS '1970-01-01 00:00:00.033333333', [i * 1.0 + 0.1 for i in range(63)], TRUE),
+      (TIMESTAMP_NS '1970-01-01 00:00:00.066666666', [i * 1.0 + 0.2 for i in range(63)], TRUE),
+      (TIMESTAMP_NS '1970-01-01 00:00:00.1',         [i * 1.0 + 0.3 for i in range(63)], TRUE)
+  ) frames(t, k, v)
+);
+```
+
+```text
+ first_frame | frames | frame1_max_speed  |    frame1_max_step
+-------------+--------+-------------------+-----------------------
+           0 |      4 | 5.196152474668231 | 0.0037037037037037563
+(1 row)
+```
+
+- Each frame must carry 63 values (21 hand keypoints, each `x, y, z`); a different count fails.
+- Timestamps are `TIMESTAMP_NS`; frames with `valid` false or NULL are left out, so the returned list can be shorter than the input.
+- A gap above 0.1 s between frames starts a new segment; residual, speed and other fields are `NaN` within an insufficient segment, and coincident keypoints make the reference scale 0 with all metrics `NaN`.
+- Results are grouped; use `GROUP BY` to partition, `r[i]` maps to input row order, and each element has 16 fields read as `r[i].<field>`.
+
+## 10. Camera reprojection error
+
+`camera_reproject_error(kp2d, kp3d, camera)` projects 3-D keypoints through pinhole intrinsics and compares them against 2-D keypoints, returning the root-mean-square error in pixels. Identical points give 0; shifting one coordinate by 5 pixels gives `sqrt(5^2/2) ≈ 3.5355`:
+
+```sql
+WITH cam AS (
+  SELECT {'width': 640, 'height': 480, 'distortion_model': 'pinhole',
+          'k': [500.0, 0.0, 320.0, 0.0, 500.0, 240.0, 0.0, 0.0, 1.0],
+          'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+          'p': [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+          'd': [0.0, 0.0, 0.0, 0.0, 0.0]} AS c
+)
+SELECT camera_reproject_error([320.0, 240.0, 570.0, 490.0],
+                              [0.0, 0.0, 1.0, 1.0, 1.0, 2.0], c) AS rms
+FROM cam;
+```
+
+```text
+ rms
+-----
+   0
+(1 row)
+```
+
+```sql
+WITH cam AS (
+  SELECT {'width': 640, 'height': 480, 'distortion_model': 'pinhole',
+          'k': [500.0, 0.0, 320.0, 0.0, 500.0, 240.0, 0.0, 0.0, 1.0],
+          'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+          'p': [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+          'd': [0.0, 0.0, 0.0, 0.0, 0.0]} AS c
+)
+SELECT camera_reproject_error([320.0, 240.0, 575.0, 490.0],
+                              [0.0, 0.0, 1.0, 1.0, 1.0, 2.0], c) AS rms
+FROM cam;
+```
+
+```text
+        rms
+--------------------
+ 3.5355339059327378
+(1 row)
+```
+
+- `kp3d` carries 3 coordinates per point and `kp2d` 2 per point; a count mismatch returns `22P02`. Points with `z == 0` are skipped, and skipping all points returns `22P02`.
+- Only `k` (`focal_x`, `focal_y`, `center_x`, `center_y`) is used; distortion coefficients take no part in the projection `u = fx * x / z + cx`, `v = fy * y / z + cy`.
+- Start verification with identical points to get 0 error, then introduce a shift; the error changes with intrinsics and point values.
+
+## 11. Reproject to 3-D points
+
+`reproject_image_to_3d(depth, camera, pose)` turns pixels into a 3-D point list using the depth image, camera intrinsics and pose; each point has `x`, `y`, `z` in metres and depth `d` in millimetres. With a 2×1 depth image where one pixel is 1024 mm deep and the other 1000 mm, both points fall inside the image:
+
+```sql
+SELECT reproject_image_to_3d(
+  {'width': 2, 'height': 1, 'step': 4, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x00\x04\xe8\x03'::BLOB},
+  {'width': 2, 'height': 1, 'distortion_model': 'pinhole',
+   'k': [2.0, 0.0, 1.0, 0.0, 2.0, 0.5, 0.0, 0.0, 1.0],
+   'r': [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+   'p': [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+   'd': []},
+  {'t_ns': TIMESTAMP_NS '1970-01-01 00:00:00', 'position': [0.0, 0.0, 0.0], 'orientation': [0.0, 0.0, 0.0, 1.0]}
+) AS pts;
+```
+
+```text
+                                                 pts
+-----------------------------------------------------------------------------------------------------
+ {"{'x': -0.512, 'y': -0.256, 'z': 1.024, 'd': 1024}","{'x': 0.0, 'y': -0.25, 'z': 1.0, 'd': 1000}"}
+(1 row)
+```
+
+- The depth image is `mono16`; camera `k` and the pose drive the projection direction, `position` is the translation and `orientation` the quaternion.
+- The result has one point per non-zero-depth pixel; zero-depth pixels are skipped, so the count can be smaller than the pixel count.
+- Cost grows with pixel count; verify intrinsics and pose at a small resolution before running on full-size data.
+
+## 12. Geometry objects and coordinate reference
+
+The geometry type is `GEOMETRY`, constructed from a WKT literal or from WKB or GeoJSON. `st_astext` / `st_aswkt`, `st_asgeojson` and `st_aswkb` / `st_asbinary` convert a geometry to WKT, GeoJSON and WKB; `vertex_extract(geom, axis)` reads one axis of a point:
+
+```sql
+SELECT st_astext('POINT (1 2)'::GEOMETRY) AS wkt,
+       st_asgeojson('POINT (1 2)'::GEOMETRY) AS geojson,
+       st_aswkb('POINT (1 2)'::GEOMETRY) AS wkb;
+```
+
+```text
+     wkt     |                 geojson                  |                     wkb
+-------------+------------------------------------------+----------------------------------------------
+ POINT (1 2) | {"type":"Point","coordinates":[1.0,2.0]} | \x0101000000000000000000f03f0000000000000040
+(1 row)
+```
+
+```sql
+SELECT vertex_extract('POINT Z (1 2 3)'::GEOMETRY, 'X') AS x,
+       vertex_extract('POINT Z (1 2 3)'::GEOMETRY, 'Y') AS y,
+       vertex_extract('POINT Z (1 2 3)'::GEOMETRY, 'Z') AS z;
+```
+
+```text
+ x | y | z
+---+---+---
+ 1 | 2 | 3
+(1 row)
+```
+
+- `vertex_extract` accepts `'X'`, `'Y'`, `'Z'` and `'M'`; any other value returns `42804` (see section 13). A 2-D point has only `X`/`Y`, so `Z` or `M` is NULL.
+- Format conversion preserves coordinate precision; WKT and GeoJSON differ in text form, so use WKB when you need a stable representation.
+
+Construct geometry from GeoJSON text and read the coordinate reference system: `st_crs` returns a geometry's CRS (empty when unset), and `st_setcrs(geom, crs)` sets it and returns the geometry with that CRS:
+
+```sql
+SELECT st_geomfromgeojson('{"type":"Point","coordinates":[1,2]}') AS geom;
+```
+
+```text
+    geom
+-------------
+ POINT (1 2)
+(1 row)
+```
+
+```sql
+SELECT st_crs(st_setcrs('POINT (1 2)'::GEOMETRY, 'EPSG:4326')) AS crs,
+       st_crs('POINT (1 2)'::GEOMETRY) AS default_crs;
+```
+
+```text
+    crs    | default_crs
+-----------+-------------
+ EPSG:4326 |
+(1 row)
+```
+
+`st_intersects_extent(geom1, geom2)` only compares bounding boxes, not exact geometric intersection:
+
+```sql
+SELECT st_intersects_extent('POINT (1 1)'::GEOMETRY, 'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))'::GEOMETRY) AS inside,
+       st_intersects_extent('POINT (5 5)'::GEOMETRY, 'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))'::GEOMETRY) AS outside;
+```
+
+```text
+ inside | outside
+--------+---------
+ t      | f
+(1 row)
+```
+
+- `st_intersects_extent` works on bounding boxes: a large polygon whose bbox covers a point returns `true` even when the point lies outside the polygon; use geometry predicate extension functions for exact tests.
+- GeoJSON text missing required fields such as `coordinates` returns `22P02` (see section 13).
+
+## 13. Error branches (measured)
+
+The following branches run on the verification instance; `\set VERBOSITY sqlstate` makes psql print only the SQLSTATE. Each `-- ERROR:` line marks the expected SQLSTATE:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics;
+-- ERROR: 22P02
+SELECT depth_valid_stats({'width': 2, 'height': 1, 'step': 4, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x00\x00\x01\x00'::BLOB}, 100, 50);
+-- ERROR: 22P02
+SELECT depth_from_disparity({'width': 2, 'height': 1, 'step': 2, 'encoding': 'gray8', 'is_bigendian': false, 'data': '\x01\x02'::BLOB}, 500.0, 0.12);
+-- ERROR: 22P02
+SELECT st_geomfromgeojson('{"type":"Point"}');
+-- ERROR: 42804
+SELECT vertex_extract('POINT (1 2)'::GEOMETRY, 'Q');
+-- ERROR: 22P02
+SELECT depth_decompress_rvl(depth_compress_png({'width': 4, 'height': 1, 'step': 8, 'encoding': 'mono16', 'is_bigendian': false, 'data': '\x64\x00\xC8\x00\xF4\x01\x2C\x01'::BLOB}));
+```
+
+```text
+SET
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  22P02
+ERROR:  42804
+ERROR:  22P02
+```
+
+| Symptom | SQLSTATE | Cause | Handling |
+| --- | --- | --- | --- |
+| Depth range reversed | `22P02` | `min_mm` is not below `max_mm` | Check the range before calling |
+| Disparity encoding unsupported | `22P02` | Only 16-bit planar encodings are accepted | Decode with the matching codec first |
+| GeoJSON missing fields | `22P02` | Text is not a valid GeoJSON geometry | Check `type` and `coordinates` |
+| Invalid axis name | `42804` | Only `X`, `Y`, `Z`, `M` are accepted | Check the axis name in the function page |
+| Cross-decoding | `22P02` | PNG bytes passed to the RVL decoder | Pair each encoder with its decoder |
+
+## 14. Clean up
+
+The example objects live in the `analytics` database. Drop it and clear its tombstone in the recycle bin when you are done; confirm the remaining object state with the `SHOW` statements:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE analytics;
+PURGE DATABASE analytics;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+```
+
+
+
+## 15. Combining the functions
+
+Chain the functions by input shape; verify each chain on a small sample before scaling up:
+
+| Chain | Order | Measured here |
+| --- | --- | --- |
+| Depth | `depth_from_disparity` or `depth_decompress_*` first, then `depth_valid_stats` for the valid ratio | Sections 3, 4 |
+| Stereo | `stereo_rectify` first, then disparity and depth; keep both cameras' intrinsics consistent | Section 5 |
+| Time | `stamp_sync` pairs timestamps, `stamp_pair_delta` shows the delta, `stamp_spread` the spread | Sections 6–8 |
+| Keypoints | 21 keypoints per frame at 30 fps into `hand_keypoints_smoothness`, then read `r[i].<field>` | Section 9 |
+| Reprojection | `camera_reproject_error` with identical points for 0 error, then `reproject_image_to_3d` | Sections 10, 11 |
+| Geometry | Build geometry, read CRS with `st_crs`, convert formats or test intersection as needed | Section 12 |
+| AI | `ai_eval` for text, `ai_eval_json` for structured output, `_with_img` variants for images | See the AI evaluation guide |
+
+## 16. Input checks
+
+| Input | What to check | Common error |
+| --- | --- | --- |
+| Depth bytes | Encoding and bit depth match; only `mono16` is accepted | Cross-decoding or unsupported encoding returns `22P02` |
+| Stereo pair | Dimensions, intrinsics and extrinsics present; baseline positive | Dimension mismatch or non-positive baseline returns `22P02` |
+| Timestamps | Consistent units (nanoseconds) and ascending order | Empty pairs or unexpected results |
+| Keypoints | 63 values per frame, gaps at most 0.1 s | Wrong count fails; broken segments report `NaN` |
+| Geometry | Valid WKT/WKB/GeoJSON; axis in `X`/`Y`/`Z`/`M` | Missing fields `22P02`, invalid axis `42804` |
+| Camera intrinsics | `k`, `r`, `p`, `d` present; `z == 0` points skipped | All points skipped returns `22P02` |
+| AI model | Deployment has model and credentials configured | No model configured returns `22P02` |
+
+## 17. Performance
+
+- Depth codecs run per row; sample with `depth_valid_stats` first to confirm encoding, bit depth and range.
+- Compute stereo intrinsics once and reuse the rectification maps; batch images of the same size and calibration reuse the map.
+- Reprojection cost grows with pixel and point counts; verify intrinsics and pose at low resolution and on few points first.
+- Convert geometry on the server instead of pulling large WKB sets to the client.
+- AI calls have external latency; bound row counts and timeouts. Rows with NULL parameters do not call the model, and one batch of rows is combined into one model request.
+- Select only the needed columns to cut decoding and intermediate bytes; page or filter by time range for large results.
+
+## 18. Checklist
+
+- Encoding, bit depth and units are checked, and all three codecs pass the round trip.
+- After stereo rectification, check row alignment and image dimensions, and confirm the baseline is positive.
+- Timestamps use nanoseconds, are ascending before pairing, and the spread threshold is in milliseconds.
+- Geometry is checked for CRS before conversion or intersection tests; a bounding-box hit is not an exact hit.
+- Reprojection checks intrinsics, image size and coordinate system, starting from identical points for 0 error.
+- Keypoints have 63 values per frame and gaps at most 0.1 s; AI prompt placeholders match arguments, and structured output is validated with JSON Schema.
+- Clean up temporary objects and stop the local instance after the examples; run the key chains before and after an upgrade and compare results and timings.
+
+## 19. Parameter checks
+
+| Parameter or input | What to check | Common problem |
+| --- | --- | --- |
+| Depth image | 16-bit, `mono16`, `step` matches row width | Bit depth or unit mismatch |
+| Disparity | Focal, baseline, units, `min_mm < max_mm` | Unit mismatch or reversed range |
+| Stereo calibration | Left/right intrinsics and extrinsics, distortion model name | Dimension mismatch or invalid model name |
+| Timestamps | Nanoseconds, ascending, non-negative tolerance | Unit or order error |
+| Geometry format | Valid WKB/WKT/GeoJSON; valid axis name | Parse failure or invalid axis |
+| Coordinate reference | Consistent CRS before conversion | Shifted results |
+| Reprojection | `k` and points, `z == 0` count | Large error or all points skipped |
+| AI template | Placeholder count matches arguments; JSON Schema matches result fields | Argument misalignment or validation failure |
+
+## 20. FAQ
+
+| Question | Answer |
+| --- | --- |
+| Why do decoded depth values look wrong? | Encoding, bit depth or decoder mismatch; use the matching decoder and check the round trip |
+| Disparity-to-depth is off | Check focal, baseline and units, and confirm the disparity image uses a 16-bit planar encoding |
+| Valid ratio of 0 | Disparity or depth is all zero, or the range is too narrow; widen first, then narrow |
+| Stereo rectification fails | Calibration or image dimensions mismatch, or the distortion model is unsupported |
+| Timestamp alignment looks wrong | Units or ordering differ; a negative tolerance is also rejected |
+| Reprojection error is large | Intrinsics, dimensions or coordinate system mismatch; confirm 0 error with identical points first |
+| How to read a geometry's CRS | Use `st_crs`; it is empty when unset |
+| Which AI image formats are supported? | JPEG, PNG and WebP; other bytes return `22P02` |
+
+## 21. Limits
+
+| Limit | Impact | Workaround |
+| --- | --- | --- |
+| Encoding and bit depth must match | Cross-decoding or unsupported encoding returns `22P02` | Confirm encoding and bit depth on a small sample first |
+| Stereo calibration and size must be complete | Rectification fails or dimensions mismatch | Check intrinsics, extrinsics and image size |
+| Timestamps need one unit | Alignment results are wrong | Use nanoseconds and ascending input |
+| Geometry must be valid | Parse failure or wrong coordinates | Validate WKB, WKT or GeoJSON first |
+| AI depends on deployment model and credentials | Calls return `22P02` when unconfigured | Change deployment config and call `ai_refresh_config` |
+| No statement-level timeout | Long calls can only be cancelled by the client | Bound rows, timeout and batches |
+
+## 22. Task reference
+
+| Task | First | Then | Notes |
+| --- | --- | --- | --- |
+| Compress 16-bit depth | `depth_compress_ffv1` or PNG/RVL | `depth_decompress_*` | Encoding and bit depth match |
+| Disparity to depth | `depth_from_disparity` | `depth_valid_stats` | Focal and baseline units |
+| Check depth quality | `depth_valid_stats` | Adjust the range | Zero pixels and edge density |
+| Stereo rectification | `stereo_rectify` | Disparity and depth | Calibration complete, baseline positive |
+| Left/right delta | `stamp_pair_delta` | Adjust the threshold | Consistent time units |
+| Three-way spread | `stamp_spread` | Check `exceeded` | Video, depth and pose |
+| Timestamp pairing | `stamp_sync` | `unnest` the indices | Ascending input and tolerance |
+| Keypoint smoothness | `hand_keypoints_smoothness` | Read `r[i].<field>` | 63 values per frame |
+| Camera reprojection error | `camera_reproject_error` | Compare with a threshold | Intrinsics and size match |
+| Extract a vertex coordinate | `vertex_extract` | Convert to geometry | Axis X/Y/Z/M |
+| Geometry conversion | `st_geomfromgeojson` or `st_geomfromwkb` | `st_astext` / `st_aswkb` | Valid format and CRS |
+| Bounding-box intersection | `st_intersects_extent` | Exact predicates | Bounding boxes are approximate |
+| Reproject to 3-D points | `reproject_image_to_3d` | Check point count and depth | Zero-depth pixels skipped |
+| AI text evaluation | `ai_eval` | `ai_eval_with_img` | Template and configuration |
+| AI structured result | `ai_eval_json` | `ai_eval_json_with_img` | JSON Schema |
+| AI condition | `ai_pred` | `ai_pred_with_img` | Returns boolean |
+| Refresh AI configuration | `ai_refresh_config` | Re-run the call | Model and credentials |
+
+## 23. Troubleshooting
+
+1. Record the function name, arguments, input shape and expected output.
+2. For depth or disparity chains, confirm encoding, bit depth and units on a small sample first.
+3. For stereo chains, confirm left/right intrinsics, extrinsics and image dimensions, and a valid distortion model name.
+4. For time chains, use nanoseconds and ascending input, and check the tolerance.
+5. For geometry chains, validate WKT/WKB/GeoJSON and the coordinate reference system.
+6. For reprojection chains, check intrinsics and points, and confirm 0 error with identical points first.
+7. For AI chains, confirm model and credentials are configured and bound rows and timeouts.
+8. On failure, locate the SQLSTATE and record the sample and the action taken.
+
+| Symptom | Likely cause | Handling |
+| --- | --- | --- |
+| Depth values look wrong | Encoding or bit depth mismatch | Recompute the small sample and check decoder parameters |
+| Disparity-to-depth biased | Focal or baseline unit mismatch | Unify units and retest |
+| Stereo rectification fails | Calibration or size missing, baseline not positive | Fill in calibration and check output dimensions |
+| Empty timestamp pairs | Different units or unsorted input | Unify units and sort |
+| Geometry parse fails | Invalid WKB, WKT or GeoJSON | Validate the format and retry |
+| Coordinate conversion shifted | CRS mismatch | Check `st_crs` before converting |
+| Large reprojection error | Intrinsics, size or CRS mismatch | Check parameters and samples |
+| AI call fails | Model unconfigured or external timeout | Refresh configuration, bound rows and timeouts |
+
+## 24. Related
+
+- [Depth, stereo and perception geometry function guide](/en/sql-language/function-guides/domain-functions-geometry/)
+- [AI evaluation function guide](/en/sql-language/function-guides/ai-functions/)
+- [Image, video and MCAP functions](/en/tutorial/media-functions/)
+- [Functions and operators](/en/sql-language/functions-and-operators/)
+- [Function index](/en/appendixes/function-index/)
+- [Error codes](/en/appendixes/errors/)
+- [Quick Start](/en/tutorial/)

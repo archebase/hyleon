@@ -1,0 +1,226 @@
+---
+title: Database administration
+description: Create and switch catalogs from an operations view, mount read-only shares, verify objects and locations, and drop or clean up by lifecycle.
+sidebar:
+  order: 54
+---
+
+## Scope
+
+This page treats databases (catalogs) as operational objects: create a database, switch the session, mount a read-only share, verify location and ownership, and delete or clean up along the lifecycle. Syntax lives on [CREATE DATABASE](/en/sql-language/ddl/create-database/) and [DROP DATABASE](/en/sql-language/ddl/drop-database/); the full storage and reclamation story is in [Storage and lifecycle](/en/administration/storage-and-lifecycle/). Output is captured with `psql -X -P pager=off` and trailing spaces stripped; paths follow the `/tmp/hyleon-example/...` convention and byte counts vary by instance and data.
+
+## 1. Create and switch
+
+Mounted catalogs are decided at startup by deployment configuration; the server also accepts a `CREATE DATABASE` entry that creates and registers a location by name. Check existing catalogs first, then verify location and ownership immediately after creation:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics LOCATION '/tmp/hyleon-example/analytics';
+USE analytics;
+SELECT datname, ownership, state
+FROM pg_catalog.pg_database
+WHERE datname = 'analytics';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+SET
+  datname  | ownership | state
+-----------+-----------+-------
+ analytics | managed   | live
+(1 row)
+```
+
+- `CREATE DATABASE` returns the server-defined `ok` result set, not a command tag; `USE` affects only the current session, not other connections.
+- `IF NOT EXISTS` makes a rerun harmless; when the location is omitted it derives from `[server]` `default_storage_location` plus the database name, so a deployment without a default requires an explicit `LOCATION`.
+- `ownership` is a deployment declaration, not an access control list: `managed` means the deployment owns it, `read-only` means a read-only share.
+
+## 2. Verify locations and mounts
+
+Catalog state is stored in the metadata store and visible in the system catalogs; verify it through `SHOW DATABASES` and `pg_database`. `pg_database` returns name and state only, handy for filtering and sorting; `SHOW DATABASES` adds the mounted `location` column:
+
+```sql
+SELECT datname, state FROM pg_catalog.pg_database ORDER BY datname;
+```
+
+```text
+  datname  | state
+-----------+-------
+ hyleon     | live
+ hyleon_ro  | live
+ analytics | live
+ system    | live
+(4 rows)
+```
+
+- The `location` column of `SHOW DATABASES` shows where the deployment mounts the catalog; output order is deployment order and not fixed, so use `ORDER BY` when order matters.
+- `system` has an empty `location`: it is the system catalog and points to no data directory.
+- Two catalogs with the same name cannot point to different locations; two catalogs cannot mount the same local location either, and startup rejects both.
+
+## 3. Read-only sharing
+
+When reporting or auditing must read the same data but must not write it, use a read-only registration or a read-only mount; both take effect as deployment-side limits:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics_ro
+    LOCATION '/tmp/hyleon-example/analytics'
+    WITH (READ_ONLY = true);
+SELECT datname, ownership, state
+FROM pg_catalog.pg_database
+WHERE datname = 'analytics_ro';
+```
+
+```text
+ ok
+----
+(0 rows)
+
+   datname    | ownership | state
+--------------+-----------+-------
+ analytics_ro | read-only | live
+(1 row)
+```
+
+Writes targeting a read-only catalog fail with `25006`: switch into the read-only catalog, then try to create a table:
+
+```sql
+\set VERBOSITY sqlstate
+USE analytics_ro;
+-- ERROR: 25006
+CREATE TABLE public.ro_table (id BIGINT);
+```
+
+```text
+SET
+ERROR:  25006
+```
+
+- Read-only registration is a catalog-level declaration, read-only mounting is a dataset-directory parameter; see the "read-only sharing" section in [Security](/en/administration/security/) for the full comparison.
+- Give reporting accounts a separate connection string for the read-only catalog instead of a writable account that merely promises not to write.
+
+## 4. Drop and clean up
+
+Lifecycle objects have three states: `live`, `dropped` and `purged`. `DROP DATABASE` is logical deletion, `RESTORE` brings it back, and only `PURGE` physically cleans up, irreversibly. Drop first, inspect state, then decide between restore and purge:
+
+```sql
+\set VERBOSITY sqlstate
+USE hyleon;
+DROP DATABASE IF EXISTS analytics_stage;
+PURGE DATABASE IF EXISTS analytics_stage;
+DROP DATABASE IF EXISTS analytics_ro;
+SELECT datname, state FROM pg_catalog.pg_database
+WHERE datname IN ('analytics', 'analytics_ro', 'analytics_stage')
+ORDER BY datname;
+SELECT object_type, object_name, state FROM pg_catalog.pg_relations
+WHERE catalog_name = 'analytics_ro' ORDER BY object_type, object_name;
+```
+
+```text
+SET
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+ ok
+----
+(0 rows)
+
+  datname  | state
+-----------+-------
+ analytics | live
+(1 row)
+
+ object_type |  object_name  |  state
+-------------+---------------+---------
+ database    | analytics_ro  | dropped
+(1 row)
+```
+
+- `analytics_ro` was only `DROP`ped and not `PURGE`d, so its `database` row in `pg_relations` is `dropped`; `pg_database` lists only `live` databases, so it is absent there. `analytics_stage` was never created, so `DROP IF EXISTS` and `PURGE IF EXISTS` are both no-ops.
+- `PURGE` on a `dropped` database removes its record row from `pg_relations` and `RESTORE` no longer works; `PURGE` against a `live` object is rejected with the SQLSTATE shown below.
+- Send `DROP DATABASE` on its own rather than mixing it with other statements in one request.
+
+Without `IF EXISTS`, `DROP` and `PURGE` require the target to exist or fail with `42P01`; a repeated `DROP` on a `dropped` database fails with `42P01` too. The transition matrix:
+
+| State | `DROP` | `RESTORE` | `PURGE` |
+| --- | --- | --- | --- |
+| `live` | becomes `dropped` | `42P04` | `42P01` |
+| `dropped` | `42P01` | becomes `live` | becomes `purged`, row disappears |
+| `purged` | `42P01` | `42P01` | `42P01` |
+| absent | `42P01` | `42P01` | `42P01` |
+
+Read all states from the `database` rows in `pg_relations`: `pg_database` lists only `live` databases, so a `dropped` database is not in it.
+
+- `RESTORE DATABASE analytics` on a live object measured `42P04`: the object is in use, no restore needed.
+- Missing targets return `42P01`; a create that collides with a live object or a tombstone returns `42P07`, so restore or purge first when replacing.
+
+## 5. Error paths measured
+
+Running four failing statements in sequence makes psql print SQLSTATEs in order:
+
+```sql
+\set VERBOSITY sqlstate
+-- ERROR: 42P04
+RESTORE DATABASE analytics;
+-- ERROR: 42P01
+USE no_such_db;
+-- ERROR: 42P01
+DROP DATABASE no_such_db;
+-- ERROR: 42P07
+CREATE DATABASE analytics LOCATION '/tmp/hyleon-example/analytics';
+```
+
+```text
+ERROR:  42P04
+ERROR:  42P01
+ERROR:  42P01
+ERROR:  42P07
+```
+
+| Scenario | Measured SQLSTATE | Action |
+| --- | --- | --- |
+| `RESTORE` a live database | `42P04` | Object is in use, no restore needed |
+| `USE` a missing database | `42P01` | Check the mounted name via `SHOW DATABASES` first |
+| `DROP` a missing database without `IF EXISTS` | `42P01` | Add `IF EXISTS` or check the name |
+| `PURGE` a live database | `42P01` | `DROP` first, then `PURGE` |
+| Create colliding with an existing object or tombstone | `42P07` | Rename, `RESTORE` or `PURGE` |
+
+## 6. Switch and cleanup order
+
+| Step | Command | Verification |
+| --- | --- | --- |
+| 1. List catalogs | `SHOW DATABASES` | Names and locations do not conflict |
+| 2. Create | `CREATE DATABASE analytics LOCATION ...` | Returns `ok`, `pg_database` shows live |
+| 3. Switch | `USE analytics` | `current_database()` is `analytics` |
+| 4. Create objects | `CREATE TABLE ...` | `pg_relations` all live |
+| 5. Logical delete | `DROP DATABASE` | `pg_relations` database row is dropped (`pg_database` lists only live) |
+| 6. Restore or clean | `RESTORE` / `PURGE` | Live after restore, gone after purge |
+
+- Before cleanup confirm in-database objects are no longer referenced, backups are readable and the location path is right.
+- Read-only catalogs are outside the write path and lifecycle transitions; deletes against them return `25006`.
+- Database names and paths in the examples are one-off: clean up with `DROP` and `PURGE` after running, or rerun on a fresh verification instance.
+
+## 7. Limits and common questions
+
+| Question | Answer |
+| --- | --- |
+| Is the `ok` result on create fake output | No; lifecycle statements return server-defined result sets and are recorded as measured |
+| Why do `SHOW DATABASES` and `pg_database` show the same row count with different columns | The former adds a `location` column; the latter has only name and state, pick by purpose |
+| Can a catalog change location under the same name | No; a local location cannot be mounted twice and a name cannot point to two locations |
+| Is data still there after `DROP` | Yes; `RESTORE` brings it back, `PURGE` is irreversible |
+| What to check before dropping a database | Object state, backup readability, and whether a read-only replica still references the location |
+| What does `SHOW TABLES` report after a database is dropped | `42P01` for missing objects; a purged database also disappears from `SHOW DATABASES` |
+
+## Related
+
+- [Operations overview](/en/tutorial/admin-operations-overview/)
+- [CREATE DATABASE](/en/sql-language/ddl/create-database/)
+- [DROP DATABASE](/en/sql-language/ddl/drop-database/)
+- [Storage and lifecycle](/en/administration/storage-and-lifecycle/)
+- [Security](/en/administration/security/)
