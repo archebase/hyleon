@@ -329,7 +329,7 @@ class WiringTest(unittest.TestCase):
         )
         self.assertIn("add_custom_target(hyleon_check DEPENDS ${hyleon_check_targets})", targets)
         self.assertEqual(
-            len(list((manifest.DEFAULT_ROOT / "scripts" / "tests").glob("test_*.py"))), 5
+            len(list((manifest.DEFAULT_ROOT / "scripts" / "tests").glob("test_*.py"))), 7
         )
 
     def test_verify_runs_the_scripts_tests_in_the_ci_gate(self) -> None:
