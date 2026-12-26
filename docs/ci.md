@@ -77,7 +77,8 @@ The job sets `HYLEON_METADATA_TEST_REQUIRE_POSTGRES=1`,
 `update-dev-image.yml` first runs `refresh-build-cache`: it builds `hyleon_server`,
 `hyleon_tests`, `hyleon_test_rust` and `hyleon_check_rust_clippy` with sccache and lld, stops
 sccache, prints and uploads its statistics, stores the sccache archive in Volcengine TOS and updates
-the pointer, and saves vcpkg and Cargo caches with `actions/cache`. `publish-dev-image` uses
+the pointer, and saves vcpkg and Cargo caches with `actions/cache`. This refresh starts without
+requiring an existing sccache pointer, so it can bootstrap the first cache object. `publish-dev-image` uses
 `docker/dev-image/Dockerfile`, tags the image `YYYYMMDD-<short-image-hash>`, and pushes the public
 image to `ghcr.io/archebase/hyleon-dev:<tag>` with the job's `GITHUB_TOKEN` and `packages: write`.
 The tag hash is derived from the Dockerfile (including the pinned base digest and tool versions) and
