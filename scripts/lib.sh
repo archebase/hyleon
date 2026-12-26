@@ -218,11 +218,9 @@ server_create_catalog() {
 
 hyleon_ctest_label_unit="unit"
 hyleon_ctest_label_integration="integration"
-hyleon_ctest_label_plan="plan"
 hyleon_ctest_known_labels=(
   "$hyleon_ctest_label_unit"
   "$hyleon_ctest_label_integration"
-  "$hyleon_ctest_label_plan"
 )
 
 hyleon_ctest_require_known_label() {
