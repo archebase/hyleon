@@ -92,12 +92,11 @@ boundaries. [MAINTAINERS.md](MAINTAINERS.md) lists area owners; [COMMUNICATION.m
 explains the discussion and review entry points. [GLOSSARY.md](GLOSSARY.md) defines repository terms.
 For interfaces and data boundaries, see the [contract index](docs/contracts/README.md); for security
 reporting, see [SECURITY.md](SECURITY.md); for SQL behavior that differs from PostgreSQL, see
-[SQL compatibility and limitations](docs/sql-compatibility.md). The [architecture index](docs/architecture/README.md)
-lists ADRs 0001–0003. Repository verification gates and pipeline constraints are documented in
-[quality-rules.md](docs/quality-rules.md); numeric rounding for PGWire integer aggregates is covered in
-[pgwire-numeric.md](docs/pgwire-numeric.md); a runnable Subtask annotation example is in the
-[example README](docs/examples/subtask-annotation/README.md). The product reference manual lives under
-`docs/reference/` and is built by `tools/reference-site/`.
+[SQL compatibility and limitations](docs/sql-compatibility.md). Repository verification gates and
+pipeline constraints are documented in [quality-rules.md](docs/quality-rules.md); numeric rounding
+for PGWire integer aggregates is covered in [pgwire-numeric.md](docs/pgwire-numeric.md); a runnable
+Subtask annotation example is in the [example README](docs/examples/subtask-annotation/README.md).
+The product reference manual lives under `docs/reference/` and is built by `tools/reference-site/`.
 
 ## Build and test
 
