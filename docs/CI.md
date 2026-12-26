@@ -1,6 +1,6 @@
 # CI configuration principles
 
-This document states the principles and constraints for Hyleon CI. Executable definitions live in `.github/workflows/`, `.github/actions/` and the repository entry points they invoke; repository verification rules are in [QUALITY-RULES.md](QUALITY-RULES.md). This document does not restate commands, check options, cache keys or credentials.
+This document states the principles and constraints for Hyleon CI. Executable definitions live in `.github/workflows/`, `.github/actions/` and the repository entry points they invoke; this document does not restate commands, check options, cache keys or credentials.
 
 ## Entry points
 
