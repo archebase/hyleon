@@ -4,7 +4,7 @@ This document states the principles and constraints for Hyleon CI. Executable de
 
 ## Entry points
 
-- CI and local verification use the same repository entry points: CMake targets, ctest and repository scripts such as `scripts/verify.sh`. Check and test logic belongs in those entry points; workflows select pipelines and permissions.
+- CI and local verification use the same repository entry points: CMake targets, ctest and repository scripts. Check and test logic belongs in those entry points; workflows select pipelines and permissions.
 - Add or change a check in its entry point before wiring it into CI. Do not duplicate compiler, lint or test commands in workflow YAML or documentation.
 - Register new test suites as ctest cases and use the existing labels (`unit`, `integration`).
 - Image builds and publishing, deployment and connectivity checks are outside code CI.
