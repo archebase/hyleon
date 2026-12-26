@@ -75,23 +75,24 @@ public:
     return PQntuples(result_);
   }
 
-  [[nodiscard]] std::string TextAt(int row, int column) const {
+  [[nodiscard]] std::string TextAt(int64_t row, int column) const {
     if (result_ == nullptr) {
       return {};
     }
-    if (PQgetisnull(result_, row, column) != 0) {
+    const auto row_index = static_cast<int>(row);
+    if (PQgetisnull(result_, row_index, column) != 0) {
       return {};
     }
-    return {PQgetvalue(result_, row, column)};
+    return {PQgetvalue(result_, row_index, column)};
   }
 
-  [[nodiscard]] int64_t Int64At(int row, int column,
+  [[nodiscard]] int64_t Int64At(int64_t row, int column,
                                 std::string_view where = "a read result") const {
     const auto value = TextAt(row, column);
     return value.empty() ? 0 : ParseMetadataInteger(value, where);
   }
 
-  [[nodiscard]] bool BooleanAt(int row, int column,
+  [[nodiscard]] bool BooleanAt(int64_t row, int column,
                                std::string_view where = "a read result") const {
     const auto value = TextAt(row, column);
     if (value == "t" || value == "true") {
