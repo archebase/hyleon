@@ -26,22 +26,14 @@ HYLEON_PGWIRE_ADDR=127.0.0.1:55432 uv run pytest
 
 CI runs the `pg_regress` and `pgwire` suites.
 
-Regression tests always use the single fixed directory `/tmp/hyleon-pg-regress` (lake, read-only lake,
-metadata, `\copy` directory and a separate `scratch/<name>` per file), which is cleared before each
-run. The path must be fixed because error messages contain dataset paths and expected output is
-compared byte-for-byte; this literal path is part of the recording environment. `/tmp/hyleon-pg-regress`
-in `sql/` and `expected/` is the single source of truth, with no override switch. `scripts/worktree_env.sh`
-does not touch it, so the result is the same whether or not it is sourced.
+Regression tests always use the single fixed directory `/tmp/hyleon-pg-regress` (lake, read-only lake, metadata, `\copy` directory and a separate `scratch/<name>` per file), which is cleared before each run. The path must be fixed because error messages contain dataset paths and expected output is compared byte-for-byte; this literal path is part of the recording environment. `/tmp/hyleon-pg-regress` in `sql/` and `expected/` is the single source of truth, with no override switch.
 
 The data directory is shared. Concurrent runs on the same machine are serialized by
 `scripts/run_integration.sh pg_regress` using `flock` on `/tmp/hyleon-pg-regress.lock`: a later run
 waits for the previous one to finish, with a 1800-second limit and an error on timeout. Do not run
 `pg_regress` directly outside the runner, or concurrent runs will delete each other's state.
 
-`HYLEON_PG_REGRESS_OUTPUT_DIR` only controls where `results/` and `regression.diffs` are written; it
-does not participate in comparison. `scripts/worktree_env.sh` sets it to
-`<worktree>/.agent-tmp/pg-regress/out`; when unset, output goes to `out/` under a `mktemp` directory.
-When running multiple worktrees in parallel, give each one its own output directory.
+`HYLEON_PG_REGRESS_OUTPUT_DIR` only controls where `results/` and `regression.diffs` are written; it does not participate in comparison. When unset, output goes to `out/` under a `mktemp` directory. When running multiple worktrees in parallel, give each one its own output directory.
 
 ## Source of expected output
 

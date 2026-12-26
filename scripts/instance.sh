@@ -5,7 +5,86 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/lib.sh
 . "$repo_root/scripts/lib.sh"
 
-source "$repo_root/scripts/worktree_env.sh"
+env_recorded() {
+  local file="$1"
+  local key="$2"
+  if [[ ! -f "$file" ]]; then
+    return 0
+  fi
+  sed -n "s|^${key}=||p" "$file" | tail -n 1
+}
+
+env_set() {
+  local file="$1"
+  shift
+  if (($# == 0)); then
+    return 0
+  fi
+  local pair
+  local -a patterns=()
+  for pair in "$@"; do
+    patterns+=(-e "^${pair%%=*}=")
+  done
+  if [[ ! -f "$file" ]]; then
+    printf '# Written by scripts/instance.sh; one KEY=VALUE per line.
+' >"$file"
+  fi
+  local staging
+  staging="$(mktemp "${file}.XXXXXX")"
+  grep -v "${patterns[@]}" "$file" >"$staging" || true
+  printf '%s
+' "$@" >>"$staging"
+  mv -- "$staging" "$file"
+}
+
+env_resolve() {
+  local fallback="$1"
+  local key="$2"
+  local current="${!key-}"
+  if [[ -n "$current" ]]; then
+    printf '%s' "$current"
+  else
+    printf '%s' "$fallback"
+  fi
+}
+
+default_jobs() {
+  local cpus
+  cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)"
+  if [[ ! "$cpus" =~ ^[0-9]+$ ]] || ((10#$cpus < 1)); then
+    cpus=1
+  fi
+  if ((10#$cpus > 32)); then
+    cpus=32
+  fi
+  printf '%s' "$((10#$cpus))"
+}
+
+setup_local_env() {
+  local root="$repo_root" file="$repo_root/.agent.env"
+  export HYLEON_AGENT_ENV_FILE="$file"
+  if [[ -z "${HOME:-}" ]]; then
+    echo "instance.sh: HOME is not set; cannot locate cache directories under \$HOME/.cache/hyleon" >&2
+    return 1
+  fi
+  local scratch jobs
+  scratch="$(env_resolve "$root/.agent-tmp" TMPDIR)"
+  jobs="$(default_jobs)"
+  local -a pairs=(
+    "TMPDIR=$scratch"
+    "HYLEON_PG_REGRESS_OUTPUT_DIR=$(env_resolve "$scratch/pg-regress/out" HYLEON_PG_REGRESS_OUTPUT_DIR)"
+    "HYLEON_METADATA_TEST_SCRATCH_DIR=$(env_resolve "$scratch/metadata-scratch" HYLEON_METADATA_TEST_SCRATCH_DIR)"
+    "SCCACHE_DIR=$(env_resolve "$HOME/.cache/hyleon/sccache" SCCACHE_DIR)"
+    "VCPKG_DEFAULT_BINARY_CACHE=$(env_resolve "$HOME/.cache/hyleon/vcpkg-binary" VCPKG_DEFAULT_BINARY_CACHE)"
+    "CMAKE_BUILD_PARALLEL_LEVEL=$(env_resolve "$jobs" CMAKE_BUILD_PARALLEL_LEVEL)"
+    "CTEST_PARALLEL_LEVEL=$(env_resolve "$jobs" CTEST_PARALLEL_LEVEL)"
+  )
+  export "${pairs[@]}"
+  mkdir -p     "$TMPDIR"     "$HYLEON_PG_REGRESS_OUTPUT_DIR"     "$HYLEON_METADATA_TEST_SCRATCH_DIR"     "$SCCACHE_DIR"     "$VCPKG_DEFAULT_BINARY_CACHE"
+  env_set "$file" "${pairs[@]}"
+}
+
+setup_local_env
 
 state_dir="$TMPDIR"
 pid_file="$state_dir/hyleon-instance.pid"
@@ -85,7 +164,7 @@ running_pid() {
 }
 
 recorded_address() {
-  hyleon_env_recorded "$HYLEON_AGENT_ENV_FILE" HYLEON_SERVER_ADDR
+  env_recorded "$HYLEON_AGENT_ENV_FILE" HYLEON_SERVER_ADDR
 }
 
 address_from_log() {
@@ -184,12 +263,12 @@ start_instance() {
 
   local host="${address%:*}"
   local port="${address##*:}"
-  hyleon_env_set "$HYLEON_AGENT_ENV_FILE" "HYLEON_SERVER_ADDR=$address" "HYLEON_SERVER_PORT=$port"
+  env_set "$HYLEON_AGENT_ENV_FILE" "HYLEON_SERVER_ADDR=$address" "HYLEON_SERVER_PORT=$port"
 
   echo "hyleon-server is listening on $address (pid $pid)"
   echo "  Log: $log_file"
   echo "  Deployment: $config_file"
-  echo "  Address written to $HYLEON_AGENT_ENV_FILE; run 'source scripts/worktree_env.sh' in the current shell to export HYLEON_SERVER_ADDR"
+  echo "  Address written to $HYLEON_AGENT_ENV_FILE; run 'source .agent.env' in the current shell to export HYLEON_SERVER_ADDR"
   return 0
 }
 
