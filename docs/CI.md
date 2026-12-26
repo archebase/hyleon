@@ -16,7 +16,7 @@ This document states the principles and constraints for Hyleon CI. Executable de
 
 ## Pipelines
 
-All jobs use the existing `archebase-ci-vke` pool (`self-hosted`, `linux`, `x64`, `archebase-ci-vke`) and run in the CI dev image. Do not add or replace runner pools, install packages on the runner host, or change pool mounts for CI.
+All jobs use the existing `archebase-ci-runner` and run in the CI dev image. Do not add or replace runner pools, install packages on the runner host, or change pool mounts for CI.
 
 - Pull requests run compile-free checks only. The required check names are the four PR check jobs and are part of the branch-protection contract. Same-repository and fork PRs use the same workflow; do not use `pull_request_target`.
 - The Reference Manual builds on `main` and manually; Pages deployment runs only on `main` when the repository is public. Pull requests do not build or deploy it.
