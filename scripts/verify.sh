@@ -273,16 +273,25 @@ run_gate() {
     docs)
       run_docs "$log" || { status=$?; reason="$NOT_RUN_REASON"; } ;;
     ci)
-      if [[ -d scripts/tests ]]; then
-        step "the regression tests of the scripts/ gates" "$log" \
-          python3 -m unittest discover -s scripts/tests -t scripts/tests || status=$?
-      fi
-      run_ci "$log" || { status=$?; reason="$NOT_RUN_REASON"; } ;;
-    format)
-      if [[ ! -f build/release/build.ninja ]]; then
-        not_run "build/release is not configured; check:format runs it in CI" || status=$?
+      if ! ensure_build_tree; then
+        not_run "build/release is not configured; --configure configures it" || status=$?
         reason="$NOT_RUN_REASON"
-      else
+      fi
+      if (( status == 0 )); then
+        if [[ -d scripts/tests ]]; then
+          step "the regression tests of the scripts/ gates" "$log" \
+            python3 -m unittest discover -s scripts/tests -t scripts/tests || status=$?
+        fi
+        if (( status == 0 )); then
+          run_ci "$log" || { status=$?; reason="$NOT_RUN_REASON"; }
+        fi
+      fi ;;
+    format)
+      if ! ensure_build_tree; then
+        not_run "build/release is not configured; --configure configures it" || status=$?
+        reason="$NOT_RUN_REASON"
+      fi
+      if (( status == 0 )); then
         step "clang-format --dry-run --Werror" "$log" cmake --build build/release --target hyleon_check_format || status=$?
         if (( status != 0 )); then
           tail -n 20 "$log" 2>/dev/null | grep -aE "need reformatting|^  \S" | sed "s/^/  /" || true
