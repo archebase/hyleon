@@ -35,6 +35,7 @@ RUN apt-get update \
       git \
       libclang-rt-18-dev \
       lld \
+      llvm-18 \
       nasm \
       ninja-build \
       pkg-config \
