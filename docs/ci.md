@@ -67,9 +67,9 @@ uses full-tree analysis.
 ### PostgreSQL 16
 
 The public dev image installs PostgreSQL 16 server, client and `pg_regress` from Ubuntu packages.
-Each PostgreSQL test job runs `scripts/test_postgres.sh start` to create a temporary local instance,
+Each PostgreSQL test job runs `scripts/postgres.sh start` to create a temporary local instance,
 the `hyleon` role and an empty `hyleon_metadata_test` database, and runs
-`scripts/test_postgres.sh stop` with `if: always()`. No `postgres:16-alpine` service container is
+`scripts/postgres.sh stop` with `if: always()`. No `postgres:16-alpine` service container is
 used. The initial database has no business tables or data; tests create and clean their own objects.
 The job sets `HYLEON_METADATA_TEST_REQUIRE_POSTGRES=1`,
 `HYLEON_METADATA_TEST_SCRATCH_DIR=/dev/shm/hyleon-metadata` and exports
@@ -107,7 +107,7 @@ repository cache allowance is 10 GiB; use `gh cache delete` to remove stale GitH
 | Cache | Path or object | Writer | Reader | Key and refresh |
 | --- | --- | --- | --- | --- |
 | vcpkg binary/downloads | `.cache/vcpkg/archives`, `.cache/vcpkg/downloads` | `refresh-build-cache` | Trusted compiling jobs | schema version plus `vcpkg.json`, `vcpkg-configuration.json`, `CMakePresets.json` hashes |
-| sccache | Volcengine TOS `tos://<bucket>/alloy-ci/cache/sccache/YYYYMMDD-<short sha>.tar.zst`, pointer `alloy-ci/cache/sccache/current`, job directory `.cache/sccache` | `refresh-build-cache` on `main` only | Trusted same-repository jobs; fork PRs do not restore it | `scripts/cache.sh sccache restore` and `store`; store uploads the archive, updates the pointer and keeps the newest 3 archives |
+| sccache | Volcengine TOS `tos://<bucket>/alloy-ci/cache/sccache/YYYYMMDD-<short sha>.tar.zst`, pointer `alloy-ci/cache/sccache/current`, job directory `.cache/sccache` | `refresh-build-cache` on `main` only | Trusted same-repository jobs; fork PRs do not restore it | `scripts/sccache.sh restore` and `store`; store uploads the archive, updates the pointer and keeps the newest 3 archives |
 | Cargo | `.cache/cargo-home`, `build/cargo` | `test-rust`, `refresh-build-cache` | Trusted Rust jobs | schema version plus `Cargo.lock`, `Cargo.toml` and `rust-toolchain.toml` hashes |
 | uv | `.cache/uv` | Python and integration test jobs | Same jobs | schema version plus `integration_test/driver/uv.lock` hash; the Python venv is preinstalled in the dev image |
 | npm | `.cache/npm` | `build-pages` | `build-pages` | schema version plus `tools/reference-site/package-lock.json` hash |
@@ -120,7 +120,7 @@ is not distributed with the public image. TOS credentials
 (`TOS_BUCKET`, `TOS_ACCESS_KEY_ID`, `TOS_SECRET_ACCESS_KEY`, optional endpoint and region) are
 injected only into trusted jobs; fork PRs compile without remote sccache. When TOS is not configured
 in a trusted local or staging environment, `setup-hyleon` skips remote restore with a warning; on a
-configured default-branch refresh run, `scripts/cache.sh sccache store` must succeed.
+configured default-branch refresh run, `scripts/sccache.sh store` must succeed.
 
 ## Configuration layout and naming
 
@@ -137,9 +137,8 @@ configured default-branch refresh run, `scripts/cache.sh sccache store` must suc
     setup-hyleon/action.yml
     run-cmake-target/action.yml
 docker/dev-image/Dockerfile
-scripts/test_postgres.sh
-scripts/cache.sh
-scripts/dev_image_tag.sh
+scripts/postgres.sh
+scripts/sccache.sh
 ```
 
 - Workflow files use kebab-case names that express the trigger or responsibility.

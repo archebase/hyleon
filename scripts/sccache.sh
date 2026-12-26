@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage='usage: cache.sh sccache <restore|store|path|prune>'
+usage='usage: sccache.sh <restore|store|prune>'
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$repo_root"
 
-prefix="${HYLEON_SCCACHE_PREFIX:-alloy-ci/cache/sccache}"
-keep="${HYLEON_SCCACHE_KEEP:-3}"
+prefix="alloy-ci/cache/sccache"
+keep=3
 cache_dir="${SCCACHE_DIR:-$repo_root/.cache/sccache}"
 tmp_dir=""
 
-die() { echo "cache.sh: $*" >&2; exit 1; }
+die() { echo "sccache.sh: $*" >&2; exit 1; }
 
 cleanup() {
   [[ -n "$tmp_dir" ]] && rm -rf "$tmp_dir"
@@ -48,7 +48,7 @@ prune() {
         if tos rm "$old" -f >/dev/null 2>&1; then
           echo "removed $old" >&2
         else
-          echo "cache.sh: prune could not remove $old" >&2
+          echo "sccache.sh: prune could not remove $old" >&2
         fi
       done || true
 }
@@ -81,7 +81,7 @@ store() {
     die "only the default branch may replace the sccache cache pointer"
   fi
   if [[ ! -d "$cache_dir" ]] || [[ -z "$(ls -A "$cache_dir" 2>/dev/null)" ]]; then
-    echo "cache.sh: nothing to store in $cache_dir" >&2
+    echo "sccache.sh: nothing to store in $cache_dir" >&2
     return 0
   fi
   local object tmp
@@ -99,14 +99,16 @@ store() {
   prune "$object"
 }
 
+action="${1:-}"
+case "$action" in
+  -h|--help) printf '%s\n' "$usage"; exit 0 ;;
+  restore|store|prune) ;;
+  *) printf '%s\n' "$usage" >&2; exit 2 ;;
+esac
+
 bucket="${TOS_BUCKET:?TOS_BUCKET is not set}"
-kind="${1:-}"
-action="${2:-}"
-[[ "$kind" == "sccache" ]] || { printf '%s\n' "$usage" >&2; exit 2; }
 case "$action" in
   restore) restore ;;
   store) store ;;
-  path) object_name ;;
-  prune) prune "${3:-}" ;;
-  *) printf '%s\n' "$usage" >&2; exit 2 ;;
+  prune) prune ;;
 esac

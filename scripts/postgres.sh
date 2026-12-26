@@ -1,21 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage='usage: test_postgres.sh start|stop|status|dsn'
+usage='usage: postgres.sh start|stop|status|dsn'
 
-state_dir="${HYLEON_TEST_POSTGRES_STATE_DIR:-${RUNNER_TEMP:-/tmp}/hyleon-test-postgres}"
+state_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/hyleon-postgres"
 state_file="$state_dir/state.env"
 data_dir="$state_dir/data"
 socket_dir="$state_dir/socket"
 
-die() { echo "test_postgres.sh: $*" >&2; exit 1; }
+die() { echo "postgres.sh: $*" >&2; exit 1; }
 
 find_pg_bin() {
-  if [[ -n "${HYLEON_PG_BIN:-}" ]]; then
-    [[ -x "$HYLEON_PG_BIN/initdb" ]] || die "HYLEON_PG_BIN=$HYLEON_PG_BIN has no initdb"
-    printf '%s\n' "$HYLEON_PG_BIN"
-    return
-  fi
   local candidate
   for candidate in /usr/lib/postgresql/16/bin; do
     if [[ -x "$candidate/initdb" && -x "$candidate/postgres" ]]; then
@@ -23,6 +18,13 @@ find_pg_bin() {
       return
     fi
   done
+  if command -v pg_config >/dev/null 2>&1; then
+    candidate="$(pg_config --bindir 2>/dev/null || true)"
+    if [[ -n "$candidate" && -x "$candidate/initdb" && -x "$candidate/postgres" ]]; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+  fi
   if command -v initdb >/dev/null 2>&1; then
     dirname "$(command -v initdb)"
     return
@@ -30,8 +32,14 @@ find_pg_bin() {
   die "PostgreSQL 16 server binaries are missing (need initdb and postgres)"
 }
 
-pg_bin="$(find_pg_bin)"
-export PATH="$pg_bin:$PATH"
+pg_bin=""
+
+ensure_pg_bin() {
+  if [[ -z "$pg_bin" ]]; then
+    pg_bin="$(find_pg_bin)"
+    export PATH="$pg_bin:$PATH"
+  fi
+}
 
 run_as_root() {
   if [[ "$(id -u)" == "0" ]]; then
@@ -65,6 +73,7 @@ cleanup_stale() {
 }
 
 start() {
+  ensure_pg_bin
   cleanup_stale
   mkdir -p "$state_dir"
   rm -rf "$data_dir" "$socket_dir"
