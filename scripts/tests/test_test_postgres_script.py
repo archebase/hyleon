@@ -14,7 +14,10 @@ class TestPostgresScriptTest(unittest.TestCase):
         self.script = pathlib.Path(__file__).resolve().parents[1] / "test_postgres.sh"
         self.env = os.environ.copy()
         self.env["HYLEON_TEST_POSTGRES_STATE_DIR"] = str(self.state)
-        if not shutil.which("initdb") and not pathlib.Path("/usr/lib/postgresql/16/bin/initdb").exists():
+        if (
+            not shutil.which("initdb")
+            and not pathlib.Path("/usr/lib/postgresql/16/bin/initdb").exists()
+        ):
             self.skipTest("PostgreSQL 16 server binaries are not installed")
         if os.geteuid() == 0 and not shutil.which("runuser") and not shutil.which("su"):
             self.skipTest("no way to run PostgreSQL as a non-root user")
