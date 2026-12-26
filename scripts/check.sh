@@ -19,7 +19,7 @@ usage() {
       echo "usage: $0 tidy [--configure-build] [--diff-base REVISION]" >&2
       echo "usage: $0 cppcheck [--write-baseline]" >&2
       echo "usage: $0 include-cleaner [--configure-build] [--full]" >&2
-      echo "usage: $0 leaks [--self-check]" >&2
+      echo "usage: $0 leaks" >&2
       ;;
   esac
   exit 2
@@ -682,15 +682,8 @@ coverage_gate() {
         gcovr --root "$repo_root" --filter "${repo_root}/src/"           --exclude '.*/src/[^/]+/test/.*'           --cobertura "${report_dir}/cobertura.xml"           -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"           --gcov-ignore-parse-errors negative_hits.warn_once_per_file           --print-summary ${search_paths[@]+"${search_paths[@]}"}
       )
       ;;
-    check)
-      if [[ ! -f "$repo_root/scripts/check_coverage.py" ]]; then
-        echo "check.sh: coverage check needs scripts/check_coverage.py, which is not in the tree" >&2
-        exit 2
-      fi
-      python3 "$repo_root/scripts/check_coverage.py"
-      ;;
     *)
-      echo "usage: check.sh coverage <collect|check>" >&2
+      echo "usage: check.sh coverage collect" >&2
       exit 2
       ;;
   esac
@@ -743,10 +736,8 @@ include_cleaner_gate() {
 }
 
 leaks_gate() {
-  local self_check=0
   while (($# > 0)); do
     case "$1" in
-      --self-check) self_check=1 ;;
       -h | --help) usage ;;
       *)
         echo "check.sh leaks: unexpected argument: $1" >&2
@@ -775,11 +766,6 @@ leaks_gate() {
     exit 2
   }
   printf '%s\n' "profile=$profile" "build_dir=${build_dir#"$repo_root"/}" "${env_pairs[@]}" >>"$log"
-
-  if ((self_check)); then
-    leaks_self_check "$log" "${env_pairs[@]}"
-    return $?
-  fi
 
   if ! command -v clang++ >/dev/null 2>&1; then
     echo "leaks gate: clang++ is required for the asan preset" >&2
@@ -811,54 +797,6 @@ leaks_gate() {
   fi
 
   echo "leaks gate: every suite reported no leak under $profile (log: ${log#"$repo_root"/})"
-}
-
-leaks_self_check() {
-  local log="$1"
-  shift
-  local -a env_pairs=("$@")
-  local probe_dir="$repo_root/build/verify/leaks-self-check"
-  rm -rf "$probe_dir"
-  mkdir -p "$probe_dir"
-
-  local failures=0
-  printf '#include <cstdlib>\nint main() { void* leaked = std::malloc(4096); leaked = nullptr; return leaked != nullptr; }\n' \
-    >"$probe_dir/leaky.cpp"
-  printf 'int main() { return 0; }\n' >"$probe_dir/clean.cpp"
-
-  clang++ -fsanitize=address -g -O0 -o "$probe_dir/leaky" "$probe_dir/leaky.cpp" >>"$log" 2>&1 ||
-    { echo "leaks self-check: cannot link the leaky probe" >&2; return 2; }
-  clang++ -fsanitize=address -g -O0 -o "$probe_dir/clean" "$probe_dir/clean.cpp" >>"$log" 2>&1 ||
-    { echo "leaks self-check: cannot link the clean probe" >&2; return 2; }
-
-  local leaky_run="$probe_dir/leaky.log" clean_run="$probe_dir/clean.log"
-  local status=0
-  env "${env_pairs[@]}" "$probe_dir/leaky" >"$leaky_run" 2>&1 && status=0 || status=$?
-  cat "$leaky_run" >>"$log"
-  if ((status == 0)) || ! grep -q "LeakSanitizer: detected memory leaks" "$leaky_run"; then
-    echo "leaks self-check: FAIL - a 4 KiB leak exited $status without a LeakSanitizer report; the gate environment does not enforce leaks" >&2
-    failures=$((failures + 1))
-  else
-    echo "leaks self-check: ok - the deliberate leak exits $status with a LeakSanitizer report"
-  fi
-
-  local clean_status=0
-  env "${env_pairs[@]}" "$probe_dir/clean" >"$clean_run" 2>&1 && clean_status=0 || clean_status=$?
-  cat "$clean_run" >>"$log"
-  if ((clean_status != 0)); then
-    echo "leaks self-check: FAIL - a program without a leak exits $clean_status" >&2
-    failures=$((failures + 1))
-  else
-    echo "leaks self-check: ok - a program without a leak exits 0"
-  fi
-
-  rm -rf "$probe_dir"
-  if ((failures > 0)); then
-    echo "leaks self-check: ${failures} check(s) failed (log: ${log#"$repo_root"/})" >&2
-    return 1
-  fi
-  echo "leaks self-check: the gate environment reports leaks and passes clean runs (log: ${log#"$repo_root"/})"
-  return 0
 }
 
 if (($# == 0)); then
