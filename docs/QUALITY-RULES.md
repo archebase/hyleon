@@ -1,0 +1,46 @@
+# Repository quality gates and verification
+
+## Local verification
+
+The entry point is `scripts/verify.sh`, which selects gates from the change. With no arguments, or with `-h` / `--help`, it prints a one-line usage message and exits with status 2, meaning the request or environment cannot produce a verdict. Each gate group has one of three outcomes: `PASS`, `FAIL` or `NOT-RUN`. `NOT-RUN` means this machine cannot produce a verdict (for example, `build/release` is not configured, a tool is missing or a preset cannot run). The summary lists reasons by group, and `NOT-RUN` does not count as a pass. The summary separates passed groups from groups that produced a verdict. Any `FAIL` exits with status 1; otherwise any `NOT-RUN` exits with status 2. Only when every selected gate passes does it exit with status 0 and print `all selected gates passed`. Logs are written under `build/verify/`.
+
+| Invocation | Behavior |
+| --- | --- |
+| `scripts/verify.sh --changed` | Select gates from committed changes relative to `main`; exit 2 if no gate is selected |
+| `scripts/verify.sh <gate>...` | Run only the named gates |
+| `scripts/verify.sh --all` | Run all 9 gates listed below |
+| `scripts/verify.sh --fix` | Run formatting and lint autofixes only; exit with status 2 if `build/release` is not configured |
+| `scripts/verify.sh --configure [<gate>...]` | Configure `cmake --preset release` when `build/release` is missing, then run the gates |
+| `scripts/verify.sh --print-gates --changed` | Print the gates selected by the change without running them |
+| `scripts/verify.sh --print-gates --path FILE` | Print the gates selected by FILE without running them |
+
+| Gate | What it checks |
+| --- | --- |
+| `docs` | All managed Markdown in the repository: no indented headings, no code fences indented by four spaces, no empty files |
+| `ci` | `hyleon_check_rust_ffi`, `hyleon_check_nolint`, `hyleon_check_tidy_options` and `hyleon_check_python_sdk` targets |
+| `format` | `clang-format --dry-run --Werror` on changed C++ sources and headers; on all managed C++ files when clang configuration changes. `SKIP` when clang-format is not installed |
+| `cxx` | Build `hyleon_server hyleon_tests`, then run `ctest --preset release -LE "integration\|bench"` for all Catch2 suites outside the integration and bench labels |
+| `tidy` | Incremental clang-tidy; with `HYLEON_TIDY_FULL_ANALYSIS=1`, analyze every `src` translation unit. `SKIP` when clang-tidy or `run-clang-tidy` is not installed |
+| `rust` | Check the Lance crate's dependency policy, toolchain components, panic policy, FFI symbols and formatting scope, then run `cargo fmt --all --check`, `cargo test` and `cargo clippy` |
+| `sanitize` | Build and run `hyleon_tests` under ASan and UBSan for every suite outside the integration label |
+| `leaks` | `scripts/check.sh leaks`: build `hyleon_server` and `hyleon_tests` with ASan, run every suite outside the bench label under the `address` profile, and write logs to `build/verify/leaks-<timestamp>.log`. `SKIP` when `clang++` is missing |
+| `integration` | `ctest --preset release -L integration`, covering `pg_regress`, `pgwire`, `udf_library`, `sql_surface` and the physical plan baseline |
+
+`cxx`, `tidy`, `rust` and `integration` depend on `build/release`. If it is not configured and `--configure` is not given, the result is `SKIP`, not a pass.
+
+## Pipeline triggers
+
+Code CI is defined in `.github/workflows/pr-check.yml` and `.github/workflows/full-check.yml`; the reference manual pipeline is `.github/workflows/reference-manual.yml`; dev image and cache updates are `.github/workflows/update-dev-image.yml`. All jobs use the existing `archebase-ci-vke` self-hosted runner pool.
+
+- Pull requests, including same-repository and fork PRs, run the four compile-free static jobs `check-format`, `check-python`, `check-rust` and `check-scripts` in `pr-check.yml`. `check-scripts` includes the documentation gate. PR workflows never receive TOS credentials and never save caches.
+- The Reference Manual builds on pushes to `main` and `workflow_dispatch`, and deploys GitHub Pages only when the repository is public and the ref is `main`. PRs do not build the site.
+- The manual full check runs the 12 independent jobs in `full-check.yml` through `workflow_dispatch`: the four static checks, `check-cppcheck`, `check-tidy`, `check-include-cleaner`, `test-rust`, `test-cxx`, `test-asan`, `test-ubsan` and `test-leaks`. `test-leaks` allows failure; all other jobs block the workflow. There are no job dependencies or summary jobs.
+- `update-dev-image.yml` runs manually on `main`: `refresh-build-cache` refreshes sccache in Volcengine TOS and the shared vcpkg/Cargo caches, then `publish-dev-image` builds and publishes the dev image.
+
+A new commit on the same branch cancels the previous run. Heavy jobs that compile are not part of pull request pipelines. Deployment and release pipelines are not part of code CI. See [CI.md](CI.md) for runner, image, cache and fork-PR security requirements.
+
+## hyleon_check_cppcheck and header propagation
+
+`hyleon_check_cppcheck` does not compile, so it has no `build/release/compile_commands.json` with which to expand a changed header into the translation units that include it. When `scripts/changed_cxx_files.sh tidy --list-inputs` returns 3 or 4 because that file is missing, `scripts/check.sh cppcheck` degrades: it uses `tidy --list-sources` to take the `.cpp` and `.cc` files directly named by the diff and records in the log that header expansion was skipped and is covered by tidy. The degradation drops only header propagation, not cppcheck: any `.cpp` or `.cc` changed beyond the baseline still fails. If the diff contains only headers, the incremental scope is empty and the job passes.
+
+Header translation-unit propagation belongs to `verify.sh tidy`: it first runs `cmake --preset release` to obtain `compile_commands.json`, then expands changed headers into translation units.
