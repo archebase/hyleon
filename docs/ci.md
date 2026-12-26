@@ -25,7 +25,7 @@ not change. Jobs run inside the CI dev image, which provides the verified toolch
 | --- | --- | --- | --- |
 | `pr-check.yml` | `pull_request` opened, synchronize, reopened | `check-format`, `check-python`, `check-rust`, `check-scripts` | Compile-free PR checks, including contributor fork PRs |
 | `reference-manual.yml` | push to `main`, `workflow_dispatch` | `build-pages` -> `deploy-pages` | Build the Reference Manual and deploy GitHub Pages when the repository is public |
-| `full-check.yml` | `workflow_dispatch` | 12 independent jobs, all `needs: []` | Manual full static, C++, Rust, sanitizer, leak and coverage checks |
+| `full-check.yml` | `workflow_dispatch` on `main` | 12 independent jobs, all `needs: []` | Manual full static, C++, Rust, sanitizer, leak and coverage checks |
 | `update-dev-image.yml` | `workflow_dispatch` on `main` | `refresh-build-cache` -> `publish-dev-image` | Refresh sccache and shared caches, then build and publish the dev image |
 
 ### PR checks
