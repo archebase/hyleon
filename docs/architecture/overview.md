@@ -22,6 +22,5 @@ Hyleon is a PostgreSQL-wire analytical server for multimodal data. A client conn
 5. Results and errors return through the PostgreSQL wire layer.
 
 Follow [GLOSSARY.md](../../GLOSSARY.md) for terminology and the [contract index](../contracts/README.md) for
-interface entry points. Accepted boundary decisions are listed as 0001–0003 in the
-[architecture index](README.md). These documents describe the current implementation and do not
-replace design proposals frozen in their own tasks.
+interface entry points. These documents describe the current implementation and do not replace design
+proposals frozen in their own tasks.
