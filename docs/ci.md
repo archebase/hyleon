@@ -112,8 +112,10 @@ repository cache allowance is 10 GiB; use `gh cache delete` to remove stale GitH
 | npm | `.cache/npm` | `build-pages` | `build-pages` | schema version plus `tools/reference-site/package-lock.json` hash |
 
 `actions/cache/restore` is used for reads and `actions/cache/save` for trusted writes. PR runs never
-save caches. sccache is the exception to `actions/cache`: it stays in Volcengine TOS because it is an
-internal CI cache and is not distributed with the public image. TOS credentials
+save caches. The Rust crate pins its registry mirror to rsproxy in `.cargo/config.toml`; the Cargo
+cache stores that registry, and `check-rust` restores it before requesting offline metadata. sccache
+is the exception to `actions/cache`: it stays in Volcengine TOS because it is an internal CI cache and
+is not distributed with the public image. TOS credentials
 (`TOS_BUCKET`, `TOS_ACCESS_KEY_ID`, `TOS_SECRET_ACCESS_KEY`, optional endpoint and region) are
 injected only into trusted jobs; fork PRs compile without remote sccache. When TOS is not configured
 in a trusted local or staging environment, `setup-hyleon` skips remote restore with a warning; on a
