@@ -59,7 +59,9 @@ the `test_suite` input (`cxx`, `asan`, `ubsan`, `leaks`). Other jobs are
 `test-cxx` runs `scripts/verify.sh --configure cxx integration plan` with coverage enabled, then
 `scripts/check.sh coverage collect` and checks `build/coverage/cobertura.xml`. It does not run Rust
 tests, sanitizers, leaks or static checks. Jobs upload `build/verify/`; the C++ coverage job also
-uploads `build/coverage/` and the coverage report.
+uploads `build/coverage/` and the coverage report. For a manual `workflow_dispatch` run with no
+`GITHUB_BASE_SHA`, `setup-hyleon` sets it to the repository's initial commit so the incremental C++
+static gates analyze the complete tree.
 
 ### PostgreSQL 16
 
