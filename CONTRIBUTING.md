@@ -2,8 +2,8 @@
 
 ## Getting started
 
-1. Read [README.md](README.md) and the [architecture map](docs/architecture/overview.md) to locate the
-   implementation and architecture boundaries for your change. Follow [GLOSSARY.md](GLOSSARY.md) for terminology.
+1. Read [README.md](README.md) and [GLOSSARY.md](GLOSSARY.md) to locate terminology and implementation
+   entry points for your change.
 2. Discuss scope, decisions, dependencies and acceptance criteria in a GitHub issue. Keep code and
    line-by-line review in the linked pull request.
 3. Use a dedicated worktree and branch for each task. Find the area owner in
