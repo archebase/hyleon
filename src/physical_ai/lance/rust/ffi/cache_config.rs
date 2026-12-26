@@ -14,35 +14,35 @@ const OBJECT_STORE_CACHE_MAX_ENTRIES: usize = 8;
 static WRITER_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
 static WRITER_CACHE_MAX_ENTRIES: AtomicUsize = AtomicUsize::new(16);
 
-pub(crate) fn read_snapshot_cache_enabled() -> bool {
+pub const fn read_snapshot_cache_enabled() -> bool {
     true
 }
 
-pub(crate) fn read_snapshot_cache_max_entries() -> usize {
+pub const fn read_snapshot_cache_max_entries() -> usize {
     READ_SNAPSHOT_CACHE_MAX_ENTRIES
 }
 
-pub(crate) fn read_snapshot_cache_max_bytes() -> usize {
+pub const fn read_snapshot_cache_max_bytes() -> usize {
     READ_SNAPSHOT_CACHE_MAX_BYTES
 }
 
-pub(crate) fn writer_cache_enabled() -> bool {
+pub fn writer_cache_enabled() -> bool {
     WRITER_CACHE_ENABLED.load(Ordering::Relaxed)
 }
 
-pub(crate) fn writer_cache_max_entries() -> usize {
+pub fn writer_cache_max_entries() -> usize {
     WRITER_CACHE_MAX_ENTRIES.load(Ordering::Relaxed)
 }
 
-pub(crate) fn replay_cache_max_entries() -> usize {
+pub const fn replay_cache_max_entries() -> usize {
     REPLAY_CACHE_MAX_ENTRIES
 }
 
-pub(crate) fn replay_cache_max_bytes() -> usize {
+pub const fn replay_cache_max_bytes() -> usize {
     REPLAY_CACHE_MAX_BYTES
 }
 
-pub(crate) fn object_store_cache_max_entries() -> usize {
+pub const fn object_store_cache_max_entries() -> usize {
     OBJECT_STORE_CACHE_MAX_ENTRIES
 }
 

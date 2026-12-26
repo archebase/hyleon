@@ -55,7 +55,7 @@ struct PendingGroup {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct MemWalWriteArtifacts {
+pub struct MemWalWriteArtifacts {
     ranges: Vec<(String, u64, u64)>,
     sstables: Vec<(String, u64)>,
 }
@@ -175,7 +175,7 @@ fn remove_writer_cache_entry_if_same(
     removed
 }
 
-pub(crate) fn schemas_compatible(cached: &ArrowSchema, incoming: &ArrowSchema) -> bool {
+pub fn schemas_compatible(cached: &ArrowSchema, incoming: &ArrowSchema) -> bool {
     cached.fields().len() == incoming.fields().len()
         && cached
             .fields()
@@ -186,16 +186,17 @@ pub(crate) fn schemas_compatible(cached: &ArrowSchema, incoming: &ArrowSchema) -
             })
 }
 
-pub(crate) fn cached_writer_dataset(path: &str, _schema: &ArrowSchema) -> Option<Arc<Dataset>> {
+pub fn cached_writer_dataset(path: &str, _schema: &ArrowSchema) -> Option<Arc<Dataset>> {
     let key = crate::ffi::mem_wal_registry::canonical_dataset_uri(path);
     let cache = writer_cache();
-    let entry = cache.entries.get(&key)?;
-    Some(Arc::clone(&entry.dataset))
+    let dataset = Arc::clone(&cache.entries.get(&key)?.dataset);
+    drop(cache);
+    Some(dataset)
 }
 
 static WRITER_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 
-pub(crate) fn with_writer_lock<F, R>(dataset: &Dataset, f: F) -> R
+pub fn with_writer_lock<F, R>(dataset: &Dataset, f: F) -> R
 where
     F: FnOnce() -> R,
 {
@@ -435,7 +436,7 @@ fn scalar_bytes(
     Ok(Some(bytes))
 }
 
-pub(crate) fn shard_id_for_batch(
+pub fn shard_id_for_batch(
     batch: &RecordBatch,
     schema: &LanceSchema,
     spec: &ShardingSpec,
@@ -1013,6 +1014,7 @@ pub fn invalidate_writer_cache(path: &str) {
                 victims.push(entry);
             }
         }
+        drop(cache);
     }
     for entry in victims {
         let _ = close_writer_entry_shards(&entry);
@@ -1028,17 +1030,21 @@ fn get_or_create_writer_entry(
     let arrow_schema = ArrowSchema::from(dataset.schema());
     let stale = {
         let mut cache = writer_cache();
-        if let Some(entry) = cache.entries.get(&key).cloned() {
+        let entry = cache.entries.get(&key).cloned();
+        if let Some(entry) = entry {
             if schemas_compatible(entry.arrow_schema.as_ref(), &arrow_schema) {
                 touch_writer_cache_entry(&mut cache, &key);
+                drop(cache);
                 return Ok(entry);
             }
             cache.entries.remove(&key);
             if let Some(index) = cache.order.iter().position(|item| item == &key) {
                 cache.order.remove(index);
             }
+            drop(cache);
             Some(entry)
         } else {
+            drop(cache);
             None
         }
     };
@@ -1330,7 +1336,7 @@ fn run_mem_wal_ops(
     Ok(artifacts)
 }
 
-pub(crate) fn write_batches_to_mem_wal_deferred(
+pub fn write_batches_to_mem_wal_deferred(
     dataset: Arc<Dataset>,
     batches: Vec<RecordBatch>,
     code: ErrorCode,

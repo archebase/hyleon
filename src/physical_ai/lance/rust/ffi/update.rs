@@ -523,6 +523,7 @@ fn rewrite_rows_update_transaction_inner(
     Ok(FfiValue::from_parts(outcome, outcome.code()))
 }
 
+#[allow(clippy::too_many_lines)]
 fn mem_wal_update_transaction(
     dataset: &Arc<lance::Dataset>,
     path: &str,
