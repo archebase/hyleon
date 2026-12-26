@@ -1,6 +1,6 @@
-# CI and quality principles
+# CI and verification principles
 
-This document states the principles and constraints for Hyleon CI and its quality gates. Executable definitions live in `.github/workflows/`, `.github/actions/` and the repository entry points they invoke; this document does not restate commands, gate options, cache keys or credentials.
+This document states the principles and constraints for Hyleon CI and repository verification. Executable definitions live in `.github/workflows/`, `.github/actions/` and the repository entry points they invoke; this document does not restate commands, check options, cache keys or credentials.
 
 ## Entry points
 
@@ -9,14 +9,14 @@ This document states the principles and constraints for Hyleon CI and its qualit
 - Register new test suites as ctest cases and use the existing labels (`unit`, `integration`).
 - Image builds and publishing, deployment and connectivity checks are outside code CI.
 
-## Quality gates
+## Verification
 
-- A gate reports `PASS`, `FAIL` or `NOT-RUN`. `NOT-RUN` is not a pass: a missing tool or an unconfigured build tree must be reported with its reason, and only an all-pass run is a successful verification.
-- Configure the release build tree from the repository preset when a gate needs it; do not reuse a tree configured with incompatible options for a verdict.
+- A check that cannot run because a tool is missing or the build tree is unconfigured is not a pass; report the reason and do not count it as verification.
+- Configure the release build tree from the repository preset when a check needs it; do not reuse a tree configured with incompatible options for a verdict.
 - Repository verification covers documentation structure, repository static checks, formatting, clang-tidy, cppcheck, include hygiene, C++ build and unit tests, Rust checks, sanitizers, leak checking, and integration tests, including the physical plan baseline.
 - Each check belongs to a CMake target, ctest case or repository script; keep checks deterministic, scoped to the changed code where practical, and runnable in the public dev image.
-- Record in the pull request what was run, what passed or failed, and what could not run and why. Do not silently skip a required gate.
-- Do not delete or skip tests, relax lint or gate rules, or update expected output just to make a check pass. A behavior change that requires a new expectation must explain the behavior and supporting evidence in the pull request.
+- Record in the pull request what was run, what passed or failed, and what could not run and why. Do not silently skip a required check.
+- Do not delete or skip tests, relax lint or verification rules, or update expected output just to make a check pass. A behavior change that requires a new expectation must explain the behavior and supporting evidence in the pull request.
 
 ## Documentation
 
@@ -56,5 +56,5 @@ Fork PR safety (approval before execution, ephemeral isolation, read-only token,
 ## Security and change constraints
 
 - Apply least privilege: PR jobs get `contents: read`; write permissions are limited to publishing and deployment jobs, and publication uses a protected environment. Third-party actions are pinned to commit SHAs, and checkout does not persist credentials.
-- Do not add jobs, remove checks, relax gates, change triggers or increase timeouts without a maintainer decision. Structural CI or gate changes must update these principles, the workflows and affected local entry points in the same pull request.
+- Do not add jobs, remove checks, relax verification rules, change triggers or increase timeouts without a maintainer decision. Structural CI or verification changes must update these principles, the workflows and affected local entry points in the same pull request.
 - The Reference Manual and deployment checks have their own pipelines and are not duplicated as code checks.
