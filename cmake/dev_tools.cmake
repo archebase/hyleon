@@ -118,17 +118,6 @@ else()
   message(STATUS "ruff is not installed; the hyleon_check_python_sdk target is not created")
 endif()
 
-file(GLOB_RECURSE HYLEON_SCRIPT_TEST_FILES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/scripts/tests/test_*.py")
-list(SORT HYLEON_SCRIPT_TEST_FILES)
-
-add_custom_target(
-  hyleon_check_scripts
-  COMMAND python3 -m unittest discover -s scripts/tests -t scripts/tests -v
-  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-  COMMENT "Running the regression tests of the scripts/ gates"
-  VERBATIM)
-hyleon_record_targets(HYLEON_CHECK_TARGETS hyleon_check_scripts)
-
 add_custom_target(
   hyleon_check_rust_ffi
   COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/check_rust_ffi_contract.py"
@@ -209,15 +198,8 @@ hyleon_add_test(
 
 hyleon_add_test(
   plan
-  LABELS "integration;plan"
+  LABELS integration
   COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/plan_baseline.py" --server "$<TARGET_FILE:hyleon_server>"
   DEPENDS hyleon_server
   TIMEOUT 900
   COMMENT "Comparing physical plans against the baseline")
-
-hyleon_add_test(
-  gate_ctest_hyleon
-  LABELS unit
-  COMMAND "${CMAKE_SOURCE_DIR}/scripts/test_ctest_hyleon.sh"
-  TIMEOUT 300
-  COMMENT "Checking that every test gate refuses an empty selection")

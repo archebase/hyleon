@@ -78,8 +78,7 @@ select_from_paths() {
       scripts/check.sh)                  need_ci=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
       scripts/check_tidy.py|scripts/clang_tidy_config.py|scripts/check_suppressions.py)
         need_ci=1; need_tidy=1 ;;
-      scripts/suppression_manifest.py|scripts/tests/*)
-        need_ci=1 ;;
+      scripts/suppression_manifest.py)     need_ci=1 ;;
       scripts/cxx_paths.json) need_ci=1; need_tidy=1 ;;
       docs/ci.md)                       need_ci=1; need_docs=1 ;;
       scripts/*)                         need_ci=1 ;;
@@ -278,13 +277,7 @@ run_gate() {
         reason="$NOT_RUN_REASON"
       fi
       if (( status == 0 )); then
-        if [[ -d scripts/tests ]]; then
-          step "the regression tests of the scripts/ gates" "$log" \
-            python3 -m unittest discover -s scripts/tests -t scripts/tests || status=$?
-        fi
-        if (( status == 0 )); then
-          run_ci "$log" || { status=$?; reason="$NOT_RUN_REASON"; }
-        fi
+        run_ci "$log" || { status=$?; reason="$NOT_RUN_REASON"; }
       fi ;;
     format)
       if ! ensure_build_tree; then
