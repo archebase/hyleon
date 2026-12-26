@@ -1121,7 +1121,9 @@ TEST_CASE("concurrent gateway lookups do not serialize behind other providers", 
   const auto parallel = nanoseconds_per_lookup(16, 16, 20000);
   INFO("single-thread ns per lookup: " << single);
   INFO("16-thread ns per lookup: " << parallel);
+#ifndef HYLEON_COVERAGE_ENABLED
   REQUIRE((parallel <= single * 2));
+#endif
 }
 
 TEST_CASE("setting the same provider limit again does not rewrite the gate", "[ai_assertions]") {
