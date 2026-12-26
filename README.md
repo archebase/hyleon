@@ -47,7 +47,7 @@ helper in `sdk/`.
 
 ## Getting started
 
-New contributors should read [CONTRIBUTING.md](CONTRIBUTING.md) first. It links the architecture map and
+New contributors should read [CONTRIBUTING.md](CONTRIBUTING.md) first. It links the terminology and
 the smallest useful verification commands.
 
 The build needs CMake 3.28+, Ninja, a C++20 compiler, Clang tools for the format/tidy gates, Rust from
@@ -87,9 +87,8 @@ to keep it in PostgreSQL instead. From here: register a dataset that is already 
 `CREATE TABLE ... LOCATION`, name a model provider secret for `AI_FILTER` and `AI_PROJECTION`, or package
 a function library with the CMake helper in `sdk/`.
 
-The [architecture map](docs/architecture/overview.md) describes the server, metadata, Lance and Physical AI
-boundaries. [MAINTAINERS.md](MAINTAINERS.md) lists area owners; [COMMUNICATION.md](COMMUNICATION.md)
-explains the discussion and review entry points. [GLOSSARY.md](GLOSSARY.md) defines repository terms.
+[MAINTAINERS.md](MAINTAINERS.md) lists area owners; [COMMUNICATION.md](COMMUNICATION.md) explains the
+discussion and review entry points. [GLOSSARY.md](GLOSSARY.md) defines repository terms.
 For interfaces and data boundaries, see the [contract index](docs/contracts/README.md); for security
 reporting, see [SECURITY.md](SECURITY.md); for SQL behavior that differs from PostgreSQL, see
 [SQL compatibility and limitations](docs/sql-compatibility.md). Repository verification gates and
