@@ -26,7 +26,7 @@ std::string Session::SessionSetting(std::string_view name) const {
   return entry == settings_.end() ? std::string() : entry->second;
 }
 
-void Session::SyncEngineSessionSetting(std::string_view name, const std::string& value) {
+void Session::SyncEngineSessionSetting(std::string_view name, const std::string& value) const {
   if (connection_.context == nullptr) {
     return;
   }
@@ -59,7 +59,7 @@ void Session::SyncStartupSessionSettings() {
 
 std::string Session::DisplayedSessionSetting(std::string_view name) const {
   const SettingDefinition* const definition = FindSetting(name);
-  const std::string value = SessionSetting(name);
+  std::string value = SessionSetting(name);
   if (definition == nullptr) {
     return value;
   }

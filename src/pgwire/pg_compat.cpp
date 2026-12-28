@@ -1144,8 +1144,7 @@ bool IsConfigContentToken(const Token& token) {
   if (token.text.empty() || StartsWithSpace(token.text)) {
     return false;
   }
-  return !(token.text.size() >= 2 && ((token.text[0] == '-' && token.text[1] == '-') ||
-                                      (token.text[0] == '/' && token.text[1] == '*')));
+  return !token.text.starts_with("--") && !token.text.starts_with("/*");
 }
 
 std::vector<std::size_t> ContentTokens(const TokenView& tokens, size_t begin, size_t end) {

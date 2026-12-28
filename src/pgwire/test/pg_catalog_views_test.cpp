@@ -1,10 +1,12 @@
 #include "pg_compat_fixture.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -23,7 +25,7 @@ using hyleon::pgwire::testing::RecordingSink;
 using hyleon::pgwire::testing::SessionOptionsFor;
 using hyleon::pgwire::testing::StartSession;
 
-constexpr char kRetainedRelations[] =
+constexpr std::string_view kRetainedRelations =
     "information_schema.character_sets\n"
     "information_schema.check_constraints\n"
     "information_schema.columns\n"
@@ -90,7 +92,7 @@ constexpr char kRetainedRelations[] =
     "pg_catalog.pg_user_mappings\n"
     "pg_catalog.pg_views\n";
 
-constexpr char kRemovedRelations[] =
+constexpr std::string_view kRemovedRelations =
     "information_schema._pg_foreign_data_wrappers\n"
     "information_schema._pg_foreign_servers\n"
     "information_schema._pg_foreign_table_columns\n"
@@ -236,9 +238,9 @@ constexpr char kRemovedRelations[] =
     "pg_catalog.pg_ts_config_map\n"
     "pg_catalog.pg_user_mapping\n";
 
-std::vector<std::string> RelationNames(const char* text) {
+std::vector<std::string> RelationNames(std::string_view text) {
   std::vector<std::string> names;
-  std::istringstream stream(text);
+  std::istringstream stream{std::string(text)};
   std::string name;
   while (std::getline(stream, name)) {
     if (!name.empty()) {
@@ -279,12 +281,12 @@ std::string Scalar(duckdb::Connection& connection, const std::string& sql) {
   return result->Collection().GetValue(0, 0).ToString();
 }
 
-long long Count(duckdb::Connection& connection, const std::string& sql) {
-  return std::stoll(Scalar(connection, sql));
+int64_t Count(duckdb::Connection& connection, const std::string& sql) {
+  return static_cast<int64_t>(std::stoll(Scalar(connection, sql)));
 }
 
 void RequireColumnCount(duckdb::Connection& connection, const std::string& schema,
-                        const std::string& table, long long expected) {
+                        const std::string& table, int64_t expected) {
   const std::string count =
       Scalar(connection, "SELECT count(*) FROM duckdb_columns() WHERE schema_name = '" + schema +
                              "' AND table_name = '" + table + "'");
@@ -312,7 +314,7 @@ void RequireNoColumn(duckdb::Connection& connection, const std::string& schema,
 
 void RequireColumns(duckdb::Connection& connection, const std::string& schema,
                     const std::string& table, std::initializer_list<const char*> columns) {
-  for (const char* column : columns) {
+  for (const char* const column : columns) {
     RequireColumn(connection, schema, table, column);
   }
 }
@@ -346,7 +348,7 @@ TEST_CASE("the retained PostgreSQL 16 relations are queryable", "[pgwire_catalog
 }
 
 TEST_CASE("the removed PostgreSQL system relations are absent", "[pgwire_catalog_views]") {
-  CatalogViewsFixture fixture;
+  const CatalogViewsFixture fixture;
   RecordingSink sink;
   auto session = OpenSession(fixture, sink, "catalog_views_removed");
   const std::vector<std::string> names = RelationNames(kRemovedRelations);
@@ -369,8 +371,7 @@ TEST_CASE("the new retained system views return real data", "[pgwire_catalog_vie
   REQUIRE((users->RowCount() == 1));
   REQUIRE((users->Collection().GetValue(0, 0).ToString() == std::string("hyleon")));
   REQUIRE((users->Collection().GetValue(1, 0).ToString() == std::string("********")));
-  const long long timezones =
-      Count(connection, "SELECT count(*) FROM pg_catalog.pg_timezone_names");
+  const int64_t timezones = Count(connection, "SELECT count(*) FROM pg_catalog.pg_timezone_names");
   REQUIRE(((timezones == 0 || timezones == 638)));
   REQUIRE((Scalar(connection,
                   "SELECT catalog_name FROM information_schema."

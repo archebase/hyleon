@@ -1,6 +1,7 @@
 #include "session_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -152,12 +153,12 @@ bool ParseDouble(std::string_view text, double& value) {
 }
 
 std::string FormatDouble(double value) {
-  char buffer[64];
-  const int written = std::snprintf(buffer, sizeof(buffer), "%.17g", value);
+  std::array<char, 64> buffer{};
+  const int written = std::snprintf(buffer.data(), buffer.size(), "%.17g", value);
   if (written <= 0) {
-    return std::string();
+    return {};
   }
-  return std::string(buffer, static_cast<size_t>(written));
+  return {buffer.data(), static_cast<size_t>(written)};
 }
 
 std::vector<std::string_view> SplitEnumValues(std::string_view text) {
@@ -434,7 +435,7 @@ bool ParseRealSetting(const SettingDefinition& definition, std::string_view raw,
 
 bool ParseEnumSetting(const SettingDefinition& definition, std::string_view raw,
                       std::string& base_value, std::string& error) {
-  std::string_view candidate = TrimSpace(raw);
+  const std::string_view candidate = TrimSpace(raw);
   for (const std::string_view value : SplitEnumValues(definition.enum_values)) {
     if (EqualFold(candidate, value)) {
       base_value = std::string(value);
@@ -458,16 +459,17 @@ std::string FormatMemoryDisplay(std::string_view unit, double base) {
     return FormatDouble(base);
   }
   const double bytes = base * static_cast<double>(base_bytes);
-  static constexpr const char* kUnits[] = {"TB", "GB", "MB", "kB"};
-  static constexpr double kFactors[] = {
+  static constexpr std::array<const char*, 4> kUnits = {"TB", "GB", "MB", "kB"};
+  static constexpr std::array<double, 4> kFactors = {
       1024.0 * 1024 * 1024 * 1024,
       1024.0 * 1024 * 1024,
       1024.0 * 1024,
       1024.0,
   };
-  for (size_t index = 0; index < 4; index++) {
-    if (bytes >= kFactors[index] && std::fmod(bytes, kFactors[index]) == 0.0) {
-      return FormatDouble(bytes / kFactors[index]) + kUnits[index];
+  for (size_t index = 0; index < kFactors.size(); index++) {
+    const double factor = kFactors.at(index);
+    if (bytes >= factor && std::fmod(bytes, factor) == 0.0) {
+      return FormatDouble(bytes / factor) + kUnits.at(index);
     }
   }
   if (bytes >= 1024.0 && std::fmod(bytes, 1024.0) == 0.0) {
@@ -492,9 +494,10 @@ std::string FormatTimeDisplay(std::string_view unit, double base) {
     const char* name;
     double factor;
   };
-  static constexpr TimeUnit kUnits[] = {
-      {"d", 86400.0 * 1000000}, {"h", 3600.0 * 1000000}, {"min", 60.0 * 1000000},
-      {"s", 1000000.0},         {"ms", 1000.0},          {"us", 1.0},
+  static constexpr std::array<TimeUnit, 6> kUnits = {
+      TimeUnit{"d", 86400.0 * 1000000}, TimeUnit{"h", 3600.0 * 1000000},
+      TimeUnit{"min", 60.0 * 1000000},  TimeUnit{"s", 1000000.0},
+      TimeUnit{"ms", 1000.0},           TimeUnit{"us", 1.0},
   };
   for (const auto& candidate : kUnits) {
     if (micros >= candidate.factor && std::fmod(micros, candidate.factor) == 0.0) {
@@ -523,7 +526,7 @@ const SettingDefinition* FindSetting(std::string_view name) {
 std::string EffectiveSettingDefault(const SettingDefinition& definition) {
   switch (definition.default_kind) {
     case SettingDefault::kApplicationName:
-      return std::string();
+      return {};
     case SettingDefault::kTimeZone:
       return "UTC";
     case SettingDefault::kServerVersion:

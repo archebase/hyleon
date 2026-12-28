@@ -615,11 +615,11 @@ TEST_CASE("PostgreSQL 16 setting metadata exposes every parameter and catalog ro
   REQUIRE((pg_rows == 364));
   for (const auto& name : hidden_names) {
     INFO(name);
-    REQUIRE((occurrences.count(name) == 0));
+    REQUIRE((!occurrences.contains(name)));
   }
   std::size_t extension_rows = 0;
   for (const auto& entry : occurrences) {
-    if (show_all_set.count(entry.first) == 0 && hidden_set.count(entry.first) == 0) {
+    if (!show_all_set.contains(entry.first) && !hidden_set.contains(entry.first)) {
       extension_rows += entry.second;
     }
   }
@@ -749,7 +749,7 @@ TEST_CASE("SHOW ALL and hidden parameters expose the PostgreSQL session surface"
   REQUIRE((listed.count("wal_level") == 1));
   for (const auto& name : hidden_names) {
     INFO(name);
-    REQUIRE((listed.count(name) == 0));
+    REQUIRE((!listed.contains(name)));
   }
 }
 

@@ -68,14 +68,14 @@ struct SettingDefinition {
   bool list_valued = false;
   PgSettingType value_type = PgSettingType::kString;
   PgSettingContext context = PgSettingContext::kUser;
-  std::string_view boot_value = {};
-  std::string_view unit = {};
-  std::string_view min_value = {};
-  std::string_view max_value = {};
-  std::string_view enum_values = {};
-  std::string_view description = {};
-  std::string_view extra_desc = {};
-  std::string_view category = {};
+  std::string_view boot_value = std::string_view{nullptr, 0};
+  std::string_view unit = std::string_view{nullptr, 0};
+  std::string_view min_value = std::string_view{nullptr, 0};
+  std::string_view max_value = std::string_view{nullptr, 0};
+  std::string_view enum_values = std::string_view{nullptr, 0};
+  std::string_view description = std::string_view{nullptr, 0};
+  std::string_view extra_desc = std::string_view{nullptr, 0};
+  std::string_view category = std::string_view{nullptr, 0};
   bool show_all = true;
 };
 

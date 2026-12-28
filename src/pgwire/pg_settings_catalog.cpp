@@ -460,8 +460,9 @@ std::vector<PgSettingMetadata> ParseEntries() {
     size_t field = 0;
     while (field < fields.size()) {
       const size_t separator = line.find('|', start);
-      fields[field] = separator == std::string_view::npos ? line.substr(start)
-                                                          : line.substr(start, separator - start);
+      fields.at(field) = separator == std::string_view::npos
+                             ? line.substr(start)
+                             : line.substr(start, separator - start);
       field++;
       if (separator == std::string_view::npos) {
         break;

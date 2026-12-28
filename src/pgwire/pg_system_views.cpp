@@ -1,5 +1,6 @@
 #include "pgwire/pg_system_views.hpp"
 
+#include <array>
 #include <string>
 #include <string_view>
 
@@ -46,7 +47,7 @@ constexpr const char* kInformationSchemaTablesSelect =
     "NULL AS user_defined_type_name, 'NO' AS is_insertable_into, 'NO' AS is_typed, "
     "NULL AS commit_action, \"comment\" AS table_comment FROM duckdb_views()";
 
-const SystemViewDefinition kCustomViews[] = {
+constexpr std::array<SystemViewDefinition, 8> kCustomViews = {{
     {"pg_catalog", "pg_proc", kPgProcSelect},
     {"information_schema", "tables", kInformationSchemaTablesSelect},
     {"pg_catalog", "pg_available_extensions",
@@ -73,7 +74,7 @@ const SystemViewDefinition kCustomViews[] = {
      "CASE WHEN cycle THEN 'YES' ELSE 'NO' END AS cycle_option "
      "FROM duckdb_sequences() WHERE database_name = current_database()"},
     {"information_schema", "enabled_roles", "SELECT current_user AS role_name"},
-};
+}};
 
 }
 

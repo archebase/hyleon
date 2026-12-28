@@ -292,7 +292,7 @@ private:
   bool ApplySessionSetting(std::string_view setting, const std::string& value, MessageSink& sink);
   bool ValidateAndStoreSessionSetting(std::string_view setting, const std::string& value,
                                       std::string& failure_sqlstate, std::string& failure_message);
-  void SyncEngineSessionSetting(std::string_view name, const std::string& value);
+  void SyncEngineSessionSetting(std::string_view name, const std::string& value) const;
   void SyncStartupSessionSettings();
   [[nodiscard]] std::string DisplayedSessionSetting(std::string_view name) const;
   [[nodiscard]] bool SessionIsSuperuser() const;
