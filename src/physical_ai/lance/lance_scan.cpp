@@ -2,12 +2,15 @@
 #include "duckdb.hpp"
 
 #include "exception_classify.hpp"
+#include "lance_internal_function.hpp"
 #include "lance_partition_scan.hpp"
 #include "pgwire/bool_text.hpp"
 
 #include <algorithm>
 #include <chrono>
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/arrow/arrow.hpp"
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/exception.hpp"
@@ -18,7 +21,10 @@
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/main/query_profiler.hpp"
@@ -34,6 +40,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/sample_options.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -3937,14 +3944,36 @@ TableFunction LanceTableEntry::GetScanFunction(ClientContext& context,
 }
 
 void RegisterLanceScan(ExtensionLoader& loader) {
-  TableFunction internal_scan("__lance_scan", {LogicalType::VARCHAR}, LanceScanFunc, LanceScanBind,
-                              LanceScanInitGlobal, LanceScanLocalInit);
+  TableFunction internal_scan(kLanceScanFunctionName, {LogicalType::VARCHAR}, LanceScanFunc,
+                              LanceScanBind, LanceScanInitGlobal, LanceScanLocalInit);
   AddLanceKeywordParameter(internal_scan.GetSignature(), "explain_verbose", LogicalType::BOOLEAN);
   ConfigureLanceScanFunction(internal_scan);
 
+  auto& db = loader.GetDatabaseInstance();
+  auto& manager = DatabaseManager::Get(db);
+  const auto internal_catalog = LanceInternalCatalogName(db);
+  if (manager.GetDatabase(Identifier(internal_catalog))) {
+    return;
+  }
+  auto connection = Connection::CreateInternal(db);
+  auto attached = connection.Query("ATTACH ':memory:' AS \"" + internal_catalog +
+                                   "\" (HIDDEN true, READ_ONLY false)");
+  if (attached->HasError()) {
+    throw IOException(attached->GetError());
+  }
+  auto database = manager.GetDatabase(Identifier(internal_catalog));
+  if (!database) {
+    throw InternalException("could not attach internal Lance catalog");
+  }
+  auto& catalog = database->GetCatalog();
+  auto transaction = CatalogTransaction::GetSystemTransaction(db);
   CreateTableFunctionInfo scan_info(std::move(internal_scan));
-  scan_info.internal = true;
-  loader.RegisterFunction(std::move(scan_info));
+  scan_info.internal = false;
+  scan_info.on_conflict = OnCreateConflict::ALTER_ON_CONFLICT;
+  scan_info.SetQualifiedName(QualifiedName(Identifier(internal_catalog),
+                                           Identifier(kLanceInternalSchemaName),
+                                           Identifier(kLanceScanFunctionName)));
+  catalog.CreateFunction(transaction, scan_info);
 }
 
 }
