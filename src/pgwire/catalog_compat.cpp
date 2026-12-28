@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/catalog/default/default_functions.hpp"
@@ -763,65 +764,11 @@ struct EmptyViewEntry {
   const char* select;
 };
 
-constexpr std::array<EmptyViewEntry, 24> kEmptyViews = {{
-    {"pg_auth_members",
-     "SELECT NULL::BIGINT AS oid, NULL::BIGINT AS roleid, NULL::BIGINT AS member, "
-     "NULL::BIGINT AS grantor, "
-     "false AS admin_option, false AS inherit_option, false AS set_option WHERE false"},
-
+constexpr std::array<EmptyViewEntry, 7> kEmptyViews = {{
     {"pg_policy",
      "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS polname, NULL::BIGINT AS polrelid, "
      "NULL::VARCHAR AS polcmd, NULL::BOOLEAN AS polpermissive, NULL::BIGINT[] AS polroles, "
      "NULL::VARCHAR AS polqual, NULL::VARCHAR AS polwithcheck WHERE false"},
-
-    {"pg_default_acl",
-     "SELECT NULL::BIGINT AS oid, NULL::BIGINT AS defaclrole, "
-     "NULL::BIGINT AS defaclnamespace, NULL::VARCHAR AS defaclobjtype, "
-     "NULL::VARCHAR[] AS defaclacl WHERE false"},
-
-    {"pg_operator",
-     "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS oprname, NULL::BIGINT AS oprnamespace, "
-     "NULL::BIGINT AS oprowner, NULL::VARCHAR AS oprkind, NULL::BOOLEAN AS oprcanmerge, "
-     "NULL::BOOLEAN AS oprcanhash, NULL::BIGINT AS oprleft, NULL::BIGINT AS oprright, "
-     "NULL::BIGINT AS oprresult, NULL::BIGINT AS oprcom, NULL::BIGINT AS oprnegate, "
-     "NULL::BIGINT AS oprcode, NULL::BIGINT AS oprrest, NULL::BIGINT AS oprjoin WHERE false"},
-
-    {"pg_conversion",
-     "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS conname, NULL::BIGINT AS connamespace, "
-     "NULL::BIGINT AS conowner, NULL::INTEGER AS conforencoding, "
-     "NULL::INTEGER AS contoencoding, NULL::BIGINT AS conproc, "
-     "NULL::BOOLEAN AS condefault WHERE false"},
-
-    {"pg_cast",
-     "SELECT NULL::BIGINT AS oid, NULL::BIGINT AS castsource, NULL::BIGINT AS casttarget, "
-     "NULL::BIGINT AS castfunc, NULL::VARCHAR AS castcontext, "
-     "NULL::VARCHAR AS castmethod WHERE false"},
-
-    {"pg_language",
-     "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS lanname, NULL::BIGINT AS lanowner, "
-     "NULL::BOOLEAN AS lanispl, NULL::BOOLEAN AS lanpltrusted, "
-     "NULL::BIGINT AS lanplcallfoid, NULL::BIGINT AS laninline, "
-     "NULL::BIGINT AS lanvalidator, NULL::VARCHAR[] AS lanacl WHERE false"},
-
-    {"pg_ts_config",
-     "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS cfgname, NULL::BIGINT AS cfgnamespace, "
-     "NULL::BIGINT AS cfgowner, NULL::BIGINT AS cfgparser WHERE false"},
-
-    {"pg_ts_dict",
-     "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS dictname, "
-     "NULL::BIGINT AS dictnamespace, NULL::BIGINT AS dictowner, "
-     "NULL::BIGINT AS dicttemplate, NULL::VARCHAR AS dictinitoption WHERE false"},
-
-    {"pg_ts_parser",
-     "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS prsname, "
-     "NULL::BIGINT AS prsnamespace, NULL::BIGINT AS prsstart, NULL::BIGINT AS prstoken, "
-     "NULL::BIGINT AS prsend, NULL::BIGINT AS prsheadline, "
-     "NULL::BIGINT AS prslextype WHERE false"},
-
-    {"pg_ts_template",
-     "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS tmplname, "
-     "NULL::BIGINT AS tmplnamespace, NULL::BIGINT AS tmplinit, "
-     "NULL::BIGINT AS tmpllexize WHERE false"},
 
     {"pg_statistic_ext",
      "SELECT NULL::BIGINT AS oid, NULL::BIGINT AS stxrelid, NULL::VARCHAR AS stxname, "
@@ -829,37 +776,9 @@ constexpr std::array<EmptyViewEntry, 24> kEmptyViews = {{
      "NULL::INTEGER AS stxstattarget, NULL::SMALLINT[] AS stxkeys, "
      "NULL::VARCHAR[] AS stxkind, NULL::VARCHAR AS stxexprs WHERE false"},
 
-    {"pg_event_trigger",
-     "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS evtname, NULL::VARCHAR AS evtevent, "
-     "NULL::BIGINT AS evtowner, NULL::BIGINT AS evtfoid, NULL::VARCHAR AS evtenabled, "
-     "NULL::VARCHAR[] AS evttags WHERE false"},
-
     {"pg_inherits",
      "SELECT NULL::BIGINT AS inhrelid, NULL::BIGINT AS inhparent, "
      "NULL::INTEGER AS inhseqno, NULL::BOOLEAN AS inhdetachpending WHERE false"},
-
-    {"pg_db_role_setting",
-     "SELECT NULL::BIGINT AS setdatabase, NULL::BIGINT AS setrole, "
-     "NULL::VARCHAR[] AS setconfig WHERE false"},
-
-    {"pg_foreign_server",
-     "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS srvname, NULL::BIGINT AS srvowner, "
-     "NULL::BIGINT AS srvfdw, NULL::VARCHAR AS srvtype, NULL::VARCHAR AS srvversion, "
-     "NULL::VARCHAR[] AS srvacl, NULL::VARCHAR[] AS srvoptions WHERE false"},
-
-    {"pg_foreign_data_wrapper",
-     "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS fdwname, NULL::BIGINT AS fdwowner, "
-     "NULL::BIGINT AS fdwhandler, NULL::BIGINT AS fdwvalidator, "
-     "NULL::VARCHAR[] AS fdwacl, NULL::VARCHAR[] AS fdwoptions WHERE false"},
-
-    {"pg_user_mappings",
-     "SELECT NULL::BIGINT AS umid, NULL::BIGINT AS srvid, NULL::VARCHAR AS srvname, "
-     "NULL::BIGINT AS umuser, NULL::VARCHAR AS usename, "
-     "NULL::VARCHAR[] AS umoptions WHERE false"},
-
-    {"pg_foreign_table",
-     "SELECT NULL::BIGINT AS ftrelid, NULL::BIGINT AS ftserver, "
-     "NULL::VARCHAR[] AS ftoptions WHERE false"},
 
     {"pg_publication",
      "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS pubname, NULL::BIGINT AS pubowner, "
@@ -874,16 +793,6 @@ constexpr std::array<EmptyViewEntry, 24> kEmptyViews = {{
     {"pg_publication_namespace",
      "SELECT NULL::BIGINT AS oid, NULL::BIGINT AS pnpubid, "
      "NULL::BIGINT AS pnnspid WHERE false"},
-
-    {"pg_subscription",
-     "SELECT NULL::BIGINT AS oid, NULL::BIGINT AS subdbid, NULL::VARCHAR AS subskiplsn, "
-     "NULL::VARCHAR AS subname, NULL::BIGINT AS subowner, NULL::BOOLEAN AS subenabled, "
-     "NULL::BOOLEAN AS subbinary, NULL::VARCHAR AS substream, "
-     "NULL::VARCHAR AS subtwophasestate, NULL::BOOLEAN AS subdisableonerr, "
-     "NULL::BOOLEAN AS subpasswordrequired, NULL::BOOLEAN AS subrunasowner, "
-     "NULL::VARCHAR AS subconninfo, NULL::VARCHAR AS subslotname, "
-     "NULL::VARCHAR AS subsynccommit, NULL::VARCHAR[] AS subpublications, "
-     "NULL::VARCHAR AS suborigin WHERE false"},
 
     {"pg_collation",
      "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS collname, "
@@ -904,6 +813,14 @@ bool RequireDuckDbCatalog(duckdb::Connection& connection, std::string& error) {
     return false;
   }
   return true;
+}
+
+void DropInternalView(duckdb::CatalogTransaction transaction, duckdb::SchemaCatalogEntry& schema,
+                      const std::string& name) {
+  CreateInternalView(transaction, schema, name, "SELECT 1");
+  auto& duck_schema = static_cast<duckdb::DuckSchemaEntry&>(schema);
+  duck_schema.GetCatalogSet(duckdb::CatalogType::VIEW_ENTRY)
+      .DropEntry(transaction, duckdb::Identifier(name), true, true);
 }
 
 bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_view user,
@@ -991,12 +908,20 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
                                "NULL::VARCHAR AS rolpassword, NULL::TIMESTAMPTZ AS rolvaliduntil, "
                                "false AS rolbypassrls, NULL::VARCHAR[] AS rolconfig, "
                                "1::BIGINT AS oid");
+        entry = "pg_prepared_statements";
+        DropInternalView(transaction, schema, "pg_prepared_statements");
         entry = "information_schema.columns";
         auto& information_schema =
             catalog.GetSchema(transaction, duckdb::Identifier("information_schema"));
         CreateInternalView(transaction, information_schema, "columns",
                            std::string(kInformationSchemaColumnsSelectPrefix) +
                                PgDataTypeExpression() + kInformationSchemaColumnsSelectSuffix);
+        entry = "information_schema compatibility views";
+        for (const char* const name :
+             {"character_sets", "check_constraints", "constraint_column_usage",
+              "constraint_table_usage", "referential_constraints", "views"}) {
+          DropInternalView(transaction, information_schema, name);
+        }
         entry = "pg_catalog system views";
         InstallPgSystemViews(transaction, schema, information_schema);
         return true;

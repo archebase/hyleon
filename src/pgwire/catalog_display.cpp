@@ -451,20 +451,6 @@ std::string PgIndexesSelect() {
          " AS indexes WHERE indexes.catalog_name = current_database()";
 }
 
-std::string PgStatsSelect() {
-  return "SELECT CAST(NULL AS VARCHAR) AS schemaname, CAST(NULL AS VARCHAR) AS tablename, "
-         "CAST(NULL AS VARCHAR) AS attname, CAST(NULL AS BOOLEAN) AS inherited, "
-         "CAST(NULL AS REAL) AS null_frac, CAST(NULL AS INTEGER) AS avg_width, "
-         "CAST(NULL AS REAL) AS n_distinct, CAST(NULL AS VARCHAR) AS most_common_vals, "
-         "CAST(NULL AS REAL[]) AS most_common_freqs, "
-         "CAST(NULL AS VARCHAR) AS histogram_bounds, CAST(NULL AS REAL) AS correlation, "
-         "CAST(NULL AS VARCHAR) AS most_common_elems, "
-         "CAST(NULL AS REAL[]) AS most_common_elem_freqs, "
-         "CAST(NULL AS REAL[]) AS elem_count_histogram, CAST(NULL AS VARCHAR) AS min_value, "
-         "CAST(NULL AS VARCHAR) AS max_value, CAST(NULL AS VARCHAR) AS catalog_name "
-         "WHERE false";
-}
-
 void ResolveRelationArgument(duckdb::ResolveScalarFunctionTypesInput& input) {
   const auto& source_type = input.GetArgumentType(0);
   input.GetBoundFunction().GetArguments()[0] = source_type.id() == duckdb::LogicalTypeId::VARCHAR
@@ -1032,7 +1018,6 @@ bool InstallCatalogDisplay(duckdb::Connection& connection, std::string& error) {
         CreateInternalView(transaction, schema, "pg_relations", PgRelationsSelect());
         CreateInternalView(transaction, schema, "pg_database", PgDatabaseSelect());
         CreateInternalView(transaction, schema, "pg_namespace", PgNamespaceSelect());
-        CreateInternalView(transaction, schema, "pg_stats", PgStatsSelect());
         return true;
       });
 }
