@@ -927,6 +927,19 @@ inline constexpr const char* kDeleteOwnedPrivileges =
     "SELECT id FROM hyleon_schema WHERE owner_id = $1))";
 inline constexpr const char* kDeleteOwnedRoleMemberGrantors =
     "DELETE FROM hyleon_role_member WHERE grantor_id = $1";
+inline constexpr const char* kCloseOwnedTableVersions =
+    "UPDATE hyleon_object_version SET valid_to_tsn = $1 WHERE valid_to_tsn = 0 "
+    "AND object_type = 'table' AND ("
+    "schema_id IN (SELECT id FROM hyleon_schema WHERE owner_id = $2) OR "
+    "object_id IN (SELECT id FROM hyleon_table WHERE owner_id = $2))";
+inline constexpr const char* kCloseOwnedSchemaVersions =
+    "UPDATE hyleon_object_version SET valid_to_tsn = $1 WHERE valid_to_tsn = 0 "
+    "AND object_type = 'schema' AND object_id IN "
+    "(SELECT id FROM hyleon_schema WHERE owner_id = $2)";
+inline constexpr const char* kCloseOwnedIndexVersions =
+    "UPDATE hyleon_index_version SET valid_to_tsn = $1 WHERE valid_to_tsn = 0 "
+    "AND table_id IN (SELECT id FROM hyleon_table WHERE owner_id = $2 OR "
+    "schema_id IN (SELECT id FROM hyleon_schema WHERE owner_id = $2))";
 inline constexpr const char* kDeleteOwnedTableStatistics =
     "DELETE FROM hyleon_table_statistics WHERE table_id IN ("
     "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "

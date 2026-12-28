@@ -47,6 +47,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -2380,6 +2381,46 @@ vector<GrammarChange> HyleonCatalogGrammarChanges() {
     changes.push_back(GrammarChange::PrependChoice("Statement", statement_rule));
   }
   return changes;
+}
+
+void EnsureLanceOwnedDatasetsRemovable(ClientContext& context,
+                                       hyleon::metadata::MetadataStore& store,
+                                       const std::vector<OwnedLanceDataset>& datasets) {
+  (void)context;
+  std::map<int64_t, std::vector<SubtreeTableRow>> grouped;
+  std::map<int64_t, string> locations;
+  for (const auto& item : datasets) {
+    grouped[item.catalog.id].push_back({item.table, item.schema.name, item.schema.location});
+    locations[item.catalog.id] = item.catalog.location;
+  }
+  for (const auto& [catalog_id, rows] : grouped) {
+    const auto& location = locations[catalog_id];
+    EnsurePurgeDatasetsAreNotRoots(store, location, rows, "drop owned", "role");
+    (void)EnsureOtherObjectsDoNotNameDatasets(store, "drop owned", "role", location, rows);
+  }
+}
+
+void RemoveLanceOwnedDatasets(ClientContext& context,
+                              const std::vector<OwnedLanceDataset>& datasets) {
+  std::map<int64_t, std::vector<SubtreeTableRow>> grouped;
+  std::map<int64_t, hyleon::metadata::CatalogInfo> catalogs;
+  for (const auto& item : datasets) {
+    grouped[item.catalog.id].push_back({item.table, item.schema.name, item.schema.location});
+    catalogs[item.catalog.id] = item.catalog;
+  }
+  for (const auto& [catalog_id, rows] : grouped) {
+    const auto& catalog = catalogs[catalog_id];
+    for (const auto& row : rows) {
+      const auto path = SubtreeDatasetPath(catalog.location, row);
+      if (!path.empty()) {
+        LanceInvalidateDatasetCacheForPath(context, path);
+        LanceInvalidateColumnStatsForPath(path);
+      }
+    }
+    if (catalog.storage == hyleon::metadata::CatalogStorage::Local && !catalog.ReadOnly()) {
+      RemoveSubtreeDatasets(context, catalog.location, rows);
+    }
+  }
 }
 
 }

@@ -1461,6 +1461,11 @@ public:
   void InvalidateTableEntryDefaults() {
     InvalidateTableDefaults();
   }
+  void InvalidateSnapshotEntries() {
+    lock_guard<mutex> const guard(snapshot_entries_lock);
+    snapshot_entries.clear();
+    snapshot_name_entries.clear();
+  }
 
 private:
   void InvalidateTableDefaults() {
@@ -5192,6 +5197,14 @@ void DropLanceMaterializedTableEntry(ClientContext& context, const std::string& 
                                      const std::string& schema_name,
                                      const std::string& table_name) {
   DropMaterializedTableEntry(context, {catalog_name, schema_name, table_name});
+  auto& catalog = Catalog::GetCatalog(context, Identifier(catalog_name));
+  EntryLookupInfo const lookup(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(schema_name)));
+  auto schema_entry = catalog.GetSchema(context, lookup, OnEntryNotFound::RETURN_NULL);
+  if (schema_entry) {
+    if (auto* lance_schema = dynamic_cast<LanceSchemaEntry*>(schema_entry.get())) {
+      lance_schema->InvalidateSnapshotEntries();
+    }
+  }
 }
 
 void DropLanceMaterializedSchemaEntry(ClientContext& context, const std::string& catalog_name,

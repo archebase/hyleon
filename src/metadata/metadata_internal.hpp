@@ -1911,6 +1911,16 @@ struct MetadataWrites {
   static WriteResult DropOwned(Backend& backend, int64_t role_id) {
     bool changed = false;
     RunMetadataTransaction(backend, [&]() {
+      const auto tsn = backend.NextCommitTsn();
+      const auto close = [&](const char* action, const char* statement) {
+        if (backend.ExecuteWrite(action, statement, {ParamNumber(tsn), ParamNumber(role_id)}) ==
+            MetadataWriteOutcome::Changed) {
+          changed = true;
+        }
+      };
+      close("close owned table versions", sql::kCloseOwnedTableVersions);
+      close("close owned schema versions", sql::kCloseOwnedSchemaVersions);
+      close("close owned index versions", sql::kCloseOwnedIndexVersions);
       const auto apply = [&](const char* action, const char* statement) {
         if (backend.ExecuteWrite(action, statement, {ParamNumber(role_id)}) ==
             MetadataWriteOutcome::Changed) {

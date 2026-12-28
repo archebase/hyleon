@@ -3,6 +3,7 @@
 #include <array>
 #include <optional>
 #include <set>
+#include <vector>
 
 #include "duckdb.hpp"
 #include "duckdb/function/table/arrow.hpp"
@@ -12,6 +13,7 @@
 #include "lance_cache_config.hpp"
 #include "lance_ffi.hpp"
 #include "lance_filter_ir.hpp"
+#include "metadata/metadata_store.hpp"
 #include "session_option.hpp"
 
 namespace hyleon::metadata {
@@ -728,6 +730,19 @@ void DropLanceMaterializedTableEntry(ClientContext& context, const std::string& 
                                      const std::string& schema, const std::string& table);
 void DropLanceMaterializedSchemaEntry(ClientContext& context, const std::string& catalog,
                                       const std::string& schema);
+
+struct OwnedLanceDataset {
+  hyleon::metadata::CatalogInfo catalog;
+  hyleon::metadata::SchemaInfo schema;
+  hyleon::metadata::TableInfo table;
+};
+
+void EnsureLanceOwnedDatasetsRemovable(ClientContext& context,
+                                       hyleon::metadata::MetadataStore& store,
+                                       const std::vector<OwnedLanceDataset>& datasets);
+
+void RemoveLanceOwnedDatasets(ClientContext& context,
+                              const std::vector<OwnedLanceDataset>& datasets);
 
 LanceDatasetHandle LanceOpenTableDataset(ClientContext& context, const LanceTableEntry& table,
                                          string& out_display_uri, bool at_snapshot = true);

@@ -325,6 +325,11 @@ arena_ptr<TransformResultValue> FinalizeRoleNameList(PEGTransformer& transformer
   return transformer.MakeResult<vector<string>>(std::move(roles));
 }
 
+arena_ptr<TransformResultValue> FinalizeOwnedRoleSpec(PEGTransformer& transformer,
+                                                      ParseResult& parse_result) {
+  return transformer.MakeResult<std::string>(RoleTargetText(parse_result));
+}
+
 arena_ptr<TransformResultValue> FinalizeRenameRole(PEGTransformer& transformer,
                                                    ParseResult& parse_result) {
   auto& list = parse_result.Cast<ListParseResult>();
@@ -596,11 +601,14 @@ std::vector<GrammarChange> HyleonRoleGrammarChanges() {
   changes.push_back(GrammarChange::AddRule(
       "HyleonAlterRoleRenameStatement <- 'ALTER' 'ROLE' Identifier 'RENAME' 'TO' Identifier",
       StartHyleonRule<FinalizeRenameRole>));
-  changes.push_back(GrammarChange::AddRule("HyleonRoleNameList <- List(Identifier)",
+  changes.push_back(
+      GrammarChange::AddRule("HyleonOwnedRoleSpec <- Identifier / 'CURRENT_USER' / 'SESSION_USER'",
+                             StartHyleonRule<FinalizeOwnedRoleSpec>));
+  changes.push_back(GrammarChange::AddRule("HyleonRoleNameList <- List(HyleonOwnedRoleSpec)",
                                            StartHyleonRule<FinalizeRoleNameList>));
   changes.push_back(GrammarChange::AddRule(
       "HyleonReassignOwnedStatement <- 'REASSIGN' 'OWNED' 'BY' HyleonRoleNameList 'TO' "
-      "Identifier",
+      "HyleonOwnedRoleSpec",
       StartHyleonRule<FinalizeReassignOwned>));
   changes.push_back(
       GrammarChange::AddRule("HyleonDropOwnedStatement <- 'DROP' 'OWNED' 'BY' HyleonRoleNameList",

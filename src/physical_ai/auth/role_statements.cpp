@@ -95,7 +95,7 @@ std::string UpperAsciiText(std::string_view text) {
   return result;
 }
 
-std::string AlterRoleTarget(ClientContext& context, std::string_view requested) {
+std::string ResolveRoleSpec(ClientContext& context, std::string_view requested) {
   const auto upper = UpperAsciiText(requested);
   if (upper == "CURRENT_USER" || upper == "SESSION_USER") {
     const auto* identity = hyleon::auth::FindSessionIdentity(context);
@@ -193,6 +193,10 @@ struct RoleStatementState final : public GlobalTableFunctionState {
 
 unique_ptr<GlobalTableFunctionState> RoleStatementInit(
     [[maybe_unused]] ClientContext& context, [[maybe_unused]] TableFunctionInitInput& input) {
+  if (!context.transaction.IsAutoCommit()) {
+    throw NotImplementedException(
+        "role and privilege DDL does not support explicit transactions yet");
+  }
   return make_uniq<RoleStatementState>();
 }
 
@@ -295,7 +299,7 @@ void AlterRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
     return;
   }
   auto& store = hyleon::auth::RequireMetadataStore(context);
-  const auto target = AlterRoleTarget(context, bind_data->name);
+  const auto target = ResolveRoleSpec(context, bind_data->name);
   if (!hyleon::auth::IsSuperuser(context)) {
     const auto current = hyleon::auth::CurrentRole(context);
     if (!current || current->name != target) {
@@ -391,22 +395,24 @@ void ReassignOwnedExec(ClientContext& context, TableFunctionInput& data, DataChu
   hyleon::auth::RequireSuperuser(context, "reassign owned");
   auto& store = hyleon::auth::RequireMetadataStore(context);
   RoleInfo target;
-  if (!store.GetRole(bind_data->target, target)) {
-    ThrowRoleNotFound(bind_data->target);
+  const auto target_name = ResolveRoleSpec(context, bind_data->target);
+  if (!store.GetRole(target_name, target)) {
+    ThrowRoleNotFound(target_name);
   }
   std::vector<int64_t> old_ids;
   old_ids.reserve(bind_data->roles.size());
   for (const auto& name : bind_data->roles) {
+    const auto role_name = ResolveRoleSpec(context, name);
     RoleInfo role;
-    if (!store.GetRole(name, role)) {
-      ThrowRoleNotFound(name);
+    if (!store.GetRole(role_name, role)) {
+      ThrowRoleNotFound(role_name);
     }
     old_ids.push_back(role.id);
   }
   for (const auto old_id : old_ids) {
     (void)store.ReassignOwned(old_id, target.id);
   }
-  hyleon::pgwire::LogRoleEvent("reassign_owned", ActorName(context), bind_data->target);
+  hyleon::pgwire::LogRoleEvent("reassign_owned", ActorName(context), target.name);
   output.SetChildCardinality(0);
 }
 
@@ -428,6 +434,7 @@ struct CatalogTreeSnapshot {
   std::unordered_map<int64_t, std::string> schema_names;
   std::unordered_map<int64_t, int64_t> schema_catalogs;
   std::unordered_map<int64_t, TableRef> tables;
+  std::vector<std::string> catalog_order;
 };
 
 CatalogTreeSnapshot TakeCatalogTreeSnapshot(MetadataStore& store) {
@@ -435,6 +442,7 @@ CatalogTreeSnapshot TakeCatalogTreeSnapshot(MetadataStore& store) {
   const auto tree = store.ListCatalogTrees(false, false);
   for (const auto& catalog : tree.catalogs) {
     snapshot.catalog_names.emplace(catalog.id, catalog.name);
+    snapshot.catalog_order.push_back(catalog.name);
   }
   for (const auto& schema : tree.schemas) {
     snapshot.schema_names.emplace(schema.id, schema.name);
@@ -457,15 +465,48 @@ void DropOwnedExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
   std::vector<RoleInfo> targets;
   targets.reserve(bind_data->roles.size());
   for (const auto& name : bind_data->roles) {
+    const auto role_name = ResolveRoleSpec(context, name);
     RoleInfo role;
-    if (!store.GetRole(name, role)) {
-      ThrowRoleNotFound(name);
+    if (!store.GetRole(role_name, role)) {
+      ThrowRoleNotFound(role_name);
     }
     targets.push_back(std::move(role));
+  }
+  std::unordered_set<int64_t> role_ids;
+  for (const auto& role : targets) {
+    role_ids.insert(role.id);
+  }
+  std::vector<OwnedLanceDataset> owned_datasets;
+  for (const auto& catalog : store.ListAllCatalogs()) {
+    auto schemas = store.ListSchemas(catalog.id);
+    auto dropped_schemas = store.ListDroppedSchemas(catalog.id);
+    schemas.insert(schemas.end(), dropped_schemas.begin(), dropped_schemas.end());
+    for (const auto& schema : schemas) {
+      const bool schema_owned = role_ids.find(schema.owner_id) != role_ids.end();
+      auto tables = store.ListTables(schema.id);
+      auto dropped_tables = store.ListDroppedTables(schema.id);
+      tables.insert(tables.end(), dropped_tables.begin(), dropped_tables.end());
+      for (const auto& table : tables) {
+        if (schema_owned || role_ids.find(table.owner_id) != role_ids.end()) {
+          owned_datasets.push_back({catalog, schema, table});
+        }
+      }
+    }
+  }
+  if (!owned_datasets.empty()) {
+    EnsureLanceOwnedDatasetsRemovable(context, store, owned_datasets);
   }
   for (const auto& role : targets) {
     (void)store.DropOwned(role.id);
     hyleon::pgwire::LogRoleEvent("drop_owned", ActorName(context), role.name);
+  }
+  auto& manager = DatabaseManager::Get(context);
+  for (const auto& catalog_name : before.catalog_order) {
+    if (manager.GetDatabase(Identifier(catalog_name)) == nullptr) {
+      continue;
+    }
+    LanceRefreshAutoCommitSnapshot(context, Catalog::GetCatalog(context, Identifier(catalog_name)),
+                                   store);
   }
   const auto after = TakeCatalogTreeSnapshot(store);
   for (const auto& [table_id, table] : before.tables) {
@@ -490,6 +531,9 @@ void DropOwnedExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
     if (catalog_it != before.catalog_names.end()) {
       DropLanceMaterializedSchemaEntry(context, catalog_it->second, schema_name);
     }
+  }
+  if (!owned_datasets.empty()) {
+    RemoveLanceOwnedDatasets(context, owned_datasets);
   }
   output.SetChildCardinality(0);
 }

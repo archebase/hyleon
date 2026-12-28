@@ -4394,6 +4394,9 @@ void RunRoleMaintenanceContract(MetadataStore& store) {
   REQUIRE(store.GetCatalog("maint_drop_catalog", owned_catalog));
   REQUIRE((owned_catalog.owner_id == new_role.id));
   REQUIRE(!store.GetTableById(owned_table.id, owned_table));
+  TableInfo versioned_table;
+  REQUIRE(!store.LookupCatalogTable(owned_schema.id, "events", store.CurrentCommitTsn(),
+                                    versioned_table));
   REQUIRE(store.ListPrivileges("catalog", owned_catalog.id).empty());
   REQUIRE((store.DropRole("maint_disposable") == WriteResult::Changed));
 
@@ -4409,6 +4412,9 @@ void RunRoleMaintenanceContract(MetadataStore& store) {
   REQUIRE((store.DropOwned(schema_owner.id) == WriteResult::Changed));
   REQUIRE(!store.GetSchema(owned_catalog.id, "owned_schema", disposable_schema));
   REQUIRE(!store.GetTableById(schema_table.id, schema_table));
+  SchemaInfo versioned_schema;
+  REQUIRE(!store.LookupCatalogSchema(owned_catalog.id, "owned_schema", store.CurrentCommitTsn(),
+                                     versioned_schema));
   REQUIRE(store.GetCatalog("maint_drop_catalog", owned_catalog));
   REQUIRE((store.DropRole("maint_schema_owner") == WriteResult::Changed));
 
