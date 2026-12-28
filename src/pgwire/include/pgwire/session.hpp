@@ -146,6 +146,7 @@ private:
           returns_rows(other.returns_rows),
           metadata_deferred(other.metadata_deferred),
           writes(other.writes),
+          truncate_statement(other.truncate_statement),
           session_variable(other.session_variable),
           copy_out(other.copy_out),
           copy_in(other.copy_in) {
@@ -164,6 +165,7 @@ private:
         returns_rows = other.returns_rows;
         metadata_deferred = other.metadata_deferred;
         writes = other.writes;
+        truncate_statement = other.truncate_statement;
         session_variable = other.session_variable;
         copy_out = other.copy_out;
         copy_in = other.copy_in;
@@ -185,6 +187,7 @@ private:
     bool returns_rows = false;
     bool metadata_deferred = false;
     bool writes = false;
+    bool truncate_statement = false;
     bool session_variable = false;
     bool copy_out = false;
     bool copy_in = false;

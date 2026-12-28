@@ -401,10 +401,8 @@ TEST_CASE("an fts search prepared by SQL PREPARE sees an appended row",
   REQUIRE((sink.Values() == std::vector<std::string>{"1", "3", "4"}));
 }
 
-TEST_CASE(
-    "an extended protocol count prepared before a same-connection write "
-    "sees the new version",
-    "[session_prepared_visibility]") {
+TEST_CASE("an extended protocol count prepared before a same-connection write sees the new version",
+          "[session_prepared_visibility]") {
   VisibilityFixture const fixture("extended_same_connection_write");
   CaptureSink sink;
   auto session = StartSession(fixture.database, "vis_db", sink);
@@ -656,4 +654,64 @@ TEST_CASE("prepared UPDATE and DELETE do not require SELECT on the target",
   REQUIRE((client.Execute("p_delete").empty()));
   REQUIRE((hyleon::testing::Scalar(*fixture.connection, "SELECT count(*) FROM vis_db.public.t") ==
            "1"));
+}
+
+TEST_CASE("TRUNCATE requires TRUNCATE instead of DELETE", "[session_prepared_visibility]") {
+  PreparedAuthFixture fixture("prepared_auth_truncate");
+  auto& store = fixture.Store();
+  auto admin = CreateRole(store, "auth_admin", true);
+  auto writer = CreateRole(store, "auth_writer");
+  const int64_t table_id = fixture.TableId();
+  GrantTablePrivilege(store, table_id, writer.id, "DELETE", admin.id);
+
+  CaptureSink sink;
+  auto session =
+      StartRoleSession(fixture.database, "vis_db", "auth_writer", writer.id, false, sink);
+  session->SimpleQuery("/* leading comment */ TRUNCATE TABLE vis_db.public.t", sink);
+  REQUIRE((sink.ErrorSqlState() == "42501"));
+  REQUIRE((hyleon::testing::Scalar(*fixture.connection, "SELECT count(*) FROM vis_db.public.t") ==
+           "2"));
+
+  REQUIRE((store.RevokePrivilege("table", table_id, writer.id, "DELETE") ==
+           hyleon::metadata::WriteResult::Changed));
+  GrantTablePrivilege(store, table_id, writer.id, "TRUNCATE", admin.id);
+  sink.Reset();
+  session->SimpleQuery("TRUNCATE TABLE vis_db.public.t", sink);
+  REQUIRE((sink.ErrorSqlState().empty()));
+  REQUIRE((hyleon::testing::Scalar(*fixture.connection, "SELECT count(*) FROM vis_db.public.t") ==
+           "0"));
+  fixture.PeerInsert(5);
+  fixture.PeerInsert(6);
+
+  VisibilityClient client(*session, sink);
+  REQUIRE((client.Parse("s_truncate", "TRUNCATE vis_db.public.t").empty()));
+  REQUIRE((store.RevokePrivilege("table", table_id, writer.id, "TRUNCATE") ==
+           hyleon::metadata::WriteResult::Changed));
+  REQUIRE((client.Bind("p_truncate", "s_truncate").empty()));
+  REQUIRE((client.Execute("p_truncate") == "42501"));
+  REQUIRE((hyleon::testing::Scalar(*fixture.connection, "SELECT count(*) FROM vis_db.public.t") ==
+           "2"));
+  GrantTablePrivilege(store, table_id, writer.id, "TRUNCATE", admin.id);
+  REQUIRE((client.Bind("p_truncate_after", "s_truncate").empty()));
+  REQUIRE((client.Execute("p_truncate_after").empty()));
+  REQUIRE((hyleon::testing::Scalar(*fixture.connection, "SELECT count(*) FROM vis_db.public.t") ==
+           "0"));
+}
+
+TEST_CASE("an unfiltered DELETE still requires DELETE when TRUNCATE is granted",
+          "[session_prepared_visibility]") {
+  PreparedAuthFixture fixture("prepared_auth_delete_with_truncate");
+  auto& store = fixture.Store();
+  auto admin = CreateRole(store, "auth_admin", true);
+  auto writer = CreateRole(store, "auth_writer");
+  const int64_t table_id = fixture.TableId();
+  GrantTablePrivilege(store, table_id, writer.id, "TRUNCATE", admin.id);
+
+  CaptureSink sink;
+  auto session =
+      StartRoleSession(fixture.database, "vis_db", "auth_writer", writer.id, false, sink);
+  session->SimpleQuery("DELETE FROM vis_db.public.t", sink);
+  REQUIRE((sink.ErrorSqlState() == "42501"));
+  REQUIRE((hyleon::testing::Scalar(*fixture.connection, "SELECT count(*) FROM vis_db.public.t") ==
+           "2"));
 }

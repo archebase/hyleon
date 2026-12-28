@@ -490,8 +490,11 @@ void AuthorizeOperator(AuthorizationState& state, LogicalOperator& op, SkipTarge
     }
     case LogicalOperatorType::LOGICAL_DELETE: {
       auto& remove = op.Cast<duckdb::LogicalDelete>();
-      RequireTargetPrivilege(state, remove.table, "DELETE",
-                             "DELETE from table \"" + TableDisplayName(remove.table) + "\"");
+      const std::string_view privilege = DeletePrivilege(state.context);
+      const std::string action =
+          privilege == "TRUNCATE" ? "TRUNCATE table \"" + TableDisplayName(remove.table) + "\""
+                                  : "DELETE from table \"" + TableDisplayName(remove.table) + "\"";
+      RequireTargetPrivilege(state, remove.table, privilege, action);
       AuthorizeDmlTargetChildren(state, op, remove.table);
       return;
     }
@@ -785,6 +788,11 @@ void RequireObjectOwner(ClientContext& context, std::string_view object_type, in
   }
   throw Denied(std::string(action) + " requires ownership of " + std::string(object_type) + " " +
                std::to_string(object_id));
+}
+
+std::string_view DeletePrivilege(ClientContext& context) {
+  const auto* identity = FindSessionIdentity(context);
+  return identity != nullptr && identity->truncate_statement ? "TRUNCATE" : "DELETE";
 }
 
 void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,

@@ -30,6 +30,7 @@ void RequirePrivilege(duckdb::ClientContext& context, std::string_view object_ty
                       int64_t object_id, std::string_view privilege, std::string_view action);
 void RequireObjectOwner(duckdb::ClientContext& context, std::string_view object_type,
                         int64_t object_id, std::string_view action);
+std::string_view DeletePrivilege(duckdb::ClientContext& context);
 
 void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
                              duckdb::BoundStatement& statement);

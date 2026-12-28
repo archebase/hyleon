@@ -1299,6 +1299,7 @@ bool Session::RejectRewriteFailure(const std::optional<FailureReport>& table_col
 }
 
 bool Session::PrepareStatement(const StatementText& text, Statement& statement, MessageSink& sink) {
+  statement.truncate_statement = hyleon::auth::IsTruncateStatement(text.Text());
   std::vector<TempTableAtCommit> tables_at_commit;
   std::vector<DomainChange> domain_changes;
   std::string rewrite_error;
@@ -1321,7 +1322,10 @@ bool Session::PrepareStatement(const StatementText& text, Statement& statement, 
   if (!RejectRewriteFailure(table_columns_failure, rewrite_error, sink)) {
     return false;
   }
-  statement.handle = connection_.Prepare(rewritten);
+  {
+    hyleon::auth::TruncateStatementScope scope(*connection_.context, statement.truncate_statement);
+    statement.handle = connection_.Prepare(rewritten);
+  }
   if (Failed(statement.handle.get())) {
     FailureReport failure = DescribeFailure(statement.handle.get(), "could not prepare statement");
     if (failure.message.find("conflict target are not referenced") != std::string::npos ||
@@ -1569,6 +1573,7 @@ SkippedCreation Session::RunNonRowStatement(Statement& statement,
 
 bool Session::RunStatement(Statement& statement, duckdb::vector<duckdb::Value>& values,
                            const std::vector<int16_t>& result_formats, MessageSink& sink) {
+  hyleon::auth::TruncateStatementScope scope(*connection_.context, statement.truncate_statement);
   const duckdb::StatementType statement_type = statement.handle->GetStatementType();
   if (RefuseWriteInReadOnlyTransaction(statement_type, statement.writes, statement.sql, sink)) {
     NoteStatement(statement_type, statement.text, false);

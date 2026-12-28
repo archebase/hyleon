@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -65,6 +66,7 @@ struct hyleon_prepared {
   std::shared_ptr<hyleon_handle_state> state;
   hyleon_handle* handle = nullptr;
   duckdb_prepared_statement statement = nullptr;
+  bool truncate_statement = false;
 };
 
 namespace {
@@ -581,6 +583,11 @@ int hyleon_execute(hyleon_handle* handle, const char* sql, char** err) {
           return 1;
         }
         duckdb_result result = {};
+        duckdb::ClientContext* const context = ContextOf(handle);
+        std::optional<hyleon::auth::TruncateStatementScope> truncate_scope;
+        if (context != nullptr) {
+          truncate_scope.emplace(*context, hyleon::auth::IsTruncateStatement(sql));
+        }
         if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
           const char* text = duckdb_result_error(&result);
           RecordError(state, err, hyleon::detail::OperationErrorText("hyleon_execute", text));
@@ -616,6 +623,11 @@ int hyleon_query_begin(hyleon_handle* handle, const char* sql, hyleon_result** o
           RecordError(state, err, "hyleon_query_begin: authentication is required");
           delete result;
           return 1;
+        }
+        duckdb::ClientContext* const context = ContextOf(handle);
+        std::optional<hyleon::auth::TruncateStatementScope> truncate_scope;
+        if (context != nullptr) {
+          truncate_scope.emplace(*context, hyleon::auth::IsTruncateStatement(sql));
         }
         if (duckdb_query(handle->connection, sql, &result->result) == DuckDBError) {
           const char* text = duckdb_result_error(&result->result);
@@ -762,6 +774,11 @@ int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out
             RecordError(state, err, "hyleon_prepare: authentication is required");
             return 1;
           }
+          duckdb::ClientContext* const context = ContextOf(handle);
+          std::optional<hyleon::auth::TruncateStatementScope> truncate_scope;
+          if (context != nullptr) {
+            truncate_scope.emplace(*context, hyleon::auth::IsTruncateStatement(sql));
+          }
           if (duckdb_prepare(handle->connection, sql, &statement) == DuckDBError) {
             const char* text = statement != nullptr ? duckdb_prepare_error(statement) : nullptr;
             RecordError(state, err, hyleon::detail::OperationErrorText("hyleon_prepare", text));
@@ -775,6 +792,7 @@ int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out
         prepared->state = handle->state;
         prepared->handle = handle;
         prepared->statement = statement;
+        prepared->truncate_statement = hyleon::auth::IsTruncateStatement(sql);
         RecordSuccessWithSlot(state, err);
         *out = prepared;
         return 0;
@@ -878,6 +896,11 @@ int hyleon_execute_prepared(hyleon_prepared* prepared, hyleon_result** out, char
           RecordError(state, err, "hyleon_execute_prepared: authentication is required");
           delete result;
           return 1;
+        }
+        duckdb::ClientContext* const context = ContextOf(prepared->handle);
+        std::optional<hyleon::auth::TruncateStatementScope> truncate_scope;
+        if (context != nullptr) {
+          truncate_scope.emplace(*context, prepared->truncate_statement);
         }
         if (duckdb_execute_prepared(prepared->statement, &result->result) == DuckDBError) {
           const char* text = duckdb_result_error(&result->result);

@@ -186,3 +186,58 @@ def test_role_membership_cycles_and_duplicate_roles_are_refused(tmp_path, librar
             superuser.sql("CREATE ROLE a")
     finally:
         superuser.close()
+
+
+def test_truncate_uses_truncate_instead_of_delete(tmp_path, library_path):
+    metadata = tmp_path / "metadata.duckdb"
+    lake = tmp_path / "lake"
+    superuser = _connect(tmp_path, library_path, metadata)
+    try:
+        superuser.sql(f"CREATE DATABASE IF NOT EXISTS exp LOCATION '{lake}'")
+        superuser.sql("USE exp")
+        superuser.sql("CREATE SCHEMA s")
+        superuser.sql("CREATE TABLE s.t (id BIGINT)")
+        superuser.sql("INSERT INTO exp.s.t VALUES (1), (2)")
+        superuser.sql("CREATE ROLE truncator WITH LOGIN PASSWORD 'truncate-secret'")
+        superuser.sql("GRANT DELETE ON TABLE exp.s.t TO truncator")
+        superuser.sql("GRANT SELECT ON TABLE exp.s.t TO truncator")
+    finally:
+        superuser.close()
+
+    truncator = _connect(
+        tmp_path,
+        library_path,
+        metadata,
+        role="truncator",
+        password="truncate-secret",
+        catalogs=[{"name": "exp", "location": str(lake), "read_only": False}],
+    )
+    try:
+        with pytest.raises(hyleon.PermissionException):
+            truncator.sql("TRUNCATE TABLE exp.s.t")
+        assert truncator.sql("SELECT count(*) AS n FROM exp.s.t").to_pylist() == [{"n": 2}]
+    finally:
+        truncator.close()
+
+    superuser = _connect(tmp_path, library_path, metadata)
+    try:
+        superuser.sql("REVOKE DELETE ON TABLE exp.s.t FROM truncator")
+        superuser.sql("GRANT TRUNCATE ON TABLE exp.s.t TO truncator")
+    finally:
+        superuser.close()
+
+    truncator = _connect(
+        tmp_path,
+        library_path,
+        metadata,
+        role="truncator",
+        password="truncate-secret",
+        catalogs=[{"name": "exp", "location": str(lake), "read_only": False}],
+    )
+    try:
+        with pytest.raises(hyleon.PermissionException):
+            truncator.sql("DELETE FROM exp.s.t")
+        truncator.sql("TRUNCATE TABLE exp.s.t")
+        assert truncator.sql("SELECT count(*) AS n FROM exp.s.t").to_pylist() == [{"n": 0}]
+    finally:
+        truncator.close()
