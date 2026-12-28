@@ -87,11 +87,11 @@ records the server's current behavior.
 
 `sql/known_differences.sql` is a record, not a to-do list. Expected output records the server's current
 behavior; the nine numbered items at the top of the file are the single source of truth, and details
-are defined by the file. The probe marked `resolved` now matches PostgreSQL; it is kept only to prevent
-regressions and does not count as a current difference. Today there is one resolved item: numeric
-without a typmod keeps its parse-time scale. The other eight describe behavior PostgreSQL answers
-differently from this server: write statements return an extra result set; `current_setting` and
-`set_config` do not see session settings; `octet_length()` resolves literals through engine overloads;
+are defined by the file. Probes marked `resolved` now match PostgreSQL; they are kept only to prevent
+regressions and do not count as current differences. Today there are two resolved items: numeric
+without a typmod keeps its parse-time scale, and `current_setting` with `set_config` see session
+settings. The other seven describe behavior PostgreSQL answers differently from this server: write
+statements return an extra result set; `octet_length()` resolves literals through engine overloads;
 integer division by zero returns Infinity; SAVEPOINT and ROLLBACK TO SAVEPOINT are syntax errors; DDL
 inside a transaction is rejected; error messages keep the `Catalog Error: ` prefix; and
 `regexp_extract` returns an empty string for group extraction. This directory does not close current
