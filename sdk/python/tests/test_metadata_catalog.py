@@ -28,7 +28,7 @@ def test_attach_statement_resolves_the_registry_by_name():
     assert "LANCE_READ_ONLY true" in statement
 
 
-def test_setup_does_not_query_internal_database_list():
+def test_setup_attaches_registry_catalog_by_name():
     connection = object.__new__(Connection)
     connection._config = SimpleNamespace(
         metadata_backend="postgres",
@@ -42,4 +42,3 @@ def test_setup_does_not_query_internal_database_list():
     connection._run_setup = statements.append
     connection._setup()
     assert any("HYLEON_CATALOG_NAME 'ego'" in statement for statement in statements)
-    assert all("__hyleon_database_list" not in statement for statement in statements)

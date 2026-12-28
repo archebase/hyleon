@@ -42,11 +42,11 @@ the linked SQL file in `integration_test/regress/sql/` and its matching expected
 | role | `kAuthUser` |
 | savepoint | `IsRollbackToSavepoint` |
 | system catalog (`pg_catalog`) | `InstallCatalogCompatibility` |
-| database | `__hyleon_create_database` |
+| database | `MetadataStore`, `CatalogInfo` |
 | schema | `SchemaInfo` |
 | table | `TableInfo`, `LanceTableEntry` |
 | view | `VIEW_ENTRY` |
-| VACUUM | `__lance_cleanup_old_versions` |
+| VACUUM | `LanceMaintenanceOp::VACUUM`, `lance_maintenance.cpp` |
 | pg_class / pg_attribute / pg_database / pg_namespace / pg_index / pg_indexes / pg_stats | `InstallCatalogCompatibility`, `InstallCatalogDisplay` |
 | pg_relation_size / pg_total_relation_size / pg_database_size | size functions in `catalog_compat.cpp` |
 
@@ -57,7 +57,7 @@ the linked SQL file in `integration_test/regress/sql/` and its matching expected
 | catalog | `CatalogInfo`, `LanceCatalog` |
 | database instance (engine) | `DatabaseInstance` |
 | catalog entry | `LanceTableEntry` |
-| table function | `__lance_table_scan` |
+| table function | `LanceTableScanFunction` |
 | bind data | `LanceScanBindData` |
 | projection pushdown / filter pushdown | `ProjectionRequest` |
 | optimizer extension | `RewriteFilter` |
@@ -83,7 +83,7 @@ the linked SQL file in `integration_test/regress/sql/` and its matching expected
 | deletion vector | `get_deletion_vector` |
 | row address | `RowAddress` |
 | stable row id | `uses_stable_row_ids` |
-| scan / take | `__lance_scan`, `lance_create_dataset_take_stream` |
+| scan / take | `LanceScanBindData`, `lance_create_dataset_take_stream` |
 | vector index / scalar index | `is_vector_index_type`, `lance_dataset_create_index` |
 | inverted index (full-text search) | `IndexType::Inverted`, `lance_fts` |
 | nprobes / refine_factor / k | `Scanner::nprobes` |
@@ -107,15 +107,15 @@ the linked SQL file in `integration_test/regress/sql/` and its matching expected
 | function registration | The `hyleon_function` row behind a declared function: the function, its library, the content digest, the dropped flag. One row per function of the instance, because a loaded extension's functions are global | `FunctionInfo`, `hyleon_functions()` |
 | tombstone | The row a `DROP` leaves: the object is dropped, the row and the Lance data are kept, and `RESTORE` reads it back | `kDeleteTable` |
 | DROP | Logical delete: the object becomes dropped, its row stays as a tombstone and its Lance data is kept | `lance_storage.cpp`, `lance_catalog_statements.cpp` |
-| RESTORE | The inverse of `DROP`: `RESTORE DATABASE / SCHEMA / TABLE <name> [AS <new_name>]` makes a dropped object live again, with its id, location and subtree. `AS` takes a bare new name and changes the object's own name only | `__hyleon_restore_database`, `__hyleon_restore_schema`, `__hyleon_restore_table` |
-| PURGE | The physical cleanup, and the only operation with no inverse: it accepts a dropped object only, deletes its row, subtree and Lance data, and refuses while another row still names the same dataset | `__hyleon_purge_database`, `__hyleon_purge_schema`, `__hyleon_purge_table` |
+| RESTORE | The inverse of `DROP`: `RESTORE DATABASE / SCHEMA / TABLE <name> [AS <new_name>]` makes a dropped object live again, with its id, location and subtree. `AS` takes a bare new name and changes the object's own name only | `lance_catalog_statements.cpp` |
+| PURGE | The physical cleanup, and the only operation with no inverse: it accepts a dropped object only, deletes its row, subtree and Lance data, and refuses while another row still names the same dataset | `lance_catalog_statements.cpp` |
 | purge_started_at | The marker a `PURGE` sets before it deletes: the object stays dropped and a repeat `PURGE` continues from there | `purge_started_at` |
 | row version | The compare-and-swap counter of a registry row: a DDL reads it and fails with 40001 when it moved | `TableInfo::version` |
 | owner file | `.hyleon_catalog_owner` in a storage location, naming the database that owns the datasets below it | `LANCE_CATALOG_OWNER_FILE` |
 | default storage location | The deployment-configured location `CREATE DATABASE` would use when `LOCATION` is omitted; a deployment that configures none requires the clause | `CREATE DATABASE` |
-| OPTIMIZE | Compaction: rewrite fragments, materialize deletions and commit a new dataset version | `__lance_compact_files` |
-| OPTIMIZE INDEX | Index maintenance: append, merge or retrain a Lance index | `__lance_optimize_index` |
-| maintenance statement | `OPTIMIZE`, `VACUUM` and `OPTIMIZE INDEX`: physical work a client runs by hand; there is no background maintenance | `__lance_*` |
+| OPTIMIZE | Compaction: rewrite fragments, materialize deletions and commit a new dataset version | `LanceMaintenanceOp::OPTIMIZE`, `lance_maintenance.cpp` |
+| OPTIMIZE INDEX | Index maintenance: append, merge or retrain a Lance index | `lance_index_incremental.cpp` |
+| maintenance statement | `OPTIMIZE`, `VACUUM` and `OPTIMIZE INDEX`: physical work a client runs by hand; there is no background maintenance | `lance_maintenance.cpp` |
 | transaction GC | Timed-out transaction abort, visibility-history pruning and GC task execution; an explicit job calls `hyleon_transaction_gc()`, never the read path | `LanceRunTransactionGc` |
 | timestamp oracle | The single-row commit timestamp allocator; table `hyleon_timestamp_oracle`, value `last_commit_tsn` | `hyleon_timestamp_oracle`, `NextCommitTsn` |
 | transaction DDL operation | A DDL operation held in transaction-local memory and applied atomically by `CommitPreparedTransaction`; there is no pending DDL metadata table | `DdlOperation`, `CommitPreparedTransaction` |
@@ -134,14 +134,14 @@ the linked SQL file in `integration_test/regress/sql/` and its matching expected
 | storage (`local` / `remote`) | Where the metadata lives, not where the data lives | `CatalogStorage` |
 | ownership | `managed`, `read-write`, `read-only`; a declaration, not an ACL | `CatalogOwnership` |
 | snapshot_id | `lance-version:000000000012`, the dataset version as a sortable key; not a snapshot | `SnapshotIdForDatasetVersion` |
-| exec pushdown | Encoding the sub-plan into ExecIR and running it in Rust | `__lance_exec` |
+| exec pushdown | Encoding the sub-plan into ExecIR and running it in Rust | `lance_logical_exec.cpp` |
 | statement family | Which of the server-owned statement shapes a statement is, decided by the grammar extension's productions | `lance_*_grammar` rules |
 | dynamic_library_path | Where a bare function library name is searched, and the boundary a library path may not leave | `[engine] dynamic_library_path` |
 | pushdown gate | The single place deciding whether an expression may leave; answers with a verdict | `LancePushdownVerdict` |
 | ExprIR / FilterIR / ExecIR | The three line formats, `LUE1`, `LFT1`, `LEX1` | `lance_*_ir.cpp` |
 | ai_provider | A secret type; never a vendor | `AI_PROVIDER_SECRET_TYPE` |
 | ai_secret | The setting naming the secret AI calls read; never a vendor | `AI_OPTION_SECRET` |
-| CREATE TABLE ... LOCATION | Registers a dataset already on disk as a table | `__hyleon_register_table` |
+| CREATE TABLE ... LOCATION | Registers a dataset already on disk as a table | `lance_catalog_statements.cpp` |
 | json_schema | Structured-output schema; unrelated to a database schema | `batch_schema` |
 | AI_FILTER / AI_PROJECTION | Operators carrying `ai_pred*` and `ai_eval*` | `PhysicalAIFilter` |
 | regress suite / expected output | One `sql/<name>.sql` and its `expected/<name>.out` | `pg_regress` |
@@ -190,7 +190,7 @@ does not call `std::tolower`, `std::toupper` or `duckdb::StringUtil::CIEquals` f
 | version | a row's compare-and-swap counter; a dataset version; the registry layout | row version / dataset version / registry layout version |
 | registry | metadata tables; an OCI registry; a package registry | always qualified |
 | probe | the join probe side; a readiness probe | join probe side / readiness probe |
-| replace | rebuilding an index; `CREATE OR REPLACE`; the `__lance_scan` to `__lance_exec` rewrite | rebuild / replace / exec substitution |
+| replace | rebuilding an index; `CREATE OR REPLACE`; the scan to exec rewrite | rebuild / replace / exec substitution |
 | suite | one CTest test; one schedule group | CTest test / schedule group |
 | staging | a CI stage, environment or package namespace; the packaging directory | deployment environment / staging directory (never DDL) |
 | release, package, artifact | the build type, the published Release, or publishing; the package namespace or a tarball; a job artifact or a release artifact | always qualified |
