@@ -14,7 +14,8 @@ job, and the mode actually used is printed. The script calls no network command 
 only the Python standard library.
 
 Every package outside the workspace must come from a registry the policy lists. Cargo reports the
-canonical crates.io source even when `.cargo/config.toml` replaces it with a mirror, so a `git =` or
+canonical crates.io source even when `src/physical_ai/lance/.cargo/config.toml` replaces it with a
+mirror, so a `git =` or
 `path =` dependency, whose source is not a registry, is what fails. The `license` field is read as
 an SPDX expression: `AND` requires every operand to be allowed, `OR` (and cargo's legacy `/`
 separator) requires one, `WITH` is allowed only when the whole `license WITH exception` pair is
@@ -215,12 +216,12 @@ def load_metadata(manifest: Path) -> tuple[dict | None, str, float, str, str]:
     started = time.monotonic()
     note = ""
     try:
-        result = gate_cli.run_captured(command + ["--offline"])
+        result = gate_cli.run_captured(command + ["--offline"], root=manifest.parent)
         mode = "offline"
         if result.returncode != 0:
             offline_stderr = result.stderr.strip()
             note = offline_stderr.splitlines()[-1] if offline_stderr else "no stderr"
-            result = gate_cli.run_captured(command)
+            result = gate_cli.run_captured(command, root=manifest.parent)
             mode = "online"
     except OSError as error:
         return None, "cargo", time.monotonic() - started, f"cargo is not runnable: {error}", ""

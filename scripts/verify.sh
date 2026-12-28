@@ -57,6 +57,7 @@ select_from_paths() {
   while IFS= read -r file; do
     [[ -n "$file" ]] || continue
     case "$file" in
+      src/physical_ai/lance/.cargo/*.toml) need_rust=1 ;;
       src/physical_ai/lance/*)          need_rust=1; need_cxx=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
       src/physical_ai/CMakeLists.txt)   need_rust=1; need_cxx=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
       cmake/hyleon_rust.cmake)           need_rust=1; need_cxx=1; need_sanitize=1; need_leaks=1 ;;
@@ -72,7 +73,6 @@ select_from_paths() {
       cmake/*|CMakeLists.txt|vcpkg.json|vcpkg-configuration.json) need_cxx=1; need_sanitize=1; need_leaks=1 ;;
       scripts/lint/clang-tidy|scripts/lint/clang-tidy-*)
         need_ci=1; need_tidy=1 ;;
-      .cargo/*.toml)                    need_rust=1 ;;
       scripts/check_rust_dependency_policy.py|scripts/rust-dependency-policy.toml) need_ci=1; need_rust=1 ;;
       scripts/changed_cxx_files.sh|scripts/cxx_scope.py|scripts/cxx_paths.json) need_ci=1; need_tidy=1 ;;
       scripts/check.sh)                  need_ci=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
@@ -90,6 +90,7 @@ select_from_paths() {
       scripts/lint/clang-format)         need_format=1; need_tidy=1 ;;
     esac
     case "$file" in
+      src/physical_ai/lance/.cargo/*.toml) ;;
       src/*|scripts/plan_baseline.py) need_plan=1 ;;
     esac
   done

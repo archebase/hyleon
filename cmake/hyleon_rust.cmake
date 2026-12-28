@@ -179,7 +179,7 @@ function(hyleon_rust_staticlib target manifest_dir)
     "${manifest_dir}/Cargo.lock"
     "${manifest_dir}/rust-toolchain.toml"
     "${manifest_dir}/rust/*.rs"
-    "${CMAKE_SOURCE_DIR}/.cargo/*.toml")
+    "${manifest_dir}/.cargo/*.toml")
 
   if(CMAKE_CONFIGURATION_TYPES)
     set(rust_profiles debug release)
