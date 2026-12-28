@@ -8,6 +8,8 @@
 
 namespace hyleon::maintenance {
 
+inline constexpr std::string_view kMaintenanceTaskType = "maintenance.sql";
+
 enum class MaintenanceOperation : std::uint8_t {
   kCreateIndex = 1,
   kDropIndex = 2,
@@ -25,18 +27,9 @@ struct MaintenanceClassification {
   bool all_tables = false;
 };
 
-struct MaintenanceTaskPlan {
-  std::string task_type;
-  std::string statement;
-};
-
 struct MaintenancePlanSpec {
-  MaintenanceOperation operation = MaintenanceOperation::kCreateIndex;
-  std::string statement;
-  std::vector<MaintenanceTaskPlan> tasks;
+  std::vector<std::string> statements;
 };
-
-std::string_view OperationName(MaintenanceOperation operation);
 
 std::optional<MaintenanceClassification> ClassifyMaintenanceStatement(std::string_view sql);
 

@@ -27,31 +27,15 @@ struct TaskRecord {
   std::string task_id;
   std::string task_type;
   std::string payload;
-  std::string output_prefix;
   TaskState state = TaskState::Queued;
-  std::string result_uri;
   std::string error_message;
   int attempt = 1;
   std::string worker_pod;
 };
 
-struct PlanTaskRecord {
+struct TaskStatus {
   std::string task_id;
-  std::string task_type;
-  std::string payload;
-  std::string output_prefix;
-};
-
-struct MaintenancePlanRecord {
-  std::string plan_id;
-  std::string operation;
-  std::string statement;
-  std::string state = "PLANNED";
-  std::vector<PlanTaskRecord> tasks;
-};
-
-struct PlanTaskStatus {
-  std::string state;
+  TaskState state = TaskState::Queued;
   std::string result_text;
   std::string error_message;
 };
@@ -71,25 +55,17 @@ public:
   TaskStore& operator=(TaskStore&&) = delete;
 
   void Initialize();
-  void CreateTask(const TaskRecord& task);
-  [[nodiscard]] std::optional<TaskRecord> GetTask(const std::string& task_id);
+  void CreateTasks(const std::vector<TaskRecord>& tasks);
   [[nodiscard]] int64_t CountQueuedTasks();
   [[nodiscard]] std::vector<TaskRecord> ListRunningTasks();
   [[nodiscard]] std::vector<TaskRecord> ClaimQueuedTasks(int limit, const std::string& worker_pod);
   [[nodiscard]] bool CommitTaskResult(const std::string& task_id, int attempt,
                                       const std::string& worker_pod, TaskState state,
-                                      const std::string& result_uri,
                                       const std::string& result_text,
                                       const std::string& error_message);
-  [[nodiscard]] std::optional<TaskRecord> CancelTask(const std::string& task_id,
-                                                     const std::string& reason);
   [[nodiscard]] bool RequeueTask(const std::string& task_id, int attempt,
                                  const std::string& worker_pod);
-  void CreatePlan(const MaintenancePlanRecord& plan);
-  [[nodiscard]] std::optional<MaintenancePlanRecord> GetPlan(const std::string& plan_id);
-  [[nodiscard]] bool StartPlanExecution(const std::string& plan_id, std::string& error);
-  [[nodiscard]] std::vector<PlanTaskStatus> ListPlanTaskStatuses(const std::string& plan_id);
-  void SetPlanState(const std::string& plan_id, const std::string& state);
+  [[nodiscard]] std::vector<TaskStatus> ListTaskStatuses(const std::vector<std::string>& task_ids);
 
 private:
   void Connect();

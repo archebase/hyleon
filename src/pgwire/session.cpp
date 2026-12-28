@@ -1324,8 +1324,8 @@ std::string Session::CurrentCatalog() const {
 }
 
 Session::MaintenanceAttempt Session::TryMaintenanceStatement(std::string_view sql,
-                                                              const StatementText& text,
-                                                              MessageSink& sink) {
+                                                             const StatementText& text,
+                                                             MessageSink& sink) {
   if (!options_.maintenance_handler) {
     return MaintenanceAttempt::kNotHandled;
   }
@@ -1335,8 +1335,8 @@ Session::MaintenanceAttempt Session::TryMaintenanceStatement(std::string_view sq
   }
   if (state_ != TransactionState::Idle) {
     NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, false);
-    ReportError(sqlstate::FEATURE_NOT_SUPPORTED,
-                "maintenance statements must run under autocommit", sink);
+    ReportError(sqlstate::FEATURE_NOT_SUPPORTED, "maintenance statements must run under autocommit",
+                sink);
     return MaintenanceAttempt::kFailed;
   }
   if (ReadOnlyTransaction()) {
@@ -1377,8 +1377,7 @@ Session::MaintenanceAttempt Session::TryMaintenanceStatement(std::string_view sq
       }
     }
   }
-  AppendCommandComplete(out_,
-                        outcome.command_tag.empty() ? info.command_tag : outcome.command_tag);
+  AppendCommandComplete(out_, outcome.command_tag.empty() ? info.command_tag : outcome.command_tag);
   NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, true);
   return MaintenanceAttempt::kHandled;
 }

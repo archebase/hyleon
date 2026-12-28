@@ -1,0 +1,1 @@
+ALTER TABLE hyleon_task ADD COLUMN IF NOT EXISTS result_text TEXT;

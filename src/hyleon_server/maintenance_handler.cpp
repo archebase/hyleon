@@ -128,7 +128,7 @@ pgwire::MaintenanceStatementInfo ServerMaintenanceHandler::Inspect(std::string_v
 }
 
 pgwire::MaintenanceOutcome ServerMaintenanceHandler::Execute(std::string_view sql,
-                                                              std::string_view catalog) {
+                                                             std::string_view catalog) {
   pgwire::MaintenanceOutcome outcome;
   const auto classification = maintenance::ClassifyMaintenanceStatement(sql);
   if (!classification.has_value() || !controller_.Enabled()) {
@@ -140,13 +140,12 @@ pgwire::MaintenanceOutcome ServerMaintenanceHandler::Execute(std::string_view sq
   const OperationSpec spec = SpecFor(classification->operation);
   outcome.command_tag = spec.command_tag;
   try {
-    const maintenance::MaintenancePlanResult plan = controller_.Plan(sql, catalog);
-    const maintenance::MaintenanceExecuteResult execution =
-        controller_.Execute(plan.plan_id);
-    if (execution.state != "SUCCEEDED") {
+    const maintenance::MaintenancePlan plan = controller_.Plan(sql, catalog);
+    const maintenance::MaintenanceExecuteResult execution = controller_.Execute(plan);
+    if (!execution.ok) {
       outcome.ok = false;
       outcome.sqlstate = pgwire::sqlstate::IO_ERROR;
-      outcome.message = execution.error_message.empty() ? "maintenance plan failed"
+      outcome.message = execution.error_message.empty() ? "maintenance execution failed"
                                                         : execution.error_message;
       return outcome;
     }

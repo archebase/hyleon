@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <string>
 
-#include "statement_text.hpp"
 #include "pgwire/whitespace.hpp"
+#include "statement_text.hpp"
 
 namespace hyleon::maintenance {
 
@@ -18,32 +18,6 @@ std::string NormalizeStatement(std::string_view sql) {
   return std::string(trimmed);
 }
 
-std::string TaskType(MaintenanceOperation operation) {
-  return "maintenance." + std::string(OperationName(operation));
-}
-
-}
-
-std::string_view OperationName(MaintenanceOperation operation) {
-  switch (operation) {
-    case MaintenanceOperation::kCreateIndex:
-      return "create_index";
-    case MaintenanceOperation::kDropIndex:
-      return "drop_index";
-    case MaintenanceOperation::kAlterTable:
-      return "alter_table";
-    case MaintenanceOperation::kOptimize:
-      return "optimize";
-    case MaintenanceOperation::kVacuum:
-      return "vacuum";
-    case MaintenanceOperation::kAnalyzeTable:
-      return "analyze_table";
-    case MaintenanceOperation::kPurge:
-      return "purge";
-    case MaintenanceOperation::kRestore:
-      return "restore";
-  }
-  return "unknown";
 }
 
 std::optional<MaintenanceClassification> ClassifyMaintenanceStatement(std::string_view sql) {
@@ -94,23 +68,19 @@ std::optional<MaintenanceClassification> ClassifyMaintenanceStatement(std::strin
 MaintenancePlanSpec BuildMaintenancePlan(const MaintenanceClassification& classification,
                                          const std::vector<std::string>& tables) {
   MaintenancePlanSpec plan;
-  plan.operation = classification.operation;
-  plan.statement = classification.statement;
-  const std::string task_type = TaskType(classification.operation);
-  if (classification.all_tables &&
-      (classification.operation == MaintenanceOperation::kOptimize ||
-       classification.operation == MaintenanceOperation::kVacuum)) {
+  if (classification.all_tables && (classification.operation == MaintenanceOperation::kOptimize ||
+                                    classification.operation == MaintenanceOperation::kVacuum)) {
     std::vector<std::string> sorted = tables;
     std::sort(sorted.begin(), sorted.end());
     sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
     const std::string keyword =
         classification.operation == MaintenanceOperation::kOptimize ? "OPTIMIZE" : "VACUUM";
     for (const std::string& table : sorted) {
-      plan.tasks.push_back({task_type, keyword + " TABLE " + table});
+      plan.statements.push_back(keyword + " TABLE " + table);
     }
     return plan;
   }
-  plan.tasks.push_back({task_type, classification.statement});
+  plan.statements.push_back(classification.statement);
   return plan;
 }
 

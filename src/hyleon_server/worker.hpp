@@ -4,9 +4,9 @@
 #include <memory>
 #include <string>
 
-#include "coordinator/task_store.hpp"
-#include "worker/config.hpp"
-#include "worker/task_handler.hpp"
+#include "hyleon_server/serverless_config.hpp"
+#include "hyleon_server/task_handler.hpp"
+#include "hyleon_server/task_store.hpp"
 
 namespace hyleon::worker {
 

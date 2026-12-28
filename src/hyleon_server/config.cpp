@@ -241,8 +241,8 @@ const toml::table* SubSection(const toml::table& root, std::string_view parent,
   }
   const auto* table = node->as_table();
   if (table == nullptr) {
-    throw std::runtime_error(duckdb::StringUtil::Format("%s: %s.%s has to be a table", path,
-                                                        Name(parent), Name(name)));
+    throw std::runtime_error(
+        duckdb::StringUtil::Format("%s: %s.%s has to be a table", path, Name(parent), Name(name)));
   }
   return table;
 }
@@ -372,8 +372,6 @@ void ReadServerless(const toml::table& root, ServerConfig& config, const std::st
     RejectUnknownKeys(*coordinator, section, config_key::kCoordinatorKeys, path);
     Assign(*coordinator, section, config_key::kCoordinatorWorkerPodTemplateFile,
            config.serverless.coordinator.worker_pod_template_file, path);
-    Assign(*coordinator, section, config_key::kCoordinatorOutputPrefixRoot,
-           config.serverless.coordinator.output_prefix_root, path);
     AssignPositive(*coordinator, section, config_key::kCoordinatorMaxWorkerPods,
                    config.serverless.coordinator.max_worker_pods, path);
     AssignPositive(*coordinator, section, config_key::kCoordinatorBatchSize,
@@ -582,19 +580,12 @@ void Validate(const ServerConfig& config, const std::string& path) {
         KeyLabel(config_key::kEngine, config_key::kEngineAsyncThreads),
         KeyLabel(config_key::kEngine, config_key::kEngineThreads)));
   }
-  if (config.serverless.enabled &&
-      config.metadata.backend != metadata::MetadataBackend::Postgres) {
+  if (config.serverless.enabled && config.metadata.backend != metadata::MetadataBackend::Postgres) {
     throw std::runtime_error(duckdb::StringUtil::Format(
         "%s: [%s] %s requires [%s] %s = \"%s\"", path, Name(config_key::kServerless),
         Name(config_key::kServerlessEnabled), Name(config_key::kMetadata),
         Name(config_key::kMetadataBackend),
         std::string(metadata::NameOf(metadata::MetadataBackend::Postgres))));
-  }
-  if (config.serverless.enabled &&
-      !std::filesystem::path(config.serverless.coordinator.output_prefix_root).is_absolute()) {
-    throw std::runtime_error(duckdb::StringUtil::Format(
-        "%s: %s.%s.%s must be an absolute path", path, Name(config_key::kServerless),
-        Name(config_key::kServerlessCoordinator), Name(config_key::kCoordinatorOutputPrefixRoot)));
   }
   RejectDuplicateLocations(config, path);
 }
@@ -723,28 +714,24 @@ toml::table RenderDocument(const ServerConfig& config) {
                        {std::string(config_key::kKubernetesNamespace),
                         config.serverless.coordinator.worker_namespace}}},
           {std::string(config_key::kServerlessCoordinator),
-           toml::table{
-               {std::string(config_key::kCoordinatorWorkerPodTemplateFile),
-                config.serverless.coordinator.worker_pod_template_file},
-               {std::string(config_key::kCoordinatorOutputPrefixRoot),
-                config.serverless.coordinator.output_prefix_root},
-               {std::string(config_key::kCoordinatorMaxWorkerPods),
-                config.serverless.coordinator.max_worker_pods},
-               {std::string(config_key::kCoordinatorBatchSize),
-                config.serverless.coordinator.batch_size},
-               {std::string(config_key::kCoordinatorReconcileIntervalMs),
-                config.serverless.coordinator.reconcile_interval_ms},
-               {std::string(config_key::kCoordinatorPlanTimeoutMs),
-                config.serverless.coordinator.plan_timeout_ms}}},
+           toml::table{{std::string(config_key::kCoordinatorWorkerPodTemplateFile),
+                        config.serverless.coordinator.worker_pod_template_file},
+                       {std::string(config_key::kCoordinatorMaxWorkerPods),
+                        config.serverless.coordinator.max_worker_pods},
+                       {std::string(config_key::kCoordinatorBatchSize),
+                        config.serverless.coordinator.batch_size},
+                       {std::string(config_key::kCoordinatorReconcileIntervalMs),
+                        config.serverless.coordinator.reconcile_interval_ms},
+                       {std::string(config_key::kCoordinatorPlanTimeoutMs),
+                        config.serverless.coordinator.plan_timeout_ms}}},
           {std::string(config_key::kServerlessWorker),
-           toml::table{{std::string(config_key::kWorkerPodName),
-                        config.serverless.worker.pod_name},
-                       {std::string(config_key::kWorkerBatchSize),
-                        config.serverless.worker.batch_size},
-                       {std::string(config_key::kWorkerTaskTimeoutMs),
-                        config.serverless.worker.task_timeout_ms},
-                       {std::string(config_key::kWorkerIdleTimeoutMs),
-                        config.serverless.worker.idle_timeout_ms}}},
+           toml::table{
+               {std::string(config_key::kWorkerPodName), config.serverless.worker.pod_name},
+               {std::string(config_key::kWorkerBatchSize), config.serverless.worker.batch_size},
+               {std::string(config_key::kWorkerTaskTimeoutMs),
+                config.serverless.worker.task_timeout_ms},
+               {std::string(config_key::kWorkerIdleTimeoutMs),
+                config.serverless.worker.idle_timeout_ms}}},
       });
   toml::array catalogs;
   for (const auto& catalog : config.catalogs) {

@@ -22,7 +22,7 @@ enum class ArgumentAction : std::uint8_t { kRun, kExitOk, kExitUsage };
 
 std::string_view RoleName(ServerRole role);
 
-ArgumentAction ParseArguments(int argc, char** argv, Arguments& arguments,
-                              std::string_view version, std::ostream& out, std::ostream& err);
+ArgumentAction ParseArguments(int argc, char** argv, Arguments& arguments, std::string_view version,
+                              std::ostream& out, std::ostream& err);
 
 }

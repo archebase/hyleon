@@ -4,13 +4,12 @@
 #include <memory>
 #include <string>
 
-#include "coordinator/task_store.hpp"
+#include "hyleon_server/task_store.hpp"
 
 namespace hyleon::worker {
 
 struct TaskResult {
   hyleon::coordinator::TaskState state = hyleon::coordinator::TaskState::Failed;
-  std::string result_uri;
   std::string result_text;
   std::string error_message;
 };

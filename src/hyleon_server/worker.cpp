@@ -1,4 +1,4 @@
-#include "worker/worker.hpp"
+#include "hyleon_server/worker.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -49,7 +49,7 @@ TaskResult ExecuteWithTimeout(const WorkerConfig& config, TaskHandler& handler,
   watchdog.join();
   if (timed_out.load()) {
     result.state = hyleon::coordinator::TaskState::Failed;
-    result.result_uri.clear();
+    result.result_text.clear();
     result.error_message = "task timeout";
   }
   return result;
@@ -93,14 +93,13 @@ void Worker::Run() {
       while (true) {
         try {
           if (!store.CommitTaskResult(task.task_id, task.attempt, pod_name_, result.state,
-                                      result.result_uri, result.result_text,
-                                      result.error_message)) {
+                                      result.result_text, result.error_message)) {
             std::cerr << "hyleon-server: worker stale or cancelled task " << task.task_id << '\n';
           }
           break;
         } catch (const std::exception& error) {
-          std::cerr << "hyleon-server: worker finish error for " << task.task_id << ": " << error.what()
-                    << '\n';
+          std::cerr << "hyleon-server: worker finish error for " << task.task_id << ": "
+                    << error.what() << '\n';
           std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
       }

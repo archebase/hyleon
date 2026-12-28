@@ -54,8 +54,8 @@ std::string BuildAttachSql(const metadata::CatalogInfo& catalog) {
 
 std::string BuildAdoptCatalogSql(const CatalogConfig& catalog) {
   return "CREATE DATABASE IF NOT EXISTS " + duckdb::SQLQuotedIdentifier::ToString(catalog.name) +
-         " LOCATION " + duckdb::SQLString::ToString(catalog.location) + " WITH (READ_ONLY = " +
-         std::string(hyleon::pgwire::BoolText(catalog.ReadOnly())) +
+         " LOCATION " + duckdb::SQLString::ToString(catalog.location) +
+         " WITH (READ_ONLY = " + std::string(hyleon::pgwire::BoolText(catalog.ReadOnly())) +
          (catalog.endpoint.empty()
               ? std::string()
               : ", ENDPOINT = " + duckdb::SQLString::ToString(catalog.endpoint)) +
@@ -175,8 +175,8 @@ void ConfigureConnection(duckdb::Connection& bootstrap, const ServerConfig& conf
     throw std::runtime_error("could not configure the metadata store: " + error);
   }
   if (!hyleon::pgwire::InstallCatalogCompatibility(bootstrap, config.wire.user, error)) {
-    throw std::runtime_error(
-        "could not install the PostgreSQL catalog compatibility entries: " + error);
+    throw std::runtime_error("could not install the PostgreSQL catalog compatibility entries: " +
+                             error);
   }
 }
 
@@ -318,8 +318,8 @@ EngineRuntime StartEngine(ServerConfig& config, bool adopt_configured_catalogs) 
 }
 
 std::unique_ptr<duckdb::Connection> OpenSessionConnection(const EngineRuntime& runtime,
-                                                           const ServerConfig& config,
-                                                           std::string_view catalog) {
+                                                          const ServerConfig& config,
+                                                          std::string_view catalog) {
   auto connection = std::make_unique<duckdb::Connection>(*runtime.database);
   std::string error;
   if (!config.wire.grammar_extensions.empty()) {
@@ -337,7 +337,7 @@ std::unique_ptr<duckdb::Connection> OpenSessionConnection(const EngineRuntime& r
 }
 
 std::vector<std::string> ListRegisteredTables(metadata::MetadataStore& store,
-                                               const std::string& catalog_name) {
+                                              const std::string& catalog_name) {
   std::vector<std::string> tables;
   if (catalog_name.empty()) {
     return tables;

@@ -65,8 +65,6 @@ if(UNIX AND NOT APPLE AND TARGET duckdb)
 endif()
 
 add_subdirectory(src/pgwire)
-add_subdirectory(src/coordinator)
-add_subdirectory(src/worker)
 add_subdirectory(src/hyleon_server)
 
 option(HYLEON_BUILD_PYTHON_SDK "Build the hyleon embedding library for the Python SDK" OFF)

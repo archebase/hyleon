@@ -46,8 +46,8 @@ std::string_view RoleName(ServerRole role) {
   }
 }
 
-ArgumentAction ParseArguments(int argc, char** argv, Arguments& arguments,
-                              std::string_view version, std::ostream& out, std::ostream& err) {
+ArgumentAction ParseArguments(int argc, char** argv, Arguments& arguments, std::string_view version,
+                              std::ostream& out, std::ostream& err) {
   const auto args = std::span(argv, static_cast<size_t>(argc));
   const auto fail_usage = [&](const std::string& message) {
     err << "hyleon-server: " << message << "\n";

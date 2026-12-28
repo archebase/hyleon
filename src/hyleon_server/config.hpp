@@ -5,10 +5,9 @@
 #include <string_view>
 #include <vector>
 
-#include "coordinator/config.hpp"
+#include "hyleon_server/serverless_config.hpp"
 #include "metadata/metadata_store.hpp"
 #include "pgwire/server.hpp"
-#include "worker/config.hpp"
 
 namespace hyleon {
 
@@ -137,14 +136,13 @@ constexpr std::array<std::string_view, 3> kKubernetesKeys = {
     {kKubernetesKubeconfig, kKubernetesApiServer, kKubernetesNamespace}};
 
 inline constexpr std::string_view kCoordinatorWorkerPodTemplateFile = "worker_pod_template_file";
-inline constexpr std::string_view kCoordinatorOutputPrefixRoot = "output_prefix_root";
 inline constexpr std::string_view kCoordinatorMaxWorkerPods = "max_worker_pods";
 inline constexpr std::string_view kCoordinatorBatchSize = "batch_size";
 inline constexpr std::string_view kCoordinatorReconcileIntervalMs = "reconcile_interval_ms";
 inline constexpr std::string_view kCoordinatorPlanTimeoutMs = "plan_timeout_ms";
-constexpr std::array<std::string_view, 6> kCoordinatorKeys = {
-    {kCoordinatorWorkerPodTemplateFile, kCoordinatorOutputPrefixRoot, kCoordinatorMaxWorkerPods,
-     kCoordinatorBatchSize, kCoordinatorReconcileIntervalMs, kCoordinatorPlanTimeoutMs}};
+constexpr std::array<std::string_view, 5> kCoordinatorKeys = {
+    {kCoordinatorWorkerPodTemplateFile, kCoordinatorMaxWorkerPods, kCoordinatorBatchSize,
+     kCoordinatorReconcileIntervalMs, kCoordinatorPlanTimeoutMs}};
 
 inline constexpr std::string_view kWorkerPodName = "pod_name";
 inline constexpr std::string_view kWorkerBatchSize = "batch_size";

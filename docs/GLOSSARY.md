@@ -162,11 +162,11 @@ are not part of this vocabulary.
 | worker_pod | The Worker Pod that currently owns a RUNNING Task; cleared on terminal state and used to requeue on Pod failure | `worker_pod` in `hyleon_task` |
 | WorkerPodTemplate | The PodTemplateSpec file rendered into a Worker Pod; not a Kubernetes PodTemplate object | `WorkerPodTemplate` |
 | PodClient | The Coordinator's Kubernetes Pods API client for listing, creating and deleting Worker Pods | `PodClient`, `KubernetesPodClient` |
-| TaskStore | The shared PostgreSQL store for `hyleon_task`, `hyleon_plan`, and `hyleon_plan_task` used by Coordinator and Worker | `TaskStore` |
+| TaskStore | The shared PostgreSQL store for `hyleon_task` used by Coordinator and Worker; its schema is applied from versioned SQL files under `src/hyleon_server/sql/task_store/migrations` and tracked in `hyleon_task_schema_version` | `TaskStore` |
 | TaskHandler | The Worker extension point that executes one `task_type` from a `TaskRecord` | `TaskHandler` |
 | serverless switch | The `[serverless] enabled` configuration switch, false by default; when false the Coordinator executes all DDL, DML, and DQL locally, and when true direct maintenance SQL issued through psql is planned and executed on Worker Pods | `ServerlessConfig`, `serverless.enabled` |
-| Maintenance plan | The persisted distributed execution plan for one maintenance statement, stored in `hyleon_plan` with its planned tasks in `hyleon_plan_task`; planning never executes the statement | `MaintenancePlanRecord`, `hyleon_plan`, `MaintenanceController::Plan` |
-| Maintenance execute | Enqueues a maintenance plan's tasks, asks the Coordinator to launch Worker Pods through the Kubernetes API, and waits for the plan's tasks to finish | `MaintenanceController::Execute`, `ServerMaintenanceHandler` |
+| Maintenance plan | The in-memory execution plan for one maintenance statement; planning validates and splits work into task statements and never executes them | `MaintenancePlan`, `MaintenanceController::Plan` |
+| Maintenance execute | Enqueues a maintenance plan's tasks in `hyleon_task`, asks the Coordinator to launch Worker Pods through the Kubernetes API, and waits for the tasks to finish | `MaintenanceController::Execute`, `ServerMaintenanceHandler` |
 
 ### ASCII case folding
 

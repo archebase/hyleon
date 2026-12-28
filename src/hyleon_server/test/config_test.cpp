@@ -113,7 +113,6 @@ void RequireDefaultServerless(const hyleon::ServerConfig& config) {
   REQUIRE((config.serverless.coordinator.api_server == "https://kubernetes.default.svc"));
   REQUIRE((config.serverless.coordinator.worker_namespace == "hyleon-workers"));
   REQUIRE(config.serverless.coordinator.worker_pod_template_file.empty());
-  REQUIRE((config.serverless.coordinator.output_prefix_root == "/tmp/hyleon-tasks"));
   REQUIRE((config.serverless.coordinator.max_worker_pods == 8));
   REQUIRE((config.serverless.coordinator.batch_size == 16));
   REQUIRE((config.serverless.coordinator.reconcile_interval_ms == 1000));
@@ -264,7 +263,6 @@ TEST_CASE("every key a deployment can set", "[server_config]") {
       "api_server = \"https://kube.example\"\nnamespace = \"hyleon-workers\"\n"
       "[serverless.coordinator]\n"
       "worker_pod_template_file = \"/etc/hyleon/worker-pod.json\"\n"
-      "output_prefix_root = \"/tmp/hyleon-task-output\"\n"
       "max_worker_pods = 4\nbatch_size = 8\nreconcile_interval_ms = 500\n"
       "plan_timeout_ms = 120000\n"
       "[serverless.worker]\npod_name = \"hyleon-worker-0\"\n"
@@ -277,9 +275,8 @@ TEST_CASE("every key a deployment can set", "[server_config]") {
   REQUIRE((config.serverless.coordinator.kubeconfig == "/tmp/kubeconfig"));
   REQUIRE((config.serverless.coordinator.api_server == "https://kube.example"));
   REQUIRE((config.serverless.coordinator.worker_namespace == "hyleon-workers"));
-  REQUIRE((config.serverless.coordinator.worker_pod_template_file ==
-           "/etc/hyleon/worker-pod.json"));
-  REQUIRE((config.serverless.coordinator.output_prefix_root == "/tmp/hyleon-task-output"));
+  REQUIRE(
+      (config.serverless.coordinator.worker_pod_template_file == "/etc/hyleon/worker-pod.json"));
   REQUIRE((config.serverless.coordinator.max_worker_pods == 4));
   REQUIRE((config.serverless.coordinator.batch_size == 8));
   REQUIRE((config.serverless.coordinator.reconcile_interval_ms == 500));
@@ -483,15 +480,11 @@ TEST_CASE("the serverless settings a deployment refuses", "[server_config]") {
   RequireRefusals({
       {metadata + "[serverless]\nenabled = true\n", {"serverless", "postgres"}},
       {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
-       "[serverless]\nenabled = true\n[serverless.coordinator]\noutput_prefix_root = \"rel\"\n",
-       {"output_prefix_root", "absolute"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless]\nenabled = \"yes\"\n",
        {"serverless.enabled", "a boolean"}},
       {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless]\nbogus = 1\n",
-       {"unknown key serverless.bogus",
-        "enabled, kubernetes, coordinator, worker"}},
+       {"unknown key serverless.bogus", "enabled, kubernetes, coordinator, worker"}},
       {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.kubernetes]\nbogus = 1\n",
        {"unknown key serverless.kubernetes.bogus", "kubeconfig, api_server, namespace"}},
@@ -513,8 +506,8 @@ TEST_CASE("the serverless settings a deployment refuses", "[server_config]") {
       {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.coordinator]\nbogus = 1\n",
        {"unknown key serverless.coordinator.bogus",
-        "worker_pod_template_file, output_prefix_root, max_worker_pods, batch_size, "
-        "reconcile_interval_ms, plan_timeout_ms"}},
+        "worker_pod_template_file, max_worker_pods, batch_size, reconcile_interval_ms, "
+        "plan_timeout_ms"}},
       {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.worker]\nbatch_size = 0\n",
        {"serverless.worker.batch_size", "positive"}},

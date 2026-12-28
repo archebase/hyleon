@@ -294,8 +294,7 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
         AppendCommandComplete(out_, statement->maintenance_command_tag);
         return;
       }
-      if (!DrainVariableRows(*portal, message.max_rows, sink,
-                             statement->maintenance_command_tag)) {
+      if (!DrainVariableRows(*portal, message.max_rows, sink, statement->maintenance_command_tag)) {
         portal->failed = true;
         extended_failed_ = true;
       }
@@ -505,7 +504,7 @@ bool Session::FillPortalRows(Portal& portal, Statement& statement,
 }
 
 bool Session::DrainVariableRows(Portal& portal, int32_t max_rows, MessageSink& sink,
-                                 std::string_view command_tag) {
+                                std::string_view command_tag) {
   const size_t total = portal.variable_rows.size();
   size_t fetched = 0;
   while (portal.variable_rows_sent < total) {

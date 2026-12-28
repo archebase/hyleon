@@ -1,10 +1,8 @@
-#include "worker/task_handler.hpp"
+#include "hyleon_server/task_handler.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -12,15 +10,6 @@
 namespace hyleon::worker {
 
 namespace {
-
-std::filesystem::path OutputDirectory(const std::string& prefix) {
-  if (prefix.empty()) {
-    throw std::runtime_error("task has empty output_prefix");
-  }
-  const std::filesystem::path directory(prefix);
-  std::filesystem::create_directories(directory);
-  return directory;
-}
 
 std::string ReadSleepMilliseconds(const std::string& payload) {
   if (payload.empty()) {
@@ -40,17 +29,9 @@ public:
                      const std::function<bool()>& cancelled) override {
     try {
       if (task.task_type == "echo") {
-        const std::filesystem::path directory = OutputDirectory(task.output_prefix);
-        const std::filesystem::path result = directory / "result.bin";
-        std::ofstream output(result, std::ios::binary);
-        if (!output) {
-          throw std::runtime_error("cannot write " + result.string());
-        }
-        output.write(task.payload.data(), static_cast<std::streamsize>(task.payload.size()));
-        output.close();
         TaskResult response;
         response.state = hyleon::coordinator::TaskState::Succeeded;
-        response.result_uri = result.string();
+        response.result_text = task.payload;
         return response;
       }
       if (task.task_type == "sleep") {
@@ -68,10 +49,9 @@ public:
               deadline - std::chrono::steady_clock::now());
           std::this_thread::sleep_for(std::min(remaining, std::chrono::milliseconds(50)));
         }
-        const std::filesystem::path directory = OutputDirectory(task.output_prefix);
         TaskResult response;
         response.state = hyleon::coordinator::TaskState::Succeeded;
-        response.result_uri = directory.string();
+        response.result_text = "ok";
         return response;
       }
       TaskResult response;

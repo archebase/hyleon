@@ -46,8 +46,8 @@ TEST_CASE("the role option selects the worker role", "[server_arguments]") {
   hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
   std::string out;
   std::string err;
-  REQUIRE(Parse({"hyleon-server", "--role", "worker", "--config", "/etc/hyleon.toml"},
-                arguments, action, out, err));
+  REQUIRE(Parse({"hyleon-server", "--role", "worker", "--config", "/etc/hyleon.toml"}, arguments,
+                action, out, err));
   REQUIRE((arguments.role == hyleon::ServerRole::Worker));
   REQUIRE((arguments.config_path == "/etc/hyleon.toml"));
   REQUIRE((hyleon::RoleName(arguments.role) == "worker"));
@@ -73,8 +73,7 @@ TEST_CASE("the role option rejects unknown and missing roles", "[server_argument
   REQUIRE((err.find("missing value for --role") != std::string::npos));
 }
 
-TEST_CASE("the configuration environment and informational options work",
-          "[server_arguments]") {
+TEST_CASE("the configuration environment and informational options work", "[server_arguments]") {
   ::setenv("HYLEON_SERVER_CONFIG", "/tmp/from-env.toml", 1);
   hyleon::Arguments arguments;
   hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;

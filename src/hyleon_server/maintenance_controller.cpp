@@ -3,11 +3,11 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <filesystem>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -20,7 +20,7 @@ namespace hyleon::maintenance {
 
 namespace {
 
-std::string NewPlanId() {
+std::string NewExecutionId() {
   std::random_device device;
   std::mt19937_64 generator(device());
   static constexpr std::array<char, 16> kHex = {'0', '1', '2', '3', '4', '5', '6', '7',
@@ -37,81 +37,22 @@ std::string NewPlanId() {
   return id;
 }
 
-std::string JsonQuote(std::string_view value) {
-  std::string out = "\"";
-  for (const char character : value) {
-    switch (character) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        out.push_back(character);
-        break;
-    }
-  }
-  out.push_back('"');
-  return out;
-}
-
-std::string OutputPrefixRoot(const std::string& configured) {
-  if (configured.empty()) {
-    throw std::runtime_error("serverless coordinator output_prefix_root is empty");
-  }
-  std::filesystem::path root(configured);
-  if (!root.is_absolute()) {
-    throw std::runtime_error("serverless coordinator output_prefix_root must be an absolute path");
-  }
-  std::string text = root.lexically_normal().string();
-  while (text.size() > 1 && text.back() == '/') {
-    text.pop_back();
-  }
-  return text;
-}
-
-std::string TasksJson(const std::vector<coordinator::PlanTaskRecord>& tasks) {
-  std::string json = "{\"tasks\":[";
-  for (std::size_t index = 0; index < tasks.size(); index++) {
-    if (index > 0) {
-      json += ",";
-    }
-    json += "{\"task_id\":" + JsonQuote(tasks[index].task_id) +
-            ",\"task_type\":" + JsonQuote(tasks[index].task_type) +
-            ",\"statement\":" + JsonQuote(tasks[index].payload) + "}";
-  }
-  json += "]}";
-  return json;
-}
-
 }
 
 MaintenanceController::MaintenanceController(const ServerConfig& config,
                                              const server::EngineRuntime& runtime,
                                              coordinator::TaskStore* store,
                                              coordinator::Coordinator* coordinator,
-                                             std::string output_prefix_root,
                                              int64_t plan_timeout_ms)
     : config_(config),
       runtime_(runtime),
       store_(store),
       coordinator_(coordinator),
-      output_prefix_root_(std::move(output_prefix_root)),
       plan_timeout_ms_(plan_timeout_ms),
       enabled_(config.serverless.enabled) {}
 
-MaintenancePlanResult MaintenanceController::Plan(std::string_view sql,
-                                                   std::string_view default_catalog) {
+MaintenancePlan MaintenanceController::Plan(std::string_view sql,
+                                            std::string_view default_catalog) {
   if (!enabled_) {
     throw std::runtime_error(
         "serverless is disabled: set [serverless] enabled = true to plan maintenance operations");
@@ -144,35 +85,11 @@ MaintenancePlanResult MaintenanceController::Plan(std::string_view sql,
     }
     tables = server::ListRegisteredTables(*runtime_.store, catalog);
   }
-  MaintenancePlanSpec spec = BuildMaintenancePlan(*classification, tables);
-
-  coordinator::MaintenancePlanRecord record;
-  record.plan_id = NewPlanId();
-  record.operation = std::string(OperationName(spec.operation));
-  record.statement = spec.statement;
-  record.state = "PLANNED";
-  const std::string root = OutputPrefixRoot(output_prefix_root_);
-  for (std::size_t index = 0; index < spec.tasks.size(); index++) {
-    coordinator::PlanTaskRecord task;
-    task.task_id = record.plan_id + "-" + std::to_string(index);
-    task.task_type = spec.tasks[index].task_type;
-    task.payload = spec.tasks[index].statement;
-    task.output_prefix = root + "/" + record.plan_id + "/" + task.task_id + "/";
-    record.tasks.push_back(std::move(task));
-  }
-  store_->CreatePlan(record);
-
-  MaintenancePlanResult result;
-  result.plan_id = record.plan_id;
-  result.operation = record.operation;
-  result.statement = record.statement;
-  result.task_count = static_cast<int64_t>(record.tasks.size());
-  result.tasks_json = TasksJson(record.tasks);
-  result.state = record.state;
-  return result;
+  const MaintenancePlanSpec spec = BuildMaintenancePlan(*classification, tables);
+  return MaintenancePlan{spec.statements};
 }
 
-MaintenanceExecuteResult MaintenanceController::Execute(std::string_view plan_id_view) {
+MaintenanceExecuteResult MaintenanceController::Execute(const MaintenancePlan& plan) {
   if (!enabled_) {
     throw std::runtime_error(
         "serverless is disabled: set [serverless] enabled = true to execute maintenance plans");
@@ -180,53 +97,77 @@ MaintenanceExecuteResult MaintenanceController::Execute(std::string_view plan_id
   if (store_ == nullptr || coordinator_ == nullptr) {
     throw std::runtime_error("serverless maintenance controller is not configured");
   }
-  const std::string plan_id(plan_id_view);
-  if (plan_id.empty()) {
-    throw std::runtime_error("maintenance execution requires a plan id");
+  MaintenanceExecuteResult result;
+  if (plan.statements.empty()) {
+    return result;
   }
-  std::string error;
-  if (!store_->StartPlanExecution(plan_id, error)) {
-    throw std::runtime_error(error);
+
+  const std::string execution_id = NewExecutionId();
+  std::vector<coordinator::TaskRecord> tasks;
+  std::vector<std::string> task_ids;
+  tasks.reserve(plan.statements.size());
+  task_ids.reserve(plan.statements.size());
+  for (std::size_t index = 0; index < plan.statements.size(); index++) {
+    coordinator::TaskRecord task;
+    task.task_id = execution_id + "-" + std::to_string(index);
+    task.task_type = std::string(kMaintenanceTaskType);
+    task.payload = plan.statements[index];
+    task.state = coordinator::TaskState::Queued;
+    task.attempt = 1;
+    task_ids.push_back(task.task_id);
+    tasks.push_back(std::move(task));
   }
+  store_->CreateTasks(tasks);
   coordinator_->ReconcileNow();
 
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(plan_timeout_ms_);
-  MaintenanceExecuteResult result;
-  result.plan_id = plan_id;
   while (true) {
-    const std::vector<coordinator::PlanTaskStatus> statuses = store_->ListPlanTaskStatuses(plan_id);
+    const std::vector<coordinator::TaskStatus> statuses = store_->ListTaskStatuses(task_ids);
+    std::unordered_map<std::string, coordinator::TaskStatus> by_id;
+    by_id.reserve(statuses.size());
+    for (const coordinator::TaskStatus& status : statuses) {
+      by_id.emplace(status.task_id, status);
+    }
     int64_t active = 0;
     int64_t failed = 0;
     std::string first_error;
-    for (const coordinator::PlanTaskStatus& status : statuses) {
-      if (status.state == "QUEUED" || status.state == "RUNNING") {
+    std::vector<std::string> task_results;
+    task_results.reserve(task_ids.size());
+    for (const std::string& task_id : task_ids) {
+      const auto entry = by_id.find(task_id);
+      if (entry == by_id.end()) {
         active++;
-      } else if (status.state == "FAILED" || status.state == "CANCELLED") {
+        continue;
+      }
+      const coordinator::TaskStatus& status = entry->second;
+      if (status.state == coordinator::TaskState::Queued ||
+          status.state == coordinator::TaskState::Running) {
+        active++;
+        continue;
+      }
+      if (status.state == coordinator::TaskState::Failed ||
+          status.state == coordinator::TaskState::Cancelled) {
         failed++;
         if (first_error.empty() && !status.error_message.empty()) {
           first_error = status.error_message;
         }
+        continue;
+      }
+      if (!status.result_text.empty()) {
+        task_results.push_back(status.result_text);
       }
     }
-    result.task_count = static_cast<int64_t>(statuses.size());
-    result.failed_tasks = failed;
     if (active == 0) {
-      result.state = failed == 0 ? "SUCCEEDED" : "FAILED";
+      result.ok = failed == 0;
       result.error_message = first_error;
-      for (const coordinator::PlanTaskStatus& status : statuses) {
-        if (!status.result_text.empty()) {
-          result.task_results.push_back(status.result_text);
-        }
-      }
-      store_->SetPlanState(plan_id, result.state);
+      result.task_results = std::move(task_results);
       return result;
     }
     if (std::chrono::steady_clock::now() >= deadline) {
-      result.state = "FAILED";
-      result.error_message = "maintenance plan timed out after " + std::to_string(plan_timeout_ms_) +
-                             " ms";
-      store_->SetPlanState(plan_id, result.state);
+      result.ok = false;
+      result.error_message =
+          "maintenance execution timed out after " + std::to_string(plan_timeout_ms_) + " ms";
       return result;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));

@@ -6,20 +6,20 @@
 #include <string>
 #include <string_view>
 
-#include "coordinator/coordinator.hpp"
-#include "coordinator/pod_client.hpp"
-#include "coordinator/task_store.hpp"
-#include "coordinator/worker_pod_template.hpp"
 #include "hyleon_server/arguments.hpp"
 #include "hyleon_server/config.hpp"
+#include "hyleon_server/coordinator.hpp"
 #include "hyleon_server/engine.hpp"
 #include "hyleon_server/maintenance_controller.hpp"
 #include "hyleon_server/maintenance_handler.hpp"
 #include "hyleon_server/maintenance_task_handler.hpp"
+#include "hyleon_server/pod_client.hpp"
+#include "hyleon_server/task_store.hpp"
+#include "hyleon_server/worker.hpp"
+#include "hyleon_server/worker_pod_template.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/server.hpp"
 #include "pgwire/server_diagnostics.hpp"
-#include "worker/worker.hpp"
 
 namespace {
 
@@ -68,7 +68,8 @@ int StartServer(hyleon::pgwire::Server& server) {
 void PrintListeningSummary(const hyleon::ServerConfig& config, const hyleon::pgwire::Server& server,
                            const hyleon::server::EngineRuntime& runtime) {
   std::cout << "hyleon-server: role=coordinator listening on " << config.wire.host << ":"
-            << server.BoundPort() << " metadata=" << hyleon::metadata::NameOf(config.metadata.backend)
+            << server.BoundPort()
+            << " metadata=" << hyleon::metadata::NameOf(config.metadata.backend)
             << " default_catalog=" << config.default_catalog << " catalogs=";
   for (size_t index = 0; index < runtime.attached.size(); index++) {
     if (index > 0) {
@@ -145,7 +146,6 @@ int RunCoordinator(hyleon::ServerConfig& config) {
   try {
     maintenance = std::make_unique<hyleon::maintenance::MaintenanceController>(
         config, runtime, task_store.get(), coordinator.get(),
-        config.serverless.coordinator.output_prefix_root,
         config.serverless.coordinator.plan_timeout_ms);
   } catch (const std::exception& error) {
     hyleon::pgwire::LogServerDiagnostic("could not create the maintenance controller: ",
@@ -179,8 +179,7 @@ int RunWorker(hyleon::ServerConfig& config) {
     return 2;
   }
   if (config.metadata.backend != hyleon::metadata::MetadataBackend::Postgres) {
-    hyleon::pgwire::LogServerDiagnostic(
-        "worker role requires [metadata] backend = \"postgres\"");
+    hyleon::pgwire::LogServerDiagnostic("worker role requires [metadata] backend = \"postgres\"");
     return 2;
   }
   hyleon::server::EngineRuntime runtime;
@@ -191,8 +190,7 @@ int RunWorker(hyleon::ServerConfig& config) {
     return 1;
   }
   try {
-    auto handler =
-        std::make_unique<hyleon::server::MaintenanceTaskHandler>(config, runtime);
+    auto handler = std::make_unique<hyleon::server::MaintenanceTaskHandler>(config, runtime);
     hyleon::worker::Worker worker(config.metadata.dsn, config.serverless.worker,
                                   WorkerPodName(config), std::move(handler));
     std::cout << "hyleon-server: role=worker pod=" << WorkerPodName(config)

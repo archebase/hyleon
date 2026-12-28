@@ -1,5 +1,5 @@
-#include "coordinator/config.hpp"
-#include "coordinator/pod_client.hpp"
+#include "hyleon_server/pod_client.hpp"
+#include "hyleon_server/serverless_config.hpp"
 
 #include <filesystem>
 #include <fstream>

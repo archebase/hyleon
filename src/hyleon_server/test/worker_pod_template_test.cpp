@@ -1,5 +1,5 @@
-#include "coordinator/worker_pod_template.hpp"
-#include "coordinator/task_store.hpp"
+#include "hyleon_server/worker_pod_template.hpp"
+#include "hyleon_server/task_store.hpp"
 
 #include <filesystem>
 #include <fstream>

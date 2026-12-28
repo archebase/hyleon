@@ -30,11 +30,11 @@ public:
 
 EngineRuntime StartEngine(ServerConfig& config, bool adopt_configured_catalogs);
 
-std::unique_ptr<duckdb::Connection> OpenSessionConnection(
-    const EngineRuntime& runtime, const ServerConfig& config,
-    std::string_view catalog = {});
+std::unique_ptr<duckdb::Connection> OpenSessionConnection(const EngineRuntime& runtime,
+                                                          const ServerConfig& config,
+                                                          std::string_view catalog = {});
 
 std::vector<std::string> ListRegisteredTables(metadata::MetadataStore& store,
-                                               const std::string& catalog_name);
+                                              const std::string& catalog_name);
 
 }
