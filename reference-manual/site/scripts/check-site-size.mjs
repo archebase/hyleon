@@ -134,8 +134,7 @@ function main() {
         " > " +
         mb(limit) +
         "); the published site would reject it and keep the previous version. " +
-        "Reduce the repeated page frame (see reference-manual/site/README.md, sidebar and published artifact size) " +
-        "before merging."
+        "Reduce the repeated page frame before merging."
     );
     process.exit(options.warnOnly ? 0 : 1);
   }

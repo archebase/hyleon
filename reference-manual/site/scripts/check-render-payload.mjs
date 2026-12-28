@@ -96,5 +96,5 @@ for (const check of failed) {
   console.error(`    ${check.hint}`);
 }
 console.error("  e.g. " + findings.join("; "));
-console.error("See reference-manual/site/README.md, 'Code block and heading anchor compaction'.");
+console.error("Keep repeated page chrome compact before merging.");
 process.exit(1);
