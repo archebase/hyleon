@@ -49,12 +49,15 @@ constexpr std::string_view kRetainedRelations =
     "pg_catalog.pg_index\n"
     "pg_catalog.pg_indexes\n"
     "pg_catalog.pg_inherits\n"
+    "pg_catalog.pg_matviews\n"
     "pg_catalog.pg_namespace\n"
+    "pg_catalog.pg_opclass\n"
     "pg_catalog.pg_policy\n"
     "pg_catalog.pg_proc\n"
     "pg_catalog.pg_publication\n"
     "pg_catalog.pg_publication_namespace\n"
     "pg_catalog.pg_publication_rel\n"
+    "pg_catalog.pg_rewrite\n"
     "pg_catalog.pg_roles\n"
     "pg_catalog.pg_sequence\n"
     "pg_catalog.pg_sequences\n"
@@ -155,8 +158,6 @@ constexpr std::string_view kRemovedRelations =
     "pg_catalog.pg_largeobject\n"
     "pg_catalog.pg_largeobject_metadata\n"
     "pg_catalog.pg_locks\n"
-    "pg_catalog.pg_matviews\n"
-    "pg_catalog.pg_opclass\n"
     "pg_catalog.pg_operator\n"
     "pg_catalog.pg_opfamily\n"
     "pg_catalog.pg_parameter_acl\n"
@@ -169,7 +170,6 @@ constexpr std::string_view kRemovedRelations =
     "pg_catalog.pg_replication_origin\n"
     "pg_catalog.pg_replication_origin_status\n"
     "pg_catalog.pg_replication_slots\n"
-    "pg_catalog.pg_rewrite\n"
     "pg_catalog.pg_rules\n"
     "pg_catalog.pg_seclabel\n"
     "pg_catalog.pg_seclabels\n"
@@ -339,7 +339,7 @@ std::unique_ptr<hyleon::pgwire::Session> OpenSession(const CatalogViewsFixture& 
 TEST_CASE("the retained PostgreSQL 16 relations are queryable", "[pgwire_catalog_views]") {
   CatalogViewsFixture fixture;
   const std::vector<std::string> names = RelationNames(kRetainedRelations);
-  REQUIRE((names.size() == 40));
+  REQUIRE((names.size() == 43));
   for (const std::string& name : names) {
     INFO(name);
     auto result = Query(fixture.connection, "SELECT count(*) FROM " + name);
@@ -352,7 +352,7 @@ TEST_CASE("the removed PostgreSQL system relations are absent", "[pgwire_catalog
   RecordingSink sink;
   auto session = OpenSession(fixture, sink, "catalog_views_removed");
   const std::vector<std::string> names = RelationNames(kRemovedRelations);
-  REQUIRE((names.size() == 169));
+  REQUIRE((names.size() == 166));
   for (const std::string& name : names) {
     RequireRemovedViewAbsent(name, sink, *session);
   }
