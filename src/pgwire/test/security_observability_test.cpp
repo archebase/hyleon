@@ -1,7 +1,6 @@
 #include "catch.hpp"
 
 #include <cctype>
-#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <map>
@@ -22,17 +21,7 @@ using hyleon::pgwire::LogOwnerTransfer;
 using hyleon::pgwire::LogPrivilegeEvent;
 using hyleon::pgwire::LogRoleEvent;
 using hyleon::pgwire::LogRoleMembershipEvent;
-using hyleon::pgwire::RecordAclQuerySeconds;
-using hyleon::pgwire::RecordAuthFailure;
-using hyleon::pgwire::RecordAuthSuccess;
-using hyleon::pgwire::RecordConnectionClose;
-using hyleon::pgwire::RecordConnectionOpen;
 using hyleon::pgwire::RedactSqlForLog;
-using hyleon::pgwire::ResetSecurityObservabilityForTests;
-using hyleon::pgwire::SecurityCounts;
-using hyleon::pgwire::SecurityMetricRow;
-using hyleon::pgwire::SecurityMetricsSnapshot;
-using hyleon::pgwire::SetSecurityCountsProvider;
 
 class StderrCapture {
 public:
@@ -232,21 +221,9 @@ std::vector<std::map<std::string, std::string>> ParseLogLines(const std::string&
   return entries;
 }
 
-const SecurityMetricRow* FindMetric(const std::vector<SecurityMetricRow>& rows,
-                                    std::string_view metric, std::string_view details = {}) {
-  for (const auto& row : rows) {
-    if (row.metric == metric &&
-        (details.empty() || row.details.find(details) != std::string::npos)) {
-      return &row;
-    }
-  }
-  return nullptr;
-}
-
 }
 
 TEST_CASE("security auth events emit structured json fields", "[pgwire_security_observability]") {
-  ResetSecurityObservabilityForTests();
   std::string output;
   {
     StderrCapture capture;
@@ -292,7 +269,6 @@ TEST_CASE("sql literals are redacted before logging", "[pgwire_security_observab
   REQUIRE((long_plain.size() == 256));
   REQUIRE((long_plain.substr(253) == "..."));
 
-  ResetSecurityObservabilityForTests();
   std::string output;
   {
     StderrCapture capture;
@@ -314,7 +290,6 @@ TEST_CASE("sql literals are redacted before logging", "[pgwire_security_observab
 
 TEST_CASE("role privilege and owner events emit structured json fields",
           "[pgwire_security_observability]") {
-  ResetSecurityObservabilityForTests();
   std::string output;
   {
     StderrCapture capture;
@@ -345,65 +320,8 @@ TEST_CASE("role privilege and owner events emit structured json fields",
   REQUIRE((entries[3].at("owner") == "next_owner"));
 }
 
-TEST_CASE("security metrics expose counters histograms gauges and connections",
-          "[pgwire_security_observability]") {
-  ResetSecurityObservabilityForTests();
-  RecordAuthSuccess();
-  RecordAuthSuccess();
-  RecordAuthFailure();
-  RecordConnectionOpen("reader");
-  RecordConnectionOpen("reader");
-  RecordConnectionOpen("admin");
-  RecordConnectionClose("reader");
-  RecordAclQuerySeconds(0.25);
-  RecordAclQuerySeconds(0.75);
-  SetSecurityCountsProvider([]() { return SecurityCounts{3, 4, 5}; });
-  auto rows = SecurityMetricsSnapshot();
-  const auto* auth_successes = FindMetric(rows, "auth_successes");
-  REQUIRE(auth_successes != nullptr);
-  REQUIRE((auth_successes->kind == "counter"));
-  REQUIRE((auth_successes->value == 2.0));
-  const auto* auth_failures = FindMetric(rows, "auth_failures");
-  REQUIRE(auth_failures != nullptr);
-  REQUIRE((auth_failures->value == 1.0));
-  const auto* acl = FindMetric(rows, "acl_query_seconds");
-  REQUIRE(acl != nullptr);
-  REQUIRE((acl->kind == "histogram"));
-  REQUIRE((std::abs(acl->value - 1.0) < 1e-9));
-  const auto acl_details = ParseFlatJson(acl->details);
-  REQUIRE((acl_details.at("count") == "2"));
-  REQUIRE((std::abs(std::stod(acl_details.at("max")) - 0.75) < 1e-9));
-  const auto* roles = FindMetric(rows, "roles");
-  REQUIRE(roles != nullptr);
-  REQUIRE((roles->kind == "gauge"));
-  REQUIRE((roles->value == 3.0));
-  REQUIRE((FindMetric(rows, "role_members")->value == 4.0));
-  REQUIRE((FindMetric(rows, "privileges")->value == 5.0));
-  const auto* reader = FindMetric(rows, "connections_by_role", "\"role\":\"reader\"");
-  REQUIRE(reader != nullptr);
-  REQUIRE((reader->kind == "gauge"));
-  REQUIRE((reader->value == 1.0));
-  const auto* admin = FindMetric(rows, "connections_by_role", "\"role\":\"admin\"");
-  REQUIRE(admin != nullptr);
-  REQUIRE((admin->value == 1.0));
-  const auto reader_details = ParseFlatJson(reader->details);
-  REQUIRE((reader_details.at("role") == "reader"));
-  SetSecurityCountsProvider(nullptr);
-  ResetSecurityObservabilityForTests();
-  rows = SecurityMetricsSnapshot();
-  REQUIRE((FindMetric(rows, "auth_successes")->value == 0.0));
-  REQUIRE((FindMetric(rows, "auth_failures")->value == 0.0));
-  REQUIRE((FindMetric(rows, "authorization_denials")->value == 0.0));
-  REQUIRE((FindMetric(rows, "acl_query_seconds")->value == 0.0));
-  REQUIRE((FindMetric(rows, "roles")->value == 0.0));
-  REQUIRE((FindMetric(rows, "role_members")->value == 0.0));
-  REQUIRE((FindMetric(rows, "privileges")->value == 0.0));
-  REQUIRE((FindMetric(rows, "connections_by_role") == nullptr));
-}
-
 TEST_CASE("metadata startup logs record schema versions and migrations",
           "[pgwire_security_observability]") {
-  ResetSecurityObservabilityForTests();
   std::string fresh_output;
   {
     StderrCapture capture;

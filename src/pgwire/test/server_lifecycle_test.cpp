@@ -33,7 +33,6 @@
 #include "little_endian.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/scram.hpp"
-#include "pgwire/security_observability.hpp"
 #include "pgwire/server.hpp"
 #include "pgwire_server_test_support.hpp"
 
@@ -1446,9 +1445,7 @@ TEST_CASE("a trusted session reports its authenticated role and superuser flag",
   serving.join();
 }
 
-TEST_CASE("server sessions log authentication events and track role connections",
-          "[pgwire_server]") {
-  hyleon::pgwire::ResetSecurityObservabilityForTests();
+TEST_CASE("server sessions log authentication events", "[pgwire_server]") {
   std::string output;
   {
     StderrCapture capture;
@@ -1474,35 +1471,9 @@ TEST_CASE("server sessions log authentication events and track role connections"
     REQUIRE(SendAll(client, StartupForUser("reader")));
     hyleon::pgwire::testing::FrameReader reader(client);
     REQUIRE(reader.UntilReady());
-    auto rows = hyleon::pgwire::SecurityMetricsSnapshot();
-    bool reader_active = false;
-    for (const auto& row : rows) {
-      if (row.metric == "auth_successes") {
-        REQUIRE((row.value == 1.0));
-      }
-      if (row.metric == "auth_failures") {
-        REQUIRE((row.value == 1.0));
-      }
-      if (row.metric == "connections_by_role" &&
-          row.details.find("\"role\":\"reader\"") != std::string::npos) {
-        reader_active = true;
-        REQUIRE((row.value == 1.0));
-      }
-    }
-    REQUIRE(reader_active);
     ::close(client);
     REQUIRE(server.Stop());
     serving.join();
-    rows = hyleon::pgwire::SecurityMetricsSnapshot();
-    bool reader_inactive = false;
-    for (const auto& row : rows) {
-      if (row.metric == "connections_by_role" &&
-          row.details.find("\"role\":\"reader\"") != std::string::npos) {
-        reader_inactive = true;
-        REQUIRE((row.value == 0.0));
-      }
-    }
-    REQUIRE(reader_inactive);
     output = capture.Text();
   }
   REQUIRE((output.find("\"event\":\"auth_failure\"") != std::string::npos));

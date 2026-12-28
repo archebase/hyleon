@@ -17,8 +17,7 @@
 namespace hyleon::metadata {
 class MetadataError;
 class MetadataStore;
-}  // namespace hyleon::metadata
-
+}
 namespace duckdb {
 
 class LanceTableEntry;
@@ -737,4 +736,4 @@ inline ClientProperties LanceStorageClientProperties(ClientProperties props) {
 bool TryExtractLanceRowIds(Vector& rowid_vec, idx_t count, vector<uint64_t>& out_row_ids,
                            string& out_error);
 
-}  // namespace duckdb
+}

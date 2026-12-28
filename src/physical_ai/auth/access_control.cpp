@@ -41,7 +41,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -114,32 +113,6 @@ struct AuthorizationStatementState final : duckdb::ClientContextState {
 
 constexpr const char* kAuthorizationStatementKey = "hyleon_authorization_statement";
 
-class AclQueryTimer {
-public:
-  AclQueryTimer() : top_(Depth()++ == 0), start_(std::chrono::steady_clock::now()) {}
-  ~AclQueryTimer() {
-    --Depth();
-    if (top_) {
-      const double seconds =
-          std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
-      hyleon::pgwire::RecordAclQuerySeconds(seconds);
-    }
-  }
-  AclQueryTimer(const AclQueryTimer&) = delete;
-  AclQueryTimer& operator=(const AclQueryTimer&) = delete;
-  AclQueryTimer(AclQueryTimer&&) = delete;
-  AclQueryTimer& operator=(AclQueryTimer&&) = delete;
-
-private:
-  static int& Depth() {
-    static thread_local int depth = 0;
-    return depth;
-  }
-
-  bool top_;
-  std::chrono::steady_clock::time_point start_;
-};
-
 std::string AuthorizationRoleName(ClientContext& context) {
   const auto* identity = FindSessionIdentity(context);
   if (identity != nullptr && !identity->role_name.empty()) {
@@ -160,7 +133,6 @@ void LogDenial(ClientContext& context, std::string_view role_name, std::string_v
       role_name.empty() ? AuthorizationRoleName(context) : std::string(role_name);
   hyleon::pgwire::LogAuthorizationDenied(role, object_type, object_id, privilege,
                                          CurrentAuthorizationStatement(context));
-  hyleon::pgwire::RecordAuthorizationDenial();
 }
 
 [[noreturn]] void ThrowDenied(ClientContext& context, std::string_view role_name,
@@ -386,7 +358,6 @@ struct AuthorizationState {
                                    const std::string& message) {
   hyleon::pgwire::LogAuthorizationDenied(state.role_name, object_type, object_id, privilege,
                                          state.statement);
-  hyleon::pgwire::RecordAuthorizationDenial();
   throw Denied(message);
 }
 
@@ -410,7 +381,6 @@ bool CheckExplicitPrivilege(MetadataStore& store, const std::vector<int64_t>& ef
 void RequireStatePrivilege(AuthorizationState& state, std::string_view object_type,
                            int64_t object_id, std::string_view privilege,
                            const std::string& action) {
-  AclQueryTimer timer;
   if (IsObjectOwner(state.store, state.role_id, object_type, object_id)) {
     return;
   }
@@ -426,7 +396,6 @@ void RequireStatePrivilege(AuthorizationState& state, std::string_view object_ty
 
 void RequireTargetPrivilege(AuthorizationState& state, const TableCatalogEntry& entry,
                             std::string_view privilege, const std::string& action) {
-  AclQueryTimer timer;
   const auto table_id = ResolveHyleonTableId(state.store, &entry);
   if (table_id) {
     RequireStatePrivilege(state, "table", *table_id, privilege, action);
@@ -747,8 +716,7 @@ void AuthorizeBoundPlan(AuthorizationState& state, const duckdb::BoundStatement&
   }
 }
 
-}  // namespace
-
+}
 bool IsInternalSession(ClientContext& context) {
   const auto* identity = FindSessionIdentity(context);
   if (identity == nullptr) {
@@ -807,7 +775,6 @@ void RequireSuperuser(ClientContext& context, std::string_view action) {
   if (IsInternalSession(context)) {
     return;
   }
-  AclQueryTimer timer;
   auto& store = RequireMetadataStore(context);
   const auto role = RequireSessionRole(context, store, action);
   if (role.superuser) {
@@ -843,7 +810,6 @@ std::vector<int64_t> EffectiveRoleIds(MetadataStore& store, int64_t role_id) {
 bool RoleHasPrivilege(MetadataStore& store, int64_t role_id, std::string_view object_type,
                       int64_t object_id, std::string_view privilege) {
   ValidateObjectType(object_type);
-  AclQueryTimer timer;
   if (role_id <= 0) {
     return false;
   }
@@ -857,7 +823,6 @@ bool HasPrivilege(ClientContext& context, std::string_view object_type, int64_t 
   if (IsInternalSession(context)) {
     return true;
   }
-  AclQueryTimer timer;
   auto& store = RequireMetadataStore(context);
   const auto role = ResolveSessionRole(context, store);
   if (!role) {
@@ -878,7 +843,6 @@ bool IsObjectOwner(MetadataStore& store, int64_t role_id, std::string_view objec
   if (role_id <= 0) {
     return false;
   }
-  AclQueryTimer timer;
   if (object_type == "catalog") {
     CatalogInfo catalog;
     return store.GetCatalogById(object_id, catalog) && catalog.owner_id == role_id;
@@ -897,7 +861,6 @@ void RequirePrivilege(ClientContext& context, std::string_view object_type, int6
   if (IsInternalSession(context)) {
     return;
   }
-  AclQueryTimer timer;
   auto& store = RequireMetadataStore(context);
   const auto role = RequireSessionRole(context, store, action);
   if (role.superuser) {
@@ -921,7 +884,6 @@ void RequireObjectOwner(ClientContext& context, std::string_view object_type, in
   if (IsInternalSession(context)) {
     return;
   }
-  AclQueryTimer timer;
   auto& store = RequireMetadataStore(context);
   const auto role = RequireSessionRole(context, store, action);
   if (role.superuser) {
@@ -964,4 +926,4 @@ void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
   AuthorizeBoundPlan(state, statement);
 }
 
-}  // namespace hyleon::auth
+}

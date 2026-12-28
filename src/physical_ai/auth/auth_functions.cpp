@@ -285,8 +285,7 @@ TableFunction MakeAuthTableFunction(const char* name, vector<LogicalType> argume
   return table;
 }
 
-}  // namespace
-
+}
 void RegisterAuthFunctions(duckdb::ExtensionLoader& loader) {
   loader.RegisterFunction(
       MakeAuthTableFunction("__hyleon_role_list", {}, RoleListFunc, RoleListBind, RoleListInit));
@@ -305,4 +304,4 @@ void RegisterAuthPlannerExtension(duckdb::DatabaseInstance& db) {
   duckdb::PlannerExtension::Register(db.config, std::move(extension));
 }
 
-}  // namespace hyleon::auth
+}

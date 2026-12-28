@@ -69,4 +69,4 @@ inline void LanceAuthorizeTableWrite(ClientContext& context, const LanceTableEnt
   LanceAuthorizeTableId(context, table_id, privilege, action);
 }
 
-}  // namespace duckdb
+}

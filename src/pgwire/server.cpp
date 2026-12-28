@@ -988,21 +988,6 @@ namespace {
 
 void ServeMessages(int client_fd, Session& session, SocketSink& sink, size_t max_message_size);
 
-struct ConnectionRoleRegistration {
-  explicit ConnectionRoleRegistration(std::string role_name) : role(std::move(role_name)) {
-    RecordConnectionOpen(role);
-  }
-  ~ConnectionRoleRegistration() {
-    RecordConnectionClose(role);
-  }
-  ConnectionRoleRegistration(const ConnectionRoleRegistration&) = delete;
-  ConnectionRoleRegistration& operator=(const ConnectionRoleRegistration&) = delete;
-  ConnectionRoleRegistration(ConnectionRoleRegistration&&) = delete;
-  ConnectionRoleRegistration& operator=(ConnectionRoleRegistration&&) = delete;
-
-  std::string role;
-};
-
 }
 
 void Server::SharedState::HandleClient(int client_fd) {
@@ -1034,13 +1019,10 @@ void Server::SharedState::HandleClient(int client_fd) {
       auth_state = sqlstate::INVALID_PASSWORD;
     }
     LogAuthEvent(false, startup.Parameter("user"), method, remote, auth_state);
-    RecordAuthFailure();
     WriteFatal(client_fd, auth_state, error);
     return;
   }
   LogAuthEvent(true, role.name, method, remote, "00000");
-  RecordAuthSuccess();
-  const ConnectionRoleRegistration connection_role(role.name);
 
   SessionOptions options;
   options.catalog = config_.catalog;

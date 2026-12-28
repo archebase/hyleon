@@ -369,8 +369,7 @@ PhysicalOperator& WrapTargetTableScans(
   return op;
 }
 
-}  // namespace
-
+}
 class PhysicalLanceMergeInto;
 
 class LanceMergeGlobalState : public GlobalSinkState {
@@ -1185,4 +1184,4 @@ PhysicalOperator& PlanLanceMergeInto(ClientContext& context, PhysicalPlanGenerat
   return merge;
 }
 
-}  // namespace duckdb
+}

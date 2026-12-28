@@ -16,7 +16,6 @@
 #include "metadata/metadata_store.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/scram.hpp"
-#include "pgwire/security_observability.hpp"
 #include "pgwire/session_identity.hpp"
 #include "physical_ai/test_support/plan_fixture.hpp"
 #include "test_support/test_helpers.hpp"
@@ -412,7 +411,6 @@ TEST_CASE("role statements log role privilege owner and denial events", "[role_s
   hyleon::metadata::TableInfo table;
   REQUIRE(store.GetTable(schema.id, "events", table));
 
-  hyleon::pgwire::ResetSecurityObservabilityForTests();
   std::string output;
   {
     StderrCapture capture;
@@ -447,17 +445,4 @@ TEST_CASE("role statements log role privilege owner and denial events", "[role_s
       HasLogLine(output, {"\"event\":\"authorization_denied\"", "\"role\":\"analyst\"",
                           "\"object_type\":\"table\"", "\"object_id\":" + std::to_string(table.id),
                           "\"privilege\":\"SELECT\"", "\"statement\":", "\"sqlstate\":\"42501\""}));
-  const auto rows = hyleon::pgwire::SecurityMetricsSnapshot();
-  bool saw_denial = false;
-  bool saw_acl = false;
-  for (const auto& row : rows) {
-    if (row.metric == "authorization_denials") {
-      saw_denial = row.value >= 1.0;
-    }
-    if (row.metric == "acl_query_seconds") {
-      saw_acl = row.details.find("\"count\":0") == std::string::npos;
-    }
-  }
-  REQUIRE(saw_denial);
-  REQUIRE(saw_acl);
 }

@@ -35,4 +35,4 @@ std::string_view DeletePrivilege(duckdb::ClientContext& context);
 void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
                              duckdb::BoundStatement& statement);
 
-}  // namespace hyleon::auth
+}

@@ -417,17 +417,6 @@ int RunServer(hyleon::ServerConfig& config) {
     const bool roles_empty = store->ListRoles().empty();
     hyleon::pgwire::LogMetadataStartup(previous_version, hyleon::metadata::kMetadataSchemaVersion,
                                        roles_empty);
-    std::weak_ptr<hyleon::metadata::MetadataStore> weak_store = store;
-    hyleon::pgwire::SetSecurityCountsProvider([weak_store]() {
-      hyleon::pgwire::SecurityCounts counts;
-      const auto locked = weak_store.lock();
-      if (locked) {
-        counts.roles = static_cast<int64_t>(locked->ListRoles().size());
-        counts.role_members = locked->CountRoleMembers();
-        counts.privileges = locked->CountPrivileges();
-      }
-      return counts;
-    });
     catalogs = store->ListCatalogs();
   } catch (...) {
     ReportStartupFailure("could not open the metadata store");

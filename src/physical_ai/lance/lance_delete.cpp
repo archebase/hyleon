@@ -164,8 +164,7 @@ bool TryBuildLanceDeleteFilterIR(LogicalDelete& op, string& out_filter_ir, strin
   return true;
 }
 
-}  // namespace
-
+}
 struct LanceDeleteSourceState : public GlobalSourceState {
   bool emitted = false;
 };
@@ -391,8 +390,7 @@ PhysicalOperator* PlanLanceDeleteByRowIds(PhysicalPlanGenerator& planner, Logica
   return &del;
 }
 
-}  // namespace
-
+}
 class PhysicalLanceDelete final : public PhysicalOperator {
 public:
   static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::EXTENSION;
@@ -496,4 +494,4 @@ PhysicalOperator& PlanLanceDelete(ClientContext& context, PhysicalPlanGenerator&
   return del;
 }
 
-}  // namespace duckdb
+}

@@ -115,8 +115,7 @@ void GrantTablePrivilege(MetadataStore& store, int64_t table_id, int64_t role_id
            WriteResult::Changed));
 }
 
-}  // namespace
-
+}
 TEST_CASE("effective roles follow memberships and explicit privileges inherit", "[auth]") {
   PlanFixture fixture("auth_effective_roles");
   ConfigureMetadata(fixture);

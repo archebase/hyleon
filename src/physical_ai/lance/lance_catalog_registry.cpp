@@ -36,8 +36,7 @@ hyleon::metadata::MetadataStore& RegistryStore(const LanceRegistryCatalog& catal
   return *catalog.store;
 }
 
-}  // namespace
-
+}
 LanceCatalogCapabilities LanceCapabilitiesOf(const LanceRegistryCatalog& catalog) {
   LanceCatalogCapabilities capabilities;
   switch (catalog.storage) {
@@ -393,8 +392,7 @@ void AdoptLanceRegistryDataset(ClientContext& context, const LanceRegistryCatalo
   throw InternalException("Cannot adopt the dataset %s.%s: %s", schema.name, name, failure);
 }
 
-}  // namespace
-
+}
 void LanceRegistryRewriteCatalogOwner(ClientContext& context, const string& location,
                                       const string& owner) {
   if (location.empty() || owner.empty() || IsLanceNamespaceServiceLocation(location)) {
@@ -439,4 +437,4 @@ void LanceRegistryAdoptExistingLayout(ClientContext& context, const LanceRegistr
   }
 }
 
-}  // namespace duckdb
+}

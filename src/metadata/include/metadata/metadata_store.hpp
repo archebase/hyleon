@@ -417,14 +417,12 @@ public:
   virtual WriteResult RevokeRole(int64_t role_id, int64_t member_id) = 0;
   virtual std::vector<RoleMemberInfo> ListRoleMembers() = 0;
   virtual std::vector<RoleMemberInfo> ListRoleMembersForMember(int64_t member_id) = 0;
-  virtual int64_t CountRoleMembers() = 0;
   virtual WriteResult GrantPrivilege(const PrivilegeInfo& privilege) = 0;
   virtual WriteResult RevokePrivilege(std::string_view object_type, int64_t object_id,
                                       int64_t role_id, std::string_view privilege) = 0;
   virtual std::vector<PrivilegeInfo> ListPrivileges(std::string_view object_type,
                                                     int64_t object_id) = 0;
   virtual std::vector<PrivilegeInfo> ListPrivilegesForRole(int64_t role_id) = 0;
-  virtual int64_t CountPrivileges() = 0;
   virtual WriteResult SetOwner(std::string_view object_type, int64_t object_id,
                                int64_t owner_id) = 0;
   virtual int64_t ClaimUnownedObjects(int64_t owner_id) = 0;

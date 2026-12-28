@@ -104,8 +104,7 @@ std::int64_t Int64At(const ArrowArray* array, size_t column) {
   return value;
 }
 
-}  // namespace
-
+}
 void RunResultChecks(hyleon_handle* handle) {
   char* error = nullptr;
   hyleon_result* result = nullptr;

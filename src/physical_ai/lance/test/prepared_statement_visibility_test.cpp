@@ -256,8 +256,7 @@ std::unique_ptr<Session> StartRoleSession(const duckdb::shared_ptr<duckdb::DuckD
   return session;
 }
 
-}  // namespace
-
+}
 TEST_CASE("an extended protocol count sees a process-external append",
           "[session_prepared_visibility]") {
   VisibilityFixture const fixture("extended_external_append");

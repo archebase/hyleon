@@ -157,8 +157,7 @@ string RestTablePrefixedId(const string& prefix, const string& leaf_id) {
   return prefix + leaf_id;
 }
 
-}  // namespace
-
+}
 namespace {
 
 LanceNamespaceTarget ResolveRestNamespaceTarget(ClientContext& context,
@@ -166,8 +165,7 @@ LanceNamespaceTarget ResolveRestNamespaceTarget(ClientContext& context,
   return ResolveLanceNamespaceTarget(context, ns.endpoint_options);
 }
 
-}  // namespace
-
+}
 struct LanceRestTableId {
   string table_id;
   bool exists = false;
@@ -300,8 +298,7 @@ void DropDirectoryNamespaceTable(const LanceDirectoryNamespaceConfig& ns,
   }
 }
 
-}  // namespace
-
+}
 struct LanceNamespaceTableDataset {
   string table_name;
   string dataset_path;
@@ -495,8 +492,7 @@ void ClearAllPendingCatalogEntries(transaction_t txid) {
   ClearPendingEntries<PendingSchemaCreate>(txid);
 }
 
-}  // namespace
-
+}
 void InvalidateMaterializedTableEntry(ClientContext& context, SchemaCatalogEntry& schema,
                                       const Identifier& table_name) {
   (void)context;
@@ -712,8 +708,7 @@ void PopulateLanceTableColumnsFromJsonSchema(ClientContext& context, const strin
                                       out_coerced_columns);
 }
 
-}  // namespace
-
+}
 class LanceRestNamespaceDefaultGenerator : public DefaultGenerator {
 public:
   LanceRestNamespaceDefaultGenerator(Catalog& catalog, SchemaCatalogEntry& schema,
@@ -937,8 +932,7 @@ shared_ptr<LanceDirectoryNamespaceConfig> MakeSchemaDirectoryNamespace(
   return ns;
 }
 
-}  // namespace
-
+}
 struct LanceCreateTableSetup {
   string dataset_path;
   vector<string> option_keys;
@@ -1059,8 +1053,7 @@ CopyInfo BuildLanceCreateTableAsCopyInfo(const LanceCreateTableAsTarget& target,
   return copy_info;
 }
 
-}  // namespace
-
+}
 class LanceSchemaEntry final : public DuckSchemaEntry {
 public:
   LanceSchemaEntry(Catalog& catalog, CreateSchemaInfo& info,
@@ -1566,9 +1559,9 @@ optional_ptr<CatalogEntry> LanceSchemaEntry::LookupRegistryTable(ClientContext& 
   LanceApplyTableCommentMetadata(dataset.Handle(), *entry);
   lock_guard<mutex> const guard(snapshot_entries_lock);
   // Two concurrent duckdb_tables() scans (for example from the two calls in the
-  // pg_class view) can both miss the registry snapshot cache for the same
-  // table. Keep the existing entry on insertion failure and return its pointer;
-  // never return the local unique_ptr that emplace has just destroyed.
+  // pg_class view) can both miss the registry snapshot cache for the same table.
+  // Keep the existing entry on insertion failure and return its pointer; never
+  // return the local unique_ptr that emplace has just destroyed.
   auto [it, inserted] = snapshot_entries.emplace(key, std::move(entry));
   if (!inserted) {
     return it->second.get();
@@ -2741,8 +2734,7 @@ private:
   vector<LogicalType> column_types;
 };
 
-}  // namespace
-
+}
 PhysicalOperator& LanceCatalog::PlanRemoteCreateTableAs(
     ClientContext& context, PhysicalPlanGenerator& planner, LogicalCreateTable& op,
     PhysicalOperator& plan, CreateTableInfo& create_info, const string& data_storage_version) {
@@ -2895,8 +2887,7 @@ void CheckLanceCatalogWritable(Catalog& catalog, const string& operation) {
   }
 }
 
-}  // namespace
-
+}
 void LanceSchemaEntry::CheckWritable(const string& operation) {
   CheckLanceCatalogWritable(catalog, operation);
 }
@@ -3202,8 +3193,7 @@ unique_ptr<Catalog> LanceStorageAttach(
   return catalog;
 }
 
-}  // namespace
-
+}
 struct LancePendingAppend {
   string path;
   string metadata_path;
@@ -3464,8 +3454,7 @@ MANAGER& RequireTransactionManager(ClientContext& context, Catalog& catalog,
   return RequireTransactionManager<MANAGER>(Transaction::Get(context, catalog), requirement);
 }
 
-}  // namespace
-
+}
 class LanceTransactionManager final : public DuckTransactionManager {
 public:
   explicit LanceTransactionManager(AttachedDatabase& db) : DuckTransactionManager(db) {}
@@ -4548,8 +4537,7 @@ LanceTransactionManager& RequireLanceManager(ClientContext& context, Catalog& ca
   return RequireTransactionManager<LanceTransactionManager>(context, catalog, requirement);
 }
 
-}  // namespace
-
+}
 void RegisterLanceStorage(DBConfig& config) {
   auto ext = make_uniq<StorageExtension>();
   ext->attach = LanceStorageAttach;
@@ -4891,8 +4879,7 @@ LanceRestNamespaceCreatedTable LanceCreateRestNamespaceTableSeam(
   return result;
 }
 
-}  // namespace hyleon_testing
-
+}
 bool CleanupLanceVersions(ClientContext& context, const string& path,
                           const vector<uint64_t>& versions, int64_t* out_latest_version) {
   if (versions.empty()) {
@@ -5041,8 +5028,7 @@ bool CompactMemWalForGc(ClientContext& context, hyleon::metadata::MetadataStore&
   }
 }
 
-}  // namespace
-
+}
 void LanceRunTransactionGc(ClientContext& context, hyleon::metadata::MetadataStore& store) {
   const auto now_epoch = std::chrono::duration_cast<std::chrono::seconds>(
                              std::chrono::system_clock::now().time_since_epoch())
@@ -5202,4 +5188,4 @@ void LanceRunTransactionGc(ClientContext& context, hyleon::metadata::MetadataSto
   }
 }
 
-}  // namespace duckdb
+}

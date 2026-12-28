@@ -104,8 +104,7 @@ void AppendLanceUpdateFilterParts(ClientContext& context, const LogicalGet& get,
   }
 }
 
-}  // namespace
-
+}
 class PhysicalLanceUpdateOverwrite final : public PhysicalOperator {
 public:
   static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::EXTENSION;
@@ -249,8 +248,7 @@ string BuildLanceUpdatePredicateIR(ClientContext& context, LanceUpdatePlanParts&
   return predicate_ir;
 }
 
-}  // namespace
-
+}
 PhysicalOperator& PlanLanceUpdateOverwrite(ClientContext& context, PhysicalPlanGenerator& planner,
                                            LogicalUpdate& op) {
   if (op.return_chunk) {
@@ -320,4 +318,4 @@ PhysicalOperator& PlanLanceUpdateOverwrite(ClientContext& context, PhysicalPlanG
                                                     op.estimated_cardinality);
 }
 
-}  // namespace duckdb
+}

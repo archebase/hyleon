@@ -109,8 +109,7 @@ size_t TablePrivilegeCount(duckdb::Connection& connection, int64_t table_id) {
   return count;
 }
 
-}  // namespace
-
+}
 TEST_CASE("DDL owners and permissions follow catalog, schema and table roles", "[ddl_auth]") {
   PlanFixture fixture("ddl_auth");
   auto& db = fixture.Db();

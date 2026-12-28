@@ -45,7 +45,6 @@ struct hyleon_handle {
   duckdb_database database = nullptr;
   duckdb_connection connection = nullptr;
   std::shared_ptr<hyleon_handle_state> state = std::make_shared<hyleon_handle_state>();
-  std::string active_role;
 
   hyleon_handle() = default;
   hyleon_handle(const hyleon_handle&) = delete;
@@ -397,8 +396,7 @@ void InstallIdentityMacros(duckdb::Connection& connection, const std::string& ro
   }
 }
 
-}  // namespace
-
+}
 extern "C" {
 
 hyleon_handle* hyleon_open(const char* db_path_or_null, int threads, const char* memory_limit,
@@ -468,10 +466,6 @@ void hyleon_close(hyleon_handle* handle) {
   GuardAbiVoid([&]() {
     if (handle == nullptr) {
       return;
-    }
-    if (!handle->active_role.empty()) {
-      hyleon::pgwire::RecordConnectionClose(handle->active_role);
-      handle->active_role.clear();
     }
     handle->state->closed.store(true, std::memory_order_release);
     delete handle;
@@ -578,7 +572,6 @@ int hyleon_authenticate(hyleon_handle* handle, const char* role, const char* pas
         const std::string password_text(password);
         const auto log_failure = [&](std::string_view sqlstate) {
           hyleon::pgwire::LogAuthEvent(false, role_name, "scram-sha-256", "embedded", sqlstate);
-          hyleon::pgwire::RecordAuthFailure();
         };
         if (role_name.empty()) {
           log_failure("28000");
@@ -625,13 +618,7 @@ int hyleon_authenticate(hyleon_handle* handle, const char* role, const char* pas
           throw;
         }
         hyleon::auth::InstallSessionIdentity(*context, found.id, role_name, found.superuser);
-        if (!handle->active_role.empty()) {
-          hyleon::pgwire::RecordConnectionClose(handle->active_role);
-        }
-        handle->active_role = role_name;
-        hyleon::pgwire::RecordConnectionOpen(role_name);
         hyleon::pgwire::LogAuthEvent(true, role_name, "scram-sha-256", "embedded", "00000");
-        hyleon::pgwire::RecordAuthSuccess();
         RecordSuccessWithSlot(state, err);
         return 0;
       });

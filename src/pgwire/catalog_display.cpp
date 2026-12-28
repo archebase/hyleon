@@ -35,9 +35,7 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "catalog_internal.hpp"
-#include "lance_metadata_store.hpp"
 #include "pgwire/fragment_cache_metrics.hpp"
-#include "pgwire/security_observability.hpp"
 
 namespace hyleon::pgwire {
 
@@ -1195,74 +1193,6 @@ duckdb::TableFunction MakeFragmentCacheMetricsTableFunction() {
   return function;
 }
 
-struct SecurityMetricsBindData final : public duckdb::TableFunctionData {
-  std::vector<SecurityMetricRow> rows;
-};
-
-struct SecurityMetricsGlobalState final : public duckdb::GlobalTableFunctionState {
-  duckdb::idx_t offset = 0;
-};
-
-duckdb::unique_ptr<duckdb::FunctionData> BindSecurityMetrics(
-    [[maybe_unused]] duckdb::ClientContext& context,
-    [[maybe_unused]] duckdb::TableFunctionBindInput& input,
-    duckdb::vector<duckdb::LogicalType>& return_types, duckdb::vector<duckdb::Identifier>& names) {
-  return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
-                  duckdb::LogicalType::DOUBLE, duckdb::LogicalType::VARCHAR};
-  names = {duckdb::Identifier("metric"), duckdb::Identifier("kind"), duckdb::Identifier("value"),
-           duckdb::Identifier("details")};
-  auto data = duckdb::make_uniq<SecurityMetricsBindData>();
-  data->rows = SecurityMetricsSnapshot();
-  if (!SecurityCountsProviderConfigured() && duckdb::MetadataStoreConfigured(context)) {
-    try {
-      auto& store = duckdb::GetMetadataStore(context);
-      const SecurityCounts counts{static_cast<std::int64_t>(store.ListRoles().size()),
-                                  store.CountRoleMembers(), store.CountPrivileges()};
-      for (auto& row : data->rows) {
-        if (row.metric == "roles") {
-          row.value = static_cast<double>(counts.roles);
-        } else if (row.metric == "role_members") {
-          row.value = static_cast<double>(counts.role_members);
-        } else if (row.metric == "privileges") {
-          row.value = static_cast<double>(counts.privileges);
-        }
-      }
-    } catch (...) {
-    }
-  }
-  return data;
-}
-
-duckdb::unique_ptr<duckdb::GlobalTableFunctionState> InitSecurityMetrics(
-    [[maybe_unused]] duckdb::ClientContext& context,
-    [[maybe_unused]] duckdb::TableFunctionInitInput& input) {
-  return duckdb::make_uniq<SecurityMetricsGlobalState>();
-}
-
-void ScanSecurityMetrics([[maybe_unused]] duckdb::ClientContext& context,
-                         duckdb::TableFunctionInput& data, duckdb::DataChunk& output) {
-  auto& state = data.global_state->Cast<SecurityMetricsGlobalState>();
-  const auto& bind_data = data.bind_data->Cast<SecurityMetricsBindData>();
-  duckdb::idx_t count = 0;
-  while (state.offset < bind_data.rows.size() && count < STANDARD_VECTOR_SIZE) {
-    const auto& row = bind_data.rows[state.offset++];
-    output.data[0].SetValue(count, duckdb::Value(row.metric));
-    output.data[1].SetValue(count, duckdb::Value(row.kind));
-    output.data[2].SetValue(count, duckdb::Value::DOUBLE(row.value));
-    output.data[3].SetValue(count, duckdb::Value(row.details));
-    count++;
-  }
-  output.SetChildCardinality(count);
-}
-
-duckdb::TableFunction MakeSecurityMetricsTableFunction() {
-  auto function = duckdb::TableFunction(duckdb::Identifier("hyleon_security_metrics"),
-                                        duckdb::vector<duckdb::LogicalType>{}, ScanSecurityMetrics,
-                                        BindSecurityMetrics, InitSecurityMetrics);
-  function.projection_pushdown = false;
-  return function;
-}
-
 duckdb::ScalarFunction MakeCreateTableFunction() {
   duckdb::ScalarFunction function(
       duckdb::Identifier("__hyleon_create_table"),
@@ -1562,8 +1492,6 @@ void CreateDisplayFunctions(duckdb::CatalogTransaction transaction,
   CreateDisplayScalar(transaction, schema, "__hyleon_stats_double", MakeStatisticsDoubleFunction());
   CreateDisplayTableFunction(transaction, schema, "hyleon_fragment_cache_metrics",
                              MakeFragmentCacheMetricsTableFunction());
-  CreateDisplayTableFunction(transaction, schema, "hyleon_security_metrics",
-                             MakeSecurityMetricsTableFunction());
 }
 
 void CreateDisplayMacros(duckdb::CatalogTransaction transaction,

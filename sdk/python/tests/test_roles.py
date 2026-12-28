@@ -369,27 +369,7 @@ def test_embedded_pg_catalog_exposes_roles_acl_and_privilege_helpers(tmp_path, l
                 "super_ok": True,
             }
         ]
-        metrics = analyst.sql(
-            "SELECT metric, value, details FROM pg_catalog.hyleon_security_metrics()"
-        ).to_pylist()
-        assert any(
-            row["metric"] == "auth_successes" and row["value"] >= 1 for row in metrics
-        )
-        assert any(
-            row["metric"] == "connections_by_role"
-            and '"role":"analyst"' in row["details"]
-            and row["value"] >= 1
-            for row in metrics
-        )
-        assert any(row["metric"] == "roles" and row["value"] >= 3 for row in metrics)
-        assert any(row["metric"] == "role_members" and row["value"] >= 1 for row in metrics)
-        assert any(row["metric"] == "privileges" and row["value"] >= 3 for row in metrics)
         with pytest.raises(hyleon.PermissionException):
             analyst.sql("INSERT INTO exp.s.t VALUES (2)")
-        metrics = analyst.sql(
-            "SELECT metric, value FROM pg_catalog.hyleon_security_metrics() "
-            "WHERE metric = 'authorization_denials'"
-        ).to_pylist()
-        assert metrics[0]["value"] >= 1
     finally:
         analyst.close()

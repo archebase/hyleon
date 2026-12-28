@@ -68,8 +68,7 @@ LanceDatasetHandle TryOpenDatasetForMaintenanceInput(ClientContext& context,
   return LanceOpenTableDataset(context, *lance_entry, out_display_uri, at_snapshot);
 }
 
-}  // namespace
-
+}
 struct LanceMaintenanceBindData final : public FunctionData {
   LanceMaintenanceBindData(string dataset_uri_p, string input_str_p, LanceMaintenanceOp op_p,
                            string options_json_p, string index_name_p, bool all_tables_p,
@@ -627,8 +626,7 @@ void LanceMaintenanceFunc(ClientContext& context, TableFunctionInput& data, Data
   output.data[2].SetValue(0, Value(metrics_json));
 }
 
-}  // namespace
-
+}
 namespace {
 
 struct TransactionGcGlobalState final : public GlobalTableFunctionState {
@@ -668,8 +666,7 @@ TableFunction HyleonTransactionGcTableFunction() {
   return {"hyleon_transaction_gc", {}, TransactionGcFunc, TransactionGcBind, TransactionGcInit};
 }
 
-}  // namespace
-
+}
 enum class LanceMaintenanceStmtKind : uint8_t {
   OPTIMIZE = 1,
   VACUUM = 2,
@@ -766,8 +763,7 @@ ParserExtension LanceMaintenanceParserExtension() {
   return physical_ai::StatementParserExtension(LanceMaintenancePlan);
 }
 
-}  // namespace
-
+}
 void InitializeLanceMaintenancePlan() {
   physical_ai::InstallStatementParserExtension(
       physical_ai::StatementParserExtension(LanceMaintenancePlan), LanceMaintenancePlan);
@@ -957,8 +953,7 @@ arena_ptr<TransformResultValue> FinalizeHyleonVacuum(PEGTransformer& transformer
                                         std::move(data));
 }
 
-}  // namespace
-
+}
 vector<GrammarChange> HyleonMaintenanceGrammarChanges() {
   vector<GrammarChange> changes;
   changes.push_back(
@@ -1017,4 +1012,4 @@ vector<GrammarChange> HyleonMaintenanceGrammarChanges() {
   return changes;
 }
 
-}  // namespace duckdb
+}

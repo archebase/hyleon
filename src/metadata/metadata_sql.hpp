@@ -916,7 +916,6 @@ inline constexpr const char* kListRoleMembers =
 inline constexpr const char* kListRoleMembersForMember =
     "SELECT id, role_id, member_id, grantor_id FROM hyleon_role_member "
     "WHERE member_id = $1 ORDER BY role_id";
-inline constexpr const char* kCountRoleMembers = "SELECT count(*) FROM hyleon_role_member";
 inline constexpr const char* kDeleteRoleMember =
     "DELETE FROM hyleon_role_member WHERE role_id = $1 AND member_id = $2";
 
@@ -933,7 +932,6 @@ inline constexpr const char* kListPrivileges =
 inline constexpr const char* kListPrivilegesForRole =
     "SELECT object_type, object_id, role_id, privilege, grantor_id FROM hyleon_privilege "
     "WHERE role_id = $1 ORDER BY object_type, object_id, privilege";
-inline constexpr const char* kCountPrivileges = "SELECT count(*) FROM hyleon_privilege";
 inline constexpr const char* kDeletePrivilegesForObject =
     "DELETE FROM hyleon_privilege WHERE object_type = $1 AND object_id = $2";
 

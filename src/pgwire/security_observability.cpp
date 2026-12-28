@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
-#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -16,27 +15,6 @@
 namespace hyleon::pgwire {
 
 namespace {
-
-struct SecurityObservabilityState {
-  std::uint64_t auth_failures = 0;
-  std::uint64_t auth_successes = 0;
-  std::uint64_t authorization_denials = 0;
-  double acl_query_seconds_sum = 0.0;
-  std::uint64_t acl_query_seconds_count = 0;
-  double acl_query_seconds_max = 0.0;
-  std::map<std::string, std::int64_t, std::less<>> connections_by_role;
-  SecurityCountsProvider counts_provider;
-};
-
-std::mutex& ObservabilityMutex() {
-  static std::mutex mutex;
-  return mutex;
-}
-
-SecurityObservabilityState& ObservabilityState() {
-  static SecurityObservabilityState state;
-  return state;
-}
 
 std::mutex& LogMutex() {
   static std::mutex mutex;
@@ -132,24 +110,6 @@ std::string RedactSqlText(std::string_view sql) {
   return redacted;
 }
 
-SecurityMetricRow CounterRow(const char* metric, std::uint64_t value) {
-  SecurityMetricRow row;
-  row.metric = metric;
-  row.kind = "counter";
-  row.value = static_cast<double>(value);
-  row.details = "{}";
-  return row;
-}
-
-SecurityMetricRow GaugeRow(const char* metric, std::int64_t value) {
-  SecurityMetricRow row;
-  row.metric = metric;
-  row.kind = "gauge";
-  row.value = static_cast<double>(value);
-  row.details = "{}";
-  return row;
-}
-
 }
 
 void LogAuthEvent(bool success, std::string_view role, std::string_view method,
@@ -224,97 +184,6 @@ void LogMetadataStartup(std::int64_t previous_version, std::int64_t current_vers
 
 std::string RedactSqlForLog(std::string_view sql) {
   return RedactSqlText(sql);
-}
-
-void RecordAuthSuccess() {
-  const std::lock_guard<std::mutex> guard(ObservabilityMutex());
-  ObservabilityState().auth_successes++;
-}
-
-void RecordAuthFailure() {
-  const std::lock_guard<std::mutex> guard(ObservabilityMutex());
-  ObservabilityState().auth_failures++;
-}
-
-void RecordAuthorizationDenial() {
-  const std::lock_guard<std::mutex> guard(ObservabilityMutex());
-  ObservabilityState().authorization_denials++;
-}
-
-void RecordAclQuerySeconds(double seconds) {
-  const double observed = seconds < 0.0 ? 0.0 : seconds;
-  const std::lock_guard<std::mutex> guard(ObservabilityMutex());
-  auto& state = ObservabilityState();
-  state.acl_query_seconds_sum += observed;
-  state.acl_query_seconds_count++;
-  if (observed > state.acl_query_seconds_max) {
-    state.acl_query_seconds_max = observed;
-  }
-}
-
-void RecordConnectionOpen(std::string_view role) {
-  const std::lock_guard<std::mutex> guard(ObservabilityMutex());
-  ObservabilityState().connections_by_role[std::string(role)]++;
-}
-
-void RecordConnectionClose(std::string_view role) {
-  const std::lock_guard<std::mutex> guard(ObservabilityMutex());
-  auto& count = ObservabilityState().connections_by_role[std::string(role)];
-  if (count > 0) {
-    count--;
-  }
-}
-
-void SetSecurityCountsProvider(SecurityCountsProvider provider) {
-  const std::lock_guard<std::mutex> guard(ObservabilityMutex());
-  ObservabilityState().counts_provider = std::move(provider);
-}
-
-bool SecurityCountsProviderConfigured() {
-  const std::lock_guard<std::mutex> guard(ObservabilityMutex());
-  return static_cast<bool>(ObservabilityState().counts_provider);
-}
-
-void ResetSecurityObservabilityForTests() {
-  const std::lock_guard<std::mutex> guard(ObservabilityMutex());
-  ObservabilityState() = SecurityObservabilityState{};
-}
-
-std::vector<SecurityMetricRow> SecurityMetricsSnapshot() {
-  SecurityObservabilityState snapshot;
-  {
-    const std::lock_guard<std::mutex> guard(ObservabilityMutex());
-    snapshot = ObservabilityState();
-  }
-  SecurityCounts counts;
-  if (snapshot.counts_provider) {
-    counts = snapshot.counts_provider();
-  }
-  std::vector<SecurityMetricRow> rows;
-  rows.reserve(8 + snapshot.connections_by_role.size());
-  rows.push_back(CounterRow("auth_failures", snapshot.auth_failures));
-  rows.push_back(CounterRow("auth_successes", snapshot.auth_successes));
-  rows.push_back(CounterRow("authorization_denials", snapshot.authorization_denials));
-  SecurityMetricRow acl;
-  acl.metric = "acl_query_seconds";
-  acl.kind = "histogram";
-  acl.value = snapshot.acl_query_seconds_sum;
-  acl.details = duckdb::physical_ai::JsonObjectElements(
-      {{"count", std::to_string(snapshot.acl_query_seconds_count)},
-       {"max", duckdb::physical_ai::JsonDouble(snapshot.acl_query_seconds_max)}});
-  rows.push_back(std::move(acl));
-  rows.push_back(GaugeRow("roles", counts.roles));
-  rows.push_back(GaugeRow("role_members", counts.role_members));
-  rows.push_back(GaugeRow("privileges", counts.privileges));
-  for (const auto& entry : snapshot.connections_by_role) {
-    SecurityMetricRow connection;
-    connection.metric = "connections_by_role";
-    connection.kind = "gauge";
-    connection.value = static_cast<double>(entry.second);
-    connection.details = duckdb::physical_ai::JsonObjectElements({{"role", Quoted(entry.first)}});
-    rows.push_back(std::move(connection));
-  }
-  return rows;
 }
 
 }

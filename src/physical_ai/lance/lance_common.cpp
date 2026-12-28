@@ -322,8 +322,7 @@ bool SplitLanceEndpoint(const string& endpoint, hyleon::pgwire::UriParts& out) {
   return hyleon::pgwire::UriSplit(endpoint, out) && !out.authority.empty();
 }
 
-}  // namespace
-
+}
 string LanceEndpointWithBucket(const string& endpoint, const string& bucket) {
   hyleon::pgwire::UriParts parts;
   if (bucket.empty() || !SplitLanceEndpoint(endpoint, parts)) {
@@ -415,8 +414,7 @@ string LexicallyNormalizedLanceLocation(const string& path, bool leading_separat
   return joined;
 }
 
-}  // namespace
-
+}
 struct LanceStorageOptions {
   vector<string> keys;
   vector<string> values;
@@ -448,8 +446,7 @@ LanceStorageOptions LanceLocationStorageOptions(ClientContext& context, const st
   return environment_options;
 }
 
-}  // namespace
-
+}
 class LanceLocationOptions {
 public:
   LanceLocationOptions(ClientContext& context, const string& path) {
@@ -902,8 +899,7 @@ void ApplyAuthOverrideValue(const Value& value, string& out) {
   }
 }
 
-}  // namespace
-
+}
 namespace {
 
 std::string_view OptionName(const string& name) {
@@ -940,8 +936,7 @@ void ResolveLanceNamespaceAuthFromOptions(ClientContext& context, const string& 
   ApplyLanceNamespaceAuthOverrides(options, out_bearer_token, out_api_key);
 }
 
-}  // namespace
-
+}
 void ResolveLanceNamespaceAuthOverrides(const unordered_map<string, Value>& options,
                                         string& out_bearer_token, string& out_api_key) {
   ApplyLanceNamespaceAuthOverrides(options, out_bearer_token, out_api_key);
@@ -996,8 +991,7 @@ void NormalizeLanceObjectStoreEndpoint(LanceStorageOptions& options, const strin
   options.values[endpoint_index] = LanceEndpointWithBucket(options.values[endpoint_index], bucket);
 }
 
-}  // namespace
-
+}
 string LanceNormalizeObjectOpenScheme(const string& path) {
   auto normalized = LanceNormalizeS3Scheme(path);
   static const string kTosPrefix = "tos://";
@@ -1338,8 +1332,7 @@ string ReadHttpSourceRange(const string& uri, uint64_t offset, uint64_t length) 
   ThrowHttpSourceError(uri, "HTTP " + std::to_string(answer.status));
 }
 
-}  // namespace
-
+}
 LanceObjectLocation ResolveLanceObjectLocation(ClientContext& context, const string& path) {
   if (IsHttpSourceLocation(path)) {
     LanceObjectLocation location;
@@ -1365,8 +1358,7 @@ string TakeObjectBytes(uint8_t* data, size_t length, const string& uri, const ch
   return bytes;
 }
 
-}  // namespace
-
+}
 string ReadLanceObject(const LanceObjectLocation& location) {
   if (IsHttpSourceLocation(location.uri)) {
     return ReadHttpSource(location.uri);
@@ -1412,8 +1404,7 @@ string LanceLocationSecretType(const string& resolved_location) {
   return LanceUriHasS3Scheme(resolved_location) ? "s3" : string();
 }
 
-}  // namespace
-
+}
 struct LanceListingParameter {
   const char* lance_name;
   const char* duckdb_name;
@@ -1551,8 +1542,7 @@ unique_ptr<KeyValueSecret> BuildLanceFileSystemSecret(ClientContext& context,
   return secret;
 }
 
-}  // namespace
-
+}
 void RegisterLanceLocationCredentials(ClientContext& context, const string& location) {
   auto resolved_location = LanceNormalizeObjectOpenScheme(location);
   if (LanceLocationSecretType(resolved_location).empty()) {
@@ -1607,8 +1597,7 @@ void RegisterLanceDeploymentSecret(ClientContext& context, const LanceCatalogLoc
       OnCreateConflict::REPLACE_ON_CONFLICT, SecretPersistType::DEFAULT);
 }
 
-}  // namespace
-
+}
 void RegisterLanceDeploymentCredentials(ClientContext& context, const string& catalog_name,
                                         const string& location) {
   auto resolved_location = LanceNormalizeObjectOpenScheme(location);
@@ -1740,8 +1729,7 @@ bool TryLanceNamespaceTableCall(const LanceNamespaceTarget& target, const string
   return true;
 }
 
-}  // namespace
-
+}
 bool TryLanceNamespaceDescribeTable(ClientContext& context, const LanceNamespaceTarget& target,
                                     const string& table_id, LanceNamespaceTableDescription& out) {
   (void)context;
@@ -1848,8 +1836,7 @@ LanceDatasetHandle OpenDirNamespaceDataset(void* session, const string& root,
   return LanceDatasetHandle::Adopt(dataset, out_table_uri);
 }
 
-}  // namespace
-
+}
 LanceDatasetHandle LanceOpenDatasetInDirNamespace(ClientContext& context, const string& root,
                                                   const string& table_id,
                                                   const vector<string>& option_keys,
@@ -2207,8 +2194,7 @@ void ReflectConstraints(ClientContext& context, const string& text,
   }
 }
 
-}  // namespace
-
+}
 vector<bool> LanceColumnNullability(const ColumnList& columns,
                                     const vector<unique_ptr<Constraint>>& constraints) {
   vector<bool> nullable(columns.LogicalColumnCount(), true);
@@ -2384,8 +2370,7 @@ string LanceCommentText(const Value& comment) {
   return comment.DefaultCastAs(LogicalType::VARCHAR).GetValue<string>();
 }
 
-}  // namespace
-
+}
 void LanceUpdateTableComment(void* dataset, const string& display_uri, const Value& comment) {
   const string text = LanceCommentText(comment);
   const int32_t rc = lance_dataset_update_table_metadata(dataset, LANCE_COMMENT_METADATA_KEY,
@@ -2483,8 +2468,7 @@ void PopulateColumnsFromArrowSchema(ClientContext& context, ArrowSchema& schema,
                                 out_constraints);
 }
 
-}  // namespace
-
+}
 void LancePopulateColumnsFromDataset(ClientContext& context, void* dataset, ColumnList& out_columns,
                                      vector<unique_ptr<Constraint>>* out_constraints,
                                      vector<string>* out_coerced_columns) {
@@ -2662,4 +2646,4 @@ unique_ptr<LanceStreamLocalState> LanceStreamInitLocalState(ExecutionContext& co
   }
   return result;
 }
-}  // namespace duckdb
+}
