@@ -1,4 +1,4 @@
-#include "coordinator/coordinator.hpp"
+#include "hyleon_server/coordinator.hpp"
 
 #include <algorithm>
 #include <chrono>

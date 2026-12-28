@@ -6,10 +6,10 @@
 #include <string>
 #include <thread>
 
-#include "coordinator/config.hpp"
-#include "coordinator/pod_client.hpp"
-#include "coordinator/task_store.hpp"
-#include "coordinator/worker_pod_template.hpp"
+#include "hyleon_server/pod_client.hpp"
+#include "hyleon_server/serverless_config.hpp"
+#include "hyleon_server/task_store.hpp"
+#include "hyleon_server/worker_pod_template.hpp"
 
 namespace hyleon::coordinator {
 

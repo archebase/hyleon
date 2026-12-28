@@ -5,8 +5,8 @@
 #include <string>
 #include <vector>
 
-#include "coordinator/config.hpp"
-#include "coordinator/worker_pod_template.hpp"
+#include "hyleon_server/serverless_config.hpp"
+#include "hyleon_server/worker_pod_template.hpp"
 
 namespace hyleon::coordinator {
 

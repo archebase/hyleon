@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 
+#include "hyleon_server/serverless_config.hpp"
 #include "metadata/metadata_store.hpp"
 #include "pgwire/server.hpp"
 
@@ -49,6 +50,12 @@ struct CatalogConfig {
   }
 };
 
+struct ServerlessConfig {
+  bool enabled = false;
+  coordinator::CoordinatorConfig coordinator;
+  worker::WorkerConfig worker;
+};
+
 struct ServerConfig {
   pgwire::ServerConfig wire;
   metadata::MetadataConfig metadata;
@@ -62,6 +69,7 @@ struct ServerConfig {
   EngineConfig engine;
   TransactionConfig transaction;
   CacheConfig cache;
+  ServerlessConfig serverless;
 };
 
 namespace config_key {
@@ -72,6 +80,7 @@ inline constexpr std::string_view kSession = "session";
 inline constexpr std::string_view kEngine = "engine";
 inline constexpr std::string_view kTransaction = "transaction";
 inline constexpr std::string_view kCache = "cache";
+inline constexpr std::string_view kServerless = "serverless";
 
 inline constexpr std::string_view kServerHost = "host";
 inline constexpr std::string_view kServerPort = "port";
@@ -117,8 +126,37 @@ inline constexpr std::string_view kSessionTimezone = "timezone";
 constexpr std::array<std::string_view, 2> kSessionKeys = {
     {kSessionServerVersion, kSessionTimezone}};
 
-constexpr std::array<std::string_view, 8> kSections = {
-    {kServer, kAuth, kMetadata, kCatalog, kSession, kEngine, kTransaction, kCache}};
+constexpr std::array<std::string_view, 9> kSections = {
+    {kServer, kAuth, kMetadata, kCatalog, kSession, kEngine, kTransaction, kCache, kServerless}};
+
+inline constexpr std::string_view kServerlessEnabled = "enabled";
+inline constexpr std::string_view kServerlessKubernetes = "kubernetes";
+inline constexpr std::string_view kServerlessCoordinator = "coordinator";
+inline constexpr std::string_view kServerlessWorker = "worker";
+constexpr std::array<std::string_view, 4> kServerlessKeys = {
+    {kServerlessEnabled, kServerlessKubernetes, kServerlessCoordinator, kServerlessWorker}};
+
+inline constexpr std::string_view kKubernetesKubeconfig = "kubeconfig";
+inline constexpr std::string_view kKubernetesApiServer = "api_server";
+inline constexpr std::string_view kKubernetesNamespace = "namespace";
+constexpr std::array<std::string_view, 3> kKubernetesKeys = {
+    {kKubernetesKubeconfig, kKubernetesApiServer, kKubernetesNamespace}};
+
+inline constexpr std::string_view kCoordinatorWorkerPodTemplateFile = "worker_pod_template_file";
+inline constexpr std::string_view kCoordinatorMaxWorkerPods = "max_worker_pods";
+inline constexpr std::string_view kCoordinatorBatchSize = "batch_size";
+inline constexpr std::string_view kCoordinatorReconcileIntervalMs = "reconcile_interval_ms";
+inline constexpr std::string_view kCoordinatorPlanTimeoutMs = "plan_timeout_ms";
+constexpr std::array<std::string_view, 5> kCoordinatorKeys = {
+    {kCoordinatorWorkerPodTemplateFile, kCoordinatorMaxWorkerPods, kCoordinatorBatchSize,
+     kCoordinatorReconcileIntervalMs, kCoordinatorPlanTimeoutMs}};
+
+inline constexpr std::string_view kWorkerPodName = "pod_name";
+inline constexpr std::string_view kWorkerBatchSize = "batch_size";
+inline constexpr std::string_view kWorkerTaskTimeoutMs = "task_timeout_ms";
+inline constexpr std::string_view kWorkerIdleTimeoutMs = "idle_timeout_ms";
+constexpr std::array<std::string_view, 4> kWorkerKeys = {
+    {kWorkerPodName, kWorkerBatchSize, kWorkerTaskTimeoutMs, kWorkerIdleTimeoutMs}};
 
 inline constexpr std::string_view kCacheWriterCacheEnabled = "writer_cache_enabled";
 inline constexpr std::string_view kCacheWriterCacheMaxEntries = "writer_cache_max_entries";
