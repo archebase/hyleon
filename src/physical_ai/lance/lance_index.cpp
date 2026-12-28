@@ -271,17 +271,17 @@ unique_ptr<FunctionData> LanceDropIndexNamedBind(ClientContext& context,
                                                  vector<LogicalType>& return_types,
                                                  vector<Identifier>& names) {
   if (input.inputs.size() != 2) {
-    throw BinderException("__hyleon_drop_index requires 2 inputs");
+    throw BinderException("DROP INDEX requires an index name");
   }
   for (const auto& i : input.inputs) {
     if (i.IsNull()) {
-      throw BinderException("__hyleon_drop_index inputs cannot be NULL");
+      throw BinderException("DROP INDEX inputs cannot be NULL");
     }
   }
   auto index_name = physical_ai::ArgumentString(input, 0, "bind");
   auto if_exists = physical_ai::ArgumentCastBool(input, 1, "bind");
   if (index_name.empty()) {
-    throw BinderException("__hyleon_drop_index index name cannot be empty");
+    throw BinderException("DROP INDEX index name cannot be empty");
   }
 
   string catalog;
@@ -768,11 +768,6 @@ ParserExtension LanceIndexParserExtension() {
 void RegisterLanceIndex([[maybe_unused]] DBConfig& config, ExtensionLoader& loader) {
   physical_ai::InstallStatementParserExtension(
       physical_ai::StatementParserExtension(LanceIndexPlan), LanceIndexPlan);
-
-  auto drop_named = LanceDropIndexNamedTableFunction();
-  CreateTableFunctionInfo drop_named_info(std::move(drop_named));
-  drop_named_info.internal = true;
-  loader.RegisterFunction(std::move(drop_named_info));
 
   TableFunctionSet index_list_set("__hyleon_index_list");
   index_list_set.AddFunction(HyleonIndexListTableFunction());

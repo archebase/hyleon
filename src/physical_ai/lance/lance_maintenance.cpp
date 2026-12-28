@@ -456,7 +456,7 @@ unique_ptr<FunctionData> LanceMaintenanceBind(ClientContext& context, TableFunct
   string input_str;
   if (!all_tables) {
     dataset_uri = ResolveLanceDatasetUri(context, physical_ai::Argument(input, 0, "bind"),
-                                         "__lance_maintenance");
+                                         LanceMaintenanceStatementName(op));
     input_str = physical_ai::ArgumentString(input, 0, "bind");
     CheckLanceTableWritable(context, input_str, LanceMaintenanceStatementName(op));
     CheckLanceDatasetPathWritable(context, dataset_uri, LanceMaintenanceStatementName(op));
@@ -752,8 +752,6 @@ ParserExtensionPlanResult LanceMaintenancePlan([[maybe_unused]] ParserExtensionI
 }
 
 void RegisterLanceMaintenance(ExtensionLoader& loader) {
-  loader.RegisterFunction(LanceInternalCompactTableFunction());
-  loader.RegisterFunction(LanceInternalCleanupTableFunction());
   loader.RegisterFunction(HyleonTransactionGcTableFunction());
 }
 

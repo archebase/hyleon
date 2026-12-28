@@ -949,54 +949,6 @@ unique_ptr<FunctionData> LanceScanDeserialize(Deserializer& deserializer,
   return result;
 }
 
-unique_ptr<FunctionData> LanceNamespaceScanBind(ClientContext& context,
-                                                TableFunctionBindInput& input,
-                                                vector<LogicalType>& return_types,
-                                                vector<Identifier>& names) {
-  if (input.inputs.size() < 2 ||
-      physical_ai::Argument(input, 0, "LanceNamespaceScanBind").IsNull() ||
-      physical_ai::Argument(input, 1, "LanceNamespaceScanBind").IsNull()) {
-    throw InvalidInputException("Lance namespace scan requires (endpoint, table_id[, delimiter])");
-  }
-
-  auto endpoint = physical_ai::ArgumentCastString(input, 0, "LanceNamespaceScanBind");
-  auto table_id = physical_ai::ArgumentCastString(input, 1, "LanceNamespaceScanBind");
-  string delimiter;
-  if (input.inputs.size() >= 3 &&
-      !physical_ai::Argument(input, 2, "LanceNamespaceScanBind").IsNull()) {
-    delimiter = physical_ai::ArgumentCastString(input, 2, "LanceNamespaceScanBind");
-  }
-
-  auto result = make_uniq<LanceScanBindData>();
-  result->file_path = physical_ai::JoinUrlPath(endpoint, table_id);
-
-  result->explain_verbose = LanceReadExplainVerbose(input);
-
-  LanceNamespaceTarget target;
-  target.endpoint = endpoint;
-  target.delimiter = delimiter;
-  ResolveLanceNamespaceAuth(context, endpoint, input.named_parameters, target.bearer_token,
-                            target.api_key);
-
-  string table_uri;
-  result->dataset_entry = LanceGetOrOpenDatasetEntryInNamespace(
-      context, target, table_id, table_uri, &result->dataset_cache_hit);
-  result->dataset = result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
-  if (!table_uri.empty()) {
-    result->file_path = table_uri;
-  }
-  if (result->dataset == nullptr) {
-    throw IOException("Failed to open Lance dataset via namespace: " + result->file_path +
-                      LanceFormatErrorSuffix());
-  }
-  result->mem_wal_enabled = LanceDatasetMemWalEnabled(result->dataset);
-
-  LanceLoadScanSchema(context, *result);
-  LanceAssignNames(names, result->names);
-  return_types = result->types;
-  return result;
-}
-
 void LanceBuildScanColumns(LanceScanGlobalState& scan_state, const LanceScanBindData& bind_data,
                            TableFunctionInitInput& input) {
   scan_state.projection_ids = input.projection_ids;
@@ -3993,31 +3945,6 @@ void RegisterLanceScan(ExtensionLoader& loader) {
   CreateTableFunctionInfo scan_info(std::move(internal_scan));
   scan_info.internal = true;
   loader.RegisterFunction(std::move(scan_info));
-
-  CreateTableFunctionInfo table_scan_info(LanceTableScanFunction());
-  table_scan_info.internal = true;
-  loader.RegisterFunction(std::move(table_scan_info));
-
-  TableFunction internal_namespace_scan(
-      "__lance_namespace_scan", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-      LanceScanFunc, LanceNamespaceScanBind, LanceScanInitGlobal, LanceScanLocalInit);
-  AddLanceKeywordParameter(internal_namespace_scan.GetSignature(), "explain_verbose",
-                           LogicalType::BOOLEAN);
-  AddLanceKeywordParameter(internal_namespace_scan.GetSignature(), "token", LogicalType::VARCHAR);
-  AddLanceKeywordParameter(internal_namespace_scan.GetSignature(), "bearer_token",
-                           LogicalType::VARCHAR);
-  AddLanceKeywordParameter(internal_namespace_scan.GetSignature(), "api_key", LogicalType::VARCHAR);
-  ConfigureLanceScanFunction(internal_namespace_scan);
-
-  CreateTableFunctionInfo internal_info(std::move(internal_namespace_scan));
-  internal_info.internal = true;
-  internal_info.on_conflict = OnCreateConflict::ALTER_ON_CONFLICT;
-  loader.RegisterFunction(std::move(internal_info));
-
-  TableFunction exec_fun = LanceExecFunction();
-  CreateTableFunctionInfo exec_info(std::move(exec_fun));
-  exec_info.internal = true;
-  loader.RegisterFunction(std::move(exec_info));
 }
 
 }

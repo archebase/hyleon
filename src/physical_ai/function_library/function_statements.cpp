@@ -585,38 +585,6 @@ void ListFunctionsExec(ClientContext& context, TableFunctionInput& input, DataCh
   output.CheckCardinality(row);
 }
 
-struct RestoreBindData : public TableFunctionData {};
-
-unique_ptr<FunctionData> RestoreBind([[maybe_unused]] ClientContext& context,
-                                     [[maybe_unused]] TableFunctionBindInput& input,
-                                     vector<LogicalType>& return_types, vector<Identifier>& names) {
-  return_types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
-                  LogicalType::BIGINT};
-  names = {"restored", "disabled", "changed", "skipped"};
-  return make_uniq<RestoreBindData>();
-}
-
-void RestoreExec(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-  auto& state = input.global_state->Cast<RunOnceState>();
-  if (state.done) {
-    output.CheckCardinality(0);
-    return;
-  }
-  state.done = true;
-  const auto result = RestoreRegisteredFunctions(DatabaseInstance::GetDatabase(context));
-  output.data[0].Append(Value::BIGINT(static_cast<int64_t>(result.restored)));
-  output.data[1].Append(Value::BIGINT(static_cast<int64_t>(result.disabled)));
-  output.data[2].Append(Value::BIGINT(static_cast<int64_t>(result.changed)));
-  output.data[3].Append(Value::BIGINT(static_cast<int64_t>(result.skipped)));
-  output.CheckCardinality(1);
-}
-
-TableFunction HyleonRestoreFunctionsTableFunction() {
-  vector<LogicalType> const arguments;
-  return {Identifier("__hyleon_restore_functions"), arguments, RestoreExec, RestoreBind,
-          RunOnceInit};
-}
-
 TableFunction HyleonFunctionsTableFunction() {
   vector<LogicalType> const arguments;
   return {Identifier("hyleon_functions"), arguments, ListFunctionsExec, ListFunctionsBind,
@@ -693,10 +661,7 @@ void InitializeHyleonFunctionPlan() {
 
 void RegisterHyleonFunctionStatements(ExtensionLoader& loader) {
   InitializeHyleonFunctionPlan();
-  loader.RegisterFunction(HyleonCreateFunctionTableFunction());
-  loader.RegisterFunction(HyleonDropFunctionTableFunction());
   loader.RegisterFunction(HyleonFunctionsTableFunction());
-  loader.RegisterFunction(HyleonRestoreFunctionsTableFunction());
 }
 
 void RegisterHyleonFunctionOptions(DatabaseInstance& db) {

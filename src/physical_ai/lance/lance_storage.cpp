@@ -3003,27 +3003,44 @@ namespace {
 
 shared_ptr<LanceRegistryCatalog> ResolveLanceAttachRegistry(ClientContext& context,
                                                             const string& attach_path,
-                                                            AttachInfo& info) {
+                                                            AttachInfo& info,
+                                                            string& resolved_path) {
   const auto option = info.options.find("hyleon_catalog_id");
-  if (option == info.options.end()) {
+  if (option != info.options.end()) {
+    const auto catalog_id = option->second.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+    LanceRegistryCatalog registered;
+    if (!TryReadLanceRegistryCatalogById(context, catalog_id, registered)) {
+      throw InvalidInputException(
+          "The metadata store does not hold catalog %lld, so its tables cannot be listed",
+          catalog_id);
+    }
+    if (NormalizeLanceStorageLocation(registered.location) !=
+        NormalizeLanceStorageLocation(attach_path)) {
+      throw InvalidInputException(
+          "Catalog %s is registered at %s, not at %s; a catalog is attached at the location it is "
+          "registered with",
+          registered.name, registered.location, attach_path);
+    }
+    if (!registered.RegistryBacked()) {
+      return nullptr;
+    }
+    return make_shared_ptr<LanceRegistryCatalog>(std::move(registered));
+  }
+  const auto name_option = info.options.find("hyleon_catalog_name");
+  if (name_option == info.options.end()) {
     return nullptr;
   }
-  const auto catalog_id = option->second.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+  const auto catalog_name =
+      name_option->second.DefaultCastAs(LogicalType::VARCHAR).GetValue<string>();
   LanceRegistryCatalog registered;
-  if (!TryReadLanceRegistryCatalogById(context, catalog_id, registered)) {
-    throw InvalidInputException(
-        "The metadata store does not hold catalog "
-        "%lld, so its tables cannot be listed",
-        catalog_id);
+  if (!TryReadLanceRegistryCatalog(context, catalog_name, registered)) {
+    if (attach_path.empty()) {
+      throw InvalidInputException(
+          "Catalog %s is not in the metadata store and no location was given", catalog_name);
+    }
+    return nullptr;
   }
-  if (NormalizeLanceStorageLocation(registered.location) !=
-      NormalizeLanceStorageLocation(attach_path)) {
-    throw InvalidInputException(
-        "Catalog %s is registered at %s, not at %s; a "
-        "catalog is attached at the location it is "
-        "registered with",
-        registered.name, registered.location, attach_path);
-  }
+  resolved_path = registered.location;
   if (!registered.RegistryBacked()) {
     return nullptr;
   }
@@ -3112,7 +3129,7 @@ unique_ptr<Catalog> LanceStorageAttach(
     ClientContext& context, AttachedDatabase& db, const string& name, AttachInfo& info,
     AttachOptions& attach_options) {
   for (const auto* option : {"endpoint", "delimiter", "header", "bearer_token", "api_key",
-                             "lance_read_only", "hyleon_catalog_id"}) {
+                             "lance_read_only", "hyleon_catalog_id", "hyleon_catalog_name"}) {
     attach_options.options.erase(option);
   }
 
@@ -3126,8 +3143,10 @@ unique_ptr<Catalog> LanceStorageAttach(
   }
 
   auto attach_path = info.path;
+  string resolved_attach_path = attach_path;
+  auto registry = ResolveLanceAttachRegistry(context, attach_path, info, resolved_attach_path);
+  attach_path = std::move(resolved_attach_path);
   RegisterLanceDeploymentCredentials(context, name, attach_path);
-  auto registry = ResolveLanceAttachRegistry(context, attach_path, info);
   auto endpoint = FindLanceNamespaceOption(info, "endpoint");
   auto delimiter = FindLanceNamespaceOption(info, "delimiter");
   auto headers_tsv = LanceNamespaceHeaders(info);

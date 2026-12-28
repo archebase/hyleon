@@ -94,14 +94,16 @@ TEST_CASE("MemWAL duplicate primary key check fails when the spill directory is 
   REQUIRE((spill_failure.find("Failed to check duplicate primary key rows") != std::string::npos));
 }
 
-TEST_CASE("Internal maintenance names a dataset path that has no catalog table entry",
+TEST_CASE("Maintenance names a dataset path that has no catalog table entry",
           "[lance_maintenance]") {
   PlanFixture fixture("lance_maintenance_path_target");
   auto& db = fixture.Db();
   const auto dataset = fixture.Quoted("ds.lance");
   Execute(db, "COPY (SELECT 1::BIGINT AS id) TO " + dataset + " (FORMAT lance, mode 'create')");
-  REQUIRE((QueryRowsAsText(db, "SELECT Operation FROM __lance_compact_files(" + dataset +
-                                   ", '{}')") == std::vector<std::string>{"optimize"}));
-  REQUIRE((QueryRowsAsText(db, "SELECT Operation FROM __lance_cleanup_old_versions(" + dataset +
-                                   ", '{}')") == std::vector<std::string>{"vacuum"}));
+  const auto optimize = QueryRowsAsText(db, "OPTIMIZE " + dataset);
+  REQUIRE((!optimize.empty()));
+  REQUIRE((optimize.front().rfind("optimize|", 0) == 0));
+  const auto vacuum = QueryRowsAsText(db, "VACUUM " + dataset);
+  REQUIRE((!vacuum.empty()));
+  REQUIRE((vacuum.front().rfind("vacuum|", 0) == 0));
 }

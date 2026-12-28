@@ -6,9 +6,9 @@ import contextlib
 from pathlib import Path
 
 from . import _native
-from ._errors import HyleonError, ConfigurationError, InvalidInputException, error_from_message
+from ._errors import HyleonError, InvalidInputException, error_from_message
 from ._params import placeholder_count, validate_params
-from ._profiles import Catalog, apply_s3_environment, resolve_config
+from ._profiles import apply_s3_environment, resolve_config
 
 _USING_LANCE_ATTACH = "(TYPE LANCE, READ_ONLY false, LANCE_READ_ONLY {lance_read_only})"
 
@@ -213,37 +213,12 @@ class Connection:
             self._run_setup(statement)
         self._authenticate()
         for catalog in config.catalogs:
-            self._run_setup(_attach_statement(self._resolve_catalog(catalog)))
-
-    def _resolve_catalog(self, catalog):
-        """Resolve a catalog from the metadata store when it is registered there.
-
-        The server attaches every catalog with HYLEON_CATALOG_ID so table names and
-        snapshots come from the metadata store, not from the Lance directory
-        listing. A location is only needed when the registry does not know the
-        catalog yet (a local or not yet registered catalog).
-        """
-        if self._config.metadata_backend != "postgres":
-            return catalog
-        rows = self._setup_query(
-            "SELECT id, location FROM __hyleon_database_list() WHERE database_name = "
-            + _quote_literal(catalog.name)
-        ).to_pylist()
-        if rows:
-            resolved = rows[0]
-            location = str(resolved["location"]) if resolved["location"] is not None else None
-            return Catalog(
-                name=catalog.name,
-                location=location,
-                read_only=catalog.read_only,
-                catalog_id=int(resolved["id"]),
+            self._run_setup(
+                _attach_statement(
+                    catalog, resolve_catalog_name=config.metadata_backend == "postgres"
+                )
             )
-        if catalog.location is None:
-            raise ConfigurationError(
-                f"catalog {catalog.name!r} is not in the metadata store and has no location; "
-                "register the catalog or pass location=..."
             )
-        return catalog
 
     def _run_setup(self, statement):
         try:
@@ -353,27 +328,27 @@ def _setup_statements(config):
     return statements
 
 
-def _attach_statement(catalog):
+def _attach_statement(catalog, resolve_catalog_name=False):
     """ATTACH a catalog, with the registry id when the metadata backend gave one.
 
-    HYLEON_CATALOG_ID is what the Hyleon server sends, and it is the difference
-    between reading the table metadata from the metadata store and listing the
-    Lance directory: without it a renamed table is invisible and the engine has
-    no registry statistics to prune with.
+    HYLEON_CATALOG_ID is what the Hyleon server sends. When only a catalog name
+    is known, HYLEON_CATALOG_NAME makes the engine resolve the registry row
+    during ATTACH. Without either option the engine attaches the location as a
+    Lance directory and has no registry metadata.
     """
+    location = "" if catalog.location is None else catalog.location
     if catalog.catalog_id is None:
-        return "ATTACH IF NOT EXISTS {location} AS {name} {options}".format(
-            location=_quote_literal(catalog.location),
-            name=_quote_identifier(catalog.name),
-            options=_USING_LANCE_ATTACH.format(
-                lance_read_only="true" if catalog.read_only else "false"
-            ),
+        options = _USING_LANCE_ATTACH.format(
+            lance_read_only="true" if catalog.read_only else "false"
         )
+        if resolve_catalog_name:
+            options = options[:-1] + f", HYLEON_CATALOG_NAME {_quote_literal(catalog.name)})"
+        return f"ATTACH IF NOT EXISTS {_quote_literal(location)} AS {_quote_identifier(catalog.name)} {options}"
     return (
         "ATTACH IF NOT EXISTS {location} AS {name} (TYPE LANCE, READ_ONLY false, "
         "LANCE_READ_ONLY {lance_read_only}, HYLEON_CATALOG_ID {catalog_id})"
     ).format(
-        location=_quote_literal(catalog.location),
+        location=_quote_literal(location),
         name=_quote_identifier(catalog.name),
         lance_read_only="true" if catalog.read_only else "false",
         catalog_id=int(catalog.catalog_id),

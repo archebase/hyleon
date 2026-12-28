@@ -21,10 +21,6 @@ SELECT reltuples, fragments > 0 AS has_fragments, disk_bytes > 0 AS has_bytes,
 FROM pg_catalog.pg_class
 WHERE oid = 'public.events'::regclass;
 
-SELECT row_count = 3 AS mem_wal_row_count,
-       fragment_count > 0 AS mem_wal_fragment_count
-FROM __hyleon_analyze_table('stats_db', 'public', 'events');
-
 -- ANALYZE does not collect or store column statistics, so pg_stats is not provided.
 \set VERBOSITY sqlstate
 SELECT count(*) FROM pg_catalog.pg_stats;
@@ -104,7 +100,9 @@ WHERE oid = 'public.replaced'::regclass;
 COPY (SELECT 'corrupt'::VARCHAR AS garbage)
 TO '/tmp/hyleon-pg-regress/scratch/catalog_statistics/stats_db/broken.lance/_versions/1.manifest' (FORMAT csv, header false);
 
+\set VERBOSITY sqlstate
 CREATE TABLE stats_db.public.broken LOCATION 'broken.lance';
+\set VERBOSITY default
 
 ANALYZE TABLE stats_db.public.broken;
 

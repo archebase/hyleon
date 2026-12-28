@@ -277,10 +277,6 @@ ParserExtensionPlanResult HyleonAnalyzePlan([[maybe_unused]] ParserExtensionInfo
   return result;
 }
 
-void RegisterHyleonAnalyzeStatements(ExtensionLoader& loader) {
-  loader.RegisterFunction(HyleonInternalAnalyzeTableFunction());
-}
-
 void InitializeHyleonAnalyzePlan() {
   physical_ai::InstallStatementParserExtension(
       physical_ai::StatementParserExtension(HyleonAnalyzePlan), HyleonAnalyzePlan);

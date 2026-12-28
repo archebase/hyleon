@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include "duckdb/main/database.hpp"
+#include "function_library/function_statements.hpp"
 #include "metadata/metadata_store.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/scram.hpp"
@@ -15,29 +17,6 @@
 
 namespace hyleon::server {
 namespace {
-
-[[nodiscard]] FunctionRestore ReadFunctionRestore(duckdb::QueryResult& result) {
-  FunctionRestore restore;
-  if (result.HasError()) {
-    restore.ok = false;
-    restore.error = hyleon::pgwire::DescribeFailure(result.GetErrorObject()).message;
-    return restore;
-  }
-  const auto chunk = result.Fetch();
-  if (!chunk || chunk->size() == 0) {
-    restore.ok = false;
-    restore.error = "the function library restore query returned no row";
-    return restore;
-  }
-  const auto count = [&](duckdb::idx_t column) {
-    return static_cast<duckdb::idx_t>(chunk->GetValue(column, 0).GetValue<int64_t>());
-  };
-  restore.restored = count(0);
-  restore.disabled = count(1);
-  restore.changed = count(2);
-  restore.skipped = count(3);
-  return restore;
-}
 
 bool ReadBootstrapPasswordFile(const std::string& path, std::string& password, std::string& error) {
   std::ifstream file(path, std::ios::binary);
@@ -156,15 +135,25 @@ BootstrapOutcome BootstrapSuperuser(metadata::MetadataStore& store, const Bootst
 }
 
 FunctionRestore RestoreFunctionLibrary(duckdb::Connection& connection) {
-  auto result = connection.Query(
-      "SELECT restored, disabled, changed, skipped FROM __hyleon_restore_functions()");
-  if (!result) {
-    FunctionRestore restore;
+  FunctionRestore restore;
+  try {
+    const auto result = duckdb::RestoreRegisteredFunctions(
+        duckdb::DatabaseInstance::GetDatabase(*connection.context));
+    restore.restored = result.restored;
+    restore.disabled = result.disabled;
+    restore.changed = result.changed;
+    restore.skipped = result.skipped;
+  } catch (...) {
+    const std::exception_ptr thrown = std::current_exception();
+    if (hyleon::pgwire::IsFatalException(thrown)) {
+      std::rethrow_exception(thrown);
+    }
     restore.ok = false;
-    restore.error = hyleon::pgwire::DescribeFailure(result.get()).message;
-    return restore;
+    restore.error =
+        hyleon::pgwire::DescribeCaughtException("the function library could not be restored")
+            .message;
   }
-  return ReadFunctionRestore(*result);
+  return restore;
 }
 
 SessionCatalog SelectSessionCatalog(const std::string& default_catalog,

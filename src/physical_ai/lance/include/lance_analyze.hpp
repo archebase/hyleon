@@ -5,7 +5,6 @@
 
 namespace duckdb {
 
-void RegisterHyleonAnalyzeStatements(ExtensionLoader& loader);
 void InitializeHyleonAnalyzePlan();
 
 }
