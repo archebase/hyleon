@@ -1023,7 +1023,7 @@ void Server::SharedState::HandleClient(int client_fd) {
   options.timezone = config_.timezone;
   options.grammar_extensions = config_.grammar_extensions;
   options.max_streaming_buffer_size = config_.max_streaming_buffer_size;
-  options.maintenance_handler = config_.maintenance_handler;
+  options.extension_statement_handler = config_.extension_statement_handler;
   std::string startup_option_error;
   options.startup_options = ParseStartupOptions(startup.Parameter("options"), startup_option_error);
   if (!startup_option_error.empty()) {

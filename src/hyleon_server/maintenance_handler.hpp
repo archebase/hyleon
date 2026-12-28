@@ -4,16 +4,17 @@
 #include <string_view>
 
 #include "hyleon_server/maintenance_controller.hpp"
-#include "pgwire/maintenance.hpp"
+#include "pgwire/extension_statement.hpp"
 
 namespace hyleon::server {
 
-class ServerMaintenanceHandler final : public pgwire::MaintenanceHandler {
+class ServerMaintenanceHandler final : public pgwire::ExtensionStatementHandler {
 public:
   explicit ServerMaintenanceHandler(maintenance::MaintenanceController& controller);
 
-  pgwire::MaintenanceStatementInfo Inspect(std::string_view sql) const override;
-  pgwire::MaintenanceOutcome Execute(std::string_view sql, std::string_view catalog) override;
+  pgwire::ExtensionStatementInfo Inspect(std::string_view sql) const override;
+  pgwire::ExtensionStatementOutcome Execute(std::string_view sql,
+                                            std::string_view catalog) override;
 
 private:
   maintenance::MaintenanceController& controller_;

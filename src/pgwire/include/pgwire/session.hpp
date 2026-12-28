@@ -15,7 +15,7 @@
 
 #include "pgwire/buffer.hpp"
 #include "pgwire/copy.hpp"
-#include "pgwire/maintenance.hpp"
+#include "pgwire/extension_statement.hpp"
 #include "pgwire/pg_compat.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/values.hpp"
@@ -39,7 +39,7 @@ struct SessionOptions {
   std::vector<std::string> grammar_extensions;
   std::string max_streaming_buffer_size;
   std::vector<std::pair<std::string, std::string>> startup_options;
-  std::shared_ptr<MaintenanceHandler> maintenance_handler;
+  std::shared_ptr<ExtensionStatementHandler> extension_statement_handler;
 };
 
 class ConnectionLost : public ProtocolError {
@@ -148,8 +148,8 @@ private:
           metadata_deferred(other.metadata_deferred),
           writes(other.writes),
           session_variable(other.session_variable),
-          maintenance(other.maintenance),
-          maintenance_command_tag(other.maintenance_command_tag),
+          extension_statement(other.extension_statement),
+          extension_command_tag(other.extension_command_tag),
           copy_out(other.copy_out),
           copy_in(other.copy_in) {
       text = StatementText(sql);
@@ -168,8 +168,8 @@ private:
         metadata_deferred = other.metadata_deferred;
         writes = other.writes;
         session_variable = other.session_variable;
-        maintenance = other.maintenance;
-        maintenance_command_tag = other.maintenance_command_tag;
+        extension_statement = other.extension_statement;
+        extension_command_tag = other.extension_command_tag;
         copy_out = other.copy_out;
         copy_in = other.copy_in;
         text = StatementText(sql);
@@ -191,8 +191,8 @@ private:
     bool metadata_deferred = false;
     bool writes = false;
     bool session_variable = false;
-    bool maintenance = false;
-    std::string maintenance_command_tag;
+    bool extension_statement = false;
+    std::string extension_command_tag;
     bool copy_out = false;
     bool copy_in = false;
   };
@@ -242,10 +242,10 @@ private:
   bool RejectRewriteFailure(const std::optional<FailureReport>& table_columns_failure,
                             const std::string& scope_error, MessageSink& sink);
   bool PrepareStatement(const StatementText& text, Statement& statement, MessageSink& sink);
-  bool PrepareMaintenanceStatement(std::string_view sql, Statement& statement) const;
-  enum class MaintenanceAttempt : uint8_t { kNotHandled, kHandled, kFailed };
-  MaintenanceAttempt TryMaintenanceStatement(std::string_view sql, const StatementText& text,
-                                             MessageSink& sink);
+  bool PrepareExtensionStatement(std::string_view sql, Statement& statement) const;
+  enum class ExtensionStatementAttempt : uint8_t { kNotHandled, kHandled, kFailed };
+  ExtensionStatementAttempt TryExtensionStatement(std::string_view sql, const StatementText& text,
+                                                  MessageSink& sink);
   [[nodiscard]] std::string CurrentCatalog() const;
   bool RunStatement(Statement& statement, duckdb::vector<duckdb::Value>& values,
                     const std::vector<int16_t>& result_formats, MessageSink& sink);

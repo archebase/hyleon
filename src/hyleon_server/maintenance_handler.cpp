@@ -110,8 +110,8 @@ void AppendResultText(const std::string& text, std::string& header,
 ServerMaintenanceHandler::ServerMaintenanceHandler(maintenance::MaintenanceController& controller)
     : controller_(controller) {}
 
-pgwire::MaintenanceStatementInfo ServerMaintenanceHandler::Inspect(std::string_view sql) const {
-  pgwire::MaintenanceStatementInfo info;
+pgwire::ExtensionStatementInfo ServerMaintenanceHandler::Inspect(std::string_view sql) const {
+  pgwire::ExtensionStatementInfo info;
   if (!controller_.Enabled()) {
     return info;
   }
@@ -127,9 +127,9 @@ pgwire::MaintenanceStatementInfo ServerMaintenanceHandler::Inspect(std::string_v
   return info;
 }
 
-pgwire::MaintenanceOutcome ServerMaintenanceHandler::Execute(std::string_view sql,
-                                                             std::string_view catalog) {
-  pgwire::MaintenanceOutcome outcome;
+pgwire::ExtensionStatementOutcome ServerMaintenanceHandler::Execute(std::string_view sql,
+                                                                    std::string_view catalog) {
+  pgwire::ExtensionStatementOutcome outcome;
   const auto classification = maintenance::ClassifyMaintenanceStatement(sql);
   if (!classification.has_value() || !controller_.Enabled()) {
     outcome.ok = false;

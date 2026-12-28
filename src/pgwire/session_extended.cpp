@@ -96,7 +96,7 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
     statement.session_variable = true;
     statement.returns_rows = plan.returns_rows;
     statement.fields = plan.fields;
-  } else if (PrepareMaintenanceStatement(message.sql, statement)) {
+  } else if (PrepareExtensionStatement(message.sql, statement)) {
   } else if (!PrepareStatement(StatementText(message.sql), statement, sink)) {
     extended_failed_ = true;
     return;
@@ -288,13 +288,13 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
     portal->exhausted = true;
     return;
   }
-  if (statement->maintenance) {
+  if (statement->extension_statement) {
     if (portal->started) {
       if (portal->exhausted) {
-        AppendCommandComplete(out_, statement->maintenance_command_tag);
+        AppendCommandComplete(out_, statement->extension_command_tag);
         return;
       }
-      if (!DrainVariableRows(*portal, message.max_rows, sink, statement->maintenance_command_tag)) {
+      if (!DrainVariableRows(*portal, message.max_rows, sink, statement->extension_command_tag)) {
         portal->failed = true;
         extended_failed_ = true;
       }
@@ -302,8 +302,8 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
     }
     if (state_ != TransactionState::Idle) {
       NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, statement->text, false);
-      ReportError(sqlstate::FEATURE_NOT_SUPPORTED,
-                  "maintenance statements must run under autocommit", sink);
+      ReportError(sqlstate::FEATURE_NOT_SUPPORTED, "extension statements must run under autocommit",
+                  sink);
       portal->failed = true;
       extended_failed_ = true;
       return;
@@ -311,23 +311,23 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
     if (ReadOnlyTransaction()) {
       NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, statement->text, false);
       ReportError(sqlstate::READ_ONLY_SQL_TRANSACTION,
-                  "cannot execute maintenance statements in a read-only transaction", sink);
+                  "cannot execute extension statements in a read-only transaction", sink);
       portal->failed = true;
       extended_failed_ = true;
       return;
     }
-    if (options_.maintenance_handler == nullptr) {
-      ReportError(sqlstate::INTERNAL_ERROR, "maintenance handler is not configured", sink);
+    if (options_.extension_statement_handler == nullptr) {
+      ReportError(sqlstate::INTERNAL_ERROR, "extension statement handler is not configured", sink);
       portal->failed = true;
       extended_failed_ = true;
       return;
     }
-    MaintenanceOutcome outcome;
+    ExtensionStatementOutcome outcome;
     try {
-      outcome = options_.maintenance_handler->Execute(statement->sql, CurrentCatalog());
+      outcome = options_.extension_statement_handler->Execute(statement->sql, CurrentCatalog());
     } catch (const std::exception& error) {
       NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, statement->text, false);
-      ReportError(DescribeFailure(error, "maintenance statement failed"), sink);
+      ReportError(DescribeFailure(error, "extension statement failed"), sink);
       portal->failed = true;
       extended_failed_ = true;
       return;
@@ -342,7 +342,7 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
     }
     portal->started = true;
     const std::string_view command_tag = outcome.command_tag.empty()
-                                             ? std::string_view(statement->maintenance_command_tag)
+                                             ? std::string_view(statement->extension_command_tag)
                                              : std::string_view(outcome.command_tag);
     if (!outcome.returns_rows) {
       portal->exhausted = true;

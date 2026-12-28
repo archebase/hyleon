@@ -151,7 +151,7 @@ int RunCoordinator(hyleon::ServerConfig& config) {
                                         error.what());
     return 1;
   }
-  config.wire.maintenance_handler =
+  config.wire.extension_statement_handler =
       std::make_shared<hyleon::server::ServerMaintenanceHandler>(*maintenance);
 
   hyleon::pgwire::Server server(runtime.database, config.wire);
