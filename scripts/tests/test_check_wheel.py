@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guards the release-wheel validator used by hyleon-python/scripts/build_wheel.sh."""
+"""Guards the release-wheel validator used by sdk/python/scripts/build_wheel.sh."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-CHECK_WHEEL = ROOT / "hyleon-python/scripts/check_wheel.py"
+CHECK_WHEEL = ROOT / "sdk/python/scripts/check_wheel.py"
 DIST_INFO = "hyleon_python-0.1.0.dist-info"
 PAYLOAD = "hyleon_python-0.1.0.data/purelib/hyleon"
 PAYLOAD_FILES = {

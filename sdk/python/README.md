@@ -10,10 +10,10 @@ Build a wheel with the native libraries from the repository root:
 
     cmake -S . -B build/release -DHYLEON_BUILD_PYTHON_SDK=ON
     cmake --build build/release --target hyleon
-    cd hyleon-python
+    cd sdk/python
     scripts/build_wheel.sh \
-        --lib ../build/release/src/hyleon/libhyleon.so \
-        --duckdb-lib ../build/release/vendor/duckdb/src/libduckdb.so
+        --lib ../../build/release/src/hyleon/libhyleon.so \
+        --duckdb-lib ../../build/release/vendor/duckdb/src/libduckdb.so
     pip install dist/hyleon_python-*.whl
 
 `libhyleon.so` is a thin C API layer that depends at runtime on `libduckdb.so` (the engine and

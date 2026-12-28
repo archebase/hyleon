@@ -43,7 +43,7 @@ exception: aws-lc-sys 0.38.0 ships components under ISC, Apache-2.0 and the Open
 
 ## Python package
 
-`hyleon-python` declares these dependencies in `hyleon-python/pyproject.toml`:
+`hyleon-python` declares these dependencies in `sdk/python/pyproject.toml`:
 
 | Component | License | Notes |
 | --- | --- | --- |
@@ -67,4 +67,3 @@ into the server; their transitive licenses are recorded in `reference_manual/sit
 | sharp | Apache-2.0 |
 | starlight-links-validator | MIT |
 | yaml | ISC |
-

@@ -65,6 +65,8 @@ select_from_paths() {
       src/pgwire/*)                     need_int=1; need_cxx=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
       integration_test/plan_baseline/*) need_plan=1 ;;
       integration_test/*)               need_int=1; need_cxx=1 ;;
+      sdk/python/*.md)                  need_docs=1 ;;
+      sdk/python/*)                     need_ci=1 ;;
       sdk/*)                            need_int=1; need_ci=1 ;;
       src/*)                            need_cxx=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
       cmake/*|CMakeLists.txt|vcpkg.json|vcpkg-configuration.json) need_cxx=1; need_sanitize=1; need_leaks=1 ;;
