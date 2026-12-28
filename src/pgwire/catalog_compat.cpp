@@ -1196,7 +1196,7 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
                            "schema_owner, NULL::VARCHAR AS default_character_set_catalog, "
                            "NULL::VARCHAR AS default_character_set_schema, NULL::VARCHAR AS "
                            "default_character_set_name, NULL::VARCHAR AS sql_path FROM "
-                           "duckdb_schemas() WHERE database_name = current_database()");
+                           "duckdb_schemas()");
         entry = "information_schema._pg_expandarray";
         CreatePgCatalogParsedMacro(transaction, information_schema, "_pg_expandarray",
                                    "(arr) AS TABLE SELECT list_extract(arr, i) AS x, i AS n FROM "

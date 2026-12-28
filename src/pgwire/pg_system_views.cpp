@@ -42,14 +42,12 @@ constexpr const char* kInformationSchemaTablesSelect =
     "CAST(NULL AS VARCHAR) AS user_defined_type_schema, "
     "CAST(NULL AS VARCHAR) AS user_defined_type_name, 'YES' AS is_insertable_into, "
     "'NO' AS is_typed, CASE WHEN \"temporary\" THEN 'PRESERVE' ELSE NULL END AS "
-    "commit_action, \"comment\" AS table_comment FROM duckdb_tables() WHERE database_name = "
-    "current_database() AND NOT internal "
+    "commit_action, \"comment\" AS table_comment FROM duckdb_tables() "
     "UNION ALL SELECT database_name, schema_name, view_name, 'VIEW' AS table_type, "
     "NULL AS self_referencing_column_name, NULL AS reference_generation, "
     "NULL AS user_defined_type_catalog, NULL AS user_defined_type_schema, "
     "NULL AS user_defined_type_name, 'NO' AS is_insertable_into, 'NO' AS is_typed, "
-    "NULL AS commit_action, \"comment\" AS table_comment FROM duckdb_views() WHERE "
-    "database_name = current_database() AND NOT internal";
+    "NULL AS commit_action, \"comment\" AS table_comment FROM duckdb_views()";
 
 constexpr std::array<SystemViewDefinition, 8> kCustomViews = {{
     {"pg_catalog", "pg_proc", kPgProcSelect},

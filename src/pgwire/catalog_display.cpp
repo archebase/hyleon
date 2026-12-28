@@ -399,8 +399,7 @@ std::string PgDatabaseSelect() {
          "NULL::VARCHAR AS datcollversion, NULL::VARCHAR[] AS datacl, "
          "NULL::VARCHAR AS location, NULL::VARCHAR AS storage, NULL::VARCHAR AS ownership, "
          "NULL::VARCHAR AS endpoint, CAST('live' AS VARCHAR) AS state "
-         "FROM duckdb_databases() AS engine WHERE engine.database_name <> 'temp' AND NOT "
-         "engine.internal AND NOT EXISTS "
+         "FROM duckdb_databases() AS engine WHERE engine.database_name <> 'temp' AND NOT EXISTS "
          "(SELECT 1 FROM " +
          registry +
          " AS registered WHERE registered.object_type = 'database' AND "
