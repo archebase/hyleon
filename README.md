@@ -95,7 +95,8 @@ reporting, see [SECURITY.md](SECURITY.md); for SQL behavior that differs from Po
 pipeline constraints are documented in [quality-rules.md](docs/quality-rules.md); numeric rounding
 for PGWire integer aggregates is covered in [pgwire-numeric.md](docs/pgwire-numeric.md); a runnable
 Subtask annotation example is in the [example README](docs/examples/subtask-annotation/README.md).
-The product reference manual lives under `docs/reference/` and is built by `tools/reference-site/`.
+The product reference manual lives under `reference-manual/`: content in `reference-manual/content/`
+and the Astro site in `reference-manual/site/`.
 
 ## Build and test
 
