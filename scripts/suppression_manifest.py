@@ -1,7 +1,8 @@
 """The lint suppression ledgers under the repository root, and their line format.
 
-Three files record what the lint gates tolerate: `.clang-tidy-suppressions.txt`, `.cppcheck-suppressions.txt`
-and `.cppcheck-baseline.txt`. They are read by `check_suppressions.py`, `check_tidy.py`, `check.sh` and
+Three files under `scripts/lint/` record what the lint gates tolerate: `clang-tidy-suppressions.txt`,
+`cppcheck-suppressions.txt` and `cppcheck-baseline.txt`. They are read by `check_suppressions.py`,
+`check_tidy.py`, `check.sh` and
 `plan_baseline.py`, and two of them are rewritten by gates. This module is the only place that knows what a
 line of any of them means, so a reader and a writer cannot disagree about the file they share.
 
@@ -50,7 +51,9 @@ INDENT = (" ", "\t")
 HEADER_SUFFIX = ":"
 PATH_SEPARATOR = ":"
 ENTRY_SEPARATOR = " "
-NOLINT_MANIFEST_NAME = ".clang-tidy-suppressions.txt"
+NOLINT_MANIFEST_NAME = "scripts/lint/clang-tidy-suppressions.txt"
+CPPCHECK_SUPPRESSION_MANIFEST_NAME = "scripts/lint/cppcheck-suppressions.txt"
+CPPCHECK_BASELINE_MANIFEST_NAME = "scripts/lint/cppcheck-baseline.txt"
 OPTIONS_HEADING = "options:"
 SOURCE_SCOPE = "src/"
 SOURCE_SUFFIXES = frozenset({".h", ".hpp", ".cc", ".cpp", ".cxx"})
@@ -265,9 +268,9 @@ def render(document: Document) -> str:
 
 
 def forms_of(path: Path) -> Forms:
-    if path.name == ".cppcheck-baseline.txt":
+    if path.name == "cppcheck-baseline.txt":
         return CPPCHECK_BASELINE
-    if path.name == ".cppcheck-suppressions.txt":
+    if path.name == "cppcheck-suppressions.txt":
         return CPPCHECK_SUPPRESSION
     return NO_LINT_SUPPRESSION
 
@@ -305,7 +308,8 @@ def validate(path: Path, forms: Forms) -> tuple[int, list[str]]:
         f"{path.name}: `{line}` is outside the {forms.entry_form} shape"
         for line in outside(document, forms)
     ]
-    if not failures and render(document) != text.rstrip("\n") + "\n":
+    expected = text if not text else text.rstrip("\n") + "\n"
+    if not failures and render(document) != expected:
         failures.append(
             f"{path.name}: the document model does not reproduce the file byte for byte"
         )

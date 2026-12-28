@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Gates inline cppcheck and clang-tidy suppressions.
 
-`cppcheck` checks `// cppcheck-suppress` directives against `.cppcheck-suppressions.txt`;
-`nolint` checks clang-tidy `NOLINT` directives against `.clang-tidy-suppressions.txt`. Both read the
+`cppcheck` checks `// cppcheck-suppress` directives against `scripts/lint/cppcheck-suppressions.txt`;
+`nolint` checks clang-tidy `NOLINT` directives against `scripts/lint/clang-tidy-suppressions.txt`. Both read the
 ledger and write it through `suppression_manifest`, so the line format has one owner.
 
 `--write-manifest` rewrites the ledger from what the scan finds. The rewrite is a decision, not a
@@ -36,7 +36,7 @@ ALLOW_EMPTY_FLAG = "--allow-empty"
 EXECUTABLE_FLAG = "--executable"
 COMPILE_COMMANDS_FLAG = "--compile-commands"
 
-CPPCHECK_MANIFEST_NAME = ".cppcheck-suppressions.txt"
+CPPCHECK_MANIFEST_NAME = suppression_manifest.CPPCHECK_SUPPRESSION_MANIFEST_NAME
 CPPCHECK_DIRECTIVE = re.compile(r"cppcheck-suppress(?:-file)?")
 CPPCHECK_LITERAL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 CPPCHECK_BLOCK_COMMENT_START = "/*"
@@ -53,7 +53,7 @@ CPPCHECK_ALWAYS_SEVERITY = "error"
 CPPCHECK_IDS_FLAG = clang_tidy_config.CPPCHECK_IDS_FLAG
 CPPCHECK_ENABLE_KEY = clang_tidy_config.CPPCHECK_ENABLE_KEY
 
-NOLINT_MANIFEST_NAME = ".clang-tidy-suppressions.txt"
+NOLINT_MANIFEST_NAME = suppression_manifest.NOLINT_MANIFEST_NAME
 NOLINT_DIRECTIVE = re.compile(r"NOLINT(?:NEXTLINE|BEGIN|END)?")
 NOLINT_LITERAL_NAME = re.compile(r"[A-Za-z0-9._-]+")
 NOLINT_NAME_SEPARATOR = ","

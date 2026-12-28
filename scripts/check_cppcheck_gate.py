@@ -56,6 +56,7 @@ FILES = {
     "scripts/cppcheck_gate.py": None,
     "scripts/gate_cli.py": None,
     "scripts/cxx_scope.py": None,
+    "scripts/suppression_manifest.py": None,
     "scripts/check_suppressions.py": "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
 }
 
@@ -224,8 +225,8 @@ def build_repo(root, scripts, case):
             (root / relative).chmod(0o755)
         else:
             write(root / relative, body)
-    write(root / ".cppcheck", "--enable=warning\n--error-exitcode=1\n")
-    write(root / ".cppcheck-baseline.txt", case.get("pre_baseline", ""))
+    write(root / "scripts/lint/cppcheck.cfg", "--enable=warning\n--error-exitcode=1\n")
+    write(root / "scripts/lint/cppcheck-baseline.txt", case.get("pre_baseline", ""))
     write(root / "bin" / "cppcheck", STUB)
     git(root, "init", "-q")
     git(root, "add", "-A")
@@ -268,7 +269,9 @@ def run_gate(root, scratch, index, case, base, head):
 
 
 def written_baseline(root):
-    return sorted((root / ".cppcheck-baseline.txt").read_text(encoding="utf-8").split())
+    return sorted(
+        (root / "scripts/lint/cppcheck-baseline.txt").read_text(encoding="utf-8").split()
+    )
 
 
 def run_case(scripts, case, index, scratch):

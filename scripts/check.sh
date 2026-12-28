@@ -284,6 +284,7 @@ fi
 status=0
 run-clang-tidy -p build/release -j "$jobs" -quiet \
   -clang-tidy-binary clang-tidy -warnings-as-errors=* \
+  -config-file="$repo_root/scripts/lint/clang-tidy" \
   -extra-arg=-Wno-unknown-warning-option "${header_filter[@]}" "${files[@]}" ||
   status=$?
 python3 "$repo_root/scripts/check_tidy.py" memory peak || true
@@ -292,8 +293,8 @@ exit "$status"
 
 cppcheck_gate() {
 
-readonly config_file=".cppcheck"
-readonly baseline_file=".cppcheck-baseline.txt"
+readonly config_file="scripts/lint/cppcheck.cfg"
+readonly baseline_file="scripts/lint/cppcheck-baseline.txt"
 readonly baseline_limit=150
 readonly tool="${CPPCHECK:-cppcheck}"
 readonly parser="${CPPCHECK_REPORT_PARSER:-$repo_root/scripts/cppcheck_gate.py}"

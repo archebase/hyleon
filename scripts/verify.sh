@@ -57,6 +57,7 @@ select_from_paths() {
   while IFS= read -r file; do
     [[ -n "$file" ]] || continue
     case "$file" in
+      src/physical_ai/lance/.cargo/*.toml) need_rust=1 ;;
       src/physical_ai/lance/*)          need_rust=1; need_cxx=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
       src/physical_ai/CMakeLists.txt)   need_rust=1; need_cxx=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
       cmake/hyleon_rust.cmake)           need_rust=1; need_cxx=1; need_sanitize=1; need_leaks=1 ;;
@@ -65,11 +66,13 @@ select_from_paths() {
       src/pgwire/*)                     need_int=1; need_cxx=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
       integration_test/plan_baseline/*) need_plan=1 ;;
       integration_test/*)               need_int=1; need_cxx=1 ;;
+      sdk/python/*.md)                  need_docs=1 ;;
+      sdk/python/*)                     need_ci=1 ;;
       sdk/*)                            need_int=1; need_ci=1 ;;
       src/*)                            need_cxx=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
       cmake/*|CMakeLists.txt|vcpkg.json|vcpkg-configuration.json) need_cxx=1; need_sanitize=1; need_leaks=1 ;;
-      .clang-tidy|.clang-tidy-*)        need_ci=1; need_tidy=1 ;;
-      .cargo/*.toml)                    need_rust=1 ;;
+      scripts/lint/clang-tidy|scripts/lint/clang-tidy-*)
+        need_ci=1; need_tidy=1 ;;
       scripts/check_rust_dependency_policy.py|scripts/rust-dependency-policy.toml) need_ci=1; need_rust=1 ;;
       scripts/changed_cxx_files.sh|scripts/cxx_scope.py|scripts/cxx_paths.json) need_ci=1; need_tidy=1 ;;
       scripts/check.sh)                  need_ci=1; need_tidy=1; need_sanitize=1; need_leaks=1 ;;
@@ -79,14 +82,15 @@ select_from_paths() {
         need_ci=1 ;;
       scripts/cxx_paths.json) need_ci=1; need_tidy=1 ;;
       docs/ci.md)                       need_ci=1; need_docs=1 ;;
-      scripts/*|.clang-format|.cppcheck) need_ci=1 ;;
+      scripts/*)                         need_ci=1 ;;
       *)                                need_docs=1 ;;
     esac
     case "$file" in
       src/*.h|src/*.hpp|src/*.cc|src/*.cpp|src/*.cxx) need_format=1 ;;
-      .clang-format)                    need_format=1; need_tidy=1 ;;
+      scripts/lint/clang-format)         need_format=1; need_tidy=1 ;;
     esac
     case "$file" in
+      src/physical_ai/lance/.cargo/*.toml) ;;
       src/*|scripts/plan_baseline.py) need_plan=1 ;;
     esac
   done
@@ -326,7 +330,7 @@ run_gate() {
             base="$(diff_base_or_die)"
             tidy_base=(--diff-base "$base")
           fi
-          step "clang-tidy config" "$log" clang-tidy --verify-config --config-file=.clang-tidy || status=$?
+          step "clang-tidy config" "$log" clang-tidy --verify-config --config-file=scripts/lint/clang-tidy || status=$?
           if (( status == 0 )); then
             step "clang-tidy, ${scope_label} scope" "$log" \
               scripts/check.sh tidy "${tidy_base[@]}" || status=$?

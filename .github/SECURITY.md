@@ -20,5 +20,4 @@ After verification, maintainers record the owner, affected versions, fix and ver
 GitHub Security Advisory. Do not publish exploit details before the fix is merged. The owner of the
 affected system must revoke or rotate leaked credentials; deleting a log line is not a substitute
 for rotation.
-Use the [regular communication channels](COMMUNICATION.md) for ordinary build failures and feature
-issues.
+Use the repository's GitHub issues for ordinary build failures and feature issues.
