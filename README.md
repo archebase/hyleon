@@ -20,14 +20,19 @@ control plane manages batch work on worker pods.
 
 ## Features
 
-- **PostgreSQL-compatible SQL.** Connect with `psql`, PostgreSQL drivers, and BI tools.
-- **DuckDB execution over Lance.** Vectorized, push-based SQL over columnar datasets on local disk or
-  object storage, with scalar, vector, and full-text indexes.
-- **Multimodal SQL.** Query mcap recordings, decode H.264 video, process depth images, sensor logs,
-  keypoints, and trajectories, and combine `AI_FILTER`, `AI_PROJECTION`, and vector/full-text search
-  in one query plan.
-- **Extensible function libraries.** Package C/C++ functions with the helper in `sdk/`.
-- **Embedded Python SDK.** Run Hyleon in-process from Python; source lives in `sdk/python/`.
+- **PostgreSQL wire protocol compatibility.** Connect existing PostgreSQL clients, drivers, and BI
+  tools to Hyleon through the PostgreSQL wire protocol and reuse the PostgreSQL ecosystem.
+- **DuckDB execution engine.** A state-of-the-art vectorized execution engine with rich extensibility
+  across the parser, optimizer, functions, and storage.
+- **Lance datasets.** The default storage format, offering fast random reads and writes, scalar
+  indexes such as B-tree and zone map, vector indexes including HNSW and quantization variants,
+  full-text inverted indexes, and efficient hybrid retrieval.
+- **Multimodal functions and operators.** Built-in H.264 video and depth encoding/decoding functions,
+  plus LLM-powered semantic operators such as `AI_FILTER` and `AI_PROJECTION`.
+- **Embeddable with Python.** `hyleon-python` lets Python applications embed Hyleon and connect
+  directly to the metadata store and object storage to read, write, and process data.
+- **Serverless execution.** Kubernetes-backed elastic worker pods scale on demand to run index
+  maintenance, Lance dataset shard maintenance, and other management jobs.
 
 ## Quick start
 
