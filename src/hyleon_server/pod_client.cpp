@@ -15,10 +15,10 @@
 #include <utility>
 #include <vector>
 
-#include "coordinator/config.hpp"
-#include "coordinator/worker_pod_template.hpp"
 #include "pgwire/base64.hpp"
 #include "pgwire/whitespace.hpp"
+#include "serverless_config.hpp"
+#include "worker_pod_template.hpp"
 
 namespace hyleon::coordinator {
 

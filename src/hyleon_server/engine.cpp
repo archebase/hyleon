@@ -1,19 +1,29 @@
 #include "hyleon_server/engine.hpp"
 
 #include <algorithm>
-#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
+#include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 
+#include "hyleon_server/config.hpp"
+#include "hyleon_server/startup.hpp"
 #include "lance_cache_config.hpp"
+#include "lance_ffi.hpp"
+#include "metadata/metadata_store.hpp"
 #include "pgwire/bool_text.hpp"
 #include "pgwire/catalog_compat.hpp"
 #include "pgwire/catalog_display.hpp"

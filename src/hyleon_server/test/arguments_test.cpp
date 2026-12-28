@@ -1,5 +1,6 @@
 #include "hyleon_server/arguments.hpp"
 
+#include <stdlib.h>
 #include <cstdlib>
 #include <sstream>
 #include <string>
