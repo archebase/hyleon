@@ -33,3 +33,15 @@ WHERE function_name IN (
   '__lance_exec'
 )
 ORDER BY function_name;
+
+-- No internal __hyleon table function remains in the catalog.
+SELECT function_name
+FROM duckdb_functions()
+WHERE function_name LIKE '__hyleon_%'
+  AND function_type = 'table'
+ORDER BY function_name;
+
+-- A removed table function cannot be invoked by SQL name.
+\set VERBOSITY sqlstate
+SELECT * FROM __hyleon_index_list();
+\set VERBOSITY default
