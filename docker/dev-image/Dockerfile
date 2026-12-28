@@ -173,4 +173,23 @@ RUN printf 'rust=%s\nsccache=%s\nnode=%s\n' \
 WORKDIR /work
 CMD ["bash"]
 
+ARG CMAKE_VERSION=4.3.3
+ARG CMAKE_SHA512=1bb70ffebb107d2e72298b11aa90505bda78b04e70ad46d40239986e493d62b5dd01d82c2178e2495b333e6a3d24e3585a27482bb3e5cb10c45ca41877c38e90
+ARG NINJA_VERSION=1.13.2
+ARG NINJA_SHA512=714b900cf10b7ecb1b641c91f4ef696250c64984e5955a8088e4a538d6e8077f43e55f6da47efcedbe316c68d51a9e98feff51734eb0eac1b17aa85af5698753
+RUN set -eux; \
+    curl -fLsS --retry 5 --retry-all-errors --connect-timeout 20 --max-time 600 -o /tmp/cmake.tar.gz "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz"; \
+    printf '%s  %s\n' "$CMAKE_SHA512" /tmp/cmake.tar.gz | sha512sum -c -; \
+    mkdir -p /opt/cmake; \
+    tar -xzf /tmp/cmake.tar.gz --strip-components=1 -C /opt/cmake; \
+    ln -sf /opt/cmake/bin/cmake /usr/local/bin/cmake; \
+    ln -sf /opt/cmake/bin/ctest /usr/local/bin/ctest; \
+    ln -sf /opt/cmake/bin/cpack /usr/local/bin/cpack; \
+    curl -fLsS --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 -o /tmp/ninja.zip "https://github.com/ninja-build/ninja/releases/download/v${NINJA_VERSION}/ninja-linux.zip"; \
+    printf '%s  %s\n' "$NINJA_SHA512" /tmp/ninja.zip | sha512sum -c -; \
+    mkdir -p /tmp/ninja; unzip -q /tmp/ninja.zip -d /tmp/ninja; \
+    install -m 0755 /tmp/ninja/ninja /usr/local/bin/ninja; \
+    rm -rf /tmp/cmake.tar.gz /tmp/ninja.zip /tmp/ninja; \
+    cmake --version; ctest --version; ninja --version
+
 FROM base AS public
