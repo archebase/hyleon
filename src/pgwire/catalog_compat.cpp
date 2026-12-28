@@ -5,6 +5,8 @@
 #include "pgwire/bool_text.hpp"
 #include "pgwire/catalog_display.hpp"
 #include "pgwire/errors.hpp"
+#include "pgwire/pg_settings_catalog.hpp"
+#include "pgwire/pg_system_views.hpp"
 #include "pgwire/sql_quote.hpp"
 #include "pgwire/types.hpp"
 
@@ -440,7 +442,7 @@ constexpr const char* kInformationSchemaColumnsSelectSuffix =
     "identity_generation, NULL::VARCHAR identity_start, NULL::VARCHAR identity_increment, "
     "NULL::VARCHAR identity_maximum, NULL::VARCHAR identity_minimum, NULL::BOOL identity_cycle, "
     "CASE WHEN is_generated THEN 'ALWAYS' ELSE 'NEVER' END is_generated, generation_expression, "
-    "NULL::BOOL is_updatable, comment AS COLUMN_COMMENT FROM duckdb_columns "
+    "NULL::BOOL is_updatable, comment AS column_comment FROM duckdb_columns "
     "WHERE database_name = current_database()";
 
 struct ScalarMacroEntry {
@@ -558,17 +560,16 @@ std::string PgClassSelect() {
          "CAST(__hyleon_relation_rows(" +
          table_oid +
          ", current_database()) AS DOUBLE) END reltuples, "
-         "0 relallvisible, 0 reltoastrelid, 0 reltoastidxid, "
+         "0 relallvisible, 0 reltoastrelid, "
          "(index_count > 0 OR EXISTS (SELECT 1 FROM pg_catalog.__hyleon_index_registry AS "
          "registry_indexes WHERE registry_indexes.table_oid = " +
          table_oid +
          ")) relhasindex, "
          "false relisshared, case when temporary then 't' else 'p' end relpersistence, 'r' "
-         "relkind, column_count relnatts, check_constraint_count relchecks, false relhasoids, "
-         "has_primary_key relhaspkey, false relhasrules, false relhastriggers, "
-         "false relhassubclass, false relrowsecurity, false relforcerowsecurity, "
-         "true relispopulated, NULL relreplident, false relispartition, 0 relrewrite, "
-         "0 relfrozenxid, NULL relminmxid, NULL relacl, " +
+         "relkind, column_count relnatts, check_constraint_count relchecks, false relhasrules, "
+         "false relhastriggers, false relhassubclass, false relrowsecurity, "
+         "false relforcerowsecurity, true relispopulated, NULL relreplident, "
+         "false relispartition, 0 relrewrite, 0 relfrozenxid, NULL relminmxid, NULL relacl, " +
          reloptions +
          " reloptions, NULL relpartbound, "
          "coalesce(relations.join_state, 'live') state, "
@@ -583,10 +584,10 @@ std::string PgClassSelect() {
          table_source +
          " UNION ALL SELECT view_oid oid, view_name relname, schema_oid relnamespace, 0 reltype, "
          "0 reloftype, 0 relowner, 0 relam, 0 relfilenode, 0 reltablespace, 0 relpages, "
-         "0 reltuples, 0 relallvisible, 0 reltoastrelid, 0 reltoastidxid, false relhasindex, "
+         "0 reltuples, 0 relallvisible, 0 reltoastrelid, false relhasindex, "
          "false relisshared, case when temporary then 't' else 'p' end relpersistence, "
-         "'v' relkind, column_count relnatts, 0 relchecks, false relhasoids, false relhaspkey, "
-         "false relhasrules, false relhastriggers, false relhassubclass, false relrowsecurity, "
+         "'v' relkind, column_count relnatts, 0 relchecks, false relhasrules, "
+         "false relhastriggers, false relhassubclass, false relrowsecurity, "
          "false relforcerowsecurity, true relispopulated, NULL relreplident, false relispartition, "
          "0 relrewrite, 0 relfrozenxid, NULL relminmxid, NULL relacl, NULL reloptions, "
          "NULL relpartbound, 'live' state, NULL location, NULL dataset_version, "
@@ -594,10 +595,10 @@ std::string PgClassSelect() {
          "FROM duckdb_views() WHERE database_name = current_database() "
          "UNION ALL SELECT sequence_oid oid, sequence_name relname, schema_oid relnamespace, "
          "0 reltype, 0 reloftype, 0 relowner, 0 relam, 0 relfilenode, 0 reltablespace, "
-         "0 relpages, 0 reltuples, 0 relallvisible, 0 reltoastrelid, 0 reltoastidxid, "
+         "0 relpages, 0 reltuples, 0 relallvisible, 0 reltoastrelid, "
          "false relhasindex, false relisshared, "
          "case when temporary then 't' else 'p' end relpersistence, 'S' relkind, "
-         "0 relnatts, 0 relchecks, false relhasoids, false relhaspkey, false relhasrules, "
+         "0 relnatts, 0 relchecks, false relhasrules, "
          "false relhastriggers, false relhassubclass, false relrowsecurity, "
          "false relforcerowsecurity, true relispopulated, NULL relreplident, "
          "false relispartition, 0 relrewrite, 0 relfrozenxid, NULL relminmxid, "
@@ -613,9 +614,9 @@ std::string PgClassSelect() {
          "AND tables.database_name = current_database() WHERE "
          "relations.object_id = registry_indexes.table_id LIMIT 1) relnamespace, "
          "0 reltype, 0 reloftype, 0 relowner, 0 relam, 0 relfilenode, 0 reltablespace, "
-         "0 relpages, NULL reltuples, 0 relallvisible, 0 reltoastrelid, 0 reltoastidxid, "
+         "0 relpages, NULL reltuples, 0 relallvisible, 0 reltoastrelid, "
          "false relhasindex, false relisshared, 'p' relpersistence, 'i' relkind, "
-         "1 relnatts, 0 relchecks, false relhasoids, false relhaspkey, false relhasrules, "
+         "1 relnatts, 0 relchecks, false relhasrules, "
          "false relhastriggers, false relhassubclass, false relrowsecurity, "
          "false relforcerowsecurity, true relispopulated, NULL relreplident, false relispartition, "
          "0 relrewrite, 0 relfrozenxid, NULL relminmxid, NULL relacl, NULL reloptions, "
@@ -626,14 +627,41 @@ std::string PgClassSelect() {
          "WHERE registry_indexes.catalog_name = current_database()";
 }
 
+std::string PgConstraintSelect() {
+  const std::string table_oid =
+      "coalesce(" + RegistryOidExpression("relations.join_id") + ", constraints.table_oid)";
+  return "SELECT row_number() OVER (ORDER BY constraints.database_name, "
+         "constraints.schema_name, constraints.table_name, constraints.constraint_index)::BIGINT "
+         "AS oid, constraints.constraint_name AS conname, constraints.schema_oid AS connamespace, "
+         "CASE constraints.constraint_type WHEN 'PRIMARY KEY' THEN 'p' WHEN 'UNIQUE' THEN 'u' "
+         "ELSE 'c' END AS contype, false AS condeferrable, false AS condeferred, "
+         "true AS convalidated, " +
+         table_oid +
+         " AS conrelid, 0::BIGINT AS contypid, 0::BIGINT AS conindid, 0::BIGINT AS conparentid, "
+         "0::BIGINT AS confrelid, NULL::VARCHAR AS confupdtype, NULL::VARCHAR AS confdeltype, "
+         "NULL::VARCHAR AS confmatchtype, true AS conislocal, 0::SMALLINT AS coninhcount, "
+         "false AS connoinherit, CAST(list_transform(constraints.constraint_column_indexes, "
+         "lambda column_index: CAST(column_index + 1 AS SMALLINT)) AS SMALLINT[]) AS conkey, "
+         "NULL::SMALLINT[] AS confkey, NULL::BIGINT[] AS conpfeqop, NULL::BIGINT[] AS conppeqop, "
+         "NULL::BIGINT[] AS conffeqop, NULL::SMALLINT[] AS confdelsetcols, "
+         "NULL::BIGINT[] AS conexclop, CASE WHEN constraints.constraint_type = 'CHECK' THEN "
+         "constraints.constraint_text ELSE NULL END AS conbin FROM duckdb_constraints() AS "
+         "constraints LEFT JOIN " +
+         kTableRegistryJoin +
+         " relations ON relations.join_catalog = constraints.database_name AND "
+         "relations.join_schema = constraints.schema_name AND "
+         "relations.join_table = constraints.table_name WHERE constraints.database_name = "
+         "current_database() AND constraints.constraint_type IN ('PRIMARY KEY', 'UNIQUE', "
+         "'CHECK')";
+}
+
 std::string PgAttributeRows(const std::string& inner) {
-  return "SELECT attrelid, attname, atttypid, attstattarget, attlen, attnum, attndims, "
-         "attcacheoff, atttypmod, " +
+  return "SELECT attrelid, attname, atttypid, attlen, attnum, attcacheoff, atttypmod, attndims, " +
          PgTypeByValueExpression("atttypid", "false") + " AS attbyval, " +
+         PgTypeAlignmentExpression("atttypid", "'i'") + " AS attalign, " +
          PgTypeStorageExpression("atttypid", "'x'") + " AS attstorage, " +
-         PgTypeAlignmentExpression("atttypid", "'i'") +
-         " AS attalign, attnotnull, atthasdef, atthasmissing, attidentity, attgenerated, "
-         "attisdropped, attislocal, attinhcount, attcollation, attcompression, attacl, attoptions, "
+         "attcompression, attnotnull, atthasdef, atthasmissing, attidentity, attgenerated, "
+         "attisdropped, attislocal, attinhcount, attstattarget, attcollation, attacl, attoptions, "
          "attfdwoptions, attmissingval FROM (" +
          inner + ") AS a";
 }
@@ -677,7 +705,7 @@ std::string PgAttributeSelect() {
 
 std::string PgTypeSelect() {
   const std::string inner =
-      "SELECT 0::BIGINT AS tableoid, CASE WHEN type_oid IS NULL THEN NULL WHEN logical_type = "
+      "SELECT CASE WHEN type_oid IS NULL THEN NULL WHEN logical_type = "
       "'ENUM' AND type_name <> 'enum' THEN type_oid ELSE map_to_pg_oid(type_name) END AS oid, "
       "format_pg_type(logical_type, type_name) AS typname, schema_oid AS typnamespace, "
       "0 AS typowner, type_size AS engine_typlen, CASE WHEN logical_type='ENUM' THEN 'e' else "
@@ -691,7 +719,7 @@ std::string PgTypeSelect() {
       "NULL AS typanalyze, NULL AS typnotnull, NULL AS typbasetype, NULL AS typtypmod, "
       "NULL AS typndims, NULL AS typcollation, NULL AS typdefaultbin, NULL AS typdefault, "
       "NULL AS typacl FROM duckdb_types() WHERE type_oid IS NOT NULL";
-  return "SELECT tableoid, oid, typname, typnamespace, typowner, " +
+  return "SELECT oid, typname, typnamespace, typowner, " +
          PgTypeAttributeExpression(
              "oid",
              [](const PgTypeAttributes& attributes) { return std::to_string(attributes.length); },
@@ -712,7 +740,7 @@ struct EngineViewEntry {
   const char* select;
 };
 
-constexpr std::array<EngineViewEntry, 4> kEngineViews = {{
+constexpr std::array<EngineViewEntry, 3> kEngineViews = {{
     {"pg_am",
      "SELECT 1::BIGINT oid, 'lance' amname, NULL::BIGINT amhandler, 't' amtype "
      "UNION ALL SELECT 2::BIGINT, 'art', NULL::BIGINT, 'i'"},
@@ -723,18 +751,10 @@ constexpr std::array<EngineViewEntry, 4> kEngineViews = {{
      "extension_version AS extversion, NULL::BIGINT[] AS extconfig, "
      "NULL::VARCHAR[] AS extcondition FROM duckdb_extensions() WHERE loaded"},
 
-    {"pg_settings",
-     "SELECT name, value AS setting, description AS short_desc, input_type AS vartype, "
-     "NULL::VARCHAR AS unit, NULL::VARCHAR AS category, NULL::VARCHAR AS extra_desc, "
-     "'default'::VARCHAR AS context, 'default'::VARCHAR AS source, "
-     "NULL::VARCHAR AS min_val, NULL::VARCHAR AS max_val, NULL::VARCHAR AS enumvals, "
-     "value AS boot_val, value AS reset_val, NULL::VARCHAR AS sourcefile, "
-     "NULL::INTEGER AS sourceline, false AS pending_restart FROM duckdb_settings()"},
-
     {"pg_tables",
      "SELECT schema_name AS schemaname, table_name AS tablename, 'duckdb' AS tableowner, "
      "NULL::VARCHAR AS tablespace, (index_count > 0) AS hasindexes, false AS hasrules, "
-     "false AS hastriggers FROM duckdb_tables() "
+     "false AS hastriggers, false AS rowsecurity FROM duckdb_tables() "
      "WHERE database_name = current_database() AND NOT internal"},
 }};
 
@@ -745,7 +765,8 @@ struct EmptyViewEntry {
 
 constexpr std::array<EmptyViewEntry, 24> kEmptyViews = {{
     {"pg_auth_members",
-     "SELECT NULL::BIGINT AS roleid, NULL::BIGINT AS member, NULL::BIGINT AS grantor, "
+     "SELECT NULL::BIGINT AS oid, NULL::BIGINT AS roleid, NULL::BIGINT AS member, "
+     "NULL::BIGINT AS grantor, "
      "false AS admin_option, false AS inherit_option, false AS set_option WHERE false"},
 
     {"pg_policy",
@@ -780,8 +801,7 @@ constexpr std::array<EmptyViewEntry, 24> kEmptyViews = {{
      "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS lanname, NULL::BIGINT AS lanowner, "
      "NULL::BOOLEAN AS lanispl, NULL::BOOLEAN AS lanpltrusted, "
      "NULL::BIGINT AS lanplcallfoid, NULL::BIGINT AS laninline, "
-     "NULL::BIGINT AS lanvalidator, NULL::VARCHAR[] AS lanacl, "
-     "0::BIGINT AS tableoid WHERE false"},
+     "NULL::BIGINT AS lanvalidator, NULL::VARCHAR[] AS lanacl WHERE false"},
 
     {"pg_ts_config",
      "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS cfgname, NULL::BIGINT AS cfgnamespace, "
@@ -806,8 +826,8 @@ constexpr std::array<EmptyViewEntry, 24> kEmptyViews = {{
     {"pg_statistic_ext",
      "SELECT NULL::BIGINT AS oid, NULL::BIGINT AS stxrelid, NULL::VARCHAR AS stxname, "
      "NULL::BIGINT AS stxnamespace, NULL::BIGINT AS stxowner, "
-     "NULL::SMALLINT[] AS stxkeys, NULL::VARCHAR[] AS stxkind, "
-     "NULL::INTEGER AS stxstattarget WHERE false"},
+     "NULL::INTEGER AS stxstattarget, NULL::SMALLINT[] AS stxkeys, "
+     "NULL::VARCHAR[] AS stxkind, NULL::VARCHAR AS stxexprs WHERE false"},
 
     {"pg_event_trigger",
      "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS evtname, NULL::VARCHAR AS evtevent, "
@@ -819,7 +839,7 @@ constexpr std::array<EmptyViewEntry, 24> kEmptyViews = {{
      "NULL::INTEGER AS inhseqno, NULL::BOOLEAN AS inhdetachpending WHERE false"},
 
     {"pg_db_role_setting",
-     "SELECT NULL::BIGINT AS setrole, NULL::BIGINT AS setdatabase, "
+     "SELECT NULL::BIGINT AS setdatabase, NULL::BIGINT AS setrole, "
      "NULL::VARCHAR[] AS setconfig WHERE false"},
 
     {"pg_foreign_server",
@@ -856,10 +876,14 @@ constexpr std::array<EmptyViewEntry, 24> kEmptyViews = {{
      "NULL::BIGINT AS pnnspid WHERE false"},
 
     {"pg_subscription",
-     "SELECT NULL::BIGINT AS oid, NULL::BIGINT AS subdbid, NULL::VARCHAR AS subname, "
-     "NULL::BIGINT AS subowner, NULL::BOOLEAN AS subenabled, "
+     "SELECT NULL::BIGINT AS oid, NULL::BIGINT AS subdbid, NULL::VARCHAR AS subskiplsn, "
+     "NULL::VARCHAR AS subname, NULL::BIGINT AS subowner, NULL::BOOLEAN AS subenabled, "
+     "NULL::BOOLEAN AS subbinary, NULL::VARCHAR AS substream, "
+     "NULL::VARCHAR AS subtwophasestate, NULL::BOOLEAN AS subdisableonerr, "
+     "NULL::BOOLEAN AS subpasswordrequired, NULL::BOOLEAN AS subrunasowner, "
      "NULL::VARCHAR AS subconninfo, NULL::VARCHAR AS subslotname, "
-     "NULL::VARCHAR AS subsynccommit, NULL::VARCHAR[] AS subpublications WHERE false"},
+     "NULL::VARCHAR AS subsynccommit, NULL::VARCHAR[] AS subpublications, "
+     "NULL::VARCHAR AS suborigin WHERE false"},
 
     {"pg_collation",
      "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS collname, "
@@ -953,21 +977,28 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
           entry = view.name;
           CreateInternalView(transaction, schema, view.name, view.select);
         }
+        entry = "pg_constraint";
+        CreateInternalView(transaction, schema, "pg_constraint", PgConstraintSelect());
+        entry = "pg_settings";
+        CreateInternalView(transaction, schema, "pg_settings", PgSettingsViewSelect());
 
         entry = "pg_roles";
         CreateInternalView(transaction, schema, "pg_roles",
-                           "SELECT 1::BIGINT AS oid, " + duckdb::SQLString(owner) +
+                           "SELECT " + duckdb::SQLString(owner) +
                                " AS rolname, false AS rolsuper, true AS rolinherit, "
                                "false AS rolcreaterole, false AS rolcreatedb, true AS rolcanlogin, "
                                "false AS rolreplication, -1 AS rolconnlimit, "
-                               "NULL::VARCHAR AS rolpassword, NULL::TIMESTAMP AS rolvaliduntil, "
-                               "false AS rolbypassrls, NULL::VARCHAR[] AS rolconfig");
+                               "NULL::VARCHAR AS rolpassword, NULL::TIMESTAMPTZ AS rolvaliduntil, "
+                               "false AS rolbypassrls, NULL::VARCHAR[] AS rolconfig, "
+                               "1::BIGINT AS oid");
         entry = "information_schema.columns";
         auto& information_schema =
             catalog.GetSchema(transaction, duckdb::Identifier("information_schema"));
         CreateInternalView(transaction, information_schema, "columns",
                            std::string(kInformationSchemaColumnsSelectPrefix) +
                                PgDataTypeExpression() + kInformationSchemaColumnsSelectSuffix);
+        entry = "pg_catalog system views";
+        InstallPgSystemViews(transaction, schema, information_schema);
         return true;
       });
 }

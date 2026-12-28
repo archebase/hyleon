@@ -370,20 +370,23 @@ std::string PgRelationsSelect() {
 
 std::string PgDatabaseSelect() {
   const std::string registry = "pg_catalog." + std::string(kRelationRegistryView);
-  return "SELECT object_id::BIGINT AS oid, object_name AS datname, 0::OID AS datdba, "
+  return "SELECT object_id::BIGINT AS oid, object_name AS datname, 1::OID AS datdba, "
          "6 AS encoding, 'c' AS datlocprovider, false AS datistemplate, true AS datallowconn, "
+         "-1::BIGINT AS datconnlimit, 0::BIGINT AS datfrozenxid, 0::BIGINT AS datminmxid, "
          "0::OID AS dattablespace, 'C' AS datcollate, 'C' AS datctype, "
          "NULL::VARCHAR AS daticulocale, NULL::VARCHAR AS daticurules, "
-         "NULL::VARCHAR[] AS datacl, location, storage, ownership, endpoint, state "
-         "FROM " +
+         "NULL::VARCHAR AS datcollversion, NULL::VARCHAR[] AS datacl, location, storage, "
+         "ownership, endpoint, state FROM " +
          registry +
          " AS relations WHERE object_type = 'database' AND relations.state = 'live' "
          "UNION ALL SELECT engine.database_oid AS oid, engine.database_name AS datname, "
-         "0::OID AS datdba, 6 AS encoding, 'c' AS datlocprovider, false AS datistemplate, "
-         "true AS datallowconn, 0::OID AS dattablespace, 'C' AS datcollate, 'C' AS datctype, "
-         "NULL::VARCHAR AS daticulocale, NULL::VARCHAR AS daticurules, "
-         "NULL::VARCHAR[] AS datacl, NULL::VARCHAR AS location, NULL::VARCHAR AS storage, "
-         "NULL::VARCHAR AS ownership, NULL::VARCHAR AS endpoint, CAST('live' AS VARCHAR) AS state "
+         "1::OID AS datdba, 6 AS encoding, 'c' AS datlocprovider, false AS datistemplate, "
+         "true AS datallowconn, -1::BIGINT AS datconnlimit, 0::BIGINT AS datfrozenxid, "
+         "0::BIGINT AS datminmxid, 0::OID AS dattablespace, 'C' AS datcollate, "
+         "'C' AS datctype, NULL::VARCHAR AS daticulocale, NULL::VARCHAR AS daticurules, "
+         "NULL::VARCHAR AS datcollversion, NULL::VARCHAR[] AS datacl, "
+         "NULL::VARCHAR AS location, NULL::VARCHAR AS storage, NULL::VARCHAR AS ownership, "
+         "NULL::VARCHAR AS endpoint, CAST('live' AS VARCHAR) AS state "
          "FROM duckdb_databases() AS engine WHERE engine.database_name <> 'temp' AND NOT EXISTS "
          "(SELECT 1 FROM " +
          registry +
@@ -403,18 +406,18 @@ std::string PgNamespaceSelect() {
       "(SELECT catalog_name, object_name, location, state, object_id FROM pg_catalog." +
       std::string(kRelationRegistryView) +
       " WHERE object_type = 'schema' AND catalog_name = current_database())";
-  return "SELECT schemas.schema_oid AS oid, schemas.schema_name AS nspname, 0::OID AS nspowner, "
+  return "SELECT schemas.schema_oid AS oid, schemas.schema_name AS nspname, 1::OID AS nspowner, "
          "NULL::VARCHAR[] AS nspacl, relations.location AS location, "
          "COALESCE(relations.state, 'live') AS state, "
-         "schemas.database_name AS nscatalog FROM " +
+         "schemas.database_name AS catalog_name FROM " +
          engine_schemas + " AS schemas LEFT JOIN " + registry_schemas +
          " AS relations ON relations.catalog_name = schemas.database_name AND "
          "relations.object_name = schemas.schema_name "
          "UNION ALL SELECT " +
          RegistryOidExpression("relations.object_id") +
-         " AS oid, relations.object_name AS nspname, 0::OID AS nspowner, "
+         " AS oid, relations.object_name AS nspname, 1::OID AS nspowner, "
          "NULL::VARCHAR[] AS nspacl, relations.location AS location, relations.state AS state, "
-         "relations.catalog_name AS nscatalog FROM " +
+         "relations.catalog_name AS catalog_name FROM " +
          registry_schemas +
          " AS relations WHERE relations.state = 'live' AND NOT EXISTS (SELECT 1 FROM " +
          engine_schemas +
@@ -423,18 +426,19 @@ std::string PgNamespaceSelect() {
 }
 
 std::string PgIndexSelect() {
-  return "SELECT indexrelid, table_oid AS indrelid, false AS indisunique, false AS indisprimary, "
+  return "SELECT indexrelid, table_oid AS indrelid, 1::SMALLINT AS indnatts, "
+         "1::SMALLINT AS indnkeyatts, false AS indisunique, false AS indnullsnotdistinct, "
+         "false AS indisprimary, false AS indisexclusion, true AS indimmediate, "
+         "false AS indisclustered, true AS indisvalid, false AS indcheckxmin, "
+         "true AS indisready, true AS indislive, false AS indisreplident, "
          "(SELECT columns.column_index FROM duckdb_columns() AS columns "
          "WHERE columns.database_name = current_database() "
          "AND columns.schema_name = indexes.schema_name "
          "AND columns.table_name = indexes.table_name "
          "AND columns.column_name = indexes.columns LIMIT 1) AS indkey, "
-         "false AS indisclustered, true AS indisvalid, false AS indisreplident, "
-         "true AS indisready, true AS indislive, false AS indisexclusion, "
-         "true AS indimmediate, false AS indcheckxmin, false AS indnullsnotdistinct, "
-         "1::SMALLINT AS indnatts, 1::SMALLINT AS indnkeyatts, "
-         "null::varchar AS indexprs, null::varchar AS indpred, "
-         "null::varchar AS indoption, index_type, columns, rows_indexed, size_bytes, details "
+         "NULL::BIGINT[] AS indcollation, NULL::BIGINT[] AS indclass, "
+         "NULL::VARCHAR AS indoption, NULL::VARCHAR AS indexprs, NULL::VARCHAR AS indpred, "
+         "index_type, columns, rows_indexed, size_bytes, details "
          "FROM pg_catalog." +
          std::string(kIndexRegistryView) +
          " AS indexes WHERE indexes.catalog_name = current_database()";
@@ -449,8 +453,14 @@ std::string PgIndexesSelect() {
 
 std::string PgStatsSelect() {
   return "SELECT CAST(NULL AS VARCHAR) AS schemaname, CAST(NULL AS VARCHAR) AS tablename, "
-         "CAST(NULL AS VARCHAR) AS attname, CAST(NULL AS DOUBLE) AS null_frac, "
-         "CAST(NULL AS DOUBLE) AS n_distinct, CAST(NULL AS VARCHAR) AS min_value, "
+         "CAST(NULL AS VARCHAR) AS attname, CAST(NULL AS BOOLEAN) AS inherited, "
+         "CAST(NULL AS REAL) AS null_frac, CAST(NULL AS INTEGER) AS avg_width, "
+         "CAST(NULL AS REAL) AS n_distinct, CAST(NULL AS VARCHAR) AS most_common_vals, "
+         "CAST(NULL AS REAL[]) AS most_common_freqs, "
+         "CAST(NULL AS VARCHAR) AS histogram_bounds, CAST(NULL AS REAL) AS correlation, "
+         "CAST(NULL AS VARCHAR) AS most_common_elems, "
+         "CAST(NULL AS REAL[]) AS most_common_elem_freqs, "
+         "CAST(NULL AS REAL[]) AS elem_count_histogram, CAST(NULL AS VARCHAR) AS min_value, "
          "CAST(NULL AS VARCHAR) AS max_value, CAST(NULL AS VARCHAR) AS catalog_name "
          "WHERE false";
 }

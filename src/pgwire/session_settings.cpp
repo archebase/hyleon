@@ -45,15 +45,6 @@
 
 namespace hyleon::pgwire {
 
-std::string Session::SessionSetting(std::string_view name) const {
-  const std::string_view canonical = CanonicalSetting(name);
-  if (canonical.empty()) {
-    return {};
-  }
-  const auto entry = settings_.find(canonical);
-  return entry == settings_.end() ? std::string() : entry->second;
-}
-
 namespace {
 
 std::vector<std::string_view> TokenSpans(std::string_view sql) {
@@ -229,22 +220,6 @@ using SettingMap = std::map<std::string, std::string, std::less<>>;
 std::string DefaultValueFor(const SettingMap& defaults, std::string_view setting) {
   const auto entry = defaults.find(setting);
   return entry == defaults.end() ? std::string() : entry->second;
-}
-
-constexpr int kMinExtraFloatDigits = -15;
-constexpr int kMaxExtraFloatDigits = 3;
-constexpr int kDefaultExtraFloatDigits = 1;
-
-bool ParseExtraFloatDigits(std::string_view text, int& digits) {
-  int32_t parsed = 0;
-  if (!ParseDecimalInteger(TrimSpace(text), parsed)) {
-    return false;
-  }
-  if (parsed < kMinExtraFloatDigits || parsed > kMaxExtraFloatDigits) {
-    return false;
-  }
-  digits = parsed;
-  return true;
 }
 
 constexpr std::string_view kSearchPathSetting = "search_path";
@@ -484,11 +459,24 @@ Session::SessionStatementAnalysis Session::AnalyzeSessionStatement(std::string_v
   if (statement.type == duckdb::StatementType::SELECT_STATEMENT) {
     const std::string name = ShownSetting(statement);
     const std::string_view canonical = CanonicalSetting(name);
-    if (name.empty() || canonical.empty()) {
+    if (name.empty()) {
+      return analysis;
+    }
+    if (canonical.empty()) {
+      const bool known_metadata = FindPgSettingMetadata(name) != nullptr;
+      const bool known_definition = FindSetting(name) != nullptr;
+      const bool extension_show = EqualFold(name, "tables") || EqualFold(name, "databases") ||
+                                  EqualFold(name, "catalogs") || EqualFold(name, "schemas") ||
+                                  EqualFold(name, "indexes") || EqualFold(name, "create");
+      if (!known_metadata && !known_definition && !extension_show) {
+        analysis.kind = SessionStatementKind::kUnknownSetting;
+        analysis.setting_name = name;
+        return analysis;
+      }
       return analysis;
     }
     analysis.kind = SessionStatementKind::kShowSetting;
-    analysis.fields = {TextField(name)};
+    analysis.fields = {TextField(std::string(canonical))};
     analysis.setting_name = name;
     analysis.canonical = canonical;
     analysis.statement = std::move(parser.statements[0]);
@@ -500,12 +488,15 @@ Session::SessionStatementAnalysis Session::AnalyzeSessionStatement(std::string_v
   auto& setting = statement.Cast<duckdb::SetStatement>();
   const std::string name = setting.name.GetIdentifierName();
   const SettingDefinition* const definition = FindSetting(name);
-  if (definition != nullptr &&
-      (definition->read_only || definition->owner == SettingOwner::kDeployment)) {
-    analysis.kind = SessionStatementKind::kRefusedSetting;
-    analysis.setting_name = name;
-    analysis.statement = std::move(parser.statements[0]);
-    return analysis;
+  if (definition != nullptr) {
+    std::string sqlstate_text;
+    std::string message;
+    if (!ContextAllowsSetting(*definition, SessionIsSuperuser(), sqlstate_text, message)) {
+      analysis.kind = SessionStatementKind::kRefusedSetting;
+      analysis.setting_name = name;
+      analysis.statement = std::move(parser.statements[0]);
+      return analysis;
+    }
   }
   if (setting.scope == duckdb::SetScope::GLOBAL || setting.scope == duckdb::SetScope::VARIABLE) {
     return analysis;
@@ -612,12 +603,29 @@ Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
     const SessionStatementAnalysis& analysis, MessageSink& sink,
     std::vector<std::vector<std::string>>* rows) {
   if (analysis.kind == SessionStatementKind::kShowSetting) {
-    AppendShownSettingRow(out_, {analysis.setting_name, SessionSetting(analysis.canonical)}, rows);
+    const SettingDefinition* const definition = FindSetting(analysis.canonical);
+    const std::string header =
+        definition == nullptr ? analysis.setting_name : std::string(definition->name);
+    AppendShownSettingRow(out_, {header, DisplayedSessionSetting(analysis.canonical)}, rows);
     return SessionStatementOutcome::kHandled;
   }
   if (analysis.kind == SessionStatementKind::kRefusedSetting) {
+    const SettingDefinition* const definition = FindSetting(analysis.setting_name);
+    if (definition != nullptr) {
+      std::string sqlstate_text;
+      std::string message;
+      if (!ContextAllowsSetting(*definition, SessionIsSuperuser(), sqlstate_text, message)) {
+        ReportError(sqlstate_text, message, sink);
+        return SessionStatementOutcome::kFailed;
+      }
+    }
     ReportError(sqlstate::CANNOT_CHANGE_RUNTIME_PARAM,
                 "parameter \"" + analysis.setting_name + "\" cannot be changed", sink);
+    return SessionStatementOutcome::kFailed;
+  }
+  if (analysis.kind == SessionStatementKind::kUnknownSetting) {
+    ReportError(sqlstate::UNDEFINED_OBJECT,
+                "unrecognized configuration parameter \"" + analysis.setting_name + "\"", sink);
     return SessionStatementOutcome::kFailed;
   }
   auto& setting = analysis.statement->Cast<duckdb::SetStatement>();
@@ -717,99 +725,65 @@ Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
   }
   return SessionStatementOutcome::kHandled;
 }
-
 bool Session::ApplySessionSetting(std::string_view setting, const std::string& value,
                                   MessageSink& sink) {
-  const SettingDefinition* const definition = FindSetting(setting);
-  const SettingValidation validation =
-      definition == nullptr ? SettingValidation::kNone : definition->validation;
-  const std::string key(setting);
-  switch (validation) {
-    case SettingValidation::kTimeZone: {
-      auto result = connection_.Query(SetTimeZoneSql(value));
-      if (Failed(result.get())) {
-        const FailureReport report = DescribeFailure(result.get(), "the TimeZone could not be set");
-        auto current = connection_.Query("SELECT current_setting('TimeZone')");
-        if (Failed(current.get()) || current->ColumnCount() == 0) {
-          ReportError(report, sink);
-          return false;
-        }
-        const std::string in_effect = FirstValue(*current).ToString();
-        if (!EqualFold(in_effect, value)) {
-          ReportError(sqlstate::INVALID_PARAMETER_VALUE,
-                      R"(invalid value for parameter "TimeZone": ")" + value + "\"", sink);
-          return false;
-        }
-      }
-      settings_[key] = value;
-      return true;
-    }
-    case SettingValidation::kBoolean: {
-      const std::optional<bool> parsed = ParseBoolTextOption(value);
-      if (!parsed.has_value()) {
-        ReportError(
-            sqlstate::INVALID_PARAMETER_VALUE,
-            R"(invalid value for parameter "default_transaction_read_only": ")" + value + "\"",
-            sink);
-        return false;
-      }
-      settings_[key] = *parsed ? "on" : "off";
-      return true;
-    }
-    case SettingValidation::kClientEncoding:
-      if (!EqualFold(value, "UTF8") && !EqualFold(value, "UNICODE")) {
-        ReportError(sqlstate::FEATURE_NOT_SUPPORTED,
-                    "only the UTF8 client encoding is supported by this server", sink);
-        return false;
-      }
-      settings_[key] = "UTF8";
-      return true;
-    case SettingValidation::kDateStyle:
-      if (!EqualFold(value, "ISO") && !EqualFold(value, "ISO, MDY")) {
-        ReportError(sqlstate::FEATURE_NOT_SUPPORTED,
-                    "only the ISO date style is supported by this server", sink);
-        return false;
-      }
-      settings_[key] = value;
-      return true;
-    case SettingValidation::kIntervalStyle:
-      if (!EqualFold(value, "postgres")) {
-        ReportError(sqlstate::FEATURE_NOT_SUPPORTED,
-                    "only the postgres interval style is supported by this server", sink);
-        return false;
-      }
-      settings_[key] = value;
-      return true;
-    case SettingValidation::kExtraFloatDigits: {
-      int digits = 0;
-      if (!ParseExtraFloatDigits(value, digits)) {
-        ReportError(sqlstate::INVALID_PARAMETER_VALUE,
-                    R"(invalid value for parameter "extra_float_digits": ")" + value + "\"", sink);
-        return false;
-      }
-      settings_[key] = std::to_string(digits);
-      return true;
-    }
-    case SettingValidation::kStandardConformingStrings: {
-      const std::optional<bool> parsed = ParseBoolTextOption(value);
-      if (parsed.has_value() && *parsed) {
-        settings_[key] = "on";
-        return true;
-      }
-      if (parsed.has_value()) {
-        ReportError(sqlstate::FEATURE_NOT_SUPPORTED,
-                    "only standard_conforming_strings=on is supported by this server", sink);
-        return false;
-      }
-      ReportError(sqlstate::INVALID_PARAMETER_VALUE,
-                  R"(invalid value for parameter "standard_conforming_strings": ")" + value + "\"",
-                  sink);
+  std::string failure_sqlstate;
+  std::string failure_message;
+  if (!ValidateAndStoreSessionSetting(setting, value, failure_sqlstate, failure_message)) {
+    ReportError(failure_sqlstate, failure_message, sink);
+    return false;
+  }
+  return true;
+}
+
+bool Session::TrySetConfig(std::string_view name, std::string_view value, bool is_local,
+                           std::string& result, std::string& failure_sqlstate,
+                           std::string& failure_message) {
+  const SettingDefinition* const definition = FindSetting(name);
+  if (definition == nullptr) {
+    failure_sqlstate = std::string(sqlstate::UNDEFINED_OBJECT);
+    failure_message = R"(unrecognized configuration parameter ")" + std::string(name) + "\"";
+    return false;
+  }
+  if (!ContextAllowsSetting(*definition, SessionIsSuperuser(), failure_sqlstate, failure_message)) {
+    return false;
+  }
+  if (definition->owner == SettingOwner::kSession) {
+    const std::string key(definition->name);
+    const std::string previous = SessionSetting(key);
+    if (!ValidateAndStoreSessionSetting(key, std::string(value), failure_sqlstate,
+                                        failure_message)) {
       return false;
     }
-    case SettingValidation::kNone:
-      break;
+    if (state_ == TransactionState::InTransaction) {
+      if (is_local) {
+        RememberTransactionSetting(key, previous, std::nullopt);
+      } else {
+        RememberTransactionSetting(key, previous, SessionSetting(key));
+      }
+    }
+    if (IsReportedSetting(key)) {
+      AppendParameterStatus(out_, {definition->name, SessionSetting(key)});
+    }
+    result = DisplayedSessionSetting(key);
+    return true;
   }
-  settings_[key] = value;
+  const EngineSettingSnapshot before = CurrentEngineSetting(connection_, definition->name);
+  const std::string sql = "SET " +
+                          duckdb::SQLQuotedIdentifier::ToString(std::string(definition->name)) +
+                          " = " + duckdb::SQLString::ToString(std::string(value));
+  auto query = connection_.Query(sql);
+  if (Failed(query.get())) {
+    failure_sqlstate = std::string(sqlstate::INVALID_PARAMETER_VALUE);
+    failure_message = DescribeFailure(query.get(), "the setting could not be changed").message;
+    return false;
+  }
+  if (state_ == TransactionState::InTransaction && before.available) {
+    const EngineSettingSnapshot after = CurrentEngineSetting(connection_, definition->name);
+    RememberEngineTransactionSetting(definition->name, before.value, before.is_null, is_local,
+                                     after.value, after.available);
+  }
+  result = std::string(value);
   return true;
 }
 
@@ -934,6 +908,7 @@ void Session::ApplyRestoredTransactionSetting(std::string_view setting, const st
     }
   }
   settings_[key] = value;
+  SyncEngineSessionSetting(key, value);
   if (IsReportedSetting(setting)) {
     AppendParameterStatus(out_, {setting, value});
   }
@@ -953,6 +928,7 @@ void Session::RestoreDefaultSetting(std::string_view setting, MessageSink& sink)
     }
   }
   settings_[key] = value;
+  SyncEngineSessionSetting(key, value);
   if (IsReportedSetting(setting)) {
     AppendParameterStatus(out_, {CanonicalSetting(setting), value});
   }
@@ -965,21 +941,34 @@ void Session::RestoreDefaultSettings(MessageSink& sink) {
 }
 
 void Session::ShowAllSettings(std::vector<std::vector<std::string>>* rows) {
-  std::map<std::string, std::string, std::less<>> shown;
-  for (const auto& definition : SessionSettings()) {
-    const auto entry = settings_.find(definition.name);
-    shown[std::string(definition.name)] = entry == settings_.end() ? std::string() : entry->second;
+  std::map<std::string, std::pair<std::string, std::string>, std::less<>> shown;
+  for (const auto& metadata : PgSettingMetadataEntries()) {
+    if (!metadata.show_all) {
+      continue;
+    }
+    const SettingDefinition* const definition = FindSetting(metadata.name);
+    if (definition == nullptr || definition->owner == SettingOwner::kDeployment) {
+      continue;
+    }
+    std::string display;
+    if (definition->owner == SettingOwner::kSession) {
+      display = FormatSettingDisplay(*definition, SessionSetting(definition->name));
+    } else {
+      display = FormatSettingDisplay(*definition, CurrentSearchPath(connection_));
+    }
+    shown[std::string(definition->name)] = {std::move(display),
+                                            std::string(definition->description)};
   }
   if (rows != nullptr) {
     for (const auto& entry : shown) {
-      rows->push_back({entry.first, entry.second, std::string()});
+      rows->push_back({entry.first, entry.second.first, entry.second.second});
     }
     return;
   }
   AppendRowDescription(out_, {TextField("name"), TextField("setting"), TextField("description")});
   for (const auto& entry : shown) {
     std::string error;
-    if (!AppendRowTextFields(out_, {entry.first, entry.second, std::string_view()}, error)) {
+    if (!AppendRowTextFields(out_, {entry.first, entry.second.first, entry.second.second}, error)) {
       throw ProtocolError("SHOW " + entry.first + ": " + error);
     }
   }
@@ -993,18 +982,6 @@ uint32_t Session::ServerVersionNum() const {
   }
   const uint32_t version_num = ParseServerVersionNum(entry->second);
   return ServerVersionNumOf(version_num / 10000, version_num % 10000);
-}
-
-int Session::ExtraFloatDigits() const {
-  const auto entry = settings_.find("extra_float_digits");
-  if (entry == settings_.end()) {
-    return kDefaultExtraFloatDigits;
-  }
-  int digits = kDefaultExtraFloatDigits;
-  if (!ParseExtraFloatDigits(entry->second, digits)) {
-    return kDefaultExtraFloatDigits;
-  }
-  return digits;
 }
 
 }
