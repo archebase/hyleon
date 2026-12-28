@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Check that managed Markdown files are non-empty and have no indented headings or fences."""
 
 from __future__ import annotations
@@ -52,7 +51,9 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"{len(files)} Markdown files have no indented heading, no indented fence and are non-empty")
+    print(
+        f"{len(files)} Markdown files have no indented heading, no indented fence and are non-empty"
+    )
     return 0
 
 
