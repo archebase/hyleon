@@ -1,4 +1,6 @@
 ARG UBUNTU_BASE_IMAGE=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ARG HYLEON_TOOLS_IMAGE=archebase-cr-cn-beijing.cr.volces.com/dev/hyleon-dev:20261228-4a649120ef0a
+FROM ${HYLEON_TOOLS_IMAGE} AS tools
 FROM ${UBUNTU_BASE_IMAGE} AS base
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -157,6 +159,16 @@ ENV VCPKG_ROOT=/opt/vendor/vcpkg \
     VCPKG_DEFAULT_BINARY_CACHE=/opt/vcpkg-cache \
     VCPKG_DOWNLOADS=/opt/vcpkg-downloads
 RUN mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE" "$VCPKG_DOWNLOADS"
+
+COPY --from=tools /opt/vcpkg-cache/ /opt/vcpkg-cache/
+COPY vcpkg.json vcpkg-configuration.json /opt/hyleon-manifest/
+RUN set -eux; \
+    /opt/vendor/vcpkg/vcpkg install \
+      --x-manifest-root=/opt/hyleon-manifest \
+      --x-install-root=/tmp/vcpkg_installed \
+      --triplet=x64-linux-release \
+      --clean-after-build; \
+    rm -rf /tmp/vcpkg_installed
 
 COPY cmake/hyleon_extensions.cmake /opt/out-of-tree-fetch/cmake/hyleon_extensions.cmake
 COPY scripts/fetch_out_of_tree_extensions.sh /opt/out-of-tree-fetch/scripts/fetch_out_of_tree_extensions.sh

@@ -27,14 +27,14 @@ Fork PR safety (approval before execution, ephemeral isolation, read-only token,
 
 ## Images and PostgreSQL
 
-- The public dev image is built from public sources only. It contains no internal tools, credentials, internal mirrors or private base layers. It ships the pinned DuckDB and vcpkg vendor sources and vcpkg baseline git metadata, and CI jobs restore matching vendor sources from the image instead of downloading submodules.
+- The public dev image is built from public sources only. It contains no internal tools, credentials, internal mirrors or private base layers. It ships the pinned DuckDB and vcpkg vendor sources, vcpkg baseline git metadata, and a prewarmed vcpkg binary cache under `/opt/vcpkg-cache`; CI jobs restore matching vendor sources from the image instead of downloading submodules, and configure with the image's binary cache instead of downloading dependencies.
 - The public image is published to GHCR for developers; CI runners pull the CI copy from the internal registry and never GHCR. Image tags use the date plus a short content hash; references use the full digest, never `latest`.
 - PostgreSQL 16 is installed in the dev image. Each test job creates its own temporary, empty database and removes it when finished; tests must not rely on a shared database or a service container.
 
 ## Caches
 
 - sccache is an internal CI cache stored in Volcengine TOS. Only trusted jobs on the default branch may update it; fork PRs compile without it.
-- Other caches (vcpkg, Cargo, uv, npm) use `actions/cache` under workspace paths. Keys include a cache schema version and dependency inputs; only trusted jobs save caches, and PR runs never save.
+- Other caches (Cargo, uv, npm) use `actions/cache` under workspace paths. Keys include a cache schema version and dependency inputs; only trusted jobs save caches, and PR runs never save. The vcpkg binary cache is part of the dev image, not `actions/cache`.
 - Keep the repository cache allowance in mind and remove stale caches deliberately. Cache credentials are injected only into trusted jobs.
 
 ## Naming and layout
