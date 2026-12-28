@@ -461,6 +461,37 @@ int64_t CurrentStatisticsRowCount(hyleon::metadata::MetadataStore& store, int64_
 
 class MetadataCatalogDisplaySource final : public CatalogDisplaySource {
 public:
+  std::vector<int64_t> ListIndexedTableIds(duckdb::ClientContext& context) override {
+    auto& store = Store(context);
+    std::vector<int64_t> ids;
+    for (const auto& index : store.ListIndexes()) {
+      if (index.deleted) {
+        continue;
+      }
+      const int64_t raw = index.table_id;
+      ids.push_back(raw < kHyleonIndexOidBase ? raw : (raw % 2147483647) + 1);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+  }
+
+  std::vector<TableOidDisplay> ListTableOids(duckdb::ClientContext& context) override {
+    std::vector<TableOidDisplay> rows;
+    auto& store = Store(context);
+    for (const auto& catalog : store.ListCatalogs()) {
+      for (const auto& schema : store.ListSchemas(catalog.id)) {
+        for (const auto& table : store.ListTables(schema.id)) {
+          if (table.deleted) {
+            continue;
+          }
+          rows.push_back({catalog.name, schema.name, table.name, table.id});
+        }
+      }
+    }
+    return rows;
+  }
+
   std::vector<RelationDisplay> ListRelations(duckdb::ClientContext& context) override {
     std::vector<RelationDisplay> rows;
     auto& store = Store(context);
@@ -476,7 +507,7 @@ public:
         row.object_id = table.id;
         row.deleted = table.deleted;
         row.location = duckdb::LanceResolveRegistryLocation(catalog.location, table.location);
-        row.dataset_version = table.snapshot_id;
+        row.dataset_version = duckdb::physical_ai::LanceSnapshotId(table.dataset_version);
         row.purge_started_at = table.purge_started_at;
         rows.push_back(std::move(row));
       }
