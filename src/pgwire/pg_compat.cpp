@@ -1805,10 +1805,14 @@ std::optional<std::string> RewriteUseSystem(std::string_view sql) {
   }
   const auto target = std::string_view(statement).substr(SkipSpace(statement, 4));
   const auto target_lower = FoldAscii(target);
-  if (target_lower != "system" && target_lower != "system.pg_catalog") {
+  if (target_lower != "system" && target_lower != "system.pg_catalog" &&
+      target_lower != "system.information_schema" && target_lower != "system.main") {
     return std::nullopt;
   }
-  return std::string("SET search_path = system.pg_catalog");
+  const std::string schema = target_lower == "system.information_schema" ? "information_schema"
+                             : target_lower == "system.main"             ? "main"
+                                                                         : "pg_catalog";
+  return "SET search_path = 'system." + schema + "'";
 }
 
 std::string RewritePostgresSql(std::string_view sql, RewriteScope scope,

@@ -952,7 +952,9 @@ bool Session::SelectStartupCatalog(MessageSink& sink) {
   if (catalog.empty()) {
     return true;
   }
-  const std::string sql = "USE " + duckdb::SQLQuotedIdentifier::ToString(catalog);
+  const std::string sql = EqualFold(catalog, "system")
+                              ? "SET search_path = 'system.pg_catalog'"
+                              : "USE " + duckdb::SQLQuotedIdentifier::ToString(catalog);
   auto result = connection_.Query(sql);
   if (Failed(result.get())) {
     if (result == nullptr) {

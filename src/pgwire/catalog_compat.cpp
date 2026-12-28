@@ -493,10 +493,9 @@ std::string PgUdtNameExpression() {
       expression += duckdb::SQLString(name);
     }
   }
-  expression +=
-      " WHEN " + std::to_string(static_cast<int>(duckdb::LogicalTypeId::ENUM)) +
-      " THEN coalesce(enum_types.enum_type_name, regexp_replace(duckdb_columns.data_type, "
-      "'^.*\\.', ''))";
+  expression += " WHEN " + std::to_string(static_cast<int>(duckdb::LogicalTypeId::ENUM)) +
+                " THEN coalesce(enum_types.enum_type_name, regexp_replace(columns.data_type, "
+                "'^.*\\.', ''))";
   expression += " ELSE NULL::VARCHAR END";
   return expression;
 }
@@ -538,8 +537,8 @@ std::string InformationSchemaColumnsSelect() {
   const auto from = suffix.find("FROM duckdb_columns WHERE");
   if (from != std::string::npos) {
     suffix.replace(from, std::string("FROM duckdb_columns WHERE").size(),
-                   "FROM duckdb_columns LEFT JOIN enum_map AS enum_types ON "
-                   "enum_types.enum_data_type = duckdb_columns.data_type WHERE");
+                   "FROM duckdb_columns() AS columns LEFT JOIN enum_map AS enum_types ON "
+                   "enum_types.enum_data_type = columns.data_type WHERE");
   }
   return "WITH enum_map AS (SELECT enum_data_type, schema_name AS enum_schema, type_name AS "
          "enum_type_name FROM (SELECT "
@@ -850,7 +849,8 @@ const char* const kPgSequencesSelect =
 const char* const kPgViewsSelect =
     "SELECT schema_name AS schemaname, view_name AS viewname, current_user AS viewowner, "
     "regexp_replace(sql, '^CREATE (OR REPLACE )?VIEW .*? AS ', '') AS definition FROM "
-    "duckdb_views() WHERE database_name = current_database() AND NOT internal";
+    "duckdb_views() WHERE database_name = current_database() AND (NOT internal OR "
+    "database_name = 'system')";
 
 const char* const kPgTablespaceSelect =
     "SELECT 0::BIGINT AS oid, 'pg_default'::VARCHAR AS spcname, 1::BIGINT AS spcowner, "
