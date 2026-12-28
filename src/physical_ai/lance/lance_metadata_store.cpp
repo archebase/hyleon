@@ -8,6 +8,7 @@
 #include "session_option.hpp"
 #include "whitespace.hpp"
 
+#include <time.h>
 #include <cstdint>
 #include <ctime>
 #include <iomanip>

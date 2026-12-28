@@ -1,6 +1,7 @@
 #include "catch.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>

@@ -9,9 +9,11 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "catch.hpp"
 #include "pgwire_test_support.hpp"

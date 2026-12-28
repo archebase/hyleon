@@ -1,7 +1,7 @@
 #include "catch.hpp"
 
+#include <cstddef>
 #include <string>
-#include <vector>
 
 #include "lance_common.hpp"
 

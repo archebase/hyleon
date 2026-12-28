@@ -2,9 +2,11 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 #include "catch.hpp"
+#include "hyleon_server/task_store.hpp"
 
 namespace {
 

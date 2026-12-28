@@ -1,6 +1,7 @@
 #include "lance_dataset_cache.hpp"
 
 #include "lance_common.hpp"
+#include "lance_ffi.hpp"
 #include "lance_table_entry.hpp"
 
 #include "duckdb/common/types/hash.hpp"

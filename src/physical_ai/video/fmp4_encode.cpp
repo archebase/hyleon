@@ -1,4 +1,5 @@
 #include "fmp4_encode.hpp"
+#include <array>
 extern "C" {
 #include <libavcodec/codec.h>
 #include <libavcodec/packet.h>

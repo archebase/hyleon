@@ -2,6 +2,7 @@
 #include "duckdb.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#include "pgwire/binary.hpp"
 #include "pgwire/buffer.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/session.hpp"

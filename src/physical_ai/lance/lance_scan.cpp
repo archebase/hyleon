@@ -83,6 +83,7 @@
 #include "session_option.hpp"
 #include "string_util.hpp"
 
+#include <stdint.h>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -94,7 +95,6 @@
 #include <optional>
 #include <ranges>
 #include <span>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 

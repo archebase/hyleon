@@ -13,6 +13,8 @@
 #include "pgwire/transaction_failure.hpp"
 #include "test_support/test_config.hpp"
 
+#include <signal.h>
+#include <stdlib.h>
 #include <array>
 #include <chrono>
 #include <cstdint>

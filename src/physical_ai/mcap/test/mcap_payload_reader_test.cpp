@@ -1,11 +1,11 @@
 #include "catch.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
 
 #include "mcap_payload_reader.hpp"
 #include "physical_ai/mcap/test/mcap_test_support.hpp"
+#include "test_support/test_helpers.hpp"
 
 namespace {
 

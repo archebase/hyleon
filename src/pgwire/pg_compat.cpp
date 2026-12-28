@@ -22,6 +22,7 @@
 #include "pgwire/bool_text.hpp"
 #include "pgwire/copy.hpp"
 #include "pgwire/internal_catalog.hpp"
+#include "pgwire/numeric_text.hpp"
 #include "pgwire/whitespace.hpp"
 #include "session_internal.hpp"
 #include "sql_escapes.hpp"
