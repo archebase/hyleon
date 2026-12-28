@@ -25,13 +25,14 @@ SELECT row_count = 3 AS mem_wal_row_count,
        fragment_count > 0 AS mem_wal_fragment_count
 FROM __hyleon_analyze_table('stats_db', 'public', 'events');
 
--- ANALYZE does not collect or store column statistics, so pg_stats stays empty.
-SELECT count(*) = 0 AS pg_stats_is_empty FROM pg_catalog.pg_stats;
+-- ANALYZE does not collect or store column statistics, so pg_stats is not provided.
+\set VERBOSITY sqlstate
+SELECT count(*) FROM pg_catalog.pg_stats;
+\set VERBOSITY default
 
 -- Analyzing a table the registry does not know reports that clearly, and DuckDB's column-list form
 -- of ANALYZE is not part of the Lance path.
 \set VERBOSITY sqlstate
-SELECT * FROM pg_catalog.pg_stats WHERE tablename = 'missing';
 ANALYZE TABLE stats_db.public.missing;
 ANALYZE TABLE stats_db.public.events (id);
 \set VERBOSITY default

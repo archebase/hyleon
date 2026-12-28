@@ -26,49 +26,31 @@ using hyleon::pgwire::testing::SessionOptionsFor;
 using hyleon::pgwire::testing::StartSession;
 
 constexpr std::string_view kRetainedRelations =
-    "information_schema.character_sets\n"
-    "information_schema.check_constraints\n"
     "information_schema.columns\n"
-    "information_schema.constraint_column_usage\n"
-    "information_schema.constraint_table_usage\n"
     "information_schema.enabled_roles\n"
     "information_schema.information_schema_catalog_name\n"
     "information_schema.key_column_usage\n"
-    "information_schema.referential_constraints\n"
     "information_schema.schemata\n"
     "information_schema.sequences\n"
     "information_schema.table_constraints\n"
     "information_schema.tables\n"
-    "information_schema.views\n"
     "pg_catalog.pg_am\n"
     "pg_catalog.pg_attrdef\n"
     "pg_catalog.pg_attribute\n"
-    "pg_catalog.pg_auth_members\n"
     "pg_catalog.pg_available_extensions\n"
-    "pg_catalog.pg_cast\n"
     "pg_catalog.pg_class\n"
     "pg_catalog.pg_collation\n"
     "pg_catalog.pg_constraint\n"
-    "pg_catalog.pg_conversion\n"
     "pg_catalog.pg_database\n"
-    "pg_catalog.pg_db_role_setting\n"
-    "pg_catalog.pg_default_acl\n"
     "pg_catalog.pg_depend\n"
     "pg_catalog.pg_description\n"
     "pg_catalog.pg_enum\n"
-    "pg_catalog.pg_event_trigger\n"
     "pg_catalog.pg_extension\n"
-    "pg_catalog.pg_foreign_data_wrapper\n"
-    "pg_catalog.pg_foreign_server\n"
-    "pg_catalog.pg_foreign_table\n"
     "pg_catalog.pg_index\n"
     "pg_catalog.pg_indexes\n"
     "pg_catalog.pg_inherits\n"
-    "pg_catalog.pg_language\n"
     "pg_catalog.pg_namespace\n"
-    "pg_catalog.pg_operator\n"
     "pg_catalog.pg_policy\n"
-    "pg_catalog.pg_prepared_statements\n"
     "pg_catalog.pg_proc\n"
     "pg_catalog.pg_publication\n"
     "pg_catalog.pg_publication_namespace\n"
@@ -78,18 +60,11 @@ constexpr std::string_view kRetainedRelations =
     "pg_catalog.pg_sequences\n"
     "pg_catalog.pg_settings\n"
     "pg_catalog.pg_statistic_ext\n"
-    "pg_catalog.pg_stats\n"
-    "pg_catalog.pg_subscription\n"
     "pg_catalog.pg_tables\n"
     "pg_catalog.pg_tablespace\n"
     "pg_catalog.pg_timezone_names\n"
-    "pg_catalog.pg_ts_config\n"
-    "pg_catalog.pg_ts_dict\n"
-    "pg_catalog.pg_ts_parser\n"
-    "pg_catalog.pg_ts_template\n"
     "pg_catalog.pg_type\n"
     "pg_catalog.pg_user\n"
-    "pg_catalog.pg_user_mappings\n"
     "pg_catalog.pg_views\n";
 
 constexpr std::string_view kRemovedRelations =
@@ -101,7 +76,9 @@ constexpr std::string_view kRemovedRelations =
     "information_schema.administrable_role_authorizations\n"
     "information_schema.applicable_roles\n"
     "information_schema.attributes\n"
+    "information_schema.character_sets\n"
     "information_schema.check_constraint_routine_usage\n"
+    "information_schema.check_constraints\n"
     "information_schema.collation_character_set_applicability\n"
     "information_schema.collations\n"
     "information_schema.column_column_usage\n"
@@ -109,6 +86,8 @@ constexpr std::string_view kRemovedRelations =
     "information_schema.column_options\n"
     "information_schema.column_privileges\n"
     "information_schema.column_udt_usage\n"
+    "information_schema.constraint_column_usage\n"
+    "information_schema.constraint_table_usage\n"
     "information_schema.data_type_privileges\n"
     "information_schema.domain_constraints\n"
     "information_schema.domain_udt_usage\n"
@@ -121,6 +100,7 @@ constexpr std::string_view kRemovedRelations =
     "information_schema.foreign_table_options\n"
     "information_schema.foreign_tables\n"
     "information_schema.parameters\n"
+    "information_schema.referential_constraints\n"
     "information_schema.role_column_grants\n"
     "information_schema.role_routine_grants\n"
     "information_schema.role_table_grants\n"
@@ -148,28 +128,41 @@ constexpr std::string_view kRemovedRelations =
     "information_schema.view_column_usage\n"
     "information_schema.view_routine_usage\n"
     "information_schema.view_table_usage\n"
+    "information_schema.views\n"
     "pg_catalog.pg_aggregate\n"
     "pg_catalog.pg_amop\n"
     "pg_catalog.pg_amproc\n"
+    "pg_catalog.pg_auth_members\n"
     "pg_catalog.pg_authid\n"
     "pg_catalog.pg_available_extension_versions\n"
     "pg_catalog.pg_backend_memory_contexts\n"
+    "pg_catalog.pg_cast\n"
     "pg_catalog.pg_config\n"
+    "pg_catalog.pg_conversion\n"
     "pg_catalog.pg_cursors\n"
+    "pg_catalog.pg_db_role_setting\n"
+    "pg_catalog.pg_default_acl\n"
+    "pg_catalog.pg_event_trigger\n"
     "pg_catalog.pg_file_settings\n"
+    "pg_catalog.pg_foreign_data_wrapper\n"
+    "pg_catalog.pg_foreign_server\n"
+    "pg_catalog.pg_foreign_table\n"
     "pg_catalog.pg_group\n"
     "pg_catalog.pg_hba_file_rules\n"
     "pg_catalog.pg_ident_file_mappings\n"
     "pg_catalog.pg_init_privs\n"
+    "pg_catalog.pg_language\n"
     "pg_catalog.pg_largeobject\n"
     "pg_catalog.pg_largeobject_metadata\n"
     "pg_catalog.pg_locks\n"
     "pg_catalog.pg_matviews\n"
     "pg_catalog.pg_opclass\n"
+    "pg_catalog.pg_operator\n"
     "pg_catalog.pg_opfamily\n"
     "pg_catalog.pg_parameter_acl\n"
     "pg_catalog.pg_partitioned_table\n"
     "pg_catalog.pg_policies\n"
+    "pg_catalog.pg_prepared_statements\n"
     "pg_catalog.pg_prepared_xacts\n"
     "pg_catalog.pg_publication_tables\n"
     "pg_catalog.pg_range\n"
@@ -229,14 +222,21 @@ constexpr std::string_view kRemovedRelations =
     "pg_catalog.pg_statio_user_tables\n"
     "pg_catalog.pg_statistic\n"
     "pg_catalog.pg_statistic_ext_data\n"
+    "pg_catalog.pg_stats\n"
     "pg_catalog.pg_stats_ext\n"
     "pg_catalog.pg_stats_ext_exprs\n"
+    "pg_catalog.pg_subscription\n"
     "pg_catalog.pg_subscription_rel\n"
     "pg_catalog.pg_timezone_abbrevs\n"
     "pg_catalog.pg_transform\n"
     "pg_catalog.pg_trigger\n"
+    "pg_catalog.pg_ts_config\n"
     "pg_catalog.pg_ts_config_map\n"
-    "pg_catalog.pg_user_mapping\n";
+    "pg_catalog.pg_ts_dict\n"
+    "pg_catalog.pg_ts_parser\n"
+    "pg_catalog.pg_ts_template\n"
+    "pg_catalog.pg_user_mapping\n"
+    "pg_catalog.pg_user_mappings\n";
 
 std::vector<std::string> RelationNames(std::string_view text) {
   std::vector<std::string> names;
@@ -339,7 +339,7 @@ std::unique_ptr<hyleon::pgwire::Session> OpenSession(const CatalogViewsFixture& 
 TEST_CASE("the retained PostgreSQL 16 relations are queryable", "[pgwire_catalog_views]") {
   CatalogViewsFixture fixture;
   const std::vector<std::string> names = RelationNames(kRetainedRelations);
-  REQUIRE((names.size() == 65));
+  REQUIRE((names.size() == 40));
   for (const std::string& name : names) {
     INFO(name);
     auto result = Query(fixture.connection, "SELECT count(*) FROM " + name);
@@ -352,7 +352,7 @@ TEST_CASE("the removed PostgreSQL system relations are absent", "[pgwire_catalog
   RecordingSink sink;
   auto session = OpenSession(fixture, sink, "catalog_views_removed");
   const std::vector<std::string> names = RelationNames(kRemovedRelations);
-  REQUIRE((names.size() == 144));
+  REQUIRE((names.size() == 169));
   for (const std::string& name : names) {
     RequireRemovedViewAbsent(name, sink, *session);
   }
@@ -461,7 +461,6 @@ TEST_CASE("pg_catalog views keep PostgreSQL 16 shapes and ownership", "[pgwire_c
            "0"));
   RequireColumnCount(connection, "pg_catalog", "pg_class", 40);
   RequireColumnCount(connection, "pg_catalog", "pg_index", 26);
-  RequireColumnCount(connection, "pg_catalog", "pg_stats", 17);
   RequireColumnCount(connection, "pg_catalog", "pg_tables", 8);
   RequireColumnCount(connection, "pg_catalog", "pg_database", 22);
   RequireColumnCount(connection, "pg_catalog", "pg_namespace", 7);
@@ -479,7 +478,6 @@ TEST_CASE("Hyleon extension columns use lower snake_case names", "[pgwire_catalo
                  {"location", "storage", "ownership", "endpoint", "state"});
   RequireColumns(connection, "pg_catalog", "pg_index",
                  {"index_type", "columns", "rows_indexed", "size_bytes", "details"});
-  RequireColumns(connection, "pg_catalog", "pg_stats", {"min_value", "max_value", "catalog_name"});
   RequireColumns(connection, "pg_catalog", "pg_namespace", {"location", "state", "catalog_name"});
 }
 
@@ -517,4 +515,4 @@ TEST_CASE("information_schema tables and columns use lower comment columns",
               "table_name = 'catalog_comment_probe' AND column_name = 'id'") == "column comment"));
 }
 
-}  // namespace
+}
