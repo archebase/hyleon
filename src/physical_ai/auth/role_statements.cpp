@@ -21,6 +21,7 @@
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "lance_common.hpp"
+#include "lance_metadata_store.hpp"
 #include "metadata/metadata_store.hpp"
 #include "parser_extension_plan.hpp"
 #include "pgwire/scram.hpp"
@@ -193,10 +194,7 @@ struct RoleStatementState final : public GlobalTableFunctionState {
 
 unique_ptr<GlobalTableFunctionState> RoleStatementInit(
     [[maybe_unused]] ClientContext& context, [[maybe_unused]] TableFunctionInitInput& input) {
-  if (!context.transaction.IsAutoCommit()) {
-    throw NotImplementedException(
-        "role and privilege DDL does not support explicit transactions yet");
-  }
+  BeginRoleMetadataSession(context);
   return make_uniq<RoleStatementState>();
 }
 
@@ -437,6 +435,17 @@ struct CatalogTreeSnapshot {
   std::vector<std::string> catalog_order;
 };
 
+struct DroppedTableName {
+  std::string catalog;
+  std::string schema;
+  std::string table;
+};
+
+struct DroppedSchemaName {
+  std::string catalog;
+  std::string schema;
+};
+
 CatalogTreeSnapshot TakeCatalogTreeSnapshot(MetadataStore& store) {
   CatalogTreeSnapshot snapshot;
   const auto tree = store.ListCatalogTrees(false, false);
@@ -500,15 +509,8 @@ void DropOwnedExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
     (void)store.DropOwned(role.id);
     hyleon::pgwire::LogRoleEvent("drop_owned", ActorName(context), role.name);
   }
-  auto& manager = DatabaseManager::Get(context);
-  for (const auto& catalog_name : before.catalog_order) {
-    if (manager.GetDatabase(Identifier(catalog_name)) == nullptr) {
-      continue;
-    }
-    LanceRefreshAutoCommitSnapshot(context, Catalog::GetCatalog(context, Identifier(catalog_name)),
-                                   store);
-  }
   const auto after = TakeCatalogTreeSnapshot(store);
+  std::vector<DroppedTableName> dropped_tables;
   for (const auto& [table_id, table] : before.tables) {
     if (after.tables.find(table_id) != after.tables.end()) {
       continue;
@@ -518,9 +520,10 @@ void DropOwnedExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
     const auto catalog_it = before.catalog_names.find(
         schema_catalog_it != before.schema_catalogs.end() ? schema_catalog_it->second : 0);
     if (schema_it != before.schema_names.end() && catalog_it != before.catalog_names.end()) {
-      DropLanceMaterializedTableEntry(context, catalog_it->second, schema_it->second, table.name);
+      dropped_tables.push_back({catalog_it->second, schema_it->second, table.name});
     }
   }
+  std::vector<DroppedSchemaName> dropped_schemas;
   for (const auto& [schema_id, schema_name] : before.schema_names) {
     if (after.schema_names.find(schema_id) != after.schema_names.end()) {
       continue;
@@ -529,11 +532,33 @@ void DropOwnedExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
     const auto catalog_it = before.catalog_names.find(
         catalog_id_it != before.schema_catalogs.end() ? catalog_id_it->second : 0);
     if (catalog_it != before.catalog_names.end()) {
-      DropLanceMaterializedSchemaEntry(context, catalog_it->second, schema_name);
+      dropped_schemas.push_back({catalog_it->second, schema_name});
     }
   }
-  if (!owned_datasets.empty()) {
+  if (context.transaction.IsAutoCommit()) {
+    auto& manager = DatabaseManager::Get(context);
+    for (const auto& catalog_name : before.catalog_order) {
+      if (manager.GetDatabase(Identifier(catalog_name)) == nullptr) {
+        continue;
+      }
+      LanceRefreshAutoCommitSnapshot(context,
+                                     Catalog::GetCatalog(context, Identifier(catalog_name)), store);
+    }
+  }
+  for (const auto& dropped : dropped_tables) {
+    DropLanceMaterializedTableEntry(context, dropped.catalog, dropped.schema, dropped.table);
+  }
+  for (const auto& dropped : dropped_schemas) {
+    DropLanceMaterializedSchemaEntry(context, dropped.catalog, dropped.schema);
+  }
+  if (!owned_datasets.empty() && context.transaction.IsAutoCommit()) {
     RemoveLanceOwnedDatasets(context, owned_datasets);
+  } else if (!owned_datasets.empty()) {
+    auto datasets = std::move(owned_datasets);
+    AddRoleMetadataCommitAction(context,
+                                [datasets = std::move(datasets)](ClientContext& cleanup_context) {
+                                  RemoveLanceOwnedDatasets(cleanup_context, datasets);
+                                });
   }
   output.SetChildCardinality(0);
 }

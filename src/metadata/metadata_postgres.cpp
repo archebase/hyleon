@@ -168,6 +168,49 @@ public:
   PostgresMetadataStore(PostgresMetadataStore&&) = delete;
   PostgresMetadataStore& operator=(PostgresMetadataStore&&) = delete;
 
+  void BeginSessionTransaction() {
+    if (session_transaction_) {
+      throw MetadataError("metadata: a session transaction is already active");
+    }
+    const auto lease = Acquire();
+    Execute(TransactionBeginStatement());
+    session_transaction_ = true;
+  }
+
+  void CommitSessionTransaction() {
+    if (!session_transaction_) {
+      return;
+    }
+    const auto lease = Acquire();
+    std::string failure;
+    if (!TryExecuteCommit(failure)) {
+      session_transaction_ = false;
+      const pgwire::FailureReport cleanup = CleanupTransaction();
+      const pgwire::FailureReport merged = MergeTransactionFailure(
+          pgwire::FailureReport{"metadata: cannot commit the session transaction: " + failure,
+                                std::string(TransactionFailureSqlstate(failure))},
+          kPostgresTransactionName, cleanup, cleanup.sqlstate);
+      throw MetadataError(merged.message, merged.sqlstate);
+    }
+    session_transaction_ = false;
+  }
+
+  void RollbackSessionTransaction() {
+    if (!session_transaction_) {
+      return;
+    }
+    const auto lease = Acquire();
+    session_transaction_ = false;
+    const pgwire::FailureReport cleanup = CleanupTransaction();
+    if (!cleanup.message.empty()) {
+      throw MetadataError(cleanup.message, cleanup.sqlstate);
+    }
+  }
+
+  [[nodiscard]] bool InSessionTransaction() const {
+    return session_transaction_;
+  }
+
   int64_t Initialize() override {
     const auto lease = Acquire();
     auto read_registry = [this]() {
@@ -1092,6 +1135,7 @@ private:
   std::string dsn_;
   mutable std::mutex broken_mutex_;
   std::string broken_reason_;
+  bool session_transaction_ = false;
 
   [[nodiscard]] std::string BrokenReason() const {
     std::lock_guard<std::mutex> const guard(broken_mutex_);

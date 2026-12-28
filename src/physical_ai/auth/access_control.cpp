@@ -774,7 +774,7 @@ MetadataStore& RequireMetadataStore(ClientContext& context) {
     if (!duckdb::MetadataStoreConfigured(context)) {
       throw PermissionException("permission denied: the metadata store is not configured");
     }
-    return duckdb::GetMetadataStore(context);
+    return duckdb::GetAuthMetadataStore(context);
   } catch (const PermissionException&) {
     LogDenial(context, AuthorizationRoleName(context), "operation", 0, "METADATA");
     throw;
@@ -941,6 +941,34 @@ std::string_view DeletePrivilege(ClientContext& context) {
   return identity != nullptr && identity->truncate_statement ? "TRUNCATE" : "DELETE";
 }
 
+bool IsTransactionEndText(std::string_view text) {
+  while (!text.empty() &&
+         (std::isspace(static_cast<unsigned char>(text.front())) || text.front() == ';')) {
+    text.remove_prefix(1);
+  }
+  std::size_t end = 0;
+  while (end < text.size() && std::isalpha(static_cast<unsigned char>(text[end]))) {
+    end++;
+  }
+  const auto word = LowerAscii(text.substr(0, end));
+  if (word != "commit" && word != "end" && word != "rollback" && word != "abort") {
+    return false;
+  }
+  while (end < text.size() &&
+         (std::isspace(static_cast<unsigned char>(text[end])) || text[end] == ';')) {
+    end++;
+  }
+  if (end == text.size()) {
+    return true;
+  }
+  auto rest = LowerAscii(text.substr(end));
+  while (!rest.empty() &&
+         (std::isspace(static_cast<unsigned char>(rest.back())) || rest.back() == ';')) {
+    rest.pop_back();
+  }
+  return rest.empty() || rest == "work" || rest == "transaction";
+}
+
 void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
                              duckdb::BoundStatement& statement) {
   auto& context = input.context;
@@ -948,6 +976,9 @@ void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
       kAuthorizationStatementKey);
   statement_state.statement = context.GetCurrentQuery();
   if (IsInternalSession(context)) {
+    return;
+  }
+  if (IsTransactionEndText(statement_state.statement)) {
     return;
   }
   auto& store = RequireMetadataStore(context);

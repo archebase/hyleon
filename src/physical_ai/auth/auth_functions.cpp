@@ -61,7 +61,7 @@ MetadataStore& RequireFunctionMetadataStore(ClientContext& context, const char* 
   if (!duckdb::MetadataStoreConfigured(context)) {
     throw CatalogException("%s requires the metadata store to be configured", name);
   }
-  return duckdb::GetMetadataStore(context);
+  return duckdb::GetAuthMetadataStore(context);
 }
 
 void EmitAuthRows(ClientContext& context, TableFunctionInput& data, DataChunk& output,

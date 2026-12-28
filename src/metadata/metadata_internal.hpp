@@ -323,7 +323,8 @@ inline std::string OpenMetadataDatabaseFailure(const std::string& path, const st
 
 inline bool IsUniqueConstraintViolation(const std::string& message) {
   return message.find("violates unique constraint") != std::string::npos ||
-         message.find("violates primary key constraint") != std::string::npos;
+         message.find("violates primary key constraint") != std::string::npos ||
+         message.find("PRIMARY KEY or UNIQUE constraint violation") != std::string::npos;
 }
 
 inline std::string PgErrorText(const char* message) {
@@ -775,6 +776,10 @@ inline WriteResult WriteResultOf(MetadataWriteOutcome outcome) {
 
 template <class Backend, class Body>
 void RunMetadataTransaction(Backend& backend, Body&& body) {
+  if (backend.InSessionTransaction()) {
+    std::forward<Body>(body)();
+    return;
+  }
   backend.Execute(backend.TransactionBeginStatement());
   try {
     std::forward<Body>(body)();
@@ -2655,6 +2660,18 @@ template <class Derived>
 struct MetadataStoreDelegates : public MetadataStore {
   using Writes = MetadataWrites<Derived>;
   using Lifecycle = TransactionLifecycle<Derived>;
+
+  void BeginSessionTransaction() override {
+    backend().BeginSessionTransaction();
+  }
+
+  void CommitSessionTransaction() override {
+    backend().CommitSessionTransaction();
+  }
+
+  void RollbackSessionTransaction() override {
+    backend().RollbackSessionTransaction();
+  }
 
   WriteResult CreateCatalog(const std::string& name, const std::string& location,
                             CatalogStorage storage, CatalogOwnership ownership,

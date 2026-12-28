@@ -930,11 +930,11 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
           return false;
         }
         entry = "pg_get_userbyid";
-        CreatePgCatalogMacro(transaction, schema, "pg_get_userbyid",
-                             "(role_oid) AS CASE WHEN role_oid = 0 THEN " +
-                                 duckdb::SQLString(owner) +
-                                 " ELSE (SELECT roles.name FROM pg_catalog.__hyleon_roles AS roles "
-                                 "WHERE roles.id = role_oid LIMIT 1) END");
+        CreatePgCatalogMacro(
+            transaction, schema, "pg_get_userbyid",
+            "(role_oid) AS CASE WHEN role_oid = 0 THEN " + duckdb::SQLString(owner) +
+                " ELSE (SELECT roles.name FROM pg_catalog.__hyleon_roles() AS roles "
+                "WHERE roles.id = role_oid LIMIT 1) END");
         entry = "pg_class";
         CreateInternalView(transaction, schema, "pg_class", PgClassSelect());
         entry = "pg_attribute";
@@ -962,27 +962,27 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
                            "r.can_login AS rolcanlogin, false AS rolreplication, "
                            "-1::INTEGER AS rolconnlimit, '********' AS rolpassword, "
                            "NULL::TIMESTAMPTZ AS rolvaliduntil, false AS rolbypassrls, "
-                           "NULL::VARCHAR[] AS rolconfig FROM pg_catalog.__hyleon_roles AS r");
+                           "NULL::VARCHAR[] AS rolconfig FROM pg_catalog.__hyleon_roles() AS r");
         entry = "pg_user";
         CreateInternalView(transaction, schema, "pg_user",
                            "SELECT r.name AS usename, r.id::BIGINT AS usesysid, "
                            "false AS usecreatedb, r.superuser AS usesuper, false AS userepl, "
                            "false AS usebypassrls, '********' AS passwd, "
                            "NULL::TIMESTAMPTZ AS valuntil, NULL::VARCHAR[] AS useconfig "
-                           "FROM pg_catalog.__hyleon_roles AS r WHERE r.can_login");
+                           "FROM pg_catalog.__hyleon_roles() AS r WHERE r.can_login");
         entry = "pg_group";
         CreateInternalView(transaction, schema, "pg_group",
                            "SELECT g.name AS groname, g.id::BIGINT AS grosysid, "
                            "COALESCE((SELECT list_sort(list(m.member_id)) "
-                           "FROM pg_catalog.__hyleon_role_members AS m WHERE m.role_id = g.id), "
-                           "[]::BIGINT[]) AS grolist FROM pg_catalog.__hyleon_roles AS g "
+                           "FROM pg_catalog.__hyleon_role_members() AS m WHERE m.role_id = g.id), "
+                           "[]::BIGINT[]) AS grolist FROM pg_catalog.__hyleon_roles() AS g "
                            "WHERE NOT g.can_login");
         entry = "pg_auth_members";
         CreateInternalView(transaction, schema, "pg_auth_members",
                            "SELECT m.id::BIGINT AS oid, m.role_id::BIGINT AS roleid, "
                            "m.member_id::BIGINT AS member, m.grantor_id::BIGINT AS grantor, "
                            "false AS admin_option, true AS inherit_option, false AS set_option "
-                           "FROM pg_catalog.__hyleon_role_members AS m");
+                           "FROM pg_catalog.__hyleon_role_members() AS m");
         entry = "information_schema.columns";
         auto& information_schema =
             catalog.GetSchema(transaction, duckdb::Identifier("information_schema"));

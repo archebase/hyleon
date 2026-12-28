@@ -1,6 +1,7 @@
 #include "lance_metadata_store.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "metadata/metadata_store.hpp"
 #include "metadata/metadata_write_policy.hpp"
@@ -58,6 +59,65 @@ public:
   std::mutex lock;
   std::unique_ptr<hyleon::metadata::MetadataStore> store;
   std::optional<hyleon::metadata::MetadataConfig> config;
+};
+
+constexpr const char* kRoleMetadataSessionKey = "hyleon_role_metadata_session.v1";
+
+struct RoleMetadataSessionState final : public ClientContextState {
+  std::unique_ptr<hyleon::metadata::MetadataStore> store;
+  std::vector<RoleMetadataCommitAction> commit_actions;
+
+  ~RoleMetadataSessionState() override {
+    RollbackQuietly();
+  }
+
+  void TransactionCommit(MetaTransaction&, ClientContext& context) override {
+    if (!store && commit_actions.empty()) {
+      return;
+    }
+    auto active_store = std::move(store);
+    auto actions = std::move(commit_actions);
+    if (active_store) {
+      active_store->CommitSessionTransaction();
+    }
+    if (!actions.empty()) {
+      context.transaction.BeginTransaction();
+      try {
+        for (auto& action : actions) {
+          action(context);
+        }
+        context.transaction.Commit();
+      } catch (...) {
+        if (context.transaction.HasActiveTransaction()) {
+          try {
+            context.transaction.Rollback(nullptr);
+          } catch (...) {
+          }
+        }
+        throw;
+      }
+    }
+  }
+
+  void TransactionRollback(MetaTransaction&, ClientContext&) override {
+    RollbackQuietly();
+  }
+
+  void TransactionRollback(MetaTransaction&, ClientContext&, optional_ptr<ErrorData>) override {
+    RollbackQuietly();
+  }
+
+  void RollbackQuietly() {
+    auto active_store = std::move(store);
+    commit_actions.clear();
+    if (!active_store) {
+      return;
+    }
+    try {
+      active_store->RollbackSessionTransaction();
+    } catch (...) {
+    }
+  }
 };
 
 bool SameMetadataConfig(const hyleon::metadata::MetadataConfig& left,
@@ -305,6 +365,60 @@ hyleon::metadata::MetadataStore& GetMetadataStore(ClientContext& context) {
   }
   entry->config = config;
   return *entry->store;
+}
+
+hyleon::metadata::MetadataStore& GetAuthMetadataStore(ClientContext& context) {
+  auto state = context.registered_state->Get<RoleMetadataSessionState>(kRoleMetadataSessionKey);
+  if (state && state->store) {
+    return *state->store;
+  }
+  return GetMetadataStore(context);
+}
+
+void BeginRoleMetadataSession(ClientContext& context) {
+  if (context.transaction.IsAutoCommit()) {
+    return;
+  }
+  auto& state =
+      *context.registered_state->GetOrCreate<RoleMetadataSessionState>(kRoleMetadataSessionKey);
+  if (state.store) {
+    return;
+  }
+  auto& cache = ObjectCache::GetObjectCache(context);
+  auto entry = cache.Get<MetadataStoreEntry>(HYLEON_METADATA_STORE_KEY);
+  if (!entry) {
+    (void)GetMetadataStore(context);
+    entry = cache.Get<MetadataStoreEntry>(HYLEON_METADATA_STORE_KEY);
+  }
+  if (!entry || !entry->config) {
+    throw IOException("Cannot cache the metadata session store");
+  }
+  hyleon::metadata::MetadataConfig config;
+  {
+    const std::lock_guard<std::mutex> guard(entry->lock);
+    if (!entry->config) {
+      throw IOException("The metadata store session is not initialized");
+    }
+    config = *entry->config;
+  }
+  config.pool_size = 1;
+  std::unique_ptr<hyleon::metadata::MetadataStore> session;
+  try {
+    session = hyleon::metadata::CreateMetadataStore(config);
+  } catch (const hyleon::metadata::MetadataError& error) {
+    throw IOException("Cannot open the metadata session store: %s", error.what());
+  }
+  session->BeginSessionTransaction();
+  state.store = std::move(session);
+}
+
+void AddRoleMetadataCommitAction(ClientContext& context, RoleMetadataCommitAction action) {
+  auto state = context.registered_state->Get<RoleMetadataSessionState>(kRoleMetadataSessionKey);
+  if (state && state->store) {
+    state->commit_actions.push_back(std::move(action));
+    return;
+  }
+  action(context);
 }
 
 }

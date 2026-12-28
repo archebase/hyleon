@@ -309,6 +309,10 @@ public:
   virtual int64_t Initialize() = 0;
   [[nodiscard]] virtual MetadataBackend Backend() const = 0;
 
+  virtual void BeginSessionTransaction() = 0;
+  virtual void CommitSessionTransaction() = 0;
+  virtual void RollbackSessionTransaction() = 0;
+
   virtual std::vector<CatalogInfo> ListCatalogs() = 0;
   virtual std::vector<CatalogInfo> ListAllCatalogs() = 0;
   virtual CatalogTree ListCatalogTrees(bool include_dropped_catalogs,

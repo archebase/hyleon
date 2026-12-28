@@ -77,7 +77,7 @@ struct ResolvedTable {
 };
 
 hyleon::metadata::MetadataStore& Store(duckdb::ClientContext& context) {
-  return duckdb::GetMetadataStore(context);
+  return duckdb::GetAuthMetadataStore(context);
 }
 
 bool ResolveTableName(const std::string& text, const std::string& default_database,

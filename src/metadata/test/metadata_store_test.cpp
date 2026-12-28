@@ -2264,6 +2264,8 @@ void RunUniqueViolationPredicate() {
       "duplicate key value violates unique constraint \"hyleon_catalog_name_key\""));
   REQUIRE(hyleon::metadata::IsUniqueConstraintViolation(
       "Duplicate key \"id: 1\" violates primary key constraint."));
+  REQUIRE(hyleon::metadata::IsUniqueConstraintViolation(
+      "Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key \"tx\""));
   REQUIRE(!hyleon::metadata::IsUniqueConstraintViolation(
       "NOT NULL constraint failed: hyleon_table.name"));
   REQUIRE(!hyleon::metadata::IsUniqueConstraintViolation(
@@ -4437,6 +4439,27 @@ void RunRoleMaintenanceContract(MetadataStore& store) {
   REQUIRE((store.DropRole("maint_grantee") == WriteResult::Changed));
 }
 
+void RunRoleTransactionContract(MetadataStore& store) {
+  Stamp("role session transaction");
+  RoleInfo role;
+  role.name = "session_tx_role";
+  store.BeginSessionTransaction();
+  REQUIRE((store.CreateRole(role) == WriteResult::Changed));
+  RoleInfo found;
+  REQUIRE(store.GetRole("session_tx_role", found));
+  REQUIRE((found.name == "session_tx_role"));
+  store.RollbackSessionTransaction();
+  REQUIRE(!store.GetRole("session_tx_role", found));
+
+  store.BeginSessionTransaction();
+  RoleInfo committed;
+  committed.name = "session_tx_role";
+  REQUIRE((store.CreateRole(committed) == WriteResult::Changed));
+  store.CommitSessionTransaction();
+  REQUIRE(store.GetRole("session_tx_role", found));
+  REQUIRE((store.DropRole("session_tx_role") == WriteResult::Changed));
+}
+
 void RunSuite(hyleon::metadata::MetadataStore& store) {
   Stamp("initialize");
   store.Initialize();
@@ -4447,6 +4470,7 @@ void RunSuite(hyleon::metadata::MetadataStore& store) {
   RunPrivilegeAndOwnershipContract(store);
   RunRoleDependencyContract(store);
   RunRoleMaintenanceContract(store);
+  RunRoleTransactionContract(store);
   RunCatalogLifecycle(store);
   RunCatalogLookupById(store);
   RunSchemaAndTableLifecycle(store);

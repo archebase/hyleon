@@ -288,6 +288,7 @@ duckdb::ScalarFunction MakeLoadedRowCountFunction(const char* name,
 
 void CreateDisplayScalar(duckdb::CatalogTransaction transaction, duckdb::SchemaCatalogEntry& schema,
                          const std::string& name, duckdb::ScalarFunction function) {
+  function.SetVolatile();
   duckdb::CreateScalarFunctionInfo info(std::move(function));
   PrepareInternalEntry(info, schema, name);
   schema.CreateFunction(transaction, info);
@@ -1193,6 +1194,106 @@ duckdb::TableFunction MakeFragmentCacheMetricsTableFunction() {
   return function;
 }
 
+struct RoleListBindData final : public duckdb::TableFunctionData {};
+
+struct RoleListGlobalState final : public duckdb::GlobalTableFunctionState {
+  std::vector<RoleDisplay> rows;
+  duckdb::idx_t offset = 0;
+};
+
+struct RoleMemberListGlobalState final : public duckdb::GlobalTableFunctionState {
+  std::vector<RoleMemberDisplay> rows;
+  duckdb::idx_t offset = 0;
+};
+
+duckdb::unique_ptr<duckdb::FunctionData> BindRoleList(
+    [[maybe_unused]] duckdb::ClientContext& context,
+    [[maybe_unused]] duckdb::TableFunctionBindInput& input,
+    duckdb::vector<duckdb::LogicalType>& return_types, duckdb::vector<duckdb::Identifier>& names) {
+  return_types = {duckdb::LogicalType::BIGINT, duckdb::LogicalType::VARCHAR,
+                  duckdb::LogicalType::BOOLEAN, duckdb::LogicalType::BOOLEAN};
+  names = {duckdb::Identifier("id"), duckdb::Identifier("name"), duckdb::Identifier("superuser"),
+           duckdb::Identifier("can_login")};
+  return duckdb::make_uniq<RoleListBindData>();
+}
+
+duckdb::unique_ptr<duckdb::GlobalTableFunctionState> InitRoleList(
+    duckdb::ClientContext& context, [[maybe_unused]] duckdb::TableFunctionInitInput& input) {
+  auto state = duckdb::make_uniq<RoleListGlobalState>();
+  const auto source = GetCatalogDisplaySource();
+  if (source) {
+    state->rows = QueryState(context).Roles(context, *source);
+  }
+  return state;
+}
+
+void ScanRoleList([[maybe_unused]] duckdb::ClientContext& context, duckdb::TableFunctionInput& data,
+                  duckdb::DataChunk& output) {
+  auto& state = data.global_state->Cast<RoleListGlobalState>();
+  duckdb::idx_t count = 0;
+  while (state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
+    const auto& row = state.rows[state.offset++];
+    output.data[0].SetValue(count, duckdb::Value::BIGINT(row.id));
+    output.data[1].SetValue(count, duckdb::Value(row.name));
+    output.data[2].SetValue(count, duckdb::Value::BOOLEAN(row.superuser));
+    output.data[3].SetValue(count, duckdb::Value::BOOLEAN(row.can_login));
+    count++;
+  }
+  output.SetChildCardinality(count);
+}
+
+duckdb::unique_ptr<duckdb::FunctionData> BindRoleMemberList(
+    [[maybe_unused]] duckdb::ClientContext& context,
+    [[maybe_unused]] duckdb::TableFunctionBindInput& input,
+    duckdb::vector<duckdb::LogicalType>& return_types, duckdb::vector<duckdb::Identifier>& names) {
+  return_types = {duckdb::LogicalType::BIGINT, duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BIGINT, duckdb::LogicalType::BIGINT};
+  names = {duckdb::Identifier("id"), duckdb::Identifier("role_id"), duckdb::Identifier("member_id"),
+           duckdb::Identifier("grantor_id")};
+  return duckdb::make_uniq<RoleListBindData>();
+}
+
+duckdb::unique_ptr<duckdb::GlobalTableFunctionState> InitRoleMemberList(
+    duckdb::ClientContext& context, [[maybe_unused]] duckdb::TableFunctionInitInput& input) {
+  auto state = duckdb::make_uniq<RoleMemberListGlobalState>();
+  const auto source = GetCatalogDisplaySource();
+  if (source) {
+    state->rows = QueryState(context).RoleMembers(context, *source);
+  }
+  return state;
+}
+
+void ScanRoleMemberList([[maybe_unused]] duckdb::ClientContext& context,
+                        duckdb::TableFunctionInput& data, duckdb::DataChunk& output) {
+  auto& state = data.global_state->Cast<RoleMemberListGlobalState>();
+  duckdb::idx_t count = 0;
+  while (state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
+    const auto& row = state.rows[state.offset++];
+    output.data[0].SetValue(count, duckdb::Value::BIGINT(row.id));
+    output.data[1].SetValue(count, duckdb::Value::BIGINT(row.role_id));
+    output.data[2].SetValue(count, duckdb::Value::BIGINT(row.member_id));
+    output.data[3].SetValue(count, duckdb::Value::BIGINT(row.grantor_id));
+    count++;
+  }
+  output.SetChildCardinality(count);
+}
+
+duckdb::TableFunction MakeRoleListTableFunction() {
+  auto function = duckdb::TableFunction(duckdb::Identifier("__hyleon_roles"),
+                                        duckdb::vector<duckdb::LogicalType>{}, ScanRoleList,
+                                        BindRoleList, InitRoleList);
+  function.projection_pushdown = false;
+  return function;
+}
+
+duckdb::TableFunction MakeRoleMemberListTableFunction() {
+  auto function = duckdb::TableFunction(duckdb::Identifier("__hyleon_role_members"),
+                                        duckdb::vector<duckdb::LogicalType>{}, ScanRoleMemberList,
+                                        BindRoleMemberList, InitRoleMemberList);
+  function.projection_pushdown = false;
+  return function;
+}
+
 duckdb::ScalarFunction MakeCreateTableFunction() {
   duckdb::ScalarFunction function(
       duckdb::Identifier("__hyleon_create_table"),
@@ -1397,22 +1498,6 @@ duckdb::ScalarFunction MakeRoleMemberBigintFunction() {
                                    duckdb::LogicalType::BIGINT, RoleMemberBigintValue);
 }
 
-std::string RoleRegistrySelect() {
-  return "SELECT __hyleon_role_bigint(index, 'id') AS id, "
-         "__hyleon_role_text(index, 'name') AS name, "
-         "__hyleon_role_bigint(index, 'superuser') <> 0 AS superuser, "
-         "__hyleon_role_bigint(index, 'can_login') <> 0 AS can_login "
-         "FROM range(0, __hyleon_roles_count()) AS roles(index)";
-}
-
-std::string RoleMemberRegistrySelect() {
-  return "SELECT __hyleon_role_member_bigint(index, 'id') AS id, "
-         "__hyleon_role_member_bigint(index, 'role_id') AS role_id, "
-         "__hyleon_role_member_bigint(index, 'member_id') AS member_id, "
-         "__hyleon_role_member_bigint(index, 'grantor_id') AS grantor_id "
-         "FROM range(0, __hyleon_role_members_count()) AS members(index)";
-}
-
 duckdb::ScalarFunction MakeDroppedColumnTextFunction() {
   return MakeFieldAccessorFunction("__hyleon_dropped_column_text",
                                    &CatalogDisplayQueryState::DroppedColumns,
@@ -1485,6 +1570,9 @@ void CreateDisplayFunctions(duckdb::CatalogTransaction transaction,
   CreateDisplayScalar(
       transaction, schema, "__hyleon_has_database_privilege",
       MakePrivilegeFunction("__hyleon_has_database_privilege", PrivilegeObjectKind::Database));
+  CreateDisplayTableFunction(transaction, schema, "__hyleon_roles", MakeRoleListTableFunction());
+  CreateDisplayTableFunction(transaction, schema, "__hyleon_role_members",
+                             MakeRoleMemberListTableFunction());
   CreateDisplayScalar(
       transaction, schema, "__hyleon_stats_count",
       MakeLoadedRowCountFunction("__hyleon_stats_count", &CatalogDisplayQueryState::Statistics));
@@ -1567,9 +1655,6 @@ bool InstallCatalogDisplay(duckdb::Connection& connection, std::string& error) {
         CreateInternalView(transaction, schema, kIndexRegistryView,
                            IndexRegistrySelect(index_select));
         CreateInternalView(transaction, schema, "__hyleon_dropped_columns", DroppedColumnsSelect());
-        CreateInternalView(transaction, schema, "__hyleon_roles", RoleRegistrySelect());
-        CreateInternalView(transaction, schema, "__hyleon_role_members",
-                           RoleMemberRegistrySelect());
 
         CreateInternalView(transaction, schema, "pg_relations", PgRelationsSelect());
         CreateInternalView(transaction, schema, "pg_database", PgDatabaseSelect());
