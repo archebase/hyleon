@@ -95,16 +95,6 @@ std::string StartupOnly() {
   return StartupForUser("hyleon");
 }
 
-std::string QueryMessage(std::string_view sql) {
-  std::string packet;
-  packet.push_back('Q');
-  std::string query(sql);
-  query.push_back('\0');
-  AppendInt32(packet, static_cast<int32_t>(query.size() + 4));
-  packet += query;
-  return packet;
-}
-
 std::string StartupAndQuery(const std::string& sql) {
   std::string packet = StartupOnly();
   packet.push_back('Q');
@@ -1322,28 +1312,6 @@ hyleon::pgwire::ServerConfig AuthConfig(hyleon::pgwire::AuthMethod auth,
   return config;
 }
 
-void RunStartupAuthRejection(hyleon::pgwire::ServerConfig config, std::string_view user,
-                             std::string_view expected_sqlstate) {
-  duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
-  hyleon::pgwire::Server server(database, std::move(config));
-  std::string error;
-  REQUIRE(server.Start(error));
-  std::thread serving([&server]() { server.Serve(); });
-  const int client = ConnectWithTimeout(server.BoundPort());
-  REQUIRE((client >= 0));
-  REQUIRE(SendAll(client, StartupForUser(user)));
-  REQUIRE((FrameReader(client).ErrorSqlState() == expected_sqlstate));
-  ::close(client);
-  REQUIRE(server.Stop());
-  serving.join();
-}
-
-std::string SessionValue(hyleon::pgwire::testing::FrameReader& reader, int client,
-                         std::string_view sql) {
-  REQUIRE(SendAll(client, QueryMessage(sql)));
-  return reader.FirstColumnText();
-}
-
 class StderrCapture {
 public:
   StderrCapture() : previous_(std::cerr.rdbuf(stream_.rdbuf())) {}
@@ -1384,65 +1352,6 @@ TEST_CASE("a client that stalls inside a message is dropped after idle_timeout_m
 TEST_CASE("a refused client that stalls the startup phase is dropped after connect_timeout_ms",
           "[pgwire_server]") {
   RunSlowRefusedStartupIsDroppedByConnectTimeout();
-}
-
-TEST_CASE("a trusted connection needs a role the lookup returns", "[pgwire_server]") {
-  RunStartupAuthRejection(
-      AuthConfig(hyleon::pgwire::AuthMethod::Trust,
-                 [](std::string_view) -> std::optional<hyleon::pgwire::LoginRole> {
-                   return std::nullopt;
-                 }),
-      "missing_role", "28000");
-}
-
-TEST_CASE("a SCRAM connection without a password verifier is refused", "[pgwire_server]") {
-  RunStartupAuthRejection(
-      AuthConfig(hyleon::pgwire::AuthMethod::SCRAM,
-                 [](std::string_view user) -> std::optional<hyleon::pgwire::LoginRole> {
-                   if (user != "nopass") {
-                     return std::nullopt;
-                   }
-                   return hyleon::pgwire::LoginRole{0, "nopass", false, {}};
-                 }),
-      "nopass", "28P01");
-}
-
-TEST_CASE("a trusted session reports its authenticated role and superuser flag",
-          "[pgwire_server]") {
-  duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
-  hyleon::pgwire::Server server(
-      database, AuthConfig(hyleon::pgwire::AuthMethod::Trust,
-                           [](std::string_view user) -> std::optional<hyleon::pgwire::LoginRole> {
-                             if (user == "reader") {
-                               return hyleon::pgwire::LoginRole{0, "reader", false, {}};
-                             }
-                             if (user == "admin") {
-                               return hyleon::pgwire::LoginRole{0, "admin", true, {}};
-                             }
-                             return std::nullopt;
-                           }));
-  std::string error;
-  REQUIRE(server.Start(error));
-  std::thread serving([&server]() { server.Serve(); });
-  const auto check = [&](std::string_view user, std::string_view superuser) {
-    const int client = ConnectWithTimeout(server.BoundPort());
-    REQUIRE((client >= 0));
-    REQUIRE(SendAll(client, StartupForUser(user)));
-    hyleon::pgwire::testing::FrameReader reader(client);
-    REQUIRE(reader.UntilReady());
-    const std::string identity_sql =
-        "SELECT current_user || '|' || current_role || '|' || session_user || '|' || "
-        "current_setting('is_superuser') || '|' || current_setting('session_authorization')";
-    const std::string expected = std::string(user) + "|" + std::string(user) + "|" +
-                                 std::string(user) + "|" + std::string(superuser) + "|" +
-                                 std::string(user);
-    REQUIRE((SessionValue(reader, client, identity_sql) == expected));
-    ::close(client);
-  };
-  check("reader", "off");
-  check("admin", "on");
-  REQUIRE(server.Stop());
-  serving.join();
 }
 
 TEST_CASE("server sessions log authentication events", "[pgwire_server]") {

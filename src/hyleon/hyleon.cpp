@@ -646,7 +646,7 @@ int hyleon_execute(hyleon_handle* handle, const char* sql, char** err) {
         duckdb::ClientContext* const context = ContextOf(handle);
         std::optional<hyleon::auth::TruncateStatementScope> truncate_scope;
         if (context != nullptr) {
-          truncate_scope.emplace(*context, hyleon::auth::IsTruncateStatement(sql));
+          truncate_scope.emplace(*context, hyleon::auth::ResolveTruncateStatement(*context, sql));
         }
         if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
           const char* text = duckdb_result_error(&result);
@@ -687,7 +687,7 @@ int hyleon_query_begin(hyleon_handle* handle, const char* sql, hyleon_result** o
         duckdb::ClientContext* const context = ContextOf(handle);
         std::optional<hyleon::auth::TruncateStatementScope> truncate_scope;
         if (context != nullptr) {
-          truncate_scope.emplace(*context, hyleon::auth::IsTruncateStatement(sql));
+          truncate_scope.emplace(*context, hyleon::auth::ResolveTruncateStatement(*context, sql));
         }
         if (duckdb_query(handle->connection, sql, &result->result) == DuckDBError) {
           const char* text = duckdb_result_error(&result->result);
@@ -824,6 +824,7 @@ int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out
           return 1;
         }
         duckdb_prepared_statement statement = nullptr;
+        bool truncate_statement = false;
         {
           std::lock_guard<std::mutex> lock(state->mutex);
           if (state->closed.load(std::memory_order_acquire)) {
@@ -837,7 +838,8 @@ int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out
           duckdb::ClientContext* const context = ContextOf(handle);
           std::optional<hyleon::auth::TruncateStatementScope> truncate_scope;
           if (context != nullptr) {
-            truncate_scope.emplace(*context, hyleon::auth::IsTruncateStatement(sql));
+            truncate_statement = hyleon::auth::ResolveTruncateStatement(*context, sql);
+            truncate_scope.emplace(*context, truncate_statement);
           }
           if (duckdb_prepare(handle->connection, sql, &statement) == DuckDBError) {
             const char* text = statement != nullptr ? duckdb_prepare_error(statement) : nullptr;
@@ -852,7 +854,7 @@ int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out
         prepared->state = handle->state;
         prepared->handle = handle;
         prepared->statement = statement;
-        prepared->truncate_statement = hyleon::auth::IsTruncateStatement(sql);
+        prepared->truncate_statement = truncate_statement;
         RecordSuccessWithSlot(state, err);
         *out = prepared;
         return 0;

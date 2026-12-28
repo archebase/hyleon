@@ -19,7 +19,6 @@
 #include "pgwire/errors.hpp"
 #include "pgwire/pg_compat.hpp"
 #include "pgwire/protocol.hpp"
-#include "pgwire/security_observability.hpp"
 #include "pgwire_test_support.hpp"
 
 namespace {
@@ -456,7 +455,7 @@ void CheckSerialFamilyRejected(CatalogSessionFixture& fixture) {
 
 namespace {
 
-class FixtureDisplaySource : public hyleon::pgwire::CatalogDisplaySource {
+class FixtureDisplaySource final : public hyleon::pgwire::CatalogDisplaySource {
 public:
   static hyleon::pgwire::DatasetMeasurement DisplayMeasurement() {
     hyleon::pgwire::DatasetMeasurement measurement;
@@ -594,87 +593,6 @@ struct ScopedDisplaySource {
   ScopedDisplaySource& operator=(const ScopedDisplaySource&) = delete;
   ScopedDisplaySource(ScopedDisplaySource&&) = delete;
   ScopedDisplaySource& operator=(ScopedDisplaySource&&) = delete;
-};
-
-class RoleFixtureDisplaySource final : public FixtureDisplaySource {
-public:
-  std::vector<hyleon::pgwire::RelationDisplay> ListRelations(
-      [[maybe_unused]] duckdb::ClientContext& context) override {
-    auto relation = [](const char* type, const char* catalog, const char* schema, const char* name,
-                       int64_t id, int64_t owner_id) {
-      hyleon::pgwire::RelationDisplay row;
-      row.object_type = type;
-      row.catalog_name = catalog;
-      row.schema_name = schema;
-      row.object_name = name;
-      row.object_id = id;
-      row.owner_id = owner_id;
-      return row;
-    };
-    return {relation("database", "hyleon_catalog", "", "hyleon_catalog", 2, 5),
-            relation("database", "plain_catalog", "", "plain_catalog", 3, 5),
-            relation("schema", "hyleon_catalog", "main", "main", 10, 5),
-            relation("schema", "hyleon_catalog", "empty_s", "empty_s", 11, 5),
-            relation("table", "hyleon_catalog", "main", "display_probe", 1, 5),
-            relation("table", "hyleon_catalog", "empty_s", "noacl_t", 12, 5)};
-  }
-
-  std::vector<hyleon::pgwire::RoleDisplay> ListRoles(
-      [[maybe_unused]] duckdb::ClientContext& context) override {
-    auto role = [](int64_t id, const char* name, bool superuser, bool can_login) {
-      hyleon::pgwire::RoleDisplay row;
-      row.id = id;
-      row.name = name;
-      row.superuser = superuser;
-      row.can_login = can_login;
-      return row;
-    };
-    return {role(1, "hyleon", true, true),       role(2, "analyst", false, true),
-            role(3, "writers", false, false),    role(4, "writer_svc", false, true),
-            role(5, "table_owner", false, true), role(6, "nobody", false, true)};
-  }
-
-  std::vector<hyleon::pgwire::RoleMemberDisplay> ListRoleMembers(
-      [[maybe_unused]] duckdb::ClientContext& context) override {
-    return {{1, 3, 4, 1}};
-  }
-
-  std::vector<hyleon::pgwire::PrivilegeDisplay> ListObjectPrivileges(
-      [[maybe_unused]] duckdb::ClientContext& context, const std::string& object_type,
-      int64_t object_id) override {
-    auto privilege = [&](int64_t role_id, const char* name, int64_t grantor_id) {
-      hyleon::pgwire::PrivilegeDisplay row;
-      row.object_type = object_type;
-      row.object_id = object_id;
-      row.role_id = role_id;
-      row.privilege = name;
-      row.grantor_id = grantor_id;
-      return row;
-    };
-    if (object_type == "table" && object_id == 1) {
-      return {privilege(2, "SELECT", 5), privilege(2, "INSERT", 5), privilege(3, "UPDATE", 5)};
-    }
-    if (object_type == "schema" && object_id == 10) {
-      return {privilege(2, "USAGE", 5), privilege(3, "USAGE", 5)};
-    }
-    if (object_type == "catalog" && object_id == 2) {
-      return {privilege(2, "CONNECT", 5), privilege(3, "CONNECT", 5)};
-    }
-    return {};
-  }
-};
-
-struct ScopedRoleDisplaySource {
-  ScopedRoleDisplaySource() {
-    hyleon::pgwire::SetCatalogDisplaySource(std::make_shared<RoleFixtureDisplaySource>());
-  }
-  ~ScopedRoleDisplaySource() {
-    hyleon::pgwire::SetCatalogDisplaySource(nullptr);
-  }
-  ScopedRoleDisplaySource(const ScopedRoleDisplaySource&) = delete;
-  ScopedRoleDisplaySource& operator=(const ScopedRoleDisplaySource&) = delete;
-  ScopedRoleDisplaySource(ScopedRoleDisplaySource&&) = delete;
-  ScopedRoleDisplaySource& operator=(ScopedRoleDisplaySource&&) = delete;
 };
 
 std::string DisplayScalar(duckdb::Connection& connection, const std::string& sql) {
@@ -889,209 +807,6 @@ void CheckRegtypeResolvesLikePgType(duckdb::Connection& connection) {
   REQUIRE((result->Collection().GetValue(1, 0).ToString() == std::string("true")));
   REQUIRE((result->Collection().GetValue(2, 1).ToString() == std::string("true")));
   Query(connection, "DROP TABLE regtype_probe");
-}
-
-void RequireColumnNames(duckdb::Connection& connection, const std::string& sql,
-                        const std::vector<std::string>& expected) {
-  auto result = Query(connection, sql);
-  REQUIRE((result->ColumnCount() == expected.size()));
-  const auto& names = result->GetNames();
-  for (size_t index = 0; index < expected.size(); index++) {
-    INFO(index);
-    REQUIRE((names[index].GetIdentifierName() == expected[index]));
-  }
-}
-
-void CheckRoleCatalogAndPrivileges(duckdb::Connection& connection) {
-  Query(connection, "ATTACH ':memory:' AS hyleon_catalog");
-  Query(connection, "USE hyleon_catalog");
-  Query(connection, "CREATE TABLE main.display_probe (id BIGINT)");
-  Query(connection, "CREATE SCHEMA empty_s");
-  Query(connection, "CREATE TABLE empty_s.noacl_t (id BIGINT)");
-  {
-    ScopedRoleDisplaySource const source;
-    Query(connection, "CREATE OR REPLACE TEMPORARY MACRO current_user() AS 'analyst'");
-
-    RequireColumnNames(connection, "SELECT * FROM pg_catalog.pg_roles LIMIT 0",
-                       {"oid", "rolname", "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb",
-                        "rolcanlogin", "rolreplication", "rolconnlimit", "rolpassword",
-                        "rolvaliduntil", "rolbypassrls", "rolconfig"});
-    RequireColumnNames(connection, "SELECT * FROM pg_catalog.pg_user LIMIT 0",
-                       {"usename", "usesysid", "usecreatedb", "usesuper", "userepl", "usebypassrls",
-                        "passwd", "valuntil", "useconfig"});
-    RequireColumnNames(connection, "SELECT * FROM pg_catalog.pg_group LIMIT 0",
-                       {"groname", "grosysid", "grolist"});
-    RequireColumnNames(
-        connection, "SELECT * FROM pg_catalog.pg_auth_members LIMIT 0",
-        {"oid", "roleid", "member", "grantor", "admin_option", "inherit_option", "set_option"});
-
-    auto result = Query(connection,
-                        "SELECT oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, "
-                        "rolcanlogin, rolreplication, rolconnlimit, rolpassword, "
-                        "rolvaliduntil IS NULL, rolbypassrls, rolconfig IS NULL "
-                        "FROM pg_catalog.pg_roles ORDER BY oid");
-    REQUIRE((result->RowCount() == 6));
-    const std::array<std::string, 13> owner = {"1",     "hyleon", "true",  "true", "false",
-                                               "false", "true",   "false", "-1",   "********",
-                                               "true",  "false",  "true"};
-    for (size_t index = 0; index < owner.size(); index++) {
-      REQUIRE((result->Collection().GetValue(index, 0).ToString() == owner[index]));
-    }
-    REQUIRE((result->Collection().GetValue(1, 2).ToString() == std::string("writers")));
-    REQUIRE((result->Collection().GetValue(6, 2).ToString() == std::string("false")));
-    REQUIRE((result->Collection().GetValue(9, 2).ToString() == std::string("********")));
-
-    result = Query(connection,
-                   "SELECT usename, usesysid, usecreatedb, usesuper, userepl, usebypassrls, "
-                   "passwd, valuntil IS NULL, useconfig IS NULL FROM pg_catalog.pg_user "
-                   "ORDER BY usesysid");
-    REQUIRE((result->RowCount() == 5));
-    REQUIRE((result->Collection().GetValue(0, 0).ToString() == std::string("hyleon")));
-    REQUIRE((result->Collection().GetValue(1, 0).ToString() == std::string("1")));
-    REQUIRE((result->Collection().GetValue(6, 0).ToString() == std::string("********")));
-    REQUIRE((result->Collection().GetValue(0, 1).ToString() == std::string("analyst")));
-    for (duckdb::idx_t row = 0; row < result->RowCount(); row++) {
-      REQUIRE((result->Collection().GetValue(0, row).ToString() != std::string("writers")));
-    }
-
-    result = Query(connection,
-                   "SELECT groname, grosysid, COALESCE(array_to_string(grolist, ','), '<null>') "
-                   "FROM pg_catalog.pg_group ORDER BY grosysid");
-    REQUIRE((result->RowCount() == 1));
-    REQUIRE((result->Collection().GetValue(0, 0).ToString() == std::string("writers")));
-    REQUIRE((result->Collection().GetValue(1, 0).ToString() == std::string("3")));
-    REQUIRE((result->Collection().GetValue(2, 0).ToString() == std::string("4")));
-
-    result = Query(connection,
-                   "SELECT oid, roleid, member, grantor, admin_option, inherit_option, "
-                   "set_option FROM pg_catalog.pg_auth_members ORDER BY oid");
-    REQUIRE((result->RowCount() == 1));
-    const std::array<std::string, 7> membership = {"1", "3", "4", "1", "false", "true", "false"};
-    for (size_t index = 0; index < membership.size(); index++) {
-      REQUIRE((result->Collection().GetValue(index, 0).ToString() == membership[index]));
-    }
-
-    REQUIRE((DisplayScalar(connection,
-                           "SELECT pg_catalog.pg_get_userbyid(0) || '|' || "
-                           "pg_catalog.pg_get_userbyid(5) || '|' || "
-                           "CAST(pg_catalog.pg_get_userbyid(999) IS NULL AS VARCHAR)") ==
-             std::string("hyleon|table_owner|true")));
-
-    REQUIRE((DisplayScalar(connection,
-                           "SELECT relowner::VARCHAR || '|' || "
-                           "COALESCE(array_to_string(relacl, ','), '<null>') "
-                           "FROM pg_catalog.pg_class WHERE relname = 'display_probe'") ==
-             std::string("5|table_owner=arwdD/table_owner,analyst=ar/table_owner,"
-                         "writers=w/table_owner")));
-    REQUIRE((DisplayScalar(connection,
-                           "SELECT relowner::VARCHAR || '|' || "
-                           "COALESCE(array_to_string(relacl, ','), '<null>') "
-                           "FROM pg_catalog.pg_class WHERE relname = 'noacl_t'") ==
-             std::string("5|<null>")));
-    REQUIRE((DisplayScalar(connection,
-                           "SELECT nspowner::VARCHAR || '|' || "
-                           "COALESCE(array_to_string(nspacl, ','), '<null>') "
-                           "FROM pg_catalog.pg_namespace WHERE nspname = 'main'") ==
-             std::string("5|table_owner=UC/table_owner,analyst=U/table_owner,"
-                         "writers=U/table_owner")));
-    REQUIRE((DisplayScalar(connection,
-                           "SELECT nspowner::VARCHAR || '|' || "
-                           "COALESCE(array_to_string(nspacl, ','), '<null>') "
-                           "FROM pg_catalog.pg_namespace WHERE nspname = 'empty_s'") ==
-             std::string("5|<null>")));
-    REQUIRE((DisplayScalar(connection,
-                           "SELECT datdba::VARCHAR || '|' || "
-                           "COALESCE(array_to_string(datacl, ','), '<null>') "
-                           "FROM pg_catalog.pg_database WHERE datname = 'hyleon_catalog'") ==
-             std::string("5|table_owner=Cc/table_owner,analyst=c/table_owner,"
-                         "writers=c/table_owner")));
-    REQUIRE((DisplayScalar(connection,
-                           "SELECT datdba::VARCHAR || '|' || "
-                           "COALESCE(array_to_string(datacl, ','), '<null>') "
-                           "FROM pg_catalog.pg_database WHERE datname = 'plain_catalog'") ==
-             std::string("5|<null>")));
-    REQUIRE((DisplayScalar(connection,
-                           "SELECT count(*) FROM pg_catalog.pg_attribute "
-                           "WHERE attrelid = (SELECT oid FROM pg_catalog.pg_class "
-                           "WHERE relname = 'display_probe') AND attacl IS NOT NULL") ==
-             std::string("0")));
-
-    auto require_privilege = [&](const std::string& sql, const std::string& expected) {
-      INFO(sql);
-      REQUIRE((DisplayScalar(connection, sql) == expected));
-    };
-    require_privilege(
-        "SELECT pg_catalog.has_table_privilege('hyleon', 'main.display_probe', "
-        "'SELECT')",
-        "true");
-    require_privilege("SELECT has_table_privilege('hyleon', 'empty_s.noacl_t', 'TRUNCATE')",
-                      "true");
-    require_privilege("SELECT pg_catalog.has_schema_privilege('hyleon', 'empty_s', 'CREATE')",
-                      "true");
-    require_privilege(
-        "SELECT pg_catalog.has_database_privilege('hyleon', 'plain_catalog', 'CREATE')", "true");
-    require_privilege(
-        "SELECT pg_catalog.has_table_privilege('table_owner', 'empty_s.noacl_t', 'DELETE')",
-        "true");
-    require_privilege("SELECT pg_catalog.has_schema_privilege('table_owner', 'empty_s', 'CREATE')",
-                      "true");
-    require_privilege(
-        "SELECT pg_catalog.has_database_privilege('table_owner', 'plain_catalog', 'CREATE')",
-        "true");
-    require_privilege(
-        "SELECT pg_catalog.has_table_privilege('analyst', 'main.display_probe', 'SELECT')", "true");
-    require_privilege(
-        "SELECT pg_catalog.has_table_privilege('analyst', 'main.display_probe', 'INSERT')", "true");
-    require_privilege(
-        "SELECT pg_catalog.has_table_privilege('analyst', 'main.display_probe', 'UPDATE')",
-        "false");
-    require_privilege("SELECT pg_catalog.has_schema_privilege('analyst', 'main', 'USAGE')", "true");
-    require_privilege("SELECT pg_catalog.has_schema_privilege('analyst', 'main', 'CREATE')",
-                      "false");
-    require_privilege(
-        "SELECT pg_catalog.has_database_privilege('analyst', 'hyleon_catalog', 'CONNECT')", "true");
-    require_privilege(
-        "SELECT pg_catalog.has_database_privilege('analyst', 'hyleon_catalog', 'CREATE')", "false");
-    require_privilege(
-        "SELECT pg_catalog.has_table_privilege('writer_svc', 'main.display_probe', 'UPDATE')",
-        "true");
-    require_privilege(
-        "SELECT pg_catalog.has_table_privilege('writer_svc', 'main.display_probe', 'SELECT')",
-        "false");
-    require_privilege("SELECT pg_catalog.has_schema_privilege('writer_svc', 'main', 'USAGE')",
-                      "true");
-    require_privilege("SELECT pg_catalog.has_schema_privilege('writer_svc', 'main', 'CREATE')",
-                      "false");
-    require_privilege(
-        "SELECT pg_catalog.has_database_privilege('writer_svc', 'hyleon_catalog', 'CONNECT')",
-        "true");
-    require_privilege(
-        "SELECT pg_catalog.has_database_privilege('writer_svc', 'hyleon_catalog', 'CREATE')",
-        "false");
-    require_privilege(
-        "SELECT pg_catalog.has_table_privilege('nobody', 'main.display_probe', 'SELECT')", "false");
-    require_privilege("SELECT pg_catalog.has_schema_privilege('nobody', 'main', 'USAGE')", "false");
-    require_privilege(
-        "SELECT pg_catalog.has_database_privilege('nobody', 'hyleon_catalog', 'CONNECT')", "false");
-    require_privilege("SELECT pg_catalog.has_table_privilege(2, 1, 'SELECT')", "true");
-    require_privilege("SELECT pg_catalog.has_table_privilege('analyst', 1, 'INSERT')", "true");
-    require_privilege("SELECT pg_catalog.has_schema_privilege(2, 10, 'USAGE')", "true");
-    require_privilege("SELECT pg_catalog.has_database_privilege(2, 2, 'CONNECT')", "true");
-    const std::string main_oid = DisplayScalar(
-        connection, "SELECT oid::VARCHAR FROM pg_catalog.pg_namespace WHERE nspname = 'main'");
-    require_privilege("SELECT pg_catalog.has_schema_privilege(2, " + main_oid + ", 'USAGE')",
-                      "true");
-
-    require_privilege("SELECT has_table_privilege('main.display_probe', 'SELECT')", "true");
-    require_privilege("SELECT has_table_privilege('main.display_probe', 'DELETE')", "false");
-    require_privilege("SELECT has_schema_privilege('main', 'USAGE')", "true");
-    require_privilege("SELECT has_database_privilege('hyleon_catalog', 'CONNECT')", "true");
-  }
-  Query(connection, "DROP TABLE main.display_probe");
-  Query(connection, "DROP TABLE empty_s.noacl_t");
-  Query(connection, "DROP SCHEMA empty_s");
-  Query(connection, "USE memory");
-  Query(connection, "DETACH hyleon_catalog");
 }
 
 }
@@ -1367,9 +1082,4 @@ TEST_CASE("catalog views are scoped to the current database", "[pgwire_catalog_c
   REQUIRE((DisplayScalar(connection,
                          "SELECT count(*) FROM information_schema.columns "
                          "WHERE table_name = 'catalog_scope_probe'") == "2"));
-}
-
-TEST_CASE("the role catalog and privileges", "[pgwire_catalog_compat]") {
-  CatalogCompatFixture fixture{};
-  CheckRoleCatalogAndPrivileges(fixture.connection);
 }

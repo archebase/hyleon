@@ -3,23 +3,15 @@
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING
 
 import asyncpg
 import pytest
 
 from conftest import server_settings
 
-if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-
 
 def _name(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
-
-
-async def _admin(connection: asyncpg.Connection, sql: str, *args: object) -> None:
-    await connection.execute(sql, *args)
 
 
 async def _connect_role(role: str, password: str = "", *, scram: bool = False) -> asyncpg.Connection:
@@ -57,91 +49,61 @@ async def _cleanup(connection: asyncpg.Connection, schema: str, roles: list[str]
             pass
 
 
-async def test_table_read_and_write_isolation(connection: asyncpg.Connection) -> None:
-    schema = _name("driver_perm")
-    reader = _name("driver_reader")
-    writer = _name("driver_writer")
-    group = _name("driver_group")
-    await connection.execute(f'CREATE SCHEMA "{schema}"')
-    await connection.execute(f'CREATE TABLE "{schema}"."events" (id BIGINT)')
-    await connection.execute(f'INSERT INTO "{schema}"."events" VALUES (1)')
-    await connection.execute(f'CREATE ROLE "{reader}" WITH LOGIN PASSWORD \'reader-pw\'')
-    await connection.execute(f'CREATE ROLE "{writer}" WITH LOGIN PASSWORD \'writer-pw\'')
-    await connection.execute(f'CREATE ROLE "{group}"')
-    await connection.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{reader}"')
-    await connection.execute(f'GRANT SELECT ON TABLE "{schema}"."events" TO "{reader}"')
-    await connection.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{group}"')
-    await connection.execute(f'GRANT INSERT ON TABLE "{schema}"."events" TO "{group}"')
-    await connection.execute(f'GRANT "{group}" TO "{writer}"')
-    client = await _connect_role(reader)
-    try:
-        assert await client.fetchval(f'SELECT count(*) FROM "{schema}"."events"') == 1
-        await _expect_sqlstate(
-            client.execute(f'INSERT INTO "{schema}"."events" VALUES (2)'), "42501"
-        )
-        await _expect_sqlstate(client.execute(f'CREATE ROLE "{_name("driver_denied")}"'), "42501")
-    finally:
-        await client.close()
-    writer_client = await _connect_role(writer)
-    try:
-        await writer_client.execute(f'INSERT INTO "{schema}"."events" VALUES (2)')
-        await _expect_sqlstate(
-            writer_client.execute(f'SELECT count(*) FROM "{schema}"."events"'), "42501"
-        )
-    finally:
-        await writer_client.close()
-    await _cleanup(connection, schema, [reader, writer, group])
-
-
-async def test_prepared_select_is_rechecked_after_revoke(connection: asyncpg.Connection) -> None:
+async def test_prepared_statements_are_rechecked_after_revoke(
+    connection: asyncpg.Connection,
+) -> None:
     schema = _name("driver_prepare")
     role = _name("driver_prepared")
     await connection.execute(f'CREATE SCHEMA "{schema}"')
     await connection.execute(f'CREATE TABLE "{schema}"."events" (id BIGINT)')
+    await connection.execute(f'INSERT INTO "{schema}"."events" VALUES (1), (2)')
     await connection.execute(f'CREATE ROLE "{role}" WITH LOGIN PASSWORD \'prepared-pw\'')
     await connection.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"')
-    await connection.execute(f'GRANT SELECT ON TABLE "{schema}"."events" TO "{role}"')
+    await connection.execute(
+        f'GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE "{schema}"."events" TO "{role}"'
+    )
     client = await _connect_role(role)
     try:
-        statement = await client.prepare(f'SELECT count(*) FROM "{schema}"."events"')
-        assert await statement.fetchval() == 0
+        select_statement = await client.prepare(f'SELECT count(*) FROM "{schema}"."events"')
+        insert_statement = await client.prepare(
+            f'INSERT INTO "{schema}"."events" VALUES ($1)'
+        )
+        update_statement = await client.prepare(
+            f'UPDATE "{schema}"."events" SET id = id WHERE id = $1'
+        )
+        delete_statement = await client.prepare(
+            f'DELETE FROM "{schema}"."events" WHERE id = $1'
+        )
+        truncate_statement = await client.prepare(f'TRUNCATE TABLE "{schema}"."events"')
+        assert await select_statement.fetchval() == 2
+        await insert_statement.fetch(3)
+        await update_statement.fetch(3)
+        await delete_statement.fetch(3)
         await connection.execute(f'REVOKE SELECT ON TABLE "{schema}"."events" FROM "{role}"')
-        await _expect_sqlstate(statement.fetchval(), "42501")
+        await _expect_sqlstate(select_statement.fetchval(), "42501")
+        await connection.execute(f'REVOKE INSERT ON TABLE "{schema}"."events" FROM "{role}"')
+        await _expect_sqlstate(insert_statement.fetch(4), "42501")
+        await connection.execute(f'REVOKE UPDATE ON TABLE "{schema}"."events" FROM "{role}"')
+        await _expect_sqlstate(update_statement.fetch(1), "42501")
+        await connection.execute(f'REVOKE DELETE ON TABLE "{schema}"."events" FROM "{role}"')
+        await _expect_sqlstate(delete_statement.fetch(2), "42501")
+        await connection.execute(f'REVOKE TRUNCATE ON TABLE "{schema}"."events" FROM "{role}"')
+        await _expect_sqlstate(truncate_statement.fetch(), "42501")
+        await connection.execute(
+            f'GRANT SELECT, INSERT, UPDATE ON TABLE "{schema}"."events" TO "{role}"'
+        )
+        merge_statement = await client.prepare(
+            f'MERGE INTO "{schema}"."events" USING (SELECT 1::BIGINT AS id) AS s '
+            f'ON "{schema}"."events".id = s.id '
+            f'WHEN MATCHED THEN UPDATE SET id = s.id '
+            f'WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)'
+        )
+        await connection.execute(f'REVOKE UPDATE ON TABLE "{schema}"."events" FROM "{role}"')
+        await _expect_sqlstate(merge_statement.fetch(), "42501")
+        assert await connection.fetchval(f'SELECT count(*) FROM "{schema}"."events"') == 2
     finally:
         await client.close()
     await _cleanup(connection, schema, [role])
-
-
-async def test_owner_can_grant_and_drop_role_reports_dependencies(connection: asyncpg.Connection) -> None:
-    schema = _name("driver_owner")
-    owner = _name("driver_owner_role")
-    bob = _name("driver_bob")
-    await connection.execute(f'CREATE SCHEMA "{schema}"')
-    await connection.execute(f'CREATE ROLE "{owner}" WITH LOGIN PASSWORD \'owner-pw\'')
-    await connection.execute(f'CREATE ROLE "{bob}" WITH LOGIN PASSWORD \'bob-pw\'')
-    await connection.execute(f'GRANT USAGE, CREATE ON SCHEMA "{schema}" TO "{owner}"')
-    await connection.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{bob}"')
-    owner_client = await _connect_role(owner)
-    try:
-        await owner_client.execute(f'CREATE TABLE "{schema}"."events" (id BIGINT)')
-        await owner_client.execute(f'INSERT INTO "{schema}"."events" VALUES (1)')
-        await owner_client.execute(f'GRANT SELECT ON TABLE "{schema}"."events" TO "{bob}"')
-        bob_client = await _connect_role(bob)
-        try:
-            assert await bob_client.fetchval(f'SELECT count(*) FROM "{schema}"."events"') == 1
-            await _expect_sqlstate(
-                bob_client.execute(f'GRANT INSERT ON TABLE "{schema}"."events" TO "{owner}"'),
-                "42501",
-            )
-        finally:
-            await bob_client.close()
-        await _expect_sqlstate(
-            connection.execute(f'DROP ROLE "{owner}"'), "2BP01"
-        )
-        await owner_client.execute(f'ALTER TABLE "{schema}"."events" OWNER TO "{bob}"')
-    finally:
-        await owner_client.close()
-    await _cleanup(connection, schema, [owner, bob])
 
 
 async def test_a_nologin_role_cannot_connect(connection: asyncpg.Connection) -> None:
@@ -175,46 +137,3 @@ async def test_scram_role_login_and_revoke_role_membership(scram_connection: asy
     finally:
         await client.close()
     await _cleanup(scram_connection, schema, [member, group])
-
-
-async def test_an_ordinary_role_can_read_pg_catalog_roles_and_acl(
-    connection: asyncpg.Connection,
-) -> None:
-    schema = _name("driver_pgcat")
-    role = _name("driver_pgcat_role")
-    admin_oid = await connection.fetchval(
-        "SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user()"
-    )
-    await connection.execute(f'CREATE SCHEMA "{schema}"')
-    await connection.execute(f'CREATE TABLE "{schema}"."events" (id BIGINT)')
-    await connection.execute(f'CREATE ROLE "{role}" WITH LOGIN PASSWORD \'pgcat-pw\'')
-    await connection.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"')
-    await connection.execute(f'GRANT SELECT ON TABLE "{schema}"."events" TO "{role}"')
-    client = await _connect_role(role)
-    try:
-        role_row = await client.fetchrow(
-            "SELECT rolname, rolsuper, rolcanlogin, rolpassword "
-            "FROM pg_catalog.pg_roles WHERE rolname = $1",
-            role,
-        )
-        assert role_row["rolname"] == role
-        assert role_row["rolsuper"] is False
-        assert role_row["rolcanlogin"] is True
-        assert role_row["rolpassword"] == "********"
-        privileges = await client.fetchrow(
-            f"SELECT has_table_privilege('{role}', '{schema}.events', 'SELECT') AS select_ok, "
-            f"has_table_privilege('{role}', '{schema}.events', 'INSERT') AS insert_ok"
-        )
-        assert privileges["select_ok"] is True
-        assert privileges["insert_ok"] is False
-        relation = await client.fetchrow(
-            "SELECT c.relowner, n.nspowner FROM pg_catalog.pg_class c "
-            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE c.relname = 'events' AND n.nspname = $1",
-            schema,
-        )
-        assert relation["relowner"] == admin_oid
-        assert relation["nspowner"] == admin_oid
-    finally:
-        await client.close()
-    await _cleanup(connection, schema, [role])

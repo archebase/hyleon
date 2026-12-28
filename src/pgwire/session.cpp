@@ -1299,7 +1299,8 @@ bool Session::RejectRewriteFailure(const std::optional<FailureReport>& table_col
 }
 
 bool Session::PrepareStatement(const StatementText& text, Statement& statement, MessageSink& sink) {
-  statement.truncate_statement = hyleon::auth::IsTruncateStatement(text.Text());
+  statement.truncate_statement =
+      hyleon::auth::ResolveTruncateStatement(*connection_.context, text.Text());
   std::vector<TempTableAtCommit> tables_at_commit;
   std::vector<DomainChange> domain_changes;
   std::string rewrite_error;

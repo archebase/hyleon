@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 #include "duckdb.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -39,8 +40,7 @@ inline void InstallSessionIdentity(duckdb::ClientContext& context, int64_t role_
   state.superuser = superuser;
 }
 
-inline bool IsTruncateStatement(std::string_view sql) {
-  size_t index = 0;
+inline void SkipSqlTrivia(std::string_view sql, size_t& index) {
   for (;;) {
     while (index < sql.size() && std::isspace(static_cast<unsigned char>(sql[index])) != 0) {
       index++;
@@ -62,24 +62,136 @@ inline bool IsTruncateStatement(std::string_view sql) {
     }
     break;
   }
-  constexpr std::string_view keyword = "truncate";
-  if (index + keyword.size() > sql.size()) {
+}
+
+inline std::string ReadSqlIdentifier(std::string_view sql, size_t& index) {
+  SkipSqlTrivia(sql, index);
+  std::string value;
+  if (index < sql.size() && sql[index] == '"') {
+    index++;
+    while (index < sql.size()) {
+      if (sql[index] == '"') {
+        if (index + 1 < sql.size() && sql[index + 1] == '"') {
+          value.push_back('"');
+          index += 2;
+          continue;
+        }
+        index++;
+        break;
+      }
+      value.push_back(sql[index++]);
+    }
+  } else {
+    while (index < sql.size()) {
+      const unsigned char character = static_cast<unsigned char>(sql[index]);
+      if (std::isalnum(character) == 0 && character != '_') {
+        break;
+      }
+      value.push_back(static_cast<char>(std::tolower(character)));
+      index++;
+    }
+  }
+  for (char& character : value) {
+    character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+  }
+  return value;
+}
+
+inline bool IsTruncateStatement(std::string_view sql) {
+  size_t index = 0;
+  return ReadSqlIdentifier(sql, index) == "truncate";
+}
+
+struct PreparedTruncateState final : duckdb::ClientContextState {
+  std::unordered_set<std::string> names;
+};
+
+inline constexpr const char* kPreparedTruncateKey = "hyleon_prepared_truncate";
+
+inline bool ResolveTruncateStatement(duckdb::ClientContext& context, std::string_view sql) {
+  size_t index = 0;
+  const std::string first = ReadSqlIdentifier(sql, index);
+  if (first == "truncate") {
+    return true;
+  }
+  if (first == "prepare") {
+    const std::string name = ReadSqlIdentifier(sql, index);
+    int depth = 0;
+    bool found_as = false;
+    while (index < sql.size()) {
+      SkipSqlTrivia(sql, index);
+      if (index >= sql.size()) {
+        break;
+      }
+      const char current = sql[index];
+      if (current == '(') {
+        depth++;
+        index++;
+        continue;
+      }
+      if (current == ')') {
+        if (depth > 0) {
+          depth--;
+        }
+        index++;
+        continue;
+      }
+      if (current == '\'') {
+        index++;
+        while (index < sql.size()) {
+          if (sql[index] == '\'') {
+            if (index + 1 < sql.size() && sql[index + 1] == '\'') {
+              index += 2;
+              continue;
+            }
+            index++;
+            break;
+          }
+          index++;
+        }
+        continue;
+      }
+      if (std::isalnum(static_cast<unsigned char>(current)) != 0 || current == '_' ||
+          current == '"') {
+        const std::string word = ReadSqlIdentifier(sql, index);
+        if (depth == 0 && word == "as") {
+          found_as = true;
+          break;
+        }
+        continue;
+      }
+      index++;
+    }
+    if (!found_as || name.empty()) {
+      return false;
+    }
+    const bool truncate = ReadSqlIdentifier(sql, index) == "truncate";
+    auto& state =
+        *context.registered_state->GetOrCreate<PreparedTruncateState>(kPreparedTruncateKey);
+    if (truncate) {
+      state.names.insert(name);
+    } else {
+      state.names.erase(name);
+    }
+    return truncate;
+  }
+  if (first == "execute") {
+    const std::string name = ReadSqlIdentifier(sql, index);
+    auto* state = context.registered_state->Get<PreparedTruncateState>(kPreparedTruncateKey).get();
+    return state != nullptr && state->names.find(name) != state->names.end();
+  }
+  if (first == "deallocate") {
+    std::string name = ReadSqlIdentifier(sql, index);
+    if (name == "prepare") {
+      name = ReadSqlIdentifier(sql, index);
+    }
+    auto* state = context.registered_state->Get<PreparedTruncateState>(kPreparedTruncateKey).get();
+    if (state != nullptr && !name.empty()) {
+      state->names.erase(name);
+    }
     return false;
   }
-  for (size_t offset = 0; offset < keyword.size(); offset++) {
-    if (static_cast<char>(std::tolower(static_cast<unsigned char>(sql[index + offset]))) !=
-        keyword[offset]) {
-      return false;
-    }
-  }
-  const size_t after = index + keyword.size();
-  if (after < sql.size()) {
-    const unsigned char next = static_cast<unsigned char>(sql[after]);
-    if (std::isalnum(next) != 0 || next == '_') {
-      return false;
-    }
-  }
-  return true;
+  return false;
 }
 
 class TruncateStatementScope {
