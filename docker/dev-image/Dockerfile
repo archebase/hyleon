@@ -129,8 +129,13 @@ RUN set -eux; \
 COPY docker/vcpkg-fetch-asset /usr/local/bin/vcpkg-fetch-asset
 RUN chmod +x /usr/local/bin/vcpkg-fetch-asset
 
+ARG HYLEON_DUCKDB_REVISION=unknown
+ARG HYLEON_VCPKG_REVISION=unknown
+
 COPY vendor/vcpkg/ /opt/vendor/vcpkg/
 COPY vendor/duckdb/ /opt/vendor/duckdb/
+RUN rm -f /opt/vendor/duckdb/.git \
+ && printf 'duckdb=%s\nvcpkg=%s\n' "$HYLEON_DUCKDB_REVISION" "$HYLEON_VCPKG_REVISION" > /opt/vendor/revisions
 
 ENV X_VCPKG_ASSET_SOURCES="clear;x-script,bash /usr/local/bin/vcpkg-fetch-asset {url} {dst}"
 

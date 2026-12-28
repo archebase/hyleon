@@ -27,7 +27,7 @@ Fork PR safety (approval before execution, ephemeral isolation, read-only token,
 
 ## Images and PostgreSQL
 
-- The public dev image is built from public sources only. It contains no internal tools, credentials, internal mirrors or private base layers. CI-only tools enter the CI image through an explicit build argument and must not appear in the public image.
+- The public dev image is built from public sources only. It contains no internal tools, credentials, internal mirrors or private base layers. It ships the pinned DuckDB and vcpkg vendor sources and vcpkg baseline git metadata, and CI jobs restore matching vendor sources from the image instead of downloading submodules.
 - The public image is published to GHCR for developers; CI runners pull the CI copy from the internal registry and never GHCR. Image tags use the date plus a short content hash; references use the full digest, never `latest`.
 - PostgreSQL 16 is installed in the dev image. Each test job creates its own temporary, empty database and removes it when finished; tests must not rely on a shared database or a service container.
 
