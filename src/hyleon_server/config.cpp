@@ -233,6 +233,20 @@ const toml::table* Section(const toml::table& root, std::string_view name,
   return table;
 }
 
+const toml::table* SubSection(const toml::table& root, std::string_view parent,
+                              std::string_view name, const std::string& path) {
+  const toml::node* const node = root[name].node();
+  if (node == nullptr) {
+    return nullptr;
+  }
+  const auto* table = node->as_table();
+  if (table == nullptr) {
+    throw std::runtime_error(
+        duckdb::StringUtil::Format("%s: %s.%s has to be a table", path, Name(parent), Name(name)));
+  }
+  return table;
+}
+
 void ReadServer(const toml::table& root, ServerConfig& config, const std::string& path) {
   const auto* table = Section(root, config_key::kServer, path);
   if (table == nullptr) {
@@ -331,6 +345,54 @@ void ReadCache(const toml::table& root, ServerConfig& config, const std::string&
          config.cache.writer_cache_enabled, path);
   AssignPositive(*table, config_key::kCache, config_key::kCacheWriterCacheMaxEntries,
                  config.cache.writer_cache_max_entries, path);
+}
+
+void ReadServerless(const toml::table& root, ServerConfig& config, const std::string& path) {
+  const auto* table = Section(root, config_key::kServerless, path);
+  if (table == nullptr) {
+    return;
+  }
+  RejectUnknownKeys(*table, config_key::kServerless, config_key::kServerlessKeys, path);
+  Assign(*table, config_key::kServerless, config_key::kServerlessEnabled, config.serverless.enabled,
+         path);
+  if (const auto* kubernetes =
+          SubSection(*table, config_key::kServerless, config_key::kServerlessKubernetes, path)) {
+    const std::string section = "serverless.kubernetes";
+    RejectUnknownKeys(*kubernetes, section, config_key::kKubernetesKeys, path);
+    Assign(*kubernetes, section, config_key::kKubernetesKubeconfig,
+           config.serverless.coordinator.kubeconfig, path);
+    Assign(*kubernetes, section, config_key::kKubernetesApiServer,
+           config.serverless.coordinator.api_server, path);
+    Assign(*kubernetes, section, config_key::kKubernetesNamespace,
+           config.serverless.coordinator.worker_namespace, path);
+  }
+  if (const auto* coordinator =
+          SubSection(*table, config_key::kServerless, config_key::kServerlessCoordinator, path)) {
+    const std::string section = "serverless.coordinator";
+    RejectUnknownKeys(*coordinator, section, config_key::kCoordinatorKeys, path);
+    Assign(*coordinator, section, config_key::kCoordinatorWorkerPodTemplateFile,
+           config.serverless.coordinator.worker_pod_template_file, path);
+    AssignPositive(*coordinator, section, config_key::kCoordinatorMaxWorkerPods,
+                   config.serverless.coordinator.max_worker_pods, path);
+    AssignPositive(*coordinator, section, config_key::kCoordinatorBatchSize,
+                   config.serverless.coordinator.batch_size, path);
+    AssignPositive(*coordinator, section, config_key::kCoordinatorReconcileIntervalMs,
+                   config.serverless.coordinator.reconcile_interval_ms, path);
+    AssignPositive(*coordinator, section, config_key::kCoordinatorPlanTimeoutMs,
+                   config.serverless.coordinator.plan_timeout_ms, path);
+  }
+  if (const auto* worker =
+          SubSection(*table, config_key::kServerless, config_key::kServerlessWorker, path)) {
+    const std::string section = "serverless.worker";
+    RejectUnknownKeys(*worker, section, config_key::kWorkerKeys, path);
+    Assign(*worker, section, config_key::kWorkerPodName, config.serverless.worker.pod_name, path);
+    AssignPositive(*worker, section, config_key::kWorkerBatchSize,
+                   config.serverless.worker.batch_size, path);
+    AssignPositive(*worker, section, config_key::kWorkerTaskTimeoutMs,
+                   config.serverless.worker.task_timeout_ms, path);
+    AssignPositive(*worker, section, config_key::kWorkerIdleTimeoutMs,
+                   config.serverless.worker.idle_timeout_ms, path);
+  }
 }
 
 void ReadCatalogs(const toml::table& root, ServerConfig& config, const std::string& path) {
@@ -518,6 +580,13 @@ void Validate(const ServerConfig& config, const std::string& path) {
         KeyLabel(config_key::kEngine, config_key::kEngineAsyncThreads),
         KeyLabel(config_key::kEngine, config_key::kEngineThreads)));
   }
+  if (config.serverless.enabled && config.metadata.backend != metadata::MetadataBackend::Postgres) {
+    throw std::runtime_error(duckdb::StringUtil::Format(
+        "%s: [%s] %s requires [%s] %s = \"%s\"", path, Name(config_key::kServerless),
+        Name(config_key::kServerlessEnabled), Name(config_key::kMetadata),
+        Name(config_key::kMetadataBackend),
+        std::string(metadata::NameOf(metadata::MetadataBackend::Postgres))));
+  }
   RejectDuplicateLocations(config, path);
 }
 
@@ -633,6 +702,37 @@ toml::table RenderDocument(const ServerConfig& config) {
           {std::string(config_key::kCacheWriterCacheMaxEntries),
            config.cache.writer_cache_max_entries},
       }});
+  document.insert_or_assign(
+      std::string(config_key::kServerless),
+      toml::table{
+          {std::string(config_key::kServerlessEnabled), config.serverless.enabled},
+          {std::string(config_key::kServerlessKubernetes),
+           toml::table{{std::string(config_key::kKubernetesKubeconfig),
+                        config.serverless.coordinator.kubeconfig},
+                       {std::string(config_key::kKubernetesApiServer),
+                        config.serverless.coordinator.api_server},
+                       {std::string(config_key::kKubernetesNamespace),
+                        config.serverless.coordinator.worker_namespace}}},
+          {std::string(config_key::kServerlessCoordinator),
+           toml::table{{std::string(config_key::kCoordinatorWorkerPodTemplateFile),
+                        config.serverless.coordinator.worker_pod_template_file},
+                       {std::string(config_key::kCoordinatorMaxWorkerPods),
+                        config.serverless.coordinator.max_worker_pods},
+                       {std::string(config_key::kCoordinatorBatchSize),
+                        config.serverless.coordinator.batch_size},
+                       {std::string(config_key::kCoordinatorReconcileIntervalMs),
+                        config.serverless.coordinator.reconcile_interval_ms},
+                       {std::string(config_key::kCoordinatorPlanTimeoutMs),
+                        config.serverless.coordinator.plan_timeout_ms}}},
+          {std::string(config_key::kServerlessWorker),
+           toml::table{
+               {std::string(config_key::kWorkerPodName), config.serverless.worker.pod_name},
+               {std::string(config_key::kWorkerBatchSize), config.serverless.worker.batch_size},
+               {std::string(config_key::kWorkerTaskTimeoutMs),
+                config.serverless.worker.task_timeout_ms},
+               {std::string(config_key::kWorkerIdleTimeoutMs),
+                config.serverless.worker.idle_timeout_ms}}},
+      });
   toml::array catalogs;
   for (const auto& catalog : config.catalogs) {
     catalogs.push_back(toml::table{
@@ -671,6 +771,8 @@ ServerConfig LoadConfigFile(const std::string& path) {
   ReadTransaction(root, config, path);
   ReadEngine(root, config, path);
   ReadCache(root, config, path);
+  ReadServerless(root, config, path);
+  config.serverless.worker.metadata_dsn = config.metadata.dsn;
   Validate(config, path);
   SettleTempDirectory(config, path);
   return config;

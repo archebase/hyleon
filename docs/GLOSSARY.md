@@ -154,8 +154,8 @@ are not part of this vocabulary.
 
 | Term | Meaning | Our code |
 |---|---|---|
-| Coordinator | The stateless SQL ingress and control-plane reconciler: reuses the Hyleon pgwire server, runs the Planner/Scheduler, creates/deletes Worker Pods, and requeues Tasks whose worker Pod is no longer live | `Coordinator`, `CoordinatorConfig`, executable `hyleon-coordinator` |
-| Worker | The process inside a Worker Pod that claims batches of Tasks from PostgreSQL, executes them, and conditionally commits results | `Worker`, `WorkerConfig`, executable `hyleon-worker` |
+| Coordinator | The default role of `hyleon-server`: serves SQL through the Hyleon pgwire server and, when serverless is enabled, runs the control-plane reconciler that creates/deletes Worker Pods and requeues Tasks whose worker Pod is no longer live | `Coordinator`, `CoordinatorConfig`, `hyleon-server --role coordinator` |
+| Worker | The role of `hyleon-server` inside a Worker Pod that claims batches of Tasks from PostgreSQL, executes them, and conditionally commits results | `Worker`, `WorkerConfig`, `hyleon-server --role worker` |
 | Worker Pod | The batch-executor Kubernetes Pod that can execute multiple Tasks; not one Pod per Task | `WorkerPodTemplate`, pod name `hyleon-worker-<slot>` |
 | Task | A generic unit of work with an opaque payload; never a SQL job or a Kubernetes Job | `TaskRecord`, `hyleon_task` |
 | attempt | The monotonic per-task attempt number; it is also the fencing token | `attempt` |
@@ -164,6 +164,8 @@ are not part of this vocabulary.
 | PodClient | The Coordinator's Kubernetes Pods API client for listing, creating and deleting Worker Pods | `PodClient`, `KubernetesPodClient` |
 | TaskStore | The shared PostgreSQL store for `hyleon_task` used by Coordinator and Worker | `TaskStore` |
 | TaskHandler | The Worker extension point that executes one `task_type` from a `TaskRecord` | `TaskHandler` |
+| serverless switch | The `[serverless] enabled` configuration switch, false by default; when false the Coordinator executes all DDL, DML, and DQL locally. Enabling it currently reports an unsupported error until serverless computation is implemented | `ServerlessConfig`, `serverless.enabled` |
+
 
 ### ASCII case folding
 

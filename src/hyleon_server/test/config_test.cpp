@@ -107,6 +107,22 @@ void RequireDefaultWire(const hyleon::ServerConfig& config) {
   RequireDefaultWireAuth(config);
 }
 
+void RequireDefaultServerless(const hyleon::ServerConfig& config) {
+  REQUIRE_FALSE(config.serverless.enabled);
+  REQUIRE(config.serverless.coordinator.kubeconfig.empty());
+  REQUIRE((config.serverless.coordinator.api_server == "https://kubernetes.default.svc"));
+  REQUIRE((config.serverless.coordinator.worker_namespace == "hyleon-workers"));
+  REQUIRE(config.serverless.coordinator.worker_pod_template_file.empty());
+  REQUIRE((config.serverless.coordinator.max_worker_pods == 8));
+  REQUIRE((config.serverless.coordinator.batch_size == 16));
+  REQUIRE((config.serverless.coordinator.reconcile_interval_ms == 1000));
+  REQUIRE((config.serverless.coordinator.plan_timeout_ms == 3600000));
+  REQUIRE(config.serverless.worker.pod_name.empty());
+  REQUIRE((config.serverless.worker.batch_size == 16));
+  REQUIRE((config.serverless.worker.task_timeout_ms == 3600000));
+  REQUIRE((config.serverless.worker.idle_timeout_ms == 300000));
+}
+
 void RequireDefaultEngine(const hyleon::ServerConfig& config, const std::filesystem::path& state) {
   REQUIRE(config.engine.memory_limit.empty());
   REQUIRE(config.engine.threads.empty());
@@ -221,6 +237,7 @@ TEST_CASE("the defaults of an empty file", "[server_config]") {
   RequireDefaultWire(config);
   RequireDefaultMetadata(config, state);
   RequireDefaultEngine(config, state);
+  RequireDefaultServerless(config);
 }
 
 TEST_CASE("every key a deployment can set", "[server_config]") {
@@ -240,11 +257,34 @@ TEST_CASE("every key a deployment can set", "[server_config]") {
       "max_streaming_buffer_size = \"4MB\"\n"
       "[transaction]\ntransaction_timeout_seconds = 120\n"
       "snapshot_retention_seconds = 3600\n"
-      "gc_task_claim_seconds = 45\n";
+      "gc_task_claim_seconds = 45\n"
+      "[serverless]\nenabled = true\n"
+      "[serverless.kubernetes]\nkubeconfig = \"/tmp/kubeconfig\"\n"
+      "api_server = \"https://kube.example\"\nnamespace = \"hyleon-workers\"\n"
+      "[serverless.coordinator]\n"
+      "worker_pod_template_file = \"/etc/hyleon/worker-pod.json\"\n"
+      "max_worker_pods = 4\nbatch_size = 8\nreconcile_interval_ms = 500\n"
+      "plan_timeout_ms = 120000\n"
+      "[serverless.worker]\npod_name = \"hyleon-worker-0\"\n"
+      "batch_size = 8\ntask_timeout_ms = 1500\nidle_timeout_ms = 5000\n";
   const hyleon::ServerConfig config = hyleon::LoadConfigFile(Write("every.toml", text));
 
   RequireEveryKeyServer(config);
   RequireEveryKeyEngine(config, temp_directory);
+  REQUIRE(config.serverless.enabled);
+  REQUIRE((config.serverless.coordinator.kubeconfig == "/tmp/kubeconfig"));
+  REQUIRE((config.serverless.coordinator.api_server == "https://kube.example"));
+  REQUIRE((config.serverless.coordinator.worker_namespace == "hyleon-workers"));
+  REQUIRE(
+      (config.serverless.coordinator.worker_pod_template_file == "/etc/hyleon/worker-pod.json"));
+  REQUIRE((config.serverless.coordinator.max_worker_pods == 4));
+  REQUIRE((config.serverless.coordinator.batch_size == 8));
+  REQUIRE((config.serverless.coordinator.reconcile_interval_ms == 500));
+  REQUIRE((config.serverless.coordinator.plan_timeout_ms == 120000));
+  REQUIRE((config.serverless.worker.pod_name == "hyleon-worker-0"));
+  REQUIRE((config.serverless.worker.batch_size == 8));
+  REQUIRE((config.serverless.worker.task_timeout_ms == 1500));
+  REQUIRE((config.serverless.worker.idle_timeout_ms == 5000));
 }
 
 TEST_CASE("the server bounds a deployment can set", "[server_config]") {
@@ -389,6 +429,9 @@ TEST_CASE("rendering a configuration round trips", "[server_config]") {
   REQUIRE((document[key::kEngine][key::kEngineThreads].value<std::string>() == "8"));
   REQUIRE((document[key::kEngine][key::kEngineTempDirectory].value<std::string>() ==
            config.engine.temp_directory));
+  REQUIRE((document[key::kServerless][key::kServerlessEnabled].value<bool>() == false));
+  REQUIRE((document[key::kServerless][key::kServerlessCoordinator][key::kCoordinatorBatchSize]
+               .value<int64_t>() == 16));
   REQUIRE((config.engine.threads_count == 8));
   REQUIRE((config.engine.async_threads_count == 0));
 }
@@ -427,6 +470,61 @@ TEST_CASE("the server bounds a deployment exceeds", "[server_config]") {
       {"[server]\nmax_message_size = " +
            std::to_string(hyleon::pgwire::kMaximumMaxMessageSize + 1) + "\n",
        {"server.max_message_size", std::to_string(hyleon::pgwire::kMaximumMaxMessageSize)}},
+  });
+}
+
+TEST_CASE("the serverless settings a deployment refuses", "[server_config]") {
+  const auto state = ScratchDirectory() / "serverless-state";
+  const std::string metadata =
+      "[metadata]\npath = \"" + (state / "metadata.duckdb").string() + "\"\n";
+  RequireRefusals({
+      {metadata + "[serverless]\nenabled = true\n", {"serverless", "postgres"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless]\nenabled = \"yes\"\n",
+       {"serverless.enabled", "a boolean"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless]\nbogus = 1\n",
+       {"unknown key serverless.bogus", "enabled, kubernetes, coordinator, worker"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.kubernetes]\nbogus = 1\n",
+       {"unknown key serverless.kubernetes.bogus", "kubeconfig, api_server, namespace"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.kubernetes]\nkubeconfig = 1\n",
+       {"serverless.kubernetes.kubeconfig", "a string"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.coordinator]\nmax_worker_pods = 0\n",
+       {"serverless.coordinator.max_worker_pods", "positive"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.coordinator]\nbatch_size = 0\n",
+       {"serverless.coordinator.batch_size", "positive"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.coordinator]\nreconcile_interval_ms = 0\n",
+       {"serverless.coordinator.reconcile_interval_ms", "positive"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.coordinator]\nplan_timeout_ms = 0\n",
+       {"serverless.coordinator.plan_timeout_ms", "positive"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.coordinator]\nbogus = 1\n",
+       {"unknown key serverless.coordinator.bogus",
+        "worker_pod_template_file, max_worker_pods, batch_size, reconcile_interval_ms, "
+        "plan_timeout_ms"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.worker]\nbatch_size = 0\n",
+       {"serverless.worker.batch_size", "positive"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.worker]\ntask_timeout_ms = 0\n",
+       {"serverless.worker.task_timeout_ms", "positive"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.worker]\nidle_timeout_ms = 0\n",
+       {"serverless.worker.idle_timeout_ms", "positive"}},
+      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+       "[serverless.worker]\nbogus = 1\n",
+       {"unknown key serverless.worker.bogus",
+        "pod_name, batch_size, task_timeout_ms, idle_timeout_ms"}},
+      {"[serverless]\nbogus = 1\n", {"unknown key serverless.bogus"}},
+      {"[serverless]\nkubernetes = 1\n", {"serverless.kubernetes", "table"}},
+      {"[serverless.kubernetes]\napi_server = 1\n",
+       {"serverless.kubernetes.api_server", "a string"}},
   });
 }
 

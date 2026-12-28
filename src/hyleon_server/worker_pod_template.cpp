@@ -1,4 +1,4 @@
-#include "coordinator/worker_pod_template.hpp"
+#include "hyleon_server/worker_pod_template.hpp"
 
 #include <fstream>
 #include <sstream>
