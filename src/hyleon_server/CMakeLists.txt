@@ -61,7 +61,7 @@ set(HYLEON_SERVER_SOURCES
     config.cpp
     engine.cpp
     maintenance_controller.cpp
-    maintenance_handler.cpp
+    maintenance_extension.cpp
     maintenance_plan.cpp
     maintenance_task_handler.cpp
     startup.cpp)

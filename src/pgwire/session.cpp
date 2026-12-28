@@ -15,11 +15,9 @@
 #include <duckdb/common/typedefs.hpp>
 #include <duckdb/common/types.hpp>
 #include <duckdb/common/vector.hpp>
-#include <duckdb/main/client_context.hpp>
 #include <duckdb/main/client_data.hpp>
 #include <duckdb/main/connection.hpp>
 #include <duckdb/main/database.hpp>
-#include <duckdb/main/database_manager.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
 #include <duckdb/parser/constraint.hpp>
 #include <duckdb/parser/qualified_name.hpp>
@@ -1212,13 +1210,6 @@ bool Session::ExecuteStatementSql(std::string_view sql, MessageSink& sink) {
   if (session_option == SessionStatementOutcome::kFailed) {
     return false;
   }
-  const ExtensionStatementAttempt extension = TryExtensionStatement(sql, read_text(), sink);
-  if (extension == ExtensionStatementAttempt::kHandled) {
-    return true;
-  }
-  if (extension == ExtensionStatementAttempt::kFailed) {
-    return false;
-  }
   CopySyntax copy_syntax;
   CopyError copy_error;
   const CopyParseOutcome copy_outcome = ParseCopyStatement(sql, copy_syntax, copy_error);
@@ -1292,94 +1283,6 @@ bool Session::RejectRewriteFailure(const std::optional<FailureReport>& table_col
     return false;
   }
   return true;
-}
-
-bool Session::PrepareExtensionStatement(std::string_view sql, Statement& statement) const {
-  if (!options_.extension_statement_handler) {
-    return false;
-  }
-  const ExtensionStatementInfo info = options_.extension_statement_handler->Inspect(sql);
-  if (!info.handled) {
-    return false;
-  }
-  statement.sql = std::string(sql);
-  statement.text = StatementText(statement.sql);
-  statement.extension_statement = true;
-  statement.extension_command_tag = info.command_tag;
-  statement.returns_rows = info.returns_rows;
-  statement.fields = info.fields;
-  statement.writes = true;
-  return true;
-}
-
-std::string Session::CurrentCatalog() const {
-  if (!connection_.context) {
-    return {};
-  }
-  try {
-    return duckdb::DatabaseManager::TryGetDefaultDatabase(*connection_.context).GetIdentifierName();
-  } catch (...) {
-    return {};
-  }
-}
-
-Session::ExtensionStatementAttempt Session::TryExtensionStatement(std::string_view sql,
-                                                                  const StatementText& text,
-                                                                  MessageSink& sink) {
-  if (!options_.extension_statement_handler) {
-    return ExtensionStatementAttempt::kNotHandled;
-  }
-  const ExtensionStatementInfo info = options_.extension_statement_handler->Inspect(sql);
-  if (!info.handled) {
-    return ExtensionStatementAttempt::kNotHandled;
-  }
-  if (state_ != TransactionState::Idle) {
-    NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, false);
-    ReportError(sqlstate::FEATURE_NOT_SUPPORTED, "extension statements must run under autocommit",
-                sink);
-    return ExtensionStatementAttempt::kFailed;
-  }
-  if (ReadOnlyTransaction()) {
-    NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, false);
-    ReportError(sqlstate::READ_ONLY_SQL_TRANSACTION,
-                "cannot execute extension statements in a read-only transaction", sink);
-    return ExtensionStatementAttempt::kFailed;
-  }
-  ExtensionStatementOutcome outcome;
-  try {
-    outcome = options_.extension_statement_handler->Execute(sql, CurrentCatalog());
-  } catch (const std::exception& error) {
-    NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, false);
-    ReportError(DescribeFailure(error, "extension statement failed"), sink);
-    return ExtensionStatementAttempt::kFailed;
-  }
-  if (!outcome.ok) {
-    NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, false);
-    ReportError(outcome.sqlstate.empty() ? sqlstate::INTERNAL_ERROR : outcome.sqlstate,
-                outcome.message, sink);
-    return ExtensionStatementAttempt::kFailed;
-  }
-  if (outcome.returns_rows) {
-    AppendRowDescription(out_, outcome.fields);
-    for (const std::vector<std::string>& row : outcome.rows) {
-      std::vector<std::string_view> fields;
-      fields.reserve(row.size());
-      for (const std::string& field : row) {
-        fields.emplace_back(field);
-      }
-      std::string error;
-      if (!AppendRowTextFields(out_, fields, error)) {
-        ReportError(sqlstate::FEATURE_NOT_SUPPORTED, error, sink);
-        return ExtensionStatementAttempt::kFailed;
-      }
-      if (ReplyBufferFull(out_.Size())) {
-        FlushPending(sink);
-      }
-    }
-  }
-  AppendCommandComplete(out_, outcome.command_tag.empty() ? info.command_tag : outcome.command_tag);
-  NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, true);
-  return ExtensionStatementAttempt::kHandled;
 }
 
 bool Session::PrepareStatement(const StatementText& text, Statement& statement, MessageSink& sink) {

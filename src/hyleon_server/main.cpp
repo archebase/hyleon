@@ -11,7 +11,7 @@
 #include "hyleon_server/coordinator.hpp"
 #include "hyleon_server/engine.hpp"
 #include "hyleon_server/maintenance_controller.hpp"
-#include "hyleon_server/maintenance_handler.hpp"
+#include "hyleon_server/maintenance_extension.hpp"
 #include "hyleon_server/maintenance_task_handler.hpp"
 #include "hyleon_server/pod_client.hpp"
 #include "hyleon_server/task_store.hpp"
@@ -151,8 +151,15 @@ int RunCoordinator(hyleon::ServerConfig& config) {
                                         error.what());
     return 1;
   }
-  config.wire.extension_statement_handler =
-      std::make_shared<hyleon::server::ServerMaintenanceHandler>(*maintenance);
+  if (maintenance->Enabled()) {
+    try {
+      hyleon::maintenance::RegisterMaintenanceParserExtension(*runtime.database, *maintenance);
+    } catch (const std::exception& error) {
+      hyleon::pgwire::LogServerDiagnostic("could not start the serverless maintenance extension: ",
+                                          error.what());
+      return 1;
+    }
+  }
 
   hyleon::pgwire::Server server(runtime.database, config.wire);
   if (StartServer(server) != 0) {

@@ -9,7 +9,6 @@
 #include "hyleon_server/config.hpp"
 #include "hyleon_server/engine.hpp"
 #include "hyleon_server/maintenance_controller.hpp"
-#include "hyleon_server/maintenance_handler.hpp"
 #include "hyleon_server/maintenance_task_handler.hpp"
 
 TEST_CASE("maintenance statements are classified by operation", "[maintenance]") {
@@ -101,35 +100,21 @@ TEST_CASE("bare compaction and vacuum plans fan out over registered tables", "[m
   }
 }
 
-TEST_CASE("the maintenance handler inspects direct SQL by operation", "[maintenance]") {
+TEST_CASE("the maintenance controller plans direct SQL only when serverless is enabled",
+          "[maintenance]") {
   hyleon::ServerConfig config;
   hyleon::server::EngineRuntime runtime;
   hyleon::maintenance::MaintenanceController disabled(config, runtime, nullptr, nullptr, 0);
-  hyleon::server::ServerMaintenanceHandler disabled_handler(disabled);
-  REQUIRE_FALSE(disabled_handler.Inspect("OPTIMIZE TABLE t").handled);
+  REQUIRE_FALSE(disabled.Enabled());
+  REQUIRE_THROWS(disabled.Plan("CREATE INDEX idx ON t (id)"));
 
   config.serverless.enabled = true;
   hyleon::maintenance::MaintenanceController enabled(config, runtime, nullptr, nullptr, 0);
-  hyleon::server::ServerMaintenanceHandler handler(enabled);
-  const auto alter = handler.Inspect("ALTER TABLE t ADD COLUMN c BIGINT");
-  REQUIRE(alter.handled);
-  REQUIRE_FALSE(alter.returns_rows);
-  REQUIRE((alter.command_tag == "ALTER TABLE"));
-  const auto optimize = handler.Inspect("OPTIMIZE TABLE t");
-  REQUIRE(optimize.handled);
-  REQUIRE(optimize.returns_rows);
-  REQUIRE((optimize.fields.size() == 3));
-  REQUIRE((optimize.fields[0].name == "Operation"));
-  REQUIRE((optimize.command_tag == "OPTIMIZE"));
-  const auto create_index = handler.Inspect("CREATE INDEX idx ON t (id)");
-  REQUIRE(create_index.handled);
-  REQUIRE((create_index.fields.size() == 3));
-  REQUIRE((create_index.fields[0].name == "Mode"));
-  const auto analyze = handler.Inspect("ANALYZE TABLE t");
-  REQUIRE(analyze.handled);
-  REQUIRE((analyze.fields.size() == 7));
-  REQUIRE((analyze.fields[3].name == "row_count"));
-  REQUIRE_FALSE(handler.Inspect("SELECT 1").handled);
+  REQUIRE(enabled.Enabled());
+  const auto plan = enabled.Plan("  CREATE INDEX idx ON t (id);  ");
+  REQUIRE((plan.statements.size() == 1));
+  REQUIRE((plan.statements[0] == "CREATE INDEX idx ON t (id)"));
+  REQUIRE_THROWS(enabled.Plan("SELECT 1"));
 }
 
 TEST_CASE("a worker maintenance task executes SQL and returns its result", "[maintenance]") {

@@ -11,10 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "duckdb/main/connection.hpp"
-#include "duckdb/main/prepared_statement.hpp"
 #include "hyleon_server/maintenance_plan.hpp"
-#include "pgwire/errors.hpp"
 
 namespace hyleon::maintenance {
 
@@ -57,9 +54,6 @@ MaintenancePlan MaintenanceController::Plan(std::string_view sql,
     throw std::runtime_error(
         "serverless is disabled: set [serverless] enabled = true to plan maintenance operations");
   }
-  if (store_ == nullptr) {
-    throw std::runtime_error("serverless maintenance store is not configured");
-  }
   const auto classification = ClassifyMaintenanceStatement(sql);
   if (!classification.has_value()) {
     throw std::runtime_error(
@@ -68,15 +62,6 @@ MaintenancePlan MaintenanceController::Plan(std::string_view sql,
   }
   const std::string catalog =
       default_catalog.empty() ? config_.wire.catalog : std::string(default_catalog);
-  try {
-    const auto connection = server::OpenSessionConnection(runtime_, config_, default_catalog);
-    const auto prepared = connection->Prepare(classification->statement);
-    if (pgwire::Failed(prepared.get())) {
-      throw std::runtime_error(pgwire::DescribeFailure(prepared.get()).message);
-    }
-  } catch (const std::exception& error) {
-    throw std::runtime_error("invalid maintenance statement: " + std::string(error.what()));
-  }
 
   std::vector<std::string> tables;
   if (classification->all_tables) {

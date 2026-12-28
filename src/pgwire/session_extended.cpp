@@ -96,7 +96,6 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
     statement.session_variable = true;
     statement.returns_rows = plan.returns_rows;
     statement.fields = plan.fields;
-  } else if (PrepareExtensionStatement(message.sql, statement)) {
   } else if (!PrepareStatement(StatementText(message.sql), statement, sink)) {
     extended_failed_ = true;
     return;
@@ -288,74 +287,6 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
     portal->exhausted = true;
     return;
   }
-  if (statement->extension_statement) {
-    if (portal->started) {
-      if (portal->exhausted) {
-        AppendCommandComplete(out_, statement->extension_command_tag);
-        return;
-      }
-      if (!DrainVariableRows(*portal, message.max_rows, sink, statement->extension_command_tag)) {
-        portal->failed = true;
-        extended_failed_ = true;
-      }
-      return;
-    }
-    if (state_ != TransactionState::Idle) {
-      NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, statement->text, false);
-      ReportError(sqlstate::FEATURE_NOT_SUPPORTED, "extension statements must run under autocommit",
-                  sink);
-      portal->failed = true;
-      extended_failed_ = true;
-      return;
-    }
-    if (ReadOnlyTransaction()) {
-      NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, statement->text, false);
-      ReportError(sqlstate::READ_ONLY_SQL_TRANSACTION,
-                  "cannot execute extension statements in a read-only transaction", sink);
-      portal->failed = true;
-      extended_failed_ = true;
-      return;
-    }
-    if (options_.extension_statement_handler == nullptr) {
-      ReportError(sqlstate::INTERNAL_ERROR, "extension statement handler is not configured", sink);
-      portal->failed = true;
-      extended_failed_ = true;
-      return;
-    }
-    ExtensionStatementOutcome outcome;
-    try {
-      outcome = options_.extension_statement_handler->Execute(statement->sql, CurrentCatalog());
-    } catch (const std::exception& error) {
-      NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, statement->text, false);
-      ReportError(DescribeFailure(error, "extension statement failed"), sink);
-      portal->failed = true;
-      extended_failed_ = true;
-      return;
-    }
-    if (!outcome.ok) {
-      NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, statement->text, false);
-      ReportError(outcome.sqlstate.empty() ? sqlstate::INTERNAL_ERROR : outcome.sqlstate,
-                  outcome.message, sink);
-      portal->failed = true;
-      extended_failed_ = true;
-      return;
-    }
-    portal->started = true;
-    const std::string_view command_tag = outcome.command_tag.empty()
-                                             ? std::string_view(statement->extension_command_tag)
-                                             : std::string_view(outcome.command_tag);
-    if (!outcome.returns_rows) {
-      portal->exhausted = true;
-      AppendCommandComplete(out_, command_tag);
-      return;
-    }
-    portal->variable_rows = std::move(outcome.rows);
-    if (!DrainVariableRows(*portal, message.max_rows, sink, command_tag)) {
-      portal->failed = true;
-      extended_failed_ = true;
-    }
-    return;
-  }
   if (statement->session_variable) {
     if (portal->started) {
       if (portal->exhausted) {
@@ -503,8 +434,7 @@ bool Session::FillPortalRows(Portal& portal, Statement& statement,
   }
 }
 
-bool Session::DrainVariableRows(Portal& portal, int32_t max_rows, MessageSink& sink,
-                                std::string_view command_tag) {
+bool Session::DrainVariableRows(Portal& portal, int32_t max_rows, MessageSink& sink) {
   const size_t total = portal.variable_rows.size();
   size_t fetched = 0;
   while (portal.variable_rows_sent < total) {
@@ -532,7 +462,7 @@ bool Session::DrainVariableRows(Portal& portal, int32_t max_rows, MessageSink& s
   }
   portal.exhausted = true;
   portal.variable_rows.clear();
-  AppendCommandComplete(out_, command_tag);
+  AppendCommandComplete(out_, "SHOW");
   return true;
 }
 
