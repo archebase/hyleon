@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/archebase/hyleon/actions/workflows/ci.yml/badge.svg)](https://github.com/archebase/hyleon/actions/workflows/ci.yml) [![License](docs/assets/badges/license.svg)](LICENSE) ![C++ standard](docs/assets/badges/cplusplus.svg) ![Rust toolchain](docs/assets/badges/rust.svg)
 
-Hyleon is a serverless lakehouse for multimodal AI: one SQL system to store, query, and process video,
-images, sensor logs, embeddings, and relational data on object storage. It started with embodied-AI
-data pipelines and is built on proven open-source components: the PostgreSQL wire protocol, DuckDB
-execution, and Lance storage. Hyleon adds the catalog, transactions, multimodal operators, and
-on-demand compute that turn them into a lakehouse.
+Hyleon (/ˈhaɪ.li.ɒn/, pronounced HIGH-lee-on) is a serverless lakehouse for multimodal AI: one SQL
+system to store, query, and process video, images, sensor logs, embeddings, and relational data on
+object storage. It started with embodied-AI data pipelines and is built on proven open-source
+components: the PostgreSQL wire protocol, DuckDB execution, and Lance storage. Hyleon adds the
+catalog, transactions, multimodal operators, and on-demand compute that turn them into a lakehouse.
 
 ## Architecture
 
