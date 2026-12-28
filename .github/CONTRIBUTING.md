@@ -2,12 +2,12 @@
 
 ## Getting started
 
-1. Read [README.md](README.md) and [GLOSSARY.md](GLOSSARY.md) to locate terminology and implementation
+1. Read [README.md](../README.md) and [GLOSSARY.md](../docs/glossary.md) to locate terminology and implementation
    entry points for your change.
 2. Discuss scope, decisions, dependencies and acceptance criteria in a GitHub issue. Keep code and
    line-by-line review in the linked pull request.
-3. Use a dedicated worktree and branch for each task. Find the area owner in
-   [MAINTAINERS.md](MAINTAINERS.md) and link the associated issue from the pull request.
+3. Use a dedicated worktree and branch for each task, and link the associated issue from the pull
+   request.
 
 ## Build, run and verify
 
@@ -33,10 +33,10 @@ uncommitted documentation changes, run `git diff --check` first. Before merging,
 `scripts/verify.sh --configure --all` locally and record the commands and results in the pull
 request's verification section. If a gate cannot run, state the reason and provide alternative
 evidence. Gate descriptions, exit codes and options such as `--all` and `--print-gates` are in
-[quality-rules.md](docs/quality-rules.md#local-verification); CI trigger paths are in the same file's
-[pipeline triggers](docs/quality-rules.md#pipeline-triggers). Use `ctest --preset release -N` to list
+[quality-rules.md](../docs/quality-rules.md#local-verification); CI trigger paths are in the same file's
+[pipeline triggers](../docs/quality-rules.md#pipeline-triggers). Use `ctest --preset release -N` to list
 suites and `-R <suite>` to run one. SQL or protocol changes also require the corresponding regression
-runs described in [integration_test/README.md](integration_test/README.md). When finished, run
+runs described in [integration_test/README.md](../integration_test/README.md). When finished, run
 `scripts/instance.sh stop` to clean up your own instance; leave other worktrees alone.
 
 ## Directory and file naming

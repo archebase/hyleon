@@ -47,7 +47,7 @@ helper in `sdk/`.
 
 ## Getting started
 
-New contributors should read [CONTRIBUTING.md](CONTRIBUTING.md) first. It links the terminology and
+New contributors should read [CONTRIBUTING.md](.github/CONTRIBUTING.md) first. It links the terminology and
 the smallest useful verification commands.
 
 The build needs CMake 3.28+, Ninja, a C++20 compiler, Clang tools for the format/tidy gates, Rust from
@@ -87,9 +87,9 @@ to keep it in PostgreSQL instead. From here: register a dataset that is already 
 `CREATE TABLE ... LOCATION`, name a model provider secret for `AI_FILTER` and `AI_PROJECTION`, or package
 a function library with the CMake helper in `sdk/`.
 
-[MAINTAINERS.md](MAINTAINERS.md) lists area owners; [COMMUNICATION.md](COMMUNICATION.md) explains the
-discussion and review entry points. [GLOSSARY.md](GLOSSARY.md) defines repository terms.
-For security reporting, see [SECURITY.md](SECURITY.md); for SQL behavior that differs from PostgreSQL, see
+[GLOSSARY.md](docs/glossary.md) defines repository terms.
+For security reporting, see [SECURITY.md](.github/SECURITY.md); for SQL behavior that differs from
+PostgreSQL, see
 [SQL compatibility and limitations](docs/sql-compatibility.md). Repository verification gates and
 pipeline constraints are documented in [quality-rules.md](docs/quality-rules.md); numeric rounding
 for PGWire integer aggregates is covered in [pgwire-numeric.md](docs/pgwire-numeric.md).
@@ -121,7 +121,7 @@ one of the integration runners.
 | Linux x86_64, developer host | Supported through the toolchain installed by the CI workflow. |
 | macOS arm64 | Local development only: the server builds and answers a `psql` session. |
 
-Terminology follows [GLOSSARY.md](GLOSSARY.md): one word per concept.
+Terminology follows [GLOSSARY.md](docs/glossary.md): one word per concept.
 
 ## License
 

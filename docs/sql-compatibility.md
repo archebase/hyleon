@@ -3,7 +3,7 @@
 This page is for clients migrating from PostgreSQL. It records SQL behavior that differs from
 PostgreSQL expectations: object lifecycle, display contract, maintenance statements, indexes, space
 and statistics, transactions and error codes. Behavior is defined by the code, regression expected
-output and [GLOSSARY.md](../GLOSSARY.md); each section lists its verification entry points.
+output and [glossary.md](glossary.md); each section lists its verification entry points.
 
 The baseline is the current `main` branch. Versions `v0.2.0-rc.16` and earlier had the differences in
 Section 2; those are fixed on `main`.
@@ -60,7 +60,7 @@ objects that follow their parent and have no state of their own. There are only 
   are syntax errors. `CREATE` supports `IF NOT EXISTS`; `DROP`, `RESTORE` and `PURGE` support
   `IF EXISTS`. When no object matches, they return a command tag without an error.
 - Old lifecycle and maintenance spellings are syntax errors (42601) with no compatibility alias; use
-  the banned-term list in [GLOSSARY.md](../GLOSSARY.md). `SHOW` still does not accept `ON <table>`;
+  the banned-term list in [glossary.md](glossary.md). `SHOW` still does not accept `ON <table>`;
   `CREATE INDEX` uses `ON <table>` as its current syntax, and the standalone `OPTIMIZE INDEX`
   statement is removed.
 - Lifecycle DDL returns a command tag, not result rows. Maintenance statements (`OPTIMIZE`, `VACUUM`)
