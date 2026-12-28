@@ -817,9 +817,12 @@ bool RequireDuckDbCatalog(duckdb::Connection& connection, std::string& error) {
 
 void DropInternalView(duckdb::CatalogTransaction transaction, duckdb::SchemaCatalogEntry& schema,
                       const std::string& name) {
+  auto* duck_schema = dynamic_cast<duckdb::DuckSchemaEntry*>(&schema);
+  if (duck_schema == nullptr) {
+    return;
+  }
   CreateInternalView(transaction, schema, name, "SELECT 1");
-  auto& duck_schema = static_cast<duckdb::DuckSchemaEntry&>(schema);
-  duck_schema.GetCatalogSet(duckdb::CatalogType::VIEW_ENTRY)
+  duck_schema->GetCatalogSet(duckdb::CatalogType::VIEW_ENTRY)
       .DropEntry(transaction, duckdb::Identifier(name), true, true);
 }
 
