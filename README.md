@@ -2,8 +2,6 @@
 
 [![CI](https://github.com/archebase/hyleon/actions/workflows/ci.yml/badge.svg)](https://github.com/archebase/hyleon/actions/workflows/ci.yml) [![License](docs/assets/badges/license.svg)](LICENSE) ![C++ standard](docs/assets/badges/cplusplus.svg) ![Rust toolchain](docs/assets/badges/rust.svg)
 
-**Postgres on the wire. DuckDB under the hood. Lance on disk.**
-
 Hyleon is a serverless lakehouse for multimodal AI: one SQL system to store, query, and process video,
 images, sensor logs, embeddings, and relational data on object storage. It started with embodied-AI
 data pipelines and is built on proven open-source components: the PostgreSQL wire protocol, DuckDB
