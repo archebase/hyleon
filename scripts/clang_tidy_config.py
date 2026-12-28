@@ -1,4 +1,4 @@
-"""Parses the `.clang-tidy` configuration for the gate that reads it.
+"""Parses the `scripts/lint/clang-tidy` configuration for the gate that reads it.
 
 `check_suppressions.py nolint` asks whether a NOLINT directive names a check the `Checks` list
 enables. It has to parse the same file the way clang-tidy does, so the parser lives here instead of
@@ -40,7 +40,7 @@ import gate_cli
 
 T = TypeVar("T")
 
-CONFIG_NAME = ".clang-tidy"
+CONFIG_NAME = "scripts/lint/clang-tidy"
 CHECKS_KEY = "Checks"
 OPTIONS_KEY = "CheckOptions"
 BLOCK_INDICATORS = frozenset({">", ">-", ">+", "|", "|-", "|+"})
@@ -147,7 +147,7 @@ def config_from_config(path: Path) -> tuple[list[str], dict[str, str]]:
 CPPCHECK_ROLE = "cppcheck"
 CLANG_TIDY_ROLE = "clang-tidy"
 CLANG_TIDY_NAME = CONFIG_NAME
-CPPCHECK_NAME = ".cppcheck"
+CPPCHECK_NAME = "scripts/lint/cppcheck.cfg"
 CHECKS_DEF_NAME = "scripts/checks.def"
 COMPILE_COMMANDS_NAME = "build/release/compile_commands.json"
 CPPCHECK_IDS_FLAG = "--errorlist"

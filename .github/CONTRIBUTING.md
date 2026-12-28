@@ -2,7 +2,7 @@
 
 ## Getting started
 
-1. Read [README.md](../README.md) and [GLOSSARY.md](../docs/glossary.md) to locate terminology and implementation
+1. Read [README.md](../README.md) and [GLOSSARY.md](../docs/GLOSSARY.md) to locate terminology and implementation
    entry points for your change.
 2. Discuss scope, decisions, dependencies and acceptance criteria in a GitHub issue. Keep code and
    line-by-line review in the linked pull request.
@@ -22,7 +22,7 @@ export HYLEON_JOBS=2
 source scripts/worktree_env.sh
 cmake --preset release
 cmake --build build/release --target hyleon_server
-scripts/instance.sh start --config config.example.toml
+scripts/instance.sh start --config integration_test/regress/deployments/rw.toml
 source .agent.env
 scripts/instance.sh psql
 scripts/verify.sh --changed

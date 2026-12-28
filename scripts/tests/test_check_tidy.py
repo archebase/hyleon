@@ -33,14 +33,18 @@ MODULES = ("check_tidy.py", "suppression_manifest.py", "gate_cli.py", "clang_tid
 
 def repository(config: str = CONFIG, ledger: str = LEDGER) -> Path:
     root = Path(tempfile.mkdtemp())
-    (root / ".clang-tidy").write_text(config, encoding="utf-8")
-    (root / check_tidy.MANIFEST_NAME).write_text(ledger, encoding="utf-8")
+    config_file = root / clang_tidy_config.CONFIG_NAME
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text(config, encoding="utf-8")
+    manifest_file = root / check_tidy.MANIFEST_NAME
+    manifest_file.parent.mkdir(parents=True, exist_ok=True)
+    manifest_file.write_text(ledger, encoding="utf-8")
     return root
 
 
 def isolated(root: Path) -> Path:
     scripts = root / "scripts"
-    scripts.mkdir()
+    scripts.mkdir(exist_ok=True)
     for module in MODULES:
         shutil.copyfile(Path(__file__).resolve().parents[1] / module, scripts / module)
     return scripts
@@ -101,7 +105,7 @@ class RecordTest(unittest.TestCase):
 
     def test_record_rewrites_the_values(self) -> None:
         root = repository()
-        (root / ".clang-tidy").write_text(CONFIG, encoding="utf-8")
+        (root / clang_tidy_config.CONFIG_NAME).write_text(CONFIG, encoding="utf-8")
         check_tidy.record(root)
         self.assertIn(
             "  misc-const-correctness.WarnPointersAsValues 0..1 exactly 1",
@@ -110,7 +114,7 @@ class RecordTest(unittest.TestCase):
 
     def test_record_leaves_a_ledger_alone_when_an_option_is_unregistered(self) -> None:
         root = repository(ledger="src/a.cpp: misc-const-correctness\n")
-        (root / ".clang-tidy").write_text(CONFIG, encoding="utf-8")
+        (root / clang_tidy_config.CONFIG_NAME).write_text(CONFIG, encoding="utf-8")
         ledger = root / check_tidy.MANIFEST_NAME
         before = ledger.read_bytes()
         failures, refusals = check_tidy.record(root)
@@ -131,7 +135,7 @@ class RecordTest(unittest.TestCase):
 
     def test_record_refuses_when_a_directive_is_unregistered(self) -> None:
         root = repository(ledger="")
-        (root / ".clang-tidy").write_text(CONFIG, encoding="utf-8")
+        (root / clang_tidy_config.CONFIG_NAME).write_text(CONFIG, encoding="utf-8")
         ledger = root / check_tidy.MANIFEST_NAME
         before = ledger.read_bytes()
         failures, _ = check_tidy.record(root)
@@ -142,7 +146,7 @@ class RecordTest(unittest.TestCase):
 class GateTest(unittest.TestCase):
     def test_an_unreadable_clang_tidy_has_no_verdict(self) -> None:
         root = repository()
-        (root / ".clang-tidy").unlink()
+        (root / clang_tidy_config.CONFIG_NAME).unlink()
         finished = run_gate(isolated(root), "options")
         self.assertEqual(finished.returncode, 2)
         self.assertIn("no verdict", finished.stdout + finished.stderr)
@@ -162,28 +166,30 @@ class GateTest(unittest.TestCase):
 
     def test_the_gate_stops_claiming_enforcement_when_it_has_no_verdict(self) -> None:
         root = repository()
-        (root / ".clang-tidy").unlink()
+        (root / clang_tidy_config.CONFIG_NAME).unlink()
         finished = run_gate(isolated(root), "options")
         self.assertNotIn("enforced against", finished.stdout + finished.stderr)
 
     def test_an_unreadable_clang_tidy_names_the_config_file(self) -> None:
         root = repository()
-        (root / ".clang-tidy").unlink()
+        (root / clang_tidy_config.CONFIG_NAME).unlink()
         with self.assertRaises(ValueError) as caught:
-            clang_tidy_config.clang_tidy_options_from(root / ".clang-tidy")
-        self.assertIn(".clang-tidy: cannot be read", str(caught.exception))
+            clang_tidy_config.clang_tidy_options_from(root / clang_tidy_config.CONFIG_NAME)
+        self.assertIn("clang-tidy: cannot be read", str(caught.exception))
 
     def test_a_malformed_clang_tidy_names_the_config_file(self) -> None:
         root = repository(config="Checks: >\n  -*,\n  misc-const-correctness\n")
         with self.assertRaises(ValueError) as caught:
-            clang_tidy_config.clang_tidy_options_from(root / ".clang-tidy")
-        self.assertIn(".clang-tidy: no CheckOptions entry", str(caught.exception))
+            clang_tidy_config.clang_tidy_options_from(root / clang_tidy_config.CONFIG_NAME)
+        self.assertIn("clang-tidy: no CheckOptions entry", str(caught.exception))
 
     def test_checks_from_config_names_the_whole_path(self) -> None:
         root = repository(config="CheckOptions:\n  a: b\n")
         with self.assertRaises(ValueError) as caught:
-            clang_tidy_config.checks_from_config(root / ".clang-tidy")
-        self.assertIn(f"{root / '.clang-tidy'}: no Checks entry", str(caught.exception))
+            clang_tidy_config.checks_from_config(root / clang_tidy_config.CONFIG_NAME)
+        self.assertIn(
+            f"{root / clang_tidy_config.CONFIG_NAME}: no Checks entry", str(caught.exception)
+        )
 
 
 if __name__ == "__main__":

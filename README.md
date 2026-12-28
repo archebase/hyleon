@@ -63,15 +63,16 @@ cmake --preset release
 cmake --build build/release --target hyleon_server
 ```
 
-The local configuration entry point, [config.example.toml](config.example.toml), is a symlink to the
-regression deployment template `integration_test/regress/deployments/rw.toml`. It listens only on
-loopback, uses a dynamic port and a local temporary directory, and contains no cloud credentials.
+The local configuration entry point is the regression deployment template
+[integration_test/regress/deployments/rw.toml](integration_test/regress/deployments/rw.toml). It
+listens only on loopback, uses a dynamic port and a local temporary directory, and contains no cloud
+credentials.
 `trust` authentication and unsigned test databases are intended for isolated local regression runs
 only; do not use them in shared environments. The startup script below fills in the template paths.
 Do not pass the template to the server directly while placeholders such as `@METADATA@` remain:
 
 ```bash
-scripts/instance.sh start --config config.example.toml
+scripts/instance.sh start --config integration_test/regress/deployments/rw.toml
 source .agent.env                 # HYLEON_SERVER_ADDR / HYLEON_SERVER_PORT
 scripts/instance.sh psql
 ```
@@ -87,7 +88,7 @@ to keep it in PostgreSQL instead. From here: register a dataset that is already 
 `CREATE TABLE ... LOCATION`, name a model provider secret for `AI_FILTER` and `AI_PROJECTION`, or package
 a function library with the CMake helper in `sdk/`.
 
-[GLOSSARY.md](docs/glossary.md) defines repository terms.
+[GLOSSARY.md](docs/GLOSSARY.md) defines repository terms.
 For security reporting, see [SECURITY.md](.github/SECURITY.md); for SQL behavior that differs from
 PostgreSQL, see
 [SQL compatibility and limitations](docs/sql-compatibility.md). Repository verification gates and
@@ -121,7 +122,7 @@ one of the integration runners.
 | Linux x86_64, developer host | Supported through the toolchain installed by the CI workflow. |
 | macOS arm64 | Local development only: the server builds and answers a `psql` session. |
 
-Terminology follows [GLOSSARY.md](docs/glossary.md): one word per concept.
+Terminology follows [GLOSSARY.md](docs/GLOSSARY.md): one word per concept.
 
 ## License
 

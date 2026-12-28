@@ -38,6 +38,17 @@ written under `build/verify/`.
 `cxx`, `tidy`, `rust`, `integration` and `plan` depend on `build/release`. If it is not configured and
 `--configure` is not given, the result is `SKIP`, not a pass.
 
+## Lint configuration
+
+Lint configuration lives under `scripts/lint/`: `clang-format`, `clang-tidy` with
+`clang-tidy-suppressions.txt`, `cppcheck.cfg` with `cppcheck-baseline.txt` and
+`cppcheck-suppressions.txt`, and `ruff.toml`. The CMake targets and scripts pass these paths
+explicitly. Direct tool invocations need the same paths:
+`clang-format --style=file:scripts/lint/clang-format`, `clang-tidy --config-file=scripts/lint/clang-tidy`,
+`cppcheck --options-file=scripts/lint/cppcheck.cfg`, and
+`ruff check --config scripts/lint/ruff.toml <files>`. The pgwire driver tests under
+`integration_test/driver/` keep their own `pyproject.toml` Ruff configuration.
+
 ## Pipeline triggers
 
 Code CI is defined in `.github/workflows/ci.yml`, and the reference manual build and publishing are

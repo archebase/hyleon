@@ -77,7 +77,12 @@ while read -r cxx_root cxx_suffix; do
   esac
 done < <(python3 "$repo_root/scripts/cxx_scope.py" header-graph paths)
 
-clang_config_pathspecs=('.clang-format' '.clang-tidy' '.clang-tidy-*' '.cppcheck')
+clang_config_pathspecs=(
+  'scripts/lint/clang-format'
+  'scripts/lint/clang-tidy'
+  'scripts/lint/clang-tidy-*'
+  'scripts/lint/cppcheck*'
+)
 
 header_graph_scratch="$(mktemp -d)"
 header_graph_path="$header_graph_scratch/graph.json"

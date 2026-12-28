@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import check_suppressions as gate  # noqa: E402
+import clang_tidy_config  # noqa: E402
 import suppression_manifest  # noqa: E402
 
 CHECKS = "Checks: >\n  -*,\n  bugprone-*,\n  misc-const-correctness\n"
@@ -48,8 +49,12 @@ def repository(
 ) -> Path:
     root = Path(tempfile.mkdtemp())
     (root / "src").mkdir()
-    (root / ".clang-tidy").write_text(CHECKS, encoding="utf-8")
-    (root / name).write_text(ledger, encoding="utf-8")
+    config = root / clang_tidy_config.CONFIG_NAME
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(CHECKS, encoding="utf-8")
+    manifest = root / name
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(ledger, encoding="utf-8")
     for relative, text in (
         sources if sources is not None else {"src/a.cpp": "int a = 0;\n"}
     ).items():
@@ -92,7 +97,7 @@ class NolintScanTest(unittest.TestCase):
 
     def test_an_unparsable_checks_list_has_no_verdict(self) -> None:
         root = repository(NOLINT_LEDGER)
-        (root / ".clang-tidy").write_text("Checks: ''\n", encoding="utf-8")
+        (root / clang_tidy_config.CONFIG_NAME).write_text("Checks: ''\n", encoding="utf-8")
         scan = gate.scan_nolint(root=root)
         self.assertEqual(len(scan.inconclusive), 1)
 
@@ -160,7 +165,7 @@ class WriterTest(unittest.TestCase):
 
     def test_an_unparsable_checks_list_leaves_the_ledger_alone(self) -> None:
         root = repository(NOLINT_LEDGER)
-        (root / ".clang-tidy").write_text("Checks: ''\n", encoding="utf-8")
+        (root / clang_tidy_config.CONFIG_NAME).write_text("Checks: ''\n", encoding="utf-8")
         path = root / gate.NOLINT_MANIFEST_NAME
         before = path.read_bytes()
         self.assertTrue(gate.write_nolint_manifest(False, root))
@@ -227,11 +232,7 @@ class WriterTest(unittest.TestCase):
         root = repository(NOLINT_LEDGER, {"src/a.cpp": "// NOLINT(misc-const-correctness)\n"})
         before = (root / gate.NOLINT_MANIFEST_NAME).read_text(encoding="utf-8")
         gate.write_nolint_manifest(False, root)
-        kept = (
-            root
-            / suppression_manifest.BACKUP_DIRECTORY
-            / f"{suppression_manifest.BACKUP_PREFIX}{gate.NOLINT_MANIFEST_NAME}{suppression_manifest.BACKUP_SUFFIX}"
-        )
+        kept = suppression_manifest.backup_path(root / gate.NOLINT_MANIFEST_NAME, root)
         self.assertEqual(kept.read_text(encoding="utf-8"), before)
 
 
@@ -248,7 +249,7 @@ def isolated(
 ) -> tuple[Path, Path]:
     root = repository(ledger, sources, name=name)
     scripts = root / "scripts"
-    scripts.mkdir()
+    scripts.mkdir(exist_ok=True)
     for module in MODULES:
         shutil.copyfile(Path(__file__).resolve().parents[1] / module, scripts / module)
     return root, scripts
@@ -320,7 +321,7 @@ class CommandLineTest(unittest.TestCase):
 
     def test_an_unparsable_checks_list_leaves_the_ledger(self) -> None:
         root, scripts = isolated(NOLINT_LEDGER, {"src/a.cpp": "int a = 0;\n"})
-        (root / ".clang-tidy").write_text("Checks: ''\n", encoding="utf-8")
+        (root / clang_tidy_config.CONFIG_NAME).write_text("Checks: ''\n", encoding="utf-8")
         finished = run_gate(scripts, "nolint", "--write-manifest")
         self.assertEqual(finished.returncode, 2)
         self.assertEqual((root / gate.NOLINT_MANIFEST_NAME).read_bytes(), NOLINT_LEDGER.encode())

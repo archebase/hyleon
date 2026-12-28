@@ -13,7 +13,7 @@ import gate_cli
 import suppression_manifest
 from clang_tidy_config import CONFIG_NAME, OPTIONS_KEY, clang_tidy_options_from
 
-MANIFEST_NAME = ".clang-tidy-suppressions.txt"
+MANIFEST_NAME = suppression_manifest.NOLINT_MANIFEST_NAME
 RECORD_FLAG = "--record"
 OPTIONS_HEADING = suppression_manifest.OPTIONS_HEADING
 INDENT = (" ", "\t")

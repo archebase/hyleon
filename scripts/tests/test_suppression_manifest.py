@@ -65,9 +65,9 @@ class RoundTripTest(unittest.TestCase):
 
     def test_repository_ledgers_render_their_input(self) -> None:
         for name, forms in (
-            (".clang-tidy-suppressions.txt", manifest.NO_LINT_SUPPRESSION),
-            (".cppcheck-suppressions.txt", manifest.CPPCHECK_SUPPRESSION),
-            (".cppcheck-baseline.txt", manifest.CPPCHECK_BASELINE),
+            (manifest.NOLINT_MANIFEST_NAME, manifest.NO_LINT_SUPPRESSION),
+            (manifest.CPPCHECK_SUPPRESSION_MANIFEST_NAME, manifest.CPPCHECK_SUPPRESSION),
+            (manifest.CPPCHECK_BASELINE_MANIFEST_NAME, manifest.CPPCHECK_BASELINE),
         ):
             path = manifest.DEFAULT_ROOT / name
             with self.subTest(name=name):
@@ -177,9 +177,9 @@ class LineFormatTest(unittest.TestCase):
 
     def test_the_repository_ledgers_validate(self) -> None:
         for name, forms in (
-            (".clang-tidy-suppressions.txt", manifest.NO_LINT_SUPPRESSION),
-            (".cppcheck-suppressions.txt", manifest.CPPCHECK_SUPPRESSION),
-            (".cppcheck-baseline.txt", manifest.CPPCHECK_BASELINE),
+            (manifest.NOLINT_MANIFEST_NAME, manifest.NO_LINT_SUPPRESSION),
+            (manifest.CPPCHECK_SUPPRESSION_MANIFEST_NAME, manifest.CPPCHECK_SUPPRESSION),
+            (manifest.CPPCHECK_BASELINE_MANIFEST_NAME, manifest.CPPCHECK_BASELINE),
         ):
             with self.subTest(name=name):
                 status, failures = manifest.validate(manifest.DEFAULT_ROOT / name, forms)
@@ -289,7 +289,7 @@ class ProblemsTest(unittest.TestCase):
 class WriteAtomicTest(unittest.TestCase):
     def test_an_atomic_write_leaves_the_previous_version_behind(self) -> None:
         root = Path(tempfile.mkdtemp())
-        path = root / ".clang-tidy-suppressions.txt"
+        path = root / Path(manifest.NOLINT_MANIFEST_NAME).name
         path.write_text(NOLINT_TEXT, encoding="utf-8")
         document = manifest.parse(NOLINT_TEXT, manifest.NO_LINT_SUPPRESSION)
         document.replace_entries(
@@ -306,15 +306,16 @@ class WriteAtomicTest(unittest.TestCase):
 
     def test_a_write_leaves_no_temporary_file(self) -> None:
         root = Path(tempfile.mkdtemp())
-        path = root / ".cppcheck-suppressions.txt"
+        path = root / Path(manifest.CPPCHECK_SUPPRESSION_MANIFEST_NAME).name
         path.write_text(CPPCHECK_TEXT, encoding="utf-8")
         manifest.write_atomic(
             path, manifest.parse(CPPCHECK_TEXT, manifest.CPPCHECK_SUPPRESSION), root
         )
         self.assertEqual(
             [item.name for item in root.iterdir() if item.name.startswith(".")],
-            [".cppcheck-suppressions.txt"],
+            [],
         )
+        self.assertTrue(path.is_file())
 
 
 class WiringTest(unittest.TestCase):
