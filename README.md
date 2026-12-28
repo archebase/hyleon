@@ -33,7 +33,7 @@ control plane manages batch work on worker pods.
   plus LLM-powered semantic operators such as `AI_FILTER` and `AI_PROJECTION`.
 - **Embeddable with Python.** `hyleon-python` lets Python applications embed Hyleon and connect
   directly to the metadata store and object storage to read, write, and process data.
-- **Serverless execution.** Kubernetes-backed elastic worker pods scale on demand to run index
+- **Serverless execution (WIP).** Kubernetes-backed elastic worker pods scale on demand to run index
   maintenance, Lance dataset shard maintenance, and other management jobs.
 
 ## Quick start
