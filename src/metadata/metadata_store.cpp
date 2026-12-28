@@ -207,6 +207,18 @@ CREATE TABLE IF NOT EXISTS hyleon_transaction_gc_task (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hyleon_task (
+  task_id TEXT PRIMARY KEY,
+  task_type TEXT NOT NULL,
+  payload )SQL";
+  ddl += duckdb_backend ? "BLOB" : "BYTEA";
+  ddl += R"SQL( NOT NULL,
+  state TEXT NOT NULL,
+  error_message TEXT,
+  attempt INTEGER NOT NULL DEFAULT 1,
+  worker_pod TEXT,
+  result_text TEXT
+);
 CREATE TABLE IF NOT EXISTS hyleon_metadata_version (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   schema_version BIGINT NOT NULL,

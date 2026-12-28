@@ -9,7 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include "task_store_migrations.hpp"
 #include "task_store_queries.hpp"
 
 namespace hyleon::coordinator {
@@ -204,64 +203,6 @@ void TaskStore::Connect() {
 void TaskStore::EnsureConnected() {
   if (connection_ == nullptr || PQstatus(connection_) != CONNECTION_OK) {
     Connect();
-  }
-}
-
-void TaskStore::Initialize() {
-  const std::lock_guard lock(mutex_);
-  EnsureConnected();
-  PGresult* const begin = PQexec(connection_, sql::kBeginTransaction);
-  RequireStatus(begin, begin, PGRES_COMMAND_OK, "cannot begin task store migration", connection_);
-  PQclear(begin);
-  const auto rollback = [this]() {
-    PGresult* const result = PQexec(connection_, sql::kRollbackTransaction);
-    PQclear(result);
-  };
-  try {
-    PGresult* const locked = PQexec(connection_, sql::kLockTaskStoreMigrations);
-    RequireStatus(locked, locked, PGRES_TUPLES_OK, "cannot lock task store migrations",
-                  connection_);
-    PQclear(locked);
-    PGresult* const created = PQexec(connection_, sql::kCreateTaskStoreVersion);
-    RequireStatus(created, created, PGRES_COMMAND_OK, "cannot create task store version table",
-                  connection_);
-    PQclear(created);
-    PGresult* const selected = PQexec(connection_, sql::kSelectTaskStoreVersion);
-    RequireStatus(selected, selected, PGRES_TUPLES_OK, "cannot read task store schema version",
-                  connection_);
-    int64_t current_version = std::stoll(Column(selected, 0, "version"));
-    PQclear(selected);
-    for (std::size_t index = 0; index < kTaskStoreMigrationCount; index++) {
-      const TaskStoreMigration& migration = kTaskStoreMigrations[index];
-      if (migration.version <= current_version) {
-        continue;
-      }
-      PGresult* const applied = PQexec(connection_, migration.sql);
-      const ExecStatusType status = PQresultStatus(applied);
-      if (status != PGRES_COMMAND_OK && status != PGRES_TUPLES_OK) {
-        const std::string message = "cannot apply task store migration " +
-                                    std::string(migration.name) + ": " +
-                                    PQerrorMessage(connection_);
-        PQclear(applied);
-        throw TaskStoreError(message);
-      }
-      PQclear(applied);
-      const std::string version = std::to_string(migration.version);
-      const std::array<const char*, 1> values = {version.c_str()};
-      PGresult* const recorded = PQexecParams(connection_, sql::kInsertTaskStoreVersion, 1, nullptr,
-                                              values.data(), nullptr, nullptr, 0);
-      RequireStatus(recorded, recorded, PGRES_COMMAND_OK, "cannot record task store schema version",
-                    connection_);
-      PQclear(recorded);
-      current_version = migration.version;
-    }
-    PGresult* const committed = PQexec(connection_, sql::kCommitTransaction);
-    RequireStatus(committed, committed, PGRES_COMMAND_OK, "cannot commit task store migrations",
-                  connection_);
-    PQclear(committed);
-  } catch (...) {
-    rollback();
-    throw;
   }
 }
 

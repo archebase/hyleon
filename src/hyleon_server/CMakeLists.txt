@@ -3,37 +3,21 @@ include("${HYLEON_CMAKE_DIR}/hyleon_libpq.cmake")
 find_package(CURL CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 
-set(HYLEON_TASK_STORE_SQL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/sql/task_store")
+set(HYLEON_TASK_STORE_SQL_DIR "${CMAKE_SOURCE_DIR}/src/metadata/sql/task_store")
 set(HYLEON_SERVER_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${HYLEON_SERVER_GENERATED_DIR}")
 
-file(GLOB HYLEON_TASK_STORE_MIGRATION_SQL CONFIGURE_DEPENDS
-     "${HYLEON_TASK_STORE_SQL_DIR}/migrations/*.sql")
 file(GLOB HYLEON_TASK_STORE_QUERY_SQL CONFIGURE_DEPENDS
      "${HYLEON_TASK_STORE_SQL_DIR}/queries/*.sql")
 set_property(
   DIRECTORY
   APPEND
   PROPERTY CMAKE_CONFIGURE_DEPENDS
-           ${HYLEON_TASK_STORE_MIGRATION_SQL}
            ${HYLEON_TASK_STORE_QUERY_SQL}
            "${HYLEON_CMAKE_DIR}/hyleon_embed_sql.cmake")
 
 execute_process(
   COMMAND "${CMAKE_COMMAND}"
-          "-DMODE=migrations"
-          "-DINPUT_DIR=${HYLEON_TASK_STORE_SQL_DIR}/migrations"
-          "-DOUTPUT_FILE=${HYLEON_SERVER_GENERATED_DIR}/task_store_migrations.hpp"
-          -P "${HYLEON_CMAKE_DIR}/hyleon_embed_sql.cmake"
-  RESULT_VARIABLE HYLEON_TASK_STORE_MIGRATION_RESULT
-  ERROR_VARIABLE HYLEON_TASK_STORE_MIGRATION_ERROR)
-if(NOT HYLEON_TASK_STORE_MIGRATION_RESULT EQUAL 0)
-  message(FATAL_ERROR "cannot embed task store migrations: ${HYLEON_TASK_STORE_MIGRATION_ERROR}")
-endif()
-
-execute_process(
-  COMMAND "${CMAKE_COMMAND}"
-          "-DMODE=queries"
           "-DINPUT_DIR=${HYLEON_TASK_STORE_SQL_DIR}/queries"
           "-DOUTPUT_FILE=${HYLEON_SERVER_GENERATED_DIR}/task_store_queries.hpp"
           -P "${HYLEON_CMAKE_DIR}/hyleon_embed_sql.cmake"

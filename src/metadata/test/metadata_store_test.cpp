@@ -2312,9 +2312,9 @@ void VerifyRejectedSchemaVersions(StaleSchemaRegistry& stale) {
 void VerifySchemaVersionFourMigrated(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.Write(4); }).empty());
   const auto migrated = ReadRegistryState(stale.path);
-  REQUIRE((migrated.hyleon_tables == 17));
+  REQUIRE((migrated.hyleon_tables == 18));
   REQUIRE((migrated.hyleon_sequences == 6));
-  REQUIRE((migrated.schema_version == 10));
+  REQUIRE((migrated.schema_version == 11));
 }
 
 void VerifyVersionFiveLayoutMigrated(StaleSchemaRegistry& stale) {
@@ -2341,9 +2341,9 @@ void VerifyVersionFiveLayoutMigrated(StaleSchemaRegistry& stale) {
     REQUIRE((store->PurgeCatalog("migrated") == WriteResult::Changed));
   }
   const auto migrated = ReadRegistryState(stale.path);
-  REQUIRE((migrated.hyleon_tables == 17));
+  REQUIRE((migrated.hyleon_tables == 18));
   REQUIRE((migrated.hyleon_sequences == 6));
-  REQUIRE((migrated.schema_version == 10));
+  REQUIRE((migrated.schema_version == 11));
   duckdb::DuckDB database(stale.path.string());
   duckdb::Connection connection(database);
   REQUIRE((Scalar(connection,
@@ -2389,9 +2389,9 @@ void VerifyVersionFiveLayoutMigrated(StaleSchemaRegistry& stale) {
 void VerifyVersionSixLayoutMigrated(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteVersionSixLayout(); }).empty());
   const auto migrated = ReadRegistryState(stale.path);
-  REQUIRE((migrated.hyleon_tables == 17));
+  REQUIRE((migrated.hyleon_tables == 18));
   REQUIRE((migrated.hyleon_sequences == 6));
-  REQUIRE((migrated.schema_version == 10));
+  REQUIRE((migrated.schema_version == 11));
   {
     duckdb::DuckDB database(stale.path.string());
     duckdb::Connection connection(database);
@@ -2440,9 +2440,9 @@ void VerifyVersionSixLayoutMigrated(StaleSchemaRegistry& stale) {
 void VerifyVersionEightLayoutMigrated(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteVersionEightLayout(); }).empty());
   const auto migrated = ReadRegistryState(stale.path);
-  REQUIRE((migrated.hyleon_tables == 17));
+  REQUIRE((migrated.hyleon_tables == 18));
   REQUIRE((migrated.hyleon_sequences == 6));
-  REQUIRE((migrated.schema_version == 10));
+  REQUIRE((migrated.schema_version == 11));
   MetadataConfig config;
   config.backend = MetadataBackend::Duckdb;
   config.path = stale.path.string();
@@ -2465,9 +2465,9 @@ void VerifyVersionEightLayoutMigrated(StaleSchemaRegistry& stale) {
 void VerifyMissingVersionColumnAdopted(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteWithoutVersion(); }).empty());
   const auto adopted = ReadRegistryState(stale.path);
-  REQUIRE((adopted.hyleon_tables == 17));
+  REQUIRE((adopted.hyleon_tables == 18));
   REQUIRE((adopted.hyleon_sequences == 6));
-  REQUIRE((adopted.schema_version == 10));
+  REQUIRE((adopted.schema_version == 11));
 }
 
 void VerifyMissingVersionTableRefused(StaleSchemaRegistry& stale) {
@@ -2483,17 +2483,17 @@ void VerifyMissingVersionTableRefused(StaleSchemaRegistry& stale) {
 void VerifyFreshRegistryMigrated(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteFresh(); }).empty());
   const auto fresh = ReadRegistryState(stale.path);
-  REQUIRE((fresh.hyleon_tables == 17));
+  REQUIRE((fresh.hyleon_tables == 18));
   REQUIRE((fresh.hyleon_sequences == 6));
-  REQUIRE((fresh.schema_version == 10));
+  REQUIRE((fresh.schema_version == 11));
 }
 
 void VerifyLegacyVersionNineMigrated(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteLegacyVersionNineLayout(); }).empty());
   const auto migrated = ReadRegistryState(stale.path);
-  REQUIRE((migrated.hyleon_tables == 17));
+  REQUIRE((migrated.hyleon_tables == 18));
   REQUIRE((migrated.hyleon_sequences == 6));
-  REQUIRE((migrated.schema_version == 10));
+  REQUIRE((migrated.schema_version == 11));
   {
     duckdb::DuckDB database(stale.path.string());
     duckdb::Connection connection(database);
@@ -2572,8 +2572,8 @@ void VerifySecondSchemaIsNotTheRegistry(const std::filesystem::path& path) {
   REQUIRE(failure.empty());
   const auto state = ReadRegistryState(path);
   REQUIRE(state.version_table_present);
-  REQUIRE((state.schema_version == 10));
-  REQUIRE((state.hyleon_tables == 17));
+  REQUIRE((state.schema_version == 11));
+  REQUIRE((state.hyleon_tables == 18));
   REQUIRE((state.hyleon_sequences == 6));
   duckdb::DuckDB database(path.string());
   duckdb::Connection connection(database);

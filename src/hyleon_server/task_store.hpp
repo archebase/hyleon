@@ -54,7 +54,6 @@ public:
   TaskStore(TaskStore&&) = delete;
   TaskStore& operator=(TaskStore&&) = delete;
 
-  void Initialize();
   void CreateTasks(const std::vector<TaskRecord>& tasks);
   [[nodiscard]] int64_t CountQueuedTasks();
   [[nodiscard]] std::vector<TaskRecord> ListRunningTasks();

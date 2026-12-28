@@ -130,7 +130,6 @@ int RunCoordinator(hyleon::ServerConfig& config) {
           hyleon::coordinator::WorkerPodTemplate::Load(
               config.serverless.coordinator.worker_pod_template_file);
       task_store = std::make_unique<hyleon::coordinator::TaskStore>(config.metadata.dsn);
-      task_store->Initialize();
       pod_client = hyleon::coordinator::MakeKubernetesPodClient(config.serverless.coordinator);
       coordinator = std::make_unique<hyleon::coordinator::Coordinator>(
           config.serverless.coordinator, *task_store, *pod_client, std::move(pod_template));

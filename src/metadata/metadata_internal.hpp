@@ -68,7 +68,7 @@ std::unique_ptr<MetadataStore> CreatePostgresMetadataStore(const MetadataConfig&
 
 std::string MetadataSchemaDdl(MetadataBackend backend);
 
-inline constexpr int64_t kMetadataSchemaVersion = 10;
+inline constexpr int64_t kMetadataSchemaVersion = 11;
 
 inline constexpr int64_t kOldestMigratableMetadataSchemaVersion = 4;
 
@@ -147,7 +147,7 @@ struct MetadataTableRename {
   const char* new_name;
 };
 
-inline constexpr std::array<MetadataTableRename, 17> kMetadataTableRenames{{
+inline constexpr std::array<MetadataTableRename, 18> kMetadataTableRenames{{
     {"alloy_catalog", "hyleon_catalog"},
     {"alloy_schema", "hyleon_schema"},
     {"alloy_table", "hyleon_table"},
@@ -165,6 +165,7 @@ inline constexpr std::array<MetadataTableRename, 17> kMetadataTableRenames{{
     {"alloy_table_statistics", "hyleon_table_statistics"},
     {"alloy_partitioned_table", "hyleon_partitioned_table"},
     {"alloy_partition", "hyleon_partition"},
+    {"alloy_task", "hyleon_task"},
 }};
 
 struct MetadataSequenceRename {
@@ -207,7 +208,7 @@ struct MetadataColumnMigration {
   const char* definition;
 };
 
-inline constexpr std::array<MetadataColumnMigration, 16> kMetadataColumnMigrations{{
+inline constexpr std::array<MetadataColumnMigration, 17> kMetadataColumnMigrations{{
     {"hyleon_catalog", "purge_started_at", "TEXT NOT NULL DEFAULT ''"},
     {"hyleon_schema", "purge_started_at", "TEXT NOT NULL DEFAULT ''"},
     {"hyleon_table", "statistics_retention", "BIGINT NOT NULL DEFAULT 0"},
@@ -224,6 +225,7 @@ inline constexpr std::array<MetadataColumnMigration, 16> kMetadataColumnMigratio
     {"hyleon_transaction_gc_task", "claimed_by", "TEXT NOT NULL DEFAULT ''"},
     {"hyleon_transaction_gc_task", "claim_expires_at_unix_seconds", "BIGINT NOT NULL DEFAULT 0"},
     {"hyleon_transaction_participant", "write_mode", "TEXT NOT NULL DEFAULT 'base_write'"},
+    {"hyleon_task", "result_text", "TEXT"},
 }};
 
 template <class ColumnPresent, class AddColumn>

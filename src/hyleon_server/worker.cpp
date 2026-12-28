@@ -66,7 +66,6 @@ Worker::Worker(std::string metadata_dsn, WorkerConfig config, std::string pod_na
 
 void Worker::Run() {
   hyleon::coordinator::TaskStore store(metadata_dsn_);
-  store.Initialize();
   (void)std::signal(SIGINT, HandleSignal);
   (void)std::signal(SIGTERM, HandleSignal);
   auto idle_since = std::chrono::steady_clock::now();
