@@ -36,8 +36,7 @@ control plane manages batch work on worker pods.
 
 ## Quick start
 
-Prerequisites: CMake 3.28+, Ninja, a C++20 compiler, Rust from the pinned toolchain, Python 3.11+, and
-PostgreSQL 16 client/test tools. CI installs the exact toolchain on Ubuntu 24.04.
+Prerequisites: CMake 3.28+, Ninja, a C++20 compiler, Rust, Python 3.11+, and PostgreSQL 16 client tools.
 
 ```bash
 git clone --recurse-submodules https://github.com/archebase/hyleon.git
@@ -52,8 +51,7 @@ source .agent.env
 scripts/instance.sh psql
 ```
 
-The default configuration starts a loopback-only local instance with a temporary metadata file. Try a
-query:
+The local template starts a loopback-only instance. Try a query:
 
 ```sql
 CREATE TABLE telemetry (vehicle VARCHAR, speed DOUBLE);
