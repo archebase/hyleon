@@ -20,6 +20,7 @@ WHERE function_name IN (
   '__hyleon_enable_mem_wal',
   '__hyleon_set_statistics_retention',
   '__hyleon_analyze_table',
+  '__hyleon_index_list',
   '__hyleon_create_function',
   '__hyleon_drop_function',
   '__hyleon_drop_index',

@@ -298,24 +298,41 @@ unique_ptr<SelectStatement> ShowTables(const optional<string>& catalog,
 }
 
 unique_ptr<SelectStatement> ShowIndexes(const vector<string>& parts) {
+  auto text_field = [](const char* field) {
+    vector<Expr> arguments;
+    arguments.push_back(Column("range", "indexes"));
+    arguments.push_back(StringValue(field));
+    return Function("__hyleon_index_text", std::move(arguments));
+  };
+  auto bigint_field = [](const char* field) {
+    vector<Expr> arguments;
+    arguments.push_back(Column("range", "indexes"));
+    arguments.push_back(StringValue(field));
+    return Function("__hyleon_index_bigint", std::move(arguments));
+  };
   vector<Expr> list;
-  for (const char* const column :
-       {"index_name", "index_type", "columns", "rows_indexed", "size_bytes", "details"}) {
-    list.push_back(Column(column));
-  }
+  list.push_back(Aliased(text_field("index_name"), "index_name"));
+  list.push_back(Aliased(text_field("index_type"), "index_type"));
+  list.push_back(Aliased(text_field("columns"), "columns"));
+  list.push_back(Aliased(bigint_field("rows_indexed"), "rows_indexed"));
+  list.push_back(Aliased(bigint_field("size_bytes"), "size_bytes"));
+  list.push_back(Aliased(text_field("details"), "details"));
   vector<Expr> where;
   if (parts.size() == 3) {
-    where.push_back(Equal(Column("catalog_name", "indexes"), StringValue(parts[0])));
-    where.push_back(Equal(Column("schema_name", "indexes"), StringValue(parts[1])));
-    where.push_back(Equal(Column("table_name", "indexes"), StringValue(parts[2])));
+    where.push_back(Equal(text_field("catalog_name"), StringValue(parts[0])));
+    where.push_back(Equal(text_field("schema_name"), StringValue(parts[1])));
+    where.push_back(Equal(text_field("table_name"), StringValue(parts[2])));
   } else if (parts.size() == 2) {
-    where.push_back(Equal(Column("schema_name", "indexes"), StringValue(parts[0])));
-    where.push_back(Equal(Column("table_name", "indexes"), StringValue(parts[1])));
+    where.push_back(Equal(text_field("schema_name"), StringValue(parts[0])));
+    where.push_back(Equal(text_field("table_name"), StringValue(parts[1])));
   } else {
-    where.push_back(Equal(Column("table_name", "indexes"), StringValue(parts[0])));
+    where.push_back(Equal(text_field("table_name"), StringValue(parts[0])));
   }
+  vector<Expr> range_arguments;
+  range_arguments.push_back(IntegerValue(0));
+  range_arguments.push_back(Function("__hyleon_index_count", vector<Expr>()));
   auto node =
-      MakeSelect(std::move(list), TableFunction("__hyleon_index_list", vector<Expr>(), "indexes"),
+      MakeSelect(std::move(list), TableFunction("range", std::move(range_arguments), "indexes"),
                  And(std::move(where)));
   OrderByColumn(*node, "index_name");
   return SelectStatementOf(std::move(node));

@@ -52,27 +52,28 @@ TEST_CASE("CREATE INDEX modes mirror manifest coverage into metadata", "[increme
   PlanFixture fixture("incremental_index_modes");
   auto& db = fixture.Db();
   fixture.CreateCatalog("inc", "CREATE TABLE inc.public.events (id BIGINT, label VARCHAR)");
+  fixture.InstallIndexListViews();
   Execute(db, "INSERT INTO inc.public.events VALUES (1, 'a'), (2, 'b')");
   Execute(db, "INSERT INTO inc.public.events VALUES (3, 'c'), (4, 'd')");
 
   RequireCreateIndexSuccess(db, "CREATE INDEX idx ON inc.public.events USING BTREE (id)", "create");
 
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __hyleon_index_list() WHERE index_name = 'idx' "
+                       "SELECT count(*) FROM __test_index_list WHERE index_name = 'idx' "
                        "AND dataset_version > 0 AND rows_indexed = 4 AND size_bytes >= 0 "
                        "AND len(uncovered_fragments) = 0") == 1));
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __hyleon_index_list('tables') WHERE table_name = "
+                       "SELECT count(*) FROM __test_table_list WHERE table_name = "
                        "'events' AND dataset_version > 0 AND len(fragments) >= 1") == 1));
 
   Execute(db, "INSERT INTO inc.public.events VALUES (5, 'e')");
   RequireCreateIndexSuccess(
       db,
       "CREATE INDEX idx WITH (mode = 'append') FROM (SELECT unnest(uncovered_fragments) AS "
-      "fragment_id FROM __hyleon_index_list() WHERE index_name = 'idx')",
+      "fragment_id FROM __test_index_list WHERE index_name = 'idx')",
       "append");
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __hyleon_index_list() WHERE index_name = 'idx' "
+                       "SELECT count(*) FROM __test_index_list WHERE index_name = 'idx' "
                        "AND len(uncovered_fragments) = 0 AND rows_indexed = 5") == 1));
 
   RequireCreateIndexSuccess(db, "CREATE INDEX idx WITH (mode = 'append')", "append");
@@ -95,6 +96,7 @@ TEST_CASE("CREATE INDEX append with an explicit fragment query", "[incremental_i
   PlanFixture fixture("incremental_index_append_from");
   auto& db = fixture.Db();
   fixture.CreateRegistryDatabase("inc");
+  fixture.InstallIndexListViews();
   Execute(db, "COPY (SELECT 1::BIGINT AS id, 'a'::VARCHAR AS label UNION ALL SELECT 2, 'b') TO " +
                   fixture.Quoted("lake/events.lance") + " (FORMAT lance, mode 'overwrite')");
   Execute(db, "COPY (SELECT 3::BIGINT AS id, 'c'::VARCHAR AS label) TO " +
@@ -104,23 +106,21 @@ TEST_CASE("CREATE INDEX append with an explicit fragment query", "[incremental_i
   RequireCreateIndexSuccess(db,
                             "CREATE INDEX partial_idx ON inc.public.events USING BTREE (id) "
                             "WITH (mode = 'append', max_rows_per_segment = 1) FROM (SELECT "
-                            "unnest(fragments) AS fragment_id FROM __hyleon_index_list('tables') "
+                            "unnest(fragments) AS fragment_id FROM __test_table_list "
                             "WHERE table_name = 'events' ORDER BY 1 LIMIT 1)",
                             "append");
-  REQUIRE(
-      (ScalarCount(db,
-                   "SELECT count(*) FROM __hyleon_index_list() WHERE index_name = 'partial_idx' "
-                   "AND len(covered_fragments) >= 1 AND len(uncovered_fragments) >= 1") == 1));
+  REQUIRE((ScalarCount(db,
+                       "SELECT count(*) FROM __test_index_list WHERE index_name = 'partial_idx' "
+                       "AND len(covered_fragments) >= 1 AND len(uncovered_fragments) >= 1") == 1));
 
   RequireCreateIndexSuccess(
       db,
       "CREATE INDEX partial_idx WITH (mode = 'append') FROM (SELECT unnest(uncovered_fragments) "
-      "FROM __hyleon_index_list() WHERE index_name = 'partial_idx')",
+      "FROM __test_index_list WHERE index_name = 'partial_idx')",
       "append");
-  REQUIRE(
-      (ScalarCount(db,
-                   "SELECT count(*) FROM __hyleon_index_list() WHERE index_name = 'partial_idx' "
-                   "AND len(uncovered_fragments) = 0 AND rows_indexed = 3") == 1));
+  REQUIRE((ScalarCount(db,
+                       "SELECT count(*) FROM __test_index_list WHERE index_name = 'partial_idx' "
+                       "AND len(uncovered_fragments) = 0 AND rows_indexed = 3") == 1));
 
   RequireErrorContains(
       db, "CREATE INDEX partial_idx WITH (mode = 'append') FROM (SELECT 999999::BIGINT)",
@@ -136,13 +136,14 @@ TEST_CASE("CREATE INDEX definition doubles quotes in names and params", "[increm
   PlanFixture fixture("incremental_index_definition_quotes");
   auto& db = fixture.Db();
   fixture.CreateCatalog("inc", "CREATE TABLE inc.public.events (id BIGINT, label VARCHAR)");
+  fixture.InstallIndexListViews();
   Execute(db, "INSERT INTO inc.public.events VALUES (1, 'a')");
 
   RequireCreateIndexSuccess(
       db,
       R"sql(CREATE INDEX idx ON inc.public.events USING INVERTED (label) WITH (params = '{"custom_stop_words": ["it''s"]}'))sql",
       "create");
-  REQUIRE((ScalarCount(db, R"sql(SELECT count(*) FROM __hyleon_index_list()
+  REQUIRE((ScalarCount(db, R"sql(SELECT count(*) FROM __test_index_list
           WHERE definition =
           'CREATE INDEX "idx" ON "public"."events" USING INVERTED (label) WITH (params = ''{"custom_stop_words": ["it''''s"]}'')')sql") ==
            1));
@@ -152,6 +153,7 @@ TEST_CASE("CREATE INDEX rejects invalid mode option combinations", "[incremental
   PlanFixture fixture("incremental_index_invalid_options");
   auto& db = fixture.Db();
   fixture.CreateCatalog("inc", "CREATE TABLE inc.public.events (id BIGINT, label VARCHAR)");
+  fixture.InstallIndexListViews();
   Execute(db, "INSERT INTO inc.public.events VALUES (1, 'a')");
 
   RequireErrorContains(db,
@@ -177,6 +179,7 @@ TEST_CASE("CREATE INDEX refuses a target that is not a Lance table", "[increment
   PlanFixture fixture("incremental_index_non_lance_target");
   auto& db = fixture.Db();
   fixture.CreateCatalog("inc", "CREATE TABLE inc.public.events (id BIGINT)");
+  fixture.InstallIndexListViews();
   Execute(db, "INSERT INTO inc.public.events VALUES (1)");
   Execute(db, "CREATE VIEW inc.public.event_view AS SELECT 1 AS id");
   Execute(db, "CREATE TABLE memory.main.plain_events (id BIGINT)");
@@ -206,23 +209,24 @@ TEST_CASE("CREATE INDEX stores one canonical index type for every USING spelling
   PlanFixture fixture("incremental_index_type_spellings");
   auto& db = fixture.Db();
   fixture.CreateCatalog("inc", "CREATE TABLE inc.public.events (id BIGINT, label VARCHAR)");
+  fixture.InstallIndexListViews();
   Execute(db, "INSERT INTO inc.public.events VALUES (1, 'a')");
 
   RequireCreateIndexSuccess(db, "CREATE INDEX art_idx ON inc.public.events USING art (id)",
                             "create");
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __hyleon_index_list() WHERE index_name = "
+                       "SELECT count(*) FROM __test_index_list WHERE index_name = "
                        "'art_idx' AND index_type = 'BTREE'") == 1));
 
   RequireCreateIndexSuccess(db, "CREATE INDEX lower_idx ON inc.public.events USING \"btree\" (id)",
                             "create");
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __hyleon_index_list() WHERE index_name = "
+                       "SELECT count(*) FROM __test_index_list WHERE index_name = "
                        "'lower_idx' AND index_type = 'BTREE'") == 1));
 
   RequireCreateIndexSuccess(
       db, "CREATE INDEX inverted_idx ON inc.public.events USING \"inverted\" (label)", "create");
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __hyleon_index_list() WHERE index_name = "
+                       "SELECT count(*) FROM __test_index_list WHERE index_name = "
                        "'inverted_idx' AND index_type = 'INVERTED'") == 1));
 }

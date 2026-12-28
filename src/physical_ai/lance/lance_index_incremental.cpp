@@ -496,15 +496,12 @@ struct LanceIndexApplyState final : public GlobalTableFunctionState {
   }
 };
 
-unique_ptr<LanceIndexApplyBindData> BindLanceIndexApply(
-    ClientContext& context, const vector<Value>& scalars,
-    const vector<LogicalType>& input_table_types, vector<LogicalType>& return_types,
-    vector<Identifier>& names) {
+unique_ptr<LanceIndexApplyBindData> BindLanceIndexApply(ClientContext& context,
+                                                        const vector<Value>& scalars,
+                                                        vector<LogicalType>& return_types,
+                                                        vector<Identifier>& names) {
   if (scalars.size() != 12) {
     throw BinderException("CREATE INDEX plan requires 12 scalar inputs");
-  }
-  if (input_table_types.size() != 1 || !input_table_types[0].IsIntegral()) {
-    throw BinderException("FROM clause must return exactly one integer fragment_id column");
   }
   auto arg = [&](idx_t idx) -> const Value& {
     if (scalars[idx].IsNull()) {
@@ -912,11 +909,13 @@ unique_ptr<LogicalOperator> LanceIndexCreatePlanBindOperator(ClientContext& cont
     statement = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
   }
 
+  vector<LogicalType> return_types;
+  auto bind_data = BindLanceIndexApply(context, input.inputs, return_types, return_names);
   auto binder = Binder::CreateBinder(context, input.binder.get());
   auto child = binder->Bind(*statement->node);
-  vector<LogicalType> return_types;
-  auto bind_data =
-      BindLanceIndexApply(context, input.inputs, child.types, return_types, return_names);
+  if (child.types.size() != 1 || !child.types[0].IsIntegral()) {
+    throw BinderException("FROM clause must return exactly one integer fragment_id column");
+  }
   auto function = LanceIndexApplyTableFunction();
   auto get = make_uniq<LogicalGet>(bind_index, BoundTableFunction(function), std::move(bind_data),
                                    std::move(return_types), return_names);

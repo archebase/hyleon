@@ -64,7 +64,7 @@ void SeedIndexFragments(PlanFixture& fixture, const std::string& database,
 
 std::string TableFragmentIds(PlanFixture& fixture, const std::string& database) {
   auto result = fixture.Db().Query(
-      "SELECT CAST(fragments AS VARCHAR) FROM __hyleon_index_list('tables') "
+      "SELECT CAST(fragments AS VARCHAR) FROM __test_table_list "
       "WHERE catalog_name = '" +
       database + "'");
   REQUIRE_FALSE(result->HasError());
@@ -77,7 +77,7 @@ std::vector<std::string> IndexFragmentIds(PlanFixture& fixture, const std::strin
                                           const std::string& index_name) {
   auto result = fixture.Db().Query(
       "SELECT CAST(covered_fragments AS VARCHAR), CAST(uncovered_fragments AS VARCHAR) "
-      "FROM __hyleon_index_list() WHERE catalog_name = '" +
+      "FROM __test_index_list WHERE catalog_name = '" +
       database + "' AND index_name = '" + index_name + "'");
   REQUIRE_FALSE(result->HasError());
   auto rows = hyleon::testing::Rows(*result);
@@ -87,10 +87,11 @@ std::vector<std::string> IndexFragmentIds(PlanFixture& fixture, const std::strin
 
 }
 
-TEST_CASE("__hyleon_index_list reads fragment ids from a table's fragments JSON array",
+TEST_CASE("the index registry view reads fragment ids from a table's fragments JSON array",
           "[index_fragment_ids]") {
   PlanFixture fixture("index_fragment_ids_reads_array");
   fixture.CreateCatalog("reg", "CREATE TABLE reg.public.events (id BIGINT, label VARCHAR)");
+  fixture.InstallIndexListViews();
   Execute(fixture.Db(), "INSERT INTO reg.public.events VALUES (1, 'a'), (2, 'b')");
 
   SeedTableFragments(fixture, "reg", "events", R"([{"fragment_id":7,"num_rows":2}])");
@@ -100,10 +101,11 @@ TEST_CASE("__hyleon_index_list reads fragment ids from a table's fragments JSON 
   REQUIRE((TableFragmentIds(fixture, "reg") == "[3, 11]"));
 }
 
-TEST_CASE("__hyleon_index_list returns no fragment ids for empty or malformed fragments JSON",
+TEST_CASE("the index registry view returns no fragment ids for empty or malformed fragments JSON",
           "[index_fragment_ids]") {
   PlanFixture fixture("index_fragment_ids_malformed");
   fixture.CreateCatalog("reg", "CREATE TABLE reg.public.events (id BIGINT, label VARCHAR)");
+  fixture.InstallIndexListViews();
   Execute(fixture.Db(), "INSERT INTO reg.public.events VALUES (1, 'a')");
 
   SeedTableFragments(fixture, "reg", "events", "[]");
@@ -116,10 +118,11 @@ TEST_CASE("__hyleon_index_list returns no fragment ids for empty or malformed fr
   REQUIRE((TableFragmentIds(fixture, "reg") == "[]"));
 }
 
-TEST_CASE("__hyleon_index_list skips object items whose fragment_id is not an integer",
+TEST_CASE("the index registry view skips object items whose fragment_id is not an integer",
           "[index_fragment_ids]") {
   PlanFixture fixture("index_fragment_ids_non_integer");
   fixture.CreateCatalog("reg", "CREATE TABLE reg.public.events (id BIGINT, label VARCHAR)");
+  fixture.InstallIndexListViews();
   Execute(fixture.Db(), "INSERT INTO reg.public.events VALUES (1, 'a')");
 
   SeedTableFragments(fixture, "reg", "events", R"([{"fragment_id":4},{"fragment_id":"5"}])");
@@ -129,10 +132,11 @@ TEST_CASE("__hyleon_index_list skips object items whose fragment_id is not an in
   REQUIRE((TableFragmentIds(fixture, "reg") == "[7]"));
 }
 
-TEST_CASE("__hyleon_index_list reads covered and uncovered fragment ids from number arrays",
+TEST_CASE("the index registry view reads covered and uncovered fragment ids from number arrays",
           "[index_fragment_ids]") {
   PlanFixture fixture("index_fragment_ids_number_array");
   fixture.CreateCatalog("reg", "CREATE TABLE reg.public.events (id BIGINT, label VARCHAR)");
+  fixture.InstallIndexListViews();
   Execute(fixture.Db(), "INSERT INTO reg.public.events VALUES (1, 'a')");
   SeedIndexFragments(fixture, "reg", "events", "idx", "[1, 4]", "[7]");
   const auto fragments = IndexFragmentIds(fixture, "reg", "idx");

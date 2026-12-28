@@ -6,8 +6,10 @@
 #include "duckdb/execution/index/index_type.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -19,7 +21,7 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parsed_data/create_index_info.hpp"
-#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
@@ -40,7 +42,6 @@
 #include "pgwire/sql_quote.hpp"
 #include "positional_arguments.hpp"
 #include "string_util.hpp"
-#include "value_row_emitter.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -392,16 +393,6 @@ void LanceDropIndexFunc(ClientContext& context, TableFunctionInput& data, DataCh
   output.SetChildCardinality(0);
 }
 
-struct LanceIndexRowsGlobalState final : public GlobalTableFunctionState {
-  vector<vector<Value>> rows;
-  idx_t offset = 0;
-};
-
-struct HyleonIndexListBindData final : public TableFunctionData {
-  bool include_deleted = false;
-  bool table_mode = false;
-};
-
 bool ReadJSONFragmentId(duckdb_yyjson::yyjson_val* value, int64_t& fragment_id) {
   if (value == nullptr || !duckdb_yyjson::yyjson_is_int(value)) {
     return false;
@@ -437,91 +428,17 @@ vector<Value> ParseFragmentIds(const string& json) {
   return result;
 }
 
-unique_ptr<FunctionData> HyleonIndexListBind([[maybe_unused]] ClientContext& context,
-                                             TableFunctionBindInput& input,
-                                             vector<LogicalType>& return_types,
-                                             vector<Identifier>& names) {
-  if (input.inputs.size() > 1) {
-    throw BinderException("__hyleon_index_list takes at most one input");
-  }
-  bool table_mode = false;
-  if (input.inputs.size() == 1) {
-    if (input.inputs[0].IsNull() ||
-        hyleon::pgwire::FoldAscii(
-            input.inputs[0].DefaultCastAs(LogicalType::VARCHAR).GetValue<string>()) != "tables") {
-      throw BinderException("__hyleon_index_list only accepts 'tables' as an argument");
-    }
-    table_mode = true;
-  }
+vector<vector<Value>> BuildLanceIndexRows(ClientContext& context, bool table_mode) {
   if (!MetadataStoreConfigured(context)) {
-    throw CatalogException("__hyleon_index_list requires the metadata store to be configured");
+    throw CatalogException("the catalog registry requires the metadata store to be configured");
   }
-
-  if (table_mode) {
-    return_types = {LogicalType::VARCHAR,
-                    LogicalType::VARCHAR,
-                    LogicalType::VARCHAR,
-                    LogicalType::BIGINT,
-                    LogicalType::VARCHAR,
-                    LogicalType::BIGINT,
-                    LogicalType::LIST(LogicalType::BIGINT)};
-    names = {Identifier("catalog_name"), Identifier("schema_name"), Identifier("table_name"),
-             Identifier("table_id"),     Identifier("location"),    Identifier("dataset_version"),
-             Identifier("fragments")};
-    auto result = make_uniq<HyleonIndexListBindData>();
-    result->table_mode = true;
-    return result;
-  }
-
-  return_types = {LogicalType::VARCHAR,
-                  LogicalType::VARCHAR,
-                  LogicalType::VARCHAR,
-                  LogicalType::BIGINT,
-                  LogicalType::BIGINT,
-                  LogicalType::VARCHAR,
-                  LogicalType::VARCHAR,
-                  LogicalType::VARCHAR,
-                  LogicalType::VARCHAR,
-                  LogicalType::BIGINT,
-                  LogicalType::BIGINT,
-                  LogicalType::VARCHAR,
-                  LogicalType::BOOLEAN,
-                  LogicalType::VARCHAR,
-                  LogicalType::BIGINT,
-                  LogicalType::VARCHAR,
-                  LogicalType::LIST(LogicalType::BIGINT),
-                  LogicalType::LIST(LogicalType::BIGINT)};
-  names = {Identifier("catalog_name"),
-           Identifier("schema_name"),
-           Identifier("table_name"),
-           Identifier("table_id"),
-           Identifier("index_id"),
-           Identifier("index_name"),
-           Identifier("index_type"),
-           Identifier("columns"),
-           Identifier("params"),
-           Identifier("rows_indexed"),
-           Identifier("size_bytes"),
-           Identifier("details"),
-           Identifier("deleted"),
-           Identifier("definition"),
-           Identifier("dataset_version"),
-           Identifier("metadata"),
-           Identifier("covered_fragments"),
-           Identifier("uncovered_fragments")};
-  return make_uniq<HyleonIndexListBindData>();
-}
-
-unique_ptr<GlobalTableFunctionState> HyleonIndexListInit(ClientContext& context,
-                                                         TableFunctionInitInput& input) {
-  auto state = make_uniq<LanceIndexRowsGlobalState>();
   auto& store = GetMetadataStore(context);
-  const auto& bind_data = input.bind_data->Cast<HyleonIndexListBindData>();
-  if (bind_data.table_mode) {
+  vector<vector<Value>> rows;
+  if (table_mode) {
     for (const auto& catalog : store.ListCatalogs()) {
       for (const auto& schema : store.ListSchemas(catalog.id)) {
         for (const auto& table : store.ListTables(schema.id)) {
-          state->rows.push_back(
+          rows.push_back(
               {Value(catalog.name), Value(schema.name), Value(table.name), Value::BIGINT(table.id),
                Value(LanceResolveRegistryLocation(catalog.location, table.location)),
                Value::BIGINT(table.dataset_version),
@@ -529,7 +446,7 @@ unique_ptr<GlobalTableFunctionState> HyleonIndexListInit(ClientContext& context,
         }
       }
     }
-    return state;
+    return rows;
   }
   const auto snapshot_tsn = LanceEnsureRegistrySnapshot(context, store);
   const auto indexes =
@@ -543,7 +460,7 @@ unique_ptr<GlobalTableFunctionState> HyleonIndexListInit(ClientContext& context,
     const auto& schema = resolved.schema;
     const auto& catalog = resolved.catalog;
     const auto details = index.details_json.empty() ? string("{}") : index.details_json;
-    state->rows.push_back(
+    rows.push_back(
         {Value(catalog.name), Value(schema.name), Value(table.name), Value::BIGINT(table.id),
          Value::BIGINT(index.id), Value(index.name), Value(index.index_type),
          Value(physical_ai::DecodeIndexColumnsJson(index.columns_json)), Value(index.params_json),
@@ -553,27 +470,255 @@ unique_ptr<GlobalTableFunctionState> HyleonIndexListInit(ClientContext& context,
          Value::LIST(LogicalType::BIGINT, ParseFragmentIds(index.covered_fragments_json)),
          Value::LIST(LogicalType::BIGINT, ParseFragmentIds(index.uncovered_fragments_json))});
   }
-  return state;
+  return rows;
 }
 
-void LanceIndexRowsFunc([[maybe_unused]] ClientContext& context, TableFunctionInput& data,
-                        DataChunk& output) {
-  auto& state = data.global_state->Cast<LanceIndexRowsGlobalState>();
-  physical_ai::EmitValueRows(output, state.rows, state.offset, "__hyleon_index_list");
+class LanceIndexListQueryState final : public ClientContextState {
+public:
+  void QueryBegin(ClientContext&) override {
+    table_rows.reset();
+    index_rows.reset();
+  }
+
+  const vector<vector<Value>>& TableRows(ClientContext& context) {
+    if (!table_rows) {
+      table_rows = BuildLanceIndexRows(context, true);
+    }
+    return *table_rows;
+  }
+
+  const vector<vector<Value>>& IndexRows(ClientContext& context) {
+    if (!index_rows) {
+      index_rows = BuildLanceIndexRows(context, false);
+    }
+    return *index_rows;
+  }
+
+private:
+  optional<vector<vector<Value>>> table_rows;
+  optional<vector<vector<Value>>> index_rows;
+};
+
+LanceIndexListQueryState& IndexListState(ClientContext& context) {
+  return *context.registered_state->GetOrCreate<LanceIndexListQueryState>(
+      "hyleon_index_list_state");
 }
 
-TableFunction HyleonIndexListTableFunction() {
-  auto function = TableFunction("__hyleon_index_list", {}, LanceIndexRowsFunc, HyleonIndexListBind,
-                                HyleonIndexListInit);
-  function.projection_pushdown = false;
+optional<idx_t> LanceIndexTextColumn(const string& field, bool table_mode) {
+  if (table_mode) {
+    if (field == "catalog_name") {
+      return 0;
+    }
+    if (field == "schema_name") {
+      return 1;
+    }
+    if (field == "table_name") {
+      return 2;
+    }
+    if (field == "location") {
+      return 4;
+    }
+    return nullopt;
+  }
+  if (field == "catalog_name") {
+    return 0;
+  }
+  if (field == "schema_name") {
+    return 1;
+  }
+  if (field == "table_name") {
+    return 2;
+  }
+  if (field == "index_name") {
+    return 5;
+  }
+  if (field == "index_type") {
+    return 6;
+  }
+  if (field == "columns") {
+    return 7;
+  }
+  if (field == "params") {
+    return 8;
+  }
+  if (field == "details") {
+    return 11;
+  }
+  if (field == "definition") {
+    return 13;
+  }
+  if (field == "metadata") {
+    return 15;
+  }
+  return nullopt;
+}
+
+optional<idx_t> LanceIndexBigintColumn(const string& field, bool table_mode) {
+  if (table_mode) {
+    if (field == "table_id") {
+      return 3;
+    }
+    if (field == "dataset_version") {
+      return 5;
+    }
+    return nullopt;
+  }
+  if (field == "table_id") {
+    return 3;
+  }
+  if (field == "index_id") {
+    return 4;
+  }
+  if (field == "rows_indexed") {
+    return 9;
+  }
+  if (field == "size_bytes") {
+    return 10;
+  }
+  if (field == "deleted") {
+    return 12;
+  }
+  if (field == "dataset_version") {
+    return 14;
+  }
+  return nullopt;
+}
+
+optional<idx_t> LanceIndexFragmentsColumn(const string& field) {
+  if (field == "covered_fragments") {
+    return 16;
+  }
+  if (field == "uncovered_fragments") {
+    return 17;
+  }
+  return nullopt;
+}
+
+ScalarFunction MakeLanceIndexCountFunction(const char* name, bool table_mode) {
+  ScalarFunction function(Identifier(name), {}, LogicalType::BIGINT,
+                          [table_mode](DataChunk& args, ExpressionState& state, Vector& result) {
+                            (void)args;
+                            auto& context = state.GetContext();
+                            const auto& rows = table_mode
+                                                   ? IndexListState(context).TableRows(context)
+                                                   : IndexListState(context).IndexRows(context);
+                            result.SetValue(0, Value::BIGINT(static_cast<int64_t>(rows.size())));
+                          });
+  function.SetStability(FunctionStability::VOLATILE);
+  function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+  function.SetFallible();
   return function;
 }
 
-TableFunction HyleonTableListTableFunction() {
-  auto function = TableFunction("__hyleon_index_list", {LogicalType::VARCHAR}, LanceIndexRowsFunc,
-                                HyleonIndexListBind, HyleonIndexListInit);
-  function.projection_pushdown = false;
+ScalarFunction MakeLanceIndexTextFunction(const char* name, bool table_mode) {
+  ScalarFunction function(
+      Identifier(name), {LogicalType::BIGINT, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+      [table_mode](DataChunk& args, ExpressionState& state, Vector& result) {
+        auto& context = state.GetContext();
+        const auto& rows = table_mode ? IndexListState(context).TableRows(context)
+                                      : IndexListState(context).IndexRows(context);
+        for (idx_t row = 0; row < args.size(); row++) {
+          const auto index = args.GetValue(0, row);
+          const auto field = args.GetValue(1, row);
+          if (index.IsNull() || field.IsNull()) {
+            result.SetValue(row, Value(LogicalType::VARCHAR));
+            continue;
+          }
+          const auto idx = index.GetValue<int64_t>();
+          const auto column = LanceIndexTextColumn(field.GetValue<string>(), table_mode);
+          if (idx < 0 || static_cast<size_t>(idx) >= rows.size() || !column.has_value() ||
+              *column >= rows[static_cast<size_t>(idx)].size()) {
+            result.SetValue(row, Value(LogicalType::VARCHAR));
+            continue;
+          }
+          result.SetValue(row, rows[static_cast<size_t>(idx)][*column]);
+        }
+      });
+  function.SetStability(FunctionStability::VOLATILE);
+  function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+  function.SetFallible();
   return function;
+}
+
+ScalarFunction MakeLanceIndexBigintFunction(const char* name, bool table_mode) {
+  ScalarFunction function(
+      Identifier(name), {LogicalType::BIGINT, LogicalType::VARCHAR}, LogicalType::BIGINT,
+      [table_mode](DataChunk& args, ExpressionState& state, Vector& result) {
+        auto& context = state.GetContext();
+        const auto& rows = table_mode ? IndexListState(context).TableRows(context)
+                                      : IndexListState(context).IndexRows(context);
+        for (idx_t row = 0; row < args.size(); row++) {
+          const auto index = args.GetValue(0, row);
+          const auto field = args.GetValue(1, row);
+          if (index.IsNull() || field.IsNull()) {
+            result.SetValue(row, Value(LogicalType::BIGINT));
+            continue;
+          }
+          const auto idx = index.GetValue<int64_t>();
+          const auto field_name = field.GetValue<string>();
+          const auto column = LanceIndexBigintColumn(field_name, table_mode);
+          if (idx < 0 || static_cast<size_t>(idx) >= rows.size() || !column.has_value()) {
+            result.SetValue(row, Value(LogicalType::BIGINT));
+            continue;
+          }
+          const auto& value = rows[static_cast<size_t>(idx)][*column];
+          if (!table_mode && field_name == "deleted") {
+            result.SetValue(row, Value::BIGINT(value.GetValue<bool>() ? 1 : 0));
+          } else {
+            result.SetValue(row, value);
+          }
+        }
+      });
+  function.SetStability(FunctionStability::VOLATILE);
+  function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+  function.SetFallible();
+  return function;
+}
+
+ScalarFunction MakeLanceIndexFragmentsFunction(const char* name, bool table_mode) {
+  vector<LogicalType> arguments = {LogicalType::BIGINT};
+  if (!table_mode) {
+    arguments.push_back(LogicalType::VARCHAR);
+  }
+  ScalarFunction function(
+      Identifier(name), std::move(arguments), LogicalType::LIST(LogicalType::BIGINT),
+      [table_mode](DataChunk& args, ExpressionState& state, Vector& result) {
+        auto& context = state.GetContext();
+        const auto& rows = table_mode ? IndexListState(context).TableRows(context)
+                                      : IndexListState(context).IndexRows(context);
+        for (idx_t row = 0; row < args.size(); row++) {
+          const auto index = args.GetValue(0, row);
+          if (index.IsNull()) {
+            result.SetValue(row, Value(LogicalType::LIST(LogicalType::BIGINT)));
+            continue;
+          }
+          const auto idx = index.GetValue<int64_t>();
+          optional<idx_t> column;
+          if (table_mode) {
+            column = 6;
+          } else {
+            const auto field = args.GetValue(1, row);
+            if (!field.IsNull()) {
+              column = LanceIndexFragmentsColumn(field.GetValue<string>());
+            }
+          }
+          if (idx < 0 || static_cast<size_t>(idx) >= rows.size() || !column.has_value()) {
+            result.SetValue(row, Value(LogicalType::LIST(LogicalType::BIGINT)));
+            continue;
+          }
+          result.SetValue(row, rows[static_cast<size_t>(idx)][*column]);
+        }
+      });
+  function.SetStability(FunctionStability::VOLATILE);
+  function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+  function.SetFallible();
+  return function;
+}
+
+void RegisterLanceIndexScalar(ExtensionLoader& loader, ScalarFunction function) {
+  CreateScalarFunctionInfo info(std::move(function));
+  info.internal = true;
+  loader.RegisterFunction(std::move(info));
 }
 
 TableFunction LanceDropIndexNamedTableFunction() {
@@ -769,12 +914,16 @@ void RegisterLanceIndex([[maybe_unused]] DBConfig& config, ExtensionLoader& load
   physical_ai::InstallStatementParserExtension(
       physical_ai::StatementParserExtension(LanceIndexPlan), LanceIndexPlan);
 
-  TableFunctionSet index_list_set("__hyleon_index_list");
-  index_list_set.AddFunction(HyleonIndexListTableFunction());
-  index_list_set.AddFunction(HyleonTableListTableFunction());
-  CreateTableFunctionInfo index_list_info(std::move(index_list_set));
-  index_list_info.internal = true;
-  loader.RegisterFunction(std::move(index_list_info));
+  RegisterLanceIndexScalar(loader, MakeLanceIndexCountFunction("__hyleon_index_count", false));
+  RegisterLanceIndexScalar(loader, MakeLanceIndexCountFunction("__hyleon_table_count", true));
+  RegisterLanceIndexScalar(loader, MakeLanceIndexTextFunction("__hyleon_index_text", false));
+  RegisterLanceIndexScalar(loader, MakeLanceIndexTextFunction("__hyleon_table_text", true));
+  RegisterLanceIndexScalar(loader, MakeLanceIndexBigintFunction("__hyleon_index_bigint", false));
+  RegisterLanceIndexScalar(loader, MakeLanceIndexBigintFunction("__hyleon_table_bigint", true));
+  RegisterLanceIndexScalar(loader,
+                           MakeLanceIndexFragmentsFunction("__hyleon_index_fragments", false));
+  RegisterLanceIndexScalar(loader,
+                           MakeLanceIndexFragmentsFunction("__hyleon_table_fragments", true));
 }
 
 namespace {

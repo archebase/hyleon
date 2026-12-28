@@ -329,38 +329,53 @@ const char* const kEmptyIndexSelect =
     "NULL::VARCHAR AS details, NULL::VARCHAR AS definition WHERE false";
 
 const char* const kIndexListSelect =
-    "SELECT CAST(catalog_name AS VARCHAR) AS catalog_name, "
-    "CAST(schema_name AS VARCHAR) AS schema_name, CAST(table_name AS VARCHAR) AS table_name, "
-    "CAST(table_id AS BIGINT) AS table_id, CAST(index_id AS BIGINT) AS index_id, "
-    "CAST(index_name AS VARCHAR) AS index_name, CAST(index_type AS VARCHAR) AS index_type, "
-    "CAST(columns AS VARCHAR) AS columns, CAST(params AS VARCHAR) AS params, "
-    "CAST(rows_indexed AS BIGINT) AS rows_indexed, CAST(size_bytes AS BIGINT) AS size_bytes, "
-    "CAST(details AS VARCHAR) AS details, CAST(definition AS VARCHAR) AS definition "
-    "FROM __hyleon_index_list()";
+    "SELECT CAST(__hyleon_index_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
+    "CAST(__hyleon_index_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
+    "CAST(__hyleon_index_text(index, 'table_name') AS VARCHAR) AS table_name, "
+    "CAST(__hyleon_index_bigint(index, 'table_id') AS BIGINT) AS table_id, "
+    "CAST(__hyleon_index_bigint(index, 'index_id') AS BIGINT) AS index_id, "
+    "CAST(__hyleon_index_text(index, 'index_name') AS VARCHAR) AS index_name, "
+    "CAST(__hyleon_index_text(index, 'index_type') AS VARCHAR) AS index_type, "
+    "CAST(__hyleon_index_text(index, 'columns') AS VARCHAR) AS columns, "
+    "CAST(__hyleon_index_text(index, 'params') AS VARCHAR) AS params, "
+    "CAST(__hyleon_index_bigint(index, 'rows_indexed') AS BIGINT) AS rows_indexed, "
+    "CAST(__hyleon_index_bigint(index, 'size_bytes') AS BIGINT) AS size_bytes, "
+    "CAST(__hyleon_index_text(index, 'details') AS VARCHAR) AS details, "
+    "CAST(__hyleon_index_text(index, 'definition') AS VARCHAR) AS definition "
+    "FROM range(0, __hyleon_index_count()) AS indexes(index)";
 
 const char* const kHyleonIndexViewSelect =
-    "SELECT CAST(catalog_name AS VARCHAR) AS catalog_name, "
-    "CAST(schema_name AS VARCHAR) AS schema_name, CAST(table_name AS VARCHAR) AS table_name, "
-    "CAST(table_id AS BIGINT) AS table_id, CAST(index_id AS BIGINT) AS index_id, "
-    "CAST(index_name AS VARCHAR) AS index_name, CAST(index_type AS VARCHAR) AS index_type, "
-    "CAST(columns AS VARCHAR) AS columns, CAST(params AS VARCHAR) AS params, "
-    "CAST(rows_indexed AS BIGINT) AS rows_indexed, CAST(size_bytes AS BIGINT) AS size_bytes, "
-    "CAST(details AS VARCHAR) AS details, CAST(definition AS VARCHAR) AS definition, "
-    "CAST(dataset_version AS BIGINT) AS dataset_version, "
-    "CAST(metadata AS VARCHAR) AS metadata, "
-    "covered_fragments, uncovered_fragments "
-    "FROM __hyleon_index_list()";
+    "SELECT CAST(__hyleon_index_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
+    "CAST(__hyleon_index_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
+    "CAST(__hyleon_index_text(index, 'table_name') AS VARCHAR) AS table_name, "
+    "CAST(__hyleon_index_bigint(index, 'table_id') AS BIGINT) AS table_id, "
+    "CAST(__hyleon_index_bigint(index, 'index_id') AS BIGINT) AS index_id, "
+    "CAST(__hyleon_index_text(index, 'index_name') AS VARCHAR) AS index_name, "
+    "CAST(__hyleon_index_text(index, 'index_type') AS VARCHAR) AS index_type, "
+    "CAST(__hyleon_index_text(index, 'columns') AS VARCHAR) AS columns, "
+    "CAST(__hyleon_index_text(index, 'params') AS VARCHAR) AS params, "
+    "CAST(__hyleon_index_bigint(index, 'rows_indexed') AS BIGINT) AS rows_indexed, "
+    "CAST(__hyleon_index_bigint(index, 'size_bytes') AS BIGINT) AS size_bytes, "
+    "CAST(__hyleon_index_text(index, 'details') AS VARCHAR) AS details, "
+    "CAST(__hyleon_index_text(index, 'definition') AS VARCHAR) AS definition, "
+    "CAST(__hyleon_index_bigint(index, 'dataset_version') AS BIGINT) AS dataset_version, "
+    "CAST(__hyleon_index_text(index, 'metadata') AS VARCHAR) AS metadata, "
+    "__hyleon_index_fragments(index, 'covered_fragments') AS covered_fragments, "
+    "__hyleon_index_fragments(index, 'uncovered_fragments') AS uncovered_fragments "
+    "FROM range(0, __hyleon_index_count()) AS indexes(index)";
 
 const char* const kHyleonTableViewSelect =
-    "SELECT CAST(catalog_name AS VARCHAR) AS catalog_name, "
-    "CAST(schema_name AS VARCHAR) AS schema_name, CAST(table_name AS VARCHAR) AS table_name, "
-    "CAST(table_id AS BIGINT) AS table_id, CAST(location AS VARCHAR) AS location, "
-    "CAST(dataset_version AS BIGINT) AS dataset_version, "
-    "fragments "
-    "FROM __hyleon_index_list('tables')";
+    "SELECT CAST(__hyleon_table_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
+    "CAST(__hyleon_table_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
+    "CAST(__hyleon_table_text(index, 'table_name') AS VARCHAR) AS table_name, "
+    "CAST(__hyleon_table_bigint(index, 'table_id') AS BIGINT) AS table_id, "
+    "CAST(__hyleon_table_text(index, 'location') AS VARCHAR) AS location, "
+    "CAST(__hyleon_table_bigint(index, 'dataset_version') AS BIGINT) AS dataset_version, "
+    "__hyleon_table_fragments(index) AS fragments "
+    "FROM range(0, __hyleon_table_count()) AS indexes(index)";
 
 std::string IndexSourceSelect(duckdb::Connection& connection) {
-  if (Probe(connection, "SELECT count(*) FROM __hyleon_index_list()")) {
+  if (Probe(connection, "SELECT __hyleon_index_count()")) {
     return kIndexListSelect;
   }
   return kEmptyIndexSelect;
