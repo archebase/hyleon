@@ -57,11 +57,15 @@ TaskResult ExecuteWithTimeout(const WorkerConfig& config, TaskHandler& handler,
 
 }
 
-Worker::Worker(WorkerConfig config, std::string pod_name, std::unique_ptr<TaskHandler> handler)
-    : config_(std::move(config)), pod_name_(std::move(pod_name)), handler_(std::move(handler)) {}
+Worker::Worker(std::string metadata_dsn, WorkerConfig config, std::string pod_name,
+               std::unique_ptr<TaskHandler> handler)
+    : metadata_dsn_(std::move(metadata_dsn)),
+      config_(std::move(config)),
+      pod_name_(std::move(pod_name)),
+      handler_(std::move(handler)) {}
 
 void Worker::Run() {
-  hyleon::coordinator::TaskStore store(config_.metadata_dsn);
+  hyleon::coordinator::TaskStore store(metadata_dsn_);
   store.Initialize();
   (void)std::signal(SIGINT, HandleSignal);
   (void)std::signal(SIGTERM, HandleSignal);
@@ -71,7 +75,7 @@ void Worker::Run() {
     try {
       tasks = store.ClaimQueuedTasks(static_cast<int>(config_.batch_size), pod_name_);
     } catch (const std::exception& error) {
-      std::cerr << "hyleon-worker: claim error: " << error.what() << '\n';
+      std::cerr << "hyleon-server: worker claim error: " << error.what() << '\n';
       std::this_thread::sleep_for(std::chrono::milliseconds(200));
       continue;
     }
@@ -89,12 +93,13 @@ void Worker::Run() {
       while (true) {
         try {
           if (!store.CommitTaskResult(task.task_id, task.attempt, pod_name_, result.state,
-                                      result.result_uri, result.error_message)) {
-            std::cerr << "hyleon-worker: stale or cancelled task " << task.task_id << '\n';
+                                      result.result_uri, result.result_text,
+                                      result.error_message)) {
+            std::cerr << "hyleon-server: worker stale or cancelled task " << task.task_id << '\n';
           }
           break;
         } catch (const std::exception& error) {
-          std::cerr << "hyleon-worker: finish error for " << task.task_id << ": " << error.what()
+          std::cerr << "hyleon-server: worker finish error for " << task.task_id << ": " << error.what()
                     << '\n';
           std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }

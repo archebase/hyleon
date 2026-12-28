@@ -35,6 +35,27 @@ struct TaskRecord {
   std::string worker_pod;
 };
 
+struct PlanTaskRecord {
+  std::string task_id;
+  std::string task_type;
+  std::string payload;
+  std::string output_prefix;
+};
+
+struct MaintenancePlanRecord {
+  std::string plan_id;
+  std::string operation;
+  std::string statement;
+  std::string state = "PLANNED";
+  std::vector<PlanTaskRecord> tasks;
+};
+
+struct PlanTaskStatus {
+  std::string state;
+  std::string result_text;
+  std::string error_message;
+};
+
 class TaskStoreError : public std::runtime_error {
 public:
   using std::runtime_error::runtime_error;
@@ -58,11 +79,17 @@ public:
   [[nodiscard]] bool CommitTaskResult(const std::string& task_id, int attempt,
                                       const std::string& worker_pod, TaskState state,
                                       const std::string& result_uri,
+                                      const std::string& result_text,
                                       const std::string& error_message);
   [[nodiscard]] std::optional<TaskRecord> CancelTask(const std::string& task_id,
                                                      const std::string& reason);
   [[nodiscard]] bool RequeueTask(const std::string& task_id, int attempt,
                                  const std::string& worker_pod);
+  void CreatePlan(const MaintenancePlanRecord& plan);
+  [[nodiscard]] std::optional<MaintenancePlanRecord> GetPlan(const std::string& plan_id);
+  [[nodiscard]] bool StartPlanExecution(const std::string& plan_id, std::string& error);
+  [[nodiscard]] std::vector<PlanTaskStatus> ListPlanTaskStatuses(const std::string& plan_id);
+  void SetPlanState(const std::string& plan_id, const std::string& state);
 
 private:
   void Connect();

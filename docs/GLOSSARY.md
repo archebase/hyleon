@@ -154,16 +154,19 @@ are not part of this vocabulary.
 
 | Term | Meaning | Our code |
 |---|---|---|
-| Coordinator | The stateless SQL ingress and control-plane reconciler: reuses the Hyleon pgwire server, runs the Planner/Scheduler, creates/deletes Worker Pods, and requeues Tasks whose worker Pod is no longer live | `Coordinator`, `CoordinatorConfig`, executable `hyleon-coordinator` |
-| Worker | The process inside a Worker Pod that claims batches of Tasks from PostgreSQL, executes them, and conditionally commits results | `Worker`, `WorkerConfig`, executable `hyleon-worker` |
+| Coordinator | The default role of `hyleon-server`: serves SQL through the Hyleon pgwire server and, when serverless is enabled, runs the control-plane reconciler that creates/deletes Worker Pods and requeues Tasks whose worker Pod is no longer live | `Coordinator`, `CoordinatorConfig`, `hyleon-server --role coordinator` |
+| Worker | The role of `hyleon-server` inside a Worker Pod that claims batches of Tasks from PostgreSQL, executes them, and conditionally commits results | `Worker`, `WorkerConfig`, `hyleon-server --role worker` |
 | Worker Pod | The batch-executor Kubernetes Pod that can execute multiple Tasks; not one Pod per Task | `WorkerPodTemplate`, pod name `hyleon-worker-<slot>` |
 | Task | A generic unit of work with an opaque payload; never a SQL job or a Kubernetes Job | `TaskRecord`, `hyleon_task` |
 | attempt | The monotonic per-task attempt number; it is also the fencing token | `attempt` |
 | worker_pod | The Worker Pod that currently owns a RUNNING Task; cleared on terminal state and used to requeue on Pod failure | `worker_pod` in `hyleon_task` |
 | WorkerPodTemplate | The PodTemplateSpec file rendered into a Worker Pod; not a Kubernetes PodTemplate object | `WorkerPodTemplate` |
 | PodClient | The Coordinator's Kubernetes Pods API client for listing, creating and deleting Worker Pods | `PodClient`, `KubernetesPodClient` |
-| TaskStore | The shared PostgreSQL store for `hyleon_task` used by Coordinator and Worker | `TaskStore` |
+| TaskStore | The shared PostgreSQL store for `hyleon_task`, `hyleon_plan`, and `hyleon_plan_task` used by Coordinator and Worker | `TaskStore` |
 | TaskHandler | The Worker extension point that executes one `task_type` from a `TaskRecord` | `TaskHandler` |
+| serverless switch | The `[serverless] enabled` configuration switch, false by default; when false the Coordinator executes all DDL, DML, and DQL locally, and when true direct maintenance SQL issued through psql is planned and executed on Worker Pods | `ServerlessConfig`, `serverless.enabled` |
+| Maintenance plan | The persisted distributed execution plan for one maintenance statement, stored in `hyleon_plan` with its planned tasks in `hyleon_plan_task`; planning never executes the statement | `MaintenancePlanRecord`, `hyleon_plan`, `MaintenanceController::Plan` |
+| Maintenance execute | Enqueues a maintenance plan's tasks, asks the Coordinator to launch Worker Pods through the Kubernetes API, and waits for the plan's tasks to finish | `MaintenanceController::Execute`, `ServerMaintenanceHandler` |
 
 ### ASCII case folding
 

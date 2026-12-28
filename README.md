@@ -18,6 +18,13 @@ object storage with catalog and transaction state in a metadata store. SQL queri
 executed through the coordinator, or embedded in-process through `hyleon-python`. The Kubernetes task
 control plane manages batch work on worker pods.
 
+Hyleon ships one binary, `hyleon-server`. It starts as the coordinator by default and runs as a
+worker with `--role worker`. Serverless execution is disabled by default: the coordinator executes
+all DDL, DML, and DQL locally. Enabling `[serverless] enabled = true` keeps the SQL surface
+unchanged: maintenance statements such as `ALTER TABLE`, `CREATE INDEX`, and `OPTIMIZE` issued
+through psql are planned internally by the coordinator, launched as a distributed task graph on
+Kubernetes worker pods, and returned with their normal maintenance results.
+
 ## Features
 
 - **PostgreSQL wire protocol compatibility.** Connect existing PostgreSQL clients, drivers, and BI
@@ -33,8 +40,9 @@ control plane manages batch work on worker pods.
   plus LLM-powered semantic operators such as `AI_FILTER` and `AI_PROJECTION`.
 - **Embeddable with Python.** `hyleon-python` lets Python applications embed Hyleon and connect
   directly to the metadata store and object storage to read, write, and process data.
-- **Serverless execution (WIP).** Kubernetes-backed elastic worker pods scale on demand to run index
-  maintenance, Lance dataset shard maintenance, and other management jobs.
+- **Serverless execution (opt-in).** Kubernetes-backed elastic worker pods scale on demand to run
+  index maintenance, schema evolution, compaction, and other management jobs when users execute the
+  standard maintenance SQL directly.
 
 ## Quick start
 
@@ -48,6 +56,8 @@ cmake --preset release
 cmake --build build/release --target hyleon_server
 ./build/release/src/hyleon_server/hyleon-server --config config.example.toml
 ```
+
+The same binary starts a worker when its pod runs it with `--role worker`.
 
 In another terminal, connect with `psql` and try a query:
 

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -25,6 +26,7 @@ public:
 
   void Start();
   void Stop();
+  void ReconcileNow();
 
 private:
   void RunReconcileLoop();
@@ -35,6 +37,7 @@ private:
   PodClient& pod_client_;
   WorkerPodTemplate pod_template_;
   std::atomic<bool> stopped_{false};
+  std::mutex reconcile_mutex_;
   std::thread reconcile_thread_;
 };
 

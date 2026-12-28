@@ -46,6 +46,11 @@ void Coordinator::Stop() {
   }
 }
 
+void Coordinator::ReconcileNow() {
+  const std::lock_guard lock(reconcile_mutex_);
+  Reconcile();
+}
+
 void Coordinator::Reconcile() {
   const std::vector<WorkerPodInfo> pods = pod_client_.ListWorkerPods();
   std::set<std::string> live;
@@ -66,10 +71,10 @@ void Coordinator::Reconcile() {
     }
     try {
       if (!store_.RequeueTask(task.task_id, task.attempt, task.worker_pod)) {
-        std::cerr << "hyleon-coordinator: task changed before requeue " << task.task_id << '\n';
+        std::cerr << "hyleon-server: coordinator task changed before requeue " << task.task_id << '\n';
       }
     } catch (const std::exception& error) {
-      std::cerr << "hyleon-coordinator: requeue " << task.task_id << ": " << error.what() << '\n';
+      std::cerr << "hyleon-server: coordinator requeue " << task.task_id << ": " << error.what() << '\n';
     }
   }
 
@@ -77,7 +82,7 @@ void Coordinator::Reconcile() {
     try {
       pod_client_.DeleteWorkerPod(name);
     } catch (const std::exception& error) {
-      std::cerr << "hyleon-coordinator: delete dead Worker Pod " << name << ": " << error.what()
+      std::cerr << "hyleon-server: coordinator delete dead Worker Pod " << name << ": " << error.what()
                 << '\n';
     }
   }
@@ -99,7 +104,7 @@ void Coordinator::Reconcile() {
       all_names.insert(pod_name);
       ++live_count;
     } catch (const std::exception& error) {
-      std::cerr << "hyleon-coordinator: create Worker Pod " << pod_name << ": " << error.what()
+      std::cerr << "hyleon-server: coordinator create Worker Pod " << pod_name << ": " << error.what()
                 << '\n';
     }
   }
@@ -108,9 +113,9 @@ void Coordinator::Reconcile() {
 void Coordinator::RunReconcileLoop() {
   while (!stopped_.load()) {
     try {
-      Reconcile();
+      ReconcileNow();
     } catch (const std::exception& error) {
-      std::cerr << "hyleon-coordinator: reconcile error: " << error.what() << '\n';
+      std::cerr << "hyleon-server: coordinator reconcile error: " << error.what() << '\n';
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(config_.reconcile_interval_ms));
   }

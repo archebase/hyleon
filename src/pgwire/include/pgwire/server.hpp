@@ -3,13 +3,16 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "duckdb.hpp"
 
 #include "pgwire/buffer.hpp"
+#include "pgwire/maintenance.hpp"
 #include "pgwire/protocol.hpp"
 
 namespace hyleon::pgwire {
@@ -38,6 +41,7 @@ struct ServerConfig {
   int connect_timeout_ms = 10000;
   int idle_timeout_ms = 0;
   int write_timeout_ms = 30000;
+  std::shared_ptr<MaintenanceHandler> maintenance_handler;
 };
 
 class Server {

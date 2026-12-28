@@ -12,11 +12,12 @@ namespace hyleon::worker {
 
 class Worker {
 public:
-  Worker(WorkerConfig config, std::string pod_name,
+  Worker(std::string metadata_dsn, WorkerConfig config, std::string pod_name,
          std::unique_ptr<TaskHandler> handler = MakeDefaultTaskHandler());
   void Run();
 
 private:
+  std::string metadata_dsn_;
   WorkerConfig config_;
   std::string pod_name_;
   std::unique_ptr<TaskHandler> handler_;

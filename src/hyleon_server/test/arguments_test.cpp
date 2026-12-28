@@ -1,0 +1,107 @@
+#include "hyleon_server/arguments.hpp"
+
+#include <cstdlib>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "catch.hpp"
+
+namespace {
+
+bool Parse(const std::vector<std::string>& raw, hyleon::Arguments& arguments,
+           hyleon::ArgumentAction& action, std::string& out, std::string& err) {
+  std::vector<char*> argv;
+  argv.reserve(raw.size());
+  for (const std::string& item : raw) {
+    argv.push_back(const_cast<char*>(item.c_str()));
+  }
+  std::ostringstream out_stream;
+  std::ostringstream err_stream;
+  action = hyleon::ParseArguments(static_cast<int>(argv.size()), argv.data(), arguments,
+                                  "test-version", out_stream, err_stream);
+  out = out_stream.str();
+  err = err_stream.str();
+  return action == hyleon::ArgumentAction::kRun;
+}
+
+}
+
+TEST_CASE("the server defaults to the coordinator role", "[server_arguments]") {
+  ::unsetenv("HYLEON_SERVER_CONFIG");
+  hyleon::Arguments arguments;
+  hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
+  std::string out;
+  std::string err;
+  REQUIRE(Parse({"hyleon-server"}, arguments, action, out, err));
+  REQUIRE((arguments.role == hyleon::ServerRole::Coordinator));
+  REQUIRE((arguments.config_path == "hyleon.toml"));
+  REQUIRE_FALSE(arguments.print_config);
+  REQUIRE(out.empty());
+  REQUIRE(err.empty());
+}
+
+TEST_CASE("the role option selects the worker role", "[server_arguments]") {
+  hyleon::Arguments arguments;
+  hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
+  std::string out;
+  std::string err;
+  REQUIRE(Parse({"hyleon-server", "--role", "worker", "--config", "/etc/hyleon.toml"},
+                arguments, action, out, err));
+  REQUIRE((arguments.role == hyleon::ServerRole::Worker));
+  REQUIRE((arguments.config_path == "/etc/hyleon.toml"));
+  REQUIRE((hyleon::RoleName(arguments.role) == "worker"));
+
+  hyleon::Arguments inline_role;
+  REQUIRE(Parse({"hyleon-server", "--role=coordinator"}, inline_role, action, out, err));
+  REQUIRE((inline_role.role == hyleon::ServerRole::Coordinator));
+  REQUIRE((hyleon::RoleName(inline_role.role) == "coordinator"));
+}
+
+TEST_CASE("the role option rejects unknown and missing roles", "[server_arguments]") {
+  hyleon::Arguments arguments;
+  hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
+  std::string out;
+  std::string err;
+  REQUIRE_FALSE(Parse({"hyleon-server", "--role", "planner"}, arguments, action, out, err));
+  REQUIRE((action == hyleon::ArgumentAction::kExitUsage));
+  REQUIRE((err.find("unknown role: planner") != std::string::npos));
+  REQUIRE((err.find("--role") != std::string::npos));
+
+  REQUIRE_FALSE(Parse({"hyleon-server", "--role"}, arguments, action, out, err));
+  REQUIRE((action == hyleon::ArgumentAction::kExitUsage));
+  REQUIRE((err.find("missing value for --role") != std::string::npos));
+}
+
+TEST_CASE("the configuration environment and informational options work",
+          "[server_arguments]") {
+  ::setenv("HYLEON_SERVER_CONFIG", "/tmp/from-env.toml", 1);
+  hyleon::Arguments arguments;
+  hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
+  std::string out;
+  std::string err;
+  REQUIRE(Parse({"hyleon-server", "--print-config"}, arguments, action, out, err));
+  REQUIRE(arguments.print_config);
+  REQUIRE((arguments.config_path == "/tmp/from-env.toml"));
+  ::unsetenv("HYLEON_SERVER_CONFIG");
+
+  REQUIRE_FALSE(Parse({"hyleon-server", "--version"}, arguments, action, out, err));
+  REQUIRE((action == hyleon::ArgumentAction::kExitOk));
+  REQUIRE((out == "hyleon-server test-version\n"));
+
+  REQUIRE_FALSE(Parse({"hyleon-server", "--help"}, arguments, action, out, err));
+  REQUIRE((action == hyleon::ArgumentAction::kExitOk));
+  REQUIRE((out.find("--role ROLE") != std::string::npos));
+  REQUIRE((out.find("coordinator") != std::string::npos));
+  REQUIRE((out.find("worker") != std::string::npos));
+}
+
+TEST_CASE("an unknown argument is refused with usage", "[server_arguments]") {
+  hyleon::Arguments arguments;
+  hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
+  std::string out;
+  std::string err;
+  REQUIRE_FALSE(Parse({"hyleon-server", "--bogus"}, arguments, action, out, err));
+  REQUIRE((action == hyleon::ArgumentAction::kExitUsage));
+  REQUIRE((err.find("unknown argument: --bogus") != std::string::npos));
+}

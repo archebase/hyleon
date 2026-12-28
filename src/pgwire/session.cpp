@@ -15,9 +15,11 @@
 #include <duckdb/common/typedefs.hpp>
 #include <duckdb/common/types.hpp>
 #include <duckdb/common/vector.hpp>
+#include <duckdb/main/client_context.hpp>
 #include <duckdb/main/client_data.hpp>
 #include <duckdb/main/connection.hpp>
 #include <duckdb/main/database.hpp>
+#include <duckdb/main/database_manager.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
 #include <duckdb/parser/constraint.hpp>
 #include <duckdb/parser/qualified_name.hpp>
@@ -1210,6 +1212,13 @@ bool Session::ExecuteStatementSql(std::string_view sql, MessageSink& sink) {
   if (session_option == SessionStatementOutcome::kFailed) {
     return false;
   }
+  const MaintenanceAttempt maintenance = TryMaintenanceStatement(sql, read_text(), sink);
+  if (maintenance == MaintenanceAttempt::kHandled) {
+    return true;
+  }
+  if (maintenance == MaintenanceAttempt::kFailed) {
+    return false;
+  }
   CopySyntax copy_syntax;
   CopyError copy_error;
   const CopyParseOutcome copy_outcome = ParseCopyStatement(sql, copy_syntax, copy_error);
@@ -1283,6 +1292,95 @@ bool Session::RejectRewriteFailure(const std::optional<FailureReport>& table_col
     return false;
   }
   return true;
+}
+
+bool Session::PrepareMaintenanceStatement(std::string_view sql, Statement& statement) const {
+  if (!options_.maintenance_handler) {
+    return false;
+  }
+  const MaintenanceStatementInfo info = options_.maintenance_handler->Inspect(sql);
+  if (!info.handled) {
+    return false;
+  }
+  statement.sql = std::string(sql);
+  statement.text = StatementText(statement.sql);
+  statement.maintenance = true;
+  statement.maintenance_command_tag = info.command_tag;
+  statement.returns_rows = info.returns_rows;
+  statement.fields = info.fields;
+  statement.writes = true;
+  return true;
+}
+
+std::string Session::CurrentCatalog() const {
+  if (!connection_.context) {
+    return {};
+  }
+  try {
+    return duckdb::DatabaseManager::TryGetDefaultDatabase(*connection_.context).GetIdentifierName();
+  } catch (...) {
+    return {};
+  }
+}
+
+Session::MaintenanceAttempt Session::TryMaintenanceStatement(std::string_view sql,
+                                                              const StatementText& text,
+                                                              MessageSink& sink) {
+  if (!options_.maintenance_handler) {
+    return MaintenanceAttempt::kNotHandled;
+  }
+  const MaintenanceStatementInfo info = options_.maintenance_handler->Inspect(sql);
+  if (!info.handled) {
+    return MaintenanceAttempt::kNotHandled;
+  }
+  if (state_ != TransactionState::Idle) {
+    NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, false);
+    ReportError(sqlstate::FEATURE_NOT_SUPPORTED,
+                "maintenance statements must run under autocommit", sink);
+    return MaintenanceAttempt::kFailed;
+  }
+  if (ReadOnlyTransaction()) {
+    NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, false);
+    ReportError(sqlstate::READ_ONLY_SQL_TRANSACTION,
+                "cannot execute maintenance statements in a read-only transaction", sink);
+    return MaintenanceAttempt::kFailed;
+  }
+  MaintenanceOutcome outcome;
+  try {
+    outcome = options_.maintenance_handler->Execute(sql, CurrentCatalog());
+  } catch (const std::exception& error) {
+    NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, false);
+    ReportError(DescribeFailure(error, "maintenance statement failed"), sink);
+    return MaintenanceAttempt::kFailed;
+  }
+  if (!outcome.ok) {
+    NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, false);
+    ReportError(outcome.sqlstate.empty() ? sqlstate::INTERNAL_ERROR : outcome.sqlstate,
+                outcome.message, sink);
+    return MaintenanceAttempt::kFailed;
+  }
+  if (outcome.returns_rows) {
+    AppendRowDescription(out_, outcome.fields);
+    for (const std::vector<std::string>& row : outcome.rows) {
+      std::vector<std::string_view> fields;
+      fields.reserve(row.size());
+      for (const std::string& field : row) {
+        fields.emplace_back(field);
+      }
+      std::string error;
+      if (!AppendRowTextFields(out_, fields, error)) {
+        ReportError(sqlstate::FEATURE_NOT_SUPPORTED, error, sink);
+        return MaintenanceAttempt::kFailed;
+      }
+      if (ReplyBufferFull(out_.Size())) {
+        FlushPending(sink);
+      }
+    }
+  }
+  AppendCommandComplete(out_,
+                        outcome.command_tag.empty() ? info.command_tag : outcome.command_tag);
+  NoteStatement(duckdb::StatementType::EXTENSION_STATEMENT, text, true);
+  return MaintenanceAttempt::kHandled;
 }
 
 bool Session::PrepareStatement(const StatementText& text, Statement& statement, MessageSink& sink) {
