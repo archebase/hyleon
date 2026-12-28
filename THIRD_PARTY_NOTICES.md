@@ -56,8 +56,8 @@ exception: aws-lc-sys 0.38.0 ships components under ISC, Apache-2.0 and the Open
 
 ## Reference manual tooling
 
-`reference-manual/site` builds the reference manual. These direct npm dependencies are not linked
-into the server; their transitive licenses are recorded in `reference-manual/site/package-lock.json`.
+`reference_manual/site` builds the reference manual. These direct npm dependencies are not linked
+into the server; their transitive licenses are recorded in `reference_manual/site/package-lock.json`.
 
 | Component | License |
 | --- | --- |
