@@ -1,6 +1,4 @@
 ARG UBUNTU_BASE_IMAGE=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
-ARG TOSUTIL_IMAGE=scratch
-FROM ${TOSUTIL_IMAGE} AS tosutil
 FROM ${UBUNTU_BASE_IMAGE} AS base
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -52,6 +50,17 @@ RUN apt-get update \
 
 RUN ln -sf /usr/lib/postgresql/16/lib/pgxs/src/test/regress/pg_regress /usr/local/bin/pg_regress \
  && pg_regress --version
+
+ARG TOSUTIL_VERSION=4.1.2
+RUN set -eux; \
+    url="https://github.com/volcengine/tosutil/releases/download/v${TOSUTIL_VERSION}/tosutil-linux-amd64.zip"; \
+    curl -fLsS --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 -o /tmp/tosutil.zip "$url"; \
+    printf '%s  %s\n' "40bbb4636b0182715b9832310463be7ba58f9b1db26a7aa008cd2e873e5c9310" /tmp/tosutil.zip | sha256sum -c -; \
+    unzip -q /tmp/tosutil.zip -d /tmp/tosutil; \
+    printf '%s  %s\n' "9dc5a5eceef78522fc68ed8c1d2a52841a354c848d8330428073bee5e72dfe6c" /tmp/tosutil/tosutil-linux-amd64/tosutil | sha256sum -c -; \
+    install -m 0755 /tmp/tosutil/tosutil-linux-amd64/tosutil /usr/local/bin/tosutil; \
+    rm -rf /tmp/tosutil.zip /tmp/tosutil; \
+    tosutil version
 
 RUN set -eux; \
     curl -fLsS --retry 5 --retry-all-errors --connect-timeout 20 --max-time 600 \
@@ -158,8 +167,5 @@ RUN printf 'rust=%s\nsccache=%s\nnode=%s\n' \
 
 WORKDIR /work
 CMD ["bash"]
-
-FROM base AS ci
-COPY --from=tosutil /usr/local/bin/tosutil /usr/local/bin/tosutil
 
 FROM base AS public
