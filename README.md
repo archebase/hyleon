@@ -63,8 +63,8 @@ SELECT vehicle, speed FROM telemetry ORDER BY speed DESC;
 
 ## Documentation
 
-- [Reference manual](reference_manual/content/en/preface/index.mdx) — SQL reference, functions, client
-  guides, and operations (Chinese and English under `reference_manual/content/`).
+- [Reference manual](reference_manual/content/en/preface/index.mdx) — user documentation in English
+  and Chinese.
 - [Python SDK](sdk/python/README.md) — installation and usage.
 - [Glossary](docs/GLOSSARY.md) — repository terminology.
 - [Quality rules](docs/quality-rules.md) and [CI principles](docs/ci.md) — verification gates and
