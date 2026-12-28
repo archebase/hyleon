@@ -15,7 +15,7 @@ transactions, multimodal operators, and on-demand compute that turn them into a 
 The diagram shows the Serverless architecture: clients submit SQL over the PostgreSQL wire protocol
 to a stateless coordinator, tasks run on Kubernetes worker pods, and data lives in Lance datasets on
 object storage with catalog and transaction state in a metadata store. SQL queries are initiated and
-executed through the coordinator, or embedded in-process through `hyleon-python`; the Kubernetes task
+executed through the coordinator, or embedded in-process through `hyleon-python`. The Kubernetes task
 control plane manages batch work on worker pods.
 
 ## Features
@@ -67,7 +67,7 @@ SELECT vehicle, speed FROM telemetry ORDER BY speed DESC;
 
 ## Contributing
 
-Issues and pull requests are welcome. Read [CONTRIBUTING.md](.github/CONTRIBUTING.md) first; report
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](.github/CONTRIBUTING.md) first. Report
 security vulnerabilities privately as described in [SECURITY.md](.github/SECURITY.md), and follow the
 [Code of Conduct](.github/CODE_OF_CONDUCT.md).
 

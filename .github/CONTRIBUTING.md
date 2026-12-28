@@ -11,9 +11,9 @@
 
 ## Build, run and verify
 
-CI installs its toolchain on Ubuntu 24.04; see `.github/workflows/ci.yml` for the exact commands.
+CI installs its toolchain on Ubuntu 24.04. See `.github/workflows/ci.yml` for the exact commands.
 Set up a local environment with the same tool versions. Choose concurrency for the CPU and memory
-allocated to you; `2` below is only a local example:
+allocated to you. `2` below is only a local example:
 
 ```bash
 git submodule update --init --recursive
@@ -22,8 +22,7 @@ export HYLEON_JOBS=2
 source scripts/worktree_env.sh
 cmake --preset release
 cmake --build build/release --target hyleon_server
-scripts/instance.sh start --config integration_test/regress/deployments/rw.toml
-source .agent.env
+scripts/instance.sh start
 scripts/instance.sh psql
 scripts/verify.sh --changed
 ```
@@ -33,11 +32,11 @@ uncommitted documentation changes, run `git diff --check` first. Before merging,
 `scripts/verify.sh --configure --all` locally and record the commands and results in the pull
 request's verification section. If a gate cannot run, state the reason and provide alternative
 evidence. Gate descriptions, exit codes and options such as `--all` and `--print-gates` are in
-[quality-rules.md](../docs/quality-rules.md#local-verification); CI trigger paths are in the same file's
+[quality-rules.md](../docs/quality-rules.md#local-verification). CI trigger paths are in the same file's
 [pipeline triggers](../docs/quality-rules.md#pipeline-triggers). Use `ctest --preset release -N` to list
 suites and `-R <suite>` to run one. SQL or protocol changes also require the corresponding regression
 runs described in [integration_test/README.md](../integration_test/README.md). When finished, run
-`scripts/instance.sh stop` to clean up your own instance; leave other worktrees alone.
+`scripts/instance.sh stop` to clean up your own instance. Leave other worktrees alone.
 
 ## Directory and file naming
 
