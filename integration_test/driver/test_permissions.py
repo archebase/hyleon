@@ -175,3 +175,46 @@ async def test_scram_role_login_and_revoke_role_membership(scram_connection: asy
     finally:
         await client.close()
     await _cleanup(scram_connection, schema, [member, group])
+
+
+async def test_an_ordinary_role_can_read_pg_catalog_roles_and_acl(
+    connection: asyncpg.Connection,
+) -> None:
+    schema = _name("driver_pgcat")
+    role = _name("driver_pgcat_role")
+    admin_oid = await connection.fetchval(
+        "SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user()"
+    )
+    await connection.execute(f'CREATE SCHEMA "{schema}"')
+    await connection.execute(f'CREATE TABLE "{schema}"."events" (id BIGINT)')
+    await connection.execute(f'CREATE ROLE "{role}" WITH LOGIN PASSWORD \'pgcat-pw\'')
+    await connection.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"')
+    await connection.execute(f'GRANT SELECT ON TABLE "{schema}"."events" TO "{role}"')
+    client = await _connect_role(role)
+    try:
+        role_row = await client.fetchrow(
+            "SELECT rolname, rolsuper, rolcanlogin, rolpassword "
+            "FROM pg_catalog.pg_roles WHERE rolname = $1",
+            role,
+        )
+        assert role_row["rolname"] == role
+        assert role_row["rolsuper"] is False
+        assert role_row["rolcanlogin"] is True
+        assert role_row["rolpassword"] == "********"
+        privileges = await client.fetchrow(
+            f"SELECT has_table_privilege('{role}', '{schema}.events', 'SELECT') AS select_ok, "
+            f"has_table_privilege('{role}', '{schema}.events', 'INSERT') AS insert_ok"
+        )
+        assert privileges["select_ok"] is True
+        assert privileges["insert_ok"] is False
+        relation = await client.fetchrow(
+            "SELECT c.relowner, n.nspowner FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.relname = 'events' AND n.nspname = $1",
+            schema,
+        )
+        assert relation["relowner"] == admin_oid
+        assert relation["nspowner"] == admin_oid
+    finally:
+        await client.close()
+    await _cleanup(connection, schema, [role])

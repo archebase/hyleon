@@ -241,3 +241,155 @@ def test_truncate_uses_truncate_instead_of_delete(tmp_path, library_path):
         assert truncator.sql("SELECT count(*) AS n FROM exp.s.t").to_pylist() == [{"n": 0}]
     finally:
         truncator.close()
+
+
+def test_embedded_auth_emits_structured_failure_log(capfd, tmp_path, library_path):
+    metadata = tmp_path / "metadata.duckdb"
+    first = _connect(tmp_path, library_path, metadata)
+    first.close()
+    capfd.readouterr()
+    with pytest.raises(hyleon.OperationalError):
+        _connect(tmp_path, library_path, metadata, password="wrong-password")
+    error_output = capfd.readouterr().err
+    assert '"event":"auth_failure"' in error_output
+    assert f'"role":"{LOCAL_ROLE}"' in error_output
+    assert '"method":"scram-sha-256"' in error_output
+    assert '"remote":"embedded"' in error_output
+    assert '"sqlstate":"28P01"' in error_output
+    assert "wrong-password" not in error_output
+
+
+def test_embedded_pg_catalog_exposes_roles_acl_and_privilege_helpers(tmp_path, library_path):
+    metadata = tmp_path / "metadata.duckdb"
+    lake = tmp_path / "lake"
+    superuser = _connect(tmp_path, library_path, metadata)
+    try:
+        superuser.sql(f"CREATE DATABASE IF NOT EXISTS exp LOCATION '{lake}'")
+        superuser.sql("USE exp")
+        superuser.sql("CREATE SCHEMA s")
+        superuser.sql("CREATE TABLE s.t (id BIGINT)")
+        superuser.sql("INSERT INTO exp.s.t VALUES (1)")
+        superuser.sql("CREATE ROLE analyst WITH LOGIN PASSWORD 'analyst-secret'")
+        superuser.sql("CREATE ROLE readers")
+        superuser.sql("GRANT readers TO analyst")
+        superuser.sql("GRANT USAGE ON SCHEMA exp.s TO analyst")
+        superuser.sql("GRANT CONNECT ON DATABASE exp TO analyst")
+        superuser.sql("GRANT SELECT ON TABLE exp.s.t TO readers")
+        rows = superuser.sql(
+            "SELECT id, name FROM __hyleon_role_list() ORDER BY id"
+        ).to_pylist()
+        ids = {row["name"]: int(row["id"]) for row in rows}
+        membership_ids = [
+            int(row["id"])
+            for row in superuser.sql(
+                "SELECT id FROM __hyleon_role_member_list()"
+            ).to_pylist()
+        ]
+    finally:
+        superuser.close()
+
+    analyst = _connect(
+        tmp_path,
+        library_path,
+        metadata,
+        role="analyst",
+        password="analyst-secret",
+        catalogs=[{"name": "exp", "location": str(lake), "read_only": False}],
+    )
+    try:
+        analyst.sql("USE exp")
+        roles = analyst.sql(
+            "SELECT oid, rolname, rolsuper, rolcanlogin, rolpassword "
+            "FROM pg_catalog.pg_roles ORDER BY oid"
+        ).to_pylist()
+        by_name = {row["rolname"]: row for row in roles}
+        assert by_name["analyst"]["rolpassword"] == "********"
+        assert by_name["analyst"]["rolcanlogin"] is True
+        assert by_name["readers"]["rolcanlogin"] is False
+        assert by_name["analyst"]["rolsuper"] is False
+        assert by_name[LOCAL_ROLE]["rolsuper"] is True
+        assert [row["usename"] for row in analyst.sql(
+            "SELECT usename FROM pg_catalog.pg_user ORDER BY usename"
+        ).to_pylist()] == ["analyst", LOCAL_ROLE]
+
+        members = analyst.sql(
+            "SELECT oid, roleid, member, grantor, admin_option, inherit_option, set_option "
+            "FROM pg_catalog.pg_auth_members"
+        ).to_pylist()
+        assert members == [
+            {
+                "oid": membership_ids[0],
+                "roleid": ids["readers"],
+                "member": ids["analyst"],
+                "grantor": ids[LOCAL_ROLE],
+                "admin_option": False,
+                "inherit_option": True,
+                "set_option": False,
+            }
+        ]
+        groups = analyst.sql(
+            "SELECT groname, grosysid, grolist FROM pg_catalog.pg_group ORDER BY groname"
+        ).to_pylist()
+        assert groups == [
+            {
+                "groname": "readers",
+                "grosysid": ids["readers"],
+                "grolist": [ids["analyst"]],
+            }
+        ]
+        assert analyst.sql(
+            f"SELECT pg_get_userbyid({ids['analyst']}) AS name, "
+            f"pg_get_userbyid(0) AS fallback"
+        ).to_pylist() == [{"name": "analyst", "fallback": LOCAL_ROLE}]
+
+        relation = analyst.sql(
+            "SELECT c.relowner, n.nspowner, d.datdba, c.relacl::VARCHAR AS relacl "
+            "FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "JOIN pg_catalog.pg_database d ON d.datname = 'exp' "
+            "WHERE c.relname = 't'"
+        ).to_pylist()
+        assert relation[0]["relowner"] == ids[LOCAL_ROLE]
+        assert relation[0]["nspowner"] == ids[LOCAL_ROLE]
+        assert relation[0]["datdba"] == ids[LOCAL_ROLE]
+        assert f"readers=r/{LOCAL_ROLE}" in relation[0]["relacl"]
+
+        assert analyst.sql(
+            "SELECT has_table_privilege('exp.s.t', 'SELECT') AS select_ok, "
+            "has_table_privilege(current_user(), 'exp.s.t', 'INSERT') AS insert_ok, "
+            "has_schema_privilege('exp.s', 'USAGE') AS schema_ok, "
+            "has_database_privilege('exp', 'CONNECT') AS database_ok, "
+            f"has_table_privilege('{LOCAL_ROLE}', 'exp.s.t', 'INSERT') AS super_ok"
+        ).to_pylist() == [
+            {
+                "select_ok": True,
+                "insert_ok": False,
+                "schema_ok": True,
+                "database_ok": True,
+                "super_ok": True,
+            }
+        ]
+        metrics = analyst.sql(
+            "SELECT metric, value, details FROM pg_catalog.hyleon_security_metrics()"
+        ).to_pylist()
+        assert any(
+            row["metric"] == "auth_successes" and row["value"] >= 1 for row in metrics
+        )
+        assert any(
+            row["metric"] == "connections_by_role"
+            and '"role":"analyst"' in row["details"]
+            and row["value"] >= 1
+            for row in metrics
+        )
+        assert any(row["metric"] == "roles" and row["value"] >= 3 for row in metrics)
+        assert any(row["metric"] == "role_members" and row["value"] >= 1 for row in metrics)
+        assert any(row["metric"] == "privileges" and row["value"] >= 3 for row in metrics)
+        with pytest.raises(hyleon.PermissionException):
+            analyst.sql("INSERT INTO exp.s.t VALUES (2)")
+        metrics = analyst.sql(
+            "SELECT metric, value FROM pg_catalog.hyleon_security_metrics() "
+            "WHERE metric = 'authorization_denials'"
+        ).to_pylist()
+        assert metrics[0]["value"] >= 1
+    finally:
+        analyst.close()

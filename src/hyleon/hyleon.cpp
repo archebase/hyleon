@@ -15,7 +15,10 @@
 #include "duckdb.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "hyleon_internal.hpp"
+#include "pgwire/catalog_compat.hpp"
+#include "pgwire/catalog_display.hpp"
 #include "pgwire/scram.hpp"
+#include "pgwire/security_observability.hpp"
 #include "pgwire/session_identity.hpp"
 
 #ifndef HYLEON_SDK_VERSION
@@ -42,6 +45,7 @@ struct hyleon_handle {
   duckdb_database database = nullptr;
   duckdb_connection connection = nullptr;
   std::shared_ptr<hyleon_handle_state> state = std::make_shared<hyleon_handle_state>();
+  std::string active_role;
 
   hyleon_handle() = default;
   hyleon_handle(const hyleon_handle&) = delete;
@@ -68,6 +72,8 @@ struct hyleon_prepared {
   duckdb_prepared_statement statement = nullptr;
   bool truncate_statement = false;
 };
+
+struct CatalogCompatibilityState final : duckdb::ClientContextState {};
 
 namespace {
 
@@ -327,6 +333,49 @@ int64_t CountRoles(duckdb::Connection& connection) {
   return chunk->GetValue(0, 0).GetValue<int64_t>();
 }
 
+std::string FirstSuperuserName(duckdb::Connection& connection) {
+  duckdb::vector<duckdb::Value> values;
+  auto result = RunRoleQuery(
+      connection, "SELECT name FROM __hyleon_role_list() WHERE superuser ORDER BY id LIMIT 1",
+      values);
+  auto chunk = result->Fetch();
+  if (!chunk || chunk->size() == 0) {
+    return {};
+  }
+  return chunk->GetValue(0, 0).GetValue<std::string>();
+}
+
+void InstallEmbeddedCatalogCompatibility(duckdb::Connection& connection,
+                                         duckdb::ClientContext& context,
+                                         const std::string& role_name) {
+  if (context.registered_state->Get<CatalogCompatibilityState>("hyleon_catalog_compat_installed") !=
+      nullptr) {
+    return;
+  }
+  hyleon::pgwire::SetCatalogDisplaySource(hyleon::pgwire::CreateMetadataCatalogDisplaySource());
+  auto present = connection.Query(
+      "SELECT count(*) FROM duckdb_views() WHERE schema_name = 'pg_catalog' AND "
+      "view_name = 'pg_roles'");
+  if (present != nullptr && !present->HasError()) {
+    auto chunk = present->Fetch();
+    if (chunk != nullptr && chunk->size() > 0 && chunk->GetValue(0, 0).GetValue<int64_t>() > 0) {
+      (void)context.registered_state->GetOrCreate<CatalogCompatibilityState>(
+          "hyleon_catalog_compat_installed");
+      return;
+    }
+  }
+  std::string owner = FirstSuperuserName(connection);
+  if (owner.empty()) {
+    owner = role_name;
+  }
+  std::string error;
+  if (!hyleon::pgwire::InstallCatalogCompatibility(connection, owner, error)) {
+    throw std::runtime_error("could not install PostgreSQL compatibility catalog: " + error);
+  }
+  (void)context.registered_state->GetOrCreate<CatalogCompatibilityState>(
+      "hyleon_catalog_compat_installed");
+}
+
 void BootstrapRole(duckdb::Connection& connection, const std::string& role,
                    const std::string& verifier) {
   duckdb::vector<duckdb::Value> values;
@@ -419,6 +468,10 @@ void hyleon_close(hyleon_handle* handle) {
   GuardAbiVoid([&]() {
     if (handle == nullptr) {
       return;
+    }
+    if (!handle->active_role.empty()) {
+      hyleon::pgwire::RecordConnectionClose(handle->active_role);
+      handle->active_role.clear();
     }
     handle->state->closed.store(true, std::memory_order_release);
     delete handle;
@@ -523,42 +576,62 @@ int hyleon_authenticate(hyleon_handle* handle, const char* role, const char* pas
         }
         const std::string role_name(role);
         const std::string password_text(password);
+        const auto log_failure = [&](std::string_view sqlstate) {
+          hyleon::pgwire::LogAuthEvent(false, role_name, "scram-sha-256", "embedded", sqlstate);
+          hyleon::pgwire::RecordAuthFailure();
+        };
         if (role_name.empty()) {
+          log_failure("28000");
           RecordError(state, err, "hyleon_authenticate: 28000: role is required");
           return 1;
         }
         if (password_text.empty()) {
+          log_failure("28P01");
           RecordError(state, err, "hyleon_authenticate: 28P01: password is required");
           return 1;
         }
         RoleRecord found;
-        {
-          AdminGuard guard(*context);
-          if (!FindRole(*connection, role_name, found)) {
-            if (CountRoles(*connection) != 0) {
-              throw std::runtime_error("28000: role \"" + role_name + "\" does not exist");
-            }
-            const std::string verifier = hyleon::pgwire::GenerateScramVerifier(password_text);
-            BootstrapRole(*connection, role_name, verifier);
+        try {
+          {
+            AdminGuard guard(*context);
             if (!FindRole(*connection, role_name, found)) {
-              throw std::runtime_error("28000: role \"" + role_name +
-                                       "\" does not exist after bootstrap");
+              if (CountRoles(*connection) != 0) {
+                throw std::runtime_error("28000: role \"" + role_name + "\" does not exist");
+              }
+              const std::string verifier = hyleon::pgwire::GenerateScramVerifier(password_text);
+              BootstrapRole(*connection, role_name, verifier);
+              if (!FindRole(*connection, role_name, found)) {
+                throw std::runtime_error("28000: role \"" + role_name +
+                                         "\" does not exist after bootstrap");
+              }
             }
           }
-        }
-        if (!found.can_login) {
-          throw std::runtime_error("28000: role \"" + role_name + "\" is not allowed to log in");
-        }
-        if (!found.has_verifier ||
-            !hyleon::pgwire::VerifyScramPassword(found.verifier, password_text)) {
-          throw std::runtime_error("28P01: password authentication failed for role \"" + role_name +
-                                   "\"");
-        }
-        {
-          AdminGuard guard(*context);
-          InstallIdentityMacros(*connection, role_name);
+          if (!found.can_login) {
+            throw std::runtime_error("28000: role \"" + role_name + "\" is not allowed to log in");
+          }
+          if (!found.has_verifier ||
+              !hyleon::pgwire::VerifyScramPassword(found.verifier, password_text)) {
+            throw std::runtime_error("28P01: password authentication failed for role \"" +
+                                     role_name + "\"");
+          }
+          {
+            AdminGuard guard(*context);
+            InstallIdentityMacros(*connection, role_name);
+            InstallEmbeddedCatalogCompatibility(*connection, *context, role_name);
+          }
+        } catch (const std::exception& error) {
+          const std::string_view message(error.what());
+          log_failure(message.find("28P01") != std::string_view::npos ? "28P01" : "28000");
+          throw;
         }
         hyleon::auth::InstallSessionIdentity(*context, found.id, role_name, found.superuser);
+        if (!handle->active_role.empty()) {
+          hyleon::pgwire::RecordConnectionClose(handle->active_role);
+        }
+        handle->active_role = role_name;
+        hyleon::pgwire::RecordConnectionOpen(role_name);
+        hyleon::pgwire::LogAuthEvent(true, role_name, "scram-sha-256", "embedded", "00000");
+        hyleon::pgwire::RecordAuthSuccess();
         RecordSuccessWithSlot(state, err);
         return 0;
       });
