@@ -12,7 +12,6 @@ add_library(
   copy_out.cpp
   errors.cpp
   explain_compat.cpp
-  fragment_cache_metrics.cpp
   json_compat.cpp
   md5.cpp
   numeric_compat.cpp

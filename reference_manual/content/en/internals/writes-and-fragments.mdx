@@ -579,160 +579,11 @@ SET
 
 ## Fragment cache and invalidation
 
-When `fragments_json` is read, the server compares the cached version with the dataset's current version: a match returns the cache, a mismatch reads the current version's snapshot, rebuilds and writes it back to the cache. `pg_catalog.hyleon_fragment_cache_metrics()` exposes the counters. The demo below creates a table, writes, deletes and compacts, watching three counters:
-
-```sql
-USE analytics;
-DROP TABLE IF EXISTS public.frag_demo;
-PURGE TABLE IF EXISTS public.frag_demo;
-CREATE TABLE public.frag_demo (id BIGINT, kind VARCHAR) LOCATION '/tmp/hyleon-example/analytics/public/frag_demo.lance';
-INSERT INTO public.frag_demo VALUES (1, 'login'), (2, 'buy'), (3, 'login');
-SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'frag_demo';
-SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
-WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch')
-ORDER BY metric;
-DELETE FROM public.frag_demo WHERE id = 3;
-SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'frag_demo';
-SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
-WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch')
-ORDER BY metric;
-SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'frag_demo';
-SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
-WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch')
-ORDER BY metric;
-```
-
-```text
-SET
-DROP TABLE
- ok
-----
-(0 rows)
-
-CREATE TABLE
- Count
--------
-     3
-(1 row)
-
-INSERT 0 3
- fragments_json
-----------------
- []
-(1 row)
-
-           metric           | value
-----------------------------+-------
- fragments_cache_hit        |    33
- fragments_cache_refresh    |    56
- fragments_version_mismatch |    56
-(3 rows)
-
- Count
--------
-     1
-(1 row)
-
-DELETE 1
-                  fragments_json
----------------------------------------------------
- [{"fragment_id":0,"num_rows":2,"disk_bytes":637}]
-(1 row)
-
-           metric           | value
-----------------------------+-------
- fragments_cache_hit        |    33
- fragments_cache_refresh    |    57
- fragments_version_mismatch |    57
-(3 rows)
-
-                  fragments_json
----------------------------------------------------
- [{"fragment_id":0,"num_rows":2,"disk_bytes":637}]
-(1 row)
-
-           metric           | value
-----------------------------+-------
- fragments_cache_hit        |    34
- fragments_cache_refresh    |    57
- fragments_version_mismatch |    57
-(3 rows)
-```
-
-- After table creation and the first write, the current version has no fragment in the list yet, so `fragments_json` returns `[]`; reading goes to the snapshot and bumps the counters (`fragments_cache_refresh` and `fragments_version_mismatch` each plus one).
-- A delete produces a new version, so the list now carries a fragment record; the cache version lags, so the first read refreshes before returning; reading the same table again hits the cache and `fragments_cache_hit` goes up by one.
-- The counters are instance-level cumulative values, not per-table; across environments compare only deltas and order, not absolute values.
-
-`hyleon_fragment_cache_metrics()` returns six columns: hits, refreshes, refresh seconds, returned bytes, version mismatches, and fragments selected by the last maintenance. After the sequential reads and cross-version operations above, each counter moves by the rules above:
-
-```sql
-SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics() ORDER BY metric;
-```
-
-```text
-             metric              |    value
----------------------------------+-------------
- fragments_cache_hit             |          34
- fragments_cache_refresh         |          57
- fragments_cache_refresh_seconds | 0.016861505
- fragments_json_bytes            |          49
- fragments_version_mismatch      |          57
- optimize_fragments_selected     |           0
-(6 rows)
-```
-
-- `fragments_cache_refresh_seconds` is cumulative refresh time in seconds with a fraction; it is not comparable across instances or executions. `fragments_json_bytes` is the JSON bytes returned by the most recent read, varying with the snapshot content.
-- `optimize_fragments_selected` records how many fragments the last maintenance selected; it stays 0 without maintenance.
-- On a read-only catalog, `fragments_json` is still readable from the metadata store and the cache is not written back; writes and maintenance return `25006`.
+When `fragments_json` is read, the server compares the cached version with the dataset's current version: a match returns the cache, a mismatch reads the current version's snapshot, rebuilds and writes it back to the cache. Cache hits, version mismatches, rebuild timings and JSON sizes are recorded in the server log at DEBUG and INFO levels.
 
 ## Fragments after compaction
 
-`OPTIMIZE` merges fragments and advances the version; the next read of `fragments_json` rebuilds the cache, and a read after that hits:
-
-```sql
-USE analytics;
-OPTIMIZE TABLE public.frag_demo;
-SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'frag_demo';
-SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'frag_demo';
-SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
-WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch')
-ORDER BY metric;
-```
-
-```text
-SET
- Operation |                       Target                        |                                              MetricsJSON
------------+-----------------------------------------------------+-------------------------------------------------------------------------------------------------------
- optimize  | /tmp/hyleon-example/analytics/public/frag_demo.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
-(1 row)
-
-                  fragments_json
----------------------------------------------------
- [{"fragment_id":1,"num_rows":2,"disk_bytes":637}]
-(1 row)
-
-                  fragments_json
----------------------------------------------------
- [{"fragment_id":1,"num_rows":2,"disk_bytes":637}]
-(1 row)
-
-           metric           | value
-----------------------------+-------
- fragments_cache_hit        |    35
- fragments_cache_refresh    |    58
- fragments_version_mismatch |    58
-(3 rows)
-```
-
-| Observation | Result |
-| --- | --- |
-| Before `OPTIMIZE` | The post-delete fragment, `num_rows` is 2 |
-| After `OPTIMIZE` | A new fragment id, `num_rows` is still 2 |
-| First `fragments_json` read | Versions differ, cache rebuilds (`fragments_cache_refresh` plus one) |
-| Second read | Versions match, cache hits (`fragments_cache_hit` plus one) |
-
-- `MetricsJSON` fields vary with the compaction result; a `fragments_removed` of 0 means no fragment was merged (the list already held one fragment, or there was no delete to materialise).
-- Maintenance changes the files under the dataset prefix and the version manifest, so the covered snapshots in `hyleon_table` and `hyleon_index` refresh accordingly while object definition rows stay unchanged.
+`OPTIMIZE` merges fragments and advances the version; the next read of `fragments_json` returns the new fragment list. The maintenance result keeps its `MetricsJSON` summary, and the server log records the changed fragment snapshot.
 
 ## Index coverage and the fragment list
 
@@ -881,12 +732,11 @@ When diagnosing "why did the version not change / why did the fragment list not 
 | 1. Version | `SELECT dataset_version FROM pg_catalog.pg_relations WHERE ...` | Text with the `lance-version:` prefix; compare before and after within one instance |
 | 2. Snapshot | `SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE ...` | Integer version and the fragment id list at that version |
 | 3. Details | `SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = ...` | `fragment_id`, `num_rows`, `disk_bytes` per fragment |
-| 4. Cache | `SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics() ORDER BY metric` | Deltas of the hit, refresh and mismatch counters |
-| 5. Space | `pg_relation_size`, `pg_total_relation_size`, `pg_reclaimable_bytes` | Three measures separately; never compare absolute values across environments |
+| 4. Space | `pg_relation_size`, `pg_total_relation_size`, `pg_reclaimable_bytes` | Three measures separately; never compare absolute values across environments |
 
 - Read the version and snapshot first: if they disagree, either the commit has not finished or a pre-cache value was read; read again to settle it.
 - An empty fragment list `[]` is not an error: the first write is still in buffered writes and gets a fragment id after `OPTIMIZE` or a later commit.
-- Cache counters explain only the read path and do not change data semantics; a troubleshooting record names the object, `dataset_version`, the `fragments` list, the three space measures and the key SQLSTATE, without treating absolute bytes as a conclusion.
+- Fragment cache logs explain only the read path and do not change data semantics; a troubleshooting record names the object, `dataset_version`, the `fragments` list, the three space measures and the key SQLSTATE, without treating absolute bytes as a conclusion.
 
 ## Troubleshooting order
 

@@ -579,160 +579,11 @@ SET
 
 ## 片段缓存与失效
 
-读取 `fragments_json` 时，服务端比较缓存记录的版本与数据集当前版本：一致就命中缓存，不一致就读取当前版本清单重建并写回缓存。`pg_catalog.hyleon_fragment_cache_metrics()` 暴露计数。下面的演示从建表、写入、删除到整理观察三个计数：
-
-```sql
-USE analytics;
-DROP TABLE IF EXISTS public.frag_demo;
-PURGE TABLE IF EXISTS public.frag_demo;
-CREATE TABLE public.frag_demo (id BIGINT, kind VARCHAR) LOCATION '/tmp/hyleon-example/analytics/public/frag_demo.lance';
-INSERT INTO public.frag_demo VALUES (1, 'login'), (2, 'buy'), (3, 'login');
-SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'frag_demo';
-SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
-WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch')
-ORDER BY metric;
-DELETE FROM public.frag_demo WHERE id = 3;
-SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'frag_demo';
-SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
-WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch')
-ORDER BY metric;
-SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'frag_demo';
-SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
-WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch')
-ORDER BY metric;
-```
-
-```text
-SET
-DROP TABLE
- ok
-----
-(0 rows)
-
-CREATE TABLE
- Count
--------
-     3
-(1 row)
-
-INSERT 0 3
- fragments_json
-----------------
- []
-(1 row)
-
-           metric           | value
-----------------------------+-------
- fragments_cache_hit        |    36
- fragments_cache_refresh    |    62
- fragments_version_mismatch |    62
-(3 rows)
-
- Count
--------
-     1
-(1 row)
-
-DELETE 1
-                  fragments_json
----------------------------------------------------
- [{"fragment_id":0,"num_rows":2,"disk_bytes":637}]
-(1 row)
-
-           metric           | value
-----------------------------+-------
- fragments_cache_hit        |    36
- fragments_cache_refresh    |    63
- fragments_version_mismatch |    63
-(3 rows)
-
-                  fragments_json
----------------------------------------------------
- [{"fragment_id":0,"num_rows":2,"disk_bytes":637}]
-(1 row)
-
-           metric           | value
-----------------------------+-------
- fragments_cache_hit        |    37
- fragments_cache_refresh    |    63
- fragments_version_mismatch |    63
-(3 rows)
-```
-
-- 建表与首次写入后，当前版本里还没有进入清单的片段，`fragments_json` 返回 `[]`；此时读取会去读清单并刷新计数（`fragments_cache_refresh`、`fragments_version_mismatch` 各加一）。
-- 删除产生新版本后，清单里出现片段记录；缓存版本落后，所以第一次读先刷新再返回；紧接着再读同一张表就命中缓存，`fragments_cache_hit` 加一。
-- 计数是实例级累计值，不是单表值；跨环境只比较增量与顺序，不比较绝对值。同一张表连续读两次，第二次命中，命中数加一、刷新数不变。
-
-`hyleon_fragment_cache_metrics()` 返回六列指标：命中、刷新、刷新耗时、返回字节数与版本不一致次数，以及一次维护里被选中的片段数。顺序读取同名表与跨版本操作后，各计数按上面的规则变化：
-
-```sql
-SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics() ORDER BY metric;
-```
-
-```text
-             metric              |    value
----------------------------------+-------------
- fragments_cache_hit             |          37
- fragments_cache_refresh         |          63
- fragments_cache_refresh_seconds | 0.018102297
- fragments_json_bytes            |          49
- fragments_version_mismatch      |          63
- optimize_fragments_selected     |           0
-(6 rows)
-```
-
-- `fragments_cache_refresh_seconds` 是刷新耗时的累计秒数，带小数；跨实例、跨执行不可比。`fragments_json_bytes` 是最近一次读取返回的 JSON 字节数，随版本清单内容变化。
-- `optimize_fragments_selected` 记录最近一次维护里被选中的片段数；不跑维护时保持 0。
-- 在只读 catalog 上，`fragments_json` 仍可从元数据存储记录里读到，缓存也不会写回；写入与维护在只读 catalog 上返回 `25006`。
+读取 `fragments_json` 时，服务端比较缓存记录的版本与数据集当前版本：一致就命中缓存，不一致就读取当前版本快照、重建并写回缓存。缓存命中、版本不一致、重建耗时与 JSON 大小会按 DEBUG、INFO 级别写入服务日志。
 
 ## 整理后的片段
 
-`OPTIMIZE` 合并片段并推进版本，下一次读取 `fragments_json` 会重建缓存；版本一致后再读即命中：
-
-```sql
-USE analytics;
-OPTIMIZE TABLE public.frag_demo;
-SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'frag_demo';
-SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = 'frag_demo';
-SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics()
-WHERE metric IN ('fragments_cache_hit', 'fragments_cache_refresh', 'fragments_version_mismatch')
-ORDER BY metric;
-```
-
-```text
-SET
- Operation |                       Target                        |                                              MetricsJSON
------------+-----------------------------------------------------+-------------------------------------------------------------------------------------------------------
- optimize  | /tmp/hyleon-example/analytics/public/frag_demo.lance | {"fragment_compaction":{"fragments_removed":1,"fragments_added":1,"files_removed":2,"files_added":1}}
-(1 row)
-
-                  fragments_json
----------------------------------------------------
- [{"fragment_id":1,"num_rows":2,"disk_bytes":637}]
-(1 row)
-
-                  fragments_json
----------------------------------------------------
- [{"fragment_id":1,"num_rows":2,"disk_bytes":637}]
-(1 row)
-
-           metric           | value
-----------------------------+-------
- fragments_cache_hit        |    38
- fragments_cache_refresh    |    64
- fragments_version_mismatch |    64
-(3 rows)
-```
-
-| 观察 | 结果 |
-| --- | --- |
-| `OPTIMIZE` 前 | 删除后的片段，`num_rows` 为 2 |
-| `OPTIMIZE` 后 | 新片段编号，`num_rows` 仍为 2 |
-| 第一次读取 `fragments_json` | 版本不一致，重建缓存（`fragments_cache_refresh` 加一） |
-| 第二次读取 | 版本一致，命中缓存（`fragments_cache_hit` 加一） |
-
-- `MetricsJSON` 的字段随压实结果变化；`fragments_removed` 为 0 时说明没有片段被合并（清单已经只有一个片段，或没有需要物化的删除）。
-- 维护改变数据集前缀文件与版本清单，`hyleon_table` 与 `hyleon_index` 的覆盖快照随即刷新，对象定义行不变。
+`OPTIMIZE` 合并 fragment 并推进版本；下一次读取 `fragments_json` 会返回新的片段列表。维护结果的 `MetricsJSON` 保留本次整理摘要，服务日志记录片段快照变化。
 
 ## 索引覆盖与片段清单
 
@@ -881,12 +732,11 @@ SET
 | 1. 版本 | `SELECT dataset_version FROM pg_catalog.pg_relations WHERE ...` | 带 `lance-version:` 前缀的文本；同一实例前后比较 |
 | 2. 快照 | `SELECT dataset_version, fragments FROM pg_catalog.hyleon_table WHERE ...` | 整数版本与片段编号列表同版本 |
 | 3. 明细 | `SELECT fragments_json FROM pg_catalog.pg_class WHERE relname = ...` | 每个片段的 `fragment_id`、`num_rows`、`disk_bytes` |
-| 4. 缓存 | `SELECT metric, value FROM pg_catalog.hyleon_fragment_cache_metrics() ORDER BY metric` | 命中、刷新、版本不一致三个计数的增量 |
-| 5. 空间 | `pg_relation_size`、`pg_total_relation_size`、`pg_reclaimable_bytes` | 三个口径分开看，绝对值不跨环境比较 |
+| 4. 空间 | `pg_relation_size`、`pg_total_relation_size`、`pg_reclaimable_bytes` | 三个口径分开看，绝对值不跨环境比较 |
 
 - 版本与快照先看：两者不一致说明要么还没提交完，要么读到的是缓存前的旧值；以再读一次为准。
 - 片段清单为空数组 `[]` 不是错误：首批写入还在缓冲写入里，`OPTIMIZE` 或后续提交合并后才生成片段。
-- 缓存计数只解释读取路径，不改变数据语义；排查记录写对象名、`dataset_version`、`fragments` 列表、三个空间口径与关键 SQLSTATE，不把字节数绝对值当结论。
+- fragment 缓存日志只解释读取路径，不改变数据语义；排查记录写对象名、`dataset_version`、`fragments` 列表、三个空间口径与关键 SQLSTATE，不把字节数绝对值当结论。
 
 ## 排查顺序
 

@@ -2,7 +2,6 @@
 #include "fragment_cache_internal.hpp"
 #include "pg_compat_fixture.hpp"
 #include "pgwire/catalog_display.hpp"
-#include "pgwire/fragment_cache_metrics.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -205,115 +204,7 @@ TEST_CASE("the metadata display caches fragments and rebuilds on version change"
   REQUIRE((read_only_cached.fragments_version == 0));
 }
 
-struct MetricValue {
-  std::string kind;
-  double value = 0.0;
-  std::string details;
-};
-
-MetricValue ReadMetric(duckdb::Connection& connection, const std::string& metric) {
-  auto result =
-      RunSql(connection,
-             "SELECT kind, value, details FROM pg_catalog.hyleon_fragment_cache_metrics() "
-             "WHERE metric = '" +
-                 metric + "'");
-  REQUIRE((result->RowCount() == 1));
-  MetricValue value;
-  value.kind = result->Collection().GetValue(0, 0).ToString();
-  value.value = result->Collection().GetValue(1, 0).GetValue<double>();
-  value.details = result->Collection().GetValue(2, 0).ToString();
-  return value;
-}
-
-TEST_CASE("fragment cache metrics are exposed as a table function", "[pgwire_catalog_compat]") {
-  hyleon::pgwire::ResetFragmentCacheMetrics();
-  FragmentsFixture fixture;
-  TableInfo table;
-  fixture.CreateTable(CatalogOwnership::Managed, "metrics_catalog", table);
-  auto source = hyleon::pgwire::CreateMetadataCatalogDisplaySource();
-  hyleon::pgwire::SetCatalogDisplaySource(source);
-
-  auto all = RunSql(fixture.connection(),
-                    "SELECT metric, kind, value, details FROM "
-                    "pg_catalog.hyleon_fragment_cache_metrics() ORDER BY metric");
-  REQUIRE((all->RowCount() == 6));
-  const auto snapshot = hyleon::pgwire::FragmentCacheMetricsSnapshot();
-  REQUIRE((snapshot.size() == 6));
-  REQUIRE((snapshot[0].metric == "fragments_cache_hit"));
-  REQUIRE((snapshot[1].metric == "fragments_cache_refresh"));
-  REQUIRE((snapshot[2].metric == "fragments_cache_refresh_seconds"));
-  REQUIRE((snapshot[3].metric == "fragments_json_bytes"));
-  REQUIRE((snapshot[4].metric == "fragments_version_mismatch"));
-  REQUIRE((snapshot[5].metric == "optimize_fragments_selected"));
-
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_hit").kind == "counter"));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_hit").value == 0.0));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_hit").details == "{}"));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_refresh").value == 0.0));
-  const auto initial_refresh_seconds =
-      ReadMetric(fixture.connection(), "fragments_cache_refresh_seconds");
-  REQUIRE((initial_refresh_seconds.kind == "histogram"));
-  REQUIRE((initial_refresh_seconds.value == 0.0));
-  REQUIRE((initial_refresh_seconds.details.find("\"count\":0") != std::string::npos));
-  REQUIRE((initial_refresh_seconds.details.find("\"max\":") != std::string::npos));
-  const auto initial_json_bytes = ReadMetric(fixture.connection(), "fragments_json_bytes");
-  REQUIRE((initial_json_bytes.kind == "gauge"));
-  REQUIRE((initial_json_bytes.value == 0.0));
-  REQUIRE((initial_json_bytes.details.find("\"last\":0") != std::string::npos));
-  REQUIRE((initial_json_bytes.details.find("\"max\":0") != std::string::npos));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_version_mismatch").value == 0.0));
-  REQUIRE((ReadMetric(fixture.connection(), "optimize_fragments_selected").value == 0.0));
-
-  auto rebuilt = ListFragments(fixture.connection(), *source, table.id);
-  REQUIRE(!rebuilt.empty());
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_hit").value == 0.0));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_refresh").value == 1.0));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_version_mismatch").value == 1.0));
-  const auto refreshed_seconds =
-      ReadMetric(fixture.connection(), "fragments_cache_refresh_seconds");
-  REQUIRE((refreshed_seconds.value >= 0.0));
-  REQUIRE((refreshed_seconds.details.find("\"count\":1") != std::string::npos));
-  const auto expected_bytes = hyleon::pgwire::SerializeFragmentsJson(rebuilt).size();
-  const auto refreshed_json = ReadMetric(fixture.connection(), "fragments_json_bytes");
-  REQUIRE((refreshed_json.value == static_cast<double>(expected_bytes)));
-  REQUIRE((refreshed_json.details.find("\"last\":" + std::to_string(expected_bytes)) !=
-           std::string::npos));
-
-  auto hit = ListFragments(fixture.connection(), *source, table.id);
-  REQUIRE((hit.size() == rebuilt.size()));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_hit").value == 1.0));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_refresh").value == 1.0));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_version_mismatch").value == 1.0));
-
-  TableInfo cached;
-  REQUIRE(fixture.store->GetTableById(table.id, cached));
-  const int64_t latest = cached.fragments_version;
-  REQUIRE((fixture.store->UpdateTableCatalogFragments(table.id, "[]", latest - 1, latest) ==
-           WriteResult::Changed));
-  auto rebuilt_again = ListFragments(fixture.connection(), *source, table.id);
-  REQUIRE(!rebuilt_again.empty());
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_hit").value == 1.0));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_refresh").value == 2.0));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_version_mismatch").value == 2.0));
-  REQUIRE((ReadMetric(fixture.connection(), "fragments_cache_refresh_seconds")
-               .details.find("\"count\":2") != std::string::npos));
-
-  hyleon::pgwire::RecordOptimizeFragmentsSelected(3);
-  REQUIRE((ReadMetric(fixture.connection(), "optimize_fragments_selected").value == 3.0));
-  hyleon::pgwire::ResetFragmentCacheMetrics();
-}
-
-TEST_CASE("a non-finite refresh duration renders as JSON null", "[pgwire_catalog_compat]") {
-  hyleon::pgwire::ResetFragmentCacheMetrics();
-  hyleon::pgwire::RecordFragmentsCacheRefreshSeconds(std::numeric_limits<double>::infinity());
-  const auto snapshot = hyleon::pgwire::FragmentCacheMetricsSnapshot();
-  REQUIRE((snapshot[2].metric == "fragments_cache_refresh_seconds"));
-  REQUIRE((snapshot[2].details == "{\"count\":1,\"max\":null}"));
-  hyleon::pgwire::ResetFragmentCacheMetrics();
-}
-
 TEST_CASE("fragment cache CAS resolves conflicts and missing tables", "[pgwire_catalog_compat]") {
-  hyleon::pgwire::ResetFragmentCacheMetrics();
   FragmentsFixture fixture;
   TableInfo table;
   fixture.CreateTable(CatalogOwnership::Managed, "cas_catalog", table);
@@ -363,7 +254,6 @@ TEST_CASE("fragment cache CAS resolves conflicts and missing tables", "[pgwire_c
   REQUIRE(fixture.store->GetDeletedTable(dropped.schema_id, "events", dropped_after));
   REQUIRE(dropped_after.catalog_fragments_json.empty());
   REQUIRE((dropped_after.fragments_version == 0));
-  hyleon::pgwire::ResetFragmentCacheMetrics();
 }
 
 TEST_CASE("a fragment cache entry that is not a JSON array reads as no fragments",
@@ -403,7 +293,6 @@ TEST_CASE("a fragment cache entry that is not a JSON array reads as no fragments
   REQUIRE((rows[0].fragment_id == -5));
   REQUIRE((rows[0].num_rows == -1));
   REQUIRE((rows[0].disk_bytes == -1));
-  hyleon::pgwire::ResetFragmentCacheMetrics();
 }
 
 TEST_CASE("a fragment cache refresh failure is reported", "[pgwire_catalog_compat]") {

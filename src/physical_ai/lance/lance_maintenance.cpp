@@ -8,6 +8,7 @@
 #include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -43,7 +44,6 @@
 #include "pgwire/ascii_case.hpp"
 #include "pgwire/bool_text.hpp"
 #include "pgwire/catalog_display.hpp"
-#include "pgwire/fragment_cache_metrics.hpp"
 #include "positional_arguments.hpp"
 #include "string_util.hpp"
 
@@ -303,7 +303,8 @@ string ResolveLanceMaintenanceOptionsJson(ClientContext& context,
   return std::move(*result);
 }
 
-void RecordSelectedFragments(const LanceMaintenanceBindData& bind_data, const string& options) {
+void LogSelectedFragments(ClientContext& context, const LanceMaintenanceBindData& bind_data,
+                          const string& options) {
   if (bind_data.op != LanceMaintenanceOp::OPTIMIZE || options.empty()) {
     return;
   }
@@ -314,7 +315,8 @@ void RecordSelectedFragments(const LanceMaintenanceBindData& bind_data, const st
   }
   auto* fragments = physical_ai::JSONField(document.Root(), "fragments");
   if (physical_ai::JSONIsArray(fragments)) {
-    hyleon::pgwire::RecordOptimizeFragmentsSelected(yy::yyjson_arr_size(fragments));
+    DUCKDB_LOG_DEBUG(context, "hyleon: optimize selected fragments=%llu",
+                     static_cast<unsigned long long>(yy::yyjson_arr_size(fragments)));
   }
 }
 
@@ -375,7 +377,7 @@ string RunLanceMaintenanceOnDataset(ClientContext& context,
       MaintenanceMemWalCompactionExhaustive(bind_data)) {
     options_json = RequireFullMemWalVisibilityOptions(std::move(options_json));
   }
-  RecordSelectedFragments(bind_data, options_json);
+  LogSelectedFragments(context, bind_data, options_json);
   const char* const options_ptr = options_json.empty() ? nullptr : options_json.c_str();
   int32_t rc = -1;
   char* metrics_ptr = nullptr;

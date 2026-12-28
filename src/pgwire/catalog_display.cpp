@@ -35,7 +35,6 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "catalog_internal.hpp"
-#include "pgwire/fragment_cache_metrics.hpp"
 
 namespace hyleon::pgwire {
 
@@ -1265,57 +1264,6 @@ duckdb::ScalarFunction MakeDatabaseSizeFunction() {
       });
 }
 
-struct FragmentCacheMetricsBindData final : public duckdb::TableFunctionData {
-  std::vector<FragmentCacheMetricRow> rows;
-};
-
-struct FragmentCacheMetricsGlobalState final : public duckdb::GlobalTableFunctionState {
-  duckdb::idx_t offset = 0;
-};
-
-duckdb::unique_ptr<duckdb::FunctionData> BindFragmentCacheMetrics(
-    [[maybe_unused]] duckdb::ClientContext& context,
-    [[maybe_unused]] duckdb::TableFunctionBindInput& input,
-    duckdb::vector<duckdb::LogicalType>& return_types, duckdb::vector<duckdb::Identifier>& names) {
-  return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
-                  duckdb::LogicalType::DOUBLE, duckdb::LogicalType::VARCHAR};
-  names = {duckdb::Identifier("metric"), duckdb::Identifier("kind"), duckdb::Identifier("value"),
-           duckdb::Identifier("details")};
-  auto data = duckdb::make_uniq<FragmentCacheMetricsBindData>();
-  data->rows = FragmentCacheMetricsSnapshot();
-  return data;
-}
-
-duckdb::unique_ptr<duckdb::GlobalTableFunctionState> InitFragmentCacheMetrics(
-    [[maybe_unused]] duckdb::ClientContext& context,
-    [[maybe_unused]] duckdb::TableFunctionInitInput& input) {
-  return duckdb::make_uniq<FragmentCacheMetricsGlobalState>();
-}
-
-void ScanFragmentCacheMetrics([[maybe_unused]] duckdb::ClientContext& context,
-                              duckdb::TableFunctionInput& data, duckdb::DataChunk& output) {
-  auto& state = data.global_state->Cast<FragmentCacheMetricsGlobalState>();
-  const auto& bind_data = data.bind_data->Cast<FragmentCacheMetricsBindData>();
-  duckdb::idx_t count = 0;
-  while (state.offset < bind_data.rows.size() && count < STANDARD_VECTOR_SIZE) {
-    const auto& row = bind_data.rows[state.offset++];
-    output.data[0].SetValue(count, duckdb::Value(row.metric));
-    output.data[1].SetValue(count, duckdb::Value(row.kind));
-    output.data[2].SetValue(count, duckdb::Value::DOUBLE(row.value));
-    output.data[3].SetValue(count, duckdb::Value(row.details));
-    count++;
-  }
-  output.SetChildCardinality(count);
-}
-
-duckdb::TableFunction MakeFragmentCacheMetricsTableFunction() {
-  auto function = duckdb::TableFunction(
-      duckdb::Identifier("hyleon_fragment_cache_metrics"), duckdb::vector<duckdb::LogicalType>{},
-      ScanFragmentCacheMetrics, BindFragmentCacheMetrics, InitFragmentCacheMetrics);
-  function.projection_pushdown = false;
-  return function;
-}
-
 struct RoleListBindData final : public duckdb::TableFunctionData {};
 
 struct RoleListGlobalState final : public duckdb::GlobalTableFunctionState {
@@ -1704,8 +1652,6 @@ void CreateDisplayFunctions(duckdb::CatalogTransaction transaction,
       MakeLoadedRowCountFunction("__hyleon_stats_count", &CatalogDisplayQueryState::Statistics));
   CreateDisplayScalar(transaction, schema, "__hyleon_stats_text", MakeStatisticsTextFunction());
   CreateDisplayScalar(transaction, schema, "__hyleon_stats_double", MakeStatisticsDoubleFunction());
-  CreateDisplayTableFunction(transaction, schema, "hyleon_fragment_cache_metrics",
-                             MakeFragmentCacheMetricsTableFunction());
 }
 
 void CreateDisplayMacros(duckdb::CatalogTransaction transaction,
