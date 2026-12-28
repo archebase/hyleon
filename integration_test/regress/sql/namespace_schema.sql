@@ -65,8 +65,8 @@ FROM default_collide_snapshot;
 
 SELECT sign(count(*)) FROM glob('/tmp/hyleon-pg-regress/scratch/namespace_schema/schema_ns/analytics/collide.lance/**');
 
-SELECT count(*) FROM information_schema.schemata
-WHERE catalog_name = 'ns_namespace_schema' AND schema_name = 'analytics';
+SELECT count(*) FROM duckdb_schemas()
+WHERE database_name = 'ns_namespace_schema' AND schema_name = 'analytics';
 
 -- Schemas and their tables are rediscovered when the catalog is attached again.
 DETACH ns_namespace_schema;

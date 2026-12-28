@@ -128,8 +128,9 @@ DROP SCHEMA ds_tx.staging;
 
 ROLLBACK;
 
-SELECT count(*) FROM information_schema.schemata
-WHERE catalog_name = 'ds_tx' AND schema_name = 'staging';
+SELECT count(*) FROM pg_catalog.pg_relations
+WHERE object_type = 'schema' AND catalog_name = 'ds_tx' AND schema_name = 'staging'
+  AND state = 'live';
 
 BEGIN TRANSACTION;
 
@@ -278,8 +279,9 @@ ROLLBACK;
 
 SELECT count(*) FROM ds_tx.public.t;
 
-SELECT count(*) FROM information_schema.schemata
-WHERE catalog_name = 'ds_tx' AND schema_name = 'staging';
+SELECT count(*) FROM pg_catalog.pg_relations
+WHERE object_type = 'schema' AND catalog_name = 'ds_tx' AND schema_name = 'staging'
+  AND state = 'live';
 
 SELECT index_name, index_type, columns FROM pg_catalog.hyleon_index
 WHERE catalog_name = 'ds_tx' AND schema_name = 'public' AND table_name = 't'
