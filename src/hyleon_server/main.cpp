@@ -32,6 +32,7 @@
 #include "pgwire/catalog_display.hpp"
 #include "pgwire/compatibility_settings.hpp"
 #include "pgwire/errors.hpp"
+#include "pgwire/security_observability.hpp"
 #include "pgwire/server.hpp"
 #include "pgwire/server_diagnostics.hpp"
 
@@ -412,7 +413,21 @@ int RunServer(hyleon::ServerConfig& config) {
   try {
     store = std::shared_ptr<hyleon::metadata::MetadataStore>(
         hyleon::metadata::CreateMetadataStore(config.metadata));
-    store->Initialize();
+    const int64_t previous_version = store->Initialize();
+    const bool roles_empty = store->ListRoles().empty();
+    hyleon::pgwire::LogMetadataStartup(previous_version, hyleon::metadata::kMetadataSchemaVersion,
+                                       roles_empty);
+    std::weak_ptr<hyleon::metadata::MetadataStore> weak_store = store;
+    hyleon::pgwire::SetSecurityCountsProvider([weak_store]() {
+      hyleon::pgwire::SecurityCounts counts;
+      const auto locked = weak_store.lock();
+      if (locked) {
+        counts.roles = static_cast<int64_t>(locked->ListRoles().size());
+        counts.role_members = locked->CountRoleMembers();
+        counts.privileges = locked->CountPrivileges();
+      }
+      return counts;
+    });
     catalogs = store->ListCatalogs();
   } catch (...) {
     ReportStartupFailure("could not open the metadata store");

@@ -4860,3 +4860,46 @@ TEST_CASE("partition commit coordinator cleans orphan on version conflict",
   REQUIRE(cleaned);
   REQUIRE((result.metadata_result == WriteResult::Unchanged));
 }
+
+TEST_CASE("initialize reports the previous schema version and counts role rows",
+          "[metadata_store]") {
+  const auto path = ScratchDatabase("initialize_security_counts.duckdb");
+  {
+    auto store = hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(path));
+    REQUIRE((store->Initialize() == -1));
+    REQUIRE((store->Initialize() == hyleon::metadata::kMetadataSchemaVersion));
+    REQUIRE((store->CountRoleMembers() == 0));
+    REQUIRE((store->CountPrivileges() == 0));
+    RoleInfo admin;
+    admin.name = "count_admin";
+    admin.superuser = true;
+    admin.can_login = true;
+    REQUIRE((store->CreateRole(admin) == WriteResult::Changed));
+    RoleInfo member;
+    member.name = "count_member";
+    member.can_login = true;
+    REQUIRE((store->CreateRole(member) == WriteResult::Changed));
+    RoleMemberInfo membership;
+    REQUIRE((store->GrantRole(admin.id, member.id, admin.id, membership) == WriteResult::Changed));
+    REQUIRE((store->CountRoleMembers() == 1));
+    REQUIRE((store->GrantPrivilege({"table", 1, member.id, "SELECT", admin.id}) ==
+             WriteResult::Changed));
+    REQUIRE((store->CountPrivileges() == 1));
+    REQUIRE((store->RevokeRole(admin.id, member.id) == WriteResult::Changed));
+    REQUIRE((store->CountRoleMembers() == 0));
+    REQUIRE((store->RevokePrivilege("table", 1, member.id, "SELECT") == WriteResult::Changed));
+    REQUIRE((store->CountPrivileges() == 0));
+  }
+  RemoveScratchDatabase(path);
+  {
+    StaleSchemaRegistry stale;
+    stale.path = ScratchPath("initialize_migration_version.duckdb");
+    stale.WriteVersionTenLayout();
+    {
+      auto migrated = hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(stale.path));
+      REQUIRE((migrated->Initialize() == 10));
+      REQUIRE((migrated->Initialize() == hyleon::metadata::kMetadataSchemaVersion));
+    }
+    RemoveScratchDatabase(stale.path);
+  }
+}

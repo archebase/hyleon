@@ -168,7 +168,7 @@ public:
   PostgresMetadataStore(PostgresMetadataStore&&) = delete;
   PostgresMetadataStore& operator=(PostgresMetadataStore&&) = delete;
 
-  void Initialize() override {
+  int64_t Initialize() override {
     const auto lease = Acquire();
     auto read_registry = [this]() {
       return ReadMetadataRegistryState(
@@ -244,6 +244,7 @@ $$)SQL");
       });
       registry = read_registry();
     }
+    const int64_t previous_version = registry.recorded_version;
     Execute(MetadataSchemaDdl(MetadataBackend::Postgres));
     if (registry.recorded_version != kNoMetadataSchemaVersion &&
         registry.recorded_version < kMetadataSchemaVersion) {
@@ -259,6 +260,7 @@ $$)SQL");
                   {Number(kMetadataSchemaVersion), Text(NowIso8601())});
     }
     (void)Query(sql::kSeedIndexVersions, {});
+    return previous_version;
   }
 
   std::vector<CatalogInfo> ListCatalogs() override {

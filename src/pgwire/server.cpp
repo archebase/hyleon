@@ -44,6 +44,7 @@
 #include "pgwire/numeric_text.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/scram.hpp"
+#include "pgwire/security_observability.hpp"
 #include "pgwire/server_diagnostics.hpp"
 #include "pgwire/session.hpp"
 #include "pgwire/whitespace.hpp"
@@ -317,6 +318,31 @@ std::vector<std::pair<std::string, std::string>> ParseStartupOptions(std::string
     settings.emplace_back(name, std::string(assignment.substr(separator + 1)));
   }
   return settings;
+}
+
+std::string RemoteAddress(int client_fd) {
+  sockaddr_storage address{};
+  socklen_t length = sizeof(address);
+  auto* const storage = reinterpret_cast<sockaddr*>(&address);
+  if (::getpeername(client_fd, storage, &length) != 0) {
+    return {};
+  }
+  char host[NI_MAXHOST] = {};
+  char service[NI_MAXSERV] = {};
+  if (::getnameinfo(storage, length, host, sizeof(host), service, sizeof(service),
+                    NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+    return {};
+  }
+  std::string remote(host);
+  if (service[0] != '\0') {
+    if (address.ss_family == AF_INET6) {
+      remote = "[" + remote + "]:";
+    } else {
+      remote += ":";
+    }
+    remote += service;
+  }
+  return remote;
 }
 
 }
@@ -962,6 +988,21 @@ namespace {
 
 void ServeMessages(int client_fd, Session& session, SocketSink& sink, size_t max_message_size);
 
+struct ConnectionRoleRegistration {
+  explicit ConnectionRoleRegistration(std::string role_name) : role(std::move(role_name)) {
+    RecordConnectionOpen(role);
+  }
+  ~ConnectionRoleRegistration() {
+    RecordConnectionClose(role);
+  }
+  ConnectionRoleRegistration(const ConnectionRoleRegistration&) = delete;
+  ConnectionRoleRegistration& operator=(const ConnectionRoleRegistration&) = delete;
+  ConnectionRoleRegistration(ConnectionRoleRegistration&&) = delete;
+  ConnectionRoleRegistration& operator=(ConnectionRoleRegistration&&) = delete;
+
+  std::string role;
+};
+
 }
 
 void Server::SharedState::HandleClient(int client_fd) {
@@ -983,6 +1024,8 @@ void Server::SharedState::HandleClient(int client_fd) {
 
   AuthFailure auth_failure = AuthFailure::kProtocol;
   LoginRole role;
+  const std::string method = config_.auth == AuthMethod::Trust ? "trust" : "scram-sha-256";
+  const std::string remote = RemoteAddress(client_fd);
   if (!Authenticate(client_fd, startup, error, auth_failure, role)) {
     std::string_view auth_state = sqlstate::PROTOCOL_VIOLATION;
     if (auth_failure == AuthFailure::kRole) {
@@ -990,9 +1033,14 @@ void Server::SharedState::HandleClient(int client_fd) {
     } else if (auth_failure == AuthFailure::kCredentials) {
       auth_state = sqlstate::INVALID_PASSWORD;
     }
+    LogAuthEvent(false, startup.Parameter("user"), method, remote, auth_state);
+    RecordAuthFailure();
     WriteFatal(client_fd, auth_state, error);
     return;
   }
+  LogAuthEvent(true, role.name, method, remote, "00000");
+  RecordAuthSuccess();
+  const ConnectionRoleRegistration connection_role(role.name);
 
   SessionOptions options;
   options.catalog = config_.catalog;

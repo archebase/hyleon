@@ -8,6 +8,7 @@
 #include "duckdb/planner/planner_extension.hpp"
 #include "lance_metadata_store.hpp"
 #include "metadata/metadata_store.hpp"
+#include "pgwire/security_observability.hpp"
 #include "value_row_emitter.hpp"
 
 #include <algorithm>
@@ -263,6 +264,7 @@ unique_ptr<GlobalTableFunctionState> BootstrapRoleInit(ClientContext& context,
         "could not create the bootstrap role");
   }
   store.ClaimUnownedObjects(role.id);
+  hyleon::pgwire::LogRoleEvent("role_create", "bootstrap", role.name);
   auto state = make_uniq<AuthRowsGlobalState>();
   state->rows.push_back(vector<Value>{Value::BIGINT(role.id), Value(role.name),
                                       Value::BOOLEAN(role.superuser),

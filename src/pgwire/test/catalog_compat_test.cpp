@@ -19,6 +19,7 @@
 #include "pgwire/errors.hpp"
 #include "pgwire/pg_compat.hpp"
 #include "pgwire/protocol.hpp"
+#include "pgwire/security_observability.hpp"
 #include "pgwire_test_support.hpp"
 
 namespace {
@@ -1093,6 +1094,73 @@ void CheckRoleCatalogAndPrivileges(duckdb::Connection& connection) {
   Query(connection, "DETACH hyleon_catalog");
 }
 
+void CheckSecurityMetrics(duckdb::Connection& connection) {
+  struct ScopedSecurityMetricsReset {
+    ScopedSecurityMetricsReset() {
+      hyleon::pgwire::ResetSecurityObservabilityForTests();
+    }
+    ~ScopedSecurityMetricsReset() {
+      hyleon::pgwire::ResetSecurityObservabilityForTests();
+    }
+  } const reset;
+  hyleon::pgwire::RecordAuthSuccess();
+  hyleon::pgwire::RecordAuthFailure();
+  hyleon::pgwire::RecordAuthorizationDenial();
+  hyleon::pgwire::RecordAclQuerySeconds(0.5);
+  hyleon::pgwire::RecordConnectionOpen("metrics_role");
+  hyleon::pgwire::SetSecurityCountsProvider([] { return hyleon::pgwire::SecurityCounts{2, 3, 4}; });
+  auto described = Query(connection, "DESCRIBE SELECT * FROM pg_catalog.hyleon_security_metrics()");
+  REQUIRE((described->RowCount() == 4));
+  const std::array<std::string, 4> columns = {"metric", "kind", "value", "details"};
+  for (std::size_t index = 0; index < columns.size(); index++) {
+    REQUIRE((described->Collection().GetValue(0, index).ToString() == columns[index]));
+  }
+  auto result = Query(connection,
+                      "SELECT metric, kind, value, details FROM "
+                      "pg_catalog.hyleon_security_metrics() ORDER BY metric, details");
+  bool saw_auth_successes = false;
+  bool saw_auth_failures = false;
+  bool saw_denials = false;
+  bool saw_roles = false;
+  bool saw_role_members = false;
+  bool saw_privileges = false;
+  bool saw_acl = false;
+  bool saw_connection = false;
+  for (duckdb::idx_t row = 0; row < result->RowCount(); row++) {
+    const std::string metric = result->Collection().GetValue(0, row).ToString();
+    const std::string kind = result->Collection().GetValue(1, row).ToString();
+    const double value = result->Collection().GetValue(2, row).GetValue<double>();
+    const std::string details = result->Collection().GetValue(3, row).ToString();
+    if (metric == "auth_successes") {
+      saw_auth_successes = kind == "counter" && value == 1.0;
+    } else if (metric == "auth_failures") {
+      saw_auth_failures = kind == "counter" && value == 1.0;
+    } else if (metric == "authorization_denials") {
+      saw_denials = kind == "counter" && value == 1.0;
+    } else if (metric == "roles") {
+      saw_roles = kind == "gauge" && value == 2.0;
+    } else if (metric == "role_members") {
+      saw_role_members = kind == "gauge" && value == 3.0;
+    } else if (metric == "privileges") {
+      saw_privileges = kind == "gauge" && value == 4.0;
+    } else if (metric == "acl_query_seconds") {
+      saw_acl =
+          kind == "histogram" && value == 0.5 && details.find("\"count\":1") != std::string::npos;
+    } else if (metric == "connections_by_role") {
+      saw_connection = kind == "gauge" && value == 1.0 &&
+                       details.find("\"role\":\"metrics_role\"") != std::string::npos;
+    }
+  }
+  REQUIRE(saw_auth_successes);
+  REQUIRE(saw_auth_failures);
+  REQUIRE(saw_denials);
+  REQUIRE(saw_roles);
+  REQUIRE(saw_role_members);
+  REQUIRE(saw_privileges);
+  REQUIRE(saw_acl);
+  REQUIRE(saw_connection);
+}
+
 }
 
 struct CatalogCheck {
@@ -1115,6 +1183,7 @@ constexpr auto kCatalogChecks = std::to_array<CatalogCheck>({
     {"the owner a deployment configures", CheckConfiguredOwner},
     {"a FLOAT[4] column maps to float4[]", CheckArrayTypeMapping},
     {"the pg_catalog display contract", CheckDisplayCatalog},
+    {"the security metrics table function", CheckSecurityMetrics},
 });
 
 std::string RewriteCopyDefault(std::string_view sql) {

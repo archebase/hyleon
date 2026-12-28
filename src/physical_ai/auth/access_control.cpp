@@ -41,12 +41,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
+
+#include "pgwire/security_observability.hpp"
 
 namespace hyleon::auth {
 
@@ -105,6 +108,68 @@ PermissionException Denied(const std::string& message) {
   return PermissionException("permission denied: " + message);
 }
 
+struct AuthorizationStatementState final : duckdb::ClientContextState {
+  std::string statement;
+};
+
+constexpr const char* kAuthorizationStatementKey = "hyleon_authorization_statement";
+
+class AclQueryTimer {
+public:
+  AclQueryTimer() : top_(Depth()++ == 0), start_(std::chrono::steady_clock::now()) {}
+  ~AclQueryTimer() {
+    --Depth();
+    if (top_) {
+      const double seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
+      hyleon::pgwire::RecordAclQuerySeconds(seconds);
+    }
+  }
+  AclQueryTimer(const AclQueryTimer&) = delete;
+  AclQueryTimer& operator=(const AclQueryTimer&) = delete;
+  AclQueryTimer(AclQueryTimer&&) = delete;
+  AclQueryTimer& operator=(AclQueryTimer&&) = delete;
+
+private:
+  static int& Depth() {
+    static thread_local int depth = 0;
+    return depth;
+  }
+
+  bool top_;
+  std::chrono::steady_clock::time_point start_;
+};
+
+std::string AuthorizationRoleName(ClientContext& context) {
+  const auto* identity = FindSessionIdentity(context);
+  if (identity != nullptr && !identity->role_name.empty()) {
+    return identity->role_name;
+  }
+  return "internal";
+}
+
+std::string CurrentAuthorizationStatement(ClientContext& context) {
+  auto* state =
+      context.registered_state->Get<AuthorizationStatementState>(kAuthorizationStatementKey).get();
+  return state != nullptr ? state->statement : std::string();
+}
+
+void LogDenial(ClientContext& context, std::string_view role_name, std::string_view object_type,
+               int64_t object_id, std::string_view privilege) {
+  const std::string role =
+      role_name.empty() ? AuthorizationRoleName(context) : std::string(role_name);
+  hyleon::pgwire::LogAuthorizationDenied(role, object_type, object_id, privilege,
+                                         CurrentAuthorizationStatement(context));
+  hyleon::pgwire::RecordAuthorizationDenial();
+}
+
+[[noreturn]] void ThrowDenied(ClientContext& context, std::string_view role_name,
+                              std::string_view object_type, int64_t object_id,
+                              std::string_view privilege, const std::string& message) {
+  LogDenial(context, role_name, object_type, object_id, privilege);
+  throw Denied(message);
+}
+
 std::optional<RoleInfo> ResolveSessionRole(ClientContext& context, MetadataStore& store) {
   const auto* identity = FindSessionIdentity(context);
   if (identity == nullptr || !identity->authenticated) {
@@ -123,13 +188,16 @@ std::optional<RoleInfo> ResolveSessionRole(ClientContext& context, MetadataStore
 RoleInfo RequireSessionRole(ClientContext& context, MetadataStore& store, std::string_view action) {
   const auto* identity = FindSessionIdentity(context);
   if (identity == nullptr || !identity->authenticated) {
+    LogDenial(context, AuthorizationRoleName(context), "operation", 0, "SESSION");
     throw Denied(std::string(action) + " requires an authenticated session");
   }
   RoleInfo role;
   if (!store.GetRoleById(identity->role_id, role)) {
+    LogDenial(context, AuthorizationRoleName(context), "operation", 0, "SESSION");
     throw Denied(std::string(action) + " is refused because the session role no longer exists");
   }
   if (!role.can_login) {
+    LogDenial(context, role.name, "operation", 0, "SESSION");
     throw Denied(std::string(action) + " is refused because the session role cannot log in");
   }
   return role;
@@ -225,6 +293,38 @@ bool IsAllowedInternalFunction(const std::string& name) {
       "__hyleon_database_list",
       "__hyleon_index_list",
       "__hyleon_functions",
+      "__hyleon_database_size_bytes",
+      "__hyleon_dropped_column_bigint",
+      "__hyleon_dropped_columns",
+      "__hyleon_dropped_columns_count",
+      "__hyleon_dropped_column_text",
+      "__hyleon_has_database_privilege",
+      "__hyleon_has_schema_privilege",
+      "__hyleon_has_table_privilege",
+      "__hyleon_index_registry",
+      "__hyleon_registry_acl",
+      "__hyleon_registry_bigint",
+      "__hyleon_registry_count",
+      "__hyleon_registry_text",
+      "__hyleon_relation_fragments",
+      "__hyleon_relation_fragments_json",
+      "__hyleon_relation_index_bytes",
+      "__hyleon_relation_reclaimable_bytes",
+      "__hyleon_relation_registry",
+      "__hyleon_relation_rows",
+      "__hyleon_relation_size_bytes",
+      "__hyleon_relation_total_bytes",
+      "__hyleon_relation_version",
+      "__hyleon_role_bigint",
+      "__hyleon_role_member_bigint",
+      "__hyleon_role_members",
+      "__hyleon_role_members_count",
+      "__hyleon_roles",
+      "__hyleon_roles_count",
+      "__hyleon_role_text",
+      "__hyleon_stats_count",
+      "__hyleon_stats_double",
+      "__hyleon_stats_text",
       "__hyleon_create_table",
       "__hyleon_analyze_table",
       "__hyleon_create_database",
@@ -275,9 +375,20 @@ struct AuthorizationState {
   ClientContext& context;
   MetadataStore& store;
   int64_t role_id = 0;
+  std::string role_name;
   std::vector<int64_t> effective_roles;
   std::unordered_set<const LogicalOperator*> visited;
+  std::string statement;
 };
+
+[[noreturn]] void ThrowStateDenied(const AuthorizationState& state, std::string_view object_type,
+                                   int64_t object_id, std::string_view privilege,
+                                   const std::string& message) {
+  hyleon::pgwire::LogAuthorizationDenied(state.role_name, object_type, object_id, privilege,
+                                         state.statement);
+  hyleon::pgwire::RecordAuthorizationDenial();
+  throw Denied(message);
+}
 
 bool EffectiveRolesContain(const std::vector<int64_t>& roles, int64_t role_id) {
   return std::find(roles.begin(), roles.end(), role_id) != roles.end();
@@ -299,6 +410,7 @@ bool CheckExplicitPrivilege(MetadataStore& store, const std::vector<int64_t>& ef
 void RequireStatePrivilege(AuthorizationState& state, std::string_view object_type,
                            int64_t object_id, std::string_view privilege,
                            const std::string& action) {
+  AclQueryTimer timer;
   if (IsObjectOwner(state.store, state.role_id, object_type, object_id)) {
     return;
   }
@@ -306,20 +418,24 @@ void RequireStatePrivilege(AuthorizationState& state, std::string_view object_ty
                              privilege)) {
     return;
   }
-  throw Denied(action + " requires " + UpperAscii(privilege) + " privilege on " +
-               std::string(object_type) + " " + std::to_string(object_id));
+  const std::string privilege_text = UpperAscii(privilege);
+  ThrowStateDenied(state, object_type, object_id, privilege_text,
+                   action + " requires " + privilege_text + " privilege on " +
+                       std::string(object_type) + " " + std::to_string(object_id));
 }
 
 void RequireTargetPrivilege(AuthorizationState& state, const TableCatalogEntry& entry,
                             std::string_view privilege, const std::string& action) {
+  AclQueryTimer timer;
   const auto table_id = ResolveHyleonTableId(state.store, &entry);
   if (table_id) {
     RequireStatePrivilege(state, "table", *table_id, privilege, action);
     return;
   }
   if (!IsNonHyleonInternalTable(entry)) {
-    throw Denied(action + " is refused for table \"" + TableDisplayName(entry) +
-                 "\" because it is not a registered Hyleon table");
+    ThrowStateDenied(state, "table", 0, UpperAscii(privilege),
+                     action + " is refused for table \"" + TableDisplayName(entry) +
+                         "\" because it is not a registered Hyleon table");
   }
 }
 
@@ -350,14 +466,17 @@ void AuthorizeLogicalGet(AuthorizationState& state, const duckdb::LogicalGet& ge
     if (IsNonHyleonInternalTable(*entry)) {
       return;
     }
-    throw Denied("table \"" + TableDisplayName(*entry) + "\" is not a registered Hyleon object");
+    ThrowStateDenied(
+        state, "table", 0, "SELECT",
+        "table \"" + TableDisplayName(*entry) + "\" is not a registered Hyleon object");
   }
 
   const std::string raw_name = get.function.GetName().GetIdentifierName();
   const std::string name = LowerAscii(raw_name);
   if (StartsWith(name, "__hyleon_")) {
     if (IsSuperuserOnlyInternalFunction(name) || !IsAllowedInternalFunction(name)) {
-      throw Denied("internal function \"" + raw_name + "\" requires a superuser");
+      ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                       "internal function \"" + raw_name + "\" requires a superuser");
     }
     return;
   }
@@ -365,14 +484,16 @@ void AuthorizeLogicalGet(AuthorizationState& state, const duckdb::LogicalGet& ge
     if (IsAllowedInternalFunction(name)) {
       return;
     }
-    throw Denied("direct Lance access through \"" + raw_name + "\" requires a superuser");
+    ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                     "direct Lance access through \"" + raw_name + "\" requires a superuser");
   }
   if (IsExternalTableFunction(name)) {
-    throw Denied("external table function \"" + raw_name + "\" requires a superuser");
+    ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                     "external table function \"" + raw_name + "\" requires a superuser");
   }
 }
 
-void AuthorizeLogicalCreate(AuthorizationState&, LogicalOperator& op) {
+void AuthorizeLogicalCreate(AuthorizationState& state, LogicalOperator& op) {
   if (auto* create = dynamic_cast<duckdb::LogicalCreate*>(&op)) {
     if (op.type == LogicalOperatorType::LOGICAL_CREATE_MACRO && create->info != nullptr &&
         create->info->temporary) {
@@ -385,19 +506,20 @@ void AuthorizeLogicalCreate(AuthorizationState&, LogicalOperator& op) {
   } else if (op.type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
     return;
   }
-  throw Denied("this CREATE statement requires a superuser");
+  ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                   "this CREATE statement requires a superuser");
 }
 
-void AuthorizeLogicalDrop(AuthorizationState&, LogicalOperator& op) {
+void AuthorizeLogicalDrop(AuthorizationState& state, LogicalOperator& op) {
   auto& drop = op.Cast<duckdb::LogicalDrop>();
   if (drop.info != nullptr && (drop.info->type == CatalogType::TABLE_ENTRY ||
                                drop.info->type == CatalogType::SCHEMA_ENTRY)) {
     return;
   }
-  throw Denied("this DROP statement requires a superuser");
+  ThrowStateDenied(state, "operation", 0, "SUPERUSER", "this DROP statement requires a superuser");
 }
 
-void AuthorizeLogicalAlter(AuthorizationState&, LogicalOperator& op) {
+void AuthorizeLogicalAlter(AuthorizationState& state, LogicalOperator& op) {
   auto& alter = op.Cast<duckdb::LogicalAlter>();
   if (alter.info != nullptr) {
     const auto catalog_type = alter.info->GetCatalogType();
@@ -405,7 +527,7 @@ void AuthorizeLogicalAlter(AuthorizationState&, LogicalOperator& op) {
       return;
     }
   }
-  throw Denied("this ALTER statement requires a superuser");
+  ThrowStateDenied(state, "operation", 0, "SUPERUSER", "this ALTER statement requires a superuser");
 }
 
 void AuthorizeLogicalCreateIndex(AuthorizationState& state, LogicalOperator& op) {
@@ -415,12 +537,14 @@ void AuthorizeLogicalCreateIndex(AuthorizationState& state, LogicalOperator& op)
     if (IsObjectOwner(state.store, state.role_id, "table", *table_id)) {
       return;
     }
-    throw Denied("CREATE INDEX on table \"" + TableDisplayName(create_index.table) +
-                 "\" requires table ownership");
+    ThrowStateDenied(state, "table", *table_id, "OWNER",
+                     "CREATE INDEX on table \"" + TableDisplayName(create_index.table) +
+                         "\" requires table ownership");
   }
   if (!IsNonHyleonInternalTable(create_index.table)) {
-    throw Denied("CREATE INDEX on table \"" + TableDisplayName(create_index.table) +
-                 "\" requires a superuser");
+    ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                     "CREATE INDEX on table \"" + TableDisplayName(create_index.table) +
+                         "\" requires a superuser");
   }
 }
 
@@ -435,12 +559,14 @@ void AuthorizeLogicalVacuum(AuthorizationState& state, LogicalOperator& op) {
     if (IsObjectOwner(state.store, state.role_id, "table", *table_id)) {
       return;
     }
-    throw Denied("VACUUM or ANALYZE on table \"" + TableDisplayName(table) +
-                 "\" requires table ownership");
+    ThrowStateDenied(
+        state, "table", *table_id, "OWNER",
+        "VACUUM or ANALYZE on table \"" + TableDisplayName(table) + "\" requires table ownership");
   }
   if (!IsNonHyleonInternalTable(table)) {
-    throw Denied("VACUUM or ANALYZE on table \"" + TableDisplayName(table) +
-                 "\" requires a superuser");
+    ThrowStateDenied(
+        state, "operation", 0, "SUPERUSER",
+        "VACUUM or ANALYZE on table \"" + TableDisplayName(table) + "\" requires a superuser");
   }
 }
 
@@ -541,36 +667,43 @@ void AuthorizeOperator(AuthorizationState& state, LogicalOperator& op, SkipTarge
     }
     case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
       AuthorizeChildren(state, op, skip);
-      throw Denied("COPY TO an external file requires a superuser");
+      ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                       "COPY TO an external file requires a superuser");
     case LogicalOperatorType::LOGICAL_ATTACH:
     case LogicalOperatorType::LOGICAL_DETACH:
-      throw Denied("ATTACH and DETACH require a superuser");
+      ThrowStateDenied(state, "operation", 0, "SUPERUSER", "ATTACH and DETACH require a superuser");
     case LogicalOperatorType::LOGICAL_LOAD:
     case LogicalOperatorType::LOGICAL_UPDATE_EXTENSIONS:
-      throw Denied("loading extensions requires a superuser");
+      ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                       "loading extensions requires a superuser");
     case LogicalOperatorType::LOGICAL_CREATE_SECRET:
-      throw Denied("creating secrets requires a superuser");
+      ThrowStateDenied(state, "operation", 0, "SUPERUSER", "creating secrets requires a superuser");
     case LogicalOperatorType::LOGICAL_COPY_DATABASE:
     case LogicalOperatorType::LOGICAL_EXPORT:
-      throw Denied("copying or exporting databases requires a superuser");
+      ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                       "copying or exporting databases requires a superuser");
     case LogicalOperatorType::LOGICAL_CONNECT:
     case LogicalOperatorType::LOGICAL_DISCONNECT:
-      throw Denied("CONNECT and DISCONNECT require a superuser");
+      ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                       "CONNECT and DISCONNECT require a superuser");
     case LogicalOperatorType::LOGICAL_EXTERNAL_RESOURCE:
-      throw Denied("external resources require a superuser");
+      ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                       "external resources require a superuser");
     case LogicalOperatorType::LOGICAL_SET: {
       auto& set = op.Cast<duckdb::LogicalSet>();
       if (IsSensitiveSetting(set.name.GetIdentifierName())) {
-        throw Denied("changing setting \"" + set.name.GetIdentifierName() +
-                     "\" requires a superuser");
+        ThrowStateDenied(
+            state, "operation", 0, "SUPERUSER",
+            "changing setting \"" + set.name.GetIdentifierName() + "\" requires a superuser");
       }
       break;
     }
     case LogicalOperatorType::LOGICAL_RESET: {
       auto& reset = op.Cast<duckdb::LogicalReset>();
       if (IsSensitiveSetting(reset.name.GetIdentifierName())) {
-        throw Denied("resetting setting \"" + reset.name.GetIdentifierName() +
-                     "\" requires a superuser");
+        ThrowStateDenied(
+            state, "operation", 0, "SUPERUSER",
+            "resetting setting \"" + reset.name.GetIdentifierName() + "\" requires a superuser");
       }
       break;
     }
@@ -653,8 +786,10 @@ MetadataStore& RequireMetadataStore(ClientContext& context) {
     }
     return duckdb::GetMetadataStore(context);
   } catch (const PermissionException&) {
+    LogDenial(context, AuthorizationRoleName(context), "operation", 0, "METADATA");
     throw;
   } catch (const std::exception& error) {
+    LogDenial(context, AuthorizationRoleName(context), "operation", 0, "METADATA");
     throw PermissionException("permission denied: the metadata store is unavailable: " +
                               std::string(error.what()));
   }
@@ -672,12 +807,14 @@ void RequireSuperuser(ClientContext& context, std::string_view action) {
   if (IsInternalSession(context)) {
     return;
   }
+  AclQueryTimer timer;
   auto& store = RequireMetadataStore(context);
   const auto role = RequireSessionRole(context, store, action);
   if (role.superuser) {
     return;
   }
-  throw Denied(std::string(action) + " requires a superuser");
+  ThrowDenied(context, role.name, "operation", 0, "SUPERUSER",
+              std::string(action) + " requires a superuser");
 }
 
 std::vector<int64_t> EffectiveRoleIds(MetadataStore& store, int64_t role_id) {
@@ -706,6 +843,7 @@ std::vector<int64_t> EffectiveRoleIds(MetadataStore& store, int64_t role_id) {
 bool RoleHasPrivilege(MetadataStore& store, int64_t role_id, std::string_view object_type,
                       int64_t object_id, std::string_view privilege) {
   ValidateObjectType(object_type);
+  AclQueryTimer timer;
   if (role_id <= 0) {
     return false;
   }
@@ -719,6 +857,7 @@ bool HasPrivilege(ClientContext& context, std::string_view object_type, int64_t 
   if (IsInternalSession(context)) {
     return true;
   }
+  AclQueryTimer timer;
   auto& store = RequireMetadataStore(context);
   const auto role = ResolveSessionRole(context, store);
   if (!role) {
@@ -739,6 +878,7 @@ bool IsObjectOwner(MetadataStore& store, int64_t role_id, std::string_view objec
   if (role_id <= 0) {
     return false;
   }
+  AclQueryTimer timer;
   if (object_type == "catalog") {
     CatalogInfo catalog;
     return store.GetCatalogById(object_id, catalog) && catalog.owner_id == role_id;
@@ -757,6 +897,7 @@ void RequirePrivilege(ClientContext& context, std::string_view object_type, int6
   if (IsInternalSession(context)) {
     return;
   }
+  AclQueryTimer timer;
   auto& store = RequireMetadataStore(context);
   const auto role = RequireSessionRole(context, store, action);
   if (role.superuser) {
@@ -768,8 +909,10 @@ void RequirePrivilege(ClientContext& context, std::string_view object_type, int6
   if (RoleHasPrivilege(store, role.id, object_type, object_id, privilege)) {
     return;
   }
-  throw Denied(std::string(action) + " requires " + UpperAscii(privilege) + " privilege on " +
-               std::string(object_type) + " " + std::to_string(object_id));
+  const std::string privilege_text = UpperAscii(privilege);
+  ThrowDenied(context, role.name, object_type, object_id, privilege_text,
+              std::string(action) + " requires " + privilege_text + " privilege on " +
+                  std::string(object_type) + " " + std::to_string(object_id));
 }
 
 void RequireObjectOwner(ClientContext& context, std::string_view object_type, int64_t object_id,
@@ -778,6 +921,7 @@ void RequireObjectOwner(ClientContext& context, std::string_view object_type, in
   if (IsInternalSession(context)) {
     return;
   }
+  AclQueryTimer timer;
   auto& store = RequireMetadataStore(context);
   const auto role = RequireSessionRole(context, store, action);
   if (role.superuser) {
@@ -786,8 +930,9 @@ void RequireObjectOwner(ClientContext& context, std::string_view object_type, in
   if (IsObjectOwner(store, role.id, object_type, object_id)) {
     return;
   }
-  throw Denied(std::string(action) + " requires ownership of " + std::string(object_type) + " " +
-               std::to_string(object_id));
+  ThrowDenied(context, role.name, object_type, object_id, "OWNER",
+              std::string(action) + " requires ownership of " + std::string(object_type) + " " +
+                  std::to_string(object_id));
 }
 
 std::string_view DeletePrivilege(ClientContext& context) {
@@ -798,6 +943,9 @@ std::string_view DeletePrivilege(ClientContext& context) {
 void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
                              duckdb::BoundStatement& statement) {
   auto& context = input.context;
+  auto& statement_state = *context.registered_state->GetOrCreate<AuthorizationStatementState>(
+      kAuthorizationStatementKey);
+  statement_state.statement = context.GetCurrentQuery();
   if (IsInternalSession(context)) {
     return;
   }
@@ -806,7 +954,13 @@ void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
   if (role.superuser) {
     return;
   }
-  AuthorizationState state{context, store, role.id, EffectiveRoleIds(store, role.id), {}};
+  AuthorizationState state{context,
+                           store,
+                           role.id,
+                           role.name,
+                           EffectiveRoleIds(store, role.id),
+                           {},
+                           CurrentAuthorizationStatement(context)};
   AuthorizeBoundPlan(state, statement);
 }
 

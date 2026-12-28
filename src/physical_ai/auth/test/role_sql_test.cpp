@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
+#include <iostream>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "duckdb.hpp"
@@ -12,6 +16,7 @@
 #include "metadata/metadata_store.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/scram.hpp"
+#include "pgwire/security_observability.hpp"
 #include "pgwire/session_identity.hpp"
 #include "physical_ai/test_support/plan_fixture.hpp"
 #include "test_support/test_helpers.hpp"
@@ -86,6 +91,50 @@ std::vector<std::string> PrivilegesOf(MetadataStore& store, const std::string& o
     privileges.push_back(entry.privilege);
   }
   return privileges;
+}
+
+class StderrCapture {
+public:
+  StderrCapture() : previous_(std::cerr.rdbuf(stream_.rdbuf())) {}
+  ~StderrCapture() {
+    std::cerr.rdbuf(previous_);
+  }
+  StderrCapture(const StderrCapture&) = delete;
+  StderrCapture& operator=(const StderrCapture&) = delete;
+  StderrCapture(StderrCapture&&) = delete;
+  StderrCapture& operator=(StderrCapture&&) = delete;
+
+  std::string Text() {
+    return stream_.str();
+  }
+
+private:
+  std::ostringstream stream_;
+  std::streambuf* previous_;
+};
+
+bool HasLogLine(const std::string& output, std::initializer_list<std::string_view> fragments) {
+  std::size_t start = 0;
+  while (start < output.size()) {
+    const auto end = output.find('\n', start);
+    const std::string_view line = std::string_view(output).substr(
+        start, end == std::string::npos ? output.size() - start : end - start);
+    bool matches = true;
+    for (const auto fragment : fragments) {
+      if (line.find(fragment) == std::string_view::npos) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return true;
+    }
+    if (end == std::string::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  return false;
 }
 
 }
@@ -346,4 +395,69 @@ TEST_CASE("unsupported role grant and row level security statements return 0A000
     REQUIRE(failure.failed);
     REQUIRE((failure.sqlstate == "0A000"));
   }
+}
+
+TEST_CASE("role statements log role privilege owner and denial events", "[role_sql]") {
+  PlanFixture fixture("role_sql_observability");
+  fixture.CreateCatalog("role_db", "CREATE TABLE role_db.public.events (id BIGINT)");
+  auto& db = fixture.Db();
+  auto& store = StoreOf(fixture);
+  Execute(db, "CREATE ROLE admin LOGIN SUPERUSER");
+  Execute(db, "CREATE ROLE group_role");
+  Execute(db, "CREATE ROLE analyst LOGIN");
+  hyleon::metadata::CatalogInfo catalog;
+  REQUIRE(store.GetCatalog("role_db", catalog));
+  hyleon::metadata::SchemaInfo schema;
+  REQUIRE(store.GetSchema(catalog.id, "public", schema));
+  hyleon::metadata::TableInfo table;
+  REQUIRE(store.GetTable(schema.id, "events", table));
+
+  hyleon::pgwire::ResetSecurityObservabilityForTests();
+  std::string output;
+  {
+    StderrCapture capture;
+    Execute(db, "CREATE ROLE member_role LOGIN");
+    Execute(db, "ALTER ROLE member_role NOLOGIN");
+    Execute(db, "GRANT group_role TO member_role");
+    Execute(db, "REVOKE group_role FROM member_role");
+    Execute(db, "GRANT SELECT ON TABLE role_db.public.events TO analyst");
+    Execute(db, "REVOKE SELECT ON TABLE role_db.public.events FROM analyst");
+    Execute(db, "ALTER TABLE role_db.public.events OWNER TO group_role");
+    Execute(db, "DROP ROLE member_role");
+    const auto analyst = RequireRole(store, "analyst");
+    AuthenticateAs(fixture, analyst, false);
+    RequireFailure(db, "SELECT count(*) FROM role_db.public.events", "permission denied", "42501");
+    output = capture.Text();
+  }
+
+  REQUIRE(HasLogLine(output, {"\"event\":\"role_create\"", "\"role\":\"member_role\""}));
+  REQUIRE(HasLogLine(output, {"\"event\":\"role_alter\"", "\"role\":\"member_role\""}));
+  REQUIRE(HasLogLine(output, {"\"event\":\"role_grant\"", "\"role\":\"group_role\"",
+                              "\"member\":\"member_role\"", "\"grantor_id\":"}));
+  REQUIRE(HasLogLine(output, {"\"event\":\"role_revoke\"", "\"role\":\"group_role\"",
+                              "\"member\":\"member_role\"", "\"grantor_id\":"}));
+  REQUIRE(HasLogLine(output, {"\"event\":\"privilege_grant\"", "\"grantee\":\"analyst\"",
+                              "\"object_type\":\"table\"", "\"privilege\":\"SELECT\""}));
+  REQUIRE(HasLogLine(output, {"\"event\":\"privilege_revoke\"", "\"grantee\":\"analyst\"",
+                              "\"object_type\":\"table\"", "\"privilege\":\"SELECT\""}));
+  REQUIRE(HasLogLine(output, {"\"event\":\"owner_transfer\"", "\"object_type\":\"table\"",
+                              "\"owner\":\"group_role\""}));
+  REQUIRE(HasLogLine(output, {"\"event\":\"role_drop\"", "\"role\":\"member_role\""}));
+  REQUIRE(
+      HasLogLine(output, {"\"event\":\"authorization_denied\"", "\"role\":\"analyst\"",
+                          "\"object_type\":\"table\"", "\"object_id\":" + std::to_string(table.id),
+                          "\"privilege\":\"SELECT\"", "\"statement\":", "\"sqlstate\":\"42501\""}));
+  const auto rows = hyleon::pgwire::SecurityMetricsSnapshot();
+  bool saw_denial = false;
+  bool saw_acl = false;
+  for (const auto& row : rows) {
+    if (row.metric == "authorization_denials") {
+      saw_denial = row.value >= 1.0;
+    }
+    if (row.metric == "acl_query_seconds") {
+      saw_acl = row.details.find("\"count\":0") == std::string::npos;
+    }
+  }
+  REQUIRE(saw_denial);
+  REQUIRE(saw_acl);
 }

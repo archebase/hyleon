@@ -11,6 +11,7 @@
 #include "metadata/metadata_store.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/scram.hpp"
+#include "pgwire/security_observability.hpp"
 
 namespace hyleon::server {
 namespace {
@@ -142,6 +143,7 @@ BootstrapOutcome BootstrapSuperuser(metadata::MetadataStore& store, const Bootst
       role = std::move(stored);
     }
     (void)store.ClaimUnownedObjects(role.id);
+    hyleon::pgwire::LogRoleEvent("role_create", "bootstrap", role.name);
     outcome.created = true;
     outcome.role_id = role.id;
     outcome.role_name = role.name;

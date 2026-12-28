@@ -26,6 +26,8 @@ private:
 
 enum class MetadataBackend : uint8_t { Duckdb, Postgres };
 
+inline constexpr int64_t kMetadataSchemaVersion = 11;
+
 struct MetadataConfig {
   MetadataBackend backend = MetadataBackend::Duckdb;
   std::string path;
@@ -304,7 +306,7 @@ public:
   MetadataStore(MetadataStore&&) = delete;
   MetadataStore& operator=(MetadataStore&&) = delete;
 
-  virtual void Initialize() = 0;
+  virtual int64_t Initialize() = 0;
   [[nodiscard]] virtual MetadataBackend Backend() const = 0;
 
   virtual std::vector<CatalogInfo> ListCatalogs() = 0;
@@ -415,12 +417,14 @@ public:
   virtual WriteResult RevokeRole(int64_t role_id, int64_t member_id) = 0;
   virtual std::vector<RoleMemberInfo> ListRoleMembers() = 0;
   virtual std::vector<RoleMemberInfo> ListRoleMembersForMember(int64_t member_id) = 0;
+  virtual int64_t CountRoleMembers() = 0;
   virtual WriteResult GrantPrivilege(const PrivilegeInfo& privilege) = 0;
   virtual WriteResult RevokePrivilege(std::string_view object_type, int64_t object_id,
                                       int64_t role_id, std::string_view privilege) = 0;
   virtual std::vector<PrivilegeInfo> ListPrivileges(std::string_view object_type,
                                                     int64_t object_id) = 0;
   virtual std::vector<PrivilegeInfo> ListPrivilegesForRole(int64_t role_id) = 0;
+  virtual int64_t CountPrivileges() = 0;
   virtual WriteResult SetOwner(std::string_view object_type, int64_t object_id,
                                int64_t owner_id) = 0;
   virtual int64_t ClaimUnownedObjects(int64_t owner_id) = 0;

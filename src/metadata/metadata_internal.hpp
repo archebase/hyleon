@@ -69,8 +69,6 @@ std::unique_ptr<MetadataStore> CreatePostgresMetadataStore(const MetadataConfig&
 
 std::string MetadataSchemaDdl(MetadataBackend backend);
 
-inline constexpr int64_t kMetadataSchemaVersion = 11;
-
 inline constexpr int64_t kOldestMigratableMetadataSchemaVersion = 4;
 
 inline constexpr int64_t kNoMetadataSchemaVersion = -1;
@@ -1745,6 +1743,11 @@ struct MetadataWrites {
     return ReadRoleRows(rows);
   }
 
+  static int64_t CountRoleMembers(Backend& backend) {
+    auto rows = backend.Read(sql::kCountRoleMembers, {}, "count role members");
+    return rows.Rows() == 0 ? 0 : rows.Int64At(0, 0, "the role member count");
+  }
+
   static WriteResult AlterRole(Backend& backend, const std::string& name, const RoleUpdate& update,
                                RoleInfo& role) {
     role = RoleInfo();
@@ -1950,6 +1953,11 @@ struct MetadataWrites {
     auto rows = backend.Read(sql::kListPrivilegesForRole, {ParamNumber(role_id)},
                              "list privileges of a role");
     return ReadPrivilegeRows(rows);
+  }
+
+  static int64_t CountPrivileges(Backend& backend) {
+    auto rows = backend.Read(sql::kCountPrivileges, {}, "count privileges");
+    return rows.Rows() == 0 ? 0 : rows.Int64At(0, 0, "the privilege count");
   }
 
   static WriteResult SetOwner(Backend& backend, std::string_view object_type, int64_t object_id,
@@ -2759,6 +2767,11 @@ struct MetadataStoreDelegates : public MetadataStore {
     return Writes::ListRoleMembersForMember(backend(), member_id);
   }
 
+  int64_t CountRoleMembers() override {
+    const auto lease = backend().Acquire();
+    return Writes::CountRoleMembers(backend());
+  }
+
   WriteResult GrantPrivilege(const PrivilegeInfo& privilege) override {
     const auto lease = backend().Acquire();
     return Writes::GrantPrivilege(backend(), privilege);
@@ -2779,6 +2792,11 @@ struct MetadataStoreDelegates : public MetadataStore {
   std::vector<PrivilegeInfo> ListPrivilegesForRole(int64_t role_id) override {
     const auto lease = backend().Acquire();
     return Writes::ListPrivilegesForRole(backend(), role_id);
+  }
+
+  int64_t CountPrivileges() override {
+    const auto lease = backend().Acquire();
+    return Writes::CountPrivileges(backend());
   }
 
   WriteResult SetOwner(std::string_view object_type, int64_t object_id, int64_t owner_id) override {

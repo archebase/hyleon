@@ -21,6 +21,8 @@
 #include "metadata/metadata_store.hpp"
 #include "parser_extension_plan.hpp"
 #include "pgwire/scram.hpp"
+#include "pgwire/security_observability.hpp"
+#include "pgwire/session_identity.hpp"
 #include "positional_arguments.hpp"
 
 namespace duckdb {
@@ -92,6 +94,27 @@ int64_t GrantorId(ClientContext& context, MetadataStore& store) {
     }
   }
   throw PermissionException("no superuser role exists to record as the grantor");
+}
+
+std::string ActorName(ClientContext& context) {
+  const auto* identity = hyleon::auth::FindSessionIdentity(context);
+  if (identity != nullptr && identity->authenticated && !identity->role_name.empty()) {
+    return identity->role_name;
+  }
+  return "internal";
+}
+
+int64_t ActorIdOrZero(ClientContext& context, MetadataStore& store) {
+  const auto current = hyleon::auth::CurrentRoleId(context);
+  if (current.has_value()) {
+    return *current;
+  }
+  for (const auto& role : store.ListRoles()) {
+    if (role.superuser) {
+      return role.id;
+    }
+  }
+  return 0;
 }
 
 struct ResolvedObject {
@@ -212,6 +235,7 @@ void CreateRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk&
   if (written != WriteResult::Changed) {
     throw std::runtime_error("could not create role \"" + bind_data->name + "\"");
   }
+  hyleon::pgwire::LogRoleEvent("role_create", ActorName(context), bind_data->name);
   output.SetChildCardinality(0);
 }
 
@@ -270,6 +294,7 @@ void AlterRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
   if (written == WriteResult::NotFound) {
     ThrowRoleNotFound(bind_data->name);
   }
+  hyleon::pgwire::LogRoleEvent("role_alter", ActorName(context), bind_data->name);
   output.SetChildCardinality(0);
 }
 
@@ -305,6 +330,7 @@ void DropRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& o
   if (written == WriteResult::NotFound) {
     ThrowRoleNotFound(bind_data->name);
   }
+  hyleon::pgwire::LogRoleEvent("role_drop", ActorName(context), bind_data->name);
   output.SetChildCardinality(0);
 }
 
@@ -340,8 +366,9 @@ void GrantRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
   }
   const auto grantor = GrantorId(context, store);
   RoleMemberInfo membership;
+  WriteResult written = WriteResult::NotFound;
   try {
-    const auto written = store.GrantRole(role.id, member.id, grantor, membership);
+    written = store.GrantRole(role.id, member.id, grantor, membership);
     if (written == WriteResult::NotFound) {
       ThrowRoleNotFound(bind_data->role);
     }
@@ -351,6 +378,8 @@ void GrantRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
     }
     throw;
   }
+  hyleon::pgwire::LogRoleMembershipEvent("role_grant", ActorName(context), bind_data->role,
+                                         bind_data->member, grantor);
   output.SetChildCardinality(0);
 }
 
@@ -370,6 +399,8 @@ void RevokeRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk&
     ThrowRoleNotFound(bind_data->member);
   }
   (void)store.RevokeRole(role.id, member.id);
+  hyleon::pgwire::LogRoleMembershipEvent("role_revoke", ActorName(context), bind_data->role,
+                                         bind_data->member, ActorIdOrZero(context, store));
   output.SetChildCardinality(0);
 }
 
@@ -420,6 +451,8 @@ void GrantPrivilegeExec(ClientContext& context, TableFunctionInput& data, DataCh
       }
       throw;
     }
+    hyleon::pgwire::LogPrivilegeEvent("privilege_grant", ActorName(context), bind_data->role,
+                                      object.object_type, object.id, privilege, grantor);
   }
   output.SetChildCardinality(0);
 }
@@ -437,8 +470,11 @@ void RevokePrivilegeExec(ClientContext& context, TableFunctionInput& data, DataC
   if (!store.GetRole(bind_data->role, role)) {
     ThrowRoleNotFound(bind_data->role);
   }
+  const auto grantor = ActorIdOrZero(context, store);
   for (const auto& privilege : bind_data->privileges) {
     (void)store.RevokePrivilege(object.object_type, object.id, role.id, privilege);
+    hyleon::pgwire::LogPrivilegeEvent("privilege_revoke", ActorName(context), bind_data->role,
+                                      object.object_type, object.id, privilege, grantor);
   }
   output.SetChildCardinality(0);
 }
@@ -481,6 +517,8 @@ void AlterOwnerExec(ClientContext& context, TableFunctionInput& data, DataChunk&
   if (written == WriteResult::NotFound) {
     throw CatalogException("object does not exist");
   }
+  hyleon::pgwire::LogOwnerTransfer(ActorName(context), object.object_type, object.id,
+                                   bind_data->role);
   output.SetChildCardinality(0);
 }
 

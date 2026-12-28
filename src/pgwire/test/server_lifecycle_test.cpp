@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <iostream>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -32,6 +33,7 @@
 #include "little_endian.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/scram.hpp"
+#include "pgwire/security_observability.hpp"
 #include "pgwire/server.hpp"
 #include "pgwire_server_test_support.hpp"
 
@@ -1343,6 +1345,26 @@ std::string SessionValue(hyleon::pgwire::testing::FrameReader& reader, int clien
   return reader.FirstColumnText();
 }
 
+class StderrCapture {
+public:
+  StderrCapture() : previous_(std::cerr.rdbuf(stream_.rdbuf())) {}
+  ~StderrCapture() {
+    std::cerr.rdbuf(previous_);
+  }
+  StderrCapture(const StderrCapture&) = delete;
+  StderrCapture& operator=(const StderrCapture&) = delete;
+  StderrCapture(StderrCapture&&) = delete;
+  StderrCapture& operator=(StderrCapture&&) = delete;
+
+  std::string Text() {
+    return stream_.str();
+  }
+
+private:
+  std::ostringstream stream_;
+  std::streambuf* previous_;
+};
+
 }
 
 TEST_CASE("a client that stalls the startup phase is dropped after connect_timeout_ms",
@@ -1422,4 +1444,73 @@ TEST_CASE("a trusted session reports its authenticated role and superuser flag",
   check("admin", "on");
   REQUIRE(server.Stop());
   serving.join();
+}
+
+TEST_CASE("server sessions log authentication events and track role connections",
+          "[pgwire_server]") {
+  hyleon::pgwire::ResetSecurityObservabilityForTests();
+  std::string output;
+  {
+    StderrCapture capture;
+    duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
+    hyleon::pgwire::Server server(
+        database, AuthConfig(hyleon::pgwire::AuthMethod::Trust,
+                             [](std::string_view user) -> std::optional<hyleon::pgwire::LoginRole> {
+                               if (user == "reader") {
+                                 return hyleon::pgwire::LoginRole{7, "reader", false, {}};
+                               }
+                               return std::nullopt;
+                             }));
+    std::string error;
+    REQUIRE(server.Start(error));
+    std::thread serving([&server]() { server.Serve(); });
+    const int denied = ConnectWithTimeout(server.BoundPort());
+    REQUIRE((denied >= 0));
+    REQUIRE(SendAll(denied, StartupForUser("missing")));
+    REQUIRE((hyleon::pgwire::testing::FrameReader(denied).ErrorSqlState() == "28000"));
+    ::close(denied);
+    const int client = ConnectWithTimeout(server.BoundPort());
+    REQUIRE((client >= 0));
+    REQUIRE(SendAll(client, StartupForUser("reader")));
+    hyleon::pgwire::testing::FrameReader reader(client);
+    REQUIRE(reader.UntilReady());
+    auto rows = hyleon::pgwire::SecurityMetricsSnapshot();
+    bool reader_active = false;
+    for (const auto& row : rows) {
+      if (row.metric == "auth_successes") {
+        REQUIRE((row.value == 1.0));
+      }
+      if (row.metric == "auth_failures") {
+        REQUIRE((row.value == 1.0));
+      }
+      if (row.metric == "connections_by_role" &&
+          row.details.find("\"role\":\"reader\"") != std::string::npos) {
+        reader_active = true;
+        REQUIRE((row.value == 1.0));
+      }
+    }
+    REQUIRE(reader_active);
+    ::close(client);
+    REQUIRE(server.Stop());
+    serving.join();
+    rows = hyleon::pgwire::SecurityMetricsSnapshot();
+    bool reader_inactive = false;
+    for (const auto& row : rows) {
+      if (row.metric == "connections_by_role" &&
+          row.details.find("\"role\":\"reader\"") != std::string::npos) {
+        reader_inactive = true;
+        REQUIRE((row.value == 0.0));
+      }
+    }
+    REQUIRE(reader_inactive);
+    output = capture.Text();
+  }
+  REQUIRE((output.find("\"event\":\"auth_failure\"") != std::string::npos));
+  REQUIRE((output.find("\"role\":\"missing\"") != std::string::npos));
+  REQUIRE((output.find("\"method\":\"trust\"") != std::string::npos));
+  REQUIRE((output.find("\"sqlstate\":\"28000\"") != std::string::npos));
+  REQUIRE((output.find("\"event\":\"auth_success\"") != std::string::npos));
+  REQUIRE((output.find("\"role\":\"reader\"") != std::string::npos));
+  REQUIRE((output.find("\"sqlstate\":\"00000\"") != std::string::npos));
+  REQUIRE((output.find("127.0.0.1:") != std::string::npos));
 }
