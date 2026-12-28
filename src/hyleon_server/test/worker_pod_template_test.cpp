@@ -37,8 +37,7 @@ TEST_CASE("Worker pod template renders worker name", "[coordinator]") {
     "hostname": "{{WORKER_POD_NAME}}",
     "containers": [{
       "name": "worker",
-      "image": "hyleon-server:test",
-      "args": ["--role", "worker", "--config", "/etc/hyleon.toml"]
+      "image": "hyleon-worker:test"
     }]
   }
 })");
@@ -46,7 +45,6 @@ TEST_CASE("Worker pod template renders worker name", "[coordinator]") {
       hyleon::coordinator::WorkerPodTemplate::Load(path);
   const std::string rendered = pod_template.Render("hyleon-worker-2");
   REQUIRE((rendered.find("hyleon-worker-2") != std::string::npos));
-  REQUIRE((rendered.find("\"--role\", \"worker\"") != std::string::npos));
   REQUIRE((rendered.find("{{") == std::string::npos));
 }
 

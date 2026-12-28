@@ -772,6 +772,7 @@ ServerConfig LoadConfigFile(const std::string& path) {
   ReadEngine(root, config, path);
   ReadCache(root, config, path);
   ReadServerless(root, config, path);
+  config.serverless.worker.metadata_dsn = config.metadata.dsn;
   Validate(config, path);
   SettleTempDirectory(config, path);
   return config;

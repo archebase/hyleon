@@ -10,7 +10,7 @@ namespace hyleon::worker {
 
 struct TaskResult {
   hyleon::coordinator::TaskState state = hyleon::coordinator::TaskState::Failed;
-  std::string result_text;
+  std::string result_uri;
   std::string error_message;
 };
 

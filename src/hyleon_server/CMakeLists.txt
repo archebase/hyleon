@@ -3,40 +3,6 @@ include("${HYLEON_CMAKE_DIR}/hyleon_libpq.cmake")
 find_package(CURL CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 
-set(HYLEON_TASK_STORE_SQL_DIR "${CMAKE_SOURCE_DIR}/src/metadata/sql/task_store")
-set(HYLEON_SERVER_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
-file(MAKE_DIRECTORY "${HYLEON_SERVER_GENERATED_DIR}")
-
-file(GLOB HYLEON_TASK_STORE_QUERY_SQL CONFIGURE_DEPENDS
-     "${HYLEON_TASK_STORE_SQL_DIR}/queries/*.sql")
-list(SORT HYLEON_TASK_STORE_QUERY_SQL)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-             ${HYLEON_TASK_STORE_QUERY_SQL})
-
-function(hyleon_to_pascal out value)
-  string(REPLACE "_" ";" parts "${value}")
-  set(result "")
-  foreach(part IN LISTS parts)
-    string(SUBSTRING "${part}" 0 1 first)
-    string(TOUPPER "${first}" first)
-    string(SUBSTRING "${part}" 1 -1 rest)
-    string(APPEND result "${first}${rest}")
-  endforeach()
-  set(${out} "${result}" PARENT_SCOPE)
-endfunction()
-
-set(HYLEON_TASK_STORE_QUERY_HEADER "#pragma once\n\nnamespace hyleon::coordinator::sql {\n\n")
-foreach(query_file IN LISTS HYLEON_TASK_STORE_QUERY_SQL)
-  get_filename_component(query_stem "${query_file}" NAME_WE)
-  hyleon_to_pascal(query_name "${query_stem}")
-  file(READ "${query_file}" query_sql)
-  string(APPEND HYLEON_TASK_STORE_QUERY_HEADER
-         "inline constexpr const char* k${query_name} = R\"HYLEON_SQL(\n${query_sql}\n)HYLEON_SQL\";\n\n")
-endforeach()
-string(APPEND HYLEON_TASK_STORE_QUERY_HEADER "}\n")
-file(WRITE "${HYLEON_SERVER_GENERATED_DIR}/task_store_queries.hpp"
-     "${HYLEON_TASK_STORE_QUERY_HEADER}")
-
 add_library(
   hyleon_serverless STATIC
   coordinator.cpp
@@ -49,7 +15,6 @@ target_include_directories(
   hyleon_serverless
   PUBLIC "$<BUILD_INTERFACE:${HYLEON_SOURCE_INCLUDE_DIR}>"
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
-          "${HYLEON_SERVER_GENERATED_DIR}"
           "${CMAKE_SOURCE_DIR}/src/pgwire/include")
 target_link_libraries(hyleon_serverless PRIVATE CURL::libcurl)
 hyleon_link_static_libpq(hyleon_serverless)

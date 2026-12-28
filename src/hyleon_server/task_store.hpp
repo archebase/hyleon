@@ -27,17 +27,12 @@ struct TaskRecord {
   std::string task_id;
   std::string task_type;
   std::string payload;
+  std::string output_prefix;
   TaskState state = TaskState::Queued;
+  std::string result_uri;
   std::string error_message;
   int attempt = 1;
   std::string worker_pod;
-};
-
-struct TaskStatus {
-  std::string task_id;
-  TaskState state = TaskState::Queued;
-  std::string result_text;
-  std::string error_message;
 };
 
 class TaskStoreError : public std::runtime_error {
@@ -54,17 +49,20 @@ public:
   TaskStore(TaskStore&&) = delete;
   TaskStore& operator=(TaskStore&&) = delete;
 
-  void CreateTasks(const std::vector<TaskRecord>& tasks);
+  void Initialize();
+  void CreateTask(const TaskRecord& task);
+  [[nodiscard]] std::optional<TaskRecord> GetTask(const std::string& task_id);
   [[nodiscard]] int64_t CountQueuedTasks();
   [[nodiscard]] std::vector<TaskRecord> ListRunningTasks();
   [[nodiscard]] std::vector<TaskRecord> ClaimQueuedTasks(int limit, const std::string& worker_pod);
   [[nodiscard]] bool CommitTaskResult(const std::string& task_id, int attempt,
                                       const std::string& worker_pod, TaskState state,
-                                      const std::string& result_text,
+                                      const std::string& result_uri,
                                       const std::string& error_message);
+  [[nodiscard]] std::optional<TaskRecord> CancelTask(const std::string& task_id,
+                                                     const std::string& reason);
   [[nodiscard]] bool RequeueTask(const std::string& task_id, int attempt,
                                  const std::string& worker_pod);
-  [[nodiscard]] std::vector<TaskStatus> ListTaskStatuses(const std::vector<std::string>& task_ids);
 
 private:
   void Connect();
