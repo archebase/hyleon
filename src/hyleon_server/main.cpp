@@ -1,22 +1,12 @@
 #include <unistd.h>
 #include <csignal>
-#include <fstream>
 #include <iostream>
-#include <memory>
 #include <string>
 #include <string_view>
 
 #include "hyleon_server/arguments.hpp"
 #include "hyleon_server/config.hpp"
-#include "hyleon_server/coordinator.hpp"
 #include "hyleon_server/engine.hpp"
-#include "hyleon_server/maintenance_controller.hpp"
-#include "hyleon_server/maintenance_extension.hpp"
-#include "hyleon_server/maintenance_task_handler.hpp"
-#include "hyleon_server/pod_client.hpp"
-#include "hyleon_server/task_store.hpp"
-#include "hyleon_server/worker.hpp"
-#include "hyleon_server/worker_pod_template.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/server.hpp"
 #include "pgwire/server_diagnostics.hpp"
@@ -108,6 +98,10 @@ int ServeUntilStopped(hyleon::pgwire::Server& server) {
 }
 
 int RunCoordinator(hyleon::ServerConfig& config) {
+  if (config.serverless.enabled) {
+    hyleon::pgwire::LogServerDiagnostic("serverless execution is not implemented yet");
+    return 1;
+  }
   hyleon::server::EngineRuntime runtime;
   try {
     runtime = hyleon::server::StartEngine(config, true);
@@ -116,67 +110,12 @@ int RunCoordinator(hyleon::ServerConfig& config) {
     return 1;
   }
 
-  std::unique_ptr<hyleon::coordinator::TaskStore> task_store;
-  std::unique_ptr<hyleon::coordinator::PodClient> pod_client;
-  std::unique_ptr<hyleon::coordinator::Coordinator> coordinator;
-  if (config.serverless.enabled) {
-    if (config.serverless.coordinator.worker_pod_template_file.empty()) {
-      hyleon::pgwire::LogServerDiagnostic(
-          "serverless is enabled but [serverless.coordinator] worker_pod_template_file is empty");
-      return 1;
-    }
-    try {
-      hyleon::coordinator::WorkerPodTemplate pod_template =
-          hyleon::coordinator::WorkerPodTemplate::Load(
-              config.serverless.coordinator.worker_pod_template_file);
-      task_store = std::make_unique<hyleon::coordinator::TaskStore>(config.metadata.dsn);
-      pod_client = hyleon::coordinator::MakeKubernetesPodClient(config.serverless.coordinator);
-      coordinator = std::make_unique<hyleon::coordinator::Coordinator>(
-          config.serverless.coordinator, *task_store, *pod_client, std::move(pod_template));
-      coordinator->Start();
-    } catch (const std::exception& error) {
-      hyleon::pgwire::LogServerDiagnostic("could not start the serverless coordinator: ",
-                                          error.what());
-      return 1;
-    }
-  }
-
-  std::unique_ptr<hyleon::maintenance::MaintenanceController> maintenance;
-  try {
-    maintenance = std::make_unique<hyleon::maintenance::MaintenanceController>(
-        config, runtime, task_store.get(), coordinator.get(),
-        config.serverless.coordinator.plan_timeout_ms);
-  } catch (const std::exception& error) {
-    hyleon::pgwire::LogServerDiagnostic("could not create the maintenance controller: ",
-                                        error.what());
-    return 1;
-  }
-  if (maintenance->Enabled()) {
-    try {
-      hyleon::maintenance::RegisterMaintenanceParserExtension(*runtime.database, *maintenance);
-    } catch (const std::exception& error) {
-      hyleon::pgwire::LogServerDiagnostic("could not start the serverless maintenance extension: ",
-                                          error.what());
-      return 1;
-    }
-  }
-
   hyleon::pgwire::Server server(runtime.database, config.wire);
   if (StartServer(server) != 0) {
     return 1;
   }
   PrintListeningSummary(config, server, runtime);
   return ServeUntilStopped(server);
-}
-
-std::string WorkerPodName(const hyleon::ServerConfig& config) {
-  if (!config.serverless.worker.pod_name.empty()) {
-    return config.serverless.worker.pod_name;
-  }
-  std::ifstream hostname("/etc/hostname");
-  std::string name;
-  std::getline(hostname, name);
-  return name.empty() ? "hyleon-worker" : name;
 }
 
 int RunWorker(hyleon::ServerConfig& config) {
@@ -188,27 +127,8 @@ int RunWorker(hyleon::ServerConfig& config) {
     hyleon::pgwire::LogServerDiagnostic("worker role requires [metadata] backend = \"postgres\"");
     return 2;
   }
-  hyleon::server::EngineRuntime runtime;
-  try {
-    runtime = hyleon::server::StartEngine(config, false);
-  } catch (const std::exception& error) {
-    hyleon::pgwire::LogServerDiagnostic(error.what());
-    return 1;
-  }
-  try {
-    auto handler = std::make_unique<hyleon::server::MaintenanceTaskHandler>(config, runtime);
-    hyleon::worker::Worker worker(config.metadata.dsn, config.serverless.worker,
-                                  WorkerPodName(config), std::move(handler));
-    std::cout << "hyleon-server: role=worker pod=" << WorkerPodName(config)
-              << " metadata=" << hyleon::metadata::NameOf(config.metadata.backend)
-              << " batch_size=" << config.serverless.worker.batch_size << '\n'
-              << std::flush;
-    worker.Run();
-    return 0;
-  } catch (const std::exception& error) {
-    std::cerr << "hyleon-server: worker error: " << error.what() << '\n';
-    return 1;
-  }
+  hyleon::pgwire::LogServerDiagnostic("serverless execution is not implemented yet");
+  return 1;
 }
 
 }

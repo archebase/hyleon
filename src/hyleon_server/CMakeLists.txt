@@ -60,10 +60,6 @@ set(HYLEON_SERVER_SOURCES
     arguments.cpp
     config.cpp
     engine.cpp
-    maintenance_controller.cpp
-    maintenance_extension.cpp
-    maintenance_plan.cpp
-    maintenance_task_handler.cpp
     startup.cpp)
 
 add_executable(hyleon_server main.cpp ${HYLEON_SERVER_SOURCES})

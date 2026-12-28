@@ -18,12 +18,10 @@ object storage with catalog and transaction state in a metadata store. SQL queri
 executed through the coordinator, or embedded in-process through `hyleon-python`. The Kubernetes task
 control plane manages batch work on worker pods.
 
-Hyleon ships one binary, `hyleon-server`. It starts as the coordinator by default and runs as a
-worker with `--role worker`. Serverless execution is disabled by default: the coordinator executes
-all DDL, DML, and DQL locally. Enabling `[serverless] enabled = true` keeps the SQL surface
-unchanged: maintenance statements such as `ALTER TABLE`, `CREATE INDEX`, and `OPTIMIZE` issued
-through psql are planned internally by the coordinator, launched as a distributed task graph on
-Kubernetes worker pods, and returned with their normal maintenance results.
+Hyleon ships one binary, `hyleon-server`. It starts as the coordinator by default and accepts
+`--role worker` for the worker role. Serverless execution is disabled by default: the coordinator
+executes all DDL, DML, and DQL locally. The `[serverless] enabled` switch is reserved for future
+serverless computations; enabling it currently reports an unsupported error.
 
 ## Features
 
@@ -40,9 +38,8 @@ Kubernetes worker pods, and returned with their normal maintenance results.
   plus LLM-powered semantic operators such as `AI_FILTER` and `AI_PROJECTION`.
 - **Embeddable with Python.** `hyleon-python` lets Python applications embed Hyleon and connect
   directly to the metadata store and object storage to read, write, and process data.
-- **Serverless execution (opt-in).** Kubernetes-backed elastic worker pods scale on demand to run
-  index maintenance, schema evolution, compaction, and other management jobs when users execute the
-  standard maintenance SQL directly.
+- **Serverless execution (reserved).** Kubernetes-backed elastic worker pods and the coordinator
+  control plane are scaffolded, while distributed serverless computation is not implemented yet.
 
 ## Quick start
 

@@ -164,10 +164,8 @@ are not part of this vocabulary.
 | PodClient | The Coordinator's Kubernetes Pods API client for listing, creating and deleting Worker Pods | `PodClient`, `KubernetesPodClient` |
 | TaskStore | The shared PostgreSQL store for `hyleon_task` used by Coordinator and Worker; the table is part of the metadata store schema and follows `hyleon_metadata_version`, with runtime SQL under `src/metadata/sql/task_store` | `TaskStore` |
 | TaskHandler | The Worker extension point that executes one `task_type` from a `TaskRecord` | `TaskHandler` |
-| serverless switch | The `[serverless] enabled` configuration switch, false by default; when false the Coordinator executes all DDL, DML, and DQL locally, and when true direct maintenance SQL issued through psql is planned and executed on Worker Pods | `ServerlessConfig`, `serverless.enabled` |
-| Maintenance plan | The in-memory execution plan for one maintenance statement; planning validates and splits work into task statements and never executes them | `MaintenancePlan`, `MaintenanceController::Plan` |
-| Maintenance execute | Enqueues a maintenance plan's tasks in `hyleon_task`, asks the Coordinator to launch Worker Pods through the Kubernetes API, and waits for the tasks to finish | `MaintenanceController::Execute` |
-| Maintenance parser extension | The DuckDB parser extension registered by the Coordinator when serverless is enabled; it claims maintenance SQL and turns it into an extension statement whose table function executes the distributed plan | `RegisterMaintenanceParserExtension`, `MaintenanceParserOverride` |
+| serverless switch | The `[serverless] enabled` configuration switch, false by default; when false the Coordinator executes all DDL, DML, and DQL locally. Enabling it currently reports an unsupported error until serverless computation is implemented | `ServerlessConfig`, `serverless.enabled` |
+
 
 ### ASCII case folding
 
