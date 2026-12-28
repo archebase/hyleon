@@ -4,7 +4,7 @@
 #include <memory>
 #include <string>
 
-#include "coordinator/task_store.hpp"
+#include "hyleon_server/task_store.hpp"
 
 namespace hyleon::worker {
 
