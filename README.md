@@ -46,7 +46,6 @@ cd hyleon
 vendor/vcpkg/bootstrap-vcpkg.sh -disableMetrics
 cmake --preset release
 cmake --build build/release --target hyleon_server
-mkdir -p /tmp/hyleon-example/local/{lake,lake-ro,library,defaults}
 ./build/release/src/hyleon_server/hyleon-server --config config.example.toml
 ```
 
