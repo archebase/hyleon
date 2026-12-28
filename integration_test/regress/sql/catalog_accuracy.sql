@@ -227,3 +227,22 @@ DROP TABLE catalog_accuracy.listed;
 DROP SEQUENCE catalog_accuracy.seq;
 DROP TYPE catalog_accuracy.mood;
 DROP SCHEMA catalog_accuracy;
+
+\c system
+SELECT current_database(), current_schema();
+SELECT count(*) > 0 AS has_system_class FROM pg_catalog.pg_class;
+SELECT count(*) > 0 AS has_system_views FROM pg_catalog.pg_views;
+SELECT count(*) > 0 AS has_system_columns
+FROM information_schema.columns
+WHERE table_catalog = current_database();
+CREATE TABLE catalog_accuracy_write_probe (id INTEGER);
+USE hyleon;
+SELECT current_database(), current_schema();
+USE system;
+SELECT current_database(), current_schema();
+USE system.information_schema;
+SELECT current_database(), current_schema();
+USE system.main;
+SELECT current_database(), current_schema();
+USE hyleon;
+SELECT current_database(), current_schema();
