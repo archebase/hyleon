@@ -9,23 +9,33 @@ file(MAKE_DIRECTORY "${HYLEON_SERVER_GENERATED_DIR}")
 
 file(GLOB HYLEON_TASK_STORE_QUERY_SQL CONFIGURE_DEPENDS
      "${HYLEON_TASK_STORE_SQL_DIR}/queries/*.sql")
-set_property(
-  DIRECTORY
-  APPEND
-  PROPERTY CMAKE_CONFIGURE_DEPENDS
-           ${HYLEON_TASK_STORE_QUERY_SQL}
-           "${HYLEON_CMAKE_DIR}/hyleon_embed_sql.cmake")
+list(SORT HYLEON_TASK_STORE_QUERY_SQL)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             ${HYLEON_TASK_STORE_QUERY_SQL})
 
-execute_process(
-  COMMAND "${CMAKE_COMMAND}"
-          "-DINPUT_DIR=${HYLEON_TASK_STORE_SQL_DIR}/queries"
-          "-DOUTPUT_FILE=${HYLEON_SERVER_GENERATED_DIR}/task_store_queries.hpp"
-          -P "${HYLEON_CMAKE_DIR}/hyleon_embed_sql.cmake"
-  RESULT_VARIABLE HYLEON_TASK_STORE_QUERY_RESULT
-  ERROR_VARIABLE HYLEON_TASK_STORE_QUERY_ERROR)
-if(NOT HYLEON_TASK_STORE_QUERY_RESULT EQUAL 0)
-  message(FATAL_ERROR "cannot embed task store queries: ${HYLEON_TASK_STORE_QUERY_ERROR}")
-endif()
+function(hyleon_to_pascal out value)
+  string(REPLACE "_" ";" parts "${value}")
+  set(result "")
+  foreach(part IN LISTS parts)
+    string(SUBSTRING "${part}" 0 1 first)
+    string(TOUPPER "${first}" first)
+    string(SUBSTRING "${part}" 1 -1 rest)
+    string(APPEND result "${first}${rest}")
+  endforeach()
+  set(${out} "${result}" PARENT_SCOPE)
+endfunction()
+
+set(HYLEON_TASK_STORE_QUERY_HEADER "#pragma once\n\nnamespace hyleon::coordinator::sql {\n\n")
+foreach(query_file IN LISTS HYLEON_TASK_STORE_QUERY_SQL)
+  get_filename_component(query_stem "${query_file}" NAME_WE)
+  hyleon_to_pascal(query_name "${query_stem}")
+  file(READ "${query_file}" query_sql)
+  string(APPEND HYLEON_TASK_STORE_QUERY_HEADER
+         "inline constexpr const char* k${query_name} = R\"HYLEON_SQL(\n${query_sql}\n)HYLEON_SQL\";\n\n")
+endforeach()
+string(APPEND HYLEON_TASK_STORE_QUERY_HEADER "}\n")
+file(WRITE "${HYLEON_SERVER_GENERATED_DIR}/task_store_queries.hpp"
+     "${HYLEON_TASK_STORE_QUERY_HEADER}")
 
 add_library(
   hyleon_serverless STATIC
