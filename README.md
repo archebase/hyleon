@@ -89,11 +89,8 @@ to keep it in PostgreSQL instead. From here: register a dataset that is already 
 a function library with the CMake helper in `sdk/`.
 
 [GLOSSARY.md](docs/GLOSSARY.md) defines repository terms.
-For security reporting, see [SECURITY.md](.github/SECURITY.md); for SQL behavior that differs from
-PostgreSQL, see
-[SQL compatibility and limitations](docs/sql-compatibility.md). Repository verification gates and
-pipeline constraints are documented in [quality-rules.md](docs/quality-rules.md); numeric rounding
-for PGWire integer aggregates is covered in [pgwire-numeric.md](docs/pgwire-numeric.md).
+For security reporting, see [SECURITY.md](.github/SECURITY.md). Repository verification gates and
+pipeline constraints are documented in [quality-rules.md](docs/quality-rules.md).
 The product reference manual lives under `reference_manual/`: content in `reference_manual/content/`
 and the Astro site in `reference_manual/site/`.
 
