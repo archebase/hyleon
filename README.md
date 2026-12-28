@@ -46,8 +46,8 @@ cd hyleon
 vendor/vcpkg/bootstrap-vcpkg.sh -disableMetrics
 cmake --preset release
 cmake --build build/release --target hyleon_server
-scripts/instance.sh start
-scripts/instance.sh psql
+scripts/instance.sh start    # Start a loopback-only local instance
+scripts/instance.sh psql     # Connect with psql
 ```
 
 The example configuration starts a loopback-only instance. Try a query:
