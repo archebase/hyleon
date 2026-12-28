@@ -8,7 +8,7 @@ outranks it.
 Each entry names the implementation symbol that owns the behavior. For a runnable example, follow
 the linked SQL file in `integration_test/regress/sql/` and its matching expected output in
 `integration_test/regress/expected/`; unit-test examples live beside the implementation under
-`src/*/test/`. For interfaces and data boundaries, see the [contract index](docs/contracts/README.md).
+`src/*/test/`.
 
 ## Rules
 

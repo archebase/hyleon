@@ -89,14 +89,12 @@ a function library with the CMake helper in `sdk/`.
 
 [MAINTAINERS.md](MAINTAINERS.md) lists area owners; [COMMUNICATION.md](COMMUNICATION.md) explains the
 discussion and review entry points. [GLOSSARY.md](GLOSSARY.md) defines repository terms.
-For interfaces and data boundaries, see the [contract index](docs/contracts/README.md); for security
-reporting, see [SECURITY.md](SECURITY.md); for SQL behavior that differs from PostgreSQL, see
+For security reporting, see [SECURITY.md](SECURITY.md); for SQL behavior that differs from PostgreSQL, see
 [SQL compatibility and limitations](docs/sql-compatibility.md). Repository verification gates and
 pipeline constraints are documented in [quality-rules.md](docs/quality-rules.md); numeric rounding
-for PGWire integer aggregates is covered in [pgwire-numeric.md](docs/pgwire-numeric.md); a runnable
-Subtask annotation example is in the [example README](docs/examples/subtask-annotation/README.md).
-The product reference manual lives under `reference-manual/`: content in `reference-manual/content/`
-and the Astro site in `reference-manual/site/`.
+for PGWire integer aggregates is covered in [pgwire-numeric.md](docs/pgwire-numeric.md).
+The product reference manual lives under `reference_manual/`: content in `reference_manual/content/`
+and the Astro site in `reference_manual/site/`.
 
 ## Build and test
 

@@ -49,7 +49,7 @@ defined in `.github/workflows/docs.yml`:
   `integration` (integration suites and plan baseline), `rust`, `sanitize` (ASan/UBSan matrix) and
   `deep` (full tidy, cppcheck, include-cleaner and leaks).
 - The documentation workflow builds on `main` and then deploys GitHub Pages. Its path filter covers
-  `reference-manual/content`, `reference-manual/site` and the workflow file itself.
+  `reference_manual/content`, `reference_manual/site` and the workflow file itself.
 
 A new commit on the same branch cancels the previous run. Heavy jobs that compile are not part of pull
 request pipelines. Deployment and release pipelines are not part of code CI.

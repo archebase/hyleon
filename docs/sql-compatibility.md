@@ -129,7 +129,7 @@ CREATE INDEX <index> [WITH (mode = 'append' | 'merge' | 'retrain' | 'consolidate
   `VACUUM` does not reorganize fragments.
 - The `append`, `merge`, `retrain` and `consolidate` modes of `CREATE INDEX` perform standalone index
   maintenance. Every mode returns `Mode`, `Target` and `MetricsJSON`; options are covered in 1.5 and
-  [CREATE INDEX](reference/en/sql-language/ddl/create-index.mdx).
+  [CREATE INDEX](../reference_manual/content/en/sql-language/ddl/create-index.mdx).
 - There is no background automatic maintenance or automatic compaction; nothing is reorganized unless
   you issue a statement.
 - Maintenance statements return `Operation`, `Target` and `MetricsJSON`; `CREATE INDEX` returns
@@ -186,7 +186,7 @@ DROP INDEX [IF EXISTS] <index>
   `IVF_HNSW_FLAT`, `IVF_HNSW_PQ` and `IVF_HNSW_SQ`; scalar indexes `BTREE`, `BITMAP`, `ZONEMAP`,
   `BLOOMFILTER`, `INVERTED`, `NGRAM` and `LABELLIST`.
 - For complete `WITH` options, type parameters, mode constraints and `params` JSON pass-through, see
-  [CREATE INDEX](reference/en/sql-language/ddl/create-index.mdx). The SQL layer validates options;
+  [CREATE INDEX](../reference_manual/content/en/sql-language/ddl/create-index.mdx). The SQL layer validates options;
   downstream layers return remaining errors.
 - Query index coverage through `pg_catalog.hyleon_index` (`dataset_version`,
   `covered_fragments`, `uncovered_fragments`, `metadata` and others) and `pg_catalog.hyleon_table`
@@ -242,8 +242,7 @@ PostgreSQL's `length(bytea)` returns integer, so clients that expect integer sho
 width.
 
 `length(VARCHAR)` still counts characters. `length(NULL)` and `octet_length(NULL)` have overload
-ambiguity and require an explicit CAST, for example `length(NULL::BLOB)`. Signatures and sources are
-in the [contract index](contracts/README.md).
+ambiguity and require an explicit CAST, for example `length(NULL::BLOB)`.
 
 ### 1.8 COPY and file locations
 

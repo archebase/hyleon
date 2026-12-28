@@ -39,6 +39,17 @@ suites and `-R <suite>` to run one. SQL or protocol changes also require the cor
 runs described in [integration_test/README.md](integration_test/README.md). When finished, run
 `scripts/instance.sh stop` to clean up your own instance; leave other worktrees alone.
 
+## Directory and file naming
+
+- Repository and tooling directories use lower-case `snake_case` (`integration_test`,
+  `reference_manual`).
+- Reference manual content and site route directories keep the URL's `kebab-case`
+  (`reference_manual/content/en/sql-language/`).
+- Package and distribution names follow their ecosystem convention, such as the `hyleon-python`
+  Python distribution.
+- GitHub convention files keep their standard names, including `README.md`, `CONTRIBUTING.md`,
+  `CODE_OF_CONDUCT.md`, `SECURITY.md`, and `.github/PULL_REQUEST_TEMPLATE.md`.
+
 ## Commits and review
 
 - Use English Conventional Commits: `type(scope): summary`. Configure commit signing as required by the repository.
