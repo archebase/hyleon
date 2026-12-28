@@ -42,16 +42,13 @@ Prerequisites: CMake 3.28+, Ninja, a C++20 compiler, Rust, Python 3.11+, and Pos
 git clone --recurse-submodules https://github.com/archebase/hyleon.git
 cd hyleon
 vendor/vcpkg/bootstrap-vcpkg.sh -disableMetrics
-export HYLEON_JOBS=2
-source scripts/worktree_env.sh
 cmake --preset release
 cmake --build build/release --target hyleon_server
-scripts/instance.sh start --config integration_test/regress/deployments/rw.toml
-source .agent.env
+scripts/instance.sh start
 scripts/instance.sh psql
 ```
 
-The local template starts a loopback-only instance. Try a query:
+The example configuration starts a loopback-only instance. Try a query:
 
 ```sql
 CREATE TABLE telemetry (vehicle VARCHAR, speed DOUBLE);
