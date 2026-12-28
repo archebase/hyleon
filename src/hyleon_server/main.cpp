@@ -252,7 +252,8 @@ int ConfigureConnection(duckdb::Connection& bootstrap, const hyleon::ServerConfi
     hyleon::pgwire::LogServerDiagnostic("could not configure the metadata store: ", error);
     return 1;
   }
-  if (!hyleon::pgwire::InstallCatalogCompatibility(bootstrap, config.wire.user, error)) {
+  if (!hyleon::pgwire::InstallCatalogCompatibility(bootstrap, config.wire.user, error,
+                                                   config.wire.server_version)) {
     hyleon::pgwire::LogServerDiagnostic(
         "could not install the PostgreSQL catalog compatibility entries: ", error);
     return 1;

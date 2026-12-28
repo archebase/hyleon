@@ -1692,6 +1692,57 @@ bool RewriteRegistrationCasts(TokenView& tokens) {
     EraseTokens(tokens, index + 1, type);
     changed = true;
   }
+  for (size_t index = 0; index < tokens.size(); index++) {
+    if (!IsWordAt(tokens, index, "cast")) {
+      continue;
+    }
+    const size_t open = NextSignificantToken(tokens, index + 1);
+    if (!IsTextAt(tokens, open, "(")) {
+      continue;
+    }
+    const size_t close = tokens.PairOf(open);
+    if (close == SqlTokens::kMissing || !IsTextAt(tokens, close, ")")) {
+      continue;
+    }
+    size_t as_token = SqlTokens::kMissing;
+    for (size_t position = open + 1; position < close; position++) {
+      if (IsTextAt(tokens, position, "(")) {
+        const size_t partner = tokens.PairOf(position);
+        if (partner != SqlTokens::kMissing && partner < close) {
+          position = partner;
+          continue;
+        }
+      }
+      if (IsWordAt(tokens, position, "as")) {
+        as_token = position;
+        break;
+      }
+    }
+    if (as_token == SqlTokens::kMissing) {
+      continue;
+    }
+    size_t type = NextSignificantToken(tokens, as_token + 1);
+    if (IsWordAt(tokens, type, "pg_catalog")) {
+      const size_t dot = NextSignificantToken(tokens, type + 1);
+      if (IsTextAt(tokens, dot, ".")) {
+        type = NextSignificantToken(tokens, dot + 1);
+      }
+    }
+    if (type >= close) {
+      continue;
+    }
+    const auto registration = OidAliasTypeOf(tokens[type].folded);
+    if (!registration) {
+      continue;
+    }
+    const char* function = *registration == OidAliasType::Class  ? "__hyleon_regclass"
+                           : *registration == OidAliasType::Proc ? "__hyleon_regproc"
+                           : *registration == OidAliasType::Type ? "__hyleon_regtype"
+                                                                 : "__hyleon_regnamespace";
+    tokens.SetText(index, function);
+    EraseTokens(tokens, as_token, close - 1);
+    changed = true;
+  }
   return changed;
 }
 
@@ -1815,6 +1866,16 @@ std::optional<std::string> RewriteUseSystem(std::string_view sql) {
   return "SET search_path = 'system." + schema + "'";
 }
 
+std::optional<std::string> RewriteShowTransactionIsolation(std::string_view sql) {
+  const std::string statement = TrimTrailingSemicolons(sql);
+  const std::string_view trimmed = TrimSpace(statement);
+  if (FoldAscii(trimmed) == "show transaction isolation level" ||
+      FoldAscii(trimmed) == "show session characteristics as transaction isolation level") {
+    return std::string("SHOW transaction_isolation");
+  }
+  return std::nullopt;
+}
+
 std::string RewritePostgresSql(std::string_view sql, RewriteScope scope,
                                SqlRewriteErrorOutlet failure) {
   CopySyntax syntax;
@@ -1827,6 +1888,9 @@ std::string RewritePostgresSql(std::string_view sql, const CopySyntax& syntax, R
                                SqlRewriteErrorOutlet failure) {
   if (sql.empty()) {
     return std::string(sql);
+  }
+  if (const std::optional<std::string> isolation = RewriteShowTransactionIsolation(sql)) {
+    return RewritePostgresSql(*isolation, std::move(scope), failure);
   }
   if (const std::optional<std::string> use_system = RewriteUseSystem(sql)) {
     return RewritePostgresSql(*use_system, std::move(scope), failure);

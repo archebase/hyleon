@@ -446,7 +446,8 @@ std::string PgIndexSelect() {
          "AND columns.column_name = indexes.columns LIMIT 1) AS SMALLINT)) AS SMALLINT[]) AS "
          "indkey, "
          "NULL::BIGINT[] AS indcollation, NULL::BIGINT[] AS indclass, "
-         "NULL::VARCHAR AS indoption, NULL::VARCHAR AS indexprs, NULL::VARCHAR AS indpred, "
+         "CAST(NULL AS SMALLINT[]) AS indoption, NULL::VARCHAR AS indexprs, NULL::VARCHAR AS "
+         "indpred, "
          "index_type, columns, rows_indexed, size_bytes, details "
          "FROM pg_catalog." +
          std::string(kIndexRegistryView) +

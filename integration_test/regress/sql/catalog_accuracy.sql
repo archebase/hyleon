@@ -200,6 +200,30 @@ SELECT oid, rulename, ev_class, ev_type, ev_enabled, is_instead, ev_qual, ev_act
 FROM pg_catalog.pg_rewrite WHERE false;
 SELECT x, n FROM information_schema._pg_expandarray([10, 20]) ORDER BY n;
 
+SELECT pg_catalog.version() = version() AS qualified_version_matches;
+
+SHOW TRANSACTION ISOLATION LEVEL;
+
+SELECT to_regtype('int4') > 0 AS regtype_found,
+       to_regtype('__missing_type__') IS NULL AS regtype_missing;
+
+SELECT pg_get_serial_sequence('catalog_accuracy.parent', 'id') IS NULL AS no_serial_sequence;
+
+SELECT CAST('pg_catalog.pg_constraint' AS REGCLASS) AS catalog_constraint_oid;
+
+SELECT json_build_object('always', true, 'start', 5, 'increment', 2, 'minvalue', 1,
+                        'maxvalue', 100, 'cache', 1, 'cycle', true) AS identity_json;
+
+SELECT (information_schema._pg_expandarray([10, 20])).x AS scalar_expand_x,
+       (information_schema._pg_expandarray([10, 20])).n AS scalar_expand_n;
+
+SELECT constraints.contype, constraints.conname,
+       pg_get_constraintdef(constraints.oid) AS definition
+FROM pg_catalog.pg_constraint AS constraints
+JOIN pg_catalog.pg_class AS classes ON classes.oid = constraints.conrelid
+WHERE classes.relname IN ('parent', 'child')
+ORDER BY classes.relname, constraints.contype;
+
 CREATE DATABASE catalog_accuracy_db LOCATION '/tmp/hyleon-pg-regress/scratch/catalog_accuracy/db';
 USE catalog_accuracy_db;
 CREATE TABLE public.indexed AS SELECT 1::BIGINT AS id, 'a'::VARCHAR AS code;

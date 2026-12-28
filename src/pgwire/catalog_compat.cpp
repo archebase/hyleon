@@ -1080,8 +1080,112 @@ void DropInternalView(duckdb::CatalogTransaction transaction, duckdb::SchemaCata
       .DropEntry(transaction, duckdb::Identifier(name), true, true);
 }
 
+duckdb::ScalarFunction RegclassScalarFunction() {
+  static constexpr std::array<std::pair<std::string_view, uint32_t>, 29> kCatalogOids = {{
+      {"pg_am", 2601},          {"pg_attrdef", 2604},    {"pg_attribute", 1249},
+      {"pg_cast", 2605},        {"pg_class", 1259},      {"pg_collation", 3456},
+      {"pg_constraint", 2606},  {"pg_database", 1262},   {"pg_depend", 2608},
+      {"pg_description", 2609}, {"pg_enum", 3501},       {"pg_extension", 3079},
+      {"pg_index", 2610},       {"pg_inherits", 2611},   {"pg_namespace", 2615},
+      {"pg_opclass", 2616},     {"pg_operator", 2617},   {"pg_policy", 3256},
+      {"pg_proc", 1255},        {"pg_rewrite", 2618},    {"pg_roles", 12000},
+      {"pg_sequence", 2224},    {"pg_settings", 12104},  {"pg_statistic_ext", 3381},
+      {"pg_tables", 12033},     {"pg_tablespace", 1213}, {"pg_trigger", 2620},
+      {"pg_type", 1247},        {"pg_views", 12028},
+  }};
+  return duckdb::ScalarFunction(
+      duckdb::Identifier("__hyleon_regclass"), {duckdb::LogicalType::VARCHAR},
+      duckdb::LogicalType::BIGINT,
+      [](duckdb::DataChunk& args, duckdb::ExpressionState&, duckdb::Vector& result) {
+        for (duckdb::idx_t row = 0; row < args.size(); row++) {
+          const auto value = args.GetValue(0, row);
+          if (value.IsNull()) {
+            result.SetValue(row, duckdb::Value());
+            continue;
+          }
+          const std::string text = value.ToString();
+          bool digits = !text.empty();
+          for (const char character : text) {
+            if (character < '0' || character > '9') {
+              digits = false;
+              break;
+            }
+          }
+          if (digits) {
+            result.SetValue(row, duckdb::Value::BIGINT(std::stoll(text)));
+            continue;
+          }
+          std::string normalized = text;
+          for (char& character : normalized) {
+            if (character >= 'A' && character <= 'Z') {
+              character = static_cast<char>(character - 'A' + 'a');
+            }
+          }
+          constexpr std::string_view kPrefix = "pg_catalog.";
+          if (normalized.rfind(kPrefix, 0) == 0) {
+            normalized.erase(0, kPrefix.size());
+          }
+          uint32_t oid = 0;
+          for (const auto& [name, catalog_oid] : kCatalogOids) {
+            if (name == normalized) {
+              oid = catalog_oid;
+              break;
+            }
+          }
+          result.SetValue(row, oid == 0 ? duckdb::Value() : duckdb::Value::BIGINT(oid));
+        }
+      });
+}
+
+void AppendJsonString(std::string& out, std::string_view text) {
+  out.push_back('"');
+  for (const char character : text) {
+    if (character == '"' || character == '\\') {
+      out.push_back('\\');
+    }
+    out.push_back(character);
+  }
+  out.push_back('"');
+}
+
+duckdb::ScalarFunction JsonBuildObjectScalarFunction() {
+  duckdb::vector<duckdb::LogicalType> arguments = {
+      duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BOOLEAN, duckdb::LogicalType::VARCHAR,
+      duckdb::LogicalType::BIGINT,  duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,
+      duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,  duckdb::LogicalType::VARCHAR,
+      duckdb::LogicalType::BIGINT,  duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,
+      duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BOOLEAN};
+  return duckdb::ScalarFunction(
+      duckdb::Identifier("json_build_object"), arguments, duckdb::LogicalType::JSON(),
+      [](duckdb::DataChunk& args, duckdb::ExpressionState&, duckdb::Vector& result) {
+        for (duckdb::idx_t row = 0; row < args.size(); row++) {
+          std::string json = "{";
+          for (duckdb::idx_t pair = 0; pair < 7; pair++) {
+            if (pair > 0) {
+              json += ",";
+            }
+            const auto key = args.GetValue(2 * pair, row);
+            if (!key.IsNull()) {
+              AppendJsonString(json, key.GetValue<std::string>());
+            }
+            json += ":";
+            const auto value = args.GetValue(2 * pair + 1, row);
+            if (value.IsNull()) {
+              json += "null";
+            } else if (pair == 0 || pair == 6) {
+              json += value.GetValue<bool>() ? "true" : "false";
+            } else {
+              json += std::to_string(value.GetValue<int64_t>());
+            }
+          }
+          json += "}";
+          result.SetValue(row, duckdb::Value(json).DefaultCastAs(duckdb::LogicalType::JSON()));
+        }
+      });
+}
+
 bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_view user,
-                                 std::string& error) {
+                                 std::string& error, std::string_view server_version) {
   const char* entry = "pg_catalog";
   return InstallPgCatalogEntries(
       connection, [&] { return std::string_view(entry); },
@@ -1106,10 +1210,84 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
         CreatePgCatalogMacro(transaction, schema, "pg_get_userbyid",
                              "(oid) AS " + duckdb::SQLString(owner));
 
+        entry = "version";
+        const std::string version_prefix =
+            "PostgreSQL " + std::string(server_version) + " (Hyleon ";
+        CreatePgCatalogMacro(transaction, schema, "version",
+                             "() AS " + duckdb::SQLString(version_prefix) +
+                                 " || system.main.version() || " +
+                                 duckdb::SQLString(std::string(")")));
+
         for (const auto& macro : kScalarMacros) {
           entry = macro.name;
           CreatePgCatalogMacro(transaction, schema, macro.name, macro.definition);
         }
+        entry = "to_regtype";
+        CreatePgCatalogMacro(
+            transaction, schema, "to_regtype",
+            "(type_name) AS (SELECT types.oid FROM pg_catalog.pg_type AS types WHERE "
+            "types.typname = regexp_replace(type_name, '^.*\\.', '') LIMIT 1)");
+        entry = "pg_get_serial_sequence";
+        CreatePgCatalogMacro(transaction, schema, "pg_get_serial_sequence",
+                             "(table_name, column_name) AS NULL::VARCHAR");
+        entry = "json_build_object";
+        duckdb::CreateScalarFunctionInfo json_info(JsonBuildObjectScalarFunction());
+        PrepareInternalEntry(json_info, schema, entry);
+        schema.CreateFunction(transaction, json_info);
+        entry = "__hyleon_column_list";
+        CreatePgCatalogMacro(
+            transaction, schema, "__hyleon_column_list",
+            "(relation_oid, column_numbers) AS (SELECT coalesce(string_agg(attributes.attname, "
+            "', ' ORDER BY positions.ord), '') FROM unnest(range(1, "
+            "array_length(column_numbers, 1) + 1)) AS positions(ord) JOIN "
+            "pg_catalog.pg_attribute AS attributes ON "
+            "attributes.attrelid = relation_oid AND attributes.attnum = "
+            "column_numbers[positions.ord])");
+        entry = "pg_get_constraintdef";
+        CreatePgCatalogMacro(
+            transaction, schema, "pg_get_constraintdef",
+            "(constraint_oid, pretty := true) AS (SELECT CASE con.contype "
+            "WHEN 'c' THEN CASE WHEN lower(coalesce(con.conbin, '')) LIKE 'check%' THEN con.conbin "
+            "ELSE 'CHECK (' || coalesce(con.conbin, '') || ')' END "
+            "WHEN 'p' THEN 'PRIMARY KEY (' || __hyleon_column_list(con.conrelid, con.conkey) || "
+            "')' "
+            "WHEN 'u' THEN 'UNIQUE (' || __hyleon_column_list(con.conrelid, con.conkey) || ')' "
+            "WHEN 'f' THEN 'FOREIGN KEY (' || __hyleon_column_list(con.conrelid, con.conkey) || "
+            "') REFERENCES ' || coalesce((SELECT ref_class.relname "
+            "FROM pg_catalog.pg_class AS ref_class WHERE ref_class.oid = con.confrelid LIMIT 1), "
+            "'') || '(' || __hyleon_column_list(con.confrelid, con.confkey) || ')' || "
+            "CASE con.confupdtype WHEN 'c' THEN ' ON UPDATE CASCADE' "
+            "WHEN 'r' THEN ' ON UPDATE RESTRICT' WHEN 'n' THEN ' ON UPDATE SET NULL' "
+            "WHEN 'd' THEN ' ON UPDATE SET DEFAULT' ELSE '' END || "
+            "CASE con.confdeltype WHEN 'c' THEN ' ON DELETE CASCADE' "
+            "WHEN 'r' THEN ' ON DELETE RESTRICT' WHEN 'n' THEN ' ON DELETE SET NULL' "
+            "WHEN 'd' THEN ' ON DELETE SET DEFAULT' ELSE '' END END FROM "
+            "pg_catalog.pg_constraint AS con WHERE con.oid = constraint_oid LIMIT 1)");
+        entry = "__hyleon_regclass";
+        duckdb::CreateScalarFunctionInfo regclass_info(RegclassScalarFunction());
+        PrepareInternalEntry(regclass_info, schema, entry);
+        schema.CreateFunction(transaction, regclass_info);
+        entry = "__hyleon_regtype";
+        CreatePgCatalogMacro(
+            transaction, schema, "__hyleon_regtype",
+            "(value) AS CASE WHEN value IS NULL THEN NULL::BIGINT WHEN "
+            "regexp_full_match(CAST(value AS VARCHAR), '[0-9]+') THEN CAST(value AS BIGINT) "
+            "ELSE (SELECT oid FROM pg_catalog.pg_type WHERE typname = "
+            "regexp_replace(CAST(value AS VARCHAR), '^.*\\.', '') LIMIT 1) END");
+        entry = "__hyleon_regproc";
+        CreatePgCatalogMacro(
+            transaction, schema, "__hyleon_regproc",
+            "(value) AS CASE WHEN value IS NULL THEN NULL::BIGINT WHEN "
+            "regexp_full_match(CAST(value AS VARCHAR), '[0-9]+') THEN CAST(value AS BIGINT) "
+            "ELSE (SELECT oid FROM pg_catalog.pg_proc WHERE proname = "
+            "regexp_replace(CAST(value AS VARCHAR), '^.*\\.', '') LIMIT 1) END");
+        entry = "__hyleon_regnamespace";
+        CreatePgCatalogMacro(
+            transaction, schema, "__hyleon_regnamespace",
+            "(value) AS CASE WHEN value IS NULL THEN NULL::BIGINT WHEN "
+            "regexp_full_match(CAST(value AS VARCHAR), '[0-9]+') THEN CAST(value AS BIGINT) "
+            "ELSE (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = "
+            "regexp_replace(CAST(value AS VARCHAR), '^.*\\.', '') LIMIT 1) END");
         entry = "format_type";
         CreatePgCatalogMacro(transaction, schema, "format_type", PgFormatTypeDefinition());
         entry = "quote_ident";
@@ -1201,6 +1379,11 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
         CreatePgCatalogParsedMacro(transaction, information_schema, "_pg_expandarray",
                                    "(arr) AS TABLE SELECT list_extract(arr, i) AS x, i AS n FROM "
                                    "range(1, array_length(arr, 1) + 1) AS r(i)");
+        CreatePgCatalogParsedMacro(
+            transaction, information_schema, "_pg_expandarray",
+            "(arr) AS CASE WHEN arr IS NULL OR array_length(arr, 1) IS NULL OR "
+            "array_length(arr, 1) = 0 THEN struct_pack(x := NULL, n := 0) "
+            "ELSE struct_pack(x := list_extract(arr, 1), n := 1) END");
         entry = "information_schema compatibility views";
         for (const char* const name :
              {"character_sets", "check_constraints", "constraint_column_usage",
