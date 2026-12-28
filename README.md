@@ -27,8 +27,8 @@ control plane manages batch work on worker pods.
 - **Lance datasets.** The default storage format, offering fast random reads and writes, scalar
   indexes such as B-tree and zone map, vector indexes including HNSW and quantization variants,
   full-text inverted indexes, and efficient hybrid retrieval.
-- **ACID transactions.** Metadata and Lance dataset atomicity provide ACID transactions across
-  multiple datasets and tables, with snapshot isolation as the default isolation level.
+- **ACID transactions.** Full ACID transactions across multiple datasets and tables, with snapshot
+  isolation as the default isolation level.
 - **Multimodal functions and operators.** Built-in H.264 video and depth encoding/decoding functions,
   plus LLM-powered semantic operators such as `AI_FILTER` and `AI_PROJECTION`.
 - **Embeddable with Python.** `hyleon-python` lets Python applications embed Hyleon and connect
