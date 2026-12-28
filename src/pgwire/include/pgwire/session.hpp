@@ -145,6 +145,7 @@ private:
           metadata_deferred(other.metadata_deferred),
           writes(other.writes),
           session_variable(other.session_variable),
+          empty_query(other.empty_query),
           copy_out(other.copy_out),
           copy_in(other.copy_in) {
       text = StatementText(sql);
@@ -163,6 +164,7 @@ private:
         metadata_deferred = other.metadata_deferred;
         writes = other.writes;
         session_variable = other.session_variable;
+        empty_query = other.empty_query;
         copy_out = other.copy_out;
         copy_in = other.copy_in;
         text = StatementText(sql);
@@ -184,6 +186,7 @@ private:
     bool metadata_deferred = false;
     bool writes = false;
     bool session_variable = false;
+    bool empty_query = false;
     bool copy_out = false;
     bool copy_in = false;
   };
