@@ -5,12 +5,17 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "duckdb.h"
+#include "duckdb.hpp"
+#include "duckdb/common/sql_identifier.hpp"
 #include "hyleon_internal.hpp"
+#include "pgwire/scram.hpp"
+#include "pgwire/session_identity.hpp"
 
 #ifndef HYLEON_SDK_VERSION
 #define HYLEON_SDK_VERSION "unknown"
@@ -58,6 +63,7 @@ struct hyleon_result {
 
 struct hyleon_prepared {
   std::shared_ptr<hyleon_handle_state> state;
+  hyleon_handle* handle = nullptr;
   duckdb_prepared_statement statement = nullptr;
 };
 
@@ -206,7 +212,141 @@ bool ApplyConfigOption(duckdb_config config, const char* name, const char* value
   return false;
 }
 
+duckdb::Connection* ConnectionOf(hyleon_handle* handle) {
+  return reinterpret_cast<duckdb::Connection*>(handle->connection);
 }
+
+duckdb::ClientContext* ContextOf(hyleon_handle* handle) {
+  duckdb::Connection* const connection = ConnectionOf(handle);
+  return connection != nullptr && connection->context != nullptr ? connection->context.get()
+                                                                 : nullptr;
+}
+
+class AdminGuard {
+public:
+  explicit AdminGuard(duckdb::ClientContext& context)
+      : identity_(hyleon::auth::FindSessionIdentity(context)) {
+    if (identity_ != nullptr) {
+      previous_admin_ = identity_->admin;
+      identity_->admin = true;
+    }
+  }
+
+  AdminGuard(const AdminGuard&) = delete;
+  AdminGuard& operator=(const AdminGuard&) = delete;
+
+  ~AdminGuard() {
+    if (identity_ != nullptr) {
+      identity_->admin = previous_admin_;
+    }
+  }
+
+private:
+  hyleon::auth::SessionIdentity* identity_ = nullptr;
+  bool previous_admin_ = false;
+};
+
+bool IsAuthenticated(hyleon_handle* handle) {
+  duckdb::ClientContext* const context = ContextOf(handle);
+  if (context == nullptr) {
+    return false;
+  }
+  const hyleon::auth::SessionIdentity* const identity = hyleon::auth::FindSessionIdentity(*context);
+  return identity != nullptr && identity->authenticated;
+}
+
+struct RoleRecord {
+  int64_t id = 0;
+  std::string name;
+  bool superuser = false;
+  bool can_login = false;
+  bool has_verifier = false;
+  std::string verifier;
+};
+
+std::unique_ptr<duckdb::QueryResult> RunRoleQuery(duckdb::Connection& connection,
+                                                  const std::string& sql,
+                                                  duckdb::vector<duckdb::Value>& values) {
+  auto prepared = connection.Prepare(sql);
+  if (!prepared) {
+    throw std::runtime_error("could not prepare the role query");
+  }
+  if (prepared->HasError()) {
+    throw std::runtime_error(prepared->GetError());
+  }
+  auto result = prepared->Execute(values);
+  if (!result) {
+    throw std::runtime_error("the role query returned no result");
+  }
+  if (result->HasError()) {
+    throw std::runtime_error(result->GetError());
+  }
+  return result;
+}
+
+bool ReadRoleRecord(duckdb::QueryResult& result, RoleRecord& role) {
+  auto chunk = result.Fetch();
+  if (!chunk || chunk->size() == 0) {
+    return false;
+  }
+  const auto id = chunk->GetValue(0, 0);
+  const auto name = chunk->GetValue(1, 0);
+  const auto superuser = chunk->GetValue(2, 0);
+  const auto can_login = chunk->GetValue(3, 0);
+  const auto verifier = chunk->GetValue(4, 0);
+  role.id = id.GetValue<int64_t>();
+  role.name = name.GetValue<std::string>();
+  role.superuser = superuser.GetValue<bool>();
+  role.can_login = can_login.GetValue<bool>();
+  role.has_verifier = !verifier.IsNull() && !verifier.GetValue<std::string>().empty();
+  if (role.has_verifier) {
+    role.verifier = verifier.GetValue<std::string>();
+  }
+  return true;
+}
+
+bool FindRole(duckdb::Connection& connection, const std::string& name, RoleRecord& role) {
+  duckdb::vector<duckdb::Value> values;
+  values.emplace_back(name);
+  auto result = RunRoleQuery(connection,
+                             "SELECT id, name, superuser, can_login, password_verifier FROM "
+                             "__hyleon_role_list() WHERE name = ?",
+                             values);
+  return ReadRoleRecord(*result, role);
+}
+
+int64_t CountRoles(duckdb::Connection& connection) {
+  duckdb::vector<duckdb::Value> values;
+  auto result = RunRoleQuery(connection, "SELECT count(*) FROM __hyleon_role_list()", values);
+  auto chunk = result->Fetch();
+  if (!chunk || chunk->size() == 0) {
+    throw std::runtime_error("the role count query returned no row");
+  }
+  return chunk->GetValue(0, 0).GetValue<int64_t>();
+}
+
+void BootstrapRole(duckdb::Connection& connection, const std::string& role,
+                   const std::string& verifier) {
+  duckdb::vector<duckdb::Value> values;
+  values.emplace_back(role);
+  values.emplace_back(verifier);
+  auto result = RunRoleQuery(connection, "SELECT * FROM __hyleon_bootstrap_role(?, ?)", values);
+  (void)result;
+}
+
+void InstallIdentityMacros(duckdb::Connection& connection, const std::string& role) {
+  const std::string identity = duckdb::SQLString::ToString(role);
+  for (const char* const name : {"current_user", "current_role", "session_user"}) {
+    const std::string sql =
+        std::string("CREATE OR REPLACE TEMPORARY MACRO ") + name + "() AS " + identity;
+    auto result = connection.Query(sql);
+    if (!result || result->HasError()) {
+      throw std::runtime_error(result ? result->GetError() : "could not install the session role");
+    }
+  }
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -283,6 +423,145 @@ void hyleon_close(hyleon_handle* handle) {
   });
 }
 
+int hyleon_execute_setup(hyleon_handle* handle, const char* sql, char** err) {
+  return AbiBoundary<int>(
+      "hyleon_execute_setup", handle != nullptr ? handle->state.get() : nullptr, err, 1,
+      [&]() -> int {
+        ClearPointer(err);
+        hyleon_handle_state* const state = handle != nullptr ? handle->state.get() : nullptr;
+        if (handle == nullptr || sql == nullptr) {
+          RecordError(state, err, "hyleon_execute_setup: handle and sql are required");
+          return 1;
+        }
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->closed.load(std::memory_order_acquire)) {
+          RecordError(state, err, "hyleon_execute_setup: the connection is closed");
+          return 1;
+        }
+        duckdb::ClientContext* const context = ContextOf(handle);
+        if (context == nullptr) {
+          RecordError(state, err, "hyleon_execute_setup: the connection has no context");
+          return 1;
+        }
+        AdminGuard guard(*context);
+        duckdb_result result = {};
+        if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
+          const char* text = duckdb_result_error(&result);
+          RecordError(state, err, hyleon::detail::OperationErrorText("hyleon_execute_setup", text));
+          duckdb_destroy_result(&result);
+          return 1;
+        }
+        duckdb_destroy_result(&result);
+        RecordSuccess(state);
+        return 0;
+      });
+}
+
+int hyleon_query_begin_setup(hyleon_handle* handle, const char* sql, hyleon_result** out,
+                             char** err) {
+  return AbiBoundary<int>(
+      "hyleon_query_begin_setup", handle != nullptr ? handle->state.get() : nullptr, err, 1,
+      [&]() -> int {
+        ClearPointer(err);
+        ClearPointer(out);
+        hyleon_handle_state* const state = handle != nullptr ? handle->state.get() : nullptr;
+        if (handle == nullptr || sql == nullptr || out == nullptr) {
+          RecordError(state, err, "hyleon_query_begin_setup: handle, sql and out are required");
+          return 1;
+        }
+        auto* result = new hyleon_result();
+        result->state = handle->state;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->closed.load(std::memory_order_acquire)) {
+          RecordError(state, err, "hyleon_query_begin_setup: the connection is closed");
+          delete result;
+          return 1;
+        }
+        duckdb::ClientContext* const context = ContextOf(handle);
+        if (context == nullptr) {
+          RecordError(state, err, "hyleon_query_begin_setup: the connection has no context");
+          delete result;
+          return 1;
+        }
+        AdminGuard guard(*context);
+        if (duckdb_query(handle->connection, sql, &result->result) == DuckDBError) {
+          const char* text = duckdb_result_error(&result->result);
+          RecordError(state, err,
+                      hyleon::detail::OperationErrorText("hyleon_query_begin_setup", text));
+          duckdb_destroy_result(&result->result);
+          delete result;
+          return 1;
+        }
+        RecordSuccess(state);
+        *out = result;
+        return 0;
+      });
+}
+
+int hyleon_authenticate(hyleon_handle* handle, const char* role, const char* password, char** err) {
+  return AbiBoundary<int>(
+      "hyleon_authenticate", handle != nullptr ? handle->state.get() : nullptr, err, 1,
+      [&]() -> int {
+        ClearPointer(err);
+        hyleon_handle_state* const state = handle != nullptr ? handle->state.get() : nullptr;
+        if (handle == nullptr || role == nullptr || password == nullptr) {
+          RecordError(state, err, "hyleon_authenticate: handle, role and password are required");
+          return 1;
+        }
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->closed.load(std::memory_order_acquire)) {
+          RecordError(state, err, "hyleon_authenticate: the connection is closed");
+          return 1;
+        }
+        duckdb::Connection* const connection = ConnectionOf(handle);
+        duckdb::ClientContext* const context = ContextOf(handle);
+        if (connection == nullptr || context == nullptr) {
+          RecordError(state, err, "hyleon_authenticate: the connection has no context");
+          return 1;
+        }
+        const std::string role_name(role);
+        const std::string password_text(password);
+        if (role_name.empty()) {
+          RecordError(state, err, "hyleon_authenticate: 28000: role is required");
+          return 1;
+        }
+        if (password_text.empty()) {
+          RecordError(state, err, "hyleon_authenticate: 28P01: password is required");
+          return 1;
+        }
+        RoleRecord found;
+        {
+          AdminGuard guard(*context);
+          if (!FindRole(*connection, role_name, found)) {
+            if (CountRoles(*connection) != 0) {
+              throw std::runtime_error("28000: role \"" + role_name + "\" does not exist");
+            }
+            const std::string verifier = hyleon::pgwire::GenerateScramVerifier(password_text);
+            BootstrapRole(*connection, role_name, verifier);
+            if (!FindRole(*connection, role_name, found)) {
+              throw std::runtime_error("28000: role \"" + role_name +
+                                       "\" does not exist after bootstrap");
+            }
+          }
+        }
+        if (!found.can_login) {
+          throw std::runtime_error("28000: role \"" + role_name + "\" is not allowed to log in");
+        }
+        if (!found.has_verifier ||
+            !hyleon::pgwire::VerifyScramPassword(found.verifier, password_text)) {
+          throw std::runtime_error("28P01: password authentication failed for role \"" + role_name +
+                                   "\"");
+        }
+        {
+          AdminGuard guard(*context);
+          InstallIdentityMacros(*connection, role_name);
+        }
+        hyleon::auth::InstallSessionIdentity(*context, found.id, role_name, found.superuser);
+        RecordSuccessWithSlot(state, err);
+        return 0;
+      });
+}
+
 int hyleon_execute(hyleon_handle* handle, const char* sql, char** err) {
   return AbiBoundary<int>(
       "hyleon_execute", handle != nullptr ? handle->state.get() : nullptr, err, 1, [&]() -> int {
@@ -292,11 +571,15 @@ int hyleon_execute(hyleon_handle* handle, const char* sql, char** err) {
           RecordError(state, err, "hyleon_execute: handle and sql are required");
           return 1;
         }
+        std::lock_guard<std::mutex> lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_execute: the connection is closed");
           return 1;
         }
-        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!IsAuthenticated(handle)) {
+          RecordError(state, err, "hyleon_execute: authentication is required");
+          return 1;
+        }
         duckdb_result result = {};
         if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
           const char* text = duckdb_result_error(&result);
@@ -326,6 +609,11 @@ int hyleon_query_begin(hyleon_handle* handle, const char* sql, hyleon_result** o
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_query_begin: the connection is closed");
+          delete result;
+          return 1;
+        }
+        if (!IsAuthenticated(handle)) {
+          RecordError(state, err, "hyleon_query_begin: authentication is required");
           delete result;
           return 1;
         }
@@ -470,6 +758,10 @@ int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out
             RecordError(state, err, "hyleon_prepare: the connection is closed");
             return 1;
           }
+          if (!IsAuthenticated(handle)) {
+            RecordError(state, err, "hyleon_prepare: authentication is required");
+            return 1;
+          }
           if (duckdb_prepare(handle->connection, sql, &statement) == DuckDBError) {
             const char* text = statement != nullptr ? duckdb_prepare_error(statement) : nullptr;
             RecordError(state, err, hyleon::detail::OperationErrorText("hyleon_prepare", text));
@@ -481,6 +773,7 @@ int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out
         }
         auto* prepared = new hyleon_prepared();
         prepared->state = handle->state;
+        prepared->handle = handle;
         prepared->statement = statement;
         RecordSuccessWithSlot(state, err);
         *out = prepared;
@@ -578,6 +871,11 @@ int hyleon_execute_prepared(hyleon_prepared* prepared, hyleon_result** out, char
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_execute_prepared: the connection is closed");
+          delete result;
+          return 1;
+        }
+        if (prepared->handle == nullptr || !IsAuthenticated(prepared->handle)) {
+          RecordError(state, err, "hyleon_execute_prepared: authentication is required");
           delete result;
           return 1;
         }

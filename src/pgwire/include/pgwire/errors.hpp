@@ -33,6 +33,7 @@ constexpr std::string_view ACTIVE_SQL_TRANSACTION = "25001";
 constexpr std::string_view NO_ACTIVE_SQL_TRANSACTION = "25P01";
 constexpr std::string_view READ_ONLY_SQL_TRANSACTION = "25006";
 constexpr std::string_view IN_FAILED_SQL_TRANSACTION = "25P02";
+constexpr std::string_view DEPENDENT_OBJECTS_STILL_EXIST = "2BP01";
 constexpr std::string_view OBJECT_NOT_IN_PREREQUISITE_STATE = "55000";
 constexpr std::string_view OBJECT_IN_USE = "55006";
 constexpr std::string_view CANNOT_CHANGE_RUNTIME_PARAM = "55P02";

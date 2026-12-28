@@ -50,6 +50,8 @@ def test_connection_closes_and_context_manager(tmp_path, library_path):
         metadata_path=str(tmp_path / "meta.duckdb"),
         temp_directory=str(tmp_path / "tmp"),
         threads=1,
+        role="hyleon",
+        password="hyleon-local-password",
         library_path=library_path,
     ) as connection:
         assert connection.sql("SELECT 1").num_rows == 1

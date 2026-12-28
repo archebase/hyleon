@@ -1,5 +1,6 @@
 #include "lance_grammar.hpp"
 
+#include "auth/role_grammar.hpp"
 #include "function_library/function_grammar.hpp"
 #include "lance_statement_grammar.hpp"
 
@@ -29,6 +30,9 @@ public:
       changes.push_back(std::move(change));
     }
     for (auto& change : HyleonCatalogGrammarChanges()) {
+      changes.push_back(std::move(change));
+    }
+    for (auto& change : HyleonRoleGrammarChanges()) {
       changes.push_back(std::move(change));
     }
     for (auto& change : HyleonIndexGrammarChanges()) {

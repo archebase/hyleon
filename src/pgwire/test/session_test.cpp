@@ -3880,3 +3880,31 @@ TEST_CASE("a portal that failed cannot report command complete on a later execut
   REQUIRE((after.kinds.find('C') == std::string::npos));
   REQUIRE((after.kinds == "E"));
 }
+
+TEST_CASE("a session takes its identity and superuser flag from the authenticated role",
+          "[pgwire_session]") {
+  const CatalogDeployment deployment;
+  hyleon::pgwire::SessionOptions options =
+      SessionOptionsFor(deployment.default_catalog, deployment.default_catalog);
+  options.user = "analyst";
+  options.role_id = 0;
+  options.superuser = true;
+  hyleon::pgwire::Session session(deployment.database, std::move(options));
+  RecordingSink start_sink;
+  REQUIRE(session.Start("hyleon_identity_test", start_sink));
+
+  RecordingSink user_sink;
+  session.SimpleQuery("SELECT current_user", user_sink);
+  REQUIRE(user_sink.ErrorSqlState().empty());
+  REQUIRE((user_sink.FirstTextValue() == "analyst"));
+
+  RecordingSink auth_sink;
+  session.SimpleQuery("SHOW session_authorization", auth_sink);
+  REQUIRE(auth_sink.ErrorSqlState().empty());
+  REQUIRE((auth_sink.FirstTextValue() == "analyst"));
+
+  RecordingSink super_sink;
+  session.SimpleQuery("SHOW is_superuser", super_sink);
+  REQUIRE(super_sink.ErrorSqlState().empty());
+  REQUIRE((super_sink.FirstTextValue() == "on"));
+}

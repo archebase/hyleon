@@ -54,6 +54,14 @@ HYLEON_SDK_EXPORT hyleon_handle* hyleon_open(const char* db_path_or_null, int th
 
 HYLEON_SDK_EXPORT void hyleon_close(hyleon_handle* handle);
 
+HYLEON_SDK_EXPORT int hyleon_execute_setup(hyleon_handle* handle, const char* sql, char** err);
+
+HYLEON_SDK_EXPORT int hyleon_query_begin_setup(hyleon_handle* handle, const char* sql,
+                                               hyleon_result** out, char** err);
+
+HYLEON_SDK_EXPORT int hyleon_authenticate(hyleon_handle* handle, const char* role,
+                                          const char* password, char** err);
+
 HYLEON_SDK_EXPORT int hyleon_execute(hyleon_handle* handle, const char* sql, char** err);
 
 HYLEON_SDK_EXPORT int hyleon_query_begin(hyleon_handle* handle, const char* sql,

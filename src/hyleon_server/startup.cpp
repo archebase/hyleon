@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <fstream>
+#include <iterator>
+#include <utility>
 #include <vector>
 
 #include "metadata/metadata_store.hpp"
 #include "pgwire/errors.hpp"
+#include "pgwire/scram.hpp"
 
 namespace hyleon::server {
 namespace {
@@ -34,6 +38,28 @@ namespace {
   return restore;
 }
 
+bool ReadBootstrapPasswordFile(const std::string& path, std::string& password, std::string& error) {
+  std::ifstream file(path, std::ios::binary);
+  if (!file) {
+    error = "could not read auth.bootstrap_password_file \"" + path + "\"";
+    return false;
+  }
+  std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  if (file.bad()) {
+    error = "could not read auth.bootstrap_password_file \"" + path + "\"";
+    return false;
+  }
+  while (!content.empty() && (content.back() == '\n' || content.back() == '\r')) {
+    content.pop_back();
+  }
+  if (content.empty()) {
+    error = "auth.bootstrap_password_file \"" + path + "\" is empty";
+    return false;
+  }
+  password = std::move(content);
+  return true;
+}
+
 }
 
 CatalogRegistry ReadCatalogRegistry(const CatalogReader& read) {
@@ -50,6 +76,81 @@ CatalogRegistry ReadCatalogRegistry(const CatalogReader& read) {
         hyleon::pgwire::DescribeCaughtException("metadata tables could not be read").message;
   }
   return registry;
+}
+
+BootstrapOutcome BootstrapSuperuser(metadata::MetadataStore& store, const BootstrapInput& input) {
+  BootstrapOutcome outcome;
+  try {
+    const std::vector<metadata::RoleInfo> roles = store.ListRoles();
+    if (!roles.empty()) {
+      for (const auto& role : roles) {
+        if (role.superuser) {
+          outcome.role_id = role.id;
+          outcome.role_name = role.name;
+          break;
+        }
+      }
+      return outcome;
+    }
+    const std::string role_name = !input.role.empty() ? input.role : input.legacy_user;
+    if (role_name.empty()) {
+      outcome.ok = false;
+      outcome.error =
+          "the metadata store has no roles; set auth.bootstrap_role and "
+          "auth.bootstrap_password_file (or the legacy auth.user and auth.password) for the first "
+          "start";
+      return outcome;
+    }
+    std::string password;
+    if (!input.password_file.empty()) {
+      std::string file_error;
+      if (!ReadBootstrapPasswordFile(input.password_file, password, file_error)) {
+        outcome.ok = false;
+        outcome.error = std::move(file_error);
+        return outcome;
+      }
+    } else if (!input.legacy_password.empty()) {
+      password = input.legacy_password;
+    }
+    if (password.empty() && input.require_password) {
+      outcome.ok = false;
+      outcome.error =
+          "auth.method = \"scram-sha-256\" needs auth.bootstrap_password_file or the legacy "
+          "auth.password to create the first role";
+      return outcome;
+    }
+    metadata::RoleInfo role;
+    role.name = role_name;
+    role.superuser = true;
+    role.can_login = true;
+    if (!password.empty()) {
+      role.password_verifier = pgwire::GenerateScramVerifier(password);
+    }
+    const metadata::WriteResult created = store.CreateRole(role);
+    if (created != metadata::WriteResult::Changed) {
+      outcome.ok = false;
+      outcome.error = "could not create the bootstrap role \"" + role_name + "\"";
+      return outcome;
+    }
+    if (role.id == 0) {
+      metadata::RoleInfo stored;
+      if (!store.GetRole(role_name, stored)) {
+        outcome.ok = false;
+        outcome.error = "the bootstrap role \"" + role_name + "\" could not be read back";
+        return outcome;
+      }
+      role = std::move(stored);
+    }
+    (void)store.ClaimUnownedObjects(role.id);
+    outcome.created = true;
+    outcome.role_id = role.id;
+    outcome.role_name = role.name;
+    return outcome;
+  } catch (const std::exception& error) {
+    outcome.ok = false;
+    outcome.error = "the bootstrap role could not be created: " + std::string(error.what());
+    return outcome;
+  }
 }
 
 FunctionRestore RestoreFunctionLibrary(duckdb::Connection& connection) {

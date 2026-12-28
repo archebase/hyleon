@@ -531,6 +531,7 @@ constexpr std::array<TableMacroEntry, 3> kTableMacros = {{
 constexpr const char* kTableRegistryJoin =
     "(SELECT catalog_name AS join_catalog, schema_name AS join_schema, "
     "object_name AS join_table, object_id AS join_id, location AS join_location, "
+    "owner_id AS join_owner_id, acl AS join_acl, "
     "state AS join_state, purge_started_at AS join_purge_started_at "
     "FROM pg_catalog.__hyleon_relation_registry WHERE object_type = 'table')";
 
@@ -553,7 +554,8 @@ std::string PgClassSelect() {
       "relations.join_location] END";
   return "SELECT " + table_oid +
          " oid, table_name relname, schema_oid relnamespace, "
-         "0 reltype, 0 reloftype, 0 relowner, 1 relam, 0 relfilenode, 0 reltablespace, 0 relpages, "
+         "0 reltype, 0 reloftype, coalesce(relations.join_owner_id, 0::BIGINT) relowner, 1 relam, "
+         "0 relfilenode, 0 reltablespace, 0 relpages, "
          "CASE WHEN relations.join_id IS NULL THEN estimated_size::real ELSE "
          "CAST(__hyleon_relation_rows(" +
          table_oid +
@@ -568,7 +570,7 @@ std::string PgClassSelect() {
          "has_primary_key relhaspkey, false relhasrules, false relhastriggers, "
          "false relhassubclass, false relrowsecurity, false relforcerowsecurity, "
          "true relispopulated, NULL relreplident, false relispartition, 0 relrewrite, "
-         "0 relfrozenxid, NULL relminmxid, NULL relacl, " +
+         "0 relfrozenxid, NULL relminmxid, relations.join_acl relacl, " +
          reloptions +
          " reloptions, NULL relpartbound, "
          "coalesce(relations.join_state, 'live') state, "
@@ -582,18 +584,18 @@ std::string PgClassSelect() {
          "FROM " +
          table_source +
          " UNION ALL SELECT view_oid oid, view_name relname, schema_oid relnamespace, 0 reltype, "
-         "0 reloftype, 0 relowner, 0 relam, 0 relfilenode, 0 reltablespace, 0 relpages, "
+         "0 reloftype, 0::BIGINT relowner, 0 relam, 0 relfilenode, 0 reltablespace, 0 relpages, "
          "0 reltuples, 0 relallvisible, 0 reltoastrelid, 0 reltoastidxid, false relhasindex, "
          "false relisshared, case when temporary then 't' else 'p' end relpersistence, "
          "'v' relkind, column_count relnatts, 0 relchecks, false relhasoids, false relhaspkey, "
          "false relhasrules, false relhastriggers, false relhassubclass, false relrowsecurity, "
          "false relforcerowsecurity, true relispopulated, NULL relreplident, false relispartition, "
-         "0 relrewrite, 0 relfrozenxid, NULL relminmxid, NULL relacl, NULL reloptions, "
+         "0 relrewrite, 0 relfrozenxid, NULL relminmxid, NULL::VARCHAR[] relacl, NULL reloptions, "
          "NULL relpartbound, 'live' state, NULL location, NULL dataset_version, "
          "NULL fragments, NULL disk_bytes, NULL purge_started_at, NULL fragments_json "
          "FROM duckdb_views() WHERE database_name = current_database() "
          "UNION ALL SELECT sequence_oid oid, sequence_name relname, schema_oid relnamespace, "
-         "0 reltype, 0 reloftype, 0 relowner, 0 relam, 0 relfilenode, 0 reltablespace, "
+         "0 reltype, 0 reloftype, 0::BIGINT relowner, 0 relam, 0 relfilenode, 0 reltablespace, "
          "0 relpages, 0 reltuples, 0 relallvisible, 0 reltoastrelid, 0 reltoastidxid, "
          "false relhasindex, false relisshared, "
          "case when temporary then 't' else 'p' end relpersistence, 'S' relkind, "
@@ -601,7 +603,7 @@ std::string PgClassSelect() {
          "false relhastriggers, false relhassubclass, false relrowsecurity, "
          "false relforcerowsecurity, true relispopulated, NULL relreplident, "
          "false relispartition, 0 relrewrite, 0 relfrozenxid, NULL relminmxid, "
-         "NULL relacl, NULL reloptions, NULL relpartbound, 'live' state, NULL location, "
+         "NULL::VARCHAR[] relacl, NULL reloptions, NULL relpartbound, 'live' state, NULL location, "
          "NULL dataset_version, NULL fragments, NULL disk_bytes, NULL purge_started_at, "
          "NULL fragments_json "
          "FROM duckdb_sequences() WHERE database_name = current_database() "
@@ -612,13 +614,13 @@ std::string PgClassSelect() {
          "tables.schema_name AND relations.object_name = tables.table_name "
          "AND tables.database_name = current_database() WHERE "
          "relations.object_id = registry_indexes.table_id LIMIT 1) relnamespace, "
-         "0 reltype, 0 reloftype, 0 relowner, 0 relam, 0 relfilenode, 0 reltablespace, "
+         "0 reltype, 0 reloftype, 0::BIGINT relowner, 0 relam, 0 relfilenode, 0 reltablespace, "
          "0 relpages, NULL reltuples, 0 relallvisible, 0 reltoastrelid, 0 reltoastidxid, "
          "false relhasindex, false relisshared, 'p' relpersistence, 'i' relkind, "
          "1 relnatts, 0 relchecks, false relhasoids, false relhaspkey, false relhasrules, "
          "false relhastriggers, false relhassubclass, false relrowsecurity, "
          "false relforcerowsecurity, true relispopulated, NULL relreplident, false relispartition, "
-         "0 relrewrite, 0 relfrozenxid, NULL relminmxid, NULL relacl, NULL reloptions, "
+         "0 relrewrite, 0 relfrozenxid, NULL relminmxid, NULL::VARCHAR[] relacl, NULL reloptions, "
          "NULL relpartbound, 'live' state, NULL location, NULL dataset_version, "
          "NULL fragments, registry_indexes.size_bytes disk_bytes, NULL purge_started_at, "
          "NULL fragments_json "
@@ -743,11 +745,7 @@ struct EmptyViewEntry {
   const char* select;
 };
 
-constexpr std::array<EmptyViewEntry, 24> kEmptyViews = {{
-    {"pg_auth_members",
-     "SELECT NULL::BIGINT AS roleid, NULL::BIGINT AS member, NULL::BIGINT AS grantor, "
-     "false AS admin_option, false AS inherit_option, false AS set_option WHERE false"},
-
+constexpr std::array<EmptyViewEntry, 23> kEmptyViews = {{
     {"pg_policy",
      "SELECT NULL::BIGINT AS oid, NULL::VARCHAR AS polname, NULL::BIGINT AS polrelid, "
      "NULL::VARCHAR AS polcmd, NULL::BOOLEAN AS polpermissive, NULL::BIGINT[] AS polroles, "
@@ -904,10 +902,6 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
 
         const std::string owner = user.empty() ? "hyleon" : std::string(user);
 
-        entry = "pg_get_userbyid";
-        CreatePgCatalogMacro(transaction, schema, "pg_get_userbyid",
-                             "(oid) AS " + duckdb::SQLString(owner));
-
         for (const auto& macro : kScalarMacros) {
           entry = macro.name;
           CreatePgCatalogMacro(transaction, schema, macro.name, macro.definition);
@@ -935,6 +929,12 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
         if (!InstallCatalogDisplay(connection, error)) {
           return false;
         }
+        entry = "pg_get_userbyid";
+        CreatePgCatalogMacro(transaction, schema, "pg_get_userbyid",
+                             "(role_oid) AS CASE WHEN role_oid = 0 THEN " +
+                                 duckdb::SQLString(owner) +
+                                 " ELSE (SELECT roles.name FROM pg_catalog.__hyleon_roles AS roles "
+                                 "WHERE roles.id = role_oid LIMIT 1) END");
         entry = "pg_class";
         CreateInternalView(transaction, schema, "pg_class", PgClassSelect());
         entry = "pg_attribute";
@@ -956,12 +956,33 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
 
         entry = "pg_roles";
         CreateInternalView(transaction, schema, "pg_roles",
-                           "SELECT 1::BIGINT AS oid, " + duckdb::SQLString(owner) +
-                               " AS rolname, false AS rolsuper, true AS rolinherit, "
-                               "false AS rolcreaterole, false AS rolcreatedb, true AS rolcanlogin, "
-                               "false AS rolreplication, -1 AS rolconnlimit, "
-                               "NULL::VARCHAR AS rolpassword, NULL::TIMESTAMP AS rolvaliduntil, "
-                               "false AS rolbypassrls, NULL::VARCHAR[] AS rolconfig");
+                           "SELECT r.id::BIGINT AS oid, r.name AS rolname, "
+                           "r.superuser AS rolsuper, true AS rolinherit, "
+                           "false AS rolcreaterole, false AS rolcreatedb, "
+                           "r.can_login AS rolcanlogin, false AS rolreplication, "
+                           "-1::INTEGER AS rolconnlimit, '********' AS rolpassword, "
+                           "NULL::TIMESTAMPTZ AS rolvaliduntil, false AS rolbypassrls, "
+                           "NULL::VARCHAR[] AS rolconfig FROM pg_catalog.__hyleon_roles AS r");
+        entry = "pg_user";
+        CreateInternalView(transaction, schema, "pg_user",
+                           "SELECT r.name AS usename, r.id::BIGINT AS usesysid, "
+                           "false AS usecreatedb, r.superuser AS usesuper, false AS userepl, "
+                           "false AS usebypassrls, '********' AS passwd, "
+                           "NULL::TIMESTAMPTZ AS valuntil, NULL::VARCHAR[] AS useconfig "
+                           "FROM pg_catalog.__hyleon_roles AS r WHERE r.can_login");
+        entry = "pg_group";
+        CreateInternalView(transaction, schema, "pg_group",
+                           "SELECT g.name AS groname, g.id::BIGINT AS grosysid, "
+                           "COALESCE((SELECT list_sort(list(m.member_id)) "
+                           "FROM pg_catalog.__hyleon_role_members AS m WHERE m.role_id = g.id), "
+                           "[]::BIGINT[]) AS grolist FROM pg_catalog.__hyleon_roles AS g "
+                           "WHERE NOT g.can_login");
+        entry = "pg_auth_members";
+        CreateInternalView(transaction, schema, "pg_auth_members",
+                           "SELECT m.id::BIGINT AS oid, m.role_id::BIGINT AS roleid, "
+                           "m.member_id::BIGINT AS member, m.grantor_id::BIGINT AS grantor, "
+                           "false AS admin_option, true AS inherit_option, false AS set_option "
+                           "FROM pg_catalog.__hyleon_role_members AS m");
         entry = "information_schema.columns";
         auto& information_schema =
             catalog.GetSchema(transaction, duckdb::Identifier("information_schema"));

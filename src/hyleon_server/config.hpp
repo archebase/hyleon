@@ -52,6 +52,10 @@ struct CatalogConfig {
 struct ServerConfig {
   pgwire::ServerConfig wire;
   metadata::MetadataConfig metadata;
+  std::string bootstrap_role;
+  std::string bootstrap_password_file;
+  std::string legacy_auth_user;
+  std::string legacy_auth_password;
   std::vector<CatalogConfig> catalogs;
   std::string default_catalog;
   std::string default_storage_location;
@@ -85,9 +89,12 @@ constexpr std::array<std::string_view, 10> kServerKeys = {
      kServerDefaultCatalog, kServerDefaultStorageLocation}};
 
 inline constexpr std::string_view kAuthMethod = "method";
+inline constexpr std::string_view kBootstrapRole = "bootstrap_role";
+inline constexpr std::string_view kBootstrapPasswordFile = "bootstrap_password_file";
 inline constexpr std::string_view kAuthUser = "user";
 inline constexpr std::string_view kAuthPassword = "password";
-constexpr std::array<std::string_view, 3> kAuthKeys = {{kAuthMethod, kAuthUser, kAuthPassword}};
+constexpr std::array<std::string_view, 5> kAuthKeys = {
+    {kAuthMethod, kBootstrapRole, kBootstrapPasswordFile, kAuthUser, kAuthPassword}};
 
 inline constexpr std::string_view kCatalog = "catalog";
 inline constexpr std::string_view kCatalogName = "name";
@@ -145,8 +152,6 @@ constexpr std::array<std::string_view, 11> kEngineKeys = {
 
 namespace config_value {
 inline constexpr std::string_view kTrust = "trust";
-inline constexpr std::string_view kPassword = "password";
-inline constexpr std::string_view kMd5 = "md5";
 inline constexpr std::string_view kScramSha256 = "scram-sha-256";
 }
 

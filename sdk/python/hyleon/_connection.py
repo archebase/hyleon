@@ -86,6 +86,10 @@ class Connection:
         return self._config.profile
 
     @property
+    def role(self):
+        return self._config.role
+
+    @property
     def catalogs(self):
         return self._config.catalogs
 
@@ -207,6 +211,7 @@ class Connection:
         config = self._config
         for statement in _setup_statements(config):
             self._run_setup(statement)
+        self._authenticate()
         for catalog in config.catalogs:
             self._run_setup(_attach_statement(self._resolve_catalog(catalog)))
 
@@ -220,9 +225,9 @@ class Connection:
         """
         if self._config.metadata_backend != "postgres":
             return catalog
-        rows = self.sql(
-            "SELECT id, location FROM __hyleon_database_list() WHERE database_name = ?",
-            [catalog.name],
+        rows = self._setup_query(
+            "SELECT id, location FROM __hyleon_database_list() WHERE database_name = "
+            + _quote_literal(catalog.name)
         ).to_pylist()
         if rows:
             resolved = rows[0]
@@ -242,13 +247,25 @@ class Connection:
 
     def _run_setup(self, statement):
         try:
-            self._native.execute(statement)
+            self._native.execute_setup(statement)
         except _native._QueryFailed as failure:
             message = failure.message
             raise error_from_message(
                 f"configuration statement failed: {statement}\n{message}",
                 statement,
             )
+
+    def _authenticate(self):
+        try:
+            self._native.authenticate(self._config.role, self._config.password)
+        except _native._QueryFailed as failure:
+            raise error_from_message(failure.message, failure.sql) from None
+
+    def _setup_query(self, sql):
+        try:
+            return self._native.query_setup(sql)
+        except _native._QueryFailed as failure:
+            raise error_from_message(failure.message, failure.sql) from None
 
 
 def connect(
@@ -263,6 +280,8 @@ def connect(
     temp_directory=None,
     settings=None,
     s3=None,
+    role=None,
+    password=None,
     library_path=None,
     profiles_path=None,
 ):
@@ -281,8 +300,19 @@ def connect(
         temp_directory=temp_directory,
         settings=settings,
         s3=s3,
+        role=role,
+        password=password,
         profiles_path=profiles_path,
     )
+    if config.role is None or not str(config.role).strip():
+        raise ConfigurationError(
+            "role is required; pass role=..., set HYLEON_ROLE, or configure role in the profile"
+        )
+    if config.password is None or config.password == "":
+        raise ConfigurationError(
+            "password is required; pass password=... or set the variable named by the profile's "
+            "password_env"
+        )
     apply_s3_environment(config.s3)
     _ensure_directory(config.temp_directory)
     if config.metadata_path:

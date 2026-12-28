@@ -68,6 +68,8 @@ CREATE SEQUENCE IF NOT EXISTS hyleon_table_id_seq;
 CREATE SEQUENCE IF NOT EXISTS hyleon_index_id_seq;
 CREATE SEQUENCE IF NOT EXISTS hyleon_function_id_seq;
 CREATE SEQUENCE IF NOT EXISTS hyleon_transaction_gc_task_id_seq;
+CREATE SEQUENCE IF NOT EXISTS hyleon_role_id_seq;
+CREATE SEQUENCE IF NOT EXISTS hyleon_role_member_id_seq;
 )SQL";
   }
   ddl += R"SQL(CREATE TABLE IF NOT EXISTS hyleon_catalog (
@@ -82,7 +84,8 @@ CREATE SEQUENCE IF NOT EXISTS hyleon_transaction_gc_task_id_seq;
   deleted BOOLEAN NOT NULL DEFAULT FALSE,
   purge_started_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  owner_id BIGINT NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS hyleon_schema (
   id )SQL";
@@ -95,6 +98,7 @@ CREATE TABLE IF NOT EXISTS hyleon_schema (
   purge_started_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  owner_id BIGINT NOT NULL DEFAULT 0,
   UNIQUE (catalog_id, name)
 );
 CREATE TABLE IF NOT EXISTS hyleon_table (
@@ -115,6 +119,7 @@ CREATE TABLE IF NOT EXISTS hyleon_table (
   fragments_json TEXT NOT NULL DEFAULT '',
   catalog_fragments_json TEXT NOT NULL DEFAULT '',
   fragments_version BIGINT NOT NULL DEFAULT 0,
+  owner_id BIGINT NOT NULL DEFAULT 0,
   UNIQUE (schema_id, name)
 );
 )SQL";
@@ -206,6 +211,34 @@ CREATE TABLE IF NOT EXISTS hyleon_transaction_gc_task (
   claim_expires_at_unix_seconds BIGINT NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hyleon_role (
+  id )SQL";
+  ddl += IdColumn(duckdb_backend, "hyleon_role_id_seq");
+  ddl += R"SQL(,
+  name TEXT NOT NULL UNIQUE,
+  superuser BOOLEAN NOT NULL DEFAULT FALSE,
+  can_login BOOLEAN NOT NULL DEFAULT FALSE,
+  password_verifier TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hyleon_role_member (
+  id )SQL";
+  ddl += IdColumn(duckdb_backend, "hyleon_role_member_id_seq");
+  ddl += R"SQL(,
+  role_id BIGINT NOT NULL,
+  member_id BIGINT NOT NULL,
+  grantor_id BIGINT NOT NULL,
+  UNIQUE (role_id, member_id)
+);
+CREATE TABLE IF NOT EXISTS hyleon_privilege (
+  object_type TEXT NOT NULL,
+  object_id BIGINT NOT NULL,
+  role_id BIGINT NOT NULL,
+  privilege TEXT NOT NULL,
+  grantor_id BIGINT NOT NULL,
+  PRIMARY KEY (object_type, object_id, role_id, privilege)
 );
 CREATE TABLE IF NOT EXISTS hyleon_metadata_version (
   id INTEGER PRIMARY KEY CHECK (id = 1),

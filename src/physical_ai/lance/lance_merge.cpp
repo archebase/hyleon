@@ -19,6 +19,7 @@
 
 #include "exception_runner.hpp"
 #include "lance_arrow_compat.hpp"
+#include "lance_authorization.hpp"
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
 #include "lance_expr_ir.hpp"
@@ -29,6 +30,7 @@
 #include "lance_session_state.hpp"
 #include "lance_table_entry.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <utility>
@@ -214,7 +216,14 @@ void ConvertArrowArrayToDuckDataChunk(ClientContext& context, ArrowArrayWrapper&
 
 class LanceMergeMemWalCompactionState {
 public:
-  explicit LanceMergeMemWalCompactionState(LanceTableEntry& table_p) : table(table_p) {}
+  LanceMergeMemWalCompactionState(LanceTableEntry& table_p, vector<string> required_privileges_p)
+      : table(table_p), required_privileges(std::move(required_privileges_p)) {}
+
+  void Authorize(ClientContext& context) const {
+    for (const auto& privilege : required_privileges) {
+      LanceAuthorizeTableWrite(context, table, privilege, privilege);
+    }
+  }
 
   void AddTargetScan(LanceScanBindData& bind) {
     target_scans.push_back(&bind);
@@ -273,8 +282,10 @@ private:
       bool cache_hit = false;
       auto entry = LanceGetOrOpenDatasetEntryForTable(context, table, scan_display_uri, &cache_hit);
       if (!entry) {
-        throw IOException("Failed to reopen Lance dataset after MERGE MemWAL compaction for '" +
-                          scan_display_uri + "'" + LanceFormatErrorSuffix());
+        throw IOException(
+            "Failed to reopen Lance dataset after MERGE MemWAL "
+            "compaction for '" +
+            scan_display_uri + "'" + LanceFormatErrorSuffix());
       }
       scan->dataset_entry = std::move(entry);
       scan->dataset = scan->dataset_entry->Handle();
@@ -286,6 +297,7 @@ private:
 
 private:
   LanceTableEntry& table;
+  vector<string> required_privileges;
   vector<LanceScanBindData*> target_scans;
   mutex lock;
   bool compacted = false;
@@ -305,6 +317,7 @@ public:
 
   unique_ptr<GlobalOperatorState> GetGlobalOperatorState(ClientContext& context) const override {
     if (compaction_state) {
+      compaction_state->Authorize(context);
       compaction_state->EnsureCompacted(context);
     }
     return PhysicalOperator::GetGlobalOperatorState(context);
@@ -356,7 +369,7 @@ PhysicalOperator& WrapTargetTableScans(
   return op;
 }
 
-}
+}  // namespace
 
 class PhysicalLanceMergeInto;
 
@@ -443,6 +456,7 @@ public:
                          LanceTableEntry& table_p, vector<string> table_column_names_p,
                          vector<LogicalType> table_column_types_p,
                          vector<unique_ptr<LanceMergeAction>> actions_p,
+                         vector<string> required_privileges_p,
                          vector<LanceMergeActionRange> action_ranges_p, idx_t row_id_index_p,
                          optional_idx source_marker_p, bool return_chunk_p,
                          idx_t estimated_cardinality,
@@ -453,6 +467,7 @@ public:
         table_column_names(std::move(table_column_names_p)),
         table_column_types(std::move(table_column_types_p)),
         actions(std::move(actions_p)),
+        required_privileges(std::move(required_privileges_p)),
         action_ranges(std::move(action_ranges_p)),
         row_id_index(row_id_index_p),
         source_marker(source_marker_p),
@@ -470,6 +485,9 @@ public:
   }
 
   unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext& context) const override {
+    for (const auto& privilege : required_privileges) {
+      LanceAuthorizeTableWrite(context, table, privilege, privilege);
+    }
     if (compaction_state) {
       compaction_state->EnsureCompacted(context);
     }
@@ -549,6 +567,7 @@ public:
   vector<string> table_column_names;
   vector<LogicalType> table_column_types;
   vector<unique_ptr<LanceMergeAction>> actions;
+  vector<string> required_privileges;
   vector<LanceMergeActionRange> action_ranges;
   idx_t row_id_index;
   optional_idx source_marker;
@@ -1131,15 +1150,39 @@ PhysicalOperator& PlanLanceMergeInto(ClientContext& context, PhysicalPlanGenerat
     table_column_types.push_back(col.Type());
   }
 
-  auto compaction_state = make_shared_ptr<LanceMergeMemWalCompactionState>(*lance_table);
+  vector<string> required_privileges;
+  for (const auto& action : flat_actions) {
+    string privilege;
+    switch (action->action_type) {
+      case MergeActionType::MERGE_INSERT:
+        privilege = "INSERT";
+        break;
+      case MergeActionType::MERGE_UPDATE:
+        privilege = "UPDATE";
+        break;
+      case MergeActionType::MERGE_DELETE:
+        privilege = "DELETE";
+        break;
+      default:
+        break;
+    }
+    if (!privilege.empty() && std::find(required_privileges.begin(), required_privileges.end(),
+                                        privilege) == required_privileges.end()) {
+      required_privileges.push_back(std::move(privilege));
+    }
+  }
+
+  auto compaction_state =
+      make_shared_ptr<LanceMergeMemWalCompactionState>(*lance_table, required_privileges);
   auto& wrapped_plan = WrapTargetTableScans(plan, planner, *lance_table, compaction_state);
   auto& merge = planner.Make<PhysicalLanceMergeInto>(
       op.types, *lance_table, std::move(table_column_names), std::move(table_column_types),
-      std::move(flat_actions), std::move(action_ranges), op.row_id_start, op.source_marker,
-      op.return_chunk, op.estimated_cardinality, std::move(compaction_state));
+      std::move(flat_actions), std::move(required_privileges), std::move(action_ranges),
+      op.row_id_start, op.source_marker, op.return_chunk, op.estimated_cardinality,
+      std::move(compaction_state));
   merge.children.push_back(wrapped_plan);
   (void)context;
   return merge;
 }
 
-}
+}  // namespace duckdb

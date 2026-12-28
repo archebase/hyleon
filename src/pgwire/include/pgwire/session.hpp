@@ -32,6 +32,8 @@ struct SessionOptions {
   std::string catalog = "hyleon";
   std::string requested_catalog;
   std::string user = "hyleon";
+  int64_t role_id = 0;
+  bool superuser = false;
   std::string server_version = "16.0";
   std::string timezone = "UTC";
   std::vector<std::string> grammar_extensions;

@@ -49,27 +49,16 @@ pgwire::AuthMethod ParseAuthMethod(std::string_view value, const std::string& pa
   if (value == config_value::kTrust) {
     return pgwire::AuthMethod::Trust;
   }
-  if (value == config_value::kPassword) {
-    return pgwire::AuthMethod::Password;
-  }
-  if (value == config_value::kMd5) {
-    return pgwire::AuthMethod::MD5;
-  }
   if (value == config_value::kScramSha256) {
     return pgwire::AuthMethod::SCRAM;
   }
   throw std::runtime_error(duckdb::StringUtil::Format(
-      "%s: %s must be one of %s, %s, %s, %s", path,
-      KeyLabel(config_key::kAuth, config_key::kAuthMethod), Name(config_value::kTrust),
-      Name(config_value::kPassword), Name(config_value::kMd5), Name(config_value::kScramSha256)));
+      "%s: %s must be one of %s, %s", path, KeyLabel(config_key::kAuth, config_key::kAuthMethod),
+      Name(config_value::kTrust), Name(config_value::kScramSha256)));
 }
 
 const char* AuthMethodName(pgwire::AuthMethod method) {
   switch (method) {
-    case pgwire::AuthMethod::Password:
-      return config_value::kPassword.data();
-    case pgwire::AuthMethod::MD5:
-      return config_value::kMd5.data();
     case pgwire::AuthMethod::SCRAM:
       return config_value::kScramSha256.data();
     case pgwire::AuthMethod::Trust:
@@ -267,8 +256,11 @@ void ReadAuth(const toml::table& root, ServerConfig& config, const std::string& 
     return;
   }
   RejectUnknownKeys(*table, config_key::kAuth, config_key::kAuthKeys, path);
-  Assign(*table, config_key::kAuth, config_key::kAuthUser, config.wire.user, path);
-  Assign(*table, config_key::kAuth, config_key::kAuthPassword, config.wire.password, path);
+  Assign(*table, config_key::kAuth, config_key::kBootstrapRole, config.bootstrap_role, path);
+  Assign(*table, config_key::kAuth, config_key::kBootstrapPasswordFile,
+         config.bootstrap_password_file, path);
+  Assign(*table, config_key::kAuth, config_key::kAuthUser, config.legacy_auth_user, path);
+  Assign(*table, config_key::kAuth, config_key::kAuthPassword, config.legacy_auth_password, path);
   std::string method = std::string(config_value::kTrust);
   Assign(*table, config_key::kAuth, config_key::kAuthMethod, method, path);
   config.wire.auth = ParseAuthMethod(method, path);
@@ -472,12 +464,49 @@ void RejectDuplicateLocations(const ServerConfig& config, const std::string& pat
   }
 }
 
+bool IsLoopbackIpv4(std::string_view host) {
+  if (!host.starts_with("127.")) {
+    return false;
+  }
+  size_t position = 0;
+  int octets = 0;
+  while (position <= host.size()) {
+    const size_t dot = host.find('.', position);
+    const std::string_view part = host.substr(
+        position, dot == std::string_view::npos ? std::string_view::npos : dot - position);
+    if (part.empty() || part.size() > 3) {
+      return false;
+    }
+    int value = 0;
+    for (const char character : part) {
+      if (character < '0' || character > '9') {
+        return false;
+      }
+      value = value * 10 + (character - '0');
+    }
+    if (value > 255) {
+      return false;
+    }
+    octets++;
+    if (dot == std::string_view::npos) {
+      break;
+    }
+    position = dot + 1;
+  }
+  return octets == 4;
+}
+
+bool IsLoopbackHost(std::string_view host) {
+  return host == "localhost" || host == "::1" || host == "[::1]" || IsLoopbackIpv4(host);
+}
+
 void Validate(const ServerConfig& config, const std::string& path) {
-  if (config.wire.auth != pgwire::AuthMethod::Trust && config.wire.password.empty()) {
+  if (config.wire.auth == pgwire::AuthMethod::Trust && !IsLoopbackHost(config.wire.host)) {
     throw std::runtime_error(duckdb::StringUtil::Format(
-        "%s: %s is required when %s is not %s", path,
-        KeyLabel(config_key::kAuth, config_key::kAuthPassword),
-        KeyLabel(config_key::kAuth, config_key::kAuthMethod), std::string(config_value::kTrust)));
+        "%s: %s = \"%s\" is only allowed with a loopback %s; use %s for a shared deployment", path,
+        KeyLabel(config_key::kAuth, config_key::kAuthMethod), std::string(config_value::kTrust),
+        KeyLabel(config_key::kServer, config_key::kServerHost),
+        std::string(config_value::kScramSha256)));
   }
   if (config.metadata.backend == metadata::MetadataBackend::Postgres &&
       config.metadata.dsn.empty()) {
@@ -586,9 +615,8 @@ toml::table RenderDocument(const ServerConfig& config) {
       std::string(config_key::kAuth),
       toml::table{
           {std::string(config_key::kAuthMethod), std::string(AuthMethodName(config.wire.auth))},
-          {std::string(config_key::kAuthUser), config.wire.user},
-          {std::string(config_key::kAuthPassword),
-           config.wire.password.empty() ? std::string() : std::string("***")}});
+          {std::string(config_key::kBootstrapRole), config.bootstrap_role},
+          {std::string(config_key::kBootstrapPasswordFile), config.bootstrap_password_file}});
   document.insert_or_assign(
       std::string(config_key::kMetadata),
       toml::table{{std::string(config_key::kMetadataBackend),

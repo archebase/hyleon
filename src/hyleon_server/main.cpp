@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -232,7 +233,8 @@ bool EnsureTempDirectory(const std::string& directory) {
   return true;
 }
 
-int ConfigureConnection(duckdb::Connection& bootstrap, const hyleon::ServerConfig& config) {
+int ConfigureConnection(duckdb::Connection& bootstrap, const hyleon::ServerConfig& config,
+                        std::string_view owner) {
   std::string error;
   if (!RunStatements(bootstrap, BuildEngineSetupSql(config), error)) {
     hyleon::pgwire::LogServerDiagnostic("could not configure the query engine: ", error);
@@ -252,7 +254,7 @@ int ConfigureConnection(duckdb::Connection& bootstrap, const hyleon::ServerConfi
     hyleon::pgwire::LogServerDiagnostic("could not configure the metadata store: ", error);
     return 1;
   }
-  if (!hyleon::pgwire::InstallCatalogCompatibility(bootstrap, config.wire.user, error)) {
+  if (!hyleon::pgwire::InstallCatalogCompatibility(bootstrap, owner, error)) {
     hyleon::pgwire::LogServerDiagnostic(
         "could not install the PostgreSQL catalog compatibility entries: ", error);
     return 1;
@@ -404,11 +406,12 @@ int RunServer(hyleon::ServerConfig& config) {
   }
   duckdb::Connection bootstrap(*database);
 
-  std::unique_ptr<hyleon::metadata::MetadataStore> store;
+  std::shared_ptr<hyleon::metadata::MetadataStore> store;
   std::vector<hyleon::metadata::CatalogInfo> catalogs;
   std::vector<std::string> unserved;
   try {
-    store = hyleon::metadata::CreateMetadataStore(config.metadata);
+    store = std::shared_ptr<hyleon::metadata::MetadataStore>(
+        hyleon::metadata::CreateMetadataStore(config.metadata));
     store->Initialize();
     catalogs = store->ListCatalogs();
   } catch (...) {
@@ -416,15 +419,46 @@ int RunServer(hyleon::ServerConfig& config) {
     return 1;
   }
 
+  hyleon::server::BootstrapInput bootstrap_input;
+  bootstrap_input.role = config.bootstrap_role;
+  bootstrap_input.password_file = config.bootstrap_password_file;
+  bootstrap_input.legacy_user = config.legacy_auth_user;
+  bootstrap_input.legacy_password = config.legacy_auth_password;
+  bootstrap_input.require_password = config.wire.auth == hyleon::pgwire::AuthMethod::SCRAM;
+  const hyleon::server::BootstrapOutcome bootstrap_outcome =
+      hyleon::server::BootstrapSuperuser(*store, bootstrap_input);
+  if (!bootstrap_outcome.ok) {
+    hyleon::pgwire::LogServerDiagnostic("could not prepare the bootstrap role: ",
+                                        bootstrap_outcome.error);
+    return 1;
+  }
+  config.wire.role_lookup =
+      [store](std::string_view name) -> std::optional<hyleon::pgwire::LoginRole> {
+    hyleon::metadata::RoleInfo role;
+    if (!store->GetRole(std::string(name), role) || !role.can_login) {
+      return std::nullopt;
+    }
+    return hyleon::pgwire::LoginRole{role.id, role.name, role.superuser, role.password_verifier};
+  };
+
   if (!EnsureTempDirectory(config.engine.temp_directory)) {
     return 1;
   }
   hyleon::pgwire::SetCatalogDisplaySource(hyleon::pgwire::CreateMetadataCatalogDisplaySource());
-  if (ConfigureConnection(bootstrap, config) != 0) {
+  if (ConfigureConnection(bootstrap, config, bootstrap_outcome.role_name) != 0) {
     return 1;
   }
   if (AdoptConfiguredCatalogs(bootstrap, config, *store, catalogs, unserved) != 0) {
     return 1;
+  }
+  if (bootstrap_outcome.role_id > 0) {
+    try {
+      (void)store->ClaimUnownedObjects(bootstrap_outcome.role_id);
+    } catch (const std::exception& error) {
+      hyleon::pgwire::LogServerDiagnostic("could not claim unowned catalog objects: ",
+                                          error.what());
+      return 1;
+    }
   }
 
   if (config.default_catalog.empty() && catalogs.size() == 1) {

@@ -28,11 +28,11 @@ def _registry_connection(rows):
     table = SimpleNamespace(to_pylist=lambda: rows)
     connection.queries = []
 
-    def record(sql, params=None):
-        connection.queries.append((sql, params))
+    def record(sql):
+        connection.queries.append(sql)
         return table
 
-    connection.sql = record
+    connection._setup_query = record
     return connection
 
 
@@ -41,9 +41,9 @@ def test_resolve_catalog_uses_the_registry_row():
     resolved = Connection._resolve_catalog(connection, Catalog(name="ego"))
     assert resolved.catalog_id == 21
     assert resolved.location == "s3://bucket/ego"
-    sql, params = connection.queries[0]
+    sql = connection.queries[0]
     assert "__hyleon_database_list()" in sql
-    assert params == ["ego"]
+    assert "'ego'" in sql
 
 
 def test_resolve_catalog_falls_back_to_the_given_location():

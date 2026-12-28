@@ -44,9 +44,11 @@ bool Refused(const std::string& text, std::string& message) {
 }
 
 void RequireEveryKeyAuth(const hyleon::ServerConfig& config) {
-  REQUIRE((config.wire.auth == hyleon::pgwire::AuthMethod::MD5));
-  REQUIRE((config.wire.user == "reader"));
-  REQUIRE((config.wire.password == "secret"));
+  REQUIRE((config.wire.auth == hyleon::pgwire::AuthMethod::SCRAM));
+  REQUIRE((config.bootstrap_role == "reader"));
+  REQUIRE((config.bootstrap_password_file == "/srv/hyleon-password"));
+  REQUIRE((config.legacy_auth_user == "oldreader"));
+  REQUIRE((config.legacy_auth_password == "oldsecret"));
   REQUIRE((config.wire.server_version == "15.3"));
   REQUIRE((config.wire.timezone == "Asia/Shanghai"));
 }
@@ -96,10 +98,13 @@ void RequireDefaultWireEndpoints(const hyleon::ServerConfig& config) {
 
 void RequireDefaultWireAuth(const hyleon::ServerConfig& config) {
   REQUIRE((config.wire.auth == hyleon::pgwire::AuthMethod::Trust));
-  REQUIRE((config.wire.user == "hyleon"));
+  REQUIRE_FALSE(static_cast<bool>(config.wire.role_lookup));
+  REQUIRE(config.bootstrap_role.empty());
+  REQUIRE(config.bootstrap_password_file.empty());
+  REQUIRE(config.legacy_auth_user.empty());
+  REQUIRE(config.legacy_auth_password.empty());
   REQUIRE((config.wire.server_version == "16.0"));
   REQUIRE((config.wire.timezone == "UTC"));
-  REQUIRE(config.wire.password.empty());
 }
 
 void RequireDefaultWire(const hyleon::ServerConfig& config) {
@@ -179,7 +184,10 @@ std::vector<RefusalCase> EngineRefusalCases(const std::string& metadata, const s
 
 std::vector<RefusalCase> ServerRefusalCases(const std::string& metadata) {
   return {
-      {"[auth]\nmethod = \"md5\"\n", {"password"}},
+      {"[auth]\nmethod = \"md5\"\n", {"auth.method", "scram-sha-256"}},
+      {"[auth]\nmethod = \"password\"\n", {"auth.method", "scram-sha-256"}},
+      {metadata + "[server]\nhost = \"0.0.0.0\"\n[auth]\nmethod = \"trust\"\n",
+       {"trust", "loopback"}},
       {"[metadata]\nbackend = \"postgres\"\n", {"dsn"}},
       {"[metadata]\nbackend = \"sqlite\"\n", {"sqlite"}},
       {"[metadata]\nbackend = \"duckdb\"\n", {"metadata.path", "absolute"}},
@@ -230,7 +238,9 @@ TEST_CASE("every key a deployment can set", "[server_config]") {
       "shutdown_timeout_ms = 700\n"
       "default_catalog = \"lake\"\n"
       "default_storage_location = \"/srv/storage\"\n"
-      "[auth]\nmethod = \"md5\"\nuser = \"reader\"\npassword = \"secret\"\n"
+      "[auth]\nmethod = \"scram-sha-256\"\nbootstrap_role = \"reader\"\n"
+      "bootstrap_password_file = \"/srv/hyleon-password\"\n"
+      "user = \"oldreader\"\npassword = \"oldsecret\"\n"
       "[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\npool_size = 12\n"
       "[session]\nserver_version = \"15.3\"\ntimezone = \"Asia/Shanghai\"\n"
       "[engine]\nmemory_limit = \"2GB\"\nthreads = \"4\"\nasync_threads = \"2\"\n"
@@ -371,7 +381,8 @@ TEST_CASE("the catalogs a deployment declares", "[server_config]") {
 
 TEST_CASE("rendering a configuration round trips", "[server_config]") {
   const std::string text =
-      "[server]\nport = 6543\n[auth]\nmethod = \"password\"\n"
+      "[server]\nport = 6543\n[auth]\nmethod = \"scram-sha-256\"\n"
+      "bootstrap_role = \"reader\"\nbootstrap_password_file = \"/srv/password\"\n"
       "password = \"secret\"\n[metadata]\npath = \"" +
       (ScratchDirectory() / "roundtrip.duckdb").string() + "\"\n[engine]\nthreads = \"8\"\n";
   const hyleon::ServerConfig config = hyleon::LoadConfigFile(Write("roundtrip.toml", text));
@@ -380,12 +391,14 @@ TEST_CASE("rendering a configuration round trips", "[server_config]") {
   const std::string again =
       hyleon::RenderConfig(hyleon::LoadConfigFile(Write("again.toml", rendered)));
   REQUIRE((rendered == again));
-  REQUIRE((rendered.find("password = \"secret\"") == std::string::npos));
+  REQUIRE((rendered.find("\"secret\"") == std::string::npos));
 
   const auto document = toml::parse_file(Write("parsed.toml", rendered));
   REQUIRE((document[key::kServer][key::kServerPort].value<int64_t>() == 6543));
-  REQUIRE((document[key::kAuth][key::kAuthMethod].value<std::string>() == "password"));
-  REQUIRE((document[key::kAuth][key::kAuthPassword].value<std::string>() == "***"));
+  REQUIRE((document[key::kAuth][key::kAuthMethod].value<std::string>() == "scram-sha-256"));
+  REQUIRE((document[key::kAuth][key::kBootstrapRole].value<std::string>() == "reader"));
+  REQUIRE(
+      (document[key::kAuth][key::kBootstrapPasswordFile].value<std::string>() == "/srv/password"));
   REQUIRE((document[key::kEngine][key::kEngineThreads].value<std::string>() == "8"));
   REQUIRE((document[key::kEngine][key::kEngineTempDirectory].value<std::string>() ==
            config.engine.temp_directory));

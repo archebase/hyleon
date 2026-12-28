@@ -36,7 +36,7 @@ hyleon::metadata::MetadataStore& RegistryStore(const LanceRegistryCatalog& catal
   return *catalog.store;
 }
 
-}
+}  // namespace
 
 LanceCatalogCapabilities LanceCapabilitiesOf(const LanceRegistryCatalog& catalog) {
   LanceCatalogCapabilities capabilities;
@@ -195,8 +195,9 @@ bool LanceRegistryFindSchema(const LanceRegistryCatalog& catalog, const string& 
 
 hyleon::metadata::WriteResult LanceRegistryCreateSchema(const LanceRegistryCatalog& catalog,
                                                         const string& name, const string& location,
-                                                        hyleon::metadata::SchemaInfo& result) {
-  return RegistryStore(catalog).CreateSchema(catalog.catalog_id, name, location, result);
+                                                        hyleon::metadata::SchemaInfo& result,
+                                                        int64_t owner_id) {
+  return RegistryStore(catalog).CreateSchema(catalog.catalog_id, name, location, result, owner_id);
 }
 
 hyleon::metadata::WriteResult LanceRegistryRestoreCatalog(const LanceRegistryCatalog& catalog,
@@ -262,8 +263,9 @@ std::vector<hyleon::metadata::TableInfo> LanceRegistryListDroppedTables(
 hyleon::metadata::WriteResult LanceRegistryCreateTable(const LanceRegistryCatalog& catalog,
                                                        int64_t schema_id, const string& name,
                                                        const string& location,
-                                                       hyleon::metadata::TableInfo& result) {
-  return RegistryStore(catalog).CreateTable(schema_id, name, location, string(), result);
+                                                       hyleon::metadata::TableInfo& result,
+                                                       int64_t owner_id) {
+  return RegistryStore(catalog).CreateTable(schema_id, name, location, string(), result, owner_id);
 }
 
 hyleon::metadata::WriteResult LanceRegistryPurgeTable(const LanceRegistryCatalog& catalog,
@@ -280,8 +282,10 @@ hyleon::metadata::WriteResult LanceRegistryReplaceTable(const LanceRegistryCatal
                                                         int64_t schema_id, const string& name,
                                                         const string& location,
                                                         const string& snapshot_id,
-                                                        hyleon::metadata::TableInfo& result) {
-  return RegistryStore(catalog).ReplaceTable(schema_id, name, location, snapshot_id, result);
+                                                        hyleon::metadata::TableInfo& result,
+                                                        int64_t owner_id) {
+  return RegistryStore(catalog).ReplaceTable(schema_id, name, location, snapshot_id, result,
+                                             owner_id);
 }
 
 hyleon::metadata::TableUpdateResult LanceRegistryRestoreTable(const LanceRegistryCatalog& catalog,
@@ -317,7 +321,8 @@ hyleon::metadata::TableUpdateResult LanceRegistryUpdateOutcome(
     return result;
   }
   throw SerializationException(
-      "Table %s was changed concurrently: the version this statement read is not the one the "
+      "Table %s was changed concurrently: the version "
+      "this statement read is not the one the "
       "registry now holds; run %s again",
       table_name, retry);
 }
@@ -388,7 +393,7 @@ void AdoptLanceRegistryDataset(ClientContext& context, const LanceRegistryCatalo
   throw InternalException("Cannot adopt the dataset %s.%s: %s", schema.name, name, failure);
 }
 
-}
+}  // namespace
 
 void LanceRegistryRewriteCatalogOwner(ClientContext& context, const string& location,
                                       const string& owner) {
@@ -434,4 +439,4 @@ void LanceRegistryAdoptExistingLayout(ClientContext& context, const LanceRegistr
   }
 }
 
-}
+}  // namespace duckdb

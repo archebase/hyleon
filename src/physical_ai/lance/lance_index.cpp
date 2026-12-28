@@ -317,6 +317,8 @@ unique_ptr<FunctionData> LanceDropIndexNamedBind(ClientContext& context,
       auto& lance_entry = ResolveIndexTableTarget(
           context, resolved.catalog.name, resolved.schema.name, resolved.table.name, "DROP INDEX");
       lance_entry.CheckCatalogWritable("DROP INDEX");
+      RequireLanceTableOwner(context, lance_entry.RegistryTableId(), resolved.catalog.name,
+                             resolved.schema.name, resolved.table.name, "DROP INDEX");
       catalog = resolved.catalog.name;
       schema = resolved.schema.name;
       table = resolved.table.name;
@@ -365,6 +367,9 @@ void LanceDropIndexFunc(ClientContext& context, TableFunctionInput& data, DataCh
   auto& store = GetMetadataStore(context);
   auto& lance_entry = ResolveIndexTableTargetForExecution(
       context, bind_data.catalog, bind_data.schema, bind_data.table, "__lance_drop_index_table");
+  lance_entry.CheckCatalogWritable("DROP INDEX");
+  RequireLanceTableOwner(context, lance_entry.RegistryTableId(), bind_data.catalog,
+                         bind_data.schema, bind_data.table, "DROP INDEX");
   const string dataset_path = lance_entry.DatasetUri();
   auto& table_catalog = lance_entry.catalog;
   auto alter = LanceBeginTrackedTableAlter(context, lance_entry);

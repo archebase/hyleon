@@ -31,6 +31,7 @@
 #include "duckdb.hpp"
 #include "little_endian.hpp"
 #include "pgwire/protocol.hpp"
+#include "pgwire/scram.hpp"
 #include "pgwire/server.hpp"
 #include "pgwire_server_test_support.hpp"
 
@@ -75,17 +76,31 @@ bool SendAll(int fd, const std::string& data) {
   return true;
 }
 
-std::string StartupOnly() {
+std::string StartupForUser(std::string_view user) {
   std::string payload;
   AppendInt32(payload, 3U << 16U);
   payload.append("user", 4);
   payload.push_back('\0');
-  payload.append("hyleon", 6);
+  payload.append(user);
   payload.push_back('\0');
   payload.push_back('\0');
   std::string packet;
   AppendInt32(packet, static_cast<int32_t>(payload.size() + 4));
   packet += payload;
+  return packet;
+}
+
+std::string StartupOnly() {
+  return StartupForUser("hyleon");
+}
+
+std::string QueryMessage(std::string_view sql) {
+  std::string packet;
+  packet.push_back('Q');
+  std::string query(sql);
+  query.push_back('\0');
+  AppendInt32(packet, static_cast<int32_t>(query.size() + 4));
+  packet += query;
   return packet;
 }
 
@@ -1179,8 +1194,13 @@ hyleon::pgwire::ServerConfig ConnectTimeoutConfig(hyleon::pgwire::AuthMethod aut
   config.host = "127.0.0.1";
   config.port = 0;
   config.auth = auth;
-  config.user = "hyleon";
-  config.password = "secret";
+  config.role_lookup = [](std::string_view user) -> std::optional<hyleon::pgwire::LoginRole> {
+    if (user != "hyleon") {
+      return std::nullopt;
+    }
+    return hyleon::pgwire::LoginRole{0, "hyleon", true,
+                                     hyleon::pgwire::GenerateScramVerifier("secret")};
+  };
   config.connect_timeout_ms = 200;
   config.shutdown_timeout_ms = 2000;
   return config;
@@ -1213,7 +1233,12 @@ void RunSlowPayloadIsDroppedByIdleTimeout() {
   config.host = "127.0.0.1";
   config.port = 0;
   config.auth = hyleon::pgwire::AuthMethod::Trust;
-  config.user = "hyleon";
+  config.role_lookup = [](std::string_view user) -> std::optional<hyleon::pgwire::LoginRole> {
+    if (user != "hyleon") {
+      return std::nullopt;
+    }
+    return hyleon::pgwire::LoginRole{0, "hyleon", true, {}};
+  };
   config.idle_timeout_ms = 200;
   config.shutdown_timeout_ms = 2000;
   hyleon::pgwire::Server server(database, config);
@@ -1260,16 +1285,20 @@ void RunSlowRefusedStartupIsDroppedByConnectTimeout() {
 
 void RunSlowAuthenticationIsDroppedByConnectTimeout() {
   duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
-  hyleon::pgwire::Server server(database,
-                                ConnectTimeoutConfig(hyleon::pgwire::AuthMethod::Password));
+  hyleon::pgwire::Server server(database, ConnectTimeoutConfig(hyleon::pgwire::AuthMethod::SCRAM));
   std::string error;
   REQUIRE(server.Start(error));
   std::thread serving([&server]() { server.Serve(); });
   const int client = ConnectWithTimeout(server.BoundPort());
   REQUIRE((client >= 0));
   REQUIRE(SendAll(client, StartupOnly()));
-  std::array<char, 9> request{};
-  REQUIRE(ReadExactly(client, request.data(), request.size()));
+  std::array<char, 5> header{};
+  REQUIRE(ReadExactly(client, header.data(), header.size()));
+  REQUIRE((header[0] == 'R'));
+  const int32_t length = hyleon::pgwire::testing::DecodeInt32(header.data() + 1);
+  REQUIRE((length >= 4));
+  std::string payload(static_cast<size_t>(length) - 4, '\0');
+  REQUIRE(ReadExactly(client, payload.data(), payload.size()));
   const auto begin = std::chrono::steady_clock::now();
   const bool dropped = WaitsClosedWithin(client, 1500);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1279,6 +1308,39 @@ void RunSlowAuthenticationIsDroppedByConnectTimeout() {
   serving.join();
   INFO("elapsed ms=" << elapsed.count());
   REQUIRE(dropped);
+}
+
+hyleon::pgwire::ServerConfig AuthConfig(hyleon::pgwire::AuthMethod auth,
+                                        hyleon::pgwire::RoleLookup lookup) {
+  hyleon::pgwire::ServerConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.auth = auth;
+  config.role_lookup = std::move(lookup);
+  config.shutdown_timeout_ms = 2000;
+  return config;
+}
+
+void RunStartupAuthRejection(hyleon::pgwire::ServerConfig config, std::string_view user,
+                             std::string_view expected_sqlstate) {
+  duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
+  hyleon::pgwire::Server server(database, std::move(config));
+  std::string error;
+  REQUIRE(server.Start(error));
+  std::thread serving([&server]() { server.Serve(); });
+  const int client = ConnectWithTimeout(server.BoundPort());
+  REQUIRE((client >= 0));
+  REQUIRE(SendAll(client, StartupForUser(user)));
+  REQUIRE((FrameReader(client).ErrorSqlState() == expected_sqlstate));
+  ::close(client);
+  REQUIRE(server.Stop());
+  serving.join();
+}
+
+std::string SessionValue(hyleon::pgwire::testing::FrameReader& reader, int client,
+                         std::string_view sql) {
+  REQUIRE(SendAll(client, QueryMessage(sql)));
+  return reader.FirstColumnText();
 }
 
 }
@@ -1301,4 +1363,63 @@ TEST_CASE("a client that stalls inside a message is dropped after idle_timeout_m
 TEST_CASE("a refused client that stalls the startup phase is dropped after connect_timeout_ms",
           "[pgwire_server]") {
   RunSlowRefusedStartupIsDroppedByConnectTimeout();
+}
+
+TEST_CASE("a trusted connection needs a role the lookup returns", "[pgwire_server]") {
+  RunStartupAuthRejection(
+      AuthConfig(hyleon::pgwire::AuthMethod::Trust,
+                 [](std::string_view) -> std::optional<hyleon::pgwire::LoginRole> {
+                   return std::nullopt;
+                 }),
+      "missing_role", "28000");
+}
+
+TEST_CASE("a SCRAM connection without a password verifier is refused", "[pgwire_server]") {
+  RunStartupAuthRejection(
+      AuthConfig(hyleon::pgwire::AuthMethod::SCRAM,
+                 [](std::string_view user) -> std::optional<hyleon::pgwire::LoginRole> {
+                   if (user != "nopass") {
+                     return std::nullopt;
+                   }
+                   return hyleon::pgwire::LoginRole{0, "nopass", false, {}};
+                 }),
+      "nopass", "28P01");
+}
+
+TEST_CASE("a trusted session reports its authenticated role and superuser flag",
+          "[pgwire_server]") {
+  duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
+  hyleon::pgwire::Server server(
+      database, AuthConfig(hyleon::pgwire::AuthMethod::Trust,
+                           [](std::string_view user) -> std::optional<hyleon::pgwire::LoginRole> {
+                             if (user == "reader") {
+                               return hyleon::pgwire::LoginRole{0, "reader", false, {}};
+                             }
+                             if (user == "admin") {
+                               return hyleon::pgwire::LoginRole{0, "admin", true, {}};
+                             }
+                             return std::nullopt;
+                           }));
+  std::string error;
+  REQUIRE(server.Start(error));
+  std::thread serving([&server]() { server.Serve(); });
+  const auto check = [&](std::string_view user, std::string_view superuser) {
+    const int client = ConnectWithTimeout(server.BoundPort());
+    REQUIRE((client >= 0));
+    REQUIRE(SendAll(client, StartupForUser(user)));
+    hyleon::pgwire::testing::FrameReader reader(client);
+    REQUIRE(reader.UntilReady());
+    const std::string identity_sql =
+        "SELECT current_user || '|' || current_role || '|' || session_user || '|' || "
+        "current_setting('is_superuser') || '|' || current_setting('session_authorization')";
+    const std::string expected = std::string(user) + "|" + std::string(user) + "|" +
+                                 std::string(user) + "|" + std::string(superuser) + "|" +
+                                 std::string(user);
+    REQUIRE((SessionValue(reader, client, identity_sql) == expected));
+    ::close(client);
+  };
+  check("reader", "off");
+  check("admin", "on");
+  REQUIRE(server.Stop());
+  serving.join();
 }

@@ -44,6 +44,12 @@ set(LANCE_SOURCES
 
 set(BLOB_SOURCES blob/blob_loader.cpp)
 
+set(AUTH_SOURCES
+    auth/access_control.cpp
+    auth/auth_functions.cpp
+    auth/role_grammar.cpp
+    auth/role_statements.cpp)
+
 set(FUNCTION_LIBRARY_SOURCES
     function_library/function_grammar.cpp
     function_library/function_statements.cpp
@@ -100,7 +106,7 @@ add_subdirectory(algorithm)
 
 build_static_extension(${EXTENSION_NAME} physical_ai_extension.cpp ${CACHE_SOURCES}
                        ${LANCE_SOURCES}
-                       ${BLOB_SOURCES} ${TYPES_SOURCES} ${IMAGE_SOURCES}
+                       ${BLOB_SOURCES} ${AUTH_SOURCES} ${TYPES_SOURCES} ${IMAGE_SOURCES}
                        ${PERCEPTION_SOURCES} ${MCAP_SOURCES}
                        ${FUNCTION_LIBRARY_SOURCES}
                        ${AI_SOURCES}
@@ -111,6 +117,7 @@ build_static_extension(${EXTENSION_NAME} physical_ai_extension.cpp ${CACHE_SOURC
 target_include_directories(
   ${EXTENSION_TARGET}
   PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include" "${CMAKE_CURRENT_LIST_DIR}/lance/include"
+          "${CMAKE_CURRENT_LIST_DIR}"
           "${CMAKE_CURRENT_LIST_DIR}/ai/include" "${CMAKE_CURRENT_LIST_DIR}/video/include"
           "${CMAKE_CURRENT_LIST_DIR}/explain/include" "${CMAKE_CURRENT_LIST_DIR}/depth/include"
           "${CMAKE_CURRENT_LIST_DIR}/blob/include"
@@ -171,4 +178,6 @@ hyleon_add_cxx_test_group(
     "${CMAKE_CURRENT_LIST_DIR}/algorithm/test" "${CMAKE_CURRENT_LIST_DIR}/explain/include"
     "${CMAKE_CURRENT_LIST_DIR}/lance/include" "${HYLEON_SOURCE_INCLUDE_DIR}/metadata/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../pgwire/include"
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${CMAKE_CURRENT_LIST_DIR}/auth"
     "${CMAKE_SOURCE_DIR}/vendor/duckdb/third_party/yyjson/include")

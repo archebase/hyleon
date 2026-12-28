@@ -81,6 +81,14 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
     FailExtended(copy_error.sqlstate, copy_error.message, sink);
     return;
   }
+  if (copy_syntax.accepted &&
+      (copy_syntax.statement.direction == CopyDirection::ToFile ||
+       copy_syntax.statement.direction == CopyDirection::FromFile) &&
+      !CopyFileAccessAllowed(*connection_.context)) {
+    FailExtended(sqlstate::INSUFFICIENT_PRIVILEGE,
+                 "permission denied: COPY to or from a server file requires a superuser", sink);
+    return;
+  }
   Statement statement;
   if (copy_outcome == CopyParseOutcome::Accepted) {
     statement.sql = message.sql;

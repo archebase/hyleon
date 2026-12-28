@@ -220,6 +220,10 @@ void AnalyzeTableExecute(ClientContext& context, TableFunctionInput& data, DataC
   const auto& bind_data = data.bind_data->Cast<AnalyzeTableBindData>();
   auto& lance_table = RequireLanceTable(context, bind_data.target, "ANALYZE TABLE");
   const auto name = NameOfEntry(lance_table);
+  lance_table.CheckCatalogWritable("ANALYZE TABLE");
+  RequireLanceTableOwner(context, lance_table.RegistryTableId(), name.catalog.GetIdentifierName(),
+                         name.schema.GetIdentifierName(), name.table.GetIdentifierName(),
+                         "ANALYZE TABLE");
 
   auto dataset = OpenDataset(context, lance_table);
   const auto summary = SummarizeDataset(context, dataset.Handle(), dataset.DisplayUri());

@@ -474,6 +474,7 @@ public:
         row.schema_name = schema.name;
         row.object_name = table.name;
         row.object_id = table.id;
+        row.owner_id = table.owner_id;
         row.deleted = table.deleted;
         row.location = duckdb::LanceResolveRegistryLocation(catalog.location, table.location);
         row.dataset_version = table.snapshot_id;
@@ -490,6 +491,7 @@ public:
         row.schema_name = schema.name;
         row.object_name = schema.name;
         row.object_id = schema.id;
+        row.owner_id = schema.owner_id;
         row.deleted = schema.deleted;
         auto schema_location = schema.location;
         if (schema_location.empty()) {
@@ -508,6 +510,7 @@ public:
       row.catalog_name = catalog.name;
       row.object_name = catalog.name;
       row.object_id = catalog.id;
+      row.owner_id = catalog.owner_id;
       row.deleted = catalog.deleted;
       row.location = catalog.location;
       row.purge_started_at = catalog.purge_started_at;
@@ -575,6 +578,64 @@ public:
         append_tables(catalog, schema, store.ListDroppedTables(schema.id));
       }
     }
+    return rows;
+  }
+
+  std::vector<RoleDisplay> ListRoles(duckdb::ClientContext& context) override {
+    std::vector<RoleDisplay> rows;
+    for (const auto& role : Store(context).ListRoles()) {
+      RoleDisplay row;
+      row.id = role.id;
+      row.name = role.name;
+      row.superuser = role.superuser;
+      row.can_login = role.can_login;
+      rows.push_back(std::move(row));
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const RoleDisplay& left, const RoleDisplay& right) { return left.id < right.id; });
+    return rows;
+  }
+
+  std::vector<RoleMemberDisplay> ListRoleMembers(duckdb::ClientContext& context) override {
+    std::vector<RoleMemberDisplay> rows;
+    for (const auto& member : Store(context).ListRoleMembers()) {
+      RoleMemberDisplay row;
+      row.id = member.id;
+      row.role_id = member.role_id;
+      row.member_id = member.member_id;
+      row.grantor_id = member.grantor_id;
+      rows.push_back(row);
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const RoleMemberDisplay& left, const RoleMemberDisplay& right) {
+                return left.id < right.id;
+              });
+    return rows;
+  }
+
+  std::vector<PrivilegeDisplay> ListObjectPrivileges(duckdb::ClientContext& context,
+                                                     const std::string& object_type,
+                                                     int64_t object_id) override {
+    std::vector<PrivilegeDisplay> rows;
+    for (const auto& privilege : Store(context).ListPrivileges(object_type, object_id)) {
+      PrivilegeDisplay row;
+      row.object_type = privilege.object_type;
+      row.object_id = privilege.object_id;
+      row.role_id = privilege.role_id;
+      row.privilege = privilege.privilege;
+      row.grantor_id = privilege.grantor_id;
+      rows.push_back(std::move(row));
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const PrivilegeDisplay& left, const PrivilegeDisplay& right) {
+                if (left.role_id != right.role_id) {
+                  return left.role_id < right.role_id;
+                }
+                if (left.grantor_id != right.grantor_id) {
+                  return left.grantor_id < right.grantor_id;
+                }
+                return left.privilege < right.privilege;
+              });
     return rows;
   }
 

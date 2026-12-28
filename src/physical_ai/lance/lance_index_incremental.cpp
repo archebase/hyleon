@@ -603,6 +603,7 @@ unique_ptr<FunctionData> LanceIndexApplyBind(ClientContext& context, TableFuncti
   const CatalogInfo catalog_row = resolved.catalog;
   const SchemaInfo schema_row = resolved.schema;
   const TableInfo table_row = resolved.table;
+  RequireLanceTableOwner(context, table_row.id, catalog, schema, table, "CREATE INDEX");
   if (has_existing && existing.table_id != table_row.id) {
     ThrowLanceIndexExists(index_name);
   }
@@ -784,6 +785,8 @@ void ExecuteIndexApply(ClientContext& context, const LanceIndexApplyBindData& bi
   LanceTableEntry* table = nullptr;
   ResolveTargetTable(context, bind_data.catalog, bind_data.schema, bind_data.table, table);
   table->CheckCatalogWritable("CREATE INDEX");
+  RequireLanceTableOwner(context, table_row.id, bind_data.catalog, bind_data.schema,
+                         bind_data.table, "CREATE INDEX");
 
   const auto snapshot_tsn = LanceEnsureTransactionSnapshot(context, table->catalog, store);
   const string dataset_path = table->DatasetUri();

@@ -329,3 +329,30 @@ TEST_CASE("a binary COPY to a file refuses a staging file another writer left in
   REQUIRE_FALSE(std::filesystem::exists(staged));
   std::filesystem::remove(path);
 }
+
+TEST_CASE("a non-superuser cannot copy to or from a server file", "[pgwire_copy_out]") {
+  const hyleon::pgwire::testing::CatalogDeployment deployment;
+  hyleon::pgwire::SessionOptions options = hyleon::pgwire::testing::SessionOptionsFor(
+      deployment.default_catalog, deployment.default_catalog);
+  options.role_id = 1;
+  options.superuser = false;
+  RecordingSink started;
+  auto session = hyleon::pgwire::testing::StartSession(deployment.database, options,
+                                                       "hyleon_copy_file_denied", started);
+  REQUIRE((session != nullptr));
+  const std::string path =
+      (std::filesystem::temp_directory_path() / "hyleon_copy_file_denied.txt").string();
+  std::error_code ignored;
+  std::filesystem::remove(path, ignored);
+
+  RecordingSink out_sink;
+  session->SimpleQuery("COPY (SELECT 1 AS only_value) TO '" + path + "' (FORMAT csv)", out_sink);
+  INFO("out sqlstate=" << out_sink.ErrorSqlState() << " message=" << out_sink.ErrorMessage());
+  REQUIRE((out_sink.ErrorSqlState() == "42501"));
+  REQUIRE_FALSE(std::filesystem::exists(path));
+
+  RecordingSink in_sink;
+  session->SimpleQuery("COPY hyleon.main.copy_denied FROM '" + path + "' (FORMAT csv)", in_sink);
+  INFO("in sqlstate=" << in_sink.ErrorSqlState() << " message=" << in_sink.ErrorMessage());
+  REQUIRE((in_sink.ErrorSqlState() == "42501"));
+}

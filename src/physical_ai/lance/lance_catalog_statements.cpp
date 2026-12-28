@@ -29,13 +29,17 @@
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/storage/storage_extension.hpp"
+
+#include "../auth/access_control.hpp"
 
 #include "metadata/metadata_store.hpp"
 #include "metadata/metadata_write_policy.hpp"
 #include "parser_extension_plan.hpp"
 #include "pgwire/ascii_case.hpp"
 #include "pgwire/bool_text.hpp"
+#include "pgwire/sql_quote.hpp"
 #include "pgwire/uri.hpp"
 #include "string_util.hpp"
 
@@ -526,6 +530,7 @@ void CreateAndAttachDatabase(ClientContext& context, const HyleonCreateDatabaseB
                              const string& uri, bool remote, bool created_location,
                              hyleon::metadata::CatalogInfo& catalog) {
   auto& store = GetMetadataStore(context);
+  const int64_t owner_id = hyleon::auth::CurrentRoleId(context).value_or(0);
   bool claimed = false;
   bool registered_here = false;
   HyleonRunAndRethrowFatalAsFatal([&] {
@@ -535,7 +540,7 @@ void CreateAndAttachDatabase(ClientContext& context, const HyleonCreateDatabaseB
       }
       hyleon::metadata::RequireChanged(
           store.CreateCatalog(bind.name, uri, StorageOf(remote), OwnershipOf(bind, remote),
-                              bind.endpoint, catalog),
+                              bind.endpoint, catalog, owner_id),
           hyleon::metadata::WriteExpectation{hyleon::metadata::WriteOp::kCreate, "database",
                                              bind.name});
       registered_here = true;
@@ -566,6 +571,7 @@ void HyleonCreateDatabaseFunc(ClientContext& context, TableFunctionInput& data, 
   if (bind_data == nullptr) {
     return;
   }
+  hyleon::auth::RequireSuperuser(context, "CREATE DATABASE");
 
   string requested_location = bind_data->uri;
   if (requested_location.empty()) {
@@ -643,6 +649,7 @@ void HyleonDropDatabaseFunc(ClientContext& context, TableFunctionInput& data, Da
         "Database \"%s\" cannot be dropped in a read only session (detach it to stop using it)",
         bind_data->name);
   }
+  hyleon::auth::RequireSuperuser(context, "DROP DATABASE");
 
   DatabaseManager::Get(context).DetachDatabase(context, Identifier(bind_data->name),
                                                OnEntryNotFound::RETURN_NULL);
@@ -716,6 +723,8 @@ void HyleonAddPartitionFunc(ClientContext& context, TableFunctionInput& data, Da
   if (lance_table == nullptr) {
     throw CatalogException("logical table is not a Lance table");
   }
+  RequireLanceTableOwner(context, table.id, catalog.name, schema.name, bind_data->table,
+                         "ALTER TABLE ... ADD PARTITION");
   vector<string> names;
   vector<LogicalType> types;
   for (const auto& column : lance_table->GetColumns().Logical()) {
@@ -860,6 +869,9 @@ void HyleonRegisterTableFunc(ClientContext& context, TableFunctionInput& data, D
       ResolveStatementCatalog(context, bind_data->catalog, LanceCatalogCapability::Register);
 
   const auto schema = RequireRegistrySchema(catalog, bind_data->schema);
+  RequireLanceSchemaCreate(context, schema.id, catalog.name, schema.name,
+                           "CREATE TABLE ... LOCATION");
+  const int64_t owner_id = hyleon::auth::CurrentRoleId(context).value_or(0);
 
   const auto path = LanceResolveRegistryLocation(catalog.location, bind_data->location);
   const LanceDatasetHandle dataset = LanceOpenPathDataset(context, path);
@@ -885,7 +897,8 @@ void HyleonRegisterTableFunc(ClientContext& context, TableFunctionInput& data, D
   hyleon::metadata::TableInfo row;
   hyleon::metadata::RequireChanged(
       LanceRegistryCreateTable(catalog, schema.id, bind_data->table,
-                               LanceRelativizeRegistryLocation(catalog.location, path), row),
+                               LanceRelativizeRegistryLocation(catalog.location, path), row,
+                               owner_id),
       hyleon::metadata::WriteExpectation{hyleon::metadata::WriteOp::kCreate, "table",
                                          bind_data->table});
   const int64_t dataset_version = LanceDatasetLatestVersion(context, path);
@@ -940,6 +953,8 @@ void HyleonRestoreTableFunc(ClientContext& context, TableFunctionInput& data, Da
     throw CatalogException::MissingEntry(CatalogType::TABLE_ENTRY, Identifier(bind_data->table),
                                          string());
   }
+  RequireLanceTableOwner(context, dropped.id, catalog.name, schema.name, bind_data->table,
+                         "RESTORE TABLE");
   EnsureNotPartiallyPurged(dropped.purge_started_at, "table", bind_data->table,
                            "PURGE TABLE " + bind_data->table);
   if (!LanceRegistryDatasetReadable(
@@ -1002,6 +1017,19 @@ void HyleonSetTableLocationFunc(ClientContext& context, TableFunctionInput& data
   if (bind_data == nullptr) {
     return;
   }
+  const auto catalog_name =
+      bind_data->catalog.empty() ? LanceDefaultCatalogName(context) : bind_data->catalog;
+  const auto schema_name =
+      bind_data->schema.empty() ? LanceDefaultSchemaName(context, catalog_name) : bind_data->schema;
+  const auto qname_text = hyleon::pgwire::QuoteDoubleQuoted(catalog_name) + "." +
+                          hyleon::pgwire::QuoteDoubleQuoted(schema_name) + "." +
+                          hyleon::pgwire::QuoteDoubleQuoted(bind_data->table);
+  auto* lance_table = TryResolveLanceTableEntry(context, qname_text);
+  if (lance_table != nullptr) {
+    lance_table->CheckCatalogWritable("ALTER TABLE ... SET LOCATION");
+    RequireLanceTableOwner(context, lance_table->RegistryTableId(), catalog_name, schema_name,
+                           bind_data->table, "ALTER TABLE ... SET LOCATION");
+  }
   throw NotImplementedException(
       "Cannot move table \"%s\" to '%s': a table's location is where its dataset was created, and "
       "moving the dataset is a copy followed by a switch of the row, which this build does not do "
@@ -1060,6 +1088,10 @@ void HyleonSwapTablesFunc(ClientContext& context, TableFunctionInput& data, Data
         R"(Cannot swap "%s" with "%s": both tables have to be registered in catalog "%s")",
         bind_data->table, bind_data->target_table, catalog.name);
   }
+  RequireLanceTableOwner(context, first.id, catalog.name, first_schema.name, first.name,
+                         "ALTER TABLE ... SWAP WITH");
+  RequireLanceTableOwner(context, second.id, catalog.name, second_schema.name, second.name,
+                         "ALTER TABLE ... SWAP WITH");
   switch (LanceRegistryUpdateOutcome(
       LanceRegistrySwapTables(catalog, first.id, second.id, first.version, second.version),
       bind_data->table, "ALTER TABLE ... SWAP WITH")) {
@@ -1146,6 +1178,8 @@ void HyleonSetTableSchemaFunc(ClientContext& context, TableFunctionInput& data, 
     throw CatalogException(R"(Table "%s" is not registered in schema "%s")", bind_data->table,
                            source.name);
   }
+  RequireLanceTableOwner(context, row.id, catalog.name, source.name, bind_data->table,
+                         "ALTER TABLE ... SET SCHEMA");
   const auto new_location = catalog.catalog_id == target_catalog.catalog_id
                                 ? row.location
                                 : LanceResolveRegistryLocation(catalog.location, row.location);
@@ -1197,6 +1231,7 @@ void HyleonRestoreDatabaseFunc(ClientContext& context, TableFunctionInput& data,
     return;
   }
 
+  hyleon::auth::RequireSuperuser(context, "RESTORE DATABASE");
   auto& store = GetMetadataStore(context);
   hyleon::metadata::CatalogInfo dropped;
   if (!store.GetDeletedCatalog(bind_data->name, dropped)) {
@@ -1281,6 +1316,7 @@ void HyleonPurgeDatabaseFunc(ClientContext& context, TableFunctionInput& data, D
     return;
   }
 
+  hyleon::auth::RequireSuperuser(context, "PURGE DATABASE");
   auto& store = GetMetadataStore(context);
   hyleon::metadata::CatalogInfo dropped;
   if (!store.GetDeletedCatalog(bind_data->name, dropped)) {
@@ -1381,6 +1417,7 @@ void HyleonRestoreSchemaFunc(ClientContext& context, TableFunctionInput& data, D
 
   auto& store = GetMetadataStore(context);
   const auto registry = ResolveLifecycleCatalog(context, bind_data->catalog);
+  hyleon::auth::RequireSuperuser(context, "RESTORE SCHEMA");
   hyleon::metadata::SchemaInfo dropped;
   if (!LanceRegistryGetDeletedSchema(registry, registry.catalog_id, bind_data->schema, dropped)) {
     hyleon::metadata::SchemaInfo live;
@@ -1468,6 +1505,7 @@ void HyleonPurgeSchemaFunc(ClientContext& context, TableFunctionInput& data, Dat
 
   auto& store = GetMetadataStore(context);
   const auto registry = ResolveLifecycleCatalog(context, bind_data->catalog);
+  hyleon::auth::RequireSuperuser(context, "PURGE SCHEMA");
   hyleon::metadata::SchemaInfo dropped;
   if (!LanceRegistryGetDeletedSchema(registry, registry.catalog_id, bind_data->schema, dropped)) {
     hyleon::metadata::SchemaInfo live;
@@ -1588,6 +1626,8 @@ void HyleonPurgeTableFunc(ClientContext& context, TableFunctionInput& data, Data
     throw CatalogException::MissingEntry(CatalogType::TABLE_ENTRY, Identifier(bind_data->table),
                                          string());
   }
+  RequireLanceTableOwner(context, dropped.id, registry.name, schema.name, bind_data->table,
+                         "PURGE TABLE");
 
   const std::vector<SubtreeTableRow> rows{{dropped, schema.name, schema.location}};
   for (const auto& row : rows) {
@@ -1669,6 +1709,8 @@ void HyleonSetStatisticsRetentionFunc(ClientContext& context, TableFunctionInput
     throw CatalogException::MissingEntry(CatalogType::TABLE_ENTRY, Identifier(bind_data->table),
                                          string());
   }
+  RequireLanceTableOwner(context, table.id, catalog.name, schema.name, bind_data->table,
+                         "ALTER TABLE ... SET (statistics_retention)");
   switch (LanceRegistryUpdateOutcome(
       LanceRegistrySetStatisticsRetention(catalog, table.id, bind_data->retention, table.version),
       bind_data->table, "ALTER TABLE ... SET (statistics_retention = ...)")) {
@@ -1701,6 +1743,19 @@ void HyleonEnableMemWalFunc(ClientContext& context, TableFunctionInput& data, Da
   const auto* bind_data = BeginCatalogStatement<HyleonEnableMemWalBindData>(context, data, output);
   if (bind_data == nullptr) {
     return;
+  }
+  const auto catalog_name =
+      bind_data->catalog.empty() ? LanceDefaultCatalogName(context) : bind_data->catalog;
+  const auto schema_name =
+      bind_data->schema.empty() ? LanceDefaultSchemaName(context, catalog_name) : bind_data->schema;
+  const auto qname_text = hyleon::pgwire::QuoteDoubleQuoted(catalog_name) + "." +
+                          hyleon::pgwire::QuoteDoubleQuoted(schema_name) + "." +
+                          hyleon::pgwire::QuoteDoubleQuoted(bind_data->table);
+  auto* lance_table = TryResolveLanceTableEntry(context, qname_text);
+  if (lance_table != nullptr) {
+    lance_table->CheckCatalogWritable("ALTER TABLE ... ENABLE MEM_WAL");
+    RequireLanceTableOwner(context, lance_table->RegistryTableId(), catalog_name, schema_name,
+                           bind_data->table, "ALTER TABLE ... ENABLE MEM_WAL");
   }
   LanceEnableMemWalForTable(context, bind_data->catalog, bind_data->schema, bind_data->table);
 }

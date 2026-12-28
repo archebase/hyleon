@@ -59,6 +59,7 @@
 #include "exception_runner.hpp"
 #include "integer_value.hpp"
 #include "lance_arrow_compat.hpp"
+#include "lance_authorization.hpp"
 #include "lance_catalog_registry.hpp"
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
@@ -508,6 +509,7 @@ struct LanceExecBindData : public TableFunctionData {
   string exec_ir;
   string exec_ir_without_filter;
   bool filter_pushed_down = false;
+  int64_t authorization_table_id = 0;
 
   shared_ptr<LanceDatasetCacheEntry> dataset_entry;
   void* dataset = nullptr;
@@ -1537,6 +1539,7 @@ void LanceMarkLocalFinished(LanceScanGlobalState& scan_state, LanceScanLocalStat
 unique_ptr<GlobalTableFunctionState> LanceScanInitGlobal(ClientContext& context,
                                                          TableFunctionInitInput& input) {
   const auto& bind_data = input.bind_data->Cast<LanceScanBindData>();
+  LanceAuthorizeScanRead(context, bind_data);
   auto state = make_uniq_base<GlobalTableFunctionState, LanceScanGlobalState>();
   auto& scan_state = state->Cast<LanceScanGlobalState>();
   const auto runtime_filter_parts = BuildRuntimeParameterFilterParts(bind_data);
@@ -2860,6 +2863,8 @@ unique_ptr<LanceExecBindData> BuildLanceExecBind(ClientContext& context,
     auto exec_bind = make_uniq<LanceExecBindData>();
     exec_bind->file_path = scan_bind.file_path;
     exec_bind->exec_ir = exec_ir;
+    exec_bind->authorization_table_id =
+        LanceAuthorizationTableId(context, scan_bind.table_entry.get());
     const auto* lance_table = dynamic_cast<const LanceTableEntry*>(scan_bind.table_entry.get());
     if (lance_table != nullptr) {
       string display_uri;
@@ -3266,6 +3271,7 @@ unique_ptr<GlobalTableFunctionState> LanceExecInitGlobal(ClientContext& context,
   global.collect_metrics = QueryProfiler::Get(context).IsEnabled();
   if (input.bind_data) {
     const auto& bind_data = input.bind_data->Cast<LanceExecBindData>();
+    LanceAuthorizeTableId(context, bind_data.authorization_table_id, "SELECT", "SELECT");
     global.pushed_predicates = bind_data.pushed_predicates;
     global.filter_pushed_down = bind_data.filter_pushed_down;
   }

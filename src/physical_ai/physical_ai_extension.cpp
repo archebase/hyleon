@@ -5,6 +5,8 @@
 
 #include "ai_loader.hpp"
 #include "algorithm_loader.hpp"
+#include "auth/auth_functions.hpp"
+#include "auth/role_statements.hpp"
 #include "blob_loader.hpp"
 #include "depth_loader.hpp"
 #include "duckdb.hpp"
@@ -26,6 +28,9 @@ namespace duckdb {
 
 void PhysicalAiExtension::Load(ExtensionLoader& loader) {
   LoadLance(loader);
+  RegisterHyleonRoleStatements(loader);
+  ::hyleon::auth::RegisterAuthFunctions(loader);
+  ::hyleon::auth::RegisterAuthPlannerExtension(loader.GetDatabaseInstance());
   RegisterHyleonFunctionOptions(loader.GetDatabaseInstance());
   RegisterHyleonFunctionStatements(loader);
   LoadBlob(loader);

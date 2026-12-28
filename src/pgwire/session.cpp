@@ -84,6 +84,7 @@
 #include "pgwire/pg_compat.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/scram.hpp"
+#include "pgwire/session_identity.hpp"
 #include "pgwire/types.hpp"
 #include "pgwire/values.hpp"
 #include "pgwire/whitespace.hpp"
@@ -749,6 +750,8 @@ std::string StartupSettingValue(const SettingDefinition& definition, const Sessi
       return options.server_version;
     case SettingDefault::kSessionUser:
       return options.user;
+    case SettingDefault::kSuperuser:
+      return options.superuser ? "on" : "off";
     case SettingDefault::kScramIterations:
       return std::to_string(ScramIterations());
     case SettingDefault::kServerVersionNum:
@@ -902,6 +905,8 @@ bool Session::Start(const std::string& application_name, MessageSink& sink) {
   }
 
   defaults_ = settings_;
+  hyleon::auth::InstallSessionIdentity(*connection_.context, options_.role_id, options_.user,
+                                       options_.superuser);
   return true;
 }
 
@@ -1215,6 +1220,14 @@ bool Session::ExecuteStatementSql(std::string_view sql, MessageSink& sink) {
   const CopyParseOutcome copy_outcome = ParseCopyStatement(sql, copy_syntax, copy_error);
   if (copy_outcome == CopyParseOutcome::Rejected) {
     ReportError(copy_error.sqlstate, copy_error.message, sink);
+    return false;
+  }
+  if (copy_syntax.accepted &&
+      (copy_syntax.statement.direction == CopyDirection::ToFile ||
+       copy_syntax.statement.direction == CopyDirection::FromFile) &&
+      !CopyFileAccessAllowed(*connection_.context)) {
+    ReportError(sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: COPY to or from a server file requires a superuser", sink);
     return false;
   }
   if (copy_outcome == CopyParseOutcome::Accepted) {

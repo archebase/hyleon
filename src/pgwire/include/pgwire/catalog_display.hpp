@@ -25,12 +25,35 @@ struct ColumnStatisticDisplay {
   std::string maximum;
 };
 
+struct RoleDisplay {
+  int64_t id = 0;
+  std::string name;
+  bool superuser = false;
+  bool can_login = false;
+};
+
+struct RoleMemberDisplay {
+  int64_t id = 0;
+  int64_t role_id = 0;
+  int64_t member_id = 0;
+  int64_t grantor_id = 0;
+};
+
+struct PrivilegeDisplay {
+  std::string object_type;
+  int64_t object_id = 0;
+  int64_t role_id = 0;
+  std::string privilege;
+  int64_t grantor_id = 0;
+};
+
 struct RelationDisplay {
   std::string object_type;
   std::string catalog_name;
   std::string schema_name;
   std::string object_name;
   int64_t object_id = 0;
+  int64_t owner_id = 0;
   bool deleted = false;
   std::string location;
   std::string dataset_version;
@@ -82,6 +105,17 @@ public:
   CatalogDisplaySource& operator=(CatalogDisplaySource&&) = delete;
 
   virtual std::vector<RelationDisplay> ListRelations(duckdb::ClientContext& context) = 0;
+
+  virtual std::vector<RoleDisplay> ListRoles(duckdb::ClientContext&) {
+    return {};
+  }
+  virtual std::vector<RoleMemberDisplay> ListRoleMembers(duckdb::ClientContext&) {
+    return {};
+  }
+  virtual std::vector<PrivilegeDisplay> ListObjectPrivileges(duckdb::ClientContext&,
+                                                             const std::string&, int64_t) {
+    return {};
+  }
 
   virtual std::vector<TableColumnDisplay> ListDroppedTableColumns(
       duckdb::ClientContext& context) = 0;

@@ -27,6 +27,7 @@
 #include "pgwire/temp_file.hpp"
 #include "pgwire/types.hpp"
 #include "pgwire/values.hpp"
+#include "session_internal.hpp"
 
 namespace hyleon::pgwire {
 
@@ -328,6 +329,11 @@ Session::CopyOutcome Session::StartCopyOut(const CopyRequest& parsed, MessageSin
   const bool to_file = statement.direction == CopyDirection::ToFile;
   if (statement.direction != CopyDirection::ToStdout && !to_file) {
     return CopyOutcome::kNotCopy;
+  }
+  if (to_file && !CopyFileAccessAllowed(*connection_.context)) {
+    ReportError(sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: COPY TO a server file requires a superuser", sink);
+    return CopyOutcome::kFailed;
   }
   if (to_file &&
       RefuseWriteInReadOnlyTransaction(duckdb::StatementType::COPY_STATEMENT, true, {}, sink)) {

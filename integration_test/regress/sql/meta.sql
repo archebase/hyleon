@@ -12,7 +12,19 @@ CREATE TABLE meta_listing.meta_vectors (id INTEGER, embedding FLOAT[4]);
 
 CREATE VIEW meta_listing.meta_view AS SELECT id FROM meta_listing.meta_listed;
 
+CREATE ROLE meta_reader;
+
+GRANT USAGE ON SCHEMA meta_listing TO meta_reader;
+
+GRANT SELECT ON TABLE meta_listing.meta_listed TO meta_reader;
+
 \l
+
+\du
+
+\dn meta_listing
+
+\dp meta_listing.*
 
 SELECT datname, pg_database_size(datname) >= 0 AS has_size
 FROM pg_database
@@ -42,3 +54,5 @@ DROP TABLE meta_listing.meta_vectors;
 DROP SCHEMA meta_listing;
 
 PURGE SCHEMA meta_listing;
+
+DROP ROLE meta_reader;

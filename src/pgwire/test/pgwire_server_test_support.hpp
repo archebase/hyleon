@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -193,7 +194,12 @@ public:
     config.host = "127.0.0.1";
     config.port = 0;
     config.auth = AuthMethod::Trust;
-    config.user = "hyleon";
+    config.role_lookup = [](std::string_view user) -> std::optional<LoginRole> {
+      if (user != "hyleon") {
+        return std::nullopt;
+      }
+      return LoginRole{0, "hyleon", true, {}};
+    };
     config.max_connections = options.max_connections;
     config.shutdown_timeout_ms = options.shutdown_timeout_ms;
     config.connect_timeout_ms = options.connect_timeout_ms;

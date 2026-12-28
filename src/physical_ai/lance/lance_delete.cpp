@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <utility>
+#include "lance_authorization.hpp"
 #include "lance_common.hpp"
 #include "lance_delete.hpp"
 #include "lance_ffi.hpp"
@@ -163,7 +164,7 @@ bool TryBuildLanceDeleteFilterIR(LogicalDelete& op, string& out_filter_ir, strin
   return true;
 }
 
-}
+}  // namespace
 
 struct LanceDeleteSourceState : public GlobalSourceState {
   bool emitted = false;
@@ -249,8 +250,8 @@ public:
     return true;
   }
 
-  unique_ptr<GlobalSinkState> GetGlobalSinkState(
-      [[maybe_unused]] ClientContext& context) const override {
+  unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext& context) const override {
+    LanceAuthorizeTableWrite(context, table, "DELETE", "DELETE");
     return make_uniq<LanceDeleteByRowIdsGlobalState>();
   }
 
@@ -390,7 +391,7 @@ PhysicalOperator* PlanLanceDeleteByRowIds(PhysicalPlanGenerator& planner, Logica
   return &del;
 }
 
-}
+}  // namespace
 
 class PhysicalLanceDelete final : public PhysicalOperator {
 public:
@@ -420,6 +421,8 @@ public:
     }
 
     state.emitted = true;
+
+    LanceAuthorizeTableWrite(context.client, table, "DELETE", "DELETE");
 
     LanceReserveAppendOnlyMemWalBase(context.client, table);
 
@@ -492,4 +495,4 @@ PhysicalOperator& PlanLanceDelete(ClientContext& context, PhysicalPlanGenerator&
   return del;
 }
 
-}
+}  // namespace duckdb
