@@ -323,6 +323,9 @@ bool IsAllowedInternalFunction(const std::string& name) {
       "__hyleon_grant_privilege",
       "__hyleon_revoke_privilege",
       "__hyleon_alter_owner",
+      "__hyleon_rename_role",
+      "__hyleon_reassign_owned",
+      "__hyleon_drop_owned",
       "__lance_compact_files",
       "__lance_cleanup_old_versions",
       "__lance_create_index_plan",
@@ -380,7 +383,22 @@ bool CheckExplicitPrivilege(MetadataStore& store, const std::vector<int64_t>& ef
 
 void RequireStatePrivilege(AuthorizationState& state, std::string_view object_type,
                            int64_t object_id, std::string_view privilege,
+                           const std::string& action);
+
+void RequireTableSchemaUsage(AuthorizationState& state, int64_t table_id,
+                             const std::string& action) {
+  TableInfo table;
+  if (state.store.GetTableById(table_id, table) && table.schema_id > 0) {
+    RequireStatePrivilege(state, "schema", table.schema_id, "USAGE", action);
+  }
+}
+
+void RequireStatePrivilege(AuthorizationState& state, std::string_view object_type,
+                           int64_t object_id, std::string_view privilege,
                            const std::string& action) {
+  if (object_type == "table") {
+    RequireTableSchemaUsage(state, object_id, action);
+  }
   if (IsObjectOwner(state.store, state.role_id, object_type, object_id)) {
     return;
   }
@@ -503,6 +521,8 @@ void AuthorizeLogicalCreateIndex(AuthorizationState& state, LogicalOperator& op)
   auto& create_index = op.Cast<duckdb::LogicalCreateIndex>();
   const auto table_id = ResolveHyleonTableId(state.store, &create_index.table);
   if (table_id) {
+    RequireTableSchemaUsage(
+        state, *table_id, "CREATE INDEX on table \"" + TableDisplayName(create_index.table) + "\"");
     if (IsObjectOwner(state.store, state.role_id, "table", *table_id)) {
       return;
     }
@@ -525,6 +545,8 @@ void AuthorizeLogicalVacuum(AuthorizationState& state, LogicalOperator& op) {
   auto& table = vacuum.GetTable();
   const auto table_id = ResolveHyleonTableId(state.store, &table);
   if (table_id) {
+    RequireTableSchemaUsage(state, *table_id,
+                            "VACUUM or ANALYZE on table \"" + TableDisplayName(table) + "\"");
     if (IsObjectOwner(state.store, state.role_id, "table", *table_id)) {
       return;
     }
@@ -856,6 +878,17 @@ bool IsObjectOwner(MetadataStore& store, int64_t role_id, std::string_view objec
 }
 
 void RequirePrivilege(ClientContext& context, std::string_view object_type, int64_t object_id,
+                      std::string_view privilege, std::string_view action);
+
+void RequireRuntimeTableSchemaUsage(ClientContext& context, MetadataStore& store, int64_t table_id,
+                                    std::string_view action) {
+  TableInfo table;
+  if (store.GetTableById(table_id, table) && table.schema_id > 0) {
+    RequirePrivilege(context, "schema", table.schema_id, "USAGE", action);
+  }
+}
+
+void RequirePrivilege(ClientContext& context, std::string_view object_type, int64_t object_id,
                       std::string_view privilege, std::string_view action) {
   ValidateObjectType(object_type);
   if (IsInternalSession(context)) {
@@ -865,6 +898,9 @@ void RequirePrivilege(ClientContext& context, std::string_view object_type, int6
   const auto role = RequireSessionRole(context, store, action);
   if (role.superuser) {
     return;
+  }
+  if (object_type == "table") {
+    RequireRuntimeTableSchemaUsage(context, store, object_id, action);
   }
   if (IsObjectOwner(store, role.id, object_type, object_id)) {
     return;
@@ -888,6 +924,9 @@ void RequireObjectOwner(ClientContext& context, std::string_view object_type, in
   const auto role = RequireSessionRole(context, store, action);
   if (role.superuser) {
     return;
+  }
+  if (object_type == "table") {
+    RequireRuntimeTableSchemaUsage(context, store, object_id, action);
   }
   if (IsObjectOwner(store, role.id, object_type, object_id)) {
     return;

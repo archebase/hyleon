@@ -76,6 +76,8 @@ ORDER BY r.rolname, m.rolname;
 
 CREATE DATABASE perm_roles_db LOCATION '/tmp/hyleon-pg-regress/scratch/permissions_roles/db';
 CREATE TABLE perm_roles_db.public.events AS SELECT * FROM (VALUES (1)) v(id);
+GRANT USAGE ON SCHEMA perm_roles_db.public TO perm_group;
+GRANT USAGE ON SCHEMA perm_roles_db.public TO perm_reader;
 GRANT SELECT ON TABLE perm_roles_db.public.events TO perm_group;
 \c - perm_member
 SELECT count(*) FROM perm_roles_db.public.events;

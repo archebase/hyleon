@@ -411,7 +411,11 @@ public:
   virtual std::vector<RoleInfo> ListRoles() = 0;
   virtual WriteResult AlterRole(const std::string& name, const RoleUpdate& update,
                                 RoleInfo& result) = 0;
+  virtual WriteResult RenameRole(const std::string& name, const std::string& new_name,
+                                 RoleInfo& result) = 0;
   virtual WriteResult DropRole(const std::string& name) = 0;
+  virtual WriteResult ReassignOwned(int64_t old_role_id, int64_t new_role_id) = 0;
+  virtual WriteResult DropOwned(int64_t role_id) = 0;
   virtual WriteResult GrantRole(int64_t role_id, int64_t member_id, int64_t grantor_id,
                                 RoleMemberInfo& result) = 0;
   virtual WriteResult RevokeRole(int64_t role_id, int64_t member_id) = 0;

@@ -76,6 +76,10 @@ async def test_prepared_statements_are_rechecked_after_revoke(
         )
         truncate_statement = await client.prepare(f'TRUNCATE TABLE "{schema}"."events"')
         assert await select_statement.fetchval() == 2
+        await connection.execute(f'REVOKE USAGE ON SCHEMA "{schema}" FROM "{role}"')
+        await _expect_sqlstate(select_statement.fetchval(), "42501")
+        await connection.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"')
+        assert await select_statement.fetchval() == 2
         await insert_statement.fetch(3)
         await update_statement.fetch(3)
         await delete_statement.fetch(3)
@@ -113,6 +117,39 @@ async def test_a_nologin_role_cannot_connect(connection: asyncpg.Connection) -> 
         await _expect_sqlstate(_connect_role(role), "28000")
     finally:
         await _cleanup(connection, _name("unused"), [role])
+
+
+async def test_a_role_can_change_its_own_password(
+    scram_connection: asyncpg.Connection,
+) -> None:
+    role = _name("driver_self_pw")
+    old_password = "self-old-pw"
+    new_password = "self-new-pw"
+    await scram_connection.execute(
+        f'CREATE ROLE "{role}" WITH LOGIN PASSWORD \'{old_password}\''
+    )
+    try:
+        client = await _connect_role(role, old_password, scram=True)
+        try:
+            await client.execute(f'ALTER ROLE CURRENT_USER PASSWORD \'{new_password}\'')
+            await _expect_sqlstate(
+                client.execute(f'ALTER ROLE "{role}" NOLOGIN'), "42501"
+            )
+            await _expect_sqlstate(
+                client.execute(f'ALTER ROLE "{role}" SUPERUSER'), "42501"
+            )
+        finally:
+            await client.close()
+        with pytest.raises(asyncpg.InvalidPasswordError) as raised:
+            await _connect_role(role, old_password, scram=True)
+        assert raised.value.sqlstate == "28P01"
+        client = await _connect_role(role, new_password, scram=True)
+        try:
+            assert await client.fetchval("SELECT current_user") == role
+        finally:
+            await client.close()
+    finally:
+        await scram_connection.execute(f'DROP ROLE "{role}"')
 
 
 async def test_scram_role_login_and_revoke_role_membership(scram_connection: asyncpg.Connection) -> None:

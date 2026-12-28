@@ -90,6 +90,52 @@ def test_login_without_a_password_verifier_or_without_login_is_rejected(tmp_path
         _connect(tmp_path, library_path, metadata, role="login_user", password="wrong")
 
 
+def test_embedded_role_can_change_its_password_and_be_renamed(tmp_path, library_path):
+    metadata = tmp_path / "metadata.duckdb"
+    superuser = _connect(tmp_path, library_path, metadata)
+    try:
+        superuser.sql("CREATE ROLE self_service WITH LOGIN PASSWORD 'old-secret'")
+        superuser.sql("CREATE ROLE rename_source WITH LOGIN PASSWORD 'keep-secret'")
+    finally:
+        superuser.close()
+
+    client = _connect(
+        tmp_path, library_path, metadata, role="self_service", password="old-secret"
+    )
+    try:
+        client.sql("ALTER ROLE CURRENT_USER PASSWORD 'new-secret'")
+        with pytest.raises(hyleon.PermissionException):
+            client.sql("ALTER ROLE self_service NOLOGIN")
+    finally:
+        client.close()
+
+    with pytest.raises(hyleon.OperationalError, match="28P01|password"):
+        _connect(tmp_path, library_path, metadata, role="self_service", password="old-secret")
+    client = _connect(
+        tmp_path, library_path, metadata, role="self_service", password="new-secret"
+    )
+    client.close()
+
+    superuser = _connect(tmp_path, library_path, metadata)
+    try:
+        superuser.sql("ALTER ROLE rename_source RENAME TO rename_target")
+    finally:
+        superuser.close()
+    with pytest.raises(hyleon.OperationalError, match="28000|role"):
+        _connect(tmp_path, library_path, metadata, role="rename_source", password="keep-secret")
+    renamed = _connect(
+        tmp_path, library_path, metadata, role="rename_target", password="keep-secret"
+    )
+    renamed.close()
+
+    superuser = _connect(tmp_path, library_path, metadata)
+    try:
+        superuser.sql("DROP ROLE self_service")
+        superuser.sql("DROP ROLE rename_target")
+    finally:
+        superuser.close()
+
+
 def test_truncate_uses_truncate_instead_of_delete(tmp_path, library_path):
     metadata = tmp_path / "metadata.duckdb"
     lake = tmp_path / "lake"
@@ -101,6 +147,7 @@ def test_truncate_uses_truncate_instead_of_delete(tmp_path, library_path):
         superuser.sql("CREATE TABLE s.t (id BIGINT)")
         superuser.sql("INSERT INTO exp.s.t VALUES (1), (2)")
         superuser.sql("CREATE ROLE truncator WITH LOGIN PASSWORD 'truncate-secret'")
+        superuser.sql("GRANT USAGE ON SCHEMA exp.s TO truncator")
         superuser.sql("GRANT DELETE ON TABLE exp.s.t TO truncator")
         superuser.sql("GRANT SELECT ON TABLE exp.s.t TO truncator")
     finally:

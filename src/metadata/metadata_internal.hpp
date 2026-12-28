@@ -1836,6 +1836,99 @@ struct MetadataWrites {
     return outcome == MetadataWriteOutcome::Changed ? WriteResult::Changed : WriteResult::NotFound;
   }
 
+  static WriteResult RenameRole(Backend& backend, const std::string& name,
+                                const std::string& new_name, RoleInfo& role) {
+    role = RoleInfo();
+    bool found = false;
+    bool duplicate = false;
+    bool changed = false;
+    RunMetadataTransaction(backend, [&]() {
+      RoleInfo current;
+      if (!ReadRoleByName(backend, name, current)) {
+        return;
+      }
+      found = true;
+      if (name == new_name) {
+        role = current;
+        return;
+      }
+      RoleInfo existing;
+      if (ReadRoleByName(backend, new_name, existing)) {
+        duplicate = true;
+        return;
+      }
+      const MetadataWriteOutcome outcome =
+          backend.ExecuteWrite("rename role", sql::kRenameRole,
+                               {ParamText(new_name), ParamText(NowIso8601()), ParamText(name)});
+      if (outcome == MetadataWriteOutcome::Duplicate) {
+        duplicate = true;
+        return;
+      }
+      changed = outcome == MetadataWriteOutcome::Changed;
+    });
+    if (!found) {
+      return WriteResult::NotFound;
+    }
+    if (duplicate) {
+      return WriteResult::Duplicate;
+    }
+    if (!changed) {
+      return WriteResult::Unchanged;
+    }
+    if (!ReadRoleByName(backend, new_name, role)) {
+      return WriteResult::Unchanged;
+    }
+    return WriteResult::Changed;
+  }
+
+  static WriteResult ReassignOwned(Backend& backend, int64_t old_role_id, int64_t new_role_id) {
+    if (old_role_id == new_role_id) {
+      return WriteResult::Unchanged;
+    }
+    bool changed = false;
+    RunMetadataTransaction(backend, [&]() {
+      const auto now = NowIso8601();
+      const auto apply = [&](const char* action, const char* statement,
+                             const MetadataParams& params) {
+        if (backend.ExecuteWrite(action, statement, params) == MetadataWriteOutcome::Changed) {
+          changed = true;
+        }
+      };
+      apply("reassign catalogs", sql::kReassignCatalogOwner,
+            {ParamNumber(new_role_id), ParamText(now), ParamNumber(old_role_id)});
+      apply("reassign schemas", sql::kReassignSchemaOwner,
+            {ParamNumber(new_role_id), ParamText(now), ParamNumber(old_role_id)});
+      apply("reassign tables", sql::kReassignTableOwner,
+            {ParamNumber(new_role_id), ParamText(now), ParamNumber(old_role_id)});
+      apply("reassign privilege grantors", sql::kReassignPrivilegeGrantor,
+            {ParamNumber(new_role_id), ParamNumber(old_role_id)});
+      apply("reassign membership grantors", sql::kReassignRoleMemberGrantor,
+            {ParamNumber(new_role_id), ParamNumber(old_role_id)});
+    });
+    return changed ? WriteResult::Changed : WriteResult::Unchanged;
+  }
+
+  static WriteResult DropOwned(Backend& backend, int64_t role_id) {
+    bool changed = false;
+    RunMetadataTransaction(backend, [&]() {
+      const auto apply = [&](const char* action, const char* statement) {
+        if (backend.ExecuteWrite(action, statement, {ParamNumber(role_id)}) ==
+            MetadataWriteOutcome::Changed) {
+          changed = true;
+        }
+      };
+      apply("revoke privileges of an owned role", sql::kDeleteOwnedPrivileges);
+      apply("revoke membership grants of an owned role", sql::kDeleteOwnedRoleMemberGrantors);
+      apply("delete owned table statistics", sql::kDeleteOwnedTableStatistics);
+      apply("delete owned partitions", sql::kDeleteOwnedPartitions);
+      apply("delete owned partitioned tables", sql::kDeleteOwnedPartitionedTables);
+      apply("delete owned indexes", sql::kDeleteOwnedIndexes);
+      apply("delete owned tables", sql::kDeleteOwnedTables);
+      apply("delete owned schemas", sql::kDeleteOwnedSchemas);
+    });
+    return changed ? WriteResult::Changed : WriteResult::Unchanged;
+  }
+
   static WriteResult GrantRole(Backend& backend, int64_t role_id, int64_t member_id,
                                int64_t grantor_id, RoleMemberInfo& result) {
     result = RoleMemberInfo();
@@ -2731,9 +2824,25 @@ struct MetadataStoreDelegates : public MetadataStore {
     return Writes::AlterRole(backend(), name, update, result);
   }
 
+  WriteResult RenameRole(const std::string& name, const std::string& new_name,
+                         RoleInfo& result) override {
+    const auto lease = backend().Acquire();
+    return Writes::RenameRole(backend(), name, new_name, result);
+  }
+
   WriteResult DropRole(const std::string& name) override {
     const auto lease = backend().Acquire();
     return Writes::DropRole(backend(), name);
+  }
+
+  WriteResult ReassignOwned(int64_t old_role_id, int64_t new_role_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::ReassignOwned(backend(), old_role_id, new_role_id);
+  }
+
+  WriteResult DropOwned(int64_t role_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::DropOwned(backend(), role_id);
   }
 
   WriteResult GrantRole(int64_t role_id, int64_t member_id, int64_t grantor_id,

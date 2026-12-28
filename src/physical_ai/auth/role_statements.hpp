@@ -21,7 +21,10 @@ struct HyleonRoleParseData final : public ParserExtensionParseData {
     RevokeRole,
     GrantPrivilege,
     RevokePrivilege,
-    AlterOwner
+    AlterOwner,
+    RenameRole,
+    ReassignOwned,
+    DropOwned
   };
 
   Kind kind = Kind::CreateRole;
@@ -37,6 +40,8 @@ struct HyleonRoleParseData final : public ParserExtensionParseData {
   bool password_set = false;
   bool password_null = false;
   std::string password;
+  std::string new_name;
+  std::vector<std::string> roles;
 
   [[nodiscard]] unique_ptr<ParserExtensionParseData> Copy() const override;
   [[nodiscard]] std::string ToString() const override;

@@ -538,6 +538,8 @@ int main() {
   execute("INSERT INTO smoke_cat.s.msg VALUES (1)", "insert into the smoke table");
   execute("CREATE ROLE smoke_reader WITH LOGIN PASSWORD 'reader-password'",
           "create the smoke reader role");
+  execute("GRANT USAGE ON SCHEMA smoke_cat.s TO smoke_reader",
+          "grant schema usage to the smoke reader");
   execute("GRANT SELECT ON TABLE smoke_cat.s.msg TO smoke_reader",
           "grant select to the smoke reader");
   hyleon_close(handle);

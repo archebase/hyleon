@@ -10,9 +10,16 @@ CREATE ROLE perm_prep_truncator LOGIN;
 GRANT SELECT ON TABLE perm_prep_db.public.events TO perm_prep_reader;
 GRANT INSERT, UPDATE, DELETE ON TABLE perm_prep_db.public.events TO perm_prep_writer;
 GRANT TRUNCATE ON TABLE perm_prep_db.public.truncate_target TO perm_prep_truncator;
+GRANT USAGE ON SCHEMA perm_prep_db.public TO perm_prep_reader;
+GRANT USAGE ON SCHEMA perm_prep_db.public TO perm_prep_writer;
+GRANT USAGE ON SCHEMA perm_prep_db.public TO perm_prep_truncator;
 
 \c - perm_prep_reader
 PREPARE perm_select AS SELECT count(*) FROM perm_prep_db.public.events;
+EXECUTE perm_select;
+\! psql -X -q -U hyleon -d hyleon -c 'REVOKE USAGE ON SCHEMA perm_prep_db.public FROM perm_prep_reader'
+EXECUTE perm_select;
+\! psql -X -q -U hyleon -d hyleon -c 'GRANT USAGE ON SCHEMA perm_prep_db.public TO perm_prep_reader'
 EXECUTE perm_select;
 \! psql -X -q -U hyleon -d hyleon -c 'REVOKE SELECT ON TABLE perm_prep_db.public.events FROM perm_prep_reader'
 EXECUTE perm_select;

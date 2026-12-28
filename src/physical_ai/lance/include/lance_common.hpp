@@ -724,6 +724,11 @@ void RequireLanceTableOwner(ClientContext& context, int64_t table_id, const stri
                             const string& schema_name, const string& table_name,
                             const char* action);
 
+void DropLanceMaterializedTableEntry(ClientContext& context, const std::string& catalog,
+                                     const std::string& schema, const std::string& table);
+void DropLanceMaterializedSchemaEntry(ClientContext& context, const std::string& catalog,
+                                      const std::string& schema);
+
 LanceDatasetHandle LanceOpenTableDataset(ClientContext& context, const LanceTableEntry& table,
                                          string& out_display_uri, bool at_snapshot = true);
 

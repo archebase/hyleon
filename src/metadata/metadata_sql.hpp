@@ -887,6 +887,8 @@ inline constexpr const char* kUpdateRolePassword =
 inline constexpr const char* kClearRolePassword =
     "UPDATE hyleon_role SET password_verifier = NULL, updated_at = $1 WHERE name = $2";
 inline constexpr const char* kTouchRole = "UPDATE hyleon_role SET updated_at = $1 WHERE name = $2";
+inline constexpr const char* kRenameRole =
+    "UPDATE hyleon_role SET name = $1, updated_at = $2 WHERE name = $3";
 inline constexpr const char* kDeleteRole = "DELETE FROM hyleon_role WHERE name = $1";
 inline constexpr const char* kProbeRoleByName = "SELECT 1 FROM hyleon_role WHERE name = $1";
 inline constexpr const char* kProbeRoleById = "SELECT 1 FROM hyleon_role WHERE id = $1";
@@ -904,6 +906,48 @@ inline constexpr const char* kDeleteRoleMemberships =
     "DELETE FROM hyleon_role_member WHERE role_id = $1 OR member_id = $1";
 inline constexpr const char* kDeleteRolePrivileges =
     "DELETE FROM hyleon_privilege WHERE role_id = $1";
+
+inline constexpr const char* kReassignCatalogOwner =
+    "UPDATE hyleon_catalog SET owner_id = $1, updated_at = $2 WHERE owner_id = $3";
+inline constexpr const char* kReassignSchemaOwner =
+    "UPDATE hyleon_schema SET owner_id = $1, updated_at = $2 WHERE owner_id = $3";
+inline constexpr const char* kReassignTableOwner =
+    "UPDATE hyleon_table SET owner_id = $1, updated_at = $2 WHERE owner_id = $3";
+inline constexpr const char* kReassignPrivilegeGrantor =
+    "UPDATE hyleon_privilege SET grantor_id = $1 WHERE grantor_id = $2";
+inline constexpr const char* kReassignRoleMemberGrantor =
+    "UPDATE hyleon_role_member SET grantor_id = $1 WHERE grantor_id = $2";
+
+inline constexpr const char* kDeleteOwnedPrivileges =
+    "DELETE FROM hyleon_privilege WHERE role_id = $1 OR grantor_id = $1 OR "
+    "(object_type = 'table' AND object_id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)) OR "
+    "(object_type = 'schema' AND object_id IN ("
+    "SELECT id FROM hyleon_schema WHERE owner_id = $1))";
+inline constexpr const char* kDeleteOwnedRoleMemberGrantors =
+    "DELETE FROM hyleon_role_member WHERE grantor_id = $1";
+inline constexpr const char* kDeleteOwnedTableStatistics =
+    "DELETE FROM hyleon_table_statistics WHERE table_id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)";
+inline constexpr const char* kDeleteOwnedPartitions =
+    "DELETE FROM hyleon_partition WHERE table_id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)";
+inline constexpr const char* kDeleteOwnedPartitionedTables =
+    "DELETE FROM hyleon_partitioned_table WHERE table_id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)";
+inline constexpr const char* kDeleteOwnedIndexes =
+    "DELETE FROM hyleon_index WHERE table_id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)";
+inline constexpr const char* kDeleteOwnedTables =
+    "DELETE FROM hyleon_table WHERE id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)";
+inline constexpr const char* kDeleteOwnedSchemas = "DELETE FROM hyleon_schema WHERE owner_id = $1";
 
 inline constexpr const char* kInsertRoleMember =
     "INSERT INTO hyleon_role_member (role_id, member_id, grantor_id) VALUES ($1, $2, $3)";

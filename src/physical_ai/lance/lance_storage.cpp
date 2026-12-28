@@ -5188,4 +5188,26 @@ void LanceRunTransactionGc(ClientContext& context, hyleon::metadata::MetadataSto
   }
 }
 
+void DropLanceMaterializedTableEntry(ClientContext& context, const std::string& catalog_name,
+                                     const std::string& schema_name,
+                                     const std::string& table_name) {
+  DropMaterializedTableEntry(context, {catalog_name, schema_name, table_name});
+}
+
+void DropLanceMaterializedSchemaEntry(ClientContext& context, const std::string& catalog_name,
+                                      const std::string& schema_name) {
+  auto& catalog = Catalog::GetCatalog(context, Identifier(catalog_name));
+  auto* duck_catalog = dynamic_cast<DuckCatalog*>(&catalog);
+  if (duck_catalog == nullptr) {
+    return;
+  }
+  auto& set = duck_catalog->GetSchemaCatalogSet();
+  auto transaction = CatalogTransaction(catalog.GetDatabase(), SYSTEM_TRANSACTION_TIMESTAMP,
+                                        VisibilityBound::IncludingUncommitted());
+  auto existing = set.GetEntry(transaction, Identifier(schema_name));
+  if (existing) {
+    DropMaterializedEntry(set, transaction, Identifier(schema_name), false, true, existing);
+  }
+}
+
 }

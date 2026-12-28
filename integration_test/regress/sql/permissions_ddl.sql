@@ -17,6 +17,8 @@ GRANT CREATE ON DATABASE perm_ddl_db TO perm_ddl_alice;
 CREATE SCHEMA perm_ddl_db.s_owner;
 CREATE TABLE perm_ddl_db.s_owner.t_alice (id BIGINT);
 CREATE TABLE perm_ddl_db.s_owner.t_ctas AS SELECT 1::BIGINT AS id;
+GRANT USAGE ON SCHEMA perm_ddl_db.s_owner TO perm_ddl_bob;
+GRANT USAGE ON SCHEMA perm_ddl_db.s_owner TO perm_ddl_owner;
 \c - perm_ddl_bob
 CREATE SCHEMA perm_ddl_db.s_bob;
 CREATE TABLE perm_ddl_db.s_owner.t_bob (id BIGINT);

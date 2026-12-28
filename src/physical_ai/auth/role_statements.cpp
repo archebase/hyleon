@@ -1,10 +1,13 @@
 #include "role_statements.hpp"
 
+#include <cctype>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -81,6 +84,26 @@ std::vector<std::string> SplitPrivileges(const std::string& text) {
     start = comma + 1;
   }
   return privileges;
+}
+
+std::string UpperAsciiText(std::string_view text) {
+  std::string result;
+  result.reserve(text.size());
+  for (const char character : text) {
+    result.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(character))));
+  }
+  return result;
+}
+
+std::string AlterRoleTarget(ClientContext& context, std::string_view requested) {
+  const auto upper = UpperAsciiText(requested);
+  if (upper == "CURRENT_USER" || upper == "SESSION_USER") {
+    const auto* identity = hyleon::auth::FindSessionIdentity(context);
+    if (identity != nullptr && identity->authenticated && !identity->role_name.empty()) {
+      return identity->role_name;
+    }
+  }
+  return std::string(requested);
 }
 
 int64_t GrantorId(ClientContext& context, MetadataStore& store) {
@@ -271,8 +294,21 @@ void AlterRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
   if (bind_data == nullptr) {
     return;
   }
-  hyleon::auth::RequireSuperuser(context, "alter roles");
   auto& store = hyleon::auth::RequireMetadataStore(context);
+  const auto target = AlterRoleTarget(context, bind_data->name);
+  if (!hyleon::auth::IsSuperuser(context)) {
+    const auto current = hyleon::auth::CurrentRole(context);
+    if (!current || current->name != target) {
+      hyleon::auth::RequireSuperuser(context, "alter roles");
+    }
+    if (bind_data->has_can_login || bind_data->has_superuser || bind_data->password_null ||
+        !bind_data->password_set || bind_data->password.empty()) {
+      hyleon::pgwire::LogAuthorizationDenied(current->name, "operation", current->id, "SUPERUSER",
+                                             "ALTER ROLE");
+      throw PermissionException(
+          "permission denied: only the current role's password can be changed");
+    }
+  }
   RoleUpdate update;
   if (bind_data->has_can_login) {
     update.can_login = bind_data->can_login;
@@ -290,11 +326,171 @@ void AlterRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
     }
   }
   RoleInfo altered;
-  const auto written = store.AlterRole(bind_data->name, update, altered);
+  const auto written = store.AlterRole(target, update, altered);
+  if (written == WriteResult::NotFound) {
+    ThrowRoleNotFound(target);
+  }
+  hyleon::pgwire::LogRoleEvent("role_alter", ActorName(context), target);
+  output.SetChildCardinality(0);
+}
+
+struct RenameRoleBindData final : public TableFunctionData {
+  std::string name;
+  std::string new_name;
+};
+
+unique_ptr<FunctionData> RenameRoleBind([[maybe_unused]] ClientContext& context,
+                                        [[maybe_unused]] TableFunctionBindInput& input,
+                                        vector<LogicalType>& return_types,
+                                        vector<Identifier>& names) {
+  auto bind_data = make_uniq<RenameRoleBindData>();
+  bind_data->name = physical_ai::ArgumentString(input, 0, "RenameRoleBind");
+  bind_data->new_name = physical_ai::ArgumentString(input, 1, "RenameRoleBind");
+  return FinishRoleBind(std::move(bind_data), return_types, names);
+}
+
+void RenameRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& output) {
+  const auto* bind_data = BeginRoleStatement<RenameRoleBindData>(data, output);
+  if (bind_data == nullptr) {
+    return;
+  }
+  hyleon::auth::RequireSuperuser(context, "rename roles");
+  auto& store = hyleon::auth::RequireMetadataStore(context);
+  RoleInfo renamed;
+  const auto written = store.RenameRole(bind_data->name, bind_data->new_name, renamed);
   if (written == WriteResult::NotFound) {
     ThrowRoleNotFound(bind_data->name);
   }
-  hyleon::pgwire::LogRoleEvent("role_alter", ActorName(context), bind_data->name);
+  if (written == WriteResult::Duplicate) {
+    ThrowRoleAlreadyExists(bind_data->new_name);
+  }
+  hyleon::pgwire::LogRoleEvent("role_rename", ActorName(context), bind_data->new_name);
+  output.SetChildCardinality(0);
+}
+
+struct RoleListBindData final : public TableFunctionData {
+  std::vector<std::string> roles;
+  std::string target;
+};
+
+unique_ptr<FunctionData> ReassignOwnedBind([[maybe_unused]] ClientContext& context,
+                                           [[maybe_unused]] TableFunctionBindInput& input,
+                                           vector<LogicalType>& return_types,
+                                           vector<Identifier>& names) {
+  auto bind_data = make_uniq<RoleListBindData>();
+  bind_data->roles = SplitPrivileges(physical_ai::ArgumentString(input, 0, "ReassignOwnedBind"));
+  bind_data->target = physical_ai::ArgumentString(input, 1, "ReassignOwnedBind");
+  return FinishRoleBind(std::move(bind_data), return_types, names);
+}
+
+void ReassignOwnedExec(ClientContext& context, TableFunctionInput& data, DataChunk& output) {
+  const auto* bind_data = BeginRoleStatement<RoleListBindData>(data, output);
+  if (bind_data == nullptr) {
+    return;
+  }
+  hyleon::auth::RequireSuperuser(context, "reassign owned");
+  auto& store = hyleon::auth::RequireMetadataStore(context);
+  RoleInfo target;
+  if (!store.GetRole(bind_data->target, target)) {
+    ThrowRoleNotFound(bind_data->target);
+  }
+  std::vector<int64_t> old_ids;
+  old_ids.reserve(bind_data->roles.size());
+  for (const auto& name : bind_data->roles) {
+    RoleInfo role;
+    if (!store.GetRole(name, role)) {
+      ThrowRoleNotFound(name);
+    }
+    old_ids.push_back(role.id);
+  }
+  for (const auto old_id : old_ids) {
+    (void)store.ReassignOwned(old_id, target.id);
+  }
+  hyleon::pgwire::LogRoleEvent("reassign_owned", ActorName(context), bind_data->target);
+  output.SetChildCardinality(0);
+}
+
+unique_ptr<FunctionData> DropOwnedBind([[maybe_unused]] ClientContext& context,
+                                       [[maybe_unused]] TableFunctionBindInput& input,
+                                       vector<LogicalType>& return_types,
+                                       vector<Identifier>& names) {
+  auto bind_data = make_uniq<RoleListBindData>();
+  bind_data->roles = SplitPrivileges(physical_ai::ArgumentString(input, 0, "DropOwnedBind"));
+  return FinishRoleBind(std::move(bind_data), return_types, names);
+}
+
+struct CatalogTreeSnapshot {
+  struct TableRef {
+    int64_t schema_id = 0;
+    std::string name;
+  };
+  std::unordered_map<int64_t, std::string> catalog_names;
+  std::unordered_map<int64_t, std::string> schema_names;
+  std::unordered_map<int64_t, int64_t> schema_catalogs;
+  std::unordered_map<int64_t, TableRef> tables;
+};
+
+CatalogTreeSnapshot TakeCatalogTreeSnapshot(MetadataStore& store) {
+  CatalogTreeSnapshot snapshot;
+  const auto tree = store.ListCatalogTrees(false, false);
+  for (const auto& catalog : tree.catalogs) {
+    snapshot.catalog_names.emplace(catalog.id, catalog.name);
+  }
+  for (const auto& schema : tree.schemas) {
+    snapshot.schema_names.emplace(schema.id, schema.name);
+    snapshot.schema_catalogs.emplace(schema.id, schema.catalog_id);
+  }
+  for (const auto& table : tree.tables) {
+    snapshot.tables.emplace(table.id, CatalogTreeSnapshot::TableRef{table.schema_id, table.name});
+  }
+  return snapshot;
+}
+
+void DropOwnedExec(ClientContext& context, TableFunctionInput& data, DataChunk& output) {
+  const auto* bind_data = BeginRoleStatement<RoleListBindData>(data, output);
+  if (bind_data == nullptr) {
+    return;
+  }
+  hyleon::auth::RequireSuperuser(context, "drop owned");
+  auto& store = hyleon::auth::RequireMetadataStore(context);
+  const auto before = TakeCatalogTreeSnapshot(store);
+  std::vector<RoleInfo> targets;
+  targets.reserve(bind_data->roles.size());
+  for (const auto& name : bind_data->roles) {
+    RoleInfo role;
+    if (!store.GetRole(name, role)) {
+      ThrowRoleNotFound(name);
+    }
+    targets.push_back(std::move(role));
+  }
+  for (const auto& role : targets) {
+    (void)store.DropOwned(role.id);
+    hyleon::pgwire::LogRoleEvent("drop_owned", ActorName(context), role.name);
+  }
+  const auto after = TakeCatalogTreeSnapshot(store);
+  for (const auto& [table_id, table] : before.tables) {
+    if (after.tables.find(table_id) != after.tables.end()) {
+      continue;
+    }
+    const auto schema_it = before.schema_names.find(table.schema_id);
+    const auto schema_catalog_it = before.schema_catalogs.find(table.schema_id);
+    const auto catalog_it = before.catalog_names.find(
+        schema_catalog_it != before.schema_catalogs.end() ? schema_catalog_it->second : 0);
+    if (schema_it != before.schema_names.end() && catalog_it != before.catalog_names.end()) {
+      DropLanceMaterializedTableEntry(context, catalog_it->second, schema_it->second, table.name);
+    }
+  }
+  for (const auto& [schema_id, schema_name] : before.schema_names) {
+    if (after.schema_names.find(schema_id) != after.schema_names.end()) {
+      continue;
+    }
+    const auto catalog_id_it = before.schema_catalogs.find(schema_id);
+    const auto catalog_it = before.catalog_names.find(
+        catalog_id_it != before.schema_catalogs.end() ? catalog_id_it->second : 0);
+    if (catalog_it != before.catalog_names.end()) {
+      DropLanceMaterializedSchemaEntry(context, catalog_it->second, schema_name);
+    }
+  }
   output.SetChildCardinality(0);
 }
 
@@ -574,6 +770,24 @@ TableFunction HyleonAlterOwnerTableFunction() {
                        RoleStatementInit);
 }
 
+TableFunction HyleonRenameRoleTableFunction() {
+  vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+  return TableFunction("__hyleon_rename_role", arguments, RenameRoleExec, RenameRoleBind,
+                       RoleStatementInit);
+}
+
+TableFunction HyleonReassignOwnedTableFunction() {
+  vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+  return TableFunction("__hyleon_reassign_owned", arguments, ReassignOwnedExec, ReassignOwnedBind,
+                       RoleStatementInit);
+}
+
+TableFunction HyleonDropOwnedTableFunction() {
+  vector<LogicalType> const arguments = {LogicalType::VARCHAR};
+  return TableFunction("__hyleon_drop_owned", arguments, DropOwnedExec, DropOwnedBind,
+                       RoleStatementInit);
+}
+
 ParserExtensionPlanResult HyleonRolePlan([[maybe_unused]] ParserExtensionInfo* info,
                                          [[maybe_unused]] ClientContext& context,
                                          unique_ptr<ParserExtensionParseData> parse_data_p) {
@@ -599,6 +813,18 @@ ParserExtensionPlanResult HyleonRolePlan([[maybe_unused]] ParserExtensionInfo* i
                            Value::BOOLEAN(data->password_set),
                            Value::BOOLEAN(data->password_null),
                            Value(data->password)};
+      break;
+    case HyleonRoleParseData::Kind::RenameRole:
+      result.function = HyleonRenameRoleTableFunction();
+      result.parameters = {Value(data->role), Value(data->new_name)};
+      break;
+    case HyleonRoleParseData::Kind::ReassignOwned:
+      result.function = HyleonReassignOwnedTableFunction();
+      result.parameters = {Value(JoinPrivileges(data->roles)), Value(data->role)};
+      break;
+    case HyleonRoleParseData::Kind::DropOwned:
+      result.function = HyleonDropOwnedTableFunction();
+      result.parameters = {Value(JoinPrivileges(data->roles))};
       break;
     case HyleonRoleParseData::Kind::DropRole:
       result.function = HyleonDropRoleTableFunction();
@@ -671,6 +897,8 @@ unique_ptr<ParserExtensionParseData> HyleonRoleParseData::Copy() const {
   copy->password_set = password_set;
   copy->password_null = password_null;
   copy->password = password;
+  copy->new_name = new_name;
+  copy->roles = roles;
   return copy;
 }
 
@@ -694,6 +922,12 @@ std::string HyleonRoleParseData::ToString() const {
              role;
     case Kind::AlterOwner:
       return "ALTER " + ObjectDescription(*this) + " OWNER TO " + role;
+    case Kind::RenameRole:
+      return "ALTER ROLE " + role + " RENAME TO " + new_name;
+    case Kind::ReassignOwned:
+      return "REASSIGN OWNED BY " + JoinPrivileges(roles) + " TO " + role;
+    case Kind::DropOwned:
+      return "DROP OWNED BY " + JoinPrivileges(roles);
     default:
       return "HYLEON ROLE";
   }
@@ -718,6 +952,9 @@ void RegisterHyleonRoleStatements(ExtensionLoader& loader) {
   loader.RegisterFunction(HyleonGrantPrivilegeTableFunction());
   loader.RegisterFunction(HyleonRevokePrivilegeTableFunction());
   loader.RegisterFunction(HyleonAlterOwnerTableFunction());
+  loader.RegisterFunction(HyleonRenameRoleTableFunction());
+  loader.RegisterFunction(HyleonReassignOwnedTableFunction());
+  loader.RegisterFunction(HyleonDropOwnedTableFunction());
 }
 
 }

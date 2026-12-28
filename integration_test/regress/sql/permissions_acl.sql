@@ -10,6 +10,11 @@ CREATE ROLE perm_acl_group;
 CREATE ROLE perm_acl_member LOGIN;
 CREATE ROLE perm_acl_owner LOGIN;
 CREATE ROLE perm_acl_grantee LOGIN;
+GRANT USAGE ON SCHEMA perm_acl_db.public TO perm_acl_writer;
+GRANT USAGE ON SCHEMA perm_acl_db.public TO perm_acl_truncator;
+GRANT USAGE ON SCHEMA perm_acl_db.public TO perm_acl_group;
+GRANT USAGE ON SCHEMA perm_acl_db.public TO perm_acl_owner;
+GRANT USAGE ON SCHEMA perm_acl_db.public TO perm_acl_grantee;
 
 SELECT has_database_privilege('perm_acl_reader', 'perm_acl_db', 'CONNECT') AS connect_before, has_database_privilege('perm_acl_reader', 'perm_acl_db', 'CREATE') AS create_before;
 GRANT CONNECT ON DATABASE perm_acl_db TO perm_acl_reader;
@@ -50,6 +55,14 @@ GRANT SELECT ON TABLE perm_acl_db.public.events TO perm_acl_reader;
 SELECT count(*) FROM perm_acl_db.public.events;
 SELECT has_table_privilege('perm_acl_reader', 'perm_acl_db.public.events', 'SELECT') AS can_select, has_table_privilege('perm_acl_reader', 'perm_acl_db.public.events', 'INSERT') AS can_insert;
 EXPLAIN SELECT count(*) FROM perm_acl_db.public.events \g /dev/null
+\c - hyleon
+REVOKE USAGE ON SCHEMA perm_acl_db.public FROM perm_acl_reader;
+\c - perm_acl_reader
+SELECT count(*) FROM perm_acl_db.public.events;
+EXPLAIN SELECT count(*) FROM perm_acl_db.public.events;
+\c - hyleon
+GRANT USAGE ON SCHEMA perm_acl_db.public TO perm_acl_reader;
+\c - perm_acl_reader
 INSERT INTO perm_acl_db.public.events VALUES (4, 'four');
 UPDATE perm_acl_db.public.events SET label = 'changed' WHERE id = 1;
 DELETE FROM perm_acl_db.public.events WHERE id = 2;

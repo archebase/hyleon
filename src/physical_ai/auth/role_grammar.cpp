@@ -134,6 +134,43 @@ void GatherOptionTokens(PEGTransformer& transformer, ParseResult& result, Option
   }
 }
 
+std::string RoleTargetText(ParseResult& result) {
+  switch (result.type) {
+    case ParseResultType::KEYWORD:
+      return hyleon::pgwire::UnfoldAscii(result.Cast<KeywordParseResult>().keyword);
+    case ParseResultType::IDENTIFIER:
+      return result.Cast<IdentifierParseResult>().identifier.GetIdentifierName();
+    case ParseResultType::LIST: {
+      auto& list = result.Cast<ListParseResult>();
+      for (auto& child : list.GetChildren()) {
+        auto text = RoleTargetText(child.get());
+        if (!text.empty()) {
+          return text;
+        }
+      }
+      return {};
+    }
+    case ParseResultType::OPTIONAL: {
+      auto& optional = result.Cast<OptionalParseResult>();
+      return optional.HasResult() ? RoleTargetText(optional.GetResult()) : std::string();
+    }
+    case ParseResultType::CHOICE:
+      return RoleTargetText(result.Cast<ChoiceParseResult>().GetResult());
+    case ParseResultType::REPEAT: {
+      auto& repeat = result.Cast<RepeatParseResult>();
+      for (auto& child : repeat.GetChildren()) {
+        auto text = RoleTargetText(child.get());
+        if (!text.empty()) {
+          return text;
+        }
+      }
+      return {};
+    }
+    default:
+      return {};
+  }
+}
+
 void SetRoleBoolean(std::optional<bool>& target, bool value, const char* clause) {
   if (target.has_value()) {
     throw ParserException("conflicting or redundant %s clauses", clause);
@@ -261,12 +298,59 @@ arena_ptr<TransformResultValue> FinalizeAlterRole(PEGTransformer& transformer,
   }
   auto data = make_uniq<HyleonRoleParseData>();
   data->kind = HyleonRoleParseData::Kind::AlterRole;
-  data->role = transformer.Transform<std::string>(list, 2);
+  data->role = RoleTargetText(list.GetChild(2));
   data->can_login = options.can_login;
   data->superuser = options.superuser;
   data->password_set = options.password_seen && !options.password_null;
   data->password_null = options.password_null;
   data->password = std::move(options.password);
+  return MakeRoleStatement(transformer, std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeRoleNameList(PEGTransformer& transformer,
+                                                     ParseResult& parse_result) {
+  auto& outer = parse_result.Cast<ListParseResult>();
+  ParseResult* list = &outer;
+  if (outer.GetChildren().size() == 1) {
+    list = &outer.GetChild(0);
+  }
+  vector<string> roles;
+  if (list->type == ParseResultType::LIST) {
+    for (auto& child : PEGTransformerFactory::ExtractParseResultsFromList(*list)) {
+      roles.push_back(transformer.Transform<std::string>(child.get()));
+    }
+  } else {
+    roles.push_back(transformer.Transform<std::string>(*list));
+  }
+  return transformer.MakeResult<vector<string>>(std::move(roles));
+}
+
+arena_ptr<TransformResultValue> FinalizeRenameRole(PEGTransformer& transformer,
+                                                   ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonRoleParseData>();
+  data->kind = HyleonRoleParseData::Kind::RenameRole;
+  data->role = transformer.Transform<std::string>(list, 2);
+  data->new_name = transformer.Transform<std::string>(list, 5);
+  return MakeRoleStatement(transformer, std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeReassignOwned(PEGTransformer& transformer,
+                                                      ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonRoleParseData>();
+  data->kind = HyleonRoleParseData::Kind::ReassignOwned;
+  data->roles = transformer.Transform<vector<string>>(list, 3);
+  data->role = transformer.Transform<std::string>(list, 5);
+  return MakeRoleStatement(transformer, std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeDropOwned(PEGTransformer& transformer,
+                                                  ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonRoleParseData>();
+  data->kind = HyleonRoleParseData::Kind::DropOwned;
+  data->roles = transformer.Transform<vector<string>>(list, 3);
   return MakeRoleStatement(transformer, std::move(data));
 }
 
@@ -505,8 +589,22 @@ std::vector<GrammarChange> HyleonRoleGrammarChanges() {
       "HyleonCreateUserStatement <- 'CREATE' 'USER' Identifier 'WITH'? HyleonRoleOption*",
       StartHyleonRule<FinalizeCreateUser>));
   changes.push_back(GrammarChange::AddRule(
-      "HyleonAlterRoleStatement <- 'ALTER' 'ROLE' Identifier 'WITH'? HyleonRoleOption*",
+      "HyleonAlterRoleName <- Identifier / 'CURRENT_USER' / 'SESSION_USER'"));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonAlterRoleStatement <- 'ALTER' 'ROLE' HyleonAlterRoleName 'WITH'? HyleonRoleOption*",
       StartHyleonRule<FinalizeAlterRole>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonAlterRoleRenameStatement <- 'ALTER' 'ROLE' Identifier 'RENAME' 'TO' Identifier",
+      StartHyleonRule<FinalizeRenameRole>));
+  changes.push_back(GrammarChange::AddRule("HyleonRoleNameList <- List(Identifier)",
+                                           StartHyleonRule<FinalizeRoleNameList>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonReassignOwnedStatement <- 'REASSIGN' 'OWNED' 'BY' HyleonRoleNameList 'TO' "
+      "Identifier",
+      StartHyleonRule<FinalizeReassignOwned>));
+  changes.push_back(
+      GrammarChange::AddRule("HyleonDropOwnedStatement <- 'DROP' 'OWNED' 'BY' HyleonRoleNameList",
+                             StartHyleonRule<FinalizeDropOwned>));
   changes.push_back(GrammarChange::AddRule(
       "HyleonDropRoleStatement <- 'DROP' 'ROLE' Identifier HyleonDropBehaviorTail?",
       StartHyleonRule<FinalizeDropRole>));
@@ -608,8 +706,11 @@ std::vector<GrammarChange> HyleonRoleGrammarChanges() {
                                  "HyleonGrantDatabasePrivilegeStatement",
                                  "HyleonRevokeRoleStatement",
                                  "HyleonGrantRoleStatement",
+                                 "HyleonDropOwnedStatement",
+                                 "HyleonReassignOwnedStatement",
                                  "HyleonDropRoleStatement",
                                  "HyleonAlterRoleStatement",
+                                 "HyleonAlterRoleRenameStatement",
                                  "HyleonCreateUserStatement",
                                  "HyleonCreateRoleStatement"}) {
     changes.push_back(GrammarChange::PrependChoice("Statement", rule));

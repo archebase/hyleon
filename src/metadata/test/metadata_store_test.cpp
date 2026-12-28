@@ -4320,6 +4320,117 @@ void RunRoleDependencyContract(MetadataStore& store) {
   REQUIRE((store.PurgeCatalog("dep_grant_catalog") == WriteResult::Changed));
 }
 
+void RunRoleMaintenanceContract(MetadataStore& store) {
+  Stamp("role maintenance");
+  RoleInfo old_role;
+  old_role.name = "maint_old";
+  REQUIRE((store.CreateRole(old_role) == WriteResult::Changed));
+  RoleInfo new_role;
+  new_role.name = "maint_new";
+  REQUIRE((store.CreateRole(new_role) == WriteResult::Changed));
+  RoleInfo grantee;
+  grantee.name = "maint_grantee";
+  REQUIRE((store.CreateRole(grantee) == WriteResult::Changed));
+  RoleInfo group;
+  group.name = "maint_group";
+  REQUIRE((store.CreateRole(group) == WriteResult::Changed));
+
+  RoleInfo renamed;
+  REQUIRE((store.RenameRole("maint_old", "maint_renamed", renamed) == WriteResult::Changed));
+  REQUIRE((renamed.id == old_role.id));
+  REQUIRE((renamed.name == "maint_renamed"));
+  REQUIRE(!store.GetRole("maint_old", renamed));
+  REQUIRE(store.GetRole("maint_renamed", renamed));
+  REQUIRE((store.RenameRole("maint_renamed", "maint_new", renamed) == WriteResult::Duplicate));
+  REQUIRE((store.RenameRole("maint_missing", "maint_other", renamed) == WriteResult::NotFound));
+  REQUIRE((store.RenameRole("maint_renamed", "maint_renamed", renamed) == WriteResult::Unchanged));
+
+  CatalogInfo catalog;
+  REQUIRE((store.CreateCatalog("maint_catalog", "/data/maint", CatalogStorage::Local,
+                               CatalogOwnership::Managed, "", catalog,
+                               old_role.id) == WriteResult::Changed));
+  SchemaInfo schema;
+  REQUIRE((store.CreateSchema(catalog.id, "public", "public", schema, old_role.id) ==
+           WriteResult::Changed));
+  TableInfo table;
+  REQUIRE((store.CreateTable(schema.id, "events", "/data/maint/events.lance", "s1", table,
+                             old_role.id) == WriteResult::Changed));
+  REQUIRE((store.GrantPrivilege({"table", table.id, grantee.id, "SELECT", old_role.id}) ==
+           WriteResult::Changed));
+  RoleMemberInfo membership;
+  REQUIRE((store.GrantRole(group.id, grantee.id, old_role.id, membership) == WriteResult::Changed));
+  REQUIRE((store.ReassignOwned(old_role.id, new_role.id) == WriteResult::Changed));
+  REQUIRE((store.ReassignOwned(old_role.id, new_role.id) == WriteResult::Unchanged));
+  REQUIRE(store.GetCatalog("maint_catalog", catalog));
+  REQUIRE((catalog.owner_id == new_role.id));
+  REQUIRE(store.GetSchema(catalog.id, "public", schema));
+  REQUIRE((schema.owner_id == new_role.id));
+  REQUIRE(store.GetTable(schema.id, "events", table));
+  REQUIRE((table.owner_id == new_role.id));
+  auto privileges = store.ListPrivileges("table", table.id);
+  REQUIRE((privileges.size() == 1));
+  REQUIRE((privileges[0].grantor_id == new_role.id));
+  auto members = store.ListRoleMembers();
+  REQUIRE((members.size() == 1));
+  REQUIRE((members[0].grantor_id == new_role.id));
+  REQUIRE((store.DropRole("maint_renamed") == WriteResult::Changed));
+
+  RoleInfo disposable;
+  disposable.name = "maint_disposable";
+  REQUIRE((store.CreateRole(disposable) == WriteResult::Changed));
+  CatalogInfo owned_catalog;
+  REQUIRE((store.CreateCatalog("maint_drop_catalog", "/data/maint-drop", CatalogStorage::Local,
+                               CatalogOwnership::Managed, "", owned_catalog,
+                               new_role.id) == WriteResult::Changed));
+  SchemaInfo owned_schema;
+  REQUIRE((store.CreateSchema(owned_catalog.id, "public", "public", owned_schema, new_role.id) ==
+           WriteResult::Changed));
+  TableInfo owned_table;
+  REQUIRE((store.CreateTable(owned_schema.id, "events", "/data/maint-drop/events.lance", "s1",
+                             owned_table, disposable.id) == WriteResult::Changed));
+  REQUIRE((store.GrantPrivilege({"catalog", owned_catalog.id, grantee.id, "CONNECT",
+                                 disposable.id}) == WriteResult::Changed));
+  REQUIRE((store.DropOwned(disposable.id) == WriteResult::Changed));
+  REQUIRE(store.GetCatalog("maint_drop_catalog", owned_catalog));
+  REQUIRE((owned_catalog.owner_id == new_role.id));
+  REQUIRE(!store.GetTableById(owned_table.id, owned_table));
+  REQUIRE(store.ListPrivileges("catalog", owned_catalog.id).empty());
+  REQUIRE((store.DropRole("maint_disposable") == WriteResult::Changed));
+
+  RoleInfo schema_owner;
+  schema_owner.name = "maint_schema_owner";
+  REQUIRE((store.CreateRole(schema_owner) == WriteResult::Changed));
+  SchemaInfo disposable_schema;
+  REQUIRE((store.CreateSchema(owned_catalog.id, "owned_schema", "owned_schema", disposable_schema,
+                              schema_owner.id) == WriteResult::Changed));
+  TableInfo schema_table;
+  REQUIRE((store.CreateTable(disposable_schema.id, "events", "/data/maint-drop/schema.lance", "s1",
+                             schema_table, schema_owner.id) == WriteResult::Changed));
+  REQUIRE((store.DropOwned(schema_owner.id) == WriteResult::Changed));
+  REQUIRE(!store.GetSchema(owned_catalog.id, "owned_schema", disposable_schema));
+  REQUIRE(!store.GetTableById(schema_table.id, schema_table));
+  REQUIRE(store.GetCatalog("maint_drop_catalog", owned_catalog));
+  REQUIRE((store.DropRole("maint_schema_owner") == WriteResult::Changed));
+
+  RoleInfo received;
+  received.name = "maint_received";
+  REQUIRE((store.CreateRole(received) == WriteResult::Changed));
+  REQUIRE((store.GrantPrivilege({"table", table.id, received.id, "SELECT", new_role.id}) ==
+           WriteResult::Changed));
+  REQUIRE((store.DropOwned(received.id) == WriteResult::Changed));
+  REQUIRE(store.ListPrivilegesForRole(received.id).empty());
+  REQUIRE(store.GetTableById(table.id, table));
+  REQUIRE((store.DropRole("maint_received") == WriteResult::Changed));
+
+  REQUIRE((store.DropCatalog("maint_catalog") == WriteResult::Changed));
+  REQUIRE((store.PurgeCatalog("maint_catalog") == WriteResult::Changed));
+  REQUIRE((store.DropCatalog("maint_drop_catalog") == WriteResult::Changed));
+  REQUIRE((store.PurgeCatalog("maint_drop_catalog") == WriteResult::Changed));
+  REQUIRE((store.DropRole("maint_group") == WriteResult::Changed));
+  REQUIRE((store.DropRole("maint_new") == WriteResult::Changed));
+  REQUIRE((store.DropRole("maint_grantee") == WriteResult::Changed));
+}
+
 void RunSuite(hyleon::metadata::MetadataStore& store) {
   Stamp("initialize");
   store.Initialize();
@@ -4329,6 +4440,7 @@ void RunSuite(hyleon::metadata::MetadataStore& store) {
   RunRoleAndMembershipContract(store);
   RunPrivilegeAndOwnershipContract(store);
   RunRoleDependencyContract(store);
+  RunRoleMaintenanceContract(store);
   RunCatalogLifecycle(store);
   RunCatalogLookupById(store);
   RunSchemaAndTableLifecycle(store);
