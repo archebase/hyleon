@@ -46,10 +46,12 @@
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/transaction/transaction.hpp"
 
+#include "../auth/access_control.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "exception_runner.hpp"
 #include "json_support.hpp"
@@ -156,7 +158,6 @@ string RestTablePrefixedId(const string& prefix, const string& leaf_id) {
 }
 
 }
-
 namespace {
 
 LanceNamespaceTarget ResolveRestNamespaceTarget(ClientContext& context,
@@ -165,7 +166,6 @@ LanceNamespaceTarget ResolveRestNamespaceTarget(ClientContext& context,
 }
 
 }
-
 struct LanceRestTableId {
   string table_id;
   bool exists = false;
@@ -299,7 +299,6 @@ void DropDirectoryNamespaceTable(const LanceDirectoryNamespaceConfig& ns,
 }
 
 }
-
 struct LanceNamespaceTableDataset {
   string table_name;
   string dataset_path;
@@ -494,7 +493,6 @@ void ClearAllPendingCatalogEntries(transaction_t txid) {
 }
 
 }
-
 void InvalidateMaterializedTableEntry(ClientContext& context, SchemaCatalogEntry& schema,
                                       const Identifier& table_name) {
   (void)context;
@@ -711,7 +709,6 @@ void PopulateLanceTableColumnsFromJsonSchema(ClientContext& context, const strin
 }
 
 }
-
 class LanceRestNamespaceDefaultGenerator : public DefaultGenerator {
 public:
   LanceRestNamespaceDefaultGenerator(Catalog& catalog, SchemaCatalogEntry& schema,
@@ -936,7 +933,6 @@ shared_ptr<LanceDirectoryNamespaceConfig> MakeSchemaDirectoryNamespace(
 }
 
 }
-
 struct LanceCreateTableSetup {
   string dataset_path;
   vector<string> option_keys;
@@ -974,7 +970,8 @@ void CleanupFailedMemWalDataset(ClientContext& context, const LanceCreateTableSe
     LanceInvalidateColumnStatsForPath(setup.dataset_path);
   } catch (const std::exception& error) {
     DUCKDB_LOG_WARNING(context,
-                       "hyleon: failed to clean up the dataset whose MemWAL initialization failed "
+                       "hyleon: failed to clean up the dataset whose MemWAL "
+                       "initialization failed "
                        "at %s: %s",
                        setup.dataset_path, error.what());
   }
@@ -1001,10 +998,11 @@ void PersistCreateTableDefaultsAndConstraints(ClientContext& context, CreateTabl
     auto dataset = LanceOpenResolvedDataset(context, setup.dataset_path, setup.option_keys,
                                             setup.option_values);
     if (!dataset) {
-      throw IOException(LanceSuccessText(
-          "Failed to reopen the Lance dataset to store the table defaults and constraints: " +
-              setup.dataset_path,
-          LanceErrorText(LanceConsumeLastError())));
+      throw IOException(
+          LanceSuccessText("Failed to reopen the Lance dataset to store the "
+                           "table defaults and constraints: " +
+                               setup.dataset_path,
+                           LanceErrorText(LanceConsumeLastError())));
     }
     for (const auto& col : create_info.columns.Logical()) {
       if (!col.HasDefaultValue()) {
@@ -1056,7 +1054,6 @@ CopyInfo BuildLanceCreateTableAsCopyInfo(const LanceCreateTableAsTarget& target,
 }
 
 }
-
 class LanceSchemaEntry final : public DuckSchemaEntry {
 public:
   LanceSchemaEntry(Catalog& catalog, CreateSchemaInfo& info,
@@ -1176,6 +1173,10 @@ public:
 
     auto& context = transaction.GetContext();
     CheckWritable("ALTER TABLE");
+    RequireLanceTableOwner(context, lance_entry->RegistryTableId(),
+                           catalog.GetName().GetIdentifierName(),
+                           lance_entry->ParentSchema().name.GetIdentifierName(),
+                           lance_entry->name.GetIdentifierName(), "ALTER TABLE");
     if (info.type == AlterType::CHANGE_OWNERSHIP) {
       CheckLanceStatementIsAutoCommit(context);
       auto system_tx = CatalogTransaction::GetSystemTransaction(catalog.GetDatabase());
@@ -1262,6 +1263,9 @@ public:
       return;
     }
     CheckWritable("DROP TABLE");
+    RequireLanceTableOwner(context, lance_entry->RegistryTableId(),
+                           catalog.GetName().GetIdentifierName(), name.GetIdentifierName(),
+                           lance_entry->name.GetIdentifierName(), "DROP TABLE");
     auto cache_key = LanceBuildDatasetCacheKeyForTable(context, *lance_entry);
     auto existing_type = existing_entry->type;
 
@@ -1323,6 +1327,13 @@ public:
       throw NotImplementedException("Lance ATTACH TYPE LANCE does not support TEMPORARY tables");
     }
     auto& context = transaction.GetContext();
+    const auto catalog_name = catalog.GetName().GetIdentifierName();
+    const auto schema_name = name.GetIdentifierName();
+    const int64_t schema_id =
+        IsRegistryBacked() ? RegistrySchemaId()
+                           : ResolveLanceMetadataSchemaId(context, catalog_name, schema_name);
+    RequireLanceSchemaCreate(context, schema_id, catalog_name, schema_name, "CREATE TABLE");
+    const int64_t owner_id = hyleon::auth::CurrentRoleId(context).value_or(0);
     const bool registry_tx = IsRegistryBacked() && !context.transaction.IsAutoCommit();
     if (!registry_tx) {
       CheckLanceStatementIsAutoCommit(context);
@@ -1411,13 +1422,14 @@ public:
         hyleon::metadata::RequireChanged(
             LanceRegistryReplaceTable(*RegistryCatalog(), RegistrySchemaId(),
                                       setup.registry_table_name, setup.registry_location, string(),
-                                      created),
+                                      created, owner_id),
             hyleon::metadata::WriteExpectation{hyleon::metadata::WriteOp::kCreate, "table",
                                                setup.registry_table_name});
       } else {
         hyleon::metadata::RequireChanged(
             LanceRegistryCreateTable(*RegistryCatalog(), RegistrySchemaId(),
-                                     setup.registry_table_name, setup.registry_location, created),
+                                     setup.registry_table_name, setup.registry_location, created,
+                                     owner_id),
             hyleon::metadata::WriteExpectation{hyleon::metadata::WriteOp::kCreate, "table",
                                                setup.registry_table_name});
       }
@@ -1448,6 +1460,11 @@ private:
 public:
   void InvalidateTableEntryDefaults() {
     InvalidateTableDefaults();
+  }
+  void InvalidateSnapshotEntries() {
+    lock_guard<mutex> const guard(snapshot_entries_lock);
+    snapshot_entries.clear();
+    snapshot_name_entries.clear();
   }
 
 private:
@@ -1887,7 +1904,8 @@ public:
     auto& base = info.Base().Cast<CreateTableInfo>();
     if (base.partition_keys.size() > 1) {
       return {ExceptionType::NOT_IMPLEMENTED,
-              "only one partition column is supported for RANGE partitioned tables"};
+              "only one partition column is supported for RANGE partitioned "
+              "tables"};
     }
     if (!base.partition_keys.empty()) {
       if (base.partition_keys[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
@@ -1916,7 +1934,8 @@ public:
           continue;
         }
         return {ExceptionType::CATALOG,
-                "location is only supported for a catalog registered by CREATE DATABASE, "
+                "location is only supported for a catalog registered by CREATE "
+                "DATABASE, "
                 "where a table is the row that records it"};
       }
       if (!hyleon::pgwire::EqualFold(entry.first, "data_storage_version")) {
@@ -1961,6 +1980,14 @@ public:
   PhysicalOperator& PlanCreateTableAs(ClientContext& context, PhysicalPlanGenerator& planner,
                                       LogicalCreateTable& op, PhysicalOperator& plan) override {
     CheckWritable("CREATE TABLE AS");
+    const auto catalog_name = GetName().GetIdentifierName();
+    const auto schema_name = op.schema.name.GetIdentifierName();
+    auto* lance_target_schema = dynamic_cast<LanceSchemaEntry*>(&op.schema);
+    const int64_t schema_id =
+        lance_target_schema != nullptr && lance_target_schema->IsRegistryBacked()
+            ? lance_target_schema->RegistrySchemaId()
+            : ResolveLanceMetadataSchemaId(context, catalog_name, schema_name);
+    RequireLanceSchemaCreate(context, schema_id, catalog_name, schema_name, "CREATE TABLE AS");
     if (!registry) {
       CheckLanceStatementIsAutoCommit(context);
     }
@@ -2092,6 +2119,11 @@ public:
       ThrowUnsafeLanceName("schema", schema_name);
     }
     CheckWritable("CREATE SCHEMA");
+    const auto catalog_name = GetName().GetIdentifierName();
+    const int64_t catalog_id =
+        registry ? registry->catalog_id
+                 : ResolveLanceMetadataCatalogId(transaction.GetContext(), catalog_name);
+    RequireLanceCatalogCreate(transaction.GetContext(), catalog_id, catalog_name, "CREATE SCHEMA");
     if (info.SchemaName().GetIdentifierName() == LANCE_DEFAULT_SCHEMA) {
       if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
         return nullptr;
@@ -2242,12 +2274,13 @@ public:
     }
     if (info.cascade) {
       throw NotImplementedException(
-          "DROP SCHEMA does not take CASCADE: it always tombstones the schema and every table in "
-          "it, keeping the datasets. Use PURGE SCHEMA to delete the datasets a drop left behind");
+          "DROP SCHEMA does not take CASCADE: it always tombstones the schema "
+          "and every table in "
+          "it, keeping the datasets. Use PURGE SCHEMA to delete the datasets a "
+          "drop left behind");
     }
-    if (IsReadOnly()) {
-      CheckWritable("DROP SCHEMA");
-    }
+    CheckWritable("DROP SCHEMA");
+    hyleon::auth::RequireSuperuser(context, "DROP SCHEMA");
     if (registry) {
       const auto& schema_name = name.GetIdentifierName();
       hyleon::metadata::SchemaInfo row;
@@ -2264,7 +2297,6 @@ public:
       return;
     }
     CheckLanceStatementIsAutoCommit(context);
-    CheckWritable("DROP SCHEMA");
     auto transaction = CatalogTransaction::GetSystemTransaction(GetDatabase());
     auto existing_entry = GetSchemaCatalogSet().GetEntry(transaction, name);
     if (!DropMaterializedEntry(GetSchemaCatalogSet(), transaction, name, info.cascade,
@@ -2708,7 +2740,6 @@ private:
 };
 
 }
-
 PhysicalOperator& LanceCatalog::PlanRemoteCreateTableAs(
     ClientContext& context, PhysicalPlanGenerator& planner, LogicalCreateTable& op,
     PhysicalOperator& plan, CreateTableInfo& create_info, const string& data_storage_version) {
@@ -2862,7 +2893,6 @@ void CheckLanceCatalogWritable(Catalog& catalog, const string& operation) {
 }
 
 }
-
 void LanceSchemaEntry::CheckWritable(const string& operation) {
   CheckLanceCatalogWritable(catalog, operation);
 }
@@ -2907,22 +2937,26 @@ PhysicalOperator& LanceCatalog::PlanDelete(ClientContext& context, PhysicalPlanG
   return PlanLanceDelete(context, planner, op, &plan);
 }
 
-void LanceRenameTable([[maybe_unused]] ClientContext& context, LanceSchemaEntry& schema_entry,
-                      AlterInfo& info) {
+void LanceRenameTable(ClientContext& context, LanceSchemaEntry& schema_entry, AlterInfo& info) {
   auto& rename = info.Cast<RenameTableInfo>();
   const auto& table_name = rename.GetQualifiedName().Name().GetIdentifierName();
   if (!schema_entry.IsRegistryBacked()) {
     auto* catalog = dynamic_cast<LanceCatalog*>(&schema_entry.catalog);
     if (catalog != nullptr && catalog->IsRemoteNamespace()) {
       throw NotImplementedException(
-          "Cannot rename \"%s\": this catalog is a remote namespace, where renaming a table is the "
-          "operation of the service that owns it. Hyleon renames a table when the row that records "
-          "it is its own, which is what a catalog registered by CREATE DATABASE gives it",
+          "Cannot rename \"%s\": this catalog is a remote namespace, where "
+          "renaming a table is the "
+          "operation of the service that owns it. Hyleon renames a table when "
+          "the row that records "
+          "it is its own, which is what a catalog registered by CREATE "
+          "DATABASE gives it",
           table_name);
     }
     throw NotImplementedException(
-        "Cannot rename \"%s\": this catalog is a directory namespace, where a table name is the "
-        "dataset directory below the catalog root. Renaming without moving data needs a catalog "
+        "Cannot rename \"%s\": this catalog is a directory namespace, where a "
+        "table name is the "
+        "dataset directory below the catalog root. Renaming without moving "
+        "data needs a catalog "
         "registered by CREATE DATABASE, whose tables are rows of the registry",
         table_name);
   }
@@ -2936,6 +2970,9 @@ void LanceRenameTable([[maybe_unused]] ClientContext& context, LanceSchemaEntry&
     throw CatalogException::MissingEntry(CatalogType::TABLE_ENTRY, rename.GetQualifiedName().Name(),
                                          string());
   }
+  RequireLanceTableOwner(context, row.id, schema_entry.catalog.GetName().GetIdentifierName(),
+                         schema_entry.name.GetIdentifierName(), table_name,
+                         "ALTER TABLE ... RENAME TO");
   auto lookup_transaction = CatalogTransaction(schema_entry.catalog, context);
   auto existing = schema_entry.LookupEntry(
       lookup_transaction, EntryLookupInfo(CatalogType::TABLE_ENTRY, rename.GetQualifiedName()));
@@ -2975,13 +3012,15 @@ shared_ptr<LanceRegistryCatalog> ResolveLanceAttachRegistry(ClientContext& conte
   LanceRegistryCatalog registered;
   if (!TryReadLanceRegistryCatalogById(context, catalog_id, registered)) {
     throw InvalidInputException(
-        "The metadata store does not hold catalog %lld, so its tables cannot be listed",
+        "The metadata store does not hold catalog "
+        "%lld, so its tables cannot be listed",
         catalog_id);
   }
   if (NormalizeLanceStorageLocation(registered.location) !=
       NormalizeLanceStorageLocation(attach_path)) {
     throw InvalidInputException(
-        "Catalog %s is registered at %s, not at %s; a catalog is attached at the location it is "
+        "Catalog %s is registered at %s, not at %s; a "
+        "catalog is attached at the location it is "
         "registered with",
         registered.name, registered.location, attach_path);
   }
@@ -3036,7 +3075,8 @@ void ProbeLanceNamespaceForAttach(ClientContext& context,
     read_only = true;
     read_only_reason = "the namespace at " + endpoint_options.endpoint + " did not answer (" +
                        list_error +
-                       "), so the catalog is served read only and nothing is known about what it "
+                       "), so the catalog is served read only and nothing is "
+                       "known about what it "
                        "can do";
   }
 }
@@ -3056,7 +3096,8 @@ void FinalizeLanceRegistryCatalog(ClientContext& context, LanceCatalog& catalog,
       !hyleon::metadata::ChangedOrRevived(
           LanceRegistryCreateSchema(registry, LANCE_DEFAULT_SCHEMA, string(), default_schema))) {
     throw IOException(
-        "Cannot attach %s: the default schema %s could not be recorded in the metadata store",
+        "Cannot attach %s: the default schema %s could not be "
+        "recorded in the metadata store",
         registry.name, LANCE_DEFAULT_SCHEMA);
   }
   LanceRegistryAdoptExistingLayout(context, registry);
@@ -3158,7 +3199,6 @@ unique_ptr<Catalog> LanceStorageAttach(
 }
 
 }
-
 struct LancePendingAppend {
   string path;
   string metadata_path;
@@ -3216,7 +3256,8 @@ string DescribeLanceCommitFailure(const string& path) {
 string DescribeLancePartialCommit(const vector<LancePendingAppend>& appends,
                                   const LanceCommitProgress& progress) {
   string message =
-      "This transaction commits one Lance dataset per commit and cannot roll back a commit that "
+      "This transaction commits one Lance dataset per commit and "
+      "cannot roll back a commit that "
       "already went through.";
   if (progress.committed_count == 0) {
     message += " No dataset was committed.";
@@ -3419,7 +3460,6 @@ MANAGER& RequireTransactionManager(ClientContext& context, Catalog& catalog,
 }
 
 }
-
 class LanceTransactionManager final : public DuckTransactionManager {
 public:
   explicit LanceTransactionManager(AttachedDatabase& db) : DuckTransactionManager(db) {}
@@ -3865,6 +3905,7 @@ public:
       operation.location = location;
       operation.path = participant.path;
       operation.dataset_version = dataset_version;
+      operation.owner_id = hyleon::auth::CurrentRoleId(context).value_or(0);
     });
     state->tables.emplace(table_id, NewTableWriteState(participant, path));
     return table_id;
@@ -4011,6 +4052,7 @@ public:
                          operation.catalog_id = catalog_id;
                          operation.name = name;
                          operation.location = location;
+                         operation.owner_id = hyleon::auth::CurrentRoleId(context).value_or(0);
                        });
     return schema_id;
   }
@@ -4421,10 +4463,11 @@ private:
     if (committed.empty()) {
       return failure;
     }
-    failure.Merge(ErrorData(TransactionException(
-        "Rolled back without reverting the Lance commit that already went through. Committed: " +
-        StringUtil::Join(committed, ", ") +
-        ". Not committed: " + StringUtil::Join(not_committed, ", ") + ".")));
+    failure.Merge(ErrorData(
+        TransactionException("Rolled back without reverting the Lance commit that already went "
+                             "through. Committed: " +
+                             StringUtil::Join(committed, ", ") +
+                             ". Not committed: " + StringUtil::Join(not_committed, ", ") + ".")));
     return failure;
   }
 
@@ -4437,10 +4480,11 @@ private:
     for (const auto& pending : appends) {
       paths.push_back(pending.path);
     }
-    return {TransactionException(
-        "The Lance commit went through, but the surrounding database transaction did not. "
-        "Committed: " +
-        StringUtil::Join(paths, ", ") + ".")};
+    return {
+        TransactionException("The Lance commit went through, but the "
+                             "surrounding database transaction did not. "
+                             "Committed: " +
+                             StringUtil::Join(paths, ", ") + ".")};
   }
 
   vector<LancePendingAppend> TakePendingAppends(transaction_t txid) {
@@ -4499,7 +4543,6 @@ LanceTransactionManager& RequireLanceManager(ClientContext& context, Catalog& ca
 }
 
 }
-
 void RegisterLanceStorage(DBConfig& config) {
   auto ext = make_uniq<StorageExtension>();
   ext->attach = LanceStorageAttach;
@@ -4842,7 +4885,6 @@ LanceRestNamespaceCreatedTable LanceCreateRestNamespaceTableSeam(
 }
 
 }
-
 bool CleanupLanceVersions(ClientContext& context, const string& path,
                           const vector<uint64_t>& versions, int64_t* out_latest_version) {
   if (versions.empty()) {
@@ -4992,7 +5034,6 @@ bool CompactMemWalForGc(ClientContext& context, hyleon::metadata::MetadataStore&
 }
 
 }
-
 void LanceRunTransactionGc(ClientContext& context, hyleon::metadata::MetadataStore& store) {
   const auto now_epoch = std::chrono::duration_cast<std::chrono::seconds>(
                              std::chrono::system_clock::now().time_since_epoch())
@@ -5149,6 +5190,36 @@ void LanceRunTransactionGc(ClientContext& context, hyleon::metadata::MetadataSto
     }
   } catch (...) {
     return;
+  }
+}
+
+void DropLanceMaterializedTableEntry(ClientContext& context, const std::string& catalog_name,
+                                     const std::string& schema_name,
+                                     const std::string& table_name) {
+  DropMaterializedTableEntry(context, {catalog_name, schema_name, table_name});
+  auto& catalog = Catalog::GetCatalog(context, Identifier(catalog_name));
+  EntryLookupInfo const lookup(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(schema_name)));
+  auto schema_entry = catalog.GetSchema(context, lookup, OnEntryNotFound::RETURN_NULL);
+  if (schema_entry) {
+    if (auto* lance_schema = dynamic_cast<LanceSchemaEntry*>(schema_entry.get())) {
+      lance_schema->InvalidateSnapshotEntries();
+    }
+  }
+}
+
+void DropLanceMaterializedSchemaEntry(ClientContext& context, const std::string& catalog_name,
+                                      const std::string& schema_name) {
+  auto& catalog = Catalog::GetCatalog(context, Identifier(catalog_name));
+  auto* duck_catalog = dynamic_cast<DuckCatalog*>(&catalog);
+  if (duck_catalog == nullptr) {
+    return;
+  }
+  auto& set = duck_catalog->GetSchemaCatalogSet();
+  auto transaction = CatalogTransaction(catalog.GetDatabase(), SYSTEM_TRANSACTION_TIMESTAMP,
+                                        VisibilityBound::IncludingUncommitted());
+  auto existing = set.GetEntry(transaction, Identifier(schema_name));
+  if (existing) {
+    DropMaterializedEntry(set, transaction, Identifier(schema_name), false, true, existing);
   }
 }
 

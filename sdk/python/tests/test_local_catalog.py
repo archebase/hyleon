@@ -6,7 +6,7 @@ import hyleon
 
 
 def _create_catalog(connection, lake):
-    connection.sql(f"CREATE DATABASE IF NOT EXISTS exp PATH '{lake}'")
+    connection.sql(f"CREATE DATABASE IF NOT EXISTS exp LOCATION '{lake}'")
     connection.sql("USE exp")
     connection.sql("CREATE SCHEMA IF NOT EXISTS s")
     connection.sql("CREATE TABLE IF NOT EXISTS s.msg (seq BIGINT, kind VARCHAR, payload BLOB)")
@@ -29,6 +29,8 @@ def test_reopen_catalog_read_only_without_catalog_id(tmp_path, library_path, pre
         metadata_path=str(metadata),
         temp_directory=str(tmp_path / "tmp"),
         threads=1,
+        role="hyleon",
+        password="hyleon-local-password",
         library_path=library_path,
     )
     try:
@@ -41,6 +43,8 @@ def test_reopen_catalog_read_only_without_catalog_id(tmp_path, library_path, pre
         metadata_path=str(metadata),
         temp_directory=str(tmp_path / "tmp"),
         threads=1,
+        role="hyleon",
+        password="hyleon-local-password",
         catalogs=[{"name": "exp", "location": str(lake), "read_only": True}],
         library_path=library_path,
     )
@@ -56,7 +60,7 @@ def test_reopen_catalog_read_only_without_catalog_id(tmp_path, library_path, pre
 
 def test_catalog_listing_matches_attached_catalog(tmp_path, local_connection):
     lake = tmp_path / "listed.lance"
-    local_connection.sql(f"CREATE DATABASE IF NOT EXISTS listed PATH '{lake}'")
+    local_connection.sql(f"CREATE DATABASE IF NOT EXISTS listed LOCATION '{lake}'")
     local_connection.sql("USE listed")
     local_connection.sql("CREATE SCHEMA IF NOT EXISTS s")
     local_connection.sql("CREATE TABLE IF NOT EXISTS s.t (a INTEGER)")

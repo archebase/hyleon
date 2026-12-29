@@ -10,6 +10,7 @@
 #include "duckdb/planner/operator/logical_insert.hpp"
 
 #include "lance_arrow_compat.hpp"
+#include "lance_authorization.hpp"
 #include "lance_common.hpp"
 #include "lance_dataset_cache.hpp"
 #include "lance_ffi.hpp"
@@ -112,8 +113,8 @@ public:
     return false;
   }
 
-  unique_ptr<GlobalSinkState> GetGlobalSinkState(
-      [[maybe_unused]] ClientContext& context) const override {
+  unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext& context) const override {
+    LanceAuthorizeTableWrite(context, table, "INSERT", "INSERT");
     return make_uniq<LanceInsertGlobalState>(table, column_names, column_types);
   }
 

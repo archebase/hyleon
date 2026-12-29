@@ -21,7 +21,11 @@ namespace {
 using hyleon::pgwire::Base64Decode;
 using hyleon::pgwire::Base64Encode;
 using hyleon::pgwire::ConstantTimeEquals;
+using hyleon::pgwire::GenerateScramVerifier;
+using hyleon::pgwire::ParseScramVerifier;
 using hyleon::pgwire::ScramServer;
+using hyleon::pgwire::ScramVerifier;
+using hyleon::pgwire::VerifyScramPassword;
 
 std::vector<uint8_t> Sha256(std::string_view data) {
   std::vector<uint8_t> digest(EVP_MAX_MD_SIZE);
@@ -299,4 +303,74 @@ TEST_CASE("ConstantTimeEquals matches equal values and rejects different ones", 
   CHECK_FALSE(ConstantTimeEquals("proof", "pro0f"));
   CHECK_FALSE(ConstantTimeEquals("proof", "proofs"));
   CHECK(ConstantTimeEquals("", ""));
+}
+
+TEST_CASE("a SCRAM verifier parses and checks its password", "[scram]") {
+  constexpr std::string_view vector =
+      "SCRAM-SHA-256$4096:MDEyMzQ1Njc4OWFiY2RlZg==$"
+      "tSgetjYW5SQlNzIxJAKMryuDGH8Snw5oWcj1eOW0ZyI=:"
+      "bbZ1dJMgYYaKKR1fU1oGHkWJzi9OQY4yU8Fuksa1t70=";
+  ScramVerifier verifier;
+  REQUIRE(ParseScramVerifier(vector, verifier));
+  CHECK((verifier.iterations == 4096));
+  CHECK((verifier.salt == "0123456789abcdef"));
+  CHECK((verifier.stored_key.size() == 32));
+  CHECK((verifier.server_key.size() == 32));
+  CHECK(VerifyScramPassword(vector, "correct horse"));
+  CHECK_FALSE(VerifyScramPassword(vector, "wrong horse"));
+}
+
+TEST_CASE("a generated SCRAM verifier carries a fresh salt and verifies", "[scram]") {
+  const std::string verifier = GenerateScramVerifier("secret");
+  CHECK((verifier.starts_with("SCRAM-SHA-256$4096:")));
+  ScramVerifier parsed;
+  REQUIRE(ParseScramVerifier(verifier, parsed));
+  CHECK((parsed.salt.size() == 16));
+  CHECK(VerifyScramPassword(verifier, "secret"));
+  CHECK_FALSE(VerifyScramPassword(verifier, "other"));
+  CHECK((GenerateScramVerifier("secret") != verifier));
+}
+
+TEST_CASE("a malformed SCRAM verifier is rejected", "[scram]") {
+  ScramVerifier verifier;
+  constexpr std::string_view valid =
+      "SCRAM-SHA-256$4096:MDEyMzQ1Njc4OWFiY2RlZg==$"
+      "tSgetjYW5SQlNzIxJAKMryuDGH8Snw5oWcj1eOW0ZyI=:"
+      "bbZ1dJMgYYaKKR1fU1oGHkWJzi9OQY4yU8Fuksa1t70=";
+  CHECK_FALSE(ParseScramVerifier("", verifier));
+  CHECK_FALSE(ParseScramVerifier("SCRAM-SHA-1$4096:Zm9v$Zm9v:Zm9v", verifier));
+  CHECK_FALSE(ParseScramVerifier("SCRAM-SHA-256$0:Zm9v$Zm9v:Zm9v", verifier));
+  CHECK_FALSE(ParseScramVerifier("SCRAM-SHA-256$abc:Zm9v$Zm9v:Zm9v", verifier));
+  CHECK_FALSE(ParseScramVerifier("SCRAM-SHA-256$4096:Zm9v$Zm9v", verifier));
+  CHECK_FALSE(ParseScramVerifier("SCRAM-SHA-256$4096:Zm9v$Zm9v:Zm9v:Zm9v", verifier));
+  CHECK_FALSE(ParseScramVerifier("SCRAM-SHA-256$4096:$Zm9v:Zm9v", verifier));
+  CHECK_FALSE(ParseScramVerifier("SCRAM-SHA-256$4096:notbase64!$Zm9v:Zm9v", verifier));
+  CHECK(ParseScramVerifier(valid, verifier));
+  std::string truncated(valid.substr(0, valid.size() - 4));
+  CHECK_FALSE(ParseScramVerifier(truncated, verifier));
+  CHECK_FALSE(VerifyScramPassword("not-a-verifier", "secret"));
+}
+
+TEST_CASE("SCRAM authenticates from a stored verifier without the plaintext password", "[scram]") {
+  constexpr std::string_view vector =
+      "SCRAM-SHA-256$4096:MDEyMzQ1Njc4OWFiY2RlZg==$"
+      "tSgetjYW5SQlNzIxJAKMryuDGH8Snw5oWcj1eOW0ZyI=:"
+      "bbZ1dJMgYYaKKR1fU1oGHkWJzi9OQY4yU8Fuksa1t70=";
+  ScramVerifier verifier;
+  REQUIRE(ParseScramVerifier(vector, verifier));
+  ScramServer server("alice", verifier);
+  constexpr std::string_view client_first_bare = "n=alice,r=clientnonce0123456789";
+  std::string client_first("n,,");
+  client_first.append(client_first_bare);
+  std::string error;
+  const std::string server_first = server.HandleClientFirst(client_first, error);
+  REQUIRE_FALSE(server_first.empty());
+  CHECK(error.empty());
+  const ClientFinal client_final =
+      BuildClientFinal(client_first_bare, server_first, "correct horse");
+  std::string server_final;
+  bool credentials = true;
+  REQUIRE(server.HandleClientFinal(client_final.message, server_final, error, credentials));
+  CHECK_FALSE(credentials);
+  CHECK((server_final == client_final.expected_server_final));
 }

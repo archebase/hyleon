@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <memory>
 #include <new>
@@ -11,6 +12,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include <unistd.h>
 
 #include "hyleon_internal.hpp"
 
@@ -37,6 +40,42 @@ bool StartsWithOperation(const char* error, std::string_view operation) {
   const std::string prefix = std::string(operation) + ": ";
   return std::strncmp(error, prefix.c_str(), prefix.size()) == 0 &&
          std::strlen(error) > prefix.size();
+}
+
+bool Contains(const char* error, std::string_view text) {
+  return error != nullptr && std::string_view(error).find(text) != std::string_view::npos;
+}
+
+std::string QuoteSqlLiteral(std::string_view text) {
+  std::string quoted = "'";
+  for (const char character : text) {
+    if (character == '\'') {
+      quoted += "''";
+    } else {
+      quoted += character;
+    }
+  }
+  quoted += "'";
+  return quoted;
+}
+
+bool SetupMetadata(hyleon_handle* handle, const std::filesystem::path& metadata_path,
+                   char** error) {
+  const std::string backend = "SET GLOBAL hyleon_metadata_backend = 'duckdb'";
+  if (hyleon_execute_setup(handle, backend.c_str(), error) != 0) {
+    return false;
+  }
+  const std::string path =
+      "SET GLOBAL hyleon_metadata_path = " + QuoteSqlLiteral(metadata_path.string());
+  if (hyleon_execute_setup(handle, path.c_str(), error) != 0) {
+    return false;
+  }
+  const char* const grammar = "SET active_grammar_extensions = ['physical_ai']";
+  return hyleon_execute_setup(handle, grammar, error) == 0;
+}
+
+bool Authenticate(hyleon_handle* handle, const char* role, const char* password, char** error) {
+  return hyleon_authenticate(handle, role, password, error) == 0;
 }
 
 void ReleaseBatch(struct ArrowSchema* schema, struct ArrowArray* array) {
@@ -66,7 +105,6 @@ std::int64_t Int64At(const ArrowArray* array, size_t column) {
 }
 
 }
-
 void RunResultChecks(hyleon_handle* handle) {
   char* error = nullptr;
   hyleon_result* result = nullptr;
@@ -344,7 +382,7 @@ void RunKeyChecks(hyleon_handle* handle) {
   error = nullptr;
 }
 
-void RunOpenFailureChecks(hyleon_handle* handle) {
+void RunOpenFailureChecks(const std::filesystem::path& metadata_path) {
   char* error = nullptr;
   error = nullptr;
   hyleon_handle* const unwritable =
@@ -366,6 +404,9 @@ void RunOpenFailureChecks(hyleon_handle* handle) {
   hyleon_handle* const limited = hyleon_open(nullptr, 1, "512MB", nullptr, &error);
   Expect(limited != nullptr, "hyleon_open applies a valid memory_limit");
   if (limited != nullptr) {
+    Expect(SetupMetadata(limited, metadata_path, &error), "setup the limited handle");
+    Expect(Authenticate(limited, "smoke_admin", "smoke-password", &error),
+           "authenticate the limited handle");
     hyleon_result* limit_result = nullptr;
     const bool queried =
         hyleon_query_begin(limited, "SELECT current_setting('memory_limit') AS limit",
@@ -394,11 +435,14 @@ void RunOpenFailureChecks(hyleon_handle* handle) {
   }
 }
 
-void RunChildOutlivingChecks(hyleon_handle* handle) {
+void RunChildOutlivingChecks(const std::filesystem::path& metadata_path) {
   char* error = nullptr;
   error = nullptr;
   hyleon_handle* const closing = hyleon_open(nullptr, 1, "512MB", nullptr, &error);
   Expect(closing != nullptr, "open the handle the children outlive");
+  Expect(SetupMetadata(closing, metadata_path, &error), "setup the child-outliving handle");
+  Expect(Authenticate(closing, "smoke_admin", "smoke-password", &error),
+         "authenticate the child-outliving handle");
   hyleon_result* live_result = nullptr;
   Expect(hyleon_query_begin(closing, "SELECT range AS v FROM range(100000)", &live_result,
                             &error) == 0,
@@ -412,7 +456,8 @@ void RunChildOutlivingChecks(hyleon_handle* handle) {
   struct ArrowArray* late_array = nullptr;
   error = nullptr;
   Expect(hyleon_result_next_batch(live_result, &late_schema, &late_array, &error) == -1,
-         "a result after its handle closed reports an error instead of reading freed memory");
+         "a result after its handle closed reports an error instead of reading "
+         "freed memory");
   Expect(late_schema == nullptr && late_array == nullptr,
          "a refused late batch hands back no partial structs");
   Expect(error != nullptr && std::strstr(error, "closed") != nullptr,
@@ -441,13 +486,32 @@ void RunChildOutlivingChecks(hyleon_handle* handle) {
 
 int main() {
   char* error = nullptr;
-  hyleon_handle* const handle = hyleon_open(nullptr, 1, "512MB", nullptr, &error);
+  const std::filesystem::path metadata_path =
+      std::filesystem::temp_directory_path() /
+      ("hyleon_smoke_metadata_" + std::to_string(static_cast<long long>(getpid())) + ".duckdb");
+  const std::filesystem::path lake_path = metadata_path.string() + ".lake";
+  std::filesystem::remove(metadata_path);
+  std::filesystem::remove_all(lake_path);
+  hyleon_handle* handle = hyleon_open(nullptr, 1, "512MB", nullptr, &error);
   if (handle == nullptr) {
     std::printf("FAIL hyleon_open: %s\n", error != nullptr ? error : "unknown");
     hyleon_string_free(error);
     return 1;
   }
   std::printf("version: %s\n", hyleon_version());
+  Expect(hyleon_execute(handle, "SELECT 1", &error) == 1, "unauthenticated execute is refused");
+  Expect(Contains(error, "authentication"), "the unauthenticated error names authentication");
+  hyleon_string_free(error);
+  error = nullptr;
+  Expect(SetupMetadata(handle, metadata_path, &error), "setup the metadata backend");
+  hyleon_result* setup_result = nullptr;
+  Expect(hyleon_query_begin_setup(handle, "SELECT 1 AS n", &setup_result, &error) == 0,
+         "query_begin_setup runs a setup query");
+  if (setup_result != nullptr) {
+    hyleon_result_destroy(setup_result);
+  }
+  Expect(Authenticate(handle, "smoke_admin", "smoke-password", &error),
+         "the first authentication bootstraps the superuser");
   RunResultChecks(handle);
   hyleon_result* result = nullptr;
   struct ArrowSchema* schema = nullptr;
@@ -457,9 +521,94 @@ int main() {
   RunErrorChecks(handle);
   RunArgumentChecks(handle);
   RunKeyChecks(handle);
-  RunOpenFailureChecks(handle);
+  const auto execute = [&](const std::string& sql, const char* what) {
+    char* local_error = nullptr;
+    const bool ok = hyleon_execute(handle, sql.c_str(), &local_error) == 0;
+    Expect(ok, what);
+    if (!ok && local_error != nullptr) {
+      std::printf("  %s\n", local_error);
+    }
+    hyleon_string_free(local_error);
+  };
+  execute("CREATE DATABASE IF NOT EXISTS smoke_cat LOCATION " + QuoteSqlLiteral(lake_path.string()),
+          "create the smoke catalog");
+  execute("USE smoke_cat", "select the smoke catalog");
+  execute("CREATE SCHEMA s", "create the smoke schema");
+  execute("CREATE TABLE s.msg (id BIGINT)", "create the smoke table");
+  execute("INSERT INTO smoke_cat.s.msg VALUES (1)", "insert into the smoke table");
+  execute("CREATE ROLE smoke_reader WITH LOGIN PASSWORD 'reader-password'",
+          "create the smoke reader role");
+  execute("GRANT USAGE ON SCHEMA smoke_cat.s TO smoke_reader",
+          "grant schema usage to the smoke reader");
+  execute("GRANT SELECT ON TABLE smoke_cat.s.msg TO smoke_reader",
+          "grant select to the smoke reader");
   hyleon_close(handle);
-  RunChildOutlivingChecks(handle);
+
+  error = nullptr;
+  hyleon_handle* const reader = hyleon_open(nullptr, 1, "512MB", nullptr, &error);
+  if (reader != nullptr) {
+    Expect(SetupMetadata(reader, metadata_path, &error), "setup the reader handle");
+    Expect(Authenticate(reader, "smoke_reader", "reader-password", &error),
+           "authenticate the reader role");
+    const std::string attach = "ATTACH IF NOT EXISTS " + QuoteSqlLiteral(lake_path.string()) +
+                               " AS smoke_cat (TYPE LANCE, READ_ONLY false, "
+                               "LANCE_READ_ONLY false)";
+    Expect(hyleon_execute_setup(reader, attach.c_str(), &error) == 0,
+           "attach the smoke catalog for the reader");
+    hyleon_result* reader_result = nullptr;
+    Expect(
+        hyleon_query_begin(reader, "SELECT id FROM smoke_cat.s.msg", &reader_result, &error) == 0,
+        "the role with SELECT can read the table");
+    if (reader_result != nullptr) {
+      hyleon_result_destroy(reader_result);
+    }
+    Expect(hyleon_execute(reader, "INSERT INTO smoke_cat.s.msg VALUES (2)", &error) == 1,
+           "the role without INSERT cannot write the table");
+    Expect(
+        Contains(error, "42501") || Contains(error, "Permission") || Contains(error, "permission"),
+        "the authorization refusal names a permission error");
+    hyleon_string_free(error);
+    error = nullptr;
+    hyleon_close(reader);
+  } else {
+    Expect(false, "open the reader handle");
+    hyleon_string_free(error);
+  }
+
+  error = nullptr;
+  hyleon_handle* const wrong = hyleon_open(nullptr, 1, "512MB", nullptr, &error);
+  if (wrong != nullptr) {
+    Expect(SetupMetadata(wrong, metadata_path, &error), "setup the wrong-password handle");
+    Expect(hyleon_authenticate(wrong, "smoke_admin", "wrong-password", &error) == 1,
+           "a wrong password is refused");
+    Expect(Contains(error, "28P01") || Contains(error, "password"),
+           "the wrong-password error names password authentication");
+    hyleon_string_free(error);
+    hyleon_close(wrong);
+  } else {
+    Expect(false, "open the wrong-password handle");
+    hyleon_string_free(error);
+  }
+
+  error = nullptr;
+  hyleon_handle* const unknown = hyleon_open(nullptr, 1, "512MB", nullptr, &error);
+  if (unknown != nullptr) {
+    Expect(SetupMetadata(unknown, metadata_path, &error), "setup the unknown-role handle");
+    Expect(hyleon_authenticate(unknown, "no_such_role", "secret", &error) == 1,
+           "an unknown role is refused");
+    Expect(Contains(error, "28000") || Contains(error, "role"),
+           "the unknown-role error names the role");
+    hyleon_string_free(error);
+    hyleon_close(unknown);
+  } else {
+    Expect(false, "open the unknown-role handle");
+    hyleon_string_free(error);
+  }
+
+  RunOpenFailureChecks(metadata_path);
+  RunChildOutlivingChecks(metadata_path);
+  std::filesystem::remove(metadata_path);
+  std::filesystem::remove_all(lake_path);
   std::printf("%d failure(s)\n", Failures());
   return Failures() == 0 ? 0 : 1;
 }

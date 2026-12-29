@@ -18,6 +18,7 @@
 #include "pgwire/errors.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/types.hpp"
+#include "session_internal.hpp"
 
 namespace hyleon::pgwire {
 
@@ -83,6 +84,12 @@ Session::CopyOutcome Session::StartCopyIn(const CopyRequest& parsed, bool extend
   if (statement.direction != CopyDirection::FromStdin &&
       statement.direction != CopyDirection::FromFile) {
     return CopyOutcome::kNotCopy;
+  }
+  if (statement.direction == CopyDirection::FromFile &&
+      !CopyFileAccessAllowed(*connection_.context)) {
+    ReportError(sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: COPY FROM a server file requires a superuser", sink);
+    return CopyOutcome::kFailed;
   }
   if (RefuseWriteInReadOnlyTransaction(duckdb::StatementType::COPY_STATEMENT, true, {}, sink)) {
     return CopyOutcome::kFailed;

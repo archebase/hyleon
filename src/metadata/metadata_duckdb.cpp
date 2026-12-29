@@ -310,7 +310,50 @@ public:
     slot_.handle = std::make_unique<DuckConnection>(*database_);
   }
 
-  void Initialize() override {
+  void BeginSessionTransaction() {
+    if (session_transaction_) {
+      throw MetadataError("metadata: a session transaction is already active");
+    }
+    const auto lease = Acquire();
+    Execute(TransactionBeginStatement());
+    session_transaction_ = true;
+  }
+
+  void CommitSessionTransaction() {
+    if (!session_transaction_) {
+      return;
+    }
+    const auto lease = Acquire();
+    std::string failure;
+    if (!TryExecuteCommit(failure)) {
+      session_transaction_ = false;
+      const pgwire::FailureReport cleanup = CleanupTransaction();
+      const pgwire::FailureReport merged = MergeTransactionFailure(
+          pgwire::FailureReport{"metadata: cannot commit the session transaction: " + failure,
+                                std::string(TransactionFailureSqlstate(failure))},
+          kDuckdbTransactionName, cleanup, cleanup.sqlstate);
+      throw MetadataError(merged.message, merged.sqlstate);
+    }
+    session_transaction_ = false;
+  }
+
+  void RollbackSessionTransaction() {
+    if (!session_transaction_) {
+      return;
+    }
+    const auto lease = Acquire();
+    session_transaction_ = false;
+    const pgwire::FailureReport cleanup = CleanupTransaction();
+    if (!cleanup.message.empty()) {
+      throw MetadataError(cleanup.message, cleanup.sqlstate);
+    }
+  }
+
+  [[nodiscard]] bool InSessionTransaction() const {
+    return session_transaction_;
+  }
+
+  int64_t Initialize() override {
     const auto lease = Acquire();
     auto read_registry = [this]() {
       return ReadMetadataRegistryState(
@@ -383,6 +426,7 @@ public:
       });
       registry = read_registry();
     }
+    const int64_t previous_version = registry.recorded_version;
     Execute(MetadataSchemaDdl(MetadataBackend::Duckdb));
     if (registry.recorded_version != kNoMetadataSchemaVersion &&
         registry.recorded_version < kMetadataSchemaVersion) {
@@ -402,6 +446,7 @@ public:
       Require(migrate, "migrate the metadata schema version");
     }
     Execute(sql::kSeedIndexVersions);
+    return previous_version;
   }
 
   std::vector<CatalogInfo> ListCatalogs() override {
@@ -1262,6 +1307,7 @@ private:
   std::condition_variable pool_available_;
   ConnectionSlot slot_;
   bool leased_ = false;
+  bool session_transaction_ = false;
   duckdb::shared_ptr<duckdb::DuckDB> database_;
   std::string broken_reason_;
 };

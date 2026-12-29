@@ -84,6 +84,7 @@
 #include "pgwire/pg_compat.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/scram.hpp"
+#include "pgwire/session_identity.hpp"
 #include "pgwire/types.hpp"
 #include "pgwire/values.hpp"
 #include "pgwire/whitespace.hpp"
@@ -749,6 +750,8 @@ std::string StartupSettingValue(const SettingDefinition& definition, const Sessi
       return options.server_version;
     case SettingDefault::kSessionUser:
       return options.user;
+    case SettingDefault::kSuperuser:
+      return options.superuser ? "on" : "off";
     case SettingDefault::kScramIterations:
       return std::to_string(ScramIterations());
     case SettingDefault::kServerVersionNum:
@@ -903,6 +906,8 @@ bool Session::Start(const std::string& application_name, MessageSink& sink) {
   }
 
   defaults_ = settings_;
+  hyleon::auth::InstallSessionIdentity(*connection_.context, options_.role_id, options_.user,
+                                       options_.superuser);
   return true;
 }
 
@@ -1227,6 +1232,14 @@ bool Session::ExecuteStatementSql(std::string_view sql, MessageSink& sink) {
     ReportError(copy_error.sqlstate, copy_error.message, sink);
     return false;
   }
+  if (copy_syntax.accepted &&
+      (copy_syntax.statement.direction == CopyDirection::ToFile ||
+       copy_syntax.statement.direction == CopyDirection::FromFile) &&
+      !CopyFileAccessAllowed(*connection_.context)) {
+    ReportError(sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: COPY to or from a server file requires a superuser", sink);
+    return false;
+  }
   if (copy_outcome == CopyParseOutcome::Accepted) {
     const CopyOutcome copy = TryStartCopy(copy_syntax.statement, sql, false, sink);
     if (copy == CopyOutcome::kHandled) {
@@ -1296,6 +1309,8 @@ bool Session::RejectRewriteFailure(const std::optional<FailureReport>& table_col
 }
 
 bool Session::PrepareStatement(const StatementText& text, Statement& statement, MessageSink& sink) {
+  statement.truncate_statement =
+      hyleon::auth::ResolveTruncateStatement(*connection_.context, text.Text());
   std::vector<TempTableAtCommit> tables_at_commit;
   std::vector<DomainChange> domain_changes;
   std::string rewrite_error;
@@ -1333,7 +1348,10 @@ bool Session::PrepareStatement(const StatementText& text, Statement& statement, 
   if (!RejectRewriteFailure(table_columns_failure, rewrite_error, sink)) {
     return false;
   }
-  statement.handle = connection_.Prepare(rewritten);
+  {
+    hyleon::auth::TruncateStatementScope scope(*connection_.context, statement.truncate_statement);
+    statement.handle = connection_.Prepare(rewritten);
+  }
   if (Failed(statement.handle.get())) {
     FailureReport failure = DescribeFailure(statement.handle.get(), "could not prepare statement");
     if (failure.message.find("conflict target are not referenced") != std::string::npos ||
@@ -1581,6 +1599,7 @@ SkippedCreation Session::RunNonRowStatement(Statement& statement,
 
 bool Session::RunStatement(Statement& statement, duckdb::vector<duckdb::Value>& values,
                            const std::vector<int16_t>& result_formats, MessageSink& sink) {
+  hyleon::auth::TruncateStatementScope scope(*connection_.context, statement.truncate_statement);
   const duckdb::StatementType statement_type = statement.handle->GetStatementType();
   if (RefuseWriteInReadOnlyTransaction(statement_type, statement.writes, statement.sql, sink)) {
     NoteStatement(statement_type, statement.text, false);

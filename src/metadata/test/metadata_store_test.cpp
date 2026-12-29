@@ -62,9 +62,14 @@ using hyleon::metadata::CatalogStorage;
 using hyleon::metadata::IndexInfo;
 using hyleon::metadata::MetadataBackend;
 using hyleon::metadata::MetadataConfig;
+using hyleon::metadata::MetadataError;
 using hyleon::metadata::MetadataStore;
 using hyleon::metadata::PartitionInfo;
 using hyleon::metadata::PartitionSpecInfo;
+using hyleon::metadata::PrivilegeInfo;
+using hyleon::metadata::RoleInfo;
+using hyleon::metadata::RoleMemberInfo;
+using hyleon::metadata::RoleUpdate;
 using hyleon::metadata::SchemaInfo;
 using hyleon::metadata::StatisticsInfo;
 using hyleon::metadata::TableInfo;
@@ -181,6 +186,15 @@ struct StaleSchemaRegistry {
     }
     auto created = connection.Query(ddl);
     REQUIRE((!created->HasError()));
+    for (const char* const table : {"alloy_role", "alloy_role_member", "alloy_privilege"}) {
+      connection.Query(std::string("DROP TABLE ") + table);
+    }
+    for (const char* const sequence : {"alloy_role_id_seq", "alloy_role_member_id_seq"}) {
+      connection.Query(std::string("DROP SEQUENCE ") + sequence);
+    }
+    for (const char* const table : {"alloy_catalog", "alloy_schema", "alloy_table"}) {
+      connection.Query(std::string("ALTER TABLE ") + table + " DROP COLUMN owner_id");
+    }
     connection.Query(
         "INSERT INTO alloy_metadata_version (id, schema_version, updated_at) "
         "VALUES (1, 9, '2020-01-01T00:00:00Z')");
@@ -197,6 +211,41 @@ struct StaleSchemaRegistry {
         "statistics_retention, purge_started_at, created_at, updated_at) SELECT id, 'events', "
         "'/data/legacy/events', 's1', 1, FALSE, 0, '', '2020-01-01T00:00:00Z', "
         "'2020-01-01T00:00:00Z' FROM alloy_schema WHERE name = 'public'");
+  }
+
+  void WriteVersionTenLayout() const {
+    Remove();
+    duckdb::DuckDB database(path.string());
+    duckdb::Connection connection(database);
+    auto created = connection.Query(hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
+    REQUIRE((!created->HasError()));
+    for (const char* const table : {"hyleon_role", "hyleon_role_member", "hyleon_privilege"}) {
+      connection.Query(std::string("DROP TABLE ") + table);
+    }
+    for (const char* const sequence : {"hyleon_role_id_seq", "hyleon_role_member_id_seq"}) {
+      connection.Query(std::string("DROP SEQUENCE ") + sequence);
+    }
+    for (const char* const table : {"hyleon_catalog", "hyleon_schema", "hyleon_table"}) {
+      connection.Query(std::string("ALTER TABLE ") + table + " DROP COLUMN owner_id");
+    }
+    connection.Query("INSERT INTO hyleon_metadata_version VALUES (1, 10, '2020-01-01T00:00:00Z')");
+    connection.Query(
+        "INSERT INTO hyleon_catalog (name, location, storage, ownership, endpoint, deleted, "
+        "purge_started_at, created_at, updated_at) VALUES ('legacy10', '/data/legacy10', "
+        "'local', 'managed', '', FALSE, '', '2020-01-01T00:00:00Z', "
+        "'2020-01-01T00:00:00Z')");
+    connection.Query(
+        "INSERT INTO hyleon_schema (catalog_id, name, location, deleted, purge_started_at, "
+        "created_at, updated_at) SELECT id, 'public', 'public', FALSE, '', "
+        "'2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM hyleon_catalog "
+        "WHERE name = 'legacy10'");
+    connection.Query(
+        "INSERT INTO hyleon_table (schema_id, name, location, snapshot_id, version, deleted, "
+        "statistics_retention, purge_started_at, created_at, updated_at, dataset_version, "
+        "fragments_json, catalog_fragments_json, fragments_version) SELECT id, 'events', "
+        "'/data/legacy10/events', 's1', 1, FALSE, 0, '', '2020-01-01T00:00:00Z', "
+        "'2020-01-01T00:00:00Z', 0, '', '', 0 FROM hyleon_schema WHERE name = 'public' "
+        "AND catalog_id = (SELECT id FROM hyleon_catalog WHERE name = 'legacy10')");
   }
 
   void WriteVersionFiveLayout() const {
@@ -1538,6 +1587,26 @@ void RunPostgresCleanup(MetadataStore& store) {
     }
   }
   REQUIRE(store.ListAllCatalogs().empty());
+  for (const auto& membership : store.ListRoleMembers()) {
+    REQUIRE((store.RevokeRole(membership.role_id, membership.member_id) == WriteResult::Changed));
+  }
+  for (const auto& role : store.ListRoles()) {
+    for (const auto& privilege : store.ListPrivilegesForRole(role.id)) {
+      REQUIRE((store.RevokePrivilege(privilege.object_type, privilege.object_id, privilege.role_id,
+                                     privilege.privilege) == WriteResult::Changed));
+    }
+  }
+  for (const auto& role : store.ListRoles()) {
+    switch (store.DropRole(role.name)) {
+      case WriteResult::Changed:
+      case WriteResult::NotFound:
+        break;
+      case WriteResult::Unchanged:
+      case WriteResult::Duplicate:
+        FAIL("the cleanup could not drop the role " + role.name);
+    }
+  }
+  REQUIRE(store.ListRoles().empty());
 }
 
 void CreateSnapshotTable(MetadataStore& store, SchemaInfo& schema, TableInfo& table,
@@ -2195,6 +2264,8 @@ void RunUniqueViolationPredicate() {
       "duplicate key value violates unique constraint \"hyleon_catalog_name_key\""));
   REQUIRE(hyleon::metadata::IsUniqueConstraintViolation(
       "Duplicate key \"id: 1\" violates primary key constraint."));
+  REQUIRE(hyleon::metadata::IsUniqueConstraintViolation(
+      "Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key \"tx\""));
   REQUIRE(!hyleon::metadata::IsUniqueConstraintViolation(
       "NOT NULL constraint failed: hyleon_table.name"));
   REQUIRE(!hyleon::metadata::IsUniqueConstraintViolation(
@@ -2312,9 +2383,9 @@ void VerifyRejectedSchemaVersions(StaleSchemaRegistry& stale) {
 void VerifySchemaVersionFourMigrated(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.Write(4); }).empty());
   const auto migrated = ReadRegistryState(stale.path);
-  REQUIRE((migrated.hyleon_tables == 17));
-  REQUIRE((migrated.hyleon_sequences == 6));
-  REQUIRE((migrated.schema_version == 10));
+  REQUIRE((migrated.hyleon_tables == 20));
+  REQUIRE((migrated.hyleon_sequences == 8));
+  REQUIRE((migrated.schema_version == 11));
 }
 
 void VerifyVersionFiveLayoutMigrated(StaleSchemaRegistry& stale) {
@@ -2341,9 +2412,9 @@ void VerifyVersionFiveLayoutMigrated(StaleSchemaRegistry& stale) {
     REQUIRE((store->PurgeCatalog("migrated") == WriteResult::Changed));
   }
   const auto migrated = ReadRegistryState(stale.path);
-  REQUIRE((migrated.hyleon_tables == 17));
-  REQUIRE((migrated.hyleon_sequences == 6));
-  REQUIRE((migrated.schema_version == 10));
+  REQUIRE((migrated.hyleon_tables == 20));
+  REQUIRE((migrated.hyleon_sequences == 8));
+  REQUIRE((migrated.schema_version == 11));
   duckdb::DuckDB database(stale.path.string());
   duckdb::Connection connection(database);
   REQUIRE((Scalar(connection,
@@ -2389,9 +2460,9 @@ void VerifyVersionFiveLayoutMigrated(StaleSchemaRegistry& stale) {
 void VerifyVersionSixLayoutMigrated(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteVersionSixLayout(); }).empty());
   const auto migrated = ReadRegistryState(stale.path);
-  REQUIRE((migrated.hyleon_tables == 17));
-  REQUIRE((migrated.hyleon_sequences == 6));
-  REQUIRE((migrated.schema_version == 10));
+  REQUIRE((migrated.hyleon_tables == 20));
+  REQUIRE((migrated.hyleon_sequences == 8));
+  REQUIRE((migrated.schema_version == 11));
   {
     duckdb::DuckDB database(stale.path.string());
     duckdb::Connection connection(database);
@@ -2440,9 +2511,9 @@ void VerifyVersionSixLayoutMigrated(StaleSchemaRegistry& stale) {
 void VerifyVersionEightLayoutMigrated(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteVersionEightLayout(); }).empty());
   const auto migrated = ReadRegistryState(stale.path);
-  REQUIRE((migrated.hyleon_tables == 17));
-  REQUIRE((migrated.hyleon_sequences == 6));
-  REQUIRE((migrated.schema_version == 10));
+  REQUIRE((migrated.hyleon_tables == 20));
+  REQUIRE((migrated.hyleon_sequences == 8));
+  REQUIRE((migrated.schema_version == 11));
   MetadataConfig config;
   config.backend = MetadataBackend::Duckdb;
   config.path = stale.path.string();
@@ -2462,12 +2533,60 @@ void VerifyVersionEightLayoutMigrated(StaleSchemaRegistry& stale) {
   REQUIRE((store->ListIndexes(table.id).size() == 1));
 }
 
+void VerifyVersionTenLayoutMigrated(StaleSchemaRegistry& stale) {
+  REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteVersionTenLayout(); }).empty());
+  const auto migrated = ReadRegistryState(stale.path);
+  REQUIRE((migrated.hyleon_tables == 20));
+  REQUIRE((migrated.hyleon_sequences == 8));
+  REQUIRE((migrated.schema_version == 11));
+  {
+    duckdb::DuckDB database(stale.path.string());
+    duckdb::Connection connection(database);
+    REQUIRE((Scalar(connection,
+                    "SELECT count(*) FROM information_schema.columns WHERE "
+                    "table_name IN ('hyleon_catalog', 'hyleon_schema', 'hyleon_table') "
+                    "AND column_name = 'owner_id'") == 3));
+    REQUIRE((Scalar(connection,
+                    "SELECT count(*) FROM information_schema.tables WHERE table_name IN "
+                    "('hyleon_role', 'hyleon_role_member', 'hyleon_privilege')") == 3));
+  }
+  MetadataConfig config;
+  config.backend = MetadataBackend::Duckdb;
+  config.path = stale.path.string();
+  auto store = hyleon::metadata::CreateMetadataStore(config);
+  store->Initialize();
+  CatalogInfo catalog;
+  REQUIRE(store->GetCatalog("legacy10", catalog));
+  REQUIRE((catalog.owner_id == 0));
+  SchemaInfo schema;
+  REQUIRE(store->GetSchema(catalog.id, "public", schema));
+  REQUIRE((schema.owner_id == 0));
+  TableInfo table;
+  REQUIRE(store->GetTable(schema.id, "events", table));
+  REQUIRE((table.owner_id == 0));
+  RoleInfo role;
+  role.name = "legacy_owner";
+  role.superuser = true;
+  role.can_login = true;
+  REQUIRE((store->CreateRole(role) == WriteResult::Changed));
+  REQUIRE((store->ClaimUnownedObjects(role.id) == 3));
+  CatalogInfo owned_catalog;
+  REQUIRE(store->GetCatalog("legacy10", owned_catalog));
+  REQUIRE((owned_catalog.owner_id == role.id));
+  SchemaInfo owned_schema;
+  REQUIRE(store->GetSchema(owned_catalog.id, "public", owned_schema));
+  REQUIRE((owned_schema.owner_id == role.id));
+  TableInfo owned_table;
+  REQUIRE(store->GetTable(owned_schema.id, "events", owned_table));
+  REQUIRE((owned_table.owner_id == role.id));
+}
+
 void VerifyMissingVersionColumnAdopted(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteWithoutVersion(); }).empty());
   const auto adopted = ReadRegistryState(stale.path);
-  REQUIRE((adopted.hyleon_tables == 17));
-  REQUIRE((adopted.hyleon_sequences == 6));
-  REQUIRE((adopted.schema_version == 10));
+  REQUIRE((adopted.hyleon_tables == 20));
+  REQUIRE((adopted.hyleon_sequences == 8));
+  REQUIRE((adopted.schema_version == 11));
 }
 
 void VerifyMissingVersionTableRefused(StaleSchemaRegistry& stale) {
@@ -2483,17 +2602,17 @@ void VerifyMissingVersionTableRefused(StaleSchemaRegistry& stale) {
 void VerifyFreshRegistryMigrated(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteFresh(); }).empty());
   const auto fresh = ReadRegistryState(stale.path);
-  REQUIRE((fresh.hyleon_tables == 17));
-  REQUIRE((fresh.hyleon_sequences == 6));
-  REQUIRE((fresh.schema_version == 10));
+  REQUIRE((fresh.hyleon_tables == 20));
+  REQUIRE((fresh.hyleon_sequences == 8));
+  REQUIRE((fresh.schema_version == 11));
 }
 
 void VerifyLegacyVersionNineMigrated(StaleSchemaRegistry& stale) {
   REQUIRE(OpenSchemaRegistry(stale, [&] { stale.WriteLegacyVersionNineLayout(); }).empty());
   const auto migrated = ReadRegistryState(stale.path);
-  REQUIRE((migrated.hyleon_tables == 17));
-  REQUIRE((migrated.hyleon_sequences == 6));
-  REQUIRE((migrated.schema_version == 10));
+  REQUIRE((migrated.hyleon_tables == 20));
+  REQUIRE((migrated.hyleon_sequences == 8));
+  REQUIRE((migrated.schema_version == 11));
   {
     duckdb::DuckDB database(stale.path.string());
     duckdb::Connection connection(database);
@@ -2532,6 +2651,7 @@ void VerifyAcceptedSchemaVersions(StaleSchemaRegistry& stale) {
   VerifyVersionSixLayoutMigrated(stale);
   VerifyVersionEightLayoutMigrated(stale);
   VerifyLegacyVersionNineMigrated(stale);
+  VerifyVersionTenLayoutMigrated(stale);
   VerifyMissingVersionColumnAdopted(stale);
   VerifyMissingVersionTableRefused(stale);
   VerifyFreshRegistryMigrated(stale);
@@ -2572,9 +2692,9 @@ void VerifySecondSchemaIsNotTheRegistry(const std::filesystem::path& path) {
   REQUIRE(failure.empty());
   const auto state = ReadRegistryState(path);
   REQUIRE(state.version_table_present);
-  REQUIRE((state.schema_version == 10));
-  REQUIRE((state.hyleon_tables == 17));
-  REQUIRE((state.hyleon_sequences == 6));
+  REQUIRE((state.schema_version == 11));
+  REQUIRE((state.hyleon_tables == 20));
+  REQUIRE((state.hyleon_sequences == 8));
   duckdb::DuckDB database(path.string());
   duckdb::Connection connection(database);
   REQUIRE((Scalar(connection,
@@ -3627,11 +3747,13 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   create_schema.catalog_id = catalog.id;
   create_schema.name = "s1";
   create_schema.location = "s1";
+  create_schema.owner_id = 41;
   const int64_t schema_commit =
       store.CommitPreparedTransaction("tx-coord-schema", {}, {create_schema});
   REQUIRE((schema_commit > 0));
   REQUIRE(store.GetSchema(catalog.id, "s1", schema));
   REQUIRE((schema.id == schema_id));
+  REQUIRE((schema.owner_id == 41));
   store.EnsureTransaction("tx-coord-table", snapshot);
   const int64_t table_id = store.AllocateTableId();
   REQUIRE((table_id > 0));
@@ -3643,10 +3765,12 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   create_table.location = "t1.lance";
   create_table.path = "/tmp/txn-coord/t1.lance";
   create_table.dataset_version = 7;
+  create_table.owner_id = 42;
   TableInfo table;
   REQUIRE(!store.GetTableById(table_id, table));
   REQUIRE((store.CommitPreparedTransaction("tx-coord-table", {}, {create_table}) > schema_commit));
   REQUIRE(store.GetTableById(table_id, table));
+  REQUIRE((table.owner_id == 42));
   {
     store.EnsureTransaction("tx-coord-create-abort", snapshot);
     const int64_t orphan_id = store.AllocateTableId();
@@ -3855,12 +3979,498 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   REQUIRE((store.PurgeCatalog("txn_coord") == WriteResult::Changed));
 }
 
+std::string RoleErrorSqlState(const std::function<void()>& action) {
+  try {
+    action();
+  } catch (const MetadataError& error) {
+    return error.sqlstate();
+  }
+  return {};
+}
+
+void RunRoleAndMembershipContract(MetadataStore& store) {
+  Stamp("roles and memberships");
+  RoleInfo admin;
+  admin.name = "perm_admin";
+  admin.superuser = true;
+  admin.can_login = true;
+  admin.password_verifier = "SCRAM-SHA-256$4096:salt$stored$server";
+  REQUIRE((store.CreateRole(admin) == WriteResult::Changed));
+  REQUIRE((admin.id > 0));
+  REQUIRE((!admin.created_at.empty()));
+  REQUIRE((admin.created_at == admin.updated_at));
+  REQUIRE(admin.superuser);
+  REQUIRE(admin.can_login);
+  REQUIRE((admin.password_verifier == "SCRAM-SHA-256$4096:salt$stored$server"));
+  RoleInfo duplicate;
+  duplicate.name = "perm_admin";
+  REQUIRE((store.CreateRole(duplicate) == WriteResult::Duplicate));
+
+  RoleInfo analyst;
+  analyst.name = "perm_analyst";
+  analyst.can_login = true;
+  REQUIRE((store.CreateRole(analyst) == WriteResult::Changed));
+  REQUIRE(!analyst.superuser);
+  REQUIRE(analyst.can_login);
+  REQUIRE(analyst.password_verifier.empty());
+  RoleInfo writer;
+  writer.name = "perm_writer";
+  REQUIRE((store.CreateRole(writer) == WriteResult::Changed));
+  REQUIRE(!writer.superuser);
+  REQUIRE(!writer.can_login);
+  RoleInfo reader;
+  reader.name = "perm_reader";
+  REQUIRE((store.CreateRole(reader) == WriteResult::Changed));
+
+  RoleInfo fetched;
+  REQUIRE(store.GetRole("perm_analyst", fetched));
+  REQUIRE((fetched.id == analyst.id));
+  REQUIRE((fetched.name == "perm_analyst"));
+  REQUIRE(fetched.can_login);
+  REQUIRE(!store.GetRole("perm_missing", fetched));
+  REQUIRE(store.GetRoleById(writer.id, fetched));
+  REQUIRE((fetched.name == "perm_writer"));
+  REQUIRE(!store.GetRoleById(987654, fetched));
+  const auto roles = store.ListRoles();
+  REQUIRE((roles.size() == 4));
+  REQUIRE((roles[0].name == "perm_admin"));
+  REQUIRE((roles[1].name == "perm_analyst"));
+  REQUIRE((roles[2].name == "perm_reader"));
+  REQUIRE((roles[3].name == "perm_writer"));
+
+  RoleUpdate update;
+  update.can_login = true;
+  update.password_verifier = "verifier-1";
+  RoleInfo altered;
+  REQUIRE((store.AlterRole("perm_writer", update, altered) == WriteResult::Changed));
+  REQUIRE(altered.can_login);
+  REQUIRE((altered.password_verifier == "verifier-1"));
+  REQUIRE(!altered.superuser);
+  RoleUpdate promote;
+  promote.superuser = true;
+  promote.password_verifier = "verifier-2";
+  REQUIRE((store.AlterRole("perm_writer", promote, altered) == WriteResult::Changed));
+  REQUIRE(altered.superuser);
+  REQUIRE((altered.password_verifier == "verifier-2"));
+  REQUIRE(altered.can_login);
+  RoleUpdate clear;
+  clear.clear_password = true;
+  clear.superuser = false;
+  REQUIRE((store.AlterRole("perm_writer", clear, altered) == WriteResult::Changed));
+  REQUIRE(altered.password_verifier.empty());
+  REQUIRE(!altered.superuser);
+  REQUIRE(altered.can_login);
+  RoleUpdate noop;
+  noop.superuser = false;
+  noop.can_login = true;
+  noop.clear_password = true;
+  REQUIRE((store.AlterRole("perm_writer", noop, altered) == WriteResult::Unchanged));
+  REQUIRE((store.AlterRole("perm_missing", update, altered) == WriteResult::NotFound));
+
+  RoleMemberInfo membership;
+  REQUIRE((store.GrantRole(writer.id, analyst.id, admin.id, membership) == WriteResult::Changed));
+  REQUIRE((membership.id > 0));
+  REQUIRE((membership.role_id == writer.id));
+  REQUIRE((membership.member_id == analyst.id));
+  REQUIRE((membership.grantor_id == admin.id));
+  REQUIRE((store.GrantRole(writer.id, analyst.id, admin.id, membership) == WriteResult::Duplicate));
+  const auto members = store.ListRoleMembers();
+  REQUIRE((members.size() == 1));
+  REQUIRE((members[0].role_id == writer.id));
+  REQUIRE((members[0].member_id == analyst.id));
+  const auto inherited = store.ListRoleMembersForMember(analyst.id);
+  REQUIRE((inherited.size() == 1));
+  REQUIRE((inherited[0].role_id == writer.id));
+  REQUIRE(store.ListRoleMembersForMember(writer.id).empty());
+  REQUIRE((store.GrantRole(999999, analyst.id, admin.id, membership) == WriteResult::NotFound));
+  REQUIRE((store.GrantRole(writer.id, 999999, admin.id, membership) == WriteResult::NotFound));
+  REQUIRE((store.GrantRole(writer.id, analyst.id, 999999, membership) == WriteResult::NotFound));
+  REQUIRE((RoleErrorSqlState(
+               [&] { store.GrantRole(analyst.id, analyst.id, admin.id, membership); }) == "2BP01"));
+  REQUIRE((RoleErrorSqlState(
+               [&] { store.GrantRole(analyst.id, writer.id, admin.id, membership); }) == "2BP01"));
+  RoleMemberInfo reader_membership;
+  REQUIRE((store.GrantRole(analyst.id, reader.id, admin.id, reader_membership) ==
+           WriteResult::Changed));
+  REQUIRE((store.RevokeRole(writer.id, analyst.id) == WriteResult::Changed));
+  REQUIRE((store.RevokeRole(writer.id, analyst.id) == WriteResult::NotFound));
+  REQUIRE((store.ListRoleMembers().size() == 1));
+  REQUIRE((store.RevokeRole(analyst.id, reader.id) == WriteResult::Changed));
+  REQUIRE(store.ListRoleMembers().empty());
+}
+
+void RunPrivilegeAndOwnershipContract(MetadataStore& store) {
+  Stamp("privileges and ownership");
+  RoleInfo admin;
+  REQUIRE(store.GetRole("perm_admin", admin));
+  RoleInfo analyst;
+  REQUIRE(store.GetRole("perm_analyst", analyst));
+  RoleInfo writer;
+  REQUIRE(store.GetRole("perm_writer", writer));
+  RoleInfo reader;
+  REQUIRE(store.GetRole("perm_reader", reader));
+  CatalogInfo catalog;
+  REQUIRE((store.CreateCatalog("perm_catalog", "/data/perm", CatalogStorage::Local,
+                               CatalogOwnership::Managed, "", catalog,
+                               admin.id) == WriteResult::Changed));
+  REQUIRE((catalog.owner_id == admin.id));
+  SchemaInfo schema;
+  REQUIRE((store.CreateSchema(catalog.id, "public", "public", schema, admin.id) ==
+           WriteResult::Changed));
+  REQUIRE((schema.owner_id == admin.id));
+  SchemaInfo alt_schema;
+  REQUIRE((store.CreateSchema(catalog.id, "alt", "alt", alt_schema, writer.id) ==
+           WriteResult::Changed));
+  REQUIRE((alt_schema.owner_id == writer.id));
+  TableInfo table;
+  REQUIRE((store.CreateTable(schema.id, "events", "/data/perm/events.lance", "s1", table,
+                             admin.id) == WriteResult::Changed));
+  REQUIRE((table.owner_id == admin.id));
+
+  PrivilegeInfo privilege{"table", table.id, analyst.id, "SELECT", admin.id};
+  REQUIRE((store.GrantPrivilege(privilege) == WriteResult::Changed));
+  PrivilegeInfo duplicate = privilege;
+  duplicate.grantor_id = writer.id;
+  REQUIRE((store.GrantPrivilege(duplicate) == WriteResult::Unchanged));
+  auto table_privileges = store.ListPrivileges("table", table.id);
+  REQUIRE((table_privileges.size() == 1));
+  REQUIRE((table_privileges[0].role_id == analyst.id));
+  REQUIRE((table_privileges[0].privilege == "SELECT"));
+  REQUIRE((table_privileges[0].grantor_id == admin.id));
+  REQUIRE((store.GrantPrivilege({"schema", schema.id, analyst.id, "USAGE", admin.id}) ==
+           WriteResult::Changed));
+  REQUIRE((store.GrantPrivilege({"catalog", catalog.id, reader.id, "CONNECT", admin.id}) ==
+           WriteResult::Changed));
+  REQUIRE((store.GrantPrivilege({"table", table.id, analyst.id, "INSERT", admin.id}) ==
+           WriteResult::Changed));
+  REQUIRE((store.ListPrivilegesForRole(analyst.id).size() == 3));
+  REQUIRE((store.ListPrivilegesForRole(reader.id).size() == 1));
+  REQUIRE_THROWS_AS(store.ListPrivileges("database", 1), MetadataError);
+  REQUIRE_THROWS_AS(store.RevokePrivilege("database", 1, analyst.id, "SELECT"), MetadataError);
+  REQUIRE_THROWS_AS(store.DeletePrivilegesForObject("database", 1), MetadataError);
+  REQUIRE((store.RevokePrivilege("table", table.id, analyst.id, "SELECT") == WriteResult::Changed));
+  REQUIRE(
+      (store.RevokePrivilege("table", table.id, analyst.id, "SELECT") == WriteResult::NotFound));
+  REQUIRE((store.GrantPrivilege({"table", table.id, analyst.id, "UPDATE", admin.id}) ==
+           WriteResult::Changed));
+  REQUIRE((store.DeletePrivilegesForObject("table", table.id) == WriteResult::Changed));
+  REQUIRE(store.ListPrivileges("table", table.id).empty());
+  REQUIRE((store.DeletePrivilegesForObject("table", table.id) == WriteResult::Unchanged));
+
+  REQUIRE((store.SetOwner("table", table.id, writer.id) == WriteResult::Changed));
+  TableInfo owned;
+  REQUIRE(store.GetTable(schema.id, "events", owned));
+  REQUIRE((owned.owner_id == writer.id));
+  REQUIRE((store.SetOwner("table", table.id, writer.id) == WriteResult::Unchanged));
+  REQUIRE((store.SetOwner("table", 999999, writer.id) == WriteResult::NotFound));
+  REQUIRE((store.SetOwner("schema", schema.id, writer.id) == WriteResult::Changed));
+  REQUIRE((store.SetOwner("catalog", catalog.id, writer.id) == WriteResult::Changed));
+  REQUIRE_THROWS_AS(store.SetOwner("database", catalog.id, writer.id), MetadataError);
+
+  CatalogInfo unowned_catalog;
+  REQUIRE((store.CreateCatalog("unowned_catalog", "/data/unowned", CatalogStorage::Local,
+                               CatalogOwnership::Managed, "",
+                               unowned_catalog) == WriteResult::Changed));
+  REQUIRE((unowned_catalog.owner_id == 0));
+  SchemaInfo unowned_schema;
+  REQUIRE((store.CreateSchema(unowned_catalog.id, "public", "public", unowned_schema) ==
+           WriteResult::Changed));
+  REQUIRE((unowned_schema.owner_id == 0));
+  TableInfo unowned_table;
+  REQUIRE((store.CreateTable(unowned_schema.id, "events", "/data/unowned/events.lance", "s1",
+                             unowned_table) == WriteResult::Changed));
+  REQUIRE((unowned_table.owner_id == 0));
+  REQUIRE((store.ClaimUnownedObjects(reader.id) == 3));
+  REQUIRE(store.GetCatalog("unowned_catalog", unowned_catalog));
+  REQUIRE((unowned_catalog.owner_id == reader.id));
+  REQUIRE(store.GetSchema(unowned_catalog.id, "public", unowned_schema));
+  REQUIRE((unowned_schema.owner_id == reader.id));
+  REQUIRE(store.GetTable(unowned_schema.id, "events", unowned_table));
+  REQUIRE((unowned_table.owner_id == reader.id));
+  REQUIRE((store.ClaimUnownedObjects(reader.id) == 0));
+
+  TableInfo replace_probe;
+  REQUIRE((store.CreateTable(schema.id, "replace_me", "/data/perm/replace.lance", "s0",
+                             replace_probe, admin.id) == WriteResult::Changed));
+  REQUIRE((replace_probe.owner_id == admin.id));
+  TableInfo replacement;
+  REQUIRE((store.ReplaceTable(schema.id, "replace_me", "/data/perm/replace.lance", "s1",
+                              replacement, reader.id) == WriteResult::Changed));
+  REQUIRE((replacement.owner_id == reader.id));
+
+  REQUIRE(
+      (store.RenameTable(owned.id, "events_renamed", owned.version) == TableUpdateResult::Updated));
+  TableInfo renamed;
+  REQUIRE(store.GetTable(schema.id, "events_renamed", renamed));
+  REQUIRE((renamed.owner_id == writer.id));
+  REQUIRE((store.MoveTable(renamed.id, alt_schema.id, "/data/perm/moved.lance", renamed.version) ==
+           TableUpdateResult::Updated));
+  TableInfo moved;
+  REQUIRE(store.GetTable(alt_schema.id, "events_renamed", moved));
+  REQUIRE((moved.owner_id == writer.id));
+  TableInfo other;
+  REQUIRE((store.CreateTable(alt_schema.id, "second", "/data/perm/second.lance", "s1", other,
+                             reader.id) == WriteResult::Changed));
+  REQUIRE((other.owner_id == reader.id));
+  REQUIRE((store.SwapTables(moved.id, other.id, moved.version, other.version) ==
+           TableUpdateResult::Updated));
+  TableInfo swapped;
+  REQUIRE(store.GetTableById(moved.id, swapped));
+  REQUIRE((swapped.owner_id == writer.id));
+  REQUIRE(store.GetTableById(other.id, swapped));
+  REQUIRE((swapped.owner_id == reader.id));
+
+  REQUIRE((store.GrantPrivilege({"table", unowned_table.id, analyst.id, "SELECT", admin.id}) ==
+           WriteResult::Changed));
+  REQUIRE((store.DropTable(unowned_schema.id, "events") == WriteResult::Changed));
+  REQUIRE((store.PurgeTable(unowned_schema.id, "events") == WriteResult::Changed));
+  REQUIRE(store.ListPrivileges("table", unowned_table.id).empty());
+  REQUIRE((store.DropCatalog("unowned_catalog") == WriteResult::Changed));
+  REQUIRE((store.PurgeCatalog("unowned_catalog") == WriteResult::Changed));
+  REQUIRE((store.DropCatalog("perm_catalog") == WriteResult::Changed));
+  REQUIRE((store.PurgeCatalog("perm_catalog") == WriteResult::Changed));
+  REQUIRE(store.ListPrivileges("catalog", catalog.id).empty());
+  REQUIRE(store.ListPrivileges("schema", schema.id).empty());
+}
+
+void RunRoleDependencyContract(MetadataStore& store) {
+  Stamp("role dependencies");
+  RoleInfo admin;
+  REQUIRE(store.GetRole("perm_admin", admin));
+  RoleInfo catalog_owner;
+  catalog_owner.name = "dep_catalog_owner";
+  REQUIRE((store.CreateRole(catalog_owner) == WriteResult::Changed));
+  RoleInfo schema_owner;
+  schema_owner.name = "dep_schema_owner";
+  REQUIRE((store.CreateRole(schema_owner) == WriteResult::Changed));
+  RoleInfo table_owner;
+  table_owner.name = "dep_table_owner";
+  REQUIRE((store.CreateRole(table_owner) == WriteResult::Changed));
+  CatalogInfo dep_catalog;
+  REQUIRE((store.CreateCatalog("dep_catalog", "/data/dep", CatalogStorage::Local,
+                               CatalogOwnership::Managed, "", dep_catalog,
+                               catalog_owner.id) == WriteResult::Changed));
+  SchemaInfo dep_schema;
+  REQUIRE((store.CreateSchema(dep_catalog.id, "public", "public", dep_schema, schema_owner.id) ==
+           WriteResult::Changed));
+  TableInfo dep_table;
+  REQUIRE((store.CreateTable(dep_schema.id, "events", "/data/dep/events.lance", "s1", dep_table,
+                             table_owner.id) == WriteResult::Changed));
+  REQUIRE((RoleErrorSqlState([&] { store.DropRole("dep_catalog_owner"); }) == "2BP01"));
+  REQUIRE((RoleErrorSqlState([&] { store.DropRole("dep_schema_owner"); }) == "2BP01"));
+  REQUIRE((RoleErrorSqlState([&] { store.DropRole("dep_table_owner"); }) == "2BP01"));
+  REQUIRE((store.DropCatalog("dep_catalog") == WriteResult::Changed));
+  REQUIRE((RoleErrorSqlState([&] { store.DropRole("dep_catalog_owner"); }) == "2BP01"));
+  REQUIRE((RoleErrorSqlState([&] { store.DropRole("dep_schema_owner"); }) == "2BP01"));
+  REQUIRE((RoleErrorSqlState([&] { store.DropRole("dep_table_owner"); }) == "2BP01"));
+  REQUIRE((store.PurgeCatalog("dep_catalog") == WriteResult::Changed));
+  REQUIRE((store.DropRole("dep_catalog_owner") == WriteResult::Changed));
+  REQUIRE((store.DropRole("dep_schema_owner") == WriteResult::Changed));
+  REQUIRE((store.DropRole("dep_table_owner") == WriteResult::Changed));
+  REQUIRE((store.DropRole("dep_catalog_owner") == WriteResult::NotFound));
+
+  RoleInfo group;
+  group.name = "dep_group";
+  REQUIRE((store.CreateRole(group) == WriteResult::Changed));
+  RoleInfo member;
+  member.name = "dep_member";
+  REQUIRE((store.CreateRole(member) == WriteResult::Changed));
+  RoleInfo grantor;
+  grantor.name = "dep_grantor";
+  REQUIRE((store.CreateRole(grantor) == WriteResult::Changed));
+  RoleMemberInfo membership;
+  REQUIRE((store.GrantRole(group.id, member.id, grantor.id, membership) == WriteResult::Changed));
+  REQUIRE((RoleErrorSqlState([&] { store.DropRole("dep_grantor"); }) == "2BP01"));
+  REQUIRE((store.RevokeRole(group.id, member.id) == WriteResult::Changed));
+  REQUIRE((store.DropRole("dep_grantor") == WriteResult::Changed));
+  REQUIRE((store.DropRole("dep_member") == WriteResult::Changed));
+  REQUIRE((store.DropRole("dep_group") == WriteResult::Changed));
+
+  CatalogInfo grant_catalog;
+  REQUIRE((store.CreateCatalog("dep_grant_catalog", "/data/dep-grant", CatalogStorage::Local,
+                               CatalogOwnership::Managed, "", grant_catalog,
+                               admin.id) == WriteResult::Changed));
+  RoleInfo privilege_grantor;
+  privilege_grantor.name = "dep_privilege_grantor";
+  REQUIRE((store.CreateRole(privilege_grantor) == WriteResult::Changed));
+  RoleInfo grantee;
+  grantee.name = "dep_grantee";
+  REQUIRE((store.CreateRole(grantee) == WriteResult::Changed));
+  REQUIRE((store.GrantPrivilege({"catalog", grant_catalog.id, grantee.id, "CONNECT",
+                                 privilege_grantor.id}) == WriteResult::Changed));
+  REQUIRE((RoleErrorSqlState([&] { store.DropRole("dep_privilege_grantor"); }) == "2BP01"));
+  REQUIRE((store.RevokePrivilege("catalog", grant_catalog.id, grantee.id, "CONNECT") ==
+           WriteResult::Changed));
+  REQUIRE((store.DropRole("dep_privilege_grantor") == WriteResult::Changed));
+  REQUIRE((store.DropRole("dep_grantee") == WriteResult::Changed));
+
+  RoleInfo received;
+  received.name = "dep_received";
+  REQUIRE((store.CreateRole(received) == WriteResult::Changed));
+  RoleInfo group_two;
+  group_two.name = "dep_group_two";
+  REQUIRE((store.CreateRole(group_two) == WriteResult::Changed));
+  REQUIRE(
+      (store.GrantRole(group_two.id, received.id, admin.id, membership) == WriteResult::Changed));
+  REQUIRE((store.GrantPrivilege({"catalog", grant_catalog.id, received.id, "CREATE", admin.id}) ==
+           WriteResult::Changed));
+  REQUIRE((store.DropRole("dep_received") == WriteResult::Changed));
+  REQUIRE(store.ListRoleMembersForMember(received.id).empty());
+  REQUIRE(store.ListPrivilegesForRole(received.id).empty());
+  REQUIRE((store.DropRole("dep_group_two") == WriteResult::Changed));
+  REQUIRE((store.DropCatalog("dep_grant_catalog") == WriteResult::Changed));
+  REQUIRE((store.PurgeCatalog("dep_grant_catalog") == WriteResult::Changed));
+}
+
+void RunRoleMaintenanceContract(MetadataStore& store) {
+  Stamp("role maintenance");
+  RoleInfo old_role;
+  old_role.name = "maint_old";
+  REQUIRE((store.CreateRole(old_role) == WriteResult::Changed));
+  RoleInfo new_role;
+  new_role.name = "maint_new";
+  REQUIRE((store.CreateRole(new_role) == WriteResult::Changed));
+  RoleInfo grantee;
+  grantee.name = "maint_grantee";
+  REQUIRE((store.CreateRole(grantee) == WriteResult::Changed));
+  RoleInfo group;
+  group.name = "maint_group";
+  REQUIRE((store.CreateRole(group) == WriteResult::Changed));
+
+  RoleInfo renamed;
+  REQUIRE((store.RenameRole("maint_old", "maint_renamed", renamed) == WriteResult::Changed));
+  REQUIRE((renamed.id == old_role.id));
+  REQUIRE((renamed.name == "maint_renamed"));
+  REQUIRE(!store.GetRole("maint_old", renamed));
+  REQUIRE(store.GetRole("maint_renamed", renamed));
+  REQUIRE((store.RenameRole("maint_renamed", "maint_new", renamed) == WriteResult::Duplicate));
+  REQUIRE((store.RenameRole("maint_missing", "maint_other", renamed) == WriteResult::NotFound));
+  REQUIRE((store.RenameRole("maint_renamed", "maint_renamed", renamed) == WriteResult::Unchanged));
+
+  CatalogInfo catalog;
+  REQUIRE((store.CreateCatalog("maint_catalog", "/data/maint", CatalogStorage::Local,
+                               CatalogOwnership::Managed, "", catalog,
+                               old_role.id) == WriteResult::Changed));
+  SchemaInfo schema;
+  REQUIRE((store.CreateSchema(catalog.id, "public", "public", schema, old_role.id) ==
+           WriteResult::Changed));
+  TableInfo table;
+  REQUIRE((store.CreateTable(schema.id, "events", "/data/maint/events.lance", "s1", table,
+                             old_role.id) == WriteResult::Changed));
+  REQUIRE((store.GrantPrivilege({"table", table.id, grantee.id, "SELECT", old_role.id}) ==
+           WriteResult::Changed));
+  RoleMemberInfo membership;
+  REQUIRE((store.GrantRole(group.id, grantee.id, old_role.id, membership) == WriteResult::Changed));
+  REQUIRE((store.ReassignOwned(old_role.id, new_role.id) == WriteResult::Changed));
+  REQUIRE((store.ReassignOwned(old_role.id, new_role.id) == WriteResult::Unchanged));
+  REQUIRE(store.GetCatalog("maint_catalog", catalog));
+  REQUIRE((catalog.owner_id == new_role.id));
+  REQUIRE(store.GetSchema(catalog.id, "public", schema));
+  REQUIRE((schema.owner_id == new_role.id));
+  REQUIRE(store.GetTable(schema.id, "events", table));
+  REQUIRE((table.owner_id == new_role.id));
+  auto privileges = store.ListPrivileges("table", table.id);
+  REQUIRE((privileges.size() == 1));
+  REQUIRE((privileges[0].grantor_id == new_role.id));
+  auto members = store.ListRoleMembers();
+  REQUIRE((members.size() == 1));
+  REQUIRE((members[0].grantor_id == new_role.id));
+  REQUIRE((store.DropRole("maint_renamed") == WriteResult::Changed));
+
+  RoleInfo disposable;
+  disposable.name = "maint_disposable";
+  REQUIRE((store.CreateRole(disposable) == WriteResult::Changed));
+  CatalogInfo owned_catalog;
+  REQUIRE((store.CreateCatalog("maint_drop_catalog", "/data/maint-drop", CatalogStorage::Local,
+                               CatalogOwnership::Managed, "", owned_catalog,
+                               new_role.id) == WriteResult::Changed));
+  SchemaInfo owned_schema;
+  REQUIRE((store.CreateSchema(owned_catalog.id, "public", "public", owned_schema, new_role.id) ==
+           WriteResult::Changed));
+  TableInfo owned_table;
+  REQUIRE((store.CreateTable(owned_schema.id, "events", "/data/maint-drop/events.lance", "s1",
+                             owned_table, disposable.id) == WriteResult::Changed));
+  REQUIRE((store.GrantPrivilege({"catalog", owned_catalog.id, grantee.id, "CONNECT",
+                                 disposable.id}) == WriteResult::Changed));
+  REQUIRE((store.DropOwned(disposable.id) == WriteResult::Changed));
+  REQUIRE(store.GetCatalog("maint_drop_catalog", owned_catalog));
+  REQUIRE((owned_catalog.owner_id == new_role.id));
+  REQUIRE(!store.GetTableById(owned_table.id, owned_table));
+  TableInfo versioned_table;
+  REQUIRE(!store.LookupCatalogTable(owned_schema.id, "events", store.CurrentCommitTsn(),
+                                    versioned_table));
+  REQUIRE(store.ListPrivileges("catalog", owned_catalog.id).empty());
+  REQUIRE((store.DropRole("maint_disposable") == WriteResult::Changed));
+
+  RoleInfo schema_owner;
+  schema_owner.name = "maint_schema_owner";
+  REQUIRE((store.CreateRole(schema_owner) == WriteResult::Changed));
+  SchemaInfo disposable_schema;
+  REQUIRE((store.CreateSchema(owned_catalog.id, "owned_schema", "owned_schema", disposable_schema,
+                              schema_owner.id) == WriteResult::Changed));
+  TableInfo schema_table;
+  REQUIRE((store.CreateTable(disposable_schema.id, "events", "/data/maint-drop/schema.lance", "s1",
+                             schema_table, schema_owner.id) == WriteResult::Changed));
+  REQUIRE((store.DropOwned(schema_owner.id) == WriteResult::Changed));
+  REQUIRE(!store.GetSchema(owned_catalog.id, "owned_schema", disposable_schema));
+  REQUIRE(!store.GetTableById(schema_table.id, schema_table));
+  SchemaInfo versioned_schema;
+  REQUIRE(!store.LookupCatalogSchema(owned_catalog.id, "owned_schema", store.CurrentCommitTsn(),
+                                     versioned_schema));
+  REQUIRE(store.GetCatalog("maint_drop_catalog", owned_catalog));
+  REQUIRE((store.DropRole("maint_schema_owner") == WriteResult::Changed));
+
+  RoleInfo received;
+  received.name = "maint_received";
+  REQUIRE((store.CreateRole(received) == WriteResult::Changed));
+  REQUIRE((store.GrantPrivilege({"table", table.id, received.id, "SELECT", new_role.id}) ==
+           WriteResult::Changed));
+  REQUIRE((store.DropOwned(received.id) == WriteResult::Changed));
+  REQUIRE(store.ListPrivilegesForRole(received.id).empty());
+  REQUIRE(store.GetTableById(table.id, table));
+  REQUIRE((store.DropRole("maint_received") == WriteResult::Changed));
+
+  REQUIRE((store.DropCatalog("maint_catalog") == WriteResult::Changed));
+  REQUIRE((store.PurgeCatalog("maint_catalog") == WriteResult::Changed));
+  REQUIRE((store.DropCatalog("maint_drop_catalog") == WriteResult::Changed));
+  REQUIRE((store.PurgeCatalog("maint_drop_catalog") == WriteResult::Changed));
+  REQUIRE((store.DropRole("maint_group") == WriteResult::Changed));
+  REQUIRE((store.DropRole("maint_new") == WriteResult::Changed));
+  REQUIRE((store.DropRole("maint_grantee") == WriteResult::Changed));
+}
+
+void RunRoleTransactionContract(MetadataStore& store) {
+  Stamp("role session transaction");
+  RoleInfo role;
+  role.name = "session_tx_role";
+  store.BeginSessionTransaction();
+  REQUIRE((store.CreateRole(role) == WriteResult::Changed));
+  RoleInfo found;
+  REQUIRE(store.GetRole("session_tx_role", found));
+  REQUIRE((found.name == "session_tx_role"));
+  store.RollbackSessionTransaction();
+  REQUIRE(!store.GetRole("session_tx_role", found));
+
+  store.BeginSessionTransaction();
+  RoleInfo committed;
+  committed.name = "session_tx_role";
+  REQUIRE((store.CreateRole(committed) == WriteResult::Changed));
+  store.CommitSessionTransaction();
+  REQUIRE(store.GetRole("session_tx_role", found));
+  REQUIRE((store.DropRole("session_tx_role") == WriteResult::Changed));
+}
+
 void RunSuite(hyleon::metadata::MetadataStore& store) {
   Stamp("initialize");
   store.Initialize();
   store.Initialize();
   Stamp("initial cleanup");
   RunPostgresCleanup(store);
+  RunRoleAndMembershipContract(store);
+  RunPrivilegeAndOwnershipContract(store);
+  RunRoleDependencyContract(store);
+  RunRoleMaintenanceContract(store);
+  RunRoleTransactionContract(store);
   RunCatalogLifecycle(store);
   RunCatalogLookupById(store);
   RunSchemaAndTableLifecycle(store);
@@ -4253,6 +4863,33 @@ TEST_CASE("a statement that fails to prepare keeps the engine's sqlstate", "[met
   REQUIRE((report.sqlstate != hyleon::pgwire::sqlstate::INTERNAL_ERROR));
 }
 
+TEST_CASE("the metadata schema carries the permission tables", "[metadata_store]") {
+  duckdb::DuckDB database(nullptr);
+  duckdb::Connection connection(database);
+  auto created = connection.Query(hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
+  REQUIRE((created != nullptr));
+  REQUIRE((!created->HasError()));
+  REQUIRE((Scalar(connection,
+                  "SELECT count(*) FROM information_schema.tables WHERE table_name IN "
+                  "('hyleon_role', 'hyleon_role_member', 'hyleon_privilege')") == 3));
+  REQUIRE((Scalar(connection,
+                  "SELECT count(*) FROM information_schema.columns WHERE table_name = "
+                  "'hyleon_role' AND column_name IN ('id', 'name', 'superuser', 'can_login', "
+                  "'password_verifier', 'created_at', 'updated_at')") == 7));
+  REQUIRE((Scalar(connection,
+                  "SELECT count(*) FROM information_schema.columns WHERE table_name = "
+                  "'hyleon_role_member' AND column_name IN ('id', 'role_id', 'member_id', "
+                  "'grantor_id')") == 4));
+  REQUIRE((Scalar(connection,
+                  "SELECT count(*) FROM information_schema.columns WHERE table_name = "
+                  "'hyleon_privilege' AND column_name IN ('object_type', 'object_id', 'role_id', "
+                  "'privilege', 'grantor_id')") == 5));
+  REQUIRE((Scalar(connection,
+                  "SELECT count(*) FROM information_schema.columns WHERE "
+                  "table_name IN ('hyleon_catalog', 'hyleon_schema', 'hyleon_table') "
+                  "AND column_name = 'owner_id'") == 3));
+}
+
 TEST_CASE("the metadata schema carries the partition tables", "[metadata_store]") {
   duckdb::DuckDB database(nullptr);
   duckdb::Connection connection(database);
@@ -4364,4 +5001,25 @@ TEST_CASE("partition commit coordinator cleans orphan on version conflict",
   REQUIRE(result.cleanup_attempted);
   REQUIRE(cleaned);
   REQUIRE((result.metadata_result == WriteResult::Unchanged));
+}
+
+TEST_CASE("initialize reports the previous schema version", "[metadata_store]") {
+  const auto path = ScratchDatabase("initialize_previous_version.duckdb");
+  {
+    auto store = hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(path));
+    REQUIRE((store->Initialize() == -1));
+    REQUIRE((store->Initialize() == hyleon::metadata::kMetadataSchemaVersion));
+  }
+  RemoveScratchDatabase(path);
+  {
+    StaleSchemaRegistry stale;
+    stale.path = ScratchPath("initialize_migration_version.duckdb");
+    stale.WriteVersionTenLayout();
+    {
+      auto migrated = hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(stale.path));
+      REQUIRE((migrated->Initialize() == 10));
+      REQUIRE((migrated->Initialize() == hyleon::metadata::kMetadataSchemaVersion));
+    }
+    RemoveScratchDatabase(stale.path);
+  }
 }

@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <utility>
+#include "lance_authorization.hpp"
 #include "lance_common.hpp"
 #include "lance_delete.hpp"
 #include "lance_ffi.hpp"
@@ -164,7 +165,6 @@ bool TryBuildLanceDeleteFilterIR(LogicalDelete& op, string& out_filter_ir, strin
 }
 
 }
-
 struct LanceDeleteSourceState : public GlobalSourceState {
   bool emitted = false;
 };
@@ -249,8 +249,8 @@ public:
     return true;
   }
 
-  unique_ptr<GlobalSinkState> GetGlobalSinkState(
-      [[maybe_unused]] ClientContext& context) const override {
+  unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext& context) const override {
+    LanceAuthorizeTableWrite(context, table, hyleon::auth::DeletePrivilege(context), "DELETE");
     return make_uniq<LanceDeleteByRowIdsGlobalState>();
   }
 
@@ -391,7 +391,6 @@ PhysicalOperator* PlanLanceDeleteByRowIds(PhysicalPlanGenerator& planner, Logica
 }
 
 }
-
 class PhysicalLanceDelete final : public PhysicalOperator {
 public:
   static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::EXTENSION;
@@ -420,6 +419,9 @@ public:
     }
 
     state.emitted = true;
+
+    LanceAuthorizeTableWrite(context.client, table, hyleon::auth::DeletePrivilege(context.client),
+                             "DELETE");
 
     LanceReserveAppendOnlyMemWalBase(context.client, table);
 

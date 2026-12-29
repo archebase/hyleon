@@ -18,6 +18,7 @@
 #include "pgwire/numeric_text.hpp"
 #include "pgwire/pg_settings_catalog.hpp"
 #include "pgwire/protocol.hpp"
+#include "pgwire/session_identity.hpp"
 
 #include "pgwire/whitespace.hpp"
 #include "sql_escapes.hpp"
@@ -25,6 +26,17 @@
 #include "statement_text.hpp"
 
 namespace hyleon::pgwire {
+
+inline bool CopyFileAccessAllowed(duckdb::ClientContext& context) {
+  const auto* identity = hyleon::auth::FindSessionIdentity(context);
+  if (identity == nullptr || identity->admin) {
+    return true;
+  }
+  if (identity->authenticated && identity->role_id <= 0) {
+    return true;
+  }
+  return identity->authenticated && identity->superuser;
+}
 
 enum class SettingOwner : unsigned char {
   kSession,
@@ -38,6 +50,7 @@ enum class SettingDefault : unsigned char {
   kTimeZone,
   kServerVersion,
   kSessionUser,
+  kSuperuser,
   kScramIterations,
   kServerVersionNum,
 };
@@ -112,7 +125,11 @@ constexpr std::array<SettingDefinition, 34> kSettingDefinitions = {{
      .literal_default = "on",
      .validation = SettingValidation::kStandardConformingStrings,
      .reported = true},
-    {.name = "is_superuser", .literal_default = "off", .reported = true, .read_only = true},
+    {.name = "is_superuser",
+     .default_kind = SettingDefault::kSuperuser,
+     .literal_default = "off",
+     .reported = true,
+     .read_only = true},
     {.name = "session_authorization",
      .default_kind = SettingDefault::kSessionUser,
      .literal_default = "",

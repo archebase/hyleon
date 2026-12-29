@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <optional>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -18,6 +19,8 @@
 #include "pgwire/catalog_display.hpp"
 #include "pgwire/compatibility_settings.hpp"
 #include "pgwire/errors.hpp"
+#include "pgwire/security_observability.hpp"
+#include "pgwire/server.hpp"
 #include "pgwire/server_diagnostics.hpp"
 #include "pgwire/sql_quote.hpp"
 
@@ -158,7 +161,8 @@ bool EnsureTempDirectory(const std::string& directory) {
   return true;
 }
 
-void ConfigureConnection(duckdb::Connection& bootstrap, const ServerConfig& config) {
+void ConfigureConnection(duckdb::Connection& bootstrap, const ServerConfig& config,
+                         std::string_view owner) {
   std::string error;
   if (!RunStatements(bootstrap, BuildEngineSetupSql(config), error)) {
     throw std::runtime_error("could not configure the query engine: " + error);
@@ -174,7 +178,7 @@ void ConfigureConnection(duckdb::Connection& bootstrap, const ServerConfig& conf
                      error)) {
     throw std::runtime_error("could not configure the metadata store: " + error);
   }
-  if (!hyleon::pgwire::InstallCatalogCompatibility(bootstrap, config.wire.user, error,
+  if (!hyleon::pgwire::InstallCatalogCompatibility(bootstrap, owner, error,
                                                    config.wire.server_version)) {
     throw std::runtime_error("could not install the PostgreSQL catalog compatibility entries: " +
                              error);
@@ -265,8 +269,12 @@ EngineRuntime StartEngine(ServerConfig& config, bool adopt_configured_catalogs) 
 
   std::vector<metadata::CatalogInfo> catalogs;
   try {
-    runtime.store = metadata::CreateMetadataStore(config.metadata);
-    runtime.store->Initialize();
+    runtime.store =
+        std::shared_ptr<metadata::MetadataStore>(metadata::CreateMetadataStore(config.metadata));
+    const int64_t previous_version = runtime.store->Initialize();
+    const bool roles_empty = runtime.store->ListRoles().empty();
+    hyleon::pgwire::LogMetadataStartup(previous_version, metadata::kMetadataSchemaVersion,
+                                       roles_empty);
     catalogs = runtime.store->ListCatalogs();
   } catch (...) {
     throw EngineStartupError(
@@ -274,12 +282,31 @@ EngineRuntime StartEngine(ServerConfig& config, bool adopt_configured_catalogs) 
         hyleon::pgwire::DescribeCaughtException("the operation gave no reason").message);
   }
 
+  BootstrapInput bootstrap_input;
+  bootstrap_input.role = config.bootstrap_role;
+  bootstrap_input.password_file = config.bootstrap_password_file;
+  bootstrap_input.legacy_user = config.legacy_auth_user;
+  bootstrap_input.legacy_password = config.legacy_auth_password;
+  bootstrap_input.require_password = config.wire.auth == hyleon::pgwire::AuthMethod::SCRAM;
+  const BootstrapOutcome bootstrap_outcome = BootstrapSuperuser(*runtime.store, bootstrap_input);
+  if (!bootstrap_outcome.ok) {
+    throw EngineStartupError("could not prepare the bootstrap role: " + bootstrap_outcome.error);
+  }
+  config.wire.role_lookup =
+      [store = runtime.store](std::string_view name) -> std::optional<hyleon::pgwire::LoginRole> {
+    metadata::RoleInfo role;
+    if (!store->GetRole(std::string(name), role) || !role.can_login) {
+      return std::nullopt;
+    }
+    return hyleon::pgwire::LoginRole{role.id, role.name, role.superuser, role.password_verifier};
+  };
+
   if (!EnsureTempDirectory(config.engine.temp_directory)) {
     throw EngineStartupError("could not create the temp directory");
   }
   hyleon::pgwire::SetCatalogDisplaySource(hyleon::pgwire::CreateMetadataCatalogDisplaySource());
   try {
-    ConfigureConnection(bootstrap, config);
+    ConfigureConnection(bootstrap, config, bootstrap_outcome.role_name);
   } catch (const std::exception& error) {
     throw EngineStartupError(error.what());
   }
@@ -293,6 +320,15 @@ EngineRuntime StartEngine(ServerConfig& config, bool adopt_configured_catalogs) 
     }
   } else {
     config.wire.grammar_extensions = {"physical_ai"};
+  }
+
+  if (bootstrap_outcome.role_id > 0) {
+    try {
+      (void)runtime.store->ClaimUnownedObjects(bootstrap_outcome.role_id);
+    } catch (const std::exception& error) {
+      throw EngineStartupError("could not claim unowned catalog objects: " +
+                               std::string(error.what()));
+    }
   }
 
   if (config.default_catalog.empty() && catalogs.size() == 1) {

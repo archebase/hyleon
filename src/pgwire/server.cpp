@@ -10,7 +10,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <openssl/rand.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -27,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -41,10 +41,10 @@
 #include "pgwire/buffer.hpp"
 #include "pgwire/errno_text.hpp"
 #include "pgwire/errors.hpp"
-#include "pgwire/md5.hpp"
 #include "pgwire/numeric_text.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/scram.hpp"
+#include "pgwire/security_observability.hpp"
 #include "pgwire/server_diagnostics.hpp"
 #include "pgwire/session.hpp"
 #include "pgwire/whitespace.hpp"
@@ -209,14 +209,6 @@ int32_t DecodeInt32(const char* bytes) {
   return static_cast<int32_t>(ReadBigEndianUInt32(std::string_view(bytes, sizeof(int32_t)), 0));
 }
 
-std::array<uint8_t, 4> RandomSalt() {
-  std::array<uint8_t, 4> salt{};
-  if (RAND_bytes(salt.data(), static_cast<int>(salt.size())) != 1) {
-    throw std::runtime_error("could not generate random bytes for the authentication salt");
-  }
-  return salt;
-}
-
 class SocketSink : public MessageSink {
 public:
   explicit SocketSink(int fd, int write_timeout_ms = 0)
@@ -328,6 +320,31 @@ std::vector<std::pair<std::string, std::string>> ParseStartupOptions(std::string
   return settings;
 }
 
+std::string RemoteAddress(int client_fd) {
+  sockaddr_storage address{};
+  socklen_t length = sizeof(address);
+  auto* const storage = reinterpret_cast<sockaddr*>(&address);
+  if (::getpeername(client_fd, storage, &length) != 0) {
+    return {};
+  }
+  char host[NI_MAXHOST] = {};
+  char service[NI_MAXSERV] = {};
+  if (::getnameinfo(storage, length, host, sizeof(host), service, sizeof(service),
+                    NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+    return {};
+  }
+  std::string remote(host);
+  if (service[0] != '\0') {
+    if (address.ss_family == AF_INET6) {
+      remote = "[" + remote + "]:";
+    } else {
+      remote += ":";
+    }
+    remote += service;
+  }
+  return remote;
+}
+
 }
 
 struct Server::SharedState {
@@ -358,8 +375,8 @@ struct Server::SharedState {
   static StartupOutcome ReadStartup(int client_fd, StartupMessage& startup, CancelKey& cancel,
                                     std::string& error);
   bool Authenticate(int client_fd, const StartupMessage& startup, std::string& error,
-                    AuthFailure& failure) const;
-  bool AuthenticateScram(int client_fd, const std::string& user, std::string& error,
+                    AuthFailure& failure, LoginRole& role) const;
+  bool AuthenticateScram(int client_fd, const LoginRole& role, std::string& error,
                          AuthFailure& failure) const;
   static bool ReadPasswordMessage(int client_fd, std::string& payload, std::string& error);
   static void WriteFatal(int client_fd, std::string_view sqlstate, std::string_view message);
@@ -860,53 +877,40 @@ bool Server::SharedState::ReadPasswordMessage(int client_fd, std::string& payloa
 }
 
 bool Server::SharedState::Authenticate(int client_fd, const StartupMessage& startup,
-                                       std::string& error, AuthFailure& failure) const {
+                                       std::string& error, AuthFailure& failure,
+                                       LoginRole& role) const {
   const std::string user = startup.Parameter("user");
-  if (!config_.user.empty() && user != config_.user) {
+  if (user.empty() || !config_.role_lookup) {
     failure = AuthFailure::kRole;
-    error = "role \"" + user + "\" does not exist";
+    error = "role \"" + user + "\" does not exist or cannot log in";
     return false;
   }
+  const std::optional<LoginRole> resolved = config_.role_lookup(user);
+  if (!resolved.has_value()) {
+    failure = AuthFailure::kRole;
+    error = "role \"" + user + "\" does not exist or cannot log in";
+    return false;
+  }
+  role = *resolved;
   if (config_.auth == AuthMethod::Trust) {
     return true;
   }
-  if (config_.auth == AuthMethod::SCRAM) {
-    return AuthenticateScram(client_fd, user, error, failure);
-  }
-
-  const std::array<uint8_t, 4> salt = RandomSalt();
-  Buffer out;
-  if (config_.auth == AuthMethod::Password) {
-    AppendAuthenticationCleartextPassword(out);
-  } else {
-    AppendAuthenticationMD5Password(out, salt);
-  }
-  if (!WriteAll(client_fd, out.Data().data(), out.Size(), CurrentSocketTimeouts().write_ms)) {
-    error = "client closed the connection during authentication";
+  if (config_.auth != AuthMethod::SCRAM) {
+    failure = AuthFailure::kProtocol;
+    error = "unsupported authentication method";
     return false;
   }
-
-  std::string payload;
-  if (!ReadPasswordMessage(client_fd, payload, error)) {
-    return false;
-  }
-  if (!payload.empty() && payload.back() == '\0') {
-    payload.pop_back();
-  }
-
-  const std::string expected = config_.auth == AuthMethod::Password
-                                   ? config_.password
-                                   : Md5PasswordResponse(user, config_.password, salt);
-  if (!ConstantTimeEquals(payload, expected)) {
-    failure = AuthFailure::kCredentials;
-    error = "password authentication failed for user \"" + user + "\"";
-    return false;
-  }
-  return true;
+  return AuthenticateScram(client_fd, role, error, failure);
 }
 
-bool Server::SharedState::AuthenticateScram(int client_fd, const std::string& user,
+bool Server::SharedState::AuthenticateScram(int client_fd, const LoginRole& role,
                                             std::string& error, AuthFailure& failure) const {
+  ScramVerifier verifier;
+  if (role.password_verifier.empty() || !ParseScramVerifier(role.password_verifier, verifier)) {
+    failure = AuthFailure::kCredentials;
+    error = "password authentication failed for user \"" + role.name + "\"";
+    return false;
+  }
   Buffer out;
   AppendAuthenticationSASL(out, {kScramSha256Mechanism});
   if (!WriteAll(client_fd, out.Data().data(), out.Size(), CurrentSocketTimeouts().write_ms)) {
@@ -940,7 +944,7 @@ bool Server::SharedState::AuthenticateScram(int client_fd, const std::string& us
   const std::string_view client_first =
       std::string_view(payload).substr(separator + 5, static_cast<size_t>(response_length));
 
-  ScramServer scram(user, config_.password);
+  ScramServer scram(role.name, verifier);
   std::string scram_error;
   const std::string server_first = scram.HandleClientFirst(client_first, scram_error);
   if (server_first.empty()) {
@@ -1004,21 +1008,28 @@ void Server::SharedState::HandleClient(int client_fd) {
   }
 
   AuthFailure auth_failure = AuthFailure::kProtocol;
-  if (!Authenticate(client_fd, startup, error, auth_failure)) {
+  LoginRole role;
+  const std::string method = config_.auth == AuthMethod::Trust ? "trust" : "scram-sha-256";
+  const std::string remote = RemoteAddress(client_fd);
+  if (!Authenticate(client_fd, startup, error, auth_failure, role)) {
     std::string_view auth_state = sqlstate::PROTOCOL_VIOLATION;
     if (auth_failure == AuthFailure::kRole) {
       auth_state = sqlstate::INVALID_AUTHORIZATION;
     } else if (auth_failure == AuthFailure::kCredentials) {
       auth_state = sqlstate::INVALID_PASSWORD;
     }
+    LogAuthEvent(false, startup.Parameter("user"), method, remote, auth_state);
     WriteFatal(client_fd, auth_state, error);
     return;
   }
+  LogAuthEvent(true, role.name, method, remote, "00000");
 
   SessionOptions options;
   options.catalog = config_.catalog;
   options.requested_catalog = startup.Parameter("database");
-  options.user = startup.Parameter("user").empty() ? config_.user : startup.Parameter("user");
+  options.user = role.name;
+  options.role_id = role.id;
+  options.superuser = role.superuser;
   options.server_version = config_.server_version;
   options.timezone = config_.timezone;
   options.grammar_extensions = config_.grammar_extensions;

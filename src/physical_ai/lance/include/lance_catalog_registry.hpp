@@ -67,7 +67,8 @@ bool LanceRegistryFindSchema(const LanceRegistryCatalog& catalog, const string& 
                              hyleon::metadata::SchemaInfo& result);
 hyleon::metadata::WriteResult LanceRegistryCreateSchema(const LanceRegistryCatalog& catalog,
                                                         const string& name, const string& location,
-                                                        hyleon::metadata::SchemaInfo& result);
+                                                        hyleon::metadata::SchemaInfo& result,
+                                                        int64_t owner_id = 0);
 hyleon::metadata::WriteResult LanceRegistryRestoreCatalog(const LanceRegistryCatalog& catalog,
                                                           const string& name,
                                                           const std::optional<string>& new_name,
@@ -98,7 +99,8 @@ std::vector<hyleon::metadata::TableInfo> LanceRegistryListDroppedTables(
 hyleon::metadata::WriteResult LanceRegistryCreateTable(const LanceRegistryCatalog& catalog,
                                                        int64_t schema_id, const string& name,
                                                        const string& location,
-                                                       hyleon::metadata::TableInfo& result);
+                                                       hyleon::metadata::TableInfo& result,
+                                                       int64_t owner_id = 0);
 hyleon::metadata::WriteResult LanceRegistryPurgeTable(const LanceRegistryCatalog& catalog,
                                                       int64_t schema_id, const string& name);
 hyleon::metadata::WriteResult LanceRegistryBeginPurgeTable(const LanceRegistryCatalog& catalog,
@@ -107,7 +109,8 @@ hyleon::metadata::WriteResult LanceRegistryReplaceTable(const LanceRegistryCatal
                                                         int64_t schema_id, const string& name,
                                                         const string& location,
                                                         const string& snapshot_id,
-                                                        hyleon::metadata::TableInfo& result);
+                                                        hyleon::metadata::TableInfo& result,
+                                                        int64_t owner_id = 0);
 hyleon::metadata::TableUpdateResult LanceRegistryRestoreTable(const LanceRegistryCatalog& catalog,
                                                               int64_t schema_id, const string& name,
                                                               const std::optional<string>& new_name,

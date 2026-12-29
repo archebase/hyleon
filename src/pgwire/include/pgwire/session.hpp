@@ -32,6 +32,8 @@ struct SessionOptions {
   std::string catalog = "hyleon";
   std::string requested_catalog;
   std::string user = "hyleon";
+  int64_t role_id = 0;
+  bool superuser = false;
   std::string server_version = "16.0";
   std::string timezone = "UTC";
   std::vector<std::string> grammar_extensions;
@@ -144,6 +146,7 @@ private:
           returns_rows(other.returns_rows),
           metadata_deferred(other.metadata_deferred),
           writes(other.writes),
+          truncate_statement(other.truncate_statement),
           session_variable(other.session_variable),
           empty_query(other.empty_query),
           copy_out(other.copy_out),
@@ -163,6 +166,7 @@ private:
         returns_rows = other.returns_rows;
         metadata_deferred = other.metadata_deferred;
         writes = other.writes;
+        truncate_statement = other.truncate_statement;
         session_variable = other.session_variable;
         empty_query = other.empty_query;
         copy_out = other.copy_out;
@@ -185,6 +189,7 @@ private:
     bool returns_rows = false;
     bool metadata_deferred = false;
     bool writes = false;
+    bool truncate_statement = false;
     bool session_variable = false;
     bool empty_query = false;
     bool copy_out = false;

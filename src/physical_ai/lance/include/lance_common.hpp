@@ -3,6 +3,7 @@
 #include <array>
 #include <optional>
 #include <set>
+#include <vector>
 
 #include "duckdb.hpp"
 #include "duckdb/function/table/arrow.hpp"
@@ -12,13 +13,13 @@
 #include "lance_cache_config.hpp"
 #include "lance_ffi.hpp"
 #include "lance_filter_ir.hpp"
+#include "metadata/metadata_store.hpp"
 #include "session_option.hpp"
 
 namespace hyleon::metadata {
 class MetadataError;
 class MetadataStore;
 }
-
 namespace duckdb {
 
 class LanceTableEntry;
@@ -127,21 +128,25 @@ inline const std::array<physical_ai::SessionOptionSpec, 7>& LANCE_OPTIONS() {
        "Rows per fragment a Lance write produces (0 keeps the engine default)", Value::UBIGINT(0),
        0, physical_ai::SESSION_OPTION_UNBOUNDED},
       {LANCE_OPTION_MAX_BYTES_PER_FILE, LogicalTypeId::UBIGINT,
-       "Bytes per data file a Lance write produces (0 keeps the engine default)", Value::UBIGINT(0),
-       0, physical_ai::SESSION_OPTION_UNBOUNDED},
+       "Bytes per data file a Lance write produces (0 keeps the engine "
+       "default)",
+       Value::UBIGINT(0), 0, physical_ai::SESSION_OPTION_UNBOUNDED},
       {LANCE_OPTION_BATCH_READAHEAD, LogicalTypeId::BIGINT,
        "Batches a Lance scan stream keeps in flight", Value::BIGINT(8), -1, LANCE_MAX_READAHEAD},
       {LANCE_OPTION_FRAGMENT_READAHEAD, LogicalTypeId::BIGINT,
        "Fragments the Lance dataset scanner prefetches", Value::BIGINT(2), -1, LANCE_MAX_READAHEAD},
       {LANCE_OPTION_SMALL_FRAGMENT_READAHEAD, LogicalTypeId::BIGINT,
-       "Fragments the dataset scanner prefetches for a table whose fragments all hold at most "
+       "Fragments the dataset scanner prefetches for a table whose fragments "
+       "all hold at most "
        "16 rows",
        Value::BIGINT(64), -1, LANCE_MAX_READAHEAD},
       {LANCE_OPTION_DEFERRED_MATERIALIZATION, LogicalTypeId::BOOLEAN,
-       "Enable deferred materialization for heavy columns when filter pushdown fails",
+       "Enable deferred materialization for heavy columns when filter pushdown "
+       "fails",
        Value::BOOLEAN(true), 0, physical_ai::SESSION_OPTION_UNBOUNDED},
       {LANCE_STRICT_UNIQUE_SETTING, LogicalTypeId::BOOLEAN,
-       "Refuse an INSERT into a Lance table that declares a PRIMARY KEY or UNIQUE constraint "
+       "Refuse an INSERT into a Lance table that declares a PRIMARY KEY or "
+       "UNIQUE constraint "
        "unless "
        "the statement declares ON CONFLICT",
        Value::BOOLEAN(false), 0, physical_ai::SESSION_OPTION_UNBOUNDED},
@@ -706,6 +711,38 @@ void CheckLanceTableWritable(ClientContext& context, const string& input, const 
 
 void CheckLanceDatasetPathWritable(ClientContext& context, const string& path,
                                    const char* operation);
+
+int64_t ResolveLanceMetadataCatalogId(ClientContext& context, const string& catalog_name);
+int64_t ResolveLanceMetadataSchemaId(ClientContext& context, const string& catalog_name,
+                                     const string& schema_name);
+int64_t ResolveLanceMetadataTableId(ClientContext& context, const string& catalog_name,
+                                    const string& schema_name, const string& table_name);
+
+void RequireLanceSchemaCreate(ClientContext& context, int64_t schema_id, const string& catalog_name,
+                              const string& schema_name, const char* action);
+void RequireLanceCatalogCreate(ClientContext& context, int64_t catalog_id,
+                               const string& catalog_name, const char* action);
+void RequireLanceTableOwner(ClientContext& context, int64_t table_id, const string& catalog_name,
+                            const string& schema_name, const string& table_name,
+                            const char* action);
+
+void DropLanceMaterializedTableEntry(ClientContext& context, const std::string& catalog,
+                                     const std::string& schema, const std::string& table);
+void DropLanceMaterializedSchemaEntry(ClientContext& context, const std::string& catalog,
+                                      const std::string& schema);
+
+struct OwnedLanceDataset {
+  hyleon::metadata::CatalogInfo catalog;
+  hyleon::metadata::SchemaInfo schema;
+  hyleon::metadata::TableInfo table;
+};
+
+void EnsureLanceOwnedDatasetsRemovable(ClientContext& context,
+                                       hyleon::metadata::MetadataStore& store,
+                                       const std::vector<OwnedLanceDataset>& datasets);
+
+void RemoveLanceOwnedDatasets(ClientContext& context,
+                              const std::vector<OwnedLanceDataset>& datasets);
 
 LanceDatasetHandle LanceOpenTableDataset(ClientContext& context, const LanceTableEntry& table,
                                          string& out_display_uri, bool at_snapshot = true);

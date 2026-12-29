@@ -25,6 +25,7 @@ add_library(
   pg_system_views.cpp
   protocol.cpp
   scram.cpp
+  security_observability.cpp
   server.cpp
   session.cpp
   session_copy.cpp

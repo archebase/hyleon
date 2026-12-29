@@ -6,6 +6,9 @@
 #include "duckdb/function/copy_function.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/planner/planner_extension.hpp"
+
+#include "../auth/access_control.hpp"
 
 #include "copy_options.hpp"
 #include "exception_classify.hpp"
@@ -320,10 +323,11 @@ void LanceWriteFinalize(ClientContext& context, FunctionData& bind_data_p,
                                created.schema, created.catalog);
       }
       if (bind_data.created_table_replaces_row) {
+        const int64_t owner_id = hyleon::auth::CurrentRoleId(context).value_or(0);
         hyleon::metadata::TableInfo row;
         hyleon::metadata::RequireChanged(
             LanceRegistryReplaceTable(registry, schema.id, created.table,
-                                      bind_data.created_table_location, string(), row),
+                                      bind_data.created_table_location, string(), row, owner_id),
             hyleon::metadata::WriteExpectation{hyleon::metadata::WriteOp::kCreate, "table",
                                                created.table});
       } else {

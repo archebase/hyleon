@@ -63,6 +63,8 @@ class ConnectionConfig:
     metadata_backend: str
     metadata_path: str = None
     metadata_dsn: str = None
+    role: str = None
+    password: str = field(default=None, repr=False)
     catalogs: tuple = ()
     threads: int = 1
     memory_limit: str = DEFAULT_MEMORY_LIMIT
@@ -77,6 +79,7 @@ class ConnectionConfig:
             f"ConnectionConfig(profile={self.profile!r}, "
             f"metadata_backend={self.metadata_backend!r}, "
             f"metadata_path={self.metadata_path!r}, metadata_dsn=<redacted>, "
+            f"role={self.role!r}, password=<redacted>, "
             f"catalogs={catalogs!r}, threads={self.threads!r}, "
             f"memory_limit={self.memory_limit!r}, "
             f"temp_directory={self.temp_directory!r}, s3={self.s3!r})"
@@ -127,6 +130,8 @@ def resolve_config(
     s3=None,
     profiles_path=None,
     environ=None,
+    role=None,
+    password=None,
 ):
     """Resolve every option into an immutable ConnectionConfig."""
     environment = os.environ if environ is None else environ
@@ -211,11 +216,33 @@ def resolve_config(
 
     s3_settings = _merge_s3(section.get("s3", {}), s3 or {})
 
+    if role is not None:
+        resolved_role = role
+    else:
+        resolved_role = (
+            environment.get("HYLEON_ROLE") or section.get("role") or defaults.get("role")
+        )
+    if password is not None:
+        resolved_password = password
+    else:
+        names = section.get("password_env", defaults.get("password_env"))
+        if isinstance(names, str):
+            names = [names]
+        if not names:
+            names = ["HYLEON_PASSWORD"]
+        resolved_password = None
+        for variable in names:
+            if environment.get(variable):
+                resolved_password = environment[variable]
+                break
+
     return ConnectionConfig(
         profile=name,
         metadata_backend=backend,
         metadata_path=path,
         metadata_dsn=dsn,
+        role=resolved_role,
+        password=resolved_password,
         catalogs=resolved_catalogs,
         threads=thread_count,
         memory_limit=str(limit),

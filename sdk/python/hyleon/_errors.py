@@ -113,6 +113,19 @@ _ERROR_PREFIXES = (
 
 _WRAPPER = re.compile(r"^hyleon_[a-z_]+:\s*")
 
+_SQLSTATE_PREFIX = re.compile(r"^([0-9A-Z]{5}):\s*")
+
+_SQLSTATE_ERRORS = {
+    "28000": OperationalError,
+    "28P01": OperationalError,
+    "42501": PermissionException,
+    "25006": PermissionException,
+    "42710": IntegrityError,
+    "2BP01": IntegrityError,
+    "0A000": NotImplementedException,
+    "42601": ParserException,
+}
+
 
 def error_from_message(message: str, sql: str | None = None) -> DatabaseError:
     """Map an engine error message to the matching exception class."""
@@ -127,6 +140,11 @@ def error_from_message(message: str, sql: str | None = None) -> DatabaseError:
             error = error_type(text)
             error.sql = sql
             return error
+    match = _SQLSTATE_PREFIX.match(text)
+    if match and match.group(1) in _SQLSTATE_ERRORS:
+        error = _SQLSTATE_ERRORS[match.group(1)](text)
+        error.sql = sql
+        return error
     error = DatabaseError(text)
     error.sql = sql
     return error

@@ -4,28 +4,28 @@ namespace hyleon::metadata::sql {
 
 inline constexpr const char* kListCatalogs =
     "SELECT id, name, location, storage, ownership, endpoint, deleted, created_at, updated_at, "
-    "purge_started_at FROM hyleon_catalog WHERE deleted = FALSE ORDER BY name";
+    "purge_started_at, owner_id FROM hyleon_catalog WHERE deleted = FALSE ORDER BY name";
 
 inline constexpr const char* kListAllCatalogs =
     "SELECT id, name, location, storage, ownership, endpoint, deleted, created_at, updated_at, "
-    "purge_started_at FROM hyleon_catalog ORDER BY name";
+    "purge_started_at, owner_id FROM hyleon_catalog ORDER BY name";
 
 inline constexpr const char* kGetCatalog =
     "SELECT id, name, location, storage, ownership, endpoint, deleted, created_at, updated_at, "
-    "purge_started_at FROM hyleon_catalog WHERE deleted = FALSE AND name = $1";
+    "purge_started_at, owner_id FROM hyleon_catalog WHERE deleted = FALSE AND name = $1";
 
 inline constexpr const char* kGetCatalogById =
     "SELECT id, name, location, storage, ownership, endpoint, deleted, created_at, updated_at, "
-    "purge_started_at FROM hyleon_catalog WHERE deleted = FALSE AND id = $1";
+    "purge_started_at, owner_id FROM hyleon_catalog WHERE deleted = FALSE AND id = $1";
 
 inline constexpr const char* kGetDeletedCatalog =
     "SELECT id, name, location, storage, ownership, endpoint, deleted, created_at, updated_at, "
-    "purge_started_at FROM hyleon_catalog WHERE deleted = TRUE AND name = $1";
+    "purge_started_at, owner_id FROM hyleon_catalog WHERE deleted = TRUE AND name = $1";
 
 inline constexpr const char* kInsertCatalog =
     "INSERT INTO hyleon_catalog (name, location, storage, ownership, endpoint, deleted, "
-    "created_at, "
-    "updated_at) VALUES ($1, $2, $3, $4, $5, FALSE, $6, $6)";
+    "created_at, updated_at, owner_id) "
+    "VALUES ($1, $2, $3, $4, $5, FALSE, $6, $6, $7)";
 
 inline constexpr const char* kDeleteCatalog =
     "UPDATE hyleon_catalog SET deleted = TRUE, updated_at = $1 WHERE name = $2 "
@@ -91,28 +91,28 @@ inline constexpr const char* kPurgeCatalog =
     "DELETE FROM hyleon_catalog WHERE name = $1 AND deleted = TRUE";
 
 inline constexpr const char* kGetSchema =
-    "SELECT id, catalog_id, name, location, deleted, purge_started_at FROM hyleon_schema "
+    "SELECT id, catalog_id, name, location, deleted, purge_started_at, owner_id FROM hyleon_schema "
     "WHERE deleted = FALSE AND catalog_id = $1 AND name = $2";
 
 inline constexpr const char* kGetSchemaById =
-    "SELECT id, catalog_id, name, location, deleted, purge_started_at FROM hyleon_schema "
+    "SELECT id, catalog_id, name, location, deleted, purge_started_at, owner_id FROM hyleon_schema "
     "WHERE deleted = FALSE AND id = $1";
 
 inline constexpr const char* kGetDeletedSchema =
-    "SELECT id, catalog_id, name, location, deleted, purge_started_at FROM hyleon_schema "
+    "SELECT id, catalog_id, name, location, deleted, purge_started_at, owner_id FROM hyleon_schema "
     "WHERE deleted = TRUE AND catalog_id = $1 AND name = $2";
 
 inline constexpr const char* kListSchemas =
-    "SELECT id, catalog_id, name, location, deleted, purge_started_at FROM hyleon_schema "
+    "SELECT id, catalog_id, name, location, deleted, purge_started_at, owner_id FROM hyleon_schema "
     "WHERE deleted = FALSE AND catalog_id = $1 ORDER BY name";
 
 inline constexpr const char* kListDroppedSchemas =
-    "SELECT id, catalog_id, name, location, deleted, purge_started_at FROM hyleon_schema "
+    "SELECT id, catalog_id, name, location, deleted, purge_started_at, owner_id FROM hyleon_schema "
     "WHERE deleted = TRUE AND catalog_id = $1 ORDER BY name";
 
 inline constexpr const char* kInsertSchema =
-    "INSERT INTO hyleon_schema (catalog_id, name, location, deleted, created_at, updated_at) "
-    "VALUES ($1, $2, $3, FALSE, $4, $4)";
+    "INSERT INTO hyleon_schema (catalog_id, name, location, deleted, created_at, updated_at, "
+    "owner_id) VALUES ($1, $2, $3, FALSE, $4, $4, $5)";
 
 inline constexpr const char* kDeleteSchema =
     "UPDATE hyleon_schema SET deleted = TRUE, updated_at = $1 WHERE catalog_id = $2 "
@@ -165,30 +165,35 @@ inline constexpr const char* kPurgeSchema =
 
 inline constexpr const char* kGetTable =
     "SELECT id, schema_id, name, location, version, snapshot_id, deleted, statistics_retention, "
-    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version "
+    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version, "
+    "owner_id "
     "FROM hyleon_table "
     "WHERE deleted = FALSE AND schema_id = $1 AND name = $2";
 
 inline constexpr const char* kGetDeletedTable =
     "SELECT id, schema_id, name, location, version, snapshot_id, deleted, statistics_retention, "
-    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version "
+    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version, "
+    "owner_id "
     "FROM hyleon_table "
     "WHERE deleted = TRUE AND schema_id = $1 AND name = $2";
 
 inline constexpr const char* kGetTableById =
     "SELECT id, schema_id, name, location, version, snapshot_id, deleted, statistics_retention, "
-    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version "
+    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version, "
+    "owner_id "
     "FROM hyleon_table WHERE id = $1";
 
 inline constexpr const char* kListTables =
     "SELECT id, schema_id, name, location, version, snapshot_id, deleted, statistics_retention, "
-    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version "
+    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version, "
+    "owner_id "
     "FROM hyleon_table "
     "WHERE deleted = FALSE AND schema_id = $1 ORDER BY name";
 
 inline constexpr const char* kListDroppedTables =
     "SELECT id, schema_id, name, location, version, snapshot_id, deleted, statistics_retention, "
-    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version "
+    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version, "
+    "owner_id "
     "FROM hyleon_table "
     "WHERE deleted = TRUE AND schema_id = $1 ORDER BY name";
 
@@ -210,6 +215,9 @@ inline constexpr const char* kDeleteReplacedTableStatistics =
 inline constexpr const char* kDeleteReplacedTableIndexes =
     "DELETE FROM hyleon_index WHERE table_id = "
     "(SELECT id FROM hyleon_table WHERE schema_id = $1 AND name = $2)";
+inline constexpr const char* kDeleteReplacedTablePrivileges =
+    "DELETE FROM hyleon_privilege WHERE object_type = 'table' AND object_id = "
+    "(SELECT id FROM hyleon_table WHERE schema_id = $1 AND name = $2)";
 
 inline constexpr const char* kDeleteReplacedTable =
     "DELETE FROM hyleon_table WHERE schema_id = $1 AND name = $2";
@@ -217,8 +225,8 @@ inline constexpr const char* kDeleteReplacedTable =
 inline constexpr const char* kInsertTable =
     "INSERT INTO hyleon_table (schema_id, name, location, snapshot_id, version, deleted, "
     "created_at, updated_at, dataset_version, fragments_json, catalog_fragments_json, "
-    "fragments_version) "
-    "VALUES ($1, $2, $3, $4, 1, FALSE, $5, $5, 0, '', '', 0)";
+    "fragments_version, owner_id) "
+    "VALUES ($1, $2, $3, $4, 1, FALSE, $5, $5, 0, '', '', 0, $6)";
 
 inline constexpr const char* kDeleteTable =
     "UPDATE hyleon_table SET deleted = TRUE, version = version + 1, updated_at = $1 "
@@ -510,19 +518,21 @@ inline constexpr const char* kProbeIndexById =
 inline constexpr const char* kProbeFunction = "SELECT id FROM hyleon_function WHERE name = $1";
 
 inline constexpr const char* kListLiveSchemasOfCatalogs =
-    "SELECT id, catalog_id, name, location, deleted, purge_started_at FROM hyleon_schema "
+    "SELECT id, catalog_id, name, location, deleted, purge_started_at, owner_id FROM hyleon_schema "
     "WHERE deleted = FALSE AND catalog_id IN (SELECT unnest($1::BIGINT[]))";
 
 inline constexpr const char* kListLiveTablesOfCatalogs =
     "SELECT id, schema_id, name, location, version, snapshot_id, deleted, statistics_retention, "
-    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version "
+    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version, "
+    "owner_id "
     "FROM hyleon_table WHERE deleted = FALSE "
     "AND schema_id IN (SELECT id FROM hyleon_schema WHERE catalog_id IN (SELECT "
     "unnest($1::BIGINT[])))";
 
 inline constexpr const char* kListDroppedTablesOfCatalogs =
     "SELECT id, schema_id, name, location, version, snapshot_id, deleted, statistics_retention, "
-    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version "
+    "purge_started_at, dataset_version, fragments_json, catalog_fragments_json, fragments_version, "
+    "owner_id "
     "FROM hyleon_table "
     "WHERE deleted = TRUE AND schema_id IN ("
     "SELECT id FROM hyleon_schema WHERE catalog_id IN (SELECT unnest($1::BIGINT[])) AND deleted = "
@@ -684,8 +694,8 @@ inline constexpr const char* kTransactionSelectTxBaselineVisibility =
 inline constexpr const char* kTransactionCommitCreateTable =
     "INSERT INTO hyleon_table (id, schema_id, name, location, snapshot_id, version, deleted, "
     "statistics_retention, purge_started_at, created_at, updated_at, dataset_version, "
-    "fragments_json, catalog_fragments_json, fragments_version) "
-    "VALUES ($1, $2, $3, $4, '', 1, FALSE, 0, '', $5, $5, $6, '', '', 0)";
+    "fragments_json, catalog_fragments_json, fragments_version, owner_id) "
+    "VALUES ($1, $2, $3, $4, '', 1, FALSE, 0, '', $5, $5, $6, '', '', 0, $7)";
 inline constexpr const char* kTransactionCommitDropTable =
     "UPDATE hyleon_table SET deleted = TRUE, version = version + 1, updated_at = $1 WHERE id = $2";
 inline constexpr const char* kTransactionCommitDropTableIndexes =
@@ -783,8 +793,8 @@ inline constexpr const char* kTransactionAllocateTableId = "SELECT nextval('hyle
 inline constexpr const char* kTransactionAllocateSchemaId =
     "SELECT nextval('hyleon_schema_id_seq')";
 inline constexpr const char* kTransactionCommitCreateSchema =
-    "INSERT INTO hyleon_schema (id, catalog_id, name, location, deleted, created_at, updated_at) "
-    "VALUES ($1, $2, $3, $4, FALSE, $5, $5)";
+    "INSERT INTO hyleon_schema (id, catalog_id, name, location, deleted, created_at, updated_at, "
+    "owner_id) VALUES ($1, $2, $3, $4, FALSE, $5, $5, $6)";
 inline constexpr const char* kTransactionSelectSchemaTableIds =
     "SELECT id FROM hyleon_table WHERE schema_id = $1 AND deleted = FALSE";
 inline constexpr const char* kTransactionCommitDeleteIndexByName =
@@ -855,5 +865,172 @@ inline constexpr const char* kObjectVersionListTables =
     "SELECT object_id, schema_id, name, location FROM hyleon_object_version "
     "WHERE object_type = 'table' AND schema_id = $1 "
     "AND valid_from_tsn <= $2 AND (valid_to_tsn = 0 OR valid_to_tsn > $2) ORDER BY name";
+
+inline constexpr const char* kInsertRole =
+    "INSERT INTO hyleon_role (name, superuser, can_login, password_verifier, created_at, "
+    "updated_at) VALUES ($1, $2, $3, $4, $5, $5)";
+inline constexpr const char* kGetRole =
+    "SELECT id, name, superuser, can_login, password_verifier, created_at, updated_at "
+    "FROM hyleon_role WHERE name = $1";
+inline constexpr const char* kGetRoleById =
+    "SELECT id, name, superuser, can_login, password_verifier, created_at, updated_at "
+    "FROM hyleon_role WHERE id = $1";
+inline constexpr const char* kListRoles =
+    "SELECT id, name, superuser, can_login, password_verifier, created_at, updated_at "
+    "FROM hyleon_role ORDER BY name";
+inline constexpr const char* kUpdateRoleSuperuser =
+    "UPDATE hyleon_role SET superuser = $1, updated_at = $2 WHERE name = $3";
+inline constexpr const char* kUpdateRoleCanLogin =
+    "UPDATE hyleon_role SET can_login = $1, updated_at = $2 WHERE name = $3";
+inline constexpr const char* kUpdateRolePassword =
+    "UPDATE hyleon_role SET password_verifier = $1, updated_at = $2 WHERE name = $3";
+inline constexpr const char* kClearRolePassword =
+    "UPDATE hyleon_role SET password_verifier = NULL, updated_at = $1 WHERE name = $2";
+inline constexpr const char* kTouchRole = "UPDATE hyleon_role SET updated_at = $1 WHERE name = $2";
+inline constexpr const char* kRenameRole =
+    "UPDATE hyleon_role SET name = $1, updated_at = $2 WHERE name = $3";
+inline constexpr const char* kDeleteRole = "DELETE FROM hyleon_role WHERE name = $1";
+inline constexpr const char* kProbeRoleByName = "SELECT 1 FROM hyleon_role WHERE name = $1";
+inline constexpr const char* kProbeRoleById = "SELECT 1 FROM hyleon_role WHERE id = $1";
+inline constexpr const char* kRoleOwnsCatalog =
+    "SELECT 1 FROM hyleon_catalog WHERE owner_id = $1 LIMIT 1";
+inline constexpr const char* kRoleOwnsSchema =
+    "SELECT 1 FROM hyleon_schema WHERE owner_id = $1 LIMIT 1";
+inline constexpr const char* kRoleOwnsTable =
+    "SELECT 1 FROM hyleon_table WHERE owner_id = $1 LIMIT 1";
+inline constexpr const char* kRoleGrantorInMember =
+    "SELECT 1 FROM hyleon_role_member WHERE grantor_id = $1 LIMIT 1";
+inline constexpr const char* kRoleGrantorInPrivilege =
+    "SELECT 1 FROM hyleon_privilege WHERE grantor_id = $1 LIMIT 1";
+inline constexpr const char* kDeleteRoleMemberships =
+    "DELETE FROM hyleon_role_member WHERE role_id = $1 OR member_id = $1";
+inline constexpr const char* kDeleteRolePrivileges =
+    "DELETE FROM hyleon_privilege WHERE role_id = $1";
+
+inline constexpr const char* kReassignCatalogOwner =
+    "UPDATE hyleon_catalog SET owner_id = $1, updated_at = $2 WHERE owner_id = $3";
+inline constexpr const char* kReassignSchemaOwner =
+    "UPDATE hyleon_schema SET owner_id = $1, updated_at = $2 WHERE owner_id = $3";
+inline constexpr const char* kReassignTableOwner =
+    "UPDATE hyleon_table SET owner_id = $1, updated_at = $2 WHERE owner_id = $3";
+inline constexpr const char* kReassignPrivilegeGrantor =
+    "UPDATE hyleon_privilege SET grantor_id = $1 WHERE grantor_id = $2";
+inline constexpr const char* kReassignRoleMemberGrantor =
+    "UPDATE hyleon_role_member SET grantor_id = $1 WHERE grantor_id = $2";
+
+inline constexpr const char* kDeleteOwnedPrivileges =
+    "DELETE FROM hyleon_privilege WHERE role_id = $1 OR grantor_id = $1 OR "
+    "(object_type = 'table' AND object_id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)) OR "
+    "(object_type = 'schema' AND object_id IN ("
+    "SELECT id FROM hyleon_schema WHERE owner_id = $1))";
+inline constexpr const char* kDeleteOwnedRoleMemberGrantors =
+    "DELETE FROM hyleon_role_member WHERE grantor_id = $1";
+inline constexpr const char* kCloseOwnedTableVersions =
+    "UPDATE hyleon_object_version SET valid_to_tsn = $1 WHERE valid_to_tsn = 0 "
+    "AND object_type = 'table' AND ("
+    "schema_id IN (SELECT id FROM hyleon_schema WHERE owner_id = $2) OR "
+    "object_id IN (SELECT id FROM hyleon_table WHERE owner_id = $2))";
+inline constexpr const char* kCloseOwnedSchemaVersions =
+    "UPDATE hyleon_object_version SET valid_to_tsn = $1 WHERE valid_to_tsn = 0 "
+    "AND object_type = 'schema' AND object_id IN "
+    "(SELECT id FROM hyleon_schema WHERE owner_id = $2)";
+inline constexpr const char* kCloseOwnedIndexVersions =
+    "UPDATE hyleon_index_version SET valid_to_tsn = $1 WHERE valid_to_tsn = 0 "
+    "AND table_id IN (SELECT id FROM hyleon_table WHERE owner_id = $2 OR "
+    "schema_id IN (SELECT id FROM hyleon_schema WHERE owner_id = $2))";
+inline constexpr const char* kDeleteOwnedTableStatistics =
+    "DELETE FROM hyleon_table_statistics WHERE table_id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)";
+inline constexpr const char* kDeleteOwnedPartitions =
+    "DELETE FROM hyleon_partition WHERE table_id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)";
+inline constexpr const char* kDeleteOwnedPartitionedTables =
+    "DELETE FROM hyleon_partitioned_table WHERE table_id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)";
+inline constexpr const char* kDeleteOwnedIndexes =
+    "DELETE FROM hyleon_index WHERE table_id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)";
+inline constexpr const char* kDeleteOwnedTables =
+    "DELETE FROM hyleon_table WHERE id IN ("
+    "SELECT t.id FROM hyleon_table t JOIN hyleon_schema s ON s.id = t.schema_id "
+    "WHERE t.owner_id = $1 OR s.owner_id = $1)";
+inline constexpr const char* kDeleteOwnedSchemas = "DELETE FROM hyleon_schema WHERE owner_id = $1";
+
+inline constexpr const char* kInsertRoleMember =
+    "INSERT INTO hyleon_role_member (role_id, member_id, grantor_id) VALUES ($1, $2, $3)";
+inline constexpr const char* kGetRoleMember =
+    "SELECT id, role_id, member_id, grantor_id FROM hyleon_role_member "
+    "WHERE role_id = $1 AND member_id = $2";
+inline constexpr const char* kListRoleMembers =
+    "SELECT id, role_id, member_id, grantor_id FROM hyleon_role_member "
+    "ORDER BY role_id, member_id";
+inline constexpr const char* kListRoleMembersForMember =
+    "SELECT id, role_id, member_id, grantor_id FROM hyleon_role_member "
+    "WHERE member_id = $1 ORDER BY role_id";
+inline constexpr const char* kDeleteRoleMember =
+    "DELETE FROM hyleon_role_member WHERE role_id = $1 AND member_id = $2";
+
+inline constexpr const char* kInsertPrivilege =
+    "INSERT INTO hyleon_privilege (object_type, object_id, role_id, privilege, grantor_id) "
+    "VALUES ($1, $2, $3, $4, $5) "
+    "ON CONFLICT (object_type, object_id, role_id, privilege) DO NOTHING";
+inline constexpr const char* kDeletePrivilege =
+    "DELETE FROM hyleon_privilege WHERE object_type = $1 AND object_id = $2 "
+    "AND role_id = $3 AND privilege = $4";
+inline constexpr const char* kListPrivileges =
+    "SELECT object_type, object_id, role_id, privilege, grantor_id FROM hyleon_privilege "
+    "WHERE object_type = $1 AND object_id = $2 ORDER BY role_id, privilege";
+inline constexpr const char* kListPrivilegesForRole =
+    "SELECT object_type, object_id, role_id, privilege, grantor_id FROM hyleon_privilege "
+    "WHERE role_id = $1 ORDER BY object_type, object_id, privilege";
+inline constexpr const char* kDeletePrivilegesForObject =
+    "DELETE FROM hyleon_privilege WHERE object_type = $1 AND object_id = $2";
+
+inline constexpr const char* kSetCatalogOwner =
+    "UPDATE hyleon_catalog SET owner_id = $1 WHERE id = $2 AND owner_id <> $1";
+inline constexpr const char* kSetSchemaOwner =
+    "UPDATE hyleon_schema SET owner_id = $1 WHERE id = $2 AND owner_id <> $1";
+inline constexpr const char* kSetTableOwner =
+    "UPDATE hyleon_table SET owner_id = $1 WHERE id = $2 AND owner_id <> $1";
+inline constexpr const char* kProbeCatalogId = "SELECT 1 FROM hyleon_catalog WHERE id = $1";
+inline constexpr const char* kProbeSchemaId = "SELECT 1 FROM hyleon_schema WHERE id = $1";
+inline constexpr const char* kProbeAnyTableId = "SELECT 1 FROM hyleon_table WHERE id = $1";
+inline constexpr const char* kListUnownedCatalogIds =
+    "SELECT id FROM hyleon_catalog WHERE owner_id = 0";
+inline constexpr const char* kListUnownedSchemaIds =
+    "SELECT id FROM hyleon_schema WHERE owner_id = 0";
+inline constexpr const char* kListUnownedTableIds =
+    "SELECT id FROM hyleon_table WHERE owner_id = 0";
+inline constexpr const char* kClaimUnownedCatalog =
+    "UPDATE hyleon_catalog SET owner_id = $1 WHERE owner_id = 0";
+inline constexpr const char* kClaimUnownedSchema =
+    "UPDATE hyleon_schema SET owner_id = $1 WHERE owner_id = 0";
+inline constexpr const char* kClaimUnownedTable =
+    "UPDATE hyleon_table SET owner_id = $1 WHERE owner_id = 0";
+
+inline constexpr const char* kPurgeCatalogPrivileges =
+    "DELETE FROM hyleon_privilege WHERE "
+    "(object_type = 'catalog' AND object_id = (SELECT id FROM hyleon_catalog WHERE name = $1 "
+    "AND deleted = TRUE)) OR "
+    "(object_type = 'schema' AND object_id IN (SELECT id FROM hyleon_schema WHERE catalog_id = "
+    "(SELECT id FROM hyleon_catalog WHERE name = $1 AND deleted = TRUE))) OR "
+    "(object_type = 'table' AND object_id IN (SELECT id FROM hyleon_table WHERE schema_id IN "
+    "(SELECT id FROM hyleon_schema WHERE catalog_id = "
+    "(SELECT id FROM hyleon_catalog WHERE name = $1 AND deleted = TRUE))))";
+inline constexpr const char* kPurgeSchemaPrivileges =
+    "DELETE FROM hyleon_privilege WHERE "
+    "(object_type = 'schema' AND object_id = (SELECT id FROM hyleon_schema WHERE catalog_id = $1 "
+    "AND name = $2 AND deleted = TRUE)) OR "
+    "(object_type = 'table' AND object_id IN (SELECT id FROM hyleon_table WHERE schema_id = "
+    "(SELECT id FROM hyleon_schema WHERE catalog_id = $1 AND name = $2 AND deleted = TRUE)))";
+inline constexpr const char* kPurgeTablePrivileges =
+    "DELETE FROM hyleon_privilege WHERE object_type = 'table' AND object_id = "
+    "(SELECT id FROM hyleon_table WHERE schema_id = $1 AND name = $2 AND deleted = TRUE)";
 
 }

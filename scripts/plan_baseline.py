@@ -147,7 +147,7 @@ def write_config(workdir: Path) -> Path:
         'default_catalog = "hyleon"\n'
         "\n[auth]\n"
         'method = "trust"\n'
-        'user = "hyleon"\n'
+        'bootstrap_role = "hyleon"\n'
         "\n[metadata]\n"
         'backend = "duckdb"\n'
         f'path = "{workdir / "metadata.duckdb"}"\n'

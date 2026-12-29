@@ -16,7 +16,7 @@ namespace hyleon::server {
 
 struct EngineRuntime {
   duckdb::shared_ptr<duckdb::DuckDB> database;
-  std::unique_ptr<metadata::MetadataStore> store;
+  std::shared_ptr<metadata::MetadataStore> store;
   std::vector<metadata::CatalogInfo> attached;
   std::vector<std::string> unserved;
   FunctionRestore functions;

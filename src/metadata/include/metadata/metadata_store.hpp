@@ -26,6 +26,8 @@ private:
 
 enum class MetadataBackend : uint8_t { Duckdb, Postgres };
 
+inline constexpr int64_t kMetadataSchemaVersion = 11;
+
 struct MetadataConfig {
   MetadataBackend backend = MetadataBackend::Duckdb;
   std::string path;
@@ -36,6 +38,38 @@ struct MetadataConfig {
 enum class CatalogStorage : uint8_t { Local, Remote };
 
 enum class CatalogOwnership : uint8_t { Managed, ReadWrite, ReadOnly };
+
+struct RoleInfo {
+  int64_t id = 0;
+  std::string name;
+  bool superuser = false;
+  bool can_login = false;
+  std::string password_verifier;
+  std::string created_at;
+  std::string updated_at;
+};
+
+struct RoleUpdate {
+  std::optional<bool> superuser;
+  std::optional<bool> can_login;
+  std::optional<std::string> password_verifier;
+  bool clear_password = false;
+};
+
+struct RoleMemberInfo {
+  int64_t id = 0;
+  int64_t role_id = 0;
+  int64_t member_id = 0;
+  int64_t grantor_id = 0;
+};
+
+struct PrivilegeInfo {
+  std::string object_type;
+  int64_t object_id = 0;
+  int64_t role_id = 0;
+  std::string privilege;
+  int64_t grantor_id = 0;
+};
 
 struct CatalogInfo {
   int64_t id = 0;
@@ -48,6 +82,7 @@ struct CatalogInfo {
   std::string purge_started_at;
   std::string created_at;
   std::string updated_at;
+  int64_t owner_id = 0;
 
   [[nodiscard]] bool ReadOnly() const {
     return ownership == CatalogOwnership::ReadOnly;
@@ -61,6 +96,7 @@ struct SchemaInfo {
   std::string location;
   bool deleted = false;
   std::string purge_started_at;
+  int64_t owner_id = 0;
 };
 
 struct PartitionSpecInfo {
@@ -100,6 +136,7 @@ struct TableInfo {
   std::string fragments_json;
   std::string catalog_fragments_json;
   int64_t fragments_version = 0;
+  int64_t owner_id = 0;
 };
 
 struct IndexInfo {
@@ -180,6 +217,7 @@ struct DdlOperation {
   bool replace_existing = false;
   int64_t index_id = 0;
   int64_t index_version = 0;
+  int64_t owner_id = 0;
 };
 
 struct VisibleVersionRow {
@@ -268,8 +306,12 @@ public:
   MetadataStore(MetadataStore&&) = delete;
   MetadataStore& operator=(MetadataStore&&) = delete;
 
-  virtual void Initialize() = 0;
+  virtual int64_t Initialize() = 0;
   [[nodiscard]] virtual MetadataBackend Backend() const = 0;
+
+  virtual void BeginSessionTransaction() = 0;
+  virtual void CommitSessionTransaction() = 0;
+  virtual void RollbackSessionTransaction() = 0;
 
   virtual std::vector<CatalogInfo> ListCatalogs() = 0;
   virtual std::vector<CatalogInfo> ListAllCatalogs() = 0;
@@ -279,7 +321,8 @@ public:
   virtual bool GetCatalogById(int64_t catalog_id, CatalogInfo& result) = 0;
   virtual WriteResult CreateCatalog(const std::string& name, const std::string& location,
                                     CatalogStorage storage, CatalogOwnership ownership,
-                                    const std::string& endpoint, CatalogInfo& result) = 0;
+                                    const std::string& endpoint, CatalogInfo& result,
+                                    int64_t owner_id = 0) = 0;
   virtual WriteResult DropCatalog(const std::string& name) = 0;
   virtual bool GetDeletedCatalog(const std::string& name, CatalogInfo& result) = 0;
   virtual WriteResult RestoreCatalog(const std::string& name,
@@ -294,7 +337,8 @@ public:
   virtual std::vector<SchemaInfo> ListSchemas(int64_t catalog_id) = 0;
   virtual std::vector<SchemaInfo> ListDroppedSchemas(int64_t catalog_id) = 0;
   virtual WriteResult CreateSchema(int64_t catalog_id, const std::string& name,
-                                   const std::string& location, SchemaInfo& result) = 0;
+                                   const std::string& location, SchemaInfo& result,
+                                   int64_t owner_id = 0) = 0;
   virtual WriteResult DropSchema(int64_t catalog_id, const std::string& name) = 0;
   virtual WriteResult RestoreSchema(int64_t catalog_id, const std::string& name,
                                     const std::optional<std::string>& new_name,
@@ -309,7 +353,7 @@ public:
   virtual std::vector<TableInfo> ListDroppedTables(int64_t schema_id) = 0;
   virtual WriteResult CreateTable(int64_t schema_id, const std::string& name,
                                   const std::string& location, const std::string& snapshot_id,
-                                  TableInfo& result) = 0;
+                                  TableInfo& result, int64_t owner_id = 0) = 0;
   virtual WriteResult CreatePartitionSpec([[maybe_unused]] const PartitionSpecInfo& spec) {
     throw MetadataError("metadata: partition specifications are not implemented by this backend");
   }
@@ -343,7 +387,7 @@ public:
 
   virtual WriteResult ReplaceTable(int64_t schema_id, const std::string& name,
                                    const std::string& location, const std::string& snapshot_id,
-                                   TableInfo& result) = 0;
+                                   TableInfo& result, int64_t owner_id = 0) = 0;
   virtual WriteResult DropTable(int64_t schema_id, const std::string& name) = 0;
   virtual TableUpdateResult RestoreTable(int64_t schema_id, const std::string& name,
                                          const std::optional<std::string>& new_name,
@@ -364,6 +408,34 @@ public:
                                            int64_t expected_version) = 0;
   virtual TableUpdateResult SetStatisticsRetention(int64_t table_id, int64_t retention,
                                                    int64_t expected_version) = 0;
+
+  virtual WriteResult CreateRole(RoleInfo& role) = 0;
+  virtual bool GetRole(const std::string& name, RoleInfo& result) = 0;
+  virtual bool GetRoleById(int64_t id, RoleInfo& result) = 0;
+  virtual std::vector<RoleInfo> ListRoles() = 0;
+  virtual WriteResult AlterRole(const std::string& name, const RoleUpdate& update,
+                                RoleInfo& result) = 0;
+  virtual WriteResult RenameRole(const std::string& name, const std::string& new_name,
+                                 RoleInfo& result) = 0;
+  virtual WriteResult DropRole(const std::string& name) = 0;
+  virtual WriteResult ReassignOwned(int64_t old_role_id, int64_t new_role_id) = 0;
+  virtual WriteResult DropOwned(int64_t role_id) = 0;
+  virtual WriteResult GrantRole(int64_t role_id, int64_t member_id, int64_t grantor_id,
+                                RoleMemberInfo& result) = 0;
+  virtual WriteResult RevokeRole(int64_t role_id, int64_t member_id) = 0;
+  virtual std::vector<RoleMemberInfo> ListRoleMembers() = 0;
+  virtual std::vector<RoleMemberInfo> ListRoleMembersForMember(int64_t member_id) = 0;
+  virtual WriteResult GrantPrivilege(const PrivilegeInfo& privilege) = 0;
+  virtual WriteResult RevokePrivilege(std::string_view object_type, int64_t object_id,
+                                      int64_t role_id, std::string_view privilege) = 0;
+  virtual std::vector<PrivilegeInfo> ListPrivileges(std::string_view object_type,
+                                                    int64_t object_id) = 0;
+  virtual std::vector<PrivilegeInfo> ListPrivilegesForRole(int64_t role_id) = 0;
+  virtual WriteResult SetOwner(std::string_view object_type, int64_t object_id,
+                               int64_t owner_id) = 0;
+  virtual int64_t ClaimUnownedObjects(int64_t owner_id) = 0;
+  virtual WriteResult DeletePrivilegesForObject(std::string_view object_type,
+                                                int64_t object_id) = 0;
 
   virtual void UpsertStatistics(const StatisticsInfo& statistics,
                                 int64_t retention = kStatisticsRetentionPerTable) = 0;

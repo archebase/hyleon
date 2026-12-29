@@ -640,6 +640,7 @@ constexpr std::array<TableMacroEntry, 3> kTableMacros = {{
 constexpr const char* kTableRegistryJoin =
     "(SELECT catalog_name AS join_catalog, schema_name AS join_schema, "
     "object_name AS join_table, object_id AS join_id, location AS join_location, "
+    "owner_id AS join_owner_id, acl AS join_acl, "
     "state AS join_state, dataset_version AS join_dataset_version, "
     "purge_started_at AS join_purge_started_at "
     "FROM pg_catalog.__hyleon_relation_registry WHERE object_type = 'table')";
@@ -663,7 +664,8 @@ std::string PgClassSelect() {
       "relations.join_location] END";
   return "SELECT " + table_oid +
          " oid, table_name relname, schema_oid relnamespace, "
-         "0 reltype, 0 reloftype, 1 relowner, 1 relam, 0 relfilenode, 0 reltablespace, 0 relpages, "
+         "0 reltype, 0 reloftype, coalesce(relations.join_owner_id, 1::BIGINT) relowner, 1 relam, "
+         "0 relfilenode, 0 reltablespace, 0 relpages, "
          "CASE WHEN relations.join_id IS NULL THEN estimated_size::real ELSE "
          "CAST(__hyleon_relation_rows(" +
          table_oid +
@@ -676,7 +678,8 @@ std::string PgClassSelect() {
          "relkind, column_count relnatts, check_constraint_count relchecks, false relhasrules, "
          "false relhastriggers, false relhassubclass, false relrowsecurity, "
          "false relforcerowsecurity, true relispopulated, 'd' relreplident, "
-         "false relispartition, 0 relrewrite, 0 relfrozenxid, NULL relminmxid, NULL relacl, " +
+         "false relispartition, 0 relrewrite, 0 relfrozenxid, NULL relminmxid, relations.join_acl "
+         "relacl, " +
          reloptions +
          " reloptions, NULL relpartbound, "
          "coalesce(relations.join_state, 'live') state, "
@@ -1206,10 +1209,6 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
 
         const std::string owner = user.empty() ? "hyleon" : std::string(user);
 
-        entry = "pg_get_userbyid";
-        CreatePgCatalogMacro(transaction, schema, "pg_get_userbyid",
-                             "(oid) AS " + duckdb::SQLString(owner));
-
         entry = "version";
         const std::string version_prefix =
             "PostgreSQL " + std::string(server_version) + " (Hyleon ";
@@ -1311,6 +1310,12 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
         if (!InstallCatalogDisplay(connection, error)) {
           return false;
         }
+        entry = "pg_get_userbyid";
+        CreatePgCatalogMacro(
+            transaction, schema, "pg_get_userbyid",
+            "(role_oid) AS CASE WHEN role_oid = 0 THEN " + duckdb::SQLString(owner) +
+                " ELSE (SELECT roles.name FROM pg_catalog.__hyleon_roles() AS roles "
+                "WHERE roles.id = role_oid LIMIT 1) END");
         entry = "pg_class";
         CreateInternalView(transaction, schema, "pg_class", PgClassSelect());
         entry = "pg_attribute";
@@ -1354,13 +1359,26 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
 
         entry = "pg_roles";
         CreateInternalView(transaction, schema, "pg_roles",
-                           "SELECT " + duckdb::SQLString(owner) +
-                               " AS rolname, false AS rolsuper, true AS rolinherit, "
-                               "false AS rolcreaterole, false AS rolcreatedb, true AS rolcanlogin, "
-                               "false AS rolreplication, -1 AS rolconnlimit, "
-                               "NULL::VARCHAR AS rolpassword, NULL::TIMESTAMPTZ AS rolvaliduntil, "
-                               "false AS rolbypassrls, NULL::VARCHAR[] AS rolconfig, "
-                               "1::BIGINT AS oid");
+                           "SELECT r.id::BIGINT AS oid, r.name AS rolname, "
+                           "r.superuser AS rolsuper, true AS rolinherit, "
+                           "false AS rolcreaterole, false AS rolcreatedb, "
+                           "r.can_login AS rolcanlogin, false AS rolreplication, "
+                           "-1::INTEGER AS rolconnlimit, '********' AS rolpassword, "
+                           "NULL::TIMESTAMPTZ AS rolvaliduntil, false AS rolbypassrls, "
+                           "NULL::VARCHAR[] AS rolconfig FROM pg_catalog.__hyleon_roles() AS r");
+        entry = "pg_group";
+        CreateInternalView(transaction, schema, "pg_group",
+                           "SELECT g.name AS groname, g.id::BIGINT AS grosysid, "
+                           "COALESCE((SELECT list_sort(list(m.member_id)) "
+                           "FROM pg_catalog.__hyleon_role_members() AS m WHERE m.role_id = g.id), "
+                           "[]::BIGINT[]) AS grolist FROM pg_catalog.__hyleon_roles() AS g "
+                           "WHERE NOT g.can_login");
+        entry = "pg_auth_members";
+        CreateInternalView(transaction, schema, "pg_auth_members",
+                           "SELECT m.id::BIGINT AS oid, m.role_id::BIGINT AS roleid, "
+                           "m.member_id::BIGINT AS member, m.grantor_id::BIGINT AS grantor, "
+                           "false AS admin_option, true AS inherit_option, false AS set_option "
+                           "FROM pg_catalog.__hyleon_role_members() AS m");
         entry = "pg_prepared_statements";
         DropInternalView(transaction, schema, "pg_prepared_statements");
         entry = "information_schema.columns";

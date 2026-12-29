@@ -22,6 +22,9 @@ POINTER_CHAR_P = ctypes.POINTER(ctypes.c_char_p)
 _CORE_SYMBOLS = (
     "hyleon_open",
     "hyleon_close",
+    "hyleon_execute_setup",
+    "hyleon_query_begin_setup",
+    "hyleon_authenticate",
     "hyleon_execute",
     "hyleon_query_begin",
     "hyleon_result_next_batch",
@@ -46,6 +49,12 @@ _PREPARED_SYMBOLS = (
 _SIGNATURES = {
     "hyleon_open": (VOID_P, [CHAR_P, INT, CHAR_P, CHAR_P, POINTER_CHAR_P]),
     "hyleon_close": (None, [VOID_P]),
+    "hyleon_execute_setup": (INT, [VOID_P, CHAR_P, POINTER_CHAR_P]),
+    "hyleon_query_begin_setup": (
+        INT,
+        [VOID_P, CHAR_P, ctypes.POINTER(VOID_P), POINTER_CHAR_P],
+    ),
+    "hyleon_authenticate": (INT, [VOID_P, CHAR_P, CHAR_P, POINTER_CHAR_P]),
     "hyleon_execute": (INT, [VOID_P, CHAR_P, POINTER_CHAR_P]),
     "hyleon_query_begin": (INT, [VOID_P, CHAR_P, ctypes.POINTER(VOID_P), POINTER_CHAR_P]),
     "hyleon_result_next_batch": (
@@ -152,10 +161,26 @@ class NativeLibrary:
 
     def execute(self, sql):
         """Run a statement whose rows are discarded (SET, ATTACH, DDL)."""
+        self._execute_with(self._functions["hyleon_execute"], sql)
+
+    def execute_setup(self, sql):
+        """Run a setup statement in the library's privileged context."""
+        self._execute_with(self._functions["hyleon_execute_setup"], sql)
+
+    def authenticate(self, role, password):
         error = CHAR_P()
-        state = self._functions["hyleon_execute"](
-            self._handle, sql.encode("utf-8"), ctypes.byref(error)
+        state = self._functions["hyleon_authenticate"](
+            self._handle,
+            role.encode("utf-8"),
+            password.encode("utf-8"),
+            ctypes.byref(error),
         )
+        if state != 0:
+            raise _QueryFailed(_take_error(self._functions, error), "hyleon_authenticate")
+
+    def _execute_with(self, function, sql):
+        error = CHAR_P()
+        state = function(self._handle, sql.encode("utf-8"), ctypes.byref(error))
         if state != 0:
             raise _QueryFailed(_take_error(self._functions, error), sql)
 
@@ -196,6 +221,9 @@ class NativeLibrary:
     def stream(self, sql):
         return _ResultCursor(self._functions, self._begin(sql))
 
+    def query_setup(self, sql):
+        return self._read_result(self._begin_setup(sql))
+
     def stream_prepared(self, sql, params):
         if "hyleon_prepare" not in self._functions:
             raise NativeLibraryError(
@@ -233,6 +261,18 @@ class NativeLibrary:
         error = CHAR_P()
         if (
             self._functions["hyleon_query_begin"](
+                self._handle, sql.encode("utf-8"), ctypes.byref(result), ctypes.byref(error)
+            )
+            != 0
+        ):
+            raise _QueryFailed(_take_error(self._functions, error), sql)
+        return result
+
+    def _begin_setup(self, sql):
+        result = VOID_P()
+        error = CHAR_P()
+        if (
+            self._functions["hyleon_query_begin_setup"](
                 self._handle, sql.encode("utf-8"), ctypes.byref(result), ctypes.byref(error)
             )
             != 0

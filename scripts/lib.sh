@@ -187,9 +187,12 @@ server_write_config() {
     if [[ -n "$shutdown_timeout_ms" ]]; then
       printf 'shutdown_timeout_ms = %s\n' "$shutdown_timeout_ms"
     fi
-    printf '\n[auth]\nmethod = "%s"\nuser = "hyleon"\n' "$auth_method"
+    printf '\n[auth]\nmethod = "%s"\nbootstrap_role = "hyleon"\n' "$auth_method"
     if [[ -n "$auth_password" ]]; then
-      printf 'password = "%s"\n' "$auth_password"
+      local password_file="${target}.password"
+      printf '%s' "$auth_password" >"$password_file"
+      chmod 600 "$password_file"
+      printf 'bootstrap_password_file = "%s"\n' "$password_file"
     fi
     printf '\n[metadata]\nbackend = "duckdb"\npath = "%s"\n' "$metadata_path"
   } >"$target"

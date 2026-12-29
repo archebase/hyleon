@@ -13,6 +13,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 
+#include "lance_authorization.hpp"
 #include "lance_common.hpp"
 #include "lance_expr_ir.hpp"
 #include "lance_ffi.hpp"
@@ -104,7 +105,6 @@ void AppendLanceUpdateFilterParts(ClientContext& context, const LogicalGet& get,
 }
 
 }
-
 class PhysicalLanceUpdateOverwrite final : public PhysicalOperator {
 public:
   static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::EXTENSION;
@@ -142,6 +142,8 @@ public:
       return SourceResultType::FINISHED;
     }
     state.emitted = true;
+
+    LanceAuthorizeTableWrite(context.client, table, "UPDATE", "UPDATE");
 
     if (set_columns.size() != set_expr_irs.size()) {
       throw InternalException("Lance UPDATE has mismatched SET columns/values");
@@ -247,7 +249,6 @@ string BuildLanceUpdatePredicateIR(ClientContext& context, LanceUpdatePlanParts&
 }
 
 }
-
 PhysicalOperator& PlanLanceUpdateOverwrite(ClientContext& context, PhysicalPlanGenerator& planner,
                                            LogicalUpdate& op) {
   if (op.return_chunk) {

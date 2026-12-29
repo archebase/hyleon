@@ -29,6 +29,8 @@ def test_metadata_catalog_is_visible(library_path):
     connection = hyleon.connect(
         metadata_dsn=os.environ["HYLEON_METADATA_DSN"],
         catalogs=catalogs,
+        role=os.environ.get("HYLEON_INTEGRATION_ROLE", "hyleon"),
+        password=os.environ.get("HYLEON_INTEGRATION_PASSWORD"),
         library_path=library_path,
     )
     try:

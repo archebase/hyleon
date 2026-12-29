@@ -12,6 +12,9 @@ import pytest
 
 import hyleon
 
+LOCAL_ROLE = "hyleon"
+LOCAL_PASSWORD = "hyleon-local-password"
+
 _CANDIDATES = (
     os.environ.get("HYLEON_TEST_LIB"),
     os.environ.get("HYLEON_LIBHYLEON_PATH"),
@@ -64,6 +67,8 @@ def local_connection(tmp_path, library_path):
         temp_directory=str(tmp_path / "tmp"),
         threads=2,
         memory_limit="1GB",
+        role=LOCAL_ROLE,
+        password=LOCAL_PASSWORD,
         library_path=library_path,
     )
     try:

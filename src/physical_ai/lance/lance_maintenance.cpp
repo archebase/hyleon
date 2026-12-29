@@ -21,7 +21,9 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression_binder/where_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 
+#include "../auth/access_control.hpp"
 #include "exception_runner.hpp"
 #include "json_reader.hpp"
 #include "json_support.hpp"
@@ -67,7 +69,6 @@ LanceDatasetHandle TryOpenDatasetForMaintenanceInput(ClientContext& context,
 }
 
 }
-
 struct LanceMaintenanceBindData final : public FunctionData {
   LanceMaintenanceBindData(string dataset_uri_p, string input_str_p, LanceMaintenanceOp op_p,
                            string options_json_p, string index_name_p, bool all_tables_p,
@@ -519,16 +520,25 @@ void LanceMaintenanceFunc(ClientContext& context, TableFunctionInput& data, Data
 
   const auto& bind_data = data.bind_data->Cast<LanceMaintenanceBindData>();
   const string op_name = LanceMaintenanceMetricName(bind_data.op);
+  const char* const statement = LanceMaintenanceStatementName(bind_data.op);
   if (bind_data.all_tables) {
     if (!gstate.enumerated) {
       AppendLanceMaintenanceTargets(context, gstate.targets);
+      for (const auto& target : gstate.targets) {
+        auto& table = RequireLanceMaintenanceTable(context, target);
+        table.CheckCatalogWritable(statement);
+        RequireLanceTableOwner(context, table.RegistryTableId(), target.catalog, target.schema,
+                               target.table, statement);
+      }
       gstate.enumerated = true;
     }
     idx_t count = 0;
     while (gstate.next_target < gstate.targets.size() && count < STANDARD_VECTOR_SIZE) {
       const auto& target = gstate.targets[gstate.next_target++];
       auto& table = RequireLanceMaintenanceTable(context, target);
-      table.CheckCatalogWritable(LanceMaintenanceStatementName(bind_data.op));
+      table.CheckCatalogWritable(statement);
+      RequireLanceTableOwner(context, table.RegistryTableId(), target.catalog, target.schema,
+                             target.table, statement);
       auto alter = LanceBeginTrackedTableAlter(context, table);
       string display_uri;
       string metrics_json;
@@ -566,6 +576,16 @@ void LanceMaintenanceFunc(ClientContext& context, TableFunctionInput& data, Data
   gstate.finished = true;
 
   LanceTableEntry* const table_entry = TryResolveLanceTableEntry(context, bind_data.input_str);
+  if (table_entry != nullptr) {
+    table_entry->CheckCatalogWritable(statement);
+    RequireLanceTableOwner(context, table_entry->RegistryTableId(),
+                           table_entry->catalog.GetName().GetIdentifierName(),
+                           table_entry->ParentSchema().name.GetIdentifierName(),
+                           table_entry->name.GetIdentifierName(), statement);
+  } else {
+    CheckLanceDatasetPathWritable(context, bind_data.dataset_uri, statement);
+    hyleon::auth::RequireSuperuser(context, statement);
+  }
   auto alter = table_entry != nullptr ? LanceBeginTrackedTableAlter(context, *table_entry)
                                       : LanceTrackedTableAlter();
   string display_uri = bind_data.dataset_uri;
@@ -607,7 +627,6 @@ void LanceMaintenanceFunc(ClientContext& context, TableFunctionInput& data, Data
 }
 
 }
-
 namespace {
 
 struct TransactionGcGlobalState final : public GlobalTableFunctionState {
@@ -648,7 +667,6 @@ TableFunction HyleonTransactionGcTableFunction() {
 }
 
 }
-
 enum class LanceMaintenanceStmtKind : uint8_t {
   OPTIMIZE = 1,
   VACUUM = 2,
@@ -746,7 +764,6 @@ ParserExtension LanceMaintenanceParserExtension() {
 }
 
 }
-
 void InitializeLanceMaintenancePlan() {
   physical_ai::InstallStatementParserExtension(
       physical_ai::StatementParserExtension(LanceMaintenancePlan), LanceMaintenancePlan);
@@ -937,7 +954,6 @@ arena_ptr<TransformResultValue> FinalizeHyleonVacuum(PEGTransformer& transformer
 }
 
 }
-
 vector<GrammarChange> HyleonMaintenanceGrammarChanges() {
   vector<GrammarChange> changes;
   changes.push_back(
@@ -948,19 +964,24 @@ vector<GrammarChange> HyleonMaintenanceGrammarChanges() {
       "HyleonFragmentListClause <- 'FRAGMENTS' '[' List(NumberLiteral)? ']'"));
   changes.push_back(
       GrammarChange::AddRule("HyleonFragmentWhereClause <- 'FRAGMENTS' 'WHERE' Expression"));
-  changes.push_back(GrammarChange::AddRule(
-      "HyleonOptimizeFragmentsClause <- HyleonFragmentListClause / HyleonFragmentWhereClause"));
-  changes.push_back(GrammarChange::AddRule(
-      "HyleonOptimizeFragmentedTargetClause <- 'TABLE'? HyleonMaintenanceTarget "
-      "HyleonOptimizeFragmentsClause WithList?"));
-  changes.push_back(GrammarChange::AddRule(
-      "HyleonOptimizeTargetClause <- 'TABLE'? HyleonMaintenanceTarget WithList?"));
+  changes.push_back(
+      GrammarChange::AddRule("HyleonOptimizeFragmentsClause <- HyleonFragmentListClause / "
+                             "HyleonFragmentWhereClause"));
+  changes.push_back(
+      GrammarChange::AddRule("HyleonOptimizeFragmentedTargetClause <- 'TABLE'? "
+                             "HyleonMaintenanceTarget "
+                             "HyleonOptimizeFragmentsClause WithList?"));
+  changes.push_back(
+      GrammarChange::AddRule("HyleonOptimizeTargetClause <- 'TABLE'? "
+                             "HyleonMaintenanceTarget WithList?"));
   changes.push_back(
       GrammarChange::AddRule("HyleonOptimizeWithOnly <- 'WITH' Parens(List(RelOption))"));
   changes.push_back(GrammarChange::AddRule("HyleonOptimizeTableOnly <- 'TABLE'"));
-  changes.push_back(GrammarChange::AddRule(
-      "HyleonOptimizeBody <- HyleonOptimizeIndexRemoved / HyleonOptimizeFragmentedTargetClause / "
-      "HyleonOptimizeTargetClause / HyleonOptimizeWithOnly / HyleonOptimizeTableOnly"));
+  changes.push_back(
+      GrammarChange::AddRule("HyleonOptimizeBody <- HyleonOptimizeIndexRemoved / "
+                             "HyleonOptimizeFragmentedTargetClause / "
+                             "HyleonOptimizeTargetClause / HyleonOptimizeWithOnly / "
+                             "HyleonOptimizeTableOnly"));
   changes.push_back(
       GrammarChange::AddRule("HyleonOptimizeStatement <- 'OPTIMIZE' HyleonOptimizeBody?",
                              StartHyleonRule<FinalizeHyleonOptimize>));
@@ -971,16 +992,20 @@ vector<GrammarChange> HyleonMaintenanceGrammarChanges() {
       GrammarChange::AddRule("HyleonVacuumParens <- Parens(List(RelOption)) WithList?"));
   changes.push_back(
       GrammarChange::AddRule("HyleonVacuumEngineOption <- 'VERBOSE' / 'FREEZE' / 'ANALYZE'"));
-  changes.push_back(GrammarChange::AddRule(
-      "HyleonVacuumUnsupported <- HyleonVacuumEngineOption+ HyleonMaintenanceTarget? WithList?"));
-  changes.push_back(GrammarChange::AddRule(
-      "HyleonVacuumTargetClause <- 'TABLE'? HyleonMaintenanceTarget WithList?"));
+  changes.push_back(
+      GrammarChange::AddRule("HyleonVacuumUnsupported <- HyleonVacuumEngineOption+ "
+                             "HyleonMaintenanceTarget? WithList?"));
+  changes.push_back(
+      GrammarChange::AddRule("HyleonVacuumTargetClause <- 'TABLE'? "
+                             "HyleonMaintenanceTarget WithList?"));
   changes.push_back(
       GrammarChange::AddRule("HyleonVacuumWithOnly <- 'WITH' Parens(List(RelOption))"));
   changes.push_back(GrammarChange::AddRule("HyleonVacuumTableOnly <- 'TABLE'"));
-  changes.push_back(GrammarChange::AddRule(
-      "HyleonVacuumBody <- HyleonVacuumFull / HyleonVacuumParens / HyleonVacuumUnsupported / "
-      "HyleonVacuumTargetClause / HyleonVacuumWithOnly / HyleonVacuumTableOnly"));
+  changes.push_back(
+      GrammarChange::AddRule("HyleonVacuumBody <- HyleonVacuumFull / "
+                             "HyleonVacuumParens / HyleonVacuumUnsupported / "
+                             "HyleonVacuumTargetClause / HyleonVacuumWithOnly "
+                             "/ HyleonVacuumTableOnly"));
   changes.push_back(GrammarChange::AddRule("HyleonVacuumStatement <- 'VACUUM' HyleonVacuumBody?",
                                            StartHyleonRule<FinalizeHyleonVacuum>));
   changes.push_back(GrammarChange::PrependChoice("Statement", "HyleonVacuumStatement"));

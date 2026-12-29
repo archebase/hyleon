@@ -2,7 +2,9 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <vector>
 
 #include "duckdb.hpp"
 #include "metadata/metadata_store.hpp"
@@ -65,6 +67,14 @@ inline const std::array<physical_ai::SessionOptionSpec, 10>& HYLEON_METADATA_OPT
 }
 
 hyleon::metadata::MetadataStore& GetMetadataStore(ClientContext& context);
+
+hyleon::metadata::MetadataStore& GetAuthMetadataStore(ClientContext& context);
+
+using RoleMetadataCommitAction = std::function<void(ClientContext&)>;
+
+void BeginRoleMetadataSession(ClientContext& context);
+
+void AddRoleMetadataCommitAction(ClientContext& context, RoleMetadataCommitAction action);
 
 bool MetadataStoreConfigured(ClientContext& context);
 

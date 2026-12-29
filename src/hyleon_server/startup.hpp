@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -11,6 +12,22 @@
 namespace hyleon::server {
 
 using CatalogReader = std::function<std::vector<metadata::CatalogInfo>()>;
+
+struct BootstrapInput {
+  std::string role;
+  std::string password_file;
+  std::string legacy_user;
+  std::string legacy_password;
+  bool require_password = false;
+};
+
+struct BootstrapOutcome {
+  bool ok = true;
+  bool created = false;
+  std::string error;
+  int64_t role_id = 0;
+  std::string role_name;
+};
 
 struct CatalogRegistry {
   bool ok = true;
@@ -33,6 +50,9 @@ struct SessionCatalog {
 };
 
 [[nodiscard]] CatalogRegistry ReadCatalogRegistry(const CatalogReader& read);
+
+[[nodiscard]] BootstrapOutcome BootstrapSuperuser(metadata::MetadataStore& store,
+                                                  const BootstrapInput& input);
 
 [[nodiscard]] FunctionRestore RestoreFunctionLibrary(duckdb::Connection& connection);
 

@@ -60,7 +60,7 @@ constexpr std::array<SystemViewDefinition, 8> kCustomViews = {{
      "SELECT rolname AS usename, oid AS usesysid, rolcreatedb AS usecreatedb, "
      "rolsuper AS usesuper, rolreplication AS userepl, rolbypassrls AS usebypassrls, "
      "'********'::VARCHAR AS passwd, CAST(rolvaliduntil AS TIMESTAMPTZ) AS valuntil, "
-     "rolconfig AS useconfig FROM pg_catalog.pg_roles"},
+     "rolconfig AS useconfig FROM pg_catalog.pg_roles WHERE rolcanlogin"},
     {"pg_catalog", "pg_timezone_names",
      "SELECT name, abbrev, utc_offset, is_dst FROM pg_timezone_names()"},
     {"information_schema", "information_schema_catalog_name",

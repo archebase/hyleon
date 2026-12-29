@@ -213,6 +213,16 @@ std::optional<std::string_view> MetadataSqlState(std::string_view message) {
 }
 
 std::optional<std::string_view> MessageOverrideSqlState(std::string_view message) {
+  if (ContainsAny(message, {"cannot drop role", "cannot drop the role"})) {
+    return sqlstate::DEPENDENT_OBJECTS_STILL_EXIST;
+  }
+  if (ContainsAny(message, {"would create a membership cycle", "membership cycle"})) {
+    return sqlstate::DEPENDENT_OBJECTS_STILL_EXIST;
+  }
+  if (ContainsAny(message, {"role \"", "Role \"", "role with name", "Role with name"}) &&
+      ContainsAny(message, {"already exists"})) {
+    return sqlstate::DUPLICATE_OBJECT;
+  }
   if (ContainsAny(message, {"cannot extract elements from a scalar or object"})) {
     return sqlstate::INVALID_PARAMETER_VALUE;
   }

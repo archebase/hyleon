@@ -3,8 +3,11 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "duckdb.hpp"
@@ -17,7 +20,16 @@ namespace hyleon::pgwire {
 inline constexpr size_t kMinimumMaxMessageSize = 1024;
 inline constexpr size_t kMaximumMaxMessageSize = 0x3ffffffe;
 
-enum class AuthMethod : uint8_t { Trust, Password, MD5, SCRAM };
+enum class AuthMethod : uint8_t { Trust, SCRAM };
+
+struct LoginRole {
+  int64_t id = 0;
+  std::string name;
+  bool superuser = false;
+  std::string password_verifier;
+};
+
+using RoleLookup = std::function<std::optional<LoginRole>(std::string_view)>;
 
 class Session;
 
@@ -25,8 +37,7 @@ struct ServerConfig {
   std::string host = "127.0.0.1";
   uint16_t port = 5432;
   AuthMethod auth = AuthMethod::Trust;
-  std::string user = "hyleon";
-  std::string password;
+  RoleLookup role_lookup;
   std::string catalog = "hyleon";
   std::string server_version = "16.0";
   std::string timezone = "UTC";

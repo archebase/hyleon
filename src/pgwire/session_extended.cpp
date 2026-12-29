@@ -91,6 +91,14 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
     FailExtended(copy_error.sqlstate, copy_error.message, sink);
     return;
   }
+  if (copy_syntax.accepted &&
+      (copy_syntax.statement.direction == CopyDirection::ToFile ||
+       copy_syntax.statement.direction == CopyDirection::FromFile) &&
+      !CopyFileAccessAllowed(*connection_.context)) {
+    FailExtended(sqlstate::INSUFFICIENT_PRIVILEGE,
+                 "permission denied: COPY to or from a server file requires a superuser", sink);
+    return;
+  }
   Statement statement;
   if (IsEmptyQuerySql(message.sql)) {
     statement.sql = message.sql;
@@ -494,6 +502,7 @@ bool Session::DrainVariableRows(Portal& portal, int32_t max_rows, MessageSink& s
 }
 
 bool Session::RunPortal(Portal& portal, Statement& statement, int32_t max_rows, MessageSink& sink) {
+  hyleon::auth::TruncateStatementScope scope(*connection_.context, statement.truncate_statement);
   const duckdb::StatementType statement_type = statement.handle->GetStatementType();
   if (!portal.started &&
       RefuseWriteInReadOnlyTransaction(statement_type, statement.writes, statement.sql, sink)) {

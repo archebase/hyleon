@@ -33,6 +33,8 @@ def test_missing_library_raises_native_library_error():
             library_path="/nonexistent/libhyleon.so",
             metadata_path="/tmp/hyleon-python-test/metadata.duckdb",
             temp_directory="/tmp/hyleon-python-test/tmp",
+            role="hyleon",
+            password="hyleon-local-password",
         )
     assert "cannot find libhyleon.so" in str(caught.value)
 
@@ -48,6 +50,9 @@ def test_library_exports_the_core_abi(library_path):
     for name in (
         "hyleon_open",
         "hyleon_close",
+        "hyleon_execute_setup",
+        "hyleon_query_begin_setup",
+        "hyleon_authenticate",
         "hyleon_execute",
         "hyleon_query_begin",
         "hyleon_result_next_batch",

@@ -9,6 +9,7 @@
 #include "pgwire/transaction_failure.hpp"
 #include "pgwire/whitespace.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -67,8 +68,6 @@ std::unique_ptr<MetadataStore> CreateDuckdbMetadataStore(const MetadataConfig& c
 std::unique_ptr<MetadataStore> CreatePostgresMetadataStore(const MetadataConfig& config);
 
 std::string MetadataSchemaDdl(MetadataBackend backend);
-
-inline constexpr int64_t kMetadataSchemaVersion = 10;
 
 inline constexpr int64_t kOldestMigratableMetadataSchemaVersion = 4;
 
@@ -207,7 +206,7 @@ struct MetadataColumnMigration {
   const char* definition;
 };
 
-inline constexpr std::array<MetadataColumnMigration, 16> kMetadataColumnMigrations{{
+inline constexpr std::array<MetadataColumnMigration, 19> kMetadataColumnMigrations{{
     {"hyleon_catalog", "purge_started_at", "TEXT NOT NULL DEFAULT ''"},
     {"hyleon_schema", "purge_started_at", "TEXT NOT NULL DEFAULT ''"},
     {"hyleon_table", "statistics_retention", "BIGINT NOT NULL DEFAULT 0"},
@@ -224,6 +223,9 @@ inline constexpr std::array<MetadataColumnMigration, 16> kMetadataColumnMigratio
     {"hyleon_transaction_gc_task", "claimed_by", "TEXT NOT NULL DEFAULT ''"},
     {"hyleon_transaction_gc_task", "claim_expires_at_unix_seconds", "BIGINT NOT NULL DEFAULT 0"},
     {"hyleon_transaction_participant", "write_mode", "TEXT NOT NULL DEFAULT 'base_write'"},
+    {"hyleon_catalog", "owner_id", "BIGINT NOT NULL DEFAULT 0"},
+    {"hyleon_schema", "owner_id", "BIGINT NOT NULL DEFAULT 0"},
+    {"hyleon_table", "owner_id", "BIGINT NOT NULL DEFAULT 0"},
 }};
 
 template <class ColumnPresent, class AddColumn>
@@ -321,7 +323,8 @@ inline std::string OpenMetadataDatabaseFailure(const std::string& path, const st
 
 inline bool IsUniqueConstraintViolation(const std::string& message) {
   return message.find("violates unique constraint") != std::string::npos ||
-         message.find("violates primary key constraint") != std::string::npos;
+         message.find("violates primary key constraint") != std::string::npos ||
+         message.find("PRIMARY KEY or UNIQUE constraint violation") != std::string::npos;
 }
 
 inline std::string PgErrorText(const char* message) {
@@ -340,6 +343,7 @@ CatalogInfo ReadCatalogRow(Result& result, int64_t row) {
   catalog.created_at = result.TextAt(row, 7);
   catalog.updated_at = result.TextAt(row, 8);
   catalog.purge_started_at = result.TextAt(row, 9);
+  catalog.owner_id = result.Int64At(row, 10, "catalog owner id");
   const auto storage = ParseCatalogStorage(result.TextAt(row, 3));
   const auto ownership = ParseCatalogOwnership(result.TextAt(row, 4));
   if (!storage || !ownership) {
@@ -450,6 +454,7 @@ SchemaInfo ReadSchemaRow(Result& result, int64_t row) {
   schema.location = result.TextAt(row, 3);
   schema.deleted = result.BooleanAt(row, 4, "schema deleted flag");
   schema.purge_started_at = result.TextAt(row, 5);
+  schema.owner_id = result.Int64At(row, 6, "schema owner id");
   return schema;
 }
 
@@ -474,6 +479,7 @@ TableInfo ReadTableRow(Result& result, int64_t row) {
   info.fragments_json = result.TextAt(row, 10);
   info.catalog_fragments_json = result.TextAt(row, 11);
   info.fragments_version = result.Int64At(row, 12, "table fragments version");
+  info.owner_id = result.Int64At(row, 13, "table owner id");
   return info;
 }
 
@@ -664,6 +670,65 @@ std::vector<FunctionInfo> ReadFunctionRows(Result& result) {
   return ReadRows(result, &ReadFunctionRow<Result>);
 }
 
+template <class Result>
+RoleInfo ReadRoleRow(Result& result, int64_t row) {
+  RoleInfo role;
+  role.id = result.Int64At(row, 0, "role id");
+  role.name = result.TextAt(row, 1);
+  role.superuser = result.BooleanAt(row, 2, "role superuser flag");
+  role.can_login = result.BooleanAt(row, 3, "role can_login flag");
+  role.password_verifier = result.TextAt(row, 4);
+  role.created_at = result.TextAt(row, 5);
+  role.updated_at = result.TextAt(row, 6);
+  return role;
+}
+
+template <class Result>
+bool ReadSingleRoleRow(Result& result, RoleInfo& role) {
+  return ReadSingleRow(result, role, &ReadRoleRow<Result>);
+}
+
+template <class Result>
+std::vector<RoleInfo> ReadRoleRows(Result& result) {
+  return ReadRows(result, &ReadRoleRow<Result>);
+}
+
+template <class Result>
+RoleMemberInfo ReadRoleMemberRow(Result& result, int64_t row) {
+  RoleMemberInfo member;
+  member.id = result.Int64At(row, 0, "role member id");
+  member.role_id = result.Int64At(row, 1, "role member role id");
+  member.member_id = result.Int64At(row, 2, "role member member id");
+  member.grantor_id = result.Int64At(row, 3, "role member grantor id");
+  return member;
+}
+
+template <class Result>
+bool ReadSingleRoleMemberRow(Result& result, RoleMemberInfo& member) {
+  return ReadSingleRow(result, member, &ReadRoleMemberRow<Result>);
+}
+
+template <class Result>
+std::vector<RoleMemberInfo> ReadRoleMemberRows(Result& result) {
+  return ReadRows(result, &ReadRoleMemberRow<Result>);
+}
+
+template <class Result>
+PrivilegeInfo ReadPrivilegeRow(Result& result, int64_t row) {
+  PrivilegeInfo privilege;
+  privilege.object_type = result.TextAt(row, 0);
+  privilege.object_id = result.Int64At(row, 1, "privilege object id");
+  privilege.role_id = result.Int64At(row, 2, "privilege role id");
+  privilege.privilege = result.TextAt(row, 3);
+  privilege.grantor_id = result.Int64At(row, 4, "privilege grantor id");
+  return privilege;
+}
+
+template <class Result>
+std::vector<PrivilegeInfo> ReadPrivilegeRows(Result& result) {
+  return ReadRows(result, &ReadPrivilegeRow<Result>);
+}
+
 inline MetadataParam ParamText(std::string value) {
   MetadataParam parameter;
   parameter.kind = MetadataParamKind::Text;
@@ -711,6 +776,10 @@ inline WriteResult WriteResultOf(MetadataWriteOutcome outcome) {
 
 template <class Backend, class Body>
 void RunMetadataTransaction(Backend& backend, Body&& body) {
+  if (backend.InSessionTransaction()) {
+    std::forward<Body>(body)();
+    return;
+  }
   backend.Execute(backend.TransactionBeginStatement());
   try {
     std::forward<Body>(body)();
@@ -983,14 +1052,15 @@ struct MetadataWrites {
   static WriteResult CreateCatalog(Backend& backend, const std::string& name,
                                    const std::string& location, CatalogStorage storage,
                                    CatalogOwnership ownership, const std::string& endpoint,
-                                   CatalogInfo& catalog) {
+                                   CatalogInfo& catalog, int64_t owner_id) {
     const auto now = NowIso8601();
     const MetadataParams params{ParamText(name),
                                 ParamText(location),
                                 ParamText(std::string(NameOf(storage))),
                                 ParamText(std::string(NameOf(ownership))),
                                 ParamText(endpoint),
-                                ParamText(now)};
+                                ParamText(now),
+                                ParamNumber(owner_id)};
     catalog = CatalogInfo();
     switch (backend.ExecuteWrite("create catalog", sql::kInsertCatalog, params)) {
       case MetadataWriteOutcome::Duplicate:
@@ -1084,6 +1154,8 @@ struct MetadataWrites {
   static WriteResult PurgeCatalog(Backend& backend, const std::string& name) {
     MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
     RunMetadataTransaction(backend, [&]() {
+      backend.ExecuteWrite("purge catalog privileges", sql::kPurgeCatalogPrivileges,
+                           {ParamText(name)});
       backend.ExecuteWrite("purge catalog statistics", sql::kPurgeCatalogStatistics,
                            {ParamText(name)});
       backend.ExecuteWrite("purge catalog indexes", sql::kPurgeCatalogIndexes, {ParamText(name)});
@@ -1096,11 +1168,12 @@ struct MetadataWrites {
   }
 
   static WriteResult CreateSchema(Backend& backend, int64_t catalog_id, const std::string& name,
-                                  const std::string& location, SchemaInfo& schema) {
+                                  const std::string& location, SchemaInfo& schema,
+                                  int64_t owner_id) {
     const auto now = NowIso8601();
     schema = SchemaInfo();
     const MetadataParams params{ParamNumber(catalog_id), ParamText(name), ParamText(location),
-                                ParamText(now)};
+                                ParamText(now), ParamNumber(owner_id)};
     MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
     RunMetadataTransaction(backend, [&]() {
       outcome = backend.ExecuteWrite("create schema", sql::kInsertSchema, params);
@@ -1205,6 +1278,8 @@ struct MetadataWrites {
   static WriteResult PurgeSchema(Backend& backend, int64_t catalog_id, const std::string& name) {
     MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
     RunMetadataTransaction(backend, [&]() {
+      backend.ExecuteWrite("purge schema privileges", sql::kPurgeSchemaPrivileges,
+                           {ParamNumber(catalog_id), ParamText(name)});
       backend.ExecuteWrite("purge schema statistics", sql::kPurgeSchemaStatistics,
                            {ParamNumber(catalog_id), ParamText(name)});
       backend.ExecuteWrite("purge schema indexes", sql::kPurgeSchemaIndexes,
@@ -1220,11 +1295,11 @@ struct MetadataWrites {
 
   static WriteResult CreateTable(Backend& backend, int64_t schema_id, const std::string& name,
                                  const std::string& location, const std::string& snapshot_id,
-                                 TableInfo& table) {
+                                 TableInfo& table, int64_t owner_id) {
     const auto now = NowIso8601();
     table = TableInfo();
     const MetadataParams params{ParamNumber(schema_id), ParamText(name), ParamText(location),
-                                ParamText(snapshot_id), ParamText(now)};
+                                ParamText(snapshot_id), ParamText(now),  ParamNumber(owner_id)};
     MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
     RunMetadataTransaction(backend, [&]() {
       outcome = backend.ExecuteWrite("create table", sql::kInsertTable, params);
@@ -1247,7 +1322,7 @@ struct MetadataWrites {
 
   static WriteResult ReplaceTable(Backend& backend, int64_t schema_id, const std::string& name,
                                   const std::string& location, const std::string& snapshot_id,
-                                  TableInfo& table) {
+                                  TableInfo& table, int64_t owner_id) {
     const auto now = NowIso8601();
     table = TableInfo();
     MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
@@ -1261,12 +1336,15 @@ struct MetadataWrites {
                              {ParamNumber(schema_id), ParamText(name)});
         backend.ExecuteWrite("remove replaced table indexes", sql::kDeleteReplacedTableIndexes,
                              {ParamNumber(schema_id), ParamText(name)});
+        backend.ExecuteWrite("remove replaced table privileges",
+                             sql::kDeleteReplacedTablePrivileges,
+                             {ParamNumber(schema_id), ParamText(name)});
         backend.ExecuteWrite("remove replaced table row", sql::kDeleteReplacedTable,
                              {ParamNumber(schema_id), ParamText(name)});
         outcome =
             backend.ExecuteWrite("create table", sql::kInsertTable,
                                  {ParamNumber(schema_id), ParamText(name), ParamText(location),
-                                  ParamText(snapshot_id), ParamText(now)});
+                                  ParamText(snapshot_id), ParamText(now), ParamNumber(owner_id)});
         if (outcome == MetadataWriteOutcome::Duplicate) {
           throw MetadataRestoreNameClash{};
         }
@@ -1313,6 +1391,8 @@ struct MetadataWrites {
   static WriteResult PurgeTable(Backend& backend, int64_t schema_id, const std::string& name) {
     MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
     RunMetadataTransaction(backend, [&]() {
+      backend.ExecuteWrite("purge table privileges", sql::kPurgeTablePrivileges,
+                           {ParamNumber(schema_id), ParamText(name)});
       backend.ExecuteWrite("remove dropped table statistics", sql::kDeleteDroppedTableStatistics,
                            {ParamNumber(schema_id), ParamText(name)});
       backend.ExecuteWrite("remove dropped table indexes", sql::kDeleteDroppedTableIndexes,
@@ -1608,6 +1688,430 @@ struct MetadataWrites {
         backend.ExecuteWrite("record a disabled function", sql::kSetFunctionDisabled,
                              {ParamBoolean(disabled), ParamText(NowIso8601()), ParamText(name)}),
         "record function '" + name + "' as disabled", sql::kProbeFunction, {ParamText(name)});
+  }
+
+  static void RequirePrivilegeObjectType(std::string_view object_type) {
+    if (object_type == "catalog" || object_type == "schema" || object_type == "table") {
+      return;
+    }
+    throw MetadataError(
+        "metadata: unknown privilege object type '" + std::string(object_type) + "'",
+        pgwire::sqlstate::INVALID_PARAMETER_VALUE);
+  }
+
+  static bool ReadRoleByName(Backend& backend, const std::string& name, RoleInfo& role) {
+    auto rows = backend.Read(sql::kGetRole, {ParamText(name)}, "read role");
+    return ReadSingleRoleRow(rows, role);
+  }
+
+  static bool ReadRoleById(Backend& backend, int64_t id, RoleInfo& role) {
+    auto rows = backend.Read(sql::kGetRoleById, {ParamNumber(id)}, "read role by id");
+    return ReadSingleRoleRow(rows, role);
+  }
+
+  static bool ReadRoleMember(Backend& backend, int64_t role_id, int64_t member_id,
+                             RoleMemberInfo& member) {
+    auto rows = backend.Read(sql::kGetRoleMember, {ParamNumber(role_id), ParamNumber(member_id)},
+                             "read role member");
+    return ReadSingleRoleMemberRow(rows, member);
+  }
+
+  static WriteResult CreateRole(Backend& backend, RoleInfo& role) {
+    const auto now = NowIso8601();
+    const RoleInfo input = role;
+    role = RoleInfo();
+    const MetadataWriteOutcome outcome = backend.ExecuteWrite(
+        "create role", sql::kInsertRole,
+        {ParamText(input.name), ParamBoolean(input.superuser), ParamBoolean(input.can_login),
+         ParamText(input.password_verifier), ParamText(now)});
+    if (outcome == MetadataWriteOutcome::Duplicate) {
+      return WriteResult::Duplicate;
+    }
+    if (!ReadRoleByName(backend, input.name, role)) {
+      return WriteResult::Unchanged;
+    }
+    return WriteResult::Changed;
+  }
+
+  static bool GetRole(Backend& backend, const std::string& name, RoleInfo& role) {
+    role = RoleInfo();
+    return ReadRoleByName(backend, name, role);
+  }
+
+  static bool GetRoleById(Backend& backend, int64_t id, RoleInfo& role) {
+    role = RoleInfo();
+    return ReadRoleById(backend, id, role);
+  }
+
+  static std::vector<RoleInfo> ListRoles(Backend& backend) {
+    auto rows = backend.Read(sql::kListRoles, {}, "list roles");
+    return ReadRoleRows(rows);
+  }
+
+  static WriteResult AlterRole(Backend& backend, const std::string& name, const RoleUpdate& update,
+                               RoleInfo& role) {
+    role = RoleInfo();
+    bool found = false;
+    bool changed = false;
+    RunMetadataTransaction(backend, [&]() {
+      auto rows = backend.Read(sql::kGetRole, {ParamText(name)}, "read role");
+      if (rows.Rows() == 0) {
+        return;
+      }
+      found = true;
+      RoleInfo current;
+      ReadSingleRoleRow(rows, current);
+      role = current;
+      const bool superuser = update.superuser.value_or(current.superuser);
+      const bool can_login = update.can_login.value_or(current.can_login);
+      std::string verifier = current.password_verifier;
+      if (update.clear_password) {
+        verifier.clear();
+      } else if (update.password_verifier) {
+        verifier = *update.password_verifier;
+      }
+      const bool superuser_changed = superuser != current.superuser;
+      const bool can_login_changed = can_login != current.can_login;
+      const bool verifier_changed = verifier != current.password_verifier;
+      if (!superuser_changed && !can_login_changed && !verifier_changed) {
+        return;
+      }
+      const auto now = NowIso8601();
+      if (superuser_changed) {
+        (void)backend.ExecuteWrite("set role superuser", sql::kUpdateRoleSuperuser,
+                                   {ParamBoolean(superuser), ParamText(now), ParamText(name)});
+      }
+      if (can_login_changed) {
+        (void)backend.ExecuteWrite("set role can_login", sql::kUpdateRoleCanLogin,
+                                   {ParamBoolean(can_login), ParamText(now), ParamText(name)});
+      }
+      if (verifier_changed) {
+        if (verifier.empty()) {
+          (void)backend.ExecuteWrite("clear role password", sql::kClearRolePassword,
+                                     {ParamText(now), ParamText(name)});
+        } else {
+          (void)backend.ExecuteWrite("set role password", sql::kUpdateRolePassword,
+                                     {ParamText(verifier), ParamText(now), ParamText(name)});
+        }
+      }
+      (void)backend.ExecuteWrite("touch role", sql::kTouchRole, {ParamText(now), ParamText(name)});
+      changed = true;
+    });
+    if (!found) {
+      return WriteResult::NotFound;
+    }
+    if (!changed) {
+      return WriteResult::Unchanged;
+    }
+    if (!ReadRoleByName(backend, name, role)) {
+      return WriteResult::Unchanged;
+    }
+    return WriteResult::Changed;
+  }
+
+  static WriteResult DropRole(Backend& backend, const std::string& name) {
+    MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
+    bool missing = false;
+    RunMetadataTransaction(backend, [&]() {
+      RoleInfo role;
+      if (!ReadRoleByName(backend, name, role)) {
+        missing = true;
+        return;
+      }
+      const MetadataParams id_params{ParamNumber(role.id)};
+      if (backend.ReadExists(sql::kRoleOwnsCatalog, id_params) ||
+          backend.ReadExists(sql::kRoleOwnsSchema, id_params) ||
+          backend.ReadExists(sql::kRoleOwnsTable, id_params)) {
+        throw MetadataError(
+            "metadata: cannot drop role '" + name + "' because it still owns objects", "2BP01");
+      }
+      if (backend.ReadExists(sql::kRoleGrantorInMember, id_params) ||
+          backend.ReadExists(sql::kRoleGrantorInPrivilege, id_params)) {
+        throw MetadataError(
+            "metadata: cannot drop role '" + name + "' because it is still recorded as a grantor",
+            "2BP01");
+      }
+      (void)backend.ExecuteWrite("drop role memberships", sql::kDeleteRoleMemberships, id_params);
+      (void)backend.ExecuteWrite("drop role privileges", sql::kDeleteRolePrivileges, id_params);
+      outcome = backend.ExecuteWrite("drop role", sql::kDeleteRole, {ParamText(name)});
+    });
+    if (missing) {
+      return WriteResult::NotFound;
+    }
+    return outcome == MetadataWriteOutcome::Changed ? WriteResult::Changed : WriteResult::NotFound;
+  }
+
+  static WriteResult RenameRole(Backend& backend, const std::string& name,
+                                const std::string& new_name, RoleInfo& role) {
+    role = RoleInfo();
+    bool found = false;
+    bool duplicate = false;
+    bool changed = false;
+    RunMetadataTransaction(backend, [&]() {
+      RoleInfo current;
+      if (!ReadRoleByName(backend, name, current)) {
+        return;
+      }
+      found = true;
+      if (name == new_name) {
+        role = current;
+        return;
+      }
+      RoleInfo existing;
+      if (ReadRoleByName(backend, new_name, existing)) {
+        duplicate = true;
+        return;
+      }
+      const MetadataWriteOutcome outcome =
+          backend.ExecuteWrite("rename role", sql::kRenameRole,
+                               {ParamText(new_name), ParamText(NowIso8601()), ParamText(name)});
+      if (outcome == MetadataWriteOutcome::Duplicate) {
+        duplicate = true;
+        return;
+      }
+      changed = outcome == MetadataWriteOutcome::Changed;
+    });
+    if (!found) {
+      return WriteResult::NotFound;
+    }
+    if (duplicate) {
+      return WriteResult::Duplicate;
+    }
+    if (!changed) {
+      return WriteResult::Unchanged;
+    }
+    if (!ReadRoleByName(backend, new_name, role)) {
+      return WriteResult::Unchanged;
+    }
+    return WriteResult::Changed;
+  }
+
+  static WriteResult ReassignOwned(Backend& backend, int64_t old_role_id, int64_t new_role_id) {
+    if (old_role_id == new_role_id) {
+      return WriteResult::Unchanged;
+    }
+    bool changed = false;
+    RunMetadataTransaction(backend, [&]() {
+      const auto now = NowIso8601();
+      const auto apply = [&](const char* action, const char* statement,
+                             const MetadataParams& params) {
+        if (backend.ExecuteWrite(action, statement, params) == MetadataWriteOutcome::Changed) {
+          changed = true;
+        }
+      };
+      apply("reassign catalogs", sql::kReassignCatalogOwner,
+            {ParamNumber(new_role_id), ParamText(now), ParamNumber(old_role_id)});
+      apply("reassign schemas", sql::kReassignSchemaOwner,
+            {ParamNumber(new_role_id), ParamText(now), ParamNumber(old_role_id)});
+      apply("reassign tables", sql::kReassignTableOwner,
+            {ParamNumber(new_role_id), ParamText(now), ParamNumber(old_role_id)});
+      apply("reassign privilege grantors", sql::kReassignPrivilegeGrantor,
+            {ParamNumber(new_role_id), ParamNumber(old_role_id)});
+      apply("reassign membership grantors", sql::kReassignRoleMemberGrantor,
+            {ParamNumber(new_role_id), ParamNumber(old_role_id)});
+    });
+    return changed ? WriteResult::Changed : WriteResult::Unchanged;
+  }
+
+  static WriteResult DropOwned(Backend& backend, int64_t role_id) {
+    bool changed = false;
+    RunMetadataTransaction(backend, [&]() {
+      const auto tsn = backend.NextCommitTsn();
+      const auto close = [&](const char* action, const char* statement) {
+        if (backend.ExecuteWrite(action, statement, {ParamNumber(tsn), ParamNumber(role_id)}) ==
+            MetadataWriteOutcome::Changed) {
+          changed = true;
+        }
+      };
+      close("close owned table versions", sql::kCloseOwnedTableVersions);
+      close("close owned schema versions", sql::kCloseOwnedSchemaVersions);
+      close("close owned index versions", sql::kCloseOwnedIndexVersions);
+      const auto apply = [&](const char* action, const char* statement) {
+        if (backend.ExecuteWrite(action, statement, {ParamNumber(role_id)}) ==
+            MetadataWriteOutcome::Changed) {
+          changed = true;
+        }
+      };
+      apply("revoke privileges of an owned role", sql::kDeleteOwnedPrivileges);
+      apply("revoke membership grants of an owned role", sql::kDeleteOwnedRoleMemberGrantors);
+      apply("delete owned table statistics", sql::kDeleteOwnedTableStatistics);
+      apply("delete owned partitions", sql::kDeleteOwnedPartitions);
+      apply("delete owned partitioned tables", sql::kDeleteOwnedPartitionedTables);
+      apply("delete owned indexes", sql::kDeleteOwnedIndexes);
+      apply("delete owned tables", sql::kDeleteOwnedTables);
+      apply("delete owned schemas", sql::kDeleteOwnedSchemas);
+    });
+    return changed ? WriteResult::Changed : WriteResult::Unchanged;
+  }
+
+  static WriteResult GrantRole(Backend& backend, int64_t role_id, int64_t member_id,
+                               int64_t grantor_id, RoleMemberInfo& result) {
+    result = RoleMemberInfo();
+    bool missing = false;
+    MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
+    RunMetadataTransaction(backend, [&]() {
+      if (!backend.ReadExists(sql::kProbeRoleById, {ParamNumber(role_id)}) ||
+          !backend.ReadExists(sql::kProbeRoleById, {ParamNumber(member_id)}) ||
+          !backend.ReadExists(sql::kProbeRoleById, {ParamNumber(grantor_id)})) {
+        missing = true;
+        return;
+      }
+      auto rows = backend.Read(sql::kListRoleMembers, {}, "list role members");
+      const auto existing = ReadRoleMemberRows(rows);
+      std::vector<int64_t> pending{role_id};
+      std::vector<int64_t> seen;
+      while (!pending.empty()) {
+        const int64_t current = pending.back();
+        pending.pop_back();
+        if (current == member_id) {
+          throw MetadataError("metadata: granting role " + std::to_string(role_id) + " to role " +
+                                  std::to_string(member_id) + " would create a membership cycle",
+                              "2BP01");
+        }
+        if (std::find(seen.begin(), seen.end(), current) != seen.end()) {
+          continue;
+        }
+        seen.push_back(current);
+        for (const auto& entry : existing) {
+          if (entry.member_id == current) {
+            pending.push_back(entry.role_id);
+          }
+        }
+      }
+      outcome = backend.ExecuteWrite(
+          "grant role", sql::kInsertRoleMember,
+          {ParamNumber(role_id), ParamNumber(member_id), ParamNumber(grantor_id)});
+    });
+    if (missing) {
+      return WriteResult::NotFound;
+    }
+    if (outcome == MetadataWriteOutcome::Duplicate) {
+      return WriteResult::Duplicate;
+    }
+    if (outcome != MetadataWriteOutcome::Changed) {
+      return WriteResult::Unchanged;
+    }
+    if (!ReadRoleMember(backend, role_id, member_id, result)) {
+      return WriteResult::Unchanged;
+    }
+    return WriteResult::Changed;
+  }
+
+  static WriteResult RevokeRole(Backend& backend, int64_t role_id, int64_t member_id) {
+    MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
+    RunMetadataTransaction(backend, [&]() {
+      outcome = backend.ExecuteWrite("revoke role", sql::kDeleteRoleMember,
+                                     {ParamNumber(role_id), ParamNumber(member_id)});
+    });
+    return outcome == MetadataWriteOutcome::Changed ? WriteResult::Changed : WriteResult::NotFound;
+  }
+
+  static std::vector<RoleMemberInfo> ListRoleMembers(Backend& backend) {
+    auto rows = backend.Read(sql::kListRoleMembers, {}, "list role members");
+    return ReadRoleMemberRows(rows);
+  }
+
+  static std::vector<RoleMemberInfo> ListRoleMembersForMember(Backend& backend, int64_t member_id) {
+    auto rows = backend.Read(sql::kListRoleMembersForMember, {ParamNumber(member_id)},
+                             "list role memberships of a member");
+    return ReadRoleMemberRows(rows);
+  }
+
+  static WriteResult GrantPrivilege(Backend& backend, const PrivilegeInfo& privilege) {
+    RequirePrivilegeObjectType(privilege.object_type);
+    MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
+    RunMetadataTransaction(backend, [&]() {
+      outcome =
+          backend.ExecuteWrite("grant privilege", sql::kInsertPrivilege,
+                               {ParamText(privilege.object_type), ParamNumber(privilege.object_id),
+                                ParamNumber(privilege.role_id), ParamText(privilege.privilege),
+                                ParamNumber(privilege.grantor_id)});
+    });
+    return outcome == MetadataWriteOutcome::Changed ? WriteResult::Changed : WriteResult::Unchanged;
+  }
+
+  static WriteResult RevokePrivilege(Backend& backend, std::string_view object_type,
+                                     int64_t object_id, int64_t role_id,
+                                     std::string_view privilege) {
+    RequirePrivilegeObjectType(object_type);
+    MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
+    RunMetadataTransaction(backend, [&]() {
+      outcome = backend.ExecuteWrite("revoke privilege", sql::kDeletePrivilege,
+                                     {ParamText(std::string(object_type)), ParamNumber(object_id),
+                                      ParamNumber(role_id), ParamText(std::string(privilege))});
+    });
+    return outcome == MetadataWriteOutcome::Changed ? WriteResult::Changed : WriteResult::NotFound;
+  }
+
+  static std::vector<PrivilegeInfo> ListPrivileges(Backend& backend, std::string_view object_type,
+                                                   int64_t object_id) {
+    RequirePrivilegeObjectType(object_type);
+    auto rows = backend.Read(sql::kListPrivileges,
+                             {ParamText(std::string(object_type)), ParamNumber(object_id)},
+                             "list privileges");
+    return ReadPrivilegeRows(rows);
+  }
+
+  static std::vector<PrivilegeInfo> ListPrivilegesForRole(Backend& backend, int64_t role_id) {
+    auto rows = backend.Read(sql::kListPrivilegesForRole, {ParamNumber(role_id)},
+                             "list privileges of a role");
+    return ReadPrivilegeRows(rows);
+  }
+
+  static WriteResult SetOwner(Backend& backend, std::string_view object_type, int64_t object_id,
+                              int64_t owner_id) {
+    RequirePrivilegeObjectType(object_type);
+    const char* statement = nullptr;
+    const char* probe = nullptr;
+    if (object_type == "catalog") {
+      statement = sql::kSetCatalogOwner;
+      probe = sql::kProbeCatalogId;
+    } else if (object_type == "schema") {
+      statement = sql::kSetSchemaOwner;
+      probe = sql::kProbeSchemaId;
+    } else {
+      statement = sql::kSetTableOwner;
+      probe = sql::kProbeAnyTableId;
+    }
+    MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
+    RunMetadataTransaction(backend, [&]() {
+      outcome = backend.ExecuteWrite("set object owner", statement,
+                                     {ParamNumber(owner_id), ParamNumber(object_id)});
+    });
+    if (outcome == MetadataWriteOutcome::Changed) {
+      return WriteResult::Changed;
+    }
+    return backend.ReadExists(probe, {ParamNumber(object_id)}) ? WriteResult::Unchanged
+                                                               : WriteResult::NotFound;
+  }
+
+  static int64_t ClaimUnownedObjects(Backend& backend, int64_t owner_id) {
+    int64_t claimed = 0;
+    RunMetadataTransaction(backend, [&]() {
+      auto catalogs = backend.Read(sql::kListUnownedCatalogIds, {}, "list unowned catalogs");
+      auto schemas = backend.Read(sql::kListUnownedSchemaIds, {}, "list unowned schemas");
+      auto tables = backend.Read(sql::kListUnownedTableIds, {}, "list unowned tables");
+      claimed = static_cast<int64_t>(catalogs.Rows() + schemas.Rows() + tables.Rows());
+      (void)backend.ExecuteWrite("claim unowned catalogs", sql::kClaimUnownedCatalog,
+                                 {ParamNumber(owner_id)});
+      (void)backend.ExecuteWrite("claim unowned schemas", sql::kClaimUnownedSchema,
+                                 {ParamNumber(owner_id)});
+      (void)backend.ExecuteWrite("claim unowned tables", sql::kClaimUnownedTable,
+                                 {ParamNumber(owner_id)});
+    });
+    return claimed;
+  }
+
+  static WriteResult DeletePrivilegesForObject(Backend& backend, std::string_view object_type,
+                                               int64_t object_id) {
+    RequirePrivilegeObjectType(object_type);
+    MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
+    RunMetadataTransaction(backend, [&]() {
+      outcome =
+          backend.ExecuteWrite("delete privileges of an object", sql::kDeletePrivilegesForObject,
+                               {ParamText(std::string(object_type)), ParamNumber(object_id)});
+    });
+    return outcome == MetadataWriteOutcome::Changed ? WriteResult::Changed : WriteResult::Unchanged;
   }
 
   static WriteResult CreatePartitionSpec(Backend& backend, const PartitionSpecInfo& spec) {
@@ -2016,7 +2520,7 @@ private:
       (void)backend.ExecuteWrite(
           "commit pending create table", sql::kTransactionCommitCreateTable,
           {ParamNumber(table_id), ParamNumber(schema_id), ParamText(name), ParamText(location),
-           ParamText(now), ParamNumber(dataset_version)});
+           ParamText(now), ParamNumber(dataset_version), ParamNumber(operation.owner_id)});
       Writes::InsertBaselineVisibility(backend, "insert pending table baseline", table_id,
                                        dataset_version, path, txid);
       (void)backend.ExecuteWrite("record pending table version", sql::kObjectVersionInsertTableById,
@@ -2040,10 +2544,10 @@ private:
     } else if (action == "CREATE_SCHEMA") {
       Writes::RequireNoRow(backend, sql::kTransactionLiveSchemaByName,
                            {ParamNumber(catalog_id), ParamText(name)}, "check schema name");
-      (void)backend.ExecuteWrite("commit pending create schema",
-                                 sql::kTransactionCommitCreateSchema,
-                                 {ParamNumber(schema_id), ParamNumber(catalog_id), ParamText(name),
-                                  ParamText(location), ParamText(now)});
+      (void)backend.ExecuteWrite(
+          "commit pending create schema", sql::kTransactionCommitCreateSchema,
+          {ParamNumber(schema_id), ParamNumber(catalog_id), ParamText(name), ParamText(location),
+           ParamText(now), ParamNumber(operation.owner_id)});
       (void)backend.ExecuteWrite("record pending schema version",
                                  sql::kObjectVersionInsertSchemaById,
                                  {ParamNumber(commit_tsn), ParamNumber(schema_id)});
@@ -2157,11 +2661,25 @@ struct MetadataStoreDelegates : public MetadataStore {
   using Writes = MetadataWrites<Derived>;
   using Lifecycle = TransactionLifecycle<Derived>;
 
+  void BeginSessionTransaction() override {
+    backend().BeginSessionTransaction();
+  }
+
+  void CommitSessionTransaction() override {
+    backend().CommitSessionTransaction();
+  }
+
+  void RollbackSessionTransaction() override {
+    backend().RollbackSessionTransaction();
+  }
+
   WriteResult CreateCatalog(const std::string& name, const std::string& location,
                             CatalogStorage storage, CatalogOwnership ownership,
-                            const std::string& endpoint, CatalogInfo& catalog) override {
+                            const std::string& endpoint, CatalogInfo& catalog,
+                            int64_t owner_id) override {
     const auto lease = backend().Acquire();
-    return Writes::CreateCatalog(backend(), name, location, storage, ownership, endpoint, catalog);
+    return Writes::CreateCatalog(backend(), name, location, storage, ownership, endpoint, catalog,
+                                 owner_id);
   }
 
   WriteResult DropCatalog(const std::string& name) override {
@@ -2186,9 +2704,9 @@ struct MetadataStoreDelegates : public MetadataStore {
   }
 
   WriteResult CreateSchema(int64_t catalog_id, const std::string& name, const std::string& location,
-                           SchemaInfo& schema) override {
+                           SchemaInfo& schema, int64_t owner_id) override {
     const auto lease = backend().Acquire();
-    return Writes::CreateSchema(backend(), catalog_id, name, location, schema);
+    return Writes::CreateSchema(backend(), catalog_id, name, location, schema, owner_id);
   }
 
   WriteResult DropSchema(int64_t catalog_id, const std::string& name) override {
@@ -2232,15 +2750,17 @@ struct MetadataStoreDelegates : public MetadataStore {
   }
 
   WriteResult CreateTable(int64_t schema_id, const std::string& name, const std::string& location,
-                          const std::string& snapshot_id, TableInfo& table) override {
+                          const std::string& snapshot_id, TableInfo& table,
+                          int64_t owner_id) override {
     const auto lease = backend().Acquire();
-    return Writes::CreateTable(backend(), schema_id, name, location, snapshot_id, table);
+    return Writes::CreateTable(backend(), schema_id, name, location, snapshot_id, table, owner_id);
   }
 
   WriteResult ReplaceTable(int64_t schema_id, const std::string& name, const std::string& location,
-                           const std::string& snapshot_id, TableInfo& table) override {
+                           const std::string& snapshot_id, TableInfo& table,
+                           int64_t owner_id) override {
     const auto lease = backend().Acquire();
-    return Writes::ReplaceTable(backend(), schema_id, name, location, snapshot_id, table);
+    return Writes::ReplaceTable(backend(), schema_id, name, location, snapshot_id, table, owner_id);
   }
 
   WriteResult DropTable(int64_t schema_id, const std::string& name) override {
@@ -2303,6 +2823,111 @@ struct MetadataStoreDelegates : public MetadataStore {
                                            int64_t expected_version) override {
     const auto lease = backend().Acquire();
     return Writes::SetStatisticsRetention(backend(), table_id, retention, expected_version);
+  }
+
+  WriteResult CreateRole(RoleInfo& role) override {
+    const auto lease = backend().Acquire();
+    return Writes::CreateRole(backend(), role);
+  }
+
+  bool GetRole(const std::string& name, RoleInfo& result) override {
+    const auto lease = backend().Acquire();
+    return Writes::GetRole(backend(), name, result);
+  }
+
+  bool GetRoleById(int64_t id, RoleInfo& result) override {
+    const auto lease = backend().Acquire();
+    return Writes::GetRoleById(backend(), id, result);
+  }
+
+  std::vector<RoleInfo> ListRoles() override {
+    const auto lease = backend().Acquire();
+    return Writes::ListRoles(backend());
+  }
+
+  WriteResult AlterRole(const std::string& name, const RoleUpdate& update,
+                        RoleInfo& result) override {
+    const auto lease = backend().Acquire();
+    return Writes::AlterRole(backend(), name, update, result);
+  }
+
+  WriteResult RenameRole(const std::string& name, const std::string& new_name,
+                         RoleInfo& result) override {
+    const auto lease = backend().Acquire();
+    return Writes::RenameRole(backend(), name, new_name, result);
+  }
+
+  WriteResult DropRole(const std::string& name) override {
+    const auto lease = backend().Acquire();
+    return Writes::DropRole(backend(), name);
+  }
+
+  WriteResult ReassignOwned(int64_t old_role_id, int64_t new_role_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::ReassignOwned(backend(), old_role_id, new_role_id);
+  }
+
+  WriteResult DropOwned(int64_t role_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::DropOwned(backend(), role_id);
+  }
+
+  WriteResult GrantRole(int64_t role_id, int64_t member_id, int64_t grantor_id,
+                        RoleMemberInfo& result) override {
+    const auto lease = backend().Acquire();
+    return Writes::GrantRole(backend(), role_id, member_id, grantor_id, result);
+  }
+
+  WriteResult RevokeRole(int64_t role_id, int64_t member_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::RevokeRole(backend(), role_id, member_id);
+  }
+
+  std::vector<RoleMemberInfo> ListRoleMembers() override {
+    const auto lease = backend().Acquire();
+    return Writes::ListRoleMembers(backend());
+  }
+
+  std::vector<RoleMemberInfo> ListRoleMembersForMember(int64_t member_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::ListRoleMembersForMember(backend(), member_id);
+  }
+
+  WriteResult GrantPrivilege(const PrivilegeInfo& privilege) override {
+    const auto lease = backend().Acquire();
+    return Writes::GrantPrivilege(backend(), privilege);
+  }
+
+  WriteResult RevokePrivilege(std::string_view object_type, int64_t object_id, int64_t role_id,
+                              std::string_view privilege) override {
+    const auto lease = backend().Acquire();
+    return Writes::RevokePrivilege(backend(), object_type, object_id, role_id, privilege);
+  }
+
+  std::vector<PrivilegeInfo> ListPrivileges(std::string_view object_type,
+                                            int64_t object_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::ListPrivileges(backend(), object_type, object_id);
+  }
+
+  std::vector<PrivilegeInfo> ListPrivilegesForRole(int64_t role_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::ListPrivilegesForRole(backend(), role_id);
+  }
+
+  WriteResult SetOwner(std::string_view object_type, int64_t object_id, int64_t owner_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::SetOwner(backend(), object_type, object_id, owner_id);
+  }
+
+  int64_t ClaimUnownedObjects(int64_t owner_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::ClaimUnownedObjects(backend(), owner_id);
+  }
+
+  WriteResult DeletePrivilegesForObject(std::string_view object_type, int64_t object_id) override {
+    const auto lease = backend().Acquire();
+    return Writes::DeletePrivilegesForObject(backend(), object_type, object_id);
   }
 
   void UpsertStatistics(const StatisticsInfo& statistics, int64_t retention) override {

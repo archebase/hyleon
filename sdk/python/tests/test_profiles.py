@@ -17,6 +17,8 @@ PROFILE_TOML = """
 [profiles.local]
 metadata_backend = "duckdb"
 metadata_path = "~/.cache/hyleon/metadata.duckdb"
+role = "local_role"
+password_env = "LOCAL_PASSWORD"
 catalogs = []
 
 [profiles.prod]
@@ -44,6 +46,8 @@ def test_local_profile_defaults():
     assert config.metadata_backend == "duckdb"
     assert config.metadata_path.endswith("metadata.duckdb")
     assert config.metadata_dsn is None
+    assert config.role == "hyleon"
+    assert config.password is None
     assert config.catalogs == ()
     assert 1 <= config.threads <= 32
     assert config.memory_limit == "8GB"
@@ -53,7 +57,9 @@ def test_local_profile_defaults():
 
 
 def test_custom_profile_uses_dsn_from_environment(profiles_path):
-    config = resolve_config("prod", profiles_path=profiles_path, environ={"HYLEON_METADATA_DSN": DSN})
+    config = resolve_config(
+        "prod", profiles_path=profiles_path, environ={"HYLEON_METADATA_DSN": DSN}
+    )
     assert config.metadata_backend == "postgres"
     assert config.metadata_dsn == DSN
     assert config.metadata_path is None
@@ -148,10 +154,43 @@ def test_s3_environment_does_not_overwrite_existing_values():
 
 
 def test_config_repr_redacts_dsn_and_credentials(profiles_path):
-    config = resolve_config("prod", profiles_path=profiles_path, environ={"HYLEON_METADATA_DSN": DSN})
+    config = resolve_config(
+        "prod", profiles_path=profiles_path, environ={"HYLEON_METADATA_DSN": DSN}
+    )
     text = repr(config)
     assert DSN not in text
     assert "redacted" in text
+
+
+def test_explicit_role_and_password_override_profile_and_environment(profiles_path):
+    config = resolve_config(
+        "local",
+        profiles_path=profiles_path,
+        environ={"HYLEON_ROLE": "env_role", "LOCAL_PASSWORD": "env_password"},
+        role="cli_role",
+        password="cli_password",
+    )
+    assert config.role == "cli_role"
+    assert config.password == "cli_password"
+    assert "cli_password" not in repr(config)
+
+
+def test_profile_password_env_supplies_the_password(profiles_path):
+    config = resolve_config(
+        "local", profiles_path=profiles_path, environ={"LOCAL_PASSWORD": "profile_env_password"}
+    )
+    assert config.role == "local_role"
+    assert config.password == "profile_env_password"
+
+
+def test_role_environment_overrides_profile_role(profiles_path):
+    config = resolve_config(
+        "local",
+        profiles_path=profiles_path,
+        environ={"HYLEON_ROLE": "env_role", "LOCAL_PASSWORD": "from_env"},
+    )
+    assert config.role == "env_role"
+    assert config.password == "from_env"
 
 
 def test_catalog_entry_may_omit_the_location(profiles_path):

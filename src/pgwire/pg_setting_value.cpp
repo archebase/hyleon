@@ -533,6 +533,8 @@ std::string EffectiveSettingDefault(const SettingDefinition& definition) {
       return "16.0";
     case SettingDefault::kSessionUser:
       return "hyleon";
+    case SettingDefault::kSuperuser:
+      return "off";
     case SettingDefault::kScramIterations:
       return "4096";
     case SettingDefault::kServerVersionNum:

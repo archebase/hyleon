@@ -1,8 +1,10 @@
 #include "lance_common.hpp"
 #include "lance_dataset_name.hpp"
+#include "lance_metadata_store.hpp"
 
 #include <algorithm>
 
+#include "../auth/access_control.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
@@ -25,6 +27,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "exception_classify.hpp"
 #include "httplib.hpp"
@@ -80,7 +83,8 @@ bool LanceDatasetMemWalEnabled(void* dataset) {
   }
   if (json == nullptr) {
     throw IOException(
-        "Failed to read the MemWAL status of the Lance dataset: the Lance layer returned no "
+        "Failed to read the MemWAL status of the Lance dataset: "
+        "the Lance layer returned no "
         "status");
   }
   const string status = LanceTakeFfiString(json);
@@ -190,7 +194,8 @@ LanceDatasetHandle& LanceDatasetHandle::operator=(LanceDatasetHandle&& other) no
 string UnreadableLanceDatasetError(const string& table_name, const string& error) {
   return "Table \"" + table_name +
          "\" is taken by a Lance dataset that cannot be opened: " + error +
-         ". Nothing is read from it; DROP TABLE removes the dataset below the name and CREATE OR "
+         ". Nothing is read from it; DROP TABLE removes the dataset below the "
+         "name and CREATE OR "
          "REPLACE TABLE replaces it with the table the statement describes.";
 }
 
@@ -318,7 +323,6 @@ bool SplitLanceEndpoint(const string& endpoint, hyleon::pgwire::UriParts& out) {
 }
 
 }
-
 string LanceEndpointWithBucket(const string& endpoint, const string& bucket) {
   hyleon::pgwire::UriParts parts;
   if (bucket.empty() || !SplitLanceEndpoint(endpoint, parts)) {
@@ -411,7 +415,6 @@ string LexicallyNormalizedLanceLocation(const string& path, bool leading_separat
 }
 
 }
-
 struct LanceStorageOptions {
   vector<string> keys;
   vector<string> values;
@@ -444,7 +447,6 @@ LanceStorageOptions LanceLocationStorageOptions(ClientContext& context, const st
 }
 
 }
-
 class LanceLocationOptions {
 public:
   LanceLocationOptions(ClientContext& context, const string& path) {
@@ -527,8 +529,10 @@ bool WriteLanceLocationTextIfAbsent(ClientContext& context, const string& path,
     return true;
   }
   throw IOException(
-      "The storage location \"%s\" does not support conditional writes, so the object was "
-      "written without checking whether it was absent, and the location does not carry it "
+      "The storage location \"%s\" does not support conditional writes, so the "
+      "object was "
+      "written without checking whether it was absent, and the location does "
+      "not carry it "
       "afterwards; whether database \"%s\" owns the location is unknown",
       path, content);
 }
@@ -550,7 +554,8 @@ void RemoveLanceDataset(ClientContext& context, const string& dataset) {
   auto detail = LanceErrorRawText(LanceConsumeLastError());
   auto leftover = LanceStorageLocationMarkedForDeletion(context, dataset)
                       ? string(". The dataset is marked ") + LANCE_DELETING_MARKER_FILE +
-                            " and the next statement that takes the name removes what is left of it"
+                            " and the next statement that takes the name "
+                            "removes what is left of it"
                       : string();
   throw IOException("Cannot remove the Lance dataset \"%s\": %s%s", dataset, detail, leftover);
 }
@@ -674,7 +679,8 @@ void PrunePreviousLanceVersions(ClientContext& context, const string& dataset_pa
   auto rc = lance_dataset_cleanup_old_versions(dataset.Handle(), 0, 0);
   if (rc != 0) {
     throw IOException(
-        "The Lance dataset was replaced, but the versions of the table it replaced could not be "
+        "The Lance dataset was replaced, but the versions of the "
+        "table it replaced could not be "
         "removed: " +
         dataset_path + LanceFormatErrorSuffix());
   }
@@ -712,9 +718,12 @@ bool ClaimLanceStorageLocation(ClientContext& context, const LanceCatalogOwnersh
   }
   if (LanceStorageLocationHoldsEntries(context, owned.location)) {
     throw CatalogException(
-        "The storage location \"%s\" holds data but carries no ownership file, so nothing is "
-        "known about who it belongs to: database \"%s\" cannot be registered at it. Delete what "
-        "is below the location, or write the name of its database into %s first",
+        "The storage location \"%s\" holds data but carries "
+        "no ownership file, so nothing is "
+        "known about who it belongs to: database \"%s\" "
+        "cannot be registered at it. Delete what "
+        "is below the location, or write the name of its "
+        "database into %s first",
         owned.location, owned.owner, LanceCatalogOwnerFilePath(owned.location));
   }
   auto record_path = LanceCatalogOwnerFilePath(owned.location);
@@ -723,12 +732,15 @@ bool ClaimLanceStorageLocation(ClientContext& context, const LanceCatalogOwnersh
   if (written.empty()) {
     if (!wrote_record) {
       throw CatalogException(
-          "Cannot record database \"%s\" as the owner of the storage location \"%s\": its "
-          "ownership file was created and removed while this statement ran. Retry the statement",
+          "Cannot record database \"%s\" as the owner of "
+          "the storage location \"%s\": its "
+          "ownership file was created and removed while "
+          "this statement ran. Retry the statement",
           owned.owner, owned.location);
     }
     throw IOException(
-        "Cannot record database \"%s\" as the owner of the storage location \"%s\": the "
+        "Cannot record database \"%s\" as the owner of the storage location "
+        "\"%s\": the "
         "record %s was written but the location does not carry it",
         owned.owner, owned.location, record_path);
   }
@@ -888,7 +900,6 @@ void ApplyAuthOverrideValue(const Value& value, string& out) {
 }
 
 }
-
 namespace {
 
 std::string_view OptionName(const string& name) {
@@ -926,7 +937,6 @@ void ResolveLanceNamespaceAuthFromOptions(ClientContext& context, const string& 
 }
 
 }
-
 void ResolveLanceNamespaceAuthOverrides(const unordered_map<string, Value>& options,
                                         string& out_bearer_token, string& out_api_key) {
   ApplyLanceNamespaceAuthOverrides(options, out_bearer_token, out_api_key);
@@ -982,7 +992,6 @@ void NormalizeLanceObjectStoreEndpoint(LanceStorageOptions& options, const strin
 }
 
 }
-
 string LanceNormalizeObjectOpenScheme(const string& path) {
   auto normalized = LanceNormalizeS3Scheme(path);
   static const string kTosPrefix = "tos://";
@@ -1135,7 +1144,9 @@ bool TryParseHttpSourceUrl(const string& uri, HttpSourceUrl& out, string& error)
     return false;
   }
   if (parts.authority.find('@') != string::npos) {
-    error = "a url with credentials in it is refused: this reader never sends credentials";
+    error =
+        "a url with credentials in it is refused: this reader never sends "
+        "credentials";
     return false;
   }
   string target;
@@ -1322,7 +1333,6 @@ string ReadHttpSourceRange(const string& uri, uint64_t offset, uint64_t length) 
 }
 
 }
-
 LanceObjectLocation ResolveLanceObjectLocation(ClientContext& context, const string& path) {
   if (IsHttpSourceLocation(path)) {
     LanceObjectLocation location;
@@ -1349,7 +1359,6 @@ string TakeObjectBytes(uint8_t* data, size_t length, const string& uri, const ch
 }
 
 }
-
 string ReadLanceObject(const LanceObjectLocation& location) {
   if (IsHttpSourceLocation(location.uri)) {
     return ReadHttpSource(location.uri);
@@ -1396,7 +1405,6 @@ string LanceLocationSecretType(const string& resolved_location) {
 }
 
 }
-
 struct LanceListingParameter {
   const char* lance_name;
   const char* duckdb_name;
@@ -1535,7 +1543,6 @@ unique_ptr<KeyValueSecret> BuildLanceFileSystemSecret(ClientContext& context,
 }
 
 }
-
 void RegisterLanceLocationCredentials(ClientContext& context, const string& location) {
   auto resolved_location = LanceNormalizeObjectOpenScheme(location);
   if (LanceLocationSecretType(resolved_location).empty()) {
@@ -1591,7 +1598,6 @@ void RegisterLanceDeploymentSecret(ClientContext& context, const LanceCatalogLoc
 }
 
 }
-
 void RegisterLanceDeploymentCredentials(ClientContext& context, const string& catalog_name,
                                         const string& location) {
   auto resolved_location = LanceNormalizeObjectOpenScheme(location);
@@ -1724,7 +1730,6 @@ bool TryLanceNamespaceTableCall(const LanceNamespaceTarget& target, const string
 }
 
 }
-
 bool TryLanceNamespaceDescribeTable(ClientContext& context, const LanceNamespaceTarget& target,
                                     const string& table_id, LanceNamespaceTableDescription& out) {
   (void)context;
@@ -1832,7 +1837,6 @@ LanceDatasetHandle OpenDirNamespaceDataset(void* session, const string& root,
 }
 
 }
-
 LanceDatasetHandle LanceOpenDatasetInDirNamespace(ClientContext& context, const string& root,
                                                   const string& table_id,
                                                   const vector<string>& option_keys,
@@ -1979,6 +1983,95 @@ void CheckLanceTableWritable(ClientContext& context, const string& input, const 
     return;
   }
   entry->CheckCatalogWritable(operation);
+  RequireLanceTableOwner(
+      context, entry->RegistryTableId(), entry->catalog.GetName().GetIdentifierName(),
+      entry->ParentSchema().name.GetIdentifierName(), entry->name.GetIdentifierName(), operation);
+}
+
+int64_t ResolveLanceMetadataCatalogId(ClientContext& context, const string& catalog_name) {
+  if (!MetadataStoreConfigured(context)) {
+    return 0;
+  }
+  hyleon::metadata::CatalogInfo catalog;
+  if (!GetMetadataStore(context).GetCatalog(catalog_name, catalog)) {
+    return 0;
+  }
+  return catalog.id;
+}
+
+int64_t ResolveLanceMetadataSchemaId(ClientContext& context, const string& catalog_name,
+                                     const string& schema_name) {
+  if (!MetadataStoreConfigured(context)) {
+    return 0;
+  }
+  auto& store = GetMetadataStore(context);
+  hyleon::metadata::CatalogInfo catalog;
+  if (!store.GetCatalog(catalog_name, catalog)) {
+    return 0;
+  }
+  hyleon::metadata::SchemaInfo schema;
+  if (!store.GetSchema(catalog.id, schema_name, schema)) {
+    return 0;
+  }
+  return schema.id;
+}
+
+int64_t ResolveLanceMetadataTableId(ClientContext& context, const string& catalog_name,
+                                    const string& schema_name, const string& table_name) {
+  if (!MetadataStoreConfigured(context)) {
+    return 0;
+  }
+  auto& store = GetMetadataStore(context);
+  hyleon::metadata::CatalogInfo catalog;
+  if (!store.GetCatalog(catalog_name, catalog)) {
+    return 0;
+  }
+  hyleon::metadata::SchemaInfo schema;
+  if (!store.GetSchema(catalog.id, schema_name, schema)) {
+    return 0;
+  }
+  hyleon::metadata::TableInfo table;
+  if (!store.GetTable(schema.id, table_name, table)) {
+    return 0;
+  }
+  return table.id;
+}
+
+void RequireLanceSchemaCreate(ClientContext& context, int64_t schema_id, const string& catalog_name,
+                              const string& schema_name, const char* action) {
+  if (schema_id <= 0) {
+    schema_id = ResolveLanceMetadataSchemaId(context, catalog_name, schema_name);
+  }
+  if (schema_id > 0) {
+    hyleon::auth::RequirePrivilege(context, "schema", schema_id, "CREATE", action);
+    return;
+  }
+  hyleon::auth::RequireSuperuser(context, action);
+}
+
+void RequireLanceCatalogCreate(ClientContext& context, int64_t catalog_id,
+                               const string& catalog_name, const char* action) {
+  if (catalog_id <= 0) {
+    catalog_id = ResolveLanceMetadataCatalogId(context, catalog_name);
+  }
+  if (catalog_id > 0) {
+    hyleon::auth::RequirePrivilege(context, "catalog", catalog_id, "CREATE", action);
+    return;
+  }
+  hyleon::auth::RequireSuperuser(context, action);
+}
+
+void RequireLanceTableOwner(ClientContext& context, int64_t table_id, const string& catalog_name,
+                            const string& schema_name, const string& table_name,
+                            const char* action) {
+  if (table_id <= 0) {
+    table_id = ResolveLanceMetadataTableId(context, catalog_name, schema_name, table_name);
+  }
+  if (table_id > 0) {
+    hyleon::auth::RequireObjectOwner(context, "table", table_id, action);
+    return;
+  }
+  hyleon::auth::RequireSuperuser(context, action);
 }
 
 void RefuseCoercedColumnWrite(const LanceTableEntry& table, const char* operation) {
@@ -2102,7 +2195,6 @@ void ReflectConstraints(ClientContext& context, const string& text,
 }
 
 }
-
 vector<bool> LanceColumnNullability(const ColumnList& columns,
                                     const vector<unique_ptr<Constraint>>& constraints) {
   vector<bool> nullable(columns.LogicalColumnCount(), true);
@@ -2278,8 +2370,7 @@ string LanceCommentText(const Value& comment) {
   return comment.DefaultCastAs(LogicalType::VARCHAR).GetValue<string>();
 }
 
-}  // namespace
-
+}
 void LanceUpdateTableComment(void* dataset, const string& display_uri, const Value& comment) {
   const string text = LanceCommentText(comment);
   const int32_t rc = lance_dataset_update_table_metadata(dataset, LANCE_COMMENT_METADATA_KEY,
@@ -2378,7 +2469,6 @@ void PopulateColumnsFromArrowSchema(ClientContext& context, ArrowSchema& schema,
 }
 
 }
-
 void LancePopulateColumnsFromDataset(ClientContext& context, void* dataset, ColumnList& out_columns,
                                      vector<unique_ptr<Constraint>>* out_constraints,
                                      vector<string>* out_coerced_columns) {

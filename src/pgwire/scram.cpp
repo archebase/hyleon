@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -30,9 +31,11 @@ bool ConstantTimeEquals(std::string_view left, std::string_view right) {
 
 namespace {
 
+constexpr std::string_view kVerifierPrefix = "SCRAM-SHA-256$";
 constexpr int kIterations = 4096;
 constexpr size_t kSaltSize = 16;
 constexpr size_t kNonceSize = 18;
+constexpr size_t kKeySize = 32;
 constexpr std::string_view kClientKeyLabel = "Client Key";
 constexpr std::string_view kServerKeyLabel = "Server Key";
 
@@ -48,6 +51,15 @@ std::vector<uint8_t> RandomBytes(size_t size) {
 
 std::string_view AsStringView(const std::vector<uint8_t>& bytes) {
   return {duckdb::const_char_ptr_cast(bytes.data()), bytes.size()};
+}
+
+std::vector<uint8_t> BytesOf(std::string_view text) {
+  std::vector<uint8_t> bytes;
+  bytes.reserve(text.size());
+  for (const char character : text) {
+    bytes.push_back(static_cast<uint8_t>(static_cast<unsigned char>(character)));
+  }
+  return bytes;
 }
 
 std::vector<uint8_t> Sha256(std::string_view data) {
@@ -71,14 +83,45 @@ std::vector<uint8_t> HmacSha256(std::string_view key, std::string_view data) {
   return mac;
 }
 
-std::vector<uint8_t> Pbkdf2Sha256(std::string_view password, const std::vector<uint8_t>& salt) {
+std::vector<uint8_t> Pbkdf2Sha256(std::string_view password, std::string_view salt,
+                                  int iterations) {
   std::vector<uint8_t> key(32);
-  if (PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()), salt.data(),
-                        static_cast<int>(salt.size()), kIterations, EVP_sha256(),
-                        static_cast<int>(key.size()), key.data()) != 1) {
+  if (PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()),
+                        duckdb::const_uchar_ptr_cast(salt.data()), static_cast<int>(salt.size()),
+                        iterations, EVP_sha256(), static_cast<int>(key.size()), key.data()) != 1) {
     throw std::runtime_error("could not derive the SCRAM key");
   }
   return key;
+}
+
+void DeriveKeys(std::string_view password, std::string_view salt, int iterations,
+                std::vector<uint8_t>& stored_key, std::vector<uint8_t>& server_key) {
+  const std::vector<uint8_t> salted_password = Pbkdf2Sha256(password, salt, iterations);
+  const std::vector<uint8_t> client_key =
+      HmacSha256(AsStringView(salted_password), kClientKeyLabel);
+  stored_key = Sha256(AsStringView(client_key));
+  server_key = HmacSha256(AsStringView(salted_password), kServerKeyLabel);
+}
+
+bool ParsePositiveInt(std::string_view text, int& value) {
+  if (text.empty()) {
+    return false;
+  }
+  int parsed = 0;
+  for (const char character : text) {
+    if (character < '0' || character > '9') {
+      return false;
+    }
+    if (parsed > (std::numeric_limits<int>::max() - (character - '0')) / 10) {
+      return false;
+    }
+    parsed = parsed * 10 + (character - '0');
+  }
+  if (parsed <= 0) {
+    return false;
+  }
+  value = parsed;
+  return true;
 }
 
 bool IsAttributeName(char name) {
@@ -124,8 +167,85 @@ bool ParseAttributes(std::string_view message, Attributes& attributes, std::stri
 
 }
 
+bool ParseScramVerifier(std::string_view text, ScramVerifier& verifier) {
+  if (!text.starts_with(kVerifierPrefix)) {
+    return false;
+  }
+  text.remove_prefix(kVerifierPrefix.size());
+  const size_t separator = text.find('$');
+  if (separator == std::string_view::npos ||
+      text.find('$', separator + 1) != std::string_view::npos) {
+    return false;
+  }
+  const std::string_view parameters = text.substr(0, separator);
+  const std::string_view keys = text.substr(separator + 1);
+  const size_t parameter_colon = parameters.find(':');
+  if (parameter_colon == std::string_view::npos ||
+      parameters.find(':', parameter_colon + 1) != std::string_view::npos) {
+    return false;
+  }
+  const size_t key_colon = keys.find(':');
+  if (key_colon == std::string_view::npos ||
+      keys.find(':', key_colon + 1) != std::string_view::npos) {
+    return false;
+  }
+  int iterations = 0;
+  if (!ParsePositiveInt(parameters.substr(0, parameter_colon), iterations)) {
+    return false;
+  }
+  const std::string_view salt_text = parameters.substr(parameter_colon + 1);
+  if (salt_text.empty()) {
+    return false;
+  }
+  ScramVerifier parsed;
+  parsed.iterations = iterations;
+  if (!Base64Decode(salt_text, parsed.salt) || parsed.salt.empty()) {
+    return false;
+  }
+  if (!Base64Decode(keys.substr(0, key_colon), parsed.stored_key) ||
+      parsed.stored_key.size() != kKeySize) {
+    return false;
+  }
+  if (!Base64Decode(keys.substr(key_colon + 1), parsed.server_key) ||
+      parsed.server_key.size() != kKeySize) {
+    return false;
+  }
+  verifier = std::move(parsed);
+  return true;
+}
+
+std::string GenerateScramVerifier(std::string_view password) {
+  const std::vector<uint8_t> salt = RandomBytes(kSaltSize);
+  const std::string_view salt_text = AsStringView(salt);
+  std::vector<uint8_t> stored_key;
+  std::vector<uint8_t> server_key;
+  DeriveKeys(password, salt_text, kIterations, stored_key, server_key);
+  return std::string(kVerifierPrefix) + std::to_string(kIterations) + ":" + Base64Encode(salt) +
+         "$" + Base64Encode(stored_key) + ":" + Base64Encode(server_key);
+}
+
+bool VerifyScramPassword(std::string_view verifier, std::string_view password) {
+  ScramVerifier parsed;
+  if (!ParseScramVerifier(verifier, parsed)) {
+    return false;
+  }
+  std::vector<uint8_t> stored_key;
+  std::vector<uint8_t> server_key;
+  DeriveKeys(password, parsed.salt, parsed.iterations, stored_key, server_key);
+  return ConstantTimeEquals(AsStringView(stored_key), AsStringView(BytesOf(parsed.stored_key)));
+}
+
 ScramServer::ScramServer(std::string_view user, std::string_view password)
-    : user_(user), salt_(RandomBytes(kSaltSize)), salted_password_(Pbkdf2Sha256(password, salt_)) {}
+    : user_(user), salt_(RandomBytes(kSaltSize)), iterations_(kIterations) {
+  DeriveKeys(password, AsStringView(salt_), iterations_, stored_key_, server_key_);
+}
+
+ScramServer::ScramServer(std::string_view user, const ScramVerifier& verifier)
+    : user_(user),
+      salt_(BytesOf(verifier.salt)),
+      iterations_(verifier.iterations),
+      stored_key_(BytesOf(verifier.stored_key)),
+      server_key_(BytesOf(verifier.server_key)) {}
 
 int ScramIterations() {
   return kIterations;
@@ -150,7 +270,7 @@ std::string ScramServer::HandleClientFirst(std::string_view client_first, std::s
   client_first_bare_.assign(client_first.substr(3));
   server_nonce_ = client_nonce->second + Base64Encode(RandomBytes(kNonceSize));
   server_first_ =
-      "r=" + server_nonce_ + ",s=" + Base64Encode(salt_) + ",i=" + std::to_string(kIterations);
+      "r=" + server_nonce_ + ",s=" + Base64Encode(salt_) + ",i=" + std::to_string(iterations_);
   return server_first_;
 }
 
@@ -199,29 +319,24 @@ bool ScramServer::HandleClientFinal(std::string_view client_final, std::string& 
   const std::string auth_message = client_first_bare_ + "," + server_first_ + "," +
                                    std::string(client_final.substr(0, proof_at));
 
-  const std::vector<uint8_t> client_key =
-      HmacSha256(AsStringView(salted_password_), kClientKeyLabel);
-  const std::vector<uint8_t> stored_key = Sha256(AsStringView(client_key));
-  const std::vector<uint8_t> client_signature = HmacSha256(AsStringView(stored_key), auth_message);
+  const std::vector<uint8_t> client_signature = HmacSha256(AsStringView(stored_key_), auth_message);
   if (proof.size() != client_signature.size()) {
     credentials = true;
     error = "password authentication failed for user \"" + user_ + "\"";
     return false;
   }
-  std::string recovered(client_key.size(), '\0');
-  for (size_t i = 0; i < client_key.size(); i++) {
+  std::string recovered(proof.size(), '\0');
+  for (size_t i = 0; i < recovered.size(); i++) {
     recovered[i] = static_cast<char>(static_cast<uint8_t>(proof[i]) ^ client_signature[i]);
   }
   const std::vector<uint8_t> recovered_key = Sha256(recovered);
-  if (!ConstantTimeEquals(AsStringView(recovered_key), AsStringView(stored_key))) {
+  if (!ConstantTimeEquals(AsStringView(recovered_key), AsStringView(stored_key_))) {
     credentials = true;
     error = "password authentication failed for user \"" + user_ + "\"";
     return false;
   }
 
-  const std::vector<uint8_t> server_key =
-      HmacSha256(AsStringView(salted_password_), kServerKeyLabel);
-  server_final = "v=" + Base64Encode(HmacSha256(AsStringView(server_key), auth_message));
+  server_final = "v=" + Base64Encode(HmacSha256(AsStringView(server_key_), auth_message));
   return true;
 }
 
