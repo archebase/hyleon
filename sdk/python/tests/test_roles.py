@@ -221,9 +221,7 @@ def test_embedded_pg_catalog_exposes_roles_acl_and_privilege_helpers(tmp_path, l
         ids = {row["name"]: int(row["id"]) for row in rows}
         membership_ids = [
             int(row["id"])
-            for row in superuser.sql(
-                "SELECT oid AS id FROM pg_catalog.pg_auth_members"
-            ).to_pylist()
+            for row in superuser.sql("SELECT oid AS id FROM pg_catalog.pg_auth_members").to_pylist()
         ]
     finally:
         superuser.close()
