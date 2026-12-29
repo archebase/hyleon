@@ -1,5 +1,9 @@
+#include <signal.h>  // NOLINT(modernize-deprecated-headers)
 #include <unistd.h>
 #include <csignal>
+#include <cstddef>
+#include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -7,6 +11,7 @@
 #include "hyleon_server/arguments.hpp"
 #include "hyleon_server/config.hpp"
 #include "hyleon_server/engine.hpp"
+#include "metadata/metadata_store.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/server.hpp"
 #include "pgwire/server_diagnostics.hpp"
@@ -124,7 +129,8 @@ int RunWorker(hyleon::ServerConfig& config) {
     return 2;
   }
   if (config.metadata.backend != hyleon::metadata::MetadataBackend::Postgres) {
-    hyleon::pgwire::LogServerDiagnostic("worker role requires [metadata_store] type = \"postgres\"");
+    hyleon::pgwire::LogServerDiagnostic(
+        "worker role requires [metadata_store] type = \"postgres\"");
     return 2;
   }
   hyleon::pgwire::LogServerDiagnostic("serverless execution is not implemented yet");

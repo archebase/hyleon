@@ -116,9 +116,9 @@ inline constexpr std::string_view kSessionTimezone = "timezone";
 constexpr std::array<std::string_view, 2> kSessionKeys = {
     {kSessionServerVersion, kSessionTimezone}};
 
-constexpr std::array<std::string_view, 9> kSections = {
-    {kServer, kAuth, kMetadata, kObjectStorage, kEngine, kSession, kTransaction, kCache,
-     kServerless}};
+constexpr std::array<std::string_view, 9> kSections = {{kServer, kAuth, kMetadata, kObjectStorage,
+                                                        kEngine, kSession, kTransaction, kCache,
+                                                        kServerless}};
 
 inline constexpr std::string_view kObjectStorageEndpointUrl = "endpoint_url";
 inline constexpr std::string_view kObjectStorageRegion = "region";

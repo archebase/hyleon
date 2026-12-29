@@ -7,6 +7,7 @@
 #include "catch.hpp"
 
 #include "duckdb.hpp"
+#include "pgwire/binary.hpp"
 #include "pgwire/buffer.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/session.hpp"

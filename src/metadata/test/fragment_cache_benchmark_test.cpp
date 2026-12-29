@@ -37,8 +37,7 @@ struct RunTiming {
 };
 
 int64_t RecordCount() {
-  const auto configured =
-      hyleon::testing::TestConfigInteger("fragment_cache_benchmark", "count");
+  const auto configured = hyleon::testing::TestConfigInteger("fragment_cache_benchmark", "count");
   if (!configured.has_value()) {
     return kDefaultRecordCount;
   }
@@ -117,8 +116,7 @@ TEST_CASE("fragment cache JSON round trip cost", "[fragment_cache_benchmark]") {
   ScratchDirectory const scratch(std::filesystem::temp_directory_path() /
                                  "hyleon_fragment_cache_benchmark_test");
   const auto backend =
-      hyleon::testing::TestConfigString("fragment_cache_benchmark", "backend")
-          .value_or("duckdb");
+      hyleon::testing::TestConfigString("fragment_cache_benchmark", "backend").value_or("duckdb");
   MetadataConfig config;
   std::string backend_name = "duckdb";
   if (backend == "postgres") {

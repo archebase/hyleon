@@ -94,9 +94,7 @@ def test_embedded_role_can_change_its_password_and_be_renamed(tmp_path, library_
     finally:
         superuser.close()
 
-    client = _connect(
-        tmp_path, library_path, metadata, role="self_service", password="old-secret"
-    )
+    client = _connect(tmp_path, library_path, metadata, role="self_service", password="old-secret")
     try:
         client.sql("ALTER ROLE CURRENT_USER PASSWORD 'new-secret'")
         with pytest.raises(hyleon.PermissionException):
@@ -106,9 +104,7 @@ def test_embedded_role_can_change_its_password_and_be_renamed(tmp_path, library_
 
     with pytest.raises(hyleon.OperationalError, match="28P01|password"):
         _connect(tmp_path, library_path, metadata, role="self_service", password="old-secret")
-    client = _connect(
-        tmp_path, library_path, metadata, role="self_service", password="new-secret"
-    )
+    client = _connect(tmp_path, library_path, metadata, role="self_service", password="new-secret")
     client.close()
 
     superuser = _connect(tmp_path, library_path, metadata)
@@ -225,9 +221,7 @@ def test_embedded_pg_catalog_exposes_roles_acl_and_privilege_helpers(tmp_path, l
         ids = {row["name"]: int(row["id"]) for row in rows}
         membership_ids = [
             int(row["id"])
-            for row in superuser.sql(
-                "SELECT oid AS id FROM pg_catalog.pg_auth_members"
-            ).to_pylist()
+            for row in superuser.sql("SELECT oid AS id FROM pg_catalog.pg_auth_members").to_pylist()
         ]
     finally:
         superuser.close()
@@ -252,9 +246,12 @@ def test_embedded_pg_catalog_exposes_roles_acl_and_privilege_helpers(tmp_path, l
         assert by_name["readers"]["rolcanlogin"] is False
         assert by_name["analyst"]["rolsuper"] is False
         assert by_name[LOCAL_ROLE]["rolsuper"] is True
-        assert [row["usename"] for row in analyst.sql(
-            "SELECT usename FROM pg_catalog.pg_user ORDER BY usename"
-        ).to_pylist()] == ["analyst", LOCAL_ROLE]
+        assert [
+            row["usename"]
+            for row in analyst.sql(
+                "SELECT usename FROM pg_catalog.pg_user ORDER BY usename"
+            ).to_pylist()
+        ] == ["analyst", LOCAL_ROLE]
 
         members = analyst.sql(
             "SELECT oid, roleid, member, grantor, admin_option, inherit_option, set_option "
@@ -282,8 +279,7 @@ def test_embedded_pg_catalog_exposes_roles_acl_and_privilege_helpers(tmp_path, l
             }
         ]
         assert analyst.sql(
-            f"SELECT pg_get_userbyid({ids['analyst']}) AS name, "
-            f"pg_get_userbyid(0) AS fallback"
+            f"SELECT pg_get_userbyid({ids['analyst']}) AS name, pg_get_userbyid(0) AS fallback"
         ).to_pylist() == [{"name": "analyst", "fallback": LOCAL_ROLE}]
 
         relation = analyst.sql(

@@ -73,7 +73,7 @@ def test_hyleon_config_file_supplies_both_data_planes(config_path):
 
 def test_config_prefers_cwd_hyleon_toml(tmp_path, monkeypatch):
     (tmp_path / "hyleon.toml").write_text(
-        "[metadata_store]\ntype = \"duckdb\"\npath = \"/tmp/cwd.duckdb\"\n",
+        '[metadata_store]\ntype = "duckdb"\npath = "/tmp/cwd.duckdb"\n',
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
@@ -89,7 +89,7 @@ def test_missing_config_file_fails_fast(tmp_path):
 
 def test_unknown_section_and_key_are_rejected(tmp_path, config_path):
     bad_section = tmp_path / "bad-section.toml"
-    bad_section.write_text("[profiles.local]\nrole = \"x\"\n", encoding="utf-8")
+    bad_section.write_text('[profiles.local]\nrole = "x"\n', encoding="utf-8")
     with pytest.raises(ConfigurationError, match="unknown section"):
         resolve_config(str(bad_section))
     bad_key = tmp_path / "bad-key.toml"
@@ -98,7 +98,7 @@ def test_unknown_section_and_key_are_rejected(tmp_path, config_path):
         resolve_config(str(bad_key))
     catalog_section = tmp_path / "catalog.toml"
     catalog_section.write_text(
-        "[[catalog]]\nname = \"analytics\"\nlocation = \"/tmp/lake\"\n", encoding="utf-8"
+        '[[catalog]]\nname = "analytics"\nlocation = "/tmp/lake"\n', encoding="utf-8"
     )
     with pytest.raises(ConfigurationError, match="unknown section"):
         resolve_config(str(catalog_section))

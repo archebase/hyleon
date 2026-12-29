@@ -476,7 +476,8 @@ vector<vector<Value>> BuildLanceIndexRows(ClientContext& context, bool table_mod
 
 class LanceIndexListQueryState final : public ClientContextState {
 public:
-  void QueryBegin(ClientContext&) override {
+  void QueryBegin(ClientContext& context) override {
+    (void)context;
     table_rows.reset();
     index_rows.reset();
   }

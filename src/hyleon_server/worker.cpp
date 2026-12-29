@@ -1,15 +1,20 @@
 #include "hyleon_server/worker.hpp"
+#include "serverless_config.hpp"
+#include "task_handler.hpp"
+#include "task_store.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace hyleon::worker {
 

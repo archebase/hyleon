@@ -289,7 +289,7 @@ public:
     slot_.handle = std::make_unique<DuckConnection>(*database_);
   }
 
-  void BeginSessionTransaction() {
+  void BeginSessionTransaction() override {
     if (session_transaction_) {
       throw MetadataError("metadata: a session transaction is already active");
     }
@@ -298,7 +298,7 @@ public:
     session_transaction_ = true;
   }
 
-  void CommitSessionTransaction() {
+  void CommitSessionTransaction() override {
     if (!session_transaction_) {
       return;
     }
@@ -316,7 +316,7 @@ public:
     session_transaction_ = false;
   }
 
-  void RollbackSessionTransaction() {
+  void RollbackSessionTransaction() override {
     if (!session_transaction_) {
       return;
     }

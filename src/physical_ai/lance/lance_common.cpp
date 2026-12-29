@@ -51,6 +51,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <optional>
 #include <set>
@@ -1517,9 +1518,7 @@ void RegisterLanceLocationCredentials(ClientContext& context, const string& loca
       OnCreateConflict::REPLACE_ON_CONFLICT, SecretPersistType::TRANSACTION);
 }
 
-namespace {
-
-}
+namespace {}
 void RegisterLanceDeploymentCredentials(ClientContext& context, const string& catalog_name,
                                         const string& location) {
   auto resolved_location = LanceNormalizeObjectOpenScheme(location);

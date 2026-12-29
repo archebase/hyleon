@@ -1,8 +1,11 @@
 #include "hyleon_server/worker_pod_template.hpp"
 
+#include <cstddef>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace hyleon::coordinator {
 

@@ -231,7 +231,8 @@ std::vector<RefusalCase> ServerRefusalCases(const std::string& metadata) {
 
 TEST_CASE("the defaults of an empty file", "[server_config]") {
   const auto state = ScratchDirectory() / "state";
-  const std::string text = "[metadata_store]\npath = \"" + (state / "metadata.duckdb").string() + "\"\n";
+  const std::string text =
+      "[metadata_store]\npath = \"" + (state / "metadata.duckdb").string() + "\"\n";
   const hyleon::ServerConfig config = hyleon::LoadConfigFile(Write("defaults.toml", text));
 
   RequireDefaultWire(config);
@@ -291,14 +292,13 @@ TEST_CASE("every key a deployment can set", "[server_config]") {
 }
 
 TEST_CASE("every object storage key a deployment can set", "[server_config]") {
-  const std::string text =
-      "[metadata_store]\npath = \"" + (ScratchDirectory() / "object-storage.duckdb").string() +
-      "\"\n[object_store]\nendpoint_url = \"https://tos-s3.example.invalid\"\n"
-      "region = \"cn-beijing\"\naccess_key_id = \"AKEXAMPLE\"\n"
-      "secret_access_key = \"SKEXAMPLE\"\nsession_token = \"TOKENEXAMPLE\"\n"
-      "path_style_access = true\nallow_http = true\n";
-  const hyleon::ServerConfig config =
-      hyleon::LoadConfigFile(Write("object-storage.toml", text));
+  const std::string text = "[metadata_store]\npath = \"" +
+                           (ScratchDirectory() / "object-storage.duckdb").string() +
+                           "\"\n[object_store]\nendpoint_url = \"https://tos-s3.example.invalid\"\n"
+                           "region = \"cn-beijing\"\naccess_key_id = \"AKEXAMPLE\"\n"
+                           "secret_access_key = \"SKEXAMPLE\"\nsession_token = \"TOKENEXAMPLE\"\n"
+                           "path_style_access = true\nallow_http = true\n";
+  const hyleon::ServerConfig config = hyleon::LoadConfigFile(Write("object-storage.toml", text));
   RequireEveryKeyObjectStorage(config);
   const std::string rendered = hyleon::RenderConfig(config);
   REQUIRE((rendered.find("AKEXAMPLE") != std::string::npos));

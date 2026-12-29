@@ -4120,7 +4120,7 @@ void RunPrivilegeAndOwnershipContract(MetadataStore& store) {
                              admin.id) == WriteResult::Changed));
   REQUIRE((table.owner_id == admin.id));
 
-  PrivilegeInfo privilege{"table", table.id, analyst.id, "SELECT", admin.id};
+  const PrivilegeInfo privilege{"table", table.id, analyst.id, "SELECT", admin.id};
   REQUIRE((store.GrantPrivilege(privilege) == WriteResult::Changed));
   PrivilegeInfo duplicate = privilege;
   duplicate.grantor_id = writer.id;
@@ -4805,14 +4805,14 @@ TEST_CASE("an interrupted cascade is completed by the next drop", "[metadata_sto
 }
 
 TEST_CASE("the contract holds on the postgres backend", "[metadata_store]") {
-  const std::optional<std::string> dsn =
-      hyleon::testing::TestConfigString("metadata", "dsn");
+  const std::optional<std::string> dsn = hyleon::testing::TestConfigString("metadata", "dsn");
   const bool postgres_required =
       hyleon::testing::TestConfigBool("metadata", "require_postgres").value_or(false);
   if (!dsn.has_value() || dsn->empty()) {
     if (postgres_required) {
-      FAIL("the postgres backend was required (metadata.require_postgres in test-config.toml) "
-           "but metadata.dsn is not set");
+      FAIL(
+          "the postgres backend was required (metadata.require_postgres in test-config.toml) "
+          "but metadata.dsn is not set");
     }
     WARN("set metadata.dsn in test-config.toml to exercise the postgres backend");
     return;
@@ -4835,8 +4835,7 @@ TEST_CASE("the batch listing answers a whole catalog in one round trip", "[metad
 }
 
 TEST_CASE("both backends read the same rows", "[metadata_store]") {
-  const std::optional<std::string> dsn =
-      hyleon::testing::TestConfigString("metadata", "dsn");
+  const std::optional<std::string> dsn = hyleon::testing::TestConfigString("metadata", "dsn");
   if (!dsn.has_value() || dsn->empty()) {
     WARN("set metadata.dsn in test-config.toml to exercise the postgres backend");
     return;

@@ -638,7 +638,7 @@ const std::vector<std::pair<std::string, char>>& PrivilegeOrder(const std::strin
 std::string PrivilegeLetters(const std::string& object_type, const std::set<std::string>& names) {
   std::string letters;
   for (const auto& entry : PrivilegeOrder(object_type)) {
-    if (names.count(entry.first) != 0) {
+    if (names.contains(entry.first)) {
       letters.push_back(entry.second);
     }
   }
@@ -835,9 +835,12 @@ const RelationDisplay* ResolveObject(duckdb::ClientContext& context,
   if (argument.IsNull()) {
     return nullptr;
   }
-  const char* const type = kind == PrivilegeObjectKind::Table
-                               ? "table"
-                               : (kind == PrivilegeObjectKind::Schema ? "schema" : "database");
+  const char* type = "database";
+  if (kind == PrivilegeObjectKind::Table) {
+    type = "table";
+  } else if (kind == PrivilegeObjectKind::Schema) {
+    type = "schema";
+  }
   if (argument.type().id() != duckdb::LogicalTypeId::VARCHAR) {
     const auto oid = argument.GetValue<int64_t>();
     for (const auto& relation : relations) {
@@ -949,11 +952,11 @@ std::optional<bool> EvaluateObjectPrivilege(duckdb::ClientContext& context,
   const auto& roles = query_state.Roles(context, source);
   const auto& members = query_state.RoleMembers(context, source);
   const auto& relations = query_state.Relations(context, source);
-  const RoleDisplay* role = FindRole(roles, role_argument);
+  const RoleDisplay* const role = FindRole(roles, role_argument);
   if (role == nullptr) {
     return std::nullopt;
   }
-  const RelationDisplay* relation = ResolveObject(context, relations, kind, object_argument);
+  const RelationDisplay* const relation = ResolveObject(context, relations, kind, object_argument);
   if (relation == nullptr) {
     return std::nullopt;
   }
@@ -992,12 +995,12 @@ std::optional<bool> EvaluateObjectPrivilege(duckdb::ClientContext& context,
       pending.push_back(role_id);
     }
   }
-  if (effective.count(relation->owner_id) != 0) {
+  if (effective.contains(relation->owner_id)) {
     return true;
   }
   for (const auto& held :
        query_state.ObjectPrivileges(context, source, privilege_type, relation->object_id)) {
-    if (effective.count(held.role_id) != 0 && NormalizePrivilegeText(held.privilege) == privilege) {
+    if (effective.contains(held.role_id) && NormalizePrivilegeText(held.privilege) == privilege) {
       return true;
     }
   }

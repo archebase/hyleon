@@ -421,9 +421,12 @@ unique_ptr<HyleonRoleParseData> ParsePrivilegeStatement(PEGTransformer& transfor
   const size_t privilege_index = grant ? 1 : 2;
   const size_t name_index = grant ? 4 : 5;
   const size_t role_index = grant ? 6 : 7;
-  const char* object_name = kind == HyleonRoleObjectKind::Catalog
-                                ? "DATABASE"
-                                : (kind == HyleonRoleObjectKind::Schema ? "SCHEMA" : "TABLE");
+  const char* object_name = "TABLE";
+  if (kind == HyleonRoleObjectKind::Catalog) {
+    object_name = "DATABASE";
+  } else if (kind == HyleonRoleObjectKind::Schema) {
+    object_name = "SCHEMA";
+  }
   auto data = make_uniq<HyleonRoleParseData>();
   data->kind = grant ? HyleonRoleParseData::Kind::GrantPrivilege
                      : HyleonRoleParseData::Kind::RevokePrivilege;

@@ -1,8 +1,10 @@
 #include "hyleon_server/arguments.hpp"
 
+#include <cstddef>
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 
 #include "pgwire/ascii_case.hpp"
 

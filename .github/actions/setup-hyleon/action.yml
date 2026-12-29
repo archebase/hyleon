@@ -1,0 +1,132 @@
+name: Setup Hyleon CI tools
+description: Verify the CI dev image toolchain, prepare vcpkg, and optionally restore the TOS sccache.
+
+inputs:
+  sccache:
+    description: Set to restore to fetch sccache from Volcengine TOS.
+    required: false
+    default: none
+
+runs:
+  using: composite
+  steps:
+    - name: Verify toolchain and vcpkg
+      shell: bash
+      run: |
+        set -euo pipefail
+        missing=()
+        for tool in cmake ninja clang clang++ cppcheck git gcovr lld nasm pkg-config python3 uv ruff sccache zstd node npm cargo rustc psql pg_isready; do
+          command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+        done
+        for tool in clang-format clang-tidy run-clang-tidy; do
+          command -v "$tool" >/dev/null 2>&1 || command -v "$tool-18" >/dev/null 2>&1 || command -v "$tool-19" >/dev/null 2>&1 || command -v "$tool-20" >/dev/null 2>&1 || missing+=("$tool")
+        done
+        if (( ${#missing[@]} > 0 )); then
+          echo "setup-hyleon: missing required tools: ${missing[*]}" >&2
+          exit 1
+        fi
+        if ! command -v initdb >/dev/null 2>&1; then
+          if [[ -x /usr/lib/postgresql/16/bin/initdb ]]; then
+            echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+            export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          fi
+        fi
+        for tool in initdb postgres pg_ctl createdb pg_regress; do
+          command -v "$tool" >/dev/null 2>&1 || { echo "setup-hyleon: missing PostgreSQL 16 tool: $tool" >&2; exit 1; }
+        done
+        expected_rust="$(sed -n 's/^channel = "\(.*\)"/\1/p' src/physical_ai/lance/rust-toolchain.toml)"
+        if [[ -z "$expected_rust" ]] || ! rustc --version | grep -q "rustc $expected_rust"; then
+          echo "setup-hyleon: expected rustc $expected_rust, got $(rustc --version)" >&2
+          exit 1
+        fi
+        if ! node --version | grep -Eq '^v24\.'; then
+          echo "setup-hyleon: expected Node 24, got $(node --version)" >&2
+          exit 1
+        fi
+        expected_duckdb="$(git ls-tree HEAD -- vendor/duckdb | awk '{print $3}')"
+        expected_vcpkg="$(git ls-tree HEAD -- vendor/vcpkg | awk '{print $3}')"
+        image_duckdb=""
+        image_vcpkg=""
+        if [[ -f /opt/vendor/revisions ]]; then
+          image_duckdb="$(sed -n 's/^duckdb=//p' /opt/vendor/revisions)"
+          image_vcpkg="$(sed -n 's/^vcpkg=//p' /opt/vendor/revisions)"
+        fi
+        use_image_vendor=0
+        if [[ ! -f vendor/duckdb/CMakeLists.txt || ! -f vendor/vcpkg/scripts/buildsystems/vcpkg.cmake ]] &&
+          [[ -f /opt/vendor/duckdb/CMakeLists.txt && -f /opt/vendor/vcpkg/scripts/buildsystems/vcpkg.cmake ]]; then
+          if [[ -z "$image_duckdb" && -z "$image_vcpkg" ]]; then
+            echo "setup-hyleon: /opt/vendor has no revision metadata; using the image vendor sources" >&2
+            use_image_vendor=1
+          elif [[ "$image_duckdb" == "$expected_duckdb" && "$image_vcpkg" == "$expected_vcpkg" ]]; then
+            use_image_vendor=1
+          else
+            echo "setup-hyleon: /opt/vendor revisions do not match the checkout; fetching submodules" >&2
+          fi
+        fi
+        if (( use_image_vendor )); then
+          rm -rf vendor/duckdb vendor/vcpkg
+          mkdir -p vendor/duckdb vendor/vcpkg
+          cp -a /opt/vendor/duckdb/. vendor/duckdb/
+          cp -a /opt/vendor/vcpkg/. vendor/vcpkg/
+          rm -f vendor/duckdb/.git
+        elif [[ ! -f vendor/duckdb/CMakeLists.txt || ! -f vendor/vcpkg/scripts/buildsystems/vcpkg.cmake ]]; then
+          git submodule update --init --recursive --depth 1
+        fi
+        test -f vendor/duckdb/CMakeLists.txt || { echo "setup-hyleon: vendor/duckdb is missing" >&2; exit 1; }
+        test -f vendor/vcpkg/scripts/buildsystems/vcpkg.cmake || { echo "setup-hyleon: vendor/vcpkg is missing" >&2; exit 1; }
+        if [[ ! -x vendor/vcpkg/vcpkg ]]; then
+          if [[ -x /opt/vendor/vcpkg/vcpkg ]]; then
+            cp /opt/vendor/vcpkg/vcpkg vendor/vcpkg/vcpkg
+          else
+            vendor/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          fi
+        fi
+        vendor_repo="$(pwd)/vendor/vcpkg"
+        if [[ "$(git -C vendor/vcpkg rev-parse --show-toplevel 2>/dev/null || true)" != "$vendor_repo" ]]; then
+          rm -rf vendor/vcpkg/.git
+          git -C vendor/vcpkg init -q
+          git -C vendor/vcpkg remote add origin https://github.com/microsoft/vcpkg.git
+          git -C vendor/vcpkg fetch -q --depth 1 --no-tags origin "$expected_vcpkg"
+          git -C vendor/vcpkg reset -q --mixed "$expected_vcpkg"
+        fi
+        baseline="$(sed -n 's/.*"builtin-baseline": "\([0-9a-f]*\)".*/\1/p' vcpkg.json | head -n 1)"
+        if [[ -n "$baseline" ]] && ! git -C vendor/vcpkg cat-file -e "$baseline^{commit}" 2>/dev/null; then
+          git -C vendor/vcpkg fetch -q --depth 1 --no-tags origin "$baseline"
+        fi
+        vendor/vcpkg/vcpkg version >/dev/null
+        if [[ -z "${GITHUB_BASE_SHA:-}" && "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+          base="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+          if [[ -n "$base" ]]; then
+            echo "GITHUB_BASE_SHA=$base" >> "$GITHUB_ENV"
+            export GITHUB_BASE_SHA="$base"
+          fi
+        fi
+        mkdir -p "${SCCACHE_DIR:-$HOME/.cache/sccache}" "${CARGO_HOME:-$HOME/.cargo}" "${VCPKG_DEFAULT_BINARY_CACHE:-$HOME/.cache/vcpkg/archives}" "${VCPKG_DOWNLOADS:-$HOME/.cache/vcpkg/downloads}" "${UV_CACHE_DIR:-$HOME/.cache/uv}" "${npm_config_cache:-$HOME/.npm}"
+        if [[ -n "${HYLEON_CARGO_MIRROR:-}" ]]; then
+          cargo_config="src/physical_ai/lance/.cargo/config.toml"
+          if [[ -f "$cargo_config" ]]; then
+            sed -i -E "s|^registry = .*|registry = \"${HYLEON_CARGO_MIRROR}\"|" "$cargo_config"
+          fi
+          echo "setup-hyleon: cargo mirror ${HYLEON_CARGO_MIRROR}" >&2
+        fi
+        export_mirror() {
+          local src="$1" dst="$2" fallback="${3:-}" value="${!1:-}"
+          if [[ -z "$value" ]]; then value="$fallback"; fi
+          if [[ -n "$value" && -n "${GITHUB_ENV:-}" ]]; then
+            printf '%s=%s\n' "$dst" "$value" >> "$GITHUB_ENV"
+          fi
+        }
+        export_mirror HYLEON_UV_INDEX_URL UV_INDEX_URL
+        export_mirror HYLEON_UV_DEFAULT_INDEX UV_DEFAULT_INDEX "${HYLEON_UV_INDEX_URL:-}"
+        export_mirror HYLEON_PIP_INDEX_URL PIP_INDEX_URL
+        export_mirror HYLEON_PIP_TRUSTED_HOST PIP_TRUSTED_HOST
+        echo "setup-hyleon: $(rustc --version), $(node --version), PostgreSQL $(postgres --version)"
+    - name: Restore TOS sccache
+      if: inputs.sccache == 'restore'
+      shell: bash
+      run: |
+        if [[ -z "${TOS_BUCKET:-}" ]]; then
+          echo "setup-hyleon: TOS sccache is not configured; compiling without remote sccache" >&2
+          exit 0
+        fi
+        scripts/sccache.sh restore

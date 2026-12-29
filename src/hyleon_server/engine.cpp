@@ -1,19 +1,29 @@
 #include "hyleon_server/engine.hpp"
 
 #include <algorithm>
-#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
+#include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 
+#include "hyleon_server/config.hpp"
+#include "hyleon_server/startup.hpp"
 #include "lance_cache_config.hpp"
+#include "lance_ffi.hpp"
+#include "metadata/metadata_store.hpp"
 #include "pgwire/bool_text.hpp"
 #include "pgwire/catalog_compat.hpp"
 #include "pgwire/catalog_display.hpp"
@@ -143,15 +153,16 @@ std::vector<std::string> BuildObjectStorageSetupSql(const ObjectStorageConfig& o
     options.emplace_back("endpoint", object_storage.endpoint_url);
   }
   options.emplace_back("virtual_hosted_style_request",
-                        object_storage.path_style_access ? "false" : "true");
+                       object_storage.path_style_access ? "false" : "true");
   if (object_storage.allow_http) {
     options.emplace_back("allow_http", "true");
   }
   if (options.size() == 1) {
     return {};
   }
-  std::string sql = "CREATE OR REPLACE SECRET hyleon_object_store "
-                    "(TYPE lance, PROVIDER config";
+  std::string sql =
+      "CREATE OR REPLACE SECRET hyleon_object_store "
+      "(TYPE lance, PROVIDER config";
   for (const auto& option : options) {
     sql += ", " + option.first + " " + duckdb::SQLString::ToString(option.second);
   }

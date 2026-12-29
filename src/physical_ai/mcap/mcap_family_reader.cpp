@@ -1,11 +1,11 @@
 #include "mcap_family_reader.hpp"
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "mcap_channel_plan.hpp"

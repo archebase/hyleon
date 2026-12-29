@@ -1,4 +1,5 @@
 #include "depth_image.hpp"
+#include <array>
 extern "C" {
 #include <libavcodec/codec.h>
 #include <libavcodec/codec_id.h>

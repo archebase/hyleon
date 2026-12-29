@@ -1,5 +1,6 @@
 #include "pgwire/session.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -24,12 +25,10 @@ namespace hyleon::pgwire {
 namespace {
 
 bool IsEmptyQuerySql(std::string_view sql) {
-  for (const unsigned char character : sql) {
-    if (character != ';' && !std::isspace(character)) {
-      return false;
-    }
-  }
-  return true;
+  return std::ranges::all_of(sql, [](char value) {
+    const auto character = static_cast<unsigned char>(value);
+    return character == ';' || std::isspace(character) != 0;
+  });
 }
 
 std::optional<std::string> CapacityError(size_t count, std::string_view objects, size_t limit) {
@@ -502,7 +501,8 @@ bool Session::DrainVariableRows(Portal& portal, int32_t max_rows, MessageSink& s
 }
 
 bool Session::RunPortal(Portal& portal, Statement& statement, int32_t max_rows, MessageSink& sink) {
-  hyleon::auth::TruncateStatementScope scope(*connection_.context, statement.truncate_statement);
+  hyleon::auth::TruncateStatementScope const scope(*connection_.context,
+                                                   statement.truncate_statement);
   const duckdb::StatementType statement_type = statement.handle->GetStatementType();
   if (!portal.started &&
       RefuseWriteInReadOnlyTransaction(statement_type, statement.writes, statement.sql, sink)) {

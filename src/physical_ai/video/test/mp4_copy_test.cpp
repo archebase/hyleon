@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <little_endian.hpp>
 #include <string>
 #include <string_view>
 #include <utility>

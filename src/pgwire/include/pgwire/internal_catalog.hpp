@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bit>
+#include <cstdint>
 #include <string>
 
 #include "duckdb/catalog/catalog.hpp"
@@ -16,7 +18,7 @@
 namespace hyleon::internal {
 
 inline std::string CatalogName(duckdb::DatabaseInstance& db) {
-  return "__hyleon_internal_" + std::to_string(reinterpret_cast<std::uintptr_t>(&db));
+  return "__hyleon_internal_" + std::to_string(std::bit_cast<std::uintptr_t>(&db));
 }
 
 inline duckdb::Catalog& HelperCatalog(duckdb::DatabaseInstance& db) {

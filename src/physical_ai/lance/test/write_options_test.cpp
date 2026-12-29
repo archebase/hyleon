@@ -2,9 +2,7 @@
 #include "physical_ai/explain/test/plan_assertions.hpp"
 #include "physical_ai/lance/test/lance_test_support.hpp"
 #include "physical_ai/test_support/plan_fixture.hpp"
-#include "test_support/test_helpers.hpp"
 
-#include <cstdint>
 #include <string>
 #include <string_view>
 

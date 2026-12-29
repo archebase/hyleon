@@ -346,7 +346,7 @@ TEST_CASE("a malformed SCRAM verifier is rejected", "[scram]") {
   CHECK_FALSE(ParseScramVerifier("SCRAM-SHA-256$4096:$Zm9v:Zm9v", verifier));
   CHECK_FALSE(ParseScramVerifier("SCRAM-SHA-256$4096:notbase64!$Zm9v:Zm9v", verifier));
   CHECK(ParseScramVerifier(valid, verifier));
-  std::string truncated(valid.substr(0, valid.size() - 4));
+  std::string const truncated(valid.substr(0, valid.size() - 4));
   CHECK_FALSE(ParseScramVerifier(truncated, verifier));
   CHECK_FALSE(VerifyScramPassword("not-a-verifier", "secret"));
 }

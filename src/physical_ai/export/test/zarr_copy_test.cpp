@@ -2,6 +2,7 @@
 
 #include <zstd.h>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <limits>

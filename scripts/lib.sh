@@ -206,7 +206,7 @@ server_create_catalog() {
     echo "server_create_catalog: psql is required to create catalog $name" >&2
     return 1
   fi
-  local dsn="host=$host port=$port user=hyleon dbname=memory connect_timeout=2"
+  local dsn="host=$host port=$port user=hyleon dbname=system connect_timeout=2"
   local statement="CREATE DATABASE IF NOT EXISTS $name LOCATION '$location' WITH (READ_ONLY = $read_only);"
   if [[ -n "$password" ]]; then
     PGPASSWORD="$password" "$psql_bin" "$dsn" -X -q -v ON_ERROR_STOP=1 -c "$statement"
@@ -218,11 +218,9 @@ server_create_catalog() {
 
 hyleon_ctest_label_unit="unit"
 hyleon_ctest_label_integration="integration"
-hyleon_ctest_label_plan="plan"
 hyleon_ctest_known_labels=(
   "$hyleon_ctest_label_unit"
   "$hyleon_ctest_label_integration"
-  "$hyleon_ctest_label_plan"
 )
 
 hyleon_ctest_require_known_label() {

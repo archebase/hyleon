@@ -253,7 +253,12 @@ def _normalize_backend(value, path):
         return None
     if not isinstance(value, str):
         raise ConfigurationError(f"{path}: metadata_store.type must be a string")
-    aliases = {"duckdb": "duckdb", "postgres": "postgres", "postgresql": "postgres", "pg": "postgres"}
+    aliases = {
+        "duckdb": "duckdb",
+        "postgres": "postgres",
+        "postgresql": "postgres",
+        "pg": "postgres",
+    }
     backend = aliases.get(value.lower())
     if backend is None:
         raise ConfigurationError(
@@ -298,7 +303,11 @@ def _resolve_metadata(metadata, path, metadata_backend, metadata_dsn, metadata_p
     backend = _normalize_backend(raw_backend, path)
     if backend is None:
         backend = "postgres" if dsn else "duckdb"
-    raw_path = metadata_path if metadata_path is not None else _string(metadata, "path", "metadata_store", path)
+    raw_path = (
+        metadata_path
+        if metadata_path is not None
+        else _string(metadata, "path", "metadata_store", path)
+    )
     if explicit_dsn and backend == "duckdb":
         if metadata_backend is not None:
             raise ConfigurationError(
@@ -417,7 +426,9 @@ def resolve_config(
         try:
             thread_count = int(threads)
         except (TypeError, ValueError) as error:
-            raise ConfigurationError(f"threads must be a positive integer, got {threads!r}") from error
+            raise ConfigurationError(
+                f"threads must be a positive integer, got {threads!r}"
+            ) from error
         if thread_count <= 0:
             raise ConfigurationError(f"threads must be a positive integer, got {threads!r}")
     else:
@@ -425,15 +436,15 @@ def resolve_config(
 
     limit = memory_limit or _string(engine, "memory_limit", "engine", path) or DEFAULT_MEMORY_LIMIT
     temporary = _expand(
-        temp_directory or _string(engine, "temp_directory", "engine", path) or DEFAULT_TEMP_DIRECTORY
+        temp_directory
+        or _string(engine, "temp_directory", "engine", path)
+        or DEFAULT_TEMP_DIRECTORY
     )
     merged_settings = dict(DEFAULT_SETTINGS)
     if settings:
         merged_settings.update(settings)
 
-    storage = _resolve_object_store(
-        _section(root, "object_store", path), path, object_store
-    )
+    storage = _resolve_object_store(_section(root, "object_store", path), path, object_store)
 
     return ConnectionConfig(
         config_path=path,

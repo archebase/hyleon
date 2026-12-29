@@ -54,7 +54,7 @@ inline void SkipSqlTrivia(std::string_view sql, size_t& index) {
     }
     if (index + 1 < sql.size() && sql[index] == '/' && sql[index + 1] == '*') {
       index += 2;
-      while (index + 1 < sql.size() && !(sql[index] == '*' && sql[index + 1] == '/')) {
+      while (index + 1 < sql.size() && (sql[index] != '*' || sql[index + 1] != '/')) {
         index++;
       }
       index = index + 1 < sql.size() ? index + 2 : sql.size();
@@ -83,7 +83,7 @@ inline std::string ReadSqlIdentifier(std::string_view sql, size_t& index) {
     }
   } else {
     while (index < sql.size()) {
-      const unsigned char character = static_cast<unsigned char>(sql[index]);
+      const auto character = static_cast<unsigned char>(sql[index]);
       if (std::isalnum(character) == 0 && character != '_') {
         break;
       }
@@ -206,6 +206,8 @@ public:
 
   TruncateStatementScope(const TruncateStatementScope&) = delete;
   TruncateStatementScope& operator=(const TruncateStatementScope&) = delete;
+  TruncateStatementScope(TruncateStatementScope&&) = delete;
+  TruncateStatementScope& operator=(TruncateStatementScope&&) = delete;
 
   ~TruncateStatementScope() {
     if (identity_ != nullptr) {

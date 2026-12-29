@@ -1,18 +1,24 @@
 #include "hyleon_server/pod_client.hpp"
 
 #include <curl/curl.h>
+#include <cstddef>
 
+#include <curl/easy.h>
 #include <cctype>
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "pgwire/base64.hpp"
 #include "pgwire/whitespace.hpp"
+#include "serverless_config.hpp"
+#include "worker_pod_template.hpp"
 
 namespace hyleon::coordinator {
 

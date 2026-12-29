@@ -125,8 +125,9 @@ struct ExtendedRunner {
 TEST_CASE("prepared statement visibility benchmark", "[session_prepared_visibility_bench]") {
   if (!hyleon::testing::TestConfigBool("prepared_statement_visibility_benchmark", "enabled")
            .value_or(false)) {
-    WARN("set prepared_statement_visibility_benchmark.enabled = true in test-config.toml to run "
-         "the prepared statement benchmark");
+    WARN(
+        "set prepared_statement_visibility_benchmark.enabled = true in test-config.toml to run "
+        "the prepared statement benchmark");
     return;
   }
   BenchFixture const fixture;

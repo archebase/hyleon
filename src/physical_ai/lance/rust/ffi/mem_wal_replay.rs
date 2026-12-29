@@ -89,6 +89,7 @@ fn read_snapshot_cache_get(key: &str, signature: &str) -> Option<MemWalReadSnaps
         cache.order.remove(index);
     }
     cache.order.push_back(key.to_string());
+    drop(cache);
     Some(state)
 }
 
@@ -104,6 +105,7 @@ fn read_snapshot_cache_peek_latest(
         cache.order.remove(index);
     }
     cache.order.push_back(key.to_string());
+    drop(cache);
     Some(result)
 }
 
@@ -185,15 +187,16 @@ impl MemWalReadSnapshot {
         pk_columns: Vec<String>,
         shard_filter: Option<&str>,
     ) -> LsmScanner {
-        let snapshots = match shard_filter {
-            Some(target) => self
-                .snapshots
-                .iter()
-                .filter(|snapshot| snapshot.shard_id.to_string() == target)
-                .cloned()
-                .collect(),
-            None => self.snapshots.clone(),
-        };
+        let snapshots: Vec<_> = shard_filter.map_or_else(
+            || self.snapshots.clone(),
+            |target| {
+                self.snapshots
+                    .iter()
+                    .filter(|snapshot| snapshot.shard_id.to_string() == target)
+                    .cloned()
+                    .collect()
+            },
+        );
         let mut scanner = LsmScanner::new(dataset, snapshots, pk_columns)
             .with_mem_wal_dir_id(&self.dir_id)
             .with_memtable_filter_indexes(true);
@@ -275,7 +278,7 @@ pub async fn load_state_with_visibility(
 }
 
 fn merged_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    intervals.sort();
+    intervals.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::new();
     for (start, end) in intervals {
         if end < start {
@@ -335,6 +338,7 @@ fn subtract_intervals(old: &[(u64, u64)], new: &[(u64, u64)]) -> (bool, Vec<(u64
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 async fn try_incremental_replay(
     details: &MemWalIndexDetails,
     visibility: &MemWalVisibility,
@@ -462,6 +466,7 @@ async fn try_incremental_replay(
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity)]
 pub async fn load_state_with_cache(
     dataset: &Dataset,
     details: &MemWalIndexDetails,
@@ -477,7 +482,7 @@ pub async fn load_state_with_cache(
         dataset.version().version,
         dir_id
     );
-    let visibility_signature = visibility.as_deref().map(|item| item.signature());
+    let visibility_signature = visibility.as_deref().map(MemWalVisibility::signature);
     if cache_enabled {
         if let Some(signature) = visibility_signature.as_deref() {
             if let Some(state) = read_snapshot_cache_get(&dataset_key, signature) {

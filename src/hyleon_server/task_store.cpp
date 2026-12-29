@@ -1,9 +1,16 @@
 #include "hyleon_server/task_store.hpp"
 
 #include <libpq-fe.h>
+#include <cstddef>
+#include <cstdint>
 
 #include <array>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace hyleon::coordinator {
 

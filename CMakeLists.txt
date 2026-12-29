@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.28)
 
+if(POLICY CMP0174)
+  cmake_policy(SET CMP0174 NEW)
+endif()
+
 project(hyleon-build LANGUAGES C CXX)
 
 set(HYLEON_CMAKE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cmake")

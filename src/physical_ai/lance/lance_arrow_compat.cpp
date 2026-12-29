@@ -12,7 +12,6 @@
 
 #include <cmath>
 #include <cstddef>
-#include <functional>
 #include <utility>
 
 #include <algorithm>

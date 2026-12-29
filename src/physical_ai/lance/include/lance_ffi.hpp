@@ -180,6 +180,7 @@ int32_t lance_dataset_mem_wal_status(void* dataset, char** out_json);
 int32_t lance_dataset_mem_wal_initialize(void* dataset, const char* options_json);
 int32_t lance_dataset_mem_wal_detach(void* dataset);
 int32_t lance_read_caches_invalidate(const char* path);
+int32_t lance_configure_caches(uint8_t writer_enabled, uint64_t writer_max_entries);
 void* lance_mem_wal_writer_open(void* dataset, const char* options_json);
 int32_t lance_mem_wal_writer_put(void* writer, ArrowArray* array);
 int32_t lance_mem_wal_writer_delete(void* writer, ArrowArray* keys);

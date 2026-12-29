@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 
+#include "pgwire/binary.hpp"
 #include "session_internal.hpp"
 
 #include "catch.hpp"

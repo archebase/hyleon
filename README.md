@@ -1,6 +1,6 @@
 # Hyleon
 
-[![CI](https://github.com/archebase/hyleon/actions/workflows/ci.yml/badge.svg)](https://github.com/archebase/hyleon/actions/workflows/ci.yml) [![License](docs/assets/badges/license.svg)](LICENSE) ![C++ standard](docs/assets/badges/cplusplus.svg) ![Rust toolchain](docs/assets/badges/rust.svg)
+[![PR checks](https://github.com/archebase/hyleon/actions/workflows/pr-check.yml/badge.svg)](https://github.com/archebase/hyleon/actions/workflows/pr-check.yml) [![License](docs/assets/badges/license.svg)](LICENSE) ![C++ standard](docs/assets/badges/cplusplus.svg) ![Rust toolchain](docs/assets/badges/rust.svg)
 
 Hyleon (/ˈhaɪ.li.ɒn/, pronounced HIGH-lee-on) is a serverless lakehouse for multimodal AI: one SQL
 system to store, query, and process video, images, sensor logs, embeddings, and relational data on
@@ -74,8 +74,7 @@ SELECT vehicle, speed FROM telemetry ORDER BY speed DESC;
   and Chinese.
 - [Python SDK](sdk/python/README.md) — installation and usage.
 - [Glossary](docs/GLOSSARY.md) — repository terminology.
-- [Quality rules](docs/quality-rules.md) and [CI principles](docs/ci.md) — verification gates and
-  pipeline policy.
+- [CI principles and pipeline constraints](docs/CI.md) — verification and pipeline policy.
 
 ## Contributing
 

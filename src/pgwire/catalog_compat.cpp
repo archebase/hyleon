@@ -1130,7 +1130,7 @@ duckdb::ScalarFunction RegclassScalarFunction() {
             }
           }
           constexpr std::string_view kPrefix = "pg_catalog.";
-          if (normalized.rfind(kPrefix, 0) == 0) {
+          if (normalized.starts_with(kPrefix)) {
             normalized.erase(0, kPrefix.size());
           }
           uint32_t oid = 0;
@@ -1157,39 +1157,38 @@ void AppendJsonString(std::string& out, std::string_view text) {
 }
 
 duckdb::ScalarFunction JsonBuildObjectScalarFunction() {
-  duckdb::vector<duckdb::LogicalType> arguments = {
+  duckdb::vector<duckdb::LogicalType> const arguments = {
       duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BOOLEAN, duckdb::LogicalType::VARCHAR,
       duckdb::LogicalType::BIGINT,  duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,
       duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,  duckdb::LogicalType::VARCHAR,
       duckdb::LogicalType::BIGINT,  duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,
       duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BOOLEAN};
-  return duckdb::ScalarFunction(
-      duckdb::Identifier("json_build_object"), arguments, duckdb::LogicalType::JSON(),
-      [](duckdb::DataChunk& args, duckdb::ExpressionState&, duckdb::Vector& result) {
-        for (duckdb::idx_t row = 0; row < args.size(); row++) {
-          std::string json = "{";
-          for (duckdb::idx_t pair = 0; pair < 7; pair++) {
-            if (pair > 0) {
-              json += ",";
+  return {duckdb::Identifier("json_build_object"), arguments, duckdb::LogicalType::JSON(),
+          [](duckdb::DataChunk& args, duckdb::ExpressionState&, duckdb::Vector& result) {
+            for (duckdb::idx_t row = 0; row < args.size(); row++) {
+              std::string json = "{";
+              for (duckdb::idx_t pair = 0; pair < 7; pair++) {
+                if (pair > 0) {
+                  json += ",";
+                }
+                const auto key = args.GetValue(2 * pair, row);
+                if (!key.IsNull()) {
+                  AppendJsonString(json, key.GetValue<std::string>());
+                }
+                json += ":";
+                const auto value = args.GetValue(2 * pair + 1, row);
+                if (value.IsNull()) {
+                  json += "null";
+                } else if (pair == 0 || pair == 6) {
+                  json += value.GetValue<bool>() ? "true" : "false";
+                } else {
+                  json += std::to_string(value.GetValue<int64_t>());
+                }
+              }
+              json += "}";
+              result.SetValue(row, duckdb::Value(json).DefaultCastAs(duckdb::LogicalType::JSON()));
             }
-            const auto key = args.GetValue(2 * pair, row);
-            if (!key.IsNull()) {
-              AppendJsonString(json, key.GetValue<std::string>());
-            }
-            json += ":";
-            const auto value = args.GetValue(2 * pair + 1, row);
-            if (value.IsNull()) {
-              json += "null";
-            } else if (pair == 0 || pair == 6) {
-              json += value.GetValue<bool>() ? "true" : "false";
-            } else {
-              json += std::to_string(value.GetValue<int64_t>());
-            }
-          }
-          json += "}";
-          result.SetValue(row, duckdb::Value(json).DefaultCastAs(duckdb::LogicalType::JSON()));
-        }
-      });
+          }};
 }
 
 bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_view user,

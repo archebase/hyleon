@@ -30,9 +30,8 @@ TEST_CASE("the dataset reader gets the endpoint with the bucket in it", "[object
            "http://lake-bucket.s3.example.com:9000/api"));
   REQUIRE((LanceEndpointWithBucket("s3.example.com", "lake-bucket") ==
            "https://lake-bucket.s3.example.com"));
-  REQUIRE(
-      (LanceEndpointWithBucket("https://lake-bucket.s3.example.com", "lake-bucket") ==
-       "https://lake-bucket.s3.example.com"));
+  REQUIRE((LanceEndpointWithBucket("https://lake-bucket.s3.example.com", "lake-bucket") ==
+           "https://lake-bucket.s3.example.com"));
   REQUIRE((LanceEndpointWithBucket("https://lake-bucket-2.example.com", "lake-bucket") ==
            "https://lake-bucket.lake-bucket-2.example.com"));
   REQUIRE((LanceEndpointWithBucket("https://example.com", "") == "https://example.com"));
@@ -41,11 +40,10 @@ TEST_CASE("the dataset reader gets the endpoint with the bucket in it", "[object
 
 TEST_CASE("the file system gets the endpoint with the bucket out of it",
           "[object_store_endpoint]") {
-  REQUIRE((LanceEndpointWithoutBucket("https://lake-bucket.s3.example.com",
-                                      "lake-bucket") == "https://s3.example.com"));
+  REQUIRE((LanceEndpointWithoutBucket("https://lake-bucket.s3.example.com", "lake-bucket") ==
+           "https://s3.example.com"));
   REQUIRE((LanceEndpointWithoutBucket("https://lake-bucket.s3.example.com:8443/api",
-                                      "lake-bucket") ==
-           "https://s3.example.com:8443/api"));
+                                      "lake-bucket") == "https://s3.example.com:8443/api"));
   REQUIRE((LanceEndpointWithoutBucket("https://s3.example.com", "lake-bucket") ==
            "https://s3.example.com"));
   REQUIRE((LanceEndpointWithoutBucket("lake-bucket.s3.example.com", "lake-bucket") ==
