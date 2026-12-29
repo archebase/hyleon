@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 
 import asyncpg
@@ -34,19 +35,13 @@ async def _expect_sqlstate(awaitable, sqlstate: str) -> None:
 
 
 async def _cleanup(connection: asyncpg.Connection, schema: str, roles: list[str]) -> None:
-    try:
+    with contextlib.suppress(asyncpg.PostgresError):
         await connection.execute(f'DROP TABLE IF EXISTS "{schema}"."events"')
-    except asyncpg.PostgresError:
-        pass
-    try:
+    with contextlib.suppress(asyncpg.PostgresError):
         await connection.execute(f'DROP SCHEMA IF EXISTS "{schema}"')
-    except asyncpg.PostgresError:
-        pass
     for role in roles:
-        try:
+        with contextlib.suppress(asyncpg.PostgresError):
             await connection.execute(f'DROP ROLE "{role}"')
-        except asyncpg.PostgresError:
-            pass
 
 
 async def test_prepared_statements_are_rechecked_after_revoke(
@@ -57,23 +52,15 @@ async def test_prepared_statements_are_rechecked_after_revoke(
     await connection.execute(f'CREATE SCHEMA "{schema}"')
     await connection.execute(f'CREATE TABLE "{schema}"."events" (id BIGINT)')
     await connection.execute(f'INSERT INTO "{schema}"."events" VALUES (1), (2)')
-    await connection.execute(f'CREATE ROLE "{role}" WITH LOGIN PASSWORD \'prepared-pw\'')
+    await connection.execute(f"CREATE ROLE \"{role}\" WITH LOGIN PASSWORD 'prepared-pw'")
     await connection.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"')
-    await connection.execute(
-        f'GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE "{schema}"."events" TO "{role}"'
-    )
+    await connection.execute(f'GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE "{schema}"."events" TO "{role}"')
     client = await _connect_role(role)
     try:
         select_statement = await client.prepare(f'SELECT count(*) FROM "{schema}"."events"')
-        insert_statement = await client.prepare(
-            f'INSERT INTO "{schema}"."events" VALUES ($1)'
-        )
-        update_statement = await client.prepare(
-            f'UPDATE "{schema}"."events" SET id = id WHERE id = $1'
-        )
-        delete_statement = await client.prepare(
-            f'DELETE FROM "{schema}"."events" WHERE id = $1'
-        )
+        insert_statement = await client.prepare(f'INSERT INTO "{schema}"."events" VALUES ($1)')
+        update_statement = await client.prepare(f'UPDATE "{schema}"."events" SET id = id WHERE id = $1')
+        delete_statement = await client.prepare(f'DELETE FROM "{schema}"."events" WHERE id = $1')
         truncate_statement = await client.prepare(f'TRUNCATE TABLE "{schema}"."events"')
         assert await select_statement.fetchval() == 2
         await connection.execute(f'REVOKE USAGE ON SCHEMA "{schema}" FROM "{role}"')
@@ -93,14 +80,12 @@ async def test_prepared_statements_are_rechecked_after_revoke(
         await _expect_sqlstate(delete_statement.fetch(2), "42501")
         await connection.execute(f'REVOKE TRUNCATE ON TABLE "{schema}"."events" FROM "{role}"')
         await _expect_sqlstate(truncate_statement.fetch(), "42501")
-        await connection.execute(
-            f'GRANT SELECT, INSERT, UPDATE ON TABLE "{schema}"."events" TO "{role}"'
-        )
+        await connection.execute(f'GRANT SELECT, INSERT, UPDATE ON TABLE "{schema}"."events" TO "{role}"')
         merge_statement = await client.prepare(
             f'MERGE INTO "{schema}"."events" USING (SELECT 1::BIGINT AS id) AS s '
             f'ON "{schema}"."events".id = s.id '
-            f'WHEN MATCHED THEN UPDATE SET id = s.id '
-            f'WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)'
+            f"WHEN MATCHED THEN UPDATE SET id = s.id "
+            f"WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)"
         )
         await connection.execute(f'REVOKE UPDATE ON TABLE "{schema}"."events" FROM "{role}"')
         await _expect_sqlstate(merge_statement.fetch(), "42501")
@@ -125,19 +110,13 @@ async def test_a_role_can_change_its_own_password(
     role = _name("driver_self_pw")
     old_password = "self-old-pw"
     new_password = "self-new-pw"
-    await scram_connection.execute(
-        f'CREATE ROLE "{role}" WITH LOGIN PASSWORD \'{old_password}\''
-    )
+    await scram_connection.execute(f"CREATE ROLE \"{role}\" WITH LOGIN PASSWORD '{old_password}'")
     try:
         client = await _connect_role(role, old_password, scram=True)
         try:
-            await client.execute(f'ALTER ROLE CURRENT_USER PASSWORD \'{new_password}\'')
-            await _expect_sqlstate(
-                client.execute(f'ALTER ROLE "{role}" NOLOGIN'), "42501"
-            )
-            await _expect_sqlstate(
-                client.execute(f'ALTER ROLE "{role}" SUPERUSER'), "42501"
-            )
+            await client.execute(f"ALTER ROLE CURRENT_USER PASSWORD '{new_password}'")
+            await _expect_sqlstate(client.execute(f'ALTER ROLE "{role}" NOLOGIN'), "42501")
+            await _expect_sqlstate(client.execute(f'ALTER ROLE "{role}" SUPERUSER'), "42501")
         finally:
             await client.close()
         with pytest.raises(asyncpg.InvalidPasswordError) as raised:
@@ -159,7 +138,7 @@ async def test_scram_role_login_and_revoke_role_membership(scram_connection: asy
     password = "scram-member-pw"
     await scram_connection.execute(f'CREATE SCHEMA "{schema}"')
     await scram_connection.execute(f'CREATE TABLE "{schema}"."events" (id BIGINT)')
-    await scram_connection.execute(f'CREATE ROLE "{member}" WITH LOGIN PASSWORD \'{password}\'')
+    await scram_connection.execute(f"CREATE ROLE \"{member}\" WITH LOGIN PASSWORD '{password}'")
     await scram_connection.execute(f'CREATE ROLE "{group}"')
     await scram_connection.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{group}"')
     await scram_connection.execute(f'GRANT SELECT ON TABLE "{schema}"."events" TO "{group}"')
@@ -168,9 +147,7 @@ async def test_scram_role_login_and_revoke_role_membership(scram_connection: asy
     try:
         assert await client.fetchval(f'SELECT count(*) FROM "{schema}"."events"') == 0
         await scram_connection.execute(f'REVOKE "{group}" FROM "{member}"')
-        await _expect_sqlstate(
-            client.fetchval(f'SELECT count(*) FROM "{schema}"."events"'), "42501"
-        )
+        await _expect_sqlstate(client.fetchval(f'SELECT count(*) FROM "{schema}"."events"'), "42501")
     finally:
         await client.close()
     await _cleanup(scram_connection, schema, [member, group])
