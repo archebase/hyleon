@@ -258,7 +258,7 @@ def connect(
     memory_limit=None,
     temp_directory=None,
     settings=None,
-    object_storage=None,
+    object_store=None,
     role=None,
     password=None,
     library_path=None,
@@ -277,7 +277,7 @@ def connect(
         memory_limit=memory_limit,
         temp_directory=temp_directory,
         settings=settings,
-        object_storage=object_storage,
+        object_store=object_store,
         role=role,
         password=password,
     )
@@ -328,11 +328,11 @@ def _setup_statements(config):
                 ", ".join(_quote_literal(extension) for extension in config.grammar_extensions)
             )
         )
-    statements.extend(_object_storage_secret_statements(config.object_storage))
+    statements.extend(_object_store_secret_statements(config.object_store))
     return statements
 
 
-def _object_storage_secret_statements(storage):
+def _object_store_secret_statements(storage):
     if not storage.configured():
         return []
     options = []
@@ -352,7 +352,7 @@ def _object_storage_secret_statements(storage):
     if storage.allow_http:
         options.append("allow_http 'true'")
     statements = [
-        "CREATE OR REPLACE SECRET hyleon_object_storage (TYPE lance, PROVIDER config, {})".format(
+        "CREATE OR REPLACE SECRET hyleon_object_store (TYPE lance, PROVIDER config, {})".format(
             ", ".join(options)
         )
     ]
@@ -372,7 +372,7 @@ def _object_storage_secret_statements(storage):
     if storage.allow_http:
         s3_options.append("USE_SSL false")
     statements.append(
-        "CREATE OR REPLACE SECRET hyleon_object_storage_s3 (TYPE s3, {})".format(
+        "CREATE OR REPLACE SECRET hyleon_object_store_s3 (TYPE s3, {})".format(
             ", ".join(s3_options)
         )
     )

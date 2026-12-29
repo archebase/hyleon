@@ -194,7 +194,7 @@ server_write_config() {
       chmod 600 "$password_file"
       printf 'bootstrap_password_file = "%s"\n' "$password_file"
     fi
-    printf '\n[metadata]\nbackend = "duckdb"\npath = "%s"\n' "$metadata_path"
+    printf '\n[metadata_store]\ntype = "duckdb"\npath = "%s"\n' "$metadata_path"
   } >"$target"
 }
 

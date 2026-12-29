@@ -86,13 +86,13 @@ struct ServerConfig {
 namespace config_key {
 inline constexpr std::string_view kServer = "server";
 inline constexpr std::string_view kAuth = "auth";
-inline constexpr std::string_view kMetadata = "metadata";
+inline constexpr std::string_view kMetadata = "metadata_store";
 inline constexpr std::string_view kSession = "session";
 inline constexpr std::string_view kEngine = "engine";
 inline constexpr std::string_view kTransaction = "transaction";
-inline constexpr std::string_view kCache = "cache";
+inline constexpr std::string_view kCache = "writer_cache";
 inline constexpr std::string_view kServerless = "serverless";
-inline constexpr std::string_view kObjectStorage = "object_storage";
+inline constexpr std::string_view kObjectStorage = "object_store";
 
 inline constexpr std::string_view kServerHost = "host";
 inline constexpr std::string_view kServerPort = "port";
@@ -103,10 +103,10 @@ inline constexpr std::string_view kServerConnectTimeoutMs = "connect_timeout_ms"
 inline constexpr std::string_view kServerIdleTimeoutMs = "idle_timeout_ms";
 inline constexpr std::string_view kServerWriteTimeoutMs = "write_timeout_ms";
 inline constexpr std::string_view kServerDefaultCatalog = "default_catalog";
-inline constexpr std::string_view kServerDefaultStorageLocation = "default_storage_location";
+inline constexpr std::string_view kServerDefaultStorageLocation = "default_catalog_location";
 constexpr std::array<std::string_view, 10> kServerKeys = {
     {kServerHost, kServerPort, kServerMaxConnections, kServerMaxMessageSize,
-     kServerShutdownTimeoutMs, kServerConnectTimeoutMs, kServerIdleTimeoutMs, kServerWriteTimeoutMs,
+     kServerConnectTimeoutMs, kServerIdleTimeoutMs, kServerWriteTimeoutMs, kServerShutdownTimeoutMs,
      kServerDefaultCatalog, kServerDefaultStorageLocation}};
 
 inline constexpr std::string_view kAuthMethod = "method";
@@ -115,18 +115,18 @@ inline constexpr std::string_view kBootstrapPasswordFile = "bootstrap_password_f
 inline constexpr std::string_view kAuthUser = "user";
 inline constexpr std::string_view kAuthPassword = "password";
 constexpr std::array<std::string_view, 5> kAuthKeys = {
-    {kAuthMethod, kBootstrapRole, kBootstrapPasswordFile, kAuthUser, kAuthPassword}};
+    {kAuthMethod, kAuthUser, kAuthPassword, kBootstrapRole, kBootstrapPasswordFile}};
 
 inline constexpr std::string_view kCatalog = "catalog";
 inline constexpr std::string_view kCatalogName = "name";
 inline constexpr std::string_view kCatalogLocation = "location";
-inline constexpr std::string_view kCatalogStorage = "storage";
-inline constexpr std::string_view kCatalogEndpoint = "endpoint";
+inline constexpr std::string_view kCatalogStorage = "type";
+inline constexpr std::string_view kCatalogEndpoint = "endpoint_url";
 inline constexpr std::string_view kCatalogOwnership = "ownership";
 constexpr std::array<std::string_view, 5> kCatalogKeys = {
-    {kCatalogName, kCatalogLocation, kCatalogStorage, kCatalogOwnership, kCatalogEndpoint}};
+    {kCatalogName, kCatalogLocation, kCatalogStorage, kCatalogEndpoint, kCatalogOwnership}};
 
-inline constexpr std::string_view kMetadataBackend = "backend";
+inline constexpr std::string_view kMetadataBackend = "type";
 inline constexpr std::string_view kMetadataPath = "path";
 inline constexpr std::string_view kMetadataDsn = "dsn";
 inline constexpr std::string_view kMetadataPoolSize = "pool_size";
@@ -139,8 +139,8 @@ constexpr std::array<std::string_view, 2> kSessionKeys = {
     {kSessionServerVersion, kSessionTimezone}};
 
 constexpr std::array<std::string_view, 10> kSections = {
-    {kServer, kAuth, kMetadata, kCatalog, kSession, kEngine, kTransaction, kCache, kServerless,
-     kObjectStorage}};
+    {kServer, kAuth, kMetadata, kObjectStorage, kCatalog, kEngine, kSession, kTransaction, kCache,
+     kServerless}};
 
 inline constexpr std::string_view kObjectStorageEndpointUrl = "endpoint_url";
 inline constexpr std::string_view kObjectStorageRegion = "region";
@@ -183,12 +183,12 @@ inline constexpr std::string_view kWorkerIdleTimeoutMs = "idle_timeout_ms";
 constexpr std::array<std::string_view, 4> kWorkerKeys = {
     {kWorkerPodName, kWorkerBatchSize, kWorkerTaskTimeoutMs, kWorkerIdleTimeoutMs}};
 
-inline constexpr std::string_view kCacheWriterCacheEnabled = "writer_cache_enabled";
-inline constexpr std::string_view kCacheWriterCacheMaxEntries = "writer_cache_max_entries";
+inline constexpr std::string_view kCacheWriterCacheEnabled = "enabled";
+inline constexpr std::string_view kCacheWriterCacheMaxEntries = "max_entries";
 constexpr std::array<std::string_view, 2> kCacheKeys = {
     {kCacheWriterCacheEnabled, kCacheWriterCacheMaxEntries}};
 
-inline constexpr std::string_view kTransactionTimeoutSeconds = "transaction_timeout_seconds";
+inline constexpr std::string_view kTransactionTimeoutSeconds = "timeout_seconds";
 inline constexpr std::string_view kTransactionSnapshotRetentionSeconds =
     "snapshot_retention_seconds";
 inline constexpr std::string_view kTransactionGcTaskClaimSeconds = "gc_task_claim_seconds";
@@ -210,7 +210,7 @@ inline constexpr std::string_view kEngineSecretDirectory = "secret_directory";
 constexpr std::array<std::string_view, 11> kEngineKeys = {
     {kEngineMemoryLimit, kEngineThreads, kEngineAsyncThreads, kEngineTempDirectory,
      kEngineMaxTempDirectorySize, kEngineMaxStreamingBufferSize, kEngineDynamicLibraryPath,
-     kEngineRequireLibrarySignature, kEngineAiSecret, kEngineAiModel, kEngineSecretDirectory}};
+     kEngineRequireLibrarySignature, kEngineSecretDirectory, kEngineAiModel, kEngineAiSecret}};
 }
 
 namespace config_value {

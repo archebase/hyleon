@@ -460,7 +460,7 @@ run_server_cli() {
   report "--print-config succeeds" "$(expect_failure "$last_status")"
   report "--print-config renders the server table" "$(printed '[server]')"
   report "--print-config renders the effective configuration" "$(printed "default_catalog = 'hyleon'")"
-  report "--print-config renders the metadata backend" "$(printed "backend = 'duckdb'")"
+  report "--print-config renders the metadata backend" "$(printed "type = 'duckdb'")"
 
   server_write_config "$work/environment.toml" "$work/environment-metadata.duckdb"
   mkdir -p "$work/ignored"

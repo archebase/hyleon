@@ -78,8 +78,8 @@ thread.
 ## Default configuration
 
 `hyleon-python` reads the same Hyleon TOML configuration schema as `hyleon-server`, covering
-both data planes: `[metadata]` for the metadata store (DuckDB or PostgreSQL) and
-`[object_storage]` for the object store (AWS S3, Volcengine TOS, or another S3-compatible
+both data planes: `[metadata_store]` for the metadata store (DuckDB or PostgreSQL) and
+`[object_store]` for the object store (AWS S3, Volcengine TOS, or another S3-compatible
 service). Configuration comes from an explicit `config_path=...`, otherwise `./hyleon.toml`,
 otherwise the packaged `hyleon.toml`; explicit `connect()` arguments override file values.
 The package defaults are an offline local setup with no network access:
@@ -92,15 +92,15 @@ The package defaults are an offline local setup with no network access:
 | memory_limit | 8GB |
 | temp_directory | ~/.cache/hyleon/tmp |
 | grammar_extensions | ["physical_ai"] |
-| object_storage | empty until `[object_storage]` is configured |
+| object_store | empty until `[object_store]` is configured |
 
 Only one process can open a local metadata file at a time.
 
 ## Connecting to the PostgreSQL metadata backend
 
 ```toml
-[metadata]
-backend = "postgres"
+[metadata_store]
+type = "postgres"
 dsn = "postgresql://hyleon@db.example.invalid:5432/hyleon"
 
 [[catalog]]
@@ -129,17 +129,17 @@ Explicit connection overrides:
         threads=8,
         memory_limit="16GB",
         catalogs=[{"name": "analytics"}],
-        object_storage={"region": "us-east-1", "endpoint_url": "https://s3.example.com"},
+        object_store={"region": "us-east-1", "endpoint_url": "https://s3.example.com"},
     )
 
 ## Object storage credentials
 
 Object store connection settings live in the same Hyleon configuration file under
-`[object_storage]`, using standard S3/AWS setting names. The SDK passes them to the engine as a
+`[object_store]`, using standard S3/AWS setting names. The SDK passes them to the engine as a
 Lance secret instead of writing process environment variables.
 
 ```toml
-[object_storage]
+[object_store]
 endpoint_url = "https://tos-s3-cn-beijing.volces.com"
 region = "cn-beijing"
 access_key_id = "..."
@@ -159,7 +159,7 @@ configuration file readable only by its owner; never commit credentials.
 
 | Exception | Meaning and next step |
 | --- | --- |
-| ConfigurationError | The configuration or DSN is incomplete; use `connect()` locally or set `metadata.dsn` |
+| ConfigurationError | The configuration or DSN is incomplete; use `connect()` locally or set `metadata_store.dsn` |
 | NativeLibraryError | The native library cannot be found or loaded; pass `library_path=` or check `hyleon/lib/` in the wheel |
 | CatalogException | The table or catalog does not exist; inspect attached objects through `information_schema.tables` first |
 | PermissionException | A write was attempted on a read-only catalog; connect to a writable catalog for writes |

@@ -148,8 +148,8 @@ def write_config(workdir: Path) -> Path:
         "\n[auth]\n"
         'method = "trust"\n'
         'bootstrap_role = "hyleon"\n'
-        "\n[metadata]\n"
-        'backend = "duckdb"\n'
+        "\n[metadata_store]\n"
+        'type = "duckdb"\n'
         f'path = "{workdir / "metadata.duckdb"}"\n'
         "\n[engine]\n"
         f'temp_directory = "{workdir / "tmp"}"\n'

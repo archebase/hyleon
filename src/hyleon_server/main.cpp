@@ -124,7 +124,7 @@ int RunWorker(hyleon::ServerConfig& config) {
     return 2;
   }
   if (config.metadata.backend != hyleon::metadata::MetadataBackend::Postgres) {
-    hyleon::pgwire::LogServerDiagnostic("worker role requires [metadata] backend = \"postgres\"");
+    hyleon::pgwire::LogServerDiagnostic("worker role requires [metadata_store] type = \"postgres\"");
     return 2;
   }
   hyleon::pgwire::LogServerDiagnostic("serverless execution is not implemented yet");

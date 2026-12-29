@@ -160,13 +160,13 @@ std::vector<std::string> BuildObjectStorageSetupSql(const ObjectStorageConfig& o
   if (options.size() == 1) {
     return {};
   }
-  std::string sql = "CREATE OR REPLACE SECRET hyleon_object_storage "
+  std::string sql = "CREATE OR REPLACE SECRET hyleon_object_store "
                     "(TYPE lance, PROVIDER config";
   for (const auto& option : options) {
     sql += ", " + option.first + " " + duckdb::SQLString::ToString(option.second);
   }
   sql += ")";
-  std::string s3_sql = "CREATE OR REPLACE SECRET hyleon_object_storage_s3 (TYPE s3";
+  std::string s3_sql = "CREATE OR REPLACE SECRET hyleon_object_store_s3 (TYPE s3";
   if (!object_storage.access_key_id.empty()) {
     s3_sql += ", KEY_ID " + duckdb::SQLString::ToString(object_storage.access_key_id);
   }

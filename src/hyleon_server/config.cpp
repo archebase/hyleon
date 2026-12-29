@@ -691,14 +691,14 @@ toml::table RenderDocument(const ServerConfig& config) {
                    static_cast<int64_t>(config.wire.max_connections)},
                   {std::string(config_key::kServerMaxMessageSize),
                    static_cast<int64_t>(config.wire.max_message_size)},
-                  {std::string(config_key::kServerShutdownTimeoutMs),
-                   static_cast<int64_t>(config.wire.shutdown_timeout_ms)},
                   {std::string(config_key::kServerConnectTimeoutMs),
                    static_cast<int64_t>(config.wire.connect_timeout_ms)},
                   {std::string(config_key::kServerIdleTimeoutMs),
                    static_cast<int64_t>(config.wire.idle_timeout_ms)},
                   {std::string(config_key::kServerWriteTimeoutMs),
                    static_cast<int64_t>(config.wire.write_timeout_ms)},
+                  {std::string(config_key::kServerShutdownTimeoutMs),
+                   static_cast<int64_t>(config.wire.shutdown_timeout_ms)},
                   {std::string(config_key::kServerDefaultCatalog), config.default_catalog},
                   {std::string(config_key::kServerDefaultStorageLocation),
                    config.default_storage_location}});
@@ -717,42 +717,6 @@ toml::table RenderDocument(const ServerConfig& config) {
                    config.metadata.dsn.empty() ? std::string() : std::string("***")},
                   {std::string(config_key::kMetadataPoolSize), config.metadata.pool_size}});
   document.insert_or_assign(
-      std::string(config_key::kSession),
-      toml::table{{std::string(config_key::kSessionServerVersion), config.wire.server_version},
-                  {std::string(config_key::kSessionTimezone), config.wire.timezone}});
-  document.insert_or_assign(
-      std::string(config_key::kEngine),
-      toml::table{
-          {std::string(config_key::kEngineMemoryLimit), config.engine.memory_limit},
-          {std::string(config_key::kEngineThreads), config.engine.threads},
-          {std::string(config_key::kEngineAsyncThreads), config.engine.async_threads},
-          {std::string(config_key::kEngineTempDirectory), config.engine.temp_directory},
-          {std::string(config_key::kEngineMaxTempDirectorySize),
-           config.engine.max_temp_directory_size},
-          {std::string(config_key::kEngineMaxStreamingBufferSize),
-           config.engine.max_streaming_buffer_size},
-          {std::string(config_key::kEngineDynamicLibraryPath), config.engine.dynamic_library_path},
-          {std::string(config_key::kEngineRequireLibrarySignature),
-           config.engine.require_library_signature},
-          {std::string(config_key::kEngineAiSecret), config.engine.ai_secret},
-          {std::string(config_key::kEngineAiModel), config.engine.ai_model},
-          {std::string(config_key::kEngineSecretDirectory), config.engine.secret_directory}});
-  document.insert_or_assign(
-      std::string(config_key::kTransaction),
-      toml::table{{std::string(config_key::kTransactionTimeoutSeconds),
-                   config.transaction.transaction_timeout_seconds},
-                  {std::string(config_key::kTransactionSnapshotRetentionSeconds),
-                   config.transaction.snapshot_retention_seconds},
-                  {std::string(config_key::kTransactionGcTaskClaimSeconds),
-                   config.transaction.gc_task_claim_seconds}});
-  document.insert_or_assign(
-      std::string(config_key::kCache),
-      toml::table{{
-          {std::string(config_key::kCacheWriterCacheEnabled), config.cache.writer_cache_enabled},
-          {std::string(config_key::kCacheWriterCacheMaxEntries),
-           config.cache.writer_cache_max_entries},
-      }});
-  document.insert_or_assign(
       std::string(config_key::kObjectStorage),
       toml::table{
           {std::string(config_key::kObjectStorageEndpointUrl),
@@ -768,6 +732,52 @@ toml::table RenderDocument(const ServerConfig& config) {
            config.object_storage.path_style_access},
           {std::string(config_key::kObjectStorageAllowHttp),
            config.object_storage.allow_http}});
+  toml::array catalogs;
+  for (const auto& catalog : config.catalogs) {
+    catalogs.push_back(toml::table{
+        {std::string(config_key::kCatalogName), catalog.name},
+        {std::string(config_key::kCatalogLocation), catalog.location},
+        {std::string(config_key::kCatalogStorage), hyleon::metadata::NameOf(catalog.storage)},
+        {std::string(config_key::kCatalogEndpoint), catalog.endpoint},
+        {std::string(config_key::kCatalogOwnership), hyleon::metadata::NameOf(catalog.ownership)}});
+  }
+  document.insert_or_assign(std::string(config_key::kCatalog), std::move(catalogs));
+  document.insert_or_assign(
+      std::string(config_key::kEngine),
+      toml::table{
+          {std::string(config_key::kEngineMemoryLimit), config.engine.memory_limit},
+          {std::string(config_key::kEngineThreads), config.engine.threads},
+          {std::string(config_key::kEngineAsyncThreads), config.engine.async_threads},
+          {std::string(config_key::kEngineTempDirectory), config.engine.temp_directory},
+          {std::string(config_key::kEngineMaxTempDirectorySize),
+           config.engine.max_temp_directory_size},
+          {std::string(config_key::kEngineMaxStreamingBufferSize),
+           config.engine.max_streaming_buffer_size},
+          {std::string(config_key::kEngineDynamicLibraryPath), config.engine.dynamic_library_path},
+          {std::string(config_key::kEngineRequireLibrarySignature),
+           config.engine.require_library_signature},
+          {std::string(config_key::kEngineSecretDirectory), config.engine.secret_directory},
+          {std::string(config_key::kEngineAiModel), config.engine.ai_model},
+          {std::string(config_key::kEngineAiSecret), config.engine.ai_secret}});
+  document.insert_or_assign(
+      std::string(config_key::kSession),
+      toml::table{{std::string(config_key::kSessionServerVersion), config.wire.server_version},
+                  {std::string(config_key::kSessionTimezone), config.wire.timezone}});
+  document.insert_or_assign(
+      std::string(config_key::kTransaction),
+      toml::table{{std::string(config_key::kTransactionTimeoutSeconds),
+                   config.transaction.transaction_timeout_seconds},
+                  {std::string(config_key::kTransactionSnapshotRetentionSeconds),
+                   config.transaction.snapshot_retention_seconds},
+                  {std::string(config_key::kTransactionGcTaskClaimSeconds),
+                   config.transaction.gc_task_claim_seconds}});
+  document.insert_or_assign(
+      std::string(config_key::kCache),
+      toml::table{{
+          {std::string(config_key::kCacheWriterCacheEnabled), config.cache.writer_cache_enabled},
+          {std::string(config_key::kCacheWriterCacheMaxEntries),
+           config.cache.writer_cache_max_entries},
+      }});
   document.insert_or_assign(
       std::string(config_key::kServerless),
       toml::table{
@@ -799,16 +809,6 @@ toml::table RenderDocument(const ServerConfig& config) {
                {std::string(config_key::kWorkerIdleTimeoutMs),
                 config.serverless.worker.idle_timeout_ms}}},
       });
-  toml::array catalogs;
-  for (const auto& catalog : config.catalogs) {
-    catalogs.push_back(toml::table{
-        {std::string(config_key::kCatalogName), catalog.name},
-        {std::string(config_key::kCatalogLocation), catalog.location},
-        {std::string(config_key::kCatalogStorage), hyleon::metadata::NameOf(catalog.storage)},
-        {std::string(config_key::kCatalogOwnership), hyleon::metadata::NameOf(catalog.ownership)},
-        {std::string(config_key::kCatalogEndpoint), catalog.endpoint}});
-  }
-  document.insert_or_assign(std::string(config_key::kCatalog), std::move(catalogs));
   return document;
 }
 
@@ -832,12 +832,12 @@ ServerConfig LoadConfigFile(const std::string& path) {
   ReadServer(root, config, path);
   ReadAuth(root, config, path);
   ReadMetadata(root, config, path);
+  ReadObjectStorage(root, config, path);
   ReadCatalogs(root, config, path);
+  ReadEngine(root, config, path);
   ReadSession(root, config, path);
   ReadTransaction(root, config, path);
-  ReadEngine(root, config, path);
   ReadCache(root, config, path);
-  ReadObjectStorage(root, config, path);
   ReadServerless(root, config, path);
   config.serverless.worker.metadata_dsn = config.metadata.dsn;
   Validate(config, path);

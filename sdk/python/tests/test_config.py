@@ -1,15 +1,15 @@
 """Hyleon TOML configuration loading, overrides and object storage secrets."""
 
 import pytest
-from hyleon._config import ObjectStorageSettings, resolve_config
-from hyleon._connection import _object_storage_secret_statements, _setup_statements
+from hyleon._config import ObjectStoreSettings, resolve_config
+from hyleon._connection import _object_store_secret_statements, _setup_statements
 from hyleon._errors import ConfigurationError
 
 DSN = "postgresql://metadata@example.invalid:5432/metadata"
 ENDPOINT = "https://s3.example.com"
 CONFIG_TOML = """
-[metadata]
-backend = "postgres"
+[metadata_store]
+type = "postgres"
 dsn = "postgresql://metadata@example.invalid:5432/metadata"
 
 [auth]
@@ -21,7 +21,7 @@ threads = "4"
 memory_limit = "2GB"
 temp_directory = "/tmp/hyleon-test-tmp"
 
-[object_storage]
+[object_store]
 endpoint_url = "https://s3.example.com"
 region = "us-east-1"
 access_key_id = "AK"
@@ -54,7 +54,7 @@ def test_default_config_comes_from_packaged_hyleon_toml():
     assert config.temp_directory.endswith("hyleon/tmp")
     assert config.grammar_extensions == ("physical_ai",)
     assert config.settings.get("allow_community_extensions") is False
-    assert config.object_storage == ObjectStorageSettings()
+    assert config.object_store == ObjectStoreSettings()
 
 
 def test_hyleon_config_file_supplies_both_data_planes(config_path):
@@ -70,16 +70,16 @@ def test_hyleon_config_file_supplies_both_data_planes(config_path):
     assert [catalog.name for catalog in config.catalogs] == ["analytics"]
     assert config.catalogs[0].location is None
     assert config.catalogs[0].read_only is True
-    assert config.object_storage.endpoint_url == ENDPOINT
-    assert config.object_storage.region == "us-east-1"
-    assert config.object_storage.access_key_id == "AK"
-    assert config.object_storage.secret_access_key == "SK"
-    assert config.object_storage.path_style_access is True
+    assert config.object_store.endpoint_url == ENDPOINT
+    assert config.object_store.region == "us-east-1"
+    assert config.object_store.access_key_id == "AK"
+    assert config.object_store.secret_access_key == "SK"
+    assert config.object_store.path_style_access is True
 
 
 def test_config_prefers_cwd_hyleon_toml(tmp_path, monkeypatch):
     (tmp_path / "hyleon.toml").write_text(
-        "[metadata]\nbackend = \"duckdb\"\npath = \"/tmp/cwd.duckdb\"\n",
+        "[metadata_store]\ntype = \"duckdb\"\npath = \"/tmp/cwd.duckdb\"\n",
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
@@ -99,7 +99,7 @@ def test_unknown_section_and_key_are_rejected(tmp_path, config_path):
     with pytest.raises(ConfigurationError, match="unknown section"):
         resolve_config(str(bad_section))
     bad_key = tmp_path / "bad-key.toml"
-    bad_key.write_text("[metadata]\negg = 1\n", encoding="utf-8")
+    bad_key.write_text("[metadata_store]\negg = 1\n", encoding="utf-8")
     with pytest.raises(ConfigurationError, match="unknown key"):
         resolve_config(str(bad_key))
 
@@ -112,7 +112,7 @@ def test_explicit_arguments_override_config_file(tmp_path, config_path):
         catalogs=[],
         threads=3,
         memory_limit="2GB",
-        object_storage={"region": "eu-west-1"},
+        object_store={"region": "eu-west-1"},
         role="cli_role",
         password="cli_password",
     )
@@ -122,8 +122,8 @@ def test_explicit_arguments_override_config_file(tmp_path, config_path):
     assert config.catalogs == ()
     assert config.threads == 3
     assert config.memory_limit == "2GB"
-    assert config.object_storage.region == "eu-west-1"
-    assert config.object_storage.endpoint_url == ENDPOINT
+    assert config.object_store.region == "eu-west-1"
+    assert config.object_store.endpoint_url == ENDPOINT
     assert config.role == "cli_role"
     assert config.password == "cli_password"
 
@@ -140,9 +140,9 @@ def test_unquoted_threads_are_rejected(tmp_path):
         resolve_config(str(path))
 
 
-def test_unknown_object_storage_option_is_rejected():
-    with pytest.raises(ConfigurationError, match="unknown object_storage option"):
-        resolve_config(object_storage={"bucket": "x"})
+def test_unknown_object_store_option_is_rejected():
+    with pytest.raises(ConfigurationError, match="unknown object_store option"):
+        resolve_config(object_store={"bucket": "x"})
 
 
 def test_config_repr_redacts_dsn_password_and_credentials(config_path):
@@ -198,9 +198,9 @@ def test_dsn_with_an_explicit_duckdb_backend_is_rejected():
         resolve_config(metadata_backend="duckdb", metadata_dsn=DSN)
 
 
-def test_object_storage_secret_statement_uses_standard_options():
-    statements = _object_storage_secret_statements(
-        ObjectStorageSettings(
+def test_object_store_secret_statement_uses_standard_options():
+    statements = _object_store_secret_statements(
+        ObjectStoreSettings(
             endpoint_url=ENDPOINT,
             region="us-east-1",
             access_key_id="AK",
@@ -221,7 +221,7 @@ def test_object_storage_secret_statement_uses_standard_options():
     assert "URL_STYLE 'path'" in s3_statement
 
 
-def test_setup_statements_include_object_storage_secret(config_path):
+def test_setup_statements_include_object_store_secret(config_path):
     config = resolve_config(config_path)
     statements = _setup_statements(config)
-    assert any("CREATE OR REPLACE SECRET hyleon_object_storage" in item for item in statements)
+    assert any("CREATE OR REPLACE SECRET hyleon_object_store" in item for item in statements)

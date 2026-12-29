@@ -182,7 +182,7 @@ Key points:
 All three formats use the engine FileSystem; writing to S3 is configured the same way as writing
 parquet to S3 with DuckDB:
 
-- Configure the `[object_storage]` section of the Hyleon configuration file (`endpoint_url`,
+- Configure the `[object_store]` section of the Hyleon configuration file (`endpoint_url`,
   `region`, `access_key_id`, `secret_access_key`, `path_style_access`, `allow_http`); the server and
   Python SDK register the S3 secret from that section and disable DuckDB's environment-variable S3
   discovery. `CREATE SECRET (TYPE s3, ...)` also works.

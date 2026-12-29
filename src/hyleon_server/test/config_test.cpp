@@ -179,7 +179,7 @@ void RequireRefusals(const std::vector<RefusalCase>& cases) {
 }
 
 std::string ScratchMetadata(std::string_view name) {
-  return "[metadata]\npath = \"" + (ScratchDirectory() / name).string() + "\"\n";
+  return "[metadata_store]\npath = \"" + (ScratchDirectory() / name).string() + "\"\n";
 }
 
 std::vector<RefusalCase> EngineRefusalCases(const std::string& metadata, const std::string& spill,
@@ -214,11 +214,11 @@ std::vector<RefusalCase> ServerRefusalCases(const std::string& metadata) {
       {"[auth]\nmethod = \"password\"\n", {"auth.method", "scram-sha-256"}},
       {metadata + "[server]\nhost = \"0.0.0.0\"\n[auth]\nmethod = \"trust\"\n",
        {"trust", "loopback"}},
-      {"[metadata]\nbackend = \"postgres\"\n", {"dsn"}},
-      {"[metadata]\nbackend = \"sqlite\"\n", {"sqlite"}},
-      {"[metadata]\nbackend = \"duckdb\"\n", {"metadata.path", "absolute"}},
-      {"[metadata]\npath = \"hyleon_metadata.duckdb\"\n", {"absolute"}},
-      {"[metadata]\npath = \"state/metadata.duckdb\"\n", {"absolute"}},
+      {"[metadata_store]\ntype = \"postgres\"\n", {"dsn"}},
+      {"[metadata_store]\ntype = \"sqlite\"\n", {"sqlite"}},
+      {"[metadata_store]\ntype = \"duckdb\"\n", {"metadata_store.path", "absolute"}},
+      {"[metadata_store]\npath = \"hyleon_metadata.duckdb\"\n", {"absolute"}},
+      {"[metadata_store]\npath = \"state/metadata.duckdb\"\n", {"absolute"}},
       {metadata + "[server]\nport = 70000\n", {"65535"}},
       {"[server]\nport = 70000\n", {"65535"}},
       {"[server]\nmax_connections = 0\n", {"positive"}},
@@ -230,8 +230,8 @@ std::vector<RefusalCase> ServerRefusalCases(const std::string& metadata) {
       {"[[catalog]]\nname = \"lake\"\n", {"location"}},
       {"[[catalog]]\nlocation = \"/srv/lake\"\n", {"name"}},
       {"[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\npaths = \"x\"\n", {"paths"}},
-      {"[[catalog]]\nname = \"lake\"\nlocation = \"ns\"\nstorage = \"remote\"\n", {"endpoint"}},
-      {"[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\nendpoint = \"https://ns\"\n",
+      {"[[catalog]]\nname = \"lake\"\nlocation = \"ns\"\ntype = \"remote\"\n", {"endpoint"}},
+      {"[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\nendpoint_url = \"https://ns\"\n",
        {"remote"}},
       {"[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\nownership = \"read-write\"\n",
        {"managed"}},
@@ -249,7 +249,7 @@ std::vector<RefusalCase> ServerRefusalCases(const std::string& metadata) {
 
 TEST_CASE("the defaults of an empty file", "[server_config]") {
   const auto state = ScratchDirectory() / "state";
-  const std::string text = "[metadata]\npath = \"" + (state / "metadata.duckdb").string() + "\"\n";
+  const std::string text = "[metadata_store]\npath = \"" + (state / "metadata.duckdb").string() + "\"\n";
   const hyleon::ServerConfig config = hyleon::LoadConfigFile(Write("defaults.toml", text));
 
   RequireDefaultWire(config);
@@ -264,18 +264,18 @@ TEST_CASE("every key a deployment can set", "[server_config]") {
       "[server]\nhost = \"0.0.0.0\"\nport = 6543\nmax_connections = 7\n"
       "shutdown_timeout_ms = 700\n"
       "default_catalog = \"lake\"\n"
-      "default_storage_location = \"/srv/storage\"\n"
+      "default_catalog_location = \"/srv/storage\"\n"
       "[auth]\nmethod = \"scram-sha-256\"\nbootstrap_role = \"reader\"\n"
       "bootstrap_password_file = \"/srv/hyleon-password\"\n"
       "user = \"oldreader\"\npassword = \"oldsecret\"\n"
-      "[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\npool_size = 12\n"
+      "[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\npool_size = 12\n"
       "[session]\nserver_version = \"15.3\"\ntimezone = \"Asia/Shanghai\"\n"
       "[engine]\nmemory_limit = \"2GB\"\nthreads = \"4\"\nasync_threads = \"2\"\n"
       "temp_directory = \"" +
       temp_directory +
       "\"\nmax_temp_directory_size = \"1GB\"\n"
       "max_streaming_buffer_size = \"4MB\"\n"
-      "[transaction]\ntransaction_timeout_seconds = 120\n"
+      "[transaction]\ntimeout_seconds = 120\n"
       "snapshot_retention_seconds = 3600\n"
       "gc_task_claim_seconds = 45\n"
       "[serverless]\nenabled = true\n"
@@ -310,8 +310,8 @@ TEST_CASE("every key a deployment can set", "[server_config]") {
 
 TEST_CASE("every object storage key a deployment can set", "[server_config]") {
   const std::string text =
-      "[metadata]\npath = \"" + (ScratchDirectory() / "object-storage.duckdb").string() +
-      "\"\n[object_storage]\nendpoint_url = \"https://tos-s3.example.invalid\"\n"
+      "[metadata_store]\npath = \"" + (ScratchDirectory() / "object-storage.duckdb").string() +
+      "\"\n[object_store]\nendpoint_url = \"https://tos-s3.example.invalid\"\n"
       "region = \"cn-beijing\"\naccess_key_id = \"AKEXAMPLE\"\n"
       "secret_access_key = \"SKEXAMPLE\"\nsession_token = \"TOKENEXAMPLE\"\n"
       "path_style_access = true\nallow_http = true\n";
@@ -327,7 +327,7 @@ TEST_CASE("every object storage key a deployment can set", "[server_config]") {
 TEST_CASE("the server bounds a deployment can set", "[server_config]") {
   const std::string text =
       "[server]\nmax_connections = 2147483647\nshutdown_timeout_ms = 2147483647\n"
-      "[metadata]\npath = \"" +
+      "[metadata_store]\npath = \"" +
       (ScratchDirectory() / "bounds.duckdb").string() + "\"\n";
   const hyleon::ServerConfig config = hyleon::LoadConfigFile(Write("bounds.toml", text));
 
@@ -369,7 +369,7 @@ TEST_CASE("an unreadable config file names the path it could not read", "[server
 }
 
 TEST_CASE("the engine thread counts a deployment sets", "[server_config]") {
-  const std::string text = "[metadata]\npath = \"" +
+  const std::string text = "[metadata_store]\npath = \"" +
                            (ScratchDirectory() / "threads.duckdb").string() +
                            "\"\n[engine]\nthreads = \"4096\"\nasync_threads = \"2\"\n";
   const hyleon::ServerConfig config = hyleon::LoadConfigFile(Write("threads.toml", text));
@@ -383,7 +383,7 @@ TEST_CASE("the engine thread counts a deployment sets", "[server_config]") {
 TEST_CASE("the engine secret directory a deployment configures", "[server_config]") {
   const auto state = ScratchDirectory() / "secrets-state";
   const std::string metadata =
-      "[metadata]\npath = \"" + (state / "metadata.duckdb").string() + "\"\n";
+      "[metadata_store]\npath = \"" + (state / "metadata.duckdb").string() + "\"\n";
   const std::string temp_directory = (ScratchDirectory() / "secrets-spill").string();
   const std::string secret_directory = (ScratchDirectory() / "stored-secrets").string();
 
@@ -420,7 +420,7 @@ TEST_CASE("the engine secret directory a deployment configures", "[server_config
 }
 
 TEST_CASE("the catalogs a deployment declares", "[server_config]") {
-  const std::string text = "[metadata]\npath = \"" +
+  const std::string text = "[metadata_store]\npath = \"" +
                            (ScratchDirectory() / "catalogs.duckdb").string() +
                            "\"\n"
                            "[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\n"
@@ -450,7 +450,7 @@ TEST_CASE("rendering a configuration round trips", "[server_config]") {
   const std::string text =
       "[server]\nport = 6543\n[auth]\nmethod = \"scram-sha-256\"\n"
       "bootstrap_role = \"reader\"\nbootstrap_password_file = \"/srv/password\"\n"
-      "password = \"secret\"\n[metadata]\npath = \"" +
+      "password = \"secret\"\n[metadata_store]\npath = \"" +
       (ScratchDirectory() / "roundtrip.duckdb").string() + "\"\n[engine]\nthreads = \"8\"\n";
   const hyleon::ServerConfig config = hyleon::LoadConfigFile(Write("roundtrip.toml", text));
   const std::string rendered = hyleon::RenderConfig(config);
@@ -488,8 +488,8 @@ TEST_CASE("the files a deployment refuses", "[server_config]") {
 
 TEST_CASE("the transaction bounds a deployment exceeds", "[server_config]") {
   RequireRefusals({
-      {"[transaction]\ntransaction_timeout_seconds = 0\n",
-       {"transaction.transaction_timeout_seconds", "must be positive"}},
+      {"[transaction]\ntimeout_seconds = 0\n",
+       {"transaction.timeout_seconds", "must be positive"}},
       {"[transaction]\ngc_task_claim_seconds = 0\n",
        {"transaction.gc_task_claim_seconds", "must be positive"}},
       {"[transaction]\nsnapshot_retention_seconds = -1\n",
@@ -516,48 +516,48 @@ TEST_CASE("the server bounds a deployment exceeds", "[server_config]") {
 TEST_CASE("the serverless settings a deployment refuses", "[server_config]") {
   const auto state = ScratchDirectory() / "serverless-state";
   const std::string metadata =
-      "[metadata]\npath = \"" + (state / "metadata.duckdb").string() + "\"\n";
+      "[metadata_store]\npath = \"" + (state / "metadata.duckdb").string() + "\"\n";
   RequireRefusals({
       {metadata + "[serverless]\nenabled = true\n", {"serverless", "postgres"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless]\nenabled = \"yes\"\n",
        {"serverless.enabled", "a boolean"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless]\nbogus = 1\n",
        {"unknown key serverless.bogus", "enabled, kubernetes, coordinator, worker"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.kubernetes]\nbogus = 1\n",
        {"unknown key serverless.kubernetes.bogus", "kubeconfig, api_server, namespace"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.kubernetes]\nkubeconfig = 1\n",
        {"serverless.kubernetes.kubeconfig", "a string"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.coordinator]\nmax_worker_pods = 0\n",
        {"serverless.coordinator.max_worker_pods", "positive"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.coordinator]\nbatch_size = 0\n",
        {"serverless.coordinator.batch_size", "positive"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.coordinator]\nreconcile_interval_ms = 0\n",
        {"serverless.coordinator.reconcile_interval_ms", "positive"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.coordinator]\nplan_timeout_ms = 0\n",
        {"serverless.coordinator.plan_timeout_ms", "positive"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.coordinator]\nbogus = 1\n",
        {"unknown key serverless.coordinator.bogus",
         "worker_pod_template_file, max_worker_pods, batch_size, reconcile_interval_ms, "
         "plan_timeout_ms"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.worker]\nbatch_size = 0\n",
        {"serverless.worker.batch_size", "positive"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.worker]\ntask_timeout_ms = 0\n",
        {"serverless.worker.task_timeout_ms", "positive"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.worker]\nidle_timeout_ms = 0\n",
        {"serverless.worker.idle_timeout_ms", "positive"}},
-      {"[metadata]\nbackend = \"postgres\"\ndsn = \"postgresql://control\"\n"
+      {"[metadata_store]\ntype = \"postgres\"\ndsn = \"postgresql://control\"\n"
        "[serverless.worker]\nbogus = 1\n",
        {"unknown key serverless.worker.bogus",
         "pod_name, batch_size, task_timeout_ms, idle_timeout_ms"}},
@@ -577,7 +577,7 @@ TEST_CASE("the value types a deployment refuses", "[server_config]") {
       {"[server]\nmax_message_size = \"1MB\"\n", {"server.max_message_size", "an integer"}},
       {"[server]\nhost = 42\n", {"server.host", "a string"}},
       {"[auth]\nmethod = 1\n", {"auth.method", "a string"}},
-      {"[metadata]\nbackend = true\n", {"metadata.backend", "a string"}},
+      {"[metadata_store]\ntype = true\n", {"metadata_store.type", "a string"}},
       {"[session]\ntimezone = 8\n", {"session.timezone", "a string"}},
       {"[engine]\nmemory_limit = 2147483648\n", {"engine.memory_limit", "a string"}},
       {"[engine]\nrequire_library_signature = \"yes\"\n",

@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from hyleon._config import Catalog, ObjectStorageSettings
+from hyleon._config import Catalog, ObjectStoreSettings
 from hyleon._connection import Connection, _attach_statement
 
 
@@ -37,7 +37,7 @@ def test_setup_attaches_registry_catalog_by_name():
         settings={},
         grammar_extensions=(),
         catalogs=(Catalog(name="ego"),),
-        object_storage=ObjectStorageSettings(),
+        object_store=ObjectStoreSettings(),
     )
     statements = []
     connection._run_setup = statements.append

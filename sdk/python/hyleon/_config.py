@@ -1,8 +1,8 @@
 """Hyleon configuration loading and resolution for the Python SDK.
 
 hyleon-python reads the same Hyleon TOML configuration schema as
-hyleon-server. The SDK uses the [metadata], [auth], [engine], [[catalog]] and
-[object_storage] sections; server-only sections are accepted and ignored.
+hyleon-server. The SDK uses the [metadata_store], [auth], [engine], [[catalog]] and
+[object_store] sections; server-only sections are accepted and ignored.
 Explicit connect() arguments override values from the configuration file.
 """
 
@@ -35,17 +35,17 @@ TOP_LEVEL_SECTIONS = frozenset(
     {
         "server",
         "auth",
-        "metadata",
+        "metadata_store",
+        "object_store",
         "catalog",
-        "session",
         "engine",
+        "session",
         "transaction",
-        "cache",
+        "writer_cache",
         "serverless",
-        "object_storage",
     }
 )
-ALLOWED_METADATA_KEYS = frozenset({"backend", "path", "dsn", "pool_size"})
+ALLOWED_METADATA_KEYS = frozenset({"type", "path", "dsn", "pool_size"})
 ALLOWED_AUTH_KEYS = frozenset(
     {"method", "bootstrap_role", "bootstrap_password_file", "user", "password"}
 )
@@ -65,9 +65,9 @@ ALLOWED_ENGINE_KEYS = frozenset(
     }
 )
 ALLOWED_CATALOG_KEYS = frozenset(
-    {"name", "location", "storage", "ownership", "endpoint"}
+    {"name", "location", "type", "endpoint_url", "ownership"}
 )
-ALLOWED_OBJECT_STORAGE_KEYS = frozenset(
+ALLOWED_OBJECT_STORE_KEYS = frozenset(
     {
         "endpoint_url",
         "region",
@@ -91,8 +91,8 @@ class Catalog:
 
 
 @dataclass(frozen=True)
-class ObjectStorageSettings:
-    """S3-compatible object storage connection settings (AWS S3, TOS, ...)."""
+class ObjectStoreSettings:
+    """S3-compatible object store connection settings (AWS S3, TOS, ...)."""
 
     endpoint_url: str = None
     region: str = None
@@ -117,7 +117,7 @@ class ObjectStorageSettings:
 
     def __repr__(self):
         return (
-            f"ObjectStorageSettings(endpoint_url={self.endpoint_url!r}, "
+            f"ObjectStoreSettings(endpoint_url={self.endpoint_url!r}, "
             f"region={self.region!r}, access_key_id={self.access_key_id!r}, "
             "secret_access_key=<redacted>, session_token=<redacted>, "
             f"path_style_access={self.path_style_access!r}, allow_http={self.allow_http!r})"
@@ -138,7 +138,7 @@ class ConnectionConfig:
     temp_directory: str = ""
     grammar_extensions: tuple = ("physical_ai",)
     settings: dict = field(default_factory=dict)
-    object_storage: ObjectStorageSettings = ObjectStorageSettings()
+    object_store: ObjectStoreSettings = ObjectStoreSettings()
 
     def __repr__(self):
         catalogs = [catalog.name for catalog in self.catalogs]
@@ -149,7 +149,7 @@ class ConnectionConfig:
             f"role={self.role!r}, password=<redacted>, "
             f"catalogs={catalogs!r}, threads={self.threads!r}, "
             f"memory_limit={self.memory_limit!r}, "
-            f"temp_directory={self.temp_directory!r}, object_storage={self.object_storage!r})"
+            f"temp_directory={self.temp_directory!r}, object_store={self.object_store!r})"
         )
 
 
@@ -256,12 +256,12 @@ def _normalize_backend(value, path):
     if value is None:
         return None
     if not isinstance(value, str):
-        raise ConfigurationError(f"{path}: metadata.backend must be a string")
+        raise ConfigurationError(f"{path}: metadata_store.type must be a string")
     aliases = {"duckdb": "duckdb", "postgres": "postgres", "postgresql": "postgres", "pg": "postgres"}
     backend = aliases.get(value.lower())
     if backend is None:
         raise ConfigurationError(
-            f"{path}: unknown metadata backend {value!r}; expected duckdb or postgres"
+            f"{path}: unknown metadata_store.type {value!r}; expected duckdb or postgres"
         )
     return backend
 
@@ -274,6 +274,10 @@ def _catalog_from_config(spec, path):
     if not name:
         raise ConfigurationError(f"{path}: a [[catalog]] entry needs a name")
     location = _string(spec, "location", "catalog", path)
+    catalog_type = _string(spec, "type", "catalog", path)
+    if catalog_type is not None and catalog_type not in ("local", "remote"):
+        raise ConfigurationError(f"{path}: catalog.type must be local or remote")
+    _string(spec, "endpoint_url", "catalog", path)
     ownership = _string(spec, "ownership", "catalog", path)
     normalized = ownership.lower() if ownership else "managed"
     if normalized in ("read-only", "read_only", "readonly"):
@@ -292,7 +296,7 @@ def _catalog_from_argument(spec, path):
         raise ConfigurationError(
             f"{path}: catalog entries passed to connect() must be tables with name and location"
         )
-    allowed = {"name", "location", "read_only", "ownership", "catalog_id"}
+    allowed = {"name", "location", "read_only", "ownership", "catalog_id", "type", "endpoint_url"}
     _check_keys(spec, "catalogs", allowed, path)
     name = spec.get("name")
     if not name:
@@ -312,18 +316,18 @@ def _catalog_from_argument(spec, path):
 
 
 def _resolve_metadata(metadata, path, metadata_backend, metadata_dsn, metadata_path):
-    _check_keys(metadata, "metadata", ALLOWED_METADATA_KEYS, path)
+    _check_keys(metadata, "metadata_store", ALLOWED_METADATA_KEYS, path)
     explicit_dsn = metadata_dsn is not None
-    dsn = metadata_dsn if explicit_dsn else _string(metadata, "dsn", "metadata", path)
+    dsn = metadata_dsn if explicit_dsn else _string(metadata, "dsn", "metadata_store", path)
     raw_backend = (
         metadata_backend
         if metadata_backend is not None
-        else _string(metadata, "backend", "metadata", path)
+        else _string(metadata, "type", "metadata_store", path)
     )
     backend = _normalize_backend(raw_backend, path)
     if backend is None:
         backend = "postgres" if dsn else "duckdb"
-    raw_path = metadata_path if metadata_path is not None else _string(metadata, "path", "metadata", path)
+    raw_path = metadata_path if metadata_path is not None else _string(metadata, "path", "metadata_store", path)
     if explicit_dsn and backend == "duckdb":
         if metadata_backend is not None:
             raise ConfigurationError(
@@ -340,37 +344,37 @@ def _resolve_metadata(metadata, path, metadata_backend, metadata_dsn, metadata_p
     if backend == "postgres":
         if not dsn:
             raise ConfigurationError(
-                f"{path}: metadata backend 'postgres' needs metadata.dsn or metadata_dsn=..."
+                f"{path}: metadata_store type 'postgres' needs metadata_store.dsn or metadata_dsn=..."
             )
         return backend, None, dsn
     resolved_path = _expand(raw_path or DEFAULT_METADATA_PATH)
     return backend, resolved_path, None
 
 
-def _resolve_object_storage(section, path, override):
-    _check_keys(section, "object_storage", ALLOWED_OBJECT_STORAGE_KEYS, path)
+def _resolve_object_store(section, path, override):
+    _check_keys(section, "object_store", ALLOWED_OBJECT_STORE_KEYS, path)
     values = {}
-    for key in ALLOWED_OBJECT_STORAGE_KEYS:
+    for key in ALLOWED_OBJECT_STORE_KEYS:
         if key in ("path_style_access", "allow_http"):
-            value = _boolean(section, key, "object_storage", path)
+            value = _boolean(section, key, "object_store", path)
             if value is not None:
                 values[key] = value
         else:
-            value = _string(section, key, "object_storage", path)
+            value = _string(section, key, "object_store", path)
             if value is not None:
                 values[key] = value
     if override is not None:
         if not isinstance(override, dict):
-            raise ConfigurationError("object_storage=... must be a mapping")
-        unknown = sorted(set(override) - ALLOWED_OBJECT_STORAGE_KEYS)
+            raise ConfigurationError("object_store=... must be a mapping")
+        unknown = sorted(set(override) - ALLOWED_OBJECT_STORE_KEYS)
         if unknown:
             raise ConfigurationError(
-                "unknown object_storage option(s): {}; allowed: {}".format(
-                    ", ".join(unknown), ", ".join(sorted(ALLOWED_OBJECT_STORAGE_KEYS))
+                "unknown object_store option(s): {}; allowed: {}".format(
+                    ", ".join(unknown), ", ".join(sorted(ALLOWED_OBJECT_STORE_KEYS))
                 )
             )
         values.update({key: value for key, value in override.items() if value is not None})
-    return ObjectStorageSettings(**values)
+    return ObjectStoreSettings(**values)
 
 
 def resolve_config(
@@ -384,7 +388,7 @@ def resolve_config(
     memory_limit=None,
     temp_directory=None,
     settings=None,
-    object_storage=None,
+    object_store=None,
     role=None,
     password=None,
 ):
@@ -392,7 +396,7 @@ def resolve_config(
     location, root = load_config(config_path)
     path = str(location)
 
-    metadata = _section(root, "metadata", path)
+    metadata = _section(root, "metadata_store", path)
     backend, resolved_path, dsn = _resolve_metadata(
         metadata, path, metadata_backend, metadata_dsn, metadata_path
     )
@@ -464,8 +468,8 @@ def resolve_config(
     if settings:
         merged_settings.update(settings)
 
-    storage = _resolve_object_storage(
-        _section(root, "object_storage", path), path, object_storage
+    storage = _resolve_object_store(
+        _section(root, "object_store", path), path, object_store
     )
 
     return ConnectionConfig(
@@ -481,5 +485,5 @@ def resolve_config(
         temp_directory=temporary,
         grammar_extensions=("physical_ai",),
         settings=merged_settings,
-        object_storage=storage,
+        object_store=storage,
     )
