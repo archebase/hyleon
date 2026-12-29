@@ -14,6 +14,9 @@ duckdb_extension_load(physical_ai
 
 duckdb_extension_statically_link(httpfs physical_ai)
 
+function(add_extension_definitions)
+endfunction()
+
 function(hyleon_collect_engine_link_items)
   set_property(GLOBAL PROPERTY HYLEON_ENGINE_LINK_ITEMS
                "${DUCKDB_STATICALLY_LINKED_CAPABILITIES};${DUCKDB_STATICALLY_LINKED_EXTENSIONS}")
