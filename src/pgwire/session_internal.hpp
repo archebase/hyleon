@@ -16,6 +16,7 @@
 
 #include "pgwire/identifier_char.hpp"
 #include "pgwire/numeric_text.hpp"
+#include "pgwire/pg_settings_catalog.hpp"
 #include "pgwire/protocol.hpp"
 
 #include "pgwire/whitespace.hpp"
@@ -50,6 +51,10 @@ enum class SettingValidation : unsigned char {
   kIntervalStyle,
   kExtraFloatDigits,
   kStandardConformingStrings,
+  kPgBool,
+  kPgInteger,
+  kPgReal,
+  kPgEnum,
 };
 
 struct SettingDefinition {
@@ -61,9 +66,20 @@ struct SettingDefinition {
   bool reported = false;
   bool read_only = false;
   bool list_valued = false;
+  PgSettingType value_type = PgSettingType::kString;
+  PgSettingContext context = PgSettingContext::kUser;
+  std::string_view boot_value = std::string_view{nullptr, 0};
+  std::string_view unit = std::string_view{nullptr, 0};
+  std::string_view min_value = std::string_view{nullptr, 0};
+  std::string_view max_value = std::string_view{nullptr, 0};
+  std::string_view enum_values = std::string_view{nullptr, 0};
+  std::string_view description = std::string_view{nullptr, 0};
+  std::string_view extra_desc = std::string_view{nullptr, 0};
+  std::string_view category = std::string_view{nullptr, 0};
+  bool show_all = true;
 };
 
-constexpr std::array<SettingDefinition, 32> kSettingDefinitions = {{
+constexpr std::array<SettingDefinition, 34> kSettingDefinitions = {{
     {.name = "application_name",
      .default_kind = SettingDefault::kApplicationName,
      .literal_default = "",
@@ -141,31 +157,39 @@ constexpr std::array<SettingDefinition, 32> kSettingDefinitions = {{
     {.name = "active_grammar_extensions",
      .owner = SettingOwner::kDeployment,
      .literal_default = ""},
+    {.name = "jit", .literal_default = "off", .validation = SettingValidation::kPgBool},
+    {.name = "role", .literal_default = "none", .read_only = true},
 }};
 
-inline const SettingDefinition* FindSetting(std::string_view name) {
-  for (const auto& definition : kSettingDefinitions) {
-    if (EqualFold(name, definition.name)) {
-      return &definition;
-    }
-  }
-  return nullptr;
-}
+const std::vector<SettingDefinition>& SettingDefinitions();
+
+const SettingDefinition* FindSetting(std::string_view name);
+
+bool ContextAllowsSetting(const SettingDefinition& definition, bool is_superuser,
+                          std::string& sqlstate, std::string& message);
+
+bool ParseSettingValue(const SettingDefinition& definition, std::string_view raw,
+                       std::string& base_value, std::string& display_value, std::string& error);
+
+std::string FormatSettingDisplay(const SettingDefinition& definition, std::string_view base_value);
+
+std::string EffectiveSettingDefault(const SettingDefinition& definition);
 
 inline auto SessionSettings() {
-  return kSettingDefinitions | std::views::filter([](const SettingDefinition& definition) {
+  return SettingDefinitions() | std::views::filter([](const SettingDefinition& definition) {
            return definition.owner == SettingOwner::kSession;
          });
 }
 
 inline auto MutableSessionSettings() {
-  return kSettingDefinitions | std::views::filter([](const SettingDefinition& definition) {
-           return definition.owner == SettingOwner::kSession && !definition.read_only;
+  return SettingDefinitions() | std::views::filter([](const SettingDefinition& definition) {
+           return definition.owner == SettingOwner::kSession && !definition.read_only &&
+                  definition.context == PgSettingContext::kUser;
          });
 }
 
 inline auto ReportedSettings() {
-  return kSettingDefinitions | std::views::filter([](const SettingDefinition& definition) {
+  return SettingDefinitions() | std::views::filter([](const SettingDefinition& definition) {
            return definition.reported;
          });
 }

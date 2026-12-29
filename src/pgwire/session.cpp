@@ -882,6 +882,7 @@ bool Session::Start(const std::string& application_name, MessageSink& sink) {
       return false;
     }
   }
+  SyncStartupSessionSettings();
 
   if (!options_.max_streaming_buffer_size.empty()) {
     const std::string sql = "SET max_streaming_buffer_size = " +
@@ -951,7 +952,9 @@ bool Session::SelectStartupCatalog(MessageSink& sink) {
   if (catalog.empty()) {
     return true;
   }
-  const std::string sql = "USE " + duckdb::SQLQuotedIdentifier::ToString(catalog);
+  const std::string sql = EqualFold(catalog, "system")
+                              ? "SET search_path = 'system.pg_catalog'"
+                              : "USE " + duckdb::SQLQuotedIdentifier::ToString(catalog);
   auto result = connection_.Query(sql);
   if (Failed(result.get())) {
     if (result == nullptr) {
@@ -982,9 +985,16 @@ bool Session::ApplyStartupOptions(MessageSink& sink) {
   for (const auto& option : options_.startup_options) {
     const std::string_view canonical = CanonicalSetting(option.first);
     if (!canonical.empty()) {
-      if (IsReadOnlySetting(canonical) || IsDeploymentOwnedSetting(canonical)) {
-        ReportFatal(sqlstate::CANNOT_CHANGE_RUNTIME_PARAM,
-                    "parameter \"" + option.first + "\" cannot be changed", sink);
+      const SettingDefinition* const definition = FindSetting(canonical);
+      std::string failure_sqlstate;
+      std::string failure_message;
+      if (definition == nullptr || !ContextAllowsSetting(*definition, SessionIsSuperuser(),
+                                                         failure_sqlstate, failure_message)) {
+        if (definition == nullptr) {
+          failure_sqlstate = std::string(sqlstate::CANNOT_CHANGE_RUNTIME_PARAM);
+          failure_message = "parameter \"" + option.first + "\" cannot be changed";
+        }
+        ReportFatal(failure_sqlstate, failure_message, sink);
         return false;
       }
       if (!ApplySessionSetting(canonical, option.second, sink)) {
@@ -1293,10 +1303,25 @@ bool Session::PrepareStatement(const StatementText& text, Statement& statement, 
   SqlRewriteError rewrite_failure;
   RewriteScope scope{options_.catalog, &settings_, &tables_at_commit};
   scope.error = &rewrite_error;
+  scope.setting_value = [this](std::string_view name) -> std::optional<std::string> {
+    if (CanonicalSetting(name).empty()) {
+      return std::nullopt;
+    }
+    return DisplayedSessionSetting(name);
+  };
   scope.table_columns = [this, &table_columns_failure](const std::string& target) {
     std::vector<std::string> columns;
     table_columns_failure = TableColumns(connection_, target, columns);
     return columns;
+  };
+  scope.set_config = [this](std::string_view name, std::string_view value, bool is_local,
+                            std::string& result) -> std::optional<SqlRewriteFailure> {
+    std::string failure_sqlstate;
+    std::string failure_message;
+    if (!TrySetConfig(name, value, is_local, result, failure_sqlstate, failure_message)) {
+      return SqlRewriteFailure{failure_message, failure_sqlstate};
+    }
+    return std::nullopt;
   };
   scope.domains = &domains_;
   scope.domain_changes = &domain_changes;

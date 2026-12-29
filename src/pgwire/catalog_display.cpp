@@ -137,6 +137,8 @@ public:
     statistics.Clear();
     relations.Clear();
     dropped_columns.Clear();
+    table_oids.Clear();
+    indexed_table_ids.Clear();
   }
 
   DatasetMeasurement Measure(duckdb::ClientContext& context, CatalogDisplaySource& source,
@@ -190,6 +192,16 @@ public:
     return relations.LoadedOnce([&] { return source.ListRelations(context); });
   }
 
+  const std::vector<TableOidDisplay>& TableOids(duckdb::ClientContext& context,
+                                                CatalogDisplaySource& source) {
+    return table_oids.LoadedOnce([&] { return source.ListTableOids(context); });
+  }
+
+  const std::vector<int64_t>& IndexedTableIds(duckdb::ClientContext& context,
+                                              CatalogDisplaySource& source) {
+    return indexed_table_ids.LoadedOnce([&] { return source.ListIndexedTableIds(context); });
+  }
+
   const std::vector<TableColumnDisplay>& DroppedColumns(duckdb::ClientContext& context,
                                                         CatalogDisplaySource& source) {
     return dropped_columns.LoadedOnce([&] { return source.ListDroppedTableColumns(context); });
@@ -208,6 +220,8 @@ private:
   LoadedOnceCache<std::vector<ColumnStatisticDisplay>> statistics;
   LoadedOnceCache<std::vector<RelationDisplay>> relations;
   LoadedOnceCache<std::vector<TableColumnDisplay>> dropped_columns;
+  LoadedOnceCache<std::vector<TableOidDisplay>> table_oids;
+  LoadedOnceCache<std::vector<int64_t>> indexed_table_ids;
 };
 
 CatalogDisplayQueryState& QueryState(duckdb::ClientContext& context) {
@@ -328,9 +342,7 @@ std::string RelationRegistrySelect() {
          "__hyleon_registry_bigint(index, 'object_id') AS object_id, "
          "__hyleon_registry_text(index, 'state') AS state, "
          "__hyleon_registry_text(index, 'location') AS location, "
-         "CASE WHEN __hyleon_registry_text(index, 'object_type') = 'table' THEN "
-         "__hyleon_relation_version(__hyleon_registry_bigint(index, 'object_id'), "
-         "__hyleon_registry_text(index, 'catalog')) ELSE NULL END AS dataset_version, "
+         "__hyleon_registry_text(index, 'dataset_version') AS dataset_version, "
          "__hyleon_registry_text(index, 'purge_started_at') AS purge_started_at, "
          "__hyleon_registry_text(index, 'storage') AS storage, "
          "__hyleon_registry_text(index, 'ownership') AS ownership, "
@@ -370,20 +382,23 @@ std::string PgRelationsSelect() {
 
 std::string PgDatabaseSelect() {
   const std::string registry = "pg_catalog." + std::string(kRelationRegistryView);
-  return "SELECT object_id::BIGINT AS oid, object_name AS datname, 0::OID AS datdba, "
+  return "SELECT object_id::BIGINT AS oid, object_name AS datname, 1::OID AS datdba, "
          "6 AS encoding, 'c' AS datlocprovider, false AS datistemplate, true AS datallowconn, "
+         "-1::BIGINT AS datconnlimit, 0::BIGINT AS datfrozenxid, 0::BIGINT AS datminmxid, "
          "0::OID AS dattablespace, 'C' AS datcollate, 'C' AS datctype, "
          "NULL::VARCHAR AS daticulocale, NULL::VARCHAR AS daticurules, "
-         "NULL::VARCHAR[] AS datacl, location, storage, ownership, endpoint, state "
-         "FROM " +
+         "NULL::VARCHAR AS datcollversion, NULL::VARCHAR[] AS datacl, location, storage, "
+         "ownership, endpoint, state FROM " +
          registry +
          " AS relations WHERE object_type = 'database' AND relations.state = 'live' "
          "UNION ALL SELECT engine.database_oid AS oid, engine.database_name AS datname, "
-         "0::OID AS datdba, 6 AS encoding, 'c' AS datlocprovider, false AS datistemplate, "
-         "true AS datallowconn, 0::OID AS dattablespace, 'C' AS datcollate, 'C' AS datctype, "
-         "NULL::VARCHAR AS daticulocale, NULL::VARCHAR AS daticurules, "
-         "NULL::VARCHAR[] AS datacl, NULL::VARCHAR AS location, NULL::VARCHAR AS storage, "
-         "NULL::VARCHAR AS ownership, NULL::VARCHAR AS endpoint, CAST('live' AS VARCHAR) AS state "
+         "1::OID AS datdba, 6 AS encoding, 'c' AS datlocprovider, false AS datistemplate, "
+         "true AS datallowconn, -1::BIGINT AS datconnlimit, 0::BIGINT AS datfrozenxid, "
+         "0::BIGINT AS datminmxid, 0::OID AS dattablespace, 'C' AS datcollate, "
+         "'C' AS datctype, NULL::VARCHAR AS daticulocale, NULL::VARCHAR AS daticurules, "
+         "NULL::VARCHAR AS datcollversion, NULL::VARCHAR[] AS datacl, "
+         "NULL::VARCHAR AS location, NULL::VARCHAR AS storage, NULL::VARCHAR AS ownership, "
+         "NULL::VARCHAR AS endpoint, CAST('live' AS VARCHAR) AS state "
          "FROM duckdb_databases() AS engine WHERE engine.database_name <> 'temp' AND NOT EXISTS "
          "(SELECT 1 FROM " +
          registry +
@@ -393,28 +408,24 @@ std::string PgDatabaseSelect() {
 
 std::string PgNamespaceSelect() {
   const std::string engine_schemas =
-      "(SELECT database_name, schema_name, schema_oid FROM duckdb_tables() "
-      "WHERE database_name = current_database() "
-      "UNION SELECT database_name, schema_name, schema_oid FROM duckdb_views() "
-      "WHERE database_name = current_database() "
-      "UNION SELECT database_name, schema_name, schema_oid FROM duckdb_sequences() "
+      "(SELECT database_name, schema_name, oid AS schema_oid FROM duckdb_schemas() "
       "WHERE database_name = current_database())";
   const std::string registry_schemas =
       "(SELECT catalog_name, object_name, location, state, object_id FROM pg_catalog." +
       std::string(kRelationRegistryView) +
       " WHERE object_type = 'schema' AND catalog_name = current_database())";
-  return "SELECT schemas.schema_oid AS oid, schemas.schema_name AS nspname, 0::OID AS nspowner, "
+  return "SELECT schemas.schema_oid AS oid, schemas.schema_name AS nspname, 1::OID AS nspowner, "
          "NULL::VARCHAR[] AS nspacl, relations.location AS location, "
          "COALESCE(relations.state, 'live') AS state, "
-         "schemas.database_name AS nscatalog FROM " +
+         "schemas.database_name AS catalog_name FROM " +
          engine_schemas + " AS schemas LEFT JOIN " + registry_schemas +
          " AS relations ON relations.catalog_name = schemas.database_name AND "
          "relations.object_name = schemas.schema_name "
          "UNION ALL SELECT " +
          RegistryOidExpression("relations.object_id") +
-         " AS oid, relations.object_name AS nspname, 0::OID AS nspowner, "
+         " AS oid, relations.object_name AS nspname, 1::OID AS nspowner, "
          "NULL::VARCHAR[] AS nspacl, relations.location AS location, relations.state AS state, "
-         "relations.catalog_name AS nscatalog FROM " +
+         "relations.catalog_name AS catalog_name FROM " +
          registry_schemas +
          " AS relations WHERE relations.state = 'live' AND NOT EXISTS (SELECT 1 FROM " +
          engine_schemas +
@@ -423,18 +434,21 @@ std::string PgNamespaceSelect() {
 }
 
 std::string PgIndexSelect() {
-  return "SELECT indexrelid, table_oid AS indrelid, false AS indisunique, false AS indisprimary, "
-         "(SELECT columns.column_index FROM duckdb_columns() AS columns "
+  return "SELECT indexrelid, table_oid AS indrelid, 1::SMALLINT AS indnatts, "
+         "1::SMALLINT AS indnkeyatts, false AS indisunique, false AS indnullsnotdistinct, "
+         "false AS indisprimary, false AS indisexclusion, true AS indimmediate, "
+         "false AS indisclustered, true AS indisvalid, false AS indcheckxmin, "
+         "true AS indisready, true AS indislive, false AS indisreplident, "
+         "CAST(list_value(CAST((SELECT columns.column_index FROM duckdb_columns() AS columns "
          "WHERE columns.database_name = current_database() "
          "AND columns.schema_name = indexes.schema_name "
          "AND columns.table_name = indexes.table_name "
-         "AND columns.column_name = indexes.columns LIMIT 1) AS indkey, "
-         "false AS indisclustered, true AS indisvalid, false AS indisreplident, "
-         "true AS indisready, true AS indislive, false AS indisexclusion, "
-         "true AS indimmediate, false AS indcheckxmin, false AS indnullsnotdistinct, "
-         "1::SMALLINT AS indnatts, 1::SMALLINT AS indnkeyatts, "
-         "null::varchar AS indexprs, null::varchar AS indpred, "
-         "null::varchar AS indoption, index_type, columns, rows_indexed, size_bytes, details "
+         "AND columns.column_name = indexes.columns LIMIT 1) AS SMALLINT)) AS SMALLINT[]) AS "
+         "indkey, "
+         "NULL::BIGINT[] AS indcollation, NULL::BIGINT[] AS indclass, "
+         "CAST(NULL AS SMALLINT[]) AS indoption, NULL::VARCHAR AS indexprs, NULL::VARCHAR AS "
+         "indpred, "
+         "index_type, columns, rows_indexed, size_bytes, details "
          "FROM pg_catalog." +
          std::string(kIndexRegistryView) +
          " AS indexes WHERE indexes.catalog_name = current_database()";
@@ -445,14 +459,6 @@ std::string PgIndexesSelect() {
          "NULL::VARCHAR AS tablespace, definition AS indexdef FROM pg_catalog." +
          std::string(kIndexRegistryView) +
          " AS indexes WHERE indexes.catalog_name = current_database()";
-}
-
-std::string PgStatsSelect() {
-  return "SELECT CAST(NULL AS VARCHAR) AS schemaname, CAST(NULL AS VARCHAR) AS tablename, "
-         "CAST(NULL AS VARCHAR) AS attname, CAST(NULL AS DOUBLE) AS null_frac, "
-         "CAST(NULL AS DOUBLE) AS n_distinct, CAST(NULL AS VARCHAR) AS min_value, "
-         "CAST(NULL AS VARCHAR) AS max_value, CAST(NULL AS VARCHAR) AS catalog_name "
-         "WHERE false";
 }
 
 void ResolveRelationArgument(duckdb::ResolveScalarFunctionTypesInput& input) {
@@ -565,6 +571,107 @@ std::optional<duckdb::Value> NullWhenNegative(int64_t value) {
 
 std::optional<duckdb::Value> NullWhenEmpty(const std::string& value) {
   return value.empty() ? std::nullopt : std::optional<duckdb::Value>(duckdb::Value(value));
+}
+
+std::optional<duckdb::Value> TableOidValue(duckdb::ClientContext& context,
+                                           const std::string& catalog, const std::string& schema,
+                                           const std::string& table) {
+  const auto source = GetCatalogDisplaySource();
+  if (!source) {
+    return std::nullopt;
+  }
+  const auto& tables = QueryState(context).TableOids(context, *source);
+  const TableOidDisplay* match = nullptr;
+  for (const auto& candidate : tables) {
+    if (candidate.catalog_name != catalog || candidate.schema_name != schema ||
+        candidate.table_name != table) {
+      continue;
+    }
+    match = &candidate;
+    break;
+  }
+  if (match == nullptr) {
+    return std::nullopt;
+  }
+  const int64_t object_id = match->table_id;
+  const int64_t oid = object_id < static_cast<int64_t>(kHyleonIndexOidBase)
+                          ? object_id
+                          : (object_id % 2147483647) + 1;
+  return duckdb::Value::BIGINT(oid);
+}
+
+duckdb::ScalarFunction MakeTableHasIndexFunction() {
+  return duckdb::ScalarFunction(
+      duckdb::Identifier("__hyleon_table_has_index"),
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
+      duckdb::LogicalType::BOOLEAN,
+      [](duckdb::DataChunk& args, duckdb::ExpressionState& state, duckdb::Vector& result) {
+        auto& context = state.GetContext();
+        const auto source = GetCatalogDisplaySource();
+        ForEachRow(args, [&](duckdb::idx_t row) {
+          const auto catalog = args.GetValue(0, row);
+          const auto schema = args.GetValue(1, row);
+          const auto table = args.GetValue(2, row);
+          bool found = false;
+          if (source && !catalog.IsNull() && !schema.IsNull() && !table.IsNull()) {
+            const auto value =
+                TableOidValue(context, catalog.GetValue<std::string>(),
+                              schema.GetValue<std::string>(), table.GetValue<std::string>());
+            if (value.has_value()) {
+              const int64_t oid = value->GetValue<int64_t>();
+              const auto& ids = QueryState(context).IndexedTableIds(context, *source);
+              found = std::binary_search(ids.begin(), ids.end(), oid);
+            }
+          }
+          result.SetValue(row, duckdb::Value::BOOLEAN(found));
+        });
+      });
+}
+
+duckdb::ScalarFunction MakeRelationHasIndexFunction() {
+  return duckdb::ScalarFunction(
+      duckdb::Identifier("__hyleon_relation_has_index"), {duckdb::LogicalType::BIGINT},
+      duckdb::LogicalType::BOOLEAN,
+      [](duckdb::DataChunk& args, duckdb::ExpressionState& state, duckdb::Vector& result) {
+        auto& context = state.GetContext();
+        const auto source = GetCatalogDisplaySource();
+        ForEachRow(args, [&](duckdb::idx_t row) {
+          const auto relation_oid = args.GetValue(0, row);
+          bool found = false;
+          if (source && !relation_oid.IsNull()) {
+            const auto& ids = QueryState(context).IndexedTableIds(context, *source);
+            found = std::binary_search(ids.begin(), ids.end(), relation_oid.GetValue<int64_t>());
+          }
+          result.SetValue(row, duckdb::Value::BOOLEAN(found));
+        });
+      });
+}
+
+duckdb::ScalarFunction MakeTableOidFunction() {
+  return duckdb::ScalarFunction(
+      duckdb::Identifier("__hyleon_table_oid"),
+      {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
+      duckdb::LogicalType::BIGINT,
+      [](duckdb::DataChunk& args, duckdb::ExpressionState& state, duckdb::Vector& result) {
+        auto& context = state.GetContext();
+        ForEachRow(args, [&](duckdb::idx_t row) {
+          const auto catalog = args.GetValue(0, row);
+          const auto schema = args.GetValue(1, row);
+          const auto table = args.GetValue(2, row);
+          if (catalog.IsNull() || schema.IsNull() || table.IsNull()) {
+            SetNull(result, row, duckdb::LogicalType::BIGINT);
+            return;
+          }
+          const auto value =
+              TableOidValue(context, catalog.GetValue<std::string>(),
+                            schema.GetValue<std::string>(), table.GetValue<std::string>());
+          if (value.has_value()) {
+            result.SetValue(row, *value);
+          } else {
+            SetNull(result, row, duckdb::LogicalType::BIGINT);
+          }
+        });
+      });
 }
 
 template <class COMPUTE>
@@ -949,6 +1056,10 @@ void CreateDisplayFunctions(duckdb::CatalogTransaction transaction,
   CreateDisplayScalar(transaction, schema, "__hyleon_registry_text", MakeRegistryTextFunction());
   CreateDisplayScalar(transaction, schema, "__hyleon_registry_bigint",
                       MakeRegistryBigintFunction());
+  CreateDisplayScalar(transaction, schema, "__hyleon_table_oid", MakeTableOidFunction());
+  CreateDisplayScalar(transaction, schema, "__hyleon_table_has_index", MakeTableHasIndexFunction());
+  CreateDisplayScalar(transaction, schema, "__hyleon_relation_has_index",
+                      MakeRelationHasIndexFunction());
   CreateDisplayScalar(
       transaction, schema, "__hyleon_stats_count",
       MakeLoadedRowCountFunction("__hyleon_stats_count", &CatalogDisplayQueryState::Statistics));
@@ -1022,7 +1133,6 @@ bool InstallCatalogDisplay(duckdb::Connection& connection, std::string& error) {
         CreateInternalView(transaction, schema, "pg_relations", PgRelationsSelect());
         CreateInternalView(transaction, schema, "pg_database", PgDatabaseSelect());
         CreateInternalView(transaction, schema, "pg_namespace", PgNamespaceSelect());
-        CreateInternalView(transaction, schema, "pg_stats", PgStatsSelect());
         return true;
       });
 }

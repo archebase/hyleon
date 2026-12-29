@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,6 +39,13 @@ struct RelationDisplay {
   std::string storage;
   std::string ownership;
   std::string endpoint;
+};
+
+struct TableOidDisplay {
+  std::string catalog_name;
+  std::string schema_name;
+  std::string table_name;
+  int64_t table_id = 0;
 };
 
 struct TableColumnDisplay {
@@ -82,6 +90,16 @@ public:
   CatalogDisplaySource& operator=(CatalogDisplaySource&&) = delete;
 
   virtual std::vector<RelationDisplay> ListRelations(duckdb::ClientContext& context) = 0;
+
+  virtual std::vector<TableOidDisplay> ListTableOids(duckdb::ClientContext& context) {
+    (void)context;
+    return {};
+  }
+
+  virtual std::vector<int64_t> ListIndexedTableIds(duckdb::ClientContext& context) {
+    (void)context;
+    return {};
+  }
 
   virtual std::vector<TableColumnDisplay> ListDroppedTableColumns(
       duckdb::ClientContext& context) = 0;

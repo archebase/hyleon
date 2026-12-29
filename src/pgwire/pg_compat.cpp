@@ -1003,6 +1003,12 @@ std::optional<std::string> DecodeSettingName(const TokenView& tokens, size_t ope
 }
 
 std::optional<std::string> LookupSetting(const RewriteScope& scope, std::string_view name) {
+  if (scope.setting_value) {
+    return scope.setting_value(name);
+  }
+  if (scope.settings == nullptr) {
+    return std::nullopt;
+  }
   for (const auto& setting : *scope.settings) {
     if (EqualFold(setting.first, name)) {
       return setting.second;
@@ -1032,8 +1038,51 @@ std::optional<std::pair<size_t, size_t>> CurrentSettingSpan(std::string_view rew
   return std::make_pair(begin, close_token);
 }
 
+bool IsConfigContentToken(const Token& token);
+std::vector<std::size_t> ContentTokens(const TokenView& tokens, size_t begin, size_t end);
+bool DecodeConfigString(const TokenView& tokens, size_t token, std::string& value);
+
+bool SplitCallArguments(const TokenView& tokens, size_t open, size_t close,
+                        std::vector<std::pair<size_t, size_t>>& ranges) {
+  size_t range_begin = open + 1;
+  for (size_t index = open + 1; index <= close; index++) {
+    if (index == close || (tokens[index].text == "," && !tokens[index].word)) {
+      ranges.emplace_back(range_begin, index);
+      range_begin = index + 1;
+      continue;
+    }
+    if (tokens[index].text == "(") {
+      const size_t partner = tokens.PairOf(index);
+      if (partner == SqlTokens::kMissing || partner > close) {
+        return false;
+      }
+      index = partner;
+    }
+  }
+  return true;
+}
+
+bool DecodeMissingOk(const TokenView& tokens, const std::pair<size_t, size_t>& range,
+                     bool& missing_ok) {
+  const std::vector<std::size_t> content = ContentTokens(tokens, range.first, range.second);
+  if (content.size() != 1) {
+    return false;
+  }
+  std::string text;
+  if (!DecodeConfigString(tokens, content[0], text)) {
+    text = std::string(tokens[content[0]].text);
+  }
+  const std::optional<bool> parsed = ParseBoolTextOption(text);
+  if (!parsed.has_value()) {
+    return false;
+  }
+  missing_ok = *parsed;
+  return true;
+}
+
 bool RewriteSessionSettings(std::string_view rewritten_sql, TokenView& tokens, const Words& words,
-                            const RewriteScope& scope, std::vector<bool>& dropped) {
+                            const RewriteScope& scope, std::vector<bool>& dropped,
+                            SqlRewriteErrorOutlet failure) {
   if (scope.settings == nullptr) {
     return false;
   }
@@ -1047,11 +1096,34 @@ bool RewriteSessionSettings(std::string_view rewritten_sql, TokenView& tokens, c
     if (!name) {
       continue;
     }
-    const auto value = LookupSetting(scope, *name);
-    if (!value) {
+    auto value = LookupSetting(scope, *name);
+    std::string replacement;
+    const size_t close = tokens.PairOf(*open);
+    if (close == SqlTokens::kMissing || tokens[close].text != ")") {
       continue;
     }
-    const std::string replacement = duckdb::SQLString::ToString(value.value());
+    if (value) {
+      replacement = duckdb::SQLString::ToString(value.value());
+    } else {
+      std::vector<std::pair<size_t, size_t>> ranges;
+      if (!SplitCallArguments(tokens, *open, close, ranges) || ranges.size() != 2) {
+        continue;
+      }
+      bool missing_ok = false;
+      if (!DecodeMissingOk(tokens, ranges[1], missing_ok)) {
+        continue;
+      }
+      const bool known = FindPgSettingMetadata(*name) != nullptr || FindSetting(*name) != nullptr;
+      if (known) {
+        replacement = "current_setting(" + duckdb::SQLString::ToString(*name) + ")";
+      } else if (missing_ok) {
+        replacement = "NULL::VARCHAR";
+      } else {
+        ReportRewriteFailure(failure, "unrecognized configuration parameter \"" + *name + "\"",
+                             "42704");
+        return false;
+      }
+    }
     const auto span = CurrentSettingSpan(rewritten_sql, tokens, token, *open);
     if (!span) {
       continue;
@@ -1065,6 +1137,129 @@ bool RewriteSessionSettings(std::string_view rewritten_sql, TokenView& tokens, c
     tokens.SetText(begin, replacement);
     tokens[begin].word = false;
     changed = true;
+  }
+  return changed;
+}
+bool IsConfigContentToken(const Token& token) {
+  if (token.text.empty() || StartsWithSpace(token.text)) {
+    return false;
+  }
+  return !token.text.starts_with("--") && !token.text.starts_with("/*");
+}
+
+std::vector<std::size_t> ContentTokens(const TokenView& tokens, size_t begin, size_t end) {
+  std::vector<std::size_t> content;
+  for (size_t index = begin; index < end; index++) {
+    if (IsConfigContentToken(tokens[index])) {
+      content.push_back(index);
+    }
+  }
+  return content;
+}
+
+bool DecodeConfigString(const TokenView& tokens, size_t token, std::string& value) {
+  if (!IsQuotedSqlString(tokens[token].text)) {
+    return false;
+  }
+  return DecodeSqlLiteral(tokens[token].text, SqlLiteralKind::kString, value);
+}
+
+bool RewriteSetConfigCalls(TokenView& tokens, const RewriteScope& scope, std::vector<bool>& dropped,
+                           SqlRewriteErrorOutlet failure) {
+  if (!scope.set_config) {
+    return false;
+  }
+  bool changed = false;
+  for (size_t token = 0; token < tokens.size(); token++) {
+    if (!tokens[token].word || tokens[token].folded != "set_config") {
+      continue;
+    }
+    const size_t open = SkipBlankTokens(tokens, token + 1);
+    if (open >= tokens.size() || tokens[open].text != "(") {
+      continue;
+    }
+    const size_t close = tokens.PairOf(open);
+    if (close == SqlTokens::kMissing || tokens[close].text != ")") {
+      continue;
+    }
+    std::vector<std::pair<size_t, size_t>> ranges;
+    size_t range_begin = open + 1;
+    bool valid = true;
+    for (size_t index = open + 1; index <= close; index++) {
+      if (index == close || (tokens[index].text == "," && !tokens[index].word)) {
+        ranges.emplace_back(range_begin, index);
+        range_begin = index + 1;
+        continue;
+      }
+      if (tokens[index].text == "(") {
+        const size_t partner = tokens.PairOf(index);
+        if (partner == SqlTokens::kMissing || partner > close) {
+          valid = false;
+          break;
+        }
+        index = partner;
+      }
+    }
+    if (!valid || ranges.size() < 2 || ranges.size() > 3) {
+      continue;
+    }
+    const std::vector<std::size_t> name_tokens =
+        ContentTokens(tokens, ranges[0].first, ranges[0].second);
+    const std::vector<std::size_t> value_tokens =
+        ContentTokens(tokens, ranges[1].first, ranges[1].second);
+    if (name_tokens.size() != 1 || value_tokens.size() != 1) {
+      continue;
+    }
+    std::string name;
+    if (!DecodeConfigString(tokens, name_tokens[0], name)) {
+      continue;
+    }
+    std::string value;
+    if (!DecodeConfigString(tokens, value_tokens[0], value)) {
+      value = std::string(tokens[value_tokens[0]].text);
+    }
+    bool is_local = false;
+    if (ranges.size() == 3) {
+      const std::vector<std::size_t> local_tokens =
+          ContentTokens(tokens, ranges[2].first, ranges[2].second);
+      if (local_tokens.size() != 1) {
+        continue;
+      }
+      std::string local_text;
+      if (!DecodeConfigString(tokens, local_tokens[0], local_text)) {
+        local_text = std::string(tokens[local_tokens[0]].text);
+      }
+      const std::optional<bool> parsed = ParseBoolTextOption(local_text);
+      if (!parsed.has_value()) {
+        continue;
+      }
+      is_local = *parsed;
+    }
+    std::string result;
+    const std::optional<SqlRewriteFailure> rejected =
+        scope.set_config(name, value, is_local, result);
+    if (rejected.has_value()) {
+      if (failure != nullptr) {
+        if (!failure->has_value()) {
+          *failure = *rejected;
+        }
+        return false;
+      }
+      throw SqlRewriteErrorSignal(*rejected);
+    }
+    size_t begin = token;
+    if (begin >= 2 && tokens[begin - 1].text == "." && tokens[begin - 2].word) {
+      begin -= 2;
+    }
+    for (size_t cursor = begin; cursor <= close; cursor++) {
+      dropped[cursor] = true;
+    }
+    dropped[begin] = false;
+    tokens[begin].end = tokens[close].end;
+    tokens.SetText(begin, duckdb::SQLString::ToString(result));
+    tokens[begin].word = false;
+    changed = true;
+    token = close;
   }
   return changed;
 }
@@ -1423,6 +1618,33 @@ std::string OidAliasLookup(std::string_view literal, OidAliasType type) {
     case OidAliasType::Namespace:
       return "(SELECT oid FROM duckdb_schemas() WHERE schema_name = " + name + " LIMIT 1)";
     case OidAliasType::Class: {
+      static constexpr std::array<std::pair<std::string_view, uint32_t>, 29> kCatalogOids = {{
+          {"pg_am", 2601},          {"pg_attrdef", 2604},    {"pg_attribute", 1249},
+          {"pg_cast", 2605},        {"pg_class", 1259},      {"pg_collation", 3456},
+          {"pg_constraint", 2606},  {"pg_database", 1262},   {"pg_depend", 2608},
+          {"pg_description", 2609}, {"pg_enum", 3501},       {"pg_extension", 3079},
+          {"pg_index", 2610},       {"pg_inherits", 2611},   {"pg_namespace", 2615},
+          {"pg_opclass", 2616},     {"pg_operator", 2617},   {"pg_policy", 3256},
+          {"pg_proc", 1255},        {"pg_rewrite", 2618},    {"pg_roles", 12000},
+          {"pg_sequence", 2224},    {"pg_settings", 12104},  {"pg_statistic_ext", 3381},
+          {"pg_tables", 12033},     {"pg_tablespace", 1213}, {"pg_trigger", 2620},
+          {"pg_type", 1247},        {"pg_views", 12028},
+      }};
+      std::string decoded_name;
+      std::string_view catalog_name = name;
+      if (DecodeSqlLiteral(literal, SqlLiteralKind::kString, decoded_name)) {
+        catalog_name = decoded_name;
+      }
+      constexpr std::string_view prefix = "pg_catalog.";
+      if (catalog_name.rfind(prefix, 0) == 0) {
+        catalog_name.remove_prefix(prefix.size());
+      }
+      const auto found =
+          std::find_if(kCatalogOids.begin(), kCatalogOids.end(),
+                       [catalog_name](const auto& entry) { return entry.first == catalog_name; });
+      if (found != kCatalogOids.end()) {
+        return "CAST(" + std::to_string(found->second) + " AS BIGINT)";
+      }
       const std::string catalog_lookup =
           "(SELECT catalog_class.oid FROM pg_catalog.pg_class AS catalog_class "
           "JOIN pg_catalog.pg_namespace AS catalog_namespace "
@@ -1468,6 +1690,57 @@ bool RewriteRegistrationCasts(TokenView& tokens) {
     }
     tokens.SetText(index, OidAliasLookup(tokens[index].text, *registration));
     EraseTokens(tokens, index + 1, type);
+    changed = true;
+  }
+  for (size_t index = 0; index < tokens.size(); index++) {
+    if (!IsWordAt(tokens, index, "cast")) {
+      continue;
+    }
+    const size_t open = NextSignificantToken(tokens, index + 1);
+    if (!IsTextAt(tokens, open, "(")) {
+      continue;
+    }
+    const size_t close = tokens.PairOf(open);
+    if (close == SqlTokens::kMissing || !IsTextAt(tokens, close, ")")) {
+      continue;
+    }
+    size_t as_token = SqlTokens::kMissing;
+    for (size_t position = open + 1; position < close; position++) {
+      if (IsTextAt(tokens, position, "(")) {
+        const size_t partner = tokens.PairOf(position);
+        if (partner != SqlTokens::kMissing && partner < close) {
+          position = partner;
+          continue;
+        }
+      }
+      if (IsWordAt(tokens, position, "as")) {
+        as_token = position;
+        break;
+      }
+    }
+    if (as_token == SqlTokens::kMissing) {
+      continue;
+    }
+    size_t type = NextSignificantToken(tokens, as_token + 1);
+    if (IsWordAt(tokens, type, "pg_catalog")) {
+      const size_t dot = NextSignificantToken(tokens, type + 1);
+      if (IsTextAt(tokens, dot, ".")) {
+        type = NextSignificantToken(tokens, dot + 1);
+      }
+    }
+    if (type >= close) {
+      continue;
+    }
+    const auto registration = OidAliasTypeOf(tokens[type].folded);
+    if (!registration) {
+      continue;
+    }
+    const char* function = *registration == OidAliasType::Class  ? "__hyleon_regclass"
+                           : *registration == OidAliasType::Proc ? "__hyleon_regproc"
+                           : *registration == OidAliasType::Type ? "__hyleon_regtype"
+                                                                 : "__hyleon_regnamespace";
+    tokens.SetText(index, function);
+    EraseTokens(tokens, as_token, close - 1);
     changed = true;
   }
   return changed;
@@ -1583,10 +1856,24 @@ std::optional<std::string> RewriteUseSystem(std::string_view sql) {
   }
   const auto target = std::string_view(statement).substr(SkipSpace(statement, 4));
   const auto target_lower = FoldAscii(target);
-  if (target_lower != "system" && target_lower != "system.pg_catalog") {
+  if (target_lower != "system" && target_lower != "system.pg_catalog" &&
+      target_lower != "system.information_schema" && target_lower != "system.main") {
     return std::nullopt;
   }
-  return std::string("SET search_path = system.pg_catalog");
+  const std::string schema = target_lower == "system.information_schema" ? "information_schema"
+                             : target_lower == "system.main"             ? "main"
+                                                                         : "pg_catalog";
+  return "SET search_path = 'system." + schema + "'";
+}
+
+std::optional<std::string> RewriteShowTransactionIsolation(std::string_view sql) {
+  const std::string statement = TrimTrailingSemicolons(sql);
+  const std::string_view trimmed = TrimSpace(statement);
+  if (FoldAscii(trimmed) == "show transaction isolation level" ||
+      FoldAscii(trimmed) == "show session characteristics as transaction isolation level") {
+    return std::string("SHOW transaction_isolation");
+  }
+  return std::nullopt;
 }
 
 std::string RewritePostgresSql(std::string_view sql, RewriteScope scope,
@@ -1601,6 +1888,9 @@ std::string RewritePostgresSql(std::string_view sql, const CopySyntax& syntax, R
                                SqlRewriteErrorOutlet failure) {
   if (sql.empty()) {
     return std::string(sql);
+  }
+  if (const std::optional<std::string> isolation = RewriteShowTransactionIsolation(sql)) {
+    return RewritePostgresSql(*isolation, std::move(scope), failure);
   }
   if (const std::optional<std::string> use_system = RewriteUseSystem(sql)) {
     return RewritePostgresSql(*use_system, std::move(scope), failure);
@@ -1636,7 +1926,14 @@ std::string RewritePostgresSql(std::string_view sql, const CopySyntax& syntax, R
 
   std::vector<bool> dropped(tokens.size(), false);
   const bool settings_changed =
-      RewriteSessionSettings(rewritten_sql, tokens, words, scope, dropped);
+      RewriteSessionSettings(rewritten_sql, tokens, words, scope, dropped, failure);
+  if (failure != nullptr && failure->has_value()) {
+    return {};
+  }
+  const bool set_config_changed = RewriteSetConfigCalls(tokens, scope, dropped, failure);
+  if (failure != nullptr && failure->has_value()) {
+    return {};
+  }
   const bool insert_changed = !words.text.empty() && words.text[0] == "insert" &&
                               TryRewriteOnConflict(tokens, words, scope, dropped);
   if (!words.text.empty() &&
@@ -1644,7 +1941,7 @@ std::string RewritePostgresSql(std::string_view sql, const CopySyntax& syntax, R
     return "SELECT 1";
   }
   if (words.text.empty() || (words.text[0] != "create" && words.text[0] != "alter")) {
-    const bool any_change = changed || settings_changed || insert_changed;
+    const bool any_change = changed || settings_changed || set_config_changed || insert_changed;
     return any_change ? Join(rewritten_sql, tokens, dropped) : std::string(rewritten_sql);
   }
   bool drop_at_commit = false;

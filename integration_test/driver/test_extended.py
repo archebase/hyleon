@@ -104,3 +104,11 @@ async def test_a_command_tag_of_a_transaction_control_is_the_postgresql_word(
     assert await connection.execute("END") == "COMMIT"
     assert await connection.execute("BEGIN") == "BEGIN"
     assert await connection.execute("ABORT") == "ROLLBACK"
+
+
+async def test_an_empty_prepared_statement_produces_no_rows(
+    connection: asyncpg.Connection,
+) -> None:
+    statement = await connection.prepare("")
+    assert await statement.fetch() == []
+    assert await connection.fetch("") == []

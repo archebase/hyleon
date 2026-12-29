@@ -8,6 +8,6 @@
 namespace hyleon::pgwire {
 
 bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_view user,
-                                 std::string& error);
+                                 std::string& error, std::string_view server_version = "16.0");
 
 }

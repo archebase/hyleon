@@ -750,10 +750,9 @@ void CheckDisplayCatalog(duckdb::Connection& connection) {
     REQUIRE(result->Collection().GetValue(0, 0).IsNull());
     REQUIRE((result->Collection().GetValue(0, 1).ToString() == std::string("2")));
 
-    result = Query(connection,
-                   "SELECT schemaname, tablename, attname, null_frac, n_distinct, min_value, "
-                   "max_value FROM pg_catalog.pg_stats");
-    REQUIRE((result->RowCount() == 0));
+    auto missing_stats = connection.Query("SELECT * FROM pg_catalog.pg_stats");
+    REQUIRE((missing_stats != nullptr && missing_stats->HasError()));
+    REQUIRE((missing_stats->GetError().find("pg_stats") != std::string::npos));
 
     result = Query(connection, "SHOW CREATE TABLE hyleon_catalog.main.display_probe");
     REQUIRE((result->RowCount() == 1));
@@ -1075,7 +1074,8 @@ TEST_CASE("catalog views are scoped to the current database", "[pgwire_catalog_c
            "true"));
   REQUIRE((DisplayScalar(connection, "SELECT pg_catalog.pg_table_is_visible(" + home_oid +
                                          ")::VARCHAR") == "false"));
-  REQUIRE((DisplayScalar(connection, "SELECT count(*) FROM pg_catalog.pg_auth_members") == "0"));
+  auto missing_auth_members = connection.Query("SELECT count(*) FROM pg_catalog.pg_auth_members");
+  REQUIRE((missing_auth_members != nullptr && missing_auth_members->HasError()));
   REQUIRE((DisplayScalar(connection,
                          "SELECT count(*) FROM information_schema.columns "
                          "WHERE table_catalog <> current_database()") == "0"));

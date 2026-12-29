@@ -20,6 +20,9 @@ add_library(
   numeric_quotient.cpp
   numeric_quotient_sql.cpp
   pg_compat.cpp
+  pg_setting_value.cpp
+  pg_settings_catalog.cpp
+  pg_system_views.cpp
   protocol.cpp
   scram.cpp
   server.cpp
@@ -27,6 +30,7 @@ add_library(
   session_copy.cpp
   session_extended.cpp
   session_settings.cpp
+  session_settings_validation.cpp
   statement_text.cpp
   temp_file.cpp
   types.cpp
