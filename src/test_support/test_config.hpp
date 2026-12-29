@@ -62,8 +62,7 @@ inline std::optional<T> TestConfigValue(std::string_view section, std::string_vi
 
 }
 
-inline std::optional<std::string> TestConfigString(std::string_view section,
-                                                   std::string_view key) {
+inline std::optional<std::string> TestConfigString(std::string_view section, std::string_view key) {
   return detail::TestConfigValue<std::string>(section, key);
 }
 

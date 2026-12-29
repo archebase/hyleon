@@ -15,6 +15,7 @@ import hyleon
 LOCAL_ROLE = "hyleon"
 LOCAL_PASSWORD = "hyleon-local-password"
 
+
 def _configured_library():
     config = Path(__file__).resolve().parents[3] / "test-config.toml"
     if not config.is_file():
@@ -25,6 +26,7 @@ def _configured_library():
         return None
     value = (data.get("python_sdk") or {}).get("library_path")
     return str(Path(value).expanduser()) if value else None
+
 
 _PREPARED_SYMBOLS = (
     "hyleon_prepare",

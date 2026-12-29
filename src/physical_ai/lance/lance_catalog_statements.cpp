@@ -579,7 +579,7 @@ void HyleonCreateDatabaseFunc(ClientContext& context, TableFunctionInput& data, 
     if (root.empty()) {
       throw InvalidInputException(
           "CREATE DATABASE %s needs a storage location: "
-        "CREATE DATABASE %s LOCATION '<uri>', or set server.default_catalog_location",
+          "CREATE DATABASE %s LOCATION '<uri>', or set server.default_catalog_location",
           bind_data->name, bind_data->name);
     }
     if (!IsSafeLanceDatasetName(bind_data->name)) {

@@ -596,19 +596,16 @@ toml::table RenderDocument(const ServerConfig& config) {
   document.insert_or_assign(
       std::string(config_key::kObjectStorage),
       toml::table{
-          {std::string(config_key::kObjectStorageEndpointUrl),
-           config.object_storage.endpoint_url},
+          {std::string(config_key::kObjectStorageEndpointUrl), config.object_storage.endpoint_url},
           {std::string(config_key::kObjectStorageRegion), config.object_storage.region},
-          {std::string(config_key::kObjectStorageAccessKeyId),
-           config.object_storage.access_key_id},
+          {std::string(config_key::kObjectStorageAccessKeyId), config.object_storage.access_key_id},
           {std::string(config_key::kObjectStorageSecretAccessKey),
            config.object_storage.secret_access_key.empty() ? std::string() : std::string("***")},
           {std::string(config_key::kObjectStorageSessionToken),
            config.object_storage.session_token.empty() ? std::string() : std::string("***")},
           {std::string(config_key::kObjectStoragePathStyleAccess),
            config.object_storage.path_style_access},
-          {std::string(config_key::kObjectStorageAllowHttp),
-           config.object_storage.allow_http}});
+          {std::string(config_key::kObjectStorageAllowHttp), config.object_storage.allow_http}});
   document.insert_or_assign(
       std::string(config_key::kEngine),
       toml::table{

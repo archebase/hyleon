@@ -1518,9 +1518,7 @@ void RegisterLanceLocationCredentials(ClientContext& context, const string& loca
       OnCreateConflict::REPLACE_ON_CONFLICT, SecretPersistType::TRANSACTION);
 }
 
-namespace {
-
-}
+namespace {}
 void RegisterLanceDeploymentCredentials(ClientContext& context, const string& catalog_name,
                                         const string& location) {
   auto resolved_location = LanceNormalizeObjectOpenScheme(location);

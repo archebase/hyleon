@@ -153,15 +153,16 @@ std::vector<std::string> BuildObjectStorageSetupSql(const ObjectStorageConfig& o
     options.emplace_back("endpoint", object_storage.endpoint_url);
   }
   options.emplace_back("virtual_hosted_style_request",
-                        object_storage.path_style_access ? "false" : "true");
+                       object_storage.path_style_access ? "false" : "true");
   if (object_storage.allow_http) {
     options.emplace_back("allow_http", "true");
   }
   if (options.size() == 1) {
     return {};
   }
-  std::string sql = "CREATE OR REPLACE SECRET hyleon_object_store "
-                    "(TYPE lance, PROVIDER config";
+  std::string sql =
+      "CREATE OR REPLACE SECRET hyleon_object_store "
+      "(TYPE lance, PROVIDER config";
   for (const auto& option : options) {
     sql += ", " + option.first + " " + duckdb::SQLString::ToString(option.second);
   }

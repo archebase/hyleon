@@ -25,15 +25,15 @@ double ElapsedMs(Clock::time_point started) {
 }
 
 TEST_CASE("S3 manifest version lookup and open cost", "[fragment_cache_s3_benchmark]") {
-  const std::string uri =
-      hyleon::testing::TestConfigString("s3_benchmark", "uri").value_or("");
+  const std::string uri = hyleon::testing::TestConfigString("s3_benchmark", "uri").value_or("");
   const std::string access_key =
       hyleon::testing::TestConfigString("s3_benchmark", "access_key_id").value_or("");
   const std::string secret_key =
       hyleon::testing::TestConfigString("s3_benchmark", "secret_access_key").value_or("");
   if (uri.empty() || access_key.empty() || secret_key.empty()) {
-    WARN("set s3_benchmark.uri, s3_benchmark.access_key_id and "
-         "s3_benchmark.secret_access_key in test-config.toml to run the S3 benchmark");
+    WARN(
+        "set s3_benchmark.uri, s3_benchmark.access_key_id and "
+        "s3_benchmark.secret_access_key in test-config.toml to run the S3 benchmark");
     return;
   }
   const std::string region =
@@ -42,8 +42,7 @@ TEST_CASE("S3 manifest version lookup and open cost", "[fragment_cache_s3_benchm
       hyleon::testing::TestConfigString("s3_benchmark", "endpoint").value_or("");
   const std::string region_value = region.empty() ? "us-east-1" : region;
   std::string endpoint_value = endpoint.empty() ? "https://s3.example.com" : endpoint;
-  const bool vhost = hyleon::testing::TestConfigBool("s3_benchmark",
-                                                      "virtual_hosted_style_request")
+  const bool vhost = hyleon::testing::TestConfigBool("s3_benchmark", "virtual_hosted_style_request")
                          .value_or(true);
   const std::string vhost_value = vhost ? "true" : "false";
   if (vhost_value == "true") {
