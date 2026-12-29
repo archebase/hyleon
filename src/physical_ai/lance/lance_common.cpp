@@ -10,7 +10,6 @@
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
-#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/table/arrow.hpp"
@@ -420,30 +419,15 @@ struct LanceStorageOptions {
   vector<string> values;
 };
 
-struct LanceCatalogLocation {
-  string name;
-  string location;
-};
-
 namespace {
 
 void NormalizeLanceObjectStoreEndpoint(LanceStorageOptions& options, const string& location);
-LanceStorageOptions LanceEnvironmentStorageOptions();
-string LanceEnvironmentOptionName(const string& name);
 
 LanceStorageOptions LanceLocationStorageOptions(ClientContext& context, const string& path,
                                                 string& out_open_path) {
   LanceResolvedStorageOptions const options(context, path);
   out_open_path = options.OpenPath();
-  if (!options.Keys().empty()) {
-    return {options.Keys(), options.Values()};
-  }
-  auto environment_options = LanceEnvironmentStorageOptions();
-  NormalizeLanceObjectStoreEndpoint(environment_options, out_open_path);
-  for (auto& key : environment_options.keys) {
-    key = LanceEnvironmentOptionName(key);
-  }
-  return environment_options;
+  return {options.Keys(), options.Values()};
 }
 
 }
@@ -1478,32 +1462,6 @@ identifier_map_t<Value> TranslateLanceListingParameters(const LanceStorageOption
   return parameters;
 }
 
-void AppendLanceEnvironmentParameter(LanceStorageOptions& options, const string& lance_name,
-                                     const vector<string>& env_names) {
-  for (const auto& env_name : env_names) {
-    auto value = FileSystem::GetEnvVariable(env_name);
-    if (value.empty()) {
-      continue;
-    }
-    options.keys.push_back(lance_name);
-    options.values.push_back(std::move(value));
-    return;
-  }
-}
-
-LanceStorageOptions LanceEnvironmentStorageOptions() {
-  LanceStorageOptions options;
-  AppendLanceEnvironmentParameter(options, "access_key_id", {"AWS_ACCESS_KEY_ID"});
-  AppendLanceEnvironmentParameter(options, "secret_access_key", {"AWS_SECRET_ACCESS_KEY"});
-  AppendLanceEnvironmentParameter(options, "session_token", {"AWS_SESSION_TOKEN"});
-  AppendLanceEnvironmentParameter(options, "region", {"AWS_REGION", "AWS_DEFAULT_REGION"});
-  AppendLanceEnvironmentParameter(options, "endpoint", {"AWS_ENDPOINT_URL", "AWS_ENDPOINT"});
-  AppendLanceEnvironmentParameter(options, "virtual_hosted_style_request",
-                                  {"AWS_VIRTUAL_HOSTED_STYLE_REQUEST"});
-  AppendLanceEnvironmentParameter(options, "allow_http", {"AWS_ALLOW_HTTP"});
-  return options;
-}
-
 string LanceBucketScope(const string& location) {
   if (!LanceUriHasS3Scheme(location)) {
     return {};
@@ -1561,42 +1519,6 @@ void RegisterLanceLocationCredentials(ClientContext& context, const string& loca
 
 namespace {
 
-string LanceEnvironmentOptionName(const string& name) {
-  static const std::array<std::pair<const char*, const char*>, 6> names = {{
-      {"access_key_id", "aws_access_key_id"},
-      {"secret_access_key", "aws_secret_access_key"},
-      {"session_token", "aws_session_token"},
-      {"region", "aws_region"},
-      {"endpoint", "aws_endpoint"},
-      {"virtual_hosted_style_request", "aws_virtual_hosted_style_request"},
-  }};
-  for (const auto& entry : names) {
-    if (name == entry.first) {
-      return entry.second;
-    }
-  }
-  return name;
-}
-
-void RegisterLanceDeploymentSecret(ClientContext& context, const LanceCatalogLocation& catalog,
-                                   const LanceStorageOptions& options) {
-  vector<string> scope;
-  const auto bucket_scope = LanceBucketScope(catalog.location);
-  if (!bucket_scope.empty()) {
-    scope.push_back(bucket_scope);
-  }
-  scope.push_back(catalog.location);
-  auto secret = make_uniq<KeyValueSecret>(scope, Identifier("lance"), "config",
-                                          Identifier("hyleon_object_store_" + catalog.name));
-  for (idx_t index = 0; index < options.keys.size(); index++) {
-    auto key = Identifier(LanceEnvironmentOptionName(options.keys[index]));
-    StoreSecretValue(*secret, key, Value(options.values[index]));
-  }
-  (void)SecretManager::Get(context).RegisterSecret(
-      CatalogTransaction::GetSystemCatalogTransaction(context), std::move(secret),
-      OnCreateConflict::REPLACE_ON_CONFLICT, SecretPersistType::DEFAULT);
-}
-
 }
 void RegisterLanceDeploymentCredentials(ClientContext& context, const string& catalog_name,
                                         const string& location) {
@@ -1610,13 +1532,6 @@ void RegisterLanceDeploymentCredentials(ClientContext& context, const string& ca
     return;
   }
   auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
-  const bool location_has_its_own_secret =
-      secret_manager.LookupSecret(transaction, resolved_location, "lance").HasMatch();
-  auto options = LanceEnvironmentStorageOptions();
-  if (!location_has_its_own_secret && !options.keys.empty()) {
-    NormalizeLanceObjectStoreEndpoint(options, resolved_location);
-    RegisterLanceDeploymentSecret(context, {catalog_name, resolved_location}, options);
-  }
   string open_location;
   auto file_system_options = LanceLocationStorageOptions(context, resolved_location, open_location);
   if (auto secret = BuildLanceFileSystemSecret(context, open_location, file_system_options,

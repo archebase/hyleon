@@ -78,6 +78,7 @@ std::string BuildGrammarSetupSql(const std::vector<std::string>& extensions) {
 std::vector<std::string> BuildEngineSetupSql(const ServerConfig& config) {
   std::vector<std::string> statements;
   statements.emplace_back("SET GLOBAL allow_community_extensions = false");
+  statements.emplace_back("SET GLOBAL enable_global_s3_configuration = false");
   statements.push_back("SET GLOBAL hyleon_dynamic_library_path = " +
                        duckdb::SQLString::ToString(config.engine.dynamic_library_path));
   statements.push_back("SET GLOBAL hyleon_default_catalog = " +
@@ -134,6 +135,62 @@ std::vector<std::string> BuildCacheSetupSql(const CacheConfig& cache) {
               std::to_string(cache.writer_cache_max_entries)};
 }
 
+std::vector<std::string> BuildObjectStorageSetupSql(const ObjectStorageConfig& object_storage) {
+  std::vector<std::pair<std::string, std::string>> options;
+  if (!object_storage.access_key_id.empty()) {
+    options.emplace_back("access_key_id", object_storage.access_key_id);
+  }
+  if (!object_storage.secret_access_key.empty()) {
+    options.emplace_back("secret_access_key", object_storage.secret_access_key);
+  }
+  if (!object_storage.session_token.empty()) {
+    options.emplace_back("session_token", object_storage.session_token);
+  }
+  if (!object_storage.region.empty()) {
+    options.emplace_back("region", object_storage.region);
+  }
+  if (!object_storage.endpoint_url.empty()) {
+    options.emplace_back("endpoint", object_storage.endpoint_url);
+  }
+  options.emplace_back("virtual_hosted_style_request",
+                        object_storage.path_style_access ? "false" : "true");
+  if (object_storage.allow_http) {
+    options.emplace_back("allow_http", "true");
+  }
+  if (options.size() == 1) {
+    return {};
+  }
+  std::string sql = "CREATE OR REPLACE SECRET hyleon_object_storage "
+                    "(TYPE lance, PROVIDER config";
+  for (const auto& option : options) {
+    sql += ", " + option.first + " " + duckdb::SQLString::ToString(option.second);
+  }
+  sql += ")";
+  std::string s3_sql = "CREATE OR REPLACE SECRET hyleon_object_storage_s3 (TYPE s3";
+  if (!object_storage.access_key_id.empty()) {
+    s3_sql += ", KEY_ID " + duckdb::SQLString::ToString(object_storage.access_key_id);
+  }
+  if (!object_storage.secret_access_key.empty()) {
+    s3_sql += ", SECRET " + duckdb::SQLString::ToString(object_storage.secret_access_key);
+  }
+  if (!object_storage.session_token.empty()) {
+    s3_sql += ", SESSION_TOKEN " + duckdb::SQLString::ToString(object_storage.session_token);
+  }
+  if (!object_storage.region.empty()) {
+    s3_sql += ", REGION " + duckdb::SQLString::ToString(object_storage.region);
+  }
+  if (!object_storage.endpoint_url.empty()) {
+    s3_sql += ", ENDPOINT " + duckdb::SQLString::ToString(object_storage.endpoint_url);
+  }
+  s3_sql += ", URL_STYLE " +
+            duckdb::SQLString::ToString(object_storage.path_style_access ? "path" : "vhost");
+  if (object_storage.allow_http) {
+    s3_sql += ", USE_SSL false";
+  }
+  s3_sql += ")";
+  return {std::move(sql), std::move(s3_sql)};
+}
+
 duckdb::shared_ptr<duckdb::DuckDB> OpenEngine(const ServerConfig& config) {
   duckdb::DBConfig engine_config;
   hyleon::pgwire::RegisterCompatibilitySettings(engine_config);
@@ -166,6 +223,9 @@ void ConfigureConnection(duckdb::Connection& bootstrap, const ServerConfig& conf
   std::string error;
   if (!RunStatements(bootstrap, BuildEngineSetupSql(config), error)) {
     throw std::runtime_error("could not configure the query engine: " + error);
+  }
+  if (!RunStatements(bootstrap, BuildObjectStorageSetupSql(config.object_storage), error)) {
+    throw std::runtime_error("could not configure the object storage: " + error);
   }
   if (!RunStatements(bootstrap, BuildCacheSetupSql(config.cache), error)) {
     throw std::runtime_error("could not configure the cache options: " + error);

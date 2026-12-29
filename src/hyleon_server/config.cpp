@@ -339,6 +339,28 @@ void ReadCache(const toml::table& root, ServerConfig& config, const std::string&
                  config.cache.writer_cache_max_entries, path);
 }
 
+void ReadObjectStorage(const toml::table& root, ServerConfig& config, const std::string& path) {
+  const auto* table = Section(root, config_key::kObjectStorage, path);
+  if (table == nullptr) {
+    return;
+  }
+  RejectUnknownKeys(*table, config_key::kObjectStorage, config_key::kObjectStorageKeys, path);
+  Assign(*table, config_key::kObjectStorage, config_key::kObjectStorageEndpointUrl,
+         config.object_storage.endpoint_url, path);
+  Assign(*table, config_key::kObjectStorage, config_key::kObjectStorageRegion,
+         config.object_storage.region, path);
+  Assign(*table, config_key::kObjectStorage, config_key::kObjectStorageAccessKeyId,
+         config.object_storage.access_key_id, path);
+  Assign(*table, config_key::kObjectStorage, config_key::kObjectStorageSecretAccessKey,
+         config.object_storage.secret_access_key, path);
+  Assign(*table, config_key::kObjectStorage, config_key::kObjectStorageSessionToken,
+         config.object_storage.session_token, path);
+  Assign(*table, config_key::kObjectStorage, config_key::kObjectStoragePathStyleAccess,
+         config.object_storage.path_style_access, path);
+  Assign(*table, config_key::kObjectStorage, config_key::kObjectStorageAllowHttp,
+         config.object_storage.allow_http, path);
+}
+
 void ReadServerless(const toml::table& root, ServerConfig& config, const std::string& path) {
   const auto* table = Section(root, config_key::kServerless, path);
   if (table == nullptr) {
@@ -731,6 +753,22 @@ toml::table RenderDocument(const ServerConfig& config) {
            config.cache.writer_cache_max_entries},
       }});
   document.insert_or_assign(
+      std::string(config_key::kObjectStorage),
+      toml::table{
+          {std::string(config_key::kObjectStorageEndpointUrl),
+           config.object_storage.endpoint_url},
+          {std::string(config_key::kObjectStorageRegion), config.object_storage.region},
+          {std::string(config_key::kObjectStorageAccessKeyId),
+           config.object_storage.access_key_id},
+          {std::string(config_key::kObjectStorageSecretAccessKey),
+           config.object_storage.secret_access_key.empty() ? std::string() : std::string("***")},
+          {std::string(config_key::kObjectStorageSessionToken),
+           config.object_storage.session_token.empty() ? std::string() : std::string("***")},
+          {std::string(config_key::kObjectStoragePathStyleAccess),
+           config.object_storage.path_style_access},
+          {std::string(config_key::kObjectStorageAllowHttp),
+           config.object_storage.allow_http}});
+  document.insert_or_assign(
       std::string(config_key::kServerless),
       toml::table{
           {std::string(config_key::kServerlessEnabled), config.serverless.enabled},
@@ -799,6 +837,7 @@ ServerConfig LoadConfigFile(const std::string& path) {
   ReadTransaction(root, config, path);
   ReadEngine(root, config, path);
   ReadCache(root, config, path);
+  ReadObjectStorage(root, config, path);
   ReadServerless(root, config, path);
   config.serverless.worker.metadata_dsn = config.metadata.dsn;
   Validate(config, path);

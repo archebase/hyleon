@@ -46,7 +46,6 @@ def test_execute_alias_and_ddl_empty_table(local_connection):
 
 def test_connection_closes_and_context_manager(tmp_path, library_path):
     with hyleon.connect(
-        profile="local",
         metadata_path=str(tmp_path / "meta.duckdb"),
         temp_directory=str(tmp_path / "tmp"),
         threads=1,

@@ -3,7 +3,7 @@
 The public surface is deliberately small:
 
     import hyleon
-    con = hyleon.connect(profile="local")
+    con = hyleon.connect()
     table = con.sql("SELECT 1 AS answer")
     con.close()
 

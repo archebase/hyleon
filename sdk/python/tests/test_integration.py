@@ -1,36 +1,51 @@
 """Integration checks against a real Hyleon deployment.
 
-Skipped unless HYLEON_INTEGRATION=1 and HYLEON_METADATA_DSN are set.
-Set HYLEON_INTEGRATION_CATALOG to check a catalog resolved from the metadata store.
+Enabled by the [python_sdk_integration] section in test-config.toml at the
+repository root.
 """
 
-import os
+from pathlib import Path
+import tomllib
 
 import pytest
 
 import hyleon
 
+
+def _load_integration_settings():
+    config = Path(__file__).resolve().parents[3] / "test-config.toml"
+    if not config.is_file():
+        return None
+    try:
+        data = tomllib.loads(config.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    section = data.get("python_sdk_integration") or {}
+    if not section.get("enabled") or not section.get("metadata_dsn"):
+        return None
+    return section
+
+
+_INTEGRATION = _load_integration_settings()
+
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
-        os.environ.get("HYLEON_INTEGRATION") != "1",
-        reason="set HYLEON_INTEGRATION=1 to run integration checks",
-    ),
-    pytest.mark.skipif(
-        not os.environ.get("HYLEON_METADATA_DSN"),
-        reason="set HYLEON_METADATA_DSN to reach the PostgreSQL metadata store",
+        _INTEGRATION is None,
+        reason="configure [python_sdk_integration] in test-config.toml to run integration checks",
     ),
 ]
 
 
 def test_metadata_catalog_is_visible(library_path):
-    catalog = os.environ.get("HYLEON_INTEGRATION_CATALOG")
+    settings = _INTEGRATION
+    catalog = settings.get("catalog")
     catalogs = [{"name": catalog}] if catalog else None
     connection = hyleon.connect(
-        metadata_dsn=os.environ["HYLEON_METADATA_DSN"],
+        metadata_dsn=settings["metadata_dsn"],
         catalogs=catalogs,
-        role=os.environ.get("HYLEON_INTEGRATION_ROLE", "hyleon"),
-        password=os.environ.get("HYLEON_INTEGRATION_PASSWORD"),
+        role=settings.get("role", "hyleon"),
+        password=settings.get("password"),
         library_path=library_path,
     )
     try:
@@ -42,7 +57,7 @@ def test_metadata_catalog_is_visible(library_path):
             assert tables.num_rows > 0
         else:
             assert connection.sql("SELECT 1 AS ok").to_pylist() == [{"ok": 1}]
-        statement = os.environ.get("HYLEON_INTEGRATION_SQL")
+        statement = settings.get("sql")
         if statement:
             result = connection.sql(statement)
             assert result.num_rows >= 0

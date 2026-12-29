@@ -182,10 +182,12 @@ Key points:
 All three formats use the engine FileSystem; writing to S3 is configured the same way as writing
 parquet to S3 with DuckDB:
 
-- Environment variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, plus
-  `DUCKDB_S3_ENDPOINT=<endpoint>` and `DUCKDB_S3_USE_SSL=true`; `CREATE SECRET (TYPE s3, ...)` also
-  works.
-- S3-compatible object storage uses virtual-hosted style by default; do not set `s3_url_style=path`.
+- Configure the `[object_storage]` section of the Hyleon configuration file (`endpoint_url`,
+  `region`, `access_key_id`, `secret_access_key`, `path_style_access`, `allow_http`); the server and
+  Python SDK register the S3 secret from that section and disable DuckDB's environment-variable S3
+  discovery. `CREATE SECRET (TYPE s3, ...)` also works.
+- S3-compatible object storage uses virtual-hosted style by default; set `path_style_access = true`
+  for path-style access.
 - Credentials for reading a Lance catalog are separate (catalog configuration / Lance secret) and do
   not affect the COPY target.
 

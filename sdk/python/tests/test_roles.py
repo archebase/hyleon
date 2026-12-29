@@ -10,7 +10,6 @@ def _connect(
     tmp_path, library_path, metadata, role=LOCAL_ROLE, password=LOCAL_PASSWORD, catalogs=None
 ):
     return hyleon.connect(
-        profile="local",
         metadata_path=str(metadata),
         temp_directory=str(tmp_path / "tmp"),
         threads=1,
@@ -22,19 +21,15 @@ def _connect(
     )
 
 
-def test_missing_role_or_password_is_rejected(tmp_path, monkeypatch):
-    monkeypatch.delenv("HYLEON_PASSWORD", raising=False)
-    monkeypatch.delenv("HYLEON_ROLE", raising=False)
+def test_missing_role_or_password_is_rejected(tmp_path):
     metadata = tmp_path / "metadata.duckdb"
     with pytest.raises(hyleon.ConfigurationError, match="password"):
         hyleon.connect(
-            profile="local",
             metadata_path=str(metadata),
             temp_directory=str(tmp_path / "tmp"),
         )
     with pytest.raises(hyleon.ConfigurationError, match="role"):
         hyleon.connect(
-            profile="local",
             metadata_path=str(metadata),
             temp_directory=str(tmp_path / "tmp"),
             role="",

@@ -18,7 +18,7 @@ DIST_INFO = "hyleon_python-0.1.0.dist-info"
 PAYLOAD = "hyleon_python-0.1.0.data/purelib/hyleon"
 PAYLOAD_FILES = {
     f"{PAYLOAD}/__init__.py": b"__version__ = '0.1.0'\n",
-    f"{PAYLOAD}/profiles.toml": b"timeout = 1\n",
+    f"{PAYLOAD}/hyleon.toml": b"timeout = 1\n",
     f"{PAYLOAD}/lib/libhyleon.so": b"\x7fELF-hyleon",
     f"{PAYLOAD}/lib/libduckdb.so": b"\x7fELF-duckdb",
 }

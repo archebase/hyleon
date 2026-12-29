@@ -38,6 +38,16 @@ struct CacheConfig {
   int64_t writer_cache_max_entries = 16;
 };
 
+struct ObjectStorageConfig {
+  std::string endpoint_url;
+  std::string region;
+  std::string access_key_id;
+  std::string secret_access_key;
+  std::string session_token;
+  bool path_style_access = false;
+  bool allow_http = false;
+};
+
 struct CatalogConfig {
   std::string name;
   std::string location;
@@ -69,6 +79,7 @@ struct ServerConfig {
   EngineConfig engine;
   TransactionConfig transaction;
   CacheConfig cache;
+  ObjectStorageConfig object_storage;
   ServerlessConfig serverless;
 };
 
@@ -81,6 +92,7 @@ inline constexpr std::string_view kEngine = "engine";
 inline constexpr std::string_view kTransaction = "transaction";
 inline constexpr std::string_view kCache = "cache";
 inline constexpr std::string_view kServerless = "serverless";
+inline constexpr std::string_view kObjectStorage = "object_storage";
 
 inline constexpr std::string_view kServerHost = "host";
 inline constexpr std::string_view kServerPort = "port";
@@ -126,8 +138,21 @@ inline constexpr std::string_view kSessionTimezone = "timezone";
 constexpr std::array<std::string_view, 2> kSessionKeys = {
     {kSessionServerVersion, kSessionTimezone}};
 
-constexpr std::array<std::string_view, 9> kSections = {
-    {kServer, kAuth, kMetadata, kCatalog, kSession, kEngine, kTransaction, kCache, kServerless}};
+constexpr std::array<std::string_view, 10> kSections = {
+    {kServer, kAuth, kMetadata, kCatalog, kSession, kEngine, kTransaction, kCache, kServerless,
+     kObjectStorage}};
+
+inline constexpr std::string_view kObjectStorageEndpointUrl = "endpoint_url";
+inline constexpr std::string_view kObjectStorageRegion = "region";
+inline constexpr std::string_view kObjectStorageAccessKeyId = "access_key_id";
+inline constexpr std::string_view kObjectStorageSecretAccessKey = "secret_access_key";
+inline constexpr std::string_view kObjectStorageSessionToken = "session_token";
+inline constexpr std::string_view kObjectStoragePathStyleAccess = "path_style_access";
+inline constexpr std::string_view kObjectStorageAllowHttp = "allow_http";
+constexpr std::array<std::string_view, 7> kObjectStorageKeys = {
+    {kObjectStorageEndpointUrl, kObjectStorageRegion, kObjectStorageAccessKeyId,
+     kObjectStorageSecretAccessKey, kObjectStorageSessionToken, kObjectStoragePathStyleAccess,
+     kObjectStorageAllowHttp}};
 
 inline constexpr std::string_view kServerlessEnabled = "enabled";
 inline constexpr std::string_view kServerlessKubernetes = "kubernetes";

@@ -25,7 +25,6 @@ def test_reopen_catalog_read_only_without_catalog_id(tmp_path, library_path, pre
     lake = tmp_path / "exp.lance"
     metadata = tmp_path / "metadata.duckdb"
     first = hyleon.connect(
-        profile="local",
         metadata_path=str(metadata),
         temp_directory=str(tmp_path / "tmp"),
         threads=1,
@@ -39,7 +38,6 @@ def test_reopen_catalog_read_only_without_catalog_id(tmp_path, library_path, pre
         first.close()
 
     second = hyleon.connect(
-        profile="local",
         metadata_path=str(metadata),
         temp_directory=str(tmp_path / "tmp"),
         threads=1,

@@ -73,6 +73,16 @@ void RequireEveryKeyServer(const hyleon::ServerConfig& config) {
   REQUIRE((config.transaction.gc_task_claim_seconds == 45));
 }
 
+void RequireEveryKeyObjectStorage(const hyleon::ServerConfig& config) {
+  REQUIRE((config.object_storage.endpoint_url == "https://tos-s3.example.invalid"));
+  REQUIRE((config.object_storage.region == "cn-beijing"));
+  REQUIRE((config.object_storage.access_key_id == "AKEXAMPLE"));
+  REQUIRE((config.object_storage.secret_access_key == "SKEXAMPLE"));
+  REQUIRE((config.object_storage.session_token == "TOKENEXAMPLE"));
+  REQUIRE(config.object_storage.path_style_access);
+  REQUIRE(config.object_storage.allow_http);
+}
+
 void RequireDefaultMetadata(const hyleon::ServerConfig& config,
                             const std::filesystem::path& state) {
   REQUIRE(config.default_catalog.empty());
@@ -281,6 +291,7 @@ TEST_CASE("every key a deployment can set", "[server_config]") {
 
   RequireEveryKeyServer(config);
   RequireEveryKeyEngine(config, temp_directory);
+  REQUIRE((config.object_storage.endpoint_url.empty()));
   REQUIRE(config.serverless.enabled);
   REQUIRE((config.serverless.coordinator.kubeconfig == "/tmp/kubeconfig"));
   REQUIRE((config.serverless.coordinator.api_server == "https://kube.example"));
@@ -295,6 +306,22 @@ TEST_CASE("every key a deployment can set", "[server_config]") {
   REQUIRE((config.serverless.worker.batch_size == 8));
   REQUIRE((config.serverless.worker.task_timeout_ms == 1500));
   REQUIRE((config.serverless.worker.idle_timeout_ms == 5000));
+}
+
+TEST_CASE("every object storage key a deployment can set", "[server_config]") {
+  const std::string text =
+      "[metadata]\npath = \"" + (ScratchDirectory() / "object-storage.duckdb").string() +
+      "\"\n[object_storage]\nendpoint_url = \"https://tos-s3.example.invalid\"\n"
+      "region = \"cn-beijing\"\naccess_key_id = \"AKEXAMPLE\"\n"
+      "secret_access_key = \"SKEXAMPLE\"\nsession_token = \"TOKENEXAMPLE\"\n"
+      "path_style_access = true\nallow_http = true\n";
+  const hyleon::ServerConfig config =
+      hyleon::LoadConfigFile(Write("object-storage.toml", text));
+  RequireEveryKeyObjectStorage(config);
+  const std::string rendered = hyleon::RenderConfig(config);
+  REQUIRE((rendered.find("AKEXAMPLE") != std::string::npos));
+  REQUIRE((rendered.find("SKEXAMPLE") == std::string::npos));
+  REQUIRE((rendered.find("TOKENEXAMPLE") == std::string::npos));
 }
 
 TEST_CASE("the server bounds a deployment can set", "[server_config]") {

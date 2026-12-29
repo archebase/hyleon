@@ -63,6 +63,17 @@ secret_access_key = "..."
 region = "us-east-1"
 endpoint = "https://s3.example.com"
 virtual_hosted_style_request = true
+
+[python_sdk]
+library_path = "/path/to/libhyleon.so"
+
+[python_sdk_integration]
+enabled = true
+metadata_dsn = "postgresql://hyleon@localhost/hyleon"
+catalog = "analytics"
+role = "hyleon"
+password = "..."
+sql = "SELECT 1"
 ```
 
 ## Lint configuration

@@ -29,7 +29,6 @@ def test_unknown_column_raises_binder_exception(local_connection):
 def test_missing_library_raises_native_library_error():
     with pytest.raises(hyleon.NativeLibraryError) as caught:
         hyleon.connect(
-            profile="local",
             library_path="/nonexistent/libhyleon.so",
             metadata_path="/tmp/hyleon-python-test/metadata.duckdb",
             temp_directory="/tmp/hyleon-python-test/tmp",

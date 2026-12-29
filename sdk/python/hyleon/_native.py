@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-import os
 from pathlib import Path
 
 import pyarrow as pa
@@ -83,12 +82,7 @@ _LIBC.free.restype = None
 
 def default_library_paths():
     """Candidate libhyleon.so files, most specific first."""
-    paths = []
-    value = os.environ.get("HYLEON_LIBHYLEON_PATH")
-    if value:
-        paths.append(Path(value).expanduser())
-    paths.append(Path(__file__).resolve().parent / "lib" / "libhyleon.so")
-    return paths
+    return [Path(__file__).resolve().parent / "lib" / "libhyleon.so"]
 
 
 def find_library(explicit=None):
@@ -101,9 +95,9 @@ def find_library(explicit=None):
     raise NativeLibraryError(
         "cannot find libhyleon.so; looked at: "
         + looked
-        + ". Set HYLEON_LIBHYLEON_PATH to the library built by the Hyleon SDK build "
-        "(hyleon/hyleon.h + libhyleon.so from the Hyleon CI package), or install the "
-        "hyleon-python wheel that bundles it."
+        + ". Pass library_path=... to connect() with the library built by the Hyleon SDK "
+        "build (hyleon/hyleon.h + libhyleon.so), or install the hyleon-python wheel that "
+        "bundles it."
     )
 
 
