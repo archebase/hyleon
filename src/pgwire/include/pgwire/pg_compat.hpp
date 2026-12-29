@@ -51,8 +51,12 @@ struct RewriteScope {
   std::vector<TempTableAtCommit>* tables_at_commit = nullptr;
   std::string* error = nullptr;
   std::function<std::vector<std::string>(const std::string&)> table_columns = nullptr;
+  std::function<std::optional<SqlRewriteFailure>(std::string_view, std::string_view, bool,
+                                                 std::string&)>
+      set_config = nullptr;
   DomainRegistry* domains = nullptr;
   std::vector<DomainChange>* domain_changes = nullptr;
+  std::function<std::optional<std::string>(std::string_view)> setting_value = nullptr;
 };
 
 std::string RewritePostgresSql(std::string_view sql, RewriteScope scope,

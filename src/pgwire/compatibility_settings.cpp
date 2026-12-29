@@ -8,6 +8,7 @@
 #include <string>
 
 #include "pgwire/bool_text.hpp"
+#include "session_internal.hpp"
 
 namespace hyleon::pgwire {
 namespace {
@@ -26,6 +27,24 @@ void RegisterCompatibilitySettings(duckdb::DBConfig& config) {
   config.AddExtensionOption(
       "jit", "PostgreSQL compatibility: JIT compilation, which this server does not have",
       duckdb::LogicalType::VARCHAR, duckdb::Value("off"), SetJit);
+  for (const auto& definition : SettingDefinitions()) {
+    if (definition.owner != SettingOwner::kSession || definition.name.empty()) {
+      continue;
+    }
+    if (EqualFold(definition.name, "TimeZone") || EqualFold(definition.name, "search_path") ||
+        EqualFold(definition.name, "jit")) {
+      continue;
+    }
+    const duckdb::Identifier identifier(std::string(definition.name));
+    if (duckdb::DBConfig::GetOptionByName(identifier)) {
+      continue;
+    }
+    const std::string description = definition.description.empty()
+                                        ? std::string("PostgreSQL compatibility parameter")
+                                        : std::string(definition.description);
+    config.AddExtensionOption(identifier, description, duckdb::LogicalType::VARCHAR,
+                              duckdb::Value(EffectiveSettingDefault(definition)));
+  }
 }
 
 }

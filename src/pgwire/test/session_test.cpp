@@ -410,7 +410,7 @@ TEST_CASE("a session shows every parameter it lists in SHOW ALL", "[pgwire_sessi
   REQUIRE(SqlStateOf(session, "SET default_transaction_read_only = on").empty());
 
   const auto listed = ListedSettings(session);
-  REQUIRE((listed.size() == 18));
+  REQUIRE((listed.size() == 364));
   for (const auto& setting : listed) {
     INFO(setting.name);
     REQUIRE((TextOf(session, "SHOW " + setting.name) == setting.value));
@@ -2864,7 +2864,7 @@ TEST_CASE("extended protocol refuses an ALL settings statement with words after 
   RunExtended(client, session, shown, "ext_all_words_show", "SHOW ALL;");
   REQUIRE(shown.ErrorSqlState().empty());
   REQUIRE((shown.CommandTag() == "SHOW"));
-  REQUIRE((shown.MessageCount('D') == 18));
+  REQUIRE((shown.MessageCount('D') == 364));
   RecordingSink reset;
   RunExtended(client, session, reset, "ext_all_words_reset", "RESET ALL;");
   REQUIRE(reset.ErrorSqlState().empty());

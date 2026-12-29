@@ -178,7 +178,8 @@ void ConfigureConnection(duckdb::Connection& bootstrap, const ServerConfig& conf
                      error)) {
     throw std::runtime_error("could not configure the metadata store: " + error);
   }
-  if (!hyleon::pgwire::InstallCatalogCompatibility(bootstrap, owner, error)) {
+  if (!hyleon::pgwire::InstallCatalogCompatibility(bootstrap, owner, error,
+                                                   config.wire.server_version)) {
     throw std::runtime_error("could not install the PostgreSQL catalog compatibility entries: " +
                              error);
   }

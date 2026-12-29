@@ -148,6 +148,7 @@ private:
           writes(other.writes),
           truncate_statement(other.truncate_statement),
           session_variable(other.session_variable),
+          empty_query(other.empty_query),
           copy_out(other.copy_out),
           copy_in(other.copy_in) {
       text = StatementText(sql);
@@ -167,6 +168,7 @@ private:
         writes = other.writes;
         truncate_statement = other.truncate_statement;
         session_variable = other.session_variable;
+        empty_query = other.empty_query;
         copy_out = other.copy_out;
         copy_in = other.copy_in;
         text = StatementText(sql);
@@ -189,6 +191,7 @@ private:
     bool writes = false;
     bool truncate_statement = false;
     bool session_variable = false;
+    bool empty_query = false;
     bool copy_out = false;
     bool copy_in = false;
   };
@@ -271,6 +274,7 @@ private:
     kShowSetting,
     kRefusedSetting,
     kSetSetting,
+    kUnknownSetting,
   };
   struct SessionStatementAnalysis {
     SessionStatementKind kind = SessionStatementKind::kNotHandled;
@@ -294,6 +298,14 @@ private:
   SessionStatementOutcome TrySessionOption(std::string_view sql, MessageSink& sink,
                                            std::vector<std::vector<std::string>>* rows = nullptr);
   bool ApplySessionSetting(std::string_view setting, const std::string& value, MessageSink& sink);
+  bool ValidateAndStoreSessionSetting(std::string_view setting, const std::string& value,
+                                      std::string& failure_sqlstate, std::string& failure_message);
+  void SyncEngineSessionSetting(std::string_view name, const std::string& value) const;
+  void SyncStartupSessionSettings();
+  [[nodiscard]] std::string DisplayedSessionSetting(std::string_view name) const;
+  [[nodiscard]] bool SessionIsSuperuser() const;
+  bool TrySetConfig(std::string_view name, std::string_view value, bool is_local,
+                    std::string& result, std::string& sqlstate, std::string& message);
   void RememberTransactionSetting(std::string_view setting, std::string previous,
                                   std::optional<std::string> session_value);
   void RememberEngineTransactionSetting(std::string_view setting, std::string previous,

@@ -35,8 +35,10 @@ FROM pg_catalog.pg_attribute
 WHERE attrelid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = 'display_t') AND attnum > 0
 ORDER BY attnum;
 
--- ANALYZE does not collect or store column statistics, so pg_stats stays empty.
-SELECT count(*) = 0 AS pg_stats_is_empty FROM pg_catalog.pg_stats;
+-- ANALYZE does not collect or store column statistics, so pg_stats is not provided.
+\set VERBOSITY sqlstate
+SELECT count(*) FROM pg_catalog.pg_stats;
+\set VERBOSITY default
 
 -- A dropped object leaves the standard view and stays visible in the extension view.
 DROP TABLE display_s.display_t;

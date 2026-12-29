@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -63,6 +64,13 @@ struct RelationDisplay {
   std::string endpoint;
 };
 
+struct TableOidDisplay {
+  std::string catalog_name;
+  std::string schema_name;
+  std::string table_name;
+  int64_t table_id = 0;
+};
+
 struct TableColumnDisplay {
   std::string catalog_name;
   std::string schema_name;
@@ -114,6 +122,16 @@ public:
   }
   virtual std::vector<PrivilegeDisplay> ListObjectPrivileges(duckdb::ClientContext&,
                                                              const std::string&, int64_t) {
+    return {};
+  }
+
+  virtual std::vector<TableOidDisplay> ListTableOids(duckdb::ClientContext& context) {
+    (void)context;
+    return {};
+  }
+
+  virtual std::vector<int64_t> ListIndexedTableIds(duckdb::ClientContext& context) {
+    (void)context;
     return {};
   }
 

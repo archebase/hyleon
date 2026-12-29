@@ -1,5 +1,6 @@
 #include "pgwire/session.hpp"
 
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <duckdb/common/enums/statement_type.hpp>
@@ -21,6 +22,15 @@
 namespace hyleon::pgwire {
 
 namespace {
+
+bool IsEmptyQuerySql(std::string_view sql) {
+  for (const unsigned char character : sql) {
+    if (character != ';' && !std::isspace(character)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 std::optional<std::string> CapacityError(size_t count, std::string_view objects, size_t limit) {
   if (count < limit) {
@@ -90,6 +100,17 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
     return;
   }
   Statement statement;
+  if (IsEmptyQuerySql(message.sql)) {
+    statement.sql = message.sql;
+    statement.empty_query = true;
+    statements_[message.name] = std::make_shared<Statement>(std::move(statement));
+    if (message.name.empty()) {
+      portals_.erase(std::string());
+    }
+    AppendParseComplete(out_);
+    internal::SendReply(out_, sink);
+    return;
+  }
   if (copy_outcome == CopyParseOutcome::Accepted) {
     statement.sql = message.sql;
     statement.text = StatementText(message.sql);
@@ -270,6 +291,12 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
   const StatementPtr statement = portal->statement;
   if (!RejectIfFailedTransaction(statement->text, sink)) {
     extended_failed_ = true;
+    return;
+  }
+  if (statement->empty_query) {
+    portal->started = true;
+    portal->exhausted = true;
+    AppendEmptyQueryResponse(out_);
     return;
   }
   if (!portal->started && SkipRedundantTransactionControl(statement->text)) {
