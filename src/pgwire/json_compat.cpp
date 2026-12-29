@@ -18,6 +18,7 @@
 #include "duckdb/parser/sql_statement.hpp"
 #include "pgwire/ascii_case.hpp"
 #include "pgwire/errors.hpp"
+#include "pgwire/internal_catalog.hpp"
 #include "pgwire/numeric_text.hpp"
 #include "pgwire/whitespace.hpp"
 #include "sql_escapes.hpp"
@@ -351,7 +352,8 @@ std::vector<Edit> ArrayTableEdits(const SqlTokens& tokens, const std::string& sq
         sql.substr(tokens.items[i + 1].end, tokens.items[close].begin - tokens.items[i + 1].end);
     std::string replacement = "unnest";
     replacement.append(between)
-        .append("pg_catalog.__hyleon_json_array_values(")
+        .append(hyleon::internal::HelperFunctionSql("__hyleon_json_array_values"))
+        .append("(")
         .append(argument)
         .append("))");
     if (!has_alias) {
@@ -451,7 +453,8 @@ std::vector<Edit> OperatorEdits(const SqlTokens& tokens, const std::string& sql,
       continue;
     }
     std::string replacement =
-        path ? "pg_catalog.__hyleon_jsonb_path((" : "pg_catalog.jsonb_exists((";
+        path ? hyleon::internal::HelperFunctionSql("__hyleon_jsonb_path") + "(("
+             : "pg_catalog.jsonb_exists((";
     replacement.append(lhs).append("),(").append(rhs).append("))");
     edits.push_back(
         Edit{tokens.items[left].begin, tokens.items[end - 1].end, std::move(replacement)});

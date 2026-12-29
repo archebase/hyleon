@@ -19,6 +19,7 @@
 #include "duckdb/parser/parser_options.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 #include "pgwire/ascii_case.hpp"
+#include "pgwire/internal_catalog.hpp"
 #include "pgwire/numeric_text.hpp"
 #include "sql_tokens.hpp"
 
@@ -657,9 +658,9 @@ std::optional<Replacement> MatchSumProjection(const SqlTokens& tokens, size_t be
       tokens.items[begin].begin, tokens.items[end - 1].end,
       ReplacePreservingComments(
           tokens, {tokens.items[begin].begin, tokens.items[end - 1].end}, {{begin, divide}},
-          "pg_catalog.__hyleon_sum_numeric_quotient((" + RangeSql(tokens, {begin, divide}) +
-              "), CAST(" + divisor->sql + " AS DECIMAL(18,0)), " +
-              std::to_string(divisor->original_scale) + ")")};
+          hyleon::internal::HelperFunctionSql("__hyleon_sum_numeric_quotient") + "((" +
+              RangeSql(tokens, {begin, divide}) + "), CAST(" + divisor->sql +
+              " AS DECIMAL(18,0)), " + std::to_string(divisor->original_scale) + ")")};
 }
 
 std::optional<std::string> IntegralTextOperand(const SqlTokens& tokens, SqlRange range) {
@@ -753,8 +754,13 @@ std::optional<Replacement> MatchIntegralDifference(const SqlTokens& tokens, size
     return std::nullopt;
   }
   const size_t scale = divisor->coefficient.size() - 1;
-  std::string text = "decimal_division(CAST((pg_catalog.__hyleon_integral_numeric((";
-  text.append(*a).append(")) - pg_catalog.__hyleon_integral_numeric((").append(*b);
+  std::string text = "decimal_division(CAST((" +
+                     hyleon::internal::HelperFunctionSql("__hyleon_integral_numeric") + "((";
+  text.append(*a)
+      .append(")) - ")
+      .append(hyleon::internal::HelperFunctionSql("__hyleon_integral_numeric"))
+      .append("((")
+      .append(*b);
   text.append("))) AS DECIMAL(").append(std::to_string(38 - scale));
   text.append(",0)), CAST(").append(divisor->sql).append(" AS DECIMAL(");
   text.append(std::to_string(divisor->precision)).append(",0)), ");

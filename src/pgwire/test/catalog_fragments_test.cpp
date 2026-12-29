@@ -2,6 +2,7 @@
 #include "fragment_cache_internal.hpp"
 #include "pg_compat_fixture.hpp"
 #include "pgwire/catalog_display.hpp"
+#include "pgwire/internal_catalog.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -35,7 +36,7 @@ using hyleon::pgwire::WriteFragmentCacheWithCas;
 
 duckdb::unique_ptr<duckdb::QueryResult> RunSql(duckdb::Connection& connection,
                                                const std::string& sql) {
-  auto result = connection.Query(sql);
+  auto result = connection.Query(hyleon::internal::QualifyHelperSql(sql));
   if (result == nullptr || result->HasError()) {
     FAIL("statement failed: " << sql << ": "
                               << (result == nullptr ? std::string("no result")

@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <utility>
 #include "lance_statement_grammar.hpp"
+#include "pgwire/internal_catalog.hpp"
 
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -70,6 +71,13 @@ Expr Not(Expr child) {
 
 Expr Function(const char* name, vector<Expr> arguments) {
   return make_uniq<FunctionExpression>(Identifier(name), std::move(arguments));
+}
+
+Expr HelperFunction(const char* name, vector<Expr> arguments) {
+  return make_uniq<FunctionExpression>(
+      QualifiedName(Identifier(hyleon::internal::kHelperCatalogName),
+                    Identifier(hyleon::internal::kHelperSchemaName), Identifier(name)),
+      std::move(arguments));
 }
 
 Expr OperatorFunction(const char* name, vector<Expr> arguments) {
@@ -302,13 +310,13 @@ unique_ptr<SelectStatement> ShowIndexes(const vector<string>& parts) {
     vector<Expr> arguments;
     arguments.push_back(Column("range", "indexes"));
     arguments.push_back(StringValue(field));
-    return Function("__hyleon_index_text", std::move(arguments));
+    return HelperFunction("__hyleon_index_text", std::move(arguments));
   };
   auto bigint_field = [](const char* field) {
     vector<Expr> arguments;
     arguments.push_back(Column("range", "indexes"));
     arguments.push_back(StringValue(field));
-    return Function("__hyleon_index_bigint", std::move(arguments));
+    return HelperFunction("__hyleon_index_bigint", std::move(arguments));
   };
   vector<Expr> list;
   list.push_back(Aliased(text_field("index_name"), "index_name"));
@@ -330,7 +338,7 @@ unique_ptr<SelectStatement> ShowIndexes(const vector<string>& parts) {
   }
   vector<Expr> range_arguments;
   range_arguments.push_back(IntegerValue(0));
-  range_arguments.push_back(Function("__hyleon_index_count", vector<Expr>()));
+  range_arguments.push_back(HelperFunction("__hyleon_index_count", vector<Expr>()));
   auto node =
       MakeSelect(std::move(list), TableFunction("range", std::move(range_arguments), "indexes"),
                  And(std::move(where)));
@@ -362,10 +370,7 @@ unique_ptr<SelectStatement> ShowCreateTable(const vector<string>& parts) {
   create_arguments.push_back(schema_expression->Copy());
   create_arguments.push_back(table_expression->Copy());
   list.push_back(
-      Aliased(make_uniq<FunctionExpression>(QualifiedName(Identifier(), Identifier("pg_catalog"),
-                                                          Identifier("__hyleon_create_table")),
-                                            std::move(create_arguments)),
-              "create_sql"));
+      Aliased(HelperFunction("__hyleon_create_table", std::move(create_arguments)), "create_sql"));
   vector<Expr> where;
   where.push_back(Equal(Column("object_type", "relations"), StringValue("table")));
   where.push_back(Equal(Column("state", "relations"), StringValue("live")));

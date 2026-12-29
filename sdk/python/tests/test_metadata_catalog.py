@@ -40,5 +40,6 @@ def test_setup_attaches_registry_catalog_by_name():
     )
     statements = []
     connection._run_setup = statements.append
+    connection._authenticate = lambda: None
     connection._setup()
     assert any("HYLEON_CATALOG_NAME 'ego'" in statement for statement in statements)

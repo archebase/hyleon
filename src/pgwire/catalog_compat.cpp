@@ -65,14 +65,14 @@ void ResolveBareNumeric(duckdb::ResolveScalarFunctionTypesInput& input) {
   input.GetBoundFunction().SetReturnType(target);
 }
 
-void CreateBareNumeric(duckdb::CatalogTransaction transaction, duckdb::SchemaCatalogEntry& schema) {
+void CreateBareNumeric(duckdb::CatalogTransaction transaction,
+                       [[maybe_unused]] duckdb::SchemaCatalogEntry& schema) {
   duckdb::ScalarFunction function(duckdb::Identifier("__hyleon_numeric"),
                                   {duckdb::LogicalType::ANY}, duckdb::LogicalType::DECIMAL(18, 3),
                                   duckdb::ScalarFunction::NopFunction);
   function.SetResolveTypesCallback(ResolveBareNumeric);
   duckdb::CreateScalarFunctionInfo info(function);
-  PrepareInternalEntry(info, schema, "__hyleon_numeric");
-  schema.CreateFunction(transaction, info);
+  hyleon::internal::RegisterHelperFunction(*transaction.db, info, "__hyleon_numeric");
 }
 
 void CreatePgCatalogType(duckdb::CatalogTransaction transaction, duckdb::SchemaCatalogEntry& schema,
@@ -85,8 +85,9 @@ void CreatePgCatalogType(duckdb::CatalogTransaction transaction, duckdb::SchemaC
 void CreatePgCatalogParsedMacro(duckdb::CatalogTransaction transaction,
                                 duckdb::SchemaCatalogEntry& schema, const std::string& name,
                                 const std::string& definition) {
+  const std::string qualified = hyleon::internal::QualifyHelperSql(definition);
   auto parser = duckdb::Parser::GetBuiltinParser();
-  parser.ParseQuery("CREATE MACRO __dummy__" + definition);
+  parser.ParseQuery("CREATE MACRO __dummy__" + qualified);
   if (parser.statements.size() != 1 ||
       parser.statements[0]->type != duckdb::StatementType::CREATE_STATEMENT) {
     throw std::runtime_error("could not parse the definition of " + name);
@@ -94,6 +95,10 @@ void CreatePgCatalogParsedMacro(duckdb::CatalogTransaction transaction,
   auto& statement = parser.statements[0]->Cast<duckdb::CreateStatement>();
   auto info = duckdb::unique_ptr_cast<duckdb::CreateInfo, duckdb::CreateMacroInfo>(
       std::move(statement.info));
+  if (hyleon::internal::IsHelperName(name)) {
+    hyleon::internal::RegisterHelperFunction(*transaction.db, *info, name);
+    return;
+  }
   PrepareInternalEntry(*info, schema, name);
   schema.CreateFunction(transaction, *info);
 }
@@ -1204,8 +1209,7 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
 
         entry = "__hyleon_sum_numeric_quotient";
         duckdb::CreateScalarFunctionInfo quotient_info(IntegralSumQuotientFunction());
-        PrepareInternalEntry(quotient_info, schema, entry);
-        schema.CreateFunction(transaction, quotient_info);
+        hyleon::internal::RegisterHelperFunction(*transaction.db, quotient_info, entry);
 
         const std::string owner = user.empty() ? "hyleon" : std::string(user);
 
@@ -1219,7 +1223,11 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
 
         for (const auto& macro : kScalarMacros) {
           entry = macro.name;
-          CreatePgCatalogMacro(transaction, schema, macro.name, macro.definition);
+          if (hyleon::internal::IsHelperName(macro.name)) {
+            CreatePgCatalogParsedMacro(transaction, schema, macro.name, macro.definition);
+          } else {
+            CreatePgCatalogMacro(transaction, schema, macro.name, macro.definition);
+          }
         }
         entry = "to_regtype";
         CreatePgCatalogMacro(
@@ -1264,8 +1272,7 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
             "pg_catalog.pg_constraint AS con WHERE con.oid = constraint_oid LIMIT 1)");
         entry = "__hyleon_regclass";
         duckdb::CreateScalarFunctionInfo regclass_info(RegclassScalarFunction());
-        PrepareInternalEntry(regclass_info, schema, entry);
-        schema.CreateFunction(transaction, regclass_info);
+        hyleon::internal::RegisterHelperFunction(*transaction.db, regclass_info, entry);
         entry = "__hyleon_regtype";
         CreatePgCatalogMacro(
             transaction, schema, "__hyleon_regtype",
@@ -1358,14 +1365,23 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
         CreateInternalView(transaction, schema, "pg_settings", PgSettingsViewSelect());
 
         entry = "pg_roles";
-        CreateInternalView(transaction, schema, "pg_roles",
-                           "SELECT r.id::BIGINT AS oid, r.name AS rolname, "
-                           "r.superuser AS rolsuper, true AS rolinherit, "
-                           "false AS rolcreaterole, false AS rolcreatedb, "
-                           "r.can_login AS rolcanlogin, false AS rolreplication, "
-                           "-1::INTEGER AS rolconnlimit, '********' AS rolpassword, "
-                           "NULL::TIMESTAMPTZ AS rolvaliduntil, false AS rolbypassrls, "
-                           "NULL::VARCHAR[] AS rolconfig FROM pg_catalog.__hyleon_roles() AS r");
+        CreateInternalView(
+            transaction, schema, "pg_roles",
+            "SELECT r.id::BIGINT AS oid, r.name AS rolname, "
+            "r.superuser AS rolsuper, true AS rolinherit, "
+            "false AS rolcreaterole, false AS rolcreatedb, "
+            "r.can_login AS rolcanlogin, false AS rolreplication, "
+            "-1::INTEGER AS rolconnlimit, '********' AS rolpassword, "
+            "NULL::TIMESTAMPTZ AS rolvaliduntil, false AS rolbypassrls, "
+            "NULL::VARCHAR[] AS rolconfig FROM pg_catalog.__hyleon_roles() AS r "
+            "UNION ALL SELECT 1::BIGINT AS oid, " +
+                duckdb::SQLString(owner) +
+                " AS rolname, false AS rolsuper, true AS rolinherit, "
+                "false AS rolcreaterole, false AS rolcreatedb, true AS rolcanlogin, "
+                "false AS rolreplication, -1::INTEGER AS rolconnlimit, '********' AS rolpassword, "
+                "NULL::TIMESTAMPTZ AS rolvaliduntil, false AS rolbypassrls, "
+                "NULL::VARCHAR[] AS rolconfig WHERE NOT EXISTS "
+                "(SELECT 1 FROM pg_catalog.__hyleon_roles())");
         entry = "pg_group";
         CreateInternalView(transaction, schema, "pg_group",
                            "SELECT g.name AS groname, g.id::BIGINT AS grosysid, "

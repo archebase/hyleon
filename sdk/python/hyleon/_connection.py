@@ -6,7 +6,12 @@ import contextlib
 from pathlib import Path
 
 from . import _native
-from ._errors import HyleonError, InvalidInputException, error_from_message
+from ._errors import (
+    ConfigurationError,
+    HyleonError,
+    InvalidInputException,
+    error_from_message,
+)
 from ._params import placeholder_count, validate_params
 from ._profiles import apply_s3_environment, resolve_config
 
@@ -217,7 +222,6 @@ class Connection:
                 _attach_statement(
                     catalog, resolve_catalog_name=config.metadata_backend == "postgres"
                 )
-            )
             )
 
     def _run_setup(self, statement):

@@ -64,7 +64,7 @@ void SeedIndexFragments(PlanFixture& fixture, const std::string& database,
 
 std::string TableFragmentIds(PlanFixture& fixture, const std::string& database) {
   auto result = fixture.Db().Query(
-      "SELECT CAST(fragments AS VARCHAR) FROM __test_table_list "
+      "SELECT CAST(fragments AS VARCHAR) FROM test_table_list "
       "WHERE catalog_name = '" +
       database + "'");
   REQUIRE_FALSE(result->HasError());
@@ -77,7 +77,7 @@ std::vector<std::string> IndexFragmentIds(PlanFixture& fixture, const std::strin
                                           const std::string& index_name) {
   auto result = fixture.Db().Query(
       "SELECT CAST(covered_fragments AS VARCHAR), CAST(uncovered_fragments AS VARCHAR) "
-      "FROM __test_index_list WHERE catalog_name = '" +
+      "FROM test_index_list WHERE catalog_name = '" +
       database + "' AND index_name = '" + index_name + "'");
   REQUIRE_FALSE(result->HasError());
   auto rows = hyleon::testing::Rows(*result);

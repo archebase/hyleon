@@ -3952,14 +3952,11 @@ void RegisterLanceScan(ExtensionLoader& loader) {
   auto& db = loader.GetDatabaseInstance();
   auto& manager = DatabaseManager::Get(db);
   const auto internal_catalog = LanceInternalCatalogName(db);
-  if (manager.GetDatabase(Identifier(internal_catalog))) {
+  const bool scan_catalog_exists = manager.GetDatabase(Identifier(internal_catalog)) != nullptr;
+  hyleon::internal::EnsureHiddenCatalog(db, internal_catalog);
+  hyleon::internal::EnsureHiddenCatalog(db, hyleon::internal::kHelperCatalogName);
+  if (scan_catalog_exists) {
     return;
-  }
-  auto connection = Connection::CreateInternal(db);
-  auto attached = connection.Query("ATTACH ':memory:' AS \"" + internal_catalog +
-                                   "\" (HIDDEN true, READ_ONLY false)");
-  if (attached->HasError()) {
-    throw IOException(attached->GetError());
   }
   auto database = manager.GetDatabase(Identifier(internal_catalog));
   if (!database) {

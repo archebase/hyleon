@@ -59,21 +59,21 @@ TEST_CASE("CREATE INDEX modes mirror manifest coverage into metadata", "[increme
   RequireCreateIndexSuccess(db, "CREATE INDEX idx ON inc.public.events USING BTREE (id)", "create");
 
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __test_index_list WHERE index_name = 'idx' "
+                       "SELECT count(*) FROM test_index_list WHERE index_name = 'idx' "
                        "AND dataset_version > 0 AND rows_indexed = 4 AND size_bytes >= 0 "
                        "AND len(uncovered_fragments) = 0") == 1));
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __test_table_list WHERE table_name = "
+                       "SELECT count(*) FROM test_table_list WHERE table_name = "
                        "'events' AND dataset_version > 0 AND len(fragments) >= 1") == 1));
 
   Execute(db, "INSERT INTO inc.public.events VALUES (5, 'e')");
   RequireCreateIndexSuccess(
       db,
       "CREATE INDEX idx WITH (mode = 'append') FROM (SELECT unnest(uncovered_fragments) AS "
-      "fragment_id FROM __test_index_list WHERE index_name = 'idx')",
+      "fragment_id FROM test_index_list WHERE index_name = 'idx')",
       "append");
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __test_index_list WHERE index_name = 'idx' "
+                       "SELECT count(*) FROM test_index_list WHERE index_name = 'idx' "
                        "AND len(uncovered_fragments) = 0 AND rows_indexed = 5") == 1));
 
   RequireCreateIndexSuccess(db, "CREATE INDEX idx WITH (mode = 'append')", "append");
@@ -106,20 +106,20 @@ TEST_CASE("CREATE INDEX append with an explicit fragment query", "[incremental_i
   RequireCreateIndexSuccess(db,
                             "CREATE INDEX partial_idx ON inc.public.events USING BTREE (id) "
                             "WITH (mode = 'append', max_rows_per_segment = 1) FROM (SELECT "
-                            "unnest(fragments) AS fragment_id FROM __test_table_list "
+                            "unnest(fragments) AS fragment_id FROM test_table_list "
                             "WHERE table_name = 'events' ORDER BY 1 LIMIT 1)",
                             "append");
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __test_index_list WHERE index_name = 'partial_idx' "
+                       "SELECT count(*) FROM test_index_list WHERE index_name = 'partial_idx' "
                        "AND len(covered_fragments) >= 1 AND len(uncovered_fragments) >= 1") == 1));
 
   RequireCreateIndexSuccess(
       db,
       "CREATE INDEX partial_idx WITH (mode = 'append') FROM (SELECT unnest(uncovered_fragments) "
-      "FROM __test_index_list WHERE index_name = 'partial_idx')",
+      "FROM test_index_list WHERE index_name = 'partial_idx')",
       "append");
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __test_index_list WHERE index_name = 'partial_idx' "
+                       "SELECT count(*) FROM test_index_list WHERE index_name = 'partial_idx' "
                        "AND len(uncovered_fragments) = 0 AND rows_indexed = 3") == 1));
 
   RequireErrorContains(
@@ -143,7 +143,7 @@ TEST_CASE("CREATE INDEX definition doubles quotes in names and params", "[increm
       db,
       R"sql(CREATE INDEX idx ON inc.public.events USING INVERTED (label) WITH (params = '{"custom_stop_words": ["it''s"]}'))sql",
       "create");
-  REQUIRE((ScalarCount(db, R"sql(SELECT count(*) FROM __test_index_list
+  REQUIRE((ScalarCount(db, R"sql(SELECT count(*) FROM test_index_list
           WHERE definition =
           'CREATE INDEX "idx" ON "public"."events" USING INVERTED (label) WITH (params = ''{"custom_stop_words": ["it''''s"]}'')')sql") ==
            1));
@@ -215,18 +215,18 @@ TEST_CASE("CREATE INDEX stores one canonical index type for every USING spelling
   RequireCreateIndexSuccess(db, "CREATE INDEX art_idx ON inc.public.events USING art (id)",
                             "create");
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __test_index_list WHERE index_name = "
+                       "SELECT count(*) FROM test_index_list WHERE index_name = "
                        "'art_idx' AND index_type = 'BTREE'") == 1));
 
   RequireCreateIndexSuccess(db, "CREATE INDEX lower_idx ON inc.public.events USING \"btree\" (id)",
                             "create");
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __test_index_list WHERE index_name = "
+                       "SELECT count(*) FROM test_index_list WHERE index_name = "
                        "'lower_idx' AND index_type = 'BTREE'") == 1));
 
   RequireCreateIndexSuccess(
       db, "CREATE INDEX inverted_idx ON inc.public.events USING \"inverted\" (label)", "create");
   REQUIRE((ScalarCount(db,
-                       "SELECT count(*) FROM __test_index_list WHERE index_name = "
+                       "SELECT count(*) FROM test_index_list WHERE index_name = "
                        "'inverted_idx' AND index_type = 'INVERTED'") == 1));
 }

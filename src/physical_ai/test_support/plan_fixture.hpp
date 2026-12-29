@@ -4,6 +4,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/query_result.hpp"
+#include "pgwire/internal_catalog.hpp"
 #include "physical_ai_extension.hpp"
 
 #include <filesystem>
@@ -102,9 +103,12 @@ public:
     Execute(Db(), create_table_sql);
   }
 
+  // Test-only views for unit tests; product code never installs them.
   void InstallIndexListViews() {
-    Execute(Db(),
-            "CREATE VIEW __test_index_list AS "
+    Execute(
+        Db(),
+        hyleon::internal::QualifyHelperSql(
+            "CREATE VIEW test_index_list AS "
             "SELECT CAST(__hyleon_index_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
             "CAST(__hyleon_index_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
             "CAST(__hyleon_index_text(index, 'table_name') AS VARCHAR) AS table_name, "
@@ -123,9 +127,11 @@ public:
             "CAST(__hyleon_index_text(index, 'metadata') AS VARCHAR) AS metadata, "
             "__hyleon_index_fragments(index, 'covered_fragments') AS covered_fragments, "
             "__hyleon_index_fragments(index, 'uncovered_fragments') AS uncovered_fragments "
-            "FROM range(0, __hyleon_index_count()) AS indexes(index)");
-    Execute(Db(),
-            "CREATE VIEW __test_table_list AS "
+            "FROM range(0, __hyleon_index_count()) AS indexes(index)"));
+    Execute(
+        Db(),
+        hyleon::internal::QualifyHelperSql(
+            "CREATE VIEW test_table_list AS "
             "SELECT CAST(__hyleon_table_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
             "CAST(__hyleon_table_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
             "CAST(__hyleon_table_text(index, 'table_name') AS VARCHAR) AS table_name, "
@@ -133,7 +139,7 @@ public:
             "CAST(__hyleon_table_text(index, 'location') AS VARCHAR) AS location, "
             "CAST(__hyleon_table_bigint(index, 'dataset_version') AS BIGINT) AS dataset_version, "
             "__hyleon_table_fragments(index) AS fragments "
-            "FROM range(0, __hyleon_table_count()) AS indexes(index)");
+            "FROM range(0, __hyleon_table_count()) AS indexes(index)"));
   }
 
   void Reopen(const std::string& engine_file = std::string(),

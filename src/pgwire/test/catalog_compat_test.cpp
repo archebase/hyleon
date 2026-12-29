@@ -1074,8 +1074,8 @@ TEST_CASE("catalog views are scoped to the current database", "[pgwire_catalog_c
            "true"));
   REQUIRE((DisplayScalar(connection, "SELECT pg_catalog.pg_table_is_visible(" + home_oid +
                                          ")::VARCHAR") == "false"));
-  auto missing_auth_members = connection.Query("SELECT count(*) FROM pg_catalog.pg_auth_members");
-  REQUIRE((missing_auth_members != nullptr && missing_auth_members->HasError()));
+  auto auth_members = connection.Query("SELECT count(*) FROM pg_catalog.pg_auth_members");
+  REQUIRE((auth_members != nullptr && !auth_members->HasError()));
   REQUIRE((DisplayScalar(connection,
                          "SELECT count(*) FROM information_schema.columns "
                          "WHERE table_catalog <> current_database()") == "0"));

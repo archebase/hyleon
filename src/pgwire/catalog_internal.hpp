@@ -14,6 +14,7 @@
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "pgwire/errors.hpp"
+#include "pgwire/internal_catalog.hpp"
 
 namespace hyleon::pgwire {
 
@@ -44,8 +45,16 @@ inline void PrepareInternalEntry(duckdb::CreateInfo& info, duckdb::SchemaCatalog
 inline void CreatePgCatalogMacro(duckdb::CatalogTransaction transaction,
                                  duckdb::SchemaCatalogEntry& schema, const std::string& name,
                                  const std::string& definition) {
-  const duckdb::DefaultMacro macro{"pg_catalog", name.c_str(), definition.c_str()};
+  const std::string qualified = hyleon::internal::QualifyHelperSql(definition);
+  const duckdb::DefaultMacro macro{"pg_catalog", name.c_str(), qualified.c_str()};
   auto info = duckdb::DefaultFunctionGenerator::CreateInternalMacroInfo(macro);
+  if (hyleon::internal::IsHelperName(name)) {
+    if (!transaction.db) {
+      throw duckdb::InternalException("helper macro registration needs a database instance");
+    }
+    hyleon::internal::RegisterHelperFunction(*transaction.db, *info, name);
+    return;
+  }
   PrepareInternalEntry(*info, schema, name);
   schema.CreateFunction(transaction, *info);
 }
@@ -53,11 +62,12 @@ inline void CreatePgCatalogMacro(duckdb::CatalogTransaction transaction,
 inline void CreateInternalView(duckdb::CatalogTransaction transaction,
                                duckdb::SchemaCatalogEntry& schema, const std::string& name,
                                const std::string& select_sql) {
+  const std::string qualified = hyleon::internal::QualifyHelperSql(select_sql);
   duckdb::CreateViewInfo info;
   PrepareInternalEntry(info, schema, name);
-  info.sql = "CREATE VIEW " + schema.name.GetIdentifierName() + "." + name + " AS " + select_sql;
+  info.sql = "CREATE VIEW " + schema.name.GetIdentifierName() + "." + name + " AS " + qualified;
   auto parser = duckdb::Parser::GetBuiltinParser();
-  info.query = duckdb::CreateViewInfo::ParseSelect(parser, select_sql);
+  info.query = duckdb::CreateViewInfo::ParseSelect(parser, qualified);
   info.binding_mode = duckdb::CreateViewBindingMode::SKIP_BINDING;
   schema.CreateView(transaction, info);
 }

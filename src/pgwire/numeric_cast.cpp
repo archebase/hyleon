@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "pgwire/errors.hpp"
+#include "pgwire/internal_catalog.hpp"
 
 namespace hyleon::pgwire {
 namespace {
@@ -238,7 +239,9 @@ void RenderCastMatch(const SqlTokens& tokens, std::string_view sql, const CastMa
   out += ReplacePreservingComments(
       tokens, {tokens.items[match.begin].begin, tokens.items[match.finish].end},
       {SqlRange{match.inside_begin, match.inside_end}},
-      std::string("(pg_catalog.__hyleon_numeric(").append(inner).append("))"));
+      std::string("(" + hyleon::internal::HelperFunctionSql("__hyleon_numeric") + "(")
+          .append(inner)
+          .append("))"));
 }
 
 void RenderCastRange(const SqlTokens& tokens, std::string_view sql, size_t first, size_t last,

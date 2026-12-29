@@ -225,13 +225,13 @@ def test_embedded_pg_catalog_exposes_roles_acl_and_privilege_helpers(tmp_path, l
         superuser.sql("GRANT CONNECT ON DATABASE exp TO analyst")
         superuser.sql("GRANT SELECT ON TABLE exp.s.t TO readers")
         rows = superuser.sql(
-            "SELECT id, name FROM __hyleon_role_list() ORDER BY id"
+            "SELECT oid AS id, rolname AS name FROM pg_catalog.pg_roles ORDER BY oid"
         ).to_pylist()
         ids = {row["name"]: int(row["id"]) for row in rows}
         membership_ids = [
             int(row["id"])
             for row in superuser.sql(
-                "SELECT id FROM __hyleon_role_member_list()"
+                "SELECT oid AS id FROM pg_catalog.pg_auth_members"
             ).to_pylist()
         ]
     finally:

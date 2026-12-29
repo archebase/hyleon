@@ -1,17 +1,14 @@
 #pragma once
 
-#include <cstdint>
-#include <string>
-
-#include "duckdb/main/database.hpp"
+#include "pgwire/internal_catalog.hpp"
 
 namespace duckdb {
 
-inline constexpr const char* kLanceInternalSchemaName = "main";
-inline constexpr const char* kLanceScanFunctionName = "__lance_scan";
+inline constexpr const char* kLanceInternalSchemaName = hyleon::internal::kScanSchemaName;
+inline constexpr const char* kLanceScanFunctionName = hyleon::internal::kScanFunctionName;
 
 inline std::string LanceInternalCatalogName(DatabaseInstance& db) {
-  return "__hyleon_internal_" + std::to_string(reinterpret_cast<std::uintptr_t>(&db));
+  return hyleon::internal::CatalogName(db);
 }
 
 }  // namespace duckdb

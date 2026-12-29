@@ -1,4 +1,6 @@
 #include "auth_functions.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "pgwire/internal_catalog.hpp"
 
 #include "access_control.hpp"
 
@@ -287,13 +289,22 @@ TableFunction MakeAuthTableFunction(const char* name, vector<LogicalType> argume
 
 }
 void RegisterAuthFunctions(duckdb::ExtensionLoader& loader) {
-  loader.RegisterFunction(
+  auto& db = loader.GetDatabaseInstance();
+  auto register_hidden = [&](const char* name, TableFunction function) {
+    duckdb::CreateTableFunctionInfo info(std::move(function));
+    hyleon::internal::RegisterHelperFunction(db, info, name);
+  };
+  register_hidden(
+      "__hyleon_role_list",
       MakeAuthTableFunction("__hyleon_role_list", {}, RoleListFunc, RoleListBind, RoleListInit));
-  loader.RegisterFunction(MakeAuthTableFunction("__hyleon_role_member_list", {}, RoleMemberListFunc,
-                                                RoleMemberListBind, RoleMemberListInit));
-  loader.RegisterFunction(MakeAuthTableFunction("__hyleon_privilege_list", {}, PrivilegeListFunc,
-                                                PrivilegeListBind, PrivilegeListInit));
-  loader.RegisterFunction(
+  register_hidden("__hyleon_role_member_list",
+                  MakeAuthTableFunction("__hyleon_role_member_list", {}, RoleMemberListFunc,
+                                        RoleMemberListBind, RoleMemberListInit));
+  register_hidden("__hyleon_privilege_list",
+                  MakeAuthTableFunction("__hyleon_privilege_list", {}, PrivilegeListFunc,
+                                        PrivilegeListBind, PrivilegeListInit));
+  register_hidden(
+      "__hyleon_bootstrap_role",
       MakeAuthTableFunction("__hyleon_bootstrap_role", {LogicalType::VARCHAR, LogicalType::VARCHAR},
                             BootstrapRoleFunc, BootstrapRoleBind, BootstrapRoleInit));
 }

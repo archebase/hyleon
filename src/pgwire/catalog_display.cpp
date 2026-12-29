@@ -299,23 +299,28 @@ duckdb::ScalarFunction MakeLoadedRowCountFunction(const char* name,
       }};
 }
 
-void CreateDisplayScalar(duckdb::CatalogTransaction transaction, duckdb::SchemaCatalogEntry& schema,
+void CreateDisplayScalar(duckdb::CatalogTransaction transaction,
+                         [[maybe_unused]] duckdb::SchemaCatalogEntry& schema,
                          const std::string& name, duckdb::ScalarFunction function) {
   function.SetVolatile();
+  if (!transaction.db) {
+    throw duckdb::InternalException("display helper registration needs a database instance");
+  }
   duckdb::CreateScalarFunctionInfo info(std::move(function));
-  PrepareInternalEntry(info, schema, name);
-  schema.CreateFunction(transaction, info);
+  hyleon::internal::RegisterHelperFunction(*transaction.db, info, name);
 }
 
 void CreateDisplayTableFunction(duckdb::CatalogTransaction transaction,
-                                duckdb::SchemaCatalogEntry& schema, const std::string& name,
-                                duckdb::TableFunction function) {
+                                [[maybe_unused]] duckdb::SchemaCatalogEntry& schema,
+                                const std::string& name, duckdb::TableFunction function) {
+  if (!transaction.db) {
+    throw duckdb::InternalException("display helper registration needs a database instance");
+  }
   duckdb::CreateTableFunctionInfo info(std::move(function));
-  PrepareInternalEntry(info, schema, name);
-  schema.CreateTableFunction(transaction, info);
+  hyleon::internal::RegisterHelperFunction(*transaction.db, info, name);
 }
 
-bool Probe(duckdb::Connection& connection, const char* sql) {
+bool Probe(duckdb::Connection& connection, const std::string& sql) {
   auto result = connection.Query(sql);
   return result != nullptr && !result->HasError();
 }
@@ -374,7 +379,8 @@ const char* const kHyleonTableViewSelect =
     "FROM range(0, __hyleon_table_count()) AS indexes(index)";
 
 std::string IndexSourceSelect(duckdb::Connection& connection) {
-  if (Probe(connection, "SELECT __hyleon_index_count()")) {
+  if (Probe(connection,
+            "SELECT " + hyleon::internal::HelperFunctionSql("__hyleon_index_count") + "()")) {
     return kIndexListSelect;
   }
   return kEmptyIndexSelect;

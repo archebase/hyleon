@@ -10,6 +10,7 @@
 #include "physical_ai_extension.hpp"
 
 #include "pgwire/catalog_compat.hpp"
+#include "pgwire/internal_catalog.hpp"
 #include "pgwire/pg_compat.hpp"
 #include "pgwire/session.hpp"
 #include "pgwire_test_support.hpp"
@@ -27,7 +28,7 @@ inline std::string Rewrite(const std::string& sql, const RewriteScope& scope,
 
 inline duckdb::unique_ptr<duckdb::QueryResult> Query(duckdb::Connection& connection,
                                                      const std::string& sql) {
-  const auto rewritten = Rewrite(sql);
+  const auto rewritten = hyleon::internal::QualifyHelperSql(Rewrite(sql));
   auto result = connection.Query(rewritten);
   std::string detail;
   if (result == nullptr) {

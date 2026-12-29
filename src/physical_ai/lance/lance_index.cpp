@@ -39,6 +39,7 @@
 #include "metadata/metadata_store.hpp"
 #include "parser_extension_plan.hpp"
 #include "pgwire/ascii_case.hpp"
+#include "pgwire/internal_catalog.hpp"
 #include "pgwire/sql_quote.hpp"
 #include "positional_arguments.hpp"
 #include "string_util.hpp"
@@ -716,9 +717,9 @@ ScalarFunction MakeLanceIndexFragmentsFunction(const char* name, bool table_mode
 }
 
 void RegisterLanceIndexScalar(ExtensionLoader& loader, ScalarFunction function) {
+  const auto name = function.name.GetIdentifierName();
   CreateScalarFunctionInfo info(std::move(function));
-  info.internal = true;
-  loader.RegisterFunction(std::move(info));
+  hyleon::internal::RegisterHelperFunction(loader.GetDatabaseInstance(), info, name);
 }
 
 TableFunction LanceDropIndexNamedTableFunction() {

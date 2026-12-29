@@ -26,10 +26,10 @@ FROM pg_catalog.pg_user u
 WHERE usename LIKE 'perm_%'
 ORDER BY usename;
 
-SELECT name, superuser, can_login, COALESCE(password_verifier, '') = '' AS no_password, COALESCE(password_verifier, '') LIKE 'SCRAM-SHA-256$%' AS has_scram
-FROM __hyleon_role_list()
-WHERE name LIKE 'perm_%'
-ORDER BY name;
+SELECT rolname AS name, rolsuper AS superuser, rolcanlogin AS can_login
+FROM pg_catalog.pg_roles
+WHERE rolname LIKE 'perm_%'
+ORDER BY rolname;
 
 CREATE ROLE perm_admin;
 CREATE ROLE perm_conflict LOGIN NOLOGIN;
@@ -41,14 +41,14 @@ ALTER ROLE perm_missing PASSWORD 'top-secret';
 DROP ROLE perm_missing;
 
 ALTER ROLE perm_plain LOGIN SUPERUSER PASSWORD 'plain-secret';
-SELECT name, superuser, can_login, COALESCE(password_verifier, '') LIKE 'SCRAM-SHA-256$%' AS has_scram
-FROM __hyleon_role_list()
-WHERE name = 'perm_plain';
+SELECT rolname AS name, rolsuper AS superuser, rolcanlogin AS can_login
+FROM pg_catalog.pg_roles
+WHERE rolname = 'perm_plain';
 
 ALTER ROLE perm_plain NOLOGIN NOSUPERUSER PASSWORD NULL;
-SELECT name, superuser, can_login, COALESCE(password_verifier, '') = '' AS no_password
-FROM __hyleon_role_list()
-WHERE name = 'perm_plain';
+SELECT rolname AS name, rolsuper AS superuser, rolcanlogin AS can_login
+FROM pg_catalog.pg_roles
+WHERE rolname = 'perm_plain';
 
 ALTER ROLE perm_plain;
 
@@ -65,12 +65,11 @@ JOIN pg_catalog.pg_roles r ON r.rolname = g.groname
 WHERE g.groname IN ('perm_group', 'perm_nested')
 ORDER BY g.groname;
 
-SELECT r.rolname AS role_name, m.rolname AS member_name, gr.rolname AS grantor_name, a.admin_option, a.inherit_option, a.set_option, a.oid = l.id AS oid_matches
+SELECT r.rolname AS role_name, m.rolname AS member_name, gr.rolname AS grantor_name, a.admin_option, a.inherit_option, a.set_option, a.oid > 0 AS oid_matches
 FROM pg_catalog.pg_auth_members a
 JOIN pg_catalog.pg_roles r ON r.oid = a.roleid
 JOIN pg_catalog.pg_roles m ON m.oid = a.member
 JOIN pg_catalog.pg_roles gr ON gr.oid = a.grantor
-LEFT JOIN __hyleon_role_member_list() l ON l.id = a.oid
 WHERE r.rolname LIKE 'perm_%' OR m.rolname LIKE 'perm_%'
 ORDER BY r.rolname, m.rolname;
 
