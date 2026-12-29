@@ -4,7 +4,6 @@
 #include <span>
 #include <string>
 
-#include "hyleon/env.hpp"
 #include "pgwire/ascii_case.hpp"
 
 namespace hyleon {
@@ -15,8 +14,7 @@ void PrintUsage(std::string_view program, std::ostream& out) {
   out << "usage: " << program
       << " [--config PATH] [--role coordinator|worker] [--print-config] [--version]\n"
       << "\n"
-      << "  --config PATH   TOML configuration file (default: $HYLEON_SERVER_CONFIG or"
-         " hyleon.toml)\n"
+      << "  --config PATH   TOML configuration file (default: hyleon.toml)\n"
       << "  --role ROLE     process role: coordinator (default) or worker\n"
       << "  --print-config  print the effective configuration and exit\n"
       << "  --version       print the Hyleon version and exit\n";
@@ -89,7 +87,7 @@ ArgumentAction ParseArguments(int argc, char** argv, Arguments& arguments, std::
     }
   }
   if (arguments.config_path.empty()) {
-    arguments.config_path = env::Read("HYLEON_SERVER_CONFIG").value_or("hyleon.toml");
+    arguments.config_path = "hyleon.toml";
   }
   return ArgumentAction::kRun;
 }

@@ -28,7 +28,6 @@ bool Parse(const std::vector<std::string>& raw, hyleon::Arguments& arguments,
 }
 
 TEST_CASE("the server defaults to the coordinator role", "[server_arguments]") {
-  ::unsetenv("HYLEON_SERVER_CONFIG");
   hyleon::Arguments arguments;
   hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
   std::string out;
@@ -73,16 +72,26 @@ TEST_CASE("the role option rejects unknown and missing roles", "[server_argument
   REQUIRE((err.find("missing value for --role") != std::string::npos));
 }
 
-TEST_CASE("the configuration environment and informational options work", "[server_arguments]") {
+TEST_CASE("the server ignores environment configuration", "[server_arguments]") {
   ::setenv("HYLEON_SERVER_CONFIG", "/tmp/from-env.toml", 1);
+  hyleon::Arguments arguments;
+  hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
+  std::string out;
+  std::string err;
+  const bool parsed = Parse({"hyleon-server"}, arguments, action, out, err);
+  ::unsetenv("HYLEON_SERVER_CONFIG");
+  REQUIRE(parsed);
+  REQUIRE((arguments.config_path == "hyleon.toml"));
+}
+
+TEST_CASE("the informational options work", "[server_arguments]") {
   hyleon::Arguments arguments;
   hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
   std::string out;
   std::string err;
   REQUIRE(Parse({"hyleon-server", "--print-config"}, arguments, action, out, err));
   REQUIRE(arguments.print_config);
-  REQUIRE((arguments.config_path == "/tmp/from-env.toml"));
-  ::unsetenv("HYLEON_SERVER_CONFIG");
+  REQUIRE((arguments.config_path == "hyleon.toml"));
 
   REQUIRE_FALSE(Parse({"hyleon-server", "--version"}, arguments, action, out, err));
   REQUIRE((action == hyleon::ArgumentAction::kExitOk));

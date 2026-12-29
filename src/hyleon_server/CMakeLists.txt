@@ -38,8 +38,8 @@ target_include_directories(hyleon_server PRIVATE "${HYLEON_SOURCE_INCLUDE_DIR}"
                                              "${CMAKE_SOURCE_DIR}/src/physical_ai/lance/include"
                                              "${CMAKE_SOURCE_DIR}/vendor/duckdb/third_party/fmt/include")
 
-target_link_libraries(hyleon_server PRIVATE hyleon_pgwire hyleon_metadata hyleon_env
-                                             hyleon_serverless tomlplusplus::tomlplusplus)
+target_link_libraries(hyleon_server PRIVATE hyleon_pgwire hyleon_metadata hyleon_serverless
+                                             tomlplusplus::tomlplusplus)
 hyleon_link_engine(hyleon_server)
 hyleon_instrument(hyleon_server)
 hyleon_require_clean_compile(hyleon_server)
@@ -50,8 +50,7 @@ install(TARGETS hyleon_server RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 hyleon_add_cxx_test_group(
   hyleon_server
   SOURCES ${HYLEON_SERVER_SOURCES}
-  LIBRARIES hyleon_pgwire hyleon_metadata hyleon_env hyleon_serverless
-            tomlplusplus::tomlplusplus
+  LIBRARIES hyleon_pgwire hyleon_metadata hyleon_serverless tomlplusplus::tomlplusplus
   INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/src/pgwire"
                       "${CMAKE_SOURCE_DIR}/src/physical_ai/lance/include"
                       "${CMAKE_SOURCE_DIR}/vendor/duckdb/third_party/fmt/include")

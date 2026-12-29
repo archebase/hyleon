@@ -8,7 +8,6 @@ target_include_directories(
 
 target_include_directories(hyleon_metadata SYSTEM PRIVATE "${HYLEON_DUCKDB_INCLUDE_DIR}")
 target_include_directories(hyleon_metadata PRIVATE "${PROJECT_SOURCE_DIR}/src/pgwire/include")
-target_link_libraries(hyleon_metadata PRIVATE hyleon_env)
 hyleon_instrument(hyleon_metadata)
 hyleon_require_clean_compile(hyleon_metadata)
 
@@ -23,5 +22,5 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/metadata/metadata_names.hpp"
 
 hyleon_add_cxx_test_group(
   metadata
-  LIBRARIES hyleon_metadata hyleon_env
+  LIBRARIES hyleon_metadata
   INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}")

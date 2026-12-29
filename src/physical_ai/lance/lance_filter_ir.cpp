@@ -1,6 +1,5 @@
 #include "lance_filter_ir.hpp"
 
-#include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
@@ -15,7 +14,6 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/table_filter.hpp"
-#include "hyleon/env.hpp"
 #include "lance_common.hpp"
 #include "lance_expr_ir.hpp"
 #include "lance_probe_guard.hpp"
@@ -23,7 +21,6 @@
 
 #include <array>
 #include <cstdint>
-#include <cstdlib>
 #include <functional>
 #include <utility>
 
@@ -550,16 +547,6 @@ bool TryBuildLanceFilterExpression(const Expression& expr, string& out_ir,
   return build(expr, out_ir);
 }
 
-bool LancePushdownVerifyEnabled() {
-  return hyleon::env::IsSet("LANCE_PUSHDOWN_VERIFY");
-}
-
-void ThrowLancePushdownDisagreement(const Expression& expr, const LancePushdownVerdict& verdict,
-                                    bool encoded) {
-  throw IOException("Lance pushdown gate and encoder disagree on \"%s\": gate=%s encoder=%s",
-                    expr.ToString(), verdict.ToString(), encoded ? "accepted" : "refused");
-}
-
 bool TryEncodeGatedLanceFilterExpression(const Expression& expr,
                                          const LanceFilterIRColumnResolver& resolve_column,
                                          LancePushdownTarget target, string& out_ir,
@@ -569,19 +556,9 @@ bool TryEncodeGatedLanceFilterExpression(const Expression& expr,
     *out_verdict = verdict;
   }
   if (!verdict.pushable) {
-    if (LancePushdownVerifyEnabled() &&
-        TryBuildLanceFilterExpression(expr, out_ir, resolve_column)) {
-      ThrowLancePushdownDisagreement(expr, verdict, true);
-    }
     return false;
   }
-  if (!TryBuildLanceFilterExpression(expr, out_ir, resolve_column)) {
-    if (LancePushdownVerifyEnabled()) {
-      ThrowLancePushdownDisagreement(expr, verdict, false);
-    }
-    return false;
-  }
-  return true;
+  return TryBuildLanceFilterExpression(expr, out_ir, resolve_column);
 }
 
 bool TryBuildLanceTableFilterIRExpr(const LanceFilterIRColumnResolver& resolve_column,

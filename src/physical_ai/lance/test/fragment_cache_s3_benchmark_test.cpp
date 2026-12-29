@@ -11,7 +11,7 @@
 #include <string>
 
 #include "catch.hpp"
-#include "duckdb/common/file_system.hpp"
+#include "test_support/test_config.hpp"
 
 namespace {
 
@@ -24,22 +24,28 @@ double ElapsedMs(Clock::time_point started) {
 }
 
 TEST_CASE("S3 manifest version lookup and open cost", "[fragment_cache_s3_benchmark]") {
-  const std::string uri = duckdb::FileSystem::GetEnvVariable("HYLEON_S3_BENCH_URI");
-  const std::string access_key = duckdb::FileSystem::GetEnvVariable("AWS_ACCESS_KEY_ID");
-  const std::string secret_key = duckdb::FileSystem::GetEnvVariable("AWS_SECRET_ACCESS_KEY");
+  const std::string uri =
+      hyleon::testing::TestConfigString("s3_benchmark", "uri").value_or("");
+  const std::string access_key =
+      hyleon::testing::TestConfigString("s3_benchmark", "access_key_id").value_or("");
+  const std::string secret_key =
+      hyleon::testing::TestConfigString("s3_benchmark", "secret_access_key").value_or("");
   if (uri.empty() || access_key.empty() || secret_key.empty()) {
-    WARN(
-        "set HYLEON_S3_BENCH_URI, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY to run the S3 "
-        "benchmark");
+    WARN("set s3_benchmark.uri, s3_benchmark.access_key_id and "
+         "s3_benchmark.secret_access_key in test-config.toml to run the S3 benchmark");
     return;
   }
-  const std::string region = duckdb::FileSystem::GetEnvVariable("AWS_REGION");
-  const std::string endpoint = duckdb::FileSystem::GetEnvVariable("AWS_ENDPOINT_URL");
+  const std::string region =
+      hyleon::testing::TestConfigString("s3_benchmark", "region").value_or("");
+  const std::string endpoint =
+      hyleon::testing::TestConfigString("s3_benchmark", "endpoint").value_or("");
   const std::string open_uri = uri;
   const std::string region_value = region.empty() ? "us-east-1" : region;
   std::string endpoint_value = endpoint.empty() ? "https://s3.example.com" : endpoint;
-  const std::string vhost_env = duckdb::FileSystem::GetEnvVariable("HYLEON_S3_BENCH_VHOST");
-  const std::string vhost_value = vhost_env.empty() ? "true" : vhost_env;
+  const bool vhost = hyleon::testing::TestConfigBool("s3_benchmark",
+                                                      "virtual_hosted_style_request")
+                         .value_or(true);
+  const std::string vhost_value = vhost ? "true" : "false";
   if (vhost_value == "true") {
     const auto bucket_start = open_uri.find("://");
     const auto bucket_end = open_uri.find('/', bucket_start + 3);

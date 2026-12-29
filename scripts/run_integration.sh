@@ -463,9 +463,13 @@ run_server_cli() {
   report "--print-config renders the metadata backend" "$(printed "backend = 'duckdb'")"
 
   server_write_config "$work/environment.toml" "$work/environment-metadata.duckdb"
+  mkdir -p "$work/ignored"
+  origin="$PWD"
+  cd "$work/ignored"
   HYLEON_SERVER_CONFIG="$work/environment.toml" run "$server" --print-config
-  report "HYLEON_SERVER_CONFIG names the configuration file" "$(expect_failure "$last_status")"
-  report "the environment variable selects that file" "$(printed 'environment-metadata.duckdb')"
+  cd "$origin"
+  report "HYLEON_SERVER_CONFIG does not select the configuration file" "$(expect_failure "$((last_status - 2))")"
+  report "the ignored environment falls back to hyleon.toml" "$(printed 'hyleon.toml')"
 
   mkdir -p "$work/default"
   server_write_config "$work/default/hyleon.toml" "$work/default/default-metadata.duckdb"

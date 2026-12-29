@@ -13,7 +13,7 @@ import suppression_manifest as manifest  # noqa: E402
 
 NOLINT_TEXT = "\n".join(
     [
-        "src/env/env.cpp: concurrency-mt-unsafe",
+        "src/metadata/metadata_duckdb.cpp: concurrency-mt-unsafe",
         "src/pgwire/copy.cpp: readability-function-cognitive-complexity",
         "",
         "options:",
@@ -108,7 +108,7 @@ class LineFormatTest(unittest.TestCase):
         self.assertEqual(
             entries(document, manifest.NO_LINT_SUPPRESSION),
             [
-                ("src/env/env.cpp", "concurrency-mt-unsafe"),
+                ("src/metadata/metadata_duckdb.cpp", "concurrency-mt-unsafe"),
                 ("src/pgwire/copy.cpp", "readability-function-cognitive-complexity"),
             ],
         )
@@ -234,7 +234,7 @@ class ReplaceEntriesTest(unittest.TestCase):
         document = manifest.parse(NOLINT_TEXT, manifest.NO_LINT_SUPPRESSION)
         document.replace_entries(
             manifest.NO_LINT_SUPPRESSION,
-            {manifest.Entry("src/env/env.cpp", "concurrency-mt-unsafe"): 1},
+            {manifest.Entry("src/metadata/metadata_duckdb.cpp", "concurrency-mt-unsafe"): 1},
         )
         self.assertNotIn("src/pgwire/copy.cpp", manifest.render(document))
         self.assertIn("concurrency-mt-unsafe", manifest.render(document))
@@ -351,7 +351,7 @@ class WithoutOptionsBlockTest(unittest.TestCase):
         rendered = manifest.render(document.without("options:"))
         self.assertNotIn("options:", rendered)
         self.assertNotIn("LineThreshold", rendered)
-        self.assertIn("src/env/env.cpp: concurrency-mt-unsafe", rendered)
+        self.assertIn("src/metadata/metadata_duckdb.cpp: concurrency-mt-unsafe", rendered)
 
     def test_only_the_options_section_leaves_the_entries(self) -> None:
         document = manifest.parse(NO_ENTRY_TEXT, manifest.NO_LINT_SUPPRESSION)

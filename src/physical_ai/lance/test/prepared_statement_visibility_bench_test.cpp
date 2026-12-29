@@ -1,17 +1,16 @@
 #include "catch.hpp"
 #include "duckdb.hpp"
-#include "duckdb/common/file_system.hpp"
 #include "duckdb/main/connection.hpp"
 #include "pgwire/buffer.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/session.hpp"
 #include "physical_ai/lance/test/lance_test_support.hpp"
 #include "physical_ai_extension.hpp"
+#include "test_support/test_config.hpp"
 #include "test_support/test_helpers.hpp"
 
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <ratio>
@@ -124,8 +123,10 @@ struct ExtendedRunner {
 }
 
 TEST_CASE("prepared statement visibility benchmark", "[session_prepared_visibility_bench]") {
-  if (duckdb::FileSystem::GetEnvVariable("HYLEON_PREPARED_VISIBILITY_BENCH").empty()) {
-    WARN("set HYLEON_PREPARED_VISIBILITY_BENCH=1 to run the prepared statement benchmark");
+  if (!hyleon::testing::TestConfigBool("prepared_statement_visibility_benchmark", "enabled")
+           .value_or(false)) {
+    WARN("set prepared_statement_visibility_benchmark.enabled = true in test-config.toml to run "
+         "the prepared statement benchmark");
     return;
   }
   BenchFixture const fixture;

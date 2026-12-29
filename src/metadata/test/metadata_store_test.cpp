@@ -9,9 +9,9 @@
 #include "metadata_sql.hpp"
 
 #include "duckdb.hpp"
-#include "hyleon/env.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/transaction_failure.hpp"
+#include "test_support/test_config.hpp"
 
 #include <array>
 #include <chrono>
@@ -77,14 +77,7 @@ using hyleon::metadata::TableUpdateResult;
 using hyleon::metadata::WriteResult;
 
 std::filesystem::path ScratchDirectory() {
-  const std::optional<std::string> configured =
-      hyleon::env::Read("HYLEON_METADATA_TEST_SCRATCH_DIR");
-  if (!configured.has_value() || configured->empty()) {
-    return std::filesystem::temp_directory_path();
-  }
-  std::error_code error;
-  std::filesystem::create_directories(*configured, error);
-  return *configured;
+  return std::filesystem::temp_directory_path();
 }
 
 std::filesystem::path ScratchPath(const std::string& name) {
@@ -4812,17 +4805,16 @@ TEST_CASE("an interrupted cascade is completed by the next drop", "[metadata_sto
 }
 
 TEST_CASE("the contract holds on the postgres backend", "[metadata_store]") {
-  const std::optional<std::string> dsn = hyleon::env::Read("HYLEON_METADATA_TEST_DSN");
-  const std::optional<std::string> required =
-      hyleon::env::Read("HYLEON_METADATA_TEST_REQUIRE_POSTGRES");
-  const bool postgres_required = required.has_value() && !required->empty() && *required != "0";
+  const std::optional<std::string> dsn =
+      hyleon::testing::TestConfigString("metadata", "dsn");
+  const bool postgres_required =
+      hyleon::testing::TestConfigBool("metadata", "require_postgres").value_or(false);
   if (!dsn.has_value() || dsn->empty()) {
     if (postgres_required) {
-      FAIL(
-          "the postgres backend was required (HYLEON_METADATA_TEST_REQUIRE_POSTGRES) but "
-          "HYLEON_METADATA_TEST_DSN is not set");
+      FAIL("the postgres backend was required (metadata.require_postgres in test-config.toml) "
+           "but metadata.dsn is not set");
     }
-    WARN("set HYLEON_METADATA_TEST_DSN to exercise the postgres backend");
+    WARN("set metadata.dsn in test-config.toml to exercise the postgres backend");
     return;
   }
   MetadataConfig config;
@@ -4843,9 +4835,10 @@ TEST_CASE("the batch listing answers a whole catalog in one round trip", "[metad
 }
 
 TEST_CASE("both backends read the same rows", "[metadata_store]") {
-  const std::optional<std::string> dsn = hyleon::env::Read("HYLEON_METADATA_TEST_DSN");
+  const std::optional<std::string> dsn =
+      hyleon::testing::TestConfigString("metadata", "dsn");
   if (!dsn.has_value() || dsn->empty()) {
-    WARN("set HYLEON_METADATA_TEST_DSN to exercise the postgres backend");
+    WARN("set metadata.dsn in test-config.toml to exercise the postgres backend");
     return;
   }
   RunBackendsReadTheSameRows(*dsn);

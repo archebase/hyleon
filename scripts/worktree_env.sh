@@ -81,7 +81,6 @@ hyleon_agent_env_main() {
     "HYLEON_AGENT_ID=$(hyleon_env_resolve "$(basename -- "$root")" HYLEON_AGENT_ID)"
     "TMPDIR=$scratch"
     "HYLEON_PG_REGRESS_OUTPUT_DIR=$(hyleon_env_resolve "$scratch/pg-regress/out" HYLEON_PG_REGRESS_OUTPUT_DIR)"
-    "HYLEON_METADATA_TEST_SCRATCH_DIR=$(hyleon_env_resolve "$scratch/metadata-scratch" HYLEON_METADATA_TEST_SCRATCH_DIR)"
     "SCCACHE_DIR=$(hyleon_env_resolve "$HOME/.cache/hyleon/sccache" SCCACHE_DIR)"
     "VCPKG_DEFAULT_BINARY_CACHE=$(hyleon_env_resolve "$HOME/.cache/hyleon/vcpkg-binary" VCPKG_DEFAULT_BINARY_CACHE)"
     "CMAKE_BUILD_PARALLEL_LEVEL=$(hyleon_env_resolve "$default_jobs" CMAKE_BUILD_PARALLEL_LEVEL)"
@@ -93,7 +92,6 @@ hyleon_agent_env_main() {
   mkdir -p \
     "$TMPDIR" \
     "$HYLEON_PG_REGRESS_OUTPUT_DIR" \
-    "$HYLEON_METADATA_TEST_SCRATCH_DIR" \
     "$SCCACHE_DIR" \
     "$VCPKG_DEFAULT_BINARY_CACHE"
 
