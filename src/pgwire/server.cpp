@@ -323,24 +323,25 @@ std::vector<std::pair<std::string, std::string>> ParseStartupOptions(std::string
 std::string RemoteAddress(int client_fd) {
   sockaddr_storage address{};
   socklen_t length = sizeof(address);
-  auto* const storage = reinterpret_cast<sockaddr*>(&address);
+  auto* const storage =
+      reinterpret_cast<sockaddr*>(&address);  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
   if (::getpeername(client_fd, storage, &length) != 0) {
     return {};
   }
-  char host[NI_MAXHOST] = {};
-  char service[NI_MAXSERV] = {};
-  if (::getnameinfo(storage, length, host, sizeof(host), service, sizeof(service),
+  std::array<char, NI_MAXHOST> host{};
+  std::array<char, NI_MAXSERV> service{};
+  if (::getnameinfo(storage, length, host.data(), host.size(), service.data(), service.size(),
                     NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
     return {};
   }
-  std::string remote(host);
+  std::string remote(host.data());
   if (service[0] != '\0') {
     if (address.ss_family == AF_INET6) {
       remote = "[" + remote + "]:";
     } else {
       remote += ":";
     }
-    remote += service;
+    remote += service.data();
   }
   return remote;
 }
@@ -376,8 +377,8 @@ struct Server::SharedState {
                                     std::string& error);
   bool Authenticate(int client_fd, const StartupMessage& startup, std::string& error,
                     AuthFailure& failure, LoginRole& role) const;
-  bool AuthenticateScram(int client_fd, const LoginRole& role, std::string& error,
-                         AuthFailure& failure) const;
+  static bool AuthenticateScram(int client_fd, const LoginRole& role, std::string& error,
+                                AuthFailure& failure);
   static bool ReadPasswordMessage(int client_fd, std::string& payload, std::string& error);
   static void WriteFatal(int client_fd, std::string_view sqlstate, std::string_view message);
   void RegisterSession(const CancelKey& key, const std::shared_ptr<Session>& session);
@@ -904,7 +905,7 @@ bool Server::SharedState::Authenticate(int client_fd, const StartupMessage& star
 }
 
 bool Server::SharedState::AuthenticateScram(int client_fd, const LoginRole& role,
-                                            std::string& error, AuthFailure& failure) const {
+                                            std::string& error, AuthFailure& failure) {
   ScramVerifier verifier;
   if (role.password_verifier.empty() || !ParseScramVerifier(role.password_verifier, verifier)) {
     failure = AuthFailure::kCredentials;

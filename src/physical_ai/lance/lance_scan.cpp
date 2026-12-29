@@ -83,7 +83,6 @@
 #include "session_option.hpp"
 #include "string_util.hpp"
 
-#include <stdint.h>
 #include <array>
 #include <atomic>
 #include <cmath>

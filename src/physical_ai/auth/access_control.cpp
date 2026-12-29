@@ -60,14 +60,12 @@ using duckdb::LogicalOperator;
 using duckdb::LogicalOperatorType;
 using duckdb::PermissionException;
 using duckdb::TableCatalogEntry;
-using duckdb::Value;
 using hyleon::metadata::CatalogInfo;
 using hyleon::metadata::MetadataStore;
 using hyleon::metadata::ResolvedTableEntry;
 using hyleon::metadata::RoleInfo;
 using hyleon::metadata::SchemaInfo;
 using hyleon::metadata::TableInfo;
-using hyleon::metadata::WriteResult;
 
 std::string LowerAscii(std::string_view text) {
   std::string result;
@@ -201,11 +199,9 @@ std::optional<int64_t> ResolveHyleonTableId(MetadataStore& store, const TableCat
 bool IsNonHyleonInternalTable(const TableCatalogEntry& entry) {
   const std::string catalog = LowerAscii(entry.catalog.GetName().GetIdentifierName());
   const std::string schema = LowerAscii(entry.schema.name.GetIdentifierName());
-  if (entry.temporary || catalog == "temp" || catalog == "system" || catalog == "pg_catalog" ||
-      catalog == "information_schema" || schema == "pg_catalog" || schema == "information_schema") {
-    return true;
-  }
-  return false;
+  return entry.temporary || catalog == "temp" || catalog == "system" || catalog == "pg_catalog" ||
+         catalog == "information_schema" || schema == "pg_catalog" ||
+         schema == "information_schema";
 }
 
 bool IsSensitiveSetting(std::string_view raw_name) {
@@ -337,7 +333,7 @@ bool IsAllowedInternalFunction(const std::string& name) {
       "__lance_table_scan",
       "__lance_namespace_scan",
   };
-  return allowed.count(name) != 0;
+  return allowed.contains(name);
 }
 
 struct SkipTarget {
@@ -347,8 +343,8 @@ struct SkipTarget {
 };
 
 struct AuthorizationState {
-  ClientContext& context;
-  MetadataStore& store;
+  ClientContext* context;
+  MetadataStore* store;
   int64_t role_id = 0;
   std::string role_name;
   std::vector<int64_t> effective_roles;
@@ -372,13 +368,10 @@ bool CheckExplicitPrivilege(MetadataStore& store, const std::vector<int64_t>& ef
                             std::string_view object_type, int64_t object_id,
                             std::string_view privilege) {
   const std::string wanted = UpperAscii(privilege);
-  for (const auto& entry : store.ListPrivileges(object_type, object_id)) {
-    if (UpperAscii(entry.privilege) == wanted &&
-        EffectiveRolesContain(effective_roles, entry.role_id)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(store.ListPrivileges(object_type, object_id), [&](const auto& entry) {
+    return UpperAscii(entry.privilege) == wanted &&
+           EffectiveRolesContain(effective_roles, entry.role_id);
+  });
 }
 
 void RequireStatePrivilege(AuthorizationState& state, std::string_view object_type,
@@ -388,7 +381,7 @@ void RequireStatePrivilege(AuthorizationState& state, std::string_view object_ty
 void RequireTableSchemaUsage(AuthorizationState& state, int64_t table_id,
                              const std::string& action) {
   TableInfo table;
-  if (state.store.GetTableById(table_id, table) && table.schema_id > 0) {
+  if (state.store->GetTableById(table_id, table) && table.schema_id > 0) {
     RequireStatePrivilege(state, "schema", table.schema_id, "USAGE", action);
   }
 }
@@ -399,10 +392,10 @@ void RequireStatePrivilege(AuthorizationState& state, std::string_view object_ty
   if (object_type == "table") {
     RequireTableSchemaUsage(state, object_id, action);
   }
-  if (IsObjectOwner(state.store, state.role_id, object_type, object_id)) {
+  if (IsObjectOwner(*state.store, state.role_id, object_type, object_id)) {
     return;
   }
-  if (CheckExplicitPrivilege(state.store, state.effective_roles, object_type, object_id,
+  if (CheckExplicitPrivilege(*state.store, state.effective_roles, object_type, object_id,
                              privilege)) {
     return;
   }
@@ -414,7 +407,7 @@ void RequireStatePrivilege(AuthorizationState& state, std::string_view object_ty
 
 void RequireTargetPrivilege(AuthorizationState& state, const TableCatalogEntry& entry,
                             std::string_view privilege, const std::string& action) {
-  const auto table_id = ResolveHyleonTableId(state.store, &entry);
+  const auto table_id = ResolveHyleonTableId(*state.store, &entry);
   if (table_id) {
     RequireStatePrivilege(state, "table", *table_id, privilege, action);
     return;
@@ -437,7 +430,7 @@ void AuthorizeLogicalGet(AuthorizationState& state, const duckdb::LogicalGet& ge
     }
   }
   if (entry != nullptr) {
-    const auto table_id = ResolveHyleonTableId(state.store, entry);
+    const auto table_id = ResolveHyleonTableId(*state.store, entry);
     if (table_id) {
       const bool is_skip_entry = skip != nullptr && !skip->used &&
                                  ((skip->entry != nullptr && skip->entry == entry) ||
@@ -519,11 +512,11 @@ void AuthorizeLogicalAlter(AuthorizationState& state, LogicalOperator& op) {
 
 void AuthorizeLogicalCreateIndex(AuthorizationState& state, LogicalOperator& op) {
   auto& create_index = op.Cast<duckdb::LogicalCreateIndex>();
-  const auto table_id = ResolveHyleonTableId(state.store, &create_index.table);
+  const auto table_id = ResolveHyleonTableId(*state.store, &create_index.table);
   if (table_id) {
     RequireTableSchemaUsage(
         state, *table_id, "CREATE INDEX on table \"" + TableDisplayName(create_index.table) + "\"");
-    if (IsObjectOwner(state.store, state.role_id, "table", *table_id)) {
+    if (IsObjectOwner(*state.store, state.role_id, "table", *table_id)) {
       return;
     }
     ThrowStateDenied(state, "table", *table_id, "OWNER",
@@ -543,11 +536,11 @@ void AuthorizeLogicalVacuum(AuthorizationState& state, LogicalOperator& op) {
     return;
   }
   auto& table = vacuum.GetTable();
-  const auto table_id = ResolveHyleonTableId(state.store, &table);
+  const auto table_id = ResolveHyleonTableId(*state.store, &table);
   if (table_id) {
     RequireTableSchemaUsage(state, *table_id,
                             "VACUUM or ANALYZE on table \"" + TableDisplayName(table) + "\"");
-    if (IsObjectOwner(state.store, state.role_id, "table", *table_id)) {
+    if (IsObjectOwner(*state.store, state.role_id, "table", *table_id)) {
       return;
     }
     ThrowStateDenied(
@@ -575,7 +568,7 @@ void AuthorizeDmlTargetChildren(AuthorizationState& state, LogicalOperator& op,
                                 const TableCatalogEntry& target) {
   SkipTarget target_skip;
   target_skip.entry = &target;
-  target_skip.table_id = ResolveHyleonTableId(state.store, &target).value_or(0);
+  target_skip.table_id = ResolveHyleonTableId(*state.store, &target).value_or(0);
   AuthorizeChildren(state, op, &target_skip);
 }
 
@@ -607,7 +600,7 @@ void AuthorizeOperator(AuthorizationState& state, LogicalOperator& op, SkipTarge
     }
     case LogicalOperatorType::LOGICAL_DELETE: {
       auto& remove = op.Cast<duckdb::LogicalDelete>();
-      const std::string_view privilege = DeletePrivilege(state.context);
+      const std::string_view privilege = DeletePrivilege(*state.context);
       const std::string action =
           privilege == "TRUNCATE" ? "TRUNCATE table \"" + TableDisplayName(remove.table) + "\""
                                   : "DELETE from table \"" + TableDisplayName(remove.table) + "\"";
@@ -877,9 +870,6 @@ bool IsObjectOwner(MetadataStore& store, int64_t role_id, std::string_view objec
   return store.GetTableById(object_id, table) && table.owner_id == role_id;
 }
 
-void RequirePrivilege(ClientContext& context, std::string_view object_type, int64_t object_id,
-                      std::string_view privilege, std::string_view action);
-
 void RequireRuntimeTableSchemaUsage(ClientContext& context, MetadataStore& store, int64_t table_id,
                                     std::string_view action) {
   TableInfo table;
@@ -943,11 +933,11 @@ std::string_view DeletePrivilege(ClientContext& context) {
 
 bool IsTransactionEndText(std::string_view text) {
   while (!text.empty() &&
-         (std::isspace(static_cast<unsigned char>(text.front())) || text.front() == ';')) {
+         (std::isspace(static_cast<unsigned char>(text.front())) != 0 || text.front() == ';')) {
     text.remove_prefix(1);
   }
   std::size_t end = 0;
-  while (end < text.size() && std::isalpha(static_cast<unsigned char>(text[end]))) {
+  while (end < text.size() && std::isalpha(static_cast<unsigned char>(text[end])) != 0) {
     end++;
   }
   const auto word = LowerAscii(text.substr(0, end));
@@ -955,7 +945,7 @@ bool IsTransactionEndText(std::string_view text) {
     return false;
   }
   while (end < text.size() &&
-         (std::isspace(static_cast<unsigned char>(text[end])) || text[end] == ';')) {
+         (std::isspace(static_cast<unsigned char>(text[end])) != 0 || text[end] == ';')) {
     end++;
   }
   if (end == text.size()) {
@@ -963,7 +953,7 @@ bool IsTransactionEndText(std::string_view text) {
   }
   auto rest = LowerAscii(text.substr(end));
   while (!rest.empty() &&
-         (std::isspace(static_cast<unsigned char>(rest.back())) || rest.back() == ';')) {
+         (std::isspace(static_cast<unsigned char>(rest.back())) != 0 || rest.back() == ';')) {
     rest.pop_back();
   }
   return rest.empty() || rest == "work" || rest == "transaction";
@@ -986,8 +976,8 @@ void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
   if (role.superuser) {
     return;
   }
-  AuthorizationState state{context,
-                           store,
+  AuthorizationState state{&context,
+                           &store,
                            role.id,
                            role.name,
                            EffectiveRoleIds(store, role.id),

@@ -300,7 +300,11 @@ void AlterRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
   const auto target = ResolveRoleSpec(context, bind_data->name);
   if (!hyleon::auth::IsSuperuser(context)) {
     const auto current = hyleon::auth::CurrentRole(context);
-    if (!current || current->name != target) {
+    if (!current) {
+      hyleon::auth::RequireSuperuser(context, "alter roles");
+      throw PermissionException("permission denied: current role is unavailable");
+    }
+    if (current->name != target) {
       hyleon::auth::RequireSuperuser(context, "alter roles");
     }
     if (bind_data->has_can_login || bind_data->has_superuser || bind_data->password_null ||
@@ -707,7 +711,7 @@ void GrantPrivilegeExec(ClientContext& context, TableFunctionInput& data, DataCh
   }
   const auto grantor = GrantorId(context, store);
   for (const auto& privilege : bind_data->privileges) {
-    PrivilegeInfo info{object.object_type, object.id, role.id, privilege, grantor};
+    const PrivilegeInfo info{object.object_type, object.id, role.id, privilege, grantor};
     try {
       (void)store.GrantPrivilege(info);
     } catch (const MetadataError& error) {
@@ -791,70 +795,62 @@ TableFunction HyleonCreateRoleTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::BOOLEAN,
                                          LogicalType::BOOLEAN, LogicalType::BOOLEAN,
                                          LogicalType::VARCHAR};
-  return TableFunction("__hyleon_create_role", arguments, CreateRoleExec, CreateRoleBind,
-                       RoleStatementInit);
+  return {"__hyleon_create_role", arguments, CreateRoleExec, CreateRoleBind, RoleStatementInit};
 }
 
 TableFunction HyleonAlterRoleTableFunction() {
   vector<LogicalType> const arguments = {
       LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN,
       LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::VARCHAR};
-  return TableFunction("__hyleon_alter_role", arguments, AlterRoleExec, AlterRoleBind,
-                       RoleStatementInit);
+  return {"__hyleon_alter_role", arguments, AlterRoleExec, AlterRoleBind, RoleStatementInit};
 }
 
 TableFunction HyleonDropRoleTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR};
-  return TableFunction("__hyleon_drop_role", arguments, DropRoleExec, DropRoleBind,
-                       RoleStatementInit);
+  return {"__hyleon_drop_role", arguments, DropRoleExec, DropRoleBind, RoleStatementInit};
 }
 
 TableFunction HyleonGrantRoleTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::VARCHAR};
-  return TableFunction("__hyleon_grant_role", arguments, GrantRoleExec, RoleMemberBind,
-                       RoleStatementInit);
+  return {"__hyleon_grant_role", arguments, GrantRoleExec, RoleMemberBind, RoleStatementInit};
 }
 
 TableFunction HyleonRevokeRoleTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::VARCHAR};
-  return TableFunction("__hyleon_revoke_role", arguments, RevokeRoleExec, RoleMemberBind,
-                       RoleStatementInit);
+  return {"__hyleon_revoke_role", arguments, RevokeRoleExec, RoleMemberBind, RoleStatementInit};
 }
 
 TableFunction HyleonGrantPrivilegeTableFunction() {
   vector<LogicalType> const arguments(6, LogicalType::VARCHAR);
-  return TableFunction("__hyleon_grant_privilege", arguments, GrantPrivilegeExec, PrivilegeBind,
-                       RoleStatementInit);
+  return {"__hyleon_grant_privilege", arguments, GrantPrivilegeExec, PrivilegeBind,
+          RoleStatementInit};
 }
 
 TableFunction HyleonRevokePrivilegeTableFunction() {
   vector<LogicalType> const arguments(6, LogicalType::VARCHAR);
-  return TableFunction("__hyleon_revoke_privilege", arguments, RevokePrivilegeExec, PrivilegeBind,
-                       RoleStatementInit);
+  return {"__hyleon_revoke_privilege", arguments, RevokePrivilegeExec, PrivilegeBind,
+          RoleStatementInit};
 }
 
 TableFunction HyleonAlterOwnerTableFunction() {
   vector<LogicalType> const arguments(5, LogicalType::VARCHAR);
-  return TableFunction("__hyleon_alter_owner", arguments, AlterOwnerExec, AlterOwnerBind,
-                       RoleStatementInit);
+  return {"__hyleon_alter_owner", arguments, AlterOwnerExec, AlterOwnerBind, RoleStatementInit};
 }
 
 TableFunction HyleonRenameRoleTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::VARCHAR};
-  return TableFunction("__hyleon_rename_role", arguments, RenameRoleExec, RenameRoleBind,
-                       RoleStatementInit);
+  return {"__hyleon_rename_role", arguments, RenameRoleExec, RenameRoleBind, RoleStatementInit};
 }
 
 TableFunction HyleonReassignOwnedTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::VARCHAR};
-  return TableFunction("__hyleon_reassign_owned", arguments, ReassignOwnedExec, ReassignOwnedBind,
-                       RoleStatementInit);
+  return {"__hyleon_reassign_owned", arguments, ReassignOwnedExec, ReassignOwnedBind,
+          RoleStatementInit};
 }
 
 TableFunction HyleonDropOwnedTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR};
-  return TableFunction("__hyleon_drop_owned", arguments, DropOwnedExec, DropOwnedBind,
-                       RoleStatementInit);
+  return {"__hyleon_drop_owned", arguments, DropOwnedExec, DropOwnedBind, RoleStatementInit};
 }
 
 ParserExtensionPlanResult HyleonRolePlan([[maybe_unused]] ParserExtensionInfo* info,

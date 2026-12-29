@@ -8,7 +8,6 @@
 #include "session_option.hpp"
 #include "whitespace.hpp"
 
-#include <time.h>
 #include <cstdint>
 #include <ctime>
 #include <iomanip>
@@ -68,11 +67,16 @@ struct RoleMetadataSessionState final : public ClientContextState {
   std::unique_ptr<hyleon::metadata::MetadataStore> store;
   std::vector<RoleMetadataCommitAction> commit_actions;
 
+  RoleMetadataSessionState() = default;
   ~RoleMetadataSessionState() override {
     RollbackQuietly();
   }
+  RoleMetadataSessionState(const RoleMetadataSessionState&) = delete;
+  RoleMetadataSessionState& operator=(const RoleMetadataSessionState&) = delete;
+  RoleMetadataSessionState(RoleMetadataSessionState&&) = delete;
+  RoleMetadataSessionState& operator=(RoleMetadataSessionState&&) = delete;
 
-  void TransactionCommit(MetaTransaction&, ClientContext& context) override {
+  void TransactionCommit(MetaTransaction& /*unused*/, ClientContext& context) override {
     if (!store && commit_actions.empty()) {
       return;
     }
@@ -93,6 +97,7 @@ struct RoleMetadataSessionState final : public ClientContextState {
           try {
             context.transaction.Rollback(nullptr);
           } catch (...) {
+            (void)0;
           }
         }
         throw;
@@ -100,11 +105,12 @@ struct RoleMetadataSessionState final : public ClientContextState {
     }
   }
 
-  void TransactionRollback(MetaTransaction&, ClientContext&) override {
+  void TransactionRollback(MetaTransaction& /*unused*/, ClientContext& /*unused*/) override {
     RollbackQuietly();
   }
 
-  void TransactionRollback(MetaTransaction&, ClientContext&, optional_ptr<ErrorData>) override {
+  void TransactionRollback(MetaTransaction& /*unused*/, ClientContext& /*unused*/,
+                           optional_ptr<ErrorData> /*unused*/) override {
     RollbackQuietly();
   }
 
@@ -117,6 +123,7 @@ struct RoleMetadataSessionState final : public ClientContextState {
     try {
       active_store->RollbackSessionTransaction();
     } catch (...) {
+      (void)0;
     }
   }
 };
@@ -394,14 +401,18 @@ void BeginRoleMetadataSession(ClientContext& context) {
   if (!entry || !entry->config) {
     throw IOException("Cannot cache the metadata session store");
   }
-  hyleon::metadata::MetadataConfig config;
+  std::optional<hyleon::metadata::MetadataConfig> snapshot;
   {
     const std::lock_guard<std::mutex> guard(entry->lock);
     if (!entry->config) {
       throw IOException("The metadata store session is not initialized");
     }
-    config = *entry->config;
+    snapshot = entry->config;
   }
+  if (!snapshot) {
+    throw IOException("The metadata store session is not initialized");
+  }
+  hyleon::metadata::MetadataConfig config = *snapshot;
   config.pool_size = 1;
   std::unique_ptr<hyleon::metadata::MetadataStore> session;
   try {

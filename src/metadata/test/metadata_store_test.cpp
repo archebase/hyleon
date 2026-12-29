@@ -13,8 +13,6 @@
 #include "pgwire/transaction_failure.hpp"
 #include "test_support/test_config.hpp"
 
-#include <signal.h>
-#include <stdlib.h>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -4122,7 +4120,7 @@ void RunPrivilegeAndOwnershipContract(MetadataStore& store) {
                              admin.id) == WriteResult::Changed));
   REQUIRE((table.owner_id == admin.id));
 
-  PrivilegeInfo privilege{"table", table.id, analyst.id, "SELECT", admin.id};
+  const PrivilegeInfo privilege{"table", table.id, analyst.id, "SELECT", admin.id};
   REQUIRE((store.GrantPrivilege(privilege) == WriteResult::Changed));
   PrivilegeInfo duplicate = privilege;
   duplicate.grantor_id = writer.id;

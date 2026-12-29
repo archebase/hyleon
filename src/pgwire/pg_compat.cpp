@@ -1638,10 +1638,10 @@ std::string OidAliasLookup(std::string_view literal, OidAliasType type) {
         catalog_name = decoded_name;
       }
       constexpr std::string_view prefix = "pg_catalog.";
-      if (catalog_name.rfind(prefix, 0) == 0) {
+      if (catalog_name.starts_with(prefix)) {
         catalog_name.remove_prefix(prefix.size());
       }
-      const auto found =
+      const auto* const found =
           std::find_if(kCatalogOids.begin(), kCatalogOids.end(),
                        [catalog_name](const auto& entry) { return entry.first == catalog_name; });
       if (found != kCatalogOids.end()) {
@@ -1737,10 +1737,14 @@ bool RewriteRegistrationCasts(TokenView& tokens) {
     if (!registration) {
       continue;
     }
-    const char* function = *registration == OidAliasType::Class  ? "__hyleon_regclass"
-                           : *registration == OidAliasType::Proc ? "__hyleon_regproc"
-                           : *registration == OidAliasType::Type ? "__hyleon_regtype"
-                                                                 : "__hyleon_regnamespace";
+    const char* function = "__hyleon_regnamespace";
+    if (*registration == OidAliasType::Class) {
+      function = "__hyleon_regclass";
+    } else if (*registration == OidAliasType::Proc) {
+      function = "__hyleon_regproc";
+    } else if (*registration == OidAliasType::Type) {
+      function = "__hyleon_regtype";
+    }
     tokens.SetText(index, hyleon::internal::HelperFunctionSql(function));
     EraseTokens(tokens, as_token, close - 1);
     changed = true;
@@ -1862,9 +1866,12 @@ std::optional<std::string> RewriteUseSystem(std::string_view sql) {
       target_lower != "system.information_schema" && target_lower != "system.main") {
     return std::nullopt;
   }
-  const std::string schema = target_lower == "system.information_schema" ? "information_schema"
-                             : target_lower == "system.main"             ? "main"
-                                                                         : "pg_catalog";
+  std::string schema = "pg_catalog";
+  if (target_lower == "system.information_schema") {
+    schema = "information_schema";
+  } else if (target_lower == "system.main") {
+    schema = "main";
+  }
   return "SET search_path = 'system." + schema + "'";
 }
 

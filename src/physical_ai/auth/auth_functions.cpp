@@ -278,11 +278,11 @@ void BootstrapRoleFunc(ClientContext& context, TableFunctionInput& data, DataChu
   EmitAuthRows(context, data, output, "__hyleon_bootstrap_role");
 }
 
-TableFunction MakeAuthTableFunction(const char* name, vector<LogicalType> arguments,
+TableFunction MakeAuthTableFunction(const char* name, const vector<LogicalType>& arguments,
                                     duckdb::table_function_t function,
                                     duckdb::table_function_bind_t bind,
                                     duckdb::table_function_init_global_t init) {
-  TableFunction table(name, std::move(arguments), function, bind, init);
+  TableFunction table(name, arguments, function, bind, init);
   table.projection_pushdown = false;
   return table;
 }

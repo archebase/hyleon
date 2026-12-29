@@ -210,7 +210,7 @@ std::vector<std::map<std::string, std::string>> ParseLogLines(const std::string&
     const auto end = output.find('\n', start);
     const std::string line = output.substr(start, end == std::string::npos ? end : end - start);
     if (!line.empty()) {
-      Require(line.rfind("hyleon-server: ", 0) == 0, "missing server log prefix");
+      Require(line.starts_with("hyleon-server: "), "missing server log prefix");
       entries.push_back(ParseFlatJson(std::string_view(line).substr(14)));
     }
     if (end == std::string::npos) {

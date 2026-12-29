@@ -1,6 +1,5 @@
 #include "hyleon_server/arguments.hpp"
 
-#include <stdlib.h>
 #include <cstdlib>
 #include <sstream>
 #include <string>
@@ -74,13 +73,13 @@ TEST_CASE("the role option rejects unknown and missing roles", "[server_argument
 }
 
 TEST_CASE("the server ignores environment configuration", "[server_arguments]") {
-  ::setenv("HYLEON_SERVER_CONFIG", "/tmp/from-env.toml", 1);
+  ::setenv("HYLEON_SERVER_CONFIG", "/tmp/from-env.toml", 1);  // NOLINT(concurrency-mt-unsafe)
   hyleon::Arguments arguments;
   hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
   std::string out;
   std::string err;
   const bool parsed = Parse({"hyleon-server"}, arguments, action, out, err);
-  ::unsetenv("HYLEON_SERVER_CONFIG");
+  ::unsetenv("HYLEON_SERVER_CONFIG");  // NOLINT(concurrency-mt-unsafe)
   REQUIRE(parsed);
   REQUIRE((arguments.config_path == "hyleon.toml"));
 }

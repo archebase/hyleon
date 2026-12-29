@@ -1349,7 +1349,8 @@ bool Session::PrepareStatement(const StatementText& text, Statement& statement, 
     return false;
   }
   {
-    hyleon::auth::TruncateStatementScope scope(*connection_.context, statement.truncate_statement);
+    hyleon::auth::TruncateStatementScope const scope(*connection_.context,
+                                                     statement.truncate_statement);
     statement.handle = connection_.Prepare(rewritten);
   }
   if (Failed(statement.handle.get())) {
@@ -1599,7 +1600,8 @@ SkippedCreation Session::RunNonRowStatement(Statement& statement,
 
 bool Session::RunStatement(Statement& statement, duckdb::vector<duckdb::Value>& values,
                            const std::vector<int16_t>& result_formats, MessageSink& sink) {
-  hyleon::auth::TruncateStatementScope scope(*connection_.context, statement.truncate_statement);
+  hyleon::auth::TruncateStatementScope const scope(*connection_.context,
+                                                   statement.truncate_statement);
   const duckdb::StatementType statement_type = statement.handle->GetStatementType();
   if (RefuseWriteInReadOnlyTransaction(statement_type, statement.writes, statement.sql, sink)) {
     NoteStatement(statement_type, statement.text, false);

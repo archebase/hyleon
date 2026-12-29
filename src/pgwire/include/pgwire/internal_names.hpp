@@ -79,7 +79,7 @@ inline std::string HelperFunctionSql(const char* name) {
 }
 
 inline bool IsHelperName(std::string_view name) {
-  return name.rfind("__hyleon_", 0) == 0;
+  return name.starts_with("__hyleon_");
 }
 
 inline bool IsIdentifierChar(char c) {
