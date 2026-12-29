@@ -8,9 +8,9 @@ List each significant change, explaining what changed, why this approach was cho
 
 ## How it works
 
-Start with Mermaid diagrams illustrating the critical execution flows, state transitions, and failure handling. Put the diagrams first, before any prose; do not collect them at the end of the description.
+Use one Mermaid diagram per critical execution flow, state transition, or failure-handling path. Immediately follow each diagram with its own prose description before introducing the next diagram; do not batch all diagrams at the start or end.
 
-Then use concise, formal prose to describe the diagram content. Start with the overall approach and explain why it solves the problem. Then progressively describe the key implementation details, design decisions, and interactions between components shown in the diagrams.
+Make the description follow the diagram's order: start with the overall approach and why it solves the problem, then walk through the steps, implementation details, design decisions, and component interactions in sequence.
 
 ## Verifications
 
