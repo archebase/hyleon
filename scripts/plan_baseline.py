@@ -339,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
         host, port = server.address.rsplit(":", 1)
         run_psql(
             psql,
-            f"host={host} port={port} user=hyleon dbname=memory",
+            f"host={host} port={port} user=hyleon dbname=system",
             "CREATE DATABASE hyleon LOCATION '" + str(workdir / "lake") + "'",
         )
         actual = collect_plans(psql, server, fixture)
