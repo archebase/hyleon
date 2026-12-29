@@ -8,9 +8,9 @@ List each significant change, explaining what changed, why this approach was cho
 
 ## How it works
 
-Use concise, formal prose. Start with the overall approach and explain why it solves the problem. Then progressively describe the key implementation details, design decisions, and interactions between components.
+Start with Mermaid diagrams illustrating the critical execution flows, state transitions, and failure handling. Put the diagrams first, before any prose; do not collect them at the end of the description.
 
-Include Mermaid sequence diagrams to illustrate critical execution flows, state transitions, and failure handling.
+Then use concise, formal prose to describe the diagram content. Start with the overall approach and explain why it solves the problem. Then progressively describe the key implementation details, design decisions, and interactions between components shown in the diagrams.
 
 ## Verifications
 
