@@ -27,14 +27,16 @@ Fork PR safety (approval before execution, ephemeral isolation, read-only token,
 
 ## Images and PostgreSQL
 
-- The public dev image is built from public sources only. It contains no internal tools, credentials, internal mirrors or private base layers. It ships the pinned DuckDB and vcpkg vendor sources, vcpkg baseline git metadata, and a prewarmed vcpkg binary cache under `/opt/vcpkg-cache`; CI jobs restore matching vendor sources from the image instead of downloading submodules, and configure with the image's binary cache instead of downloading dependencies.
+- The public dev image is built from public sources only. It contains no internal tools, credentials or private base layers. The Dockerfile defaults to the internal CR mirror of public Ubuntu and a domestic apt source; CI jobs restore matching vendor sources from the image instead of downloading submodules, and configure with the image's prewarmed vcpkg binary cache under `/opt/vcpkg-cache` instead of downloading dependencies.
 - The public image is published to GHCR for developers; CI runners pull the CI copy from the internal registry and never GHCR. Image tags use the date plus a short content hash; references use the full digest, never `latest`.
+- `update-dev-image` runs on the self-hosted VKE runner: the container job uses the image's Kaniko executor to build and push without a Docker daemon. The Dockerfile defaults to an internal CR Ubuntu base and a domestic apt mirror; repository mirror variables override the rest when set.
 - PostgreSQL 16 is installed in the dev image. Each test job creates its own temporary, empty database and removes it when finished; tests must not rely on a shared database or a service container.
 
 ## Caches
 
-- sccache is an internal CI cache stored in Volcengine TOS. Only trusted jobs on the default branch may update it; fork PRs compile without it.
+- sccache is an internal CI cache stored in Volcengine TOS (`TOS_BUCKET`, `TOS_ACCESS_KEY_ID`, `TOS_SECRET_ACCESS_KEY`, with endpoint/region secrets). Only trusted jobs on the default branch may update it; fork PRs compile without it.
 - Other caches (Cargo, uv, npm) use `actions/cache` under workspace paths. Keys include a cache schema version and dependency inputs; only trusted jobs save caches, and PR runs never save. The vcpkg binary cache is part of the dev image, not `actions/cache`.
+- Tool mirrors are optional GitHub repository variables: `HYLEON_CARGO_MIRROR`, `HYLEON_NPM_REGISTRY`, `HYLEON_UV_INDEX_URL`, `HYLEON_UV_DEFAULT_INDEX`, `HYLEON_PIP_INDEX_URL`, `HYLEON_PIP_TRUSTED_HOST`, `HYLEON_RUSTUP_DIST_SERVER`, `HYLEON_NODE_DIST_URL`, `HYLEON_APT_MIRROR`, and `HYLEON_UBUNTU_BASE_IMAGE`. When unset, the dev image defaults remain in effect.
 - Keep the repository cache allowance in mind and remove stale caches deliberately. Cache credentials are injected only into trusted jobs.
 
 ## Naming and layout
