@@ -55,16 +55,6 @@ std::string BuildAttachSql(const metadata::CatalogInfo& catalog) {
          std::to_string(catalog.id) + ");";
 }
 
-std::string BuildAdoptCatalogSql(const CatalogConfig& catalog) {
-  return "CREATE DATABASE IF NOT EXISTS " + duckdb::SQLQuotedIdentifier::ToString(catalog.name) +
-         " LOCATION " + duckdb::SQLString::ToString(catalog.location) +
-         " WITH (READ_ONLY = " + std::string(hyleon::pgwire::BoolText(catalog.ReadOnly())) +
-         (catalog.endpoint.empty()
-              ? std::string()
-              : ", ENDPOINT = " + duckdb::SQLString::ToString(catalog.endpoint)) +
-         ");";
-}
-
 std::string BuildGrammarSetupSql(const std::vector<std::string>& extensions) {
   std::string sql = "SET active_grammar_extensions=[";
   for (size_t index = 0; index < extensions.size(); index++) {
@@ -245,33 +235,6 @@ void ConfigureConnection(duckdb::Connection& bootstrap, const ServerConfig& conf
   }
 }
 
-void AdoptConfiguredCatalogs(duckdb::Connection& bootstrap, ServerConfig& config,
-                             metadata::MetadataStore& store,
-                             std::vector<metadata::CatalogInfo>& catalogs,
-                             std::vector<std::string>& unserved) {
-  config.wire.grammar_extensions = {"physical_ai"};
-  if (config.catalogs.empty()) {
-    return;
-  }
-  std::string error;
-  if (!RunSql(bootstrap, BuildGrammarSetupSql(config.wire.grammar_extensions), error)) {
-    throw std::runtime_error("could not enable the catalog statements: " + error);
-  }
-  for (const auto& catalog : config.catalogs) {
-    if (!RunSql(bootstrap, BuildAdoptCatalogSql(catalog), error)) {
-      hyleon::pgwire::LogServerDiagnostic("could not adopt catalog ", catalog.name, " at ",
-                                          catalog.location, ": ", error);
-      unserved.push_back(catalog.name + "=" + catalog.location);
-    }
-  }
-  const auto registry = ReadCatalogRegistry([&store] { return store.ListCatalogs(); });
-  if (!registry.ok) {
-    throw std::runtime_error("could not read the catalog registry from the metadata store: " +
-                             registry.error);
-  }
-  catalogs = registry.catalogs;
-}
-
 void ReportCatalogDiagnostics(const ServerConfig& config,
                               const std::vector<metadata::CatalogInfo>& catalogs) {
   const bool default_found =
@@ -280,9 +243,8 @@ void ReportCatalogDiagnostics(const ServerConfig& config,
                   [&](const auto& catalog) { return catalog.name == config.default_catalog; });
   if (catalogs.empty()) {
     hyleon::pgwire::LogServerDiagnostic(
-        "the metadata registry is empty and the configuration declares no catalog; create the "
-        "first one with CREATE DATABASE <name> LOCATION '<uri>' or declare it in a [[catalog]] "
-        "section");
+        "the metadata registry is empty; create the first one with "
+        "CREATE DATABASE <name> LOCATION '<uri>'");
   } else if (config.default_catalog.empty()) {
     hyleon::pgwire::LogServerDiagnostic(
         catalogs.size(),
@@ -316,7 +278,7 @@ std::vector<metadata::CatalogInfo> AttachCatalogs(
 
 }
 
-EngineRuntime StartEngine(ServerConfig& config, bool adopt_configured_catalogs) {
+EngineRuntime StartEngine(ServerConfig& config) {
   EngineRuntime runtime;
   try {
     runtime.database = OpenEngine(config);
@@ -372,15 +334,7 @@ EngineRuntime StartEngine(ServerConfig& config, bool adopt_configured_catalogs) 
   }
 
   std::vector<std::string> unserved;
-  if (adopt_configured_catalogs) {
-    try {
-      AdoptConfiguredCatalogs(bootstrap, config, *runtime.store, catalogs, unserved);
-    } catch (const std::exception& error) {
-      throw EngineStartupError(error.what());
-    }
-  } else {
-    config.wire.grammar_extensions = {"physical_ai"};
-  }
+  config.wire.grammar_extensions = {"physical_ai"};
 
   if (bootstrap_outcome.role_id > 0) {
     try {

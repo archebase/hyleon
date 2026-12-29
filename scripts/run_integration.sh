@@ -121,6 +121,8 @@ LAUNCHER
   address="$SERVER_ADDRESS"
   host="${address%:*}"
   port="${address##*:}"
+  server_create_catalog "$address" hyleon "$data_dir/lake" false || exit 1
+  server_create_catalog "$address" hyleon_ro "$data_dir/lake-ro" true || exit 1
 
   status=0
   "$pg_regress" \
@@ -190,8 +192,8 @@ run_pgwire() {
 [session]
 timezone = "UTC"
 TOML
-    server_append_catalog "$config" hyleon "$lake"
     server_start_and_await "$binary" "$config" "$log" "hyleon-server ($name)" || exit 1
+    server_create_catalog "$SERVER_ADDRESS" hyleon "$lake" false "$password" || exit 1
     pids+=("$SERVER_PID")
     labels+=("$name")
     STARTED_ADDRESS="$SERVER_ADDRESS"
@@ -238,13 +240,13 @@ run_udf_library() {
 dynamic_library_path = "$library_dir"
 require_library_signature = false
 TOML
-  server_append_catalog "$work/hyleon.toml" hyleon "$work/lake"
   mkdir -p "$work/lake"
 
   start_server() {
     current_phase="$1"
     server_start_and_await "$server" "$work/hyleon.toml" "$work/server-$1.log" "the server" || exit 1
     port="${SERVER_ADDRESS##*:}"
+    server_create_catalog "$SERVER_ADDRESS" hyleon "$work/lake" false || exit 1
   }
 
   stop_server() {
@@ -337,11 +339,10 @@ run_sql_surface() {
 [engine]
 temp_directory = "$work/tmp"
 TOML
-  server_append_catalog "$work/hyleon.toml" hyleon "$work/lake"
-
   server_start_and_await "$server" "$work/hyleon.toml" "$work/server.log" "the server" || exit 1
   trap 'server_stop "$SERVER_PID" "the server"' EXIT
   port="${SERVER_ADDRESS##*:}"
+  server_create_catalog "$SERVER_ADDRESS" hyleon "$work/lake" false || exit 1
   connection="host=127.0.0.1 port=$port user=hyleon dbname=hyleon"
 
   sql() { "$psql_bin" -X -A -t -q "$connection" -c "$1" 2>&1 || true; }

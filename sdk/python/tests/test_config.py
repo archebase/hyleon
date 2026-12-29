@@ -27,10 +27,6 @@ region = "us-east-1"
 access_key_id = "AK"
 secret_access_key = "SK"
 path_style_access = true
-
-[[catalog]]
-name = "analytics"
-ownership = "read-only"
 """
 
 
@@ -67,9 +63,7 @@ def test_hyleon_config_file_supplies_both_data_planes(config_path):
     assert config.threads == 4
     assert config.memory_limit == "2GB"
     assert config.temp_directory == "/tmp/hyleon-test-tmp"
-    assert [catalog.name for catalog in config.catalogs] == ["analytics"]
-    assert config.catalogs[0].location is None
-    assert config.catalogs[0].read_only is True
+    assert config.catalogs == ()
     assert config.object_store.endpoint_url == ENDPOINT
     assert config.object_store.region == "us-east-1"
     assert config.object_store.access_key_id == "AK"
@@ -102,6 +96,12 @@ def test_unknown_section_and_key_are_rejected(tmp_path, config_path):
     bad_key.write_text("[metadata_store]\negg = 1\n", encoding="utf-8")
     with pytest.raises(ConfigurationError, match="unknown key"):
         resolve_config(str(bad_key))
+    catalog_section = tmp_path / "catalog.toml"
+    catalog_section.write_text(
+        "[[catalog]]\nname = \"analytics\"\nlocation = \"/tmp/lake\"\n", encoding="utf-8"
+    )
+    with pytest.raises(ConfigurationError, match="unknown section"):
+        resolve_config(str(catalog_section))
 
 
 def test_explicit_arguments_override_config_file(tmp_path, config_path):

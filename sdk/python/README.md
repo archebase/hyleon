@@ -102,19 +102,20 @@ Only one process can open a local metadata file at a time.
 [metadata_store]
 type = "postgres"
 dsn = "postgresql://hyleon@db.example.invalid:5432/hyleon"
-
-[[catalog]]
-name = "analytics"
-ownership = "read-only"
 ```
 
 ```python
 import hyleon
 
-with hyleon.connect(config_path="hyleon.toml") as con:
+with hyleon.connect(
+    config_path="hyleon.toml",
+    catalogs=[{"name": "analytics", "ownership": "read-only"}],
+) as con:
     con.sql("SELECT count(*) FROM analytics.public.events")
 ```
 
+- Catalogs are stored in the metadata store and created with SQL, or attached explicitly through
+  the `catalogs` argument; the configuration file has no catalog section.
 - With a PostgreSQL metadata backend, a catalog can be specified by name only; the engine resolves
   its location and id during `ATTACH` through `HYLEON_CATALOG_NAME`, matching the
   `HYLEON_CATALOG_ID` binding hyleon-server uses.

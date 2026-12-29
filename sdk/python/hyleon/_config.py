@@ -1,8 +1,8 @@
 """Hyleon configuration loading and resolution for the Python SDK.
 
 hyleon-python reads the same Hyleon TOML configuration schema as
-hyleon-server. The SDK uses the [metadata_store], [auth], [engine], [[catalog]] and
-[object_store] sections; server-only sections are accepted and ignored.
+hyleon-server. The SDK uses the [metadata_store], [auth], [engine] and [object_store]
+sections; server-only sections are accepted and ignored.
 Explicit connect() arguments override values from the configuration file.
 """
 
@@ -37,7 +37,6 @@ TOP_LEVEL_SECTIONS = frozenset(
         "auth",
         "metadata_store",
         "object_store",
-        "catalog",
         "engine",
         "session",
         "transaction",
@@ -63,9 +62,6 @@ ALLOWED_ENGINE_KEYS = frozenset(
         "ai_model",
         "secret_directory",
     }
-)
-ALLOWED_CATALOG_KEYS = frozenset(
-    {"name", "location", "type", "endpoint_url", "ownership"}
 )
 ALLOWED_OBJECT_STORE_KEYS = frozenset(
     {
@@ -266,31 +262,6 @@ def _normalize_backend(value, path):
     return backend
 
 
-def _catalog_from_config(spec, path):
-    if not isinstance(spec, dict):
-        raise ConfigurationError(f"{path}: every [[catalog]] entry has to be a table")
-    _check_keys(spec, "catalog", ALLOWED_CATALOG_KEYS, path)
-    name = _string(spec, "name", "catalog", path)
-    if not name:
-        raise ConfigurationError(f"{path}: a [[catalog]] entry needs a name")
-    location = _string(spec, "location", "catalog", path)
-    catalog_type = _string(spec, "type", "catalog", path)
-    if catalog_type is not None and catalog_type not in ("local", "remote"):
-        raise ConfigurationError(f"{path}: catalog.type must be local or remote")
-    _string(spec, "endpoint_url", "catalog", path)
-    ownership = _string(spec, "ownership", "catalog", path)
-    normalized = ownership.lower() if ownership else "managed"
-    if normalized in ("read-only", "read_only", "readonly"):
-        read_only = True
-    elif normalized in ("managed", "read-write", "read_write", "readwrite"):
-        read_only = False
-    else:
-        raise ConfigurationError(
-            f"{path}: catalog.ownership must be managed, read-write or read-only"
-        )
-    return Catalog(name=name, location=location, read_only=read_only)
-
-
 def _catalog_from_argument(spec, path):
     if not isinstance(spec, dict):
         raise ConfigurationError(
@@ -431,15 +402,7 @@ def resolve_config(
     if catalogs is not None:
         resolved_catalogs = tuple(_catalog_from_argument(entry, path) for entry in catalogs)
     else:
-        catalog_section = root.get("catalog")
-        if catalog_section is None:
-            resolved_catalogs = ()
-        elif not isinstance(catalog_section, list):
-            raise ConfigurationError(
-                f"{path}: catalog has to be a list of tables, written as [[catalog]]"
-            )
-        else:
-            resolved_catalogs = tuple(_catalog_from_config(entry, path) for entry in catalog_section)
+        resolved_catalogs = ()
     if backend != "postgres" and any(catalog.location is None for catalog in resolved_catalogs):
         missing = next(catalog.name for catalog in resolved_catalogs if catalog.location is None)
         raise ConfigurationError(

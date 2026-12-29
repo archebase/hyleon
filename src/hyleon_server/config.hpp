@@ -48,18 +48,6 @@ struct ObjectStorageConfig {
   bool allow_http = false;
 };
 
-struct CatalogConfig {
-  std::string name;
-  std::string location;
-  hyleon::metadata::CatalogStorage storage = hyleon::metadata::CatalogStorage::Local;
-  hyleon::metadata::CatalogOwnership ownership = hyleon::metadata::CatalogOwnership::Managed;
-  std::string endpoint;
-
-  [[nodiscard]] bool ReadOnly() const {
-    return ownership == hyleon::metadata::CatalogOwnership::ReadOnly;
-  }
-};
-
 struct ServerlessConfig {
   bool enabled = false;
   coordinator::CoordinatorConfig coordinator;
@@ -73,7 +61,6 @@ struct ServerConfig {
   std::string bootstrap_password_file;
   std::string legacy_auth_user;
   std::string legacy_auth_password;
-  std::vector<CatalogConfig> catalogs;
   std::string default_catalog;
   std::string default_storage_location;
   EngineConfig engine;
@@ -117,15 +104,6 @@ inline constexpr std::string_view kAuthPassword = "password";
 constexpr std::array<std::string_view, 5> kAuthKeys = {
     {kAuthMethod, kAuthUser, kAuthPassword, kBootstrapRole, kBootstrapPasswordFile}};
 
-inline constexpr std::string_view kCatalog = "catalog";
-inline constexpr std::string_view kCatalogName = "name";
-inline constexpr std::string_view kCatalogLocation = "location";
-inline constexpr std::string_view kCatalogStorage = "type";
-inline constexpr std::string_view kCatalogEndpoint = "endpoint_url";
-inline constexpr std::string_view kCatalogOwnership = "ownership";
-constexpr std::array<std::string_view, 5> kCatalogKeys = {
-    {kCatalogName, kCatalogLocation, kCatalogStorage, kCatalogEndpoint, kCatalogOwnership}};
-
 inline constexpr std::string_view kMetadataBackend = "type";
 inline constexpr std::string_view kMetadataPath = "path";
 inline constexpr std::string_view kMetadataDsn = "dsn";
@@ -138,8 +116,8 @@ inline constexpr std::string_view kSessionTimezone = "timezone";
 constexpr std::array<std::string_view, 2> kSessionKeys = {
     {kSessionServerVersion, kSessionTimezone}};
 
-constexpr std::array<std::string_view, 10> kSections = {
-    {kServer, kAuth, kMetadata, kObjectStorage, kCatalog, kEngine, kSession, kTransaction, kCache,
+constexpr std::array<std::string_view, 9> kSections = {
+    {kServer, kAuth, kMetadata, kObjectStorage, kEngine, kSession, kTransaction, kCache,
      kServerless}};
 
 inline constexpr std::string_view kObjectStorageEndpointUrl = "endpoint_url";

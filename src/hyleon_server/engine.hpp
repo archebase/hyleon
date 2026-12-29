@@ -28,7 +28,7 @@ public:
   using std::runtime_error::runtime_error;
 };
 
-EngineRuntime StartEngine(ServerConfig& config, bool adopt_configured_catalogs);
+EngineRuntime StartEngine(ServerConfig& config);
 
 std::unique_ptr<duckdb::Connection> OpenSessionConnection(const EngineRuntime& runtime,
                                                           const ServerConfig& config,

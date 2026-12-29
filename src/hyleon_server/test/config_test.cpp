@@ -93,7 +93,6 @@ void RequireDefaultMetadata(const hyleon::ServerConfig& config,
   REQUIRE((config.transaction.transaction_timeout_seconds == 86400));
   REQUIRE((config.transaction.snapshot_retention_seconds == 2592000));
   REQUIRE((config.transaction.gc_task_claim_seconds == 3600));
-  REQUIRE(config.catalogs.empty());
 }
 
 void RequireDefaultWireEndpoints(const hyleon::ServerConfig& config) {
@@ -183,8 +182,7 @@ std::string ScratchMetadata(std::string_view name) {
 }
 
 std::vector<RefusalCase> EngineRefusalCases(const std::string& metadata, const std::string& spill,
-                                            const std::string& async_only,
-                                            const std::string& catalogs) {
+                                            const std::string& async_only) {
   return {
       {"[engine]\nmemory_limt = \"1GB\"\n", {"memory_limt", "memory_limit"}},
       {metadata + "[engine]\ntemp_directory = \".tmp\"\n", {"absolute", "temp_directory"}},
@@ -201,10 +199,6 @@ std::vector<RefusalCase> EngineRefusalCases(const std::string& metadata, const s
       {async_only + "[engine]\nasync_threads = \"8\"\n",
        {"engine.async_threads", "engine.threads"}},
       {"[engine]\nthreads = \"4\"\nasync_threads = \"many\"\n", {"engine.async_threads"}},
-      {catalogs + "[[catalog]]\nname = \"lake\"\nlocation = \"lake\"\n", {"absolute"}},
-      {catalogs + "[[catalog]]\nname = \"lake\"\nlocation = \"/srv/data/lake\"\n"
-                  "[[catalog]]\nname = \"other\"\nlocation = \"/srv/data/Lake\"\n",
-       {"one location"}},
   };
 }
 
@@ -227,21 +221,9 @@ std::vector<RefusalCase> ServerRefusalCases(const std::string& metadata) {
       {"[server]\nconnect_timeout_ms = -1\n", {"positive"}},
       {"[server]\nidle_timeout_ms = -1\n", {"not be negative"}},
       {"[server]\nwrite_timeout_ms = -1\n", {"not be negative"}},
-      {"[[catalog]]\nname = \"lake\"\n", {"location"}},
-      {"[[catalog]]\nlocation = \"/srv/lake\"\n", {"name"}},
-      {"[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\npaths = \"x\"\n", {"paths"}},
-      {"[[catalog]]\nname = \"lake\"\nlocation = \"ns\"\ntype = \"remote\"\n", {"endpoint"}},
-      {"[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\nendpoint_url = \"https://ns\"\n",
-       {"remote"}},
-      {"[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\nownership = \"read-write\"\n",
-       {"managed"}},
-      {"[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\nownership = \"owner\"\n",
-       {"managed"}},
-      {"[[catalog]]\nname = \"lake\"\nlocation = \"/srv/a\"\n"
-       "[[catalog]]\nname = \"lake\"\nlocation = \"/srv/b\"\n",
-       {"twice"}},
-      {"[catalog]\nname = \"lake\"\nlocation = \"/srv/lake\"\n", {"[[catalog]]"}},
-      {"[[catalogs]]\nname = \"lake\"\nlocation = \"/srv/lake\"\n", {"catalogs", "catalog"}},
+      {"[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\n",
+       {"unknown key catalog", "metadata_store, object_store, engine"}},
+      {"[catalog]\nname = \"lake\"\nlocation = \"/srv/lake\"\n", {"unknown key catalog"}},
   };
 }
 
@@ -419,33 +401,6 @@ TEST_CASE("the engine secret directory a deployment configures", "[server_config
   REQUIRE((reloaded.engine.secret_directory == (state / "secrets").string()));
 }
 
-TEST_CASE("the catalogs a deployment declares", "[server_config]") {
-  const std::string text = "[metadata_store]\npath = \"" +
-                           (ScratchDirectory() / "catalogs.duckdb").string() +
-                           "\"\n"
-                           "[[catalog]]\nname = \"lake\"\nlocation = \"/srv/lake\"\n"
-                           "[[catalog]]\nname = \"archive\"\nlocation = "
-                           "\"oss://bucket/archive\"\nownership = \"read-only\"\n";
-  const hyleon::ServerConfig config = hyleon::LoadConfigFile(Write("catalogs.toml", text));
-
-  REQUIRE((config.catalogs.size() == 2));
-  REQUIRE((config.catalogs[0].name == "lake"));
-  REQUIRE((config.catalogs[0].location == "/srv/lake"));
-  REQUIRE((config.catalogs[0].ownership == hyleon::metadata::CatalogOwnership::Managed));
-  REQUIRE((config.catalogs[0].storage == hyleon::metadata::CatalogStorage::Local));
-  REQUIRE((config.catalogs[1].name == "archive"));
-  REQUIRE((config.catalogs[1].location == "oss://bucket/archive"));
-  REQUIRE((config.catalogs[1].ownership == hyleon::metadata::CatalogOwnership::ReadOnly));
-  REQUIRE(config.catalogs[1].ReadOnly());
-
-  const std::string rendered = hyleon::RenderConfig(config);
-  const std::string again =
-      hyleon::RenderConfig(hyleon::LoadConfigFile(Write("catalogs_again.toml", rendered)));
-  REQUIRE((rendered == again));
-  REQUIRE((again.find("/srv/lake") != std::string::npos));
-  REQUIRE((again.find("oss://bucket/archive") != std::string::npos));
-}
-
 TEST_CASE("rendering a configuration round trips", "[server_config]") {
   const std::string text =
       "[server]\nport = 6543\n[auth]\nmethod = \"scram-sha-256\"\n"
@@ -479,11 +434,10 @@ TEST_CASE("rendering a configuration round trips", "[server_config]") {
 TEST_CASE("the files a deployment refuses", "[server_config]") {
   const std::string state = ScratchMetadata("refused-state.duckdb");
   const std::string async_only = ScratchMetadata("async_only.duckdb");
-  const std::string catalogs = ScratchMetadata("catalogs.duckdb");
   const std::string spill = (ScratchDirectory() / "refused-spill").string();
 
   RequireRefusals(ServerRefusalCases(state));
-  RequireRefusals(EngineRefusalCases(state, spill, async_only, catalogs));
+  RequireRefusals(EngineRefusalCases(state, spill, async_only));
 }
 
 TEST_CASE("the transaction bounds a deployment exceeds", "[server_config]") {
@@ -582,7 +536,6 @@ TEST_CASE("the value types a deployment refuses", "[server_config]") {
       {"[engine]\nmemory_limit = 2147483648\n", {"engine.memory_limit", "a string"}},
       {"[engine]\nrequire_library_signature = \"yes\"\n",
        {"engine.require_library_signature", "a boolean"}},
-      {"[[catalog]]\nname = 1\nlocation = \"/srv/lake\"\n", {"catalog.name", "a string"}},
       {"server = 1\n", {"refused.toml", "server", "table"}},
       {"auth = \"trust\"\n", {"auth", "table"}},
       {"engine = 4\n", {"engine", "table"}},

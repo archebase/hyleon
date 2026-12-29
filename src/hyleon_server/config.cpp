@@ -409,88 +409,6 @@ void ReadServerless(const toml::table& root, ServerConfig& config, const std::st
   }
 }
 
-void ReadCatalogs(const toml::table& root, ServerConfig& config, const std::string& path) {
-  const auto* node = root.get(config_key::kCatalog);
-  if (node == nullptr) {
-    return;
-  }
-  const auto* entries = node->as_array();
-  if (entries == nullptr) {
-    throw std::runtime_error(
-        duckdb::StringUtil::Format("%s: %s has to be a list of tables, written as [[%s]]", path,
-                                   Name(config_key::kCatalog), Name(config_key::kCatalog)));
-  }
-  for (const auto& entry : *entries) {
-    const auto* table = entry.as_table();
-    if (table == nullptr) {
-      throw std::runtime_error(duckdb::StringUtil::Format(
-          "%s: every [[%s]] entry has to be a table with %s", path, Name(config_key::kCatalog),
-          KeyList(config_key::kCatalogKeys)));
-    }
-    RejectUnknownKeys(*table, config_key::kCatalog, config_key::kCatalogKeys, path);
-    CatalogConfig catalog;
-    Assign(*table, config_key::kCatalog, config_key::kCatalogName, catalog.name, path);
-    Assign(*table, config_key::kCatalog, config_key::kCatalogLocation, catalog.location, path);
-    std::string storage_name;
-    std::string ownership_name;
-    Assign(*table, config_key::kCatalog, config_key::kCatalogStorage, storage_name, path);
-    Assign(*table, config_key::kCatalog, config_key::kCatalogOwnership, ownership_name, path);
-    Assign(*table, config_key::kCatalog, config_key::kCatalogEndpoint, catalog.endpoint, path);
-    if (!storage_name.empty()) {
-      const auto parsed_storage = hyleon::metadata::ParseCatalogStorage(storage_name);
-      if (!parsed_storage) {
-        throw std::runtime_error(duckdb::StringUtil::Format(
-            "%s: [[%s]] %s of catalog %s must be %s", path, Name(config_key::kCatalog),
-            Name(config_key::kCatalogStorage), catalog.name,
-            hyleon::metadata::AcceptableNames(catalog.storage)));
-      }
-      catalog.storage = *parsed_storage;
-    }
-    if (!ownership_name.empty()) {
-      const auto parsed_ownership = hyleon::metadata::ParseCatalogOwnership(ownership_name);
-      if (!parsed_ownership) {
-        throw std::runtime_error(duckdb::StringUtil::Format(
-            "%s: [[%s]] %s of catalog %s must be %s", path, Name(config_key::kCatalog),
-            Name(config_key::kCatalogOwnership), catalog.name,
-            hyleon::metadata::AcceptableNames(catalog.ownership)));
-      }
-      catalog.ownership = *parsed_ownership;
-    }
-    if (catalog.storage == hyleon::metadata::CatalogStorage::Remote && catalog.endpoint.empty()) {
-      throw std::runtime_error(duckdb::StringUtil::Format(
-          "%s: [[%s]] %s of catalog %s declares storage = \"remote\" and needs %s", path,
-          Name(config_key::kCatalog), Name(config_key::kCatalogName), catalog.name,
-          Name(config_key::kCatalogEndpoint)));
-    }
-    if (catalog.storage == hyleon::metadata::CatalogStorage::Local && !catalog.endpoint.empty()) {
-      throw std::runtime_error(duckdb::StringUtil::Format(
-          "%s: [[%s]] %s of catalog %s is only for storage = \"remote\"", path,
-          Name(config_key::kCatalog), Name(config_key::kCatalogEndpoint), catalog.name));
-    }
-    if (catalog.storage == hyleon::metadata::CatalogStorage::Local &&
-        catalog.ownership == hyleon::metadata::CatalogOwnership::ReadWrite) {
-      throw std::runtime_error(duckdb::StringUtil::Format(
-          "%s: [[%s]] %s of catalog %s cannot be \"read-write\" with storage = \"local\": the "
-          "deployment either owns its registry (\"managed\") or reads somebody else's data as a "
-          "read-only catalog (\"read-only\")",
-          path, Name(config_key::kCatalog), Name(config_key::kCatalogOwnership), catalog.name));
-    }
-    if (catalog.name.empty() || catalog.location.empty()) {
-      throw std::runtime_error(duckdb::StringUtil::Format(
-          "%s: a [[%s]] entry needs both %s and %s", path, Name(config_key::kCatalog),
-          Name(config_key::kCatalogName), Name(config_key::kCatalogLocation)));
-    }
-    for (const auto& declared : config.catalogs) {
-      if (declared.name == catalog.name) {
-        throw std::runtime_error(
-            duckdb::StringUtil::Format("%s: [[%s]] declares the catalog %s twice", path,
-                                       Name(config_key::kCatalog), catalog.name));
-      }
-    }
-    config.catalogs.push_back(std::move(catalog));
-  }
-}
-
 void ReadEngine(const toml::table& root, ServerConfig& config, const std::string& path) {
   const auto* table = Section(root, config_key::kEngine, path);
   if (table == nullptr) {
@@ -517,35 +435,6 @@ void ReadEngine(const toml::table& root, ServerConfig& config, const std::string
          config.engine.secret_directory, path);
   Assign(*table, config_key::kEngine, config_key::kEngineRequireLibrarySignature,
          config.engine.require_library_signature, path);
-}
-
-std::string LocationIdentity(const std::string& uri) {
-  std::error_code error;
-  const auto canonical = std::filesystem::weakly_canonical(uri, error);
-  const std::string location = error ? uri : canonical.string();
-  return hyleon::pgwire::FoldAscii(location);
-}
-
-void RejectDuplicateLocations(const ServerConfig& config, const std::string& path) {
-  std::vector<std::pair<std::string, std::string>> served_locations;
-  for (const auto& catalog : config.catalogs) {
-    if (hyleon::pgwire::UriHasScheme(catalog.location)) {
-      continue;
-    }
-    const std::string location = LocationIdentity(catalog.location);
-    for (const auto& served : served_locations) {
-      if (served.first != location) {
-        continue;
-      }
-      throw std::runtime_error(duckdb::StringUtil::Format(
-          "%s: [[%s]] %s of catalogs %s and %s name one location (%s, compared with its case "
-          "folded and its symbolic links resolved); one location cannot be the identity of two "
-          "catalogs",
-          path, Name(config_key::kCatalog), Name(config_key::kCatalogLocation), served.second,
-          catalog.name, location));
-    }
-    served_locations.emplace_back(location, catalog.name);
-  }
 }
 
 bool IsLoopbackIpv4(std::string_view host) {
@@ -614,17 +503,6 @@ void Validate(const ServerConfig& config, const std::string& path) {
           path, KeyLabel(config_key::kMetadata, config_key::kMetadataPath)));
     }
   }
-  for (const auto& catalog : config.catalogs) {
-    if (hyleon::pgwire::UriHasScheme(catalog.location) ||
-        std::filesystem::path(catalog.location).is_absolute()) {
-      continue;
-    }
-    throw std::runtime_error(duckdb::StringUtil::Format(
-        "%s: [[%s]] %s of catalog %s must be an absolute path; a relative path resolves against "
-        "the working directory of the process",
-        path, std::string(config_key::kCatalog), std::string(config_key::kCatalogLocation),
-        catalog.name));
-  }
   if (config.engine.async_threads_count > 0 && config.engine.threads_count == 0) {
     throw std::runtime_error(duckdb::StringUtil::Format(
         "%s: %s requires %s; the engine has no thread count of its own to derive from", path,
@@ -638,7 +516,6 @@ void Validate(const ServerConfig& config, const std::string& path) {
         Name(config_key::kMetadataBackend),
         std::string(metadata::NameOf(metadata::MetadataBackend::Postgres))));
   }
-  RejectDuplicateLocations(config, path);
 }
 
 void SettleTempDirectory(ServerConfig& config, const std::string& path) {
@@ -732,16 +609,6 @@ toml::table RenderDocument(const ServerConfig& config) {
            config.object_storage.path_style_access},
           {std::string(config_key::kObjectStorageAllowHttp),
            config.object_storage.allow_http}});
-  toml::array catalogs;
-  for (const auto& catalog : config.catalogs) {
-    catalogs.push_back(toml::table{
-        {std::string(config_key::kCatalogName), catalog.name},
-        {std::string(config_key::kCatalogLocation), catalog.location},
-        {std::string(config_key::kCatalogStorage), hyleon::metadata::NameOf(catalog.storage)},
-        {std::string(config_key::kCatalogEndpoint), catalog.endpoint},
-        {std::string(config_key::kCatalogOwnership), hyleon::metadata::NameOf(catalog.ownership)}});
-  }
-  document.insert_or_assign(std::string(config_key::kCatalog), std::move(catalogs));
   document.insert_or_assign(
       std::string(config_key::kEngine),
       toml::table{
@@ -833,7 +700,6 @@ ServerConfig LoadConfigFile(const std::string& path) {
   ReadAuth(root, config, path);
   ReadMetadata(root, config, path);
   ReadObjectStorage(root, config, path);
-  ReadCatalogs(root, config, path);
   ReadEngine(root, config, path);
   ReadSession(root, config, path);
   ReadTransaction(root, config, path);

@@ -104,7 +104,7 @@ int RunCoordinator(hyleon::ServerConfig& config) {
   }
   hyleon::server::EngineRuntime runtime;
   try {
-    runtime = hyleon::server::StartEngine(config, true);
+    runtime = hyleon::server::StartEngine(config);
   } catch (const std::exception& error) {
     hyleon::pgwire::LogServerDiagnostic(error.what());
     return 1;
