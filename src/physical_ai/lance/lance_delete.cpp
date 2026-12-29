@@ -64,7 +64,7 @@ bool TryFindDeleteLogicalGet(LogicalOperator& node, LogicalGet*& out_get, string
   if (node.type == LogicalOperatorType::LOGICAL_GET) {
     auto& get = node.Cast<LogicalGet>();
     if (get.function.GetName() != "__lance_table_scan") {
-      out_error = "unsupported DELETE plan: expected __lance_table_scan, got " +
+      out_error = "unsupported DELETE plan: expected a Lance table scan, got " +
                   get.function.GetName().GetIdentifierName();
       return false;
     }

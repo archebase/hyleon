@@ -31,7 +31,6 @@
 #include "lance_ffi.hpp"
 #include "lance_metadata_store.hpp"
 #include "metadata/metadata_store.hpp"
-#include "pgwire/fragment_cache_metrics.hpp"
 #include "pgwire/sql_quote.hpp"
 #include "string_util.hpp"
 #include "yyjson.hpp"
@@ -368,7 +367,6 @@ std::optional<std::vector<FragmentDisplay>> LoadFragments(duckdb::ClientContext&
   duckdb::RegisterLanceLocationCredentials(context, table.location);
   const int64_t latest = duckdb::LanceDatasetLatestVersion(context, table.location);
   if (latest >= 0 && latest == table.fragments_version && !table.fragments_json.empty()) {
-    RecordFragmentsCacheHit();
     DUCKDB_LOG_DEBUG(context, "hyleon: fragments cache hit for table %lld at manifest version %lld",
                      static_cast<long long>(table.table_id),
                      static_cast<long long>(table.fragments_version));
@@ -378,7 +376,6 @@ std::optional<std::vector<FragmentDisplay>> LoadFragments(duckdb::ClientContext&
     return ParseFragmentsJson(table.fragments_json);
   }
   if (latest >= 0 && latest != table.fragments_version) {
-    RecordFragmentsVersionMismatch();
     DUCKDB_LOG_INFO(context,
                     "hyleon: fragments cache version mismatch for table %lld: cached=%lld "
                     "manifest=%lld",
@@ -416,9 +413,6 @@ std::optional<std::vector<FragmentDisplay>> LoadFragments(duckdb::ClientContext&
   const std::string json = SerializeFragmentsJson(rows);
   const double rebuild_seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - rebuild_started).count();
-  RecordFragmentsCacheRefresh();
-  RecordFragmentsCacheRefreshSeconds(rebuild_seconds);
-  RecordFragmentsJsonBytes(json.size());
   DUCKDB_LOG_INFO(context,
                   "hyleon: fragments cache rebuilt for table %lld at manifest version %lld: "
                   "fragments=%zu json_bytes=%zu rebuild_ms=%.3f",

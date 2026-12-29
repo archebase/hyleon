@@ -104,8 +104,9 @@ Only one process can open a local metadata file at a time.
     con.sql("SELECT count(*) FROM analytics.public.events")
 
 - The DSN can also be provided in a custom profile through `metadata_dsn_env` or `metadata_dsn`.
-- With a PostgreSQL metadata backend, a catalog can be specified by name only; the metadata store
-  resolves its location and id, using the same `ATTACH ... HYLEON_CATALOG_ID` statement as hyleon-server.
+- With a PostgreSQL metadata backend, a catalog can be specified by name only; the engine resolves
+  its location and id during `ATTACH` through `HYLEON_CATALOG_NAME`, matching the
+  `HYLEON_CATALOG_ID` binding hyleon-server uses.
 - Only a local catalog absent from the metadata store needs an explicit `location`.
 - When only `metadata_path=` or `metadata_dsn=` is passed, the backend is inferred: a file path selects
   the local file backend and a DSN selects PostgreSQL.

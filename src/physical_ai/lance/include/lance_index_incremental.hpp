@@ -40,8 +40,6 @@ string LanceIndexExistsMessage(const string& index_name);
 [[noreturn]] void ThrowLanceIndexExists(const string& index_name);
 
 TableFunction LanceIndexCreatePlanTableFunction();
-TableFunction LanceIndexApplyTableFunction();
-void RegisterLanceIndexIncremental(ExtensionLoader& loader);
 
 void LanceSyncTableIndexMetadataRow(ClientContext& context,
                                     const hyleon::metadata::TableInfo& table, void* dataset);

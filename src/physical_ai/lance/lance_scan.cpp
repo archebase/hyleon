@@ -2,12 +2,15 @@
 #include "duckdb.hpp"
 
 #include "exception_classify.hpp"
+#include "lance_internal_function.hpp"
 #include "lance_partition_scan.hpp"
 #include "pgwire/bool_text.hpp"
 
 #include <algorithm>
 #include <chrono>
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/arrow/arrow.hpp"
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/exception.hpp"
@@ -18,7 +21,10 @@
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/main/query_profiler.hpp"
@@ -34,6 +40,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/sample_options.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -946,54 +953,6 @@ unique_ptr<FunctionData> LanceScanDeserialize(Deserializer& deserializer,
   deserializer.ReadPropertyWithDefault<idx_t>(113, "pushed_offset", result->pushed_offset);
   deserializer.ReadPropertyWithDefault<vector<string>>(114, "pushed_predicates",
                                                        result->pushed_predicates);
-  return result;
-}
-
-unique_ptr<FunctionData> LanceNamespaceScanBind(ClientContext& context,
-                                                TableFunctionBindInput& input,
-                                                vector<LogicalType>& return_types,
-                                                vector<Identifier>& names) {
-  if (input.inputs.size() < 2 ||
-      physical_ai::Argument(input, 0, "LanceNamespaceScanBind").IsNull() ||
-      physical_ai::Argument(input, 1, "LanceNamespaceScanBind").IsNull()) {
-    throw InvalidInputException("Lance namespace scan requires (endpoint, table_id[, delimiter])");
-  }
-
-  auto endpoint = physical_ai::ArgumentCastString(input, 0, "LanceNamespaceScanBind");
-  auto table_id = physical_ai::ArgumentCastString(input, 1, "LanceNamespaceScanBind");
-  string delimiter;
-  if (input.inputs.size() >= 3 &&
-      !physical_ai::Argument(input, 2, "LanceNamespaceScanBind").IsNull()) {
-    delimiter = physical_ai::ArgumentCastString(input, 2, "LanceNamespaceScanBind");
-  }
-
-  auto result = make_uniq<LanceScanBindData>();
-  result->file_path = physical_ai::JoinUrlPath(endpoint, table_id);
-
-  result->explain_verbose = LanceReadExplainVerbose(input);
-
-  LanceNamespaceTarget target;
-  target.endpoint = endpoint;
-  target.delimiter = delimiter;
-  ResolveLanceNamespaceAuth(context, endpoint, input.named_parameters, target.bearer_token,
-                            target.api_key);
-
-  string table_uri;
-  result->dataset_entry = LanceGetOrOpenDatasetEntryInNamespace(
-      context, target, table_id, table_uri, &result->dataset_cache_hit);
-  result->dataset = result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
-  if (!table_uri.empty()) {
-    result->file_path = table_uri;
-  }
-  if (result->dataset == nullptr) {
-    throw IOException("Failed to open Lance dataset via namespace: " + result->file_path +
-                      LanceFormatErrorSuffix());
-  }
-  result->mem_wal_enabled = LanceDatasetMemWalEnabled(result->dataset);
-
-  LanceLoadScanSchema(context, *result);
-  LanceAssignNames(names, result->names);
-  return_types = result->types;
   return result;
 }
 
@@ -3985,39 +3944,33 @@ TableFunction LanceTableEntry::GetScanFunction(ClientContext& context,
 }
 
 void RegisterLanceScan(ExtensionLoader& loader) {
-  TableFunction internal_scan("__lance_scan", {LogicalType::VARCHAR}, LanceScanFunc, LanceScanBind,
-                              LanceScanInitGlobal, LanceScanLocalInit);
+  TableFunction internal_scan(kLanceScanFunctionName, {LogicalType::VARCHAR}, LanceScanFunc,
+                              LanceScanBind, LanceScanInitGlobal, LanceScanLocalInit);
   AddLanceKeywordParameter(internal_scan.GetSignature(), "explain_verbose", LogicalType::BOOLEAN);
   ConfigureLanceScanFunction(internal_scan);
 
+  auto& db = loader.GetDatabaseInstance();
+  auto& manager = DatabaseManager::Get(db);
+  const auto internal_catalog = LanceInternalCatalogName(db);
+  const bool scan_catalog_exists = manager.GetDatabase(Identifier(internal_catalog)) != nullptr;
+  hyleon::internal::EnsureHiddenCatalog(db, internal_catalog);
+  hyleon::internal::EnsureHiddenCatalog(db, hyleon::internal::kHelperCatalogName);
+  if (scan_catalog_exists) {
+    return;
+  }
+  auto database = manager.GetDatabase(Identifier(internal_catalog));
+  if (!database) {
+    throw InternalException("could not attach internal Lance catalog");
+  }
+  auto& catalog = database->GetCatalog();
+  auto transaction = CatalogTransaction::GetSystemTransaction(db);
   CreateTableFunctionInfo scan_info(std::move(internal_scan));
-  scan_info.internal = true;
-  loader.RegisterFunction(std::move(scan_info));
-
-  CreateTableFunctionInfo table_scan_info(LanceTableScanFunction());
-  table_scan_info.internal = true;
-  loader.RegisterFunction(std::move(table_scan_info));
-
-  TableFunction internal_namespace_scan(
-      "__lance_namespace_scan", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-      LanceScanFunc, LanceNamespaceScanBind, LanceScanInitGlobal, LanceScanLocalInit);
-  AddLanceKeywordParameter(internal_namespace_scan.GetSignature(), "explain_verbose",
-                           LogicalType::BOOLEAN);
-  AddLanceKeywordParameter(internal_namespace_scan.GetSignature(), "token", LogicalType::VARCHAR);
-  AddLanceKeywordParameter(internal_namespace_scan.GetSignature(), "bearer_token",
-                           LogicalType::VARCHAR);
-  AddLanceKeywordParameter(internal_namespace_scan.GetSignature(), "api_key", LogicalType::VARCHAR);
-  ConfigureLanceScanFunction(internal_namespace_scan);
-
-  CreateTableFunctionInfo internal_info(std::move(internal_namespace_scan));
-  internal_info.internal = true;
-  internal_info.on_conflict = OnCreateConflict::ALTER_ON_CONFLICT;
-  loader.RegisterFunction(std::move(internal_info));
-
-  TableFunction exec_fun = LanceExecFunction();
-  CreateTableFunctionInfo exec_info(std::move(exec_fun));
-  exec_info.internal = true;
-  loader.RegisterFunction(std::move(exec_info));
+  scan_info.internal = false;
+  scan_info.on_conflict = OnCreateConflict::ALTER_ON_CONFLICT;
+  scan_info.SetQualifiedName(QualifiedName(Identifier(internal_catalog),
+                                           Identifier(kLanceInternalSchemaName),
+                                           Identifier(kLanceScanFunctionName)));
+  catalog.CreateFunction(transaction, scan_info);
 }
 
 }

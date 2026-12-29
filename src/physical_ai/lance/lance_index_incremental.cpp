@@ -7,14 +7,13 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
-#include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/emptytableref.hpp"
-#include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "integer_value.hpp"
 #include "json_reader.hpp"
 #include "json_support.hpp"
@@ -497,71 +496,32 @@ struct LanceIndexApplyState final : public GlobalTableFunctionState {
   }
 };
 
-unique_ptr<TableRef> LanceIndexBindReplace(ClientContext& context, TableFunctionBindInput& input) {
-  auto* info = input.info ? dynamic_cast<LanceIndexPlanInfo*>(input.info.get()) : nullptr;
-  auto ref = make_uniq<TableFunctionRef>();
-  vector<unique_ptr<ParsedExpression>> arguments;
-  auto subquery = make_uniq<SubqueryExpression>();
-  if (info != nullptr && info->fragment_query) {
-    auto copied = unique_ptr_cast<SQLStatement, SelectStatement>(info->fragment_query->Copy());
-    auto combined = make_uniq<SetOperationNode>();
-    combined->setop_type = SetOperationType::UNION;
-    combined->setop_all = true;
-    combined->children.push_back(std::move(copied->node));
-    auto sentinel = make_uniq<SelectNode>();
-    sentinel->from_table = make_uniq<EmptyTableRef>();
-    sentinel->select_list.push_back(
-        ConstantExpression::Integer(std::numeric_limits<int64_t>::min()));
-    combined->children.push_back(std::move(sentinel));
-    copied->node = std::move(combined);
-    subquery->SubqueryMutable() = std::move(copied);
-  } else {
-    Parser parser(context);
-    parser.ParseQuery("SELECT CAST(NULL AS BIGINT)");
-    if (parser.statements.size() != 1) {
-      throw InternalException("could not build empty fragment subquery");
-    }
-    subquery->SubqueryMutable() =
-        unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
-  }
-  arguments.push_back(std::move(subquery));
-  for (const auto& value : input.inputs) {
-    arguments.push_back(ConstantExpression::FromValue(value));
-  }
-  ref->alias = Identifier("__lance_apply_index_change");
-  ref->function =
-      make_uniq<FunctionExpression>(Identifier("__lance_apply_index_change"), std::move(arguments));
-  return ref;
-}
-
-unique_ptr<FunctionData> LanceIndexApplyBind(ClientContext& context, TableFunctionBindInput& input,
-                                             vector<LogicalType>& return_types,
-                                             vector<Identifier>& names) {
-  if (input.inputs.size() != 13) {
-    throw BinderException("__lance_apply_index_change requires 12 scalar inputs");
-  }
-  if (input.input_table_types.size() != 1 || !input.input_table_types[0].IsIntegral()) {
-    throw BinderException("FROM clause must return exactly one integer fragment_id column");
+unique_ptr<LanceIndexApplyBindData> BindLanceIndexApply(ClientContext& context,
+                                                        const vector<Value>& scalars,
+                                                        vector<LogicalType>& return_types,
+                                                        vector<Identifier>& names) {
+  if (scalars.size() != 12) {
+    throw BinderException("CREATE INDEX plan requires 12 scalar inputs");
   }
   auto arg = [&](idx_t idx) -> const Value& {
-    if (input.inputs[idx].IsNull()) {
-      throw BinderException("__lance_apply_index_change input %llu cannot be NULL",
+    if (scalars[idx].IsNull()) {
+      throw BinderException("CREATE INDEX plan input %llu cannot be NULL",
                             static_cast<uint64_t>(idx));
     }
-    return input.inputs[idx];
+    return scalars[idx];
   };
-  auto catalog = arg(1).GetValue<string>();
-  auto schema = arg(2).GetValue<string>();
-  auto table = arg(3).GetValue<string>();
-  auto index_name = arg(4).GetValue<string>();
-  auto column = arg(5).GetValue<string>();
-  auto index_type = arg(6).GetValue<string>();
-  auto params_json = arg(7).GetValue<string>();
-  auto options_json = arg(8).GetValue<string>();
-  auto mode = hyleon::pgwire::FoldAscii(arg(9).GetValue<string>());
-  auto replace = arg(10).DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
-  auto if_not_exists = arg(11).DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
-  auto has_fragment_filter = arg(12).DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+  auto catalog = arg(0).GetValue<string>();
+  auto schema = arg(1).GetValue<string>();
+  auto table = arg(2).GetValue<string>();
+  auto index_name = arg(3).GetValue<string>();
+  auto column = arg(4).GetValue<string>();
+  auto index_type = arg(5).GetValue<string>();
+  auto params_json = arg(6).GetValue<string>();
+  auto options_json = arg(7).GetValue<string>();
+  auto mode = hyleon::pgwire::FoldAscii(arg(8).GetValue<string>());
+  auto replace = arg(9).DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+  auto if_not_exists = arg(10).DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+  auto has_fragment_filter = arg(11).DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
 
   if (!MetadataStoreConfigured(context)) {
     throw CatalogException("CREATE INDEX requires the metadata store to be configured");
@@ -901,17 +861,6 @@ OperatorFinalizeResultType LanceIndexApplyFinal(ExecutionContext& context, Table
 
 }
 
-TableFunction LanceIndexCreatePlanTableFunction() {
-  auto function = TableFunction(
-      "__lance_create_index_plan",
-      {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-       LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-       LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN},
-      nullptr, nullptr);
-  function.bind_replace = LanceIndexBindReplace;
-  return function;
-}
-
 TableFunction LanceIndexApplyTableFunction() {
   auto function = TableFunction(
       "__lance_apply_index_change",
@@ -919,7 +868,7 @@ TableFunction LanceIndexApplyTableFunction() {
        LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
        LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN,
        LogicalType::BOOLEAN},
-      nullptr, LanceIndexApplyBind, LanceIndexApplyInitGlobal);
+      nullptr, nullptr, LanceIndexApplyInitGlobal);
   function.in_out_function = LanceIndexApplyInOut;
   function.in_out_function_final = LanceIndexApplyFinal;
   function.projection_pushdown = false;
@@ -927,8 +876,71 @@ TableFunction LanceIndexApplyTableFunction() {
   return function;
 }
 
-void RegisterLanceIndexIncremental(ExtensionLoader& loader) {
-  loader.RegisterFunction(LanceIndexApplyTableFunction());
+namespace {
+
+// DuckDB's extension-statement binder casts the planned operator to LogicalGet. Bind the
+// fragment query into a LogicalGet over an unregistered in-out function: the function object is
+// never added to the catalog, so callers cannot discover or call it by SQL name.
+unique_ptr<LogicalOperator> LanceIndexCreatePlanBindOperator(ClientContext& context,
+                                                             TableFunctionBindInput& input,
+                                                             TableIndex bind_index,
+                                                             vector<Identifier>& return_names) {
+  auto* info = input.info ? dynamic_cast<LanceIndexPlanInfo*>(input.info.get()) : nullptr;
+  unique_ptr<SelectStatement> statement;
+  if (info != nullptr && info->fragment_query) {
+    auto copied = unique_ptr_cast<SQLStatement, SelectStatement>(info->fragment_query->Copy());
+    auto combined = make_uniq<SetOperationNode>();
+    combined->setop_type = SetOperationType::UNION;
+    combined->setop_all = true;
+    combined->children.push_back(std::move(copied->node));
+    auto sentinel = make_uniq<SelectNode>();
+    sentinel->from_table = make_uniq<EmptyTableRef>();
+    sentinel->select_list.push_back(
+        ConstantExpression::Integer(std::numeric_limits<int64_t>::min()));
+    combined->children.push_back(std::move(sentinel));
+    copied->node = std::move(combined);
+    statement = std::move(copied);
+  } else {
+    Parser parser(context);
+    parser.ParseQuery("SELECT CAST(NULL AS BIGINT)");
+    if (parser.statements.size() != 1) {
+      throw InternalException("could not build empty fragment subquery");
+    }
+    statement = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
+  }
+
+  vector<LogicalType> return_types;
+  auto bind_data = BindLanceIndexApply(context, input.inputs, return_types, return_names);
+  auto binder = Binder::CreateBinder(context, input.binder.get());
+  auto child = binder->Bind(*statement->node);
+  if (child.types.size() != 1 || !child.types[0].IsIntegral()) {
+    throw BinderException("FROM clause must return exactly one integer fragment_id column");
+  }
+  auto function = LanceIndexApplyTableFunction();
+  auto get = make_uniq<LogicalGet>(bind_index, BoundTableFunction(function), std::move(bind_data),
+                                   std::move(return_types), return_names);
+  get->parameters = input.inputs;
+  get->named_parameters = input.named_parameters;
+  get->input_table_types = child.types;
+  get->input_table_names = child.names;
+  for (idx_t i = 0; i < get->returned_types.size(); i++) {
+    get->AddColumnId(i);
+  }
+  get->children.push_back(std::move(child.plan));
+  return get;
+}
+
+}
+
+TableFunction LanceIndexCreatePlanTableFunction() {
+  auto function = TableFunction(
+      "__lance_create_index_plan",
+      {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+       LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+       LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN},
+      nullptr, nullptr);
+  function.bind_operator = LanceIndexCreatePlanBindOperator;
+  return function;
 }
 
 }

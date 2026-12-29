@@ -145,10 +145,6 @@ SELECT * FROM glob('*');
 SELECT rolname, rolpassword FROM pg_catalog.pg_roles WHERE rolname = 'perm_acl_grantee';
 SELECT count(*) > 0 AS can_read_relations FROM pg_catalog.pg_relations;
 SELECT count(*) > 0 AS can_read_namespaces FROM pg_catalog.pg_namespace;
-SELECT count(*) FROM __hyleon_role_list();
-SELECT count(*) FROM __hyleon_role_member_list();
-SELECT count(*) FROM __hyleon_privilege_list();
-SELECT * FROM __hyleon_bootstrap_role('perm_bootstrapped', 'verifier');
 \c - hyleon
 CREATE ROLE perm_acl_reader;
 GRANT ALL ON TABLE perm_acl_db.public.events TO perm_acl_reader;

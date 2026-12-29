@@ -370,6 +370,32 @@ TEST_CASE("a catalog attached into a read only session refuses every write and c
   REQUIRE((GlobCount(session, location + "/keep.lance/**") > 0));
 }
 
+TEST_CASE("ATTACH resolves a registered catalog by name without a path", "[session_assertions]") {
+  PlanFixture fixture("attach_registry_by_name");
+  const auto engine_path = fixture.Path("attach_registry_main.db");
+  const auto metadata_path = fixture.Path("attach_registry_metadata.duckdb");
+  const auto location = fixture.Path("attach_registry_lake");
+
+  fixture.Reopen(engine_path);
+  Execute(fixture.Db(), "SET hyleon_metadata_path = " + SqlLiteral(metadata_path));
+  Execute(fixture.Db(), "CREATE DATABASE rw LOCATION " + SqlLiteral(location));
+  Execute(fixture.Db(), "CREATE TABLE rw.keep (id BIGINT)");
+  Execute(fixture.Db(), "INSERT INTO rw.keep VALUES (1)");
+
+  fixture.Reopen(engine_path);
+  auto& session = fixture.Db();
+  Execute(session, "SET hyleon_metadata_path = " + SqlLiteral(metadata_path));
+  Execute(session,
+          "ATTACH '' AS rw_alias (TYPE LANCE, READ_ONLY false, LANCE_READ_ONLY false, "
+          "HYLEON_CATALOG_NAME 'rw')");
+  RequireRows(session, "SELECT count(*) FROM rw_alias.keep", {"1"});
+
+  const auto missing = ExecuteExpectError(session,
+                                          "ATTACH '' AS missing_alias (TYPE LANCE, "
+                                          "HYLEON_CATALOG_NAME 'missing_catalog')");
+  RequireContains(missing, "not in the metadata store");
+}
+
 TEST_CASE("a write through one connection is visible to a connection that cached the dataset first",
           "[session_assertions]") {
   PlanFixture fixture("dataset_cache_cross_connection");

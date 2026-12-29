@@ -7,6 +7,7 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 
 #include "lance_dataset_name.hpp"
+#include "lance_internal_function.hpp"
 
 namespace duckdb {
 
@@ -23,7 +24,10 @@ unique_ptr<TableRef> LanceReplacementScan([[maybe_unused]] ClientContext& contex
   auto table_function = make_uniq<TableFunctionRef>();
   vector<unique_ptr<ParsedExpression>> arguments;
   arguments.push_back(ConstantExpression::FromValue(Value(table_name)));
-  auto function_expr = make_uniq<FunctionExpression>("__lance_scan", std::move(arguments));
+  auto function_expr = make_uniq<FunctionExpression>(
+      QualifiedName(Identifier(LanceInternalCatalogName(*context.db)),
+                    Identifier(kLanceInternalSchemaName), Identifier(kLanceScanFunctionName)),
+      std::move(arguments));
   table_function->function = std::move(function_expr);
   return table_function;
 }

@@ -10,7 +10,6 @@
 #include "lance_table_entry.hpp"
 #include "lance_writer_sink.hpp"
 #include "positional_arguments.hpp"
-#include "value_row_emitter.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/enums/access_mode.hpp"
@@ -1888,69 +1887,6 @@ ParserExtensionPlanResult HyleonCatalogPlan([[maybe_unused]] ParserExtensionInfo
   return result;
 }
 
-}
-
-struct HyleonDatabaseRowsGlobalState final : public GlobalTableFunctionState {
-  vector<vector<Value>> rows;
-  idx_t offset = 0;
-};
-
-unique_ptr<FunctionData> HyleonDatabaseListBind([[maybe_unused]] ClientContext& context,
-                                                TableFunctionBindInput& input,
-                                                vector<LogicalType>& return_types,
-                                                vector<Identifier>& names) {
-  if (!input.inputs.empty()) {
-    throw BinderException("__hyleon_database_list takes no inputs");
-  }
-  if (!MetadataStoreConfigured(context)) {
-    throw CatalogException("__hyleon_database_list requires the metadata store to be configured");
-  }
-  return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR};
-  names = {Identifier("database_name"), Identifier("id"), Identifier("location")};
-  return nullptr;
-}
-
-unique_ptr<GlobalTableFunctionState> HyleonDatabaseListInit(
-    ClientContext& context, [[maybe_unused]] TableFunctionInitInput& input) {
-  auto state = make_uniq<HyleonDatabaseRowsGlobalState>();
-  auto& store = GetMetadataStore(context);
-  for (const auto& catalog : store.ListCatalogs()) {
-    state->rows.push_back(
-        {Value(catalog.name), Value::BIGINT(catalog.id), Value(catalog.location)});
-  }
-  return state;
-}
-
-void HyleonDatabaseRowsFunc([[maybe_unused]] ClientContext& context, TableFunctionInput& data,
-                            DataChunk& output) {
-  auto& state = data.global_state->Cast<HyleonDatabaseRowsGlobalState>();
-  physical_ai::EmitValueRows(output, state.rows, state.offset, "__hyleon_database_list");
-}
-
-TableFunction HyleonDatabaseListTableFunction() {
-  auto function = TableFunction("__hyleon_database_list", {}, HyleonDatabaseRowsFunc,
-                                HyleonDatabaseListBind, HyleonDatabaseListInit);
-  function.projection_pushdown = false;
-  return function;
-}
-
-void RegisterHyleonCatalogStatements(ExtensionLoader& loader) {
-  loader.RegisterFunction(HyleonDatabaseListTableFunction());
-  loader.RegisterFunction(HyleonInternalCreateDatabaseTableFunction());
-  loader.RegisterFunction(HyleonInternalDropDatabaseTableFunction());
-  loader.RegisterFunction(HyleonInternalRestoreDatabaseTableFunction());
-  loader.RegisterFunction(HyleonInternalPurgeDatabaseTableFunction());
-  loader.RegisterFunction(HyleonInternalRegisterTableTableFunction());
-  loader.RegisterFunction(HyleonInternalAddPartitionTableFunction());
-  loader.RegisterFunction(HyleonInternalRestoreTableTableFunction());
-  loader.RegisterFunction(HyleonInternalPurgeTableTableFunction());
-  loader.RegisterFunction(HyleonInternalRestoreSchemaTableFunction());
-  loader.RegisterFunction(HyleonInternalPurgeSchemaTableFunction());
-  loader.RegisterFunction(HyleonInternalSetTableSchemaTableFunction());
-  loader.RegisterFunction(HyleonInternalSetTableLocationTableFunction());
-  loader.RegisterFunction(HyleonInternalSwapTablesTableFunction());
-  loader.RegisterFunction(HyleonInternalSetStatisticsRetentionTableFunction());
-  loader.RegisterFunction(HyleonInternalEnableMemWalTableFunction());
 }
 
 void InitializeHyleonCatalogPlan() {

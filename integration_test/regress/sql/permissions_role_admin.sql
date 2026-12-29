@@ -27,7 +27,7 @@ DROP ROLE perm_admin_group;
 REASSIGN OWNED BY CURRENT_USER TO perm_admin_other;
 DROP OWNED BY CURRENT_USER;
 \c - hyleon
-SELECT name, superuser, can_login, COALESCE(password_verifier, '') LIKE 'SCRAM-SHA-256$%' AS has_scram FROM __hyleon_role_list() WHERE name = 'perm_admin_user';
+SELECT rolname AS name, rolsuper AS superuser, rolcanlogin AS can_login FROM pg_catalog.pg_roles WHERE rolname = 'perm_admin_user';
 ALTER ROLE perm_admin_user RENAME TO perm_admin_renamed;
 SELECT rolname FROM pg_catalog.pg_roles WHERE rolname LIKE 'perm_admin%' ORDER BY rolname;
 ALTER ROLE perm_admin_renamed RENAME TO perm_admin_other;

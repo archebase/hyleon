@@ -21,6 +21,7 @@
 #include "pgwire/ascii_case.hpp"
 #include "pgwire/bool_text.hpp"
 #include "pgwire/copy.hpp"
+#include "pgwire/internal_catalog.hpp"
 #include "pgwire/whitespace.hpp"
 #include "session_internal.hpp"
 #include "sql_escapes.hpp"
@@ -1739,7 +1740,7 @@ bool RewriteRegistrationCasts(TokenView& tokens) {
                            : *registration == OidAliasType::Proc ? "__hyleon_regproc"
                            : *registration == OidAliasType::Type ? "__hyleon_regtype"
                                                                  : "__hyleon_regnamespace";
-    tokens.SetText(index, function);
+    tokens.SetText(index, hyleon::internal::HelperFunctionSql(function));
     EraseTokens(tokens, as_token, close - 1);
     changed = true;
   }

@@ -32,7 +32,9 @@ struct JsonFixture : CatalogCompatFixture {
 
 void RequireUnnestRewrite() {
   const auto rewritten = Rewrite("SELECT value FROM jsonb_array_elements('[3,1,2]'::jsonb)");
-  REQUIRE((rewritten.find("unnest(pg_catalog.__hyleon_json_array_values(") != std::string::npos));
+  REQUIRE(
+      (rewritten.find("unnest(\"__hyleon_internal_helpers\".main.__hyleon_json_array_values(") !=
+       std::string::npos));
   REQUIRE((rewritten.find("AS jsonb_array_elements(value)") != std::string::npos));
 }
 

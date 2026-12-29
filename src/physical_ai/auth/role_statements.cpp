@@ -1011,19 +1011,8 @@ void InitializeHyleonRolePlan() {
       physical_ai::StatementParserExtension(HyleonRolePlan), HyleonRolePlan);
 }
 
-void RegisterHyleonRoleStatements(ExtensionLoader& loader) {
+void RegisterHyleonRoleStatements([[maybe_unused]] ExtensionLoader& loader) {
   InitializeHyleonRolePlan();
-  loader.RegisterFunction(HyleonCreateRoleTableFunction());
-  loader.RegisterFunction(HyleonAlterRoleTableFunction());
-  loader.RegisterFunction(HyleonDropRoleTableFunction());
-  loader.RegisterFunction(HyleonGrantRoleTableFunction());
-  loader.RegisterFunction(HyleonRevokeRoleTableFunction());
-  loader.RegisterFunction(HyleonGrantPrivilegeTableFunction());
-  loader.RegisterFunction(HyleonRevokePrivilegeTableFunction());
-  loader.RegisterFunction(HyleonAlterOwnerTableFunction());
-  loader.RegisterFunction(HyleonRenameRoleTableFunction());
-  loader.RegisterFunction(HyleonReassignOwnedTableFunction());
-  loader.RegisterFunction(HyleonDropOwnedTableFunction());
 }
 
 }

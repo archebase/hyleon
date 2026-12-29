@@ -35,7 +35,6 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "catalog_internal.hpp"
-#include "pgwire/fragment_cache_metrics.hpp"
 
 namespace hyleon::pgwire {
 
@@ -300,23 +299,28 @@ duckdb::ScalarFunction MakeLoadedRowCountFunction(const char* name,
       }};
 }
 
-void CreateDisplayScalar(duckdb::CatalogTransaction transaction, duckdb::SchemaCatalogEntry& schema,
+void CreateDisplayScalar(duckdb::CatalogTransaction transaction,
+                         [[maybe_unused]] duckdb::SchemaCatalogEntry& schema,
                          const std::string& name, duckdb::ScalarFunction function) {
   function.SetVolatile();
+  if (!transaction.db) {
+    throw duckdb::InternalException("display helper registration needs a database instance");
+  }
   duckdb::CreateScalarFunctionInfo info(std::move(function));
-  PrepareInternalEntry(info, schema, name);
-  schema.CreateFunction(transaction, info);
+  hyleon::internal::RegisterHelperFunction(*transaction.db, info, name);
 }
 
 void CreateDisplayTableFunction(duckdb::CatalogTransaction transaction,
-                                duckdb::SchemaCatalogEntry& schema, const std::string& name,
-                                duckdb::TableFunction function) {
+                                [[maybe_unused]] duckdb::SchemaCatalogEntry& schema,
+                                const std::string& name, duckdb::TableFunction function) {
+  if (!transaction.db) {
+    throw duckdb::InternalException("display helper registration needs a database instance");
+  }
   duckdb::CreateTableFunctionInfo info(std::move(function));
-  PrepareInternalEntry(info, schema, name);
-  schema.CreateTableFunction(transaction, info);
+  hyleon::internal::RegisterHelperFunction(*transaction.db, info, name);
 }
 
-bool Probe(duckdb::Connection& connection, const char* sql) {
+bool Probe(duckdb::Connection& connection, const std::string& sql) {
   auto result = connection.Query(sql);
   return result != nullptr && !result->HasError();
 }
@@ -329,38 +333,54 @@ const char* const kEmptyIndexSelect =
     "NULL::VARCHAR AS details, NULL::VARCHAR AS definition WHERE false";
 
 const char* const kIndexListSelect =
-    "SELECT CAST(catalog_name AS VARCHAR) AS catalog_name, "
-    "CAST(schema_name AS VARCHAR) AS schema_name, CAST(table_name AS VARCHAR) AS table_name, "
-    "CAST(table_id AS BIGINT) AS table_id, CAST(index_id AS BIGINT) AS index_id, "
-    "CAST(index_name AS VARCHAR) AS index_name, CAST(index_type AS VARCHAR) AS index_type, "
-    "CAST(columns AS VARCHAR) AS columns, CAST(params AS VARCHAR) AS params, "
-    "CAST(rows_indexed AS BIGINT) AS rows_indexed, CAST(size_bytes AS BIGINT) AS size_bytes, "
-    "CAST(details AS VARCHAR) AS details, CAST(definition AS VARCHAR) AS definition "
-    "FROM __hyleon_index_list()";
+    "SELECT CAST(__hyleon_index_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
+    "CAST(__hyleon_index_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
+    "CAST(__hyleon_index_text(index, 'table_name') AS VARCHAR) AS table_name, "
+    "CAST(__hyleon_index_bigint(index, 'table_id') AS BIGINT) AS table_id, "
+    "CAST(__hyleon_index_bigint(index, 'index_id') AS BIGINT) AS index_id, "
+    "CAST(__hyleon_index_text(index, 'index_name') AS VARCHAR) AS index_name, "
+    "CAST(__hyleon_index_text(index, 'index_type') AS VARCHAR) AS index_type, "
+    "CAST(__hyleon_index_text(index, 'columns') AS VARCHAR) AS columns, "
+    "CAST(__hyleon_index_text(index, 'params') AS VARCHAR) AS params, "
+    "CAST(__hyleon_index_bigint(index, 'rows_indexed') AS BIGINT) AS rows_indexed, "
+    "CAST(__hyleon_index_bigint(index, 'size_bytes') AS BIGINT) AS size_bytes, "
+    "CAST(__hyleon_index_text(index, 'details') AS VARCHAR) AS details, "
+    "CAST(__hyleon_index_text(index, 'definition') AS VARCHAR) AS definition "
+    "FROM range(0, __hyleon_index_count()) AS indexes(index)";
 
 const char* const kHyleonIndexViewSelect =
-    "SELECT CAST(catalog_name AS VARCHAR) AS catalog_name, "
-    "CAST(schema_name AS VARCHAR) AS schema_name, CAST(table_name AS VARCHAR) AS table_name, "
-    "CAST(table_id AS BIGINT) AS table_id, CAST(index_id AS BIGINT) AS index_id, "
-    "CAST(index_name AS VARCHAR) AS index_name, CAST(index_type AS VARCHAR) AS index_type, "
-    "CAST(columns AS VARCHAR) AS columns, CAST(params AS VARCHAR) AS params, "
-    "CAST(rows_indexed AS BIGINT) AS rows_indexed, CAST(size_bytes AS BIGINT) AS size_bytes, "
-    "CAST(details AS VARCHAR) AS details, CAST(definition AS VARCHAR) AS definition, "
-    "CAST(dataset_version AS BIGINT) AS dataset_version, "
-    "CAST(metadata AS VARCHAR) AS metadata, "
-    "covered_fragments, uncovered_fragments "
-    "FROM __hyleon_index_list()";
+    "SELECT CAST(__hyleon_index_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
+    "CAST(__hyleon_index_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
+    "CAST(__hyleon_index_text(index, 'table_name') AS VARCHAR) AS table_name, "
+    "CAST(__hyleon_index_bigint(index, 'table_id') AS BIGINT) AS table_id, "
+    "CAST(__hyleon_index_bigint(index, 'index_id') AS BIGINT) AS index_id, "
+    "CAST(__hyleon_index_text(index, 'index_name') AS VARCHAR) AS index_name, "
+    "CAST(__hyleon_index_text(index, 'index_type') AS VARCHAR) AS index_type, "
+    "CAST(__hyleon_index_text(index, 'columns') AS VARCHAR) AS columns, "
+    "CAST(__hyleon_index_text(index, 'params') AS VARCHAR) AS params, "
+    "CAST(__hyleon_index_bigint(index, 'rows_indexed') AS BIGINT) AS rows_indexed, "
+    "CAST(__hyleon_index_bigint(index, 'size_bytes') AS BIGINT) AS size_bytes, "
+    "CAST(__hyleon_index_text(index, 'details') AS VARCHAR) AS details, "
+    "CAST(__hyleon_index_text(index, 'definition') AS VARCHAR) AS definition, "
+    "CAST(__hyleon_index_bigint(index, 'dataset_version') AS BIGINT) AS dataset_version, "
+    "CAST(__hyleon_index_text(index, 'metadata') AS VARCHAR) AS metadata, "
+    "__hyleon_index_fragments(index, 'covered_fragments') AS covered_fragments, "
+    "__hyleon_index_fragments(index, 'uncovered_fragments') AS uncovered_fragments "
+    "FROM range(0, __hyleon_index_count()) AS indexes(index)";
 
 const char* const kHyleonTableViewSelect =
-    "SELECT CAST(catalog_name AS VARCHAR) AS catalog_name, "
-    "CAST(schema_name AS VARCHAR) AS schema_name, CAST(table_name AS VARCHAR) AS table_name, "
-    "CAST(table_id AS BIGINT) AS table_id, CAST(location AS VARCHAR) AS location, "
-    "CAST(dataset_version AS BIGINT) AS dataset_version, "
-    "fragments "
-    "FROM __hyleon_index_list('tables')";
+    "SELECT CAST(__hyleon_table_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
+    "CAST(__hyleon_table_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
+    "CAST(__hyleon_table_text(index, 'table_name') AS VARCHAR) AS table_name, "
+    "CAST(__hyleon_table_bigint(index, 'table_id') AS BIGINT) AS table_id, "
+    "CAST(__hyleon_table_text(index, 'location') AS VARCHAR) AS location, "
+    "CAST(__hyleon_table_bigint(index, 'dataset_version') AS BIGINT) AS dataset_version, "
+    "__hyleon_table_fragments(index) AS fragments "
+    "FROM range(0, __hyleon_table_count()) AS indexes(index)";
 
 std::string IndexSourceSelect(duckdb::Connection& connection) {
-  if (Probe(connection, "SELECT count(*) FROM __hyleon_index_list()")) {
+  if (Probe(connection,
+            "SELECT " + hyleon::internal::HelperFunctionSql("__hyleon_index_count") + "()")) {
     return kIndexListSelect;
   }
   return kEmptyIndexSelect;
@@ -1250,57 +1270,6 @@ duckdb::ScalarFunction MakeDatabaseSizeFunction() {
       });
 }
 
-struct FragmentCacheMetricsBindData final : public duckdb::TableFunctionData {
-  std::vector<FragmentCacheMetricRow> rows;
-};
-
-struct FragmentCacheMetricsGlobalState final : public duckdb::GlobalTableFunctionState {
-  duckdb::idx_t offset = 0;
-};
-
-duckdb::unique_ptr<duckdb::FunctionData> BindFragmentCacheMetrics(
-    [[maybe_unused]] duckdb::ClientContext& context,
-    [[maybe_unused]] duckdb::TableFunctionBindInput& input,
-    duckdb::vector<duckdb::LogicalType>& return_types, duckdb::vector<duckdb::Identifier>& names) {
-  return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
-                  duckdb::LogicalType::DOUBLE, duckdb::LogicalType::VARCHAR};
-  names = {duckdb::Identifier("metric"), duckdb::Identifier("kind"), duckdb::Identifier("value"),
-           duckdb::Identifier("details")};
-  auto data = duckdb::make_uniq<FragmentCacheMetricsBindData>();
-  data->rows = FragmentCacheMetricsSnapshot();
-  return data;
-}
-
-duckdb::unique_ptr<duckdb::GlobalTableFunctionState> InitFragmentCacheMetrics(
-    [[maybe_unused]] duckdb::ClientContext& context,
-    [[maybe_unused]] duckdb::TableFunctionInitInput& input) {
-  return duckdb::make_uniq<FragmentCacheMetricsGlobalState>();
-}
-
-void ScanFragmentCacheMetrics([[maybe_unused]] duckdb::ClientContext& context,
-                              duckdb::TableFunctionInput& data, duckdb::DataChunk& output) {
-  auto& state = data.global_state->Cast<FragmentCacheMetricsGlobalState>();
-  const auto& bind_data = data.bind_data->Cast<FragmentCacheMetricsBindData>();
-  duckdb::idx_t count = 0;
-  while (state.offset < bind_data.rows.size() && count < STANDARD_VECTOR_SIZE) {
-    const auto& row = bind_data.rows[state.offset++];
-    output.data[0].SetValue(count, duckdb::Value(row.metric));
-    output.data[1].SetValue(count, duckdb::Value(row.kind));
-    output.data[2].SetValue(count, duckdb::Value::DOUBLE(row.value));
-    output.data[3].SetValue(count, duckdb::Value(row.details));
-    count++;
-  }
-  output.SetChildCardinality(count);
-}
-
-duckdb::TableFunction MakeFragmentCacheMetricsTableFunction() {
-  auto function = duckdb::TableFunction(
-      duckdb::Identifier("hyleon_fragment_cache_metrics"), duckdb::vector<duckdb::LogicalType>{},
-      ScanFragmentCacheMetrics, BindFragmentCacheMetrics, InitFragmentCacheMetrics);
-  function.projection_pushdown = false;
-  return function;
-}
-
 struct RoleListBindData final : public duckdb::TableFunctionData {};
 
 struct RoleListGlobalState final : public duckdb::GlobalTableFunctionState {
@@ -1689,8 +1658,6 @@ void CreateDisplayFunctions(duckdb::CatalogTransaction transaction,
       MakeLoadedRowCountFunction("__hyleon_stats_count", &CatalogDisplayQueryState::Statistics));
   CreateDisplayScalar(transaction, schema, "__hyleon_stats_text", MakeStatisticsTextFunction());
   CreateDisplayScalar(transaction, schema, "__hyleon_stats_double", MakeStatisticsDoubleFunction());
-  CreateDisplayTableFunction(transaction, schema, "hyleon_fragment_cache_metrics",
-                             MakeFragmentCacheMetricsTableFunction());
 }
 
 void CreateDisplayMacros(duckdb::CatalogTransaction transaction,

@@ -18,7 +18,6 @@ namespace duckdb {
 
 void RegisterLanceMaintenance(ExtensionLoader& loader);
 void InitializeLanceMaintenancePlan();
-void RegisterHyleonCatalogStatements(ExtensionLoader& loader);
 void InitializeHyleonCatalogPlan();
 void RegisterLanceScan(ExtensionLoader& loader);
 void RegisterLanceSearch(ExtensionLoader& loader);
@@ -26,7 +25,6 @@ void RegisterLanceReplacement(DBConfig& config);
 void RegisterLanceWrite(ExtensionLoader& loader);
 void RegisterLanceStorage(DBConfig& config);
 void RegisterLanceIndex(DBConfig& config, ExtensionLoader& loader);
-void RegisterLanceIndexIncremental(ExtensionLoader& loader);
 void RegisterLanceScanOptimizer(DBConfig& config);
 
 namespace {
@@ -36,8 +34,6 @@ void LoadInternal(ExtensionLoader& loader) {
   RegisterLanceSearch(loader);
   RegisterLanceWrite(loader);
   RegisterLanceMaintenance(loader);
-  RegisterHyleonCatalogStatements(loader);
-  RegisterHyleonAnalyzeStatements(loader);
 }
 
 }
@@ -56,7 +52,6 @@ void LoadLance(ExtensionLoader& loader) {
   RegisterLanceStorage(config);
   RegisterLanceReplacement(config);
   RegisterLanceIndex(config, loader);
-  RegisterLanceIndexIncremental(loader);
   InitializeLanceMaintenancePlan();
   InitializeHyleonCatalogPlan();
   InitializeHyleonAnalyzePlan();

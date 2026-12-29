@@ -394,7 +394,8 @@ TEST_CASE("PG unsupported quotient forms only receive the bare cast compatibilit
     INFO(sql);
     const auto result = Rewrite(sql);
     REQUIRE((result.find("decimal_division") == std::string::npos));
-    REQUIRE((result.find("pg_catalog.__hyleon_numeric") != std::string::npos));
+    REQUIRE(
+        (result.find("\"__hyleon_internal_helpers\".main.__hyleon_numeric") != std::string::npos));
   }
 }
 
@@ -474,11 +475,13 @@ TEST_CASE("PG bare numeric casts keep complete prepared parameter tokens",
           "[pgwire_catalog_compat][numeric]") {
   const auto result =
       Rewrite("SELECT $1::int AS i, $2::text AS t, $3::numeric AS n, $4::boolean AS b");
-  REQUIRE((result.find("pg_catalog.__hyleon_numeric($3)") != std::string::npos));
+  REQUIRE((result.find("\"__hyleon_internal_helpers\".main.__hyleon_numeric($3)") !=
+           std::string::npos));
   REQUIRE((result.find("$(pg_catalog") == std::string::npos));
   const auto division = Rewrite("SELECT $1::numeric / 3600.0 AS hours");
   INFO(division);
-  REQUIRE((division.find("pg_catalog.__hyleon_numeric($1)") != std::string::npos));
+  REQUIRE((division.find("\"__hyleon_internal_helpers\".main.__hyleon_numeric($1)") !=
+           std::string::npos));
   REQUIRE((division.find("decimal_division") == std::string::npos));
 }
 
@@ -807,8 +810,9 @@ TEST_CASE("integral numeric difference division keeps the pinned rewrite text",
           "[pgwire_catalog_compat][numeric]") {
   const std::string rewritten = Rewrite("SELECT (a::numeric - b::numeric) / 100.0 FROM t");
   REQUIRE((rewritten.find("__hyleon_integral_numeric") != std::string::npos));
-  REQUIRE((rewritten == "SELECT decimal_division(CAST((pg_catalog.__hyleon_integral_numeric((a)) - "
-                        "pg_catalog.__hyleon_integral_numeric((b))) AS DECIMAL(36,0)), CAST(100 AS "
+  REQUIRE((rewritten == "SELECT decimal_division(CAST((\"__hyleon_internal_helpers\".main."
+                        "__hyleon_integral_numeric((a)) - \"__hyleon_internal_helpers\".main."
+                        "__hyleon_integral_numeric((b))) AS DECIMAL(36,0)), CAST(100 AS "
                         "DECIMAL(3,0)), 2) FROM t"));
 }
 
