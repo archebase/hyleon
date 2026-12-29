@@ -166,7 +166,7 @@ inline constexpr std::string_view kCacheWriterCacheMaxEntries = "max_entries";
 constexpr std::array<std::string_view, 2> kCacheKeys = {
     {kCacheWriterCacheEnabled, kCacheWriterCacheMaxEntries}};
 
-inline constexpr std::string_view kTransactionTimeoutSeconds = "timeout_seconds";
+inline constexpr std::string_view kTransactionTimeoutSeconds = "transaction_timeout_seconds";
 inline constexpr std::string_view kTransactionSnapshotRetentionSeconds =
     "snapshot_retention_seconds";
 inline constexpr std::string_view kTransactionGcTaskClaimSeconds = "gc_task_claim_seconds";

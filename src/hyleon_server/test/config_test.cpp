@@ -257,7 +257,7 @@ TEST_CASE("every key a deployment can set", "[server_config]") {
       temp_directory +
       "\"\nmax_temp_directory_size = \"1GB\"\n"
       "max_streaming_buffer_size = \"4MB\"\n"
-      "[transaction]\ntimeout_seconds = 120\n"
+      "[transaction]\ntransaction_timeout_seconds = 120\n"
       "snapshot_retention_seconds = 3600\n"
       "gc_task_claim_seconds = 45\n"
       "[serverless]\nenabled = true\n"
@@ -442,8 +442,8 @@ TEST_CASE("the files a deployment refuses", "[server_config]") {
 
 TEST_CASE("the transaction bounds a deployment exceeds", "[server_config]") {
   RequireRefusals({
-      {"[transaction]\ntimeout_seconds = 0\n",
-       {"transaction.timeout_seconds", "must be positive"}},
+      {"[transaction]\ntransaction_timeout_seconds = 0\n",
+       {"transaction.transaction_timeout_seconds", "must be positive"}},
       {"[transaction]\ngc_task_claim_seconds = 0\n",
        {"transaction.gc_task_claim_seconds", "must be positive"}},
       {"[transaction]\nsnapshot_retention_seconds = -1\n",
