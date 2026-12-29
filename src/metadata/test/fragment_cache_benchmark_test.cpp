@@ -14,7 +14,7 @@
 #include <utility>
 
 #include "catch.hpp"
-#include "hyleon/env.hpp"
+#include "test_support/test_config.hpp"
 
 namespace {
 
@@ -37,16 +37,12 @@ struct RunTiming {
 };
 
 int64_t RecordCount() {
-  const auto configured = hyleon::env::Read("HYLEON_FRAGMENT_BENCH_COUNT");
-  if (!configured.has_value() || configured->empty()) {
+  const auto configured =
+      hyleon::testing::TestConfigInteger("fragment_cache_benchmark", "count");
+  if (!configured.has_value()) {
     return kDefaultRecordCount;
   }
-  try {
-    const int64_t parsed = std::stoll(*configured);
-    return parsed >= 0 ? parsed : kDefaultRecordCount;
-  } catch (...) {
-    return kDefaultRecordCount;
-  }
+  return *configured >= 0 ? *configured : kDefaultRecordCount;
 }
 
 std::string BuildFragmentsJson(int64_t count) {
@@ -120,11 +116,13 @@ TEST_CASE("fragment cache JSON round trip cost", "[fragment_cache_benchmark]") {
   const int64_t count = RecordCount();
   ScratchDirectory const scratch(std::filesystem::temp_directory_path() /
                                  "hyleon_fragment_cache_benchmark_test");
-  const auto backend = hyleon::env::Read("HYLEON_FRAGMENT_BENCH_BACKEND").value_or("duckdb");
+  const auto backend =
+      hyleon::testing::TestConfigString("fragment_cache_benchmark", "backend")
+          .value_or("duckdb");
   MetadataConfig config;
   std::string backend_name = "duckdb";
   if (backend == "postgres") {
-    const auto dsn = hyleon::env::Read("HYLEON_METADATA_TEST_DSN");
+    const auto dsn = hyleon::testing::TestConfigString("metadata", "dsn");
     REQUIRE((dsn.has_value() && !dsn.value_or("").empty()));
     config.backend = MetadataBackend::Postgres;
     config.dsn = dsn.value_or("");

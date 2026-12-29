@@ -139,7 +139,7 @@ set(HYLEON_EXPORT_WARNING_GATE_COMPILE_DEFINITIONS CPPHTTPLIB_OPENSSL_SUPPORT)
 find_package(ZLIB REQUIRED)
 target_link_libraries(${EXTENSION_TARGET} ${FFMPEG_LIBRARIES} ZLIB::ZLIB)
 
-target_link_libraries(${EXTENSION_TARGET} hyleon_metadata hyleon_env)
+target_link_libraries(${EXTENSION_TARGET} hyleon_metadata)
 
 target_precompile_headers(
   ${EXTENSION_TARGET} PRIVATE
@@ -159,7 +159,7 @@ install(
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
 
 install(
-  TARGETS hyleon_metadata hyleon_env
+  TARGETS hyleon_metadata
   EXPORT "${DUCKDB_EXPORT_SET}"
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")

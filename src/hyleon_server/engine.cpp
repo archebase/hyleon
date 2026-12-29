@@ -55,16 +55,6 @@ std::string BuildAttachSql(const metadata::CatalogInfo& catalog) {
          std::to_string(catalog.id) + ");";
 }
 
-std::string BuildAdoptCatalogSql(const CatalogConfig& catalog) {
-  return "CREATE DATABASE IF NOT EXISTS " + duckdb::SQLQuotedIdentifier::ToString(catalog.name) +
-         " LOCATION " + duckdb::SQLString::ToString(catalog.location) +
-         " WITH (READ_ONLY = " + std::string(hyleon::pgwire::BoolText(catalog.ReadOnly())) +
-         (catalog.endpoint.empty()
-              ? std::string()
-              : ", ENDPOINT = " + duckdb::SQLString::ToString(catalog.endpoint)) +
-         ");";
-}
-
 std::string BuildGrammarSetupSql(const std::vector<std::string>& extensions) {
   std::string sql = "SET active_grammar_extensions=[";
   for (size_t index = 0; index < extensions.size(); index++) {
@@ -78,6 +68,7 @@ std::string BuildGrammarSetupSql(const std::vector<std::string>& extensions) {
 std::vector<std::string> BuildEngineSetupSql(const ServerConfig& config) {
   std::vector<std::string> statements;
   statements.emplace_back("SET GLOBAL allow_community_extensions = false");
+  statements.emplace_back("SET GLOBAL enable_global_s3_configuration = false");
   statements.push_back("SET GLOBAL hyleon_dynamic_library_path = " +
                        duckdb::SQLString::ToString(config.engine.dynamic_library_path));
   statements.push_back("SET GLOBAL hyleon_default_catalog = " +
@@ -134,6 +125,62 @@ std::vector<std::string> BuildCacheSetupSql(const CacheConfig& cache) {
               std::to_string(cache.writer_cache_max_entries)};
 }
 
+std::vector<std::string> BuildObjectStorageSetupSql(const ObjectStorageConfig& object_storage) {
+  std::vector<std::pair<std::string, std::string>> options;
+  if (!object_storage.access_key_id.empty()) {
+    options.emplace_back("access_key_id", object_storage.access_key_id);
+  }
+  if (!object_storage.secret_access_key.empty()) {
+    options.emplace_back("secret_access_key", object_storage.secret_access_key);
+  }
+  if (!object_storage.session_token.empty()) {
+    options.emplace_back("session_token", object_storage.session_token);
+  }
+  if (!object_storage.region.empty()) {
+    options.emplace_back("region", object_storage.region);
+  }
+  if (!object_storage.endpoint_url.empty()) {
+    options.emplace_back("endpoint", object_storage.endpoint_url);
+  }
+  options.emplace_back("virtual_hosted_style_request",
+                        object_storage.path_style_access ? "false" : "true");
+  if (object_storage.allow_http) {
+    options.emplace_back("allow_http", "true");
+  }
+  if (options.size() == 1) {
+    return {};
+  }
+  std::string sql = "CREATE OR REPLACE SECRET hyleon_object_store "
+                    "(TYPE lance, PROVIDER config";
+  for (const auto& option : options) {
+    sql += ", " + option.first + " " + duckdb::SQLString::ToString(option.second);
+  }
+  sql += ")";
+  std::string s3_sql = "CREATE OR REPLACE SECRET hyleon_object_store_s3 (TYPE s3";
+  if (!object_storage.access_key_id.empty()) {
+    s3_sql += ", KEY_ID " + duckdb::SQLString::ToString(object_storage.access_key_id);
+  }
+  if (!object_storage.secret_access_key.empty()) {
+    s3_sql += ", SECRET " + duckdb::SQLString::ToString(object_storage.secret_access_key);
+  }
+  if (!object_storage.session_token.empty()) {
+    s3_sql += ", SESSION_TOKEN " + duckdb::SQLString::ToString(object_storage.session_token);
+  }
+  if (!object_storage.region.empty()) {
+    s3_sql += ", REGION " + duckdb::SQLString::ToString(object_storage.region);
+  }
+  if (!object_storage.endpoint_url.empty()) {
+    s3_sql += ", ENDPOINT " + duckdb::SQLString::ToString(object_storage.endpoint_url);
+  }
+  s3_sql += ", URL_STYLE " +
+            duckdb::SQLString::ToString(object_storage.path_style_access ? "path" : "vhost");
+  if (object_storage.allow_http) {
+    s3_sql += ", USE_SSL false";
+  }
+  s3_sql += ")";
+  return {std::move(sql), std::move(s3_sql)};
+}
+
 duckdb::shared_ptr<duckdb::DuckDB> OpenEngine(const ServerConfig& config) {
   duckdb::DBConfig engine_config;
   hyleon::pgwire::RegisterCompatibilitySettings(engine_config);
@@ -167,6 +214,9 @@ void ConfigureConnection(duckdb::Connection& bootstrap, const ServerConfig& conf
   if (!RunStatements(bootstrap, BuildEngineSetupSql(config), error)) {
     throw std::runtime_error("could not configure the query engine: " + error);
   }
+  if (!RunStatements(bootstrap, BuildObjectStorageSetupSql(config.object_storage), error)) {
+    throw std::runtime_error("could not configure the object storage: " + error);
+  }
   if (!RunStatements(bootstrap, BuildCacheSetupSql(config.cache), error)) {
     throw std::runtime_error("could not configure the cache options: " + error);
   }
@@ -185,33 +235,6 @@ void ConfigureConnection(duckdb::Connection& bootstrap, const ServerConfig& conf
   }
 }
 
-void AdoptConfiguredCatalogs(duckdb::Connection& bootstrap, ServerConfig& config,
-                             metadata::MetadataStore& store,
-                             std::vector<metadata::CatalogInfo>& catalogs,
-                             std::vector<std::string>& unserved) {
-  config.wire.grammar_extensions = {"physical_ai"};
-  if (config.catalogs.empty()) {
-    return;
-  }
-  std::string error;
-  if (!RunSql(bootstrap, BuildGrammarSetupSql(config.wire.grammar_extensions), error)) {
-    throw std::runtime_error("could not enable the catalog statements: " + error);
-  }
-  for (const auto& catalog : config.catalogs) {
-    if (!RunSql(bootstrap, BuildAdoptCatalogSql(catalog), error)) {
-      hyleon::pgwire::LogServerDiagnostic("could not adopt catalog ", catalog.name, " at ",
-                                          catalog.location, ": ", error);
-      unserved.push_back(catalog.name + "=" + catalog.location);
-    }
-  }
-  const auto registry = ReadCatalogRegistry([&store] { return store.ListCatalogs(); });
-  if (!registry.ok) {
-    throw std::runtime_error("could not read the catalog registry from the metadata store: " +
-                             registry.error);
-  }
-  catalogs = registry.catalogs;
-}
-
 void ReportCatalogDiagnostics(const ServerConfig& config,
                               const std::vector<metadata::CatalogInfo>& catalogs) {
   const bool default_found =
@@ -220,9 +243,8 @@ void ReportCatalogDiagnostics(const ServerConfig& config,
                   [&](const auto& catalog) { return catalog.name == config.default_catalog; });
   if (catalogs.empty()) {
     hyleon::pgwire::LogServerDiagnostic(
-        "the metadata registry is empty and the configuration declares no catalog; create the "
-        "first one with CREATE DATABASE <name> LOCATION '<uri>' or declare it in a [[catalog]] "
-        "section");
+        "the metadata registry is empty; create the first one with "
+        "CREATE DATABASE <name> LOCATION '<uri>'");
   } else if (config.default_catalog.empty()) {
     hyleon::pgwire::LogServerDiagnostic(
         catalogs.size(),
@@ -256,7 +278,7 @@ std::vector<metadata::CatalogInfo> AttachCatalogs(
 
 }
 
-EngineRuntime StartEngine(ServerConfig& config, bool adopt_configured_catalogs) {
+EngineRuntime StartEngine(ServerConfig& config) {
   EngineRuntime runtime;
   try {
     runtime.database = OpenEngine(config);
@@ -312,15 +334,7 @@ EngineRuntime StartEngine(ServerConfig& config, bool adopt_configured_catalogs) 
   }
 
   std::vector<std::string> unserved;
-  if (adopt_configured_catalogs) {
-    try {
-      AdoptConfiguredCatalogs(bootstrap, config, *runtime.store, catalogs, unserved);
-    } catch (const std::exception& error) {
-      throw EngineStartupError(error.what());
-    }
-  } else {
-    config.wire.grammar_extensions = {"physical_ai"};
-  }
+  config.wire.grammar_extensions = {"physical_ai"};
 
   if (bootstrap_outcome.role_id > 0) {
     try {

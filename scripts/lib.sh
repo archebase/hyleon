@@ -194,14 +194,25 @@ server_write_config() {
       chmod 600 "$password_file"
       printf 'bootstrap_password_file = "%s"\n' "$password_file"
     fi
-    printf '\n[metadata]\nbackend = "duckdb"\npath = "%s"\n' "$metadata_path"
+    printf '\n[metadata_store]\ntype = "duckdb"\npath = "%s"\n' "$metadata_path"
   } >"$target"
 }
 
-server_append_catalog() {
-  local target="$1" name="$2" location="$3"
-
-  printf '\n[[catalog]]\nname = "%s"\nlocation = "%s"\n' "$name" "$location" >>"$target"
+server_create_catalog() {
+  local address="$1" name="$2" location="$3" read_only="${4:-false}" password="${5:-}"
+  local host="${address%:*}" port="${address##*:}"
+  local psql_bin="${PSQL:-psql}"
+  if ! command -v "$psql_bin" >/dev/null 2>&1; then
+    echo "server_create_catalog: psql is required to create catalog $name" >&2
+    return 1
+  fi
+  local dsn="host=$host port=$port user=hyleon dbname=memory connect_timeout=2"
+  local statement="CREATE DATABASE IF NOT EXISTS $name LOCATION '$location' WITH (READ_ONLY = $read_only);"
+  if [[ -n "$password" ]]; then
+    PGPASSWORD="$password" "$psql_bin" "$dsn" -X -q -v ON_ERROR_STOP=1 -c "$statement"
+  else
+    "$psql_bin" "$dsn" -X -q -v ON_ERROR_STOP=1 -c "$statement"
+  fi
 }
 
 

@@ -3,8 +3,6 @@
 #include "metadata_shared.hpp"
 #include "metadata_sql.hpp"
 
-#include "hyleon/env.hpp"
-
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/db_instance_cache.hpp"
 #include "pgwire/errors.hpp"
@@ -29,7 +27,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -102,7 +99,6 @@ public:
   bool IsDuplicate();
   std::string Error();
   hyleon::pgwire::FailureReport ErrorReport();
-  void Release();
 
 private:
   void Prepare();
@@ -153,21 +149,11 @@ public:
     handle_ = std::move(rebuilt);
   }
 
-  [[nodiscard]] static bool KeepResult();
-
 private:
   std::unique_ptr<duckdb::Connection> handle_;
   std::map<std::string, duckdb::unique_ptr<duckdb::PreparedStatement>> prepared_;
   std::map<std::string, bool> executed_;
 };
-
-bool DuckConnection::KeepResult() {
-  static const bool keep = [] {
-    const auto configured = hyleon::env::Read(kMetadataKeepResultVariable);
-    return !configured.has_value() || *configured != "0";
-  }();
-  return keep;
-}
 
 DuckStatement::DuckStatement(ConnectionSlot& owner, const char* statement_text)
     : owner_(&owner.Get()), statement_text_(statement_text) {
@@ -205,7 +191,6 @@ void DuckStatement::BindInt64List(int64_t index, const std::vector<int64_t>& val
 }
 
 bool DuckStatement::Run() {
-  Release();
   auto& handle = owner_->PreparedFor(statement_text_);
   NoteStatementExecuted(owner_->Executed(statement_text_));
   if (handle->HasError()) {
@@ -272,12 +257,6 @@ hyleon::pgwire::FailureReport DuckStatement::ErrorReport() {
     return hyleon::pgwire::DescribeFailure(result_.get());
   }
   return hyleon::pgwire::DescribeFailure("the engine reported no error detail");
-}
-
-void DuckStatement::Release() {
-  if (!DuckConnection::KeepResult()) {
-    result_.reset();
-  }
 }
 
 void DuckStatement::Bind(int64_t index, duckdb::Value value) {
@@ -711,11 +690,9 @@ private:
     statement.BindInt64(2, snapshot_tsn);
     Require(statement, "read the visible dataset version");
     if (statement.Rows() == 0) {
-      statement.Release();
       return false;
     }
     version = statement.Int64At(0, 0, "the visible dataset version");
-    statement.Release();
     return true;
   }
   [[nodiscard]] MetadataBackend Backend() const override {
@@ -728,11 +705,9 @@ private:
     DuckStatement latest(Slot(), sql::kTimestampOracleSelect);
     Require(latest, "read the allocated commit tsn");
     if (latest.Rows() == 0) {
-      latest.Release();
       throw MetadataError("metadata: timestamp oracle row is missing");
     }
     const auto value = latest.Int64At(0, 0, "the allocated commit tsn");
-    latest.Release();
     (void)ExecuteWrite("record commit timestamp", sql::kTransactionInsertCommit,
                        {ParamNumber(value), ParamNumber(NowUnixSeconds())});
     return value;
@@ -747,7 +722,6 @@ private:
     rows.BindInt64(3, snapshot_tsn);
     Require(rows, "lookup catalog schema");
     const bool found = ReadSingleSchemaVersionRow(rows, result);
-    rows.Release();
     return found;
   }
 
@@ -760,7 +734,6 @@ private:
     rows.BindInt64(3, snapshot_tsn);
     Require(rows, "lookup catalog table");
     const bool found = ReadSingleTableVersionRow(rows, result);
-    rows.Release();
     return found;
   }
 
@@ -774,7 +747,6 @@ private:
     for (auto& schema : ReadSchemaVersionRows(rows)) {
       out.push_back(std::move(schema));
     }
-    rows.Release();
   }
 
   void ListCatalogTables(int64_t schema_id, int64_t snapshot_tsn,
@@ -787,7 +759,6 @@ private:
     for (auto& table : ReadTableVersionRows(rows)) {
       out.push_back(std::move(table));
     }
-    rows.Release();
   }
 
   void PrepareTableWrite(const std::string& txid, int64_t snapshot_tsn,
@@ -822,7 +793,6 @@ private:
     for (auto& artifact : ReadTextPairRows(statement)) {
       out.push_back(std::move(artifact));
     }
-    statement.Release();
   }
 
   void SetParticipantWriteMode(const std::string& txid, int64_t table_id,
@@ -847,7 +817,6 @@ private:
     DuckStatement rows(Slot(), sql::kTransactionAllocateTableId);
     Require(rows, "allocate table id");
     const auto id = rows.Rows() > 0 ? rows.Int64At(0, 0, "allocated table id") : 0;
-    rows.Release();
     return id;
   }
 
@@ -856,7 +825,6 @@ private:
     DuckStatement rows(Slot(), sql::kTransactionAllocateSchemaId);
     Require(rows, "allocate schema id");
     const auto id = rows.Rows() > 0 ? rows.Int64At(0, 0, "allocated schema id") : 0;
-    rows.Release();
     return id;
   }
 
@@ -870,7 +838,6 @@ private:
     for (auto& txid : ReadTextRows(statement)) {
       out.push_back(std::move(txid));
     }
-    statement.Release();
   }
 
   void VisibleMemWalRanges(int64_t table_id, int64_t snapshot_tsn,
@@ -883,7 +850,6 @@ private:
     for (auto& range_entry : ReadTextRows(statement)) {
       out.push_back(std::move(range_entry));
     }
-    statement.Release();
   }
 
   void ListVisibleVersionHistory(int64_t table_id, std::vector<VisibleVersionRow>& out) override {
@@ -894,7 +860,6 @@ private:
     for (auto& entry : ReadVisibleVersionRows(statement)) {
       out.push_back(std::move(entry));
     }
-    statement.Release();
   }
 
   void ListLedgerTablePaths(std::vector<std::pair<int64_t, std::string>>& out) override {
@@ -904,7 +869,6 @@ private:
     for (auto& entry : ReadLedgerTablePathRows(statement)) {
       out.push_back(std::move(entry));
     }
-    statement.Release();
   }
 
   void ClaimGcTasks(const std::string& owner, int64_t limit, int64_t ttl_seconds,
@@ -921,7 +885,6 @@ private:
         task.claimed_by = owner;
         task.claim_expires_at_unix_seconds = now + ttl_seconds;
       }
-      statement.Release();
       for (const auto& task : claimed) {
         (void)ExecuteWrite("claim gc task", sql::kTransactionClaimGcTask,
                            {ParamText(owner), ParamNumber(task.claim_expires_at_unix_seconds),
@@ -939,7 +902,6 @@ private:
     for (auto& txid : ReadTextRows(statement)) {
       out.push_back(std::move(txid));
     }
-    statement.Release();
   }
 
   bool SnapshotAtTime(int64_t unix_seconds, int64_t& snapshot_tsn) override {
@@ -948,7 +910,6 @@ private:
     statement.BindInt64(1, unix_seconds);
     Require(statement, "read the snapshot tsn at time");
     snapshot_tsn = statement.Rows() == 0 ? 0 : statement.Int64At(0, 0, "the snapshot tsn at time");
-    statement.Release();
     return true;
   }
 
@@ -1048,7 +1009,6 @@ private:
     statement.BindText(2, column);
     Require(statement, "inspect a metadata column");
     const bool present = statement.Rows() > 0;
-    statement.Release();
     return present;
   }
 
@@ -1110,7 +1070,6 @@ private:
       throw MetadataError("metadata: cannot " + std::string(operation) + ": " + error);
     }
     const bool changed = prepared.ChangedRow(std::string(operation));
-    prepared.Release();
     return changed ? MetadataWriteOutcome::Changed : MetadataWriteOutcome::Unchanged;
   }
 
@@ -1120,7 +1079,6 @@ private:
     BindParams(statement, params);
     Require(statement, operation);
     const bool present = statement.Rows() > 0;
-    statement.Release();
     return present;
   }
 
@@ -1268,7 +1226,6 @@ private:
     DuckStatement statement(Slot(), statement_text);
     Require(statement, "inspect the metadata registry");
     const int64_t count = statement.Rows() == 0 ? 0 : statement.Int64At(0, 0, "a row count");
-    statement.Release();
     return count;
   }
 

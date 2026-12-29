@@ -148,14 +148,11 @@ def write_config(workdir: Path) -> Path:
         "\n[auth]\n"
         'method = "trust"\n'
         'bootstrap_role = "hyleon"\n'
-        "\n[metadata]\n"
-        'backend = "duckdb"\n'
+        "\n[metadata_store]\n"
+        'type = "duckdb"\n'
         f'path = "{workdir / "metadata.duckdb"}"\n'
         "\n[engine]\n"
         f'temp_directory = "{workdir / "tmp"}"\n'
-        "\n[[catalog]]\n"
-        'name = "hyleon"\n'
-        f'location = "{workdir / "lake"}"\n'
     )
     return config
 
@@ -339,6 +336,12 @@ def main(argv: list[str] | None = None) -> int:
     fixture = workdir / "plan_baseline.lance"
     server = start_server(server_binary, workdir)
     try:
+        host, port = server.address.rsplit(":", 1)
+        run_psql(
+            psql,
+            f"host={host} port={port} user=hyleon dbname=memory",
+            "CREATE DATABASE hyleon LOCATION '" + str(workdir / "lake") + "'",
+        )
         actual = collect_plans(psql, server, fixture)
     finally:
         stop_server(server)

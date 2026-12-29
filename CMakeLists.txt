@@ -26,7 +26,6 @@ set(z_vcpkg_curl_libraries_warning_issued
     1
     CACHE INTERNAL "Suppress the vcpkg curl wrapper advisory")
 
-add_subdirectory(src/env)
 add_subdirectory(src/metadata)
 
 add_subdirectory(vendor/duckdb)

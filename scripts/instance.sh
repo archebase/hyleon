@@ -173,6 +173,15 @@ start_instance() {
   printf '%s\n' "$pid" >"$pid_file"
   echo "hyleon-server started (pid $pid); waiting for the listen address in the log..."
 
+  if command -v "${PSQL:-psql}" >/dev/null 2>&1; then
+    server_create_catalog "$address" hyleon "$state_dir/lake" false ||
+      echo "instance.sh: could not create the hyleon catalog" >&2
+    server_create_catalog "$address" hyleon_ro "$state_dir/lake-ro" true ||
+      echo "instance.sh: could not create the hyleon_ro catalog" >&2
+  else
+    echo "instance.sh: psql not found; skipping example catalog creation" >&2
+  fi
+
   local host="${address%:*}"
   local port="${address##*:}"
   hyleon_env_set "$HYLEON_AGENT_ENV_FILE" "HYLEON_SERVER_ADDR=$address" "HYLEON_SERVER_PORT=$port"

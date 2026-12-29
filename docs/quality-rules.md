@@ -38,6 +38,44 @@ written under `build/verify/`.
 `cxx`, `tidy`, `rust`, `integration` and `plan` depend on `build/release`. If it is not configured and
 `--configure` is not given, the result is `SKIP`, not a pass.
 
+## Test configuration
+
+C++ tests read optional settings from `test-config.toml` in the repository root when the file
+exists; without it the PostgreSQL metadata cases are skipped and opt-in benchmarks stay off.
+CI writes this gitignored file to run the PostgreSQL metadata suite. Supported keys:
+
+```toml
+[metadata]
+dsn = "host=127.0.0.1 port=5432 dbname=hyleon_metadata_test user=hyleon password=hyleon"
+require_postgres = true
+
+[fragment_cache_benchmark]
+count = 100000
+backend = "duckdb"
+
+[prepared_statement_visibility_benchmark]
+enabled = true
+
+[s3_benchmark]
+uri = "s3://bucket/path"
+access_key_id = "..."
+secret_access_key = "..."
+region = "us-east-1"
+endpoint = "https://s3.example.com"
+virtual_hosted_style_request = true
+
+[python_sdk]
+library_path = "/path/to/libhyleon.so"
+
+[python_sdk_integration]
+enabled = true
+metadata_dsn = "postgresql://hyleon@localhost/hyleon"
+catalog = "analytics"
+role = "hyleon"
+password = "..."
+sql = "SELECT 1"
+```
+
 ## Lint configuration
 
 Lint configuration lives under `scripts/lint/`: `clang-format`, `clang-tidy` with

@@ -121,6 +121,8 @@ LAUNCHER
   address="$SERVER_ADDRESS"
   host="${address%:*}"
   port="${address##*:}"
+  server_create_catalog "$address" hyleon "$data_dir/lake" false || exit 1
+  server_create_catalog "$address" hyleon_ro "$data_dir/lake-ro" true || exit 1
 
   status=0
   "$pg_regress" \
@@ -190,8 +192,8 @@ run_pgwire() {
 [session]
 timezone = "UTC"
 TOML
-    server_append_catalog "$config" hyleon "$lake"
     server_start_and_await "$binary" "$config" "$log" "hyleon-server ($name)" || exit 1
+    server_create_catalog "$SERVER_ADDRESS" hyleon "$lake" false "$password" || exit 1
     pids+=("$SERVER_PID")
     labels+=("$name")
     STARTED_ADDRESS="$SERVER_ADDRESS"
@@ -238,13 +240,13 @@ run_udf_library() {
 dynamic_library_path = "$library_dir"
 require_library_signature = false
 TOML
-  server_append_catalog "$work/hyleon.toml" hyleon "$work/lake"
   mkdir -p "$work/lake"
 
   start_server() {
     current_phase="$1"
     server_start_and_await "$server" "$work/hyleon.toml" "$work/server-$1.log" "the server" || exit 1
     port="${SERVER_ADDRESS##*:}"
+    server_create_catalog "$SERVER_ADDRESS" hyleon "$work/lake" false || exit 1
   }
 
   stop_server() {
@@ -337,11 +339,10 @@ run_sql_surface() {
 [engine]
 temp_directory = "$work/tmp"
 TOML
-  server_append_catalog "$work/hyleon.toml" hyleon "$work/lake"
-
   server_start_and_await "$server" "$work/hyleon.toml" "$work/server.log" "the server" || exit 1
   trap 'server_stop "$SERVER_PID" "the server"' EXIT
   port="${SERVER_ADDRESS##*:}"
+  server_create_catalog "$SERVER_ADDRESS" hyleon "$work/lake" false || exit 1
   connection="host=127.0.0.1 port=$port user=hyleon dbname=hyleon"
 
   sql() { "$psql_bin" -X -A -t -q "$connection" -c "$1" 2>&1 || true; }
@@ -460,12 +461,16 @@ run_server_cli() {
   report "--print-config succeeds" "$(expect_failure "$last_status")"
   report "--print-config renders the server table" "$(printed '[server]')"
   report "--print-config renders the effective configuration" "$(printed "default_catalog = 'hyleon'")"
-  report "--print-config renders the metadata backend" "$(printed "backend = 'duckdb'")"
+  report "--print-config renders the metadata backend" "$(printed "type = 'duckdb'")"
 
   server_write_config "$work/environment.toml" "$work/environment-metadata.duckdb"
+  mkdir -p "$work/ignored"
+  origin="$PWD"
+  cd "$work/ignored"
   HYLEON_SERVER_CONFIG="$work/environment.toml" run "$server" --print-config
-  report "HYLEON_SERVER_CONFIG names the configuration file" "$(expect_failure "$last_status")"
-  report "the environment variable selects that file" "$(printed 'environment-metadata.duckdb')"
+  cd "$origin"
+  report "HYLEON_SERVER_CONFIG does not select the configuration file" "$(expect_failure "$((last_status - 2))")"
+  report "the ignored environment falls back to hyleon.toml" "$(printed 'hyleon.toml')"
 
   mkdir -p "$work/default"
   server_write_config "$work/default/hyleon.toml" "$work/default/default-metadata.duckdb"

@@ -13,7 +13,7 @@ from ._errors import (
     error_from_message,
 )
 from ._params import placeholder_count, validate_params
-from ._profiles import apply_s3_environment, resolve_config
+from ._config import resolve_config
 
 _USING_LANCE_ATTACH = "(TYPE LANCE, READ_ONLY false, LANCE_READ_ONLY {lance_read_only})"
 
@@ -87,8 +87,8 @@ class Connection:
         self._closed = False
 
     @property
-    def profile(self):
-        return self._config.profile
+    def config_path(self):
+        return self._config.config_path
 
     @property
     def role(self):
@@ -206,7 +206,7 @@ class Connection:
 
     def __repr__(self):
         state = "closed" if self._closed else "open"
-        return f"<hyleon.Connection profile={self.profile!r} {state}>"
+        return f"<hyleon.Connection config={self.config_path!r} {state}>"
 
     def _require_open(self):
         if self._closed:
@@ -248,7 +248,7 @@ class Connection:
 
 
 def connect(
-    profile=None,
+    config_path=None,
     *,
     metadata_backend=None,
     metadata_dsn=None,
@@ -258,18 +258,17 @@ def connect(
     memory_limit=None,
     temp_directory=None,
     settings=None,
-    s3=None,
+    object_store=None,
     role=None,
     password=None,
     library_path=None,
-    profiles_path=None,
 ):
-    """Open a connection with the given profile and overrides.
+    """Open a connection with the given Hyleon configuration file and overrides.
 
-    Precedence is explicit argument, then environment variable, then profile.
+    Precedence is explicit argument, then configuration file, then local defaults.
     """
     config = resolve_config(
-        profile,
+        config_path,
         metadata_backend=metadata_backend,
         metadata_dsn=metadata_dsn,
         metadata_path=metadata_path,
@@ -278,21 +277,20 @@ def connect(
         memory_limit=memory_limit,
         temp_directory=temp_directory,
         settings=settings,
-        s3=s3,
+        object_store=object_store,
         role=role,
         password=password,
-        profiles_path=profiles_path,
     )
     if config.role is None or not str(config.role).strip():
         raise ConfigurationError(
-            "role is required; pass role=..., set HYLEON_ROLE, or configure role in the profile"
+            "role is required; pass role=... or configure auth.user or auth.bootstrap_role in "
+            "the Hyleon configuration file"
         )
     if config.password is None or config.password == "":
         raise ConfigurationError(
-            "password is required; pass password=... or set the variable named by the profile's "
-            "password_env"
+            "password is required; pass password=... or configure auth.password or "
+            "auth.bootstrap_password_file in the Hyleon configuration file"
         )
-    apply_s3_environment(config.s3)
     _ensure_directory(config.temp_directory)
     if config.metadata_path:
         _ensure_directory(str(Path(config.metadata_path).parent))
@@ -323,12 +321,61 @@ def _setup_statements(config):
         )
     for key, value in config.settings.items():
         statements.append(f"SET GLOBAL {_quote_identifier(key)} = {_quote_literal(value)}")
+    statements.append("SET GLOBAL enable_global_s3_configuration = false")
     if config.grammar_extensions:
         statements.append(
             "SET active_grammar_extensions = [{}]".format(
                 ", ".join(_quote_literal(extension) for extension in config.grammar_extensions)
             )
         )
+    statements.extend(_object_store_secret_statements(config.object_store))
+    return statements
+
+
+def _object_store_secret_statements(storage):
+    if not storage.configured():
+        return []
+    options = []
+    for key, value in (
+        ("access_key_id", storage.access_key_id),
+        ("secret_access_key", storage.secret_access_key),
+        ("session_token", storage.session_token),
+        ("region", storage.region),
+        ("endpoint", storage.endpoint_url),
+    ):
+        if value:
+            options.append(f"{key} {_quote_literal(value)}")
+    options.append(
+        "virtual_hosted_style_request "
+        + _quote_literal("false" if storage.path_style_access else "true")
+    )
+    if storage.allow_http:
+        options.append("allow_http 'true'")
+    statements = [
+        "CREATE OR REPLACE SECRET hyleon_object_store (TYPE lance, PROVIDER config, {})".format(
+            ", ".join(options)
+        )
+    ]
+    s3_options = []
+    for key, value in (
+        ("KEY_ID", storage.access_key_id),
+        ("SECRET", storage.secret_access_key),
+        ("SESSION_TOKEN", storage.session_token),
+        ("REGION", storage.region),
+        ("ENDPOINT", storage.endpoint_url),
+    ):
+        if value:
+            s3_options.append(f"{key} {_quote_literal(value)}")
+    s3_options.append(
+        "URL_STYLE " + _quote_literal("path" if storage.path_style_access else "vhost")
+    )
+    if storage.allow_http:
+        s3_options.append("USE_SSL false")
+    statements.append(
+        "CREATE OR REPLACE SECRET hyleon_object_store_s3 (TYPE s3, {})".format(
+            ", ".join(s3_options)
+        )
+    )
     return statements
 
 

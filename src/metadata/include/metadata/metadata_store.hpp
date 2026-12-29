@@ -277,11 +277,6 @@ struct MetadataStatementCounts {
   int64_t reuse = 0;
 };
 
-inline constexpr std::string_view kMetadataStatementCountersVariable =
-    "HYLEON_METADATA_STATEMENT_COUNTERS";
-
-inline constexpr std::string_view kMetadataKeepResultVariable = "HYLEON_METADATA_KEEP_RESULT";
-
 class MetadataStatementCounters {
 public:
   MetadataStatementCounters() = default;

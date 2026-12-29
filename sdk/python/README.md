@@ -20,10 +20,10 @@ Build a wheel with the native libraries from the repository root:
 extensions live inside it). Both files must be in the same directory; the wheel bundles them together,
 and the build script sets `libhyleon.so`'s RUNPATH to `$ORIGIN`.
 
-The native libraries can also live outside the wheel and be selected with an environment variable
-(which takes precedence):
+The native libraries can also live outside the wheel and be selected with the `library_path`
+argument to `connect()`:
 
-    export HYLEON_LIBHYLEON_PATH=/path/to/libhyleon.so
+    hyleon.connect(library_path="/path/to/libhyleon.so")
 
 `libduckdb.so` must be in the same directory as `libhyleon.so`, or be available through
 `LD_LIBRARY_PATH`.
@@ -67,7 +67,7 @@ Install a wheel from a release artifact by its fixed version:
 
     import hyleon
 
-    con = hyleon.connect(profile="local")
+    con = hyleon.connect()
     print(con.sql("SELECT 1 AS answer").to_pylist())
     con.execute("CREATE TABLE t (a INTEGER)")   # DDL returns an empty Table
     con.close()
@@ -77,33 +77,45 @@ thread.
 
 ## Default configuration
 
-Configuration lives in `hyleon/profiles.toml`; `HYLEON_PROFILES` can point to your own file.
-Precedence: explicit arguments > environment variables > profile file. The package ships only the
-`local` profile; other environments add `[profiles.<name>]` sections in a custom profile file.
+`hyleon-python` reads the same Hyleon TOML configuration schema as `hyleon-server`, covering
+both data planes: `[metadata_store]` for the metadata store (DuckDB or PostgreSQL) and
+`[object_store]` for the object store (AWS S3, Volcengine TOS, or another S3-compatible
+service). Configuration comes from an explicit `config_path=...`, otherwise `./hyleon.toml`,
+otherwise the packaged `hyleon.toml`; explicit `connect()` arguments override file values.
+The package defaults are an offline local setup with no network access:
 
 | Setting | Default |
 | --- | --- |
+| metadata | DuckDB local file at ~/.cache/hyleon/metadata.duckdb |
+| auth | user `hyleon`; password from `auth.password`, `auth.bootstrap_password_file`, or `password=` |
 | threads | min(CPU cores, 32) |
 | memory_limit | 8GB |
 | temp_directory | ~/.cache/hyleon/tmp |
 | grammar_extensions | ["physical_ai"] |
-| metadata (local profile) | Local metadata file at ~/.cache/hyleon/metadata.duckdb |
+| object_store | empty until `[object_store]` is configured |
 
-`profile="local"` needs no network and is suitable for local database and table setup and test data.
 Only one process can open a local metadata file at a time.
 
 ## Connecting to the PostgreSQL metadata backend
 
-    import os
-    import hyleon
+```toml
+[metadata_store]
+type = "postgres"
+dsn = "postgresql://hyleon@db.example.invalid:5432/hyleon"
+```
 
-    con = hyleon.connect(
-        metadata_dsn=os.environ["HYLEON_METADATA_DSN"],
-        catalogs=[{"name": "analytics"}],
-    )
+```python
+import hyleon
+
+with hyleon.connect(
+    config_path="hyleon.toml",
+    catalogs=[{"name": "analytics", "ownership": "read-only"}],
+) as con:
     con.sql("SELECT count(*) FROM analytics.public.events")
+```
 
-- The DSN can also be provided in a custom profile through `metadata_dsn_env` or `metadata_dsn`.
+- Catalogs are stored in the metadata store and created with SQL, or attached explicitly through
+  the `catalogs` argument; the configuration file has no catalog section.
 - With a PostgreSQL metadata backend, a catalog can be specified by name only; the engine resolves
   its location and id during `ATTACH` through `HYLEON_CATALOG_NAME`, matching the
   `HYLEON_CATALOG_ID` binding hyleon-server uses.
@@ -114,38 +126,42 @@ Only one process can open a local metadata file at a time.
 Explicit connection overrides:
 
     con = hyleon.connect(
-        metadata_dsn=os.environ["HYLEON_METADATA_DSN"],
+        metadata_dsn="postgresql://hyleon@localhost/hyleon",
         threads=8,
         memory_limit="16GB",
         catalogs=[{"name": "analytics"}],
-        s3={"region": "us-east-1", "endpoint": "https://s3.example.com"},
+        object_store={"region": "us-east-1", "endpoint_url": "https://s3.example.com"},
     )
 
 ## Object storage credentials
 
-The in-process library uses the same credential sources as hyleon-server; choose one:
+Object store connection settings live in the same Hyleon configuration file under
+`[object_store]`, using standard S3/AWS setting names. The SDK passes them to the engine as a
+Lance secret instead of writing process environment variables.
 
-1. Workload identity or temporary credentials injected by the runtime environment: existing
-   `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` variables are not overwritten.
-2. Explicit arguments (written into the process environment; values never appear in logs):
+```toml
+[object_store]
+endpoint_url = "https://tos-s3-cn-beijing.volces.com"
+region = "cn-beijing"
+access_key_id = "..."
+secret_access_key = "..."
+# AWS-style S3 endpoints usually use virtual-hosted style; set true for path-style access.
+path_style_access = false
+# allow_http = true
+# session_token = "..."
+```
 
-       con = hyleon.connect(
-           metadata_dsn=os.environ["HYLEON_METADATA_DSN"],
-           s3={"region": "us-east-1",
-               "endpoint": "https://s3.example.com",
-               "access_key_id": "...", "secret_access_key": "...",
-               "session_token": "..."},
-       )
-
-Only missing `AWS_*` variables are set; existing values are kept. For path-style access, set
-`virtual_hosted_style_request = false` in `s3`.
+The engine passes the same fields to Lance as `access_key_id`, `secret_access_key`,
+`session_token`, `region`, `endpoint`, and `virtual_hosted_style_request`. For AWS S3 use the
+regional S3 endpoint; for Volcengine TOS use the TOS S3-compatible endpoint and region. Keep the
+configuration file readable only by its owner; never commit credentials.
 
 ## Common errors
 
 | Exception | Meaning and next step |
 | --- | --- |
-| ConfigurationError | The profile or DSN is incomplete; use `profile="local"` locally or pass `metadata_dsn` |
-| NativeLibraryError | The native library cannot be found or loaded; set `HYLEON_LIBHYLEON_PATH` or check `hyleon/lib/` in the wheel |
+| ConfigurationError | The configuration or DSN is incomplete; use `connect()` locally or set `metadata_store.dsn` |
+| NativeLibraryError | The native library cannot be found or loaded; pass `library_path=` or check `hyleon/lib/` in the wheel |
 | CatalogException | The table or catalog does not exist; inspect attached objects through `information_schema.tables` first |
 | PermissionException | A write was attempted on a read-only catalog; connect to a writable catalog for writes |
 | BinderException / ParserException | SQL or parameters are invalid; the exception message includes the original SQL |
@@ -186,7 +202,7 @@ dependencies; when missing, the corresponding method reports a clear error. Inst
 Do not fetch large results with `sql()` at once; iterate with `fetch_record_batch()` over Arrow record
 batches so only the current batch stays in memory:
 
-    with hyleon.connect(metadata_dsn=os.environ["HYLEON_METADATA_DSN"]) as con:
+    with hyleon.connect(config_path="hyleon.toml") as con:
         with con.fetch_record_batch("SELECT * FROM analytics.public.events") as reader:
             for batch in reader:          # pyarrow.RecordBatch
                 consume(batch)

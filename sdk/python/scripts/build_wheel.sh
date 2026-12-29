@@ -9,8 +9,8 @@ usage: scripts/build_wheel.sh [--lib PATH] [--duckdb-lib PATH] [--out DIR]
 
 Build hyleon-python into a wheel that carries the Hyleon runtime libraries.
 
-  --lib PATH           libhyleon.so from the Hyleon SDK build; default HYLEON_LIBHYLEON_PATH
-  --duckdb-lib PATH    libduckdb.so that libhyleon.so links; default HYLEON_LIBDUCKDB_PATH
+  --lib PATH           libhyleon.so from the Hyleon SDK build
+  --duckdb-lib PATH    libduckdb.so that libhyleon.so links
   --out DIR            wheel output directory, default dist
   --version VERSION    PEP 440 release version stamped into the wheel; default
                        HYLEON_PYTHON_VERSION, then hyleon/_version.py
@@ -53,13 +53,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-lib_path="${lib_path:-${HYLEON_LIBHYLEON_PATH:-}}"
-duckdb_path="${duckdb_path:-${HYLEON_LIBDUCKDB_PATH:-}}"
 for pair in "libhyleon.so:${lib_path}" "libduckdb.so:${duckdb_path}"; do
   name="${pair%%:*}"
   path="${pair#*:}"
   if [[ -z "$path" || ! -f "$path" ]]; then
-    echo "build_wheel.sh: error: $name not found; pass --lib/--duckdb-lib or set HYLEON_LIBHYLEON_PATH/HYLEON_LIBDUCKDB_PATH" >&2
+    echo "build_wheel.sh: error: $name not found; pass --lib/--duckdb-lib" >&2
     exit 1
   fi
 done

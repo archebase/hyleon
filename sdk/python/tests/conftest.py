@@ -1,12 +1,12 @@
 """Shared fixtures.
 
-Tests run against libhyleon.so; set HYLEON_TEST_LIB (or HYLEON_LIBHYLEON_PATH) to
-its path. No test needs network access.
+Tests run against libhyleon.so from hyleon/lib or the [python_sdk] library_path
+in the repository's test-config.toml. No test needs network access.
 """
 
 import ctypes
-import os
 from pathlib import Path
+import tomllib
 
 import pytest
 
@@ -15,11 +15,16 @@ import hyleon
 LOCAL_ROLE = "hyleon"
 LOCAL_PASSWORD = "hyleon-local-password"
 
-_CANDIDATES = (
-    os.environ.get("HYLEON_TEST_LIB"),
-    os.environ.get("HYLEON_LIBHYLEON_PATH"),
-    str(Path(__file__).resolve().parent.parent / "hyleon" / "lib" / "libhyleon.so"),
-)
+def _configured_library():
+    config = Path(__file__).resolve().parents[3] / "test-config.toml"
+    if not config.is_file():
+        return None
+    try:
+        data = tomllib.loads(config.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    value = (data.get("python_sdk") or {}).get("library_path")
+    return str(Path(value).expanduser()) if value else None
 
 _PREPARED_SYMBOLS = (
     "hyleon_prepare",
@@ -35,7 +40,11 @@ _PREPARED_SYMBOLS = (
 
 
 def _library_path():
-    for candidate in _CANDIDATES:
+    candidates = (
+        _configured_library(),
+        str(Path(__file__).resolve().parent.parent / "hyleon" / "lib" / "libhyleon.so"),
+    )
+    for candidate in candidates:
         if candidate and Path(candidate).is_file():
             return candidate
     return None
@@ -45,7 +54,7 @@ def _library_path():
 def library_path():
     path = _library_path()
     if path is None:
-        pytest.skip("no libhyleon.so; set HYLEON_TEST_LIB")
+        pytest.skip("no libhyleon.so; set [python_sdk] library_path in test-config.toml")
     return path
 
 
@@ -62,7 +71,6 @@ def prepared_api(library_path):
 @pytest.fixture()
 def local_connection(tmp_path, library_path):
     connection = hyleon.connect(
-        profile="local",
         metadata_path=str(tmp_path / "metadata.duckdb"),
         temp_directory=str(tmp_path / "tmp"),
         threads=2,
