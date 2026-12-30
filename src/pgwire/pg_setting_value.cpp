@@ -1,4 +1,4 @@
-#include "session_internal.hpp"
+#include "detail/session_settings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,10 +12,15 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
-#include "pgwire/bool_text.hpp"
-#include "pgwire/errors.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/common/text/bool_text.hpp"
+#include "hyleon/pgwire/pg_settings_catalog.hpp"
+using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common::text;
 
 namespace hyleon::pgwire {
 
@@ -23,25 +28,25 @@ namespace {
 
 SettingValidation ValidationFor(PgSettingType type) {
   switch (type) {
-    case PgSettingType::kBool:
-      return SettingValidation::kPgBool;
-    case PgSettingType::kInteger:
-      return SettingValidation::kPgInteger;
-    case PgSettingType::kReal:
-      return SettingValidation::kPgReal;
-    case PgSettingType::kEnum:
-      return SettingValidation::kPgEnum;
-    case PgSettingType::kString:
+    case PgSettingType::Bool:
+      return SettingValidation::PgBool;
+    case PgSettingType::Integer:
+      return SettingValidation::PgInteger;
+    case PgSettingType::Real:
+      return SettingValidation::PgReal;
+    case PgSettingType::Enum:
+      return SettingValidation::PgEnum;
+    case PgSettingType::String:
       break;
   }
-  return SettingValidation::kNone;
+  return SettingValidation::None;
 }
 
 SettingDefinition DefinitionFromMetadata(const PgSettingMetadata& metadata) {
   SettingDefinition definition;
   definition.name = metadata.name;
-  definition.owner = SettingOwner::kSession;
-  definition.default_kind = SettingDefault::kLiteral;
+  definition.owner = SettingOwner::Session;
+  definition.default_kind = SettingDefault::Literal;
   definition.literal_default = metadata.boot_value;
   definition.validation = ValidationFor(metadata.type);
   definition.value_type = metadata.type;
@@ -76,10 +81,10 @@ std::vector<SettingDefinition> BuildSettingDefinitions() {
     SettingDefinition& definition = *matching;
     definition.owner = override.owner;
     definition.default_kind = override.default_kind;
-    if (override.default_kind != SettingDefault::kLiteral || !override.literal_default.empty()) {
+    if (override.default_kind != SettingDefault::Literal || !override.literal_default.empty()) {
       definition.literal_default = override.literal_default;
     }
-    if (override.validation != SettingValidation::kNone) {
+    if (override.validation != SettingValidation::None) {
       definition.validation = override.validation;
     }
     if (override.reported) {
@@ -525,21 +530,21 @@ const SettingDefinition* FindSetting(std::string_view name) {
 
 std::string EffectiveSettingDefault(const SettingDefinition& definition) {
   switch (definition.default_kind) {
-    case SettingDefault::kApplicationName:
+    case SettingDefault::ApplicationName:
       return {};
-    case SettingDefault::kTimeZone:
+    case SettingDefault::TimeZone:
       return "UTC";
-    case SettingDefault::kServerVersion:
+    case SettingDefault::ServerVersion:
       return "16.0";
-    case SettingDefault::kSessionUser:
+    case SettingDefault::SessionUser:
       return "hyleon";
-    case SettingDefault::kSuperuser:
+    case SettingDefault::Superuser:
       return "off";
-    case SettingDefault::kScramIterations:
+    case SettingDefault::ScramIterations:
       return "4096";
-    case SettingDefault::kServerVersionNum:
+    case SettingDefault::ServerVersionNum:
       return "160000";
-    case SettingDefault::kLiteral:
+    case SettingDefault::Literal:
       break;
   }
   return std::string(definition.literal_default);
@@ -548,34 +553,34 @@ std::string EffectiveSettingDefault(const SettingDefinition& definition) {
 bool ContextAllowsSetting(const SettingDefinition& definition, bool is_superuser,
                           std::string& sqlstate, std::string& message) {
   const std::string name(definition.name);
-  if (definition.owner == SettingOwner::kDeployment || definition.read_only) {
-    sqlstate = std::string(sqlstate::CANNOT_CHANGE_RUNTIME_PARAM);
+  if (definition.owner == SettingOwner::Deployment || definition.read_only) {
+    sqlstate = std::string(sqlstate::kCannotChangeRuntimeParam);
     message = "parameter \"" + name + "\" cannot be changed";
     return false;
   }
   switch (definition.context) {
-    case PgSettingContext::kInternal:
-      sqlstate = std::string(sqlstate::CANNOT_CHANGE_RUNTIME_PARAM);
+    case PgSettingContext::Internal:
+      sqlstate = std::string(sqlstate::kCannotChangeRuntimeParam);
       message = "parameter \"" + name + "\" cannot be changed";
       return false;
-    case PgSettingContext::kPostmaster:
-    case PgSettingContext::kBackend:
-    case PgSettingContext::kSuperuserBackend:
-      sqlstate = std::string(sqlstate::CANNOT_CHANGE_RUNTIME_PARAM);
+    case PgSettingContext::Postmaster:
+    case PgSettingContext::Backend:
+    case PgSettingContext::SuperuserBackend:
+      sqlstate = std::string(sqlstate::kCannotChangeRuntimeParam);
       message = "parameter \"" + name + "\" cannot be changed without restarting the server";
       return false;
-    case PgSettingContext::kSighup:
-      sqlstate = std::string(sqlstate::CANNOT_CHANGE_RUNTIME_PARAM);
+    case PgSettingContext::Sighup:
+      sqlstate = std::string(sqlstate::kCannotChangeRuntimeParam);
       message = "parameter \"" + name + "\" cannot be changed now";
       return false;
-    case PgSettingContext::kSuperuser:
+    case PgSettingContext::Superuser:
       if (!is_superuser) {
-        sqlstate = std::string(sqlstate::INSUFFICIENT_PRIVILEGE);
+        sqlstate = std::string(sqlstate::kInsufficientPrivilege);
         message = "permission denied to set parameter \"" + name + "\"";
         return false;
       }
       break;
-    case PgSettingContext::kUser:
+    case PgSettingContext::User:
       break;
   }
   return true;
@@ -584,7 +589,7 @@ bool ContextAllowsSetting(const SettingDefinition& definition, bool is_superuser
 bool ParseSettingValue(const SettingDefinition& definition, std::string_view raw,
                        std::string& base_value, std::string& display_value, std::string& error) {
   switch (definition.value_type) {
-    case PgSettingType::kBool: {
+    case PgSettingType::Bool: {
       const std::optional<bool> parsed = ParseBoolTextOption(raw);
       if (!parsed.has_value()) {
         error = "invalid value for parameter \"" + std::string(definition.name) + "\": \"" +
@@ -595,25 +600,25 @@ bool ParseSettingValue(const SettingDefinition& definition, std::string_view raw
       display_value = base_value;
       return true;
     }
-    case PgSettingType::kInteger:
+    case PgSettingType::Integer:
       if (!ParseIntegerSetting(definition, raw, base_value, error)) {
         return false;
       }
       display_value = FormatSettingDisplay(definition, base_value);
       return true;
-    case PgSettingType::kReal:
+    case PgSettingType::Real:
       if (!ParseRealSetting(definition, raw, base_value, error)) {
         return false;
       }
       display_value = FormatSettingDisplay(definition, base_value);
       return true;
-    case PgSettingType::kEnum:
+    case PgSettingType::Enum:
       if (!ParseEnumSetting(definition, raw, base_value, error)) {
         return false;
       }
       display_value = base_value;
       return true;
-    case PgSettingType::kString:
+    case PgSettingType::String:
       base_value = std::string(raw);
       display_value = base_value;
       return true;

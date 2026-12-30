@@ -1,8 +1,9 @@
-#include "command_tag.hpp"
-#include "pgwire/ascii_case.hpp"
-#include "pgwire/bool_text.hpp"
-#include "pgwire/buffer.hpp"
-#include "pgwire/session.hpp"
+#include "detail/command_tag.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/common/text/bool_text.hpp"
+#include "hyleon/pgwire/buffer.hpp"
+#include "hyleon/pgwire/pg_settings_catalog.hpp"
+#include "hyleon/pgwire/session.hpp"
 
 #include <cstddef>
 #include <duckdb/common/enums/set_scope.hpp>
@@ -15,35 +16,39 @@
 #include <duckdb/main/connection.hpp>
 #include <duckdb/parser/query_node.hpp>
 #include <duckdb/parser/sql_statement.hpp>
-#include <functional>
 #include <optional>
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
-#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "detail/session_helpers.hpp"
+#include "detail/session_scan.hpp"
+#include "detail/session_settings.hpp"
+#include "detail/session_settings_internal.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/set_statement.hpp"
 #include "duckdb/parser/tableref/showref.hpp"
-#include "pgwire/errors.hpp"
-#include "pgwire/numeric_text.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/server_diagnostics.hpp"
-#include "pgwire/types.hpp"
-#include "pgwire/values.hpp"
-#include "pgwire/whitespace.hpp"
-#include "session_internal.hpp"
-#include "sql_tokens.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/sql_tokens.hpp"
+#include "hyleon/pgwire/values.hpp"
+using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common::text;
 
 namespace hyleon::pgwire {
+
+using namespace detail;
+
+namespace {
 
 namespace {
 
@@ -215,145 +220,6 @@ RebuiltSetting RebuildPostgresSetting(std::string_view sql) {
   return result;
 }
 
-using SettingMap = std::map<std::string, std::string, std::less<>>;
-
-std::string DefaultValueFor(const SettingMap& defaults, std::string_view setting) {
-  const auto entry = defaults.find(setting);
-  return entry == defaults.end() ? std::string() : entry->second;
-}
-
-constexpr std::string_view kSearchPathSetting = "search_path";
-
-bool IsSearchPathSetting(std::string_view name) {
-  return EqualFold(name, kSearchPathSetting) || EqualFold(name, "schema");
-}
-
-bool IsSessionScopedEngineSetting(const duckdb::Connection& connection, std::string_view name) {
-  if (connection.context == nullptr) {
-    return false;
-  }
-  const auto option = duckdb::DBConfig::GetOptionByName(duckdb::Identifier(std::string(name)));
-  if (!option) {
-    return false;
-  }
-  if (option->set_local != nullptr) {
-    return option->set_global == nullptr;
-  }
-  return option->scope == duckdb::SettingScopeTarget::LOCAL_ONLY ||
-         option->scope == duckdb::SettingScopeTarget::LOCAL_DEFAULT;
-}
-
-bool IsGlobalScopedEngineSetting(const duckdb::Connection& connection, std::string_view name) {
-  if (connection.context == nullptr) {
-    return false;
-  }
-  const auto option = duckdb::DBConfig::GetOptionByName(duckdb::Identifier(std::string(name)));
-  if (!option) {
-    return false;
-  }
-  if (option->set_global != nullptr) {
-    return option->set_local == nullptr;
-  }
-  return option->scope == duckdb::SettingScopeTarget::GLOBAL_ONLY ||
-         option->scope == duckdb::SettingScopeTarget::GLOBAL_DEFAULT;
-}
-
-struct SessionLayerSnapshot {
-  bool available = false;
-  bool is_set = false;
-  std::string value;
-};
-
-SessionLayerSnapshot CurrentSessionLayerSetting(const duckdb::Connection& connection,
-                                                std::string_view name) {
-  if (connection.context == nullptr) {
-    return {};
-  }
-  const auto option = duckdb::DBConfig::GetOptionByName(duckdb::Identifier(std::string(name)));
-  if (!option || !option->setting_idx.IsValid()) {
-    return {};
-  }
-  const duckdb::idx_t index = option->setting_idx.GetIndex();
-  const auto& client = duckdb::ClientConfig::GetConfig(*connection.context);
-  SessionLayerSnapshot snapshot;
-  snapshot.available = true;
-  if (!client.user_settings.IsSet(index)) {
-    return snapshot;
-  }
-  duckdb::Value value;
-  if (!client.user_settings.TryGetSetting(
-          duckdb::DBConfig::GetConfig(*connection.context->db).user_settings, index, value)) {
-    return snapshot;
-  }
-  snapshot.is_set = true;
-  snapshot.value = value.IsNull() ? std::string() : value.ToString();
-  return snapshot;
-}
-
-void RestoreSessionLayerSetting(duckdb::Connection& connection, std::string_view name,
-                                const SessionLayerSnapshot& previous) {
-  std::string sql;
-  if (previous.available && previous.is_set) {
-    sql = "SET SESSION " + duckdb::SQLQuotedIdentifier::ToString(std::string(name)) + " = " +
-          duckdb::SQLString::ToString(previous.value);
-  } else {
-    sql = "RESET SESSION " + duckdb::SQLQuotedIdentifier::ToString(std::string(name));
-  }
-  auto result = connection.Query(sql);
-  if (Failed(result.get())) {
-    const FailureReport report = DescribeFailure(result.get(), "the setting could not be restored");
-    LogServerDiagnostic("could not restore the session setting ", name, ": ", report.message);
-  }
-}
-
-std::string CurrentSearchPath(duckdb::Connection& connection) {
-  auto result = connection.Query("SELECT current_setting('search_path')");
-  if (Failed(result.get()) || result->ColumnCount() == 0 || result->RowCount() == 0) {
-    return {};
-  }
-  return FirstValue(*result).ToString();
-}
-
-struct EngineSettingSnapshot {
-  bool available = false;
-  bool is_null = false;
-  std::string value;
-};
-
-EngineSettingSnapshot CurrentEngineSetting(duckdb::Connection& connection, std::string_view name) {
-  auto known =
-      connection.Query("SELECT count(*) FROM duckdb_settings() WHERE lower(name) = lower(" +
-                       duckdb::SQLString::ToString(std::string(name)) + ")");
-  if (Failed(known.get()) || known->ColumnCount() == 0 || known->RowCount() == 0 ||
-      FirstValue(*known).GetValue<int64_t>() == 0) {
-    return {};
-  }
-  auto result = connection.Query("SELECT current_setting(" +
-                                 duckdb::SQLString::ToString(std::string(name)) + ")");
-  if (Failed(result.get()) || result->ColumnCount() == 0 || result->RowCount() == 0) {
-    return {};
-  }
-  const duckdb::Value value = FirstValue(*result);
-  if (value.IsNull()) {
-    return {.available = true, .is_null = true, .value = {}};
-  }
-  return {.available = true, .is_null = false, .value = value.ToString()};
-}
-
-void RestoreEngineSetting(duckdb::Connection& connection, std::string_view name,
-                          const std::string& value, bool reset) {
-  const std::string sql = reset
-                              ? "RESET " + duckdb::SQLQuotedIdentifier::ToString(std::string(name))
-                              : "SET " + duckdb::SQLQuotedIdentifier::ToString(std::string(name)) +
-                                    " = " + duckdb::SQLString::ToString(value);
-  auto result = connection.Query(sql);
-  if (Failed(result.get())) {
-    const FailureReport report = DescribeFailure(result.get(), "the setting could not be restored");
-    LogServerDiagnostic("could not restore the session setting ", name, " to ", value, ": ",
-                        report.message);
-  }
-}
-
 std::string ShownSetting(duckdb::SQLStatement& statement) {
   auto& select = statement.Cast<duckdb::SelectStatement>();
   if (!select.node || select.node->type != duckdb::QueryNodeType::SELECT_NODE) {
@@ -364,15 +230,6 @@ std::string ShownSetting(duckdb::SQLStatement& statement) {
     return {};
   }
   return node.from_table->Cast<duckdb::ShowRef>().GetTableName().GetIdentifierName();
-}
-
-FieldDescription TextField(std::string name) {
-  FieldDescription field;
-  field.name = std::move(name);
-  field.type_oid = pg_oid::TEXT;
-  field.type_size = -1;
-  field.type_modifier = -1;
-  return field;
 }
 
 struct ShownSettingRow {
@@ -394,29 +251,31 @@ void AppendShownSettingRow(Buffer& out, const ShownSettingRow& row,
   AppendCommandComplete(out, "SHOW");
 }
 
-enum class SetValueStatus : std::uint8_t { kOk, kNotHandled, kFailed };
+enum class SetValueStatus : std::uint8_t { Ok, NotHandled, Failed };
 
 SetValueStatus EvaluateSetVariableValue(duckdb::Connection& connection,
                                         const duckdb::SetVariableStatement& variable,
                                         std::string& value, FailureReport& failure) {
   if (!variable.value) {
-    return SetValueStatus::kOk;
+    return SetValueStatus::Ok;
   }
   const auto* constant = dynamic_cast<const duckdb::ConstantExpression*>(variable.value.get());
   if (constant != nullptr) {
     value = constant->GetLiteral().text;
-    return SetValueStatus::kOk;
+    return SetValueStatus::Ok;
   }
   auto evaluated = connection.Query("SELECT " + variable.value->ToString());
   if (Failed(evaluated.get())) {
     failure = DescribeFailure(evaluated.get());
-    return SetValueStatus::kFailed;
+    return SetValueStatus::Failed;
   }
   if (evaluated->ColumnCount() == 0) {
-    return SetValueStatus::kNotHandled;
+    return SetValueStatus::NotHandled;
   }
   value = FirstValue(*evaluated).ToString();
-  return SetValueStatus::kOk;
+  return SetValueStatus::Ok;
+}
+
 }
 
 }
@@ -432,18 +291,18 @@ Session::SessionStatementAnalysis Session::AnalyzeSessionStatement(std::string_v
   const std::string_view target = NextWord(sql, after_keyword);
   if (EqualFold(target, "ALL") && IsBareAllStatement(sql)) {
     if (EqualFold(analysis.keyword, "SHOW")) {
-      analysis.kind = SessionStatementKind::kAllSettings;
+      analysis.kind = SessionStatementKind::AllSettings;
       analysis.fields = {TextField("name"), TextField("setting"), TextField("description")};
       return analysis;
     }
     if (EqualFold(analysis.keyword, "RESET") || EqualFold(analysis.keyword, "DISCARD")) {
-      analysis.kind = SessionStatementKind::kAllSettings;
+      analysis.kind = SessionStatementKind::AllSettings;
       return analysis;
     }
   }
   const RebuiltSetting rebuilt = RebuildPostgresSetting(sql);
   if (rebuilt.invalid_literal) {
-    analysis.kind = SessionStatementKind::kInvalidLiteral;
+    analysis.kind = SessionStatementKind::InvalidLiteral;
     return analysis;
   }
   duckdb::Parser parser(*connection_.context);
@@ -469,13 +328,13 @@ Session::SessionStatementAnalysis Session::AnalyzeSessionStatement(std::string_v
                                   EqualFold(name, "catalogs") || EqualFold(name, "schemas") ||
                                   EqualFold(name, "indexes") || EqualFold(name, "create");
       if (!known_metadata && !known_definition && !extension_show) {
-        analysis.kind = SessionStatementKind::kUnknownSetting;
+        analysis.kind = SessionStatementKind::UnknownSetting;
         analysis.setting_name = name;
         return analysis;
       }
       return analysis;
     }
-    analysis.kind = SessionStatementKind::kShowSetting;
+    analysis.kind = SessionStatementKind::ShowSetting;
     analysis.fields = {TextField(std::string(canonical))};
     analysis.setting_name = name;
     analysis.canonical = canonical;
@@ -492,7 +351,7 @@ Session::SessionStatementAnalysis Session::AnalyzeSessionStatement(std::string_v
     std::string sqlstate_text;
     std::string message;
     if (!ContextAllowsSetting(*definition, SessionIsSuperuser(), sqlstate_text, message)) {
-      analysis.kind = SessionStatementKind::kRefusedSetting;
+      analysis.kind = SessionStatementKind::RefusedSetting;
       analysis.setting_name = name;
       analysis.statement = std::move(parser.statements[0]);
       return analysis;
@@ -512,7 +371,7 @@ Session::SessionStatementAnalysis Session::AnalyzeSessionStatement(std::string_v
       !global_reset_setting) {
     return analysis;
   }
-  analysis.kind = SessionStatementKind::kSetSetting;
+  analysis.kind = SessionStatementKind::SetSetting;
   analysis.normalized = rebuilt.sql;
   analysis.rewritten = rebuilt.rewritten;
   analysis.local_scope = rebuilt.local_scope;
@@ -525,7 +384,7 @@ Session::SessionStatementAnalysis Session::AnalyzeSessionStatement(std::string_v
 Session::SessionOptionPlan Session::PlanSessionOption(std::string_view sql) const {
   SessionOptionPlan plan;
   const SessionStatementAnalysis analysis = AnalyzeSessionStatement(sql);
-  if (analysis.kind == SessionStatementKind::kNotHandled) {
+  if (analysis.kind == SessionStatementKind::NotHandled) {
     return plan;
   }
   plan.handled = true;
@@ -550,7 +409,7 @@ Session::SessionStatementOutcome Session::ApplyAllSessionSettings(
   };
   if (EqualFold(keyword, "SHOW")) {
     ShowAllSettings(rows);
-    return SessionStatementOutcome::kHandled;
+    return SessionStatementOutcome::Handled;
   }
   if (EqualFold(keyword, "RESET")) {
     if (state_ == TransactionState::InTransaction) {
@@ -558,40 +417,40 @@ Session::SessionStatementOutcome Session::ApplyAllSessionSettings(
     }
     RestoreDefaultSettings(sink);
     if (!restored_to_defaults()) {
-      return SessionStatementOutcome::kFailed;
+      return SessionStatementOutcome::Failed;
     }
     AppendCommandComplete(out_, SettingTag("RESET"));
-    return SessionStatementOutcome::kHandled;
+    return SessionStatementOutcome::Handled;
   }
   if (EqualFold(keyword, "DISCARD")) {
     if (state_ != TransactionState::Idle) {
-      ReportError(sqlstate::ACTIVE_SQL_TRANSACTION,
+      ReportError(sqlstate::kActiveSqlTransaction,
                   "DISCARD ALL cannot run inside a transaction block", sink);
-      return SessionStatementOutcome::kFailed;
+      return SessionStatementOutcome::Failed;
     }
     DiscardSessionState();
     transaction_settings_.clear();
     RestoreDefaultSettings(sink);
     if (!restored_to_defaults()) {
-      return SessionStatementOutcome::kFailed;
+      return SessionStatementOutcome::Failed;
     }
     AppendCommandComplete(out_, "DISCARD ALL");
-    return SessionStatementOutcome::kHandled;
+    return SessionStatementOutcome::Handled;
   }
-  return SessionStatementOutcome::kNotHandled;
+  return SessionStatementOutcome::NotHandled;
 }
 
 Session::SessionStatementOutcome Session::TrySessionOption(
     std::string_view sql, MessageSink& sink, std::vector<std::vector<std::string>>* rows) {
   const SessionStatementAnalysis analysis = AnalyzeSessionStatement(sql);
   switch (analysis.kind) {
-    case SessionStatementKind::kNotHandled:
-      return SessionStatementOutcome::kNotHandled;
-    case SessionStatementKind::kInvalidLiteral:
-      ReportError(sqlstate::INVALID_PARAMETER_VALUE, "invalid escape sequence in a setting value",
+    case SessionStatementKind::NotHandled:
+      return SessionStatementOutcome::NotHandled;
+    case SessionStatementKind::InvalidLiteral:
+      ReportError(sqlstate::kInvalidParameterValue, "invalid escape sequence in a setting value",
                   sink);
-      return SessionStatementOutcome::kFailed;
-    case SessionStatementKind::kAllSettings:
+      return SessionStatementOutcome::Failed;
+    case SessionStatementKind::AllSettings:
       return ApplyAllSessionSettings(analysis.keyword, sink, rows);
     default:
       break;
@@ -602,39 +461,39 @@ Session::SessionStatementOutcome Session::TrySessionOption(
 Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
     const SessionStatementAnalysis& analysis, MessageSink& sink,
     std::vector<std::vector<std::string>>* rows) {
-  if (analysis.kind == SessionStatementKind::kShowSetting) {
+  if (analysis.kind == SessionStatementKind::ShowSetting) {
     const SettingDefinition* const definition = FindSetting(analysis.canonical);
     const std::string header =
         definition == nullptr ? analysis.setting_name : std::string(definition->name);
     AppendShownSettingRow(out_, {header, DisplayedSessionSetting(analysis.canonical)}, rows);
-    return SessionStatementOutcome::kHandled;
+    return SessionStatementOutcome::Handled;
   }
-  if (analysis.kind == SessionStatementKind::kRefusedSetting) {
+  if (analysis.kind == SessionStatementKind::RefusedSetting) {
     const SettingDefinition* const definition = FindSetting(analysis.setting_name);
     if (definition != nullptr) {
       std::string sqlstate_text;
       std::string message;
       if (!ContextAllowsSetting(*definition, SessionIsSuperuser(), sqlstate_text, message)) {
         ReportError(sqlstate_text, message, sink);
-        return SessionStatementOutcome::kFailed;
+        return SessionStatementOutcome::Failed;
       }
     }
-    ReportError(sqlstate::CANNOT_CHANGE_RUNTIME_PARAM,
+    ReportError(sqlstate::kCannotChangeRuntimeParam,
                 "parameter \"" + analysis.setting_name + "\" cannot be changed", sink);
-    return SessionStatementOutcome::kFailed;
+    return SessionStatementOutcome::Failed;
   }
-  if (analysis.kind == SessionStatementKind::kUnknownSetting) {
-    ReportError(sqlstate::UNDEFINED_OBJECT,
+  if (analysis.kind == SessionStatementKind::UnknownSetting) {
+    ReportError(sqlstate::kUndefinedObject,
                 "unrecognized configuration parameter \"" + analysis.setting_name + "\"", sink);
-    return SessionStatementOutcome::kFailed;
+    return SessionStatementOutcome::Failed;
   }
   auto& setting = analysis.statement->Cast<duckdb::SetStatement>();
   const std::string_view canonical = analysis.canonical;
   if (analysis.local_scope && state_ != TransactionState::InTransaction) {
     AppendNoticeResponse(
-        out_, {"WARNING", sqlstate::WARNING, "SET LOCAL can only be used in transaction blocks"});
+        out_, {"WARNING", sqlstate::kWarning, "SET LOCAL can only be used in transaction blocks"});
     AppendCommandComplete(out_, SettingTag("SET"));
-    return SessionStatementOutcome::kHandled;
+    return SessionStatementOutcome::Handled;
   }
   if (canonical.empty()) {
     const std::string name(setting.name.GetIdentifierName());
@@ -658,7 +517,7 @@ Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
     auto result = connection_.Query(analysis.normalized);
     if (Failed(result.get())) {
       ReportError(DescribeFailure(result.get()), sink);
-      return SessionStatementOutcome::kFailed;
+      return SessionStatementOutcome::Failed;
     }
     if (global_reset && session_layer_before.is_set) {
       RestoreSessionLayerSetting(connection_, name, SessionLayerSnapshot{});
@@ -681,13 +540,13 @@ Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
                                        engine_after.available);
     }
     AppendCommandComplete(out_, SettingTag(EqualFold(analysis.keyword, "SET") ? "SET" : "RESET"));
-    return SessionStatementOutcome::kHandled;
+    return SessionStatementOutcome::Handled;
   }
   if (setting.set_type == duckdb::SetType::RESET) {
     const std::string previous = SessionSetting(canonical);
     RestoreDefaultSetting(canonical, sink);
     if (SessionSetting(canonical) != DefaultValueFor(defaults_, canonical)) {
-      return SessionStatementOutcome::kFailed;
+      return SessionStatementOutcome::Failed;
     }
     if (analysis.local_scope) {
       RememberTransactionSetting(canonical, previous, std::nullopt);
@@ -695,23 +554,23 @@ Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
       RememberTransactionSetting(canonical, previous, SessionSetting(canonical));
     }
     AppendCommandComplete(out_, SettingTag(EqualFold(analysis.keyword, "SET") ? "SET" : "RESET"));
-    return SessionStatementOutcome::kHandled;
+    return SessionStatementOutcome::Handled;
   }
   std::string value;
   const auto& variable = setting.Cast<duckdb::SetVariableStatement>();
   FailureReport value_failure;
   const SetValueStatus value_status =
       EvaluateSetVariableValue(connection_, variable, value, value_failure);
-  if (value_status == SetValueStatus::kFailed) {
+  if (value_status == SetValueStatus::Failed) {
     ReportError(value_failure, sink);
-    return SessionStatementOutcome::kFailed;
+    return SessionStatementOutcome::Failed;
   }
-  if (value_status == SetValueStatus::kNotHandled) {
-    return SessionStatementOutcome::kNotHandled;
+  if (value_status == SetValueStatus::NotHandled) {
+    return SessionStatementOutcome::NotHandled;
   }
   const std::string previous = SessionSetting(canonical);
   if (!ApplySessionSetting(canonical, value, sink)) {
-    return SessionStatementOutcome::kFailed;
+    return SessionStatementOutcome::Failed;
   }
   if (analysis.local_scope) {
     RememberTransactionSetting(canonical, previous, std::nullopt);
@@ -723,7 +582,7 @@ Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
     const std::string stored = SessionSetting(canonical);
     AppendParameterStatus(out_, {canonical, stored});
   }
-  return SessionStatementOutcome::kHandled;
+  return SessionStatementOutcome::Handled;
 }
 bool Session::ApplySessionSetting(std::string_view setting, const std::string& value,
                                   MessageSink& sink) {
@@ -741,14 +600,14 @@ bool Session::TrySetConfig(std::string_view name, std::string_view value, bool i
                            std::string& failure_message) {
   const SettingDefinition* const definition = FindSetting(name);
   if (definition == nullptr) {
-    failure_sqlstate = std::string(sqlstate::UNDEFINED_OBJECT);
+    failure_sqlstate = std::string(sqlstate::kUndefinedObject);
     failure_message = R"(unrecognized configuration parameter ")" + std::string(name) + "\"";
     return false;
   }
   if (!ContextAllowsSetting(*definition, SessionIsSuperuser(), failure_sqlstate, failure_message)) {
     return false;
   }
-  if (definition->owner == SettingOwner::kSession) {
+  if (definition->owner == SettingOwner::Session) {
     const std::string key(definition->name);
     const std::string previous = SessionSetting(key);
     if (!ValidateAndStoreSessionSetting(key, std::string(value), failure_sqlstate,
@@ -774,7 +633,7 @@ bool Session::TrySetConfig(std::string_view name, std::string_view value, bool i
                           " = " + duckdb::SQLString::ToString(std::string(value));
   auto query = connection_.Query(sql);
   if (Failed(query.get())) {
-    failure_sqlstate = std::string(sqlstate::INVALID_PARAMETER_VALUE);
+    failure_sqlstate = std::string(sqlstate::kInvalidParameterValue);
     failure_message = DescribeFailure(query.get(), "the setting could not be changed").message;
     return false;
   }
@@ -785,203 +644,6 @@ bool Session::TrySetConfig(std::string_view name, std::string_view value, bool i
   }
   result = std::string(value);
   return true;
-}
-
-void Session::RememberTransactionSetting(std::string_view setting, std::string previous,
-                                         std::optional<std::string> session_value) {
-  if (state_ != TransactionState::InTransaction) {
-    return;
-  }
-  const auto inserted = transaction_settings_.try_emplace(std::string(setting));
-  TransactionSettingUndo& undo = inserted.first->second;
-  if (inserted.second) {
-    undo.previous = std::move(previous);
-  }
-  if (!session_value.has_value()) {
-    undo.local = true;
-    return;
-  }
-  undo.session_value = std::move(*session_value);
-  undo.has_session_value = true;
-}
-
-void Session::RememberEngineTransactionSetting(std::string_view setting, std::string previous,
-                                               bool previous_is_null, bool local,
-                                               const std::string& session_value,
-                                               bool has_session_value) {
-  if (state_ != TransactionState::InTransaction) {
-    return;
-  }
-  const auto inserted = transaction_settings_.try_emplace(std::string(setting));
-  TransactionSettingUndo& undo = inserted.first->second;
-  if (inserted.second) {
-    undo.previous = std::move(previous);
-    undo.previous_is_null = previous_is_null;
-    undo.engine_owned = true;
-  }
-  if (has_session_value) {
-    undo.session_value = session_value;
-    undo.has_session_value = true;
-  }
-  if (local) {
-    undo.local = true;
-  }
-}
-
-void Session::RememberSessionLayerTransactionSetting(std::string_view setting,
-                                                     bool had_session_value,
-                                                     std::string session_value, bool local) {
-  if (state_ != TransactionState::InTransaction) {
-    return;
-  }
-  const auto inserted = transaction_settings_.try_emplace(std::string(setting));
-  TransactionSettingUndo& undo = inserted.first->second;
-  if (inserted.second) {
-    undo.engine_owned = true;
-    undo.session_layer = true;
-    undo.had_session_layer_value = had_session_value;
-    undo.session_layer_value = std::move(session_value);
-  }
-  if (local) {
-    undo.local = true;
-  }
-}
-
-void Session::RestoreTransactionSettings(bool rollback) {
-  TransactionSettingUndoMap saved;
-  saved.swap(transaction_settings_);
-  for (const auto& entry : saved) {
-    const TransactionSettingUndo& undo = entry.second;
-    if (undo.session_layer) {
-      if (rollback || undo.local) {
-        SessionLayerSnapshot previous;
-        previous.available = true;
-        previous.is_set = undo.had_session_layer_value;
-        previous.value = undo.session_layer_value;
-        RestoreSessionLayerSetting(connection_, entry.first, previous);
-      }
-      continue;
-    }
-    if (rollback) {
-      ApplyRestoredTransactionSetting(entry.first, undo.previous, undo.previous_is_null,
-                                      undo.engine_owned);
-      continue;
-    }
-    if (undo.local) {
-      ApplyRestoredTransactionSetting(
-          entry.first, undo.has_session_value ? undo.session_value : undo.previous,
-          undo.has_session_value ? false : undo.previous_is_null, undo.engine_owned);
-    }
-  }
-}
-
-void Session::ApplyRestoredTransactionSetting(std::string_view setting, const std::string& value,
-                                              bool previous_is_null, bool engine_owned) {
-  const std::string key(setting);
-  if (IsSearchPathSetting(setting)) {
-    auto result = connection_.Query("SET " + std::string(kSearchPathSetting) + " = " +
-                                    duckdb::SQLString::ToString(value));
-    if (Failed(result.get())) {
-      const FailureReport report =
-          DescribeFailure(result.get(), "the setting could not be restored");
-      LogServerDiagnostic("could not restore the session setting ", key, " to ", value, ": ",
-                          report.message);
-    }
-    return;
-  }
-  if (engine_owned) {
-    RestoreEngineSetting(connection_, setting, value, previous_is_null);
-    return;
-  }
-  const auto entry = settings_.find(key);
-  if (entry != settings_.end() && entry->second == value) {
-    return;
-  }
-  if (EqualFold(setting, "TimeZone")) {
-    auto result = connection_.Query(SetTimeZoneSql(value));
-    if (Failed(result.get())) {
-      const FailureReport report =
-          DescribeFailure(result.get(), "the setting could not be restored");
-      LogServerDiagnostic("could not restore the session setting ", key, " to ", value, ": ",
-                          report.message);
-      return;
-    }
-  }
-  settings_[key] = value;
-  SyncEngineSessionSetting(key, value);
-  if (IsReportedSetting(setting)) {
-    AppendParameterStatus(out_, {setting, value});
-  }
-}
-
-void Session::RestoreDefaultSetting(std::string_view setting, MessageSink& sink) {
-  const std::string key(setting);
-  const std::string value = DefaultValueFor(defaults_, setting);
-  if (settings_[key] == value) {
-    return;
-  }
-  if (EqualFold(setting, "TimeZone")) {
-    auto result = connection_.Query(SetTimeZoneSql(value));
-    if (Failed(result.get())) {
-      ReportError(DescribeFailure(result.get(), "the setting could not be restored"), sink);
-      return;
-    }
-  }
-  settings_[key] = value;
-  SyncEngineSessionSetting(key, value);
-  if (IsReportedSetting(setting)) {
-    AppendParameterStatus(out_, {CanonicalSetting(setting), value});
-  }
-}
-
-void Session::RestoreDefaultSettings(MessageSink& sink) {
-  for (const auto& definition : MutableSessionSettings()) {
-    RestoreDefaultSetting(definition.name, sink);
-  }
-}
-
-void Session::ShowAllSettings(std::vector<std::vector<std::string>>* rows) {
-  std::map<std::string, std::pair<std::string, std::string>, std::less<>> shown;
-  for (const auto& metadata : PgSettingMetadataEntries()) {
-    if (!metadata.show_all) {
-      continue;
-    }
-    const SettingDefinition* const definition = FindSetting(metadata.name);
-    if (definition == nullptr || definition->owner == SettingOwner::kDeployment) {
-      continue;
-    }
-    std::string display;
-    if (definition->owner == SettingOwner::kSession) {
-      display = FormatSettingDisplay(*definition, SessionSetting(definition->name));
-    } else {
-      display = FormatSettingDisplay(*definition, CurrentSearchPath(connection_));
-    }
-    shown[std::string(definition->name)] = {std::move(display),
-                                            std::string(definition->description)};
-  }
-  if (rows != nullptr) {
-    for (const auto& entry : shown) {
-      rows->push_back({entry.first, entry.second.first, entry.second.second});
-    }
-    return;
-  }
-  AppendRowDescription(out_, {TextField("name"), TextField("setting"), TextField("description")});
-  for (const auto& entry : shown) {
-    std::string error;
-    if (!AppendRowTextFields(out_, {entry.first, entry.second.first, entry.second.second}, error)) {
-      throw ProtocolError("SHOW " + entry.first + ": " + error);
-    }
-  }
-  AppendCommandComplete(out_, "SHOW");
-}
-
-uint32_t Session::ServerVersionNum() const {
-  const auto entry = settings_.find("server_version");
-  if (entry == settings_.end()) {
-    return 0;
-  }
-  const uint32_t version_num = ParseServerVersionNum(entry->second);
-  return ServerVersionNumOf(version_num / 10000, version_num % 10000);
 }
 
 }

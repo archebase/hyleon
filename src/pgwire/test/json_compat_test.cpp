@@ -6,13 +6,14 @@
 #include <vector>
 
 #include "catch.hpp"
-#include "pgwire/pg_compat.hpp"
-#include "sql_tokens.hpp"
+#include "hyleon/pgwire/pg_compat.hpp"
+#include "hyleon/pgwire/sql_tokens.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::CatalogCompatFixture;
-using hyleon::pgwire::testing::Rewrite;
+using ::hyleon::testing::CatalogCompatFixture;
+using ::hyleon::testing::Rewrite;
 
 struct JsonFixture : CatalogCompatFixture {
   std::vector<std::string> Values(const std::string& sql) {
@@ -232,12 +233,12 @@ TEST_CASE("unsupported JSON expressions fail instead of changing operator preced
        {"SELECT a || b ? 'x'", "SELECT a + b #> '{x}'", "SELECT j #> paths",
         "SELECT j #> '{a,{b}}'", "SELECT j #>> '{a}'", "SELECT j ?| ARRAY['a']"}) {
     INFO(query);
-    const hyleon::pgwire::RewriteScope scope{"hyleon"};
-    hyleon::pgwire::SqlRewriteError failure;
+    const ::hyleon::pgwire::RewriteScope scope{"hyleon"};
+    ::hyleon::pgwire::SqlRewriteError failure;
     REQUIRE(Rewrite(query, scope, &failure).empty());
     REQUIRE(failure.has_value());
     if (failure.has_value()) {
-      const hyleon::pgwire::SqlRewriteFailure& reported = *failure;
+      const ::hyleon::pgwire::SqlRewriteFailure& reported = *failure;
       REQUIRE((reported.message ==
                "PostgreSQL JSON operators require atomic or parenthesized operands; "
                "#> currently requires a constant one-dimensional text[] path"));

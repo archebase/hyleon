@@ -1,13 +1,11 @@
-#include "pgwire/copy.hpp"
+#include "hyleon/pgwire/copy.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <duckdb/common/types/value.hpp>
 #include <duckdb/main/connection.hpp>
-#include <exception>
 #include <fstream>
-#include <functional>
 #include <ios>
 #include <istream>
 #include <optional>
@@ -19,20 +17,21 @@
 
 #include <unistd.h>
 
+#include "detail/sql_escapes.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
-#include "pgwire/binary.hpp"
-#include "pgwire/errors.hpp"
-#include "pgwire/hex.hpp"
-#include "pgwire/temp_file.hpp"
-#include "pgwire/transaction_failure.hpp"
-#include "pgwire/types.hpp"
-#include "sql_escapes.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/text/hex.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "hyleon/pgwire/temp_file.hpp"
+#include "hyleon/pgwire/types.hpp"
+using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common::text;
 
 namespace hyleon::pgwire {
 
-namespace internal {
+namespace detail {
 
 bool CurrentTempDirectory(duckdb::Connection& connection, std::string& directory,
                           CopyError& error) {
@@ -44,7 +43,7 @@ bool CurrentTempDirectory(duckdb::Connection& connection, std::string& directory
       duckdb::BufferManager::GetBufferManager(*connection.context).GetTemporaryDirectory();
   ConfiguredTempDirectory(connection, directory);
   if (directory.empty() && !configured.empty()) {
-    return RejectCopy(error, sqlstate::IO_ERROR,
+    return RejectCopy(error, sqlstate::kIoError,
                       "the COPY temporary directory \"" + configured +
                           "\" is not an absolute path to a directory this server can write to");
   }
@@ -160,16 +159,16 @@ public:
       }
     }
     if (message.empty()) {
-      internal::FailRead(message);
+      detail::FailRead(message);
     }
-    RejectCopy(error, sqlstate::BAD_COPY_FILE_FORMAT, std::move(message));
+    RejectCopy(error, sqlstate::kBadCopyFileFormat, std::move(message));
     return Status::Error;
   }
 
 private:
   bool ReadRecord(std::string& record, bool& complete, std::string& message) {
     if (!csv_) {
-      return internal::ReadTextRecord(*in_, done_, record, complete, message);
+      return detail::ReadTextRecord(*in_, done_, record, complete, message);
     }
     record.clear();
     complete = false;
@@ -181,13 +180,13 @@ private:
     bool saw_anything = false;
     for (;;) {
       if (record.size() > kCopyMaxDataSize) {
-        return internal::CopyDataTooLarge(message, "record");
+        return detail::CopyDataTooLarge(message, "record");
       }
       const int next = in_->get();
       if (next == EOF) {
         done_ = true;
         if (in_->bad()) {
-          return internal::FailRead(message);
+          return detail::FailRead(message);
         }
         if (!saw_anything) {
           return true;
@@ -231,7 +230,7 @@ private:
       record.pop_back();
     }
     if (record.size() > kCopyMaxDataSize) {
-      return internal::CopyDataTooLarge(message, "record");
+      return detail::CopyDataTooLarge(message, "record");
     }
     if (record == "\\.") {
       done_ = true;
@@ -269,7 +268,7 @@ private:
         const char escaped = record[pos];
         raw.push_back(escaped);
         pos++;
-        if (!DecodeBackslashEscape(record, pos, escaped, BackslashEscapeSyntax::kCopyData, value)) {
+        if (!DecodeBackslashEscape(record, pos, escaped, BackslashEscapeSyntax::CopyData, value)) {
           message = "invalid hexadecimal escape in the COPY data";
           return false;
         }
@@ -371,34 +370,34 @@ private:
 };
 
 bool RejectNoCopyDataFile(CopyError& error) {
-  return RejectCopy(error, sqlstate::IO_ERROR, "there is no file for the COPY data");
+  return RejectCopy(error, sqlstate::kIoError, "there is no file for the COPY data");
 }
 
 bool RejectWriteFailure(CopyError& error) {
-  return RejectCopy(error, sqlstate::IO_ERROR, "could not write the COPY data");
+  return RejectCopy(error, sqlstate::kIoError, "could not write the COPY data");
 }
 
 bool RejectRewriteFailure(CopyError& error) {
-  return RejectCopy(error, sqlstate::IO_ERROR, "could not rewrite the COPY data");
+  return RejectCopy(error, sqlstate::kIoError, "could not rewrite the COPY data");
 }
 
 bool RejectMissingColumn(const std::vector<CopyTargetColumn>& columns, CopyError& error) {
-  return RejectCopy(error, sqlstate::BAD_COPY_FILE_FORMAT,
+  return RejectCopy(error, sqlstate::kBadCopyFileFormat,
                     "missing data for column \"" +
                         (columns.empty() ? std::string() : columns.back().name) + "\"");
 }
 
 bool RejectExtraColumn(CopyError& error) {
-  return RejectCopy(error, sqlstate::BAD_COPY_FILE_FORMAT, "extra data after last expected column");
+  return RejectCopy(error, sqlstate::kBadCopyFileFormat, "extra data after last expected column");
 }
 
 bool RejectCopyNullMarker(CopyError& error) {
-  return RejectCopy(error, sqlstate::BAD_COPY_FILE_FORMAT,
+  return RejectCopy(error, sqlstate::kBadCopyFileFormat,
                     "the COPY data contains the marker this server uses for NULL");
 }
 
 bool RejectByteaText(CopyError& error, std::string message) {
-  return RejectCopy(error, sqlstate::INVALID_TEXT_REPRESENTATION, std::move(message));
+  return RejectCopy(error, sqlstate::kInvalidTextRepresentation, std::move(message));
 }
 
 bool InvalidByteaSyntax(CopyError& error) {
@@ -462,85 +461,6 @@ bool RenderBytea(std::string_view text, std::string& rendered, CopyError& error)
   return true;
 }
 
-}
-
-namespace {
-
-constexpr std::string_view kBeginLoadStatement = "BEGIN TRANSACTION";
-
-constexpr std::string_view kCommitLoadStatement = "COMMIT";
-
-constexpr std::string_view kRollbackLoadStatement = "ROLLBACK";
-
-constexpr std::string_view kCopyTransactionName = "COPY";
-
-std::string_view LoadTransactionStatementText(LoadTransactionStatement statement) {
-  switch (statement) {
-    case LoadTransactionStatement::Begin:
-      return kBeginLoadStatement;
-    case LoadTransactionStatement::Commit:
-      return kCommitLoadStatement;
-    case LoadTransactionStatement::Rollback:
-      return kRollbackLoadStatement;
-  }
-  return {};
-}
-
-}
-
-bool HasActiveLoadTransaction(duckdb::Connection& connection) {
-  return connection.context != nullptr && connection.context->HasActiveTransaction();
-}
-
-bool RunLoadTransactionStatement(duckdb::Connection& connection, LoadTransactionStatement statement,
-                                 CopyError& error) {
-  const std::string_view text = LoadTransactionStatementText(statement);
-  auto result = connection.Query(std::string(text));
-  if (Failed(result.get())) {
-    ReportFailure(DescribeFailure(result.get()), error);
-    error.message = TransactionStatementFailure(text, error.message);
-    return false;
-  }
-  return true;
-}
-
-bool BeginLoadTransaction(duckdb::Connection& connection, CopyError& error) {
-  return RunLoadTransactionStatement(connection, LoadTransactionStatement::Begin, error);
-}
-
-bool CommitLoadTransaction(duckdb::Connection& connection, CopyError& error) {
-  return RunLoadTransactionStatement(connection, LoadTransactionStatement::Commit, error);
-}
-
-void RollbackLoadTransaction(duckdb::Connection& connection, CopyError& error) {
-  CopyError failure;
-  bool rolled_back = false;
-  try {
-    rolled_back =
-        RunLoadTransactionStatement(connection, LoadTransactionStatement::Rollback, failure);
-  } catch (const std::exception& thrown) {
-    RethrowIfFatal(thrown, FailureGranularity::Row);
-    ReportFailure(DescribeCaughtException("ROLLBACK failed"), failure);
-  } catch (...) {
-    ReportFailure(DescribeCaughtException("ROLLBACK failed"), failure);
-  }
-  if (rolled_back && HasActiveLoadTransaction(connection)) {
-    RejectCopy(failure, sqlstate::INTERNAL_ERROR,
-               "the COPY transaction stayed open after ROLLBACK");
-    rolled_back = false;
-  }
-  if (!rolled_back) {
-    const FailureReport reported =
-        TransactionFailure(kRollbackLoadStatement, failure.sqlstate, failure.message);
-    failure.message = reported.message;
-    failure.sqlstate = reported.sqlstate;
-    if (!failure.message.empty()) {
-      error.message =
-          MergeTransactionFailure(error.message, kCopyTransactionName, failure.message,
-                                  failure.sqlstate.empty() ? error.sqlstate : failure.sqlstate);
-      error.sqlstate = failure.sqlstate;
-    }
-  }
 }
 
 CopyInWriter::CopyInWriter(CopyRequest statement, std::vector<CopyTargetColumn> columns,
@@ -631,7 +551,7 @@ bool BuildRewrittenFields(const Record& record, const std::vector<CopyTargetColu
       continue;
     }
     std::string_view value = *field;
-    if (columns[i].type_oid == pg_oid::BYTEA) {
+    if (columns[i].type_oid == pg_oid::kBytea) {
       if (!RenderBytea(*field, rendered, error)) {
         return false;
       }
@@ -723,83 +643,6 @@ bool CopyInWriter::SupportsFormat(CopyError& error) const {
     }
   }
   return true;
-}
-
-bool CopyInWriter::Load(duckdb::Connection& connection, CopyError& error) {
-  raw_.Close();
-  if (statement_.options.format == CopyOptions::Format::Binary) {
-    return LoadBinary(connection, error);
-  }
-  return LoadText(connection, error);
-}
-
-bool CopyInWriter::LoadText(duckdb::Connection& connection, CopyError& error) {
-  if (!Rewrite(error)) {
-    return false;
-  }
-  if (rows_ == 0) {
-    return true;
-  }
-  return LoadRowsInTransaction(
-      connection,
-      [&]() -> bool {
-        auto result = connection.Query(LoadStatement());
-        if (Failed(result.get())) {
-          ReportFailure(DescribeFailure(result.get()), error);
-          return false;
-        }
-        return true;
-      },
-      error);
-}
-
-bool CopyInWriter::LoadRowsInTransaction(duckdb::Connection& connection,
-                                         const std::function<bool()>& load_rows, CopyError& error) {
-  const bool owns_transaction = !HasActiveLoadTransaction(connection);
-  if (owns_transaction && !BeginLoadTransaction(connection, error)) {
-    return false;
-  }
-  try {
-    if (!load_rows()) {
-      if (owns_transaction) {
-        RollbackLoadTransaction(connection, error);
-      }
-      return false;
-    }
-    if (owns_transaction && !CommitLoadTransaction(connection, error)) {
-      RollbackLoadTransaction(connection, error);
-      return false;
-    }
-  } catch (const std::exception& thrown) {
-    RethrowIfFatal(thrown, FailureGranularity::Row);
-    ReportFailure(DescribeCaughtException("an error stopped the COPY"), error);
-    if (owns_transaction) {
-      RollbackLoadTransaction(connection, error);
-    }
-    return false;
-  } catch (...) {
-    ReportFailure(DescribeCaughtException("an error stopped the COPY"), error);
-    if (owns_transaction) {
-      RollbackLoadTransaction(connection, error);
-    }
-    return false;
-  }
-  return true;
-}
-
-std::string CopyInWriter::LoadStatement() const {
-  std::string sql = "COPY " + statement_.source;
-  if (!statement_.columns.empty()) {
-    sql += " (" +
-           duckdb::StringUtil::Join(statement_.columns, ", ",
-                                    [](const std::string& column) { return column; }) +
-           ")";
-  }
-  sql += " FROM " + duckdb::SQLString(rewritten_.Path()) +
-         " (FORMAT CSV, HEADER false, DELIMITER ',',";
-  sql += " QUOTE '\"', ESCAPE '\"', MAX_LINE_SIZE 1073741824, NULLSTR " +
-         duckdb::SQLString(marker_) + ")";
-  return sql;
 }
 
 }

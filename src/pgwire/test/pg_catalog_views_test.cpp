@@ -1,29 +1,29 @@
+#include "hyleon/pgwire/catalog_display.hpp"
 #include "pg_compat_fixture.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include "catch.hpp"
 
 #include "duckdb.hpp"
-#include "pgwire/catalog_compat.hpp"
-#include "pgwire/session.hpp"
+#include "duckdb/hyleon_extension.hpp"
+#include "hyleon/pgwire/catalog_compat.hpp"
+#include "hyleon/pgwire/session.hpp"
 #include "pgwire_test_support.hpp"
-#include "physical_ai_extension.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::Query;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::SessionOptionsFor;
-using hyleon::pgwire::testing::StartSession;
+using ::hyleon::testing::Query;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::SessionOptionsFor;
+using ::hyleon::testing::StartSession;
 
 constexpr std::string_view kRetainedRelations =
     "information_schema.columns\n"
@@ -256,15 +256,17 @@ struct CatalogViewsFixture {
   duckdb::Connection connection;
 
   CatalogViewsFixture() : database(MakeDatabase(config)), connection(*database) {
-    database->LoadStaticExtension<duckdb::PhysicalAiExtension>();
-    auto grammar = connection.Query("SET active_grammar_extensions = ['physical_ai']");
+    database->LoadStaticExtension<duckdb::HyleonExtension>();
+    ::hyleon::pgwire::SetCatalogDisplaySource(nullptr);
+    auto grammar = connection.Query("SET active_grammar_extensions = ['hyleon']");
     REQUIRE((grammar != nullptr && !grammar->HasError()));
     auto attached = connection.Query("ATTACH ':memory:' AS hyleon");
     REQUIRE((attached != nullptr && !attached->HasError()));
     auto selected = connection.Query("USE hyleon");
     REQUIRE((selected != nullptr && !selected->HasError()));
     std::string error;
-    const bool installed = hyleon::pgwire::InstallCatalogCompatibility(connection, "hyleon", error);
+    const bool installed =
+        ::hyleon::pgwire::InstallCatalogCompatibility(connection, "hyleon", error);
     INFO(error);
     REQUIRE(installed);
   }
@@ -320,16 +322,16 @@ void RequireColumns(duckdb::Connection& connection, const std::string& schema,
 }
 
 void RequireRemovedViewAbsent(const std::string& name, RecordingSink& sink,
-                              hyleon::pgwire::Session& session) {
+                              ::hyleon::pgwire::Session& session) {
   INFO(name);
   sink.Reset();
   session.SimpleQuery("SELECT count(*) FROM " + name, sink);
   REQUIRE((sink.ErrorSqlState() == "42P01"));
 }
 
-std::unique_ptr<hyleon::pgwire::Session> OpenSession(const CatalogViewsFixture& fixture,
-                                                     RecordingSink& sink,
-                                                     const std::string& application_name) {
+std::unique_ptr<::hyleon::pgwire::Session> OpenSession(const CatalogViewsFixture& fixture,
+                                                       RecordingSink& sink,
+                                                       const std::string& application_name) {
   auto session =
       StartSession(fixture.database, SessionOptionsFor("hyleon", "hyleon"), application_name, sink);
   REQUIRE((session != nullptr));

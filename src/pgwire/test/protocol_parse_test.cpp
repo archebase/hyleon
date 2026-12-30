@@ -1,4 +1,4 @@
-#include "pgwire/protocol.hpp"
+#include "hyleon/pgwire/protocol.hpp"
 
 #include <array>
 #include <cstdint>
@@ -9,32 +9,33 @@
 #include <vector>
 
 #include "catch.hpp"
-#include "pgwire/buffer.hpp"
+#include "hyleon/pgwire/buffer.hpp"
+using namespace ::hyleon::pgwire;
 
-using hyleon::pgwire::BindMessage;
-using hyleon::pgwire::Buffer;
-using hyleon::pgwire::CloseMessage;
-using hyleon::pgwire::DescribeMessage;
-using hyleon::pgwire::ExecuteMessage;
-using hyleon::pgwire::FORMAT_BINARY;
-using hyleon::pgwire::FORMAT_TEXT;
-using hyleon::pgwire::IsFormatCode;
-using hyleon::pgwire::ParseBind;
-using hyleon::pgwire::ParseClose;
-using hyleon::pgwire::ParseDescribe;
-using hyleon::pgwire::ParseExecute;
-using hyleon::pgwire::ParseMessage;
-using hyleon::pgwire::ParseParse;
-using hyleon::pgwire::ParseQuery;
-using hyleon::pgwire::ParseStartup;
-using hyleon::pgwire::ProtocolError;
-using hyleon::pgwire::QueryMessage;
-using hyleon::pgwire::StartupMessage;
-using hyleon::pgwire::UnsupportedFormatCode;
+using ::hyleon::pgwire::BindMessage;
+using ::hyleon::pgwire::Buffer;
+using ::hyleon::pgwire::CloseMessage;
+using ::hyleon::pgwire::DescribeMessage;
+using ::hyleon::pgwire::ExecuteMessage;
+using ::hyleon::pgwire::IsFormatCode;
+using ::hyleon::pgwire::kFormatBinary;
+using ::hyleon::pgwire::kFormatText;
+using ::hyleon::pgwire::ParseBind;
+using ::hyleon::pgwire::ParseClose;
+using ::hyleon::pgwire::ParseDescribe;
+using ::hyleon::pgwire::ParseExecute;
+using ::hyleon::pgwire::ParseMessage;
+using ::hyleon::pgwire::ParseParse;
+using ::hyleon::pgwire::ParseQuery;
+using ::hyleon::pgwire::ParseStartup;
+using ::hyleon::pgwire::ProtocolError;
+using ::hyleon::pgwire::QueryMessage;
+using ::hyleon::pgwire::StartupMessage;
+using ::hyleon::pgwire::UnsupportedFormatCode;
 
 namespace {
 
-constexpr int32_t PROTOCOL_VERSION_3 = static_cast<int32_t>(3U << 16U);
+constexpr int32_t kProtocolVersion3 = static_cast<int32_t>(3U << 16U);
 
 template <class Fill>
 std::string Payload(Fill fill) {
@@ -124,7 +125,7 @@ std::string ClosePayload(char target, std::string_view name) {
 
 std::string StartupPayload(const std::vector<std::pair<std::string, std::string>>& parameters) {
   return Payload([&](Buffer& buffer) {
-    buffer.WriteInt32(PROTOCOL_VERSION_3);
+    buffer.WriteInt32(kProtocolVersion3);
     for (const auto& [name, value] : parameters) {
       buffer.WriteCString(name);
       buffer.WriteCString(value);
@@ -159,16 +160,16 @@ TEST_CASE("a parse payload carries its parameter type oids", "[pgwire_protocol]"
 
 TEST_CASE("a bind payload carries its parameters and formats", "[pgwire_protocol]") {
   const BindMessage message =
-      ParseBind(BindPayload("portal", "statement", {FORMAT_BINARY},
-                            {BindParameter{false, "ab"}, BindParameter{true, ""}}, {FORMAT_TEXT}));
+      ParseBind(BindPayload("portal", "statement", {kFormatBinary},
+                            {BindParameter{false, "ab"}, BindParameter{true, ""}}, {kFormatText}));
   REQUIRE((message.portal == "portal"));
   REQUIRE((message.statement == "statement"));
-  REQUIRE((message.param_formats == std::vector<int16_t>{FORMAT_BINARY}));
+  REQUIRE((message.param_formats == std::vector<int16_t>{kFormatBinary}));
   REQUIRE((message.params.size() == 2));
   REQUIRE((message.params[0].data == "ab"));
-  REQUIRE((message.params[0].format == FORMAT_BINARY));
+  REQUIRE((message.params[0].format == kFormatBinary));
   REQUIRE(message.params[1].is_null);
-  REQUIRE((message.result_formats == std::vector<int16_t>{FORMAT_TEXT}));
+  REQUIRE((message.result_formats == std::vector<int16_t>{kFormatText}));
 }
 
 TEST_CASE("a describe payload is exactly a target and a name", "[pgwire_protocol]") {
@@ -199,14 +200,14 @@ TEST_CASE("a close payload is exactly a target and a name", "[pgwire_protocol]")
 TEST_CASE("a startup payload ends with a zero byte", "[pgwire_protocol]") {
   const StartupMessage message =
       ParseStartup(StartupPayload({{"user", "hyleon"}, {"database", "default"}}));
-  REQUIRE((message.protocol_version == PROTOCOL_VERSION_3));
+  REQUIRE((message.protocol_version == kProtocolVersion3));
   REQUIRE((message.parameters.size() == 2));
   REQUIRE((message.Parameter("user") == "hyleon"));
   REQUIRE((message.Parameter("database") == "default"));
   REQUIRE(message.Parameter("application_name").empty());
 
   const StartupMessage bare = ParseStartup(StartupPayload({}));
-  REQUIRE((bare.protocol_version == PROTOCOL_VERSION_3));
+  REQUIRE((bare.protocol_version == kProtocolVersion3));
   REQUIRE(bare.parameters.empty());
 }
 
@@ -301,26 +302,26 @@ TEST_CASE("payload parsers reject truncated payloads", "[pgwire_protocol]") {
       {"close target only", [] { ParseClose(std::string("S")); }, nullptr},
       {"close name", [] { ParseClose(std::string("Sstatement")); }, nullptr},
       {"startup version only",
-       [] { ParseStartup(Payload([](Buffer& buffer) { buffer.WriteInt32(PROTOCOL_VERSION_3); })); },
+       [] { ParseStartup(Payload([](Buffer& buffer) { buffer.WriteInt32(kProtocolVersion3); })); },
        nullptr},
       {"startup unterminated parameters",
        [] {
          ParseStartup(Payload([](Buffer& buffer) {
-           buffer.WriteInt32(PROTOCOL_VERSION_3);
+           buffer.WriteInt32(kProtocolVersion3);
            buffer.WriteCString("user");
            buffer.WriteCString("hyleon");
          }));
        },
        nullptr},
       {"startup termination message",
-       [] { ParseStartup(Payload([](Buffer& buffer) { buffer.WriteInt32(PROTOCOL_VERSION_3); })); },
+       [] { ParseStartup(Payload([](Buffer& buffer) { buffer.WriteInt32(kProtocolVersion3); })); },
        "startup message payload has no terminating zero byte"},
       {"startup empty", [] { ParseStartup(std::string()); }, nullptr},
       {"startup short version", [] { ParseStartup(std::string("\x00\x03\x00", 3)); }, nullptr},
       {"startup unterminated key",
        [] {
          ParseStartup(Payload([](Buffer& buffer) {
-           buffer.WriteInt32(PROTOCOL_VERSION_3);
+           buffer.WriteInt32(kProtocolVersion3);
            buffer.WriteRaw("user");
          }));
        },
@@ -337,8 +338,8 @@ TEST_CASE("payload parsers reject truncated payloads", "[pgwire_protocol]") {
 }
 
 TEST_CASE("only the text and binary format codes are format codes", "[pgwire_protocol]") {
-  REQUIRE(IsFormatCode(FORMAT_TEXT));
-  REQUIRE(IsFormatCode(FORMAT_BINARY));
+  REQUIRE(IsFormatCode(kFormatText));
+  REQUIRE(IsFormatCode(kFormatBinary));
   REQUIRE(!IsFormatCode(-1));
   REQUIRE(!IsFormatCode(2));
   REQUIRE(!IsFormatCode(5));

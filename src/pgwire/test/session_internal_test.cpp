@@ -5,69 +5,52 @@
 #include <string_view>
 #include <vector>
 
-#include "pgwire/binary.hpp"
-#include "session_internal.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "session_scan.hpp"
+#include "session_settings.hpp"
 
 #include "catch.hpp"
-#include "pgwire/buffer.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/whitespace.hpp"
+#include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/pgwire/buffer.hpp"
+#include "hyleon/pgwire/protocol.hpp"
 #include "sql_escapes.hpp"
+using namespace ::hyleon::common::text;
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::BackslashEscapeSyntax;
-using hyleon::pgwire::DecodeBackslashEscape;
-using hyleon::pgwire::DecodeSqlLiteral;
-using hyleon::pgwire::EncodeSettingList;
-using hyleon::pgwire::FindMatchingParen;
-using hyleon::pgwire::IsExtendedStringPrefix;
-using hyleon::pgwire::NextLexeme;
-using hyleon::pgwire::NextWord;
-using hyleon::pgwire::QuoteSettingValue;
-using hyleon::pgwire::ScanQuoted;
-using hyleon::pgwire::SetTimeZoneSql;
-using hyleon::pgwire::SkipBlockComment;
-using hyleon::pgwire::SkipComment;
-using hyleon::pgwire::SkipDollarQuoted;
-using hyleon::pgwire::SkipLineComment;
-using hyleon::pgwire::SkipQuotedLiteral;
-using hyleon::pgwire::SkipSpace;
-using hyleon::pgwire::SkipSqlAtom;
-using hyleon::pgwire::SkipTrivia;
-using hyleon::pgwire::SplitSettingList;
-using hyleon::pgwire::SplitTopLevel;
-using hyleon::pgwire::SqlLexemeKind;
-using hyleon::pgwire::SqlLiteralKind;
-using hyleon::pgwire::TrimmedEnd;
-using hyleon::pgwire::UnquoteSettingValue;
+using ::hyleon::pgwire::BackslashEscapeSyntax;
+using ::hyleon::pgwire::DecodeBackslashEscape;
+using ::hyleon::pgwire::DecodeSqlLiteral;
+using ::hyleon::pgwire::SqlLiteralKind;
+using ::hyleon::pgwire::UnquoteSettingValue;
 
 using Strings = std::vector<std::string>;
 using Views = std::vector<std::string_view>;
 
 int16_t RowCount(const std::string& data, size_t offset) {
   REQUIRE((data.size() > offset + 1));
-  return static_cast<int16_t>(hyleon::pgwire::ReadBigEndianUInt16(data, offset));
+  return static_cast<int16_t>(::hyleon::pgwire::ReadBigEndianUInt16(data, offset));
 }
 
 void DecodesLiteral(std::string_view value, const std::string& expected) {
   INFO(value);
   std::string decoded;
-  REQUIRE(DecodeSqlLiteral(value, SqlLiteralKind::kString, decoded));
+  REQUIRE(DecodeSqlLiteral(value, SqlLiteralKind::String, decoded));
   REQUIRE((decoded == expected));
 }
 
 void RejectsLiteral(std::string_view value) {
   INFO(value);
   std::string decoded;
-  REQUIRE(!DecodeSqlLiteral(value, SqlLiteralKind::kString, decoded));
+  REQUIRE(!DecodeSqlLiteral(value, SqlLiteralKind::String, decoded));
 }
 
 void RejectsCopyDataEscape(std::string_view digits) {
   INFO(digits);
   std::string decoded;
   size_t pos = 0;
-  REQUIRE(!DecodeBackslashEscape(digits, pos, 'x', BackslashEscapeSyntax::kCopyData, decoded));
+  REQUIRE(!DecodeBackslashEscape(digits, pos, 'x', BackslashEscapeSyntax::CopyData, decoded));
 }
 
 }
@@ -323,23 +306,23 @@ TEST_CASE("a SQL literal is decoded by the kind of name it belongs to",
     REQUIRE(DecodeSqlLiteral(value, kind, decoded));
     REQUIRE((decoded == expected));
   };
-  decodes("plain", SqlLiteralKind::kString, "plain");
-  decodes("'plain'", SqlLiteralKind::kString, "plain");
-  decodes("''", SqlLiteralKind::kString, "");
-  decodes("'it''s'", SqlLiteralKind::kString, "it's");
-  decodes("'a''''b'", SqlLiteralKind::kString, "a''b");
-  decodes("'a\\x41'", SqlLiteralKind::kString, "a\\x41");
-  decodes("E'a\\x41'", SqlLiteralKind::kString, "aA");
-  decodes(R"("q""r")", SqlLiteralKind::kString, R"(q"r)");
-  decodes("plain", SqlLiteralKind::kIdentifier, "plain");
-  decodes(R"("q""r")", SqlLiteralKind::kIdentifier, R"(q"r)");
-  decodes(R"("a\x41")", SqlLiteralKind::kIdentifier, R"(a\x41)");
+  decodes("plain", SqlLiteralKind::String, "plain");
+  decodes("'plain'", SqlLiteralKind::String, "plain");
+  decodes("''", SqlLiteralKind::String, "");
+  decodes("'it''s'", SqlLiteralKind::String, "it's");
+  decodes("'a''''b'", SqlLiteralKind::String, "a''b");
+  decodes("'a\\x41'", SqlLiteralKind::String, "a\\x41");
+  decodes("E'a\\x41'", SqlLiteralKind::String, "aA");
+  decodes(R"("q""r")", SqlLiteralKind::String, R"(q"r)");
+  decodes("plain", SqlLiteralKind::Identifier, "plain");
+  decodes(R"("q""r")", SqlLiteralKind::Identifier, R"(q"r)");
+  decodes(R"("a\x41")", SqlLiteralKind::Identifier, R"(a\x41)");
 }
 
 TEST_CASE("a data row entry point counts the fields it writes", "[pgwire_session_internal]") {
-  hyleon::pgwire::Buffer out;
+  ::hyleon::pgwire::Buffer out;
   std::string error;
-  REQUIRE(hyleon::pgwire::AppendRowTextFields(out, {}, error));
+  REQUIRE(::hyleon::pgwire::AppendRowTextFields(out, {}, error));
   REQUIRE(error.empty());
   REQUIRE((out.Data().size() == 1 + 4 + 2));
   REQUIRE((out.Data()[0] == 'D'));
@@ -347,7 +330,7 @@ TEST_CASE("a data row entry point counts the fields it writes", "[pgwire_session
 
   const std::string field = "value";
   out.Clear();
-  REQUIRE(hyleon::pgwire::AppendRowTextFields(out, {field, field, field}, error));
+  REQUIRE(::hyleon::pgwire::AppendRowTextFields(out, {field, field, field}, error));
   REQUIRE((RowCount(out.Data(), 5) == 3));
   REQUIRE((out.Data().size() == 1 + 4 + 2 + 3 * (4 + field.size())));
 }
@@ -355,21 +338,22 @@ TEST_CASE("a data row entry point counts the fields it writes", "[pgwire_session
 TEST_CASE("a field over the length prefix is refused before it reaches the buffer",
           "[pgwire_session_internal]") {
   const std::string oversized(static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1, 'x');
-  hyleon::pgwire::Buffer out;
+  ::hyleon::pgwire::Buffer out;
   std::string error;
-  REQUIRE_FALSE(hyleon::pgwire::AppendRowField(out, oversized, error));
+  REQUIRE_FALSE(::hyleon::pgwire::AppendRowField(out, oversized, error));
   REQUIRE((error.find("field length") != std::string::npos));
   REQUIRE((out.Size() == 0));
 }
 
 TEST_CASE("an oversized message is rewound to the message start", "[pgwire_session_internal]") {
-  hyleon::pgwire::Buffer out;
+  ::hyleon::pgwire::Buffer out;
   out.WriteRaw("prefix");
-  const size_t message_start = hyleon::pgwire::BeginMessage(out, 'D');
+  const size_t message_start = ::hyleon::pgwire::BeginMessage(out, 'D');
   out.WriteRaw("body");
   const auto limit = static_cast<size_t>(std::numeric_limits<int32_t>::max());
   out.Data().resize(message_start + 4 + limit + 1, 'y');
-  REQUIRE_THROWS_AS(hyleon::pgwire::EndMessage(out, message_start), hyleon::pgwire::ProtocolError);
+  REQUIRE_THROWS_AS(::hyleon::pgwire::EndMessage(out, message_start),
+                    ::hyleon::pgwire::ProtocolError);
   REQUIRE((out.Data() == "prefix"));
 }
 
@@ -401,47 +385,47 @@ TEST_CASE("the lexeme scanner classifies each piece of a statement",
   const std::string_view sql = "SELECT $tag$a b$tag$, 'x', \"y\", (";
   size_t pos = 0;
   const auto word = NextLexeme(sql, pos);
-  REQUIRE((word.kind == SqlLexemeKind::kWord));
+  REQUIRE((word.kind == SqlLexemeKind::Word));
   REQUIRE((word.text == "SELECT"));
   REQUIRE((pos == 6));
 
   pos = 7;
   const auto dollar = NextLexeme(sql, pos);
-  REQUIRE((dollar.kind == SqlLexemeKind::kDollarQuoted));
+  REQUIRE((dollar.kind == SqlLexemeKind::DollarQuoted));
   REQUIRE((dollar.text == "$tag$a b$tag$"));
   REQUIRE((pos == 20));
 
   pos = 21;
   const auto literal = NextLexeme(sql, pos);
-  REQUIRE((literal.kind == SqlLexemeKind::kString));
+  REQUIRE((literal.kind == SqlLexemeKind::String));
   REQUIRE((literal.text == "'x'"));
   REQUIRE((pos == 25));
 
   pos = 26;
   const auto quoted = NextLexeme(sql, pos);
-  REQUIRE((quoted.kind == SqlLexemeKind::kQuotedIdentifier));
+  REQUIRE((quoted.kind == SqlLexemeKind::QuotedIdentifier));
   REQUIRE((quoted.text == "\"y\""));
   REQUIRE((pos == 30));
 
   pos = 31;
   const auto symbol = NextLexeme(sql, pos);
-  REQUIRE((symbol.kind == SqlLexemeKind::kSymbol));
+  REQUIRE((symbol.kind == SqlLexemeKind::Symbol));
   REQUIRE((symbol.text == "("));
   REQUIRE(symbol.IsSymbol('('));
   REQUIRE(!symbol.IsSymbol(')'));
 
   pos = 33;
-  REQUIRE((NextLexeme(sql, pos).kind == SqlLexemeKind::kEnd));
+  REQUIRE((NextLexeme(sql, pos).kind == SqlLexemeKind::End));
   REQUIRE((pos == sql.size()));
 
   pos = 0;
   const auto dollar_prefix = NextLexeme("$$a$$", pos);
-  REQUIRE((dollar_prefix.kind == SqlLexemeKind::kDollarQuoted));
+  REQUIRE((dollar_prefix.kind == SqlLexemeKind::DollarQuoted));
   REQUIRE((dollar_prefix.text == "$$a$$"));
 
   pos = 0;
   const auto bare_dollar = NextLexeme("$x", pos);
-  REQUIRE((bare_dollar.kind == SqlLexemeKind::kWord));
+  REQUIRE((bare_dollar.kind == SqlLexemeKind::Word));
   REQUIRE((bare_dollar.text == "$x"));
 }
 
@@ -491,7 +475,7 @@ TEST_CASE("the unicode escapes decode and refuse the same forms",
 
 TEST_CASE("a server version number is read from its decimal parts",
           "[pgwire_session_internal][version]") {
-  using hyleon::pgwire::ParseServerVersionNum;
+  using ::hyleon::pgwire::ParseServerVersionNum;
   REQUIRE((ParseServerVersionNum("16") == 160000));
   REQUIRE((ParseServerVersionNum("16.0") == 160000));
   REQUIRE((ParseServerVersionNum("16.4") == 160004));
@@ -504,7 +488,7 @@ TEST_CASE("a server version number is read from its decimal parts",
 
 TEST_CASE("a server version part that does not fit fails instead of wrapping",
           "[pgwire_session_internal][version]") {
-  using hyleon::pgwire::ParseServerVersionNum;
+  using ::hyleon::pgwire::ParseServerVersionNum;
   REQUIRE((ParseServerVersionNum("4294967296.0") == 0));
   REQUIRE((ParseServerVersionNum("99999999999.0") == 0));
   REQUIRE((ParseServerVersionNum("16.4294967296") == 0));

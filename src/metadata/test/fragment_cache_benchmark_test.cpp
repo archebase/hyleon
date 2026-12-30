@@ -1,4 +1,4 @@
-#include "metadata/metadata_store.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,18 +14,18 @@
 #include <utility>
 
 #include "catch.hpp"
-#include "test_support/test_config.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/testing/test_config.hpp"
+using namespace ::hyleon::metadata;
+using namespace ::hyleon::testing;
 
 namespace {
 
-using hyleon::metadata::CatalogInfo;
-using hyleon::metadata::CatalogOwnership;
-using hyleon::metadata::CatalogStorage;
-using hyleon::metadata::MetadataBackend;
-using hyleon::metadata::MetadataConfig;
-using hyleon::metadata::SchemaInfo;
-using hyleon::metadata::TableInfo;
-using hyleon::metadata::WriteResult;
+using ::hyleon::metadata::CatalogInfo;
+using ::hyleon::metadata::MetadataConfig;
+using ::hyleon::metadata::SchemaInfo;
+using ::hyleon::metadata::TableInfo;
+using ::hyleon::metadata::WriteResult;
 
 constexpr int64_t kDefaultRecordCount = 100000;
 constexpr int kRuns = 3;
@@ -37,7 +37,7 @@ struct RunTiming {
 };
 
 int64_t RecordCount() {
-  const auto configured = hyleon::testing::TestConfigInteger("fragment_cache_benchmark", "count");
+  const auto configured = ::hyleon::testing::TestConfigInteger("fragment_cache_benchmark", "count");
   if (!configured.has_value()) {
     return kDefaultRecordCount;
   }
@@ -116,11 +116,11 @@ TEST_CASE("fragment cache JSON round trip cost", "[fragment_cache_benchmark]") {
   ScratchDirectory const scratch(std::filesystem::temp_directory_path() /
                                  "hyleon_fragment_cache_benchmark_test");
   const auto backend =
-      hyleon::testing::TestConfigString("fragment_cache_benchmark", "backend").value_or("duckdb");
+      ::hyleon::testing::TestConfigString("fragment_cache_benchmark", "backend").value_or("duckdb");
   MetadataConfig config;
   std::string backend_name = "duckdb";
   if (backend == "postgres") {
-    const auto dsn = hyleon::testing::TestConfigString("metadata", "dsn");
+    const auto dsn = ::hyleon::testing::TestConfigString("metadata", "dsn");
     REQUIRE((dsn.has_value() && !dsn.value_or("").empty()));
     config.backend = MetadataBackend::Postgres;
     config.dsn = dsn.value_or("");
@@ -130,7 +130,7 @@ TEST_CASE("fragment cache JSON round trip cost", "[fragment_cache_benchmark]") {
     config.backend = MetadataBackend::Duckdb;
     config.path = (scratch.directory / "metadata.duckdb").string();
   }
-  auto store = hyleon::metadata::CreateMetadataStore(config);
+  auto store = ::hyleon::metadata::CreateMetadataStore(config);
   store->Initialize();
 
   const std::string suffix =

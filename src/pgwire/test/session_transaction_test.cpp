@@ -8,28 +8,29 @@
 #include "catch.hpp"
 
 #include "duckdb.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/session.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/session.hpp"
+#include "hyleon/pgwire/statement_text.hpp"
 #include "pgwire_test_support.hpp"
-#include "statement_text.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
 using duckdb::StatementType;
-using hyleon::pgwire::NextTransactionState;
-using hyleon::pgwire::TransactionState;
-using hyleon::pgwire::testing::DiscardingSink;
-using hyleon::pgwire::testing::TextOf;
+using ::hyleon::pgwire::NextTransactionState;
+using ::hyleon::pgwire::TransactionState;
+using ::hyleon::testing::DiscardingSink;
+using ::hyleon::testing::TextOf;
 
 void Check(const char* name, TransactionState current, StatementType type, const char* sql,
            bool succeeded, TransactionState expected) {
   INFO(std::string(name) + ": " + sql);
-  CHECK((NextTransactionState(current, type, hyleon::pgwire::StatementText(sql), succeeded) ==
+  CHECK((NextTransactionState(current, type, ::hyleon::pgwire::StatementText(sql), succeeded) ==
          expected));
 }
 
-void VerifySetLocalCommit(hyleon::pgwire::Session& session,
-                          hyleon::pgwire::testing::RecordingSink& sink) {
+void VerifySetLocalCommit(::hyleon::pgwire::Session& session,
+                          ::hyleon::testing::RecordingSink& sink) {
   sink.Reset();
   session.SimpleQuery("BEGIN", sink);
   session.SimpleQuery("SET LOCAL TIME ZONE 'Asia/Shanghai'", sink);
@@ -45,8 +46,8 @@ void VerifySetLocalCommit(hyleon::pgwire::Session& session,
   REQUIRE((sink.MessageCount('S') == 1));
 }
 
-void VerifySetLocalRollback(hyleon::pgwire::Session& session,
-                            hyleon::pgwire::testing::RecordingSink& sink) {
+void VerifySetLocalRollback(::hyleon::pgwire::Session& session,
+                            ::hyleon::testing::RecordingSink& sink) {
   sink.Reset();
   session.SimpleQuery("BEGIN", sink);
   session.SimpleQuery("SET LOCAL TIME ZONE 'Europe/Paris'", sink);
@@ -58,8 +59,8 @@ void VerifySetLocalRollback(hyleon::pgwire::Session& session,
   REQUIRE((sink.MessageCount('S') == 1));
 }
 
-void VerifySetLocalOutsideTransaction(hyleon::pgwire::Session& session,
-                                      hyleon::pgwire::testing::RecordingSink& sink) {
+void VerifySetLocalOutsideTransaction(::hyleon::pgwire::Session& session,
+                                      ::hyleon::testing::RecordingSink& sink) {
   sink.Reset();
   session.SimpleQuery("SET LOCAL TIME ZONE 'Asia/Shanghai'", sink);
   REQUIRE((sink.NoticeCount() == 1));
@@ -70,17 +71,17 @@ void VerifySetLocalOutsideTransaction(hyleon::pgwire::Session& session,
 }
 
 duckdb::shared_ptr<duckdb::DuckDB> TransactionDatabase() {
-  return hyleon::pgwire::testing::AttachedDatabase();
+  return ::hyleon::testing::AttachedDatabase();
 }
 
-std::unique_ptr<hyleon::pgwire::Session> StartTransactionSession(
-    const duckdb::shared_ptr<duckdb::DuckDB>& database,
-    hyleon::pgwire::testing::RecordingSink& sink, const std::string& timezone = "UTC") {
-  hyleon::pgwire::SessionOptions options;
+std::unique_ptr<::hyleon::pgwire::Session> StartTransactionSession(
+    const duckdb::shared_ptr<duckdb::DuckDB>& database, ::hyleon::testing::RecordingSink& sink,
+    const std::string& timezone = "UTC") {
+  ::hyleon::pgwire::SessionOptions options;
   options.catalog = "hyleon";
   options.user = "hyleon";
   options.timezone = timezone;
-  auto session = std::make_unique<hyleon::pgwire::Session>(database, std::move(options));
+  auto session = std::make_unique<::hyleon::pgwire::Session>(database, std::move(options));
   if (!session->Start("hyleon_transaction_test", sink)) {
     return nullptr;
   }
@@ -120,34 +121,33 @@ TEST_CASE("the transaction status a statement leaves behind", "[pgwire_transacti
 
 TEST_CASE("the transaction status DISCARD ALL inside a transaction leaves behind",
           "[pgwire_transaction]") {
-  auto database = hyleon::pgwire::testing::AttachedDatabase();
+  auto database = ::hyleon::testing::AttachedDatabase();
   DiscardingSink sink;
-  auto session_owner = hyleon::pgwire::testing::StartSession(
-      database, hyleon::pgwire::testing::SessionOptionsFor("hyleon"), "hyleon_transaction_test",
-      sink);
+  auto session_owner = ::hyleon::testing::StartSession(
+      database, ::hyleon::testing::SessionOptionsFor("hyleon"), "hyleon_transaction_test", sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
   session.SimpleQuery("BEGIN", sink);
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
   session.SimpleQuery("DISCARD ALL", sink);
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
   session.SimpleQuery("SELECT 1", sink);
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
   session.SimpleQuery("ROLLBACK", sink);
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
   session.SimpleQuery("DISCARD ALL", sink);
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 }
 
 TEST_CASE("the scope of SET LOCAL ends with the transaction", "[pgwire_transaction]") {
-  auto database = hyleon::pgwire::testing::AttachedDatabase();
-  hyleon::pgwire::SessionOptions options;
+  auto database = ::hyleon::testing::AttachedDatabase();
+  ::hyleon::pgwire::SessionOptions options;
   options.catalog = "hyleon";
   options.user = "hyleon";
   options.timezone = "UTC";
-  hyleon::pgwire::Session session(database, std::move(options));
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::pgwire::Session session(database, std::move(options));
+  ::hyleon::testing::RecordingSink sink;
   REQUIRE(session.Start("hyleon_transaction_test", sink));
 
   VerifySetLocalCommit(session, sink);
@@ -157,7 +157,7 @@ TEST_CASE("the scope of SET LOCAL ends with the transaction", "[pgwire_transacti
 
 TEST_CASE("the scope of SET ends with the transaction", "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -187,7 +187,7 @@ TEST_CASE("the scope of SET ends with the transaction", "[pgwire_transaction]") 
 
 TEST_CASE("the scope of RESET ends with the transaction", "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -218,7 +218,7 @@ TEST_CASE("the scope of RESET ends with the transaction", "[pgwire_transaction]"
 TEST_CASE("the read-only default a transaction sets rolls back with the transaction",
           "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -248,7 +248,7 @@ TEST_CASE("the read-only default a transaction sets rolls back with the transact
 TEST_CASE("the scope of SET followed by SET LOCAL ends with the transaction",
           "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -286,7 +286,7 @@ TEST_CASE("the scope of SET followed by SET LOCAL ends with the transaction",
 TEST_CASE("a timezone restore the engine refused leaves the session on the engine value",
           "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink, "");
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -309,11 +309,11 @@ TEST_CASE("a timezone restore the engine refused leaves the session on the engin
 TEST_CASE("the scope of an extended protocol SET ends with the transaction",
           "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
-  hyleon::pgwire::testing::ExtendedClient client(session);
+  ::hyleon::testing::ExtendedClient client(session);
 
   REQUIRE((TextOf(session, "SHOW TimeZone") == "UTC"));
 
@@ -373,7 +373,7 @@ TEST_CASE("the scope of an extended protocol SET ends with the transaction",
 
 TEST_CASE("a transaction rolls back the engine session settings it sets", "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -409,7 +409,7 @@ TEST_CASE("a transaction rolls back the engine session settings it sets", "[pgwi
 
 TEST_CASE("a SET LOCAL engine setting keeps its transaction scope", "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -426,11 +426,11 @@ TEST_CASE("a SET LOCAL engine setting keeps its transaction scope", "[pgwire_tra
 TEST_CASE("a SET LOCAL global setting stays in the transaction and the session",
           "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
-  hyleon::pgwire::testing::RecordingSink peer_sink;
+  ::hyleon::testing::RecordingSink peer_sink;
   auto peer_owner = StartTransactionSession(database, peer_sink);
   REQUIRE((peer_owner != nullptr));
   auto& peer = *peer_owner;
@@ -462,7 +462,7 @@ TEST_CASE("a SET LOCAL global setting stays in the transaction and the session",
 TEST_CASE("a SET LOCAL global setting restores the session value it overrode",
           "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -481,7 +481,7 @@ TEST_CASE("a SET LOCAL global setting restores the session value it overrode",
 
 TEST_CASE("a SET LOCAL global setting without a session layer is refused", "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -499,7 +499,7 @@ TEST_CASE("a SET LOCAL global setting without a session layer is refused", "[pgw
 TEST_CASE("a RESET of a global setting inside a transaction rolls back with the transaction",
           "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -537,7 +537,7 @@ TEST_CASE("a RESET of a global setting inside a transaction rolls back with the 
 TEST_CASE("a SET SESSION of a global setting rolls back with the transaction",
           "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -566,7 +566,7 @@ TEST_CASE("a SET SESSION of a global setting rolls back with the transaction",
 TEST_CASE("a RESET SESSION of a global setting inside a transaction restores its session layer",
           "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -587,7 +587,7 @@ TEST_CASE("a RESET SESSION of a global setting inside a transaction restores its
 
 TEST_CASE("a RESET of a global setting clears a session layer override", "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -604,7 +604,7 @@ TEST_CASE("a RESET of a global setting clears a session layer override", "[pgwir
 TEST_CASE("a RESET of a global setting inside a transaction restores its session layer",
           "[pgwire_transaction]") {
   auto database = TransactionDatabase();
-  hyleon::pgwire::testing::RecordingSink sink;
+  ::hyleon::testing::RecordingSink sink;
   auto session_owner = StartTransactionSession(database, sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;

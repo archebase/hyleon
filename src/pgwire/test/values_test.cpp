@@ -1,14 +1,15 @@
-#include "pgwire/values.hpp"
+#include "hyleon/pgwire/values.hpp"
 
 #include "duckdb.hpp"
 
 #include <cstdint>
 
 #include "catch.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::FirstValue;
+using ::hyleon::pgwire::FirstValue;
 
 TEST_CASE("the first value of an empty result is null", "[pgwire_values]") {
   duckdb::DuckDB database(nullptr);

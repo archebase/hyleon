@@ -9,21 +9,22 @@
 #include "command_tag.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/enums/statement_type.hpp"
-#include "pgwire/copy.hpp"
-#include "pgwire/pg_compat.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/session.hpp"
+#include "duckdb/hyleon_extension.hpp"
+#include "hyleon/pgwire/copy.hpp"
+#include "hyleon/pgwire/pg_compat.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/session.hpp"
+#include "hyleon/pgwire/statement_text.hpp"
 #include "pgwire_test_support.hpp"
-#include "physical_ai_extension.hpp"
-#include "statement_text.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::CatalogDeployment;
-using hyleon::pgwire::testing::Deployment;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::Run;
-using hyleon::pgwire::testing::SessionOptionsFor;
+using ::hyleon::testing::CatalogDeployment;
+using ::hyleon::testing::Deployment;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::Run;
+using ::hyleon::testing::SessionOptionsFor;
 
 constexpr const char* kApplicationName = "hyleon_statement_text_test";
 
@@ -38,7 +39,7 @@ struct StartedSession {
     started = session.Start(kApplicationName, start_sink);
   }
 
-  hyleon::pgwire::Session session;
+  ::hyleon::pgwire::Session session;
   bool started = false;
 };
 
@@ -105,24 +106,24 @@ TEST_CASE("a plain select and an insert report no recorded constraint", "[pgwire
 
 TEST_CASE("a file copy parses its syntax once and rewrites to the same bytes", "[pgwire_session]") {
   const std::string sql = "COPY notes FROM '/tmp/notes.csv' (FORMAT csv, HEADER false)";
-  hyleon::pgwire::CopySyntax syntax;
-  hyleon::pgwire::CopyError error;
-  REQUIRE((hyleon::pgwire::ParseCopySyntax(sql, syntax, error) ==
-           hyleon::pgwire::CopyParseOutcome::Accepted));
-  const hyleon::pgwire::RewriteScope scope{"hyleon"};
-  REQUIRE((hyleon::pgwire::RewritePostgresSql(sql, syntax, scope, nullptr) ==
+  ::hyleon::pgwire::CopySyntax syntax;
+  ::hyleon::pgwire::CopyError error;
+  REQUIRE((::hyleon::pgwire::ParseCopySyntax(sql, syntax, error) ==
+           ::hyleon::pgwire::CopyParseOutcome::Accepted));
+  const ::hyleon::pgwire::RewriteScope scope{"hyleon"};
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql(sql, syntax, scope, nullptr) ==
            "COPY notes FROM '/tmp/notes.csv' (FORMAT csv, HEADER false)"));
 }
 
 TEST_CASE("a legacy file copy gets the header default from the syntax it was parsed with",
           "[pgwire_session]") {
   const std::string sql = "COPY notes FROM '/tmp/notes.csv' CSV";
-  hyleon::pgwire::CopySyntax syntax;
-  hyleon::pgwire::CopyError error;
-  REQUIRE((hyleon::pgwire::ParseCopySyntax(sql, syntax, error) ==
-           hyleon::pgwire::CopyParseOutcome::Accepted));
-  const hyleon::pgwire::RewriteScope scope{"hyleon"};
-  REQUIRE((hyleon::pgwire::RewritePostgresSql(sql, syntax, scope, nullptr) ==
+  ::hyleon::pgwire::CopySyntax syntax;
+  ::hyleon::pgwire::CopyError error;
+  REQUIRE((::hyleon::pgwire::ParseCopySyntax(sql, syntax, error) ==
+           ::hyleon::pgwire::CopyParseOutcome::Accepted));
+  const ::hyleon::pgwire::RewriteScope scope{"hyleon"};
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql(sql, syntax, scope, nullptr) ==
            "COPY notes FROM '/tmp/notes.csv' (FORMAT 'csv', HEADER false)"));
 }
 
@@ -136,77 +137,77 @@ TEST_CASE("a transaction keeps the state its text names", "[pgwire_session]") {
   started.session.SimpleQuery("BEGIN", begun);
   REQUIRE(begun.ErrorSqlState().empty());
   REQUIRE((begun.CommandTag() == "BEGIN"));
-  REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 
   RecordingSink committed;
   started.session.SimpleQuery("COMMIT", committed);
   REQUIRE(committed.ErrorSqlState().empty());
   REQUIRE((committed.CommandTag() == "COMMIT"));
-  REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 
   RecordingSink restarted;
   started.session.SimpleQuery("BEGIN", restarted);
-  REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 
   RecordingSink rolled;
   started.session.SimpleQuery("ROLLBACK", rolled);
   REQUIRE(rolled.ErrorSqlState().empty());
   REQUIRE((rolled.CommandTag() == "ROLLBACK"));
-  REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 }
 
 TEST_CASE("a statement view reports the leading words of the statement it was built from",
           "[pgwire_session]") {
-  const hyleon::pgwire::StatementText with_cte(
+  const ::hyleon::pgwire::StatementText with_cte(
       "WITH x AS (SELECT '(' AS c) INSERT INTO t SELECT 7 FROM x");
   REQUIRE(with_cte.FirstIs("WITH"));
   REQUIRE(with_cte.SecondIs("x"));
   REQUIRE(with_cte.DataModifyingWithCte());
 
-  const hyleon::pgwire::StatementText tables(
+  const ::hyleon::pgwire::StatementText tables(
       "CREATE OR REPLACE TEMPORARY TABLE t AS SELECT 1 AS id");
   REQUIRE(tables.FirstIs("CREATE"));
   REQUIRE(tables.CreateObjectIs("TABLE"));
   REQUIRE(tables.CreateFillsFromQuery());
   REQUIRE(tables.CreateReportsQueryTag());
 
-  const hyleon::pgwire::StatementText plain("CREATE TABLE t (id INTEGER)");
+  const ::hyleon::pgwire::StatementText plain("CREATE TABLE t (id INTEGER)");
   REQUIRE(plain.CreateObjectIs("TABLE"));
   REQUIRE(!plain.CreateFillsFromQuery());
   REQUIRE(!plain.CreateReportsQueryTag());
 
-  const hyleon::pgwire::StatementText chained("COMMIT AND CHAIN");
+  const ::hyleon::pgwire::StatementText chained("COMMIT AND CHAIN");
   REQUIRE(chained.IsTransactionEnd());
   REQUIRE(chained.IsTransactionChain());
   REQUIRE(!chained.IsRollbackEnd());
 
-  const hyleon::pgwire::StatementText savepoint_back("ROLLBACK TO SAVEPOINT one");
+  const ::hyleon::pgwire::StatementText savepoint_back("ROLLBACK TO SAVEPOINT one");
   REQUIRE(savepoint_back.IsRollbackToSavepoint());
   REQUIRE(!savepoint_back.IsTransactionEnd());
   REQUIRE(savepoint_back.IsRollbackEnd());
 
-  const hyleon::pgwire::StatementText server_statement("DROP FUNCTION f");
+  const ::hyleon::pgwire::StatementText server_statement("DROP FUNCTION f");
   REQUIRE(server_statement.IsServerStatementWithTagOnly());
   REQUIRE(server_statement.ReturnsNoRows(duckdb::StatementType::DROP_STATEMENT));
 }
 
 TEST_CASE("a statement names its command tag from the one tag helper", "[pgwire_session]") {
-  using hyleon::pgwire::CommandTagKind;
-  using hyleon::pgwire::CommandTagOf;
-  using hyleon::pgwire::InsertTag;
-  using hyleon::pgwire::RowCountTag;
-  using hyleon::pgwire::SelectTag;
-  using hyleon::pgwire::SettingTag;
-  using hyleon::pgwire::StatementCommandTag;
-  using hyleon::pgwire::StatementText;
+  using ::hyleon::pgwire::CommandTagKind;
+  using ::hyleon::pgwire::CommandTagOf;
+  using ::hyleon::pgwire::InsertTag;
+  using ::hyleon::pgwire::RowCountTag;
+  using ::hyleon::pgwire::SelectTag;
+  using ::hyleon::pgwire::SettingTag;
+  using ::hyleon::pgwire::StatementCommandTag;
+  using ::hyleon::pgwire::StatementText;
 
   REQUIRE((SelectTag(3) == "SELECT 3"));
   REQUIRE((InsertTag(4) == "INSERT 0 4"));
   REQUIRE((RowCountTag("UPDATE", 2) == "UPDATE 2"));
   REQUIRE((RowCountTag("COPY", 5) == "COPY 5"));
-  REQUIRE((CommandTagOf(CommandTagKind::kBegin, 0) == "BEGIN"));
-  REQUIRE((CommandTagOf(CommandTagKind::kCommit, 0) == "COMMIT"));
-  REQUIRE((CommandTagOf(CommandTagKind::kRollback, 0) == "ROLLBACK"));
+  REQUIRE((CommandTagOf(CommandTagKind::Begin, 0) == "BEGIN"));
+  REQUIRE((CommandTagOf(CommandTagKind::Commit, 0) == "COMMIT"));
+  REQUIRE((CommandTagOf(CommandTagKind::Rollback, 0) == "ROLLBACK"));
   REQUIRE((SettingTag("reset") == "RESET"));
 
   const StatementText select("SELECT 1");
@@ -277,7 +278,7 @@ TEST_CASE("an Hyleon parser extension statement reports its two-word command tag
   std::filesystem::create_directories(directory, ignored);
 
   const CatalogDeployment deployment;
-  deployment.database->LoadStaticExtension<duckdb::PhysicalAiExtension>();
+  deployment.database->LoadStaticExtension<duckdb::HyleonExtension>();
   {
     duckdb::Connection connection(*deployment.database);
     REQUIRE(!connection.Query("SET GLOBAL hyleon_metadata_backend = 'duckdb'")->HasError());
@@ -287,10 +288,10 @@ TEST_CASE("an Hyleon parser extension statement reports its two-word command tag
                  ->HasError());
   }
   auto options = SessionOptionsFor("hyleon", "hyleon");
-  options.grammar_extensions = {"physical_ai"};
+  options.grammar_extensions = {"hyleon"};
   RecordingSink start;
-  auto session_owner = hyleon::pgwire::testing::StartSession(
-      deployment.database, std::move(options), "hyleon_statement_tag_extension", start);
+  auto session_owner = ::hyleon::testing::StartSession(deployment.database, std::move(options),
+                                                       "hyleon_statement_tag_extension", start);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
 

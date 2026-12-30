@@ -10,12 +10,13 @@
 #include <vector>
 
 #include "duckdb.hpp"
-#include "pgwire/copy.hpp"
-#include "pgwire/types.hpp"
+#include "hyleon/pgwire/copy.hpp"
+#include "hyleon/pgwire/types.hpp"
 
 #include "catch.hpp"
+using namespace ::hyleon::pgwire;
 
-namespace hyleon::pgwire::testing {
+namespace hyleon::testing {
 
 inline CopyRequest CopyInto(const std::string& source, CopyOptions::Format format) {
   CopyRequest statement;
@@ -32,11 +33,11 @@ inline std::vector<CopyTargetColumn> TwoColumns() {
   CopyTargetColumn id;
   id.name = "a";
   id.type = duckdb::LogicalType::INTEGER;
-  id.type_oid = pg_oid::INT4;
+  id.type_oid = pg_oid::kInt4;
   CopyTargetColumn text;
   text.name = "b";
   text.type = duckdb::LogicalType::VARCHAR;
-  text.type_oid = pg_oid::TEXT;
+  text.type_oid = pg_oid::kText;
   return {std::move(id), std::move(text)};
 }
 
@@ -44,11 +45,11 @@ inline std::vector<CopyTargetColumn> ByteaColumns() {
   CopyTargetColumn id;
   id.name = "a";
   id.type = duckdb::LogicalType::INTEGER;
-  id.type_oid = pg_oid::INT4;
+  id.type_oid = pg_oid::kInt4;
   CopyTargetColumn payload;
   payload.name = "b";
   payload.type = duckdb::LogicalType::BLOB;
-  payload.type_oid = pg_oid::BYTEA;
+  payload.type_oid = pg_oid::kBytea;
   return {std::move(id), std::move(payload)};
 }
 

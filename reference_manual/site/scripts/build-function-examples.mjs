@@ -37,9 +37,9 @@ const EXAMPLE_DIR = '/tmp/hyleon-example/functions';
 // The built-in media samples ship with the repository; copy them into the example
 // directory so the docs example path and the capture path are the same.
 const MEDIA_SOURCES = {
-  'frames.h264': 'src/physical_ai/video/test/data/frames.h264',
-  'init.mp4': 'src/physical_ai/video/test/data/init.mp4',
-  'fragment.m4s': 'src/physical_ai/video/test/data/fragment.m4s',
+  'frames.h264': 'src/functions/video/test/data/frames.h264',
+  'init.mp4': 'src/functions/video/test/data/init.mp4',
+  'fragment.m4s': 'src/functions/video/test/data/fragment.m4s',
 };
 
 function parseArgs(argv) {

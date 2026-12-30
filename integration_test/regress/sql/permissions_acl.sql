@@ -134,7 +134,7 @@ SET GLOBAL hyleon_metadata_backend = 'duckdb';
 SET GLOBAL temp_directory = '/tmp/hyleon-pg-regress/scratch/permissions_acl/tmp';
 SET enable_macros = false;
 SET GLOBAL enable_external_access = false;
-SET active_grammar_extensions = ['physical_ai'];
+SET active_grammar_extensions = ['hyleon'];
 COPY (SELECT 1) TO '/tmp/hyleon-pg-regress/scratch/permissions_acl/out.csv' (FORMAT CSV);
 CREATE VIEW perm_view AS SELECT 1 AS x;
 CREATE SEQUENCE perm_seq;

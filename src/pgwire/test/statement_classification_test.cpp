@@ -3,17 +3,18 @@
 #include <vector>
 
 #include "catch.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/session.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/session.hpp"
 #include "pgwire_test_support.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::CatalogDeployment;
-using hyleon::pgwire::testing::Deployment;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::Run;
-using hyleon::pgwire::testing::SessionOptionsFor;
+using ::hyleon::testing::CatalogDeployment;
+using ::hyleon::testing::Deployment;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::Run;
+using ::hyleon::testing::SessionOptionsFor;
 
 constexpr const char* kApplicationName = "hyleon_statement_classification_test";
 
@@ -28,7 +29,7 @@ struct StartedSession {
     started = session.Start(kApplicationName, start_sink);
   }
 
-  hyleon::pgwire::Session session;
+  ::hyleon::pgwire::Session session;
   bool started = false;
 };
 
@@ -49,7 +50,7 @@ void ExpectTag(RecordingSink& sink, const std::string& sql, const TagCase& expec
   REQUIRE((kinds == expected.kinds));
 }
 
-std::vector<std::string> TagsOf(hyleon::pgwire::Session& session, const std::string& sql) {
+std::vector<std::string> TagsOf(::hyleon::pgwire::Session& session, const std::string& sql) {
   RecordingSink sink;
   session.SimpleQuery(sql, sink);
   REQUIRE(sink.ErrorSqlState().empty());
@@ -151,7 +152,7 @@ TEST_CASE("a skipped table creation reports the tag a completed one reports", "[
     RecordingSink sink;
     started.session.SimpleQuery(expected.sql, sink);
     ExpectTag(sink, expected.sql, expected);
-    REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IDLE));
+    REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxIdle));
   }
   REQUIRE((TagsOf(started.session, "SELECT count(*) FROM hyleon.main.existing") ==
            std::vector<std::string>{"SELECT 1"}));
@@ -193,18 +194,18 @@ TEST_CASE("a transaction control statement reports the PostgreSQL word for it",
     RecordingSink sink;
     started.session.SimpleQuery(expected.sql, sink);
     ExpectTag(sink, expected.sql, expected);
-    REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+    REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 
     RecordingSink nested;
     started.session.SimpleQuery(expected.sql, nested);
     ExpectTag(nested, expected.sql, {expected.sql, "NCZ", "BEGIN", "25001"});
     REQUIRE((nested.NoticeMessage() == "there is already a transaction in progress"));
-    REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+    REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 
     RecordingSink ended;
     started.session.SimpleQuery("ROLLBACK", ended);
     REQUIRE((ended.CommandTag() == "ROLLBACK"));
-    REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IDLE));
+    REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxIdle));
   }
 
   const std::vector<TagCase> ends = {
@@ -217,7 +218,7 @@ TEST_CASE("a transaction control statement reports the PostgreSQL word for it",
     started.session.SimpleQuery(expected.sql, sink);
     ExpectTag(sink, expected.sql, expected);
     REQUIRE((sink.NoticeMessage() == "there is no transaction in progress"));
-    REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IDLE));
+    REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxIdle));
   }
 }
 
@@ -235,14 +236,14 @@ TEST_CASE("a transaction control statement inside a transaction reports the same
   started.session.SimpleQuery("END", committed);
   REQUIRE((committed.NoticeSqlState().empty()));
   REQUIRE((committed.CommandTag() == "COMMIT"));
-  REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 
   started.session.SimpleQuery("START TRANSACTION", began);
   RecordingSink aborted;
   started.session.SimpleQuery("ABORT", aborted);
   REQUIRE((aborted.NoticeSqlState().empty()));
   REQUIRE((aborted.CommandTag() == "ROLLBACK"));
-  REQUIRE((started.session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((started.session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 }
 
 TEST_CASE("a statement batch reports the tags the statements report one at a time",

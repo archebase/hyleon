@@ -1,6 +1,6 @@
-#include "pgwire/catalog_compat.hpp"
+#include "hyleon/pgwire/catalog_compat.hpp"
+#include "hyleon/pgwire/catalog_display.hpp"
 #include "pg_compat_fixture.hpp"
-#include "pgwire/catalog_display.hpp"
 
 #include <array>
 #include <cstddef>
@@ -16,16 +16,18 @@
 #include "catch.hpp"
 
 #include "duckdb.hpp"
-#include "pgwire/errors.hpp"
-#include "pgwire/pg_compat.hpp"
-#include "pgwire/protocol.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/pgwire/pg_compat.hpp"
+#include "hyleon/pgwire/protocol.hpp"
 #include "pgwire_test_support.hpp"
+using namespace ::hyleon::common::failure;
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::CatalogCompatFixture;
-using hyleon::pgwire::testing::CatalogSessionFixture;
-using hyleon::pgwire::testing::Query;
+using ::hyleon::testing::CatalogCompatFixture;
+using ::hyleon::testing::CatalogSessionFixture;
+using ::hyleon::testing::Query;
 
 void CheckRoleAndEncodingFunctions(duckdb::Connection& connection) {
   auto result = Query(connection, "SELECT pg_catalog.pg_get_userbyid(0)");
@@ -213,36 +215,36 @@ void CheckFormatType(duckdb::Connection& connection) {
 void CheckConfiguredOwner(duckdb::Connection& connection) {
   std::string error;
   const bool configured =
-      hyleon::pgwire::InstallCatalogCompatibility(connection, "psql_owner", error);
+      ::hyleon::pgwire::InstallCatalogCompatibility(connection, "psql_owner", error);
   INFO(error);
   REQUIRE(configured);
 
   auto result = Query(connection, "SELECT pg_catalog.pg_get_userbyid(0)");
   REQUIRE((result->Collection().GetValue(0, 0).ToString() == std::string("psql_owner")));
 
-  const bool fallback = hyleon::pgwire::InstallCatalogCompatibility(connection, "", error);
+  const bool fallback = ::hyleon::pgwire::InstallCatalogCompatibility(connection, "", error);
   INFO(error);
   REQUIRE(fallback);
   result = Query(connection, "SELECT pg_catalog.pg_get_userbyid(0)");
   REQUIRE((result->Collection().GetValue(0, 0).ToString() == std::string("hyleon")));
 }
 
-hyleon::pgwire::RewriteScope DomainScope(hyleon::pgwire::DomainRegistry& registry,
-                                         std::vector<hyleon::pgwire::DomainChange>& changes,
-                                         std::string_view catalog) {
-  hyleon::pgwire::RewriteScope scope{catalog};
+::hyleon::pgwire::RewriteScope DomainScope(::hyleon::pgwire::DomainRegistry& registry,
+                                           std::vector<::hyleon::pgwire::DomainChange>& changes,
+                                           std::string_view catalog) {
+  ::hyleon::pgwire::RewriteScope scope{catalog};
   scope.domains = &registry;
   scope.domain_changes = &changes;
   return scope;
 }
 
-std::string RewriteDomainSql(std::string_view sql, const hyleon::pgwire::RewriteScope& scope) {
-  return hyleon::pgwire::RewritePostgresSql(sql, scope);
+std::string RewriteDomainSql(std::string_view sql, const ::hyleon::pgwire::RewriteScope& scope) {
+  return ::hyleon::pgwire::RewritePostgresSql(sql, scope);
 }
 
-void CheckDomainDefinitionIsStaged(hyleon::pgwire::DomainRegistry& registry,
-                                   std::vector<hyleon::pgwire::DomainChange>& changes,
-                                   const hyleon::pgwire::RewriteScope& scope) {
+void CheckDomainDefinitionIsStaged(::hyleon::pgwire::DomainRegistry& registry,
+                                   std::vector<::hyleon::pgwire::DomainChange>& changes,
+                                   const ::hyleon::pgwire::RewriteScope& scope) {
   REQUIRE(
       (RewriteDomainSql("CREATE DOMAIN posint AS integer CHECK (VALUE > 0)", scope) == "SELECT 1"));
   REQUIRE((changes.size() == 1));
@@ -257,16 +259,17 @@ void CheckDomainDefinitionIsStaged(hyleon::pgwire::DomainRegistry& registry,
            "ALTER TABLE events ADD COLUMN size integer"));
 }
 
-void CheckDomainIsCatalogLocal(hyleon::pgwire::DomainRegistry& registry,
-                               std::vector<hyleon::pgwire::DomainChange>& changes) {
-  const hyleon::pgwire::RewriteScope elsewhere = DomainScope(registry, changes, "another_catalog");
+void CheckDomainIsCatalogLocal(::hyleon::pgwire::DomainRegistry& registry,
+                               std::vector<::hyleon::pgwire::DomainChange>& changes) {
+  const ::hyleon::pgwire::RewriteScope elsewhere =
+      DomainScope(registry, changes, "another_catalog");
   REQUIRE((RewriteDomainSql("ALTER TABLE events ADD COLUMN size posint", elsewhere) ==
            "ALTER TABLE events ADD COLUMN size posint"));
 }
 
-void CheckDomainDropIsStaged(hyleon::pgwire::DomainRegistry& registry,
-                             std::vector<hyleon::pgwire::DomainChange>& changes,
-                             const hyleon::pgwire::RewriteScope& scope) {
+void CheckDomainDropIsStaged(::hyleon::pgwire::DomainRegistry& registry,
+                             std::vector<::hyleon::pgwire::DomainChange>& changes,
+                             const ::hyleon::pgwire::RewriteScope& scope) {
   REQUIRE((RewriteDomainSql("DROP DOMAIN posint", scope) == "SELECT 1"));
   REQUIRE((changes.size() == 1));
   REQUIRE(changes.at(0).drop);
@@ -278,9 +281,9 @@ void CheckDomainDropIsStaged(hyleon::pgwire::DomainRegistry& registry,
            "ALTER TABLE events ADD COLUMN size posint"));
 }
 
-void CheckMissingDomainDropIsHarmless(hyleon::pgwire::DomainRegistry& registry,
-                                      std::vector<hyleon::pgwire::DomainChange>& changes,
-                                      const hyleon::pgwire::RewriteScope& scope) {
+void CheckMissingDomainDropIsHarmless(::hyleon::pgwire::DomainRegistry& registry,
+                                      std::vector<::hyleon::pgwire::DomainChange>& changes,
+                                      const ::hyleon::pgwire::RewriteScope& scope) {
   REQUIRE((RewriteDomainSql("DROP DOMAIN IF EXISTS posint", scope) == "SELECT 1"));
   REQUIRE((changes.size() == 1));
   REQUIRE(!registry.Apply(changes.at(0)).has_value());
@@ -291,18 +294,18 @@ void CheckMissingDomainDropIsHarmless(hyleon::pgwire::DomainRegistry& registry,
   changes.clear();
 }
 
-void CheckReplayedChangesAreRevertible(hyleon::pgwire::DomainRegistry& registry) {
-  REQUIRE(!registry.Apply(hyleon::pgwire::DomainChange{"psql_domain", "posint", "integer", false})
+void CheckReplayedChangesAreRevertible(::hyleon::pgwire::DomainRegistry& registry) {
+  REQUIRE(!registry.Apply(::hyleon::pgwire::DomainChange{"psql_domain", "posint", "integer", false})
                .has_value());
-  const hyleon::pgwire::DomainChange revert{"psql_domain", "posint", "integer", false};
+  const ::hyleon::pgwire::DomainChange revert{"psql_domain", "posint", "integer", false};
   registry.Revert(revert, std::nullopt);
   REQUIRE((registry.Size() == 0));
 }
 
 void CheckDomainTypes() {
-  hyleon::pgwire::DomainRegistry registry;
-  std::vector<hyleon::pgwire::DomainChange> changes;
-  const hyleon::pgwire::RewriteScope scope = DomainScope(registry, changes, "psql_domain");
+  ::hyleon::pgwire::DomainRegistry registry;
+  std::vector<::hyleon::pgwire::DomainChange> changes;
+  const ::hyleon::pgwire::RewriteScope scope = DomainScope(registry, changes, "psql_domain");
 
   CheckDomainDefinitionIsStaged(registry, changes, scope);
   CheckDomainIsCatalogLocal(registry, changes);
@@ -312,24 +315,25 @@ void CheckDomainTypes() {
 }
 
 void CheckDomainRegistryBound() {
-  hyleon::pgwire::DomainRegistry registry;
+  ::hyleon::pgwire::DomainRegistry registry;
   const size_t overflow = 8;
-  for (size_t index = 0; index < hyleon::pgwire::DomainRegistry::kMaxEntries + overflow; index++) {
-    registry.Apply(hyleon::pgwire::DomainChange{"hyleon", "domain_" + std::to_string(index),
-                                                "integer", false});
+  for (size_t index = 0; index < ::hyleon::pgwire::DomainRegistry::kMaxEntries + overflow;
+       index++) {
+    registry.Apply(::hyleon::pgwire::DomainChange{"hyleon", "domain_" + std::to_string(index),
+                                                  "integer", false});
   }
-  REQUIRE((registry.Size() == hyleon::pgwire::DomainRegistry::kMaxEntries));
+  REQUIRE((registry.Size() == ::hyleon::pgwire::DomainRegistry::kMaxEntries));
   REQUIRE(!registry.Find("hyleon", "domain_0").has_value());
-  REQUIRE(registry
-              .Find("hyleon",
-                    "domain_" +
-                        std::to_string(hyleon::pgwire::DomainRegistry::kMaxEntries + overflow - 1))
-              .has_value());
+  REQUIRE(
+      registry
+          .Find("hyleon", "domain_" + std::to_string(::hyleon::pgwire::DomainRegistry::kMaxEntries +
+                                                     overflow - 1))
+          .has_value());
 }
 
 std::string Scalar(duckdb::Connection& connection, const std::string& sql) {
   auto result = connection.Query(sql);
-  if (hyleon::pgwire::Failed(result.get()) || result->RowCount() == 0) {
+  if (::hyleon::common::failure::Failed(result.get()) || result->RowCount() == 0) {
     return {};
   }
   return result->Collection().GetValue(0, 0).ToString();
@@ -372,7 +376,7 @@ void CheckDomainSessionLifetime(CatalogSessionFixture& fixture) {
   RunDomainStatement(peer, "CREATE TABLE domain_dropped_probe(x kept_domain)", false);
   REQUIRE(!TableExists(fixture.connection, "domain_dropped_probe"));
 
-  hyleon::pgwire::ParseMessage unexecuted;
+  ::hyleon::pgwire::ParseMessage unexecuted;
   unexecuted.name = "unexecuted_domain";
   unexecuted.sql = "CREATE DOMAIN unexecuted_domain AS integer";
   peer.sink.Reset();
@@ -407,7 +411,7 @@ void CheckSerialAliasRejected(CatalogSessionFixture& fixture, CatalogSessionFixt
   peer.session->SimpleQuery(create, peer.sink);
   INFO(create);
   INFO(peer.sink.ErrorMessage());
-  REQUIRE((peer.sink.ErrorSqlState() == hyleon::pgwire::sqlstate::FEATURE_NOT_SUPPORTED));
+  REQUIRE((peer.sink.ErrorSqlState() == ::hyleon::common::failure::sqlstate::kFeatureNotSupported));
   REQUIRE((peer.sink.ErrorMessage().find(alias) != std::string::npos));
   REQUIRE((peer.sink.ErrorMessage().find("CREATE SEQUENCE") != std::string::npos));
   REQUIRE((peer.sink.ErrorMessage().find("nextval") != std::string::npos));
@@ -421,7 +425,7 @@ void CheckSerialAliasRejected(CatalogSessionFixture& fixture, CatalogSessionFixt
   peer.session->SimpleQuery(alter, peer.sink);
   INFO(alter);
   INFO(peer.sink.ErrorMessage());
-  REQUIRE((peer.sink.ErrorSqlState() == hyleon::pgwire::sqlstate::FEATURE_NOT_SUPPORTED));
+  REQUIRE((peer.sink.ErrorSqlState() == ::hyleon::common::failure::sqlstate::kFeatureNotSupported));
   REQUIRE((peer.sink.ErrorMessage().find(alias) != std::string::npos));
   REQUIRE((peer.sink.ErrorMessage().find("nextval") != std::string::npos));
   std::string count_query =
@@ -445,8 +449,8 @@ void CheckSerialFamilyRejected(CatalogSessionFixture& fixture) {
     CheckSerialAliasRejected(fixture, peer, alias);
   }
 
-  const hyleon::pgwire::RewriteScope scope{"hyleon"};
-  REQUIRE((hyleon::pgwire::RewritePostgresSql(
+  const ::hyleon::pgwire::RewriteScope scope{"hyleon"};
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql(
                "CREATE TABLE serial_rewrite_probe (a inet, b character varying)", scope) ==
            "CREATE TABLE serial_rewrite_probe (a varchar, b varchar varying)"));
 }
@@ -455,10 +459,10 @@ void CheckSerialFamilyRejected(CatalogSessionFixture& fixture) {
 
 namespace {
 
-class FixtureDisplaySource final : public hyleon::pgwire::CatalogDisplaySource {
+class FixtureDisplaySource final : public ::hyleon::pgwire::CatalogDisplaySource {
 public:
-  static hyleon::pgwire::DatasetMeasurement DisplayMeasurement() {
-    hyleon::pgwire::DatasetMeasurement measurement;
+  static ::hyleon::pgwire::DatasetMeasurement DisplayMeasurement() {
+    ::hyleon::pgwire::DatasetMeasurement measurement;
     measurement.available = true;
     measurement.row_count = 2;
     measurement.fragments = 1;
@@ -467,9 +471,9 @@ public:
     return measurement;
   }
 
-  std::vector<hyleon::pgwire::RelationDisplay> ListRelations(
+  std::vector<::hyleon::pgwire::RelationDisplay> ListRelations(
       [[maybe_unused]] duckdb::ClientContext& context) override {
-    hyleon::pgwire::RelationDisplay database;
+    ::hyleon::pgwire::RelationDisplay database;
     database.object_type = "database";
     database.catalog_name = "hyleon_catalog";
     database.object_name = "hyleon_catalog";
@@ -477,7 +481,7 @@ public:
     database.location = "/tmp/hyleon_catalog";
     database.storage = "local";
     database.ownership = "managed";
-    hyleon::pgwire::RelationDisplay row;
+    ::hyleon::pgwire::RelationDisplay row;
     row.object_type = "table";
     row.catalog_name = "hyleon_catalog";
     row.schema_name = "main";
@@ -488,14 +492,14 @@ public:
     return {database, row};
   }
 
-  std::vector<hyleon::pgwire::TableColumnDisplay> ListDroppedTableColumns(
+  std::vector<::hyleon::pgwire::TableColumnDisplay> ListDroppedTableColumns(
       [[maybe_unused]] duckdb::ClientContext& context) override {
     return {};
   }
 
-  std::vector<hyleon::pgwire::ColumnStatisticDisplay> ListColumnStatistics(
+  std::vector<::hyleon::pgwire::ColumnStatisticDisplay> ListColumnStatistics(
       [[maybe_unused]] duckdb::ClientContext& context) override {
-    hyleon::pgwire::ColumnStatisticDisplay row;
+    ::hyleon::pgwire::ColumnStatisticDisplay row;
     row.catalog_name = "hyleon_catalog";
     row.schema_name = "main";
     row.table_name = "display_probe";
@@ -511,38 +515,39 @@ public:
     return {row};
   }
 
-  hyleon::pgwire::DatasetMeasurement MeasureRelation(
+  ::hyleon::pgwire::DatasetMeasurement MeasureRelation(
       [[maybe_unused]] duckdb::ClientContext& context, int64_t relation_oid) override {
-    return relation_oid == 1 ? DisplayMeasurement() : hyleon::pgwire::DatasetMeasurement();
+    return relation_oid == 1 ? DisplayMeasurement() : ::hyleon::pgwire::DatasetMeasurement();
   }
 
-  hyleon::pgwire::DatasetMeasurement MeasureRelation(
+  ::hyleon::pgwire::DatasetMeasurement MeasureRelation(
       [[maybe_unused]] duckdb::ClientContext& context, const std::string& relation_name,
       [[maybe_unused]] const std::string& default_database) override {
     return relation_name == "main.display_probe" || relation_name == "display_probe"
                ? DisplayMeasurement()
-               : hyleon::pgwire::DatasetMeasurement();
+               : ::hyleon::pgwire::DatasetMeasurement();
   }
 
-  static std::vector<hyleon::pgwire::FragmentDisplay> DisplayFragments() {
-    hyleon::pgwire::FragmentDisplay fragment;
+  static std::vector<::hyleon::pgwire::FragmentDisplay> DisplayFragments() {
+    ::hyleon::pgwire::FragmentDisplay fragment;
     fragment.fragment_id = 1;
     fragment.num_rows = 2;
     fragment.disk_bytes = -1;
     return {fragment};
   }
 
-  std::vector<hyleon::pgwire::FragmentDisplay> ListFragments(
+  std::vector<::hyleon::pgwire::FragmentDisplay> ListFragments(
       [[maybe_unused]] duckdb::ClientContext& context, int64_t relation_oid) override {
-    return relation_oid == 1 ? DisplayFragments() : std::vector<hyleon::pgwire::FragmentDisplay>();
+    return relation_oid == 1 ? DisplayFragments()
+                             : std::vector<::hyleon::pgwire::FragmentDisplay>();
   }
 
-  std::vector<hyleon::pgwire::FragmentDisplay> ListFragments(
+  std::vector<::hyleon::pgwire::FragmentDisplay> ListFragments(
       [[maybe_unused]] duckdb::ClientContext& context, const std::string& relation_name,
       [[maybe_unused]] const std::string& default_database) override {
     return relation_name == "main.display_probe" || relation_name == "display_probe"
                ? DisplayFragments()
-               : std::vector<hyleon::pgwire::FragmentDisplay>();
+               : std::vector<::hyleon::pgwire::FragmentDisplay>();
   }
 
   int64_t MeasureTotalBytes([[maybe_unused]] duckdb::ClientContext& context,
@@ -584,10 +589,10 @@ public:
 
 struct ScopedDisplaySource {
   ScopedDisplaySource() {
-    hyleon::pgwire::SetCatalogDisplaySource(std::make_shared<FixtureDisplaySource>());
+    ::hyleon::pgwire::SetCatalogDisplaySource(std::make_shared<FixtureDisplaySource>());
   }
   ~ScopedDisplaySource() {
-    hyleon::pgwire::SetCatalogDisplaySource(nullptr);
+    ::hyleon::pgwire::SetCatalogDisplaySource(nullptr);
   }
   ScopedDisplaySource(const ScopedDisplaySource&) = delete;
   ScopedDisplaySource& operator=(const ScopedDisplaySource&) = delete;
@@ -833,7 +838,7 @@ constexpr auto kCatalogChecks = std::to_array<CatalogCheck>({
 });
 
 std::string RewriteCopyDefault(std::string_view sql) {
-  return hyleon::pgwire::RewritePostgresSql(sql, hyleon::pgwire::RewriteScope{"hyleon"});
+  return ::hyleon::pgwire::RewritePostgresSql(sql, ::hyleon::pgwire::RewriteScope{"hyleon"});
 }
 
 void CheckCopyHeaderDefault() {
@@ -903,67 +908,69 @@ void CheckCopyOptionForms() {
 
 void CheckCurrentSettingLiteral() {
   const std::map<std::string, std::string, std::less<>> settings = {{"application_name", "pro'be"}};
-  const hyleon::pgwire::RewriteScope scope{"hyleon", &settings};
-  REQUIRE((hyleon::pgwire::RewritePostgresSql("SELECT current_setting('application_name')",
-                                              scope) == "SELECT 'pro''be'"));
-  REQUIRE((hyleon::pgwire::RewritePostgresSql("SELECT current_setting('application_name", scope) ==
-           "SELECT current_setting('application_name"));
-  REQUIRE((hyleon::pgwire::RewritePostgresSql("SELECT current_setting(E'application_name')",
-                                              scope) == "SELECT 'pro''be'"));
-  REQUIRE((hyleon::pgwire::RewritePostgresSql("SELECT current_setting(E'application\\x5fname')",
-                                              scope) == "SELECT 'pro''be'"));
+  const ::hyleon::pgwire::RewriteScope scope{"hyleon", &settings};
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql("SELECT current_setting('application_name')",
+                                                scope) == "SELECT 'pro''be'"));
+  REQUIRE(
+      (::hyleon::pgwire::RewritePostgresSql("SELECT current_setting('application_name", scope) ==
+       "SELECT current_setting('application_name"));
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql("SELECT current_setting(E'application_name')",
+                                                scope) == "SELECT 'pro''be'"));
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql("SELECT current_setting(E'application\\x5fname')",
+                                                scope) == "SELECT 'pro''be'"));
 }
 
 void CheckParenPairsThroughTheSharedTable() {
-  const hyleon::pgwire::RewriteScope scope{"hyleon"};
-  REQUIRE((hyleon::pgwire::RewritePostgresSql(
+  const ::hyleon::pgwire::RewriteScope scope{"hyleon"};
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql(
                "CREATE TABLE typed_probe (a inet(3), b character varying(12))", scope) ==
            "CREATE TABLE typed_probe (a varchar(3), b varchar(12))"));
-  REQUIRE(
-      (hyleon::pgwire::RewritePostgresSql("CREATE TABLE typed_nested (a character varying((3)))",
-                                          scope) == "CREATE TABLE typed_nested (a varchar((3)))"));
-  REQUIRE((hyleon::pgwire::RewritePostgresSql("CREATE DOMAIN code AS character varying(12)",
-                                              scope) == "SELECT 1"));
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql(
+               "CREATE TABLE typed_nested (a character varying((3)))", scope) ==
+           "CREATE TABLE typed_nested (a varchar((3)))"));
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql("CREATE DOMAIN code AS character varying(12)",
+                                                scope) == "SELECT 1"));
 
   const std::string unbalanced = "CREATE TABLE typed_open (a character varying(12";
-  const std::string once = hyleon::pgwire::RewritePostgresSql(unbalanced, scope);
+  const std::string once = ::hyleon::pgwire::RewritePostgresSql(unbalanced, scope);
   REQUIRE((once == "CREATE TABLE typed_open (a varchar(12"));
-  REQUIRE((hyleon::pgwire::RewritePostgresSql(once, scope) == once));
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql(once, scope) == once));
 }
 
 void CheckInsertPairsThroughTheSharedTable() {
-  const hyleon::pgwire::RewriteScope scope{"hyleon"};
+  const ::hyleon::pgwire::RewriteScope scope{"hyleon"};
   const std::string nested =
       "INSERT INTO t (id, v) VALUES ((SELECT max(x) FROM s), 1) ON CONFLICT (id) DO NOTHING";
-  const std::string rewritten = hyleon::pgwire::RewritePostgresSql(nested, scope);
+  const std::string rewritten = ::hyleon::pgwire::RewritePostgresSql(nested, scope);
   REQUIRE((rewritten.rfind("MERGE INTO", 0) == 0));
   REQUIRE((rewritten.find("hyleon_src (\"id\", \"v\")") != std::string::npos));
 
   const std::string unbalanced = "INSERT INTO t (id, v VALUES (1, 2) ON CONFLICT (id) DO NOTHING";
-  REQUIRE((hyleon::pgwire::RewritePostgresSql(unbalanced, scope) == unbalanced));
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql(unbalanced, scope) == unbalanced));
 }
 
 void CheckMergeKeysPairThroughTheSharedTable() {
-  hyleon::pgwire::RewriteScope scope{"hyleon"};
+  ::hyleon::pgwire::RewriteScope scope{"hyleon"};
   scope.table_columns = [](const std::string&) { return std::vector<std::string>{"id", "v"}; };
   const std::string nested = "INSERT INTO merged (id, v) VALUES (1, 2) ON CONFLICT (id) DO NOTHING";
-  const std::string rewritten = hyleon::pgwire::RewritePostgresSql(nested, scope);
+  const std::string rewritten = ::hyleon::pgwire::RewritePostgresSql(nested, scope);
   REQUIRE((rewritten.rfind("MERGE INTO", 0) == 0));
   REQUIRE((rewritten.find("ON (merged.\"id\" = hyleon_src.\"id\")") != std::string::npos));
 
   const std::string unbalanced =
       "INSERT INTO merged (id, v) VALUES (1, 2) ON CONFLICT (id DO NOTHING";
-  REQUIRE((hyleon::pgwire::RewritePostgresSql(unbalanced, scope) == unbalanced));
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql(unbalanced, scope) == unbalanced));
 }
 
 void CheckSettingValuePairsThroughTheSharedTable() {
   const std::map<std::string, std::string, std::less<>> settings = {{"application_name", "probe"}};
-  const hyleon::pgwire::RewriteScope scope{"hyleon", &settings};
-  REQUIRE((hyleon::pgwire::RewritePostgresSql(
+  const ::hyleon::pgwire::RewriteScope scope{"hyleon", &settings};
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql(
                "SELECT current_setting('application_name'), current_setting('other')", scope) ==
            "SELECT 'probe', current_setting('other')"));
-  REQUIRE((hyleon::pgwire::RewritePostgresSql("SELECT current_setting('application_name'", scope) ==
-           "SELECT current_setting('application_name'"));
+  REQUIRE(
+      (::hyleon::pgwire::RewritePostgresSql("SELECT current_setting('application_name'", scope) ==
+       "SELECT current_setting('application_name'"));
 }
 
 void CheckInstallRefused() {
@@ -975,7 +982,7 @@ void CheckInstallRefused() {
   REQUIRE((!shadow->HasError()));
 
   std::string error;
-  REQUIRE(!hyleon::pgwire::InstallCatalogCompatibility(probe, "hyleon", error));
+  REQUIRE(!::hyleon::pgwire::InstallCatalogCompatibility(probe, "hyleon", error));
   REQUIRE(!error.empty());
   REQUIRE((error.find("duckdb_functions") != std::string::npos));
 }

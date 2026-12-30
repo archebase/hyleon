@@ -1,12 +1,13 @@
-#include "catalog_internal.hpp"
-#include "fragment_cache_internal.hpp"
+#include "duckdb/hyleon/storage/lance/catalog/display_cache.hpp"
+#include "hyleon/common/detail/internal_names.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/pgwire/catalog_internal.hpp"
+
+#include "hyleon/pgwire/catalog_display.hpp"
 #include "pg_compat_fixture.hpp"
-#include "pgwire/catalog_display.hpp"
-#include "pgwire/internal_catalog.hpp"
 
 #include <cstdint>
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -15,28 +16,31 @@
 #include "catch.hpp"
 
 #include "duckdb.hpp"
-#include "metadata/metadata_store.hpp"
+#include "duckdb/hyleon/storage/lance/catalog/display.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
+using namespace ::hyleon::common::detail;
+using namespace ::hyleon::metadata;
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::metadata::CatalogInfo;
-using hyleon::metadata::CatalogOwnership;
-using hyleon::metadata::CatalogStorage;
-using hyleon::metadata::MetadataBackend;
-using hyleon::metadata::MetadataConfig;
-using hyleon::metadata::MetadataStore;
-using hyleon::metadata::SchemaInfo;
-using hyleon::metadata::TableInfo;
-using hyleon::metadata::TableUpdateResult;
-using hyleon::metadata::WriteResult;
-using hyleon::pgwire::CatalogDisplaySource;
-using hyleon::pgwire::FragmentCacheWriteOutcome;
-using hyleon::pgwire::FragmentDisplay;
-using hyleon::pgwire::WriteFragmentCacheWithCas;
+using ::duckdb::hyleon::storage::lance::catalog::FragmentCacheWriteOutcome;
+using ::duckdb::hyleon::storage::lance::catalog::WriteFragmentCacheWithCas;
+using ::hyleon::metadata::CatalogInfo;
+using ::hyleon::metadata::CatalogOwnership;
+using ::hyleon::metadata::CatalogStorage;
+using ::hyleon::metadata::MetadataBackend;
+using ::hyleon::metadata::MetadataConfig;
+using ::hyleon::metadata::MetadataStore;
+using ::hyleon::metadata::SchemaInfo;
+using ::hyleon::metadata::TableInfo;
+using ::hyleon::metadata::WriteResult;
+using ::hyleon::pgwire::CatalogDisplaySource;
+using ::hyleon::pgwire::FragmentDisplay;
 
 duckdb::unique_ptr<duckdb::QueryResult> RunSql(duckdb::Connection& connection,
                                                const std::string& sql) {
-  auto result = connection.Query(hyleon::internal::QualifyHelperSql(sql));
+  auto result = connection.Query(::hyleon::common::detail::QualifyHelperSql(sql));
   if (result == nullptr || result->HasError()) {
     FAIL("statement failed: " << sql << ": "
                               << (result == nullptr ? std::string("no result")
@@ -78,14 +82,14 @@ struct FragmentsFixture {
     MetadataConfig config;
     config.backend = MetadataBackend::Duckdb;
     config.path = (directory / "metadata.duckdb").string();
-    store = hyleon::metadata::CreateMetadataStore(config);
+    store = ::hyleon::metadata::CreateMetadataStore(config);
     store->Initialize();
     RunSql(connection(),
            "SET hyleon_metadata_path = '" + (directory / "metadata.duckdb").string() + "'");
   }
 
   ~FragmentsFixture() {
-    hyleon::pgwire::SetCatalogDisplaySource(nullptr);
+    ::hyleon::pgwire::SetCatalogDisplaySource(nullptr);
     store.reset();
     std::error_code error;
     std::filesystem::remove_all(directory, error);
@@ -109,13 +113,13 @@ struct FragmentsFixture {
     SchemaInfo schema;
     REQUIRE((store->CreateSchema(catalog.id, "main", "main", schema) == WriteResult::Changed));
     const std::string dataset = (std::filesystem::path(HYLEON_TEST_SOURCE_DIR) /
-                                 "src/physical_ai/lance/test/data/test_data.lance")
+                                 "src/storage/lance/test/data/test_data.lance")
                                     .string();
     REQUIRE(
         (store->CreateTable(schema.id, "events", dataset, "s1", table) == WriteResult::Changed));
   }
 
-  hyleon::pgwire::testing::CatalogCompatFixture compat;
+  ::hyleon::testing::CatalogCompatFixture compat;
   std::filesystem::path directory =
       std::filesystem::temp_directory_path() / "hyleon_pgwire_catalog_fragments_test";
   std::unique_ptr<MetadataStore> store;
@@ -128,15 +132,15 @@ TEST_CASE("the metadata display caches fragments and rebuilds on version change"
   FragmentsFixture fixture;
   TableInfo table;
   fixture.CreateTable(CatalogOwnership::Managed, "fragments_catalog", table);
-  auto source = hyleon::pgwire::CreateMetadataCatalogDisplaySource();
-  hyleon::pgwire::SetCatalogDisplaySource(source);
+  auto source = duckdb::hyleon::storage::lance::catalog::CreateMetadataCatalogDisplaySource();
+  ::hyleon::pgwire::SetCatalogDisplaySource(source);
 
   auto rebuilt = ListFragments(fixture.connection(), *source, table.id);
   REQUIRE(!rebuilt.empty());
   TableInfo cached;
   REQUIRE(fixture.store->GetTableById(table.id, cached));
   REQUIRE((cached.fragments_version > 0));
-  REQUIRE((cached.catalog_fragments_json == hyleon::pgwire::SerializeFragmentsJson(rebuilt)));
+  REQUIRE((cached.catalog_fragments_json == ::hyleon::pgwire::SerializeFragmentsJson(rebuilt)));
   const int64_t latest = cached.fragments_version;
 
   const std::string sentinel = R"([{"fragment_id":42,"num_rows":7,"disk_bytes":99}])";
@@ -164,7 +168,7 @@ TEST_CASE("the metadata display caches fragments and rebuilds on version change"
   REQUIRE((after_rebuild.fragments_version == latest));
   REQUIRE((after_rebuild.catalog_fragments_json != sentinel));
   REQUIRE((after_rebuild.catalog_fragments_json ==
-           hyleon::pgwire::SerializeFragmentsJson(rebuilt_again)));
+           ::hyleon::pgwire::SerializeFragmentsJson(rebuilt_again)));
 
   const std::string unknown = R"([{"fragment_id":7,"num_rows":null,"disk_bytes":null}])";
   REQUIRE((fixture.store->UpdateTableCatalogFragments(table.id, unknown, latest, latest) ==
@@ -247,8 +251,8 @@ TEST_CASE("fragment cache CAS resolves conflicts and missing tables", "[pgwire_c
   REQUIRE((missing.fragments[0].fragment_id == 2));
   REQUIRE((missing.json == refreshed));
 
-  auto source = hyleon::pgwire::CreateMetadataCatalogDisplaySource();
-  hyleon::pgwire::SetCatalogDisplaySource(source);
+  auto source = duckdb::hyleon::storage::lance::catalog::CreateMetadataCatalogDisplaySource();
+  ::hyleon::pgwire::SetCatalogDisplaySource(source);
   auto manifest = ListFragments(fixture.connection(), *source, dropped.id);
   REQUIRE(!manifest.empty());
   TableInfo dropped_after;
@@ -262,8 +266,8 @@ TEST_CASE("a fragment cache entry that is not a JSON array reads as no fragments
   FragmentsFixture fixture;
   TableInfo table;
   fixture.CreateTable(CatalogOwnership::Managed, "invalid_fragments_catalog", table);
-  auto source = hyleon::pgwire::CreateMetadataCatalogDisplaySource();
-  hyleon::pgwire::SetCatalogDisplaySource(source);
+  auto source = duckdb::hyleon::storage::lance::catalog::CreateMetadataCatalogDisplaySource();
+  ::hyleon::pgwire::SetCatalogDisplaySource(source);
   auto rebuilt = ListFragments(fixture.connection(), *source, table.id);
   REQUIRE(!rebuilt.empty());
   TableInfo cached;
@@ -298,8 +302,8 @@ TEST_CASE("a fragment cache entry that is not a JSON array reads as no fragments
 
 TEST_CASE("a fragment cache refresh failure is reported", "[pgwire_catalog_compat]") {
   FragmentsFixture fixture;
-  auto source = hyleon::pgwire::CreateMetadataCatalogDisplaySource();
-  hyleon::pgwire::SetCatalogDisplaySource(source);
+  auto source = duckdb::hyleon::storage::lance::catalog::CreateMetadataCatalogDisplaySource();
+  ::hyleon::pgwire::SetCatalogDisplaySource(source);
   CatalogInfo catalog;
   REQUIRE((fixture.store->CreateCatalog("missing_catalog",
                                         (fixture.directory / "missing_lake").string(),
@@ -318,8 +322,8 @@ TEST_CASE("a fragment cache refresh failure is reported", "[pgwire_catalog_compa
 TEST_CASE("pg_attribute numbers the columns of a dropped table from one",
           "[pgwire_catalog_compat]") {
   FragmentsFixture fixture;
-  auto source = hyleon::pgwire::CreateMetadataCatalogDisplaySource();
-  hyleon::pgwire::SetCatalogDisplaySource(source);
+  auto source = duckdb::hyleon::storage::lance::catalog::CreateMetadataCatalogDisplaySource();
+  ::hyleon::pgwire::SetCatalogDisplaySource(source);
   CatalogInfo catalog;
   REQUIRE((fixture.store->CreateCatalog("dropped_columns_catalog",
                                         (fixture.directory / "dropped_lake").string(),
@@ -351,11 +355,11 @@ TEST_CASE("pg_attribute numbers the columns of a dropped table from one",
 
 TEST_CASE("an index oid measures bytes only and lists no fragments", "[pgwire_catalog_compat]") {
   FragmentsFixture fixture;
-  auto source = hyleon::pgwire::CreateMetadataCatalogDisplaySource();
-  hyleon::pgwire::SetCatalogDisplaySource(source);
+  auto source = duckdb::hyleon::storage::lance::catalog::CreateMetadataCatalogDisplaySource();
+  ::hyleon::pgwire::SetCatalogDisplaySource(source);
   TableInfo table;
   fixture.CreateTable(CatalogOwnership::Managed, "index_display_catalog", table);
-  hyleon::metadata::IndexInfo index;
+  ::hyleon::metadata::IndexInfo index;
   index.table_id = table.id;
   index.name = "events_id_idx";
   index.index_type = "BTREE";
@@ -365,9 +369,9 @@ TEST_CASE("an index oid measures bytes only and lists no fragments", "[pgwire_ca
   REQUIRE((fixture.store->CreateIndex(index, index) == WriteResult::Changed));
   REQUIRE((fixture.store->UpdateIndex(index.id, 42, 4096, "{}", index.version) ==
            WriteResult::Changed));
-  const int64_t index_oid = hyleon::pgwire::kHyleonIndexOidBase + index.id;
+  const int64_t index_oid = ::hyleon::pgwire::kHyleonIndexOidBase + index.id;
 
-  hyleon::pgwire::DatasetMeasurement by_name;
+  ::hyleon::pgwire::DatasetMeasurement by_name;
   int64_t total = 0;
   int64_t reclaimable = 0;
   std::vector<FragmentDisplay> fragments;

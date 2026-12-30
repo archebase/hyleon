@@ -1,5 +1,5 @@
 #include "duckdb.hpp"
-#include "pgwire/session.hpp"
+#include "hyleon/pgwire/session.hpp"
 
 #include <array>
 #include <cstddef>
@@ -10,13 +10,14 @@
 
 #include "catch.hpp"
 #include "pgwire_test_support.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::Deployment;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::Run;
-using hyleon::pgwire::testing::SessionOptionsFor;
+using ::hyleon::testing::Deployment;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::Run;
+using ::hyleon::testing::SessionOptionsFor;
 
 struct TextCase {
   const char* name;
@@ -103,7 +104,7 @@ class TextSession {
 public:
   explicit TextSession(const std::string& timezone = "UTC") {
     REQUIRE(Run(deployment_, "ATTACH ':memory:' AS hyleon"));
-    session_ = hyleon::pgwire::testing::StartSession(
+    session_ = ::hyleon::testing::StartSession(
         deployment_.database, SessionOptionsFor(deployment_.default_catalog, "hyleon", timezone),
         "hyleon_types_text", sink_);
     REQUIRE((session_ != nullptr));
@@ -149,7 +150,7 @@ public:
 private:
   Deployment deployment_;
   RecordingSink sink_;
-  std::unique_ptr<hyleon::pgwire::Session> session_;
+  std::unique_ptr<::hyleon::pgwire::Session> session_;
 };
 
 }

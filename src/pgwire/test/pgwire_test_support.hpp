@@ -12,10 +12,11 @@
 #include <vector>
 
 #include "duckdb.hpp"
-#include "pgwire/binary.hpp"
-#include "pgwire/session.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "hyleon/pgwire/session.hpp"
+using namespace ::hyleon::pgwire;
 
-namespace hyleon::pgwire::testing {
+namespace hyleon::testing {
 
 template <typename Deployment>
 bool Run(Deployment& deployment, const std::string& sql) {
@@ -432,7 +433,7 @@ public:
 
   std::string Parse(const std::string& name, const std::string& sql) {
     RecordingSink sink;
-    hyleon::pgwire::ParseMessage message;
+    ::hyleon::pgwire::ParseMessage message;
     message.name = name;
     message.sql = sql;
     session_->Parse(message, sink);
@@ -441,7 +442,7 @@ public:
 
   std::string Bind(const std::string& portal, const std::string& statement) {
     RecordingSink sink;
-    hyleon::pgwire::BindMessage message;
+    ::hyleon::pgwire::BindMessage message;
     message.portal = portal;
     message.statement = statement;
     session_->Bind(message, sink);
@@ -450,7 +451,7 @@ public:
 
   std::string Execute(const std::string& portal) {
     RecordingSink sink;
-    hyleon::pgwire::ExecuteMessage message;
+    ::hyleon::pgwire::ExecuteMessage message;
     message.portal = portal;
     session_->Execute(message, sink);
     session_->Sync(sink);

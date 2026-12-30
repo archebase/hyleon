@@ -12,19 +12,21 @@
 
 #include "catch.hpp"
 #include "duckdb.hpp"
-#include "pgwire/binary.hpp"
-#include "pgwire/catalog_compat.hpp"
-#include "pgwire/compatibility_settings.hpp"
-#include "pgwire/session.hpp"
+#include "duckdb/hyleon_extension.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "hyleon/pgwire/buffer.hpp"
+#include "hyleon/pgwire/catalog_compat.hpp"
+#include "hyleon/pgwire/compatibility_settings.hpp"
+#include "hyleon/pgwire/session.hpp"
 #include "pgwire_test_support.hpp"
-#include "physical_ai_extension.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::Session;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::SessionOptionsFor;
-using hyleon::pgwire::testing::StartSession;
+using ::hyleon::pgwire::Session;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::SessionOptionsFor;
+using ::hyleon::testing::StartSession;
 
 constexpr std::string_view kShowAllParameterNames = R"PG_SETTINGS(
 allow_in_place_tablespaces
@@ -408,20 +410,21 @@ struct SettingsDeployment {
   duckdb::Connection connection;
 
   SettingsDeployment() : connection(Open()) {
-    database->LoadStaticExtension<duckdb::PhysicalAiExtension>();
-    auto grammar = connection.Query("SET active_grammar_extensions = ['physical_ai']");
+    database->LoadStaticExtension<duckdb::HyleonExtension>();
+    auto grammar = connection.Query("SET active_grammar_extensions = ['hyleon']");
     REQUIRE((grammar != nullptr && !grammar->HasError()));
     auto attached = connection.Query("ATTACH ':memory:' AS hyleon");
     REQUIRE((attached != nullptr));
     REQUIRE((!attached->HasError()));
     std::string error;
-    const bool installed = hyleon::pgwire::InstallCatalogCompatibility(connection, "hyleon", error);
+    const bool installed =
+        ::hyleon::pgwire::InstallCatalogCompatibility(connection, "hyleon", error);
     INFO(error);
     REQUIRE(installed);
   }
 
   duckdb::DuckDB& Open() {
-    hyleon::pgwire::RegisterCompatibilitySettings(config);
+    ::hyleon::pgwire::RegisterCompatibilitySettings(config);
     config.options.maximum_threads = 2;
     database = duckdb::make_shared_ptr<duckdb::DuckDB>(nullptr, &config);
     return *database;
@@ -491,9 +494,9 @@ std::optional<std::string> FirstCellOf(Session& session, std::string_view sql) {
   return values.empty() ? std::nullopt : values[0];
 }
 
-class CaptureSink final : public hyleon::pgwire::MessageSink {
+class CaptureSink final : public ::hyleon::pgwire::MessageSink {
 public:
-  void Send(hyleon::pgwire::Buffer& messages) override {
+  void Send(::hyleon::pgwire::Buffer& messages) override {
     data_.append(messages.Data());
     messages.Clear();
   }
@@ -537,7 +540,7 @@ ShowAllResult ShowAll(Session& session) {
   std::size_t position = 0;
   while (position + 5 <= data.size()) {
     const char kind = data[position];
-    const uint32_t length = hyleon::pgwire::ReadBigEndianUInt32(data, position + 1);
+    const uint32_t length = ::hyleon::pgwire::ReadBigEndianUInt32(data, position + 1);
     if (length < 4 || position + 1 + static_cast<std::size_t>(length) > data.size()) {
       break;
     }
@@ -545,7 +548,7 @@ ShowAllResult ShowAll(Session& session) {
     const std::size_t end = position + 1 + static_cast<std::size_t>(length);
     position = end;
     if (kind == 'T') {
-      const uint16_t columns = hyleon::pgwire::ReadBigEndianUInt16(data, payload);
+      const uint16_t columns = ::hyleon::pgwire::ReadBigEndianUInt16(data, payload);
       result.columns = columns;
       std::size_t field_at = payload + 2;
       for (uint16_t index = 0; index < columns && field_at < end; index++) {
@@ -557,11 +560,11 @@ ShowAllResult ShowAll(Session& session) {
         field_at = name_end + 1 + 18;
       }
     } else if (kind == 'D') {
-      const uint16_t columns = hyleon::pgwire::ReadBigEndianUInt16(data, payload);
+      const uint16_t columns = ::hyleon::pgwire::ReadBigEndianUInt16(data, payload);
       std::size_t field_at = payload + 2;
       std::vector<std::string> row;
       for (uint16_t index = 0; index < columns && field_at + 4 <= end; index++) {
-        const uint32_t size = hyleon::pgwire::ReadBigEndianUInt32(data, field_at);
+        const uint32_t size = ::hyleon::pgwire::ReadBigEndianUInt32(data, field_at);
         field_at += 4;
         if (size == 0xFFFFFFFFU) {
           row.emplace_back();

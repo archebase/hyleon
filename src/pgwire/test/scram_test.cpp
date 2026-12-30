@@ -1,4 +1,4 @@
-#include "pgwire/scram.hpp"
+#include "hyleon/pgwire/scram.hpp"
 
 #include "duckdb/common/typedefs.hpp"
 
@@ -14,18 +14,16 @@
 #include <vector>
 
 #include "catch.hpp"
-#include "pgwire/base64.hpp"
+#include "hyleon/common/text/base64.hpp"
+using namespace ::hyleon::common::text;
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::Base64Decode;
-using hyleon::pgwire::Base64Encode;
-using hyleon::pgwire::ConstantTimeEquals;
-using hyleon::pgwire::GenerateScramVerifier;
-using hyleon::pgwire::ParseScramVerifier;
-using hyleon::pgwire::ScramServer;
-using hyleon::pgwire::ScramVerifier;
-using hyleon::pgwire::VerifyScramPassword;
+using ::hyleon::common::text::Base64Decode;
+using ::hyleon::common::text::Base64Encode;
+using ::hyleon::pgwire::ScramServer;
+using ::hyleon::pgwire::ScramVerifier;
 
 std::vector<uint8_t> Sha256(std::string_view data) {
   std::vector<uint8_t> digest(EVP_MAX_MD_SIZE);

@@ -1,6 +1,6 @@
-#include "pgwire/binary.hpp"
-#include "pgwire/copy.hpp"
-#include "pgwire/session.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "hyleon/pgwire/copy.hpp"
+#include "hyleon/pgwire/session.hpp"
 
 #include "duckdb.hpp"
 
@@ -17,23 +17,24 @@
 
 #include "catch.hpp"
 #include "pgwire_test_support.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::AppendBigEndian16;
-using hyleon::pgwire::AppendBigEndian32;
-using hyleon::pgwire::kCopyBinarySignature;
-using hyleon::pgwire::testing::CatalogDeployment;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::SessionOptionsFor;
+using ::hyleon::pgwire::AppendBigEndian16;
+using ::hyleon::pgwire::AppendBigEndian32;
+using ::hyleon::pgwire::kCopyBinarySignature;
+using ::hyleon::testing::CatalogDeployment;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::SessionOptionsFor;
 
 class CopyOutFixture {
 public:
   explicit CopyOutFixture(std::string name) : name_(std::move(name)) {}
 
-  std::unique_ptr<hyleon::pgwire::Session> Start() {
+  std::unique_ptr<::hyleon::pgwire::Session> Start() {
     RecordingSink started;
-    auto session = hyleon::pgwire::testing::StartSession(
+    auto session = ::hyleon::testing::StartSession(
         deployment_.database, SessionOptionsFor(deployment_.default_catalog, "hyleon"), name_,
         started);
     REQUIRE((session != nullptr));
@@ -216,7 +217,7 @@ TEST_CASE("a text and a CSV COPY render TIMESTAMPTZ in the session timezone", "[
 
   const CatalogDeployment utc_deployment;
   RecordingSink utc_started;
-  auto utc_session = hyleon::pgwire::testing::StartSession(
+  auto utc_session = ::hyleon::testing::StartSession(
       utc_deployment.database, SessionOptionsFor(utc_deployment.default_catalog, "hyleon", "UTC"),
       "hyleon_copy_out_zone_utc", utc_started);
   REQUIRE((utc_session != nullptr));
@@ -234,7 +235,7 @@ TEST_CASE("a text and a CSV COPY render TIMESTAMPTZ in the session timezone", "[
 
   const CatalogDeployment shanghai_deployment;
   RecordingSink shanghai_started;
-  auto shanghai_session = hyleon::pgwire::testing::StartSession(
+  auto shanghai_session = ::hyleon::testing::StartSession(
       shanghai_deployment.database,
       SessionOptionsFor(shanghai_deployment.default_catalog, "hyleon", "Asia/Shanghai"),
       "hyleon_copy_out_zone_shanghai", shanghai_started);

@@ -1,18 +1,25 @@
-#include "metadata/metadata_store.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
 #include <bits/waitflags.h>
 #include <sched.h>
 #include <algorithm>
 #include <csignal>
 #include <cstdlib>
-#include "metadata/partition_commit.hpp"
-#include "metadata_internal.hpp"
-#include "metadata_sql.hpp"
+#include "detail/ddl.hpp"
+#include "detail/failure.hpp"
+#include "detail/format.hpp"
+#include "detail/sql_catalog.hpp"
+#include "detail/transaction.hpp"
+#include "hyleon/metadata/metadata_counters.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/metadata/partition_commit.hpp"
 
 #include "duckdb.hpp"
-#include "pgwire/errors.hpp"
-#include "pgwire/transaction_failure.hpp"
-#include "test_support/test_config.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/failure/transaction_failure.hpp"
+#include "hyleon/testing/test_config.hpp"
 
+#include <signal.h>
+#include <stdlib.h>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -43,6 +50,9 @@
 #endif
 #include <unistd.h>
 #include "catch.hpp"
+using namespace ::hyleon::common::failure;
+using namespace ::hyleon::metadata;
+using namespace ::hyleon::testing;
 
 #endif
 
@@ -56,25 +66,25 @@ void Stamp(const char* stage) {
             << std::flush;
 }
 
-using hyleon::metadata::CatalogInfo;
-using hyleon::metadata::CatalogOwnership;
-using hyleon::metadata::CatalogStorage;
-using hyleon::metadata::IndexInfo;
-using hyleon::metadata::MetadataBackend;
-using hyleon::metadata::MetadataConfig;
-using hyleon::metadata::MetadataError;
-using hyleon::metadata::MetadataStore;
-using hyleon::metadata::PartitionInfo;
-using hyleon::metadata::PartitionSpecInfo;
-using hyleon::metadata::PrivilegeInfo;
-using hyleon::metadata::RoleInfo;
-using hyleon::metadata::RoleMemberInfo;
-using hyleon::metadata::RoleUpdate;
-using hyleon::metadata::SchemaInfo;
-using hyleon::metadata::StatisticsInfo;
-using hyleon::metadata::TableInfo;
-using hyleon::metadata::TableUpdateResult;
-using hyleon::metadata::WriteResult;
+using ::hyleon::metadata::CatalogInfo;
+using ::hyleon::metadata::CatalogOwnership;
+using ::hyleon::metadata::CatalogStorage;
+using ::hyleon::metadata::IndexInfo;
+using ::hyleon::metadata::MetadataBackend;
+using ::hyleon::metadata::MetadataConfig;
+using ::hyleon::metadata::MetadataError;
+using ::hyleon::metadata::MetadataStore;
+using ::hyleon::metadata::PartitionInfo;
+using ::hyleon::metadata::PartitionSpecInfo;
+using ::hyleon::metadata::PrivilegeInfo;
+using ::hyleon::metadata::RoleInfo;
+using ::hyleon::metadata::RoleMemberInfo;
+using ::hyleon::metadata::RoleUpdate;
+using ::hyleon::metadata::SchemaInfo;
+using ::hyleon::metadata::StatisticsInfo;
+using ::hyleon::metadata::TableInfo;
+using ::hyleon::metadata::TableUpdateResult;
+using ::hyleon::metadata::WriteResult;
 
 std::filesystem::path ScratchDirectory() {
   return std::filesystem::temp_directory_path();
@@ -109,7 +119,7 @@ struct RegistryState {
 
 int64_t Scalar(duckdb::Connection& connection, const std::string& statement) {
   auto result = connection.Query(statement);
-  if (hyleon::pgwire::Failed(result.get()) || result->RowCount() == 0) {
+  if (::hyleon::common::failure::Failed(result.get()) || result->RowCount() == 0) {
     return -1;
   }
   return result->Collection().GetValue(0, 0).GetValue<int64_t>();
@@ -172,7 +182,7 @@ struct StaleSchemaRegistry {
     Remove();
     duckdb::DuckDB database(path.string());
     duckdb::Connection connection(database);
-    std::string ddl = hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb);
+    std::string ddl = ::hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb);
     for (std::size_t at = ddl.find("hyleon_"); at != std::string::npos;
          at = ddl.find("hyleon_", at + 7)) {
       ddl.replace(at, 7, "alloy_");
@@ -210,7 +220,7 @@ struct StaleSchemaRegistry {
     Remove();
     duckdb::DuckDB database(path.string());
     duckdb::Connection connection(database);
-    auto created = connection.Query(hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
+    auto created = connection.Query(::hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
     REQUIRE((!created->HasError()));
     for (const char* const table : {"hyleon_role", "hyleon_role_member", "hyleon_privilege"}) {
       connection.Query(std::string("DROP TABLE ") + table);
@@ -600,7 +610,7 @@ int HoldRegistry(const char* registry_path) {
     MetadataConfig config;
     config.backend = MetadataBackend::Duckdb;
     config.path = registry;
-    store = hyleon::metadata::CreateMetadataStore(config);
+    store = ::hyleon::metadata::CreateMetadataStore(config);
     store->Initialize();
   } catch (const std::exception& error) {
     std::cerr << "the holder could not open the registry: " << error.what() << '\n';
@@ -765,11 +775,11 @@ struct WriteFailureIds {
 void RequireSaturatedVersionRenameIsReported(MetadataStore& store, int64_t table_id) {
   constexpr int64_t kSaturatedVersion = 9223372036854775807;
   REQUIRE_THROWS_AS(store.RenameTable(table_id, "renamed", kSaturatedVersion),
-                    hyleon::metadata::MetadataError);
+                    ::hyleon::metadata::MetadataError);
   std::string rename_failure;
   try {
     store.RenameTable(table_id, "renamed", kSaturatedVersion);
-  } catch (const hyleon::metadata::MetadataError& error) {
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     rename_failure = error.what();
   }
   REQUIRE((rename_failure.find("metadata:") == 0));
@@ -780,10 +790,10 @@ void RequireSaturatedVersionWritesAreRejected(MetadataStore& store, const WriteF
   constexpr int64_t kSaturatedVersion = 9223372036854775807;
   REQUIRE_THROWS_AS(
       store.MoveTable(ids.table, ids.schema, "/data/overflow/renamed.lance", kSaturatedVersion),
-      hyleon::metadata::MetadataError);
+      ::hyleon::metadata::MetadataError);
   REQUIRE_THROWS_AS(
       store.SwapTables(ids.table, ids.other_table, kSaturatedVersion, kSaturatedVersion),
-      hyleon::metadata::MetadataError);
+      ::hyleon::metadata::MetadataError);
 }
 
 void RequireStoreAcceptsNewWork(MetadataStore& store) {
@@ -801,7 +811,7 @@ void RequireStoreAcceptsNewWork(MetadataStore& store) {
 
 void RequireWriteFailuresKeepTheStoreUsable(const MetadataConfig& config,
                                             const WriteFailureIds& ids) {
-  auto store = hyleon::metadata::CreateMetadataStore(config);
+  auto store = ::hyleon::metadata::CreateMetadataStore(config);
   RequireSaturatedVersionRenameIsReported(*store, ids.table);
   RequireSaturatedVersionWritesAreRejected(*store, ids);
   TableInfo still_registered;
@@ -823,7 +833,7 @@ void RunWriteFailureIsNotAVersionConflict() {
   int64_t other_table_id = 0;
   int64_t schema_id = 0;
   {
-    auto store = hyleon::metadata::CreateMetadataStore(config);
+    auto store = ::hyleon::metadata::CreateMetadataStore(config);
     store->Initialize();
     CatalogInfo catalog;
     REQUIRE((store->CreateCatalog("overflow", "/data/overflow", CatalogStorage::Local,
@@ -897,8 +907,8 @@ void RunFailedSwapRollsBack(MetadataStore& store) {
 }
 
 void VerifyTransactionFailureMessageMerging() {
-  using hyleon::metadata::kMetadataTransactionName;
-  using hyleon::metadata::MergeTransactionFailure;
+  using ::hyleon::metadata::kMetadataTransactionName;
+  using ::hyleon::metadata::MergeTransactionFailure;
 
   const std::string original = "metadata: cannot rename table: out of range";
   const std::string cleanup = "ROLLBACK failed: the connection is gone";
@@ -911,9 +921,9 @@ void VerifyTransactionFailureMessageMerging() {
 }
 
 void VerifyTransactionStateRecoveryAndNames() {
-  using hyleon::metadata::MetadataTransactionNeedsRecovery;
-  using hyleon::metadata::MetadataTransactionState;
-  using hyleon::metadata::MetadataTransactionStateName;
+  using ::hyleon::metadata::MetadataTransactionNeedsRecovery;
+  using ::hyleon::metadata::MetadataTransactionState;
+  using ::hyleon::metadata::MetadataTransactionStateName;
 
   REQUIRE(!MetadataTransactionNeedsRecovery(MetadataTransactionState::Idle));
   REQUIRE(MetadataTransactionNeedsRecovery(MetadataTransactionState::Active));
@@ -929,7 +939,7 @@ void VerifyTransactionStateRecoveryAndNames() {
 }
 
 void VerifyDescribeCurrentException() {
-  using hyleon::metadata::DescribeCurrentException;
+  using ::hyleon::metadata::DescribeCurrentException;
 
   std::string described;
   try {
@@ -950,11 +960,11 @@ void VerifyDescribeCurrentException() {
 }
 
 void VerifyMergedTransactionFailure() {
-  using hyleon::metadata::kDuckdbTransactionName;
-  using hyleon::metadata::kMetadataTransactionName;
-  using hyleon::metadata::kPostgresTransactionName;
-  using hyleon::metadata::MergeTransactionFailure;
-  using hyleon::pgwire::FailureReport;
+  using ::hyleon::common::failure::FailureReport;
+  using ::hyleon::metadata::kDuckdbTransactionName;
+  using ::hyleon::metadata::kMetadataTransactionName;
+  using ::hyleon::metadata::kPostgresTransactionName;
+  using ::hyleon::metadata::MergeTransactionFailure;
 
   const FailureReport original{
       "metadata: cannot commit the metadata transaction: "
@@ -997,24 +1007,24 @@ void RunTransactionFailureReporting() {
 }
 
 void VerifyTransactionFailureSqlstate() {
-  using hyleon::metadata::kRollbackStatement;
-  using hyleon::metadata::TransactionFailureSqlstate;
-  using hyleon::metadata::TransactionStatementFailure;
+  using ::hyleon::metadata::kRollbackStatement;
+  using ::hyleon::metadata::TransactionFailureSqlstate;
+  using ::hyleon::metadata::TransactionStatementFailure;
 
   REQUIRE((kRollbackStatement == "ROLLBACK"));
   REQUIRE((TransactionStatementFailure(kRollbackStatement, "40001", "could not serialize access") ==
            "ROLLBACK failed: could not serialize access (SQLSTATE 40001)"));
   REQUIRE((TransactionFailureSqlstate("40001") == "40001"));
   REQUIRE((TransactionFailureSqlstate("the connection reports no error detail") ==
-           hyleon::pgwire::sqlstate::INTERNAL_ERROR));
-  REQUIRE((TransactionFailureSqlstate("") == hyleon::pgwire::sqlstate::INTERNAL_ERROR));
+           ::hyleon::common::failure::sqlstate::kInternalError));
+  REQUIRE((TransactionFailureSqlstate("") == ::hyleon::common::failure::sqlstate::kInternalError));
 
   VerifyMergedTransactionFailure();
 
-  const hyleon::metadata::MetadataError plain("metadata: the registry is unreachable");
+  const ::hyleon::metadata::MetadataError plain("metadata: the registry is unreachable");
   REQUIRE(plain.sqlstate().empty());
-  const hyleon::metadata::MetadataError attributed("metadata: the registry is unreachable",
-                                                   "57P01");
+  const ::hyleon::metadata::MetadataError attributed("metadata: the registry is unreachable",
+                                                     "57P01");
   REQUIRE((attributed.sqlstate() == "57P01"));
   REQUIRE((std::string(attributed.what()) == "metadata: the registry is unreachable"));
 }
@@ -1280,26 +1290,27 @@ void VerifyTableResolutionByPathAndId(MetadataStore& store) {
   REQUIRE((store.CreateTable(schema.id, "events", "public/events.lance", "s1", table) ==
            WriteResult::Changed));
 
-  hyleon::metadata::ResolvedTableEntry by_name;
-  REQUIRE(hyleon::metadata::ResolveCatalogTable(store, "resolution", "public", "events", by_name));
+  ::hyleon::metadata::ResolvedTableEntry by_name;
+  REQUIRE(
+      ::hyleon::metadata::ResolveCatalogTable(store, "resolution", "public", "events", by_name));
   REQUIRE((by_name.catalog.id == catalog.id));
   REQUIRE((by_name.schema.id == schema.id));
   REQUIRE((by_name.table.id == table.id));
   REQUIRE((by_name.table.location == "public/events.lance"));
 
-  hyleon::metadata::ResolvedTableEntry by_id;
-  REQUIRE(hyleon::metadata::ResolveTableById(store, table.id, by_id));
+  ::hyleon::metadata::ResolvedTableEntry by_id;
+  REQUIRE(::hyleon::metadata::ResolveTableById(store, table.id, by_id));
   REQUIRE((by_id.catalog.id == catalog.id));
   REQUIRE((by_id.schema.id == schema.id));
   REQUIRE((by_id.table.id == table.id));
   REQUIRE((by_id.table.snapshot_id == "s1"));
 
-  hyleon::metadata::ResolvedTableEntry missing;
-  REQUIRE((hyleon::metadata::ResolveCatalogTable(store, "resolution", "public", "absent",
-                                                 missing) == false));
-  REQUIRE((hyleon::metadata::ResolveCatalogTable(store, "resolution", "absent", "events",
-                                                 missing) == false));
-  REQUIRE((hyleon::metadata::ResolveTableById(store, table.id + 1000, missing) == false));
+  ::hyleon::metadata::ResolvedTableEntry missing;
+  REQUIRE((::hyleon::metadata::ResolveCatalogTable(store, "resolution", "public", "absent",
+                                                   missing) == false));
+  REQUIRE((::hyleon::metadata::ResolveCatalogTable(store, "resolution", "absent", "events",
+                                                   missing) == false));
+  REQUIRE((::hyleon::metadata::ResolveTableById(store, table.id + 1000, missing) == false));
 
   REQUIRE((store.DropCatalog("resolution") == WriteResult::Changed));
   REQUIRE((store.PurgeCatalog("resolution") == WriteResult::Changed));
@@ -1372,7 +1383,7 @@ void RunTableFragmentsCache(MetadataStore& store) {
   REQUIRE((store.PurgeCatalog("fragments_cache") == WriteResult::Changed));
 }
 
-size_t FunctionRowsNamed(hyleon::metadata::MetadataStore& store, const char* name) {
+size_t FunctionRowsNamed(::hyleon::metadata::MetadataStore& store, const char* name) {
   size_t rows = 0;
   for (const auto& function : store.ListFunctions()) {
     rows += function.name == name ? 1 : 0;
@@ -1380,14 +1391,14 @@ size_t FunctionRowsNamed(hyleon::metadata::MetadataStore& store, const char* nam
   return rows;
 }
 
-void VerifyFunctionDisabledFlag(hyleon::metadata::MetadataStore& store) {
-  hyleon::metadata::FunctionInfo read;
+void VerifyFunctionDisabledFlag(::hyleon::metadata::MetadataStore& store) {
+  ::hyleon::metadata::FunctionInfo read;
   REQUIRE((store.SetFunctionDisabled("hyleon_udf_add", true) == WriteResult::Changed));
   REQUIRE(store.GetFunction("hyleon_udf_add", read));
   REQUIRE(read.disabled);
   REQUIRE((FunctionRowsNamed(store, "hyleon_udf_add") == 1));
 
-  hyleon::metadata::FunctionInfo declared;
+  ::hyleon::metadata::FunctionInfo declared;
   declared.name = "hyleon_udf_add";
   declared.argument_types = "INTEGER";
   declared.return_type = "INTEGER";
@@ -1399,8 +1410,8 @@ void VerifyFunctionDisabledFlag(hyleon::metadata::MetadataStore& store) {
   REQUIRE(!read.disabled);
 }
 
-void RunFunctionUpsertLifecycle(hyleon::metadata::MetadataStore& store) {
-  hyleon::metadata::FunctionInfo declared;
+void RunFunctionUpsertLifecycle(::hyleon::metadata::MetadataStore& store) {
+  ::hyleon::metadata::FunctionInfo declared;
   declared.name = "hyleon_udf_add";
   declared.argument_types = "INTEGER";
   declared.return_type = "INTEGER";
@@ -1408,7 +1419,7 @@ void RunFunctionUpsertLifecycle(hyleon::metadata::MetadataStore& store) {
   declared.content_digest = "content-one";
   REQUIRE((store.UpsertFunction(declared) == WriteResult::Changed));
 
-  hyleon::metadata::FunctionInfo read;
+  ::hyleon::metadata::FunctionInfo read;
   REQUIRE(store.GetFunction("hyleon_udf_add", read));
   REQUIRE((read.library == "hyleon_test_udf"));
   REQUIRE((read.content_digest == "content-one"));
@@ -1425,8 +1436,8 @@ void RunFunctionUpsertLifecycle(hyleon::metadata::MetadataStore& store) {
   VerifyFunctionDisabledFlag(store);
 }
 
-void VerifyFunctionRestoreErrorSetAndClear(hyleon::metadata::MetadataStore& store) {
-  hyleon::metadata::FunctionInfo read;
+void VerifyFunctionRestoreErrorSetAndClear(::hyleon::metadata::MetadataStore& store) {
+  ::hyleon::metadata::FunctionInfo read;
   REQUIRE((store.SetFunctionRestoreError("hyleon_udf_add", "the library is gone") ==
            WriteResult::Changed));
   REQUIRE(store.GetFunction("hyleon_udf_add", read));
@@ -1436,14 +1447,14 @@ void VerifyFunctionRestoreErrorSetAndClear(hyleon::metadata::MetadataStore& stor
   REQUIRE(read.restore_error.empty());
 }
 
-void VerifyAbsentFunctionIsRefusedAndCreated(hyleon::metadata::MetadataStore& store) {
-  hyleon::metadata::FunctionInfo read;
+void VerifyAbsentFunctionIsRefusedAndCreated(::hyleon::metadata::MetadataStore& store) {
+  ::hyleon::metadata::FunctionInfo read;
   REQUIRE((store.GetFunction("no_such_function", read) == false));
   REQUIRE((store.SetFunctionDisabled("no_such_function", true) == WriteResult::NotFound));
   REQUIRE((store.SetFunctionRestoreError("no_such_function", "the library is gone") ==
            WriteResult::NotFound));
 
-  hyleon::metadata::FunctionInfo absent;
+  ::hyleon::metadata::FunctionInfo absent;
   absent.name = "hyleon_udf_absent";
   absent.argument_types = "INTEGER";
   absent.return_type = "INTEGER";
@@ -1455,8 +1466,9 @@ void VerifyAbsentFunctionIsRefusedAndCreated(hyleon::metadata::MetadataStore& st
   REQUIRE((read.content_digest == "content-absent"));
 }
 
-void VerifyDisablingAnAlreadyDisabledFunctionIsNotAChange(hyleon::metadata::MetadataStore& store) {
-  hyleon::metadata::FunctionInfo read;
+void VerifyDisablingAnAlreadyDisabledFunctionIsNotAChange(
+    ::hyleon::metadata::MetadataStore& store) {
+  ::hyleon::metadata::FunctionInfo read;
   REQUIRE((store.SetFunctionDisabled("hyleon_udf_add", true) == WriteResult::Changed));
   REQUIRE(store.GetFunction("hyleon_udf_add", read));
   REQUIRE(read.disabled);
@@ -1466,8 +1478,8 @@ void VerifyDisablingAnAlreadyDisabledFunctionIsNotAChange(hyleon::metadata::Meta
   REQUIRE(read.disabled);
 }
 
-void VerifyRewritingTheSameRestoreErrorIsNotAChange(hyleon::metadata::MetadataStore& store) {
-  hyleon::metadata::FunctionInfo read;
+void VerifyRewritingTheSameRestoreErrorIsNotAChange(::hyleon::metadata::MetadataStore& store) {
+  ::hyleon::metadata::FunctionInfo read;
   REQUIRE((store.SetFunctionRestoreError("hyleon_udf_add", "the library is gone") ==
            WriteResult::Changed));
   REQUIRE((store.SetFunctionRestoreError("hyleon_udf_add", "the library is gone") ==
@@ -1478,18 +1490,18 @@ void VerifyRewritingTheSameRestoreErrorIsNotAChange(hyleon::metadata::MetadataSt
   REQUIRE((read.restore_error == "the library is gone"));
 }
 
-void VerifyRewritingTheSameValueIsNotAChange(hyleon::metadata::MetadataStore& store) {
+void VerifyRewritingTheSameValueIsNotAChange(::hyleon::metadata::MetadataStore& store) {
   VerifyDisablingAnAlreadyDisabledFunctionIsNotAChange(store);
   VerifyRewritingTheSameRestoreErrorIsNotAChange(store);
 }
 
-void RunFunctionRestoreErrorAndAbsentRow(hyleon::metadata::MetadataStore& store) {
+void RunFunctionRestoreErrorAndAbsentRow(::hyleon::metadata::MetadataStore& store) {
   VerifyFunctionRestoreErrorSetAndClear(store);
   VerifyAbsentFunctionIsRefusedAndCreated(store);
   VerifyRewritingTheSameValueIsNotAChange(store);
 }
 
-void RunFunctionRegistry(hyleon::metadata::MetadataStore& store) {
+void RunFunctionRegistry(::hyleon::metadata::MetadataStore& store) {
   RunFunctionUpsertLifecycle(store);
   RunFunctionRestoreErrorAndAbsentRow(store);
 }
@@ -1497,7 +1509,7 @@ void RunFunctionRegistry(hyleon::metadata::MetadataStore& store) {
 void SeedFunctionRowForConflict(const std::filesystem::path& path) {
   duckdb::DuckDB registry(path.string());
   duckdb::Connection connection(registry);
-  auto created = connection.Query(hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
+  auto created = connection.Query(::hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
   REQUIRE((created != nullptr));
   REQUIRE((!created->HasError()));
   auto seeded = connection.Query(
@@ -1509,9 +1521,9 @@ void SeedFunctionRowForConflict(const std::filesystem::path& path) {
   REQUIRE((!seeded->HasError()));
 }
 
-void VerifySeededFunctionRowIsReplaced(hyleon::metadata::MetadataStore& store,
+void VerifySeededFunctionRowIsReplaced(::hyleon::metadata::MetadataStore& store,
                                        const std::string& created_at) {
-  hyleon::metadata::FunctionInfo read;
+  ::hyleon::metadata::FunctionInfo read;
   REQUIRE(store.GetFunction("hyleon_udf_seeded", read));
   REQUIRE((read.content_digest == "content-replacement"));
   REQUIRE((read.created_at == created_at));
@@ -1540,10 +1552,10 @@ void RunPreseededFunctionConflict() {
   MetadataConfig config;
   config.backend = MetadataBackend::Duckdb;
   config.path = path.string();
-  auto store = hyleon::metadata::CreateMetadataStore(config);
+  auto store = ::hyleon::metadata::CreateMetadataStore(config);
   store->Initialize();
 
-  hyleon::metadata::FunctionInfo replacement;
+  ::hyleon::metadata::FunctionInfo replacement;
   replacement.name = "hyleon_udf_seeded";
   replacement.argument_types = "INTEGER";
   replacement.return_type = "INTEGER";
@@ -1707,7 +1719,7 @@ std::string VersionSnapshotId(int64_t version) {
 void VerifyRetentionWindowEviction(MetadataStore& store, int64_t table_id, int64_t bound);
 
 void VerifyStatisticsRetentionWindow(MetadataStore& store, const TableInfo& table) {
-  constexpr int64_t kBound = hyleon::metadata::kStatisticsRetentionPerTable;
+  constexpr int64_t kBound = ::hyleon::metadata::kStatisticsRetentionPerTable;
   int64_t pointer_version = table.version;
   for (int64_t index = 0; index < kBound; index++) {
     const std::string snapshot_id = "s0" + std::to_string(index);
@@ -1742,7 +1754,7 @@ void VerifyRetentionWindowEviction(MetadataStore& store, int64_t table_id, int64
 }
 
 void VerifyPaddedStatisticsRetention(MetadataStore& store, const SchemaInfo& schema) {
-  constexpr int64_t kBound = hyleon::metadata::kStatisticsRetentionPerTable;
+  constexpr int64_t kBound = ::hyleon::metadata::kStatisticsRetentionPerTable;
   constexpr int64_t kAnalyses = 3 * kBound;
   TableInfo padded;
   REQUIRE((store.CreateTable(schema.id, "padded", "/data/retention/padded.lance", "p0", padded) ==
@@ -1770,7 +1782,7 @@ void VerifyPaddedStatisticsRetention(MetadataStore& store, const SchemaInfo& sch
 
 void VerifyStatisticsRetentionIsolation(MetadataStore& store, const SchemaInfo& schema,
                                         const TableInfo& table) {
-  constexpr int64_t kBound = hyleon::metadata::kStatisticsRetentionPerTable;
+  constexpr int64_t kBound = ::hyleon::metadata::kStatisticsRetentionPerTable;
   TableInfo other;
   REQUIRE((store.CreateTable(schema.id, "other", "/data/retention/other.lance", "o0", other) ==
            WriteResult::Changed));
@@ -1911,7 +1923,7 @@ void VerifyMissingSchemaResetsTheOutParameter(MetadataStore& store) {
 }
 
 void VerifyMissingFunctionResetsTheOutParameter(MetadataStore& store) {
-  hyleon::metadata::FunctionInfo function;
+  ::hyleon::metadata::FunctionInfo function;
   function.name = "stale";
   REQUIRE((store.GetFunction("absent", function) == false));
   REQUIRE(function.name.empty());
@@ -1973,7 +1985,7 @@ void RunDroppedTablePurge(MetadataStore& store) {
 
 void CreateInterruptedCascadeRegistry(const MetadataConfig& config, int64_t& table_id,
                                       int64_t& live_schema_id) {
-  auto store = hyleon::metadata::CreateMetadataStore(config);
+  auto store = ::hyleon::metadata::CreateMetadataStore(config);
   store->Initialize();
   CatalogInfo catalog;
   REQUIRE((store->CreateCatalog("interrupted", "/data/interrupted", CatalogStorage::Local,
@@ -1995,14 +2007,14 @@ void CreateInterruptedCascadeRegistry(const MetadataConfig& config, int64_t& tab
 void TombstoneInterruptedCatalog(const std::filesystem::path& path) {
   duckdb::DuckDB registry(path.string());
   duckdb::Connection connection(registry);
-  auto tombstone = connection.Prepare(hyleon::metadata::sql::kDeleteCatalog);
+  auto tombstone = connection.Prepare(::hyleon::metadata::detail::kDeleteCatalog);
   REQUIRE((tombstone != nullptr));
-  REQUIRE((tombstone->Execute(hyleon::metadata::NowIso8601(), duckdb::Value("interrupted"))));
+  REQUIRE((tombstone->Execute(::hyleon::metadata::NowIso8601(), duckdb::Value("interrupted"))));
 }
 
 void VerifyInterruptedCascadeIsCompleted(const MetadataConfig& config, int64_t table_id,
                                          int64_t live_schema_id) {
-  auto store = hyleon::metadata::CreateMetadataStore(config);
+  auto store = ::hyleon::metadata::CreateMetadataStore(config);
   store->Initialize();
   REQUIRE((store->ListCatalogs().empty()));
   REQUIRE((store->ListStatistics(table_id).size() == 1));
@@ -2103,8 +2115,8 @@ MetadataConfig DuckdbConfigFor(const std::filesystem::path& path) {
   return config;
 }
 
-void SeedBatchCatalog(hyleon::metadata::MetadataStore& store, int catalog_index,
-                      std::vector<hyleon::metadata::CatalogInfo>& catalogs) {
+void SeedBatchCatalog(::hyleon::metadata::MetadataStore& store, int catalog_index,
+                      std::vector<::hyleon::metadata::CatalogInfo>& catalogs) {
   CatalogInfo catalog;
   REQUIRE((store.CreateCatalog("batch_catalog_" + std::to_string(catalog_index),
                                "/data/batch_catalog_" + std::to_string(catalog_index),
@@ -2113,14 +2125,15 @@ void SeedBatchCatalog(hyleon::metadata::MetadataStore& store, int catalog_index,
   catalogs.push_back(catalog);
 }
 
-void SeedBatchSchema(hyleon::metadata::MetadataStore& store, int64_t catalog_id, int schema_index) {
+void SeedBatchSchema(::hyleon::metadata::MetadataStore& store, int64_t catalog_id,
+                     int schema_index) {
   SchemaInfo schema;
   REQUIRE((store.CreateSchema(catalog_id, "schema_" + std::to_string(schema_index),
                               "schema_" + std::to_string(schema_index),
                               schema) == WriteResult::Changed));
 }
 
-void SeedBatchTables(hyleon::metadata::MetadataStore& store, int64_t schema_id) {
+void SeedBatchTables(::hyleon::metadata::MetadataStore& store, int64_t schema_id) {
   constexpr int kTables = 20;
   for (int table_index = 0; table_index < kTables; table_index++) {
     TableInfo table;
@@ -2130,8 +2143,8 @@ void SeedBatchTables(hyleon::metadata::MetadataStore& store, int64_t schema_id) 
   }
 }
 
-void SeedBatchRegistry(hyleon::metadata::MetadataStore& store,
-                       std::vector<hyleon::metadata::CatalogInfo>& catalogs) {
+void SeedBatchRegistry(::hyleon::metadata::MetadataStore& store,
+                       std::vector<::hyleon::metadata::CatalogInfo>& catalogs) {
   constexpr int kCatalogs = 2;
   constexpr int kSchemas = 20;
   for (int catalog_index = 0; catalog_index < kCatalogs; catalog_index++) {
@@ -2148,8 +2161,8 @@ void SeedBatchRegistry(hyleon::metadata::MetadataStore& store,
   }
 }
 
-std::size_t RequireTablesListedByTree(hyleon::metadata::MetadataStore& store,
-                                      const hyleon::metadata::CatalogTree& tree,
+std::size_t RequireTablesListedByTree(::hyleon::metadata::MetadataStore& store,
+                                      const ::hyleon::metadata::CatalogTree& tree,
                                       int64_t schema_id) {
   std::size_t listed = 0;
   for (const auto& table : store.ListTables(schema_id)) {
@@ -2166,7 +2179,8 @@ std::size_t RequireTablesListedByTree(hyleon::metadata::MetadataStore& store,
   return listed;
 }
 
-std::size_t RequireTreeMatchesCatalog(hyleon::metadata::MetadataStore& store, int64_t catalog_id) {
+std::size_t RequireTreeMatchesCatalog(::hyleon::metadata::MetadataStore& store,
+                                      int64_t catalog_id) {
   const auto tree = store.ListCatalogTrees(false, false);
   std::size_t table_count = 0;
   for (const auto& schema : store.ListSchemas(catalog_id)) {
@@ -2176,7 +2190,7 @@ std::size_t RequireTreeMatchesCatalog(hyleon::metadata::MetadataStore& store, in
   return table_count;
 }
 
-void SeedCacheRegistry(hyleon::metadata::MetadataStore& store, SchemaInfo& schema) {
+void SeedCacheRegistry(::hyleon::metadata::MetadataStore& store, SchemaInfo& schema) {
   constexpr int kTables = 16;
   CatalogInfo catalog;
   REQUIRE((store.CreateCatalog("cache_catalog", "/data/cache", CatalogStorage::Local,
@@ -2192,7 +2206,7 @@ void SeedCacheRegistry(hyleon::metadata::MetadataStore& store, SchemaInfo& schem
 }
 
 void RequireEveryTableReads(int iterations, const SchemaInfo& schema,
-                            hyleon::metadata::MetadataStore& store) {
+                            ::hyleon::metadata::MetadataStore& store) {
   constexpr int kTables = 16;
   for (int round = 0; round < iterations; round++) {
     for (int index = 0; index < kTables; index++) {
@@ -2204,20 +2218,20 @@ void RequireEveryTableReads(int iterations, const SchemaInfo& schema,
 
 void RunStatementCacheIsUsed() {
   const auto path = ScratchDatabase("hyleon_metadata_cache_test.duckdb");
-  auto store = hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(path));
+  auto store = ::hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(path));
   store->Initialize();
   SchemaInfo schema;
   SeedCacheRegistry(*store, schema);
-  hyleon::metadata::MetadataStatementCounters::Enable();
-  hyleon::metadata::MetadataStatementCounters::Reset();
+  ::hyleon::metadata::MetadataStatementCounters::Enable();
+  ::hyleon::metadata::MetadataStatementCounters::Reset();
   RequireEveryTableReads(1, schema, *store);
-  const auto first = hyleon::metadata::MetadataStatementCounters::Read();
+  const auto first = ::hyleon::metadata::MetadataStatementCounters::Read();
   REQUIRE((first.statements == 0));
   REQUIRE((first.prepares == 0));
   REQUIRE((first.reuse == 16));
-  hyleon::metadata::MetadataStatementCounters::Reset();
+  ::hyleon::metadata::MetadataStatementCounters::Reset();
   RequireEveryTableReads(1, schema, *store);
-  const auto second = hyleon::metadata::MetadataStatementCounters::Read();
+  const auto second = ::hyleon::metadata::MetadataStatementCounters::Read();
   REQUIRE((second.statements == 0));
   REQUIRE((second.prepares == 0));
   REQUIRE((second.reuse == 16));
@@ -2226,19 +2240,19 @@ void RunStatementCacheIsUsed() {
 
 void RunCatalogTreeFlattensTraversal() {
   const auto path = ScratchDatabase("hyleon_metadata_tree_test.duckdb");
-  auto store = hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(path));
+  auto store = ::hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(path));
   store->Initialize();
   std::vector<CatalogInfo> catalogs;
   SeedBatchRegistry(*store, catalogs);
   REQUIRE((catalogs.size() == 2));
   constexpr std::size_t kSchemasPerCatalog = 20;
   constexpr std::size_t kTablesPerCatalog = 400;
-  hyleon::metadata::MetadataStatementCounters::Reset();
+  ::hyleon::metadata::MetadataStatementCounters::Reset();
   (void)store->ListCatalogTrees(false, false);
-  hyleon::metadata::MetadataStatementCounters::Enable();
-  hyleon::metadata::MetadataStatementCounters::Reset();
+  ::hyleon::metadata::MetadataStatementCounters::Enable();
+  ::hyleon::metadata::MetadataStatementCounters::Reset();
   REQUIRE((RequireTreeMatchesCatalog(*store, catalogs.front().id) == kTablesPerCatalog));
-  const auto counted = hyleon::metadata::MetadataStatementCounters::Read();
+  const auto counted = ::hyleon::metadata::MetadataStatementCounters::Read();
   INFO("statements " << counted.statements << " prepares " << counted.prepares << " reuse "
                      << counted.reuse);
   REQUIRE((counted.statements <= 2));
@@ -2251,25 +2265,25 @@ void RunCatalogTreeFlattensTraversal() {
 }
 
 void RunUniqueViolationPredicate() {
-  REQUIRE(hyleon::metadata::IsUniqueConstraintViolation(
+  REQUIRE(::hyleon::metadata::IsUniqueConstraintViolation(
       "Duplicate key \"name: analytics\" violates unique constraint."));
-  REQUIRE(hyleon::metadata::IsUniqueConstraintViolation(
+  REQUIRE(::hyleon::metadata::IsUniqueConstraintViolation(
       "duplicate key value violates unique constraint \"hyleon_catalog_name_key\""));
-  REQUIRE(hyleon::metadata::IsUniqueConstraintViolation(
+  REQUIRE(::hyleon::metadata::IsUniqueConstraintViolation(
       "Duplicate key \"id: 1\" violates primary key constraint."));
-  REQUIRE(hyleon::metadata::IsUniqueConstraintViolation(
+  REQUIRE(::hyleon::metadata::IsUniqueConstraintViolation(
       "Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key \"tx\""));
-  REQUIRE(!hyleon::metadata::IsUniqueConstraintViolation(
+  REQUIRE(!::hyleon::metadata::IsUniqueConstraintViolation(
       "NOT NULL constraint failed: hyleon_table.name"));
-  REQUIRE(!hyleon::metadata::IsUniqueConstraintViolation(
+  REQUIRE(!::hyleon::metadata::IsUniqueConstraintViolation(
       "CHECK constraint failed: hyleon_metadata_version"));
-  REQUIRE(!hyleon::metadata::IsUniqueConstraintViolation(
+  REQUIRE(!::hyleon::metadata::IsUniqueConstraintViolation(
       "Violates foreign key constraint because key \"x\" does not exist"));
-  REQUIRE(!hyleon::metadata::IsUniqueConstraintViolation("IO Error: No such file or directory"));
+  REQUIRE(!::hyleon::metadata::IsUniqueConstraintViolation("IO Error: No such file or directory"));
 }
 
 void CheckIntegerConversionAcceptedValues() {
-  using hyleon::metadata::ParseMetadataInteger;
+  using ::hyleon::metadata::ParseMetadataInteger;
   REQUIRE((ParseMetadataInteger("0", "a test row") == 0));
   REQUIRE((ParseMetadataInteger("42", "a test row") == 42));
   REQUIRE((ParseMetadataInteger("-7", "a test row") == -7));
@@ -2278,18 +2292,18 @@ void CheckIntegerConversionAcceptedValues() {
 }
 
 void CheckIntegerConversionRejectedValues() {
-  using hyleon::metadata::ParseMetadataInteger;
+  using ::hyleon::metadata::ParseMetadataInteger;
   for (const char* const text : {"", "abc", "12x", "1.5", " 42", "9223372036854775808"}) {
-    REQUIRE_THROWS_AS(ParseMetadataInteger(text, "a test row"), hyleon::metadata::MetadataError);
+    REQUIRE_THROWS_AS(ParseMetadataInteger(text, "a test row"), ::hyleon::metadata::MetadataError);
   }
 }
 
 void CheckIntegerConversionMessage() {
-  using hyleon::metadata::ParseMetadataInteger;
+  using ::hyleon::metadata::ParseMetadataInteger;
   std::string message;
   try {
     ParseMetadataInteger("abc", "the table version of hyleon_table");
-  } catch (const hyleon::metadata::MetadataError& error) {
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     message = error.what();
   }
   REQUIRE((message.find("metadata:") == 0));
@@ -2336,9 +2350,9 @@ std::string OpenSchemaRegistry(StaleSchemaRegistry& stale, const std::function<v
   config.backend = MetadataBackend::Duckdb;
   config.path = stale.path.string();
   try {
-    auto store = hyleon::metadata::CreateMetadataStore(config);
+    auto store = ::hyleon::metadata::CreateMetadataStore(config);
     store->Initialize();
-  } catch (const hyleon::metadata::MetadataError& error) {
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     return {error.what()};
   }
   return {};
@@ -2387,7 +2401,7 @@ void VerifyVersionFiveLayoutMigrated(StaleSchemaRegistry& stale) {
   config.path = stale.path.string();
   stale.WriteVersionFiveLayout();
   {
-    auto store = hyleon::metadata::CreateMetadataStore(config);
+    auto store = ::hyleon::metadata::CreateMetadataStore(config);
     store->Initialize();
     CatalogInfo catalog;
     REQUIRE((store->CreateCatalog("migrated", "/data/migrated", CatalogStorage::Local,
@@ -2478,7 +2492,7 @@ void VerifyVersionSixLayoutMigrated(StaleSchemaRegistry& stale) {
   MetadataConfig config;
   config.backend = MetadataBackend::Duckdb;
   config.path = stale.path.string();
-  auto store = hyleon::metadata::CreateMetadataStore(config);
+  auto store = ::hyleon::metadata::CreateMetadataStore(config);
   store->Initialize();
   CatalogInfo catalog;
   REQUIRE(store->GetCatalogById(1, catalog));
@@ -2510,7 +2524,7 @@ void VerifyVersionEightLayoutMigrated(StaleSchemaRegistry& stale) {
   MetadataConfig config;
   config.backend = MetadataBackend::Duckdb;
   config.path = stale.path.string();
-  auto store = hyleon::metadata::CreateMetadataStore(config);
+  auto store = ::hyleon::metadata::CreateMetadataStore(config);
   store->Initialize();
   CatalogInfo catalog;
   REQUIRE(store->GetCatalog("legacy", catalog));
@@ -2546,7 +2560,7 @@ void VerifyVersionTenLayoutMigrated(StaleSchemaRegistry& stale) {
   MetadataConfig config;
   config.backend = MetadataBackend::Duckdb;
   config.path = stale.path.string();
-  auto store = hyleon::metadata::CreateMetadataStore(config);
+  auto store = ::hyleon::metadata::CreateMetadataStore(config);
   store->Initialize();
   CatalogInfo catalog;
   REQUIRE(store->GetCatalog("legacy10", catalog));
@@ -2623,7 +2637,7 @@ void VerifyLegacyVersionNineMigrated(StaleSchemaRegistry& stale) {
   MetadataConfig config;
   config.backend = MetadataBackend::Duckdb;
   config.path = stale.path.string();
-  auto store = hyleon::metadata::CreateMetadataStore(config);
+  auto store = ::hyleon::metadata::CreateMetadataStore(config);
   store->Initialize();
   CatalogInfo legacy;
   REQUIRE(store->GetCatalog("legacy", legacy));
@@ -2676,9 +2690,9 @@ void VerifySecondSchemaIsNotTheRegistry(const std::filesystem::path& path) {
   config.path = path.string();
   std::string failure;
   try {
-    auto store = hyleon::metadata::CreateMetadataStore(config);
+    auto store = ::hyleon::metadata::CreateMetadataStore(config);
     store->Initialize();
-  } catch (const hyleon::metadata::MetadataError& error) {
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     failure = error.what();
   }
   INFO(failure);
@@ -2710,12 +2724,12 @@ void VerifySecondCatalogIsNotTheRegistry(const std::filesystem::path& registry,
   REQUIRE((Scalar(connection,
                   "SELECT count(*) FROM information_schema.tables "
                   "WHERE table_name = 'hyleon_metadata_version'") == 1));
-  const auto state = hyleon::metadata::ReadMetadataRegistryState(
+  const auto state = ::hyleon::metadata::ReadMetadataRegistryState(
       [&connection](const char* statement) { return Scalar(connection, statement); },
-      [] { return hyleon::metadata::kNoMetadataSchemaVersion; });
+      [] { return ::hyleon::metadata::kNoMetadataSchemaVersion; });
   REQUIRE(!state.version_table_present);
   REQUIRE((state.hyleon_table_count == 0));
-  REQUIRE_NOTHROW(hyleon::metadata::CheckMetadataRegistryVersion(state));
+  REQUIRE_NOTHROW(::hyleon::metadata::CheckMetadataRegistryVersion(state));
 }
 
 void RunRegistryProbeScope() {
@@ -2745,8 +2759,8 @@ void RunLockedRegistryRefused() {
   bool refused = false;
   std::string message;
   try {
-    auto store = hyleon::metadata::CreateMetadataStore(config);
-  } catch (const hyleon::metadata::MetadataError& error) {
+    auto store = ::hyleon::metadata::CreateMetadataStore(config);
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     message = error.what();
     refused = true;
   }
@@ -2766,8 +2780,8 @@ void RunMissingDirectoryRefused() {
   bool refused = false;
   std::string message;
   try {
-    auto store = hyleon::metadata::CreateMetadataStore(config);
-  } catch (const hyleon::metadata::MetadataError& error) {
+    auto store = ::hyleon::metadata::CreateMetadataStore(config);
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     message = error.what();
     refused = true;
   } catch (const std::exception& error) {
@@ -2786,8 +2800,8 @@ void RunRegistryPathRequired() {
   bool refused_missing = false;
   std::string missing_message;
   try {
-    auto store = hyleon::metadata::CreateMetadataStore(missing);
-  } catch (const hyleon::metadata::MetadataError& error) {
+    auto store = ::hyleon::metadata::CreateMetadataStore(missing);
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     missing_message = error.what();
     refused_missing = true;
   }
@@ -2800,8 +2814,8 @@ void RunRegistryPathRequired() {
   bool refused_relative = false;
   std::string relative_message;
   try {
-    auto store = hyleon::metadata::CreateMetadataStore(relative);
-  } catch (const hyleon::metadata::MetadataError& error) {
+    auto store = ::hyleon::metadata::CreateMetadataStore(relative);
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     relative_message = error.what();
     refused_relative = true;
   }
@@ -3162,13 +3176,13 @@ void RunPartitionWrites(MetadataStore& store) {
   first.upper_bound = 100;
   first.location = "public/events/__partitions/p0";
   REQUIRE((store.AddPartition(first) == WriteResult::Changed));
-  REQUIRE_THROWS_AS(store.AddPartition(first), hyleon::metadata::MetadataError);
+  REQUIRE_THROWS_AS(store.AddPartition(first), ::hyleon::metadata::MetadataError);
 
   PartitionInfo overlapping = first;
   overlapping.partition_name = "p1";
   overlapping.lower_bound = 50;
   overlapping.upper_bound = 150;
-  REQUIRE_THROWS_AS(store.AddPartition(overlapping), hyleon::metadata::MetadataError);
+  REQUIRE_THROWS_AS(store.AddPartition(overlapping), ::hyleon::metadata::MetadataError);
 
   PartitionInfo second;
   second.table_id = table.id;
@@ -3400,7 +3414,7 @@ void RequireRetentionRejected(MetadataStore& store, int64_t table_id, int64_t re
   std::string sqlstate;
   try {
     store.SetStatisticsRetention(table_id, retention, 1);
-  } catch (const hyleon::metadata::MetadataError& error) {
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     sqlstate = error.sqlstate();
   }
   REQUIRE((sqlstate == "22023"));
@@ -3456,12 +3470,12 @@ void RunStatisticsRetentionParameter(MetadataStore& store) {
   bool rejected_high = false;
   try {
     store.UpsertStatistics(rejected, 0);
-  } catch (const hyleon::metadata::MetadataError& error) {
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     rejected_zero = error.sqlstate() == "22023";
   }
   try {
     store.UpsertStatistics(rejected, 101);
-  } catch (const hyleon::metadata::MetadataError& error) {
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     rejected_high = error.sqlstate() == "22023";
   }
   REQUIRE(rejected_zero);
@@ -3502,7 +3516,7 @@ void RunTransactionVisibility(MetadataStore& store) {
   Stamp("transaction visibility");
   constexpr int64_t table_id = 900000001;
   const int64_t snapshot_0 = store.CurrentCommitTsn();
-  hyleon::metadata::TransactionParticipant const first{
+  ::hyleon::metadata::TransactionParticipant const first{
       table_id, 1, 2, "/tmp/tx-visible/table", false, "", "base_write"};
   store.PrepareTransaction("transaction-visibility-1", snapshot_0, {first});
   int64_t version = 0;
@@ -3515,19 +3529,19 @@ void RunTransactionVisibility(MetadataStore& store) {
   int64_t at_time = -1;
   REQUIRE(store.SnapshotAtTime(std::time(nullptr) + 3600, at_time));
   REQUIRE((at_time >= commit_1));
-  hyleon::metadata::TransactionParticipant const stale{
+  ::hyleon::metadata::TransactionParticipant const stale{
       table_id, 1, 1, "/tmp/tx-visible/table", false, "", "base_write"};
   store.PrepareTransaction("transaction-visibility-stale", commit_1, {stale});
   REQUIRE_THROWS_AS(store.CommitPreparedTransaction("transaction-visibility-stale", {stale}),
-                    hyleon::metadata::MetadataError);
+                    ::hyleon::metadata::MetadataError);
   store.AbortPreparedTransaction("transaction-visibility-stale");
-  hyleon::metadata::TransactionParticipant const append_a{
+  ::hyleon::metadata::TransactionParticipant const append_a{
       table_id, 2, 2, "/tmp/tx-visible/table", true, "r1", "append_only"};
   store.PrepareTransaction("transaction-visibility-append-a", commit_1, {append_a});
   const int64_t commit_a =
       store.CommitPreparedTransaction("transaction-visibility-append-a", {append_a});
   REQUIRE((commit_a > commit_1));
-  hyleon::metadata::TransactionParticipant const append_b{
+  ::hyleon::metadata::TransactionParticipant const append_b{
       table_id, 2, 2, "/tmp/tx-visible/table", true, "r2", "append_only"};
   store.PrepareTransaction("transaction-visibility-append-b", commit_1, {append_b});
   const int64_t commit_b =
@@ -3537,13 +3551,13 @@ void RunTransactionVisibility(MetadataStore& store) {
   store.VisibleMemWalRanges(table_id, commit_b, ranges);
   REQUIRE((std::find(ranges.begin(), ranges.end(), "r1") != ranges.end()));
   REQUIRE((std::find(ranges.begin(), ranges.end(), "r2") != ranges.end()));
-  hyleon::metadata::TransactionParticipant const mutating{
+  ::hyleon::metadata::TransactionParticipant const mutating{
       table_id, 2, 2, "/tmp/tx-visible/table", true, "r3", "modify_existing"};
   store.PrepareTransaction("transaction-visibility-mutating", commit_1, {mutating});
   const int64_t mutating_commit =
       store.CommitPreparedTransaction("transaction-visibility-mutating", {mutating});
   REQUIRE((mutating_commit > commit_b));
-  hyleon::metadata::TransactionParticipant const mutating_peer{
+  ::hyleon::metadata::TransactionParticipant const mutating_peer{
       table_id, 2, 2, "/tmp/tx-visible/table", true, "r4", "modify_existing"};
   store.PrepareTransaction("transaction-visibility-mutating-peer", commit_1, {mutating_peer});
   const int64_t mutating_peer_commit =
@@ -3552,19 +3566,19 @@ void RunTransactionVisibility(MetadataStore& store) {
   store.VisibleMemWalRanges(table_id, mutating_peer_commit, ranges);
   REQUIRE((std::find(ranges.begin(), ranges.end(), "r3") != ranges.end()));
   REQUIRE((std::find(ranges.begin(), ranges.end(), "r4") != ranges.end()));
-  hyleon::metadata::TransactionParticipant const base{
+  ::hyleon::metadata::TransactionParticipant const base{
       table_id, 2, 2, "/tmp/tx-visible/table", false, "", "base_write"};
   store.PrepareTransaction("transaction-visibility-base", commit_1, {base});
   REQUIRE_THROWS_AS(store.CommitPreparedTransaction("transaction-visibility-base", {base}),
-                    hyleon::metadata::MetadataError);
+                    ::hyleon::metadata::MetadataError);
   store.AbortPreparedTransaction("transaction-visibility-base");
 
   constexpr int64_t concurrent_table_id = 900000777;
   const int64_t concurrent_snapshot = store.CurrentCommitTsn();
-  hyleon::metadata::TransactionParticipant const implicit_first{
+  ::hyleon::metadata::TransactionParticipant const implicit_first{
       concurrent_table_id, 2, 2, "/tmp/tx-visible/concurrent", true, "implicit-r1",
       "modify_existing"};
-  hyleon::metadata::TransactionParticipant const implicit_second{
+  ::hyleon::metadata::TransactionParticipant const implicit_second{
       concurrent_table_id, 2, 2, "/tmp/tx-visible/concurrent", true, "implicit-r2",
       "modify_existing"};
   const int64_t implicit_first_commit = store.CommitImplicitTransaction(
@@ -3585,26 +3599,26 @@ void RunTransactionVisibility(MetadataStore& store) {
            implicit_ranges.end()));
   REQUIRE((std::find(implicit_ranges.begin(), implicit_ranges.end(), "implicit-r2") !=
            implicit_ranges.end()));
-  hyleon::metadata::TransactionParticipant const concurrent_base{
+  ::hyleon::metadata::TransactionParticipant const concurrent_base{
       concurrent_table_id, 2, 3, "/tmp/tx-visible/concurrent", false, "", "base_write"};
   store.PrepareTransaction("transaction-visibility-concurrent-base", implicit_second_commit,
                            {concurrent_base});
   REQUIRE((store.CommitPreparedTransaction("transaction-visibility-concurrent-base",
                                            {concurrent_base}) > implicit_second_commit));
-  hyleon::metadata::TransactionParticipant const implicit_late{
+  ::hyleon::metadata::TransactionParticipant const implicit_late{
       concurrent_table_id, 2, 2, "/tmp/tx-visible/concurrent", true, "implicit-r3",
       "modify_existing"};
   REQUIRE_THROWS_AS(store.CommitImplicitTransaction("transaction-visibility-implicit-late",
                                                     concurrent_snapshot, {implicit_late}),
-                    hyleon::metadata::MetadataError);
-  hyleon::metadata::TransactionParticipant const explicit_late{
+                    ::hyleon::metadata::MetadataError);
+  ::hyleon::metadata::TransactionParticipant const explicit_late{
       concurrent_table_id, 2, 2, "/tmp/tx-visible/concurrent", true, "explicit-r3",
       "modify_existing"};
   store.PrepareTransaction("transaction-visibility-explicit-late", concurrent_snapshot,
                            {explicit_late});
   REQUIRE_THROWS_AS(
       store.CommitPreparedTransaction("transaction-visibility-explicit-late", {explicit_late}),
-      hyleon::metadata::MetadataError);
+      ::hyleon::metadata::MetadataError);
   store.AbortPreparedTransaction("transaction-visibility-explicit-late");
   std::this_thread::sleep_for(std::chrono::seconds(2));
   REQUIRE((store.GcWatermark(1) >= commit_b));
@@ -3617,14 +3631,14 @@ void RunMaintenanceCompactionVisibility(MetadataStore& store) {
   const std::string path = "/tmp/tx-maint/table";
   store.RecordDatasetBaseline(table_id, 1, path);
   const int64_t snapshot_0 = store.CurrentCommitTsn();
-  hyleon::metadata::TransactionParticipant const base{table_id, 1,  2,           path,
-                                                      false,    "", "base_write"};
+  ::hyleon::metadata::TransactionParticipant const base{table_id, 1,  2,           path,
+                                                        false,    "", "base_write"};
   store.PrepareTransaction("tx-maint-base", snapshot_0, {base});
   const int64_t base_commit = store.CommitPreparedTransaction("tx-maint-base", {base});
-  hyleon::metadata::TransactionParticipant const append_before{
+  ::hyleon::metadata::TransactionParticipant const append_before{
       table_id, 2, 2, path, true, "r-before", "append_only"};
   store.PrepareTransaction("tx-maint-append-before", base_commit, {append_before});
-  hyleon::metadata::TransactionParticipant const maintenance{
+  ::hyleon::metadata::TransactionParticipant const maintenance{
       table_id, 2, 3, path, false, "", "base_write", true, base_commit};
   store.PrepareTransaction("gc-compact:maint-1", base_commit, {maintenance});
   const int64_t maintenance_commit =
@@ -3639,7 +3653,7 @@ void RunMaintenanceCompactionVisibility(MetadataStore& store) {
   std::vector<std::string> ranges;
   store.VisibleMemWalRanges(table_id, append_commit, ranges);
   REQUIRE((std::find(ranges.begin(), ranges.end(), "r-before") != ranges.end()));
-  std::vector<hyleon::metadata::VisibleVersionRow> history;
+  std::vector<::hyleon::metadata::VisibleVersionRow> history;
   store.ListVisibleVersionHistory(table_id, history);
   bool saw_maintenance = false;
   for (const auto& row : history) {
@@ -3650,27 +3664,27 @@ void RunMaintenanceCompactionVisibility(MetadataStore& store) {
   }
   REQUIRE(saw_maintenance);
   const int64_t snapshot_1 = store.CurrentCommitTsn();
-  hyleon::metadata::TransactionParticipant const modify{
+  ::hyleon::metadata::TransactionParticipant const modify{
       table_id, 3, 3, path, true, "r-modify", "modify_existing"};
   store.PrepareTransaction("tx-maint-modify", snapshot_1, {modify});
   REQUIRE((store.CommitPreparedTransaction("tx-maint-modify", {modify}) > append_commit));
-  hyleon::metadata::TransactionParticipant const maintenance_conflict{
+  ::hyleon::metadata::TransactionParticipant const maintenance_conflict{
       table_id, 3, 4, path, false, "", "base_write", true, snapshot_1};
   store.PrepareTransaction("gc-compact:maint-conflict", snapshot_1, {maintenance_conflict});
   REQUIRE_THROWS_AS(
       store.CommitPreparedTransaction("gc-compact:maint-conflict", {maintenance_conflict}),
-      hyleon::metadata::MetadataError);
+      ::hyleon::metadata::MetadataError);
   store.AbortPreparedTransaction("gc-compact:maint-conflict");
   const int64_t snapshot_2 = store.CurrentCommitTsn();
-  hyleon::metadata::TransactionParticipant const append_late{
+  ::hyleon::metadata::TransactionParticipant const append_late{
       table_id, 3, 3, path, true, "r-late", "append_only"};
   store.PrepareTransaction("tx-maint-append-late", snapshot_2, {append_late});
-  hyleon::metadata::TransactionParticipant const logical_base{table_id, 3,  4,           path,
-                                                              false,    "", "base_write"};
+  ::hyleon::metadata::TransactionParticipant const logical_base{table_id, 3,  4,           path,
+                                                                false,    "", "base_write"};
   store.PrepareTransaction("tx-maint-logical", snapshot_2, {logical_base});
   REQUIRE((store.CommitPreparedTransaction("tx-maint-logical", {logical_base}) > 0));
   REQUIRE_THROWS_AS(store.CommitPreparedTransaction("tx-maint-append-late", {append_late}),
-                    hyleon::metadata::MetadataError);
+                    ::hyleon::metadata::MetadataError);
   store.AbortPreparedTransaction("tx-maint-append-late");
   store.DeleteVisibilityThrough(table_id, base_commit, true);
   ranges.clear();
@@ -3682,16 +3696,16 @@ void RunMaintenanceCompactionVisibility(MetadataStore& store) {
   constexpr int64_t concurrent_table = 900000003;
   const std::string concurrent_path = "/tmp/tx-maint/concurrent";
   store.RecordDatasetBaseline(concurrent_table, 1, concurrent_path);
-  hyleon::metadata::TransactionParticipant const concurrent_base{
+  ::hyleon::metadata::TransactionParticipant const concurrent_base{
       concurrent_table, 1, 2, concurrent_path, false, "", "base_write"};
   store.PrepareTransaction("tx-maint-concurrent-base", snapshot_0, {concurrent_base});
   const int64_t concurrent_base_commit =
       store.CommitPreparedTransaction("tx-maint-concurrent-base", {concurrent_base});
-  hyleon::metadata::TransactionParticipant const concurrent_append{
+  ::hyleon::metadata::TransactionParticipant const concurrent_append{
       concurrent_table, 2, 2, concurrent_path, true, "r-concurrent", "append_only"};
   store.PrepareTransaction("tx-maint-concurrent-append", concurrent_base_commit,
                            {concurrent_append});
-  hyleon::metadata::TransactionParticipant const concurrent_maintenance{
+  ::hyleon::metadata::TransactionParticipant const concurrent_maintenance{
       concurrent_table,      2, 3, concurrent_path, false, "", "base_write", true,
       concurrent_base_commit};
   store.PrepareTransaction("gc-compact:maint-concurrent", concurrent_base_commit,
@@ -3734,7 +3748,7 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   REQUIRE((schema_id > 0));
   SchemaInfo schema;
   REQUIRE(!store.GetSchema(catalog.id, "s1", schema));
-  hyleon::metadata::DdlOperation create_schema;
+  ::hyleon::metadata::DdlOperation create_schema;
   create_schema.action = "CREATE_SCHEMA";
   create_schema.schema_id = schema_id;
   create_schema.catalog_id = catalog.id;
@@ -3750,7 +3764,7 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   store.EnsureTransaction("tx-coord-table", snapshot);
   const int64_t table_id = store.AllocateTableId();
   REQUIRE((table_id > 0));
-  hyleon::metadata::DdlOperation create_table;
+  ::hyleon::metadata::DdlOperation create_table;
   create_table.action = "CREATE_TABLE";
   create_table.table_id = table_id;
   create_table.schema_id = schema.id;
@@ -3767,11 +3781,11 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   {
     store.EnsureTransaction("tx-coord-create-abort", snapshot);
     const int64_t orphan_id = store.AllocateTableId();
-    hyleon::metadata::TransactionParticipant const orphan{
+    ::hyleon::metadata::TransactionParticipant const orphan{
         orphan_id, 4, 4, "/tmp/txn-coord/orphan.lance", false, "", "base_write"};
     store.PrepareTableWrite("tx-coord-create-abort", snapshot, orphan);
     store.AbortPreparedTransaction("tx-coord-create-abort");
-    std::vector<hyleon::metadata::GcTask> orphan_tasks;
+    std::vector<::hyleon::metadata::GcTask> orphan_tasks;
     store.ClaimGcTasks("orphan-owner", 100, 60, orphan_tasks);
     bool found_orphan_task = false;
     for (const auto& task : orphan_tasks) {
@@ -3788,8 +3802,8 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   int64_t version = 0;
   REQUIRE(store.VisibleDatasetVersion(table_id, snapshot, version));
   REQUIRE((version == 7));
-  hyleon::metadata::TransactionParticipant const write{table_id, 7, 8, "/tmp/txn-coord/t1.lance",
-                                                       false,    ""};
+  ::hyleon::metadata::TransactionParticipant const write{table_id, 7, 8, "/tmp/txn-coord/t1.lance",
+                                                         false,    ""};
   store.PrepareTableWrite("tx-coord-write", snapshot, write);
   const int64_t write_commit = store.CommitPreparedTransaction("tx-coord-write", {write});
   REQUIRE((write_commit > schema_commit));
@@ -3797,28 +3811,28 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   REQUIRE((version == 7));
   REQUIRE(store.VisibleDatasetVersion(table_id, write_commit, version));
   REQUIRE((version == 8));
-  hyleon::metadata::TransactionParticipant const reserve_a{
+  ::hyleon::metadata::TransactionParticipant const reserve_a{
       table_id, 8, 8, "/tmp/txn-coord/t1.lance", false, "", "base_write"};
-  hyleon::metadata::TransactionParticipant const reserve_b{
+  ::hyleon::metadata::TransactionParticipant const reserve_b{
       table_id, 8, 8, "/tmp/txn-coord/t1.lance", false, "", "base_write"};
   store.PrepareTableWrite("tx-coord-reserve-a", write_commit, reserve_a);
   REQUIRE_THROWS_AS(store.PrepareTableWrite("tx-coord-reserve-b", write_commit, reserve_b),
-                    hyleon::metadata::MetadataError);
+                    ::hyleon::metadata::MetadataError);
   store.AbortPreparedTransaction("tx-coord-reserve-a");
   store.PrepareTableWrite("tx-coord-reserve-b", write_commit, reserve_b);
   store.AbortPreparedTransaction("tx-coord-reserve-b");
-  hyleon::metadata::TransactionParticipant const stale{
+  ::hyleon::metadata::TransactionParticipant const stale{
       table_id, 7, 7, "/tmp/txn-coord/t1.lance", false, "", "base_write"};
   store.PrepareTableWrite("tx-coord-stale", write_commit, stale);
   REQUIRE_THROWS_AS(store.CommitPreparedTransaction("tx-coord-stale", {stale}),
-                    hyleon::metadata::MetadataError);
+                    ::hyleon::metadata::MetadataError);
   store.AbortPreparedTransaction("tx-coord-stale");
-  hyleon::metadata::TransactionParticipant const hidden{
+  ::hyleon::metadata::TransactionParticipant const hidden{
       table_id, 8, 9, "/tmp/txn-coord/t1.lance", false, "", "base_write"};
   store.PrepareTableWrite("tx-coord-abort", write_commit, hidden);
   store.UpdateTableWriteVersion("tx-coord-abort", table_id, 9);
   store.AbortPreparedTransaction("tx-coord-abort");
-  std::vector<hyleon::metadata::GcTask> tasks;
+  std::vector<::hyleon::metadata::GcTask> tasks;
   store.ClaimGcTasks("gc-owner", 100, 60, tasks);
   bool found_version_task = false;
   for (const auto& task : tasks) {
@@ -3828,7 +3842,7 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
     }
   }
   REQUIRE(found_version_task);
-  hyleon::metadata::TransactionParticipant memwal{
+  ::hyleon::metadata::TransactionParticipant memwal{
       table_id, 8, 8, "/tmp/txn-coord/t1.lance", true, "", "append_only"};
   store.PrepareTableWrite("tx-coord-memwal", write_commit, memwal);
   memwal.memwal_ranges = "shard-a,1,2|shard-a,1";
@@ -3843,7 +3857,7 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   txids.clear();
   store.VisibleMemWalTransactions(table_id, write_commit, txids);
   REQUIRE((std::find(txids.begin(), txids.end(), "tx-coord-memwal") == txids.end()));
-  hyleon::metadata::TransactionParticipant const memwal_abort{
+  ::hyleon::metadata::TransactionParticipant const memwal_abort{
       table_id, 8, 8, "/tmp/txn-coord/t1.lance", true, "", "append_only"};
   store.PrepareTableWrite("tx-coord-memwal-abort", memwal_commit, memwal_abort);
   store.AbortPreparedTransaction("tx-coord-memwal-abort");
@@ -3854,7 +3868,7 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
     if (task.kind == "memwal_tx:tx-coord-memwal-abort" && task.table_id == table_id) {
       found_memwal_task = true;
       store.FailGcTask(task.task_id, "gc-owner");
-      std::vector<hyleon::metadata::GcTask> retried;
+      std::vector<::hyleon::metadata::GcTask> retried;
       store.ClaimGcTasks("gc-owner", 100, 60, retried);
       bool still_pending = false;
       for (const auto& pending : retried) {
@@ -3868,7 +3882,7 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   }
   REQUIRE(found_memwal_task);
   store.EnsureTransaction("tx-coord-rename", memwal_commit);
-  hyleon::metadata::DdlOperation rename_table;
+  ::hyleon::metadata::DdlOperation rename_table;
   rename_table.action = "RENAME_TABLE";
   rename_table.table_id = table_id;
   rename_table.schema_id = schema.id;
@@ -3882,7 +3896,7 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   REQUIRE((renamed.id == table_id));
   REQUIRE(!store.GetTable(schema.id, "t1", renamed));
   store.EnsureTransaction("tx-coord-index", rename_commit);
-  hyleon::metadata::DdlOperation create_index;
+  ::hyleon::metadata::DdlOperation create_index;
   create_index.action = "CREATE_INDEX";
   create_index.table_id = table_id;
   create_index.name = "idx1";
@@ -3904,7 +3918,7 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   store.AbortPreparedTransaction("tx-coord-drop-index-abort");
   REQUIRE((store.ListIndexes(table_id).size() == 1));
   store.EnsureTransaction("tx-coord-drop-index", index_commit);
-  hyleon::metadata::DdlOperation drop_index;
+  ::hyleon::metadata::DdlOperation drop_index;
   drop_index.action = "DROP_INDEX";
   drop_index.table_id = table_id;
   drop_index.index_id = indexes[0].id;
@@ -3921,7 +3935,7 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   store.AbortPreparedTransaction("tx-coord-drop-table-abort");
   REQUIRE(store.GetTable(schema.id, "t1_renamed", table));
   store.EnsureTransaction("tx-coord-drop-table", index_commit);
-  hyleon::metadata::DdlOperation drop_table;
+  ::hyleon::metadata::DdlOperation drop_table;
   drop_table.action = "DROP_TABLE";
   drop_table.table_id = table_id;
   drop_table.schema_id = schema.id;
@@ -3945,7 +3959,7 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   REQUIRE(found_gc);
   REQUIRE((store.GcWatermark(0) >= 0));
   store.RecordGcTask("dataset_path", table_id, "/tmp/txn-coord/gc-owner", 0);
-  std::vector<hyleon::metadata::GcTask> owner_a_tasks;
+  std::vector<::hyleon::metadata::GcTask> owner_a_tasks;
   store.ClaimGcTasks("maintenance-owner-a", 100, 60, owner_a_tasks);
   int64_t owner_task_id = 0;
   for (const auto& task : owner_a_tasks) {
@@ -3954,14 +3968,14 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
     }
   }
   REQUIRE((owner_task_id > 0));
-  std::vector<hyleon::metadata::GcTask> owner_b_tasks;
+  std::vector<::hyleon::metadata::GcTask> owner_b_tasks;
   store.ClaimGcTasks("maintenance-owner-b", 100, 60, owner_b_tasks);
   for (const auto& task : owner_b_tasks) {
     REQUIRE((task.task_id != owner_task_id));
   }
   store.DeleteGcTask(owner_task_id, "maintenance-owner-a");
   store.EnsureTransaction("tx-coord-drop-schema", drop_table_commit);
-  hyleon::metadata::DdlOperation drop_schema;
+  ::hyleon::metadata::DdlOperation drop_schema;
   drop_schema.action = "DROP_SCHEMA";
   drop_schema.catalog_id = catalog.id;
   drop_schema.schema_id = schema.id;
@@ -4453,7 +4467,7 @@ void RunRoleTransactionContract(MetadataStore& store) {
   REQUIRE((store.DropRole("session_tx_role") == WriteResult::Changed));
 }
 
-void RunSuite(hyleon::metadata::MetadataStore& store) {
+void RunSuite(::hyleon::metadata::MetadataStore& store) {
   Stamp("initialize");
   store.Initialize();
   store.Initialize();
@@ -4520,7 +4534,7 @@ std::unique_ptr<MetadataStore> ConnectPostgres(const MetadataConfig& config) {
   std::string last_error;
   for (int attempt = 1; attempt <= kPostgresConnectAttempts; ++attempt) {
     try {
-      auto store = hyleon::metadata::CreateMetadataStore(config);
+      auto store = ::hyleon::metadata::CreateMetadataStore(config);
       if (attempt > 1) {
         std::cout << "  connected after " << Seconds(ElapsedSeconds(started)) << "s and " << attempt
                   << " attempts" << '\n';
@@ -4574,7 +4588,7 @@ void RunBackendsReadTheSameRows(const std::string& dsn) {
   duckdb_config.backend = MetadataBackend::Duckdb;
   duckdb_config.path = duckdb_path.string();
 
-  auto duckdb_store = hyleon::metadata::CreateMetadataStore(duckdb_config);
+  auto duckdb_store = ::hyleon::metadata::CreateMetadataStore(duckdb_config);
   duckdb_store->Initialize();
 
   MetadataConfig postgres_config;
@@ -4608,7 +4622,7 @@ void RunBackendsReadTheSameRows(const std::string& dsn) {
 }
 
 #if defined(__linux__)
-namespace hyleon_test {
+namespace hyleon::testing {
 using HelperEntry = int (*)(const char* path);
 void SetHelperEntry(HelperEntry entry);
 
@@ -4662,7 +4676,7 @@ TEST_CASE("the contract holds on the duckdb backend", "[metadata_store]") {
   config.backend = MetadataBackend::Duckdb;
   config.path = duckdb_path.string();
   Stamp("duckdb.start");
-  auto store = hyleon::metadata::CreateMetadataStore(config);
+  auto store = ::hyleon::metadata::CreateMetadataStore(config);
   RunSuite(*store);
   Stamp("duckdb.end");
 }
@@ -4698,18 +4712,18 @@ struct RecordingSwapBackend {
   [[nodiscard]] static bool TryExecuteCommit([[maybe_unused]] std::string& failure) {
     return true;
   }
-  [[nodiscard]] hyleon::pgwire::FailureReport CleanupTransaction() const {
+  [[nodiscard]] ::hyleon::common::failure::FailureReport CleanupTransaction() const {
     if (fatal_rollback) {
       throw duckdb::InterruptException();
     }
     if (refuse_rollback) {
       return {"ROLLBACK failed: the connection is gone",
-              std::string(hyleon::pgwire::sqlstate::INTERNAL_ERROR)};
+              std::string(::hyleon::common::failure::sqlstate::kInternalError)};
     }
     return {};
   }
   static bool ReadTableById([[maybe_unused]] int64_t id,
-                            [[maybe_unused]] hyleon::metadata::TableInfo& table) {
+                            [[maybe_unused]] ::hyleon::metadata::TableInfo& table) {
     return false;
   }
 };
@@ -4720,16 +4734,16 @@ void RunThrough(RecordingSwapBackend& backend, const Body& body) {
     body();
   } catch (...) {
     const std::exception_ptr thrown = std::current_exception();
-    const hyleon::pgwire::FailureReport original =
-        hyleon::pgwire::DescribeCaughtException("the body failed");
-    const hyleon::pgwire::FailureReport cleanup = backend.CleanupTransaction();
-    if (hyleon::pgwire::IsFatalException(thrown)) {
+    const ::hyleon::common::failure::FailureReport original =
+        ::hyleon::common::failure::DescribeCaughtException("the body failed");
+    const ::hyleon::common::failure::FailureReport cleanup = backend.CleanupTransaction();
+    if (::hyleon::common::failure::IsFatalException(thrown)) {
       std::rethrow_exception(thrown);
     }
     if (!cleanup.message.empty()) {
-      throw hyleon::metadata::MetadataError(
-          hyleon::metadata::MergeTransactionFailure(
-              original, hyleon::metadata::kMetadataTransactionName, cleanup, cleanup.sqlstate)
+      throw ::hyleon::metadata::MetadataError(
+          ::hyleon::metadata::MergeTransactionFailure(
+              original, ::hyleon::metadata::kMetadataTransactionName, cleanup, cleanup.sqlstate)
               .message);
     }
     throw;
@@ -4750,7 +4764,7 @@ bool RethrewFatal(const std::function<void()>& run) {
 bool KeptMetadataError(const std::function<void()>& run, std::string_view expected_detail) {
   try {
     run();
-  } catch (const hyleon::metadata::MetadataError& error) {
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     return std::string_view(error.what()).find(expected_detail) != std::string_view::npos;
   } catch (...) {
     return false;
@@ -4776,7 +4790,7 @@ TEST_CASE("a fatal exception in a metadata transaction body stays fatal", "[meta
   REQUIRE(KeptMetadataError(
       [&] {
         RunThrough(merged, [] {
-          throw hyleon::metadata::MetadataError("metadata: the swap lost a version");
+          throw ::hyleon::metadata::MetadataError("metadata: the swap lost a version");
         });
       },
       "ROLLBACK failed"));
@@ -4805,9 +4819,9 @@ TEST_CASE("an interrupted cascade is completed by the next drop", "[metadata_sto
 }
 
 TEST_CASE("the contract holds on the postgres backend", "[metadata_store]") {
-  const std::optional<std::string> dsn = hyleon::testing::TestConfigString("metadata", "dsn");
+  const std::optional<std::string> dsn = ::hyleon::testing::TestConfigString("metadata", "dsn");
   const bool postgres_required =
-      hyleon::testing::TestConfigBool("metadata", "require_postgres").value_or(false);
+      ::hyleon::testing::TestConfigBool("metadata", "require_postgres").value_or(false);
   if (!dsn.has_value() || dsn->empty()) {
     if (postgres_required) {
       FAIL(
@@ -4835,7 +4849,7 @@ TEST_CASE("the batch listing answers a whole catalog in one round trip", "[metad
 }
 
 TEST_CASE("both backends read the same rows", "[metadata_store]") {
-  const std::optional<std::string> dsn = hyleon::testing::TestConfigString("metadata", "dsn");
+  const std::optional<std::string> dsn = ::hyleon::testing::TestConfigString("metadata", "dsn");
   if (!dsn.has_value() || dsn->empty()) {
     WARN("set metadata.dsn in test-config.toml to exercise the postgres backend");
     return;
@@ -4847,18 +4861,19 @@ TEST_CASE("a statement that fails to prepare keeps the engine's sqlstate", "[met
   duckdb::DuckDB database(nullptr);
   duckdb::Connection connection(database);
   auto prepared = connection.Prepare("SELECT no_such_column FROM no_such_table");
-  REQUIRE(hyleon::pgwire::Failed(prepared.get()));
-  const hyleon::pgwire::FailureReport report = hyleon::pgwire::DescribeFailure(prepared.get());
+  REQUIRE(::hyleon::common::failure::Failed(prepared.get()));
+  const ::hyleon::common::failure::FailureReport report =
+      ::hyleon::common::failure::DescribeFailure(prepared.get());
   REQUIRE(!report.message.empty());
   REQUIRE((report.message != "unknown error"));
   REQUIRE(!report.sqlstate.empty());
-  REQUIRE((report.sqlstate != hyleon::pgwire::sqlstate::INTERNAL_ERROR));
+  REQUIRE((report.sqlstate != ::hyleon::common::failure::sqlstate::kInternalError));
 }
 
 TEST_CASE("the metadata schema carries the permission tables", "[metadata_store]") {
   duckdb::DuckDB database(nullptr);
   duckdb::Connection connection(database);
-  auto created = connection.Query(hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
+  auto created = connection.Query(::hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
   REQUIRE((created != nullptr));
   REQUIRE((!created->HasError()));
   REQUIRE((Scalar(connection,
@@ -4885,7 +4900,7 @@ TEST_CASE("the metadata schema carries the permission tables", "[metadata_store]
 TEST_CASE("the metadata schema carries the partition tables", "[metadata_store]") {
   duckdb::DuckDB database(nullptr);
   duckdb::Connection connection(database);
-  auto created = connection.Query(hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
+  auto created = connection.Query(::hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
   REQUIRE((created != nullptr));
   REQUIRE((!created->HasError()));
   auto count = connection.Query(
@@ -4898,30 +4913,30 @@ TEST_CASE("the metadata schema carries the partition tables", "[metadata_store]"
 
 TEST_CASE("a partition specification needs a table, a column and RANGE",
           "[metadata_store][partition]") {
-  auto store = hyleon::metadata::CreateMetadataStore(
+  auto store = ::hyleon::metadata::CreateMetadataStore(
       DuckdbConfigFor(ScratchDatabase("partition_spec_validation")));
   store->Initialize();
-  hyleon::metadata::PartitionSpecInfo valid;
+  ::hyleon::metadata::PartitionSpecInfo valid;
   valid.table_id = 1;
   valid.partition_column = "event_id";
   valid.partition_method = "RANGE";
-  REQUIRE_NOTHROW(hyleon::metadata::ValidatePartitionSpec(valid));
+  REQUIRE_NOTHROW(::hyleon::metadata::ValidatePartitionSpec(valid));
 
-  hyleon::metadata::PartitionSpecInfo no_table = valid;
+  ::hyleon::metadata::PartitionSpecInfo no_table = valid;
   no_table.table_id = 0;
-  hyleon::metadata::PartitionSpecInfo no_column = valid;
+  ::hyleon::metadata::PartitionSpecInfo no_column = valid;
   no_column.partition_column = "";
-  hyleon::metadata::PartitionSpecInfo wrong_method = valid;
+  ::hyleon::metadata::PartitionSpecInfo wrong_method = valid;
   wrong_method.partition_method = "HASH";
   for (const auto* invalid : {&no_table, &no_column, &wrong_method}) {
-    REQUIRE_THROWS_AS(hyleon::metadata::ValidatePartitionSpec(*invalid),
-                      hyleon::metadata::MetadataError);
-    REQUIRE_THROWS_AS(store->CreatePartitionSpec(*invalid), hyleon::metadata::MetadataError);
+    REQUIRE_THROWS_AS(::hyleon::metadata::ValidatePartitionSpec(*invalid),
+                      ::hyleon::metadata::MetadataError);
+    REQUIRE_THROWS_AS(store->CreatePartitionSpec(*invalid), ::hyleon::metadata::MetadataError);
   }
   std::string message;
   try {
     store->CreatePartitionSpec(wrong_method);
-  } catch (const hyleon::metadata::MetadataError& error) {
+  } catch (const ::hyleon::metadata::MetadataError& error) {
     message = error.what();
   }
   REQUIRE((message == "metadata: invalid partition specification"));
@@ -4929,7 +4944,7 @@ TEST_CASE("a partition specification needs a table, a column and RANGE",
 
 TEST_CASE("duckdb partition commits publish versions optimistically",
           "[metadata_store][partition]") {
-  auto store = hyleon::metadata::CreateMetadataStore(
+  auto store = ::hyleon::metadata::CreateMetadataStore(
       DuckdbConfigFor(ScratchDatabase("partition_commit_version")));
   store->Initialize();
   CatalogInfo catalog;
@@ -4941,12 +4956,12 @@ TEST_CASE("duckdb partition commits publish versions optimistically",
   TableInfo table;
   REQUIRE((store->CreateTable(schema.id, "events", "/tmp/partition_commit/public/events", "",
                               table) == WriteResult::Changed));
-  hyleon::metadata::PartitionSpecInfo spec;
+  ::hyleon::metadata::PartitionSpecInfo spec;
   spec.table_id = table.id;
   spec.partition_column = "event_id";
   spec.partition_method = "RANGE";
   REQUIRE((store->CreatePartitionSpec(spec) == WriteResult::Changed));
-  hyleon::metadata::PartitionInfo partition;
+  ::hyleon::metadata::PartitionInfo partition;
   partition.table_id = table.id;
   partition.partition_name = "p0";
   partition.lower_bound = 0;
@@ -4959,7 +4974,7 @@ TEST_CASE("duckdb partition commits publish versions optimistically",
 
 TEST_CASE("partition commit coordinator cleans orphan on version conflict",
           "[metadata_store][partition]") {
-  auto store = hyleon::metadata::CreateMetadataStore(
+  auto store = ::hyleon::metadata::CreateMetadataStore(
       DuckdbConfigFor(ScratchDatabase("partition_commit_coordinator")));
   store->Initialize();
   CatalogInfo catalog;
@@ -4971,12 +4986,12 @@ TEST_CASE("partition commit coordinator cleans orphan on version conflict",
   TableInfo table;
   REQUIRE((store->CreateTable(schema.id, "events", "/tmp/coordinator/public/events", "", table) ==
            WriteResult::Changed));
-  hyleon::metadata::PartitionSpecInfo spec;
+  ::hyleon::metadata::PartitionSpecInfo spec;
   spec.table_id = table.id;
   spec.partition_column = "event_id";
   spec.partition_method = "RANGE";
   REQUIRE((store->CreatePartitionSpec(spec) == WriteResult::Changed));
-  hyleon::metadata::PartitionInfo partition;
+  ::hyleon::metadata::PartitionInfo partition;
   partition.table_id = table.id;
   partition.partition_name = "p0";
   partition.lower_bound = 0;
@@ -4986,8 +5001,8 @@ TEST_CASE("partition commit coordinator cleans orphan on version conflict",
   REQUIRE((store->UpdatePartitionVersion(table.id, "p0", 1, 1, 1, 0) == WriteResult::Changed));
 
   bool cleaned = false;
-  const hyleon::metadata::PartitionCommit commit{table.id, "p0", 2, 2, 1, 0};
-  auto result = hyleon::metadata::CommitAndPublishPartition(
+  const ::hyleon::metadata::PartitionCommit commit{table.id, "p0", 2, 2, 1, 0};
+  auto result = ::hyleon::metadata::CommitAndPublishPartition(
       *store, commit, [] { return true; }, [&] { cleaned = true; });
   REQUIRE(result.leaf_committed);
   REQUIRE(result.cleanup_attempted);
@@ -4998,9 +5013,9 @@ TEST_CASE("partition commit coordinator cleans orphan on version conflict",
 TEST_CASE("initialize reports the previous schema version", "[metadata_store]") {
   const auto path = ScratchDatabase("initialize_previous_version.duckdb");
   {
-    auto store = hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(path));
+    auto store = ::hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(path));
     REQUIRE((store->Initialize() == -1));
-    REQUIRE((store->Initialize() == hyleon::metadata::kMetadataSchemaVersion));
+    REQUIRE((store->Initialize() == ::hyleon::metadata::kMetadataSchemaVersion));
   }
   RemoveScratchDatabase(path);
   {
@@ -5008,9 +5023,9 @@ TEST_CASE("initialize reports the previous schema version", "[metadata_store]") 
     stale.path = ScratchPath("initialize_migration_version.duckdb");
     stale.WriteVersionTenLayout();
     {
-      auto migrated = hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(stale.path));
+      auto migrated = ::hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(stale.path));
       REQUIRE((migrated->Initialize() == 10));
-      REQUIRE((migrated->Initialize() == hyleon::metadata::kMetadataSchemaVersion));
+      REQUIRE((migrated->Initialize() == ::hyleon::metadata::kMetadataSchemaVersion));
     }
     RemoveScratchDatabase(stale.path);
   }

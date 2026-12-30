@@ -10,18 +10,15 @@
 
 #include "catch.hpp"
 #include "duckdb/common/exception.hpp"
-#include "metadata/metadata_store.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
+using namespace ::hyleon::metadata;
 
 namespace {
 
-using hyleon::metadata::AcceptableNames;
-using hyleon::metadata::CatalogOwnership;
-using hyleon::metadata::CatalogStorage;
-using hyleon::metadata::MetadataBackend;
-using hyleon::metadata::NameOf;
-using hyleon::metadata::ParseCatalogOwnership;
-using hyleon::metadata::ParseCatalogStorage;
-using hyleon::metadata::ParseMetadataBackend;
+using ::hyleon::metadata::CatalogOwnership;
+using ::hyleon::metadata::CatalogStorage;
+using ::hyleon::metadata::MetadataBackend;
 
 constexpr std::array<std::string_view, 8> kIllegalNames = {
     "", " ", "locall", "remote ", "read--write", "managed-catalog", "postgre", "duckdb2"};

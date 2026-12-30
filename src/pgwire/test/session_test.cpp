@@ -1,11 +1,11 @@
-#include "pgwire/session.hpp"
-#include "little_endian.hpp"
-#include "pgwire/binary.hpp"
-#include "pgwire/buffer.hpp"
-#include "pgwire/catalog_compat.hpp"
-#include "pgwire/pg_compat.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/scram.hpp"
+#include "hyleon/pgwire/session.hpp"
+#include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "hyleon/pgwire/buffer.hpp"
+#include "hyleon/pgwire/catalog_compat.hpp"
+#include "hyleon/pgwire/pg_compat.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/scram.hpp"
 
 #include "duckdb.hpp"
 
@@ -26,6 +26,8 @@
 #include <vector>
 #include "catch.hpp"
 #include "pgwire_test_support.hpp"
+using namespace ::hyleon::common::bytes;
+using namespace ::hyleon::pgwire;
 
 namespace {
 
@@ -33,14 +35,14 @@ void RemoveFile(const char* path) {
   REQUIRE((std::remove(path) == 0 || errno == ENOENT));
 }
 
-using hyleon::pgwire::testing::BinaryCopyRecords;
-using hyleon::pgwire::testing::CatalogDeployment;
-using hyleon::pgwire::testing::Deployment;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::Run;
-using hyleon::pgwire::testing::SessionOptionsFor;
-using hyleon::pgwire::testing::SqlStateOf;
-using hyleon::pgwire::testing::TextOf;
+using ::hyleon::testing::BinaryCopyRecords;
+using ::hyleon::testing::CatalogDeployment;
+using ::hyleon::testing::Deployment;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::Run;
+using ::hyleon::testing::SessionOptionsFor;
+using ::hyleon::testing::SqlStateOf;
+using ::hyleon::testing::TextOf;
 
 struct StartResult {
   bool started = false;
@@ -51,7 +53,7 @@ struct StartResult {
 StartResult StartSession(const Deployment& deployment, const std::string& requested_catalog,
                          const std::string& timezone = "UTC") {
   auto options = SessionOptionsFor(deployment.default_catalog, requested_catalog, timezone);
-  hyleon::pgwire::Session session(deployment.database, std::move(options));
+  ::hyleon::pgwire::Session session(deployment.database, std::move(options));
   RecordingSink sink;
   StartResult result;
   result.started = session.Start("hyleon_session_test", sink);
@@ -60,10 +62,10 @@ StartResult StartSession(const Deployment& deployment, const std::string& reques
   return result;
 }
 
-std::unique_ptr<hyleon::pgwire::Session> StartSessionFor(const Deployment& deployment,
-                                                         const std::string& name) {
+std::unique_ptr<::hyleon::pgwire::Session> StartSessionFor(const Deployment& deployment,
+                                                           const std::string& name) {
   RecordingSink sink;
-  auto session = hyleon::pgwire::testing::StartSession(
+  auto session = ::hyleon::testing::StartSession(
       deployment.database,
       SessionOptionsFor(deployment.default_catalog, deployment.default_catalog), name, sink);
   REQUIRE((session != nullptr));
@@ -75,9 +77,9 @@ struct ListedSetting {
   std::string value;
 };
 
-class AllSettingsSink final : public hyleon::pgwire::MessageSink {
+class AllSettingsSink final : public ::hyleon::pgwire::MessageSink {
 public:
-  void Send(hyleon::pgwire::Buffer& messages) override {
+  void Send(::hyleon::pgwire::Buffer& messages) override {
     messages_.append(messages.Data());
     messages.Clear();
   }
@@ -87,7 +89,7 @@ public:
     size_t position = 0;
     while (position + 5 <= messages_.size()) {
       const char kind = messages_[position];
-      const uint32_t length = hyleon::pgwire::ReadBigEndianUInt32(messages_, position + 1);
+      const uint32_t length = ::hyleon::pgwire::ReadBigEndianUInt32(messages_, position + 1);
       if (length < 4 || position + 1 + length > messages_.size()) {
         break;
       }
@@ -97,11 +99,11 @@ public:
       if (kind != 'D' || fields_at + 2 > end) {
         continue;
       }
-      const uint32_t columns = hyleon::pgwire::ReadBigEndianUInt16(messages_, fields_at);
+      const uint32_t columns = ::hyleon::pgwire::ReadBigEndianUInt16(messages_, fields_at);
       size_t field_at = fields_at + 2;
       std::vector<std::string> fields;
       for (uint32_t column = 0; column < columns && field_at + 4 <= end; column++) {
-        const uint32_t field_size = hyleon::pgwire::ReadBigEndianUInt32(messages_, field_at);
+        const uint32_t field_size = ::hyleon::pgwire::ReadBigEndianUInt32(messages_, field_at);
         field_at += 4;
         if (field_at + field_size > end) {
           break;
@@ -120,7 +122,7 @@ private:
   std::string messages_;
 };
 
-std::vector<ListedSetting> ListedSettings(hyleon::pgwire::Session& session) {
+std::vector<ListedSetting> ListedSettings(::hyleon::pgwire::Session& session) {
   AllSettingsSink sink;
   session.SimpleQuery("SHOW ALL", sink);
   return sink.Listed();
@@ -143,7 +145,7 @@ void RequireFailedBatch(const RecordingSink& sink) {
   REQUIRE((sink.MessageCount('Z') == 1));
 }
 
-void RequireFailedStatement(hyleon::pgwire::Session& session, const Deployment& deployment,
+void RequireFailedStatement(::hyleon::pgwire::Session& session, const Deployment& deployment,
                             const std::string& sql, const char* sqlstate) {
   RecordingSink sink;
   session.SimpleQuery(sql, sink);
@@ -152,15 +154,15 @@ void RequireFailedStatement(hyleon::pgwire::Session& session, const Deployment& 
   REQUIRE((WrittenRowCount(deployment) == 0));
 }
 
-hyleon::pgwire::SessionOptions BehavioralSettingOptions(const Deployment& deployment,
-                                                        std::string_view name,
-                                                        std::string_view value) {
+::hyleon::pgwire::SessionOptions BehavioralSettingOptions(const Deployment& deployment,
+                                                          std::string_view name,
+                                                          std::string_view value) {
   auto options = SessionOptionsFor(deployment.default_catalog, deployment.default_catalog);
   options.startup_options = {{std::string(name), std::string(value)}};
   return options;
 }
 
-void RequireSessionText(hyleon::pgwire::Session& session, std::string_view sql,
+void RequireSessionText(::hyleon::pgwire::Session& session, std::string_view sql,
                         const char* expected) {
   RecordingSink sink;
   session.SimpleQuery(sql, sink);
@@ -168,7 +170,7 @@ void RequireSessionText(hyleon::pgwire::Session& session, std::string_view sql,
   REQUIRE((sink.FirstTextValue() == expected));
 }
 
-void CheckFloatDigitsRejections(hyleon::pgwire::Session& session) {
+void CheckFloatDigitsRejections(::hyleon::pgwire::Session& session) {
   REQUIRE((SqlStateOf(session, "SET extra_float_digits = 'abc'") == "22023"));
   REQUIRE((SqlStateOf(session, "SET extra_float_digits = '1.5'") == "22023"));
   REQUIRE((SqlStateOf(session, "SET extra_float_digits = '7junk'") == "22023"));
@@ -178,7 +180,7 @@ void CheckFloatDigitsRejections(hyleon::pgwire::Session& session) {
   REQUIRE((TextOf(session, "SELECT CAST(1.2345678901234567 AS DOUBLE)") == "1.2345678901234567"));
 }
 
-void CheckFloatDigitsAcceptedValues(hyleon::pgwire::Session& session) {
+void CheckFloatDigitsAcceptedValues(::hyleon::pgwire::Session& session) {
   REQUIRE(SqlStateOf(session, "SET extra_float_digits = -1").empty());
   REQUIRE((TextOf(session, "SHOW extra_float_digits") == "-1"));
   RequireSessionText(session, "SELECT CAST(1.2345678901234567 AS DOUBLE)", "1.2345678901235");
@@ -193,7 +195,7 @@ void CheckFloatDigitsAcceptedValues(hyleon::pgwire::Session& session) {
   RequireSessionText(session, "SELECT CAST(1.2345678901234567 AS REAL)", "1.2345679");
 }
 
-void CheckConformingStringValues(hyleon::pgwire::Session& session) {
+void CheckConformingStringValues(::hyleon::pgwire::Session& session) {
   REQUIRE((SqlStateOf(session, "SET standard_conforming_strings = 'off'") == "0A000"));
   REQUIRE((SqlStateOf(session, "SET standard_conforming_strings = off") == "0A000"));
   REQUIRE((SqlStateOf(session, "SET standard_conforming_strings = 'nonsense'") == "22023"));
@@ -207,20 +209,20 @@ void CheckConformingStringValues(hyleon::pgwire::Session& session) {
 }
 
 void CheckBehavioralStartupOptions(Deployment& deployment) {
-  hyleon::pgwire::Session rejected_float(
+  ::hyleon::pgwire::Session rejected_float(
       deployment.database, BehavioralSettingOptions(deployment, "extra_float_digits", "99"));
   RecordingSink rejected_float_sink;
   REQUIRE(!rejected_float.Start("hyleon_session_test", rejected_float_sink));
   REQUIRE((rejected_float_sink.ErrorSqlState() == "22023"));
 
-  hyleon::pgwire::Session rejected_conforming(
+  ::hyleon::pgwire::Session rejected_conforming(
       deployment.database,
       BehavioralSettingOptions(deployment, "standard_conforming_strings", "off"));
   RecordingSink rejected_conforming_sink;
   REQUIRE(!rejected_conforming.Start("hyleon_session_test", rejected_conforming_sink));
   REQUIRE((rejected_conforming_sink.ErrorSqlState() == "0A000"));
 
-  hyleon::pgwire::Session accepted_float(
+  ::hyleon::pgwire::Session accepted_float(
       deployment.database, BehavioralSettingOptions(deployment, "extra_float_digits", "3"));
   RecordingSink accepted_float_sink;
   REQUIRE(accepted_float.Start("hyleon_session_test", accepted_float_sink));
@@ -301,7 +303,7 @@ TEST_CASE("a deployment without a default catalog", "[pgwire_session]") {
 TEST_CASE("the settings a deployment owns", "[pgwire_session]") {
   const CatalogDeployment deployment;
 
-  hyleon::pgwire::Session session(deployment.database, SessionOptionsFor("hyleon"));
+  ::hyleon::pgwire::Session session(deployment.database, SessionOptionsFor("hyleon"));
   RecordingSink sink;
   REQUIRE(session.Start("hyleon_session_test", sink));
 
@@ -325,7 +327,7 @@ TEST_CASE("a failed session option statement stops its batch", "[pgwire_session]
   CatalogDeployment deployment;
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.write_probe (id INTEGER)"));
 
-  hyleon::pgwire::Session session(deployment.database, SessionOptionsFor("hyleon"));
+  ::hyleon::pgwire::Session session(deployment.database, SessionOptionsFor("hyleon"));
   RecordingSink start_sink;
   REQUIRE(session.Start("hyleon_session_test", start_sink));
 
@@ -367,7 +369,7 @@ TEST_CASE("a setting that decides server behavior rejects values it cannot honor
 
 TEST_CASE("a setting value that fails to evaluate reports the engine's error", "[pgwire_session]") {
   const CatalogDeployment deployment;
-  hyleon::pgwire::Session session(deployment.database, SessionOptionsFor("hyleon"));
+  ::hyleon::pgwire::Session session(deployment.database, SessionOptionsFor("hyleon"));
   RecordingSink sink;
   REQUIRE(session.Start("hyleon_session_test", sink));
   REQUIRE((SqlStateOf(session, "SET application_name = missing_function()") == "42883"));
@@ -379,7 +381,7 @@ TEST_CASE("a session shows and refuses the read-only parameters it reports at st
   const CatalogDeployment deployment;
   const auto session_owner = StartSessionFor(deployment, "hyleon_session_test");
   auto& session = *session_owner;
-  const std::string handshake_iterations = std::to_string(hyleon::pgwire::ScramIterations());
+  const std::string handshake_iterations = std::to_string(::hyleon::pgwire::ScramIterations());
 
   REQUIRE((TextOf(session, "SHOW in_hot_standby") == "off"));
   REQUIRE((TextOf(session, "SHOW scram_iterations") == handshake_iterations));
@@ -422,14 +424,14 @@ TEST_CASE("a session shows every parameter it lists in SHOW ALL", "[pgwire_sessi
 
 namespace {
 
-hyleon::pgwire::SessionOptions QuotableSessionOptions(const Deployment& deployment) {
+::hyleon::pgwire::SessionOptions QuotableSessionOptions(const Deployment& deployment) {
   return SessionOptionsFor(deployment.default_catalog, deployment.default_catalog);
 }
 
 void RequireRejectedStartupCreatesNoTable(CatalogDeployment& deployment,
-                                          hyleon::pgwire::SessionOptions options,
+                                          ::hyleon::pgwire::SessionOptions options,
                                           const char* table) {
-  hyleon::pgwire::Session session(deployment.database, std::move(options));
+  ::hyleon::pgwire::Session session(deployment.database, std::move(options));
   RecordingSink sink;
   REQUIRE(!session.Start("hyleon_session_test", sink));
   REQUIRE(!sink.ErrorSqlState().empty());
@@ -446,7 +448,7 @@ void RequireQuotedStartupNameRefused(CatalogDeployment& deployment) {
 void RequireUnquotedStartupNameApplied(Deployment& deployment) {
   auto options = QuotableSessionOptions(deployment);
   options.startup_options = {{"search_path", "main"}};
-  hyleon::pgwire::Session session(deployment.database, std::move(options));
+  ::hyleon::pgwire::Session session(deployment.database, std::move(options));
   RecordingSink sink;
   REQUIRE(session.Start("hyleon_session_test", sink));
   RecordingSink show_sink;
@@ -596,10 +598,10 @@ TEST_CASE("startup options and SET agree on a PostgreSQL list value", "[pgwire_s
   CatalogDeployment deployment;
   REQUIRE(Run(deployment, "CREATE SCHEMA IF NOT EXISTS hyleon.public"));
 
-  hyleon::pgwire::SessionOptions options =
+  ::hyleon::pgwire::SessionOptions options =
       SessionOptionsFor(deployment.default_catalog, deployment.default_catalog);
   options.startup_options = {{"search_path", "E'public', main"}};
-  hyleon::pgwire::Session startup_session(deployment.database, std::move(options));
+  ::hyleon::pgwire::Session startup_session(deployment.database, std::move(options));
   RecordingSink start_sink;
   REQUIRE(startup_session.Start("hyleon_session_test", start_sink));
   RecordingSink startup_shown;
@@ -619,13 +621,13 @@ TEST_CASE("startup options and SET agree on a PostgreSQL list value", "[pgwire_s
 TEST_CASE("a session quotes the identity and the version it reports", "[pgwire_session]") {
   const CatalogDeployment deployment;
 
-  hyleon::pgwire::SessionOptions options;
+  ::hyleon::pgwire::SessionOptions options;
   options.catalog = deployment.default_catalog;
   options.requested_catalog = deployment.default_catalog;
   options.user = "hyleon'user";
   options.server_version = "16'0";
   options.timezone = "UTC";
-  hyleon::pgwire::Session session(deployment.database, std::move(options));
+  ::hyleon::pgwire::Session session(deployment.database, std::move(options));
   RecordingSink start_sink;
   REQUIRE(session.Start("hyleon_quoted_identity_test", start_sink));
 
@@ -642,7 +644,7 @@ TEST_CASE("a session quotes the identity and the version it reports", "[pgwire_s
 
 namespace {
 
-void RequireCommentedTimeZoneApplied(hyleon::pgwire::Session& session) {
+void RequireCommentedTimeZoneApplied(::hyleon::pgwire::Session& session) {
   RecordingSink commented_sink;
   session.SimpleQuery("SET /* the zone */ TIME ZONE 'Asia/Shanghai'", commented_sink);
   REQUIRE(commented_sink.ErrorSqlState().empty());
@@ -651,14 +653,14 @@ void RequireCommentedTimeZoneApplied(hyleon::pgwire::Session& session) {
   REQUIRE((shown_sink.FirstTextValue() == "Asia/Shanghai"));
 }
 
-void RequireSearchPathListApplied(Deployment& deployment, hyleon::pgwire::Session& session) {
+void RequireSearchPathListApplied(Deployment& deployment, ::hyleon::pgwire::Session& session) {
   REQUIRE(Run(deployment, "CREATE SCHEMA IF NOT EXISTS hyleon.scratch"));
   RecordingSink list_sink;
   session.SimpleQuery("SET search_path TO main, scratch", list_sink);
   REQUIRE(list_sink.ErrorSqlState().empty());
 }
 
-void RequireTimeZoneDefaultResets(hyleon::pgwire::Session& session) {
+void RequireTimeZoneDefaultResets(::hyleon::pgwire::Session& session) {
   RecordingSink default_sink;
   session.SimpleQuery("SET TimeZone = DEFAULT", default_sink);
   REQUIRE(default_sink.ErrorSqlState().empty());
@@ -687,7 +689,7 @@ TEST_CASE("a session sends exact rounded numeric values from the unchanged SQL",
   REQUIRE(Run(deployment, "INSERT INTO hyleon.main.numeric_samples VALUES (1,275705),(2,NULL)"));
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.numeric_fraction(value DECIMAL(18,4))"));
   REQUIRE(Run(deployment, "INSERT INTO hyleon.main.numeric_fraction VALUES (275705.25)"));
-  hyleon::pgwire::Session session(deployment.database, SessionOptionsFor("hyleon", "hyleon"));
+  ::hyleon::pgwire::Session session(deployment.database, SessionOptionsFor("hyleon", "hyleon"));
   RecordingSink started;
   REQUIRE(session.Start("hyleon_numeric_test", started));
 
@@ -715,7 +717,7 @@ TEST_CASE("a session sends exact rounded numeric values from the unchanged SQL",
 
 namespace {
 
-void RequireAnnotationExpressionRead(hyleon::pgwire::Session& session) {
+void RequireAnnotationExpressionRead(::hyleon::pgwire::Session& session) {
   RecordingSink values;
   session.SimpleQuery(R"SQL(SELECT segment->>'createdBy'
     FROM annotation CROSS JOIN LATERAL jsonb_array_elements(
@@ -726,7 +728,7 @@ void RequireAnnotationExpressionRead(hyleon::pgwire::Session& session) {
   REQUIRE((values.FirstColumnValues() == std::vector<std::optional<std::string>>{"operator-a"}));
 }
 
-void RequireJsonNullReportedAsJsonb(hyleon::pgwire::Session& session) {
+void RequireJsonNullReportedAsJsonb(::hyleon::pgwire::Session& session) {
   RecordingSink json_null;
   session.SimpleQuery("SELECT 'null'::jsonb", json_null);
   REQUIRE(json_null.ErrorSqlState().empty());
@@ -734,7 +736,7 @@ void RequireJsonNullReportedAsJsonb(hyleon::pgwire::Session& session) {
   REQUIRE((std::get<1>(json_null.FirstField()) == 3802));
 }
 
-void RequireNonArrayDocumentsRefused(hyleon::pgwire::Session& session) {
+void RequireNonArrayDocumentsRefused(::hyleon::pgwire::Session& session) {
   for (const char* const value : {"{}", "42", "null"}) {
     RecordingSink rejected;
     session.SimpleQuery(std::string("SELECT * FROM jsonb_array_elements('") + value + "'::jsonb)",
@@ -747,8 +749,8 @@ void RequireNonArrayDocumentsRefused(hyleon::pgwire::Session& session) {
 
 TEST_CASE("a nested block comment keeps a simple query whole", "[pgwire_session]") {
   CatalogDeployment const deployment;
-  hyleon::pgwire::Session session(deployment.database,
-                                  SessionOptionsFor("hyleon", "hyleon", "UTC"));
+  ::hyleon::pgwire::Session session(deployment.database,
+                                    SessionOptionsFor("hyleon", "hyleon", "UTC"));
   RecordingSink started;
   REQUIRE(session.Start("hyleon_nested_comment_test", started));
   REQUIRE(SqlStateOf(session, "SELECT 1 /* /* x */ ; */ AS n").empty());
@@ -762,14 +764,14 @@ TEST_CASE("a session reads the original annotation JSON expression and reports J
   {
     duckdb::Connection connection(*deployment.database);
     std::string error;
-    REQUIRE(hyleon::pgwire::InstallCatalogCompatibility(connection, "hyleon", error));
+    REQUIRE(::hyleon::pgwire::InstallCatalogCompatibility(connection, "hyleon", error));
   }
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.annotation(anno_detail JSON)"));
   REQUIRE(Run(deployment, R"SQL(INSERT INTO hyleon.main.annotation VALUES
     ('{"timeSegment":{"segments":[{"createdBy":"operator-a","createdTime":"2026-11-16"}]}}'),
     (NULL))SQL"));
-  hyleon::pgwire::Session session(deployment.database,
-                                  SessionOptionsFor("hyleon", "hyleon", "Asia/Shanghai"));
+  ::hyleon::pgwire::Session session(deployment.database,
+                                    SessionOptionsFor("hyleon", "hyleon", "Asia/Shanghai"));
   RecordingSink started;
   REQUIRE(session.Start("hyleon_json_test", started));
 
@@ -795,14 +797,14 @@ TEST_CASE("a session keeps an extended string whole across splitting and rewriti
   REQUIRE(multi.ErrorSqlState().empty());
   REQUIRE((multi.FirstColumnValues() == std::vector<std::optional<std::string>>{"a';--/*b", "2"}));
 
-  const hyleon::pgwire::RewriteScope scope{"hyleon"};
-  const std::string on_conflict = hyleon::pgwire::RewritePostgresSql(
+  const ::hyleon::pgwire::RewriteScope scope{"hyleon"};
+  const std::string on_conflict = ::hyleon::pgwire::RewritePostgresSql(
       "INSERT INTO t (id, s) VALUES (1, E'a\\', returning b') ON CONFLICT (id) DO NOTHING", scope);
   REQUIRE((on_conflict.rfind("MERGE INTO", 0) == 0));
 }
 
 TEST_CASE("a merge rewrite quotes the column names it writes", "[pgwire_session]") {
-  hyleon::pgwire::RewriteScope scope{"hyleon"};
+  ::hyleon::pgwire::RewriteScope scope{"hyleon"};
   scope.table_columns = [](const std::string& target) {
     if (target == "spaced_target") {
       return std::vector<std::string>{"id", "order id"};
@@ -813,22 +815,22 @@ TEST_CASE("a merge rewrite quotes the column names it writes", "[pgwire_session]
     return std::vector<std::string>{};
   };
 
-  const std::string spaced = hyleon::pgwire::RewritePostgresSql(
+  const std::string spaced = ::hyleon::pgwire::RewritePostgresSql(
       R"SQL(INSERT INTO spaced_target VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET "order id" = EXCLUDED."order id")SQL",
       scope);
   REQUIRE((
       spaced ==
       R"SQL(MERGE INTO spaced_target USING (VALUES (1, 'x')) AS hyleon_src ("id", "order id") ON (spaced_target."id" = hyleon_src."id") WHEN MATCHED THEN UPDATE SET "order id" = hyleon_src."order id" WHEN NOT MATCHED THEN INSERT ("id", "order id") VALUES (hyleon_src."id", hyleon_src."order id"))SQL"));
 
-  const std::string reserved = hyleon::pgwire::RewritePostgresSql(
+  const std::string reserved = ::hyleon::pgwire::RewritePostgresSql(
       "INSERT INTO reserved_target VALUES (1, 'x') ON CONFLICT (id) DO NOTHING", scope);
   REQUIRE((
       reserved ==
       R"SQL(MERGE INTO reserved_target USING (VALUES (1, 'x')) AS hyleon_src ("id", "select") ON (reserved_target."id" = hyleon_src."id") WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT ("id", "select") VALUES (hyleon_src."id", hyleon_src."select"))SQL"));
 
-  const std::string quoted_list = hyleon::pgwire::RewritePostgresSql(
+  const std::string quoted_list = ::hyleon::pgwire::RewritePostgresSql(
       R"SQL(INSERT INTO t ("order id") VALUES ('x') ON CONFLICT ("order id") DO NOTHING)SQL",
-      hyleon::pgwire::RewriteScope{"hyleon"});
+      ::hyleon::pgwire::RewriteScope{"hyleon"});
   REQUIRE((
       quoted_list ==
       R"SQL(MERGE INTO t USING (VALUES ('x')) AS hyleon_src ("order id") ON (t."order id" = hyleon_src."order id") WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT ("order id") VALUES (hyleon_src."order id"))SQL"));
@@ -865,14 +867,14 @@ namespace {
 
 int16_t WireInt16(const std::string& data, size_t offset) {
   REQUIRE((data.size() > offset + 1));
-  return static_cast<int16_t>(hyleon::pgwire::ReadBigEndianUInt16(data, offset));
+  return static_cast<int16_t>(::hyleon::pgwire::ReadBigEndianUInt16(data, offset));
 }
 
-std::vector<hyleon::pgwire::FieldDescription> FieldDescriptions(size_t count) {
-  std::vector<hyleon::pgwire::FieldDescription> fields;
+std::vector<::hyleon::pgwire::FieldDescription> FieldDescriptions(size_t count) {
+  std::vector<::hyleon::pgwire::FieldDescription> fields;
   fields.reserve(count);
   for (size_t i = 0; i < count; i++) {
-    hyleon::pgwire::FieldDescription field;
+    ::hyleon::pgwire::FieldDescription field;
     field.name = "c" + std::to_string(i);
     field.type_oid = 23;
     fields.push_back(std::move(field));
@@ -887,16 +889,17 @@ std::vector<uint32_t> ParameterOids(size_t count) {
 void VerifyWireLengthCeiling(const char* what) {
   INFO(what);
   std::string error;
-  REQUIRE(hyleon::pgwire::CheckWireLength(0, what, error));
+  REQUIRE(::hyleon::pgwire::CheckWireLength(0, what, error));
   REQUIRE(error.empty());
-  REQUIRE(hyleon::pgwire::CheckWireLength(hyleon::pgwire::MAX_WIRE_LENGTH, what, error));
+  REQUIRE(::hyleon::pgwire::CheckWireLength(::hyleon::pgwire::kMaxWireLength, what, error));
   REQUIRE(error.empty());
-  REQUIRE_FALSE(hyleon::pgwire::CheckWireLength(hyleon::pgwire::MAX_WIRE_LENGTH + 1, what, error));
+  REQUIRE_FALSE(
+      ::hyleon::pgwire::CheckWireLength(::hyleon::pgwire::kMaxWireLength + 1, what, error));
   REQUIRE((error.find(what) != std::string::npos));
-  REQUIRE((error.find(std::to_string(hyleon::pgwire::MAX_WIRE_LENGTH + 1)) != std::string::npos));
-  REQUIRE((error.find(std::to_string(hyleon::pgwire::MAX_WIRE_LENGTH)) != std::string::npos));
+  REQUIRE((error.find(std::to_string(::hyleon::pgwire::kMaxWireLength + 1)) != std::string::npos));
+  REQUIRE((error.find(std::to_string(::hyleon::pgwire::kMaxWireLength)) != std::string::npos));
   error.clear();
-  REQUIRE(hyleon::pgwire::CheckWireLength(hyleon::pgwire::MAX_WIRE_LENGTH, what, error));
+  REQUIRE(::hyleon::pgwire::CheckWireLength(::hyleon::pgwire::kMaxWireLength, what, error));
   REQUIRE(error.empty());
 }
 
@@ -910,12 +913,12 @@ struct WireCountCase {
   size_t count_offset;
   std::optional<std::pair<size_t, int16_t>> format_field;
   std::optional<size_t> message_size;
-  void (*append)(hyleon::pgwire::Buffer&, size_t);
+  void (*append)(::hyleon::pgwire::Buffer&, size_t);
 };
 
-hyleon::pgwire::Buffer AcceptedWireCountHeader(const WireCountCase& item) {
-  hyleon::pgwire::Buffer accepted;
-  item.append(accepted, hyleon::pgwire::MAX_WIRE_COUNT);
+::hyleon::pgwire::Buffer AcceptedWireCountHeader(const WireCountCase& item) {
+  ::hyleon::pgwire::Buffer accepted;
+  item.append(accepted, ::hyleon::pgwire::kMaxWireCount);
   if (item.message_type.has_value()) {
     REQUIRE((accepted.Data()[0] == *item.message_type));
   }
@@ -931,9 +934,9 @@ hyleon::pgwire::Buffer AcceptedWireCountHeader(const WireCountCase& item) {
 }
 
 void RequireRejectedWireCountHeader(const WireCountCase& item) {
-  hyleon::pgwire::Buffer rejected;
-  REQUIRE_THROWS_AS(item.append(rejected, hyleon::pgwire::MAX_WIRE_COUNT + 1),
-                    hyleon::pgwire::ProtocolError);
+  ::hyleon::pgwire::Buffer rejected;
+  REQUIRE_THROWS_AS(item.append(rejected, ::hyleon::pgwire::kMaxWireCount + 1),
+                    ::hyleon::pgwire::ProtocolError);
   REQUIRE(rejected.Data().empty());
 }
 
@@ -942,30 +945,31 @@ void RequireRejectedWireCountHeader(const WireCountCase& item) {
 TEST_CASE("wire headers stop at the wire count", "[pgwire_session]") {
   const std::vector<WireCountCase> cases = {
       {"row description", 'T', 5, std::nullopt, std::nullopt,
-       [](hyleon::pgwire::Buffer& out, size_t count) {
-         hyleon::pgwire::AppendRowDescription(out, FieldDescriptions(count));
+       [](::hyleon::pgwire::Buffer& out, size_t count) {
+         ::hyleon::pgwire::AppendRowDescription(out, FieldDescriptions(count));
        }},
       {"parameter description", 't', 5, std::nullopt, std::nullopt,
-       [](hyleon::pgwire::Buffer& out, size_t count) {
-         hyleon::pgwire::AppendParameterDescription(out, ParameterOids(count));
+       [](::hyleon::pgwire::Buffer& out, size_t count) {
+         ::hyleon::pgwire::AppendParameterDescription(out, ParameterOids(count));
        }},
       {"data row header", 'D', 5, std::nullopt, std::nullopt,
-       [](hyleon::pgwire::Buffer& out, size_t count) {
-         hyleon::pgwire::EndMessage(out, hyleon::pgwire::AppendDataRowHeader(out, count));
+       [](::hyleon::pgwire::Buffer& out, size_t count) {
+         ::hyleon::pgwire::EndMessage(out, ::hyleon::pgwire::AppendDataRowHeader(out, count));
        }},
-      {"copy in response", 'G', 6, std::pair<size_t, int16_t>{5, hyleon::pgwire::FORMAT_TEXT},
-       1 + 4 + 1 + 2 + 2 * hyleon::pgwire::MAX_WIRE_COUNT,
-       [](hyleon::pgwire::Buffer& out, size_t count) {
-         hyleon::pgwire::AppendCopyInResponse(out, hyleon::pgwire::CopyWireFormat::Text, count);
+      {"copy in response", 'G', 6, std::pair<size_t, int16_t>{5, ::hyleon::pgwire::kFormatText},
+       1 + 4 + 1 + 2 + 2 * ::hyleon::pgwire::kMaxWireCount,
+       [](::hyleon::pgwire::Buffer& out, size_t count) {
+         ::hyleon::pgwire::AppendCopyInResponse(out, ::hyleon::pgwire::CopyWireFormat::Text, count);
        }},
-      {"copy out response", 'H', 6, std::pair<size_t, int16_t>{5, hyleon::pgwire::FORMAT_BINARY},
+      {"copy out response", 'H', 6, std::pair<size_t, int16_t>{5, ::hyleon::pgwire::kFormatBinary},
        std::nullopt,
-       [](hyleon::pgwire::Buffer& out, size_t count) {
-         hyleon::pgwire::AppendCopyOutResponse(out, hyleon::pgwire::CopyWireFormat::Binary, count);
+       [](::hyleon::pgwire::Buffer& out, size_t count) {
+         ::hyleon::pgwire::AppendCopyOutResponse(out, ::hyleon::pgwire::CopyWireFormat::Binary,
+                                                 count);
        }},
       {"copy binary row header", std::nullopt, 0, std::nullopt, 2,
-       [](hyleon::pgwire::Buffer& out, size_t count) {
-         hyleon::pgwire::AppendCopyBinaryRowHeader(out.Data(), count);
+       [](::hyleon::pgwire::Buffer& out, size_t count) {
+         ::hyleon::pgwire::AppendCopyBinaryRowHeader(out.Data(), count);
        }},
   };
 
@@ -981,7 +985,7 @@ namespace {
 std::string RefusalMessage(const std::function<void()>& action) {
   try {
     action();
-  } catch (const hyleon::pgwire::ProtocolError& error) {
+  } catch (const ::hyleon::pgwire::ProtocolError& error) {
     return error.what();
   }
   return {};
@@ -990,42 +994,43 @@ std::string RefusalMessage(const std::function<void()>& action) {
 }
 
 TEST_CASE("the buffer writes a count and a length up to the wire ceiling", "[pgwire_session]") {
-  hyleon::pgwire::Buffer counts;
-  counts.WriteInt16Count(hyleon::pgwire::MAX_WIRE_COUNT);
+  ::hyleon::pgwire::Buffer counts;
+  counts.WriteInt16Count(::hyleon::pgwire::kMaxWireCount);
   REQUIRE((counts.Data().size() == 2));
   REQUIRE((WireInt16(counts.Data(), 0) == 32767));
 
-  hyleon::pgwire::Buffer lengths;
-  lengths.WriteInt32Length(hyleon::pgwire::MAX_WIRE_LENGTH);
+  ::hyleon::pgwire::Buffer lengths;
+  lengths.WriteInt32Length(::hyleon::pgwire::kMaxWireLength);
   REQUIRE((lengths.Data().size() == 4));
 }
 
 TEST_CASE("the buffer refuses a count past the wire ceiling", "[pgwire_session]") {
-  hyleon::pgwire::Buffer refused;
+  ::hyleon::pgwire::Buffer refused;
   const std::string message =
-      RefusalMessage([&refused] { refused.WriteInt16Count(hyleon::pgwire::MAX_WIRE_COUNT + 1); });
+      RefusalMessage([&refused] { refused.WriteInt16Count(::hyleon::pgwire::kMaxWireCount + 1); });
   INFO(message);
   REQUIRE_FALSE(message.empty());
-  REQUIRE((message.find(std::to_string(hyleon::pgwire::MAX_WIRE_COUNT + 1)) != std::string::npos));
-  REQUIRE((message.find(std::to_string(hyleon::pgwire::MAX_WIRE_COUNT)) != std::string::npos));
+  REQUIRE((message.find(std::to_string(::hyleon::pgwire::kMaxWireCount + 1)) != std::string::npos));
+  REQUIRE((message.find(std::to_string(::hyleon::pgwire::kMaxWireCount)) != std::string::npos));
   REQUIRE((message.find("16-bit count") != std::string::npos));
   REQUIRE(refused.Data().empty());
 }
 
 TEST_CASE("the buffer refuses a length past the wire ceiling", "[pgwire_session]") {
-  hyleon::pgwire::Buffer refused;
-  const std::string message =
-      RefusalMessage([&refused] { refused.WriteInt32Length(hyleon::pgwire::MAX_WIRE_LENGTH + 1); });
+  ::hyleon::pgwire::Buffer refused;
+  const std::string message = RefusalMessage(
+      [&refused] { refused.WriteInt32Length(::hyleon::pgwire::kMaxWireLength + 1); });
   INFO(message);
   REQUIRE_FALSE(message.empty());
-  REQUIRE((message.find(std::to_string(hyleon::pgwire::MAX_WIRE_LENGTH + 1)) != std::string::npos));
-  REQUIRE((message.find(std::to_string(hyleon::pgwire::MAX_WIRE_LENGTH)) != std::string::npos));
+  REQUIRE(
+      (message.find(std::to_string(::hyleon::pgwire::kMaxWireLength + 1)) != std::string::npos));
+  REQUIRE((message.find(std::to_string(::hyleon::pgwire::kMaxWireLength)) != std::string::npos));
   REQUIRE((message.find("field length") != std::string::npos));
   REQUIRE(refused.Data().empty());
 }
 
 TEST_CASE("wire lengths stop at the four-byte length prefix", "[pgwire_session]") {
-  REQUIRE((hyleon::pgwire::MAX_WIRE_LENGTH ==
+  REQUIRE((::hyleon::pgwire::kMaxWireLength ==
            static_cast<size_t>(std::numeric_limits<int32_t>::max())));
 
   const std::vector<const char*> cases = {
@@ -1040,7 +1045,7 @@ TEST_CASE("wire lengths stop at the four-byte length prefix", "[pgwire_session]"
   }
 
   std::string error;
-  REQUIRE_FALSE(hyleon::pgwire::CheckWireLength(
+  REQUIRE_FALSE(::hyleon::pgwire::CheckWireLength(
       static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1, "message length", error));
 }
 
@@ -1049,7 +1054,8 @@ namespace {
 void RequireDataRowHeader(const std::string& data, size_t field_count) {
   REQUIRE((data[0] == 'D'));
   const auto message_length = static_cast<uint32_t>(data.size() - 1);
-  REQUIRE((data[1] == static_cast<char>(duckdb::ReadBigEndianU32(data, 1) >> 24U)));
+  REQUIRE(
+      (data[1] == static_cast<char>(::hyleon::common::bytes::ReadBigEndianU32(data, 1) >> 24U)));
   REQUIRE((static_cast<uint8_t>(data[4]) == (message_length & 0xFFU)));
   REQUIRE((WireInt16(data, 5) == static_cast<int16_t>(field_count)));
 }
@@ -1073,9 +1079,9 @@ TEST_CASE("a data row counts the fields it actually writes", "[pgwire_session]")
   const std::string second = "second";
   const std::vector<std::string_view> fields = {first, second, std::string_view()};
 
-  hyleon::pgwire::Buffer out;
+  ::hyleon::pgwire::Buffer out;
   std::string error;
-  REQUIRE(hyleon::pgwire::AppendRowTextFields(out, fields, error));
+  REQUIRE(::hyleon::pgwire::AppendRowTextFields(out, fields, error));
   REQUIRE(error.empty());
 
   const std::string& data = out.Data();
@@ -1089,55 +1095,56 @@ TEST_CASE("a row longer than the length prefix is refused before it is written",
           "[pgwire_session]") {
   const std::string oversized(static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1, 'x');
 
-  hyleon::pgwire::Buffer single;
+  ::hyleon::pgwire::Buffer single;
   std::string error;
-  REQUIRE_FALSE(hyleon::pgwire::AppendRowField(single, oversized, error));
+  REQUIRE_FALSE(::hyleon::pgwire::AppendRowField(single, oversized, error));
   REQUIRE((error.find("field length") != std::string::npos));
   REQUIRE((single.Size() == 0));
 
   error.clear();
   const std::string small = "small";
-  REQUIRE(hyleon::pgwire::AppendRowField(single, small, error));
+  REQUIRE(::hyleon::pgwire::AppendRowField(single, small, error));
   REQUIRE(error.empty());
   REQUIRE((single.Size() == 4 + small.size()));
 
-  hyleon::pgwire::Buffer rows;
-  REQUIRE_FALSE(hyleon::pgwire::AppendRowTextFields(rows, {small, oversized}, error));
+  ::hyleon::pgwire::Buffer rows;
+  REQUIRE_FALSE(::hyleon::pgwire::AppendRowTextFields(rows, {small, oversized}, error));
   REQUIRE((error.find("field length") != std::string::npos));
   REQUIRE((rows.Size() == 0));
 }
 
 TEST_CASE("a row over the column count or the message length is refused", "[pgwire_session]") {
-  hyleon::pgwire::Buffer out;
+  ::hyleon::pgwire::Buffer out;
   std::string error;
-  REQUIRE(hyleon::pgwire::AppendRowTextFields(
+  REQUIRE(::hyleon::pgwire::AppendRowTextFields(
       out, {std::string_view(), std::string_view(), std::string_view()}, error));
   REQUIRE((out.Size() == 1 + 4 + 2 + 3 * 4));
 
-  hyleon::pgwire::Buffer over_count;
+  ::hyleon::pgwire::Buffer over_count;
   const std::vector<std::string_view> too_many_columns(static_cast<size_t>(INT16_MAX) + 1);
-  REQUIRE_THROWS_AS(hyleon::pgwire::AppendRowTextFields(over_count, too_many_columns, error),
-                    hyleon::pgwire::ProtocolError);
+  REQUIRE_THROWS_AS(::hyleon::pgwire::AppendRowTextFields(over_count, too_many_columns, error),
+                    ::hyleon::pgwire::ProtocolError);
   REQUIRE((over_count.Size() == 0));
 }
 
 TEST_CASE("an oversized message is rewound to where it started", "[pgwire_session]") {
-  hyleon::pgwire::Buffer out;
+  ::hyleon::pgwire::Buffer out;
   const std::string prefix = "prefix";
   out.WriteRaw(prefix);
-  const size_t message_start = hyleon::pgwire::BeginMessage(out, 'D');
+  const size_t message_start = ::hyleon::pgwire::BeginMessage(out, 'D');
   out.WriteRaw("body");
   const auto limit = static_cast<size_t>(std::numeric_limits<int32_t>::max());
   out.Data().resize(message_start + 4 + limit + 1, 'y');
 
-  REQUIRE_THROWS_AS(hyleon::pgwire::EndMessage(out, message_start), hyleon::pgwire::ProtocolError);
+  REQUIRE_THROWS_AS(::hyleon::pgwire::EndMessage(out, message_start),
+                    ::hyleon::pgwire::ProtocolError);
   REQUIRE((out.Data() == prefix));
 
   out.Clear();
   out.WriteRaw(prefix);
-  const size_t small_start = hyleon::pgwire::BeginMessage(out, 'D');
+  const size_t small_start = ::hyleon::pgwire::BeginMessage(out, 'D');
   out.WriteRaw("small");
-  hyleon::pgwire::EndMessage(out, small_start);
+  ::hyleon::pgwire::EndMessage(out, small_start);
   REQUIRE((out.Size() == prefix.size() + 1 + 4 + std::string("small").size()));
 }
 
@@ -1149,8 +1156,8 @@ TEST_CASE("a COPY to stdout with more columns than the wire can carry is refused
   auto& session = *session_owner;
 
   std::string sql = "COPY (SELECT ";
-  sql.reserve((hyleon::pgwire::MAX_WIRE_COUNT + 1) * 14 + 32);
-  for (size_t i = 0; i <= hyleon::pgwire::MAX_WIRE_COUNT; i++) {
+  sql.reserve((::hyleon::pgwire::kMaxWireCount + 1) * 14 + 32);
+  for (size_t i = 0; i <= ::hyleon::pgwire::kMaxWireCount; i++) {
     if (i > 0) {
       sql += ", ";
     }
@@ -1158,7 +1165,7 @@ TEST_CASE("a COPY to stdout with more columns than the wire can carry is refused
   }
   sql += ") TO STDOUT";
   RecordingSink sink;
-  REQUIRE((session.TryStartCopyOut(sql, sink) == hyleon::pgwire::Session::CopyOutcome::kFailed));
+  REQUIRE((session.TryStartCopyOut(sql, sink) == ::hyleon::pgwire::Session::CopyOutcome::Failed));
   REQUIRE((sink.ErrorSqlState() == "54000"));
 }
 
@@ -1174,7 +1181,7 @@ TEST_CASE("a binary COPY to stdout refuses a list nesting it cannot encode", "[p
     const auto session_owner = StartSessionFor(deployment, "hyleon_binary_copy_array_test");
     auto& session = *session_owner;
     RecordingSink sink;
-    REQUIRE((session.TryStartCopyOut(sql, sink) == hyleon::pgwire::Session::CopyOutcome::kFailed));
+    REQUIRE((session.TryStartCopyOut(sql, sink) == ::hyleon::pgwire::Session::CopyOutcome::Failed));
     REQUIRE((sink.ErrorSqlState() == "0A000"));
     REQUIRE((sink.ErrorMessage().find("cannot represent this array") != std::string::npos));
   }
@@ -1182,24 +1189,24 @@ TEST_CASE("a binary COPY to stdout refuses a list nesting it cannot encode", "[p
 
 namespace {
 
-std::tuple<std::string, std::string> RunExtendedCopy(hyleon::pgwire::Session& session,
+std::tuple<std::string, std::string> RunExtendedCopy(::hyleon::pgwire::Session& session,
                                                      const std::string& name,
                                                      const std::string& portal,
                                                      const std::string& sql) {
   RecordingSink sink;
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = name;
   parse.sql = sql;
   session.Parse(parse, sink);
   REQUIRE(sink.ErrorSqlState().empty());
 
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.portal = portal;
   bind.statement = name;
   session.Bind(bind, sink);
   REQUIRE(sink.ErrorSqlState().empty());
 
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = portal;
   session.Execute(execute, sink);
   session.Sync(sink);
@@ -1215,7 +1222,7 @@ void RequireCopiedFile(const std::string& path) {
 }
 
 TEST_CASE("an extended protocol COPY moves file data in both directions", "[pgwire_session]") {
-  hyleon::pgwire::testing::OwnTempDirectoryDeployment deployment("hyleon-session-copy-file");
+  ::hyleon::testing::OwnTempDirectoryDeployment deployment("hyleon-session-copy-file");
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.copy_file_source(id INTEGER, label VARCHAR)"));
   REQUIRE(
       Run(deployment, "INSERT INTO hyleon.main.copy_file_source VALUES (1,'alpha'),(2,'beta')"));
@@ -1254,25 +1261,25 @@ int64_t CountRows(const Deployment& deployment, const std::string& table) {
   return counted->Collection().GetValue(0, 0).GetValue<int64_t>();
 }
 
-int64_t SessionCount(hyleon::pgwire::Session& session, const std::string& table) {
+int64_t SessionCount(::hyleon::pgwire::Session& session, const std::string& table) {
   RecordingSink sink;
   session.SimpleQuery("SELECT count(*) FROM " + table, sink);
   REQUIRE(sink.ErrorSqlState().empty());
   return std::stoll(sink.FirstTextValue());
 }
 
-void RunCopyIn(hyleon::pgwire::Session& session, const std::string& sql, const std::string& payload,
-               RecordingSink& sink) {
+void RunCopyIn(::hyleon::pgwire::Session& session, const std::string& sql,
+               const std::string& payload, RecordingSink& sink) {
   RecordingSink started;
   REQUIRE((session.TryStartCopyIn(sql, false, started) ==
-           hyleon::pgwire::Session::CopyOutcome::kHandled));
+           ::hyleon::pgwire::Session::CopyOutcome::Handled));
   REQUIRE(session.AppendCopyData(payload));
   session.FinishCopyIn(sink);
 }
 
 TEST_CASE("a binary COPY from stdin keeps no rows when a later record is corrupt",
           "[pgwire_session]") {
-  hyleon::pgwire::testing::OwnTempDirectoryDeployment deployment("hyleon-session-binary-corrupt");
+  ::hyleon::testing::OwnTempDirectoryDeployment deployment("hyleon-session-binary-corrupt");
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.binary_copy_plain(a INTEGER, b VARCHAR)"));
 
   const auto session_owner = StartSessionFor(deployment, "hyleon_binary_copy_plain_test");
@@ -1316,7 +1323,7 @@ std::string CopyTransactionSql(const CopyTransactionSource& source, const std::s
   return sql;
 }
 
-void RequireFailedCopyLeavesTransactionFailed(hyleon::pgwire::Session& session,
+void RequireFailedCopyLeavesTransactionFailed(::hyleon::pgwire::Session& session,
                                               const CopyTransactionSource& source,
                                               const std::string& sql) {
   RecordingSink finished;
@@ -1326,25 +1333,25 @@ void RequireFailedCopyLeavesTransactionFailed(hyleon::pgwire::Session& session,
     RunCopyIn(session, sql, source.payload, finished);
   }
   REQUIRE((finished.ErrorSqlState() == "22P04"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   RecordingSink rejected;
   session.SimpleQuery("SELECT 1", rejected);
   REQUIRE((rejected.ErrorSqlState() == "25P02"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 }
 
-void RequireRollbackClearsFailedTransaction(hyleon::pgwire::Session& session,
+void RequireRollbackClearsFailedTransaction(::hyleon::pgwire::Session& session,
                                             const Deployment& deployment) {
   RecordingSink rolled_back;
   session.SimpleQuery("ROLLBACK", rolled_back);
   REQUIRE(rolled_back.ErrorSqlState().empty());
   REQUIRE((rolled_back.CommandTag() == "ROLLBACK"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
   REQUIRE((CountRows(deployment, "hyleon.main.copy_transaction") == 0));
 }
 
-void RequireCommittedRowAfterRollback(hyleon::pgwire::Session& session,
+void RequireCommittedRowAfterRollback(::hyleon::pgwire::Session& session,
                                       const Deployment& deployment) {
   RecordingSink after_rollback;
   session.SimpleQuery("BEGIN", after_rollback);
@@ -1352,12 +1359,12 @@ void RequireCommittedRowAfterRollback(hyleon::pgwire::Session& session,
                       after_rollback);
   session.SimpleQuery("COMMIT", after_rollback);
   REQUIRE(after_rollback.ErrorSqlState().empty());
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
   REQUIRE((CountRows(deployment, "hyleon.main.copy_transaction") == 1));
 }
 
 void RunFailedCopyTransaction(const CopyTransactionSource& source, const std::string& path) {
-  hyleon::pgwire::testing::OwnTempDirectoryDeployment deployment("hyleon-session-copy-transaction");
+  ::hyleon::testing::OwnTempDirectoryDeployment deployment("hyleon-session-copy-transaction");
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.copy_transaction(a INTEGER, b VARCHAR)"));
 
   const auto session_owner = StartSessionFor(deployment, "hyleon_copy_transaction_test");
@@ -1366,7 +1373,7 @@ void RunFailedCopyTransaction(const CopyTransactionSource& source, const std::st
   RecordingSink begun;
   session.SimpleQuery("BEGIN", begun);
   REQUIRE(begun.ErrorSqlState().empty());
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 
   if (source.from_file) {
     WriteCopyPayload(path, source);
@@ -1410,13 +1417,13 @@ TEST_CASE("a transaction end statement with no transaction only warns", "[pgwire
     REQUIRE((sink.NoticeSqlState() == "25P01"));
     REQUIRE((sink.NoticeMessage() == "there is no transaction in progress"));
     REQUIRE((sink.CommandTag() == tag));
-    REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+    REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
   }
 }
 
 namespace {
 
-void VerifyNestedBeginNotices(hyleon::pgwire::Session& session) {
+void VerifyNestedBeginNotices(::hyleon::pgwire::Session& session) {
   for (const std::string sql : {"BEGIN", "START TRANSACTION"}) {
     RecordingSink sink;
     session.SimpleQuery(sql, sink);
@@ -1425,23 +1432,23 @@ void VerifyNestedBeginNotices(hyleon::pgwire::Session& session) {
     REQUIRE((sink.NoticeSqlState() == "25001"));
     REQUIRE((sink.NoticeMessage() == "there is already a transaction in progress"));
     REQUIRE((sink.CommandTag() == "BEGIN"));
-    REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+    REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
   }
 }
 
-void VerifyNestedBeginStaysOpen(hyleon::pgwire::Session& session) {
+void VerifyNestedBeginStaysOpen(::hyleon::pgwire::Session& session) {
   RecordingSink selected;
   session.SimpleQuery("SELECT 1", selected);
   REQUIRE(selected.ErrorSqlState().empty());
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 }
 
-void VerifyNestedBeginCommit(hyleon::pgwire::Session& session) {
+void VerifyNestedBeginCommit(::hyleon::pgwire::Session& session) {
   RecordingSink committed;
   session.SimpleQuery("COMMIT", committed);
   REQUIRE(committed.ErrorSqlState().empty());
   REQUIRE((committed.CommandTag() == "COMMIT"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 }
 
 }
@@ -1456,7 +1463,7 @@ TEST_CASE("starting a transaction inside a transaction only warns", "[pgwire_ses
   session.SimpleQuery("BEGIN", begun);
   REQUIRE(begun.ErrorSqlState().empty());
   REQUIRE((begun.NoticeCount() == 0));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 
   VerifyNestedBeginNotices(session);
   VerifyNestedBeginStaysOpen(session);
@@ -1477,7 +1484,7 @@ TEST_CASE("an idle transaction end with trailing words is a syntax error", "[pgw
     REQUIRE((sink.ErrorSqlState() == "42601"));
     REQUIRE((sink.NoticeCount() == 0));
     REQUIRE(sink.CommandTag().empty());
-    REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+    REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
   }
 }
 
@@ -1514,7 +1521,7 @@ TEST_CASE("a nested begin with trailing words is a syntax error", "[pgwire_sessi
     session.SimpleQuery(sql, sink);
     REQUIRE((sink.ErrorSqlState() == "42601"));
     REQUIRE((sink.NoticeCount() == 0));
-    REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+    REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
     RecordingSink rolled_back;
     session.SimpleQuery("ROLLBACK", rolled_back);
     REQUIRE(rolled_back.ErrorSqlState().empty());
@@ -1534,7 +1541,7 @@ TEST_CASE("committing a failed transaction reports a rollback", "[pgwire_session
   RecordingSink failed;
   session.SimpleQuery("SELECT * FROM hyleon.main.no_such_table", failed);
   REQUIRE((failed.ErrorSqlState() == "42P01"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   RecordingSink restarted;
   session.SimpleQuery("BEGIN", restarted);
@@ -1543,18 +1550,18 @@ TEST_CASE("committing a failed transaction reports a rollback", "[pgwire_session
   REQUIRE((restarted.NoticeSqlState() == "25001"));
   REQUIRE((restarted.NoticeMessage() == "there is already a transaction in progress"));
   REQUIRE((restarted.CommandTag() == "BEGIN"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   RecordingSink committed;
   session.SimpleQuery("COMMIT", committed);
   REQUIRE(committed.ErrorSqlState().empty());
   REQUIRE((committed.NoticeCount() == 0));
   REQUIRE((committed.CommandTag() == "ROLLBACK"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 }
 
 TEST_CASE("a binary COPY from stdin commits every batch when no record fails", "[pgwire_session]") {
-  hyleon::pgwire::testing::OwnTempDirectoryDeployment deployment("hyleon-session-binary-batches");
+  ::hyleon::testing::OwnTempDirectoryDeployment deployment("hyleon-session-binary-batches");
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.binary_copy_batches(a INTEGER, b VARCHAR)"));
 
   const auto session_owner = StartSessionFor(deployment, "hyleon_binary_copy_batches_test");
@@ -1588,15 +1595,15 @@ TEST_CASE("a statement with more parameters than the wire can carry is refused",
     return sql;
   };
   const auto parse = [&](const std::string& name, const std::string& sql) {
-    hyleon::pgwire::ParseMessage message;
+    ::hyleon::pgwire::ParseMessage message;
     message.name = name;
     message.sql = sql;
     RecordingSink sink;
     session.Parse(message, sink);
     return sink.ErrorSqlState();
   };
-  REQUIRE(parse("within", parameter_sql(hyleon::pgwire::MAX_WIRE_COUNT)).empty());
-  REQUIRE((parse("past", parameter_sql(hyleon::pgwire::MAX_WIRE_COUNT + 1)) == "54000"));
+  REQUIRE(parse("within", parameter_sql(::hyleon::pgwire::kMaxWireCount)).empty());
+  REQUIRE((parse("past", parameter_sql(::hyleon::pgwire::kMaxWireCount + 1)) == "54000"));
 }
 
 TEST_CASE("a result set with more columns than the wire can carry is refused", "[pgwire_session]") {
@@ -1606,8 +1613,8 @@ TEST_CASE("a result set with more columns than the wire can carry is refused", "
   auto& session = *session_owner;
 
   std::string sql = "SELECT ";
-  sql.reserve((hyleon::pgwire::MAX_WIRE_COUNT + 1) * 14 + 16);
-  for (size_t i = 0; i <= hyleon::pgwire::MAX_WIRE_COUNT; i++) {
+  sql.reserve((::hyleon::pgwire::kMaxWireCount + 1) * 14 + 16);
+  for (size_t i = 0; i <= ::hyleon::pgwire::kMaxWireCount; i++) {
     if (i > 0) {
       sql += ", ";
     }
@@ -1620,21 +1627,23 @@ TEST_CASE("a result set with more columns than the wire can carry is refused", "
 
 TEST_CASE("the wire count ceiling reads the same in the parse and the copy paths",
           "[pgwire_session]") {
-  REQUIRE((hyleon::pgwire::WireCountExceeded("COPY field count", hyleon::pgwire::MAX_WIRE_COUNT + 1)
-               .find(std::to_string(hyleon::pgwire::MAX_WIRE_COUNT)) != std::string::npos));
+  REQUIRE(
+      (::hyleon::pgwire::WireCountExceeded("COPY field count", ::hyleon::pgwire::kMaxWireCount + 1)
+           .find(std::to_string(::hyleon::pgwire::kMaxWireCount)) != std::string::npos));
 
-  hyleon::pgwire::Buffer refused;
+  ::hyleon::pgwire::Buffer refused;
   const std::string message = RefusalMessage([&refused] {
-    hyleon::pgwire::AppendCopyBinaryRowHeader(refused.Data(), hyleon::pgwire::MAX_WIRE_COUNT + 1);
+    ::hyleon::pgwire::AppendCopyBinaryRowHeader(refused.Data(),
+                                                ::hyleon::pgwire::kMaxWireCount + 1);
   });
   INFO(message);
   REQUIRE_FALSE(message.empty());
   REQUIRE((message.find("binary COPY row field count") != std::string::npos));
-  REQUIRE((message.find(std::to_string(hyleon::pgwire::MAX_WIRE_COUNT)) != std::string::npos));
+  REQUIRE((message.find(std::to_string(::hyleon::pgwire::kMaxWireCount)) != std::string::npos));
   REQUIRE(refused.Data().empty());
 
-  hyleon::pgwire::Buffer accepted;
-  hyleon::pgwire::AppendCopyBinaryRowHeader(accepted.Data(), hyleon::pgwire::MAX_WIRE_COUNT);
+  ::hyleon::pgwire::Buffer accepted;
+  ::hyleon::pgwire::AppendCopyBinaryRowHeader(accepted.Data(), ::hyleon::pgwire::kMaxWireCount);
   REQUIRE((accepted.Data().size() == 2));
   REQUIRE((WireInt16(accepted.Data(), 0) == 32767));
 }
@@ -1647,8 +1656,8 @@ TEST_CASE("the session and the protocol layer report a wide COPY source the same
   auto& session = *session_owner;
 
   std::string sql = "COPY (SELECT ";
-  sql.reserve((hyleon::pgwire::MAX_WIRE_COUNT + 1) * 14 + 64);
-  for (size_t i = 0; i <= hyleon::pgwire::MAX_WIRE_COUNT; i++) {
+  sql.reserve((::hyleon::pgwire::kMaxWireCount + 1) * 14 + 64);
+  for (size_t i = 0; i <= ::hyleon::pgwire::kMaxWireCount; i++) {
     if (i > 0) {
       sql += ", ";
     }
@@ -1656,26 +1665,27 @@ TEST_CASE("the session and the protocol layer report a wide COPY source the same
   }
   sql += ") TO STDOUT (FORMAT binary)";
 
-  REQUIRE((hyleon::pgwire::WireCountExceeded("COPY field count", hyleon::pgwire::MAX_WIRE_COUNT + 1)
-               .find(std::to_string(hyleon::pgwire::MAX_WIRE_COUNT)) != std::string::npos));
+  REQUIRE(
+      (::hyleon::pgwire::WireCountExceeded("COPY field count", ::hyleon::pgwire::kMaxWireCount + 1)
+           .find(std::to_string(::hyleon::pgwire::kMaxWireCount)) != std::string::npos));
 
   RecordingSink sink;
-  REQUIRE((session.TryStartCopyOut(sql, sink) == hyleon::pgwire::Session::CopyOutcome::kFailed));
+  REQUIRE((session.TryStartCopyOut(sql, sink) == ::hyleon::pgwire::Session::CopyOutcome::Failed));
   REQUIRE((sink.ErrorSqlState() == "54000"));
 }
 
 namespace {
 
-void RequireStatementsToTheLimitAccepted(hyleon::pgwire::Session& session) {
+void RequireStatementsToTheLimitAccepted(::hyleon::pgwire::Session& session) {
   const auto parse_unnamed = [&session](const std::string& sql) {
-    hyleon::pgwire::ParseMessage message;
+    ::hyleon::pgwire::ParseMessage message;
     message.sql = sql;
     RecordingSink sink;
     session.Parse(message, sink);
     return std::make_pair(sink.ErrorSqlState(), sink.ErrorMessage());
   };
   const auto parse = [&session](const std::string& name) {
-    hyleon::pgwire::ParseMessage message;
+    ::hyleon::pgwire::ParseMessage message;
     message.name = name;
     message.sql = "SELECT 1";
     RecordingSink sink;
@@ -1683,7 +1693,7 @@ void RequireStatementsToTheLimitAccepted(hyleon::pgwire::Session& session) {
     return std::make_pair(sink.ErrorSqlState(), sink.ErrorMessage());
   };
   REQUIRE(parse_unnamed("SELECT 1 AS n").first.empty());
-  for (size_t i = 0; i < hyleon::pgwire::MAX_PREPARED_STATEMENTS - 1; i++) {
+  for (size_t i = 0; i < ::hyleon::pgwire::kMaxPreparedStatements - 1; i++) {
     const auto [sqlstate, message] = parse("statement_" + std::to_string(i));
     REQUIRE(sqlstate.empty());
     REQUIRE(message.empty());
@@ -1691,30 +1701,30 @@ void RequireStatementsToTheLimitAccepted(hyleon::pgwire::Session& session) {
   REQUIRE(parse_unnamed("SELECT 2 AS n").first.empty());
 }
 
-void RequireParsePastTheLimitRefused(hyleon::pgwire::Session& session) {
-  hyleon::pgwire::ParseMessage message;
+void RequireParsePastTheLimitRefused(::hyleon::pgwire::Session& session) {
+  ::hyleon::pgwire::ParseMessage message;
   message.name = "statement_past_limit";
   message.sql = "SELECT 1";
   RecordingSink sink;
   session.Parse(message, sink);
   const std::pair<std::string, std::string> rejected(sink.ErrorSqlState(), sink.ErrorMessage());
   REQUIRE((rejected.first == "54000"));
-  REQUIRE((rejected.second.find(std::to_string(hyleon::pgwire::MAX_PREPARED_STATEMENTS)) !=
+  REQUIRE((rejected.second.find(std::to_string(::hyleon::pgwire::kMaxPreparedStatements)) !=
            std::string::npos));
   RecordingSink synced;
   session.Sync(synced);
 }
 
 void RequireClosedStatementSlotReused(const Deployment& deployment,
-                                      hyleon::pgwire::Session& session) {
-  hyleon::pgwire::CloseMessage close;
+                                      ::hyleon::pgwire::Session& session) {
+  ::hyleon::pgwire::CloseMessage close;
   close.target = 'S';
   close.name = "statement_0";
   RecordingSink closed;
   session.CloseObject(close, closed);
   REQUIRE((closed.MessageCount('3') == 1));
 
-  hyleon::pgwire::ParseMessage reused;
+  ::hyleon::pgwire::ParseMessage reused;
   reused.name = "statement_reuses_slot";
   reused.sql = "SELECT 1";
   RecordingSink reused_sink;
@@ -1722,7 +1732,7 @@ void RequireClosedStatementSlotReused(const Deployment& deployment,
   REQUIRE(reused_sink.ErrorSqlState().empty());
 
   const auto other_owner = StartSessionFor(deployment, "hyleon_statement_limit_other");
-  hyleon::pgwire::ParseMessage other_message;
+  ::hyleon::pgwire::ParseMessage other_message;
   other_message.name = "statement_0";
   other_message.sql = "SELECT 1";
   RecordingSink other_sink;
@@ -1745,8 +1755,8 @@ TEST_CASE("a session refuses a parse past the prepared statement limit", "[pgwir
 
 namespace {
 
-std::string PreparePortalStatement(hyleon::pgwire::Session& target) {
-  hyleon::pgwire::ParseMessage message;
+std::string PreparePortalStatement(::hyleon::pgwire::Session& target) {
+  ::hyleon::pgwire::ParseMessage message;
   message.name = "portal_limit_statement";
   message.sql = "SELECT $1::INTEGER AS n";
   RecordingSink sink;
@@ -1754,12 +1764,12 @@ std::string PreparePortalStatement(hyleon::pgwire::Session& target) {
   return sink.ErrorSqlState();
 }
 
-std::pair<std::string, std::string> BindPortal(hyleon::pgwire::Session& target,
+std::pair<std::string, std::string> BindPortal(::hyleon::pgwire::Session& target,
                                                const std::string& portal) {
-  hyleon::pgwire::BindMessage message;
+  ::hyleon::pgwire::BindMessage message;
   message.portal = portal;
   message.statement = "portal_limit_statement";
-  hyleon::pgwire::ParamValue value;
+  ::hyleon::pgwire::ParamValue value;
   value.data = "1";
   message.params = {value};
   RecordingSink sink;
@@ -1767,24 +1777,25 @@ std::pair<std::string, std::string> BindPortal(hyleon::pgwire::Session& target,
   return std::make_pair(sink.ErrorSqlState(), sink.ErrorMessage());
 }
 
-void RequirePortalsToTheLimitAccepted(hyleon::pgwire::Session& session) {
+void RequirePortalsToTheLimitAccepted(::hyleon::pgwire::Session& session) {
   REQUIRE(PreparePortalStatement(session).empty());
   REQUIRE(BindPortal(session, "").first.empty());
-  for (size_t i = 0; i < hyleon::pgwire::MAX_PORTALS - 1; i++) {
+  for (size_t i = 0; i < ::hyleon::pgwire::kMaxPortals - 1; i++) {
     REQUIRE(BindPortal(session, "portal_" + std::to_string(i)).first.empty());
   }
   REQUIRE(BindPortal(session, "").first.empty());
 }
 
-void RequireBindPastTheLimitRefused(hyleon::pgwire::Session& session) {
+void RequireBindPastTheLimitRefused(::hyleon::pgwire::Session& session) {
   const auto [rejected_sqlstate, rejected_message] = BindPortal(session, "portal_past_limit");
   REQUIRE((rejected_sqlstate == "54000"));
   REQUIRE(
-      (rejected_message.find(std::to_string(hyleon::pgwire::MAX_PORTALS)) != std::string::npos));
+      (rejected_message.find(std::to_string(::hyleon::pgwire::kMaxPortals)) != std::string::npos));
 }
 
-void RequireClosedPortalSlotReused(const Deployment& deployment, hyleon::pgwire::Session& session) {
-  hyleon::pgwire::CloseMessage close;
+void RequireClosedPortalSlotReused(const Deployment& deployment,
+                                   ::hyleon::pgwire::Session& session) {
+  ::hyleon::pgwire::CloseMessage close;
   close.target = 'P';
   close.name = "portal_0";
   RecordingSink closed;
@@ -1812,16 +1823,16 @@ TEST_CASE("a session refuses a bind past the portal limit", "[pgwire_session]") 
 
 namespace {
 
-hyleon::pgwire::ParseMessage BindFormatStatement() {
-  hyleon::pgwire::ParseMessage parse;
+::hyleon::pgwire::ParseMessage BindFormatStatement() {
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "bind_format_statement";
   parse.sql = "SELECT 1 AS n";
   return parse;
 }
 
-void RequireUnsupportedFormatRefused(const hyleon::pgwire::ParseMessage& parse,
-                                     hyleon::pgwire::Session& session) {
-  hyleon::pgwire::BindMessage rejected;
+void RequireUnsupportedFormatRefused(const ::hyleon::pgwire::ParseMessage& parse,
+                                     ::hyleon::pgwire::Session& session) {
+  ::hyleon::pgwire::BindMessage rejected;
   rejected.statement = parse.name;
   rejected.portal = "bind_format_rejected";
   rejected.result_formats = {5};
@@ -1830,7 +1841,7 @@ void RequireUnsupportedFormatRefused(const hyleon::pgwire::ParseMessage& parse,
   REQUIRE((rejected_sink.ErrorSqlState() == "22023"));
   REQUIRE((rejected_sink.MessageCount('2') == 0));
 
-  hyleon::pgwire::DescribeMessage rejected_describe;
+  ::hyleon::pgwire::DescribeMessage rejected_describe;
   rejected_describe.target = 'P';
   rejected_describe.name = rejected.portal;
   RecordingSink rejected_described;
@@ -1844,11 +1855,11 @@ void RequireUnsupportedFormatRefused(const hyleon::pgwire::ParseMessage& parse,
   REQUIRE((recovered.MessageCount('Z') == 1));
 }
 
-void RequireFormatRoundTrip(const hyleon::pgwire::ParseMessage& parse,
-                            hyleon::pgwire::Session& session, int16_t format,
+void RequireFormatRoundTrip(const ::hyleon::pgwire::ParseMessage& parse,
+                            ::hyleon::pgwire::Session& session, int16_t format,
                             const std::string& portal,
                             const std::vector<std::optional<std::string>>& expected) {
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.statement = parse.name;
   bind.portal = portal;
   bind.result_formats = {format};
@@ -1857,18 +1868,18 @@ void RequireFormatRoundTrip(const hyleon::pgwire::ParseMessage& parse,
   REQUIRE(bound.ErrorSqlState().empty());
   REQUIRE((bound.MessageCount('2') == 1));
 
-  hyleon::pgwire::DescribeMessage describe;
+  ::hyleon::pgwire::DescribeMessage describe;
   describe.target = 'P';
   describe.name = bind.portal;
   RecordingSink described;
   session.Describe(describe, described);
   REQUIRE(described.ErrorSqlState().empty());
-  if (format == hyleon::pgwire::FORMAT_TEXT) {
+  if (format == ::hyleon::pgwire::kFormatText) {
     REQUIRE((std::get<0>(described.FirstField()) == "n"));
   }
   REQUIRE((described.FirstFieldFormat() == format));
 
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = bind.portal;
   RecordingSink rows;
   session.Execute(execute, rows);
@@ -1893,10 +1904,10 @@ TEST_CASE("a session rejects a result format code outside text and binary at bin
   REQUIRE((parsed.MessageCount('1') == 1));
 
   RequireUnsupportedFormatRefused(parse, session);
-  RequireFormatRoundTrip(parse, session, hyleon::pgwire::FORMAT_TEXT, "bind_format_text",
+  RequireFormatRoundTrip(parse, session, ::hyleon::pgwire::kFormatText, "bind_format_text",
                          std::vector<std::optional<std::string>>{"1"});
   RequireFormatRoundTrip(
-      parse, session, hyleon::pgwire::FORMAT_BINARY, "bind_format_binary",
+      parse, session, ::hyleon::pgwire::kFormatBinary, "bind_format_binary",
       std::vector<std::optional<std::string>>{std::string("\x00\x00\x00\x01", 4)});
 }
 
@@ -1908,9 +1919,9 @@ TEST_CASE("a session sends a negative infinity date and timestamp in binary as t
   auto& session = *session_owner;
 
   std::string min_int32_bytes;
-  hyleon::pgwire::AppendBigEndian32(min_int32_bytes, 0x80000000U);
+  ::hyleon::pgwire::AppendBigEndian32(min_int32_bytes, 0x80000000U);
   std::string min_int64_bytes;
-  hyleon::pgwire::AppendBigEndian64(min_int64_bytes, 0x8000000000000000ULL);
+  ::hyleon::pgwire::AppendBigEndian64(min_int64_bytes, 0x8000000000000000ULL);
   const std::vector<std::pair<std::string, std::string>> cases = {
       {"SELECT DATE '-infinity' AS n", min_int32_bytes},
       {"SELECT TIMESTAMP '-infinity' AS n", min_int64_bytes},
@@ -1918,13 +1929,13 @@ TEST_CASE("a session sends a negative infinity date and timestamp in binary as t
   };
   for (size_t index = 0; index < cases.size(); index++) {
     INFO(cases[index].first);
-    hyleon::pgwire::ParseMessage parse;
+    ::hyleon::pgwire::ParseMessage parse;
     parse.name = "negative_infinity_statement_" + std::to_string(index);
     parse.sql = cases[index].first;
     RecordingSink parsed;
     session.Parse(parse, parsed);
     REQUIRE(parsed.ErrorSqlState().empty());
-    RequireFormatRoundTrip(parse, session, hyleon::pgwire::FORMAT_BINARY,
+    RequireFormatRoundTrip(parse, session, ::hyleon::pgwire::kFormatBinary,
                            "negative_infinity_" + std::to_string(index),
                            std::vector<std::optional<std::string>>{cases[index].second});
   }
@@ -1937,7 +1948,7 @@ TEST_CASE("a session sends a nanosecond timestamptz value in binary at its micro
   const auto session_owner = StartSessionFor(deployment, "hyleon_bind_timestamptz_ns_test");
   auto& session = *session_owner;
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "timestamptz_ns_statement";
   parse.sql = "SELECT '2025-01-02 12:34:56.123456789+01'::TIMESTAMPTZ_NS AS n";
   RecordingSink parsed;
@@ -1945,8 +1956,8 @@ TEST_CASE("a session sends a nanosecond timestamptz value in binary at its micro
   REQUIRE(parsed.ErrorSqlState().empty());
   constexpr int64_t kMicrosSincePostgresEpoch = 789132896123457LL;
   std::string expected;
-  hyleon::pgwire::AppendBigEndian64(expected, static_cast<uint64_t>(kMicrosSincePostgresEpoch));
-  RequireFormatRoundTrip(parse, session, hyleon::pgwire::FORMAT_BINARY, "timestamptz_ns",
+  ::hyleon::pgwire::AppendBigEndian64(expected, static_cast<uint64_t>(kMicrosSincePostgresEpoch));
+  RequireFormatRoundTrip(parse, session, ::hyleon::pgwire::kFormatBinary, "timestamptz_ns",
                          std::vector<std::optional<std::string>>{expected});
 }
 
@@ -1957,7 +1968,7 @@ TEST_CASE("a session refuses a parameter format code outside text and binary eve
   const auto session_owner = StartSessionFor(deployment, "hyleon_bind_param_format_test");
   auto& session = *session_owner;
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "bind_param_format_statement";
   parse.sql = "SELECT $1::INTEGER AS n";
   RecordingSink parsed;
@@ -1965,11 +1976,11 @@ TEST_CASE("a session refuses a parameter format code outside text and binary eve
   REQUIRE(parsed.ErrorSqlState().empty());
   REQUIRE((parsed.MessageCount('1') == 1));
 
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.statement = parse.name;
   bind.portal = "bind_param_format_refused";
   bind.param_formats = {5};
-  hyleon::pgwire::ParamValue null_parameter;
+  ::hyleon::pgwire::ParamValue null_parameter;
   null_parameter.is_null = true;
   null_parameter.format = 5;
   bind.params = {null_parameter};
@@ -1979,7 +1990,7 @@ TEST_CASE("a session refuses a parameter format code outside text and binary eve
   REQUIRE((refused.ErrorMessage() == "unsupported format code: 5"));
   REQUIRE((refused.MessageCount('2') == 0));
 
-  hyleon::pgwire::DescribeMessage describe;
+  ::hyleon::pgwire::DescribeMessage describe;
   describe.target = 'P';
   describe.name = bind.portal;
   RecordingSink described;
@@ -1990,13 +2001,13 @@ TEST_CASE("a session refuses a parameter format code outside text and binary eve
   session.Sync(recovered);
   REQUIRE(recovered.ErrorSqlState().empty());
 
-  hyleon::pgwire::ParseMessage constant;
+  ::hyleon::pgwire::ParseMessage constant;
   constant.name = "bind_param_format_constant";
   constant.sql = "SELECT 1 AS n";
   RecordingSink constant_parsed;
   session.Parse(constant, constant_parsed);
   REQUIRE(constant_parsed.ErrorSqlState().empty());
-  hyleon::pgwire::BindMessage constant_bind;
+  ::hyleon::pgwire::BindMessage constant_bind;
   constant_bind.statement = constant.name;
   constant_bind.portal = "bind_param_format_constant_refused";
   constant_bind.param_formats = {5};
@@ -2009,12 +2020,12 @@ TEST_CASE("a session refuses a parameter format code outside text and binary eve
   session.Sync(constant_recovered);
   REQUIRE(constant_recovered.ErrorSqlState().empty());
 
-  hyleon::pgwire::BindMessage accepted;
+  ::hyleon::pgwire::BindMessage accepted;
   accepted.statement = parse.name;
   accepted.portal = "bind_param_format_accepted";
-  accepted.param_formats = {hyleon::pgwire::FORMAT_BINARY};
-  hyleon::pgwire::ParamValue value;
-  value.format = hyleon::pgwire::FORMAT_BINARY;
+  accepted.param_formats = {::hyleon::pgwire::kFormatBinary};
+  ::hyleon::pgwire::ParamValue value;
+  value.format = ::hyleon::pgwire::kFormatBinary;
   value.data = std::string("\x00\x00\x00\x01", 4);
   accepted.params = {value};
   RecordingSink bound;
@@ -2022,19 +2033,19 @@ TEST_CASE("a session refuses a parameter format code outside text and binary eve
   REQUIRE(bound.ErrorSqlState().empty());
   REQUIRE((bound.MessageCount('2') == 1));
 
-  hyleon::pgwire::ParseMessage interval;
+  ::hyleon::pgwire::ParseMessage interval;
   interval.name = "bind_param_format_interval";
   interval.sql = "SELECT $1::INTERVAL AS n";
   RecordingSink interval_parsed;
   session.Parse(interval, interval_parsed);
   REQUIRE(interval_parsed.ErrorSqlState().empty());
-  hyleon::pgwire::BindMessage interval_bind;
+  ::hyleon::pgwire::BindMessage interval_bind;
   interval_bind.statement = interval.name;
   interval_bind.portal = "bind_param_format_interval_refused";
-  interval_bind.param_formats = {hyleon::pgwire::FORMAT_BINARY};
-  hyleon::pgwire::ParamValue interval_null;
+  interval_bind.param_formats = {::hyleon::pgwire::kFormatBinary};
+  ::hyleon::pgwire::ParamValue interval_null;
   interval_null.is_null = true;
-  interval_null.format = hyleon::pgwire::FORMAT_BINARY;
+  interval_null.format = ::hyleon::pgwire::kFormatBinary;
   interval_bind.params = {interval_null};
   RecordingSink interval_refused;
   session.Bind(interval_bind, interval_refused);
@@ -2045,18 +2056,18 @@ TEST_CASE("a session refuses a parameter format code outside text and binary eve
 }
 
 TEST_CASE("a row description refuses a format code outside text and binary", "[pgwire_session]") {
-  std::vector<hyleon::pgwire::FieldDescription> fields(1);
+  std::vector<::hyleon::pgwire::FieldDescription> fields(1);
   fields[0].name = "n";
   fields[0].format = 7;
 
-  hyleon::pgwire::Buffer rejected;
-  REQUIRE_THROWS_AS(hyleon::pgwire::AppendRowDescription(rejected, fields),
-                    hyleon::pgwire::ProtocolError);
+  ::hyleon::pgwire::Buffer rejected;
+  REQUIRE_THROWS_AS(::hyleon::pgwire::AppendRowDescription(rejected, fields),
+                    ::hyleon::pgwire::ProtocolError);
   REQUIRE((rejected.Size() == 0));
 
-  fields[0].format = hyleon::pgwire::FORMAT_BINARY;
-  hyleon::pgwire::Buffer accepted;
-  hyleon::pgwire::AppendRowDescription(accepted, fields);
+  fields[0].format = ::hyleon::pgwire::kFormatBinary;
+  ::hyleon::pgwire::Buffer accepted;
+  ::hyleon::pgwire::AppendRowDescription(accepted, fields);
   REQUIRE((accepted.Size() > 0));
 }
 
@@ -2124,7 +2135,7 @@ TEST_CASE("a session refuses DISCARD ALL inside a transaction", "[pgwire_session
   session.SimpleQuery("DISCARD ALL", discarded);
   REQUIRE((discarded.ErrorSqlState() == "25001"));
   REQUIRE(discarded.CommandTag().empty());
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   RecordingSink after_refusal;
   session.SimpleQuery("SELECT 1", after_refusal);
@@ -2133,7 +2144,7 @@ TEST_CASE("a session refuses DISCARD ALL inside a transaction", "[pgwire_session
   RecordingSink rolled_back;
   session.SimpleQuery("ROLLBACK", rolled_back);
   REQUIRE(rolled_back.ErrorSqlState().empty());
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 
   RecordingSink counted;
   session.SimpleQuery("SELECT count(*) FROM discard_rows", counted);
@@ -2262,15 +2273,15 @@ struct ExtendedOutcome {
   std::vector<std::optional<std::string>> values;
 };
 
-using BaseExtendedClient = hyleon::pgwire::testing::ExtendedClient;
+using BaseExtendedClient = ::hyleon::testing::ExtendedClient;
 
 class ExtendedClient final : public BaseExtendedClient {
 public:
-  explicit ExtendedClient(hyleon::pgwire::Session& session) : BaseExtendedClient(session) {}
+  explicit ExtendedClient(::hyleon::pgwire::Session& session) : BaseExtendedClient(session) {}
 
   std::string CloseStatement(const std::string& name) {
     RecordingSink sink;
-    hyleon::pgwire::CloseMessage message;
+    ::hyleon::pgwire::CloseMessage message;
     message.target = 'S';
     message.name = name;
     session_->CloseObject(message, sink);
@@ -2279,7 +2290,7 @@ public:
 
   ExtendedOutcome DescribePortal(const std::string& portal) {
     RecordingSink sink;
-    hyleon::pgwire::DescribeMessage message;
+    ::hyleon::pgwire::DescribeMessage message;
     message.target = 'P';
     message.name = portal;
     session_->Describe(message, sink);
@@ -2291,7 +2302,7 @@ public:
 
   ExtendedOutcome ExecuteAndFlush(const std::string& portal) {
     RecordingSink sink;
-    hyleon::pgwire::ExecuteMessage message;
+    ::hyleon::pgwire::ExecuteMessage message;
     message.portal = portal;
     session_->Execute(message, sink);
     session_->Flush(sink);
@@ -2311,7 +2322,7 @@ TEST_CASE("a session closes an object that does not exist", "[pgwire_session]") 
   auto& session = *session_owner;
 
   const auto close_and_describe = [&session](char target, const std::string& name) {
-    hyleon::pgwire::CloseMessage close;
+    ::hyleon::pgwire::CloseMessage close;
     close.target = target;
     close.name = name;
     RecordingSink sink;
@@ -2325,7 +2336,7 @@ TEST_CASE("a session closes an object that does not exist", "[pgwire_session]") 
       (close_and_describe('P', "never_bound") == std::make_pair(std::string(), std::size_t{1})));
   REQUIRE((close_and_describe('S', "") == std::make_pair(std::string(), std::size_t{1})));
   REQUIRE((close_and_describe('P', "") == std::make_pair(std::string(), std::size_t{1})));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 }
 
 }
@@ -2510,14 +2521,14 @@ TEST_CASE("a bind to the unnamed portal replaces the previous unnamed portal", "
   ExtendedClient client(session);
 
   REQUIRE(client.Parse("", "SELECT 41 AS v").empty());
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.portal = "";
   bind.statement = "";
   RecordingSink first;
   session.Bind(bind, first);
   REQUIRE(first.ErrorSqlState().empty());
 
-  const hyleon::pgwire::BindMessage rebound = bind;
+  const ::hyleon::pgwire::BindMessage rebound = bind;
   RecordingSink second;
   session.Bind(rebound, second);
   REQUIRE(second.ErrorSqlState().empty());
@@ -2536,17 +2547,17 @@ TEST_CASE("a refused bind to the unnamed portal fails the extended protocol", "[
   ExtendedClient client(session);
 
   REQUIRE(client.Parse("", "SELECT 41 AS v").empty());
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.portal = "";
   bind.statement = "";
   RecordingSink first;
   session.Bind(bind, first);
   REQUIRE(first.ErrorSqlState().empty());
 
-  hyleon::pgwire::BindMessage refused;
+  ::hyleon::pgwire::BindMessage refused;
   refused.portal = "";
   refused.statement = "";
-  hyleon::pgwire::ParamValue value;
+  ::hyleon::pgwire::ParamValue value;
   value.data = "42";
   refused.params = {value};
   RecordingSink refused_sink;
@@ -2571,7 +2582,7 @@ TEST_CASE("a session refuses an out-of-range binary timestamp at bind time", "[p
   const auto session_owner = StartSessionFor(deployment, "hyleon_bind_range_test");
   auto& session = *session_owner;
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "bind_range_statement";
   parse.sql = "INSERT INTO hyleon.main.bind_range_target(ts) VALUES ($ts)";
   RecordingSink parsed;
@@ -2579,13 +2590,13 @@ TEST_CASE("a session refuses an out-of-range binary timestamp at bind time", "[p
   REQUIRE(parsed.ErrorSqlState().empty());
 
   std::string payload;
-  hyleon::pgwire::AppendBigEndian64(payload,
-                                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - 1));
+  ::hyleon::pgwire::AppendBigEndian64(
+      payload, static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - 1));
 
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.statement = parse.name;
   bind.portal = "bind_range_portal";
-  bind.params.push_back({false, hyleon::pgwire::FORMAT_BINARY, payload});
+  bind.params.push_back({false, ::hyleon::pgwire::kFormatBinary, payload});
   RecordingSink bound;
   session.Bind(bind, bound);
   REQUIRE((bound.ErrorSqlState() == "22008"));
@@ -2660,19 +2671,19 @@ TEST_CASE("a session reports the backend failure behind an unknown catalog", "[p
 
 namespace {
 
-void RunExtended(ExtendedClient& client, hyleon::pgwire::Session& session, RecordingSink& sink,
+void RunExtended(ExtendedClient& client, ::hyleon::pgwire::Session& session, RecordingSink& sink,
                  const std::string& name, const std::string& sql) {
   REQUIRE(client.Parse(name, sql).empty());
   REQUIRE(client.Bind(name + "_portal", name).empty());
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = name + "_portal";
   session.Execute(execute, sink);
   session.Sync(sink);
 }
 
-void DescribeStatement(hyleon::pgwire::Session& session, RecordingSink& sink,
+void DescribeStatement(::hyleon::pgwire::Session& session, RecordingSink& sink,
                        const std::string& name) {
-  hyleon::pgwire::DescribeMessage describe;
+  ::hyleon::pgwire::DescribeMessage describe;
   describe.target = 'S';
   describe.name = name;
   session.Describe(describe, sink);
@@ -2906,7 +2917,7 @@ TEST_CASE("extended protocol DISCARD ALL leaves the session ready for a new stat
   REQUIRE(client.Parse("ext_discard_again", "DISCARD ALL").empty());
   REQUIRE(client.Bind("ext_discard_again_portal", "ext_discard_again").empty());
   RecordingSink discarded;
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = "ext_discard_again_portal";
   session.Execute(execute, discarded);
   session.Flush(discarded);
@@ -2939,7 +2950,7 @@ TEST_CASE("extended protocol COMMIT closes the portals the transaction ran", "[p
   REQUIRE(client.Parse("ext_commit", "COMMIT").empty());
   REQUIRE(client.Bind("ext_commit_portal", "ext_commit").empty());
   RecordingSink committed;
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = "ext_commit_portal";
   session.Execute(execute, committed);
   session.Flush(committed);
@@ -2968,7 +2979,7 @@ TEST_CASE("extended protocol ROLLBACK closes the portals the transaction ran", "
   REQUIRE(client.Parse("ext_rollback", "ROLLBACK").empty());
   REQUIRE(client.Bind("ext_rollback_portal", "ext_rollback").empty());
   RecordingSink rolled_back;
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = "ext_rollback_portal";
   session.Execute(execute, rolled_back);
   session.Flush(rolled_back);
@@ -2989,10 +3000,10 @@ struct ExecuteWithLimit {
   std::vector<std::optional<std::string>> values;
 };
 
-ExecuteWithLimit ExecutePortalLimited(hyleon::pgwire::Session& session, const std::string& portal,
+ExecuteWithLimit ExecutePortalLimited(::hyleon::pgwire::Session& session, const std::string& portal,
                                       int32_t max_rows) {
   RecordingSink sink;
-  hyleon::pgwire::ExecuteMessage message;
+  ::hyleon::pgwire::ExecuteMessage message;
   message.portal = portal;
   message.max_rows = max_rows;
   session.Execute(message, sink);
@@ -3006,7 +3017,7 @@ ExecuteWithLimit ExecutePortalLimited(hyleon::pgwire::Session& session, const st
 
 }
 
-void RequireShowAllDrainByOne(hyleon::pgwire::Session& session, const std::string& portal,
+void RequireShowAllDrainByOne(::hyleon::pgwire::Session& session, const std::string& portal,
                               std::size_t total) {
   for (std::size_t sent = 0; sent < total; sent++) {
     const ExecuteWithLimit step = ExecutePortalLimited(session, portal, 1);
@@ -3090,15 +3101,15 @@ TEST_CASE("extended protocol SHOW of one setting completes inside the max_rows l
 
 namespace {
 
-void RunExtendedStatement(hyleon::pgwire::Session& session, const std::string& name,
+void RunExtendedStatement(::hyleon::pgwire::Session& session, const std::string& name,
                           const std::string& sql) {
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = name;
   parse.sql = sql;
   RecordingSink parsed;
   session.Parse(parse, parsed);
   REQUIRE(parsed.ErrorSqlState().empty());
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.statement = name;
   bind.portal = name + "_portal";
   RecordingSink bound;
@@ -3106,9 +3117,9 @@ void RunExtendedStatement(hyleon::pgwire::Session& session, const std::string& n
   REQUIRE(bound.ErrorSqlState().empty());
 }
 
-void ExecuteExtendedPortal(hyleon::pgwire::Session& session, const std::string& name,
+void ExecuteExtendedPortal(::hyleon::pgwire::Session& session, const std::string& name,
                            RecordingSink& executed) {
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = name + "_portal";
   session.Execute(execute, executed);
   session.Sync(executed);
@@ -3123,22 +3134,22 @@ void RequireRedundantWarning(const RecordingSink& executed, const char* sqlstate
   REQUIRE((executed.CommandTag() == tag));
 }
 
-void RequireIdleTransactionEndWarning(hyleon::pgwire::Session& session, const std::string& name,
+void RequireIdleTransactionEndWarning(::hyleon::pgwire::Session& session, const std::string& name,
                                       const std::string& sql, const std::string& tag) {
   RunExtendedStatement(session, name, sql);
   RecordingSink executed;
   ExecuteExtendedPortal(session, name, executed);
   RequireRedundantWarning(executed, "25P01", "there is no transaction in progress", tag.c_str());
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 }
 
-void RequireNestedBeginWarning(hyleon::pgwire::Session& session, const std::string& name,
+void RequireNestedBeginWarning(::hyleon::pgwire::Session& session, const std::string& name,
                                const std::string& sql) {
   RunExtendedStatement(session, name, sql);
   RecordingSink executed;
   ExecuteExtendedPortal(session, name, executed);
   RequireRedundantWarning(executed, "25001", "there is already a transaction in progress", "BEGIN");
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 }
 
 }
@@ -3169,35 +3180,35 @@ TEST_CASE("extended protocol nested begin only warns", "[pgwire_session]") {
   RecordingSink selected;
   session.SimpleQuery("SELECT 1", selected);
   REQUIRE(selected.ErrorSqlState().empty());
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 
   RecordingSink committed;
   session.SimpleQuery("COMMIT", committed);
   REQUIRE(committed.ErrorSqlState().empty());
   REQUIRE((committed.CommandTag() == "COMMIT"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 }
 
 TEST_CASE("an extended COPY from stdin that fails leaves the session failed until sync",
           "[pgwire_session]") {
-  hyleon::pgwire::testing::OwnTempDirectoryDeployment deployment("hyleon-ext-copy-fail-state");
+  ::hyleon::testing::OwnTempDirectoryDeployment deployment("hyleon-ext-copy-fail-state");
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.ext_copy_fail_state (a INTEGER)"));
   const auto session_owner = StartSessionFor(deployment, "hyleon_ext_copy_fail_state_test");
   auto& session = *session_owner;
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "ext_copy_fail";
   parse.sql = "COPY hyleon.main.ext_copy_fail_state FROM STDIN (FORMAT csv)";
   RecordingSink parsed;
   session.Parse(parse, parsed);
   REQUIRE(parsed.ErrorSqlState().empty());
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.portal = "ext_copy_fail_portal";
   bind.statement = parse.name;
   RecordingSink bound;
   session.Bind(bind, bound);
   REQUIRE(bound.ErrorSqlState().empty());
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = bind.portal;
   RecordingSink started;
   session.Execute(execute, started);
@@ -3218,24 +3229,24 @@ TEST_CASE("an extended COPY from stdin that fails leaves the session failed unti
 
 TEST_CASE("an extended COPY from stdin whose load fails leaves the session failed until sync",
           "[pgwire_session]") {
-  hyleon::pgwire::testing::OwnTempDirectoryDeployment deployment("hyleon-ext-copy-load-state");
+  ::hyleon::testing::OwnTempDirectoryDeployment deployment("hyleon-ext-copy-load-state");
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.ext_copy_load_state (a INTEGER)"));
   const auto session_owner = StartSessionFor(deployment, "hyleon_ext_copy_load_state_test");
   auto& session = *session_owner;
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "ext_copy_load";
   parse.sql = "COPY hyleon.main.ext_copy_load_state FROM STDIN (FORMAT csv)";
   RecordingSink parsed;
   session.Parse(parse, parsed);
   REQUIRE(parsed.ErrorSqlState().empty());
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.portal = "ext_copy_load_portal";
   bind.statement = parse.name;
   RecordingSink bound;
   session.Bind(bind, bound);
   REQUIRE(bound.ErrorSqlState().empty());
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = bind.portal;
   RecordingSink started;
   session.Execute(execute, started);
@@ -3255,24 +3266,24 @@ TEST_CASE("an extended COPY from stdin whose load fails leaves the session faile
 
 TEST_CASE("an extended COPY from stdin that completes keeps the session out of the failed state",
           "[pgwire_session]") {
-  hyleon::pgwire::testing::OwnTempDirectoryDeployment deployment("hyleon-ext-copy-ok-state");
+  ::hyleon::testing::OwnTempDirectoryDeployment deployment("hyleon-ext-copy-ok-state");
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.ext_copy_ok_state (a INTEGER)"));
   const auto session_owner = StartSessionFor(deployment, "hyleon_ext_copy_ok_state_test");
   auto& session = *session_owner;
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "ext_copy_ok";
   parse.sql = "COPY hyleon.main.ext_copy_ok_state FROM STDIN (FORMAT csv)";
   RecordingSink parsed;
   session.Parse(parse, parsed);
   REQUIRE(parsed.ErrorSqlState().empty());
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.portal = "ext_copy_ok_portal";
   bind.statement = parse.name;
   RecordingSink bound;
   session.Bind(bind, bound);
   REQUIRE(bound.ErrorSqlState().empty());
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = bind.portal;
   RecordingSink started;
   session.Execute(execute, started);
@@ -3296,19 +3307,19 @@ TEST_CASE("executing an extended COPY TO STDOUT portal twice emits the copy once
   const auto session_owner = StartSessionFor(deployment, "hyleon_ext_copy_out_once_test");
   auto& session = *session_owner;
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "ext_copy_out_once";
   parse.sql = "COPY hyleon.main.ext_copy_out_once TO STDOUT (FORMAT csv)";
   RecordingSink parsed;
   session.Parse(parse, parsed);
   REQUIRE(parsed.ErrorSqlState().empty());
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.portal = "ext_copy_out_once_portal";
   bind.statement = parse.name;
   RecordingSink bound;
   session.Bind(bind, bound);
   REQUIRE(bound.ErrorSqlState().empty());
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = bind.portal;
 
   RecordingSink first;
@@ -3334,24 +3345,24 @@ TEST_CASE("executing an extended COPY TO STDOUT portal twice emits the copy once
 
 TEST_CASE("executing an extended COPY FROM STDIN portal twice starts the copy once",
           "[pgwire_session]") {
-  hyleon::pgwire::testing::OwnTempDirectoryDeployment deployment("hyleon-ext-copy-in-once");
+  ::hyleon::testing::OwnTempDirectoryDeployment deployment("hyleon-ext-copy-in-once");
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.ext_copy_in_once (a INTEGER)"));
   const auto session_owner = StartSessionFor(deployment, "hyleon_ext_copy_in_once_test");
   auto& session = *session_owner;
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "ext_copy_in_once";
   parse.sql = "COPY hyleon.main.ext_copy_in_once FROM STDIN (FORMAT csv)";
   RecordingSink parsed;
   session.Parse(parse, parsed);
   REQUIRE(parsed.ErrorSqlState().empty());
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.portal = "ext_copy_in_once_portal";
   bind.statement = parse.name;
   RecordingSink bound;
   session.Bind(bind, bound);
   REQUIRE(bound.ErrorSqlState().empty());
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = bind.portal;
 
   RecordingSink first;
@@ -3457,14 +3468,14 @@ TEST_CASE("a statement whose result columns are known only at execution is not d
   const auto session_owner = StartSessionFor(deployment, "hyleon_deferred_describe_test");
   auto& session = *session_owner;
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "deferred_copy";
   parse.sql = "COPY FROM DATABASE hyleon TO expand_copy_target";
   RecordingSink parsed;
   session.Parse(parse, parsed);
   REQUIRE(parsed.ErrorSqlState().empty());
 
-  hyleon::pgwire::DescribeMessage describe;
+  ::hyleon::pgwire::DescribeMessage describe;
   describe.target = 'S';
   describe.name = parse.name;
   RecordingSink described;
@@ -3479,14 +3490,14 @@ TEST_CASE("a statement whose result columns are known only at execution is not d
   session.Sync(synced);
   REQUIRE(synced.ErrorSqlState().empty());
 
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.portal = "deferred_copy_portal";
   bind.statement = parse.name;
   RecordingSink bound;
   session.Bind(bind, bound);
   REQUIRE(bound.ErrorSqlState().empty());
 
-  hyleon::pgwire::DescribeMessage describe_portal;
+  ::hyleon::pgwire::DescribeMessage describe_portal;
   describe_portal.target = 'P';
   describe_portal.name = bind.portal;
   RecordingSink portal_described;
@@ -3503,7 +3514,7 @@ TEST_CASE("a statement whose result columns are known only at execution is not d
   RecordingSink rebound;
   session.Bind(bind, rebound);
   REQUIRE(rebound.ErrorSqlState().empty());
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = bind.portal;
   RecordingSink executed;
   session.Execute(execute, executed);
@@ -3522,32 +3533,32 @@ TEST_CASE("extended protocol binds result formats before it knows the deferred c
   const auto session_owner = StartSessionFor(deployment, "hyleon_deferred_bind_test");
   auto& session = *session_owner;
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "deferred_select";
   parse.sql = "SELECT $1 AS n, $2 AS s";
   RecordingSink parsed;
   session.Parse(parse, parsed);
   REQUIRE(parsed.ErrorSqlState().empty());
 
-  hyleon::pgwire::ParamValue number;
-  number.format = hyleon::pgwire::FORMAT_TEXT;
+  ::hyleon::pgwire::ParamValue number;
+  number.format = ::hyleon::pgwire::kFormatText;
   number.data = "5";
-  hyleon::pgwire::ParamValue text;
-  text.format = hyleon::pgwire::FORMAT_TEXT;
+  ::hyleon::pgwire::ParamValue text;
+  text.format = ::hyleon::pgwire::kFormatText;
   text.data = "answer";
 
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.portal = "deferred_select_portal";
   bind.statement = parse.name;
   bind.params = {number, text};
-  bind.result_formats = {hyleon::pgwire::FORMAT_TEXT, hyleon::pgwire::FORMAT_TEXT};
+  bind.result_formats = {::hyleon::pgwire::kFormatText, ::hyleon::pgwire::kFormatText};
   RecordingSink bound;
   session.Bind(bind, bound);
   INFO(bound.ErrorMessage());
   REQUIRE(bound.ErrorSqlState().empty());
   REQUIRE((bound.MessageCount('2') == 1));
 
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = bind.portal;
   RecordingSink executed;
   session.Execute(execute, executed);
@@ -3558,17 +3569,17 @@ TEST_CASE("extended protocol binds result formats before it knows the deferred c
   REQUIRE((executed.CommandTag() == "SELECT 1"));
   REQUIRE((executed.FirstColumnValues() == std::vector<std::optional<std::string>>{"5"}));
 
-  hyleon::pgwire::BindMessage mismatched;
+  ::hyleon::pgwire::BindMessage mismatched;
   mismatched.portal = "deferred_select_mismatched";
   mismatched.statement = parse.name;
   mismatched.params = {number, text};
-  mismatched.result_formats = {hyleon::pgwire::FORMAT_TEXT, hyleon::pgwire::FORMAT_TEXT,
-                               hyleon::pgwire::FORMAT_TEXT};
+  mismatched.result_formats = {::hyleon::pgwire::kFormatText, ::hyleon::pgwire::kFormatText,
+                               ::hyleon::pgwire::kFormatText};
   RecordingSink mismatched_bound;
   session.Bind(mismatched, mismatched_bound);
   REQUIRE(mismatched_bound.ErrorSqlState().empty());
 
-  hyleon::pgwire::ExecuteMessage mismatched_execute;
+  ::hyleon::pgwire::ExecuteMessage mismatched_execute;
   mismatched_execute.portal = mismatched.portal;
   RecordingSink refused;
   session.Execute(mismatched_execute, refused);
@@ -3582,7 +3593,7 @@ TEST_CASE("extended protocol binds result formats before it knows the deferred c
 
 namespace {
 
-void RequireCheckpointRefused(hyleon::pgwire::Session& session, const char* sql) {
+void RequireCheckpointRefused(::hyleon::pgwire::Session& session, const char* sql) {
   RecordingSink refused;
   session.SimpleQuery(sql, refused);
   INFO(sql);
@@ -3590,7 +3601,7 @@ void RequireCheckpointRefused(hyleon::pgwire::Session& session, const char* sql)
   REQUIRE((refused.ErrorMessage().find("CHECKPOINT") != std::string::npos));
 }
 
-void RequireCheckpointTargetAlive(hyleon::pgwire::Session& session) {
+void RequireCheckpointTargetAlive(::hyleon::pgwire::Session& session) {
   REQUIRE((TextOf(session, "SELECT count(*) FROM hyleon.main.checkpoint_refusal_target") == "1"));
 }
 
@@ -3611,7 +3622,7 @@ TEST_CASE("a checkpoint maintenance statement is refused and leaves the database
   }
   RequireCheckpointTargetAlive(session);
 
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "checkpoint_stmt";
   parse.sql = "CHECKPOINT";
   RecordingSink parsed;
@@ -3725,19 +3736,19 @@ TEST_CASE("a failed transaction refuses Execute before the negative row limit",
   RecordingSink failed;
   session.SimpleQuery("SELECT * FROM no_such_table_failed_tx_negative_rows", failed);
   REQUIRE((failed.ErrorSqlState() == "42P01"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   const ExecuteWithLimit refused =
       ExecutePortalLimited(session, "failed_tx_negative_rows_portal", -1);
   REQUIRE((refused.sqlstate == "25P02"));
   REQUIRE((refused.kinds.find('D') == std::string::npos));
   REQUIRE((refused.kinds.find('C') == std::string::npos));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   RecordingSink rollback_sink;
   session.SimpleQuery("ROLLBACK", rollback_sink);
   REQUIRE(rollback_sink.ErrorSqlState().empty());
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 
   REQUIRE(client.Parse("failed_tx_negative_rows_after", "SELECT 1 AS a").empty());
   REQUIRE(
@@ -3763,10 +3774,10 @@ TEST_CASE("extended protocol Bind is refused inside a failed transaction", "[pgw
   RecordingSink failed;
   session.SimpleQuery("SELECT * FROM no_such_table_failed_tx", failed);
   REQUIRE((failed.ErrorSqlState() == "42P01"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   const std::string rebound = [&] {
-    hyleon::pgwire::BindMessage bind_message;
+    ::hyleon::pgwire::BindMessage bind_message;
     bind_message.portal = "failed_tx_portal";
     bind_message.statement = "failed_tx_stmt";
     RecordingSink rebind_sink;
@@ -3775,17 +3786,17 @@ TEST_CASE("extended protocol Bind is refused inside a failed transaction", "[pgw
     return rebind_sink.ErrorSqlState();
   }();
   REQUIRE((rebound == "25P02"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   const ExecuteWithLimit executed = ExecutePortalLimited(session, "failed_tx_portal", 1);
   REQUIRE((executed.sqlstate == "25P02"));
   REQUIRE((executed.kinds.find('D') == std::string::npos));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   RecordingSink rollback_sink;
   session.SimpleQuery("ROLLBACK", rollback_sink);
   REQUIRE(rollback_sink.ErrorSqlState().empty());
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 
   REQUIRE(client.Parse("failed_tx_stmt_after", "SELECT 1 AS a").empty());
   REQUIRE(client.Bind("failed_tx_portal", "failed_tx_stmt_after").empty());
@@ -3812,14 +3823,14 @@ TEST_CASE("extended protocol messages other than Execute are refused inside a fa
   RecordingSink failed;
   session.SimpleQuery("SELECT * FROM no_such_table_failed_tx_extended", failed);
   REQUIRE((failed.ErrorSqlState() == "42P01"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   const std::string parsed = client.Parse("failed_tx_parsed", "SELECT 2 AS b");
   REQUIRE((parsed == "25P02"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   const auto described_statement = [&session] {
-    hyleon::pgwire::DescribeMessage message;
+    ::hyleon::pgwire::DescribeMessage message;
     message.target = 'S';
     message.name = "failed_tx_seed";
     RecordingSink sink;
@@ -3833,7 +3844,7 @@ TEST_CASE("extended protocol messages other than Execute are refused inside a fa
   REQUIRE((described_portal.row_descriptions == 0));
 
   const auto closed = [&session] {
-    hyleon::pgwire::CloseMessage message;
+    ::hyleon::pgwire::CloseMessage message;
     message.target = 'P';
     message.name = "failed_tx_seed_portal";
     RecordingSink sink;
@@ -3842,12 +3853,12 @@ TEST_CASE("extended protocol messages other than Execute are refused inside a fa
   }();
   REQUIRE((closed == "25P02"));
 
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_FAILED));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
   RecordingSink rollback_sink;
   session.SimpleQuery("ROLLBACK", rollback_sink);
   REQUIRE(rollback_sink.ErrorSqlState().empty());
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 
   REQUIRE(client.Parse("failed_tx_recovered", "SELECT 1 AS a").empty());
   REQUIRE(client.Bind("failed_tx_recovered_portal", "failed_tx_recovered").empty());

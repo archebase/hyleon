@@ -1,4 +1,4 @@
-#include "pgwire/scram.hpp"
+#include "hyleon/pgwire/scram.hpp"
 
 #include "duckdb/common/typedefs.hpp"
 
@@ -15,10 +15,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
-#include "pgwire/ascii_case.hpp"
-#include "pgwire/base64.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/common/text/base64.hpp"
+using namespace ::hyleon::common::text;
 
 namespace hyleon::pgwire {
 

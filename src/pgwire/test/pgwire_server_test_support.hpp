@@ -17,9 +17,10 @@
 
 #include "catch.hpp"
 #include "duckdb.hpp"
-#include "pgwire/server.hpp"
+#include "hyleon/pgwire/server.hpp"
+using namespace ::hyleon::pgwire;
 
-namespace hyleon::pgwire::testing {
+namespace hyleon::testing {
 
 inline std::string ErrorField(std::string_view payload, char wanted) {
   size_t position = 0;

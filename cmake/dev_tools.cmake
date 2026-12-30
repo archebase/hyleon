@@ -127,6 +127,14 @@ add_custom_target(
 hyleon_record_targets(HYLEON_CHECK_TARGETS hyleon_check_rust_ffi)
 
 add_custom_target(
+  hyleon_check_namespace_layout
+  COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/check_namespace_layout.py"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  COMMENT "Checking source layout, namespace and include rules"
+  VERBATIM)
+hyleon_record_targets(HYLEON_CHECK_TARGETS hyleon_check_namespace_layout)
+
+add_custom_target(
   hyleon_check_nolint
   COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/check_suppressions.py" nolint
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

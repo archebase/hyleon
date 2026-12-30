@@ -10,11 +10,10 @@
 #include <thread>
 
 #include "catch.hpp"
-#include "pgwire/temp_file.hpp"
+#include "hyleon/pgwire/temp_file.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
-
-using hyleon::pgwire::WriteAllToDescriptor;
 
 void RemoveFile(const std::string& path) {
   REQUIRE((std::remove(path.c_str()) == 0 || errno == ENOENT));

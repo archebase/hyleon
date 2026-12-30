@@ -1,4 +1,4 @@
-#include "pgwire/session.hpp"
+#include "hyleon/pgwire/session.hpp"
 
 #include "duckdb.hpp"
 
@@ -7,13 +7,14 @@
 
 #include "catch.hpp"
 #include "pgwire_test_support.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::CatalogDeployment;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::SessionOptionsFor;
-using hyleon::pgwire::testing::StartSession;
+using ::hyleon::testing::CatalogDeployment;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::SessionOptionsFor;
+using ::hyleon::testing::StartSession;
 
 TEST_CASE("a local setting the engine rejects reports the engine error",
           "[pgwire_session_setting_failure]") {
@@ -44,7 +45,7 @@ TEST_CASE("a local setting the engine rejects reports the engine error",
 TEST_CASE("a session without a startup timezone reports a reset it cannot apply",
           "[pgwire_session_setting_failure]") {
   const CatalogDeployment deployment;
-  hyleon::pgwire::SessionOptions options;
+  ::hyleon::pgwire::SessionOptions options;
   options.catalog = deployment.default_catalog;
   options.requested_catalog = deployment.default_catalog;
   options.user = "hyleon";

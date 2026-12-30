@@ -1,10 +1,10 @@
-#include "pgwire/pg_system_views.hpp"
+#include "hyleon/pgwire/pg_system_views.hpp"
 
 #include <array>
 #include <string>
 #include <string_view>
 
-#include "catalog_internal.hpp"
+#include "hyleon/pgwire/catalog_internal.hpp"
 
 namespace hyleon::pgwire {
 

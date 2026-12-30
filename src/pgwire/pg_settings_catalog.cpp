@@ -1,12 +1,11 @@
-#include "pgwire/pg_settings_catalog.hpp"
+#include "hyleon/pgwire/pg_settings_catalog.hpp"
 
-#include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 namespace hyleon::pgwire {
@@ -407,40 +406,40 @@ std::string_view Trim(std::string_view text) {
 
 PgSettingType ParseType(std::string_view text) {
   if (text == "bool") {
-    return PgSettingType::kBool;
+    return PgSettingType::Bool;
   }
   if (text == "integer") {
-    return PgSettingType::kInteger;
+    return PgSettingType::Integer;
   }
   if (text == "real") {
-    return PgSettingType::kReal;
+    return PgSettingType::Real;
   }
   if (text == "enum") {
-    return PgSettingType::kEnum;
+    return PgSettingType::Enum;
   }
-  return PgSettingType::kString;
+  return PgSettingType::String;
 }
 
 PgSettingContext ParseContext(std::string_view text) {
   if (text == "internal") {
-    return PgSettingContext::kInternal;
+    return PgSettingContext::Internal;
   }
   if (text == "postmaster") {
-    return PgSettingContext::kPostmaster;
+    return PgSettingContext::Postmaster;
   }
   if (text == "sighup") {
-    return PgSettingContext::kSighup;
+    return PgSettingContext::Sighup;
   }
   if (text == "backend") {
-    return PgSettingContext::kBackend;
+    return PgSettingContext::Backend;
   }
   if (text == "superuser-backend") {
-    return PgSettingContext::kSuperuserBackend;
+    return PgSettingContext::SuperuserBackend;
   }
   if (text == "superuser") {
-    return PgSettingContext::kSuperuser;
+    return PgSettingContext::Superuser;
   }
-  return PgSettingContext::kUser;
+  return PgSettingContext::User;
 }
 
 std::vector<PgSettingMetadata> ParseEntries() {
@@ -567,15 +566,15 @@ std::string SqlEnumValues(std::string_view text) {
 
 std::string_view TypeName(PgSettingType type) {
   switch (type) {
-    case PgSettingType::kBool:
+    case PgSettingType::Bool:
       return "bool";
-    case PgSettingType::kInteger:
+    case PgSettingType::Integer:
       return "integer";
-    case PgSettingType::kReal:
+    case PgSettingType::Real:
       return "real";
-    case PgSettingType::kEnum:
+    case PgSettingType::Enum:
       return "enum";
-    case PgSettingType::kString:
+    case PgSettingType::String:
       break;
   }
   return "string";
@@ -583,19 +582,19 @@ std::string_view TypeName(PgSettingType type) {
 
 std::string_view ContextName(PgSettingContext context) {
   switch (context) {
-    case PgSettingContext::kInternal:
+    case PgSettingContext::Internal:
       return "internal";
-    case PgSettingContext::kPostmaster:
+    case PgSettingContext::Postmaster:
       return "postmaster";
-    case PgSettingContext::kSighup:
+    case PgSettingContext::Sighup:
       return "sighup";
-    case PgSettingContext::kBackend:
+    case PgSettingContext::Backend:
       return "backend";
-    case PgSettingContext::kSuperuserBackend:
+    case PgSettingContext::SuperuserBackend:
       return "superuser-backend";
-    case PgSettingContext::kSuperuser:
+    case PgSettingContext::Superuser:
       return "superuser";
-    case PgSettingContext::kUser:
+    case PgSettingContext::User:
       break;
   }
   return "user";

@@ -1,13 +1,14 @@
-#include "metadata/partition_bounds.hpp"
+#include "hyleon/metadata/partition_bounds.hpp"
 #include <optional>
 #include <vector>
 
 #include "catch.hpp"
+using namespace ::hyleon::metadata;
 
-using hyleon::metadata::PartitionBoundsError;
-using hyleon::metadata::PartitionRange;
-using hyleon::metadata::SelectPartitionRanges;
-using hyleon::metadata::ValidatePartitionRanges;
+using ::hyleon::metadata::PartitionBoundsError;
+using ::hyleon::metadata::PartitionRange;
+using ::hyleon::metadata::SelectPartitionRanges;
+using ::hyleon::metadata::ValidatePartitionRanges;
 
 TEST_CASE("partition ranges must be ordered and non-overlapping", "[metadata][partition]") {
   REQUIRE_NOTHROW(ValidatePartitionRanges({{0, 2500}, {2500, 5000}}));

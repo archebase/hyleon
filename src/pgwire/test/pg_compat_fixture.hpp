@@ -7,15 +7,18 @@
 
 #include "catch.hpp"
 #include "duckdb.hpp"
-#include "physical_ai_extension.hpp"
+#include "duckdb/hyleon_extension.hpp"
 
-#include "pgwire/catalog_compat.hpp"
-#include "pgwire/internal_catalog.hpp"
-#include "pgwire/pg_compat.hpp"
-#include "pgwire/session.hpp"
+#include "hyleon/common/detail/internal_catalog.hpp"
+#include "hyleon/pgwire/catalog_compat.hpp"
+#include "hyleon/pgwire/catalog_display.hpp"
+#include "hyleon/pgwire/pg_compat.hpp"
+#include "hyleon/pgwire/session.hpp"
 #include "pgwire_test_support.hpp"
+using namespace ::hyleon::common::detail;
+using namespace ::hyleon::pgwire;
 
-namespace hyleon::pgwire::testing {
+namespace hyleon::testing {
 
 inline std::string Rewrite(const std::string& sql) {
   return RewritePostgresSql(sql, RewriteScope{"hyleon"});
@@ -28,7 +31,7 @@ inline std::string Rewrite(const std::string& sql, const RewriteScope& scope,
 
 inline duckdb::unique_ptr<duckdb::QueryResult> Query(duckdb::Connection& connection,
                                                      const std::string& sql) {
-  const auto rewritten = hyleon::internal::QualifyHelperSql(Rewrite(sql));
+  const auto rewritten = ::hyleon::common::detail::QualifyHelperSql(Rewrite(sql));
   auto result = connection.Query(rewritten);
   std::string detail;
   if (result == nullptr) {
@@ -50,8 +53,9 @@ struct CatalogCompatFixture {
   CatalogCompatFixture()
       : database(duckdb::make_shared_ptr<duckdb::DuckDB>(nullptr, TwoThreads(config))),
         connection(*database) {
-    database->LoadStaticExtension<duckdb::PhysicalAiExtension>();
-    auto grammar = connection.Query("SET active_grammar_extensions = ['physical_ai']");
+    database->LoadStaticExtension<duckdb::HyleonExtension>();
+    ::hyleon::pgwire::SetCatalogDisplaySource(nullptr);
+    auto grammar = connection.Query("SET active_grammar_extensions = ['hyleon']");
     REQUIRE((grammar != nullptr && !grammar->HasError()));
     std::string error;
     const bool installed = InstallCatalogCompatibility(connection, "hyleon", error);

@@ -1,4 +1,4 @@
-#include "numeric_quotient.hpp"
+#include "detail/numeric_quotient.hpp"
 
 #include <cstdint>
 #include <duckdb/common/enums/expression_type.hpp>

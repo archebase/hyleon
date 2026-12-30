@@ -1,7 +1,7 @@
-#include "pgwire/copy.hpp"
-#include "pgwire/pg_compat.hpp"
-#include "pgwire/sql_quote.hpp"
-#include "pgwire/types.hpp"
+#include "hyleon/common/text/sql_quote.hpp"
+#include "hyleon/pgwire/copy.hpp"
+#include "hyleon/pgwire/pg_compat.hpp"
+#include "hyleon/pgwire/types.hpp"
 
 #include <filesystem>
 #include <string>
@@ -12,29 +12,26 @@
 #include "catch.hpp"
 #include "copy_test_support.hpp"
 #include "pg_compat_fixture.hpp"
-#include "session_internal.hpp"
+#include "session_settings.hpp"
 #include "sql_escapes.hpp"
+using namespace ::hyleon::common::text;
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::AppendDoubleQuoted;
-using hyleon::pgwire::AppendQuotedIdentifier;
-using hyleon::pgwire::AppendQuoteDoubled;
-using hyleon::pgwire::EncodeSettingList;
-using hyleon::pgwire::QuoteDoubled;
-using hyleon::pgwire::QuoteDoubleQuoted;
-using hyleon::pgwire::QuoteSettingValue;
-using hyleon::pgwire::RewritePostgresSql;
-using hyleon::pgwire::RewriteScope;
-using hyleon::pgwire::SplitSettingList;
-using hyleon::pgwire::testing::CatalogCompatFixture;
-using hyleon::pgwire::testing::CopyInSession;
-using hyleon::pgwire::testing::CopyInto;
-using hyleon::pgwire::testing::Query;
+using ::hyleon::common::text::AppendDoubleQuoted;
+using ::hyleon::common::text::AppendQuoteDoubled;
+using ::hyleon::pgwire::AppendQuotedIdentifier;
+using ::hyleon::pgwire::RewritePostgresSql;
+using ::hyleon::pgwire::RewriteScope;
+using ::hyleon::testing::CatalogCompatFixture;
+using ::hyleon::testing::CopyInSession;
+using ::hyleon::testing::CopyInto;
+using ::hyleon::testing::Query;
 
-using CopyOptions = hyleon::pgwire::CopyOptions;
-using CopyTargetColumn = hyleon::pgwire::CopyTargetColumn;
-using CopyTempFiles = hyleon::pgwire::CopyTempFiles;
+using CopyOptions = ::hyleon::pgwire::CopyOptions;
+using CopyTargetColumn = ::hyleon::pgwire::CopyTargetColumn;
+using CopyTempFiles = ::hyleon::pgwire::CopyTempFiles;
 
 std::string Doubled(std::string_view value, char quote) {
   std::string out;
@@ -94,11 +91,11 @@ std::vector<CopyTargetColumn> QuotedNameColumns() {
   CopyTargetColumn id;
   id.name = "id";
   id.type = duckdb::LogicalType::INTEGER;
-  id.type_oid = hyleon::pgwire::pg_oid::INT4;
+  id.type_oid = ::hyleon::pgwire::pg_oid::kInt4;
   CopyTargetColumn payload;
   payload.name = "a\"b";
   payload.type = duckdb::LogicalType::VARCHAR;
-  payload.type_oid = hyleon::pgwire::pg_oid::TEXT;
+  payload.type_oid = ::hyleon::pgwire::pg_oid::kText;
   return {std::move(id), std::move(payload)};
 }
 

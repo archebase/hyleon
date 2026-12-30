@@ -18,7 +18,7 @@ requirement.
 ## Running
 
 ```bash
-./scripts/run_integration.sh pg_regress build/release/src/hyleon_server/hyleon-server
+./scripts/run_integration.sh pg_regress build/release/src/server/hyleon-server
 
 cd integration_test/driver
 HYLEON_PGWIRE_ADDR=127.0.0.1:55432 uv run pytest
@@ -92,7 +92,7 @@ differences.
 ## Adding a regression case
 
 ```bash
-./scripts/run_integration.sh pg_regress build/release/src/hyleon_server/hyleon-server
+./scripts/run_integration.sh pg_regress build/release/src/server/hyleon-server
 ```
 
 Each case must clean up the namespaces, tables and schemas it creates. The same server executes all
@@ -103,13 +103,13 @@ cases, so later cases can observe leftover state.
 Behavior observable only in-process and invisible to clients is covered by each module's Catch2 unit
 tests:
 
-- Plans and profile fields: `src/physical_ai/explain/test/explain_assertions_test.cpp`
-- Tree EXPLAIN rendering: `src/physical_ai/explain/test/explain_tree_test.cpp`
-- `SHOW INDEXES` and index internals: `src/physical_ai/explain/test/index_assertions_test.cpp`
-- Search indexes: `src/physical_ai/explain/test/search_assertions_test.cpp`
-- AI functions and mock server: `src/physical_ai/ai/test/ai_assertions_test.cpp`
+- Plans and profile fields: `src/operators/explain/test/explain_assertions_test.cpp`
+- Tree EXPLAIN rendering: `src/operators/explain/test/explain_tree_test.cpp`
+- `SHOW INDEXES` and index internals: `src/operators/explain/test/index_assertions_test.cpp`
+- Search indexes: `src/operators/explain/test/search_assertions_test.cpp`
+- AI functions and mock server: `src/functions/ai/test/ai_assertions_test.cpp`
 - Unopenable metadata stores, read-only engine files, cross-connection visibility and concurrent
-  writes: `src/physical_ai/lance/test/session_assertions_test.cpp`
+  writes: `src/storage/lance/test/session_assertions_test.cpp`
 - Metadata store contract and both backends: `src/metadata/test/metadata_store_test.cpp`
 - Sessions, transaction state machine, server lifecycle and configuration parsing:
-  `src/pgwire/test/` and `src/hyleon_server/test/`
+  `src/pgwire/test/` and `src/server/test/`

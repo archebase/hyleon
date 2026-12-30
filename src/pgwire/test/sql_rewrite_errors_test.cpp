@@ -1,4 +1,4 @@
-#include "pgwire/pg_compat.hpp"
+#include "hyleon/pgwire/pg_compat.hpp"
 
 #include <cstddef>
 #include <string>
@@ -7,16 +7,17 @@
 #include "catch.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parser_options.hpp"
-#include "sql_tokens.hpp"
+#include "hyleon/pgwire/sql_tokens.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::RewritePostgresSql;
-using hyleon::pgwire::RewriteScope;
-using hyleon::pgwire::SqlBrackets;
-using hyleon::pgwire::SqlRewriteError;
-using hyleon::pgwire::SqlRewriteFailure;
-using hyleon::pgwire::TokenizeSql;
+using ::hyleon::pgwire::RewritePostgresSql;
+using ::hyleon::pgwire::RewriteScope;
+using ::hyleon::pgwire::SqlBrackets;
+using ::hyleon::pgwire::SqlRewriteError;
+using ::hyleon::pgwire::SqlRewriteFailure;
+using ::hyleon::pgwire::TokenizeSql;
 
 constexpr std::string_view kOperandMessage =
     "PostgreSQL JSON operators require atomic or parenthesized operands; "
@@ -129,7 +130,7 @@ TEST_CASE("a JSON rewrite that keeps editing past its pass budget reports the op
 TEST_CASE("an unbalanced JSON expression reports a syntax error",
           "[pgwire_catalog_compat][rewrite]") {
   const std::string query = "SELECT j #> '{a}' + (1";
-  REQUIRE_FALSE(TokenizeSql(query, SqlBrackets::kParenthesesAndSquares).balanced);
+  REQUIRE_FALSE(TokenizeSql(query, SqlBrackets::ParenthesesAndSquares).balanced);
   SqlRewriteError failure;
   REQUIRE(RewritePostgresSql(query, RewriteScope{"hyleon"}, &failure).empty());
   REQUIRE(failure.has_value());

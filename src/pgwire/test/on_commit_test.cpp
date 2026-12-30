@@ -5,21 +5,22 @@
 #include "catch.hpp"
 
 #include "duckdb.hpp"
-#include "pgwire/session.hpp"
+#include "hyleon/pgwire/session.hpp"
 #include "pgwire_test_support.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::CatalogDeployment;
-using hyleon::pgwire::testing::Deployment;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::SessionOptionsFor;
-using hyleon::pgwire::testing::SqlStateOf;
-using hyleon::pgwire::testing::TextOf;
+using ::hyleon::testing::CatalogDeployment;
+using ::hyleon::testing::Deployment;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::SessionOptionsFor;
+using ::hyleon::testing::SqlStateOf;
+using ::hyleon::testing::TextOf;
 
 struct Harness {
   explicit Harness(const Deployment& deployment)
-      : session(hyleon::pgwire::testing::StartSession(
+      : session(::hyleon::testing::StartSession(
             deployment.database,
             SessionOptionsFor(deployment.default_catalog, deployment.default_catalog),
             "hyleon_on_commit_test", sink)) {}
@@ -39,7 +40,7 @@ struct Harness {
   }
 
   RecordingSink sink;
-  std::unique_ptr<hyleon::pgwire::Session> session;
+  std::unique_ptr<::hyleon::pgwire::Session> session;
 };
 
 }

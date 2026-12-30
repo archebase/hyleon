@@ -1,4 +1,4 @@
-#include "pgwire/binary.hpp"
+#include "hyleon/pgwire/binary.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -17,208 +17,19 @@
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/types/uuid.hpp"
 
-#include "little_endian.hpp"
-#include "pgwire/copy.hpp"
-#include "pgwire/errors.hpp"
-#include "pgwire/hex.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/types.hpp"
+#include "../detail/binary_numeric.hpp"
+#include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/pgwire/copy.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/types.hpp"
+using namespace ::hyleon::common::bytes;
 
 namespace hyleon::pgwire {
 
+using namespace detail;
+
 namespace {
-
-constexpr int kMaxNumericIntegerDigits = 1000;
-constexpr int kMaxNumericScale = 1000;
-constexpr uint16_t kMaxNumericDigitGroup = 9999;
-constexpr int32_t kMaxArrayDimensions = 6;
-constexpr int64_t kMaxTimeMicros = 86399999999LL;
-
-constexpr uint16_t kNumericSignPositive = 0x0000;
-constexpr uint16_t kNumericSignNegative = 0x4000;
-constexpr uint16_t kNumericSignNan = 0xC000;
-constexpr uint16_t kNumericSignPositiveInfinity = 0xD000;
-constexpr uint16_t kNumericSignNegativeInfinity = 0xF000;
-
-BinaryValueStatus CheckNumericSign(uint16_t sign) {
-  switch (sign) {
-    case kNumericSignPositive:
-    case kNumericSignNegative:
-    case kNumericSignNan:
-      return BinaryValueStatus::Ok;
-    case kNumericSignPositiveInfinity:
-    case kNumericSignNegativeInfinity:
-      return BinaryValueStatus::ValueOutOfRange;
-    default:
-      return BinaryValueStatus::InvalidSign;
-  }
-}
-
-BinaryValueStatus CheckTimeMicros(int64_t micros) {
-  return micros < 0 || micros > kMaxTimeMicros ? BinaryValueStatus::ValueOutOfRange
-                                               : BinaryValueStatus::Ok;
-}
-
-BinaryValueStatus CheckArrayDimensions(int64_t dimensions) {
-  return dimensions < 0 || dimensions > kMaxArrayDimensions ? BinaryValueStatus::TooDeep
-                                                            : BinaryValueStatus::Ok;
-}
-
-BinaryValueStatus CheckArrayDepth(int64_t depth) {
-  return depth < 1 ? BinaryValueStatus::Malformed : CheckArrayDimensions(depth);
-}
-
-void AppendGroup(std::string& out, int value) {
-  out.push_back(static_cast<char>('0' + (value / 1000) % 10));
-  out.push_back(static_cast<char>('0' + (value / 100) % 10));
-  out.push_back(static_cast<char>('0' + (value / 10) % 10));
-  out.push_back(static_cast<char>('0' + value % 10));
-}
-
-bool FitsUInt16(size_t value) {
-  return value <= static_cast<size_t>(std::numeric_limits<uint16_t>::max());
-}
-
-BinaryValueStatus DecodeNumeric(std::string_view payload, std::string& text) {
-  if (payload.size() < 8) {
-    return BinaryValueStatus::Truncated;
-  }
-  const auto digit_count = static_cast<int16_t>(ReadBigEndianUInt16(payload, 0));
-  const auto weight = static_cast<int16_t>(ReadBigEndianUInt16(payload, 2));
-  const uint16_t sign = ReadBigEndianUInt16(payload, 4);
-  const uint16_t scale = ReadBigEndianUInt16(payload, 6);
-  if (digit_count < 0 ||
-      payload.size() != static_cast<size_t>(8) + static_cast<size_t>(digit_count) * 2) {
-    return BinaryValueStatus::Malformed;
-  }
-  const auto sign_status = CheckNumericSign(sign);
-  if (sign_status != BinaryValueStatus::Ok) {
-    return sign_status;
-  }
-  if (sign == kNumericSignNan) {
-    text = "NaN";
-    return BinaryValueStatus::Ok;
-  }
-  const int integer_digits = weight >= 0 ? (static_cast<int>(weight) + 1) * 4 : 0;
-  if (integer_digits > kMaxNumericIntegerDigits || scale > kMaxNumericScale) {
-    return BinaryValueStatus::Malformed;
-  }
-  for (int index = 0; index < static_cast<int>(digit_count); index++) {
-    const uint16_t group = ReadBigEndianUInt16(payload, 8 + static_cast<size_t>(index) * 2);
-    if (group > kMaxNumericDigitGroup) {
-      return BinaryValueStatus::Malformed;
-    }
-  }
-  const auto digit = [&](int exponent) {
-    const int index = static_cast<int>(weight) - exponent;
-    if (index < 0 || index >= static_cast<int>(digit_count)) {
-      return 0;
-    }
-    return static_cast<int>(ReadBigEndianUInt16(payload, 8 + static_cast<size_t>(index) * 2));
-  };
-  std::string rendered;
-  rendered.reserve(static_cast<size_t>(integer_digits) + static_cast<size_t>(scale) + 2);
-  const int integer_groups = weight >= 0 ? static_cast<int>(weight) + 1 : 0;
-  for (int group = 0; group < integer_groups; group++) {
-    const int value = digit(static_cast<int>(weight) - group);
-    if (group == 0) {
-      rendered += std::to_string(value);
-    } else {
-      AppendGroup(rendered, value);
-    }
-  }
-  if (rendered.empty()) {
-    rendered = '0';
-  }
-  if (scale > 0) {
-    const int groups = (static_cast<int>(scale) + 3) / 4;
-    rendered.push_back('.');
-    for (int group = 1; group <= groups; group++) {
-      AppendGroup(rendered, digit(-group));
-    }
-    rendered.resize(rendered.size() - static_cast<size_t>(groups * 4 - scale));
-  }
-  const bool negative = sign == 0x4000 && rendered.find_first_not_of("0.") != std::string::npos;
-  text = negative ? "-" + rendered : rendered;
-  return BinaryValueStatus::Ok;
-}
-
-BinaryValueStatus AppendNumeric(std::string& out, std::string_view value) {
-  if (value == "NaN") {
-    AppendBigEndian16(out, 0);
-    AppendBigEndian16(out, 0);
-    AppendBigEndian16(out, kNumericSignNan);
-    AppendBigEndian16(out, 0);
-    return BinaryValueStatus::Ok;
-  }
-  const bool negative = !value.empty() && value.front() == '-';
-  if (negative) {
-    value.remove_prefix(1);
-  }
-  const size_t point = value.find('.');
-  const std::string_view whole = point == std::string_view::npos ? value : value.substr(0, point);
-  const std::string_view fraction =
-      point == std::string_view::npos ? std::string_view() : value.substr(point + 1);
-  if (fraction.size() > static_cast<size_t>(kMaxNumericScale)) {
-    return BinaryValueStatus::Malformed;
-  }
-
-  const size_t whole_groups = (whole.size() + 3) / 4;
-  const size_t padded_whole = whole_groups * 4;
-  std::vector<uint16_t> groups;
-  for (size_t group = 0; group < whole_groups; group++) {
-    uint16_t digits = 0;
-    for (size_t i = group * 4; i < group * 4 + 4; i++) {
-      const size_t index = i - (padded_whole - whole.size());
-      const int digit = index < whole.size() ? whole[index] - '0' : 0;
-      digits = static_cast<uint16_t>(digits * 10 + digit);
-    }
-    groups.push_back(digits);
-  }
-  const size_t fraction_groups = (fraction.size() + 3) / 4;
-  for (size_t group = 0; group < fraction_groups; group++) {
-    uint16_t digits = 0;
-    for (size_t i = 0; i < 4; i++) {
-      const size_t index = group * 4 + i;
-      const int digit = index < fraction.size() ? fraction[index] - '0' : 0;
-      digits = static_cast<uint16_t>(digits * 10 + digit);
-    }
-    groups.push_back(digits);
-  }
-
-  int weight = static_cast<int>(whole_groups) - 1;
-  while (!groups.empty() && groups.front() == 0) {
-    groups.erase(groups.begin());
-    weight--;
-  }
-  while (!groups.empty() && groups.back() == 0) {
-    groups.pop_back();
-  }
-  const int integer_digits = weight >= 0 ? (weight + 1) * 4 : 0;
-  if (integer_digits > kMaxNumericIntegerDigits) {
-    return BinaryValueStatus::Malformed;
-  }
-  if (!FitsUInt16(groups.size()) || !FitsUInt16(fraction.size()) ||
-      weight < std::numeric_limits<int16_t>::min() ||
-      weight > std::numeric_limits<int16_t>::max()) {
-    return BinaryValueStatus::Malformed;
-  }
-  if (groups.empty()) {
-    AppendBigEndian16(out, 0);
-    AppendBigEndian16(out, 0);
-    AppendBigEndian16(out, 0);
-    AppendBigEndian16(out, static_cast<uint16_t>(fraction.size()));
-    return BinaryValueStatus::Ok;
-  }
-  AppendBigEndian16(out, static_cast<uint16_t>(groups.size()));
-  AppendBigEndian16(out, static_cast<uint16_t>(weight));
-  AppendBigEndian16(out, negative ? kNumericSignNegative : kNumericSignPositive);
-  AppendBigEndian16(out, static_cast<uint16_t>(fraction.size()));
-  for (const uint16_t digits : groups) {
-    AppendBigEndian16(out, digits);
-  }
-  return BinaryValueStatus::Ok;
-}
 
 template <class T>
 bool IsPostgresInfinity(T value) {
@@ -251,11 +62,11 @@ BinaryValueStatus EncodeInteger(int64_t value, std::string& out) {
     return BinaryValueStatus::ValueOutOfRange;
   }
   if constexpr (sizeof(T) == sizeof(uint16_t)) {
-    duckdb::WriteBigEndianU16(out, static_cast<uint16_t>(value));
+    ::hyleon::common::bytes::WriteBigEndianU16(out, static_cast<uint16_t>(value));
   } else if constexpr (sizeof(T) == sizeof(uint32_t)) {
-    duckdb::WriteBigEndianU32(out, static_cast<uint32_t>(value));
+    ::hyleon::common::bytes::WriteBigEndianU32(out, static_cast<uint32_t>(value));
   } else {
-    duckdb::WriteBigEndianU64(out, static_cast<uint64_t>(value));
+    ::hyleon::common::bytes::WriteBigEndianU64(out, static_cast<uint64_t>(value));
   }
   return BinaryValueStatus::Ok;
 }
@@ -276,11 +87,11 @@ BinaryValueStatus ReadInteger(std::string_view payload, CopyValue& value, CopyVa
   }
   T encoded = 0;
   if constexpr (sizeof(T) == sizeof(uint16_t)) {
-    encoded = static_cast<T>(duckdb::ReadBigEndianU16(payload, 0));
+    encoded = static_cast<T>(::hyleon::common::bytes::ReadBigEndianU16(payload, 0));
   } else if constexpr (sizeof(T) == sizeof(uint32_t)) {
-    encoded = static_cast<T>(duckdb::ReadBigEndianU32(payload, 0));
+    encoded = static_cast<T>(::hyleon::common::bytes::ReadBigEndianU32(payload, 0));
   } else {
-    encoded = static_cast<T>(duckdb::ReadBigEndianU64(payload, 0));
+    encoded = static_cast<T>(::hyleon::common::bytes::ReadBigEndianU64(payload, 0));
   }
   value.kind = kind;
   value.integer = static_cast<int64_t>(encoded);
@@ -294,46 +105,30 @@ BinaryValueStatus ReadInteger(std::string_view payload, CopyValue& value, CopyVa
   return BinaryValueStatus::Ok;
 }
 
-bool UuidBytes(std::string_view text, std::string& bytes) {
-  std::string digits;
-  digits.reserve(text.size());
-  for (const char c : text) {
-    if (c != '-') {
-      digits.push_back(c);
-    }
-  }
-  bytes.clear();
-  if (!DecodeHex(digits, bytes) || bytes.size() != 16) {
-    bytes.clear();
-    return false;
-  }
-  return true;
-}
-
 }
 
 uint16_t ReadBigEndianUInt16(std::string_view bytes, size_t offset) {
-  return duckdb::ReadBigEndianU16(bytes, offset);
+  return ::hyleon::common::bytes::ReadBigEndianU16(bytes, offset);
 }
 
 uint32_t ReadBigEndianUInt32(std::string_view bytes, size_t offset) {
-  return duckdb::ReadBigEndianU32(bytes, offset);
+  return ::hyleon::common::bytes::ReadBigEndianU32(bytes, offset);
 }
 
 uint64_t ReadBigEndianUInt64(std::string_view bytes, size_t offset) {
-  return duckdb::ReadBigEndianU64(bytes, offset);
+  return ::hyleon::common::bytes::ReadBigEndianU64(bytes, offset);
 }
 
 void AppendBigEndian16(std::string& out, uint16_t value) {
-  duckdb::WriteBigEndianU16(out, value);
+  ::hyleon::common::bytes::WriteBigEndianU16(out, value);
 }
 
 void AppendBigEndian32(std::string& out, uint32_t value) {
-  duckdb::WriteBigEndianU32(out, value);
+  ::hyleon::common::bytes::WriteBigEndianU32(out, value);
 }
 
 void AppendBigEndian64(std::string& out, uint64_t value) {
-  duckdb::WriteBigEndianU64(out, value);
+  ::hyleon::common::bytes::WriteBigEndianU64(out, value);
 }
 
 bool SupportsBinaryType(uint32_t type_oid) {
@@ -358,7 +153,7 @@ std::string BinaryTypeName(uint32_t type_oid) {
 
 bool RejectUnsupportedBinaryColumn(const std::string& column, CopyError& error) {
   return RejectCopy(
-      error, sqlstate::FEATURE_NOT_SUPPORTED,
+      error, sqlstate::kFeatureNotSupported,
       "the binary format of column \"" + column + "\" is not supported by this server");
 }
 
@@ -822,20 +617,20 @@ BinaryValueStatus DecodeBinaryValue(uint32_t type_oid, std::string_view payload,
     return payload.size() < expected ? BinaryValueStatus::Truncated : BinaryValueStatus::Malformed;
   };
   switch (type_oid) {
-    case pg_oid::BOOL:
+    case pg_oid::kBool:
       if (payload.size() != 1) {
         return wrong_size(1);
       }
       value.kind = CopyValue::Kind::Bool;
       value.boolean = payload[0] != 0;
       return BinaryValueStatus::Ok;
-    case pg_oid::INT2:
+    case pg_oid::kInt2:
       return ReadInteger<int16_t>(payload, value, CopyValue::Kind::Integer);
-    case pg_oid::INT4:
+    case pg_oid::kInt4:
       return ReadInteger<int32_t>(payload, value, CopyValue::Kind::Integer);
-    case pg_oid::INT8:
+    case pg_oid::kInt8:
       return ReadInteger<int64_t>(payload, value, CopyValue::Kind::Integer);
-    case pg_oid::FLOAT4: {
+    case pg_oid::kFloat4: {
       if (payload.size() != 4) {
         return wrong_size(4);
       }
@@ -846,7 +641,7 @@ BinaryValueStatus DecodeBinaryValue(uint32_t type_oid, std::string_view payload,
       value.real = decoded;
       return BinaryValueStatus::Ok;
     }
-    case pg_oid::FLOAT8: {
+    case pg_oid::kFloat8: {
       if (payload.size() != 8) {
         return wrong_size(8);
       }
@@ -857,40 +652,40 @@ BinaryValueStatus DecodeBinaryValue(uint32_t type_oid, std::string_view payload,
       value.real = decoded;
       return BinaryValueStatus::Ok;
     }
-    case pg_oid::BYTEA:
+    case pg_oid::kBytea:
       value.kind = CopyValue::Kind::Blob;
       value.bytes.assign(payload);
       return BinaryValueStatus::Ok;
-    case pg_oid::TEXT:
-    case pg_oid::VARCHAR:
-    case pg_oid::BPCHAR:
-    case pg_oid::NAME:
-    case pg_oid::JSON:
+    case pg_oid::kText:
+    case pg_oid::kVarchar:
+    case pg_oid::kBpchar:
+    case pg_oid::kName:
+    case pg_oid::kJson:
       value.kind = CopyValue::Kind::Text;
       value.bytes.assign(payload);
       return BinaryValueStatus::Ok;
-    case pg_oid::JSONB:
+    case pg_oid::kJsonb:
       if (payload.empty() || payload[0] != '\x01') {
         return BinaryValueStatus::Malformed;
       }
       value.kind = CopyValue::Kind::Text;
       value.bytes.assign(payload.substr(1));
       return BinaryValueStatus::Ok;
-    case pg_oid::DATE:
+    case pg_oid::kDate:
       return ReadInteger<int32_t>(payload, value, CopyValue::Kind::Date, kPostgresEpochDays);
-    case pg_oid::TIME: {
+    case pg_oid::kTime: {
       const BinaryValueStatus status = ReadInteger<int64_t>(payload, value, CopyValue::Kind::Time);
       if (status != BinaryValueStatus::Ok || IsPostgresInfinity(value.integer)) {
         return status;
       }
       return CheckTimeMicros(value.integer);
     }
-    case pg_oid::TIMESTAMP:
+    case pg_oid::kTimestamp:
       return ReadInteger<int64_t>(payload, value, CopyValue::Kind::Timestamp, kPostgresEpochMicros);
-    case pg_oid::TIMESTAMPTZ:
+    case pg_oid::kTimestamptz:
       return ReadInteger<int64_t>(payload, value, CopyValue::Kind::TimestampTz,
                                   kPostgresEpochMicros);
-    case pg_oid::UUID:
+    case pg_oid::kUuid:
       if (payload.size() != 16) {
         return wrong_size(16);
       }
@@ -898,7 +693,7 @@ BinaryValueStatus DecodeBinaryValue(uint32_t type_oid, std::string_view payload,
       value.bytes = duckdb::BaseUUID::ToString(
           duckdb::BaseUUID::FromBlob(duckdb::const_data_ptr_cast(payload.data())));
       return BinaryValueStatus::Ok;
-    case pg_oid::NUMERIC: {
+    case pg_oid::kNumeric: {
       std::string rendered;
       const BinaryValueStatus status = DecodeNumeric(payload, rendered);
       if (status != BinaryValueStatus::Ok) {

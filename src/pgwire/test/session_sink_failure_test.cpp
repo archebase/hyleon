@@ -7,25 +7,26 @@
 #include "catch.hpp"
 
 #include "duckdb.hpp"
-#include "pgwire/binary.hpp"
-#include "pgwire/buffer.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/session.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "hyleon/pgwire/buffer.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/session.hpp"
 #include "pgwire_test_support.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::BindMessage;
-using hyleon::pgwire::Buffer;
-using hyleon::pgwire::ConnectionLost;
-using hyleon::pgwire::ExecuteMessage;
-using hyleon::pgwire::MessageSink;
-using hyleon::pgwire::ParseMessage;
-using hyleon::pgwire::Session;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::SessionOptionsFor;
-using hyleon::pgwire::testing::StartSession;
-using hyleon::pgwire::testing::TextOf;
+using ::hyleon::pgwire::BindMessage;
+using ::hyleon::pgwire::Buffer;
+using ::hyleon::pgwire::ConnectionLost;
+using ::hyleon::pgwire::ExecuteMessage;
+using ::hyleon::pgwire::MessageSink;
+using ::hyleon::pgwire::ParseMessage;
+using ::hyleon::pgwire::Session;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::SessionOptionsFor;
+using ::hyleon::testing::StartSession;
+using ::hyleon::testing::TextOf;
 
 class RefusingSink final : public MessageSink {
 public:
@@ -62,7 +63,7 @@ public:
     while (position + 5 <= bytes.size()) {
       const char kind = bytes[position];
       const auto length =
-          static_cast<int32_t>(hyleon::pgwire::ReadBigEndianUInt32(bytes, position + 1));
+          static_cast<int32_t>(::hyleon::pgwire::ReadBigEndianUInt32(bytes, position + 1));
       if (length < 4 || position + 1 + static_cast<std::size_t>(length) > bytes.size()) {
         break;
       }
@@ -142,7 +143,7 @@ public:
 
 private:
   [[nodiscard]] int32_t LengthAt(std::size_t at) const {
-    return static_cast<int32_t>(hyleon::pgwire::ReadBigEndianUInt32(delivered_, at));
+    return static_cast<int32_t>(::hyleon::pgwire::ReadBigEndianUInt32(delivered_, at));
   }
 
   std::string delivered_;
@@ -153,7 +154,7 @@ private:
 };
 
 struct Fixture {
-  duckdb::shared_ptr<duckdb::DuckDB> database = hyleon::pgwire::testing::AttachedDatabase();
+  duckdb::shared_ptr<duckdb::DuckDB> database = ::hyleon::testing::AttachedDatabase();
   std::unique_ptr<Session> session;
   RecordingSink startup;
 
@@ -178,11 +179,11 @@ TEST_CASE("a commit whose reply the sink refuses does not report success",
   REQUIRE((TextOf(session, "SELECT count(*) FROM t") == "3"));
 
   session.SimpleQuery("BEGIN", working);
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
   working.Reset();
   session.SimpleQuery("DELETE FROM t", working);
   REQUIRE((working.CommandTag() == "DELETE 3"));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 
   RefusingSink refused;
   REQUIRE_THROWS_AS(session.SimpleQuery("COMMIT", refused), ConnectionLost);
@@ -209,7 +210,7 @@ TEST_CASE("a copy out whose payload the sink refuses does not report success",
   RefusingSink refused(2);
   REQUIRE_THROWS_AS(session.SimpleQuery("COPY big TO STDOUT", refused), ConnectionLost);
   REQUIRE((refused.Thrown() == 1));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
   REQUIRE((refused.CommandTag().empty()));
 }
 
@@ -276,7 +277,7 @@ TEST_CASE("a statement error reply the sink refuses is fatal", "[pgwire_sink_fai
   RefusingSink refused;
   REQUIRE_THROWS_AS(session.SimpleQuery("SELECT 1/0", refused), ConnectionLost);
   REQUIRE((refused.Thrown() == 1));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 }
 
 TEST_CASE("a mid-reply flush the sink refuses is fatal", "[pgwire_sink_failure]") {
@@ -286,7 +287,7 @@ TEST_CASE("a mid-reply flush the sink refuses is fatal", "[pgwire_sink_failure]"
   REQUIRE_THROWS_AS(session.SimpleQuery("SELECT i FROM range(20000) tbl(i)", refused),
                     ConnectionLost);
   REQUIRE((refused.Thrown() == 1));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IDLE));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxIdle));
 }
 
 TEST_CASE("a fatal reply the sink refuses is fatal", "[pgwire_sink_failure]") {
@@ -305,6 +306,6 @@ TEST_CASE("a transaction error reply the sink refuses keeps the session in the t
   session.SimpleQuery("BEGIN", working);
   RefusingSink refused;
   REQUIRE_THROWS_AS(session.SimpleQuery("SELECT 1/0", refused), ConnectionLost);
-  REQUIRE((session.StatusByte() != hyleon::pgwire::TX_FAILED));
-  REQUIRE((session.StatusByte() == hyleon::pgwire::TX_IN_TRANSACTION));
+  REQUIRE((session.StatusByte() != ::hyleon::pgwire::kTxFailed));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
 }

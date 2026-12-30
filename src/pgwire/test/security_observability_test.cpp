@@ -1,7 +1,7 @@
 #include "catch.hpp"
 
 #include <cctype>
-#include <cstdint>
+#include <cstddef>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -10,18 +10,10 @@
 #include <string_view>
 #include <vector>
 
-#include "pgwire/security_observability.hpp"
+#include "hyleon/pgwire/security_observability.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
-
-using hyleon::pgwire::LogAuthEvent;
-using hyleon::pgwire::LogAuthorizationDenied;
-using hyleon::pgwire::LogMetadataStartup;
-using hyleon::pgwire::LogOwnerTransfer;
-using hyleon::pgwire::LogPrivilegeEvent;
-using hyleon::pgwire::LogRoleEvent;
-using hyleon::pgwire::LogRoleMembershipEvent;
-using hyleon::pgwire::RedactSqlForLog;
 
 class StderrCapture {
 public:

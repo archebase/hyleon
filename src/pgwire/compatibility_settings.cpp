@@ -1,4 +1,4 @@
-#include "pgwire/compatibility_settings.hpp"
+#include "hyleon/pgwire/compatibility_settings.hpp"
 
 #include <duckdb/common/enums/set_scope.hpp>
 #include <duckdb/common/exception.hpp>
@@ -7,8 +7,10 @@
 #include <duckdb/main/config.hpp>
 #include <string>
 
-#include "pgwire/bool_text.hpp"
-#include "session_internal.hpp"
+#include "detail/session_settings.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/common/text/bool_text.hpp"
+using namespace ::hyleon::common::text;
 
 namespace hyleon::pgwire {
 namespace {
@@ -28,7 +30,7 @@ void RegisterCompatibilitySettings(duckdb::DBConfig& config) {
       "jit", "PostgreSQL compatibility: JIT compilation, which this server does not have",
       duckdb::LogicalType::VARCHAR, duckdb::Value("off"), SetJit);
   for (const auto& definition : SettingDefinitions()) {
-    if (definition.owner != SettingOwner::kSession || definition.name.empty()) {
+    if (definition.owner != SettingOwner::Session || definition.name.empty()) {
       continue;
     }
     if (EqualFold(definition.name, "TimeZone") || EqualFold(definition.name, "search_path") ||

@@ -1,8 +1,8 @@
-#include "pgwire/protocol.hpp"
-#include "pgwire/session.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/session.hpp"
 
 #include "duckdb.hpp"
-#include "physical_ai_extension.hpp"
+#include "duckdb/hyleon_extension.hpp"
 
 #include <array>
 #include <cstdint>
@@ -16,18 +16,19 @@
 
 #include "catch.hpp"
 #include "pgwire_test_support.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::CatalogDeployment;
-using hyleon::pgwire::testing::Deployment;
-using hyleon::pgwire::testing::ExtendedClient;
-using hyleon::pgwire::testing::OwnTempDirectoryDeployment;
-using hyleon::pgwire::testing::RecordingSink;
-using hyleon::pgwire::testing::Run;
-using hyleon::pgwire::testing::SessionOptionsFor;
-using hyleon::pgwire::testing::SqlStateOf;
-using hyleon::pgwire::testing::TextOf;
+using ::hyleon::testing::CatalogDeployment;
+using ::hyleon::testing::Deployment;
+using ::hyleon::testing::ExtendedClient;
+using ::hyleon::testing::OwnTempDirectoryDeployment;
+using ::hyleon::testing::RecordingSink;
+using ::hyleon::testing::Run;
+using ::hyleon::testing::SessionOptionsFor;
+using ::hyleon::testing::SqlStateOf;
+using ::hyleon::testing::TextOf;
 
 int64_t Count(Deployment& deployment, const std::string& sql) {
   duckdb::Connection connection(*deployment.database);
@@ -41,13 +42,13 @@ int64_t Rows(Deployment& deployment) {
   return Count(deployment, "SELECT count(*) FROM hyleon.main.read_only_probe");
 }
 
-std::unique_ptr<hyleon::pgwire::Session> StartSession(
+std::unique_ptr<::hyleon::pgwire::Session> StartSession(
     Deployment& deployment, std::vector<std::pair<std::string, std::string>> startup_options = {}) {
   auto options = SessionOptionsFor("hyleon", "hyleon");
   options.startup_options = std::move(startup_options);
   RecordingSink sink;
-  auto session = hyleon::pgwire::testing::StartSession(deployment.database, std::move(options),
-                                                       "hyleon_read_only_test", sink);
+  auto session = ::hyleon::testing::StartSession(deployment.database, std::move(options),
+                                                 "hyleon_read_only_test", sink);
   REQUIRE((session != nullptr));
   return session;
 }
@@ -377,7 +378,7 @@ TEST_CASE("a read-only session refuses a statement that expands into several",
   auto options = SessionOptionsFor("hyleon", "read_only_import_target");
   options.startup_options = {{"default_transaction_read_only", "on"}};
   RecordingSink sink;
-  const auto session_owner = hyleon::pgwire::testing::StartSession(
+  const auto session_owner = ::hyleon::testing::StartSession(
       deployment.database, std::move(options), "hyleon_read_only_import_test", sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -407,7 +408,7 @@ TEST_CASE("an extended protocol statement that expands into several is refused w
 
   auto options = SessionOptionsFor("hyleon", "read_only_import_target");
   RecordingSink sink;
-  const auto session_owner = hyleon::pgwire::testing::StartSession(
+  const auto session_owner = ::hyleon::testing::StartSession(
       deployment.database, std::move(options), "hyleon_read_only_extended_import_test", sink);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
@@ -440,17 +441,17 @@ TEST_CASE("a read-only session runs a SELECT whose untyped parameter leaves meta
   REQUIRE(SqlStateOf(session, "SET default_transaction_read_only = on").empty());
 
   RecordingSink parsed;
-  hyleon::pgwire::ParseMessage parse;
+  ::hyleon::pgwire::ParseMessage parse;
   parse.name = "read_only_untyped_param";
   parse.sql = "SELECT $1 AS n";
   session.Parse(parse, parsed);
   REQUIRE(parsed.ErrorSqlState().empty());
 
-  hyleon::pgwire::BindMessage bind;
+  ::hyleon::pgwire::BindMessage bind;
   bind.statement = parse.name;
   bind.portal = "read_only_untyped_param_portal";
-  hyleon::pgwire::ParamValue value;
-  value.format = hyleon::pgwire::FORMAT_TEXT;
+  ::hyleon::pgwire::ParamValue value;
+  value.format = ::hyleon::pgwire::kFormatText;
   value.data = "5";
   bind.params.push_back(value);
   RecordingSink bound;
@@ -458,7 +459,7 @@ TEST_CASE("a read-only session runs a SELECT whose untyped parameter leaves meta
   REQUIRE(bound.ErrorSqlState().empty());
 
   RecordingSink executed;
-  hyleon::pgwire::ExecuteMessage execute;
+  ::hyleon::pgwire::ExecuteMessage execute;
   execute.portal = bind.portal;
   session.Execute(execute, executed);
   session.Sync(executed);
@@ -470,13 +471,13 @@ TEST_CASE("a read-only session runs a SELECT whose untyped parameter leaves meta
 TEST_CASE("a read-only session names the refused Hyleon statement by its own verb",
           "[pgwire_read_only]") {
   const CatalogDeployment deployment;
-  deployment.database->LoadStaticExtension<duckdb::PhysicalAiExtension>();
+  deployment.database->LoadStaticExtension<duckdb::HyleonExtension>();
 
   auto options = SessionOptionsFor("hyleon", "hyleon");
-  options.grammar_extensions = {"physical_ai"};
+  options.grammar_extensions = {"hyleon"};
   RecordingSink start;
-  auto session_owner = hyleon::pgwire::testing::StartSession(
-      deployment.database, std::move(options), "hyleon_read_only_statement_verb", start);
+  auto session_owner = ::hyleon::testing::StartSession(deployment.database, std::move(options),
+                                                       "hyleon_read_only_statement_verb", start);
   REQUIRE((session_owner != nullptr));
   auto& session = *session_owner;
   REQUIRE(SqlStateOf(session, "SET default_transaction_read_only = on").empty());

@@ -1,8 +1,8 @@
-#include "metadata_internal.hpp"
+#include "detail/failure.hpp"
 
 #include "catch.hpp"
 
-using hyleon::metadata::PgErrorText;
+using ::hyleon::metadata::PgErrorText;
 
 TEST_CASE("a missing postgres error message reads as empty text", "[metadata]") {
   REQUIRE(PgErrorText(nullptr).empty());

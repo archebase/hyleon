@@ -30,7 +30,9 @@ set(z_vcpkg_curl_libraries_warning_issued
     1
     CACHE INTERNAL "Suppress the vcpkg curl wrapper advisory")
 
+add_subdirectory(src/common)
 add_subdirectory(src/metadata)
+add_subdirectory(src/pgwire)
 
 add_subdirectory(vendor/duckdb)
 
@@ -67,14 +69,35 @@ if(UNIX AND NOT APPLE AND TARGET duckdb)
   target_link_options(duckdb PRIVATE "LINKER:-Bsymbolic")
 endif()
 
-add_subdirectory(src/pgwire)
-add_subdirectory(src/hyleon_server)
+add_subdirectory(src/serverless)
+add_subdirectory(src/server)
 
 option(HYLEON_BUILD_PYTHON_SDK "Build the hyleon embedding library for the Python SDK" OFF)
 if(HYLEON_BUILD_PYTHON_SDK)
-  add_subdirectory(src/hyleon)
+  add_subdirectory(src/embedding)
 endif()
-add_subdirectory(src/test_support)
+add_subdirectory(src/testing)
+
+function(hyleon_collect_public_include_dirs out)
+  file(GLOB hyleon_include_dirs LIST_DIRECTORIES true
+       "${CMAKE_SOURCE_DIR}/src/*/include"
+       "${CMAKE_SOURCE_DIR}/src/*/*/include")
+  set(result "")
+  foreach(dir IN LISTS hyleon_include_dirs)
+    if(IS_DIRECTORY "${dir}")
+      list(APPEND result "${dir}")
+    endif()
+  endforeach()
+  set(${out} "${result}" PARENT_SCOPE)
+endfunction()
+hyleon_collect_public_include_dirs(HYLEON_TEST_PUBLIC_INCLUDE_DIRS)
+
+hyleon_add_cxx_test_group(extension_domains DIRECTORY src/functions LIBRARIES hyleon_extension)
+hyleon_add_cxx_test_group(operators_domains DIRECTORY src/operators LIBRARIES hyleon_extension)
+hyleon_add_cxx_test_group(storage_domains DIRECTORY src/storage LIBRARIES hyleon_extension)
+hyleon_add_cxx_test_group(types_domains DIRECTORY src/types LIBRARIES hyleon_extension)
+hyleon_add_cxx_test_group(media_domains DIRECTORY src/media LIBRARIES hyleon_extension)
+hyleon_add_cxx_test_group(extension_domain_tests DIRECTORY src/extension/test LIBRARIES hyleon_extension)
 
 hyleon_add_cxx_tests_target()
 hyleon_write_coverage_manifest()

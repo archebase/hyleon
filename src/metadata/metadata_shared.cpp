@@ -1,5 +1,7 @@
-#include "metadata_shared.hpp"
-#include "metadata/metadata_store.hpp"
+#include "detail/metadata_shared.hpp"
+#include "hyleon/metadata/metadata_counters.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
 
 #include <cstdint>
 #include <string>

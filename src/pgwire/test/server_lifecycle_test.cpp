@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <optional>
 
 #include <array>
 #include <bit>
@@ -25,24 +26,27 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "catch.hpp"
 
 #include "duckdb.hpp"
-#include "little_endian.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/scram.hpp"
-#include "pgwire/server.hpp"
+#include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/scram.hpp"
+#include "hyleon/pgwire/server.hpp"
 #include "pgwire_server_test_support.hpp"
+using namespace ::hyleon::common::bytes;
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::FrameReader;
-using hyleon::pgwire::testing::MemoryDatabase;
-using hyleon::pgwire::testing::RunningServer;
-using hyleon::pgwire::testing::SqlStateBeforeDisconnect;
-using hyleon::pgwire::testing::WaitForActiveConnections;
+using ::hyleon::testing::FrameReader;
+using ::hyleon::testing::MemoryDatabase;
+using ::hyleon::testing::RunningServer;
+using ::hyleon::testing::SqlStateBeforeDisconnect;
+using ::hyleon::testing::WaitForActiveConnections;
 
 int Connect(uint16_t port) {
   const int client = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -61,7 +65,7 @@ int Connect(uint16_t port) {
 }
 
 void AppendInt32(std::string& out, int32_t value) {
-  duckdb::WriteBigEndianU32(out, static_cast<uint32_t>(value));
+  ::hyleon::common::bytes::WriteBigEndianU32(out, static_cast<uint32_t>(value));
 }
 
 bool SendAll(int fd, const std::string& data) {
@@ -266,7 +270,7 @@ BackendKey ReadBackendKey(int fd) {
       return {};
     }
     const int32_t length =
-        hyleon::pgwire::testing::DecodeInt32(std::span<const char>(header).subspan(1).data());
+        ::hyleon::testing::DecodeInt32(std::span<const char>(header).subspan(1).data());
     if (length < 4) {
       return {};
     }
@@ -276,8 +280,8 @@ BackendKey ReadBackendKey(int fd) {
     }
     if (header[0] == 'K' && payload.size() >= 8) {
       return BackendKey{
-          hyleon::pgwire::testing::DecodeInt32(payload.data()),
-          hyleon::pgwire::testing::DecodeInt32(std::span<const char>(payload).subspan(4).data())};
+          ::hyleon::testing::DecodeInt32(payload.data()),
+          ::hyleon::testing::DecodeInt32(std::span<const char>(payload).subspan(4).data())};
     }
   }
 }
@@ -287,7 +291,7 @@ void SendCancelRequest(uint16_t port, const BackendKey& key) {
   REQUIRE((client >= 0));
   std::string packet;
   AppendInt32(packet, 16);
-  AppendInt32(packet, hyleon::pgwire::CANCEL_REQUEST_CODE);
+  AppendInt32(packet, ::hyleon::pgwire::kCancelRequestCode);
   AppendInt32(packet, key.process_id);
   AppendInt32(packet, key.secret);
   REQUIRE(SendAll(client, packet));
@@ -751,9 +755,9 @@ void RunRepeatedNegotiationIsRejected() {
   RunningServer server({.attach_memory_catalog = true});
 
   RequireRepeatedNegotiationRejected(server.port,
-                                     NegotiationRequest(hyleon::pgwire::SSL_REQUEST_CODE));
+                                     NegotiationRequest(::hyleon::pgwire::kSslRequestCode));
   RequireRepeatedNegotiationRejected(server.port,
-                                     NegotiationRequest(hyleon::pgwire::GSSENC_REQUEST_CODE));
+                                     NegotiationRequest(::hyleon::pgwire::kGssencRequestCode));
   RequireStartupQueryStillServed(server.port);
 
   REQUIRE(server.Stop());
@@ -765,9 +769,9 @@ void RunGssThenSslNegotiationIsAccepted() {
 
   const int client = ConnectWithTimeout(server.port);
   REQUIRE((client >= 0));
-  REQUIRE(SendAll(client, NegotiationRequest(hyleon::pgwire::GSSENC_REQUEST_CODE)));
+  REQUIRE(SendAll(client, NegotiationRequest(::hyleon::pgwire::kGssencRequestCode)));
   REQUIRE((ReadNegotiationReply(client) == 'N'));
-  REQUIRE(SendAll(client, NegotiationRequest(hyleon::pgwire::SSL_REQUEST_CODE)));
+  REQUIRE(SendAll(client, NegotiationRequest(::hyleon::pgwire::kSslRequestCode)));
   REQUIRE((ReadNegotiationReply(client) == 'N'));
   REQUIRE(SendAll(client, StartupAndQuery("SELECT 1")));
   REQUIRE(FrameReader(client).UntilReady());
@@ -1180,17 +1184,17 @@ bool WaitsClosedWithin(int fd, int milliseconds) {
   return false;
 }
 
-hyleon::pgwire::ServerConfig ConnectTimeoutConfig(hyleon::pgwire::AuthMethod auth) {
-  hyleon::pgwire::ServerConfig config;
+::hyleon::pgwire::ServerConfig ConnectTimeoutConfig(::hyleon::pgwire::AuthMethod auth) {
+  ::hyleon::pgwire::ServerConfig config;
   config.host = "127.0.0.1";
   config.port = 0;
   config.auth = auth;
-  config.role_lookup = [](std::string_view user) -> std::optional<hyleon::pgwire::LoginRole> {
+  config.role_lookup = [](std::string_view user) -> std::optional<::hyleon::pgwire::LoginRole> {
     if (user != "hyleon") {
       return std::nullopt;
     }
-    return hyleon::pgwire::LoginRole{0, "hyleon", true,
-                                     hyleon::pgwire::GenerateScramVerifier("secret")};
+    return ::hyleon::pgwire::LoginRole{0, "hyleon", true,
+                                       ::hyleon::pgwire::GenerateScramVerifier("secret")};
   };
   config.connect_timeout_ms = 200;
   config.shutdown_timeout_ms = 2000;
@@ -1199,7 +1203,8 @@ hyleon::pgwire::ServerConfig ConnectTimeoutConfig(hyleon::pgwire::AuthMethod aut
 
 void RunSlowStartupIsDroppedByConnectTimeout() {
   duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
-  hyleon::pgwire::Server server(database, ConnectTimeoutConfig(hyleon::pgwire::AuthMethod::Trust));
+  ::hyleon::pgwire::Server server(database,
+                                  ConnectTimeoutConfig(::hyleon::pgwire::AuthMethod::Trust));
   std::string error;
   REQUIRE(server.Start(error));
   std::thread serving([&server]() { server.Serve(); });
@@ -1220,19 +1225,19 @@ void RunSlowStartupIsDroppedByConnectTimeout() {
 
 void RunSlowPayloadIsDroppedByIdleTimeout() {
   duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
-  hyleon::pgwire::ServerConfig config;
+  ::hyleon::pgwire::ServerConfig config;
   config.host = "127.0.0.1";
   config.port = 0;
-  config.auth = hyleon::pgwire::AuthMethod::Trust;
-  config.role_lookup = [](std::string_view user) -> std::optional<hyleon::pgwire::LoginRole> {
+  config.auth = ::hyleon::pgwire::AuthMethod::Trust;
+  config.role_lookup = [](std::string_view user) -> std::optional<::hyleon::pgwire::LoginRole> {
     if (user != "hyleon") {
       return std::nullopt;
     }
-    return hyleon::pgwire::LoginRole{0, "hyleon", true, {}};
+    return ::hyleon::pgwire::LoginRole{0, "hyleon", true, {}};
   };
   config.idle_timeout_ms = 200;
   config.shutdown_timeout_ms = 2000;
-  hyleon::pgwire::Server server(database, config);
+  ::hyleon::pgwire::Server server(database, config);
   std::string error;
   REQUIRE(server.Start(error));
   std::thread serving([&server]() { server.Serve(); });
@@ -1276,7 +1281,8 @@ void RunSlowRefusedStartupIsDroppedByConnectTimeout() {
 
 void RunSlowAuthenticationIsDroppedByConnectTimeout() {
   duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
-  hyleon::pgwire::Server server(database, ConnectTimeoutConfig(hyleon::pgwire::AuthMethod::SCRAM));
+  ::hyleon::pgwire::Server server(database,
+                                  ConnectTimeoutConfig(::hyleon::pgwire::AuthMethod::SCRAM));
   std::string error;
   REQUIRE(server.Start(error));
   std::thread serving([&server]() { server.Serve(); });
@@ -1286,7 +1292,7 @@ void RunSlowAuthenticationIsDroppedByConnectTimeout() {
   std::array<char, 5> header{};
   REQUIRE(ReadExactly(client, header.data(), header.size()));
   REQUIRE((header[0] == 'R'));
-  const int32_t length = hyleon::pgwire::testing::DecodeInt32(header.data() + 1);
+  const int32_t length = ::hyleon::testing::DecodeInt32(header.data() + 1);
   REQUIRE((length >= 4));
   std::string payload(static_cast<size_t>(length) - 4, '\0');
   REQUIRE(ReadExactly(client, payload.data(), payload.size()));
@@ -1301,9 +1307,9 @@ void RunSlowAuthenticationIsDroppedByConnectTimeout() {
   REQUIRE(dropped);
 }
 
-hyleon::pgwire::ServerConfig AuthConfig(hyleon::pgwire::AuthMethod auth,
-                                        hyleon::pgwire::RoleLookup lookup) {
-  hyleon::pgwire::ServerConfig config;
+::hyleon::pgwire::ServerConfig AuthConfig(::hyleon::pgwire::AuthMethod auth,
+                                          ::hyleon::pgwire::RoleLookup lookup) {
+  ::hyleon::pgwire::ServerConfig config;
   config.host = "127.0.0.1";
   config.port = 0;
   config.auth = auth;
@@ -1359,26 +1365,27 @@ TEST_CASE("server sessions log authentication events", "[pgwire_server]") {
   {
     StderrCapture capture;
     duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
-    hyleon::pgwire::Server server(
-        database, AuthConfig(hyleon::pgwire::AuthMethod::Trust,
-                             [](std::string_view user) -> std::optional<hyleon::pgwire::LoginRole> {
-                               if (user == "reader") {
-                                 return hyleon::pgwire::LoginRole{7, "reader", false, {}};
-                               }
-                               return std::nullopt;
-                             }));
+    ::hyleon::pgwire::Server server(
+        database,
+        AuthConfig(::hyleon::pgwire::AuthMethod::Trust,
+                   [](std::string_view user) -> std::optional<::hyleon::pgwire::LoginRole> {
+                     if (user == "reader") {
+                       return ::hyleon::pgwire::LoginRole{7, "reader", false, {}};
+                     }
+                     return std::nullopt;
+                   }));
     std::string error;
     REQUIRE(server.Start(error));
     std::thread serving([&server]() { server.Serve(); });
     const int denied = ConnectWithTimeout(server.BoundPort());
     REQUIRE((denied >= 0));
     REQUIRE(SendAll(denied, StartupForUser("missing")));
-    REQUIRE((hyleon::pgwire::testing::FrameReader(denied).ErrorSqlState() == "28000"));
+    REQUIRE((::hyleon::testing::FrameReader(denied).ErrorSqlState() == "28000"));
     ::close(denied);
     const int client = ConnectWithTimeout(server.BoundPort());
     REQUIRE((client >= 0));
     REQUIRE(SendAll(client, StartupForUser("reader")));
-    hyleon::pgwire::testing::FrameReader reader(client);
+    ::hyleon::testing::FrameReader reader(client);
     REQUIRE(reader.UntilReady());
     ::close(client);
     REQUIRE(server.Stop());

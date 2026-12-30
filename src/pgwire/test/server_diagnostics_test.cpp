@@ -4,12 +4,12 @@
 #include <string>
 
 #include "catch.hpp"
-#include "pgwire/server_diagnostics.hpp"
+#include "hyleon/pgwire/server_diagnostics.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::EmitServerDiagnostic;
-using hyleon::pgwire::LogServerDiagnostic;
+using ::hyleon::pgwire::EmitServerDiagnostic;
 
 std::string CapturedStderr(const std::string& message) {
   const std::ostringstream captured;

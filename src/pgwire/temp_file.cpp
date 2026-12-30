@@ -1,4 +1,4 @@
-#include "pgwire/temp_file.hpp"
+#include "hyleon/pgwire/temp_file.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -15,7 +15,8 @@
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
-#include "pgwire/hex.hpp"
+#include "hyleon/common/text/hex.hpp"
+using namespace ::hyleon::common::text;
 
 namespace hyleon::pgwire {
 

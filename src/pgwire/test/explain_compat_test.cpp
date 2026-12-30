@@ -6,13 +6,14 @@
 #include <vector>
 
 #include "catch.hpp"
-#include "pgwire/pg_compat.hpp"
+#include "hyleon/pgwire/pg_compat.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::testing::CatalogCompatFixture;
-using hyleon::pgwire::testing::Query;
-using hyleon::pgwire::testing::Rewrite;
+using ::hyleon::testing::CatalogCompatFixture;
+using ::hyleon::testing::Query;
+using ::hyleon::testing::Rewrite;
 
 std::vector<std::string> ExplainedQueries() {
   return {"SELECT '{\"x\":1}'::jsonb #> '{x}'",
@@ -110,10 +111,10 @@ TEST_CASE("EXPLAIN preserves ANALYZE and does not execute a plain plan",
 TEST_CASE("EXPLAIN keeps its scope and does not reinterpret literals or other statements",
           "[pgwire_catalog_compat][explain]") {
   const std::map<std::string, std::string, std::less<>> settings = {{"application_name", "probe"}};
-  const hyleon::pgwire::RewriteScope scope{"hyleon", &settings};
+  const ::hyleon::pgwire::RewriteScope scope{"hyleon", &settings};
   const std::string query = "SELECT current_setting('application_name')";
-  REQUIRE((hyleon::pgwire::RewritePostgresSql("EXPLAIN (FORMAT JSON) " + query, scope) ==
-           "EXPLAIN (FORMAT JSON) " + hyleon::pgwire::RewritePostgresSql(query, scope)));
+  REQUIRE((::hyleon::pgwire::RewritePostgresSql("EXPLAIN (FORMAT JSON) " + query, scope) ==
+           "EXPLAIN (FORMAT JSON) " + ::hyleon::pgwire::RewritePostgresSql(query, scope)));
   for (const char* const unchanged :
        {"SELECT 'EXPLAIN (FORMAT JSON) SELECT jsonb_array_elements(x)'",
         "EXPLAIN DELETE FROM records",

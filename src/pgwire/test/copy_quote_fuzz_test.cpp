@@ -8,8 +8,8 @@
 
 namespace {
 
-using hyleon::pgwire::AppendCopyQuotedField;
-using hyleon::pgwire::AppendQuotedIdentifier;
+using ::hyleon::pgwire::AppendCopyQuotedField;
+using ::hyleon::pgwire::AppendQuotedIdentifier;
 
 std::string ReferenceQuoteField(std::string_view value) {
   std::string quoted;

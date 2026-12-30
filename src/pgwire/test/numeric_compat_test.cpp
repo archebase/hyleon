@@ -8,18 +8,15 @@
 #include <vector>
 
 #include "catch.hpp"
+#include "hyleon/pgwire/sql_tokens.hpp"
 #include "numeric_compat.hpp"
 #include "numeric_quotient.hpp"
-#include "sql_tokens.hpp"
 
 namespace {
 
-using hyleon::pgwire::RewriteRoundedNumericDivision;
-using hyleon::pgwire::SqlBrackets;
-using hyleon::pgwire::SqlText;
-using hyleon::pgwire::TokenizeSql;
-using hyleon::pgwire::testing::CatalogCompatFixture;
-using hyleon::pgwire::testing::Rewrite;
+using ::hyleon::pgwire::SqlText;
+using ::hyleon::testing::CatalogCompatFixture;
+using ::hyleon::testing::Rewrite;
 
 struct NumericFixture : CatalogCompatFixture {
   void Execute(const std::string& sql) {
@@ -819,7 +816,7 @@ TEST_CASE("integral numeric difference division keeps the pinned rewrite text",
 TEST_CASE("integral numeric difference division returns tokens on its own text",
           "[pgwire_catalog_compat][numeric]") {
   const std::string query = "SELECT (a::numeric - b::numeric) / 100.0 FROM t";
-  const auto initial = TokenizeSql(query, SqlBrackets::kParenthesesAndSquares);
+  const auto initial = TokenizeSql(query, SqlBrackets::ParenthesesAndSquares);
   const SqlText rewritten = RewriteRoundedNumericDivision(query, initial);
   REQUIRE_FALSE(rewritten.empty());
   REQUIRE(!rewritten.tokens().items.empty());
@@ -832,9 +829,8 @@ TEST_CASE("integral numeric difference division returns tokens on its own text",
 
 namespace {
 
-using hyleon::pgwire::IntegerQuotientScaleStep;
-using hyleon::pgwire::IntegerQuotientScaleSteps;
-using hyleon::pgwire::kIntegerWeightBands;
+using ::hyleon::pgwire::IntegerQuotientScaleStep;
+using ::hyleon::pgwire::kIntegerWeightBands;
 
 void VerifyIntegerWeightBands() {
   REQUIRE((kIntegerWeightBands.size() == 4));

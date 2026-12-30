@@ -1,5 +1,5 @@
 -- A remote catalog declares its storage and serves its service's tables. Merged from
--- src/physical_ai/lance/test/sql/namespace_remote_catalog.test; the catalog carries the suffix
+-- src/storage/lance/test/sql/namespace_remote_catalog.test; the catalog carries the suffix
 -- `rmt`, and the metadata store it is registered in is shared with the other files of the run.
 
 -- The namespace id is the path the catalog is registered under and the endpoint is where its

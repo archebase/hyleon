@@ -1,6 +1,6 @@
 #include <optional>
 #include <string>
-#include "numeric_quotient.hpp"
+#include "detail/numeric_quotient.hpp"
 
 namespace hyleon::pgwire {
 

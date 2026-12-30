@@ -1,6 +1,6 @@
-#include "pgwire/binary.hpp"
-#include "pgwire/copy.hpp"
-#include "pgwire/types.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "hyleon/pgwire/copy.hpp"
+#include "hyleon/pgwire/types.hpp"
 
 #include <array>
 #include <cstddef>
@@ -13,30 +13,31 @@
 #include <vector>
 
 #include "catch.hpp"
+using namespace ::hyleon::pgwire;
 
 namespace {
 
-using hyleon::pgwire::AppendBigEndian16;
-using hyleon::pgwire::AppendBigEndian32;
-using hyleon::pgwire::AppendBigEndian64;
-using hyleon::pgwire::ArrayElementOid;
-using hyleon::pgwire::ArrayOidFor;
-using hyleon::pgwire::BinaryTypeName;
-using hyleon::pgwire::BinaryValueStatus;
-using hyleon::pgwire::CopyValue;
-using hyleon::pgwire::CopyValueToValue;
-using hyleon::pgwire::DecodeBinaryValue;
-using hyleon::pgwire::EncodeBinaryValue;
-using hyleon::pgwire::FindPgOidType;
-using hyleon::pgwire::kCopyMaxDataSize;
-using hyleon::pgwire::kMaxDecodedArrayElements;
-using hyleon::pgwire::kPostgresEpochDays;
-using hyleon::pgwire::kPostgresEpochMicros;
-using hyleon::pgwire::MapLogicalType;
-using hyleon::pgwire::PgTypeName;
-using hyleon::pgwire::ReadBigEndianUInt32;
-using hyleon::pgwire::SupportsBinaryType;
-namespace pg_oid = hyleon::pgwire::pg_oid;
+using ::hyleon::pgwire::AppendBigEndian16;
+using ::hyleon::pgwire::AppendBigEndian32;
+using ::hyleon::pgwire::AppendBigEndian64;
+using ::hyleon::pgwire::ArrayElementOid;
+using ::hyleon::pgwire::ArrayOidFor;
+using ::hyleon::pgwire::BinaryTypeName;
+using ::hyleon::pgwire::BinaryValueStatus;
+using ::hyleon::pgwire::CopyValue;
+using ::hyleon::pgwire::CopyValueToValue;
+using ::hyleon::pgwire::DecodeBinaryValue;
+using ::hyleon::pgwire::EncodeBinaryValue;
+using ::hyleon::pgwire::FindPgOidType;
+using ::hyleon::pgwire::kCopyMaxDataSize;
+using ::hyleon::pgwire::kMaxDecodedArrayElements;
+using ::hyleon::pgwire::kPostgresEpochDays;
+using ::hyleon::pgwire::kPostgresEpochMicros;
+using ::hyleon::pgwire::MapLogicalType;
+using ::hyleon::pgwire::PgTypeName;
+using ::hyleon::pgwire::ReadBigEndianUInt32;
+using ::hyleon::pgwire::SupportsBinaryType;
+namespace pg_oid = ::hyleon::pgwire::pg_oid;
 
 std::string NumericPayload(int16_t digit_count, int16_t weight, uint16_t sign, uint16_t scale,
                            std::initializer_list<uint16_t> digits) {
@@ -79,23 +80,23 @@ std::string ArrayPayload(const std::vector<int32_t>& dims, uint32_t element_oid,
 }
 
 TEST_CASE("a json column is reported as jsonb", "[pgwire_binary_types]") {
-  REQUIRE((MapLogicalType(duckdb::LogicalType::JSON()).oid == pg_oid::JSONB));
+  REQUIRE((MapLogicalType(duckdb::LogicalType::JSON()).oid == pg_oid::kJsonb));
   REQUIRE((EncodeScalar(duckdb::Value("{\"a\":1}"), duckdb::LogicalType::JSON()) ==
            std::string("\x01{\"a\":1}")));
 }
 
 TEST_CASE("a jsonb value loses nothing when it comes back", "[pgwire_binary_types]") {
   CopyValue value;
-  REQUIRE((DecodeBinaryValue(pg_oid::JSONB, std::string_view("\x01{\"a\":1}", 8), value) ==
+  REQUIRE((DecodeBinaryValue(pg_oid::kJsonb, std::string_view("\x01{\"a\":1}", 8), value) ==
            BinaryValueStatus::Ok));
   REQUIRE((value.bytes == "{\"a\":1}"));
 
-  REQUIRE((DecodeBinaryValue(pg_oid::JSONB, std::string_view("{\"a\":1}", 7), value) ==
+  REQUIRE((DecodeBinaryValue(pg_oid::kJsonb, std::string_view("{\"a\":1}", 7), value) ==
            BinaryValueStatus::Malformed));
 }
 
 TEST_CASE("a uuid column is reported as uuid", "[pgwire_binary_types]") {
-  REQUIRE((MapLogicalType(duckdb::LogicalType(duckdb::LogicalTypeId::UUID)).oid == pg_oid::UUID));
+  REQUIRE((MapLogicalType(duckdb::LogicalType(duckdb::LogicalTypeId::UUID)).oid == pg_oid::kUuid));
   REQUIRE(
       (EncodeScalar(duckdb::Value("11111111-1111-1111-1111-111111111111"),
                     duckdb::LogicalType(duckdb::LogicalTypeId::UUID)) == std::string(16, '\x11')));
@@ -109,7 +110,7 @@ TEST_CASE("a uuid column is reported as uuid", "[pgwire_binary_types]") {
 
   CopyValue value;
   REQUIRE(
-      (DecodeBinaryValue(pg_oid::UUID, std::string(16, '\x11'), value) == BinaryValueStatus::Ok));
+      (DecodeBinaryValue(pg_oid::kUuid, std::string(16, '\x11'), value) == BinaryValueStatus::Ok));
   REQUIRE((value.bytes == "11111111-1111-1111-1111-111111111111"));
 }
 
@@ -130,7 +131,7 @@ TEST_CASE("an array is decoded as the element type its declaration names",
   std::string payload;
   AppendBigEndian32(payload, 1);
   AppendBigEndian32(payload, 0);
-  AppendBigEndian32(payload, pg_oid::TEXT);
+  AppendBigEndian32(payload, pg_oid::kText);
   AppendBigEndian32(payload, 2);
   AppendBigEndian32(payload, 1);
   for (const std::string_view element : {"a", "b"}) {
@@ -141,7 +142,7 @@ TEST_CASE("an array is decoded as the element type its declaration names",
   CopyValue value;
   REQUIRE((DecodeBinaryValue(1009, payload, value) == BinaryValueStatus::Ok));
   REQUIRE((value.kind == CopyValue::Kind::Array));
-  REQUIRE((value.element_oid == pg_oid::TEXT));
+  REQUIRE((value.element_oid == pg_oid::kText));
   REQUIRE((value.elements.size() == 2));
   REQUIRE((value.elements[0].bytes == "a"));
   REQUIRE((value.elements[1].bytes == "b"));
@@ -157,18 +158,18 @@ std::vector<ArrayDecodeReject> ArrayDecodeRejects() {
   std::string truncated_dimensions;
   AppendBigEndian32(truncated_dimensions, 6);
   AppendBigEndian32(truncated_dimensions, 0);
-  AppendBigEndian32(truncated_dimensions, pg_oid::INT4);
+  AppendBigEndian32(truncated_dimensions, pg_oid::kInt4);
 
   constexpr uint32_t kHugeDimension = 1U << 30U;
   const std::string overflowing_elements =
       ArrayPayload({static_cast<int32_t>(kHugeDimension), static_cast<int32_t>(kHugeDimension),
                     static_cast<int32_t>(kHugeDimension)},
-                   pg_oid::INT4, false, std::string_view());
+                   pg_oid::kInt4, false, std::string_view());
 
   const std::string mismatched_element_type =
-      ArrayPayload({2}, pg_oid::TEXT, false, Int4Element(1) + Int4Element(2));
+      ArrayPayload({2}, pg_oid::kText, false, Int4Element(1) + Int4Element(2));
 
-  const std::string nested = ArrayPayload({1}, pg_oid::INT4, false, Int4Element(7));
+  const std::string nested = ArrayPayload({1}, pg_oid::kInt4, false, Int4Element(7));
   const std::string array_element_type = ArrayPayload({1}, 1007, false, nested);
 
   std::vector<std::string> invalid_flags;
@@ -176,7 +177,7 @@ std::vector<ArrayDecodeReject> ArrayDecodeRejects() {
     std::string payload;
     AppendBigEndian32(payload, 1);
     AppendBigEndian32(payload, flags);
-    AppendBigEndian32(payload, pg_oid::INT4);
+    AppendBigEndian32(payload, pg_oid::kInt4);
     AppendBigEndian32(payload, 1);
     AppendBigEndian32(payload, 1);
     AppendBigEndian32(payload, 4);
@@ -186,7 +187,7 @@ std::vector<ArrayDecodeReject> ArrayDecodeRejects() {
 
   constexpr uint32_t kDimensions = 7;
   const std::string too_many_dimensions =
-      ArrayPayload(std::vector<int32_t>(kDimensions, 1), pg_oid::INT4, false, std::string_view());
+      ArrayPayload(std::vector<int32_t>(kDimensions, 1), pg_oid::kInt4, false, std::string_view());
 
   return {
       {"an array claiming more dimensions than its payload holds is truncated",
@@ -232,7 +233,7 @@ TEST_CASE("a binary time outside one day is refused on the way in", "[pgwire_bin
     std::string payload;
     AppendBigEndian64(payload, static_cast<uint64_t>(micros));
     CopyValue value;
-    REQUIRE((DecodeBinaryValue(pg_oid::TIME, payload, value) == BinaryValueStatus::Ok));
+    REQUIRE((DecodeBinaryValue(pg_oid::kTime, payload, value) == BinaryValueStatus::Ok));
     REQUIRE((value.kind == CopyValue::Kind::Time));
     REQUIRE((value.integer == micros));
   }
@@ -244,23 +245,23 @@ TEST_CASE("a binary time outside one day is refused on the way in", "[pgwire_bin
     AppendBigEndian64(payload, static_cast<uint64_t>(micros));
     CopyValue value;
     REQUIRE(
-        (DecodeBinaryValue(pg_oid::TIME, payload, value) == BinaryValueStatus::ValueOutOfRange));
+        (DecodeBinaryValue(pg_oid::kTime, payload, value) == BinaryValueStatus::ValueOutOfRange));
   }
 
   std::string infinity;
   AppendBigEndian64(infinity, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
   CopyValue value;
-  REQUIRE((DecodeBinaryValue(pg_oid::TIME, infinity, value) == BinaryValueStatus::Ok));
+  REQUIRE((DecodeBinaryValue(pg_oid::kTime, infinity, value) == BinaryValueStatus::Ok));
   REQUIRE((value.integer == std::numeric_limits<int64_t>::max()));
   std::string beyond;
   AppendBigEndian64(beyond, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - 1);
-  REQUIRE((DecodeBinaryValue(pg_oid::TIME, beyond, value) == BinaryValueStatus::ValueOutOfRange));
+  REQUIRE((DecodeBinaryValue(pg_oid::kTime, beyond, value) == BinaryValueStatus::ValueOutOfRange));
 }
 
 TEST_CASE("a numeric sign nothing writes is refused on the way in", "[pgwire_binary_types]") {
   CopyValue value;
   const std::string nan = NumericPayload(0, 0, 0xC000, 0, {});
-  REQUIRE((DecodeBinaryValue(pg_oid::NUMERIC, nan, value) == BinaryValueStatus::Ok));
+  REQUIRE((DecodeBinaryValue(pg_oid::kNumeric, nan, value) == BinaryValueStatus::Ok));
   REQUIRE((value.kind == CopyValue::Kind::Text));
   REQUIRE((value.bytes == "NaN"));
 
@@ -268,7 +269,7 @@ TEST_CASE("a numeric sign nothing writes is refused on the way in", "[pgwire_bin
   REQUIRE((EncodeBinaryValue(duckdb::Value("NaN"), duckdb::LogicalType::DECIMAL(4, 1), encoded) ==
            BinaryValueStatus::Ok));
   CopyValue decoded;
-  REQUIRE((DecodeBinaryValue(pg_oid::NUMERIC, encoded, decoded) == BinaryValueStatus::Ok));
+  REQUIRE((DecodeBinaryValue(pg_oid::kNumeric, encoded, decoded) == BinaryValueStatus::Ok));
   REQUIRE((decoded.bytes == "NaN"));
 
   const std::vector<uint16_t> refused = {0xD000, 0xF000};
@@ -276,13 +277,13 @@ TEST_CASE("a numeric sign nothing writes is refused on the way in", "[pgwire_bin
     INFO("sign=" << sign);
     const std::string payload = NumericPayload(0, 0, sign, 0, {});
     CopyValue infinity;
-    REQUIRE((DecodeBinaryValue(pg_oid::NUMERIC, payload, infinity) ==
+    REQUIRE((DecodeBinaryValue(pg_oid::kNumeric, payload, infinity) ==
              BinaryValueStatus::ValueOutOfRange));
     REQUIRE((infinity.kind == CopyValue::Kind::Null));
   }
 
   const std::string bad_sign = NumericPayload(0, 0, 0x1000, 0, {});
-  REQUIRE((DecodeBinaryValue(pg_oid::NUMERIC, bad_sign, value) == BinaryValueStatus::InvalidSign));
+  REQUIRE((DecodeBinaryValue(pg_oid::kNumeric, bad_sign, value) == BinaryValueStatus::InvalidSign));
 }
 
 TEST_CASE("an array's declared dimensions share one bound with its type depth",
@@ -293,7 +294,7 @@ TEST_CASE("an array's declared dimensions share one bound with its type depth",
     std::string payload;
     AppendBigEndian32(payload, static_cast<uint32_t>(depth));
     AppendBigEndian32(payload, 0);
-    AppendBigEndian32(payload, pg_oid::INT4);
+    AppendBigEndian32(payload, pg_oid::kInt4);
     for (int32_t dimension = 0; dimension < depth; dimension++) {
       AppendBigEndian32(payload, 1);
       AppendBigEndian32(payload, 1);
@@ -308,7 +309,7 @@ TEST_CASE("an array's declared dimensions share one bound with its type depth",
   std::string too_deep;
   AppendBigEndian32(too_deep, 7);
   AppendBigEndian32(too_deep, 0);
-  AppendBigEndian32(too_deep, pg_oid::INT4);
+  AppendBigEndian32(too_deep, pg_oid::kInt4);
   for (int32_t dimension = 0; dimension < 7; dimension++) {
     AppendBigEndian32(too_deep, 1);
     AppendBigEndian32(too_deep, 1);
@@ -334,14 +335,14 @@ TEST_CASE("an array's declared dimensions share one bound with its type depth",
   std::string deep_payload;
   AppendBigEndian32(deep_payload, 7);
   AppendBigEndian32(deep_payload, 0);
-  AppendBigEndian32(deep_payload, ArrayElementOid(ArrayOidFor(pg_oid::INT4)));
+  AppendBigEndian32(deep_payload, ArrayElementOid(ArrayOidFor(pg_oid::kInt4)));
   for (int32_t dimension = 0; dimension < 7; dimension++) {
     AppendBigEndian32(deep_payload, 1);
     AppendBigEndian32(deep_payload, 1);
   }
   deep_payload.append(elements);
   CopyValue deep_value;
-  REQUIRE((DecodeBinaryValue(ArrayOidFor(pg_oid::INT4), deep_payload, deep_value) ==
+  REQUIRE((DecodeBinaryValue(ArrayOidFor(pg_oid::kInt4), deep_payload, deep_value) ==
            BinaryValueStatus::TooDeep));
 
   auto nested_value =
@@ -365,7 +366,7 @@ TEST_CASE("an array within the decoded element budget keeps every element",
   }
 
   CopyValue value;
-  REQUIRE((DecodeBinaryValue(1007, ArrayPayload({kElements}, pg_oid::INT4, true, elements),
+  REQUIRE((DecodeBinaryValue(1007, ArrayPayload({kElements}, pg_oid::kInt4, true, elements),
                              value) == BinaryValueStatus::Ok));
   REQUIRE((value.kind == CopyValue::Kind::Array));
   REQUIRE((value.dimensions.size() == 1));
@@ -382,7 +383,7 @@ TEST_CASE("an array whose declared elements outgrow the decoded budget is malfor
   std::string payload;
   AppendBigEndian32(payload, 1);
   AppendBigEndian32(payload, 1);
-  AppendBigEndian32(payload, pg_oid::INT4);
+  AppendBigEndian32(payload, pg_oid::kInt4);
   AppendBigEndian32(payload, static_cast<uint32_t>(elements));
   AppendBigEndian32(payload, 1);
   payload.append(elements * 4, '\xff');
@@ -404,7 +405,7 @@ TEST_CASE("a two-dimensional array decodes in row-major order", "[pgwire_binary_
   std::string payload;
   AppendBigEndian32(payload, 2);
   AppendBigEndian32(payload, 0);
-  AppendBigEndian32(payload, pg_oid::INT4);
+  AppendBigEndian32(payload, pg_oid::kInt4);
   for (uint32_t dimension = 0; dimension < 2; dimension++) {
     AppendBigEndian32(payload, kWidth);
     AppendBigEndian32(payload, 1);
@@ -417,7 +418,7 @@ TEST_CASE("a two-dimensional array decodes in row-major order", "[pgwire_binary_
   CopyValue value;
   REQUIRE((DecodeBinaryValue(1007, payload, value) == BinaryValueStatus::Ok));
   REQUIRE((value.kind == CopyValue::Kind::Array));
-  REQUIRE((value.element_oid == pg_oid::INT4));
+  REQUIRE((value.element_oid == pg_oid::kInt4));
   REQUIRE((value.dimensions.size() == 2));
   REQUIRE((value.dimensions[0] == static_cast<int32_t>(kHeight)));
   REQUIRE((value.dimensions[1] == static_cast<int32_t>(kWidth)));
@@ -437,7 +438,7 @@ TEST_CASE("one and two dimensional arrays round trip through the declared elemen
   CopyValue flat_value;
   REQUIRE((DecodeBinaryValue(flat_oid, EncodeScalar(flat, flat_type), flat_value) ==
            BinaryValueStatus::Ok));
-  REQUIRE((flat_value.element_oid == pg_oid::INT4));
+  REQUIRE((flat_value.element_oid == pg_oid::kInt4));
   REQUIRE((flat_value.dimensions == std::vector<int32_t>{2}));
   REQUIRE((flat_value.elements.size() == 2));
 
@@ -449,7 +450,7 @@ TEST_CASE("one and two dimensional arrays round trip through the declared elemen
   CopyValue grid_value;
   REQUIRE((DecodeBinaryValue(grid_oid, EncodeScalar(grid, grid_type), grid_value) ==
            BinaryValueStatus::Ok));
-  REQUIRE((grid_value.element_oid == pg_oid::INT4));
+  REQUIRE((grid_value.element_oid == pg_oid::kInt4));
   REQUIRE((grid_value.dimensions == std::vector<int32_t>{2, 2}));
   REQUIRE((grid_value.elements.size() == 4));
 }
@@ -485,7 +486,7 @@ TEST_CASE("numeric decoding rejects fields outside the supported base and precis
     const std::string payload =
         NumericPayload(row.digit_count, row.weight, row.sign, row.scale, {row.digit});
     CopyValue value;
-    REQUIRE((DecodeBinaryValue(pg_oid::NUMERIC, payload, value) == row.status));
+    REQUIRE((DecodeBinaryValue(pg_oid::kNumeric, payload, value) == row.status));
     if (row.text != nullptr) {
       REQUIRE((value.bytes == row.text));
     }
@@ -495,7 +496,7 @@ TEST_CASE("numeric decoding rejects fields outside the supported base and precis
 TEST_CASE("a numeric with a large positive exponent decodes", "[pgwire_binary_types]") {
   const std::string payload = NumericPayload(1, 25, 0x0000, 0, {1});
   CopyValue value;
-  REQUIRE((DecodeBinaryValue(pg_oid::NUMERIC, payload, value) == BinaryValueStatus::Ok));
+  REQUIRE((DecodeBinaryValue(pg_oid::kNumeric, payload, value) == BinaryValueStatus::Ok));
   std::string expected(101, '0');
   expected.front() = '1';
   REQUIRE((value.bytes == expected));
@@ -504,7 +505,7 @@ TEST_CASE("a numeric with a large positive exponent decodes", "[pgwire_binary_ty
 TEST_CASE("a numeric with a large negative exponent decodes", "[pgwire_binary_types]") {
   const std::string payload = NumericPayload(1, -25, 0x0000, 100, {1});
   CopyValue value;
-  REQUIRE((DecodeBinaryValue(pg_oid::NUMERIC, payload, value) == BinaryValueStatus::Ok));
+  REQUIRE((DecodeBinaryValue(pg_oid::kNumeric, payload, value) == BinaryValueStatus::Ok));
   std::string expected = "0.";
   expected.append(99, '0');
   expected += "1";
@@ -514,55 +515,55 @@ TEST_CASE("a numeric with a large negative exponent decodes", "[pgwire_binary_ty
 TEST_CASE("a plain numeric decodes with its sign and scale", "[pgwire_binary_types]") {
   CopyValue value;
   const std::string positive = NumericPayload(3, 1, 0x0000, 4, {1, 2345, 6789});
-  REQUIRE((DecodeBinaryValue(pg_oid::NUMERIC, positive, value) == BinaryValueStatus::Ok));
+  REQUIRE((DecodeBinaryValue(pg_oid::kNumeric, positive, value) == BinaryValueStatus::Ok));
   REQUIRE((value.kind == CopyValue::Kind::Text));
   REQUIRE((value.bytes == "12345.6789"));
 
   const std::string negative = NumericPayload(3, 1, 0x4000, 4, {1, 2345, 6789});
-  REQUIRE((DecodeBinaryValue(pg_oid::NUMERIC, negative, value) == BinaryValueStatus::Ok));
+  REQUIRE((DecodeBinaryValue(pg_oid::kNumeric, negative, value) == BinaryValueStatus::Ok));
   REQUIRE((value.bytes == "-12345.6789"));
 }
 
 TEST_CASE("a type the binary format refuses is named", "[pgwire_binary_types]") {
-  REQUIRE((BinaryTypeName(pg_oid::TEXT) == "text"));
-  REQUIRE((BinaryTypeName(pg_oid::VARCHAR) == "varchar"));
-  REQUIRE((BinaryTypeName(pg_oid::JSONB) == "jsonb"));
+  REQUIRE((BinaryTypeName(pg_oid::kText) == "text"));
+  REQUIRE((BinaryTypeName(pg_oid::kVarchar) == "varchar"));
+  REQUIRE((BinaryTypeName(pg_oid::kJsonb) == "jsonb"));
   REQUIRE((BinaryTypeName(1016) == "int8[]"));
   REQUIRE((BinaryTypeName(12345) == "12345"));
 }
 
 TEST_CASE("an oid keeps both spellings and its binary support in one record",
           "[pgwire_binary_types]") {
-  const auto* const timestamptz = FindPgOidType(pg_oid::TIMESTAMPTZ);
+  const auto* const timestamptz = FindPgOidType(pg_oid::kTimestamptz);
   REQUIRE((timestamptz != nullptr));
-  REQUIRE((std::string(PgTypeName(pg_oid::TIMESTAMPTZ)) == timestamptz->pg_name));
-  REQUIRE((std::string(timestamptz->binary_name) == BinaryTypeName(pg_oid::TIMESTAMPTZ)));
+  REQUIRE((std::string(PgTypeName(pg_oid::kTimestamptz)) == timestamptz->pg_name));
+  REQUIRE((std::string(timestamptz->binary_name) == BinaryTypeName(pg_oid::kTimestamptz)));
   REQUIRE((timestamptz->supports_binary));
 
-  const auto* const interval = FindPgOidType(pg_oid::INTERVAL);
+  const auto* const interval = FindPgOidType(pg_oid::kInterval);
   REQUIRE((interval != nullptr));
   REQUIRE((interval->binary_name != nullptr));
   REQUIRE_FALSE(interval->supports_binary);
 
-  const auto* const timetz = FindPgOidType(pg_oid::TIMETZ);
+  const auto* const timetz = FindPgOidType(pg_oid::kTimetz);
   REQUIRE((timetz != nullptr));
   REQUIRE((timetz->binary_name != nullptr));
   REQUIRE_FALSE(timetz->supports_binary);
 
-  const auto* const oid = FindPgOidType(pg_oid::OID);
+  const auto* const oid = FindPgOidType(pg_oid::kOid);
   REQUIRE((oid != nullptr));
   REQUIRE((oid->binary_name == nullptr));
   REQUIRE_FALSE(oid->supports_binary);
-  REQUIRE((BinaryTypeName(pg_oid::OID) == "26"));
+  REQUIRE((BinaryTypeName(pg_oid::kOid) == "26"));
 
   REQUIRE((FindPgOidType(12345) == nullptr));
 }
 
 CopyValue::Kind TemporalDecodeKind(uint32_t oid) {
   switch (oid) {
-    case pg_oid::DATE:
+    case pg_oid::kDate:
       return CopyValue::Kind::Date;
-    case pg_oid::TIMESTAMP:
+    case pg_oid::kTimestamp:
       return CopyValue::Kind::Timestamp;
     default:
       return CopyValue::Kind::TimestampTz;
@@ -576,9 +577,9 @@ struct TemporalPoint {
 
 duckdb::Value TemporalValue(const TemporalPoint& point) {
   switch (point.oid) {
-    case pg_oid::DATE:
+    case pg_oid::kDate:
       return duckdb::Value::DATE(duckdb::date_t(static_cast<int32_t>(point.raw)));
-    case pg_oid::TIMESTAMP:
+    case pg_oid::kTimestamp:
       return duckdb::Value::TIMESTAMP(duckdb::timestamp_t(point.raw));
     default:
       return duckdb::Value::TIMESTAMPTZ(duckdb::timestamp_tz_t(point.raw));
@@ -599,7 +600,7 @@ struct TemporalDecodeCase {
 std::vector<TemporalDecodeCase> TemporalDecodeCases() {
   return {
       {"a date infinity keeps the binary sentinel",
-       {pg_oid::DATE},
+       {pg_oid::kDate},
        {std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min()},
        0,
        BinaryValueStatus::Ok,
@@ -607,7 +608,7 @@ std::vector<TemporalDecodeCase> TemporalDecodeCases() {
        true,
        true},
       {"a timestamp infinity keeps the binary sentinel",
-       {pg_oid::TIMESTAMP, pg_oid::TIMESTAMPTZ},
+       {pg_oid::kTimestamp, pg_oid::kTimestamptz},
        {std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()},
        0,
        BinaryValueStatus::Ok,
@@ -615,7 +616,7 @@ std::vector<TemporalDecodeCase> TemporalDecodeCases() {
        true,
        true},
       {"a finite date and timestamp still count from the postgres epoch (date)",
-       {pg_oid::DATE},
+       {pg_oid::kDate},
        {0},
        kPostgresEpochDays,
        BinaryValueStatus::Ok,
@@ -623,7 +624,7 @@ std::vector<TemporalDecodeCase> TemporalDecodeCases() {
        false,
        true},
       {"a finite date and timestamp still count from the postgres epoch (timestamp)",
-       {pg_oid::TIMESTAMP},
+       {pg_oid::kTimestamp},
        {0},
        kPostgresEpochMicros,
        BinaryValueStatus::Ok,
@@ -631,7 +632,7 @@ std::vector<TemporalDecodeCase> TemporalDecodeCases() {
        false,
        true},
       {"a timestamp past the range fails instead of wrapping",
-       {pg_oid::TIMESTAMP},
+       {pg_oid::kTimestamp},
        {std::numeric_limits<int64_t>::max() - kPostgresEpochMicros + 1,
         std::numeric_limits<int64_t>::max() - 1},
        0,
@@ -640,7 +641,7 @@ std::vector<TemporalDecodeCase> TemporalDecodeCases() {
        false,
        false},
       {"a timestamp past the range fails instead of wrapping (timestamptz)",
-       {pg_oid::TIMESTAMPTZ},
+       {pg_oid::kTimestamptz},
        {std::numeric_limits<int64_t>::max() - kPostgresEpochMicros + 1,
         std::numeric_limits<int64_t>::max() - 1},
        0,
@@ -649,7 +650,7 @@ std::vector<TemporalDecodeCase> TemporalDecodeCases() {
        false,
        false},
       {"a timestamp at the last legal value still decodes",
-       {pg_oid::TIMESTAMP, pg_oid::TIMESTAMPTZ},
+       {pg_oid::kTimestamp, pg_oid::kTimestamptz},
        {std::numeric_limits<int64_t>::max() - kPostgresEpochMicros},
        0,
        BinaryValueStatus::Ok,
@@ -657,7 +658,7 @@ std::vector<TemporalDecodeCase> TemporalDecodeCases() {
        false,
        false},
       {"a date past the range fails instead of narrowing",
-       {pg_oid::DATE},
+       {pg_oid::kDate},
        {static_cast<int64_t>(std::numeric_limits<int32_t>::max() - kPostgresEpochDays) + 1,
         std::numeric_limits<int32_t>::max() - 1},
        0,
@@ -666,7 +667,7 @@ std::vector<TemporalDecodeCase> TemporalDecodeCases() {
        false,
        false},
       {"a date at the last legal value still decodes",
-       {pg_oid::DATE},
+       {pg_oid::kDate},
        {std::numeric_limits<int32_t>::max() - kPostgresEpochDays},
        0,
        BinaryValueStatus::Ok,
@@ -678,7 +679,7 @@ std::vector<TemporalDecodeCase> TemporalDecodeCases() {
 
 void CheckTemporalDecode(const TemporalDecodeCase& row, const TemporalPoint& point) {
   std::string payload;
-  if (point.oid == pg_oid::DATE) {
+  if (point.oid == pg_oid::kDate) {
     AppendBigEndian32(payload, static_cast<uint32_t>(point.raw));
   } else {
     AppendBigEndian64(payload, static_cast<uint64_t>(point.raw));
@@ -722,22 +723,22 @@ struct TemporalEncodeCase {
 std::vector<TemporalEncodeCase> TemporalEncodeCases() {
   return {
       {"a timestamp below the range fails the encoding",
-       {pg_oid::TIMESTAMP, pg_oid::TIMESTAMPTZ},
+       {pg_oid::kTimestamp, pg_oid::kTimestamptz},
        std::numeric_limits<int64_t>::min() + 2,
        BinaryValueStatus::Malformed,
        0},
       {"a timestamp at the lowest legal value encodes",
-       {pg_oid::TIMESTAMP},
+       {pg_oid::kTimestamp},
        std::numeric_limits<int64_t>::min() + kPostgresEpochMicros + 1,
        BinaryValueStatus::Ok,
        static_cast<uint64_t>(std::numeric_limits<int64_t>::min() + 1)},
       {"a date below the range fails the encoding",
-       {pg_oid::DATE},
+       {pg_oid::kDate},
        std::numeric_limits<int32_t>::min() + 2,
        BinaryValueStatus::Malformed,
        0},
       {"a date at the lowest legal value encodes",
-       {pg_oid::DATE},
+       {pg_oid::kDate},
        std::numeric_limits<int32_t>::min() + kPostgresEpochDays + 1,
        BinaryValueStatus::Ok,
        static_cast<uint64_t>(std::numeric_limits<int32_t>::min() + 1)},
@@ -754,7 +755,7 @@ void CheckTemporalEncode(const TemporalEncodeCase& row, uint32_t oid) {
   }
 
   std::string expected;
-  if (oid == pg_oid::DATE) {
+  if (oid == pg_oid::kDate) {
     AppendBigEndian32(expected, static_cast<uint32_t>(row.encoded));
   } else {
     AppendBigEndian64(expected, row.encoded);
@@ -781,27 +782,28 @@ TEST_CASE("a negative infinity leaves as the postgres sentinel", "[pgwire_binary
                     static_cast<uint64_t>(std::numeric_limits<int64_t>::min()));
 
   const std::array<std::pair<duckdb::Value, std::vector<uint32_t>>, 7> cases = {{
-      {duckdb::Value::DATE(duckdb::date_t::ninfinity()), {pg_oid::DATE}},
-      {duckdb::Value::TIMESTAMP(duckdb::timestamp_t::ninfinity()), {pg_oid::TIMESTAMP}},
-      {duckdb::Value::TIMESTAMPTZ(duckdb::timestamp_tz_t::ninfinity()), {pg_oid::TIMESTAMPTZ}},
-      {duckdb::Value::TIMESTAMPSEC(duckdb::timestamp_sec_t::ninfinity()), {pg_oid::TIMESTAMP}},
-      {duckdb::Value::TIMESTAMPMS(duckdb::timestamp_ms_t::ninfinity()), {pg_oid::TIMESTAMP}},
-      {duckdb::Value::TIMESTAMPNS(duckdb::timestamp_ns_t::ninfinity()), {pg_oid::TIMESTAMP}},
-      {duckdb::Value::TIMESTAMPTZNS(duckdb::timestamp_tz_ns_t::ninfinity()), {pg_oid::TIMESTAMPTZ}},
+      {duckdb::Value::DATE(duckdb::date_t::ninfinity()), {pg_oid::kDate}},
+      {duckdb::Value::TIMESTAMP(duckdb::timestamp_t::ninfinity()), {pg_oid::kTimestamp}},
+      {duckdb::Value::TIMESTAMPTZ(duckdb::timestamp_tz_t::ninfinity()), {pg_oid::kTimestamptz}},
+      {duckdb::Value::TIMESTAMPSEC(duckdb::timestamp_sec_t::ninfinity()), {pg_oid::kTimestamp}},
+      {duckdb::Value::TIMESTAMPMS(duckdb::timestamp_ms_t::ninfinity()), {pg_oid::kTimestamp}},
+      {duckdb::Value::TIMESTAMPNS(duckdb::timestamp_ns_t::ninfinity()), {pg_oid::kTimestamp}},
+      {duckdb::Value::TIMESTAMPTZNS(duckdb::timestamp_tz_ns_t::ninfinity()),
+       {pg_oid::kTimestamptz}},
   }};
   for (const auto& [value, oids] : cases) {
     INFO(value.type().ToString());
     for (const uint32_t oid : oids) {
       INFO(oid);
       REQUIRE((EncodeScalar(value, value.type()) ==
-               (oid == pg_oid::DATE ? minus_infinity_date : minus_infinity_timestamp)));
+               (oid == pg_oid::kDate ? minus_infinity_date : minus_infinity_timestamp)));
     }
   }
 
   std::string array_payload;
   AppendBigEndian32(array_payload, 1);
   AppendBigEndian32(array_payload, 0);
-  AppendBigEndian32(array_payload, pg_oid::DATE);
+  AppendBigEndian32(array_payload, pg_oid::kDate);
   AppendBigEndian32(array_payload, 1);
   AppendBigEndian32(array_payload, 1);
   AppendBigEndian32(array_payload, 4);
@@ -911,7 +913,7 @@ TEST_CASE("an array encodes its dimensions, null elements, and payload", "[pgwir
   for (const ArrayEncodeCase& row : ArrayEncodeCases()) {
     INFO(row.name);
     REQUIRE((EncodeScalar(row.value, row.type) ==
-             ArrayPayload(row.dimensions, pg_oid::INT4, row.has_null, row.elements)));
+             ArrayPayload(row.dimensions, pg_oid::kInt4, row.has_null, row.elements)));
   }
 }
 
@@ -972,7 +974,7 @@ TEST_CASE("a numeric outside the encoding bounds fails the encoding", "[pgwire_b
       continue;
     }
     CopyValue decoded;
-    REQUIRE((DecodeBinaryValue(pg_oid::NUMERIC, payload, decoded) == BinaryValueStatus::Ok));
+    REQUIRE((DecodeBinaryValue(pg_oid::kNumeric, payload, decoded) == BinaryValueStatus::Ok));
     REQUIRE((decoded.bytes == digits));
   }
 }
@@ -1002,7 +1004,7 @@ TEST_CASE("an array nested within the dimension limit keeps every level", "[pgwi
     const std::vector<int32_t> dims(levels, 1);
     const std::string elements = Int4Element(7);
     const std::string payload = EncodeScalar(nested.value, nested.type);
-    REQUIRE((payload == ArrayPayload(dims, pg_oid::INT4, false, elements)));
+    REQUIRE((payload == ArrayPayload(dims, pg_oid::kInt4, false, elements)));
 
     CopyValue decoded;
     REQUIRE((DecodeBinaryValue(1007, payload, decoded) == BinaryValueStatus::Ok));
@@ -1146,14 +1148,14 @@ struct ArrayOidCase {
 };
 
 const std::array<ArrayOidCase, 22> kArrayOidCases = {{
-    {pg_oid::BOOL, 1000},        {pg_oid::BYTEA, 1001},    {pg_oid::NAME, 1003},
-    {pg_oid::INT2, 1005},        {pg_oid::INT4, 1007},     {pg_oid::TEXT, 1009},
-    {pg_oid::BPCHAR, 1014},      {pg_oid::VARCHAR, 1015},  {pg_oid::INT8, 1016},
-    {pg_oid::FLOAT4, 1021},      {pg_oid::FLOAT8, 1022},   {pg_oid::OID, 1028},
-    {pg_oid::TIMESTAMP, 1115},   {pg_oid::DATE, 1182},     {pg_oid::TIME, 1183},
-    {pg_oid::TIMESTAMPTZ, 1185}, {pg_oid::INTERVAL, 1187}, {pg_oid::NUMERIC, 1231},
-    {pg_oid::TIMETZ, 1270},      {pg_oid::UUID, 2951},     {pg_oid::JSON, 199},
-    {pg_oid::JSONB, 3807},
+    {pg_oid::kBool, 1000},        {pg_oid::kBytea, 1001},    {pg_oid::kName, 1003},
+    {pg_oid::kInt2, 1005},        {pg_oid::kInt4, 1007},     {pg_oid::kText, 1009},
+    {pg_oid::kBpchar, 1014},      {pg_oid::kVarchar, 1015},  {pg_oid::kInt8, 1016},
+    {pg_oid::kFloat4, 1021},      {pg_oid::kFloat8, 1022},   {pg_oid::kOid, 1028},
+    {pg_oid::kTimestamp, 1115},   {pg_oid::kDate, 1182},     {pg_oid::kTime, 1183},
+    {pg_oid::kTimestamptz, 1185}, {pg_oid::kInterval, 1187}, {pg_oid::kNumeric, 1231},
+    {pg_oid::kTimetz, 1270},      {pg_oid::kUuid, 2951},     {pg_oid::kJson, 199},
+    {pg_oid::kJsonb, 3807},
 }};
 
 struct EncodableArrayElement {
@@ -1164,22 +1166,22 @@ struct EncodableArrayElement {
 
 std::vector<EncodableArrayElement> EncodableArrayElements() {
   return {
-      {duckdb::LogicalType::BOOLEAN, duckdb::Value::BOOLEAN(true), pg_oid::BOOL},
-      {duckdb::LogicalType::SMALLINT, duckdb::Value::SMALLINT(7), pg_oid::INT2},
-      {duckdb::LogicalType::INTEGER, duckdb::Value::INTEGER(7), pg_oid::INT4},
-      {duckdb::LogicalType::BIGINT, duckdb::Value::BIGINT(7), pg_oid::INT8},
-      {duckdb::LogicalType::FLOAT, duckdb::Value::FLOAT(1.5F), pg_oid::FLOAT4},
-      {duckdb::LogicalType::DOUBLE, duckdb::Value::DOUBLE(1.5), pg_oid::FLOAT8},
-      {duckdb::LogicalType::VARCHAR, duckdb::Value("a"), pg_oid::VARCHAR},
-      {duckdb::LogicalType::BLOB, duckdb::Value::BLOB(std::string(1, '\x01')), pg_oid::BYTEA},
-      {duckdb::LogicalType::DATE, duckdb::Value::DATE(duckdb::date_t(0)), pg_oid::DATE},
-      {duckdb::LogicalType::TIME, duckdb::Value::TIME(duckdb::dtime_t(0)), pg_oid::TIME},
+      {duckdb::LogicalType::BOOLEAN, duckdb::Value::BOOLEAN(true), pg_oid::kBool},
+      {duckdb::LogicalType::SMALLINT, duckdb::Value::SMALLINT(7), pg_oid::kInt2},
+      {duckdb::LogicalType::INTEGER, duckdb::Value::INTEGER(7), pg_oid::kInt4},
+      {duckdb::LogicalType::BIGINT, duckdb::Value::BIGINT(7), pg_oid::kInt8},
+      {duckdb::LogicalType::FLOAT, duckdb::Value::FLOAT(1.5F), pg_oid::kFloat4},
+      {duckdb::LogicalType::DOUBLE, duckdb::Value::DOUBLE(1.5), pg_oid::kFloat8},
+      {duckdb::LogicalType::VARCHAR, duckdb::Value("a"), pg_oid::kVarchar},
+      {duckdb::LogicalType::BLOB, duckdb::Value::BLOB(std::string(1, '\x01')), pg_oid::kBytea},
+      {duckdb::LogicalType::DATE, duckdb::Value::DATE(duckdb::date_t(0)), pg_oid::kDate},
+      {duckdb::LogicalType::TIME, duckdb::Value::TIME(duckdb::dtime_t(0)), pg_oid::kTime},
       {duckdb::LogicalType::TIMESTAMP, duckdb::Value::TIMESTAMP(duckdb::timestamp_t(0)),
-       pg_oid::TIMESTAMP},
+       pg_oid::kTimestamp},
       {duckdb::LogicalType(duckdb::LogicalTypeId::TIMESTAMP_TZ),
-       duckdb::Value::TIMESTAMPTZ(duckdb::timestamp_tz_t(0)), pg_oid::TIMESTAMPTZ},
+       duckdb::Value::TIMESTAMPTZ(duckdb::timestamp_tz_t(0)), pg_oid::kTimestamptz},
       {duckdb::LogicalType(duckdb::LogicalTypeId::UUID),
-       duckdb::Value::UUID("11111111-1111-1111-1111-111111111111"), pg_oid::UUID},
+       duckdb::Value::UUID("11111111-1111-1111-1111-111111111111"), pg_oid::kUuid},
   };
 }
 
@@ -1207,13 +1209,13 @@ TEST_CASE("an element type outside the table has no array oid", "[pgwire_binary_
 }
 
 TEST_CASE("varchar and text keep the array oids postgres gives them", "[pgwire_binary_types]") {
-  REQUIRE((ArrayOidFor(pg_oid::VARCHAR) == 1015));
-  REQUIRE((ArrayElementOid(1015) == pg_oid::VARCHAR));
+  REQUIRE((ArrayOidFor(pg_oid::kVarchar) == 1015));
+  REQUIRE((ArrayElementOid(1015) == pg_oid::kVarchar));
   REQUIRE((BinaryTypeName(1015) == "varchar[]"));
   REQUIRE(SupportsBinaryType(1015));
 
-  REQUIRE((ArrayOidFor(pg_oid::TEXT) == 1009));
-  REQUIRE((ArrayElementOid(1009) == pg_oid::TEXT));
+  REQUIRE((ArrayOidFor(pg_oid::kText) == 1009));
+  REQUIRE((ArrayElementOid(1009) == pg_oid::kText));
   REQUIRE((BinaryTypeName(1009) == "text[]"));
 }
 
@@ -1221,7 +1223,7 @@ TEST_CASE("a timetz array is described as timetz", "[pgwire_binary_types]") {
   const duckdb::LogicalType type =
       duckdb::LogicalType::LIST(duckdb::LogicalType(duckdb::LogicalTypeId::TIME_TZ));
   REQUIRE((MapLogicalType(type).oid == 1270));
-  REQUIRE((ArrayElementOid(MapLogicalType(type).oid) == pg_oid::TIMETZ));
+  REQUIRE((ArrayElementOid(MapLogicalType(type).oid) == pg_oid::kTimetz));
   REQUIRE((BinaryTypeName(MapLogicalType(type).oid) == "timetz[]"));
 }
 

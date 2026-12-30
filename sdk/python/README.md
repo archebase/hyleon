@@ -1,7 +1,7 @@
 # hyleon-python
 
 The Python client for Hyleon. It loads the Hyleon runtime (`libhyleon.so`, which contains the engine and
-the physical_ai extensions) directly in-process and reads and writes Lance data on object storage or
+the hyleon extensions) directly in-process and reads and writes Lance data on object storage or
 local paths with SQL; it does not require a running hyleon-server.
 
 ## Installation
@@ -12,7 +12,7 @@ Build a wheel with the native libraries from the repository root:
     cmake --build build/release --target hyleon
     cd sdk/python
     scripts/build_wheel.sh \
-        --lib ../../build/release/src/hyleon/libhyleon.so \
+        --lib ../../build/release/src/embedding/libhyleon.so \
         --duckdb-lib ../../build/release/vendor/duckdb/src/libduckdb.so
     pip install dist/hyleon_python-*.whl
 
@@ -91,7 +91,7 @@ The package defaults are an offline local setup with no network access:
 | threads | min(CPU cores, 32) |
 | memory_limit | 8GB |
 | temp_directory | ~/.cache/hyleon/tmp |
-| grammar_extensions | ["physical_ai"] |
+| grammar_extensions | ["hyleon"] |
 | object_store | empty until `[object_store]` is configured |
 
 Only one process can open a local metadata file at a time.

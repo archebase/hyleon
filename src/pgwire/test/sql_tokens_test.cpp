@@ -6,17 +6,15 @@
 #include <vector>
 
 #include "catch.hpp"
-#include "pgwire/ascii_case.hpp"
-#include "sql_tokens.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/pgwire/sql_tokens.hpp"
+using namespace ::hyleon::common::text;
 
 namespace {
 
-using hyleon::pgwire::FoldAscii;
-using hyleon::pgwire::SqlBrackets;
-using hyleon::pgwire::SqlText;
-using hyleon::pgwire::SqlTokens;
-using hyleon::pgwire::TokenizeSql;
-using hyleon::pgwire::testing::Rewrite;
+using ::hyleon::common::text::FoldAscii;
+using ::hyleon::pgwire::SqlText;
+using ::hyleon::testing::Rewrite;
 
 void CheckTokenText(const SqlText& text) {
   const std::string_view sql = text.sql();
@@ -83,7 +81,7 @@ TEST_CASE("SQL tokenization rewrites operators outside quoted and commented text
 TEST_CASE("SQL text keeps every token on its own buffer across a move",
           "[pgwire_catalog_compat][tokens]") {
   const std::string sql = "SELECT a::numeric /* kept */ FROM t WHERE b = 'x'";
-  SqlText text(std::string(sql), SqlBrackets::kParenthesesAndSquares);
+  SqlText text(std::string(sql), SqlBrackets::ParenthesesAndSquares);
   CheckTokenText(text);
 
   SqlText moved(std::move(text));
@@ -99,7 +97,7 @@ TEST_CASE("SQL text keeps every token on its own buffer across a move",
 
 TEST_CASE("a matching parenthesis is read off the shared bracket table",
           "[pgwire_catalog_compat][parens]") {
-  const SqlText text(std::string("SELECT (a, (b)) FROM t"), SqlBrackets::kParenthesesAndSquares);
+  const SqlText text(std::string("SELECT (a, (b)) FROM t"), SqlBrackets::ParenthesesAndSquares);
   const auto& tokens = text.tokens();
   REQUIRE((tokens.items.size() == 10));
   REQUIRE((tokens.CloseOf(1) == 7));
@@ -111,26 +109,26 @@ TEST_CASE("a matching parenthesis is read off the shared bracket table",
 
 TEST_CASE("an unmatched parenthesis has no close and the table stays unbalanced",
           "[pgwire_catalog_compat][parens]") {
-  const SqlText open(std::string("SELECT (a, b FROM t"), SqlBrackets::kParenthesesAndSquares);
+  const SqlText open(std::string("SELECT (a, b FROM t"), SqlBrackets::ParenthesesAndSquares);
   REQUIRE(!open.tokens().balanced);
   REQUIRE((open.tokens().CloseOf(1) == SqlTokens::kMissing));
 
-  const SqlText close(std::string("SELECT a, b) FROM t"), SqlBrackets::kParenthesesAndSquares);
+  const SqlText close(std::string("SELECT a, b) FROM t"), SqlBrackets::ParenthesesAndSquares);
   REQUIRE(!close.tokens().balanced);
   REQUIRE((close.tokens().CloseOf(0) == SqlTokens::kMissing));
 
-  const SqlText crossed(std::string("SELECT (a] FROM t"), SqlBrackets::kParenthesesAndSquares);
+  const SqlText crossed(std::string("SELECT (a] FROM t"), SqlBrackets::ParenthesesAndSquares);
   REQUIRE(!crossed.tokens().balanced);
   REQUIRE((crossed.tokens().CloseOf(1) == SqlTokens::kMissing));
 }
 
 TEST_CASE("a square bracket is paired by the table but is not a parenthesis",
           "[pgwire_catalog_compat][parens]") {
-  const SqlText squares(std::string("SELECT a[1]"), SqlBrackets::kParenthesesAndSquares);
+  const SqlText squares(std::string("SELECT a[1]"), SqlBrackets::ParenthesesAndSquares);
   REQUIRE(squares.tokens().balanced);
   REQUIRE((squares.tokens().PairAt(2) == 4));
   REQUIRE((squares.tokens().CloseOf(2) == SqlTokens::kMissing));
 
-  const SqlText round(std::string("SELECT a[1]"), SqlBrackets::kParentheses);
+  const SqlText round(std::string("SELECT a[1]"), SqlBrackets::Parentheses);
   REQUIRE((round.tokens().PairAt(2) == SqlTokens::kMissing));
 }

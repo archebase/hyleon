@@ -132,7 +132,7 @@ class ConnectionConfig:
     threads: int = 1
     memory_limit: str = DEFAULT_MEMORY_LIMIT
     temp_directory: str = ""
-    grammar_extensions: tuple = ("physical_ai",)
+    grammar_extensions: tuple = ("hyleon",)
     settings: dict = field(default_factory=dict)
     object_store: ObjectStoreSettings = ObjectStoreSettings()
 
@@ -457,7 +457,7 @@ def resolve_config(
         threads=thread_count,
         memory_limit=str(limit),
         temp_directory=temporary,
-        grammar_extensions=("physical_ai",),
+        grammar_extensions=("hyleon",),
         settings=merged_settings,
         object_store=storage,
     )

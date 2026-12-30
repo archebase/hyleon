@@ -34,7 +34,7 @@ includes this build has to satisfy the GPL obligations; resolve this before publ
 
 ## Rust crates
 
-The Rust graph in `src/physical_ai/lance/Cargo.lock` is limited to crates.io packages.
+The Rust graph in `src/storage/lance/Cargo.lock` is limited to crates.io packages.
 `scripts/check_rust_dependency_policy.py` gates provenance and licenses against
 `scripts/rust-dependency-policy.toml`. Allowed licenses are 0BSD, Apache-2.0,
 Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, BSL-1.0, CC0-1.0,

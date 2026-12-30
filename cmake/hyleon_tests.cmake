@@ -62,7 +62,7 @@ if(NOT EXISTS "${HYLEON_CATCH_INCLUDE_DIR}/catch.hpp")
   message(FATAL_ERROR "Catch2 is missing at ${HYLEON_CATCH_INCLUDE_DIR}; the DuckDB submodule "
                       "carries it and the tests link against it")
 endif()
-add_library(hyleon_test_main STATIC "${CMAKE_SOURCE_DIR}/src/test_support/catch_main.cpp")
+add_library(hyleon_test_main STATIC "${CMAKE_SOURCE_DIR}/src/testing/catch_main.cpp")
 target_include_directories(hyleon_test_main SYSTEM PUBLIC "${HYLEON_CATCH_INCLUDE_DIR}")
 hyleon_require_clean_compile(hyleon_test_main)
 
@@ -175,7 +175,7 @@ function(hyleon_add_cxx_tests_target)
   list(REMOVE_DUPLICATES libraries)
   list(REMOVE_DUPLICATES includes)
   add_executable(hyleon_tests ${sources})
-  target_include_directories(hyleon_tests PRIVATE "${HYLEON_SOURCE_INCLUDE_DIR}" ${includes})
+  target_include_directories(hyleon_tests PRIVATE "${HYLEON_SOURCE_INCLUDE_DIR}" ${HYLEON_TEST_PUBLIC_INCLUDE_DIRS} ${includes})
   target_compile_definitions(hyleon_tests PRIVATE HYLEON_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   target_precompile_headers(
     hyleon_tests PRIVATE

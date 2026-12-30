@@ -1,8 +1,8 @@
-#include "metadata/metadata_write_policy.hpp"
+#include "hyleon/metadata/metadata_write_policy.hpp"
 
 #include "duckdb/common/exception/catalog_exception.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
-#include "metadata/metadata_store.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
 
 #include <optional>
 #include <string>
@@ -121,13 +121,13 @@ std::optional<WriteFailure> UpdateFailure(WriteResult result, WriteExpectation e
 std::optional<WriteFailure> DescribeWriteFailure(WriteResult result,
                                                  const WriteExpectation& expectation) {
   switch (expectation.op) {
-    case WriteOp::kCreate:
+    case WriteOp::Create:
       return CreateFailure(result, expectation);
-    case WriteOp::kDrop:
+    case WriteOp::Drop:
       return DropFailure(result, expectation);
-    case WriteOp::kPurge:
+    case WriteOp::Purge:
       return PurgeFailure(result, expectation);
-    case WriteOp::kUpdate:
+    case WriteOp::Update:
       return UpdateFailure(result, expectation);
   }
   return Failure(UnchangedWithoutRow(expectation));

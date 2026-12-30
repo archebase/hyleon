@@ -1,5 +1,6 @@
-#include "numeric_compat.hpp"
-#include "sql_tokens.hpp"
+#include "detail/numeric_compat.hpp"
+#include "hyleon/common/detail/internal_names.hpp"
+#include "hyleon/pgwire/sql_tokens.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,8 +11,9 @@
 #include <string_view>
 #include <vector>
 
-#include "pgwire/errors.hpp"
-#include "pgwire/internal_catalog.hpp"
+#include "hyleon/common/failure/errors.hpp"
+using namespace ::hyleon::common::detail;
+using namespace ::hyleon::common::failure;
 
 namespace hyleon::pgwire {
 namespace {
@@ -33,7 +35,7 @@ constexpr std::string_view kCastNestingLimitExceeded =
 
 void ReportCastNestingLimit(SqlRewriteErrorOutlet failure) {
   ReportRewriteFailure(failure, std::string(kCastNestingLimitExceeded),
-                       std::string(sqlstate::PROGRAM_LIMIT_EXCEEDED));
+                       std::string(sqlstate::kProgramLimitExceeded));
 }
 
 using CastOperandBudget = size_t;
@@ -238,7 +240,7 @@ void RenderCastMatch(const SqlTokens& tokens, std::string_view sql, const CastMa
   out += ReplacePreservingComments(
       tokens, {tokens.items[match.begin].begin, tokens.items[match.finish].end},
       {SqlRange{match.inside_begin, match.inside_end}},
-      std::string("(" + hyleon::internal::HelperFunctionSql("__hyleon_numeric") + "(")
+      std::string("(" + ::hyleon::common::detail::HelperFunctionSql("__hyleon_numeric") + "(")
           .append(inner)
           .append("))"));
 }

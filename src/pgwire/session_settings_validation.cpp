@@ -1,4 +1,5 @@
-#include "pgwire/session.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/pgwire/session.hpp"
 
 #include <duckdb/main/client_config.hpp>
 #include <duckdb/main/client_context.hpp>
@@ -9,11 +10,14 @@
 #include <string>
 #include <string_view>
 
-#include "pgwire/bool_text.hpp"
-#include "pgwire/errors.hpp"
-#include "pgwire/numeric_text.hpp"
-#include "pgwire/whitespace.hpp"
-#include "session_internal.hpp"
+#include "detail/session_settings.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/text/bool_text.hpp"
+#include "hyleon/common/text/numeric_text.hpp"
+#include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/pgwire/values.hpp"
+using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common::text;
 
 namespace hyleon::pgwire {
 
@@ -49,7 +53,7 @@ void Session::SyncEngineSessionSetting(std::string_view name, const std::string&
 
 void Session::SyncStartupSessionSettings() {
   for (const auto& definition : SessionSettings()) {
-    if (definition.default_kind == SettingDefault::kLiteral &&
+    if (definition.default_kind == SettingDefault::Literal &&
         definition.literal_default == definition.boot_value) {
       continue;
     }
@@ -95,11 +99,11 @@ bool Session::ValidateAndStoreSessionSetting(std::string_view setting, const std
                                              std::string& failure_message) {
   const SettingDefinition* const definition = FindSetting(setting);
   const SettingValidation validation =
-      definition == nullptr ? SettingValidation::kNone : definition->validation;
+      definition == nullptr ? SettingValidation::None : definition->validation;
   const std::string key(setting);
   std::string stored;
   switch (validation) {
-    case SettingValidation::kTimeZone: {
+    case SettingValidation::TimeZone: {
       auto result = connection_.Query(SetTimeZoneSql(value));
       if (Failed(result.get())) {
         const FailureReport report = DescribeFailure(result.get(), "the TimeZone could not be set");
@@ -111,7 +115,7 @@ bool Session::ValidateAndStoreSessionSetting(std::string_view setting, const std
         }
         const std::string in_effect = FirstValue(*current).ToString();
         if (!EqualFold(in_effect, value)) {
-          failure_sqlstate = std::string(sqlstate::INVALID_PARAMETER_VALUE);
+          failure_sqlstate = std::string(sqlstate::kInvalidParameterValue);
           failure_message = R"(invalid value for parameter "TimeZone": ")" + value + "\"";
           return false;
         }
@@ -119,10 +123,10 @@ bool Session::ValidateAndStoreSessionSetting(std::string_view setting, const std
       stored = value;
       break;
     }
-    case SettingValidation::kBoolean: {
+    case SettingValidation::Boolean: {
       const std::optional<bool> parsed = ParseBoolTextOption(value);
       if (!parsed.has_value()) {
-        failure_sqlstate = std::string(sqlstate::INVALID_PARAMETER_VALUE);
+        failure_sqlstate = std::string(sqlstate::kInvalidParameterValue);
         failure_message =
             R"(invalid value for parameter "default_transaction_read_only": ")" + value + "\"";
         return false;
@@ -130,60 +134,60 @@ bool Session::ValidateAndStoreSessionSetting(std::string_view setting, const std
       stored = *parsed ? "on" : "off";
       break;
     }
-    case SettingValidation::kClientEncoding:
+    case SettingValidation::ClientEncoding:
       if (!EqualFold(value, "UTF8") && !EqualFold(value, "UNICODE")) {
-        failure_sqlstate = std::string(sqlstate::FEATURE_NOT_SUPPORTED);
+        failure_sqlstate = std::string(sqlstate::kFeatureNotSupported);
         failure_message = "only the UTF8 client encoding is supported by this server";
         return false;
       }
       stored = "UTF8";
       break;
-    case SettingValidation::kDateStyle:
+    case SettingValidation::DateStyle:
       if (!EqualFold(value, "ISO") && !EqualFold(value, "ISO, MDY")) {
-        failure_sqlstate = std::string(sqlstate::FEATURE_NOT_SUPPORTED);
+        failure_sqlstate = std::string(sqlstate::kFeatureNotSupported);
         failure_message = "only the ISO date style is supported by this server";
         return false;
       }
       stored = value;
       break;
-    case SettingValidation::kIntervalStyle:
+    case SettingValidation::IntervalStyle:
       if (!EqualFold(value, "postgres")) {
-        failure_sqlstate = std::string(sqlstate::FEATURE_NOT_SUPPORTED);
+        failure_sqlstate = std::string(sqlstate::kFeatureNotSupported);
         failure_message = "only the postgres interval style is supported by this server";
         return false;
       }
       stored = value;
       break;
-    case SettingValidation::kExtraFloatDigits: {
+    case SettingValidation::ExtraFloatDigits: {
       int digits = 0;
       if (!ParseExtraFloatDigits(value, digits)) {
-        failure_sqlstate = std::string(sqlstate::INVALID_PARAMETER_VALUE);
+        failure_sqlstate = std::string(sqlstate::kInvalidParameterValue);
         failure_message = R"(invalid value for parameter "extra_float_digits": ")" + value + "\"";
         return false;
       }
       stored = std::to_string(digits);
       break;
     }
-    case SettingValidation::kStandardConformingStrings: {
+    case SettingValidation::StandardConformingStrings: {
       const std::optional<bool> parsed = ParseBoolTextOption(value);
       if (parsed.has_value() && *parsed) {
         stored = "on";
         break;
       }
       if (parsed.has_value()) {
-        failure_sqlstate = std::string(sqlstate::FEATURE_NOT_SUPPORTED);
+        failure_sqlstate = std::string(sqlstate::kFeatureNotSupported);
         failure_message = "only standard_conforming_strings=on is supported by this server";
         return false;
       }
-      failure_sqlstate = std::string(sqlstate::INVALID_PARAMETER_VALUE);
+      failure_sqlstate = std::string(sqlstate::kInvalidParameterValue);
       failure_message =
           R"(invalid value for parameter "standard_conforming_strings": ")" + value + "\"";
       return false;
     }
-    case SettingValidation::kPgBool:
-    case SettingValidation::kPgInteger:
-    case SettingValidation::kPgReal:
-    case SettingValidation::kPgEnum: {
+    case SettingValidation::PgBool:
+    case SettingValidation::PgInteger:
+    case SettingValidation::PgReal:
+    case SettingValidation::PgEnum: {
       if (definition == nullptr) {
         stored = value;
         break;
@@ -191,13 +195,13 @@ bool Session::ValidateAndStoreSessionSetting(std::string_view setting, const std
       std::string display;
       std::string error;
       if (!ParseSettingValue(*definition, value, stored, display, error)) {
-        failure_sqlstate = std::string(sqlstate::INVALID_PARAMETER_VALUE);
+        failure_sqlstate = std::string(sqlstate::kInvalidParameterValue);
         failure_message = error;
         return false;
       }
       break;
     }
-    case SettingValidation::kNone:
+    case SettingValidation::None:
       stored = value;
       break;
   }
