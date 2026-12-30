@@ -13,6 +13,7 @@
 #include "catch.hpp"
 #include "duckdb.hpp"
 #include "pgwire/binary.hpp"
+#include "pgwire/buffer.hpp"
 #include "pgwire/catalog_compat.hpp"
 #include "pgwire/compatibility_settings.hpp"
 #include "pgwire/session.hpp"

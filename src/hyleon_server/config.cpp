@@ -12,21 +12,15 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <toml++/toml.hpp>
 #include <type_traits>
-#include <utility>
-
-#include <vector>
 
 #include "duckdb/common/string_util.hpp"
 #include "metadata/metadata_store.hpp"
-#include "pgwire/ascii_case.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/numeric_text.hpp"
 #include "pgwire/server.hpp"
 #include "pgwire/temp_file.hpp"
-#include "pgwire/uri.hpp"
 
 namespace hyleon {
 

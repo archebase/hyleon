@@ -5,6 +5,8 @@
 #include "pgwire/bool_text.hpp"
 #include "pgwire/catalog_display.hpp"
 #include "pgwire/errors.hpp"
+#include "pgwire/internal_catalog.hpp"
+#include "pgwire/internal_names.hpp"
 #include "pgwire/pg_settings_catalog.hpp"
 #include "pgwire/pg_system_views.hpp"
 #include "pgwire/sql_quote.hpp"

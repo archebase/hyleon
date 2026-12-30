@@ -1,5 +1,7 @@
 #include "fmp4_encode.hpp"
+#if defined(__linux__)
 #include <asm-generic/errno.h>
+#endif
 extern "C" {
 #include <libavutil/error.h>
 }

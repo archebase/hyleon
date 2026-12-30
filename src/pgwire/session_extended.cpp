@@ -17,6 +17,7 @@
 #include "pgwire/copy.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/protocol.hpp"
+#include "pgwire/session_identity.hpp"
 #include "pgwire/values.hpp"
 #include "session_internal.hpp"
 

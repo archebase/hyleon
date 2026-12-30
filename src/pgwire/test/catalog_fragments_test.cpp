@@ -2,11 +2,10 @@
 #include "fragment_cache_internal.hpp"
 #include "pg_compat_fixture.hpp"
 #include "pgwire/catalog_display.hpp"
-#include "pgwire/internal_catalog.hpp"
+#include "pgwire/internal_names.hpp"
 
 #include <cstdint>
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <string>
 #include <system_error>

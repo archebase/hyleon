@@ -8,6 +8,7 @@
 #include "session_option.hpp"
 #include "whitespace.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <ctime>
 #include <iomanip>
@@ -16,6 +17,8 @@
 #include <optional>
 #include <sstream>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace duckdb {
 
@@ -223,7 +226,14 @@ int64_t ParseSnapshotTime(const string& input) {
     throw InvalidInputException(
         "hyleon_snapshot_time must be a UTC timestamp like YYYY-MM-DD HH:MM:SS");
   }
-  const std::time_t value = timegm(&tm);
+  const std::chrono::year_month_day date{std::chrono::year{tm.tm_year + 1900},
+                                         std::chrono::month{static_cast<unsigned>(tm.tm_mon + 1)},
+                                         std::chrono::day{static_cast<unsigned>(tm.tm_mday)}};
+  const std::chrono::sys_days utc_day{date};
+  const auto utc_point = utc_day.time_since_epoch() + std::chrono::hours{tm.tm_hour} +
+                         std::chrono::minutes{tm.tm_min} + std::chrono::seconds{tm.tm_sec};
+  const std::time_t value =
+      static_cast<std::time_t>(std::chrono::duration_cast<std::chrono::seconds>(utc_point).count());
   if (value < 0) {
     throw InvalidInputException("hyleon_snapshot_time is before the Unix epoch");
   }

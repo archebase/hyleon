@@ -25,7 +25,6 @@
 #include "duckdb/planner/planner_extension.hpp"
 
 #include "../auth/access_control.hpp"
-#include "exception_runner.hpp"
 #include "json_reader.hpp"
 #include "json_support.hpp"
 #include "lance_catalog_registry.hpp"

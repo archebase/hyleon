@@ -2091,7 +2091,8 @@ struct MetadataWrites {
       auto catalogs = backend.Read(sql::kListUnownedCatalogIds, {}, "list unowned catalogs");
       auto schemas = backend.Read(sql::kListUnownedSchemaIds, {}, "list unowned schemas");
       auto tables = backend.Read(sql::kListUnownedTableIds, {}, "list unowned tables");
-      claimed = static_cast<int64_t>(catalogs.Rows() + schemas.Rows() + tables.Rows());
+      claimed = static_cast<int64_t>(catalogs.Rows()) + static_cast<int64_t>(schemas.Rows()) +
+                static_cast<int64_t>(tables.Rows());
       (void)backend.ExecuteWrite("claim unowned catalogs", sql::kClaimUnownedCatalog,
                                  {ParamNumber(owner_id)});
       (void)backend.ExecuteWrite("claim unowned schemas", sql::kClaimUnownedSchema,

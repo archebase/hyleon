@@ -41,7 +41,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -49,6 +51,7 @@
 #include <vector>
 
 #include "pgwire/security_observability.hpp"
+#include "pgwire/session_identity.hpp"
 
 namespace hyleon::auth {
 

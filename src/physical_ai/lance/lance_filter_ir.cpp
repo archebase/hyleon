@@ -20,6 +20,7 @@
 #include "lance_pushdown_guard.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <utility>

@@ -12,10 +12,13 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
+#include "pgwire/ascii_case.hpp"
 #include "pgwire/bool_text.hpp"
 #include "pgwire/errors.hpp"
+#include "pgwire/pg_settings_catalog.hpp"
 
 namespace hyleon::pgwire {
 

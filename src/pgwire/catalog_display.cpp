@@ -1,5 +1,6 @@
 #include "pgwire/catalog_display.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +36,8 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "catalog_internal.hpp"
+#include "pgwire/internal_catalog.hpp"
+#include "pgwire/internal_names.hpp"
 
 namespace hyleon::pgwire {
 

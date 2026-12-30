@@ -1,7 +1,7 @@
 #include <cstdint>
 #include <utility>
 #include "lance_statement_grammar.hpp"
-#include "pgwire/internal_catalog.hpp"
+#include "pgwire/internal_names.hpp"
 
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"

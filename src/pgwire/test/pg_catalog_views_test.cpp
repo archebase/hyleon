@@ -1,13 +1,11 @@
 #include "pg_compat_fixture.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include "catch.hpp"

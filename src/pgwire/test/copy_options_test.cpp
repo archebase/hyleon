@@ -43,6 +43,8 @@ using hyleon::pgwire::CopyDirection;
 using hyleon::pgwire::CopyError;
 using hyleon::pgwire::CopyOptions;
 using hyleon::pgwire::CopyParseOutcome;
+
+constexpr int kSigXfsz = 25;
 using hyleon::pgwire::CopyRequest;
 using hyleon::pgwire::CopyTargetColumn;
 using hyleon::pgwire::ParseCopyStatement;
@@ -134,7 +136,7 @@ std::optional<std::string> RoundTripTextCopy(hyleon::pgwire::Session& session,
 
 class FileSizeLimit {
 public:
-  explicit FileSizeLimit(rlim_t bytes) : previous_handler_(std::signal(SIGXFSZ, SIG_IGN)) {
+  explicit FileSizeLimit(rlim_t bytes) : previous_handler_(std::signal(kSigXfsz, SIG_IGN)) {
     if (::getrlimit(RLIMIT_FSIZE, &previous_limit_) != 0) {
       return;
     }
@@ -147,7 +149,7 @@ public:
     if (active_) {
       ::setrlimit(RLIMIT_FSIZE, &previous_limit_);
     }
-    if (std::signal(SIGXFSZ, previous_handler_) == SIG_ERR) {
+    if (std::signal(kSigXfsz, previous_handler_) == SIG_ERR) {
       std::cerr << "could not restore the SIGXFSZ handler\n";
     }
   }

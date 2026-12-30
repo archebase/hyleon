@@ -9,9 +9,11 @@
 #include <string>
 #include <string_view>
 
+#include "pgwire/ascii_case.hpp"
 #include "pgwire/bool_text.hpp"
 #include "pgwire/errors.hpp"
 #include "pgwire/numeric_text.hpp"
+#include "pgwire/values.hpp"
 #include "pgwire/whitespace.hpp"
 #include "session_internal.hpp"
 

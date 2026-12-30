@@ -7,6 +7,7 @@
 #include <duckdb/main/config.hpp>
 #include <string>
 
+#include "pgwire/ascii_case.hpp"
 #include "pgwire/bool_text.hpp"
 #include "session_internal.hpp"
 
