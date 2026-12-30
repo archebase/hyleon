@@ -1,12 +1,11 @@
 #include "pgwire/pg_settings_catalog.hpp"
 
-#include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 namespace hyleon::pgwire {

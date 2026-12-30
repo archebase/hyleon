@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "pgwire/errors.hpp"
-#include "pgwire/internal_catalog.hpp"
+#include "pgwire/internal_names.hpp"
 
 namespace hyleon::pgwire {
 namespace {

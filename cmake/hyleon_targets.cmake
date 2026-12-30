@@ -51,10 +51,3 @@ add_custom_target(
   COMMENT "Checking include hygiene with the clang-tidy include cleaner"
   USES_TERMINAL)
 
-add_custom_target(
-  hyleon_test_leaks
-  COMMAND "${CMAKE_SOURCE_DIR}/scripts/check.sh" leaks
-  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-  COMMENT "Running the test suites with LeakSanitizer enabled"
-  USES_TERMINAL)
-

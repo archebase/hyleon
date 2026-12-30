@@ -1,7 +1,7 @@
 #include "catch.hpp"
 
 #include <cctype>
-#include <cstdint>
+#include <cstddef>
 #include <iostream>
 #include <map>
 #include <sstream>

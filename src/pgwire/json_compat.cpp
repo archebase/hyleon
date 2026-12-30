@@ -18,7 +18,7 @@
 #include "duckdb/parser/sql_statement.hpp"
 #include "pgwire/ascii_case.hpp"
 #include "pgwire/errors.hpp"
-#include "pgwire/internal_catalog.hpp"
+#include "pgwire/internal_names.hpp"
 #include "pgwire/numeric_text.hpp"
 #include "pgwire/whitespace.hpp"
 #include "sql_escapes.hpp"

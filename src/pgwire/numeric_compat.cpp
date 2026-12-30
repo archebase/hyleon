@@ -19,7 +19,7 @@
 #include "duckdb/parser/parser_options.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 #include "pgwire/ascii_case.hpp"
-#include "pgwire/internal_catalog.hpp"
+#include "pgwire/internal_names.hpp"
 #include "pgwire/numeric_text.hpp"
 #include "sql_tokens.hpp"
 

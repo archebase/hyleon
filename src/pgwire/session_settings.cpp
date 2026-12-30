@@ -34,7 +34,7 @@
 #include "duckdb/parser/statement/set_statement.hpp"
 #include "duckdb/parser/tableref/showref.hpp"
 #include "pgwire/errors.hpp"
-#include "pgwire/numeric_text.hpp"
+#include "pgwire/pg_settings_catalog.hpp"
 #include "pgwire/protocol.hpp"
 #include "pgwire/server_diagnostics.hpp"
 #include "pgwire/types.hpp"

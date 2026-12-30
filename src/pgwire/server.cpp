@@ -1,12 +1,15 @@
 #include "pgwire/server.hpp"
 
+#if defined(__linux__)
 #include <asm-generic/socket.h>
+#include <sys/poll.h>
+#else
+#include <poll.h>
+#endif
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -29,7 +32,6 @@
 #include <optional>
 #include <random>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -61,6 +63,12 @@ constexpr size_t MAX_STARTUP_OPTION_NAME = 63;
 constexpr size_t COPY_DATA_CHUNK_SIZE = static_cast<size_t>(64) * 1024;
 constexpr std::string_view kScramSha256Mechanism = "SCRAM-SHA-256";
 constexpr std::chrono::milliseconds kAcceptResourceBackoff(10);
+
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
 
 class SocketHandle {
 public:
@@ -130,7 +138,7 @@ bool WriteAll(int fd, const char* data, size_t size, int timeout_ms) {
     if (!WaitForSocket(fd, POLLOUT, timeout_ms)) {
       return false;
     }
-    const ssize_t result = ::send(fd, buffer.subspan(written).data(), size - written, MSG_NOSIGNAL);
+    const ssize_t result = ::send(fd, buffer.subspan(written).data(), size - written, kSendFlags);
     if (result < 0) {
       if (errno == EINTR) {
         continue;
@@ -635,6 +643,12 @@ void Server::PrepareClientSocket(int client_fd) {
   if (::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) != 0) {
     LogServerDiagnostic("could not set TCP_NODELAY on a client socket: ", ErrnoText());
   }
+#if defined(SO_NOSIGPIPE)
+  int no_sigpipe = 1;
+  if (::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) != 0) {
+    LogServerDiagnostic("could not set SO_NOSIGPIPE on a client socket: ", ErrnoText());
+  }
+#endif
 }
 
 bool Server::RegisterConnection(int client_fd, uint64_t& connection_id) {

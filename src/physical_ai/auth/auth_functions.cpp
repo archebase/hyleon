@@ -14,7 +14,6 @@
 #include "value_row_emitter.hpp"
 
 #include <algorithm>
-#include <cstdint>
 #include <exception>
 #include <string>
 #include <utility>

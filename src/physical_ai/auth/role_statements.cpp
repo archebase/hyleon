@@ -1,6 +1,7 @@
 #include "role_statements.hpp"
 
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>

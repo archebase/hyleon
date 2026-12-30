@@ -1,5 +1,6 @@
 #include "role_grammar.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>

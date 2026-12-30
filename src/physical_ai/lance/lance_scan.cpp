@@ -5,6 +5,8 @@
 #include "lance_internal_function.hpp"
 #include "lance_partition_scan.hpp"
 #include "pgwire/bool_text.hpp"
+#include "pgwire/internal_catalog.hpp"
+#include "pgwire/internal_names.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -258,7 +260,7 @@ vector<PartitionStatistics> LanceScanGetPartitionStats(ClientContext& context,
 
 }
 
-static constexpr column_t LANCE_COLUMN_IDENTIFIER_ROW_ID = UINT64_C(9223372036854775900);
+static constexpr column_t LANCE_COLUMN_IDENTIFIER_ROW_ID = uint64_t{9223372036854775900ULL};
 
 static constexpr const char* LANCE_ROWID_POINT_LOOKUP_ERROR =
     "Lance point lookup requires non-negative integer rowid/_rowid values";

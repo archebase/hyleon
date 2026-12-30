@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <utility>
+#include "../auth/access_control.hpp"
 #include "lance_authorization.hpp"
 #include "lance_common.hpp"
 #include "lance_delete.hpp"

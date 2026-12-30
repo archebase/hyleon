@@ -43,7 +43,7 @@ serverless computations; enabling it currently reports an unsupported error.
 
 ## Quick start
 
-Prerequisites: CMake 3.28+, Ninja, a C++20 compiler, Rust, Python 3.11+, and PostgreSQL 16 client tools.
+Prerequisites: CMake 3.28+, Ninja, a C++20 compiler, Rust, Python 3.11+, and PostgreSQL 16 client tools. See [CONTRIBUTING.md](.github/CONTRIBUTING.md) for the Linux development environment and verification workflow.
 
 ```bash
 git clone --recurse-submodules https://github.com/archebase/hyleon.git
@@ -56,9 +56,10 @@ cmake --build build/release --target hyleon_server
 
 The same binary starts a worker when its pod runs it with `--role worker`.
 
-In another terminal, connect with `psql` and try a query:
+`config.example.toml` uses the built-in DuckDB metadata store and a local disk catalog location. In another terminal, create the catalog in the `system` database once, then connect and try a query:
 
 ```bash
+psql -h 127.0.0.1 -p 5432 -U hyleon -d system -c "CREATE DATABASE hyleon LOCATION '/tmp/hyleon-data';"
 psql -h 127.0.0.1 -p 5432 -U hyleon -d hyleon
 ```
 
