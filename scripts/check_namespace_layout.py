@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Checks the Hyleon source layout, namespace and include contracts.
 
-The rules implemented here come from docs/code-organization.md:
+The rules implemented here are:
 
-- public headers live under a module include root whose path mirrors the namespace;
+- public headers live directly under a top-level module include root whose path mirrors the namespace;
 - public headers declare no anonymous namespace and no legacy namespace;
 - every header basename is unique;
 - production code does not include test headers;
@@ -51,7 +51,7 @@ LEGACY_NAMESPACE_PATTERNS = (
     r"namespace\s+internal\b",
 )
 
-PUBLIC_HEADER = re.compile(r"^src/[^/]+(?:/[^/]+)?/include/(.+)$")
+PUBLIC_HEADER = re.compile(r"^src/[^/]+/include/(.+)$")
 INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 LINE_LIMIT_SOURCE = 800
 LINE_LIMIT_HEADER = 500
@@ -97,11 +97,11 @@ def expected_public_namespace(path: str) -> str | None:
     parts = include_path.split("/")
     if parts[:2] == ["hyleon", "common"] and len(parts) >= 4:
         return "hyleon::common::" + parts[2]
+    if include_path == "duckdb/hyleon_extension.hpp":
+        return "duckdb"
     if parts[:2] == ["duckdb", "hyleon"] and len(parts) >= 4:
         domain = parts[2]
         rest = parts[3:-1]
-        if domain == "extension" and include_path == "duckdb/hyleon_extension.hpp":
-            return "duckdb"
         if domain == "storage" and rest and rest[0] == "lance":
             if len(rest) == 1:
                 return "duckdb::hyleon::storage::lance"
@@ -192,7 +192,12 @@ def check_headers(errors: list[str], headers: list[tuple[Path, str]]):
                     f"{rel}: public header path does not match namespace {expected}; found {sorted(found)}"
                 )
             continue
-        if "/include/" not in rel and not is_test_path(rel):
+        if "/include/" in rel:
+            errors.append(
+                f"{rel}: public header is not directly under a top-level module include root"
+            )
+            continue
+        if not is_test_path(rel):
             allowed = private_namespace_allowed(rel)
             found = declared_namespaces(text)
             meaningful = {value for value in found if value not in ("duckdb",)}
@@ -316,7 +321,7 @@ def include_roots():
                 continue
             candidate = Path(base) / name
             rel = relative(candidate)
-            if re.match(r"^src/(?:[^/]+/){1,2}include$", rel):
+            if re.match(r"^src/[^/]+/include$", rel):
                 roots.append(candidate)
     return sorted(roots)
 

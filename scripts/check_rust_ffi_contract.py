@@ -102,7 +102,7 @@ from pathlib import Path
 
 import gate_cli
 
-HEADER = Path("src/storage/lance/include/duckdb/hyleon/storage/lance/ffi/lance_ffi.hpp")
+HEADER = Path("src/storage/include/duckdb/hyleon/storage/lance/ffi/lance_ffi.hpp")
 RUST_ROOT = Path("src/storage/lance/rust")
 CARGO_MANIFEST = Path("src/storage/lance/Cargo.toml")
 PROFILES = ("release", "dev")

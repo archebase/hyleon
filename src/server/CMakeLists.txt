@@ -22,8 +22,8 @@ target_include_directories(hyleon_server PRIVATE
     "${CMAKE_SOURCE_DIR}/src/pgwire/include"
     "${CMAKE_SOURCE_DIR}/src/serverless/include"
     "${CMAKE_SOURCE_DIR}/src/extension/include"
-    "${CMAKE_SOURCE_DIR}/src/storage/lance/include"
-    "${CMAKE_SOURCE_DIR}/src/functions/library/include"
+    "${CMAKE_SOURCE_DIR}/src/storage/include"
+    "${CMAKE_SOURCE_DIR}/src/functions/include"
     "${CMAKE_SOURCE_DIR}/vendor/duckdb/third_party/fmt/include")
 
 target_link_libraries(hyleon_server PRIVATE hyleon_pgwire hyleon_metadata hyleon_serverless
@@ -45,6 +45,6 @@ hyleon_add_cxx_test_group(
                       "${CMAKE_SOURCE_DIR}/src/pgwire/include"
                       "${CMAKE_SOURCE_DIR}/src/serverless/include"
                       "${CMAKE_SOURCE_DIR}/src/extension/include"
-                      "${CMAKE_SOURCE_DIR}/src/storage/lance/include"
-                      "${CMAKE_SOURCE_DIR}/src/functions/library/include"
+                      "${CMAKE_SOURCE_DIR}/src/storage/include"
+                      "${CMAKE_SOURCE_DIR}/src/functions/include"
                       "${CMAKE_SOURCE_DIR}/vendor/duckdb/third_party/fmt/include")

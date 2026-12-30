@@ -5622,7 +5622,7 @@ fn entry_completes_through_outcome(body: &str) -> bool {
 #[test]
 fn outcome_module_matches_the_contract_header() {
     let body = include_str!("outcome.rs");
-    let header = include_str!("../../include/duckdb/hyleon/storage/lance/ffi/lance_ffi.hpp");
+    let header = include_str!("../../../include/duckdb/hyleon/storage/lance/ffi/lance_ffi.hpp");
 
     outcome_codes_are_pinned_by_the_contract_header(body, header)
         .expect("the outcome module and the contract header disagree");

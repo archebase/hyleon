@@ -38,8 +38,6 @@ Run the relevant CMake targets and `ctest --preset release -L <label>` locally a
 
 ## Directory and file naming
 
-Read [code-organization.md](../docs/code-organization.md) for the module layout, namespace and include contract, naming rules and file size limits.
-
 - Repository and tooling directories use lower-case `snake_case` (`integration_test`, `reference_manual`).
 - Reference manual content and site route directories keep the URL's `kebab-case` (`reference_manual/content/en/sql-language/`).
 - Package and distribution names follow their ecosystem convention, such as the `hyleon-python` Python distribution.

@@ -543,9 +543,8 @@ mod tests {
 
     #[test]
     fn depth_limit_comes_from_the_shared_header() {
-        let header = include_str!(
-            "../../../operators/lance/include/duckdb/hyleon/operators/lance/expr_ir.hpp"
-        );
+        let header =
+            include_str!("../../../operators/include/duckdb/hyleon/operators/lance/expr_ir.hpp");
         assert!(
             header.contains(&format!(
                 "kLanceExprIrMaxNestingDepth = {};",

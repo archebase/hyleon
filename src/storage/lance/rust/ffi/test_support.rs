@@ -23,7 +23,7 @@ pub const FIELD_METADATA_KEY: &str = "hyleon.test.field_key";
 pub const FIELD_METADATA_VALUE: &str = "field_value";
 
 pub fn header_integer_constant(name: &str) -> Option<i64> {
-    include_str!("../../include/duckdb/hyleon/storage/lance/ffi/lance_ffi.hpp")
+    include_str!("../../../include/duckdb/hyleon/storage/lance/ffi/lance_ffi.hpp")
         .lines()
         .find_map(|line| {
             let mut fields = line.split(['=', ';', ',']).map(str::trim);

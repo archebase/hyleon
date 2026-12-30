@@ -11,7 +11,7 @@ target_include_directories(
     "${CMAKE_SOURCE_DIR}/src/common/include"
     "${CMAKE_SOURCE_DIR}/src/metadata/include"
     "${CMAKE_SOURCE_DIR}/src/pgwire/include"
-    "${CMAKE_SOURCE_DIR}/src/storage/lance/include"
+    "${CMAKE_SOURCE_DIR}/src/storage/include"
     "${HYLEON_DUCKDB_INCLUDE_DIR}")
 
 target_link_libraries(hyleon PRIVATE duckdb hyleon_pgwire hyleon_common)
