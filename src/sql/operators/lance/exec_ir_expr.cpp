@@ -191,9 +191,6 @@ bool TryEncodeLiteral(const Value& v, string& out) {
   }
 }
 
-bool TryEncodeExecExpr(const ExecIrExprScope& scope, const Expression& expr, int64_t depth,
-                       const ExecIrExprSink& sink);
-
 bool TryEncodeBinaryExpr(const ExecIrExprScope& scope,
                          const vector<unique_ptr<Expression>>& children, const string& op_name,
                          int64_t depth, const ExecIrExprSink& sink) {

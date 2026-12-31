@@ -12,6 +12,7 @@
 #include "duckdb.h"
 #include "duckdb.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
+// NOLINTBEGIN(cppcoreguidelines-owning-memory, cppcoreguidelines-no-malloc)
 using namespace ::hyleon::c_api;
 using namespace ::hyleon::pgwire;
 
@@ -30,7 +31,7 @@ int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out
         duckdb_prepared_statement statement = nullptr;
         bool truncate_statement = false;
         {
-          std::lock_guard<std::mutex> lock(state->mutex);
+          std::lock_guard<std::mutex> const lock(state->mutex);
           if (state->closed.load(std::memory_order_acquire)) {
             RecordError(state, err, "hyleon_prepare: the connection is closed");
             return 1;
@@ -46,7 +47,8 @@ int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out
             truncate_scope.emplace(*context, truncate_statement);
           }
           if (duckdb_prepare(handle->connection, sql, &statement) == DuckDBError) {
-            const char* text = statement != nullptr ? duckdb_prepare_error(statement) : nullptr;
+            const char* const text =
+                statement != nullptr ? duckdb_prepare_error(statement) : nullptr;
             RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_prepare", text));
             if (statement != nullptr) {
               duckdb_destroy_prepare(&statement);
@@ -152,7 +154,7 @@ int hyleon_execute_prepared(hyleon_prepared* prepared, hyleon_result** out, char
         }
         auto* result = new hyleon_result();
         result->state = prepared->state;
-        std::lock_guard<std::mutex> lock(state->mutex);
+        std::lock_guard<std::mutex> const lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_execute_prepared: the connection is closed");
           delete result;
@@ -169,7 +171,7 @@ int hyleon_execute_prepared(hyleon_prepared* prepared, hyleon_result** out, char
           truncate_scope.emplace(*context, prepared->truncate_statement);
         }
         if (duckdb_execute_prepared(prepared->statement, &result->result) == DuckDBError) {
-          const char* text = duckdb_result_error(&result->result);
+          const char* const text = duckdb_result_error(&result->result);
           RecordError(state, err,
                       ::hyleon::c_api::OperationErrorText("hyleon_execute_prepared", text));
           duckdb_destroy_result(&result->result);
@@ -182,3 +184,4 @@ int hyleon_execute_prepared(hyleon_prepared* prepared, hyleon_result** out, char
       });
 }
 }
+// NOLINTEND(cppcoreguidelines-owning-memory, cppcoreguidelines-no-malloc)

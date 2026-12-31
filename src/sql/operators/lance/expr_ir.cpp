@@ -134,10 +134,6 @@ void EncodeComparisonOp(ExpressionType type, uint8_t& out) {
   }
 }
 
-void EncodeUpdateExprNode(const LogicalGet& scan_get, const LanceScanBindData& scan_bind,
-                          const LogicalOperator& expression_scope, const Expression& expr,
-                          int64_t depth, string& out);
-
 const Expression& ChildExpr(const vector<unique_ptr<Expression>>& children, idx_t index,
                             const char* message) {
   if (index >= children.size()) {

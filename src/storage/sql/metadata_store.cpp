@@ -9,7 +9,7 @@
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/metadata/metadata_write_policy.hpp"
 
-#include <time.h>
+#include <time.h>  // NOLINT(modernize-deprecated-headers)
 #include <cstdint>
 #include <ctime>
 #include <iomanip>

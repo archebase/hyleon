@@ -182,7 +182,7 @@ int hyleon_authenticate(hyleon_handle* handle, const char* role, const char* pas
           RecordError(state, err, "hyleon_authenticate: handle, role and password are required");
           return 1;
         }
-        std::lock_guard<std::mutex> lock(state->mutex);
+        std::lock_guard<std::mutex> const lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_authenticate: the connection is closed");
           return 1;
@@ -211,7 +211,7 @@ int hyleon_authenticate(hyleon_handle* handle, const char* role, const char* pas
         RoleRecord found;
         try {
           {
-            AdminGuard guard(*context);
+            AdminGuard const guard(*context);
             if (!FindRole(*connection, role_name, found)) {
               if (CountRoles(*connection) != 0) {
                 throw std::runtime_error("28000: role \"" + role_name + "\" does not exist");
@@ -233,7 +233,7 @@ int hyleon_authenticate(hyleon_handle* handle, const char* role, const char* pas
                                      role_name + "\"");
           }
           {
-            AdminGuard guard(*context);
+            AdminGuard const guard(*context);
             InstallIdentityMacros(*connection, role_name);
             InstallEmbeddedCatalogCompatibility(*connection, *context, role_name);
           }

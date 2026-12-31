@@ -10,6 +10,7 @@
 #include "detail/hyleon_abi_internal.hpp"
 #include "duckdb.h"
 #include "duckdb.hpp"
+// NOLINTBEGIN(cppcoreguidelines-owning-memory, cppcoreguidelines-no-malloc, cppcoreguidelines-pro-bounds-pointer-arithmetic)
 using namespace ::hyleon::c_api;
 
 #ifndef HYLEON_SDK_VERSION
@@ -25,6 +26,11 @@ hyleon_handle* hyleon_open(const char* db_path_or_null, int threads, const char*
     duckdb_config config = nullptr;
     struct ConfigGuard {
       duckdb_config* config;
+      explicit ConfigGuard(duckdb_config* c) : config(c) {}
+      ConfigGuard(const ConfigGuard&) = delete;
+      ConfigGuard& operator=(const ConfigGuard&) = delete;
+      ConfigGuard(ConfigGuard&&) = delete;
+      ConfigGuard& operator=(ConfigGuard&&) = delete;
       ~ConfigGuard() {
         if (*config != nullptr) {
           duckdb_destroy_config(config);
@@ -55,7 +61,7 @@ hyleon_handle* hyleon_open(const char* db_path_or_null, int threads, const char*
     }
 
     std::unique_ptr<hyleon_handle> handle(new hyleon_handle());
-    const char* path =
+    const char* const path =
         (db_path_or_null != nullptr && db_path_or_null[0] != '\0') ? db_path_or_null : nullptr;
     char* open_error = nullptr;
     if (duckdb_open_ext(path, &handle->database, config, &open_error) == DuckDBError) {
@@ -101,7 +107,7 @@ int hyleon_execute_setup(hyleon_handle* handle, const char* sql, char** err) {
           RecordError(state, err, "hyleon_execute_setup: handle and sql are required");
           return 1;
         }
-        std::lock_guard<std::mutex> lock(state->mutex);
+        std::lock_guard<std::mutex> const lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_execute_setup: the connection is closed");
           return 1;
@@ -111,10 +117,10 @@ int hyleon_execute_setup(hyleon_handle* handle, const char* sql, char** err) {
           RecordError(state, err, "hyleon_execute_setup: the connection has no context");
           return 1;
         }
-        AdminGuard guard(*context);
+        AdminGuard const guard(*context);
         duckdb_result result = {};
         if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
-          const char* text = duckdb_result_error(&result);
+          const char* const text = duckdb_result_error(&result);
           RecordError(state, err,
                       ::hyleon::c_api::OperationErrorText("hyleon_execute_setup", text));
           duckdb_destroy_result(&result);
@@ -140,7 +146,7 @@ int hyleon_query_begin_setup(hyleon_handle* handle, const char* sql, hyleon_resu
         }
         auto* result = new hyleon_result();
         result->state = handle->state;
-        std::lock_guard<std::mutex> lock(state->mutex);
+        std::lock_guard<std::mutex> const lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_query_begin_setup: the connection is closed");
           delete result;
@@ -152,9 +158,9 @@ int hyleon_query_begin_setup(hyleon_handle* handle, const char* sql, hyleon_resu
           delete result;
           return 1;
         }
-        AdminGuard guard(*context);
+        AdminGuard const guard(*context);
         if (duckdb_query(handle->connection, sql, &result->result) == DuckDBError) {
-          const char* text = duckdb_result_error(&result->result);
+          const char* const text = duckdb_result_error(&result->result);
           RecordError(state, err,
                       ::hyleon::c_api::OperationErrorText("hyleon_query_begin_setup", text));
           duckdb_destroy_result(&result->result);
@@ -172,7 +178,7 @@ const char* hyleon_version(void) {
     static std::once_flag once;
     static std::string version;
     std::call_once(once, [] {
-      const char* engine = duckdb_library_version();
+      const char* const engine = duckdb_library_version();
       version = std::string("hyleon/") + HYLEON_SDK_VERSION + " duckdb/" +
                 (engine != nullptr ? engine : "unknown");
     });
@@ -193,3 +199,4 @@ void hyleon_string_free(char* text) {
   GuardAbiVoid([&]() { std::free(text); });
 }
 }
+// NOLINTEND(cppcoreguidelines-owning-memory, cppcoreguidelines-no-malloc, cppcoreguidelines-pro-bounds-pointer-arithmetic)

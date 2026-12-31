@@ -1,4 +1,3 @@
-#include "../catalog/catalog_helpers.hpp"
 #include "../catalog/catalog_state.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"

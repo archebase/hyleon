@@ -166,7 +166,8 @@ int64_t MetadataWrites<Backend>::ClaimUnownedObjects(Backend& backend, int64_t o
     auto catalogs = backend.Read(kListUnownedCatalogIds, {}, "list unowned catalogs");
     auto schemas = backend.Read(kListUnownedSchemaIds, {}, "list unowned schemas");
     auto tables = backend.Read(kListUnownedTableIds, {}, "list unowned tables");
-    claimed = static_cast<int64_t>(catalogs.Rows() + schemas.Rows() + tables.Rows());
+    claimed = static_cast<int64_t>(catalogs.Rows()) + static_cast<int64_t>(schemas.Rows()) +
+              static_cast<int64_t>(tables.Rows());
     (void)backend.ExecuteWrite("claim unowned catalogs", kClaimUnownedCatalog,
                                {ParamNumber(owner_id)});
     (void)backend.ExecuteWrite("claim unowned schemas", kClaimUnownedSchema,

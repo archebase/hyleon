@@ -46,7 +46,6 @@ namespace hyleon::sql {
 using hyleon::extension::CopyOptionTable;
 using hyleon::media::AllocOrThrow;
 using hyleon::media::AvPacketPtr;
-using hyleon::media::CheckAv;
 using hyleon::media::H264FirstNalOfType;
 using hyleon::media::H264NalPayload;
 using hyleon::media::H264NalUnit;

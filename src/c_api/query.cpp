@@ -13,6 +13,7 @@
 #include "duckdb.h"
 #include "duckdb.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
+// NOLINTBEGIN(cppcoreguidelines-owning-memory, cppcoreguidelines-no-malloc)
 using namespace ::hyleon::c_api;
 using namespace ::hyleon::pgwire;
 
@@ -27,7 +28,7 @@ int hyleon_execute(hyleon_handle* handle, const char* sql, char** err) {
           RecordError(state, err, "hyleon_execute: handle and sql are required");
           return 1;
         }
-        std::lock_guard<std::mutex> lock(state->mutex);
+        std::lock_guard<std::mutex> const lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_execute: the connection is closed");
           return 1;
@@ -44,7 +45,7 @@ int hyleon_execute(hyleon_handle* handle, const char* sql, char** err) {
                                  ::hyleon::pgwire::ResolveTruncateStatement(*context, sql));
         }
         if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
-          const char* text = duckdb_result_error(&result);
+          const char* const text = duckdb_result_error(&result);
           RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_execute", text));
           duckdb_destroy_result(&result);
           return 1;
@@ -68,7 +69,7 @@ int hyleon_query_begin(hyleon_handle* handle, const char* sql, hyleon_result** o
         }
         auto* result = new hyleon_result();
         result->state = handle->state;
-        std::lock_guard<std::mutex> lock(state->mutex);
+        std::lock_guard<std::mutex> const lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_query_begin: the connection is closed");
           delete result;
@@ -86,7 +87,7 @@ int hyleon_query_begin(hyleon_handle* handle, const char* sql, hyleon_result** o
                                  ::hyleon::pgwire::ResolveTruncateStatement(*context, sql));
         }
         if (duckdb_query(handle->connection, sql, &result->result) == DuckDBError) {
-          const char* text = duckdb_result_error(&result->result);
+          const char* const text = duckdb_result_error(&result->result);
           RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_query_begin", text));
           duckdb_destroy_result(&result->result);
           delete result;
@@ -126,7 +127,7 @@ int hyleon_result_next_batch(hyleon_result* result, struct ArrowSchema** out_sch
         }
         duckdb_data_chunk chunk = duckdb_fetch_chunk(result->result);
         if (chunk == nullptr) {
-          const char* text = duckdb_result_error(&result->result);
+          const char* const text = duckdb_result_error(&result->result);
           result->finished = true;
           if (text != nullptr) {
             RecordError(state, err,
@@ -209,3 +210,4 @@ void hyleon_result_destroy(hyleon_result* result) {
   });
 }
 }
+// NOLINTEND(cppcoreguidelines-owning-memory, cppcoreguidelines-no-malloc)

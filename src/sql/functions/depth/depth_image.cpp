@@ -46,14 +46,7 @@ using hyleon::media::AllocOrThrow;
 using hyleon::media::AvCodecContextPtr;
 using hyleon::media::AvFramePtr;
 using hyleon::media::AvPacketPtr;
-using hyleon::media::AvReceiveStatus;
-using hyleon::media::CheckAv;
-using hyleon::media::CheckAvCodec;
-using hyleon::media::CheckDecodedPixelBudget;
-using hyleon::media::ConfigureFFmpegLogging;
 using hyleon::media::GuardAvCallback;
-using hyleon::media::ReceiveFrame;
-using hyleon::media::ReceivePacket;
 using std::string;
 
 constexpr std::array<char, 8> kAbdepth1Magic = {'A', 'B', 'D', 'E', 'P', 'T', 'H', '1'};

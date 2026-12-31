@@ -39,16 +39,7 @@ using namespace hyleon::types;
 namespace hyleon::sql {
 
 using hyleon::media::AllocOrThrow;
-using hyleon::media::AvioFile;
 using hyleon::media::AvPacketPtr;
-using hyleon::media::AvReadStatus;
-using hyleon::media::FormatContextState;
-using hyleon::media::FormatFFmpegError;
-using hyleon::media::NextPacket;
-using hyleon::media::OpenFormatContext;
-using hyleon::media::ReadAvioFile;
-using hyleon::media::SeekAvioFile;
-using hyleon::media::SeekFormatStart;
 
 namespace {
 

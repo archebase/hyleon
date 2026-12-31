@@ -129,6 +129,10 @@ class PostgresMetadataStore final : public MetadataStoreDelegates<PostgresMetada
 public:
   explicit PostgresMetadataStore(const MetadataConfig& config);
   ~PostgresMetadataStore() override;
+  PostgresMetadataStore(const PostgresMetadataStore&) = delete;
+  PostgresMetadataStore& operator=(const PostgresMetadataStore&) = delete;
+  PostgresMetadataStore(PostgresMetadataStore&&) = delete;
+  PostgresMetadataStore& operator=(PostgresMetadataStore&&) = delete;
   HYLEON_METADATA_STORE_COMMON_PUBLIC_DECLARATIONS
 
 private:

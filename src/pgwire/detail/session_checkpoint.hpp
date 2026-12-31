@@ -97,11 +97,11 @@ namespace hyleon::pgwire {
 
 using namespace ::hyleon::common;
 
-bool IsCheckpointFunction(std::string_view name) {
+inline bool IsCheckpointFunction(std::string_view name) {
   return EqualFold(name, "checkpoint") || EqualFold(name, "force_checkpoint");
 }
 
-bool FunctionExpressionIsCheckpoint(const duckdb::ParsedExpression& expression) {
+inline bool FunctionExpressionIsCheckpoint(const duckdb::ParsedExpression& expression) {
   if (expression.GetExpressionClass() != duckdb::ExpressionClass::FUNCTION) {
     return false;
   }
@@ -113,7 +113,7 @@ bool QueryNodeRunsCheckpoint(const duckdb::QueryNode& node);
 
 bool RunsCheckpointMaintenance(const duckdb::SQLStatement& statement);
 
-bool ExpressionRunsCheckpoint(const duckdb::ParsedExpression& expression) {
+inline bool ExpressionRunsCheckpoint(const duckdb::ParsedExpression& expression) {
   if (expression.GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY) {
     const auto& subquery = expression.Cast<duckdb::SubqueryExpression>();
     if (subquery.Subquery() != nullptr && subquery.Subquery()->node != nullptr &&
@@ -129,20 +129,20 @@ bool ExpressionRunsCheckpoint(const duckdb::ParsedExpression& expression) {
                              [](const auto* child) { return ExpressionRunsCheckpoint(*child); });
 }
 
-bool ExpressionsRunCheckpoint(
+inline bool ExpressionsRunCheckpoint(
     const duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>>& expressions) {
   return std::ranges::any_of(expressions, [](const auto& expression) {
     return expression != nullptr && ExpressionRunsCheckpoint(*expression);
   });
 }
 
-bool UpdateSetInfoRunsCheckpoint(const duckdb::UpdateSetInfo* info) {
+inline bool UpdateSetInfoRunsCheckpoint(const duckdb::UpdateSetInfo* info) {
   return info != nullptr &&
          ((info->condition != nullptr && ExpressionRunsCheckpoint(*info->condition)) ||
           ExpressionsRunCheckpoint(info->expressions));
 }
 
-bool TableRefRunsCheckpoint(const duckdb::TableRef& ref) {
+inline bool TableRefRunsCheckpoint(const duckdb::TableRef& ref) {
   switch (ref.type) {
     case duckdb::TableReferenceType::TABLE_FUNCTION: {
       const auto& table_function = ref.Cast<duckdb::TableFunctionRef>();
@@ -190,7 +190,7 @@ bool TableRefRunsCheckpoint(const duckdb::TableRef& ref) {
   }
 }
 
-bool ModifiersRunCheckpoint(const duckdb::QueryNode& node) {
+inline bool ModifiersRunCheckpoint(const duckdb::QueryNode& node) {
   for (const auto& modifier : node.modifiers) {
     if (modifier == nullptr) {
       continue;
@@ -220,7 +220,7 @@ bool ModifiersRunCheckpoint(const duckdb::QueryNode& node) {
   return false;
 }
 
-bool CTEMapRunsCheckpoint(const duckdb::QueryNode& node) {
+inline bool CTEMapRunsCheckpoint(const duckdb::QueryNode& node) {
   for (const auto& entry : node.cte_map.map) {
     if (entry.second != nullptr && entry.second->query_node != nullptr &&
         QueryNodeRunsCheckpoint(*entry.second->query_node)) {
@@ -230,13 +230,13 @@ bool CTEMapRunsCheckpoint(const duckdb::QueryNode& node) {
   return false;
 }
 
-bool MergeActionsRunCheckpoint(const duckdb::MergeIntoAction& action) {
+inline bool MergeActionsRunCheckpoint(const duckdb::MergeIntoAction& action) {
   return (action.condition != nullptr && ExpressionRunsCheckpoint(*action.condition)) ||
          UpdateSetInfoRunsCheckpoint(action.update_info.get()) ||
          ExpressionsRunCheckpoint(action.expressions);
 }
 
-bool QueryNodeRunsCheckpoint(const duckdb::QueryNode& node) {
+inline bool QueryNodeRunsCheckpoint(const duckdb::QueryNode& node) {
   if (CTEMapRunsCheckpoint(node) || ModifiersRunCheckpoint(node)) {
     return true;
   }
@@ -323,7 +323,7 @@ bool QueryNodeRunsCheckpoint(const duckdb::QueryNode& node) {
   }
 }
 
-bool RunsCheckpointMaintenance(const duckdb::SQLStatement& statement) {
+inline bool RunsCheckpointMaintenance(const duckdb::SQLStatement& statement) {
   switch (statement.type) {
     case duckdb::StatementType::CALL_STATEMENT: {
       const auto& call = statement.Cast<duckdb::CallStatement>();
@@ -388,7 +388,7 @@ bool RunsCheckpointMaintenance(const duckdb::SQLStatement& statement) {
   }
 }
 
-bool StatementCopiesToServerFile(const duckdb::SQLStatement& statement) {
+inline bool StatementCopiesToServerFile(const duckdb::SQLStatement& statement) {
   if (statement.type == duckdb::StatementType::COPY_STATEMENT) {
     const auto& copy = statement.Cast<duckdb::CopyStatement>();
     return copy.info != nullptr && !copy.info->is_from && !copy.info->file_path.empty();
@@ -400,7 +400,8 @@ bool StatementCopiesToServerFile(const duckdb::SQLStatement& statement) {
   return false;
 }
 
-const duckdb::PreparedStatementData* PreparedDataOf(const duckdb::PreparedStatement& handle) {
+inline const duckdb::PreparedStatementData* PreparedDataOf(
+    const duckdb::PreparedStatement& handle) {
   if (handle.TryGetContext() == nullptr) {
     return nullptr;
   }
@@ -412,12 +413,12 @@ const duckdb::PreparedStatementData* PreparedDataOf(const duckdb::PreparedStatem
   return entry->second.get();
 }
 
-const duckdb::SQLStatement* UnboundStatement(const duckdb::PreparedStatement& handle) {
+inline const duckdb::SQLStatement* UnboundStatement(const duckdb::PreparedStatement& handle) {
   const duckdb::PreparedStatementData* const data = PreparedDataOf(handle);
   return data != nullptr ? data->unbound_statement.get() : nullptr;
 }
 
-bool OperatorRunsCheckpoint(const duckdb::PhysicalOperator& op) {
+inline bool OperatorRunsCheckpoint(const duckdb::PhysicalOperator& op) {
   if (op.type == duckdb::PhysicalOperatorType::TABLE_SCAN) {
     const auto& scan = op.Cast<duckdb::PhysicalTableScan>();
     const auto& definition = scan.function.GetDefinition();
@@ -440,7 +441,7 @@ bool OperatorRunsCheckpoint(const duckdb::PhysicalOperator& op) {
                              [](const auto* child) { return OperatorRunsCheckpoint(*child); });
 }
 
-bool BoundStatementRunsCheckpoint(const duckdb::PreparedStatement& handle) {
+inline bool BoundStatementRunsCheckpoint(const duckdb::PreparedStatement& handle) {
   const duckdb::PreparedStatementData* const data = PreparedDataOf(handle);
   return data != nullptr && data->physical_plan != nullptr &&
          OperatorRunsCheckpoint(data->physical_plan->Root());

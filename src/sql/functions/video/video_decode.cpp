@@ -26,23 +26,8 @@ namespace hyleon::sql {
 
 using hyleon::media::AllocOrThrow;
 using hyleon::media::AvFramePtr;
-using hyleon::media::AvioBytes;
 using hyleon::media::AvPacketPtr;
-using hyleon::media::AvReadStatus;
-using hyleon::media::AvReceiveStatus;
-using hyleon::media::CheckAvCodec;
-using hyleon::media::ConfigureFFmpegLogging;
-using hyleon::media::ConvertFrameToPackedPlane;
-using hyleon::media::EncodeFrameToMjpeg;
-using hyleon::media::FormatContextState;
-using hyleon::media::FormatFFmpegError;
-using hyleon::media::NextPacket;
 using hyleon::media::OpenDecoder;
-using hyleon::media::OpenFormatContext;
-using hyleon::media::PlaneFormat;
-using hyleon::media::ReadAvioBytes;
-using hyleon::media::ReceiveFrame;
-using hyleon::media::SeekAvioBytes;
 
 namespace {
 

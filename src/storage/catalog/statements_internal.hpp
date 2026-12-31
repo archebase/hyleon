@@ -191,7 +191,7 @@ void EnsureSubtreeDatasetsReadable(ClientContext& context, const string& catalog
                                    const std::vector<SubtreeTableRow>& rows,
                                    const string& object_phrase, const string& object_name);
 void EnsureNotPartiallyPurged(const string& purge_started_at, const string& object_phrase,
-                              const string& object_name, const string& purge_started);
+                              const string& object_name, const string& purge_statement);
 bool DatasetPathExists(ClientContext& context, const string& path);
 void RemoveSubtreeDatasets(ClientContext& context, const string& catalog_location,
                            const std::vector<SubtreeTableRow>& rows);

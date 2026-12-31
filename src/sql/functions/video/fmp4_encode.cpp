@@ -37,14 +37,8 @@ using hyleon::media::AvCodecContextPtr;
 using hyleon::media::AvFramePtr;
 using hyleon::media::AvIOContextPtr;
 using hyleon::media::AvPacketPtr;
-using hyleon::media::AvReceiveStatus;
 using hyleon::media::AvSwsContextPtr;
-using hyleon::media::CheckAv;
-using hyleon::media::CheckAvCodec;
-using hyleon::media::CheckedFrameBytes;
-using hyleon::media::ConfigureFFmpegLogging;
 using hyleon::media::GuardAvCallback;
-using hyleon::media::ReceivePacket;
 
 namespace {
 

@@ -14,6 +14,7 @@
 #include "hyleon/hyleon.h"
 #include "hyleon/pgwire/session_identity.hpp"
 
+// NOLINTBEGIN(cppcoreguidelines-owning-memory, cppcoreguidelines-no-malloc, cppcoreguidelines-pro-type-reinterpret-cast, bugprone-empty-catch)
 struct hyleon_handle_state {
   duckdb_arrow_options arrow_options = nullptr;
   std::string last_error;
@@ -23,6 +24,8 @@ struct hyleon_handle_state {
   hyleon_handle_state() = default;
   hyleon_handle_state(const hyleon_handle_state&) = delete;
   hyleon_handle_state& operator=(const hyleon_handle_state&) = delete;
+  hyleon_handle_state(hyleon_handle_state&&) = delete;
+  hyleon_handle_state& operator=(hyleon_handle_state&&) = delete;
   ~hyleon_handle_state() {
     if (arrow_options != nullptr) {
       duckdb_destroy_arrow_options(&arrow_options);
@@ -38,6 +41,8 @@ struct hyleon_handle {
   hyleon_handle() = default;
   hyleon_handle(const hyleon_handle&) = delete;
   hyleon_handle& operator=(const hyleon_handle&) = delete;
+  hyleon_handle(hyleon_handle&&) = delete;
+  hyleon_handle& operator=(hyleon_handle&&) = delete;
   ~hyleon_handle() {
     if (connection != nullptr) {
       duckdb_disconnect(&connection);
@@ -97,7 +102,7 @@ inline void RecordSuccessWithSlot(hyleon_handle_state* state, char** err) {
 template <class BODY>
 void GuardAbiVoid(BODY&& body) {
   try {
-    body();
+    std::forward<BODY>(body)();
   } catch (...) {
   }
 }
@@ -121,7 +126,7 @@ FALLBACK AbiBoundary(const char* operation, hyleon_handle_state* state, char** e
 template <class FALLBACK, class BODY>
 auto GuardAbiQuiet(FALLBACK failure, BODY&& body) -> decltype(body()) {
   try {
-    return body();
+    return std::forward<BODY>(body)();
   } catch (...) {
     return failure;
   }
@@ -130,7 +135,7 @@ auto GuardAbiQuiet(FALLBACK failure, BODY&& body) -> decltype(body()) {
 inline std::string TakeErrorMessage(duckdb_error_data error_data) {
   std::string message;
   if (duckdb_error_data_has_error(error_data)) {
-    const char* text = duckdb_error_data_message(error_data);
+    const char* const text = duckdb_error_data_message(error_data);
     if (text != nullptr) {
       message = text;
     }
@@ -181,11 +186,11 @@ int BindParameter(hyleon_prepared* prepared, const char* operation, uint64_t ind
           return 1;
         }
         hyleon_handle_state* const state = prepared->state.get();
-        std::lock_guard<std::mutex> lock(state->mutex);
+        std::lock_guard<std::mutex> const lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           return RefuseBind(state, operation, "the connection is closed");
         }
-        const BindOutcome outcome = bind(state, prepared->statement, index);
+        const BindOutcome outcome = std::forward<BIND>(bind)(state, prepared->statement, index);
         if (outcome.refused) {
           return 1;
         }
@@ -230,6 +235,8 @@ public:
 
   AdminGuard(const AdminGuard&) = delete;
   AdminGuard& operator=(const AdminGuard&) = delete;
+  AdminGuard(AdminGuard&&) = delete;
+  AdminGuard& operator=(AdminGuard&&) = delete;
 
   ~AdminGuard() {
     if (identity_ != nullptr) {
@@ -253,3 +260,4 @@ inline bool IsAuthenticated(hyleon_handle* handle) {
 }
 
 }
+// NOLINTEND(cppcoreguidelines-owning-memory, cppcoreguidelines-no-malloc, cppcoreguidelines-pro-type-reinterpret-cast, bugprone-empty-catch)

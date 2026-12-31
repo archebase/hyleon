@@ -114,8 +114,6 @@ public:
   }
 
   struct GlobalState final : public GlobalSinkState {
-    mutex lock;
-
     LanceRestNamespaceConfig namespace_config;
     string table_name;
     string writer_mode;

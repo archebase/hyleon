@@ -53,7 +53,6 @@ bool DropMaterializedEntry(CatalogSet& set, CatalogTransaction transaction, cons
                            optional_ptr<CatalogEntry> replaced_entry);
 void InvalidateMaterializedTableEntry(ClientContext& context, SchemaCatalogEntry& schema,
                                       const Identifier& table_name);
-void ClearAllPendingCatalogEntries(transaction_t txid);
 void ApplyPendingCatalogDrops(ClientContext& context, transaction_t txid);
 void ApplyPendingCatalogAlters(ClientContext& context, transaction_t txid);
 void ApplyPendingCatalogRenames(ClientContext& context, transaction_t txid);
