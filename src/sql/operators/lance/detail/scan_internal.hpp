@@ -31,7 +31,7 @@ namespace hyleon::sql {
 
 using namespace ::duckdb;
 
-inline constexpr column_t kLanceColumnIdentifierRowId = UINT64_C(9223372036854775900);
+inline constexpr column_t kLanceColumnIdentifierRowId = uint64_t{9223372036854775900ULL};
 
 inline constexpr const char* kLanceRowidPointLookupError =
     "Lance point lookup requires non-negative integer rowid/_rowid values";

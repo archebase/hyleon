@@ -33,6 +33,12 @@ struct MockHttpRequest {
   std::string body;
 };
 
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
 inline void IgnoreSigpipe() {
 #ifdef SIGPIPE
   if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
@@ -90,7 +96,7 @@ inline void WriteResponse(int fd, std::string_view response) {
   size_t written = 0;
   while (written < response.size()) {
     const auto count =
-        send(fd, response.substr(written).data(), response.size() - written, MSG_NOSIGNAL);
+        send(fd, response.substr(written).data(), response.size() - written, kSendFlags);
     if (count <= 0) {
       return;
     }

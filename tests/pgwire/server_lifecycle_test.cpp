@@ -1,7 +1,11 @@
 #include <arpa/inet.h>
+#if defined(__linux__)
 #include <asm-generic/socket.h>
 #include <bits/types.h>
 #include <bits/types/struct_timeval.h>
+#else
+#include <sys/time.h>
+#endif
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/resource.h>
@@ -20,6 +24,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <string>
@@ -49,11 +54,21 @@ using ::hyleon::testing::RunningServer;
 using ::hyleon::testing::SqlStateBeforeDisconnect;
 using ::hyleon::testing::WaitForActiveConnections;
 
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
 int Connect(uint16_t port) {
   const int client = ::socket(AF_INET, SOCK_STREAM, 0);
   if (client < 0) {
     return -1;
   }
+#if defined(SO_NOSIGPIPE)
+  const int no_sigpipe = 1;
+  (void)::setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_port = htons(port);
@@ -73,7 +88,7 @@ bool SendAll(int fd, const std::string& data) {
   size_t sent = 0;
   while (sent < data.size()) {
     const ssize_t result =
-        ::send(fd, std::string_view(data).substr(sent).data(), data.size() - sent, MSG_NOSIGNAL);
+        ::send(fd, std::string_view(data).substr(sent).data(), data.size() - sent, kSendFlags);
     if (result <= 0) {
       return false;
     }
@@ -138,6 +153,7 @@ std::string StartupWithOptions(const std::string& options) {
 }
 
 int CountOpenFileDescriptors() {
+#if defined(__linux__)
   int count = 0;
   std::error_code error;
   for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", error)) {
@@ -146,6 +162,21 @@ int CountOpenFileDescriptors() {
   }
   REQUIRE_FALSE(error);
   return count;
+#else
+  rlimit limit{};
+  REQUIRE((::getrlimit(RLIMIT_NOFILE, &limit) == 0));
+  rlim_t upper = limit.rlim_cur;
+  if (upper == RLIM_INFINITY || upper > static_cast<rlim_t>(65536)) {
+    upper = static_cast<rlim_t>(65536);
+  }
+  int count = 0;
+  for (int fd = 0; fd < static_cast<int>(upper); ++fd) {
+    if (::fcntl(fd, F_GETFD) != -1) {
+      count++;
+    }
+  }
+  return count;
+#endif
 }
 
 struct DescriptorLimit {

@@ -1,12 +1,15 @@
 #include "hyleon/pgwire/server.hpp"
 
+#if defined(__linux__)
 #include <asm-generic/socket.h>
+#include <sys/poll.h>
+#else
+#include <poll.h>
+#endif
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -275,6 +278,12 @@ void PgWireServer::PrepareClientSocket(int client_fd) {
   if (::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) != 0) {
     LogServerDiagnostic("could not set TCP_NODELAY on a client socket: ", ErrnoText());
   }
+#if defined(SO_NOSIGPIPE)
+  int no_sigpipe = 1;
+  if (::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) != 0) {
+    LogServerDiagnostic("could not set SO_NOSIGPIPE on a client socket: ", ErrnoText());
+  }
+#endif
 }
 
 bool PgWireServer::RegisterConnection(int client_fd, uint64_t& connection_id) {

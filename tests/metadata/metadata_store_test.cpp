@@ -1,9 +1,14 @@
 #include "hyleon/metadata/metadata_store.hpp"
+#if defined(__linux__)
+#include <bits/types/idtype_t.h>
+#include <bits/types/siginfo_t.h>
 #include <bits/waitflags.h>
 #include <sched.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#endif
 #include <algorithm>
-#include <csignal>
-#include <cstdlib>
 #include "detail/ddl.hpp"
 #include "detail/failure.hpp"
 #include "detail/format.hpp"
@@ -46,7 +51,6 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <spawn.h>
-#include <sys/wait.h>
 #endif
 #include <unistd.h>
 #include "catch.hpp"
@@ -480,6 +484,7 @@ std::string SelfExecutable() {
 }
 
 constexpr int kHolderRefusedRegistry = 70;
+constexpr int kSigKill = 9;
 
 constexpr auto kHolderDeadline = std::chrono::seconds(120);
 
@@ -513,7 +518,7 @@ public:
 
   ~HeldRegistry() {
     if (pid_ > 0) {
-      kill(pid_, SIGKILL);
+      (void)::syscall(SYS_kill, pid_, kSigKill);
       int status = 0;
       (void)waitpid(pid_, &status, 0);
     }
@@ -537,10 +542,11 @@ private:
         ready_written_ = true;
         return;
       }
-      int status = 0;
-      if (waitpid(pid_, &status, WNOHANG) == pid_) {
+      siginfo_t info{};
+      if (::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG) == 0 &&
+          info.si_pid == pid_) {
         pid_ = -1;
-        DescribeExit(status);
+        DescribeExit(info);
         return;
       }
       if (std::chrono::steady_clock::now() >= deadline) {
@@ -552,18 +558,18 @@ private:
     }
   }
 
-  void DescribeExit(int status) {
+  void DescribeExit(const siginfo_t& info) {
     const std::string reported = ReportedFailure();
-    if (WIFSIGNALED(status)) {
-      failure_ = "the holder was killed by signal " + std::to_string(WTERMSIG(status)) +
+    if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
+      failure_ = "the holder was killed by signal " + std::to_string(info.si_status) +
                  " before it wrote " + ready_.string() + Reported(reported);
       return;
     }
-    if (WEXITSTATUS(status) == kHolderRefusedRegistry) {
+    if (info.si_status == kHolderRefusedRegistry) {
       failure_ = "the holder was refused the registry" + Reported(reported);
       return;
     }
-    failure_ = "the holder exited with code " + std::to_string(WEXITSTATUS(status)) +
+    failure_ = "the holder exited with code " + std::to_string(info.si_status) +
                " before it wrote " + ready_.string() + Reported(reported);
   }
 

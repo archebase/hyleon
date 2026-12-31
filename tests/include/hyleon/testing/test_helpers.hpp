@@ -8,8 +8,12 @@
 
 #include <unistd.h>
 
+#include <fcntl.h>
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -243,16 +247,45 @@ inline void Run(duckdb::Connection& connection, const std::string& sql) {
   }
 }
 
+inline std::vector<std::pair<std::string, int>> OpenFileDescriptorEntries(std::error_code& error) {
+  std::vector<std::pair<std::string, int>> entries;
+  error.clear();
+#if defined(__linux__)
+  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", error)) {
+    const std::string name = entry.path().filename().string();
+    int fd = 0;
+    const std::string_view view(name);
+    const auto parsed = std::from_chars(view.begin(), view.end(), fd);
+    if (parsed.ec != std::errc() || parsed.ptr != view.end()) {
+      continue;
+    }
+    entries.emplace_back(name, fd);
+  }
+#else
+  rlimit limit{};
+  if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+    error.assign(errno, std::generic_category());
+    return entries;
+  }
+  rlim_t upper = limit.rlim_cur;
+  if (upper == RLIM_INFINITY || upper > static_cast<rlim_t>(65536)) {
+    upper = static_cast<rlim_t>(65536);
+  }
+  for (int fd = 0; fd < static_cast<int>(upper); ++fd) {
+    if (::fcntl(fd, F_GETFD) != -1) {
+      entries.emplace_back(std::to_string(fd), fd);
+    }
+  }
+#endif
+  return entries;
+}
+
 inline int CountOpenFileDescriptors() {
   std::error_code error;
-  int count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", error)) {
-    (void)entry;
-    count++;
-  }
-  INFO("reading /proc/self/fd failed: " << error.message());
+  const auto entries = OpenFileDescriptorEntries(error);
+  INFO("reading open file descriptors failed: " << error.message());
   REQUIRE_FALSE(error);
-  return count;
+  return static_cast<int>(entries.size());
 }
 
 class OpenDescriptors {
@@ -287,29 +320,12 @@ public:
 
 private:
   std::vector<std::pair<std::string, int>> Entries() {
-    std::vector<std::pair<std::string, int>> entries;
-    error_.clear();
-    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", error_)) {
-      const std::string name = entry.path().filename().string();
-      int fd = 0;
-      const std::string_view view(name);
-      const auto parsed = std::from_chars(view.begin(), view.end(), fd);
-      if (parsed.ec != std::errc() || parsed.ptr != view.end()) {
-        continue;
-      }
-      entries.emplace_back(name, fd);
-    }
-    return entries;
+    return OpenFileDescriptorEntries(error_);
   }
 
   [[nodiscard]] static int Read() {
     std::error_code error;
-    int count = 0;
-    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", error)) {
-      (void)entry;
-      count++;
-    }
-    return count;
+    return static_cast<int>(OpenFileDescriptorEntries(error).size());
   }
 
   int baseline_ = 0;

@@ -54,7 +54,7 @@ inline std::optional<T> TestConfigValue(std::string_view section, std::string_vi
     return std::nullopt;
   }
   if (const auto parsed = value->value_exact<T>()) {
-    return *parsed;
+    return parsed;
   }
   throw std::runtime_error(TestConfigPath().string() + ": " + std::string(section) + "." +
                            std::string(key) + " has the wrong type");

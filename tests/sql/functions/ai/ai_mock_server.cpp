@@ -4,8 +4,12 @@
 #include "hyleon/common/text/numeric_text.hpp"
 #include "hyleon/testing/http_mock_server.hpp"
 
+#if defined(__linux__)
 #include <asm-generic/socket.h>
 #include <bits/types/struct_timeval.h>
+#else
+#include <sys/time.h>
+#endif
 #include <sys/socket.h>
 #include <array>
 

@@ -1,6 +1,11 @@
 #pragma once
 
+#if defined(__linux__)
+#include <asm-generic/socket.h>
+#include <sys/poll.h>
+#else
 #include <poll.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 #include <algorithm>
@@ -31,6 +36,12 @@ inline constexpr size_t kMaxStartupOptionName = 63;
 inline constexpr size_t kCopyDataChunkSize = static_cast<size_t>(64) * 1024;
 inline constexpr std::string_view kScramSha256Mechanism = "SCRAM-SHA-256";
 inline constexpr std::chrono::milliseconds kAcceptResourceBackoff(10);
+
+#if defined(MSG_NOSIGNAL)
+inline constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+inline constexpr int kSendFlags = 0;
+#endif
 
 class SocketHandle {
 public:
@@ -100,7 +111,7 @@ inline bool WriteAll(int fd, const char* data, size_t size, int timeout_ms) {
     if (!WaitForSocket(fd, POLLOUT, timeout_ms)) {
       return false;
     }
-    const ssize_t result = ::send(fd, buffer.subspan(written).data(), size - written, MSG_NOSIGNAL);
+    const ssize_t result = ::send(fd, buffer.subspan(written).data(), size - written, kSendFlags);
     if (result < 0) {
       if (errno == EINTR) {
         continue;

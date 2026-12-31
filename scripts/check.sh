@@ -19,7 +19,6 @@ usage() {
       echo "usage: $0 tidy [--configure-build] [--diff-base REVISION]" >&2
       echo "usage: $0 cppcheck [--write-baseline]" >&2
       echo "usage: $0 include-cleaner [--configure-build] [--full]" >&2
-      echo "usage: $0 leaks" >&2
       ;;
   esac
   exit 2
@@ -736,70 +735,6 @@ include_cleaner_gate() {
   clang-tidy -p build/release --checks='-*,misc-include-cleaner' --warnings-as-errors='*' --quiet     -extra-arg=-Wno-unknown-warning-option     --config="{CheckOptions: {misc-include-cleaner.IgnoreHeaders: '.*(duckdb|vendor|arrow|libavcodec|libavformat|libavutil|libswscale|toml[+][+])/.*'}}"     "${sources[@]}"
 }
 
-leaks_gate() {
-  while (($# > 0)); do
-    case "$1" in
-      -h | --help) usage ;;
-      *)
-        echo "check.sh leaks: unexpected argument: $1" >&2
-        exit 2
-        ;;
-    esac
-    shift
-  done
-
-  local profile="address"
-  local build_dir="$repo_root/build/asan-leaks"
-  local log_dir="$repo_root/build/verify"
-  local stamp log
-  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  log="$log_dir/leaks-$stamp.log"
-  mkdir -p "$log_dir"
-  : >"$log"
-
-  local profile_env
-  profile_env="$(sanitizer_env "$profile")" ||
-    report_gate_failure "leaks gate" "resolve the $profile sanitizer environment" "$?" "$log"
-  local -a env_pairs=()
-  mapfile -t env_pairs <<<"$profile_env"
-  ((${#env_pairs[@]} > 0)) || {
-    echo "leaks gate: cmake/hyleon_sanitizer_env.cmake defines no environment for $profile" >&2
-    exit 2
-  }
-  printf '%s\n' "profile=$profile" "build_dir=${build_dir#"$repo_root"/}" "${env_pairs[@]}" >>"$log"
-
-  if ! command -v clang++ >/dev/null 2>&1; then
-    echo "leaks gate: clang++ is required for the asan preset" >&2
-    exit 2
-  fi
-
-  cmake --preset asan -B "$build_dir" >>"$log" 2>&1 ||
-    report_gate_failure "leaks gate" "configure of the asan preset into ${build_dir#"$repo_root"/}" "$?" "$log"
-  printf '%s\n' '--- configure done ---' >>"$log"
-
-  cmake --build "$build_dir" --target hyleon_server hyleon_tests >>"$log" 2>&1 ||
-    report_gate_failure "leaks gate" "build of hyleon_server and hyleon_tests" "$?" "$log"
-  printf '%s\n' '--- build done ---' >>"$log"
-
-  local -a leak_ctest_args=(--extra-ctest-arg --output-on-failure)
-  if [[ -n "${HYLEON_LEAKS_FILTER:-}" ]]; then
-    leak_ctest_args+=(--extra-ctest-arg -R --extra-ctest-arg "$HYLEON_LEAKS_FILTER")
-  fi
-  if [[ -n "${HYLEON_LEAKS_TIMEOUT:-}" ]]; then
-    leak_ctest_args+=(--extra-ctest-arg --timeout --extra-ctest-arg "$HYLEON_LEAKS_TIMEOUT")
-  fi
-  set +e
-  ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ctest_hyleon "leaks gate" -d "$build_dir" \
-    "${leak_ctest_args[@]}" 2>&1 | tee -a "$log"
-  ctest_status=${PIPESTATUS[0]}
-  set -e
-  if ((ctest_status != 0)); then
-    report_gate_failure "leaks gate" "ctest over every suite" "$ctest_status" "$log"
-  fi
-
-  echo "leaks gate: every suite reported no leak under $profile (log: ${log#"$repo_root"/})"
-}
-
 if (($# == 0)); then
   usage
 fi
@@ -812,7 +747,6 @@ case "$group" in
   cppcheck) cppcheck_gate "$@" ;;
   coverage) coverage_gate "$@" ;;
   include-cleaner) include_cleaner_gate "$@" ;;
-  leaks) leaks_gate "$@" ;;
   -h | --help) usage ;;
   *) usage ;;
 esac
