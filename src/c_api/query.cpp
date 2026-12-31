@@ -37,20 +37,18 @@ int hyleon_execute(hyleon_handle* handle, const char* sql, char** err) {
           RecordError(state, err, "hyleon_execute: authentication is required");
           return 1;
         }
-        duckdb_result result = {};
+        QueryResultGuard result;
         duckdb::ClientContext* const context = ContextOf(handle);
         std::optional<::hyleon::pgwire::TruncateStatementScope> truncate_scope;
         if (context != nullptr) {
           truncate_scope.emplace(*context,
                                  ::hyleon::pgwire::ResolveTruncateStatement(*context, sql));
         }
-        if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
-          const char* const text = duckdb_result_error(&result);
+        if (duckdb_query(handle->connection, sql, result.Get()) == DuckDBError) {
+          const char* const text = duckdb_result_error(result.Get());
           RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_execute", text));
-          duckdb_destroy_result(&result);
           return 1;
         }
-        duckdb_destroy_result(&result);
         RecordSuccess(state);
         return 0;
       });
@@ -67,17 +65,14 @@ int hyleon_query_begin(hyleon_handle* handle, const char* sql, hyleon_result** o
           RecordError(state, err, "hyleon_query_begin: handle, sql and out are required");
           return 1;
         }
-        auto* result = new hyleon_result();
-        result->state = handle->state;
+        PendingResult result(handle->state);
         std::lock_guard<std::mutex> const lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_query_begin: the connection is closed");
-          delete result;
           return 1;
         }
         if (!IsAuthenticated(handle)) {
           RecordError(state, err, "hyleon_query_begin: authentication is required");
-          delete result;
           return 1;
         }
         duckdb::ClientContext* const context = ContextOf(handle);
@@ -86,15 +81,13 @@ int hyleon_query_begin(hyleon_handle* handle, const char* sql, hyleon_result** o
           truncate_scope.emplace(*context,
                                  ::hyleon::pgwire::ResolveTruncateStatement(*context, sql));
         }
-        if (duckdb_query(handle->connection, sql, &result->result) == DuckDBError) {
-          const char* const text = duckdb_result_error(&result->result);
+        if (duckdb_query(handle->connection, sql, &result.Get()->result) == DuckDBError) {
+          const char* const text = duckdb_result_error(&result.Get()->result);
           RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_query_begin", text));
-          duckdb_destroy_result(&result->result);
-          delete result;
           return 1;
         }
         RecordSuccess(state);
-        *out = result;
+        *out = result.Release();
         return 0;
       });
 }

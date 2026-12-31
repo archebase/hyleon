@@ -152,17 +152,14 @@ int hyleon_execute_prepared(hyleon_prepared* prepared, hyleon_result** out, char
           RecordError(state, err, "hyleon_execute_prepared: prepared and out are required");
           return 1;
         }
-        auto* result = new hyleon_result();
-        result->state = prepared->state;
+        PendingResult result(prepared->state);
         std::lock_guard<std::mutex> const lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_execute_prepared: the connection is closed");
-          delete result;
           return 1;
         }
         if (prepared->handle == nullptr || !IsAuthenticated(prepared->handle)) {
           RecordError(state, err, "hyleon_execute_prepared: authentication is required");
-          delete result;
           return 1;
         }
         duckdb::ClientContext* const context = ContextOf(prepared->handle);
@@ -170,16 +167,14 @@ int hyleon_execute_prepared(hyleon_prepared* prepared, hyleon_result** out, char
         if (context != nullptr) {
           truncate_scope.emplace(*context, prepared->truncate_statement);
         }
-        if (duckdb_execute_prepared(prepared->statement, &result->result) == DuckDBError) {
-          const char* const text = duckdb_result_error(&result->result);
+        if (duckdb_execute_prepared(prepared->statement, &result.Get()->result) == DuckDBError) {
+          const char* const text = duckdb_result_error(&result.Get()->result);
           RecordError(state, err,
                       ::hyleon::c_api::OperationErrorText("hyleon_execute_prepared", text));
-          duckdb_destroy_result(&result->result);
-          delete result;
           return 1;
         }
         RecordSuccess(state);
-        *out = result;
+        *out = result.Release();
         return 0;
       });
 }
