@@ -207,9 +207,6 @@ public:
   }
 
 private:
-  // The token views point into this string. It must outlive them and be stored
-  // before tokenizing: moving a std::string with the small-string optimization
-  // would leave views into the old buffer.
   std::unique_ptr<std::string> sql_;
   SqlTokens tokens_;
 };

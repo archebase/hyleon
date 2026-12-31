@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# PostgreSQL on macOS aborts with "postmaster became multithreaded during startup" when the
-# process locale is not fixed; the test database is always initialized with the C locale.
 export LC_ALL=C
 export LANG=C
 

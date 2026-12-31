@@ -50,8 +50,6 @@ using hyleon::pgwire::testing::TwoColumns;
 using hyleon::testing::ReadFile;
 
 #if defined(__APPLE__)
-// /proc does not exist on macOS. The sealed system volume is read-only even for
-// root, so a temp file cannot be created there either.
 constexpr const char* kUnwritableTempDirectory = "/System/Library";
 #else
 constexpr const char* kUnwritableTempDirectory = "/proc";

@@ -145,9 +145,6 @@ Session::CopyOutcome Session::CopyInFromFile(const CopyRequest& statement,
     const std::streamsize read = file.gcount();
     const int read_error = errno;
     const auto requested = static_cast<std::streamsize>(chunk.size());
-    // libc++ reports a directory read as EOF plus failbit, not badbit. errno is
-    // the only portable way to tell that read failure apart from a real end of
-    // file.
     if (file.bad() || (file.fail() && !file.eof()) || (read < requested && read_error != 0)) {
       ReportError(sqlstate::IO_ERROR,
                   "could not read the COPY data from \"" + statement.path + "\"", sink);

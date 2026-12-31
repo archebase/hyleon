@@ -112,9 +112,6 @@ std::vector<double> SelectQuantiles(const std::vector<double>& values, size_t co
                                     const std::vector<double>& qs) {
   const bool sort_all = count <= kQuantileSortThreshold;
   std::vector<double> ordered(values);
-  // NaN has no position under the default comparison; order it after every
-  // number so sorting and nth_element agree across standard library
-  // implementations.
   const auto less = [](double left, double right) {
     if (std::isnan(left)) {
       return false;

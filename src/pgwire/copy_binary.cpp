@@ -145,9 +145,6 @@ private:
     if (static_cast<size_t>(in_->gcount()) == size) {
       return ReadStatus::Ok;
     }
-    // libc++ reports a directory read as EOF plus failbit, not badbit. errno is
-    // the only portable way to tell that read failure apart from a real end of
-    // file.
     if (in_->bad() || read_error != 0) {
       return ReadStatus::IoError;
     }

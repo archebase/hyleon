@@ -44,8 +44,6 @@ find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-  # A fully static DuckDB/Lance server exceeds the compact-unwind and repeated-library limits that
-  # Apple ld warns about. Both warnings are expected for this link shape and do not affect output.
   add_link_options("-Wl,-no_warn_duplicate_libraries" "-Wl,-no_warn_eh_frame_too_large")
 endif()
 

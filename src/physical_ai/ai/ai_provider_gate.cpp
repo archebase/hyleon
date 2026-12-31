@@ -27,9 +27,6 @@ struct GateEntry {
   std::shared_ptr<AIProviderGate> gate;
 };
 
-// libc++ does not provide the C++20 atomic<shared_ptr> specialization yet, so
-// keep the same interface with a mutex-protected shared_ptr where the
-// specialization is missing.
 class FastEntry {
 public:
   [[nodiscard]] std::shared_ptr<GateEntry> Load() const {
