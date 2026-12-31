@@ -182,6 +182,17 @@ LanceIndexListQueryState& IndexListState(ClientContext& context) {
       "hyleon_index_list_state");
 }
 
+const vector<vector<Value>>& IndexListRows(ClientContext& context, bool table_mode) {
+  auto& state = IndexListState(context);
+  return table_mode ? state.TableRows(context) : state.IndexRows(context);
+}
+
+void ConfigureIndexScalarFunction(ScalarFunction& function) {
+  function.SetStability(FunctionStability::VOLATILE);
+  function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+  function.SetFallible();
+}
+
 optional<idx_t> LanceIndexTextColumn(const string& field, bool table_mode) {
   if (table_mode) {
     if (field == "catalog_name") {
@@ -277,14 +288,10 @@ ScalarFunction MakeLanceIndexCountFunction(const char* name, bool table_mode) {
                           [table_mode](DataChunk& args, ExpressionState& state, Vector& result) {
                             (void)args;
                             auto& context = state.GetContext();
-                            const auto& rows = table_mode
-                                                   ? IndexListState(context).TableRows(context)
-                                                   : IndexListState(context).IndexRows(context);
+                            const auto& rows = IndexListRows(context, table_mode);
                             result.SetValue(0, Value::BIGINT(static_cast<int64_t>(rows.size())));
                           });
-  function.SetStability(FunctionStability::VOLATILE);
-  function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-  function.SetFallible();
+  ConfigureIndexScalarFunction(function);
   return function;
 }
 
@@ -293,8 +300,7 @@ ScalarFunction MakeLanceIndexTextFunction(const char* name, bool table_mode) {
       Identifier(name), {LogicalType::BIGINT, LogicalType::VARCHAR}, LogicalType::VARCHAR,
       [table_mode](DataChunk& args, ExpressionState& state, Vector& result) {
         auto& context = state.GetContext();
-        const auto& rows = table_mode ? IndexListState(context).TableRows(context)
-                                      : IndexListState(context).IndexRows(context);
+        const auto& rows = IndexListRows(context, table_mode);
         for (idx_t row = 0; row < args.size(); row++) {
           const auto index = args.GetValue(0, row);
           const auto field = args.GetValue(1, row);
@@ -312,9 +318,7 @@ ScalarFunction MakeLanceIndexTextFunction(const char* name, bool table_mode) {
           result.SetValue(row, rows[static_cast<size_t>(idx)][*column]);
         }
       });
-  function.SetStability(FunctionStability::VOLATILE);
-  function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-  function.SetFallible();
+  ConfigureIndexScalarFunction(function);
   return function;
 }
 
@@ -323,8 +327,7 @@ ScalarFunction MakeLanceIndexBigintFunction(const char* name, bool table_mode) {
       Identifier(name), {LogicalType::BIGINT, LogicalType::VARCHAR}, LogicalType::BIGINT,
       [table_mode](DataChunk& args, ExpressionState& state, Vector& result) {
         auto& context = state.GetContext();
-        const auto& rows = table_mode ? IndexListState(context).TableRows(context)
-                                      : IndexListState(context).IndexRows(context);
+        const auto& rows = IndexListRows(context, table_mode);
         for (idx_t row = 0; row < args.size(); row++) {
           const auto index = args.GetValue(0, row);
           const auto field = args.GetValue(1, row);
@@ -347,9 +350,7 @@ ScalarFunction MakeLanceIndexBigintFunction(const char* name, bool table_mode) {
           }
         }
       });
-  function.SetStability(FunctionStability::VOLATILE);
-  function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-  function.SetFallible();
+  ConfigureIndexScalarFunction(function);
   return function;
 }
 
@@ -362,8 +363,7 @@ ScalarFunction MakeLanceIndexFragmentsFunction(const char* name, bool table_mode
       Identifier(name), std::move(arguments), LogicalType::LIST(LogicalType::BIGINT),
       [table_mode](DataChunk& args, ExpressionState& state, Vector& result) {
         auto& context = state.GetContext();
-        const auto& rows = table_mode ? IndexListState(context).TableRows(context)
-                                      : IndexListState(context).IndexRows(context);
+        const auto& rows = IndexListRows(context, table_mode);
         for (idx_t row = 0; row < args.size(); row++) {
           const auto index = args.GetValue(0, row);
           if (index.IsNull()) {
@@ -387,9 +387,7 @@ ScalarFunction MakeLanceIndexFragmentsFunction(const char* name, bool table_mode
           result.SetValue(row, rows[static_cast<size_t>(idx)][*column]);
         }
       });
-  function.SetStability(FunctionStability::VOLATILE);
-  function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-  function.SetFallible();
+  ConfigureIndexScalarFunction(function);
   return function;
 }
 
