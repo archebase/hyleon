@@ -3864,6 +3864,19 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
   store.AbortPreparedTransaction("tx-coord-reserve-a");
   store.PrepareTableWrite("tx-coord-reserve-b", write_commit, reserve_b);
   store.AbortPreparedTransaction("tx-coord-reserve-b");
+  {
+    ::hyleon::metadata::TransactionParticipant const promote{
+        table_id, 8, 8, "/tmp/txn-coord/t1.lance", false, "", "append_only"};
+    ::hyleon::metadata::TransactionParticipant const reserve_c{
+        table_id, 8, 8, "/tmp/txn-coord/t1.lance", false, "", "base_write"};
+    store.PrepareTableWrite("tx-coord-promote", write_commit, promote);
+    store.PrepareTableWrite("tx-coord-reserve-c", write_commit, reserve_c);
+    REQUIRE_THROWS_AS(store.SetParticipantWriteMode("tx-coord-promote", table_id, "base_write"),
+                      ::hyleon::metadata::MetadataError);
+    store.AbortPreparedTransaction("tx-coord-reserve-c");
+    store.SetParticipantWriteMode("tx-coord-promote", table_id, "base_write");
+    store.AbortPreparedTransaction("tx-coord-promote");
+  }
   ::hyleon::metadata::TransactionParticipant const stale{
       table_id, 7, 7, "/tmp/txn-coord/t1.lance", false, "", "base_write"};
   store.PrepareTableWrite("tx-coord-stale", write_commit, stale);
