@@ -1,4 +1,5 @@
 #include "detail/command_tag.hpp"
+#include "detail/copy_start.hpp"
 #include "hyleon/pgwire/session.hpp"
 #include "hyleon/pgwire/statement_text.hpp"
 
@@ -58,17 +59,9 @@ std::unique_ptr<CopyInWriter> StartCopyInWriter(duckdb::Connection& connection,
 
 Session::CopyOutcome Session::TryStartCopyIn(std::string_view sql, bool extended,
                                              MessageSink& sink) {
-  CopyRequest statement;
-  CopyError error;
-  const CopyParseOutcome outcome = ParseCopyStatement(sql, statement, error);
-  if (outcome == CopyParseOutcome::NotCopy) {
-    return CopyOutcome::NotCopy;
-  }
-  if (outcome == CopyParseOutcome::Rejected) {
-    ReportError(error.sqlstate, error.message, sink);
-    return CopyOutcome::Failed;
-  }
-  return StartCopyIn(statement, extended, sink);
+  return ParseAndStartCopy(
+      sql, [&](const CopyError& error) { ReportError(error.sqlstate, error.message, sink); },
+      [&](const CopyRequest& statement) { return StartCopyIn(statement, extended, sink); });
 }
 
 Session::CopyOutcome Session::TryStartCopy(const CopyRequest& parsed,
