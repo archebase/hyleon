@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "catch.hpp"
+
 using namespace ::hyleon::server;
 
 namespace {

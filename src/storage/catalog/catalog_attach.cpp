@@ -89,8 +89,8 @@
 using namespace hyleon::storage;
 using namespace hyleon::extension;
 using namespace ::hyleon::metadata;
-
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 class LanceDirectoryDefaultGenerator : public DefaultGenerator {

@@ -9,6 +9,7 @@
 #include "duckdb.hpp"
 #include "duckdb/hyleon_extension.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+
 using namespace hyleon::sql;
 using namespace ::hyleon::testing;
 

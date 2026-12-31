@@ -16,6 +16,7 @@
 #include "hyleon/sql/functions/mcap_source.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 bool FamilyOf(const McapTopic& topic, SampleTopic& out) {

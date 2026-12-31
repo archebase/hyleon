@@ -3,7 +3,9 @@
 #include "hyleon/media/ffmpeg_frame.hpp"
 #include "hyleon/media/ffmpeg_guard.hpp"
 #include "hyleon/media/ffmpeg_io.hpp"
+
 using namespace ::duckdb;
+
 extern "C" {
 #include <libavcodec/packet.h>
 #include <libavutil/frame.h>
@@ -20,6 +22,7 @@ extern "C" {
 #include <algorithm>
 #include <cstring>
 #include <unordered_map>
+
 using namespace hyleon::media;
 
 namespace hyleon::sql {

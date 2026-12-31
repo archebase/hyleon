@@ -16,6 +16,7 @@
 #include "hyleon/sql/functions/mcap_cache_expiry.hpp"
 #include "hyleon/sql/functions/mcap_source.hpp"
 #include "hyleon/storage/cache/object_cache_generation.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 

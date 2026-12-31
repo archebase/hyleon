@@ -6,9 +6,11 @@
 #include "duckdb/common/string_util.hpp"
 #include "hyleon/common/json/json_reader.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {
+
 using namespace ::duckdb;
 
 static constexpr const char* kAiFuncEval = "ai_eval";

@@ -12,6 +12,7 @@
 #include "duckdb/main/database.hpp"
 #include "hyleon/sql/functions/library_path.hpp"
 #include "hyleon/sql/parser/parser_extension_plan.hpp"
+
 using namespace ::duckdb;
 
 namespace hyleon::sql {

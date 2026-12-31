@@ -5,6 +5,7 @@
 #include <string>
 
 #include "catch.hpp"
+
 using namespace hyleon::storage;
 
 namespace {

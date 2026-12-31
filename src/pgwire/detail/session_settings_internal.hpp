@@ -19,7 +19,6 @@
 namespace hyleon::pgwire {
 
 using namespace ::hyleon::common;
-
 using SettingMap = std::map<std::string, std::string, std::less<>>;
 
 inline std::string DefaultValueFor(const SettingMap& defaults, std::string_view setting) {

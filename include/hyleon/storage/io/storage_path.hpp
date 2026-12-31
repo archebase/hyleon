@@ -7,6 +7,7 @@ namespace hyleon::storage {
 
 using duckdb::Path;
 using std::string;
+
 inline string JoinStoragePath(const string& root, const string& child) {
   if (root.empty()) {
     return child;

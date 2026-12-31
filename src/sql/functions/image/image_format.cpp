@@ -3,9 +3,10 @@
 #include <string_view>
 
 #include "hyleon/common/bytes/little_endian.hpp"
-using namespace ::hyleon::common;
 
+using namespace ::hyleon::common;
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 namespace {

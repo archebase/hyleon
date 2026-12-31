@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "hyleon/pgwire/security_observability.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace {

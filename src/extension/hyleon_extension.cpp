@@ -26,6 +26,7 @@
 #include "registration/quality_loader.hpp"
 #include "registration/stereo_loader.hpp"
 #include "registration/video_loader.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::auth;
 using namespace hyleon::extension;

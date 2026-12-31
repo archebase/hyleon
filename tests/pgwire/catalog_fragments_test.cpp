@@ -18,6 +18,7 @@
 #include "duckdb.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/storage/catalog/display.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;

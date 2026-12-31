@@ -41,8 +41,8 @@
 
 using namespace ::hyleon::common;
 using namespace ::hyleon::storage;
-
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 void LanceRequireDataset(void* dataset, const string& display_uri) {

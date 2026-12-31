@@ -28,11 +28,17 @@
 #include "catch.hpp"
 #include "copy_test_support.hpp"
 #include "pgwire_test_support.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::pgwire;
 
 namespace {
 
+using ::hyleon::pgwire::CopyError;
+using ::hyleon::pgwire::CopyParseOutcome;
+using ::hyleon::pgwire::CopyRequest;
+using ::hyleon::pgwire::CopyTargetColumn;
+using ::hyleon::pgwire::ParseCopyStatement;
 using ::hyleon::testing::BinaryCopyRecords;
 using ::hyleon::testing::CopyInSession;
 using ::hyleon::testing::CopyInto;
@@ -41,12 +47,6 @@ using ::hyleon::testing::RecordingSink;
 using ::hyleon::testing::SessionOptionsFor;
 using ::hyleon::testing::StartSession;
 using ::hyleon::testing::TwoColumns;
-
-using ::hyleon::pgwire::CopyError;
-using ::hyleon::pgwire::CopyParseOutcome;
-using ::hyleon::pgwire::CopyRequest;
-using ::hyleon::pgwire::CopyTargetColumn;
-using ::hyleon::pgwire::ParseCopyStatement;
 
 CopyRequest Parsed(const std::string& sql) {
   CopyRequest statement;

@@ -11,6 +11,7 @@
 
 #include "catch.hpp"
 #include "hyleon/pgwire/temp_file.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace {

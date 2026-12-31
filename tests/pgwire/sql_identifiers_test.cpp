@@ -14,6 +14,7 @@
 #include "pg_compat_fixture.hpp"
 #include "session_settings.hpp"
 #include "sql_escapes.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::pgwire;
 
@@ -28,7 +29,6 @@ using ::hyleon::testing::CatalogCompatFixture;
 using ::hyleon::testing::CopyInSession;
 using ::hyleon::testing::CopyInto;
 using ::hyleon::testing::Query;
-
 using CopyOptions = ::hyleon::pgwire::CopyOptions;
 using CopyTargetColumn = ::hyleon::pgwire::CopyTargetColumn;
 using CopyTempFiles = ::hyleon::pgwire::CopyTempFiles;

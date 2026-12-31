@@ -6,17 +6,18 @@
 #include <cstdint>
 
 namespace hyleon::sql {
-using duckdb::TreeRenderer;
 
 using duckdb::BaseTreeRenderer;
 using duckdb::ProfilingNode;
 using duckdb::RenderTree;
 using duckdb::RenderTreeNode;
+using duckdb::TreeRenderer;
 using duckdb::unique_ptr;
 using duckdb::Value;
 using duckdb::vector;
 using std::string;
 using std::unordered_map;
+
 class ExplainTreeRenderer : public TreeRenderer {
 public:
   void ToStreamInternal(RenderTree& root, BaseTreeRenderer& ss) override;

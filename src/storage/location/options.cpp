@@ -27,6 +27,7 @@
 #include <utility>
 
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 using namespace hyleon::storage;

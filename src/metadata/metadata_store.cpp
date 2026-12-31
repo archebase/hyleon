@@ -15,6 +15,7 @@
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/metadata/metadata_names.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::metadata {

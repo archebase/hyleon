@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+
 namespace duckdb {
 class LogicalAggregate;
 class LogicalGet;
@@ -21,6 +22,7 @@ using duckdb::LogicalProjection;
 using duckdb::unique_ptr;
 using duckdb::vector;
 using std::string;
+
 struct LanceScanBindData;
 
 struct LanceExecIRFilterInput {

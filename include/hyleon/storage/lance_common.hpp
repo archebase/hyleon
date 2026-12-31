@@ -19,6 +19,7 @@
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 
 namespace hyleon::storage {
+
 using duckdb::AlterInfo;
 using duckdb::ArrowArrayWrapper;
 using duckdb::ArrowScanGlobalState;
@@ -51,6 +52,7 @@ using hyleon::sql::LanceFilterIRBuildResult;
 using std::pair;
 using std::string;
 using std::unordered_map;
+
 class LanceTableEntry;
 struct LanceNamespaceTableConfig;
 }

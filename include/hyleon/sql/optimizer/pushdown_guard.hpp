@@ -3,6 +3,7 @@
 #include "duckdb.hpp"
 
 #include <functional>
+
 namespace duckdb {
 class Expression;
 }
@@ -13,6 +14,7 @@ using duckdb::Expression;
 using duckdb::LogicalType;
 using duckdb::vector;
 using std::string;
+
 enum class LancePushdownReject : uint8_t {
   NONE = 0,
   PARAMETER,

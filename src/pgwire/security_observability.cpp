@@ -12,6 +12,7 @@
 
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/pgwire/server_diagnostics.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {

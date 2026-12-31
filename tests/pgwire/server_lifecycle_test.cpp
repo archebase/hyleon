@@ -37,6 +37,7 @@
 #include "hyleon/pgwire/scram.hpp"
 #include "hyleon/pgwire/server.hpp"
 #include "pgwire_server_test_support.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::pgwire;
 

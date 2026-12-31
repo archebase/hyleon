@@ -10,6 +10,7 @@
 #include "hyleon/storage/lance_storage.hpp"
 
 namespace hyleon::sql {
+
 using hyleon::storage::LanceObjectLocation;
 
 struct McapRecord {

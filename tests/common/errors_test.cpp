@@ -12,8 +12,8 @@
 
 #include "catch.hpp"
 #include "duckdb/common/exception.hpp"
-using namespace ::hyleon::common;
 
+using namespace ::hyleon::common;
 using ::hyleon::common::DescribeCaughtException;
 using ::hyleon::common::DescribeCurrentException;
 using ::hyleon::common::DescribeFailure;

@@ -8,6 +8,7 @@
 #include "catch.hpp"
 #include "hyleon/pgwire/pg_compat.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace {

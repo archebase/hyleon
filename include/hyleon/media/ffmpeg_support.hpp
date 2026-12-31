@@ -6,6 +6,7 @@
 #include "hyleon/media/ffmpeg_io.hpp"
 
 namespace hyleon::media {
+
 using duckdb::InvalidInputException;
 
 struct DecoderOpenErrors {

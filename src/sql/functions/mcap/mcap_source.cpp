@@ -9,6 +9,7 @@
 #include "duckdb/common/exception.hpp"
 #include "hyleon/sql/functions/mcap_container.hpp"
 #include "hyleon/storage/lance_storage.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 

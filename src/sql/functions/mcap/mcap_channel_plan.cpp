@@ -15,6 +15,7 @@
 #include "hyleon/sql/functions/mcap_family_reader.hpp"
 #include "hyleon/sql/functions/mcap_function_common.hpp"
 #include "hyleon/sql/functions/mcap_source.hpp"
+
 using namespace ::duckdb;
 
 namespace hyleon::sql {

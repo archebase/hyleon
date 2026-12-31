@@ -2,7 +2,9 @@
 #include <array>
 #include "hyleon/media/ffmpeg_frame.hpp"
 #include "hyleon/media/ffmpeg_guard.hpp"
+
 using namespace ::duckdb;
+
 extern "C" {
 #include <libavcodec/codec.h>
 #include <libavcodec/codec_id.h>
@@ -34,6 +36,7 @@ extern "C" {
 #include <mutex>
 #include <span>
 #include <string_view>
+
 using namespace hyleon::media;
 using namespace hyleon::types;
 using namespace ::hyleon::common;

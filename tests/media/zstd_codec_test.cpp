@@ -4,6 +4,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "hyleon/media/zstd_codec.hpp"
+
 using namespace hyleon::media;
 
 namespace {

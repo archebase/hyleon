@@ -7,6 +7,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "hyleon/media/h264_nal.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::media;
 

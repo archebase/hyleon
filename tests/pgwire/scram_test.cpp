@@ -15,6 +15,7 @@
 
 #include "catch.hpp"
 #include "hyleon/common/text/base64.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::pgwire;
 

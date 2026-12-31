@@ -29,9 +29,10 @@
 #include <string_view>
 #include <thread>
 #include <utility>
-using namespace ::hyleon::common;
 
+using namespace ::hyleon::common;
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 namespace {

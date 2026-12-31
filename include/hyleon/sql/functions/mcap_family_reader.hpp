@@ -14,6 +14,7 @@
 #include "hyleon/sql/functions/mcap_episode.hpp"
 
 namespace hyleon::sql {
+
 using hyleon::storage::LanceObjectLocation;
 
 enum class SampleFamily : uint8_t { Image, CameraInfo, CompressedImage, Pose };

@@ -15,15 +15,16 @@
 #include "hyleon/types/hyleon_types.hpp"
 
 namespace hyleon::media {
+
+using duckdb::idx_t;
 using duckdb::InvalidInputException;
+using hyleon::types::ImageValue;
+using hyleon::types::kMono16Encoding;
 using hyleon::types::Mono16View;
 using hyleon::types::RequireDoubleCount;
 using hyleon::types::RequirePositiveImageShape;
-
-using duckdb::idx_t;
-using hyleon::types::ImageValue;
-using hyleon::types::kMono16Encoding;
 using std::string;
+
 [[nodiscard]] inline bool IsMono16Image(const ImageValue& image) {
   return image.encoding == kMono16Encoding;
 }

@@ -8,6 +8,7 @@
 #include "hyleon/common/failure/exception_classify.hpp"
 
 namespace hyleon::storage {
+
 using duckdb::FatalException;
 using hyleon::common::HyleonRethrowFatalAsFatal;
 

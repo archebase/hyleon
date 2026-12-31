@@ -3,6 +3,7 @@
 #include "hyleon/sql/functions/algorithm_framing.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 namespace {
 

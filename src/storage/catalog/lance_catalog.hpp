@@ -26,6 +26,7 @@
 #include "schema_entry.hpp"
 
 namespace hyleon::storage {
+
 using namespace ::duckdb;
 
 class LanceCatalog final : public DuckCatalog {

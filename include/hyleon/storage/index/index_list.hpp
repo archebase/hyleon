@@ -5,6 +5,7 @@
 namespace hyleon::storage {
 
 using duckdb::ExtensionLoader;
+
 void RegisterLanceIndexListFunctions(ExtensionLoader& loader);
 
 }

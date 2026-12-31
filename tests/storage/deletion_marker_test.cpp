@@ -12,15 +12,15 @@
 #include "catch.hpp"
 
 #include "hyleon/testing/plan_fixture.hpp"
+
 using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 
 namespace {
 
-using ::hyleon::testing::PlanFixture;
-
 using duckdb::Connection;
 using ::hyleon::storage::LanceStorageLocationMarkedForDeletion;
+using ::hyleon::testing::PlanFixture;
 
 void WriteFile(const std::filesystem::path& path, const std::string& content) {
   std::filesystem::create_directories(path.parent_path());

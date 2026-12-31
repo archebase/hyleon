@@ -7,6 +7,7 @@
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "hyleon/extension/value_row_emitter.hpp"
+
 using namespace hyleon::extension;
 
 namespace {

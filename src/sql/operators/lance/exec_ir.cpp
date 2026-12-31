@@ -32,6 +32,7 @@
 #include <tuple>
 #include <utility>
 #include "detail/exec_ir_internal.hpp"
+
 using namespace ::duckdb;
 using namespace ::hyleon::common;
 

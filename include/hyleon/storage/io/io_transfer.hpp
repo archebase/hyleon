@@ -12,14 +12,15 @@
 #include "hyleon/common/bytes/little_endian.hpp"
 
 namespace hyleon::storage {
-using duckdb::IOException;
 
 using duckdb::FileFlags;
 using duckdb::FileHandle;
 using duckdb::FileSystem;
+using duckdb::IOException;
 using duckdb::unique_ptr;
 using hyleon::common::ByteRange;
 using std::string;
+
 inline void WriteAll(FileHandle& file, std::string_view bytes, std::string_view context) {
   idx_t written = 0;
   const auto size = static_cast<idx_t>(bytes.size());

@@ -28,6 +28,7 @@
 #include "hyleon/storage/lance_common.hpp"
 
 namespace hyleon::sql {
+
 using namespace ::duckdb;
 
 inline constexpr column_t kLanceColumnIdentifierRowId = UINT64_C(9223372036854775900);

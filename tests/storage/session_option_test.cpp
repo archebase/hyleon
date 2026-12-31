@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
 using namespace hyleon::storage;
 using namespace hyleon::extension;
 using namespace hyleon::sql;
@@ -24,12 +25,11 @@ using namespace ::hyleon::testing;
 
 namespace {
 
+using hyleon::extension::SessionOptionSpec;
 using ::hyleon::testing::Execute;
 using ::hyleon::testing::PlanFixture;
 using ::hyleon::testing::QueryRowsAsText;
 using ::hyleon::testing::SqlLiteral;
-
-using hyleon::extension::SessionOptionSpec;
 
 std::vector<SessionOptionSpec> AllSessionOptions() {
   std::vector<SessionOptionSpec> options;

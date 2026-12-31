@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "catch.hpp"
+
 using namespace ::hyleon::common;
 
 namespace {

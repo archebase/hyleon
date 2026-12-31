@@ -15,6 +15,7 @@
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "hyleon/common/failure/errors.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {

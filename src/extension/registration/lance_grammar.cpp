@@ -7,6 +7,7 @@
 #include "duckdb/parser/grammar_extension.hpp"
 
 #include <utility>
+
 using namespace ::duckdb;
 using namespace hyleon::sql;
 

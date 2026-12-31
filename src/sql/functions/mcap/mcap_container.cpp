@@ -21,6 +21,7 @@
 #include "hyleon/sql/functions/mcap_format.hpp"
 #include "hyleon/sql/functions/mcap_payload_reader.hpp"
 #include "hyleon/sql/functions/mcap_source.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::media;
 using namespace ::hyleon::common;

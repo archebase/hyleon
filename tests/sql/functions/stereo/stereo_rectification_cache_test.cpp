@@ -13,6 +13,7 @@
 #include "duckdb/main/query_result.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/types/hyleon_types.hpp"
+
 using namespace hyleon::types;
 using namespace ::hyleon::testing;
 

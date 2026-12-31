@@ -5,6 +5,7 @@
 namespace hyleon::sql {
 
 using std::string;
+
 struct DepthImage {
   uint32_t width = 0;
   uint32_t height = 0;

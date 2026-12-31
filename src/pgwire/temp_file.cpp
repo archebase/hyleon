@@ -16,6 +16,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "hyleon/common/text/hex.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {

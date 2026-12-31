@@ -14,18 +14,19 @@
 #include "hyleon/extension/integer_value.hpp"
 
 namespace hyleon::extension {
-using duckdb::InternalException;
-using duckdb::InvalidInputException;
-using duckdb::LogicalType;
 
 using duckdb::ClientContext;
 using duckdb::DBConfig;
 using duckdb::Identifier;
 using duckdb::idx_t;
+using duckdb::InternalException;
+using duckdb::InvalidInputException;
+using duckdb::LogicalType;
 using duckdb::LogicalTypeId;
 using duckdb::NumericCast;
 using duckdb::Value;
 using std::string;
+
 struct SessionOptionSpec {
   std::string_view name;
   LogicalTypeId type;

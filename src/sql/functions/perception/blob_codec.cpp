@@ -5,6 +5,7 @@
 
 #include "hyleon/media/ffmpeg_guard.hpp"
 #include "hyleon/media/zstd_codec.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::media;
 

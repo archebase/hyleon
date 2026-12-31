@@ -9,6 +9,7 @@
 #include "duckdb/common/exception.hpp"
 
 namespace hyleon::media {
+
 using duckdb::InvalidInputException;
 
 inline constexpr int kH264NalTypeSlice = 1;

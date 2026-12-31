@@ -8,13 +8,13 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+
 using namespace ::hyleon::testing;
 
 namespace {
 
-using ::hyleon::testing::PlanFixture;
-
 using duckdb::InvalidInputException;
+using ::hyleon::testing::PlanFixture;
 
 std::string NestedCast(duckdb::idx_t casts) {
   std::string expression = "id";

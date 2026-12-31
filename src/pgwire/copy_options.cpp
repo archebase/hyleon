@@ -17,6 +17,7 @@
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/text/identifier_char.hpp"
 #include "hyleon/common/text/numeric_text.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {

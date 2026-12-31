@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "catch.hpp"
+
 using namespace ::hyleon::testing;
 
 namespace hyleon::testing {

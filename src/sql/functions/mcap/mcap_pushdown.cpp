@@ -9,6 +9,7 @@
 #include "hyleon/sql/functions/mcap_chunk_windows.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 namespace {
 

@@ -13,6 +13,7 @@
 
 #include "catch.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+
 using namespace ::hyleon::common;
 
 #ifndef HYLEON_TEST_SOURCE_DIR

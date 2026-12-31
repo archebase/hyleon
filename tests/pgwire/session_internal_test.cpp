@@ -14,6 +14,7 @@
 #include "hyleon/pgwire/buffer.hpp"
 #include "hyleon/pgwire/protocol.hpp"
 #include "sql_escapes.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::pgwire;
 
@@ -24,7 +25,6 @@ using ::hyleon::pgwire::DecodeBackslashEscape;
 using ::hyleon::pgwire::DecodeSqlLiteral;
 using ::hyleon::pgwire::SqlLiteralKind;
 using ::hyleon::pgwire::UnquoteSettingValue;
-
 using Strings = std::vector<std::string>;
 using Views = std::vector<std::string_view>;
 
@@ -476,6 +476,7 @@ TEST_CASE("the unicode escapes decode and refuse the same forms",
 TEST_CASE("a server version number is read from its decimal parts",
           "[pgwire_session_internal][version]") {
   using ::hyleon::pgwire::ParseServerVersionNum;
+
   REQUIRE((ParseServerVersionNum("16") == 160000));
   REQUIRE((ParseServerVersionNum("16.0") == 160000));
   REQUIRE((ParseServerVersionNum("16.4") == 160004));
@@ -489,6 +490,7 @@ TEST_CASE("a server version number is read from its decimal parts",
 TEST_CASE("a server version part that does not fit fails instead of wrapping",
           "[pgwire_session_internal][version]") {
   using ::hyleon::pgwire::ParseServerVersionNum;
+
   REQUIRE((ParseServerVersionNum("4294967296.0") == 0));
   REQUIRE((ParseServerVersionNum("99999999999.0") == 0));
   REQUIRE((ParseServerVersionNum("16.4294967296") == 0));

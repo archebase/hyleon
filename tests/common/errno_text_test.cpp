@@ -4,6 +4,7 @@
 
 #include "catch.hpp"
 #include "hyleon/common/text/errno_text.hpp"
+
 using namespace ::hyleon::common;
 
 TEST_CASE("errno text names the error the code carries", "[pgwire_errno_text]") {

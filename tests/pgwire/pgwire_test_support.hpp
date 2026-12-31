@@ -14,6 +14,7 @@
 #include "duckdb.hpp"
 #include "hyleon/pgwire/binary.hpp"
 #include "hyleon/pgwire/session.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace hyleon::testing {

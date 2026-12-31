@@ -2,6 +2,7 @@
 #include "hyleon/storage/lance_common.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 bool LanceDatasetMemWalEnabled(void* dataset) {

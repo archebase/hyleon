@@ -10,12 +10,12 @@
 #include "duckdb/planner/expression.hpp"
 
 #include <cstdint>
+
 namespace duckdb {
 class TableCatalogEntry;
 }
 
 namespace hyleon::sql {
-using duckdb::TableFunctionData;
 
 using duckdb::ArrowSchemaWrapper;
 using duckdb::ArrowTableSchema;
@@ -25,10 +25,12 @@ using duckdb::LogicalType;
 using duckdb::optional_ptr;
 using duckdb::shared_ptr;
 using duckdb::TableCatalogEntry;
+using duckdb::TableFunctionData;
 using duckdb::unique_ptr;
 using duckdb::vector;
 using hyleon::storage::LanceDatasetCacheEntry;
 using std::string;
+
 struct LanceScanBindData : public TableFunctionData {
   string file_path;
   bool explain_verbose = false;

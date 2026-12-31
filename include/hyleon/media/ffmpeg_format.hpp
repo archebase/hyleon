@@ -5,6 +5,7 @@
 #include "hyleon/media/ffmpeg_io.hpp"
 
 namespace hyleon::media {
+
 using std::string;
 
 struct FormatContextState {

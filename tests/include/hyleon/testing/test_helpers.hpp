@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "catch.hpp"
+
 using namespace hyleon::sql;
 using namespace ::hyleon::common;
 

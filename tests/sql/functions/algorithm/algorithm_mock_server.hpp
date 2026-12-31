@@ -7,11 +7,13 @@
 #include <vector>
 
 #include "hyleon/testing/http_mock_server.hpp"
+
 using namespace ::hyleon::testing;
 
 namespace hyleon::testing {
 
 using MockGatewayAnswer = std::pair<int, std::string>;
+
 using MockGatewayHandler =
     std::function<MockGatewayAnswer(const std::string& path, const std::string& body)>;
 

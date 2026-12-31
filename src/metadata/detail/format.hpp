@@ -80,6 +80,7 @@ CatalogInfo ReadCatalogRow(Result& result, int64_t row) {
 template <class Result, class ReadRow>
 auto ReadRows(Result& result, ReadRow read_row) {
   using RowType = decltype(read_row(result, 0));
+
   const auto count = result.Rows();
   std::vector<RowType> rows;
   rows.reserve(static_cast<std::size_t>(count));

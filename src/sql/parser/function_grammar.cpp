@@ -10,9 +10,10 @@
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/sql/functions/function_statements.hpp"
 #include "hyleon/sql/parser/statement_grammar.hpp"
-using namespace ::hyleon::common;
 
+using namespace ::hyleon::common;
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 namespace {

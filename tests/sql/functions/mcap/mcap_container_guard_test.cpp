@@ -21,6 +21,7 @@
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 #include "mcap_test_support.hpp"
+
 using namespace hyleon::sql;
 using namespace ::hyleon::common;
 using namespace ::hyleon::testing;
@@ -879,6 +880,7 @@ namespace {
 void RequireRejectsCutPayloads(const std::string& payload) {
   using duckdb::InvalidInputException;
   using hyleon::sql::McapPayloadReader;
+
   for (size_t size = 0; size < 8; size++) {
     const std::string prefix(payload.begin(), payload.begin() + static_cast<std::ptrdiff_t>(size));
     REQUIRE_THROWS_AS(McapPayloadReader(prefix).U64(), InvalidInputException);

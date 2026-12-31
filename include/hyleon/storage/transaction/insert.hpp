@@ -2,7 +2,9 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/execution/physical_operator.hpp"
+
 namespace hyleon::storage {
+
 using duckdb::Catalog;
 using duckdb::ClientContext;
 using duckdb::LogicalInsert;
@@ -11,6 +13,7 @@ using duckdb::PhysicalOperator;
 using duckdb::PhysicalPlanGenerator;
 using duckdb::vector;
 using std::string;
+
 class LanceTableEntry;
 }
 namespace hyleon::metadata {

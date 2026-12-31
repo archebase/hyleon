@@ -11,6 +11,7 @@ namespace hyleon::sql {
 using duckdb::ClientContext;
 using duckdb::LogicalTypeId;
 using duckdb::Value;
+
 constexpr const char* kHyleonFunctionOptionDynamicLibraryPath = "hyleon_dynamic_library_path";
 constexpr const char* kHyleonFunctionOptionDefaultCatalog = "hyleon_default_catalog";
 

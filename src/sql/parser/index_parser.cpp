@@ -71,6 +71,7 @@ vector<string> StripMatchingColumnQualifier(const vector<string>& column_names,
     }
     if (matches) {
       using column_diff_t = vector<string>::difference_type;
+
       auto prefix_len_diff = NumericCast<column_diff_t>(prefix_len);
       return {column_names.begin() + prefix_len_diff, column_names.end()};
     }

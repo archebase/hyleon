@@ -1,7 +1,9 @@
 #include "hyleon/sql/functions/mp4_copy.hpp"
 #include "hyleon/media/ffmpeg_frame.hpp"
 #include "hyleon/media/ffmpeg_guard.hpp"
+
 using namespace ::duckdb;
+
 extern "C" {
 #include <libavcodec/codec_id.h>
 #include <libavcodec/defs.h>
@@ -34,6 +36,7 @@ extern "C" {
 #include "hyleon/pgwire/temp_file.hpp"
 #include "hyleon/storage/io/io_transfer.hpp"
 #include "hyleon/types/hyleon_types.hpp"
+
 using namespace hyleon::extension;
 using namespace hyleon::media;
 using namespace hyleon::storage;

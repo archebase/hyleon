@@ -9,6 +9,7 @@
 #include "write_roles.hpp"
 #include "write_table.hpp"
 #include "write_transaction.hpp"
+
 namespace hyleon::metadata {
 template <class Backend>
 struct TransactionLifecycle {

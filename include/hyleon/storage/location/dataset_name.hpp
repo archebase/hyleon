@@ -7,13 +7,14 @@
 #include <cstring>
 
 namespace hyleon::storage {
+
 using duckdb::CatalogException;
+using duckdb::idx_t;
 using duckdb::InternalException;
 using duckdb::InvalidInputException;
-
-using duckdb::idx_t;
 using duckdb::StringUtil;
 using std::string;
+
 static constexpr const char* kLanceDatasetDirectorySuffix = ".lance";
 
 inline idx_t LanceDatasetDirectorySuffixLength() {

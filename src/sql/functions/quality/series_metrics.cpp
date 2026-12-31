@@ -12,6 +12,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "hyleon/media/frame_rate.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::media;
 

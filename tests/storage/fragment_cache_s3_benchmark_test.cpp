@@ -15,6 +15,7 @@
 
 #include "catch.hpp"
 #include "hyleon/testing/test_config.hpp"
+
 using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 

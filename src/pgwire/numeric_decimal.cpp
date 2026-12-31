@@ -14,7 +14,6 @@
 namespace hyleon::pgwire {
 
 using TokenType = duckdb::SimplifiedTokenType;
-
 using namespace ::hyleon::common;
 
 int DecimalPrecision(std::string_view coefficient, int scale) {

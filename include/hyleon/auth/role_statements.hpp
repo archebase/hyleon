@@ -14,6 +14,7 @@ using duckdb::ExtensionLoader;
 using duckdb::ParserExtension;
 using duckdb::ParserExtensionParseData;
 using duckdb::unique_ptr;
+
 enum class HyleonRoleObjectKind : uint8_t { Catalog, Schema, Table };
 
 struct HyleonRoleParseData final : public ParserExtensionParseData {

@@ -7,6 +7,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "hyleon/extension/named_arguments.hpp"
+
 using namespace hyleon::extension;
 
 namespace {

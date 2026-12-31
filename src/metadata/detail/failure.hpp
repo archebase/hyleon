@@ -13,6 +13,7 @@
 #include <utility>
 
 using namespace ::hyleon::common;
+
 namespace hyleon::metadata {}
 using namespace ::hyleon::metadata;
 

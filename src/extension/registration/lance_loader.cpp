@@ -13,6 +13,7 @@
 #include "hyleon/storage/sql/analyze.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "lance_grammar.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 using namespace hyleon::extension;

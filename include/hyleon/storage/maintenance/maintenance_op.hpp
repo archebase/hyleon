@@ -6,6 +6,7 @@
 #include <cstdint>
 
 namespace hyleon::storage {
+
 using duckdb::InternalException;
 
 enum class LanceMaintenanceOp : uint8_t {

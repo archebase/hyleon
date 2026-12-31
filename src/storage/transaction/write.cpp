@@ -33,12 +33,14 @@
 #include <optional>
 #include <string>
 #include <utility>
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 using namespace hyleon::auth;
 using namespace hyleon::extension;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
+
 namespace hyleon::testing {
 void LanceWriteWarnReplacedVersionsLeft(::duckdb::ClientContext& context,
                                         const std::string& dataset_path,

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "hyleon/common/failure/errors.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {

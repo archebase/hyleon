@@ -11,6 +11,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::sql;

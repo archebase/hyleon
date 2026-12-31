@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <span>
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 using namespace ::hyleon::common;

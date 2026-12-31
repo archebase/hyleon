@@ -23,6 +23,7 @@
 #include "hyleon/storage/transaction/insert.hpp"
 
 namespace hyleon::storage {
+
 using namespace ::duckdb;
 
 struct LancePendingAppend {

@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "catch.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace {

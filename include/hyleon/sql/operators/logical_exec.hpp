@@ -4,12 +4,12 @@
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 
 namespace hyleon::sql {
-using duckdb::LogicalExtensionOperator;
 
 using duckdb::ClientContext;
 using duckdb::ColumnBinding;
 using duckdb::idx_t;
 using duckdb::InsertionOrderPreservingMap;
+using duckdb::LogicalExtensionOperator;
 using duckdb::LogicalOperator;
 using duckdb::LogicalType;
 using duckdb::PhysicalOperator;
@@ -18,6 +18,7 @@ using duckdb::TableIndex;
 using duckdb::unique_ptr;
 using duckdb::vector;
 using std::string;
+
 struct LogicalLanceExecBindings {
   TableIndex group_index;
   TableIndex aggregate_index;

@@ -5,6 +5,7 @@
 
 #include <exception>
 #include <string>
+
 using namespace ::hyleon::testing;
 
 namespace {

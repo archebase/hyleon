@@ -4,6 +4,7 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 

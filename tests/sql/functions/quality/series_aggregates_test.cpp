@@ -13,9 +13,11 @@
 #include "quality_test_support.hpp"
 
 namespace hyleon::sql {
+
 using duckdb::Allocator;
 using duckdb::CastPointerToValue;
 using duckdb::InvalidInputException;
+
 namespace {
 
 using ::hyleon::testing::ExactDouble;

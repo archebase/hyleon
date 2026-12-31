@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::types;

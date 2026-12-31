@@ -9,6 +9,7 @@
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
+
 using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 

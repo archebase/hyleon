@@ -28,6 +28,7 @@
 #include "hyleon/sql/functions/function_type_list.hpp"
 #include "hyleon/sql/functions/library_path.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 using namespace hyleon::extension;

@@ -9,6 +9,7 @@ namespace hyleon::sql {
 using hyleon::types::CameraInfoValue;
 using hyleon::types::ImageValue;
 using hyleon::types::PoseValue;
+
 struct DepthPoint {
   double x = 0;
   double y = 0;

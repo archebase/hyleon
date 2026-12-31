@@ -16,6 +16,7 @@
 #include "catch.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/testing/test_config.hpp"
+
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::testing;
 

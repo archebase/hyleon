@@ -21,6 +21,7 @@ namespace hyleon::pgwire {
 using hyleon::common::EqualFold;
 using hyleon::common::FoldAscii;
 using hyleon::common::TrimmedEnd;
+
 enum class SqlBrackets : unsigned char { Parentheses, ParenthesesAndSquares };
 
 struct SqlRewriteFailure {

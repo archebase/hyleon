@@ -13,6 +13,7 @@
 #include "duckdb/common/vector/struct_vector.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 namespace {

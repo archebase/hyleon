@@ -7,6 +7,7 @@
 #include "duckdb/function/table/arrow.hpp"
 
 #include <span>
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 

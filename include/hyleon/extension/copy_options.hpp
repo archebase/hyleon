@@ -14,8 +14,6 @@
 #include "hyleon/common/text/ascii_case.hpp"
 
 namespace hyleon::extension {
-using duckdb::InternalException;
-using duckdb::InvalidInputException;
 
 using duckdb::BigIntValue;
 using duckdb::BooleanValue;
@@ -27,9 +25,12 @@ using duckdb::DConstants;
 using duckdb::DoubleValue;
 using duckdb::Identifier;
 using duckdb::idx_t;
+using duckdb::InternalException;
+using duckdb::InvalidInputException;
 using duckdb::LogicalType;
 using duckdb::StringValue;
 using duckdb::vector;
+
 inline std::string StringOption(const CopyInfo& info, const std::string& name,
                                 const std::string& fallback) {
   const auto found = info.options.find(Identifier(name));

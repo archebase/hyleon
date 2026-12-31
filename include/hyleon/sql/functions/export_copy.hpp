@@ -12,6 +12,7 @@
 #include "duckdb/common/vector.hpp"
 #include "hyleon/extension/copy_options.hpp"
 #include "hyleon/sql/functions/export_vectors.hpp"
+
 namespace duckdb {
 class Appender;
 class ClientContext;
@@ -34,6 +35,7 @@ using duckdb::LogicalType;
 using duckdb::unique_ptr;
 using duckdb::Value;
 using duckdb::vector;
+
 class ExportRowOrder {
 public:
   static constexpr const char* kOptionName = "order_column";

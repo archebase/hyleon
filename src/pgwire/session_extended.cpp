@@ -20,6 +20,7 @@
 #include "hyleon/pgwire/protocol.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
 #include "hyleon/pgwire/values.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {

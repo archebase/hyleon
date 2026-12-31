@@ -27,16 +27,19 @@ extern "C" {
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/image_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+
 using namespace hyleon::media;
 using namespace hyleon::types;
 using namespace ::hyleon::common;
 using namespace ::hyleon::testing;
 
 namespace hyleon::sql {
+
 using duckdb::Allocator;
 using duckdb::const_uchar_ptr_cast;
 using duckdb::StringValue;
 using duckdb::StructValue;
+
 namespace {
 
 using ::hyleon::testing::ImageFrame;
@@ -329,6 +332,7 @@ TEST_CASE("a frame whose width times height times channels wraps 32 bits is refu
 TEST_CASE("a depth frame whose byte count wraps 32 bits is refused", "[image_decode]") {
   using hyleon::media::CheckedDepthBytes;
   using hyleon::media::ResizeFrameBuffer;
+
   REQUIRE((CheckedDepthBytes(2, 3, "test frame") == 12));
   REQUIRE_THROWS_AS(CheckedDepthBytes(0, 3, "test frame"), InvalidInputException);
   REQUIRE_THROWS_AS(CheckedDepthBytes(65536, 65536, "test frame"), InvalidInputException);

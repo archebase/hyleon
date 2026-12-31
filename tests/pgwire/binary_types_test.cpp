@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "catch.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace {
@@ -37,6 +38,7 @@ using ::hyleon::pgwire::MapLogicalType;
 using ::hyleon::pgwire::PgTypeName;
 using ::hyleon::pgwire::ReadBigEndianUInt32;
 using ::hyleon::pgwire::SupportsBinaryType;
+
 namespace pg_oid = ::hyleon::pgwire::pg_oid;
 
 std::string NumericPayload(int16_t digit_count, int16_t weight, uint16_t sign, uint16_t scale,

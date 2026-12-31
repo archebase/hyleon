@@ -16,6 +16,7 @@
 #include <string_view>
 
 using namespace ::duckdb;
+
 namespace hyleon::types {
 
 using detail::IntegerAt;

@@ -19,6 +19,7 @@
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+
 using namespace hyleon::sql;
 using namespace ::hyleon::common;
 using namespace ::hyleon::testing;
@@ -109,6 +110,7 @@ void VerifyLabelChunks(const std::string& path) {
 TEST_CASE("the spaced JSON object helper writes the bytes the export files keep", "[export_zarr]") {
   using ::hyleon::common::JsonArrayElementPrefix;
   using ::hyleon::common::JsonObjectElements;
+
   REQUIRE((JsonObjectElements({{"dtype", "\"<f8\""}, {"shape", "[3]"}}, true) ==
            R"({"dtype": "<f8", "shape": [3]})"));
   REQUIRE(

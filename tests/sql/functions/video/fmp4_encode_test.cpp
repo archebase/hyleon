@@ -1,5 +1,6 @@
 #include "hyleon/sql/functions/fmp4_encode.hpp"
 #include <asm-generic/errno.h>
+
 extern "C" {
 #include <libavutil/error.h>
 }
@@ -12,6 +13,7 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+
 using namespace hyleon::media;
 
 namespace hyleon::sql {

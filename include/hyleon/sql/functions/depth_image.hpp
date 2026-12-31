@@ -8,6 +8,7 @@
 namespace hyleon::sql {
 
 using std::string;
+
 enum class DepthCodec : std::uint8_t { RVL, PNG, FFV1 };
 
 string CompressDepthPng(const string& depth, DepthSize size);

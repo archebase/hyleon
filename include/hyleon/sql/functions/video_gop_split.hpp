@@ -6,6 +6,7 @@ namespace hyleon::sql {
 
 using duckdb::vector;
 using std::string;
+
 struct VideoGop {
   int64_t first_frame = 0;
   int64_t frame_count = 0;

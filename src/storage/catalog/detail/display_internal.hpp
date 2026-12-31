@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "hyleon/common/text/numeric_text.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::storage {

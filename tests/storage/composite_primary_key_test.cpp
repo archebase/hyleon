@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "catch.hpp"
+
 using namespace hyleon::storage;
 using namespace hyleon::sql;
 using namespace ::hyleon::testing;

@@ -19,6 +19,7 @@
 namespace hyleon::pgwire {
 
 using hyleon::common::FailureReport;
+
 inline constexpr std::string_view kCopyBinarySignature = std::string_view("PGCOPY\n\377\r\n\0", 11);
 
 inline constexpr size_t kCopyMaxDataSize = 1073741824;

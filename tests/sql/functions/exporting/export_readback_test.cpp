@@ -16,6 +16,7 @@
 #include "hyleon/sql/functions/export_vectors.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+
 using namespace hyleon::sql;
 using namespace ::hyleon::common;
 using namespace ::hyleon::testing;

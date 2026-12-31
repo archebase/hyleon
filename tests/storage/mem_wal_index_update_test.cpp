@@ -6,6 +6,7 @@
 #include "hyleon/testing/plan_fixture.hpp"
 
 #include <string>
+
 using namespace ::hyleon::testing;
 
 namespace {

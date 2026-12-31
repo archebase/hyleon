@@ -10,6 +10,7 @@ namespace hyleon::storage {
 using duckdb::StringUtil;
 using hyleon::common::TrimTrailingSlashes;
 using std::string;
+
 inline bool LanceLocationIsDatasetAtDepth(const string& relative, size_t max_segments) {
   if (relative.empty()) {
     return false;

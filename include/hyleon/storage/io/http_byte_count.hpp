@@ -7,6 +7,7 @@
 namespace hyleon::storage {
 
 using std::string;
+
 bool TryParseHttpByteCount(const string& text, uint64_t& out);
 
 }

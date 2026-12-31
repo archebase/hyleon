@@ -9,6 +9,7 @@ using duckdb::idx_t;
 using hyleon::media::ResizeOptions;
 using hyleon::types::ImageValue;
 using std::string;
+
 struct GrayPlaneView {
   const char* data = nullptr;
   idx_t size = 0;

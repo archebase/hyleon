@@ -21,6 +21,7 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 using namespace ::hyleon::common;

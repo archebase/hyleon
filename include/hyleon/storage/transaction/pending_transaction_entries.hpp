@@ -15,6 +15,7 @@ using duckdb::vector;
 using std::lock_guard;
 using std::mutex;
 using std::unordered_map;
+
 template <class ENTRY>
 class PendingTransactionEntries {
 public:

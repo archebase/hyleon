@@ -13,6 +13,7 @@
 #include <utility>
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 namespace {

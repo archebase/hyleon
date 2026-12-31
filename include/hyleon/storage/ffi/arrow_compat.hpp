@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+
 namespace duckdb {
 class ClientContext;
 class DataChunk;
@@ -25,6 +26,7 @@ using duckdb::LogicalType;
 using duckdb::shared_ptr;
 using duckdb::vector;
 using std::string;
+
 std::vector<std::string> LanceCoerceArrowBatchColumns(ArrowArrayWrapper& chunk,
                                                       ArrowSchema& schema);
 

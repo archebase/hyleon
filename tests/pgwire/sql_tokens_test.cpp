@@ -8,6 +8,7 @@
 #include "catch.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
+
 using namespace ::hyleon::common;
 
 namespace {

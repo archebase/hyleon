@@ -3,6 +3,7 @@
 #include "duckdb.hpp"
 
 #include "hyleon/sql/optimizer/pushdown_guard.hpp"
+
 namespace duckdb {
 class Expression;
 class LogicalGet;
@@ -10,16 +11,17 @@ struct TableFunctionInitInput;
 }
 
 namespace hyleon::sql {
-using duckdb::Expression;
-using duckdb::optional_idx;
 
 using duckdb::ColumnIndex;
+using duckdb::Expression;
 using duckdb::LogicalGet;
 using duckdb::LogicalType;
+using duckdb::optional_idx;
 using duckdb::TableFilterSet;
 using duckdb::TableFunctionInitInput;
 using duckdb::vector;
 using std::string;
+
 bool LanceFilterIRSupportsLogicalType(const LogicalType& type);
 
 struct LanceFilterIRBuildResult {

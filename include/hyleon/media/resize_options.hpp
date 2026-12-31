@@ -8,6 +8,7 @@
 #include <limits>
 
 namespace hyleon::media {
+
 using duckdb::InvalidInputException;
 
 struct ImageSize {

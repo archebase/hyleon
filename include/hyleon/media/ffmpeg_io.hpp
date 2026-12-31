@@ -3,6 +3,7 @@
 #include "hyleon/media/ffmpeg_guard.hpp"
 
 namespace hyleon::media {
+
 using duckdb::FileHandle;
 using duckdb::OutOfMemoryException;
 

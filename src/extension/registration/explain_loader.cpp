@@ -5,6 +5,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/profiler_extension.hpp"
 #include "hyleon/sql/operators/explain_tree_renderer.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::sql;
 

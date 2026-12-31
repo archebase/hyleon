@@ -10,6 +10,7 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+
 using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 

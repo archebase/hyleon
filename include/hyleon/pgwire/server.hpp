@@ -14,6 +14,7 @@
 
 #include "hyleon/pgwire/buffer.hpp"
 #include "hyleon/pgwire/protocol.hpp"
+
 namespace hyleon::pgwire {
 
 class Session;

@@ -6,6 +6,7 @@ class ExtensionLoader;
 namespace hyleon::sql {
 
 using duckdb::ExtensionLoader;
+
 void RegisterMcapCopy(ExtensionLoader& loader);
 
 }

@@ -16,6 +16,7 @@
 
 #include "catch.hpp"
 #include "pgwire_test_support.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace {

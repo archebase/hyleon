@@ -11,14 +11,14 @@
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 #include "lance_test_support.hpp"
+
 using namespace ::hyleon::testing;
 
 namespace {
 
+using duckdb::Connection;
 using ::hyleon::testing::PlanFixture;
 using ::hyleon::testing::Scalar;
-
-using duckdb::Connection;
 
 std::string ColumnsOf(Connection& connection) {
   return Scalar(connection,

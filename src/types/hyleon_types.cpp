@@ -20,9 +20,10 @@
 #include <span>
 #include <string_view>
 #include <utility>
-using namespace ::hyleon::common;
 
+using namespace ::hyleon::common;
 using namespace ::duckdb;
+
 namespace hyleon::types {
 
 using detail::IntegerAt;

@@ -5,10 +5,13 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
+
 namespace hyleon::storage {
+
 using duckdb::ClientContext;
 using duckdb::shared_ptr;
 using std::string;
+
 class LanceTableEntry;
 }
 

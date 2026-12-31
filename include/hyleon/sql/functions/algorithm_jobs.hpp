@@ -11,6 +11,7 @@ using duckdb::Identifier;
 using duckdb::LogicalType;
 using duckdb::vector;
 using std::string;
+
 enum class AlgorithmJobKind : uint8_t {
   HandPose,
   StereoDepth,

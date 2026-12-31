@@ -12,6 +12,7 @@
 #include "duckdb/common/exception.hpp"
 #include "hyleon/sql/functions/mcap_chunk_cache.hpp"
 #include "hyleon/sql/functions/mcap_container.hpp"
+
 using namespace ::duckdb;
 
 namespace hyleon::sql {

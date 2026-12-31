@@ -12,6 +12,7 @@
 #include "duckdb/common/exception.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
+
 using namespace ::hyleon::metadata;
 
 namespace {

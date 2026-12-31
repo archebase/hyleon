@@ -14,6 +14,7 @@ using duckdb::Value;
 using hyleon::extension::kSessionOptionUnbounded;
 using hyleon::extension::SessionOptionSpec;
 using std::string;
+
 static constexpr const char* kAlgorithmOptionGatewayUrl = "algorithm_gateway_url";
 static constexpr const char* kAlgorithmOptionTimeoutMs = "algorithm_timeout_ms";
 static constexpr const char* kAlgorithmOptionConnectTimeoutMs = "algorithm_connect_timeout_ms";

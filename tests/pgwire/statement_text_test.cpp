@@ -16,6 +16,7 @@
 #include "hyleon/pgwire/session.hpp"
 #include "hyleon/pgwire/statement_text.hpp"
 #include "pgwire_test_support.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace {

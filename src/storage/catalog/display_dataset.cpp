@@ -27,12 +27,13 @@
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/location/dataset_name.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
+
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
-
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 std::string MeasureDatasetVersion(void* dataset) {

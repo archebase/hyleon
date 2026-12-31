@@ -7,6 +7,7 @@
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/location/uri_scheme.hpp"
+
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 

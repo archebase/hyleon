@@ -16,6 +16,7 @@ namespace hyleon::storage {
 
 using duckdb::ClientContext;
 using hyleon::sql::LanceScanBindData;
+
 inline int64_t LanceAuthorizationTableId(ClientContext& context,
                                          const TableCatalogEntry* table_entry) {
   if (table_entry == nullptr) {

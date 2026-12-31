@@ -8,6 +8,7 @@
 #include "duckdb/common/exception.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 namespace {

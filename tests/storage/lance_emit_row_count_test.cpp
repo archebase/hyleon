@@ -3,6 +3,7 @@
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "hyleon/storage/lance_common.hpp"
+
 using namespace hyleon::storage;
 
 namespace {

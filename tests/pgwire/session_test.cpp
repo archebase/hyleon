@@ -26,6 +26,7 @@
 #include <vector>
 #include "catch.hpp"
 #include "pgwire_test_support.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::pgwire;
 

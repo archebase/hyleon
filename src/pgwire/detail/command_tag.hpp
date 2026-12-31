@@ -7,6 +7,7 @@
 #include "duckdb/common/enums/statement_type.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/pgwire/statement_text.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {

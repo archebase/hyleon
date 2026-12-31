@@ -15,6 +15,7 @@
 #include "catch.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/pgwire/scram.hpp"
+
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 using namespace ::hyleon::server;

@@ -23,6 +23,7 @@
 #include "hyleon/common/text/numeric_text.hpp"
 #include "hyleon/common/text/whitespace.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {

@@ -19,6 +19,7 @@
 #include <limits>
 #include <string>
 #include <utility>
+
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::sql;

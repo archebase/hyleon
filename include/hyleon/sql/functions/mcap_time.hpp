@@ -7,9 +7,10 @@
 #include "hyleon/media/frame_rate.hpp"
 
 namespace hyleon::sql {
-using duckdb::InvalidInputException;
 
+using duckdb::InvalidInputException;
 using hyleon::media::TimeSpan;
+
 enum class McapSpanCount : uint64_t {};
 enum class McapSpanStart : uint64_t {};
 enum class McapSpanEnd : uint64_t {};

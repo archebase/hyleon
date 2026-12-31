@@ -25,8 +25,8 @@
 
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
-
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 LanceTransactionManager::LanceTransactionManager(AttachedDatabase& db)

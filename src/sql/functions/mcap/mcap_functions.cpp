@@ -41,6 +41,7 @@
 #include "hyleon/sql/functions/mcap_source.hpp"
 #include "hyleon/sql/functions/mcap_time.hpp"
 #include "hyleon/types/hyleon_types.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::types;

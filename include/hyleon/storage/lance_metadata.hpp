@@ -9,12 +9,14 @@
 #include "hyleon/metadata/metadata_store.hpp"
 
 namespace hyleon::storage {
+
 using duckdb::Catalog;
 using duckdb::CatalogEntry;
 using duckdb::ClientContext;
 using duckdb::TableCatalogEntry;
 using duckdb::vector;
 using std::string;
+
 class LanceTableEntry;
 }
 

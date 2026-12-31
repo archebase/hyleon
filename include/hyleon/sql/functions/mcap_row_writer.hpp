@@ -9,11 +9,12 @@
 #include "duckdb/common/types/vector.hpp"
 
 namespace hyleon::sql {
-using duckdb::string_t;
 
 using duckdb::DataChunk;
 using duckdb::idx_t;
+using duckdb::string_t;
 using duckdb::Vector;
+
 class McapRowWriter {
 public:
   explicit McapRowWriter(DataChunk& output);

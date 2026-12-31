@@ -5,6 +5,7 @@
 namespace hyleon::storage {
 
 using duckdb::DBConfig;
+
 void RegisterLanceJsonArrow(DBConfig& config);
 
 }

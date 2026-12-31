@@ -31,6 +31,7 @@
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/media/zstd_codec.hpp"
 #include "hyleon/sql/functions/export_registration.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::media;

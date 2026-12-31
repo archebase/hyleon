@@ -5,6 +5,7 @@
 
 #include "catch.hpp"
 #include "hyleon/pgwire/server_diagnostics.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace {

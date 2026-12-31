@@ -29,6 +29,7 @@
 
 #include <stdexcept>
 #include <utility>
+
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::sql;

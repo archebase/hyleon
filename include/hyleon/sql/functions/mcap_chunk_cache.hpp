@@ -14,9 +14,10 @@
 #include "hyleon/storage/lance_storage.hpp"
 
 namespace hyleon::sql {
-using hyleon::storage::LanceObjectLocation;
 
+using hyleon::storage::LanceObjectLocation;
 using hyleon::storage::ObjectCacheStamp;
+
 uint64_t McapObjectCacheGeneration(const std::string& identity);
 
 ObjectCacheStamp McapObjectCacheStamp(const std::string& identity);

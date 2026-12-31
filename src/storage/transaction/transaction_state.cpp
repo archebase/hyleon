@@ -24,8 +24,8 @@
 
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
-
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 LancePendingAppend MakeLancePendingAppend(string dataset_uri, duckdb::vector<string> option_keys,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+
 namespace duckdb {
 class LogicalGet;
 class LogicalOperator;
@@ -16,6 +17,7 @@ using duckdb::LogicalType;
 using duckdb::Value;
 using duckdb::vector;
 using std::string;
+
 struct LanceScanBindData;
 
 bool LanceExprIRSupportsLogicalType(const LogicalType& type);

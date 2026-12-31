@@ -10,6 +10,7 @@
 #include "hyleon/common/bytes/little_endian.hpp"
 
 namespace hyleon::sql {
+
 using hyleon::common::LittleEndianByteCursor;
 
 class McapPayloadReader : public LittleEndianByteCursor {

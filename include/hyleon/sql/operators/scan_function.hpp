@@ -7,6 +7,7 @@ namespace hyleon::sql {
 
 using duckdb::ClientContext;
 using duckdb::TableFunction;
+
 struct LanceScanBindData;
 
 // Builds the table function exposed by LanceTableEntry::GetScanFunction.

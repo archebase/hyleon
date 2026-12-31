@@ -13,6 +13,7 @@
 #include "yyjson.hpp"
 
 namespace hyleon::common {
+
 using duckdb::InternalException;
 using duckdb::StringUtil;
 using std::string;

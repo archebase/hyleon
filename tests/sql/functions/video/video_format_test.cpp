@@ -6,6 +6,7 @@
 
 #include "catch.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+
 using namespace ::hyleon::testing;
 
 namespace hyleon::sql {

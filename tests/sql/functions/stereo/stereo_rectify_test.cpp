@@ -17,6 +17,7 @@
 #include "hyleon/testing/image_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 #include "hyleon/types/hyleon_types.hpp"
+
 using namespace hyleon::sql;
 using namespace hyleon::types;
 using namespace ::hyleon::testing;
@@ -235,6 +236,7 @@ TEST_CASE("stereo_rectify checks a compressed frame against its declared size",
 
 TEST_CASE("stereo_rectify rejects an invalid calibration", "[stereo_rectify]") {
   using Calibration = hyleon::types::CameraInfoValue;
+
   struct Rejection {
     const char* name;
     void (*break_calibration)(Calibration& left, Calibration& right);

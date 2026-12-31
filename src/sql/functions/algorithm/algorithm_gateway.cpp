@@ -15,9 +15,10 @@
 #include <cstdlib>
 #include <ctime>
 #include <utility>
-using namespace ::hyleon::common;
 
+using namespace ::hyleon::common;
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 namespace {
 

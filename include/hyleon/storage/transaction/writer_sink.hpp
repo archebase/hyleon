@@ -13,16 +13,17 @@
 #include "hyleon/storage/sql/session_state.hpp"
 
 namespace hyleon::storage {
-using duckdb::IOException;
 
 using duckdb::ArrowConverter;
 using duckdb::ClientContext;
 using duckdb::DataChunk;
+using duckdb::IOException;
 using duckdb::LogicalType;
 using duckdb::vector;
 using hyleon::storage::LanceFormatErrorSuffix;
 using hyleon::storage::LanceStorageClientProperties;
 using std::string;
+
 struct LanceWriterFormatOptions {
   const char* data_storage_version = nullptr;
   bool normalize_vectors = false;

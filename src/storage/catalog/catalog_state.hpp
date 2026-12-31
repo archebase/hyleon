@@ -17,8 +17,8 @@
 #include "hyleon/storage/transaction/pending_transaction_entries.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using namespace ::duckdb;
 using namespace hyleon::storage;
 
 transaction_t TransactionId(const Transaction& transaction);
@@ -177,6 +177,7 @@ bool AnyPendingEntry(transaction_t txid, const LOOKUP& lookup) {
 template <class ENTRY, class LOOKUP>
 auto FindPendingEntry(transaction_t txid, const LOOKUP& lookup) {
   using EntryPointer = decltype(PendingEntryRawPointer(std::declval<const ENTRY&>()));
+
   return PendingEntries<ENTRY>().Visit(txid, [&](const vector<ENTRY>& entries) -> EntryPointer {
     for (const auto& entry : entries) {
       if (PendingEntryMatches(entry, lookup)) {
@@ -191,6 +192,7 @@ template <class ENTRY, class LOOKUP>
 vector<decltype(PendingEntryRawPointer(std::declval<const ENTRY&>()))> ListPendingEntries(
     transaction_t txid, const LOOKUP& lookup) {
   using EntryPointer = decltype(PendingEntryRawPointer(std::declval<const ENTRY&>()));
+
   return PendingEntries<ENTRY>().Visit(txid, [&](const vector<ENTRY>& entries) {
     vector<EntryPointer> out;
     for (const auto& entry : entries) {

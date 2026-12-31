@@ -6,6 +6,7 @@
 namespace hyleon::sql {
 
 using duckdb::ClientContext;
+
 AlgorithmMessage RunAlgorithmBatch(ClientContext& context, const string& job,
                                    const AlgorithmMessage& request);
 

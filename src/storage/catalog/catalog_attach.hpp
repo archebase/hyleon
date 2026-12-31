@@ -11,6 +11,7 @@ class SchemaCatalogEntry;
 }
 
 namespace hyleon::storage {
+
 using namespace ::duckdb;
 
 struct LanceRegistryCatalog;

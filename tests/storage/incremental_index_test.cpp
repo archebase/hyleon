@@ -8,6 +8,7 @@
 #include "lance_test_support.hpp"
 
 #include <string>
+
 using namespace hyleon::storage;
 using namespace hyleon::sql;
 using namespace ::hyleon::testing;

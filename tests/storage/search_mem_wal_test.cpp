@@ -4,6 +4,7 @@
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 
 #include <string>
+
 using namespace ::hyleon::testing;
 
 namespace {

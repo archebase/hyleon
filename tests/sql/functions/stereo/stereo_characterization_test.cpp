@@ -11,6 +11,7 @@
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 #include "hyleon/types/hyleon_types.hpp"
+
 using namespace hyleon::sql;
 using namespace hyleon::types;
 using namespace ::hyleon::testing;

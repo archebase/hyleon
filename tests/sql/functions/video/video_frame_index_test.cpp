@@ -5,6 +5,7 @@
 #include "hyleon/sql/functions/video_decode.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+
 using namespace hyleon::sql;
 using namespace ::hyleon::testing;
 

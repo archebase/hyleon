@@ -84,8 +84,8 @@ using namespace hyleon::storage;
 using namespace hyleon::extension;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
-
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 bool CleanupLanceVersions(ClientContext& context, const string& path,

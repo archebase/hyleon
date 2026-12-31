@@ -3,6 +3,7 @@
 
 #include "catch.hpp"
 #include "hyleon/common/text/bool_text.hpp"
+
 using namespace ::hyleon::common;
 
 namespace {

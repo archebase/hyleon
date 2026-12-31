@@ -10,8 +10,8 @@
 #include "hyleon/pgwire/catalog_display.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using namespace ::duckdb;
 using namespace ::hyleon::pgwire;
 
 struct ResolvedTable {

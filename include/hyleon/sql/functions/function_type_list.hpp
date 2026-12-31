@@ -8,6 +8,7 @@
 #include "hyleon/common/text/whitespace.hpp"
 
 namespace hyleon::sql {
+
 using duckdb::ParserException;
 
 inline std::string TrimTypeListEntry(const std::string& entry) {

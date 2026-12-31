@@ -15,6 +15,7 @@
 #include "hyleon/storage/lance_common.hpp"
 
 namespace hyleon::storage {
+
 using namespace ::duckdb;
 
 enum class HyleonCatalogStmtKind : uint8_t {

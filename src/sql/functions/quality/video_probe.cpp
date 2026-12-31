@@ -4,7 +4,9 @@
 #include "hyleon/media/ffmpeg_frame.hpp"
 #include "hyleon/media/ffmpeg_guard.hpp"
 #include "hyleon/media/ffmpeg_io.hpp"
+
 using namespace ::duckdb;
+
 extern "C" {
 #include <libavcodec/codec_id.h>
 #include <libavcodec/packet.h>
@@ -32,6 +34,7 @@ extern "C" {
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+
 using namespace hyleon::extension;
 using namespace hyleon::media;
 using namespace hyleon::types;

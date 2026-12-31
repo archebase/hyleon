@@ -9,6 +9,7 @@ namespace hyleon::sql {
 using duckdb::LogicalType;
 using duckdb::Value;
 using std::string;
+
 enum class LanceUpdateExprIRTag : uint8_t {
   ColumnRef = 1,
   LITERAL = 2,

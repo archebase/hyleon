@@ -6,6 +6,7 @@
 #include "hyleon/pgwire/protocol.hpp"
 #include "hyleon/pgwire/session.hpp"
 #include "pgwire_test_support.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace {

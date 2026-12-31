@@ -4,6 +4,7 @@
 #include "duckdb/common/types/blob.hpp"
 #include "hyleon/sql/functions/image_format.hpp"
 #include "sql/functions/ai/ai_internal.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::sql;
 

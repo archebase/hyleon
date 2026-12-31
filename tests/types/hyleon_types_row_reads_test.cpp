@@ -20,9 +20,11 @@
 #include "duckdb/common/vector/dictionary_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
+
 using namespace hyleon::extension;
 
 namespace hyleon::types {
+
 using duckdb::Allocator;
 using duckdb::ConstantVector;
 using duckdb::count_t;
@@ -32,6 +34,7 @@ using duckdb::SelectionVector;
 using duckdb::string_t;
 using duckdb::StringVector;
 using duckdb::VectorType;
+
 namespace {
 
 void InitializeIntegers(DataChunk& chunk) {

@@ -15,6 +15,7 @@
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/types/hyleon_types.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::types;

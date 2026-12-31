@@ -3,6 +3,7 @@
 #include <unordered_map>
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 ParserExtension& StatementParserExtension(plan_function_t plan_function) {

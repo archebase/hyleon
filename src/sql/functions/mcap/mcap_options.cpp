@@ -6,6 +6,7 @@
 #include "duckdb/main/config.hpp"
 #include "hyleon/extension/session_option.hpp"
 #include "hyleon/sql/functions/mcap_chunk_cache.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::extension;
 

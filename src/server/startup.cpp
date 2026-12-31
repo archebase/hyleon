@@ -16,6 +16,7 @@
 #include "hyleon/pgwire/scram.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
 #include "hyleon/sql/functions/function_statements.hpp"
+
 using namespace hyleon::sql;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;

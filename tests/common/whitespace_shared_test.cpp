@@ -3,6 +3,7 @@
 
 #include <string>
 #include <string_view>
+
 using namespace ::hyleon::common;
 
 TEST_CASE("one compiled unit may hold both whitespace headers", "[whitespace][pgwire]") {

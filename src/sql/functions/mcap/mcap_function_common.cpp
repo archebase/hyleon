@@ -14,6 +14,7 @@
 #include "hyleon/sql/functions/mcap_episode.hpp"
 #include "hyleon/sql/functions/mcap_options.hpp"
 #include "hyleon/storage/lance_storage.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 

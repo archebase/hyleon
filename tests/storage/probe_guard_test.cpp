@@ -6,6 +6,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+
 using namespace hyleon::storage;
 using namespace hyleon::sql;
 

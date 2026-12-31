@@ -2,6 +2,7 @@
 
 #include <string>
 #include <vector>
+
 namespace duckdb {
 class ClientContext;
 class ExtensionLoader;
@@ -13,6 +14,7 @@ namespace hyleon::sql {
 using duckdb::ClientContext;
 using duckdb::ExtensionLoader;
 using duckdb::FileSystem;
+
 struct VideoProbeStream {
   int32_t stream_index = 0;
   std::string codec;

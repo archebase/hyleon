@@ -12,6 +12,7 @@
 #include "duckdb/common/exception.hpp"
 
 namespace hyleon::media {
+
 using duckdb::InvalidInputException;
 using duckdb::OutOfMemoryException;
 

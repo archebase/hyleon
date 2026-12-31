@@ -22,7 +22,9 @@
 #include "hyleon/common/text/whitespace.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/io/storage_path.hpp"
+
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 namespace {

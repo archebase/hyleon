@@ -34,6 +34,7 @@
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
+
 using namespace ::hyleon::common;
 #include "../detail/catalog_compat_internal.hpp"
 

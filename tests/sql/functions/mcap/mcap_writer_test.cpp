@@ -24,14 +24,17 @@
 #include "hyleon/testing/test_helpers.hpp"
 #include "mcap_test_support.hpp"
 #include "mcap_writer_test_support.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::testing;
 
 namespace hyleon::sql {
+
 using duckdb::FileOpener;
 using duckdb::FileOpenFlags;
 using duckdb::optional_ptr;
 using duckdb::StringUtil;
+
 namespace {
 
 using ::hyleon::testing::ContainerRecord;

@@ -18,6 +18,7 @@
 #include "catch.hpp"
 #include "duckdb.hpp"
 #include "hyleon/pgwire/server.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace hyleon::testing {

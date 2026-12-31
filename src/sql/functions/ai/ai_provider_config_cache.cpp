@@ -6,6 +6,7 @@
 #include "sql/functions/ai/ai_internal.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 namespace {

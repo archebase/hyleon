@@ -19,6 +19,7 @@
 #include "copy_test_support.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 #include "pgwire_test_support.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::pgwire;
 using namespace ::hyleon::testing;

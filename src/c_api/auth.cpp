@@ -18,6 +18,7 @@
 #include "hyleon/pgwire/scram.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::c_api;
 using namespace ::hyleon::pgwire;

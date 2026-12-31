@@ -8,6 +8,7 @@
 
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::sql;
 using namespace hyleon::types;

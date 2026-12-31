@@ -19,6 +19,7 @@
 #include "hyleon/storage/catalog/table_entry.hpp"
 
 namespace hyleon::storage {
+
 using namespace ::duckdb;
 
 class LanceSchemaEntry;

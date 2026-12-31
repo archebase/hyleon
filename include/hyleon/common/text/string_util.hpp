@@ -11,6 +11,7 @@
 namespace hyleon::common {
 
 using std::string;
+
 inline constexpr size_t kTextPreviewBytes = 240;
 
 inline constexpr size_t kLanceSnapshotVersionWidth = 12;

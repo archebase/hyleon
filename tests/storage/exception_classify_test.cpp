@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+
 using namespace ::hyleon::common;
 
 namespace {
@@ -66,6 +67,7 @@ TEST_CASE("The shared classifier treats a row-recoverable storage failure as ord
 TEST_CASE("The shared classifier keeps a protocol-scoped storage failure fatal",
           "[exception_classify]") {
   using ::hyleon::common::FailureGranularity;
+
   REQUIRE(HyleonIsFatalException(IOException("the storage backend stopped responding"),
                                  FailureGranularity::Protocol));
   REQUIRE_THROWS_AS(

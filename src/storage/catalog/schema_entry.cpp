@@ -84,8 +84,8 @@
 using namespace hyleon::storage;
 using namespace hyleon::auth;
 using namespace ::hyleon::metadata;
-
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 LanceSchemaEntry::LanceSchemaEntry(Catalog& catalog, CreateSchemaInfo& info,

@@ -5,6 +5,7 @@
 #include "duckdb/common/common.hpp"
 #include "hyleon/extension/session_option.hpp"
 #include "hyleon/sql/functions/mcap_chunk_cache.hpp"
+
 namespace duckdb {
 class ClientContext;
 class DatabaseInstance;
@@ -17,6 +18,7 @@ using duckdb::DatabaseInstance;
 using duckdb::LogicalTypeId;
 using duckdb::Value;
 using hyleon::extension::SessionOptionSpec;
+
 constexpr const char* kMcapOptionChunkCacheBytes = "mcap_chunk_cache_bytes";
 
 inline const std::array<SessionOptionSpec, 1>& MCAP_OPTIONS() {

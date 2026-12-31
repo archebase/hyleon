@@ -29,6 +29,7 @@
 #include "hyleon/sql/functions/mcap_time.hpp"
 #include "hyleon/sql/functions/video_decode.hpp"
 #include "hyleon/types/hyleon_types.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::sql;

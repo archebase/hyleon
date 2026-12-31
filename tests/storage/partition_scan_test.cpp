@@ -5,6 +5,7 @@
 #include "catch.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "hyleon/metadata/partition_bounds.hpp"
+
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 
@@ -21,6 +22,7 @@ TEST_CASE("literal partition filters produce generic bounds", "[partition_scan]"
 TEST_CASE("partition scan selects intersecting leaves and marks full scan", "[partition_scan]") {
   using ::hyleon::metadata::PartitionRange;
   using ::hyleon::storage::LancePartitionLeaf;
+
   const std::vector<LancePartitionLeaf> leaves = {
       {{0, 100}, "p0"}, {{100, 200}, "p1"}, {{200, 300}, "p2"}};
   hyleon::storage::LancePartitionScanPlan plan;

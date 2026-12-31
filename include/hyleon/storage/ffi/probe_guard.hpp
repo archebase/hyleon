@@ -7,10 +7,11 @@
 #include "hyleon/common/failure/exception_classify.hpp"
 
 namespace hyleon::storage {
-using duckdb::FatalException;
 
+using duckdb::FatalException;
 using duckdb::LogicalType;
 using duckdb::Value;
+
 inline bool LanceProbeRethrows(const std::exception& error) {
   return HyleonIsFatalException(error, ::hyleon::common::FailureGranularity::Row);
 }

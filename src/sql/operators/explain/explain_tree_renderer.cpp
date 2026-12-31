@@ -11,9 +11,10 @@
 #include "hyleon/common/text/numeric_text.hpp"
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/common/text/whitespace.hpp"
-using namespace ::hyleon::common;
 
+using namespace ::hyleon::common;
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 namespace {

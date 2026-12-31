@@ -21,6 +21,7 @@ using duckdb::hugeint_t;
 using duckdb::InvalidInputException;
 using duckdb::NumericCast;
 using std::string;
+
 inline constexpr bool kLittleEndianHost = std::endian::native == std::endian::little;
 
 template <class T>

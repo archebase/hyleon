@@ -9,6 +9,7 @@
 #include "duckdb/common/exception.hpp"
 #include "hyleon/media/camera_geometry.hpp"
 #include "hyleon/types/hyleon_types.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::media;
 using namespace hyleon::types;

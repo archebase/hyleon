@@ -19,6 +19,7 @@
 #include "hyleon/pgwire/buffer.hpp"
 #include "hyleon/pgwire/protocol.hpp"
 #include "hyleon/pgwire/scram.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {

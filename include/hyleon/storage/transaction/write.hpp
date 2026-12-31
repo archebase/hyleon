@@ -10,6 +10,7 @@ using duckdb::ClientContext;
 using duckdb::FunctionData;
 using duckdb::vector;
 using std::string;
+
 void LanceWritePruneReplacedVersions(FunctionData& bind_data);
 
 void LanceWriteUnregisterReplacedTable(FunctionData& bind_data, RegistrationPath path);

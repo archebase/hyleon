@@ -4,16 +4,17 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 
 namespace hyleon::storage {
-using duckdb::Identifier;
-using duckdb::KeyValueSecret;
 
 using duckdb::ClientContext;
 using duckdb::DatabaseInstance;
+using duckdb::Identifier;
+using duckdb::KeyValueSecret;
 using duckdb::SecretEntry;
 using duckdb::SecretManager;
 using duckdb::unique_ptr;
 using duckdb::Value;
 using std::string;
+
 void RegisterLanceSecrets(DatabaseInstance& instance);
 
 bool ShouldRedactSecretKey(const string& key);

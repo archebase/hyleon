@@ -14,6 +14,7 @@
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "hyleon/sql/parser/parser_extension_plan.hpp"
+
 using namespace ::duckdb;
 #include "auth/detail/role_statements_internal.hpp"
 

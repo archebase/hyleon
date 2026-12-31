@@ -10,13 +10,14 @@
 #include "hyleon/common/failure/errors.hpp"
 
 namespace hyleon::common {
+
+using duckdb::Exception;
+using duckdb::ExceptionType;
 using duckdb::FatalException;
 using duckdb::InternalException;
 using duckdb::InvalidInputException;
 using duckdb::IOException;
 
-using duckdb::Exception;
-using duckdb::ExceptionType;
 inline bool HyleonIsFatalException(
     const std::exception& error,
     ::hyleon::common::FailureGranularity scope = ::hyleon::common::FailureGranularity::Row) {

@@ -43,6 +43,7 @@
 #include "hyleon/pgwire/buffer.hpp"
 #include "hyleon/pgwire/protocol.hpp"
 #include "hyleon/pgwire/values.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
@@ -515,6 +516,7 @@ std::string FormatDecimalDigits(std::string digits, bool negative,
 template <class T>
 std::string FormatDecimalText(T value, const duckdb::LogicalType& type) {
   using Unsigned = std::make_unsigned_t<T>;
+
   const bool negative = value < 0;
   auto magnitude = static_cast<Unsigned>(value);
   if (negative) {

@@ -7,6 +7,7 @@
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/lance_storage.hpp"
+
 namespace duckdb {
 class CatalogEntry;
 class ClientContext;
@@ -15,7 +16,6 @@ struct CatalogTransaction;
 }
 
 namespace hyleon::storage {
-using duckdb::InternalException;
 
 using duckdb::AlterInfo;
 using duckdb::BaseStatistics;
@@ -25,6 +25,7 @@ using duckdb::column_t;
 using duckdb::ColumnList;
 using duckdb::CreateTableInfo;
 using duckdb::FunctionData;
+using duckdb::InternalException;
 using duckdb::SchemaCatalogEntry;
 using duckdb::shared_ptr;
 using duckdb::TableFunction;
@@ -32,6 +33,7 @@ using duckdb::TableStorageInfo;
 using duckdb::unique_ptr;
 using duckdb::vector;
 using std::string;
+
 enum class LanceNamespaceKind : uint8_t { Directory, Rest };
 
 struct LanceNamespaceTableConfig {

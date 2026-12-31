@@ -8,9 +8,10 @@
 #include "hyleon/common/bytes/little_endian.hpp"
 
 namespace hyleon::media {
-using duckdb::InvalidInputException;
 
+using duckdb::InvalidInputException;
 using hyleon::common::ReadU8;
+
 constexpr uint64_t kH264SpsMaxSamples = 16384;
 
 class H264SpsBits {

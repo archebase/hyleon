@@ -11,6 +11,7 @@ namespace hyleon::storage {
 
 using duckdb::ClientContext;
 using std::string;
+
 struct LanceRegistryCatalog {
   int64_t catalog_id = 0;
   string name;

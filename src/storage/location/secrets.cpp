@@ -8,6 +8,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 using namespace ::hyleon::common;

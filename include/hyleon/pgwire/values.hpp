@@ -10,6 +10,7 @@
 namespace hyleon::pgwire {
 
 using hyleon::common::FailureReport;
+
 void ReleaseFreedMemory();
 
 struct ColumnDescription {

@@ -50,6 +50,7 @@
 #endif
 #include <unistd.h>
 #include "catch.hpp"
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::testing;
@@ -2284,6 +2285,7 @@ void RunUniqueViolationPredicate() {
 
 void CheckIntegerConversionAcceptedValues() {
   using ::hyleon::metadata::ParseMetadataInteger;
+
   REQUIRE((ParseMetadataInteger("0", "a test row") == 0));
   REQUIRE((ParseMetadataInteger("42", "a test row") == 42));
   REQUIRE((ParseMetadataInteger("-7", "a test row") == -7));
@@ -2293,6 +2295,7 @@ void CheckIntegerConversionAcceptedValues() {
 
 void CheckIntegerConversionRejectedValues() {
   using ::hyleon::metadata::ParseMetadataInteger;
+
   for (const char* const text : {"", "abc", "12x", "1.5", " 42", "9223372036854775808"}) {
     REQUIRE_THROWS_AS(ParseMetadataInteger(text, "a test row"), ::hyleon::metadata::MetadataError);
   }
@@ -2300,6 +2303,7 @@ void CheckIntegerConversionRejectedValues() {
 
 void CheckIntegerConversionMessage() {
   using ::hyleon::metadata::ParseMetadataInteger;
+
   std::string message;
   try {
     ParseMetadataInteger("abc", "the table version of hyleon_table");
@@ -4623,7 +4627,9 @@ void RunBackendsReadTheSameRows(const std::string& dsn) {
 
 #if defined(__linux__)
 namespace hyleon::testing {
+
 using HelperEntry = int (*)(const char* path);
+
 void SetHelperEntry(HelperEntry entry);
 
 namespace {

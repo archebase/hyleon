@@ -8,6 +8,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parser_options.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace {

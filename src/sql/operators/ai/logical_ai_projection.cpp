@@ -7,6 +7,7 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 LogicalAIProjection::LogicalAIProjection(TableIndex table_index,

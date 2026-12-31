@@ -4,6 +4,7 @@
 #include <vector>
 
 using namespace ::duckdb;
+
 extern "C" {
 #include <libavutil/rational.h>
 }

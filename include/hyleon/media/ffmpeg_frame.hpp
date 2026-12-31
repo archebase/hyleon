@@ -3,6 +3,7 @@
 #include "hyleon/media/ffmpeg_guard.hpp"
 
 namespace hyleon::media {
+
 using duckdb::const_char_ptr_cast;
 using duckdb::data_ptr_cast;
 using duckdb::InternalException;

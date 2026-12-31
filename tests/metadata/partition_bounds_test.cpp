@@ -3,8 +3,8 @@
 #include <vector>
 
 #include "catch.hpp"
-using namespace ::hyleon::metadata;
 
+using namespace ::hyleon::metadata;
 using ::hyleon::metadata::PartitionBoundsError;
 using ::hyleon::metadata::PartitionRange;
 using ::hyleon::metadata::SelectPartitionRanges;

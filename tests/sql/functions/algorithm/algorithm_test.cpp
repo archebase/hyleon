@@ -17,6 +17,7 @@
 #include "hyleon/sql/functions/algorithm_framing.hpp"
 #include "hyleon/sql/functions/algorithm_jobs.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+
 using namespace hyleon::sql;
 using namespace ::hyleon::common;
 using namespace ::hyleon::testing;

@@ -26,6 +26,7 @@
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 #include "mcap_test_support.hpp"
+
 using namespace hyleon::sql;
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
@@ -1698,6 +1699,7 @@ TEST_CASE("the shared span helper keeps a forward span and refuses one past a BI
   using hyleon::sql::McapSpanCount;
   using hyleon::sql::McapSpanEnd;
   using hyleon::sql::McapSpanStart;
+
   REQUIRE((hyleon::sql::SpanFps(McapSpanCount{3}, McapSpanStart{1000}, McapSpanEnd{2000}) ==
            2000000.0));
   REQUIRE((hyleon::sql::SignedDeltaNs(2000, 1000) == -1000));

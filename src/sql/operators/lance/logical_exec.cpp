@@ -5,6 +5,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 LogicalLanceExec::LogicalLanceExec(LogicalLanceExecBindings bindings,

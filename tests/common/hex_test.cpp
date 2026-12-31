@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "catch.hpp"
+
 using namespace ::hyleon::common;
 
 namespace {

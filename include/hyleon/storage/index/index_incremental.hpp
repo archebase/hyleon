@@ -9,15 +9,16 @@
 #include <string>
 
 namespace hyleon::storage {
-using duckdb::case_insensitive_map_t;
-using duckdb::TableFunctionInfo;
 
+using duckdb::case_insensitive_map_t;
 using duckdb::ClientContext;
 using duckdb::SelectStatement;
 using duckdb::TableFunction;
+using duckdb::TableFunctionInfo;
 using duckdb::unique_ptr;
 using duckdb::Value;
 using std::string;
+
 struct LanceIndexPlanInfo final : public TableFunctionInfo {
   explicit LanceIndexPlanInfo(unique_ptr<SelectStatement> query_p)
       : fragment_query(std::move(query_p)) {}

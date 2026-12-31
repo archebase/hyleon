@@ -2,6 +2,7 @@
 #include "hyleon/sql/functions/export_registration.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::extension {
 
 void RegisterExport(ExtensionLoader& loader) {

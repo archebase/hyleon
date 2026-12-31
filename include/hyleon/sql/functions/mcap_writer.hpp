@@ -14,6 +14,7 @@ using duckdb::FileHandle;
 using duckdb::FileSystem;
 using duckdb::idx_t;
 using duckdb::unique_ptr;
+
 struct McapMessage {
   std::string_view payload_view;
 

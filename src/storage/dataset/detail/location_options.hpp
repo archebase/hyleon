@@ -6,6 +6,7 @@
 #include "duckdb.hpp"
 
 namespace hyleon::storage {
+
 using namespace ::duckdb;
 
 struct LanceStorageOptions {

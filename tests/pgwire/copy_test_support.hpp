@@ -14,6 +14,7 @@
 #include "hyleon/pgwire/types.hpp"
 
 #include "catch.hpp"
+
 using namespace ::hyleon::pgwire;
 
 namespace hyleon::testing {

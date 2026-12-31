@@ -11,16 +11,17 @@
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/unified_vector_format.hpp"
+
 namespace duckdb {
 class DataChunk;
 class Vector;
 }
 
 namespace hyleon::types {
-using duckdb::list_entry_t;
 
 using duckdb::DataChunk;
 using duckdb::idx_t;
+using duckdb::list_entry_t;
 using duckdb::LogicalType;
 using duckdb::LogicalTypeId;
 using duckdb::UnifiedVectorFormat;
@@ -28,6 +29,7 @@ using duckdb::Value;
 using duckdb::vector;
 using duckdb::Vector;
 using std::string;
+
 inline constexpr const char* kMono16Encoding = "mono16";
 
 struct AggregateField {

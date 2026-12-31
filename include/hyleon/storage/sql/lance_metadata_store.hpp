@@ -11,12 +11,13 @@
 #include "hyleon/metadata/metadata_store.hpp"
 
 namespace hyleon::storage {
-using duckdb::Value;
 
 using duckdb::ClientContext;
 using duckdb::DBConfig;
 using duckdb::LogicalTypeId;
+using duckdb::Value;
 using std::string;
+
 void RegisterMetadataOptions(DBConfig& config);
 
 constexpr const char* kHyleonMetadataOptionBackend = "hyleon_metadata_backend";

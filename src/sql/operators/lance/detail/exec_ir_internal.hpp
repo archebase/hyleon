@@ -14,6 +14,7 @@
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 
 namespace hyleon::sql {
+
 using namespace ::duckdb;
 
 enum class ExecIrAggFunc : uint8_t {

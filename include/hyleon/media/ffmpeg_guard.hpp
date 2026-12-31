@@ -30,6 +30,7 @@ extern "C" {
 #include <stdexcept>
 
 namespace hyleon::media {
+
 using duckdb::InvalidInputException;
 using duckdb::IOException;
 using duckdb::OutOfMemoryException;

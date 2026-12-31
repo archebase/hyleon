@@ -38,6 +38,7 @@
 #include <unordered_set>
 
 namespace hyleon::storage {
+
 using namespace ::duckdb;
 
 struct LanceMergeAction {

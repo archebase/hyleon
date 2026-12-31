@@ -21,8 +21,8 @@
 
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
-
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 namespace {

@@ -14,8 +14,8 @@
 
 using namespace ::hyleon::storage;
 using namespace ::hyleon::common;
-
 using namespace ::duckdb;
+
 namespace hyleon::pgwire {
 
 std::string SerializeFragmentsJson(const std::vector<FragmentDisplay>& fragments) {

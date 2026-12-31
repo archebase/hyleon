@@ -11,9 +11,10 @@
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/storage/location/secrets.hpp"
-using namespace ::hyleon::storage;
 
+using namespace ::hyleon::storage;
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 namespace {

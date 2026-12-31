@@ -14,9 +14,11 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/parser/qualified_name.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::common {
+
 using namespace ::duckdb;
 
 inline std::string CatalogName(duckdb::DatabaseInstance& db) {

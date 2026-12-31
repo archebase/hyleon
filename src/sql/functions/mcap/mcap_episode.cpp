@@ -26,6 +26,7 @@
 #include "hyleon/sql/functions/mcap_h264.hpp"
 #include "hyleon/sql/functions/mcap_source.hpp"
 #include "hyleon/storage/lance_common.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::storage;
 

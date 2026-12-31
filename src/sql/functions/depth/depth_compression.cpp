@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 #include "hyleon/media/ffmpeg_guard.hpp"
+
 using namespace ::duckdb;
 using namespace hyleon::media;
 using namespace ::hyleon::common;

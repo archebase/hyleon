@@ -15,6 +15,7 @@
 #include "hyleon/storage/lance_storage.hpp"
 
 namespace hyleon::sql {
+
 using hyleon::storage::LanceObjectLocation;
 
 enum class McapFamily : uint8_t;

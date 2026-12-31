@@ -7,6 +7,7 @@
 
 #include "catch.hpp"
 #include "hyleon/server/task_store.hpp"
+
 using namespace ::hyleon::server;
 
 namespace {

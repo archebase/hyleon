@@ -8,6 +8,7 @@ namespace hyleon::sql {
 
 using hyleon::types::CameraInfoValue;
 using hyleon::types::ImageValue;
+
 ImageValue DepthFromDisparity(const ImageValue& disparity, double focal, double baseline_m);
 
 struct DepthValidStatsValue {

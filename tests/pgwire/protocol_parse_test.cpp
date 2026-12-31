@@ -10,8 +10,8 @@
 
 #include "catch.hpp"
 #include "hyleon/pgwire/buffer.hpp"
-using namespace ::hyleon::pgwire;
 
+using namespace ::hyleon::pgwire;
 using ::hyleon::pgwire::BindMessage;
 using ::hyleon::pgwire::Buffer;
 using ::hyleon::pgwire::CloseMessage;

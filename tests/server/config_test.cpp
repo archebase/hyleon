@@ -14,6 +14,7 @@
 
 #include "catch.hpp"
 #include "hyleon/pgwire/server.hpp"
+
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 using namespace ::hyleon::server;

@@ -15,6 +15,7 @@
 #include "hyleon/sql/operators/filter_ir.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 void LanceAssignNames(vector<Identifier>& out, const vector<string>& names) {

@@ -18,6 +18,7 @@
 #include "hyleon/pgwire/sql_tokens.hpp"
 
 namespace hyleon::pgwire {
+
 using hyleon::common::FoldAscii;
 using hyleon::common::IsAsciiSpace;
 

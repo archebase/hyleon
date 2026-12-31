@@ -12,6 +12,7 @@
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::storage {
 
 LanceError LanceConsumeLastError() {

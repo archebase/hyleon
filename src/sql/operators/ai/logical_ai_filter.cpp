@@ -8,6 +8,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::sql {
 
 LogicalAIFilter::LogicalAIFilter(vector<unique_ptr<Expression>> expressions,

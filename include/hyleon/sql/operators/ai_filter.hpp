@@ -4,22 +4,23 @@
 #include "duckdb/planner/expression.hpp"
 
 namespace hyleon::sql {
-using duckdb::idx_t;
-using duckdb::LogicalType;
-using duckdb::PhysicalOperator;
-using duckdb::PhysicalPlan;
-using duckdb::vector;
 
 using duckdb::ClientContext;
 using duckdb::DataChunk;
 using duckdb::ExecutionContext;
 using duckdb::Expression;
 using duckdb::GlobalOperatorState;
+using duckdb::idx_t;
 using duckdb::InsertionOrderPreservingMap;
+using duckdb::LogicalType;
 using duckdb::OperatorResultType;
 using duckdb::OperatorState;
+using duckdb::PhysicalOperator;
+using duckdb::PhysicalPlan;
 using duckdb::unique_ptr;
+using duckdb::vector;
 using std::string;
+
 class PhysicalAIFilter : public PhysicalOperator {
 public:
   PhysicalAIFilter(PhysicalPlan& physical_plan, vector<LogicalType> types,

@@ -22,6 +22,7 @@
 namespace hyleon::pgwire {
 
 using hyleon::common::FailureReport;
+
 enum class TransactionState : uint8_t { Idle, InTransaction, Failed };
 
 enum class SkippedCreation : uint8_t { NotSkipped, Skipped, Failed };

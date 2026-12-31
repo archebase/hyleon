@@ -31,6 +31,7 @@ using duckdb::TableFunction;
 using duckdb::TableFunctionBindInput;
 using duckdb::vector;
 using std::string;
+
 inline constexpr uint32_t kLanceSearchKeywordK = 1U << 0U;
 inline constexpr uint32_t kLanceSearchKeywordNprobes = 1U << 1U;
 inline constexpr uint32_t kLanceSearchKeywordRefineFactor = 1U << 2U;

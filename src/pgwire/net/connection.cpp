@@ -33,6 +33,7 @@
 #include "hyleon/pgwire/server_diagnostics.hpp"
 #include "hyleon/pgwire/session.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
+
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {

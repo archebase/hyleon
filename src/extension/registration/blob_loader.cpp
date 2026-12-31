@@ -10,6 +10,7 @@
 #include "duckdb/storage/statistics/string_stats.hpp"
 
 using namespace ::duckdb;
+
 namespace hyleon::extension {
 namespace {
 

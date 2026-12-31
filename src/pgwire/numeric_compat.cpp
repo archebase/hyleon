@@ -21,6 +21,7 @@
 #include "duckdb/parser/sql_statement.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
+
 using namespace ::hyleon::common;
 
 #include "detail/numeric_decimal.hpp"
