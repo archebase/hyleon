@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""The clang-tidy option gate and the memory helpers of the full-tree tidy analysis."""
+"""The clang-tidy option gate, compilation-database and memory helpers of the full-tree tidy analysis."""
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import re
+import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,7 +48,11 @@ DEFAULT_PER_TU_MB = 1024
 MEMORY_USAGE = (
     "Exit codes: 0 the answer was printed, 2 an input is unreadable or a path is missing."
 )
-USAGE = "usage: check_tidy.py options [--record] | memory jobs [--requested N] | memory trim <path>... | memory peak"
+USAGE = (
+    "usage: check_tidy.py options [--record] | memory jobs [--requested N] | "
+    "memory trim <path>... | memory peak | "
+    "compile-commands SOURCE DEST [--sysroot PATH] [--cxx-include PATH]... [--vendor-root PATH]"
+)
 
 
 @dataclass(frozen=True)
@@ -406,6 +413,120 @@ def memory_main(arguments: list[str]) -> int:
     return 2
 
 
+def strip_pch(arguments: list[str]) -> list[str]:
+    result = []
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "-Winvalid-pch":
+            index += 1
+            continue
+        if (
+            argument == "-Xclang"
+            and index + 3 < len(arguments)
+            and arguments[index + 1] == "-include-pch"
+            and arguments[index + 2] == "-Xclang"
+        ):
+            index += 4
+            continue
+        if argument == "-include-pch" and index + 1 < len(arguments):
+            index += 2
+            continue
+        result.append(argument)
+        index += 1
+    return result
+
+
+def is_under(path: str, directory: str, root: str) -> bool:
+    candidate = path if os.path.isabs(path) else os.path.join(directory, path)
+    candidate = os.path.normpath(os.path.abspath(candidate))
+    return candidate == root or candidate.startswith(root + os.sep)
+
+
+def mark_vendor_includes(
+    arguments: list[str], directory: str, vendor_root: str | None
+) -> list[str]:
+    if not vendor_root:
+        return arguments
+    root = os.path.normpath(os.path.abspath(vendor_root))
+    result = []
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "-I" and index + 1 < len(arguments):
+            path = arguments[index + 1]
+            if is_under(path, directory, root):
+                result.extend(["-isystem", path])
+                index += 2
+                continue
+        if argument.startswith("-I") and len(argument) > 2:
+            path = argument[2:]
+            if is_under(path, directory, root):
+                result.extend(["-isystem", path])
+                index += 1
+                continue
+        result.append(argument)
+        index += 1
+    return result
+
+
+def compile_commands_main(arguments: list[str]) -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("source")
+    parser.add_argument("destination")
+    parser.add_argument("--sysroot")
+    parser.add_argument("--cxx-include", action="append", default=[])
+    parser.add_argument("--vendor-root")
+    args = parser.parse_args(arguments)
+    try:
+        with open(args.source, encoding="utf-8") as handle:
+            entries = json.load(handle)
+    except (OSError, json.JSONDecodeError) as error:
+        print(f"check_tidy.py: cannot read {args.source}: {error}", file=sys.stderr)
+        return 2
+    extra = []
+    if args.sysroot:
+        extra.extend(["-isysroot", args.sysroot])
+    if args.cxx_include:
+        extra.append("-nostdinc++")
+        for include_dir in args.cxx_include:
+            extra.extend(["-isystem", include_dir])
+    database = []
+    for entry in entries:
+        try:
+            if "arguments" in entry:
+                entry_arguments = list(entry["arguments"])
+            else:
+                entry_arguments = shlex.split(entry["command"])
+            entry_arguments = strip_pch(entry_arguments)
+            entry_arguments = mark_vendor_includes(
+                entry_arguments, entry["directory"], args.vendor_root
+            )
+            if extra:
+                entry_arguments.extend(extra)
+            database.append(
+                {
+                    "directory": entry["directory"],
+                    "file": entry["file"],
+                    "arguments": entry_arguments,
+                }
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            print(
+                f"check_tidy.py: malformed entry in {args.source}: {error}",
+                file=sys.stderr,
+            )
+            return 2
+    try:
+        with open(args.destination, "w", encoding="utf-8") as handle:
+            json.dump(database, handle, indent=2)
+            handle.write("\n")
+    except OSError as error:
+        print(f"check_tidy.py: cannot write {args.destination}: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(arguments: list[str]) -> int:
     if not arguments:
         print(USAGE, file=sys.stderr)
@@ -415,6 +536,8 @@ def main(arguments: list[str]) -> int:
         return options_main(rest)
     if command == "memory":
         return memory_main(rest)
+    if command == "compile-commands":
+        return compile_commands_main(rest)
     print(USAGE, file=sys.stderr)
     return 2
 

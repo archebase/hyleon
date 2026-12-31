@@ -58,7 +58,7 @@ prepare_clang_tidy_build_dir() {
       helper_args+=(--cxx-include "$include_dir")
     done
   fi
-  python3 "$repo_root/scripts/clang_tidy_compile_commands.py" \
+  python3 "$repo_root/scripts/check_tidy.py" compile-commands \
     "$build_dir/compile_commands.json" "$analysis_dir/compile_commands.json" \
     --vendor-root "$repo_root/vendor" \
     ${helper_args[@]+"${helper_args[@]}"}
