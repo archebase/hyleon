@@ -1,5 +1,6 @@
 #include "sql/functions/ai/ai_internal.hpp"
 
+#include "hyleon/sql/functions/ai.hpp"
 #include "hyleon/sql/functions/ai_options.hpp"
 #include "hyleon/sql/functions/ai_provider_gate.hpp"
 

@@ -1,5 +1,6 @@
 #include <cstdint>
 #include "duckdb.hpp"
+#include "hyleon/sql/functions/ai.hpp"
 #include "hyleon/sql/functions/ai_options.hpp"
 #include "hyleon/sql/functions/ai_provider_config_cache.hpp"
 #include "sql/functions/ai/ai_internal.hpp"

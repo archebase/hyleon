@@ -1,6 +1,6 @@
 #pragma once
 
-#include "hyleon/sql/functions/ai_options.hpp"
+#include "hyleon/sql/functions/ai.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -21,7 +21,6 @@ static constexpr const char* kAiFuncEvalJsonWithImg = "ai_eval_json_with_img";
 static constexpr const char* kAiFuncPredWithImg = "ai_pred_with_img";
 static constexpr const char* kAiFuncRefreshConfig = "ai_refresh_config";
 static constexpr const char* kDefaultAiProvider = "openai";
-static constexpr const char* kAiExtensionName = "ai";
 static constexpr const char* kAiProviderSecretType = "ai_provider";
 static constexpr const char* kAiProviderSecretConfig = "config";
 static constexpr const char* kAiProviderSecretApiType = "api_type";
@@ -63,33 +62,7 @@ inline bool IsAIPredName(const string& name) {
          ::hyleon::common::EqualFold(name, kAiFuncPredWithImg);
 }
 
-struct ParsedAIRequestOptions {
-  string document;
-};
-
 ::hyleon::common::JSONDocument ReadAIRequestOptionsDocument(const string& options);
-
-struct AIProviderConfig {
-  string base_url;
-  string api_key;
-  string model;
-  idx_t http_timeout_s = kDefaultAiHttpTimeoutSeconds;
-  idx_t connect_timeout_s = kDefaultAiConnectTimeoutSeconds;
-  idx_t total_timeout_s = kDefaultAiTotalTimeoutSeconds;
-  bool chat_completions = false;
-  string chat_path;
-  string request_options;
-  ParsedAIRequestOptions parsed_request_options;
-  idx_t max_concurrency = kDefaultAiMaxConcurrency;
-  idx_t retries = kDefaultAiRetries;
-  idx_t retry_backoff_ms = kDefaultAiRetryBackoffMs;
-  idx_t max_images_per_call = kDefaultAiMaxImagesPerCall;
-};
-
-struct ImagePayload {
-  string mime_type;
-  string data;
-};
 
 enum class AIResultKind : uint8_t { TEXT, JSON, BOOL };
 

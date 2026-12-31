@@ -1,4 +1,5 @@
 #include "hyleon/sql/functions/ai_provider_secrets.hpp"
+#include "hyleon/sql/functions/ai.hpp"
 #include "hyleon/storage/location/secrets.hpp"
 #include "sql/functions/ai/ai_internal.hpp"
 

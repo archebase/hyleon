@@ -3,7 +3,7 @@
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/location/dataset_name.hpp"
 #include "hyleon/storage/location/uri_scheme.hpp"
-#include "storage/dataset/detail/location_options.hpp"
+#include "storage/location/detail/location_options.hpp"
 
 #include <cstddef>
 #include <cstdint>

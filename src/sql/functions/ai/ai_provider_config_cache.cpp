@@ -3,7 +3,7 @@
 #include <mutex>
 
 #include "duckdb/main/client_context.hpp"
-#include "sql/functions/ai/ai_internal.hpp"
+#include "hyleon/sql/functions/ai.hpp"
 
 using namespace ::duckdb;
 

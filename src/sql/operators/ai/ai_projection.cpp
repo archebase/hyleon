@@ -1,6 +1,7 @@
 #include "hyleon/sql/operators/ai_projection.hpp"
 #include <utility>
 
+#include "hyleon/sql/functions/ai.hpp"
 #include "hyleon/sql/functions/ai_image_arguments.hpp"
 #include "hyleon/sql/functions/ai_options.hpp"
 #include "hyleon/types/hyleon_types.hpp"

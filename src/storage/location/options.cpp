@@ -1,4 +1,3 @@
-#include "../dataset/detail/location_options.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
@@ -8,6 +7,7 @@
 #include "hyleon/storage/location/secrets.hpp"
 #include "hyleon/storage/location/uri_scheme.hpp"
 #include "hyleon/storage/sql/session_state.hpp"
+#include "storage/location/detail/location_options.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"

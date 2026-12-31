@@ -7,7 +7,9 @@
 
 namespace hyleon::storage {
 
-using namespace ::duckdb;
+using duckdb::ClientContext;
+using duckdb::vector;
+using std::string;
 
 struct LanceStorageOptions {
   vector<string> keys;

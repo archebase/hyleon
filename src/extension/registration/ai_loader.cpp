@@ -1,6 +1,7 @@
 #include "ai_loader.hpp"
 #include <utility>
 #include "duckdb.hpp"
+#include "hyleon/sql/functions/ai.hpp"
 #include "hyleon/sql/functions/ai_image_arguments.hpp"
 #include "hyleon/sql/functions/ai_options.hpp"
 #include "hyleon/sql/optimizer/ai_optimizer_extension.hpp"

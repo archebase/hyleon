@@ -48,7 +48,7 @@ the linked SQL file in `integration_test/regress/sql/` and its matching expected
 | view | `VIEW_ENTRY` |
 | VACUUM | `LanceMaintenanceOp::VACUUM`, `lance_maintenance.cpp` |
 | pg_class / pg_attribute / pg_database / pg_namespace / pg_index / pg_indexes / pg_stats | `InstallCatalogCompatibility`, `InstallCatalogDisplay` |
-| pg_relation_size / pg_total_relation_size / pg_database_size | size functions in `catalog_compat.cpp` |
+| pg_relation_size / pg_total_relation_size / pg_database_size | size functions in `src/pgwire/catalog_compat/` |
 
 ## DuckDB
 
@@ -126,9 +126,9 @@ the linked SQL file in `integration_test/regress/sql/` and its matching expected
 | dataset path | The absolute path or URI stored in transaction metadata; it matches the resolved location shown by `SHOW TABLES` / `pg_relations.location` | `LanceTableEntry::DisplayUri`, `dataset_path` |
 | GC task claim TTL | How long a claimed GC task stays hidden from other workers; default 3600 seconds, one task claimed at a time without renewal | `gc_task_claim_seconds`, `ClaimGcTasks` |
 | MemWAL visibility range | Visibility artifact stored in `memwal_ranges`: `shard,start,end` WAL entry positions joined by `;`, then `|`, then `shard,generation` sstable entries joined by `;`; multiple rows are joined with `~` on read | `memwal_ranges`, `format_wal_ranges` |
-| SHOW shortcut | `SHOW DATABASES` / `CATALOGS` / `SCHEMAS` / `TABLES` / `INDEXES` / `CREATE TABLE`, each a shortcut over `pg_catalog`, with `INCLUDE DROPPED` for tombstoned objects | `InstallCatalogDisplay`, `catalog_display.cpp` |
-| pg_relations | The view listing lifecycle objects with object_type, catalog_name, schema_name, object_name, object_id, state, location and dataset_version | `catalog_display.cpp` |
-| pg_reclaimable_bytes | The bytes the next `VACUUM` can reclaim: old versions, old index files and old transaction files; zero after `VACUUM` | size functions in `catalog_display.cpp` |
+| SHOW shortcut | `SHOW DATABASES` / `CATALOGS` / `SCHEMAS` / `TABLES` / `INDEXES` / `CREATE TABLE`, each a shortcut over `pg_catalog`, with `INCLUDE DROPPED` for tombstoned objects | `InstallCatalogDisplay`, `src/pgwire/catalog_display/` |
+| pg_relations | The view listing lifecycle objects with object_type, catalog_name, schema_name, object_name, object_id, state, location and dataset_version | `src/pgwire/catalog_display/` |
+| pg_reclaimable_bytes | The bytes the next `VACUUM` can reclaim: old versions, old index files and old transaction files; zero after `VACUUM` | size functions in `src/pgwire/catalog_display/` |
 | table identity | The row id; rename, swap and `SET SCHEMA` keep it | `catalog_table_identity.sql` |
 | location | The address a row records; relative ones resolve against the catalog root | `TableInfo.location` |
 | storage (`local` / `remote`) | Where the metadata lives, not where the data lives | `CatalogStorage` |
