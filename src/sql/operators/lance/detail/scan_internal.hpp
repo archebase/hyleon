@@ -103,6 +103,19 @@ struct LanceScanGlobalState : public GlobalTableFunctionState {
   [[nodiscard]] bool CanRemoveFilterColumns() const {
     return !projection_ids.empty();
   }
+  void UseDatasetScanner() {
+    use_dataset_scanner = true;
+    max_threads = 1;
+  }
+  void UseTakeRowIdsScan(vector<uint64_t> row_ids) {
+    lance_filter_ir.clear();
+    filter_pushed_down = false;
+    pushed_predicates.clear();
+    rejected_predicates.clear();
+    UseDatasetScanner();
+    use_dataset_take = true;
+    take_row_ids = std::move(row_ids);
+  }
 };
 
 struct LanceScanLocalState : public ArrowScanLocalState {
