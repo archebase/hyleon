@@ -19,6 +19,7 @@
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/transaction/insert.hpp"
+#include "hyleon/storage/transaction/lance_sink_operator.hpp"
 #include "hyleon/storage/transaction/writer_sink.hpp"
 
 #include <cstdint>
@@ -91,42 +92,22 @@ struct LanceInsertGlobalState : public GlobalSinkState {
   LanceInsertGlobalState& operator=(LanceInsertGlobalState&&) = delete;
 };
 
-struct LanceInsertLocalState : public LocalSinkState {};
-
-class PhysicalLanceInsert final : public PhysicalOperator {
+class PhysicalLanceInsert final : public LanceSinkOperator<PhysicalLanceInsert> {
 public:
   static constexpr const PhysicalOperatorType kType = PhysicalOperatorType::EXTENSION;
+  using GlobalState = LanceInsertGlobalState;
 
   PhysicalLanceInsert(PhysicalPlan& physical_plan, vector<LogicalType> types_p,
                       LanceTableEntry& table_p, vector<string> column_names_p,
                       vector<LogicalType> column_types_p, idx_t estimated_cardinality)
-      : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types_p),
-                         estimated_cardinality),
+      : LanceSinkOperator(physical_plan, std::move(types_p), estimated_cardinality),
         table(table_p),
         column_names(std::move(column_names_p)),
         column_types(std::move(column_types_p)) {}
 
-  [[nodiscard]] bool IsSink() const override {
-    return true;
-  }
-  [[nodiscard]] bool IsSource() const override {
-    return true;
-  }
-  [[nodiscard]] bool ParallelSink() const override {
-    return false;
-  }
-  [[nodiscard]] bool SinkOrderDependent() const override {
-    return false;
-  }
-
   unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext& context) const override {
     LanceAuthorizeTableWrite(context, table, "INSERT", "INSERT");
     return make_uniq<LanceInsertGlobalState>(table, column_names, column_types);
-  }
-
-  unique_ptr<LocalSinkState> GetLocalSinkState(
-      [[maybe_unused]] ExecutionContext& context) const override {
-    return make_uniq<LanceInsertLocalState>();
   }
 
   SinkResultType Sink(ExecutionContext& context, DataChunk& chunk,
@@ -162,11 +143,6 @@ public:
     return SinkResultType::NEED_MORE_INPUT;
   }
 
-  SinkCombineResultType Combine([[maybe_unused]] ExecutionContext& context,
-                                [[maybe_unused]] OperatorSinkCombineInput& input) const override {
-    return SinkCombineResultType::FINISHED;
-  }
-
   SinkFinalizeType Finalize([[maybe_unused]] Pipeline& pipeline, [[maybe_unused]] Event& event,
                             ClientContext& context,
                             OperatorSinkFinalizeInput& input) const override {
@@ -190,29 +166,6 @@ public:
                                 std::move(gstate.option_keys), std::move(gstate.option_values),
                                 outcome, "append_only");
     return SinkFinalizeType::READY;
-  }
-
-  class LanceInsertSourceState : public GlobalSourceState {
-  public:
-    bool emitted = false;
-  };
-
-  unique_ptr<GlobalSourceState> GetGlobalSourceState(
-      [[maybe_unused]] ClientContext& context) const override {
-    return make_uniq<LanceInsertSourceState>();
-  }
-
-  SourceResultType GetDataInternal([[maybe_unused]] ExecutionContext& context, DataChunk& chunk,
-                                   OperatorSourceInput& input) const override {
-    auto& state = input.global_state.Cast<LanceInsertSourceState>();
-    if (state.emitted) {
-      return SourceResultType::FINISHED;
-    }
-    state.emitted = true;
-
-    auto& gstate = sink_state->Cast<LanceInsertGlobalState>();
-    LanceEmitRowCount(chunk, NumericCast<int64_t>(gstate.sink.RowCount()));
-    return SourceResultType::FINISHED;
   }
 
   [[nodiscard]] string GetName() const override {

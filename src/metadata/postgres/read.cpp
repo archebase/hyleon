@@ -2,6 +2,7 @@
 #include <utility>
 #include <vector>
 #include "../detail/metadata_postgres_store.hpp"
+#include "../detail/read_helpers.hpp"
 #include "format.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "sql_catalog.hpp"
@@ -36,11 +37,7 @@ CatalogTree PostgresMetadataStore::ListCatalogTrees(bool include_dropped_catalog
   if (tree.catalogs.empty()) {
     return tree;
   }
-  std::vector<int64_t> catalog_ids;
-  catalog_ids.reserve(tree.catalogs.size());
-  for (const auto& catalog : tree.catalogs) {
-    catalog_ids.push_back(catalog.id);
-  }
+  const std::vector<int64_t> catalog_ids = CatalogIds(tree);
   {
     auto result = Query(kListLiveSchemasOfCatalogs, {CatalogIdArray(catalog_ids)});
     tree.schemas = ReadSchemaRows(result);
