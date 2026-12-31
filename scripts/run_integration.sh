@@ -42,20 +42,12 @@ normalize_journey_paths() {
   local work="$1"
   local repo="$2"
   local run_dir
-  local resolved_etc
   run_dir="$(cd "$work" && pwd -P)"
-  resolved_etc="$(cd /etc && pwd -P)"
-  local expression=()
-  # Replace the resolved path first: on macOS the physical path has a /private prefix, and replacing
-  # the shorter logical path first would leave that prefix behind.
+  local expression=(-e "s#$work#<work>#g")
   if [[ "$run_dir" != "$work" ]]; then
     expression+=(-e "s#$run_dir#<work>#g")
   fi
-  expression+=(-e "s#$work#<work>#g")
   expression+=(-e "s#$repo#<repo>#g")
-  if [[ "$resolved_etc" != "/etc" ]]; then
-    expression+=(-e "s#$resolved_etc/hyleon_outside.duckdb_extension#/etc/hyleon_outside.duckdb_extension#g")
-  fi
   sed "${expression[@]}"
 }
 
@@ -132,17 +124,6 @@ LAUNCHER
   server_create_catalog "$address" hyleon "$data_dir/lake" false || exit 1
   server_create_catalog "$address" hyleon_ro "$data_dir/lake-ro" true || exit 1
 
-  expected_dir="$regress_dir"
-  if [[ "$(uname -s)" == "Darwin" && -d "$regress_dir/expected-darwin/expected" ]]; then
-    # The Darwin transcripts assume standard macOS /private/tmp and /private/etc resolution.
-    local resolved_tmp resolved_etc
-    resolved_tmp="$(cd /tmp && pwd -P)"
-    resolved_etc="$(cd /etc && pwd -P)"
-    if [[ "$resolved_tmp" == "/private/tmp" && "$resolved_etc" == "/private/etc" ]]; then
-      expected_dir="$regress_dir/expected-darwin"
-    fi
-  fi
-
   status=0
   "$pg_regress" \
     --use-existing \
@@ -151,7 +132,7 @@ LAUNCHER
     --user hyleon \
     --dbname hyleon \
     --inputdir "$regress_dir" \
-    --expecteddir "$expected_dir" \
+    --expecteddir "$regress_dir" \
     --outputdir "$output_dir" \
     --schedule "$regress_dir/schedule" \
     --launcher "$launcher" \

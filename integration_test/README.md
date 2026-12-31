@@ -16,7 +16,3 @@ Correct client behavior, not internal protocol frames, is the compatibility requ
 - Known differences are a record of current behavior, not a to-do list; each difference states its contract, and resolved items remain as regression guards.
 - Behavior observable only in-process belongs in module unit tests, not here.
 - The runner, fixtures, schedules and case files in this directory are the source of truth for what is executed.
-
-## Platform-specific output
-
-On macOS, `/tmp` and `/etc` resolve to `/private/tmp` and `/private/etc`. Cases that print resolved storage paths keep a Darwin transcript under `expected-darwin/expected/`; `scripts/run_integration.sh` uses it only when both `/private` resolutions are present and falls back to `expected/` otherwise. Build `pg_regress` and set `HYLEON_PG_REGRESS` as described in [CONTRIBUTING_MACOS.md](../.github/CONTRIBUTING_MACOS.md).
